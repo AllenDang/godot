@@ -72,8 +72,7 @@ String RenderingLightCuller::Data::plane_bitfield_to_string(unsigned int BF) {
 }
 #endif
 
-void RenderingLightCuller::prepare_directional_light(const RendererSceneCull::Instance *p_instance, int32_t p_directional_light_id, const real_t *p_distances, const real_t *p_slice_starts) {
-	//data.directional_light = p_instance;
+void RenderingLightCuller::prepare_directional_light_begin(const RendererSceneCull::Instance *p_instance, int32_t p_directional_light_id) {
 	// Something is probably going wrong, we shouldn't have this many directional lights...
 	ERR_FAIL_COND(p_directional_light_id > 512);
 	DEV_ASSERT(p_directional_light_id >= 0);
@@ -83,10 +82,32 @@ void RenderingLightCuller::prepare_directional_light(const RendererSceneCull::In
 		data.directional_cull_planes.resize(p_directional_light_id + 1);
 	}
 
-	_prepare_light(*p_instance, p_directional_light_id, p_distances, p_slice_starts);
+	DirectionalLightCullData &directional_cull_planes = data.directional_cull_planes[p_directional_light_id];
+	directional_cull_planes.light_source = LightSource();
+	directional_cull_planes.light_source.type = LightSource::ST_DIRECTIONAL;
+	directional_cull_planes.light_source.pos = p_instance->transform.origin;
+	directional_cull_planes.light_source.dir = -p_instance->transform.basis.get_column(2);
+	directional_cull_planes.light_source.dir.normalize();
+	for (LightCullPlanes &planes : directional_cull_planes.planes) {
+		planes.num_cull_planes = 0;
+		planes.shared_camera_side_plane_count = 0;
+	}
 }
 
-bool RenderingLightCuller::_prepare_light(const RendererSceneCull::Instance &p_instance, int32_t p_directional_light_id, const real_t *p_distances, const real_t *p_slice_starts) {
+void RenderingLightCuller::prepare_directional_light_cascade(int32_t p_directional_light_id, int32_t p_cascade, const Vector<Plane> &p_receiver_frustum_planes, const Vector3 *p_receiver_frustum_points) {
+	ERR_FAIL_INDEX(p_directional_light_id, (int32_t)data.directional_cull_planes.size());
+	ERR_FAIL_INDEX(p_cascade, 4);
+	ERR_FAIL_COND(p_receiver_frustum_planes.size() != NUM_CAM_PLANES);
+	ERR_FAIL_NULL(p_receiver_frustum_points);
+
+	DirectionalLightCullData &directional_cull_planes = data.directional_cull_planes[p_directional_light_id];
+	LightCullPlanes &destination = directional_cull_planes.planes[p_cascade];
+	destination.num_cull_planes = 0;
+	destination.shared_camera_side_plane_count = 0;
+	_add_light_camera_planes(destination, directional_cull_planes.light_source, { p_receiver_frustum_planes.ptr(), p_receiver_frustum_points });
+}
+
+bool RenderingLightCuller::_prepare_light(const RendererSceneCull::Instance &p_instance) {
 	if (!data.is_active()) {
 		return true;
 	}
@@ -108,23 +129,7 @@ bool RenderingLightCuller::_prepare_light(const RendererSceneCull::Instance &p_i
 			float half_diagonal = lsource.area_size.length() / 2.0;
 			lsource.range = RSG::light_storage->light_get_param(p_instance.base, RSE::LIGHT_PARAM_RANGE) + half_diagonal;
 		} break;
-		case RSE::LIGHT_DIRECTIONAL:
-			lsource.type = LightSource::ST_DIRECTIONAL;
-
-			switch (RSG::light_storage->light_directional_get_shadow_mode(p_instance.base)) {
-				case RSE::LIGHT_DIRECTIONAL_SHADOW_ORTHOGONAL:
-					lsource.cascade_count = 1;
-					break;
-				case RSE::LIGHT_DIRECTIONAL_SHADOW_PARALLEL_2_SPLITS:
-					lsource.cascade_count = 2;
-					break;
-				case RSE::LIGHT_DIRECTIONAL_SHADOW_PARALLEL_4_SPLITS:
-					lsource.cascade_count = 4;
-					break;
-				default:
-					ERR_FAIL_V_MSG(false, "Only directional lights with 1, 2, or 4 shadow cascades are supported.");
-					break;
-			}
+		default:
 			break;
 	}
 
@@ -132,63 +137,7 @@ bool RenderingLightCuller::_prepare_light(const RendererSceneCull::Instance &p_i
 	lsource.dir = -p_instance.transform.basis.get_column(2);
 	lsource.dir.normalize();
 
-	// In reality there's always going to be at least one cascade, but the compiler can't know that.
-	// If SOMEHOW there's actually 0 cascades though, I suppose there isn't going to be anything visible after all.
-	bool visible = false;
-	if (p_directional_light_id == -1) {
-		visible = _add_light_camera_planes(data.regular_cull_planes, lsource, { &data.frustum_planes[0], data.frustum_points });
-	} else {
-		DEV_ASSERT(p_distances && p_slice_starts);
-		const Vector3 camera_normal = data.camera_transform.basis.get_column(Vector3::AXIS_Z).normalized();
-#ifdef LIGHT_CULLER_DEBUG_LOGGING
-		if (is_logging()) {
-			String message = "Cascade split planes:";
-			for (int i = 0; i <= lsource.cascade_count; i++) {
-				message += " " + rtos(p_distances[i]) + "m";
-			}
-			print_line(message);
-		}
-#endif
-
-		for (int i = 0; i < lsource.cascade_count; i++) {
-			/*
-			enum PlaneOrder {
-				PLANE_NEAR,
-				PLANE_FAR,
-				PLANE_LEFT,
-				PLANE_TOP,
-				PLANE_RIGHT,
-				PLANE_BOTTOM,
-				PLANE_TOTAL,
-			};
-			*/
-			Plane cull_planes[6] = {
-				Plane(camera_normal, data.camera_transform.origin - camera_normal * p_slice_starts[i]),
-				Plane(-camera_normal, data.camera_transform.origin - camera_normal * p_distances[i + 1]),
-				data.frustum_planes[2],
-				data.frustum_planes[3],
-				data.frustum_planes[4],
-				data.frustum_planes[5],
-			};
-
-#ifdef LIGHT_CULLER_DEBUG_LOGGING
-			if (is_logging()) {
-				for (int p = 0; p < 6; p++) {
-					print_line("cascade " + itos(i) + " plane " + itos(p) + " : " + String(cull_planes[p]));
-				}
-			}
-#endif
-
-			// Frustum point calculation
-			Vector3 frustum_points[8];
-			bool success = create_frustum_points(cull_planes, frustum_points);
-			ERR_FAIL_COND_V(!success, false);
-
-			// Replace frustum arguments with cascade's.
-			LightCullPlanes &destination = data.directional_cull_planes[p_directional_light_id].planes[i];
-			visible = _add_light_camera_planes(destination, lsource, { cull_planes, frustum_points });
-		}
-	}
+	bool visible = _add_light_camera_planes(data.regular_cull_planes, lsource, { &data.frustum_planes[0], data.frustum_points });
 
 	if (data.light_culling_active) {
 		return visible;
