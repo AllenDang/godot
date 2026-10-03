@@ -41,6 +41,7 @@ import android.content.res.Configuration;
 import android.hardware.Sensor;
 import android.hardware.SensorEvent;
 import android.hardware.SensorEventListener;
+import android.hardware.display.DisplayManager;
 import android.hardware.input.InputManager;
 import android.os.Build;
 import android.util.Log;
@@ -56,6 +57,7 @@ import android.view.Surface;
 import android.view.WindowManager;
 
 import androidx.annotation.NonNull;
+import androidx.annotation.RestrictTo;
 
 import java.util.Collections;
 import java.util.HashSet;
@@ -87,6 +89,7 @@ public class GodotInputHandler implements InputManager.InputDeviceListener, Sens
 
 	private final Godot godot;
 	private final InputManager mInputManager;
+	private final DisplayManager mDisplayManager;
 	private final WindowManager windowManager;
 	private final GestureDetector gestureDetector;
 	private final ScaleGestureDetector scaleGestureDetector;
@@ -103,11 +106,25 @@ public class GodotInputHandler implements InputManager.InputDeviceListener, Sens
 	private boolean overrideVolumeButtons = false;
 	private boolean hasHardwareKeyboardConfig = false;
 
+	private final DisplayManager.DisplayListener mDisplayListener = new DisplayManager.DisplayListener() {
+		@Override
+		public void onDisplayAdded(int displayId) {}
+
+		@Override
+		public void onDisplayRemoved(int displayId) {}
+
+		@Override
+		public void onDisplayChanged(int displayId) {
+			updateCachedRotation();
+		}
+	};
+
 	public GodotInputHandler(Context context, Godot godot) {
 		this.godot = godot;
 		mInputManager = (InputManager)context.getSystemService(Context.INPUT_SERVICE);
 		mInputManager.registerInputDeviceListener(this, null);
 
+		mDisplayManager = (DisplayManager)context.getSystemService(Context.DISPLAY_SERVICE);
 		windowManager = (WindowManager)context.getSystemService(Context.WINDOW_SERVICE);
 
 		this.godotGestureHandler = new GodotGestureHandler(this);
@@ -851,13 +868,26 @@ public class GodotInputHandler implements InputManager.InputDeviceListener, Sens
 	}
 
 	public void onConfigurationChanged(Configuration newConfig) {
-		updateCachedRotation();
-
 		boolean newHardwareKeyboardConfig = newConfig.keyboard != Configuration.KEYBOARD_NOKEYS &&
 				newConfig.hardKeyboardHidden == Configuration.HARDKEYBOARDHIDDEN_NO;
 		if (hasHardwareKeyboardConfig != newHardwareKeyboardConfig) {
 			hasHardwareKeyboardConfig = newHardwareKeyboardConfig;
 			GodotLib.hardwareKeyboardConnected(hasHardwareKeyboard());
+		}
+	}
+
+	@RestrictTo(RestrictTo.Scope.LIBRARY_GROUP)
+	public void onActivityResumed() {
+		if (mDisplayManager != null) {
+			mDisplayManager.registerDisplayListener(mDisplayListener, null);
+		}
+		updateCachedRotation();
+	}
+
+	@RestrictTo(RestrictTo.Scope.LIBRARY_GROUP)
+	public void onActivityPaused() {
+		if (mDisplayManager != null) {
+			mDisplayManager.unregisterDisplayListener(mDisplayListener);
 		}
 	}
 }
