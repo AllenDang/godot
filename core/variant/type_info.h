@@ -307,7 +307,7 @@ const String get_object_class_name_or_empty() {
 	if constexpr (std::is_base_of_v<Object, T>) {
 		return T::get_class_static();
 	} else {
-		return "";
+		return String::EMPTY;
 	}
 }
 

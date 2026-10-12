@@ -75,6 +75,8 @@ class [[nodiscard]] StringName {
 	StringName(_Data *p_data) { _data = p_data; }
 
 public:
+	static const StringName EMPTY;
+
 	_FORCE_INLINE_ explicit operator bool() const { return _data; }
 
 	bool operator==(const String &p_name) const;
@@ -125,11 +127,7 @@ public:
 	}
 
 	_FORCE_INLINE_ operator String() const {
-		if (_data) {
-			return _data->name;
-		}
-
-		return String();
+		return _data ? _data->name : String::EMPTY;
 	}
 
 	struct AlphCompare {
@@ -169,7 +167,7 @@ public:
 		p_name._data = nullptr;
 	}
 	StringName(const String &p_name, bool p_static = false);
-	StringName() {}
+	constexpr StringName() {}
 
 #ifdef SIZE_EXTRA
 	_NO_INLINE_
