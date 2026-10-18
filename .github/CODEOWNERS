@@ -122,6 +122,7 @@
 ## Network
 /modules/enet/                                @godotengine/network
 /modules/enet/doc_classes/                    @godotengine/network @godotengine/documentation
+/modules/enet/tests/                          @godotengine/network @godotengine/tests
 /modules/mbedtls/                             @godotengine/network
 /modules/mbedtls/tests/                       @godotengine/network @godotengine/tests
 /modules/multiplayer/                         @godotengine/network
