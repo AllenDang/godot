@@ -1886,8 +1886,10 @@ void RendererSceneRenderRD::init() {
 		// This path can be used to redirect certain devices to use the raster version of the effect, either due to performance, lack of capabilities, or driver errors.
 		bool use_raster_for_octmaps = false;
 
-		// Some devices may not support the A2B10G10R10 format as a storage image on the Mobile renderer.
-		if (!RD::get_singleton()->texture_is_format_supported_for_usage(_render_buffers_get_preferred_color_format(), RD::TEXTURE_USAGE_COLOR_ATTACHMENT_BIT | RD::TEXTURE_USAGE_SAMPLING_BIT | RD::TEXTURE_USAGE_STORAGE_BIT)) {
+		// Compute octmap downsampler/filter/roughness shaders only support RGB10_A2 and RGBA16F;
+		// redirect B10G11R11F (and any format lacking storage support) to the raster octmap path.
+		RD::DataFormat preferred_color_format = _render_buffers_get_preferred_color_format();
+		if ((preferred_color_format != RD::DATA_FORMAT_A2B10G10R10_UNORM_PACK32 && preferred_color_format != RD::DATA_FORMAT_R16G16B16A16_SFLOAT) || !RD::get_singleton()->texture_is_format_supported_for_usage(preferred_color_format, RD::TEXTURE_USAGE_COLOR_ATTACHMENT_BIT | RD::TEXTURE_USAGE_SAMPLING_BIT | RD::TEXTURE_USAGE_STORAGE_BIT)) {
 			use_raster_for_octmaps = true;
 		}
 

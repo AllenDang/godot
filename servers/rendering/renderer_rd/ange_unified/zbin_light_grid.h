@@ -1,0 +1,54 @@
+/**************************************************************************/
+/*  zbin_light_grid.h                                                     */
+/**************************************************************************/
+
+#pragma once
+
+#include "ange_unified_types.h"
+#include "core/math/projection.h"
+#include "core/math/transform_3d.h"
+#include "servers/rendering/rendering_device.h"
+
+namespace RendererSceneRenderImplementation {
+
+// 2.5D Z-Binned Unlimited Local Light Grid:
+// Combines a 64-slice logarithmic view-space Z-bin table with 16x16 screen-tile
+// 128-bit bitmasks, lifting the legacy 8-light per-object Forward Mobile cap.
+class ZBinLightGrid {
+public:
+	struct LightEntry {
+		uint32_t packed_type_and_index; // [31:30] 0=Omni, 1=Spot, 2=Area; [29:0] light buffer index
+		Vector3 view_pos;
+		float radius;
+		float min_view_z;
+		float max_view_z;
+
+		bool operator<(const LightEntry &p_other) const {
+			return (min_view_z + max_view_z) < (p_other.min_view_z + p_other.max_view_z);
+		}
+	};
+
+private:
+	RID storage_buffer;
+	uint32_t allocated_bytes = 0;
+	LocalVector<uint32_t> cpu_staging;
+	LocalVector<LightEntry> scratch_lights;
+
+public:
+	void initialize();
+	void free();
+
+	void build(
+			const Size2i &p_internal_size,
+			const Projection &p_projection,
+			const Transform3D &p_view_transform,
+			float p_z_near,
+			float p_z_far,
+			const LightEntry *p_lights,
+			uint32_t p_light_count,
+			AngeUnifiedParamsUBO &r_ubo);
+
+	_FORCE_INLINE_ RID get_buffer() const { return storage_buffer; }
+};
+
+} // namespace RendererSceneRenderImplementation

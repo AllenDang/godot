@@ -163,7 +163,7 @@ void RenderSceneBuffersRD::configure(const RenderSceneBuffersConfiguration *p_co
 	RendererRD::TextureStorage *texture_storage = RendererRD::TextureStorage::get_singleton();
 
 	render_target = p_config->get_render_target();
-	force_hdr = texture_storage->render_target_is_using_hdr(render_target);
+	force_hdr = texture_storage->render_target_is_using_hdr(render_target) || (preferred_data_format == RD::DATA_FORMAT_B10G11R11_UFLOAT_PACK32 && texture_storage->render_target_get_transparent(render_target));
 
 	target_size = p_config->get_target_size();
 	internal_size = p_config->get_internal_size();
@@ -868,5 +868,5 @@ uint32_t RenderSceneBuffersRD::get_vrs_usage_bits() {
 float RenderSceneBuffersRD::get_luminance_multiplier() const {
 	// On mobile renderer when not using HDR2D we need to scale HDR values by two
 	// to fit 0-2 range color values into a UNORM buffer.
-	return (force_hdr || can_be_storage) ? 1.0 : 2.0;
+	return (force_hdr || can_be_storage || preferred_data_format == RD::DATA_FORMAT_B10G11R11_UFLOAT_PACK32 || preferred_data_format == RD::DATA_FORMAT_R16G16B16A16_SFLOAT) ? 1.0 : 2.0;
 }

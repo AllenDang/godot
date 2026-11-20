@@ -321,8 +321,6 @@ def configure(env: "SConsEnvironment"):
         env.AppendUnique(CPPDEFINES=["VULKAN_ENABLED", "RD_ENABLED"])
         extra_frameworks.add("Metal")
         if not env["use_volk"]:
-            env.Append(LINKFLAGS=["-lMoltenVK"])
-
             mvk_path = ""
             arch_variants = ["macos-arm64_x86_64", "macos-" + env["arch"]]
             for arch in arch_variants:
@@ -332,7 +330,12 @@ def configure(env: "SConsEnvironment"):
                     break
 
             if mvk_path != "":
-                env.Append(LINKFLAGS=["-L" + mvk_path])
+                env.Append(LINKFLAGS=["-lMoltenVK", "-L" + mvk_path])
+            elif env["vulkan_sdk_path"] == "":
+                print_warning(
+                    "MoltenVK static SDK not found; enabling dynamic Vulkan loading via bundled volk (use_volk=yes)."
+                )
+                env["use_volk"] = True
             else:
                 print_error(
                     "MoltenVK SDK installation directory not found, use 'vulkan_sdk_path' SCons parameter to specify SDK path."

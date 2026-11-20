@@ -485,9 +485,10 @@ void RendererEnvironmentStorage::environment_set_height_fog_state(RID p_env, con
 
 Dictionary RendererEnvironmentStorage::get_height_fog_capabilities() const {
 	Dictionary result;
+	const String method = OS::get_singleton()->get_current_rendering_method();
 	result["version"] = 1;
-	result["renderer"] = OS::get_singleton()->get_current_rendering_method();
-	bool supported = OS::get_singleton()->get_current_rendering_method() == "mobile";
+	result["renderer"] = method;
+	bool supported = method == "mobile" || method == "ange_unified";
 	result["supported"] = supported;
 	result["finite"] = supported;
 	result["infinite"] = supported;
@@ -531,7 +532,8 @@ RendererEnvironmentStorage::HeightFogData RendererEnvironmentStorage::environmen
 	if (env->fog_mode == RSE::ENV_FOG_MODE_DEPTH) {
 		return HeightFogData();
 	}
-	if (OS::get_singleton()->get_current_rendering_method() != "mobile") {
+	const String method = OS::get_singleton()->get_current_rendering_method();
+	if (method != "mobile" && method != "ange_unified") {
 		data.control[3] = 0.0f;
 	}
 	return data;

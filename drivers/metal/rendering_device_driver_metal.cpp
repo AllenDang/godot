@@ -333,10 +333,11 @@ RDD::TextureID RenderingDeviceDriverMetal::texture_create(const TextureFormat &p
 	const bool supports_memoryless = true;
 #else
 	GODOT_CLANG_WARNING_PUSH_AND_IGNORE("-Wdeprecated-declarations")
-	const bool supports_memoryless = (*device_properties).features.highestFamily >= MTL::GPUFamilyApple2 && (*device_properties).features.highestFamily < MTL::GPUFamilyMac1;
+	const bool supports_memoryless = (*device_properties).features.highestFamily >= MTL::GPUFamilyApple2 || (*device_properties).features.highestFamily >= MTL::GPUFamilyMac2;
 	GODOT_CLANG_WARNING_POP
 #endif
-	if (supports_memoryless && p_format.usage_bits & TEXTURE_USAGE_TRANSIENT_BIT) {
+	const bool can_use_memoryless = (p_format.usage_bits & TEXTURE_USAGE_TRANSIENT_BIT) && !(p_format.usage_bits & (TEXTURE_USAGE_INPUT_ATTACHMENT_BIT | TEXTURE_USAGE_SAMPLING_BIT | TEXTURE_USAGE_STORAGE_BIT | TEXTURE_USAGE_CPU_READ_BIT));
+	if (supports_memoryless && can_use_memoryless) {
 		options = base_hazard_tracking | MTL::ResourceStorageModeMemoryless;
 		desc->setStorageMode(MTL::StorageModeMemoryless);
 	} else {

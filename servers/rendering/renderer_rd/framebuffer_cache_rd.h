@@ -59,6 +59,11 @@ class FramebufferCacheRD : public Object {
 		h = hash_murmur3_one_32(p.depth_attachment, h);
 		h = hash_murmur3_one_32(p.depth_resolve_attachment, h);
 
+		h = hash_murmur3_one_32(p.input_attachments.size(), h);
+		for (int i = 0; i < p.input_attachments.size(); i++) {
+			h = hash_murmur3_one_32(p.input_attachments[i], h);
+		}
+
 		h = hash_murmur3_one_32(p.color_attachments.size(), h);
 		for (int i = 0; i < p.color_attachments.size(); i++) {
 			h = hash_murmur3_one_32(p.color_attachments[i], h);
@@ -84,6 +89,16 @@ class FramebufferCacheRD : public Object {
 
 		if (a.depth_resolve_attachment != b.depth_resolve_attachment) {
 			return false;
+		}
+
+		if (a.input_attachments.size() != b.input_attachments.size()) {
+			return false;
+		}
+
+		for (int i = 0; i < a.input_attachments.size(); i++) {
+			if (a.input_attachments[i] != b.input_attachments[i]) {
+				return false;
+			}
 		}
 
 		if (a.color_attachments.size() != b.color_attachments.size()) {
