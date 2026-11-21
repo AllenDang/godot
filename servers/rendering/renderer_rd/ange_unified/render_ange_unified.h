@@ -13,6 +13,7 @@
 #include "scene_shader_ange_unified.h"
 #include "servers/rendering/multi_uma_buffer.h"
 #include "servers/rendering/renderer_rd/environment/aerial_perspective.h"
+#include "servers/rendering/renderer_rd/forward_mobile/flora_tile_vis.h"
 #include "servers/rendering/renderer_rd/renderer_scene_render_rd.h"
 #include "servers/rendering/renderer_rd/shaders/ange_unified/tile_lighting_pass.glsl.gen.h"
 #include "zbin_light_grid.h"
@@ -111,7 +112,7 @@ private:
 		bool prev_frame_valid = false;
 
 		void ensure_allocated(RD::DataFormat p_color_format);
-		RID get_main_multipass_fb(bool p_use_raw_color);
+		RID get_main_multipass_fb(bool p_use_raw_color, bool p_use_flora = false, bool p_flora_desktop_compute = false, bool p_flora_has_velocity = false);
 		RID get_single_forward_fb(bool p_use_raw_color);
 		RID get_gbuffer_input_uniform_set(RID p_tile_shader_rd);
 		RID get_motion_vectors_fb();
@@ -157,6 +158,7 @@ private:
 		uint32_t element_offset = 0;
 		uint32_t subpass = 0;
 		bool use_material_feedback = false;
+		bool dynamic_motion_only = false;
 
 		RenderListParameters(GeometryInstanceSurfaceDataCache **p_elements, RenderElementInfo *p_element_info, int p_element_count, bool p_reverse_cull, PassMode p_pass_mode, RID p_render_pass_uniform_set, SceneShaderAngeUnified::ShaderSpecialization p_base_specialization, bool p_force_wireframe = false, const Vector2 &p_uv_offset = Vector2(), float p_lod_distance_multiplier = 0.0f, float p_screen_mesh_lod_threshold = 0.0f, uint32_t p_view_count = 1, uint32_t p_element_offset = 0, bool p_use_material_feedback = false) {
 			elements = p_elements;
@@ -180,7 +182,7 @@ private:
 	void _render_shadow_begin();
 	void _render_shadow_append(RID p_framebuffer, const PagedArray<RenderGeometryInstance *> &p_instances, const Projection &p_projection, const Transform3D &p_transform, float p_zfar, float p_bias, float p_normal_bias, bool p_use_dp, bool p_use_dp_flip, bool p_use_pancake, float p_lod_distance_multiplier = 0.0f, float p_screen_mesh_lod_threshold = 0.0f, const Rect2i &p_rect = Rect2i(), bool p_flip_y = false, bool p_clear_region = true, bool p_begin = true, bool p_end = true, RenderingServerTypes::RenderInfo *p_render_info = nullptr, const Transform3D &p_main_cam_transform = Transform3D(), PassMode p_override_mode = PASS_MODE_SHADOW, uint32_t p_copy_from_pvsc_slice = 0xFFFFFFFFu, uint32_t p_dst_pvsc_slice = 0xFFFFFFFFu);
 	void _render_shadow_process();
-	void _render_shadow_end();
+	void _render_shadow_end(Ref<RenderSceneBuffersRD> p_rb = Ref<RenderSceneBuffersRD>());
 
 	void _build_unified_lighting_and_shadows(RenderDataRD *p_render_data, Ref<RenderBufferDataAngeUnified> p_rb_data, bool p_is_reflection_probe);
 	RID _get_tile_lighting_pipeline(const TilePipelineKey &p_key);
@@ -316,11 +318,13 @@ private:
 		bool used_depth_texture = false;
 		bool used_lightmap = false;
 		bool used_opaque_stencil = false;
+		bool has_dynamic_opaque_motion = false;
 
 		struct ShadowPass {
 			uint32_t element_from = 0;
 			uint32_t element_count = 0;
 			bool flip_cull = false;
+			bool flip_y = false;
 			PassMode pass_mode = PASS_MODE_SHADOW;
 
 			RID rp_uniform_set;
@@ -332,6 +336,9 @@ private:
 			bool clear_depth = true;
 			uint32_t copy_from_pvsc_slice = 0xFFFFFFFFu;
 			uint32_t dst_pvsc_slice = 0xFFFFFFFFu;
+			Projection projection;
+			Transform3D transform;
+			float zfar = 0.0f;
 		};
 
 		LocalVector<ShadowPass> shadow_passes;

@@ -182,7 +182,7 @@ void RenderAngeUnified::RenderBufferDataAngeUnified::ensure_allocated(RD::DataFo
 	prev_frame_valid = false;
 }
 
-RID RenderAngeUnified::RenderBufferDataAngeUnified::get_main_multipass_fb(bool p_use_raw_color) {
+RID RenderAngeUnified::RenderBufferDataAngeUnified::get_main_multipass_fb(bool p_use_raw_color, bool p_use_flora, bool p_flora_desktop_compute, bool p_flora_has_velocity) {
 	ERR_FAIL_NULL_V(render_buffers, RID());
 	ensure_allocated(render_buffers->get_base_data_format());
 
@@ -194,6 +194,26 @@ RID RenderAngeUnified::RenderBufferDataAngeUnified::get_main_multipass_fb(bool p
 	textures.push_back(gbuf_depth[curr_depth_ping]); // 4: GBufDepth
 	textures.push_back(render_buffers->get_depth_texture()); // 5: HardwareDepth
 
+	int vis_att = -1;
+	int vel_att = -1;
+	if (p_use_flora) {
+		RID vis_tex = render_buffers->ensure_flora_vis_texture();
+		if (vis_tex.is_valid()) {
+			vis_att = textures.size();
+			textures.push_back(vis_tex);
+			if (p_flora_has_velocity && !p_flora_desktop_compute) {
+				render_buffers->ensure_velocity();
+				RID vel_tex = render_buffers->get_velocity_buffer(false);
+				if (vel_tex.is_valid()) {
+					vel_att = textures.size();
+					textures.push_back(vel_tex);
+				}
+			}
+		} else {
+			p_use_flora = false;
+		}
+	}
+
 	Vector<RD::FramebufferPass> passes;
 
 	// Subpass 0: Opaque & Cutout G-Buffer + Emissive/Unshaded SceneColor
@@ -204,6 +224,12 @@ RID RenderAngeUnified::RenderBufferDataAngeUnified::get_main_multipass_fb(bool p
 	pass0.color_attachments.push_back(3);
 	pass0.color_attachments.push_back(4);
 	pass0.depth_attachment = 5;
+	if (vis_att >= 0) {
+		pass0.preserve_attachments.push_back(vis_att);
+	}
+	if (vel_att >= 0) {
+		pass0.preserve_attachments.push_back(vel_att);
+	}
 	passes.push_back(pass0);
 
 	// Subpass 1: Single-Pass On-Chip Deferred Tile Lighting (ONE + ONE onto SceneColor)
@@ -215,13 +241,52 @@ RID RenderAngeUnified::RenderBufferDataAngeUnified::get_main_multipass_fb(bool p
 	pass1.color_attachments.push_back(0);
 	pass1.depth_attachment = RD::ATTACHMENT_UNUSED;
 	pass1.preserve_attachments.push_back(5);
+	if (vis_att >= 0) {
+		pass1.preserve_attachments.push_back(vis_att);
+	}
+	if (vel_att >= 0) {
+		pass1.preserve_attachments.push_back(vel_att);
+	}
 	passes.push_back(pass1);
 
-	// Subpass 2: Sky + Custom-Light Escape Hatch + Sorted Transparents
-	RD::FramebufferPass pass2;
-	pass2.color_attachments.push_back(0);
-	pass2.depth_attachment = 5;
-	passes.push_back(pass2);
+	if (p_use_flora) {
+		// Subpass 2: Flora Visibility Buffer (R32_UINT VisID + HardwareDepth + Stencil 0x80)
+		RD::FramebufferPass pass2;
+		pass2.color_attachments.push_back(vis_att);
+		pass2.depth_attachment = 5;
+		pass2.preserve_attachments.push_back(0);
+		if (vel_att >= 0) {
+			pass2.preserve_attachments.push_back(vel_att);
+		}
+		passes.push_back(pass2);
+
+		if (!p_flora_desktop_compute) {
+			// Subpass 3: Flora Single-Sample Visible-Only On-Chip Resolve (subpassLoad(vis_id) + Early-Stencil == 0x80)
+			RD::FramebufferPass pass3;
+			pass3.input_attachments.push_back(vis_att);
+			pass3.color_attachments.push_back(0);
+			if (vel_att >= 0) {
+				pass3.color_attachments.push_back(vel_att);
+			}
+			pass3.depth_attachment = 5;
+			passes.push_back(pass3);
+
+			// Subpass 4: Sky + Custom-Light Escape Hatch + Sorted Transparents
+			RD::FramebufferPass pass4;
+			pass4.color_attachments.push_back(0);
+			pass4.depth_attachment = 5;
+			if (vel_att >= 0) {
+				pass4.preserve_attachments.push_back(vel_att);
+			}
+			passes.push_back(pass4);
+		}
+	} else {
+		// Subpass 2: Sky + Custom-Light Escape Hatch + Sorted Transparents
+		RD::FramebufferPass pass2;
+		pass2.color_attachments.push_back(0);
+		pass2.depth_attachment = 5;
+		passes.push_back(pass2);
+	}
 
 	return FramebufferCacheRD::get_singleton()->get_cache_multipass(textures, passes, render_buffers->get_view_count());
 }
@@ -265,6 +330,9 @@ RID RenderAngeUnified::RenderBufferDataAngeUnified::get_motion_vectors_fb() {
 	ERR_FAIL_NULL_V(render_buffers, RID());
 	RID velocity = render_buffers->get_velocity_buffer(false);
 	RID velocity_depth = render_buffers->get_velocity_depth_buffer();
+	if (velocity_depth.is_null()) {
+		velocity_depth = render_buffers->get_depth_texture();
+	}
 	if (velocity.is_valid() && velocity_depth.is_valid()) {
 		Vector<RID> textures = { velocity, velocity_depth };
 		Vector<RD::FramebufferPass> passes;
@@ -306,7 +374,10 @@ RID RenderAngeUnified::_render_buffers_get_normal_texture(Ref<RenderSceneBuffers
 }
 
 RID RenderAngeUnified::_render_buffers_get_velocity_texture(Ref<RenderSceneBuffersRD> p_render_buffers) {
-	return RID();
+	if (p_render_buffers.is_null() || !p_render_buffers->has_velocity_buffer(false)) {
+		return RID();
+	}
+	return p_render_buffers->get_velocity_buffer(false);
 }
 
 /* Uniform Sets & Tile Lighting Pipeline */
@@ -933,8 +1004,9 @@ void RenderAngeUnified::_build_unified_lighting_and_shadows(RenderDataRD *p_rend
 	}
 
 	// Plan PVSC dirty physical pages:
+	const bool has_flora_shadow = rb.is_valid() && rb->is_flora_tile_vis_active() && rb->get_flora_shadow_callback().is_valid();
 	scratch_pvsc_jobs.clear();
-	if (sun_has_shadow && !dir_casters_all.is_empty()) {
+	if (sun_has_shadow && (!dir_casters_all.is_empty() || has_flora_shadow)) {
 		pvsc_shadows.plan_directional_pages(
 				frame,
 				cam_xform,
@@ -1040,7 +1112,7 @@ void RenderAngeUnified::_build_unified_lighting_and_shadows(RenderDataRD *p_rend
 
 		page_instances.reset();
 		_render_shadow_process();
-		_render_shadow_end();
+		_render_shadow_end(rb);
 
 		if (want_rsm) {
 			hybrid_gi.mark_rsm_rendered(cam_xform.origin, sun_dir_to_light, rsm_proj, rsm_xform);
@@ -1135,12 +1207,17 @@ void RenderAngeUnified::_render_scene(RenderDataRD *p_render_data, const Color &
 
 	_update_vrs(rb);
 
+	bool has_override_velocity = false;
 	RID render_target = rb->get_render_target();
 	if (render_target.is_valid()) {
-		p_render_data->scene_data->calculate_motion_vectors = texture_storage->render_target_get_override_velocity(render_target).is_valid();
-	} else {
-		p_render_data->scene_data->calculate_motion_vectors = false;
+		has_override_velocity = texture_storage->render_target_get_override_velocity(render_target).is_valid();
 	}
+	const bool using_debug_mvs = get_debug_draw_mode() == RSE::VIEWPORT_DEBUG_DRAW_MOTION_VECTORS;
+	const RSE::ViewportScaling3DMode scaling_mode = rb->get_scaling_3d_mode();
+	const bool using_engine_taau = !is_reflection_probe && (scaling_mode == RSE::VIEWPORT_SCALING_3D_MODE_TAAU || rb->get_use_taa());
+	const bool ce_needs_mvs = _compositor_effects_has_flag(p_render_data, RSE::COMPOSITOR_EFFECT_FLAG_NEEDS_MOTION_VECTORS);
+	const bool motion_vectors_required = !is_reflection_probe && (has_override_velocity || using_debug_mvs || using_engine_taau || ce_needs_mvs);
+	p_render_data->scene_data->calculate_motion_vectors = motion_vectors_required;
 
 	p_render_data->scene_data->directional_light_count = 0;
 	p_render_data->scene_data->opaque_prepass_threshold = 0.0f;
@@ -1215,8 +1292,8 @@ void RenderAngeUnified::_render_scene(RenderDataRD *p_render_data, const Color &
 
 	_update_dirty_geometry_pipelines();
 
-	// Mobile TAAU Halton-8 sub-pixel camera jitter (zero jitter on frame 0 so 1-frame captures stay 100% sharp!):
-	const bool run_taau = enable_taau && rb_data.is_valid() && !is_reflection_probe && !use_msaa && !is_multiview && !p_render_data->transparent_bg;
+	// Mobile TAAU Halton-8 sub-pixel camera jitter (disabled when Viewport's own MobileTAAU / TAA is active so we don't double-jitter):
+	const bool run_taau = enable_taau && !using_engine_taau && scaling_mode != RSE::VIEWPORT_SCALING_3D_MODE_FSR2 && scaling_mode != RSE::VIEWPORT_SCALING_3D_MODE_METALFX_TEMPORAL && rb_data.is_valid() && !is_reflection_probe && !use_msaa && !is_multiview && !p_render_data->transparent_bg;
 	Vector2 jitter_pixels(0.0f, 0.0f);
 	if (run_taau && rb_data->prev_frame_valid) {
 		jitter_pixels = AngeTemporalUpscaler::compute_halton_jitter_pixels(frame);
@@ -1224,6 +1301,9 @@ void RenderAngeUnified::_render_scene(RenderDataRD *p_render_data, const Color &
 				(jitter_pixels.x * 2.0f) / float(MAX(1, screen_size.x)),
 				(jitter_pixels.y * 2.0f) / float(MAX(1, screen_size.y)));
 		p_render_data->scene_data->taa_frame_count = float(frame & 1023u);
+	}
+	if (rb_data.is_valid() && motion_vectors_required && !has_override_velocity) {
+		rb->ensure_velocity();
 	}
 
 	p_render_data->scene_data->emissive_exposure_normalization = -1.0f;
@@ -1394,24 +1474,34 @@ void RenderAngeUnified::_render_scene(RenderDataRD *p_render_data, const Color &
 		}
 		RD::get_singleton()->draw_list_end();
 	} else {
-		// Primary Unified On-Chip Multi-Subpass Pipeline:
-		//   Subpass 0: 96-bit G-Buffer (Terrain RVT v2, Rocks, Cutout Foliage, Grass, PBR)
-		//   Subpass 1: TileLightingPass (PVSC + Z-Bin Local Lights + Hybrid GI + Fog/AP)
-		//   Subpass 2: Sky + Custom-Light Escape Hatch + Sorted Transparents
-		const bool use_raw_color = run_taau && !separate_transparents;
-		RID main_fb = rb_data->get_main_multipass_fb(use_raw_color);
+		// Primary Unified On-Chip Multi-Subpass Pipeline (with native 5-subpass FloraTileVis fusion when active):
+		const bool use_flora_tile_vis = rb_data.is_valid() && !copy_canvas && RendererRD::FloraTileVis::is_supported(rb, is_reflection_probe, use_msaa);
+		const bool flora_desktop_compute = use_flora_tile_vis && rb->is_flora_desktop_tile_compute();
+		const bool flora_has_velocity = use_flora_tile_vis && motion_vectors_required && !has_override_velocity;
+		const bool use_raw_color = run_taau && !separate_transparents && !flora_desktop_compute;
+		bool velocity_cleared_by_flora_subpass = false;
+
+		RID main_fb = rb_data->get_main_multipass_fb(use_raw_color, use_flora_tile_vis, flora_desktop_compute, flora_has_velocity);
 		RD::FramebufferFormatID main_fb_fmt = RD::get_singleton()->framebuffer_get_format(main_fb);
 
 		Color cc = clear_color * inverse_luminance_multiplier;
 		cc.a = 0.0f;
 		Vector<Color> clears = {
-			cc, // Att 0: SceneColor
-			Color(0, 0, 0, 0), // Att 1: GBuf0
-			Color(0.5f, 0.5f, 0, 0), // Att 2: GBuf1
-			Color(1, 0, 0, 0), // Att 3: GBuf2 (a=0 -> invalid/sky flag!)
-			Color(0, 0, 0, 0), // Att 4: GBufDepth (0.0 Reversed-Z far)
+			cc, // Color 0: SceneColor
+			Color(0, 0, 0, 0), // Color 1: GBuf0
+			Color(0.5f, 0.5f, 0, 0), // Color 2: GBuf1
+			Color(1, 0, 0, 0), // Color 3: GBuf2 (a=0 -> invalid/sky flag!)
+			Color(0, 0, 0, 0), // Color 4: GBufDepth (0.0 Reversed-Z far)
 		};
 		uint32_t clear_flags = (load_color ? 0u : uint32_t(RD::DRAW_CLEAR_COLOR_0)) | RD::DRAW_CLEAR_COLOR_1 | RD::DRAW_CLEAR_COLOR_2 | RD::DRAW_CLEAR_COLOR_3 | RD::DRAW_CLEAR_COLOR_4 | RD::DRAW_CLEAR_DEPTH;
+		if (use_flora_tile_vis) {
+			clear_flags |= RD::DRAW_CLEAR_STENCIL | RD::DRAW_CLEAR_COLOR_5;
+			clears.push_back(Color(0, 0, 0, 0)); // Color 5: FloraVisID (R32_UINT -> 0u)
+			if (flora_has_velocity && !flora_desktop_compute) {
+				clear_flags |= RD::DRAW_CLEAR_COLOR_6;
+				clears.push_back(Color(-1.0f, -1.0f, 0.0f, 0.0f)); // Color 6: Velocity static-camera sentinel
+			}
+		}
 
 		RD::DrawListID draw_list = RD::get_singleton()->draw_list_begin(main_fb, clear_flags, clears, 0.0f, 0, p_render_data->render_region, RDD::BreadcrumbMarker::OPAQUE_PASS);
 
@@ -1431,7 +1521,7 @@ void RenderAngeUnified::_render_scene(RenderDataRD *p_render_data, const Color &
 		}
 
 		// Subpass 1: Single-Pass On-Chip Deferred Tile Lighting
-		RD::get_singleton()->draw_list_switch_to_next_pass();
+		draw_list = RD::get_singleton()->draw_list_switch_to_next_pass();
 		if (render_list[RENDER_LIST_OPAQUE].elements.size() > 0) {
 			SceneShaderAngeUnified::ShaderSpecialization tile_spec = base_specialization;
 			tile_spec.reflection_probes = SceneShaderAngeUnified::shader_count_for(p_render_data->reflection_probes->size());
@@ -1457,29 +1547,93 @@ void RenderAngeUnified::_render_scene(RenderDataRD *p_render_data, const Color &
 			RD::get_singleton()->draw_list_draw(draw_list, false, 1u, 3u);
 		}
 
-		// Subpass 2: Sky + Custom-Light Forward Escape Hatch + Merged Transparents
-		RD::get_singleton()->draw_list_switch_to_next_pass();
-		if (render_list[RENDER_LIST_CUSTOM_FORWARD].elements.size() > 0) {
-			RID rp_cf_set = _setup_render_pass_uniform_set(RENDER_LIST_CUSTOM_FORWARD, p_render_data, is_multiview, radiance_texture, samplers, false);
-			RenderListParameters params(render_list[RENDER_LIST_CUSTOM_FORWARD].elements.ptr(), render_list[RENDER_LIST_CUSTOM_FORWARD].element_info.ptr(), render_list[RENDER_LIST_CUSTOM_FORWARD].elements.size(), reverse_cull, PASS_MODE_COLOR, rp_cf_set, base_specialization, get_debug_draw_mode() == RSE::VIEWPORT_DEBUG_DRAW_WIREFRAME, Vector2(), p_render_data->scene_data->lod_distance_multiplier, p_render_data->scene_data->screen_mesh_lod_threshold, p_render_data->scene_data->view_count, 0, true);
-			params.framebuffer_format = main_fb_fmt;
-			params.subpass = 2;
-			_render_list(draw_list, main_fb_fmt, &params, 0, params.element_count);
-		}
+		if (use_flora_tile_vis && flora_desktop_compute) {
+			// Subpass 2: Flora VisBuffer + Stencil 0x80, then close RenderPass for Desktop 8x8 Tile Compute Resolve:
+			RD::get_singleton()->draw_command_begin_label("Flora Subpass Vis");
+			draw_list = RD::get_singleton()->draw_list_switch_to_next_pass();
+			rb->get_flora_subpass_vis_callback().call(int64_t(draw_list), int64_t(main_fb_fmt), int64_t(RD::get_singleton()->draw_list_get_current_pass()), p_render_data);
+			RD::get_singleton()->draw_command_end_label();
+			RD::get_singleton()->draw_list_end();
 
-		if (draw_sky || draw_sky_fog_only) {
-			sky.draw_sky(draw_list, rb, p_render_data->environment, main_fb, time, inverse_luminance_multiplier, sky_brightness_multiplier);
-		}
+			if (flora_has_velocity) {
+				RID mv_fb = rb_data->get_motion_vectors_fb();
+				if (mv_fb.is_valid()) {
+					Vector<Color> mv_clear = { Color(-1.0f, -1.0f, 0.0f, 0.0f) };
+					RD::get_singleton()->draw_list_begin(mv_fb, RD::DRAW_CLEAR_COLOR_0, mv_clear);
+					RD::get_singleton()->draw_list_end();
+					velocity_cleared_by_flora_subpass = true;
+				}
+			}
 
-		if (!separate_transparents && render_list[RENDER_LIST_ALPHA].elements.size() > 0) {
-			RID rp_alpha_set = _setup_render_pass_uniform_set(RENDER_LIST_ALPHA, p_render_data, is_multiview, radiance_texture, samplers, false);
-			RenderListParameters params(render_list[RENDER_LIST_ALPHA].elements.ptr(), render_list[RENDER_LIST_ALPHA].element_info.ptr(), render_list[RENDER_LIST_ALPHA].elements.size(), reverse_cull, PASS_MODE_COLOR_TRANSPARENT, rp_alpha_set, base_specialization, get_debug_draw_mode() == RSE::VIEWPORT_DEBUG_DRAW_WIREFRAME, Vector2(), p_render_data->scene_data->lod_distance_multiplier, p_render_data->scene_data->screen_mesh_lod_threshold, p_render_data->scene_data->view_count, 0, true);
-			params.framebuffer_format = main_fb_fmt;
-			params.subpass = 2;
-			_render_list(draw_list, main_fb_fmt, &params, 0, params.element_count);
-		}
+			RD::get_singleton()->draw_command_begin_label("Flora Tile Compute Resolve");
+			rb->get_flora_subpass_resolve_callback().call(int64_t(0), int64_t(0), int64_t(-1), p_render_data, false, flora_has_velocity);
+			RD::get_singleton()->draw_command_end_label();
 
-		RD::get_singleton()->draw_list_end();
+			if (render_list[RENDER_LIST_CUSTOM_FORWARD].elements.size() > 0 || draw_sky || draw_sky_fog_only || (!separate_transparents && render_list[RENDER_LIST_ALPHA].elements.size() > 0)) {
+				RID post_fb = rb_data->get_single_forward_fb(false);
+				RD::FramebufferFormatID post_fmt = RD::get_singleton()->framebuffer_get_format(post_fb);
+				RD::DrawListID pdl = RD::get_singleton()->draw_list_begin(post_fb, RD::DRAW_DEFAULT_ALL, Vector<Color>(), 1.0f, 0, p_render_data->render_region);
+				if (render_list[RENDER_LIST_CUSTOM_FORWARD].elements.size() > 0) {
+					RID rp_cf_set = _setup_render_pass_uniform_set(RENDER_LIST_CUSTOM_FORWARD, p_render_data, is_multiview, radiance_texture, samplers, false);
+					RenderListParameters params(render_list[RENDER_LIST_CUSTOM_FORWARD].elements.ptr(), render_list[RENDER_LIST_CUSTOM_FORWARD].element_info.ptr(), render_list[RENDER_LIST_CUSTOM_FORWARD].elements.size(), reverse_cull, PASS_MODE_COLOR, rp_cf_set, base_specialization, get_debug_draw_mode() == RSE::VIEWPORT_DEBUG_DRAW_WIREFRAME, Vector2(), p_render_data->scene_data->lod_distance_multiplier, p_render_data->scene_data->screen_mesh_lod_threshold, p_render_data->scene_data->view_count, 0, true);
+					params.framebuffer_format = post_fmt;
+					params.subpass = 0;
+					_render_list(pdl, post_fmt, &params, 0, params.element_count);
+				}
+				if (draw_sky || draw_sky_fog_only) {
+					sky.draw_sky(pdl, rb, p_render_data->environment, post_fb, time, inverse_luminance_multiplier, sky_brightness_multiplier);
+				}
+				if (!separate_transparents && render_list[RENDER_LIST_ALPHA].elements.size() > 0) {
+					RID rp_alpha_set = _setup_render_pass_uniform_set(RENDER_LIST_ALPHA, p_render_data, is_multiview, radiance_texture, samplers, false);
+					RenderListParameters params(render_list[RENDER_LIST_ALPHA].elements.ptr(), render_list[RENDER_LIST_ALPHA].element_info.ptr(), render_list[RENDER_LIST_ALPHA].elements.size(), reverse_cull, PASS_MODE_COLOR_TRANSPARENT, rp_alpha_set, base_specialization, get_debug_draw_mode() == RSE::VIEWPORT_DEBUG_DRAW_WIREFRAME, Vector2(), p_render_data->scene_data->lod_distance_multiplier, p_render_data->scene_data->screen_mesh_lod_threshold, p_render_data->scene_data->view_count, 0, true);
+					params.framebuffer_format = post_fmt;
+					params.subpass = 0;
+					_render_list(pdl, post_fmt, &params, 0, params.element_count);
+				}
+				RD::get_singleton()->draw_list_end();
+			}
+		} else {
+			if (use_flora_tile_vis) {
+				// Subpass 2: Flora On-Chip Visibility Buffer + Stencil 0x80
+				RD::get_singleton()->draw_command_begin_label("Flora Subpass Vis");
+				draw_list = RD::get_singleton()->draw_list_switch_to_next_pass();
+				rb->get_flora_subpass_vis_callback().call(int64_t(draw_list), int64_t(main_fb_fmt), int64_t(RD::get_singleton()->draw_list_get_current_pass()), p_render_data);
+				RD::get_singleton()->draw_command_end_label();
+
+				// Subpass 3: Flora Single-Sample Visible-Only On-Chip Resolve (subpassLoad + Early-Stencil == 0x80)
+				RD::get_singleton()->draw_command_begin_label("Flora Subpass Resolve");
+				draw_list = RD::get_singleton()->draw_list_switch_to_next_pass();
+				rb->get_flora_subpass_resolve_callback().call(int64_t(draw_list), int64_t(main_fb_fmt), int64_t(RD::get_singleton()->draw_list_get_current_pass()), p_render_data, false, flora_has_velocity);
+				RD::get_singleton()->draw_command_end_label();
+				velocity_cleared_by_flora_subpass = flora_has_velocity;
+			}
+
+			// Final Subpass (2, or 4 with FloraTileVis): Sky + Custom-Light Forward Escape Hatch + Merged Transparents
+			draw_list = RD::get_singleton()->draw_list_switch_to_next_pass();
+			const uint32_t forward_subpass = RD::get_singleton()->draw_list_get_current_pass();
+
+			if (render_list[RENDER_LIST_CUSTOM_FORWARD].elements.size() > 0) {
+				RID rp_cf_set = _setup_render_pass_uniform_set(RENDER_LIST_CUSTOM_FORWARD, p_render_data, is_multiview, radiance_texture, samplers, false);
+				RenderListParameters params(render_list[RENDER_LIST_CUSTOM_FORWARD].elements.ptr(), render_list[RENDER_LIST_CUSTOM_FORWARD].element_info.ptr(), render_list[RENDER_LIST_CUSTOM_FORWARD].elements.size(), reverse_cull, PASS_MODE_COLOR, rp_cf_set, base_specialization, get_debug_draw_mode() == RSE::VIEWPORT_DEBUG_DRAW_WIREFRAME, Vector2(), p_render_data->scene_data->lod_distance_multiplier, p_render_data->scene_data->screen_mesh_lod_threshold, p_render_data->scene_data->view_count, 0, true);
+				params.framebuffer_format = main_fb_fmt;
+				params.subpass = forward_subpass;
+				_render_list(draw_list, main_fb_fmt, &params, 0, params.element_count);
+			}
+
+			if (draw_sky || draw_sky_fog_only) {
+				sky.draw_sky(draw_list, rb, p_render_data->environment, main_fb, time, inverse_luminance_multiplier, sky_brightness_multiplier);
+			}
+
+			if (!separate_transparents && render_list[RENDER_LIST_ALPHA].elements.size() > 0) {
+				RID rp_alpha_set = _setup_render_pass_uniform_set(RENDER_LIST_ALPHA, p_render_data, is_multiview, radiance_texture, samplers, false);
+				RenderListParameters params(render_list[RENDER_LIST_ALPHA].elements.ptr(), render_list[RENDER_LIST_ALPHA].element_info.ptr(), render_list[RENDER_LIST_ALPHA].elements.size(), reverse_cull, PASS_MODE_COLOR_TRANSPARENT, rp_alpha_set, base_specialization, get_debug_draw_mode() == RSE::VIEWPORT_DEBUG_DRAW_WIREFRAME, Vector2(), p_render_data->scene_data->lod_distance_multiplier, p_render_data->scene_data->screen_mesh_lod_threshold, p_render_data->scene_data->view_count, 0, true);
+				params.framebuffer_format = main_fb_fmt;
+				params.subpass = forward_subpass;
+				_render_list(draw_list, main_fb_fmt, &params, 0, params.element_count);
+			}
+
+			RD::get_singleton()->draw_list_end();
+		}
 
 		// Handle separate transparent pass when SCREEN_TEXTURE / DEPTH_TEXTURE refraction is used:
 		if (separate_transparents) {
@@ -1510,8 +1664,37 @@ void RenderAngeUnified::_render_scene(RenderDataRD *p_render_data, const Color &
 				_render_list(adl, single_fmt, &params, 0, params.element_count);
 				RD::get_singleton()->draw_list_end();
 			}
-			if (run_taau) {
-				copy_effects->copy_to_fb_rect(rb->get_internal_texture(), FramebufferCacheRD::get_singleton()->get_cache(rb_data->raw_scene_color), Rect2i(Point2i(), screen_size));
+		}
+
+		if (run_taau && !use_raw_color) {
+			copy_effects->copy_to_fb_rect(rb->get_internal_texture(), FramebufferCacheRD::get_singleton()->get_cache(rb_data->raw_scene_color), Rect2i(Point2i(), screen_size));
+		}
+
+		// Sparse dynamic motion vectors (0 cost for static terrain/buildings; (-1, -1) sentinel derived inline by MobileTAAU):
+		if (rb_data.is_valid() && motion_vectors_required && !has_override_velocity && !use_msaa) {
+			const bool need_clear = !velocity_cleared_by_flora_subpass;
+			const bool need_draw = scene_state.has_dynamic_opaque_motion;
+			if (need_clear || need_draw) {
+				RID mv_fb = rb_data->get_motion_vectors_fb();
+				if (mv_fb.is_valid()) {
+					RD::get_singleton()->draw_command_begin_label("Render Dynamic Motion Vectors");
+					Vector<Color> mv_clear;
+					BitField<RD::DrawFlags> mv_flags = RD::DRAW_DEFAULT_ALL;
+					if (need_clear) {
+						mv_clear.push_back(Color(-1.0f, -1.0f, 0.0f, 0.0f));
+						mv_flags = RD::DRAW_CLEAR_COLOR_0;
+					}
+					if (need_draw) {
+						RID mv_rp_set = _setup_render_pass_uniform_set(RENDER_LIST_OPAQUE, nullptr, is_multiview, RID(), samplers);
+						RenderListParameters mv_params(render_list[RENDER_LIST_OPAQUE].elements.ptr(), render_list[RENDER_LIST_OPAQUE].element_info.ptr(), render_list[RENDER_LIST_OPAQUE].elements.size(), reverse_cull, PASS_MODE_MOTION_VECTORS, mv_rp_set, base_specialization, false, Vector2(), p_render_data->scene_data->lod_distance_multiplier, p_render_data->scene_data->screen_mesh_lod_threshold, p_render_data->scene_data->view_count);
+						mv_params.dynamic_motion_only = true;
+						_render_list_with_draw_list(&mv_params, mv_fb, mv_flags, mv_clear, 0.0f, 0u, p_render_data->render_region);
+					} else {
+						RD::get_singleton()->draw_list_begin(mv_fb, mv_flags, mv_clear, 0.0f, 0u, p_render_data->render_region);
+						RD::get_singleton()->draw_list_end();
+					}
+					RD::get_singleton()->draw_command_end_label();
+				}
 			}
 		}
 
@@ -1543,6 +1726,14 @@ void RenderAngeUnified::_render_scene(RenderDataRD *p_render_data, const Color &
 	if (!is_reflection_probe && rb_data.is_valid()) {
 		if (ce_has_post_transparent) {
 			_process_compositor_effects(RSE::COMPOSITOR_EFFECT_CALLBACK_TYPE_POST_TRANSPARENT, p_render_data);
+		}
+		if (using_engine_taau && mobile_taau) {
+			RD::get_singleton()->draw_command_begin_label("Mobile TAAU");
+			mobile_taau->process(rb,
+					p_render_data->scene_data->cam_projection, p_render_data->scene_data->cam_transform,
+					p_render_data->scene_data->prev_cam_projection, p_render_data->scene_data->prev_cam_transform,
+					p_render_data->scene_data->taa_jitter);
+			RD::get_singleton()->draw_command_end_label();
 		}
 		_render_buffers_post_process_and_tonemap(p_render_data, use_msaa);
 		_disable_clear_request(p_render_data);
@@ -1707,6 +1898,7 @@ void RenderAngeUnified::_render_shadow_append(RID p_framebuffer, const PagedArra
 	sp.element_from = from;
 	sp.element_count = count;
 	sp.flip_cull = flip_cull;
+	sp.flip_y = p_flip_y;
 	sp.pass_mode = pass_mode;
 	sp.screen_mesh_lod_threshold = scene_data.screen_mesh_lod_threshold;
 	sp.lod_distance_multiplier = scene_data.lod_distance_multiplier;
@@ -1715,6 +1907,9 @@ void RenderAngeUnified::_render_shadow_append(RID p_framebuffer, const PagedArra
 	sp.rect = p_rect;
 	sp.copy_from_pvsc_slice = p_copy_from_pvsc_slice;
 	sp.dst_pvsc_slice = p_dst_pvsc_slice;
+	sp.projection = p_projection;
+	sp.transform = p_transform;
+	sp.zfar = p_zfar;
 	scene_state.shadow_passes.push_back(sp);
 }
 
@@ -1729,8 +1924,10 @@ void RenderAngeUnified::_render_shadow_process() {
 	}
 }
 
-void RenderAngeUnified::_render_shadow_end() {
+void RenderAngeUnified::_render_shadow_end(Ref<RenderSceneBuffersRD> p_rb) {
 	RD *rd = RD::get_singleton();
+	const bool has_flora_shadow = p_rb.is_valid() && p_rb->is_flora_tile_vis_active() && p_rb->get_flora_shadow_callback().is_valid();
+
 	for (SceneState::ShadowPass &sp : scene_state.shadow_passes) {
 		if (sp.copy_from_pvsc_slice != 0xFFFFFFFFu && sp.dst_pvsc_slice != 0xFFFFFFFFu && sp.copy_from_pvsc_slice != sp.dst_pvsc_slice) {
 			RID src_slice = pvsc_shadows.get_slice_texture_view(sp.copy_from_pvsc_slice);
@@ -1741,6 +1938,19 @@ void RenderAngeUnified::_render_shadow_end() {
 		if (sp.pass_mode == PASS_MODE_RSM) {
 			Vector<Color> rsm_clear = { Color(0, 0, 0, 0), Color(0.5f, 0.5f, 0.5f, 0) };
 			_render_list_with_draw_list(&params, sp.framebuffer, RD::DRAW_CLEAR_ALL, rsm_clear, 0.0f, 0, sp.rect);
+		} else if (has_flora_shadow && sp.dst_pvsc_slice != 0xFFFFFFFFu && sp.pass_mode == PASS_MODE_SHADOW) {
+			RD::FramebufferFormatID fb_format = rd->framebuffer_get_format(sp.framebuffer);
+			params.framebuffer_format = fb_format;
+			RD::DrawListID dl = rd->draw_list_begin(sp.framebuffer, sp.clear_depth ? RD::DRAW_CLEAR_DEPTH : RD::DRAW_DEFAULT_ALL, Vector<Color>(), 0.0f, 0, sp.rect);
+			_render_list(dl, fb_format, &params, 0, params.element_count);
+			Projection flora_proj = sp.projection;
+			if (sp.flip_y) {
+				for (int c = 0; c < 4; c++) {
+					flora_proj.columns[c][1] = -flora_proj.columns[c][1];
+				}
+			}
+			p_rb->get_flora_shadow_callback().call(int64_t(dl), int64_t(fb_format), int32_t(1), sp.rect, flora_proj, sp.transform, sp.zfar);
+			rd->draw_list_end();
 		} else {
 			_render_list_with_draw_list(&params, sp.framebuffer, sp.clear_depth ? RD::DRAW_CLEAR_DEPTH : RD::DRAW_DEFAULT_ALL, Vector<Color>(), 0.0f, 0, sp.rect);
 		}
@@ -1956,6 +2166,7 @@ void RenderAngeUnified::_fill_render_list(RenderListType p_render_list, const Re
 		scene_state.used_depth_texture = false;
 		scene_state.used_lightmap = false;
 		scene_state.used_opaque_stencil = false;
+		scene_state.has_dynamic_opaque_motion = false;
 	}
 	uint32_t lightmap_captures_used = 0;
 
@@ -2032,6 +2243,14 @@ void RenderAngeUnified::_fill_render_list(RenderListType p_render_list, const Re
 				inst->gi_offset_cache = lightmap_captures_used++;
 				uses_lightmap = true;
 			}
+
+			bool transform_changed = inst->prev_transform_dirty;
+			bool has_mesh_instance = inst->mesh_instance.is_valid();
+			bool uses_particles = (inst->base_flags & INSTANCE_DATA_FLAG_PARTICLES) != 0;
+			bool is_multimesh_with_motion = !uses_particles && (inst->base_flags & INSTANCE_DATA_FLAG_MULTIMESH) && mesh_storage->_multimesh_uses_motion_vectors_offsets(inst->data->base);
+			if (transform_changed || has_mesh_instance || uses_particles || is_multimesh_with_motion) {
+				flags |= INSTANCE_DATA_FLAGS_DYNAMIC;
+			}
 		}
 		inst->flags_cache = flags;
 
@@ -2081,6 +2300,9 @@ void RenderAngeUnified::_fill_render_list(RenderListType p_render_list, const Re
 						render_list[RENDER_LIST_CUSTOM_FORWARD].add_element(surf);
 					} else {
 						rl->add_element(surf);
+					}
+					if ((inst->flags_cache & INSTANCE_DATA_FLAGS_DYNAMIC) || (surf->shader && surf->shader->uses_vertex)) {
+						scene_state.has_dynamic_opaque_motion = true;
 					}
 				}
 				if (force_alpha || (surf->flags & GeometryInstanceSurfaceDataCache::FLAG_PASS_ALPHA)) {
@@ -2199,6 +2421,11 @@ void RenderAngeUnified::_render_list_template(RenderingDevice::DrawListID p_draw
 		if (inst->instance_count == 0) {
 			continue;
 		}
+		if constexpr (p_pass_mode == PASS_MODE_MOTION_VECTORS) {
+			if (p_params->dynamic_motion_only && !(inst->flags_cache & INSTANCE_DATA_FLAGS_DYNAMIC) && !(surf->shader && surf->shader->uses_vertex)) {
+				continue;
+			}
+		}
 
 		SceneShaderAngeUnified::ShaderSpecialization pipeline_specialization = p_params->base_specialization;
 		pipeline_specialization.multimesh = bool(inst->flags_cache & INSTANCE_DATA_FLAG_MULTIMESH);
@@ -2295,7 +2522,7 @@ void RenderAngeUnified::_render_list_template(RenderingDevice::DrawListID p_draw
 				pipeline_key.version = SceneShaderAngeUnified::SHADER_VERSION_RSM_PASS;
 			} break;
 			case PASS_MODE_MOTION_VECTORS: {
-				pipeline_key.version = SceneShaderAngeUnified::SHADER_VERSION_MOTION_VECTORS_MULTIVIEW;
+				pipeline_key.version = p_params->view_count > 1 ? SceneShaderAngeUnified::SHADER_VERSION_MOTION_VECTORS_MULTIVIEW : SceneShaderAngeUnified::SHADER_VERSION_MOTION_VECTORS;
 			} break;
 		}
 
