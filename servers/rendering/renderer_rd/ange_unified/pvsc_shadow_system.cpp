@@ -28,13 +28,34 @@ static Basis build_stable_sun_basis(const Vector3 &p_dir_to_light) {
 	return Basis(x_axis, y_axis, z_axis);
 }
 
+static AABB build_ortho_shaft_aabb(const Transform3D &p_light_xform, float p_half_span, float p_z_extent) {
+	AABB shaft_aabb;
+	bool first_corner = true;
+	for (int cz = 0; cz < 2; cz++) {
+		for (int cy = 0; cy < 2; cy++) {
+			for (int cx = 0; cx < 2; cx++) {
+				const Vector3 lp(cx ? p_half_span : -p_half_span, cy ? p_half_span : -p_half_span, cz ? -p_z_extent : 0.0f);
+				const Vector3 wp = p_light_xform.xform(lp);
+				if (first_corner) {
+					shaft_aabb.position = wp;
+					shaft_aabb.size = Vector3();
+					first_corner = false;
+				} else {
+					shaft_aabb.expand_to(wp);
+				}
+			}
+		}
+	}
+	return shaft_aabb;
+}
+
 } // namespace
 
 uint64_t PvscShadowSystem::_hash_sun_direction(const Vector3 &p_sun_dir) {
-	// Quantize to ~0.12 degree steps so tiny floating-point jitter never invalidates cached static pages.
-	const int32_t qx = int32_t(Math::round(p_sun_dir.x * 512.0f));
-	const int32_t qy = int32_t(Math::round(p_sun_dir.y * 512.0f));
-	const int32_t qz = int32_t(Math::round(p_sun_dir.z * 512.0f));
+	// Quantize to ~0.06 degree steps so tiny floating-point jitter never invalidates cached static slices.
+	const int32_t qx = int32_t(Math::round(p_sun_dir.x * 1024.0f));
+	const int32_t qy = int32_t(Math::round(p_sun_dir.y * 1024.0f));
+	const int32_t qz = int32_t(Math::round(p_sun_dir.z * 1024.0f));
 	uint64_t h = uint64_t(uint32_t(qx)) * 73856093ull;
 	h ^= uint64_t(uint32_t(qy)) * 19349663ull;
 	h ^= uint64_t(uint32_t(qz)) * 83492791ull;
@@ -47,18 +68,19 @@ void PvscShadowSystem::initialize() {
 	}
 	RD *rd = RD::get_singleton();
 
-	// 1. Allocate 512x512 x 32 D16_UNORM Physical Shadow Page Pool (16 MiB total, 2^N aligned).
+	// 1. Allocate 1024x1024 x 8 D32_SFLOAT Seamless Shadow Pool (zero D16 quantization rings, 2^N aligned).
 	{
 		RD::TextureFormat tf;
-		tf.format = rd->texture_is_format_supported_for_usage(RD::DATA_FORMAT_D16_UNORM, RD::TEXTURE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT | RD::TEXTURE_USAGE_SAMPLING_BIT | RD::TEXTURE_USAGE_CAN_COPY_FROM_BIT | RD::TEXTURE_USAGE_CAN_COPY_TO_BIT)
-				? RD::DATA_FORMAT_D16_UNORM
-				: RD::DATA_FORMAT_D32_SFLOAT;
+		const uint32_t usage = RD::TEXTURE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT | RD::TEXTURE_USAGE_SAMPLING_BIT | RD::TEXTURE_USAGE_CAN_COPY_FROM_BIT | RD::TEXTURE_USAGE_CAN_COPY_TO_BIT;
+		tf.format = rd->texture_is_format_supported_for_usage(RD::DATA_FORMAT_D32_SFLOAT, usage)
+				? RD::DATA_FORMAT_D32_SFLOAT
+				: RD::DATA_FORMAT_D16_UNORM;
 		tf.width = ANGE_PVSC_PAGE_RES;
 		tf.height = ANGE_PVSC_PAGE_RES;
 		tf.texture_type = RD::TEXTURE_TYPE_2D_ARRAY;
 		tf.array_layers = ANGE_PVSC_POOL_PAGES;
 		tf.mipmaps = 1;
-		tf.usage_bits = RD::TEXTURE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT | RD::TEXTURE_USAGE_SAMPLING_BIT | RD::TEXTURE_USAGE_CAN_COPY_FROM_BIT | RD::TEXTURE_USAGE_CAN_COPY_TO_BIT;
+		tf.usage_bits = usage;
 		page_pool_texture = rd->texture_create(tf, RD::TextureView());
 
 		for (uint32_t s = 0; s < ANGE_PVSC_POOL_PAGES; s++) {
@@ -70,7 +92,7 @@ void PvscShadowSystem::initialize() {
 		}
 	}
 
-	// 2. Allocate 8x8 x 4 R32_UINT Virtual Page Table.
+	// 2. Allocate 2x2 x 4 R32_UINT Virtual Page Table (2^N aligned).
 	{
 		RD::TextureFormat tf;
 		tf.format = RD::DATA_FORMAT_R32_UINT;
@@ -156,9 +178,9 @@ void PvscShadowSystem::free() {
 }
 
 uint32_t PvscShadowSystem::_allocate_slice(uint64_t p_frame, bool p_for_dynamic) {
-	// Slices 0..23: Static cached pool; Slices 24..30: Dynamic Copy-On-Write active pool; Slice 31: Character Close-up.
-	const uint32_t begin_idx = p_for_dynamic ? 24u : 0u;
-	const uint32_t end_idx = p_for_dynamic ? ANGE_PVSC_CHAR_SLICE : 24u;
+	// Slices 0..3: Dedicated Static Cached Rings; Slices 4..6: Dynamic Copy-On-Write Overlays; Slice 7: Character Close-Up.
+	const uint32_t begin_idx = p_for_dynamic ? 4u : 0u;
+	const uint32_t end_idx = p_for_dynamic ? ANGE_PVSC_CHAR_SLICE : 4u;
 
 	uint32_t best_idx = begin_idx;
 	uint64_t oldest_frame = UINT64_MAX;
@@ -167,7 +189,6 @@ uint32_t PvscShadowSystem::_allocate_slice(uint64_t p_frame, bool p_for_dynamic)
 			best_idx = s;
 			break;
 		}
-		// Never evict a slice already claimed by an active page in the current frame!
 		if (pool_slots[s].last_used_frame < p_frame && pool_slots[s].last_used_frame < oldest_frame) {
 			oldest_frame = pool_slots[s].last_used_frame;
 			best_idx = s;
@@ -186,6 +207,9 @@ void PvscShadowSystem::clear_all_pages(AngeUnifiedParamsUBO &r_ubo) {
 	r_ubo.pvsc_params0[2] = -1.0f;
 	r_ubo.pvsc_params0[3] = 0.0f;
 	r_ubo.pvsc_sun_dir_pad[3] = 0.0f;
+	for (uint32_t r = 0; r < ANGE_PVSC_RING_COUNT; r++) {
+		r_ubo.pvsc_ring_center_inv_span[r][3] = -1.0f;
+	}
 }
 
 void PvscShadowSystem::plan_directional_pages(
@@ -195,7 +219,9 @@ void PvscShadowSystem::plan_directional_pages(
 		const Vector3 &p_sun_dir_to_light,
 		float p_max_shadow_distance,
 		float p_soft_filter_radius,
+		float p_shadow_bias,
 		float p_normal_bias,
+		float p_sun_angular_tan,
 		bool p_has_dynamic_casters_near,
 		const AABB *p_character_focus_aabb,
 		AngeUnifiedParamsUBO &r_ubo,
@@ -208,14 +234,21 @@ void PvscShadowSystem::plan_directional_pages(
 	const Vector3 sun_dir = p_sun_dir_to_light.normalized();
 	const uint64_t sun_sig = _hash_sun_direction(sun_dir);
 	const Basis sun_basis = build_stable_sun_basis(sun_dir);
-	const float max_dist = CLAMP(p_max_shadow_distance, 16.0f, 512.0f);
+	const float near_budget = CLAMP(p_max_shadow_distance, 20.0f, 512.0f);
+	// Keep tall architectural landmarks & canyon walls shadowed cleanly out to vista range
+	// at zero steady-state draw cost thanks to cached outer static rings!
+	const float far_shadow_dist = MAX(near_budget * 2.5f, 96.0f);
 
-	// 4 Concentric Light-Space Snapped Rings (2x2 pages x 512^2 = 1024^2 per ring -> 16 active pages <= 24 static pool!):
+	// 4 Concentric Light-Space Texel-Snapped Seamless 1024x1024 D32_SFLOAT Rings:
+	//   Ring 0: ~13-18m (1.3cm/texel ultra-crisp near shadow)
+	//   Ring 1: ~36-52m (3.5cm/texel mid-ground vehicles & structures)
+	//   Ring 2: ~96-128m (9.3cm/texel tall towers, cliffs & trees)
+	//   Ring 3: ~216-280m (cached far-vista silhouettes)
 	const float base_spans[ANGE_PVSC_RING_COUNT] = {
-		MIN(20.0f, max_dist * 0.25f),
-		MIN(56.0f, max_dist * 0.65f),
-		MIN(128.0f, max_dist * 1.25f),
-		max_dist * 2.2f
+		CLAMP(near_budget * 0.42f, 12.0f, 20.0f),
+		CLAMP(near_budget * 1.15f, 36.0f, 56.0f),
+		CLAMP(far_shadow_dist * 1.05f, 96.0f, 144.0f),
+		CLAMP(far_shadow_dist * 2.25f, 192.0f, 320.0f),
 	};
 
 	r_ubo.pvsc_params0[0] = 1.0f / float(ANGE_PVSC_PAGE_RES);
@@ -223,14 +256,19 @@ void PvscShadowSystem::plan_directional_pages(
 	r_ubo.pvsc_params0[2] = -1.0f;
 	r_ubo.pvsc_params0[3] = float(ANGE_PVSC_RING_COUNT);
 
-	r_ubo.pvsc_params1[0] = CLAMP(p_soft_filter_radius, 0.75f, 3.5f);
-	r_ubo.pvsc_params1[1] = 0.28f; // 28cm screen-space depth contact micro-shadow
-	r_ubo.pvsc_params1[2] = MAX(p_normal_bias, 0.015f);
-	r_ubo.pvsc_params1[3] = max_dist;
+	r_ubo.pvsc_params1[0] = CLAMP(p_soft_filter_radius, 1.15f, 4.0f);
+	r_ubo.pvsc_params1[1] = 0.32f; // 32cm screen-space jittered contact micro-shadow
+	r_ubo.pvsc_params1[2] = CLAMP(p_normal_bias, 0.65f, 2.5f); // texel-relative perpendicular normal bias scale
+	r_ubo.pvsc_params1[3] = far_shadow_dist;
 
 	r_ubo.pvsc_sun_dir_pad[0] = sun_dir.x;
 	r_ubo.pvsc_sun_dir_pad[1] = sun_dir.y;
 	r_ubo.pvsc_sun_dir_pad[2] = sun_dir.z;
+
+	r_ubo.cloud_shadow_origin_inv_span[0] = 0.003125f; // default char texel size (overwritten below if char active)
+	r_ubo.cloud_shadow_origin_inv_span[1] = 1.0f / 64.0f; // default char inv_z_extent
+	r_ubo.cloud_shadow_origin_inv_span[2] = CLAMP(p_shadow_bias, 0.002f, 0.15f);
+	r_ubo.cloud_shadow_origin_inv_span[3] = CLAMP(p_sun_angular_tan, 0.018f, 0.085f);
 
 	const Vector3 cam_origin = p_cam_transform.origin;
 	const Vector3 cam_fwd = -p_cam_transform.basis.get_column(Vector3::AXIS_Z).normalized();
@@ -238,21 +276,11 @@ void PvscShadowSystem::plan_directional_pages(
 	Projection flip_bias;
 	flip_bias.set_light_bias();
 	Projection depth_correction;
-	depth_correction.set_depth_correction(false, true, false); // Maps OpenGL Z [-1..1] -> [+1..-1], then flip_bias -> [1..0] matching shadow pass!
+	depth_correction.set_depth_correction(false, true, false); // Reversed-Z [1..0] matching COMPARE_OP_GREATER shadow pass
 
-	// Reset per-frame final virtual page table & dynamic overlays.
-	for (uint32_t s = 24; s < ANGE_PVSC_CHAR_SLICE; s++) {
+	for (uint32_t s = 4u; s < ANGE_PVSC_CHAR_SLICE; s++) {
 		pool_slots[s].is_dynamic_overlay = false;
 	}
-	for (uint32_t r = 0; r < ANGE_PVSC_RING_COUNT; r++) {
-		for (uint32_t y = 0; y < ANGE_PVSC_PAGE_GRID; y++) {
-			for (uint32_t x = 0; x < ANGE_PVSC_PAGE_GRID; x++) {
-				final_slice_table[r][y][x] = 0xFFFFFFFFu;
-			}
-		}
-	}
-
-	uint32_t static_renders_budget = (current_sun_signature == 0) ? 24u : 8u;
 	current_sun_signature = sun_sig;
 
 	const Vector3 axis_x = sun_basis.get_column(Vector3::AXIS_X);
@@ -260,150 +288,118 @@ void PvscShadowSystem::plan_directional_pages(
 	const Vector3 axis_z = sun_basis.get_column(Vector3::AXIS_Z);
 
 	for (uint32_t r = 0; r < ANGE_PVSC_RING_COUNT; r++) {
-		const float span = MAX(base_spans[r], 8.0f);
-		const float page_world_span = span / float(ANGE_PVSC_PAGE_GRID);
-		// Snap ring center in light-space (X_light, Y_light) to exact multiples of page_world_span
-		// so every 512x512 page stays 100% world-locked (zero sub-texel shimmer and 100% scroll reuse)!
-		const float lead = (r == 0) ? 3.5f : span * 0.18f;
+		const float span = base_spans[r];
+		const float texel_world_m = span / float(ANGE_PVSC_PAGE_RES);
+		// Snap ring center to 32-texel light-space quanta (2^5 texels):
+		//   1) Zero sub-texel shadow edge shimmer during camera rotation/movement,
+		//   2) Cached static slices 0..3 stay valid across tens of frames of player travel!
+		const float snap_quantum = texel_world_m * 32.0f;
+		const float lead = (r == 0) ? 4.2f : ((r == 1) ? 9.5f : span * 0.16f);
 		const Vector3 focus = cam_origin + cam_fwd * lead;
-		const int32_t center_ix = int32_t(Math::floor(axis_x.dot(focus) / page_world_span + 0.5f));
-		const int32_t center_iy = int32_t(Math::floor(axis_y.dot(focus) / page_world_span + 0.5f));
+		const int32_t center_ix = int32_t(Math::floor(axis_x.dot(focus) / snap_quantum + 0.5f));
+		const int32_t center_iy = int32_t(Math::floor(axis_y.dot(focus) / snap_quantum + 0.5f));
 		const int32_t center_iz = int32_t(Math::floor(axis_z.dot(cam_origin) / 32.0f + 0.5f));
-		const Vector3 ring_center = axis_x * (float(center_ix) * page_world_span) + axis_y * (float(center_iy) * page_world_span) + axis_z * (float(center_iz) * 32.0f);
+		const Vector3 ring_center = axis_x * (float(center_ix) * snap_quantum) + axis_y * (float(center_iy) * snap_quantum) + axis_z * (float(center_iz) * 32.0f);
 
-		r_ubo.pvsc_ring_center_inv_span[r][0] = ring_center.x;
-		r_ubo.pvsc_ring_center_inv_span[r][1] = ring_center.z;
-		r_ubo.pvsc_ring_center_inv_span[r][2] = span;
-		r_ubo.pvsc_ring_center_inv_span[r][3] = 1.0f / span;
-
-		const float z_extent = MAX(span * 2.5f, 256.0f);
+		const float z_extent = CLAMP(span * 2.4f, 96.0f, 320.0f);
 		const Transform3D ring_light_xform(sun_basis, ring_center + sun_dir * (z_extent * 0.5f));
 		Projection ring_ortho;
 		ring_ortho.set_orthogonal(-span * 0.5f, span * 0.5f, -span * 0.5f, span * 0.5f, 0.0f, z_extent);
 		const Projection ring_uv_matrix = flip_bias * depth_correction * ring_ortho * Projection(ring_light_xform.affine_inverse());
 		store_projection_std140(ring_uv_matrix, r_ubo.pvsc_ring_matrices[r]);
 
-		const int half_grid = int(ANGE_PVSC_PAGE_GRID / 2);
-		for (int py = 0; py < int(ANGE_PVSC_PAGE_GRID); py++) {
-			for (int px = 0; px < int(ANGE_PVSC_PAGE_GRID); px++) {
-				const int32_t world_px = center_ix - half_grid + px;
-				const int32_t world_py = center_iy - half_grid + py;
+		const AABB shaft_aabb = build_ortho_shaft_aabb(ring_light_xform, span * 0.5f, z_extent);
 
-				const float u0 = (float(px) / float(ANGE_PVSC_PAGE_GRID) - 0.5f) * span;
-				const float u1 = (float(px + 1) / float(ANGE_PVSC_PAGE_GRID) - 0.5f) * span;
-				const float v0 = (float(py) / float(ANGE_PVSC_PAGE_GRID) - 0.5f) * span;
-				const float v1 = (float(py + 1) / float(ANGE_PVSC_PAGE_GRID) - 0.5f) * span;
+		// Dedicated static cache slot `r` (0..3) never evicts other rings!
+		const uint32_t static_slice = r;
+		PhysicalPageSlot &slot = pool_slots[static_slice];
+		const bool cache_hit = slot.valid_static &&
+				slot.ring == r &&
+				slot.world_page_x == center_ix &&
+				slot.world_page_y == center_iy &&
+				slot.world_snap_z == center_iz &&
+				slot.sun_signature == sun_sig;
 
-				Transform3D page_light_xform = ring_light_xform;
-				Projection page_proj;
-				page_proj.set_orthogonal(u0, u1, v0, v1, 0.0f, z_extent);
+		slot.ring = r;
+		slot.world_page_x = center_ix;
+		slot.world_page_y = center_iy;
+		slot.world_snap_z = center_iz;
+		slot.last_used_frame = p_frame;
 
-				AABB shaft_aabb;
-				bool first_corner = true;
-				for (int cz = 0; cz < 2; cz++) {
-					for (int cy = 0; cy < 2; cy++) {
-						for (int cx = 0; cx < 2; cx++) {
-							const Vector3 lp(cx ? u1 : u0, cy ? v1 : v0, cz ? -z_extent : 0.0f);
-							const Vector3 wp = page_light_xform.xform(lp);
-							if (first_corner) {
-								shaft_aabb.position = wp;
-								shaft_aabb.size = Vector3();
-								first_corner = false;
-							} else {
-								shaft_aabb.expand_to(wp);
-							}
-						}
-					}
-				}
+		if (!cache_hit) {
+			slot.valid_static = true;
+			slot.sun_signature = sun_sig;
 
-				uint32_t static_slice = 0xFFFFFFFFu;
-				for (uint32_t s = 0; s < 24u; s++) {
-					const PhysicalPageSlot &cand = pool_slots[s];
-					if (cand.valid_static && cand.ring == r && cand.world_page_x == world_px && cand.world_page_y == world_py && cand.world_snap_z == center_iz) {
-						static_slice = s;
-						break;
-					}
-				}
+			PageRenderJob job;
+			job.ring = r;
+			job.physical_slice = static_slice;
+			job.static_only = true;
+			job.projection = ring_ortho;
+			job.light_transform = ring_light_xform;
+			job.world_bounds = shaft_aabb;
+			job.slice_framebuffer = slice_framebuffers[static_slice];
+			r_jobs.push_back(job);
+		}
 
-				bool needs_static_render = false;
-				if (static_slice == 0xFFFFFFFFu) {
-					static_slice = _allocate_slice(p_frame, false);
-					needs_static_render = true;
-				} else if (pool_slots[static_slice].sun_signature != sun_sig && static_renders_budget > 0) {
-					needs_static_render = true;
-					static_renders_budget--;
-				}
+		uint32_t resolved_slice = static_slice;
+		// Copy-On-Write dynamic overlay for Ring 0 & Ring 1 when dynamic casters are nearby:
+		if (p_has_dynamic_casters_near && r <= 1u) {
+			const uint32_t dyn_slice = 4u + r; // Slice 4 for Ring 0, Slice 5 for Ring 1
+			pool_slots[dyn_slice].is_dynamic_overlay = true;
+			pool_slots[dyn_slice].last_used_frame = p_frame;
 
-				PhysicalPageSlot &slot = pool_slots[static_slice];
-				slot.ring = r;
-				slot.world_page_x = world_px;
-				slot.world_page_y = world_py;
-				slot.world_snap_z = center_iz;
-				slot.last_used_frame = p_frame;
+			PageRenderJob dyn_job;
+			dyn_job.ring = r;
+			dyn_job.physical_slice = dyn_slice;
+			dyn_job.copy_from_static_slice = static_slice;
+			dyn_job.dynamic_only = true;
+			dyn_job.projection = ring_ortho;
+			dyn_job.light_transform = ring_light_xform;
+			dyn_job.world_bounds = shaft_aabb;
+			dyn_job.slice_framebuffer = slice_framebuffers[dyn_slice];
+			r_jobs.push_back(dyn_job);
+			resolved_slice = dyn_slice;
+		}
 
-				if (needs_static_render) {
-					slot.valid_static = true;
-					slot.sun_signature = sun_sig;
+		r_ubo.pvsc_ring_center_inv_span[r][0] = span;
+		r_ubo.pvsc_ring_center_inv_span[r][1] = texel_world_m;
+		r_ubo.pvsc_ring_center_inv_span[r][2] = 1.0f / z_extent;
+		r_ubo.pvsc_ring_center_inv_span[r][3] = float(resolved_slice);
 
-					PageRenderJob job;
-					job.ring = r;
-					job.page_x = uint32_t(px);
-					job.page_y = uint32_t(py);
-					job.physical_slice = static_slice;
-					job.static_only = true;
-					job.projection = page_proj;
-					job.light_transform = page_light_xform;
-					job.world_bounds = shaft_aabb;
-					job.slice_framebuffer = slice_framebuffers[static_slice];
-					r_jobs.push_back(job);
-				}
-
-				uint32_t resolved_slice = static_slice;
-				// Copy-On-Write dynamic overlay for Ring 0 pages when dynamic casters are active:
-				if (p_has_dynamic_casters_near && r == 0) {
-					const uint32_t dyn_slice = _allocate_slice(p_frame, true);
-					pool_slots[dyn_slice].is_dynamic_overlay = true;
-					pool_slots[dyn_slice].last_used_frame = p_frame;
-
-					PageRenderJob dyn_job;
-					dyn_job.ring = r;
-					dyn_job.page_x = uint32_t(px);
-					dyn_job.page_y = uint32_t(py);
-					dyn_job.physical_slice = dyn_slice;
-					dyn_job.copy_from_static_slice = static_slice;
-					dyn_job.dynamic_only = true;
-					dyn_job.projection = page_proj;
-					dyn_job.light_transform = page_light_xform;
-					dyn_job.world_bounds = shaft_aabb;
-					dyn_job.slice_framebuffer = slice_framebuffers[dyn_slice];
-					r_jobs.push_back(dyn_job);
-					resolved_slice = dyn_slice;
-				}
-
+		for (uint32_t py = 0; py < ANGE_PVSC_PAGE_GRID; py++) {
+			for (uint32_t px = 0; px < ANGE_PVSC_PAGE_GRID; px++) {
 				final_slice_table[r][py][px] = resolved_slice;
 			}
 		}
 	}
 
-	// Dedicated Character 2-4mm Close-Up Slice (Slice 31):
+	// Dedicated 1024x1024 D32_SFLOAT Character 3.1mm Close-Up Slice (Slice 7), light-space texel-snapped:
 	if (p_character_focus_aabb != nullptr && p_character_focus_aabb->size.length_squared() > 0.01f) {
-		const Vector3 char_center = p_character_focus_aabb->get_center();
-		const float char_span = CLAMP(MAX(p_character_focus_aabb->get_longest_axis_size() * 1.35f, 2.5f), 2.0f, 5.0f);
+		const float char_span = CLAMP(MAX(p_character_focus_aabb->get_longest_axis_size() * 1.65f, 3.2f), 2.5f, 5.5f);
+		const float char_texel = char_span / float(ANGE_PVSC_PAGE_RES);
+		const Vector3 raw_center = p_character_focus_aabb->get_center();
+		// Snap character ortho box in light-space X/Y to exact texel grid so idle character shadows never shimmer:
+		const float cx = Math::floor(axis_x.dot(raw_center) / char_texel + 0.5f) * char_texel;
+		const float cy = Math::floor(axis_y.dot(raw_center) / char_texel + 0.5f) * char_texel;
+		const float cz = Math::floor(axis_z.dot(raw_center) * 0.5f + 0.5f) * 2.0f;
+		const Vector3 char_center = axis_x * cx + axis_y * cy + axis_z * cz;
+
 		const float char_z = 64.0f;
 		const Transform3D char_light_xform(sun_basis, char_center + sun_dir * (char_z * 0.5f));
 		Projection char_ortho;
 		char_ortho.set_orthogonal(-char_span * 0.5f, char_span * 0.5f, -char_span * 0.5f, char_span * 0.5f, 0.0f, char_z);
-		const Projection char_proj = char_ortho;
-		const Projection char_uv_mat = flip_bias * depth_correction * char_proj * Projection(char_light_xform.affine_inverse());
+		const Projection char_uv_mat = flip_bias * depth_correction * char_ortho * Projection(char_light_xform.affine_inverse());
 		store_projection_std140(char_uv_mat, r_ubo.pvsc_char_matrix);
 		r_ubo.pvsc_params0[2] = float(ANGE_PVSC_CHAR_SLICE);
+		r_ubo.cloud_shadow_origin_inv_span[0] = char_texel;
+		r_ubo.cloud_shadow_origin_inv_span[1] = 1.0f / char_z;
 
 		PageRenderJob char_job;
 		char_job.physical_slice = ANGE_PVSC_CHAR_SLICE;
 		char_job.is_character_closeup = true;
-		char_job.projection = char_proj;
+		char_job.projection = char_ortho;
 		char_job.light_transform = char_light_xform;
-		char_job.world_bounds = p_character_focus_aabb->grow(char_span);
+		char_job.world_bounds = build_ortho_shaft_aabb(char_light_xform, char_span * 0.5f, char_z);
 		char_job.slice_framebuffer = slice_framebuffers[ANGE_PVSC_CHAR_SLICE];
 		r_jobs.push_back(char_job);
 	}

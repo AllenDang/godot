@@ -21,10 +21,10 @@ layout(set = 0, binding = 8, std140) uniform GiUpdateParams {
 	mat4 rsm_uv_to_world;
 	mat4 prev_view_proj;
 	mat4 prev_inv_view_proj;
-	vec4 cascade_origin_step[3]; // xyz = world min corner, w = probe spacing (1, 4, 16)
+	vec4 cascade_origin_step[3]; // xyz = world min corner, w = probe spacing
 	vec4 prev_cascade_origin_inv_step[3]; // xyz = prev world min corner, w = 1 / spacing
 	vec4 sun_dir_and_rsm_valid; // xyz = sun dir toward light, w = rsm_valid (1/0)
-	vec4 sun_color_and_hysteresis; // rgb = sun illuminance, w = temporal hysteresis (0 on first frame, 0.86 steady)
+	vec4 sun_color_and_hysteresis; // rgb = sun illuminance, w = temporal hysteresis
 	vec4 sky_top_and_prev_valid; // rgb = sky zenith irradiance, w = prev_screen_valid (1/0)
 	vec4 sky_ground_and_frame; // rgb = ground bounce base, w = frame_index
 	ivec4 slice_update_range; // x = z_slice_begin, y = z_slice_end, z = full_refresh, w = pad
@@ -71,33 +71,39 @@ void main() {
 
 	float rot = gi_hash13(vec3(gid) + vec3(params.sky_ground_and_frame.w * 0.173));
 
-	// Base dynamic sky + horizon hemisphere visibility
 	float sky_visibility = 1.0;
 	vec3 accum_irradiance = vec3(0.0);
 	vec3 accum_dir = vec3(0.0, 0.35, 0.0);
 
-	// 1. Gather multi-bounce sunlit surfels from the 128x128 Directional RSM:
+	// 1. Gather multi-bounce sunlit surfels & sky enclosure from the 128x128 Directional RSM:
 	if (params.sun_dir_and_rsm_valid.w > 0.5) {
 		vec4 probe_rsm_clip = params.rsm_world_to_uv * vec4(probe_pos, 1.0);
 		vec3 probe_rsm_uv = probe_rsm_clip.xyz / max(probe_rsm_clip.w, 1e-6);
 
-		// Estimate overhead canopy / roof occlusion directly from RSM height field!
+		// Multi-point overhead roof/tower/cliff sky enclosure check:
 		if (all(greaterThan(probe_rsm_uv.xy, vec2(0.02))) && all(lessThan(probe_rsm_uv.xy, vec2(0.98)))) {
-			float caster_d = textureLod(rsm_depth_tex, probe_rsm_uv.xy, 0.0).r;
-			vec4 caster_w = params.rsm_uv_to_world * vec4(probe_rsm_uv.xy * 2.0 - 1.0, caster_d, 1.0);
-			vec3 caster_pos = caster_w.xyz / max(caster_w.w, 1e-6);
-			// If sunlit surface is significantly above probe_pos along sun direction, probe is under roof/canopy/cave!
-			float height_above = dot(caster_pos - probe_pos, params.sun_dir_and_rsm_valid.xyz);
-			if (caster_d > 1e-5 && height_above > spacing * 0.65) {
-				sky_visibility = clamp(exp(-height_above * 0.08), 0.14, 1.0);
+			const vec2 kOccOfs[5] = vec2[5](vec2(0.0), vec2(0.015, 0.0), vec2(-0.015, 0.0), vec2(0.0, 0.015), vec2(0.0, -0.015));
+			float occ_acc = 0.0;
+			for (int k = 0; k < 5; k++) {
+				vec2 ouv = clamp(probe_rsm_uv.xy + kOccOfs[k], vec2(0.01), vec2(0.99));
+				float caster_d = textureLod(rsm_depth_tex, ouv, 0.0).r;
+				if (caster_d > 1e-5) {
+					vec4 caster_w = params.rsm_uv_to_world * vec4(ouv * 2.0 - 1.0, caster_d, 1.0);
+					vec3 caster_pos = caster_w.xyz / max(caster_w.w, 1e-6);
+					float height_above = caster_pos.y - probe_pos.y;
+					if (height_above > spacing * 0.55) {
+						occ_acc += clamp(1.0 - exp(-height_above * 0.12), 0.0, 0.72);
+					}
+				}
 			}
+			sky_visibility = clamp(1.0 - occ_acc * 0.2, 0.26, 1.0);
 		}
 
-		// Sample 12 stratified RSM surfels around probe's projected neighborhood for diffuse color bleeding:
-		float search_uv_rad = clamp(spacing * 0.035 + 0.06, 0.05, 0.32);
+		// Sample 16 stratified RSM surfels around probe's projected neighborhood for rich diffuse color bleeding:
+		float search_uv_rad = clamp(spacing * 0.032 + 0.055, 0.05, 0.30);
 		vec3 rsm_bounce = vec3(0.0);
-		for (uint s = 0u; s < 12u; s++) {
-			vec2 xi = gi_hammersley(s, 12u, rot);
+		for (uint s = 0u; s < 16u; s++) {
+			vec2 xi = gi_hammersley(s, 16u, rot);
 			float r = sqrt(xi.x) * search_uv_rad;
 			float phi = xi.y * 6.2831853;
 			vec2 suv = probe_rsm_uv.xy + vec2(cos(phi), sin(phi)) * r;
@@ -114,28 +120,28 @@ void main() {
 			vec3 surfel_normal = normalize(textureLod(rsm_normal_tex, suv, 0.0).xyz * 2.0 - 1.0);
 
 			vec3 to_probe = probe_pos - surfel_pos;
-			float dist2 = dot(to_probe, to_probe) + spacing * spacing * 0.75;
+			float dist2 = dot(to_probe, to_probe) + spacing * spacing * 0.55;
 			float dist = sqrt(dist2);
 			vec3 dir_from_surfel = to_probe / max(dist, 1e-4);
 
 			float cos_emit = max(dot(surfel_normal, dir_from_surfel), 0.0);
 			if (cos_emit > 0.02) {
-				// Direct sunlit flux + multi-bounce secondary irradiance from previous frame (Monte-Carlo disk averaged):
 				float ndotl = max(dot(surfel_normal, params.sun_dir_and_rsm_valid.xyz), 0.0);
 				vec3 multi_bounce = sample_prev_world_gi(surfel_pos + surfel_normal * spacing * 0.5, cascade);
-				vec3 surfel_radiance = surfel_albedo * (params.sun_color_and_hysteresis.rgb * ndotl + multi_bounce * 0.45) * (1.0 / 3.14159265);
+				vec3 surfel_radiance = surfel_albedo * (params.sun_color_and_hysteresis.rgb * ndotl + multi_bounce * 0.55) * (1.0 / 3.14159265);
 				float search_r_m = search_uv_rad * 96.0;
 				float disk_area = 3.14159265 * search_r_m * search_r_m;
-				float form_factor = min((cos_emit * disk_area) / (12.0 * max(dist2, spacing * spacing)), 0.14);
-				vec3 contrib = surfel_radiance * form_factor;
+				float form_factor = min((cos_emit * disk_area) / (16.0 * max(dist2, spacing * spacing * 0.75)), 0.34);
+				vec3 contrib = surfel_radiance * form_factor * 1.45;
 				rsm_bounce += contrib;
+				// Note: incident light arrives FROM surfel (`-dir_from_surfel` points from probe toward bright surfel!):
 				accum_dir += (-dir_from_surfel) * dot(contrib, vec3(0.2126, 0.7152, 0.0722));
 			}
 		}
 		accum_irradiance += rsm_bounce;
 	}
 
-	// 2. Gather Emissive / Local-Light Screen Surfels from Previous Lit Frame (torches, magic, indoor lights!):
+	// 2. Gather Emissive / Local-Light Screen Surfels from Previous Lit Frame:
 	if (params.sky_top_and_prev_valid.w > 0.5 && cascade <= 1) {
 		vec4 pclip = params.prev_view_proj * vec4(probe_pos, 1.0);
 		if (pclip.w > 0.2) {
@@ -158,7 +164,7 @@ void main() {
 					if (d2 < max_r * max_r && d2 > 0.04) {
 						vec3 scol = min(textureLod(prev_scene_color_tex, suv, 0.0).rgb, vec3(8.0));
 						float atten = 1.0 / (1.0 + d2 / (spacing * spacing * 1.5));
-						vec3 c = scol * atten * 0.085;
+						vec3 c = scol * atten * 0.095;
 						screen_bounce += c;
 						accum_dir += normalize(diff) * dot(c, vec3(0.2126, 0.7152, 0.0722));
 					}
@@ -172,13 +178,13 @@ void main() {
 	vec3 sky_irr = params.sky_top_and_prev_valid.rgb * sky_visibility;
 	vec3 gnd_irr = params.sky_ground_and_frame.rgb * mix(0.35, 1.0, sky_visibility);
 	vec3 total_l0 = sky_irr * 0.62 + gnd_irr * 0.28 + accum_irradiance;
-	accum_dir += vec3(0.0, 1.0, 0.0) * dot(sky_irr, vec3(0.2126, 0.7152, 0.0722)) * 0.65;
+	accum_dir += vec3(0.0, 1.0, 0.0) * (dot(sky_irr, vec3(0.2126, 0.7152, 0.0722)) * 0.65 + 0.04 * sky_visibility);
 
 	float dir_len = length(accum_dir);
 	vec3 norm_dir = (dir_len > 1e-4) ? (accum_dir / dir_len) : vec3(0.0, 1.0, 0.0);
-	float aniso = clamp(dir_len / max(dot(total_l0, vec3(0.3333)) + 0.05, 1e-3), 0.0, 1.0);
+	float aniso = clamp(dir_len / max(dot(total_l0, vec3(0.3333)) + 0.04, 1e-3), 0.0, 1.0);
 
-	// 4. Temporal Hysteresis Reprojection (smooth 0-flicker GI, instant on new scrolled probes):
+	// 4. Temporal Hysteresis Reprojection:
 	float hysteresis = params.sun_color_and_hysteresis.w;
 	if (hysteresis > 0.01 && params.slice_update_range.z == 0) {
 		vec3 rel = (probe_pos - params.prev_cascade_origin_inv_step[cascade].xyz) * params.prev_cascade_origin_inv_step[cascade].w;

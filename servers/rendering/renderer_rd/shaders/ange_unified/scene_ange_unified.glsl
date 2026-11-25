@@ -1607,8 +1607,10 @@ void main() {
 		float gi_sky_vis_fwd;
 		float gi_scalar_ao_fwd;
 		ange_evaluate_hybrid_gi(world_pos_fwd, world_n_fwd, screen_uv, float(ao), 1.0, vec3(albedo), gi_irr_fwd, gi_bn_fwd, gi_sky_vis_fwd, gi_scalar_ao_fwd);
+		vec3 base_amb_fwd = vec3(0.0);
 		if (bool(scene_data.flags & SCENE_DATA_FLAGS_USE_AMBIENT_LIGHT) && sc_scene_use_ambient_cubemap()) {
-			vec3 env_amb_fwd = scene_data.ambient_light_color_energy.rgb;
+			float bent_hemi_fwd = clamp(gi_bn_fwd.y * 0.5 + 0.5, 0.0, 1.0);
+			vec3 flat_amb_fwd = scene_data.ambient_light_color_energy.rgb * mix(vec3(0.72, 0.65, 0.58), vec3(1.10, 1.12, 1.16), bent_hemi_fwd);
 			vec3 bent_v_fwd = normalize(mat3(read_view_matrix) * gi_bn_fwd);
 			vec3 ambient_dir_fwd = scene_data.radiance_inverse_xform * bent_v_fwd;
 #ifdef USE_RADIANCE_OCTMAP_ARRAY
@@ -1621,11 +1623,21 @@ void main() {
 				oct_amb_fwd *= float(REFLECTION_MULTIPLIER);
 			}
 			oct_amb_fwd *= scene_data.IBL_exposure_normalization;
-			env_amb_fwd = mix(env_amb_fwd, oct_amb_fwd * scene_data.ambient_light_color_energy.a, scene_data.ambient_color_sky_mix);
+			base_amb_fwd = mix(flat_amb_fwd, oct_amb_fwd * scene_data.ambient_light_color_energy.a, scene_data.ambient_color_sky_mix);
 			vec3 col_ao_fwd = mix(vec3(gi_scalar_ao_fwd), ange_multi_bounce_ao(gi_scalar_ao_fwd, vec3(albedo)), ange_unified.gi_params0.y);
-			gi_irr_fwd += env_amb_fwd * gi_sky_vis_fwd * col_ao_fwd;
+			gi_irr_fwd += base_amb_fwd * mix(0.45, 1.0, gi_sky_vis_fwd) * col_ao_fwd;
 		}
 		ambient_light = hvec3(gi_irr_fwd);
+		ao = half(gi_scalar_ao_fwd);
+		if (!sc_scene_use_reflection_cubemap()) {
+			vec3 wref_fwd = normalize(mat3(inv_view_matrix) * vec3(reflect(-view, indirect_normal)));
+			float rhemi_fwd = clamp(wref_fwd.y * 0.5 + 0.5, 0.0, 1.0);
+			float rhor_fwd = min(1.0 + dot(vec3(reflect(-view, indirect_normal)), vec3(indirect_normal)), 1.0);
+			vec3 st_fwd = base_amb_fwd * mix(0.55, 1.65, mix(smoothstep(0.35, 0.85, rhemi_fwd), rhemi_fwd, float(roughness)));
+			float ndv_fwd = clamp(float(dot(normal, view)), 0.0, 1.0);
+			float so_fwd = ange_compute_specular_occlusion(ndv_fwd, gi_scalar_ao_fwd, float(roughness), wref_fwd, gi_bn_fwd, gi_sky_vis_fwd, ange_unified.gi_params0.w);
+			indirect_specular_light = hvec3((st_fwd * gi_sky_vis_fwd + gi_irr_fwd * 0.85) * (rhor_fwd * rhor_fwd * so_fwd));
+		}
 	} else if (bool(scene_data.flags & SCENE_DATA_FLAGS_USE_AMBIENT_LIGHT)) {
 		ambient_light = hvec3(scene_data.ambient_light_color_energy.rgb);
 		if (sc_scene_use_ambient_cubemap()) {

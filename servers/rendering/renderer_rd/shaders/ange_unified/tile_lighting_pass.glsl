@@ -181,12 +181,13 @@ void ange_eval_direct_brdf(
 			r_specular += (Dr * Gr * Fr * ndotl) * light_radiance * attenuation * specular_amount;
 		}
 
-		// 3. Burley Disney Diffuse + Two-Sided Foliage Backlit Translucency:
+		// 3. Tempered Burley Diffuse + Two-Sided Foliage Backlit Translucency:
 		if (metallic < 0.999) {
 			float fd90_m1 = 2.0 * ldoth * ldoth * roughness - 0.5;
 			float fdv = 1.0 + fd90_m1 * ange_schlick5(ndotv);
 			float fdl = 1.0 + fd90_m1 * ange_schlick5(ndotl);
-			float diff_brdf_nl = (1.0 / M_PI) * fdv * fdl * ndotl;
+			// Temper Burley retro-reflection so rough terrain sand/stone retains crisp N.L sculptural relief:
+			float diff_brdf_nl = (1.0 / M_PI) * mix(1.0, fdv * fdl, 0.52) * ndotl;
 			r_diffuse += light_radiance * diff_brdf_nl * attenuation * cc_atten;
 
 			if (shading_model == ANGE_SHADING_TWO_SIDED_FOLIAGE && param_b > 0.001) {
@@ -537,9 +538,12 @@ void main() {
 				sky_vis,
 				combined_ao);
 
-		// Combine ANGE's exact physical sky octmap along GI bent-normal * sky_visibility with real-time multi-bounce GI:
+		// Combine ANGE's sky octmap + sculptural hemisphere shaping along GI bent-normal with real-time multi-bounce GI:
+		vec3 base_env_amb = vec3(0.0);
 		if (bool(scene_data.flags & SCENE_DATA_FLAGS_USE_AMBIENT_LIGHT) && sc_scene_use_ambient_cubemap()) {
-			vec3 env_amb = scene_data.ambient_light_color_energy.rgb;
+			// Shape flat constant ambient component with bent-normal sky/ground gradient so shadowed 3D forms never look flat:
+			float bent_hemi = clamp(world_bent_n.y * 0.5 + 0.5, 0.0, 1.0);
+			vec3 flat_amb = scene_data.ambient_light_color_energy.rgb * mix(vec3(0.72, 0.65, 0.58), vec3(1.10, 1.12, 1.16), bent_hemi);
 			vec3 bent_view_n = normalize(mat3(view_mat) * world_bent_n);
 			vec3 amb_dir = scene_data.radiance_inverse_xform * bent_view_n;
 #ifdef USE_RADIANCE_OCTMAP_ARRAY
@@ -551,17 +555,17 @@ void main() {
 				oct_amb *= float(REFLECTION_MULTIPLIER);
 			}
 			oct_amb *= scene_data.IBL_exposure_normalization;
-			env_amb = mix(env_amb, oct_amb * scene_data.ambient_light_color_energy.a, scene_data.ambient_color_sky_mix);
+			base_env_amb = mix(flat_amb, oct_amb * scene_data.ambient_light_color_energy.a, scene_data.ambient_color_sky_mix);
 			vec3 colored_ao = mix(vec3(combined_ao), ange_multi_bounce_ao(combined_ao, albedo), ange_unified.gi_params0.y);
-			gi_diffuse_irr += env_amb * sky_vis * colored_ao;
+			gi_diffuse_irr += base_env_amb * mix(0.45, 1.0, sky_vis) * colored_ao;
 		} else if (ange_unified.gi_sky_ambient_top.w <= 0.5 && bool(scene_data.flags & SCENE_DATA_FLAGS_USE_AMBIENT_LIGHT)) {
-			vec3 env_amb = scene_data.ambient_light_color_energy.rgb;
+			base_env_amb = scene_data.ambient_light_color_energy.rgb;
 			vec3 colored_ao = mix(vec3(combined_ao), ange_multi_bounce_ao(combined_ao, albedo), ange_unified.gi_params0.y);
-			gi_diffuse_irr = env_amb * colored_ao;
+			gi_diffuse_irr = base_env_amb * colored_ao;
 		}
 		ambient_light = gi_diffuse_irr * albedo * (1.0 - metallic);
 
-		// Specular IBL (Sky Octmap + Box-Projected Reflection Probes):
+		// Specular IBL (Sky Octmap + Box-Projected Reflection Probes + Zero-Cost Hybrid-GI Specular Fallback):
 		vec3 ref_vec = reflect(-V, N);
 		vec3 world_ref_vec = normalize(mat3(inv_view_mat) * ref_vec);
 		ref_vec = normalize(mix(ref_vec, N, roughness * roughness));
@@ -582,6 +586,13 @@ void main() {
 				indirect_specular_light *= float(REFLECTION_MULTIPLIER);
 			}
 			indirect_specular_light *= scene_data.IBL_exposure_normalization * (horizon * horizon) * scene_data.ambient_light_color_energy.a;
+		} else {
+			// When reflection_source is disabled (e.g. mobile outdoor scenes), synthesize physically grounded
+			// indirect specular from Hybrid GI + Sky/Ground Hemisphere so metals, painted vehicles & rocks retain 3D sheen!
+			float ref_hemi = clamp(world_ref_vec.y * 0.5 + 0.5, 0.0, 1.0);
+			float sharp_sky = smoothstep(0.35, 0.85, ref_hemi);
+			vec3 sky_tint = base_env_amb * mix(0.55, 1.65, mix(sharp_sky, ref_hemi, roughness));
+			indirect_specular_light = (sky_tint * sky_vis + gi_diffuse_irr * 0.85) * (horizon * horizon);
 		}
 
 		// Evaluate active scene ReflectionProbes (box-projected local specular override):

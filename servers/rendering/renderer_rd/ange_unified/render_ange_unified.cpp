@@ -144,7 +144,9 @@ void RenderAngeUnified::RenderBufferDataAngeUnified::ensure_allocated(RD::DataFo
 		}
 	}
 
-	const uint32_t gbuf_transient_usage = RD::TEXTURE_USAGE_COLOR_ATTACHMENT_BIT | RD::TEXTURE_USAGE_INPUT_ATTACHMENT_BIT | RD::TEXTURE_USAGE_SAMPLING_BIT | RD::TEXTURE_USAGE_TRANSIENT_BIT;
+	// Keep SAMPLING_BIT off GBuf0/1/2 so Metal promotes them to MTL::StorageModeMemoryless
+	// and fuses all 5 TBDR subpasses inside a single hardware RenderCommandEncoder!
+	const uint32_t gbuf_transient_usage = RD::TEXTURE_USAGE_COLOR_ATTACHMENT_BIT | RD::TEXTURE_USAGE_INPUT_ATTACHMENT_BIT | RD::TEXTURE_USAGE_TRANSIENT_BIT;
 	const uint32_t gbuf_depth_usage = RD::TEXTURE_USAGE_COLOR_ATTACHMENT_BIT | RD::TEXTURE_USAGE_INPUT_ATTACHMENT_BIT | RD::TEXTURE_USAGE_SAMPLING_BIT;
 
 	auto make_tex = [&](RD::DataFormat p_fmt, uint32_t p_usage) -> RID {
@@ -822,8 +824,10 @@ void RenderAngeUnified::_build_unified_lighting_and_shadows(RenderDataRD *p_rend
 	Color sun_illuminance(0, 0, 0, 1);
 	bool sun_has_shadow = false;
 	float sun_max_dist = 160.0f;
-	float sun_blur = 1.25f;
-	float sun_normal_bias = 0.03f;
+	float sun_blur = 1.45f;
+	float sun_shadow_bias = 0.05f;
+	float sun_normal_bias = 1.25f;
+	float sun_angular_tan = 0.032f;
 
 	scratch_zbin_entries.clear();
 	for (uint32_t i = 0; i < p_render_data->lights->size(); i++) {
@@ -848,8 +852,11 @@ void RenderAngeUnified::_build_unified_lighting_and_shadows(RenderDataRD *p_rend
 				sun_illuminance = Color(lcol.r * lenergy, lcol.g * lenergy, lcol.b * lenergy, 1.0f);
 				sun_has_shadow = light_storage->light_has_shadow(base) && light_storage->light_get_param(base, RSE::LIGHT_PARAM_SHADOW_OPACITY) > 0.001f;
 				sun_max_dist = MAX(24.0f, light_storage->light_get_param(base, RSE::LIGHT_PARAM_SHADOW_MAX_DISTANCE));
-				sun_blur = CLAMP(light_storage->light_get_param(base, RSE::LIGHT_PARAM_SHADOW_BLUR) * 1.35f, 0.85f, 3.0f);
-				sun_normal_bias = CLAMP(light_storage->light_get_param(base, RSE::LIGHT_PARAM_SHADOW_NORMAL_BIAS) * 0.02f, 0.012f, 0.08f);
+				sun_blur = CLAMP(light_storage->light_get_param(base, RSE::LIGHT_PARAM_SHADOW_BLUR) * 1.45f, 1.15f, 3.5f);
+				sun_shadow_bias = CLAMP(light_storage->light_get_param(base, RSE::LIGHT_PARAM_SHADOW_BIAS), 0.005f, 0.2f);
+				sun_normal_bias = CLAMP(light_storage->light_get_param(base, RSE::LIGHT_PARAM_SHADOW_NORMAL_BIAS) * 0.65f, 0.75f, 2.2f);
+				float angular_deg = light_storage->light_get_param(base, RSE::LIGHT_PARAM_SIZE);
+				sun_angular_tan = CLAMP(MAX(0.032f, Math::tan(Math::deg_to_rad(angular_deg) * 0.5f) * 3.5f), 0.024f, 0.075f);
 			}
 			continue;
 		}
@@ -1014,7 +1021,9 @@ void RenderAngeUnified::_build_unified_lighting_and_shadows(RenderDataRD *p_rend
 				sun_dir_to_light,
 				sun_max_dist,
 				sun_blur,
+				sun_shadow_bias,
 				sun_normal_bias,
+				sun_angular_tan,
 				has_near_dynamic,
 				has_character_focus ? &character_focus_aabb : nullptr,
 				active_ubo_cpu,
@@ -1123,8 +1132,8 @@ void RenderAngeUnified::_build_unified_lighting_and_shadows(RenderDataRD *p_rend
 	Color sky_zenith(0.18f, 0.24f, 0.34f, 1.0f);
 	Color sky_ground(0.08f, 0.07f, 0.06f, 1.0f);
 	bool enable_gi = true;
-	float ssao_radius = 1.25f;
-	float ssao_intensity = 1.0f;
+	float ssao_radius = 1.35f;
+	float ssao_intensity = 1.35f;
 
 	if (is_environment(p_render_data->environment)) {
 		RSE::EnvironmentBG bg = environment_get_background(p_render_data->environment);
@@ -1949,7 +1958,8 @@ void RenderAngeUnified::_render_shadow_end(Ref<RenderSceneBuffersRD> p_rb) {
 					flora_proj.columns[c][1] = -flora_proj.columns[c][1];
 				}
 			}
-			p_rb->get_flora_shadow_callback().call(int64_t(dl), int64_t(fb_format), int32_t(1), sp.rect, flora_proj, sp.transform, sp.zfar);
+			const int32_t flora_cascade = (sp.dst_pvsc_slice == 0u || sp.copy_from_pvsc_slice == 0u) ? 0 : 1;
+			p_rb->get_flora_shadow_callback().call(int64_t(dl), int64_t(fb_format), flora_cascade, sp.rect, flora_proj, sp.transform, sp.zfar);
 			rd->draw_list_end();
 		} else {
 			_render_list_with_draw_list(&params, sp.framebuffer, sp.clear_depth ? RD::DRAW_CLEAR_DEPTH : RD::DRAW_DEFAULT_ALL, Vector<Color>(), 0.0f, 0, sp.rect);
@@ -3063,7 +3073,9 @@ void RenderAngeUnified::_geometry_instance_update(RenderGeometryInstance *p_geom
 }
 
 static RD::FramebufferFormatID _get_ange_main_multipass_fb_format_for_pipeline(RD::DataFormat p_color_format, uint32_t p_view_count) {
-	const uint32_t gbuf_transient_usage = RD::TEXTURE_USAGE_COLOR_ATTACHMENT_BIT | RD::TEXTURE_USAGE_INPUT_ATTACHMENT_BIT | RD::TEXTURE_USAGE_SAMPLING_BIT | RD::TEXTURE_USAGE_TRANSIENT_BIT;
+	// Keep SAMPLING_BIT off GBuf0/1/2 so Metal promotes them to MTL::StorageModeMemoryless
+	// and fuses all 5 TBDR subpasses inside a single hardware RenderCommandEncoder!
+	const uint32_t gbuf_transient_usage = RD::TEXTURE_USAGE_COLOR_ATTACHMENT_BIT | RD::TEXTURE_USAGE_INPUT_ATTACHMENT_BIT | RD::TEXTURE_USAGE_TRANSIENT_BIT;
 	const uint32_t gbuf_depth_usage = RD::TEXTURE_USAGE_COLOR_ATTACHMENT_BIT | RD::TEXTURE_USAGE_INPUT_ATTACHMENT_BIT | RD::TEXTURE_USAGE_SAMPLING_BIT;
 
 	Vector<RD::AttachmentFormat> attachments;

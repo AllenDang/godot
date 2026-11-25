@@ -10,10 +10,10 @@ namespace RendererSceneRenderImplementation {
 
 // All discrete spatial dimensions and GPU grid sizes strictly follow 2^N alignment.
 static constexpr uint32_t ANGE_PVSC_RING_COUNT = 4;
-static constexpr uint32_t ANGE_PVSC_PAGE_GRID = 2; // 2x2 virtual pages per ring -> 1024x1024 effective res per ring across all 4 rings (16 active slices <= 24 static pool!)
-static constexpr uint32_t ANGE_PVSC_PAGE_RES = 512; // 512x512 D16 physical page
-static constexpr uint32_t ANGE_PVSC_POOL_PAGES = 32; // 32 x 512x512 x 2B = 16 MiB D16 physical pool (0..23 static cached, 24..30 dynamic CoW, 31 character 2mm close-up)
-static constexpr uint32_t ANGE_PVSC_CHAR_SLICE = 31;
+static constexpr uint32_t ANGE_PVSC_PAGE_GRID = 2; // 2x2 R32_UINT virtual page table (2^N aligned)
+static constexpr uint32_t ANGE_PVSC_PAGE_RES = 1024; // 1024x1024 D32_SFLOAT seamless physical slice (zero mid-ring seam, zero D16 acne rings)
+static constexpr uint32_t ANGE_PVSC_POOL_PAGES = 8; // 8 x 1024x1024 D32_SFLOAT pool (0..3 static cached rings, 4..6 dynamic CoW, 7 character 3mm close-up)
+static constexpr uint32_t ANGE_PVSC_CHAR_SLICE = 7;
 
 static constexpr uint32_t ANGE_GI_CASCADES = 3;
 static constexpr uint32_t ANGE_GI_DIM_X = 32;
