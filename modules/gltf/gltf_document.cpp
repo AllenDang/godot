@@ -46,7 +46,6 @@
 #include "core/io/config_file.h"
 #include "core/io/dir_access.h"
 #include "core/io/file_access.h"
-#include "core/io/file_access_memory.h"
 #include "core/io/file_access_mmap.h"
 #include "core/io/json.h"
 #include "core/io/marshalls.h"
@@ -54,7 +53,6 @@
 #include "core/io/stream_peer.h"
 #include "core/object/class_db.h"
 #include "core/object/object_id.h"
-#include "core/os/load_thread_pool.h"
 #include "core/version.h"
 #include "scene/3d/bone_attachment_3d.h"
 #include "scene/3d/camera_3d.h"
@@ -2561,8 +2559,8 @@ Error GLTFDocument::_parse_images(Ref<GLTFState> p_state, const String &p_base_p
 					if (texture.is_valid()) {
 						p_state->images.push_back(texture);
 						p_state->source_images.push_back(texture->has_meta(SNAME("_ange_gpu_source_image"))
-								? Ref<Image>(texture->get_meta(SNAME("_ange_gpu_source_image")))
-								: texture->get_image());
+										? Ref<Image>(texture->get_meta(SNAME("_ange_gpu_source_image")))
+										: texture->get_image());
 						continue;
 					}
 				}

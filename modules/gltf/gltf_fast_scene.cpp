@@ -5,6 +5,28 @@
 /*                             GODOT ENGINE                               */
 /*                        https://godotengine.org                         */
 /**************************************************************************/
+/* Copyright (c) 2014-present Godot Engine contributors (see AUTHORS.md). */
+/* Copyright (c) 2007-2014 Juan Linietsky, Ariel Manzur.                  */
+/*                                                                        */
+/* Permission is hereby granted, free of charge, to any person obtaining  */
+/* a copy of this software and associated documentation files (the        */
+/* "Software"), to deal in the Software without restriction, including    */
+/* without limitation the rights to use, copy, modify, merge, publish,    */
+/* distribute, sublicense, and/or sell copies of the Software, and to     */
+/* permit persons to whom the Software is furnished to do so, subject to  */
+/* the following conditions:                                              */
+/*                                                                        */
+/* The above copyright notice and this permission notice shall be         */
+/* included in all copies or substantial portions of the Software.        */
+/*                                                                        */
+/* THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND,        */
+/* EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF     */
+/* MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. */
+/* IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY   */
+/* CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT,   */
+/* TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE      */
+/* SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.                 */
+/**************************************************************************/
 
 #include "gltf_fast_scene.h"
 
@@ -1455,13 +1477,13 @@ Ref<PackedScene> gltf_build_packed_scene_direct(
 				stack.push_back(FastStackEntry{ fast_children_pool[rfn.first_child + uint32_t(c)], root_ss_idx });
 			}
 		} else {
-			String sname = p_state->get_scene_name();
-			if (sname.is_empty()) {
-				sname = "Node3D";
+			String scene_name_str = p_state->get_scene_name();
+			if (scene_name_str.is_empty()) {
+				scene_name_str = "Node3D";
 			} else {
-				sname = GLTFFastAccess::gen_unique_name(p_doc, p_state, sname);
+				scene_name_str = GLTFFastAccess::gen_unique_name(p_doc, p_state, scene_name_str);
 			}
-			const int root_ss_idx = ss->add_node(-1, -1, type_node3d, intern_name(StringName(sname)), -1, -1, next_unique_id++);
+			const int root_ss_idx = ss->add_node(-1, -1, type_node3d, intern_name(StringName(scene_name_str)), -1, -1, next_unique_id++);
 			const Vector<int> &rnodes = GLTFFastAccess::root_nodes(p_state.ptr());
 			for (int r = rnodes.size() - 1; r >= 0; r--) {
 				stack.push_back(FastStackEntry{ rnodes[r], root_ss_idx });
@@ -1516,13 +1538,13 @@ Ref<PackedScene> gltf_build_packed_scene_direct(
 				stack.push_back(StackEntry{ rchildren[c], root_ss_idx });
 			}
 		} else {
-			String sname = p_state->get_scene_name();
-			if (sname.is_empty()) {
-				sname = "Node3D";
+			String scene_name_str = p_state->get_scene_name();
+			if (scene_name_str.is_empty()) {
+				scene_name_str = "Node3D";
 			} else {
-				sname = GLTFFastAccess::gen_unique_name(p_doc, p_state, sname);
+				scene_name_str = GLTFFastAccess::gen_unique_name(p_doc, p_state, scene_name_str);
 			}
-			const int root_ss_idx = ss->add_node(-1, -1, type_node3d, intern_name(StringName(sname)), -1, -1, next_unique_id++);
+			const int root_ss_idx = ss->add_node(-1, -1, type_node3d, intern_name(StringName(scene_name_str)), -1, -1, next_unique_id++);
 			const Vector<int> &rnodes = GLTFFastAccess::root_nodes(p_state.ptr());
 			for (int r = rnodes.size() - 1; r >= 0; r--) {
 				stack.push_back(StackEntry{ rnodes[r], root_ss_idx });
@@ -1932,9 +1954,9 @@ Ref<PackedScene> gltf_build_packed_scene_direct(
 				ntype = type_bone_attach;
 			}
 
-			const StringName sname(vn.name);
+			const StringName node_sname(vn.name);
 			const int owner_ss = (item.parent_ss_idx < 0) ? -1 : 0;
-			const int ss_idx = ss->add_node(item.parent_ss_idx, owner_ss, ntype, intern_name(sname), -1, -1, next_unique_id++);
+			const int ss_idx = ss->add_node(item.parent_ss_idx, owner_ss, ntype, intern_name(node_sname), -1, -1, next_unique_id++);
 
 			if (item.parent_ss_idx < 0) {
 				Vector<StringName> dot_p;
@@ -1945,7 +1967,7 @@ Ref<PackedScene> gltf_build_packed_scene_direct(
 				if (p.size() == 1 && p[0] == SNAME(".")) {
 					p.clear();
 				}
-				p.push_back(sname);
+				p.push_back(node_sname);
 				vnode_paths[uint32_t(item.vidx)] = p;
 			}
 
