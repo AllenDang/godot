@@ -317,6 +317,7 @@ private:
 	// Heaps made resident on this command buffer's encoders (barriers mode only).
 	LocalVector<MTL::Heap *> _resident_heaps;
 	uint64_t _resident_heaps_generation = 0;
+	uint64_t _active_encoder_heaps_generation = 0;
 
 	void _encode_residency(MTL::RenderCommandEncoder *p_enc);
 	void _encode_residency(MTL::ComputeCommandEncoder *p_enc);
@@ -381,6 +382,7 @@ protected:
 	void end_render_encoding() override {
 		_fence_update(render.encoder.get());
 		render.end_encoding();
+		_active_encoder_heaps_generation = 0;
 	}
 
 public:
