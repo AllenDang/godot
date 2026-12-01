@@ -355,6 +355,7 @@ public:
 	RID ensure_flora_vis_texture();
 	RID get_flora_vis_texture() const;
 	RID get_flora_vis_layer(uint32_t p_layer);
+	RID get_directional_shadow_texture() const;
 
 	// Velocity, currently only used by TAA (Clustered) but we'll be using this in other places soon too.
 

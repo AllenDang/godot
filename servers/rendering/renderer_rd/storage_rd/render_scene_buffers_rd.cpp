@@ -33,6 +33,7 @@
 
 #include "core/object/class_db.h"
 #include "core/os/os.h"
+#include "servers/rendering/renderer_rd/storage_rd/light_storage.h"
 #include "servers/rendering/renderer_rd/storage_rd/texture_storage.h"
 #include "servers/rendering/rendering_device_binds.h"
 #include "servers/rendering/rendering_server.h" // IWYU pragma: keep // Needed to bind RSE enums.
@@ -63,6 +64,7 @@ void RenderSceneBuffersRD::_bind_methods() {
 	ClassDB::bind_method(D_METHOD("set_flora_pass_callbacks", "shadow_cb", "subpass_vis_cb", "subpass_resolve_cb"), &RenderSceneBuffersRD::set_flora_pass_callbacks);
 	ClassDB::bind_method(D_METHOD("get_flora_vis_texture"), &RenderSceneBuffersRD::get_flora_vis_texture);
 	ClassDB::bind_method(D_METHOD("get_flora_vis_layer", "layer"), &RenderSceneBuffersRD::get_flora_vis_layer);
+	ClassDB::bind_method(D_METHOD("get_directional_shadow_texture"), &RenderSceneBuffersRD::get_directional_shadow_texture);
 	ClassDB::bind_method(D_METHOD("has_texture", "context", "name"), &RenderSceneBuffersRD::has_texture);
 	ClassDB::bind_method(D_METHOD("create_texture", "context", "name", "data_format", "usage_bits", "texture_samples", "size", "layers", "mipmaps", "unique", "discardable"), &RenderSceneBuffersRD::create_texture);
 	ClassDB::bind_method(D_METHOD("create_texture_from_format", "context", "name", "format", "view", "unique"), &RenderSceneBuffersRD::_create_texture_from_format);
@@ -819,6 +821,11 @@ RID RenderSceneBuffersRD::get_flora_vis_layer(uint32_t p_layer) {
 		return RID();
 	}
 	return get_texture_slice(SNAME("flora_vis"), SNAME("vis_id"), p_layer, 0);
+}
+
+RID RenderSceneBuffersRD::get_directional_shadow_texture() const {
+	RendererRD::LightStorage *light_storage = RendererRD::LightStorage::get_singleton();
+	return light_storage ? light_storage->directional_shadow_get_texture() : RID();
 }
 
 // Velocity texture.

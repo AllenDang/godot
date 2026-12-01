@@ -2148,6 +2148,10 @@ void RenderForwardMobile::_render_shadow_end(Ref<RenderSceneBuffersRD> p_rb) {
 		}
 	}
 
+	if (has_flora_shadow) {
+		p_rb->get_flora_shadow_callback().call(int64_t(-1), int64_t(0), int32_t(-1), Rect2i(), Projection(), Transform3D(), 0.0);
+	}
+
 	RD::get_singleton()->draw_command_end_label();
 }
 
