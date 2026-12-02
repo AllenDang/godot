@@ -1562,10 +1562,8 @@ void main() {
 
 #if !defined(MODE_RENDER_DEPTH) && !defined(MODE_UNSHADED)
 	vec3 world_pos_fwd = (inv_view_matrix * vec4(vertex, 1.0)).xyz;
-	vec3 world_geo_n_fwd = normalize(mat3(inv_view_matrix) * vec3(geo_normal));
 	vec3 world_n_fwd = normalize(mat3(inv_view_matrix) * vec3(normal));
-	mat4 view_proj_fwd = projection_matrix * read_view_matrix;
-	float capsule_ao_fwd = 1.0;
+	float capsule_ao_fwd = ange_eval_capsule_ambient_ao(world_pos_fwd, world_n_fwd);
 
 #ifndef AMBIENT_LIGHT_DISABLED
 #ifdef BENT_NORMAL_MAP_USED
@@ -1601,12 +1599,12 @@ void main() {
 #endif
 
 #ifndef USE_LIGHTMAP
-	if (ange_unified.gi_sky_ambient_top.w > 0.5) {
+		if (ange_unified.gi_sky_ambient_top.w > 0.5) {
 		vec3 gi_irr_fwd;
 		vec3 gi_bn_fwd;
 		float gi_sky_vis_fwd;
 		float gi_scalar_ao_fwd;
-		ange_evaluate_hybrid_gi(world_pos_fwd, world_n_fwd, screen_uv, float(ao), 1.0, vec3(albedo), gi_irr_fwd, gi_bn_fwd, gi_sky_vis_fwd, gi_scalar_ao_fwd);
+		ange_evaluate_hybrid_gi(world_pos_fwd, world_n_fwd, screen_uv, float(ao), capsule_ao_fwd, vec3(albedo), gi_irr_fwd, gi_bn_fwd, gi_sky_vis_fwd, gi_scalar_ao_fwd);
 		vec3 base_amb_fwd = vec3(0.0);
 		if (bool(scene_data.flags & SCENE_DATA_FLAGS_USE_AMBIENT_LIGHT) && sc_scene_use_ambient_cubemap()) {
 			float bent_hemi_fwd = clamp(gi_bn_fwd.y * 0.5 + 0.5, 0.0, 1.0);
@@ -1738,9 +1736,9 @@ void main() {
 		}
 		half shadow = half(1.0);
 #ifndef SHADOWS_DISABLED
-		if (directional_lights.data[i].shadow_opacity > 0.001 && i == 0u && ange_unified.pvsc_params0.w > 0.5) {
-			float s_pvsc = pvsc_sample_sun_shadow(world_pos_fwd, world_geo_n_fwd, max(-vertex.z, 0.05), view_proj_fwd, prev_depth_pyramid, capsule_ao_fwd);
-			shadow = mix(half(1.0), half(s_pvsc), half(directional_lights.data[i].shadow_opacity));
+		if (directional_lights.data[i].shadow_opacity > 0.001) {
+			float s_pssm = ange_eval_directional_pssm_shadow(i, vertex, vec3(geo_normal), scene_data.taa_frame_count);
+			shadow = mix(half(1.0), half(s_pssm), half(directional_lights.data[i].shadow_opacity));
 		}
 #endif
 		float size_A = sc_use_light_soft_shadows() ? directional_lights.data[i].size : 0.0;

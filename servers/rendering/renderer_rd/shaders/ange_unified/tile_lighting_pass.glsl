@@ -181,13 +181,12 @@ void ange_eval_direct_brdf(
 			r_specular += (Dr * Gr * Fr * ndotl) * light_radiance * attenuation * specular_amount;
 		}
 
-		// 3. Tempered Burley Diffuse + Two-Sided Foliage Backlit Translucency:
+		// 3. Disney Burley Diffuse + Two-Sided Foliage Backlit Translucency:
 		if (metallic < 0.999) {
 			float fd90_m1 = 2.0 * ldoth * ldoth * roughness - 0.5;
 			float fdv = 1.0 + fd90_m1 * ange_schlick5(ndotv);
 			float fdl = 1.0 + fd90_m1 * ange_schlick5(ndotl);
-			// Temper Burley retro-reflection so rough terrain sand/stone retains crisp N.L sculptural relief:
-			float diff_brdf_nl = (1.0 / M_PI) * mix(1.0, fdv * fdl, 0.52) * ndotl;
+			float diff_brdf_nl = (1.0 / M_PI) * fdv * fdl * ndotl;
 			r_diffuse += light_radiance * diff_brdf_nl * attenuation * cc_atten;
 
 			if (shading_model == ANGE_SHADING_TWO_SIDED_FOLIAGE && param_b > 0.001) {
@@ -338,6 +337,21 @@ void main() {
 #endif
 	float view_dist = max(-vertex.z, 0.05);
 
+	// Reconstruct unperturbed geometric triangle normal from R32_SFLOAT view-space position derivatives
+	// (falling back cleanly to N at silhouettes) for exact shadow normal-bias parity with Forward rendering:
+	vec3 dv_dx = dFdx(vertex);
+	vec3 dv_dy = dFdy(vertex);
+	vec3 geo_raw = cross(dv_dx, dv_dy);
+	float geo_len2 = dot(geo_raw, geo_raw);
+	float max_deriv2 = max(dot(dv_dx, dv_dx), dot(dv_dy, dv_dy));
+	vec3 geo_N = N;
+	if (geo_len2 > 1e-12 && max_deriv2 < 0.025 * view_dist * view_dist) {
+		geo_N = geo_raw * inversesqrt(geo_len2);
+		if (dot(geo_N, N) < 0.0) {
+			geo_N = -geo_N;
+		}
+	}
+
 	float dielectric_f0 = 0.16 * specular * specular;
 	vec3 f0 = mix(vec3(dielectric_f0), albedo, vec3(metallic));
 	if (shading_model == ANGE_SHADING_CLEARCOAT && g1.b > 0.001) {
@@ -350,20 +364,15 @@ void main() {
 	vec3 ambient_light = vec3(0.0);
 	vec3 indirect_specular_light = vec3(0.0);
 
-	float capsule_ambient_ao = 1.0;
+	float capsule_ambient_ao = ange_eval_capsule_ambient_ao(world_pos, world_normal);
 
-	// 1. Directional Lights + PVSC Virtual Paged Clipmap + Contact + Capsule + Cloud Shadows:
+	// 1. Directional Lights + D32_SFLOAT 2048^2 PSSM Cascades + 12-Tap IGN-Rotated Vogel Disk Soft PCF:
 	uint dir_count = sc_directional_lights(scene_data.directional_light_count);
 	for (uint i = 0u; i < dir_count; i++) {
 		float shadow = 1.0;
 		if ((flags & ANGE_GBUF_FLAG_SHADOWS_DISABLED) == 0u && directional_lights.data[i].shadow_opacity > 0.001) {
-			if (i == 0u && ange_unified.pvsc_params0.w > 0.5) {
-				float s_pvsc = pvsc_sample_sun_shadow(world_pos, world_normal, view_dist, view_proj_mat, prev_depth_pyramid, capsule_ambient_ao);
-				shadow = mix(1.0, s_pvsc, directional_lights.data[i].shadow_opacity);
-			}
-		} else if (i == 0u) {
-			float dummy_dir;
-			pvsc_eval_capsule_shadows(world_pos, world_normal, ange_unified.pvsc_sun_dir_pad.xyz, dummy_dir, capsule_ambient_ao);
+			float s_pssm = ange_eval_directional_pssm_shadow(i, vertex, geo_N, scene_data.taa_frame_count);
+			shadow = mix(1.0, s_pssm, directional_lights.data[i].shadow_opacity);
 		}
 
 		vec3 L = normalize(directional_lights.data[i].direction);
@@ -541,9 +550,8 @@ void main() {
 		// Combine ANGE's sky octmap + sculptural hemisphere shaping along GI bent-normal with real-time multi-bounce GI:
 		vec3 base_env_amb = vec3(0.0);
 		if (bool(scene_data.flags & SCENE_DATA_FLAGS_USE_AMBIENT_LIGHT) && sc_scene_use_ambient_cubemap()) {
-			// Shape flat constant ambient component with bent-normal sky/ground gradient so shadowed 3D forms never look flat:
 			float bent_hemi = clamp(world_bent_n.y * 0.5 + 0.5, 0.0, 1.0);
-			vec3 flat_amb = scene_data.ambient_light_color_energy.rgb * mix(vec3(0.72, 0.65, 0.58), vec3(1.10, 1.12, 1.16), bent_hemi);
+			vec3 flat_amb = scene_data.ambient_light_color_energy.rgb * mix(vec3(0.80, 0.76, 0.72), vec3(1.03, 1.04, 1.06), bent_hemi);
 			vec3 bent_view_n = normalize(mat3(view_mat) * world_bent_n);
 			vec3 amb_dir = scene_data.radiance_inverse_xform * bent_view_n;
 #ifdef USE_RADIANCE_OCTMAP_ARRAY
@@ -557,7 +565,9 @@ void main() {
 			oct_amb *= scene_data.IBL_exposure_normalization;
 			base_env_amb = mix(flat_amb, oct_amb * scene_data.ambient_light_color_energy.a, scene_data.ambient_color_sky_mix);
 			vec3 colored_ao = mix(vec3(combined_ao), ange_multi_bounce_ao(combined_ao, albedo), ange_unified.gi_params0.y);
-			gi_diffuse_irr += base_env_amb * mix(0.45, 1.0, sky_vis) * colored_ao;
+			// Attenuate additive bounce on already bright direct-sunlit surfaces to preserve crisp shadow-to-sun contrast:
+			float sun_mask = clamp(dot(diffuse_light, vec3(0.2126, 0.7152, 0.0722)) * 1.15, 0.0, 1.0);
+			gi_diffuse_irr = gi_diffuse_irr * mix(1.0, 0.32, sun_mask) + base_env_amb * mix(0.62, 1.0, sky_vis) * colored_ao;
 		} else if (ange_unified.gi_sky_ambient_top.w <= 0.5 && bool(scene_data.flags & SCENE_DATA_FLAGS_USE_AMBIENT_LIGHT)) {
 			base_env_amb = scene_data.ambient_light_color_energy.rgb;
 			vec3 colored_ao = mix(vec3(combined_ao), ange_multi_bounce_ao(combined_ao, albedo), ange_unified.gi_params0.y);

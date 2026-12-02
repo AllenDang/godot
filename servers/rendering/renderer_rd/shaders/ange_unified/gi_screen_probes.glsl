@@ -122,14 +122,16 @@ void main() {
 		macro_occ += dir_max_h;
 	}
 
-	float combined_occ = (micro_occ * 0.16 + macro_occ * 0.24) * params.radius_and_intensity.y;
-	float ao = clamp(1.0 - combined_occ, 0.16, 1.0);
-	vec3 bounce = short_bounce * (0.075 * params.radius_and_intensity.z);
+	float combined_occ = (micro_occ * 0.14 + macro_occ * 0.18) * params.radius_and_intensity.y;
+	float ao = clamp(1.0 - combined_occ, 0.24, 1.0);
+	vec3 bounce = short_bounce * (0.045 * params.radius_and_intensity.z);
 
 	vec4 result = vec4(bounce, ao);
 	if (params.radius_and_intensity.w > 0.01) {
 		vec4 hist = textureLod(history_short_range_tex, uv, 0.0);
-		result = mix(result, hist, params.radius_and_intensity.w);
+		float ao_diff = abs(hist.a - ao);
+		float eff_hyst = params.radius_and_intensity.w * exp(-ao_diff * 5.0);
+		result = mix(result, hist, eff_hyst);
 	}
 	imageStore(dst_short_range_gi, gid, result);
 }

@@ -2782,7 +2782,13 @@ void LightStorage::update_directional_shadow_atlas() {
 	}
 }
 void LightStorage::directional_shadow_atlas_set_size(int p_size, bool p_16_bits) {
-	p_size = Math::nearest_power_of_2_templated(p_size);
+	if (p_size > 0) {
+		p_size = Math::nearest_power_of_2_templated(p_size);
+		if (RendererSceneRenderRD::get_singleton() && RendererSceneRenderRD::get_singleton()->get_name() == "ange_unified") {
+			p_size = MAX(p_size, 2048);
+			p_16_bits = false;
+		}
+	}
 
 	if (directional_shadow.size == p_size && directional_shadow.use_16_bits == p_16_bits) {
 		return;

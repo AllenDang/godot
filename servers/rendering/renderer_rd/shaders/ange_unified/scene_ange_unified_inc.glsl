@@ -257,17 +257,9 @@ layout(constant_id = 3) const bool sc_emulate_point_size = false;
 #define ANGE_GBUF_FLAG_DYNAMIC_OBJECT (1u << 5)
 #define ANGE_GBUF_FLAG_SPECULAR_OCCLUSION_DISABLED (1u << 6)
 
-// Exact std140 UBO matching AngeUnifiedParamsUBO (1,152 bytes):
+// Exact std140 UBO matching AngeUnifiedParamsUBO (752 bytes):
 struct AngeUnifiedParams {
-	mat4 pvsc_ring_matrices[4];
-	vec4 pvsc_ring_center_inv_span[4];
-	mat4 pvsc_char_matrix;
-	vec4 pvsc_params0;
-	vec4 pvsc_params1;
-	vec4 pvsc_sun_dir_pad;
-
-	vec4 cloud_shadow_origin_inv_span;
-	vec4 cloud_shadow_dir_strength;
+	mat4 prev_view_proj;
 
 	vec4 capsule_p0_radius[16];
 	vec4 capsule_p1_strength[16];
@@ -473,8 +465,6 @@ layout(set = 1, binding = 29, std140) uniform AngeUnifiedParamsBlock {
 ange_unified_block;
 #define ange_unified ange_unified_block.data
 
-layout(set = 1, binding = 30) uniform texture2DArray pvsc_page_pool;
-layout(set = 1, binding = 31) uniform utexture2DArray pvsc_page_table;
 layout(set = 1, binding = 32) uniform texture3D gi_irradiance_l0;
 layout(set = 1, binding = 33) uniform texture3D gi_direction_l1;
 layout(set = 1, binding = 34) uniform texture2D gi_screen_short_range;

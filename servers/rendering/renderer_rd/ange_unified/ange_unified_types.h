@@ -9,12 +9,6 @@
 namespace RendererSceneRenderImplementation {
 
 // All discrete spatial dimensions and GPU grid sizes strictly follow 2^N alignment.
-static constexpr uint32_t ANGE_PVSC_RING_COUNT = 4;
-static constexpr uint32_t ANGE_PVSC_PAGE_GRID = 2; // 2x2 R32_UINT virtual page table (2^N aligned)
-static constexpr uint32_t ANGE_PVSC_PAGE_RES = 1024; // 1024x1024 D32_SFLOAT seamless physical slice (zero mid-ring seam, zero D16 acne rings)
-static constexpr uint32_t ANGE_PVSC_POOL_PAGES = 8; // 8 x 1024x1024 D32_SFLOAT pool (0..3 static cached rings, 4..6 dynamic CoW, 7 character 3mm close-up)
-static constexpr uint32_t ANGE_PVSC_CHAR_SLICE = 7;
-
 static constexpr uint32_t ANGE_GI_CASCADES = 3;
 static constexpr uint32_t ANGE_GI_DIM_X = 32;
 static constexpr uint32_t ANGE_GI_DIM_Y = 16;
@@ -48,17 +42,9 @@ enum AngeGBufferFlags : uint32_t {
 	ANGE_GBUF_FLAG_SPECULAR_OCCLUSION_DISABLED = (1u << 6),
 };
 
-// Exact std140 UBO shared by Subpass 0/1/2 and GI/PVSC shaders (1,152 bytes = 72 x vec4).
+// Exact std140 UBO shared by Subpass 0/1/2 and GI shaders (752 bytes = 47 x vec4).
 struct alignas(16) AngeUnifiedParamsUBO {
-	float pvsc_ring_matrices[ANGE_PVSC_RING_COUNT][16];
-	float pvsc_ring_center_inv_span[ANGE_PVSC_RING_COUNT][4];
-	float pvsc_char_matrix[16];
-	float pvsc_params0[4]; // x=pool_inv_size, y=page_grid_size, z=char_slice_idx, w=active_ring_count
-	float pvsc_params1[4]; // x=soft_radius_px, y=contact_shadow_len_m, z=normal_bias, w=max_shadow_dist
-	float pvsc_sun_dir_pad[4]; // xyz=world_sun_dir (toward light), w=cloud_shadow_enabled
-
-	float cloud_shadow_origin_inv_span[4];
-	float cloud_shadow_dir_strength[4];
+	float prev_view_proj[16];
 
 	float capsule_p0_radius[ANGE_MAX_CAPSULE_SHADOWS][4];
 	float capsule_p1_strength[ANGE_MAX_CAPSULE_SHADOWS][4];
@@ -70,9 +56,9 @@ struct alignas(16) AngeUnifiedParamsUBO {
 	float gi_cascade_scroll_offset[ANGE_GI_CASCADES][4];
 	float gi_params0[4]; // x=gi_intensity, y=multi_bounce_ao, z=screen_gi_weight, w=spec_occ_strength
 	float gi_sky_ambient_top[4]; // rgb=zenith_irradiance, w=gi_enabled
-	float gi_sky_ambient_ground[4]; // rgb=ground_irradiance, w=frame_phase
+	float gi_sky_ambient_ground[4]; // rgb=ground_irradiance, w=prev_depth_valid
 };
 
-static_assert(sizeof(AngeUnifiedParamsUBO) == 1152, "AngeUnifiedParamsUBO must remain 1152 bytes for std140 layout parity");
+static_assert(sizeof(AngeUnifiedParamsUBO) == 752, "AngeUnifiedParamsUBO must remain 752 bytes for std140 layout parity");
 
 } // namespace RendererSceneRenderImplementation

@@ -272,6 +272,7 @@ void RealtimeHybridGI::update_world_and_screen_probes(
 	copy_proj(last_rsm_uv_to_world, gp.rsm_uv_to_world);
 	copy_proj(p_prev_view_proj, gp.prev_view_proj);
 	copy_proj(p_prev_view_proj.inverse(), gp.prev_inv_view_proj);
+	copy_proj(p_prev_view_proj, r_ubo.prev_view_proj);
 
 	for (uint32_t c = 0; c < ANGE_GI_CASCADES; c++) {
 		const float step = spacings[c];
@@ -309,10 +310,12 @@ void RealtimeHybridGI::update_world_and_screen_probes(
 		prev_cascade_origins[c] = min_corner;
 	}
 
-	r_ubo.gi_params0[0] = 1.0f; // gi_intensity
-	r_ubo.gi_params0[1] = 0.85f; // multi_bounce_ao_strength
+	const bool prev_tex_ok = p_prev_frame_valid && p_prev_color_tex.is_valid() && p_prev_depth_tex.is_valid();
+
+	r_ubo.gi_params0[0] = 0.65f; // gi_intensity
+	r_ubo.gi_params0[1] = 0.80f; // multi_bounce_ao_strength
 	r_ubo.gi_params0[2] = p_rb.is_valid() ? 1.0f : 0.0f; // screen_gi_weight
-	r_ubo.gi_params0[3] = 0.78f; // specular_occlusion_strength
+	r_ubo.gi_params0[3] = 0.72f; // specular_occlusion_strength
 
 	r_ubo.gi_sky_ambient_top[0] = p_sky_zenith.r;
 	r_ubo.gi_sky_ambient_top[1] = p_sky_zenith.g;
@@ -322,7 +325,7 @@ void RealtimeHybridGI::update_world_and_screen_probes(
 	r_ubo.gi_sky_ambient_ground[0] = p_sky_ground.r;
 	r_ubo.gi_sky_ambient_ground[1] = p_sky_ground.g;
 	r_ubo.gi_sky_ambient_ground[2] = p_sky_ground.b;
-	r_ubo.gi_sky_ambient_ground[3] = float(p_frame & 7u);
+	r_ubo.gi_sky_ambient_ground[3] = prev_tex_ok ? 1.0f : 0.0f;
 
 	if (p_enable_gi) {
 		const uint32_t prev_idx = current_ping;
@@ -338,7 +341,6 @@ void RealtimeHybridGI::update_world_and_screen_probes(
 		gp.sun_color_and_hysteresis[2] = p_sun_illuminance.b;
 		gp.sun_color_and_hysteresis[3] = history_valid ? 0.86f : 0.0f;
 
-		const bool prev_tex_ok = p_prev_frame_valid && p_prev_color_tex.is_valid() && p_prev_depth_tex.is_valid();
 		gp.sky_top_and_prev_valid[0] = p_sky_zenith.r;
 		gp.sky_top_and_prev_valid[1] = p_sky_zenith.g;
 		gp.sky_top_and_prev_valid[2] = p_sky_zenith.b;
@@ -410,19 +412,17 @@ void RealtimeHybridGI::update_world_and_screen_probes(
 
 		const bool prev_ok = p_prev_frame_valid && p_prev_color_tex.is_valid() && p_prev_depth_tex.is_valid();
 		ScreenGiParamsCPU sp = {};
-		Projection corr;
-		corr.set_depth_correction(true);
-		const Projection gl_proj = corr * p_cam_projection;
-		copy_proj(gl_proj, sp.proj_mat);
-		copy_proj(gl_proj.inverse(), sp.inv_proj_mat);
+		// p_cam_projection is already depth-corrected for Vulkan/Metal clip space ([0..1] Reversed-Z, Y-down)!
+		copy_proj(p_cam_projection, sp.proj_mat);
+		copy_proj(p_cam_projection.inverse(), sp.inv_proj_mat);
 		sp.out_size_and_valid[0] = quarter_sz.x;
 		sp.out_size_and_valid[1] = quarter_sz.y;
 		sp.out_size_and_valid[2] = prev_ok ? 1 : 0;
 		sp.out_size_and_valid[3] = int32_t(p_frame & 1023u);
 		sp.radius_and_intensity[0] = CLAMP(p_ssao_radius, 0.35f, 3.0f);
 		sp.radius_and_intensity[1] = MAX(p_ssao_intensity, 0.0f);
-		sp.radius_and_intensity[2] = p_enable_gi ? 0.65f : 0.0f;
-		sp.radius_and_intensity[3] = prev_ok ? 0.78f : 0.0f;
+		sp.radius_and_intensity[2] = p_enable_gi ? 0.55f : 0.0f;
+		sp.radius_and_intensity[3] = prev_ok ? 0.65f : 0.0f;
 
 		rd->buffer_update(screen_params_ubo, 0, sizeof(ScreenGiParamsCPU), &sp);
 
