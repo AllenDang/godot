@@ -78,7 +78,10 @@ void MDCommandBuffer::_encode_residency(MTL::RenderCommandEncoder *p_enc) {
 		_resident_heaps.clear();
 		_resident_heaps_generation = alloc->get_heaps(_resident_heaps);
 	}
-	p_enc->useHeaps(_resident_heaps.ptr(), _resident_heaps.size(), MTL::RenderStageVertex | MTL::RenderStageFragment);
+	if (!_resident_heaps.is_empty()) {
+		p_enc->useHeaps(_resident_heaps.ptr(), _resident_heaps.size(), MTL::RenderStageVertex | MTL::RenderStageFragment);
+	}
+	_active_encoder_heaps_generation = _resident_heaps_generation;
 	device_driver->encode_imported_resources(p_enc);
 }
 
@@ -91,7 +94,10 @@ void MDCommandBuffer::_encode_residency(MTL::ComputeCommandEncoder *p_enc) {
 		_resident_heaps.clear();
 		_resident_heaps_generation = alloc->get_heaps(_resident_heaps);
 	}
-	p_enc->useHeaps(_resident_heaps.ptr(), _resident_heaps.size());
+	if (!_resident_heaps.is_empty()) {
+		p_enc->useHeaps(_resident_heaps.ptr(), _resident_heaps.size());
+	}
+	_active_encoder_heaps_generation = _resident_heaps_generation;
 	device_driver->encode_imported_resources(p_enc);
 }
 
@@ -1095,6 +1101,9 @@ void MDCommandBuffer::_render_set_dirty_state() {
 
 	if (sync_mode == RDM::SyncMode::HazardTracking) {
 		render.resource_tracker.encode(render.encoder.get());
+	} else if (device_driver->get_allocator()->get_heap_generation() != _active_encoder_heaps_generation) {
+		// Re-encode heaps if _scratch or a background loader grew the allocator mid-pass.
+		_encode_residency(render.encoder.get());
 	}
 
 	render.dirty.clear();
@@ -1661,6 +1670,7 @@ void MDCommandBuffer::render_end_pass() {
 	_pop_active_encoder_labels();
 	_fence_update(render.encoder.get());
 	render.end_encoding();
+	_active_encoder_heaps_generation = 0;
 	render.reset();
 	reset();
 }
@@ -1758,6 +1768,8 @@ void MDCommandBuffer::_compute_set_dirty_state() {
 
 	if (sync_mode == RDM::SyncMode::HazardTracking) {
 		compute.resource_tracker.encode(compute.encoder.get());
+	} else if (device_driver->get_allocator()->get_heap_generation() != _active_encoder_heaps_generation) {
+		_encode_residency(compute.encoder.get());
 	}
 
 	compute.dirty.clear();
@@ -1868,6 +1880,7 @@ void MDCommandBuffer::reset() {
 	push_constant_data_len = 0;
 	type = MDCommandBufferStateType::None;
 	binding_cache.clear();
+	_active_encoder_heaps_generation = 0;
 }
 
 void MDCommandBuffer::_end_compute_dispatch() {
@@ -1876,6 +1889,7 @@ void MDCommandBuffer::_end_compute_dispatch() {
 	_pop_active_encoder_labels();
 	_fence_update(compute.encoder.get());
 	compute.end_encoding();
+	_active_encoder_heaps_generation = 0;
 	compute.reset();
 	reset();
 }
