@@ -1411,6 +1411,7 @@ void RenderForwardMobile::_render_scene(RenderDataRD *p_render_data, const Color
 						_render_list(draw_list, fb_format, &render_list_params, 0, render_list_params.element_count);
 						RD::get_singleton()->draw_command_end_label();
 					}
+					rb->get_flora_subpass_resolve_callback().call(int64_t(draw_list), int64_t(fb_format), -2 - int64_t(RD::get_singleton()->draw_list_get_current_pass()), p_render_data, flora_cfg.defer_fog, flora_cfg.has_velocity);
 
 					if (using_subpass_post_process) {
 						_post_process_subpass(rb->get_internal_texture(), flora_cfg.framebuffer, p_render_data);
@@ -1454,8 +1455,11 @@ void RenderForwardMobile::_render_scene(RenderDataRD *p_render_data, const Color
 						render_list_params.subpass = 0;
 						draw_list = RD::get_singleton()->draw_list_begin(framebuffer, RD::DRAW_DEFAULT_ALL, Vector<Color>(), 1.0f, 0, p_render_data->render_region, breadcrumb);
 						_render_list(draw_list, fb_format, &render_list_params, 0, render_list_params.element_count);
+						rb->get_flora_subpass_resolve_callback().call(int64_t(draw_list), int64_t(fb_format), -2 - int64_t(RD::get_singleton()->draw_list_get_current_pass()), p_render_data, flora_cfg.defer_fog, flora_cfg.has_velocity);
 						RD::get_singleton()->draw_list_end();
 						RD::get_singleton()->draw_command_end_label();
+					} else {
+						rb->get_flora_subpass_resolve_callback().call(int64_t(0), int64_t(fb_format), int64_t(-2), p_render_data, flora_cfg.defer_fog, flora_cfg.has_velocity);
 					}
 				}
 			} else {
@@ -1496,7 +1500,12 @@ void RenderForwardMobile::_render_scene(RenderDataRD *p_render_data, const Color
 						_render_list(draw_list, fb_format, &render_list_params, 0, render_list_params.element_count);
 						RD::get_singleton()->draw_command_end_label();
 					}
+					if (merge_transparent_pass) {
+						rb->get_flora_subpass_resolve_callback().call(int64_t(draw_list), int64_t(fb_format), -2 - int64_t(RD::get_singleton()->draw_list_get_current_pass()), p_render_data, flora_cfg.defer_fog, flora_cfg.has_velocity);
+					}
 					RD::get_singleton()->draw_list_end();
+				} else if (merge_transparent_pass) {
+					rb->get_flora_subpass_resolve_callback().call(int64_t(0), int64_t(fb_format), int64_t(-2), p_render_data, flora_cfg.defer_fog, flora_cfg.has_velocity);
 				}
 
 				if (!merge_transparent_pass) {
@@ -1528,8 +1537,11 @@ void RenderForwardMobile::_render_scene(RenderDataRD *p_render_data, const Color
 						render_list_params.subpass = 0;
 						draw_list = RD::get_singleton()->draw_list_begin(post_flora_fb, RD::DRAW_DEFAULT_ALL, Vector<Color>(), 1.0f, 0, p_render_data->render_region, breadcrumb);
 						_render_list(draw_list, fb_format, &render_list_params, 0, render_list_params.element_count);
+						rb->get_flora_subpass_resolve_callback().call(int64_t(draw_list), int64_t(fb_format), -2 - int64_t(RD::get_singleton()->draw_list_get_current_pass()), p_render_data, flora_cfg.defer_fog, flora_cfg.has_velocity);
 						RD::get_singleton()->draw_list_end();
 						RD::get_singleton()->draw_command_end_label();
+					} else {
+						rb->get_flora_subpass_resolve_callback().call(int64_t(0), int64_t(fb_format), int64_t(-2), p_render_data, flora_cfg.defer_fog, flora_cfg.has_velocity);
 					}
 				}
 			}
