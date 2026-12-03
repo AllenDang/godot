@@ -183,6 +183,8 @@ void RenderAngeUnified::RenderBufferDataAngeUnified::ensure_allocated(RD::DataFo
 	allocated_size = sz;
 	allocated_color_format = p_color_format;
 	allocated_views = views;
+	curr_depth_ping = 0;
+	last_valid_depth_ping = 0;
 	prev_frame_valid = false;
 }
 
@@ -809,8 +811,7 @@ void RenderAngeUnified::_build_unified_lighting_and_shadows(RenderDataRD *p_rend
 
 	Ref<RenderSceneBuffersRD> rb = p_render_data->render_buffers;
 	p_rb_data->ensure_allocated(rb->get_base_data_format());
-	const uint32_t prev_ping = 1u - p_rb_data->curr_depth_ping;
-	current_prev_depth_tex = p_rb_data->prev_frame_valid ? p_rb_data->gbuf_depth[prev_ping] : RID();
+	current_prev_depth_tex = p_rb_data->prev_frame_valid ? p_rb_data->gbuf_depth[p_rb_data->last_valid_depth_ping] : RID();
 
 	const Transform3D &cam_xform = p_render_data->scene_data->cam_transform;
 	const Transform3D view_inv_xform = cam_xform.affine_inverse();
@@ -837,6 +838,8 @@ void RenderAngeUnified::_build_unified_lighting_and_shadows(RenderDataRD *p_rend
 				float lenergy = light_storage->light_get_param(base, RSE::LIGHT_PARAM_ENERGY);
 				if (is_using_physical_light_units()) {
 					lenergy *= light_storage->light_get_param(base, RSE::LIGHT_PARAM_INTENSITY);
+				} else {
+					lenergy *= Math::PI;
 				}
 				if (p_render_data->camera_attributes.is_valid()) {
 					lenergy *= RSG::camera_attributes->camera_attributes_get_exposure_normalization_factor(p_render_data->camera_attributes);
@@ -947,7 +950,7 @@ void RenderAngeUnified::_build_unified_lighting_and_shadows(RenderDataRD *p_rend
 						continue;
 					}
 					gi->pvsc_visit_tag = visit_tag;
-					if (!gi->data->skeleton.is_valid() && gi->prev_transform_change_frame != frame) {
+					if (!gi->data->skeleton.is_valid()) {
 						dir_casters_static.push_back(gi);
 					}
 				}
@@ -971,7 +974,11 @@ void RenderAngeUnified::_build_unified_lighting_and_shadows(RenderDataRD *p_rend
 		rd->draw_list_end();
 	}
 
-	const bool want_rsm = primary_sun_instance.is_valid() && !dir_casters_static.is_empty() && hybrid_gi.should_refresh_rsm(cam_xform.origin, sun_dir_to_light, frame);
+	const bool sun_casts_rsm = primary_sun_instance.is_valid() && !dir_casters_static.is_empty();
+	if (!sun_casts_rsm) {
+		hybrid_gi.invalidate_rsm();
+	}
+	const bool want_rsm = sun_casts_rsm && hybrid_gi.should_refresh_rsm(cam_xform.origin, sun_dir_to_light, frame);
 
 	if (!p_render_data->directional_shadows.is_empty() || !p_render_data->shadows.is_empty() || want_rsm) {
 		_render_shadow_begin();
@@ -1226,7 +1233,7 @@ void RenderAngeUnified::_render_scene(RenderDataRD *p_render_data, const Color &
 	} else if (rb_data.is_valid()) {
 		screen_size = rb->get_internal_size();
 		rb_data->ensure_allocated(rb->get_base_data_format());
-		rb_data->curr_depth_ping = uint32_t(frame & 1u);
+		rb_data->curr_depth_ping = rb_data->prev_frame_valid ? (1u - rb_data->last_valid_depth_ping) : 0u;
 		samplers = rb->get_samplers();
 	} else {
 		ERR_FAIL();
@@ -1672,6 +1679,7 @@ void RenderAngeUnified::_render_scene(RenderDataRD *p_render_data, const Color &
 		}
 
 		rb_data->prev_view_proj = curr_view_proj;
+		rb_data->last_valid_depth_ping = rb_data->curr_depth_ping;
 		rb_data->prev_frame_valid = true;
 	}
 

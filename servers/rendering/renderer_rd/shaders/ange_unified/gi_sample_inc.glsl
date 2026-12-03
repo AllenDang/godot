@@ -56,9 +56,9 @@ bool ange_sample_gi_cascade(int cascade, vec3 world_pos, vec3 world_normal, out 
 	dom_dir = (len_d > 1e-4) ? (dom_dir / len_d) : vec3(0.0, 1.0, 0.0);
 	float aniso = clamp(l1_aniso.w, 0.0, 1.0);
 
-	float dir_response = mix(1.0, 0.60 + 0.70 * clamp(dot(world_normal, dom_dir) * 0.5 + 0.5, 0.0, 1.0), aniso);
+	float dir_response = mix(1.0, 0.52 + 0.78 * clamp(dot(world_normal, dom_dir) * 0.5 + 0.5, 0.0, 1.0), aniso);
 	r_irradiance = l0_vis.rgb * dir_response;
-	r_bent_normal = normalize(mix(world_normal, dom_dir, aniso * 0.45));
+	r_bent_normal = normalize(mix(world_normal, dom_dir, aniso * 0.52));
 	r_sky_vis = l0_vis.a;
 	return true;
 }
@@ -81,21 +81,21 @@ vec4 ange_sample_screen_gi_bilateral(vec3 world_pos) {
 
 	vec2 qsize = vec2(textureSize(sampler2D(gi_screen_short_range, SAMPLER_NEAREST_CLAMP), 0));
 	vec2 inv_qsize = 1.0 / max(qsize, vec2(1.0));
-	vec2 tc = prev_uv * qsize - vec2(0.5);
-	vec2 base_tc = floor(tc);
-	vec2 f = tc - base_tc;
+	vec2 center_tc = floor(prev_uv * qsize);
 
+	// 3x3 Gaussian-Tent Depth-Guided Bilateral Filter (completely dissolves quarter-res 2x2 Bayer phase with sharp edges!):
+	const float kTentW[3] = float[3](0.25, 0.50, 0.25);
 	vec4 accum = vec4(0.0);
 	float w_sum = 0.0;
-	for (int dy = 0; dy <= 1; dy++) {
-		for (int dx = 0; dx <= 1; dx++) {
-			vec2 suv = clamp((base_tc + vec2(float(dx), float(dy)) + vec2(0.5)) * inv_qsize, vec2(0.002), vec2(0.998));
-			float bw = (dx == 0 ? (1.0 - f.x) : f.x) * (dy == 0 ? (1.0 - f.y) : f.y);
+	for (int dy = -1; dy <= 1; dy++) {
+		float wy = kTentW[dy + 1];
+		for (int dx = -1; dx <= 1; dx++) {
+			vec2 suv = clamp((center_tc + vec2(float(dx), float(dy)) + vec2(0.5)) * inv_qsize, vec2(0.002), vec2(0.998));
+			float bw = kTentW[dx + 1] * wy;
 			float tap_ndc_z = textureLod(sampler2D(prev_depth_pyramid, SAMPLER_NEAREST_CLAMP), suv, 0.0).r;
 			if (tap_ndc_z > 1e-6) {
-				// Reversed-Z relative depth ratio (z ~ z_near / linear_depth): 8% linear depth tolerance!
 				float rel_err = abs(tap_ndc_z - exp_ndc_z) / max(max(tap_ndc_z, exp_ndc_z), 1e-5);
-				float dw = exp(-rel_err * 18.0) * step(rel_err, 0.12);
+				float dw = exp(-rel_err * 22.0) * step(rel_err, 0.12);
 				float w = bw * dw;
 				if (w > 1e-4) {
 					accum += textureLod(sampler2D(gi_screen_short_range, SAMPLER_NEAREST_CLAMP), suv, 0.0) * w;

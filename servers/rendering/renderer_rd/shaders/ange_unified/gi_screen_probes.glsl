@@ -73,25 +73,30 @@ void main() {
 		view_n = -view_n;
 	}
 
-	float ign = fract(52.9829189 * fract(dot(vec2(gid) + float(params.out_size_and_valid.w & 7) * vec2(11.3, 7.1), vec2(0.06711056, 0.00583715))));
-	float base_angle = ign * 1.5707963;
+	// Matched 2x2 Bayer angular + radial stratification (integrated seamlessly by the 3x3 bilateral tent filter!):
+	int bx = gid.x & 1;
+	int by = gid.y & 1;
+	float bayer_ang = float((bx + (by << 1)) ^ (params.out_size_and_valid.w & 3)) * 0.25;
+	float bayer_rad = float(((bx << 1) + (by ^ bx) + params.out_size_and_valid.w) & 3) * 0.25 + 0.125;
+	float base_angle = bayer_ang * 1.5707963;
 
-	float world_rad = params.radius_and_intensity.x;
-	float uv_rad = clamp((world_rad * abs(params.proj_mat[0][0]) * 0.5) / view_dist, 0.006, 0.14);
+	float world_rad = params.radius_and_intensity.x * 0.68;
+	float uv_rad = clamp((world_rad * abs(params.proj_mat[0][0]) * 0.5) / view_dist, 0.005, 0.10);
 
-	const float kStepFracs[3] = float[3](0.12, 0.42, 0.94);
 	float micro_occ = 0.0;
 	float macro_occ = 0.0;
 	vec3 short_bounce = vec3(0.0);
 
-	// 4 directions x 3 dual-scale steps (0.15m micro-crevices + 1.4m macro volume occlusion):
+	// 4 directions x 4 radially-stratified steps (zero concentric ruler banding on flat walls!):
 	for (int d = 0; d < 4; d++) {
 		float ang = base_angle + float(d) * 1.5707963;
 		vec2 dir_uv = vec2(cos(ang), sin(ang));
 		float dir_max_h = 0.0;
-		for (int s = 0; s < 3; s++) {
-			float jitter_s = mix(kStepFracs[s] * 0.78, kStepFracs[s] * 1.15, fract(ign + float(s) * 0.37));
-			vec2 suv = uv + dir_uv * (uv_rad * jitter_s);
+		float dir_micro_h = 0.0;
+		for (int s = 0; s < 4; s++) {
+			float lin_t = (float(s) + bayer_rad) * 0.25;
+			float step_frac = mix(0.06, 1.0, lin_t * lin_t);
+			vec2 suv = uv + dir_uv * (uv_rad * step_frac);
 			if (any(lessThan(suv, vec2(0.004))) || any(greaterThan(suv, vec2(0.996)))) {
 				continue;
 			}
@@ -102,35 +107,38 @@ void main() {
 			vec3 sp = reconstruct_view_pos(suv, sd);
 			vec3 delta = sp - p_center;
 			float dist = length(delta);
-			float max_range = (s == 0) ? (world_rad * 0.42) : (world_rad * 1.35);
+			float max_range = (s <= 1) ? (world_rad * 0.55) : (world_rad * 1.35);
 			if (dist > 0.015 && dist < max_range) {
 				vec3 dir_v = delta / dist;
-				float h_cos = clamp(dot(view_n, dir_v) - 0.05, 0.0, 1.0);
-				float thickness_atten = 1.0 - smoothstep(max_range * 0.55, max_range, dist);
-				float h_eff = h_cos * thickness_atten;
-				if (s == 0) {
-					micro_occ += h_eff;
+				float h_cos = clamp(dot(view_n, dir_v) - 0.06, 0.0, 1.0);
+				float dist_falloff = 1.0 - clamp(dist / max_range, 0.0, 1.0);
+				float h_eff = h_cos * dist_falloff * dist_falloff;
+				if (s <= 1) {
+					dir_micro_h = max(dir_micro_h, h_eff);
 				}
 				dir_max_h = max(dir_max_h, h_eff);
 
 				if (h_eff > 0.02) {
-					vec3 hit_radiance = min(textureLod(prev_color_tex, suv, 0.0).rgb, vec3(6.0));
-					short_bounce += hit_radiance * h_eff * (1.0 / (1.0 + dist * 1.5));
+					vec3 hit_rad = min(textureLod(prev_color_tex, suv, 0.0).rgb * params.radius_and_intensity.z, vec3(5.0));
+					float hit_sat = max(max(hit_rad.r, hit_rad.g), hit_rad.b) - min(min(hit_rad.r, hit_rad.g), hit_rad.b);
+					vec3 bounce_src = hit_rad * clamp(hit_sat * 1.25, 0.0, 0.75);
+					short_bounce += bounce_src * h_eff * (1.0 / (1.0 + dist * 1.1));
 				}
 			}
 		}
+		micro_occ += dir_micro_h;
 		macro_occ += dir_max_h;
 	}
 
-	float combined_occ = (micro_occ * 0.14 + macro_occ * 0.18) * params.radius_and_intensity.y;
-	float ao = clamp(1.0 - combined_occ, 0.24, 1.0);
-	vec3 bounce = short_bounce * (0.045 * params.radius_and_intensity.z);
+	float combined_occ = (micro_occ * 0.22 + macro_occ * 0.28) * params.radius_and_intensity.y;
+	float ao = clamp(1.0 - combined_occ, 0.18, 1.0);
+	vec3 bounce = short_bounce * (1.0 / 12.0);
 
 	vec4 result = vec4(bounce, ao);
 	if (params.radius_and_intensity.w > 0.01) {
 		vec4 hist = textureLod(history_short_range_tex, uv, 0.0);
 		float ao_diff = abs(hist.a - ao);
-		float eff_hyst = params.radius_and_intensity.w * exp(-ao_diff * 5.0);
+		float eff_hyst = params.radius_and_intensity.w * exp(-ao_diff * 4.5);
 		result = mix(result, hist, eff_hyst);
 	}
 	imageStore(dst_short_range_gi, gid, result);

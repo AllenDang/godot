@@ -23,6 +23,7 @@ private:
 	RID irradiance_l0_ping[2]; // 32 x 16 x 96 RGBA16F
 	RID direction_l1_tex; // 32 x 16 x 96 RGBA8_SNORM
 	uint32_t current_ping = 0;
+	uint32_t sr_ping = 0;
 	bool history_valid = false;
 
 	// Lightweight 128x128 Directional Reflective Shadow Map (RSM)
@@ -34,6 +35,7 @@ private:
 	Projection last_rsm_uv_to_world;
 	Vector3 last_rsm_center;
 	Vector3 last_rsm_sun_dir;
+	Vector3 prev_probe_sun_dir;
 	bool rsm_valid = false;
 
 	Vector3 prev_cascade_origins[ANGE_GI_CASCADES];
@@ -60,6 +62,7 @@ public:
 	bool should_refresh_rsm(const Vector3 &p_cam_origin, const Vector3 &p_sun_dir, uint64_t p_frame) const;
 	void prepare_rsm_view(const Vector3 &p_cam_origin, const Vector3 &p_sun_dir, Projection &r_proj, Transform3D &r_xform);
 	void mark_rsm_rendered(const Vector3 &p_cam_origin, const Vector3 &p_sun_dir, const Projection &p_proj, const Transform3D &p_xform);
+	_FORCE_INLINE_ void invalidate_rsm() { rsm_valid = false; }
 
 	void update_world_and_screen_probes(
 			uint64_t p_frame,

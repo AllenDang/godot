@@ -119,6 +119,47 @@ float ange_sample_omni_dp_pcf(texture2D shadow_tex, float blur_scale, vec2 coord
 	return sum / float(samples);
 }
 
+// 6-Step Micro-Range Screen-Space Contact Shadows (SSCS):
+// Seals <4.5cm shadow-map normal-bias Peter-Panning gaps at object bases without casting staircase bands!
+float ange_eval_screen_contact_shadow(vec3 world_pos, vec3 world_geo_n, vec3 world_L, float view_dist, float frame_cnt) {
+	if (ange_unified.gi_sky_ambient_ground.w <= 0.5 || view_dist >= 20.0 || abs(projection_matrix[2][3]) < 0.5) {
+		return 1.0;
+	}
+	float dist_fade = 1.0 - smoothstep(12.0, 20.0, view_dist);
+	float jitter = ange_shadow_ign(gl_FragCoord.xy + vec2(17.0, 31.0), frame_cnt);
+	vec3 ray_origin = world_pos + world_geo_n * max(0.008, view_dist * 0.0025);
+	float t_min = 0.008;
+	float t_max = 0.046;
+
+	float hit_occ = 0.0;
+	for (int s = 0; s < 6; s++) {
+		float frac_t = (float(s) + jitter) * (1.0 / 6.0);
+		float t = mix(t_min, t_max, frac_t);
+		vec3 sample_w = ray_origin + world_L * t;
+		vec4 pclip = ange_unified.prev_view_proj * vec4(sample_w, 1.0);
+		if (pclip.w <= 0.05) {
+			break;
+		}
+		vec2 suv = (pclip.xy / pclip.w) * 0.5 + 0.5;
+		if (any(lessThan(suv, vec2(0.003))) || any(greaterThan(suv, vec2(0.997)))) {
+			break;
+		}
+		float scene_ndc_z = textureLod(sampler2D(prev_depth_pyramid, SAMPLER_NEAREST_CLAMP), suv, 0.0).r;
+		if (scene_ndc_z <= 1e-6) {
+			continue;
+		}
+		float scene_lin_z = projection_matrix[3][2] / max(scene_ndc_z + projection_matrix[2][2], 1e-6);
+		float occ_thickness = pclip.w - scene_lin_z;
+		float min_thick = max(0.007, pclip.w * 0.0035);
+		float max_thick = 0.042;
+		if (occ_thickness > min_thick && occ_thickness < max_thick) {
+			float atten = (1.0 - frac_t * 0.55) * (1.0 - smoothstep(max_thick * 0.55, max_thick, occ_thickness));
+			hit_occ = max(hit_occ, atten);
+		}
+	}
+	return 1.0 - clamp(hit_occ * dist_fade * 0.72, 0.0, 0.72);
+}
+
 void ange_eval_direct_brdf(
 		vec3 N,
 		vec3 V,
@@ -366,16 +407,21 @@ void main() {
 
 	float capsule_ambient_ao = ange_eval_capsule_ambient_ao(world_pos, world_normal);
 
-	// 1. Directional Lights + D32_SFLOAT 2048^2 PSSM Cascades + 12-Tap IGN-Rotated Vogel Disk Soft PCF:
+	// 1. Directional Lights + D32_SFLOAT 2048^2 PCSS Variable-Penumbra Shadows + Screen-Space Contact Shadows:
+	vec3 world_geo_N = normalize(mat3(inv_view_mat) * geo_N);
 	uint dir_count = sc_directional_lights(scene_data.directional_light_count);
 	for (uint i = 0u; i < dir_count; i++) {
+		vec3 L = normalize(directional_lights.data[i].direction);
 		float shadow = 1.0;
 		if ((flags & ANGE_GBUF_FLAG_SHADOWS_DISABLED) == 0u && directional_lights.data[i].shadow_opacity > 0.001) {
 			float s_pssm = ange_eval_directional_pssm_shadow(i, vertex, geo_N, scene_data.taa_frame_count);
+			if (s_pssm > 0.02 && shading_model != ANGE_SHADING_TWO_SIDED_FOLIAGE && dot(geo_N, L) > 0.02) {
+				vec3 world_L = normalize(mat3(inv_view_mat) * L);
+				s_pssm *= ange_eval_screen_contact_shadow(world_pos, world_geo_N, world_L, view_dist, scene_data.taa_frame_count);
+			}
 			shadow = mix(1.0, s_pssm, directional_lights.data[i].shadow_opacity);
 		}
 
-		vec3 L = normalize(directional_lights.data[i].direction);
 		vec3 l_rad = directional_lights.data[i].color * directional_lights.data[i].energy;
 		float size_A = sc_use_light_soft_shadows() ? clamp(directional_lights.data[i].size, 0.0, 1.0) : 0.0;
 		ange_eval_direct_brdf(
@@ -565,9 +611,9 @@ void main() {
 			oct_amb *= scene_data.IBL_exposure_normalization;
 			base_env_amb = mix(flat_amb, oct_amb * scene_data.ambient_light_color_energy.a, scene_data.ambient_color_sky_mix);
 			vec3 colored_ao = mix(vec3(combined_ao), ange_multi_bounce_ao(combined_ao, albedo), ange_unified.gi_params0.y);
-			// Attenuate additive bounce on already bright direct-sunlit surfaces to preserve crisp shadow-to-sun contrast:
-			float sun_mask = clamp(dot(diffuse_light, vec3(0.2126, 0.7152, 0.0722)) * 1.15, 0.0, 1.0);
-			gi_diffuse_irr = gi_diffuse_irr * mix(1.0, 0.32, sun_mask) + base_env_amb * mix(0.62, 1.0, sky_vis) * colored_ao;
+			// Attenuate additive bounce on already bright direct-sunlit surfaces while deepening indoor/alcove sky enclosure:
+			float sun_mask = clamp(dot(diffuse_light, vec3(0.2126, 0.7152, 0.0722)) * 1.10, 0.0, 1.0);
+			gi_diffuse_irr = gi_diffuse_irr * mix(1.0, 0.30, sun_mask) + base_env_amb * mix(0.48, 1.0, sky_vis) * colored_ao;
 		} else if (ange_unified.gi_sky_ambient_top.w <= 0.5 && bool(scene_data.flags & SCENE_DATA_FLAGS_USE_AMBIENT_LIGHT)) {
 			base_env_amb = scene_data.ambient_light_color_energy.rgb;
 			vec3 colored_ao = mix(vec3(combined_ao), ange_multi_bounce_ao(combined_ao, albedo), ange_unified.gi_params0.y);

@@ -107,6 +107,7 @@ private:
 		RID last_resolved_color;
 		Projection prev_view_proj;
 		uint32_t curr_depth_ping = 0;
+		uint32_t last_valid_depth_ping = 0;
 		bool prev_frame_valid = false;
 
 		void ensure_allocated(RD::DataFormat p_color_format);

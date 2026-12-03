@@ -14,7 +14,7 @@ static constexpr uint32_t ANGE_GI_DIM_X = 32;
 static constexpr uint32_t ANGE_GI_DIM_Y = 16;
 static constexpr uint32_t ANGE_GI_DIM_Z = 32;
 static constexpr uint32_t ANGE_GI_TOTAL_Z = ANGE_GI_DIM_Z * ANGE_GI_CASCADES; // 96 slices
-static constexpr uint32_t ANGE_GI_RSM_RES = 128;
+static constexpr uint32_t ANGE_GI_RSM_RES = 256;
 
 static constexpr uint32_t ANGE_ZBIN_TILE_SIZE = 16;
 static constexpr uint32_t ANGE_ZBIN_SLICE_COUNT = 64;

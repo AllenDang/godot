@@ -209,12 +209,12 @@ void RealtimeHybridGI::prepare_rsm_view(const Vector3 &p_cam_origin, const Vecto
 	const Vector3 y_axis = z_axis.cross(x_axis).normalized();
 	const Basis sun_basis(x_axis, y_axis, z_axis);
 
-	// Snap to 2m grid over a 96m x 96m local GI domain around the camera.
+	// Snap to 2m grid over a 64m x 64m local GI domain around the camera (0.25m/texel @ 256x256 RSM).
 	const Vector3 snapped(
 			Math::floor(p_cam_origin.x * 0.5f + 0.5f) * 2.0f,
 			Math::floor(p_cam_origin.y * 0.25f + 0.5f) * 4.0f,
 			Math::floor(p_cam_origin.z * 0.5f + 0.5f) * 2.0f);
-	constexpr float RSM_SPAN = 96.0f;
+	constexpr float RSM_SPAN = 64.0f;
 	constexpr float RSM_DEPTH = 256.0f;
 	r_xform = Transform3D(sun_basis, snapped + z_axis * (RSM_DEPTH * 0.5f));
 
@@ -264,7 +264,7 @@ void RealtimeHybridGI::update_world_and_screen_probes(
 	UniformSetCacheRD *uset_cache = UniformSetCacheRD::get_singleton();
 	r_screen_short_range_tex = fallback_white_2d;
 
-	const float spacings[ANGE_GI_CASCADES] = { 1.5f, 6.0f, 24.0f };
+	const float spacings[ANGE_GI_CASCADES] = { 1.0f, 4.0f, 16.0f };
 	const Vector3 cam_pos = p_cam_transform.origin;
 
 	GiUpdateParamsCPU gp = {};
@@ -311,11 +311,12 @@ void RealtimeHybridGI::update_world_and_screen_probes(
 	}
 
 	const bool prev_tex_ok = p_prev_frame_valid && p_prev_color_tex.is_valid() && p_prev_depth_tex.is_valid();
+	const float lum_mult = p_rb.is_valid() ? p_rb->get_luminance_multiplier() : 1.0f;
 
-	r_ubo.gi_params0[0] = 0.65f; // gi_intensity
-	r_ubo.gi_params0[1] = 0.80f; // multi_bounce_ao_strength
+	r_ubo.gi_params0[0] = 0.95f; // gi_intensity
+	r_ubo.gi_params0[1] = 0.38f; // multi_bounce_ao_strength
 	r_ubo.gi_params0[2] = p_rb.is_valid() ? 1.0f : 0.0f; // screen_gi_weight
-	r_ubo.gi_params0[3] = 0.72f; // specular_occlusion_strength
+	r_ubo.gi_params0[3] = 0.78f; // specular_occlusion_strength
 
 	r_ubo.gi_sky_ambient_top[0] = p_sky_zenith.r;
 	r_ubo.gi_sky_ambient_top[1] = p_sky_zenith.g;
@@ -331,6 +332,10 @@ void RealtimeHybridGI::update_world_and_screen_probes(
 		const uint32_t prev_idx = current_ping;
 		const uint32_t dst_idx = 1u - current_ping;
 
+		const Vector3 norm_sun = p_sun_dir.normalized();
+		const bool sun_jumped = !history_valid || norm_sun.dot(prev_probe_sun_dir) < 0.985f;
+		prev_probe_sun_dir = norm_sun;
+
 		gp.sun_dir_and_rsm_valid[0] = p_sun_dir.x;
 		gp.sun_dir_and_rsm_valid[1] = p_sun_dir.y;
 		gp.sun_dir_and_rsm_valid[2] = p_sun_dir.z;
@@ -339,12 +344,12 @@ void RealtimeHybridGI::update_world_and_screen_probes(
 		gp.sun_color_and_hysteresis[0] = p_sun_illuminance.r;
 		gp.sun_color_and_hysteresis[1] = p_sun_illuminance.g;
 		gp.sun_color_and_hysteresis[2] = p_sun_illuminance.b;
-		gp.sun_color_and_hysteresis[3] = history_valid ? 0.86f : 0.0f;
+		gp.sun_color_and_hysteresis[3] = sun_jumped ? 0.0f : 0.86f;
 
 		gp.sky_top_and_prev_valid[0] = p_sky_zenith.r;
 		gp.sky_top_and_prev_valid[1] = p_sky_zenith.g;
 		gp.sky_top_and_prev_valid[2] = p_sky_zenith.b;
-		gp.sky_top_and_prev_valid[3] = prev_tex_ok ? 1.0f : 0.0f;
+		gp.sky_top_and_prev_valid[3] = prev_tex_ok ? lum_mult : 0.0f;
 
 		gp.sky_ground_and_frame[0] = p_sky_ground.r;
 		gp.sky_ground_and_frame[1] = p_sky_ground.g;
@@ -354,7 +359,7 @@ void RealtimeHybridGI::update_world_and_screen_probes(
 		// Full 96-slice update (32x16x96 = 49,152 probes = 768 workgroups, <0.25ms on mobile/M-series!)
 		gp.slice_update_range[0] = 0;
 		gp.slice_update_range[1] = int32_t(ANGE_GI_TOTAL_Z);
-		gp.slice_update_range[2] = history_valid ? 0 : 1;
+		gp.slice_update_range[2] = sun_jumped ? 1 : 0;
 		gp.slice_update_range[3] = 0;
 
 		rd->buffer_update(probe_params_ubo, 0, sizeof(GiUpdateParamsCPU), &gp);
@@ -385,28 +390,30 @@ void RealtimeHybridGI::update_world_and_screen_probes(
 		history_valid = true;
 	}
 
-	// Layer 2: Quarter-Resolution Screen-Space Short-Range GI + Contact Horizon AO
+	// Layer 2: Half-Resolution Stratified Horizon GTAO + Short-Range GI
 	if (p_rb.is_valid()) {
 		const Size2i internal_sz = p_rb->get_internal_size();
-		// Align quarter-res size to multiples of 2 per code standards.
-		const Size2i quarter_sz(
-				MAX(2, ((internal_sz.x + 3) / 4 + 1) & ~1),
-				MAX(2, ((internal_sz.y + 3) / 4 + 1) & ~1));
+		// Align half-res size to multiples of 2 per code standards.
+		const Size2i half_sz(
+				MAX(2, ((internal_sz.x + 1) / 2 + 1) & ~1),
+				MAX(2, ((internal_sz.y + 1) / 2 + 1) & ~1));
 
 		const StringName ctx = SNAME("ange_unified_gi");
 		const StringName name_a = SNAME("sr_gi_0");
 		const StringName name_b = SNAME("sr_gi_1");
 		const uint32_t sr_usage = RD::TEXTURE_USAGE_SAMPLING_BIT | RD::TEXTURE_USAGE_STORAGE_BIT;
 
-		if (!p_rb->has_texture(ctx, name_a) || p_rb->get_texture_slice_size(ctx, name_a, 0) != quarter_sz) {
+		if (!p_rb->has_texture(ctx, name_a) || p_rb->get_texture_slice_size(ctx, name_a, 0) != half_sz) {
 			if (p_rb->has_texture(ctx, name_a)) {
 				p_rb->clear_context(ctx);
 			}
-			p_rb->create_texture(ctx, name_a, RD::DATA_FORMAT_R16G16B16A16_SFLOAT, sr_usage, RD::TEXTURE_SAMPLES_1, quarter_sz);
-			p_rb->create_texture(ctx, name_b, RD::DATA_FORMAT_R16G16B16A16_SFLOAT, sr_usage, RD::TEXTURE_SAMPLES_1, quarter_sz);
+			p_rb->create_texture(ctx, name_a, RD::DATA_FORMAT_R16G16B16A16_SFLOAT, sr_usage, RD::TEXTURE_SAMPLES_1, half_sz);
+			p_rb->create_texture(ctx, name_b, RD::DATA_FORMAT_R16G16B16A16_SFLOAT, sr_usage, RD::TEXTURE_SAMPLES_1, half_sz);
+			sr_ping = 0;
 		}
 
-		const bool flip_sr = (p_frame & 1u) != 0u;
+		sr_ping = 1u - sr_ping;
+		const bool flip_sr = (sr_ping != 0u);
 		RID sr_dst = p_rb->get_texture(ctx, flip_sr ? name_b : name_a);
 		RID sr_hist = p_rb->get_texture(ctx, flip_sr ? name_a : name_b);
 
@@ -415,14 +422,14 @@ void RealtimeHybridGI::update_world_and_screen_probes(
 		// p_cam_projection is already depth-corrected for Vulkan/Metal clip space ([0..1] Reversed-Z, Y-down)!
 		copy_proj(p_cam_projection, sp.proj_mat);
 		copy_proj(p_cam_projection.inverse(), sp.inv_proj_mat);
-		sp.out_size_and_valid[0] = quarter_sz.x;
-		sp.out_size_and_valid[1] = quarter_sz.y;
+		sp.out_size_and_valid[0] = half_sz.x;
+		sp.out_size_and_valid[1] = half_sz.y;
 		sp.out_size_and_valid[2] = prev_ok ? 1 : 0;
 		sp.out_size_and_valid[3] = int32_t(p_frame & 1023u);
 		sp.radius_and_intensity[0] = CLAMP(p_ssao_radius, 0.35f, 3.0f);
 		sp.radius_and_intensity[1] = MAX(p_ssao_intensity, 0.0f);
-		sp.radius_and_intensity[2] = p_enable_gi ? 0.55f : 0.0f;
-		sp.radius_and_intensity[3] = prev_ok ? 0.65f : 0.0f;
+		sp.radius_and_intensity[2] = p_enable_gi ? (1.0f * lum_mult) : 0.0f;
+		sp.radius_and_intensity[3] = prev_ok ? 0.55f : 0.0f;
 
 		rd->buffer_update(screen_params_ubo, 0, sizeof(ScreenGiParamsCPU), &sp);
 
@@ -441,7 +448,7 @@ void RealtimeHybridGI::update_world_and_screen_probes(
 		RD::ComputeListID cl = rd->compute_list_begin();
 		rd->compute_list_bind_compute_pipeline(cl, screen_pipeline);
 		rd->compute_list_bind_uniform_set(cl, s_uset, 0);
-		rd->compute_list_dispatch_threads(cl, quarter_sz.x, quarter_sz.y, 1);
+		rd->compute_list_dispatch_threads(cl, half_sz.x, half_sz.y, 1);
 		rd->compute_list_end();
 
 		r_screen_short_range_tex = sr_dst;

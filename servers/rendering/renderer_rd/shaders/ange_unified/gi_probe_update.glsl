@@ -75,7 +75,7 @@ void main() {
 	vec3 accum_irradiance = vec3(0.0);
 	vec3 accum_dir = vec3(0.0, 0.35, 0.0);
 
-	// 1. Gather multi-bounce sunlit surfels & sky enclosure from the 128x128 Directional RSM:
+	// 1. Gather multi-bounce sunlit surfels & sky enclosure from the 256x256 Directional RSM (64m x 64m):
 	if (params.sun_dir_and_rsm_valid.w > 0.5) {
 		vec4 probe_rsm_clip = params.rsm_world_to_uv * vec4(probe_pos, 1.0);
 		vec3 probe_rsm_uv = probe_rsm_clip.xyz / max(probe_rsm_clip.w, 1e-6);
@@ -91,16 +91,16 @@ void main() {
 					vec4 caster_w = params.rsm_uv_to_world * vec4(ouv * 2.0 - 1.0, caster_d, 1.0);
 					vec3 caster_pos = caster_w.xyz / max(caster_w.w, 1e-6);
 					float height_above = caster_pos.y - probe_pos.y;
-					if (height_above > spacing * 0.55) {
-						occ_acc += clamp(1.0 - exp(-height_above * 0.12), 0.0, 0.72);
+					if (height_above > spacing * 0.45) {
+						occ_acc += clamp(1.0 - exp(-height_above * 0.18), 0.0, 0.85);
 					}
 				}
 			}
-			sky_visibility = clamp(1.0 - occ_acc * 0.2, 0.26, 1.0);
+			sky_visibility = clamp(1.0 - occ_acc * 0.22, 0.22, 1.0);
 		}
 
 		// Sample 16 stratified RSM surfels around probe's projected neighborhood for rich diffuse color bleeding:
-		float search_uv_rad = clamp(spacing * 0.032 + 0.055, 0.05, 0.30);
+		float search_uv_rad = clamp(spacing * 0.045 + 0.065, 0.06, 0.34);
 		vec3 rsm_bounce = vec3(0.0);
 		for (uint s = 0u; s < 16u; s++) {
 			vec2 xi = gi_hammersley(s, 16u, rot);
@@ -120,7 +120,7 @@ void main() {
 			vec3 surfel_normal = normalize(textureLod(rsm_normal_tex, suv, 0.0).xyz * 2.0 - 1.0);
 
 			vec3 to_probe = probe_pos - surfel_pos;
-			float dist2 = dot(to_probe, to_probe) + spacing * spacing * 0.55;
+			float dist2 = dot(to_probe, to_probe) + spacing * spacing * 0.45;
 			float dist = sqrt(dist2);
 			vec3 dir_from_surfel = to_probe / max(dist, 1e-4);
 
@@ -128,11 +128,14 @@ void main() {
 			if (cos_emit > 0.02) {
 				float ndotl = max(dot(surfel_normal, params.sun_dir_and_rsm_valid.xyz), 0.0);
 				vec3 multi_bounce = sample_prev_world_gi(surfel_pos + surfel_normal * spacing * 0.5, cascade);
-				vec3 surfel_radiance = surfel_albedo * (params.sun_color_and_hysteresis.rgb * ndotl + multi_bounce * 0.55) * (1.0 / 3.14159265);
-				float search_r_m = search_uv_rad * 96.0;
+				float albedo_sat = max(max(surfel_albedo.r, surfel_albedo.g), surfel_albedo.b) - min(min(surfel_albedo.r, surfel_albedo.g), surfel_albedo.b);
+				float color_gain = mix(0.38, 1.45, clamp(albedo_sat * 1.45, 0.0, 1.0));
+				vec3 surfel_radiance = surfel_albedo * color_gain * (params.sun_color_and_hysteresis.rgb * ndotl + multi_bounce * 0.18) * (1.0 / 3.14159265);
+				float search_r_m = search_uv_rad * 64.0;
 				float disk_area = 3.14159265 * search_r_m * search_r_m;
-				float form_factor = min((cos_emit * disk_area) / (16.0 * max(dist2, spacing * spacing * 0.75)), 0.34);
-				vec3 contrib = surfel_radiance * form_factor * 1.45;
+				// Strictly energy-conserving hemispherical form factor (16 * 0.022 = 0.352 <= 0.36):
+				float form_factor = min((cos_emit * disk_area) / (16.0 * 3.14159265 * max(dist2, spacing * spacing * 0.85)), 0.022);
+				vec3 contrib = surfel_radiance * form_factor;
 				rsm_bounce += contrib;
 				// Note: incident light arrives FROM surfel (`-dir_from_surfel` points from probe toward bright surfel!):
 				accum_dir += (-dir_from_surfel) * dot(contrib, vec3(0.2126, 0.7152, 0.0722));
@@ -141,17 +144,18 @@ void main() {
 		accum_irradiance += rsm_bounce;
 	}
 
-	// 2. Gather Emissive / Local-Light Screen Surfels from Previous Lit Frame:
-	if (params.sky_top_and_prev_valid.w > 0.5 && cascade <= 1) {
+	// 2. Gather Local Colored & Lit Screen Surfels in Near Cascade (handles roofed alcoves & local lights without cross-zone wash!):
+	if (params.sky_top_and_prev_valid.w > 0.01 && cascade == 0) {
+		float lum_mult = params.sky_top_and_prev_valid.w;
 		vec4 pclip = params.prev_view_proj * vec4(probe_pos, 1.0);
-		if (pclip.w > 0.2) {
+		if (pclip.w > 0.15) {
 			vec2 center_uv = (pclip.xy / pclip.w) * 0.5 + 0.5;
-			if (all(greaterThan(center_uv, vec2(-0.15))) && all(lessThan(center_uv, vec2(1.15)))) {
+			if (all(greaterThan(center_uv, vec2(-0.35))) && all(lessThan(center_uv, vec2(1.35)))) {
 				vec3 screen_bounce = vec3(0.0);
-				for (uint k = 0u; k < 6u; k++) {
-					vec2 xi = gi_hammersley(k, 6u, rot + 0.37);
+				for (uint k = 0u; k < 12u; k++) {
+					vec2 xi = gi_hammersley(k, 12u, rot + 0.37);
 					float ang = xi.y * 6.2831853;
-					vec2 suv = clamp(center_uv + vec2(cos(ang), sin(ang)) * (0.08 * sqrt(xi.x)), vec2(0.01), vec2(0.99));
+					vec2 suv = clamp(center_uv + vec2(cos(ang), sin(ang)) * (0.34 * sqrt(xi.x)), vec2(0.01), vec2(0.99));
 					float sd = textureLod(prev_scene_depth_tex, suv, 0.0).r;
 					if (sd <= 1e-5) {
 						continue;
@@ -160,16 +164,22 @@ void main() {
 					vec3 spos = wh.xyz / max(wh.w, 1e-6);
 					vec3 diff = spos - probe_pos;
 					float d2 = dot(diff, diff);
-					float max_r = spacing * 5.0;
+					float max_r = spacing * 4.4;
 					if (d2 < max_r * max_r && d2 > 0.04) {
-						vec3 scol = min(textureLod(prev_scene_color_tex, suv, 0.0).rgb, vec3(8.0));
-						float atten = 1.0 / (1.0 + d2 / (spacing * spacing * 1.5));
-						vec3 c = scol * atten * 0.095;
+						vec3 raw_scol = min(textureLod(prev_scene_color_tex, suv, 0.0).rgb * lum_mult, vec3(6.0));
+						float max_c = max(max(raw_scol.r, raw_scol.g), raw_scol.b);
+						float min_c = min(min(raw_scol.r, raw_scol.g), raw_scol.b);
+						float rel_sat = (max_c - min_c) / max(max_c, 1e-3);
+						// Pure chrominance color-bleed + high-intensity local-light bounce (zero neutral sky feedback!):
+						vec3 chroma_col = (raw_scol - vec3(min_c * 0.85)) * clamp(rel_sat * 1.45, 0.0, 1.15);
+						vec3 bright_col = max(raw_scol - vec3(1.35), vec3(0.0)) * 0.22;
+						float atten = 1.0 / (1.0 + d2 / (spacing * spacing * 2.0));
+						vec3 c = (chroma_col + bright_col) * atten * (1.0 / 12.0) * 0.92;
 						screen_bounce += c;
-						accum_dir += normalize(diff) * dot(c, vec3(0.2126, 0.7152, 0.0722));
+						accum_dir += normalize(diff) * dot(c, vec3(0.2126, 0.7152, 0.0722)) * 1.6;
 					}
 				}
-				accum_irradiance += screen_bounce;
+				accum_irradiance += min(screen_bounce, vec3(1.25));
 			}
 		}
 	}
