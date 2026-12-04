@@ -1,8 +1,4 @@
-// Unified Frustum-Fitted D32_SFLOAT PCSS Shadow Evaluation + Grounded Capsule Ambient AO:
-//   1. Exact RendererSceneCull PSSM cascade selection, normal/slope bias & split blending (100% caster parity!)
-//   2. Contact-Hardening Variable-Penumbra Shadows (PCSS): 6+1 Tap D32_SFLOAT Blocker Search (with sunlit early-out)
-//      + 12-Tap Per-Pixel IGN-Rotated Golden-Angle Vogel Disk PCF (0.65-texel crisp contact -> 7.0-texel soft penumbra)
-//   3. Grounded Analytical Capsule Ambient Contact Occlusion for Skinned Characters
+// Cascaded directional shadows and grounded capsule ambient occlusion.
 
 float ange_shadow_ign(vec2 frag_xy, float taa_frame_count) {
 	float taa_phase = taa_frame_count * 5.588238;
@@ -48,20 +44,24 @@ float ange_sample_directional_pcss(
 		vec2 uv_scale,
 		float z_range,
 		vec4 split_offsets,
-		float user_blur,
-		float taa_frame_count) {
+		float cone_radius,
+		float taa_frame_count,
+		uvec2 atlas_tile, uint cascade) {
 	vec2 pos = coord.xy;
 	float depth = coord.z;
 	vec2 px_size = scene_data_block.data.directional_shadow_pixel_size;
 
-	if (user_blur <= 0.001) {
-		return textureProj(sampler2DShadow(shadow_tex, shadow_sampler), vec4(pos, depth, 1.0));
-	}
-
 	// Exact cascade tile UV clamp to prevent blocker/PCF taps from bleeding into neighboring splits:
 	vec2 tile_min = vec2(0.0);
 	vec2 tile_max = vec2(1.0);
-	if (split_offsets.x < split_offsets.w - 1e-3) {
+	bool sdsm = ange_unified.sdsm_active > 0.5 && split_offsets.y < split_offsets.w - 1e-3;
+	if (sdsm) {
+		// Packed pixel rectangles stay exact when multiple suns share one atlas.
+		vec2 origin = vec2(atlas_tile.x & 65535u, atlas_tile.x >> 16u);
+		vec2 size = vec2(atlas_tile.y & 65535u, atlas_tile.y >> 16u);
+		tile_min = (origin + vec2(cascade & 1u, cascade >> 1u) * size) * px_size;
+		tile_max = tile_min + size * px_size;
+	} else if (split_offsets.x < split_offsets.w - 1e-3) {
 		if (pos.y < 0.5) {
 			tile_max.y = 0.5;
 		} else {
@@ -78,17 +78,64 @@ float ange_sample_directional_pcss(
 	tile_min += px_size * 0.75;
 	tile_max -= px_size * 0.75;
 
+	if (cone_radius <= 0.0) {
+		vec2 uv = clamp(pos, tile_min, tile_max);
+		bool reconstruct = sdsm && sc_directional_soft_shadow_samples() > 0u;
+		float center = 0.0;
+		if (!reconstruct) {
+			center = texture(sampler2DShadow(shadow_tex, shadow_sampler), vec3(uv, depth));
+			if (sc_directional_soft_shadow_samples() == 0u || center <= 0.0 || center >= 1.0) {
+				return center;
+			}
+		}
+
+		// Reconstruct the contour only where the hardware PCF footprint straddles it.
+		// A separable three-texel box has four phase-dependent weights per axis.
+		// Group the two left and two right weights into hardware bilinear lookups.
+		vec2 grid = uv / px_size - 0.5;
+		vec2 phase = fract(grid);
+		vec2 origin = (floor(grid) + 0.5) * px_size;
+		vec2 right_weight = 1.0 + phase;
+		vec2 lo = clamp(origin - (1.0 - phase) / (2.0 - phase) * px_size, tile_min, tile_max);
+		vec2 hi = clamp(origin + (1.0 + phase / right_weight) * px_size, tile_min, tile_max);
+		right_weight *= 1.0 / 3.0;
+		vec4 taps = vec4(texture(sampler2DShadow(shadow_tex, shadow_sampler), vec3(lo, depth)),
+				texture(sampler2DShadow(shadow_tex, shadow_sampler), vec3(hi.x, lo.y, depth)),
+				texture(sampler2DShadow(shadow_tex, shadow_sampler), vec3(lo.x, hi.y, depth)),
+				texture(sampler2DShadow(shadow_tex, shadow_sampler), vec3(hi, depth)));
+		float coverage = mix(mix(taps.x, taps.y, right_weight.x), mix(taps.z, taps.w, right_weight.x), right_weight.y);
+		if (reconstruct) {
+			// Fit the tangent from the four integrated quadrant comparisons. Extra
+			// samples follow the silhouette; its cross-edge footprint stays narrow.
+			vec2 gradient = vec2(mix(taps.y - taps.x, taps.w - taps.z, right_weight.y),
+					mix(taps.z - taps.x, taps.w - taps.y, right_weight.x));
+			float gradient_sq = dot(gradient, gradient);
+			if (gradient_sq > 0.12 && coverage > 0.08 && coverage < 0.92) {
+				vec2 tangent = vec2(-gradient.y, gradient.x) * inversesqrt(gradient_sq);
+				vec2 offset = 2.0 * tangent * px_size;
+				float a = texture(sampler2DShadow(shadow_tex, shadow_sampler), vec3(clamp(uv - offset, tile_min, tile_max), depth));
+				float b = texture(sampler2DShadow(shadow_tex, shadow_sampler), vec3(clamp(uv + offset, tile_min, tile_max), depth));
+				float strength = 0.35 * smoothstep(0.12, 0.35, gradient_sq) * smoothstep(0.08, 0.22, min(coverage, 1.0 - coverage));
+				coverage = mix(coverage, 0.5 * (a + b), strength);
+			}
+			return smoothstep(0.12, 0.88, coverage);
+		}
+		float darkest = min(min(taps.x, taps.y), min(taps.z, taps.w));
+		float brightest = max(max(taps.x, taps.y), max(taps.z, taps.w));
+		// Keep the original coverage where the stencil sees a narrow caster or gap.
+		float edge = smoothstep(0.45, 0.85, brightest - darkest);
+		float confidence = smoothstep(0.0, 0.18, min(center, 1.0 - center)) * edge;
+		return mix(center, smoothstep(0.29, 0.71, coverage), confidence);
+	}
+
 	float ang = (ange_shadow_ign(gl_FragCoord.xy, taa_frame_count) - 0.5) * 0.5235988;
 	float sa = sin(ang);
 	float ca = cos(ang);
 	mat2 rot = mat2(vec2(ca, -sa), vec2(sa, ca));
 
-	// Inscribed blocker octagon radius (6.8 * cos(pi/8) = 6.28 texels) strictly exceeds max PCF reach (5.4 + 0.5 = 5.90 texels),
-	// guaranteeing C0 continuity (1.0 -> 1.0) at the sunlit early-out boundary with zero rectangular shadow-texel blocks!
-	vec2 safe_uv_scale = max(abs(uv_scale), px_size * 32.0);
-	vec2 search_uv = clamp(safe_uv_scale * (0.28 * user_blur), px_size * 6.8, px_size * 7.4);
-
-	// Step 1: 13-Tap Two-Ring + Center D32_SFLOAT Blocker Search:
+	// uv_scale converts metres to atlas UV, including the cascade tile scale.
+	// Limit the angular search footprint to the existing mobile sampling budget.
+	vec2 search_uv = min(abs(uv_scale) * max(z_range, 0.0) * cone_radius, px_size * 7.4);
 	float blocker_sum = 0.0;
 	float blocker_cnt = 0.0;
 	float dc = textureLod(sampler2D(shadow_tex, SAMPLER_NEAREST_CLAMP), clamp(pos, tile_min, tile_max), 0.0).r;
@@ -105,19 +152,14 @@ float ange_sample_directional_pcss(
 		}
 	}
 
-	// Exact sunlit early-out: skips all 16 PCF taps when the full search footprint has zero blockers!
+	// Fully lit samples skip the filter.
 	if (blocker_cnt <= 0.0) {
 		return 1.0;
 	}
 
-	// Step 2: Physical world-space blocker distance -> seamless cross-cascade variable penumbra width
-	// (1.48-texel anti-aliased contact root >= sqrt(2) eliminates diagonal staircase teeth; expands 3.65x to 5.4-texel soft penumbra):
-	float avg_blocker_z = blocker_sum / blocker_cnt;
-	float occluder_dist_m = max(0.0, (avg_blocker_z - depth) * max(z_range, 1.0));
-	float penumbra_world_m = 0.032 + occluder_dist_m * (0.052 * user_blur);
-	vec2 radius_uv = clamp(safe_uv_scale * penumbra_world_m, px_size * 1.48, px_size * 5.4);
+	float blocker_distance = max(blocker_sum / blocker_cnt - depth, 0.0) * z_range;
+	vec2 radius_uv = min(abs(uv_scale) * (blocker_distance * cone_radius), px_size * 5.4);
 
-	// Step 3: 16-Tap Hardware-Bilinear Vogel Disk PCF:
 	float sum = 0.0;
 	for (int k = 0; k < 16; k++) {
 		vec2 suv = clamp(pos + radius_uv * (rot * kAngeVogel16[k]), tile_min, tile_max);
@@ -146,35 +188,42 @@ float ange_eval_directional_pssm_shadow(uint i, vec3 vertex, vec3 bias_normal, f
 	vec4 pssm_coord;
 	vec2 cascade_uv_scale;
 	float cascade_z_range;
+	uint cascade;
 	if (depth_z < directional_lights.data[i].shadow_split_offsets.x) {
 		vec4 v = vec4(vertex, 1.0);
 		ANGE_PSSM_BIAS(v, 0)
 		pssm_coord = directional_lights.data[i].shadow_matrix1 * v;
 		cascade_uv_scale = directional_lights.data[i].uv_scale1;
 		cascade_z_range = directional_lights.data[i].shadow_z_range.x;
+		cascade = 0u;
 	} else if (depth_z < directional_lights.data[i].shadow_split_offsets.y) {
 		vec4 v = vec4(vertex, 1.0);
 		ANGE_PSSM_BIAS(v, 1)
 		pssm_coord = directional_lights.data[i].shadow_matrix2 * v;
 		cascade_uv_scale = directional_lights.data[i].uv_scale2;
 		cascade_z_range = directional_lights.data[i].shadow_z_range.y;
+		cascade = 1u;
 	} else if (depth_z < directional_lights.data[i].shadow_split_offsets.z) {
 		vec4 v = vec4(vertex, 1.0);
 		ANGE_PSSM_BIAS(v, 2)
 		pssm_coord = directional_lights.data[i].shadow_matrix3 * v;
 		cascade_uv_scale = directional_lights.data[i].uv_scale3;
 		cascade_z_range = directional_lights.data[i].shadow_z_range.z;
+		cascade = 2u;
 	} else {
 		vec4 v = vec4(vertex, 1.0);
 		ANGE_PSSM_BIAS(v, 3)
 		pssm_coord = directional_lights.data[i].shadow_matrix4 * v;
 		cascade_uv_scale = directional_lights.data[i].uv_scale4;
 		cascade_z_range = directional_lights.data[i].shadow_z_range.w;
+		cascade = 3u;
 	}
 	pssm_coord /= max(pssm_coord.w, 1e-6);
 
-	float raw_scale = directional_lights.data[i].soft_shadow_scale;
-	float user_blur = (raw_scale > 0.01) ? clamp(raw_scale * 0.65, 0.75, 1.55) : 1.0;
+	// The light buffer stores tan(angular diameter). Filter in terms of emitter radius.
+	// At the 90-degree endpoint, tan(pi/2) can round to either sign.
+	float diameter = abs(directional_lights.data[i].softshadow_angle);
+	float cone_radius = diameter / (1.0 + sqrt(1.0 + diameter * diameter)) * directional_lights.data[i].soft_shadow_scale;
 
 	float shadow = ange_sample_directional_pcss(
 			directional_shadow_atlas,
@@ -182,8 +231,8 @@ float ange_eval_directional_pssm_shadow(uint i, vec3 vertex, vec3 bias_normal, f
 			cascade_uv_scale,
 			cascade_z_range,
 			directional_lights.data[i].shadow_split_offsets,
-			user_blur,
-			taa_frame_count);
+			cone_radius,
+			taa_frame_count, directional_lights.data[i].atlas_tile, cascade);
 
 	if (sc_directional_light_blend_split(i)) {
 		float pssm_blend = 0.0;
@@ -222,8 +271,8 @@ float ange_eval_directional_pssm_shadow(uint i, vec3 vertex, vec3 bias_normal, f
 					uv_scale2,
 					z_range2,
 					directional_lights.data[i].shadow_split_offsets,
-					user_blur,
-					taa_frame_count);
+					cone_radius,
+					taa_frame_count, directional_lights.data[i].atlas_tile, cascade + 1u);
 			shadow = mix(shadow, shadow2, pssm_blend);
 		}
 	}

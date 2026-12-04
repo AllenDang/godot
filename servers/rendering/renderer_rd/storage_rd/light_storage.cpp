@@ -814,6 +814,12 @@ void LightStorage::update_light_buffers(RenderDataRD *p_render_data, const Paged
 					light_data.blend_splits = (smode != RSE::LIGHT_DIRECTIONAL_SHADOW_ORTHOGONAL) && light->directional_blend_splits;
 					for (int j = 0; j < 4; j++) {
 						Rect2 atlas_rect = light_instance->shadow_transform[j].atlas_rect;
+						if (j == 0) {
+							Vector2i origin = atlas_rect.position * directional_shadow.size;
+							Vector2i extent = atlas_rect.size * directional_shadow.size;
+							light_data.atlas_tile[0] = uint32_t(origin.x) | (uint32_t(origin.y) << 16);
+							light_data.atlas_tile[1] = uint32_t(extent.x) | (uint32_t(extent.y) << 16);
+						}
 						Projection correction;
 						correction.set_depth_correction(false, true, false);
 						Projection matrix = correction * light_instance->shadow_transform[j].camera;
@@ -1710,7 +1716,9 @@ bool LightStorage::reflection_probe_instance_has_reflection(RID p_instance) {
 	ReflectionProbeInstance *rpi = reflection_probe_instance_owner.get_or_null(p_instance);
 	ERR_FAIL_NULL_V(rpi, false);
 
-	return rpi->atlas.is_valid();
+	// Mips are filled over several frames for UPDATE_ONCE. A layer is
+	// sampleable only after the roughness chain has finished.
+	return rpi->atlas.is_valid() && rpi->atlas_index >= 0 && !rpi->rendering;
 }
 
 bool LightStorage::reflection_probe_instance_begin_render(RID p_instance, RID p_reflection_atlas) {
@@ -2836,12 +2844,17 @@ Rect2i LightStorage::get_directional_shadow_rect() {
 }
 
 int LightStorage::get_directional_light_shadow_size(RID p_light_instance) {
-	ERR_FAIL_COND_V(directional_shadow.light_count == 0, 0);
+	const Size2i size = get_directional_light_shadow_extent(p_light_instance);
+	return MAX(size.x, size.y);
+}
+
+Size2i LightStorage::get_directional_light_shadow_extent(RID p_light_instance) {
+	ERR_FAIL_COND_V(directional_shadow.light_count == 0, Size2i());
 
 	Rect2i r = _get_directional_shadow_rect(directional_shadow.size, directional_shadow.light_count, 0);
 
 	LightInstance *light_instance = light_instance_owner.get_or_null(p_light_instance);
-	ERR_FAIL_NULL_V(light_instance, 0);
+	ERR_FAIL_NULL_V(light_instance, Size2i());
 
 	switch (light_directional_get_shadow_mode(light_instance->light)) {
 		case RSE::LIGHT_DIRECTIONAL_SHADOW_ORTHOGONAL:
@@ -2854,7 +2867,7 @@ int LightStorage::get_directional_light_shadow_size(RID p_light_instance) {
 			break;
 	}
 
-	return MAX(r.size.width, r.size.height);
+	return r.size;
 }
 
 /* SHADOW CUBEMAPS */

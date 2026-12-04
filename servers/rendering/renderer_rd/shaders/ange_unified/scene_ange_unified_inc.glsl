@@ -257,9 +257,11 @@ layout(constant_id = 3) const bool sc_emulate_point_size = false;
 #define ANGE_GBUF_FLAG_DYNAMIC_OBJECT (1u << 5)
 #define ANGE_GBUF_FLAG_SPECULAR_OCCLUSION_DISABLED (1u << 6)
 
-// Exact std140 UBO matching AngeUnifiedParamsUBO (752 bytes):
+// Exact std140 UBO matching AngeUnifiedParamsUBO (800 bytes):
 struct AngeUnifiedParams {
 	mat4 prev_view_proj;
+	vec4 prev_view_depth_row;
+	vec4 prev_camera_origin_ortho;
 
 	vec4 capsule_p0_radius[16];
 	vec4 capsule_p1_strength[16];
@@ -272,6 +274,8 @@ struct AngeUnifiedParams {
 	vec4 gi_params0;
 	vec4 gi_sky_ambient_top;
 	vec4 gi_sky_ambient_ground;
+	vec3 flat_reflection;
+	float sdsm_active;
 };
 
 /* Set 0: Base Pass */
@@ -475,6 +479,15 @@ layout(set = 1, binding = 35, std430) restrict readonly buffer ZBinLightGridBuff
 zbin_grid;
 
 layout(set = 1, binding = 36) uniform texture2D prev_depth_pyramid;
+layout(set = 1, binding = 37) uniform texture2D gi_screen_bent_normal;
+layout(set = 1, binding = 39) uniform texture3D gi_world_lobes;
+layout(set = 1, binding = 42) uniform texture2D gi_surface_radiance;
+// The forward, shadow and G-buffer variants share the render-pass layout.
+// Its canonical descriptor set is created from the default G-buffer shader.
+#define ANGE_SAMPLE_WORLD_REFLECTION
+#include "gi_voxel_common_inc.glsl"
+#undef ANGE_SAMPLE_WORLD_REFLECTION
+layout(set = 1, binding = 38) uniform texture2D gi_screen_linear_depth;
 
 #ifndef ANGE_TILE_LIGHTING_PASS
 /* Set 2: Skeleton & Instancing */

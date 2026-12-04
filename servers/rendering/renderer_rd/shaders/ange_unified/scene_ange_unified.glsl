@@ -476,9 +476,9 @@ void vertex_shader(in vec3 vertex,
 #if !defined(MODE_RENDER_DEPTH) && !defined(MODE_UNSHADED) && !defined(MODE_GBUFFER) && !defined(MODE_RSM) && defined(USE_VERTEX_LIGHTING)
 	hvec3 normal = hvec3(normal_interp);
 #ifdef USE_MULTIVIEW
-	hvec3 view = hvec3(-normalize(vertex_interp - eye_offset));
+	hvec3 view = projection_matrix[3][3] > 0.5 ? hvec3(0.0, 0.0, 1.0) : hvec3(-normalize(vertex_interp - eye_offset));
 #else
-	hvec3 view = hvec3(-normalize(vertex_interp));
+	hvec3 view = projection_matrix[3][3] > 0.5 ? hvec3(0.0, 0.0, 1.0) : hvec3(-normalize(vertex_interp));
 #endif
 
 	hvec4 diffuse_light = hvec4(0.0);
@@ -488,7 +488,7 @@ void vertex_shader(in vec3 vertex,
 	uvec2 omni_light_indices = instances.data[instance_index].omni_lights;
 	for (uint i = 0; i < omni_light_count; i++) {
 		uint light_index = (i > 3) ? ((omni_light_indices.y >> ((i - 4) * 8)) & 0xFF) : ((omni_light_indices.x >> (i * 8)) & 0xFF);
-		if (i > 0 && light_index == 0xFF) {
+		if (light_index == 0xFF) {
 			break;
 		}
 		light_process_omni_vertex(light_index, vertex, view, normal, roughness, diffuse_light.rgb, specular_light.rgb);
@@ -498,7 +498,7 @@ void vertex_shader(in vec3 vertex,
 	uvec2 spot_light_indices = instances.data[instance_index].spot_lights;
 	for (uint i = 0; i < spot_light_count; i++) {
 		uint light_index = (i > 3) ? ((spot_light_indices.y >> ((i - 4) * 8)) & 0xFF) : ((spot_light_indices.x >> (i * 8)) & 0xFF);
-		if (i > 0 && light_index == 0xFF) {
+		if (light_index == 0xFF) {
 			break;
 		}
 		light_process_spot_vertex(light_index, vertex, view, normal, roughness, diffuse_light.rgb, specular_light.rgb);
@@ -898,6 +898,8 @@ layout(location = 3) out vec4 emission_output_buffer;
 layout(location = 4) out float depth_output_buffer;
 #endif
 
+#elif defined(MODE_VOXEL_CAPTURE)
+layout(location = 0) out float voxel_dummy;
 #elif defined(MODE_RSM)
 
 layout(location = 0) out vec4 rsm_flux_out;
@@ -928,6 +930,7 @@ layout(location = 0) out vec4 frag_color;
 #include "../scene_forward_lights_inc.glsl"
 #include "pvsc_sample_inc.glsl"
 #include "gi_sample_inc.glsl"
+#include "local_reflection_inc.glsl"
 
 #endif
 
@@ -1008,10 +1011,10 @@ void main() {
 	vec3 vertex = vertex_interp;
 #ifdef USE_MULTIVIEW
 	vec3 eye_offset = scene_data.eye_offset[ViewIndex].xyz;
-	vec3 view_highp = -normalize(vertex_interp - eye_offset);
+	vec3 view_highp = projection_matrix[3][3] > 0.5 ? vec3(0, 0, 1) : -normalize(vertex_interp - eye_offset);
 #else
 	vec3 eye_offset = vec3(0.0, 0.0, 0.0);
-	vec3 view_highp = -normalize(vertex_interp);
+	vec3 view_highp = projection_matrix[3][3] > 0.5 ? vec3(0, 0, 1) : -normalize(vertex_interp);
 #endif
 	vec3 albedo_highp = vec3(1.0);
 	vec3 backlight_highp = vec3(0.0);
@@ -1054,7 +1057,8 @@ void main() {
 #ifdef NORMAL_USED
 	vec3 normal_highp = normal_interp;
 #if defined(DO_SIDE_CHECK)
-	if (!gl_FrontFacing) {
+	// Cubemap face projections reverse raster winding relative to the main camera.
+	if (gl_FrontFacing == bool(scene_data.flags & SCENE_DATA_FLAGS_IN_REFLECTION_PROBE)) {
 		normal_highp = -normal_highp;
 	}
 #endif
@@ -1196,9 +1200,9 @@ void main() {
 #ifdef LIGHT_VERTEX_USED
 	vertex = light_vertex;
 #ifdef USE_MULTIVIEW
-	view = hvec3(-normalize(vertex - eye_offset));
+	view = projection_matrix[3][3] > 0.5 ? hvec3(0.0, 0.0, 1.0) : hvec3(-normalize(vertex - eye_offset));
 #else
-	view = hvec3(-normalize(vertex));
+	view = projection_matrix[3][3] > 0.5 ? hvec3(0.0, 0.0, 1.0) : hvec3(-normalize(vertex));
 #endif
 #endif
 
@@ -1285,7 +1289,59 @@ void main() {
 	}
 #endif
 
-#if defined(MODE_RSM)
+#if defined(MODE_VOXEL_CAPTURE)
+	vec3 world_pos = (inv_view_matrix * vec4(vertex_interp, 1)).xyz;
+	vec3 n = normalize(mat3(inv_view_matrix) * vec3(normal_interp));
+	vec3 flat_n = normalize(cross(dFdx(world_pos), dFdy(world_pos)));
+	// Each triangle is represented in its largest orthographic projection.
+	int axis = voxel_axis(flat_n);
+	int view_axis = voxel_axis(inv_view_matrix[2].xyz);
+	if (axis == view_axis) {
+		n = dot(n, flat_n) < 0.0 ? -flat_n : flat_n;
+		vec3 point = (world_pos - voxel_params.origin_scale.xyz) * voxel_params.origin_scale.w;
+		// Put a surface on a cell boundary on the solid side of that boundary.
+		ivec3 cell = ivec3(floor(point - n * 0.02));
+		if (inside_voxels(cell)) {
+			int f = 2 * axis + int(n[axis] < 0.0);
+			vec3 diffuse = vec3(albedo) * (1.0 - float(metallic));
+			vec3 source = vec3(emission);
+#ifdef MODE_UNSHADED
+			source = vec3(albedo) / max(voxel_params.sun_power.w, 1e-6);
+			diffuse = vec3(0);
+#endif
+			vec3 a = sqrt(clamp(diffuse, 0.0, 1.0));
+			uvec3 rgb = uvec3(round(a * vec3(31, 63, 31)));
+			int idx = voxel_index(cell);
+			int slot = idx * 6 + f;
+			// Encode both words with the same depth key. Coplanar fragments reduce
+			// identically regardless of raster order. Sample the plane at cell centre.
+			vec3 offset = vec3(cell) + 0.5 - point;
+			offset[axis] = 0.0;
+			float plane = clamp(point[axis] - float(cell[axis]) - dot(n, offset) / n[axis], 0.0, 1.0);
+			float outward_depth = (f & 1) == 0 ? plane : 1.0 - plane;
+			uint depth = uint(round(255.0 * outward_depth));
+			vec2 slope = vec2(n[(axis + 1) % 3], n[(axis + 2) % 3]) / abs(n[axis]);
+			uvec2 slopes = uvec2(round(clamp(slope, -1.0, 1.0) * 7.0) + 7.0);
+			uint material = rgb.r | (rgb.g << 5u) | (rgb.b << 11u) | (slopes.x << 16u) | (slopes.y << 20u);
+			uint flux = packUnorm4x8(vec4(sqrt(clamp(source / 16.0, 0.0, 1.0)), 0.0));
+			// Bits 24..29 mark surfaces whose view-dependent radiance
+			// must not be fed back into another specular reflection.
+			bool glossy_source = float(roughness) < 0.55 || float(metallic) > 0.05;
+#ifdef LIGHT_CLEARCOAT_USED
+			glossy_source = glossy_source || clearcoat > half(0.01);
+#endif
+			int brick = voxel_brick_index(cell);
+			atomicOr(voxels.words[VOXEL_BRICKS + (brick >> 5)], 1u << (brick & 31));
+			uint face_bit = 1u << f;
+			atomicOr(voxels.words[idx], voxel_quadrant_bit(f, point - vec3(cell)) | (glossy_source ? face_bit << 24u : 0u));
+			atomicOr(voxels.words[VOXEL_PAYLOAD + slot], instances.data[draw_call.instance_index].layer_mask);
+			atomicMax(voxels.words[VOXEL_SURFACES + 2 * slot], (depth << 24u) | material);
+			atomicMax(voxels.words[VOXEL_SURFACES + 2 * slot + 1], (depth << 24u) | flux);
+		}
+	}
+	voxel_dummy = 0.0;
+	return;
+#elif defined(MODE_RSM)
 	// Fast 128x128 Directional RSM Flux + World Normal capture for Real-Time Hybrid GI:
 	vec3 world_rsm_n = vec3(0.0, 1.0, 0.0);
 #ifdef NORMAL_USED
@@ -1563,6 +1619,8 @@ void main() {
 #if !defined(MODE_RENDER_DEPTH) && !defined(MODE_UNSHADED)
 	vec3 world_pos_fwd = (inv_view_matrix * vec4(vertex, 1.0)).xyz;
 	vec3 world_n_fwd = normalize(mat3(inv_view_matrix) * vec3(normal));
+	vec4 rough_surface = vec4(0.0);
+	float material_ao_fwd = float(ao);
 	float capsule_ao_fwd = ange_eval_capsule_ambient_ao(world_pos_fwd, world_n_fwd);
 
 #ifndef AMBIENT_LIGHT_DISABLED
@@ -1592,6 +1650,8 @@ void main() {
 			indirect_specular_light *= REFLECTION_MULTIPLIER;
 		}
 		indirect_specular_light *= half(scene_data.IBL_exposure_normalization) * horizon * horizon * half(scene_data.ambient_light_color_energy.a);
+	} else {
+		indirect_specular_light = hvec3(ange_unified.flat_reflection.rgb);
 	}
 
 #if defined(CUSTOM_RADIANCE_USED)
@@ -1604,7 +1664,8 @@ void main() {
 		vec3 gi_bn_fwd;
 		float gi_sky_vis_fwd;
 		float gi_scalar_ao_fwd;
-		ange_evaluate_hybrid_gi(world_pos_fwd, world_n_fwd, screen_uv, float(ao), capsule_ao_fwd, vec3(albedo), gi_irr_fwd, gi_bn_fwd, gi_sky_vis_fwd, gi_scalar_ao_fwd);
+		vec4 aperture;
+		ange_evaluate_hybrid_gi(world_pos_fwd, world_n_fwd, float(ao), capsule_ao_fwd, vec3(albedo), gi_irr_fwd, gi_bn_fwd, gi_sky_vis_fwd, gi_scalar_ao_fwd, aperture, rough_surface);
 		vec3 base_amb_fwd = vec3(0.0);
 		if (bool(scene_data.flags & SCENE_DATA_FLAGS_USE_AMBIENT_LIGHT) && sc_scene_use_ambient_cubemap()) {
 			float bent_hemi_fwd = clamp(gi_bn_fwd.y * 0.5 + 0.5, 0.0, 1.0);
@@ -1623,19 +1684,17 @@ void main() {
 			oct_amb_fwd *= scene_data.IBL_exposure_normalization;
 			base_amb_fwd = mix(flat_amb_fwd, oct_amb_fwd * scene_data.ambient_light_color_energy.a, scene_data.ambient_color_sky_mix);
 			vec3 col_ao_fwd = mix(vec3(gi_scalar_ao_fwd), ange_multi_bounce_ao(gi_scalar_ao_fwd, vec3(albedo)), ange_unified.gi_params0.y);
-			gi_irr_fwd += base_amb_fwd * mix(0.45, 1.0, gi_sky_vis_fwd) * col_ao_fwd;
+			gi_irr_fwd += ange_sky_irradiance(base_amb_fwd, gi_sky_vis_fwd, aperture) * col_ao_fwd;
 		}
 		ambient_light = hvec3(gi_irr_fwd);
 		ao = half(gi_scalar_ao_fwd);
+#if !defined(SPECULAR_OCCLUSION_DISABLED) && !defined(CUSTOM_RADIANCE_USED)
 		if (!sc_scene_use_reflection_cubemap()) {
 			vec3 wref_fwd = normalize(mat3(inv_view_matrix) * vec3(reflect(-view, indirect_normal)));
-			float rhemi_fwd = clamp(wref_fwd.y * 0.5 + 0.5, 0.0, 1.0);
-			float rhor_fwd = min(1.0 + dot(vec3(reflect(-view, indirect_normal)), vec3(indirect_normal)), 1.0);
-			vec3 st_fwd = base_amb_fwd * mix(0.55, 1.65, mix(smoothstep(0.35, 0.85, rhemi_fwd), rhemi_fwd, float(roughness)));
 			float ndv_fwd = clamp(float(dot(normal, view)), 0.0, 1.0);
-			float so_fwd = ange_compute_specular_occlusion(ndv_fwd, gi_scalar_ao_fwd, float(roughness), wref_fwd, gi_bn_fwd, gi_sky_vis_fwd, ange_unified.gi_params0.w);
-			indirect_specular_light = hvec3((st_fwd * gi_sky_vis_fwd + gi_irr_fwd * 0.85) * (rhor_fwd * rhor_fwd * so_fwd));
+			indirect_specular_light *= half(ange_compute_specular_occlusion(ndv_fwd, gi_scalar_ao_fwd, float(roughness), wref_fwd, gi_bn_fwd, gi_sky_vis_fwd, ange_unified.gi_params0.w));
 		}
+#endif
 	} else if (bool(scene_data.flags & SCENE_DATA_FLAGS_USE_AMBIENT_LIGHT)) {
 		ambient_light = hvec3(scene_data.ambient_light_color_energy.rgb);
 		if (sc_scene_use_ambient_cubemap()) {
@@ -1654,6 +1713,23 @@ void main() {
 		}
 		ambient_light *= ao;
 	}
+	// Probe capture has no screen GI. Fade the same six world lobes used by
+	// the main camera into the native environment at the volume boundary.
+	if (ange_unified.gi_sky_ambient_top.w == 0.0 && ange_unified.gi_cascade_scroll_offset[0].x > 0.5) {
+		vec4 origin = ange_unified.gi_cascade_origin_inv_step[0];
+		vec3 uvw = (world_pos_fwd - origin.xyz) * origin.w / vec3(32, 16, 32);
+		vec3 edge = abs(2.0 * uvw - 1.0);
+		float fade = 1.0 - smoothstep(0.72, 0.94, max(edge.x, max(edge.y, edge.z)));
+		if (fade > 0.0) {
+			vec4 incoming, aperture;
+			ange_sample_voxel_lobes(world_pos_fwd, world_n_fwd, origin, incoming, aperture);
+			vec3 irradiance = incoming.rgb * ange_unified.gi_params0.x;
+			if (bool(scene_data.flags & SCENE_DATA_FLAGS_USE_AMBIENT_LIGHT)) {
+				irradiance += 0.96 * aperture.rgb;
+			}
+			ambient_light = hvec3(mix(vec3(ambient_light), irradiance * float(ao) + 0.04 * vec3(ambient_light), fade));
+		}
+	}
 #endif
 
 #if defined(CUSTOM_IRRADIANCE_USED)
@@ -1661,7 +1737,7 @@ void main() {
 #endif
 
 #ifdef LIGHT_CLEARCOAT_USED
-	hvec3 cc_specular_light = hvec3(0.0);
+	hvec3 cc_specular_light = hvec3(ange_unified.flat_reflection.rgb);
 	hvec3 cc_ref_vec = reflect(-view, geo_normal);
 	if (sc_scene_use_reflection_cubemap()) {
 		hvec3 cc_rad_ref = hvec3(scene_data.radiance_inverse_xform * vec3(cc_ref_vec));
@@ -1693,6 +1769,57 @@ void main() {
 	}
 #endif
 
+	// The per-instance list uses the same volume priority as the tile pass.
+	uint probe_count = sc_reflection_probes(8u);
+	{
+		uvec2 indices = instances.data[draw_call.instance_index].reflection_probes;
+		vec3 reflected = vec3(mix(reflect(-view, indirect_normal), indirect_normal, roughness * roughness));
+		vec4 local = vec4(0.0);
+#ifdef LIGHT_CLEARCOAT_USED
+		vec4 local_coat = vec4(0.0);
+		float coat_roughness = mix(0.001, 0.1, float(clearcoat_roughness));
+#endif
+		for (uint i = 0u; i < probe_count && local.a < 1.0; i++) {
+			uint index = (indices[i >> 2u] >> (8u * (i & 3u))) & 255u;
+			if (index == 255u) {
+				break;
+			}
+			ange_accumulate_reflection(index, vertex, reflected, sqrt(float(roughness)) * MAX_ROUGHNESS_LOD, local);
+#ifdef LIGHT_CLEARCOAT_USED
+			if (clearcoat > half(0.0)) {
+				ange_accumulate_reflection(index, vertex, vec3(cc_ref_vec), sqrt(coat_roughness) * MAX_ROUGHNESS_LOD, local_coat);
+			}
+#endif
+		}
+		float material_visibility = 1.0;
+#ifndef SPECULAR_OCCLUSION_DISABLED
+		material_visibility = material_ao_fwd;
+		float ndv = clamp(float(dot(normal, view)), 0.0, 1.0);
+		if (local.a > 0.0) {
+			local.rgb *= ange_contact_specular_occlusion(ndv, float(ao), float(roughness));
+		}
+#ifdef LIGHT_CLEARCOAT_USED
+		if (local_coat.a > 0.0) {
+			local_coat.rgb *= ange_contact_specular_occlusion(ndv, float(ao), coat_roughness);
+		}
+#endif
+#endif
+		vec3 reflected_world = normalize(mat3(inv_view_matrix) * vec3(reflect(-view, indirect_normal)));
+		vec3 f0_local = vec3(F0(metallic, specular, albedo));
+#if defined(CUSTOM_RADIANCE_USED) || defined(USE_LIGHTMAP)
+		rough_surface = vec4(0.0);
+#endif
+		ange_reflect_world(world_pos_fwd, world_n_fwd, reflected_world, float(roughness), max(f0_local.r, max(f0_local.g, f0_local.b)), material_visibility, rough_surface, local);
+#ifdef LIGHT_CLEARCOAT_USED
+		if (clearcoat > half(0.0)) {
+			ange_reflect_world(world_pos_fwd, world_n_fwd, normalize(mat3(inv_view_matrix) * vec3(cc_ref_vec)), coat_roughness, 0.04 * float(clearcoat), material_visibility, vec4(0.0), local_coat);
+		}
+#endif
+		indirect_specular_light = hvec3(vec3(indirect_specular_light) * (1.0 - local.a) + local.rgb);
+#ifdef LIGHT_CLEARCOAT_USED
+		cc_specular_light = hvec3(vec3(cc_specular_light) * (1.0 - local_coat.a) + local_coat.rgb);
+#endif
+	}
 	ambient_light *= albedo.rgb;
 #endif // !AMBIENT_LIGHT_DISABLED
 
@@ -1773,7 +1900,7 @@ void main() {
 	uvec2 omni_indices = instances.data[draw_call.instance_index].omni_lights;
 	for (uint i = 0; i < omni_light_count; i++) {
 		uint light_index = (i > 3) ? ((omni_indices.y >> ((i - 4) * 8)) & 0xFF) : ((omni_indices.x >> (i * 8)) & 0xFF);
-		if (i > 0 && light_index == 0xFF) {
+		if (light_index == 0xFF) {
 			break;
 		}
 		light_process_omni(light_index, vertex, view, normal, vertex_ddx, vertex_ddy, f0, roughness, metallic, scene_data.taa_frame_count, albedo, alpha, screen_uv, hvec3(1.0),
@@ -1801,7 +1928,7 @@ void main() {
 	uvec2 spot_indices = instances.data[draw_call.instance_index].spot_lights;
 	for (uint i = 0; i < spot_light_count; i++) {
 		uint light_index = (i > 3) ? ((spot_indices.y >> ((i - 4) * 8)) & 0xFF) : ((spot_indices.x >> (i * 8)) & 0xFF);
-		if (i > 0 && light_index == 0xFF) {
+		if (light_index == 0xFF) {
 			break;
 		}
 		light_process_spot(light_index, vertex, view, normal, vertex_ddx, vertex_ddy, f0, roughness, metallic, scene_data.taa_frame_count, albedo, alpha, screen_uv, hvec3(1.0),
@@ -1829,7 +1956,7 @@ void main() {
 	uvec2 area_indices = instances.data[draw_call.instance_index].area_lights;
 	for (uint i = 0; i < area_light_count; i++) {
 		uint light_index = (i > 3) ? ((area_indices.y >> ((i - 4) * 8)) & 0xFF) : ((area_indices.x >> (i * 8)) & 0xFF);
-		if (i > 0 && light_index == 0xFF) {
+		if (light_index == 0xFF) {
 			break;
 		}
 		light_process_area(light_index, vertex, view, normal, vertex_ddx, vertex_ddy, f0, roughness, metallic, scene_data.taa_frame_count, albedo, alpha, screen_uv, hvec3(1.0),
@@ -1927,6 +2054,13 @@ void main() {
 #endif
 
 	frag_color = vec4(out_color);
+	if (bool(scene_data.flags & SCENE_DATA_FLAGS_IN_REFLECTION_PROBE)) {
+		// A single nonfinite highlight otherwise contaminates many atlas texels
+		// during GGX prefiltering. Preserve every finite representable value.
+		vec3 capture = frag_color.rgb;
+		bvec3 invalid = bvec3(isnan(capture.x) || isinf(capture.x), isnan(capture.y) || isinf(capture.y), isnan(capture.z) || isinf(capture.z));
+		frag_color.rgb = clamp(mix(capture, vec3(0.0), invalid), vec3(0.0), vec3(65024.0, 65024.0, 64512.0));
+	}
 
 	if (sc_use_material_debanding()) {
 		const vec2 dither_offset = vec2(0.535, 8.715);

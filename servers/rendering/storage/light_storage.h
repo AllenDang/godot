@@ -209,5 +209,9 @@ public:
 
 	virtual void directional_shadow_atlas_set_size(int p_size, bool p_16_bits = true) = 0;
 	virtual int get_directional_light_shadow_size(RID p_light_instance) = 0;
+	virtual Size2i get_directional_light_shadow_extent(RID p_light_instance) {
+		const int size = get_directional_light_shadow_size(p_light_instance);
+		return Size2i(size, size);
+	}
 	virtual void set_directional_shadow_count(int p_count) = 0;
 };

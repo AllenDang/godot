@@ -321,6 +321,10 @@ void SceneShaderAngeUnified::ShaderData::_create_pipeline(PipelineKey p_pipeline
 	if (is_gbuffer_pass) {
 		// Subpass 0 writes 5 color targets: SceneColor + GBuf0 + GBuf1 + GBuf2 + GBufDepth
 		blend_state = RD::PipelineColorBlendState::create_disabled(5);
+	} else if (p_pipeline_key.version == SHADER_VERSION_VOXEL_PASS) {
+		blend_state = RD::PipelineColorBlendState::create_disabled(1);
+		depth_stencil_state.enable_depth_test = false;
+		depth_stencil_state.enable_depth_write = false;
 	} else if (is_rsm_pass) {
 		// RSM writes 2 color targets: Flux + WorldNormal
 		blend_state = RD::PipelineColorBlendState::create_disabled(2);
@@ -525,6 +529,7 @@ void SceneShaderAngeUnified::init(const String p_defines) {
 				shader_versions.push_back(ShaderRD::VariantDefine(shader_group, base_define + "\n#define MODE_RENDER_DEPTH\n#define MODE_DUAL_PARABOLOID\n#define SHADOW_PASS\n", default_enabled)); // SHADER_VERSION_SHADOW_PASS_DP
 				shader_versions.push_back(ShaderRD::VariantDefine(shader_group, base_define + "\n#define MODE_RENDER_DEPTH\n#define MODE_RENDER_MATERIAL\n", default_enabled)); // SHADER_VERSION_DEPTH_PASS_WITH_MATERIAL
 				shader_versions.push_back(ShaderRD::VariantDefine(shader_group, base_define + "\n#define MODE_RSM\n", default_enabled)); // SHADER_VERSION_RSM_PASS
+				shader_versions.push_back(ShaderRD::VariantDefine(shader_group, base_define + "\n#define MODE_RSM\n#define MODE_VOXEL_CAPTURE\n", default_enabled));
 				shader_versions.push_back(ShaderRD::VariantDefine(shader_group, base_define + "\n#define MODE_RENDER_MOTION_VECTORS\n", default_enabled)); // SHADER_VERSION_MOTION_VECTORS
 
 				shader_versions.push_back(ShaderRD::VariantDefine(shader_group_multiview, base_define + "\n#define USE_MULTIVIEW\n#define MODE_GBUFFER\n", false)); // SHADER_VERSION_GBUFFER_PASS_MULTIVIEW

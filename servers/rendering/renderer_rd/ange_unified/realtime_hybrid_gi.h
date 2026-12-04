@@ -7,23 +7,43 @@
 #include "ange_unified_types.h"
 #include "core/math/projection.h"
 #include "core/math/transform_3d.h"
+#include "servers/rendering/renderer_rd/shaders/ange_unified/gi_hiz_pyramid.glsl.gen.h"
 #include "servers/rendering/renderer_rd/shaders/ange_unified/gi_probe_update.glsl.gen.h"
+#include "servers/rendering/renderer_rd/shaders/ange_unified/gi_screen_denoise.glsl.gen.h"
 #include "servers/rendering/renderer_rd/shaders/ange_unified/gi_screen_probes.glsl.gen.h"
 #include "servers/rendering/renderer_rd/storage_rd/render_scene_buffers_rd.h"
 #include "servers/rendering/rendering_device.h"
 
 namespace RendererSceneRenderImplementation {
 
+// Per render buffer: raster camera for the pending input and for the last filtered output.
+struct ScreenGIHistory {
+	Projection projection;
+	Transform3D camera;
+	Vector2 color_uv_offset;
+	float luminance_multiplier = 1.0f;
+	Projection filtered_projection;
+	Transform3D filtered_camera;
+	uint32_t ping = 0;
+	bool valid = false;
+};
+
+struct ScreenGITextures {
+	RID short_range;
+	RID bent_normal;
+	RID linear_depth;
+	RID radiance;
+};
+
 // 100% Zero-Bake Real-Time Hybrid Global Illumination:
 //   Layer 1: 3-Cascade 32x16x32 Toroidal World Radiance Clipmap (1m / 4m / 16m)
 //            fed by a 128x128 Directional RSM + Lit Screen Surfels + Multi-Bounce Feedback
-//   Layer 2: Quarter-Resolution Screen-Space Short-Range Ray-Split GI (0..1.5m) + Contact Horizon AO
+//   Layer 2: Half-resolution GT-SSILVB, bent normals and depth-guided reconstruction.
 class RealtimeHybridGI {
 private:
 	RID irradiance_l0_ping[2]; // 32 x 16 x 96 RGBA16F
 	RID direction_l1_tex; // 32 x 16 x 96 RGBA8_SNORM
 	uint32_t current_ping = 0;
-	uint32_t sr_ping = 0;
 	bool history_valid = false;
 
 	// Lightweight 128x128 Directional Reflective Shadow Map (RSM)
@@ -45,6 +65,13 @@ private:
 	RID probe_pipeline;
 	RID probe_params_ubo;
 
+	GiHizPyramidShaderRD pyramid_shader;
+	RID pyramid_version;
+	RID pyramid_pipeline;
+	GiScreenDenoiseShaderRD denoise_shader;
+	RID denoise_version;
+	RID denoise_pipeline;
+
 	GiScreenProbesShaderRD screen_shader;
 	RID screen_shader_version;
 	RID screen_pipeline;
@@ -53,6 +80,7 @@ private:
 	RID linear_sampler;
 	RID nearest_sampler;
 	RID fallback_white_2d;
+	RID fallback_bent;
 	bool initialized = false;
 
 public:
@@ -65,10 +93,9 @@ public:
 	_FORCE_INLINE_ void invalidate_rsm() { rsm_valid = false; }
 
 	void update_world_and_screen_probes(
-			uint64_t p_frame,
 			Ref<RenderSceneBuffersRD> p_rb,
 			const Transform3D &p_cam_transform,
-			const Projection &p_cam_projection,
+			ScreenGIHistory &r_screen_history,
 			const Vector3 &p_sun_dir,
 			const Color &p_sun_illuminance,
 			const Color &p_sky_zenith,
@@ -78,15 +105,15 @@ public:
 			float p_ssao_intensity,
 			RID p_prev_color_tex,
 			RID p_prev_depth_tex,
-			const Projection &p_prev_view_proj,
 			bool p_prev_frame_valid,
 			AngeUnifiedParamsUBO &r_ubo,
-			RID &r_screen_short_range_tex);
+			ScreenGITextures &r_screen);
 
 	_FORCE_INLINE_ RID get_rsm_framebuffer() const { return rsm_framebuffer; }
 	_FORCE_INLINE_ RID get_irradiance_l0_texture() const { return irradiance_l0_ping[current_ping]; }
 	_FORCE_INLINE_ RID get_direction_l1_texture() const { return direction_l1_tex; }
 	_FORCE_INLINE_ RID get_fallback_screen_gi_texture() const { return fallback_white_2d; }
+	_FORCE_INLINE_ RID get_fallback_bent_texture() const { return fallback_bent; }
 };
 
 } // namespace RendererSceneRenderImplementation

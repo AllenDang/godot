@@ -9,12 +9,14 @@
 #include "core/templates/paged_allocator.h"
 #include "kulla_conty_lut.h"
 #include "realtime_hybrid_gi.h"
+#include "world_voxel_gi.h"
 #include "scene_shader_ange_unified.h"
 #include "servers/rendering/multi_uma_buffer.h"
 #include "servers/rendering/renderer_rd/environment/aerial_perspective.h"
 #include "servers/rendering/renderer_rd/forward_mobile/flora_tile_vis.h"
 #include "servers/rendering/renderer_rd/renderer_scene_render_rd.h"
 #include "servers/rendering/renderer_rd/shaders/ange_unified/tile_lighting_pass.glsl.gen.h"
+#include "servers/rendering/renderer_rd/shaders/ange_unified/sdsm_reduce.glsl.gen.h"
 #include "zbin_light_grid.h"
 
 #define RB_SCOPE_ANGE_UNIFIED SNAME("ange_unified")
@@ -78,11 +80,19 @@ private:
 	KullaContyLut kulla_conty_lut;
 	ZBinLightGrid zbin_light_grid;
 	RealtimeHybridGI hybrid_gi;
+	WorldVoxelGI world_voxels;
+	RID world_probe_atlas;
+	RID world_probe_environment;
+	uint32_t world_region_layers = 0;
+	float world_probe_gain = 0.0f;
 	AngeTemporalUpscaler temporal_upscaler;
 	RendererRD::AerialPerspective aerial_perspective;
 
+	SdsmReduceShaderRD sdsm_shader;
+	RID sdsm_version;
+	RID sdsm_pipeline;
 	RID unified_params_ubo;
-	RID current_screen_gi_tex;
+	ScreenGITextures current_screen_gi;
 	RID current_prev_depth_tex;
 	AngeUnifiedParamsUBO active_ubo_cpu = {};
 
@@ -105,6 +115,23 @@ private:
 		RID raw_scene_color; // Jittered HDR scene target prior to TAAU resolve
 
 		RID last_resolved_color;
+		ScreenGIHistory screen_history;
+
+		struct ShadowDistribution {
+			RID buffer;
+			RID scenario;
+			uint32_t layers = 0;
+			uint64_t last_view_frame = 0;
+			uint64_t next_sample_frame = 0;
+			uint64_t generation = 0;
+			uint64_t pending_generation = 0;
+			Size2i size;
+			Transform3D camera;
+			Projection projection;
+			Vector2 depths;
+			bool pending = false;
+			bool requested = false;
+		} sdsm;
 		Projection prev_view_proj;
 		uint32_t curr_depth_ping = 0;
 		uint32_t last_valid_depth_ping = 0;
@@ -119,6 +146,10 @@ private:
 		virtual void free_data() override;
 		virtual void configure(RenderSceneBuffersRD *p_render_buffers) override;
 	};
+
+	static void _receive_shadow_depths(const PackedByteArray &p_bytes, const Ref<RenderBufferDataAngeUnified> &p_data, uint64_t p_generation);
+	void _sample_shadow_depths(const Ref<RenderBufferDataAngeUnified> &p_data, uint64_t p_frame);
+	virtual Vector2 get_shadow_receiver_depths(const Ref<RenderSceneBuffers> &p_buffers, RID p_scenario, uint32_t p_layers, const CameraData &p_camera) override;
 
 	virtual void setup_render_buffer_data(Ref<RenderSceneBuffersRD> p_render_buffers) override;
 
@@ -135,6 +166,7 @@ private:
 		PASS_MODE_SHADOW_DP,
 		PASS_MODE_DEPTH_MATERIAL,
 		PASS_MODE_RSM,
+		PASS_MODE_VOXEL,
 		PASS_MODE_MOTION_VECTORS,
 	};
 
@@ -158,6 +190,7 @@ private:
 		uint32_t subpass = 0;
 		bool use_material_feedback = false;
 		bool dynamic_motion_only = false;
+		bool allow_reflection_probes = true;
 
 		RenderListParameters(GeometryInstanceSurfaceDataCache **p_elements, RenderElementInfo *p_element_info, int p_element_count, bool p_reverse_cull, PassMode p_pass_mode, RID p_render_pass_uniform_set, SceneShaderAngeUnified::ShaderSpecialization p_base_specialization, bool p_force_wireframe = false, const Vector2 &p_uv_offset = Vector2(), float p_lod_distance_multiplier = 0.0f, float p_screen_mesh_lod_threshold = 0.0f, uint32_t p_view_count = 1, uint32_t p_element_offset = 0, bool p_use_material_feedback = false) {
 			elements = p_elements;
@@ -183,7 +216,8 @@ private:
 	void _render_shadow_process();
 	void _render_shadow_end(Ref<RenderSceneBuffersRD> p_rb = Ref<RenderSceneBuffersRD>());
 
-	void _build_unified_lighting_and_shadows(RenderDataRD *p_render_data, Ref<RenderBufferDataAngeUnified> p_rb_data, bool p_is_reflection_probe);
+	void _render_scene_shadows(RenderDataRD *p_render_data, RID p_primary_sun, const Vector3 &p_sun_direction);
+	uint32_t _build_unified_lighting_and_shadows(RenderDataRD *p_render_data, Ref<RenderBufferDataAngeUnified> p_rb_data, bool p_is_reflection_probe, const Color &p_default_bg_color, const Color &p_flat_reflection);
 	RID _get_tile_lighting_pipeline(const TilePipelineKey &p_key);
 
 	void _populate_base_uniforms(LocalVector<RD::Uniform> &r_uniforms);
@@ -613,6 +647,7 @@ public:
 
 	virtual RID reflection_probe_create_framebuffer(RID p_color, RID p_depth) override;
 
+	virtual AABB get_world_probe_region(const Ref<RenderSceneBuffers> &p_buffers, RID p_scenario, uint32_t p_layers, const Vector3 &p_camera) override;
 	virtual void sdfgi_update(const Ref<RenderSceneBuffers> &p_render_buffers, RID p_environment, const Vector3 &p_world_position) override {}
 	virtual int sdfgi_get_pending_region_count(const Ref<RenderSceneBuffers> &p_render_buffers) const override { return 0; }
 	virtual AABB sdfgi_get_pending_region_bounds(const Ref<RenderSceneBuffers> &p_render_buffers, int p_region) const override { return AABB(); }

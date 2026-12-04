@@ -21,16 +21,32 @@ struct alignas(16) GiUpdateParamsCPU {
 	float sun_dir_and_rsm_valid[4];
 	float sun_color_and_hysteresis[4];
 	float sky_top_and_prev_valid[4];
-	float sky_ground_and_frame[4];
+	float sky_ground[4];
 	int32_t slice_update_range[4];
 };
 
 struct alignas(16) ScreenGiParamsCPU {
-	float proj_mat[16];
-	float inv_proj_mat[16];
-	int32_t out_size_and_valid[4];
-	float radius_and_intensity[4];
+	float proj[16];
+	float inv_proj[16];
+	float camera_to_world[16];
+	float view_to_history_clip[16];
+	float history_depth_row[4];
+	float radius;
+	float feedback_gain;
+	float luminance_multiplier;
+	int32_t max_lod;
+	float resolved_uv_offset[2];
+	int32_t history_valid;
+	float padding;
 };
+
+static_assert(sizeof(ScreenGiParamsCPU) == 304);
+
+static void copy_depth_row(const Projection &p_view, float *r_dst) {
+	for (int i = 0; i < 4; i++) {
+		r_dst[i] = -p_view.columns[i][2];
+	}
+}
 
 static void copy_proj(const Projection &p_src, float *r_dst) {
 	for (int i = 0; i < 4; i++) {
@@ -127,6 +143,10 @@ void RealtimeHybridGI::initialize() {
 		Vector<Vector<uint8_t>> init_d;
 		init_d.push_back(bytes);
 		fallback_white_2d = rd->texture_create(tf, RD::TextureView(), init_d);
+		tf.width = 1;
+		tf.height = 1;
+		tf.format = RD::DATA_FORMAT_R8G8B8A8_SNORM;
+		fallback_bent = rd->texture_create(tf, RD::TextureView(), { Vector<uint8_t>({ 0, 127, 0, 127 }) });
 	}
 
 	// 4. Compute pipelines & UBOs.
@@ -137,6 +157,13 @@ void RealtimeHybridGI::initialize() {
 		probe_shader_version = probe_shader.version_create();
 		probe_pipeline = rd->compute_pipeline_create(probe_shader.version_get_shader(probe_shader_version, 0));
 		probe_params_ubo = rd->uniform_buffer_create(sizeof(GiUpdateParamsCPU));
+
+		pyramid_shader.initialize(variants);
+		pyramid_version = pyramid_shader.version_create();
+		pyramid_pipeline = rd->compute_pipeline_create(pyramid_shader.version_get_shader(pyramid_version, 0));
+		denoise_shader.initialize(variants);
+		denoise_version = denoise_shader.version_create();
+		denoise_pipeline = rd->compute_pipeline_create(denoise_shader.version_get_shader(denoise_version, 0));
 
 		screen_shader.initialize(variants);
 		screen_shader_version = screen_shader.version_create();
@@ -162,11 +189,13 @@ void RealtimeHybridGI::free() {
 		return;
 	}
 	RD *rd = RD::get_singleton();
-	for (RID id : { irradiance_l0_ping[0], irradiance_l0_ping[1], direction_l1_tex, rsm_flux_tex, rsm_normal_tex, rsm_depth_tex, fallback_white_2d, probe_pipeline, probe_params_ubo, screen_pipeline, screen_params_ubo, linear_sampler, nearest_sampler }) {
+	for (RID id : { irradiance_l0_ping[0], irradiance_l0_ping[1], direction_l1_tex, rsm_flux_tex, rsm_normal_tex, rsm_depth_tex, fallback_white_2d, fallback_bent, pyramid_pipeline, denoise_pipeline, probe_pipeline, probe_params_ubo, screen_pipeline, screen_params_ubo, linear_sampler, nearest_sampler }) {
 		if (id.is_valid()) {
 			rd->free_rid(id);
 		}
 	}
+	pyramid_shader.version_free(pyramid_version);
+	denoise_shader.version_free(denoise_version);
 	if (probe_shader_version.is_valid()) {
 		probe_shader.version_free(probe_shader_version);
 		probe_shader_version = RID();
@@ -239,10 +268,9 @@ void RealtimeHybridGI::mark_rsm_rendered(const Vector3 &p_cam_origin, const Vect
 }
 
 void RealtimeHybridGI::update_world_and_screen_probes(
-		uint64_t p_frame,
 		Ref<RenderSceneBuffersRD> p_rb,
 		const Transform3D &p_cam_transform,
-		const Projection &p_cam_projection,
+		ScreenGIHistory &r_screen_history,
 		const Vector3 &p_sun_dir,
 		const Color &p_sun_illuminance,
 		const Color &p_sky_zenith,
@@ -252,17 +280,23 @@ void RealtimeHybridGI::update_world_and_screen_probes(
 		float p_ssao_intensity,
 		RID p_prev_color_tex,
 		RID p_prev_depth_tex,
-		const Projection &p_prev_view_proj,
 		bool p_prev_frame_valid,
 		AngeUnifiedParamsUBO &r_ubo,
-		RID &r_screen_short_range_tex) {
+		ScreenGITextures &r_screen) {
 	if (!initialized) {
 		initialize();
 	}
 
 	RD *rd = RD::get_singleton();
 	UniformSetCacheRD *uset_cache = UniformSetCacheRD::get_singleton();
-	r_screen_short_range_tex = fallback_white_2d;
+	r_screen = {};
+	const Projection source_view(r_screen_history.camera.affine_inverse());
+	const Projection prev_view_proj = r_screen_history.projection * source_view;
+	copy_depth_row(source_view, r_ubo.prev_view_depth_row);
+	for (int axis = 0; axis < 3; axis++) {
+		r_ubo.prev_camera_origin_ortho[axis] = r_screen_history.camera.origin[axis];
+	}
+	r_ubo.prev_camera_origin_ortho[3] = r_screen_history.projection.is_orthogonal() ? 1.0f : 0.0f;
 
 	const float spacings[ANGE_GI_CASCADES] = { 1.0f, 4.0f, 16.0f };
 	const Vector3 cam_pos = p_cam_transform.origin;
@@ -270,9 +304,9 @@ void RealtimeHybridGI::update_world_and_screen_probes(
 	GiUpdateParamsCPU gp = {};
 	copy_proj(last_rsm_world_to_uv, gp.rsm_world_to_uv);
 	copy_proj(last_rsm_uv_to_world, gp.rsm_uv_to_world);
-	copy_proj(p_prev_view_proj, gp.prev_view_proj);
-	copy_proj(p_prev_view_proj.inverse(), gp.prev_inv_view_proj);
-	copy_proj(p_prev_view_proj, r_ubo.prev_view_proj);
+	copy_proj(prev_view_proj, gp.prev_view_proj);
+	copy_proj(prev_view_proj.inverse(), gp.prev_inv_view_proj);
+	copy_proj(prev_view_proj, r_ubo.prev_view_proj);
 
 	for (uint32_t c = 0; c < ANGE_GI_CASCADES; c++) {
 		const float step = spacings[c];
@@ -311,11 +345,11 @@ void RealtimeHybridGI::update_world_and_screen_probes(
 	}
 
 	const bool prev_tex_ok = p_prev_frame_valid && p_prev_color_tex.is_valid() && p_prev_depth_tex.is_valid();
-	const float lum_mult = p_rb.is_valid() ? p_rb->get_luminance_multiplier() : 1.0f;
+	const float lum_mult = r_screen_history.luminance_multiplier;
 
 	r_ubo.gi_params0[0] = 0.95f; // gi_intensity
 	r_ubo.gi_params0[1] = 0.38f; // multi_bounce_ao_strength
-	r_ubo.gi_params0[2] = p_rb.is_valid() ? 1.0f : 0.0f; // screen_gi_weight
+	r_ubo.gi_params0[2] = p_rb.is_valid() ? p_ssao_intensity : 0.0f; // AO strength at composition
 	r_ubo.gi_params0[3] = 0.78f; // specular_occlusion_strength
 
 	r_ubo.gi_sky_ambient_top[0] = p_sky_zenith.r;
@@ -351,10 +385,9 @@ void RealtimeHybridGI::update_world_and_screen_probes(
 		gp.sky_top_and_prev_valid[2] = p_sky_zenith.b;
 		gp.sky_top_and_prev_valid[3] = prev_tex_ok ? lum_mult : 0.0f;
 
-		gp.sky_ground_and_frame[0] = p_sky_ground.r;
-		gp.sky_ground_and_frame[1] = p_sky_ground.g;
-		gp.sky_ground_and_frame[2] = p_sky_ground.b;
-		gp.sky_ground_and_frame[3] = float(p_frame & 1023u);
+		gp.sky_ground[0] = p_sky_ground.r;
+		gp.sky_ground[1] = p_sky_ground.g;
+		gp.sky_ground[2] = p_sky_ground.b;
 
 		// Full 96-slice update (32x16x96 = 49,152 probes = 768 workgroups, <0.25ms on mobile/M-series!)
 		gp.slice_update_range[0] = 0;
@@ -390,69 +423,106 @@ void RealtimeHybridGI::update_world_and_screen_probes(
 		history_valid = true;
 	}
 
-	// Layer 2: Half-Resolution Stratified Horizon GTAO + Short-Range GI
-	if (p_rb.is_valid()) {
-		const Size2i internal_sz = p_rb->get_internal_size();
-		// Align half-res size to multiples of 2 per code standards.
-		const Size2i half_sz(
-				MAX(2, ((internal_sz.x + 1) / 2 + 1) & ~1),
-				MAX(2, ((internal_sz.y + 1) / 2 + 1) & ~1));
-
-		const StringName ctx = SNAME("ange_unified_gi");
-		const StringName name_a = SNAME("sr_gi_0");
-		const StringName name_b = SNAME("sr_gi_1");
-		const uint32_t sr_usage = RD::TEXTURE_USAGE_SAMPLING_BIT | RD::TEXTURE_USAGE_STORAGE_BIT;
-
-		if (!p_rb->has_texture(ctx, name_a) || p_rb->get_texture_slice_size(ctx, name_a, 0) != half_sz) {
-			if (p_rb->has_texture(ctx, name_a)) {
-				p_rb->clear_context(ctx);
-			}
-			p_rb->create_texture(ctx, name_a, RD::DATA_FORMAT_R16G16B16A16_SFLOAT, sr_usage, RD::TEXTURE_SAMPLES_1, half_sz);
-			p_rb->create_texture(ctx, name_b, RD::DATA_FORMAT_R16G16B16A16_SFLOAT, sr_usage, RD::TEXTURE_SAMPLES_1, half_sz);
-			sr_ping = 0;
-		}
-
-		sr_ping = 1u - sr_ping;
-		const bool flip_sr = (sr_ping != 0u);
-		RID sr_dst = p_rb->get_texture(ctx, flip_sr ? name_b : name_a);
-		RID sr_hist = p_rb->get_texture(ctx, flip_sr ? name_a : name_b);
-
-		const bool prev_ok = p_prev_frame_valid && p_prev_color_tex.is_valid() && p_prev_depth_tex.is_valid();
-		ScreenGiParamsCPU sp = {};
-		// p_cam_projection is already depth-corrected for Vulkan/Metal clip space ([0..1] Reversed-Z, Y-down)!
-		copy_proj(p_cam_projection, sp.proj_mat);
-		copy_proj(p_cam_projection.inverse(), sp.inv_proj_mat);
-		sp.out_size_and_valid[0] = half_sz.x;
-		sp.out_size_and_valid[1] = half_sz.y;
-		sp.out_size_and_valid[2] = prev_ok ? 1 : 0;
-		sp.out_size_and_valid[3] = int32_t(p_frame & 1023u);
-		sp.radius_and_intensity[0] = CLAMP(p_ssao_radius, 0.35f, 3.0f);
-		sp.radius_and_intensity[1] = MAX(p_ssao_intensity, 0.0f);
-		sp.radius_and_intensity[2] = p_enable_gi ? (1.0f * lum_mult) : 0.0f;
-		sp.radius_and_intensity[3] = prev_ok ? 0.55f : 0.0f;
-
-		rd->buffer_update(screen_params_ubo, 0, sizeof(ScreenGiParamsCPU), &sp);
-
-		RID safe_col = prev_ok ? p_prev_color_tex : fallback_white_2d;
-		RID safe_dep = prev_ok ? p_prev_depth_tex : fallback_white_2d;
-
-		RD::Uniform su0(RD::UNIFORM_TYPE_IMAGE, 0, Vector<RID>({ sr_dst }));
-		RD::Uniform su1(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 1, Vector<RID>({ linear_sampler, safe_col }));
-		RD::Uniform su2(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 2, Vector<RID>({ nearest_sampler, safe_dep }));
-		RD::Uniform su3(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 3, Vector<RID>({ linear_sampler, sr_hist }));
-		RD::Uniform su4(RD::UNIFORM_TYPE_UNIFORM_BUFFER, 4, Vector<RID>({ screen_params_ubo }));
-
-		RID s_shader = screen_shader.version_get_shader(screen_shader_version, 0);
-		RID s_uset = uset_cache->get_cache(s_shader, 0, su0, su1, su2, su3, su4);
-
-		RD::ComputeListID cl = rd->compute_list_begin();
-		rd->compute_list_bind_compute_pipeline(cl, screen_pipeline);
-		rd->compute_list_bind_uniform_set(cl, s_uset, 0);
-		rd->compute_list_dispatch_threads(cl, half_sz.x, half_sz.y, 1);
-		rd->compute_list_end();
-
-		r_screen_short_range_tex = sr_dst;
+	if (!prev_tex_ok || p_rb.is_null()) {
+		r_screen_history.valid = false;
+		return;
 	}
+
+	const Size2i size = p_rb->get_internal_size();
+	const Size2i half(MAX(1, size.x / 2), MAX(1, size.y / 2));
+	const int levels = MIN(5, Image::get_image_required_mipmaps(half.x, half.y, Image::FORMAT_RF) + 1);
+	const StringName ctx = SNAME("ange_unified_gi");
+	const StringName colors = SNAME("radiance");
+	const StringName depths[] = { SNAME("depth_0"), SNAME("depth_1") };
+	const StringName filtered_gi[] = { SNAME("gi_0"), SNAME("gi_1") };
+	const StringName filtered_bent[] = { SNAME("bent_0"), SNAME("bent_1") };
+	const StringName raw_gi = SNAME("raw_gi");
+	const StringName raw_bent = SNAME("raw_bent");
+	const uint32_t usage = RD::TEXTURE_USAGE_SAMPLING_BIT | RD::TEXTURE_USAGE_STORAGE_BIT;
+	if (!p_rb->has_texture(ctx, colors) || p_rb->get_texture_slice_size(ctx, colors, 0) != half) {
+		p_rb->clear_context(ctx);
+		auto allocate = [&](const StringName &p_name, RD::DataFormat p_format, int p_levels = 1) {
+			p_rb->create_texture(ctx, p_name, p_format, usage, RD::TEXTURE_SAMPLES_1, half, 1, p_levels);
+		};
+		allocate(colors, RD::DATA_FORMAT_R16G16B16A16_SFLOAT, levels);
+		allocate(raw_gi, RD::DATA_FORMAT_R16G16B16A16_SFLOAT);
+		allocate(raw_bent, RD::DATA_FORMAT_R8G8B8A8_SNORM);
+		for (int i = 0; i < 2; i++) {
+			allocate(depths[i], RD::DATA_FORMAT_R32_SFLOAT, levels);
+			allocate(filtered_gi[i], RD::DATA_FORMAT_R16G16B16A16_SFLOAT);
+			allocate(filtered_bent[i], RD::DATA_FORMAT_R8G8B8A8_SNORM);
+		}
+		r_screen_history.valid = false;
+	}
+
+	uint32_t hist = r_screen_history.ping;
+	uint32_t dst = 1 - hist;
+	ScreenGiParamsCPU sp = {};
+	copy_proj(r_screen_history.projection, sp.proj);
+	copy_proj(r_screen_history.projection.inverse(), sp.inv_proj);
+	copy_proj(Projection(r_screen_history.camera), sp.camera_to_world);
+	const Projection view_to_history(r_screen_history.filtered_camera.affine_inverse() * r_screen_history.camera);
+	copy_proj(r_screen_history.filtered_projection * view_to_history, sp.view_to_history_clip);
+	copy_depth_row(view_to_history, sp.history_depth_row);
+	sp.radius = CLAMP(p_ssao_radius * 1.6f, 0.4f, 4.0f);
+	sp.feedback_gain = p_enable_gi ? 0.65f : 0.0f;
+	sp.luminance_multiplier = lum_mult;
+	sp.resolved_uv_offset[0] = r_screen_history.color_uv_offset.x;
+	sp.resolved_uv_offset[1] = r_screen_history.color_uv_offset.y;
+	sp.history_valid = r_screen_history.valid;
+	sp.max_lod = levels - 1;
+	rd->buffer_update(screen_params_ubo, 0, sizeof(sp), &sp);
+
+	auto image = [](int p_binding, RID p_texture) { return RD::Uniform(RD::UNIFORM_TYPE_IMAGE, p_binding, p_texture); };
+	auto sampled = [](int p_binding, RID p_sampler, RID p_texture) { return RD::Uniform(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, p_binding, Vector<RID>({ p_sampler, p_texture })); };
+	const RD::Uniform params(RD::UNIFORM_TYPE_UNIFORM_BUFFER, 4, screen_params_ubo);
+	const RID pyramid = pyramid_shader.version_get_shader(pyramid_version, 0);
+	RID src_z = p_prev_depth_tex;
+	RID src_color = p_prev_color_tex;
+	// Separate lists let the RD graph track RAW dependencies between mip views.
+	for (int32_t level = 0; level < levels; level++) {
+		RID z = p_rb->get_texture_slice(ctx, depths[dst], 0, level);
+		RID color = p_rb->get_texture_slice(ctx, colors, 0, level);
+		Size2i extent = p_rb->get_texture_slice_size(ctx, colors, level);
+		RID set = uset_cache->get_cache(pyramid, 0, image(0, z), image(1, color),
+				sampled(2, nearest_sampler, src_z), sampled(3, linear_sampler, src_color), params);
+		RD::ComputeListID cl = rd->compute_list_begin();
+		rd->compute_list_bind_compute_pipeline(cl, pyramid_pipeline);
+		rd->compute_list_bind_uniform_set(cl, set, 0);
+		const int32_t push[4] = { level, 0, 0, 0 };
+		rd->compute_list_set_push_constant(cl, push, sizeof(push));
+		rd->compute_list_dispatch_threads(cl, extent.x, extent.y, 1);
+		rd->compute_list_end();
+		src_z = z;
+		src_color = color;
+	}
+	const RID raw = p_rb->get_texture(ctx, raw_gi);
+	const RID bent = p_rb->get_texture(ctx, raw_bent);
+	const RID depth = p_rb->get_texture(ctx, depths[dst]);
+	auto dispatch = [&](RID p_pipeline, RID p_set) {
+		RD::ComputeListID cl = rd->compute_list_begin();
+		rd->compute_list_bind_compute_pipeline(cl, p_pipeline);
+		rd->compute_list_bind_uniform_set(cl, p_set, 0);
+		rd->compute_list_dispatch_threads(cl, half.x, half.y, 1);
+		rd->compute_list_end();
+	};
+	dispatch(screen_pipeline, uset_cache->get_cache(screen_shader.version_get_shader(screen_shader_version, 0), 0,
+			image(0, raw), sampled(1, nearest_sampler, p_rb->get_texture(ctx, colors)),
+			sampled(2, nearest_sampler, depth), image(3, bent), params));
+
+	r_screen.short_range = p_rb->get_texture(ctx, filtered_gi[dst]);
+	r_screen.bent_normal = p_rb->get_texture(ctx, filtered_bent[dst]);
+	r_screen.linear_depth = p_rb->get_texture_slice(ctx, depths[dst], 0, 0);
+	r_screen.radiance = p_rb->get_texture(ctx, colors);
+	dispatch(denoise_pipeline, uset_cache->get_cache(denoise_shader.version_get_shader(denoise_version, 0), 0,
+			image(0, r_screen.short_range), image(1, r_screen.bent_normal),
+			sampled(2, nearest_sampler, raw), sampled(3, nearest_sampler, bent), params,
+			sampled(5, nearest_sampler, r_screen.linear_depth), sampled(6, nearest_sampler, p_rb->get_texture(ctx, filtered_gi[hist])),
+			sampled(7, nearest_sampler, p_rb->get_texture(ctx, filtered_bent[hist])), sampled(8, nearest_sampler, p_rb->get_texture_slice(ctx, depths[hist], 0, 0))));
+	r_screen_history.filtered_projection = r_screen_history.projection;
+	r_screen_history.filtered_camera = r_screen_history.camera;
+	r_screen_history.ping = dst;
+	r_screen_history.valid = true;
 }
 
 } // namespace RendererSceneRenderImplementation

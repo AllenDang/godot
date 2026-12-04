@@ -26,6 +26,7 @@ vec4 sample_sky_radiance(vec3 direction, float layer, float lod) {
 	return vec4(result, 1.0);
 }
 
+#ifndef SKY_RADIANCE_SAMPLE_ONLY
 bool native_ap_enabled() {
 #ifdef USE_MULTIVIEW
  return scene_data.aerial_perspective[ViewIndex] > 0.0;
@@ -99,3 +100,4 @@ vec4 native_height_fog_process(vec3 vertex) {
  }
  return height_fog_integrate(scene_data.height_fog, origin, ray, distance_to_surface, false, capture_color, capture_ready);
 }
+#endif // SKY_RADIANCE_SAMPLE_ONLY

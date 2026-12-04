@@ -42,9 +42,11 @@ enum AngeGBufferFlags : uint32_t {
 	ANGE_GBUF_FLAG_SPECULAR_OCCLUSION_DISABLED = (1u << 6),
 };
 
-// Exact std140 UBO shared by Subpass 0/1/2 and GI shaders (752 bytes = 47 x vec4).
+// Exact std140 UBO shared by Subpass 0/1/2 and GI shaders (50 std140 vec4 slots).
 struct alignas(16) AngeUnifiedParamsUBO {
 	float prev_view_proj[16];
+	float prev_view_depth_row[4];
+	float prev_camera_origin_ortho[4]; // xyz = M1 input camera, w = orthographic
 
 	float capsule_p0_radius[ANGE_MAX_CAPSULE_SHADOWS][4];
 	float capsule_p1_strength[ANGE_MAX_CAPSULE_SHADOWS][4];
@@ -53,12 +55,14 @@ struct alignas(16) AngeUnifiedParamsUBO {
 	float zbin_depth_params[4]; // x=log_scale, y=log_bias, z=inv_tile_px, w=omni_count_packed
 
 	float gi_cascade_origin_inv_step[ANGE_GI_CASCADES][4];
-	float gi_cascade_scroll_offset[ANGE_GI_CASCADES][4];
-	float gi_params0[4]; // x=gi_intensity, y=multi_bounce_ao, z=screen_gi_weight, w=spec_occ_strength
+	float gi_cascade_scroll_offset[ANGE_GI_CASCADES][4]; // [0].x = voxel cascade valid, [0].y = world reflections valid, .w = probe spacing
+	float gi_params0[4]; // x=gi_intensity, y=multi_bounce_ao, z=screen_ao_intensity, w=spec_occ_strength
 	float gi_sky_ambient_top[4]; // rgb=zenith_irradiance, w=gi_enabled
 	float gi_sky_ambient_ground[4]; // rgb=ground_irradiance, w=prev_depth_valid
+	float flat_reflection[3]; // Linear background radiance for escaped specular rays.
+	float sdsm_active;
 };
 
-static_assert(sizeof(AngeUnifiedParamsUBO) == 752, "AngeUnifiedParamsUBO must remain 752 bytes for std140 layout parity");
+static_assert(sizeof(AngeUnifiedParamsUBO) == 800, "AngeUnifiedParamsUBO must remain 800 bytes for std140 layout parity");
 
 } // namespace RendererSceneRenderImplementation

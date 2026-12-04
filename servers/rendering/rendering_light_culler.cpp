@@ -72,7 +72,7 @@ String RenderingLightCuller::Data::plane_bitfield_to_string(unsigned int BF) {
 }
 #endif
 
-void RenderingLightCuller::prepare_directional_light(const RendererSceneCull::Instance *p_instance, int32_t p_directional_light_id) {
+void RenderingLightCuller::prepare_directional_light(const RendererSceneCull::Instance *p_instance, int32_t p_directional_light_id, const real_t *p_distances) {
 	//data.directional_light = p_instance;
 	// Something is probably going wrong, we shouldn't have this many directional lights...
 	ERR_FAIL_COND(p_directional_light_id > 512);
@@ -83,10 +83,10 @@ void RenderingLightCuller::prepare_directional_light(const RendererSceneCull::In
 		data.directional_cull_planes.resize(p_directional_light_id + 1);
 	}
 
-	_prepare_light(*p_instance, p_directional_light_id);
+	_prepare_light(*p_instance, p_directional_light_id, p_distances);
 }
 
-bool RenderingLightCuller::_prepare_light(const RendererSceneCull::Instance &p_instance, int32_t p_directional_light_id) {
+bool RenderingLightCuller::_prepare_light(const RendererSceneCull::Instance &p_instance, int32_t p_directional_light_id, const real_t *p_distances) {
 	if (!data.is_active()) {
 		return true;
 	}
@@ -161,6 +161,11 @@ bool RenderingLightCuller::_prepare_light(const RendererSceneCull::Instance &p_i
 			};
 			// If not 4 cascades, replace last used cascade plane distance with max shadow range (shadow far plane distance).
 			plane_distances[used_planes - 1] = shadow_far;
+			if (p_distances) {
+				for (int i = 0; i < used_planes; i++) {
+					plane_distances[i] = p_distances[i];
+				}
+			}
 #ifdef LIGHT_CULLER_DEBUG_LOGGING
 			if (is_logging()) {
 				print_line("cascade split planes (first " + itos(used_planes) + " used): " +

@@ -342,8 +342,7 @@ RDD::TextureID RenderingDeviceDriverMetal::texture_create(const TextureFormat &p
 					TEXTURE_USAGE_CPU_READ_BIT | TEXTURE_USAGE_CAN_COPY_FROM_BIT | TEXTURE_USAGE_CAN_UPDATE_BIT | TEXTURE_USAGE_CAN_COPY_TO_BIT);
 	const bool input_without_fbfetch = (p_format.usage_bits & TEXTURE_USAGE_INPUT_ATTACHMENT_BIT) && !fbfetch_enabled;
 	if (supports_memoryless && (p_format.usage_bits & TEXTURE_USAGE_TRANSIENT_BIT) && !external_non_tile_usage && !input_without_fbfetch) {
-		options = base_hazard_tracking | MTL::ResourceStorageModeMemoryless;
-		desc->setStorageMode(MTL::StorageModeMemoryless);
+		options = base_hazard_tracking;
 		is_memoryless = true;
 	} else {
 		options = base_hazard_tracking | MTL::ResourceCPUCacheModeDefaultCache;
@@ -359,6 +358,11 @@ RDD::TextureID RenderingDeviceDriverMetal::texture_create(const TextureFormat &p
 		}
 	}
 	desc->setResourceOptions(options);
+	if (is_memoryless) {
+		// The bundled metal-cpp aliases ResourceStorageModeMemoryless to Private.
+		// Set the typed property last so the combined options cannot overwrite it.
+		desc->setStorageMode(MTL::StorageModeMemoryless);
+	}
 
 	MTL::TextureUsage usage = desc->usage();
 	if (p_format.usage_bits & TEXTURE_USAGE_SAMPLING_BIT) {

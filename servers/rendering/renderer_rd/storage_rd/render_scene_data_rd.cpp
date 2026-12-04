@@ -117,7 +117,7 @@ void RenderSceneDataRD::update_ubo(RID p_uniform_buffer, RSE::ViewportDebugDraw 
 	ubo.z_far = z_far;
 	ubo.z_near = z_near;
 
-	ubo.flags = 0;
+	ubo.flags = p_reflection_probe_instance.is_valid() ? SCENE_DATA_FLAGS_IN_REFLECTION_PROBE : 0;
 
 	ubo.flags |= p_pancake_shadows ? SCENE_DATA_FLAGS_USE_PANCAKE_SHADOWS : 0;
 

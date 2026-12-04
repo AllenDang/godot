@@ -1,0 +1,76 @@
+#[compute]
+
+#version 450
+
+#VERSION_DEFINES
+
+#define ANGE_STORE_SURFACE_RADIANCE
+#include "gi_voxel_common_inc.glsl"
+
+layout(local_size_x = 4, local_size_y = 4, local_size_z = 4) in;
+layout(set = 0, binding = 2, std430) restrict readonly buffer Lights {
+	VoxelLight data[];
+} lights;
+layout(set = 0, binding = 3, rgba16f) uniform writeonly image3D lit_faces;
+
+void main() {
+	ivec3 cell = ivec3(gl_GlobalInvocationID);
+	int idx = voxel_index(cell);
+	uint mask = voxel_faces(voxels.words[idx]);
+	if (mask == 0u) {
+		return;
+	}
+	for (int face = 0; face < 6; face++) {
+		if ((mask & (1u << face)) == 0u) {
+			continue;
+		}
+		uvec2 mat = voxel_surface(idx * 6 + face);
+		vec3 albedo = vec3(mat.x & 31u, (mat.x >> 5u) & 63u, (mat.x >> 11u) & 31u) / vec3(31, 63, 31);
+		albedo *= albedo;
+		vec3 n = decode_normal(mat.x, face);
+		vec3 start = voxel_face_center(cell, face, mat.y) + n * 0.08;
+		vec3 pos = voxel_params.origin_scale.xyz + start / voxel_params.origin_scale.w;
+		ivec3 blocker;
+		int hit_face;
+		float cosine = max(dot(n, voxel_params.sun_direction.xyz), 0.0);
+		vec3 direct = vec3(0);
+		uint layers = voxels.words[VOXEL_PAYLOAD + idx * 6 + face];
+		if (cosine > 0.0 && (voxel_params.counts.y & layers) != 0u && any(notEqual(voxel_params.sun_power.rgb, vec3(0))) &&
+				!trace_voxels(start, voxel_params.sun_direction.xyz, 1e5, blocker, hit_face)) {
+			direct = voxel_params.sun_power.rgb * cosine;
+		}
+		for (uint i = 0u; i < voxel_params.counts.x; i++) {
+			VoxelLight l = lights.data[i];
+			if ((l.mask.x & layers) == 0u) {
+				continue;
+			}
+			vec3 to_light = l.position_range.xyz - pos;
+			float dist = length(to_light);
+			if (dist >= l.position_range.w || dist < 1e-4) {
+				continue;
+			}
+			vec3 dir = to_light / dist;
+			float ndotl = max(dot(n, dir), 0.0);
+			float d = dist / l.position_range.w;
+			float window = max(1.0 - d * d * d * d, 0.0);
+			float att = window * window * pow(max(dist, 0.25), -l.power_attenuation.w);
+			float cone = dot(-dir, l.direction_cosine.xyz);
+			if (l.shape.w == 1.0) {
+				att *= 1.0 - pow(clamp((1.0 - cone) / max(1.0 - l.direction_cosine.w, 1e-5), 0.0, 1.0), l.shape.x);
+			} else if (l.shape.w == 2.0) {
+				// Projected solid angle of a finite rectangular source at the voxel centre.
+				float area = 4.0 * l.shape.y * l.shape.z;
+				att *= max(cone, 0.0) * area * dist * dist / (dist * dist + area / 3.141593);
+			}
+			if (att * ndotl > 0.0 && !trace_voxels(start, dir, max(0.0, dist * voxel_params.origin_scale.w - 0.08), blocker, hit_face)) {
+				direct += l.power_attenuation.rgb * (att * ndotl);
+			}
+		}
+		vec3 emission = unpackUnorm4x8(mat.y).rgb;
+		vec3 radiance = voxel_params.sun_power.w * 16.0 * emission * emission + albedo * max(direct, vec3(0)) / 3.141593;
+		if (voxel_params.counts.z != 0u) {
+			voxels.words[VOXEL_PAYLOAD + idx * 6 + face] = encode_surface_radiance(radiance);
+		}
+		imageStore(lit_faces, voxel_face_texel(cell, face), vec4(radiance, 1));
+	}
+}

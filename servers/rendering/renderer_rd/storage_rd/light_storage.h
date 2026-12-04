@@ -208,7 +208,7 @@ private:
 		float shadow_opacity;
 		float fade_from;
 		float fade_to;
-		uint32_t pad[2];
+		uint32_t atlas_tile[2]; // Packed cascade-zero origin and size in atlas pixels.
 		uint32_t bake_mode;
 		float volumetric_fog_energy;
 		float shadow_bias[4];
@@ -1003,6 +1003,11 @@ public:
 
 	void free_reflection_data();
 	void set_max_reflection_probes(const uint32_t p_max_reflection_probes);
+	uint32_t get_reflection_probe_count() const { return reflection_count; }
+	RID reflection_probe_instance_get_atlas(RID p_instance) const {
+		const ReflectionProbeInstance *instance = reflection_probe_instance_owner.get_or_null(p_instance);
+		return instance ? instance->atlas : RID();
+	}
 	RID get_reflection_probe_buffer() { return reflection_buffer; }
 	void update_reflection_probe_buffer(RenderDataRD *p_render_data, const PagedArray<RID> &p_reflections, const Transform3D &p_camera_inverse_transform, RID p_environment);
 	static RD::DataFormat get_reflection_probe_color_format();
@@ -1167,6 +1172,7 @@ public:
 
 	virtual void directional_shadow_atlas_set_size(int p_size, bool p_16_bits = true) override;
 	virtual int get_directional_light_shadow_size(RID p_light_instance) override;
+	virtual Size2i get_directional_light_shadow_extent(RID p_light_instance) override;
 	virtual void set_directional_shadow_count(int p_count) override;
 
 	Rect2i get_directional_shadow_rect();

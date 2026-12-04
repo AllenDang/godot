@@ -10,6 +10,7 @@ if "RD_GLSL" in env["BUILDERS"]:
         + ["../environment/mobile_fog_transport_inc.glsl", "../environment/height_fog_inc.glsl"]
     )
 
+    # Includes the GI pyramid, SSILVB and denoise compute stages.
     glsl_files = [str(f) for f in Glob("*.glsl") if str(f) not in gl_include_files]
 
     env.Depends([f + ".gen.h" for f in glsl_files], gl_include_files + ["#glsl_builders.py"])

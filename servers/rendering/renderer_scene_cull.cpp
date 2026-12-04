@@ -35,6 +35,7 @@
 #include "core/math/geometry_3d.h"
 #include "core/object/callable_mp.h"
 #include "core/object/worker_thread_pool.h"
+#include "core/os/os.h"
 #include "servers/rendering/rendering_light_culler.h"
 #include "servers/rendering/rendering_server.h"
 #include "servers/rendering/rendering_server_default.h"
@@ -45,9 +46,6 @@
 #endif
 
 //#define DEBUG_CULL_TIME
-#ifdef DEBUG_CULL_TIME
-#include "core/os/os.h"
-#endif
 
 /* HALTON SEQUENCE */
 
@@ -2143,10 +2141,7 @@ void RendererSceneCull::_update_instance_lightmap_captures(Instance *p_instance)
 	geom->geometry_instance->set_lightmap_capture(p_instance->lightmap_sh.ptr());
 }
 
-void RendererSceneCull::_light_instance_setup_directional_shadow(int p_shadow_index, Instance *p_instance, const Transform3D p_cam_transform, const Projection &p_cam_projection, bool p_cam_orthogonal, bool p_cam_vaspect) {
-	// For later tight culling, the light culler needs to know the details of the directional light.
-	light_culler->prepare_directional_light(p_instance, p_shadow_index);
-
+void RendererSceneCull::_light_instance_setup_directional_shadow(int p_shadow_index, Instance *p_instance, const Transform3D p_cam_transform, const Projection &p_cam_projection, bool p_cam_orthogonal, bool p_cam_vaspect, const Vector2 *p_receiver_depths) {
 	InstanceLightData *light = static_cast<InstanceLightData *>(p_instance->base_data);
 
 	Transform3D light_transform = p_instance->transform;
@@ -2177,16 +2172,35 @@ void RendererSceneCull::_light_instance_setup_directional_shadow(int p_shadow_in
 			break;
 	}
 
+	// Only interior partitions follow the sample distribution. Newly exposed receivers
+	// and thin geometry missed by the depth reduction still have full shadow coverage.
+	const bool request_distribution = splits == 4 && p_receiver_depths;
+	const real_t receiver_near = request_distribution ? MAX(min_distance, p_receiver_depths->x) : min_distance;
+	const real_t receiver_far = request_distribution ? MIN(max_distance, p_receiver_depths->y) : max_distance;
+	const bool use_distribution = request_distribution && p_receiver_depths->x > 0.0 && receiver_far > receiver_near;
 	real_t distances[5];
 
 	distances[0] = min_distance;
-	for (int i = 0; i < splits; i++) {
-		distances[i + 1] = min_distance + RSG::light_storage->light_get_param(p_instance->base, RSE::LightParam(RSE::LIGHT_PARAM_SHADOW_SPLIT_1_OFFSET + i)) * range;
-	};
+	for (int i = 1; i < splits; i++) {
+		if (use_distribution) {
+			distances[i] = receiver_near * Math::pow(receiver_far / receiver_near, real_t(i) / splits);
+		} else if (directional_shadow_near_first && !p_cam_orthogonal && min_distance > 0.0) {
+			// Practical PSSM split: distribute resolution between near detail and far coverage.
+			const real_t u = real_t(i) / splits;
+			const real_t linear_split = min_distance + range * u;
+			const real_t log_split = min_distance * Math::pow(max_distance / min_distance, u);
+			distances[i] = Math::lerp(linear_split, log_split, real_t(0.5));
+		} else {
+			distances[i] = min_distance + RSG::light_storage->light_get_param(p_instance->base, RSE::LightParam(RSE::LIGHT_PARAM_SHADOW_SPLIT_1_OFFSET + i - 1)) * range;
+		}
+	}
 
 	distances[splits] = max_distance;
+	// The extruded caster cull and the atlas must follow the same receiver partitions.
+	light_culler->prepare_directional_light(p_instance, p_shadow_index, request_distribution ? distances : nullptr);
 
-	real_t texture_size = RSG::light_storage->get_directional_light_shadow_size(light->instance);
+	const Size2i tile_extent = use_distribution ? RSG::light_storage->get_directional_light_shadow_extent(light->instance) : Size2i();
+	const real_t texture_size = use_distribution ? MIN(tile_extent.x, tile_extent.y) : RSG::light_storage->get_directional_light_shadow_size(light->instance);
 
 	bool overlap = RSG::light_storage->light_directional_get_blend_splits(p_instance->base);
 
@@ -2203,13 +2217,18 @@ void RendererSceneCull::_light_instance_setup_directional_shadow(int p_shadow_in
 
 		real_t aspect = p_cam_projection.get_aspect();
 
+		real_t slice_near = distances[(i == 0 || !overlap) ? i : i - 1];
+		if (use_distribution && overlap && i > 0) {
+			// The previous cascade is sampled in its last 10% in the Unified shader.
+			slice_near = MAX(slice_near, distances[i] * real_t(0.9));
+		}
 		if (p_cam_orthogonal) {
 			Vector2 vp_he = p_cam_projection.get_viewport_half_extents();
 
-			camera_matrix.set_orthogonal(vp_he.y * 2.0, aspect, distances[(i == 0 || !overlap) ? i : i - 1], distances[i + 1], false);
+			camera_matrix.set_orthogonal(vp_he.y * 2.0, aspect, slice_near, distances[i + 1], false);
 		} else {
 			real_t fov = p_cam_projection.get_fov(); //this is actually yfov, because set aspect tries to keep it
-			camera_matrix.set_perspective(fov, aspect, distances[(i == 0 || !overlap) ? i : i - 1], distances[i + 1], true);
+			camera_matrix.set_perspective(fov, aspect, slice_near, distances[i + 1], true);
 		}
 
 		//obtain the frustum endpoints
@@ -2312,11 +2331,27 @@ void RendererSceneCull::_light_instance_setup_directional_shadow(int p_shadow_in
 
 			// This trick here is what stabilizes the shadow (make potential jaggies to not move)
 			// at the cost of some wasted resolution. Still, the quality increase is very well worth it.
-			const real_t unit = (radius + soft_shadow_expand) * 4.0 / texture_size;
-			x_max_cam = Math::snapped(x_vec.dot(center) + radius + soft_shadow_expand, unit);
-			x_min_cam = Math::snapped(x_vec.dot(center) - radius - soft_shadow_expand, unit);
-			y_max_cam = Math::snapped(y_vec.dot(center) + radius + soft_shadow_expand, unit);
-			y_min_cam = Math::snapped(y_vec.dot(center) - radius - soft_shadow_expand, unit);
+			if (use_distribution) {
+				// Keep complete receiver coverage even between asynchronous observations.
+				// Quantize the two light-space spans relative to the rotation-invariant
+				// sphere, then snap the center to the resulting world texel grid.
+				const real_t diameter = (radius + soft_shadow_expand) * 2.0;
+				const real_t quantum = diameter / 8.0;
+				auto fit_axis = [&](real_t lo, real_t hi, real_t resolution, real_t &r_lo, real_t &r_hi) {
+					const real_t span = MIN(diameter, Math::ceil((hi - lo) * resolution / (resolution - 2.0) / quantum) * quantum);
+					const real_t mid = Math::snapped((lo + hi) * 0.5, span / resolution);
+					r_lo = mid - span * 0.5;
+					r_hi = mid + span * 0.5;
+				};
+				fit_axis(x_min, x_max, tile_extent.x, x_min_cam, x_max_cam);
+				fit_axis(y_min, y_max, tile_extent.y, y_min_cam, y_max_cam);
+			} else {
+				const real_t unit = (radius + soft_shadow_expand) * 4.0 / texture_size;
+				x_max_cam = Math::snapped(x_vec.dot(center) + radius + soft_shadow_expand, unit);
+				x_min_cam = Math::snapped(x_vec.dot(center) - radius - soft_shadow_expand, unit);
+				y_max_cam = Math::snapped(y_vec.dot(center) + radius + soft_shadow_expand, unit);
+				y_min_cam = Math::snapped(y_vec.dot(center) - radius - soft_shadow_expand, unit);
+			}
 		}
 
 		//now that we know all ranges, we can proceed to make the light frustum planes, for culling octree
@@ -2356,7 +2391,7 @@ void RendererSceneCull::_light_instance_setup_directional_shadow(int p_shadow_in
 			cull.shadows[p_shadow_index].cascades[i].transform = ortho_transform;
 			cull.shadows[p_shadow_index].cascades[i].zfar = z_max - z_min_cam;
 			cull.shadows[p_shadow_index].cascades[i].split = distances[i + 1];
-			cull.shadows[p_shadow_index].cascades[i].shadow_texel_size = radius * 2.0 / texture_size;
+			cull.shadows[p_shadow_index].cascades[i].shadow_texel_size = (use_distribution ? MAX(half_x, half_y) - soft_shadow_expand : radius) * 2.0 / texture_size;
 			cull.shadows[p_shadow_index].cascades[i].bias_scale = (z_max - z_min_cam);
 			cull.shadows[p_shadow_index].cascades[i].range_begin = z_max - z_vec.dot(p_cam_transform.origin);
 			cull.shadows[p_shadow_index].cascades[i].uv_scale = uv_scale;
@@ -3254,21 +3289,18 @@ void RendererSceneCull::_scene_cull(CullData &cull_data, InstanceCullResult &cul
 			}
 		}
 
-#undef HIDDEN_BY_VISIBILITY_CHECKS
-#undef LAYER_CHECK
-#undef IN_FRUSTUM
-#undef VIS_RANGE_CHECK
-#undef VIS_PARENT_CHECK
-#undef VIS_CHECK
-#undef OCCLUSION_CULLED
-
 		for (uint32_t j = 0; j < cull_data.cull->sdfgi.region_count; j++) {
-			if (cull_data.scenario->instance_aabbs[i].in_aabb(cull_data.cull->sdfgi.region_aabb[j])) {
+			if (cull_data.scenario->instance_aabbs[i].in_aabb(cull_data.cull->sdfgi.region_aabb[j]) &&
+					(!cull_data.cull->sdfgi.world_probe_region || (!HIDDEN_BY_VISIBILITY_CHECKS && VIS_CHECK))) {
 				uint32_t base_type = idata.flags & InstanceData::FLAG_BASE_TYPE_MASK;
 
+				if (cull_data.cull->sdfgi.world_probe_region && ((1u << base_type) & (RSE::INSTANCE_GEOMETRY_MASK | (1u << RSE::INSTANCE_LIGHT)))) {
+					cull_result.world_region_layers |= idata.layer_mask;
+				}
 				if (base_type == RSE::INSTANCE_LIGHT) {
 					InstanceLightData *instance_light = (InstanceLightData *)idata.instance->base_data;
-					if (instance_light->bake_mode == RSE::LIGHT_BAKE_STATIC && cull_data.cull->sdfgi.region_cascade[j] <= instance_light->max_sdfgi_cascade) {
+					const bool collect_light = cull_data.cull->sdfgi.world_probe_region ? (cull_data.visible_layers & idata.layer_mask) != 0 : (instance_light->bake_mode == RSE::LIGHT_BAKE_STATIC && cull_data.cull->sdfgi.region_cascade[j] <= instance_light->max_sdfgi_cascade);
+					if (collect_light) {
 						if (sdfgi_last_light_index != i || sdfgi_last_light_cascade != cull_data.cull->sdfgi.region_cascade[j]) {
 							sdfgi_last_light_index = i;
 							sdfgi_last_light_cascade = cull_data.cull->sdfgi.region_cascade[j];
@@ -3276,13 +3308,22 @@ void RendererSceneCull::_scene_cull(CullData &cull_data, InstanceCullResult &cul
 						}
 					}
 				} else if ((1 << base_type) & RSE::INSTANCE_GEOMETRY_MASK) {
-					if ((idata.flags & InstanceData::FLAG_USES_BAKED_LIGHT) && (cull_data.visible_layers & idata.layer_mask)) {
+					const bool collect_surface = cull_data.cull->sdfgi.world_probe_region ? !(idata.flags & InstanceData::FLAG_CAST_SHADOWS_ONLY) : (idata.flags & InstanceData::FLAG_USES_BAKED_LIGHT) != 0;
+					if (collect_surface && (cull_data.visible_layers & idata.layer_mask)) {
 						cull_result.sdfgi_region_geometry_instances[j].push_back(idata.instance_geometry);
 						mesh_visible = true;
 					}
 				}
 			}
 		}
+
+#undef HIDDEN_BY_VISIBILITY_CHECKS
+#undef LAYER_CHECK
+#undef IN_FRUSTUM
+#undef VIS_RANGE_CHECK
+#undef VIS_PARENT_CHECK
+#undef VIS_CHECK
+#undef OCCLUSION_CULLED
 
 		if (mesh_visible && cull_data.scenario->instance_data[i].flags & InstanceData::FLAG_USES_MESH_INSTANCE) {
 			cull_result.mesh_instances.push_back(cull_data.scenario->instance_data[i].instance->mesh_instance);
@@ -3383,13 +3424,26 @@ void RendererSceneCull::_render_scene(const RendererSceneRender::CameraData *p_c
 
 		RSG::light_storage->set_directional_shadow_count(lights_with_shadow.size());
 
+		Vector2 receiver_depths;
+		const Vector2 *receiver_distribution = nullptr;
+		if (directional_shadow_sdsm && p_reflection_probe.is_null() && !p_camera_data->is_orthogonal && p_camera_data->view_count == 1 &&
+				p_camera_data->main_projection[2].x == 0.0 && p_camera_data->main_projection[2].y == 0.0) {
+			for (Instance *light : lights_with_shadow) {
+				if (RSG::light_storage->light_directional_get_shadow_mode(light->base) == RSE::LIGHT_DIRECTIONAL_SHADOW_PARALLEL_4_SPLITS) {
+					receiver_depths = scene_render->get_shadow_receiver_depths(p_render_buffers, p_scenario, p_visible_layers, *p_camera_data);
+					receiver_distribution = &receiver_depths;
+					break;
+				}
+			}
+		}
 		for (int i = 0; i < lights_with_shadow.size(); i++) {
-			_light_instance_setup_directional_shadow(i, lights_with_shadow[i], p_camera_data->main_transform, p_camera_data->main_projection, p_camera_data->is_orthogonal, p_camera_data->vaspect);
+			_light_instance_setup_directional_shadow(i, lights_with_shadow[i], p_camera_data->main_transform, p_camera_data->main_projection, p_camera_data->is_orthogonal, p_camera_data->vaspect, receiver_distribution);
 		}
 	}
 
 	{ //sdfgi
 		cull.sdfgi.region_count = 0;
+		cull.sdfgi.world_probe_region = false;
 
 		if (p_reflection_probe.is_null()) {
 			cull.sdfgi.cascade_light_count = 0;
@@ -3410,6 +3464,16 @@ void RendererSceneCull::_render_scene(const RendererSceneRender::CameraData *p_c
 			}
 
 			cull.sdfgi.region_count = pending_region_count;
+			const AABB probe_region = scene_render->get_world_probe_region(p_render_buffers, p_scenario, p_visible_layers, camera_position);
+			if (probe_region.has_volume()) {
+				DEV_ASSERT(pending_region_count == 0);
+				cull.sdfgi.world_probe_region = true;
+				cull.sdfgi.region_count = 1;
+				cull.sdfgi.region_aabb[0] = probe_region;
+				cull.sdfgi.region_cascade[0] = 0;
+				cull.sdfgi.cascade_light_index[0] = 0;
+				cull.sdfgi.cascade_light_count = 1;
+			}
 		}
 	}
 
@@ -3656,6 +3720,7 @@ void RendererSceneCull::_render_scene(const RendererSceneRender::CameraData *p_c
 			for (uint32_t i = 0; i < cull.sdfgi.region_count; i++) {
 				render_sdfgi_data[i].instances.merge_unordered(scene_cull_result.sdfgi_region_geometry_instances[i]);
 				render_sdfgi_data[i].region = i;
+				render_sdfgi_data[i].world_region_layers = scene_cull_result.world_region_layers;
 			}
 			//check if static lights were culled
 			bool static_lights_culled = false;
@@ -4484,6 +4549,8 @@ RendererSceneCull *RendererSceneCull::singleton = nullptr;
 
 void RendererSceneCull::set_scene_render(RendererSceneRender *p_scene_render) {
 	scene_render = p_scene_render;
+	directional_shadow_near_first = OS::get_singleton()->get_current_rendering_method() == "ange_unified" && bool(GLOBAL_GET("rendering/lights_and_shadows/directional_shadow/ange_unified_near_first"));
+	directional_shadow_sdsm = directional_shadow_near_first && bool(GLOBAL_GET("rendering/lights_and_shadows/directional_shadow/ange_unified_sdsm"));
 	geometry_instance_pair_mask = scene_render->geometry_instance_get_pair_mask();
 }
 

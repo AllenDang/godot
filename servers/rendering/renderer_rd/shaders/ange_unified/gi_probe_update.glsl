@@ -26,7 +26,7 @@ layout(set = 0, binding = 8, std140) uniform GiUpdateParams {
 	vec4 sun_dir_and_rsm_valid; // xyz = sun dir toward light, w = rsm_valid (1/0)
 	vec4 sun_color_and_hysteresis; // rgb = sun illuminance, w = temporal hysteresis
 	vec4 sky_top_and_prev_valid; // rgb = sky zenith irradiance, w = prev_screen_valid (1/0)
-	vec4 sky_ground_and_frame; // rgb = ground bounce base, w = frame_index
+	vec4 sky_ground; // rgb = ground bounce base
 	ivec4 slice_update_range; // x = z_slice_begin, y = z_slice_end, z = full_refresh, w = pad
 }
 params;
@@ -69,7 +69,7 @@ void main() {
 	float spacing = orig_step.w;
 	vec3 probe_pos = orig_step.xyz + (vec3(float(gid.x), float(gid.y), float(local_z)) + vec3(0.5)) * spacing;
 
-	float rot = gi_hash13(vec3(gid) + vec3(params.sky_ground_and_frame.w * 0.173));
+	float rot = gi_hash13(floor(probe_pos / spacing) + float(cascade));
 
 	float sky_visibility = 1.0;
 	vec3 accum_irradiance = vec3(0.0);
@@ -92,11 +92,11 @@ void main() {
 					vec3 caster_pos = caster_w.xyz / max(caster_w.w, 1e-6);
 					float height_above = caster_pos.y - probe_pos.y;
 					if (height_above > spacing * 0.45) {
-						occ_acc += clamp(1.0 - exp(-height_above * 0.18), 0.0, 0.85);
+						occ_acc += clamp(1.0 - exp(-height_above * 0.18), 0.0, 1.0);
 					}
 				}
 			}
-			sky_visibility = clamp(1.0 - occ_acc * 0.22, 0.22, 1.0);
+			sky_visibility = clamp(1.0 - occ_acc * 0.22, 0.04, 1.0);
 		}
 
 		// Sample 16 stratified RSM surfels around probe's projected neighborhood for rich diffuse color bleeding:
@@ -186,7 +186,7 @@ void main() {
 
 	// 3. Combine Sky Dome & Ground Hemisphere Irradiance gated by real-time Sky Visibility:
 	vec3 sky_irr = params.sky_top_and_prev_valid.rgb * sky_visibility;
-	vec3 gnd_irr = params.sky_ground_and_frame.rgb * mix(0.35, 1.0, sky_visibility);
+	vec3 gnd_irr = params.sky_ground.rgb * mix(0.35, 1.0, sky_visibility);
 	vec3 total_l0 = sky_irr * 0.62 + gnd_irr * 0.28 + accum_irradiance;
 	accum_dir += vec3(0.0, 1.0, 0.0) * (dot(sky_irr, vec3(0.2126, 0.7152, 0.0722)) * 0.65 + 0.04 * sky_visibility);
 

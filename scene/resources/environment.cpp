@@ -1654,6 +1654,9 @@ void Environment::_bind_methods() {
 }
 
 Environment::Environment() {
+	if (OS::get_singleton()->get_current_rendering_method() == "ange_unified") {
+		tonemap_white = MAX(1.0f, float(GLOBAL_GET("rendering/environment/defaults/ange_unified_tonemap_white")));
+	}
 	environment = RS::get_singleton()->environment_create();
 
 	set_camera_feed_id(bg_camera_feed_id);
