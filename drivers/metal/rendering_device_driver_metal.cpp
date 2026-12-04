@@ -2210,15 +2210,11 @@ std::shared_ptr<MDLibrary> RenderingDeviceDriverMetal::_get_or_create_remapped_f
 		return p_shader->frag;
 	}
 
-	size_t frag_pos = src.find("\nfragment ");
+	// SPIRV-Cross puts color outputs in a struct before main0 and framebuffer
+	// fetch inputs in its parameters. Stage attributes can precede "fragment".
+	size_t frag_pos = src.find(" main0(");
 	if (frag_pos == std::string::npos) {
-		if (src.rfind("fragment ", 0) == 0) {
-			frag_pos = 0;
-		} else {
-			frag_pos = src.size();
-		}
-	} else {
-		frag_pos += 1; // Point to 'f' in "fragment ".
+		frag_pos = src.size();
 	}
 
 	auto remap_section = [](const std::string &p_str, size_t p_begin, size_t p_end, const uint32_t *p_slots, uint32_t p_count) -> std::string {

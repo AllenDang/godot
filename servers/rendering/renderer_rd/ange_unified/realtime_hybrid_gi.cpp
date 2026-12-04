@@ -357,7 +357,8 @@ void RealtimeHybridGI::update_world_and_screen_probes(
 	}
 
 	const bool depth_valid = p_prev_frame_valid && p_prev_depth_tex.is_valid();
-	const bool prev_tex_ok = depth_valid && p_prev_color_tex.is_valid();
+	// Switching Flora resolve paths can replace scene color while the depth history is still valid.
+	const bool prev_tex_ok = depth_valid && rd->texture_is_valid(p_prev_color_tex);
 	const bool screen_trace = p_quality.screen_ao || p_quality.screen_bounce || p_quality.screen_bent_normal;
 	const bool radiance = p_quality.screen_bounce || p_world_reflections;
 	const bool ao_only = p_quality.screen_ao && !p_quality.screen_bounce && !p_quality.screen_bent_normal;
