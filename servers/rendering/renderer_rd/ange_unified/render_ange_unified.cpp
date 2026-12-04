@@ -307,7 +307,7 @@ RID RenderAngeUnified::RenderBufferDataAngeUnified::get_main_multipass_fb(bool p
 	return FramebufferCacheRD::get_singleton()->get_cache_multipass(textures, passes, render_buffers->get_view_count());
 }
 
-RID RenderAngeUnified::RenderBufferDataAngeUnified::get_single_forward_fb(bool p_use_raw_color) {
+RID RenderAngeUnified::RenderBufferDataAngeUnified::get_single_forward_fb(bool p_use_raw_color, bool p_resolve_depth) {
 	ERR_FAIL_NULL_V(render_buffers, RID());
 	ensure_allocated(render_buffers->get_base_data_format());
 
@@ -328,6 +328,10 @@ RID RenderAngeUnified::RenderBufferDataAngeUnified::get_single_forward_fb(bool p
 	pass.depth_attachment = 1;
 	if (use_msaa) {
 		pass.resolve_attachments.push_back(2);
+		if (p_resolve_depth) {
+			pass.depth_resolve_attachment = textures.size();
+			textures.push_back(render_buffers->get_depth_texture());
+		}
 	}
 	passes.push_back(pass);
 
@@ -1595,9 +1599,38 @@ void RenderAngeUnified::_render_scene(RenderDataRD *p_render_data, const Color &
 	const bool ce_has_post_transparent = _has_compositor_effect(RSE::COMPOSITOR_EFFECT_CALLBACK_TYPE_POST_TRANSPARENT, p_render_data);
 	const bool separate_transparents = !is_reflection_probe && (ce_has_pre_transparent || scene_state.used_screen_texture || scene_state.used_depth_texture);
 
+	const bool resolve_depth = use_msaa && !is_reflection_probe &&
+			(scene_state.used_depth_texture || _compositor_effects_has_flag(p_render_data, RSE::COMPOSITOR_EFFECT_FLAG_ACCESS_RESOLVED_DEPTH)) &&
+			RD::get_singleton()->has_feature(RD::SUPPORTS_FRAMEBUFFER_DEPTH_RESOLVE);
+	const bool use_flora_tile_vis = rb_data.is_valid() && !copy_canvas && RendererRD::FloraTileVis::is_supported(rb, is_reflection_probe, use_msaa);
+	const bool flora_desktop_compute = use_flora_tile_vis && rb->is_flora_desktop_tile_compute();
+	const bool flora_has_velocity = use_flora_tile_vis && motion_vectors_required && !has_override_velocity;
+	const bool use_raw_color = run_taau && !separate_transparents && !flora_desktop_compute;
+	bool velocity_cleared_by_flora_subpass = false;
+	const bool has_alpha = !render_list[RENDER_LIST_ALPHA].elements.is_empty();
+
+	auto draw_transparents = [&](RD::DrawListID p_list, RD::FramebufferFormatID p_format, uint32_t p_subpass) {
+		if (has_alpha) {
+			RID rp_set = _setup_render_pass_uniform_set(RENDER_LIST_ALPHA, p_render_data, is_multiview, radiance_texture, samplers, true);
+			RenderListParameters params(render_list[RENDER_LIST_ALPHA].elements.ptr(), render_list[RENDER_LIST_ALPHA].element_info.ptr(), render_list[RENDER_LIST_ALPHA].elements.size(), reverse_cull, PASS_MODE_COLOR_TRANSPARENT, rp_set, base_specialization, get_debug_draw_mode() == RSE::VIEWPORT_DEBUG_DRAW_WIREFRAME, Vector2(), p_render_data->scene_data->lod_distance_multiplier, p_render_data->scene_data->screen_mesh_lod_threshold, p_render_data->scene_data->view_count, 0, !is_reflection_probe);
+			params.allow_reflection_probes = quality.local_reflections && !is_reflection_probe;
+			params.framebuffer_format = p_format;
+			params.subpass = p_subpass;
+			_render_list(p_list, p_format, &params, 0, params.element_count);
+		}
+		if (use_flora_tile_vis) {
+			// Flora encodes transparent draws as -2 - subpass. A zero list lets the
+			// extension open a pass only if it actually has translucent clusters.
+			if (p_list == 0) {
+				p_format = RD::get_singleton()->framebuffer_get_format(rb_data->get_single_forward_fb(false));
+			}
+			rb->get_flora_subpass_resolve_callback().call(int64_t(p_list), int64_t(p_format), -2 - int64_t(p_subpass), p_render_data, false, flora_has_velocity);
+		}
+	};
+
 	if (is_reflection_probe || use_msaa) {
-		// Single-pass Forward fallback for ReflectionProbe cubemap faces or explicit MSAA viewports:
-		RID fb = is_reflection_probe ? reflection_fb : rb_data->get_single_forward_fb(false);
+		// Reflection captures and MSAA viewports use Forward shading.
+		RID fb = is_reflection_probe ? reflection_fb : rb_data->get_single_forward_fb(false, resolve_depth);
 		Vector<Color> clears;
 		if (!load_color) {
 			Color cc = clear_color * inverse_luminance_multiplier;
@@ -1632,22 +1665,12 @@ void RenderAngeUnified::_render_scene(RenderDataRD *p_render_data, const Color &
 		if (draw_sky || draw_sky_fog_only) {
 			sky.draw_sky(dl, rb, p_render_data->environment, fb, time, inverse_luminance_multiplier, sky_brightness_multiplier);
 		}
-		if (render_list[RENDER_LIST_ALPHA].elements.size() > 0) {
-			RID rp_set = _setup_render_pass_uniform_set(RENDER_LIST_ALPHA, p_render_data, is_multiview, radiance_texture, samplers, true);
-			RenderListParameters params(render_list[RENDER_LIST_ALPHA].elements.ptr(), render_list[RENDER_LIST_ALPHA].element_info.ptr(), render_list[RENDER_LIST_ALPHA].elements.size(), reverse_cull, PASS_MODE_COLOR_TRANSPARENT, rp_set, base_specialization, get_debug_draw_mode() == RSE::VIEWPORT_DEBUG_DRAW_WIREFRAME, Vector2(), p_render_data->scene_data->lod_distance_multiplier, p_render_data->scene_data->screen_mesh_lod_threshold, p_render_data->scene_data->view_count, 0, !is_reflection_probe);
-			params.allow_reflection_probes = quality.local_reflections && !is_reflection_probe;
-			params.framebuffer_format = fb_fmt;
-			params.subpass = 0;
-			_render_list(dl, fb_fmt, &params, 0, params.element_count);
+		if (!separate_transparents) {
+			draw_transparents(dl, fb_fmt, 0);
 		}
 		RD::get_singleton()->draw_list_end();
 	} else {
 		// Primary Unified On-Chip Multi-Subpass Pipeline (with native 5-subpass FloraTileVis fusion when active):
-		const bool use_flora_tile_vis = rb_data.is_valid() && !copy_canvas && RendererRD::FloraTileVis::is_supported(rb, is_reflection_probe, use_msaa);
-		const bool flora_desktop_compute = use_flora_tile_vis && rb->is_flora_desktop_tile_compute();
-		const bool flora_has_velocity = use_flora_tile_vis && motion_vectors_required && !has_override_velocity;
-		const bool use_raw_color = run_taau && !separate_transparents && !flora_desktop_compute;
-		bool velocity_cleared_by_flora_subpass = false;
 
 		RID main_fb = rb_data->get_main_multipass_fb(use_raw_color, use_flora_tile_vis, flora_desktop_compute, flora_has_velocity);
 		RD::FramebufferFormatID main_fb_fmt = RD::get_singleton()->framebuffer_get_format(main_fb);
@@ -1763,7 +1786,7 @@ void RenderAngeUnified::_render_scene(RenderDataRD *p_render_data, const Color &
 			rb->get_flora_subpass_resolve_callback().call(int64_t(0), int64_t(0), int64_t(-1), p_render_data, false, flora_has_velocity);
 			RD::get_singleton()->draw_command_end_label();
 
-			if (render_list[RENDER_LIST_CUSTOM_FORWARD].elements.size() > 0 || draw_sky || draw_sky_fog_only || (!separate_transparents && render_list[RENDER_LIST_ALPHA].elements.size() > 0)) {
+			if (render_list[RENDER_LIST_CUSTOM_FORWARD].elements.size() > 0 || draw_sky || draw_sky_fog_only || (!separate_transparents && has_alpha)) {
 				RID post_fb = rb_data->get_single_forward_fb(false);
 				RD::FramebufferFormatID post_fmt = RD::get_singleton()->framebuffer_get_format(post_fb);
 				RD::DrawListID pdl = RD::get_singleton()->draw_list_begin(post_fb, RD::DRAW_DEFAULT_ALL, Vector<Color>(), 1.0f, 0, p_render_data->render_region);
@@ -1777,14 +1800,12 @@ void RenderAngeUnified::_render_scene(RenderDataRD *p_render_data, const Color &
 				if (draw_sky || draw_sky_fog_only) {
 					sky.draw_sky(pdl, rb, p_render_data->environment, post_fb, time, inverse_luminance_multiplier, sky_brightness_multiplier);
 				}
-				if (!separate_transparents && render_list[RENDER_LIST_ALPHA].elements.size() > 0) {
-					RID rp_alpha_set = _setup_render_pass_uniform_set(RENDER_LIST_ALPHA, p_render_data, is_multiview, radiance_texture, samplers, true);
-					RenderListParameters params(render_list[RENDER_LIST_ALPHA].elements.ptr(), render_list[RENDER_LIST_ALPHA].element_info.ptr(), render_list[RENDER_LIST_ALPHA].elements.size(), reverse_cull, PASS_MODE_COLOR_TRANSPARENT, rp_alpha_set, base_specialization, get_debug_draw_mode() == RSE::VIEWPORT_DEBUG_DRAW_WIREFRAME, Vector2(), p_render_data->scene_data->lod_distance_multiplier, p_render_data->scene_data->screen_mesh_lod_threshold, p_render_data->scene_data->view_count, 0, true);
-					params.framebuffer_format = post_fmt;
-					params.subpass = 0;
-					_render_list(pdl, post_fmt, &params, 0, params.element_count);
+				if (!separate_transparents) {
+					draw_transparents(pdl, post_fmt, 0);
 				}
 				RD::get_singleton()->draw_list_end();
+			} else if (!separate_transparents) {
+				draw_transparents(0, 0, 0);
 			}
 		} else {
 			if (use_flora_tile_vis) {
@@ -1818,48 +1839,43 @@ void RenderAngeUnified::_render_scene(RenderDataRD *p_render_data, const Color &
 				sky.draw_sky(draw_list, rb, p_render_data->environment, main_fb, time, inverse_luminance_multiplier, sky_brightness_multiplier);
 			}
 
-			if (!separate_transparents && render_list[RENDER_LIST_ALPHA].elements.size() > 0) {
-				RID rp_alpha_set = _setup_render_pass_uniform_set(RENDER_LIST_ALPHA, p_render_data, is_multiview, radiance_texture, samplers, true);
-				RenderListParameters params(render_list[RENDER_LIST_ALPHA].elements.ptr(), render_list[RENDER_LIST_ALPHA].element_info.ptr(), render_list[RENDER_LIST_ALPHA].elements.size(), reverse_cull, PASS_MODE_COLOR_TRANSPARENT, rp_alpha_set, base_specialization, get_debug_draw_mode() == RSE::VIEWPORT_DEBUG_DRAW_WIREFRAME, Vector2(), p_render_data->scene_data->lod_distance_multiplier, p_render_data->scene_data->screen_mesh_lod_threshold, p_render_data->scene_data->view_count, 0, true);
-				params.framebuffer_format = main_fb_fmt;
-				params.subpass = forward_subpass;
-				_render_list(draw_list, main_fb_fmt, &params, 0, params.element_count);
+			if (!separate_transparents) {
+				draw_transparents(draw_list, main_fb_fmt, forward_subpass);
 			}
 
 			RD::get_singleton()->draw_list_end();
 		}
+	}
 
-		// Handle separate transparent pass when SCREEN_TEXTURE / DEPTH_TEXTURE refraction is used:
-		if (separate_transparents) {
-			if (ce_has_pre_transparent) {
-				_process_compositor_effects(RSE::COMPOSITOR_EFFECT_CALLBACK_TYPE_PRE_TRANSPARENT, p_render_data);
-			}
-			if (scene_state.used_screen_texture || global_surface_data.screen_texture_used) {
-				_render_buffers_ensure_screen_texture(p_render_data);
-				if (scene_state.used_screen_texture) {
-					_render_buffers_copy_screen_texture(p_render_data);
-				}
-			}
-			if (scene_state.used_depth_texture || global_surface_data.depth_texture_used) {
-				_render_buffers_ensure_depth_texture(p_render_data);
-				if (scene_state.used_depth_texture) {
-					aerial_perspective.record_scene_depth_copy(false);
-					_render_buffers_copy_depth_texture(p_render_data, false);
-				}
-			}
-			if (render_list[RENDER_LIST_ALPHA].elements.size() > 0) {
-				RID single_fb = rb_data->get_single_forward_fb(false);
-				RD::FramebufferFormatID single_fmt = RD::get_singleton()->framebuffer_get_format(single_fb);
-				RID rp_alpha_set = _setup_render_pass_uniform_set(RENDER_LIST_ALPHA, p_render_data, is_multiview, radiance_texture, samplers, true);
-				RenderListParameters params(render_list[RENDER_LIST_ALPHA].elements.ptr(), render_list[RENDER_LIST_ALPHA].element_info.ptr(), render_list[RENDER_LIST_ALPHA].elements.size(), reverse_cull, PASS_MODE_COLOR_TRANSPARENT, rp_alpha_set, base_specialization, get_debug_draw_mode() == RSE::VIEWPORT_DEBUG_DRAW_WIREFRAME, Vector2(), p_render_data->scene_data->lod_distance_multiplier, p_render_data->scene_data->screen_mesh_lod_threshold, p_render_data->scene_data->view_count, 0, true);
-				params.framebuffer_format = single_fmt;
-				params.subpass = 0;
-				RD::DrawListID adl = RD::get_singleton()->draw_list_begin(single_fb, RD::DRAW_DEFAULT_ALL, Vector<Color>(), 1.0f, 0, p_render_data->render_region);
-				_render_list(adl, single_fmt, &params, 0, params.element_count);
-				RD::get_singleton()->draw_list_end();
+	// At this point opaque color (including its MSAA resolve) is available to effects and refractive materials.
+	if (separate_transparents) {
+		if (ce_has_pre_transparent) {
+			_process_compositor_effects(RSE::COMPOSITOR_EFFECT_CALLBACK_TYPE_PRE_TRANSPARENT, p_render_data);
+		}
+		if (scene_state.used_screen_texture || global_surface_data.screen_texture_used) {
+			_render_buffers_ensure_screen_texture(p_render_data);
+			if (scene_state.used_screen_texture) {
+				_render_buffers_copy_screen_texture(p_render_data);
 			}
 		}
+		if (scene_state.used_depth_texture || global_surface_data.depth_texture_used) {
+			_render_buffers_ensure_depth_texture(p_render_data);
+			if (scene_state.used_depth_texture) {
+				aerial_perspective.record_scene_depth_copy(use_msaa && !resolve_depth);
+				_render_buffers_copy_depth_texture(p_render_data, use_msaa && !resolve_depth);
+			}
+		}
+		if (has_alpha) {
+			RID fb = rb_data->get_single_forward_fb(false, resolve_depth);
+			RD::DrawListID dl = RD::get_singleton()->draw_list_begin(fb, RD::DRAW_DEFAULT_ALL, Vector<Color>(), 1.0f, 0, p_render_data->render_region);
+			draw_transparents(dl, RD::get_singleton()->framebuffer_get_format(fb), 0);
+			RD::get_singleton()->draw_list_end();
+		} else if (use_flora_tile_vis) {
+			draw_transparents(0, 0, 0);
+		}
+	}
 
+	if (!is_reflection_probe && !use_msaa) {
 		if (run_taau && !use_raw_color) {
 			copy_effects->copy_to_fb_rect(rb->get_internal_texture(), FramebufferCacheRD::get_singleton()->get_cache(rb_data->raw_scene_color), Rect2i(Point2i(), screen_size));
 		}

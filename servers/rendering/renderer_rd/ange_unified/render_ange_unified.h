@@ -169,7 +169,7 @@ private:
 
 		void ensure_allocated(RD::DataFormat p_color_format);
 		RID get_main_multipass_fb(bool p_use_raw_color, bool p_use_flora = false, bool p_flora_desktop_compute = false, bool p_flora_has_velocity = false);
-		RID get_single_forward_fb(bool p_use_raw_color);
+		RID get_single_forward_fb(bool p_use_raw_color, bool p_resolve_depth = false);
 		RID get_gbuffer_input_uniform_set(RID p_tile_shader_rd);
 		RID get_motion_vectors_fb();
 
