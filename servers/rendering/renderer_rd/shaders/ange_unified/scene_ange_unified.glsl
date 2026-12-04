@@ -581,7 +581,7 @@ void vertex_shader(in vec3 vertex,
 		} else {
 			uv_dest_attrib = uv2_attrib.xy;
 		}
-		vec2 uv_offset = unpackHalf2x16(draw_call.uv_offset);
+		vec2 uv_offset = unpackHalf2x16(draw_call.uv_offset_or_receiver_slot);
 		gl_Position.xy = (uv_dest_attrib + uv_offset) * 2.0 - 1.0;
 		gl_Position.z = 0.00001;
 		gl_Position.w = 1.0;
@@ -1420,10 +1420,8 @@ void main() {
 	}
 #endif
 
-	uint gbuf_flags = ANGE_GBUF_FLAG_VALID;
-#ifdef MODE_UNSHADED
-	gbuf_flags |= ANGE_GBUF_FLAG_UNSHADED;
-#endif
+	// The upper three bits select a full receiver layer mask for tile lighting.
+	uint gbuf_flags = ANGE_GBUF_FLAG_VALID | (draw_call.uv_offset_or_receiver_slot << 5u);
 #ifdef SHADOWS_DISABLED
 	gbuf_flags |= ANGE_GBUF_FLAG_SHADOWS_DISABLED;
 #endif
@@ -1436,9 +1434,6 @@ void main() {
 #ifdef SPECULAR_OCCLUSION_DISABLED
 	gbuf_flags |= ANGE_GBUF_FLAG_SPECULAR_OCCLUSION_DISABLED;
 #endif
-	if (bool(instances.data[draw_call.instance_index].flags & INSTANCE_FLAGS_DYNAMIC)) {
-		gbuf_flags |= ANGE_GBUF_FLAG_DYNAMIC_OBJECT;
-	}
 
 #ifdef MODE_UNSHADED
 	vec3 unshaded_rgb = vec3(albedo);
@@ -1469,7 +1464,7 @@ void main() {
 	frag_color = vec4(unshaded_rgb / float(sc_luminance_multiplier()), float(alpha));
 	gbuf0_out = vec4(0.0);
 	gbuf1_out = vec4(0.5, 0.5, 0.0, 0.0);
-	gbuf2_out = vec4(1.0, 0.0, 0.0, float(gbuf_flags) / 255.0);
+	gbuf2_out = vec4(0.0); // Unshaded color is already complete.
 	gbuf_depth_out = gl_FragCoord.z;
 	return;
 #else
@@ -1514,9 +1509,16 @@ void main() {
 	g2_b = clamp(float(specular), 0.0, 1.0);
 #elif defined(LIGHT_CLEARCOAT_USED)
 	shading_model = ANGE_SHADING_CLEARCOAT;
-	g1_b = clamp(float(clearcoat), 0.0, 1.0);
-	g2_g = clamp(float(clearcoat_roughness), 0.0, 1.0);
-	g2_b = clamp(float(ao_light_affect), 0.0, 1.0);
+	// The 10-bit lane carries the two coat parameters. Preserve 8-bit base metallic.
+	uint coat = uint(round(clamp(float(clearcoat), 0.0, 1.0) * 31.0));
+	uint coat_roughness = uint(round(clamp(float(clearcoat_roughness), 0.0, 1.0) * 31.0));
+	g1_b = float(coat | (coat_roughness << 5u)) / 1023.0;
+	g2_g = clamp(float(metallic), 0.0, 1.0);
+	// Keep the dielectric default (0.5) exactly representable.
+	float s = clamp(float(specular), 0.0, 1.0);
+	uint spec = uint(round(s <= 0.5 ? s * 16.0 : 8.0 + (s - 0.5) * 14.0));
+	uint ao_affect = uint(round(clamp(float(ao_light_affect), 0.0, 1.0) * 15.0));
+	g2_b = float(spec | (ao_affect << 4u)) / 255.0;
 #elif defined(LIGHT_RIM_USED) || defined(ENABLE_SSS) || defined(SSS_MODE_SKIN)
 	shading_model = ANGE_SHADING_CHARACTER;
 	g1_b = clamp(float(metallic), 0.0, 1.0);

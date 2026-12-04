@@ -34,12 +34,10 @@ enum AngeShadingModel : uint32_t {
 // Per-pixel bitflags stored in GBuf2.a (8 bits).
 enum AngeGBufferFlags : uint32_t {
 	ANGE_GBUF_FLAG_VALID = (1u << 0),
-	ANGE_GBUF_FLAG_UNSHADED = (1u << 1),
-	ANGE_GBUF_FLAG_SHADOWS_DISABLED = (1u << 2),
-	ANGE_GBUF_FLAG_AMBIENT_DISABLED = (1u << 3),
-	ANGE_GBUF_FLAG_FOG_DISABLED = (1u << 4),
-	ANGE_GBUF_FLAG_DYNAMIC_OBJECT = (1u << 5),
-	ANGE_GBUF_FLAG_SPECULAR_OCCLUSION_DISABLED = (1u << 6),
+	ANGE_GBUF_FLAG_SHADOWS_DISABLED = (1u << 1),
+	ANGE_GBUF_FLAG_AMBIENT_DISABLED = (1u << 2),
+	ANGE_GBUF_FLAG_FOG_DISABLED = (1u << 3),
+	ANGE_GBUF_FLAG_SPECULAR_OCCLUSION_DISABLED = (1u << 4),
 };
 
 // Exact std140 UBO shared by Subpass 0/1/2 and GI shaders (50 std140 vec4 slots).

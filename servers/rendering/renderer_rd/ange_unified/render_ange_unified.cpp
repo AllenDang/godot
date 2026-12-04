@@ -164,6 +164,8 @@ void RenderAngeUnified::RenderBufferDataAngeUnified::ensure_allocated(RD::DataFo
 		tf.height = MAX(1, sz.y);
 		tf.mipmaps = 1;
 		tf.usage_bits = p_usage;
+		// The G-buffer inputs expire with this render pass. Depth history and scene color survive it.
+		tf.is_discardable = (p_usage & RD::TEXTURE_USAGE_TRANSIENT_BIT) != 0;
 		if (views > 1) {
 			tf.texture_type = RD::TEXTURE_TYPE_2D_ARRAY;
 			tf.array_layers = views;
@@ -397,8 +399,7 @@ RID RenderAngeUnified::_render_buffers_get_velocity_texture(Ref<RenderSceneBuffe
 /* Uniform Sets & Tile Lighting Pipeline */
 
 RID RenderAngeUnified::_get_tile_lighting_pipeline(const TilePipelineKey &p_key) {
-	uint32_t h = p_key.hash();
-	if (RID *existing = tile_lighting_pipelines.getptr(h)) {
+	if (RID *existing = tile_lighting_pipelines.getptr(p_key)) {
 		return *existing;
 	}
 
@@ -440,6 +441,11 @@ RID RenderAngeUnified::_get_tile_lighting_pipeline(const TilePipelineKey &p_key)
 	sc.type = RD::PIPELINE_SPECIALIZATION_CONSTANT_TYPE_BOOL;
 	specs.push_back(sc);
 
+	sc.constant_id = 4;
+	sc.type = RD::PIPELINE_SPECIALIZATION_CONSTANT_TYPE_INT;
+	sc.int_value = p_key.view_features;
+	specs.push_back(sc);
+
 	RID pipe = RD::get_singleton()->render_pipeline_create(
 			shader_rid,
 			p_key.fb_format,
@@ -453,7 +459,7 @@ RID RenderAngeUnified::_get_tile_lighting_pipeline(const TilePipelineKey &p_key)
 			p_key.subpass,
 			specs);
 	ERR_FAIL_COND_V(pipe.is_null(), RID());
-	tile_lighting_pipelines.insert(h, pipe);
+	tile_lighting_pipelines.insert(p_key, pipe);
 	return pipe;
 }
 
@@ -1029,7 +1035,7 @@ void RenderAngeUnified::_render_scene_shadows(RenderDataRD *p_render_data, RID p
 	}
 }
 
-uint32_t RenderAngeUnified::_build_unified_lighting_and_shadows(RenderDataRD *p_render_data, Ref<RenderBufferDataAngeUnified> p_rb_data, bool p_is_reflection_probe, const Color &p_default_bg_color, const Color &p_flat_reflection) {
+RenderAngeUnified::TileLightFeatures RenderAngeUnified::_build_unified_lighting_and_shadows(RenderDataRD *p_render_data, Ref<RenderBufferDataAngeUnified> p_rb_data, bool p_is_reflection_probe, const Color &p_default_bg_color, const Color &p_flat_reflection) {
 	RendererRD::LightStorage *light_storage = RendererRD::LightStorage::get_singleton();
 	RD *rd = RD::get_singleton();
 	const uint64_t frame = RSG::rasterizer->get_frame_number();
@@ -1063,7 +1069,7 @@ uint32_t RenderAngeUnified::_build_unified_lighting_and_shadows(RenderDataRD *p_
 			}
 		}
 		rd->buffer_update(unified_params_ubo, 0, sizeof(AngeUnifiedParamsUBO), &active_ubo_cpu);
-		return 0;
+		return {};
 	}
 
 	Ref<RenderSceneBuffersRD> rb = p_render_data->render_buffers;
@@ -1080,7 +1086,7 @@ uint32_t RenderAngeUnified::_build_unified_lighting_and_shadows(RenderDataRD *p_
 	sun_dir_to_light.normalize();
 	Color sun_illuminance(0, 0, 0, 1);
 
-	uint32_t local_light_types = 0;
+	TileLightFeatures lights;
 	scratch_zbin_entries.clear();
 	for (uint32_t i = 0; i < p_render_data->lights->size(); i++) {
 		RID li = (*p_render_data->lights)[i];
@@ -1145,7 +1151,15 @@ uint32_t RenderAngeUnified::_build_unified_lighting_and_shadows(RenderDataRD *p_
 		entry.min_view_z = MAX(0.01f, vz - rad);
 		entry.max_view_z = vz + rad;
 		scratch_zbin_entries.push_back(entry);
-		local_light_types |= 1u << type_code;
+		lights.types |= 1u << type_code;
+		if (ltype == RSE::LIGHT_AREA && light_storage->light_area_get_texture(base).is_valid()) {
+			lights.area_texture = true;
+		}
+		if (ltype != RSE::LIGHT_AREA && light_storage->light_get_projector(base).is_valid()) {
+			lights.projector = true;
+		} else if (ltype == RSE::LIGHT_AREA && light_storage->light_has_shadow(base)) {
+			lights.area_shadows = true;
+		}
 	}
 
 	zbin_light_grid.build(
@@ -1265,7 +1279,7 @@ uint32_t RenderAngeUnified::_build_unified_lighting_and_shadows(RenderDataRD *p_
 	world_probe_gain = enable_gi ? active_ubo_cpu.gi_params0[0] : 0.0f;
 
 	rd->buffer_update(unified_params_ubo, 0, sizeof(AngeUnifiedParamsUBO), &active_ubo_cpu);
-	return local_light_types;
+	return lights;
 }
 
 /* Main Scene Render */
@@ -1523,7 +1537,7 @@ void RenderAngeUnified::_render_scene(RenderDataRD *p_render_data, const Color &
 		}
 		world_voxels.update_boundary(scene_state.uniform_buffers._get(0u), ambient_map, next_map.is_valid() ? next_map : ambient_map);
 	}
-	const uint32_t local_light_types = _build_unified_lighting_and_shadows(p_render_data, rb_data, is_reflection_probe, p_default_bg_color, flat_reflection);
+	const TileLightFeatures tile_lights = _build_unified_lighting_and_shadows(p_render_data, rb_data, is_reflection_probe, p_default_bg_color, flat_reflection);
 
 	SceneShaderAngeUnified::ShaderSpecialization base_specialization = scene_shader.default_specialization;
 	{
@@ -1662,15 +1676,34 @@ void RenderAngeUnified::_render_scene(RenderDataRD *p_render_data, const Color &
 			const uint32_t probe_count = light_storage->get_reflection_probe_count();
 			tile_spec.reflection_probes = SceneShaderAngeUnified::shader_count_for(probe_count);
 			tile_spec.use_light_soft_shadows = true;
+			tile_spec.use_light_projector = tile_lights.projector;
+			tile_spec.tile_area_shadows = tile_lights.area_shadows;
 			// One tile shader covers every light in the grid. Only the presence of each type matters.
-			tile_spec.omni_lights = SceneShaderAngeUnified::shader_count_for(local_light_types & 1u);
-			tile_spec.spot_lights = SceneShaderAngeUnified::shader_count_for((local_light_types >> 1) & 1u);
-			tile_spec.area_lights = SceneShaderAngeUnified::shader_count_for((local_light_types >> 2) & 1u);
+			tile_spec.omni_lights = SceneShaderAngeUnified::shader_count_for(tile_lights.types & 1u);
+			tile_spec.spot_lights = SceneShaderAngeUnified::shader_count_for((tile_lights.types >> 1) & 1u);
+			tile_spec.area_lights = SceneShaderAngeUnified::shader_count_for((tile_lights.types >> 2) & 1u);
 
 			TilePipelineKey tkey;
 			tkey.fb_format = main_fb_fmt;
 			tkey.subpass = 1;
 			tkey.multiview = is_multiview ? 1u : 0u;
+			// These predicates are uniform across the view. Specializing them keeps unused
+			// shadow, atlas and ray-tracing code out of the mobile fragment register allocation.
+			if (light_storage->has_directional_shadows(p_render_data->directional_light_count)) {
+				tkey.view_features |= TILE_DIRECTIONAL_SHADOWS;
+			}
+			if (tile_lights.area_texture) {
+				tkey.view_features |= TILE_AREA_TEXTURE;
+			}
+			if (active_ubo_cpu.gi_cascade_scroll_offset[0][1] >= 0.5f) {
+				tkey.view_features |= TILE_WORLD_REFLECTIONS;
+			}
+			const bool native_height_fog = is_environment(p_render_data->environment) &&
+					RendererEnvironmentStorage::get_singleton()->environment_get_height_fog_data(p_render_data->environment).options[2] > 0.0f;
+			const Vector4 &ap = p_render_data->scene_data->aerial_perspective_parameters;
+			if (native_height_fog || ap.x > 0.0f || ap.y > 0.0f) {
+				tkey.view_features |= TILE_NATIVE_FOG;
+			}
 			tkey.spec_packed_0 = tile_spec.packed_0;
 			tkey.spec_packed_1 = tile_spec.packed_1;
 			tkey.spec_packed_2 = tile_spec.packed_2;
@@ -1684,7 +1717,8 @@ void RenderAngeUnified::_render_scene(RenderDataRD *p_render_data, const Color &
 			RD::get_singleton()->draw_list_bind_uniform_set(draw_list, tile_base_uniform_set, 0);
 			RD::get_singleton()->draw_list_bind_uniform_set(draw_list, tile_rp_set, 1);
 			RD::get_singleton()->draw_list_bind_uniform_set(draw_list, tile_gbuf_set, 2);
-			RD::get_singleton()->draw_list_set_push_constant(draw_list, &probe_count, sizeof(probe_count));
+			tile_lighting_constants.probe_count = probe_count;
+			RD::get_singleton()->draw_list_set_push_constant(draw_list, &tile_lighting_constants, sizeof(tile_lighting_constants));
 			RD::get_singleton()->draw_list_draw(draw_list, false, 1u, 3u);
 		}
 
@@ -2362,6 +2396,7 @@ void RenderAngeUnified::_fill_render_list(RenderListType p_render_list, const Re
 	RendererRD::MeshStorage *mesh_storage = RendererRD::MeshStorage::get_singleton();
 
 	if (p_render_list == RENDER_LIST_OPAQUE) {
+		receiver_mask_count = 0;
 		scene_state.used_screen_texture = false;
 		scene_state.used_depth_texture = false;
 		scene_state.used_lightmap = false;
@@ -2462,6 +2497,7 @@ void RenderAngeUnified::_fill_render_list(RenderListType p_render_list, const Re
 			lod_distance = Vector3(0, 0, 0).max(aabb_min - cam_pos).max(cam_pos - aabb_max).length();
 		}
 
+		bool receiver_slot_assigned = false;
 		GeometryInstanceSurfaceDataCache *surf = inst->surface_caches;
 		while (surf) {
 			surf->sort.uses_lightmap = 0;
@@ -2496,7 +2532,23 @@ void RenderAngeUnified::_fill_render_list(RenderListType p_render_list, const Re
 				bool force_alpha = false;
 #endif
 				if (!force_alpha && (surf->flags & GeometryInstanceSurfaceDataCache::FLAG_PASS_OPAQUE)) {
-					if (p_pass_mode == PASS_MODE_GBUFFER && ((surf->flags & GeometryInstanceSurfaceDataCache::FLAG_PASS_CUSTOM_FORWARD) || uses_lightmap)) {
+					bool use_forward = (surf->flags & GeometryInstanceSurfaceDataCache::FLAG_PASS_CUSTOM_FORWARD) || uses_lightmap;
+					if (p_pass_mode == PASS_MODE_GBUFFER && !use_forward) {
+						if (!receiver_slot_assigned) {
+							// Three flag bits select the complete mask. Forward-only surfaces need no slot.
+							uint32_t slot = 0;
+							while (slot < receiver_mask_count && tile_lighting_constants.receiver_masks[slot] != inst->layer_mask) {
+								++slot;
+							}
+							if (slot == receiver_mask_count && slot < MAX_TILE_RECEIVER_MASKS) {
+								tile_lighting_constants.receiver_masks[receiver_mask_count++] = inst->layer_mask;
+							}
+							inst->receiver_mask_slot = slot;
+							receiver_slot_assigned = true;
+						}
+						use_forward = inst->receiver_mask_slot >= MAX_TILE_RECEIVER_MASKS;
+					}
+					if (p_pass_mode == PASS_MODE_GBUFFER && use_forward) {
 						render_list[RENDER_LIST_CUSTOM_FORWARD].add_element(surf);
 					} else {
 						rl->add_element(surf);
@@ -2638,10 +2690,12 @@ void RenderAngeUnified::_render_list_template(RenderingDevice::DrawListID p_draw
 
 		SceneState::PushConstant push_constant;
 		push_constant.base_index = i + p_params->element_offset;
-		if constexpr (p_pass_mode == PASS_MODE_DEPTH_MATERIAL) {
-			push_constant.uv_offset = (Math::make_half_float(p_params->uv_offset.y) << 16) | Math::make_half_float(p_params->uv_offset.x);
+		if constexpr (p_pass_mode == PASS_MODE_GBUFFER) {
+			push_constant.uv_offset_or_receiver_slot = surf->owner->receiver_mask_slot;
+		} else if constexpr (p_pass_mode == PASS_MODE_DEPTH_MATERIAL) {
+			push_constant.uv_offset_or_receiver_slot = (Math::make_half_float(p_params->uv_offset.y) << 16) | Math::make_half_float(p_params->uv_offset.x);
 		} else {
-			push_constant.uv_offset = 0;
+			push_constant.uv_offset_or_receiver_slot = 0;
 		}
 
 		RID material_uniform_set;
@@ -3659,7 +3713,7 @@ void RenderAngeUnified::_update_shader_quality_settings() {
 	specialization.luminance_multiplier = 1.0f;
 	scene_shader.set_default_specialization(specialization);
 
-	for (KeyValue<uint32_t, RID> &E : tile_lighting_pipelines) {
+	for (KeyValue<TilePipelineKey, RID> &E : tile_lighting_pipelines) {
 		if (E.value.is_valid()) {
 			RD::get_singleton()->free_rid(E.value);
 		}
@@ -3761,7 +3815,7 @@ RenderAngeUnified::~RenderAngeUnified() {
 	}
 	RD *rd = RD::get_singleton();
 
-	for (KeyValue<uint32_t, RID> &E : tile_lighting_pipelines) {
+	for (KeyValue<TilePipelineKey, RID> &E : tile_lighting_pipelines) {
 		if (E.value.is_valid()) {
 			rd->free_rid(E.value);
 		}

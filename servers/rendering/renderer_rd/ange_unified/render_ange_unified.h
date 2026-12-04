@@ -57,25 +57,48 @@ private:
 	TileLightingPassShaderRD tile_lighting_shader;
 	RID tile_lighting_version;
 
+	// Matches the tile lighting shader's view feature specialization.
+	enum TileViewFeature : uint32_t {
+		TILE_DIRECTIONAL_SHADOWS = 1u << 0,
+		TILE_AREA_TEXTURE = 1u << 1,
+		TILE_WORLD_REFLECTIONS = 1u << 2,
+		TILE_NATIVE_FOG = 1u << 3,
+	};
+
+	struct TileLightFeatures {
+		uint32_t types = 0;
+		bool projector = false;
+		bool area_shadows = false;
+		bool area_texture = false;
+	};
+
 	struct TilePipelineKey {
 		RD::FramebufferFormatID fb_format = 0;
 		uint32_t subpass = 1;
 		uint32_t multiview = 0;
+		uint32_t view_features = 0;
 		uint32_t spec_packed_0 = 0;
 		uint32_t spec_packed_1 = 0;
 		float spec_packed_2 = 1.0f;
 
-		uint32_t hash() const {
-			uint32_t h = hash_murmur3_one_32(uint32_t(fb_format));
-			h = hash_murmur3_one_32(subpass, h);
-			h = hash_murmur3_one_32(multiview, h);
-			h = hash_murmur3_one_32(spec_packed_0, h);
-			h = hash_murmur3_one_32(spec_packed_1, h);
-			h = hash_murmur3_one_float(spec_packed_2, h);
+		bool operator==(const TilePipelineKey &p_other) const {
+			return fb_format == p_other.fb_format && subpass == p_other.subpass && multiview == p_other.multiview &&
+					view_features == p_other.view_features && spec_packed_0 == p_other.spec_packed_0 &&
+					spec_packed_1 == p_other.spec_packed_1 && spec_packed_2 == p_other.spec_packed_2;
+		}
+
+		static uint32_t hash(const TilePipelineKey &p_key) {
+			uint32_t h = hash_murmur3_one_64(p_key.fb_format);
+			h = hash_murmur3_one_32(p_key.subpass, h);
+			h = hash_murmur3_one_32(p_key.multiview, h);
+			h = hash_murmur3_one_32(p_key.view_features, h);
+			h = hash_murmur3_one_32(p_key.spec_packed_0, h);
+			h = hash_murmur3_one_32(p_key.spec_packed_1, h);
+			h = hash_murmur3_one_float(p_key.spec_packed_2, h);
 			return hash_fmix32(h);
 		}
 	};
-	HashMap<uint32_t, RID> tile_lighting_pipelines;
+	HashMap<TilePipelineKey, RID, TilePipelineKey> tile_lighting_pipelines;
 
 	KullaContyLut kulla_conty_lut;
 	ZBinLightGrid zbin_light_grid;
@@ -95,6 +118,13 @@ private:
 	ScreenGITextures current_screen_gi;
 	RID current_prev_depth_tex;
 	AngeUnifiedParamsUBO active_ubo_cpu = {};
+
+	static constexpr uint32_t MAX_TILE_RECEIVER_MASKS = 8;
+	struct TileLightingPushConstant {
+		uint32_t probe_count = 0;
+		uint32_t receiver_masks[MAX_TILE_RECEIVER_MASKS] = {};
+	} tile_lighting_constants;
+	uint32_t receiver_mask_count = 0;
 
 	bool disable_ubershaders = false;
 	bool enable_taau = false;
@@ -217,7 +247,7 @@ private:
 	void _render_shadow_end(Ref<RenderSceneBuffersRD> p_rb = Ref<RenderSceneBuffersRD>());
 
 	void _render_scene_shadows(RenderDataRD *p_render_data, RID p_primary_sun, const Vector3 &p_sun_direction);
-	uint32_t _build_unified_lighting_and_shadows(RenderDataRD *p_render_data, Ref<RenderBufferDataAngeUnified> p_rb_data, bool p_is_reflection_probe, const Color &p_default_bg_color, const Color &p_flat_reflection);
+	TileLightFeatures _build_unified_lighting_and_shadows(RenderDataRD *p_render_data, Ref<RenderBufferDataAngeUnified> p_rb_data, bool p_is_reflection_probe, const Color &p_default_bg_color, const Color &p_flat_reflection);
 	RID _get_tile_lighting_pipeline(const TilePipelineKey &p_key);
 
 	void _populate_base_uniforms(LocalVector<RD::Uniform> &r_uniforms);
@@ -258,7 +288,7 @@ private:
 		};
 
 		struct PushConstant {
-			uint32_t uv_offset;
+			uint32_t uv_offset_or_receiver_slot;
 			uint32_t base_index;
 			uint32_t multimesh_motion_vectors_current_offset;
 			uint32_t multimesh_motion_vectors_previous_offset;
@@ -551,6 +581,7 @@ protected:
 	class GeometryInstanceAngeUnified : public RenderGeometryInstanceBase {
 	public:
 		RID transforms_uniform_set;
+		uint32_t receiver_mask_slot = 0;
 		bool use_projector = false;
 		bool use_soft_shadow = false;
 		bool store_transform_cache = true;

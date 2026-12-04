@@ -15,7 +15,7 @@
 
 #ifndef ANGE_TILE_LIGHTING_PASS
 layout(push_constant, std430) uniform DrawCall {
-	uint uv_offset;
+	uint uv_offset_or_receiver_slot;
 	uint instance_index;
 	uint multimesh_motion_vectors_current_offset;
 	uint multimesh_motion_vectors_previous_offset;
@@ -72,6 +72,10 @@ float sc_packed_2() {
 }
 
 #endif
+
+bool sc_tile_area_shadows() {
+	return ((sc_packed_0() >> 19) & 1U) != 0;
+}
 
 bool sc_use_light_projector() {
 	return ((sc_packed_0() >> 0) & 1U) != 0;
@@ -250,12 +254,10 @@ layout(constant_id = 3) const bool sc_emulate_point_size = false;
 #define ANGE_SHADING_CHARACTER 3u
 
 #define ANGE_GBUF_FLAG_VALID (1u << 0)
-#define ANGE_GBUF_FLAG_UNSHADED (1u << 1)
-#define ANGE_GBUF_FLAG_SHADOWS_DISABLED (1u << 2)
-#define ANGE_GBUF_FLAG_AMBIENT_DISABLED (1u << 3)
-#define ANGE_GBUF_FLAG_FOG_DISABLED (1u << 4)
-#define ANGE_GBUF_FLAG_DYNAMIC_OBJECT (1u << 5)
-#define ANGE_GBUF_FLAG_SPECULAR_OCCLUSION_DISABLED (1u << 6)
+#define ANGE_GBUF_FLAG_SHADOWS_DISABLED (1u << 1)
+#define ANGE_GBUF_FLAG_AMBIENT_DISABLED (1u << 2)
+#define ANGE_GBUF_FLAG_FOG_DISABLED (1u << 3)
+#define ANGE_GBUF_FLAG_SPECULAR_OCCLUSION_DISABLED (1u << 4)
 
 // Exact std140 UBO matching AngeUnifiedParamsUBO (800 bytes):
 struct AngeUnifiedParams {
