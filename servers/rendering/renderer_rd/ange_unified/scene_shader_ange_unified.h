@@ -33,6 +33,12 @@ public:
 		SHADER_VERSION_LIGHTMAP_COLOR_PASS_MULTIVIEW,
 		SHADER_VERSION_SHADOW_PASS_MULTIVIEW,
 		SHADER_VERSION_MOTION_VECTORS_MULTIVIEW,
+		SHADER_VERSION_GBUFFER_DEFER_FOG,
+		SHADER_VERSION_COLOR_FOG_MASK,
+		SHADER_VERSION_LIGHTMAP_FOG_MASK,
+		SHADER_VERSION_GBUFFER_DEFER_FOG_MULTIVIEW,
+		SHADER_VERSION_COLOR_FOG_MASK_MULTIVIEW,
+		SHADER_VERSION_LIGHTMAP_FOG_MASK_MULTIVIEW,
 		SHADER_VERSION_MAX
 	};
 
@@ -57,6 +63,10 @@ public:
 		SHADER_GROUP_FP32_MULTIVIEW,
 		SHADER_GROUP_FP16,
 		SHADER_GROUP_FP16_MULTIVIEW,
+		SHADER_GROUP_FOG_FP32,
+		SHADER_GROUP_FOG_FP32_MULTIVIEW,
+		SHADER_GROUP_FOG_FP16,
+		SHADER_GROUP_FOG_FP16_MULTIVIEW,
 	};
 
 	struct ShaderSpecialization {
@@ -254,6 +264,7 @@ public:
 		// Subpass 2 Forward Escape-Hatch detectors:
 		bool uses_custom_light = false;
 		bool uses_custom_fog = false;
+		bool uses_inline_fog = false;
 		bool uses_custom_ibl = false;
 		bool uses_anisotropy = false;
 		bool uses_toon_or_vertex_shading = false;
@@ -376,6 +387,7 @@ public:
 	void init(const String p_defines);
 	void set_default_specialization(const ShaderSpecialization &p_specialization);
 	uint32_t get_pipeline_compilations(RSE::PipelineSource p_source);
+	void enable_deferred_fog_shader_group(bool p_multiview);
 	void enable_fp32_shader_group();
 	void enable_fp16_shader_group();
 	void enable_multiview_shader_group();

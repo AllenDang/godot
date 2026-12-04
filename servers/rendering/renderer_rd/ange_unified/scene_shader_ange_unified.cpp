@@ -56,6 +56,7 @@ void SceneShaderAngeUnified::ShaderData::set_code(const String &p_code) {
 
 	uses_custom_light = false;
 	uses_custom_fog = false;
+	uses_inline_fog = false;
 	uses_custom_ibl = false;
 	uses_anisotropy = false;
 	uses_toon_or_vertex_shading = GLOBAL_GET("rendering/shading/overrides/force_vertex_shading");
@@ -94,6 +95,9 @@ void SceneShaderAngeUnified::ShaderData::set_code(const String &p_code) {
 	actions.render_mode_values["cull_front"] = Pair<int *, int>(&cull_mode, RSE::CULL_MODE_FRONT);
 	actions.render_mode_values["cull_back"] = Pair<int *, int>(&cull_mode, RSE::CULL_MODE_BACK);
 
+	actions.render_mode_flags["fog_disabled"] = &uses_inline_fog;
+	actions.write_flag_pointers["DEPTH"] = &uses_inline_fog;
+	actions.write_flag_pointers["POSITION"] = &uses_inline_fog;
 	actions.render_mode_flags["unshaded"] = &unshaded;
 	actions.render_mode_flags["wireframe"] = &wireframe;
 	actions.render_mode_flags["particle_trails"] = &uses_particle_trails;
@@ -200,6 +204,11 @@ void SceneShaderAngeUnified::ShaderData::set_code(const String &p_code) {
 		gen_code.defines.push_back("\n#define HEIGHT_FOG_BLEND_MUL\n");
 	} else if (blend_mode == BLEND_MODE_PREMULTIPLIED_ALPHA) {
 		gen_code.defines.push_back("\n#define HEIGHT_FOG_BLEND_PREMULTIPLIED\n");
+	}
+
+	uses_inline_fog |= uses_custom_fog || depth_draw == DEPTH_DRAW_DISABLED || depth_test != DEPTH_TEST_ENABLED;
+	if (uses_inline_fog) {
+		gen_code.defines.push_back("\n#define MATERIAL_INLINE_FOG\n");
 	}
 
 	SceneShaderAngeUnified::singleton->shader.version_set_code(version, gen_code.code, gen_code.uniforms, gen_code.stage_globals[ShaderCompiler::STAGE_VERTEX], gen_code.stage_globals[ShaderCompiler::STAGE_FRAGMENT], gen_code.defines);
@@ -315,12 +324,16 @@ void SceneShaderAngeUnified::ShaderData::_create_pipeline(PipelineKey p_pipeline
 	multisample_state.sample_count = RD::get_singleton()->framebuffer_format_get_texture_samples(p_pipeline_key.framebuffer_format_id, 0);
 
 	RD::PipelineColorBlendState blend_state;
-	const bool is_gbuffer_pass = (p_pipeline_key.version == SHADER_VERSION_GBUFFER_PASS || p_pipeline_key.version == SHADER_VERSION_GBUFFER_PASS_MULTIVIEW);
+	const bool is_gbuffer_pass = (p_pipeline_key.version == SHADER_VERSION_GBUFFER_PASS || p_pipeline_key.version == SHADER_VERSION_GBUFFER_PASS_MULTIVIEW || p_pipeline_key.version == SHADER_VERSION_GBUFFER_DEFER_FOG || p_pipeline_key.version == SHADER_VERSION_GBUFFER_DEFER_FOG_MULTIVIEW);
 	const bool is_rsm_pass = (p_pipeline_key.version == SHADER_VERSION_RSM_PASS);
 
 	if (is_gbuffer_pass) {
 		// Subpass 0 writes 5 color targets: SceneColor + GBuf0 + GBuf1 + GBuf2 + GBufDepth
 		blend_state = RD::PipelineColorBlendState::create_disabled(5);
+	} else if (p_pipeline_key.version == SHADER_VERSION_COLOR_FOG_MASK || p_pipeline_key.version == SHADER_VERSION_LIGHTMAP_FOG_MASK || p_pipeline_key.version == SHADER_VERSION_COLOR_FOG_MASK_MULTIVIEW || p_pipeline_key.version == SHADER_VERSION_LIGHTMAP_FOG_MASK_MULTIVIEW) {
+		blend_state = RD::PipelineColorBlendState::create_disabled(2);
+		multisample_state.enable_alpha_to_coverage = alpha_antialiasing_mode != ALPHA_ANTIALIASING_OFF && multisample_state.sample_count != RD::TEXTURE_SAMPLES_1;
+		multisample_state.enable_alpha_to_one = multisample_state.enable_alpha_to_coverage && alpha_antialiasing_mode == ALPHA_ANTIALIASING_ALPHA_TO_COVERAGE_AND_TO_ONE;
 	} else if (p_pipeline_key.version == SHADER_VERSION_VOXEL_PASS) {
 		blend_state = RD::PipelineColorBlendState::create_disabled(1);
 		depth_stencil_state.enable_depth_test = false;
@@ -518,6 +531,8 @@ void SceneShaderAngeUnified::init(const String p_defines) {
 			for (uint32_t ubershader = 0; ubershader < 2; ubershader++) {
 				String base_define = fp16 ? "\n#define EXPLICIT_FP16\n" : "";
 				int shader_group = fp16 ? SHADER_GROUP_FP16 : SHADER_GROUP_FP32;
+				const int fog_group = fp16 ? SHADER_GROUP_FOG_FP16 : SHADER_GROUP_FOG_FP32;
+				const int fog_group_multiview = fp16 ? SHADER_GROUP_FOG_FP16_MULTIVIEW : SHADER_GROUP_FOG_FP32_MULTIVIEW;
 				int shader_group_multiview = fp16 ? SHADER_GROUP_FP16_MULTIVIEW : SHADER_GROUP_FP32_MULTIVIEW;
 				base_define += ubershader ? "\n#define UBERSHADER\n" : "";
 
@@ -537,6 +552,12 @@ void SceneShaderAngeUnified::init(const String p_defines) {
 				shader_versions.push_back(ShaderRD::VariantDefine(shader_group_multiview, base_define + "\n#define USE_MULTIVIEW\n#define USE_LIGHTMAP\n", false)); // SHADER_VERSION_LIGHTMAP_COLOR_PASS_MULTIVIEW
 				shader_versions.push_back(ShaderRD::VariantDefine(shader_group_multiview, base_define + "\n#define USE_MULTIVIEW\n#define MODE_RENDER_DEPTH\n#define SHADOW_PASS\n", false)); // SHADER_VERSION_SHADOW_PASS_MULTIVIEW
 				shader_versions.push_back(ShaderRD::VariantDefine(shader_group_multiview, base_define + "\n#define USE_MULTIVIEW\n#define MODE_RENDER_MOTION_VECTORS\n", false)); // SHADER_VERSION_MOTION_VECTORS_MULTIVIEW
+				shader_versions.push_back(ShaderRD::VariantDefine(fog_group, base_define + "\n#define MODE_GBUFFER\n#define DEFER_GBUFFER_FOG\n", false));
+				shader_versions.push_back(ShaderRD::VariantDefine(fog_group, base_define + "\n#define WRITE_FOG_MASK\n", false));
+				shader_versions.push_back(ShaderRD::VariantDefine(fog_group, base_define + "\n#define USE_LIGHTMAP\n#define WRITE_FOG_MASK\n", false));
+				shader_versions.push_back(ShaderRD::VariantDefine(fog_group_multiview, base_define + "\n#define MODE_GBUFFER\n#define DEFER_GBUFFER_FOG\n#define USE_MULTIVIEW\n", false));
+				shader_versions.push_back(ShaderRD::VariantDefine(fog_group_multiview, base_define + "\n#define WRITE_FOG_MASK\n#define USE_MULTIVIEW\n", false));
+				shader_versions.push_back(ShaderRD::VariantDefine(fog_group_multiview, base_define + "\n#define USE_LIGHTMAP\n#define WRITE_FOG_MASK\n#define USE_MULTIVIEW\n", false));
 			}
 		}
 
@@ -855,6 +876,14 @@ void SceneShaderAngeUnified::set_default_specialization(const ShaderSpecializati
 uint32_t SceneShaderAngeUnified::get_pipeline_compilations(RSE::PipelineSource p_source) {
 	MutexLock lock(SceneShaderAngeUnified::singleton_mutex);
 	return pipeline_compilations[p_source];
+}
+
+void SceneShaderAngeUnified::enable_deferred_fog_shader_group(bool p_multiview) {
+	if (use_fp16) {
+		shader.enable_group(p_multiview ? SHADER_GROUP_FOG_FP16_MULTIVIEW : SHADER_GROUP_FOG_FP16);
+	} else {
+		shader.enable_group(p_multiview ? SHADER_GROUP_FOG_FP32_MULTIVIEW : SHADER_GROUP_FOG_FP32);
+	}
 }
 
 void SceneShaderAngeUnified::enable_fp32_shader_group() {

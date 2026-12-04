@@ -35,6 +35,7 @@ private:
 	bool composite(MobileFogView *p_view, RID p_ao, RID p_guide, int p_algorithm, int p_eye, float p_radius, float p_intensity, float p_max_distance);
 
 public:
+	static bool can_defer(const RenderDataRD *p_data);
 	bool prepare(const RenderDataRD *p_data, bool p_requested, RID p_radiance, RID p_next, RID p_ap0, RID p_ap1, bool p_array, int p_roughness_layers, float p_luminance);
 	RID get_framebuffer(Ref<RenderSceneBuffersRD> p_buffers, bool p_resolve_depth);
 	void finish(Ref<RenderSceneBuffersRD> p_buffers);

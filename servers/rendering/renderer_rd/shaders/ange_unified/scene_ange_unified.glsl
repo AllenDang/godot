@@ -916,6 +916,9 @@ layout(location = 4) out float gbuf_depth_out;
 #else
 
 layout(location = 0) out vec4 frag_color;
+#ifdef WRITE_FOG_MASK
+layout(location = 1) out float fog_eligibility;
+#endif
 
 #endif
 
@@ -1420,6 +1423,9 @@ void main() {
 	}
 #endif
 
+#if defined(DEFER_GBUFFER_FOG) && !defined(FOG_DISABLED)
+#define FOG_DISABLED
+#endif
 	// The upper three bits select a full receiver layer mask for tile lighting.
 	uint gbuf_flags = ANGE_GBUF_FLAG_VALID | (draw_call.uv_offset_or_receiver_slot << 5u);
 #ifdef SHADOWS_DISABLED
@@ -1538,7 +1544,7 @@ void main() {
 	/////////////////////// FORWARD / DEPTH / ESCAPE-HATCH PATH /////////////////////
 
 #ifndef MODE_RENDER_DEPTH
-#ifndef FOG_DISABLED
+#if !defined(FOG_DISABLED) && (!defined(WRITE_FOG_MASK) || defined(MATERIAL_INLINE_FOG))
 #ifndef CUSTOM_FOG_USED
 	if (scene_data.height_fog.options.z > 0.0) {
 		use_native_height_fog = true;
@@ -2058,6 +2064,13 @@ void main() {
 	}
 #endif
 
+#ifdef WRITE_FOG_MASK
+#ifdef MATERIAL_INLINE_FOG
+	fog_eligibility = 0.0;
+#else
+	fog_eligibility = 1.0;
+#endif
+#endif
 	frag_color = vec4(out_color);
 	if (bool(scene_data.flags & SCENE_DATA_FLAGS_IN_REFLECTION_PROBE)) {
 		// A single nonfinite highlight otherwise contaminates many atlas texels

@@ -13,6 +13,7 @@
 #include "scene_shader_ange_unified.h"
 #include "servers/rendering/multi_uma_buffer.h"
 #include "servers/rendering/renderer_rd/environment/aerial_perspective.h"
+#include "servers/rendering/renderer_rd/environment/mobile_fog.h"
 #include "servers/rendering/renderer_rd/forward_mobile/flora_tile_vis.h"
 #include "servers/rendering/renderer_rd/renderer_scene_render_rd.h"
 #include "servers/rendering/renderer_rd/shaders/ange_unified/tile_lighting_pass.glsl.gen.h"
@@ -110,6 +111,7 @@ private:
 	float world_probe_gain = 0.0f;
 	AngeTemporalUpscaler temporal_upscaler;
 	RendererRD::AerialPerspective aerial_perspective;
+	RendererRD::MobileFog mobile_fog;
 
 	SdsmReduceShaderRD sdsm_shader;
 	RID sdsm_version;
@@ -145,6 +147,7 @@ private:
 		RID raw_scene_color; // Jittered HDR scene target prior to TAAU resolve
 
 		RID last_resolved_color;
+		RID last_resolved_depth;
 		ScreenGIHistory screen_history;
 
 		struct ShadowDistribution {
@@ -221,6 +224,7 @@ private:
 		bool use_material_feedback = false;
 		bool dynamic_motion_only = false;
 		bool allow_reflection_probes = true;
+		bool defer_opaque_fog = false;
 
 		RenderListParameters(GeometryInstanceSurfaceDataCache **p_elements, RenderElementInfo *p_element_info, int p_element_count, bool p_reverse_cull, PassMode p_pass_mode, RID p_render_pass_uniform_set, SceneShaderAngeUnified::ShaderSpecialization p_base_specialization, bool p_force_wireframe = false, const Vector2 &p_uv_offset = Vector2(), float p_lod_distance_multiplier = 0.0f, float p_screen_mesh_lod_threshold = 0.0f, uint32_t p_view_count = 1, uint32_t p_element_offset = 0, bool p_use_material_feedback = false) {
 			elements = p_elements;
@@ -260,7 +264,7 @@ private:
 	void _update_render_base_uniform_set();
 
 	void _fill_instance_data(RenderListType p_render_list, uint32_t p_offset = 0, int32_t p_max_elements = -1, bool p_update_buffer = true);
-	void _fill_render_list(RenderListType p_render_list, const RenderDataRD *p_render_data, PassMode p_pass_mode, bool p_append = false);
+	void _fill_render_list(RenderListType p_render_list, const RenderDataRD *p_render_data, PassMode p_pass_mode, bool p_append = false, bool p_defer_fog = false);
 
 	void _setup_environment(const RenderDataRD *p_render_data, bool p_no_fog, const Size2i &p_screen_size, const Size2 &p_viewport_size, const Color &p_default_bg_color, bool p_opaque_render_buffers = false, bool p_pancake_shadows = false);
 	void _setup_lightmaps(const RenderDataRD *p_render_data, const PagedArray<RID> &p_lightmaps, const Transform3D &p_cam_transform);
@@ -382,6 +386,7 @@ private:
 		bool used_lightmap = false;
 		bool used_opaque_stencil = false;
 		bool has_dynamic_opaque_motion = false;
+		bool has_depth_writing_alpha = false;
 
 		struct ShadowPass {
 			uint32_t element_from = 0;

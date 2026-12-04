@@ -51,18 +51,21 @@ bool MobileFog::MobileFogView::composite_mobile_ao(RID p_ao, RID p_guide, int p_
 	}
 	return owner->composite(this, p_ao, p_guide, p_algorithm, p_view, p_radius, p_intensity, p_max_distance);
 }
+bool MobileFog::can_defer(const RenderDataRD *p_data) {
+	auto height_fog = p_data->environment.is_valid() ? RendererEnvironmentStorage::get_singleton()->environment_get_height_fog_data(p_data->environment) : RendererEnvironmentStorage::HeightFogData();
+	bool native_height = height_fog.options[2] > 0.0f;
+	bool height_enabled = native_height && height_fog.control[3] > 0.0f && height_fog.density[0] > 0.0f && height_fog.control[0] > 0.0f;
+	bool ap_enabled = p_data->scene_data->aerial_perspective_parameters.x > 0.0f || p_data->scene_data->aerial_perspective_parameters.y > 0.0f;
+	bool legacy_fog = p_data->environment.is_valid() && RendererEnvironmentStorage::get_singleton()->environment_get_fog_enabled(p_data->environment) && !native_height;
+	return (height_enabled || ap_enabled) && !legacy_fog;
+}
 bool MobileFog::prepare(const RenderDataRD *p_data, bool p_requested, RID p_radiance, RID p_next, RID p_ap0, RID p_ap1, bool p_array, int p_roughness_layers, float p_luminance) {
 	Ref<RenderSceneBuffersRD> rb = p_data->render_buffers;
 	Ref<MobileFogView> view;
 	if (rb->has_custom_data(SNAME("mobile_fog"))) {
 		view = rb->get_custom_data(SNAME("mobile_fog"));
 	}
-	auto height_fog = p_data->environment.is_valid() ? RendererEnvironmentStorage::get_singleton()->environment_get_height_fog_data(p_data->environment) : RendererEnvironmentStorage::HeightFogData();
-	bool native_height = height_fog.options[2] > 0.0f;
-	bool height_enabled = native_height && height_fog.control[3] > 0.0f && height_fog.density[0] > 0.0f && height_fog.control[0] > 0.0f;
-	bool ap_enabled = p_data->scene_data->aerial_perspective_parameters.x > 0.0f || p_data->scene_data->aerial_perspective_parameters.y > 0.0f;
-	bool legacy_fog = p_data->environment.is_valid() && RendererEnvironmentStorage::get_singleton()->environment_get_fog_enabled(p_data->environment) && !native_height;
-	if (!p_requested || (!height_enabled && !ap_enabled) || legacy_fog) {
+	if (!p_requested || !can_defer(p_data)) {
 		if (view.is_valid()) {
 			view->active = false;
 		}
