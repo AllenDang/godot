@@ -37,10 +37,14 @@ struct alignas(16) ScreenGiParamsCPU {
 	int32_t max_lod;
 	float resolved_uv_offset[2];
 	int32_t history_valid;
-	float padding;
+	int32_t slice_count;
+	int32_t step_count;
+	int32_t use_bent;
+	int32_t use_spatial_filter;
+	int32_t padding;
 };
 
-static_assert(sizeof(ScreenGiParamsCPU) == 304);
+static_assert(sizeof(ScreenGiParamsCPU) == 320);
 
 static void copy_depth_row(const Projection &p_view, float *r_dst) {
 	for (int i = 0; i < 4; i++) {
@@ -158,16 +162,22 @@ void RealtimeHybridGI::initialize() {
 		probe_pipeline = rd->compute_pipeline_create(probe_shader.version_get_shader(probe_shader_version, 0));
 		probe_params_ubo = rd->uniform_buffer_create(sizeof(GiUpdateParamsCPU));
 
-		pyramid_shader.initialize(variants);
+		pyramid_shader.initialize({ "", "#define DEPTH_ONLY\n" });
 		pyramid_version = pyramid_shader.version_create();
-		pyramid_pipeline = rd->compute_pipeline_create(pyramid_shader.version_get_shader(pyramid_version, 0));
-		denoise_shader.initialize(variants);
+		for (int i = 0; i < 2; i++) {
+			pyramid_pipeline[i] = rd->compute_pipeline_create(pyramid_shader.version_get_shader(pyramid_version, i));
+		}
+		denoise_shader.initialize({ "", "#define AO_ONLY\n" });
 		denoise_version = denoise_shader.version_create();
-		denoise_pipeline = rd->compute_pipeline_create(denoise_shader.version_get_shader(denoise_version, 0));
+		for (int i = 0; i < 2; i++) {
+			denoise_pipeline[i] = rd->compute_pipeline_create(denoise_shader.version_get_shader(denoise_version, i));
+		}
 
-		screen_shader.initialize(variants);
+		screen_shader.initialize({ "", "#define AO_ONLY\n" });
 		screen_shader_version = screen_shader.version_create();
-		screen_pipeline = rd->compute_pipeline_create(screen_shader.version_get_shader(screen_shader_version, 0));
+		for (int i = 0; i < 2; i++) {
+			screen_pipeline[i] = rd->compute_pipeline_create(screen_shader.version_get_shader(screen_shader_version, i));
+		}
 		screen_params_ubo = rd->uniform_buffer_create(sizeof(ScreenGiParamsCPU));
 
 		RD::SamplerState ss_lin;
@@ -189,7 +199,7 @@ void RealtimeHybridGI::free() {
 		return;
 	}
 	RD *rd = RD::get_singleton();
-	for (RID id : { irradiance_l0_ping[0], irradiance_l0_ping[1], direction_l1_tex, rsm_flux_tex, rsm_normal_tex, rsm_depth_tex, fallback_white_2d, fallback_bent, pyramid_pipeline, denoise_pipeline, probe_pipeline, probe_params_ubo, screen_pipeline, screen_params_ubo, linear_sampler, nearest_sampler }) {
+	for (RID id : { irradiance_l0_ping[0], irradiance_l0_ping[1], direction_l1_tex, rsm_flux_tex, rsm_normal_tex, rsm_depth_tex, fallback_white_2d, fallback_bent, pyramid_pipeline[0], pyramid_pipeline[1], denoise_pipeline[0], denoise_pipeline[1], probe_pipeline, probe_params_ubo, screen_pipeline[0], screen_pipeline[1], screen_params_ubo, linear_sampler, nearest_sampler }) {
 		if (id.is_valid()) {
 			rd->free_rid(id);
 		}
@@ -275,6 +285,8 @@ void RealtimeHybridGI::update_world_and_screen_probes(
 		const Color &p_sun_illuminance,
 		const Color &p_sky_zenith,
 		const Color &p_sky_ground,
+		const RendererEnvironmentStorage::UnifiedLighting &p_quality,
+		bool p_world_reflections,
 		bool p_enable_gi,
 		float p_ssao_radius,
 		float p_ssao_intensity,
@@ -344,12 +356,17 @@ void RealtimeHybridGI::update_world_and_screen_probes(
 		prev_cascade_origins[c] = min_corner;
 	}
 
-	const bool prev_tex_ok = p_prev_frame_valid && p_prev_color_tex.is_valid() && p_prev_depth_tex.is_valid();
+	const bool depth_valid = p_prev_frame_valid && p_prev_depth_tex.is_valid();
+	const bool prev_tex_ok = depth_valid && p_prev_color_tex.is_valid();
+	const bool screen_trace = p_quality.screen_ao || p_quality.screen_bounce || p_quality.screen_bent_normal;
+	const bool radiance = p_quality.screen_bounce || p_world_reflections;
+	const bool ao_only = p_quality.screen_ao && !p_quality.screen_bounce && !p_quality.screen_bent_normal;
+	const bool filter = p_quality.spatial_filter || p_quality.temporal_filter;
 	const float lum_mult = r_screen_history.luminance_multiplier;
 
 	r_ubo.gi_params0[0] = 0.95f; // gi_intensity
 	r_ubo.gi_params0[1] = 0.38f; // multi_bounce_ao_strength
-	r_ubo.gi_params0[2] = p_rb.is_valid() ? p_ssao_intensity : 0.0f; // AO strength at composition
+	r_ubo.gi_params0[2] = p_rb.is_valid() && p_quality.screen_ao ? p_ssao_intensity : 0.0f; // AO strength at composition
 	r_ubo.gi_params0[3] = 0.78f; // specular_occlusion_strength
 
 	r_ubo.gi_sky_ambient_top[0] = p_sky_zenith.r;
@@ -360,7 +377,7 @@ void RealtimeHybridGI::update_world_and_screen_probes(
 	r_ubo.gi_sky_ambient_ground[0] = p_sky_ground.r;
 	r_ubo.gi_sky_ambient_ground[1] = p_sky_ground.g;
 	r_ubo.gi_sky_ambient_ground[2] = p_sky_ground.b;
-	r_ubo.gi_sky_ambient_ground[3] = prev_tex_ok ? 1.0f : 0.0f;
+	r_ubo.gi_sky_ambient_ground[3] = depth_valid ? 1.0f : 0.0f;
 
 	if (p_enable_gi) {
 		const uint32_t prev_idx = current_ping;
@@ -423,15 +440,21 @@ void RealtimeHybridGI::update_world_and_screen_probes(
 		history_valid = true;
 	}
 
-	if (!prev_tex_ok || p_rb.is_null()) {
+	if (!p_enable_gi) {
+		history_valid = false;
+	}
+	const StringName ctx = SNAME("ange_unified_gi");
+	if ((!screen_trace && !radiance) || !depth_valid || (radiance && !prev_tex_ok) || p_rb.is_null()) {
+		if (!screen_trace && !radiance && p_rb.is_valid() && p_rb->has_texture(ctx, SNAME("depth_0"))) {
+			p_rb->clear_context(ctx);
+		}
 		r_screen_history.valid = false;
 		return;
 	}
 
 	const Size2i size = p_rb->get_internal_size();
 	const Size2i half(MAX(1, size.x / 2), MAX(1, size.y / 2));
-	const int levels = MIN(5, Image::get_image_required_mipmaps(half.x, half.y, Image::FORMAT_RF) + 1);
-	const StringName ctx = SNAME("ange_unified_gi");
+	const int levels = screen_trace ? MIN(5, Image::get_image_required_mipmaps(half.x, half.y, Image::FORMAT_RF) + 1) : 1;
 	const StringName colors = SNAME("radiance");
 	const StringName depths[] = { SNAME("depth_0"), SNAME("depth_1") };
 	const StringName filtered_gi[] = { SNAME("gi_0"), SNAME("gi_1") };
@@ -439,18 +462,30 @@ void RealtimeHybridGI::update_world_and_screen_probes(
 	const StringName raw_gi = SNAME("raw_gi");
 	const StringName raw_bent = SNAME("raw_bent");
 	const uint32_t usage = RD::TEXTURE_USAGE_SAMPLING_BIT | RD::TEXTURE_USAGE_STORAGE_BIT;
-	if (!p_rb->has_texture(ctx, colors) || p_rb->get_texture_slice_size(ctx, colors, 0) != half) {
+	if (!p_rb->has_texture(ctx, depths[0]) || p_rb->get_texture_slice_size(ctx, depths[0], 0) != half ||
+			p_rb->has_texture(ctx, colors) != radiance || p_rb->has_texture(ctx, raw_gi) != screen_trace || p_rb->has_texture(ctx, raw_bent) != (screen_trace && !ao_only) ||
+			p_rb->has_texture(ctx, filtered_gi[0]) != (screen_trace && filter)) {
 		p_rb->clear_context(ctx);
 		auto allocate = [&](const StringName &p_name, RD::DataFormat p_format, int p_levels = 1) {
 			p_rb->create_texture(ctx, p_name, p_format, usage, RD::TEXTURE_SAMPLES_1, half, 1, p_levels);
 		};
-		allocate(colors, RD::DATA_FORMAT_R16G16B16A16_SFLOAT, levels);
-		allocate(raw_gi, RD::DATA_FORMAT_R16G16B16A16_SFLOAT);
-		allocate(raw_bent, RD::DATA_FORMAT_R8G8B8A8_SNORM);
+		if (radiance) {
+			allocate(colors, RD::DATA_FORMAT_R16G16B16A16_SFLOAT, levels);
+		}
+		if (screen_trace) {
+			allocate(raw_gi, ao_only ? RD::DATA_FORMAT_R32_SFLOAT : RD::DATA_FORMAT_R16G16B16A16_SFLOAT);
+			if (!ao_only) {
+				allocate(raw_bent, RD::DATA_FORMAT_R8G8B8A8_SNORM);
+			}
+		}
 		for (int i = 0; i < 2; i++) {
 			allocate(depths[i], RD::DATA_FORMAT_R32_SFLOAT, levels);
-			allocate(filtered_gi[i], RD::DATA_FORMAT_R16G16B16A16_SFLOAT);
-			allocate(filtered_bent[i], RD::DATA_FORMAT_R8G8B8A8_SNORM);
+			if (screen_trace && filter) {
+				allocate(filtered_gi[i], ao_only ? RD::DATA_FORMAT_R32_SFLOAT : RD::DATA_FORMAT_R16G16B16A16_SFLOAT);
+				if (!ao_only) {
+					allocate(filtered_bent[i], RD::DATA_FORMAT_R8G8B8A8_SNORM);
+				}
+			}
 		}
 		r_screen_history.valid = false;
 	}
@@ -465,39 +500,58 @@ void RealtimeHybridGI::update_world_and_screen_probes(
 	copy_proj(r_screen_history.filtered_projection * view_to_history, sp.view_to_history_clip);
 	copy_depth_row(view_to_history, sp.history_depth_row);
 	sp.radius = CLAMP(p_ssao_radius * 1.6f, 0.4f, 4.0f);
-	sp.feedback_gain = p_enable_gi ? 0.65f : 0.0f;
+	sp.feedback_gain = p_quality.screen_bounce ? 0.65f : 0.0f;
 	sp.luminance_multiplier = lum_mult;
 	sp.resolved_uv_offset[0] = r_screen_history.color_uv_offset.x;
 	sp.resolved_uv_offset[1] = r_screen_history.color_uv_offset.y;
-	sp.history_valid = r_screen_history.valid;
+	sp.slice_count = p_quality.screen_quality == 0 ? 2 : 3;
+	sp.step_count = 2 + p_quality.screen_quality * 2;
+	sp.use_bent = p_quality.screen_bent_normal;
+	sp.use_spatial_filter = p_quality.spatial_filter;
+	const uint32_t signature = uint32_t(p_quality.screen_quality) | (p_quality.screen_bounce << 2) |
+			(p_quality.screen_bent_normal << 3) | (p_quality.spatial_filter << 4) | (p_quality.temporal_filter << 5);
+	sp.history_valid = p_quality.temporal_filter && r_screen_history.valid && r_screen_history.filter_signature == signature;
+	r_screen_history.filter_signature = signature;
 	sp.max_lod = levels - 1;
 	rd->buffer_update(screen_params_ubo, 0, sizeof(sp), &sp);
 
 	auto image = [](int p_binding, RID p_texture) { return RD::Uniform(RD::UNIFORM_TYPE_IMAGE, p_binding, p_texture); };
 	auto sampled = [](int p_binding, RID p_sampler, RID p_texture) { return RD::Uniform(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, p_binding, Vector<RID>({ p_sampler, p_texture })); };
 	const RD::Uniform params(RD::UNIFORM_TYPE_UNIFORM_BUFFER, 4, screen_params_ubo);
-	const RID pyramid = pyramid_shader.version_get_shader(pyramid_version, 0);
+	const int pyramid_mode = radiance ? 0 : 1;
+	const RID pyramid = pyramid_shader.version_get_shader(pyramid_version, pyramid_mode);
 	RID src_z = p_prev_depth_tex;
 	RID src_color = p_prev_color_tex;
 	// Separate lists let the RD graph track RAW dependencies between mip views.
 	for (int32_t level = 0; level < levels; level++) {
 		RID z = p_rb->get_texture_slice(ctx, depths[dst], 0, level);
-		RID color = p_rb->get_texture_slice(ctx, colors, 0, level);
-		Size2i extent = p_rb->get_texture_slice_size(ctx, colors, level);
-		RID set = uset_cache->get_cache(pyramid, 0, image(0, z), image(1, color),
-				sampled(2, nearest_sampler, src_z), sampled(3, linear_sampler, src_color), params);
+		RID set;
+		if (radiance) {
+			const RID color = p_rb->get_texture_slice(ctx, colors, 0, level);
+			set = uset_cache->get_cache(pyramid, 0, image(0, z), image(1, color),
+					sampled(2, nearest_sampler, src_z), sampled(3, linear_sampler, src_color), params);
+			src_color = color;
+		} else {
+			set = uset_cache->get_cache(pyramid, 0, image(0, z), sampled(2, nearest_sampler, src_z), params);
+		}
+		Size2i extent = p_rb->get_texture_slice_size(ctx, depths[dst], level);
 		RD::ComputeListID cl = rd->compute_list_begin();
-		rd->compute_list_bind_compute_pipeline(cl, pyramid_pipeline);
+		rd->compute_list_bind_compute_pipeline(cl, pyramid_pipeline[pyramid_mode]);
 		rd->compute_list_bind_uniform_set(cl, set, 0);
 		const int32_t push[4] = { level, 0, 0, 0 };
 		rd->compute_list_set_push_constant(cl, push, sizeof(push));
 		rd->compute_list_dispatch_threads(cl, extent.x, extent.y, 1);
 		rd->compute_list_end();
 		src_z = z;
-		src_color = color;
+	}
+	r_screen.linear_depth = p_rb->get_texture_slice(ctx, depths[dst], 0, 0);
+	r_screen.radiance = radiance ? p_rb->get_texture(ctx, colors) : RID();
+	if (!screen_trace) {
+		r_screen_history.valid = false;
+		return;
 	}
 	const RID raw = p_rb->get_texture(ctx, raw_gi);
-	const RID bent = p_rb->get_texture(ctx, raw_bent);
+	const RID bent = ao_only ? RID() : p_rb->get_texture(ctx, raw_bent);
 	const RID depth = p_rb->get_texture(ctx, depths[dst]);
 	auto dispatch = [&](RID p_pipeline, RID p_set) {
 		RD::ComputeListID cl = rd->compute_list_begin();
@@ -506,19 +560,34 @@ void RealtimeHybridGI::update_world_and_screen_probes(
 		rd->compute_list_dispatch_threads(cl, half.x, half.y, 1);
 		rd->compute_list_end();
 	};
-	dispatch(screen_pipeline, uset_cache->get_cache(screen_shader.version_get_shader(screen_shader_version, 0), 0,
-			image(0, raw), sampled(1, nearest_sampler, p_rb->get_texture(ctx, colors)),
-			sampled(2, nearest_sampler, depth), image(3, bent), params));
+	if (ao_only) {
+		dispatch(screen_pipeline[1], uset_cache->get_cache(screen_shader.version_get_shader(screen_shader_version, 1), 0,
+				image(0, raw), sampled(2, nearest_sampler, depth), params));
+	} else {
+		dispatch(screen_pipeline[0], uset_cache->get_cache(screen_shader.version_get_shader(screen_shader_version, 0), 0,
+				image(0, raw), sampled(1, nearest_sampler, radiance ? r_screen.radiance : fallback_white_2d),
+				sampled(2, nearest_sampler, depth), image(3, bent), params));
+	}
 
+	if (!filter) {
+		r_screen.short_range = raw;
+		r_screen.bent_normal = bent;
+		r_screen_history.valid = false;
+		return;
+	}
 	r_screen.short_range = p_rb->get_texture(ctx, filtered_gi[dst]);
-	r_screen.bent_normal = p_rb->get_texture(ctx, filtered_bent[dst]);
-	r_screen.linear_depth = p_rb->get_texture_slice(ctx, depths[dst], 0, 0);
-	r_screen.radiance = p_rb->get_texture(ctx, colors);
-	dispatch(denoise_pipeline, uset_cache->get_cache(denoise_shader.version_get_shader(denoise_version, 0), 0,
-			image(0, r_screen.short_range), image(1, r_screen.bent_normal),
-			sampled(2, nearest_sampler, raw), sampled(3, nearest_sampler, bent), params,
-			sampled(5, nearest_sampler, r_screen.linear_depth), sampled(6, nearest_sampler, p_rb->get_texture(ctx, filtered_gi[hist])),
-			sampled(7, nearest_sampler, p_rb->get_texture(ctx, filtered_bent[hist])), sampled(8, nearest_sampler, p_rb->get_texture_slice(ctx, depths[hist], 0, 0))));
+	if (ao_only) {
+		dispatch(denoise_pipeline[1], uset_cache->get_cache(denoise_shader.version_get_shader(denoise_version, 1), 0,
+				image(0, r_screen.short_range), sampled(2, nearest_sampler, raw), params, sampled(5, nearest_sampler, r_screen.linear_depth),
+				sampled(6, nearest_sampler, p_rb->get_texture(ctx, filtered_gi[hist])), sampled(8, nearest_sampler, p_rb->get_texture_slice(ctx, depths[hist], 0, 0))));
+	} else {
+		r_screen.bent_normal = p_rb->get_texture(ctx, filtered_bent[dst]);
+		dispatch(denoise_pipeline[0], uset_cache->get_cache(denoise_shader.version_get_shader(denoise_version, 0), 0,
+				image(0, r_screen.short_range), image(1, r_screen.bent_normal),
+				sampled(2, nearest_sampler, raw), sampled(3, nearest_sampler, bent), params,
+				sampled(5, nearest_sampler, r_screen.linear_depth), sampled(6, nearest_sampler, p_rb->get_texture(ctx, filtered_gi[hist])),
+				sampled(7, nearest_sampler, p_rb->get_texture(ctx, filtered_bent[hist])), sampled(8, nearest_sampler, p_rb->get_texture_slice(ctx, depths[hist], 0, 0))));
+	}
 	r_screen_history.filtered_projection = r_screen_history.projection;
 	r_screen_history.filtered_camera = r_screen_history.camera;
 	r_screen_history.ping = dst;

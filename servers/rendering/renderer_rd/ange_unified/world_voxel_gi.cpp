@@ -26,7 +26,7 @@ static_assert(sizeof(VoxelParams) == 64 && sizeof(VoxelLight) == 80);
 } // namespace
 
 void WorldVoxelGI::initialize(bool p_array_sky) {
-	reflections_enabled = GLOBAL_GET("rendering/reflections/world_space/enabled");
+	default_reflections = GLOBAL_GET("rendering/reflections/world_space/enabled");
 	RD *rd = RD::get_singleton();
 	geometry = rd->storage_buffer_create(GEOMETRY_BYTES);
 	params = rd->uniform_buffer_create(sizeof(VoxelParams));
@@ -43,9 +43,7 @@ void WorldVoxelGI::initialize(bool p_array_sky) {
 	tf.depth = 32 * 6;
 	incident = rd->texture_create(tf, RD::TextureView());
 	const int requested_rays = GLOBAL_GET("rendering/global_illumination/ange_unified/world_probe_ray_count");
-	const uint32_t ray_count = requested_rays <= 32 ? 32 : 64;
-	const String ray_defines = vformat("#define ANGE_WORLD_PROBE_RAYS %d\n", ray_count);
-	ray_hits = rd->storage_buffer_create(32 * 16 * 32 * ray_count * sizeof(uint32_t));
+	default_rays = requested_rays <= 32 ? 32 : 64;
 	tf.width *= 2; // Surface radiance and escaped environment, side by side.
 	probes = rd->texture_create(tf, RD::TextureView());
 	tf = RD::TextureFormat();
@@ -60,26 +58,44 @@ void WorldVoxelGI::initialize(bool p_array_sky) {
 	linear.mag_filter = RD::SAMPLER_FILTER_LINEAR;
 	sampler = rd->sampler_create(linear);
 	Vector<String> variants = { "" };
-	String boundary_defines = ray_defines;
+	const Vector<String> ray_variants = { "#define ANGE_WORLD_PROBE_RAYS 32\n", "#define ANGE_WORLD_PROBE_RAYS 64\n" };
+	String boundary_defines;
 	if (p_array_sky) {
 		boundary_defines += "#define USE_RADIANCE_OCTMAP_ARRAY\n";
 	}
 #ifdef REAL_T_IS_DOUBLE
 	boundary_defines += "#define USE_DOUBLE_PRECISION\n";
 #endif
-	boundary_shader.initialize({ boundary_defines }, String(), {}, { ShaderRD::DynamicBuffer::encode(0, 0) });
+	boundary_shader.initialize(ray_variants, boundary_defines, {}, { ShaderRD::DynamicBuffer::encode(0, 0) });
 	boundary_version = boundary_shader.version_create();
-	boundary_pipeline = rd->compute_pipeline_create(boundary_shader.version_get_shader(boundary_version, 0));
-	boundary_radiance = rd->storage_buffer_create(8 * ray_count * 8 * sizeof(float));
 	light_shader.initialize(variants);
 	light_version = light_shader.version_create();
 	light_pipeline = rd->compute_pipeline_create(light_shader.version_get_shader(light_version, 0));
 	bounce_shader.initialize(variants);
 	bounce_version = bounce_shader.version_create();
 	bounce_pipeline = rd->compute_pipeline_create(bounce_shader.version_get_shader(bounce_version, 0));
-	probe_shader.initialize(variants, ray_defines);
+	probe_shader.initialize(ray_variants);
 	probe_version = probe_shader.version_create();
-	probe_pipeline = rd->compute_pipeline_create(probe_shader.version_get_shader(probe_version, 0));
+	set_probe_rays(default_rays);
+}
+
+void WorldVoxelGI::set_probe_rays(uint32_t p_rays) {
+	if (active_rays == p_rays) {
+		return;
+	}
+	RD *rd = RD::get_singleton();
+	if (active_rays != 0) {
+		for (RID resource : { boundary_pipeline, probe_pipeline, boundary_radiance, ray_hits }) {
+			rd->free_rid(resource);
+		}
+	}
+	active_rays = p_rays;
+	ray_variant = p_rays == 64 ? 1 : 0;
+	boundary_pipeline = rd->compute_pipeline_create(boundary_shader.version_get_shader(boundary_version, ray_variant));
+	probe_pipeline = rd->compute_pipeline_create(probe_shader.version_get_shader(probe_version, ray_variant));
+	boundary_radiance = rd->storage_buffer_create(8 * p_rays * 8 * sizeof(float));
+	ray_hits = rd->storage_buffer_create(32 * 16 * 32 * p_rays * sizeof(uint32_t));
+	valid = false;
 }
 
 void WorldVoxelGI::free() {
@@ -95,10 +111,15 @@ void WorldVoxelGI::free() {
 	probe_shader.version_free(probe_version);
 }
 
-AABB WorldVoxelGI::request_region(ObjectID p_owner, RID p_scenario, uint32_t p_layers, const Vector3 &p_camera, uint64_t p_frame) {
+AABB WorldVoxelGI::request_region(ObjectID p_owner, RID p_scenario, uint32_t p_layers, const Vector3 &p_camera, uint64_t p_frame, int p_rays, uint32_t p_refresh_frames, bool p_reflections) {
+	set_probe_rays(p_rays == 0 ? default_rays : uint32_t(p_rays));
+	if (reflections_enabled != p_reflections) {
+		reflections_enabled = p_reflections;
+		valid = false;
+	}
 	const Vector3 size(32, 16, 32);
 	const AABB next((p_camera + Vector3(0.5, 0.5, 0.5)).floor() - size * 0.5, size);
-	if (valid && owner == p_owner && scenario == p_scenario && layers == p_layers && next == bounds && p_frame - last_refresh < 8) {
+	if (valid && owner == p_owner && scenario == p_scenario && layers == p_layers && next == bounds && p_frame - last_refresh < p_refresh_frames) {
 		return AABB();
 	}
 	bounds = next;
@@ -195,7 +216,7 @@ void WorldVoxelGI::begin_capture(const RenderDataRD *p_data, const Vector3 &p_su
 
 void WorldVoxelGI::update_boundary(RID p_camera, RID p_sky, RID p_next_sky) {
 	RD *rd = RD::get_singleton();
-	RID set = UniformSetCacheRD::get_singleton()->get_cache(boundary_shader.version_get_shader(boundary_version, 0), 0,
+	RID set = UniformSetCacheRD::get_singleton()->get_cache(boundary_shader.version_get_shader(boundary_version, ray_variant), 0,
 			RD::Uniform(RD::UNIFORM_TYPE_UNIFORM_BUFFER_DYNAMIC, 0, p_camera), RD::Uniform(RD::UNIFORM_TYPE_TEXTURE, 1, p_sky),
 			RD::Uniform(RD::UNIFORM_TYPE_TEXTURE, 2, p_next_sky), RD::Uniform(RD::UNIFORM_TYPE_SAMPLER, 3, sampler),
 			RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 4, boundary_radiance));
@@ -223,7 +244,7 @@ void WorldVoxelGI::integrate() {
 		rd->compute_list_end();
 	};
 	dispatch(light_pipeline, cache->get_cache(light_shader.version_get_shader(light_version, 0), 0, cells, grid, RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 2, lights), RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 3, lit_faces)), 64);
-	RID gather = cache->get_cache(probe_shader.version_get_shader(probe_version, 0), 0, cells, grid,
+	RID gather = cache->get_cache(probe_shader.version_get_shader(probe_version, ray_variant), 0, cells, grid,
 			RD::Uniform(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 2, Vector<RID>({ sampler, lit_faces })), RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 3, probes),
 			RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 4, boundary_radiance), RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 5, ray_hits),
 			RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 6, incident));

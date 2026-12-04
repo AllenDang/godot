@@ -159,7 +159,7 @@ float ange_sample_omni_dp_pcf(texture2D shadow_tex, float blur_scale, vec2 coord
 // 6-Step Micro-Range Screen-Space Contact Shadows (SSCS):
 // Seals <4.5cm shadow-map normal-bias Peter-Panning gaps at object bases without casting staircase bands!
 float ange_eval_screen_contact_shadow(vec3 world_pos, vec3 world_geo_n, vec3 world_L, float view_dist, float frame_cnt) {
-	if (ange_unified.gi_sky_ambient_ground.w <= 0.5 || view_dist >= 20.0 || abs(projection_matrix[2][3]) < 0.5) {
+	if (ange_lighting_disabled(ANGE_NO_CONTACT_SHADOW) || ange_unified.gi_sky_ambient_ground.w <= 0.5 || view_dist >= 20.0 || abs(projection_matrix[2][3]) < 0.5) {
 		return 1.0;
 	}
 	float dist_fade = 1.0 - smoothstep(12.0, 20.0, view_dist);
@@ -699,7 +699,7 @@ void main() {
 		} else if (ange_unified.gi_sky_ambient_top.w <= 0.5 && bool(scene_data.flags & SCENE_DATA_FLAGS_USE_AMBIENT_LIGHT)) {
 			base_env_amb = scene_data.ambient_light_color_energy.rgb;
 			vec3 colored_ao = mix(vec3(combined_ao), ange_multi_bounce_ao(combined_ao, albedo), ange_unified.gi_params0.y);
-			gi_diffuse_irr = base_env_amb * colored_ao;
+			gi_diffuse_irr += ange_sky_irradiance(base_env_amb, sky_vis, aperture) * colored_ao;
 		}
 		ambient_light = gi_diffuse_irr * albedo * (1.0 - metallic);
 

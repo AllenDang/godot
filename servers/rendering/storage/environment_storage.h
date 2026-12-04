@@ -85,11 +85,35 @@ public:
 		};
 	};
 
+	struct UnifiedLighting {
+		bool directional_shadows = true;
+		bool local_shadows = true;
+		bool area_shadows = true;
+		bool sky_reflections = true;
+		bool local_reflections = true;
+		bool screen_ao = true;
+		bool screen_bounce = true;
+		bool screen_bent_normal = true;
+		bool spatial_filter = true;
+		bool temporal_filter = true;
+		bool world_bounce = true;
+		bool voxel_visibility = true;
+		bool contact_shadows = true;
+		bool far_leaf_cutout = true;
+		bool capsule_shadows = true;
+		int world_reflections = -1;
+		int screen_quality = 1;
+		int world_rays = 0;
+		int world_refresh_frames = 8;
+		int cascade_distribution = -1;
+	};
+
 private:
 	static RendererEnvironmentStorage *singleton;
 
 	// Environment
 	struct Environment {
+		UnifiedLighting unified_lighting;
 		// Note, we capture and store all environment parameters received from Godot here.
 		// Not all renderers support all effects and should just ignore the bits they don't support.
 
@@ -324,6 +348,9 @@ public:
 	float environment_get_ssr_depth_tolerance(RID p_env) const;
 
 	// SSAO
+	UnifiedLighting environment_get_unified_lighting(RID p_env) const;
+	Dictionary environment_get_unified_lighting_state(RID p_env) const;
+	void environment_set_unified_lighting(RID p_env, const Dictionary &p_options);
 	void environment_set_ssao(RID p_env, bool p_enable, float p_radius, float p_intensity, float p_power, float p_detail, float p_horizon, float p_sharpness, float p_light_affect, float p_ao_channel_affect);
 	bool environment_get_ssao_enabled(RID p_env) const;
 	float environment_get_ssao_radius(RID p_env) const;

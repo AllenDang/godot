@@ -3083,6 +3083,8 @@ void RenderingServer::_bind_methods() {
 	ClassDB::bind_method(D_METHOD("environment_set_tonemap_agx_contrast", "env", "agx_contrast"), &RenderingServer::environment_set_tonemap_agx_contrast);
 	ClassDB::bind_method(D_METHOD("environment_set_adjustment", "env", "enable", "brightness", "contrast", "saturation", "use_1d_color_correction", "color_correction"), &RenderingServer::environment_set_adjustment);
 	ClassDB::bind_method(D_METHOD("environment_set_ssr", "env", "enable", "max_steps", "fade_in", "fade_out", "depth_tolerance"), &RenderingServer::environment_set_ssr);
+	ClassDB::bind_method(D_METHOD("environment_get_unified_lighting_state", "env"), &RenderingServer::environment_get_unified_lighting_state);
+	ClassDB::bind_method(D_METHOD("environment_set_unified_lighting", "env", "options"), &RenderingServer::environment_set_unified_lighting);
 	ClassDB::bind_method(D_METHOD("environment_set_ssao", "env", "enable", "radius", "intensity", "power", "detail", "horizon", "sharpness", "light_affect", "ao_channel_affect"), &RenderingServer::environment_set_ssao);
 	ClassDB::bind_method(D_METHOD("environment_set_height_fog_state", "env", "state"), &RenderingServer::environment_set_height_fog_state);
 	ClassDB::bind_method(D_METHOD("environment_get_height_fog_state", "env"), &RenderingServer::environment_get_height_fog_state);

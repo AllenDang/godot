@@ -68,7 +68,7 @@ public:
 	/* SDFGI UPDATE */
 
 	// An optional camera-independent contributor region, delivered through RenderSDFGIData.
-	virtual AABB get_world_probe_region(const Ref<RenderSceneBuffers> &p_buffers, RID p_scenario, uint32_t p_layers, const Vector3 &p_camera) { return AABB(); }
+	virtual AABB get_world_probe_region(const Ref<RenderSceneBuffers> &p_buffers, RID p_scenario, RID p_environment, uint32_t p_layers, const Vector3 &p_camera) { return AABB(); }
 	virtual void sdfgi_update(const Ref<RenderSceneBuffers> &p_render_buffers, RID p_environment, const Vector3 &p_world_position) = 0;
 	virtual int sdfgi_get_pending_region_count(const Ref<RenderSceneBuffers> &p_render_buffers) const = 0;
 	virtual AABB sdfgi_get_pending_region_bounds(const Ref<RenderSceneBuffers> &p_render_buffers, int p_region) const = 0;
@@ -240,6 +240,8 @@ public:
 	virtual void environment_set_ssr_roughness_quality(RSE::EnvironmentSSRRoughnessQuality p_quality) = 0;
 
 	// SSAO
+	Dictionary environment_get_unified_lighting_state(RID p_env) const;
+	void environment_set_unified_lighting(RID p_env, const Dictionary &p_options);
 	void environment_set_ssao(RID p_env, bool p_enable, float p_radius, float p_intensity, float p_power, float p_detail, float p_horizon, float p_sharpness, float p_light_affect, float p_ao_channel_affect);
 	bool environment_get_ssao_enabled(RID p_env) const;
 	float environment_get_ssao_radius(RID p_env) const;

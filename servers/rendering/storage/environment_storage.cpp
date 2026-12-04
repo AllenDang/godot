@@ -28,6 +28,7 @@
 /* SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.                 */
 /**************************************************************************/
 
+#include "core/config/project_settings.h"
 #include "environment_storage.h"
 
 #include "core/os/os.h"
@@ -890,6 +891,74 @@ float RendererEnvironmentStorage::environment_get_ssr_depth_tolerance(RID p_env)
 }
 
 // SSAO
+
+Dictionary RendererEnvironmentStorage::environment_get_unified_lighting_state(RID p_env) const {
+	const auto settings = environment_get_unified_lighting(p_env);
+	Dictionary state;
+	state[SNAME("screen_ao")] = settings.screen_ao;
+	state[SNAME("screen_bounce")] = settings.screen_bounce;
+	state[SNAME("screen_bent_normal")] = settings.screen_bent_normal;
+	state[SNAME("world_bounce")] = settings.world_bounce;
+	state[SNAME("voxel_visibility")] = settings.voxel_visibility;
+	state[SNAME("spatial_filter")] = settings.spatial_filter;
+	state[SNAME("temporal_filter")] = settings.temporal_filter;
+	state[SNAME("far_leaf_cutout")] = settings.far_leaf_cutout;
+	state[SNAME("capsule_shadows")] = settings.capsule_shadows;
+	state[SNAME("contact_shadows")] = settings.contact_shadows;
+	state[SNAME("local_reflections")] = settings.local_reflections;
+	state[SNAME("sky_reflections")] = settings.sky_reflections;
+	state[SNAME("directional_shadows")] = settings.directional_shadows;
+	state[SNAME("local_shadows")] = settings.local_shadows;
+	state[SNAME("area_shadows")] = settings.area_shadows;
+	state[SNAME("world_reflections")] = settings.world_reflections < 0 ? bool(GLOBAL_GET("rendering/reflections/world_space/enabled")) : settings.world_reflections != 0;
+	state[SNAME("world_rays")] = String::num_int64(settings.world_rays ? settings.world_rays : int(GLOBAL_GET("rendering/global_illumination/ange_unified/world_probe_ray_count")));
+	state[SNAME("world_refresh_frames")] = String::num_int64(settings.world_refresh_frames);
+	const char *tiers[] = { "low", "medium", "high" };
+	state[SNAME("screen_quality")] = tiers[settings.screen_quality];
+	int distribution = settings.cascade_distribution;
+	if (distribution < 0) {
+		distribution = bool(GLOBAL_GET("rendering/lights_and_shadows/directional_shadow/ange_unified_near_first")) ?
+				(bool(GLOBAL_GET("rendering/lights_and_shadows/directional_shadow/ange_unified_sdsm")) ? 2 : 1) : 0;
+	}
+	const char *distributions[] = { "regular", "near_first", "sdsm" };
+	state[SNAME("cascade_distribution")] = distributions[distribution];
+	return state;
+}
+
+RendererEnvironmentStorage::UnifiedLighting RendererEnvironmentStorage::environment_get_unified_lighting(RID p_env) const {
+	const Environment *env = environment_owner.get_or_null(p_env);
+	return env ? env->unified_lighting : UnifiedLighting();
+}
+
+void RendererEnvironmentStorage::environment_set_unified_lighting(RID p_env, const Dictionary &p_options) {
+	Environment *env = environment_owner.get_or_null(p_env);
+	ERR_FAIL_NULL(env);
+	UnifiedLighting next;
+	next.directional_shadows = p_options.get(SNAME("directional_shadows"), true);
+	next.local_shadows = p_options.get(SNAME("local_shadows"), true);
+	next.area_shadows = p_options.get(SNAME("area_shadows"), true);
+	next.sky_reflections = p_options.get(SNAME("sky_reflections"), true);
+	next.local_reflections = p_options.get(SNAME("local_reflections"), true);
+	next.screen_ao = p_options.get(SNAME("screen_ao"), true);
+	next.screen_bounce = p_options.get(SNAME("screen_bounce"), true);
+	next.screen_bent_normal = p_options.get(SNAME("screen_bent_normal"), true);
+	next.spatial_filter = p_options.get(SNAME("spatial_filter"), true);
+	next.temporal_filter = p_options.get(SNAME("temporal_filter"), true);
+	next.world_bounce = p_options.get(SNAME("world_bounce"), true);
+	next.voxel_visibility = p_options.get(SNAME("voxel_visibility"), true);
+	next.contact_shadows = p_options.get(SNAME("contact_shadows"), true);
+	next.far_leaf_cutout = p_options.get(SNAME("far_leaf_cutout"), true);
+	next.capsule_shadows = p_options.get(SNAME("capsule_shadows"), true);
+	if (p_options.has(SNAME("world_reflections"))) {
+		next.world_reflections = bool(p_options[SNAME("world_reflections")]);
+	}
+	next.screen_quality = CLAMP(int(p_options.get(SNAME("screen_quality"), 1)), 0, 2);
+	next.world_rays = int(p_options.get(SNAME("world_rays"), 0));
+	ERR_FAIL_COND(next.world_rays != 0 && next.world_rays != 32 && next.world_rays != 64);
+	next.world_refresh_frames = CLAMP(int(p_options.get(SNAME("world_refresh_frames"), 8)), 1, 64);
+	next.cascade_distribution = CLAMP(int(p_options.get(SNAME("cascade_distribution"), -1)), -1, 2);
+	env->unified_lighting = next;
+}
 
 void RendererEnvironmentStorage::environment_set_ssao(RID p_env, bool p_enable, float p_radius, float p_intensity, float p_power, float p_detail, float p_horizon, float p_sharpness, float p_light_affect, float p_ao_channel_affect) {
 	Environment *env = environment_owner.get_or_null(p_env);

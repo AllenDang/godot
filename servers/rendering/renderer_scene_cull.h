@@ -361,6 +361,7 @@ public:
 	};
 
 	int indexer_update_iterations = 0;
+	bool unified_lighting = false;
 	bool directional_shadow_near_first = false;
 	bool directional_shadow_sdsm = false;
 
@@ -1085,7 +1086,7 @@ public:
 	_FORCE_INLINE_ void _update_instance_lightmap_captures(Instance *p_instance) const;
 	void _unpair_instance(Instance *p_instance);
 
-	void _light_instance_setup_directional_shadow(int p_shadow_index, Instance *p_instance, const Transform3D p_cam_transform, const Projection &p_cam_projection, bool p_cam_orthogonal, bool p_cam_vaspect, const Vector2 *p_receiver_depths);
+	void _light_instance_setup_directional_shadow(int p_shadow_index, Instance *p_instance, const Transform3D p_cam_transform, const Projection &p_cam_projection, bool p_cam_orthogonal, bool p_cam_vaspect, bool p_near_first, const Vector2 *p_receiver_depths);
 
 	_FORCE_INLINE_ bool _light_instance_update_shadow(Instance *p_instance, const Transform3D p_cam_transform, const Projection &p_cam_projection, bool p_cam_orthogonal, bool p_cam_vaspect, RID p_shadow_atlas, Scenario *p_scenario, float p_screen_mesh_lod_threshold, uint32_t p_visible_layers = 0xFFFFFF);
 
@@ -1146,6 +1147,7 @@ public:
 	_FORCE_INLINE_ int _visibility_range_check(InstanceVisibilityData &r_vis_data, const Vector3 &p_camera_pos, uint64_t p_viewport_mask);
 
 	struct CullData {
+		bool local_reflections = true;
 		Cull *cull = nullptr;
 		Scenario *scenario = nullptr;
 		RID shadow_atlas;
@@ -1345,6 +1347,8 @@ public:
 	PASS1(environment_set_ssr_roughness_quality, RSE::EnvironmentSSRRoughnessQuality)
 
 	// SSAO
+	PASS1RC(Dictionary, environment_get_unified_lighting_state, RID)
+	PASS2(environment_set_unified_lighting, RID, const Dictionary &)
 	PASS10(environment_set_ssao, RID, bool, float, float, float, float, float, float, float, float)
 
 	PASS1RC(bool, environment_get_ssao_enabled, RID)

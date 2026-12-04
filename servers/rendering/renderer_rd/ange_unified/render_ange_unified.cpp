@@ -910,8 +910,16 @@ void RenderAngeUnified::_sample_shadow_depths(const Ref<RenderBufferDataAngeUnif
 
 /* Unified Pre-Opaque Orchestration: D32 Directional PSSM + Local Shadows + Z-Bin Light Grid + Hybrid GI */
 
-AABB RenderAngeUnified::get_world_probe_region(const Ref<RenderSceneBuffers> &p_buffers, RID p_scenario, uint32_t p_layers, const Vector3 &p_camera) {
-	return world_voxels.request_region(p_buffers->get_instance_id(), p_scenario, p_layers, p_camera, RSG::rasterizer->get_frame_number());
+AABB RenderAngeUnified::get_world_probe_region(const Ref<RenderSceneBuffers> &p_buffers, RID p_scenario, RID p_environment, uint32_t p_layers, const Vector3 &p_camera) {
+	const auto quality = RendererEnvironmentStorage::get_singleton()->environment_get_unified_lighting(p_environment);
+	const bool reflections = world_voxels.wants_reflections(quality.world_reflections) &&
+			(!is_environment(p_environment) || environment_get_reflection_source(p_environment) != RSE::ENV_REFLECTION_SOURCE_DISABLED);
+	if (!quality.voxel_visibility && !quality.world_bounce && !reflections) {
+		world_voxels.invalidate_for(p_buffers->get_instance_id());
+		return AABB();
+	}
+	return world_voxels.request_region(p_buffers->get_instance_id(), p_scenario, p_layers, p_camera,
+			RSG::rasterizer->get_frame_number(), quality.world_rays, quality.world_refresh_frames, reflections);
 }
 
 void RenderAngeUnified::_render_scene_shadows(RenderDataRD *p_render_data, RID p_primary_sun, const Vector3 &p_sun_direction) {
@@ -1027,7 +1035,7 @@ void RenderAngeUnified::_render_scene_shadows(RenderDataRD *p_render_data, RID p
 			page_instances.reset();
 		}
 		_render_shadow_process();
-		_render_shadow_end(p_render_data->render_buffers);
+		_render_shadow_end(p_render_data->render_buffers, RendererEnvironmentStorage::get_singleton()->environment_get_unified_lighting(p_render_data->environment).far_leaf_cutout);
 
 		if (want_rsm) {
 			hybrid_gi.mark_rsm_rendered(cam_xform.origin, p_sun_direction, rsm_proj, rsm_xform);
@@ -1040,6 +1048,7 @@ RenderAngeUnified::TileLightFeatures RenderAngeUnified::_build_unified_lighting_
 	RD *rd = RD::get_singleton();
 	const uint64_t frame = RSG::rasterizer->get_frame_number();
 
+	const auto quality = RendererEnvironmentStorage::get_singleton()->environment_get_unified_lighting(p_render_data->environment);
 	memset(&active_ubo_cpu, 0, sizeof(AngeUnifiedParamsUBO));
 	active_ubo_cpu.flat_reflection[0] = p_flat_reflection.r;
 	active_ubo_cpu.flat_reflection[1] = p_flat_reflection.g;
@@ -1054,7 +1063,7 @@ RenderAngeUnified::TileLightFeatures RenderAngeUnified::_build_unified_lighting_
 		}
 		// Cubemap faces may read a completed M2 volume from the same scenario.
 		// Screen histories and other reflection probes are never sources here.
-		if (p_is_reflection_probe && world_voxels.is_valid() && world_probe_atlas.is_valid() &&
+		if (p_is_reflection_probe && quality.world_bounce && world_voxels.is_valid() && world_probe_atlas.is_valid() &&
 				world_probe_environment == p_render_data->environment && world_probe_atlas == light_storage->reflection_probe_instance_get_atlas(p_render_data->reflection_probe)) {
 			RID probe = light_storage->reflection_probe_instance_get_probe(p_render_data->reflection_probe);
 			const uint32_t mask = light_storage->reflection_probe_get_cull_mask(probe);
@@ -1174,7 +1183,7 @@ RenderAngeUnified::TileLightFeatures RenderAngeUnified::_build_unified_lighting_
 
 	// 2. Collect Skinned Character Capsules (<= 16) for Grounded Shoe/Foot Ambient AO:
 	uint32_t capsule_count = 0;
-	for (uint32_t i = 0; i < p_render_data->instances->size() && capsule_count < ANGE_MAX_CAPSULE_SHADOWS; i++) {
+	for (uint32_t i = 0; quality.capsule_shadows && i < p_render_data->instances->size() && capsule_count < ANGE_MAX_CAPSULE_SHADOWS; i++) {
 		GeometryInstanceAngeUnified *inst = static_cast<GeometryInstanceAngeUnified *>((*p_render_data->instances)[i]);
 		if (inst->data->skeleton.is_valid()) {
 			const AABB &wb = inst->transformed_aabb;
@@ -1200,7 +1209,7 @@ RenderAngeUnified::TileLightFeatures RenderAngeUnified::_build_unified_lighting_
 	}
 	active_ubo_cpu.capsule_and_zbin_counts[0] = capsule_count;
 
-	_render_scene_shadows(p_render_data, primary_sun_instance, sun_dir_to_light);
+	_render_scene_shadows(p_render_data, quality.world_bounce ? primary_sun_instance : RID(), sun_dir_to_light);
 
 	if (p_render_data->render_sdfgi_region_count > 0) {
 		uint32_t sun_mask = 0;
@@ -1234,7 +1243,9 @@ RenderAngeUnified::TileLightFeatures RenderAngeUnified::_build_unified_lighting_
 
 	// 4. Update Zero-Bake Real-Time Hybrid GI (3-Cascade World Probes + Quarter-Res Screen Probes & Contact AO):
 	Color flat_ambient = p_default_bg_color.srgb_to_linear();
-	bool enable_gi = true;
+	const bool enable_gi = quality.world_bounce;
+	const bool world_reflections = world_voxels.wants_reflections(quality.world_reflections) &&
+			(!is_environment(p_render_data->environment) || environment_get_reflection_source(p_render_data->environment) != RSE::ENV_REFLECTION_SOURCE_DISABLED);
 	float ssao_radius = 1.35f;
 	float ssao_intensity = 1.35f;
 
@@ -1265,6 +1276,8 @@ RenderAngeUnified::TileLightFeatures RenderAngeUnified::_build_unified_lighting_
 			sun_illuminance,
 			flat_ambient,
 			flat_ambient,
+			quality,
+			world_reflections,
 			enable_gi,
 			ssao_radius,
 			ssao_intensity,
@@ -1273,10 +1286,12 @@ RenderAngeUnified::TileLightFeatures RenderAngeUnified::_build_unified_lighting_
 			p_rb_data->prev_frame_valid,
 			active_ubo_cpu,
 			current_screen_gi);
-	active_ubo_cpu.gi_cascade_scroll_offset[0][0] = world_voxels.is_valid() ? 1.0f : 0.0f;
-	active_ubo_cpu.gi_cascade_scroll_offset[0][1] = world_voxels.is_valid() && world_voxels.uses_reflections() && enable_gi &&
-			(!is_environment(p_render_data->environment) || environment_get_reflection_source(p_render_data->environment) != RSE::ENV_REFLECTION_SOURCE_DISABLED);
-	world_probe_gain = enable_gi ? active_ubo_cpu.gi_params0[0] : 0.0f;
+	active_ubo_cpu.gi_cascade_scroll_offset[0][0] = world_voxels.is_valid() && (quality.world_bounce || quality.voxel_visibility || world_reflections) ? 1.0f : 0.0f;
+	active_ubo_cpu.gi_cascade_scroll_offset[0][1] = world_voxels.is_valid() && world_reflections;
+	active_ubo_cpu.gi_cascade_scroll_offset[0][2] = float((!quality.screen_ao ? 1 : 0) |
+			(!quality.screen_bounce ? 2 : 0) | (!quality.screen_bent_normal ? 4 : 0) |
+			(!quality.world_bounce ? 8 : 0) | (!quality.voxel_visibility ? 16 : 0) | (!quality.contact_shadows ? 32 : 0));
+	world_probe_gain = quality.world_bounce ? active_ubo_cpu.gi_params0[0] : 0.0f;
 
 	rd->buffer_update(unified_params_ubo, 0, sizeof(AngeUnifiedParamsUBO), &active_ubo_cpu);
 	return lights;
@@ -1324,6 +1339,10 @@ void RenderAngeUnified::_render_scene(RenderDataRD *p_render_data, const Color &
 	const RSE::ViewportMSAA msaa = rb->get_msaa_3d();
 	const bool use_msaa = msaa != RSE::VIEWPORT_MSAA_DISABLED;
 
+	const auto quality = RendererEnvironmentStorage::get_singleton()->environment_get_unified_lighting(p_render_data->environment);
+	const uint32_t shadow_types = (uint32_t(quality.directional_shadows) << RSE::LIGHT_DIRECTIONAL) |
+			(uint32_t(quality.local_shadows) << RSE::LIGHT_OMNI) | (uint32_t(quality.local_shadows) << RSE::LIGHT_SPOT) |
+			(uint32_t(quality.local_shadows && quality.area_shadows) << RSE::LIGHT_AREA);
 	bool using_shadows = true;
 	if (is_reflection_probe) {
 		if (!RSG::light_storage->reflection_probe_renders_shadows(light_storage->reflection_probe_instance_get_probe(p_render_data->reflection_probe))) {
@@ -1370,7 +1389,7 @@ void RenderAngeUnified::_render_scene(RenderDataRD *p_render_data, const Color &
 
 	uint32_t directional_light_count = 0;
 	uint32_t positional_light_count = 0;
-	light_storage->update_light_buffers(p_render_data, *p_render_data->lights, p_render_data->scene_data->cam_transform, p_render_data->shadow_atlas, using_shadows, directional_light_count, positional_light_count, p_render_data->directional_light_soft_shadows);
+	light_storage->update_light_buffers(p_render_data, *p_render_data->lights, p_render_data->scene_data->cam_transform, p_render_data->shadow_atlas, using_shadows, directional_light_count, positional_light_count, p_render_data->directional_light_soft_shadows, shadow_types);
 	texture_storage->update_decal_buffer(*p_render_data->decals, p_render_data->scene_data->cam_transform);
 	p_render_data->directional_light_count = directional_light_count;
 
@@ -1537,7 +1556,7 @@ void RenderAngeUnified::_render_scene(RenderDataRD *p_render_data, const Color &
 		}
 		world_voxels.update_boundary(scene_state.uniform_buffers._get(0u), ambient_map, next_map.is_valid() ? next_map : ambient_map);
 	}
-	const TileLightFeatures tile_lights = _build_unified_lighting_and_shadows(p_render_data, rb_data, is_reflection_probe, p_default_bg_color, flat_reflection);
+	const TileLightFeatures tile_lights = _build_unified_lighting_and_shadows(p_render_data, rb_data, is_reflection_probe, p_default_bg_color, quality.sky_reflections ? flat_reflection : Color());
 
 	SceneShaderAngeUnified::ShaderSpecialization base_specialization = scene_shader.default_specialization;
 	{
@@ -1560,7 +1579,7 @@ void RenderAngeUnified::_render_scene(RenderDataRD *p_render_data, const Color &
 		}
 
 		base_specialization.scene_use_ambient_cubemap = use_ambient_cubemap;
-		base_specialization.scene_use_reflection_cubemap = use_reflection_cubemap;
+		base_specialization.scene_use_reflection_cubemap = quality.sky_reflections && use_reflection_cubemap;
 		base_specialization.scene_roughness_limiter_enabled = rb.is_valid() && screen_space_roughness_limiter_is_active();
 		base_specialization.luminance_multiplier = rb.is_valid() ? rb->get_luminance_multiplier() : 1.0f;
 	}
@@ -1597,7 +1616,7 @@ void RenderAngeUnified::_render_scene(RenderDataRD *p_render_data, const Color &
 		if (render_list[RENDER_LIST_OPAQUE].elements.size() > 0) {
 			RID rp_set = _setup_render_pass_uniform_set(RENDER_LIST_OPAQUE, p_render_data, is_multiview, radiance_texture, samplers, true);
 			RenderListParameters params(render_list[RENDER_LIST_OPAQUE].elements.ptr(), render_list[RENDER_LIST_OPAQUE].element_info.ptr(), render_list[RENDER_LIST_OPAQUE].elements.size(), reverse_cull, PASS_MODE_COLOR, rp_set, base_specialization, get_debug_draw_mode() == RSE::VIEWPORT_DEBUG_DRAW_WIREFRAME, Vector2(), p_render_data->scene_data->lod_distance_multiplier, p_render_data->scene_data->screen_mesh_lod_threshold, p_render_data->scene_data->view_count, 0, !is_reflection_probe);
-			params.allow_reflection_probes = !is_reflection_probe;
+			params.allow_reflection_probes = quality.local_reflections && !is_reflection_probe;
 			params.framebuffer_format = fb_fmt;
 			params.subpass = 0;
 			_render_list(dl, fb_fmt, &params, 0, params.element_count);
@@ -1605,7 +1624,7 @@ void RenderAngeUnified::_render_scene(RenderDataRD *p_render_data, const Color &
 		if (render_list[RENDER_LIST_CUSTOM_FORWARD].elements.size() > 0) {
 			RID rp_set = _setup_render_pass_uniform_set(RENDER_LIST_CUSTOM_FORWARD, p_render_data, is_multiview, radiance_texture, samplers, true);
 			RenderListParameters params(render_list[RENDER_LIST_CUSTOM_FORWARD].elements.ptr(), render_list[RENDER_LIST_CUSTOM_FORWARD].element_info.ptr(), render_list[RENDER_LIST_CUSTOM_FORWARD].elements.size(), reverse_cull, PASS_MODE_COLOR, rp_set, base_specialization, get_debug_draw_mode() == RSE::VIEWPORT_DEBUG_DRAW_WIREFRAME, Vector2(), p_render_data->scene_data->lod_distance_multiplier, p_render_data->scene_data->screen_mesh_lod_threshold, p_render_data->scene_data->view_count, 0, !is_reflection_probe);
-			params.allow_reflection_probes = !is_reflection_probe;
+			params.allow_reflection_probes = quality.local_reflections && !is_reflection_probe;
 			params.framebuffer_format = fb_fmt;
 			params.subpass = 0;
 			_render_list(dl, fb_fmt, &params, 0, params.element_count);
@@ -1616,7 +1635,7 @@ void RenderAngeUnified::_render_scene(RenderDataRD *p_render_data, const Color &
 		if (render_list[RENDER_LIST_ALPHA].elements.size() > 0) {
 			RID rp_set = _setup_render_pass_uniform_set(RENDER_LIST_ALPHA, p_render_data, is_multiview, radiance_texture, samplers, true);
 			RenderListParameters params(render_list[RENDER_LIST_ALPHA].elements.ptr(), render_list[RENDER_LIST_ALPHA].element_info.ptr(), render_list[RENDER_LIST_ALPHA].elements.size(), reverse_cull, PASS_MODE_COLOR_TRANSPARENT, rp_set, base_specialization, get_debug_draw_mode() == RSE::VIEWPORT_DEBUG_DRAW_WIREFRAME, Vector2(), p_render_data->scene_data->lod_distance_multiplier, p_render_data->scene_data->screen_mesh_lod_threshold, p_render_data->scene_data->view_count, 0, !is_reflection_probe);
-			params.allow_reflection_probes = !is_reflection_probe;
+			params.allow_reflection_probes = quality.local_reflections && !is_reflection_probe;
 			params.framebuffer_format = fb_fmt;
 			params.subpass = 0;
 			_render_list(dl, fb_fmt, &params, 0, params.element_count);
@@ -1673,7 +1692,7 @@ void RenderAngeUnified::_render_scene(RenderDataRD *p_render_data, const Color &
 		draw_list = RD::get_singleton()->draw_list_switch_to_next_pass();
 		if (render_list[RENDER_LIST_OPAQUE].elements.size() > 0) {
 			SceneShaderAngeUnified::ShaderSpecialization tile_spec = base_specialization;
-			const uint32_t probe_count = light_storage->get_reflection_probe_count();
+			const uint32_t probe_count = quality.local_reflections ? light_storage->get_reflection_probe_count() : 0;
 			tile_spec.reflection_probes = SceneShaderAngeUnified::shader_count_for(probe_count);
 			tile_spec.use_light_soft_shadows = true;
 			tile_spec.use_light_projector = tile_lights.projector;
@@ -2160,7 +2179,7 @@ void RenderAngeUnified::_render_shadow_process() {
 	}
 }
 
-void RenderAngeUnified::_render_shadow_end(Ref<RenderSceneBuffersRD> p_rb) {
+void RenderAngeUnified::_render_shadow_end(Ref<RenderSceneBuffersRD> p_rb, bool p_far_leaf_cutout) {
 	RD *rd = RD::get_singleton();
 	const bool has_flora_shadow = p_rb.is_valid() && p_rb->is_flora_tile_vis_active() && p_rb->get_flora_shadow_callback().is_valid();
 
@@ -2179,7 +2198,12 @@ void RenderAngeUnified::_render_shadow_end(Ref<RenderSceneBuffersRD> p_rb) {
 			params.framebuffer_format = fb_format;
 			RD::DrawListID dl = rd->draw_list_begin(sp.framebuffer, sp.clear_depth ? RD::DRAW_CLEAR_DEPTH : RD::DRAW_DEFAULT_ALL, Vector<Color>(), 0.0f, 0, sp.rect);
 			_render_list(dl, fb_format, &params, 0, params.element_count);
-			p_rb->get_flora_shadow_callback().call(int64_t(dl), int64_t(fb_format), sp.cascade_index, sp.rect, sp.projection, sp.transform, sp.zfar);
+			const Callable &callback = p_rb->get_flora_shadow_callback();
+			if (!p_far_leaf_cutout && sp.cascade_index > 0 && callback.get_argument_count() == 8) {
+				callback.call(int64_t(dl), int64_t(fb_format), sp.cascade_index, sp.rect, sp.projection, sp.transform, sp.zfar, false);
+			} else {
+				callback.call(int64_t(dl), int64_t(fb_format), sp.cascade_index, sp.rect, sp.projection, sp.transform, sp.zfar);
+			}
 			rd->draw_list_end();
 		} else {
 			_render_list_with_draw_list(&params, sp.framebuffer, sp.clear_depth ? RD::DRAW_CLEAR_DEPTH : RD::DRAW_DEFAULT_ALL, Vector<Color>(), 0.0f, 0, sp.rect);

@@ -12,6 +12,7 @@
 #include "servers/rendering/renderer_rd/shaders/ange_unified/gi_screen_denoise.glsl.gen.h"
 #include "servers/rendering/renderer_rd/shaders/ange_unified/gi_screen_probes.glsl.gen.h"
 #include "servers/rendering/renderer_rd/storage_rd/render_scene_buffers_rd.h"
+#include "servers/rendering/storage/environment_storage.h"
 #include "servers/rendering/rendering_device.h"
 
 namespace RendererSceneRenderImplementation {
@@ -25,6 +26,7 @@ struct ScreenGIHistory {
 	Projection filtered_projection;
 	Transform3D filtered_camera;
 	uint32_t ping = 0;
+	uint32_t filter_signature = 0;
 	bool valid = false;
 };
 
@@ -67,14 +69,14 @@ private:
 
 	GiHizPyramidShaderRD pyramid_shader;
 	RID pyramid_version;
-	RID pyramid_pipeline;
+	RID pyramid_pipeline[2];
 	GiScreenDenoiseShaderRD denoise_shader;
 	RID denoise_version;
-	RID denoise_pipeline;
+	RID denoise_pipeline[2];
 
 	GiScreenProbesShaderRD screen_shader;
 	RID screen_shader_version;
-	RID screen_pipeline;
+	RID screen_pipeline[2];
 	RID screen_params_ubo;
 
 	RID linear_sampler;
@@ -100,7 +102,9 @@ public:
 			const Color &p_sun_illuminance,
 			const Color &p_sky_zenith,
 			const Color &p_sky_ground,
-			bool p_enable_gi,
+			const RendererEnvironmentStorage::UnifiedLighting &p_quality,
+		bool p_world_reflections,
+		bool p_enable_gi,
 			float p_ssao_radius,
 			float p_ssao_intensity,
 			RID p_prev_color_tex,

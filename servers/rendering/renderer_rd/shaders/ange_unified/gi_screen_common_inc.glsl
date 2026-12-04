@@ -11,7 +11,11 @@ layout(set = 0, binding = 4, std140) uniform ScreenGiParams {
 	int max_lod;
 	vec2 resolved_uv_offset;
 	int history_valid;
-	float padding;
+	int slice_count;
+	int step_count;
+	int use_bent;
+	int use_spatial_filter;
+	int padding;
 } params;
 
 const float SKY_DEPTH = 1e6;

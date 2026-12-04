@@ -9,10 +9,16 @@
 #include "gi_screen_common_inc.glsl"
 
 layout(local_size_x = 8, local_size_y = 8) in;
+#ifdef AO_ONLY
+layout(r32f, set = 0, binding = 0) uniform writeonly image2D dst_gi;
+#else
 layout(rgba16f, set = 0, binding = 0) uniform writeonly image2D dst_gi;
 layout(set = 0, binding = 1) uniform sampler2D prev_color_mip_tex;
+#endif
 layout(set = 0, binding = 2) uniform sampler2D linear_depth;
+#ifndef AO_ONLY
 layout(rgba8_snorm, set = 0, binding = 3) uniform writeonly image2D dst_bent;
+#endif
 
 const float PI = 3.14159265359;
 
@@ -97,8 +103,12 @@ void main() {
 	}
 	float depth = texelFetch(linear_depth, p, 0).r;
 	if (depth >= SKY_DEPTH) {
+#ifdef AO_ONLY
+		imageStore(dst_gi, p, vec4(1));
+#else
 		imageStore(dst_gi, p, vec4(0, 0, 0, 1));
 		imageStore(dst_bent, p, vec4(0, 1, 0, 1));
+#endif
 		return;
 	}
 	vec2 uv = (vec2(p) + 0.5) / vec2(size);
@@ -116,8 +126,8 @@ void main() {
 	float open_sum = 0.0, measure = 0.0;
 	vec3 bounce = vec3(0), moment = vec3(0);
 	vec2 sky = vec2(0);
-	for (int slice = 0; slice < 3; slice++) {
-		float phi = (float(slice) + noise.x) * (PI / 3.0);
+	for (int slice = 0; slice < params.slice_count; slice++) {
+		float phi = (float(slice) + noise.x) * (PI / float(params.slice_count));
 		vec3 axis = vec3(cos(phi), sin(phi), 0);
 		vec3 tangent = normalize(axis - view * dot(axis, view));
 		vec3 plane_n = cross(tangent, view);
@@ -136,9 +146,9 @@ void main() {
 		float slice_weight = slice_norm * normal_length;
 		measure += slice_weight;
 		uint slice_mask = 0u;
-		[[dont_unroll]] for (int s = 0; s < 4; s++) {
+		[[dont_unroll]] for (int s = 0; s < params.step_count; s++) {
 			float jitter = fract(noise.y + float(slice + 3 * s) * 0.618033989);
-			float t = (float(s) + jitter) * 0.25;
+			float t = (float(s) + jitter) / float(params.step_count);
 			vec2 offset = axis.xy * uv_per_meter * (radius * t * t + footprint);
 			int lod = int(clamp(floor(log2(max(length(offset * vec2(size)), 1.0)) - 2.0), 0.0, float(params.max_lod)));
 			ivec2 mip_size = textureSize(linear_depth, lod);
@@ -168,25 +178,35 @@ void main() {
 				uint sector_mask = pack_sector_mask(interval, dither);
 				uint new_bits = sector_mask & ~slice_mask;
 				slice_mask |= sector_mask;
+#ifndef AO_ONLY
 				if (new_bits != 0u && params.feedback_gain > 0.0) {
 					vec3 hit_n = depth_normal(linear_depth, q, lod, hit);
 					float facing = max(dot(hit_n, -dir), 0.0);
 					bounce += texelFetch(prev_color_mip_tex, q, lod).rgb *
 							(float(bitCount(new_bits)) / 32.0 * slice_weight * facing * w);
 				}
+#endif
 			}
 			if (slice_mask == 0xFFFFFFFFu) {
 				break;
 			}
 		}
 		open_sum += (1.0 - float(bitCount(slice_mask)) / 32.0) * slice_weight;
-		integrate_open_directions(slice_mask, view, tangent, n, cn, sn, edge, inv_norm, dither, slice_weight, moment, sky);
+#ifndef AO_ONLY
+		if (params.use_bent != 0) {
+			integrate_open_directions(slice_mask, view, tangent, n, cn, sn, edge, inv_norm, dither, slice_weight, moment, sky);
+		}
+#endif
 	}
 	float visibility = open_sum / max(measure, 1e-5);
 	float ao = clamp(visibility, 0.04, 1.0);
+#ifdef AO_ONLY
+	imageStore(dst_gi, p, vec4(ao));
+#else
 	// Limit near-field response to the blocked measure after applying the AO floor.
 	float gain = params.feedback_gain * min(1.0, (1.0 - ao) / max(1.0 - visibility, 1e-5));
 	vec3 bent = visibility < 1.0 && length(moment) > 1e-4 ? normalize(moment) : normalize(mat3(params.camera_to_world) * normal);
 	imageStore(dst_gi, p, vec4(bounce * (gain / max(measure, 1e-5)), ao));
-	imageStore(dst_bent, p, vec4(bent, sky.y > 0.0 ? sky.x / sky.y : visibility));
+	imageStore(dst_bent, p, vec4(bent, params.use_bent == 0 ? 1.0 : (sky.y > 0.0 ? sky.x / sky.y : visibility)));
+#endif
 }

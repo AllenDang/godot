@@ -31,13 +31,20 @@ class WorldVoxelGI {
 	uint32_t layers = 0;
 	uint64_t last_refresh = 0;
 	bool valid = false;
+	bool default_reflections = false;
+	uint32_t default_rays = 32;
+	uint32_t active_rays = 0;
+	int ray_variant = 0;
+	void set_probe_rays(uint32_t p_rays);
 	bool reflections_enabled = false;
 
 public:
 	void initialize(bool p_array_sky);
+	bool wants_reflections(int p_requested) const { return p_requested < 0 ? default_reflections : p_requested != 0; }
+	void invalidate_for(ObjectID p_owner) { if (owner == p_owner) { valid = false; } }
 	void update_boundary(RID p_camera, RID p_sky, RID p_next_sky);
 	void free();
-	AABB request_region(ObjectID p_owner, RID p_scenario, uint32_t p_layers, const Vector3 &p_camera, uint64_t p_frame);
+	AABB request_region(ObjectID p_owner, RID p_scenario, uint32_t p_layers, const Vector3 &p_camera, uint64_t p_frame, int p_rays, uint32_t p_refresh_frames, bool p_reflections);
 	void begin_capture(const RenderDataRD *p_data, const Vector3 &p_sun_direction, const Color &p_sun_power, uint32_t p_sun_mask, bool p_physical_units);
 	void integrate();
 	RID get_framebuffer() const { return framebuffer; }

@@ -37,6 +37,7 @@
 #include "core/object/worker_thread_pool.h"
 #include "core/os/os.h"
 #include "servers/rendering/rendering_light_culler.h"
+#include "servers/rendering/storage/environment_storage.h"
 #include "servers/rendering/rendering_server.h"
 #include "servers/rendering/rendering_server_default.h"
 
@@ -2141,7 +2142,7 @@ void RendererSceneCull::_update_instance_lightmap_captures(Instance *p_instance)
 	geom->geometry_instance->set_lightmap_capture(p_instance->lightmap_sh.ptr());
 }
 
-void RendererSceneCull::_light_instance_setup_directional_shadow(int p_shadow_index, Instance *p_instance, const Transform3D p_cam_transform, const Projection &p_cam_projection, bool p_cam_orthogonal, bool p_cam_vaspect, const Vector2 *p_receiver_depths) {
+void RendererSceneCull::_light_instance_setup_directional_shadow(int p_shadow_index, Instance *p_instance, const Transform3D p_cam_transform, const Projection &p_cam_projection, bool p_cam_orthogonal, bool p_cam_vaspect, bool p_near_first, const Vector2 *p_receiver_depths) {
 	InstanceLightData *light = static_cast<InstanceLightData *>(p_instance->base_data);
 
 	Transform3D light_transform = p_instance->transform;
@@ -2184,7 +2185,7 @@ void RendererSceneCull::_light_instance_setup_directional_shadow(int p_shadow_in
 	for (int i = 1; i < splits; i++) {
 		if (use_distribution) {
 			distances[i] = receiver_near * Math::pow(receiver_far / receiver_near, real_t(i) / splits);
-		} else if (directional_shadow_near_first && !p_cam_orthogonal && min_distance > 0.0) {
+		} else if (p_near_first && !p_cam_orthogonal && min_distance > 0.0) {
 			// Practical PSSM split: distribute resolution between near detail and far coverage.
 			const real_t u = real_t(i) / splits;
 			const real_t linear_split = min_distance + range * u;
@@ -2972,7 +2973,7 @@ void RendererSceneCull::_scene_cull(CullData &cull_data, InstanceCullResult &cul
 					}
 
 				} else if (base_type == RSE::INSTANCE_REFLECTION_PROBE) {
-					if (cull_data.render_reflection_probe != idata.instance) {
+					if (cull_data.local_reflections && cull_data.render_reflection_probe != idata.instance) {
 						//avoid entering The Matrix
 
 						if ((idata.flags & InstanceData::FLAG_REFLECTION_PROBE_DIRTY) || RSG::light_storage->reflection_probe_instance_needs_redraw(RID::from_uint64(idata.instance_data_rid))) {
@@ -3336,6 +3337,8 @@ void RendererSceneCull::_scene_particles_set_view_axis(RID p_particles, const Ve
 }
 
 void RendererSceneCull::_render_scene(const RendererSceneRender::CameraData *p_camera_data, const Ref<RenderSceneBuffers> &p_render_buffers, RID p_environment, RID p_force_camera_attributes, RID p_compositor, uint32_t p_visible_layers, RID p_scenario, RID p_viewport, RID p_shadow_atlas, RID p_reflection_probe, int p_reflection_probe_pass, float p_screen_mesh_lod_threshold, float p_window_output_max_value, bool p_using_shadows, RenderingServerTypes::RenderInfo *r_render_info) {
+	const auto quality = unified_lighting ? RendererEnvironmentStorage::get_singleton()->environment_get_unified_lighting(p_environment) : RendererEnvironmentStorage::UnifiedLighting();
+
 	Instance *render_reflection_probe = instance_owner.get_or_null(p_reflection_probe); //if null, not rendering to it
 
 	// Prepare the light - camera volume culling system.
@@ -3414,7 +3417,7 @@ void RendererSceneCull::_render_scene(const RendererSceneRender::CameraData *p_c
 			//check shadow..
 
 			if (light) {
-				if (p_using_shadows && p_shadow_atlas.is_valid() && RSG::light_storage->light_has_shadow(E->base) && !(RSG::light_storage->light_get_type(E->base) == RSE::LIGHT_DIRECTIONAL && RSG::light_storage->light_directional_get_sky_mode(E->base) == RSE::LIGHT_DIRECTIONAL_SKY_MODE_SKY_ONLY)) {
+				if (p_using_shadows && quality.directional_shadows && p_shadow_atlas.is_valid() && RSG::light_storage->light_has_shadow(E->base) && !(RSG::light_storage->light_get_type(E->base) == RSE::LIGHT_DIRECTIONAL && RSG::light_storage->light_directional_get_sky_mode(E->base) == RSE::LIGHT_DIRECTIONAL_SKY_MODE_SKY_ONLY)) {
 					lights_with_shadow.push_back(E);
 				}
 				//add to list
@@ -3424,9 +3427,12 @@ void RendererSceneCull::_render_scene(const RendererSceneRender::CameraData *p_c
 
 		RSG::light_storage->set_directional_shadow_count(lights_with_shadow.size());
 
+		const int distribution = quality.cascade_distribution;
+		const bool near_first = distribution < 0 ? directional_shadow_near_first : distribution != 0;
+		const bool sdsm = distribution < 0 ? directional_shadow_sdsm : distribution == 2;
 		Vector2 receiver_depths;
 		const Vector2 *receiver_distribution = nullptr;
-		if (directional_shadow_sdsm && p_reflection_probe.is_null() && !p_camera_data->is_orthogonal && p_camera_data->view_count == 1 &&
+		if (sdsm && p_reflection_probe.is_null() && !p_camera_data->is_orthogonal && p_camera_data->view_count == 1 &&
 				p_camera_data->main_projection[2].x == 0.0 && p_camera_data->main_projection[2].y == 0.0) {
 			for (Instance *light : lights_with_shadow) {
 				if (RSG::light_storage->light_directional_get_shadow_mode(light->base) == RSE::LIGHT_DIRECTIONAL_SHADOW_PARALLEL_4_SPLITS) {
@@ -3437,7 +3443,7 @@ void RendererSceneCull::_render_scene(const RendererSceneRender::CameraData *p_c
 			}
 		}
 		for (int i = 0; i < lights_with_shadow.size(); i++) {
-			_light_instance_setup_directional_shadow(i, lights_with_shadow[i], p_camera_data->main_transform, p_camera_data->main_projection, p_camera_data->is_orthogonal, p_camera_data->vaspect, receiver_distribution);
+			_light_instance_setup_directional_shadow(i, lights_with_shadow[i], p_camera_data->main_transform, p_camera_data->main_projection, p_camera_data->is_orthogonal, p_camera_data->vaspect, near_first, receiver_distribution);
 		}
 	}
 
@@ -3464,7 +3470,7 @@ void RendererSceneCull::_render_scene(const RendererSceneRender::CameraData *p_c
 			}
 
 			cull.sdfgi.region_count = pending_region_count;
-			const AABB probe_region = scene_render->get_world_probe_region(p_render_buffers, p_scenario, p_visible_layers, camera_position);
+			const AABB probe_region = scene_render->get_world_probe_region(p_render_buffers, p_scenario, p_environment, p_visible_layers, camera_position);
 			if (probe_region.has_volume()) {
 				DEV_ASSERT(pending_region_count == 0);
 				cull.sdfgi.world_probe_region = true;
@@ -3488,7 +3494,8 @@ void RendererSceneCull::_render_scene(const RendererSceneRender::CameraData *p_c
 		//prepare for eventual thread usage
 		cull_data.cull = &cull;
 		cull_data.scenario = scenario;
-		cull_data.shadow_atlas = p_shadow_atlas;
+		cull_data.shadow_atlas = quality.local_shadows ? p_shadow_atlas : RID();
+		cull_data.local_reflections = quality.local_reflections;
 		cull_data.cam_transform = p_camera_data->main_transform;
 		cull_data.visible_layers = p_visible_layers;
 		cull_data.render_reflection_probe = render_reflection_probe;
@@ -3560,7 +3567,7 @@ void RendererSceneCull::_render_scene(const RendererSceneRender::CameraData *p_c
 		for (uint32_t i = 0; i < (uint32_t)scene_cull_result.lights.size(); i++) {
 			Instance *ins = scene_cull_result.lights[i];
 
-			if (!p_shadow_atlas.is_valid()) {
+			if (!quality.local_shadows || (!quality.area_shadows && RSG::light_storage->light_get_type(ins->base) == RSE::LIGHT_AREA) || !p_shadow_atlas.is_valid()) {
 				continue;
 			}
 
@@ -4549,7 +4556,8 @@ RendererSceneCull *RendererSceneCull::singleton = nullptr;
 
 void RendererSceneCull::set_scene_render(RendererSceneRender *p_scene_render) {
 	scene_render = p_scene_render;
-	directional_shadow_near_first = OS::get_singleton()->get_current_rendering_method() == "ange_unified" && bool(GLOBAL_GET("rendering/lights_and_shadows/directional_shadow/ange_unified_near_first"));
+	unified_lighting = OS::get_singleton()->get_current_rendering_method() == "ange_unified";
+	directional_shadow_near_first = unified_lighting && bool(GLOBAL_GET("rendering/lights_and_shadows/directional_shadow/ange_unified_near_first"));
 	directional_shadow_sdsm = directional_shadow_near_first && bool(GLOBAL_GET("rendering/lights_and_shadows/directional_shadow/ange_unified_sdsm"));
 	geometry_instance_pair_mask = scene_render->geometry_instance_get_pair_mask();
 }

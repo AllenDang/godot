@@ -8,9 +8,13 @@
 
 layout(local_size_x = 8, local_size_y = 8) in;
 layout(set = 0, binding = 0, r32f) uniform writeonly image2D dst_depth;
+#ifndef DEPTH_ONLY
 layout(set = 0, binding = 1, rgba16f) uniform writeonly image2D dst_color;
+#endif
 layout(set = 0, binding = 2) uniform sampler2D src_depth;
+#ifndef DEPTH_ONLY
 layout(set = 0, binding = 3) uniform sampler2D src_color;
+#endif
 layout(push_constant, std430) uniform PyramidPush { ivec4 level; } pc;
 
 void main() {
@@ -33,7 +37,9 @@ void main() {
 	}
 	if (first ? closest <= 1e-5 : closest >= SKY_DEPTH) {
 		imageStore(dst_depth, p, vec4(SKY_DEPTH));
+#ifndef DEPTH_ONLY
 		imageStore(dst_color, p, vec4(0));
+#endif
 		return;
 	}
 	float nearest_depth = closest;
@@ -41,6 +47,8 @@ void main() {
 		nearest_depth = -(params.inv_proj[2][2] * closest + params.inv_proj[3][2]) /
 				(params.inv_proj[2][3] * closest + params.inv_proj[3][3]);
 	}
+	imageStore(dst_depth, p, vec4(nearest_depth));
+#ifndef DEPTH_ONLY
 	// Keep radiance on the same depth layer as the conservative hit. A bright
 	// background must not be averaged into a foreground column at coarse LODs.
 	float depth_limit = nearest_depth * 1.04;
@@ -71,6 +79,6 @@ void main() {
 			weight += w;
 		}
 	}
-	imageStore(dst_depth, p, vec4(nearest_depth));
 	imageStore(dst_color, p, vec4(sum / max(weight, 1e-8), 1));
+#endif
 }

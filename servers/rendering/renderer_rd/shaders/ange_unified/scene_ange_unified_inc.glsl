@@ -471,6 +471,20 @@ layout(set = 1, binding = 29, std140) uniform AngeUnifiedParamsBlock {
 ange_unified_block;
 #define ange_unified ange_unified_block.data
 
+// Disabled features in a reserved component of the clipmap parameters.
+// Zero preserves the default path, including reflection-probe capture.
+const uint ANGE_NO_SCREEN_AO = 1u;
+const uint ANGE_NO_SCREEN_BOUNCE = 2u;
+const uint ANGE_NO_SCREEN_BENT = 4u;
+const uint ANGE_NO_WORLD_BOUNCE = 8u;
+const uint ANGE_NO_VOXEL_VISIBILITY = 16u;
+const uint ANGE_NO_CONTACT_SHADOW = 32u;
+
+bool ange_lighting_disabled(uint mask) {
+	return (uint(ange_unified.gi_cascade_scroll_offset[0].z) & mask) == mask;
+}
+
+
 layout(set = 1, binding = 32) uniform texture3D gi_irradiance_l0;
 layout(set = 1, binding = 33) uniform texture3D gi_direction_l1;
 layout(set = 1, binding = 34) uniform texture2D gi_screen_short_range;

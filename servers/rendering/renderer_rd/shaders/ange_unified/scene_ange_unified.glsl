@@ -1661,7 +1661,7 @@ void main() {
 #endif
 
 #ifndef USE_LIGHTMAP
-		if (ange_unified.gi_sky_ambient_top.w > 0.5) {
+		if (ange_unified.gi_sky_ambient_top.w > 0.5 || ange_lighting_disabled(ANGE_NO_WORLD_BOUNCE)) {
 		vec3 gi_irr_fwd;
 		vec3 gi_bn_fwd;
 		float gi_sky_vis_fwd;
@@ -1687,6 +1687,9 @@ void main() {
 			base_amb_fwd = mix(flat_amb_fwd, oct_amb_fwd * scene_data.ambient_light_color_energy.a, scene_data.ambient_color_sky_mix);
 			vec3 col_ao_fwd = mix(vec3(gi_scalar_ao_fwd), ange_multi_bounce_ao(gi_scalar_ao_fwd, vec3(albedo)), ange_unified.gi_params0.y);
 			gi_irr_fwd += ange_sky_irradiance(base_amb_fwd, gi_sky_vis_fwd, aperture) * col_ao_fwd;
+		} else if (ange_lighting_disabled(ANGE_NO_WORLD_BOUNCE) && bool(scene_data.flags & SCENE_DATA_FLAGS_USE_AMBIENT_LIGHT)) {
+			vec3 colored_ao = mix(vec3(gi_scalar_ao_fwd), ange_multi_bounce_ao(gi_scalar_ao_fwd, vec3(albedo)), ange_unified.gi_params0.y);
+			gi_irr_fwd += ange_sky_irradiance(scene_data.ambient_light_color_energy.rgb, gi_sky_vis_fwd, aperture) * colored_ao;
 		}
 		ambient_light = hvec3(gi_irr_fwd);
 		ao = half(gi_scalar_ao_fwd);
@@ -1717,7 +1720,7 @@ void main() {
 	}
 	// Probe capture has no screen GI. Fade the same six world lobes used by
 	// the main camera into the native environment at the volume boundary.
-	if (ange_unified.gi_sky_ambient_top.w == 0.0 && ange_unified.gi_cascade_scroll_offset[0].x > 0.5) {
+	if (ange_unified.gi_sky_ambient_top.w == 0.0 && !ange_lighting_disabled(ANGE_NO_WORLD_BOUNCE) && ange_unified.gi_cascade_scroll_offset[0].x > 0.5) {
 		vec4 origin = ange_unified.gi_cascade_origin_inv_step[0];
 		vec3 uvw = (world_pos_fwd - origin.xyz) * origin.w / vec3(32, 16, 32);
 		vec3 edge = abs(2.0 * uvw - 1.0);
