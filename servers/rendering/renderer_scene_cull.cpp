@@ -2197,7 +2197,7 @@ void RendererSceneCull::_light_instance_setup_directional_shadow(int p_shadow_in
 
 	distances[splits] = max_distance;
 	// The extruded caster cull and the atlas must follow the same receiver partitions.
-	light_culler->prepare_directional_light(p_instance, p_shadow_index, request_distribution ? distances : nullptr);
+	light_culler->prepare_directional_light(p_instance, p_shadow_index, distances);
 
 	const Size2i tile_extent = use_distribution ? RSG::light_storage->get_directional_light_shadow_extent(light->instance) : Size2i();
 	const real_t texture_size = use_distribution ? MIN(tile_extent.x, tile_extent.y) : RSG::light_storage->get_directional_light_shadow_size(light->instance);

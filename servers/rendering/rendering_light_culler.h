@@ -86,7 +86,6 @@ private:
 			angle = 0.0f;
 			range = FLT_MAX;
 			cascade_count = 0;
-			cascade_splits[0] = cascade_splits[1] = cascade_splits[2] = 0;
 			blend_splits = false;
 		}
 
@@ -102,7 +101,6 @@ private:
 		Vector2 area_size; // For area light.
 
 		int cascade_count;
-		float cascade_splits[3]; // Max 4 cascades, which only has 3 splits.
 		bool blend_splits;
 	};
 
@@ -160,7 +158,7 @@ public:
 
 	// Directional lights are prepared in advance, and can be culled multithreaded chopping and changing between
 	// different directional_light_id.
-	void prepare_directional_light(const RendererSceneCull::Instance *p_instance, int32_t p_directional_light_id, const real_t *p_distances = nullptr);
+	void prepare_directional_light(const RendererSceneCull::Instance *p_instance, int32_t p_directional_light_id, const real_t *p_distances);
 
 	// Return false if the instance is to be culled.
 	bool cull_directional_light(const RendererSceneCull::InstanceBounds &p_bound, int32_t p_directional_light_id, int32_t p_cascade);
@@ -262,7 +260,6 @@ private:
 		LocalVector<DirectionalCullPlanes> directional_cull_planes;
 
 		Transform3D camera_transform;
-		Projection camera_projection;
 
 		// Single threaded cull planes for regular lights
 		// (OMNI, SPOT). These lights reuse the same set of cull plane data.
