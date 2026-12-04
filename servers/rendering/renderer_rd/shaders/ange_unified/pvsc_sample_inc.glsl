@@ -45,6 +45,7 @@ float ange_sample_directional_pcss(
 		float z_range,
 		vec4 split_offsets,
 		float cone_radius,
+		float filter_scale,
 		float taa_frame_count,
 		uvec2 atlas_tile, uint cascade) {
 	vec2 pos = coord.xy;
@@ -80,31 +81,26 @@ float ange_sample_directional_pcss(
 
 	if (cone_radius <= 0.0) {
 		vec2 uv = clamp(pos, tile_min, tile_max);
-		bool reconstruct = sdsm && sc_directional_soft_shadow_samples() > 0u;
-		float center = 0.0;
-		if (!reconstruct) {
-			center = texture(sampler2DShadow(shadow_tex, shadow_sampler), vec3(uv, depth));
-			if (sc_directional_soft_shadow_samples() == 0u || center <= 0.0 || center >= 1.0) {
-				return center;
-			}
+		if (sc_directional_soft_shadow_samples() == 0u || filter_scale <= 1e-4) {
+			return texture(sampler2DShadow(shadow_tex, shadow_sampler), vec3(uv, depth));
 		}
 
-		// Reconstruct the contour only where the hardware PCF footprint straddles it.
-		// A separable three-texel box has four phase-dependent weights per axis.
-		// Group the two left and two right weights into hardware bilinear lookups.
+		// Integrate [wing, 1, wing] along each atlas axis. Group adjacent weights
+		// into bilinear comparisons so both sides of an edge get the same filter.
+		float wing = sdsm ? 1.0 : min(0.125 * filter_scale, 0.5);
 		vec2 grid = uv / px_size - 0.5;
 		vec2 phase = fract(grid);
 		vec2 origin = (floor(grid) + 0.5) * px_size;
-		vec2 right_weight = 1.0 + phase;
-		vec2 lo = clamp(origin - (1.0 - phase) / (2.0 - phase) * px_size, tile_min, tile_max);
-		vec2 hi = clamp(origin + (1.0 + phase / right_weight) * px_size, tile_min, tile_max);
-		right_weight *= 1.0 / 3.0;
+		vec2 right_weight = wing + phase;
+		vec2 lo = clamp(origin - wing * (1.0 - phase) / (wing + (1.0 - phase)) * px_size, tile_min, tile_max);
+		vec2 hi = clamp(origin + (1.0 + wing * phase / right_weight) * px_size, tile_min, tile_max);
+		right_weight /= 1.0 + 2.0 * wing;
 		vec4 taps = vec4(texture(sampler2DShadow(shadow_tex, shadow_sampler), vec3(lo, depth)),
 				texture(sampler2DShadow(shadow_tex, shadow_sampler), vec3(hi.x, lo.y, depth)),
 				texture(sampler2DShadow(shadow_tex, shadow_sampler), vec3(lo.x, hi.y, depth)),
 				texture(sampler2DShadow(shadow_tex, shadow_sampler), vec3(hi, depth)));
 		float coverage = mix(mix(taps.x, taps.y, right_weight.x), mix(taps.z, taps.w, right_weight.x), right_weight.y);
-		if (reconstruct) {
+		if (sdsm) {
 			// Fit the tangent from the four integrated quadrant comparisons. Extra
 			// samples follow the silhouette; its cross-edge footprint stays narrow.
 			vec2 gradient = vec2(mix(taps.y - taps.x, taps.w - taps.z, right_weight.y),
@@ -120,12 +116,7 @@ float ange_sample_directional_pcss(
 			}
 			return smoothstep(0.12, 0.88, coverage);
 		}
-		float darkest = min(min(taps.x, taps.y), min(taps.z, taps.w));
-		float brightest = max(max(taps.x, taps.y), max(taps.z, taps.w));
-		// Keep the original coverage where the stencil sees a narrow caster or gap.
-		float edge = smoothstep(0.45, 0.85, brightest - darkest);
-		float confidence = smoothstep(0.0, 0.18, min(center, 1.0 - center)) * edge;
-		return mix(center, smoothstep(0.29, 0.71, coverage), confidence);
+		return coverage;
 	}
 
 	float ang = (ange_shadow_ign(gl_FragCoord.xy, taa_frame_count) - 0.5) * 0.5235988;
@@ -232,6 +223,7 @@ float ange_eval_directional_pssm_shadow(uint i, vec3 vertex, vec3 bias_normal, f
 			cascade_z_range,
 			directional_lights.data[i].shadow_split_offsets,
 			cone_radius,
+			directional_lights.data[i].soft_shadow_scale,
 			taa_frame_count, directional_lights.data[i].atlas_tile, cascade);
 
 	if (sc_directional_light_blend_split(i)) {
@@ -272,6 +264,7 @@ float ange_eval_directional_pssm_shadow(uint i, vec3 vertex, vec3 bias_normal, f
 					z_range2,
 					directional_lights.data[i].shadow_split_offsets,
 					cone_radius,
+					directional_lights.data[i].soft_shadow_scale,
 					taa_frame_count, directional_lights.data[i].atlas_tile, cascade + 1u);
 			shadow = mix(shadow, shadow2, pssm_blend);
 		}
