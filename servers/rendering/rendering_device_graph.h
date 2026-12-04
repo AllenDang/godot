@@ -176,6 +176,10 @@ public:
 		RESOURCE_USAGE_GENERAL,
 		RESOURCE_USAGE_ACCELERATION_STRUCTURE_READ,
 		RESOURCE_USAGE_ACCELERATION_STRUCTURE_READ_WRITE,
+		RESOURCE_USAGE_CALLBACK_MAX,
+		// Internal combinations used when one buffer supplies both descriptors and arguments.
+		RESOURCE_USAGE_INDIRECT_STORAGE_BUFFER_READ = RESOURCE_USAGE_CALLBACK_MAX,
+		RESOURCE_USAGE_INDIRECT_STORAGE_BUFFER_READ_WRITE,
 		RESOURCE_USAGE_MAX
 	};
 
@@ -190,10 +194,10 @@ public:
 		int32_t read_slice_command_list_index = -1;
 		int32_t write_command_or_list_index = -1;
 		int32_t draw_list_index = -1;
-		ResourceUsage draw_list_usage = RESOURCE_USAGE_NONE;
+		uint32_t draw_list_usage_index = 0;
 		int32_t compute_list_index = -1;
 		int32_t raytracing_list_index = -1;
-		ResourceUsage compute_list_usage = RESOURCE_USAGE_NONE;
+		uint32_t compute_list_usage_index = 0;
 		ResourceUsage raytracing_list_usage = RESOURCE_USAGE_NONE;
 		ResourceUsage usage = RESOURCE_USAGE_NONE;
 		BitField<RDD::BarrierAccessBits> usage_access = {};
@@ -852,6 +856,7 @@ private:
 #endif
 
 	static String _usage_to_string(ResourceUsage p_usage);
+	static void _merge_list_usage(ResourceUsage &r_usage, ResourceUsage p_usage);
 	static bool _is_write_usage(ResourceUsage p_usage);
 	static RDD::TextureLayout _usage_to_image_layout(ResourceUsage p_usage);
 	static RDD::BarrierAccessBits _usage_to_access_bits(ResourceUsage p_usage);

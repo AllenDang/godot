@@ -62,6 +62,10 @@ String RenderingDeviceGraph::_usage_to_string(ResourceUsage p_usage) {
 			return "Uniform Buffer Read";
 		case RESOURCE_USAGE_INDIRECT_BUFFER_READ:
 			return "Indirect Buffer Read";
+		case RESOURCE_USAGE_INDIRECT_STORAGE_BUFFER_READ:
+			return "Indirect and Storage Buffer Read";
+		case RESOURCE_USAGE_INDIRECT_STORAGE_BUFFER_READ_WRITE:
+			return "Indirect Read and Storage Buffer Read Write";
 		case RESOURCE_USAGE_TEXTURE_BUFFER_READ:
 			return "Texture Buffer Read";
 		case RESOURCE_USAGE_TEXTURE_BUFFER_READ_WRITE:
@@ -91,6 +95,26 @@ String RenderingDeviceGraph::_usage_to_string(ResourceUsage p_usage) {
 	}
 }
 
+// An indirect argument buffer may also hold shader-visible counters or draw data.
+void RenderingDeviceGraph::_merge_list_usage(ResourceUsage &r_usage, ResourceUsage p_usage) {
+	if (r_usage == p_usage) {
+		return;
+	}
+	auto is_indirect = [](ResourceUsage p) {
+		return p == RESOURCE_USAGE_INDIRECT_BUFFER_READ || p == RESOURCE_USAGE_INDIRECT_STORAGE_BUFFER_READ || p == RESOURCE_USAGE_INDIRECT_STORAGE_BUFFER_READ_WRITE;
+	};
+	auto is_storage = [](ResourceUsage p) {
+		return p == RESOURCE_USAGE_STORAGE_BUFFER_READ || p == RESOURCE_USAGE_STORAGE_BUFFER_READ_WRITE || p == RESOURCE_USAGE_INDIRECT_STORAGE_BUFFER_READ || p == RESOURCE_USAGE_INDIRECT_STORAGE_BUFFER_READ_WRITE;
+	};
+	if ((is_indirect(r_usage) && is_storage(p_usage)) || (is_storage(r_usage) && is_indirect(p_usage))) {
+		r_usage = (_is_write_usage(r_usage) || _is_write_usage(p_usage)) ? RESOURCE_USAGE_INDIRECT_STORAGE_BUFFER_READ_WRITE : RESOURCE_USAGE_INDIRECT_STORAGE_BUFFER_READ;
+		return;
+	}
+#ifdef DEV_ENABLED
+	ERR_FAIL_MSG(vformat("Incompatible resource usages in one command list: %s and %s.", _usage_to_string(r_usage), _usage_to_string(p_usage)));
+#endif
+}
+
 bool RenderingDeviceGraph::_is_write_usage(ResourceUsage p_usage) {
 	switch (p_usage) {
 		case RESOURCE_USAGE_COPY_FROM:
@@ -98,6 +122,7 @@ bool RenderingDeviceGraph::_is_write_usage(ResourceUsage p_usage) {
 		case RESOURCE_USAGE_UNIFORM_BUFFER_READ:
 		case RESOURCE_USAGE_INDIRECT_BUFFER_READ:
 		case RESOURCE_USAGE_TEXTURE_BUFFER_READ:
+		case RESOURCE_USAGE_INDIRECT_STORAGE_BUFFER_READ:
 		case RESOURCE_USAGE_STORAGE_BUFFER_READ:
 		case RESOURCE_USAGE_VERTEX_BUFFER_READ:
 		case RESOURCE_USAGE_INDEX_BUFFER_READ:
@@ -110,6 +135,7 @@ bool RenderingDeviceGraph::_is_write_usage(ResourceUsage p_usage) {
 		case RESOURCE_USAGE_COPY_TO:
 		case RESOURCE_USAGE_RESOLVE_TO:
 		case RESOURCE_USAGE_TEXTURE_BUFFER_READ_WRITE:
+		case RESOURCE_USAGE_INDIRECT_STORAGE_BUFFER_READ_WRITE:
 		case RESOURCE_USAGE_STORAGE_BUFFER_READ_WRITE:
 		case RESOURCE_USAGE_STORAGE_IMAGE_READ_WRITE:
 		case RESOURCE_USAGE_ATTACHMENT_COLOR_READ_WRITE:
@@ -175,6 +201,10 @@ RDD::BarrierAccessBits RenderingDeviceGraph::_usage_to_access_bits(ResourceUsage
 			return RDD::BARRIER_ACCESS_UNIFORM_READ_BIT;
 		case RESOURCE_USAGE_INDIRECT_BUFFER_READ:
 			return RDD::BARRIER_ACCESS_INDIRECT_COMMAND_READ_BIT;
+		case RESOURCE_USAGE_INDIRECT_STORAGE_BUFFER_READ:
+			return RDD::BarrierAccessBits(RDD::BARRIER_ACCESS_INDIRECT_COMMAND_READ_BIT | RDD::BARRIER_ACCESS_SHADER_READ_BIT);
+		case RESOURCE_USAGE_INDIRECT_STORAGE_BUFFER_READ_WRITE:
+			return RDD::BarrierAccessBits(RDD::BARRIER_ACCESS_INDIRECT_COMMAND_READ_BIT | RDD::BARRIER_ACCESS_SHADER_READ_BIT | RDD::BARRIER_ACCESS_SHADER_WRITE_BIT);
 		case RESOURCE_USAGE_ACCELERATION_STRUCTURE_READ:
 			return RDD::BARRIER_ACCESS_ACCELERATION_STRUCTURE_READ_BIT;
 		case RESOURCE_USAGE_STORAGE_BUFFER_READ:
@@ -2112,15 +2142,12 @@ void RenderingDeviceGraph::add_compute_list_usage(ResourceTracker *p_tracker, Re
 
 	if (p_tracker->compute_list_index != compute_instruction_list.index) {
 		compute_instruction_list.command_trackers.push_back(p_tracker);
+		p_tracker->compute_list_usage_index = compute_instruction_list.command_tracker_usages.size();
 		compute_instruction_list.command_tracker_usages.push_back(p_usage);
 		p_tracker->compute_list_index = compute_instruction_list.index;
-		p_tracker->compute_list_usage = p_usage;
+	} else {
+		_merge_list_usage(compute_instruction_list.command_tracker_usages[p_tracker->compute_list_usage_index], p_usage);
 	}
-#ifdef DEV_ENABLED
-	else if (p_tracker->compute_list_usage != p_usage) {
-		ERR_FAIL_MSG(vformat("Tracker can't have more than one type of usage in the same compute list. Compute list usage is %s and the requested usage is %s.", _usage_to_string(p_tracker->compute_list_usage), _usage_to_string(p_usage)));
-	}
-#endif
 }
 
 void RenderingDeviceGraph::add_compute_list_usages(VectorView<ResourceTracker *> p_trackers, VectorView<ResourceUsage> p_usages) {
@@ -2322,15 +2349,12 @@ void RenderingDeviceGraph::add_draw_list_usage(ResourceTracker *p_tracker, Resou
 
 	if (p_tracker->draw_list_index != draw_instruction_list.index) {
 		draw_instruction_list.command_trackers.push_back(p_tracker);
+		p_tracker->draw_list_usage_index = draw_instruction_list.command_tracker_usages.size();
 		draw_instruction_list.command_tracker_usages.push_back(p_usage);
 		p_tracker->draw_list_index = draw_instruction_list.index;
-		p_tracker->draw_list_usage = p_usage;
+	} else {
+		_merge_list_usage(draw_instruction_list.command_tracker_usages[p_tracker->draw_list_usage_index], p_usage);
 	}
-#ifdef DEV_ENABLED
-	else if (p_tracker->draw_list_usage != p_usage) {
-		ERR_FAIL_MSG(vformat("Tracker can't have more than one type of usage in the same draw list. Draw list usage is %s and the requested usage is %s.", _usage_to_string(p_tracker->draw_list_usage), _usage_to_string(p_usage)));
-	}
-#endif
 }
 
 void RenderingDeviceGraph::add_draw_list_usages(VectorView<ResourceTracker *> p_trackers, VectorView<ResourceUsage> p_usages) {
