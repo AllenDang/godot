@@ -8,6 +8,7 @@
 #include "core/math/projection.h"
 #include "core/math/transform_3d.h"
 #include "servers/rendering/renderer_rd/shaders/ange_unified/gi_hiz_pyramid.glsl.gen.h"
+#include "servers/rendering/renderer_rd/shaders/ange_unified/gi_screen_guide.glsl.gen.h"
 #include "servers/rendering/renderer_rd/shaders/ange_unified/gi_probe_update.glsl.gen.h"
 #include "servers/rendering/renderer_rd/shaders/ange_unified/gi_screen_denoise.glsl.gen.h"
 #include "servers/rendering/renderer_rd/shaders/ange_unified/gi_screen_probes.glsl.gen.h"
@@ -67,16 +68,26 @@ private:
 	RID probe_pipeline;
 	RID probe_params_ubo;
 
+	enum ScreenVariant {
+		SCREEN_FULL,
+		SCREEN_AO_ONLY,
+		SCREEN_WITH_GUIDE,
+		SCREEN_VARIANT_COUNT,
+	};
+
+	GiScreenGuideShaderRD guide_shader;
+	RID guide_version;
+	RID guide_pipeline;
 	GiHizPyramidShaderRD pyramid_shader;
 	RID pyramid_version;
 	RID pyramid_pipeline[2];
 	GiScreenDenoiseShaderRD denoise_shader;
 	RID denoise_version;
-	RID denoise_pipeline[2];
+	RID denoise_pipeline[SCREEN_VARIANT_COUNT];
 
 	GiScreenProbesShaderRD screen_shader;
 	RID screen_shader_version;
-	RID screen_pipeline[2];
+	RID screen_pipeline[SCREEN_VARIANT_COUNT];
 	RID screen_params_ubo;
 
 	RID linear_sampler;
@@ -97,6 +108,7 @@ public:
 	void update_world_and_screen_probes(
 			Ref<RenderSceneBuffersRD> p_rb,
 			const Transform3D &p_cam_transform,
+			const AABB &p_voxel_bounds,
 			ScreenGIHistory &r_screen_history,
 			const Vector3 &p_sun_dir,
 			const Color &p_sun_illuminance,

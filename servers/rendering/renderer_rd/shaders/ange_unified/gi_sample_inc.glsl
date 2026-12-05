@@ -38,7 +38,7 @@ void ange_sample_voxel_lobes(vec3 world_pos, vec3 world_normal, vec4 origin, out
 	vec3 q = clamp((world_pos + world_normal * 0.6 - origin.xyz) * origin.w, vec3(0.5), vec3(31.5, 15.5, 31.5));
 	incoming = vec4(0);
 	float confidence = 1.0;
-	for (int k = 0; k < 3; k++) {
+	[[unroll]] for (int k = 0; k < 3; k++) {
 		int face = 2 * k + int(world_normal[k] < 0.0);
 		vec3 uv = vec3(q.xy / vec2(64, 16), (q.z + float(face * 32)) / 192.0);
 		float weight = world_normal[k] * world_normal[k];
@@ -76,7 +76,6 @@ bool ange_sample_gi_cascade(int cascade, vec3 world_pos, vec3 world_normal, out 
 	r_edge_fade = 1.0 - smoothstep(0.72, 0.94, max_axis);
 
 	vec3 uvw = vec3(grid_coord.x / 32.0, grid_coord.y / 16.0, (grid_coord.z + float(cascade) * 32.0) / 96.0);
-	vec4 l0_vis = textureLod(sampler3D(gi_irradiance_l0, SAMPLER_LINEAR_CLAMP), uvw, 0.0);
 	vec4 l1_aniso = textureLod(sampler3D(gi_direction_l1, SAMPLER_LINEAR_CLAMP), uvw, 0.0);
 
 	vec3 dom_dir = l1_aniso.xyz;
@@ -84,10 +83,7 @@ bool ange_sample_gi_cascade(int cascade, vec3 world_pos, vec3 world_normal, out 
 	dom_dir = (len_d > 1e-4) ? (dom_dir / len_d) : vec3(0.0, 1.0, 0.0);
 	float aniso = clamp(l1_aniso.w, 0.0, 1.0);
 
-	float dir_response = mix(1.0, 0.22 + 1.08 * clamp(dot(world_normal, dom_dir) * 0.5 + 0.5, 0.0, 1.0), aniso);
-	r_irradiance = l0_vis.rgb * dir_response;
 	r_bent_normal = normalize(mix(world_normal, dom_dir, aniso * 0.52));
-	r_sky_vis = l0_vis.a;
 	if (cascade == 0 && ange_unified.gi_cascade_scroll_offset[0].x > 0.5) {
 		// Six cosine-integrated irradiance/sky lobes. Sample inside the receiver's
 		// hemisphere so probes across a one-cell wall do not dominate the gather.
@@ -95,6 +91,11 @@ bool ange_sample_gi_cascade(int cascade, vec3 world_pos, vec3 world_normal, out 
 		ange_sample_voxel_lobes(world_pos, world_normal, orig_inv, incoming, r_aperture);
 		r_sky_vis = incoming.a;
 		r_irradiance = incoming.rgb;
+	} else {
+		vec4 l0_vis = textureLod(sampler3D(gi_irradiance_l0, SAMPLER_LINEAR_CLAMP), uvw, 0.0);
+		float dir_response = mix(1.0, 0.22 + 1.08 * clamp(dot(world_normal, dom_dir) * 0.5 + 0.5, 0.0, 1.0), aniso);
+		r_irradiance = l0_vis.rgb * dir_response;
+		r_sky_vis = l0_vis.a;
 	}
 	return true;
 }
@@ -124,22 +125,25 @@ vec4 ange_sample_screen_gi_bilateral(vec3 world_pos, out vec4 bent, out float co
 	vec2 f = fract(pos);
 	vec4 gi_sum = vec4(0), bent_sum = vec4(0);
 	bool ao_only = ange_lighting_disabled(ANGE_NO_SCREEN_BOUNCE | ANGE_NO_SCREEN_BENT);
-	float total = 0.0;
-	for (int y = 0; y < 2; y++) {
-		for (int x = 0; x < 2; x++) {
-			ivec2 q = clamp(base + ivec2(x, y), ivec2(0), size - 1);
-			float z = texelFetch(sampler2D(gi_screen_linear_depth, SAMPLER_NEAREST_CLAMP), q, 0).r;
-			float w = (x == 0 ? 1.0 - f.x : f.x) * (y == 0 ? 1.0 - f.y : f.y);
-			w *= 1.0 - smoothstep(0.01, 0.04, abs(z - expected) / max(expected, 1e-5));
-			vec4 signal = texelFetch(sampler2D(gi_screen_short_range, SAMPLER_NEAREST_CLAMP), q, 0);
-			gi_sum += (ao_only ? vec4(0, 0, 0, signal.r) : signal) * w;
-			if (!ao_only) {
-				bent_sum += texelFetch(sampler2D(gi_screen_bent_normal, SAMPLER_NEAREST_CLAMP), q, 0) * w;
-			}
-			total += w;
+	// Fetch the same clamped 2x2 footprint as four texelFetch calls; the address
+	// is between texel centers so hardware subtexel rounding cannot select the next block.
+	vec4 depths = textureGather(sampler2D(gi_screen_linear_depth, SAMPLER_NEAREST_CLAMP),
+			(vec2(base) + 1.0) / vec2(size), 0).wzxy;
+	vec4 weights = vec4(1.0 - f.x, f.x, 1.0 - f.x, f.x) * vec4(vec2(1.0 - f.y), vec2(f.y));
+	weights *= 1.0 - smoothstep(vec4(0.01), vec4(0.04), abs(depths - expected) / max(expected, 1e-5));
+	float total = ((weights.x + weights.y) + weights.z) + weights.w;
+	if (total < 1e-5) {
+		return neutral;
+	}
+	[[unroll]] for (int tap = 0; tap < 4; tap++) {
+		ivec2 q = clamp(base + ivec2(tap & 1, tap >> 1), ivec2(0), size - 1);
+		vec4 signal = texelFetch(sampler2D(gi_screen_short_range, SAMPLER_NEAREST_CLAMP), q, 0);
+		gi_sum += (ao_only ? vec4(0, 0, 0, signal.r) : signal) * weights[tap];
+		if (!ao_only) {
+			bent_sum += texelFetch(sampler2D(gi_screen_bent_normal, SAMPLER_NEAREST_CLAMP), q, 0) * weights[tap];
 		}
 	}
-	if (total < 1e-5 || (!ao_only && length(bent_sum.xyz) < 1e-5)) {
+	if (!ao_only && length(bent_sum.xyz) < 1e-5) {
 		return neutral;
 	}
 	confidence = smoothstep(0.0, 0.5, total) * smoothstep(0.0, 2.0, min(edge.x * float(size.x), edge.y * float(size.y)));

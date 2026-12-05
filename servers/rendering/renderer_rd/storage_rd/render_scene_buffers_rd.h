@@ -82,6 +82,7 @@ private:
 	Callable flora_shadow_cb;
 	Callable flora_subpass_vis_cb;
 	Callable flora_subpass_resolve_cb;
+	Callable flora_coverage_resolve_cb;
 
 	// Our render target represents our final destination that we display on screen.
 	RID render_target;
@@ -352,6 +353,10 @@ public:
 	_FORCE_INLINE_ const Callable &get_flora_shadow_callback() const { return flora_shadow_cb; }
 	_FORCE_INLINE_ const Callable &get_flora_subpass_vis_callback() const { return flora_subpass_vis_cb; }
 	_FORCE_INLINE_ const Callable &get_flora_subpass_resolve_callback() const { return flora_subpass_resolve_cb; }
+	// Optional opaque resolve ABI. Its final color output clears the material flags
+	// of samples that actually replace the scene color (after any shader discard).
+	void set_flora_coverage_resolve_callback(const Callable &p_callback) { flora_coverage_resolve_cb = p_callback; }
+	const Callable &get_flora_coverage_resolve_callback() const { return flora_coverage_resolve_cb; }
 	RID ensure_flora_vis_texture();
 	RID get_flora_vis_texture() const;
 	RID get_flora_vis_layer(uint32_t p_layer);

@@ -20,6 +20,10 @@ layout(set = 0, binding = 2) uniform sampler2D linear_depth;
 layout(rgba8_snorm, set = 0, binding = 3) uniform writeonly image2D dst_bent;
 #endif
 
+#ifdef USE_DEPTH_GUIDE
+layout(set = 0, binding = 5) uniform sampler2D surface_guide;
+#endif
+
 const float PI = 3.14159265359;
 
 uint hilbert_index(uvec2 pixel) {
@@ -101,7 +105,12 @@ void main() {
 	if (any(greaterThanEqual(p, size))) {
 		return;
 	}
+#ifdef USE_DEPTH_GUIDE
+	vec4 guide = texelFetch(surface_guide, p, 0);
+	float depth = guide.w;
+#else
 	float depth = texelFetch(linear_depth, p, 0).r;
+#endif
 	if (depth >= SKY_DEPTH) {
 #ifdef AO_ONLY
 		imageStore(dst_gi, p, vec4(1));
@@ -113,7 +122,11 @@ void main() {
 	}
 	vec2 uv = (vec2(p) + 0.5) / vec2(size);
 	vec3 center = view_position(uv, depth);
+#ifdef USE_DEPTH_GUIDE
+	vec3 normal = guide.xyz;
+#else
 	vec3 normal = depth_normal(linear_depth, p, 0, center);
+#endif
 	bool ortho = params.proj[2][3] == 0.0;
 	vec3 view = ortho ? vec3(0, 0, 1) : normalize(-center);
 	// Signed UV per view-space metre, including Vulkan's Y flip.
@@ -180,7 +193,11 @@ void main() {
 				slice_mask |= sector_mask;
 #ifndef AO_ONLY
 				if (new_bits != 0u && params.feedback_gain > 0.0) {
+#ifdef USE_DEPTH_GUIDE
+					vec3 hit_n = texelFetch(surface_guide, q, lod).xyz;
+#else
 					vec3 hit_n = depth_normal(linear_depth, q, lod, hit);
+#endif
 					float facing = max(dot(hit_n, -dir), 0.0);
 					bounce += texelFetch(prev_color_mip_tex, q, lod).rgb *
 							(float(bitCount(new_bits)) / 32.0 * slice_weight * facing * w);

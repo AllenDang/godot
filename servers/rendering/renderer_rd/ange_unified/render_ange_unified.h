@@ -105,9 +105,6 @@ private:
 	ZBinLightGrid zbin_light_grid;
 	RealtimeHybridGI hybrid_gi;
 	WorldVoxelGI world_voxels;
-	RID world_probe_atlas;
-	RID world_probe_environment;
-	uint32_t world_region_layers = 0;
 	float world_probe_gain = 0.0f;
 	AngeTemporalUpscaler temporal_upscaler;
 	RendererRD::AerialPerspective aerial_perspective;
@@ -255,7 +252,7 @@ private:
 	RID _get_tile_lighting_pipeline(const TilePipelineKey &p_key);
 
 	void _populate_base_uniforms(LocalVector<RD::Uniform> &r_uniforms);
-	void _populate_render_pass_uniforms(LocalVector<RD::Uniform> &r_uniforms, RenderListType p_render_list, const RenderDataRD *p_render_data, bool p_is_multiview, RID p_radiance_texture, const RendererRD::MaterialStorage::Samplers &p_samplers, bool p_use_directional_shadow_atlas, uint32_t p_pass_offset);
+	void _populate_render_pass_uniforms(LocalVector<RD::Uniform> &r_uniforms, RenderListType p_render_list, const RenderDataRD *p_render_data, bool p_is_multiview, RID p_radiance_texture, const RendererRD::MaterialStorage::Samplers &p_samplers, bool p_use_directional_shadow_atlas, uint32_t p_pass_offset, bool p_voxel_capture = false);
 
 	RID _setup_render_pass_uniform_set(RenderListType p_render_list, const RenderDataRD *p_render_data, bool p_is_multiview, RID p_radiance_texture, const RendererRD::MaterialStorage::Samplers &p_samplers, bool p_use_directional_shadow_atlas = false, uint32_t p_pass_offset = 0u);
 	RID _setup_tile_lighting_pass_uniform_set(const RenderDataRD *p_render_data, bool p_is_multiview, RID p_radiance_texture, const RendererRD::MaterialStorage::Samplers &p_samplers);

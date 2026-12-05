@@ -269,6 +269,14 @@
 				Returns [code]true[/code] if the flora tile visibility subpass is currently active for this buffer.
 			</description>
 		</method>
+		<method name="set_flora_coverage_resolve_callback">
+			<return type="void" />
+			<param index="0" name="callback" type="Callable" />
+			<description>
+				Registers a single-sample opaque flora resolve that can run before deferred lighting. The callback uses the same arguments as the resolve callback passed to [method set_flora_pass_callbacks]. For every fragment that replaces the scene color, it must write zero to the final color attachment to invalidate the underlying material flags. Discarded fragments retain the underlying lighting.
+				Call this after [method set_flora_pass_callbacks], which clears this callback. Pass an empty [Callable] to use the regular resolve order.
+			</description>
+		</method>
 		<method name="set_flora_pass_callbacks">
 			<return type="void" />
 			<param index="0" name="shadow_cb" type="Callable" />

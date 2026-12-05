@@ -348,12 +348,18 @@ vec4 ange_legacy_fog_process(vec3 vertex, mat4 inv_view_mat) {
 void main() {
 	vec4 g2 = subpassLoad(gbuf2_in);
 	uint flags = uint(floor(g2.a * 255.0 + 0.5));
+	float raw_depth = subpassLoad(gbuf_depth_in).r;
+	vec2 screen_uv = gl_FragCoord.xy * scene_data.screen_pixel_size;
+	vec4 p_view_h = inv_projection_matrix * vec4(screen_uv * 2.0 - 1.0, raw_depth, 1.0);
+	vec3 vertex = p_view_h.xyz / max(p_view_h.w, 1e-6);
+	// Evaluate derivatives across the whole quad before covered Flora lanes return.
+	vec3 dv_dx = dFdx(vertex);
+	vec3 dv_dy = dFdy(vertex);
 	if ((flags & ANGE_GBUF_FLAG_VALID) == 0u) {
 		frag_lighting = vec4(0.0);
 		return;
 	}
 
-	float raw_depth = subpassLoad(gbuf_depth_in).r;
 	if (raw_depth <= 1e-7) {
 		frag_lighting = vec4(0.0);
 		return;
@@ -394,10 +400,6 @@ void main() {
 		specular = 0.5;
 	}
 
-	vec2 screen_uv = gl_FragCoord.xy * scene_data.screen_pixel_size;
-	vec4 p_view_h = inv_projection_matrix * vec4(screen_uv * 2.0 - 1.0, raw_depth, 1.0);
-	vec3 vertex = p_view_h.xyz / max(p_view_h.w, 1e-6);
-
 	mat4 inv_view_mat = transpose(mat4(
 			scene_data.inv_view_matrix[0],
 			scene_data.inv_view_matrix[1],
@@ -421,9 +423,7 @@ void main() {
 	float view_dist = max(-vertex.z, 0.05);
 
 	// Reconstruct unperturbed geometric triangle normal from R32_SFLOAT view-space position derivatives
-	// (falling back cleanly to N at silhouettes) for exact shadow normal-bias parity with Forward rendering:
-	vec3 dv_dx = dFdx(vertex);
-	vec3 dv_dy = dFdy(vertex);
+	// (falling back to N at silhouettes) for shadow normal-bias parity with Forward rendering.
 	vec3 geo_raw = cross(dv_dx, dv_dy);
 	float geo_len2 = dot(geo_raw, geo_raw);
 	float max_deriv2 = max(dot(dv_dx, dv_dx), dot(dv_dy, dv_dy));
@@ -458,6 +458,12 @@ void main() {
 			continue;
 		}
 		vec3 L = normalize(directional_lights.data[i].direction);
+		float size_A = sc_use_light_soft_shadows() ? clamp(directional_lights.data[i].size, 0.0, 1.0) : 0.0;
+		// These two BRDFs have zero response outside the finite light's hemisphere.
+		// Characters and two-sided materials also receive wrapped or transmitted light.
+		if ((shading_model == ANGE_SHADING_STANDARD_PBR || shading_model == ANGE_SHADING_CLEARCOAT) && dot(N, L) + size_A <= 0.0) {
+			continue;
+		}
 		float shadow = 1.0;
 		if ((tile_view_features & TILE_DIRECTIONAL_SHADOWS) != 0u && (flags & ANGE_GBUF_FLAG_SHADOWS_DISABLED) == 0u && directional_lights.data[i].shadow_opacity > 0.001) {
 			float s_pssm = ange_eval_directional_pssm_shadow(i, vertex, geo_N, scene_data.taa_frame_count);
@@ -469,7 +475,6 @@ void main() {
 		}
 
 		vec3 l_rad = directional_lights.data[i].color * directional_lights.data[i].energy;
-		float size_A = sc_use_light_soft_shadows() ? clamp(directional_lights.data[i].size, 0.0, 1.0) : 0.0;
 		ange_eval_direct_brdf(
 				N, V, L, size_A, l_rad, shadow, directional_lights.data[i].specular,
 				shading_model, albedo, roughness, metallic, f0, g1.b, g2.g, g2.b,

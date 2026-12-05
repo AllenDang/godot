@@ -22,12 +22,27 @@ class WorldVoxelGI {
 	GiVoxelBounceShaderRD bounce_shader;
 	RID bounce_version, bounce_pipeline;
 	GiVoxelProbeShaderRD probe_shader;
-	RID light_version, probe_version, light_pipeline, probe_pipeline;
-	RID geometry, params, lights, lit_faces, probes, incident, ray_hits, sampler, framebuffer, raster_target;
+	RID light_version, probe_version, light_pipeline, probe_pipeline, cached_gather_pipeline;
+	// Geometry, its transform, and all four diffuse path lengths are published together.
+	struct Volume {
+		RID geometry, params, probes;
+		AABB bounds;
+		RID reflection_atlas;
+		uint32_t region_layers = 0;
+	};
+	Volume volumes[2];
+	int published = 0;
+	int building = 0;
+	static constexpr int PROBE_GROUPS_Z = 8; // 32 probes, four per workgroup.
+	int next_group_z = -1;
+	int groups_per_frame = PROBE_GROUPS_Z;
+	bool defer_scatter = false;
+	uint64_t last_step_frame = UINT64_MAX;
+	void allocate_volume(Volume &r_volume);
+	RID lights, lit_faces, incident, ray_hits, sampler, framebuffer, raster_target;
 	uint32_t light_capacity = 0;
-	AABB bounds;
 	ObjectID owner;
-	RID scenario;
+	RID scenario, environment;
 	uint32_t layers = 0;
 	uint64_t last_refresh = 0;
 	bool valid = false;
@@ -41,18 +56,24 @@ class WorldVoxelGI {
 public:
 	void initialize(bool p_array_sky);
 	bool wants_reflections(int p_requested) const { return p_requested < 0 ? default_reflections : p_requested != 0; }
-	void invalidate_for(ObjectID p_owner) { if (owner == p_owner) { valid = false; } }
+	void invalidate_for(ObjectID p_owner) {
+		if (owner == p_owner) {
+			valid = false;
+			next_group_z = -1;
+		}
+	}
 	void update_boundary(RID p_camera, RID p_sky, RID p_next_sky);
 	void free();
-	AABB request_region(ObjectID p_owner, RID p_scenario, uint32_t p_layers, const Vector3 &p_camera, uint64_t p_frame, int p_rays, uint32_t p_refresh_frames, bool p_reflections);
+	AABB request_region(ObjectID p_owner, RID p_scenario, RID p_environment, uint32_t p_layers, const Vector3 &p_camera, uint64_t p_frame, int p_rays, uint32_t p_refresh_frames, bool p_reflections);
 	void begin_capture(const RenderDataRD *p_data, const Vector3 &p_sun_direction, const Color &p_sun_power, uint32_t p_sun_mask, bool p_physical_units);
-	void integrate();
+	void integrate(uint64_t p_frame);
 	RID get_framebuffer() const { return framebuffer; }
-	RID get_geometry() const { return geometry; }
-	RID get_params() const { return params; }
-	RID get_probes() const { return probes; }
-	const AABB &get_bounds() const { return bounds; }
-	bool matches_layers(uint32_t p_mask, uint32_t p_region_layers) const { return ((p_mask ^ layers) & p_region_layers) == 0; }
+	RID get_geometry(bool p_capture = false) const { return volumes[p_capture ? building : published].geometry; }
+	RID get_params(bool p_capture = false) const { return volumes[p_capture ? building : published].params; }
+	RID get_probes() const { return volumes[published].probes; }
+	const AABB &get_bounds(bool p_capture = false) const { return volumes[p_capture ? building : published].bounds; }
+	bool matches_reflection(RID p_atlas, RID p_environment) const { return p_atlas.is_valid() && volumes[published].reflection_atlas == p_atlas && environment == p_environment; }
+	bool matches_layers(uint32_t p_mask) const { return ((p_mask ^ layers) & volumes[published].region_layers) == 0; }
 	bool uses_reflections() const { return reflections_enabled; }
 	bool is_valid() const { return valid; }
 };

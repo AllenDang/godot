@@ -61,6 +61,7 @@ void RenderSceneBuffersRD::_bind_methods() {
 	ClassDB::bind_method(D_METHOD("set_flora_tile_vis_active", "active", "desktop_tile_compute"), &RenderSceneBuffersRD::set_flora_tile_vis_active, DEFVAL(false));
 	ClassDB::bind_method(D_METHOD("is_flora_tile_vis_active"), &RenderSceneBuffersRD::is_flora_tile_vis_active);
 	ClassDB::bind_method(D_METHOD("is_flora_desktop_tile_compute"), &RenderSceneBuffersRD::is_flora_desktop_tile_compute);
+	ClassDB::bind_method(D_METHOD("set_flora_coverage_resolve_callback", "callback"), &RenderSceneBuffersRD::set_flora_coverage_resolve_callback);
 	ClassDB::bind_method(D_METHOD("set_flora_pass_callbacks", "shadow_cb", "subpass_vis_cb", "subpass_resolve_cb"), &RenderSceneBuffersRD::set_flora_pass_callbacks);
 	ClassDB::bind_method(D_METHOD("get_flora_vis_texture"), &RenderSceneBuffersRD::get_flora_vis_texture);
 	ClassDB::bind_method(D_METHOD("get_flora_vis_layer", "layer"), &RenderSceneBuffersRD::get_flora_vis_layer);
@@ -788,6 +789,7 @@ void RenderSceneBuffersRD::set_flora_pass_callbacks(const Callable &p_shadow_cb,
 	flora_shadow_cb = p_shadow_cb;
 	flora_subpass_vis_cb = p_subpass_vis_cb;
 	flora_subpass_resolve_cb = p_subpass_resolve_cb;
+	flora_coverage_resolve_cb = Callable();
 }
 
 RID RenderSceneBuffersRD::ensure_flora_vis_texture() {

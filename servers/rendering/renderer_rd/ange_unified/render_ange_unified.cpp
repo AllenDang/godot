@@ -231,6 +231,7 @@ RID RenderAngeUnified::RenderBufferDataAngeUnified::get_main_multipass_fb(bool p
 		}
 	}
 
+	const bool coverage_resolve = p_use_flora && !p_flora_desktop_compute && render_buffers->get_flora_coverage_resolve_callback().is_valid();
 	Vector<RD::FramebufferPass> passes;
 
 	// Subpass 0: Opaque & Cutout G-Buffer + Emissive/Unshaded SceneColor
@@ -249,7 +250,7 @@ RID RenderAngeUnified::RenderBufferDataAngeUnified::get_main_multipass_fb(bool p
 	}
 	passes.push_back(pass0);
 
-	// Subpass 1: Single-Pass On-Chip Deferred Tile Lighting (ONE + ONE onto SceneColor)
+	// Single-pass on-chip deferred tile lighting (ONE + ONE onto SceneColor)
 	RD::FramebufferPass pass1;
 	pass1.input_attachments.push_back(1);
 	pass1.input_attachments.push_back(2);
@@ -258,16 +259,18 @@ RID RenderAngeUnified::RenderBufferDataAngeUnified::get_main_multipass_fb(bool p
 	pass1.color_attachments.push_back(0);
 	pass1.depth_attachment = RD::ATTACHMENT_UNUSED;
 	pass1.preserve_attachments.push_back(5);
-	if (vis_att >= 0) {
+	if (vis_att >= 0 && !coverage_resolve) {
 		pass1.preserve_attachments.push_back(vis_att);
 	}
 	if (vel_att >= 0) {
 		pass1.preserve_attachments.push_back(vel_att);
 	}
-	passes.push_back(pass1);
+	if (!coverage_resolve) {
+		passes.push_back(pass1);
+	}
 
 	if (p_use_flora) {
-		// Subpass 2: Flora Visibility Buffer (R32_UINT VisID + HardwareDepth + Stencil 0x80)
+		// Flora visibility buffer (R32_UINT VisID + HardwareDepth + Stencil 0x80)
 		RD::FramebufferPass pass2;
 		pass2.color_attachments.push_back(vis_att);
 		pass2.depth_attachment = 5;
@@ -275,10 +278,15 @@ RID RenderAngeUnified::RenderBufferDataAngeUnified::get_main_multipass_fb(bool p
 		if (vel_att >= 0) {
 			pass2.preserve_attachments.push_back(vel_att);
 		}
+		if (coverage_resolve) {
+			for (int attachment : pass1.input_attachments) {
+				pass2.preserve_attachments.push_back(attachment);
+			}
+		}
 		passes.push_back(pass2);
 
 		if (!p_flora_desktop_compute) {
-			// Subpass 3: Flora Single-Sample Visible-Only On-Chip Resolve (subpassLoad(vis_id) + Early-Stencil == 0x80)
+			// Single-sample on-chip Flora resolve (subpassLoad(vis_id) + Early-Stencil == 0x80)
 			RD::FramebufferPass pass3;
 			pass3.input_attachments.push_back(vis_att);
 			pass3.color_attachments.push_back(0);
@@ -286,7 +294,21 @@ RID RenderAngeUnified::RenderBufferDataAngeUnified::get_main_multipass_fb(bool p
 				pass3.color_attachments.push_back(vel_att);
 			}
 			pass3.depth_attachment = 5;
+			if (coverage_resolve) {
+				// Shaded Flora consumes SceneColor. Invalidate its underlying G-buffer
+				// sample while preserving the other tile inputs for deferred lighting.
+				const int material_attachment = textures.find(gbuf2);
+				pass3.color_attachments.push_back(material_attachment);
+				for (int attachment : pass1.input_attachments) {
+					if (attachment != material_attachment) {
+						pass3.preserve_attachments.push_back(attachment);
+					}
+				}
+			}
 			passes.push_back(pass3);
+			if (coverage_resolve) {
+				passes.push_back(pass1);
+			}
 
 			// Subpass 4: Sky + Custom-Light Escape Hatch + Sorted Transparents
 			RD::FramebufferPass pass4;
@@ -581,7 +603,7 @@ void RenderAngeUnified::_update_render_base_uniform_set() {
 	}
 }
 
-void RenderAngeUnified::_populate_render_pass_uniforms(LocalVector<RD::Uniform> &r_uniforms, RenderListType p_render_list, const RenderDataRD *p_render_data, bool p_is_multiview, RID p_radiance_texture, const RendererRD::MaterialStorage::Samplers &p_samplers, bool p_use_directional_shadow_atlas, uint32_t p_pass_offset) {
+void RenderAngeUnified::_populate_render_pass_uniforms(LocalVector<RD::Uniform> &r_uniforms, RenderListType p_render_list, const RenderDataRD *p_render_data, bool p_is_multiview, RID p_radiance_texture, const RendererRD::MaterialStorage::Samplers &p_samplers, bool p_use_directional_shadow_atlas, uint32_t p_pass_offset, bool p_voxel_capture) {
 	RendererRD::LightStorage *light_storage = RendererRD::LightStorage::get_singleton();
 	RendererRD::TextureStorage *texture_storage = RendererRD::TextureStorage::get_singleton();
 
@@ -772,8 +794,8 @@ void RenderAngeUnified::_populate_render_pass_uniforms(LocalVector<RD::Uniform> 
 	r_uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_TEXTURE, 37, (sample_unified_buffers && current_screen_gi.bent_normal.is_valid()) ? current_screen_gi.bent_normal : hybrid_gi.get_fallback_bent_texture()));
 	r_uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_TEXTURE, 38, (sample_unified_buffers && current_screen_gi.linear_depth.is_valid()) ? current_screen_gi.linear_depth : texture_storage->texture_rd_get_default(RendererRD::TextureStorage::DEFAULT_RD_TEXTURE_BLACK)));
 	r_uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_TEXTURE, 39, (sample_unified_buffers && world_voxels.is_valid()) ? world_voxels.get_probes() : texture_storage->texture_rd_get_default(RendererRD::TextureStorage::DEFAULT_RD_TEXTURE_3D_BLACK)));
-	r_uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 40, world_voxels.get_geometry()));
-	r_uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_UNIFORM_BUFFER, 41, world_voxels.get_params()));
+	r_uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 40, world_voxels.get_geometry(p_voxel_capture)));
+	r_uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_UNIFORM_BUFFER, 41, world_voxels.get_params(p_voxel_capture)));
 	r_uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_TEXTURE, 42, sample_unified_buffers && current_screen_gi.radiance.is_valid() ? current_screen_gi.radiance : texture_storage->texture_rd_get_default(RendererRD::TextureStorage::DEFAULT_RD_TEXTURE_BLACK)));
 }
 
@@ -923,7 +945,7 @@ AABB RenderAngeUnified::get_world_probe_region(const Ref<RenderSceneBuffers> &p_
 		world_voxels.invalidate_for(p_buffers->get_instance_id());
 		return AABB();
 	}
-	return world_voxels.request_region(p_buffers->get_instance_id(), p_scenario, p_layers, p_camera,
+	return world_voxels.request_region(p_buffers->get_instance_id(), p_scenario, p_environment, p_layers, p_camera,
 			RSG::rasterizer->get_frame_number(), quality.world_rays, quality.world_refresh_frames, reflections);
 }
 
@@ -1068,11 +1090,10 @@ RenderAngeUnified::TileLightFeatures RenderAngeUnified::_build_unified_lighting_
 		}
 		// Cubemap faces may read a completed M2 volume from the same scenario.
 		// Screen histories and other reflection probes are never sources here.
-		if (p_is_reflection_probe && quality.world_bounce && world_voxels.is_valid() && world_probe_atlas.is_valid() &&
-				world_probe_environment == p_render_data->environment && world_probe_atlas == light_storage->reflection_probe_instance_get_atlas(p_render_data->reflection_probe)) {
+		if (p_is_reflection_probe && quality.world_bounce && world_voxels.is_valid() && world_voxels.matches_reflection(light_storage->reflection_probe_instance_get_atlas(p_render_data->reflection_probe), p_render_data->environment)) {
 			RID probe = light_storage->reflection_probe_instance_get_probe(p_render_data->reflection_probe);
 			const uint32_t mask = light_storage->reflection_probe_get_cull_mask(probe);
-			if (world_voxels.matches_layers(mask, world_region_layers) && world_probe_gain > 0.0f) {
+			if (world_voxels.matches_layers(mask) && world_probe_gain > 0.0f) {
 				const Vector3 origin = world_voxels.get_bounds().position;
 				for (int k = 0; k < 3; k++) {
 					active_ubo_cpu.gi_cascade_origin_inv_step[0][k] = origin[k];
@@ -1226,10 +1247,7 @@ RenderAngeUnified::TileLightFeatures RenderAngeUnified::_build_unified_lighting_
 		}
 		world_voxels.begin_capture(p_render_data, sun_dir_to_light, indirect_sun, sun_mask, is_using_physical_light_units());
 		const auto &region = p_render_data->render_sdfgi_regions[0].instances;
-		world_probe_atlas = p_render_data->reflection_atlas;
-		world_probe_environment = p_render_data->environment;
-		world_region_layers = p_render_data->render_sdfgi_regions[0].world_region_layers;
-		const Vector3 center = world_voxels.get_bounds().get_center();
+		const Vector3 center = world_voxels.get_bounds(true).get_center();
 		Projection projection;
 		projection.set_orthogonal(-16, 16, -16, 16, 0.05, 33.0);
 		_render_shadow_begin();
@@ -1243,8 +1261,8 @@ RenderAngeUnified::TileLightFeatures RenderAngeUnified::_build_unified_lighting_
 		}
 		_render_shadow_process();
 		_render_shadow_end(Ref<RenderSceneBuffersRD>());
-		world_voxels.integrate();
 	}
+	world_voxels.integrate(frame);
 
 	// 4. Update Zero-Bake Real-Time Hybrid GI (3-Cascade World Probes + Quarter-Res Screen Probes & Contact AO):
 	Color flat_ambient = p_default_bg_color.srgb_to_linear();
@@ -1276,6 +1294,7 @@ RenderAngeUnified::TileLightFeatures RenderAngeUnified::_build_unified_lighting_
 	hybrid_gi.update_world_and_screen_probes(
 			rb,
 			cam_xform,
+			world_voxels.is_valid() ? world_voxels.get_bounds() : AABB(),
 			p_rb_data->screen_history,
 			sun_dir_to_light,
 			sun_illuminance,
@@ -1745,7 +1764,26 @@ void RenderAngeUnified::_render_scene(RenderDataRD *p_render_data, const Color &
 			_render_list(draw_list, main_fb_fmt, &params, 0, params.element_count);
 		}
 
-		// Subpass 1: Single-Pass On-Chip Deferred Tile Lighting
+		const bool coverage_resolve = use_flora_tile_vis && !flora_desktop_compute && rb->get_flora_coverage_resolve_callback().is_valid();
+		auto draw_flora = [&](const Callable &resolve_callback) {
+			// Flora on-chip visibility buffer + Stencil 0x80
+			RD::get_singleton()->draw_command_begin_label("Flora Subpass Vis");
+			draw_list = RD::get_singleton()->draw_list_switch_to_next_pass();
+			rb->get_flora_subpass_vis_callback().call(int64_t(draw_list), int64_t(main_fb_fmt), int64_t(RD::get_singleton()->draw_list_get_current_pass()), p_render_data);
+			RD::get_singleton()->draw_command_end_label();
+
+			// Single-sample on-chip Flora resolve (subpassLoad + Early-Stencil == 0x80)
+			RD::get_singleton()->draw_command_begin_label("Flora Subpass Resolve");
+			draw_list = RD::get_singleton()->draw_list_switch_to_next_pass();
+			resolve_callback.call(int64_t(draw_list), int64_t(main_fb_fmt), int64_t(RD::get_singleton()->draw_list_get_current_pass()), p_render_data, false, flora_has_velocity);
+			RD::get_singleton()->draw_command_end_label();
+			velocity_cleared_by_flora_subpass = flora_has_velocity;
+		};
+		if (coverage_resolve) {
+			draw_flora(rb->get_flora_coverage_resolve_callback());
+		}
+
+		// Single-pass on-chip deferred tile lighting
 		draw_list = RD::get_singleton()->draw_list_switch_to_next_pass();
 		if (render_list[RENDER_LIST_OPAQUE].elements.size() > 0) {
 			SceneShaderAngeUnified::ShaderSpecialization tile_spec = base_specialization;
@@ -1761,7 +1799,7 @@ void RenderAngeUnified::_render_scene(RenderDataRD *p_render_data, const Color &
 
 			TilePipelineKey tkey;
 			tkey.fb_format = main_fb_fmt;
-			tkey.subpass = 1;
+			tkey.subpass = RD::get_singleton()->draw_list_get_current_pass();
 			tkey.multiview = is_multiview ? 1u : 0u;
 			// These predicates are uniform across the view. Specializing them keeps unused
 			// shadow, atlas and ray-tracing code out of the mobile fragment register allocation.
@@ -1842,19 +1880,8 @@ void RenderAngeUnified::_render_scene(RenderDataRD *p_render_data, const Color &
 				draw_transparents(0, 0, 0);
 			}
 		} else {
-			if (use_flora_tile_vis) {
-				// Subpass 2: Flora On-Chip Visibility Buffer + Stencil 0x80
-				RD::get_singleton()->draw_command_begin_label("Flora Subpass Vis");
-				draw_list = RD::get_singleton()->draw_list_switch_to_next_pass();
-				rb->get_flora_subpass_vis_callback().call(int64_t(draw_list), int64_t(main_fb_fmt), int64_t(RD::get_singleton()->draw_list_get_current_pass()), p_render_data);
-				RD::get_singleton()->draw_command_end_label();
-
-				// Subpass 3: Flora Single-Sample Visible-Only On-Chip Resolve (subpassLoad + Early-Stencil == 0x80)
-				RD::get_singleton()->draw_command_begin_label("Flora Subpass Resolve");
-				draw_list = RD::get_singleton()->draw_list_switch_to_next_pass();
-				rb->get_flora_subpass_resolve_callback().call(int64_t(draw_list), int64_t(main_fb_fmt), int64_t(RD::get_singleton()->draw_list_get_current_pass()), p_render_data, false, flora_has_velocity);
-				RD::get_singleton()->draw_command_end_label();
-				velocity_cleared_by_flora_subpass = flora_has_velocity;
+			if (use_flora_tile_vis && !coverage_resolve) {
+				draw_flora(rb->get_flora_subpass_resolve_callback());
 			}
 
 			// Final Subpass (2, or 4 with FloraTileVis): Sky + Custom-Light Forward Escape Hatch + Merged Transparents
@@ -2269,7 +2296,7 @@ void RenderAngeUnified::_render_shadow_process() {
 		SceneState::ShadowPass &sp = scene_state.shadow_passes[i];
 		if (sp.pass_mode == PASS_MODE_VOXEL) {
 			LocalVector<RD::Uniform> uniforms;
-			_populate_render_pass_uniforms(uniforms, RENDER_LIST_SECONDARY, nullptr, false, RID(), RendererRD::MaterialStorage::get_singleton()->samplers_rd_get_default(), false, scene_state.shadow_passes.size() - 1u - i);
+			_populate_render_pass_uniforms(uniforms, RENDER_LIST_SECONDARY, nullptr, false, RID(), RendererRD::MaterialStorage::get_singleton()->samplers_rd_get_default(), false, scene_state.shadow_passes.size() - 1u - i, true);
 			RID shader = scene_shader.default_material_shader_ptr->get_shader_variant(SceneShaderAngeUnified::SHADER_VERSION_VOXEL_PASS, false);
 			sp.rp_uniform_set = UniformSetCacheRD::get_singleton()->get_cache_vec(shader, RENDER_PASS_UNIFORM_SET, uniforms);
 			continue;
