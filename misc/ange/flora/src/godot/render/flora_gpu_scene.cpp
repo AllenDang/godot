@@ -4806,9 +4806,8 @@ void FloraGpuScene::_on_shadow_pass(int64_t p_draw_list, int64_t p_fb_format,
                                 opaque_cmd_word * sizeof(uint32_t), 1u, 16u);
   }
 
-  // 2. Natural spotty leaf cutout shadow clusters (Cascade 0 <18m only;
-  //    Cascade 1+ & >=18m route stratified crown proxy to 0-discard pipe_opaque).
-  if (c_idx == 0u) {
+  // 2. Alpha-tested shadow casters in this cascade's cutout partition.
+  if (rt_->shadow_cutout_vertices != 0u) {
     RID pipe_cutout = rt_->get_shadow_pipeline(p_fb_format, true);
     if (pipe_cutout.is_valid()) {
       TypedArray<Ref<RDUniform>> sh_cu;

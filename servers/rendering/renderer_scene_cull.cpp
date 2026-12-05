@@ -2197,13 +2197,22 @@ void RendererSceneCull::_light_instance_setup_directional_shadow(int p_shadow_in
 	}
 
 	distances[splits] = max_distance;
-	// The extruded caster cull and the atlas must follow the same receiver partitions.
-	light_culler->prepare_directional_light(p_instance, p_shadow_index, distances);
+	const bool near_first_pair = p_near_first && !p_cam_orthogonal && splits == 2;
+	const bool overlap = near_first_pair || RSG::light_storage->light_directional_get_blend_splits(p_instance->base);
+	real_t slice_starts[4] = { min_distance };
+	for (int i = 1; i < splits; i++) {
+		slice_starts[i] = overlap ? distances[i - 1] : distances[i];
+		if (overlap && (near_first_pair || use_distribution)) {
+			// Unified samples the next map only in the last 10% before the split.
+			slice_starts[i] = MAX(slice_starts[i], real_t(0.9) * distances[i]);
+		}
+	}
+	// Project and cull the same receivers, including the transition strip.
+	RSG::light_storage->light_instance_set_directional_blend_override(light->instance, near_first_pair);
+	light_culler->prepare_directional_light(p_instance, p_shadow_index, distances, slice_starts);
 
 	const Size2i tile_extent = use_distribution ? RSG::light_storage->get_directional_light_shadow_extent(light->instance) : Size2i();
 	const real_t texture_size = use_distribution ? MIN(tile_extent.x, tile_extent.y) : RSG::light_storage->get_directional_light_shadow_size(light->instance);
-
-	bool overlap = RSG::light_storage->light_directional_get_blend_splits(p_instance->base);
 
 	cull.shadow_count = p_shadow_index + 1;
 	cull.shadows[p_shadow_index].cascade_count = splits;
@@ -2218,11 +2227,7 @@ void RendererSceneCull::_light_instance_setup_directional_shadow(int p_shadow_in
 
 		real_t aspect = p_cam_projection.get_aspect();
 
-		real_t slice_near = distances[(i == 0 || !overlap) ? i : i - 1];
-		if (use_distribution && overlap && i > 0) {
-			// The previous cascade is sampled in its last 10% in the Unified shader.
-			slice_near = MAX(slice_near, distances[i] * real_t(0.9));
-		}
+		const real_t slice_near = slice_starts[i];
 		if (p_cam_orthogonal) {
 			Vector2 vp_he = p_cam_projection.get_viewport_half_extents();
 

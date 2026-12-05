@@ -123,6 +123,7 @@ private:
 		uint32_t cull_mask = 0;
 		uint32_t light_directional_index = 0;
 
+		bool directional_blend_override = false;
 		Rect2 directional_rect;
 
 		HashSet<RID> shadow_atlases; //shadow atlases where this light is registered
@@ -631,6 +632,7 @@ public:
 	virtual void light_instance_set_transform(RID p_light_instance, const Transform3D &p_transform) override;
 	virtual void light_instance_set_aabb(RID p_light_instance, const AABB &p_aabb) override;
 	virtual void light_instance_set_shadow_transform(RID p_light_instance, const Projection &p_projection, const Transform3D &p_transform, float p_far, float p_split, int p_pass, float p_shadow_texel_size, float p_bias_scale = 1.0, float p_range_begin = 0, const Vector2 &p_uv_scale = Vector2()) override;
+	virtual void light_instance_set_directional_blend_override(RID p_light_instance, bool p_enable) override;
 	virtual void light_instance_mark_visible(RID p_light_instance) override;
 
 	virtual bool light_instance_is_shadow_visible_at_position(RID p_light_instance, const Vector3 &p_position) const override {
@@ -843,6 +845,15 @@ public:
 		}
 
 		return blend_splits;
+	}
+	bool directional_shadows_use_at_most_two_cascades(uint32_t p_count) const {
+		for (uint32_t i = 0; i < p_count; i++) {
+			const DirectionalLightData &light = directional_lights[i];
+			if (light.shadow_opacity > 0.001f && light.shadow_split_offsets[1] < light.shadow_split_offsets[3]) {
+				return false;
+			}
+		}
+		return true;
 	}
 	bool has_directional_shadows(const uint32_t p_directional_light_count) {
 		for (uint32_t i = 0; i < p_directional_light_count; i++) {

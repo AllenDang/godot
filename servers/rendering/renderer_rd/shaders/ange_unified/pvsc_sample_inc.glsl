@@ -55,7 +55,7 @@ float ange_sample_directional_pcss(
 	// Exact cascade tile UV clamp to prevent blocker/PCF taps from bleeding into neighboring splits:
 	vec2 tile_min = vec2(0.0);
 	vec2 tile_max = vec2(1.0);
-	bool sdsm = ange_unified.sdsm_active > 0.5 && split_offsets.y < split_offsets.w - 1e-3;
+	bool sdsm = !sc_at_most_two_shadow_cascades() && ange_unified.sdsm_active > 0.5 && split_offsets.y < split_offsets.w - 1e-3;
 	if (sdsm) {
 		// Packed pixel rectangles stay exact when multiple suns share one atlas.
 		vec2 origin = vec2(atlas_tile.x & 65535u, atlas_tile.x >> 16u);
@@ -68,7 +68,7 @@ float ange_sample_directional_pcss(
 		} else {
 			tile_min.y = 0.5;
 		}
-		if (split_offsets.y < split_offsets.w - 1e-3) {
+		if (!sc_at_most_two_shadow_cascades() && split_offsets.y < split_offsets.w - 1e-3) {
 			if (pos.x < 0.5) {
 				tile_max.x = 0.5;
 			} else {
@@ -79,7 +79,8 @@ float ange_sample_directional_pcss(
 	tile_min += px_size * 0.75;
 	tile_max -= px_size * 0.75;
 
-	if (cone_radius <= 0.0) {
+	// The view specialization removes the blocker search from hard-shadow pipelines.
+	if (!sc_use_directional_soft_shadows() || cone_radius <= 0.0) {
 		vec2 uv = clamp(pos, tile_min, tile_max);
 		if (sc_directional_soft_shadow_samples() == 0u || filter_scale <= 1e-4) {
 			return texture(sampler2DShadow(shadow_tex, shadow_sampler), vec3(uv, depth));
@@ -187,7 +188,7 @@ float ange_eval_directional_pssm_shadow(uint i, vec3 vertex, vec3 bias_normal, f
 		cascade_uv_scale = directional_lights.data[i].uv_scale1;
 		cascade_z_range = directional_lights.data[i].shadow_z_range.x;
 		cascade = 0u;
-	} else if (depth_z < directional_lights.data[i].shadow_split_offsets.y) {
+	} else if (sc_at_most_two_shadow_cascades() || depth_z < directional_lights.data[i].shadow_split_offsets.y) {
 		vec4 v = vec4(vertex, 1.0);
 		ANGE_PSSM_BIAS(v, 1)
 		pssm_coord = directional_lights.data[i].shadow_matrix2 * v;
@@ -226,48 +227,34 @@ float ange_eval_directional_pssm_shadow(uint i, vec3 vertex, vec3 bias_normal, f
 			directional_lights.data[i].soft_shadow_scale,
 			taa_frame_count, directional_lights.data[i].atlas_tile, cascade);
 
-	if (sc_directional_light_blend_split(i)) {
-		float pssm_blend = 0.0;
-		vec4 pssm_coord2 = pssm_coord;
-		vec2 uv_scale2 = cascade_uv_scale;
-		float z_range2 = cascade_z_range;
-
-		if (depth_z < directional_lights.data[i].shadow_split_offsets.x) {
-			vec4 v = vec4(vertex, 1.0);
+	// Repeated split offsets mark the last physical map in one- and two-cascade atlases.
+	float split_end = directional_lights.data[i].shadow_split_offsets[cascade];
+	if (sc_directional_light_blend_split(i) && split_end < directional_lights.data[i].shadow_split_offsets.w && depth_z > 0.9 * split_end) {
+		vec4 v = vec4(vertex, 1.0);
+		vec4 next_coord;
+		vec2 next_uv_scale;
+		float next_z_range;
+		if (sc_at_most_two_shadow_cascades() || cascade == 0u) {
 			ANGE_PSSM_BIAS(v, 1)
-			pssm_coord2 = directional_lights.data[i].shadow_matrix2 * v;
-			uv_scale2 = directional_lights.data[i].uv_scale2;
-			z_range2 = directional_lights.data[i].shadow_z_range.y;
-			pssm_blend = smoothstep(directional_lights.data[i].shadow_split_offsets.x * 0.9, directional_lights.data[i].shadow_split_offsets.x, depth_z);
-		} else if (depth_z < directional_lights.data[i].shadow_split_offsets.y) {
-			vec4 v = vec4(vertex, 1.0);
+			next_coord = directional_lights.data[i].shadow_matrix2 * v;
+			next_uv_scale = directional_lights.data[i].uv_scale2;
+			next_z_range = directional_lights.data[i].shadow_z_range.y;
+		} else if (cascade == 1u) {
 			ANGE_PSSM_BIAS(v, 2)
-			pssm_coord2 = directional_lights.data[i].shadow_matrix3 * v;
-			uv_scale2 = directional_lights.data[i].uv_scale3;
-			z_range2 = directional_lights.data[i].shadow_z_range.z;
-			pssm_blend = smoothstep(directional_lights.data[i].shadow_split_offsets.y * 0.9, directional_lights.data[i].shadow_split_offsets.y, depth_z);
-		} else if (depth_z < directional_lights.data[i].shadow_split_offsets.z) {
-			vec4 v = vec4(vertex, 1.0);
+			next_coord = directional_lights.data[i].shadow_matrix3 * v;
+			next_uv_scale = directional_lights.data[i].uv_scale3;
+			next_z_range = directional_lights.data[i].shadow_z_range.z;
+		} else {
 			ANGE_PSSM_BIAS(v, 3)
-			pssm_coord2 = directional_lights.data[i].shadow_matrix4 * v;
-			uv_scale2 = directional_lights.data[i].uv_scale4;
-			z_range2 = directional_lights.data[i].shadow_z_range.w;
-			pssm_blend = smoothstep(directional_lights.data[i].shadow_split_offsets.z * 0.9, directional_lights.data[i].shadow_split_offsets.z, depth_z);
+			next_coord = directional_lights.data[i].shadow_matrix4 * v;
+			next_uv_scale = directional_lights.data[i].uv_scale4;
+			next_z_range = directional_lights.data[i].shadow_z_range.w;
 		}
-
-		if (pssm_blend > 0.001) {
-			pssm_coord2 /= max(pssm_coord2.w, 1e-6);
-			float shadow2 = ange_sample_directional_pcss(
-					directional_shadow_atlas,
-					pssm_coord2,
-					uv_scale2,
-					z_range2,
-					directional_lights.data[i].shadow_split_offsets,
-					cone_radius,
-					directional_lights.data[i].soft_shadow_scale,
-					taa_frame_count, directional_lights.data[i].atlas_tile, cascade + 1u);
-			shadow = mix(shadow, shadow2, pssm_blend);
-		}
+		next_coord /= max(next_coord.w, 1e-6);
+		float next_shadow = ange_sample_directional_pcss(directional_shadow_atlas, next_coord, next_uv_scale, next_z_range,
+				directional_lights.data[i].shadow_split_offsets, cone_radius, directional_lights.data[i].soft_shadow_scale,
+				taa_frame_count, directional_lights.data[i].atlas_tile, cascade + 1u);
+		shadow = mix(shadow, next_shadow, smoothstep(0.9 * split_end, split_end, depth_z));
 	}
 
 #undef ANGE_PSSM_BIAS

@@ -226,7 +226,7 @@ bool sc_directional_light_blend_split(uint i) {
 	return ((sc_packed_1() >> (23 + i)) & 1U) != 0;
 }
 
-bool sc_use_lightmap_specular() {
+bool sc_at_most_two_shadow_cascades() {
 	return ((sc_packed_1() >> 31) & 1U) != 0;
 }
 
