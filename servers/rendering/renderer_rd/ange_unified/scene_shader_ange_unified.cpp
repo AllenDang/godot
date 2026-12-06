@@ -182,12 +182,18 @@ void SceneShaderAngeUnified::ShaderData::set_code(const String &p_code) {
 		depth_test = DEPTH_TEST_ENABLED;
 	}
 
-	// The G-buffer writer selects its material packing from these same compiler defines.
-	uses_extended_gbuffer = gen_code.defines.has("#define LIGHT_BACKLIGHT_USED\n") ||
-			gen_code.defines.has("#define LIGHT_CLEARCOAT_USED\n") ||
-			gen_code.defines.has("#define LIGHT_RIM_USED\n") ||
+	// The G-buffer writer selects its material packing from these same compiler defines
+	// in mutually-exclusive #if/#elif priority order (matching scene_ange_unified.glsl).
+	gbuffer_model_mask = 0;
+	if (gen_code.defines.has("#define LIGHT_BACKLIGHT_USED\n")) {
+		gbuffer_model_mask = GBUF_MODEL_FOLIAGE;
+	} else if (gen_code.defines.has("#define LIGHT_CLEARCOAT_USED\n")) {
+		gbuffer_model_mask = GBUF_MODEL_CLEARCOAT;
+	} else if (gen_code.defines.has("#define LIGHT_RIM_USED\n") ||
 			gen_code.defines.has("#define ENABLE_SSS\n") ||
-			gen_code.defines.has("#define SSS_MODE_SKIN\n");
+			gen_code.defines.has("#define SSS_MODE_SKIN\n")) {
+		gbuffer_model_mask = GBUF_MODEL_CHARACTER;
+	}
 	uses_vertex_time = gen_code.uses_vertex_time;
 	uses_fragment_time = gen_code.uses_fragment_time;
 	uses_screen_texture_mipmaps = gen_code.uses_screen_texture_mipmaps;

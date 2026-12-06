@@ -168,11 +168,14 @@ void main() {
 #ifdef USE_DEPTH_GUIDE
 	// Split center tile (part 0, computes variance) from halo (part 1, no variance)
 	// so second_moment is dead before halo work and both 8-tap filters stay unrolled.
+	// Save part-0 center guide in register so pass 2 avoids a redundant global fetch.
+	vec4 center_p0;
 	{
 		ivec2 cp = local;
 		int idx = (local.y + 2) * INNER.x + local.x + 2;
 		ivec2 cq = clamp(origin + cp, ivec2(0), hi);
 		vec4 center = texelFetch(surface_guide, cq, 0);
+		center_p0 = center;
 		vec4 gi = vec4(0.0, 0.0, 0.0, 1.0);
 		vec4 bent = vec4(0.0, 1.0, 0.0, 1.0);
 		if (center.w < SKY_DEPTH) {
@@ -296,7 +299,7 @@ void main() {
 	}
 	int inner = (local.y + 2) * INNER.x + local.x + 2;
 #ifdef USE_DEPTH_GUIDE
-	vec4 center = texelFetch(surface_guide, p, 0);
+	vec4 center = center_p0;
 	vec4 gi = vec4(0.0, 0.0, 0.0, 1.0);
 	vec4 bent = vec4(0.0, 1.0, 0.0, 1.0);
 #else

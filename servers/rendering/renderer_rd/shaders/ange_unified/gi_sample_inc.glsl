@@ -259,15 +259,25 @@ void ange_evaluate_hybrid_gi(
 	vec3 world_irr = vec3(0.0);
 	vec3 bent_n = world_normal;
 	float sky_vis = 1.0;
+	float first_fade = 1.0;
 	bool hit = false;
 
+#ifdef GL_EXT_control_flow_attributes
+	[[dont_unroll]]
+#endif
 	for (int c = 0; c < 3; c++) {
 		vec3 c_irr;
 		vec3 c_bn;
 		float c_vis;
 		float c_fade;
 		vec4 aperture;
-		if (ange_sample_gi_cascade(c, world_pos, world_normal, c_irr, c_bn, c_vis, c_fade, aperture)) {
+		if (!ange_sample_gi_cascade(c, world_pos, world_normal, c_irr, c_bn, c_vis, c_fade, aperture)) {
+			if (hit) {
+				break;
+			}
+			continue;
+		}
+		if (!hit) {
 			if (c == 0 && ange_unified.gi_cascade_scroll_offset[0].x > 0.5) {
 				// The local cosine integral includes radiance only on hit directions.
 				// Keep escaped directions available to the material's reflection source.
@@ -285,19 +295,16 @@ void ange_evaluate_hybrid_gi(
 			world_irr = c_irr;
 			bent_n = c_bn;
 			sky_vis = c_vis;
+			first_fade = c_fade;
 			hit = true;
-			if (c_fade < 0.99 && (c + 1) < 3) {
-				vec3 n_irr;
-				vec3 n_bn;
-				float n_vis;
-				float n_fade;
-				if (ange_sample_gi_cascade(c + 1, world_pos, world_normal, n_irr, n_bn, n_vis, n_fade, aperture)) {
-					r_aperture.a *= c_fade;
-					world_irr = mix(n_irr, c_irr, c_fade);
-					bent_n = normalize(mix(n_bn, c_bn, c_fade));
-					sky_vis = mix(n_vis, c_vis, c_fade);
-				}
+			if (c_fade >= 0.99) {
+				break;
 			}
+		} else {
+			r_aperture.a *= first_fade;
+			world_irr = mix(c_irr, world_irr, first_fade);
+			bent_n = normalize(mix(c_bn, bent_n, first_fade));
+			sky_vis = mix(c_vis, sky_vis, first_fade);
 			break;
 		}
 	}

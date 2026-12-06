@@ -26,6 +26,7 @@ void ZBinLightGrid::initialize() {
 	zero.resize(ZBIN_HEADER_UINTS * sizeof(uint32_t));
 	memset(zero.ptrw(), 0, zero.size());
 	RD::get_singleton()->buffer_update(storage_buffer, 0, zero.size(), zero.ptr());
+	last_empty = false;
 }
 
 void ZBinLightGrid::free() {
@@ -33,6 +34,7 @@ void ZBinLightGrid::free() {
 		RD::get_singleton()->free_rid(storage_buffer);
 		storage_buffer = RID();
 		allocated_bytes = 0;
+		last_empty = false;
 	}
 }
 
@@ -62,6 +64,7 @@ void ZBinLightGrid::build(
 		RD::get_singleton()->free_rid(storage_buffer);
 		allocated_bytes = Math::next_power_of_2(required_bytes);
 		storage_buffer = RD::get_singleton()->storage_buffer_create(allocated_bytes);
+		last_empty = false;
 	}
 
 	const float z_near = MAX(p_z_near, 0.05f);
@@ -80,6 +83,22 @@ void ZBinLightGrid::build(
 	r_ubo.capsule_and_zbin_counts[3] = active_count;
 	r_ubo.zbin_depth_params[3] = float(active_count);
 
+	if (active_count == 0) {
+		if (!last_empty) {
+			cpu_staging.resize(ZBIN_HEADER_UINTS);
+			uint32_t *hdr = cpu_staging.ptr();
+			memset(hdr, 0, ZBIN_HEADER_UINTS * sizeof(uint32_t));
+			for (uint32_t b = 0; b < ANGE_ZBIN_SLICE_COUNT; b++) {
+				hdr[128 + b * 2 + 0] = ANGE_ZBIN_MAX_LIGHTS;
+				hdr[128 + b * 2 + 1] = 0u;
+			}
+			RD::get_singleton()->buffer_update(storage_buffer, 0, ZBIN_HEADER_UINTS * sizeof(uint32_t), hdr);
+			last_empty = true;
+		}
+		return;
+	}
+	last_empty = false;
+
 	cpu_staging.resize(required_uints);
 	uint32_t *buf = cpu_staging.ptr();
 	memset(buf, 0, required_bytes);
@@ -88,11 +107,6 @@ void ZBinLightGrid::build(
 	for (uint32_t b = 0; b < ANGE_ZBIN_SLICE_COUNT; b++) {
 		buf[128 + b * 2 + 0] = ANGE_ZBIN_MAX_LIGHTS;
 		buf[128 + b * 2 + 1] = 0u;
-	}
-
-	if (active_count == 0) {
-		RD::get_singleton()->buffer_update(storage_buffer, 0, ZBIN_HEADER_UINTS * sizeof(uint32_t), buf);
-		return;
 	}
 
 	scratch_lights.resize(active_count);

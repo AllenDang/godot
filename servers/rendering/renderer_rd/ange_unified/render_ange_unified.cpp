@@ -55,7 +55,7 @@ void RenderAngeUnified::ForwardIDStorageUnified::map_forward_id(RendererRD::Forw
 	forward_id_allocators[p_type].last_pass[p_id] = p_last_pass;
 }
 
-void RenderAngeUnified::fill_push_constant_instance_indices(SceneState::InstanceData *p_instance_data, const GeometryInstanceAngeUnified *p_instance) {
+void RenderAngeUnified::fill_push_constant_instance_indices(SceneState::InstanceData *p_instance_data, const GeometryInstanceAngeUnified *p_instance, bool p_gbuffer_only) {
 	uint64_t current_frame = RSG::rasterizer->get_frame_number();
 
 	auto pack_ids = [&](RendererRD::ForwardIDType p_type, const RendererRD::ForwardID *p_ids, uint32_t p_count, uint32_t *r_out) {
@@ -76,10 +76,23 @@ void RenderAngeUnified::fill_push_constant_instance_indices(SceneState::Instance
 		}
 	};
 
+	pack_ids(RendererRD::FORWARD_ID_TYPE_DECAL, p_instance->decals, p_instance->decals_count, p_instance_data->decals);
+	if (p_gbuffer_only) {
+		// G-buffer pass (Subpass 0) only evaluates decals; local lights and reflection probes run in Subpass 1 tile_lighting_pass.
+		p_instance_data->omni_lights[0] = 0xFFFFFFFFu;
+		p_instance_data->omni_lights[1] = 0xFFFFFFFFu;
+		p_instance_data->spot_lights[0] = 0xFFFFFFFFu;
+		p_instance_data->spot_lights[1] = 0xFFFFFFFFu;
+		p_instance_data->area_lights[0] = 0xFFFFFFFFu;
+		p_instance_data->area_lights[1] = 0xFFFFFFFFu;
+		p_instance_data->reflection_probes[0] = 0xFFFFFFFFu;
+		p_instance_data->reflection_probes[1] = 0xFFFFFFFFu;
+		return;
+	}
+
 	pack_ids(RendererRD::FORWARD_ID_TYPE_OMNI_LIGHT, p_instance->omni_lights, p_instance->omni_light_count, p_instance_data->omni_lights);
 	pack_ids(RendererRD::FORWARD_ID_TYPE_SPOT_LIGHT, p_instance->spot_lights, p_instance->spot_light_count, p_instance_data->spot_lights);
 	pack_ids(RendererRD::FORWARD_ID_TYPE_AREA_LIGHT, p_instance->area_lights, p_instance->area_light_count, p_instance_data->area_lights);
-	pack_ids(RendererRD::FORWARD_ID_TYPE_DECAL, p_instance->decals, p_instance->decals_count, p_instance_data->decals);
 
 	p_instance_data->reflection_probes[0] = 0xFFFFFFFFu;
 	p_instance_data->reflection_probes[1] = 0xFFFFFFFFu;
@@ -117,6 +130,7 @@ void RenderAngeUnified::RenderBufferDataAngeUnified::free_data() {
 	allocated_size = Size2i();
 	allocated_views = 0;
 	prev_frame_valid = false;
+	velocity_static_cleared = false;
 	if (sdsm.buffer.is_valid()) {
 		rd->free_rid(sdsm.buffer);
 	}
@@ -197,6 +211,7 @@ void RenderAngeUnified::RenderBufferDataAngeUnified::ensure_allocated(RD::DataFo
 	curr_depth_ping = 0;
 	last_valid_depth_ping = 0;
 	prev_frame_valid = false;
+	velocity_static_cleared = false;
 }
 
 RID RenderAngeUnified::RenderBufferDataAngeUnified::get_main_multipass_fb(bool p_use_raw_color, bool p_use_flora, bool p_flora_desktop_compute, bool p_flora_has_velocity) {
@@ -219,6 +234,9 @@ RID RenderAngeUnified::RenderBufferDataAngeUnified::get_main_multipass_fb(bool p
 			vis_att = textures.size();
 			textures.push_back(vis_tex);
 			if (p_flora_has_velocity && !p_flora_desktop_compute) {
+				if (!render_buffers->has_velocity_buffer(false)) {
+					velocity_static_cleared = false;
+				}
 				render_buffers->ensure_velocity();
 				RID vel_tex = render_buffers->get_velocity_buffer(false);
 				if (vel_tex.is_valid()) {
@@ -401,7 +419,7 @@ void RenderAngeUnified::setup_render_buffer_data(Ref<RenderSceneBuffersRD> p_ren
 }
 
 RD::DataFormat RenderAngeUnified::_render_buffers_get_preferred_color_format() {
-	const uint32_t required = RD::TEXTURE_USAGE_COLOR_ATTACHMENT_BIT | RD::TEXTURE_USAGE_SAMPLING_BIT | RD::TEXTURE_USAGE_INPUT_ATTACHMENT_BIT | RD::TEXTURE_USAGE_STORAGE_BIT;
+	const uint32_t required = RD::TEXTURE_USAGE_COLOR_ATTACHMENT_BIT | RD::TEXTURE_USAGE_SAMPLING_BIT | RD::TEXTURE_USAGE_INPUT_ATTACHMENT_BIT;
 	if (RD::get_singleton()->texture_is_format_supported_for_usage(RD::DATA_FORMAT_B10G11R11_UFLOAT_PACK32, required)) {
 		return RD::DATA_FORMAT_B10G11R11_UFLOAT_PACK32;
 	}
@@ -1485,6 +1503,9 @@ void RenderAngeUnified::_render_scene(RenderDataRD *p_render_data, const Color &
 		p_render_data->scene_data->taa_frame_count = float(frame & 1023u);
 	}
 	if (rb_data.is_valid() && motion_vectors_required && !has_override_velocity) {
+		if (!rb->has_velocity_buffer(false)) {
+			rb_data->velocity_static_cleared = false;
+		}
 		rb->ensure_velocity();
 	}
 
@@ -1593,7 +1614,7 @@ void RenderAngeUnified::_render_scene(RenderDataRD *p_render_data, const Color &
 	render_list[RENDER_LIST_CUSTOM_FORWARD].sort_by_key();
 	render_list[RENDER_LIST_ALPHA].sort_by_reverse_depth_and_priority();
 
-	_fill_instance_data(RENDER_LIST_OPAQUE);
+	_fill_instance_data(RENDER_LIST_OPAQUE, 0, -1, true, !(is_reflection_probe || use_msaa));
 	_fill_instance_data(RENDER_LIST_CUSTOM_FORWARD);
 	_fill_instance_data(RENDER_LIST_ALPHA);
 	if (scene_state.used_lightmap) {
@@ -1673,6 +1694,7 @@ void RenderAngeUnified::_render_scene(RenderDataRD *p_render_data, const Color &
 	const bool flora_has_velocity = use_flora_tile_vis && motion_vectors_required && !has_override_velocity;
 	const bool use_raw_color = run_taau && !separate_transparents && !flora_desktop_compute;
 	bool velocity_cleared_by_flora_subpass = false;
+	bool static_velocity = false;
 	const bool has_alpha = !render_list[RENDER_LIST_ALPHA].elements.is_empty();
 
 	auto draw_transparents = [&](RD::DrawListID p_list, RD::FramebufferFormatID p_format, uint32_t p_subpass) {
@@ -1829,8 +1851,18 @@ void RenderAngeUnified::_render_scene(RenderDataRD *p_render_data, const Color &
 			// shadow, atlas and ray-tracing code out of the mobile fragment register allocation.
 			// Hardware Early-Stencil (TILE_EARLY_STENCIL) culls covered Flora quads without
 			// emitting fragment discard (which inhibits early-Z/stencil on Apple Silicon & Adreno).
-			if (!gbuffer_has_extended_material && get_debug_draw_mode() == RSE::VIEWPORT_DEBUG_DRAW_DISABLED) {
-				tkey.view_features |= TILE_STANDARD_PBR_ONLY;
+			if (get_debug_draw_mode() != RSE::VIEWPORT_DEBUG_DRAW_DISABLED) {
+				tkey.view_features |= TILE_HAS_FOLIAGE | TILE_HAS_CLEARCOAT | TILE_HAS_CHARACTER;
+			} else {
+				if (gbuffer_model_mask & SceneShaderAngeUnified::ShaderData::GBUF_MODEL_FOLIAGE) {
+					tkey.view_features |= TILE_HAS_FOLIAGE;
+				}
+				if (gbuffer_model_mask & SceneShaderAngeUnified::ShaderData::GBUF_MODEL_CLEARCOAT) {
+					tkey.view_features |= TILE_HAS_CLEARCOAT;
+				}
+				if (gbuffer_model_mask & SceneShaderAngeUnified::ShaderData::GBUF_MODEL_CHARACTER) {
+					tkey.view_features |= TILE_HAS_CHARACTER;
+				}
 			}
 			if (light_storage->has_directional_shadows(p_render_data->directional_light_count)) {
 				tkey.view_features |= TILE_DIRECTIONAL_SHADOWS;
@@ -1844,12 +1876,13 @@ void RenderAngeUnified::_render_scene(RenderDataRD *p_render_data, const Color &
 			const bool native_height_fog = is_environment(p_render_data->environment) &&
 					RendererEnvironmentStorage::get_singleton()->environment_get_height_fog_data(p_render_data->environment).options[2] > 0.0f;
 			const Vector4 &ap = p_render_data->scene_data->aerial_perspective_parameters;
-			if (native_height_fog || ap.x > 0.0f || ap.y > 0.0f) {
-				tkey.view_features |= TILE_NATIVE_FOG;
-			}
 			if (native_height_fog) {
+				tkey.view_features |= TILE_NATIVE_HEIGHT_FOG;
 				// Native height fog overrides legacy fog in tile_lighting_pass; dead-code eliminate legacy fog.
 				tile_spec.disable_fog = true;
+			}
+			if (ap.x > 0.0f || ap.y > 0.0f) {
+				tkey.view_features |= TILE_AERIAL_PERSPECTIVE;
 			}
 			if (quality.contact_shadows && active_ubo_cpu.gi_sky_ambient_ground[3] > 0.5f) {
 				tkey.view_features |= TILE_CONTACT_SHADOWS;
@@ -2012,42 +2045,48 @@ void RenderAngeUnified::_render_scene(RenderDataRD *p_render_data, const Color &
 		}
 
 		// Sparse dynamic motion vectors (0 cost for static terrain/buildings; (-1, -1) sentinel derived inline by MobileTAAU):
-		if (rb_data.is_valid() && motion_vectors_required && !has_override_velocity && !use_msaa) {
-			const bool need_clear = !velocity_cleared_by_flora_subpass;
-			const bool need_draw = scene_state.has_dynamic_opaque_motion;
-			if (need_clear || need_draw) {
-				RID mv_fb = rb_data->get_motion_vectors_fb();
-				if (mv_fb.is_valid()) {
-					RD::get_singleton()->draw_command_begin_label("Render Dynamic Motion Vectors");
-					Vector<Color> mv_clear;
-					BitField<RD::DrawFlags> mv_flags = RD::DRAW_DEFAULT_ALL;
-					if (need_clear) {
-						mv_clear.push_back(Color(-1.0f, -1.0f, 0.0f, 0.0f));
-						mv_flags = RD::DRAW_CLEAR_COLOR_0;
-					}
-					if (need_draw) {
-						auto fmt = RD::get_singleton()->framebuffer_get_format(mv_fb);
-						auto list = RD::get_singleton()->draw_list_begin(mv_fb, mv_flags, mv_clear, 0.0f, 0u, p_render_data->render_region);
-						auto draw_motion = [&](RenderListType p_list) {
-							RenderList &surfaces = render_list[p_list];
-							RID set = _setup_render_pass_uniform_set(p_list, nullptr, is_multiview, RID(), samplers);
-							RenderListParameters params(surfaces.elements.ptr(), surfaces.element_info.ptr(), surfaces.elements.size(), reverse_cull, PASS_MODE_MOTION_VECTORS, set, base_specialization, false, Vector2(), p_render_data->scene_data->lod_distance_multiplier, p_render_data->scene_data->screen_mesh_lod_threshold, p_render_data->scene_data->view_count);
-							params.dynamic_motion_only = true;
-							params.framebuffer_format = fmt;
-							_render_list(list, fmt, &params, 0, params.element_count);
-						};
-						draw_motion(RENDER_LIST_OPAQUE);
-						if (defer_fog && !render_list[RENDER_LIST_CUSTOM_FORWARD].elements.is_empty()) {
-							draw_motion(RENDER_LIST_CUSTOM_FORWARD);
+		if (rb_data.is_valid() && motion_vectors_required) {
+			if (has_override_velocity || use_msaa || flora_has_velocity || velocity_cleared_by_flora_subpass) {
+				rb_data->velocity_static_cleared = false;
+			} else {
+				const bool need_draw = scene_state.has_dynamic_opaque_motion;
+				const bool need_clear = need_draw || !rb_data->velocity_static_cleared;
+				if (need_clear || need_draw) {
+					RID mv_fb = rb_data->get_motion_vectors_fb();
+					if (mv_fb.is_valid()) {
+						RD::get_singleton()->draw_command_begin_label("Render Dynamic Motion Vectors");
+						Vector<Color> mv_clear = { Color(-1.0f, -1.0f, 0.0f, 0.0f) };
+						BitField<RD::DrawFlags> mv_flags = RD::DRAW_CLEAR_COLOR_0;
+						if (need_draw) {
+							auto fmt = RD::get_singleton()->framebuffer_get_format(mv_fb);
+							auto list = RD::get_singleton()->draw_list_begin(mv_fb, mv_flags, mv_clear, 0.0f, 0u, p_render_data->render_region);
+							auto draw_motion = [&](RenderListType p_list) {
+								RenderList &surfaces = render_list[p_list];
+								RID set = _setup_render_pass_uniform_set(p_list, nullptr, is_multiview, RID(), samplers);
+								RenderListParameters params(surfaces.elements.ptr(), surfaces.element_info.ptr(), surfaces.elements.size(), reverse_cull, PASS_MODE_MOTION_VECTORS, set, base_specialization, false, Vector2(), p_render_data->scene_data->lod_distance_multiplier, p_render_data->scene_data->screen_mesh_lod_threshold, p_render_data->scene_data->view_count);
+								params.dynamic_motion_only = true;
+								params.framebuffer_format = fmt;
+								_render_list(list, fmt, &params, 0, params.element_count);
+							};
+							draw_motion(RENDER_LIST_OPAQUE);
+							if (defer_fog && !render_list[RENDER_LIST_CUSTOM_FORWARD].elements.is_empty()) {
+								draw_motion(RENDER_LIST_CUSTOM_FORWARD);
+							}
+							RD::get_singleton()->draw_list_end();
+							rb_data->velocity_static_cleared = false;
+						} else {
+							RD::get_singleton()->draw_list_begin(mv_fb, mv_flags, mv_clear, 0.0f, 0u, p_render_data->render_region);
+							RD::get_singleton()->draw_list_end();
+							const bool full_region = (p_render_data->render_region == Rect2i()) || (p_render_data->render_region == Rect2i(Point2i(), screen_size));
+							rb_data->velocity_static_cleared = full_region;
 						}
-						RD::get_singleton()->draw_list_end();
-					} else {
-						RD::get_singleton()->draw_list_begin(mv_fb, mv_flags, mv_clear, 0.0f, 0u, p_render_data->render_region);
-						RD::get_singleton()->draw_list_end();
+						RD::get_singleton()->draw_command_end_label();
 					}
-					RD::get_singleton()->draw_command_end_label();
 				}
+				static_velocity = !need_draw;
 			}
+		} else if (rb_data.is_valid()) {
+			rb_data->velocity_static_cleared = false;
 		}
 
 		// Mobile TAAU Resolve + History Update:
@@ -2092,6 +2131,7 @@ void RenderAngeUnified::_render_scene(RenderDataRD *p_render_data, const Color &
 
 	if (use_msaa && !msaa_gi && rb_data.is_valid()) {
 		rb_data->prev_frame_valid = false;
+		rb_data->velocity_static_cleared = false;
 		rb_data->last_resolved_depth = RID();
 		rb_data->screen_history.valid = false;
 	}
@@ -2105,7 +2145,7 @@ void RenderAngeUnified::_render_scene(RenderDataRD *p_render_data, const Color &
 			mobile_taau->process(rb,
 					p_render_data->scene_data->cam_projection, p_render_data->scene_data->cam_transform,
 					p_render_data->scene_data->prev_cam_projection, p_render_data->scene_data->prev_cam_transform,
-					p_render_data->scene_data->taa_jitter);
+					p_render_data->scene_data->taa_jitter, static_velocity);
 			RD::get_singleton()->draw_command_end_label();
 		}
 		_render_buffers_post_process_and_tonemap(p_render_data, use_msaa);
@@ -2500,7 +2540,7 @@ void RenderAngeUnified::SceneState::grow_instance_buffer(RenderListType p_render
 	}
 }
 
-void RenderAngeUnified::_fill_instance_data(RenderListType p_render_list, uint32_t p_offset, int32_t p_max_elements, bool p_update_buffer) {
+void RenderAngeUnified::_fill_instance_data(RenderListType p_render_list, uint32_t p_offset, int32_t p_max_elements, bool p_update_buffer, bool p_gbuffer_only) {
 	RenderList *rl = &render_list[p_render_list];
 	uint32_t element_total = p_max_elements >= 0 ? uint32_t(p_max_elements) : rl->elements.size();
 	rl->element_info.resize(p_offset + element_total);
@@ -2558,7 +2598,7 @@ void RenderAngeUnified::_fill_instance_data(RenderListType p_render_list, uint32
 		}
 
 		if (p_render_list != RENDER_LIST_SECONDARY) {
-			fill_push_constant_instance_indices(&instance_data, inst);
+			fill_push_constant_instance_indices(&instance_data, inst, p_gbuffer_only);
 		} else {
 			// Shadow / depth-only / RSM secondary passes never sample local lights, decals, or reflection probes.
 			instance_data.omni_lights[0] = 0xFFFFFFFFu;
@@ -2617,7 +2657,7 @@ void RenderAngeUnified::_fill_render_list(RenderListType p_render_list, const Re
 	float z_max = MAX(1.0f, p_render_data->scene_data->cam_projection.get_z_far() - p_render_data->scene_data->cam_projection.get_z_near());
 
 	if (p_pass_mode == PASS_MODE_GBUFFER && !p_append) {
-		gbuffer_has_extended_material = false;
+		gbuffer_model_mask = 0;
 	}
 	RenderList *rl = &render_list[p_render_list];
 	_update_dirty_geometry_instances();
@@ -2763,8 +2803,8 @@ void RenderAngeUnified::_fill_render_list(RenderListType p_render_list, const Re
 						render_list[RENDER_LIST_CUSTOM_FORWARD].add_element(surf);
 					} else {
 						rl->add_element(surf);
-						if (p_pass_mode == PASS_MODE_GBUFFER && !surf->shader->unshaded && surf->shader->uses_extended_gbuffer) {
-							gbuffer_has_extended_material = true;
+						if (p_pass_mode == PASS_MODE_GBUFFER && !surf->shader->unshaded) {
+							gbuffer_model_mask |= surf->shader->gbuffer_model_mask;
 						}
 					}
 					if ((inst->flags_cache & INSTANCE_DATA_FLAGS_DYNAMIC) || (surf->shader && surf->shader->uses_vertex)) {

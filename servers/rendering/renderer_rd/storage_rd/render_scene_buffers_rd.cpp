@@ -160,6 +160,7 @@ void RenderSceneBuffersRD::cleanup() {
 			RD::get_singleton()->free_rid(weight_buffer.weight);
 			weight_buffer.weight = RID();
 		}
+		weight_buffer.fb = RID();
 	}
 
 #ifdef METAL_ENABLED
@@ -565,46 +566,54 @@ void RenderSceneBuffersRD::allocate_blur_textures() {
 
 	create_texture(RB_SCOPE_BUFFERS, RB_TEX_BLUR_0, get_base_data_format(), usage_bits, RD::TEXTURE_SAMPLES_1, blur_size, view_count, mipmaps_required);
 	create_texture(RB_SCOPE_BUFFERS, RB_TEX_BLUR_1, get_base_data_format(), usage_bits, RD::TEXTURE_SAMPLES_1, Size2i(blur_size.x >> 1, blur_size.y >> 1), view_count, mipmaps_required - 1);
+}
 
-	// TODO redo this:
-	if (!can_be_storage) {
-		// create 4 weight textures, 2 full size, 2 half size
+void RenderSceneBuffersRD::allocate_dof_weight_buffers() {
+	if (can_be_storage || weight_buffers[0].weight.is_valid()) {
+		return;
+	}
+	allocate_blur_textures();
 
-		RD::TextureFormat tf;
-		tf.format = RD::DATA_FORMAT_R16_SFLOAT; // We could probably use DATA_FORMAT_R8_SNORM if we don't pre-multiply by blur_size but that depends on whether we can remove DEPTH_GAP
-		tf.width = blur_size.x;
-		tf.height = blur_size.y;
-		tf.texture_type = RD::TEXTURE_TYPE_2D;
-		tf.array_layers = 1; // Our DOF effect handles one eye per turn
-		tf.usage_bits = RD::TEXTURE_USAGE_SAMPLING_BIT | RD::TEXTURE_USAGE_CAN_COPY_TO_BIT | RD::TEXTURE_USAGE_COLOR_ATTACHMENT_BIT;
-		tf.mipmaps = 1;
-		for (uint32_t i = 0; i < 4; i++) {
-			// associated blur texture
-			RID texture;
-			if (i == 1) {
-				texture = get_texture_slice(RB_SCOPE_BUFFERS, RB_TEX_BLUR_0, 0, 0);
-			} else if (i == 2) {
-				texture = get_texture_slice(RB_SCOPE_BUFFERS, RB_TEX_BLUR_1, 0, 0);
-			} else if (i == 3) {
-				texture = get_texture_slice(RB_SCOPE_BUFFERS, RB_TEX_BLUR_0, 0, 1);
-			}
+	Size2i blur_size = internal_size;
+	if (RSE::scaling_3d_mode_type(scaling_3d_mode) == RSE::VIEWPORT_SCALING_3D_TYPE_TEMPORAL) {
+		blur_size = target_size;
+	}
 
-			// create weight texture
-			weight_buffers[i].weight = RD::get_singleton()->texture_create(tf, RD::TextureView());
+	// Create 4 weight textures, 2 full size, 2 half size (only needed when Bokeh DoF raster path runs).
+	RD::TextureFormat tf;
+	tf.format = RD::DATA_FORMAT_R16_SFLOAT; // We could probably use DATA_FORMAT_R8_SNORM if we don't pre-multiply by blur_size but that depends on whether we can remove DEPTH_GAP
+	tf.width = blur_size.x;
+	tf.height = blur_size.y;
+	tf.texture_type = RD::TEXTURE_TYPE_2D;
+	tf.array_layers = 1; // Our DOF effect handles one eye per turn
+	tf.usage_bits = RD::TEXTURE_USAGE_SAMPLING_BIT | RD::TEXTURE_USAGE_CAN_COPY_TO_BIT | RD::TEXTURE_USAGE_COLOR_ATTACHMENT_BIT;
+	tf.mipmaps = 1;
+	for (uint32_t i = 0; i < 4; i++) {
+		// associated blur texture
+		RID texture;
+		if (i == 1) {
+			texture = get_texture_slice(RB_SCOPE_BUFFERS, RB_TEX_BLUR_0, 0, 0);
+		} else if (i == 2) {
+			texture = get_texture_slice(RB_SCOPE_BUFFERS, RB_TEX_BLUR_1, 0, 0);
+		} else if (i == 3) {
+			texture = get_texture_slice(RB_SCOPE_BUFFERS, RB_TEX_BLUR_0, 0, 1);
+		}
 
-			// create frame buffer
-			Vector<RID> fb;
-			if (i != 0) {
-				fb.push_back(texture);
-			}
-			fb.push_back(weight_buffers[i].weight);
-			weight_buffers[i].fb = RD::get_singleton()->framebuffer_create(fb);
+		// create weight texture
+		weight_buffers[i].weight = RD::get_singleton()->texture_create(tf, RD::TextureView());
 
-			if (i == 1) {
-				// next 2 are half size
-				tf.width = MAX(1u, tf.width >> 1);
-				tf.height = MAX(1u, tf.height >> 1);
-			}
+		// create frame buffer
+		Vector<RID> fb;
+		if (i != 0) {
+			fb.push_back(texture);
+		}
+		fb.push_back(weight_buffers[i].weight);
+		weight_buffers[i].fb = RD::get_singleton()->framebuffer_create(fb);
+
+		if (i == 1) {
+			// next 2 are half size
+			tf.width = MAX(1u, tf.width >> 1);
+			tf.height = MAX(1u, tf.height >> 1);
 		}
 	}
 }

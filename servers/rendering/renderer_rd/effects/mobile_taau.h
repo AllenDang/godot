@@ -53,6 +53,10 @@ public:
 		float jitter_pixels[2];
 		float variance_gamma;
 		float reset_history;
+		float base_upscale_alpha;
+		float pad0;
+		float pad1;
+		float pad2;
 	};
 
 	MobileTAAU();
@@ -64,13 +68,15 @@ public:
 			const Transform3D &p_current_transform,
 			const Projection &p_previous_projection,
 			const Transform3D &p_previous_transform,
-			const Vector2 &p_taa_jitter);
+			const Vector2 &p_taa_jitter,
+			bool p_static_velocity = false);
 
 private:
 	MobileTaauShaderRD shader;
 	RID shader_version;
-	RID pipelines[OUTPUT_MODE_MAX];
+	RID pipelines[OUTPUT_MODE_MAX][2][2];
 
+	RID get_pipeline(OutputMode p_mode, bool p_use_lds, bool p_static_velocity);
 	RD::DataFormat select_history_format(RD::DataFormat p_preferred, OutputMode &r_mode) const;
 };
 

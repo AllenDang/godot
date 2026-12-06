@@ -63,12 +63,15 @@ private:
 		TILE_DIRECTIONAL_SHADOWS = 1u << 0,
 		TILE_AREA_TEXTURE = 1u << 1,
 		TILE_WORLD_REFLECTIONS = 1u << 2,
-		TILE_NATIVE_FOG = 1u << 3,
+		TILE_NATIVE_HEIGHT_FOG = 1u << 3,
 		TILE_SKIP_EMPTY_BLEND = 1u << 4,
-		TILE_STANDARD_PBR_ONLY = 1u << 5,
+		TILE_HAS_FOLIAGE = 1u << 5,
 		TILE_CONTACT_SHADOWS = 1u << 6,
 		TILE_CAPSULE_AO = 1u << 7,
 		TILE_EARLY_STENCIL = 1u << 8,
+		TILE_HAS_CLEARCOAT = 1u << 9,
+		TILE_HAS_CHARACTER = 1u << 10,
+		TILE_AERIAL_PERSPECTIVE = 1u << 11,
 	};
 
 	struct TileLightFeatures {
@@ -129,7 +132,9 @@ private:
 		uint32_t receiver_masks[MAX_TILE_RECEIVER_MASKS] = {};
 	} tile_lighting_constants;
 	uint32_t receiver_mask_count = 0;
-	bool gbuffer_has_extended_material = true;
+	uint8_t gbuffer_model_mask = SceneShaderAngeUnified::ShaderData::GBUF_MODEL_FOLIAGE |
+			SceneShaderAngeUnified::ShaderData::GBUF_MODEL_CLEARCOAT |
+			SceneShaderAngeUnified::ShaderData::GBUF_MODEL_CHARACTER;
 
 	bool disable_ubershaders = false;
 	bool enable_taau = false;
@@ -172,6 +177,7 @@ private:
 		uint32_t curr_depth_ping = 0;
 		uint32_t last_valid_depth_ping = 0;
 		bool prev_frame_valid = false;
+		bool velocity_static_cleared = false;
 
 		void ensure_allocated(RD::DataFormat p_color_format);
 		RID get_main_multipass_fb(bool p_use_raw_color, bool p_use_flora = false, bool p_flora_desktop_compute = false, bool p_flora_has_velocity = false);
@@ -266,7 +272,7 @@ private:
 	uint64_t lightmap_texture_array_version = 0xFFFFFFFF;
 	void _update_render_base_uniform_set();
 
-	void _fill_instance_data(RenderListType p_render_list, uint32_t p_offset = 0, int32_t p_max_elements = -1, bool p_update_buffer = true);
+	void _fill_instance_data(RenderListType p_render_list, uint32_t p_offset = 0, int32_t p_max_elements = -1, bool p_update_buffer = true, bool p_gbuffer_only = false);
 	void _fill_render_list(RenderListType p_render_list, const RenderDataRD *p_render_data, PassMode p_pass_mode, bool p_append = false, bool p_defer_fog = false);
 
 	void _setup_environment(const RenderDataRD *p_render_data, bool p_no_fog, const Size2i &p_screen_size, const Size2 &p_viewport_size, const Color &p_default_bg_color, bool p_opaque_render_buffers = false, bool p_pancake_shadows = false);
@@ -666,7 +672,7 @@ protected:
 
 	ForwardIDStorageUnified *forward_id_storage_unified = nullptr;
 
-	void fill_push_constant_instance_indices(SceneState::InstanceData *p_instance_data, const GeometryInstanceAngeUnified *p_instance);
+	void fill_push_constant_instance_indices(SceneState::InstanceData *p_instance_data, const GeometryInstanceAngeUnified *p_instance, bool p_gbuffer_only = false);
 
 	virtual RendererRD::ForwardIDStorage *create_forward_id_storage() override {
 		forward_id_storage_unified = memnew(ForwardIDStorageUnified);

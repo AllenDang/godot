@@ -86,10 +86,15 @@ layout(std140, set = 0, binding = 12) uniform ResolveParamsUbo {
     vec4 rvt_ly5;
     uvec4 rvt_meta;
     vec4 tone_map_origin_and_inv;
+#ifndef FLORA_HAS_LOCAL_LIGHTS
+#define FLORA_HAS_LOCAL_LIGHTS 1
+#endif
     uvec4 local_light_counts;
     vec4 local_light_grid_rect;
+#if FLORA_HAS_LOCAL_LIGHTS
     uvec4 local_light_grid[64];
     vec4 local_lights[96];
+#endif
 } pc_v;
 
 layout(push_constant, std430) uniform FloraCachePushVert {
@@ -194,6 +199,7 @@ struct MacroCellGpu {
     vec4 max_and_cnt;
 };
 
+#ifndef FLORA_USE_VERTEX_CACHE
 mat3 unpack_flora_basis(uint yaw_tilt) {
     float yaw = float(yaw_tilt & 0xFFu) * (6.28318530718 / 255.0);
     float up_x = float(bitfieldExtract(int(yaw_tilt), 8, 4)) * (0.65 / 7.0);
@@ -224,6 +230,7 @@ vec3 unpack_oct_normal16(uint packed) {
     n.y += (n.y >= 0.0) ? -t : t;
     return normalize(n);
 }
+#endif
 
 struct CramerBary {
     vec3 lambda;
@@ -285,6 +292,7 @@ CramerBary solve_clip_barycentrics(vec4 c0, vec4 c1, vec4 c2, vec2 ndc, vec2 two
     return res;
 }
 
+#ifndef FLORA_USE_VERTEX_CACHE
 // Closed-form SGGX microflake + Beer-Lambert botanical shading aligned with Godot Forward Mobile BRDF.
 vec3 shade_flora_surface(
     vec3 world_pos,
@@ -373,9 +381,11 @@ vec3 shade_flora_surface(
 
     return max(hdr, vec3(0.0));
 }
+#endif
 )GLSL";
 
 static constexpr const char *kFloraResolveCoreBodyGlsl = R"GLSL(
+#ifndef FLORA_USE_VERTEX_CACHE
 vec3 eval_blade_pos_resolve(EmittedBladeGpu b, float t, float side_sign, bool use_prev_wind) {
     vec2 hw_pair = unpackHalf2x16(b.shape_wind_color.x);
     float h = hw_pair.x;
@@ -483,6 +493,7 @@ vec3 apply_terrain_grass_tuft_shaping(vec3 lp, vec2 uv, vec2 root_xz) {
     p.xz += ad * max(p.y, 0.0) * mix(bh, bh * bh, 0.58) * mix(0.22, 0.48, fract(seed * 5.71 + lr * 0.63));
     return p;
 }
+#endif
 
 float sample_long_range_terrain_shadow(vec3 world_pos) {
     if (pc.terrain_shadow_params.w < 0.5) {
@@ -492,11 +503,18 @@ float sample_long_range_terrain_shadow(vec3 world_pos) {
     if (step_dir.y <= 0.02) {
         return 0.35;
     }
+    // Since step_dir.y > 0.02 > 0, ray p.y strictly increases with i and terrain height <= h_min + h_range.
+    float h_max_cut = pc.terrain_shadow_params.z;
+    if (world_pos.y >= h_max_cut) {
+        return 1.0;
+    }
     // 4-step terrain heightfield horizon raymarch for > 45m dawn/dusk long shadows.
-    float occ = 1.0;
     float step_len = 8.0;
     for (int i = 1; i <= 4; i++) {
         vec3 p = world_pos + step_dir * (step_len * float(i));
+        if (p.y >= h_max_cut) {
+            break;
+        }
         vec2 tuv = (p.xz - pc.terrain_origin_and_inv.xy) * pc.terrain_origin_and_inv.zw;
         if (any(lessThan(tuv, vec2(0.0))) || any(greaterThan(tuv, vec2(1.0)))) {
             break;
@@ -507,7 +525,7 @@ float sample_long_range_terrain_shadow(vec3 world_pos) {
         }
         step_len *= 1.8;
     }
-    return occ;
+    return 1.0;
 }
 
 vec3 rvt_decode_normal(vec2 enc) {
@@ -589,6 +607,7 @@ bool sample_terrain_rvt_tone(vec2 world_xz, out vec3 out_albedo_lin) {
     return sample_terrain_rvt_ground(world_xz, out_albedo_lin, dummy_n);
 }
 
+#ifndef FLORA_USE_VERTEX_CACHE
 bool sample_authored_tone_map(vec2 root_xz, uint tone_layer, out vec3 out_albedo_lin) {
     if (tone_layer == 0xFFFFu || pc.tone_map_origin_and_inv.z <= 0.0 || pc.tone_map_origin_and_inv.w <= 0.0) {
         return false;
@@ -602,6 +621,7 @@ bool sample_authored_tone_map(vec2 root_xz, uint tone_layer, out vec3 out_albedo
     out_albedo_lin = lin;
     return true;
 }
+#endif
 
 float load_shadow_cascade_texel(int c) {
     if (c == 0) return pc.shadow_cascade_texel.x;
@@ -813,8 +833,12 @@ void evaluate_flora_pixel_alpha(ivec2 px, uint vis_id, out vec3 out_hdr, out vec
     vec2 ndc = uv * 2.0 - 1.0;
     vec2 two_over_vp = pc.viewport_and_inv.zw * 2.0;
 
+#if defined(FLORA_VIS_DIRECT_CACHE_SLOT) && FLORA_VIS_DIRECT_CACHE_SLOT
+    uint cache_slot = payload;
+#else
     uint local_work = payload - fcpc.work_base;
     uint cache_slot = u_cache_map.slots[fcpc.map_base + local_work];
+#endif
     uint cbase = cache_slot * fcpc.cluster_vec4s;
     uvec4 chdr = u_cache_data.data[cbase];
     uint tri_ofs = chdr.x & 0xFFFFFFu;
@@ -1701,10 +1725,15 @@ layout(std140, set = 0, binding = 12) uniform ResolveParamsUbo {
     vec4 rvt_ly5;
     uvec4 rvt_meta;               // x = ready_mask, y = active_flag, z = default_tone_layer, w = 0
     vec4 tone_map_origin_and_inv; // xy = origin_xz, zw = 1.0 / span_xz
+#ifndef FLORA_HAS_LOCAL_LIGHTS
+#define FLORA_HAS_LOCAL_LIGHTS 1
+#endif
     uvec4 local_light_counts;     // x = active_local_light_count (<=32)
     vec4 local_light_grid_rect;   // xy = origin_xz, z = inv_cell_size, w = cell_size
+#if FLORA_HAS_LOCAL_LIGHTS
     uvec4 local_light_grid[64];   // 16x16 = 256 x uint32 per-cell light bitmasks
     vec4 local_lights[96];        // 32 x (pos_inv_range, scaled_dir_spot_cos, color_energy_atten)
+#endif
 } pc;
 
 vec4 load_resolve_rvt_ca(int idx) {
@@ -1725,6 +1754,7 @@ vec4 load_resolve_rvt_ly(int idx) {
     return pc.rvt_ly5;
 }
 
+#if FLORA_HAS_LOCAL_LIGHTS
 uint sample_flora_local_light_mask(vec2 world_xz) {
     if (pc.local_light_counts.x == 0u) {
         return 0u;
@@ -1787,7 +1817,9 @@ bool eval_flora_local_light_raw(
     out_attenuation = att;
     return true;
 }
+#endif
 
+#ifndef FLORA_USE_VERTEX_CACHE
 vec3 shade_flora_surface_pbr(
     vec3 world_pos,
     vec3 n,
@@ -1864,6 +1896,7 @@ vec3 shade_flora_surface_pbr(
 
     vec3 direct_lit = sun_radiance * (diff_albedo * wrap_diff + spec_rgb + diff_albedo * grazing_velvet * 0.18 + rim_rgb * max(ndl, 0.0)) * direct_vis;
 
+#if FLORA_HAS_LOCAL_LIGHTS
     // Evaluate up to 32 active local OmniLight3D / SpotLight3D lights via 16x16 grid bitmask
     // (0 instructions when local_light_counts.x == 0; strictly <= 1 evaluation per screen pixel!).
     uint lmask = sample_flora_local_light_mask(world_pos.xz);
@@ -1901,6 +1934,7 @@ vec3 shade_flora_surface_pbr(
         direct_lit += l_rad * (diff_albedo * l_diff + l_spec + diff_albedo * grazing_velvet * 0.12 + rim_rgb * max(l_ndl, 0.0));
         transmitted += l_trans;
     }
+#endif
 
     float hemi = 0.5 + 0.5 * n.y;
     float base_ao = (cone_open >= 0.995) ? 1.0 : clamp(cone_open * 0.80 + 0.20, 0.25, 1.0);
@@ -1916,6 +1950,7 @@ vec3 shade_flora_surface_pbr(
     }
     return max(hdr, vec3(0.0));
 }
+#endif
 
 #ifndef FLORA_PREEVAL_COMPUTE
 layout(set = 0, binding = 13) uniform sampler2DArray u_flora_albedo_alpha_arr;

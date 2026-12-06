@@ -4010,9 +4010,33 @@ FloraAstTranspileResult analyze_and_transpile_flora_shader(
         os << "    " << ts << " _fl_var_" << v.name << " = " << ts << "(0);\n";
       }
     }
-    os << "    mat4 _fl_view_matrix = pc.view_matrix;\n"
-       << "    mat4 _fl_inv_view_matrix = pc.inv_view_matrix;\n"
-       << "    mat4 _fl_proj_matrix = pc.proj_matrix;\n";
+    const bool f_uses_proj =
+        (frag_rg.count("PROJECTION_MATRIX") > 0 || frag_rg.count("INV_PROJECTION_MATRIX") > 0);
+    const bool f_writes_nrm = (frag_wg.count("NORMAL") > 0 || facts.writes_normal_map);
+    const bool f_uses_inv_view =
+        (frag_rg.count("INV_VIEW_MATRIX") > 0 || frag_rg.count("CAMERA_DIRECTION_WORLD") > 0 || f_writes_nrm);
+    const bool f_uses_vertex = (frag_rg.count("VERTEX") > 0 || frag_deriv_uses_wpos);
+    const bool f_uses_view = (frag_rg.count("VIEW") > 0);
+    const bool f_needs_f_normal =
+        (frag_rg.count("NORMAL") > 0 || f_writes_nrm ||
+         (res_handles_light && light_rg.count("NORMAL") > 0));
+    const bool f_needs_view_rot =
+        (frag_deriv_uses_wpos || res_frag_uses_tan || f_needs_f_normal);
+    const bool f_uses_view_mat =
+        (frag_rg.count("VIEW_MATRIX") > 0 || frag_rg.count("NODE_POSITION_VIEW") > 0 ||
+         res_frag_uses_mv || f_uses_vertex || f_uses_view || f_needs_view_rot);
+    const bool f_needs_front_facing =
+        (frag_rg.count("FRONT_FACING") > 0 || res.cull_disabled ||
+         (res_handles_light && light_rg.count("FRONT_FACING") > 0));
+    if (f_uses_view_mat) {
+      os << "    mat4 _fl_view_matrix = pc.view_matrix;\n";
+    }
+    if (f_uses_inv_view) {
+      os << "    mat4 _fl_inv_view_matrix = pc.inv_view_matrix;\n";
+    }
+    if (f_uses_proj) {
+      os << "    mat4 _fl_proj_matrix = pc.proj_matrix;\n";
+    }
     if (res_frag_uses_mv) {
       os << "    mat4 _fl_modelview_matrix = _fl_view_matrix * _fl_model_matrix;\n";
     }
@@ -4022,24 +4046,46 @@ FloraAstTranspileResult analyze_and_transpile_flora_shader(
          << "        normalize(_fl_model_matrix[1].xyz),\n"
          << "        normalize(_fl_model_matrix[2].xyz));\n";
     }
-    os << "    mat3 _view_rot = mat3(_fl_view_matrix);\n"
-       << "    mat3 _inv_view_rot = mat3(_fl_inv_view_matrix);\n"
-       << "    vec3 _fl_cam_pos = pc.cam_pos_and_time.xyz;\n"
+    if (f_needs_view_rot) {
+      os << "    mat3 _view_rot = mat3(_fl_view_matrix);\n";
+    }
+    if (f_writes_nrm) {
+      os << "    mat3 _inv_view_rot = mat3(_fl_inv_view_matrix);\n";
+    }
+    os << "    vec3 _fl_cam_pos = pc.cam_pos_and_time.xyz;\n"
        << "    float _fl_time = pc.cam_pos_and_time.w;\n"
-       << "    vec2 _fl_viewport_size = pc.viewport_and_inv.xy;\n"
-       << "    vec3 _f_VERTEX = (_fl_view_matrix * vec4(_world_pos, 1.0)).xyz;\n";
+       << "    vec2 _fl_viewport_size = pc.viewport_and_inv.xy;\n";
+    if (f_uses_vertex || f_uses_view) {
+      os << "    vec3 _f_VERTEX = (_fl_view_matrix * vec4(_world_pos, 1.0)).xyz;\n";
+    }
     if (frag_deriv_uses_wpos) {
       os << "    vec3 _dx_f_VERTEX = _view_rot * _dwpos_dx;\n"
          << "    vec3 _dy_f_VERTEX = _view_rot * _dwpos_dy;\n";
     }
-    os << "    vec3 _f_VIEW = normalize(-_f_VERTEX);\n"
-       << "    bool _f_FRONT_FACING = dot(_io_world_nrm, _fl_cam_pos - _world_pos) >= 0.0;\n"
-       << "    float _face_sign = (" << (res.cull_disabled ? "true" : "false")
-       << " && !_f_FRONT_FACING) ? -1.0 : 1.0;\n"
-       << "    vec3 _f_NORMAL = normalize(_view_rot * (_io_world_nrm * _face_sign));\n";
+    if (f_uses_view) {
+      os << "    vec3 _f_VIEW = normalize(-_f_VERTEX);\n";
+    }
+    if (f_needs_front_facing) {
+      os << "    bool _f_FRONT_FACING = dot(_io_world_nrm, _fl_cam_pos - _world_pos) >= 0.0;\n";
+    }
+    if (res.cull_disabled) {
+      os << "    float _face_sign = (!_f_FRONT_FACING) ? -1.0 : 1.0;\n";
+    }
+    if (f_needs_f_normal) {
+      if (res.cull_disabled) {
+        os << "    vec3 _f_NORMAL = normalize(_view_rot * (_io_world_nrm * _face_sign));\n";
+      } else {
+        os << "    vec3 _f_NORMAL = normalize(_view_rot * _io_world_nrm);\n";
+      }
+    }
     if (res_frag_uses_tan) {
-      os << "    vec3 _f_TANGENT = normalize(_view_rot * (_world_tan * _face_sign));\n"
-         << "    vec3 _f_BINORMAL = normalize(_view_rot * (_world_bin * _face_sign));\n";
+      if (res.cull_disabled) {
+        os << "    vec3 _f_TANGENT = normalize(_view_rot * (_world_tan * _face_sign));\n"
+           << "    vec3 _f_BINORMAL = normalize(_view_rot * (_world_bin * _face_sign));\n";
+      } else {
+        os << "    vec3 _f_TANGENT = normalize(_view_rot * _world_tan);\n"
+           << "    vec3 _f_BINORMAL = normalize(_view_rot * _world_bin);\n";
+      }
     }
     os << "    vec3 _f_ALBEDO = _io_albedo;\n"
        << "    float _f_ALPHA = 1.0;\n"
@@ -4093,8 +4139,12 @@ FloraAstTranspileResult analyze_and_transpile_flora_shader(
          << "        _f_NORMAL = normalize(_f_TANGENT * _nm_xy.x + _f_BINORMAL * _nm_xy.y + _f_NORMAL * _nm_z);\n"
          << "    }\n";
     }
-    os << "    _io_world_nrm = normalize(_inv_view_rot * _f_NORMAL);\n"
-       << "    _io_albedo = max(_f_ALBEDO, vec3(0.0));\n"
+    if (f_writes_nrm) {
+      os << "    _io_world_nrm = normalize(_inv_view_rot * _f_NORMAL);\n";
+    } else if (res.cull_disabled) {
+      os << "    _io_world_nrm = _io_world_nrm * _face_sign;\n";
+    }
+    os << "    _io_albedo = max(_f_ALBEDO, vec3(0.0));\n"
        << "    _io_roughness = clamp(_f_ROUGHNESS, 0.04, 1.0);\n"
        << "    _io_trans_rgb = max(_f_BACKLIGHT + _f_SSS_TRANS_COLOR.rgb * (clamp(_f_SSS_STRENGTH, 0.0, 2.0) * 0.45), vec3(0.0));\n"
        << "    _io_cone_open *= clamp(_f_AO, 0.12, 1.0);\n"
@@ -4106,6 +4156,7 @@ FloraAstTranspileResult analyze_and_transpile_flora_shader(
   if (res_handles_light) {
     // Minimal surface->light payload struct so ALL vertex/varying/UV/TBN/matrix
     // registers die BEFORE u_bounce_vol + sample_directional_csm_shadow!
+    const bool s_needs_f_normal = (light_rg.count("NORMAL") > 0);
     const bool s_needs_rough = (light_rg.count("ROUGHNESS") > 0);
     const bool s_needs_metal = (frag_wg.count("METALLIC") > 0 || light_rg.count("METALLIC") > 0);
     const bool s_needs_spec = (light_rg.count("SPECULAR") > 0);
@@ -4125,9 +4176,9 @@ FloraAstTranspileResult analyze_and_transpile_flora_shader(
       }
     }
 
-    res_glsl << "struct _FloraSurfaceState {\n"
-             << "    vec3 f_normal;\n"
-             << "    vec3 world_nrm;\n"
+    res_glsl << "struct _FloraSurfaceState {\n";
+    if (s_needs_f_normal) res_glsl << "    vec3 f_normal;\n";
+    res_glsl << "    vec3 world_nrm;\n"
              << "    vec3 albedo;\n";
     if (s_needs_rough) res_glsl << "    float roughness;\n";
     if (s_needs_metal) res_glsl << "    float metallic;\n";
@@ -4187,8 +4238,8 @@ FloraAstTranspileResult analyze_and_transpile_flora_shader(
         << "    _out_pbr_extra = vec4(0.0, 0.5, 0.0, 0.5);\n"
         << "    _out_alpha = 1.0;\n";
     emit_frag_surface_body(res_glsl);
-    res_glsl << "    _surf.f_normal = _f_NORMAL;\n"
-             << "    _surf.world_nrm = _io_world_nrm;\n"
+    if (s_needs_f_normal) res_glsl << "    _surf.f_normal = _f_NORMAL;\n";
+    res_glsl << "    _surf.world_nrm = _io_world_nrm;\n"
              << "    _surf.albedo = _io_albedo;\n";
     if (s_needs_rough) res_glsl << "    _surf.roughness = _f_ROUGHNESS;\n";
     if (s_needs_metal) res_glsl << "    _surf.metallic = _f_METALLIC;\n";
@@ -4211,24 +4262,48 @@ FloraAstTranspileResult analyze_and_transpile_flora_shader(
 
     // Emit `_flora_eval_custom_light(...)` (runs AFTER u_bounce_vol + CSM shadow,
     // with directional sun light hoisted straight-line out of the local-light loop!).
+    const bool l_uses_proj =
+        (light_rg.count("PROJECTION_MATRIX") > 0 || light_rg.count("INV_PROJECTION_MATRIX") > 0);
+    const bool l_uses_inv_view =
+        (light_rg.count("INV_VIEW_MATRIX") > 0 || light_rg.count("CAMERA_DIRECTION_WORLD") > 0);
+    const bool l_uses_vertex = (light_rg.count("VERTEX") > 0);
+    const bool l_uses_view = (light_rg.count("VIEW") > 0);
+    const bool l_uses_view_mat =
+        (!res.unshaded || light_rg.count("VIEW_MATRIX") > 0 ||
+         light_rg.count("NODE_POSITION_VIEW") > 0 || l_uses_vertex || l_uses_view);
     res_glsl
         << "vec3 _flora_eval_custom_light(\n"
         << "    vec3 _world_pos,\n"
         << "    float _shadow_vis,\n"
         << "    vec4 _bounce_gi,\n"
         << "    _FloraSurfaceState _surf)\n"
-        << "{\n"
-        << "    mat4 _fl_view_matrix = pc.view_matrix;\n"
-        << "    mat4 _fl_inv_view_matrix = pc.inv_view_matrix;\n"
-        << "    mat4 _fl_proj_matrix = pc.proj_matrix;\n"
-        << "    mat3 _view_rot = mat3(_fl_view_matrix);\n"
-        << "    mat3 _inv_view_rot = mat3(_fl_inv_view_matrix);\n"
+        << "{\n";
+    if (l_uses_view_mat) {
+      res_glsl << "    mat4 _fl_view_matrix = pc.view_matrix;\n";
+    }
+    if (l_uses_inv_view) {
+      res_glsl << "    mat4 _fl_inv_view_matrix = pc.inv_view_matrix;\n";
+    }
+    if (l_uses_proj) {
+      res_glsl << "    mat4 _fl_proj_matrix = pc.proj_matrix;\n";
+    }
+    if (!res.unshaded) {
+      res_glsl << "    mat3 _view_rot = mat3(_fl_view_matrix);\n";
+    }
+    res_glsl
         << "    vec3 _fl_cam_pos = pc.cam_pos_and_time.xyz;\n"
         << "    float _fl_time = pc.cam_pos_and_time.w;\n"
-        << "    vec2 _fl_viewport_size = pc.viewport_and_inv.xy;\n"
-        << "    vec3 _f_VERTEX = (_fl_view_matrix * vec4(_world_pos, 1.0)).xyz;\n"
-        << "    vec3 _f_VIEW = normalize(-_f_VERTEX);\n"
-        << "    vec3 _f_NORMAL = _surf.f_normal;\n"
+        << "    vec2 _fl_viewport_size = pc.viewport_and_inv.xy;\n";
+    if (l_uses_vertex || l_uses_view) {
+      res_glsl << "    vec3 _f_VERTEX = (_fl_view_matrix * vec4(_world_pos, 1.0)).xyz;\n";
+    }
+    if (l_uses_view) {
+      res_glsl << "    vec3 _f_VIEW = normalize(-_f_VERTEX);\n";
+    }
+    if (s_needs_f_normal) {
+      res_glsl << "    vec3 _f_NORMAL = _surf.f_normal;\n";
+    }
+    res_glsl
         << "    vec3 _io_world_nrm = _surf.world_nrm;\n"
         << "    vec3 _io_albedo = _surf.albedo;\n"
         << "    vec3 _f_ALBEDO = _surf.albedo;\n"
@@ -4283,6 +4358,7 @@ FloraAstTranspileResult analyze_and_transpile_flora_shader(
       res_glsl
           << "        }\n"
           << "    }\n"
+          << "#if FLORA_HAS_LOCAL_LIGHTS\n"
           << "    uint _fl_lmask = sample_flora_local_light_mask(_world_pos.xz);\n"
           << "    while (_fl_lmask != 0u) {\n"
           << "        int _li = findLSB(_fl_lmask);\n"
@@ -4302,6 +4378,7 @@ FloraAstTranspileResult analyze_and_transpile_flora_shader(
       res_glsl
           << "        }\n"
           << "    }\n"
+          << "#endif\n"
           << "    float _hemi = 0.5 + 0.5 * _io_world_nrm.y;\n"
           << "    float _amb_occ = clamp(_f_AO, 0.12, 1.0) * mix(1.0, _bounce_gi.a, 0.25);\n"
           << "    vec3 _amb = pc.sky_ambient.rgb * mix(0.68, 1.0, _hemi) * _amb_occ * (1.0 - clamp(_f_METALLIC, 0.0, 1.0));\n"

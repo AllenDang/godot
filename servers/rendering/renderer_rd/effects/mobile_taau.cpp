@@ -42,21 +42,41 @@ MobileTAAU::MobileTAAU() {
 	modes.push_back("\n#define OUTPUT_RGB10A2\n");
 	shader.initialize(modes);
 	shader_version = shader.version_create();
-	for (int i = 0; i < OUTPUT_MODE_MAX; i++) {
-		pipelines[i] = RD::get_singleton()->compute_pipeline_create(shader.version_get_shader(shader_version, i));
-	}
 }
 
 MobileTAAU::~MobileTAAU() {
 	RD *rd = RD::get_singleton();
 	for (int i = 0; i < OUTPUT_MODE_MAX; i++) {
-		if (pipelines[i].is_valid()) {
-			rd->free_rid(pipelines[i]);
+		for (int l = 0; l < 2; l++) {
+			for (int s = 0; s < 2; s++) {
+				if (pipelines[i][l][s].is_valid()) {
+					rd->free_rid(pipelines[i][l][s]);
+				}
+			}
 		}
 	}
 	if (shader_version.is_valid()) {
 		shader.version_free(shader_version);
 	}
+}
+
+RID MobileTAAU::get_pipeline(OutputMode p_mode, bool p_use_lds, bool p_static_velocity) {
+	RID &pipe = pipelines[p_mode][p_use_lds ? 1 : 0][p_static_velocity ? 1 : 0];
+	if (pipe.is_null()) {
+		Vector<RD::PipelineSpecializationConstant> specs;
+		RD::PipelineSpecializationConstant sc_lds;
+		sc_lds.type = RD::PIPELINE_SPECIALIZATION_CONSTANT_TYPE_BOOL;
+		sc_lds.constant_id = 0;
+		sc_lds.bool_value = p_use_lds;
+		specs.push_back(sc_lds);
+		RD::PipelineSpecializationConstant sc_static;
+		sc_static.type = RD::PIPELINE_SPECIALIZATION_CONSTANT_TYPE_BOOL;
+		sc_static.constant_id = 1;
+		sc_static.bool_value = p_static_velocity;
+		specs.push_back(sc_static);
+		pipe = RD::get_singleton()->compute_pipeline_create(shader.version_get_shader(shader_version, p_mode), specs);
+	}
+	return pipe;
 }
 
 RD::DataFormat MobileTAAU::select_history_format(RD::DataFormat p_preferred, OutputMode &r_mode) const {
@@ -80,7 +100,8 @@ void MobileTAAU::process(
 		const Transform3D &p_current_transform,
 		const Projection &p_previous_projection,
 		const Transform3D &p_previous_transform,
-		const Vector2 &p_taa_jitter) {
+		const Vector2 &p_taa_jitter,
+		bool p_static_velocity) {
 	ERR_FAIL_COND(p_render_buffers.is_null());
 	UniformSetCacheRD *uniform_set_cache = UniformSetCacheRD::get_singleton();
 	MaterialStorage *material_storage = MaterialStorage::get_singleton();
@@ -129,16 +150,25 @@ void MobileTAAU::process(
 	push.jitter_pixels[1] = -p_taa_jitter.y * 0.5f * float(internal_size.y);
 	push.variance_gamma = CLAMP(1.15f * (1080.0f / float(MAX(target_size.y, 1))), 0.85f, 1.25f);
 	push.reset_history = just_allocated ? 1.0f : 0.0f;
+	const float upscale_ratio = CLAMP((float(internal_size.x) * float(internal_size.y)) / MAX(float(target_size.x) * float(target_size.y), 1.0f), 0.25f, 1.0f);
+	push.base_upscale_alpha = Math::lerp(0.05f, 0.10f, upscale_ratio);
+
+	// Worst-case 8x8 workgroup 3x3 internal neighborhood fits in 12x12 LDS whenever 7*internal <= 8*target
+	// (covers all <=1.0x upscaling/1:1 TAA and supersampling up to 1.14x with 1-texel FP rounding margin).
+	const bool use_lds = (int64_t(7) * internal_size.x <= int64_t(8) * target_size.x) &&
+			(int64_t(7) * internal_size.y <= int64_t(8) * target_size.y);
 
 	RID nearest_sampler = material_storage->sampler_rd_get_default(RSE::CANVAS_ITEM_TEXTURE_FILTER_NEAREST, RSE::CANVAS_ITEM_TEXTURE_REPEAT_DISABLED);
 	RID linear_sampler = material_storage->sampler_rd_get_default(RSE::CANVAS_ITEM_TEXTURE_FILTER_LINEAR, RSE::CANVAS_ITEM_TEXTURE_REPEAT_DISABLED);
 	RID shader_rid = shader.version_get_shader(shader_version, mode);
 	ERR_FAIL_COND(shader_rid.is_null());
+	RID pipe = get_pipeline(mode, use_lds, p_static_velocity);
+	ERR_FAIL_COND(pipe.is_null());
 
 	RD *rd = RD::get_singleton();
 	rd->draw_command_begin_label("Mobile TAAU");
 	RD::ComputeListID cl = rd->compute_list_begin();
-	rd->compute_list_bind_compute_pipeline(cl, pipelines[mode]);
+	rd->compute_list_bind_compute_pipeline(cl, pipe);
 
 	const uint32_t gx = uint32_t((target_size.x + 7) / 8);
 	const uint32_t gy = uint32_t((target_size.y + 7) / 8);

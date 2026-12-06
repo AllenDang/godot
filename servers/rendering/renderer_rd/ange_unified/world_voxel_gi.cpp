@@ -303,8 +303,10 @@ void WorldVoxelGI::integrate(uint64_t p_frame) {
 		rd->compute_list_dispatch_threads(cl, p_size, p_size / 2, p_depth ? p_depth : p_size);
 		rd->compute_list_end();
 	};
+	RID light_set;
 	if (next_group_z == 0) {
-		dispatch(light_pipeline, cache->get_cache(light_shader.version_get_shader(light_version, 0), 0, cells, grid, RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 2, lights), RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 3, lit_faces)), 64);
+		light_set = cache->get_cache(light_shader.version_get_shader(light_version, 0), 0, cells, grid,
+				RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 2, lights), RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 3, lit_faces));
 	}
 	RID gather = cache->get_cache(probe_shader.version_get_shader(probe_version, ray_variant), 0, cells, grid,
 			RD::Uniform(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 2, Vector<RID>({ sampler, lit_faces })), RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 3, volume.probes),
@@ -324,7 +326,14 @@ void WorldVoxelGI::integrate(uint64_t p_frame) {
 				RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 4, boundary_radiance),
 				RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 5, ray_hits));
 		{
+			// light_pipeline writes lit_faces (and surface radiance), while trace_pipeline writes
+			// boundary_radiance/ray_hits from cell occupancy only; fuse independent dispatches into 1 ComputeList.
 			RD::ComputeListID cl = rd->compute_list_begin();
+			if (next_group_z == 0) {
+				rd->compute_list_bind_compute_pipeline(cl, light_pipeline);
+				rd->compute_list_bind_uniform_set(cl, light_set, 0);
+				rd->compute_list_dispatch_threads(cl, 64, 32, 64);
+			}
 			rd->compute_list_bind_compute_pipeline(cl, trace_pipeline);
 			rd->compute_list_bind_uniform_set(cl, trace_set, 0);
 			const int32_t push[4] = { 1, 0, next_group_z * 4, 0 };
@@ -337,6 +346,8 @@ void WorldVoxelGI::integrate(uint64_t p_frame) {
 		if (next_group_z < PROBE_GROUPS_Z || (defer_scatter && !share_scatter_frame)) {
 			return;
 		}
+	} else if (next_group_z == 0) {
+		dispatch(light_pipeline, light_set, 64);
 	}
 	for (int bounce = 1; bounce < 4; bounce++) {
 		dispatch(bounce_pipeline, reflect, 64);

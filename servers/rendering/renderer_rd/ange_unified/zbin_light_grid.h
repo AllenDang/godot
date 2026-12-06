@@ -31,6 +31,7 @@ public:
 private:
 	RID storage_buffer;
 	uint32_t allocated_bytes = 0;
+	bool last_empty = false;
 	LocalVector<uint32_t> cpu_staging;
 	LocalVector<LightEntry> scratch_lights;
 

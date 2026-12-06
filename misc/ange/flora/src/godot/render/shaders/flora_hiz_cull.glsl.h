@@ -392,6 +392,7 @@ layout(std140, set = 0, binding = 6) uniform Stage0CullUbo {
     mat4 cascade_view_proj[4];
     uvec4 cascade_meta;           // x = active_mask, y = max_op_per_casc, z = max_cu_per_casc, w = motion_pad_cm
     vec4 sun_dir_and_cutout_dist; // xyz = toward_sun, w = cutout_shadow_max_dist
+    vec4 cascade_axis_scales[4];  // xyz = length(row0..2) of cascade_view_proj[c], w = c0 sun cells_per_m
 } u_cull;
 
 vec4 load_frustum_plane(int i) {
@@ -408,6 +409,13 @@ mat4 load_cascade_vp(uint c) {
     if (c == 1u) return u_cull.cascade_view_proj[1];
     if (c == 2u) return u_cull.cascade_view_proj[2];
     return u_cull.cascade_view_proj[3];
+}
+
+vec3 load_cascade_axis_scale(uint c) {
+    if (c == 0u) return u_cull.cascade_axis_scales[0].xyz;
+    if (c == 1u) return u_cull.cascade_axis_scales[1].xyz;
+    if (c == 2u) return u_cull.cascade_axis_scales[2].xyz;
+    return u_cull.cascade_axis_scales[3].xyz;
 }
 
 bool sphere_can_cast_into_frustum(vec3 c, float r) {
@@ -439,9 +447,10 @@ bool sphere_in_any_cascade_ortho(vec3 world_pos, float radius) {
         }
         float inv_w = 1.0 / sc.w;
         vec3 ndc = sc.xyz * inv_w;
-        float rx = pad_m * length(vec3(vp[0][0], vp[1][0], vp[2][0])) * abs(inv_w) + 0.08;
-        float ry = pad_m * length(vec3(vp[0][1], vp[1][1], vp[2][1])) * abs(inv_w) + 0.08;
-        float rz = pad_m * length(vec3(vp[0][2], vp[1][2], vp[2][2])) * abs(inv_w) + 0.05;
+        vec3 asc = load_cascade_axis_scale(c) * (pad_m * abs(inv_w));
+        float rx = asc.x + 0.08;
+        float ry = asc.y + 0.08;
+        float rz = asc.z + 0.05;
         if (abs(ndc.x) <= 1.0 + rx && abs(ndc.y) <= 1.0 + ry && ndc.z + rz >= 0.0) {
             return true;
         }
@@ -690,6 +699,7 @@ layout(std140, set = 0, binding = 12) uniform Stage0CullUbo {
     mat4 cascade_view_proj[4];
     uvec4 cascade_meta;           // x = active_mask, y = max_op_per_casc, z = max_cu_per_casc, w = motion_pad_cm
     vec4 sun_dir_and_cutout_dist; // xyz = toward_sun, w = cutout_shadow_max_dist
+    vec4 cascade_axis_scales[4];  // xyz = length(row0..2) of cascade_view_proj[c], w = c0 sun cells_per_m
 } u_cull;
 
 vec4 load_frustum_plane(int i) {
@@ -706,6 +716,13 @@ mat4 load_cascade_vp(uint c) {
     if (c == 1u) return u_cull.cascade_view_proj[1];
     if (c == 2u) return u_cull.cascade_view_proj[2];
     return u_cull.cascade_view_proj[3];
+}
+
+vec3 load_cascade_axis_scale(uint c) {
+    if (c == 0u) return u_cull.cascade_axis_scales[0].xyz;
+    if (c == 1u) return u_cull.cascade_axis_scales[1].xyz;
+    if (c == 2u) return u_cull.cascade_axis_scales[2].xyz;
+    return u_cull.cascade_axis_scales[3].xyz;
 }
 
 bool sphere_can_cast_into_frustum(vec3 c, float r) {
@@ -777,9 +794,10 @@ bool sphere_in_cascade_ortho(uint c, vec3 world_pos, float radius) {
     float inv_w = 1.0 / sc.w;
     vec3 ndc = sc.xyz * inv_w;
     float pad_m = radius * 1.12 + float(u_cull.cascade_meta.w) * 0.01;
-    float rx = pad_m * length(vec3(vp[0][0], vp[1][0], vp[2][0])) * abs(inv_w) + 0.06;
-    float ry = pad_m * length(vec3(vp[0][1], vp[1][1], vp[2][1])) * abs(inv_w) + 0.06;
-    float rz = pad_m * length(vec3(vp[0][2], vp[1][2], vp[2][2])) * abs(inv_w) + 0.04;
+    vec3 asc = load_cascade_axis_scale(c) * (pad_m * abs(inv_w));
+    float rx = asc.x + 0.06;
+    float ry = asc.y + 0.06;
+    float rz = asc.z + 0.04;
     if (abs(ndc.x) > 1.0 + rx || abs(ndc.y) > 1.0 + ry) {
         return false;
     }
@@ -803,9 +821,7 @@ bool shadow_footprint_visible_c0(vec3 world_pos, float radius) {
         return true;
     }
     vec2 suv = (sc.xy / sc.w) * 0.5 + 0.5;
-    float cells_per_m = 32.0 * max(
-        max(length(u_cull.sun_view_proj[0].xy), length(u_cull.sun_view_proj[1].xy)),
-        length(u_cull.sun_view_proj[2].xy));
+    float cells_per_m = u_cull.cascade_axis_scales[0].w;
     float uv_rad = (radius * max(cells_per_m, 0.5) + 4.0) / 64.0;
     if (any(lessThan(suv - vec2(uv_rad), vec2(0.0))) ||
         any(greaterThan(suv + vec2(uv_rad), vec2(1.0)))) {

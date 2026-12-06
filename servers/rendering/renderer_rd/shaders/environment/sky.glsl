@@ -244,7 +244,7 @@ float atan2_approx(float y, float x) {
 void main() {
 	vec2 uv = uv_interp * 0.5 + 0.5;
 	vec3 cube_normal;
-	vec3 height_fog_world_ray;
+	vec3 height_fog_world_ray = vec3(0.0, 1.0, 0.0);
 	vec3 height_fog_origin = params.position;
 #ifdef USE_CUBEMAP_PASS
 	cube_normal = oct_to_vec3_with_border(uv, params.border_size.y);
@@ -267,25 +267,27 @@ void main() {
 #endif
 	// Physical fog follows the camera projection, independently of the artwork's
 	// custom sky FOV above. Two finite depths also support infinite far planes.
+	if (sky_scene_data.height_fog.options.z > 0.0) {
 #ifdef USE_MULTIVIEW
-	mat4 fog_inverse_projection = sky_scene_data.view_inv_projections[ViewIndex];
+		mat4 fog_inverse_projection = sky_scene_data.view_inv_projections[ViewIndex];
 #else
-	mat4 fog_inverse_projection = sky_scene_data.height_fog_inv_projection;
+		mat4 fog_inverse_projection = sky_scene_data.height_fog_inv_projection;
 #endif
-	vec4 fog_near_h = fog_inverse_projection * vec4(uv_interp, 1.0, 1.0);
-	vec4 fog_middle_h = fog_inverse_projection * vec4(uv_interp, 0.5, 1.0);
-	vec3 fog_near_point = fog_near_h.xyz / fog_near_h.w;
-	vec3 fog_ray = fog_middle_h.xyz / fog_middle_h.w - fog_near_point;
-	vec3 height_fog_view_ray = normalize(fog_ray);
-	vec3 height_fog_origin_view = vec3(0.0);
+		vec4 fog_near_h = fog_inverse_projection * vec4(uv_interp, 1.0, 1.0);
+		vec4 fog_middle_h = fog_inverse_projection * vec4(uv_interp, 0.5, 1.0);
+		vec3 fog_near_point = fog_near_h.xyz / fog_near_h.w;
+		vec3 fog_ray = fog_middle_h.xyz / fog_middle_h.w - fog_near_point;
+		vec3 height_fog_view_ray = normalize(fog_ray);
+		vec3 height_fog_origin_view = vec3(0.0);
 #ifdef USE_MULTIVIEW
-	height_fog_origin_view = sky_scene_data.view_eye_offsets[ViewIndex].xyz;
+		height_fog_origin_view = sky_scene_data.view_eye_offsets[ViewIndex].xyz;
 #endif
-	if (sky_scene_data.height_fog_view.x > 0.0) {
-		height_fog_origin_view += fog_near_point - fog_ray * fog_near_point.z / fog_ray.z;
+		if (sky_scene_data.height_fog_view.x > 0.0) {
+			height_fog_origin_view += fog_near_point - fog_ray * fog_near_point.z / fog_ray.z;
+		}
+		height_fog_origin += mat3(sky_scene_data.height_fog_world_from_view) * height_fog_origin_view;
+		height_fog_world_ray = normalize(mat3(sky_scene_data.height_fog_world_from_view) * height_fog_view_ray);
 	}
-	height_fog_origin += mat3(sky_scene_data.height_fog_world_from_view) * height_fog_origin_view;
-	height_fog_world_ray = normalize(mat3(sky_scene_data.height_fog_world_from_view) * height_fog_view_ray);
 	cube_normal = mat3(params.orientation) * cube_normal;
 	cube_normal = normalize(cube_normal);
 #endif

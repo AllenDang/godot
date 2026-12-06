@@ -142,7 +142,9 @@ layout(push_constant, std430) uniform ClusterVisPush {
     uvec4 bucket_and_ofs;   // x = work_offset, y = filter_bucket_enable, z = target_bucket, w = vis_payload_offset
 } pc;
 
+#ifndef FLORA_SHADOW_PASS
 layout(location = 0) flat out uint v_vis_id;
+#endif
 
 mat3 unpack_flora_basis(uint yaw_tilt) {
     float yaw = float(yaw_tilt & 0xFFu) * (6.28318530718 / 255.0);
@@ -255,9 +257,11 @@ void main() {
     uint local_tri = vert_slot / 3u;
     uint corner = vert_slot - local_tri * 3u;
 
+#ifndef FLORA_SHADOW_PASS
     if (pc.bucket_and_ofs.y != 0u) {
         work_idx = opaque_buckets.indices[opaque_buckets.first[pc.bucket_and_ofs.z] + work_idx];
     }
+#endif
     VisibleWorkItemGpu item = u_vis_items.items[pc.bucket_and_ofs.x + work_idx];
     ClusterHeaderGpu ch = u_clusters.clusters[item.resource_index];
 
@@ -267,7 +271,9 @@ void main() {
 
     if (local_tri >= tri_cnt) {
         gl_Position = vec4(0.0, 0.0, 0.0, 0.0);
+#ifndef FLORA_SHADOW_PASS
         v_vis_id = 0u;
+#endif
         return;
     }
 
@@ -278,7 +284,9 @@ void main() {
     uint vtx_base = floatBitsToUint(ch.min_and_vofs.w) + local_vtx * vtx_stride;
 
     uint w0 = u_cluster_geom.words[vtx_base + 0u];
+#if !defined(FLORA_SHADOW_PASS) || defined(FLORA_CUSTOM_VERTEX)
     uint w1 = u_cluster_geom.words[vtx_base + 1u];
+#endif
     uint w2 = u_cluster_geom.words[vtx_base + 2u];
 
     vec3 q_pos = vec3(
@@ -331,11 +339,15 @@ void main() {
 #endif
 
     gl_Position = pc.view_proj * vec4(world_p, 1.0);
+#ifdef FLORA_SHADOW_PASS
+    gl_Position.z = min(gl_Position.z, gl_Position.w * 0.9999);
+#else
     if (pc.wind_flutter_time.z > 0.5) {
         gl_Position.z = min(gl_Position.z, gl_Position.w * 0.9999);
     }
     uint payload = (pc.bucket_and_ofs.w + work_idx) & 0x3FFFFFu;
     v_vis_id = (1u << 29u) | (payload << 7u) | (local_tri & 0x7Fu);
+#endif
 }
 )GLSL";
 
@@ -366,7 +378,9 @@ layout(push_constant, std430) uniform ClusterVisPush {
     uvec4 bucket_and_ofs; // x = work_offset, y = filter_bucket_enable, z = target_bucket, w = vis_payload_offset
 } pc;
 
+#ifndef FLORA_SHADOW_PASS
 layout(location = 0) flat out uint v_vis_id;
+#endif
 
 void main() {
     uint inst_idx = uint(gl_InstanceIndex);
@@ -393,15 +407,16 @@ void main() {
         return;
     }
 
-    uint work_idx = opaque_buckets.indices[b_first + inst_idx];
     uint packed_tri = u_cluster_geom.words[tri_ofs + local_tri];
     uint local_vtx = (packed_tri >> (corner * 8u)) & 0x3Fu;
     uvec4 vd0 = u_cache_data.data[cbase + 1u + local_vtx * vc_cfg.w];
     vec3 world_p = uintBitsToFloat(vd0.xyz);
 
     gl_Position = pc.view_proj * vec4(world_p, 1.0);
-    uint payload = (pc.bucket_and_ofs.w + work_idx) & 0x3FFFFFu;
-    v_vis_id = (1u << 29u) | (payload << 7u) | (local_tri & 0x7Fu);
+    uint payload = ((pc.bucket_and_ofs.y & 2u) != 0u)
+        ? cache_slot
+        : (pc.bucket_and_ofs.w + opaque_buckets.indices[b_first + inst_idx]);
+    v_vis_id = (1u << 29u) | ((payload & 0x3FFFFFu) << 7u) | (local_tri & 0x7Fu);
 }
 )GLSL";
 
@@ -519,7 +534,9 @@ layout(push_constant, std430) uniform ClusterVisPush {
     uvec4 bucket_and_ofs; // x = translucent_work_ofs, y = want_additive, z = target_bucket, w = payload_ofs
 } pc;
 
+#ifndef FLORA_SHADOW_PASS
 layout(location = 0) flat out uint v_vis_id;
+#endif
 
 mat3 unpack_flora_basis_tr(uint yaw_tilt) {
     float yaw = float(yaw_tilt & 0xFFu) * (6.28318530718 / 255.0);
@@ -829,9 +846,14 @@ layout(push_constant, std430) uniform ClusterVisPush {
 } pc;
 
 #ifndef FLORA_CUSTOM_VIS_CUTOUT
+#ifdef FLORA_SHADOW_PASS
+layout(location = 0) flat out uint v_shadow_meta;
+layout(location = 1) out vec2 v_uv;
+#else
 layout(location = 0) flat out uvec3 v_cutout_meta;
 layout(location = 1) out vec2 v_uv;
 layout(location = 2) out vec3 v_edge_dist_root;
+#endif
 #endif
 
 mat3 unpack_flora_basis(uint yaw_tilt) {
@@ -941,9 +963,11 @@ vec3 apply_terrain_grass_tuft_shaping(vec3 lp, vec2 uv, vec2 root_xz) {
 static constexpr const char *kFloraCutoutVisVertMainGlsl = R"GLSL(
 void main() {
     uint work_idx = uint(gl_InstanceIndex);
+#ifndef FLORA_SHADOW_PASS
     if (pc.bucket_and_ofs.y != 0u) {
         work_idx = cutout_buckets.indices[cutout_buckets.first[pc.bucket_and_ofs.z] + work_idx];
     }
+#endif
     uint vert_slot = uint(gl_VertexIndex);
     uint local_tri = vert_slot / 3u;
     uint corner = vert_slot - local_tri * 3u;
@@ -956,9 +980,14 @@ void main() {
     uint tri_cnt = (iofs_and_cnt >> 24u) & 0xFFu;
     if (local_tri >= tri_cnt) {
         gl_Position = vec4(0.0, 0.0, 0.0, 0.0);
+#ifdef FLORA_SHADOW_PASS
+        v_shadow_meta = 0u;
+        v_uv = vec2(0.0);
+#else
         v_cutout_meta = uvec3(0u);
         v_uv = vec2(0.0);
         v_edge_dist_root = vec3(0.0);
+#endif
         return;
     }
 
@@ -1029,6 +1058,15 @@ void main() {
         item.pivot_state_offset, pc.wind_params, pc.wind_flutter_time.x);
 #endif
 
+#ifdef FLORA_SHADOW_PASS
+    gl_Position = pc.view_proj * vec4(world_p, 1.0);
+    gl_Position.z = min(gl_Position.z, gl_Position.w * 0.9999);
+    uint tex_layer = mat.tex_and_flags.x & 0xFFFFu;
+    uint cutoff_u8 = (ch.cone_and_flags.w >> 24u) & 0xFFu;
+    uint clamp_uv = (ch.cone_and_flags.z >> 15u) & 1u;
+    v_shadow_meta = (1u << 31u) | tex_layer | (cutoff_u8 << 16u) | (clamp_uv << 25u);
+    v_uv = out_uv;
+#else
     vec3 to_cam = pc.cam_pos_world.xyz - world_p;
     float cam_dist = length(to_cam);
     float edge_factor = 1.0;
@@ -1060,6 +1098,7 @@ void main() {
     v_cutout_meta = uvec3(vis_id, meta_y, dither_alpha_u8);
     v_uv = out_uv;
     v_edge_dist_root = vec3(edge_factor, cam_dist, root_fade);
+#endif
 }
 )GLSL";
 
@@ -1227,7 +1266,9 @@ layout(push_constant, std430) uniform ClusterVisPush {
     uvec4 bucket_and_ofs; // x = work_offset, y = filter_bucket_enable, z = target_bucket, w = vis_payload_offset
 } pc;
 
+#ifndef FLORA_SHADOW_PASS
 layout(location = 0) flat out uint v_vis_id;
+#endif
 #if _FLORA_VIS_CUTOUT_SEPARATE_UV
 layout(location = 1) out vec2 v_uv;
 #if _FLORA_VIS_CUTOUT_READS_WPOS
@@ -1292,7 +1333,6 @@ void main() {
         return;
     }
 
-    uint work_idx = cutout_buckets.indices[b_first + inst_idx];
     uint packed_tri = u_cluster_geom.words[tri_ofs + local_tri];
     uint local_vtx = (packed_tri >> (corner * 8u)) & 0x3Fu;
     uint vin = cbase + 1u + local_vtx * vc_cfg.w;
@@ -1305,8 +1345,10 @@ void main() {
 #endif
 
     gl_Position = pc.view_proj * vec4(world_p, 1.0);
-    uint payload = (pc.bucket_and_ofs.w + work_idx) & 0x3FFFFFu;
-    v_vis_id = (1u << 29u) | (payload << 7u) | (local_tri & 0x7Fu);
+    uint payload = ((pc.bucket_and_ofs.y & 2u) != 0u)
+        ? cache_slot
+        : (pc.bucket_and_ofs.w + cutout_buckets.indices[b_first + inst_idx]);
+    v_vis_id = (1u << 29u) | ((payload & 0x3FFFFFu) << 7u) | (local_tri & 0x7Fu);
 #if _FLORA_VIS_CUTOUT_SEPARATE_UV
     v_uv = out_uv;
 #endif
@@ -1472,26 +1514,25 @@ layout(push_constant, std430) uniform ClusterVisPush {
     uvec4 bucket_and_ofs;
 } pc;
 
-layout(location = 0) flat in uvec3 v_cutout_meta;
+layout(location = 0) flat in uint v_shadow_meta;
 layout(location = 1) in vec2 v_uv;
-layout(location = 2) in vec3 v_edge_dist_root;
 
 void main() {
-    if (v_cutout_meta.x == 0u) {
+    if (v_shadow_meta == 0u) {
         discard;
     }
-    uint tex_layer = v_cutout_meta.y & 0xFFFFu;
+    uint tex_layer = v_shadow_meta & 0xFFFFu;
     float alpha = 1.0;
     if (tex_layer != 0xFFFFu) {
         vec2 sample_uv = v_uv;
-        if ((v_cutout_meta.y & (1u << 25u)) != 0u) {
+        if ((v_shadow_meta & (1u << 25u)) != 0u) {
             float inv_res = 1.0 / max(float(textureSize(u_flora_albedo_alpha_arr, 0).x), 64.0);
             vec2 margin = clamp(max(fwidth(v_uv) * 0.75, vec2(inv_res * 0.65)), vec2(inv_res * 0.65), vec2(0.08));
             sample_uv = clamp(sample_uv, margin, vec2(1.0) - margin);
         }
         alpha = texture(u_flora_albedo_alpha_arr, vec3(sample_uv, float(tex_layer))).a;
     }
-    float cutoff = max(float((v_cutout_meta.y >> 16u) & 0xFFu) * (1.0 / 255.0), 0.08);
+    float cutoff = max(float((v_shadow_meta >> 16u) & 0xFFu) * (1.0 / 255.0), 0.08);
     if (alpha < cutoff) {
         discard;
     }
@@ -1517,7 +1558,9 @@ layout(push_constant, std430) uniform GrassVisPush {
     uint pad2;
 } pc;
 
+#ifndef FLORA_SHADOW_PASS
 layout(location = 0) flat out uint v_vis_id;
+#endif
 
 vec3 eval_blade_vertex(EmittedBladeGpu b, float t, float side_sign) {
     vec2 hw_pair = unpackHalf2x16(b.shape_wind_color.x);
@@ -1609,7 +1652,9 @@ layout(push_constant, std430) uniform ShellVisPush {
     mat4 view_proj;
 } pc;
 
+#ifndef FLORA_SHADOW_PASS
 layout(location = 0) flat out uint v_vis_id;
+#endif
 
 void main() {
     uint shell_slot = uint(gl_InstanceIndex);

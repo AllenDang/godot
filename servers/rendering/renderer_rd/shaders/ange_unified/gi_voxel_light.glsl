@@ -5,6 +5,7 @@
 #VERSION_DEFINES
 
 #define ANGE_STORE_SURFACE_RADIANCE
+#define ANGE_LDS_BRICKS
 #include "gi_voxel_common_inc.glsl"
 
 layout(local_size_x = 4, local_size_y = 4, local_size_z = 4) in;
@@ -18,6 +19,10 @@ void main() {
 	if ((voxels.words[VOXEL_BRICKS + (my_brick >> 5)] & (1u << (my_brick & 31))) == 0u) {
 		return;
 	}
+	// Uniform control flow across all 64 lanes of the non-empty 4x4x4 brick: cooperatively
+	// preload the 64-word coarse brick bitmask into LDS for trace_voxels() shadow rays.
+	s_bricks[gl_LocalInvocationIndex] = voxels.words[VOXEL_BRICKS + int(gl_LocalInvocationIndex)];
+	barrier();
 	ivec3 cell = ivec3(gl_GlobalInvocationID);
 	int idx = voxel_index(cell);
 	uint mask = voxel_faces(voxels.words[idx]);

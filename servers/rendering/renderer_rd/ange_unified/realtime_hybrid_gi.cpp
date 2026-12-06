@@ -595,21 +595,23 @@ void RealtimeHybridGI::update_world_and_screen_probes(
 	}
 	// Each level uses its own depth view, including clamped edges of odd-sized mips.
 	// Store the original FP32 normal and positive depth once for all ray hits and both filters.
+	// All guide mips write disjoint mip slices from already-completed depth mips, so fuse into one ComputeList.
 	RID guide;
 	if (use_guide) {
 		guide = p_rb->get_texture(ctx, surface_guide);
+		RID guide_sh = guide_shader.version_get_shader(guide_version, 0);
+		RD::ComputeListID cl = rd->compute_list_begin();
+		rd->compute_list_bind_compute_pipeline(cl, guide_pipeline);
 		for (int level = 0; level < levels; level++) {
 			RID dst_view = p_rb->get_texture_slice(ctx, surface_guide, 0, level);
 			RID src_view = p_rb->get_texture_slice(ctx, depths[dst], 0, level);
-			RID set = uset_cache->get_cache(guide_shader.version_get_shader(guide_version, 0), 0,
+			RID set = uset_cache->get_cache(guide_sh, 0,
 					image(0, dst_view), sampled(1, nearest_sampler, src_view), params);
 			Size2i extent = p_rb->get_texture_slice_size(ctx, depths[dst], level);
-			RD::ComputeListID cl = rd->compute_list_begin();
-			rd->compute_list_bind_compute_pipeline(cl, guide_pipeline);
 			rd->compute_list_bind_uniform_set(cl, set, 0);
 			rd->compute_list_dispatch_threads(cl, extent.x, extent.y, 1);
-			rd->compute_list_end();
 		}
+		rd->compute_list_end();
 	}
 	const RID raw = p_rb->get_texture(ctx, raw_gi);
 	const RID bent = ao_only ? RID() : p_rb->get_texture(ctx, raw_bent);

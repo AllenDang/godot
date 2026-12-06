@@ -231,8 +231,14 @@ public:
 		int alpha_antialiasing_mode = ALPHA_ANTIALIASING_OFF;
 		int cull_mode = RSE::CULL_MODE_BACK;
 
+		enum GBufferModelBits : uint8_t {
+			GBUF_MODEL_FOLIAGE = 1u << 0,
+			GBUF_MODEL_CLEARCOAT = 1u << 1,
+			GBUF_MODEL_CHARACTER = 1u << 2,
+		};
+
 		bool uses_point_size = false;
-		bool uses_extended_gbuffer = true;
+		uint8_t gbuffer_model_mask = GBUF_MODEL_FOLIAGE | GBUF_MODEL_CLEARCOAT | GBUF_MODEL_CHARACTER;
 		bool uses_alpha = false;
 		bool uses_blend_alpha = false;
 		bool uses_alpha_clip = false;
