@@ -251,14 +251,15 @@ RID RenderAngeUnified::RenderBufferDataAngeUnified::get_main_multipass_fb(bool p
 	passes.push_back(pass0);
 
 	// Single-pass on-chip deferred tile lighting (ONE + ONE onto SceneColor)
+	// Attach HardwareDepth read-only for Early-Depth (0.0 < depth culls 100% Sky)
+	// and Early-Stencil ((S & 0x80) == 0 culls covered Flora quads in coverage_resolve).
 	RD::FramebufferPass pass1;
 	pass1.input_attachments.push_back(1);
 	pass1.input_attachments.push_back(2);
 	pass1.input_attachments.push_back(3);
 	pass1.input_attachments.push_back(4);
 	pass1.color_attachments.push_back(0);
-	pass1.depth_attachment = RD::ATTACHMENT_UNUSED;
-	pass1.preserve_attachments.push_back(5);
+	pass1.depth_attachment = 5;
 	if (vis_att >= 0 && !coverage_resolve) {
 		pass1.preserve_attachments.push_back(vis_att);
 	}
@@ -473,6 +474,28 @@ RID RenderAngeUnified::_get_tile_lighting_pipeline(const TilePipelineKey &p_key)
 	sc.int_value = p_key.view_features;
 	specs.push_back(sc);
 
+	RD::PipelineDepthStencilState depth_stencil;
+	// Full-screen triangle emits z = 0.0 (Reversed-Z sky clear = 0.0, opaque geometry > 0.0).
+	// 0.0 < stored_depth hardware-culls 100% of sky quads before fragment shader launch.
+	depth_stencil.enable_depth_test = true;
+	depth_stencil.enable_depth_write = false;
+	depth_stencil.depth_compare_operator = RD::COMPARE_OP_LESS;
+	if ((p_key.view_features & TILE_EARLY_STENCIL) != 0u) {
+		// In coverage_resolve mode, Flora VisBuffer sets stencil bit 0x80 on foreground Flora.
+		// Hardware Early-Stencil ((S & 0x80) == 0) culls covered Flora quads before FS launch.
+		depth_stencil.enable_stencil = true;
+		RD::PipelineDepthStencilState::StencilOperationState sop;
+		sop.fail = RD::STENCIL_OP_KEEP;
+		sop.pass = RD::STENCIL_OP_KEEP;
+		sop.depth_fail = RD::STENCIL_OP_KEEP;
+		sop.compare = RD::COMPARE_OP_EQUAL;
+		sop.compare_mask = 0x80;
+		sop.write_mask = 0x0;
+		sop.reference = 0x0;
+		depth_stencil.front_op = sop;
+		depth_stencil.back_op = sop;
+	}
+
 	RID pipe = RD::get_singleton()->render_pipeline_create(
 			shader_rid,
 			p_key.fb_format,
@@ -480,7 +503,7 @@ RID RenderAngeUnified::_get_tile_lighting_pipeline(const TilePipelineKey &p_key)
 			RD::RENDER_PRIMITIVE_TRIANGLES,
 			RD::PipelineRasterizationState(),
 			RD::PipelineMultisampleState(),
-			RD::PipelineDepthStencilState(),
+			depth_stencil,
 			blend,
 			0,
 			p_key.subpass,
@@ -1804,6 +1827,11 @@ void RenderAngeUnified::_render_scene(RenderDataRD *p_render_data, const Color &
 			tkey.multiview = is_multiview ? 1u : 0u;
 			// These predicates are uniform across the view. Specializing them keeps unused
 			// shadow, atlas and ray-tracing code out of the mobile fragment register allocation.
+			// Hardware Early-Stencil (TILE_EARLY_STENCIL) culls covered Flora quads without
+			// emitting fragment discard (which inhibits early-Z/stencil on Apple Silicon & Adreno).
+			if (!gbuffer_has_extended_material && get_debug_draw_mode() == RSE::VIEWPORT_DEBUG_DRAW_DISABLED) {
+				tkey.view_features |= TILE_STANDARD_PBR_ONLY;
+			}
 			if (light_storage->has_directional_shadows(p_render_data->directional_light_count)) {
 				tkey.view_features |= TILE_DIRECTIONAL_SHADOWS;
 			}
@@ -1818,6 +1846,19 @@ void RenderAngeUnified::_render_scene(RenderDataRD *p_render_data, const Color &
 			const Vector4 &ap = p_render_data->scene_data->aerial_perspective_parameters;
 			if (native_height_fog || ap.x > 0.0f || ap.y > 0.0f) {
 				tkey.view_features |= TILE_NATIVE_FOG;
+			}
+			if (native_height_fog) {
+				// Native height fog overrides legacy fog in tile_lighting_pass; dead-code eliminate legacy fog.
+				tile_spec.disable_fog = true;
+			}
+			if (quality.contact_shadows && active_ubo_cpu.gi_sky_ambient_ground[3] > 0.5f) {
+				tkey.view_features |= TILE_CONTACT_SHADOWS;
+			}
+			if (active_ubo_cpu.capsule_and_zbin_counts[0] > 0u) {
+				tkey.view_features |= TILE_CAPSULE_AO;
+			}
+			if (coverage_resolve) {
+				tkey.view_features |= TILE_EARLY_STENCIL;
 			}
 			tkey.spec_packed_0 = tile_spec.packed_0;
 			tkey.spec_packed_1 = tile_spec.packed_1;
@@ -2516,7 +2557,21 @@ void RenderAngeUnified::_fill_instance_data(RenderListType p_render_list, uint32
 			uv_scale = RendererRD::MeshStorage::get_singleton()->mesh_surface_get_uv_scale(surface->surface);
 		}
 
-		fill_push_constant_instance_indices(&instance_data, inst);
+		if (p_render_list != RENDER_LIST_SECONDARY) {
+			fill_push_constant_instance_indices(&instance_data, inst);
+		} else {
+			// Shadow / depth-only / RSM secondary passes never sample local lights, decals, or reflection probes.
+			instance_data.omni_lights[0] = 0xFFFFFFFFu;
+			instance_data.omni_lights[1] = 0xFFFFFFFFu;
+			instance_data.spot_lights[0] = 0xFFFFFFFFu;
+			instance_data.spot_lights[1] = 0xFFFFFFFFu;
+			instance_data.area_lights[0] = 0xFFFFFFFFu;
+			instance_data.area_lights[1] = 0xFFFFFFFFu;
+			instance_data.decals[0] = 0xFFFFFFFFu;
+			instance_data.decals[1] = 0xFFFFFFFFu;
+			instance_data.reflection_probes[0] = 0xFFFFFFFFu;
+			instance_data.reflection_probes[1] = 0xFFFFFFFFu;
+		}
 
 		uint32_t material_feedback_index = UINT32_MAX;
 #ifdef MODULE_TEXTURE_STREAMING_ENABLED
@@ -2561,6 +2616,9 @@ void RenderAngeUnified::_fill_render_list(RenderListType p_render_list, const Re
 	near_plane.d += p_render_data->scene_data->cam_projection.get_z_near();
 	float z_max = MAX(1.0f, p_render_data->scene_data->cam_projection.get_z_far() - p_render_data->scene_data->cam_projection.get_z_near());
 
+	if (p_pass_mode == PASS_MODE_GBUFFER && !p_append) {
+		gbuffer_has_extended_material = false;
+	}
 	RenderList *rl = &render_list[p_render_list];
 	_update_dirty_geometry_instances();
 
@@ -2705,6 +2763,9 @@ void RenderAngeUnified::_fill_render_list(RenderListType p_render_list, const Re
 						render_list[RENDER_LIST_CUSTOM_FORWARD].add_element(surf);
 					} else {
 						rl->add_element(surf);
+						if (p_pass_mode == PASS_MODE_GBUFFER && !surf->shader->unshaded && surf->shader->uses_extended_gbuffer) {
+							gbuffer_has_extended_material = true;
+						}
 					}
 					if ((inst->flags_cache & INSTANCE_DATA_FLAGS_DYNAMIC) || (surf->shader && surf->shader->uses_vertex)) {
 						scene_state.has_dynamic_opaque_motion = true;
@@ -2861,13 +2922,33 @@ void RenderAngeUnified::_render_list_template(RenderingDevice::DrawListID p_draw
 			shader = surf->shader_shadow;
 			mesh_surface = surf->surface_shadow;
 		} else {
-			pipeline_specialization.use_light_projector = inst->use_projector;
-			pipeline_specialization.use_light_soft_shadows = inst->use_soft_shadow;
-			pipeline_specialization.omni_lights = SceneShaderAngeUnified::shader_count_for(inst->omni_light_count);
-			pipeline_specialization.spot_lights = SceneShaderAngeUnified::shader_count_for(inst->spot_light_count);
-			pipeline_specialization.area_lights = SceneShaderAngeUnified::shader_count_for(inst->area_light_count);
-			pipeline_specialization.reflection_probes = SceneShaderAngeUnified::shader_count_for(p_params->allow_reflection_probes ? inst->reflection_probe_count : 0);
-			pipeline_specialization.decals = inst->decals_count > 0;
+			// Only forward PASS_MODE_COLOR evaluates local lights, projectors, soft shadows, and reflection probes.
+			// Keeping them zeroed in G-Buffer/RSM/Voxel passes prevents PSO specialization explosion and redundant switches.
+			if constexpr (p_pass_mode == PASS_MODE_COLOR) {
+				pipeline_specialization.use_light_projector = inst->use_projector;
+				pipeline_specialization.use_light_soft_shadows = inst->use_soft_shadow;
+				pipeline_specialization.omni_lights = SceneShaderAngeUnified::shader_count_for(inst->omni_light_count);
+				pipeline_specialization.spot_lights = SceneShaderAngeUnified::shader_count_for(inst->spot_light_count);
+				pipeline_specialization.area_lights = SceneShaderAngeUnified::shader_count_for(inst->area_light_count);
+				pipeline_specialization.reflection_probes = SceneShaderAngeUnified::shader_count_for(p_params->allow_reflection_probes ? inst->reflection_probe_count : 0);
+				pipeline_specialization.decals = inst->decals_count > 0;
+			} else if constexpr (p_pass_mode == PASS_MODE_GBUFFER) {
+				pipeline_specialization.use_light_projector = false;
+				pipeline_specialization.use_light_soft_shadows = false;
+				pipeline_specialization.omni_lights = 0;
+				pipeline_specialization.spot_lights = 0;
+				pipeline_specialization.area_lights = 0;
+				pipeline_specialization.reflection_probes = 0;
+				pipeline_specialization.decals = inst->decals_count > 0;
+			} else {
+				pipeline_specialization.use_light_projector = false;
+				pipeline_specialization.use_light_soft_shadows = false;
+				pipeline_specialization.omni_lights = 0;
+				pipeline_specialization.spot_lights = 0;
+				pipeline_specialization.area_lights = 0;
+				pipeline_specialization.reflection_probes = 0;
+				pipeline_specialization.decals = false;
+			}
 
 #ifdef DEBUG_ENABLED
 			if (unlikely(get_debug_draw_mode() == RSE::VIEWPORT_DEBUG_DRAW_LIGHTING)) {

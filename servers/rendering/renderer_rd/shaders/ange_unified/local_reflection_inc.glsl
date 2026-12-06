@@ -87,16 +87,27 @@ vec3 ange_refine_surface_radiance(vec3 hit, vec3 normal, vec3 radiance) {
 	}
 	vec2 f = fract(pixel);
 	float tolerance = clamp(z * 0.02, 0.015, 0.12);
+	vec4 depths = textureGather(sampler2D(gi_screen_linear_depth, SAMPLER_NEAREST_CLAMP), (vec2(base) + 1.0) / vec2(size), 0);
+	vec4 dw = vec4(1.0) - smoothstep(vec4(tolerance * 0.25), vec4(tolerance), abs(depths - vec4(z)));
+	vec2 w0 = 1.0 - f;
+	// textureGather order: .w=(0,0), .z=(1,0), .x=(0,1), .y=(1,1).
+	vec4 bw = vec4(w0.x * f.y, f.x * f.y, f.x * w0.y, w0.x * w0.y) * dw;
+	float confidence = (bw.w + bw.z) + (bw.x + bw.y);
+	if (confidence <= 0.0) {
+		return radiance;
+	}
 	vec3 sum = vec3(0.0);
-	float confidence = 0.0;
-	for (int i = 0; i < 4; i++) {
-		ivec2 offset = ivec2(i & 1, i >> 1);
-		ivec2 p = base + offset;
-		float depth = texelFetch(sampler2D(gi_screen_linear_depth, SAMPLER_NEAREST_CLAMP), p, 0).r;
-		vec2 bilinear = mix(1.0 - f, f, vec2(offset));
-		float w = bilinear.x * bilinear.y * (1.0 - smoothstep(tolerance * 0.25, tolerance, abs(depth - z)));
-		sum += w * texelFetch(sampler2D(gi_surface_radiance, SAMPLER_NEAREST_CLAMP), p, 0).rgb;
-		confidence += w;
+	if (bw.w > 0.0) {
+		sum += bw.w * texelFetch(sampler2D(gi_surface_radiance, SAMPLER_NEAREST_CLAMP), base, 0).rgb;
+	}
+	if (bw.z > 0.0) {
+		sum += bw.z * texelFetch(sampler2D(gi_surface_radiance, SAMPLER_NEAREST_CLAMP), base + ivec2(1, 0), 0).rgb;
+	}
+	if (bw.x > 0.0) {
+		sum += bw.x * texelFetch(sampler2D(gi_surface_radiance, SAMPLER_NEAREST_CLAMP), base + ivec2(0, 1), 0).rgb;
+	}
+	if (bw.y > 0.0) {
+		sum += bw.y * texelFetch(sampler2D(gi_surface_radiance, SAMPLER_NEAREST_CLAMP), base + ivec2(1, 1), 0).rgb;
 	}
 	return radiance * (1.0 - 0.875 * confidence) + 0.875 * sum;
 }
@@ -141,22 +152,23 @@ void ange_reflect_world(vec3 world_pos, vec3 normal, vec3 direction, float rough
 	ivec3 cell;
 	int face;
 	float t;
-	if (!trace_voxels(origin, direction, 32.0, cell, face, t)) {
+	float hit_denom;
+	uvec2 material;
+	uint cell_coverage;
+	if (!trace_voxels_mat(origin, direction, 32.0, cell, face, t, hit_denom, material, cell_coverage)) {
 		return;
 	}
-	int slot = voxel_index(cell) * 6 + face;
 	float distance_weight = 1.0 - smoothstep(24.0, 32.0, t);
 	vec3 border = min(origin, vec3(VOXEL_SIZE) - origin);
 	float coverage = smoothstep(0.0, 2.0, min(border.x, min(border.y, border.z))) * distance_weight;
 	coverage *= (1.0 - broad) * smoothstep(0.01, 0.04, reflectance);
 	float weight = coverage * available;
-	uvec2 material = voxel_surface(slot);
-	vec3 hit_normal = decode_normal(material.x, face);
 	vec3 radiance = vec3(0.0);
-	if (dot(direction, hit_normal) < 0.0) {
+	if (hit_denom < 0.0) {
+		vec3 hit_normal = decode_normal(material.x, face);
 		vec3 hit = origin + direction * t;
 		radiance = ange_surface_radiance(cell, face, material, hit, hit_normal);
-		if (ange_unified.gi_sky_ambient_ground.w > 0.5 && (voxels.words[voxel_index(cell)] & (1u << (24 + face))) == 0u) {
+		if (ange_unified.gi_sky_ambient_ground.w > 0.5 && (cell_coverage & (1u << (24 + face))) == 0u) {
 			radiance = ange_refine_surface_radiance(voxel_params.origin_scale.xyz + hit / voxel_params.origin_scale.w, hit_normal, radiance);
 		}
 	}

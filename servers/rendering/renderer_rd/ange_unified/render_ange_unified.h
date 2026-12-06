@@ -64,6 +64,11 @@ private:
 		TILE_AREA_TEXTURE = 1u << 1,
 		TILE_WORLD_REFLECTIONS = 1u << 2,
 		TILE_NATIVE_FOG = 1u << 3,
+		TILE_SKIP_EMPTY_BLEND = 1u << 4,
+		TILE_STANDARD_PBR_ONLY = 1u << 5,
+		TILE_CONTACT_SHADOWS = 1u << 6,
+		TILE_CAPSULE_AO = 1u << 7,
+		TILE_EARLY_STENCIL = 1u << 8,
 	};
 
 	struct TileLightFeatures {
@@ -124,6 +129,7 @@ private:
 		uint32_t receiver_masks[MAX_TILE_RECEIVER_MASKS] = {};
 	} tile_lighting_constants;
 	uint32_t receiver_mask_count = 0;
+	bool gbuffer_has_extended_material = true;
 
 	bool disable_ubershaders = false;
 	bool enable_taau = false;

@@ -128,6 +128,7 @@ float ange_sample_directional_pcss(
 	// uv_scale converts metres to atlas UV, including the cascade tile scale.
 	// Limit the angular search footprint to the existing mobile sampling budget.
 	vec2 search_uv = min(abs(uv_scale) * max(z_range, 0.0) * cone_radius, px_size * 7.4);
+	mat2 search_rot = mat2(rot[0] * search_uv, rot[1] * search_uv);
 	float blocker_sum = 0.0;
 	float blocker_cnt = 0.0;
 	float dc = textureLod(sampler2D(shadow_tex, SAMPLER_NEAREST_CLAMP), clamp(pos, tile_min, tile_max), 0.0).r;
@@ -136,7 +137,7 @@ float ange_sample_directional_pcss(
 		blocker_cnt += 1.0;
 	}
 	for (int b = 0; b < 12; b++) {
-		vec2 buv = clamp(pos + search_uv * (rot * kAngeBlocker12[b]), tile_min, tile_max);
+		vec2 buv = clamp(pos + search_rot * kAngeBlocker12[b], tile_min, tile_max);
 		float db = textureLod(sampler2D(shadow_tex, SAMPLER_NEAREST_CLAMP), buv, 0.0).r;
 		if (db > depth + 1e-5) {
 			blocker_sum += db;
@@ -151,10 +152,11 @@ float ange_sample_directional_pcss(
 
 	float blocker_distance = max(blocker_sum / blocker_cnt - depth, 0.0) * z_range;
 	vec2 radius_uv = min(abs(uv_scale) * (blocker_distance * cone_radius), px_size * 5.4);
+	mat2 pcf_rot = mat2(rot[0] * radius_uv, rot[1] * radius_uv);
 
 	float sum = 0.0;
 	for (int k = 0; k < 16; k++) {
-		vec2 suv = clamp(pos + radius_uv * (rot * kAngeVogel16[k]), tile_min, tile_max);
+		vec2 suv = clamp(pos + pcf_rot * kAngeVogel16[k], tile_min, tile_max);
 		sum += textureProj(sampler2DShadow(shadow_tex, shadow_sampler), vec4(suv, depth, 1.0));
 	}
 	return sum * (1.0 / 16.0);
@@ -168,13 +170,12 @@ float ange_eval_directional_pssm_shadow(uint i, vec3 vertex, vec3 bias_normal, f
 
 	vec3 light_dir = directional_lights.data[i].direction;
 	vec3 base_normal_bias = bias_normal * (1.0 - max(0.0, dot(light_dir, -bias_normal)));
+	base_normal_bias -= light_dir * dot(light_dir, base_normal_bias);
 
 #define ANGE_PSSM_BIAS(m_var, m_idx)                                                               \
 	{                                                                                              \
-		vec3 nb = base_normal_bias * directional_lights.data[i].shadow_normal_bias[m_idx];         \
-		nb -= light_dir * dot(light_dir, nb);                                                      \
-		nb += light_dir * directional_lights.data[i].shadow_bias[m_idx];                           \
-		m_var.xyz += nb;                                                                           \
+		m_var.xyz += base_normal_bias * directional_lights.data[i].shadow_normal_bias[m_idx] +     \
+				light_dir * directional_lights.data[i].shadow_bias[m_idx];                         \
 	}
 
 	vec4 pssm_coord;

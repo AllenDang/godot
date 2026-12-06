@@ -16,31 +16,49 @@ layout(set = 0, binding = 4, std140) uniform ScreenGiParams {
 	int use_bent;
 	int use_spatial_filter;
 	int padding;
+	vec4 uv_to_view_sb;
+	vec4 mip_sb[5];
 } params;
 
 const float SKY_DEPTH = 1e6;
 
 vec3 view_position(vec2 uv, float depth) {
-	// Project -depth first, so inverse projection works for asymmetric frusta and ortho.
-	float clip_w = params.proj[3][3] - depth * params.proj[2][3];
-	vec4 h = params.inv_proj * vec4((uv * 2.0 - 1.0) * clip_w,
-			params.proj[3][2] - depth * params.proj[2][2], clip_w);
-	return vec3(h.xy, -depth);
+	// Affine unprojection exact for perspective, asymmetric frustum, and orthogonal projections.
+	float clip_w = fma(-depth, params.proj[2][3], params.proj[3][3]);
+	return vec3(fma(uv, params.uv_to_view_sb.xy, params.uv_to_view_sb.zw) * clip_w, -depth);
+}
+
+vec3 view_position_mip(ivec2 texel, int lod, float depth) {
+	vec4 sb = params.mip_sb[lod];
+	float clip_w = fma(-depth, params.proj[2][3], params.proj[3][3]);
+	return vec3(fma(vec2(texel), sb.xy, sb.zw) * clip_w, -depth);
 }
 
 vec3 depth_normal(sampler2D depths, ivec2 p, int lod, vec3 center) {
 	ivec2 size = textureSize(depths, lod);
 	ivec2 hi = size - 1;
 	ivec2 l = max(p - ivec2(1, 0), ivec2(0)), r = min(p + ivec2(1, 0), hi);
-	ivec2 u = max(p - ivec2(0, 1), ivec2(0)), d = min(p + ivec2(0, 1), hi);
+	ivec2 u_c = max(p - ivec2(0, 1), ivec2(0)), d_c = min(p + ivec2(0, 1), hi);
 	float dl = texelFetch(depths, l, lod).r, dr = texelFetch(depths, r, lod).r;
-	float du = texelFetch(depths, u, lod).r, dd = texelFetch(depths, d, lod).r;
-	bool left = l.x != p.x && (r.x == p.x || abs(dl + center.z) < abs(dr + center.z));
-	bool up = u.y != p.y && (d.y == p.y || abs(du + center.z) < abs(dd + center.z));
-	vec3 dx = view_position((vec2(left ? l : r) + 0.5) / vec2(size), left ? dl : dr) - center;
-	vec3 dy = view_position((vec2(up ? u : d) + 0.5) / vec2(size), up ? du : dd) - center;
+	float du = texelFetch(depths, u_c, lod).r, dd = texelFetch(depths, d_c, lod).r;
+	float z = -center.z;
+	bool left = l.x != p.x && (r.x == p.x || abs(dl - z) < abs(dr - z));
+	bool up = u_c.y != p.y && (d_c.y == p.y || abs(du - z) < abs(dd - z));
+	vec2 inv_size = 1.0 / vec2(size);
+	vec2 step_xy = params.uv_to_view_sb.xy * inv_size;
+	vec2 u = fma((vec2(p) + 0.5) * inv_size, params.uv_to_view_sb.xy, params.uv_to_view_sb.zw);
+	float p23 = params.proj[2][3];
+	float p33 = params.proj[3][3];
+	float zx = left ? dl : dr;
+	float cwx = fma(-zx, p23, p33);
+	float ux = u.x + (left ? -step_xy.x : (r.x != p.x ? step_xy.x : 0.0));
+	vec3 dx = vec3(ux * cwx, u.y * cwx, -zx) - center;
+	float zy = up ? du : dd;
+	float cwy = fma(-zy, p23, p33);
+	float uy = u.y + (up ? -step_xy.y : (d_c.y != p.y ? step_xy.y : 0.0));
+	vec3 dy = vec3(u.x * cwy, uy * cwy, -zy) - center;
 	vec3 n = cross(left ? -dx : dx, up ? dy : -dy);
-	vec3 v = params.proj[2][3] == 0.0 ? vec3(0, 0, 1) : normalize(-center);
+	vec3 v = p23 == 0.0 ? vec3(0.0, 0.0, 1.0) : normalize(-center);
 	float len = length(n);
 	return len > 1e-8 ? n * ((dot(n, v) < 0.0 ? -1.0 : 1.0) / len) : v;
 }

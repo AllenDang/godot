@@ -118,16 +118,49 @@ float blackman_harris_weight(vec2 delta) {
 	return exp(-2.29 * d2);
 }
 
+// Cooperative LDS tile cache for 8x8 workgroup's 3x3 internal neighborhood (2.25 KiB LDS).
+// Covers all upscaling ratios up to ~1.125x with 100% bit-exact boundary clamping.
+shared vec3 s_ycocg[144];
+shared float s_depth[144];
+
 void main() {
 	ivec2 dst_px = ivec2(gl_GlobalInvocationID.xy);
+	ivec2 max_src = ivec2(params.internal_size) - ivec2(1);
+	ivec2 wg_dst0 = ivec2(gl_WorkGroupID.xy) * 8;
+	ivec2 wg_dst1 = min(wg_dst0 + ivec2(7), max(ivec2(params.target_size) - ivec2(1), ivec2(0)));
+	ivec2 tile_p0 = clamp(ivec2(floor((vec2(wg_dst0) + 0.5) * params.inv_target_size * params.internal_size)) - ivec2(1), ivec2(0), max_src);
+	ivec2 tile_p1 = clamp(ivec2(floor((vec2(wg_dst1) + 0.5) * params.inv_target_size * params.internal_size)) + ivec2(1), ivec2(0), max_src);
+	ivec2 tile_ext = tile_p1 - tile_p0 + ivec2(1);
+	bool use_lds = (tile_ext.x <= 12 && tile_ext.y <= 12);
+	if (use_lds) {
+		int tile_cnt = tile_ext.x * tile_ext.y;
+		for (int i = int(gl_LocalInvocationIndex); i < tile_cnt; i += 64) {
+			ivec2 tc = tile_p0 + ivec2(i % tile_ext.x, i / tile_ext.x);
+			s_depth[i] = texelFetch(u_depth, tc, 0).r;
+			s_ycocg[i] = hdr_tonemap_ycocg(texelFetch(u_color, tc, 0).rgb);
+		}
+		barrier();
+	}
+
 	if (dst_px.x >= int(params.target_size.x) || dst_px.y >= int(params.target_size.y)) {
 		return;
 	}
 
 	highp vec2 dst_uv = (vec2(dst_px) + 0.5) * params.inv_target_size;
 	highp vec2 src_pos = dst_uv * params.internal_size;
-	ivec2 src_center = clamp(ivec2(floor(src_pos)), ivec2(0), ivec2(params.internal_size) - ivec2(1));
-	ivec2 max_src = ivec2(params.internal_size) - ivec2(1);
+	ivec2 src_center = clamp(ivec2(floor(src_pos)), ivec2(0), max_src);
+
+	// Separable Gaussian Blackman-Harris weights (6 exp() instead of 9, exact even on clamped borders).
+	int cx[3], cy[3];
+	float wx[3], wy[3];
+	for (int k = 0; k < 3; k++) {
+		cx[k] = clamp(src_center.x + k - 1, 0, max_src.x);
+		cy[k] = clamp(src_center.y + k - 1, 0, max_src.y);
+		float ddx = (float(cx[k]) + 0.5) + params.jitter_pixels.x - src_pos.x;
+		float ddy = (float(cy[k]) + 0.5) + params.jitter_pixels.y - src_pos.y;
+		wx[k] = exp(-2.29 * ddx * ddx);
+		wy[k] = exp(-2.29 * ddy * ddy);
+	}
 
 	// 1. Reversed-Z (near = 1.0, far = 0.0) 3x3 closest-depth dilation + YCoCg neighborhood moments.
 	float closest_depth = -1.0;
@@ -138,24 +171,49 @@ void main() {
 	vec3 filtered_ycocg = vec3(0.0);
 	float weight_sum = 0.0;
 
-	for (int dy = -1; dy <= 1; dy++) {
-		for (int dx = -1; dx <= 1; dx++) {
-			ivec2 coord = clamp(src_center + ivec2(dx, dy), ivec2(0), max_src);
-			float d = texelFetch(u_depth, coord, 0).r;
-			if (d > closest_depth) {
-				closest_depth = d;
-				closest_coord = coord;
+	if (use_lds) {
+		for (int j = 0; j < 3; j++) {
+			int coord_y = cy[j];
+			int row_off = (coord_y - tile_p0.y) * tile_ext.x;
+			float w_y = wy[j];
+			for (int i = 0; i < 3; i++) {
+				int coord_x = cx[i];
+				int lidx = row_off + (coord_x - tile_p0.x);
+				float d = s_depth[lidx];
+				if (d > closest_depth) {
+					closest_depth = d;
+					closest_coord = ivec2(coord_x, coord_y);
+				}
+
+				vec3 c_ycocg = s_ycocg[lidx];
+				m1 += c_ycocg;
+				m2 += c_ycocg * c_ycocg;
+
+				float w = wx[i] * w_y;
+				filtered_ycocg += c_ycocg * w;
+				weight_sum += w;
 			}
+		}
+	} else {
+		for (int j = 0; j < 3; j++) {
+			int coord_y = cy[j];
+			float w_y = wy[j];
+			for (int i = 0; i < 3; i++) {
+				ivec2 coord = ivec2(cx[i], coord_y);
+				float d = texelFetch(u_depth, coord, 0).r;
+				if (d > closest_depth) {
+					closest_depth = d;
+					closest_coord = coord;
+				}
 
-			vec3 c_ycocg = hdr_tonemap_ycocg(texelFetch(u_color, coord, 0).rgb);
-			m1 += c_ycocg;
-			m2 += c_ycocg * c_ycocg;
+				vec3 c_ycocg = hdr_tonemap_ycocg(texelFetch(u_color, coord, 0).rgb);
+				m1 += c_ycocg;
+				m2 += c_ycocg * c_ycocg;
 
-			// Sub-pixel jittered reconstruction kernel (un-jitters internal sample grid onto target pixel).
-			vec2 sample_center = (vec2(coord) + 0.5) + params.jitter_pixels;
-			float w = blackman_harris_weight(sample_center - src_pos);
-			filtered_ycocg += c_ycocg * w;
-			weight_sum += w;
+				float w = wx[i] * w_y;
+				filtered_ycocg += c_ycocg * w;
+				weight_sum += w;
+			}
 		}
 	}
 

@@ -14,6 +14,10 @@ layout(set = 0, binding = 2, std430) restrict readonly buffer Lights {
 layout(set = 0, binding = 3, rgba16f) uniform writeonly image3D lit_faces;
 
 void main() {
+	int my_brick = (int(gl_WorkGroupID.z) * (VOXEL_SIZE.y / 4) + int(gl_WorkGroupID.y)) * (VOXEL_SIZE.x / 4) + int(gl_WorkGroupID.x);
+	if ((voxels.words[VOXEL_BRICKS + (my_brick >> 5)] & (1u << (my_brick & 31))) == 0u) {
+		return;
+	}
 	ivec3 cell = ivec3(gl_GlobalInvocationID);
 	int idx = voxel_index(cell);
 	uint mask = voxel_faces(voxels.words[idx]);

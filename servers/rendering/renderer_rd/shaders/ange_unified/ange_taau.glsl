@@ -83,13 +83,17 @@ vec3 sample_history_catmull_rom(sampler2D tex, vec2 uv, vec2 tex_size) {
 	vec2 tc3 = (tex_pos1 + 2.0) * inv_sz;
 	vec2 tc12 = (tex_pos1 + offset12) * inv_sz;
 
-	vec3 s = vec3(0.0);
-	s += textureLod(tex, vec2(tc12.x, tc0.y), 0.0).rgb * (w12.x * w0.y);
-	s += textureLod(tex, vec2(tc0.x, tc12.y), 0.0).rgb * (w0.x * w12.y);
-	s += textureLod(tex, vec2(tc12.x, tc12.y), 0.0).rgb * (w12.x * w12.y);
-	s += textureLod(tex, vec2(tc3.x, tc12.y), 0.0).rgb * (w3.x * w12.y);
-	s += textureLod(tex, vec2(tc12.x, tc3.y), 0.0).rgb * (w12.x * w3.y);
-	float weight_sum = w12.x * w0.y + w0.x * w12.y + w12.x * w12.y + w3.x * w12.y + w12.x * w3.y;
+	float ww0 = w12.x * w0.y;
+	float ww1 = w0.x * w12.y;
+	float ww2 = w12.x * w12.y;
+	float ww3 = w3.x * w12.y;
+	float ww4 = w12.x * w3.y;
+	vec3 s = textureLod(tex, vec2(tc12.x, tc0.y), 0.0).rgb * ww0 +
+			textureLod(tex, vec2(tc0.x, tc12.y), 0.0).rgb * ww1 +
+			textureLod(tex, vec2(tc12.x, tc12.y), 0.0).rgb * ww2 +
+			textureLod(tex, vec2(tc3.x, tc12.y), 0.0).rgb * ww3 +
+			textureLod(tex, vec2(tc12.x, tc3.y), 0.0).rgb * ww4;
+	float weight_sum = ww0 + ww1 + ww2 + ww3 + ww4;
 	return max(s / max(weight_sum, 1e-5), vec3(0.0));
 }
 
@@ -125,11 +129,16 @@ void main() {
 	}
 
 	// 3. 3x3 Neighborhood YCoCg HDR Variance Clipping (eliminates foliage/sky ghosting!):
-	vec3 m1 = vec3(0.0);
-	vec3 m2 = vec3(0.0);
+	// Reuse the already-sampled center color & YCoCg conversion instead of re-fetching (0,0).
+	vec3 curr_ycc = rgb_to_ycocg(tonemap_reinhard_fast(curr_rgba.rgb));
+	vec3 m1 = curr_ycc;
+	vec3 m2 = curr_ycc * curr_ycc;
 	vec3 cross_sum = vec3(0.0);
 	for (int dy = -1; dy <= 1; dy++) {
 		for (int dx = -1; dx <= 1; dx++) {
+			if (dx == 0 && dy == 0) {
+				continue;
+			}
 			vec2 suv = unjittered_uv + vec2(float(dx), float(dy)) * pc.inv_internal_size;
 			vec3 c_raw = textureLod(curr_color_tex, clamp(suv, vec2(0.0), vec2(1.0)), 0.0).rgb;
 			vec3 ycc = rgb_to_ycocg(tonemap_reinhard_fast(c_raw));
@@ -148,7 +157,6 @@ void main() {
 
 	vec3 hist_rgb = sample_history_catmull_rom(history_color_tex, prev_uv, pc.target_size);
 	vec3 hist_ycc = clamp(rgb_to_ycocg(tonemap_reinhard_fast(hist_rgb)), box_min, box_max);
-	vec3 curr_ycc = rgb_to_ycocg(tonemap_reinhard_fast(curr_rgba.rgb));
 
 	// Velocity-adaptive blend factor (higher responsiveness during fast camera motion):
 	float motion_px = length((prev_uv - uv_interp) * pc.target_size);

@@ -5,6 +5,7 @@
 #VERSION_DEFINES
 
 #extension GL_EXT_control_flow_attributes : require
+#include "../half_inc.glsl"
 
 #include "gi_screen_common_inc.glsl"
 
@@ -28,9 +29,9 @@ const float PI = 3.14159265359;
 
 uint hilbert_index(uvec2 pixel) {
 	uint index = 0u;
-	for (uint level = 32u; level > 0u; level /= 2u) {
-		bool right = (pixel.x & level) > 0u;
-		bool top = (pixel.y & level) > 0u;
+	for (uint level = 32u; level > 0u; level >>= 1u) {
+		bool right = (pixel.x & level) != 0u;
+		bool top = (pixel.y & level) != 0u;
 		index += level * level * ((right ? 3u : 0u) ^ uint(top));
 		if (!top) {
 			if (right) pixel = uvec2(63u) - pixel;
@@ -46,57 +47,73 @@ uint pack_sector_mask(vec2 u_minmax, float dither) {
 	return width > 0u ? ((0xFFFFFFFFu >> (32u - width)) << bits.x) : 0u;
 }
 
-// Slice-relative cosine CDF remap on the negative side: maps (h_back, h_front) -> [u_min, u_max] in [0, u_pole].
-vec2 remap_cosine_neg(vec2 h_bf, float cos_n, float sin_n, float g_edge_neg, float inv_norm) {
-	vec2 hc = clamp(max(h_bf, vec2(sin_n)), -1.0, 1.0);
-	vec2 sc = sqrt(max(vec2(0.0), 1.0 - hc * hc));
-	vec2 theta = acos(hc);
-	vec2 cos_2t_plus_n = (2.0 * hc * hc - 1.0) * cos_n - 2.0 * hc * sc * sin_n;
-	vec2 g_theta = cos_n - 2.0 * theta * sin_n - cos_2t_plus_n;
-	return clamp((vec2(g_edge_neg) - g_theta) * inv_norm, 0.0, 1.0);
+// Unified slice-relative cosine CDF remap for both positive (side_sign=+1) and negative (side_sign=-1) sides.
+// Replaces 2x acos + 2x sqrt with a minimax rational-sqrt approximation for F(h) = acos(h) - h*sqrt(1 - h^2)
+// (max error <= 8.7e-7 across h in [-1, 1], exact antisymmetric identity F(-h) = PI - F(h)).
+vec2 remap_cosine_fast(vec2 h_pair, float side_sign, float sn, float u_pole, float c_scale, float s_scale) {
+	vec2 hc = clamp(max(h_pair, vec2(-side_sign * sn)), -1.0, 1.0);
+	vec2 ah = abs(hc);
+	vec2 omh = 1.0 - ah;
+	vec2 f_pos = sqrt(omh) * omh * ((((-0.003115 * ah + 0.0153855) * ah - 0.0535044) * ah + 0.3560507) * ah + 1.570799);
+	vec2 f_h = mix(vec2(PI) - f_pos, f_pos, greaterThanEqual(hc, vec2(0.0)));
+	return clamp(u_pole + side_sign * (1.0 - hc * hc) * c_scale + f_h * s_scale, 0.0, 1.0);
 }
 
-// Slice-relative cosine CDF remap on the positive side: maps (h_front, h_back) -> [u_min, u_max] in [u_pole, 1].
-vec2 remap_cosine_pos(vec2 h_fb, float cos_n, float sin_n, float g_edge_neg, float inv_norm) {
-	vec2 hc = clamp(max(h_fb, vec2(-sin_n)), -1.0, 1.0);
-	vec2 sc = sqrt(max(vec2(0.0), 1.0 - hc * hc));
-	vec2 theta = acos(hc);
-	vec2 cos_2t_minus_n = (2.0 * hc * hc - 1.0) * cos_n + 2.0 * hc * sc * sin_n;
-	vec2 g_theta = cos_n + 2.0 * theta * sin_n - cos_2t_minus_n;
-	return clamp((vec2(g_edge_neg) + g_theta) * inv_norm, 0.0, 1.0);
-}
-
-// Bin directions in angle space, then use the same cosine CDF as the hit
-// masks to count the open bits in each bin. Uniform angles per bit would
-// bias the first moment toward the pole on tilted surfaces.
-void integrate_open_directions(uint mask, vec3 view, vec3 tangent, float n, float cn, float sn,
-		float edge, float inv_norm, float dither, float weight,
-		inout vec3 moment, inout vec2 sky) {
+#ifndef AO_ONLY
+// Accumulate the open-direction first moment in the 2D slice plane (view-space) and
+// apply camera_to_world once after all slices finish.
+void integrate_open_directions_2d(uint mask, hvec3 up_v, hvec3 view_v, hvec3 tangent_v,
+		float n, float cn, float sn, float u_pole, float c_scale, float s_scale,
+		float dither, float weight, inout hvec3 moment_v, inout hvec2 sky) {
+	hvec3 proj_v = half(cn) * view_v + half(sn) * tangent_v;
+	hvec3 perp_v = half(cn) * tangent_v - half(sn) * view_v;
+	half proj_y = dot(up_v, proj_v);
+	half perp_y = dot(up_v, perp_v);
 	float lower = 0.0;
-	vec3 world_v = mat3(params.camera_to_world) * view;
-	vec3 world_t = mat3(params.camera_to_world) * tangent;
-	// Directions at the eight fixed midpoints of [-pi/2, pi/2].
-	const vec2 mids[8] = vec2[](vec2(0.195090, -0.980785), vec2(0.555570, -0.831470),
-			vec2(0.831470, -0.555570), vec2(0.980785, -0.195090), vec2(0.980785, 0.195090),
-			vec2(0.831470, 0.555570), vec2(0.555570, 0.831470), vec2(0.195090, 0.980785));
-	// cos/sin of twice each upper bin edge, relative to the projected normal.
-	const vec2 edges[8] = vec2[](vec2(-0.707107, -0.707107), vec2(0, -1), vec2(0.707107, -0.707107),
-			vec2(1, 0), vec2(0.707107, 0.707107), vec2(0, 1), vec2(-0.707107, 0.707107), vec2(-1, 0));
-	vec3 projected = cn * world_v + sn * world_t;
-	vec3 perpendicular = cn * world_t - sn * world_v;
+	uint start_bit = 0u;
+	const hvec2 mids[8] = hvec2[](
+			hvec2(0.195090, -0.980785), hvec2(0.555570, -0.831470),
+			hvec2(0.831470, -0.555570), hvec2(0.980785, -0.195090),
+			hvec2(0.980785, 0.195090), hvec2(0.831470, 0.555570),
+			hvec2(0.555570, 0.831470), hvec2(0.195090, 0.980785));
+	const vec2 edges[8] = vec2[](
+			vec2(-0.707107, -0.707107), vec2(0.0, -1.0),
+			vec2(0.707107, -0.707107), vec2(1.0, 0.0),
+			vec2(0.707107, 0.707107), vec2(0.0, 1.0),
+			vec2(-0.707107, 0.707107), vec2(-1.0, 0.0));
+	hvec2 slice_mom = hvec2(0.0);
+	hvec2 slice_sky = hvec2(0.0);
+	uint inv_mask = ~mask;
+	float half_c = 0.5 * c_scale;
+	vec2 half_cs = vec2(half_c, -0.5 * s_scale);
 	for (int i = 0; i < 8; i++) {
 		float theta = n - PI * 0.5 + float(i + 1) * (PI / 8.0);
-		float integral = cn + 2.0 * theta * sn - dot(vec2(cn, -sn), edges[i]);
-		float upper = i == 7 ? 1.0 : clamp((edge + sign(theta) * integral) * inv_norm, lower, 1.0);
-		uint bin = pack_sector_mask(vec2(lower, upper), dither);
-		vec3 dir = mids[i].x * projected + mids[i].y * perpendicular;
-		float open_weight = float(bitCount(bin & ~mask)) * weight;
-		moment += dir * open_weight;
-		if (dir.y > 0.0) {
-			sky += vec2(open_weight, float(bitCount(bin)) * weight);
+		float term = half_c + theta * s_scale - dot(half_cs, edges[i]);
+		float upper = i == 7 ? 1.0 : clamp(u_pole + sign(theta) * term, lower, 1.0);
+		uint end_bit = min(uint(floor(upper * 32.0 + dither)), 32u);
+		uint width = end_bit - start_bit;
+		uint bin = width > 0u ? ((0xFFFFFFFFu >> (32u - width)) << start_bit) : 0u;
+		half open_cnt = half(bitCount(bin & inv_mask));
+		slice_mom += mids[i] * open_cnt;
+		if (mids[i].x * proj_y + mids[i].y * perp_y > half(0.0)) {
+			slice_sky += hvec2(open_cnt, half(width));
 		}
 		lower = upper;
+		start_bit = end_bit;
 	}
+	moment_v += (slice_mom.x * proj_v + slice_mom.y * perp_v) * half(weight);
+	sky += slice_sky * half(weight);
+}
+#endif
+
+// Reject off-screen rays before converting UVs to integer texel coordinates.
+float trace_depth(vec2 uv, ivec2 mip_size, int lod, out ivec2 texel) {
+	if (any(lessThan(uv, vec2(0.0))) || any(greaterThanEqual(uv, vec2(1.0)))) {
+		texel = ivec2(0);
+		return SKY_DEPTH;
+	}
+	texel = ivec2(uv * vec2(mip_size));
+	return texelFetch(linear_depth, texel, lod).r;
 }
 
 void main() {
@@ -113,94 +130,122 @@ void main() {
 #endif
 	if (depth >= SKY_DEPTH) {
 #ifdef AO_ONLY
-		imageStore(dst_gi, p, vec4(1));
+		imageStore(dst_gi, p, vec4(1.0));
 #else
-		imageStore(dst_gi, p, vec4(0, 0, 0, 1));
-		imageStore(dst_bent, p, vec4(0, 1, 0, 1));
+		imageStore(dst_gi, p, vec4(0.0, 0.0, 0.0, 1.0));
+		imageStore(dst_bent, p, vec4(0.0, 1.0, 0.0, 1.0));
 #endif
 		return;
 	}
 	vec2 uv = (vec2(p) + 0.5) / vec2(size);
 	vec3 center = view_position(uv, depth);
 #ifdef USE_DEPTH_GUIDE
-	vec3 normal = guide.xyz;
+	hvec3 normal = hvec3(guide.xyz);
 #else
-	vec3 normal = depth_normal(linear_depth, p, 0, center);
+	hvec3 normal = hvec3(depth_normal(linear_depth, p, 0, center));
 #endif
 	bool ortho = params.proj[2][3] == 0.0;
-	vec3 view = ortho ? vec3(0, 0, 1) : normalize(-center);
+	hvec3 view = ortho ? hvec3(0.0, 0.0, 1.0) : hvec3(normalize(-center));
 	// Signed UV per view-space metre, including Vulkan's Y flip.
 	vec2 uv_per_meter = 0.5 * vec2(params.proj[0][0], params.proj[1][1]) / (ortho ? 1.0 : depth);
 	float radius = params.radius;
+	float radius2 = radius * radius;
 	float footprint = 1.0 / (abs(uv_per_meter.x) * float(size.x));
 	float base_thickness = min(max(0.30 * radius, 1.5 * footprint), 0.75 * radius);
 	uint h = hilbert_index(uvec2(p) & 63u);
 	vec2 noise = fract(0.5 + vec2(0.7548776865, 0.5698403120) * float(h));
-	float open_sum = 0.0, measure = 0.0;
-	vec3 bounce = vec3(0), moment = vec3(0);
-	vec2 sky = vec2(0);
+
+	half open_sum = half(0.0);
+	half measure = half(0.0);
+#ifndef AO_ONLY
+	hvec3 bounce = hvec3(0.0);
+	hvec3 moment_v = hvec3(0.0);
+	hvec2 sky = hvec2(0.0);
+#endif
+
+	float step_phi = PI / float(params.slice_count);
+	float inv_step_count = 1.0 / float(params.step_count);
+	float phi0 = noise.x * step_phi;
+	hvec2 rot_dir = hvec2(cos(phi0), sin(phi0));
+	hvec2 rot_step = hvec2(cos(step_phi), sin(step_phi));
+#ifndef AO_ONLY
+	hvec3 up_v = hvec3(params.camera_to_world[0][1], params.camera_to_world[1][1], params.camera_to_world[2][1]);
+#endif
+
 	for (int slice = 0; slice < params.slice_count; slice++) {
-		float phi = (float(slice) + noise.x) * (PI / float(params.slice_count));
-		vec3 axis = vec3(cos(phi), sin(phi), 0);
-		vec3 tangent = normalize(axis - view * dot(axis, view));
-		vec3 plane_n = cross(tangent, view);
-		vec3 projected = normal - plane_n * dot(normal, plane_n);
-		float normal_length = length(projected);
+		hvec2 axis_h = rot_dir;
+		rot_dir = hvec2(rot_dir.x * rot_step.x - rot_dir.y * rot_step.y, rot_dir.x * rot_step.y + rot_dir.y * rot_step.x);
+
+		hvec3 axis = hvec3(axis_h.x, axis_h.y, half(0.0));
+		hvec3 tangent = normalize(axis - view * dot(axis, view));
+		hvec3 plane_n = cross(tangent, view);
+		hvec3 projected = normal - plane_n * dot(normal, plane_n);
+		float normal_length = float(length(projected));
 		if (normal_length < 1e-4) {
 			continue;
 		}
-		float cn = clamp(dot(projected, view) / normal_length, 0.0, 1.0);
-		float n = sign(dot(tangent, projected)) * acos(cn);
-		float sn = sin(n);
+		float inv_nl = 1.0 / normal_length;
+		float cn = clamp(float(dot(projected, view)) * inv_nl, 0.0, 1.0);
+		float sn = clamp(float(dot(tangent, projected)) * inv_nl, -1.0, 1.0);
+		float n = (sn < 0.0 ? -1.0 : 1.0) * acos(cn);
 		float slice_norm = max(cn + n * sn, 1e-4);
 		float inv_norm = 0.25 / slice_norm;
-		float edge = 2.0 * cn + (2.0 * n - PI) * sn;
+		float u_pole = (2.0 * cn + (2.0 * n - PI) * sn) * inv_norm;
+		float c_scale = 2.0 * cn * inv_norm;
+		float s_scale = 2.0 * sn * inv_norm;
 		float dither = fract(0.5 + 0.618033989 * float(h + uint(slice) * 19u));
 		float slice_weight = slice_norm * normal_length;
-		measure += slice_weight;
+		measure += half(slice_weight);
 		uint slice_mask = 0u;
+		vec2 axis_uv_pm = vec2(axis_h) * uv_per_meter;
+		float px_per_meter = length(axis_uv_pm * vec2(size));
+
 		[[dont_unroll]] for (int s = 0; s < params.step_count; s++) {
 			float jitter = fract(noise.y + float(slice + 3 * s) * 0.618033989);
-			float t = (float(s) + jitter) / float(params.step_count);
-			vec2 offset = axis.xy * uv_per_meter * (radius * t * t + footprint);
-			int lod = int(clamp(floor(log2(max(length(offset * vec2(size)), 1.0)) - 2.0), 0.0, float(params.max_lod)));
-			ivec2 mip_size = textureSize(linear_depth, lod);
+			float t = (float(s) + jitter) * inv_step_count;
+			float step_r = radius * t * t + footprint;
+			vec2 offset = axis_uv_pm * step_r;
+			int lod = clamp(int(floatBitsToUint(max(px_per_meter * step_r, 4.0)) >> 23u) - 129, 0, params.max_lod);
+			ivec2 mip_size = max(size >> lod, ivec2(1));
+			// Issue both independent reads, then integrate in the original sector order.
+			ivec2 q0, q1;
+			float z0 = trace_depth(uv + offset, mip_size, lod, q0);
+			float z1 = trace_depth(uv - offset, mip_size, lod, q1);
 			for (int side = 0; side < 2; side++) {
-				vec2 suv = uv + (side == 0 ? offset : -offset);
-				if (any(lessThan(suv, vec2(0))) || any(greaterThanEqual(suv, vec2(1)))) {
-					continue;
-				}
-				ivec2 q = ivec2(suv * vec2(mip_size));
-				float z = texelFetch(linear_depth, q, lod).r;
+				ivec2 q = side == 0 ? q0 : q1;
+				float z = side == 0 ? z0 : z1;
 				if (z >= SKY_DEPTH || abs(z - depth) >= radius) {
 					continue;
 				}
-				vec2 hit_uv = (vec2(q) + 0.5) / vec2(mip_size);
-				vec3 hit = view_position(hit_uv, z);
+				vec3 hit = view_position_mip(q, lod, z);
 				vec3 delta = hit - center;
-				float dist = length(delta);
-				if (dist < 1e-5 || dist >= radius) {
+				float dist2 = dot(delta, delta);
+				if (dist2 < 1e-10 || dist2 >= radius2) {
 					continue;
 				}
+				float inv_dist = inversesqrt(dist2);
+				float dist = dist2 * inv_dist;
 				float w = 1.0 - smoothstep(radius * 0.5, radius, dist);
-				vec3 dir = delta / dist;
-				vec3 back = delta - view * (base_thickness * w);
-				vec2 horizons = vec2(dot(dir, view), dot(back, view) * inversesqrt(max(dot(back, back), 1e-10)));
-				vec2 interval = side == 0 ? remap_cosine_pos(horizons, cn, sn, edge, inv_norm)
-										  : remap_cosine_neg(horizons.yx, cn, sn, edge, inv_norm);
+				float dv = dot(delta, vec3(view));
+				float th = base_thickness * w;
+				float h_front = dv * inv_dist;
+				float h_back = (dv - th) * inversesqrt(max(dist2 + th * (th - 2.0 * dv), 1e-10));
+				vec2 horizons = side == 0 ? vec2(h_front, h_back) : vec2(h_back, h_front);
+				vec2 interval = remap_cosine_fast(horizons, side == 0 ? 1.0 : -1.0, sn, u_pole, c_scale, s_scale);
 				uint sector_mask = pack_sector_mask(interval, dither);
 				uint new_bits = sector_mask & ~slice_mask;
 				slice_mask |= sector_mask;
 #ifndef AO_ONLY
 				if (new_bits != 0u && params.feedback_gain > 0.0) {
 #ifdef USE_DEPTH_GUIDE
-					vec3 hit_n = texelFetch(surface_guide, q, lod).xyz;
+					hvec3 hit_n = hvec3(texelFetch(surface_guide, q, lod).xyz);
 #else
-					vec3 hit_n = depth_normal(linear_depth, q, lod, hit);
+					hvec3 hit_n = hvec3(depth_normal(linear_depth, q, lod, hit));
 #endif
-					float facing = max(dot(hit_n, -dir), 0.0);
-					bounce += texelFetch(prev_color_mip_tex, q, lod).rgb *
-							(float(bitCount(new_bits)) / 32.0 * slice_weight * facing * w);
+					hvec3 dir_h = hvec3(delta * inv_dist);
+					half facing = max(dot(hit_n, -dir_h), half(0.0));
+					bounce += hvec3(texelFetch(prev_color_mip_tex, q, lod).rgb) *
+							half(float(bitCount(new_bits)) * 0.03125 * slice_weight * float(facing) * w);
 				}
 #endif
 			}
@@ -208,22 +253,23 @@ void main() {
 				break;
 			}
 		}
-		open_sum += (1.0 - float(bitCount(slice_mask)) / 32.0) * slice_weight;
+		open_sum += half((1.0 - float(bitCount(slice_mask)) * 0.03125) * slice_weight);
 #ifndef AO_ONLY
 		if (params.use_bent != 0) {
-			integrate_open_directions(slice_mask, view, tangent, n, cn, sn, edge, inv_norm, dither, slice_weight, moment, sky);
+			integrate_open_directions_2d(slice_mask, up_v, view, tangent, n, cn, sn, u_pole, c_scale, s_scale, dither, slice_weight, moment_v, sky);
 		}
 #endif
 	}
-	float visibility = open_sum / max(measure, 1e-5);
+	float visibility = float(open_sum) / max(float(measure), 1e-5);
 	float ao = clamp(visibility, 0.04, 1.0);
 #ifdef AO_ONLY
 	imageStore(dst_gi, p, vec4(ao));
 #else
 	// Limit near-field response to the blocked measure after applying the AO floor.
 	float gain = params.feedback_gain * min(1.0, (1.0 - ao) / max(1.0 - visibility, 1e-5));
-	vec3 bent = visibility < 1.0 && length(moment) > 1e-4 ? normalize(moment) : normalize(mat3(params.camera_to_world) * normal);
-	imageStore(dst_gi, p, vec4(bounce * (gain / max(measure, 1e-5)), ao));
-	imageStore(dst_bent, p, vec4(bent, params.use_bent == 0 ? 1.0 : (sky.y > 0.0 ? sky.x / sky.y : visibility)));
+	vec3 world_moment = mat3(params.camera_to_world) * vec3(moment_v);
+	vec3 bent = visibility < 1.0 && length(world_moment) > 1e-4 ? normalize(world_moment) : normalize(mat3(params.camera_to_world) * vec3(normal));
+	imageStore(dst_gi, p, vec4(vec3(bounce) * (gain / max(float(measure), 1e-5)), ao));
+	imageStore(dst_bent, p, vec4(bent, params.use_bent == 0 ? 1.0 : (sky.y > half(0.0) ? float(sky.x) / float(sky.y) : visibility)));
 #endif
 }

@@ -95,89 +95,152 @@ ivec3 voxel_face_texel(ivec3 cell, int face) {
 }
 
 #ifndef MODE_VOXEL_CAPTURE
-vec3 decode_normal(uint packed, int face) {
-	vec3 n = vec3((face & 1) == 0 ? 1.0 : -1.0, (float((packed >> 16u) & 15u) - 7.0) / 7.0, (float((packed >> 20u) & 15u) - 7.0) / 7.0);
-	n = normalize(n);
+vec3 decode_normal_raw(uint packed, int face) {
+	vec3 n = vec3((face & 1) == 0 ? 1.0 : -1.0, (float((packed >> 16u) & 15u) - 7.0) * (1.0 / 7.0), (float((packed >> 20u) & 15u) - 7.0) * (1.0 / 7.0));
 	return face < 2 ? n : (face < 4 ? n.zxy : n.yzx);
 }
 
+vec3 decode_normal(uint packed, int face) {
+	return normalize(decode_normal_raw(packed, face));
+}
+
 vec3 voxel_face_center(ivec3 cell, int face, uint emission_depth) {
-	float depth = float(emission_depth >> 24u) / 255.0;
+	float depth = float(emission_depth >> 24u) * (1.0 / 255.0);
 	float offset = ((face & 1) == 0 ? depth : 1.0 - depth) - 0.5;
 	return vec3(cell) + 0.5 + (face < 2 ? vec3(offset, 0, 0) : (face < 4 ? vec3(0, offset, 0) : vec3(0, 0, offset)));
 }
 
+#ifdef ANGE_LDS_BRICKS
+shared uint s_bricks[64];
+#endif
+
 // March occupied cells conservatively; resolve the first actual plane within
-// each cell. This keeps a lamp just below its housing from shadowing itself.
-bool trace_voxels(vec3 start, vec3 direction, float max_t, out ivec3 cell, out int hit_face, out float hit_t) {
+// each cell. Uses unnormalized face normals (exact plane ratio) and returns
+// hit_denom so callers can test front/backface without re-reading the surface.
+bool trace_voxels_mat(vec3 start, vec3 direction, float max_t, out ivec3 cell, out int hit_face, out float hit_t, out float hit_denom, out uvec2 hit_mat, out uint hit_coverage) {
 	cell = ivec3(floor(start));
-	vec3 inv = 1.0 / max(abs(direction), vec3(1e-7));
+	vec3 abs_dir = abs(direction);
+	vec3 inv = 1.0 / max(abs_dir, vec3(1e-7));
+	bvec3 pos_dir = greaterThan(direction, vec3(0.0));
 	ivec3 step_dir = ivec3(sign(direction));
-	vec3 boundary = mix(fract(start), 1.0 - fract(start), greaterThan(direction, vec3(0))) * inv;
+	vec3 boundary = mix(fract(start), 1.0 - fract(start), pos_dir) * inv;
 	float entry = 0.0;
 #ifdef ANGE_SAMPLE_WORLD_REFLECTION
 	bool in_receiver_shell = true;
 #endif
 	hit_face = -1;
 	hit_t = 0.0;
+	hit_denom = 0.0;
+	hit_mat = uvec2(0u);
+	hit_coverage = 0u;
 	for (int i = 0; i < 160 && inside_voxels(cell); i++) {
-		float exit_t = min(boundary.x, min(boundary.y, boundary.z));
+#ifdef ANGE_LDS_BRICKS
+		int brick = voxel_brick_index(cell);
+		if ((s_bricks[brick >> 5] & (1u << (brick & 31))) == 0u) {
+			ivec3 local = cell & 3;
+			ivec3 remaining = mix(local, 3 - local, pos_dir);
+			vec3 far_planes = boundary + vec3(remaining) * inv;
+			float end = min(far_planes.x, min(far_planes.y, far_planes.z));
+			if (end >= max_t) {
+				break;
+			}
+			ivec3 crossed = ivec3(clamp(floor((vec3(end) - boundary) * abs_dir) + 1.0, vec3(0.0), vec3(remaining)));
+			crossed = mix(crossed, remaining + 1, lessThanEqual(far_planes, vec3(end)));
+			cell += crossed * step_dir;
+			boundary += vec3(crossed) * inv;
+			entry = end;
+			continue;
+		}
+		int idx = voxel_index(cell);
+		uint coverage = voxels.words[idx];
+		uint mask = voxel_faces(coverage);
+#elif defined(ANGE_PROBE_BRICK_FIRST)
+		int brick = voxel_brick_index(cell);
+		bool empty_brick = (voxels.words[VOXEL_BRICKS + (brick >> 5)] & (1u << (brick & 31))) == 0u;
+		if (empty_brick) {
+			ivec3 local = cell & 3;
+			ivec3 remaining = mix(local, 3 - local, pos_dir);
+			vec3 far_planes = boundary + vec3(remaining) * inv;
+			float end = min(far_planes.x, min(far_planes.y, far_planes.z));
+			if (end >= max_t) {
+				break;
+			}
+			ivec3 crossed = ivec3(clamp(floor((vec3(end) - boundary) * abs_dir) + 1.0, vec3(0.0), vec3(remaining)));
+			crossed = mix(crossed, remaining + 1, lessThanEqual(far_planes, vec3(end)));
+			cell += crossed * step_dir;
+			boundary += vec3(crossed) * inv;
+			entry = end;
+			continue;
+		}
+		int idx = voxel_index(cell);
+		uint coverage = voxels.words[idx];
+		uint mask = voxel_faces(coverage);
+#else
+		int brick = voxel_brick_index(cell);
+		if ((voxels.words[VOXEL_BRICKS + (brick >> 5)] & (1u << (brick & 31))) == 0u) {
+#ifdef ANGE_SAMPLE_WORLD_REFLECTION
+			in_receiver_shell = false;
+#endif
+			// Advance the same cell DDA to the first plane outside this empty brick.
+			ivec3 local = cell & 3;
+			ivec3 remaining = mix(local, 3 - local, pos_dir);
+			vec3 far_planes = boundary + vec3(remaining) * inv;
+			float end = min(far_planes.x, min(far_planes.y, far_planes.z));
+			if (end >= max_t) {
+				break;
+			}
+			ivec3 crossed = ivec3(clamp(floor((vec3(end) - boundary) * abs_dir) + 1.0, vec3(0.0), vec3(remaining)));
+			crossed = mix(crossed, remaining + 1, lessThanEqual(far_planes, vec3(end)));
+			cell += crossed * step_dir;
+			boundary += vec3(crossed) * inv;
+			entry = end;
+			continue;
+		}
 		int idx = voxel_index(cell);
 		uint coverage = voxels.words[idx];
 		uint mask = voxel_faces(coverage);
 #ifdef ANGE_SAMPLE_WORLD_REFLECTION
 		in_receiver_shell = in_receiver_shell && mask != 0u;
 #endif
-		if (mask == 0u) {
-			int brick = voxel_brick_index(cell);
-			if ((voxels.words[VOXEL_BRICKS + (brick >> 5)] & (1u << (brick & 31))) == 0u) {
-				// Advance the same cell DDA to the first plane outside this empty brick.
-				ivec3 local = cell & 3;
-				ivec3 remaining = mix(local, 3 - local, greaterThan(step_dir, ivec3(0)));
-				vec3 far_planes = boundary + vec3(remaining) * inv;
-				float end = min(far_planes.x, min(far_planes.y, far_planes.z));
-				if (end >= max_t) {
-					break;
-				}
-				ivec3 crossed = ivec3(clamp(floor((vec3(end) - boundary) * abs(direction)) + 1.0, vec3(0), vec3(remaining)));
-				crossed = mix(crossed, remaining + 1, lessThanEqual(far_planes, vec3(end)));
-				cell += crossed * step_dir;
-				boundary += vec3(crossed) * inv;
-				entry = end;
-				continue;
-			}
-		}
-		float nearest = min(max_t, exit_t + 0.02);
-		while (mask != 0u) {
-			int f = findLSB(mask);
-			mask &= mask - 1u;
-			uvec2 mat = voxel_surface(idx * 6 + f);
-			vec3 n = decode_normal(mat.x, f);
-			float denom = dot(direction, n);
-			if (abs(denom) > 1e-5) {
-				float t = dot(voxel_face_center(cell, f, mat.y) - start, n) / denom;
-#ifdef ANGE_SAMPLE_WORLD_REFLECTION
-				// The reconstructed receiver can extend into adjacent occupied
-				// cells by one voxel diagonal. Skip only its outgoing crossings.
-				// Once the ray crosses empty space, every backface blocks again.
-				if (in_receiver_shell && denom > 0.0 && t < 1.732051) {
-					continue;
-				}
 #endif
-				if (t > max(entry - 0.02, 0.002) && t < nearest) {
+		float exit_t = min(boundary.x, min(boundary.y, boundary.z));
+		if (mask != 0u) {
+			float nearest = min(max_t, exit_t + 0.02);
+			float min_t = max(entry - 0.02, 0.002);
+			while (mask != 0u) {
+				int f = findLSB(mask);
+				mask &= mask - 1u;
+				uvec2 mat = voxel_surface(idx * 6 + f);
+				vec3 n_raw = decode_normal_raw(mat.x, f);
+				float denom = dot(direction, n_raw);
+				if (denom * denom > 1e-10 * dot(n_raw, n_raw)) {
+					float t = dot(voxel_face_center(cell, f, mat.y) - start, n_raw) / denom;
 #ifdef ANGE_SAMPLE_WORLD_REFLECTION
-					if ((coverage & voxel_quadrant_bit(f, start + t * direction - vec3(cell))) == 0u) {
+					// The reconstructed receiver can extend into adjacent occupied
+					// cells by one voxel diagonal. Skip only its outgoing crossings.
+					// Once the ray crosses empty space, every backface blocks again.
+					if (in_receiver_shell && denom > 0.0 && t < 1.732051) {
 						continue;
 					}
 #endif
-					nearest = t;
-					hit_face = f;
+					if (t > min_t && t < nearest) {
+#ifdef ANGE_SAMPLE_WORLD_REFLECTION
+						if ((coverage & voxel_quadrant_bit(f, start + t * direction - vec3(cell))) == 0u) {
+							continue;
+						}
+#endif
+						nearest = t;
+						hit_face = f;
+						hit_denom = denom;
+						hit_mat = mat;
+					}
 				}
 			}
-		}
-		if (hit_face >= 0) {
-			hit_t = nearest;
-			return true;
+			if (hit_face >= 0) {
+				hit_t = nearest;
+				hit_coverage = coverage;
+				return true;
+			}
 		}
 		if (exit_t >= max_t) {
 			break;
@@ -190,8 +253,19 @@ bool trace_voxels(vec3 start, vec3 direction, float max_t, out ivec3 cell, out i
 	return false;
 }
 
+bool trace_voxels_ex(vec3 start, vec3 direction, float max_t, out ivec3 cell, out int hit_face, out float hit_t, out float hit_denom) {
+	uvec2 hit_mat;
+	uint hit_coverage;
+	return trace_voxels_mat(start, direction, max_t, cell, hit_face, hit_t, hit_denom, hit_mat, hit_coverage);
+}
+
+bool trace_voxels(vec3 start, vec3 direction, float max_t, out ivec3 cell, out int hit_face, out float hit_t) {
+	float hit_denom;
+	return trace_voxels_ex(start, direction, max_t, cell, hit_face, hit_t, hit_denom);
+}
+
 bool trace_voxels(vec3 start, vec3 direction, float max_t, out ivec3 cell, out int hit_face) {
-	float hit_t;
-	return trace_voxels(start, direction, max_t, cell, hit_face, hit_t);
+	float hit_t, hit_denom;
+	return trace_voxels_ex(start, direction, max_t, cell, hit_face, hit_t, hit_denom);
 }
 #endif

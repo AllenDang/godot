@@ -17,6 +17,40 @@ void main() {
 		return;
 	}
 	float z = texelFetch(depth_level, p, 0).r;
-	vec3 pos = view_position((vec2(p) + 0.5) / vec2(size), z);
-	imageStore(guide, p, vec4(z < SKY_DEPTH ? depth_normal(depth_level, p, 0, pos) : vec3(0), z));
+	if (z >= SKY_DEPTH) {
+		imageStore(guide, p, vec4(0.0, 0.0, 0.0, z));
+		return;
+	}
+	ivec2 hi = size - 1;
+	ivec2 l = max(p - ivec2(1, 0), ivec2(0)), r = min(p + ivec2(1, 0), hi);
+	ivec2 u_c = max(p - ivec2(0, 1), ivec2(0)), d_c = min(p + ivec2(0, 1), hi);
+	float dl = texelFetch(depth_level, l, 0).r, dr = texelFetch(depth_level, r, 0).r;
+	float du = texelFetch(depth_level, u_c, 0).r, dd = texelFetch(depth_level, d_c, 0).r;
+
+	vec2 inv_size = 1.0 / vec2(size);
+	vec2 step_xy = params.uv_to_view_sb.xy * inv_size;
+	vec2 u = fma((vec2(p) + 0.5) * inv_size, params.uv_to_view_sb.xy, params.uv_to_view_sb.zw);
+	float p23 = params.proj[2][3];
+	float p33 = params.proj[3][3];
+	float cw = fma(-z, p23, p33);
+	vec3 center = vec3(u * cw, -z);
+
+	bool left = l.x != p.x && (r.x == p.x || abs(dl - z) < abs(dr - z));
+	bool up = u_c.y != p.y && (d_c.y == p.y || abs(du - z) < abs(dd - z));
+
+	float zx = left ? dl : dr;
+	float cwx = fma(-zx, p23, p33);
+	float ux = u.x + (left ? -step_xy.x : (r.x != p.x ? step_xy.x : 0.0));
+	vec3 dx = vec3(ux * cwx, u.y * cwx, -zx) - center;
+
+	float zy = up ? du : dd;
+	float cwy = fma(-zy, p23, p33);
+	float uy = u.y + (up ? -step_xy.y : (d_c.y != p.y ? step_xy.y : 0.0));
+	vec3 dy = vec3(u.x * cwy, uy * cwy, -zy) - center;
+
+	vec3 n = cross(left ? -dx : dx, up ? dy : -dy);
+	vec3 v = p23 == 0.0 ? vec3(0.0, 0.0, 1.0) : normalize(-center);
+	float len = length(n);
+	vec3 res = len > 1e-8 ? n * ((dot(n, v) < 0.0 ? -1.0 : 1.0) / len) : v;
+	imageStore(guide, p, vec4(res, z));
 }

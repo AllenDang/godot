@@ -85,6 +85,8 @@ void WorldVoxelGI::initialize(bool p_array_sky) {
 	bounce_shader.initialize(variants);
 	bounce_version = bounce_shader.version_create();
 	bounce_pipeline = rd->compute_pipeline_create(bounce_shader.version_get_shader(bounce_version, 0));
+	trace_shader.initialize(ray_variants);
+	trace_version = trace_shader.version_create();
 	probe_shader.initialize(ray_variants);
 	probe_version = probe_shader.version_create();
 	set_probe_rays(default_rays);
@@ -96,7 +98,7 @@ void WorldVoxelGI::set_probe_rays(uint32_t p_rays) {
 	}
 	RD *rd = RD::get_singleton();
 	if (active_rays != 0) {
-		for (RID resource : { boundary_pipeline, probe_pipeline, cached_gather_pipeline, boundary_radiance, ray_hits }) {
+		for (RID resource : { boundary_pipeline, trace_pipeline, probe_pipeline, cached_gather_pipeline, boundary_radiance, ray_hits }) {
 			if (resource.is_valid()) {
 				rd->free_rid(resource);
 			}
@@ -105,6 +107,7 @@ void WorldVoxelGI::set_probe_rays(uint32_t p_rays) {
 	active_rays = p_rays;
 	ray_variant = p_rays == 64 ? 1 : 0;
 	boundary_pipeline = rd->compute_pipeline_create(boundary_shader.version_get_shader(boundary_version, ray_variant));
+	trace_pipeline = rd->compute_pipeline_create(trace_shader.version_get_shader(trace_version, ray_variant));
 	probe_pipeline = rd->compute_pipeline_create(probe_shader.version_get_shader(probe_version, ray_variant));
 	RD::PipelineSpecializationConstant spec;
 	spec.type = RD::PIPELINE_SPECIALIZATION_CONSTANT_TYPE_BOOL;
@@ -125,7 +128,7 @@ void WorldVoxelGI::free() {
 			rd->free_rid(volume.probes);
 		}
 	}
-	for (RID id : { framebuffer, raster_target, lights, lit_faces, incident, ray_hits, boundary_radiance, boundary_pipeline, sampler, light_pipeline, bounce_pipeline, probe_pipeline, cached_gather_pipeline }) {
+	for (RID id : { framebuffer, raster_target, lights, lit_faces, incident, ray_hits, boundary_radiance, boundary_pipeline, sampler, light_pipeline, bounce_pipeline, trace_pipeline, probe_pipeline, cached_gather_pipeline }) {
 		if (id.is_valid()) {
 			rd->free_rid(id);
 		}
@@ -133,6 +136,7 @@ void WorldVoxelGI::free() {
 	boundary_shader.version_free(boundary_version);
 	bounce_shader.version_free(bounce_version);
 	light_shader.version_free(light_version);
+	trace_shader.version_free(trace_version);
 	probe_shader.version_free(probe_version);
 }
 
@@ -316,6 +320,18 @@ void WorldVoxelGI::integrate(uint64_t p_frame) {
 		const bool share_scatter_frame = defer_scatter && groups_per_frame > 1;
 		const int budget = share_scatter_frame && next_group_z == 0 ? groups_per_frame / 2 : groups_per_frame;
 		const int groups = MIN(budget, PROBE_GROUPS_Z - next_group_z);
+		RID trace_set = cache->get_cache(trace_shader.version_get_shader(trace_version, ray_variant), 0, cells, grid,
+				RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 4, boundary_radiance),
+				RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 5, ray_hits));
+		{
+			RD::ComputeListID cl = rd->compute_list_begin();
+			rd->compute_list_bind_compute_pipeline(cl, trace_pipeline);
+			rd->compute_list_bind_uniform_set(cl, trace_set, 0);
+			const int32_t push[4] = { 1, 0, next_group_z * 4, 0 };
+			rd->compute_list_set_push_constant(cl, push, sizeof(push));
+			rd->compute_list_dispatch(cl, 8u * active_rays, 4u, uint32_t(groups));
+			rd->compute_list_end();
+		}
 		dispatch(probe_pipeline, gather, 32, true, false, next_group_z * 4, groups * 4);
 		next_group_z += groups;
 		if (next_group_z < PROBE_GROUPS_Z || (defer_scatter && !share_scatter_frame)) {

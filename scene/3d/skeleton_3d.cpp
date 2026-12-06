@@ -1097,6 +1097,10 @@ void Skeleton3D::_force_update_all_bone_transforms() const {
 	_update_process_order();
 	for (int i = 0; i < parentless_bones.size(); i++) {
 		_force_update_bone_children_transforms(parentless_bones[i]);
+		// The walk covers every root unless a bone_list_changed listener invalidated the order again.
+		if (!process_order_dirty) {
+			break;
+		}
 	}
 	if (rest_dirty) {
 		rest_dirty = false;

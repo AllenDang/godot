@@ -182,6 +182,12 @@ void SceneShaderAngeUnified::ShaderData::set_code(const String &p_code) {
 		depth_test = DEPTH_TEST_ENABLED;
 	}
 
+	// The G-buffer writer selects its material packing from these same compiler defines.
+	uses_extended_gbuffer = gen_code.defines.has("#define LIGHT_BACKLIGHT_USED\n") ||
+			gen_code.defines.has("#define LIGHT_CLEARCOAT_USED\n") ||
+			gen_code.defines.has("#define LIGHT_RIM_USED\n") ||
+			gen_code.defines.has("#define ENABLE_SSS\n") ||
+			gen_code.defines.has("#define SSS_MODE_SKIN\n");
 	uses_vertex_time = gen_code.uses_vertex_time;
 	uses_fragment_time = gen_code.uses_fragment_time;
 	uses_screen_texture_mipmaps = gen_code.uses_screen_texture_mipmaps;
@@ -733,6 +739,9 @@ void SceneShaderAngeUnified::init(const String p_defines) {
 		actions.usage_defines["IRRADIANCE"] = "#define CUSTOM_IRRADIANCE_USED\n";
 
 		actions.usage_defines["MODEL_MATRIX"] = "#define MODEL_MATRIX_USED\n";
+		actions.usage_defines["MODEL_NORMAL_MATRIX"] = "#define MODEL_NORMAL_MATRIX_USED\n";
+		actions.usage_defines["MODELVIEW_NORMAL_MATRIX"] = "#define MODELVIEW_NORMAL_MATRIX_USED\n";
+		actions.usage_defines["EMISSION"] = "#define EMISSION_USED\n";
 		actions.usage_defines["POINT_SIZE"] = "#define POINT_SIZE_USED\n";
 		actions.usage_defines["POINT_COORD"] = "#define POINT_COORD_USED\n";
 

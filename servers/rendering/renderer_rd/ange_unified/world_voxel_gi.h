@@ -6,6 +6,7 @@
 #include "servers/rendering/renderer_rd/shaders/ange_unified/gi_voxel_boundary.glsl.gen.h"
 #include "servers/rendering/renderer_rd/shaders/ange_unified/gi_voxel_light.glsl.gen.h"
 #include "servers/rendering/renderer_rd/shaders/ange_unified/gi_voxel_probe.glsl.gen.h"
+#include "servers/rendering/renderer_rd/shaders/ange_unified/gi_voxel_trace.glsl.gen.h"
 #include "servers/rendering/renderer_rd/storage_rd/render_data_rd.h"
 
 namespace RendererSceneRenderImplementation {
@@ -21,8 +22,9 @@ class WorldVoxelGI {
 	GiVoxelLightShaderRD light_shader;
 	GiVoxelBounceShaderRD bounce_shader;
 	RID bounce_version, bounce_pipeline;
+	GiVoxelTraceShaderRD trace_shader;
 	GiVoxelProbeShaderRD probe_shader;
-	RID light_version, probe_version, light_pipeline, probe_pipeline, cached_gather_pipeline;
+	RID light_version, trace_version, probe_version, light_pipeline, trace_pipeline, probe_pipeline, cached_gather_pipeline;
 	// Geometry, its transform, and all four diffuse path lengths are published together.
 	struct Volume {
 		RID geometry, params, probes;

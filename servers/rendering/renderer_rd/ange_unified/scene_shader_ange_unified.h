@@ -232,6 +232,7 @@ public:
 		int cull_mode = RSE::CULL_MODE_BACK;
 
 		bool uses_point_size = false;
+		bool uses_extended_gbuffer = true;
 		bool uses_alpha = false;
 		bool uses_blend_alpha = false;
 		bool uses_alpha_clip = false;

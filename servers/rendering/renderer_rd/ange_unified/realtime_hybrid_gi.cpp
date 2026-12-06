@@ -42,9 +42,11 @@ struct alignas(16) ScreenGiParamsCPU {
 	int32_t use_bent;
 	int32_t use_spatial_filter;
 	int32_t padding;
+	float uv_to_view_sb[4];
+	float mip_sb[5][4];
 };
 
-static_assert(sizeof(ScreenGiParamsCPU) == 320);
+static_assert(sizeof(ScreenGiParamsCPU) == 416);
 
 static void copy_depth_row(const Projection &p_view, float *r_dst) {
 	for (int i = 0; i < 4; i++) {
@@ -173,14 +175,15 @@ void RealtimeHybridGI::initialize() {
 			guide_pipeline = rd->compute_pipeline_create(guide_shader.version_get_shader(guide_version, 0));
 		}
 
+		const String fp16_def = rd->has_feature(RD::SUPPORTS_HALF_FLOAT) ? "#define EXPLICIT_FP16\n" : "";
 		const Vector<String> screen_variants = { "", "#define AO_ONLY\n", "#define USE_DEPTH_GUIDE\n" };
-		denoise_shader.initialize(screen_variants);
+		denoise_shader.initialize(screen_variants, fp16_def);
 		denoise_version = denoise_shader.version_create();
 		for (int i = 0; i < SCREEN_VARIANT_COUNT; i++) {
 			denoise_pipeline[i] = rd->compute_pipeline_create(denoise_shader.version_get_shader(denoise_version, i));
 		}
 
-		screen_shader.initialize(screen_variants);
+		screen_shader.initialize(screen_variants, fp16_def);
 		screen_shader_version = screen_shader.version_create();
 		for (int i = 0; i < SCREEN_VARIANT_COUNT; i++) {
 			screen_pipeline[i] = rd->compute_pipeline_create(screen_shader.version_get_shader(screen_shader_version, i));
@@ -514,12 +517,31 @@ void RealtimeHybridGI::update_world_and_screen_probes(
 	uint32_t hist = r_screen_history.ping;
 	uint32_t dst = 1 - hist;
 	ScreenGiParamsCPU sp = {};
+	const Projection inv_proj = r_screen_history.projection.inverse();
 	copy_proj(r_screen_history.projection, sp.proj);
-	copy_proj(r_screen_history.projection.inverse(), sp.inv_proj);
+	copy_proj(inv_proj, sp.inv_proj);
 	copy_proj(Projection(r_screen_history.camera), sp.camera_to_world);
 	const Projection view_to_history(r_screen_history.filtered_camera.affine_inverse() * r_screen_history.camera);
 	copy_proj(r_screen_history.filtered_projection * view_to_history, sp.view_to_history_clip);
 	copy_depth_row(view_to_history, sp.history_depth_row);
+	// Precompute affine UV -> view-space XY scale/bias for every mip level (valid for perspective, frustum, and ortho).
+	const float uv_sx = 2.0f * inv_proj.columns[0][0];
+	const float uv_sy = 2.0f * inv_proj.columns[1][1];
+	const float uv_bx = inv_proj.columns[3][0] - inv_proj.columns[0][0];
+	const float uv_by = inv_proj.columns[3][1] - inv_proj.columns[1][1];
+	sp.uv_to_view_sb[0] = uv_sx;
+	sp.uv_to_view_sb[1] = uv_sy;
+	sp.uv_to_view_sb[2] = uv_bx;
+	sp.uv_to_view_sb[3] = uv_by;
+	for (int32_t l = 0; l < 5; l++) {
+		const Size2i extent = l < levels ? p_rb->get_texture_slice_size(ctx, depths[dst], l) : Size2i(1, 1);
+		const float msx = uv_sx / float(MAX(1, extent.x));
+		const float msy = uv_sy / float(MAX(1, extent.y));
+		sp.mip_sb[l][0] = msx;
+		sp.mip_sb[l][1] = msy;
+		sp.mip_sb[l][2] = uv_bx + 0.5f * msx;
+		sp.mip_sb[l][3] = uv_by + 0.5f * msy;
+	}
 	sp.radius = CLAMP(p_ssao_radius * 1.6f, 0.4f, 4.0f);
 	sp.feedback_gain = p_quality.screen_bounce ? 0.65f : 0.0f;
 	sp.luminance_multiplier = lum_mult;
