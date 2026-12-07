@@ -3155,7 +3155,7 @@ bool RenderingDevice::texture_is_format_supported_for_usage(DataFormat p_format,
 /**** FRAMEBUFFER ****/
 /*********************/
 
-RDD::RenderPassID RenderingDevice::_render_pass_create(RenderingDeviceDriver *p_driver, const Vector<AttachmentFormat> &p_attachments, const Vector<FramebufferPass> &p_passes, VectorView<RDD::AttachmentLoadOp> p_load_ops, VectorView<RDD::AttachmentStoreOp> p_store_ops, uint32_t p_view_count, VRSMethod p_vrs_method, int32_t p_vrs_attachment, Size2i p_vrs_texel_size, Vector<TextureSamples> *r_samples) {
+RDD::RenderPassID RenderingDevice::_render_pass_create(RenderingDeviceDriver *p_driver, const Vector<AttachmentFormat> &p_attachments, const Vector<FramebufferPass> &p_passes, VectorView<RDD::AttachmentLoadOp> p_load_ops, VectorView<RDD::AttachmentStoreOp> p_store_ops, uint32_t p_view_count, VRSMethod p_vrs_method, int32_t p_vrs_attachment, Size2i p_vrs_texel_size, Vector<TextureSamples> *r_samples, VectorView<RDD::AttachmentLoadOp> p_stencil_load_ops, VectorView<RDD::AttachmentStoreOp> p_stencil_store_ops) {
 	// NOTE:
 	// Before the refactor to RenderingDevice-RenderingDeviceDriver, there was commented out code to
 	// specify dependencies to external subpasses. Since it had been unused for a long timel it wasn't ported
@@ -3214,15 +3214,15 @@ RDD::RenderPassID RenderingDevice::_render_pass_create(RenderingDeviceDriver *p_
 			} else if (p_attachments[i].usage_flags & TEXTURE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT) {
 				description.load_op = p_load_ops[i];
 				description.store_op = p_store_ops[i];
-				description.stencil_load_op = p_load_ops[i];
-				description.stencil_store_op = p_store_ops[i];
+				description.stencil_load_op = p_stencil_load_ops.size() > 0 ? p_stencil_load_ops[i] : p_load_ops[i];
+				description.stencil_store_op = p_stencil_store_ops.size() > 0 ? p_stencil_store_ops[i] : p_store_ops[i];
 				description.initial_layout = RDD::TEXTURE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
 				description.final_layout = RDD::TEXTURE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
 			} else if (p_attachments[i].usage_flags & TEXTURE_USAGE_DEPTH_RESOLVE_ATTACHMENT_BIT) {
 				description.load_op = p_load_ops[i];
 				description.store_op = p_store_ops[i];
-				description.stencil_load_op = p_load_ops[i];
-				description.stencil_store_op = p_store_ops[i];
+				description.stencil_load_op = p_stencil_load_ops.size() > 0 ? p_stencil_load_ops[i] : p_load_ops[i];
+				description.stencil_store_op = p_stencil_store_ops.size() > 0 ? p_stencil_store_ops[i] : p_store_ops[i];
 				description.initial_layout = RDD::TEXTURE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
 				description.final_layout = RDD::TEXTURE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
 			} else {
@@ -3468,14 +3468,14 @@ RDD::RenderPassID RenderingDevice::_render_pass_create(RenderingDeviceDriver *p_
 	return render_pass;
 }
 
-RDD::RenderPassID RenderingDevice::_render_pass_create_from_graph(RenderingDeviceDriver *p_driver, VectorView<RDD::AttachmentLoadOp> p_load_ops, VectorView<RDD::AttachmentStoreOp> p_store_ops, void *p_user_data) {
+RDD::RenderPassID RenderingDevice::_render_pass_create_from_graph(RenderingDeviceDriver *p_driver, VectorView<RDD::AttachmentLoadOp> p_load_ops, VectorView<RDD::AttachmentStoreOp> p_store_ops, VectorView<RDD::AttachmentLoadOp> p_stencil_load_ops, VectorView<RDD::AttachmentStoreOp> p_stencil_store_ops, void *p_user_data) {
 	DEV_ASSERT(p_driver != nullptr);
 	DEV_ASSERT(p_user_data != nullptr);
 
 	// The graph delegates the creation of the render pass to the user according to the load and store ops that were determined as necessary after
 	// resolving the dependencies between commands. This function creates a render pass for the framebuffer accordingly.
 	const FramebufferFormatKey *key = (const FramebufferFormatKey *)(p_user_data);
-	return _render_pass_create(p_driver, key->attachments, key->passes, p_load_ops, p_store_ops, key->view_count, key->vrs_method, key->vrs_attachment, key->vrs_texel_size);
+	return _render_pass_create(p_driver, key->attachments, key->passes, p_load_ops, p_store_ops, key->view_count, key->vrs_method, key->vrs_attachment, key->vrs_texel_size, nullptr, p_stencil_load_ops, p_stencil_store_ops);
 }
 
 RDG::ResourceUsage RenderingDevice::_vrs_usage_from_method(VRSMethod p_method) {
@@ -5582,6 +5582,7 @@ RenderingDevice::DrawListID RenderingDevice::draw_list_begin_for_screen(DisplayS
 	Rect2i viewport = Rect2i(0, 0, context->surface_get_width(surface), context->surface_get_height(surface));
 
 	_draw_list_start(viewport);
+	draw_list_usage_epoch++;
 #ifdef DEBUG_ENABLED
 	draw_list_framebuffer_format = screen_get_framebuffer_format(p_screen);
 #endif
@@ -5634,11 +5635,13 @@ RenderingDevice::DrawListID RenderingDevice::draw_list_begin(RID p_framebuffer, 
 	}
 
 	thread_local LocalVector<RDG::AttachmentOperation> operations;
+	thread_local LocalVector<RDG::AttachmentOperation> stencil_operations;
 	thread_local LocalVector<RDD::RenderPassClearValue> clear_values;
 	thread_local LocalVector<RDG::ResourceTracker *> resource_trackers;
 	thread_local LocalVector<RDG::ResourceUsage> resource_usages;
 	BitField<RDD::PipelineStageBits> stages = {};
 	operations.resize(framebuffer->texture_ids.size());
+	stencil_operations.resize(framebuffer->texture_ids.size());
 	clear_values.resize(framebuffer->texture_ids.size());
 	resource_trackers.clear();
 	resource_usages.clear();
@@ -5650,6 +5653,7 @@ RenderingDevice::DrawListID RenderingDevice::draw_list_begin(RID p_framebuffer, 
 		Texture *texture = texture_owner.get_or_null(texture_rid);
 		if (texture == nullptr) {
 			operations[i] = RDG::ATTACHMENT_OPERATION_DEFAULT;
+			stencil_operations[i] = RDG::ATTACHMENT_OPERATION_DEFAULT;
 			clear_values[i] = RDD::RenderPassClearValue();
 			continue;
 		}
@@ -5661,6 +5665,7 @@ RenderingDevice::DrawListID RenderingDevice::draw_list_begin(RID p_framebuffer, 
 		_texture_update_shared_fallback(texture_rid, texture, true);
 
 		RDG::AttachmentOperation operation = RDG::ATTACHMENT_OPERATION_DEFAULT;
+		RDG::AttachmentOperation stencil_operation = RDG::ATTACHMENT_OPERATION_DEFAULT;
 		RDD::RenderPassClearValue clear_value;
 		if (framebuffer_key->vrs_attachment == i && (texture->usage_flags & TEXTURE_USAGE_VRS_ATTACHMENT_BIT)) {
 			resource_trackers.push_back(texture->draw_tracker);
@@ -5674,18 +5679,24 @@ RenderingDevice::DrawListID RenderingDevice::draw_list_begin(RID p_framebuffer, 
 			} else if (p_draw_flags.has_flag(DrawFlags(DRAW_IGNORE_COLOR_0 << color_index))) {
 				operation = RDG::ATTACHMENT_OPERATION_IGNORE;
 			}
+			stencil_operation = operation;
 
 			resource_trackers.push_back(texture->draw_tracker);
 			resource_usages.push_back(RDG::RESOURCE_USAGE_ATTACHMENT_COLOR_READ_WRITE);
 			stages.set_flag(RDD::PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT);
 			color_index++;
 		} else if (texture->usage_flags & (TEXTURE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT | TEXTURE_USAGE_DEPTH_RESOLVE_ATTACHMENT_BIT)) {
-			if (p_draw_flags.has_flag(DRAW_CLEAR_DEPTH) || p_draw_flags.has_flag(DRAW_CLEAR_STENCIL)) {
+			if (p_draw_flags.has_flag(DRAW_CLEAR_DEPTH)) {
 				operation = RDG::ATTACHMENT_OPERATION_CLEAR;
 				clear_value.depth = p_clear_depth_value;
-				clear_value.stencil = p_clear_stencil_value;
-			} else if (p_draw_flags.has_flag(DRAW_IGNORE_DEPTH) || p_draw_flags.has_flag(DRAW_IGNORE_STENCIL)) {
+			} else if (p_draw_flags.has_flag(DRAW_IGNORE_DEPTH) || p_draw_flags.has_flag(DRAW_CLEAR_STENCIL)) {
 				operation = RDG::ATTACHMENT_OPERATION_IGNORE;
+			}
+			if (p_draw_flags.has_flag(DRAW_CLEAR_STENCIL)) {
+				stencil_operation = RDG::ATTACHMENT_OPERATION_CLEAR;
+				clear_value.stencil = p_clear_stencil_value;
+			} else if (p_draw_flags.has_flag(DRAW_IGNORE_STENCIL) || p_draw_flags.has_flag(DRAW_CLEAR_DEPTH)) {
+				stencil_operation = RDG::ATTACHMENT_OPERATION_IGNORE;
 			}
 
 			resource_trackers.push_back(texture->draw_tracker);
@@ -5695,10 +5706,11 @@ RenderingDevice::DrawListID RenderingDevice::draw_list_begin(RID p_framebuffer, 
 		}
 
 		operations[i] = operation;
+		stencil_operations[i] = stencil_operation;
 		clear_values[i] = clear_value;
 	}
 
-	draw_graph.add_draw_list_begin(framebuffer->framebuffer_cache, Rect2i(viewport_offset, viewport_size), operations, clear_values, stages, p_breadcrumb);
+	draw_graph.add_draw_list_begin(framebuffer->framebuffer_cache, Rect2i(viewport_offset, viewport_size), operations, clear_values, stages, p_breadcrumb, false, stencil_operations);
 	draw_graph.add_draw_list_usages(resource_trackers, resource_usages);
 
 	// Mark textures as bound.
@@ -5715,6 +5727,7 @@ RenderingDevice::DrawListID RenderingDevice::draw_list_begin(RID p_framebuffer, 
 	}
 
 	_draw_list_start(Rect2i(viewport_offset, viewport_size));
+	draw_list_usage_epoch++;
 #ifdef DEBUG_ENABLED
 	draw_list_framebuffer_format = framebuffer->format_id;
 #endif
@@ -5838,6 +5851,10 @@ void RenderingDevice::draw_list_bind_uniform_set(DrawListID p_list, RID p_unifor
 #endif
 
 	ERR_FAIL_COND(!draw_list.active);
+
+	if (p_index < draw_list.state.set_count && draw_list.state.sets[p_index].bound && draw_list.state.sets[p_index].uniform_set == p_uniform_set) {
+		return;
+	}
 
 	const UniformSet *uniform_set = uniform_set_owner.get_or_null(p_uniform_set);
 	ERR_FAIL_NULL(uniform_set);
@@ -6143,10 +6160,12 @@ void RenderingDevice::draw_list_draw(DrawListID p_list, bool p_use_indices, uint
 
 				UniformSet *uniform_set = uniform_set_owner.get_or_null(draw_list.state.sets[i].uniform_set);
 				ERR_FAIL_NULL(uniform_set);
-				_uniform_set_update_shared(uniform_set);
-				_uniform_set_update_clears(uniform_set);
-
-				draw_graph.add_draw_list_usages(uniform_set->draw_trackers, uniform_set->draw_trackers_usage);
+				if (uniform_set->last_draw_list_usage_epoch != draw_list_usage_epoch) {
+					uniform_set->last_draw_list_usage_epoch = draw_list_usage_epoch;
+					_uniform_set_update_shared(uniform_set);
+					_uniform_set_update_clears(uniform_set);
+					draw_graph.add_draw_list_usages(uniform_set->draw_trackers, uniform_set->draw_trackers_usage);
+				}
 				draw_list.state.sets[i].bound = true;
 
 				last_set_index = i;
@@ -6304,10 +6323,12 @@ void RenderingDevice::draw_list_draw_indirect(DrawListID p_list, bool p_use_indi
 
 			UniformSet *uniform_set = uniform_set_owner.get_or_null(draw_list.state.sets[i].uniform_set);
 			ERR_FAIL_NULL(uniform_set);
-			_uniform_set_update_shared(uniform_set);
-			_uniform_set_update_clears(uniform_set);
-
-			draw_graph.add_draw_list_usages(uniform_set->draw_trackers, uniform_set->draw_trackers_usage);
+			if (uniform_set->last_draw_list_usage_epoch != draw_list_usage_epoch) {
+				uniform_set->last_draw_list_usage_epoch = draw_list_usage_epoch;
+				_uniform_set_update_shared(uniform_set);
+				_uniform_set_update_clears(uniform_set);
+				draw_graph.add_draw_list_usages(uniform_set->draw_trackers, uniform_set->draw_trackers_usage);
+			}
 
 			draw_list.state.sets[i].bound = true;
 		}
@@ -6737,10 +6758,28 @@ RenderingDevice::ComputeListID RenderingDevice::compute_list_begin() {
 	ERR_FAIL_COND_V_MSG(raytracing_list.active, INVALID_ID, "Only one raytracing list can be active at the same time.");
 
 	compute_list.active = true;
+	compute_list_usage_epoch++;
+	compute_list_barrier_pipeline_pending = false;
+	compute_list_barrier_pc_pending = false;
 
 	draw_graph.add_compute_list_begin();
 
 	return ID_TYPE_COMPUTE_LIST;
+}
+
+void RenderingDevice::_compute_list_flush_barrier_restore(ComputeListID p_list, bool p_flush_pc) {
+	if (compute_list_barrier_pipeline_pending) {
+		compute_list_barrier_pipeline_pending = false;
+		if (compute_list_barrier_state.pipeline.is_valid()) {
+			compute_list_bind_compute_pipeline(p_list, compute_list_barrier_state.pipeline);
+		}
+	}
+	if (p_flush_pc && compute_list_barrier_pc_pending) {
+		compute_list_barrier_pc_pending = false;
+		if (compute_list_barrier_state.push_constant_size > 0) {
+			compute_list_set_push_constant(p_list, compute_list_barrier_state.push_constant_data, compute_list_barrier_state.push_constant_size);
+		}
+	}
 }
 
 void RenderingDevice::compute_list_bind_compute_pipeline(ComputeListID p_list, RID p_compute_pipeline) {
@@ -6751,6 +6790,13 @@ void RenderingDevice::compute_list_bind_compute_pipeline(ComputeListID p_list, R
 
 	const ComputePipeline *pipeline = compute_pipeline_owner.get_or_null(p_compute_pipeline);
 	ERR_FAIL_NULL(pipeline);
+
+	if (compute_list_barrier_pipeline_pending) {
+		compute_list_barrier_pipeline_pending = false;
+	}
+	if (compute_list_barrier_pc_pending && pipeline->shader != compute_list_barrier_state.pipeline_shader) {
+		compute_list_barrier_pc_pending = false;
+	}
 
 	if (p_compute_pipeline == compute_list.state.pipeline) {
 		return; // Redundant state, return.
@@ -6832,6 +6878,10 @@ void RenderingDevice::compute_list_bind_uniform_set(ComputeListID p_list, RID p_
 			"Attempting to bind a descriptor set (" + itos(p_index) + ") greater than what the hardware supports (" + itos(driver->limit_get(LIMIT_MAX_BOUND_UNIFORM_SETS)) + ").");
 #endif
 
+	if (p_index < compute_list.state.set_count && compute_list.state.sets[p_index].bound && compute_list.state.sets[p_index].uniform_set == p_uniform_set) {
+		return;
+	}
+
 	UniformSet *uniform_set = uniform_set_owner.get_or_null(p_uniform_set);
 	ERR_FAIL_NULL(uniform_set);
 
@@ -6867,6 +6917,11 @@ void RenderingDevice::compute_list_set_push_constant(ComputeListID p_list, const
 	ERR_FAIL_COND(!compute_list.active);
 	ERR_FAIL_COND_MSG(p_data_size > MAX_PUSH_CONSTANT_SIZE, "Push constants can't be bigger than 128 bytes to maintain compatibility.");
 
+	if (unlikely(compute_list_barrier_pipeline_pending)) {
+		_compute_list_flush_barrier_restore(p_list, false);
+	}
+	compute_list_barrier_pc_pending = false;
+
 #ifdef DEBUG_ENABLED
 	ERR_FAIL_COND_MSG(p_data_size != compute_list.validation.pipeline_push_constant_size,
 			"This compute pipeline requires (" + itos(compute_list.validation.pipeline_push_constant_size) + ") bytes of push constant data, supplied: (" + itos(p_data_size) + ")");
@@ -6888,6 +6943,10 @@ void RenderingDevice::compute_list_dispatch(ComputeListID p_list, uint32_t p_x_g
 
 	ERR_FAIL_COND(p_list != ID_TYPE_COMPUTE_LIST);
 	ERR_FAIL_COND(!compute_list.active);
+
+	if (unlikely(compute_list_barrier_pipeline_pending || compute_list_barrier_pc_pending)) {
+		_compute_list_flush_barrier_restore(p_list, true);
+	}
 
 #ifdef DEBUG_ENABLED
 	ERR_FAIL_COND_MSG(p_x_groups == 0, "Dispatch amount of X compute groups (" + itos(p_x_groups) + ") is zero.");
@@ -6983,10 +7042,12 @@ void RenderingDevice::compute_list_dispatch(ComputeListID p_list, uint32_t p_x_g
 				draw_graph.add_compute_list_bind_uniform_set(compute_list.state.pipeline_shader_driver_id, compute_list.state.sets[i].uniform_set_driver_id, i);
 			}
 			UniformSet *uniform_set = uniform_set_owner.get_or_null(compute_list.state.sets[i].uniform_set);
-			_uniform_set_update_shared(uniform_set);
-			_uniform_set_update_clears(uniform_set);
-
-			draw_graph.add_compute_list_usages(uniform_set->draw_trackers, uniform_set->draw_trackers_usage);
+			if (uniform_set->last_compute_list_usage_epoch != compute_list_usage_epoch) {
+				uniform_set->last_compute_list_usage_epoch = compute_list_usage_epoch;
+				_uniform_set_update_shared(uniform_set);
+				_uniform_set_update_clears(uniform_set);
+				draw_graph.add_compute_list_usages(uniform_set->draw_trackers, uniform_set->draw_trackers_usage);
+			}
 			compute_list.state.sets[i].bound = true;
 		}
 	}
@@ -7004,6 +7065,10 @@ void RenderingDevice::compute_list_dispatch_threads(ComputeListID p_list, uint32
 
 	ERR_FAIL_COND(p_list != ID_TYPE_COMPUTE_LIST);
 	ERR_FAIL_COND(!compute_list.active);
+
+	if (unlikely(compute_list_barrier_pipeline_pending || compute_list_barrier_pc_pending)) {
+		_compute_list_flush_barrier_restore(p_list, true);
+	}
 
 #ifdef DEBUG_ENABLED
 	ERR_FAIL_COND_MSG(p_x_threads == 0, "Dispatch amount of X compute threads (" + itos(p_x_threads) + ") is zero.");
@@ -7031,6 +7096,10 @@ void RenderingDevice::compute_list_dispatch_indirect(ComputeListID p_list, RID p
 
 	ERR_FAIL_COND(p_list != ID_TYPE_COMPUTE_LIST);
 	ERR_FAIL_COND(!compute_list.active);
+
+	if (unlikely(compute_list_barrier_pipeline_pending || compute_list_barrier_pc_pending)) {
+		_compute_list_flush_barrier_restore(p_list, true);
+	}
 
 	Buffer *buffer = storage_buffer_owner.get_or_null(p_buffer);
 	ERR_FAIL_NULL(buffer);
@@ -7118,10 +7187,12 @@ void RenderingDevice::compute_list_dispatch_indirect(ComputeListID p_list, RID p
 			last_set_index = i;
 
 			UniformSet *uniform_set = uniform_set_owner.get_or_null(compute_list.state.sets[i].uniform_set);
-			_uniform_set_update_shared(uniform_set);
-			_uniform_set_update_clears(uniform_set);
-
-			draw_graph.add_compute_list_usages(uniform_set->draw_trackers, uniform_set->draw_trackers_usage);
+			if (uniform_set->last_compute_list_usage_epoch != compute_list_usage_epoch) {
+				uniform_set->last_compute_list_usage_epoch = compute_list_usage_epoch;
+				_uniform_set_update_shared(uniform_set);
+				_uniform_set_update_clears(uniform_set);
+				draw_graph.add_compute_list_usages(uniform_set->draw_trackers, uniform_set->draw_trackers_usage);
+			}
 			compute_list.state.sets[i].bound = true;
 		}
 	}
@@ -7144,29 +7215,39 @@ void RenderingDevice::compute_list_dispatch_indirect(ComputeListID p_list, RID p
 void RenderingDevice::compute_list_add_barrier(ComputeListID p_list) {
 	ERR_RENDER_THREAD_GUARD();
 
+	ERR_FAIL_COND(p_list != ID_TYPE_COMPUTE_LIST);
+	ERR_FAIL_COND(!compute_list.active);
+
+	if (compute_list.state.dispatch_count == 0 && (compute_list_barrier_pipeline_pending || compute_list_barrier_pc_pending)) {
+		return;
+	}
+
 	compute_list_barrier_state = compute_list.state;
 	compute_list_end();
 	compute_list_begin();
 
-	if (compute_list_barrier_state.pipeline.is_valid()) {
-		compute_list_bind_compute_pipeline(p_list, compute_list_barrier_state.pipeline);
-	}
-
+	// Preserve CPU uniform-set bindings for layout-compatible reuse across the barrier
+	// without emitting eager pipeline/push-constant RDG instructions before the next dispatch.
+	compute_list.state.set_count = compute_list_barrier_state.set_count;
 	for (uint32_t i = 0; i < compute_list_barrier_state.set_count; i++) {
 		if (compute_list_barrier_state.sets[i].uniform_set.is_valid()) {
-			compute_list_bind_uniform_set(p_list, compute_list_barrier_state.sets[i].uniform_set, i);
+			compute_list.state.sets[i].uniform_set = compute_list_barrier_state.sets[i].uniform_set;
+			compute_list.state.sets[i].uniform_set_driver_id = compute_list_barrier_state.sets[i].uniform_set_driver_id;
+			compute_list.state.sets[i].uniform_set_format = compute_list_barrier_state.sets[i].uniform_set_format;
+			compute_list.state.sets[i].bound = false;
 		}
 	}
-
-	if (compute_list_barrier_state.push_constant_size > 0) {
-		compute_list_set_push_constant(p_list, compute_list_barrier_state.push_constant_data, compute_list_barrier_state.push_constant_size);
-	}
+	compute_list_barrier_pipeline_pending = compute_list_barrier_state.pipeline.is_valid();
+	compute_list_barrier_pc_pending = compute_list_barrier_state.push_constant_size > 0;
 }
 
 void RenderingDevice::compute_list_end() {
 	ERR_RENDER_THREAD_GUARD();
 
 	ERR_FAIL_COND(!compute_list.active);
+
+	compute_list_barrier_pipeline_pending = false;
+	compute_list_barrier_pc_pending = false;
 
 	draw_graph.add_compute_list_end();
 

@@ -120,7 +120,11 @@ vec3 clip_ycocg_aabb(vec3 aabb_min, vec3 aabb_max, vec3 center, vec3 history) {
 	return history;
 }
 
-// Cooperative LDS tile cache for 8x8 workgroup's 3x3 internal neighborhood (2.25 KiB LDS, fixed stride 12).
+// Exact fixed-point reciprocals ceil(65536 / w) for w in [1..12], exact for all u in [0..143].
+const uint kTaauRecip16[13] = uint[13](
+		0u, 65536u, 32768u, 21846u, 16384u, 13108u, 10923u, 9363u, 8192u, 7282u, 6554u, 5958u, 5462u);
+
+// Cooperative LDS tile cache for 8x8 workgroup's 3x3 internal neighborhood (2.25 KiB LDS, dense tile_w stride).
 // xyz = HDR-tonemapped YCoCg color, w = raw Reversed-Z depth.
 shared vec4 s_tile[144];
 
@@ -128,20 +132,21 @@ void main() {
 	ivec2 dst_px = ivec2(gl_GlobalInvocationID.xy);
 	ivec2 max_src = ivec2(params.internal_size) - ivec2(1);
 	ivec2 tile_p0 = ivec2(0);
+	uint tile_w = 0u;
 	if (sc_use_lds_tile) {
 		ivec2 wg_dst0 = ivec2(gl_WorkGroupID.xy) * 8;
 		ivec2 wg_dst1 = min(wg_dst0 + ivec2(7), max(ivec2(params.target_size) - ivec2(1), ivec2(0)));
 		tile_p0 = clamp(ivec2(floor((vec2(wg_dst0) + 0.5) * params.inv_target_size * params.internal_size)) - ivec2(1), ivec2(0), max_src);
 		ivec2 tile_p1 = clamp(ivec2(floor((vec2(wg_dst1) + 0.5) * params.inv_target_size * params.internal_size)) + ivec2(1), ivec2(0), max_src);
 		ivec2 tile_ext = tile_p1 - tile_p0 + ivec2(1);
-		uint u_end = uint(tile_ext.y) * 12u;
+		tile_w = uint(tile_ext.x);
+		uint u_end = tile_w * uint(tile_ext.y);
+		uint recip = kTaauRecip16[tile_w];
 		for (uint u = gl_LocalInvocationIndex; u < u_end; u += 64u) {
-			uint oy = u / 12u;
-			uint ox = u - oy * 12u;
-			if (ox < uint(tile_ext.x)) {
-				ivec2 tc = tile_p0 + ivec2(int(ox), int(oy));
-				s_tile[u] = vec4(hdr_tonemap_ycocg(texelFetch(u_color, tc, 0).rgb), texelFetch(u_depth, tc, 0).r);
-			}
+			uint oy = (u * recip) >> 16u;
+			uint ox = u - oy * tile_w;
+			ivec2 tc = tile_p0 + ivec2(int(ox), int(oy));
+			s_tile[u] = vec4(hdr_tonemap_ycocg(texelFetch(u_color, tc, 0).rgb), texelFetch(u_depth, tc, 0).r);
 		}
 		barrier();
 	}
@@ -176,9 +181,10 @@ void main() {
 	float weight_sum = 0.0;
 
 	if (sc_use_lds_tile) {
+		int tw_i = int(tile_w);
 		for (int j = 0; j < 3; j++) {
 			int coord_y = cy[j];
-			int row_off = (coord_y - tile_p0.y) * 12 - tile_p0.x;
+			int row_off = (coord_y - tile_p0.y) * tw_i - tile_p0.x;
 			float w_y = wy[j];
 			for (int i = 0; i < 3; i++) {
 				int coord_x = cx[i];

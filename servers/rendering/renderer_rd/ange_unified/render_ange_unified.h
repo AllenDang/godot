@@ -198,6 +198,34 @@ private:
 		bool prev_frame_valid = false;
 		bool velocity_static_cleared = false;
 
+		struct MainFBCacheEntry {
+			RID fb;
+			RID color_tex;
+			RID depth_tex;
+			RID gbuf0_rid;
+			RID vis_tex;
+			RID vel_tex;
+			uint32_t views = 0;
+		};
+		MainFBCacheEntry cached_main_fb[64];
+
+		struct GBufferInputUsetEntry {
+			RID shader_rd;
+			RID gbuf0_rid;
+			RID gbuf_depth_rid;
+			RID uset;
+		};
+		GBufferInputUsetEntry cached_gbuf_input_uset[2];
+
+		void clear_cached_handles() {
+			for (int i = 0; i < 64; i++) {
+				cached_main_fb[i] = MainFBCacheEntry();
+			}
+			for (int i = 0; i < 2; i++) {
+				cached_gbuf_input_uset[i] = GBufferInputUsetEntry();
+			}
+		}
+
 		void ensure_allocated(RD::DataFormat p_color_format);
 		RID get_main_multipass_fb(bool p_use_raw_color, bool p_use_flora = false, bool p_flora_desktop_compute = false, bool p_flora_has_velocity = false);
 		RID get_single_forward_fb(bool p_use_raw_color, bool p_resolve_depth = false);
@@ -286,6 +314,52 @@ private:
 
 	void _populate_base_uniforms(LocalVector<RD::Uniform> &r_uniforms);
 	void _populate_render_pass_uniforms(LocalVector<RD::Uniform> &r_uniforms, RenderListType p_render_list, const RenderDataRD *p_render_data, bool p_is_multiview, RID p_radiance_texture, const RendererRD::MaterialStorage::Samplers &p_samplers, bool p_use_directional_shadow_atlas, uint32_t p_pass_offset, bool p_voxel_capture = false);
+
+	struct RenderPassUsetKey {
+		RID shader_rd;
+		RID ap_tex[2];
+		RID scene_ubo;
+		RID inst_buf;
+		RID rad;
+		RID next_rad;
+		RID ref_tex;
+		RID sh_tex;
+		RID dsh_tex;
+		RID lightmaps[MAX_LIGHTMAPS * 2];
+		RID dtex;
+		RID ctex;
+		RID decal_sampler;
+		RID proj_sampler;
+		RID sampler_rids[RSE::CANVAS_ITEM_TEXTURE_FILTER_MAX][RSE::CANVAS_ITEM_TEXTURE_REPEAT_MAX];
+		RID fb_buf;
+		RID unified_ubo;
+		RID gi_l0;
+		RID gi_l1;
+		RID short_range;
+		RID zbin_buf;
+		RID prev_depth;
+		RID bent_normal;
+		RID lin_depth;
+		RID voxel_probes;
+		RID voxel_geom;
+		RID voxel_params;
+		RID screen_rad;
+	};
+	static constexpr uint32_t RP_USET_MEMO_BUCKETS = 32;
+	struct RenderPassUsetMemoEntry {
+		RenderPassUsetKey key;
+		RID uset;
+	};
+	RenderPassUsetMemoEntry rp_uset_memo[RP_USET_MEMO_BUCKETS][2];
+	uint8_t rp_uset_memo_next[RP_USET_MEMO_BUCKETS] = {};
+	LocalVector<RD::Uniform> rp_uniform_template;
+	bool rp_uniform_template_initialized = false;
+
+	ObjectID cached_flora_shadow_obj;
+	StringName cached_flora_shadow_method;
+	int cached_flora_shadow_argc = -1;
+
+	RID _get_cached_render_pass_uniform_set(RID p_shader_rd, RenderListType p_render_list, const RenderDataRD *p_render_data, bool p_is_multiview, RID p_radiance_texture, const RendererRD::MaterialStorage::Samplers &p_samplers, bool p_use_directional_shadow_atlas, uint32_t p_pass_offset, bool p_voxel_capture = false);
 
 	RID _setup_render_pass_uniform_set(RenderListType p_render_list, const RenderDataRD *p_render_data, bool p_is_multiview, RID p_radiance_texture, const RendererRD::MaterialStorage::Samplers &p_samplers, bool p_use_directional_shadow_atlas = false, uint32_t p_pass_offset = 0u);
 	RID _setup_tile_lighting_pass_uniform_set(const RenderDataRD *p_render_data, bool p_is_multiview, RID p_tile_shader_rd, RID p_radiance_texture, const RendererRD::MaterialStorage::Samplers &p_samplers);
@@ -602,6 +676,16 @@ protected:
 		void *surface_shadow = nullptr;
 		RID material_uniform_set_shadow;
 		SceneShaderAngeUnified::ShaderData *shader_shadow = nullptr;
+
+		AABB compressed_aabb = AABB(Vector3(0, 0, 0), Vector3(1, 1, 1));
+		Vector4 compressed_uv_scale;
+		struct VertexArrayCache {
+			uint64_t input_mask = 0;
+			uint8_t flags = 0; // bit 0 = valid, bit 1 = motion_vectors, bit 2 = emulate_point_size
+			RID vertex_array_rd;
+			RD::VertexFormatID vertex_format = -1;
+		};
+		mutable VertexArrayCache va_cache[2]; // 0 = main surface, 1 = shadow surface
 
 		GeometryInstanceSurfaceDataCache *next = nullptr;
 		GeometryInstanceAngeUnified *owner = nullptr;

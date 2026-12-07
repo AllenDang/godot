@@ -93,6 +93,14 @@ bool ange_sample_gi_cascade(int cascade, vec3 world_pos, vec3 world_normal, bool
 
 	vec3 norm_dist = abs(grid_coord * vec3(1.0 / 32.0, 1.0 / 16.0, 1.0 / 32.0) - vec3(0.5)) * 2.0;
 	float max_axis = max(max(norm_dist.x, norm_dist.y), norm_dist.z);
+	if (cascade < 2 && max_axis >= 0.94) {
+		// Edge fade is identically 0.0 and the next outer cascade strictly covers this band.
+		r_irradiance = vec3(0.0);
+		r_bent_normal = world_normal;
+		r_sky_vis = 1.0;
+		r_edge_fade = 0.0;
+		return false;
+	}
 	r_edge_fade = 1.0 - smoothstep(0.72, 0.94, max_axis);
 
 	if (cascade == 0 && ange_voxel_lobe_c0_enabled()) {
@@ -244,7 +252,7 @@ void ange_evaluate_hybrid_gi(
 
 	// Multi-bounce AO returns some blocked energy to the far field. Only
 	// the remaining budget is available for explicit near-field transport.
-	if (!ange_lighting_disabled(ANGE_NO_SCREEN_AO)) {
+	if (!ange_lighting_disabled(ANGE_NO_SCREEN_AO) && any(greaterThan(screen_bounce, vec3(0.0)))) {
 		vec3 screen_colored = (material_ao >= 0.999 && capsule_ao >= 0.999)
 				? colored_ao
 				: mix(vec3(screen_ao), ange_multi_bounce_ao(screen_ao, surface_albedo), ange_unified.gi_params0.y);

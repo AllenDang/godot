@@ -156,40 +156,80 @@ public:
 	};
 
 	struct Frustum {
-		Vector<Plane> planes;
-		Vector<PlaneSign> plane_signs;
-		const Plane *planes_ptr;
-		const PlaneSign *plane_signs_ptr;
-		uint32_t plane_count;
+		static constexpr uint32_t INLINE_CAPACITY = 12;
+		Plane inline_planes[INLINE_CAPACITY];
+		PlaneSign inline_plane_signs[INLINE_CAPACITY];
+		LocalVector<Plane> overflow_planes;
+		LocalVector<PlaneSign> overflow_plane_signs;
+		const Plane *planes_ptr = nullptr;
+		const PlaneSign *plane_signs_ptr = nullptr;
+		uint32_t plane_count = 0;
 
-		_ALWAYS_INLINE_ Frustum() {}
-		_ALWAYS_INLINE_ Frustum(const Frustum &p_frustum) {
-			planes = p_frustum.planes;
-			plane_signs = p_frustum.plane_signs;
-
-			planes_ptr = planes.ptr();
-			plane_signs_ptr = plane_signs.ptr();
-			plane_count = p_frustum.plane_count;
-		}
-		_ALWAYS_INLINE_ void operator=(const Frustum &p_frustum) {
-			planes = p_frustum.planes;
-			plane_signs = p_frustum.plane_signs;
-
-			planes_ptr = planes.ptr();
-			plane_signs_ptr = plane_signs.ptr();
-			plane_count = p_frustum.plane_count;
-		}
-		_ALWAYS_INLINE_ Frustum(const Vector<Plane> &p_planes) {
-			planes = p_planes;
-			planes_ptr = planes.ptrw();
-			plane_count = planes.size();
-			for (int i = 0; i < planes.size(); i++) {
-				PlaneSign ps(p_planes[i]);
-				plane_signs.push_back(ps);
+		_ALWAYS_INLINE_ void _sync_ptrs() {
+			if (plane_count <= INLINE_CAPACITY) {
+				planes_ptr = inline_planes;
+				plane_signs_ptr = inline_plane_signs;
+			} else {
+				planes_ptr = overflow_planes.ptr();
+				plane_signs_ptr = overflow_plane_signs.ptr();
 			}
-
-			plane_signs_ptr = plane_signs.ptr();
 		}
+
+		_ALWAYS_INLINE_ Frustum() {
+			planes_ptr = inline_planes;
+			plane_signs_ptr = inline_plane_signs;
+		}
+		_ALWAYS_INLINE_ Frustum(const Frustum &p_frustum) {
+			plane_count = p_frustum.plane_count;
+			if (plane_count <= INLINE_CAPACITY) {
+				for (uint32_t i = 0; i < plane_count; i++) {
+					inline_planes[i] = p_frustum.inline_planes[i];
+					inline_plane_signs[i] = p_frustum.inline_plane_signs[i];
+				}
+			} else {
+				overflow_planes = p_frustum.overflow_planes;
+				overflow_plane_signs = p_frustum.overflow_plane_signs;
+			}
+			_sync_ptrs();
+		}
+		_ALWAYS_INLINE_ Frustum &operator=(const Frustum &p_frustum) {
+			if (this == &p_frustum) {
+				return *this;
+			}
+			plane_count = p_frustum.plane_count;
+			if (plane_count <= INLINE_CAPACITY) {
+				overflow_planes.clear();
+				overflow_plane_signs.clear();
+				for (uint32_t i = 0; i < plane_count; i++) {
+					inline_planes[i] = p_frustum.inline_planes[i];
+					inline_plane_signs[i] = p_frustum.inline_plane_signs[i];
+				}
+			} else {
+				overflow_planes = p_frustum.overflow_planes;
+				overflow_plane_signs = p_frustum.overflow_plane_signs;
+			}
+			_sync_ptrs();
+			return *this;
+		}
+		_ALWAYS_INLINE_ Frustum(const Plane *p_planes, uint32_t p_count) {
+			plane_count = p_count;
+			if (plane_count <= INLINE_CAPACITY) {
+				for (uint32_t i = 0; i < plane_count; i++) {
+					inline_planes[i] = p_planes[i];
+					inline_plane_signs[i] = PlaneSign(p_planes[i]);
+				}
+			} else {
+				overflow_planes.resize(plane_count);
+				overflow_plane_signs.resize(plane_count);
+				for (uint32_t i = 0; i < plane_count; i++) {
+					overflow_planes[i] = p_planes[i];
+					overflow_plane_signs[i] = PlaneSign(p_planes[i]);
+				}
+			}
+			_sync_ptrs();
+		}
+		_ALWAYS_INLINE_ Frustum(const Vector<Plane> &p_planes) :
+				Frustum(p_planes.ptr(), (uint32_t)p_planes.size()) {}
 	};
 
 	struct InstanceBounds {
@@ -1097,6 +1137,11 @@ public:
 		struct Shadow {
 			RID light_instance;
 			uint32_t caster_mask;
+			Vector3 axis_normals[6];
+			PlaneSign axis_signs[6];
+			real_t union_d[6] = {};
+			real_t cascade_d[RendererSceneRender::MAX_DIRECTIONAL_LIGHT_CASCADES][6] = {};
+			bool ortho_fast_valid = false;
 			struct Cascade {
 				Frustum frustum;
 

@@ -169,6 +169,7 @@ private:
 	struct LightCullPlanes {
 		void add_cull_plane(const Plane &p);
 		Plane cull_planes[MAX_CULL_PLANES];
+		uint32_t plane_signs[MAX_CULL_PLANES][3];
 		int num_cull_planes = 0;
 #ifdef LIGHT_CULLER_DEBUG_DIRECTIONAL_LIGHT
 		uint32_t rejected_count = 0;

@@ -473,13 +473,6 @@ void main() {
 	float ao_light_affect = g2.b;
 #endif
 
-	vec3 world_pos = vec3(0.0);
-	vec3 world_normal = vec3(0.0, 1.0, 0.0);
-	if ((tile_view_features & (TILE_CONTACT_SHADOWS | TILE_CAPSULE_AO)) != 0u) {
-		world_pos = ange_inv_view_point(vertex);
-		world_normal = normalize(ange_inv_view_dir(N));
-	}
-
 #ifdef USE_MULTIVIEW
 	vec3 V = projection_matrix[3][3] > 0.5 ? vec3(0, 0, 1) : -normalize(vertex - scene_data.eye_offset[ViewIndex].xyz);
 #else
@@ -519,8 +512,6 @@ void main() {
 	vec3 ambient_light = vec3(0.0);
 	vec3 indirect_specular_light = vec3(0.0);
 
-	float capsule_ambient_ao = (tile_view_features & TILE_CAPSULE_AO) != 0u ? ange_eval_capsule_ambient_ao(world_pos, world_normal) : 1.0;
-
 	// Hoist light-independent view BRDF + Kulla-Conty terms once per pixel.
 	float ndotv_raw = dot(N, V);
 	float ndotv_px = clamp(ndotv_raw, 0.0, 1.0);
@@ -536,7 +527,6 @@ void main() {
 			((1.0 - kc_ev_clamped.r) / max(3.14159265 * (1.0 - e_avg_px), 1e-4));
 
 	// 1. Directional Lights + D32_SFLOAT 2048^2 PCSS Variable-Penumbra Shadows + Screen-Space Contact Shadows:
-	vec3 world_geo_N = ((tile_view_features & TILE_CONTACT_SHADOWS) != 0u) ? normalize(ange_inv_view_dir(geo_N)) : world_normal;
 	uint dir_count = sc_directional_lights(scene_data.directional_light_count);
 	uint receiver_mask = tile_lighting.receiver_masks[flags >> 5u];
 	for (uint i = 0u; i < dir_count; i++) {
@@ -554,9 +544,11 @@ void main() {
 		float shadow = 1.0;
 		if ((tile_view_features & TILE_DIRECTIONAL_SHADOWS) != 0u && (flags & ANGE_GBUF_FLAG_SHADOWS_DISABLED) == 0u && directional_lights.data[i].shadow_opacity > 0.001) {
 			float s_pssm = ange_eval_directional_pssm_shadow(i, vertex, geo_N, scene_data.taa_frame_count);
-			if ((tile_view_features & TILE_CONTACT_SHADOWS) != 0u && s_pssm > 0.02 && (!has_foliage || shading_model != ANGE_SHADING_TWO_SIDED_FOLIAGE) && dot(geo_N, L) > 0.02) {
+			if ((tile_view_features & TILE_CONTACT_SHADOWS) != 0u && view_dist < 20.0 && s_pssm > 0.02 && (!has_foliage || shading_model != ANGE_SHADING_TWO_SIDED_FOLIAGE) && dot(geo_N, L) > 0.02) {
+				vec3 cs_world_pos = ange_inv_view_point(vertex);
+				vec3 cs_world_geo_N = normalize(ange_inv_view_dir(geo_N));
 				vec3 world_L = normalize(ange_inv_view_dir(L));
-				s_pssm *= ange_eval_screen_contact_shadow(world_pos, world_geo_N, world_L, view_dist, scene_data.taa_frame_count);
+				s_pssm *= ange_eval_screen_contact_shadow(cs_world_pos, cs_world_geo_N, world_L, view_dist, scene_data.taa_frame_count);
 			}
 			shadow = mix(1.0, s_pssm, directional_lights.data[i].shadow_opacity);
 		}
@@ -817,12 +809,16 @@ void main() {
 	vec3 direct_lit = diffuse_light * albedo * (1.0 - metallic) + direct_specular_light;
 
 	// 3. Zero-Bake Real-Time Hybrid GI + Multi-Bounce Colored AO + Sky/Probe Specular IBL:
+	vec3 world_pos = vec3(0.0);
+	vec3 world_normal = vec3(0.0, 1.0, 0.0);
+	bool need_world_space = (flags & ANGE_GBUF_FLAG_AMBIENT_DISABLED) == 0u || (tile_view_features & TILE_CAPSULE_AO) != 0u;
+	if (need_world_space) {
+		world_pos = ange_inv_view_point(vertex);
+		world_normal = normalize(ange_inv_view_dir(N));
+	}
+	float capsule_ambient_ao = (tile_view_features & TILE_CAPSULE_AO) != 0u ? ange_eval_capsule_ambient_ao(world_pos, world_normal) : 1.0;
 	float combined_ao = mat_ao * capsule_ambient_ao;
 	if ((flags & ANGE_GBUF_FLAG_AMBIENT_DISABLED) == 0u) {
-		if ((tile_view_features & (TILE_CONTACT_SHADOWS | TILE_CAPSULE_AO)) == 0u) {
-			world_pos = ange_inv_view_point(vertex);
-			world_normal = normalize(ange_inv_view_dir(N));
-		}
 		vec3 gi_diffuse_irr = vec3(0.0);
 		vec3 world_bent_n = world_normal;
 		float sky_vis = 1.0;
@@ -845,7 +841,7 @@ void main() {
 		if (bool(scene_data.flags & SCENE_DATA_FLAGS_USE_AMBIENT_LIGHT) && sc_scene_use_ambient_cubemap()) {
 			float bent_hemi = clamp(world_bent_n.y * 0.5 + 0.5, 0.0, 1.0);
 			vec3 flat_amb = scene_data.ambient_light_color_energy.rgb * mix(vec3(0.80, 0.76, 0.72), vec3(1.03, 1.04, 1.06), bent_hemi);
-			vec3 bent_view_n = normalize(ange_view_dir(world_bent_n));
+			vec3 bent_view_n = ange_view_dir(world_bent_n);
 			vec3 amb_dir = scene_data.radiance_inverse_xform * bent_view_n;
 #ifdef USE_RADIANCE_OCTMAP_ARRAY
 			vec3 oct_amb = sample_sky_radiance(amb_dir, MAX_ROUGHNESS_LOD, 0.0).rgb;

@@ -5,11 +5,11 @@
 #include "../oct_inc.glsl"
 #include "../scene_data_inc.glsl"
 
-#if !defined(MODE_RENDER_DEPTH) || defined(MODE_RENDER_MATERIAL) || defined(MODE_RSM) || defined(MODE_VOXEL_CAPTURE)
+#if !defined(MODE_RENDER_DEPTH) || defined(MODE_RENDER_MATERIAL) || defined(MODE_RSM)
 #define ANGE_SHADE_NORMALS_ACTIVE
 #endif
 
-#if defined(ANGE_SHADE_NORMALS_ACTIVE) || defined(TANGENT_USED)
+#if defined(ANGE_SHADE_NORMALS_ACTIVE) || defined(TANGENT_USED) || defined(MODE_VOXEL_CAPTURE)
 #ifndef NORMAL_USED
 #define NORMAL_USED
 #endif

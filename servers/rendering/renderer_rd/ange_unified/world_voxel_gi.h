@@ -4,6 +4,7 @@
 #include "core/object/object_id.h"
 #include "servers/rendering/renderer_rd/shaders/ange_unified/gi_voxel_bounce.glsl.gen.h"
 #include "servers/rendering/renderer_rd/shaders/ange_unified/gi_voxel_boundary.glsl.gen.h"
+#include "servers/rendering/renderer_rd/shaders/ange_unified/gi_voxel_clear.glsl.gen.h"
 #include "servers/rendering/renderer_rd/shaders/ange_unified/gi_voxel_light.glsl.gen.h"
 #include "servers/rendering/renderer_rd/shaders/ange_unified/gi_voxel_probe.glsl.gen.h"
 #include "servers/rendering/renderer_rd/shaders/ange_unified/gi_voxel_trace.glsl.gen.h"
@@ -19,6 +20,8 @@ class WorldVoxelGI {
 
 	GiVoxelBoundaryShaderRD boundary_shader;
 	RID boundary_version, boundary_pipeline, boundary_radiance;
+	GiVoxelClearShaderRD clear_shader;
+	RID clear_version, clear_pipeline;
 	GiVoxelLightShaderRD light_shader;
 	GiVoxelBounceShaderRD bounce_shader;
 	RID bounce_version, bounce_pipeline;
@@ -31,6 +34,7 @@ class WorldVoxelGI {
 		AABB bounds;
 		RID reflection_atlas;
 		uint32_t region_layers = 0;
+		bool geometry_dirty = false;
 	};
 	Volume volumes[2];
 	int published = 0;
@@ -39,6 +43,10 @@ class WorldVoxelGI {
 	int next_group_z = -1;
 	int groups_per_frame = PROBE_GROUPS_Z;
 	bool defer_scatter = false;
+	bool defer_integrate = false;
+	bool capture_defer_pending = false;
+	bool split_bounces = false;
+	int pending_bounce = 0;
 	uint64_t last_step_frame = UINT64_MAX;
 	void allocate_volume(Volume &r_volume);
 	RID lights, lit_faces, incident, ray_hits, sampler, framebuffer, raster_target;
@@ -62,6 +70,8 @@ public:
 		if (owner == p_owner) {
 			valid = false;
 			next_group_z = -1;
+			pending_bounce = 0;
+			capture_defer_pending = false;
 		}
 	}
 	void update_boundary(RID p_camera, RID p_sky, RID p_next_sky);

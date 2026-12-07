@@ -178,30 +178,35 @@ float ange_eval_directional_pssm_shadow(uint i, vec3 vertex, vec3 bias_normal, f
 	}
 
 	// Directional shadow matrices are strictly orthographic (row 3 == (0,0,0,1)), so w == 1.0.
+	vec4 split_offsets = directional_lights.data[i].shadow_split_offsets;
 	vec3 pssm_coord;
 	vec2 cascade_uv_scale;
 	float cascade_z_range;
+	float split_end;
 	uint cascade;
-	if (depth_z < directional_lights.data[i].shadow_split_offsets.x) {
+	if (depth_z < split_offsets.x) {
 		vec4 v = vec4(vertex, 1.0);
 		ANGE_PSSM_BIAS(v, 0)
 		pssm_coord = (directional_lights.data[i].shadow_matrix1 * v).xyz;
 		cascade_uv_scale = directional_lights.data[i].uv_scale1;
 		cascade_z_range = directional_lights.data[i].shadow_z_range.x;
+		split_end = split_offsets.x;
 		cascade = 0u;
-	} else if (sc_at_most_two_shadow_cascades() || depth_z < directional_lights.data[i].shadow_split_offsets.y) {
+	} else if (sc_at_most_two_shadow_cascades() || depth_z < split_offsets.y) {
 		vec4 v = vec4(vertex, 1.0);
 		ANGE_PSSM_BIAS(v, 1)
 		pssm_coord = (directional_lights.data[i].shadow_matrix2 * v).xyz;
 		cascade_uv_scale = directional_lights.data[i].uv_scale2;
 		cascade_z_range = directional_lights.data[i].shadow_z_range.y;
+		split_end = split_offsets.y;
 		cascade = 1u;
-	} else if (depth_z < directional_lights.data[i].shadow_split_offsets.z) {
+	} else if (depth_z < split_offsets.z) {
 		vec4 v = vec4(vertex, 1.0);
 		ANGE_PSSM_BIAS(v, 2)
 		pssm_coord = (directional_lights.data[i].shadow_matrix3 * v).xyz;
 		cascade_uv_scale = directional_lights.data[i].uv_scale3;
 		cascade_z_range = directional_lights.data[i].shadow_z_range.z;
+		split_end = split_offsets.z;
 		cascade = 2u;
 	} else {
 		vec4 v = vec4(vertex, 1.0);
@@ -209,17 +214,19 @@ float ange_eval_directional_pssm_shadow(uint i, vec3 vertex, vec3 bias_normal, f
 		pssm_coord = (directional_lights.data[i].shadow_matrix4 * v).xyz;
 		cascade_uv_scale = directional_lights.data[i].uv_scale4;
 		cascade_z_range = directional_lights.data[i].shadow_z_range.w;
+		split_end = split_offsets.w;
 		cascade = 3u;
 	}
 
 	// The light buffer stores tan(angular diameter). Filter in terms of emitter radius.
 	// At the 90-degree endpoint, tan(pi/2) can round to either sign.
+	float soft_scale = directional_lights.data[i].soft_shadow_scale;
 	float cone_radius = 0.0;
 	vec2 pcss_cs = vec2(1.0, 0.0);
 	if (sc_use_directional_soft_shadows()) {
 		float diameter = abs(directional_lights.data[i].softshadow_angle);
 		if (diameter > 0.0) {
-			cone_radius = diameter / (1.0 + sqrt(1.0 + diameter * diameter)) * directional_lights.data[i].soft_shadow_scale;
+			cone_radius = diameter / (1.0 + sqrt(1.0 + diameter * diameter)) * soft_scale;
 			if (cone_radius > 0.0) {
 				float ang = (ange_shadow_ign(gl_FragCoord.xy, taa_frame_count) - 0.5) * 0.5235988;
 				pcss_cs = vec2(cos(ang), sin(ang));
@@ -232,14 +239,13 @@ float ange_eval_directional_pssm_shadow(uint i, vec3 vertex, vec3 bias_normal, f
 			pssm_coord,
 			cascade_uv_scale,
 			cascade_z_range,
-			directional_lights.data[i].shadow_split_offsets,
+			split_offsets,
 			cone_radius,
-			directional_lights.data[i].soft_shadow_scale,
+			soft_scale,
 			pcss_cs, directional_lights.data[i].atlas_tile, cascade);
 
 	// Repeated split offsets mark the last physical map in one- and two-cascade atlases.
-	float split_end = directional_lights.data[i].shadow_split_offsets[cascade];
-	if (sc_directional_light_blend_split(i) && split_end < directional_lights.data[i].shadow_split_offsets.w && depth_z > 0.9 * split_end) {
+	if (sc_directional_light_blend_split(i) && split_end < split_offsets.w && depth_z > 0.9 * split_end) {
 		vec4 v = vec4(vertex, 1.0);
 		vec3 next_coord;
 		vec2 next_uv_scale;
@@ -261,7 +267,7 @@ float ange_eval_directional_pssm_shadow(uint i, vec3 vertex, vec3 bias_normal, f
 			next_z_range = directional_lights.data[i].shadow_z_range.w;
 		}
 		float next_shadow = ange_sample_directional_pcss(directional_shadow_atlas, next_coord, next_uv_scale, next_z_range,
-				directional_lights.data[i].shadow_split_offsets, cone_radius, directional_lights.data[i].soft_shadow_scale,
+				split_offsets, cone_radius, soft_scale,
 				pcss_cs, directional_lights.data[i].atlas_tile, cascade + 1u);
 		shadow = mix(shadow, next_shadow, smoothstep(0.9 * split_end, split_end, depth_z));
 	}

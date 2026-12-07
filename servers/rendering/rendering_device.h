@@ -674,8 +674,8 @@ private:
 		}
 	};
 
-	static RDD::RenderPassID _render_pass_create(RenderingDeviceDriver *p_driver, const Vector<AttachmentFormat> &p_attachments, const Vector<FramebufferPass> &p_passes, VectorView<RDD::AttachmentLoadOp> p_load_ops, VectorView<RDD::AttachmentStoreOp> p_store_ops, uint32_t p_view_count = 1, VRSMethod p_vrs_method = VRS_METHOD_NONE, int32_t p_vrs_attachment = -1, Size2i p_vrs_texel_size = Size2i(), Vector<TextureSamples> *r_samples = nullptr);
-	static RDD::RenderPassID _render_pass_create_from_graph(RenderingDeviceDriver *p_driver, VectorView<RDD::AttachmentLoadOp> p_load_ops, VectorView<RDD::AttachmentStoreOp> p_store_ops, void *p_user_data);
+	static RDD::RenderPassID _render_pass_create(RenderingDeviceDriver *p_driver, const Vector<AttachmentFormat> &p_attachments, const Vector<FramebufferPass> &p_passes, VectorView<RDD::AttachmentLoadOp> p_load_ops, VectorView<RDD::AttachmentStoreOp> p_store_ops, uint32_t p_view_count = 1, VRSMethod p_vrs_method = VRS_METHOD_NONE, int32_t p_vrs_attachment = -1, Size2i p_vrs_texel_size = Size2i(), Vector<TextureSamples> *r_samples = nullptr, VectorView<RDD::AttachmentLoadOp> p_stencil_load_ops = VectorView<RDD::AttachmentLoadOp>(), VectorView<RDD::AttachmentStoreOp> p_stencil_store_ops = VectorView<RDD::AttachmentStoreOp>());
+	static RDD::RenderPassID _render_pass_create_from_graph(RenderingDeviceDriver *p_driver, VectorView<RDD::AttachmentLoadOp> p_load_ops, VectorView<RDD::AttachmentStoreOp> p_store_ops, VectorView<RDD::AttachmentLoadOp> p_stencil_load_ops, VectorView<RDD::AttachmentStoreOp> p_stencil_store_ops, void *p_user_data);
 
 	// This is a cache and it's never freed, it ensures
 	// IDs for a given format are always unique.
@@ -1170,6 +1170,8 @@ private:
 		Vector<RID> acceleration_structures; // Used for validation.
 		InvalidationCallback invalidated_callback = nullptr;
 		void *invalidated_callback_userdata = nullptr;
+		uint64_t last_draw_list_usage_epoch = 0;
+		uint64_t last_compute_list_usage_epoch = 0;
 	};
 
 	RID_Owner<UniformSet, true> uniform_set_owner;
@@ -1496,6 +1498,7 @@ private:
 	};
 
 	DrawList draw_list;
+	uint64_t draw_list_usage_epoch = 0;
 	uint32_t draw_list_subpass_count = 0;
 #ifdef DEBUG_ENABLED
 	FramebufferFormatID draw_list_framebuffer_format = INVALID_ID;
@@ -1672,6 +1675,10 @@ private:
 
 	ComputeList compute_list;
 	ComputeList::State compute_list_barrier_state;
+	uint64_t compute_list_usage_epoch = 0;
+	bool compute_list_barrier_pipeline_pending = false;
+	bool compute_list_barrier_pc_pending = false;
+	void _compute_list_flush_barrier_restore(ComputeListID p_list, bool p_flush_pc);
 
 public:
 	ComputeListID compute_list_begin();

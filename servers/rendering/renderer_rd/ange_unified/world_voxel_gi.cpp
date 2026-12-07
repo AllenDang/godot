@@ -28,6 +28,8 @@ static_assert(sizeof(VoxelParams) == 64 && sizeof(VoxelLight) == 80);
 void WorldVoxelGI::allocate_volume(Volume &r_volume) {
 	RD *rd = RD::get_singleton();
 	r_volume.geometry = rd->storage_buffer_create(GEOMETRY_BYTES);
+	rd->buffer_clear(r_volume.geometry, 0, GEOMETRY_BYTES);
+	r_volume.geometry_dirty = false;
 	r_volume.params = rd->uniform_buffer_create(sizeof(VoxelParams));
 	RD::TextureFormat tf;
 	tf.texture_type = RD::TEXTURE_TYPE_3D;
@@ -79,6 +81,9 @@ void WorldVoxelGI::initialize(bool p_array_sky) {
 #endif
 	boundary_shader.initialize(ray_variants, boundary_defines, {}, { ShaderRD::DynamicBuffer::encode(0, 0) });
 	boundary_version = boundary_shader.version_create();
+	clear_shader.initialize(variants);
+	clear_version = clear_shader.version_create();
+	clear_pipeline = rd->compute_pipeline_create(clear_shader.version_get_shader(clear_version, 0));
 	light_shader.initialize(variants);
 	light_version = light_shader.version_create();
 	light_pipeline = rd->compute_pipeline_create(light_shader.version_get_shader(light_version, 0));
@@ -128,12 +133,13 @@ void WorldVoxelGI::free() {
 			rd->free_rid(volume.probes);
 		}
 	}
-	for (RID id : { framebuffer, raster_target, lights, lit_faces, incident, ray_hits, boundary_radiance, boundary_pipeline, sampler, light_pipeline, bounce_pipeline, trace_pipeline, probe_pipeline, cached_gather_pipeline }) {
+	for (RID id : { framebuffer, raster_target, lights, lit_faces, incident, ray_hits, boundary_radiance, boundary_pipeline, clear_pipeline, sampler, light_pipeline, bounce_pipeline, trace_pipeline, probe_pipeline, cached_gather_pipeline }) {
 		if (id.is_valid()) {
 			rd->free_rid(id);
 		}
 	}
 	boundary_shader.version_free(boundary_version);
+	clear_shader.version_free(clear_version);
 	bounce_shader.version_free(bounce_version);
 	light_shader.version_free(light_version);
 	trace_shader.version_free(trace_version);
@@ -154,22 +160,40 @@ AABB WorldVoxelGI::request_region(ObjectID p_owner, RID p_scenario, RID p_enviro
 	// walking camera can use its completed world-space grid during the refresh.
 	const bool immediate = !valid || !same_view || shift[shift.max_axis_index()] >= size.y * 0.25f;
 	// First-hit traversal is substantially heavier than the three cached gathers.
-	// Schedule up to four Z slabs, with time for the dependent scatters at the end.
-	const uint32_t frames = immediate ? 1u : CLAMP(p_refresh_frames, 1u, 4u);
-	groups_per_frame = Math::division_round_up(uint32_t(PROBE_GROUPS_Z), frames);
-	defer_scatter = !immediate && p_refresh_frames > 4;
-	if (!immediate && p_refresh_frames > 1 && next_group_z >= 0) {
+	// When p_refresh_frames >= 6, amortize across the full double-buffered window:
+	// Frame 0 = voxel capture + sky boundary only; middle frames = light + Z-slab trace/probe;
+	// final 3 frames = 1 bounce per frame (publishing on bounce 3). Immediate builds stay 1-frame.
+	const bool in_flight = next_group_z >= 0 || pending_bounce > 0;
+	if (!immediate && p_refresh_frames > 1 && in_flight) {
 		return AABB();
 	}
-	if (!immediate && next_group_z < 0 && next == volumes[published].bounds && p_frame - last_refresh < p_refresh_frames) {
+	if (!immediate && !in_flight && next == volumes[published].bounds && p_frame - last_refresh < p_refresh_frames) {
 		return AABB();
 	}
-	building = frames == 1 ? published : 1 - published;
+	const bool full_amortize = !immediate && p_refresh_frames >= 6u;
+	uint32_t frames = 1u;
+	if (full_amortize) {
+		const uint32_t trace_frames = CLAMP(p_refresh_frames - 4u, 1u, uint32_t(PROBE_GROUPS_Z));
+		frames = trace_frames;
+		groups_per_frame = Math::division_round_up(uint32_t(PROBE_GROUPS_Z), trace_frames);
+		defer_scatter = false;
+		defer_integrate = true;
+		split_bounces = true;
+	} else {
+		frames = immediate ? 1u : CLAMP(p_refresh_frames, 1u, 4u);
+		groups_per_frame = Math::division_round_up(uint32_t(PROBE_GROUPS_Z), frames);
+		defer_scatter = !immediate && p_refresh_frames > 4;
+		defer_integrate = false;
+		split_bounces = false;
+	}
+	building = (immediate || (!full_amortize && frames == 1u)) ? published : 1 - published;
 	if (building == published) {
 		valid = false;
 	}
 	volumes[building].bounds = next;
 	next_group_z = -1;
+	pending_bounce = 0;
+	capture_defer_pending = false;
 	owner = p_owner;
 	scenario = p_scenario;
 	environment = p_environment;
@@ -185,10 +209,27 @@ void WorldVoxelGI::begin_capture(const RenderDataRD *p_data, const Vector3 &p_su
 		allocate_volume(volume);
 	}
 	next_group_z = 0;
+	pending_bounce = 0;
+	capture_defer_pending = defer_integrate;
 	last_step_frame = UINT64_MAX;
 	volume.reflection_atlas = p_data->reflection_atlas;
 	volume.region_layers = p_data->render_sdfgi_regions[0].world_region_layers;
-	rd->buffer_clear(volume.geometry, 0, GEOMETRY_BYTES);
+	if (volume.geometry_dirty) {
+		RID clear_set = UniformSetCacheRD::get_singleton()->get_cache(clear_shader.version_get_shader(clear_version, 0), 0,
+				RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 0, volume.geometry));
+		RD::ComputeListID cl = rd->compute_list_begin();
+		rd->compute_list_bind_compute_pipeline(cl, clear_pipeline);
+		rd->compute_list_bind_uniform_set(cl, clear_set, 0);
+		const uint32_t pc_cells[4] = { 0u, 0u, 0u, 0u };
+		rd->compute_list_set_push_constant(cl, pc_cells, sizeof(pc_cells));
+		rd->compute_list_dispatch(cl, 16, 8, 16);
+		rd->compute_list_add_barrier(cl);
+		const uint32_t pc_bricks[4] = { 1u, 0u, 0u, 0u };
+		rd->compute_list_set_push_constant(cl, pc_bricks, sizeof(pc_bricks));
+		rd->compute_list_dispatch(cl, 1, 1, 1);
+		rd->compute_list_end();
+	}
+	volume.geometry_dirty = true;
 	VoxelParams gpu = {};
 	for (int k = 0; k < 3; k++) {
 		gpu.origin_scale[k] = volume.bounds.position[k];
@@ -283,10 +324,14 @@ void WorldVoxelGI::update_boundary(RID p_camera, RID p_sky, RID p_next_sky) {
 }
 
 void WorldVoxelGI::integrate(uint64_t p_frame) {
-	if (next_group_z < 0 || last_step_frame == p_frame) {
+	if ((next_group_z < 0 && pending_bounce == 0) || last_step_frame == p_frame) {
 		return;
 	}
 	last_step_frame = p_frame;
+	if (capture_defer_pending) {
+		capture_defer_pending = false;
+		return;
+	}
 	const Volume &volume = volumes[building];
 	RD *rd = RD::get_singleton();
 	auto *cache = UniformSetCacheRD::get_singleton();
@@ -343,18 +388,37 @@ void WorldVoxelGI::integrate(uint64_t p_frame) {
 		}
 		dispatch(probe_pipeline, gather, 32, true, false, next_group_z * 4, groups * 4);
 		next_group_z += groups;
-		if (next_group_z < PROBE_GROUPS_Z || (defer_scatter && !share_scatter_frame)) {
+		if (next_group_z < PROBE_GROUPS_Z) {
+			return;
+		}
+		if (split_bounces) {
+			pending_bounce = 1;
+			return;
+		}
+		if (defer_scatter && !share_scatter_frame) {
 			return;
 		}
 	} else if (next_group_z == 0) {
 		dispatch(light_pipeline, light_set, 64);
 	}
-	for (int bounce = 1; bounce < 4; bounce++) {
+	if (split_bounces && pending_bounce > 0) {
+		const int bounce = pending_bounce;
 		dispatch(bounce_pipeline, reflect, 64);
 		dispatch(cached_gather_pipeline.is_valid() ? cached_gather_pipeline : probe_pipeline, gather, 32, false, bounce == 3);
+		if (bounce < 3) {
+			pending_bounce = bounce + 1;
+			return;
+		}
+		pending_bounce = 0;
+	} else {
+		for (int bounce = 1; bounce < 4; bounce++) {
+			dispatch(bounce_pipeline, reflect, 64);
+			dispatch(cached_gather_pipeline.is_valid() ? cached_gather_pipeline : probe_pipeline, gather, 32, false, bounce == 3);
+		}
 	}
 	published = building;
 	valid = true;
 	next_group_z = -1;
+	pending_bounce = 0;
 }
 } // namespace RendererSceneRenderImplementation

@@ -358,16 +358,50 @@ void RenderingDeviceGraph::_check_discardable_attachment_dependency(ResourceTrac
 		return;
 	}
 
-	// Check if the command is a a draw list that clears the attachment completely. If it is, we don't need to modify the previous draw list.
+	bool needs_depth_or_color_store = true;
+	bool needs_stencil_store = false;
+
+	// Determine whether the dependent command needs color/depth and/or stencil contents from the previous draw pass.
 	uint32_t command_offset = command_data_offsets[p_command_index];
-	RecordedDrawListCommand *draw_list_command = reinterpret_cast<RecordedDrawListCommand *>(&command_data[command_offset]);
-	if (draw_list_command->type == RecordedCommand::TYPE_DRAW_LIST) {
+	RecordedCommand *next_command = reinterpret_cast<RecordedCommand *>(&command_data[command_offset]);
+	if (next_command->type == RecordedCommand::TYPE_DRAW_LIST) {
+		RecordedDrawListCommand *draw_list_command = static_cast<RecordedDrawListCommand *>(next_command);
 		ResourceTracker **trackers = draw_list_command->trackers();
+		bool found_as_attachment = false;
 		for (uint32_t i = 0; i < draw_list_command->trackers_count; i++) {
-			if (trackers[i] == p_resource_tracker && draw_list_command->load_ops()[i] == RDD::ATTACHMENT_LOAD_OP_CLEAR) {
-				return;
+			if (trackers[i] == p_resource_tracker) {
+				found_as_attachment = true;
+				if (draw_list_command->load_ops()[i] == RDD::ATTACHMENT_LOAD_OP_CLEAR || draw_list_command->load_ops()[i] == RDD::ATTACHMENT_LOAD_OP_DONT_CARE) {
+					needs_depth_or_color_store = false;
+				}
+				if (draw_list_command->stencil_load_ops()[i] == RDD::ATTACHMENT_LOAD_OP_LOAD) {
+					needs_stencil_store = true;
+				}
+				break;
+			} else if (trackers[i] != nullptr && trackers[i]->parent == p_resource_tracker) {
+				found_as_attachment = true;
+				if (draw_list_command->stencil_load_ops()[i] == RDD::ATTACHMENT_LOAD_OP_LOAD) {
+					needs_stencil_store = true;
+				}
 			}
 		}
+		if (!found_as_attachment) {
+			needs_depth_or_color_store = true;
+			needs_stencil_store = false;
+		}
+	} else if (next_command->type == RecordedCommand::TYPE_TEXTURE_COPY ||
+			next_command->type == RecordedCommand::TYPE_TEXTURE_GET_DATA ||
+			next_command->type == RecordedCommand::TYPE_TEXTURE_RESOLVE) {
+		needs_depth_or_color_store = true;
+		needs_stencil_store = true;
+	} else {
+		// Compute/raytracing/shader sampling only reads color or depth aspect, never stencil.
+		needs_depth_or_color_store = true;
+		needs_stencil_store = false;
+	}
+
+	if (!needs_depth_or_color_store && !needs_stencil_store) {
+		return;
 	}
 
 	// Check if the previous command is a draw list.
@@ -377,11 +411,16 @@ void RenderingDeviceGraph::_check_discardable_attachment_dependency(ResourceTrac
 		return;
 	}
 
-	// Search for the tracker inside the draw list command and modify the store operation accordingly.
+	// Search for the tracker inside the draw list command and promote the required store operation(s).
 	ResourceTracker **trackers = previous_draw_list_command->trackers();
 	for (uint32_t i = 0; i < previous_draw_list_command->trackers_count; i++) {
 		if (trackers[i] == p_resource_tracker) {
-			previous_draw_list_command->store_ops()[i] = RDD::ATTACHMENT_STORE_OP_STORE;
+			if (needs_depth_or_color_store) {
+				previous_draw_list_command->store_ops()[i] = RDD::ATTACHMENT_STORE_OP_STORE;
+			}
+			if (needs_stencil_store) {
+				previous_draw_list_command->stencil_store_ops()[i] = RDD::ATTACHMENT_STORE_OP_STORE;
+			}
 			return;
 		}
 	}
@@ -932,23 +971,29 @@ void RenderingDeviceGraph::_run_compute_list_command(RDD::CommandBufferID p_comm
 void RenderingDeviceGraph::_get_draw_list_render_pass_and_framebuffer(const RecordedDrawListCommand *p_draw_list_command, RDD::RenderPassID &r_render_pass, RDD::FramebufferID &r_framebuffer) {
 	DEV_ASSERT(p_draw_list_command->trackers_count <= 21 && "Max number of attachments that can be encoded into the key.");
 
-	// Build a unique key from the load and store ops for each attachment.
+	// Build a unique key from the load/store and stencil load/store ops for each attachment.
 	const RDD::AttachmentLoadOp *load_ops = p_draw_list_command->load_ops();
 	const RDD::AttachmentStoreOp *store_ops = p_draw_list_command->store_ops();
-	uint64_t key = 0;
+	const RDD::AttachmentLoadOp *stencil_load_ops = p_draw_list_command->stencil_load_ops();
+	const RDD::AttachmentStoreOp *stencil_store_ops = p_draw_list_command->stencil_store_ops();
+	FramebufferStorageKey key;
 	for (uint32_t i = 0; i < p_draw_list_command->trackers_count; i++) {
-		key |= uint64_t(load_ops[i]) << (i * 3);
-		key |= uint64_t(store_ops[i]) << (i * 3 + 2);
+		key.ops |= uint64_t(load_ops[i]) << (i * 3);
+		key.ops |= uint64_t(store_ops[i]) << (i * 3 + 2);
+		key.stencil_ops |= uint64_t(stencil_load_ops[i]) << (i * 3);
+		key.stencil_ops |= uint64_t(stencil_store_ops[i]) << (i * 3 + 2);
 	}
 
 	// Check the storage map if the render pass and the framebuffer needs to be created.
 	FramebufferCache *framebuffer_cache = p_draw_list_command->framebuffer_cache;
-	HashMap<uint64_t, FramebufferStorage>::Iterator it = framebuffer_cache->storage_map.find(key);
+	HashMap<FramebufferStorageKey, FramebufferStorage, FramebufferStorageKeyHasher>::Iterator it = framebuffer_cache->storage_map.find(key);
 	if (it == framebuffer_cache->storage_map.end()) {
 		FramebufferStorage storage;
 		VectorView<RDD::AttachmentLoadOp> load_ops_view(load_ops, p_draw_list_command->trackers_count);
 		VectorView<RDD::AttachmentStoreOp> store_ops_view(store_ops, p_draw_list_command->trackers_count);
-		storage.render_pass = render_pass_creation_function(driver, load_ops_view, store_ops_view, framebuffer_cache->render_pass_creation_user_data);
+		VectorView<RDD::AttachmentLoadOp> stencil_load_ops_view(stencil_load_ops, p_draw_list_command->trackers_count);
+		VectorView<RDD::AttachmentStoreOp> stencil_store_ops_view(stencil_store_ops, p_draw_list_command->trackers_count);
+		storage.render_pass = render_pass_creation_function(driver, load_ops_view, store_ops_view, stencil_load_ops_view, stencil_store_ops_view, framebuffer_cache->render_pass_creation_user_data);
 		ERR_FAIL_COND(!storage.render_pass);
 
 		storage.framebuffer = driver->framebuffer_create(storage.render_pass, framebuffer_cache->textures, framebuffer_cache->width, framebuffer_cache->height);
@@ -1078,7 +1123,7 @@ void RenderingDeviceGraph::_run_draw_list_command(RDD::CommandBufferID p_command
 	}
 }
 
-void RenderingDeviceGraph::_add_draw_list_begin(FramebufferCache *p_framebuffer_cache, RDD::RenderPassID p_render_pass, RDD::FramebufferID p_framebuffer, Rect2i p_region, VectorView<AttachmentOperation> p_attachment_operations, VectorView<RDD::RenderPassClearValue> p_attachment_clear_values, BitField<RDD::PipelineStageBits> p_stages, uint32_t p_breadcrumb, bool p_split_cmd_buffer) {
+void RenderingDeviceGraph::_add_draw_list_begin(FramebufferCache *p_framebuffer_cache, RDD::RenderPassID p_render_pass, RDD::FramebufferID p_framebuffer, Rect2i p_region, VectorView<AttachmentOperation> p_attachment_operations, VectorView<AttachmentOperation> p_attachment_stencil_operations, VectorView<RDD::RenderPassClearValue> p_attachment_clear_values, BitField<RDD::PipelineStageBits> p_stages, uint32_t p_breadcrumb, bool p_split_cmd_buffer) {
 	DEV_ASSERT(p_attachment_operations.size() == p_attachment_clear_values.size());
 
 	draw_instruction_list.clear();
@@ -1089,10 +1134,13 @@ void RenderingDeviceGraph::_add_draw_list_begin(FramebufferCache *p_framebuffer_
 	draw_instruction_list.region = p_region;
 	draw_instruction_list.stages = p_stages;
 	draw_instruction_list.attachment_operations.resize(p_attachment_operations.size());
+	draw_instruction_list.attachment_stencil_operations.resize(p_attachment_operations.size());
 	draw_instruction_list.attachment_clear_values.resize(p_attachment_clear_values.size());
 
+	const bool has_stencil_ops = p_attachment_stencil_operations.size() == p_attachment_operations.size();
 	for (uint32_t i = 0; i < p_attachment_operations.size(); i++) {
 		draw_instruction_list.attachment_operations[i] = p_attachment_operations[i];
+		draw_instruction_list.attachment_stencil_operations[i] = has_stencil_ops ? p_attachment_stencil_operations[i] : p_attachment_operations[i];
 		draw_instruction_list.attachment_clear_values[i] = p_attachment_clear_values[i];
 	}
 
@@ -2159,6 +2207,9 @@ void RenderingDeviceGraph::add_compute_list_usages(VectorView<ResourceTracker *>
 }
 
 void RenderingDeviceGraph::add_compute_list_end() {
+	if (compute_instruction_list.data.is_empty()) {
+		return;
+	}
 	int32_t command_index;
 	uint32_t instruction_data_size = compute_instruction_list.data.size();
 	uint32_t command_size = sizeof(RecordedComputeListCommand) + instruction_data_size;
@@ -2170,12 +2221,12 @@ void RenderingDeviceGraph::add_compute_list_end() {
 	_add_command_to_graph(compute_instruction_list.command_trackers.ptr(), compute_instruction_list.command_tracker_usages.ptr(), compute_instruction_list.command_trackers.size(), command_index, command);
 }
 
-void RenderingDeviceGraph::add_draw_list_begin(FramebufferCache *p_framebuffer_cache, Rect2i p_region, VectorView<AttachmentOperation> p_attachment_operations, VectorView<RDD::RenderPassClearValue> p_attachment_clear_values, BitField<RDD::PipelineStageBits> p_stages, uint32_t p_breadcrumb, bool p_split_cmd_buffer) {
-	_add_draw_list_begin(p_framebuffer_cache, RDD::RenderPassID(), RDD::FramebufferID(), p_region, p_attachment_operations, p_attachment_clear_values, p_stages, p_breadcrumb, p_split_cmd_buffer);
+void RenderingDeviceGraph::add_draw_list_begin(FramebufferCache *p_framebuffer_cache, Rect2i p_region, VectorView<AttachmentOperation> p_attachment_operations, VectorView<RDD::RenderPassClearValue> p_attachment_clear_values, BitField<RDD::PipelineStageBits> p_stages, uint32_t p_breadcrumb, bool p_split_cmd_buffer, VectorView<AttachmentOperation> p_attachment_stencil_operations) {
+	_add_draw_list_begin(p_framebuffer_cache, RDD::RenderPassID(), RDD::FramebufferID(), p_region, p_attachment_operations, p_attachment_stencil_operations, p_attachment_clear_values, p_stages, p_breadcrumb, p_split_cmd_buffer);
 }
 
-void RenderingDeviceGraph::add_draw_list_begin(RDD::RenderPassID p_render_pass, RDD::FramebufferID p_framebuffer, Rect2i p_region, VectorView<AttachmentOperation> p_attachment_operations, VectorView<RDD::RenderPassClearValue> p_attachment_clear_values, BitField<RDD::PipelineStageBits> p_stages, uint32_t p_breadcrumb, bool p_split_cmd_buffer) {
-	_add_draw_list_begin(nullptr, p_render_pass, p_framebuffer, p_region, p_attachment_operations, p_attachment_clear_values, p_stages, p_breadcrumb, p_split_cmd_buffer);
+void RenderingDeviceGraph::add_draw_list_begin(RDD::RenderPassID p_render_pass, RDD::FramebufferID p_framebuffer, Rect2i p_region, VectorView<AttachmentOperation> p_attachment_operations, VectorView<RDD::RenderPassClearValue> p_attachment_clear_values, BitField<RDD::PipelineStageBits> p_stages, uint32_t p_breadcrumb, bool p_split_cmd_buffer, VectorView<AttachmentOperation> p_attachment_stencil_operations) {
+	_add_draw_list_begin(nullptr, p_render_pass, p_framebuffer, p_region, p_attachment_operations, p_attachment_stencil_operations, p_attachment_clear_values, p_stages, p_breadcrumb, p_split_cmd_buffer);
 }
 
 void RenderingDeviceGraph::add_draw_list_bind_index_buffer(RDD::BufferID p_buffer, RDD::IndexBufferFormat p_format, uint32_t p_offset) {
@@ -2370,7 +2421,7 @@ void RenderingDeviceGraph::add_draw_list_end() {
 	int32_t command_index;
 	uint32_t clear_values_size = sizeof(RDD::RenderPassClearValue) * draw_instruction_list.attachment_clear_values.size();
 	uint32_t trackers_count = framebuffer_cache != nullptr ? framebuffer_cache->trackers.size() : 0;
-	uint32_t trackers_and_ops_size = (sizeof(ResourceTracker *) + sizeof(RDD::AttachmentLoadOp) + sizeof(RDD::AttachmentStoreOp)) * trackers_count;
+	uint32_t trackers_and_ops_size = (sizeof(ResourceTracker *) + 2 * sizeof(RDD::AttachmentLoadOp) + 2 * sizeof(RDD::AttachmentStoreOp)) * trackers_count;
 	uint32_t instruction_data_size = draw_instruction_list.data.size();
 	uint32_t command_size = sizeof(RecordedDrawListCommand) + clear_values_size + trackers_and_ops_size + instruction_data_size;
 	RecordedDrawListCommand *command = static_cast<RecordedDrawListCommand *>(_allocate_command(command_size, command_index));
@@ -2391,30 +2442,49 @@ void RenderingDeviceGraph::add_draw_list_end() {
 
 	// Initialize the load and store operations to their default behaviors. The store behavior will be modified if a command depends on the result of this render pass.
 	uint32_t attachment_op_count = draw_instruction_list.attachment_operations.size();
+	uint32_t attachment_stencil_op_count = draw_instruction_list.attachment_stencil_operations.size();
 	ResourceTracker **trackers = command->trackers();
 	RDD::AttachmentLoadOp *load_ops = command->load_ops();
 	RDD::AttachmentStoreOp *store_ops = command->store_ops();
+	RDD::AttachmentLoadOp *stencil_load_ops = command->stencil_load_ops();
+	RDD::AttachmentStoreOp *stencil_store_ops = command->stencil_store_ops();
 	for (uint32_t i = 0; i < command->trackers_count; i++) {
 		ResourceTracker *resource_tracker = framebuffer_cache->trackers[i];
 		if (resource_tracker != nullptr) {
+			bool resource_was_modified_this_frame = false;
+			if (resource_tracker->is_discardable) {
+				bool resource_has_parent = resource_tracker->parent != nullptr;
+				ResourceTracker *search_tracker = resource_has_parent ? resource_tracker->parent : resource_tracker;
+				search_tracker->reset_if_outdated(tracking_frame);
+				resource_was_modified_this_frame = search_tracker->write_command_or_list_index >= 0;
+			}
 			if (i < command->clear_values_count && i < attachment_op_count && draw_instruction_list.attachment_operations[i] == ATTACHMENT_OPERATION_CLEAR) {
 				load_ops[i] = RDD::ATTACHMENT_LOAD_OP_CLEAR;
 			} else if (i < attachment_op_count && draw_instruction_list.attachment_operations[i] == ATTACHMENT_OPERATION_IGNORE) {
 				load_ops[i] = RDD::ATTACHMENT_LOAD_OP_DONT_CARE;
 			} else if (resource_tracker->is_discardable) {
-				bool resource_has_parent = resource_tracker->parent != nullptr;
-				ResourceTracker *search_tracker = resource_has_parent ? resource_tracker->parent : resource_tracker;
-				search_tracker->reset_if_outdated(tracking_frame);
-				bool resource_was_modified_this_frame = search_tracker->write_command_or_list_index >= 0;
 				load_ops[i] = resource_was_modified_this_frame ? RDD::ATTACHMENT_LOAD_OP_LOAD : RDD::ATTACHMENT_LOAD_OP_DONT_CARE;
 			} else {
 				load_ops[i] = RDD::ATTACHMENT_LOAD_OP_LOAD;
 			}
 
+			if (i < command->clear_values_count && i < attachment_stencil_op_count && draw_instruction_list.attachment_stencil_operations[i] == ATTACHMENT_OPERATION_CLEAR) {
+				stencil_load_ops[i] = RDD::ATTACHMENT_LOAD_OP_CLEAR;
+			} else if (i < attachment_stencil_op_count && draw_instruction_list.attachment_stencil_operations[i] == ATTACHMENT_OPERATION_IGNORE) {
+				stencil_load_ops[i] = RDD::ATTACHMENT_LOAD_OP_DONT_CARE;
+			} else if (resource_tracker->is_discardable) {
+				stencil_load_ops[i] = resource_was_modified_this_frame ? RDD::ATTACHMENT_LOAD_OP_LOAD : RDD::ATTACHMENT_LOAD_OP_DONT_CARE;
+			} else {
+				stencil_load_ops[i] = RDD::ATTACHMENT_LOAD_OP_LOAD;
+			}
+
 			store_ops[i] = resource_tracker->is_discardable ? RDD::ATTACHMENT_STORE_OP_DONT_CARE : RDD::ATTACHMENT_STORE_OP_STORE;
+			stencil_store_ops[i] = resource_tracker->is_discardable ? RDD::ATTACHMENT_STORE_OP_DONT_CARE : RDD::ATTACHMENT_STORE_OP_STORE;
 		} else {
 			load_ops[i] = RDD::ATTACHMENT_LOAD_OP_DONT_CARE;
 			store_ops[i] = RDD::ATTACHMENT_STORE_OP_DONT_CARE;
+			stencil_load_ops[i] = RDD::ATTACHMENT_LOAD_OP_DONT_CARE;
+			stencil_store_ops[i] = RDD::ATTACHMENT_STORE_OP_DONT_CARE;
 		}
 
 		trackers[i] = resource_tracker;
@@ -2869,7 +2939,7 @@ void RenderingDeviceGraph::framebuffer_cache_free(RDD *p_driver, FramebufferCach
 		return;
 	}
 
-	for (KeyValue<uint64_t, FramebufferStorage> &E : p_cache->storage_map) {
+	for (KeyValue<FramebufferStorageKey, FramebufferStorage> &E : p_cache->storage_map) {
 		p_driver->framebuffer_free(E.value.framebuffer);
 		p_driver->render_pass_free(E.value.render_pass);
 	}

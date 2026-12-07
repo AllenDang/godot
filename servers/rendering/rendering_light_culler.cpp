@@ -205,13 +205,11 @@ bool RenderingLightCuller::cull_directional_light(const RendererSceneCull::Insta
 
 	LightCullPlanes &cull_planes = data.directional_cull_planes[p_directional_light_id].planes[p_cascade];
 
-	Vector3 mins = Vector3(p_bound.bounds[0], p_bound.bounds[1], p_bound.bounds[2]);
-	Vector3 maxs = Vector3(p_bound.bounds[3], p_bound.bounds[4], p_bound.bounds[5]);
-	AABB bb(mins, maxs - mins);
-
-	real_t r_min, r_max;
+	const real_t *b = p_bound.bounds;
 	for (int p = 0; p < cull_planes.num_cull_planes; p++) {
-		bb.project_range_in_plane(cull_planes.cull_planes[p], r_min, r_max);
+		const Plane &plane = cull_planes.cull_planes[p];
+		const uint32_t *s = cull_planes.plane_signs[p];
+		const real_t r_min = plane.normal.x * b[s[0]] + plane.normal.y * b[s[1]] + plane.normal.z * b[s[2]] - plane.d;
 		if (r_min > 0.0f) {
 #ifdef LIGHT_CULLER_DEBUG_DIRECTIONAL_LIGHT
 			cull_planes.rejected_count++;
@@ -253,16 +251,24 @@ void RenderingLightCuller::cull_regular_light(PagedArray<RendererSceneCull::Inst
 		}
 #endif
 
-		real_t r_min, r_max;
+		const real_t b[6] = {
+			bb.position.x,
+			bb.position.y,
+			bb.position.z,
+			bb.position.x + bb.size.x,
+			bb.position.y + bb.size.y,
+			bb.position.z + bb.size.z,
+		};
 		bool show = true;
 
 		for (int p = 0; p < data.regular_cull_planes.num_cull_planes; p++) {
-			// As we only need r_min, could this be optimized?
-			bb.project_range_in_plane(data.regular_cull_planes.cull_planes[p], r_min, r_max);
+			const Plane &plane = data.regular_cull_planes.cull_planes[p];
+			const uint32_t *s = data.regular_cull_planes.plane_signs[p];
+			const real_t r_min = plane.normal.x * b[s[0]] + plane.normal.y * b[s[1]] + plane.normal.z * b[s[2]] - plane.d;
 
 #ifdef LIGHT_CULLER_DEBUG_LOGGING
 			if (is_logging()) {
-				print_line("\tplane " + itos(p) + " : " + String(data.regular_cull_planes.cull_planes[p]) + " r_min " + String(Variant(r_min)) + " r_max " + String(Variant(r_max)));
+				print_line("\tplane " + itos(p) + " : " + String(plane) + " r_min " + String(Variant(r_min)));
 			}
 #endif
 
@@ -297,7 +303,11 @@ void RenderingLightCuller::cull_regular_light(PagedArray<RendererSceneCull::Inst
 
 void RenderingLightCuller::LightCullPlanes::add_cull_plane(const Plane &p) {
 	ERR_FAIL_COND(num_cull_planes >= MAX_CULL_PLANES);
-	cull_planes[num_cull_planes++] = p;
+	const int idx = num_cull_planes++;
+	cull_planes[idx] = p;
+	plane_signs[idx][0] = p.normal.x > 0 ? 0u : 3u;
+	plane_signs[idx][1] = p.normal.y > 0 ? 1u : 4u;
+	plane_signs[idx][2] = p.normal.z > 0 ? 2u : 5u;
 }
 
 // Directional lights are different to points, as the origin is infinitely in the distance, so the plane third

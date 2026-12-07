@@ -1145,6 +1145,20 @@ void main() {
 #endif
 #endif
 
+#if defined(MODE_VOXEL_CAPTURE)
+	// Dominant-axis test is uniform across every 2x2 triangle quad, so reject non-dominant
+	// projections before executing user fragment texture fetches / material shading.
+	vec3 voxel_world_pos = (inv_view_matrix * vec4(vertex_interp, 1.0)).xyz;
+	vec3 voxel_flat_raw = cross(dFdx(voxel_world_pos), dFdy(voxel_world_pos));
+	float voxel_flat_len2 = dot(voxel_flat_raw, voxel_flat_raw);
+	int voxel_dom_axis = voxel_axis(voxel_flat_raw);
+	int voxel_view_axis = voxel_axis(inv_view_matrix[2].xyz);
+	if (voxel_dom_axis != voxel_view_axis || voxel_flat_len2 <= 0.0) {
+		voxel_dummy = 0.0;
+		return;
+	}
+#endif
+
 	{
 #CODE : FRAGMENT
 	}
@@ -1303,13 +1317,11 @@ void main() {
 #endif // ANGE_SHADE_NORMALS_ACTIVE
 
 #if defined(MODE_VOXEL_CAPTURE)
-	vec3 world_pos = (inv_view_matrix * vec4(vertex_interp, 1)).xyz;
+	vec3 world_pos = voxel_world_pos;
 	vec3 n = normalize(mat3(inv_view_matrix) * vec3(normal_interp));
-	vec3 flat_n = normalize(cross(dFdx(world_pos), dFdy(world_pos)));
-	// Each triangle is represented in its largest orthographic projection.
-	int axis = voxel_axis(flat_n);
-	int view_axis = voxel_axis(inv_view_matrix[2].xyz);
-	if (axis == view_axis) {
+	vec3 flat_n = voxel_flat_raw * inversesqrt(voxel_flat_len2);
+	int axis = voxel_dom_axis;
+	{
 		n = dot(n, flat_n) < 0.0 ? -flat_n : flat_n;
 		vec3 point = (world_pos - voxel_params.origin_scale.xyz) * voxel_params.origin_scale.w;
 		// Put a surface on a cell boundary on the solid side of that boundary.

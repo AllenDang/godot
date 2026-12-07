@@ -2215,9 +2215,24 @@ void RendererSceneCull::_light_instance_setup_directional_shadow(int p_shadow_in
 	const real_t texture_size = use_distribution ? MIN(tile_extent.x, tile_extent.y) : RSG::light_storage->get_directional_light_shadow_size(light->instance);
 
 	cull.shadow_count = p_shadow_index + 1;
-	cull.shadows[p_shadow_index].cascade_count = splits;
-	cull.shadows[p_shadow_index].light_instance = light->instance;
-	cull.shadows[p_shadow_index].caster_mask = RSG::light_storage->light_get_shadow_caster_mask(p_instance->base);
+	Cull::Shadow &cull_shadow = cull.shadows[p_shadow_index];
+	cull_shadow.cascade_count = splits;
+	cull_shadow.light_instance = light->instance;
+	cull_shadow.caster_mask = RSG::light_storage->light_get_shadow_caster_mask(p_instance->base);
+	cull_shadow.ortho_fast_valid = false;
+	const Vector3 light_x_vec = light_transform.basis.get_column(Vector3::AXIS_X).normalized();
+	const Vector3 light_y_vec = light_transform.basis.get_column(Vector3::AXIS_Y).normalized();
+	const Vector3 light_z_vec = light_transform.basis.get_column(Vector3::AXIS_Z).normalized();
+	cull_shadow.axis_normals[0] = light_x_vec;
+	cull_shadow.axis_normals[1] = -light_x_vec;
+	cull_shadow.axis_normals[2] = light_y_vec;
+	cull_shadow.axis_normals[3] = -light_y_vec;
+	cull_shadow.axis_normals[4] = light_z_vec;
+	cull_shadow.axis_normals[5] = -light_z_vec;
+	for (int p = 0; p < 6; p++) {
+		cull_shadow.axis_signs[p] = PlaneSign(Plane(cull_shadow.axis_normals[p], 0));
+	}
+	int valid_cascades = 0;
 
 	for (int i = 0; i < splits; i++) {
 		RENDER_TIMESTAMP("Cull DirectionalLight3D, Split " + itos(i));
@@ -2362,18 +2377,25 @@ void RendererSceneCull::_light_instance_setup_directional_shadow(int p_shadow_in
 
 		//now that we know all ranges, we can proceed to make the light frustum planes, for culling octree
 
-		Vector<Plane> light_frustum_planes;
-		light_frustum_planes.resize(6);
-
-		//right/left
-		light_frustum_planes.write[0] = Plane(x_vec, x_max);
-		light_frustum_planes.write[1] = Plane(-x_vec, -x_min);
-		//top/bottom
-		light_frustum_planes.write[2] = Plane(y_vec, y_max);
-		light_frustum_planes.write[3] = Plane(-y_vec, -y_min);
-		//near/far
-		light_frustum_planes.write[4] = Plane(z_vec, z_max + 1e6);
-		light_frustum_planes.write[5] = Plane(-z_vec, -z_min); // z_min is ok, since casters further than far-light plane are not needed
+		Plane light_frustum_planes[6] = {
+			//right/left
+			Plane(x_vec, x_max),
+			Plane(-x_vec, -x_min),
+			//top/bottom
+			Plane(y_vec, y_max),
+			Plane(-y_vec, -y_min),
+			//near/far
+			Plane(z_vec, z_max + 1e6),
+			Plane(-z_vec, -z_min), // z_min is ok, since casters further than far-light plane are not needed
+		};
+		for (int p = 0; p < 6; p++) {
+			const real_t pd = light_frustum_planes[p].d;
+			cull_shadow.cascade_d[i][p] = pd;
+			if (valid_cascades == 0 || pd > cull_shadow.union_d[p]) {
+				cull_shadow.union_d[p] = pd;
+			}
+		}
+		valid_cascades++;
 
 		// a pre pass will need to be needed to determine the actual z-near to be used
 
@@ -2392,17 +2414,18 @@ void RendererSceneCull::_light_instance_setup_directional_shadow(int p_shadow_in
 			ortho_transform.basis = transform.basis;
 			ortho_transform.origin = x_vec * (x_min_cam + half_x) + y_vec * (y_min_cam + half_y) + z_vec * z_max;
 
-			cull.shadows[p_shadow_index].cascades[i].frustum = Frustum(light_frustum_planes);
-			cull.shadows[p_shadow_index].cascades[i].projection = ortho_camera;
-			cull.shadows[p_shadow_index].cascades[i].transform = ortho_transform;
-			cull.shadows[p_shadow_index].cascades[i].zfar = z_max - z_min_cam;
-			cull.shadows[p_shadow_index].cascades[i].split = distances[i + 1];
-			cull.shadows[p_shadow_index].cascades[i].shadow_texel_size = (use_distribution ? MAX(half_x, half_y) - soft_shadow_expand : radius) * 2.0 / texture_size;
-			cull.shadows[p_shadow_index].cascades[i].bias_scale = (z_max - z_min_cam);
-			cull.shadows[p_shadow_index].cascades[i].range_begin = z_max - z_vec.dot(p_cam_transform.origin);
-			cull.shadows[p_shadow_index].cascades[i].uv_scale = uv_scale;
+			cull_shadow.cascades[i].frustum = Frustum(light_frustum_planes, 6);
+			cull_shadow.cascades[i].projection = ortho_camera;
+			cull_shadow.cascades[i].transform = ortho_transform;
+			cull_shadow.cascades[i].zfar = z_max - z_min_cam;
+			cull_shadow.cascades[i].split = distances[i + 1];
+			cull_shadow.cascades[i].shadow_texel_size = (use_distribution ? MAX(half_x, half_y) - soft_shadow_expand : radius) * 2.0 / texture_size;
+			cull_shadow.cascades[i].bias_scale = (z_max - z_min_cam);
+			cull_shadow.cascades[i].range_begin = z_max - z_vec.dot(p_cam_transform.origin);
+			cull_shadow.cascades[i].uv_scale = uv_scale;
 		}
 	}
+	cull_shadow.ortho_fast_valid = (valid_cascades == splits && splits > 0);
 }
 
 bool RendererSceneCull::_light_instance_update_shadow(Instance *p_instance, const Transform3D p_cam_transform, const Projection &p_cam_projection, bool p_cam_orthogonal, bool p_cam_vaspect, RID p_shadow_atlas, Scenario *p_scenario, float p_screen_mesh_lod_threshold, uint32_t p_visible_layers) {
@@ -3282,16 +3305,48 @@ void RendererSceneCull::_scene_cull(CullData &cull_data, InstanceCullResult &cul
 				const uint32_t base_type = idata.flags & InstanceData::FLAG_BASE_TYPE_MASK;
 				if (((1u << base_type) & RSE::INSTANCE_GEOMETRY_MASK) && (idata.flags & InstanceData::FLAG_CAST_SHADOWS)) {
 					for (uint32_t j = 0; j < cull_data.cull->shadow_count; j++) {
-						if ((LAYER_CHECK & cull_data.cull->shadows[j].caster_mask) == 0) {
+						const Cull::Shadow &shadow = cull_data.cull->shadows[j];
+						if ((LAYER_CHECK & shadow.caster_mask) == 0) {
 							continue;
 						}
-						for (uint32_t k = 0; k < cull_data.cull->shadows[j].cascade_count; k++) {
-							if (!light_culler->cull_directional_light(cull_data.scenario->instance_aabbs[i], j, k)) { // pass the cascade index
+						if (likely(shadow.ortho_fast_valid)) {
+							const real_t *b = cull_data.scenario->instance_aabbs[i].bounds;
+							real_t proj[6];
+							bool in_union = true;
+							for (int p = 0; p < 6; p++) {
+								const uint32_t *s = shadow.axis_signs[p].signs;
+								proj[p] = shadow.axis_normals[p].x * b[s[0]] + shadow.axis_normals[p].y * b[s[1]] + shadow.axis_normals[p].z * b[s[2]];
+								if (proj[p] - shadow.union_d[p] >= 0.0) {
+									in_union = false;
+									break;
+								}
+							}
+							if (!in_union) {
 								continue;
 							}
-							if (IN_FRUSTUM(cull_data.cull->shadows[j].cascades[k].frustum) && VIS_CHECK) {
-								cull_result.directional_shadows[j].cascade_geometry_instances[k].push_back(idata.instance_geometry);
-								mesh_visible = true;
+							for (uint32_t k = 0; k < shadow.cascade_count; k++) {
+								const real_t *cd = shadow.cascade_d[k];
+								if (proj[0] - cd[0] >= 0.0 || proj[1] - cd[1] >= 0.0 || proj[2] - cd[2] >= 0.0 ||
+										proj[3] - cd[3] >= 0.0 || proj[4] - cd[4] >= 0.0 || proj[5] - cd[5] >= 0.0) {
+									continue;
+								}
+								if (!light_culler->cull_directional_light(cull_data.scenario->instance_aabbs[i], j, k)) { // pass the cascade index
+									continue;
+								}
+								if (VIS_CHECK) {
+									cull_result.directional_shadows[j].cascade_geometry_instances[k].push_back(idata.instance_geometry);
+									mesh_visible = true;
+								}
+							}
+						} else {
+							for (uint32_t k = 0; k < shadow.cascade_count; k++) {
+								if (!light_culler->cull_directional_light(cull_data.scenario->instance_aabbs[i], j, k)) { // pass the cascade index
+									continue;
+								}
+								if (IN_FRUSTUM(shadow.cascades[k].frustum) && VIS_CHECK) {
+									cull_result.directional_shadows[j].cascade_geometry_instances[k].push_back(idata.instance_geometry);
+									mesh_visible = true;
+								}
 							}
 						}
 					}

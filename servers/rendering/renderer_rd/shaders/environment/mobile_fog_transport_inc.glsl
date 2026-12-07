@@ -93,6 +93,9 @@ vec4 native_height_fog_process(vec3 vertex) {
  }
  vec3 segment = vertex - origin_view;
  float distance_to_surface = length(segment);
+ if (distance_to_surface <= scene_data.height_fog.density.w) {
+  return vec4(0.0, 0.0, 0.0, 1.0);
+ }
  vec3 view_ray = distance_to_surface > 0.0 ? segment / distance_to_surface : vec3(0.0, 0.0, -1.0);
  // Row-major 3x4 inv_view_matrix -> world_dir = (dot(row0, v), dot(row1, v), dot(row2, v)).
  vec3 ray = vec3(
@@ -144,6 +147,9 @@ float native_height_fog_transmittance(vec3 vertex) {
  }
  vec3 segment = vertex - origin_view;
  float distance_to_surface = length(segment);
+ if (distance_to_surface <= scene_data.height_fog.density.w) {
+  return 1.0;
+ }
  vec3 view_ray = distance_to_surface > 0.0 ? segment / distance_to_surface : vec3(0.0, 0.0, -1.0);
  vec3 ray = normalize(vec3(
    dot(scene_data.inv_view_matrix[0].xyz, view_ray),

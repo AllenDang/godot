@@ -114,12 +114,20 @@ void main() {
 			float sp2_085 = sp2 * 0.85;
 			float search_r_m = search_uv_rad * 64.0;
 			float ff_scale = (search_r_m * search_r_m) * (1.0 / 16.0);
+			// Hoist orthographic rsm_uv_to_world * 2D rotation into 3-FMA per-tap step.
+			vec3 rsm_c0 = params.rsm_uv_to_world[0].xyz * (2.0 * search_uv_rad);
+			vec3 rsm_c1 = params.rsm_uv_to_world[1].xyz * (2.0 * search_uv_rad);
+			vec3 rot_u = rsm_c0 * rc + rsm_c1 * rs;
+			vec3 rot_v = -rsm_c0 * rs + rsm_c1 * rc;
+			vec3 rsm_cz = params.rsm_uv_to_world[2].xyz;
+			vec3 base_to_probe = probe_pos - (params.rsm_uv_to_world * vec4(probe_rsm_uv * 2.0 - 1.0, 0.0, 1.0)).xyz;
 			vec3 rsm_bounce = vec3(0.0);
 			for (uint s = 0u; s < 16u; s++) {
-				float r = sqrt(fract(float(s) * (1.0 / 16.0) + rot)) * search_uv_rad;
+				float unit_r = sqrt(fract(float(s) * (1.0 / 16.0) + rot));
 				vec2 bdir = kVdcDir16[s];
-				vec2 dir2 = vec2(bdir.x * rc - bdir.y * rs, bdir.x * rs + bdir.y * rc);
-				vec2 suv = probe_rsm_uv + dir2 * r;
+				vec2 b_scaled = bdir * unit_r;
+				vec2 dir2 = vec2(b_scaled.x * rc - b_scaled.y * rs, b_scaled.x * rs + b_scaled.y * rc);
+				vec2 suv = probe_rsm_uv + dir2 * search_uv_rad;
 				if (any(lessThan(suv, vec2(0.01))) || any(greaterThan(suv, vec2(0.99)))) {
 					continue;
 				}
@@ -127,15 +135,15 @@ void main() {
 				if (sd <= 1e-5) {
 					continue;
 				}
-				vec3 surfel_pos = (params.rsm_uv_to_world * vec4(suv * 2.0 - 1.0, sd, 1.0)).xyz;
+				vec3 to_probe = base_to_probe - rot_u * b_scaled.x - rot_v * b_scaled.y - rsm_cz * sd;
 				vec3 surfel_normal = normalize(textureLod(rsm_normal_tex, suv, 0.0).xyz * 2.0 - 1.0);
-
-				vec3 to_probe = probe_pos - surfel_pos;
+				float raw_emit = dot(surfel_normal, to_probe);
 				float dist2 = dot(to_probe, to_probe) + sp2_045;
-				vec3 dir_from_surfel = to_probe * inversesqrt(max(dist2, 1e-8));
-
-				float cos_emit = max(dot(surfel_normal, dir_from_surfel), 0.0);
-				if (cos_emit > 0.02) {
+				if (raw_emit > 0.0 && raw_emit * raw_emit > 0.0004 * max(dist2, 1e-8)) {
+					float inv_dist = inversesqrt(max(dist2, 1e-8));
+					vec3 dir_from_surfel = to_probe * inv_dist;
+					float cos_emit = raw_emit * inv_dist;
+					vec3 surfel_pos = probe_pos - to_probe;
 					vec3 surfel_albedo = textureLod(rsm_flux_tex, suv, 0.0).rgb;
 					float ndotl = max(dot(surfel_normal, params.sun_dir_and_rsm_valid.xyz), 0.0);
 					vec3 multi_bounce = sample_prev_world_gi(surfel_pos + surfel_normal * (spacing * 0.5), cascade);
@@ -167,6 +175,10 @@ void main() {
 				float rs = sin(ang0);
 				float max_r2 = (spacing * 4.4) * (spacing * 4.4);
 				float inv_2sp2 = 1.0 / (spacing * spacing * 2.0);
+				vec4 inv_m0 = 2.0 * params.prev_inv_view_proj[0];
+				vec4 inv_m1 = 2.0 * params.prev_inv_view_proj[1];
+				vec4 inv_m2 = params.prev_inv_view_proj[2];
+				vec4 inv_m3 = params.prev_inv_view_proj[3] - params.prev_inv_view_proj[0] - params.prev_inv_view_proj[1];
 				vec3 screen_bounce = vec3(0.0);
 				for (uint k = 0u; k < 12u; k++) {
 					float r = 0.34 * sqrt(fract(float(k) * (1.0 / 12.0) + rot_scr));
@@ -177,7 +189,7 @@ void main() {
 					if (sd <= 1e-5) {
 						continue;
 					}
-					vec4 wh = params.prev_inv_view_proj * vec4(suv * 2.0 - 1.0, sd, 1.0);
+					vec4 wh = inv_m0 * suv.x + inv_m1 * suv.y + inv_m2 * sd + inv_m3;
 					vec3 spos = wh.xyz / max(wh.w, 1e-6);
 					vec3 diff = spos - probe_pos;
 					float d2 = dot(diff, diff);

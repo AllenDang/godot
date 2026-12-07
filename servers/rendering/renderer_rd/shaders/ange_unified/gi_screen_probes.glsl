@@ -87,34 +87,30 @@ void integrate_open_directions_2d(uint mask, hvec3 up_v, hvec3 view_v, hvec3 tan
 	float half_c = 0.5 * c_scale;
 	vec2 half_cs = vec2(half_c, -0.5 * s_scale);
 	for (int i = 0; i < 8; i++) {
-		float theta = n - PI * 0.5 + float(i + 1) * (PI / 8.0);
-		float term = half_c + theta * s_scale - dot(half_cs, edges[i]);
-		float upper = i == 7 ? 1.0 : clamp(u_pole + sign(theta) * term, lower, 1.0);
-		uint end_bit = min(uint(floor(upper * 32.0 + dither)), 32u);
+		uint end_bit = 32u;
+		if (i < 7) {
+			float theta = n - PI * 0.5 + float(i + 1) * (PI / 8.0);
+			float term = half_c + theta * s_scale - dot(half_cs, edges[i]);
+			float upper = clamp(u_pole + sign(theta) * term, lower, 1.0);
+			end_bit = min(uint(floor(upper * 32.0 + dither)), 32u);
+			lower = upper;
+		}
 		uint width = end_bit - start_bit;
-		uint bin = width > 0u ? ((0xFFFFFFFFu >> (32u - width)) << start_bit) : 0u;
-		half open_cnt = half(bitCount(bin & inv_mask));
-		slice_mom += mids[i] * open_cnt;
+		half open_cnt = half(0.0);
+		if (inv_mask != 0u && width > 0u) {
+			uint bin = (0xFFFFFFFFu >> (32u - width)) << start_bit;
+			open_cnt = half(bitCount(bin & inv_mask));
+			slice_mom += mids[i] * open_cnt;
+		}
 		if (mids[i].x * proj_y + mids[i].y * perp_y > half(0.0)) {
 			slice_sky += hvec2(open_cnt, half(width));
 		}
-		lower = upper;
 		start_bit = end_bit;
 	}
 	moment_v += (slice_mom.x * proj_v + slice_mom.y * perp_v) * half(weight);
 	sky += slice_sky * half(weight);
 }
 #endif
-
-// Reject off-screen rays before converting UVs to integer texel coordinates.
-float trace_depth(vec2 uv, ivec2 mip_size, int lod, out ivec2 texel) {
-	if (any(lessThan(uv, vec2(0.0))) || any(greaterThanEqual(uv, vec2(1.0)))) {
-		texel = ivec2(0);
-		return SKY_DEPTH;
-	}
-	texel = ivec2(uv * vec2(mip_size));
-	return texelFetch(linear_depth, texel, lod).r;
-}
 
 void main() {
 	ivec2 p = ivec2(gl_GlobalInvocationID.xy);
@@ -210,17 +206,30 @@ void main() {
 			vec2 offset = axis_uv_pm * step_r;
 			int lod = clamp(int(floatBitsToUint(max(px_per_meter * step_r, 4.0)) >> 23u) - 129, 0, params.max_lod);
 			ivec2 mip_size = max(size >> lod, ivec2(1));
+			// Issue both independent depth reads unconditionally in one basic block so Adreno overlaps both TP requests.
+			vec2 uv0 = uv + offset;
+			vec2 uv1 = uv - offset;
+			bool in0 = all(greaterThanEqual(uv0, vec2(0.0))) && all(lessThan(uv0, vec2(1.0)));
+			bool in1 = all(greaterThanEqual(uv1, vec2(0.0))) && all(lessThan(uv1, vec2(1.0)));
+			ivec2 hi_mip = mip_size - 1;
+			ivec2 q0 = clamp(ivec2(uv0 * vec2(mip_size)), ivec2(0), hi_mip);
+			ivec2 q1 = clamp(ivec2(uv1 * vec2(mip_size)), ivec2(0), hi_mip);
+			float raw_z0 = texelFetch(linear_depth, q0, lod).r;
+			float raw_z1 = texelFetch(linear_depth, q1, lod).r;
+			float z0 = in0 ? raw_z0 : SKY_DEPTH;
+			float z1 = in1 ? raw_z1 : SKY_DEPTH;
+			bool valid0 = z0 < SKY_DEPTH && abs(z0 - depth) < radius;
+			bool valid1 = z1 < SKY_DEPTH && abs(z1 - depth) < radius;
+			if (!valid0 && !valid1) {
+				continue;
+			}
 			vec4 mip_sb_lod = params.mip_sb[lod];
-			// Issue both independent reads, then integrate in the original sector order.
-			ivec2 q0, q1;
-			float z0 = trace_depth(uv + offset, mip_size, lod, q0);
-			float z1 = trace_depth(uv - offset, mip_size, lod, q1);
 			for (int side = 0; side < 2; side++) {
-				ivec2 q = side == 0 ? q0 : q1;
-				float z = side == 0 ? z0 : z1;
-				if (z >= SKY_DEPTH || abs(z - depth) >= radius) {
+				if (side == 0 ? !valid0 : !valid1) {
 					continue;
 				}
+				ivec2 q = side == 0 ? q0 : q1;
+				float z = side == 0 ? z0 : z1;
 				float hit_cw = fma(-z, p23, p33);
 				vec3 hit = vec3(fma(vec2(q), mip_sb_lod.xy, mip_sb_lod.zw) * hit_cw, -z);
 				vec3 delta = hit - center;

@@ -32,6 +32,7 @@ uvec2 voxel_surface(int slot) {
 	return uvec2(voxels.words[word], voxels.words[word + 1]);
 }
 
+#ifndef ANGE_VOXEL_CLEAR
 #if defined(MODE_VOXEL_CAPTURE) || defined(ANGE_SAMPLE_WORLD_REFLECTION)
 layout(set = 1, binding = 41, std140) uniform VoxelParams {
 #else
@@ -42,6 +43,7 @@ layout(set = 0, binding = 1, std140) uniform VoxelParams {
 	vec4 sun_power; // rgb directional irradiance, w camera emission exposure
 	uvec4 counts; // local light count, primary sun cull mask
 } voxel_params;
+#endif
 
 #if defined(ANGE_STORE_SURFACE_RADIANCE) || defined(ANGE_SAMPLE_WORLD_REFLECTION)
 vec3 decode_surface_radiance(uint word) {
@@ -133,6 +135,10 @@ bool trace_voxels_mat(vec3 start, vec3 direction, float max_t, out ivec3 cell, o
 	hit_denom = 0.0;
 	hit_mat = uvec2(0u);
 	hit_coverage = 0u;
+#ifndef ANGE_LDS_BRICKS
+	int cached_bword = -1;
+	uint cached_bits = 0u;
+#endif
 	for (int i = 0; i < 160 && inside_voxels(cell); i++) {
 #ifdef ANGE_LDS_BRICKS
 		int brick = voxel_brick_index(cell);
@@ -156,7 +162,12 @@ bool trace_voxels_mat(vec3 start, vec3 direction, float max_t, out ivec3 cell, o
 		uint mask = voxel_faces(coverage);
 #elif defined(ANGE_PROBE_BRICK_FIRST)
 		int brick = voxel_brick_index(cell);
-		bool empty_brick = (voxels.words[VOXEL_BRICKS + (brick >> 5)] & (1u << (brick & 31))) == 0u;
+		int bword = brick >> 5;
+		if (bword != cached_bword) {
+			cached_bword = bword;
+			cached_bits = voxels.words[VOXEL_BRICKS + bword];
+		}
+		bool empty_brick = (cached_bits & (1u << (brick & 31))) == 0u;
 		if (empty_brick) {
 			ivec3 local = cell & 3;
 			ivec3 remaining = mix(local, 3 - local, pos_dir);
@@ -177,7 +188,12 @@ bool trace_voxels_mat(vec3 start, vec3 direction, float max_t, out ivec3 cell, o
 		uint mask = voxel_faces(coverage);
 #else
 		int brick = voxel_brick_index(cell);
-		if ((voxels.words[VOXEL_BRICKS + (brick >> 5)] & (1u << (brick & 31))) == 0u) {
+		int bword = brick >> 5;
+		if (bword != cached_bword) {
+			cached_bword = bword;
+			cached_bits = voxels.words[VOXEL_BRICKS + bword];
+		}
+		if ((cached_bits & (1u << (brick & 31))) == 0u) {
 #ifdef ANGE_SAMPLE_WORLD_REFLECTION
 			in_receiver_shell = false;
 #endif

@@ -29,6 +29,47 @@ struct ScreenGIHistory {
 	uint32_t ping = 0;
 	uint32_t filter_signature = 0;
 	bool valid = false;
+
+	// Per-render-buffer cached textures, mip slices, extents, and UniformSetCacheRD handles
+	// so steady frames avoid RenderSceneBuffersRD HashMap lookups and Vector<RID> heap allocations.
+	struct CachedResources {
+		Size2i half_size;
+		int levels = 0;
+		bool use_guide = false;
+		bool radiance = false;
+		bool screen_trace = false;
+		bool ao_only = false;
+		bool filter = false;
+		bool populated = false;
+
+		Size2i mip_extents[5];
+		RID depth_tex[2];
+		RID depth_mip[2][5];
+		RID radiance_tex;
+		RID radiance_mip[5];
+		RID guide_tex;
+		RID guide_mip[5];
+		RID raw_gi_tex;
+		RID raw_bent_tex;
+		RID filtered_gi_tex[2];
+		RID filtered_bent_tex[2];
+
+		RID guide_uset[2][5];
+		RID screen_uset[2];
+		RID denoise_uset[2];
+		struct PyramidEntry {
+			RID src_z;
+			RID src_color;
+			RID uset;
+		};
+		PyramidEntry pyramid_l0[2][2];
+		uint8_t pyramid_l0_next[2] = {};
+		RID pyramid_uset[2][5];
+
+		void clear() {
+			*this = CachedResources();
+		}
+	} cache;
 };
 
 struct ScreenGITextures {
@@ -80,7 +121,7 @@ private:
 	RID guide_pipeline;
 	GiHizPyramidShaderRD pyramid_shader;
 	RID pyramid_version;
-	RID pyramid_pipeline[2];
+	RID pyramid_pipeline[4];
 	GiScreenDenoiseShaderRD denoise_shader;
 	RID denoise_version;
 	RID denoise_pipeline[SCREEN_VARIANT_COUNT];
@@ -94,6 +135,13 @@ private:
 	RID nearest_sampler;
 	RID fallback_white_2d;
 	RID fallback_bent;
+	struct ProbeUsetEntry {
+		RID prev_col;
+		RID prev_dep;
+		RID uset;
+	};
+	ProbeUsetEntry probe_uset_cache[2][2];
+	uint8_t probe_uset_next[2] = {};
 	bool initialized = false;
 
 public:
