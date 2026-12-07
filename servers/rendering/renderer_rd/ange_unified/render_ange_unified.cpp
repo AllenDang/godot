@@ -448,12 +448,20 @@ RID RenderAngeUnified::_render_buffers_get_velocity_texture(Ref<RenderSceneBuffe
 
 /* Uniform Sets & Tile Lighting Pipeline */
 
-RID RenderAngeUnified::_get_tile_lighting_pipeline(const TilePipelineKey &p_key) {
+RID RenderAngeUnified::_get_tile_lighting_shader(uint32_t p_variant) {
+	ERR_FAIL_COND_V(p_variant >= TILE_SHADER_VARIANT_MAX, RID());
+	if (!tile_lighting_shader.is_group_enabled(int(p_variant))) {
+		tile_lighting_shader.enable_group(int(p_variant));
+	}
+	return tile_lighting_shader.version_get_shader(tile_lighting_version, int(p_variant));
+}
+
+RID RenderAngeUnified::_get_tile_lighting_pipeline(const TilePipelineKey &p_key, RID p_shader_rid) {
 	if (RID *existing = tile_lighting_pipelines.getptr(p_key)) {
 		return *existing;
 	}
 
-	RID shader_rid = tile_lighting_shader.version_get_shader(tile_lighting_version, p_key.multiview ? 1 : 0);
+	RID shader_rid = p_shader_rid.is_valid() ? p_shader_rid : _get_tile_lighting_shader(p_key.variant);
 	ERR_FAIL_COND_V(shader_rid.is_null(), RID());
 
 	RD::PipelineColorBlendState::Attachment att;
@@ -630,22 +638,36 @@ void RenderAngeUnified::base_uniforms_changed() {
 		RD::get_singleton()->free_rid(render_base_uniform_set);
 	}
 	render_base_uniform_set = RID();
-	tile_base_uniform_set = RID();
+	for (uint32_t i = 0; i < TILE_SHADER_VARIANT_MAX; i++) {
+		tile_base_uniform_sets[i] = RID();
+	}
 }
 
 void RenderAngeUnified::_update_render_base_uniform_set() {
 	RendererRD::LightStorage *light_storage = RendererRD::LightStorage::get_singleton();
 
-	if (render_base_uniform_set.is_null() || !RD::get_singleton()->uniform_set_is_valid(render_base_uniform_set) || tile_base_uniform_set.is_null() || !RD::get_singleton()->uniform_set_is_valid(tile_base_uniform_set) || (lightmap_texture_array_version != light_storage->lightmap_array_get_version())) {
+	if (render_base_uniform_set.is_null() || !RD::get_singleton()->uniform_set_is_valid(render_base_uniform_set) || (lightmap_texture_array_version != light_storage->lightmap_array_get_version())) {
 		lightmap_texture_array_version = light_storage->lightmap_array_get_version();
 
 		thread_local LocalVector<RD::Uniform> uniforms;
 		_populate_base_uniforms(uniforms);
 
 		render_base_uniform_set = UniformSetCacheRD::get_singleton()->get_cache_vec(scene_shader.default_shader_rd, SCENE_UNIFORM_SET, uniforms);
-		RID tile_shader_rd = tile_lighting_shader.version_get_shader(tile_lighting_version, 0);
-		tile_base_uniform_set = UniformSetCacheRD::get_singleton()->get_cache_vec(tile_shader_rd, SCENE_UNIFORM_SET, uniforms);
+		for (uint32_t i = 0; i < TILE_SHADER_VARIANT_MAX; i++) {
+			tile_base_uniform_sets[i] = RID();
+		}
 	}
+}
+
+RID RenderAngeUnified::_get_tile_base_uniform_set(uint32_t p_variant, RID p_tile_shader_rd) {
+	ERR_FAIL_COND_V(p_variant >= TILE_SHADER_VARIANT_MAX || p_tile_shader_rd.is_null(), RID());
+	RID &cached = tile_base_uniform_sets[p_variant];
+	if (cached.is_null() || !RD::get_singleton()->uniform_set_is_valid(cached)) {
+		thread_local LocalVector<RD::Uniform> uniforms;
+		_populate_base_uniforms(uniforms);
+		cached = UniformSetCacheRD::get_singleton()->get_cache_vec(p_tile_shader_rd, SCENE_UNIFORM_SET, uniforms);
+	}
+	return cached;
 }
 
 void RenderAngeUnified::_populate_render_pass_uniforms(LocalVector<RD::Uniform> &r_uniforms, RenderListType p_render_list, const RenderDataRD *p_render_data, bool p_is_multiview, RID p_radiance_texture, const RendererRD::MaterialStorage::Samplers &p_samplers, bool p_use_directional_shadow_atlas, uint32_t p_pass_offset, bool p_voxel_capture) {
@@ -852,12 +874,11 @@ RID RenderAngeUnified::_setup_render_pass_uniform_set(RenderListType p_render_li
 	return UniformSetCacheRD::get_singleton()->get_cache_vec(scene_shader.default_shader_rd, RENDER_PASS_UNIFORM_SET, uniforms);
 }
 
-RID RenderAngeUnified::_setup_tile_lighting_pass_uniform_set(const RenderDataRD *p_render_data, bool p_is_multiview, RID p_radiance_texture, const RendererRD::MaterialStorage::Samplers &p_samplers) {
+RID RenderAngeUnified::_setup_tile_lighting_pass_uniform_set(const RenderDataRD *p_render_data, bool p_is_multiview, RID p_tile_shader_rd, RID p_radiance_texture, const RendererRD::MaterialStorage::Samplers &p_samplers) {
 	thread_local LocalVector<RD::Uniform> uniforms;
 	const bool use_dir_shadow = (p_render_data != nullptr && p_render_data->directional_light_count > 0);
 	_populate_render_pass_uniforms(uniforms, RENDER_LIST_OPAQUE, p_render_data, p_is_multiview, p_radiance_texture, p_samplers, use_dir_shadow, 0u);
-	RID tile_shader_rd = tile_lighting_shader.version_get_shader(tile_lighting_version, p_is_multiview ? 1 : 0);
-	return UniformSetCacheRD::get_singleton()->get_cache_vec(tile_shader_rd, RENDER_PASS_UNIFORM_SET, uniforms);
+	return UniformSetCacheRD::get_singleton()->get_cache_vec(p_tile_shader_rd, RENDER_PASS_UNIFORM_SET, uniforms);
 }
 
 void RenderAngeUnified::_setup_lightmaps(const RenderDataRD *p_render_data, const PagedArray<RID> &p_lightmaps, const Transform3D &p_cam_transform) {
@@ -1859,7 +1880,6 @@ void RenderAngeUnified::_render_scene(RenderDataRD *p_render_data, const Color &
 			TilePipelineKey tkey;
 			tkey.fb_format = main_fb_fmt;
 			tkey.subpass = RD::get_singleton()->draw_list_get_current_pass();
-			tkey.multiview = is_multiview ? 1u : 0u;
 			// These predicates are uniform across the view. Specializing them keeps unused
 			// shadow, atlas and ray-tracing code out of the mobile fragment register allocation.
 			// Hardware Early-Stencil (TILE_EARLY_STENCIL) culls covered Flora quads without
@@ -1933,13 +1953,32 @@ void RenderAngeUnified::_render_scene(RenderDataRD *p_render_data, const Color &
 			tkey.spec_packed_1 = tile_spec.packed_1;
 			tkey.spec_packed_2 = tile_spec.packed_2;
 
-			RID tile_pipe = _get_tile_lighting_pipeline(tkey);
-			RID tile_rp_set = _setup_tile_lighting_pass_uniform_set(p_render_data, is_multiview, radiance_texture, samplers);
-			RID tile_shader_rd = tile_lighting_shader.version_get_shader(tile_lighting_version, is_multiview ? 1 : 0);
+			uint32_t tile_variant = 0u;
+			if (tile_spec.area_lights != SceneShaderAngeUnified::SHADER_COUNT_NONE) {
+				tile_variant |= TILE_SHADER_AREA_LIGHTS;
+			}
+			if ((tkey.view_features & (TILE_NATIVE_HEIGHT_FOG | TILE_AERIAL_PERSPECTIVE)) != 0u) {
+				tile_variant |= TILE_SHADER_NATIVE_FOG;
+			}
+			if ((tkey.view_features & TILE_WORLD_REFLECTIONS) != 0u) {
+				tile_variant |= TILE_SHADER_WORLD_REFLECTIONS;
+			}
+			if ((tkey.view_features & (TILE_HAS_FOLIAGE | TILE_HAS_CLEARCOAT | TILE_HAS_CHARACTER)) != 0u) {
+				tile_variant |= TILE_SHADER_EXTENDED_SHADING;
+			}
+			if (is_multiview) {
+				tile_variant |= TILE_SHADER_MULTIVIEW;
+			}
+			tkey.variant = tile_variant;
+
+			RID tile_shader_rd = _get_tile_lighting_shader(tile_variant);
+			RID tile_pipe = _get_tile_lighting_pipeline(tkey, tile_shader_rd);
+			RID tile_base_set = _get_tile_base_uniform_set(tile_variant, tile_shader_rd);
+			RID tile_rp_set = _setup_tile_lighting_pass_uniform_set(p_render_data, is_multiview, tile_shader_rd, radiance_texture, samplers);
 			RID tile_gbuf_set = rb_data->get_gbuffer_input_uniform_set(tile_shader_rd);
 
 			RD::get_singleton()->draw_list_bind_render_pipeline(draw_list, tile_pipe);
-			RD::get_singleton()->draw_list_bind_uniform_set(draw_list, tile_base_uniform_set, 0);
+			RD::get_singleton()->draw_list_bind_uniform_set(draw_list, tile_base_set, 0);
 			RD::get_singleton()->draw_list_bind_uniform_set(draw_list, tile_rp_set, 1);
 			RD::get_singleton()->draw_list_bind_uniform_set(draw_list, tile_gbuf_set, 2);
 			tile_lighting_constants.probe_count = probe_count;
@@ -4158,12 +4197,29 @@ RenderAngeUnified::RenderAngeUnified() {
 
 	scene_shader.init(defines);
 
-	// Initialize Subpass 1 TileLightingPassShaderRD with matching Set 0/1 layout:
+	// Initialize Subpass 1 TileLightingPassShaderRD with lazy per-feature shader groups:
 	{
 		Vector<ShaderRD::VariantDefine> tile_variants;
 		String fp16_def = scene_shader.use_fp16 ? "\n#define EXPLICIT_FP16\n" : "";
-		tile_variants.push_back(ShaderRD::VariantDefine(0, fp16_def, true));
-		tile_variants.push_back(ShaderRD::VariantDefine(0, fp16_def + "\n#define USE_MULTIVIEW\n", false));
+		for (uint32_t v = 0; v < TILE_SHADER_VARIANT_MAX; v++) {
+			String vdef = fp16_def;
+			if (v & TILE_SHADER_AREA_LIGHTS) {
+				vdef += "\n#define TILE_AREA_LIGHTS\n";
+			}
+			if (v & TILE_SHADER_NATIVE_FOG) {
+				vdef += "\n#define TILE_NATIVE_FOG\n";
+			}
+			if (v & TILE_SHADER_WORLD_REFLECTIONS) {
+				vdef += "\n#define TILE_WORLD_REFLECTIONS_ENABLED\n";
+			}
+			if (v & TILE_SHADER_EXTENDED_SHADING) {
+				vdef += "\n#define TILE_EXTENDED_SHADING\n";
+			}
+			if (v & TILE_SHADER_MULTIVIEW) {
+				vdef += "\n#define USE_MULTIVIEW\n";
+			}
+			tile_variants.push_back(ShaderRD::VariantDefine(int(v), vdef, v == 0u));
+		}
 
 		Vector<RD::PipelineImmutableSampler> imm;
 		RD::PipelineImmutableSampler imm_sh;
@@ -4177,6 +4233,8 @@ RenderAngeUnified::RenderAngeUnified() {
 		dyn_bufs.push_back(ShaderRD::DynamicBuffer::encode(RENDER_PASS_UNIFORM_SET, 1));
 		tile_lighting_shader.initialize(tile_variants, defines, imm, dyn_bufs);
 		tile_lighting_version = tile_lighting_shader.version_create();
+		// Initialize variant storage/placeholders before any lazy enable_group() call.
+		tile_lighting_shader.version_get_shader(tile_lighting_version, 0);
 	}
 
 	_update_shader_quality_settings();

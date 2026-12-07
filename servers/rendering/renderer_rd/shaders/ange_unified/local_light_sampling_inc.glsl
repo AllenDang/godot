@@ -41,6 +41,7 @@ vec3 sample_spot_projector(uint idx, vec3 vertex, vec3 vertex_ddx, vec3 vertex_d
 	return color.rgb * color.a;
 }
 
+#if !defined(ANGE_TILE_LIGHTING_PASS) || defined(TILE_AREA_LIGHTS)
 // Area shadow maps use one paraboloid and a range measured from the emitter center.
 vec2 ange_area_shadow_uv(vec3 dir, vec4 rect) {
 	return rect.xy + (dir.xy / (1.0 + abs(dir.z)) * 0.5 + 0.5) * rect.zw;
@@ -99,3 +100,4 @@ float ange_area_shadow(uint idx, vec3 vertex, vec3 normal) {
 	}
 	return mix(1.0, visibility, area_lights.data[idx].shadow_opacity);
 }
+#endif

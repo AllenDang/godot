@@ -40,8 +40,14 @@ void main() {
 #define inv_projection_matrix scene_data.inv_projection_matrix
 #endif
 
+#ifdef TILE_AREA_LIGHTS
 #include "../area_lights_inc.glsl"
+#endif
+#ifndef TILE_NATIVE_FOG
+#define SKY_RADIANCE_SAMPLE_ONLY
+#endif
 #include "../environment/mobile_fog_transport_inc.glsl"
+#undef SKY_RADIANCE_SAMPLE_ONLY
 #include "pvsc_sample_inc.glsl"
 #include "gi_sample_inc.glsl"
 #include "local_reflection_inc.glsl"
@@ -266,10 +272,12 @@ void ange_eval_direct_brdf(
 	float ldoth = clamp(size_A + dot(L, H), 0.0, 1.0);
 	float ndoth = clamp(size_A + dot(N, H), 0.0, 1.0);
 
+	float cc_atten = 1.0;
+
+#ifdef TILE_EXTENDED_SHADING
 	const bool has_foliage = (tile_view_features & TILE_HAS_FOLIAGE) != 0u;
 	const bool has_clearcoat = (tile_view_features & TILE_HAS_CLEARCOAT) != 0u;
 	const bool has_character = (tile_view_features & TILE_HAS_CHARACTER) != 0u;
-	float cc_atten = 1.0;
 
 	// 1. Character Rim & Pre-Integrated Soft Wrap Subsurface Scattering:
 	if (has_character && shading_model == ANGE_SHADING_CHARACTER) {
@@ -319,6 +327,18 @@ void ange_eval_direct_brdf(
 			}
 		}
 	}
+#else
+	{
+		float ndotl = max(raw_ndotl, 0.0);
+		if (metallic < 0.999) {
+			float fd90_m1 = 2.0 * ldoth * ldoth * roughness - 0.5;
+			float fdv = 1.0 + fd90_m1 * fdv_s5;
+			float fdl = 1.0 + fd90_m1 * ange_schlick5(ndotl);
+			float diff_brdf_nl = (1.0 / M_PI) * fdv * fdl * ndotl;
+			r_diffuse += light_radiance * diff_brdf_nl * attenuation;
+		}
+	}
+#endif
 
 	// 4. Shared Single-Scatter + Kulla-Conty Multi-Scatter GGX Specular (all shading models):
 	float ndotl_spec = max(raw_ndotl, 0.0);
@@ -405,6 +425,7 @@ void main() {
 	vec3 albedo = g0.rgb;
 	float roughness = clamp(g0.a, 0.0, 1.0);
 	vec3 N = ange_oct_unpack_normal(g1.rg);
+#ifdef TILE_EXTENDED_SHADING
 	const bool has_foliage = (tile_view_features & TILE_HAS_FOLIAGE) != 0u;
 	const bool has_clearcoat = (tile_view_features & TILE_HAS_CLEARCOAT) != 0u;
 	const bool has_character = (tile_view_features & TILE_HAS_CHARACTER) != 0u;
@@ -441,6 +462,16 @@ void main() {
 		specular = g2.g;
 		ao_light_affect = g2.b;
 	}
+#else
+	const bool has_foliage = false;
+	const bool has_clearcoat = false;
+	const bool has_character = false;
+	uint shading_model = ANGE_SHADING_STANDARD_PBR;
+	float mat_ao = g2.r;
+	float metallic = g1.b;
+	float specular = g2.g;
+	float ao_light_affect = g2.b;
+#endif
 
 	vec3 world_pos = vec3(0.0);
 	vec3 world_normal = vec3(0.0, 1.0, 0.0);
@@ -476,10 +507,12 @@ void main() {
 
 	float dielectric_f0 = 0.16 * specular * specular;
 	vec3 f0 = mix(vec3(dielectric_f0), albedo, vec3(metallic));
-	if (shading_model == ANGE_SHADING_CLEARCOAT && g1.b > 0.001) {
+#ifdef TILE_EXTENDED_SHADING
+	if (has_clearcoat && shading_model == ANGE_SHADING_CLEARCOAT && g1.b > 0.001) {
 		vec3 f0_cc = clamp(f0 * (f0 * (0.941892 - 0.263008 * f0) + 0.346479) - 0.0285998, vec3(0.0), vec3(1.0));
 		f0 = mix(f0, f0_cc, g1.b);
 	}
+#endif
 
 	vec3 diffuse_light = vec3(0.0);
 	vec3 direct_specular_light = vec3(0.0);
@@ -704,6 +737,7 @@ void main() {
 								p_spec_amount = spot_lights.data[idx].specular_amount;
 							}
 						}
+#ifdef TILE_AREA_LIGHTS
 					} else if (sc_area_lights(1u) != 0u && ltype == 2u) {
 						if ((area_lights.data[idx].mask & receiver_mask) == 0u) {
 							continue;
@@ -739,9 +773,10 @@ void main() {
 								vec4 area_rect = (tile_view_features & TILE_AREA_TEXTURE) != 0u ? area_lights.data[idx].projector_rect : vec4(0.0);
 								float max_mip = area_lights.data[idx].cone_angle;
 								vec3 radiance = area_lights.data[idx].color * att_ltc;
-								uint lobe_count = shading_model == ANGE_SHADING_CLEARCOAT && g1.b > 0.0 ? 2u : 1u;
 								vec3 area_specular = vec3(0.0);
 								float base_transmission = 1.0;
+#ifdef TILE_EXTENDED_SHADING
+								uint lobe_count = has_clearcoat && shading_model == ANGE_SHADING_CLEARCOAT && g1.b > 0.0 ? 2u : 1u;
 								// Evaluate both GGX lobes at the same call site to keep the tile shader small.
 								[[dont_unroll]] for (uint lobe = 0u; lobe < lobe_count; lobe++) {
 									float lobe_roughness = lobe == 0u ? max(roughness, 0.045) : sqrt(mix(0.001, 0.1, g2.g));
@@ -754,12 +789,17 @@ void main() {
 										area_specular = mix(area_specular, ltc_spec * ltc_spec_tex, fresnel);
 									}
 								}
+#else
+								ltc_evaluate_specular(N, V, max(roughness, 0.045), pts, area_rect, max_mip, area_light_atlas, SAMPLER_LINEAR_WITH_MIPMAPS_CLAMP, SAMPLER_LINEAR_CLAMP, ltc_lut1, ltc_lut2, ltc_spec, ltc_fres, ltc_spec_tex);
+								area_specular = ltc_spec * ltc_spec_tex * (f0 * max(ltc_fres.x, 0.0) + (f90_px - f0) * max(ltc_fres.y, 0.0));
+#endif
 								ltc_evaluate(N, V, mat3(1.0), pts, area_rect, max_mip, area_light_atlas, SAMPLER_LINEAR_WITH_MIPMAPS_CLAMP, ltc_diff, ltc_diff_tex);
 								// The final diffuse composite applies (1 - metallic) once for every light type.
 								diffuse_light += ltc_diff * ltc_diff_tex * radiance * base_transmission;
 								direct_specular_light += area_specular * radiance * area_lights.data[idx].specular_amount;
 							}
 						}
+#endif
 					}
 					if ((sc_omni_lights(1u) | sc_spot_lights(1u)) != 0u && eval_punctual) {
 						ange_eval_direct_brdf(
@@ -842,9 +882,11 @@ void main() {
 		if (local_reflection.a > 0.0 && use_specular_occlusion) {
 			local_reflection.rgb *= ange_contact_specular_occlusion(ndotv, combined_ao, roughness);
 		}
+#ifdef TILE_WORLD_REFLECTIONS_ENABLED
 		if ((tile_view_features & TILE_WORLD_REFLECTIONS) != 0u) {
 			ange_reflect_world(world_pos, world_normal, world_ref_vec, roughness, max(f0.r, max(f0.g, f0.b)), material_visibility, rough_surface, local_reflection);
 		}
+#endif
 		if (local_reflection.a < 1.0) {
 			if (sc_scene_use_reflection_cubemap()) {
 				vec3 sky_ref = scene_data.radiance_inverse_xform * ref_vec;
@@ -886,6 +928,7 @@ void main() {
 
 		indirect_specular_light = (indirect_specular_light * (1.0 - local_reflection.a) + local_reflection.rgb * (horizon * horizon)) * (single_ibl_brdf + multi_ibl_boost);
 
+#ifdef TILE_EXTENDED_SHADING
 		// Clearcoat IBL top layer:
 		if (has_clearcoat && shading_model == ANGE_SHADING_CLEARCOAT && g1.b > 0.001) {
 			float cc_f = mix(0.04, 1.0, ange_schlick5(ndotv)) * g1.b;
@@ -901,9 +944,11 @@ void main() {
 			if (local_coat.a > 0.0 && use_specular_occlusion) {
 				local_coat.rgb *= ange_contact_specular_occlusion(ndotv, combined_ao, cc_roughness);
 			}
+#ifdef TILE_WORLD_REFLECTIONS_ENABLED
 			if ((tile_view_features & TILE_WORLD_REFLECTIONS) != 0u) {
 				ange_reflect_world(world_pos, world_normal, world_ref_vec, cc_roughness, cc_f, material_visibility, vec4(0.0), local_coat);
 			}
+#endif
 			indirect_specular_light += local_coat.rgb * cc_f;
 			if (local_coat.a < 1.0 && sc_scene_use_reflection_cubemap()) {
 				vec3 cc_ref = scene_data.radiance_inverse_xform * cc_direction;
@@ -917,6 +962,7 @@ void main() {
 				indirect_specular_light += ange_unified.flat_reflection.rgb * (cc_f * (1.0 - local_coat.a));
 			}
 		}
+#endif
 	}
 
 	// Direct-light AO (preserves self-occlusion inside deep tree canopies & rock crevices!):
@@ -926,6 +972,7 @@ void main() {
 	// 4. Unified Single-Pass Height Fog & Aerial Perspective Transport:
 	vec3 out_rgb = lit_radiance / float(sc_luminance_multiplier());
 	if ((flags & ANGE_GBUF_FLAG_FOG_DISABLED) == 0u) {
+#ifdef TILE_NATIVE_FOG
 		vec4 native_hfog = vec4(0.0, 0.0, 0.0, 1.0);
 		bool use_native_hfog = false;
 		vec4 legacy_fog = vec4(0.0);
@@ -961,6 +1008,14 @@ void main() {
 		} else if (legacy_fog.a > 0.0) {
 			out_rgb = (lit_radiance * (1.0 - legacy_fog.a) + legacy_fog.rgb * legacy_fog.a) / float(sc_luminance_multiplier());
 		}
+#else
+		if (!sc_disable_fog() && bool(scene_data.flags & SCENE_DATA_FLAGS_USE_FOG)) {
+			vec4 legacy_fog = ange_legacy_fog_process(vertex);
+			if (legacy_fog.a > 0.0) {
+				out_rgb = (lit_radiance * (1.0 - legacy_fog.a) + legacy_fog.rgb * legacy_fog.a) / float(sc_luminance_multiplier());
+			}
+		}
+#endif
 	}
 
 	frag_lighting = vec4(clamp(out_rgb, vec3(0.0), vec3(65000.0)), 0.0);

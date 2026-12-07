@@ -567,9 +567,11 @@ layout(set = 1, binding = 39) uniform texture3D gi_world_lobes;
 layout(set = 1, binding = 42) uniform texture2D gi_surface_radiance;
 // The forward, shadow and G-buffer variants share the render-pass layout.
 // Its canonical descriptor set is created from the default G-buffer shader.
+#if !defined(ANGE_TILE_LIGHTING_PASS) || defined(TILE_WORLD_REFLECTIONS_ENABLED)
 #define ANGE_SAMPLE_WORLD_REFLECTION
 #include "gi_voxel_common_inc.glsl"
 #undef ANGE_SAMPLE_WORLD_REFLECTION
+#endif
 layout(set = 1, binding = 38) uniform texture2D gi_screen_linear_depth;
 
 #ifndef ANGE_TILE_LIGHTING_PASS

@@ -88,17 +88,29 @@ private:
 		bool has_light_size = false;
 	};
 
+	// Compile-time ShaderRD variant bits for tile_lighting_pass.glsl.
+	// Keeps each specialized variant well below mobile Vulkan shader compiler complexity cliffs
+	// while lazily compiling only combinations observed at runtime.
+	enum TileShaderVariantBit : uint32_t {
+		TILE_SHADER_AREA_LIGHTS = 1u << 0,
+		TILE_SHADER_NATIVE_FOG = 1u << 1,
+		TILE_SHADER_WORLD_REFLECTIONS = 1u << 2,
+		TILE_SHADER_EXTENDED_SHADING = 1u << 3,
+		TILE_SHADER_MULTIVIEW = 1u << 4,
+		TILE_SHADER_VARIANT_MAX = 1u << 5,
+	};
+
 	struct TilePipelineKey {
 		RD::FramebufferFormatID fb_format = 0;
 		uint32_t subpass = 1;
-		uint32_t multiview = 0;
+		uint32_t variant = 0;
 		uint32_t view_features = 0;
 		uint32_t spec_packed_0 = 0;
 		uint32_t spec_packed_1 = 0;
 		float spec_packed_2 = 1.0f;
 
 		bool operator==(const TilePipelineKey &p_other) const {
-			return fb_format == p_other.fb_format && subpass == p_other.subpass && multiview == p_other.multiview &&
+			return fb_format == p_other.fb_format && subpass == p_other.subpass && variant == p_other.variant &&
 					view_features == p_other.view_features && spec_packed_0 == p_other.spec_packed_0 &&
 					spec_packed_1 == p_other.spec_packed_1 && spec_packed_2 == p_other.spec_packed_2;
 		}
@@ -106,7 +118,7 @@ private:
 		static uint32_t hash(const TilePipelineKey &p_key) {
 			uint32_t h = hash_murmur3_one_64(p_key.fb_format);
 			h = hash_murmur3_one_32(p_key.subpass, h);
-			h = hash_murmur3_one_32(p_key.multiview, h);
+			h = hash_murmur3_one_32(p_key.variant, h);
 			h = hash_murmur3_one_32(p_key.view_features, h);
 			h = hash_murmur3_one_32(p_key.spec_packed_0, h);
 			h = hash_murmur3_one_32(p_key.spec_packed_1, h);
@@ -268,13 +280,15 @@ private:
 
 	void _render_scene_shadows(RenderDataRD *p_render_data, RID p_primary_sun, const Vector3 &p_sun_direction);
 	TileLightFeatures _build_unified_lighting_and_shadows(RenderDataRD *p_render_data, Ref<RenderBufferDataAngeUnified> p_rb_data, bool p_is_reflection_probe, const Color &p_default_bg_color, const Color &p_flat_reflection);
-	RID _get_tile_lighting_pipeline(const TilePipelineKey &p_key);
+	RID _get_tile_lighting_shader(uint32_t p_variant);
+	RID _get_tile_lighting_pipeline(const TilePipelineKey &p_key, RID p_shader_rid);
+	RID _get_tile_base_uniform_set(uint32_t p_variant, RID p_tile_shader_rd);
 
 	void _populate_base_uniforms(LocalVector<RD::Uniform> &r_uniforms);
 	void _populate_render_pass_uniforms(LocalVector<RD::Uniform> &r_uniforms, RenderListType p_render_list, const RenderDataRD *p_render_data, bool p_is_multiview, RID p_radiance_texture, const RendererRD::MaterialStorage::Samplers &p_samplers, bool p_use_directional_shadow_atlas, uint32_t p_pass_offset, bool p_voxel_capture = false);
 
 	RID _setup_render_pass_uniform_set(RenderListType p_render_list, const RenderDataRD *p_render_data, bool p_is_multiview, RID p_radiance_texture, const RendererRD::MaterialStorage::Samplers &p_samplers, bool p_use_directional_shadow_atlas = false, uint32_t p_pass_offset = 0u);
-	RID _setup_tile_lighting_pass_uniform_set(const RenderDataRD *p_render_data, bool p_is_multiview, RID p_radiance_texture, const RendererRD::MaterialStorage::Samplers &p_samplers);
+	RID _setup_tile_lighting_pass_uniform_set(const RenderDataRD *p_render_data, bool p_is_multiview, RID p_tile_shader_rd, RID p_radiance_texture, const RendererRD::MaterialStorage::Samplers &p_samplers);
 
 	uint64_t lightmap_texture_array_version = 0xFFFFFFFF;
 	void _update_render_base_uniform_set();
@@ -286,7 +300,7 @@ private:
 	void _setup_lightmaps(const RenderDataRD *p_render_data, const PagedArray<RID> &p_lightmaps, const Transform3D &p_cam_transform);
 
 	RID render_base_uniform_set;
-	RID tile_base_uniform_set;
+	RID tile_base_uniform_sets[TILE_SHADER_VARIANT_MAX];
 
 	struct LightmapData {
 		float normal_xform_and_specular_intensity[12];

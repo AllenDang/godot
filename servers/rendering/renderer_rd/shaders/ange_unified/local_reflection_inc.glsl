@@ -31,7 +31,7 @@ void ange_accumulate_reflection(uint index, vec3 vertex, vec3 direction, float l
 	result.a += weight;
 }
 
-#ifndef MODE_VOXEL_CAPTURE
+#if !defined(MODE_VOXEL_CAPTURE) && (!defined(ANGE_TILE_LIGHTING_PASS) || defined(TILE_WORLD_REFLECTIONS_ENABLED))
 // Interpolate radiosity only across the same coplanar material. Neighboring
 // sheets, different emissive surfaces and hard corners keep their own values.
 vec3 ange_surface_radiance(ivec3 cell, int face, uvec2 material, vec3 hit, vec3 hit_normal) {
@@ -127,7 +127,7 @@ vec3 ange_refine_surface_radiance(vec3 hit, vec3 normal, vec3 radiance) {
 // surface it sees. The light cache contains emission, direct and bounced light.
 // An escaped ray retains the normal environment lookup.
 void ange_reflect_world(vec3 world_pos, vec3 normal, vec3 direction, float roughness, float reflectance, float material_visibility, vec4 broad_surface, inout vec4 local) {
-#ifndef MODE_VOXEL_CAPTURE
+#if !defined(MODE_VOXEL_CAPTURE) && (!defined(ANGE_TILE_LIGHTING_PASS) || defined(TILE_WORLD_REFLECTIONS_ENABLED))
 	if (local.a >= 1.0 || ange_unified.gi_cascade_scroll_offset[0].y < 0.5) {
 		return;
 	}
