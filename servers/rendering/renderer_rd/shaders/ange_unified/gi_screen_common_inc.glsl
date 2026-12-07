@@ -58,7 +58,10 @@ vec3 depth_normal(sampler2D depths, ivec2 p, int lod, vec3 center) {
 	float uy = u.y + (up ? -step_xy.y : (d_c.y != p.y ? step_xy.y : 0.0));
 	vec3 dy = vec3(u.x * cwy, uy * cwy, -zy) - center;
 	vec3 n = cross(left ? -dx : dx, up ? dy : -dy);
-	vec3 v = p23 == 0.0 ? vec3(0.0, 0.0, 1.0) : normalize(-center);
-	float len = length(n);
-	return len > 1e-8 ? n * ((dot(n, v) < 0.0 ? -1.0 : 1.0) / len) : v;
+	float len2 = dot(n, n);
+	if (len2 > 1e-16) {
+		float facing = p23 == 0.0 ? n.z : -dot(n, center);
+		return n * ((facing < 0.0 ? -1.0 : 1.0) * inversesqrt(len2));
+	}
+	return p23 == 0.0 ? vec3(0.0, 0.0, 1.0) : normalize(-center);
 }

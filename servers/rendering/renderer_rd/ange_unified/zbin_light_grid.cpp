@@ -35,6 +35,10 @@ void ZBinLightGrid::free() {
 		storage_buffer = RID();
 		allocated_bytes = 0;
 		last_empty = false;
+		prev_tile_cols = 0;
+		prev_tile_rows = 0;
+		dirty_row_min = UINT32_MAX;
+		dirty_row_max = 0;
 	}
 }
 
@@ -99,9 +103,28 @@ void ZBinLightGrid::build(
 	}
 	last_empty = false;
 
-	cpu_staging.resize(required_uints);
+	const bool layout_changed = (cpu_staging.size() < required_uints) || (tile_cols != prev_tile_cols) || (tile_rows != prev_tile_rows);
+	if (cpu_staging.size() < required_uints) {
+		cpu_staging.resize(required_uints);
+	}
 	uint32_t *buf = cpu_staging.ptr();
-	memset(buf, 0, required_bytes);
+	if (layout_changed) {
+		memset(buf, 0, required_bytes);
+		prev_tile_cols = tile_cols;
+		prev_tile_rows = tile_rows;
+		dirty_row_min = UINT32_MAX;
+		dirty_row_max = 0;
+	} else {
+		// Clear only light slot table [0..127] and previously dirty tile rows.
+		memset(buf, 0, 128 * sizeof(uint32_t));
+		if (dirty_row_min <= dirty_row_max && dirty_row_max < tile_rows) {
+			const uint32_t row_uints = tile_cols * ANGE_ZBIN_WORDS_PER_TILE;
+			memset(buf + ZBIN_HEADER_UINTS + dirty_row_min * row_uints, 0,
+					(dirty_row_max - dirty_row_min + 1u) * row_uints * sizeof(uint32_t));
+		}
+		dirty_row_min = UINT32_MAX;
+		dirty_row_max = 0;
+	}
 
 	// Empty Z-bins have min_slot = 128, max_slot = 0 so loop `s <= max_slot` immediately exits.
 	for (uint32_t b = 0; b < ANGE_ZBIN_SLICE_COUNT; b++) {
@@ -173,6 +196,10 @@ void ZBinLightGrid::build(
 
 		const uint32_t word = slot >> 5u;
 		const uint32_t bit = 1u << (slot & 31u);
+		if (ty0 <= ty1 && tx0 <= tx1) {
+			dirty_row_min = MIN(dirty_row_min, uint32_t(ty0));
+			dirty_row_max = MAX(dirty_row_max, uint32_t(ty1));
+		}
 		for (int ty = ty0; ty <= ty1; ty++) {
 			uint32_t *row_ptr = buf + ZBIN_HEADER_UINTS + uint32_t(ty) * tile_cols * ANGE_ZBIN_WORDS_PER_TILE;
 			for (int tx = tx0; tx <= tx1; tx++) {

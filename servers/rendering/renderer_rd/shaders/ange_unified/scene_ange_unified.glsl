@@ -1356,7 +1356,16 @@ void main() {
 			glossy_source = glossy_source || clearcoat > half(0.01);
 #endif
 			int brick = voxel_brick_index(cell);
-			atomicOr(voxels.words[VOXEL_BRICKS + (brick >> 5)], 1u << (brick & 31));
+			uint bbit = 1u << (brick & 31);
+			if ((atomicOr(voxels.words[VOXEL_BRICKS + (brick >> 5)], bbit) & bbit) == 0u) {
+				uvec3 bc = uvec3(cell >> 2);
+				atomicMax(voxels.words[VOXEL_BRICK_AABB + 0], 16u - bc.x);
+				atomicMax(voxels.words[VOXEL_BRICK_AABB + 1], 8u - bc.y);
+				atomicMax(voxels.words[VOXEL_BRICK_AABB + 2], 16u - bc.z);
+				atomicMax(voxels.words[VOXEL_BRICK_AABB + 3], bc.x + 1u);
+				atomicMax(voxels.words[VOXEL_BRICK_AABB + 4], bc.y + 1u);
+				atomicMax(voxels.words[VOXEL_BRICK_AABB + 5], bc.z + 1u);
+			}
 			uint face_bit = 1u << f;
 			atomicOr(voxels.words[idx], voxel_quadrant_bit(f, point - vec3(cell)) | (glossy_source ? face_bit << 24u : 0u));
 			atomicOr(voxels.words[VOXEL_PAYLOAD + slot], instances.data[draw_call.instance_index].layer_mask);

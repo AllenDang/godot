@@ -32,6 +32,10 @@ private:
 	RID storage_buffer;
 	uint32_t allocated_bytes = 0;
 	bool last_empty = false;
+	uint32_t prev_tile_cols = 0;
+	uint32_t prev_tile_rows = 0;
+	uint32_t dirty_row_min = UINT32_MAX;
+	uint32_t dirty_row_max = 0;
 	LocalVector<uint32_t> cpu_staging;
 	LocalVector<LightEntry> scratch_lights;
 

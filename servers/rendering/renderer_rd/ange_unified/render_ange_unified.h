@@ -227,6 +227,7 @@ private:
 		}
 
 		void ensure_allocated(RD::DataFormat p_color_format);
+		RID ensure_raw_scene_color();
 		RID get_main_multipass_fb(bool p_use_raw_color, bool p_use_flora = false, bool p_flora_desktop_compute = false, bool p_flora_has_velocity = false);
 		RID get_single_forward_fb(bool p_use_raw_color, bool p_resolve_depth = false);
 		RID get_gbuffer_input_uniform_set(RID p_tile_shader_rd);
@@ -687,6 +688,15 @@ protected:
 		};
 		mutable VertexArrayCache va_cache[2]; // 0 = main surface, 1 = shadow surface
 
+		struct PsoCache {
+			uint32_t pipeline_version = 0;
+			SceneShaderAngeUnified::ShaderData *shader = nullptr;
+			SceneShaderAngeUnified::ShaderData::PipelineKey key;
+			RID pipeline;
+			bool valid = false;
+		};
+		mutable PsoCache pso_cache[2]; // 0 = main pass, 1 = shadow pass (specialized PSOs only)
+
 		GeometryInstanceSurfaceDataCache *next = nullptr;
 		GeometryInstanceAngeUnified *owner = nullptr;
 
@@ -710,6 +720,8 @@ protected:
 		uint64_t prev_transform_change_frame = UINT_MAX;
 		bool prev_transform_dirty = true;
 		Transform3D prev_transform;
+		float transform_3x4[12] = { 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0 };
+		float prev_transform_3x4[12] = { 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0 };
 		uint64_t pvsc_visit_tag = 0;
 
 		uint32_t gi_offset_cache = 0;

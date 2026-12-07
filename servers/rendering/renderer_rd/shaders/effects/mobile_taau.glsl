@@ -81,14 +81,12 @@ vec3 sample_history_catmull_rom_5(highp vec2 uv) {
 	highp vec2 tc1 = floor(sample_pos - 0.5) + 0.5;
 	highp vec2 f = sample_pos - tc1;
 	highp vec2 f2 = f * f;
-	highp vec2 f3 = f2 * f;
 
-	highp vec2 w0 = -0.5 * f3 + f2 - 0.5 * f;
-	highp vec2 w1 = 1.5 * f3 - 2.5 * f2 + 1.0;
-	highp vec2 w2 = -1.5 * f3 + 2.0 * f2 + 0.5 * f;
-	highp vec2 w3 = 0.5 * f3 - 0.5 * f2;
+	highp vec2 w0 = f * (-0.5 * f2 + f - 0.5);
+	highp vec2 w2 = f * (-1.5 * f2 + 2.0 * f + 0.5);
+	highp vec2 w3 = f2 * (0.5 * f - 0.5);
+	highp vec2 w12 = 1.0 + f * (0.5 - 0.5 * f);
 
-	highp vec2 w12 = w1 + w2;
 	highp vec2 tc0 = (tc1 - 1.0) * params.inv_target_size;
 	highp vec2 tc3 = (tc1 + 2.0) * params.inv_target_size;
 	highp vec2 tc12 = (tc1 + w2 / max(w12, vec2(1e-5))) * params.inv_target_size;
@@ -98,7 +96,7 @@ vec3 sample_history_catmull_rom_5(highp vec2 uv) {
 	float wr = w3.x * w12.y;
 	float wt = w12.x * w0.y;
 	float wb = w12.x * w3.y;
-	float w_sum = wc + wl + wr + wt + wb;
+	float w_sum = w12.y + w12.x * (1.0 - w12.y);
 
 	vec3 accum =
 			textureLod(u_history, vec2(tc12.x, tc12.y), 0.0).rgb * wc +
@@ -107,6 +105,12 @@ vec3 sample_history_catmull_rom_5(highp vec2 uv) {
 			textureLod(u_history, vec2(tc12.x, tc0.y), 0.0).rgb * wt +
 			textureLod(u_history, vec2(tc12.x, tc3.y), 0.0).rgb * wb;
 	return max(accum / max(w_sum, 1e-5), vec3(0.0));
+}
+
+highp vec2 derive_folded_motion_vector(ivec2 closest_coord, float closest_depth) {
+	highp vec4 prev_uv_h = params.reprojection_matrix * vec4(vec2(closest_coord), closest_depth, 1.0);
+	highp vec2 closest_uv = (vec2(closest_coord) + 0.5) * params.inv_internal_size;
+	return prev_uv_h.xy / prev_uv_h.w - closest_uv;
 }
 
 vec3 clip_ycocg_aabb(vec3 aabb_min, vec3 aabb_max, vec3 center, vec3 history) {
@@ -159,9 +163,11 @@ void main() {
 	highp vec2 src_pos = dst_uv * params.internal_size;
 	ivec2 src_center = clamp(ivec2(floor(src_pos)), ivec2(0), max_src);
 
-	// Separable Gaussian Blackman-Harris weights (6 exp() instead of 9, exact even on clamped borders).
+	// Separable Gaussian Blackman-Harris weights (6 exp2() instead of 9, exact even on clamped borders).
 	int cx[3], cy[3];
 	float wx[3], wy[3];
+	float wsum_x = 0.0;
+	float wsum_y = 0.0;
 	for (int k = 0; k < 3; k++) {
 		cx[k] = clamp(src_center.x + k - 1, 0, max_src.x);
 		cy[k] = clamp(src_center.y + k - 1, 0, max_src.y);
@@ -169,6 +175,8 @@ void main() {
 		float ddy = (float(cy[k]) + 0.5) + params.jitter_pixels.y - src_pos.y;
 		wx[k] = exp2((-2.29 * 1.44269504089) * ddx * ddx);
 		wy[k] = exp2((-2.29 * 1.44269504089) * ddy * ddy);
+		wsum_x += wx[k];
+		wsum_y += wy[k];
 	}
 
 	// 1. Reversed-Z (near = 1.0, far = 0.0) 3x3 closest-depth dilation + YCoCg neighborhood moments.
@@ -178,14 +186,14 @@ void main() {
 	vec3 m1 = vec3(0.0);
 	vec3 m2 = vec3(0.0);
 	vec3 filtered_ycocg = vec3(0.0);
-	float weight_sum = 0.0;
+	float weight_sum = wsum_x * wsum_y;
 
 	if (sc_use_lds_tile) {
 		int tw_i = int(tile_w);
 		for (int j = 0; j < 3; j++) {
 			int coord_y = cy[j];
 			int row_off = (coord_y - tile_p0.y) * tw_i - tile_p0.x;
-			float w_y = wy[j];
+			vec3 row_ycocg = vec3(0.0);
 			for (int i = 0; i < 3; i++) {
 				int coord_x = cx[i];
 				vec4 t = s_tile[row_off + coord_x];
@@ -198,16 +206,14 @@ void main() {
 				vec3 c_ycocg = t.xyz;
 				m1 += c_ycocg;
 				m2 += c_ycocg * c_ycocg;
-
-				float w = wx[i] * w_y;
-				filtered_ycocg += c_ycocg * w;
-				weight_sum += w;
+				row_ycocg += c_ycocg * wx[i];
 			}
+			filtered_ycocg += row_ycocg * wy[j];
 		}
 	} else {
 		for (int j = 0; j < 3; j++) {
 			int coord_y = cy[j];
-			float w_y = wy[j];
+			vec3 row_ycocg = vec3(0.0);
 			for (int i = 0; i < 3; i++) {
 				ivec2 coord = ivec2(cx[i], coord_y);
 				float d = texelFetch(u_depth, coord, 0).r;
@@ -219,11 +225,9 @@ void main() {
 				vec3 c_ycocg = hdr_tonemap_ycocg(texelFetch(u_color, coord, 0).rgb);
 				m1 += c_ycocg;
 				m2 += c_ycocg * c_ycocg;
-
-				float w = wx[i] * w_y;
-				filtered_ycocg += c_ycocg * w;
-				weight_sum += w;
+				row_ycocg += c_ycocg * wx[i];
 			}
+			filtered_ycocg += row_ycocg * wy[j];
 		}
 	}
 
@@ -232,16 +236,14 @@ void main() {
 	// 2. Resolve exact motion vector (skip u_velocity fetch entirely when scene is static).
 	highp vec2 velocity;
 	if (sc_static_velocity) {
-		highp vec2 closest_uv = (vec2(closest_coord) + 0.5) * params.inv_internal_size;
-		velocity = derive_motion_vector(closest_uv, closest_depth, params.reprojection_matrix);
+		velocity = derive_folded_motion_vector(closest_coord, closest_depth);
 	} else {
 		highp vec2 raw_vel = texelFetch(u_velocity, closest_coord, 0).xy;
 		if (any(isnan(raw_vel)) || any(isinf(raw_vel))) {
 			raw_vel = vec2(-1.0);
 		}
 		if (all(lessThanEqual(raw_vel, vec2(-1.0)))) {
-			highp vec2 closest_uv = (vec2(closest_coord) + 0.5) * params.inv_internal_size;
-			velocity = derive_motion_vector(closest_uv, closest_depth, params.reprojection_matrix);
+			velocity = derive_folded_motion_vector(closest_coord, closest_depth);
 		} else {
 			velocity = raw_vel;
 		}

@@ -23,6 +23,9 @@ layout(push_constant, std430) uniform ClearPC {
 void main() {
 	if (pc.clear_bricks != 0u) {
 		voxels.words[VOXEL_BRICKS + int(gl_LocalInvocationIndex)] = 0u;
+		if (gl_LocalInvocationIndex < 6u) {
+			voxels.words[VOXEL_BRICK_AABB + int(gl_LocalInvocationIndex)] = 0u;
+		}
 		return;
 	}
 	int my_brick = (int(gl_WorkGroupID.z) * (VOXEL_SIZE.y / 4) + int(gl_WorkGroupID.y)) * (VOXEL_SIZE.x / 4) + int(gl_WorkGroupID.x);

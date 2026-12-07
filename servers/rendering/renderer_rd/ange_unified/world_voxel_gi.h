@@ -16,7 +16,7 @@ namespace RendererSceneRenderImplementation {
 // Capture the material shells at twice that resolution, independently of the eye.
 class WorldVoxelGI {
 	static constexpr uint32_t CELL_COUNT = 64 * 32 * 64;
-	static constexpr uint32_t GEOMETRY_BYTES = (CELL_COUNT * (1 + 6 * 3) + CELL_COUNT / (64 * 32)) * sizeof(uint32_t);
+	static constexpr uint32_t GEOMETRY_BYTES = (CELL_COUNT * (1 + 6 * 3) + CELL_COUNT / (64 * 32) + 8) * sizeof(uint32_t);
 
 	GiVoxelBoundaryShaderRD boundary_shader;
 	RID boundary_version, boundary_pipeline, boundary_radiance;

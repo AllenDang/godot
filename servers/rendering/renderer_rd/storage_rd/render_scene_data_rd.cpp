@@ -121,10 +121,12 @@ void RenderSceneDataRD::update_ubo(RID p_uniform_buffer, RSE::ViewportDebugDraw 
 
 	ubo.flags |= p_pancake_shadows ? SCENE_DATA_FLAGS_USE_PANCAKE_SHADOWS : 0;
 
-	RendererRD::MaterialStorage::store_soft_shadow_kernel(render_scene_render->directional_penumbra_shadow_kernel_get(), ubo.directional_penumbra_shadow_kernel);
-	RendererRD::MaterialStorage::store_soft_shadow_kernel(render_scene_render->directional_soft_shadow_kernel_get(), ubo.directional_soft_shadow_kernel);
-	RendererRD::MaterialStorage::store_soft_shadow_kernel(render_scene_render->penumbra_shadow_kernel_get(), ubo.penumbra_shadow_kernel);
-	RendererRD::MaterialStorage::store_soft_shadow_kernel(render_scene_render->soft_shadow_kernel_get(), ubo.soft_shadow_kernel);
+	if (!shadow_pass) {
+		RendererRD::MaterialStorage::store_soft_shadow_kernel(render_scene_render->directional_penumbra_shadow_kernel_get(), ubo.directional_penumbra_shadow_kernel);
+		RendererRD::MaterialStorage::store_soft_shadow_kernel(render_scene_render->directional_soft_shadow_kernel_get(), ubo.directional_soft_shadow_kernel);
+		RendererRD::MaterialStorage::store_soft_shadow_kernel(render_scene_render->penumbra_shadow_kernel_get(), ubo.penumbra_shadow_kernel);
+		RendererRD::MaterialStorage::store_soft_shadow_kernel(render_scene_render->soft_shadow_kernel_get(), ubo.soft_shadow_kernel);
+	}
 	ubo.camera_visible_layers = camera_visible_layers;
 	ubo.pass_alpha_multiplier = p_opaque_render_buffers && p_apply_alpha_multiplier ? 0.0f : 1.0f;
 
@@ -243,16 +245,18 @@ void RenderSceneDataRD::update_ubo(RID p_uniform_buffer, RSE::ViewportDebugDraw 
 		}
 	}
 
-	for (int i = 0; i < 4; i++) {
-		ubo.sky_capture_data[i] = 0.0f;
-		ubo.sky_capture_fallback[i] = 0.0f;
+	if (!shadow_pass) {
+		for (int i = 0; i < 4; i++) {
+			ubo.sky_capture_data[i] = 0.0f;
+			ubo.sky_capture_fallback[i] = 0.0f;
+		}
+		Basis old_capture_correction, next_capture_correction;
+		if (p_env.is_valid()) {
+			render_scene_render->get_sky()->sky_get_capture_orientation_corrections(render_scene_render->environment_get_sky(p_env), render_scene_render->environment_get_sky_orientation(p_env), old_capture_correction, next_capture_correction);
+		}
+		RendererRD::MaterialStorage::store_transform_3x3(old_capture_correction, ubo.sky_capture_old_xform);
+		RendererRD::MaterialStorage::store_transform_3x3(next_capture_correction, ubo.sky_capture_next_xform);
 	}
-	Basis old_capture_correction, next_capture_correction;
-	if (p_env.is_valid()) {
-		render_scene_render->get_sky()->sky_get_capture_orientation_corrections(render_scene_render->environment_get_sky(p_env), render_scene_render->environment_get_sky_orientation(p_env), old_capture_correction, next_capture_correction);
-	}
-	RendererRD::MaterialStorage::store_transform_3x3(old_capture_correction, ubo.sky_capture_old_xform);
-	RendererRD::MaterialStorage::store_transform_3x3(next_capture_correction, ubo.sky_capture_next_xform);
 	if (p_camera_attributes.is_valid()) {
 		ubo.emissive_exposure_normalization = RSG::camera_attributes->camera_attributes_get_exposure_normalization_factor(p_camera_attributes);
 		ubo.IBL_exposure_normalization = 1.0;
@@ -322,7 +326,7 @@ void RenderSceneDataRD::update_ubo(RID p_uniform_buffer, RSE::ViewportDebugDraw 
 	}
 
 	uniform_buffer = p_uniform_buffer;
-	RD::get_singleton()->buffer_update(uniform_buffer, 0, sizeof(UBODATA), &ubo);
+	RD::get_singleton()->buffer_update(uniform_buffer, 0, calculate_motion_vectors ? sizeof(UBODATA) : sizeof(UBO), &ubo);
 }
 
 RID RenderSceneDataRD::get_uniform_buffer() const {

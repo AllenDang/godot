@@ -134,9 +134,23 @@ void MobileTAAU::process(
 	Projection correction;
 	correction.set_depth_correction(true, true, false);
 	Projection reprojection = (correction * p_previous_projection) * p_previous_transform.affine_inverse() * p_current_transform * (correction * p_current_projection).inverse();
+	// Pre-fold internal pixel-center->NDC and previous NDC->UV into reprojection_matrix.
+	const float sx = 2.0f / float(internal_size.x);
+	const float sy = 2.0f / float(internal_size.y);
+	Projection px_to_ndc;
+	px_to_ndc.columns[0] = Vector4(sx, 0.0f, 0.0f, 0.0f);
+	px_to_ndc.columns[1] = Vector4(0.0f, sy, 0.0f, 0.0f);
+	px_to_ndc.columns[2] = Vector4(0.0f, 0.0f, 2.0f, 0.0f);
+	px_to_ndc.columns[3] = Vector4(0.5f * sx - 1.0f, 0.5f * sy - 1.0f, -1.0f, 1.0f);
+	Projection ndc_to_uv;
+	ndc_to_uv.columns[0] = Vector4(0.5f, 0.0f, 0.0f, 0.0f);
+	ndc_to_uv.columns[1] = Vector4(0.0f, 0.5f, 0.0f, 0.0f);
+	ndc_to_uv.columns[2] = Vector4(0.0f, 0.0f, 1.0f, 0.0f);
+	ndc_to_uv.columns[3] = Vector4(0.5f, 0.5f, 0.0f, 1.0f);
+	Projection folded_reprojection = ndc_to_uv * reprojection * px_to_ndc;
 
 	PushConstant push = {};
-	MaterialStorage::store_camera(reprojection, push.reprojection_matrix);
+	MaterialStorage::store_camera(folded_reprojection, push.reprojection_matrix);
 	push.internal_size[0] = float(internal_size.x);
 	push.internal_size[1] = float(internal_size.y);
 	push.target_size[0] = float(target_size.x);

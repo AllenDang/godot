@@ -1449,6 +1449,7 @@ private:
 			uint32_t uniform_set_format = 0;
 			RDD::UniformSetID uniform_set_driver_id;
 			RID uniform_set;
+			UniformSet *uniform_set_ptr = nullptr;
 			bool bound = false;
 		};
 
@@ -1545,6 +1546,7 @@ public:
 	 * @param p_clear_color Must use linear encoding when HDR 2D is active.
 	 */
 	DrawListID draw_list_begin_for_screen(DisplayServerEnums::WindowID p_screen = 0, const Color &p_clear_color = Color());
+	DrawListID draw_list_begin_for_screen_discard(DisplayServerEnums::WindowID p_screen = 0);
 	/**
 	 * @param p_clear_color_values Color values must use linear encoding when HDR 2D is active.
 	 */
@@ -1642,6 +1644,7 @@ private:
 			uint32_t uniform_set_format = 0;
 			RDD::UniformSetID uniform_set_driver_id;
 			RID uniform_set;
+			UniformSet *uniform_set_ptr = nullptr;
 			bool bound = false;
 		};
 

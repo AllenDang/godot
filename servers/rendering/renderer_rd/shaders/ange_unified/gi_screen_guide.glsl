@@ -49,8 +49,13 @@ void main() {
 	vec3 dy = vec3(u.x * cwy, uy * cwy, -zy) - center;
 
 	vec3 n = cross(left ? -dx : dx, up ? dy : -dy);
-	vec3 v = p23 == 0.0 ? vec3(0.0, 0.0, 1.0) : normalize(-center);
-	float len = length(n);
-	vec3 res = len > 1e-8 ? n * ((dot(n, v) < 0.0 ? -1.0 : 1.0) / len) : v;
+	float len2 = dot(n, n);
+	vec3 res;
+	if (len2 > 1e-16) {
+		float facing = p23 == 0.0 ? n.z : -dot(n, center);
+		res = n * ((facing < 0.0 ? -1.0 : 1.0) * inversesqrt(len2));
+	} else {
+		res = p23 == 0.0 ? vec3(0.0, 0.0, 1.0) : normalize(-center);
+	}
 	imageStore(guide, p, vec4(res, z));
 }

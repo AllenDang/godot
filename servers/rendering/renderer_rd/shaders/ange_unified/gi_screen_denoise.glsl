@@ -51,7 +51,7 @@ void main() {
 	for (int i = int(gl_LocalInvocationIndex); i < 100; i += 64) {
 		ivec2 q = clamp(origin + ivec2(i % 10, i / 10) - 1, ivec2(0), size - 1);
 		float z = texelFetch(linear_depth, q, 0).r;
-		vec3 pos = view_position((vec2(q) + 0.5) / vec2(size), z);
+		vec3 pos = view_position_mip(q, 0, z);
 		ao_guides[i] = vec4(z < SKY_DEPTH ? depth_normal(linear_depth, q, 0, pos) : vec3(0.0), z);
 		ao_values[i] = texelFetch(raw_gi, q, 0).r;
 	}
@@ -82,7 +82,7 @@ void main() {
 		ao = sum / total;
 	}
 	if (guide.w < SKY_DEPTH && params.history_valid != 0) {
-		vec4 pos = vec4(view_position((vec2(p) + 0.5) / vec2(size), guide.w), 1.0);
+		vec4 pos = vec4(view_position_mip(p, 0, guide.w), 1.0);
 		vec4 clip = params.view_to_history_clip * pos;
 		vec2 uv = clip.xy / max(clip.w, 1e-6) * 0.5 + 0.5;
 		float expected = dot(params.history_depth_row, pos);
@@ -156,7 +156,7 @@ void main() {
 	for (int i = lane; i < SOURCE.x * SOURCE.y; i += LANES) {
 		ivec2 q = clamp(origin + ivec2(i % SOURCE.x, i / SOURCE.x) - 3, ivec2(0), hi);
 		float z = texelFetch(linear_depth, q, 0).r;
-		vec3 pos = view_position((vec2(q) + 0.5) / vec2(size), z);
+		vec3 pos = view_position_mip(q, 0, z);
 		guides[i] = vec4(z < SKY_DEPTH ? depth_normal(linear_depth, q, 0, pos) : vec3(0.0), z);
 		gi_tile[i] = texelFetch(raw_gi, q, 0);
 		bent_tile[i] = packSnorm4x8(texelFetch(raw_bent, q, 0));
@@ -344,7 +344,7 @@ void main() {
 #endif
 		}
 		if (params.history_valid != 0) {
-			vec4 pos = vec4(view_position((vec2(p) + 0.5) / vec2(size), center.w), 1.0);
+			vec4 pos = vec4(view_position_mip(p, 0, center.w), 1.0);
 			vec4 clip = params.view_to_history_clip * pos;
 			vec2 uv = clip.xy / max(clip.w, 1e-6) * 0.5 + 0.5;
 			float expected = dot(params.history_depth_row, pos);
@@ -362,10 +362,11 @@ void main() {
 		}
 		float luma = dot(gi.rgb, vec3(0.2126, 0.7152, 0.0722));
 		gi.rgb *= min(1.0, params.feedback_gain * 16.0 * (1.0 - gi.a) / max(luma, 1e-6));
+		float blen2 = dot(bent.xyz, bent.xyz);
 #ifdef USE_DEPTH_GUIDE
-		bent.xyz = length(bent.xyz) > 1e-4 ? normalize(bent.xyz) : texelFetch(raw_bent, p, 0).xyz;
+		bent.xyz = blen2 > 1e-8 ? (bent.xyz * inversesqrt(blen2)) : texelFetch(raw_bent, p, 0).xyz;
 #else
-		bent.xyz = length(bent.xyz) > 1e-4 ? normalize(bent.xyz) : load_bent(local).xyz;
+		bent.xyz = blen2 > 1e-8 ? (bent.xyz * inversesqrt(blen2)) : load_bent(local).xyz;
 #endif
 	}
 	imageStore(dst_gi, p, gi);

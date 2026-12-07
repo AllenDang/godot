@@ -19,38 +19,13 @@ layout(push_constant, std430) uniform Gather { uint first; uint last; uint z_off
 const uint ESCAPE = 0xffffffffu;
 const uint BACKFACE = 0xfffffffeu;
 
-shared uint s_bmin_x, s_bmin_y, s_bmin_z;
-shared uint s_bmax_x, s_bmax_y, s_bmax_z;
+shared uint s_aabb[6];
 
 void main() {
 	uint lid = gl_LocalInvocationIndex;
-	uint bw = voxels.words[VOXEL_BRICKS + lid];
-	s_bricks[lid] = bw;
-	if (lid == 0u) {
-		s_bmin_x = 16u;
-		s_bmin_y = 8u;
-		s_bmin_z = 16u;
-		s_bmax_x = 0u;
-		s_bmax_y = 0u;
-		s_bmax_z = 0u;
-	}
-	barrier();
-	if (bw != 0u) {
-		uint bz = lid >> 2u;
-		uint by_base = (lid & 3u) << 1u;
-		uint lo = bw & 0xFFFFu;
-		uint hi = bw >> 16u;
-		uint xmask = lo | hi;
-		uint x0 = uint(findLSB(xmask));
-		uint x1 = uint(findMSB(xmask));
-		uint y0 = lo != 0u ? by_base : (by_base + 1u);
-		uint y1 = hi != 0u ? (by_base + 1u) : by_base;
-		atomicMin(s_bmin_x, x0);
-		atomicMax(s_bmax_x, x1);
-		atomicMin(s_bmin_y, y0);
-		atomicMax(s_bmax_y, y1);
-		atomicMin(s_bmin_z, bz);
-		atomicMax(s_bmax_z, bz);
+	s_bricks[lid] = voxels.words[VOXEL_BRICKS + lid];
+	if (lid < 6u) {
+		s_aabb[lid] = voxels.words[VOXEL_BRICK_AABB + lid];
 	}
 	barrier();
 
@@ -75,11 +50,11 @@ void main() {
 	vec3 ray_start = origin + 0.001 * dir;
 	float max_t = 160.0;
 	uint hit = ESCAPE;
-	bool do_trace = s_bmin_x <= s_bmax_x;
+	bool do_trace = s_aabb[3] != 0u;
 
 	if (do_trace) {
-		vec3 bmin = vec3(s_bmin_x, s_bmin_y, s_bmin_z) * 4.0;
-		vec3 bmax = vec3(s_bmax_x + 1u, s_bmax_y + 1u, s_bmax_z + 1u) * 4.0;
+		vec3 bmin = vec3(16u - s_aabb[0], 8u - s_aabb[1], 16u - s_aabb[2]) * 4.0;
+		vec3 bmax = vec3(s_aabb[3], s_aabb[4], s_aabb[5]) * 4.0;
 		vec3 inv_d = 1.0 / mix(dir, vec3(1e-7), lessThan(abs(dir), vec3(1e-7)));
 		vec3 t0 = (bmin - ray_start) * inv_d;
 		vec3 t1 = (bmax - ray_start) * inv_d;

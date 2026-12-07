@@ -121,7 +121,7 @@ private:
 	RID guide_pipeline;
 	GiHizPyramidShaderRD pyramid_shader;
 	RID pyramid_version;
-	RID pyramid_pipeline[4];
+	RID pyramid_pipeline[5];
 	GiScreenDenoiseShaderRD denoise_shader;
 	RID denoise_version;
 	RID denoise_pipeline[SCREEN_VARIANT_COUNT];

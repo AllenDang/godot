@@ -291,7 +291,10 @@ int32_t RenderingDeviceGraph::_add_to_command_list(int32_t p_command_index, int3
 void RenderingDeviceGraph::_add_adjacent_command(int32_t p_previous_command_index, int32_t p_command_index, RecordedCommand *r_command) {
 	const uint32_t previous_command_data_offset = command_data_offsets[p_previous_command_index];
 	RecordedCommand &previous_command = *reinterpret_cast<RecordedCommand *>(&command_data[previous_command_data_offset]);
-	previous_command.adjacent_command_list_index = _add_to_command_list(p_command_index, previous_command.adjacent_command_list_index);
+	if (previous_command.last_adjacent_command_index != p_command_index) {
+		previous_command.last_adjacent_command_index = p_command_index;
+		previous_command.adjacent_command_list_index = _add_to_command_list(p_command_index, previous_command.adjacent_command_list_index);
+	}
 	previous_command.next_stages = previous_command.next_stages | r_command->self_stages;
 	r_command->previous_stages = r_command->previous_stages | previous_command.self_stages;
 }

@@ -399,8 +399,11 @@ void main() {
 	vec4 g2 = subpassLoad(gbuf2_in);
 	uint flags = uint(floor(g2.a * 255.0 + 0.5));
 	float raw_depth = subpassLoad(gbuf_depth_in).r;
-	vec2 screen_uv = gl_FragCoord.xy * scene_data.screen_pixel_size;
-	vec4 p_view_h = inv_projection_matrix * vec4(screen_uv * 2.0 - 1.0, raw_depth, 1.0);
+	// Columns 0 and 1 of inv_projection_matrix have only diagonal [0].x and [1].y non-zero
+	// (even with TAA jitter or asymmetric VR frusta), saving 10 FMAs vs full mat4 * vec4.
+	vec2 ndc_xy = gl_FragCoord.xy * (2.0 * scene_data.screen_pixel_size) - 1.0;
+	vec4 p_view_h = inv_projection_matrix[2] * raw_depth + inv_projection_matrix[3];
+	p_view_h.xy += vec2(inv_projection_matrix[0].x, inv_projection_matrix[1].y) * ndc_xy;
 	vec3 vertex = p_view_h.xyz / max(p_view_h.w, 1e-6);
 	// Evaluate derivatives across the whole quad before covered Flora lanes return.
 	vec3 dv_dx = dFdx(vertex);
@@ -527,6 +530,8 @@ void main() {
 			((1.0 - kc_ev_clamped.r) / max(3.14159265 * (1.0 - e_avg_px), 1e-4));
 
 	// 1. Directional Lights + D32_SFLOAT 2048^2 PCSS Variable-Penumbra Shadows + Screen-Space Contact Shadows:
+	vec3 world_pos = vec3(0.0);
+	bool have_world_pos = false;
 	uint dir_count = sc_directional_lights(scene_data.directional_light_count);
 	uint receiver_mask = tile_lighting.receiver_masks[flags >> 5u];
 	for (uint i = 0u; i < dir_count; i++) {
@@ -545,10 +550,14 @@ void main() {
 		if ((tile_view_features & TILE_DIRECTIONAL_SHADOWS) != 0u && (flags & ANGE_GBUF_FLAG_SHADOWS_DISABLED) == 0u && directional_lights.data[i].shadow_opacity > 0.001) {
 			float s_pssm = ange_eval_directional_pssm_shadow(i, vertex, geo_N, scene_data.taa_frame_count);
 			if ((tile_view_features & TILE_CONTACT_SHADOWS) != 0u && view_dist < 20.0 && s_pssm > 0.02 && (!has_foliage || shading_model != ANGE_SHADING_TWO_SIDED_FOLIAGE) && dot(geo_N, L) > 0.02) {
-				vec3 cs_world_pos = ange_inv_view_point(vertex);
-				vec3 cs_world_geo_N = normalize(ange_inv_view_dir(geo_N));
-				vec3 world_L = normalize(ange_inv_view_dir(L));
-				s_pssm *= ange_eval_screen_contact_shadow(cs_world_pos, cs_world_geo_N, world_L, view_dist, scene_data.taa_frame_count);
+				if (!have_world_pos) {
+					world_pos = ange_inv_view_point(vertex);
+					have_world_pos = true;
+				}
+				// inv_view_matrix 3x3 is orthonormalized in RendererSceneCull; inputs are unit vectors.
+				vec3 cs_world_geo_N = ange_inv_view_dir(geo_N);
+				vec3 world_L = ange_inv_view_dir(L);
+				s_pssm *= ange_eval_screen_contact_shadow(world_pos, cs_world_geo_N, world_L, view_dist, scene_data.taa_frame_count);
 			}
 			shadow = mix(1.0, s_pssm, directional_lights.data[i].shadow_opacity);
 		}
@@ -809,12 +818,13 @@ void main() {
 	vec3 direct_lit = diffuse_light * albedo * (1.0 - metallic) + direct_specular_light;
 
 	// 3. Zero-Bake Real-Time Hybrid GI + Multi-Bounce Colored AO + Sky/Probe Specular IBL:
-	vec3 world_pos = vec3(0.0);
 	vec3 world_normal = vec3(0.0, 1.0, 0.0);
 	bool need_world_space = (flags & ANGE_GBUF_FLAG_AMBIENT_DISABLED) == 0u || (tile_view_features & TILE_CAPSULE_AO) != 0u;
 	if (need_world_space) {
-		world_pos = ange_inv_view_point(vertex);
-		world_normal = normalize(ange_inv_view_dir(N));
+		if (!have_world_pos) {
+			world_pos = ange_inv_view_point(vertex);
+		}
+		world_normal = ange_inv_view_dir(N);
 	}
 	float capsule_ambient_ao = (tile_view_features & TILE_CAPSULE_AO) != 0u ? ange_eval_capsule_ambient_ao(world_pos, world_normal) : 1.0;
 	float combined_ao = mat_ao * capsule_ambient_ao;
@@ -862,7 +872,7 @@ void main() {
 		bool use_specular_occlusion = (flags & ANGE_GBUF_FLAG_SPECULAR_OCCLUSION_DISABLED) == 0u;
 		vec3 world_ref_vec = vec3(0.0, 1.0, 0.0);
 		if ((tile_view_features & TILE_WORLD_REFLECTIONS) != 0u || use_specular_occlusion) {
-			world_ref_vec = normalize(ange_inv_view_dir(raw_ref_vec));
+			world_ref_vec = ange_inv_view_dir(raw_ref_vec);
 		}
 		vec3 ref_vec = normalize(mix(raw_ref_vec, N, roughness * roughness));
 		float horizon = min(1.0 + dot(ref_vec, N), 1.0);

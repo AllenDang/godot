@@ -1060,6 +1060,7 @@ public:
 	RendererSceneRender::RenderSDFGIUpdateData sdfgi_update_data;
 
 	uint32_t thread_cull_threshold = 200;
+	uint32_t cull_thread_count = 1;
 
 	mutable RID_Owner<Instance, true> instance_owner{ 65536, 4194304 };
 

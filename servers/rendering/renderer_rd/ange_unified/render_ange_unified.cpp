@@ -198,9 +198,6 @@ void RenderAngeUnified::RenderBufferDataAngeUnified::ensure_allocated(RD::DataFo
 	gbuf2 = make_tex(RD::DATA_FORMAT_R8G8B8A8_UNORM, gbuf_transient_usage);
 	gbuf_depth[0] = make_tex(RD::DATA_FORMAT_R32_SFLOAT, gbuf_depth_usage);
 	gbuf_depth[1] = make_tex(RD::DATA_FORMAT_R32_SFLOAT, gbuf_depth_usage);
-	if (RenderAngeUnified::get_singleton() && RenderAngeUnified::get_singleton()->enable_taau) {
-		raw_scene_color = make_tex(p_color_format, RenderSceneBuffersRD::get_color_usage_bits(false, false, false));
-	}
 
 	// Clear both ping-pong depth targets once so prev_depth_pyramid is valid immediately.
 	for (int p = 0; p < 2; p++) {
@@ -220,11 +217,29 @@ void RenderAngeUnified::RenderBufferDataAngeUnified::ensure_allocated(RD::DataFo
 	clear_cached_handles();
 }
 
+RID RenderAngeUnified::RenderBufferDataAngeUnified::ensure_raw_scene_color() {
+	if (raw_scene_color.is_valid()) {
+		return raw_scene_color;
+	}
+	ERR_FAIL_NULL_V(render_buffers, RID());
+	RD::TextureFormat tf;
+	tf.format = allocated_color_format;
+	tf.width = allocated_size.x;
+	tf.height = allocated_size.y;
+	tf.usage_bits = RenderSceneBuffersRD::get_color_usage_bits(false, false, false);
+	if (allocated_views > 1) {
+		tf.texture_type = RD::TEXTURE_TYPE_2D_ARRAY;
+		tf.array_layers = allocated_views;
+	}
+	raw_scene_color = RD::get_singleton()->texture_create(tf, RD::TextureView());
+	return raw_scene_color;
+}
+
 RID RenderAngeUnified::RenderBufferDataAngeUnified::get_main_multipass_fb(bool p_use_raw_color, bool p_use_flora, bool p_flora_desktop_compute, bool p_flora_has_velocity) {
 	ERR_FAIL_NULL_V(render_buffers, RID());
 	ensure_allocated(render_buffers->get_base_data_format());
 
-	const RID color_tex = p_use_raw_color ? raw_scene_color : render_buffers->get_internal_texture();
+	const RID color_tex = p_use_raw_color ? ensure_raw_scene_color() : render_buffers->get_internal_texture();
 	const RID depth_tex = render_buffers->get_depth_texture();
 	RID vis_tex;
 	RID vel_tex;
@@ -383,9 +398,9 @@ RID RenderAngeUnified::RenderBufferDataAngeUnified::get_single_forward_fb(bool p
 	if (use_msaa) {
 		textures.push_back(render_buffers->get_color_msaa());
 		textures.push_back(render_buffers->get_depth_msaa());
-		textures.push_back(p_use_raw_color ? raw_scene_color : render_buffers->get_internal_texture());
+		textures.push_back(p_use_raw_color ? ensure_raw_scene_color() : render_buffers->get_internal_texture());
 	} else {
-		textures.push_back(p_use_raw_color ? raw_scene_color : render_buffers->get_internal_texture());
+		textures.push_back(p_use_raw_color ? ensure_raw_scene_color() : render_buffers->get_internal_texture());
 		textures.push_back(render_buffers->get_depth_texture());
 	}
 
@@ -2406,7 +2421,7 @@ void RenderAngeUnified::_render_scene(RenderDataRD *p_render_data, const Color &
 
 	if (!is_reflection_probe && (!use_msaa || msaa_gi)) {
 		if (run_taau && !use_raw_color) {
-			copy_effects->copy_to_fb_rect(rb->get_internal_texture(), FramebufferCacheRD::get_singleton()->get_cache(rb_data->raw_scene_color), Rect2i(Point2i(), screen_size));
+			copy_effects->copy_to_fb_rect(rb->get_internal_texture(), FramebufferCacheRD::get_singleton()->get_cache(rb_data->ensure_raw_scene_color()), Rect2i(Point2i(), screen_size));
 		}
 
 		// Sparse dynamic motion vectors (0 cost for static terrain/buildings; (-1, -1) sentinel derived inline by MobileTAAU):
@@ -2463,7 +2478,7 @@ void RenderAngeUnified::_render_scene(RenderDataRD *p_render_data, const Color &
 			RID resolved_tex = temporal_upscaler.resolve(
 					frame,
 					rb,
-					rb_data->raw_scene_color,
+					rb_data->ensure_raw_scene_color(),
 					rb_data->gbuf_depth[rb_data->curr_depth_ping],
 					curr_view_proj,
 					rb_data->prev_view_proj,
@@ -3000,14 +3015,16 @@ void RenderAngeUnified::_fill_instance_data(RenderListType p_render_list, uint32
 		GeometryInstanceAngeUnified *inst = surface->owner;
 
 		SceneState::InstanceData &instance_data = gpu_base[i + p_offset];
+		static constexpr float kIdentity3x4[12] = { 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0 };
 		if (inst->prev_transform_dirty && frame > inst->prev_transform_change_frame && inst->prev_transform_change_frame) {
 			inst->prev_transform = inst->transform;
+			memcpy(inst->prev_transform_3x4, inst->transform_3x4, sizeof(inst->prev_transform_3x4));
 			inst->prev_transform_dirty = false;
 		}
 
 		if (inst->store_transform_cache) {
-			RendererRD::MaterialStorage::store_transform_transposed_3x4(inst->transform, instance_data.transform);
-			RendererRD::MaterialStorage::store_transform_transposed_3x4(inst->prev_transform, instance_data.prev_transform);
+			memcpy(instance_data.transform, inst->transform_3x4, sizeof(inst->transform_3x4));
+			memcpy(instance_data.prev_transform, inst->prev_transform_3x4, sizeof(inst->prev_transform_3x4));
 #ifdef REAL_T_IS_DOUBLE
 			RendererRD::MaterialStorage::split_double(inst->transform.origin.x, &instance_data.transform[3], &instance_data.model_precision[0]);
 			RendererRD::MaterialStorage::split_double(inst->transform.origin.y, &instance_data.transform[7], &instance_data.model_precision[1]);
@@ -3017,8 +3034,8 @@ void RenderAngeUnified::_fill_instance_data(RenderListType p_render_list, uint32
 			RendererRD::MaterialStorage::split_double(inst->prev_transform.origin.z, &instance_data.prev_transform[11], &instance_data.prev_model_precision[2]);
 #endif
 		} else {
-			RendererRD::MaterialStorage::store_transform_transposed_3x4(Transform3D(), instance_data.transform);
-			RendererRD::MaterialStorage::store_transform_transposed_3x4(Transform3D(), instance_data.prev_transform);
+			memcpy(instance_data.transform, kIdentity3x4, sizeof(kIdentity3x4));
+			memcpy(instance_data.prev_transform, kIdentity3x4, sizeof(kIdentity3x4));
 #ifdef REAL_T_IS_DOUBLE
 			memset(instance_data.model_precision, 0, sizeof(instance_data.model_precision));
 			memset(instance_data.prev_model_precision, 0, sizeof(instance_data.prev_model_precision));
@@ -3561,11 +3578,32 @@ void RenderAngeUnified::_render_list_template(RenderingDevice::DrawListID p_draw
 				break;
 			}
 
+			if (likely(pipeline_key.ubershader == 0)) {
+				GeometryInstanceSurfaceDataCache::PsoCache &pc = surf->pso_cache[shadow_pass ? 1 : 0];
+				if (likely(pc.valid && pc.shader == shader && pc.pipeline_version == shader->pipeline_hash_map.get_clear_generation() && pc.key == pipeline_key)) {
+					pipeline_rd = pc.pipeline;
+					pipeline_valid = true;
+					prev_shader = shader;
+					prev_pipeline_key = pipeline_key;
+					prev_pipeline_valid = true;
+					prev_pipeline_hash = 0;
+					break;
+				}
+			}
+
 			uint32_t pipeline_hash = pipeline_key.hash();
-			if (shader != prev_shader || pipeline_hash != prev_pipeline_hash) {
+			if (shader != prev_shader || pipeline_hash != prev_pipeline_hash || prev_pipeline_hash == 0) {
 				RSE::PipelineSource src = pipeline_key.ubershader ? RSE::PIPELINE_SOURCE_DRAW : RSE::PIPELINE_SOURCE_SPECIALIZATION;
 				pipeline_rd = shader->pipeline_hash_map.get_pipeline(pipeline_key, pipeline_hash, pipeline_key.ubershader == (ubershader_iterations - 1), src);
 				if (pipeline_rd.is_valid()) {
+					if (likely(pipeline_key.ubershader == 0)) {
+						GeometryInstanceSurfaceDataCache::PsoCache &pc = surf->pso_cache[shadow_pass ? 1 : 0];
+						pc.pipeline_version = shader->pipeline_hash_map.get_clear_generation();
+						pc.shader = shader;
+						pc.key = pipeline_key;
+						pc.pipeline = pipeline_rd;
+						pc.valid = true;
+					}
 					pipeline_valid = true;
 					prev_shader = shader;
 					prev_pipeline_key = pipeline_key;
@@ -3674,10 +3712,12 @@ void RenderAngeUnified::GeometryInstanceAngeUnified::set_transform(const Transfo
 	uint64_t frame = RSG::rasterizer->get_frame_number();
 	if (frame != prev_transform_change_frame) {
 		prev_transform = transform;
+		memcpy(prev_transform_3x4, transform_3x4, sizeof(prev_transform_3x4));
 		prev_transform_change_frame = frame;
 		prev_transform_dirty = true;
 	}
 	RenderGeometryInstanceBase::set_transform(p_transform, p_aabb, p_transformed_aabb);
+	RendererRD::MaterialStorage::store_transform_transposed_3x4(transform, transform_3x4);
 }
 
 void RenderAngeUnified::GeometryInstanceAngeUnified::set_use_lightmap(RID p_lightmap_instance, const Rect2 &p_lightmap_uv_scale, int p_lightmap_slice_index) {

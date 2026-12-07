@@ -841,17 +841,17 @@ Error RenderingDevice::hit_sbt_range_update(RID p_hit_sbt, HitShaderBindingTable
 
 RenderingDevice::Buffer *RenderingDevice::_get_buffer_from_owner(RID p_buffer) {
 	Buffer *buffer = nullptr;
-	if (vertex_buffer_owner.owns(p_buffer)) {
+	if (storage_buffer_owner.owns(p_buffer)) {
+		buffer = storage_buffer_owner.get_or_null(p_buffer);
+	} else if (uniform_buffer_owner.owns(p_buffer)) {
+		buffer = uniform_buffer_owner.get_or_null(p_buffer);
+	} else if (vertex_buffer_owner.owns(p_buffer)) {
 		buffer = vertex_buffer_owner.get_or_null(p_buffer);
 	} else if (index_buffer_owner.owns(p_buffer)) {
 		buffer = index_buffer_owner.get_or_null(p_buffer);
-	} else if (uniform_buffer_owner.owns(p_buffer)) {
-		buffer = uniform_buffer_owner.get_or_null(p_buffer);
 	} else if (texture_buffer_owner.owns(p_buffer)) {
 		DEV_ASSERT(false && "FIXME: Broken.");
 		//buffer = texture_buffer_owner.get_or_null(p_buffer)->buffer;
-	} else if (storage_buffer_owner.owns(p_buffer)) {
-		buffer = storage_buffer_owner.get_or_null(p_buffer);
 	}
 	return buffer;
 }
@@ -3828,8 +3828,6 @@ Size2 RenderingDevice::framebuffer_get_size(RID p_framebuffer) {
 }
 
 bool RenderingDevice::framebuffer_is_valid(RID p_framebuffer) const {
-	_THREAD_SAFE_METHOD_
-
 	return framebuffer_owner.owns(p_framebuffer);
 }
 
@@ -4853,8 +4851,6 @@ RID RenderingDevice::uniform_set_create(const VectorView<RD::Uniform> &p_uniform
 }
 
 bool RenderingDevice::uniform_set_is_valid(RID p_uniform_set) {
-	_THREAD_SAFE_METHOD_
-
 	return uniform_set_owner.owns(p_uniform_set);
 }
 
@@ -5069,8 +5065,6 @@ RID RenderingDevice::render_pipeline_create(RID p_shader, FramebufferFormatID p_
 }
 
 bool RenderingDevice::render_pipeline_is_valid(RID p_pipeline) {
-	_THREAD_SAFE_METHOD_
-
 	return render_pipeline_owner.owns(p_pipeline);
 }
 
@@ -5132,8 +5126,6 @@ RID RenderingDevice::compute_pipeline_create(RID p_shader, const Vector<Pipeline
 }
 
 bool RenderingDevice::compute_pipeline_is_valid(RID p_pipeline) {
-	_THREAD_SAFE_METHOD_
-
 	return compute_pipeline_owner.owns(p_pipeline);
 }
 
@@ -5600,6 +5592,43 @@ RenderingDevice::DrawListID RenderingDevice::draw_list_begin_for_screen(DisplayS
 	return int64_t(ID_TYPE_DRAW_LIST) << ID_BASE_SHIFT;
 }
 
+RenderingDevice::DrawListID RenderingDevice::draw_list_begin_for_screen_discard(DisplayServerEnums::WindowID p_screen) {
+	ERR_RENDER_THREAD_GUARD_V(INVALID_ID);
+
+	ERR_FAIL_COND_V_MSG(draw_list.active, INVALID_ID, "Only one draw list can be active at the same time.");
+	ERR_FAIL_COND_V_MSG(compute_list.active, INVALID_ID, "Only one draw/compute list can be active at the same time.");
+	ERR_FAIL_COND_V_MSG(raytracing_list.active, INVALID_ID, "Only one draw/raytracing list can be active at the same time.");
+
+	RenderingContextDriver::SurfaceID surface = context->surface_get_from_window(p_screen);
+	HashMap<DisplayServerEnums::WindowID, RDD::SwapChainID>::ConstIterator sc_it = screen_swap_chains.find(p_screen);
+	HashMap<DisplayServerEnums::WindowID, RDD::FramebufferID>::ConstIterator fb_it = screen_framebuffers.find(p_screen);
+	ERR_FAIL_COND_V_MSG(surface == 0, 0, "A surface was not created for the screen.");
+	ERR_FAIL_COND_V_MSG(sc_it == screen_swap_chains.end(), INVALID_ID, "Screen was never prepared.");
+	ERR_FAIL_COND_V_MSG(fb_it == screen_framebuffers.end(), INVALID_ID, "Framebuffer was never prepared.");
+
+	Rect2i viewport = Rect2i(0, 0, context->surface_get_width(surface), context->surface_get_height(surface));
+
+	_draw_list_start(viewport);
+	draw_list_usage_epoch++;
+#ifdef DEBUG_ENABLED
+	draw_list_framebuffer_format = screen_get_framebuffer_format(p_screen);
+#endif
+	draw_list_subpass_count = 1;
+
+	RDD::RenderPassClearValue clear_value;
+	clear_value.color = Color();
+
+	RDD::RenderPassID clear_rp = driver->swap_chain_get_render_pass(sc_it->value);
+	RDD::RenderPassID render_pass = driver->swap_chain_get_render_pass_dont_care(sc_it->value);
+	RDG::AttachmentOperation color_op = (render_pass != clear_rp) ? RDG::ATTACHMENT_OPERATION_IGNORE : RDG::ATTACHMENT_OPERATION_CLEAR;
+	draw_graph.add_draw_list_begin(render_pass, fb_it->value, viewport, color_op, clear_value, RDD::PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT, RDD::BreadcrumbMarker::BLIT_PASS, split_swapchain_into_its_own_cmd_buffer);
+
+	draw_graph.add_draw_list_set_viewport(viewport);
+	draw_graph.add_draw_list_set_scissor(viewport);
+
+	return int64_t(ID_TYPE_DRAW_LIST) << ID_BASE_SHIFT;
+}
+
 RenderingDevice::DrawListID RenderingDevice::_draw_list_begin_bind(RID p_framebuffer, BitField<DrawFlags> p_draw_flags, const Vector<Color> &p_clear_color_values, float p_clear_depth_value, uint32_t p_clear_stencil_value, const Rect2 &p_region, uint32_t p_breadcrumb) {
 	return draw_list_begin(p_framebuffer, p_draw_flags, p_clear_color_values, p_clear_depth_value, p_clear_stencil_value, p_region, p_breadcrumb);
 }
@@ -5760,15 +5789,20 @@ void RenderingDevice::draw_list_bind_render_pipeline(DrawListID p_list, RID p_re
 
 	ERR_FAIL_COND(!draw_list.active);
 
+#ifndef DEBUG_ENABLED
+	if (p_render_pipeline == draw_list.state.pipeline && draw_list.state.pipeline.is_valid()) {
+		return; // Redundant state, return before RID lookup.
+	}
+#endif
+
 	const RenderPipeline *pipeline = render_pipeline_owner.get_or_null(p_render_pipeline);
 	ERR_FAIL_NULL(pipeline);
 #ifdef DEBUG_ENABLED
 	ERR_FAIL_COND(pipeline->validation.framebuffer_format != draw_list_framebuffer_format && pipeline->validation.render_pass != draw_list_current_subpass);
-#endif
-
 	if (p_render_pipeline == draw_list.state.pipeline) {
 		return; // Redundant state, return.
 	}
+#endif
 
 	draw_list.state.pipeline = p_render_pipeline;
 
@@ -5856,7 +5890,7 @@ void RenderingDevice::draw_list_bind_uniform_set(DrawListID p_list, RID p_unifor
 		return;
 	}
 
-	const UniformSet *uniform_set = uniform_set_owner.get_or_null(p_uniform_set);
+	UniformSet *uniform_set = uniform_set_owner.get_or_null(p_uniform_set);
 	ERR_FAIL_NULL(uniform_set);
 
 	if (p_index > draw_list.state.set_count) {
@@ -5867,6 +5901,7 @@ void RenderingDevice::draw_list_bind_uniform_set(DrawListID p_list, RID p_unifor
 	draw_list.state.sets[p_index].bound = false; // Needs rebind.
 	draw_list.state.sets[p_index].uniform_set_format = uniform_set->format;
 	draw_list.state.sets[p_index].uniform_set = p_uniform_set;
+	draw_list.state.sets[p_index].uniform_set_ptr = uniform_set;
 
 #ifdef DEBUG_ENABLED
 	{ // Validate that textures bound are not attached as framebuffer bindings.
@@ -5889,12 +5924,20 @@ void RenderingDevice::draw_list_bind_vertex_array(DrawListID p_list, RID p_verte
 
 	ERR_FAIL_COND(!draw_list.active);
 
+#ifndef DEBUG_ENABLED
+	if (draw_list.state.vertex_array == p_vertex_array && p_vertex_array.is_valid()) {
+		return; // Already set.
+	}
+#endif
+
 	VertexArray *vertex_array = vertex_array_owner.get_or_null(p_vertex_array);
 	ERR_FAIL_NULL(vertex_array);
 
+#ifdef DEBUG_ENABLED
 	if (draw_list.state.vertex_array == p_vertex_array) {
 		return; // Already set.
 	}
+#endif
 
 	_check_transfer_worker_vertex_array(vertex_array);
 
@@ -6018,12 +6061,20 @@ void RenderingDevice::draw_list_bind_index_array(DrawListID p_list, RID p_index_
 
 	ERR_FAIL_COND(!draw_list.active);
 
+#ifndef DEBUG_ENABLED
+	if (draw_list.state.index_array == p_index_array && p_index_array.is_valid()) {
+		return; // Already set.
+	}
+#endif
+
 	IndexArray *index_array = index_array_owner.get_or_null(p_index_array);
 	ERR_FAIL_NULL(index_array);
 
+#ifdef DEBUG_ENABLED
 	if (draw_list.state.index_array == p_index_array) {
 		return; // Already set.
 	}
+#endif
 
 	_check_transfer_worker_index_array(index_array);
 
@@ -6158,7 +6209,7 @@ void RenderingDevice::draw_list_draw(DrawListID p_list, bool p_use_indices, uint
 					valid_set_count++;
 				}
 
-				UniformSet *uniform_set = uniform_set_owner.get_or_null(draw_list.state.sets[i].uniform_set);
+				UniformSet *uniform_set = draw_list.state.sets[i].uniform_set_ptr ? draw_list.state.sets[i].uniform_set_ptr : uniform_set_owner.get_or_null(draw_list.state.sets[i].uniform_set);
 				ERR_FAIL_NULL(uniform_set);
 				if (uniform_set->last_draw_list_usage_epoch != draw_list_usage_epoch) {
 					uniform_set->last_draw_list_usage_epoch = draw_list_usage_epoch;
@@ -6321,7 +6372,7 @@ void RenderingDevice::draw_list_draw_indirect(DrawListID p_list, bool p_use_indi
 				draw_graph.add_draw_list_bind_uniform_set(draw_list.state.pipeline_shader_driver_id, draw_list.state.sets[i].uniform_set_driver_id, i);
 			}
 
-			UniformSet *uniform_set = uniform_set_owner.get_or_null(draw_list.state.sets[i].uniform_set);
+			UniformSet *uniform_set = draw_list.state.sets[i].uniform_set_ptr ? draw_list.state.sets[i].uniform_set_ptr : uniform_set_owner.get_or_null(draw_list.state.sets[i].uniform_set);
 			ERR_FAIL_NULL(uniform_set);
 			if (uniform_set->last_draw_list_usage_epoch != draw_list_usage_epoch) {
 				uniform_set->last_draw_list_usage_epoch = draw_list_usage_epoch;
@@ -6788,6 +6839,13 @@ void RenderingDevice::compute_list_bind_compute_pipeline(ComputeListID p_list, R
 	ERR_FAIL_COND(p_list != ID_TYPE_COMPUTE_LIST);
 	ERR_FAIL_COND(!compute_list.active);
 
+#ifndef DEBUG_ENABLED
+	if (!compute_list_barrier_pipeline_pending && !compute_list_barrier_pc_pending &&
+			p_compute_pipeline == compute_list.state.pipeline && p_compute_pipeline.is_valid()) {
+		return; // Redundant state, return before RID lookup.
+	}
+#endif
+
 	const ComputePipeline *pipeline = compute_pipeline_owner.get_or_null(p_compute_pipeline);
 	ERR_FAIL_NULL(pipeline);
 
@@ -6893,6 +6951,7 @@ void RenderingDevice::compute_list_bind_uniform_set(ComputeListID p_list, RID p_
 	compute_list.state.sets[p_index].bound = false; // Needs rebind.
 	compute_list.state.sets[p_index].uniform_set_format = uniform_set->format;
 	compute_list.state.sets[p_index].uniform_set = p_uniform_set;
+	compute_list.state.sets[p_index].uniform_set_ptr = uniform_set;
 
 #if 0
 	{ // Validate that textures bound are not attached as framebuffer bindings.
@@ -7041,7 +7100,7 @@ void RenderingDevice::compute_list_dispatch(ComputeListID p_list, uint32_t p_x_g
 			} else {
 				draw_graph.add_compute_list_bind_uniform_set(compute_list.state.pipeline_shader_driver_id, compute_list.state.sets[i].uniform_set_driver_id, i);
 			}
-			UniformSet *uniform_set = uniform_set_owner.get_or_null(compute_list.state.sets[i].uniform_set);
+			UniformSet *uniform_set = compute_list.state.sets[i].uniform_set_ptr ? compute_list.state.sets[i].uniform_set_ptr : uniform_set_owner.get_or_null(compute_list.state.sets[i].uniform_set);
 			if (uniform_set->last_compute_list_usage_epoch != compute_list_usage_epoch) {
 				uniform_set->last_compute_list_usage_epoch = compute_list_usage_epoch;
 				_uniform_set_update_shared(uniform_set);
@@ -7186,7 +7245,7 @@ void RenderingDevice::compute_list_dispatch_indirect(ComputeListID p_list, RID p
 
 			last_set_index = i;
 
-			UniformSet *uniform_set = uniform_set_owner.get_or_null(compute_list.state.sets[i].uniform_set);
+			UniformSet *uniform_set = compute_list.state.sets[i].uniform_set_ptr ? compute_list.state.sets[i].uniform_set_ptr : uniform_set_owner.get_or_null(compute_list.state.sets[i].uniform_set);
 			if (uniform_set->last_compute_list_usage_epoch != compute_list_usage_epoch) {
 				uniform_set->last_compute_list_usage_epoch = compute_list_usage_epoch;
 				_uniform_set_update_shared(uniform_set);
@@ -7986,6 +8045,10 @@ void RenderingDevice::draw_command_insert_label(String p_label_name, const Color
 
 void RenderingDevice::draw_command_end_label() {
 	ERR_RENDER_THREAD_GUARD();
+
+	if (!context->is_debug_utils_enabled()) {
+		return;
+	}
 
 	draw_graph.end_label();
 }

@@ -26,6 +26,9 @@ layout(set = 0, binding = 0, std430) restrict readonly buffer VoxelGeometry {
 const int VOXEL_BRICKS = VOXEL_COUNT;
 const int VOXEL_PAYLOAD = VOXEL_BRICKS + VOXEL_COUNT / (64 * 32);
 const int VOXEL_SURFACES = VOXEL_PAYLOAD + 6 * VOXEL_COUNT;
+// Zero-initialized 6-word global occupied brick AABB (8 words reserved):
+// [0..2] = {16 - bmin_x, 8 - bmin_y, 16 - bmin_z}, [3..5] = {bmax_x + 1, bmax_y + 1, bmax_z + 1}.
+const int VOXEL_BRICK_AABB = VOXEL_SURFACES + 12 * VOXEL_COUNT;
 
 uvec2 voxel_surface(int slot) {
 	int word = VOXEL_SURFACES + 2 * slot;

@@ -27,18 +27,33 @@ layout(set = 0, binding = 5) uniform sampler2D surface_guide;
 
 const float PI = 3.14159265359;
 
+// Exact 2-lookup O(1) 64x64 Hilbert curve via Klein-4 8x8 packed LUT (0/4096 mismatches vs loop).
+const uint kHilbert8x8Packed[16] = uint[16](
+		0x4504C340u, 0xFF7C3BFAu, 0x46870201u, 0x3E3DB8F9u,
+		0x49088D8Eu, 0xB1B237F6u, 0x4A8BCC4Fu, 0xF073B4F5u,
+		0x1FDE5110u, 0x2FEE6120u, 0x9CDD5293u, 0xACED62A3u,
+		0xDB58D754u, 0xEB68E764u, 0x1A191615u, 0x2A292625u);
+
 uint hilbert_index(uvec2 pixel) {
-	uint index = 0u;
-	for (uint level = 32u; level > 0u; level >>= 1u) {
-		bool right = (pixel.x & level) != 0u;
-		bool top = (pixel.y & level) != 0u;
-		index += level * level * ((right ? 3u : 0u) ^ uint(top));
-		if (!top) {
-			if (right) pixel = uvec2(63u) - pixel;
-			pixel = pixel.yx;
-		}
+	uvec2 hi = pixel >> 3u;
+	uint hidx = (hi.y << 3u) | hi.x;
+	uint hb = (kHilbert8x8Packed[hidx >> 2u] >> ((hidx & 3u) << 3u)) & 0xFFu;
+	uint state = hb >> 6u;
+	uvec2 lo = pixel & 7u;
+	if ((state & 2u) != 0u) {
+		lo = uvec2(7u) - lo;
 	}
-	return index;
+	if ((state & 1u) != 0u) {
+		lo = lo.yx;
+	}
+	uint lidx = (lo.y << 3u) | lo.x;
+	uint lb = (kHilbert8x8Packed[lidx >> 2u] >> ((lidx & 3u) << 3u)) & 0xFFu;
+	return ((hb & 0x3Fu) << 6u) | (lb & 0x3Fu);
+}
+
+// Eberly cubic minimax acos(x) for x in [0, 1] (max error <= 6.7e-5 rad, zero trig SFU calls).
+float acos_fast_pos(float x) {
+	return sqrt(max(1.0 - x, 0.0)) * (((-0.0187293 * x + 0.0742610) * x - 0.2121144) * x + 1.5707288);
 }
 
 uint pack_sector_mask(vec2 u_minmax, float dither) {
@@ -134,7 +149,7 @@ void main() {
 		return;
 	}
 	vec2 uv = (vec2(p) + 0.5) / vec2(size);
-	vec3 center = view_position(uv, depth);
+	vec3 center = view_position_mip(p, 0, depth);
 #ifdef USE_DEPTH_GUIDE
 	hvec3 normal = hvec3(guide.xyz);
 #else
@@ -150,6 +165,7 @@ void main() {
 	float p23 = params.proj[2][3];
 	float p33 = params.proj[3][3];
 	float footprint = 1.0 / (abs(uv_per_meter.x) * float(size.x));
+	vec2 px_pm_vec = uv_per_meter * vec2(size);
 	float base_thickness = min(max(0.30 * radius, 1.5 * footprint), 0.75 * radius);
 	uint h = hilbert_index(uvec2(p) & 63u);
 	vec2 noise = fract(0.5 + vec2(0.7548776865, 0.5698403120) * float(h));
@@ -186,7 +202,7 @@ void main() {
 		float inv_nl = 1.0 / normal_length;
 		float cn = clamp(float(dot(projected, view)) * inv_nl, 0.0, 1.0);
 		float sn = clamp(float(dot(tangent, projected)) * inv_nl, -1.0, 1.0);
-		float n = (sn < 0.0 ? -1.0 : 1.0) * acos(cn);
+		float n = (sn < 0.0 ? -1.0 : 1.0) * acos_fast_pos(cn);
 		float slice_norm = max(cn + n * sn, 1e-4);
 		float inv_norm = 0.25 / slice_norm;
 		float u_pole = (2.0 * cn + (2.0 * n - PI) * sn) * inv_norm;
@@ -197,7 +213,7 @@ void main() {
 		measure += half(slice_weight);
 		uint slice_mask = 0u;
 		vec2 axis_uv_pm = vec2(axis_h) * uv_per_meter;
-		float px_per_meter = length(axis_uv_pm * vec2(size));
+		float px_per_meter = length(vec2(axis_h) * px_pm_vec);
 
 		[[dont_unroll]] for (int s = 0; s < params.step_count; s++) {
 			float jitter = fract(noise.y + float(slice + 3 * s) * 0.618033989);
@@ -285,7 +301,8 @@ void main() {
 	// Limit near-field response to the blocked measure after applying the AO floor.
 	float gain = params.feedback_gain * min(1.0, (1.0 - ao) / max(1.0 - visibility, 1e-5));
 	vec3 world_moment = mat3(params.camera_to_world) * vec3(moment_v);
-	vec3 bent = visibility < 1.0 && length(world_moment) > 1e-4 ? normalize(world_moment) : normalize(mat3(params.camera_to_world) * vec3(normal));
+	float wm2 = dot(world_moment, world_moment);
+	vec3 bent = (visibility < 1.0 && wm2 > 1e-8) ? (world_moment * inversesqrt(wm2)) : normalize(mat3(params.camera_to_world) * vec3(normal));
 	imageStore(dst_gi, p, vec4(vec3(bounce) * (gain / max(float(measure), 1e-5)), ao));
 	imageStore(dst_bent, p, vec4(bent, params.use_bent == 0 ? 1.0 : (sky.y > half(0.0) ? float(sky.x) / float(sky.y) : visibility)));
 #endif

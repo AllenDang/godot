@@ -164,9 +164,9 @@ void RealtimeHybridGI::initialize() {
 		probe_pipeline = rd->compute_pipeline_create(probe_shader.version_get_shader(probe_shader_version, 0));
 		probe_params_ubo = rd->uniform_buffer_create(sizeof(GiUpdateParamsCPU));
 
-		pyramid_shader.initialize({ "", "#define DEPTH_ONLY\n", "#define FUSED_2MIP\n", "#define DEPTH_ONLY\n#define FUSED_2MIP\n" });
+		pyramid_shader.initialize({ "", "#define DEPTH_ONLY\n", "#define FUSED_2MIP\n", "#define DEPTH_ONLY\n#define FUSED_2MIP\n", "#define FUSED_GUIDE\n" });
 		pyramid_version = pyramid_shader.version_create();
-		for (int i = 0; i < 4; i++) {
+		for (int i = 0; i < 5; i++) {
 			pyramid_pipeline[i] = rd->compute_pipeline_create(pyramid_shader.version_get_shader(pyramid_version, i));
 		}
 		if (rd->texture_is_format_supported_for_usage(RD::DATA_FORMAT_R32G32B32A32_SFLOAT, RD::TEXTURE_USAGE_STORAGE_BIT | RD::TEXTURE_USAGE_SAMPLING_BIT)) {
@@ -209,7 +209,7 @@ void RealtimeHybridGI::free() {
 		return;
 	}
 	RD *rd = RD::get_singleton();
-	for (RID id : { irradiance_l0_ping[0], irradiance_l0_ping[1], direction_l1_tex, rsm_flux_tex, rsm_normal_tex, rsm_depth_tex, fallback_white_2d, fallback_bent, pyramid_pipeline[0], pyramid_pipeline[1], pyramid_pipeline[2], pyramid_pipeline[3], denoise_pipeline[SCREEN_FULL], denoise_pipeline[SCREEN_AO_ONLY], denoise_pipeline[SCREEN_WITH_GUIDE], probe_pipeline, probe_params_ubo, screen_pipeline[SCREEN_FULL], screen_pipeline[SCREEN_AO_ONLY], screen_pipeline[SCREEN_WITH_GUIDE], guide_pipeline, screen_params_ubo, linear_sampler, nearest_sampler }) {
+	for (RID id : { irradiance_l0_ping[0], irradiance_l0_ping[1], direction_l1_tex, rsm_flux_tex, rsm_normal_tex, rsm_depth_tex, fallback_white_2d, fallback_bent, pyramid_pipeline[0], pyramid_pipeline[1], pyramid_pipeline[2], pyramid_pipeline[3], pyramid_pipeline[4], denoise_pipeline[SCREEN_FULL], denoise_pipeline[SCREEN_AO_ONLY], denoise_pipeline[SCREEN_WITH_GUIDE], probe_pipeline, probe_params_ubo, screen_pipeline[SCREEN_FULL], screen_pipeline[SCREEN_AO_ONLY], screen_pipeline[SCREEN_WITH_GUIDE], guide_pipeline, screen_params_ubo, linear_sampler, nearest_sampler }) {
 		if (id.is_valid()) {
 			rd->free_rid(id);
 		}
@@ -639,9 +639,36 @@ void RealtimeHybridGI::update_world_and_screen_probes(
 	auto sampled = [](int p_binding, RID p_sampler, RID p_texture) { return RD::Uniform(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, p_binding, Vector<RID>({ p_sampler, p_texture })); };
 	const int pyramid_mode = radiance ? 0 : 1;
 	const int pyramid_fused_mode = pyramid_mode + 2;
+	constexpr int PYRAMID_FUSED_GUIDE_MODE = 4;
 	RID src_z = p_prev_depth_tex;
 	RID src_color = p_prev_color_tex;
-	// Fuse pairs of mip reductions in 16x16 (17x17 odd-tail-safe) LDS passes (5 dispatches -> 3).
+	RID guide_sh;
+	auto emit_guide_range = [&](RD::ComputeListID p_cl, int p_begin, int p_end) {
+		if (p_begin >= p_end) {
+			return;
+		}
+		rd->compute_list_bind_compute_pipeline(p_cl, guide_pipeline);
+		for (int g = p_begin; g < p_end; g++) {
+			RID gset = rc.guide_uset[dst][g];
+			if (gset.is_null() || !rd->uniform_set_is_valid(gset)) {
+				if (guide_sh.is_null()) {
+					guide_sh = guide_shader.version_get_shader(guide_version, 0);
+				}
+				const RD::Uniform params(RD::UNIFORM_TYPE_UNIFORM_BUFFER, 4, screen_params_ubo);
+				gset = uset_cache->get_cache(guide_sh, 0,
+						image(0, rc.guide_mip[g]), sampled(1, nearest_sampler, rc.depth_mip[dst][g]), params);
+				rc.guide_uset[dst][g] = gset;
+			}
+			const Size2i gext = rc.mip_extents[g];
+			rd->compute_list_bind_uniform_set(p_cl, gset, 0);
+			rd->compute_list_dispatch_threads(p_cl, gext.x, gext.y, 1);
+		}
+	};
+	int ready_depth = 0;
+	int guide_done = 0;
+	// Fuse pairs of mip reductions in 16x16 (17x17 odd-tail-safe) LDS passes, interleave
+	// completed depth mips' surface-guide passes into the next wave's ComputeList, and
+	// fuse the final odd mip's guide generation directly into pyramid mode 4 (-1 GPU barrier).
 	for (int32_t level = 0; level < levels;) {
 		const RID z = rc.depth_mip[dst][level];
 		const Size2i extent = rc.mip_extents[level];
@@ -692,10 +719,17 @@ void RealtimeHybridGI::update_world_and_screen_probes(
 			const int32_t push[4] = { level, 0, 0, 0 };
 			rd->compute_list_set_push_constant(cl, push, sizeof(push));
 			rd->compute_list_dispatch(cl, uint32_t((extent_next.x + 7) / 8), uint32_t((extent_next.y + 7) / 8), 1u);
+			if (screen_trace && use_guide && guide_done < ready_depth) {
+				emit_guide_range(cl, guide_done, ready_depth);
+				guide_done = ready_depth;
+			}
 			rd->compute_list_end();
 			src_z = z1;
 			level += 2;
+			ready_depth = level;
 		} else {
+			const bool can_fuse_guide = screen_trace && use_guide && radiance && (level == levels - 1);
+			const int active_mode = can_fuse_guide ? PYRAMID_FUSED_GUIDE_MODE : pyramid_mode;
 			RID set;
 			if (level == 0) {
 				for (int w = 0; w < 2; w++) {
@@ -709,9 +743,13 @@ void RealtimeHybridGI::update_world_and_screen_probes(
 				set = rc.pyramid_uset[dst][level];
 			}
 			if (set.is_null()) {
-				const RID pyramid = pyramid_shader.version_get_shader(pyramid_version, pyramid_mode);
+				const RID pyramid = pyramid_shader.version_get_shader(pyramid_version, active_mode);
 				const RD::Uniform params(RD::UNIFORM_TYPE_UNIFORM_BUFFER, 4, screen_params_ubo);
-				if (radiance) {
+				if (can_fuse_guide) {
+					set = uset_cache->get_cache(pyramid, 0, image(0, z), image(1, rc.radiance_mip[level]),
+							sampled(2, nearest_sampler, src_z), sampled(3, linear_sampler, src_color), params,
+							image(7, rc.guide_mip[level]));
+				} else if (radiance) {
 					set = uset_cache->get_cache(pyramid, 0, image(0, z), image(1, rc.radiance_mip[level]),
 							sampled(2, nearest_sampler, src_z), sampled(3, linear_sampler, src_color), params);
 				} else {
@@ -729,14 +767,22 @@ void RealtimeHybridGI::update_world_and_screen_probes(
 				src_color = rc.radiance_mip[level];
 			}
 			RD::ComputeListID cl = rd->compute_list_begin();
-			rd->compute_list_bind_compute_pipeline(cl, pyramid_pipeline[pyramid_mode]);
+			rd->compute_list_bind_compute_pipeline(cl, pyramid_pipeline[active_mode]);
 			rd->compute_list_bind_uniform_set(cl, set, 0);
 			const int32_t push[4] = { level, 0, 0, 0 };
 			rd->compute_list_set_push_constant(cl, push, sizeof(push));
 			rd->compute_list_dispatch_threads(cl, extent.x, extent.y, 1);
+			if (screen_trace && use_guide && guide_done < ready_depth) {
+				emit_guide_range(cl, guide_done, ready_depth);
+				guide_done = ready_depth;
+			}
 			rd->compute_list_end();
 			src_z = z;
 			level += 1;
+			ready_depth = level;
+			if (can_fuse_guide && guide_done == level - 1) {
+				guide_done = level;
+			}
 		}
 	}
 	r_screen.linear_depth = rc.depth_mip[dst][0];
@@ -745,31 +791,15 @@ void RealtimeHybridGI::update_world_and_screen_probes(
 		r_screen_history.valid = false;
 		return;
 	}
-	// Each level uses its own depth view, including clamped edges of odd-sized mips.
-	// Store the original FP32 normal and positive depth once for all ray hits and both filters.
-	// All guide mips write disjoint mip slices from already-completed depth mips, so fuse into one ComputeList.
+	// Flush any remaining surface-guide mips not already interleaved/fused above (e.g. even mip counts).
 	RID guide;
 	if (use_guide) {
 		guide = rc.guide_tex;
-		RID guide_sh;
-		RD::ComputeListID cl = rd->compute_list_begin();
-		rd->compute_list_bind_compute_pipeline(cl, guide_pipeline);
-		for (int level = 0; level < levels; level++) {
-			RID set = rc.guide_uset[dst][level];
-			if (set.is_null() || !rd->uniform_set_is_valid(set)) {
-				if (guide_sh.is_null()) {
-					guide_sh = guide_shader.version_get_shader(guide_version, 0);
-				}
-				const RD::Uniform params(RD::UNIFORM_TYPE_UNIFORM_BUFFER, 4, screen_params_ubo);
-				set = uset_cache->get_cache(guide_sh, 0,
-						image(0, rc.guide_mip[level]), sampled(1, nearest_sampler, rc.depth_mip[dst][level]), params);
-				rc.guide_uset[dst][level] = set;
-			}
-			const Size2i extent = rc.mip_extents[level];
-			rd->compute_list_bind_uniform_set(cl, set, 0);
-			rd->compute_list_dispatch_threads(cl, extent.x, extent.y, 1);
+		if (guide_done < levels) {
+			RD::ComputeListID cl = rd->compute_list_begin();
+			emit_guide_range(cl, guide_done, levels);
+			rd->compute_list_end();
 		}
-		rd->compute_list_end();
 	}
 	const RID raw = rc.raw_gi_tex;
 	const RID bent = ao_only ? RID() : rc.raw_bent_tex;

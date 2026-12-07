@@ -12,6 +12,9 @@ vec3 ange_multi_bounce_ao(float visibility, vec3 surface_albedo) {
 
 // Lagarde / Ground-Truth Specular Occlusion with Bent-Normal Cone Alignment:
 float ange_contact_specular_occlusion(float ndotv, float ao, float roughness) {
+	if (ao >= 0.9999) {
+		return 1.0;
+	}
 	return clamp(pow(ndotv + ao, exp2(-16.0 * roughness - 1.0)) - 1.0 + ao, 0.0, 1.0);
 }
 
@@ -114,8 +117,8 @@ bool ange_sample_gi_cascade(int cascade, vec3 world_pos, vec3 world_normal, bool
 			vec3 uvw = vec3(grid_coord.x * (1.0 / 32.0), grid_coord.y * (1.0 / 16.0), (grid_coord.z + float(cascade) * 32.0) * (1.0 / 96.0));
 			vec4 l1_aniso = textureLod(sampler3D(gi_direction_l1, SAMPLER_LINEAR_CLAMP), uvw, 0.0);
 			vec3 dom_dir = l1_aniso.xyz;
-			float len_d = length(dom_dir);
-			dom_dir = (len_d > 1e-4) ? (dom_dir / len_d) : vec3(0.0, 1.0, 0.0);
+			float len2_d = dot(dom_dir, dom_dir);
+			dom_dir = (len2_d > 1e-8) ? (dom_dir * inversesqrt(len2_d)) : vec3(0.0, 1.0, 0.0);
 			float aniso = clamp(l1_aniso.w, 0.0, 1.0);
 			r_bent_normal = normalize(mix(world_normal, dom_dir, aniso * 0.52));
 		} else {
@@ -126,8 +129,8 @@ bool ange_sample_gi_cascade(int cascade, vec3 world_pos, vec3 world_normal, bool
 		vec4 l1_aniso = textureLod(sampler3D(gi_direction_l1, SAMPLER_LINEAR_CLAMP), uvw, 0.0);
 
 		vec3 dom_dir = l1_aniso.xyz;
-		float len_d = length(dom_dir);
-		dom_dir = (len_d > 1e-4) ? (dom_dir / len_d) : vec3(0.0, 1.0, 0.0);
+		float len2_d = dot(dom_dir, dom_dir);
+		dom_dir = (len2_d > 1e-8) ? (dom_dir * inversesqrt(len2_d)) : vec3(0.0, 1.0, 0.0);
 		float aniso = clamp(l1_aniso.w, 0.0, 1.0);
 
 		r_bent_normal = need_bent ? normalize(mix(world_normal, dom_dir, aniso * 0.52)) : world_normal;
@@ -149,7 +152,7 @@ vec4 ange_sample_screen_gi_bilateral(vec3 world_pos, out vec4 bent, out float co
 		return neutral;
 	}
 	vec4 clip = ange_unified.prev_view_proj * vec4(world_pos, 1.0);
-	float expected = dot(ange_unified.prev_view_depth_row, vec4(world_pos, 1.0));
+	float expected = (ange_unified.prev_camera_origin_ortho.w > 0.5) ? dot(ange_unified.prev_view_depth_row, vec4(world_pos, 1.0)) : clip.w;
 	if (clip.w <= 0.0 || expected <= 0.0 || clip.z < 0.0 || clip.z > clip.w) {
 		return neutral;
 	}
@@ -180,12 +183,12 @@ vec4 ange_sample_screen_gi_bilateral(vec3 world_pos, out vec4 bent, out float co
 		vec4 gi_val = ao_only ? vec4(0.0, 0.0, 0.0, sig.r) : sig;
 		if (!ao_only) {
 			vec4 bn_val = textureLod(sampler2D(gi_screen_bent_normal, SAMPLER_LINEAR_CLAMP), uv, 0.0);
-			float blen = length(bn_val.xyz);
-			if (blen < 1e-5) {
+			float blen2 = dot(bn_val.xyz, bn_val.xyz);
+			if (blen2 < 1e-10) {
 				return neutral;
 			}
 			confidence = edge_conf;
-			bent = vec4(bn_val.xyz / blen, mix(1.0, bn_val.w, confidence));
+			bent = vec4(bn_val.xyz * inversesqrt(blen2), mix(1.0, bn_val.w, confidence));
 		} else {
 			confidence = edge_conf;
 		}
@@ -214,13 +217,14 @@ vec4 ange_sample_screen_gi_bilateral(vec3 world_pos, out vec4 bent, out float co
 			}
 		}
 	}
-	if (!ao_only && length(bent_sum.xyz) < 1e-5) {
+	float blen2 = ao_only ? 1.0 : dot(bent_sum.xyz, bent_sum.xyz);
+	if (!ao_only && blen2 < 1e-10) {
 		return neutral;
 	}
 	float inv_total = 1.0 / total;
 	confidence = smoothstep(0.0, 0.5, total) * edge_conf;
 	if (!ao_only) {
-		bent = vec4(normalize(bent_sum.xyz), mix(1.0, bent_sum.w * inv_total, confidence));
+		bent = vec4(bent_sum.xyz * inversesqrt(blen2), mix(1.0, bent_sum.w * inv_total, confidence));
 	}
 	return mix(neutral, gi_sum * inv_total, confidence);
 }
@@ -280,7 +284,8 @@ void ange_evaluate_hybrid_gi(
 			}
 		}
 		vec3 direction = mix(world_normal, screen_bent.xyz, confidence);
-		r_world_bent_normal = length(direction) > 1e-4 ? normalize(direction) : world_normal;
+		float dlen2 = dot(direction, direction);
+		r_world_bent_normal = dlen2 > 1e-8 ? (direction * inversesqrt(dlen2)) : world_normal;
 		r_sky_visibility = screen_sky;
 		return;
 	}
@@ -352,7 +357,8 @@ void ange_evaluate_hybrid_gi(
 
 	r_diffuse_gi_irradiance = world_irr * ange_unified.gi_params0.x * colored_ao + screen_bounce;
 	vec3 direction = mix(bent_n, screen_bent.xyz, confidence);
-	r_world_bent_normal = length(direction) > 1e-4 ? normalize(direction) : bent_n;
+	float dlen2 = dot(direction, direction);
+	r_world_bent_normal = dlen2 > 1e-8 ? (direction * inversesqrt(dlen2)) : bent_n;
 	r_sky_visibility = ange_lighting_disabled(ANGE_NO_VOXEL_VISIBILITY) ? screen_sky : min(sky_vis, screen_sky);
 }
 

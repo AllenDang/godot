@@ -75,7 +75,7 @@ vec3 ange_refine_surface_radiance(vec3 hit, vec3 normal, vec3 radiance) {
 		return radiance;
 	}
 	vec4 clip = ange_unified.prev_view_proj * vec4(hit, 1.0);
-	float z = dot(ange_unified.prev_view_depth_row, vec4(hit, 1.0));
+	float z = (ange_unified.prev_camera_origin_ortho.w > 0.5) ? dot(ange_unified.prev_view_depth_row, vec4(hit, 1.0)) : clip.w;
 	if (clip.w <= 0.0 || clip.z <= 0.0 || clip.z >= clip.w || z <= 0.0) {
 		return radiance;
 	}
