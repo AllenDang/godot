@@ -360,6 +360,8 @@ private:
 	StringName cached_flora_shadow_method;
 	int cached_flora_shadow_argc = -1;
 
+	void _build_base_render_pass_uset_key(RenderPassUsetKey &r_key, RID p_shader_rd, RenderListType p_render_list, const RenderDataRD *p_render_data, bool p_is_multiview, RID p_radiance_texture, const RendererRD::MaterialStorage::Samplers &p_samplers, bool p_use_directional_shadow_atlas, uint32_t p_pass_offset, bool p_voxel_capture = false);
+	RID _resolve_cached_render_pass_uset(const RenderPassUsetKey &p_key, uint32_t p_bucket, const RendererRD::MaterialStorage::Samplers &p_samplers);
 	RID _get_cached_render_pass_uniform_set(RID p_shader_rd, RenderListType p_render_list, const RenderDataRD *p_render_data, bool p_is_multiview, RID p_radiance_texture, const RendererRD::MaterialStorage::Samplers &p_samplers, bool p_use_directional_shadow_atlas, uint32_t p_pass_offset, bool p_voxel_capture = false);
 
 	RID _setup_render_pass_uniform_set(RenderListType p_render_list, const RenderDataRD *p_render_data, bool p_is_multiview, RID p_radiance_texture, const RendererRD::MaterialStorage::Samplers &p_samplers, bool p_use_directional_shadow_atlas = false, uint32_t p_pass_offset = 0u);
@@ -603,6 +605,7 @@ protected:
 	virtual void sub_surface_scattering_set_scale(float p_scale, float p_depth_scale) override {}
 
 	class GeometryInstanceAngeUnified;
+	LocalVector<GeometryInstanceAngeUnified *> scratch_skinned_instances;
 
 	enum {
 		INSTANCE_DATA_FLAG_MULTIMESH_INDIRECT = 1 << 2,
@@ -789,7 +792,7 @@ protected:
 
 	ForwardIDStorageUnified *forward_id_storage_unified = nullptr;
 
-	void fill_push_constant_instance_indices(SceneState::InstanceData *p_instance_data, const GeometryInstanceAngeUnified *p_instance, bool p_gbuffer_only = false);
+	void fill_push_constant_instance_indices(SceneState::InstanceData *p_instance_data, const GeometryInstanceAngeUnified *p_instance, uint64_t p_current_frame, bool p_gbuffer_only = false);
 
 	virtual RendererRD::ForwardIDStorage *create_forward_id_storage() override {
 		forward_id_storage_unified = memnew(ForwardIDStorageUnified);

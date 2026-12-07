@@ -135,18 +135,23 @@ bool MobileFog::composite(MobileFogView *view, RID p_ao, RID p_guide, int p_algo
 	// A view is composited exactly once, even if a producer calls twice.
 	ERR_FAIL_COND_V(view->applied & (1u << p_eye), false);
 	RD *rd = RD::get_singleton();
+	bool msaa = rb->get_msaa_3d() != RSE::VIEWPORT_MSAA_DISABLED;
+	const bool needs_guide = (p_algorithm == 1) || (p_algorithm == 2 && msaa);
 	if (p_algorithm != 0) {
-		ERR_FAIL_COND_V(!rd->texture_is_valid(p_ao) || !rd->texture_is_valid(p_guide), false);
+		ERR_FAIL_COND_V(!rd->texture_is_valid(p_ao) || (needs_guide && !rd->texture_is_valid(p_guide)), false);
 		RD::TextureFormat ao_format = rd->texture_get_format(p_ao);
-		RD::TextureFormat guide_format = rd->texture_get_format(p_guide);
 		Size2i size = rb->get_internal_size();
 		Size2i expected = p_algorithm == 1 ? Size2i((size.x + 1) / 2, (size.y + 1) / 2) : size;
-		ERR_FAIL_COND_V(Size2i(ao_format.width, ao_format.height) != expected || Size2i(guide_format.width, guide_format.height) != expected, false);
-		ERR_FAIL_COND_V(ao_format.samples != RD::TEXTURE_SAMPLES_1 || guide_format.samples != RD::TEXTURE_SAMPLES_1, false);
+		ERR_FAIL_COND_V(Size2i(ao_format.width, ao_format.height) != expected, false);
+		ERR_FAIL_COND_V(ao_format.samples != RD::TEXTURE_SAMPLES_1, false);
 		ERR_FAIL_COND_V(ao_format.format != (p_algorithm == 1 ? RD::DATA_FORMAT_R16_SFLOAT : RD::DATA_FORMAT_R8_UINT), false);
-		ERR_FAIL_COND_V(guide_format.format != (p_algorithm == 1 ? RD::DATA_FORMAT_R32G32_UINT : RD::DATA_FORMAT_R32_SFLOAT), false);
+		if (needs_guide) {
+			RD::TextureFormat guide_format = rd->texture_get_format(p_guide);
+			ERR_FAIL_COND_V(Size2i(guide_format.width, guide_format.height) != expected, false);
+			ERR_FAIL_COND_V(guide_format.samples != RD::TEXTURE_SAMPLES_1, false);
+			ERR_FAIL_COND_V(guide_format.format != (p_algorithm == 1 ? RD::DATA_FORMAT_R32G32_UINT : RD::DATA_FORMAT_R32_SFLOAT), false);
+		}
 	}
-	bool msaa = rb->get_msaa_3d() != RSE::VIEWPORT_MSAA_DISABLED;
 	int variant = (view->array ? 6 : 0) + (msaa ? 3 : 0) + p_algorithm;
 	RID shader_rid = shader.version_get_shader(version, variant);
 	ERR_FAIL_COND_V(shader_rid.is_null(), false);
@@ -201,7 +206,9 @@ bool MobileFog::composite(MobileFogView *view, RID p_ao, RID p_guide, int p_algo
 	uniform(2, RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, nearest_sampler, rb->get_texture_slice(SNAME("mobile_fog"), SNAME("mask"), p_eye, 0, 1, 1));
 	if (p_algorithm) {
 		uniform(3, RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, nearest_sampler, p_ao);
-		uniform(4, RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, nearest_sampler, p_guide);
+		if (needs_guide) {
+			uniform(4, RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, nearest_sampler, p_guide);
+		}
 	}
 	uniform(5, RD::UNIFORM_TYPE_SAMPLER, linear_sampler);
 	uniform(6, RD::UNIFORM_TYPE_TEXTURE, view->radiance);
@@ -225,7 +232,11 @@ bool MobileFog::composite(MobileFogView *view, RID p_ao, RID p_guide, int p_algo
 	push.effect[1] = p_intensity;
 	push.effect[2] = p_max_distance;
 	push.effect[3] = view->luminance;
-	push.camera[0] = view->orthographic;
+	const bool sparse_persp = !view->orthographic &&
+			inverse[0][1] == 0.0f && inverse[0][2] == 0.0f && inverse[0][3] == 0.0f &&
+			inverse[1][0] == 0.0f && inverse[1][2] == 0.0f && inverse[1][3] == 0.0f &&
+			inverse[2][0] == 0.0f && inverse[2][1] == 0.0f && inverse[2][2] == 0.0f;
+	push.camera[0] = view->orthographic ? 1.0f : (sparse_persp ? 0.0f : -1.0f);
 	push.camera[1] = view->projection[p_eye][1][1];
 	push.camera[2] = p_eye;
 	push.camera[3] = view->roughness_lod;

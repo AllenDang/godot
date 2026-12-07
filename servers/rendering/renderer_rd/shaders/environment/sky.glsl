@@ -387,9 +387,13 @@ void main() {
   if (sky_scene_data.height_fog.options.y == 1.0) { frag_color.rgb = vec3(native_fog.a); }
   else if (sky_scene_data.height_fog.options.y == 2.0) { frag_color.rgb = native_fog.rgb; }
 #endif
- } else if (sky_scene_data.fog_enabled) {
+ } else if (sky_scene_data.fog_enabled && sky_scene_data.fog_sky_affect > 1e-4) {
   vec4 fog = fog_process(cube_normal, frag_color.rgb);
-  frag_color.rgb = mix(frag_color.rgb, fog.rgb, fog.a * sky_scene_data.fog_sky_affect);
+  if (abs(sky_scene_data.fog_sky_affect - 1.0) < 1e-4) {
+   frag_color.rgb = fog.rgb;
+  } else {
+   frag_color.rgb = mix(frag_color.rgb, fog.rgb, fog.a * sky_scene_data.fog_sky_affect);
+  }
  }
 
 	if (sky_scene_data.volumetric_fog_enabled) {

@@ -113,8 +113,7 @@ void integrate_open_directions_2d(uint mask, hvec3 up_v, hvec3 view_v, hvec3 tan
 		uint width = end_bit - start_bit;
 		half open_cnt = half(0.0);
 		if (inv_mask != 0u && width > 0u) {
-			uint bin = (0xFFFFFFFFu >> (32u - width)) << start_bit;
-			open_cnt = half(bitCount(bin & inv_mask));
+			open_cnt = (mask == 0u) ? half(width) : half(bitCount(((0xFFFFFFFFu >> (32u - width)) << start_bit) & inv_mask));
 			slice_mom += mids[i] * open_cnt;
 		}
 		if (mids[i].x * proj_y + mids[i].y * perp_y > half(0.0)) {
@@ -122,7 +121,9 @@ void integrate_open_directions_2d(uint mask, hvec3 up_v, hvec3 view_v, hvec3 tan
 		}
 		start_bit = end_bit;
 	}
-	moment_v += (slice_mom.x * proj_v + slice_mom.y * perp_v) * half(weight);
+	if (inv_mask != 0u) {
+		moment_v += (slice_mom.x * proj_v + slice_mom.y * perp_v) * half(weight);
+	}
 	sky += slice_sky * half(weight);
 }
 #endif
@@ -176,6 +177,7 @@ void main() {
 	hvec3 bounce = hvec3(0.0);
 	hvec3 moment_v = hvec3(0.0);
 	hvec2 sky = hvec2(0.0);
+	bool any_blocked = false;
 #endif
 
 	float step_phi = PI / float(params.slice_count);
@@ -288,7 +290,10 @@ void main() {
 		}
 		open_sum += half((1.0 - float(bitCount(slice_mask)) * 0.03125) * slice_weight);
 #ifndef AO_ONLY
-		if (params.use_bent != 0) {
+		if (slice_mask != 0u) {
+			any_blocked = true;
+		}
+		if (params.use_bent != 0 && (any_blocked || slice + 1 < params.slice_count)) {
 			integrate_open_directions_2d(slice_mask, up_v, view, tangent, n, cn, sn, u_pole, c_scale, s_scale, dither, slice_weight, moment_v, sky);
 		}
 #endif
@@ -300,10 +305,16 @@ void main() {
 #else
 	// Limit near-field response to the blocked measure after applying the AO floor.
 	float gain = params.feedback_gain * min(1.0, (1.0 - ao) / max(1.0 - visibility, 1e-5));
-	vec3 world_moment = mat3(params.camera_to_world) * vec3(moment_v);
-	float wm2 = dot(world_moment, world_moment);
-	vec3 bent = (visibility < 1.0 && wm2 > 1e-8) ? (world_moment * inversesqrt(wm2)) : normalize(mat3(params.camera_to_world) * vec3(normal));
+	vec3 bent;
+	if (params.use_bent != 0 && any_blocked && visibility < 1.0) {
+		vec3 world_moment = mat3(params.camera_to_world) * vec3(moment_v);
+		float wm2 = dot(world_moment, world_moment);
+		bent = wm2 > 1e-8 ? (world_moment * inversesqrt(wm2)) : normalize(mat3(params.camera_to_world) * vec3(normal));
+	} else {
+		bent = normalize(mat3(params.camera_to_world) * vec3(normal));
+	}
 	imageStore(dst_gi, p, vec4(vec3(bounce) * (gain / max(float(measure), 1e-5)), ao));
-	imageStore(dst_bent, p, vec4(bent, params.use_bent == 0 ? 1.0 : (sky.y > half(0.0) ? float(sky.x) / float(sky.y) : visibility)));
+	float sky_open = (params.use_bent == 0 || !any_blocked) ? 1.0 : (sky.y > half(0.0) ? float(sky.x) / float(sky.y) : visibility);
+	imageStore(dst_bent, p, vec4(bent, sky_open));
 #endif
 }

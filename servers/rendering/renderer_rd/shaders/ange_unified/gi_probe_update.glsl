@@ -27,7 +27,7 @@ layout(set = 0, binding = 8, std140) uniform GiUpdateParams {
 	vec4 sun_color_and_hysteresis; // rgb = sun illuminance, w = temporal hysteresis
 	vec4 sky_top_and_prev_valid; // rgb = sky zenith irradiance, w = prev_screen_valid (1/0)
 	vec4 sky_ground; // rgb = ground bounce base
-	ivec4 slice_update_range; // x = z_slice_begin, y = z_slice_end, z = full_refresh, w = pad
+	ivec4 slice_update_range; // x = z_slice_begin, y = z_slice_end, z = full_refresh, w = perspective_view_z_check
 }
 params;
 
@@ -177,7 +177,10 @@ void main() {
 				float ang0 = (rot_scr * 0.618034) * 6.2831853;
 				float rc = cos(ang0);
 				float rs = sin(ang0);
-				float max_r2 = (spacing * 4.4) * (spacing * 4.4);
+				float max_r = spacing * 4.4;
+				float max_r2 = max_r * max_r;
+				float max_r_slab = spacing * 4.41;
+				bool use_view_z_precheck = params.slice_update_range.w != 0;
 				float inv_2sp2 = 1.0 / (spacing * spacing * 2.0);
 				vec4 inv_m0 = 2.0 * params.prev_inv_view_proj[0];
 				vec4 inv_m1 = 2.0 * params.prev_inv_view_proj[1];
@@ -194,8 +197,14 @@ void main() {
 					if (sd <= 1e-5) {
 						continue;
 					}
-					vec4 wh = inv_m0 * suv.x + inv_m1 * suv.y + inv_m2 * sd + inv_m3;
-					vec3 spos = wh.xyz / max(wh.w, 1e-6);
+					// For rigid perspective cameras, 1/wh.w == sample view-Z and pclip.w == probe view-Z;
+					// reject surfels outside the view-Z slab without a full 3D unproject or division.
+					float wh_w = max(inv_m0.w * suv.x + inv_m1.w * suv.y + inv_m2.w * sd + inv_m3.w, 1e-6);
+					if (use_view_z_precheck && abs(1.0 - pclip.w * wh_w) >= max_r_slab * wh_w) {
+						continue;
+					}
+					vec3 wh_xyz = inv_m0.xyz * suv.x + inv_m1.xyz * suv.y + inv_m2.xyz * sd + inv_m3.xyz;
+					vec3 spos = wh_xyz / wh_w;
 					vec3 diff = spos - probe_pos;
 					float d2 = dot(diff, diff);
 					if (d2 < max_r2 && d2 > 0.04) {

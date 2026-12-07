@@ -7,6 +7,10 @@
 #include "../half_inc.glsl"
 #include "scene_ange_unified_inc.glsl"
 
+#if defined(SHADOW_PASS) && !defined(MODE_DUAL_PARABOLOID) && !defined(MODE_RENDER_MATERIAL) && !defined(UBERSHADER) && !defined(ALPHA_SCISSOR_USED) && !defined(ALPHA_HASH_USED) && !defined(ALPHA_ANTIALIASING_EDGE_USED) && !defined(USE_OPAQUE_PREPASS) && !defined(FRAGMENT_DISCARD_USED) && !defined(FRAGMENT_DEPTH_USED)
+#define ANGE_SHADOW_DEPTH_ONLY
+#endif
+
 #define SHADER_IS_SRGB false
 #define SHADER_SPACE_FAR 0.0
 
@@ -86,6 +90,7 @@ void axis_angle_to_tbn(vec3 axis, float angle, out vec3 tangent, out vec3 binorm
 
 /* Varyings */
 
+#ifndef ANGE_SHADOW_DEPTH_ONLY
 layout(location = 0) out vec3 vertex_interp;
 
 #ifdef NORMAL_USED
@@ -108,6 +113,7 @@ layout(location = 4) out vec2 uv2_interp;
 layout(location = 5) out vec3 tangent_interp;
 layout(location = 6) out vec3 binormal_interp;
 #endif
+#endif // !ANGE_SHADOW_DEPTH_ONLY
 
 #if !defined(MODE_RENDER_DEPTH) && !defined(MODE_UNSHADED) && !defined(MODE_GBUFFER) && !defined(MODE_RSM) && defined(USE_VERTEX_LIGHTING)
 layout(location = 7) out vec4 diffuse_light_interp;
@@ -259,6 +265,15 @@ void vertex_shader(in vec3 vertex,
 		in uint scene_directional_light_count,
 		out vec4 screen_position_output) {
 	vec4 instance_custom = vec4(0.0);
+#ifdef ANGE_SHADOW_DEPTH_ONLY
+	vec3 vertex_interp;
+#ifdef UV_USED
+	vec2 uv_interp;
+#endif
+#if defined(UV2_USED) || defined(USE_LIGHTMAP)
+	vec2 uv2_interp;
+#endif
+#endif
 #if defined(COLOR_USED)
 	vec4 color_highp = color_attrib;
 #endif
@@ -440,7 +455,7 @@ void vertex_shader(in vec3 vertex,
 #CODE : VERTEX
 	}
 
-#if defined(COLOR_USED)
+#if defined(COLOR_USED) && !defined(ANGE_SHADOW_DEPTH_ONLY)
 	color_interp = hvec4(color_highp);
 #endif
 
@@ -448,6 +463,7 @@ void vertex_shader(in vec3 vertex,
 
 #if !defined(SKIP_TRANSFORM_USED) && !defined(VERTEX_WORLD_COORDS_USED)
 	vertex = (modelview * vec4(vertex, 1.0)).xyz;
+#ifndef ANGE_SHADOW_DEPTH_ONLY
 #ifdef NORMAL_USED
 	normal_highp = modelview_normal * normal_highp;
 #endif
@@ -456,9 +472,11 @@ void vertex_shader(in vec3 vertex,
 	tangent_highp = modelview_normal * tangent_highp;
 #endif
 #endif
+#endif
 
 #if !defined(SKIP_TRANSFORM_USED) && defined(VERTEX_WORLD_COORDS_USED)
 	vertex = (read_view_matrix * vec4(vertex, 1.0)).xyz;
+#ifndef ANGE_SHADOW_DEPTH_ONLY
 #ifdef NORMAL_USED
 	normal_highp = (read_view_matrix * vec4(normal_highp, 0.0)).xyz;
 #endif
@@ -467,9 +485,11 @@ void vertex_shader(in vec3 vertex,
 	tangent_highp = (read_view_matrix * vec4(tangent_highp, 0.0)).xyz;
 #endif
 #endif
+#endif
 
 	vertex_interp = vertex;
 
+#ifndef ANGE_SHADOW_DEPTH_ONLY
 #ifdef NORMAL_USED
 	normal_interp = hvec3(normalize(normal_highp));
 #endif
@@ -477,6 +497,7 @@ void vertex_shader(in vec3 vertex,
 #ifdef ANGE_TANGENT_FRAME_ACTIVE
 	tangent_interp = hvec3(normalize(tangent_highp));
 	binormal_interp = hvec3(normalize(binormal_highp));
+#endif
 #endif
 
 #if !defined(MODE_RENDER_DEPTH) && !defined(MODE_UNSHADED) && !defined(MODE_GBUFFER) && !defined(MODE_RSM) && defined(USE_VERTEX_LIGHTING)
@@ -761,8 +782,29 @@ void main() {
 #include "../half_inc.glsl"
 #include "scene_ange_unified_inc.glsl"
 
+#if defined(SHADOW_PASS) && !defined(MODE_DUAL_PARABOLOID) && !defined(MODE_RENDER_MATERIAL) && !defined(UBERSHADER) && !defined(ALPHA_SCISSOR_USED) && !defined(ALPHA_HASH_USED) && !defined(ALPHA_ANTIALIASING_EDGE_USED) && !defined(USE_OPAQUE_PREPASS) && !defined(FRAGMENT_DISCARD_USED) && !defined(FRAGMENT_DEPTH_USED)
+#define ANGE_SHADOW_DEPTH_ONLY
+#endif
+
+#if defined(VIEW_USED) || defined(LIGHT_VERTEX_USED) || (!defined(MODE_RENDER_DEPTH) && !defined(MODE_GBUFFER) && !defined(MODE_RSM) && !defined(MODE_UNSHADED))
+#define ANGE_FRAG_NEEDS_VIEW
+#endif
+
+#if defined(INV_VIEW_MATRIX_USED) || defined(ALPHA_HASH_USED) || defined(MODE_VOXEL_CAPTURE) || defined(MODE_RSM) || (!defined(MODE_RENDER_DEPTH) && !defined(MODE_GBUFFER) && !defined(MODE_UNSHADED))
+#define ANGE_FRAG_NEEDS_INV_VIEW_MATRIX
+#endif
+
+#if defined(MODEL_MATRIX_USED) || defined(MODEL_NORMAL_MATRIX_USED) || defined(NODE_POSITION_VIEW_USED) || defined(ALPHA_HASH_USED)
+#define ANGE_FRAG_NEEDS_MODEL_MATRIX
+#endif
+
+#if defined(VIEW_MATRIX_USED) || defined(NODE_POSITION_VIEW_USED) || (!defined(MODE_RENDER_DEPTH) && !defined(MODE_GBUFFER) && !defined(MODE_RSM) && !defined(MODE_UNSHADED))
+#define ANGE_FRAG_NEEDS_VIEW_MATRIX
+#endif
+
 /* Varyings */
 
+#ifndef ANGE_SHADOW_DEPTH_ONLY
 layout(location = 0) in vec3 vertex_interp;
 
 #ifdef NORMAL_USED
@@ -785,6 +827,7 @@ layout(location = 4) in vec2 uv2_interp;
 layout(location = 5) in vec3 tangent_interp;
 layout(location = 6) in vec3 binormal_interp;
 #endif
+#endif // !ANGE_SHADOW_DEPTH_ONLY
 
 #if !defined(MODE_RENDER_DEPTH) && !defined(MODE_UNSHADED) && !defined(MODE_GBUFFER) && !defined(MODE_RSM) && defined(USE_VERTEX_LIGHTING)
 layout(location = 7) in vec4 diffuse_light_interp;
@@ -1003,6 +1046,7 @@ hvec4 fog_process(vec3 vertex) {
 #endif
 
 void main() {
+#ifndef ANGE_SHADOW_DEPTH_ONLY
 #ifdef UBERSHADER
 	bool front_facing = gl_FrontFacing;
 	if (uc_cull_mode() == POLYGON_CULL_BACK && !front_facing) {
@@ -1020,10 +1064,14 @@ void main() {
 	vec3 vertex = vertex_interp;
 #ifdef USE_MULTIVIEW
 	vec3 eye_offset = scene_data.eye_offset[ViewIndex].xyz;
+#ifdef ANGE_FRAG_NEEDS_VIEW
 	vec3 view_highp = projection_matrix[3][3] > 0.5 ? vec3(0, 0, 1) : -normalize(vertex_interp - eye_offset);
+#endif
 #else
 	vec3 eye_offset = vec3(0.0, 0.0, 0.0);
+#ifdef ANGE_FRAG_NEEDS_VIEW
 	vec3 view_highp = projection_matrix[3][3] > 0.5 ? vec3(0, 0, 1) : -normalize(vertex_interp);
+#endif
 #endif
 	vec3 albedo_highp = vec3(1.0);
 	vec3 backlight_highp = vec3(0.0);
@@ -1109,14 +1157,18 @@ void main() {
 	vec2 alpha_texture_coordinate = vec2(0.0, 0.0);
 #endif
 
+#ifdef ANGE_FRAG_NEEDS_INV_VIEW_MATRIX
 	mat4 inv_view_matrix = transpose(mat4(scene_data.inv_view_matrix[0],
 			scene_data.inv_view_matrix[1],
 			scene_data.inv_view_matrix[2],
 			vec4(0.0, 0.0, 0.0, 1.0)));
+#endif
+#ifdef ANGE_FRAG_NEEDS_MODEL_MATRIX
 	mat4 read_model_matrix = transpose(mat4(instances.data[draw_call.instance_index].transform[0],
 			instances.data[draw_call.instance_index].transform[1],
 			instances.data[draw_call.instance_index].transform[2],
 			vec4(0.0, 0.0, 0.0, 1.0)));
+#endif
 
 #ifdef LIGHT_VERTEX_USED
 	vec3 light_vertex = vertex;
@@ -1131,10 +1183,12 @@ void main() {
 	}
 #endif
 
+#ifdef ANGE_FRAG_NEEDS_VIEW_MATRIX
 	mat4 read_view_matrix = transpose(mat4(scene_data.view_matrix[0],
 			scene_data.view_matrix[1],
 			scene_data.view_matrix[2],
 			vec4(0.0, 0.0, 0.0, 1.0)));
+#endif
 	vec2 read_viewport_size = scene_data.viewport_size;
 
 #ifdef POINT_COORD_USED
@@ -1163,7 +1217,9 @@ void main() {
 #CODE : FRAGMENT
 	}
 
+#ifdef ANGE_FRAG_NEEDS_VIEW
 	hvec3 view = hvec3(view_highp);
+#endif
 	hvec3 albedo = hvec3(albedo_highp);
 	hvec3 backlight = hvec3(backlight_highp);
 	hvec4 transmittance_color = hvec4(transmittance_color_highp);
@@ -2141,4 +2197,5 @@ void main() {
 #endif
 #endif
 #endif // !MODE_GBUFFER && !MODE_RSM
+#endif // !ANGE_SHADOW_DEPTH_ONLY
 }

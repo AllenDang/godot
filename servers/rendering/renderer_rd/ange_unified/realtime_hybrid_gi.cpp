@@ -439,7 +439,13 @@ void RealtimeHybridGI::update_world_and_screen_probes(
 		gp.slice_update_range[0] = 0;
 		gp.slice_update_range[1] = int32_t(ANGE_GI_TOTAL_Z);
 		gp.slice_update_range[2] = sun_jumped ? 1 : 0;
-		gp.slice_update_range[3] = 0;
+		const Projection &sp_proj = r_screen_history.projection;
+		const float sv_z_len2 = source_view.columns[0][2] * source_view.columns[0][2] +
+				source_view.columns[1][2] * source_view.columns[1][2] +
+				source_view.columns[2][2] * source_view.columns[2][2];
+		const bool persp_view_z_ok = sp_proj.columns[0][3] == 0.0f && sp_proj.columns[1][3] == 0.0f &&
+				sp_proj.columns[2][3] == -1.0f && sp_proj.columns[3][3] == 0.0f && sv_z_len2 <= 1.0002f;
+		gp.slice_update_range[3] = persp_view_z_ok ? 1 : 0;
 
 		rd->buffer_update(probe_params_ubo, 0, sizeof(GiUpdateParamsCPU), &gp);
 

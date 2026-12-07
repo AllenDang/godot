@@ -80,6 +80,9 @@ vec3 sample_history_catmull_rom_5(highp vec2 uv) {
 	highp vec2 sample_pos = uv * params.target_size;
 	highp vec2 tc1 = floor(sample_pos - 0.5) + 0.5;
 	highp vec2 f = sample_pos - tc1;
+	if (abs(f.x) < 1e-4 && abs(f.y) < 1e-4) {
+		return max(textureLod(u_history, uv, 0.0).rgb, vec3(0.0));
+	}
 	highp vec2 f2 = f * f;
 
 	highp vec2 w0 = f * (-0.5 * f2 + f - 0.5);

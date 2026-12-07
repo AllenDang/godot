@@ -50,6 +50,11 @@ void SceneShaderAngeUnified::ShaderData::set_code(const String &p_code) {
 	uses_sss = false;
 	uses_transmittance = false;
 	uses_time = false;
+	uses_vertex_view_or_projection = false;
+	uses_override_position = false;
+	uses_z_clip_scale = false;
+	uses_skip_vertex_transform = false;
+	writes_depth = false;
 	writes_modelview_or_projection = false;
 	uses_world_coordinates = false;
 	uses_particle_trails = false;
@@ -96,8 +101,8 @@ void SceneShaderAngeUnified::ShaderData::set_code(const String &p_code) {
 	actions.render_mode_values["cull_back"] = Pair<int *, int>(&cull_mode, RSE::CULL_MODE_BACK);
 
 	actions.render_mode_flags["fog_disabled"] = &uses_inline_fog;
-	actions.write_flag_pointers["DEPTH"] = &uses_inline_fog;
-	actions.write_flag_pointers["POSITION"] = &uses_inline_fog;
+	actions.write_flag_pointers["DEPTH"] = &writes_depth;
+	actions.write_flag_pointers["POSITION"] = &uses_override_position;
 	actions.render_mode_flags["unshaded"] = &unshaded;
 	actions.render_mode_flags["wireframe"] = &wireframe;
 	actions.render_mode_flags["particle_trails"] = &uses_particle_trails;
@@ -196,6 +201,10 @@ void SceneShaderAngeUnified::ShaderData::set_code(const String &p_code) {
 	}
 	uses_vertex_time = gen_code.uses_vertex_time;
 	uses_fragment_time = gen_code.uses_fragment_time;
+	uses_vertex_view_or_projection = gen_code.uses_vertex_view_or_projection;
+	uses_z_clip_scale = gen_code.defines.has("#define Z_CLIP_SCALE_USED\n");
+	uses_skip_vertex_transform = gen_code.defines.has("#define SKIP_TRANSFORM_USED\n");
+	uses_inline_fog |= writes_depth || uses_override_position;
 	uses_screen_texture_mipmaps = gen_code.uses_screen_texture_mipmaps;
 	uses_screen_texture = gen_code.uses_screen_texture;
 	uses_depth_texture = gen_code.uses_depth_texture;
@@ -221,6 +230,12 @@ void SceneShaderAngeUnified::ShaderData::set_code(const String &p_code) {
 	uses_inline_fog |= uses_custom_fog || depth_draw == DEPTH_DRAW_DISABLED || depth_test != DEPTH_TEST_ENABLED;
 	if (uses_inline_fog) {
 		gen_code.defines.push_back("\n#define MATERIAL_INLINE_FOG\n");
+	}
+	if (uses_discard) {
+		gen_code.defines.push_back("\n#define FRAGMENT_DISCARD_USED\n");
+	}
+	if (writes_depth) {
+		gen_code.defines.push_back("\n#define FRAGMENT_DEPTH_USED\n");
 	}
 
 	SceneShaderAngeUnified::singleton->shader.version_set_code(version, gen_code.code, gen_code.uniforms, gen_code.stage_globals[ShaderCompiler::STAGE_VERTEX], gen_code.stage_globals[ShaderCompiler::STAGE_FRAGMENT], gen_code.defines);
@@ -747,6 +762,13 @@ void SceneShaderAngeUnified::init(const String p_defines) {
 		actions.usage_defines["MODEL_MATRIX"] = "#define MODEL_MATRIX_USED\n";
 		actions.usage_defines["MODEL_NORMAL_MATRIX"] = "#define MODEL_NORMAL_MATRIX_USED\n";
 		actions.usage_defines["MODELVIEW_NORMAL_MATRIX"] = "#define MODELVIEW_NORMAL_MATRIX_USED\n";
+		actions.usage_defines["VIEW_MATRIX"] = "#define VIEW_MATRIX_USED\n";
+		actions.usage_defines["INV_VIEW_MATRIX"] = "#define INV_VIEW_MATRIX_USED\n";
+		actions.usage_defines["CAMERA_POSITION_WORLD"] = "@INV_VIEW_MATRIX";
+		actions.usage_defines["CAMERA_DIRECTION_WORLD"] = "@INV_VIEW_MATRIX";
+		actions.usage_defines["NODE_POSITION_WORLD"] = "@MODEL_MATRIX";
+		actions.usage_defines["NODE_POSITION_VIEW"] = "#define NODE_POSITION_VIEW_USED\n";
+		actions.usage_defines["VIEW"] = "#define VIEW_USED\n";
 		actions.usage_defines["EMISSION"] = "#define EMISSION_USED\n";
 		actions.usage_defines["POINT_SIZE"] = "#define POINT_SIZE_USED\n";
 		actions.usage_defines["POINT_COORD"] = "#define POINT_COORD_USED\n";

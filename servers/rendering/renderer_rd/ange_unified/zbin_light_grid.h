@@ -32,6 +32,7 @@ private:
 	RID storage_buffer;
 	uint32_t allocated_bytes = 0;
 	bool last_empty = false;
+	bool gpu_full_upload_needed = true;
 	uint32_t prev_tile_cols = 0;
 	uint32_t prev_tile_rows = 0;
 	uint32_t dirty_row_min = UINT32_MAX;

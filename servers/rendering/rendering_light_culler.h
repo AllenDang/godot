@@ -159,7 +159,7 @@ public:
 	void prepare_directional_light(const RendererSceneCull::Instance *p_instance, int32_t p_directional_light_id, const real_t *p_distances, const real_t *p_slice_starts);
 
 	// Return false if the instance is to be culled.
-	bool cull_directional_light(const RendererSceneCull::InstanceBounds &p_bound, int32_t p_directional_light_id, int32_t p_cascade);
+	_FORCE_INLINE_ bool cull_directional_light(const RendererSceneCull::InstanceBounds &p_bound, int32_t p_directional_light_id, int32_t p_cascade, bool p_skip_shared_side_planes = false);
 
 	// Can turn on and off from the engine if desired.
 	void set_caster_culling_active(bool p_active) { data.caster_culling_active = p_active; }
@@ -171,6 +171,7 @@ private:
 		Plane cull_planes[MAX_CULL_PLANES];
 		uint32_t plane_signs[MAX_CULL_PLANES][3];
 		int num_cull_planes = 0;
+		int shared_camera_side_plane_count = 0;
 #ifdef LIGHT_CULLER_DEBUG_DIRECTIONAL_LIGHT
 		uint32_t rejected_count = 0;
 #endif
@@ -314,3 +315,30 @@ private:
 	LocalVector<uint8_t> _calculated_LUT[LUT_SIZE];
 #endif
 };
+
+_FORCE_INLINE_ bool RenderingLightCuller::cull_directional_light(const RendererSceneCull::InstanceBounds &p_bound, int32_t p_directional_light_id, int32_t p_cascade, bool p_skip_shared_side_planes) {
+	if (!data.is_active() || !is_caster_culling_active()) {
+		return true;
+	}
+
+	ERR_FAIL_INDEX_V(p_directional_light_id, (int32_t)data.directional_cull_planes.size(), true);
+
+	LightCullPlanes &cull_planes = data.directional_cull_planes[p_directional_light_id].planes[p_cascade];
+
+	const real_t *b = p_bound.bounds;
+	const int start_plane = p_skip_shared_side_planes ? cull_planes.shared_camera_side_plane_count : 0;
+	for (int p = start_plane; p < cull_planes.num_cull_planes; p++) {
+		const Plane &plane = cull_planes.cull_planes[p];
+		const uint32_t *s = cull_planes.plane_signs[p];
+		const real_t r_min = plane.normal.x * b[s[0]] + plane.normal.y * b[s[1]] + plane.normal.z * b[s[2]] - plane.d;
+		if (r_min > 0.0f) {
+#ifdef LIGHT_CULLER_DEBUG_DIRECTIONAL_LIGHT
+			cull_planes.rejected_count++;
+#endif
+
+			return false;
+		}
+	}
+
+	return true;
+}

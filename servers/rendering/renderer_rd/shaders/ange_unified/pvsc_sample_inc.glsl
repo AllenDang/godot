@@ -5,20 +5,6 @@ float ange_shadow_ign(vec2 frag_xy, float taa_frame_count) {
 	return fract(52.9829189 * fract(dot(frag_xy + vec2(taa_phase), vec2(0.06711056, 0.00583715))));
 }
 
-const vec2 kAngeBlocker12[12] = vec2[12](
-		vec2(0.420000, 0.000000),
-		vec2(0.000000, 0.420000),
-		vec2(-0.420000, 0.000000),
-		vec2(0.000000, -0.420000),
-		vec2(1.000000, 0.000000),
-		vec2(0.707107, 0.707107),
-		vec2(0.000000, 1.000000),
-		vec2(-0.707107, 0.707107),
-		vec2(-1.000000, 0.000000),
-		vec2(-0.707107, -0.707107),
-		vec2(0.000000, -1.000000),
-		vec2(0.707107, -0.707107));
-
 // Golden-Angle 16-tap unit Vogel disk (64 hardware bilinear depth comparisons, zero grain even without TAA).
 const vec2 kAngeVogel16[16] = vec2[16](
 		vec2(0.176777, 0.000000),
@@ -127,22 +113,41 @@ float ange_sample_directional_pcss(
 	// uv_scale converts metres to atlas UV, including the cascade tile scale.
 	// Limit the angular search footprint to the existing mobile sampling budget.
 	vec2 search_uv = min(abs(uv_scale) * max(z_range, 0.0) * cone_radius, px_size * 7.4);
-	mat2 search_rot = mat2(rot[0] * search_uv, rot[1] * search_uv);
+	vec2 sr0 = rot[0] * search_uv;
+	vec2 sr1 = rot[1] * search_uv;
 	float blocker_sum = 0.0;
 	float blocker_cnt = 0.0;
-	float dc = textureLod(sampler2D(shadow_tex, SAMPLER_NEAREST_CLAMP), clamp(pos, tile_min, tile_max), 0.0).r;
-	if (dc > depth + 1e-5) {
-		blocker_sum += dc;
-		blocker_cnt += 1.0;
+	float depth_eps = depth + 1e-5;
+#define ANGE_BLOCKER_TAP(m_uv)                                                                   \
+	{                                                                                            \
+		float db = textureLod(sampler2D(shadow_tex, SAMPLER_NEAREST_CLAMP),                      \
+				clamp((m_uv), tile_min, tile_max), 0.0)                                          \
+						   .r;                                                                   \
+		if (db > depth_eps) {                                                                    \
+			blocker_sum += db;                                                                   \
+			blocker_cnt += 1.0;                                                                  \
+		}                                                                                        \
 	}
-	for (int b = 0; b < 12; b++) {
-		vec2 buv = clamp(pos + search_rot * kAngeBlocker12[b], tile_min, tile_max);
-		float db = textureLod(sampler2D(shadow_tex, SAMPLER_NEAREST_CLAMP), buv, 0.0).r;
-		if (db > depth + 1e-5) {
-			blocker_sum += db;
-			blocker_cnt += 1.0;
-		}
-	}
+	ANGE_BLOCKER_TAP(pos)
+	// 12-tap blocker disk is 6 antipodal pairs around pos: inner ring (+/-0.42*sr0, +/-0.42*sr1)
+	// and outer octagon (+/-sr0, +/-sr1, +/-0.707107*(sr0+sr1), +/-0.707107*(sr1-sr0)).
+	vec2 b_in0 = sr0 * 0.42;
+	vec2 b_in1 = sr1 * 0.42;
+	vec2 b_diag0 = (sr0 + sr1) * 0.707107;
+	vec2 b_diag1 = (sr1 - sr0) * 0.707107;
+	ANGE_BLOCKER_TAP(pos + b_in0)
+	ANGE_BLOCKER_TAP(pos + b_in1)
+	ANGE_BLOCKER_TAP(pos - b_in0)
+	ANGE_BLOCKER_TAP(pos - b_in1)
+	ANGE_BLOCKER_TAP(pos + sr0)
+	ANGE_BLOCKER_TAP(pos + b_diag0)
+	ANGE_BLOCKER_TAP(pos + sr1)
+	ANGE_BLOCKER_TAP(pos + b_diag1)
+	ANGE_BLOCKER_TAP(pos - sr0)
+	ANGE_BLOCKER_TAP(pos - b_diag0)
+	ANGE_BLOCKER_TAP(pos - sr1)
+	ANGE_BLOCKER_TAP(pos - b_diag1)
+#undef ANGE_BLOCKER_TAP
 
 	// Fully lit samples skip the filter.
 	if (blocker_cnt <= 0.0) {
@@ -224,13 +229,21 @@ float ange_eval_directional_pssm_shadow(uint i, vec3 vertex, vec3 bias_normal, f
 	float cone_radius = 0.0;
 	vec2 pcss_cs = vec2(1.0, 0.0);
 	if (sc_use_directional_soft_shadows()) {
-		float diameter = abs(directional_lights.data[i].softshadow_angle);
-		if (diameter > 0.0) {
-			cone_radius = diameter / (1.0 + sqrt(1.0 + diameter * diameter)) * soft_scale;
-			if (cone_radius > 0.0) {
-				float ang = (ange_shadow_ign(gl_FragCoord.xy, taa_frame_count) - 0.5) * 0.5235988;
-				pcss_cs = vec2(cos(ang), sin(ang));
+		if (i < 8u) {
+			cone_radius = ange_unified.dir_soft_cone_radius[i >> 2u][i & 3u];
+		} else {
+			float diameter = abs(directional_lights.data[i].softshadow_angle);
+			if (diameter > 0.0) {
+				cone_radius = diameter / (1.0 + sqrt(1.0 + diameter * diameter)) * soft_scale;
 			}
+		}
+		if (cone_radius > 0.0) {
+			float ang = (ange_shadow_ign(gl_FragCoord.xy, taa_frame_count) - 0.5) * 0.5235988;
+			// ang in [-pi/12, +pi/12]: degree-4/5 Taylor matches cos/sin to <4.5e-7 / <1.7e-8 without SFU trig.
+			float a2 = ang * ang;
+			pcss_cs = vec2(
+					fma(a2, fma(a2, 1.0 / 24.0, -0.5), 1.0),
+					ang * fma(a2, fma(a2, 1.0 / 120.0, -1.0 / 6.0), 1.0));
 		}
 	}
 

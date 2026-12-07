@@ -27,6 +27,7 @@ void ZBinLightGrid::initialize() {
 	memset(zero.ptrw(), 0, zero.size());
 	RD::get_singleton()->buffer_update(storage_buffer, 0, zero.size(), zero.ptr());
 	last_empty = false;
+	gpu_full_upload_needed = true;
 }
 
 void ZBinLightGrid::free() {
@@ -35,6 +36,7 @@ void ZBinLightGrid::free() {
 		storage_buffer = RID();
 		allocated_bytes = 0;
 		last_empty = false;
+		gpu_full_upload_needed = true;
 		prev_tile_cols = 0;
 		prev_tile_rows = 0;
 		dirty_row_min = UINT32_MAX;
@@ -69,6 +71,7 @@ void ZBinLightGrid::build(
 		allocated_bytes = Math::next_power_of_2(required_bytes);
 		storage_buffer = RD::get_singleton()->storage_buffer_create(allocated_bytes);
 		last_empty = false;
+		gpu_full_upload_needed = true;
 	}
 
 	const float z_near = MAX(p_z_near, 0.05f);
@@ -89,7 +92,9 @@ void ZBinLightGrid::build(
 
 	if (active_count == 0) {
 		if (!last_empty) {
-			cpu_staging.resize(ZBIN_HEADER_UINTS);
+			if (cpu_staging.size() < ZBIN_HEADER_UINTS) {
+				cpu_staging.resize(ZBIN_HEADER_UINTS);
+			}
 			uint32_t *hdr = cpu_staging.ptr();
 			memset(hdr, 0, ZBIN_HEADER_UINTS * sizeof(uint32_t));
 			for (uint32_t b = 0; b < ANGE_ZBIN_SLICE_COUNT; b++) {
@@ -108,19 +113,24 @@ void ZBinLightGrid::build(
 		cpu_staging.resize(required_uints);
 	}
 	uint32_t *buf = cpu_staging.ptr();
+	uint32_t prev_dirty_min = UINT32_MAX;
+	uint32_t prev_dirty_max = 0;
 	if (layout_changed) {
 		memset(buf, 0, required_bytes);
 		prev_tile_cols = tile_cols;
 		prev_tile_rows = tile_rows;
 		dirty_row_min = UINT32_MAX;
 		dirty_row_max = 0;
+		gpu_full_upload_needed = true;
 	} else {
 		// Clear only light slot table [0..127] and previously dirty tile rows.
 		memset(buf, 0, 128 * sizeof(uint32_t));
 		if (dirty_row_min <= dirty_row_max && dirty_row_max < tile_rows) {
+			prev_dirty_min = dirty_row_min;
+			prev_dirty_max = dirty_row_max;
 			const uint32_t row_uints = tile_cols * ANGE_ZBIN_WORDS_PER_TILE;
-			memset(buf + ZBIN_HEADER_UINTS + dirty_row_min * row_uints, 0,
-					(dirty_row_max - dirty_row_min + 1u) * row_uints * sizeof(uint32_t));
+			memset(buf + ZBIN_HEADER_UINTS + prev_dirty_min * row_uints, 0,
+					(prev_dirty_max - prev_dirty_min + 1u) * row_uints * sizeof(uint32_t));
 		}
 		dirty_row_min = UINT32_MAX;
 		dirty_row_max = 0;
@@ -208,7 +218,33 @@ void ZBinLightGrid::build(
 		}
 	}
 
-	RD::get_singleton()->buffer_update(storage_buffer, 0, required_bytes, buf);
+	RD *rd = RD::get_singleton();
+	if (gpu_full_upload_needed) {
+		rd->buffer_update(storage_buffer, 0, required_bytes, buf);
+		gpu_full_upload_needed = false;
+	} else {
+		const bool has_prev = prev_dirty_min <= prev_dirty_max && prev_dirty_max < tile_rows;
+		const bool has_curr = dirty_row_min <= dirty_row_max && dirty_row_max < tile_rows;
+		const uint32_t header_bytes = ZBIN_HEADER_UINTS * sizeof(uint32_t);
+		if (!has_prev && !has_curr) {
+			rd->buffer_update(storage_buffer, 0, header_bytes, buf);
+		} else {
+			const uint32_t upload_min = has_prev && has_curr ? MIN(prev_dirty_min, dirty_row_min) : (has_curr ? dirty_row_min : prev_dirty_min);
+			const uint32_t upload_max = has_prev && has_curr ? MAX(prev_dirty_max, dirty_row_max) : (has_curr ? dirty_row_max : prev_dirty_max);
+			const uint32_t row_uints = tile_cols * ANGE_ZBIN_WORDS_PER_TILE;
+			const uint32_t gap_uints = upload_min * row_uints;
+			if (gap_uints <= 1024u) {
+				// Coalesce header + dirty rows into a single transfer when the leading clean band is small.
+				const uint32_t total_bytes = (ZBIN_HEADER_UINTS + (upload_max + 1u) * row_uints) * sizeof(uint32_t);
+				rd->buffer_update(storage_buffer, 0, total_bytes, buf);
+			} else {
+				rd->buffer_update(storage_buffer, 0, header_bytes, buf);
+				const uint32_t tile_offset_uints = ZBIN_HEADER_UINTS + gap_uints;
+				const uint32_t tile_count_uints = (upload_max - upload_min + 1u) * row_uints;
+				rd->buffer_update(storage_buffer, tile_offset_uints * sizeof(uint32_t), tile_count_uints * sizeof(uint32_t), buf + tile_offset_uints);
+			}
+		}
+	}
 }
 
 } // namespace RendererSceneRenderImplementation

@@ -267,7 +267,7 @@ layout(constant_id = 3) const bool sc_emulate_point_size = false;
 #define ANGE_GBUF_FLAG_FOG_DISABLED (1u << 3)
 #define ANGE_GBUF_FLAG_SPECULAR_OCCLUSION_DISABLED (1u << 4)
 
-// Exact std140 UBO matching AngeUnifiedParamsUBO (800 bytes):
+// Exact std140 UBO matching AngeUnifiedParamsUBO (832 bytes):
 struct AngeUnifiedParams {
 	mat4 prev_view_proj;
 	vec4 prev_view_depth_row;
@@ -286,6 +286,7 @@ struct AngeUnifiedParams {
 	vec4 gi_sky_ambient_ground;
 	vec3 flat_reflection;
 	float sdsm_active;
+	vec4 dir_soft_cone_radius[2];
 };
 
 /* Set 0: Base Pass */

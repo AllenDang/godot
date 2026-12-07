@@ -39,6 +39,11 @@ void WorldVoxelGI::allocate_volume(Volume &r_volume) {
 	tf.depth = 32 * 6;
 	tf.usage_bits = RD::TEXTURE_USAGE_SAMPLING_BIT | RD::TEXTURE_USAGE_STORAGE_BIT;
 	r_volume.probes = rd->texture_create(tf, RD::TextureView());
+	r_volume.clear_set = RID();
+	r_volume.light_set = RID();
+	r_volume.trace_set = RID();
+	r_volume.gather_set = RID();
+	r_volume.reflect_set = RID();
 }
 
 void WorldVoxelGI::initialize(bool p_array_sky) {
@@ -64,6 +69,7 @@ void WorldVoxelGI::initialize(bool p_array_sky) {
 	tf.height = 128;
 	tf.format = RD::DATA_FORMAT_R8_UNORM;
 	tf.usage_bits = RD::TEXTURE_USAGE_COLOR_ATTACHMENT_BIT | RD::TEXTURE_USAGE_TRANSIENT_BIT;
+	tf.is_discardable = true;
 	raster_target = rd->texture_create(tf, RD::TextureView());
 	framebuffer = rd->framebuffer_create({ raster_target });
 	RD::SamplerState linear;
@@ -121,18 +127,29 @@ void WorldVoxelGI::set_probe_rays(uint32_t p_rays) {
 	cached_gather_pipeline = rd->compute_pipeline_create(probe_shader.version_get_shader(probe_version, ray_variant), { spec });
 	boundary_radiance = rd->storage_buffer_create(8 * p_rays * 8 * sizeof(float));
 	ray_hits = rd->storage_buffer_create(32 * 16 * 32 * p_rays * sizeof(uint32_t));
+	for (Volume &v : volumes) {
+		v.trace_set = RID();
+		v.gather_set = RID();
+	}
+	boundary_uset_cache = BoundaryUsetCache();
 	valid = false;
 }
 
 void WorldVoxelGI::free() {
 	RD *rd = RD::get_singleton();
-	for (const Volume &volume : volumes) {
+	for (Volume &volume : volumes) {
+		volume.clear_set = RID();
+		volume.light_set = RID();
+		volume.trace_set = RID();
+		volume.gather_set = RID();
+		volume.reflect_set = RID();
 		if (volume.geometry.is_valid()) {
 			rd->free_rid(volume.geometry);
 			rd->free_rid(volume.params);
 			rd->free_rid(volume.probes);
 		}
 	}
+	boundary_uset_cache = BoundaryUsetCache();
 	for (RID id : { framebuffer, raster_target, lights, lit_faces, incident, ray_hits, boundary_radiance, boundary_pipeline, clear_pipeline, sampler, light_pipeline, bounce_pipeline, trace_pipeline, probe_pipeline, cached_gather_pipeline }) {
 		if (id.is_valid()) {
 			rd->free_rid(id);
@@ -215,11 +232,13 @@ void WorldVoxelGI::begin_capture(const RenderDataRD *p_data, const Vector3 &p_su
 	volume.reflection_atlas = p_data->reflection_atlas;
 	volume.region_layers = p_data->render_sdfgi_regions[0].world_region_layers;
 	if (volume.geometry_dirty) {
-		RID clear_set = UniformSetCacheRD::get_singleton()->get_cache(clear_shader.version_get_shader(clear_version, 0), 0,
-				RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 0, volume.geometry));
+		if (volume.clear_set.is_null() || !rd->uniform_set_is_valid(volume.clear_set)) {
+			volume.clear_set = UniformSetCacheRD::get_singleton()->get_cache(clear_shader.version_get_shader(clear_version, 0), 0,
+					RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 0, volume.geometry));
+		}
 		RD::ComputeListID cl = rd->compute_list_begin();
 		rd->compute_list_bind_compute_pipeline(cl, clear_pipeline);
-		rd->compute_list_bind_uniform_set(cl, clear_set, 0);
+		rd->compute_list_bind_uniform_set(cl, volume.clear_set, 0);
 		const uint32_t pc_cells[4] = { 0u, 0u, 0u, 0u };
 		rd->compute_list_set_push_constant(cl, pc_cells, sizeof(pc_cells));
 		rd->compute_list_dispatch(cl, 16, 8, 16);
@@ -303,6 +322,9 @@ void WorldVoxelGI::begin_capture(const RenderDataRD *p_data, const Vector3 &p_su
 		}
 		light_capacity = Math::next_power_of_2(needed);
 		lights = rd->storage_buffer_create(light_capacity * sizeof(VoxelLight));
+		for (Volume &v : volumes) {
+			v.light_set = RID();
+		}
 	}
 	if (!local.is_empty()) {
 		rd->buffer_update(lights, 0, local.size() * sizeof(VoxelLight), local.ptr());
@@ -312,10 +334,17 @@ void WorldVoxelGI::begin_capture(const RenderDataRD *p_data, const Vector3 &p_su
 
 void WorldVoxelGI::update_boundary(RID p_camera, RID p_sky, RID p_next_sky) {
 	RD *rd = RD::get_singleton();
-	RID set = UniformSetCacheRD::get_singleton()->get_cache(boundary_shader.version_get_shader(boundary_version, ray_variant), 0,
-			RD::Uniform(RD::UNIFORM_TYPE_UNIFORM_BUFFER_DYNAMIC, 0, p_camera), RD::Uniform(RD::UNIFORM_TYPE_TEXTURE, 1, p_sky),
-			RD::Uniform(RD::UNIFORM_TYPE_TEXTURE, 2, p_next_sky), RD::Uniform(RD::UNIFORM_TYPE_SAMPLER, 3, sampler),
-			RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 4, boundary_radiance));
+	RID set;
+	if (boundary_uset_cache.camera == p_camera && boundary_uset_cache.sky == p_sky && boundary_uset_cache.next_sky == p_next_sky &&
+			boundary_uset_cache.uset.is_valid() && rd->uniform_set_is_valid(boundary_uset_cache.uset)) {
+		set = boundary_uset_cache.uset;
+	} else {
+		set = UniformSetCacheRD::get_singleton()->get_cache(boundary_shader.version_get_shader(boundary_version, ray_variant), 0,
+				RD::Uniform(RD::UNIFORM_TYPE_UNIFORM_BUFFER_DYNAMIC, 0, p_camera), RD::Uniform(RD::UNIFORM_TYPE_TEXTURE, 1, p_sky),
+				RD::Uniform(RD::UNIFORM_TYPE_TEXTURE, 2, p_next_sky), RD::Uniform(RD::UNIFORM_TYPE_SAMPLER, 3, sampler),
+				RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 4, boundary_radiance));
+		boundary_uset_cache = { p_camera, p_sky, p_next_sky, set };
+	}
 	RD::ComputeListID cl = rd->compute_list_begin();
 	rd->compute_list_bind_compute_pipeline(cl, boundary_pipeline);
 	rd->compute_list_bind_uniform_set(cl, set, 0);
@@ -332,7 +361,7 @@ void WorldVoxelGI::integrate(uint64_t p_frame) {
 		capture_defer_pending = false;
 		return;
 	}
-	const Volume &volume = volumes[building];
+	Volume &volume = volumes[building];
 	RD *rd = RD::get_singleton();
 	auto *cache = UniformSetCacheRD::get_singleton();
 	const RD::Uniform cells(RD::UNIFORM_TYPE_STORAGE_BUFFER, 0, volume.geometry);
@@ -350,15 +379,19 @@ void WorldVoxelGI::integrate(uint64_t p_frame) {
 	};
 	RID light_set;
 	if (next_group_z == 0) {
-		light_set = cache->get_cache(light_shader.version_get_shader(light_version, 0), 0, cells, grid,
-				RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 2, lights), RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 3, lit_faces));
+		if (volume.light_set.is_null() || !rd->uniform_set_is_valid(volume.light_set)) {
+			volume.light_set = cache->get_cache(light_shader.version_get_shader(light_version, 0), 0, cells, grid,
+					RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 2, lights), RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 3, lit_faces));
+		}
+		light_set = volume.light_set;
 	}
-	RID gather = cache->get_cache(probe_shader.version_get_shader(probe_version, ray_variant), 0, cells, grid,
-			RD::Uniform(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 2, Vector<RID>({ sampler, lit_faces })), RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 3, volume.probes),
-			RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 4, boundary_radiance), RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 5, ray_hits),
-			RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 6, incident));
-	RID reflect = cache->get_cache(bounce_shader.version_get_shader(bounce_version, 0), 0, cells, grid,
-			RD::Uniform(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 2, Vector<RID>({ sampler, incident })), RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 3, lit_faces));
+	if (volume.gather_set.is_null() || !rd->uniform_set_is_valid(volume.gather_set)) {
+		volume.gather_set = cache->get_cache(probe_shader.version_get_shader(probe_version, ray_variant), 0, cells, grid,
+				RD::Uniform(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 2, Vector<RID>({ sampler, lit_faces })), RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 3, volume.probes),
+				RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 4, boundary_radiance), RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 5, ray_hits),
+				RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 6, incident));
+	}
+	RID gather = volume.gather_set;
 	// Accumulate four distinct diffuse path lengths. Each step scatters only the
 	// preceding increment. Visibility and energy never feed back between frames.
 	if (next_group_z < PROBE_GROUPS_Z) {
@@ -367,9 +400,12 @@ void WorldVoxelGI::integrate(uint64_t p_frame) {
 		const bool share_scatter_frame = defer_scatter && groups_per_frame > 1;
 		const int budget = share_scatter_frame && next_group_z == 0 ? groups_per_frame / 2 : groups_per_frame;
 		const int groups = MIN(budget, PROBE_GROUPS_Z - next_group_z);
-		RID trace_set = cache->get_cache(trace_shader.version_get_shader(trace_version, ray_variant), 0, cells, grid,
-				RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 4, boundary_radiance),
-				RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 5, ray_hits));
+		if (volume.trace_set.is_null() || !rd->uniform_set_is_valid(volume.trace_set)) {
+			volume.trace_set = cache->get_cache(trace_shader.version_get_shader(trace_version, ray_variant), 0, cells, grid,
+					RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 4, boundary_radiance),
+					RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 5, ray_hits));
+		}
+		RID trace_set = volume.trace_set;
 		{
 			// light_pipeline writes lit_faces (and surface radiance), while trace_pipeline writes
 			// boundary_radiance/ray_hits from cell occupancy only; fuse independent dispatches into 1 ComputeList.
@@ -401,6 +437,11 @@ void WorldVoxelGI::integrate(uint64_t p_frame) {
 	} else if (next_group_z == 0) {
 		dispatch(light_pipeline, light_set, 64);
 	}
+	if (volume.reflect_set.is_null() || !rd->uniform_set_is_valid(volume.reflect_set)) {
+		volume.reflect_set = cache->get_cache(bounce_shader.version_get_shader(bounce_version, 0), 0, cells, grid,
+				RD::Uniform(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 2, Vector<RID>({ sampler, incident })), RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 3, lit_faces));
+	}
+	RID reflect = volume.reflect_set;
 	if (split_bounces && pending_bounce > 0) {
 		const int bounce = pending_bounce;
 		dispatch(bounce_pipeline, reflect, 64);

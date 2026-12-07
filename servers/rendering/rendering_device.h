@@ -828,6 +828,7 @@ private:
 		Vector<int32_t> transfer_worker_indices;
 		Vector<uint64_t> transfer_worker_operations;
 		HashSet<RID> untracked_buffers;
+		bool has_dynamic_buffers = false;
 	};
 
 	RID_Owner<VertexArray, true> vertex_array_owner;
@@ -1172,6 +1173,7 @@ private:
 		void *invalidated_callback_userdata = nullptr;
 		uint64_t last_draw_list_usage_epoch = 0;
 		uint64_t last_compute_list_usage_epoch = 0;
+		bool has_dynamic_buffers = false;
 	};
 
 	RID_Owner<UniformSet, true> uniform_set_owner;
@@ -1451,11 +1453,14 @@ private:
 			RID uniform_set;
 			UniformSet *uniform_set_ptr = nullptr;
 			bool bound = false;
+			bool has_dynamic_buffers = false;
 		};
 
 		struct State {
 			SetState sets[MAX_UNIFORM_SETS];
 			uint32_t set_count = 0;
+			uint32_t expected_sets_mask = 0;
+			uint32_t bound_sets_mask = 0;
 			RID pipeline;
 			RID pipeline_shader;
 			RDD::ShaderID pipeline_shader_driver_id;
@@ -1646,11 +1651,14 @@ private:
 			RID uniform_set;
 			UniformSet *uniform_set_ptr = nullptr;
 			bool bound = false;
+			bool has_dynamic_buffers = false;
 		};
 
 		struct State {
 			SetState sets[MAX_UNIFORM_SETS];
 			uint32_t set_count = 0;
+			uint32_t expected_sets_mask = 0;
+			uint32_t bound_sets_mask = 0;
 			RID pipeline;
 			RID pipeline_shader;
 			RDD::ShaderID pipeline_shader_driver_id;

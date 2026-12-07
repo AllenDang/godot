@@ -196,32 +196,6 @@ bool RenderingLightCuller::_prepare_light(const RendererSceneCull::Instance &p_i
 	return true;
 }
 
-bool RenderingLightCuller::cull_directional_light(const RendererSceneCull::InstanceBounds &p_bound, int32_t p_directional_light_id, int32_t p_cascade) {
-	if (!data.is_active() || !is_caster_culling_active()) {
-		return true;
-	}
-
-	ERR_FAIL_INDEX_V(p_directional_light_id, (int32_t)data.directional_cull_planes.size(), true);
-
-	LightCullPlanes &cull_planes = data.directional_cull_planes[p_directional_light_id].planes[p_cascade];
-
-	const real_t *b = p_bound.bounds;
-	for (int p = 0; p < cull_planes.num_cull_planes; p++) {
-		const Plane &plane = cull_planes.cull_planes[p];
-		const uint32_t *s = cull_planes.plane_signs[p];
-		const real_t r_min = plane.normal.x * b[s[0]] + plane.normal.y * b[s[1]] + plane.normal.z * b[s[2]] - plane.d;
-		if (r_min > 0.0f) {
-#ifdef LIGHT_CULLER_DEBUG_DIRECTIONAL_LIGHT
-			cull_planes.rejected_count++;
-#endif
-
-			return false;
-		}
-	}
-
-	return true;
-}
-
 void RenderingLightCuller::cull_regular_light(PagedArray<RendererSceneCull::Instance *> &r_instance_shadow_cull_result) {
 	if (!data.is_active() || !is_caster_culling_active()) {
 		return;
@@ -315,16 +289,30 @@ void RenderingLightCuller::LightCullPlanes::add_cull_plane(const Plane &p) {
 bool RenderingLightCuller::add_light_camera_planes_directional(LightCullPlanes &r_cull_planes, const LightSource &p_light_source, const CullFrustumData &p_cull_frustum) {
 	uint32_t lookup = 0;
 	r_cull_planes.num_cull_planes = 0;
+	r_cull_planes.shared_camera_side_plane_count = 0;
 
 	const Plane *const cull_frustum_planes = p_cull_frustum.frustum_planes;
 
 	// Directional light, we will use dot against the light direction to determine back facing planes.
-	for (int n = 0; n < 6; n++) {
+	// Partition shared camera side planes (LEFT/TOP/RIGHT/BOTTOM, indices 2..5) first so instances that
+	// already passed the main camera frustum check can skip them cleanly in cull_directional_light.
+	for (int n = 2; n < 6; n++) {
 		float dot = cull_frustum_planes[n].normal.dot(p_light_source.dir);
 		if (dot > 0.0f) {
 			lookup |= 1 << n;
 
-			// Add backfacing camera frustum planes.
+			// Add backfacing camera frustum side planes.
+			r_cull_planes.add_cull_plane(cull_frustum_planes[n]);
+		}
+	}
+	r_cull_planes.shared_camera_side_plane_count = r_cull_planes.num_cull_planes;
+
+	for (int n = 0; n < 2; n++) {
+		float dot = cull_frustum_planes[n].normal.dot(p_light_source.dir);
+		if (dot > 0.0f) {
+			lookup |= 1 << n;
+
+			// Add backfacing cascade near/far planes.
 			r_cull_planes.add_cull_plane(cull_frustum_planes[n]);
 		}
 	}
@@ -338,7 +326,11 @@ bool RenderingLightCuller::add_light_camera_planes_directional(LightCullPlanes &
 	// Should never happen with directional light?? This may be able to be removed.
 	if (lookup == 63) {
 		r_cull_planes.num_cull_planes = 0;
-		for (int n = 0; n < 6; n++) {
+		for (int n = 2; n < 6; n++) {
+			r_cull_planes.add_cull_plane(cull_frustum_planes[n]);
+		}
+		r_cull_planes.shared_camera_side_plane_count = r_cull_planes.num_cull_planes;
+		for (int n = 0; n < 2; n++) {
 			r_cull_planes.add_cull_plane(cull_frustum_planes[n]);
 		}
 

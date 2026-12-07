@@ -80,6 +80,10 @@ void SceneShaderForwardMobile::ShaderData::set_code(const String &p_code) {
 	uses_sss = false;
 	uses_transmittance = false;
 	uses_time = false;
+	uses_vertex_view_or_projection = false;
+	uses_override_position = false;
+	uses_z_clip_scale = false;
+	uses_skip_vertex_transform = false;
 	writes_modelview_or_projection = false;
 	uses_world_coordinates = false;
 	uses_particle_trails = false;
@@ -194,6 +198,10 @@ void SceneShaderForwardMobile::ShaderData::set_code(const String &p_code) {
 	}
 	uses_vertex_time = gen_code.uses_vertex_time;
 	uses_fragment_time = gen_code.uses_fragment_time;
+	uses_vertex_view_or_projection = gen_code.uses_vertex_view_or_projection;
+	uses_override_position = gen_code.defines.has("#define OVERRIDE_POSITION\n");
+	uses_z_clip_scale = gen_code.defines.has("#define Z_CLIP_SCALE_USED\n");
+	uses_skip_vertex_transform = gen_code.defines.has("#define SKIP_TRANSFORM_USED\n");
 	uses_screen_texture_mipmaps = gen_code.uses_screen_texture_mipmaps;
 	uses_screen_texture = gen_code.uses_screen_texture;
 	uses_depth_texture = gen_code.uses_depth_texture;

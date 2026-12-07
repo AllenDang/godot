@@ -863,6 +863,16 @@ public:
 		}
 		return false;
 	}
+	void fill_directional_soft_cone_radii(uint32_t p_directional_light_count, float *r_out, uint32_t p_capacity) const {
+		const uint32_t count = MIN(p_directional_light_count, MIN(max_directional_lights, p_capacity));
+		for (uint32_t i = 0; i < count; i++) {
+			const float diameter = std::abs(directional_lights[i].softshadow_angle);
+			r_out[i] = diameter > 0.0f ? (diameter / (1.0f + Math::sqrt(1.0f + diameter * diameter))) * directional_lights[i].soft_shadow_scale : 0.0f;
+		}
+		for (uint32_t i = count; i < p_capacity; i++) {
+			r_out[i] = 0.0f;
+		}
+	}
 	void update_light_buffers(RenderDataRD *p_render_data, const PagedArray<RID> &p_lights, const Transform3D &p_camera_transform, RID p_shadow_atlas, bool p_using_shadows, uint32_t &r_directional_light_count, uint32_t &r_positional_light_count, bool &r_directional_light_soft_shadows, uint32_t p_shadow_light_types = UINT32_MAX);
 
 	/* REFLECTION PROBE */

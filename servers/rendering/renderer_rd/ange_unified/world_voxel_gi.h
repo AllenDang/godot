@@ -31,11 +31,15 @@ class WorldVoxelGI {
 	// Geometry, its transform, and all four diffuse path lengths are published together.
 	struct Volume {
 		RID geometry, params, probes;
+		RID clear_set, light_set, trace_set, gather_set, reflect_set;
 		AABB bounds;
 		RID reflection_atlas;
 		uint32_t region_layers = 0;
 		bool geometry_dirty = false;
 	};
+	struct BoundaryUsetCache {
+		RID camera, sky, next_sky, uset;
+	} boundary_uset_cache;
 	Volume volumes[2];
 	int published = 0;
 	int building = 0;

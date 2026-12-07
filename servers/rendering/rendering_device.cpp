@@ -3810,8 +3810,6 @@ RID RenderingDevice::framebuffer_create_multipass(const Vector<RID> &p_texture_a
 }
 
 RenderingDevice::FramebufferFormatID RenderingDevice::framebuffer_get_format(RID p_framebuffer) {
-	_THREAD_SAFE_METHOD_
-
 	Framebuffer *framebuffer = framebuffer_owner.get_or_null(p_framebuffer);
 	ERR_FAIL_NULL_V(framebuffer, INVALID_ID);
 
@@ -3819,8 +3817,6 @@ RenderingDevice::FramebufferFormatID RenderingDevice::framebuffer_get_format(RID
 }
 
 Size2 RenderingDevice::framebuffer_get_size(RID p_framebuffer) {
-	_THREAD_SAFE_METHOD_
-
 	Framebuffer *framebuffer = framebuffer_owner.get_or_null(p_framebuffer);
 	ERR_FAIL_NULL_V(framebuffer, Size2(0, 0));
 
@@ -4038,6 +4034,9 @@ RID RenderingDevice::vertex_array_create(uint32_t p_vertex_count, VertexFormatID
 		}
 
 		vertex_array.buffers.write[atf.binding] = buffer->driver_id;
+		if (buffer->usage.has_flag(RDD::BUFFER_USAGE_DYNAMIC_PERSISTENT_BIT)) {
+			vertex_array.has_dynamic_buffers = true;
+		}
 
 		if (unique_buffers.has(buf)) {
 			// No need to add dependencies multiple times.
@@ -4446,6 +4445,7 @@ RID RenderingDevice::uniform_set_create(const VectorView<RD::Uniform> &p_uniform
 	Vector<UniformSet::SharedTexture> shared_textures_to_update;
 	LocalVector<RID> pending_clear_textures;
 	Vector<RID> acceleration_structures;
+	bool has_dynamic_buffers = false;
 
 	for (uint32_t i = 0; i < set_uniform_count; i++) {
 		const ShaderUniform &set_uniform = set_uniforms[i];
@@ -4724,6 +4724,9 @@ RID RenderingDevice::uniform_set_create(const VectorView<RD::Uniform> &p_uniform
 					untracked_usage[buffer_id] = RDG::RESOURCE_USAGE_UNIFORM_BUFFER_READ;
 				}
 
+				if (uniform.uniform_type == UNIFORM_TYPE_UNIFORM_BUFFER_DYNAMIC || buffer->usage.has_flag(RDD::BUFFER_USAGE_DYNAMIC_PERSISTENT_BIT)) {
+					has_dynamic_buffers = true;
+				}
 				driver_uniform.ids.push_back(buffer->driver_id);
 				_check_transfer_worker_buffer(buffer);
 			} break;
@@ -4765,6 +4768,9 @@ RID RenderingDevice::uniform_set_create(const VectorView<RD::Uniform> &p_uniform
 					untracked_usage[buffer_id] = RDG::RESOURCE_USAGE_STORAGE_BUFFER_READ;
 				}
 
+				if (uniform.uniform_type == UNIFORM_TYPE_STORAGE_BUFFER_DYNAMIC || buffer->usage.has_flag(RDD::BUFFER_USAGE_DYNAMIC_PERSISTENT_BIT)) {
+					has_dynamic_buffers = true;
+				}
 				driver_uniform.ids.push_back(buffer->driver_id);
 				_check_transfer_worker_buffer(buffer);
 			} break;
@@ -4832,6 +4838,7 @@ RID RenderingDevice::uniform_set_create(const VectorView<RD::Uniform> &p_uniform
 	uniform_set.acceleration_structures = acceleration_structures;
 	uniform_set.shader_set = p_shader_set;
 	uniform_set.shader_id = p_shader;
+	uniform_set.has_dynamic_buffers = has_dynamic_buffers;
 
 	RID id = uniform_set_owner.make_rid(uniform_set);
 #ifdef DEV_ENABLED
@@ -5641,11 +5648,8 @@ RenderingDevice::DrawListID RenderingDevice::draw_list_begin(RID p_framebuffer, 
 	Framebuffer *framebuffer = framebuffer_owner.get_or_null(p_framebuffer);
 	ERR_FAIL_NULL_V(framebuffer, INVALID_ID);
 
-	const FramebufferFormatKey *framebuffer_key;
-	{
-		_THREAD_SAFE_METHOD_
-		framebuffer_key = &framebuffer_formats[framebuffer->format_id].E->key();
-	}
+	const FramebufferFormatKey *framebuffer_key = static_cast<const FramebufferFormatKey *>(framebuffer->framebuffer_cache->render_pass_creation_user_data);
+	DEV_ASSERT(framebuffer_key != nullptr);
 
 	Point2i viewport_offset;
 	Point2i viewport_size = framebuffer->size;
@@ -5847,9 +5851,18 @@ void RenderingDevice::draw_list_bind_render_pipeline(DrawListID p_list, RID p_re
 #endif
 		}
 
+		uint32_t expected_mask = 0;
+		uint32_t bound_mask = 0;
 		for (uint32_t i = 0; i < pcount; i++) {
-			draw_list.state.sets[i].bound = draw_list.state.sets[i].bound && i < first_invalid_set;
+			const bool keep_bound = draw_list.state.sets[i].bound && i < first_invalid_set;
+			draw_list.state.sets[i].bound = keep_bound;
 			draw_list.state.sets[i].pipeline_expected_format = pformats[i];
+			if (pformats[i] != 0) {
+				expected_mask |= (1u << i);
+			}
+			if (keep_bound) {
+				bound_mask |= (1u << i);
+			}
 		}
 
 		for (uint32_t i = pcount; i < draw_list.state.set_count; i++) {
@@ -5857,6 +5870,8 @@ void RenderingDevice::draw_list_bind_render_pipeline(DrawListID p_list, RID p_re
 			draw_list.state.sets[i].bound = false;
 		}
 
+		draw_list.state.expected_sets_mask = expected_mask;
+		draw_list.state.bound_sets_mask = bound_mask;
 		draw_list.state.set_count = pcount; // Update set count.
 
 		draw_list.state.pipeline_shader = pipeline->shader;
@@ -5899,9 +5914,11 @@ void RenderingDevice::draw_list_bind_uniform_set(DrawListID p_list, RID p_unifor
 
 	draw_list.state.sets[p_index].uniform_set_driver_id = uniform_set->driver_id; // Update set pointer.
 	draw_list.state.sets[p_index].bound = false; // Needs rebind.
+	draw_list.state.bound_sets_mask &= ~(1u << p_index);
 	draw_list.state.sets[p_index].uniform_set_format = uniform_set->format;
 	draw_list.state.sets[p_index].uniform_set = p_uniform_set;
 	draw_list.state.sets[p_index].uniform_set_ptr = uniform_set;
+	draw_list.state.sets[p_index].has_dynamic_buffers = uniform_set->has_dynamic_buffers;
 
 #ifdef DEBUG_ENABLED
 	{ // Validate that textures bound are not attached as framebuffer bindings.
@@ -5949,7 +5966,7 @@ void RenderingDevice::draw_list_bind_vertex_array(DrawListID p_list, RID p_verte
 #endif
 	draw_list.validation.vertex_array_size = vertex_array->vertex_count;
 
-	draw_graph.add_draw_list_bind_vertex_buffers(vertex_array->buffers, vertex_array->offsets);
+	draw_graph.add_draw_list_bind_vertex_buffers(vertex_array->buffers, vertex_array->offsets, vertex_array->has_dynamic_buffers);
 
 	for (int i = 0; i < vertex_array->draw_trackers.size(); i++) {
 		draw_graph.add_draw_list_usage(vertex_array->draw_trackers[i], RDG::RESOURCE_USAGE_VERTEX_BUFFER_READ);
@@ -5982,6 +5999,7 @@ void RenderingDevice::draw_list_bind_vertex_buffers_format(DrawListID p_list, Ve
 	driver_buffers.resize_initialized(p_vertex_buffers.size());
 
 	FixedVector<RDG::ResourceTracker *, 32> draw_trackers;
+	bool has_dynamic_buffers = false;
 
 #if DEBUG_ENABLED
 	uint32_t max_instances_allowed = 0xFFFFFFFF;
@@ -6034,6 +6052,9 @@ void RenderingDevice::draw_list_bind_vertex_buffers_format(DrawListID p_list, Ve
 #endif
 
 		driver_buffers[i] = buffer->driver_id;
+		if (buffer->usage.has_flag(RDD::BUFFER_USAGE_DYNAMIC_PERSISTENT_BIT)) {
+			has_dynamic_buffers = true;
+		}
 
 		if (buffer->draw_tracker != nullptr) {
 			draw_trackers.push_back(buffer->draw_tracker);
@@ -6042,7 +6063,7 @@ void RenderingDevice::draw_list_bind_vertex_buffers_format(DrawListID p_list, Ve
 
 	draw_list.state.vertex_array = RID();
 
-	draw_graph.add_draw_list_bind_vertex_buffers(driver_buffers, offsets_span);
+	draw_graph.add_draw_list_bind_vertex_buffers(driver_buffers, offsets_span, has_dynamic_buffers);
 
 	for (RDG::ResourceTracker *tracker : draw_trackers) {
 		draw_graph.add_draw_list_usage(tracker, RDG::RESOURCE_USAGE_VERTEX_BUFFER_READ);
@@ -6165,51 +6186,63 @@ void RenderingDevice::draw_list_draw(DrawListID p_list, bool p_use_indices, uint
 		}
 	}
 #endif
-	RDD::UniformSetID valid_descriptor_ids[MAX_UNIFORM_SETS];
-	uint32_t valid_set_count = 0;
-	uint32_t first_set_index = 0;
-	uint32_t last_set_index = 0;
-	bool found_first_set = false;
+	static_assert(MAX_UNIFORM_SETS <= 32, "Set bitmasks require MAX_UNIFORM_SETS <= 32");
+	auto ctz32 = [](uint32_t p_v) -> uint32_t {
+#if defined(_MSC_VER)
+		unsigned long idx = 0;
+		_BitScanForward(&idx, p_v);
+		return (uint32_t)idx;
+#else
+		return (uint32_t)__builtin_ctz(p_v);
+#endif
+	};
 
-	for (uint32_t i = 0; i < draw_list.state.set_count; i++) {
-		if (draw_list.state.sets[i].pipeline_expected_format == 0) {
-			continue; // Nothing expected by this pipeline.
-		}
-
-		if (!draw_list.state.sets[i].bound && !found_first_set) {
-			first_set_index = i;
-			found_first_set = true;
-		}
-		// Prepare descriptor sets if the API doesn't use pipeline barriers.
-		if (!driver_honors_pipeline_barriers) {
+	if (unlikely(!driver_honors_pipeline_barriers)) {
+		uint32_t m = draw_list.state.expected_sets_mask;
+		while (m) {
+			uint32_t i = ctz32(m);
+			m &= m - 1u;
 			draw_graph.add_draw_list_uniform_set_prepare_for_use(draw_list.state.pipeline_shader_driver_id, draw_list.state.sets[i].uniform_set_driver_id, i);
 		}
 	}
 
 	// Bind descriptor sets.
-	for (uint32_t i = first_set_index; i < draw_list.state.set_count; i++) {
-		if (draw_list.state.sets[i].pipeline_expected_format == 0) {
-			continue; // Nothing expected by this pipeline.
-		}
+	uint32_t pending_mask = draw_list.state.expected_sets_mask & ~draw_list.state.bound_sets_mask;
+	if (pending_mask != 0) {
+		RDD::UniformSetID valid_descriptor_ids[MAX_UNIFORM_SETS];
+		uint32_t valid_set_count = 0;
+		uint32_t first_set_index = 0;
+		uint32_t last_set_index = 0;
+		bool batch_has_dynamic_buffers = false;
 
-		if (!draw_list.state.sets[i].bound) {
+		uint32_t m = pending_mask;
+		while (m) {
+			uint32_t i = ctz32(m);
+			m &= m - 1u;
+			DrawList::SetState &set_state = draw_list.state.sets[i];
+
 			// Batch contiguous descriptor sets in a single call.
 			if (descriptor_set_batching) {
-				// All good, see if this requires re-binding.
-				if (valid_set_count > 0 && i - last_set_index > 1) {
+				if (valid_set_count == 0) {
+					first_set_index = i;
+					valid_descriptor_ids[0] = set_state.uniform_set_driver_id;
+					valid_set_count = 1;
+					batch_has_dynamic_buffers = set_state.has_dynamic_buffers;
+				} else if (i - last_set_index > 1) {
 					// If the descriptor sets are not contiguous, bind the previous ones and start a new batch.
-					draw_graph.add_draw_list_bind_uniform_sets(draw_list.state.pipeline_shader_driver_id, VectorView<RDD::UniformSetID>(valid_descriptor_ids, valid_set_count), first_set_index, valid_set_count);
+					draw_graph.add_draw_list_bind_uniform_sets(draw_list.state.pipeline_shader_driver_id, VectorView<RDD::UniformSetID>(valid_descriptor_ids, valid_set_count), first_set_index, valid_set_count, batch_has_dynamic_buffers);
 
 					first_set_index = i;
 					valid_set_count = 1;
-					valid_descriptor_ids[0] = draw_list.state.sets[i].uniform_set_driver_id;
+					valid_descriptor_ids[0] = set_state.uniform_set_driver_id;
+					batch_has_dynamic_buffers = set_state.has_dynamic_buffers;
 				} else {
 					// Otherwise, keep storing in the current batch.
-					valid_descriptor_ids[valid_set_count] = draw_list.state.sets[i].uniform_set_driver_id;
-					valid_set_count++;
+					valid_descriptor_ids[valid_set_count++] = set_state.uniform_set_driver_id;
+					batch_has_dynamic_buffers = batch_has_dynamic_buffers || set_state.has_dynamic_buffers;
 				}
 
-				UniformSet *uniform_set = draw_list.state.sets[i].uniform_set_ptr ? draw_list.state.sets[i].uniform_set_ptr : uniform_set_owner.get_or_null(draw_list.state.sets[i].uniform_set);
+				UniformSet *uniform_set = set_state.uniform_set_ptr ? set_state.uniform_set_ptr : uniform_set_owner.get_or_null(set_state.uniform_set);
 				ERR_FAIL_NULL(uniform_set);
 				if (uniform_set->last_draw_list_usage_epoch != draw_list_usage_epoch) {
 					uniform_set->last_draw_list_usage_epoch = draw_list_usage_epoch;
@@ -6217,18 +6250,18 @@ void RenderingDevice::draw_list_draw(DrawListID p_list, bool p_use_indices, uint
 					_uniform_set_update_clears(uniform_set);
 					draw_graph.add_draw_list_usages(uniform_set->draw_trackers, uniform_set->draw_trackers_usage);
 				}
-				draw_list.state.sets[i].bound = true;
-
+				set_state.bound = true;
+				draw_list.state.bound_sets_mask |= (1u << i);
 				last_set_index = i;
 			} else {
-				draw_graph.add_draw_list_bind_uniform_set(draw_list.state.pipeline_shader_driver_id, draw_list.state.sets[i].uniform_set_driver_id, i);
+				draw_graph.add_draw_list_bind_uniform_set(draw_list.state.pipeline_shader_driver_id, set_state.uniform_set_driver_id, i, set_state.has_dynamic_buffers);
 			}
 		}
-	}
 
-	// Bind the remaining batch.
-	if (descriptor_set_batching && valid_set_count > 0) {
-		draw_graph.add_draw_list_bind_uniform_sets(draw_list.state.pipeline_shader_driver_id, VectorView<RDD::UniformSetID>(valid_descriptor_ids, valid_set_count), first_set_index, valid_set_count);
+		// Bind the remaining batch.
+		if (descriptor_set_batching && valid_set_count > 0) {
+			draw_graph.add_draw_list_bind_uniform_sets(draw_list.state.pipeline_shader_driver_id, VectorView<RDD::UniformSetID>(valid_descriptor_ids, valid_set_count), first_set_index, valid_set_count, batch_has_dynamic_buffers);
+		}
 	}
 
 	if (p_use_indices) {
@@ -6330,49 +6363,62 @@ void RenderingDevice::draw_list_draw_indirect(DrawListID p_list, bool p_use_indi
 	}
 #endif
 
-	RDD::UniformSetID valid_descriptor_ids[MAX_UNIFORM_SETS];
-	uint32_t valid_set_count = 0;
-	uint32_t first_set_index = 0;
-	uint32_t last_set_index = 0;
-	bool found_first_set = false;
+	auto ctz32 = [](uint32_t p_v) -> uint32_t {
+#if defined(_MSC_VER)
+		unsigned long idx = 0;
+		_BitScanForward(&idx, p_v);
+		return (uint32_t)idx;
+#else
+		return (uint32_t)__builtin_ctz(p_v);
+#endif
+	};
 
-	for (uint32_t i = 0; i < draw_list.state.set_count; i++) {
-		if (draw_list.state.sets[i].pipeline_expected_format == 0) {
-			continue; // Nothing expected by this pipeline.
-		}
-
-		if (!draw_list.state.sets[i].bound && !found_first_set) {
-			first_set_index = i;
-			found_first_set = true;
-		}
-		// Prepare descriptor sets if the API doesn't use pipeline barriers.
-		if (!driver_honors_pipeline_barriers) {
+	if (unlikely(!driver_honors_pipeline_barriers)) {
+		uint32_t m = draw_list.state.expected_sets_mask;
+		while (m) {
+			uint32_t i = ctz32(m);
+			m &= m - 1u;
 			draw_graph.add_draw_list_uniform_set_prepare_for_use(draw_list.state.pipeline_shader_driver_id, draw_list.state.sets[i].uniform_set_driver_id, i);
 		}
 	}
 
 	// Bind descriptor sets (batching contiguous sets when supported, matching draw_list_draw).
-	for (uint32_t i = first_set_index; i < draw_list.state.set_count; i++) {
-		if (draw_list.state.sets[i].pipeline_expected_format == 0) {
-			continue; // Nothing expected by this pipeline.
-		}
-		if (!draw_list.state.sets[i].bound) {
+	uint32_t pending_mask = draw_list.state.expected_sets_mask & ~draw_list.state.bound_sets_mask;
+	if (pending_mask != 0) {
+		RDD::UniformSetID valid_descriptor_ids[MAX_UNIFORM_SETS];
+		uint32_t valid_set_count = 0;
+		uint32_t first_set_index = 0;
+		uint32_t last_set_index = 0;
+		bool batch_has_dynamic_buffers = false;
+
+		uint32_t m = pending_mask;
+		while (m) {
+			uint32_t i = ctz32(m);
+			m &= m - 1u;
+			DrawList::SetState &set_state = draw_list.state.sets[i];
+
 			if (descriptor_set_batching) {
-				if (valid_set_count > 0 && i - last_set_index > 1) {
-					draw_graph.add_draw_list_bind_uniform_sets(draw_list.state.pipeline_shader_driver_id, VectorView<RDD::UniformSetID>(valid_descriptor_ids, valid_set_count), first_set_index, valid_set_count);
+				if (valid_set_count == 0) {
+					first_set_index = i;
+					valid_descriptor_ids[0] = set_state.uniform_set_driver_id;
+					valid_set_count = 1;
+					batch_has_dynamic_buffers = set_state.has_dynamic_buffers;
+				} else if (i - last_set_index > 1) {
+					draw_graph.add_draw_list_bind_uniform_sets(draw_list.state.pipeline_shader_driver_id, VectorView<RDD::UniformSetID>(valid_descriptor_ids, valid_set_count), first_set_index, valid_set_count, batch_has_dynamic_buffers);
 					first_set_index = i;
 					valid_set_count = 1;
-					valid_descriptor_ids[0] = draw_list.state.sets[i].uniform_set_driver_id;
+					valid_descriptor_ids[0] = set_state.uniform_set_driver_id;
+					batch_has_dynamic_buffers = set_state.has_dynamic_buffers;
 				} else {
-					valid_descriptor_ids[valid_set_count] = draw_list.state.sets[i].uniform_set_driver_id;
-					valid_set_count++;
+					valid_descriptor_ids[valid_set_count++] = set_state.uniform_set_driver_id;
+					batch_has_dynamic_buffers = batch_has_dynamic_buffers || set_state.has_dynamic_buffers;
 				}
 				last_set_index = i;
 			} else {
-				draw_graph.add_draw_list_bind_uniform_set(draw_list.state.pipeline_shader_driver_id, draw_list.state.sets[i].uniform_set_driver_id, i);
+				draw_graph.add_draw_list_bind_uniform_set(draw_list.state.pipeline_shader_driver_id, set_state.uniform_set_driver_id, i, set_state.has_dynamic_buffers);
 			}
 
-			UniformSet *uniform_set = draw_list.state.sets[i].uniform_set_ptr ? draw_list.state.sets[i].uniform_set_ptr : uniform_set_owner.get_or_null(draw_list.state.sets[i].uniform_set);
+			UniformSet *uniform_set = set_state.uniform_set_ptr ? set_state.uniform_set_ptr : uniform_set_owner.get_or_null(set_state.uniform_set);
 			ERR_FAIL_NULL(uniform_set);
 			if (uniform_set->last_draw_list_usage_epoch != draw_list_usage_epoch) {
 				uniform_set->last_draw_list_usage_epoch = draw_list_usage_epoch;
@@ -6381,12 +6427,13 @@ void RenderingDevice::draw_list_draw_indirect(DrawListID p_list, bool p_use_indi
 				draw_graph.add_draw_list_usages(uniform_set->draw_trackers, uniform_set->draw_trackers_usage);
 			}
 
-			draw_list.state.sets[i].bound = true;
+			set_state.bound = true;
+			draw_list.state.bound_sets_mask |= (1u << i);
 		}
-	}
 
-	if (descriptor_set_batching && valid_set_count > 0) {
-		draw_graph.add_draw_list_bind_uniform_sets(draw_list.state.pipeline_shader_driver_id, VectorView<RDD::UniformSetID>(valid_descriptor_ids, valid_set_count), first_set_index, valid_set_count);
+		if (descriptor_set_batching && valid_set_count > 0) {
+			draw_graph.add_draw_list_bind_uniform_sets(draw_list.state.pipeline_shader_driver_id, VectorView<RDD::UniformSetID>(valid_descriptor_ids, valid_set_count), first_set_index, valid_set_count, batch_has_dynamic_buffers);
+		}
 	}
 
 	if (p_use_indices) {
@@ -6891,9 +6938,18 @@ void RenderingDevice::compute_list_bind_compute_pipeline(ComputeListID p_list, R
 			} break;
 		}
 
+		uint32_t expected_mask = 0;
+		uint32_t bound_mask = 0;
 		for (uint32_t i = 0; i < pcount; i++) {
-			compute_list.state.sets[i].bound = compute_list.state.sets[i].bound && i < first_invalid_set;
+			const bool keep_bound = compute_list.state.sets[i].bound && i < first_invalid_set;
+			compute_list.state.sets[i].bound = keep_bound;
 			compute_list.state.sets[i].pipeline_expected_format = pformats[i];
+			if (pformats[i] != 0) {
+				expected_mask |= (1u << i);
+			}
+			if (keep_bound) {
+				bound_mask |= (1u << i);
+			}
 		}
 
 		for (uint32_t i = pcount; i < compute_list.state.set_count; i++) {
@@ -6901,6 +6957,8 @@ void RenderingDevice::compute_list_bind_compute_pipeline(ComputeListID p_list, R
 			compute_list.state.sets[i].bound = false;
 		}
 
+		compute_list.state.expected_sets_mask = expected_mask;
+		compute_list.state.bound_sets_mask = bound_mask;
 		compute_list.state.set_count = pcount; // Update set count.
 		compute_list.state.push_constant_size = 0;
 
@@ -6949,9 +7007,11 @@ void RenderingDevice::compute_list_bind_uniform_set(ComputeListID p_list, RID p_
 
 	compute_list.state.sets[p_index].uniform_set_driver_id = uniform_set->driver_id; // Update set pointer.
 	compute_list.state.sets[p_index].bound = false; // Needs rebind.
+	compute_list.state.bound_sets_mask &= ~(1u << p_index);
 	compute_list.state.sets[p_index].uniform_set_format = uniform_set->format;
 	compute_list.state.sets[p_index].uniform_set = p_uniform_set;
 	compute_list.state.sets[p_index].uniform_set_ptr = uniform_set;
+	compute_list.state.sets[p_index].has_dynamic_buffers = uniform_set->has_dynamic_buffers;
 
 #if 0
 	{ // Validate that textures bound are not attached as framebuffer bindings.
@@ -7050,70 +7110,80 @@ void RenderingDevice::compute_list_dispatch(ComputeListID p_list, uint32_t p_x_g
 		}
 	}
 #endif
-	RDD::UniformSetID valid_descriptor_ids[MAX_UNIFORM_SETS];
+	auto ctz32 = [](uint32_t p_v) -> uint32_t {
+#if defined(_MSC_VER)
+		unsigned long idx = 0;
+		_BitScanForward(&idx, p_v);
+		return (uint32_t)idx;
+#else
+		return (uint32_t)__builtin_ctz(p_v);
+#endif
+	};
 
-	uint32_t valid_set_count = 0;
-	uint32_t first_set_index = 0;
-	uint32_t last_set_index = 0;
-	bool found_first_set = false;
-
-	for (uint32_t i = 0; i < compute_list.state.set_count; i++) {
-		if (compute_list.state.sets[i].pipeline_expected_format == 0) {
-			// Nothing expected by this pipeline.
-			continue;
-		}
-
-		if (!compute_list.state.sets[i].bound && !found_first_set) {
-			first_set_index = i;
-			found_first_set = true;
-		}
-		// Prepare descriptor sets if the API doesn't use pipeline barriers.
-		if (!driver_honors_pipeline_barriers) {
+	if (unlikely(!driver_honors_pipeline_barriers)) {
+		uint32_t m = compute_list.state.expected_sets_mask;
+		while (m) {
+			uint32_t i = ctz32(m);
+			m &= m - 1u;
 			draw_graph.add_compute_list_uniform_set_prepare_for_use(compute_list.state.pipeline_shader_driver_id, compute_list.state.sets[i].uniform_set_driver_id, i);
 		}
 	}
 
 	// Bind descriptor sets.
-	for (uint32_t i = first_set_index; i < compute_list.state.set_count; i++) {
-		if (compute_list.state.sets[i].pipeline_expected_format == 0) {
-			continue; // Nothing expected by this pipeline.
-		}
+	uint32_t pending_mask = compute_list.state.expected_sets_mask & ~compute_list.state.bound_sets_mask;
+	if (pending_mask != 0) {
+		RDD::UniformSetID valid_descriptor_ids[MAX_UNIFORM_SETS];
+		uint32_t valid_set_count = 0;
+		uint32_t first_set_index = 0;
+		uint32_t last_set_index = 0;
+		bool batch_has_dynamic_buffers = false;
 
-		if (!compute_list.state.sets[i].bound) {
+		uint32_t m = pending_mask;
+		while (m) {
+			uint32_t i = ctz32(m);
+			m &= m - 1u;
+			ComputeList::SetState &set_state = compute_list.state.sets[i];
+
 			// Descriptor set batching
 			if (descriptor_set_batching) {
-				// All good, see if this requires re-binding.
-				if (valid_set_count > 0 && i - last_set_index > 1) {
+				if (valid_set_count == 0) {
+					first_set_index = i;
+					valid_descriptor_ids[0] = set_state.uniform_set_driver_id;
+					valid_set_count = 1;
+					batch_has_dynamic_buffers = set_state.has_dynamic_buffers;
+				} else if (i - last_set_index > 1) {
 					// If the descriptor sets are not contiguous, bind the previous ones and start a new batch.
-					draw_graph.add_compute_list_bind_uniform_sets(compute_list.state.pipeline_shader_driver_id, VectorView<RDD::UniformSetID>(valid_descriptor_ids, valid_set_count), first_set_index, valid_set_count);
+					draw_graph.add_compute_list_bind_uniform_sets(compute_list.state.pipeline_shader_driver_id, VectorView<RDD::UniformSetID>(valid_descriptor_ids, valid_set_count), first_set_index, valid_set_count, batch_has_dynamic_buffers);
 
 					first_set_index = i;
 					valid_set_count = 1;
-					valid_descriptor_ids[0] = compute_list.state.sets[i].uniform_set_driver_id;
+					valid_descriptor_ids[0] = set_state.uniform_set_driver_id;
+					batch_has_dynamic_buffers = set_state.has_dynamic_buffers;
 				} else {
 					// Otherwise, keep storing in the current batch.
-					valid_descriptor_ids[valid_set_count] = compute_list.state.sets[i].uniform_set_driver_id;
-					valid_set_count++;
+					valid_descriptor_ids[valid_set_count++] = set_state.uniform_set_driver_id;
+					batch_has_dynamic_buffers = batch_has_dynamic_buffers || set_state.has_dynamic_buffers;
 				}
 
 				last_set_index = i;
 			} else {
-				draw_graph.add_compute_list_bind_uniform_set(compute_list.state.pipeline_shader_driver_id, compute_list.state.sets[i].uniform_set_driver_id, i);
+				draw_graph.add_compute_list_bind_uniform_set(compute_list.state.pipeline_shader_driver_id, set_state.uniform_set_driver_id, i, set_state.has_dynamic_buffers);
 			}
-			UniformSet *uniform_set = compute_list.state.sets[i].uniform_set_ptr ? compute_list.state.sets[i].uniform_set_ptr : uniform_set_owner.get_or_null(compute_list.state.sets[i].uniform_set);
+			UniformSet *uniform_set = set_state.uniform_set_ptr ? set_state.uniform_set_ptr : uniform_set_owner.get_or_null(set_state.uniform_set);
 			if (uniform_set->last_compute_list_usage_epoch != compute_list_usage_epoch) {
 				uniform_set->last_compute_list_usage_epoch = compute_list_usage_epoch;
 				_uniform_set_update_shared(uniform_set);
 				_uniform_set_update_clears(uniform_set);
 				draw_graph.add_compute_list_usages(uniform_set->draw_trackers, uniform_set->draw_trackers_usage);
 			}
-			compute_list.state.sets[i].bound = true;
+			set_state.bound = true;
+			compute_list.state.bound_sets_mask |= (1u << i);
 		}
-	}
 
-	// Bind the remaining batch.
-	if (valid_set_count > 0) {
-		draw_graph.add_compute_list_bind_uniform_sets(compute_list.state.pipeline_shader_driver_id, VectorView<RDD::UniformSetID>(valid_descriptor_ids, valid_set_count), first_set_index, valid_set_count);
+		// Bind the remaining batch.
+		if (valid_set_count > 0) {
+			draw_graph.add_compute_list_bind_uniform_sets(compute_list.state.pipeline_shader_driver_id, VectorView<RDD::UniformSetID>(valid_descriptor_ids, valid_set_count), first_set_index, valid_set_count, batch_has_dynamic_buffers);
+		}
 	}
 	draw_graph.add_compute_list_dispatch(p_x_groups, p_y_groups, p_z_groups);
 	compute_list.state.dispatch_count++;
@@ -7198,67 +7268,76 @@ void RenderingDevice::compute_list_dispatch_indirect(ComputeListID p_list, RID p
 		}
 	}
 #endif
-	RDD::UniformSetID valid_descriptor_ids[MAX_UNIFORM_SETS];
+	auto ctz32 = [](uint32_t p_v) -> uint32_t {
+#if defined(_MSC_VER)
+		unsigned long idx = 0;
+		_BitScanForward(&idx, p_v);
+		return (uint32_t)idx;
+#else
+		return (uint32_t)__builtin_ctz(p_v);
+#endif
+	};
 
-	uint32_t valid_set_count = 0;
-	uint32_t first_set_index = 0;
-	uint32_t last_set_index = 0;
-	bool found_first_set = false;
-
-	for (uint32_t i = 0; i < compute_list.state.set_count; i++) {
-		if (compute_list.state.sets[i].pipeline_expected_format == 0) {
-			// Nothing expected by this pipeline.
-			continue;
-		}
-
-		if (!compute_list.state.sets[i].bound && !found_first_set) {
-			first_set_index = i;
-			found_first_set = true;
-		}
-
-		// Prepare descriptor sets if the API doesn't use pipeline barriers.
-		if (!driver_honors_pipeline_barriers) {
+	if (unlikely(!driver_honors_pipeline_barriers)) {
+		uint32_t m = compute_list.state.expected_sets_mask;
+		while (m) {
+			uint32_t i = ctz32(m);
+			m &= m - 1u;
 			draw_graph.add_compute_list_uniform_set_prepare_for_use(compute_list.state.pipeline_shader_driver_id, compute_list.state.sets[i].uniform_set_driver_id, i);
 		}
 	}
 
 	// Bind descriptor sets.
-	for (uint32_t i = first_set_index; i < compute_list.state.set_count; i++) {
-		if (compute_list.state.sets[i].pipeline_expected_format == 0) {
-			continue; // Nothing expected by this pipeline.
-		}
+	uint32_t pending_mask = compute_list.state.expected_sets_mask & ~compute_list.state.bound_sets_mask;
+	if (pending_mask != 0) {
+		RDD::UniformSetID valid_descriptor_ids[MAX_UNIFORM_SETS];
+		uint32_t valid_set_count = 0;
+		uint32_t first_set_index = 0;
+		uint32_t last_set_index = 0;
+		bool batch_has_dynamic_buffers = false;
 
-		if (!compute_list.state.sets[i].bound) {
-			// All good, see if this requires re-binding.
-			if (valid_set_count > 0 && i - last_set_index > 1) {
+		uint32_t m = pending_mask;
+		while (m) {
+			uint32_t i = ctz32(m);
+			m &= m - 1u;
+			ComputeList::SetState &set_state = compute_list.state.sets[i];
+
+			if (valid_set_count == 0) {
+				first_set_index = i;
+				valid_descriptor_ids[0] = set_state.uniform_set_driver_id;
+				valid_set_count = 1;
+				batch_has_dynamic_buffers = set_state.has_dynamic_buffers;
+			} else if (i - last_set_index > 1) {
 				// If the descriptor sets are not contiguous, bind the previous ones and start a new batch.
-				draw_graph.add_compute_list_bind_uniform_sets(compute_list.state.pipeline_shader_driver_id, VectorView<RDD::UniformSetID>(valid_descriptor_ids, valid_set_count), first_set_index, valid_set_count);
+				draw_graph.add_compute_list_bind_uniform_sets(compute_list.state.pipeline_shader_driver_id, VectorView<RDD::UniformSetID>(valid_descriptor_ids, valid_set_count), first_set_index, valid_set_count, batch_has_dynamic_buffers);
 
 				first_set_index = i;
 				valid_set_count = 1;
-				valid_descriptor_ids[0] = compute_list.state.sets[i].uniform_set_driver_id;
+				valid_descriptor_ids[0] = set_state.uniform_set_driver_id;
+				batch_has_dynamic_buffers = set_state.has_dynamic_buffers;
 			} else {
 				// Otherwise, keep storing in the current batch.
-				valid_descriptor_ids[valid_set_count] = compute_list.state.sets[i].uniform_set_driver_id;
-				valid_set_count++;
+				valid_descriptor_ids[valid_set_count++] = set_state.uniform_set_driver_id;
+				batch_has_dynamic_buffers = batch_has_dynamic_buffers || set_state.has_dynamic_buffers;
 			}
 
 			last_set_index = i;
 
-			UniformSet *uniform_set = compute_list.state.sets[i].uniform_set_ptr ? compute_list.state.sets[i].uniform_set_ptr : uniform_set_owner.get_or_null(compute_list.state.sets[i].uniform_set);
+			UniformSet *uniform_set = set_state.uniform_set_ptr ? set_state.uniform_set_ptr : uniform_set_owner.get_or_null(set_state.uniform_set);
 			if (uniform_set->last_compute_list_usage_epoch != compute_list_usage_epoch) {
 				uniform_set->last_compute_list_usage_epoch = compute_list_usage_epoch;
 				_uniform_set_update_shared(uniform_set);
 				_uniform_set_update_clears(uniform_set);
 				draw_graph.add_compute_list_usages(uniform_set->draw_trackers, uniform_set->draw_trackers_usage);
 			}
-			compute_list.state.sets[i].bound = true;
+			set_state.bound = true;
+			compute_list.state.bound_sets_mask |= (1u << i);
 		}
-	}
 
-	// Bind the remaining batch.
-	if (valid_set_count > 0) {
-		draw_graph.add_compute_list_bind_uniform_sets(compute_list.state.pipeline_shader_driver_id, VectorView<RDD::UniformSetID>(valid_descriptor_ids, valid_set_count), first_set_index, valid_set_count);
+		// Bind the remaining batch.
+		if (valid_set_count > 0) {
+			draw_graph.add_compute_list_bind_uniform_sets(compute_list.state.pipeline_shader_driver_id, VectorView<RDD::UniformSetID>(valid_descriptor_ids, valid_set_count), first_set_index, valid_set_count, batch_has_dynamic_buffers);
+		}
 	}
 
 	draw_graph.add_compute_list_dispatch_indirect(buffer->driver_id, p_offset);
@@ -7293,6 +7372,8 @@ void RenderingDevice::compute_list_add_barrier(ComputeListID p_list) {
 			compute_list.state.sets[i].uniform_set = compute_list_barrier_state.sets[i].uniform_set;
 			compute_list.state.sets[i].uniform_set_driver_id = compute_list_barrier_state.sets[i].uniform_set_driver_id;
 			compute_list.state.sets[i].uniform_set_format = compute_list_barrier_state.sets[i].uniform_set_format;
+			compute_list.state.sets[i].uniform_set_ptr = compute_list_barrier_state.sets[i].uniform_set_ptr;
+			compute_list.state.sets[i].has_dynamic_buffers = compute_list_barrier_state.sets[i].has_dynamic_buffers;
 			compute_list.state.sets[i].bound = false;
 		}
 	}

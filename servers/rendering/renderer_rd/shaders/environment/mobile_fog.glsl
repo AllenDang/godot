@@ -24,7 +24,9 @@ layout(set=0,binding=3) uniform sampler2D ao_tex;
 layout(set=0,binding=4) uniform usampler2D guide_tex;
 #elif defined(AO_GTAO)
 layout(set=0,binding=3) uniform usampler2D ao_tex;
+#ifdef MSAA_INPUT
 layout(set=0,binding=4) uniform sampler2D guide_tex;
+#endif
 #endif
 layout(set=0,binding=5) uniform sampler linear_sampler;
 #ifdef USE_RADIANCE_OCTMAP_ARRAY
@@ -79,11 +81,10 @@ float ao_visibility(ivec2 xy, vec2 uv, float raw, vec3 p) {
   return 1.0;
  }
  float visibility=float(ao_u8)/255.0;
- float z=texelFetch(guide_tex,xy,0).r;
 #ifdef MSAA_INPUT
- if(abs(-p.z-z)>max(pc.effect.x*.05,z*.001)) visibility=1.0;
+ float z=texelFetch(guide_tex,xy,0).r;
+ if(abs(-p.z-z)>max(pc.effect.x*.05,z*.001) || z>=pc.effect.z) visibility=1.0;
 #endif
- if(z>=pc.effect.z) visibility=1.0;
  return pow(clamp(visibility,0.0,1.0),pc.effect.y);
 #else
  return 1.0;
@@ -102,16 +103,40 @@ void main() {
  float eligible=texelFetch(fog_mask,xy,0).r;
  vec2 uv=(vec2(xy)+0.5)*scene_data.screen_pixel_size;
 #endif
- vec4 h=pc.inv_proj*vec4(uv*2.0-1.0,raw,1.0);
- vec3 vertex=h.xyz/h.w;
+ vec2 ndc=uv*2.0-1.0;
+ vec3 vertex;
+ if(pc.camera.x==0.0) {
+  float inv_w=1.0/(pc.inv_proj[2].w*raw+pc.inv_proj[3].w);
+  vertex=vec3(pc.inv_proj[0].x*ndc.x+pc.inv_proj[3].x,pc.inv_proj[1].y*ndc.y+pc.inv_proj[3].y,pc.inv_proj[3].z)*inv_w;
+ } else {
+  vec4 h=pc.inv_proj*vec4(ndc,raw,1.0);
+  vertex=h.xyz/h.w;
+ }
  float visibility=ao_visibility(xy,uv,raw,vertex);
  vec4 transport=vec4(0,0,0,1);
  if(eligible>0.5) {
-  if(scene_data.height_fog.options.z>0.0) transport=native_height_fog_process(vertex);
-  if(native_ap_enabled()) {
-   vec4 ap=native_ap_process(vertex);
-   transport=vec4(transport.rgb+transport.a*ap.rgb,transport.a*ap.a);
-   if(scene_data.aerial_perspective.z>0.0) transport=ap;
+  bool want_hfog=scene_data.height_fog.options.z>0.0;
+  bool want_ap=native_ap_enabled();
+  if(want_hfog || want_ap) {
+   vec3 fog_origin_view=scene_data.eye_offset[ViewIndex].xyz;
+   if(scene_data.height_fog_view.x>0.0) {
+    vec4 near_h=inv_projection_matrix*vec4(ndc,1.0,1.0);
+    vec4 far_h=inv_projection_matrix*vec4(ndc,0.5,1.0);
+    vec3 near_p=near_h.xyz/near_h.w;
+    vec3 ray_o=far_h.xyz/far_h.w-near_p;
+    fog_origin_view+=near_p-ray_o*(near_p.z/ray_o.z);
+   }
+   vec3 seg=vertex-fog_origin_view;
+   float seg_len2=dot(seg,seg);
+   float seg_inv=inversesqrt(max(seg_len2,1e-20));
+   float seg_len=seg_len2*seg_inv;
+   vec3 view_ray=seg_len>0.0?seg*seg_inv:vec3(0.0,0.0,-1.0);
+   if(want_hfog) transport=native_height_fog_process_ray(fog_origin_view,view_ray,seg_len);
+   if(want_ap) {
+    vec4 ap=native_ap_process_ray(gl_FragCoord.xy*scene_data.screen_pixel_size,seg_len);
+    transport=vec4(transport.rgb+transport.a*ap.rgb,transport.a*ap.a);
+    if(scene_data.aerial_perspective.z>0.0) transport=ap;
+   }
   }
   float debug_mode=scene_data.aerial_perspective.z>0.0?scene_data.aerial_perspective.z:scene_data.height_fog.options.y;
   if(debug_mode==1.0){color=vec4(vec3(transport.a)/pc.effect.w,0);return;}

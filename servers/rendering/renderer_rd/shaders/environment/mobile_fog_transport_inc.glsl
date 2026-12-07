@@ -44,21 +44,7 @@ bool native_ap_enabled() {
  return scene_data.aerial_perspective.x > 0.0;
 #endif
 }
-vec4 native_ap_process(vec3 vertex) {
- vec3 origin_view=vec3(0.0);
-#ifdef USE_MULTIVIEW
- origin_view=scene_data.eye_offset[ViewIndex].xyz;
-#endif
- vec2 uv=gl_FragCoord.xy*scene_data.screen_pixel_size;
- if(scene_data.height_fog_view.x>0.0) {
-  vec2 ndc=uv*2.0-1.0;
-  vec4 a=inv_projection_matrix*vec4(ndc,1.0,1.0);
-  vec4 b=inv_projection_matrix*vec4(ndc,0.5,1.0);
-  vec3 near_p=a.xyz/a.w;
-  vec3 ray=b.xyz/b.w-near_p;
-  origin_view+=near_p-ray*(near_p.z/ray.z);
- }
- float distance=length(vertex-origin_view);
+vec4 native_ap_process_ray(vec2 uv, float distance) {
  if(distance<=100.0) return vec4(0.0,0.0,0.0,1.0);
  // Sqrt locates the quadratic slice interval. Interpolate transport by
  // actual path distance inside it, not sqrt(distance): the latter biases
@@ -75,28 +61,27 @@ vec4 native_ap_process(vec3 vertex) {
  return textureLod(sampler3D(aerial_perspective_volume,DEFAULT_SAMPLER_LINEAR_WITH_MIPMAPS_CLAMP),coord,0.0);
 }
 
-vec4 native_height_fog_process(vec3 vertex) {
- if (scene_data.height_fog.control.w == 0.0 || scene_data.height_fog.control.x == 0.0 || scene_data.height_fog.density.x <= 0.0) {
-  return vec4(0.0, 0.0, 0.0, 1.0);
- }
- vec3 origin_view = vec3(0.0);
+vec4 native_ap_process(vec3 vertex) {
+ vec3 origin_view=vec3(0.0);
 #ifdef USE_MULTIVIEW
- origin_view = scene_data.eye_offset[ViewIndex].xyz;
+ origin_view=scene_data.eye_offset[ViewIndex].xyz;
 #endif
- if (scene_data.height_fog_view.x > 0.0) {
-  vec2 ndc = gl_FragCoord.xy * scene_data.screen_pixel_size * 2.0 - 1.0;
-  vec4 near_h = inv_projection_matrix * vec4(ndc, 1.0, 1.0);
-  vec4 far_h = inv_projection_matrix * vec4(ndc, 0.0, 1.0);
-  vec3 near_point = near_h.xyz / near_h.w;
-  vec3 parallel_ray = far_h.xyz / far_h.w - near_point;
-  origin_view += near_point - parallel_ray * (near_point.z / parallel_ray.z);
+ vec2 uv=gl_FragCoord.xy*scene_data.screen_pixel_size;
+ if(scene_data.height_fog_view.x>0.0) {
+  vec2 ndc=uv*2.0-1.0;
+  vec4 a=inv_projection_matrix*vec4(ndc,1.0,1.0);
+  vec4 b=inv_projection_matrix*vec4(ndc,0.5,1.0);
+  vec3 near_p=a.xyz/a.w;
+  vec3 ray=b.xyz/b.w-near_p;
+  origin_view+=near_p-ray*(near_p.z/ray.z);
  }
- vec3 segment = vertex - origin_view;
- float distance_to_surface = length(segment);
- if (distance_to_surface <= scene_data.height_fog.density.w) {
+ return native_ap_process_ray(uv, length(vertex-origin_view));
+}
+
+vec4 native_height_fog_process_ray(vec3 origin_view, vec3 view_ray, float distance_to_surface) {
+ if (scene_data.height_fog.control.w == 0.0 || scene_data.height_fog.control.x == 0.0 || scene_data.height_fog.density.x <= 0.0 || distance_to_surface <= scene_data.height_fog.density.w) {
   return vec4(0.0, 0.0, 0.0, 1.0);
  }
- vec3 view_ray = distance_to_surface > 0.0 ? segment / distance_to_surface : vec3(0.0, 0.0, -1.0);
  // Row-major 3x4 inv_view_matrix -> world_dir = (dot(row0, v), dot(row1, v), dot(row2, v)).
  vec3 ray = vec3(
    dot(scene_data.inv_view_matrix[0].xyz, view_ray),
@@ -129,6 +114,33 @@ vec4 native_height_fog_process(vec3 vertex) {
  return height_fog_integrate(scene_data.height_fog, origin, ray, distance_to_surface, false, capture_color, capture_ready);
 }
 
+vec4 native_height_fog_process(vec3 vertex) {
+ if (scene_data.height_fog.control.w == 0.0 || scene_data.height_fog.control.x == 0.0 || scene_data.height_fog.density.x <= 0.0) {
+  return vec4(0.0, 0.0, 0.0, 1.0);
+ }
+ vec3 origin_view = vec3(0.0);
+#ifdef USE_MULTIVIEW
+ origin_view = scene_data.eye_offset[ViewIndex].xyz;
+#endif
+ if (scene_data.height_fog_view.x > 0.0) {
+  vec2 ndc = gl_FragCoord.xy * scene_data.screen_pixel_size * 2.0 - 1.0;
+  vec4 near_h = inv_projection_matrix * vec4(ndc, 1.0, 1.0);
+  vec4 far_h = inv_projection_matrix * vec4(ndc, 0.0, 1.0);
+  vec3 near_point = near_h.xyz / near_h.w;
+  vec3 parallel_ray = far_h.xyz / far_h.w - near_point;
+  origin_view += near_point - parallel_ray * (near_point.z / parallel_ray.z);
+ }
+ vec3 segment = vertex - origin_view;
+ float dist2 = dot(segment, segment);
+ float inv_dist = inversesqrt(max(dist2, 1e-20));
+ float distance_to_surface = dist2 * inv_dist;
+ if (distance_to_surface <= scene_data.height_fog.density.w) {
+  return vec4(0.0, 0.0, 0.0, 1.0);
+ }
+ vec3 view_ray = segment * inv_dist;
+ return native_height_fog_process_ray(origin_view, view_ray, distance_to_surface);
+}
+
 float native_height_fog_transmittance(vec3 vertex) {
  if (scene_data.height_fog.control.w == 0.0 || scene_data.height_fog.control.x == 0.0 || scene_data.height_fog.density.x <= 0.0) {
   return 1.0;
@@ -146,11 +158,13 @@ float native_height_fog_transmittance(vec3 vertex) {
   origin_view += near_point - parallel_ray * (near_point.z / parallel_ray.z);
  }
  vec3 segment = vertex - origin_view;
- float distance_to_surface = length(segment);
+ float dist2 = dot(segment, segment);
+ float inv_dist = inversesqrt(max(dist2, 1e-20));
+ float distance_to_surface = dist2 * inv_dist;
  if (distance_to_surface <= scene_data.height_fog.density.w) {
   return 1.0;
  }
- vec3 view_ray = distance_to_surface > 0.0 ? segment / distance_to_surface : vec3(0.0, 0.0, -1.0);
+ vec3 view_ray = segment * inv_dist;
  vec3 ray = normalize(vec3(
    dot(scene_data.inv_view_matrix[0].xyz, view_ray),
    dot(scene_data.inv_view_matrix[1].xyz, view_ray),

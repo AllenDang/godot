@@ -157,6 +157,17 @@ vec3 tonemap_aces(vec3 color) {
 // allenwp tonemapping curve; developed for use in the Godot game engine.
 // Source and details: https://allenwp.com/blog/2025/05/29/allenwp-tonemapping-curve/
 // Input must be a non-negative linear scene value.
+float allenwp_channel(float x, float awp_contrast, float awp_toe_a, float awp_slope, float inv_w, float inv_shoulder_max) {
+	const float awp_crossover_point = 0.18;
+	if (x >= awp_crossover_point) {
+		float s = x - awp_crossover_point;
+		float slope_s = awp_slope * s;
+		return slope_s * (1.0 + s * inv_w) / (1.0 + slope_s * inv_shoulder_max) + awp_crossover_point;
+	}
+	float t = pow(x, awp_contrast);
+	return t / (t + awp_toe_a);
+}
+
 vec3 allenwp_curve(vec3 x) {
 	// These constants must match the those in the C++ code that calculates the parameters.
 	// 18% "middle gray" is perceptually 50% of the brightness of reference white.
@@ -168,30 +179,13 @@ vec3 allenwp_curve(vec3 x) {
 	float awp_contrast = params.tonemapper_params.x;
 	float awp_toe_a = params.tonemapper_params.y;
 	float awp_slope = params.tonemapper_params.z;
-	float awp_w = params.tonemapper_params.w;
+	float inv_w = 1.0 / params.tonemapper_params.w;
+	float inv_shoulder_max = 1.0 / awp_shoulder_max;
 
-	// Fast paths for coherent bright/sky (>= 0.18, skip 3x pow) and dark (< 0.18, skip shoulder) waves.
-	if (all(greaterThanEqual(x, vec3(awp_crossover_point)))) {
-		vec3 s = x - awp_crossover_point;
-		vec3 slope_s = awp_slope * s;
-		return slope_s * (1.0 + s / awp_w) / (1.0 + (slope_s / awp_shoulder_max)) + awp_crossover_point;
-	}
-	if (all(lessThan(x, vec3(awp_crossover_point)))) {
-		vec3 t = pow(x, vec3(awp_contrast));
-		return t / (t + awp_toe_a);
-	}
-
-	// Reinhard-like shoulder:
-	vec3 s = x - awp_crossover_point;
-	vec3 slope_s = awp_slope * s;
-	s = slope_s * (1.0 + s / awp_w) / (1.0 + (slope_s / awp_shoulder_max));
-	s += awp_crossover_point;
-
-	// Sigmoid power function toe:
-	vec3 t = pow(x, vec3(awp_contrast));
-	t = t / (t + awp_toe_a);
-
-	return mix(s, t, lessThan(x, vec3(awp_crossover_point)));
+	return vec3(
+			allenwp_channel(x.r, awp_contrast, awp_toe_a, awp_slope, inv_w, inv_shoulder_max),
+			allenwp_channel(x.g, awp_contrast, awp_toe_a, awp_slope, inv_w, inv_shoulder_max),
+			allenwp_channel(x.b, awp_contrast, awp_toe_a, awp_slope, inv_w, inv_shoulder_max));
 }
 
 // This is an approximation and simplification of EaryChow's AgX implementation that is used by Blender.

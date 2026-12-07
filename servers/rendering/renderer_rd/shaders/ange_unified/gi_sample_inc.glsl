@@ -167,6 +167,7 @@ vec4 ange_sample_screen_gi_bilateral(vec3 world_pos, out vec4 bent, out float co
 	vec2 pos = uv * fsize - 0.5;
 	ivec2 base = ivec2(floor(pos));
 	bool ao_only = ange_lighting_disabled(ANGE_NO_SCREEN_BOUNCE | ANGE_NO_SCREEN_BENT);
+	bool need_screen_bent = !ange_lighting_disabled(ANGE_NO_SCREEN_BENT);
 	// Fetch the same clamped 2x2 footprint as four texelFetch calls; the address
 	// is between texel centers so hardware subtexel rounding cannot select the next block.
 	vec4 depths = textureGather(sampler2D(gi_screen_linear_depth, SAMPLER_NEAREST_CLAMP),
@@ -181,7 +182,7 @@ vec4 ange_sample_screen_gi_bilateral(vec3 world_pos, out vec4 bent, out float co
 	if (all(lessThanEqual(dz_abs, vec4(0.01 * expected)))) {
 		vec4 sig = textureLod(sampler2D(gi_screen_short_range, SAMPLER_LINEAR_CLAMP), uv, 0.0);
 		vec4 gi_val = ao_only ? vec4(0.0, 0.0, 0.0, sig.r) : sig;
-		if (!ao_only) {
+		if (need_screen_bent) {
 			vec4 bn_val = textureLod(sampler2D(gi_screen_bent_normal, SAMPLER_LINEAR_CLAMP), uv, 0.0);
 			float blen2 = dot(bn_val.xyz, bn_val.xyz);
 			if (blen2 < 1e-10) {
@@ -212,18 +213,18 @@ vec4 ange_sample_screen_gi_bilateral(vec3 world_pos, out vec4 bent, out float co
 			ivec2 q = clamp(base + ivec2(tap & 1, tap >> 1), ivec2(0), size - 1);
 			vec4 signal = texelFetch(sampler2D(gi_screen_short_range, SAMPLER_NEAREST_CLAMP), q, 0);
 			gi_sum += (ao_only ? vec4(0.0, 0.0, 0.0, signal.r) : signal) * w;
-			if (!ao_only) {
+			if (need_screen_bent) {
 				bent_sum += texelFetch(sampler2D(gi_screen_bent_normal, SAMPLER_NEAREST_CLAMP), q, 0) * w;
 			}
 		}
 	}
-	float blen2 = ao_only ? 1.0 : dot(bent_sum.xyz, bent_sum.xyz);
-	if (!ao_only && blen2 < 1e-10) {
+	float blen2 = need_screen_bent ? dot(bent_sum.xyz, bent_sum.xyz) : 1.0;
+	if (need_screen_bent && blen2 < 1e-10) {
 		return neutral;
 	}
 	float inv_total = 1.0 / total;
 	confidence = smoothstep(0.0, 0.5, total) * edge_conf;
-	if (!ao_only) {
+	if (need_screen_bent) {
 		bent = vec4(bent_sum.xyz * inversesqrt(blen2), mix(1.0, bent_sum.w * inv_total, confidence));
 	}
 	return mix(neutral, gi_sum * inv_total, confidence);
@@ -283,9 +284,15 @@ void ange_evaluate_hybrid_gi(
 				}
 			}
 		}
-		vec3 direction = mix(world_normal, screen_bent.xyz, confidence);
-		float dlen2 = dot(direction, direction);
-		r_world_bent_normal = dlen2 > 1e-8 ? (direction * inversesqrt(dlen2)) : world_normal;
+		if (confidence <= 0.0) {
+			r_world_bent_normal = world_normal;
+		} else if (confidence >= 1.0) {
+			r_world_bent_normal = screen_bent.xyz;
+		} else {
+			vec3 direction = mix(world_normal, screen_bent.xyz, confidence);
+			float dlen2 = dot(direction, direction);
+			r_world_bent_normal = dlen2 > 1e-8 ? (direction * inversesqrt(dlen2)) : world_normal;
+		}
 		r_sky_visibility = screen_sky;
 		return;
 	}
@@ -356,9 +363,15 @@ void ange_evaluate_hybrid_gi(
 	}
 
 	r_diffuse_gi_irradiance = world_irr * ange_unified.gi_params0.x * colored_ao + screen_bounce;
-	vec3 direction = mix(bent_n, screen_bent.xyz, confidence);
-	float dlen2 = dot(direction, direction);
-	r_world_bent_normal = dlen2 > 1e-8 ? (direction * inversesqrt(dlen2)) : bent_n;
+	if (confidence <= 0.0) {
+		r_world_bent_normal = bent_n;
+	} else if (confidence >= 1.0) {
+		r_world_bent_normal = screen_bent.xyz;
+	} else {
+		vec3 direction = mix(bent_n, screen_bent.xyz, confidence);
+		float dlen2 = dot(direction, direction);
+		r_world_bent_normal = dlen2 > 1e-8 ? (direction * inversesqrt(dlen2)) : bent_n;
+	}
 	r_sky_visibility = ange_lighting_disabled(ANGE_NO_VOXEL_VISIBILITY) ? screen_sky : min(sky_vis, screen_sky);
 }
 
