@@ -64,12 +64,25 @@ vec4 height_fog_integrate(HeightFogData fog, vec3 origin, vec3 ray, float distan
 	vec3 scattering = source * (1.0 - transmittance);
 	float remaining = max(distance_to_surface - fog.density.w, 0.0);
 	float directional_fraction = remaining > 0.0 ? max(1.0 - fog.control.y / remaining, 0.0) : 0.0;
-	float directional_tau = infinite_ray ? tau : (directional_fraction > 0.0 ? exp(clamp(log_tau + log(directional_fraction), -80.0, 69.0)) : 0.0);
+	float directional_tau = infinite_ray ? tau : (directional_fraction > 0.0 ? (log_tau < 69.0 ? tau * directional_fraction : exp(clamp(log_tau + log(directional_fraction), -80.0, 69.0))) : 0.0);
 	float directional_opacity = (1.0 - exp(-directional_tau)) * (1.0 - strength);
-	vec3 directional = fog.color0.rgb * pow(max(dot(ray, fog.direction0.xyz), 0.0), fog.control.z);
-	directional += fog.color1.rgb * pow(max(dot(ray, fog.direction1.xyz), 0.0), fog.control.z);
-	scattering += directional * directional_opacity * (1.0 / (4.0 * 3.141592653589793));
+	if (directional_opacity > 0.0) {
+		vec3 directional = fog.color0.rgb * pow(max(dot(ray, fog.direction0.xyz), 0.0), fog.control.z);
+		directional += fog.color1.rgb * pow(max(dot(ray, fog.direction1.xyz), 0.0), fog.control.z);
+		scattering += directional * directional_opacity * (1.0 / (4.0 * 3.141592653589793));
+	}
 	return vec4(scattering, transmittance);
+}
+
+// Transmittance-only fast path for G-buffer emission attenuation (identical to height_fog_integrate().a
+// without sky capture sampling or directional scattering).
+float height_fog_transmittance(HeightFogData fog, vec3 origin, vec3 ray, float distance_to_surface) {
+	if (fog.control.w == 0.0 || fog.control.x == 0.0) {
+		return 1.0;
+	}
+	float log_tau = height_fog_log_tau(fog, origin, ray, distance_to_surface, false);
+	float tau = exp(clamp(log_tau, -80.0, 69.0));
+	return max(exp(-tau), 1.0 - fog.control.x);
 }
 
 #endif

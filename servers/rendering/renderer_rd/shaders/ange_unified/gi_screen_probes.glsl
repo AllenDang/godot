@@ -150,6 +150,9 @@ void main() {
 	vec2 uv_per_meter = 0.5 * vec2(params.proj[0][0], params.proj[1][1]) / (ortho ? 1.0 : depth);
 	float radius = params.radius;
 	float radius2 = radius * radius;
+	float inv_half_radius = 2.0 / max(radius, 1e-5);
+	float p23 = params.proj[2][3];
+	float p33 = params.proj[3][3];
 	float footprint = 1.0 / (abs(uv_per_meter.x) * float(size.x));
 	float base_thickness = min(max(0.30 * radius, 1.5 * footprint), 0.75 * radius);
 	uint h = hilbert_index(uvec2(p) & 63u);
@@ -207,6 +210,7 @@ void main() {
 			vec2 offset = axis_uv_pm * step_r;
 			int lod = clamp(int(floatBitsToUint(max(px_per_meter * step_r, 4.0)) >> 23u) - 129, 0, params.max_lod);
 			ivec2 mip_size = max(size >> lod, ivec2(1));
+			vec4 mip_sb_lod = params.mip_sb[lod];
 			// Issue both independent reads, then integrate in the original sector order.
 			ivec2 q0, q1;
 			float z0 = trace_depth(uv + offset, mip_size, lod, q0);
@@ -217,7 +221,8 @@ void main() {
 				if (z >= SKY_DEPTH || abs(z - depth) >= radius) {
 					continue;
 				}
-				vec3 hit = view_position_mip(q, lod, z);
+				float hit_cw = fma(-z, p23, p33);
+				vec3 hit = vec3(fma(vec2(q), mip_sb_lod.xy, mip_sb_lod.zw) * hit_cw, -z);
 				vec3 delta = hit - center;
 				float dist2 = dot(delta, delta);
 				if (dist2 < 1e-10 || dist2 >= radius2) {
@@ -225,7 +230,8 @@ void main() {
 				}
 				float inv_dist = inversesqrt(dist2);
 				float dist = dist2 * inv_dist;
-				float w = 1.0 - smoothstep(radius * 0.5, radius, dist);
+				float uw = clamp(dist * inv_half_radius - 1.0, 0.0, 1.0);
+				float w = 1.0 - uw * uw * (3.0 - 2.0 * uw);
 				float dv = dot(delta, vec3(view));
 				float th = base_thickness * w;
 				float h_front = dv * inv_dist;
@@ -243,9 +249,11 @@ void main() {
 					hvec3 hit_n = hvec3(depth_normal(linear_depth, q, lod, hit));
 #endif
 					hvec3 dir_h = hvec3(delta * inv_dist);
-					half facing = max(dot(hit_n, -dir_h), half(0.0));
-					bounce += hvec3(texelFetch(prev_color_mip_tex, q, lod).rgb) *
-							half(float(bitCount(new_bits)) * 0.03125 * slice_weight * float(facing) * w);
+					half facing = dot(hit_n, -dir_h);
+					if (facing > half(0.0)) {
+						bounce += hvec3(texelFetch(prev_color_mip_tex, q, lod).rgb) *
+								half(float(bitCount(new_bits)) * 0.03125 * slice_weight * float(facing) * w);
+					}
 				}
 #endif
 			}

@@ -44,11 +44,38 @@ void main() {
 	next_pos = max(next_pos, src_pos + ivec2(1)); //so it at least reads one pixel
 
 	highp vec3 source_color = vec3(0.0);
+#ifdef FIRST_PASS
+	// Source HDR texture is bound with linear filter; 2x2 bilinear taps cut full-res bandwidth by 75%.
+	highp vec2 inv_src = 1.0 / vec2(settings.source_size);
+	int w = next_pos.x - src_pos.x;
+	int h = next_pos.y - src_pos.y;
+	int x_end = src_pos.x + (w & ~1);
+	int y_end = src_pos.y + (h & ~1);
+	for (int i = src_pos.x; i < x_end; i += 2) {
+		for (int j = src_pos.y; j < y_end; j += 2) {
+			source_color += textureLod(source_exposure, vec2(float(i + 1), float(j + 1)) * inv_src, 0.0).rgb * 4.0;
+		}
+	}
+	if ((w & 1) != 0) {
+		for (int j = src_pos.y; j < y_end; j += 2) {
+			source_color += textureLod(source_exposure, vec2(float(x_end) + 0.5, float(j + 1)) * inv_src, 0.0).rgb * 2.0;
+		}
+	}
+	if ((h & 1) != 0) {
+		for (int i = src_pos.x; i < x_end; i += 2) {
+			source_color += textureLod(source_exposure, vec2(float(i + 1), float(y_end) + 0.5) * inv_src, 0.0).rgb * 2.0;
+		}
+	}
+	if (((w & 1) & (h & 1)) != 0) {
+		source_color += texelFetch(source_exposure, ivec2(x_end, y_end), 0).rgb;
+	}
+#else
 	for (int i = src_pos.x; i < next_pos.x; i++) {
 		for (int j = src_pos.y; j < next_pos.y; j++) {
 			source_color += texelFetch(source_exposure, ivec2(i, j), 0).rgb;
 		}
 	}
+#endif
 
 	source_color /= float((next_pos.x - src_pos.x) * (next_pos.y - src_pos.y));
 

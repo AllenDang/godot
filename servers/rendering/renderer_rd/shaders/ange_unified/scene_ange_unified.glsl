@@ -104,7 +104,7 @@ layout(location = 3) out vec2 uv_interp;
 layout(location = 4) out vec2 uv2_interp;
 #endif
 
-#if defined(TANGENT_USED) || defined(NORMAL_MAP_USED) || defined(BENT_NORMAL_MAP_USED) || defined(LIGHT_ANISOTROPY_USED)
+#ifdef ANGE_TANGENT_FRAME_ACTIVE
 layout(location = 5) out vec3 tangent_interp;
 layout(location = 6) out vec3 binormal_interp;
 #endif
@@ -210,7 +210,7 @@ void _unpack_vertex_attributes(vec4 p_vertex_in, vec3 p_compressed_aabb_position
 	r_normal = oct_to_vec3(p_normal_in.xy * 2.0 - 1.0);
 #endif
 
-#if defined(NORMAL_USED) || defined(TANGENT_USED) || defined(NORMAL_MAP_USED) || defined(BENT_NORMAL_MAP_USED) || defined(LIGHT_ANISOTROPY_USED)
+#if defined(NORMAL_USED) || defined(ANGE_TANGENT_FRAME_ACTIVE)
 	float binormal_sign;
 	if (p_normal_in.z > 0.0 || p_normal_in.w < 1.0) {
 		vec2 signed_tangent_attrib = p_normal_in.zw * 2.0 - 1.0;
@@ -273,7 +273,7 @@ void vertex_shader(in vec3 vertex,
 			in_model_matrix[2],
 			vec4(0.0, 0.0, 0.0, 1.0)));
 
-#if defined(NORMAL_USED) || defined(TANGENT_USED) || defined(NORMAL_MAP_USED) || defined(BENT_NORMAL_MAP_USED) || defined(LIGHT_ANISOTROPY_USED) || defined(MODEL_NORMAL_MATRIX_USED) || defined(MODELVIEW_NORMAL_MATRIX_USED)
+#if defined(NORMAL_USED) || defined(ANGE_TANGENT_FRAME_ACTIVE) || defined(MODEL_NORMAL_MATRIX_USED) || defined(MODELVIEW_NORMAL_MATRIX_USED)
 	mat3 model_normal_matrix;
 	if (bool(instances.data[instance_index].flags & INSTANCE_FLAGS_NON_UNIFORM_SCALE)) {
 		model_normal_matrix = transpose(inverse(mat3(model_matrix)));
@@ -358,7 +358,7 @@ void vertex_shader(in vec3 vertex,
 		model_matrix = read_model_matrix;
 #endif
 #endif
-#if defined(NORMAL_USED) || defined(TANGENT_USED) || defined(NORMAL_MAP_USED) || defined(BENT_NORMAL_MAP_USED) || defined(LIGHT_ANISOTROPY_USED) || defined(MODEL_NORMAL_MATRIX_USED) || defined(MODELVIEW_NORMAL_MATRIX_USED)
+#if defined(NORMAL_USED) || defined(ANGE_TANGENT_FRAME_ACTIVE) || defined(MODEL_NORMAL_MATRIX_USED) || defined(MODELVIEW_NORMAL_MATRIX_USED)
 		model_normal_matrix = model_normal_matrix * mat3(matrix);
 #endif
 	}
@@ -396,7 +396,7 @@ void vertex_shader(in vec3 vertex,
 #ifdef NORMAL_USED
 	normal_highp = model_normal_matrix * normal_highp;
 #endif
-#if defined(TANGENT_USED) || defined(NORMAL_MAP_USED) || defined(BENT_NORMAL_MAP_USED) || defined(LIGHT_ANISOTROPY_USED)
+#ifdef ANGE_TANGENT_FRAME_ACTIVE
 	tangent_highp = model_normal_matrix * tangent_highp;
 	binormal_highp = model_normal_matrix * binormal_highp;
 #endif
@@ -427,7 +427,7 @@ void vertex_shader(in vec3 vertex,
 #else
 	mat4 modelview = read_view_matrix * model_matrix;
 #endif
-#if defined(NORMAL_USED) || defined(TANGENT_USED) || defined(NORMAL_MAP_USED) || defined(BENT_NORMAL_MAP_USED) || defined(LIGHT_ANISOTROPY_USED) || defined(MODEL_NORMAL_MATRIX_USED) || defined(MODELVIEW_NORMAL_MATRIX_USED)
+#if defined(NORMAL_USED) || defined(ANGE_TANGENT_FRAME_ACTIVE) || defined(MODEL_NORMAL_MATRIX_USED) || defined(MODELVIEW_NORMAL_MATRIX_USED)
 	mat3 modelview_normal = mat3(read_view_matrix) * model_normal_matrix;
 #endif
 	vec2 read_viewport_size = scene_data.viewport_size;
@@ -451,7 +451,7 @@ void vertex_shader(in vec3 vertex,
 #ifdef NORMAL_USED
 	normal_highp = modelview_normal * normal_highp;
 #endif
-#if defined(TANGENT_USED) || defined(NORMAL_MAP_USED) || defined(BENT_NORMAL_MAP_USED) || defined(LIGHT_ANISOTROPY_USED)
+#ifdef ANGE_TANGENT_FRAME_ACTIVE
 	binormal_highp = modelview_normal * binormal_highp;
 	tangent_highp = modelview_normal * tangent_highp;
 #endif
@@ -462,7 +462,7 @@ void vertex_shader(in vec3 vertex,
 #ifdef NORMAL_USED
 	normal_highp = (read_view_matrix * vec4(normal_highp, 0.0)).xyz;
 #endif
-#if defined(TANGENT_USED) || defined(NORMAL_MAP_USED) || defined(BENT_NORMAL_MAP_USED) || defined(LIGHT_ANISOTROPY_USED)
+#ifdef ANGE_TANGENT_FRAME_ACTIVE
 	binormal_highp = (read_view_matrix * vec4(binormal_highp, 0.0)).xyz;
 	tangent_highp = (read_view_matrix * vec4(tangent_highp, 0.0)).xyz;
 #endif
@@ -474,7 +474,7 @@ void vertex_shader(in vec3 vertex,
 	normal_interp = hvec3(normalize(normal_highp));
 #endif
 
-#if defined(TANGENT_USED) || defined(NORMAL_MAP_USED) || defined(LIGHT_ANISOTROPY_USED) || defined(BENT_NORMAL_MAP_USED)
+#ifdef ANGE_TANGENT_FRAME_ACTIVE
 	tangent_interp = hvec3(normalize(tangent_highp));
 	binormal_interp = hvec3(normalize(binormal_highp));
 #endif
@@ -781,7 +781,7 @@ layout(location = 3) in vec2 uv_interp;
 layout(location = 4) in vec2 uv2_interp;
 #endif
 
-#if defined(TANGENT_USED) || defined(NORMAL_MAP_USED) || defined(BENT_NORMAL_MAP_USED) || defined(LIGHT_ANISOTROPY_USED)
+#ifdef ANGE_TANGENT_FRAME_ACTIVE
 layout(location = 5) in vec3 tangent_interp;
 layout(location = 6) in vec3 binormal_interp;
 #endif
@@ -1055,7 +1055,7 @@ void main() {
 	float ao_light_affect_highp = 0.0;
 	float alpha_highp = 1.0;
 
-#if defined(TANGENT_USED) || defined(NORMAL_MAP_USED) || defined(LIGHT_ANISOTROPY_USED) || defined(BENT_NORMAL_MAP_USED)
+#ifdef ANGE_TANGENT_FRAME_ACTIVE
 	vec3 binormal_highp = binormal_interp;
 	vec3 tangent_highp = tangent_interp;
 #else
@@ -1278,6 +1278,7 @@ void main() {
 #endif
 #endif // !USE_SHADOW_TO_OPACITY
 
+#ifdef ANGE_SHADE_NORMALS_ACTIVE
 #if defined(NORMAL_MAP_USED)
 	normal_map.xy = normal_map.xy * half(2.0) - half(1.0);
 	normal_map.z = sqrt(max(half(0.0), half(1.0) - dot(normal_map.xy, normal_map.xy)));
@@ -1299,6 +1300,7 @@ void main() {
 		binormal = normalize(rot * hvec3(-anisotropy_flow.y, anisotropy_flow.x, 0.0));
 	}
 #endif
+#endif // ANGE_SHADE_NORMALS_ACTIVE
 
 #if defined(MODE_VOXEL_CAPTURE)
 	vec3 world_pos = (inv_view_matrix * vec4(vertex_interp, 1)).xyz;
@@ -1422,7 +1424,7 @@ void main() {
 		}
 	}
 
-#ifdef NORMAL_USED
+#if defined(NORMAL_USED) && !defined(MODE_RENDER_DEPTH)
 	if (sc_scene_roughness_limiter_enabled()) {
 		vec3 dn = vec3(normal);
 		vec3 dndu = dFdx(dn), dndv = dFdy(dn);
@@ -1496,7 +1498,7 @@ void main() {
 	if (may_have_emission && dot(exposed_em, exposed_em) > 1e-8) {
 		float fog_T = 1.0;
 		if (scene_data.height_fog.options.z > 0.0) {
-			fog_T = native_height_fog_process(vertex).a;
+			fog_T = native_height_fog_transmittance(vertex);
 		} else if (!sc_disable_fog() && bool(scene_data.flags & SCENE_DATA_FLAGS_USE_FOG)) {
 			fog_T = 1.0 - float(fog_process(vertex).a);
 		}
@@ -1621,7 +1623,7 @@ void main() {
 	}
 #endif
 
-#ifdef NORMAL_USED
+#if defined(NORMAL_USED) && !defined(MODE_RENDER_DEPTH)
 	if (sc_scene_roughness_limiter_enabled()) {
 		vec3 dn = vec3(normal);
 		vec3 dndu = dFdx(dn), dndv = dFdy(dn);

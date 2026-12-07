@@ -169,7 +169,8 @@ void main() {
     float sample_d = (min_prev_d > 1e-5) ? min_prev_d : 1e-4;
     vec4 prev_ndc = vec4(uv * 2.0 - 1.0, sample_d, 1.0);
     vec4 world_p = u_cull.prev_inv_view_proj * prev_ndc;
-    if (abs(world_p.w) > 1e-6) {
+    bool world_p_valid = abs(world_p.w) > 1e-6;
+    if (world_p_valid) {
         world_p /= world_p.w;
         vec4 curr_clip = u_cull.curr_view_proj * vec4(world_p.xyz, 1.0);
         if (curr_clip.w > 0.05) {
@@ -184,24 +185,29 @@ void main() {
     }
 
     // Mark ShadowReceiverMask whenever ANY corner in the 4x4 block hit geometry (even on sky horizons).
+    // Reuse world_p directly when min_prev_d > 1e-5 (avoids redundant mat4*vec4 + divide on ~90% of pixels).
     if (max_prev_d > 1e-5) {
-        float rec_d = (min_prev_d > 1e-5) ? min_prev_d : max_prev_d;
-        vec4 rec_ndc = vec4(uv * 2.0 - 1.0, rec_d, 1.0);
-        vec4 rec_world = u_cull.prev_inv_view_proj * rec_ndc;
-        if (abs(rec_world.w) > 1e-6) {
-            rec_world /= rec_world.w;
-            vec4 sun_clip = u_cull.sun_view_proj * vec4(rec_world.xyz, 1.0);
-            if (abs(sun_clip.w) > 1e-5) {
-                vec2 sun_uv = (sun_clip.xy / sun_clip.w) * 0.5 + 0.5;
-                if (all(greaterThanEqual(sun_uv, vec2(0.0))) && all(lessThanEqual(sun_uv, vec2(1.0)))) {
-                    ivec2 st = clamp(ivec2(sun_uv * 64.0), ivec2(0), ivec2(63));
-                    uint bit_idx = uint(st.y * 64 + st.x);
+        vec3 rec_world_xyz;
+        bool rec_valid;
+        if (min_prev_d > 1e-5) {
+            rec_world_xyz = world_p.xyz;
+            rec_valid = world_p_valid;
+        } else {
+            vec4 rec_world = u_cull.prev_inv_view_proj * vec4(uv * 2.0 - 1.0, max_prev_d, 1.0);
+            rec_valid = abs(rec_world.w) > 1e-6;
+            rec_world_xyz = rec_valid ? (rec_world.xyz / rec_world.w) : vec3(0.0);
+        }
+        if (rec_valid) {
+            // u_cull.sun_view_proj is strictly orthographic (w === 1.0).
+            vec2 sun_uv = (u_cull.sun_view_proj * vec4(rec_world_xyz, 1.0)).xy * 0.5 + 0.5;
+            if (all(greaterThanEqual(sun_uv, vec2(0.0))) && all(lessThanEqual(sun_uv, vec2(1.0)))) {
+                ivec2 st = clamp(ivec2(sun_uv * 64.0), ivec2(0), ivec2(63));
+                uint bit_idx = uint(st.y * 64 + st.x);
 #ifdef FLORA_GROUPED_REPROJECTION
-                    atomicOr(receiver_bits[bit_idx >> 5u], 1u << (bit_idx & 31u));
+                atomicOr(receiver_bits[bit_idx >> 5u], 1u << (bit_idx & 31u));
 #else
-                    atomicOr(u_shadow_mask.bits[bit_idx >> 5u], 1u << (bit_idx & 31u));
+                atomicOr(u_shadow_mask.bits[bit_idx >> 5u], 1u << (bit_idx & 31u));
 #endif
-                }
             }
         }
     }
@@ -303,7 +309,12 @@ layout(std430, set = 0, binding = 0) buffer IndirectCmdBuffer {
     uint words[96];
 } u_cmds;
 
-layout(push_constant, std430) uniform ResetParams { uint shadow_cutout_vertices; } pc;
+layout(push_constant, std430) uniform ResetParams {
+    uint shadow_cutout_vertices;
+    uint shadow_opaque_vertices;
+    uint pad0;
+    uint pad1;
+} pc;
 
 void main() {
     // Opaque tree clusters
@@ -317,7 +328,7 @@ void main() {
     // Voxel 12-Tri box hulls
     u_cmds.words[20] = 36u; u_cmds.words[21] = 0u; u_cmds.words[22] = 0u; u_cmds.words[23] = 0u;
     // Directional shadow opaque clusters (Cascade 0)
-    u_cmds.words[24] = 288u; u_cmds.words[25] = 0u; u_cmds.words[26] = 0u; u_cmds.words[27] = 0u;
+    u_cmds.words[24] = pc.shadow_opaque_vertices; u_cmds.words[25] = 0u; u_cmds.words[26] = 0u; u_cmds.words[27] = 0u;
     // DispatchIndirect: InstanceCull, GrassBladeEmit, TileResolve
     u_cmds.words[28] = 0u; u_cmds.words[29] = 1u; u_cmds.words[30] = 1u; u_cmds.words[31] = 0u;
     u_cmds.words[32] = 0u; u_cmds.words[33] = 1u; u_cmds.words[34] = 1u; u_cmds.words[35] = 0u;
@@ -328,7 +339,7 @@ void main() {
     // Per-cascade directional shadow opaque & cutout clusters (Cascades 1..3)
     for (uint ci = 0u; ci < 6u; ci++) {
         uint base = 48u + ci * 4u;
-        u_cmds.words[base + 0u] = ci < 3u ? 288u : pc.shadow_cutout_vertices;
+        u_cmds.words[base + 0u] = ci < 3u ? pc.shadow_opaque_vertices : pc.shadow_cutout_vertices;
         u_cmds.words[base + 1u] = 0u;
         u_cmds.words[base + 2u] = 0u;
         u_cmds.words[base + 3u] = 0u;
@@ -1214,7 +1225,8 @@ layout(std430, binding = 3) buffer Buckets {
 } buckets;
 layout(std430, binding = 4) readonly buffer BucketVertexCounts { uint values[]; } vertex_counts;
 layout(push_constant, std430) uniform Params { uint base, capacity, phase, cmd_word; } pc;
-shared uint keys[512], counts[128];
+shared uint b_mask[128][16];
+shared uint counts[128];
 void main() {
     uint lane = gl_LocalInvocationID.x;
     uint tile = gl_WorkGroupID.x;
@@ -1255,24 +1267,37 @@ void main() {
     if (tile >= tiles) {
         return;
     }
-    counts[lane] = 0u;
-    barrier();
     uint size = min(512u, work_count - tile * 512u);
-    for (uint i = lane; i < size; i += 128u) {
-        uint cluster = work.items[pc.base + tile * 512u + i].y;
-        uint bucket = (clusters.words[cluster * 4u + 3u].w >> 16u) & 127u;
-        keys[i] = bucket;
-        atomicAdd(counts[bucket], 1u);
-    }
-    barrier();
     uint word = pc.capacity + tile * 128u + lane;
     if (pc.phase == 0u) {
+        counts[lane] = 0u;
+        barrier();
+        for (uint i = lane; i < size; i += 128u) {
+            uint cluster = work.items[pc.base + tile * 512u + i].y;
+            uint bucket = (clusters.words[cluster * 4u + 3u].w >> 16u) & 127u;
+            atomicAdd(counts[bucket], 1u);
+        }
+        barrier();
         buckets.data[word] = counts[lane];
-    } else if (counts[lane] > 0u) {
+    } else {
+        for (uint w = 0u; w < 16u; ++w) {
+            b_mask[lane][w] = 0u;
+        }
+        barrier();
+        uint base_idx = tile * 512u;
+        for (uint i = lane; i < size; i += 128u) {
+            uint cluster = work.items[pc.base + base_idx + i].y;
+            uint bucket = (clusters.words[cluster * 4u + 3u].w >> 16u) & 127u;
+            atomicOr(b_mask[bucket][i >> 5u], 1u << (i & 31u));
+        }
+        barrier();
         uint dst = buckets.first[lane] + buckets.data[word];
-        for (uint i = 0u; i < size; ++i) {
-            if (keys[i] == lane) {
-                buckets.data[dst++] = tile * 512u + i;
+        for (uint w = 0u; w < 16u; ++w) {
+            uint m = b_mask[lane][w];
+            while (m != 0u) {
+                uint bit = uint(findLSB(m));
+                m &= (m - 1u);
+                buckets.data[dst++] = base_idx + (w << 5u) + bit;
             }
         }
     }

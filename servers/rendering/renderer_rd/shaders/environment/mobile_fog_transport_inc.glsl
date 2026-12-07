@@ -1,9 +1,19 @@
 // Apply each completed map's capture orientation before octahedral encoding.
 // Layer, derivative LOD and border semantics remain identical to native sampling.
 vec4 sample_sky_radiance(vec3 direction, float layer, float lod) {
+	vec2 border = vec2(scene_data_block.data.radiance_border_size, 1.0 - 2.0 * scene_data_block.data.radiance_border_size);
+#ifdef ANGE_TILE_LIGHTING_PASS
+	if ((tile_view_features & TILE_SKY_CAPTURE_BLEND) == 0u) {
+		vec2 old_uv = vec3_to_oct_with_border(direction, border);
+#ifdef USE_RADIANCE_OCTMAP_ARRAY
+		return textureLod(sampler2DArray(radiance_octmap, DEFAULT_SAMPLER_LINEAR_WITH_MIPMAPS_CLAMP), vec3(old_uv, layer), lod);
+#else
+		return textureLod(sampler2D(radiance_octmap, DEFAULT_SAMPLER_LINEAR_WITH_MIPMAPS_CLAMP), old_uv, lod);
+#endif
+	}
+#endif
 	uint fogged_maps = uint(scene_data_block.data.sky_capture_data.w);
 	vec3 old_direction = (fogged_maps & 1u) != 0u ? scene_data_block.data.sky_capture_old_xform * direction : direction;
-	vec2 border = vec2(scene_data_block.data.radiance_border_size, 1.0 - 2.0 * scene_data_block.data.radiance_border_size);
 	vec2 old_uv = vec3_to_oct_with_border(old_direction, border);
 #ifdef USE_RADIANCE_OCTMAP_ARRAY
 	vec4 old_sample = textureLod(sampler2DArray(radiance_octmap, DEFAULT_SAMPLER_LINEAR_WITH_MIPMAPS_CLAMP), vec3(old_uv, layer), lod);
@@ -99,5 +109,27 @@ vec4 native_height_fog_process(vec3 vertex) {
 #endif
  }
  return height_fog_integrate(scene_data.height_fog, origin, ray, distance_to_surface, false, capture_color, capture_ready);
+}
+
+float native_height_fog_transmittance(vec3 vertex) {
+ vec3 origin_view = vec3(0.0);
+#ifdef USE_MULTIVIEW
+ origin_view = scene_data.eye_offset[ViewIndex].xyz;
+#endif
+ if (scene_data.height_fog_view.x > 0.0) {
+  vec2 ndc = gl_FragCoord.xy * scene_data.screen_pixel_size * 2.0 - 1.0;
+  vec4 near_h = inv_projection_matrix * vec4(ndc, 1.0, 1.0);
+  vec4 far_h = inv_projection_matrix * vec4(ndc, 0.0, 1.0);
+  vec3 near_point = near_h.xyz / near_h.w;
+  vec3 parallel_ray = far_h.xyz / far_h.w - near_point;
+  origin_view += near_point - parallel_ray * (near_point.z / parallel_ray.z);
+ }
+ mat4 world_from_view = transpose(mat4(scene_data.inv_view_matrix[0], scene_data.inv_view_matrix[1], scene_data.inv_view_matrix[2], vec4(0.0, 0.0, 0.0, 1.0)));
+ vec3 segment = vertex - origin_view;
+ float distance_to_surface = length(segment);
+ vec3 view_ray = distance_to_surface > 0.0 ? segment / distance_to_surface : vec3(0.0, 0.0, -1.0);
+ vec3 ray = normalize(mat3(world_from_view) * view_ray);
+ vec3 origin = (world_from_view * vec4(origin_view, 1.0)).xyz;
+ return height_fog_transmittance(scene_data.height_fog, origin, ray, distance_to_surface);
 }
 #endif // SKY_RADIANCE_SAMPLE_ONLY

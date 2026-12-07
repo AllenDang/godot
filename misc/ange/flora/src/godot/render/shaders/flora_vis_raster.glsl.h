@@ -101,6 +101,10 @@ layout(std140, set = 0, binding = 12) uniform ResolveParamsUbo {
     vec4 rvt_ly5;
     uvec4 rvt_meta;
     vec4 tone_map_origin_and_inv;
+    vec4 bounce_gi_lut[8];
+    vec4 sun_dir_view_and_inv_ext;
+    vec4 sun_radiance_pi_and_inv_y;
+    vec4 world_up_view_and_pad;
     uvec4 local_light_counts;
     vec4 local_light_grid_rect;
     uvec4 local_light_grid[64];
@@ -493,6 +497,10 @@ layout(std140, set = 0, binding = 12) uniform ResolveParamsUbo {
     vec4 rvt_ly5;
     uvec4 rvt_meta;
     vec4 tone_map_origin_and_inv;
+    vec4 bounce_gi_lut[8];
+    vec4 sun_dir_view_and_inv_ext;
+    vec4 sun_radiance_pi_and_inv_y;
+    vec4 world_up_view_and_pad;
     uvec4 local_light_counts;
     vec4 local_light_grid_rect;
     uvec4 local_light_grid[64];
@@ -804,6 +812,10 @@ layout(std140, set = 0, binding = 12) uniform ResolveParamsUbo {
     vec4 rvt_ly5;
     uvec4 rvt_meta;
     vec4 tone_map_origin_and_inv;
+    vec4 bounce_gi_lut[8];
+    vec4 sun_dir_view_and_inv_ext;
+    vec4 sun_radiance_pi_and_inv_y;
+    vec4 world_up_view_and_pad;
     uvec4 local_light_counts;
     vec4 local_light_grid_rect;
     uvec4 local_light_grid[64];
@@ -1402,6 +1414,10 @@ layout(std140, set = 0, binding = 12) uniform ResolveParamsUbo {
     vec4 rvt_ly5;
     uvec4 rvt_meta;
     vec4 tone_map_origin_and_inv;
+    vec4 bounce_gi_lut[8];
+    vec4 sun_dir_view_and_inv_ext;
+    vec4 sun_radiance_pi_and_inv_y;
+    vec4 world_up_view_and_pad;
     uvec4 local_light_counts;
     vec4 local_light_grid_rect;
     uvec4 local_light_grid[64];
@@ -1475,8 +1491,10 @@ void main() {
     if (tex_layer != 0xFFFFu) {
         vec2 sample_uv = v_uv;
         if ((v_cutout_meta.y & (1u << 25u)) != 0u) {
-            float inv_res = 1.0 / max(float(textureSize(u_flora_albedo_alpha_arr, 0).x), 64.0);
-            vec2 margin = clamp(max(fwidth(v_uv) * 0.75, vec2(inv_res * 0.65)), vec2(inv_res * 0.65), vec2(0.08));
+            float min_m = (pc.cam_pos_world.w > 0.0)
+                ? pc.cam_pos_world.w
+                : (0.65 / max(float(textureSize(u_flora_albedo_alpha_arr, 0).x), 64.0));
+            vec2 margin = clamp(fwidth(v_uv) * 0.75, vec2(min_m), vec2(0.08));
             sample_uv = clamp(sample_uv, margin, vec2(1.0) - margin);
         }
         alpha = texture(u_flora_albedo_alpha_arr, vec3(sample_uv, float(tex_layer))).a;
@@ -1526,8 +1544,10 @@ void main() {
     if (tex_layer != 0xFFFFu) {
         vec2 sample_uv = v_uv;
         if ((v_shadow_meta & (1u << 25u)) != 0u) {
-            float inv_res = 1.0 / max(float(textureSize(u_flora_albedo_alpha_arr, 0).x), 64.0);
-            vec2 margin = clamp(max(fwidth(v_uv) * 0.75, vec2(inv_res * 0.65)), vec2(inv_res * 0.65), vec2(0.08));
+            float min_m = (pc.wind_flutter_time.w > 0.0)
+                ? pc.wind_flutter_time.w
+                : (0.65 / max(float(textureSize(u_flora_albedo_alpha_arr, 0).x), 64.0));
+            vec2 margin = clamp(fwidth(v_uv) * 0.75, vec2(min_m), vec2(0.08));
             sample_uv = clamp(sample_uv, margin, vec2(1.0) - margin);
         }
         alpha = texture(u_flora_albedo_alpha_arr, vec3(sample_uv, float(tex_layer))).a;

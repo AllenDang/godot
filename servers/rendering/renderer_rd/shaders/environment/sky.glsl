@@ -183,20 +183,29 @@ vec4 volumetric_fog_process(vec2 screen_uv) {
 vec3 height_fog_capture_sample(vec3 lookup_ray) {
  float border = sky_scene_data.height_fog_radiance.x;
  vec2 oct_uv = vec3_to_oct_with_border(sky_scene_data.height_fog_capture_old_xform * lookup_ray, vec2(border, 1.0 - 2.0 * border));
- vec2 next_oct_uv = vec3_to_oct_with_border(sky_scene_data.height_fog_capture_next_xform * lookup_ray, vec2(border, 1.0 - 2.0 * border));
  float layer = sky_scene_data.height_fog.options.x * sky_scene_data.height_fog_capture.w;
+ float blend = sky_scene_data.height_fog_capture.y;
 #ifdef HEIGHT_FOG_RADIANCE_ARRAY
  float low = floor(layer);
  float high = min(low + 1.0, sky_scene_data.height_fog_capture.w);
+ float frac_layer = fract(layer);
  vec3 old_color = mix(textureLod(sampler2DArray(height_fog_radiance, SAMPLER_LINEAR_WITH_MIPMAPS_CLAMP), vec3(oct_uv, low), 0.0).rgb,
-     textureLod(sampler2DArray(height_fog_radiance, SAMPLER_LINEAR_WITH_MIPMAPS_CLAMP), vec3(oct_uv, high), 0.0).rgb, fract(layer));
+     textureLod(sampler2DArray(height_fog_radiance, SAMPLER_LINEAR_WITH_MIPMAPS_CLAMP), vec3(oct_uv, high), 0.0).rgb, frac_layer);
+ if (blend <= 0.0001) {
+  return old_color;
+ }
+ vec2 next_oct_uv = vec3_to_oct_with_border(sky_scene_data.height_fog_capture_next_xform * lookup_ray, vec2(border, 1.0 - 2.0 * border));
  vec3 next_color = mix(textureLod(sampler2DArray(height_fog_radiance_next, SAMPLER_LINEAR_WITH_MIPMAPS_CLAMP), vec3(next_oct_uv, low), 0.0).rgb,
-     textureLod(sampler2DArray(height_fog_radiance_next, SAMPLER_LINEAR_WITH_MIPMAPS_CLAMP), vec3(next_oct_uv, high), 0.0).rgb, fract(layer));
+     textureLod(sampler2DArray(height_fog_radiance_next, SAMPLER_LINEAR_WITH_MIPMAPS_CLAMP), vec3(next_oct_uv, high), 0.0).rgb, frac_layer);
 #else
  vec3 old_color = textureLod(sampler2D(height_fog_radiance, SAMPLER_LINEAR_WITH_MIPMAPS_CLAMP), oct_uv, layer).rgb;
+ if (blend <= 0.0001) {
+  return old_color;
+ }
+ vec2 next_oct_uv = vec3_to_oct_with_border(sky_scene_data.height_fog_capture_next_xform * lookup_ray, vec2(border, 1.0 - 2.0 * border));
  vec3 next_color = textureLod(sampler2D(height_fog_radiance_next, SAMPLER_LINEAR_WITH_MIPMAPS_CLAMP), next_oct_uv, layer).rgb;
 #endif
- return mix(old_color, next_color, sky_scene_data.height_fog_capture.y);
+ return mix(old_color, next_color, blend);
 }
 
 vec4 fog_process(vec3 view, vec3 sky_color) {
@@ -270,22 +279,33 @@ void main() {
 	if (sky_scene_data.height_fog.options.z > 0.0) {
 #ifdef USE_MULTIVIEW
 		mat4 fog_inverse_projection = sky_scene_data.view_inv_projections[ViewIndex];
-#else
-		mat4 fog_inverse_projection = sky_scene_data.height_fog_inv_projection;
-#endif
 		vec4 fog_near_h = fog_inverse_projection * vec4(uv_interp, 1.0, 1.0);
 		vec4 fog_middle_h = fog_inverse_projection * vec4(uv_interp, 0.5, 1.0);
 		vec3 fog_near_point = fog_near_h.xyz / fog_near_h.w;
 		vec3 fog_ray = fog_middle_h.xyz / fog_middle_h.w - fog_near_point;
 		vec3 height_fog_view_ray = normalize(fog_ray);
-		vec3 height_fog_origin_view = vec3(0.0);
-#ifdef USE_MULTIVIEW
-		height_fog_origin_view = sky_scene_data.view_eye_offsets[ViewIndex].xyz;
-#endif
+		vec3 height_fog_origin_view = sky_scene_data.view_eye_offsets[ViewIndex].xyz;
 		if (sky_scene_data.height_fog_view.x > 0.0) {
 			height_fog_origin_view += fog_near_point - fog_ray * fog_near_point.z / fog_ray.z;
 		}
 		height_fog_origin += mat3(sky_scene_data.height_fog_world_from_view) * height_fog_origin_view;
+#else
+		mat4 fog_inverse_projection = sky_scene_data.height_fog_inv_projection;
+		vec4 fog_middle_h = fog_inverse_projection * vec4(uv_interp, 0.5, 1.0);
+		vec3 fog_middle_point = fog_middle_h.xyz / fog_middle_h.w;
+		vec3 height_fog_view_ray;
+		if (sky_scene_data.height_fog_view.x > 0.0) {
+			vec4 fog_near_h = fog_inverse_projection * vec4(uv_interp, 1.0, 1.0);
+			vec3 fog_near_point = fog_near_h.xyz / fog_near_h.w;
+			vec3 fog_ray = fog_middle_point - fog_near_point;
+			height_fog_view_ray = normalize(fog_ray);
+			vec3 height_fog_origin_view = fog_near_point - fog_ray * fog_near_point.z / fog_ray.z;
+			height_fog_origin += mat3(sky_scene_data.height_fog_world_from_view) * height_fog_origin_view;
+		} else {
+			// Perspective camera centered at view origin: near and middle points are collinear from (0,0,0).
+			height_fog_view_ray = normalize(fog_middle_point);
+		}
+#endif
 		height_fog_world_ray = normalize(mat3(sky_scene_data.height_fog_world_from_view) * height_fog_view_ray);
 	}
 	cube_normal = mat3(params.orientation) * cube_normal;

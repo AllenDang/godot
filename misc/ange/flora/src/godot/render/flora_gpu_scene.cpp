@@ -393,12 +393,16 @@ struct alignas(16) ResolveParamsUboData {
   float rvt_ring_layout[6][4];
   uint32_t rvt_meta[4];
   float tone_map_origin_and_inv[4];
+  float bounce_gi_lut[8][4];
+  float sun_dir_view_and_inv_ext[4];
+  float sun_radiance_pi_and_inv_y[4];
+  float world_up_view_and_pad[4];
   uint32_t local_light_counts[4];
   float local_light_grid_rect[4];
   uint32_t local_light_grid[64][4];
   float local_lights[32][3][4];
 };
-static_assert(sizeof(ResolveParamsUboData) == 3776, "ResolveParamsUboData size");
+static_assert(sizeof(ResolveParamsUboData) == 3952, "ResolveParamsUboData size");
 
 void store_projection_col_major(const Projection &p, float out[16]) {
   for (int c = 0; c < 4; ++c) {
@@ -843,10 +847,16 @@ String build_subpass_resolve_frag_source(
     bool can_discard_resolve = true,
     const FloraCustomBucketDesc *specialize_desc = nullptr,
     bool has_local_lights = false,
-    bool direct_cache_slot = false) {
+    bool direct_cache_slot = false,
+    bool has_terrain_shadow = true,
+    bool skip_inline_fog = false) {
   String src = "#version 450\n";
   src += has_local_lights ? "#define FLORA_HAS_LOCAL_LIGHTS 1\n"
                           : "#define FLORA_HAS_LOCAL_LIGHTS 0\n";
+  src += has_terrain_shadow ? "#define FLORA_HAS_TERRAIN_SHADOW 1\n"
+                            : "#define FLORA_HAS_TERRAIN_SHADOW 0\n";
+  src += skip_inline_fog ? "#define FLORA_SKIP_INLINE_FOG 1\n"
+                         : "#define FLORA_SKIP_INLINE_FOG 0\n";
   if (!is_msaa) {
     src += "layout(early_fragment_tests) in;\n";
   }
@@ -1115,6 +1125,9 @@ struct FloraGpuScene::Runtime {
   std::array<FloraResolveBatchFeatures, 128> bucket_resolve_features{};
   RID bucket_vertex_count_buf;
   uint32_t shadow_cutout_vertices = 0;
+  uint32_t shadow_opaque_vertices = 0;
+  RID cached_atlas_tex_rid;
+  float cached_atlas_min_margin = 0.65f / 256.0f;
   RID cutout_buckets;
   uint32_t cutout_bucket_capacity = 0;
   RID sh_tile_classify;
@@ -1135,7 +1148,12 @@ struct FloraGpuScene::Runtime {
   RID sh_subpass_resolve_msaa; // Lazy-compiled only when an MSAA viewport renders Flora.
   RID sh_translucent_std;      // Lazy-compiled only when StandardFlora translucent clusters exist.
   bool has_active_local_lights = false;
+  bool has_terrain_shadow = true;
+  bool has_inline_fog = false;
   bool vis_direct_cache_slot = false;
+  float cpu_bounce_lut[2][8][4] = {};
+  uint32_t cpu_bounce_write = 0u;
+  uint32_t cpu_bounce_slice = 0u;
   bool has_any_translucent_clusters = false;
   bool has_std_translucent_mix = false;
   bool has_std_translucent_add = false;
@@ -1176,7 +1194,7 @@ struct FloraGpuScene::Runtime {
     // The other bit selects the extended vertex color load; bit 3 selects has_local_lights.
     std::array<RID, 16> sh_batch_resolve{};
     uint16_t batch_shader_attempts = 0u;
-    RID sh_subpass_vc[16]; // Stage 1.5 vertex-cache resolve (bit0=defer_fog, bit1=mark_coverage, bit2=has_local_lights, bit3=direct_cache_slot)
+    RID sh_subpass_vc[64]; // Stage 1.5 VC resolve (bit0=defer_fog, bit1=mark_coverage, bit2=has_local_lights, bit3=direct_cache_slot, bit4=has_terrain_shadow, bit5=skip_inline_fog)
     RID sh_preeval;       // Stage 1.5 per-cluster vertex pre-evaluation compute shader
     RID pipe_preeval;
     bool vertex_cache_ready = false;
@@ -2356,10 +2374,14 @@ struct FloraGpuScene::Runtime {
   RID ensure_custom_vc_subpass_resolve_shader(CustomBucketGpu &cb,
                                               uint32_t variant,
                                               bool has_local_lights = false,
-                                              bool direct_slot = false) {
+                                              bool direct_slot = false,
+                                              bool has_terrain_shadow = true,
+                                              bool skip_inline_fog = false) {
     const uint32_t slot = (variant & 1u) | ((variant & 4u) >> 1u) |
                           (has_local_lights ? 4u : 0u) |
-                          (direct_slot ? 8u : 0u);
+                          (direct_slot ? 8u : 0u) |
+                          (has_terrain_shadow ? 16u : 0u) |
+                          (skip_inline_fog ? 32u : 0u);
     RID &shader = cb.sh_subpass_vc[slot];
     if (!shader.is_valid() && rd && !cb.desc.custom_eval_glsl.empty()) {
       const String bounded_vert = String(kFloraResolveBoundedVertGlsl).replace(
@@ -2372,7 +2394,8 @@ struct FloraGpuScene::Runtime {
           build_subpass_resolve_frag_source(
               (variant & 1u) != 0u, false, cb.desc.custom_eval_glsl.c_str(),
               false, -1, (variant & 4u) != 0u, false, 0u, true,
-              cb.can_discard_resolve, &cb.desc, has_local_lights, direct_slot),
+              cb.can_discard_resolve, &cb.desc, has_local_lights, direct_slot,
+              has_terrain_shadow, skip_inline_fog),
           "FloraCustomSubpassResolveVC");
     }
     return shader;
@@ -2470,10 +2493,10 @@ struct FloraGpuScene::Runtime {
   RID get_resolve_pipeline(int64_t fb_format, int32_t subpass, bool defer_fog,
                            bool has_velocity, uint8_t bucket_id = 0u,
                            const RID &override_shader = RID(),
-                           RD::TextureSamples samples = RD::TEXTURE_SAMPLES_1, bool mark_coverage = false, bool prefetch_color = false, bool batch_features = false, bool use_vertex_cache = false, bool has_local_lights = false, bool direct_slot = false) {
+                           RD::TextureSamples samples = RD::TEXTURE_SAMPLES_1, bool mark_coverage = false, bool prefetch_color = false, bool batch_features = false, bool use_vertex_cache = false, bool has_local_lights = false, bool direct_slot = false, bool has_terrain_shadow = true, bool skip_inline_fog = false) {
     const uint32_t base_var = (defer_fog ? 1u : 0u) | (has_velocity ? 2u : 0u) | (mark_coverage ? 4u : 0u);
     const uint32_t full_var =
-        base_var | (uint32_t(batch_features) << 25u) | (uint32_t(prefetch_color) << 26u) | (uint32_t(use_vertex_cache) << 27u) | (uint32_t(has_local_lights) << 28u) | (uint32_t(direct_slot) << 29u) | (uint32_t(bucket_id & 0x7Fu) << 8u) |
+        base_var | (uint32_t(batch_features) << 25u) | (uint32_t(prefetch_color) << 26u) | (uint32_t(use_vertex_cache) << 27u) | (uint32_t(has_local_lights) << 28u) | (uint32_t(direct_slot) << 29u) | (uint32_t(has_terrain_shadow) << 30u) | (uint32_t(skip_inline_fog) << 31u) | (uint32_t(bucket_id & 0x7Fu) << 8u) |
         (uint32_t(samples) << 16u);
     const PipelineCacheKey key{fb_format, subpass, full_var};
     auto it = resolve_pipelines.find(key);
@@ -2797,6 +2820,13 @@ struct FloraGpuScene::Runtime {
       vert_cache_data_vec4s_alloc = 0u;
       vert_cache_active = false;
       vert_cache_dispatched = false;
+      std::memset(cpu_bounce_lut, 0, sizeof(cpu_bounce_lut));
+      cpu_bounce_write = 0u;
+      cpu_bounce_slice = 0u;
+      shadow_opaque_vertices = 0u;
+      shadow_cutout_vertices = 0u;
+      cached_atlas_tex_rid = RID();
+      cached_atlas_min_margin = 0.65f / 256.0f;
 
       for (RID &m : hiz_mips) {
         free_safe(m);
@@ -4290,6 +4320,8 @@ void FloraGpuScene::rebuild_packed_scene_locked() {
         }
         rt_->bucket_vertex_counts[bucket] =
             std::max(rt_->bucket_vertex_counts[bucket], tri_cnt * 3u);
+        rt_->shadow_opaque_vertices =
+            std::max(rt_->shadow_opaque_vertices, tri_cnt * 3u);
         if ((ch.flags_and_lod & (kFloraClusterFlagAlphaCutout |
                                  kFloraClusterFlagDitherAlpha)) != 0u) {
           rt_->shadow_cutout_vertices =
@@ -5058,7 +5090,7 @@ void FloraGpuScene::_render_callback(int32_t p_effect_callback_type,
       }
     }
 
-    // Step 0a: Wind Clipmap + 1/8-slice Canopy Bounce GI (runs its own compute list).
+    // Step 0a: Wind Clipmap + 1/8-slice Canopy Bounce GI (exact 8-entry CPU LUT mirror).
     rt_->wind_gi.update(cam_xform.origin, env_copy.wind_dir_xz,
                         env_copy.wind_speed, env_copy.gust_strength,
                         env_copy.sun_dir, env_copy.sun_color,
@@ -5066,10 +5098,72 @@ void FloraGpuScene::_render_callback(int32_t p_effect_callback_type,
                         Vector3(0.16f, 0.17f, 0.12f), 1.0f, bounce_base_y,
                         now_sec, dt_sec, env_copy.interactors);
 
+    const float bounce_ext_xz = rt_->wind_gi.bounce_extent_xz();
+    const float bounce_ext_y = rt_->wind_gi.bounce_extent_y();
     ubo.bounce_origin_and_ext[0] = rt_->wind_gi.bounce_origin_xz().x;
     ubo.bounce_origin_and_ext[1] = rt_->wind_gi.bounce_origin_xz().y;
-    ubo.bounce_origin_and_ext[2] = rt_->wind_gi.bounce_extent_xz();
-    ubo.bounce_origin_and_ext[3] = rt_->wind_gi.bounce_extent_y();
+    ubo.bounce_origin_and_ext[2] = bounce_ext_xz;
+    ubo.bounce_origin_and_ext[3] = bounce_ext_y;
+
+    {
+      const uint32_t src_b = rt_->cpu_bounce_write;
+      const uint32_t dst_b = 1u - rt_->cpu_bounce_write;
+      const uint32_t sy = rt_->cpu_bounce_slice & 7u;
+      const float h_frac = (float(sy) + 0.5f) / 8.0f;
+      const float sun_elev = std::max(env_copy.sun_dir.y, 0.05f);
+      const float optical_path = (1.0f - h_frac) / std::max(sun_elev, 0.22f);
+      const float direct_trans = std::exp(-optical_path * 1.35f);
+      const float multi_scatter =
+          std::exp(-optical_path * 0.48f) * (1.0f - direct_trans);
+      const float gain = 0.12f * direct_trans + 0.28f * multi_scatter;
+      const float sr_r = env_copy.sun_color.x * env_copy.sun_energy * 0.16f * gain;
+      const float sr_g = env_copy.sun_color.y * env_copy.sun_energy * 0.17f * gain;
+      const float sr_b = env_copy.sun_color.z * env_copy.sun_energy * 0.12f * gain;
+      const float sky_vis = 0.45f + 0.55f * h_frac;
+      const float *prev_s = rt_->cpu_bounce_lut[src_b][sy];
+      float *dst_s = rt_->cpu_bounce_lut[dst_b][sy];
+      dst_s[0] = prev_s[0] + (sr_r - prev_s[0]) * 0.25f;
+      dst_s[1] = prev_s[1] + (sr_g - prev_s[1]) * 0.25f;
+      dst_s[2] = prev_s[2] + (sr_b - prev_s[2]) * 0.25f;
+      dst_s[3] = prev_s[3] + (sky_vis - prev_s[3]) * 0.25f;
+      rt_->cpu_bounce_slice = (rt_->cpu_bounce_slice + 1u) & 7u;
+      if (rt_->cpu_bounce_slice == 0u) {
+        rt_->cpu_bounce_write = dst_b;
+      }
+      std::memcpy(ubo.bounce_gi_lut, rt_->cpu_bounce_lut[rt_->cpu_bounce_write],
+                  sizeof(ubo.bounce_gi_lut));
+
+      // Precompute view-space sun vector, sun radiance * PI, and view-space world up.
+      const float *vm = ubo.view_matrix;
+      const float sx = env_copy.sun_dir.x;
+      const float sy_v = env_copy.sun_dir.y;
+      const float sz = env_copy.sun_dir.z;
+      float svx = vm[0] * sx + vm[4] * sy_v + vm[8] * sz;
+      float svy = vm[1] * sx + vm[5] * sy_v + vm[9] * sz;
+      float svz = vm[2] * sx + vm[6] * sy_v + vm[10] * sz;
+      const float sv_len = std::sqrt(svx * svx + svy * svy + svz * svz);
+      if (sv_len > 1e-6f) {
+        svx /= sv_len;
+        svy /= sv_len;
+        svz /= sv_len;
+      }
+      ubo.sun_dir_view_and_inv_ext[0] = svx;
+      ubo.sun_dir_view_and_inv_ext[1] = svy;
+      ubo.sun_dir_view_and_inv_ext[2] = svz;
+      ubo.sun_dir_view_and_inv_ext[3] = 1.0f / std::max(bounce_ext_xz, 1.0f);
+
+      constexpr float kPiF = 3.14159265359f;
+      ubo.sun_radiance_pi_and_inv_y[0] = env_copy.sun_color.x * env_copy.sun_energy * kPiF;
+      ubo.sun_radiance_pi_and_inv_y[1] = env_copy.sun_color.y * env_copy.sun_energy * kPiF;
+      ubo.sun_radiance_pi_and_inv_y[2] = env_copy.sun_color.z * env_copy.sun_energy * kPiF;
+      ubo.sun_radiance_pi_and_inv_y[3] = 1.0f / std::max(bounce_ext_y, 1.0f);
+
+      // Row 1 of inv_view_rot (= cam_xform.basis row 1): dot(world_up_view, view_nrm) == world_nrm.y.
+      ubo.world_up_view_and_pad[0] = ubo.inv_view_matrix[1];
+      ubo.world_up_view_and_pad[1] = ubo.inv_view_matrix[5];
+      ubo.world_up_view_and_pad[2] = ubo.inv_view_matrix[9];
+      ubo.world_up_view_and_pad[3] = 0.0f;
+    }
 
     // Under Forward Mobile MSAA, depth_layer(0, false) (1x resolved depth) is unpopulated
     // unless depth resolve runs; skip Pre-Hi-Z reprojection so ShadowReceiverMask stays full.
@@ -5186,6 +5280,8 @@ void FloraGpuScene::_render_callback(int32_t p_effect_callback_type,
     rt_->latest_resolve_ubo = ubo;
     rt_->has_latest_resolve_ubo = true;
     rt_->has_active_local_lights = (ubo.local_light_counts[0] > 0u);
+    rt_->has_terrain_shadow = (ubo.terrain_shadow_params[3] > 0.5f);
+    rt_->has_inline_fog = (ubo.fog_color_and_density[3] > 1e-6f);
     const size_t resolve_ubo_bytes =
         rt_->has_active_local_lights
             ? sizeof(ResolveParamsUboData)
@@ -5220,13 +5316,28 @@ void FloraGpuScene::_render_callback(int32_t p_effect_callback_type,
     const uint32_t hiz_gy =
         static_cast<uint32_t>((rt_->hiz_base_size.y + 7) / 8);
 
-    // Clear 128 x u32 ShadowReceiverMask + Hi-Z reprojection scratch buffer.
+    // Clear 128 x u32 ShadowReceiverMask + Hi-Z reprojection scratch buffer, and
+    // overlap disjoint IndirectCmdBuffer reset in the same barrier wave (saves 1 GPU compute barrier).
     PreHizModePush hiz_clear_pc{1u, 0u, 0u, 0u};
     PackedByteArray hiz_clear_pba = struct_to_pba(hiz_clear_pc);
     rd->compute_list_bind_compute_pipeline(cl, rt_->pipe_pre_hiz);
     rd->compute_list_bind_uniform_set(cl, hiz_uset, 0);
     rd->compute_list_set_push_constant(cl, hiz_clear_pba, hiz_clear_pba.size());
     rd->compute_list_dispatch(cl, hiz_gx, hiz_gy, 1u);
+
+    TypedArray<Ref<RDUniform>> rst_u;
+    rst_u.push_back(make_uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 0,
+                                 rt_->indirect_cmd_buf));
+    RID rst_uset =
+        UniformSetCacheRD::get_cache(rt_->sh_reset_indirect, 0, rst_u);
+    rd->compute_list_bind_compute_pipeline(cl, rt_->pipe_reset_indirect);
+    rd->compute_list_bind_uniform_set(cl, rst_uset, 0);
+    const std::array<uint32_t, 4> reset_pc = {rt_->shadow_cutout_vertices,
+                                              rt_->shadow_opaque_vertices, 0u, 0u};
+    const PackedByteArray &reset_params =
+        rt_->fill_pba_scratch(rt_->scratch_pc_16, reset_pc);
+    rd->compute_list_set_push_constant(cl, reset_params, reset_params.size());
+    rd->compute_list_dispatch(cl, 1u, 1u, 1u);
     rd->compute_list_add_barrier(cl);
 
     // Scatter reprojected conservative 2x2 depth + ShadowReceiverMask.
@@ -5269,20 +5380,6 @@ void FloraGpuScene::_render_callback(int32_t p_effect_callback_type,
       rd->compute_list_add_barrier(cl);
       src_sz = dst_sz;
     }
-
-    // Step 0c: Reset IndirectCmdBuffer.
-    TypedArray<Ref<RDUniform>> rst_u;
-    rst_u.push_back(make_uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 0,
-                                 rt_->indirect_cmd_buf));
-    RID rst_uset =
-        UniformSetCacheRD::get_cache(rt_->sh_reset_indirect, 0, rst_u);
-    rd->compute_list_bind_compute_pipeline(cl, rt_->pipe_reset_indirect);
-    rd->compute_list_bind_uniform_set(cl, rst_uset, 0);
-    const PackedByteArray reset_params =
-        struct_to_pba(rt_->shadow_cutout_vertices);
-    rd->compute_list_set_push_constant(cl, reset_params, reset_params.size());
-    rd->compute_list_dispatch(cl, 1u, 1u, 1u);
-    rd->compute_list_add_barrier(cl);
 
     // Step 0d: 32m x 32m Macro-Cell Funnel.
     if (cell_count > 0u) {
@@ -5490,15 +5587,16 @@ void FloraGpuScene::_on_shadow_pass(int64_t p_draw_list, int64_t p_fb_format,
               : nullptr;
       rt_->sync_shadow_cascades_to_resolve_ubo(
           rb_cur, c_mask, rt_->latest_resolve_ubo);
-      const size_t resolve_ubo_bytes =
-          rt_->has_active_local_lights
-              ? sizeof(ResolveParamsUboData)
-              : offsetof(ResolveParamsUboData, local_light_grid);
+      // Partial UBO update covering only sun_view_proj..shadow_atlas_inv_size (688 B vs 3952 B).
+      constexpr size_t kShadowUboOffset = offsetof(ResolveParamsUboData, sun_view_proj);
+      constexpr size_t kShadowUboBytes =
+          offsetof(ResolveParamsUboData, wind_dir_speed_strength) - kShadowUboOffset;
+      const uint8_t *src_ptr =
+          reinterpret_cast<const uint8_t *>(&rt_->latest_resolve_ubo) + kShadowUboOffset;
       const PackedByteArray &ubo_pba = rt_->fill_bytes_scratch(
-          rt_->scratch_resolve_ubo, &rt_->latest_resolve_ubo,
-          resolve_ubo_bytes);
-      rt_->rd->buffer_update(rt_->resolve_params_ubo, 0, resolve_ubo_bytes,
-                             ubo_pba);
+          rt_->scratch_resolve_ubo, src_ptr, kShadowUboBytes);
+      rt_->rd->buffer_update(rt_->resolve_params_ubo, kShadowUboOffset,
+                             kShadowUboBytes, ubo_pba);
     }
     return;
   }
@@ -5533,10 +5631,6 @@ void FloraGpuScene::_on_shadow_pass(int64_t p_draw_list, int64_t p_fb_format,
   RID pipe_opaque = rt_->get_shadow_pipeline(p_fb_format, false);
   if (!pipe_opaque.is_valid()) {
     return;
-  }
-
-  if (p_rect.size.x > 0 && p_rect.size.y > 0) {
-    rd->draw_list_enable_scissor(p_draw_list, Rect2(p_rect));
   }
 
   const uint32_t c_idx =
@@ -5609,11 +5703,18 @@ void FloraGpuScene::_on_shadow_pass(int64_t p_draw_list, int64_t p_fb_format,
                                          rt_->visible_shadows_buf));
           });
 
+      if (atlas_tex != rt_->cached_atlas_tex_rid && atlas_tex.is_valid()) {
+        rt_->cached_atlas_tex_rid = atlas_tex;
+        Ref<RDTextureFormat> afmt = rd->texture_get_format(atlas_tex);
+        const float aw = afmt.is_valid() ? std::max(float(afmt->get_width()), 64.0f) : 256.0f;
+        rt_->cached_atlas_min_margin = 0.65f / aw;
+      }
       ClusterVisPush pc{};
       store_projection_col_major(shadow_vp, pc.view_proj);
       pc.wind_flutter_time[0] = rt_->last_time_sec;
       pc.wind_flutter_time[1] = 0.06f;
       pc.wind_flutter_time[2] = 1.0f;
+      pc.wind_flutter_time[3] = rt_->cached_atlas_min_margin;
       std::memcpy(pc.wind_params, rt_->curr_wind_params, sizeof(pc.wind_params));
       pc.bucket_and_ofs[0] =
           kMaxShadowCascades * rt_->cap_shadows_op_per_casc +
@@ -5879,9 +5980,10 @@ void FloraGpuScene::record_vis_subpass(int64_t p_draw_list, int64_t p_fb_format,
                                 rt_->instance_anim_buf));
     u_cu.push_back(make_uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 4,
                                 rt_->species_table_buf));
+    const RID atlas_tex = rt_->atlas.albedo_alpha_texture();
     u_cu.push_back(make_uniform(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 5,
                                 rt_->atlas.repeat_mip_sampler(),
-                                rt_->atlas.albedo_alpha_texture()));
+                                atlas_tex));
     const RID bucket_buffer =
         has_custom ? rt_->cutout_buckets : rt_->visible_work_buf;
     u_cu.push_back(
@@ -5987,6 +6089,12 @@ void FloraGpuScene::record_vis_subpass(int64_t p_draw_list, int64_t p_fb_format,
                                            rvt_tex));
             });
       }
+      if (atlas_tex != rt_->cached_atlas_tex_rid && atlas_tex.is_valid()) {
+        rt_->cached_atlas_tex_rid = atlas_tex;
+        Ref<RDTextureFormat> afmt = rd->texture_get_format(atlas_tex);
+        const float aw = afmt.is_valid() ? std::max(float(afmt->get_width()), 64.0f) : 256.0f;
+        rt_->cached_atlas_min_margin = 0.65f / aw;
+      }
       ClusterVisPush pc{};
       store_projection_col_major(rt_->curr_view_proj, pc.view_proj);
       pc.wind_flutter_time[0] = rt_->last_time_sec;
@@ -5995,6 +6103,7 @@ void FloraGpuScene::record_vis_subpass(int64_t p_draw_list, int64_t p_fb_format,
       pc.cam_pos_world[0] = rt_->curr_cam_pos.x;
       pc.cam_pos_world[1] = rt_->curr_cam_pos.y;
       pc.cam_pos_world[2] = rt_->curr_cam_pos.z;
+      pc.cam_pos_world[3] = rt_->cached_atlas_min_margin;
       if (use_custom_vis_cutout_vc) {
         const uint32_t vc_cfg[4] = {
             rt_->vert_cache_op_cap,
@@ -6109,13 +6218,15 @@ void FloraGpuScene::record_resolve_subpass(
           rt_->vis_direct_cache_slot &&
           (cutout ? cb.sh_vis_cutout_vc.is_valid()
                   : (cb.desc.modifies_vertex && rt_->sh_vis_cluster_vc.is_valid()));
+      const bool has_terr_sh = rt_->has_terrain_shadow;
+      const bool skip_fog = !rt_->has_inline_fog;
       RID vc_sh = rt_->ensure_custom_vc_subpass_resolve_shader(
-          cb, variant, has_local_lights, direct_slot);
+          cb, variant, has_local_lights, direct_slot, has_terr_sh, skip_fog);
       if (vc_sh.is_valid()) {
         RID vc_pipe = rt_->get_resolve_pipeline(
             p_fb_format, subpass, p_defer_fog, false, cb.desc.bucket_id, vc_sh,
             samples, p_mark_coverage, false, false, true, has_local_lights,
-            direct_slot);
+            direct_slot, has_terr_sh, skip_fog);
         if (vc_pipe.is_valid()) {
           csh = vc_sh;
           cpipe = vc_pipe;

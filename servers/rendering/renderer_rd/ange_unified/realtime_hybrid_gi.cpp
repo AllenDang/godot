@@ -372,6 +372,11 @@ void RealtimeHybridGI::update_world_and_screen_probes(
 
 		prev_cascade_origins[c] = min_corner;
 	}
+	// Default screen GI dimensions matching fallback_white_2d (2x2); overwritten below when active.
+	r_ubo.gi_cascade_scroll_offset[1][0] = 2.0f;
+	r_ubo.gi_cascade_scroll_offset[1][1] = 2.0f;
+	r_ubo.gi_cascade_scroll_offset[1][2] = 0.5f;
+	r_ubo.gi_cascade_scroll_offset[2][0] = 0.5f;
 
 	const bool depth_valid = p_prev_frame_valid && p_prev_depth_tex.is_valid();
 	// Switching Flora resolve paths can replace scene color while the depth history is still valid.
@@ -472,6 +477,10 @@ void RealtimeHybridGI::update_world_and_screen_probes(
 
 	const Size2i size = p_rb->get_internal_size();
 	const Size2i half(MAX(1, size.x / 2), MAX(1, size.y / 2));
+	r_ubo.gi_cascade_scroll_offset[1][0] = float(half.x);
+	r_ubo.gi_cascade_scroll_offset[1][1] = float(half.y);
+	r_ubo.gi_cascade_scroll_offset[1][2] = 1.0f / float(half.x);
+	r_ubo.gi_cascade_scroll_offset[2][0] = 1.0f / float(half.y);
 	const int levels = screen_trace ? MIN(5, Image::get_image_required_mipmaps(half.x, half.y, Image::FORMAT_RF) + 1) : 1;
 	const StringName surface_guide = SNAME("surface_guide");
 	const bool use_guide = p_quality.screen_bounce && filter && guide_pipeline.is_valid();

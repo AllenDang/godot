@@ -72,6 +72,12 @@ private:
 		TILE_HAS_CLEARCOAT = 1u << 9,
 		TILE_HAS_CHARACTER = 1u << 10,
 		TILE_AERIAL_PERSPECTIVE = 1u << 11,
+		TILE_SDSM_ACTIVE = 1u << 12,
+		TILE_WORLD_GI = 1u << 13,
+		TILE_VOXEL_LOBE_C0 = 1u << 14,
+		TILE_SCREEN_GI = 1u << 15,
+		TILE_SKY_CAPTURE_BLEND = 1u << 16,
+		TILE_NO_DEBUG_DISABLED = 1u << 17,
 	};
 
 	struct TileLightFeatures {
@@ -79,6 +85,7 @@ private:
 		bool projector = false;
 		bool area_shadows = false;
 		bool area_texture = false;
+		bool has_light_size = false;
 	};
 
 	struct TilePipelineKey {

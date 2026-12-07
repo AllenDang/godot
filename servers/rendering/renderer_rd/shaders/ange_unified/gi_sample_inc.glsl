@@ -44,15 +44,18 @@ void ange_sample_voxel_lobes(vec3 world_pos, vec3 world_normal, vec4 origin, out
 	vec2 uv_xy = q.xy * vec2(1.0 / 64.0, 1.0 / 16.0);
 	vec3 n2 = world_normal * world_normal;
 
-	// Axis 1 (Y) always sampled to recover probe interpolation confidence from surface.a.
+	// Axis 1 (Y) surf always sampled to recover probe interpolation confidence from surface.a;
+	// env_y 3D trilinear fetch is skipped on vertical walls where n2.y <= 1e-4.
 	int face_y = 2 + int(world_normal.y < 0.0);
 	vec3 uv_y = vec3(uv_xy, (q.z + float(face_y * 32)) * (1.0 / 192.0));
 	vec4 surf_y = textureLod(sampler3D(gi_world_lobes, SAMPLER_LINEAR_CLAMP), uv_y, 0.0);
-	vec4 env_y = textureLod(sampler3D(gi_world_lobes, SAMPLER_LINEAR_CLAMP), uv_y + vec3(0.5, 0.0, 0.0), 0.0);
 	float confidence = surf_y.a;
-	surf_y.a = world_normal.y >= 0.0 ? env_y.a : 0.0;
-	incoming += surf_y * n2.y;
-	aperture += env_y * n2.y;
+	if (n2.y > 1e-4) {
+		vec4 env_y = textureLod(sampler3D(gi_world_lobes, SAMPLER_LINEAR_CLAMP), uv_y + vec3(0.5, 0.0, 0.0), 0.0);
+		surf_y.a = world_normal.y >= 0.0 ? env_y.a : 0.0;
+		incoming += surf_y * n2.y;
+		aperture += env_y * n2.y;
+	}
 
 	// Skip X and Z lobe fetches on axis-aligned floors/walls where n^2 <= 1e-4.
 	if (n2.x > 1e-4) {
@@ -101,7 +104,7 @@ bool ange_sample_gi_cascade(int cascade, vec3 world_pos, vec3 world_normal, out 
 	float aniso = clamp(l1_aniso.w, 0.0, 1.0);
 
 	r_bent_normal = normalize(mix(world_normal, dom_dir, aniso * 0.52));
-	if (cascade == 0 && ange_unified.gi_cascade_scroll_offset[0].x > 0.5) {
+	if (cascade == 0 && ange_voxel_lobe_c0_enabled()) {
 		// Six cosine-integrated irradiance/sky lobes. Sample inside the receiver's
 		// hemisphere so probes across a one-cell wall do not dominate the gather.
 		vec4 incoming;
@@ -123,7 +126,7 @@ vec4 ange_sample_screen_gi_bilateral(vec3 world_pos, out vec4 bent, out float co
 	vec4 neutral = vec4(0.0, 0.0, 0.0, 1.0);
 	bent = vec4(0.0, 1.0, 0.0, 1.0);
 	confidence = 0.0;
-	if (ange_lighting_disabled(ANGE_NO_SCREEN_AO | ANGE_NO_SCREEN_BOUNCE | ANGE_NO_SCREEN_BENT) || ange_unified.gi_sky_ambient_ground.w <= 0.5) {
+	if (!ange_screen_gi_enabled()) {
 		return neutral;
 	}
 	vec4 clip = ange_unified.prev_view_proj * vec4(world_pos, 1.0);
@@ -136,15 +139,16 @@ vec4 ange_sample_screen_gi_bilateral(vec3 world_pos, out vec4 bent, out float co
 	if (min(edge.x, edge.y) <= 0.0) {
 		return neutral;
 	}
-	ivec2 size = textureSize(sampler2D(gi_screen_short_range, SAMPLER_NEAREST_CLAMP), 0);
-	vec2 fsize = vec2(size);
+	vec2 fsize = ange_unified.gi_cascade_scroll_offset[1].xy;
+	vec2 inv_fsize = vec2(ange_unified.gi_cascade_scroll_offset[1].z, ange_unified.gi_cascade_scroll_offset[2].x);
+	ivec2 size = ivec2(fsize);
 	vec2 pos = uv * fsize - 0.5;
 	ivec2 base = ivec2(floor(pos));
 	bool ao_only = ange_lighting_disabled(ANGE_NO_SCREEN_BOUNCE | ANGE_NO_SCREEN_BENT);
 	// Fetch the same clamped 2x2 footprint as four texelFetch calls; the address
 	// is between texel centers so hardware subtexel rounding cannot select the next block.
 	vec4 depths = textureGather(sampler2D(gi_screen_linear_depth, SAMPLER_NEAREST_CLAMP),
-			(vec2(base) + 1.0) / fsize, 0).wzxy;
+			(vec2(base) + 1.0) * inv_fsize, 0).wzxy;
 	vec4 dz_abs = abs(depths - expected);
 	float inv_exp = 1.0 / max(expected, 1e-5);
 	float edge_conf = smoothstep(0.0, 2.0, min(edge.x * fsize.x, edge.y * fsize.y));
@@ -177,12 +181,18 @@ vec4 ange_sample_screen_gi_bilateral(vec3 world_pos, out vec4 bent, out float co
 		return neutral;
 	}
 	vec4 gi_sum = vec4(0.0), bent_sum = vec4(0.0);
-	[[unroll]] for (int tap = 0; tap < 4; tap++) {
-		ivec2 q = clamp(base + ivec2(tap & 1, tap >> 1), ivec2(0), size - 1);
-		vec4 signal = texelFetch(sampler2D(gi_screen_short_range, SAMPLER_NEAREST_CLAMP), q, 0);
-		gi_sum += (ao_only ? vec4(0.0, 0.0, 0.0, signal.r) : signal) * weights[tap];
-		if (!ao_only) {
-			bent_sum += texelFetch(sampler2D(gi_screen_bent_normal, SAMPLER_NEAREST_CLAMP), q, 0) * weights[tap];
+#ifdef GL_EXT_control_flow_attributes
+	[[unroll]]
+#endif
+	for (int tap = 0; tap < 4; tap++) {
+		float w = weights[tap];
+		if (w > 0.0) {
+			ivec2 q = clamp(base + ivec2(tap & 1, tap >> 1), ivec2(0), size - 1);
+			vec4 signal = texelFetch(sampler2D(gi_screen_short_range, SAMPLER_NEAREST_CLAMP), q, 0);
+			gi_sum += (ao_only ? vec4(0.0, 0.0, 0.0, signal.r) : signal) * w;
+			if (!ao_only) {
+				bent_sum += texelFetch(sampler2D(gi_screen_bent_normal, SAMPLER_NEAREST_CLAMP), q, 0) * w;
+			}
 		}
 	}
 	if (!ao_only && length(bent_sum.xyz) < 1e-5) {
@@ -235,9 +245,9 @@ void ange_evaluate_hybrid_gi(
 		screen_bent.w = 1.0;
 	}
 	float screen_sky = mix(1.0, screen_bent.w, 0.72);
-	if (ange_unified.gi_sky_ambient_top.w <= 0.5) {
+	if (!ange_world_gi_enabled()) {
 		r_diffuse_gi_irradiance = screen_bounce;
-		if (ange_unified.gi_cascade_scroll_offset[0].x > 0.5) {
+		if (ange_voxel_lobe_c0_enabled()) {
 			vec3 origin = ange_unified.gi_cascade_origin_inv_step[0].xyz;
 			vec3 cell = world_pos - origin;
 			if (all(greaterThanEqual(cell, vec3(1.0))) && all(lessThan(cell, vec3(31.0, 15.0, 31.0)))) {
@@ -278,7 +288,7 @@ void ange_evaluate_hybrid_gi(
 			continue;
 		}
 		if (!hit) {
-			if (c == 0 && ange_unified.gi_cascade_scroll_offset[0].x > 0.5) {
+			if (c == 0 && ange_voxel_lobe_c0_enabled()) {
 				// The local cosine integral includes radiance only on hit directions.
 				// Keep escaped directions available to the material's reflection source.
 				r_rough_surface = vec4(c_irr, clamp(1.0 - aperture.a, 0.0, 1.0)) * c_fade;

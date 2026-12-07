@@ -29,10 +29,9 @@ void main() {
 	if (mask == 0u) {
 		return;
 	}
-	for (int face = 0; face < 6; face++) {
-		if ((mask & (1u << face)) == 0u) {
-			continue;
-		}
+	while (mask != 0u) {
+		int face = findLSB(mask);
+		mask &= mask - 1u;
 		uvec2 mat = voxel_surface(idx * 6 + face);
 		vec3 albedo = vec3(mat.x & 31u, (mat.x >> 5u) & 63u, (mat.x >> 11u) & 31u) / vec3(31, 63, 31);
 		albedo *= albedo;

@@ -162,8 +162,8 @@ void main() {
 		cy[k] = clamp(src_center.y + k - 1, 0, max_src.y);
 		float ddx = (float(cx[k]) + 0.5) + params.jitter_pixels.x - src_pos.x;
 		float ddy = (float(cy[k]) + 0.5) + params.jitter_pixels.y - src_pos.y;
-		wx[k] = exp(-2.29 * ddx * ddx);
-		wy[k] = exp(-2.29 * ddy * ddy);
+		wx[k] = exp2((-2.29 * 1.44269504089) * ddx * ddx);
+		wy[k] = exp2((-2.29 * 1.44269504089) * ddy * ddy);
 	}
 
 	// 1. Reversed-Z (near = 1.0, far = 0.0) 3x3 closest-depth dilation + YCoCg neighborhood moments.

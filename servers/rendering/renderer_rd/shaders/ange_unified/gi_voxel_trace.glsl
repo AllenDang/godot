@@ -91,6 +91,11 @@ void main() {
 			do_trace = false;
 		} else {
 			max_t = min(max_t, t_exit + 0.05);
+			if (t_enter > 0.02) {
+				float adv = t_enter - 0.01;
+				ray_start += dir * adv;
+				max_t -= adv;
+			}
 		}
 	}
 

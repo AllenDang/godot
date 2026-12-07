@@ -48,21 +48,6 @@ void main() {
 
 layout(early_fragment_tests) in;
 
-// Matches RenderAngeUnified::TileViewFeature.
-const uint TILE_DIRECTIONAL_SHADOWS = 1u << 0;
-const uint TILE_AREA_TEXTURE = 1u << 1;
-const uint TILE_WORLD_REFLECTIONS = 1u << 2;
-const uint TILE_NATIVE_HEIGHT_FOG = 1u << 3;
-const uint TILE_SKIP_EMPTY_BLEND = 1u << 4;
-const uint TILE_HAS_FOLIAGE = 1u << 5;
-const uint TILE_CONTACT_SHADOWS = 1u << 6;
-const uint TILE_CAPSULE_AO = 1u << 7;
-const uint TILE_EARLY_STENCIL = 1u << 8;
-const uint TILE_HAS_CLEARCOAT = 1u << 9;
-const uint TILE_HAS_CHARACTER = 1u << 10;
-const uint TILE_AERIAL_PERSPECTIVE = 1u << 11;
-layout(constant_id = 4) const uint tile_view_features = 0xE2Fu;
-
 vec3 ange_inv_view_point(vec3 p) {
 	vec4 r0 = scene_data.inv_view_matrix[0];
 	vec4 r1 = scene_data.inv_view_matrix[1];
@@ -147,7 +132,7 @@ float ange_sample_local_pcf(texture2D shadow_tex, vec2 filter_scale, vec3 coord,
 	uint samples = sc_soft_shadow_samples();
 	if (samples == 0u) {
 		vec2 uv = clamp(coord.xy, lower, upper);
-		return textureProj(sampler2DShadow(shadow_tex, shadow_sampler), vec4(uv, depth + dot(uv - coord.xy, depth_gradient), 1.0));
+		return texture(sampler2DShadow(shadow_tex, shadow_sampler), vec3(uv, depth + dot(uv - coord.xy, depth_gradient)));
 	}
 	float r = ange_shadow_ign(gl_FragCoord.xy, frame_cnt) * (2.0 * M_PI);
 	float sr = sin(r);
@@ -156,7 +141,7 @@ float ange_sample_local_pcf(texture2D shadow_tex, vec2 filter_scale, vec3 coord,
 	float sum = 0.0;
 	for (uint i = 0u; i < samples; i++) {
 		vec2 uv = clamp(coord.xy + rot_scaled * scene_data.soft_shadow_kernel[i].xy, lower, upper);
-		sum += textureProj(sampler2DShadow(shadow_tex, shadow_sampler), vec4(uv, depth + dot(uv - coord.xy, depth_gradient), 1.0));
+		sum += texture(sampler2DShadow(shadow_tex, shadow_sampler), vec3(uv, depth + dot(uv - coord.xy, depth_gradient)));
 	}
 	return sum / float(samples);
 }
@@ -165,7 +150,7 @@ float ange_sample_omni_dp_pcf(texture2D shadow_tex, float blur_scale, vec2 coord
 	uint samples = sc_soft_shadow_samples();
 	if (samples == 0u) {
 		vec2 pos = uv_rect.xy + (coord * 0.5 + 0.5) * uv_rect.zw;
-		return textureProj(sampler2DShadow(shadow_tex, shadow_sampler), vec4(pos, depth, 1.0));
+		return texture(sampler2DShadow(shadow_tex, shadow_sampler), vec3(pos, depth));
 	}
 	float r = fract(52.9829189 * fract(dot(gl_FragCoord.xy + vec2(frame_cnt * 5.588238), vec2(0.06711056, 0.00583715)))) * (2.0 * M_PI);
 	float sr = sin(r);
@@ -184,7 +169,7 @@ float ange_sample_omni_dp_pcf(texture2D shadow_tex, float blur_scale, vec2 coord
 		if (flip) {
 			sc += flip_offset;
 		}
-		sum += textureProj(sampler2DShadow(shadow_tex, shadow_sampler), vec4(sc, depth, 1.0));
+		sum += texture(sampler2DShadow(shadow_tex, shadow_sampler), vec3(sc, depth));
 	}
 	return sum / float(samples);
 }
@@ -212,17 +197,21 @@ float ange_eval_screen_contact_shadow(vec3 world_pos, vec3 world_geo_n, vec3 wor
 	float hit_occ = 0.0;
 	for (int s = 0; s < 6; s++) {
 		float frac_t = (float(s) + jitter) * (1.0 / 6.0);
+		if (hit_occ >= 1.0 - frac_t * 0.55) {
+			break;
+		}
 		float t = t_min + t_span * frac_t;
 		vec4 pclip = clip_origin + clip_dir * t;
 		if (pclip.w <= 0.05) {
 			break;
 		}
-		vec2 suv = (pclip.xy / pclip.w) * 0.5 + 0.5;
+		float inv_w = 1.0 / pclip.w;
+		vec2 suv = (pclip.xy * inv_w) * 0.5 + 0.5;
 		if (any(lessThan(suv, vec2(0.003))) || any(greaterThan(suv, vec2(0.997)))) {
 			break;
 		}
 		float scene_ndc_z = textureLod(sampler2D(prev_depth_pyramid, SAMPLER_NEAREST_CLAMP), suv, 0.0).r;
-		if (scene_ndc_z <= 1e-6) {
+		if (scene_ndc_z <= 1e-6 || scene_ndc_z <= pclip.z * inv_w) {
 			continue;
 		}
 		float scene_lin_z = proj32 / max(scene_ndc_z + proj22, 1e-6);
@@ -248,9 +237,14 @@ void ange_eval_direct_brdf(
 		uint shading_model,
 		vec3 albedo,
 		float roughness,
+		float r_clamped,
+		float alpha,
 		float metallic,
 		vec3 f0,
-		vec2 kc_ev_clamped,
+		float f90,
+		float ndotv,
+		float fdv_s5,
+		vec3 kc_prefactor,
 		float param_b,
 		float param_g,
 		float param_b2,
@@ -261,7 +255,6 @@ void ange_eval_direct_brdf(
 	}
 
 	float raw_ndotl = min(size_A + dot(N, L), 1.0);
-	float ndotv = max(dot(N, V), 1e-4);
 
 	// Safe half-vector (never NaN even when V + L == 0):
 	vec3 h_sum = V + L;
@@ -307,7 +300,7 @@ void ange_eval_direct_brdf(
 		// 3. Disney Burley Diffuse + Two-Sided Foliage Backlit Translucency:
 		if (metallic < 0.999) {
 			float fd90_m1 = 2.0 * ldoth * ldoth * roughness - 0.5;
-			float fdv = 1.0 + fd90_m1 * ange_schlick5(ndotv);
+			float fdv = 1.0 + fd90_m1 * fdv_s5;
 			float fdl = 1.0 + fd90_m1 * ange_schlick5(ndotl);
 			float diff_brdf_nl = (1.0 / M_PI) * fdv * fdl * ndotl;
 			r_diffuse += light_radiance * diff_brdf_nl * attenuation * cc_atten;
@@ -325,14 +318,12 @@ void ange_eval_direct_brdf(
 	// 4. Shared Single-Scatter + Kulla-Conty Multi-Scatter GGX Specular (all shading models):
 	float ndotl_spec = max(raw_ndotl, 0.0);
 	if (ndotl_spec > 0.0 && specular_amount > 0.001) {
-		float r_clamped = max(roughness, 0.045);
-		float alpha = r_clamped * r_clamped;
 		float D = ange_d_ggx(ndoth, alpha);
 		float G = ange_v_ggx_hammon(ndotl_spec, ndotv, alpha);
-		float f90 = clamp(dot(f0, vec3(50.0 * 0.33)), metallic, 1.0);
 		vec3 F = f0 + (f90 - f0) * ange_schlick5(ldoth);
 		vec3 spec_single = D * G * F;
-		vec3 spec_multi = ange_kulla_conty_multiscatter_ev(kulla_conty_lut, SAMPLER_LINEAR_CLAMP, kc_ev_clamped, ndotl_spec, r_clamped, f0);
+		float e_l = textureLod(sampler2D(kulla_conty_lut, SAMPLER_LINEAR_CLAMP), vec2(clamp(ndotl_spec, 0.01, 0.99), clamp(r_clamped, 0.01, 0.99)), 0.0).r;
+		vec3 spec_multi = kc_prefactor * (1.0 - e_l);
 		r_specular += (spec_single + spec_multi) * ndotl_spec * light_radiance * attenuation * cc_atten * specular_amount;
 	}
 }
@@ -484,10 +475,19 @@ void main() {
 
 	float capsule_ambient_ao = (tile_view_features & TILE_CAPSULE_AO) != 0u ? ange_eval_capsule_ambient_ao(world_pos, world_normal) : 1.0;
 
-	// Fetch Kulla-Conty view energy once per pixel (reused across directional/local lights and IBL).
-	float ndotv_px = clamp(dot(N, V), 0.0, 1.0);
+	// Hoist light-independent view BRDF + Kulla-Conty terms once per pixel.
+	float ndotv_raw = dot(N, V);
+	float ndotv_px = clamp(ndotv_raw, 0.0, 1.0);
+	float ndotv_brdf = max(ndotv_raw, 1e-4);
+	float fdv_s5_px = ange_schlick5(ndotv_brdf);
 	float r_clamped_px = max(roughness, 0.045);
+	float alpha_px = r_clamped_px * r_clamped_px;
+	float f90_px = clamp(dot(f0, vec3(50.0 * 0.33)), metallic, 1.0);
 	vec2 kc_ev_clamped = textureLod(sampler2D(kulla_conty_lut, SAMPLER_LINEAR_CLAMP), vec2(clamp(ndotv_px, 0.01, 0.99), clamp(r_clamped_px, 0.01, 0.99)), 0.0).rg;
+	float e_avg_px = max(kc_ev_clamped.g, 0.02);
+	vec3 f_avg_px = f0 + (vec3(1.0) - f0) * (1.0 / 21.0);
+	vec3 kc_prefactor_px = ((f_avg_px * f_avg_px * e_avg_px) / max(vec3(1.0) - f_avg_px * (1.0 - e_avg_px), vec3(1e-4))) *
+			((1.0 - kc_ev_clamped.r) / max(3.14159265 * (1.0 - e_avg_px), 1e-4));
 
 	// 1. Directional Lights + D32_SFLOAT 2048^2 PCSS Variable-Penumbra Shadows + Screen-Space Contact Shadows:
 	vec3 world_geo_N = ((tile_view_features & TILE_CONTACT_SHADOWS) != 0u) ? normalize(ange_inv_view_dir(geo_N)) : world_normal;
@@ -497,7 +497,8 @@ void main() {
 		if ((directional_lights.data[i].mask & receiver_mask) == 0u) {
 			continue;
 		}
-		vec3 L = normalize(directional_lights.data[i].direction);
+		// DirectionalLightData.direction is pre-normalized in LightStorage::update_light_buffers.
+		vec3 L = directional_lights.data[i].direction;
 		float size_A = sc_use_light_soft_shadows() ? clamp(directional_lights.data[i].size, 0.0, 1.0) : 0.0;
 		// These two BRDFs have zero response outside the finite light's hemisphere.
 		// Characters and two-sided materials also receive wrapped or transmitted light.
@@ -518,7 +519,8 @@ void main() {
 			vec3 l_rad = directional_lights.data[i].color * directional_lights.data[i].energy;
 			ange_eval_direct_brdf(
 					N, V, L, size_A, l_rad, shadow, directional_lights.data[i].specular,
-					shading_model, albedo, roughness, metallic, f0, kc_ev_clamped, g1.b, g2.g, g2.b,
+					shading_model, albedo, roughness, r_clamped_px, alpha_px, metallic, f0, f90_px,
+					ndotv_brdf, fdv_s5_px, kc_prefactor_px, g1.b, g2.g, g2.b,
 					diffuse_light, direct_specular_light);
 		}
 	}
@@ -557,6 +559,14 @@ void main() {
 					uint ltype = packed >> 30u;
 					uint idx = packed & 0x3FFFFFFFu;
 
+					// Share one punctual BRDF call site across Omni & Spot to eliminate a duplicate ~350-inst inlined copy.
+					bool eval_punctual = false;
+					vec3 p_ldir = vec3(0.0);
+					float p_sz = 0.0;
+					vec3 p_radiance = vec3(0.0);
+					float p_att_shadow = 0.0;
+					float p_spec_amount = 0.0;
+
 					if (sc_omni_lights(1u) != 0u && ltype == 0u) {
 						if ((omni_lights.data[idx].mask & receiver_mask) == 0u) {
 							continue;
@@ -572,7 +582,7 @@ void main() {
 								float t = omni_lights.data[idx].size / max(0.001, dist);
 								sz = max(1.0 - 1.0 / sqrt(1.0 + t * t), 0.0);
 							}
-							if ((shading_model == ANGE_SHADING_STANDARD_PBR || shading_model == ANGE_SHADING_CLEARCOAT) && dot(N, ldir) + sz <= 0.0) {
+							if ((!(has_foliage || has_character) || shading_model == ANGE_SHADING_STANDARD_PBR || shading_model == ANGE_SHADING_CLEARCOAT) && dot(N, ldir) + sz <= 0.0) {
 								continue;
 							}
 							float shadow = 1.0;
@@ -603,10 +613,12 @@ void main() {
 								if (sc_use_light_projector() && omni_lights.data[idx].projector_rect != vec4(0.0)) {
 									radiance *= sample_omni_projector(idx, vertex, dv_dx, dv_dy);
 								}
-								ange_eval_direct_brdf(
-										N, V, ldir, sz, radiance, att_shadow, omni_lights.data[idx].specular_amount,
-										shading_model, albedo, roughness, metallic, f0, kc_ev_clamped, g1.b, g2.g, g2.b,
-										diffuse_light, direct_specular_light);
+								eval_punctual = true;
+								p_ldir = ldir;
+								p_sz = sz;
+								p_radiance = radiance;
+								p_att_shadow = att_shadow;
+								p_spec_amount = omni_lights.data[idx].specular_amount;
 							}
 						}
 					} else if (sc_spot_lights(1u) != 0u && ltype == 1u) {
@@ -629,7 +641,7 @@ void main() {
 									float t = spot_lights.data[idx].size / max(0.001, dist);
 									sz = max(1.0 - 1.0 / sqrt(1.0 + t * t), 0.0);
 								}
-								if ((shading_model == ANGE_SHADING_STANDARD_PBR || shading_model == ANGE_SHADING_CLEARCOAT) && dot(N, ldir) + sz <= 0.0) {
+								if ((!(has_foliage || has_character) || shading_model == ANGE_SHADING_STANDARD_PBR || shading_model == ANGE_SHADING_CLEARCOAT) && dot(N, ldir) + sz <= 0.0) {
 									continue;
 								}
 								float shadow = 1.0;
@@ -648,10 +660,12 @@ void main() {
 									if (sc_use_light_projector() && spot_lights.data[idx].projector_rect != vec4(0.0)) {
 										radiance *= sample_spot_projector(idx, vertex, dv_dx, dv_dy);
 									}
-									ange_eval_direct_brdf(
-											N, V, ldir, sz, radiance, att_shadow, spot_lights.data[idx].specular_amount,
-											shading_model, albedo, roughness, metallic, f0, kc_ev_clamped, g1.b, g2.g, g2.b,
-											diffuse_light, direct_specular_light);
+									eval_punctual = true;
+									p_ldir = ldir;
+									p_sz = sz;
+									p_radiance = radiance;
+									p_att_shadow = att_shadow;
+									p_spec_amount = spot_lights.data[idx].specular_amount;
 								}
 							}
 						}
@@ -698,8 +712,7 @@ void main() {
 									float lobe_roughness = lobe == 0u ? max(roughness, 0.045) : sqrt(mix(0.001, 0.1, g2.g));
 									ltc_evaluate_specular(N, V, lobe_roughness, pts, area_rect, max_mip, area_light_atlas, SAMPLER_LINEAR_WITH_MIPMAPS_CLAMP, SAMPLER_LINEAR_CLAMP, ltc_lut1, ltc_lut2, ltc_spec, ltc_fres, ltc_spec_tex);
 									if (lobe == 0u) {
-										float f90 = clamp(dot(f0, vec3(50.0 * 0.33)), metallic, 1.0);
-										area_specular = ltc_spec * ltc_spec_tex * (f0 * max(ltc_fres.x, 0.0) + (f90 - f0) * max(ltc_fres.y, 0.0));
+										area_specular = ltc_spec * ltc_spec_tex * (f0 * max(ltc_fres.x, 0.0) + (f90_px - f0) * max(ltc_fres.y, 0.0));
 									} else {
 										float fresnel = clamp(dot(vec2(0.04, 0.96), max(ltc_fres, vec2(0.0))) * g1.b, 0.0, 1.0);
 										base_transmission = 1.0 - fresnel;
@@ -712,6 +725,13 @@ void main() {
 								direct_specular_light += area_specular * radiance * area_lights.data[idx].specular_amount;
 							}
 						}
+					}
+					if ((sc_omni_lights(1u) | sc_spot_lights(1u)) != 0u && eval_punctual) {
+						ange_eval_direct_brdf(
+								N, V, p_ldir, p_sz, p_radiance, p_att_shadow, p_spec_amount,
+								shading_model, albedo, roughness, r_clamped_px, alpha_px, metallic, f0, f90_px,
+								ndotv_brdf, fdv_s5_px, kc_prefactor_px, g1.b, g2.g, g2.b,
+								diffuse_light, direct_specular_light);
 					}
 				}
 			}
@@ -757,22 +777,23 @@ void main() {
 #else
 			vec3 oct_amb = sample_sky_radiance(amb_dir, 0.0, MAX_ROUGHNESS_LOD).rgb;
 #endif
-			if (scene_data.sky_capture_data.x == 0.0) {
-				oct_amb *= float(REFLECTION_MULTIPLIER);
-			}
 			oct_amb *= scene_data.IBL_exposure_normalization;
 			base_env_amb = mix(flat_amb, oct_amb * scene_data.ambient_light_color_energy.a, scene_data.ambient_color_sky_mix);
 			gi_diffuse_irr += ange_sky_irradiance(base_env_amb, sky_vis, aperture) * colored_ao;
-		} else if (ange_unified.gi_sky_ambient_top.w <= 0.5 && bool(scene_data.flags & SCENE_DATA_FLAGS_USE_AMBIENT_LIGHT)) {
+		} else if (!ange_world_gi_enabled() && bool(scene_data.flags & SCENE_DATA_FLAGS_USE_AMBIENT_LIGHT)) {
 			base_env_amb = scene_data.ambient_light_color_energy.rgb;
 			gi_diffuse_irr += ange_sky_irradiance(base_env_amb, sky_vis, aperture) * colored_ao;
 		}
 		ambient_light = gi_diffuse_irr * albedo * (1.0 - metallic);
 
 		// Resolve local coverage before fetching sky radiance.
-		vec3 ref_vec = reflect(-V, N);
-		vec3 world_ref_vec = normalize(ange_inv_view_dir(ref_vec));
-		ref_vec = normalize(mix(ref_vec, N, roughness * roughness));
+		vec3 raw_ref_vec = reflect(-V, N);
+		bool use_specular_occlusion = (flags & ANGE_GBUF_FLAG_SPECULAR_OCCLUSION_DISABLED) == 0u;
+		vec3 world_ref_vec = vec3(0.0, 1.0, 0.0);
+		if ((tile_view_features & TILE_WORLD_REFLECTIONS) != 0u || use_specular_occlusion) {
+			world_ref_vec = normalize(ange_inv_view_dir(raw_ref_vec));
+		}
+		vec3 ref_vec = normalize(mix(raw_ref_vec, N, roughness * roughness));
 		float horizon = min(1.0 + dot(ref_vec, N), 1.0);
 
 		vec4 local_reflection = vec4(0.0);
@@ -781,7 +802,6 @@ void main() {
 			ange_accumulate_reflection(tile_lighting.probe_count - 1u - i, vertex, ref_vec, sqrt(roughness) * MAX_ROUGHNESS_LOD, local_reflection);
 		}
 		float ndotv = ndotv_px;
-		bool use_specular_occlusion = (flags & ANGE_GBUF_FLAG_SPECULAR_OCCLUSION_DISABLED) == 0u;
 		float material_visibility = use_specular_occlusion ? mat_ao : 1.0;
 		if (local_reflection.a > 0.0 && use_specular_occlusion) {
 			local_reflection.rgb *= ange_contact_specular_occlusion(ndotv, combined_ao, roughness);
@@ -801,9 +821,6 @@ void main() {
 #else
 				indirect_specular_light = sample_sky_radiance(sky_ref, 0.0, sqrt(roughness) * MAX_ROUGHNESS_LOD).rgb;
 #endif
-				if (scene_data.sky_capture_data.x == 0.0) {
-					indirect_specular_light *= float(REFLECTION_MULTIPLIER);
-				}
 				indirect_specular_light *= scene_data.IBL_exposure_normalization * (horizon * horizon) * scene_data.ambient_light_color_energy.a;
 			} else {
 				indirect_specular_light = ange_unified.flat_reflection.rgb * (horizon * horizon);
@@ -834,7 +851,7 @@ void main() {
 			float cc_f = mix(0.04, 1.0, ange_schlick5(ndotv)) * g1.b;
 			ambient_light *= (1.0 - cc_f);
 			indirect_specular_light *= (1.0 - cc_f);
-			vec3 cc_direction = reflect(-V, N);
+			vec3 cc_direction = raw_ref_vec;
 			float cc_roughness = mix(0.001, 0.1, g2.g);
 			float cc_lod = sqrt(cc_roughness) * MAX_ROUGHNESS_LOD;
 			vec4 local_coat = vec4(0.0);

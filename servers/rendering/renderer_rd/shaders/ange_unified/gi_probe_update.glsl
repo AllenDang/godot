@@ -79,14 +79,13 @@ void main() {
 
 	// 1. Gather multi-bounce sunlit surfels & sky enclosure from the Directional RSM (64m x 64m):
 	if (params.sun_dir_and_rsm_valid.w > 0.5) {
-		vec4 probe_rsm_clip = params.rsm_world_to_uv * vec4(probe_pos, 1.0);
-		vec2 probe_rsm_uv = probe_rsm_clip.xy / max(probe_rsm_clip.w, 1e-6);
+		// Directional RSM projection is strictly orthographic (w == 1.0).
+		vec2 probe_rsm_uv = (params.rsm_world_to_uv * vec4(probe_pos, 1.0)).xy;
 
 		// Multi-point overhead roof/tower/cliff sky enclosure check:
 		if (all(greaterThan(probe_rsm_uv, vec2(0.02))) && all(lessThan(probe_rsm_uv, vec2(0.98)))) {
 			const vec2 kOccOfs[5] = vec2[5](vec2(0.0), vec2(0.015, 0.0), vec2(-0.015, 0.0), vec2(0.0, 0.015), vec2(0.0, -0.015));
 			vec4 rsm_y_row = vec4(params.rsm_uv_to_world[0][1], params.rsm_uv_to_world[1][1], params.rsm_uv_to_world[2][1], params.rsm_uv_to_world[3][1]);
-			vec4 rsm_w_row = vec4(params.rsm_uv_to_world[0][3], params.rsm_uv_to_world[1][3], params.rsm_uv_to_world[2][3], params.rsm_uv_to_world[3][3]);
 			float occ_acc = 0.0;
 			float height_thresh = spacing * 0.45;
 			for (int k = 0; k < 5; k++) {
@@ -94,10 +93,10 @@ void main() {
 				float caster_d = textureLod(rsm_depth_tex, ouv, 0.0).r;
 				if (caster_d > 1e-5) {
 					vec4 clip_c = vec4(ouv * 2.0 - 1.0, caster_d, 1.0);
-					float caster_y = dot(rsm_y_row, clip_c) / max(dot(rsm_w_row, clip_c), 1e-6);
+					float caster_y = dot(rsm_y_row, clip_c);
 					float height_above = caster_y - probe_pos.y;
 					if (height_above > height_thresh) {
-						occ_acc += clamp(1.0 - exp(-height_above * 0.18), 0.0, 1.0);
+						occ_acc += clamp(1.0 - exp2(height_above * (-0.18 * 1.44269504089)), 0.0, 1.0);
 					}
 				}
 			}
@@ -128,8 +127,7 @@ void main() {
 				if (sd <= 1e-5) {
 					continue;
 				}
-				vec4 sw = params.rsm_uv_to_world * vec4(suv * 2.0 - 1.0, sd, 1.0);
-				vec3 surfel_pos = sw.xyz / max(sw.w, 1e-6);
+				vec3 surfel_pos = (params.rsm_uv_to_world * vec4(suv * 2.0 - 1.0, sd, 1.0)).xyz;
 				vec3 surfel_normal = normalize(textureLod(rsm_normal_tex, suv, 0.0).xyz * 2.0 - 1.0);
 
 				vec3 to_probe = probe_pos - surfel_pos;

@@ -38,29 +38,32 @@ void main() {
 	vec4 environment[6];
 	vec3 normalization = vec3(0.0);
 	uint backfaces = 0u;
+	bool is_first = trace_primary && pc.first != 0u;
 	for (int f = 0; f < 6; f++) {
 		sum[f] = vec4(0.0);
-		environment[f] = vec4(0.0);
+		if (is_first) {
+			environment[f] = vec4(0.0);
+		}
 	}
 	int pat_base = pattern * ANGE_WORLD_PROBE_RAYS;
-	for (int i = 0; i < ANGE_WORLD_PROBE_RAYS / 2; i++) {
-		vec3 axis = boundary.rays[pat_base + i * 2].direction.xyz;
-		vec3 a_abs = abs(axis);
-		normalization += a_abs;
+	if (is_first) {
+		for (int i = 0; i < ANGE_WORLD_PROBE_RAYS / 2; i++) {
+			vec3 axis = boundary.rays[pat_base + i * 2].direction.xyz;
+			vec3 a_abs = abs(axis);
+			normalization += a_abs;
 
-		uint h0 = hits.texels[base + uint(i * 2) * group_size];
-		uint h1 = hits.texels[base + uint(i * 2 + 1) * group_size];
-		backfaces += uint(h0 == BACKFACE) + uint(h1 == BACKFACE);
+			uint h0 = hits.texels[base + uint(i * 2) * group_size];
+			uint h1 = hits.texels[base + uint(i * 2 + 1) * group_size];
+			backfaces += uint(h0 == BACKFACE) + uint(h1 == BACKFACE);
 
-		vec4 inc0 = vec4(0.0);
-		vec4 inc1 = vec4(0.0);
-		if (h0 < BACKFACE) {
-			inc0.rgb = texelFetch(lit_faces, ivec3(h0 & 255u, (h0 >> 8u) & 255u, h0 >> 16u), 0).rgb;
-		}
-		if (h1 < BACKFACE) {
-			inc1.rgb = texelFetch(lit_faces, ivec3(h1 & 255u, (h1 >> 8u) & 255u, h1 >> 16u), 0).rgb;
-		}
-		if (trace_primary && pc.first != 0u) {
+			vec4 inc0 = vec4(0.0);
+			vec4 inc1 = vec4(0.0);
+			if (h0 < BACKFACE) {
+				inc0.rgb = texelFetch(lit_faces, ivec3(h0 & 255u, (h0 >> 8u) & 255u, h0 >> 16u), 0).rgb;
+			}
+			if (h1 < BACKFACE) {
+				inc1.rgb = texelFetch(lit_faces, ivec3(h1 & 255u, (h1 >> 8u) & 255u, h1 >> 16u), 0).rgb;
+			}
 			vec4 sky0 = vec4(0.0);
 			vec4 sky1 = vec4(0.0);
 			if (h0 == ESCAPE) {
@@ -79,12 +82,30 @@ void main() {
 				environment[2 * k] += (positive ? sky0 : sky1) * wk;
 				environment[2 * k + 1] += (positive ? sky1 : sky0) * wk;
 			}
-		} else {
+		}
+	} else {
+		for (int i = 0; i < ANGE_WORLD_PROBE_RAYS / 2; i++) {
+			vec3 axis = boundary.rays[pat_base + i * 2].direction.xyz;
+			vec3 a_abs = abs(axis);
+			normalization += a_abs;
+
+			uint h0 = hits.texels[base + uint(i * 2) * group_size];
+			uint h1 = hits.texels[base + uint(i * 2 + 1) * group_size];
+			backfaces += uint(h0 == BACKFACE) + uint(h1 == BACKFACE);
+
+			vec3 inc0 = vec3(0.0);
+			vec3 inc1 = vec3(0.0);
+			if (h0 < BACKFACE) {
+				inc0 = texelFetch(lit_faces, ivec3(h0 & 255u, (h0 >> 8u) & 255u, h0 >> 16u), 0).rgb;
+			}
+			if (h1 < BACKFACE) {
+				inc1 = texelFetch(lit_faces, ivec3(h1 & 255u, (h1 >> 8u) & 255u, h1 >> 16u), 0).rgb;
+			}
 			for (int k = 0; k < 3; k++) {
 				bool positive = axis[k] >= 0.0;
 				float wk = a_abs[k];
-				sum[2 * k] += (positive ? inc0 : inc1) * wk;
-				sum[2 * k + 1] += (positive ? inc1 : inc0) * wk;
+				sum[2 * k].rgb += (positive ? inc0 : inc1) * wk;
+				sum[2 * k + 1].rgb += (positive ? inc1 : inc0) * wk;
 			}
 		}
 	}
@@ -97,15 +118,15 @@ void main() {
 		ivec3 q = probe + ivec3(0, 0, f * 32);
 		float s_inv = inv_norm[f >> 1];
 		vec4 delta = sum[f] * s_inv;
-		vec4 aperture = environment[f] * s_inv;
-		if (trace_primary && pc.first != 0u) {
+		vec4 aperture = is_first ? (environment[f] * s_inv) : vec4(0.0);
+		if (is_first) {
 			imageStore(probe_lobes, q + ivec3(32, 0, 0), aperture * confidence);
 		}
 		if (pc.last == 0u) {
 			// Boundary radiance first has to reflect from a captured material.
 			imageStore(next_incident, q, vec4((delta.rgb + aperture.rgb) * confidence, confidence));
 		}
-		vec4 accumulated = trace_primary && pc.first != 0u ? vec4(0.0) : imageLoad(probe_lobes, q);
+		vec4 accumulated = is_first ? vec4(0.0) : imageLoad(probe_lobes, q);
 		vec4 result = accumulated + delta * confidence;
 		// The +Y lobe's sky escape equals aperture.a, and the -Y lobe's
 		// upper-hemisphere escape is zero. Reuse that redundant component.

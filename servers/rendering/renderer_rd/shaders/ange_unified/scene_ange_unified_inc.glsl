@@ -5,10 +5,18 @@
 #include "../oct_inc.glsl"
 #include "../scene_data_inc.glsl"
 
-#if !defined(MODE_RENDER_DEPTH) || defined(MODE_RENDER_MATERIAL) || defined(MODE_RSM) || defined(TANGENT_USED) || defined(NORMAL_MAP_USED) || defined(BENT_NORMAL_MAP_USED) || defined(LIGHT_ANISOTROPY_USED)
+#if !defined(MODE_RENDER_DEPTH) || defined(MODE_RENDER_MATERIAL) || defined(MODE_RSM) || defined(MODE_VOXEL_CAPTURE)
+#define ANGE_SHADE_NORMALS_ACTIVE
+#endif
+
+#if defined(ANGE_SHADE_NORMALS_ACTIVE) || defined(TANGENT_USED)
 #ifndef NORMAL_USED
 #define NORMAL_USED
 #endif
+#endif
+
+#if defined(TANGENT_USED) || (defined(ANGE_SHADE_NORMALS_ACTIVE) && (defined(NORMAL_MAP_USED) || defined(BENT_NORMAL_MAP_USED) || defined(LIGHT_ANISOTROPY_USED)))
+#define ANGE_TANGENT_FRAME_ACTIVE
 #endif
 
 #define USING_MOBILE_RENDERER
@@ -480,9 +488,68 @@ const uint ANGE_NO_WORLD_BOUNCE = 8u;
 const uint ANGE_NO_VOXEL_VISIBILITY = 16u;
 const uint ANGE_NO_CONTACT_SHADOW = 32u;
 
+#ifdef ANGE_TILE_LIGHTING_PASS
+// Matches RenderAngeUnified::TileViewFeature.
+const uint TILE_DIRECTIONAL_SHADOWS = 1u << 0;
+const uint TILE_AREA_TEXTURE = 1u << 1;
+const uint TILE_WORLD_REFLECTIONS = 1u << 2;
+const uint TILE_NATIVE_HEIGHT_FOG = 1u << 3;
+const uint TILE_SKIP_EMPTY_BLEND = 1u << 4;
+const uint TILE_HAS_FOLIAGE = 1u << 5;
+const uint TILE_CONTACT_SHADOWS = 1u << 6;
+const uint TILE_CAPSULE_AO = 1u << 7;
+const uint TILE_EARLY_STENCIL = 1u << 8;
+const uint TILE_HAS_CLEARCOAT = 1u << 9;
+const uint TILE_HAS_CHARACTER = 1u << 10;
+const uint TILE_AERIAL_PERSPECTIVE = 1u << 11;
+const uint TILE_SDSM_ACTIVE = 1u << 12;
+const uint TILE_WORLD_GI = 1u << 13;
+const uint TILE_VOXEL_LOBE_C0 = 1u << 14;
+const uint TILE_SCREEN_GI = 1u << 15;
+const uint TILE_SKY_CAPTURE_BLEND = 1u << 16;
+const uint TILE_NO_DEBUG_DISABLED = 1u << 17;
+layout(constant_id = 4) const uint tile_view_features = 0x1FE2Fu;
+
+bool ange_lighting_disabled(uint mask) {
+	return ((tile_view_features & TILE_NO_DEBUG_DISABLED) == 0u) && ((uint(ange_unified.gi_cascade_scroll_offset[0].z) & mask) == mask);
+}
+
+bool ange_sdsm_active() {
+	return (tile_view_features & TILE_SDSM_ACTIVE) != 0u;
+}
+
+bool ange_world_gi_enabled() {
+	return (tile_view_features & TILE_WORLD_GI) != 0u;
+}
+
+bool ange_voxel_lobe_c0_enabled() {
+	return (tile_view_features & TILE_VOXEL_LOBE_C0) != 0u;
+}
+
+bool ange_screen_gi_enabled() {
+	return (tile_view_features & TILE_SCREEN_GI) != 0u;
+}
+#else
 bool ange_lighting_disabled(uint mask) {
 	return (uint(ange_unified.gi_cascade_scroll_offset[0].z) & mask) == mask;
 }
+
+bool ange_sdsm_active() {
+	return ange_unified.sdsm_active > 0.5;
+}
+
+bool ange_world_gi_enabled() {
+	return ange_unified.gi_sky_ambient_top.w > 0.5;
+}
+
+bool ange_voxel_lobe_c0_enabled() {
+	return ange_unified.gi_cascade_scroll_offset[0].x > 0.5;
+}
+
+bool ange_screen_gi_enabled() {
+	return !ange_lighting_disabled(ANGE_NO_SCREEN_AO | ANGE_NO_SCREEN_BOUNCE | ANGE_NO_SCREEN_BENT) && ange_unified.gi_sky_ambient_ground.w > 0.5;
+}
+#endif
 
 
 layout(set = 1, binding = 32) uniform texture3D gi_irradiance_l0;
@@ -513,11 +580,12 @@ layout(set = 2, binding = 0, std430) restrict readonly buffer Transforms {
 transforms;
 #endif
 
-// 10+10-bit octahedral unit normal packing/unpacking (0.09 deg angular precision):
+// 10+10-bit octahedral unit normal packing/unpacking (0.09 deg angular precision).
+// L1 normalization is scale-invariant (n / ||n||_1 == (n/||n||_2) / ||n/||n||_2||_1),
+// eliminating length(n) + sqrt + divide with algebraically identical output.
 vec2 ange_oct_pack_normal(vec3 n) {
-	float len_n = length(n);
-	vec3 u = (len_n > 1e-5) ? (n / len_n) : vec3(0.0, 0.0, 1.0);
-	u /= (abs(u.x) + abs(u.y) + abs(u.z));
+	float l1 = abs(n.x) + abs(n.y) + abs(n.z);
+	vec3 u = (l1 > 1e-5) ? (n / l1) : vec3(0.0, 0.0, 1.0);
 	vec2 oct = (u.z >= 0.0) ? u.xy : ((1.0 - abs(u.yx)) * vec2(u.x >= 0.0 ? 1.0 : -1.0, u.y >= 0.0 ? 1.0 : -1.0));
 	return clamp(oct * 0.5 + 0.5, vec2(0.0), vec2(1.0));
 }

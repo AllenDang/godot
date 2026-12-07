@@ -86,6 +86,10 @@ layout(std140, set = 0, binding = 12) uniform ResolveParamsUbo {
     vec4 rvt_ly5;
     uvec4 rvt_meta;
     vec4 tone_map_origin_and_inv;
+    vec4 bounce_gi_lut[8];
+    vec4 sun_dir_view_and_inv_ext;
+    vec4 sun_radiance_pi_and_inv_y;
+    vec4 world_up_view_and_pad;
 #ifndef FLORA_HAS_LOCAL_LIGHTS
 #define FLORA_HAS_LOCAL_LIGHTS 1
 #endif
@@ -495,7 +499,26 @@ vec3 apply_terrain_grass_tuft_shaping(vec3 lp, vec2 uv, vec2 root_xz) {
 }
 #endif
 
+#ifndef FLORA_HAS_TERRAIN_SHADOW
+#define FLORA_HAS_TERRAIN_SHADOW 1
+#endif
+
+vec4 sample_flora_bounce_gi(vec3 world_pos) {
+    vec2 b_xz = (world_pos.xz - pc.bounce_origin_and_ext.xy) * pc.sun_dir_view_and_inv_ext.w + 0.5;
+    float b_y = (world_pos.y - pc.sun_color_and_base_y.w) * pc.sun_radiance_pi_and_inv_y.w;
+    if (b_xz.x < 0.0 || b_xz.x > 1.0 || b_xz.y < 0.0 || b_xz.y > 1.0 || b_y < 0.0 || b_y > 1.0) {
+        return vec4(0.0, 0.0, 0.0, 1.0);
+    }
+    float ty = clamp(b_y * 8.0 - 0.5, 0.0, 7.0);
+    int i0 = int(floor(ty));
+    int i1 = min(i0 + 1, 7);
+    return mix(pc.bounce_gi_lut[i0], pc.bounce_gi_lut[i1], ty - float(i0));
+}
+
 float sample_long_range_terrain_shadow(vec3 world_pos) {
+#if !FLORA_HAS_TERRAIN_SHADOW
+    return 1.0;
+#else
     if (pc.terrain_shadow_params.w < 0.5) {
         return 1.0;
     }
@@ -526,6 +549,7 @@ float sample_long_range_terrain_shadow(vec3 world_pos) {
         step_len *= 1.8;
     }
     return 1.0;
+#endif
 }
 
 vec3 rvt_decode_normal(vec2 enc) {
@@ -660,11 +684,8 @@ float sample_single_cascade_pcf_fast(
     float slope_tan = min(sqrt(max(1.0 - cos_sun * cos_sun, 0.0)) / cos_sun, 2.2);
     vec3 sun_bias = sun_dir * (texel_world * (1.25 + 0.85 * slope_tan));
 
-    vec4 sc = sun_vp * vec4(world_pos + n_bias + sun_bias, 1.0);
-    if (abs(sc.w) < 1e-6) {
-        return 1.0;
-    }
-    vec3 ndc = sc.xyz / sc.w;
+    // Directional sun_view_proj cascades are strictly orthographic (w === 1.0).
+    vec3 ndc = (sun_vp * vec4(world_pos + n_bias + sun_bias, 1.0)).xyz;
     vec2 suv = ndc.xy * 0.5 + 0.5;
     vec2 pad = pc.shadow_atlas_inv_size.xy * 1.5;
     vec2 uv_min = rect.xy + pad;
@@ -695,45 +716,41 @@ float sample_single_cascade_pcf_fast(
 }
 
 float sample_directional_csm_shadow(ivec2 px, vec3 world_pos, vec3 geo_n) {
-    float terrain_sh = sample_long_range_terrain_shadow(world_pos);
     if (pc.prev_time_and_flags.y < 0.5) {
-        return terrain_sh;
+        return sample_long_range_terrain_shadow(world_pos);
     }
     int num_cascades = clamp(int(pc.prev_time_and_flags.z + 0.5), 1, 4);
 
-    // Direct Cascade 0 interior fast-path avoids dynamic cascade switch & cascade-1 load.
-    vec4 sc0 = pc.sun_view_proj[0] * vec4(world_pos, 1.0);
-    if (abs(sc0.w) >= 1e-6) {
-        vec3 ndc0 = sc0.xyz / sc0.w;
-        float edge0 = max(abs(ndc0.x), abs(ndc0.y));
-        if (edge0 < 0.80 && ndc0.z >= -0.02 && ndc0.z <= 1.02) {
-            float ign = fract(52.9829189 * fract(dot(vec2(px) + vec2(pc.sky_ambient.w * 5.588238), vec2(0.06711056, 0.00583715)))) * 6.28318530718;
-            float s0 = sample_single_cascade_pcf_fast(
-                0, pc.sun_view_proj[0], pc.shadow_atlas_rect[0], pc.shadow_cascade_texel.x,
-                world_pos, geo_n, cos(ign), sin(ign));
-            return min(terrain_sh, s0);
+    // Direct Cascade 0 interior fast-path (orthographic w === 1.0; avoids dynamic
+    // cascade switch, cascade-1 load, and skips terrain horizon march when s0 <= 0.28).
+    vec3 ndc0 = (pc.sun_view_proj[0] * vec4(world_pos, 1.0)).xyz;
+    float edge0 = max(abs(ndc0.x), abs(ndc0.y));
+    bool c0_z_valid = (ndc0.z >= -0.02 && ndc0.z <= 1.02);
+    if (edge0 < 0.80 && c0_z_valid) {
+        float ign = fract(52.9829189 * fract(dot(vec2(px) + vec2(pc.sky_ambient.w * 5.588238), vec2(0.06711056, 0.00583715)))) * 6.28318530718;
+        float s0 = sample_single_cascade_pcf_fast(
+            0, pc.sun_view_proj[0], pc.shadow_atlas_rect[0], pc.shadow_cascade_texel.x,
+            world_pos, geo_n, cos(ign), sin(ign));
+#if FLORA_HAS_TERRAIN_SHADOW
+        if (s0 <= 0.28) {
+            return s0;
         }
+        return min(sample_long_range_terrain_shadow(world_pos), s0);
+#else
+        return s0;
+#endif
     }
 
     int chosen = -1;
     float chosen_edge = 0.0;
     mat4 chosen_vp = pc.sun_view_proj[0];
-    if (abs(sc0.w) >= 1e-6) {
-        vec3 ndc0 = sc0.xyz / sc0.w;
-        float edge0 = max(abs(ndc0.x), abs(ndc0.y));
-        if (edge0 < 0.97 && ndc0.z >= -0.02 && ndc0.z <= 1.02) {
-            chosen = 0;
-            chosen_edge = edge0;
-        }
-    }
-    if (chosen < 0) {
+    if (edge0 < 0.97 && c0_z_valid) {
+        chosen = 0;
+        chosen_edge = edge0;
+    } else {
         for (int c = 1; c < num_cascades; c++) {
             mat4 vp = load_sun_view_proj(c);
-            vec4 sc = vp * vec4(world_pos, 1.0);
-            if (abs(sc.w) < 1e-6) {
-                continue;
-            }
-            vec3 ndc = sc.xyz / sc.w;
+            vec3 ndc = (vp * vec4(world_pos, 1.0)).xyz;
             float edge = max(abs(ndc.x), abs(ndc.y));
             if (edge < 0.97 && ndc.z >= -0.02 && ndc.z <= 1.02) {
                 chosen = c;
@@ -744,7 +761,7 @@ float sample_directional_csm_shadow(ivec2 px, vec3 world_pos, vec3 geo_n) {
         }
     }
     if (chosen < 0) {
-        return terrain_sh;
+        return sample_long_range_terrain_shadow(world_pos);
     }
 
     float ign = fract(52.9829189 * fract(dot(vec2(px) + vec2(pc.sky_ambient.w * 5.588238), vec2(0.06711056, 0.00583715)))) * 6.28318530718;
@@ -757,8 +774,7 @@ float sample_directional_csm_shadow(ivec2 px, vec3 world_pos, vec3 geo_n) {
         float t_blend = smoothstep(0.80, 0.97, chosen_edge);
         if (chosen + 1 < num_cascades) {
             mat4 vp_next = load_sun_view_proj(chosen + 1);
-            vec4 sc_next = vp_next * vec4(world_pos, 1.0);
-            vec3 ndc_next = sc_next.xyz / max(abs(sc_next.w), 1e-6);
+            vec3 ndc_next = (vp_next * vec4(world_pos, 1.0)).xyz;
             if (max(abs(ndc_next.x), abs(ndc_next.y)) < 0.98 && ndc_next.z >= -0.02 && ndc_next.z <= 1.02) {
                 float s1 = sample_single_cascade_pcf_fast(
                     chosen + 1, vp_next, load_shadow_atlas_rect(chosen + 1), load_shadow_cascade_texel(chosen + 1),
@@ -766,11 +782,19 @@ float sample_directional_csm_shadow(ivec2 px, vec3 world_pos, vec3 geo_n) {
                 s0 = mix(s0, s1, t_blend);
             }
         } else {
+            float terrain_sh = sample_long_range_terrain_shadow(world_pos);
             s0 = mix(s0, terrain_sh, t_blend);
             return min(terrain_sh, s0);
         }
     }
-    return min(terrain_sh, s0);
+#if FLORA_HAS_TERRAIN_SHADOW
+    if (s0 <= 0.28) {
+        return s0;
+    }
+    return min(sample_long_range_terrain_shadow(world_pos), s0);
+#else
+    return s0;
+#endif
 }
 
 #ifdef FLORA_CUSTOM_BUCKET
@@ -864,7 +888,7 @@ void evaluate_flora_pixel_alpha(ivec2 px, uint vis_id, out vec3 out_hdr, out vec
         wpos_v[k] = uintBitsToFloat(vd0.xyz);
         uv_v[k] = unpackHalf2x16(vd0.w);
         nrm_v[k] = uintBitsToFloat(vd1.xyz);
-        _FloraVaryings cv_var = _flora_unpack_vvar(nrm_v[k], vd1.w, vd2);
+        _FloraVaryings cv_var = _flora_unpack_vvar(wpos_v[k], nrm_v[k], vd1.w, vd2);
         if (k == 0) custom_var_v0 = cv_var;
         else if (k == 1) custom_var_v1 = cv_var;
         else custom_var_v2 = cv_var;
@@ -928,13 +952,7 @@ void evaluate_flora_pixel_alpha(ivec2 px, uint vis_id, out vec3 out_hdr, out vec
         shading_n, albedo, roughness, trans_rgb, cone_open, c_emission,
         custom_pbr_extra, out_alpha, custom_surf);
 
-    vec3 b_uvw;
-    b_uvw.xz = (world_pos.xz - pc.bounce_origin_and_ext.xy) / max(pc.bounce_origin_and_ext.z, 1.0) + 0.5;
-    b_uvw.y = (world_pos.y - pc.sun_color_and_base_y.w) / max(pc.bounce_origin_and_ext.w, 1.0);
-    vec4 bounce_gi = vec4(0.0, 0.0, 0.0, 1.0);
-    if (all(greaterThanEqual(b_uvw, vec3(0.0))) && all(lessThanEqual(b_uvw, vec3(1.0)))) {
-        bounce_gi = textureLod(u_bounce_vol, b_uvw, 0.0);
-    }
+    vec4 bounce_gi = sample_flora_bounce_gi(world_pos);
     float shadow_vis = sample_directional_csm_shadow(px, world_pos, shadow_geo_n);
     out_hdr = _flora_eval_custom_light(world_pos, shadow_vis, bounce_gi, custom_surf);
     out_vel = vec2(0.0);
@@ -1563,14 +1581,8 @@ void evaluate_flora_pixel_alpha(ivec2 px, uint vis_id, out vec3 out_hdr, out vec
         thickness = 1.4;
     }
 
-    // Sample 32x8x32 Canopy Bounce GI volume.
-    vec3 b_uvw;
-    b_uvw.xz = (world_pos.xz - pc.bounce_origin_and_ext.xy) / max(pc.bounce_origin_and_ext.z, 1.0) + 0.5;
-    b_uvw.y = (world_pos.y - pc.sun_color_and_base_y.w) / max(pc.bounce_origin_and_ext.w, 1.0);
-    vec4 bounce_gi = vec4(0.0, 0.0, 0.0, 1.0);
-    if (all(greaterThanEqual(b_uvw, vec3(0.0))) && all(lessThanEqual(b_uvw, vec3(1.0)))) {
-        bounce_gi = textureLod(u_bounce_vol, b_uvw, 0.0);
-    }
+    // Sample 8-entry CPU-computed Canopy Bounce GI LUT (mathematically identical to 32x8x32 3D volume).
+    vec4 bounce_gi = sample_flora_bounce_gi(world_pos);
 
     // Native 4-cascade Directional Shadow Atlas PCF + long-range terrain heightfield shadow.
     float shadow_vis = sample_directional_csm_shadow(px, world_pos, shadow_geo_n);
@@ -1725,6 +1737,10 @@ layout(std140, set = 0, binding = 12) uniform ResolveParamsUbo {
     vec4 rvt_ly5;
     uvec4 rvt_meta;               // x = ready_mask, y = active_flag, z = default_tone_layer, w = 0
     vec4 tone_map_origin_and_inv; // xy = origin_xz, zw = 1.0 / span_xz
+    vec4 bounce_gi_lut[8];        // 8-entry vertical Canopy Bounce GI LUT (exact match to 32x8x32 volume)
+    vec4 sun_dir_view_and_inv_ext;  // xyz = normalize(view_rot * sun_dir), w = 1.0 / bounce_ext_xz
+    vec4 sun_radiance_pi_and_inv_y; // rgb = sun_color * sun_energy * PI, w = 1.0 / bounce_ext_y
+    vec4 world_up_view_and_pad;   // xyz = row1(inv_view_rot) = view-space world up, w = 0
 #ifndef FLORA_HAS_LOCAL_LIGHTS
 #define FLORA_HAS_LOCAL_LIGHTS 1
 #endif
@@ -1874,11 +1890,14 @@ vec3 shade_flora_surface_pbr(
         float ndh = max(dot(n, h), 0.0);
         float denom_s = ndh * ndh * (a2 - 1.0) + 1.0;
         float d_ggx = a2 / max(3.14159265 * denom_s * denom_s, 1e-4);
-        vec3 fresnel = f0_rgb + (vec3(1.0) - f0_rgb) * pow(1.0 - max(dot(v, h), 0.0), 5.0);
+        float f_om = 1.0 - max(dot(v, h), 0.0);
+        float f_om2 = f_om * f_om;
+        vec3 fresnel = f0_rgb + (vec3(1.0) - f0_rgb) * (f_om2 * f_om2 * f_om);
         spec_rgb = min(fresnel * (d_ggx * 0.20), vec3(1.8)) * ndl;
     }
     float ndv = max(dot(n, v), 0.02);
-    float grazing_velvet = pow(1.0 - ndv, 3.0) * velvet_strength;
+    float om_ndv = 1.0 - ndv;
+    float grazing_velvet = (om_ndv * om_ndv * om_ndv) * velvet_strength;
     vec3 rim_rgb = (rim > 1e-4)
         ? (pow(max(1e-4, 1.0 - ndv), max(0.0, (1.0 - roughness) * 16.0)) * rim * mix(vec3(1.0), base_albedo, rim_tint))
         : vec3(0.0);
@@ -1920,7 +1939,9 @@ vec3 shade_flora_surface_pbr(
             float l_ndh = max(dot(n, lh), 0.0);
             float denom_l = l_ndh * l_ndh * (a2 - 1.0) + 1.0;
             float d_l = a2 / max(3.14159265 * denom_l * denom_l, 1e-4);
-            vec3 f_l = f0_rgb + (vec3(1.0) - f0_rgb) * pow(1.0 - max(dot(v, lh), 0.0), 5.0);
+            float fl_om = 1.0 - max(dot(v, lh), 0.0);
+            float fl_om2 = fl_om * fl_om;
+            vec3 f_l = f0_rgb + (vec3(1.0) - f0_rgb) * (fl_om2 * fl_om2 * fl_om);
             l_spec = min(f_l * (d_l * 0.20), vec3(1.8)) * l_ndl;
         }
         vec3 l_trans = vec3(0.0);
@@ -1943,11 +1964,13 @@ vec3 shade_flora_surface_pbr(
     indirect_lit += sky_ambient * grazing_velvet * ambient_occl * 0.14;
 
     vec3 hdr = direct_lit + transmitted + indirect_lit + emission_rgb;
+#if !defined(FLORA_SKIP_INLINE_FOG) || !FLORA_SKIP_INLINE_FOG
     if (fog_color_density.w > 1e-6) {
         float dist = length(cam_pos - world_pos);
         float fog_f = 1.0 - exp(-dist * fog_color_density.w);
         hdr = mix(hdr, fog_color_density.rgb, clamp(fog_f, 0.0, 1.0));
     }
+#endif
     return max(hdr, vec3(0.0));
 }
 #endif
@@ -2005,6 +2028,17 @@ shared uint s_min_x;
 shared uint s_min_y;
 shared uint s_max_x;
 shared uint s_max_y;
+shared uint s_inst_idx;
+shared uint s_tri_ofs;
+shared uint s_vbase;
+shared uint s_vtx_stride;
+shared uint s_has_ext_vtx;
+shared float s_inst_tint;
+shared vec3 s_ch_min;
+shared vec3 s_ch_ext;
+shared vec4 s_inst_custom;
+shared mat3 s_inst_rot;
+shared mat4 s_model_mat;
 
 void main() {
     uint wg = gl_WorkGroupID.x;
@@ -2021,33 +2055,45 @@ void main() {
         return;
     }
     uint lv = gl_LocalInvocationID.x;
-    uint local_work = u_buckets.data[b_first + wg];
-    uint payload = epc.work_base + local_work;
-
-    VisibleWorkItemGpu item = u_vis_work.items[payload];
-    ClusterHeaderGpu ch = u_clusters.clusters[item.resource_index];
-    uint iofs_and_cnt = floatBitsToUint(ch.ext_and_iofs.w);
-    uint tri_ofs = iofs_and_cnt & 0xFFFFFFu;
-    bool has_ext_vtx = (ch.cone_and_flags.z & (1u << 14u)) != 0u;
-    uint vtx_stride = has_ext_vtx ? 6u : 4u;
-    uint vbase = floatBitsToUint(ch.min_and_vofs.w);
-
-    uvec4 raw_inst = u_inst_anim.data[item.instance_index];
-    vec3 inst_pos = uintBitsToFloat(raw_inst.xyz);
-    mat3 inst_rot = unpack_flora_basis(raw_inst.w & 0xFFFFu);
-    vec2 sc2 = unpack_flora_scales(raw_inst.w);
-    mat4 custom_model_mat = mat4(
-        vec4(inst_rot[0] * sc2.x, 0.0),
-        vec4(inst_rot[1] * sc2.y, 0.0),
-        vec4(inst_rot[2] * sc2.x, 0.0),
-        vec4(inst_pos, 1.0));
-    float inst_tint = float((item.species_and_flags >> 16u) & 0x3Fu) * (1.0 / 63.0);
-    float rank_01 = float((item.species_and_flags >> 24u) & 0xFFu) * (1.0 / 255.0);
-    float phase_01 = clamp(abs(unpackHalf2x16(item.pivot_state_offset).y) - 0.01, 0.0, 1.0);
-    vec4 custom_inst_custom = vec4(phase_01, inst_tint, rank_01, sc2.x);
-
     uint cbase = cache_slot * epc.cluster_vec4s;
     if (lv == 0u) {
+        uint local_work = u_buckets.data[b_first + wg];
+        uint payload = epc.work_base + local_work;
+
+        VisibleWorkItemGpu item = u_vis_work.items[payload];
+        ClusterHeaderGpu ch = u_clusters.clusters[item.resource_index];
+        uint iofs_and_cnt = floatBitsToUint(ch.ext_and_iofs.w);
+        uint tri_ofs = iofs_and_cnt & 0xFFFFFFu;
+        uint has_ext_vtx = ((ch.cone_and_flags.z & (1u << 14u)) != 0u) ? 1u : 0u;
+        uint vtx_stride = (has_ext_vtx != 0u) ? 6u : 4u;
+        uint vbase = floatBitsToUint(ch.min_and_vofs.w);
+
+        uvec4 raw_inst = u_inst_anim.data[item.instance_index];
+        vec3 inst_pos = uintBitsToFloat(raw_inst.xyz);
+        mat3 inst_rot = unpack_flora_basis(raw_inst.w & 0xFFFFu);
+        vec2 sc2 = unpack_flora_scales(raw_inst.w);
+        mat4 custom_model_mat = mat4(
+            vec4(inst_rot[0] * sc2.x, 0.0),
+            vec4(inst_rot[1] * sc2.y, 0.0),
+            vec4(inst_rot[2] * sc2.x, 0.0),
+            vec4(inst_pos, 1.0));
+        float inst_tint = float((item.species_and_flags >> 16u) & 0x3Fu) * (1.0 / 63.0);
+        float rank_01 = float((item.species_and_flags >> 24u) & 0xFFu) * (1.0 / 255.0);
+        float phase_01 = clamp(abs(unpackHalf2x16(item.pivot_state_offset).y) - 0.01, 0.0, 1.0);
+        vec4 custom_inst_custom = vec4(phase_01, inst_tint, rank_01, sc2.x);
+
+        s_inst_idx = item.instance_index;
+        s_tri_ofs = tri_ofs;
+        s_vbase = vbase;
+        s_vtx_stride = vtx_stride;
+        s_has_ext_vtx = has_ext_vtx;
+        s_inst_tint = inst_tint;
+        s_ch_min = ch.min_and_vofs.xyz;
+        s_ch_ext = ch.ext_and_iofs.xyz;
+        s_inst_custom = custom_inst_custom;
+        s_inst_rot = inst_rot;
+        s_model_mat = custom_model_mat;
+
         s_min_x = 0xFFFFFFFFu;
         s_min_y = 0xFFFFFFFFu;
         s_max_x = 0u;
@@ -2063,8 +2109,10 @@ void main() {
     }
     barrier();
 
-    uint idx_base = vbase + lv * vtx_stride;
-    if (idx_base + vtx_stride <= tri_ofs) {
+    uint vtx_stride = s_vtx_stride;
+    uint idx_base = s_vbase + lv * vtx_stride;
+    if (idx_base + vtx_stride <= s_tri_ofs) {
+        bool has_ext_vtx = (s_has_ext_vtx != 0u);
         uint w0 = u_cluster_geom.words[idx_base + 0u];
         uint w1 = u_cluster_geom.words[idx_base + 1u];
         uint w2 = u_cluster_geom.words[idx_base + 2u];
@@ -2075,12 +2123,12 @@ void main() {
 #else
         vec2 v_uv2 = vec2(0.0);
 #endif
-        vec3 lp = ch.min_and_vofs.xyz + q_pos * ch.ext_and_iofs.xyz;
+        vec3 lp = s_ch_min + q_pos * s_ch_ext;
         vec3 ln = unpack_oct_normal16(w2 & 0xFFFFu);
 #if _FLORA_CUSTOM_READS_COLOR
         vec4 v_col = has_ext_vtx
             ? unpackUnorm4x8(u_cluster_geom.words[idx_base + 4u])
-            : vec4(float((w2 >> 16u) & 0xFFu) * (1.0 / 255.0), inst_tint, float((w2 >> 24u) & 0xFFu) * (1.0 / 255.0), 1.0);
+            : vec4(float((w2 >> 16u) & 0xFFu) * (1.0 / 255.0), s_inst_tint, float((w2 >> 24u) & 0xFFu) * (1.0 / 255.0), 1.0);
 #else
         vec4 v_col = vec4(1.0);
 #endif
@@ -2096,7 +2144,7 @@ void main() {
         vec3 cv_n;
         _FloraVaryings cv_var;
         _flora_eval_custom_vertex(
-            int(item.instance_index), custom_inst_custom, custom_model_mat, inst_rot,
+            int(s_inst_idx), s_inst_custom, s_model_mat, s_inst_rot,
             pc.view_matrix, pc.inv_view_matrix, pc.proj_matrix,
             pc.cam_pos_and_time.xyz, pc.viewport_and_inv.xy, pc.cam_pos_and_time.w,
             lp, ln, lt, lb_t, v_uv, v_uv2, v_col, cv_w, cv_n, cv_var);

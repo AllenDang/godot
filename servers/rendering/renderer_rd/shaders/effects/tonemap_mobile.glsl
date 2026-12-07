@@ -170,6 +170,17 @@ vec3 allenwp_curve(vec3 x) {
 	float awp_slope = params.tonemapper_params.z;
 	float awp_w = params.tonemapper_params.w;
 
+	// Fast paths for coherent bright/sky (>= 0.18, skip 3x pow) and dark (< 0.18, skip shoulder) waves.
+	if (all(greaterThanEqual(x, vec3(awp_crossover_point)))) {
+		vec3 s = x - awp_crossover_point;
+		vec3 slope_s = awp_slope * s;
+		return slope_s * (1.0 + s / awp_w) / (1.0 + (slope_s / awp_shoulder_max)) + awp_crossover_point;
+	}
+	if (all(lessThan(x, vec3(awp_crossover_point)))) {
+		vec3 t = pow(x, vec3(awp_contrast));
+		return t / (t + awp_toe_a);
+	}
+
 	// Reinhard-like shoulder:
 	vec3 s = x - awp_crossover_point;
 	vec3 slope_s = awp_slope * s;
@@ -415,11 +426,14 @@ vec3 do_fxaa(vec3 color, float exposure, vec2 uv_interp) {
 	const int ITERATIONS = 12;
 	const float SUBPIXEL_QUALITY = 0.75;
 
+	float exp_lum = exposure * params.luminance_multiplier;
+	vec3 luma_w = vec3(0.299, 0.587, 0.114) * exp_lum;
+
 #ifdef USE_MULTIVIEW
-	float lumaUp = rgb2luma(textureLodOffset(source_color, vec3(uv_interp, ViewIndex), 0.0, ivec2(0, 1)).xyz * exposure * params.luminance_multiplier);
-	float lumaDown = rgb2luma(textureLodOffset(source_color, vec3(uv_interp, ViewIndex), 0.0, ivec2(0, -1)).xyz * exposure * params.luminance_multiplier);
-	float lumaLeft = rgb2luma(textureLodOffset(source_color, vec3(uv_interp, ViewIndex), 0.0, ivec2(-1, 0)).xyz * exposure * params.luminance_multiplier);
-	float lumaRight = rgb2luma(textureLodOffset(source_color, vec3(uv_interp, ViewIndex), 0.0, ivec2(1, 0)).xyz * exposure * params.luminance_multiplier);
+	float lumaUp = sqrt(dot(textureLodOffset(source_color, vec3(uv_interp, ViewIndex), 0.0, ivec2(0, 1)).xyz, luma_w));
+	float lumaDown = sqrt(dot(textureLodOffset(source_color, vec3(uv_interp, ViewIndex), 0.0, ivec2(0, -1)).xyz, luma_w));
+	float lumaLeft = sqrt(dot(textureLodOffset(source_color, vec3(uv_interp, ViewIndex), 0.0, ivec2(-1, 0)).xyz, luma_w));
+	float lumaRight = sqrt(dot(textureLodOffset(source_color, vec3(uv_interp, ViewIndex), 0.0, ivec2(1, 0)).xyz, luma_w));
 
 	float lumaCenter = rgb2luma(color);
 
@@ -432,10 +446,10 @@ vec3 do_fxaa(vec3 color, float exposure, vec2 uv_interp) {
 		return color;
 	}
 
-	float lumaDownLeft = rgb2luma(textureLodOffset(source_color, vec3(uv_interp, ViewIndex), 0.0, ivec2(-1, -1)).xyz * exposure * params.luminance_multiplier);
-	float lumaUpRight = rgb2luma(textureLodOffset(source_color, vec3(uv_interp, ViewIndex), 0.0, ivec2(1, 1)).xyz * exposure * params.luminance_multiplier);
-	float lumaUpLeft = rgb2luma(textureLodOffset(source_color, vec3(uv_interp, ViewIndex), 0.0, ivec2(-1, 1)).xyz * exposure * params.luminance_multiplier);
-	float lumaDownRight = rgb2luma(textureLodOffset(source_color, vec3(uv_interp, ViewIndex), 0.0, ivec2(1, -1)).xyz * exposure * params.luminance_multiplier);
+	float lumaDownLeft = sqrt(dot(textureLodOffset(source_color, vec3(uv_interp, ViewIndex), 0.0, ivec2(-1, -1)).xyz, luma_w));
+	float lumaUpRight = sqrt(dot(textureLodOffset(source_color, vec3(uv_interp, ViewIndex), 0.0, ivec2(1, 1)).xyz, luma_w));
+	float lumaUpLeft = sqrt(dot(textureLodOffset(source_color, vec3(uv_interp, ViewIndex), 0.0, ivec2(-1, 1)).xyz, luma_w));
+	float lumaDownRight = sqrt(dot(textureLodOffset(source_color, vec3(uv_interp, ViewIndex), 0.0, ivec2(1, -1)).xyz, luma_w));
 
 	float lumaDownUp = lumaDown + lumaUp;
 	float lumaLeftRight = lumaLeft + lumaRight;
@@ -480,8 +494,8 @@ vec3 do_fxaa(vec3 color, float exposure, vec2 uv_interp) {
 	vec3 uv1 = vec3(currentUv - offset * QUALITY(0), ViewIndex);
 	vec3 uv2 = vec3(currentUv + offset * QUALITY(0), ViewIndex);
 
-	float lumaEnd1 = rgb2luma(textureLod(source_color, uv1, 0.0).xyz * exposure * params.luminance_multiplier);
-	float lumaEnd2 = rgb2luma(textureLod(source_color, uv2, 0.0).xyz * exposure * params.luminance_multiplier);
+	float lumaEnd1 = sqrt(dot(textureLod(source_color, uv1, 0.0).xyz, luma_w));
+	float lumaEnd2 = sqrt(dot(textureLod(source_color, uv2, 0.0).xyz, luma_w));
 	lumaEnd1 -= lumaLocalAverage;
 	lumaEnd2 -= lumaLocalAverage;
 
@@ -499,11 +513,11 @@ vec3 do_fxaa(vec3 color, float exposure, vec2 uv_interp) {
 	if (!reachedBoth) {
 		for (int i = 2; i < ITERATIONS; i++) {
 			if (!reached1) {
-				lumaEnd1 = rgb2luma(textureLod(source_color, uv1, 0.0).xyz * exposure * params.luminance_multiplier);
+				lumaEnd1 = sqrt(dot(textureLod(source_color, uv1, 0.0).xyz, luma_w));
 				lumaEnd1 = lumaEnd1 - lumaLocalAverage;
 			}
 			if (!reached2) {
-				lumaEnd2 = rgb2luma(textureLod(source_color, uv2, 0.0).xyz * exposure * params.luminance_multiplier);
+				lumaEnd2 = sqrt(dot(textureLod(source_color, uv2, 0.0).xyz, luma_w));
 				lumaEnd2 = lumaEnd2 - lumaLocalAverage;
 			}
 			reached1 = abs(lumaEnd1) >= gradientScaled;
@@ -556,14 +570,14 @@ vec3 do_fxaa(vec3 color, float exposure, vec2 uv_interp) {
 		finalUv.x += finalOffset * stepLength;
 	}
 
-	vec3 finalColor = textureLod(source_color, finalUv, 0.0).xyz * exposure * params.luminance_multiplier;
+	vec3 finalColor = textureLod(source_color, finalUv, 0.0).xyz * exp_lum;
 	return finalColor;
 
 #else
-	float lumaUp = rgb2luma(textureLodOffset(source_color, uv_interp, 0.0, ivec2(0, 1)).xyz * exposure * params.luminance_multiplier);
-	float lumaDown = rgb2luma(textureLodOffset(source_color, uv_interp, 0.0, ivec2(0, -1)).xyz * exposure * params.luminance_multiplier);
-	float lumaLeft = rgb2luma(textureLodOffset(source_color, uv_interp, 0.0, ivec2(-1, 0)).xyz * exposure * params.luminance_multiplier);
-	float lumaRight = rgb2luma(textureLodOffset(source_color, uv_interp, 0.0, ivec2(1, 0)).xyz * exposure * params.luminance_multiplier);
+	float lumaUp = sqrt(dot(textureLodOffset(source_color, uv_interp, 0.0, ivec2(0, 1)).xyz, luma_w));
+	float lumaDown = sqrt(dot(textureLodOffset(source_color, uv_interp, 0.0, ivec2(0, -1)).xyz, luma_w));
+	float lumaLeft = sqrt(dot(textureLodOffset(source_color, uv_interp, 0.0, ivec2(-1, 0)).xyz, luma_w));
+	float lumaRight = sqrt(dot(textureLodOffset(source_color, uv_interp, 0.0, ivec2(1, 0)).xyz, luma_w));
 
 	float lumaCenter = rgb2luma(color);
 
@@ -576,10 +590,10 @@ vec3 do_fxaa(vec3 color, float exposure, vec2 uv_interp) {
 		return color;
 	}
 
-	float lumaDownLeft = rgb2luma(textureLodOffset(source_color, uv_interp, 0.0, ivec2(-1, -1)).xyz * exposure * params.luminance_multiplier);
-	float lumaUpRight = rgb2luma(textureLodOffset(source_color, uv_interp, 0.0, ivec2(1, 1)).xyz * exposure * params.luminance_multiplier);
-	float lumaUpLeft = rgb2luma(textureLodOffset(source_color, uv_interp, 0.0, ivec2(-1, 1)).xyz * exposure * params.luminance_multiplier);
-	float lumaDownRight = rgb2luma(textureLodOffset(source_color, uv_interp, 0.0, ivec2(1, -1)).xyz * exposure * params.luminance_multiplier);
+	float lumaDownLeft = sqrt(dot(textureLodOffset(source_color, uv_interp, 0.0, ivec2(-1, -1)).xyz, luma_w));
+	float lumaUpRight = sqrt(dot(textureLodOffset(source_color, uv_interp, 0.0, ivec2(1, 1)).xyz, luma_w));
+	float lumaUpLeft = sqrt(dot(textureLodOffset(source_color, uv_interp, 0.0, ivec2(-1, 1)).xyz, luma_w));
+	float lumaDownRight = sqrt(dot(textureLodOffset(source_color, uv_interp, 0.0, ivec2(1, -1)).xyz, luma_w));
 
 	float lumaDownUp = lumaDown + lumaUp;
 	float lumaLeftRight = lumaLeft + lumaRight;
@@ -624,8 +638,8 @@ vec3 do_fxaa(vec3 color, float exposure, vec2 uv_interp) {
 	vec2 uv1 = currentUv - offset * QUALITY(0);
 	vec2 uv2 = currentUv + offset * QUALITY(0);
 
-	float lumaEnd1 = rgb2luma(textureLod(source_color, uv1, 0.0).xyz * exposure * params.luminance_multiplier);
-	float lumaEnd2 = rgb2luma(textureLod(source_color, uv2, 0.0).xyz * exposure * params.luminance_multiplier);
+	float lumaEnd1 = sqrt(dot(textureLod(source_color, uv1, 0.0).xyz, luma_w));
+	float lumaEnd2 = sqrt(dot(textureLod(source_color, uv2, 0.0).xyz, luma_w));
 	lumaEnd1 -= lumaLocalAverage;
 	lumaEnd2 -= lumaLocalAverage;
 
@@ -643,11 +657,11 @@ vec3 do_fxaa(vec3 color, float exposure, vec2 uv_interp) {
 	if (!reachedBoth) {
 		for (int i = 2; i < ITERATIONS; i++) {
 			if (!reached1) {
-				lumaEnd1 = rgb2luma(textureLod(source_color, uv1, 0.0).xyz * exposure * params.luminance_multiplier);
+				lumaEnd1 = sqrt(dot(textureLod(source_color, uv1, 0.0).xyz, luma_w));
 				lumaEnd1 = lumaEnd1 - lumaLocalAverage;
 			}
 			if (!reached2) {
-				lumaEnd2 = rgb2luma(textureLod(source_color, uv2, 0.0).xyz * exposure * params.luminance_multiplier);
+				lumaEnd2 = sqrt(dot(textureLod(source_color, uv2, 0.0).xyz, luma_w));
 				lumaEnd2 = lumaEnd2 - lumaLocalAverage;
 			}
 			reached1 = abs(lumaEnd1) >= gradientScaled;
@@ -700,7 +714,7 @@ vec3 do_fxaa(vec3 color, float exposure, vec2 uv_interp) {
 		finalUv.x += finalOffset * stepLength;
 	}
 
-	vec3 finalColor = textureLod(source_color, finalUv, 0.0).xyz * exposure * params.luminance_multiplier;
+	vec3 finalColor = textureLod(source_color, finalUv, 0.0).xyz * exp_lum;
 	return finalColor;
 
 #endif

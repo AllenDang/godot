@@ -89,14 +89,15 @@ void main() {
  ivec2 xy=ivec2(gl_FragCoord.xy);
 #ifdef MSAA_INPUT
  float raw=texelFetch(depth_tex,xy,gl_SampleID).r;
+ if(raw<=0.0000001) {discard;}
  float eligible=texelFetch(fog_mask,xy,gl_SampleID).r;
  vec2 uv=(vec2(xy)+gl_SamplePosition)*scene_data.screen_pixel_size;
 #else
  float raw=texelFetch(depth_tex,xy,0).r;
+ if(raw<=0.0000001) {discard;}
  float eligible=texelFetch(fog_mask,xy,0).r;
  vec2 uv=(vec2(xy)+0.5)*scene_data.screen_pixel_size;
 #endif
- if(raw<=0.0000001) {color=vec4(0,0,0,1);return;}
  vec4 h=pc.inv_proj*vec4(uv*2.0-1.0,raw,1.0);
  vec3 vertex=h.xyz/h.w;
  float visibility=ao_visibility(xy,uv,raw,vertex);
