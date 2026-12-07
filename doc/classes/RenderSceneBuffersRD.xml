@@ -104,6 +104,12 @@
 				If [param msaa] is [code]true[/code] and MSAA is enabled, this returns the MSAA variant of the buffer.
 			</description>
 		</method>
+		<method name="get_directional_shadow_texture" qualifiers="const">
+			<return type="RID" />
+			<description>
+				Returns the directional shadow atlas texture used for rendering 3D shadows, or an empty [RID] if unavailable.
+			</description>
+		</method>
 		<method name="get_flora_vis_layer">
 			<return type="RID" />
 			<param index="0" name="layer" type="int" />
