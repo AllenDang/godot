@@ -17,8 +17,8 @@ public:
 
 	public:
 		RID volumes[2];
-		RID uniform_buffer;
-		RID medium_buffer;
+		RID uniform_buffers[6];
+		int uniform_cursor = 0;
 		RID environment;
 		RID probe;
 		int capture_face = -1;
@@ -52,6 +52,8 @@ private:
 		float medium[32] = {};
 		Vector3 scale = Vector3(1, 1, 1);
 		Ref<Source> source;
+		RID medium_buffer;
+		uint64_t medium_buffer_revision = 0;
 		uint64_t revision = 0;
 		int64_t generation = 0;
 		bool enabled = false;

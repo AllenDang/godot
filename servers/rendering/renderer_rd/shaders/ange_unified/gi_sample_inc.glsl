@@ -76,7 +76,7 @@ void ange_sample_voxel_lobes(vec3 world_pos, vec3 world_normal, vec4 origin, out
 	aperture *= inv_weight;
 }
 
-bool ange_sample_gi_cascade(int cascade, vec3 world_pos, vec3 world_normal, out vec3 r_irradiance, out vec3 r_bent_normal, out float r_sky_vis, out float r_edge_fade, out vec4 r_aperture) {
+bool ange_sample_gi_cascade(int cascade, vec3 world_pos, vec3 world_normal, bool need_bent, out vec3 r_irradiance, out vec3 r_bent_normal, out float r_sky_vis, out float r_edge_fade, out vec4 r_aperture) {
 	r_aperture = vec4(0.0);
 	vec4 orig_inv = ange_unified.gi_cascade_origin_inv_step[cascade];
 	float spacing = ange_unified.gi_cascade_scroll_offset[cascade].w;
@@ -95,15 +95,6 @@ bool ange_sample_gi_cascade(int cascade, vec3 world_pos, vec3 world_normal, out 
 	float max_axis = max(max(norm_dist.x, norm_dist.y), norm_dist.z);
 	r_edge_fade = 1.0 - smoothstep(0.72, 0.94, max_axis);
 
-	vec3 uvw = vec3(grid_coord.x * (1.0 / 32.0), grid_coord.y * (1.0 / 16.0), (grid_coord.z + float(cascade) * 32.0) * (1.0 / 96.0));
-	vec4 l1_aniso = textureLod(sampler3D(gi_direction_l1, SAMPLER_LINEAR_CLAMP), uvw, 0.0);
-
-	vec3 dom_dir = l1_aniso.xyz;
-	float len_d = length(dom_dir);
-	dom_dir = (len_d > 1e-4) ? (dom_dir / len_d) : vec3(0.0, 1.0, 0.0);
-	float aniso = clamp(l1_aniso.w, 0.0, 1.0);
-
-	r_bent_normal = normalize(mix(world_normal, dom_dir, aniso * 0.52));
 	if (cascade == 0 && ange_voxel_lobe_c0_enabled()) {
 		// Six cosine-integrated irradiance/sky lobes. Sample inside the receiver's
 		// hemisphere so probes across a one-cell wall do not dominate the gather.
@@ -111,7 +102,27 @@ bool ange_sample_gi_cascade(int cascade, vec3 world_pos, vec3 world_normal, out 
 		ange_sample_voxel_lobes(world_pos, world_normal, orig_inv, incoming, r_aperture);
 		r_sky_vis = incoming.a;
 		r_irradiance = incoming.rgb;
+		if (need_bent) {
+			vec3 uvw = vec3(grid_coord.x * (1.0 / 32.0), grid_coord.y * (1.0 / 16.0), (grid_coord.z + float(cascade) * 32.0) * (1.0 / 96.0));
+			vec4 l1_aniso = textureLod(sampler3D(gi_direction_l1, SAMPLER_LINEAR_CLAMP), uvw, 0.0);
+			vec3 dom_dir = l1_aniso.xyz;
+			float len_d = length(dom_dir);
+			dom_dir = (len_d > 1e-4) ? (dom_dir / len_d) : vec3(0.0, 1.0, 0.0);
+			float aniso = clamp(l1_aniso.w, 0.0, 1.0);
+			r_bent_normal = normalize(mix(world_normal, dom_dir, aniso * 0.52));
+		} else {
+			r_bent_normal = world_normal;
+		}
 	} else {
+		vec3 uvw = vec3(grid_coord.x * (1.0 / 32.0), grid_coord.y * (1.0 / 16.0), (grid_coord.z + float(cascade) * 32.0) * (1.0 / 96.0));
+		vec4 l1_aniso = textureLod(sampler3D(gi_direction_l1, SAMPLER_LINEAR_CLAMP), uvw, 0.0);
+
+		vec3 dom_dir = l1_aniso.xyz;
+		float len_d = length(dom_dir);
+		dom_dir = (len_d > 1e-4) ? (dom_dir / len_d) : vec3(0.0, 1.0, 0.0);
+		float aniso = clamp(l1_aniso.w, 0.0, 1.0);
+
+		r_bent_normal = need_bent ? normalize(mix(world_normal, dom_dir, aniso * 0.52)) : world_normal;
 		vec4 l0_vis = textureLod(sampler3D(gi_irradiance_l0, SAMPLER_LINEAR_CLAMP), uvw, 0.0);
 		float dir_response = mix(1.0, 0.22 + 1.08 * clamp(dot(world_normal, dom_dir) * 0.5 + 0.5, 0.0, 1.0), aniso);
 		r_irradiance = l0_vis.rgb * dir_response;
@@ -272,6 +283,11 @@ void ange_evaluate_hybrid_gi(
 	float first_fade = 1.0;
 	bool hit = false;
 
+	// When screen GI bent-normal confidence == 1.0, world cascade bent_n is completely
+	// overwritten by mix(bent_n, screen_bent.xyz, 1.0) at line 328, so skip the 3D L1
+	// texture fetch and normalize on Cascade 0 voxel-lobe pixels.
+	bool need_bent = confidence < 1.0;
+
 #ifdef GL_EXT_control_flow_attributes
 	[[dont_unroll]]
 #endif
@@ -281,7 +297,7 @@ void ange_evaluate_hybrid_gi(
 		float c_vis;
 		float c_fade;
 		vec4 aperture;
-		if (!ange_sample_gi_cascade(c, world_pos, world_normal, c_irr, c_bn, c_vis, c_fade, aperture)) {
+		if (!ange_sample_gi_cascade(c, world_pos, world_normal, need_bent, c_irr, c_bn, c_vis, c_fade, aperture)) {
 			if (hit) {
 				break;
 			}
@@ -313,7 +329,9 @@ void ange_evaluate_hybrid_gi(
 		} else {
 			r_aperture.a *= first_fade;
 			world_irr = mix(c_irr, world_irr, first_fade);
-			bent_n = normalize(mix(c_bn, bent_n, first_fade));
+			if (need_bent) {
+				bent_n = normalize(mix(c_bn, bent_n, first_fade));
+			}
 			sky_vis = mix(c_vis, sky_vis, first_fade);
 			break;
 		}

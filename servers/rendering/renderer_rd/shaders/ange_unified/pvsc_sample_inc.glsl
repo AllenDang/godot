@@ -214,12 +214,17 @@ float ange_eval_directional_pssm_shadow(uint i, vec3 vertex, vec3 bias_normal, f
 
 	// The light buffer stores tan(angular diameter). Filter in terms of emitter radius.
 	// At the 90-degree endpoint, tan(pi/2) can round to either sign.
-	float diameter = abs(directional_lights.data[i].softshadow_angle);
-	float cone_radius = diameter / (1.0 + sqrt(1.0 + diameter * diameter)) * directional_lights.data[i].soft_shadow_scale;
+	float cone_radius = 0.0;
 	vec2 pcss_cs = vec2(1.0, 0.0);
-	if (sc_use_directional_soft_shadows() && cone_radius > 0.0) {
-		float ang = (ange_shadow_ign(gl_FragCoord.xy, taa_frame_count) - 0.5) * 0.5235988;
-		pcss_cs = vec2(cos(ang), sin(ang));
+	if (sc_use_directional_soft_shadows()) {
+		float diameter = abs(directional_lights.data[i].softshadow_angle);
+		if (diameter > 0.0) {
+			cone_radius = diameter / (1.0 + sqrt(1.0 + diameter * diameter)) * directional_lights.data[i].soft_shadow_scale;
+			if (cone_radius > 0.0) {
+				float ang = (ange_shadow_ign(gl_FragCoord.xy, taa_frame_count) - 0.5) * 0.5235988;
+				pcss_cs = vec2(cos(ang), sin(ang));
+			}
+		}
 	}
 
 	float shadow = ange_sample_directional_pcss(
@@ -288,12 +293,14 @@ float ange_eval_capsule_ambient_ao(vec3 world_pos, vec3 world_normal) {
 		float t_amb = clamp(dot(world_pos - a, seg) / seg_len2, 0.0, 1.0);
 		vec3 closest = a + seg * t_amb;
 		vec3 to_cap = closest - world_pos;
-		float dist = length(to_cap);
-		if (dist > rad * 3.5 || dist <= 1e-4) {
+		float d2 = dot(to_cap, to_cap);
+		float max_r = rad * 3.5;
+		if (d2 > max_r * max_r || d2 <= 1e-8) {
 			continue;
 		}
-		float ndotc = clamp(dot(world_normal, to_cap / dist), 0.0, 1.0);
-		float ratio = rad / max(dist, rad);
+		float inv_dist = inversesqrt(d2);
+		float ndotc = clamp(dot(world_normal, to_cap) * inv_dist, 0.0, 1.0);
+		float ratio = min(rad * inv_dist, 1.0);
 		float cap_ao = 1.0 - strength * 0.38 * ndotc * ratio * ratio * ratio;
 		amb_ao = min(amb_ao, clamp(cap_ao, 0.58, 1.0));
 	}

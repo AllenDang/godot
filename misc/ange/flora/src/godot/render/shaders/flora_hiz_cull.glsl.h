@@ -250,23 +250,22 @@ void main() {
 
 static constexpr const char *kFloraHizMipReduceGlsl = R"GLSL(#version 450
 
-layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+layout(local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
 
 layout(r32f, set = 0, binding = 0) uniform readonly image2D u_src_mip;
-layout(r32f, set = 0, binding = 1) uniform restrict writeonly image2D u_dst_mip;
+layout(r32f, set = 0, binding = 1) uniform restrict writeonly image2D u_dst1_mip;
+layout(r32f, set = 0, binding = 2) uniform restrict writeonly image2D u_dst2_mip;
 
 layout(push_constant, std430) uniform MipParams {
     ivec2 src_size;
-    ivec2 dst_size;
+    ivec2 dst1_size;
+    ivec2 dst2_size;
+    ivec2 pad;
 } pc;
 
-void main() {
-    ivec2 dst = ivec2(gl_GlobalInvocationID.xy);
-    if (dst.x >= pc.dst_size.x || dst.y >= pc.dst_size.y) {
-        return;
-    }
-    ivec2 base = dst * 2;
-    ivec2 max_s = pc.src_size - ivec2(1);
+shared float s_m1[17][17];
+
+float hiz_reduce8_src(ivec2 base, ivec2 max_s) {
     float d0 = imageLoad(u_src_mip, min(base + ivec2(0, 0), max_s)).r;
     float d1 = imageLoad(u_src_mip, min(base + ivec2(1, 0), max_s)).r;
     float d2 = imageLoad(u_src_mip, min(base + ivec2(0, 1), max_s)).r;
@@ -276,8 +275,49 @@ void main() {
     float d5 = imageLoad(u_src_mip, min(base + ivec2(2, 1), max_s)).r;
     float d6 = imageLoad(u_src_mip, min(base + ivec2(0, 2), max_s)).r;
     float d7 = imageLoad(u_src_mip, min(base + ivec2(1, 2), max_s)).r;
-    float d_min = min(min(min(d0, d1), min(d2, d3)), min(min(d4, d5), min(d6, d7)));
-    imageStore(u_dst_mip, dst, vec4(d_min));
+    return min(min(min(d0, d1), min(d2, d3)), min(min(d4, d5), min(d6, d7)));
+}
+
+void main() {
+    ivec2 max_s0 = pc.src_size - ivec2(1);
+    ivec2 max_s1 = pc.dst1_size - ivec2(1);
+    ivec2 wg_base = ivec2(gl_WorkGroupID.xy) * 16;
+    ivec2 lid = ivec2(gl_LocalInvocationID.xy);
+    ivec2 dst1 = wg_base + lid;
+
+    float m1 = hiz_reduce8_src(min(dst1, max_s1) * 2, max_s0);
+    s_m1[lid.y][lid.x] = m1;
+    if (dst1.x < pc.dst1_size.x && dst1.y < pc.dst1_size.y) {
+        imageStore(u_dst1_mip, dst1, vec4(m1));
+    }
+    if (lid.x == 0) {
+        s_m1[lid.y][16] = hiz_reduce8_src(min(wg_base + ivec2(16, lid.y), max_s1) * 2, max_s0);
+    }
+    if (lid.y == 0) {
+        s_m1[16][lid.x] = hiz_reduce8_src(min(wg_base + ivec2(lid.x, 16), max_s1) * 2, max_s0);
+    }
+    if (lid.x == 0 && lid.y == 0) {
+        s_m1[16][16] = hiz_reduce8_src(min(wg_base + ivec2(16, 16), max_s1) * 2, max_s0);
+    }
+    barrier();
+
+    if (lid.x < 8 && lid.y < 8) {
+        ivec2 dst2 = ivec2(gl_WorkGroupID.xy) * 8 + lid;
+        if (dst2.x < pc.dst2_size.x && dst2.y < pc.dst2_size.y) {
+            int bx = lid.x * 2;
+            int by = lid.y * 2;
+            float a0 = s_m1[by + 0][bx + 0];
+            float a1 = s_m1[by + 0][bx + 1];
+            float a2 = s_m1[by + 1][bx + 0];
+            float a3 = s_m1[by + 1][bx + 1];
+            float a4 = s_m1[by + 0][bx + 2];
+            float a5 = s_m1[by + 1][bx + 2];
+            float a6 = s_m1[by + 2][bx + 0];
+            float a7 = s_m1[by + 2][bx + 1];
+            float d_min = min(min(min(a0, a1), min(a2, a3)), min(min(a4, a5), min(a6, a7)));
+            imageStore(u_dst2_mip, dst2, vec4(d_min));
+        }
+    }
 }
 )GLSL";
 
@@ -906,7 +946,14 @@ vec4 load_thin_profile(uint idx) {
     }
 }
 
+shared uint s_surv_cnt;
+shared uint s_surv_base;
+shared uint s_vox_cnt;
+shared uint s_vox_base;
+shared uint s_max_gvtx;
+
 void main() {
+    uint lane = gl_LocalInvocationID.x;
     uint cell_slot = gl_WorkGroupID.x;
     uint cid = u_surviving_cells.cell_indices[cell_slot];
     vec4 mn = u_cells.cells[cid].min_and_ofs;
@@ -922,112 +969,214 @@ void main() {
     uint max_vis_cutouts = u_cull.max_limits_1.w;
     uint max_grass_cutouts = u_cull.max_limits_2.x;
     uint max_translucent = u_cull.max_limits_2.w;
+    uint max_surv_inst = u_cull.max_limits_1.z;
     uint cutout_work_base = max_vis_clusters + max_vis_voxels;
     uint grass_work_base = cutout_work_base + max_vis_cutouts;
     uint translucent_work_base = grass_work_base + max_grass_cutouts;
 
-    for (uint local_i = gl_LocalInvocationID.x; local_i < inst_cnt; local_i += 64u) {
-        uint inst_idx = inst_ofs + local_i;
-        uvec4 raw = u_instances.instances[inst_idx];
+    uint local_max_gvtx = 0u;
+    if (lane == 0u) {
+        s_max_gvtx = 0u;
+    }
 
-        uint pos_xy = raw.x;
-        uint pos_z_yaw = raw.y;
-        uint scale_sp = raw.z;
-        uint wind_rank = raw.w;
-
-        vec3 norm_pos = vec3(
-            float(pos_xy & 0xFFFFu),
-            float((pos_xy >> 16u) & 0xFFFFu),
-            float(pos_z_yaw & 0xFFFFu)) * (1.0 / 65535.0);
-        vec3 world_pos = mix(mn.xyz, mx.xyz, norm_pos);
-
-        uint yaw_tilt = (pos_z_yaw >> 16u) & 0xFFFFu;
-        mat3 inst_rot = unpack_flora_basis(yaw_tilt);
-        uint scale_tint = scale_sp & 0xFFFFu;
-        uint q_scale_xz = scale_tint & 0x3FFu;
-        uint q_scale_yr = (wind_rank >> 10u) & 0x3Fu;
-        float scale_xz = 0.10 + float(q_scale_xz) * (7.90 / 1023.0);
-        float scale_y = scale_xz * ((q_scale_yr == 0u) ? 1.0 : (0.40 + float(q_scale_yr - 1u) * (2.10 / 62.0)));
-        vec3 scale3 = vec3(scale_xz, scale_y, scale_xz);
-        float max_scale = max(scale_xz, scale_y);
-        uint species_id = (scale_sp >> 16u) & 0xFFFFu;
-
-        vec4 sp_min_and_rad = u_species_table.records[species_id].header.min_and_rad;
-        vec4 sp_max_and_lod0_px = u_species_table.records[species_id].header.max_and_lod0_px;
-        uvec4 sp_cluster_ranges = u_species_table.records[species_id].header.cluster_ranges;
-        uvec4 sp_shadow_and_vox = u_species_table.records[species_id].header.shadow_and_vox;
-        uint sp_shade_mode = u_species_table.records[species_id].material.tex_and_flags.y & 0xFFu;
-        vec3 sp_center = 0.5 * (sp_min_and_rad.xyz + sp_max_and_lod0_px.xyz) * scale3;
-        vec3 world_center = world_pos + (inst_rot * sp_center);
-        float world_rad = max(sp_min_and_rad.w * max_scale, 0.25);
-
-        float dist = max(length(world_center - u_cull.cam_pos_and_proj_scale.xyz), 0.5);
-        float rank_01 = float((wind_rank >> 16u) & 0xFFFFu) * (1.0 / 65535.0);
-        if (sp_shade_mode == 1u) {
-            float gf_end = clamp(thin_cfg.z, 16.0, 56.0);
-            float gf_start = min(thin_cfg.x, gf_end * 0.60);
-            if (dist > gf_end) {
-                continue;
-            }
-            float keep_prob = 1.0 - smoothstep(gf_start, gf_end, dist);
-            if (rank_01 > keep_prob) {
-                continue;
-            }
-        } else {
-            if (dist > thin_cfg.z) {
-                continue;
-            }
-            if (thin_cfg.w > 1e-4 && dist > thin_cfg.x) {
-                float t_thin = clamp((dist - thin_cfg.x) / max(thin_cfg.y - thin_cfg.x, 1.0), 0.0, 1.0);
-                float keep_prob = 1.0 - thin_cfg.w * (t_thin * t_thin);
-                if (rank_01 > keep_prob) {
-                    continue;
-                }
-            }
+    for (uint batch = 0u; batch < inst_cnt; batch += 64u) {
+        if (lane == 0u) {
+            s_surv_cnt = 0u;
+            s_vox_cnt = 0u;
         }
+        barrier();
 
-        bool in_frustum = sphere_in_frustum(world_center, world_rad);
-        bool cam_vis = in_frustum && !sphere_occluded(world_center, world_rad);
-        bool can_cast_shadow = (sp_shadow_and_vox.y > 0u) &&
-                               (dist < u_cull.dist_and_hiz_params.w + world_rad * 2.0) &&
-                               (in_frustum || sphere_can_cast_into_frustum(world_center, world_rad));
-        if (!cam_vis && !can_cast_shadow) {
-            continue;
-        }
+        uint local_i = batch + lane;
+        bool survived = false;
+        bool cam_vis = false;
+        bool is_voxel = false;
         uint cascade_hit_mask = 0u;
-        if (can_cast_shadow) {
-            uint active_mask = u_cull.cascade_meta.x;
-            if (active_mask == 0u) {
-                cascade_hit_mask = 0xFu;
+        vec3 world_pos = vec3(0.0);
+        mat3 inst_rot = mat3(1.0);
+        vec3 scale3 = vec3(1.0);
+        float max_scale = 1.0;
+        uint species_id = 0u;
+        uint yaw_tilt = 0u;
+        uint scale_tint = 0u;
+        uint q_scale_xz = 0u;
+        uint q_scale_yr = 0u;
+        uint wind_rank = 0u;
+        vec4 sp_min_and_rad = vec4(0.0);
+        vec4 sp_max_and_lod0_px = vec4(0.0);
+        uvec4 sp_cluster_ranges = uvec4(0u);
+        uvec4 sp_shadow_and_vox = uvec4(0u);
+        uint sp_shade_mode = 0u;
+        float world_rad = 0.25;
+        float dist = 0.5;
+        float proj_px = 0.0;
+
+        if (local_i < inst_cnt) {
+            uint inst_idx = inst_ofs + local_i;
+            uvec4 raw = u_instances.instances[inst_idx];
+
+            uint pos_xy = raw.x;
+            uint pos_z_yaw = raw.y;
+            uint scale_sp = raw.z;
+            wind_rank = raw.w;
+
+            vec3 norm_pos = vec3(
+                float(pos_xy & 0xFFFFu),
+                float((pos_xy >> 16u) & 0xFFFFu),
+                float(pos_z_yaw & 0xFFFFu)) * (1.0 / 65535.0);
+            world_pos = mix(mn.xyz, mx.xyz, norm_pos);
+
+            yaw_tilt = (pos_z_yaw >> 16u) & 0xFFFFu;
+            scale_tint = scale_sp & 0xFFFFu;
+            q_scale_xz = scale_tint & 0x3FFu;
+            q_scale_yr = (wind_rank >> 10u) & 0x3Fu;
+            float scale_xz = 0.10 + float(q_scale_xz) * (7.90 / 1023.0);
+            float scale_y = scale_xz * ((q_scale_yr == 0u) ? 1.0 : (0.40 + float(q_scale_yr - 1u) * (2.10 / 62.0)));
+            scale3 = vec3(scale_xz, scale_y, scale_xz);
+            max_scale = max(scale_xz, scale_y);
+            species_id = (scale_sp >> 16u) & 0xFFFFu;
+
+            sp_min_and_rad = u_species_table.records[species_id].header.min_and_rad;
+            sp_max_and_lod0_px = u_species_table.records[species_id].header.max_and_lod0_px;
+            sp_shade_mode = u_species_table.records[species_id].material.tex_and_flags.y & 0xFFu;
+            vec3 sp_center = 0.5 * (sp_min_and_rad.xyz + sp_max_and_lod0_px.xyz) * scale3;
+            float rank_01 = float((wind_rank >> 16u) & 0xFFFFu) * (1.0 / 65535.0);
+
+            // Conservative pre-basis distance & thinning reject (inst_rot is orthonormal,
+            // so |world_center - cam| >= |world_pos - cam| - |sp_center| always holds).
+            float dist_lo = max(length(world_pos - u_cull.cam_pos_and_proj_scale.xyz) - length(sp_center), 0.5);
+            bool maybe_alive = true;
+            if (sp_shade_mode == 1u) {
+                float gf_end = clamp(thin_cfg.z, 16.0, 56.0);
+                float gf_start = min(thin_cfg.x, gf_end * 0.60);
+                if (dist_lo > gf_end || rank_01 > (1.0 - smoothstep(gf_start, gf_end, dist_lo))) {
+                    maybe_alive = false;
+                }
             } else {
-                for (uint c = 0u; c < 4u; c++) {
-                    if ((active_mask & (1u << c)) == 0u) {
-                        continue;
+                if (dist_lo > thin_cfg.z) {
+                    maybe_alive = false;
+                } else if (thin_cfg.w > 1e-4 && dist_lo > thin_cfg.x) {
+                    float t_lo = clamp((dist_lo - thin_cfg.x) / max(thin_cfg.y - thin_cfg.x, 1.0), 0.0, 1.0);
+                    if (rank_01 > (1.0 - thin_cfg.w * (t_lo * t_lo))) {
+                        maybe_alive = false;
                     }
-                    if (!sphere_in_cascade_ortho(c, world_center, world_rad)) {
-                        continue;
+                }
+            }
+
+            if (maybe_alive) {
+                inst_rot = unpack_flora_basis(yaw_tilt);
+                sp_cluster_ranges = u_species_table.records[species_id].header.cluster_ranges;
+                sp_shadow_and_vox = u_species_table.records[species_id].header.shadow_and_vox;
+                vec3 world_center = world_pos + (inst_rot * sp_center);
+                world_rad = max(sp_min_and_rad.w * max_scale, 0.25);
+
+                dist = max(length(world_center - u_cull.cam_pos_and_proj_scale.xyz), 0.5);
+                bool dist_ok = true;
+                if (sp_shade_mode == 1u) {
+                    float gf_end = clamp(thin_cfg.z, 16.0, 56.0);
+                    float gf_start = min(thin_cfg.x, gf_end * 0.60);
+                    if (dist > gf_end) {
+                        dist_ok = false;
+                    } else {
+                        float keep_prob = 1.0 - smoothstep(gf_start, gf_end, dist);
+                        if (rank_01 > keep_prob) {
+                            dist_ok = false;
+                        }
                     }
-                    if (c == 0u && !shadow_footprint_visible_c0(world_center, world_rad)) {
-                        continue;
+                } else {
+                    if (dist > thin_cfg.z) {
+                        dist_ok = false;
+                    } else if (thin_cfg.w > 1e-4 && dist > thin_cfg.x) {
+                        float t_thin = clamp((dist - thin_cfg.x) / max(thin_cfg.y - thin_cfg.x, 1.0), 0.0, 1.0);
+                        float keep_prob = 1.0 - thin_cfg.w * (t_thin * t_thin);
+                        if (rank_01 > keep_prob) {
+                            dist_ok = false;
+                        }
                     }
-                    cascade_hit_mask |= (1u << c);
+                }
+
+                if (dist_ok) {
+                    bool in_frustum = sphere_in_frustum(world_center, world_rad);
+                    cam_vis = in_frustum && !sphere_occluded(world_center, world_rad);
+                    bool can_cast_shadow = (sp_shadow_and_vox.y > 0u) &&
+                                           (dist < u_cull.dist_and_hiz_params.w + world_rad * 2.0) &&
+                                           (in_frustum || sphere_can_cast_into_frustum(world_center, world_rad));
+                    if (cam_vis || can_cast_shadow) {
+                        if (can_cast_shadow) {
+                            uint active_mask = u_cull.cascade_meta.x;
+                            if (active_mask == 0u) {
+                                cascade_hit_mask = 0xFu;
+                            } else {
+                                for (uint c = 0u; c < 4u; c++) {
+                                    if ((active_mask & (1u << c)) == 0u) {
+                                        continue;
+                                    }
+                                    if (!sphere_in_cascade_ortho(c, world_center, world_rad)) {
+                                        continue;
+                                    }
+                                    if (c == 0u && !shadow_footprint_visible_c0(world_center, world_rad)) {
+                                        continue;
+                                    }
+                                    cascade_hit_mask |= (1u << c);
+                                }
+                            }
+                        }
+                        if (cam_vis || cascade_hit_mask != 0u) {
+                            survived = true;
+                        }
+                    }
                 }
             }
         }
-        if (!cam_vis && cascade_hit_mask == 0u) {
+
+        // Workgroup-coalesced surviving-instance slot allocation (1 global atomicAdd per 64-lane batch).
+        uint local_surv_slot = 0u;
+        if (survived) {
+            local_surv_slot = atomicAdd(s_surv_cnt, 1u);
+        }
+        barrier();
+        if (s_surv_cnt == 0u) {
+            continue;
+        }
+        if (lane == 0u) {
+            s_surv_base = atomicAdd(u_cmds.words[39], s_surv_cnt);
+            uint end_surv = s_surv_base + s_surv_cnt;
+            if (end_surv > (max_surv_inst >> 1u)) {
+                atomicMax(u_cmds.words[81], end_surv);
+            }
+            if (end_surv > max_surv_inst) {
+                atomicMin(u_cmds.words[39], max_surv_inst);
+            }
+        }
+        barrier();
+
+        uint surv_slot = s_surv_base + local_surv_slot;
+        bool emit_ok = survived && (surv_slot < max_surv_inst);
+        uint local_vox_slot = 0u;
+        if (emit_ok && cam_vis) {
+            proj_px = (world_rad * 2.0 * u_cull.cam_pos_and_proj_scale.w) / dist;
+            bool has_voxels = (sp_shadow_and_vox.w & 0xFFFFu) != 0u;
+            if (!(proj_px >= 18.0 || dist < 115.0 || !has_voxels) && proj_px >= 2.5) {
+                is_voxel = true;
+                local_vox_slot = atomicAdd(s_vox_cnt, 1u);
+            }
+        }
+        barrier();
+        if (lane == 0u && s_vox_cnt > 0u) {
+            s_vox_base = atomicAdd(u_cmds.words[21], s_vox_cnt);
+            uint end_vox = s_vox_base + s_vox_cnt;
+            if (end_vox > (max_vis_voxels >> 1u)) {
+                atomicMax(u_cmds.words[83], end_vox);
+            }
+            if (end_vox > max_vis_voxels) {
+                atomicMin(u_cmds.words[21], max_vis_voxels);
+            }
+        }
+        barrier();
+
+        if (!emit_ok) {
             continue;
         }
 
-        // Allocate compact surviving-instance slot instead of indexing by global world instance count!
-        uint max_surv_inst = u_cull.max_limits_1.z;
-        uint surv_slot = atomicAdd(u_cmds.words[39], 1u);
-        if (surv_slot >= (max_surv_inst >> 1u)) {
-            atomicMax(u_cmds.words[81], surv_slot + 1u);
-        }
-        if (surv_slot >= max_surv_inst) {
-            atomicMin(u_cmds.words[39], max_surv_inst);
-            continue;
-        }
         uint packed_ys = (yaw_tilt & 0xFFFFu) | (q_scale_xz << 16u) | (q_scale_yr << 26u);
         u_inst_anim.data[surv_slot] = uvec4(floatBitsToUint(world_pos), packed_ys);
 
@@ -1035,14 +1184,12 @@ void main() {
         // (0-slot analytical travelling wind wave for 100% of surviving trees & grass!).
         float phase_01 = float(wind_rank & 0x3FFu) * (1.0 / 1023.0);
         float sp_height = max(sp_max_and_lod0_px.y - min(sp_min_and_rad.y, 0.0), 0.35);
-        bool is_tuft = (sp_shade_mode == 1u) || (sp_height * scale_y < 1.8);
+        bool is_tuft = (sp_shade_mode == 1u) || (sp_height * scale3.y < 1.8);
         float signed_phase = is_tuft ? -(phase_01 + 0.01) : (phase_01 + 0.01);
         uint wind_meta = packHalf2x16(vec2(sp_height, signed_phase));
         uint rank_u8_bits = (((wind_rank >> 16u) >> 8u) & 0xFFu) << 24u;
 
         if (cam_vis) {
-            float proj_px = (world_rad * 2.0 * u_cull.cam_pos_and_proj_scale.w) / dist;
-
             bool has_voxels = (sp_shadow_and_vox.w & 0xFFFFu) != 0u;
             if (proj_px >= 18.0 || dist < 115.0 || !has_voxels) {
                 bool use_lod0 = (dist < 38.0 && proj_px >= sp_max_and_lod0_px.w) || (sp_cluster_ranges.w == 0u);
@@ -1063,7 +1210,7 @@ void main() {
                     // Cluster cone backface cull (for single-sided bark & opaque canopy core).
                     vec4 cone = unpackSnorm4x8(ch_cone_and_flags.x);
                     if (cone.w > -0.95) {
-                        vec3 world_axis = normalize(inst_rot * vec3(cone.x * scale_y, cone.y * scale_xz, cone.z * scale_y));
+                        vec3 world_axis = normalize(inst_rot * vec3(cone.x * scale3.y, cone.y * scale3.x, cone.z * scale3.y));
                         vec3 view_dir = normalize(wc - u_cull.cam_pos_and_proj_scale.xyz);
                         if (dot(view_dir, world_axis) > cone.w + 0.08) {
                             continue;
@@ -1106,7 +1253,7 @@ void main() {
                         }
                         if (out_idx < max_grass_cutouts) {
                             uint triangles = floatBitsToUint(u_clusters.clusters[cl_idx].ext_and_iofs.w) >> 24u;
-                            atomicMax(u_cmds.words[72], triangles * 3u);
+                            local_max_gvtx = max(local_max_gvtx, triangles * 3u);
                             write_vis_work_item(grass_work_base + out_idx, surv_slot, cl_idx, item_spf, wind_meta);
                         } else {
                             atomicMin(u_cmds.words[73], max_grass_cutouts);
@@ -1123,11 +1270,8 @@ void main() {
                         }
                     }
                 }
-            } else if (proj_px >= 2.5) {
-                uint v_idx = atomicAdd(u_cmds.words[21], 1u);
-                if (v_idx >= (max_vis_voxels >> 1u)) {
-                    atomicMax(u_cmds.words[83], v_idx + 1u);
-                }
+            } else if (is_voxel) {
+                uint v_idx = s_vox_base + local_vox_slot;
                 if (v_idx < max_vis_voxels) {
                     write_vis_work_item(
                         max_vis_clusters + v_idx,
@@ -1135,8 +1279,6 @@ void main() {
                         (sp_shadow_and_vox.z >> 16u) & 0xFFFFu,
                         species_id | ((scale_tint >> 10u) << 16u) | rank_u8_bits,
                         wind_meta);
-                } else {
-                    atomicMin(u_cmds.words[21], max_vis_voxels);
                 }
             }
         }
@@ -1207,6 +1349,14 @@ void main() {
                 }
             }
         }
+    }
+
+    if (local_max_gvtx > 0u) {
+        atomicMax(s_max_gvtx, local_max_gvtx);
+    }
+    barrier();
+    if (lane == 0u && s_max_gvtx > 0u) {
+        atomicMax(u_cmds.words[72], s_max_gvtx);
     }
 }
 )GLSL";

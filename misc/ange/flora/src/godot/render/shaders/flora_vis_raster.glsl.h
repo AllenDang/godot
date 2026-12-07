@@ -1510,7 +1510,9 @@ void main() {
     } else {
         float base_cut = max(float((v_cutout_meta.y >> 16u) & 0xFFu) * (1.0 / 255.0), 0.05);
         float far_t = smoothstep(28.0, 135.0, v_edge_dist_root.y);
-        float uv_jit = fract(52.9829189 * fract(dot(floor(v_uv * 256.0) + float(v_cutout_meta.x & 0x7Fu), vec2(0.06711056, 0.00583715)))) - 0.5;
+        float uv_jit = (far_t > 0.0)
+            ? (fract(52.9829189 * fract(dot(floor(v_uv * 256.0) + float(v_cutout_meta.x & 0x7Fu), vec2(0.06711056, 0.00583715)))) - 0.5)
+            : 0.0;
         float cutoff = max(base_cut * mix(1.0, 0.54, far_t) + uv_jit * 0.08 * far_t, 0.04);
         if (alpha < cutoff) {
             discard;
@@ -1944,6 +1946,9 @@ void main() {
     float t_curr = t_enter;
     uint lookup_base = item.resource_index;
     uint brick_base = sp.shadow_and_vox.z & 0xFFFFu;
+    uint last_flat_b = 0xFFFFFFFFu;
+    uint cached_brick = 0xFFFFu;
+    uvec2 cached_occ = uvec2(0u);
 
     for (int iter = 0; iter < 38; iter++) {
         if (any(lessThan(iv, ivec3(0))) || any(greaterThanEqual(iv, vdim)) || t_curr > t_exit) {
@@ -1951,12 +1956,17 @@ void main() {
         }
         uvec3 bc = uvec3(iv) >> 2u;
         uint flat_b = lookup_base + (bc.z * grid_y + bc.y) * grid_xz + bc.x;
-        uint local_brick = fetch_brick_u16(flat_b);
-        if (local_brick != 0xFFFFu) {
-            SggxVoxelBrickGpu brk = u_bricks.bricks[brick_base + local_brick];
+        if (flat_b != last_flat_b) {
+            last_flat_b = flat_b;
+            cached_brick = fetch_brick_u16(flat_b);
+            if (cached_brick != 0xFFFFu) {
+                cached_occ = u_bricks.bricks[brick_base + cached_brick].occ_and_mat.xy;
+            }
+        }
+        if (cached_brick != 0xFFFFu) {
             uvec3 lv = uvec3(iv) & 3u;
             uint bit = lv.x + 4u * lv.y + 16u * lv.z;
-            uint mask_word = (bit < 32u) ? brk.occ_and_mat.x : brk.occ_and_mat.y;
+            uint mask_word = (bit < 32u) ? cached_occ.x : cached_occ.y;
             uint shift = bit & 31u;
             if (((mask_word >> shift) & 1u) != 0u) {
                 vec3 hit_local = v_local_cam + ray_dir * t_curr;
@@ -1968,7 +1978,7 @@ void main() {
                 vec4 hit_clip = pc.view_proj * vec4(hit_world, 1.0);
                 gl_FragDepth = clamp(hit_clip.z / max(hit_clip.w, 1e-5), 0.0, 1.0);
 
-                uint payload = ((v_work_idx & 0xFFFFu) << 6u) | (local_brick & 0x3Fu);
+                uint payload = ((v_work_idx & 0xFFFFu) << 6u) | (cached_brick & 0x3Fu);
                 out_vis_id = (2u << 29u) | ((payload & 0x3FFFFFu) << 7u) | (bit & 0x3Fu);
                 return;
             }

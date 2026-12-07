@@ -188,15 +188,19 @@ vec3 height_fog_capture_sample(vec3 lookup_ray) {
 #ifdef HEIGHT_FOG_RADIANCE_ARRAY
  float low = floor(layer);
  float high = min(low + 1.0, sky_scene_data.height_fog_capture.w);
- float frac_layer = fract(layer);
- vec3 old_color = mix(textureLod(sampler2DArray(height_fog_radiance, SAMPLER_LINEAR_WITH_MIPMAPS_CLAMP), vec3(oct_uv, low), 0.0).rgb,
-     textureLod(sampler2DArray(height_fog_radiance, SAMPLER_LINEAR_WITH_MIPMAPS_CLAMP), vec3(oct_uv, high), 0.0).rgb, frac_layer);
+ float frac_layer = layer - low;
+ vec3 old_color = textureLod(sampler2DArray(height_fog_radiance, SAMPLER_LINEAR_WITH_MIPMAPS_CLAMP), vec3(oct_uv, low), 0.0).rgb;
+ if (frac_layer > 0.0) {
+  old_color = mix(old_color, textureLod(sampler2DArray(height_fog_radiance, SAMPLER_LINEAR_WITH_MIPMAPS_CLAMP), vec3(oct_uv, high), 0.0).rgb, frac_layer);
+ }
  if (blend <= 0.0001) {
   return old_color;
  }
  vec2 next_oct_uv = vec3_to_oct_with_border(sky_scene_data.height_fog_capture_next_xform * lookup_ray, vec2(border, 1.0 - 2.0 * border));
- vec3 next_color = mix(textureLod(sampler2DArray(height_fog_radiance_next, SAMPLER_LINEAR_WITH_MIPMAPS_CLAMP), vec3(next_oct_uv, low), 0.0).rgb,
-     textureLod(sampler2DArray(height_fog_radiance_next, SAMPLER_LINEAR_WITH_MIPMAPS_CLAMP), vec3(next_oct_uv, high), 0.0).rgb, frac_layer);
+ vec3 next_color = textureLod(sampler2DArray(height_fog_radiance_next, SAMPLER_LINEAR_WITH_MIPMAPS_CLAMP), vec3(next_oct_uv, low), 0.0).rgb;
+ if (frac_layer > 0.0) {
+  next_color = mix(next_color, textureLod(sampler2DArray(height_fog_radiance_next, SAMPLER_LINEAR_WITH_MIPMAPS_CLAMP), vec3(next_oct_uv, high), 0.0).rgb, frac_layer);
+ }
 #else
  vec3 old_color = textureLod(sampler2D(height_fog_radiance, SAMPLER_LINEAR_WITH_MIPMAPS_CLAMP), oct_uv, layer).rgb;
  if (blend <= 0.0001) {
@@ -216,7 +220,10 @@ vec4 fog_process(vec3 view, vec3 sky_color) {
 		float sun_total = 0.0;
 		for (uint i = 0; i < sky_scene_data.directional_light_count; i++) {
 			vec3 light_color = directional_lights.data[i].color_size.xyz * directional_lights.data[i].direction_energy.w;
-			float light_amount = pow(max(dot(view, directional_lights.data[i].direction_energy.xyz), 0.0), 8.0) * M_PI;
+			float sd = max(dot(view, directional_lights.data[i].direction_energy.xyz), 0.0);
+			float sd2 = sd * sd;
+			float sd4 = sd2 * sd2;
+			float light_amount = (sd4 * sd4) * M_PI;
 			fog_color += light_color * light_amount * sky_scene_data.fog_sun_scatter;
 		}
 	}

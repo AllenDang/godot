@@ -952,8 +952,13 @@ void evaluate_flora_pixel_alpha(ivec2 px, uint vis_id, out vec3 out_hdr, out vec
         shading_n, albedo, roughness, trans_rgb, cone_open, c_emission,
         custom_pbr_extra, out_alpha, custom_surf);
 
+#if defined(_FLORA_CUSTOM_UNSHADED) && _FLORA_CUSTOM_UNSHADED
+    vec4 bounce_gi = vec4(0.0, 0.0, 0.0, 1.0);
+    float shadow_vis = 1.0;
+#else
     vec4 bounce_gi = sample_flora_bounce_gi(world_pos);
     float shadow_vis = sample_directional_csm_shadow(px, world_pos, shadow_geo_n);
+#endif
     out_hdr = _flora_eval_custom_light(world_pos, shadow_vis, bounce_gi, custom_surf);
     out_vel = vec2(0.0);
 #else
@@ -1223,7 +1228,7 @@ void evaluate_flora_pixel_alpha(ivec2 px, uint vis_id, out vec3 out_hdr, out vec
         custom_c_uv = c_uv;
         custom_c_uv2 = uv2_v[0] * b.x + uv2_v[1] * b.y + uv2_v[2] * b.z;
         custom_c_color = col_v[0] * b.x + col_v[1] * b.y + col_v[2] * b.z;
-#if !(defined(FLORA_CUSTOM_BUCKET) && !_FLORA_CUSTOM_USES_TANGENT)
+#if defined(FLORA_CUSTOM_BUCKET) && _FLORA_CUSTOM_USES_TANGENT
         {
             vec3 dp1_t = wpos_v[1] - wpos_v[0];
             vec3 dp2_t = wpos_v[2] - wpos_v[0];
@@ -1581,11 +1586,16 @@ void evaluate_flora_pixel_alpha(ivec2 px, uint vis_id, out vec3 out_hdr, out vec
         thickness = 1.4;
     }
 
+#if defined(FLORA_CUSTOM_BUCKET) && defined(_FLORA_CUSTOM_UNSHADED) && _FLORA_CUSTOM_UNSHADED && _FLORA_CUSTOM_HAS_SPLIT_SURFACE && defined(FLORA_CLUSTER_RESOLVE)
+    vec4 bounce_gi = vec4(0.0, 0.0, 0.0, 1.0);
+    float shadow_vis = 1.0;
+#else
     // Sample 8-entry CPU-computed Canopy Bounce GI LUT (mathematically identical to 32x8x32 3D volume).
     vec4 bounce_gi = sample_flora_bounce_gi(world_pos);
 
     // Native 4-cascade Directional Shadow Atlas PCF + long-range terrain heightfield shadow.
     float shadow_vis = sample_directional_csm_shadow(px, world_pos, shadow_geo_n);
+#endif
 
     bool custom_lit_done = false;
 #ifdef FLORA_CUSTOM_BUCKET

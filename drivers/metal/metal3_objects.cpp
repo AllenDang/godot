@@ -2012,7 +2012,9 @@ void MDCommandBuffer::_bind_uniforms_argument_buffers(MDUniformSet *p_set, MDSha
 	DEV_ASSERT(render.encoder.get() != nullptr);
 
 	MTL::RenderCommandEncoder *enc = render.encoder.get();
-	render.resource_tracker.merge_from(p_set->usage_to_resources);
+	if (sync_mode == RDM::SyncMode::HazardTracking) {
+		render.resource_tracker.merge_from(p_set->usage_to_resources);
+	}
 
 	const UniformSet &shader_set = p_shader->sets[p_set_index];
 
@@ -2171,7 +2173,9 @@ void MDCommandBuffer::_bind_uniforms_argument_buffers_compute(MDUniformSet *p_se
 	DEV_ASSERT(compute.encoder);
 
 	MTL::ComputeCommandEncoder *enc = compute.encoder.get();
-	compute.resource_tracker.merge_from(p_set->usage_to_resources);
+	if (sync_mode == RDM::SyncMode::HazardTracking) {
+		compute.resource_tracker.merge_from(p_set->usage_to_resources);
+	}
 
 	const UniformSet &shader_set = p_shader->sets[p_set_index];
 

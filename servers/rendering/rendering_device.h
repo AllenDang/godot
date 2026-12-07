@@ -196,6 +196,9 @@ private:
 	void update_perf_report();
 	// Flag for batching descriptor sets.
 	bool descriptor_set_batching = true;
+	// Cached immutable driver API traits queried once during initialize().
+	bool driver_honors_pipeline_barriers = true;
+	uint64_t driver_shader_change_invalidation = 0;
 	// When true, the final draw call that copies our offscreen result into the Swapchain is put into its
 	// own cmd buffer, so that the whole rendering can start early instead of having to wait for the
 	// swapchain semaphore to be signaled (which causes bubbles).

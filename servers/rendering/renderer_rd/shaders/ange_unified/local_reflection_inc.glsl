@@ -79,16 +79,26 @@ vec3 ange_refine_surface_radiance(vec3 hit, vec3 normal, vec3 radiance) {
 	if (clip.w <= 0.0 || clip.z <= 0.0 || clip.z >= clip.w || z <= 0.0) {
 		return radiance;
 	}
-	ivec2 size = textureSize(sampler2D(gi_screen_linear_depth, SAMPLER_NEAREST_CLAMP), 0);
-	vec2 pixel = (clip.xy / clip.w * 0.5 + 0.5) * vec2(size) - 0.5;
+	vec2 fsize = ange_unified.gi_cascade_scroll_offset[1].xy;
+	vec2 inv_fsize = vec2(ange_unified.gi_cascade_scroll_offset[1].z, ange_unified.gi_cascade_scroll_offset[2].x);
+	ivec2 size = ivec2(fsize);
+	vec2 uv = clip.xy / clip.w * 0.5 + 0.5;
+	vec2 pixel = uv * fsize - 0.5;
 	ivec2 base = ivec2(floor(pixel));
 	if (any(lessThan(base, ivec2(0))) || any(greaterThanEqual(base + 1, size))) {
 		return radiance;
 	}
-	vec2 f = fract(pixel);
 	float tolerance = clamp(z * 0.02, 0.015, 0.12);
-	vec4 depths = textureGather(sampler2D(gi_screen_linear_depth, SAMPLER_NEAREST_CLAMP), (vec2(base) + 1.0) / vec2(size), 0);
-	vec4 dw = vec4(1.0) - smoothstep(vec4(tolerance * 0.25), vec4(tolerance), abs(depths - vec4(z)));
+	vec4 depths = textureGather(sampler2D(gi_screen_linear_depth, SAMPLER_NEAREST_CLAMP), (vec2(base) + 1.0) * inv_fsize, 0);
+	vec4 dz_abs = abs(depths - vec4(z));
+	// Fast path: when all 4 depth taps are within the flat tolerance, all depth weights equal 1.0,
+	// confidence == 1.0, and a single hardware bilinear fetch equals the 4-tap manual sum bit-exactly.
+	if (all(lessThanEqual(dz_abs, vec4(tolerance * 0.25)))) {
+		vec3 sum = textureLod(sampler2D(gi_surface_radiance, SAMPLER_LINEAR_CLAMP), uv, 0.0).rgb;
+		return radiance * 0.125 + 0.875 * sum;
+	}
+	vec2 f = fract(pixel);
+	vec4 dw = vec4(1.0) - smoothstep(vec4(tolerance * 0.25), vec4(tolerance), dz_abs);
 	vec2 w0 = 1.0 - f;
 	// textureGather order: .w=(0,0), .z=(1,0), .x=(0,1), .y=(1,1).
 	vec4 bw = vec4(w0.x * f.y, f.x * f.y, f.x * w0.y, w0.x * w0.y) * dw;

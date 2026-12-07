@@ -1795,10 +1795,10 @@ void RenderAngeUnified::_render_scene(RenderDataRD *p_render_data, const Color &
 			Color(1, 0, 0, 0), // Color 3: GBuf2 (a=0 -> invalid/sky flag!)
 			Color(0, 0, 0, 0), // Color 4: GBufDepth (0.0 Reversed-Z far)
 		};
-		uint32_t clear_flags = (load_color ? 0u : uint32_t(RD::DRAW_CLEAR_COLOR_0)) | RD::DRAW_IGNORE_COLOR_1 | RD::DRAW_IGNORE_COLOR_2 | RD::DRAW_CLEAR_COLOR_3 | RD::DRAW_CLEAR_COLOR_4 | RD::DRAW_CLEAR_DEPTH;
+		uint32_t clear_flags = (load_color ? 0u : uint32_t(RD::DRAW_CLEAR_COLOR_0)) | RD::DRAW_IGNORE_COLOR_1 | RD::DRAW_IGNORE_COLOR_2 | RD::DRAW_IGNORE_COLOR_3 | RD::DRAW_CLEAR_COLOR_4 | RD::DRAW_CLEAR_DEPTH;
 		if (use_flora_tile_vis) {
-			clear_flags |= RD::DRAW_CLEAR_STENCIL | RD::DRAW_CLEAR_COLOR_5;
-			clears.push_back(Color(0, 0, 0, 0)); // Color 5: FloraVisID (R32_UINT -> 0u)
+			clear_flags |= RD::DRAW_CLEAR_STENCIL | (flora_desktop_compute ? uint32_t(RD::DRAW_CLEAR_COLOR_5) : uint32_t(RD::DRAW_IGNORE_COLOR_5));
+			clears.push_back(Color(0, 0, 0, 0)); // Color 5: FloraVisID (R32_UINT -> 0u when desktop compute reads full screen)
 			if (flora_has_velocity && !flora_desktop_compute) {
 				clear_flags |= RD::DRAW_CLEAR_COLOR_6;
 				clears.push_back(Color(-1.0f, -1.0f, 0.0f, 0.0f)); // Color 6: Velocity static-camera sentinel
@@ -2463,14 +2463,40 @@ void RenderAngeUnified::_render_shadow_end(Ref<RenderSceneBuffersRD> p_rb, bool 
 			rd->draw_list_end();
 			continue;
 		}
-		pass_idx++;
-		if (sp.pass_mode == PASS_MODE_VOXEL && sp.element_count == 0) {
+		if (sp.pass_mode == PASS_MODE_VOXEL) {
+			// Consolidate all 3 voxelization axes sharing the same dummy 128x128 framebuffer into
+			// a single render pass with DRAW_IGNORE_COLOR_0 (voxel_dummy is never read).
+			const RID voxel_fb = sp.framebuffer;
+			const RD::FramebufferFormatID fb_format = rd->framebuffer_get_format(voxel_fb);
+			bool has_any = false;
+			uint32_t end_idx = pass_idx;
+			while (end_idx < scene_state.shadow_passes.size()) {
+				const SceneState::ShadowPass &vsp = scene_state.shadow_passes[end_idx];
+				if (vsp.pass_mode != PASS_MODE_VOXEL || vsp.framebuffer != voxel_fb) {
+					break;
+				}
+				has_any = has_any || (vsp.element_count > 0);
+				end_idx++;
+			}
+			if (has_any) {
+				const RD::DrawListID dl = rd->draw_list_begin(voxel_fb, RD::DRAW_IGNORE_COLOR_0);
+				for (uint32_t vi = pass_idx; vi < end_idx; vi++) {
+					SceneState::ShadowPass &vsp = scene_state.shadow_passes[vi];
+					if (vsp.element_count == 0) {
+						continue;
+					}
+					RenderListParameters params(render_list[RENDER_LIST_SECONDARY].elements.ptr() + vsp.element_from, render_list[RENDER_LIST_SECONDARY].element_info.ptr() + vsp.element_from, vsp.element_count, vsp.flip_cull, vsp.pass_mode, vsp.rp_uniform_set, scene_shader.default_specialization, false, Vector2(), vsp.lod_distance_multiplier, vsp.screen_mesh_lod_threshold, 1, vsp.element_from);
+					params.framebuffer_format = fb_format;
+					_render_list(dl, fb_format, &params, 0, params.element_count);
+				}
+				rd->draw_list_end();
+			}
+			pass_idx = end_idx;
 			continue;
 		}
+		pass_idx++;
 		RenderListParameters params(render_list[RENDER_LIST_SECONDARY].elements.ptr() + sp.element_from, render_list[RENDER_LIST_SECONDARY].element_info.ptr() + sp.element_from, sp.element_count, sp.flip_cull, sp.pass_mode, sp.rp_uniform_set, scene_shader.default_specialization, false, Vector2(), sp.lod_distance_multiplier, sp.screen_mesh_lod_threshold, 1, sp.element_from);
-		if (sp.pass_mode == PASS_MODE_VOXEL) {
-			_render_list_with_draw_list(&params, sp.framebuffer, RD::DRAW_CLEAR_COLOR_0, { Color() });
-		} else if (sp.pass_mode == PASS_MODE_RSM) {
+		if (sp.pass_mode == PASS_MODE_RSM) {
 			Vector<Color> rsm_clear = { Color(0, 0, 0, 0), Color(0.5f, 0.5f, 0.5f, 0) };
 			_render_list_with_draw_list(&params, sp.framebuffer, RD::DRAW_CLEAR_ALL, rsm_clear, 0.0f, 0, sp.rect);
 		} else {
@@ -3713,8 +3739,7 @@ static RD::FramebufferFormatID _get_ange_main_multipass_fb_format_for_pipeline(R
 	RD::FramebufferPass p1;
 	p1.input_attachments = { 1, 2, 3, 4 };
 	p1.color_attachments = { 0 };
-	p1.depth_attachment = RD::ATTACHMENT_UNUSED;
-	p1.preserve_attachments = { 5 };
+	p1.depth_attachment = 5;
 	passes.push_back(p1);
 
 	RD::FramebufferPass p2;

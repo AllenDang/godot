@@ -3774,6 +3774,7 @@ FloraAstTranspileResult analyze_and_transpile_flora_shader(
   std::ostringstream res_glsl;
   res_glsl << "#define _FLORA_CUSTOM_MODIFIES_VERTEX " << (res.modifies_vertex ? "1" : "0") << "\n"
            << "#define _FLORA_CUSTOM_HANDLES_LIGHT " << (res_handles_light ? "1" : "0") << "\n"
+           << "#define _FLORA_CUSTOM_UNSHADED " << (res.unshaded ? "1" : "0") << "\n"
            << "#define _FLORA_CUSTOM_WRITES_SURFACE " << (res_writes_surface ? "1" : "0") << "\n"
            << "#define _FLORA_CUSTOM_USES_TANGENT " << (res_frag_uses_tan ? "1" : "0") << "\n"
            << "#define _FLORA_CUSTOM_VERTEX_USES_TANGENT " << (res_vert_uses_tan ? "1" : "0") << "\n"
@@ -4086,18 +4087,18 @@ FloraAstTranspileResult analyze_and_transpile_flora_shader(
     }
     if (f_needs_f_normal) {
       if (res.cull_disabled) {
-        os << "    vec3 _f_NORMAL = normalize(_view_rot * (_io_world_nrm * _face_sign));\n";
+        os << "    vec3 _f_NORMAL = _view_rot * (_io_world_nrm * _face_sign);\n";
       } else {
-        os << "    vec3 _f_NORMAL = normalize(_view_rot * _io_world_nrm);\n";
+        os << "    vec3 _f_NORMAL = _view_rot * _io_world_nrm;\n";
       }
     }
     if (res_frag_uses_tan) {
       if (res.cull_disabled) {
-        os << "    vec3 _f_TANGENT = normalize(_view_rot * (_world_tan * _face_sign));\n"
-           << "    vec3 _f_BINORMAL = normalize(_view_rot * (_world_bin * _face_sign));\n";
+        os << "    vec3 _f_TANGENT = _view_rot * (_world_tan * _face_sign);\n"
+           << "    vec3 _f_BINORMAL = _view_rot * (_world_bin * _face_sign);\n";
       } else {
-        os << "    vec3 _f_TANGENT = normalize(_view_rot * _world_tan);\n"
-           << "    vec3 _f_BINORMAL = normalize(_view_rot * _world_bin);\n";
+        os << "    vec3 _f_TANGENT = _view_rot * _world_tan;\n"
+           << "    vec3 _f_BINORMAL = _view_rot * _world_bin;\n";
       }
     }
     os << "    vec3 _f_ALBEDO = _io_albedo;\n"
@@ -5020,13 +5021,13 @@ FloraAstTranspileResult analyze_and_transpile_flora_shader(
           << "    bool _f_FRONT_FACING = dot(_world_nrm, _fl_cam_pos - _world_pos) >= 0.0;\n"
           << "    float _face_sign = (" << (res.cull_disabled ? "true" : "false")
           << " && !_f_FRONT_FACING) ? -1.0 : 1.0;\n"
-          << "    vec3 _f_NORMAL = normalize(_view_rot * (_world_nrm * _face_sign));\n";
+          << "    vec3 _f_NORMAL = _view_rot * (_world_nrm * _face_sign);\n";
       if (cut_reads_tan) {
         cut_fs_glsl
             << "    vec3 _wt_raw = normalize(abs(_world_nrm.y) < 0.99 ? cross(vec3(0.0, 1.0, 0.0), _world_nrm) : vec3(1.0, 0.0, 0.0));\n"
             << "    vec3 _wb_raw = cross(_world_nrm, _wt_raw);\n"
-            << "    vec3 _f_TANGENT = normalize(_view_rot * (_wt_raw * _face_sign));\n"
-            << "    vec3 _f_BINORMAL = normalize(_view_rot * (_wb_raw * _face_sign));\n";
+            << "    vec3 _f_TANGENT = _view_rot * (_wt_raw * _face_sign);\n"
+            << "    vec3 _f_BINORMAL = _view_rot * (_wb_raw * _face_sign);\n";
       } else {
         cut_fs_glsl << "    vec3 _f_TANGENT = vec3(1.0, 0.0, 0.0);\n"
                     << "    vec3 _f_BINORMAL = vec3(0.0, 0.0, 1.0);\n";

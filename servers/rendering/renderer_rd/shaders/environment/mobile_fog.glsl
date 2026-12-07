@@ -74,7 +74,11 @@ float ao_visibility(ivec2 xy, vec2 uv, float raw, vec3 p) {
  float fallback=nearest_error<max(pc.effect.x*.5,pixel_size*8.)?nearest_ao:1.;
  return weight>0.0001?sum/weight:fallback;
 #elif defined(AO_GTAO)
- float visibility=float(texelFetch(ao_tex,xy,0).r)/255.0;
+ uint ao_u8 = texelFetch(ao_tex, xy, 0).r;
+ if (ao_u8 == 255u) {
+  return 1.0;
+ }
+ float visibility=float(ao_u8)/255.0;
  float z=texelFetch(guide_tex,xy,0).r;
 #ifdef MSAA_INPUT
  if(abs(-p.z-z)>max(pc.effect.x*.05,z*.001)) visibility=1.0;

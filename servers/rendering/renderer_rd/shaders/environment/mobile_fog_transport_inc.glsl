@@ -76,6 +76,9 @@ vec4 native_ap_process(vec3 vertex) {
 }
 
 vec4 native_height_fog_process(vec3 vertex) {
+ if (scene_data.height_fog.control.w == 0.0 || scene_data.height_fog.control.x == 0.0 || scene_data.height_fog.density.x <= 0.0) {
+  return vec4(0.0, 0.0, 0.0, 1.0);
+ }
  vec3 origin_view = vec3(0.0);
 #ifdef USE_MULTIVIEW
  origin_view = scene_data.eye_offset[ViewIndex].xyz;
@@ -88,12 +91,19 @@ vec4 native_height_fog_process(vec3 vertex) {
   vec3 parallel_ray = far_h.xyz / far_h.w - near_point;
   origin_view += near_point - parallel_ray * (near_point.z / parallel_ray.z);
  }
- mat4 world_from_view = transpose(mat4(scene_data.inv_view_matrix[0], scene_data.inv_view_matrix[1], scene_data.inv_view_matrix[2], vec4(0.0, 0.0, 0.0, 1.0)));
  vec3 segment = vertex - origin_view;
  float distance_to_surface = length(segment);
  vec3 view_ray = distance_to_surface > 0.0 ? segment / distance_to_surface : vec3(0.0, 0.0, -1.0);
- vec3 ray = normalize(mat3(world_from_view) * view_ray);
- vec3 origin = (world_from_view * vec4(origin_view, 1.0)).xyz;
+ // Row-major 3x4 inv_view_matrix -> world_dir = (dot(row0, v), dot(row1, v), dot(row2, v)).
+ vec3 ray = vec3(
+   dot(scene_data.inv_view_matrix[0].xyz, view_ray),
+   dot(scene_data.inv_view_matrix[1].xyz, view_ray),
+   dot(scene_data.inv_view_matrix[2].xyz, view_ray));
+ ray = normalize(ray);
+ vec3 origin = vec3(
+   dot(scene_data.inv_view_matrix[0], vec4(origin_view, 1.0)),
+   dot(scene_data.inv_view_matrix[1], vec4(origin_view, 1.0)),
+   dot(scene_data.inv_view_matrix[2], vec4(origin_view, 1.0)));
  bool capture_ready = scene_data.height_fog_view.y == 0.0 && scene_data.height_fog_view.z > 0.0;
  vec3 capture_color = vec3(0.0);
  if (capture_ready && scene_data.height_fog.source.w > 0.0) {
@@ -101,9 +111,14 @@ vec4 native_height_fog_process(vec3 vertex) {
   float roughness_layer = scene_data.height_fog.options.x * MAX_ROUGHNESS_LOD;
 #ifdef USE_RADIANCE_OCTMAP_ARRAY
   float low_layer = floor(roughness_layer);
+  float frac_layer = roughness_layer - low_layer;
   vec3 low_color = sample_sky_radiance(radiance_ray, low_layer, 0.0).rgb;
-  vec3 high_color = sample_sky_radiance(radiance_ray, min(low_layer + 1.0, MAX_ROUGHNESS_LOD), 0.0).rgb;
-  capture_color = mix(low_color, high_color, fract(roughness_layer));
+  if (frac_layer > 0.0) {
+   vec3 high_color = sample_sky_radiance(radiance_ray, min(low_layer + 1.0, MAX_ROUGHNESS_LOD), 0.0).rgb;
+   capture_color = mix(low_color, high_color, frac_layer);
+  } else {
+   capture_color = low_color;
+  }
 #else
   capture_color = sample_sky_radiance(radiance_ray, 0.0, roughness_layer).rgb;
 #endif
@@ -112,6 +127,9 @@ vec4 native_height_fog_process(vec3 vertex) {
 }
 
 float native_height_fog_transmittance(vec3 vertex) {
+ if (scene_data.height_fog.control.w == 0.0 || scene_data.height_fog.control.x == 0.0 || scene_data.height_fog.density.x <= 0.0) {
+  return 1.0;
+ }
  vec3 origin_view = vec3(0.0);
 #ifdef USE_MULTIVIEW
  origin_view = scene_data.eye_offset[ViewIndex].xyz;
@@ -124,12 +142,17 @@ float native_height_fog_transmittance(vec3 vertex) {
   vec3 parallel_ray = far_h.xyz / far_h.w - near_point;
   origin_view += near_point - parallel_ray * (near_point.z / parallel_ray.z);
  }
- mat4 world_from_view = transpose(mat4(scene_data.inv_view_matrix[0], scene_data.inv_view_matrix[1], scene_data.inv_view_matrix[2], vec4(0.0, 0.0, 0.0, 1.0)));
  vec3 segment = vertex - origin_view;
  float distance_to_surface = length(segment);
  vec3 view_ray = distance_to_surface > 0.0 ? segment / distance_to_surface : vec3(0.0, 0.0, -1.0);
- vec3 ray = normalize(mat3(world_from_view) * view_ray);
- vec3 origin = (world_from_view * vec4(origin_view, 1.0)).xyz;
+ vec3 ray = normalize(vec3(
+   dot(scene_data.inv_view_matrix[0].xyz, view_ray),
+   dot(scene_data.inv_view_matrix[1].xyz, view_ray),
+   dot(scene_data.inv_view_matrix[2].xyz, view_ray)));
+ vec3 origin = vec3(
+   dot(scene_data.inv_view_matrix[0], vec4(origin_view, 1.0)),
+   dot(scene_data.inv_view_matrix[1], vec4(origin_view, 1.0)),
+   dot(scene_data.inv_view_matrix[2], vec4(origin_view, 1.0)));
  return height_fog_transmittance(scene_data.height_fog, origin, ray, distance_to_surface);
 }
 #endif // SKY_RADIANCE_SAMPLE_ONLY

@@ -53,22 +53,37 @@ void main() {
 				continue;
 			}
 			vec3 to_light = l.position_range.xyz - pos;
-			float dist = length(to_light);
-			if (dist >= l.position_range.w || dist < 1e-4) {
+			float dist_sq = dot(to_light, to_light);
+			float range = l.position_range.w;
+			if (dist_sq >= range * range || dist_sq < 1e-8) {
 				continue;
 			}
-			vec3 dir = to_light / dist;
-			float ndotl = max(dot(n, dir), 0.0);
-			float d = dist / l.position_range.w;
-			float window = max(1.0 - d * d * d * d, 0.0);
-			float att = window * window * pow(max(dist, 0.25), -l.power_attenuation.w);
+			float ndot_raw = dot(n, to_light);
+			if (ndot_raw <= 0.0) {
+				continue;
+			}
+			float inv_dist = inversesqrt(dist_sq);
+			vec3 dir = to_light * inv_dist;
 			float cone = dot(-dir, l.direction_cosine.xyz);
+			if (l.shape.w == 1.0 && cone <= l.direction_cosine.w) {
+				continue;
+			}
+			if (l.shape.w == 2.0 && cone <= 0.0) {
+				continue;
+			}
+			float dist = dist_sq * inv_dist;
+			float ndotl = ndot_raw * inv_dist;
+			float d2 = dist_sq / (range * range);
+			float window = max(1.0 - d2 * d2, 0.0);
+			float decay = l.power_attenuation.w;
+			float falloff = (decay == 2.0) ? (1.0 / max(dist_sq, 0.0625)) : pow(max(dist, 0.25), -decay);
+			float att = window * window * falloff;
 			if (l.shape.w == 1.0) {
 				att *= 1.0 - pow(clamp((1.0 - cone) / max(1.0 - l.direction_cosine.w, 1e-5), 0.0, 1.0), l.shape.x);
 			} else if (l.shape.w == 2.0) {
 				// Projected solid angle of a finite rectangular source at the voxel centre.
 				float area = 4.0 * l.shape.y * l.shape.z;
-				att *= max(cone, 0.0) * area * dist * dist / (dist * dist + area / 3.141593);
+				att *= cone * area * dist_sq / (dist_sq + area / 3.141593);
 			}
 			if (att * ndotl > 0.0 && !trace_voxels(start, dir, max(0.0, dist * voxel_params.origin_scale.w - 0.08), blocker, hit_face)) {
 				direct += l.power_attenuation.rgb * (att * ndotl);

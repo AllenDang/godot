@@ -62,13 +62,33 @@ vec4 height_fog_integrate(HeightFogData fog, vec3 origin, vec3 ray, float distan
 	float strength = capture_ready ? fog.source.w : 0.0;
 	vec3 source = mix(fog.source.rgb, capture_color, strength);
 	vec3 scattering = source * (1.0 - transmittance);
-	float remaining = max(distance_to_surface - fog.density.w, 0.0);
-	float directional_fraction = remaining > 0.0 ? max(1.0 - fog.control.y / remaining, 0.0) : 0.0;
-	float directional_tau = infinite_ray ? tau : (directional_fraction > 0.0 ? (log_tau < 69.0 ? tau * directional_fraction : exp(clamp(log_tau + log(directional_fraction), -80.0, 69.0))) : 0.0);
-	float directional_opacity = (1.0 - exp(-directional_tau)) * (1.0 - strength);
+	float directional_opacity = 0.0;
+	bool has_dir0 = any(greaterThan(fog.color0.rgb, vec3(0.0)));
+	bool has_dir1 = any(greaterThan(fog.color1.rgb, vec3(0.0)));
+	if ((has_dir0 || has_dir1) && strength < 1.0) {
+		float remaining = max(distance_to_surface - fog.density.w, 0.0);
+		float directional_fraction = remaining > 0.0 ? max(1.0 - fog.control.y / remaining, 0.0) : 0.0;
+		float directional_tau = infinite_ray ? tau : (directional_fraction > 0.0 ? (log_tau < 69.0 ? tau * directional_fraction : exp(clamp(log_tau + log(directional_fraction), -80.0, 69.0))) : 0.0);
+		directional_opacity = (1.0 - exp(-directional_tau)) * (1.0 - strength);
+	}
 	if (directional_opacity > 0.0) {
-		vec3 directional = fog.color0.rgb * pow(max(dot(ray, fog.direction0.xyz), 0.0), fog.control.z);
-		directional += fog.color1.rgb * pow(max(dot(ray, fog.direction1.xyz), 0.0), fog.control.z);
+		vec3 directional = vec3(0.0);
+		if (has_dir0) {
+			float d0 = dot(ray, fog.direction0.xyz);
+			if (d0 > 0.0) {
+				directional += fog.color0.rgb * pow(d0, fog.control.z);
+			} else if (fog.control.z <= 0.0) {
+				directional += fog.color0.rgb;
+			}
+		}
+		if (has_dir1) {
+			float d1 = dot(ray, fog.direction1.xyz);
+			if (d1 > 0.0) {
+				directional += fog.color1.rgb * pow(d1, fog.control.z);
+			} else if (fog.control.z <= 0.0) {
+				directional += fog.color1.rgb;
+			}
+		}
 		scattering += directional * directional_opacity * (1.0 / (4.0 * 3.141592653589793));
 	}
 	return vec4(scattering, transmittance);

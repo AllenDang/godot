@@ -197,7 +197,7 @@ void main() {
 		gi_first[idx] = gi;
 		bent_first[idx] = hvec4(bent);
 	}
-	if (lane < INNER.x * INNER.y - LANES) {
+	if (params.use_spatial_filter != 0 && lane < INNER.x * INNER.y - LANES) {
 		ivec2 point;
 		if (lane < 4 * INNER.x) {
 			point = ivec2(lane % INNER.x, lane / INNER.x);

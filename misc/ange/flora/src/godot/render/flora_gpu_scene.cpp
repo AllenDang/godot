@@ -291,9 +291,11 @@ static_assert(sizeof(PreHizModePush) == 16, "PreHizModePush std430 size");
 
 struct alignas(16) HizMipPush {
   int32_t src_size[2];
-  int32_t dst_size[2];
+  int32_t dst1_size[2];
+  int32_t dst2_size[2];
+  int32_t pad[2];
 };
-static_assert(sizeof(HizMipPush) == 16, "HizMipPush std430 size");
+static_assert(sizeof(HizMipPush) == 32, "HizMipPush std430 size");
 
 struct alignas(16) Stage0CullUboData {
   float curr_view_proj[16];
@@ -1168,6 +1170,8 @@ struct FloraGpuScene::Runtime {
     struct ResolveSetEntry {
       RID base_set;
       RID shader;
+      RID vc_map_buf;
+      RID vc_data_buf;
       RID uniform_set;
     };
     mutable std::array<ResolveSetEntry, 2> resolve_sets{};
@@ -1245,10 +1249,48 @@ struct FloraGpuScene::Runtime {
   StaticSetCache shadow_cutout_set{};
   StaticSetCache vis_cluster_set{};
   StaticSetCache vis_cluster_vc_set{};
+  StaticSetCache hiz_pre_set{};
+  StaticSetCache rst_indirect_set{};
+  StaticSetCache hiz_mip_sets[2]{};
+  StaticSetCache macro_cull_set{};
+  StaticSetCache vis_grass_set{};
+  StaticSetCache vis_shell_set{};
+  StaticSetCache vis_voxel_set{};
+  StaticSetCache vis_cutout_set{};
+  template <size_t N>
+  struct KeyedSetCacheN {
+    RID shader;
+    std::array<RID, N> keys{};
+    RID uniform_set;
+  };
+  KeyedSetCacheN<10> inst_cull_set{};
+  KeyedSetCacheN<18> resolve_base_set{};
   PackedByteArray scratch_pc_16;
+  PackedByteArray scratch_pc_32;
+  PackedByteArray scratch_pc_64;
+  PackedByteArray scratch_pc_80;
+  PackedByteArray scratch_pc_96;
   PackedByteArray scratch_pc_128;
   PackedByteArray scratch_cull_ubo;
   PackedByteArray scratch_resolve_ubo;
+
+  template <size_t N, typename BuildFn>
+  RID get_cached_keyed_set_n(KeyedSetCacheN<N> &slot, RID shader,
+                             const std::array<RID, N> &keys,
+                             BuildFn &&build_fn) {
+    if (slot.shader == shader && slot.keys == keys &&
+        slot.uniform_set.is_valid() &&
+        rd->uniform_set_is_valid(slot.uniform_set)) {
+      return slot.uniform_set;
+    }
+    TypedArray<Ref<RDUniform>> bindings;
+    build_fn(bindings);
+    RID set = UniformSetCacheRD::get_cache(shader, 0, bindings);
+    slot.shader = shader;
+    slot.keys = keys;
+    slot.uniform_set = set;
+    return set;
+  }
 
   template <typename T>
   const PackedByteArray &fill_pba_scratch(PackedByteArray &dst, const T &v) {
@@ -2684,25 +2726,30 @@ struct FloraGpuScene::Runtime {
     list.append_array(cb.material_bindings);
   }
 
-  RID get_custom_resolve_set(RenderingServer *rs, const CustomBucketGpu &cb,
-                             RID shader, RID base_set,
-                             const TypedArray<Ref<RDUniform>> &shared) const {
+  template <typename BuildSharedFn>
+  RID get_custom_resolve_set_lazy(RenderingServer *rs, const CustomBucketGpu &cb,
+                                  RID shader, RID base_set, RID vc_map_buf,
+                                  RID vc_data_buf,
+                                  BuildSharedFn &&get_shared) const {
     update_custom_bucket_bindings(rs, cb);
     size_t slot = cb.next_resolve_set;
     for (size_t i = 0; i < cb.resolve_sets.size(); ++i) {
       const auto &entry = cb.resolve_sets[i];
-      if (base_set.is_valid() && entry.base_set == base_set && entry.shader == shader) {
-        if (entry.uniform_set.is_valid() && rd->uniform_set_is_valid(entry.uniform_set)) {
+      if (base_set.is_valid() && entry.base_set == base_set &&
+          entry.shader == shader && entry.vc_map_buf == vc_map_buf &&
+          entry.vc_data_buf == vc_data_buf) {
+        if (entry.uniform_set.is_valid() &&
+            rd->uniform_set_is_valid(entry.uniform_set)) {
           return entry.uniform_set;
         }
         slot = i;
         break;
       }
     }
-    TypedArray<Ref<RDUniform>> bindings = shared.duplicate();
+    TypedArray<Ref<RDUniform>> bindings = get_shared().duplicate();
     bindings.append_array(cb.material_bindings);
     const RID set = UniformSetCacheRD::get_cache(shader, 0, bindings);
-    cb.resolve_sets[slot] = {base_set, shader, set};
+    cb.resolve_sets[slot] = {base_set, shader, vc_map_buf, vc_data_buf, set};
     cb.next_resolve_set = (slot + 1) % cb.resolve_sets.size();
     return set;
   }
@@ -2787,6 +2834,17 @@ struct FloraGpuScene::Runtime {
       shadow_cutout_set = {};
       vis_cluster_set = {};
       vis_cluster_vc_set = {};
+      hiz_pre_set = {};
+      rst_indirect_set = {};
+      hiz_mip_sets[0] = {};
+      hiz_mip_sets[1] = {};
+      macro_cull_set = {};
+      vis_grass_set = {};
+      vis_shell_set = {};
+      vis_voxel_set = {};
+      vis_cutout_set = {};
+      inst_cull_set = {};
+      resolve_base_set = {};
 
       for (CustomBucketGpu &cb : custom_buckets) {
         free_safe(cb.mat_ubo);
@@ -5299,17 +5357,21 @@ void FloraGpuScene::_render_callback(int32_t p_effect_callback_type,
     // Step 0b: 1/4 Reprojected Pre-Hi-Z + 64x64 ShadowReceiverMask.
     const int64_t cl = rd->compute_list_begin();
 
-    TypedArray<Ref<RDUniform>> hiz_u;
-    hiz_u.push_back(make_uniform(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 0,
-                                 rt_->sampler_nearest_clamp, prev_depth));
-    hiz_u.push_back(make_uniform(RD::UNIFORM_TYPE_IMAGE, 1, rt_->hiz_mips[0]));
-    hiz_u.push_back(make_uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 2,
-                                 rt_->shadow_receiver_mask_buf));
-    hiz_u.push_back(make_uniform(RD::UNIFORM_TYPE_UNIFORM_BUFFER, 3,
-                                 rt_->cull_params_ubo));
-    hiz_u.push_back(make_uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 4,
-                                 rt_->hiz_scratch_buf));
-    RID hiz_uset = UniformSetCacheRD::get_cache(rt_->sh_pre_hiz, 0, hiz_u);
+    RID hiz_uset = rt_->get_cached_static_set(
+        rt_->hiz_pre_set, rt_->sh_pre_hiz, prev_depth, rt_->hiz_mips[0],
+        rt_->hiz_scratch_buf, rt_->cull_params_ubo,
+        [&](TypedArray<Ref<RDUniform>> &hiz_u) {
+          hiz_u.push_back(make_uniform(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 0,
+                                       rt_->sampler_nearest_clamp, prev_depth));
+          hiz_u.push_back(
+              make_uniform(RD::UNIFORM_TYPE_IMAGE, 1, rt_->hiz_mips[0]));
+          hiz_u.push_back(make_uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 2,
+                                       rt_->shadow_receiver_mask_buf));
+          hiz_u.push_back(make_uniform(RD::UNIFORM_TYPE_UNIFORM_BUFFER, 3,
+                                       rt_->cull_params_ubo));
+          hiz_u.push_back(make_uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 4,
+                                       rt_->hiz_scratch_buf));
+        });
 
     const uint32_t hiz_gx =
         static_cast<uint32_t>((rt_->hiz_base_size.x + 7) / 8);
@@ -5319,17 +5381,19 @@ void FloraGpuScene::_render_callback(int32_t p_effect_callback_type,
     // Clear 128 x u32 ShadowReceiverMask + Hi-Z reprojection scratch buffer, and
     // overlap disjoint IndirectCmdBuffer reset in the same barrier wave (saves 1 GPU compute barrier).
     PreHizModePush hiz_clear_pc{1u, 0u, 0u, 0u};
-    PackedByteArray hiz_clear_pba = struct_to_pba(hiz_clear_pc);
+    const PackedByteArray &hiz_clear_pba =
+        rt_->fill_pba_scratch(rt_->scratch_pc_16, hiz_clear_pc);
     rd->compute_list_bind_compute_pipeline(cl, rt_->pipe_pre_hiz);
     rd->compute_list_bind_uniform_set(cl, hiz_uset, 0);
     rd->compute_list_set_push_constant(cl, hiz_clear_pba, hiz_clear_pba.size());
     rd->compute_list_dispatch(cl, hiz_gx, hiz_gy, 1u);
 
-    TypedArray<Ref<RDUniform>> rst_u;
-    rst_u.push_back(make_uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 0,
-                                 rt_->indirect_cmd_buf));
-    RID rst_uset =
-        UniformSetCacheRD::get_cache(rt_->sh_reset_indirect, 0, rst_u);
+    RID rst_uset = rt_->get_cached_static_set(
+        rt_->rst_indirect_set, rt_->sh_reset_indirect, rt_->indirect_cmd_buf,
+        RID(), RID(), RID(), [&](TypedArray<Ref<RDUniform>> &rst_u) {
+          rst_u.push_back(make_uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 0,
+                                       rt_->indirect_cmd_buf));
+        });
     rd->compute_list_bind_compute_pipeline(cl, rt_->pipe_reset_indirect);
     rd->compute_list_bind_uniform_set(cl, rst_uset, 0);
     const std::array<uint32_t, 4> reset_pc = {rt_->shadow_cutout_vertices,
@@ -5342,7 +5406,8 @@ void FloraGpuScene::_render_callback(int32_t p_effect_callback_type,
 
     // Scatter reprojected conservative 2x2 depth + ShadowReceiverMask.
     PreHizModePush hiz_run_pc{0u, 0u, 0u, 0u};
-    PackedByteArray hiz_run_pba = struct_to_pba(hiz_run_pc);
+    const PackedByteArray &hiz_run_pba =
+        rt_->fill_pba_scratch(rt_->scratch_pc_16, hiz_run_pc);
     rd->compute_list_bind_compute_pipeline(cl, rt_->pipe_pre_hiz);
     rd->compute_list_bind_uniform_set(cl, hiz_uset, 0);
     rd->compute_list_set_push_constant(cl, hiz_run_pba, hiz_run_pba.size());
@@ -5352,7 +5417,8 @@ void FloraGpuScene::_render_callback(int32_t p_effect_callback_type,
     // Resolve scattered scratch depth into Pre-Hi-Z Mip 0 when history exists.
     if (valid_prev_depth) {
       PreHizModePush hiz_res_pc{2u, 0u, 0u, 0u};
-      PackedByteArray hiz_res_pba = struct_to_pba(hiz_res_pc);
+      const PackedByteArray &hiz_res_pba =
+          rt_->fill_pba_scratch(rt_->scratch_pc_16, hiz_res_pc);
       rd->compute_list_bind_compute_pipeline(cl, rt_->pipe_pre_hiz);
       rd->compute_list_bind_uniform_set(cl, hiz_uset, 0);
       rd->compute_list_set_push_constant(cl, hiz_res_pba, hiz_res_pba.size());
@@ -5360,45 +5426,61 @@ void FloraGpuScene::_render_callback(int32_t p_effect_callback_type,
       rd->compute_list_add_barrier(cl);
     }
 
-    // Reduce Hi-Z mips 1..4.
+    // Reduce Hi-Z mips 1..4 in 2 LDS-fused passes (0->1,2 and 2->3,4; -50% dispatches & barriers).
     Vector2i src_sz = rt_->hiz_base_size;
-    for (uint32_t mip = 1u; mip < kFloraHizMipCount; ++mip) {
-      Vector2i dst_sz(std::max(src_sz.x >> 1, 1), std::max(src_sz.y >> 1, 1));
-      TypedArray<Ref<RDUniform>> mip_u;
-      mip_u.push_back(
-          make_uniform(RD::UNIFORM_TYPE_IMAGE, 0, rt_->hiz_mips[mip - 1u]));
-      mip_u.push_back(
-          make_uniform(RD::UNIFORM_TYPE_IMAGE, 1, rt_->hiz_mips[mip]));
-      RID mip_uset = UniformSetCacheRD::get_cache(rt_->sh_hiz_mip, 0, mip_u);
-      HizMipPush mpc{{src_sz.x, src_sz.y}, {dst_sz.x, dst_sz.y}};
-      PackedByteArray mpba = struct_to_pba(mpc);
-      rd->compute_list_bind_compute_pipeline(cl, rt_->pipe_hiz_mip);
+    rd->compute_list_bind_compute_pipeline(cl, rt_->pipe_hiz_mip);
+    for (uint32_t pass = 0u; pass < 2u; ++pass) {
+      const uint32_t src_mip = pass * 2u;
+      Vector2i dst1_sz(std::max(src_sz.x >> 1, 1), std::max(src_sz.y >> 1, 1));
+      Vector2i dst2_sz(std::max(dst1_sz.x >> 1, 1), std::max(dst1_sz.y >> 1, 1));
+      RID mip_uset = rt_->get_cached_static_set(
+          rt_->hiz_mip_sets[pass], rt_->sh_hiz_mip, rt_->hiz_mips[src_mip],
+          rt_->hiz_mips[src_mip + 1u], rt_->hiz_mips[src_mip + 2u], RID(),
+          [&](TypedArray<Ref<RDUniform>> &mip_u) {
+            mip_u.push_back(make_uniform(RD::UNIFORM_TYPE_IMAGE, 0,
+                                         rt_->hiz_mips[src_mip]));
+            mip_u.push_back(make_uniform(RD::UNIFORM_TYPE_IMAGE, 1,
+                                         rt_->hiz_mips[src_mip + 1u]));
+            mip_u.push_back(make_uniform(RD::UNIFORM_TYPE_IMAGE, 2,
+                                         rt_->hiz_mips[src_mip + 2u]));
+          });
+      HizMipPush mpc{{src_sz.x, src_sz.y},
+                     {dst1_sz.x, dst1_sz.y},
+                     {dst2_sz.x, dst2_sz.y},
+                     {0, 0}};
+      const PackedByteArray &mpba =
+          rt_->fill_pba_scratch(rt_->scratch_pc_32, mpc);
       rd->compute_list_bind_uniform_set(cl, mip_uset, 0);
       rd->compute_list_set_push_constant(cl, mpba, mpba.size());
-      rd->compute_list_dispatch(cl, static_cast<uint32_t>((dst_sz.x + 7) / 8),
-                                static_cast<uint32_t>((dst_sz.y + 7) / 8), 1u);
+      rd->compute_list_dispatch(cl, static_cast<uint32_t>((dst1_sz.x + 15) / 16),
+                                static_cast<uint32_t>((dst1_sz.y + 15) / 16),
+                                1u);
       rd->compute_list_add_barrier(cl);
-      src_sz = dst_sz;
+      src_sz = dst2_sz;
     }
 
     // Step 0d: 32m x 32m Macro-Cell Funnel.
     if (cell_count > 0u) {
-      TypedArray<Ref<RDUniform>> mc_u;
-      mc_u.push_back(make_uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 0,
-                                  rt_->macro_cell_buf));
-      mc_u.push_back(make_uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 1,
-                                  rt_->indirect_cmd_buf));
-      mc_u.push_back(make_uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 2,
-                                  rt_->surviving_cells_buf));
-      mc_u.push_back(make_uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 3,
-                                  rt_->surviving_grass_tiles_buf));
-      mc_u.push_back(make_uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 4,
-                                  rt_->visible_shells_buf));
-      mc_u.push_back(make_uniform(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 5,
-                                  rt_->sampler_nearest_clamp, rt_->hiz_tex));
-      mc_u.push_back(make_uniform(RD::UNIFORM_TYPE_UNIFORM_BUFFER, 6,
-                                  rt_->cull_params_ubo));
-      RID mc_uset = UniformSetCacheRD::get_cache(rt_->sh_macro_cull, 0, mc_u);
+      RID mc_uset = rt_->get_cached_static_set(
+          rt_->macro_cull_set, rt_->sh_macro_cull, rt_->macro_cell_buf,
+          rt_->surviving_cells_buf, rt_->visible_shells_buf, rt_->hiz_tex,
+          [&](TypedArray<Ref<RDUniform>> &mc_u) {
+            mc_u.push_back(make_uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 0,
+                                        rt_->macro_cell_buf));
+            mc_u.push_back(make_uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 1,
+                                        rt_->indirect_cmd_buf));
+            mc_u.push_back(make_uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 2,
+                                        rt_->surviving_cells_buf));
+            mc_u.push_back(make_uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 3,
+                                        rt_->surviving_grass_tiles_buf));
+            mc_u.push_back(make_uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 4,
+                                        rt_->visible_shells_buf));
+            mc_u.push_back(make_uniform(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE,
+                                        5, rt_->sampler_nearest_clamp,
+                                        rt_->hiz_tex));
+            mc_u.push_back(make_uniform(RD::UNIFORM_TYPE_UNIFORM_BUFFER, 6,
+                                        rt_->cull_params_ubo));
+          });
 
       rd->compute_list_bind_compute_pipeline(cl, rt_->pipe_macro_cull);
       rd->compute_list_bind_uniform_set(cl, mc_uset, 0);
@@ -5406,35 +5488,45 @@ void FloraGpuScene::_render_callback(int32_t p_effect_callback_type,
       rd->compute_list_add_barrier(cl);
 
       // Step 0e: DispatchIndirect Instance/Cluster Cull + <35m Wind + ShadowReceiverMask.
-      TypedArray<Ref<RDUniform>> ic_u;
-      ic_u.push_back(make_uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 0,
-                                  rt_->surviving_cells_buf));
-      ic_u.push_back(make_uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 1,
-                                  rt_->macro_cell_buf));
-      ic_u.push_back(
-          make_uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 2, rt_->instance_buf));
-      ic_u.push_back(make_uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 3,
-                                  rt_->species_table_buf));
-      ic_u.push_back(make_uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 4,
-                                  rt_->cluster_header_buf));
-      ic_u.push_back(make_uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 5,
-                                  rt_->shadow_receiver_mask_buf));
-      ic_u.push_back(make_uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 6,
-                                  rt_->indirect_cmd_buf));
-      ic_u.push_back(make_uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 7,
-                                  rt_->visible_work_buf));
-      ic_u.push_back(make_uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 8,
-                                  rt_->visible_shadows_buf));
-      ic_u.push_back(make_uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 9,
-                                  rt_->instance_anim_buf));
-      ic_u.push_back(make_uniform(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 10,
-                                  rt_->sampler_nearest_clamp, rt_->hiz_tex));
-      ic_u.push_back(make_uniform(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 11,
-                                  rt_->wind_gi.linear_clamp_sampler(),
-                                  rt_->wind_gi.current_wind_clipmap()));
-      ic_u.push_back(make_uniform(RD::UNIFORM_TYPE_UNIFORM_BUFFER, 12,
-                                  rt_->cull_params_ubo));
-      RID ic_uset = UniformSetCacheRD::get_cache(rt_->sh_inst_cull, 0, ic_u);
+      const RID wind_clip = rt_->wind_gi.current_wind_clipmap();
+      const std::array<RID, 10> ic_keys = {
+          rt_->surviving_cells_buf, rt_->macro_cell_buf,
+          rt_->instance_buf,        rt_->species_table_buf,
+          rt_->cluster_header_buf,  rt_->visible_work_buf,
+          rt_->visible_shadows_buf, rt_->instance_anim_buf,
+          rt_->hiz_tex,             wind_clip};
+      RID ic_uset = rt_->get_cached_keyed_set_n(
+          rt_->inst_cull_set, rt_->sh_inst_cull, ic_keys,
+          [&](TypedArray<Ref<RDUniform>> &ic_u) {
+            ic_u.push_back(make_uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 0,
+                                        rt_->surviving_cells_buf));
+            ic_u.push_back(make_uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 1,
+                                        rt_->macro_cell_buf));
+            ic_u.push_back(make_uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 2,
+                                        rt_->instance_buf));
+            ic_u.push_back(make_uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 3,
+                                        rt_->species_table_buf));
+            ic_u.push_back(make_uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 4,
+                                        rt_->cluster_header_buf));
+            ic_u.push_back(make_uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 5,
+                                        rt_->shadow_receiver_mask_buf));
+            ic_u.push_back(make_uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 6,
+                                        rt_->indirect_cmd_buf));
+            ic_u.push_back(make_uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 7,
+                                        rt_->visible_work_buf));
+            ic_u.push_back(make_uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 8,
+                                        rt_->visible_shadows_buf));
+            ic_u.push_back(make_uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 9,
+                                        rt_->instance_anim_buf));
+            ic_u.push_back(make_uniform(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE,
+                                        10, rt_->sampler_nearest_clamp,
+                                        rt_->hiz_tex));
+            ic_u.push_back(make_uniform(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE,
+                                        11, rt_->wind_gi.linear_clamp_sampler(),
+                                        wind_clip));
+            ic_u.push_back(make_uniform(RD::UNIFORM_TYPE_UNIFORM_BUFFER, 12,
+                                        rt_->cull_params_ubo));
+          });
 
       rd->compute_list_bind_compute_pipeline(cl, rt_->pipe_inst_cull);
       rd->compute_list_bind_uniform_set(cl, ic_uset, 0);
@@ -5527,7 +5619,8 @@ void FloraGpuScene::_render_callback(int32_t p_effect_callback_type,
             cutout ? (rt_->vert_cache_op_cap + rt_->vert_cache_cu_cap)
                    : rt_->vert_cache_op_cap;
         epc.cluster_vec4s = rt_->vert_cache_cluster_vec4s;
-        PackedByteArray epba = struct_to_pba(epc);
+        const PackedByteArray &epba =
+            rt_->fill_pba_scratch(rt_->scratch_pc_32, epc);
         rd->compute_list_bind_compute_pipeline(cl, cb.pipe_preeval);
         rd->compute_list_bind_uniform_set(cl, pre_uset, 0);
         rd->compute_list_set_push_constant(cl, epba, epba.size());
@@ -5859,7 +5952,8 @@ void FloraGpuScene::record_vis_subpass(int64_t p_draw_list, int64_t p_fb_format,
           ((use_vc_vs && rt_->vis_direct_cache_slot) ? 2u : 0u);
       pc.bucket_and_ofs[2] = bucket_id;
       pc.bucket_and_ofs[3] = 0u;
-      PackedByteArray pba = struct_to_pba(pc);
+      const PackedByteArray &pba =
+          rt_->fill_pba_scratch(rt_->scratch_pc_128, pc);
       rd->draw_list_bind_render_pipeline(p_draw_list, pipe_cl);
       rd->draw_list_bind_uniform_set(p_draw_list, bind_uset, 0);
       rd->draw_list_set_push_constant(p_draw_list, pba, pba.size());
@@ -5888,10 +5982,13 @@ void FloraGpuScene::record_vis_subpass(int64_t p_draw_list, int64_t p_fb_format,
                                          FloraGrassCompute::kBladeOffset1Tri};
       const uint32_t cmd_words[3] = {4u, 8u, 12u};
 
-      TypedArray<Ref<RDUniform>> u_gr;
-      u_gr.push_back(make_uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 0,
-                                  rt_->grass.blades_buffer()));
-      RID uset_gr = UniformSetCacheRD::get_cache(rt_->sh_vis_grass, 0, u_gr);
+      const RID blades_buf = rt_->grass.blades_buffer();
+      RID uset_gr = rt_->get_cached_static_set(
+          rt_->vis_grass_set, rt_->sh_vis_grass, blades_buf, RID(), RID(),
+          RID(), [&](TypedArray<Ref<RDUniform>> &u_gr) {
+            u_gr.push_back(make_uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 0,
+                                        blades_buf));
+          });
 
       GrassVisPush gpc{};
       store_projection_col_major(rt_->curr_view_proj, gpc.view_proj);
@@ -5901,7 +5998,8 @@ void FloraGpuScene::record_vis_subpass(int64_t p_draw_list, int64_t p_fb_format,
       for (uint32_t tier = 0u; tier < 3u; ++tier) {
         gpc.blade_tier = tier;
         gpc.blade_offset = blade_offsets[tier];
-        PackedByteArray gpba = struct_to_pba(gpc);
+        const PackedByteArray &gpba =
+            rt_->fill_pba_scratch(rt_->scratch_pc_80, gpc);
         rd->draw_list_set_push_constant(p_draw_list, gpba, gpba.size());
         rd->draw_list_draw_indirect(p_draw_list, false, rt_->indirect_cmd_buf,
                                     cmd_words[tier] * sizeof(uint32_t), 1u, 16u);
@@ -5916,15 +6014,19 @@ void FloraGpuScene::record_vis_subpass(int64_t p_draw_list, int64_t p_fb_format,
         p_fb_format, subpass, 2u, rt_->sh_vis_shell, RD::POLYGON_CULL_DISABLED,
         0u, samples);
     if (pipe_sh.is_valid()) {
-      TypedArray<Ref<RDUniform>> u_sh;
-      u_sh.push_back(make_uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 0,
-                                  rt_->visible_shells_buf));
-      u_sh.push_back(
-          make_uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 1, rt_->macro_cell_buf));
-      RID uset_sh = UniformSetCacheRD::get_cache(rt_->sh_vis_shell, 0, u_sh);
+      RID uset_sh = rt_->get_cached_static_set(
+          rt_->vis_shell_set, rt_->sh_vis_shell, rt_->visible_shells_buf,
+          rt_->macro_cell_buf, RID(), RID(),
+          [&](TypedArray<Ref<RDUniform>> &u_sh) {
+            u_sh.push_back(make_uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 0,
+                                        rt_->visible_shells_buf));
+            u_sh.push_back(make_uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 1,
+                                        rt_->macro_cell_buf));
+          });
       ShellVisPush spc{};
       store_projection_col_major(rt_->curr_view_proj, spc.view_proj);
-      PackedByteArray spba = struct_to_pba(spc);
+      const PackedByteArray &spba =
+          rt_->fill_pba_scratch(rt_->scratch_pc_64, spc);
       rd->draw_list_bind_render_pipeline(p_draw_list, pipe_sh);
       rd->draw_list_bind_uniform_set(p_draw_list, uset_sh, 0);
       rd->draw_list_set_push_constant(p_draw_list, spba, spba.size());
@@ -5937,18 +6039,21 @@ void FloraGpuScene::record_vis_subpass(int64_t p_draw_list, int64_t p_fb_format,
         p_fb_format, subpass, 3u, rt_->sh_vis_voxel, RD::POLYGON_CULL_BACK,
         0u, samples);
     if (pipe_vx.is_valid()) {
-      TypedArray<Ref<RDUniform>> u_vx;
-      u_vx.push_back(make_uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 0,
-                                  rt_->visible_work_buf));
-      u_vx.push_back(make_uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 1,
-                                  rt_->species_table_buf));
-      u_vx.push_back(make_uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 2,
-                                  rt_->instance_anim_buf));
-      u_vx.push_back(make_uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 3,
-                                  rt_->voxel_lookup_buf));
-      u_vx.push_back(
-          make_uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 4, rt_->voxel_brick_buf));
-      RID uset_vx = UniformSetCacheRD::get_cache(rt_->sh_vis_voxel, 0, u_vx);
+      RID uset_vx = rt_->get_cached_static_set(
+          rt_->vis_voxel_set, rt_->sh_vis_voxel, rt_->visible_work_buf,
+          rt_->instance_anim_buf, rt_->voxel_lookup_buf, rt_->voxel_brick_buf,
+          [&](TypedArray<Ref<RDUniform>> &u_vx) {
+            u_vx.push_back(make_uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 0,
+                                        rt_->visible_work_buf));
+            u_vx.push_back(make_uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 1,
+                                        rt_->species_table_buf));
+            u_vx.push_back(make_uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 2,
+                                        rt_->instance_anim_buf));
+            u_vx.push_back(make_uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 3,
+                                        rt_->voxel_lookup_buf));
+            u_vx.push_back(make_uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 4,
+                                        rt_->voxel_brick_buf));
+          });
 
       VoxelVisPush vpc{};
       store_projection_col_major(rt_->curr_view_proj, vpc.view_proj);
@@ -5957,7 +6062,8 @@ void FloraGpuScene::record_vis_subpass(int64_t p_draw_list, int64_t p_fb_format,
       vpc.cam_pos_world[2] = rt_->curr_cam_pos.z;
       vpc.cam_pos_world[3] = 1.0f;
       vpc.voxel_work_offset = rt_->cap_opaque_clusters;
-      PackedByteArray vpba = struct_to_pba(vpc);
+      const PackedByteArray &vpba =
+          rt_->fill_pba_scratch(rt_->scratch_pc_96, vpc);
       rd->draw_list_bind_render_pipeline(p_draw_list, pipe_vx);
       rd->draw_list_bind_uniform_set(p_draw_list, uset_vx, 0);
       rd->draw_list_set_push_constant(p_draw_list, vpba, vpba.size());
@@ -5969,26 +6075,29 @@ void FloraGpuScene::record_vis_subpass(int64_t p_draw_list, int64_t p_fb_format,
     // 100% of 0-discard Subpass 1a Early-Z occluders have written depth!).
     // Partitioned into Woody/Foliage Cutout (cmd word 40) and Terrain Grass Cutout
     // (cmd word 72) so dense ground tufts never starve trees or shrubs.
-    TypedArray<Ref<RDUniform>> u_cu;
-    u_cu.push_back(make_uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 0,
-                                rt_->visible_work_buf));
-    u_cu.push_back(make_uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 1,
-                                rt_->cluster_header_buf));
-    u_cu.push_back(make_uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 2,
-                                rt_->cluster_geom_buf));
-    u_cu.push_back(make_uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 3,
-                                rt_->instance_anim_buf));
-    u_cu.push_back(make_uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 4,
-                                rt_->species_table_buf));
     const RID atlas_tex = rt_->atlas.albedo_alpha_texture();
-    u_cu.push_back(make_uniform(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 5,
-                                rt_->atlas.repeat_mip_sampler(),
-                                atlas_tex));
     const RID bucket_buffer =
         has_custom ? rt_->cutout_buckets : rt_->visible_work_buf;
-    u_cu.push_back(
-        make_uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 9, bucket_buffer));
-    RID uset_cu = UniformSetCacheRD::get_cache(rt_->sh_vis_cutout, 0, u_cu);
+    auto append_base_cu_bindings = [&](TypedArray<Ref<RDUniform>> &dst) {
+      dst.push_back(make_uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 0,
+                                 rt_->visible_work_buf));
+      dst.push_back(make_uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 1,
+                                 rt_->cluster_header_buf));
+      dst.push_back(make_uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 2,
+                                 rt_->cluster_geom_buf));
+      dst.push_back(make_uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 3,
+                                 rt_->instance_anim_buf));
+      dst.push_back(make_uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 4,
+                                 rt_->species_table_buf));
+      dst.push_back(make_uniform(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 5,
+                                 rt_->atlas.repeat_mip_sampler(), atlas_tex));
+      dst.push_back(
+          make_uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 9, bucket_buffer));
+    };
+    RID uset_cu = rt_->get_cached_static_set(
+        rt_->vis_cutout_set, rt_->sh_vis_cutout, rt_->visible_work_buf,
+        rt_->instance_anim_buf, atlas_tex, bucket_buffer,
+        append_base_cu_bindings);
 
     const uint32_t woody_cutout_ofs =
         rt_->cap_opaque_clusters + rt_->cap_voxels;
@@ -6081,7 +6190,7 @@ void FloraGpuScene::record_vis_subpass(int64_t p_draw_list, int64_t p_fb_format,
             rs, *custom_cb, custom_cb->vis_sets, custom_cb->next_vis_set, sh_cu,
             bucket_buffer, rt_->visible_work_buf, rt_->instance_anim_buf,
             rvt_tex, [&](TypedArray<Ref<RDUniform>> &cu_cu) {
-              cu_cu.append_array(u_cu);
+              append_base_cu_bindings(cu_cu);
               cu_cu.push_back(make_uniform(RD::UNIFORM_TYPE_UNIFORM_BUFFER, 12,
                                            rt_->resolve_params_ubo));
               cu_cu.push_back(make_uniform(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE,
@@ -6121,7 +6230,8 @@ void FloraGpuScene::record_vis_subpass(int64_t p_draw_list, int64_t p_fb_format,
           ((use_custom_vis_cutout_vc && rt_->vis_direct_cache_slot) ? 2u : 0u);
       pc.bucket_and_ofs[2] = bucket_id;
       pc.bucket_and_ofs[3] = work_ofs;
-      PackedByteArray pba = struct_to_pba(pc);
+      const PackedByteArray &pba =
+          rt_->fill_pba_scratch(rt_->scratch_pc_128, pc);
       rd->draw_list_bind_render_pipeline(p_draw_list, pipe_cu);
       rd->draw_list_bind_uniform_set(p_draw_list, bind_uset, 0);
       rd->draw_list_set_push_constant(p_draw_list, pba, pba.size());
@@ -6167,39 +6277,77 @@ void FloraGpuScene::record_resolve_subpass(
     return;
   }
 
+  const RID shadow_tex =
+      (rt_->active_dir_shadow_tex.is_valid() && rd &&
+       rd->texture_is_valid(rt_->active_dir_shadow_tex))
+          ? rt_->active_dir_shadow_tex
+          : rt_->fallback_depth_r32f;
+  const std::array<RID, 18> resolve_keys = {
+      vis_layer,
+      rt_->visible_work_buf,
+      rt_->cluster_header_buf,
+      rt_->cluster_geom_buf,
+      rt_->species_table_buf,
+      rt_->voxel_brick_buf,
+      rt_->instance_anim_buf,
+      rt_->grass.blades_buffer(),
+      rt_->macro_cell_buf,
+      rt_->wind_gi.current_bounce_volume(),
+      shadow_tex,
+      rt_->grass.terrain_height_texture(),
+      rt_->resolve_params_ubo,
+      rt_->atlas.albedo_alpha_texture(),
+      rt_->atlas.normal_rough_texture(),
+      rt_->grass.rvt_albedo_array(),
+      rt_->grass.rvt_normal_array(),
+      RID()};
+  bool u_list_built = false;
   TypedArray<Ref<RDUniform>> u_list;
-  u_list.push_back(
-      make_uniform(RD::UNIFORM_TYPE_INPUT_ATTACHMENT, 0, vis_layer));
-  rt_->append_shared_resolve_bindings(u_list);
-  RID uset = UniformSetCacheRD::get_cache(base_sh, 0, u_list);
+  auto ensure_u_list = [&]() -> const TypedArray<Ref<RDUniform>> & {
+    if (!u_list_built) {
+      u_list.push_back(
+          make_uniform(RD::UNIFORM_TYPE_INPUT_ATTACHMENT, 0, vis_layer));
+      rt_->append_shared_resolve_bindings(u_list);
+      u_list_built = true;
+    }
+    return u_list;
+  };
+  RID uset = rt_->get_cached_keyed_set_n(
+      rt_->resolve_base_set, base_sh, resolve_keys,
+      [&](TypedArray<Ref<RDUniform>> &out_u) { out_u = ensure_u_list(); });
 
   rd->draw_list_bind_render_pipeline(p_draw_list, pipe);
   rd->draw_list_bind_uniform_set(p_draw_list, uset, 0);
   rd->draw_list_draw(p_draw_list, false, 1u, 3u);
 
+  bool u_list_vc_built = false;
   TypedArray<Ref<RDUniform>> u_list_vc;
   const bool can_use_vc =
       !is_msaa && !p_has_velocity && rt_->vert_cache_active &&
       rt_->vert_cache_dispatched && rt_->vert_cache_map_buf.is_valid() &&
       rt_->vert_cache_data_buf.is_valid() &&
       rt_->bucket_screen_bounds_buf.is_valid() && rt_->gpu_instance_count > 0u;
-  if (can_use_vc) {
-    u_list_vc = u_list.duplicate();
-    for (int i = 0; i < u_list_vc.size(); ++i) {
-      Ref<RDUniform> u = u_list_vc[i];
-      if (u.is_valid()) {
-        if (u->get_binding() == 5) {
-          u_list_vc[i] = make_uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 5,
-                                      rt_->vert_cache_map_buf);
-        } else if (u->get_binding() == 7) {
-          u_list_vc[i] = make_uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 7,
-                                      rt_->vert_cache_data_buf);
+  auto ensure_u_list_vc = [&]() -> const TypedArray<Ref<RDUniform>> & {
+    if (!u_list_vc_built) {
+      u_list_vc = ensure_u_list().duplicate();
+      for (int i = 0; i < u_list_vc.size(); ++i) {
+        Ref<RDUniform> u = u_list_vc[i];
+        if (u.is_valid()) {
+          if (u->get_binding() == 5) {
+            u_list_vc[i] = make_uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 5,
+                                        rt_->vert_cache_map_buf);
+          } else if (u->get_binding() == 7) {
+            u_list_vc[i] = make_uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 7,
+                                        rt_->vert_cache_data_buf);
+          }
         }
       }
+      u_list_vc.push_back(make_uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 16,
+                                       rt_->bucket_screen_bounds_buf));
+      u_list_vc_built = true;
     }
-    u_list_vc.push_back(make_uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 16,
-                                     rt_->bucket_screen_bounds_buf));
-  }
+    return u_list_vc;
+  };
 
   for (Runtime::CustomBucketGpu &cb : rt_->custom_buckets) {
     if (!cb.valid || cb.desc.is_translucent) {
@@ -6260,8 +6408,12 @@ void FloraGpuScene::record_resolve_subpass(
     if (!cpipe.is_valid()) {
       continue;
     }
-    RID cuset = rt_->get_custom_resolve_set(
-        rs, cb, csh, uset, using_vc ? u_list_vc : u_list);
+    RID cuset = rt_->get_custom_resolve_set_lazy(
+        rs, cb, csh, uset, using_vc ? rt_->vert_cache_map_buf : RID(),
+        using_vc ? rt_->vert_cache_data_buf : RID(),
+        [&]() -> const TypedArray<Ref<RDUniform>> & {
+          return using_vc ? ensure_u_list_vc() : ensure_u_list();
+        });
     rd->draw_list_bind_render_pipeline(p_draw_list, cpipe);
     rd->draw_list_bind_uniform_set(p_draw_list, cuset, 0);
     if (using_vc) {
@@ -6271,7 +6423,8 @@ void FloraGpuScene::record_resolve_subpass(
       fcpc.map_base = cutout ? rt_->cap_opaque_clusters : 0u;
       fcpc.cluster_vec4s = rt_->vert_cache_cluster_vec4s;
       fcpc.bucket_id = cb.desc.bucket_id;
-      PackedByteArray fpba = struct_to_pba(fcpc);
+      const PackedByteArray &fpba =
+          rt_->fill_pba_scratch(rt_->scratch_pc_16, fcpc);
       rd->draw_list_set_push_constant(p_draw_list, fpba, fpba.size());
     }
     if (!is_msaa && buckets.is_valid() && rt_->gpu_instance_count > 0u) {
@@ -6455,7 +6608,8 @@ void FloraGpuScene::record_translucent_pass(int64_t p_draw_list,
         pc.bucket_and_ofs[1] = additive ? 1u : 0u;
         pc.bucket_and_ofs[2] = bucket_id;
         pc.bucket_and_ofs[3] = translucent_work_ofs;
-        PackedByteArray pba = struct_to_pba(pc);
+        const PackedByteArray &pba =
+            rt_->fill_pba_scratch(rt_->scratch_pc_128, pc);
         rd->draw_list_bind_render_pipeline(p_draw_list, pipe);
         rd->draw_list_bind_uniform_set(p_draw_list, bind_uset, 0);
         rd->draw_list_set_push_constant(p_draw_list, pba, pba.size());
@@ -6587,7 +6741,8 @@ void FloraGpuScene::_on_subpass_resolve(int64_t p_draw_list,
       UniformSetCacheRD::get_cache(rt_->sh_tile_classify, 0, cls_u);
 
   ClassifyTilesPush cpc{{sz.x, sz.y}, kMaxActiveScreenTiles, 0u};
-  PackedByteArray cpba = struct_to_pba(cpc);
+  const PackedByteArray &cpba =
+      rt_->fill_pba_scratch(rt_->scratch_pc_16, cpc);
   rd->compute_list_bind_compute_pipeline(cl, rt_->pipe_tile_classify);
   rd->compute_list_bind_uniform_set(cl, cls_uset, 0);
   rd->compute_list_set_push_constant(cl, cpba, cpba.size());
@@ -6612,7 +6767,8 @@ void FloraGpuScene::_on_subpass_resolve(int64_t p_draw_list,
         rt_->sh_tile_compute_resolve[v_idx], 0, res_u);
 
     ComputeResolvePush rpc{has_custom ? 1u : 0u, 0u, 0u, 0u};
-    PackedByteArray rpba = struct_to_pba(rpc);
+    const PackedByteArray &rpba =
+        rt_->fill_pba_scratch(rt_->scratch_pc_16, rpc);
     rd->compute_list_bind_compute_pipeline(
         cl, rt_->pipe_tile_compute_resolve[v_idx]);
     rd->compute_list_bind_uniform_set(cl, res_uset, 0);
@@ -6642,7 +6798,8 @@ void FloraGpuScene::_on_subpass_resolve(int64_t p_draw_list,
         UniformSetCacheRD::get_cache(cb.sh_compute[v_idx], 0, cres_u);
 
     ComputeResolvePush crpc{1u, cb.desc.bucket_id, 0u, 0u};
-    PackedByteArray crpba = struct_to_pba(crpc);
+    const PackedByteArray &crpba =
+        rt_->fill_pba_scratch(rt_->scratch_pc_16, crpc);
     rd->compute_list_bind_compute_pipeline(cl, cb.pipe_compute[v_idx]);
     rd->compute_list_bind_uniform_set(cl, cres_uset, 0);
     rd->compute_list_set_push_constant(cl, crpba, crpba.size());
