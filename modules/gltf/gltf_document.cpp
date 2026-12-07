@@ -4137,6 +4137,37 @@ Error GLTFDocument::_parse_animations(Ref<GLTFState> p_state) {
 			}
 		}
 
+		if (anim_dict.has("extensions")) {
+			const Dictionary exts = anim_dict["extensions"];
+			if (exts.has("ANGE_animation_acl")) {
+				const Dictionary acl_dict = exts["ANGE_animation_acl"];
+				if (acl_dict.has("bufferView")) {
+					const int bvi = int(acl_dict["bufferView"]);
+					if (bvi >= 0 && bvi < p_state->buffer_views.size()) {
+						const Vector<uint8_t> bv_data = p_state->buffer_views[bvi]->load_buffer_view_data(p_state);
+						if (!bv_data.is_empty()) {
+							animation->acl_data.bytes = bv_data;
+							animation->acl_data.sample_rate = acl_dict.has("sampleRate") ? float(acl_dict["sampleRate"]) : 30.0f;
+							animation->acl_data.duration = acl_dict.has("duration") ? float(acl_dict["duration"]) : 0.0f;
+							animation->acl_data.has_scale = acl_dict.has("hasScale") ? bool(acl_dict["hasScale"]) : false;
+							if (acl_dict.has("nodeIndices")) {
+								const Array ni = acl_dict["nodeIndices"];
+								for (int k = 0; k < ni.size(); k++) {
+									animation->acl_data.node_indices.push_back(int(ni[k]));
+								}
+							}
+							if (acl_dict.has("channelMasks")) {
+								const Array cm = acl_dict["channelMasks"];
+								for (int k = 0; k < cm.size(); k++) {
+									animation->acl_data.channel_masks.push_back(uint8_t(int(cm[k])));
+								}
+							}
+						}
+					}
+				}
+			}
+		}
+
 		p_state->animations.push_back(animation);
 	}
 

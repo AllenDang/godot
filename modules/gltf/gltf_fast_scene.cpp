@@ -865,6 +865,17 @@ Ref<Animation> build_animation_fast_impl(
 			anim_end = MAX(anim_end, tvec[i]);
 		}
 	}
+	Ref<AnimationACLData> acl_inst;
+	if (!anim->acl_data.bytes.is_empty()) {
+		acl_inst = AnimationACLData::create_from_bytes(anim->acl_data.bytes, anim->acl_data.sample_rate);
+		if (acl_inst.is_valid()) {
+			if (p_trimming) {
+				anim_start = MIN(anim_start, 0.0);
+			}
+			const double acl_dur = anim->acl_data.duration > 0.0f ? double(anim->acl_data.duration) : double(acl_inst->get_duration());
+			anim_end = MAX(anim_end, acl_dur);
+		}
+	}
 	if (anim_start == Math::INF) {
 		anim_start = 0.0;
 	}
@@ -1174,6 +1185,77 @@ Ref<Animation> build_animation_fast_impl(
 				animation->blend_shape_track_set_keys_bulk(track_idx, rel_sample_times.ptr(), scratch_float.ptr(), int(rel_sample_times.size()));
 			}
 		}
+	}
+
+	// Pass 2b: ANGE_animation_acl compressed tracks (zero-decompression load; evaluated natively by AnimationACLData).
+	if (acl_inst.is_valid()) {
+		animation->set_acl_data(acl_inst);
+		const float eff_sr = anim->acl_data.sample_rate > 0.0f ? anim->acl_data.sample_rate : acl_inst->get_sample_rate();
+		if (eff_sr > 0.0f) {
+			animation->set_step(1.0 / double(eff_sr));
+		}
+		const int count = MIN(anim->acl_data.node_indices.size(), int(acl_inst->get_num_tracks()));
+		for (int ti = 0; ti < count; ti++) {
+				const GLTFNodeIndex node_index = anim->acl_data.node_indices[ti];
+				if (node_index < 0 || node_index >= nodes.size()) {
+					continue;
+				}
+				const uint8_t mask = (ti < anim->acl_data.channel_masks.size()) ? anim->acl_data.channel_masks[ti] : 0x7;
+				if (mask == 0) {
+					continue;
+				}
+				Ref<GLTFNode> gltf_node = nodes[node_index];
+				const bool transform_affects_skinned_mesh_instance =
+						GLTFFastAccess::node_skeleton(gltf_node.ptr()) < 0 &&
+						GLTFFastAccess::node_skin(gltf_node.ptr()) >= 0;
+				if (transform_affects_skinned_mesh_instance) {
+					continue;
+				}
+
+				NodePath transform_node_path;
+				if (p_scene_root) {
+					const GLTFSkeletonIndex skel_idx = GLTFFastAccess::node_skeleton(gltf_node.ptr());
+					if (skel_idx >= 0 && skel_idx < int(skel_path_cache.size()) && !skel_path_cache[uint32_t(skel_idx)].is_empty()) {
+						transform_node_path = NodePath(skel_path_cache[uint32_t(skel_idx)] + ":" + gltf_node->get_name());
+					} else {
+						auto node_el = scene_nodes.find(node_index);
+						if (!node_el) {
+							continue;
+						}
+						transform_node_path = p_scene_root->get_path_to(node_el->value);
+					}
+				} else if (p_direct_ctx && p_direct_ctx->has_vnode_paths) {
+					const GLTFSkeletonIndex skel_idx = GLTFFastAccess::node_skeleton(gltf_node.ptr());
+					if (skel_idx >= 0 && uint32_t(skel_idx) < p_direct_ctx->skel_paths.size() && !p_direct_ctx->skel_paths[uint32_t(skel_idx)].is_empty()) {
+						Vector<StringName> sub;
+						sub.push_back(StringName(gltf_node->get_name()));
+						transform_node_path = NodePath(p_direct_ctx->skel_paths[uint32_t(skel_idx)], sub, false);
+					} else {
+						if (uint32_t(node_index) >= p_direct_ctx->scene_paths.size() || p_direct_ctx->scene_paths[uint32_t(node_index)].is_empty()) {
+							continue;
+						}
+						transform_node_path = NodePath(p_direct_ctx->scene_paths[uint32_t(node_index)], false);
+					}
+				} else {
+					transform_node_path = compute_direct_node_path(nodes, node_index, p_single_root_node_idx);
+				}
+
+				if (mask & 1) {
+					const int idx = animation->add_acl_track(Animation::TYPE_POSITION_3D, ti);
+					animation->track_set_path(idx, transform_node_path);
+					animation->track_set_imported(idx, true);
+				}
+				if (mask & 2) {
+					const int idx = animation->add_acl_track(Animation::TYPE_ROTATION_3D, ti);
+					animation->track_set_path(idx, transform_node_path);
+					animation->track_set_imported(idx, true);
+				}
+				if (mask & 4) {
+					const int idx = animation->add_acl_track(Animation::TYPE_SCALE_3D, ti);
+					animation->track_set_path(idx, transform_node_path);
+					animation->track_set_imported(idx, true);
+				}
+			}
 	}
 
 	// KHR_animation_pointer tracks (when p_scene_root is present).

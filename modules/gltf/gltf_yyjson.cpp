@@ -2689,6 +2689,39 @@ Error gltf_yyjson_populate_state(
 					}
 				}
 			}
+			// Optional ANGE_animation_acl extension
+			if (yyjson_val *a_ext = yyjson_obj_get(aobj, "extensions")) {
+				if (yyjson_val *acl_obj = yyjson_obj_get(a_ext, "ANGE_animation_acl")) {
+					if (yyjson_is_obj(acl_obj)) {
+						const int bvi = int(yj_int(yyjson_obj_get(acl_obj, "bufferView"), -1));
+						const uint8_t *vptr = nullptr;
+						int64_t vlen = 0;
+						if (bvi >= 0 && bvi < state_bvs.size() &&
+								state_bvs[bvi]->get_view_span(p_state.ptr(), vptr, vlen) && vptr && vlen > 0) {
+							anim->acl_data.bytes.resize(int(vlen));
+							memcpy(anim->acl_data.bytes.ptrw(), vptr, size_t(vlen));
+							anim->acl_data.sample_rate = float(yj_num(yyjson_obj_get(acl_obj, "sampleRate"), 30.0));
+							anim->acl_data.duration = float(yj_num(yyjson_obj_get(acl_obj, "duration"), 0.0));
+							yyjson_val *hs = yyjson_obj_get(acl_obj, "hasScale");
+							anim->acl_data.has_scale = hs && yyjson_is_true(hs);
+							if (yyjson_val *ni_arr = yyjson_obj_get(acl_obj, "nodeIndices"); ni_arr && yyjson_is_arr(ni_arr)) {
+								yyjson_arr_iter nit = yyjson_arr_iter_with(ni_arr);
+								yyjson_val *nv = nullptr;
+								while ((nv = yyjson_arr_iter_next(&nit)) != nullptr) {
+									anim->acl_data.node_indices.push_back(int(yj_int(nv, -1)));
+								}
+							}
+							if (yyjson_val *cm_arr = yyjson_obj_get(acl_obj, "channelMasks"); cm_arr && yyjson_is_arr(cm_arr)) {
+								yyjson_arr_iter cit = yyjson_arr_iter_with(cm_arr);
+								yyjson_val *cv = nullptr;
+								while ((cv = yyjson_arr_iter_next(&cit)) != nullptr) {
+									anim->acl_data.channel_masks.push_back(uint8_t(yj_int(cv, 0)));
+								}
+							}
+						}
+					}
+				}
+			}
 			state_anims.push_back(anim);
 		}
 	}
