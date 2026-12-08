@@ -5549,6 +5549,41 @@ RenderingDevice::FramebufferFormatID RenderingDevice::screen_get_framebuffer_for
 	return const_cast<RenderingDevice *>(this)->framebuffer_format_create(screen_attachment);
 }
 
+// Refresh a changed presentation surface before building this frame's LUT and
+// Canvas state. Drawable acquisition still belongs to the final screen blit.
+void RenderingDevice::screen_update_output(DisplayServerEnums::WindowID p_screen) {
+	_THREAD_SAFE_METHOD_
+	auto it = screen_swap_chains.find(p_screen);
+	if (it == screen_swap_chains.end()) {
+		return;
+	}
+	const auto surface = context->surface_get_from_window(p_screen);
+	if (context->surface_get_needs_resize(surface)) {
+		_flush_and_stall_for_all_frames();
+		driver->swap_chain_resize(main_queue, it->value, _get_swap_chain_desired_count());
+	}
+}
+
+RenderingDevice::ScreenOutput RenderingDevice::screen_get_output(DisplayServerEnums::WindowID p_screen) const {
+	_THREAD_SAFE_METHOD_
+	ScreenOutput out;
+	auto it = screen_swap_chains.find(p_screen);
+	if (it == screen_swap_chains.end()) {
+		return out;
+	}
+	out.format = driver->swap_chain_get_format(it->value);
+	if (out.format == DATA_FORMAT_MAX) return out;
+	out.color_space = driver->swap_chain_get_color_space(it->value);
+	if (out.extended()) {
+		out.paper_white = context->window_get_hdr_output_reference_luminance(p_screen);
+		out.peak = context->window_get_hdr_output_max_luminance(p_screen);
+		out.linear_unit_nits = out.color_space == COLOR_SPACE_REC2020_PQ ? out.paper_white : context->window_get_hdr_output_linear_luminance_scale(p_screen);
+		float native_headroom = context->window_get_edr_headroom(p_screen);
+		out.headroom = native_headroom > 0.f ? native_headroom : out.peak / MAX(out.linear_unit_nits, 1.f);
+	}
+	return out;
+}
+
 RenderingDevice::ColorSpace RenderingDevice::screen_get_color_space(DisplayServerEnums::WindowID p_screen) const {
 	_THREAD_SAFE_METHOD_
 

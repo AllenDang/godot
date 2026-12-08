@@ -121,10 +121,15 @@ layout(location = 0) out vec4 frag_color;
 
 #include "tonemap_curves_inc.glsl"
 
+#include "../display_color_inc.glsl"
 #include "combine_lut_sampling_inc.glsl"
 vec3 apply_tonemapping(vec3 color) {
 #ifndef USE_1D_LUT
-	if (params.lut_interpolation != 0u) return sample_combined_lut(source_color_correction, color, params.lut_interpolation == 2u);
+	uint interpolation = params.lut_interpolation & 3u;
+	if (interpolation != 0u) {
+		vec3 value = sample_combined_lut(source_color_correction, display_primaries(color, params.lut_interpolation >> 3), interpolation == 2u);
+		return (params.lut_interpolation & 4u) != 0u ? srgb_to_linear(value) : value;
+	}
 #endif // inputs are LINEAR
 	if (tonemapper_linear) {
 		return color;
@@ -793,6 +798,9 @@ void main() {
 		color.rgb = linear_to_srgb(color.rgb); // Regular linear -> SRGB conversion.
 	}
 
+	if ((params.lut_interpolation & 3u) == 0u) {
+		color.rgb = display_primaries(color.rgb, params.lut_interpolation >> 3);
+	}
 	// Debanding should be done at the end of tonemapping, but before writing to the LDR buffer.
 	// Otherwise, we're adding noise to an already-quantized image.
 	if (deband_8_bit) {

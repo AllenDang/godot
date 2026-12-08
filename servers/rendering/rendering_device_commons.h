@@ -319,6 +319,9 @@ public:
 	enum ColorSpace {
 		COLOR_SPACE_REC709_LINEAR,
 		COLOR_SPACE_REC709_NONLINEAR_SRGB,
+		COLOR_SPACE_DISPLAY_P3_SRGB,
+		COLOR_SPACE_DISPLAY_P3_LINEAR,
+		COLOR_SPACE_REC2020_PQ,
 		COLOR_SPACE_MAX,
 	};
 
@@ -1069,6 +1072,11 @@ protected:
 	/*****************/
 
 	static const char *const FORMAT_NAMES[DATA_FORMAT_MAX];
+
+public:
+	static const char *get_data_format_name(DataFormat p_format) { return FORMAT_NAMES[p_format]; }
+
+protected:
 
 	/*****************/
 	/**** TEXTURE ****/

@@ -159,7 +159,6 @@ private:
 
 	struct TonemapMobile {
 		TonemapPushConstantMobile push_constant;
-		RID stbn_texture;
 		TonemapMobileShaderRD shader;
 		RID shader_version;
 		PipelineCacheRD pipelines[TONEMAP_MOBILE_MODE_MAX];
@@ -202,6 +201,8 @@ public:
 		RID mean, narrow, wide, local_grid[2];
 		Vector2 ray_scale;
 		RID combined_lut;
+		uint32_t display_space = RD::COLOR_SPACE_REC709_NONLINEAR_SRGB;
+		bool encoded_lut = false;
 		bool tetrahedral = false;
 		RID histogram_exposure;
 		bool use_color_correction = false;
@@ -225,7 +226,6 @@ public:
 
 	void tonemapper(RID p_source_color, RID p_dst_framebuffer, const TonemapSettings &p_settings);
 	void tonemapper_mobile(RID p_source_color, RID p_dst_framebuffer, const TonemapSettings &p_settings);
-	void prepare_debanding();
 	void tonemapper_subpass(RD::DrawListID p_subpass_draw_list, RID p_source_color, RD::FramebufferFormatID p_dst_format_id, const TonemapSettings &p_settings);
 };
 

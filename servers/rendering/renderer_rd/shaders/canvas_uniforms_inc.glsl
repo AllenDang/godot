@@ -201,3 +201,8 @@ layout(set = 3, binding = 0) uniform texture2D color_texture;
 layout(set = 3, binding = 1) uniform texture2D normal_texture;
 layout(set = 3, binding = 2) uniform texture2D specular_texture;
 layout(set = 3, binding = 3) uniform sampler texture_sampler;
+
+#include "display_color_inc.glsl"
+vec4 canvas_from_display(vec4 color) {
+	return vec4(display_to_rec709(color.rgb, uint(canvas_data.flags) >> 8), color.a);
+}

@@ -201,6 +201,7 @@ DisplayServerEnums::WindowID DisplayServerMacOS::_create_window(DisplayServerEnu
 #ifdef METAL_ENABLED
 			if (rendering_driver == "metal") {
 				wpd.metal.layer = (__bridge CA::MetalLayer *)layer;
+			wpd.metal.wide_gamut = wd.window_object.screen.colorSpace && CGColorSpaceIsWideGamutRGB(wd.window_object.screen.colorSpace.CGColorSpace);
 			}
 #endif
 			Error err = rendering_context->window_create(window_id_counter, &wpd);
@@ -1909,6 +1910,11 @@ void DisplayServerMacOS::reparent_check(DisplayServerEnums::WindowID p_window) {
 	WindowData &wd = windows[p_window];
 	NSScreen *screen = [wd.window_object screen];
 
+	#ifdef METAL_ENABLED
+	if (rendering_context && rendering_driver == "metal" && screen.colorSpace) {
+		static_cast<RenderingContextDriverMetal *>(rendering_context)->window_set_wide_gamut(p_window, CGColorSpaceIsWideGamutRGB(screen.colorSpace.CGColorSpace));
+	}
+#endif
 	_update_hdr_output(p_window, wd.hdr_output);
 
 	_window_update_display_id(&wd);

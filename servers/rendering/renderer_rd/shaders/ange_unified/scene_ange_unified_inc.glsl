@@ -438,10 +438,12 @@ layout(set = 1, binding = 6) uniform texture2DArray lightmap_textures[MAX_LIGHTM
 #ifdef USE_MULTIVIEW
 layout(set = 1, binding = 9) uniform texture2DArray depth_buffer;
 layout(set = 1, binding = 10) uniform texture2DArray color_buffer;
+layout(set = 1, binding = 44) uniform texture2DArray normal_roughness_buffer;
 #define multiviewSampler sampler2DArray
 #else
 layout(set = 1, binding = 9) uniform texture2D depth_buffer;
 layout(set = 1, binding = 10) uniform texture2D color_buffer;
+layout(set = 1, binding = 44) uniform texture2D normal_roughness_buffer;
 #define multiviewSampler sampler2D
 #endif
 
@@ -606,4 +608,12 @@ vec3 ange_oct_unpack_normal(vec2 packed_oct) {
 	n.y += (n.y >= 0.0) ? -t : t;
 	float len_n = length(n);
 	return (len_n > 1e-5) ? (n / len_n) : vec3(0.0, 0.0, 1.0);
+}
+
+vec4 normal_roughness_compatibility(vec4 packed_value) {
+	if (packed_value.a == 0.0) {
+		return vec4(0.0);
+	}
+	vec3 view_normal = ange_oct_unpack_normal(packed_value.rg) * mat3(scene_data_block.data.view_matrix);
+	return vec4(normalize(view_normal) * 0.5 + 0.5, packed_value.b);
 }

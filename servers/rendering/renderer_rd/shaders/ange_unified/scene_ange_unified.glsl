@@ -949,6 +949,8 @@ layout(location = 4) out float depth_output_buffer;
 
 #elif defined(MODE_VOXEL_CAPTURE)
 layout(location = 0) out float voxel_dummy;
+#elif defined(MODE_COMPACT)
+layout(location = 0) out vec4 compact_out;
 #elif defined(MODE_RSM)
 
 layout(location = 0) out vec4 rsm_flux_out;
@@ -1441,6 +1443,9 @@ void main() {
 	}
 	voxel_dummy = 0.0;
 	return;
+#elif defined(MODE_COMPACT)
+	compact_out = vec4(ange_oct_pack_normal(normalize(mat3(inv_view_matrix) * vec3(normal))), clamp(roughness_highp, 0.0, 1.0), 1.0);
+	return;
 #elif defined(MODE_RSM)
 	// Fast 128x128 Directional RSM Flux + World Normal capture for Real-Time Hybrid GI:
 	vec3 world_rsm_n = vec3(0.0, 1.0, 0.0);
@@ -1574,8 +1579,8 @@ void main() {
 	reactive_coverage = clamp(float(alpha),0.0,1.0);
 #endif
 	frag_color.rgb *= view_pre_exposure(int(ViewIndex));
-	gbuf0_out = vec4(0.0);
-	gbuf1_out = vec4(0.5, 0.5, 0.0, 0.0);
+	gbuf0_out = vec4(0.0, 0.0, 0.0, float(roughness));
+	gbuf1_out = vec4(ange_oct_pack_normal(normalize(vec3(normal))), 0.0, 0.0);
 	gbuf2_out = vec4(0.0); // Unshaded color is already complete.
 	gbuf_depth_out = gl_FragCoord.z;
 	return;

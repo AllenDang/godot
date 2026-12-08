@@ -30,7 +30,11 @@
 
 #include "bokeh_dof.h"
 
-#include "servers/rendering/renderer_rd/effects/copy_effects.h"
+#include "core/os/os.h"
+
+#include "servers/rendering/renderer_rd/framebuffer_cache_rd.h"
+#include "servers/rendering/renderer_rd/storage_rd/render_data_rd.h"
+#include "servers/rendering/renderer_compositor.h"
 #include "servers/rendering/renderer_rd/storage_rd/material_storage.h"
 #include "servers/rendering/renderer_rd/uniform_set_cache_rd.h"
 #include "servers/rendering/rendering_server_globals.h"
@@ -51,14 +55,18 @@ BokehDOF::BokehDOF(bool p_prefer_raster_effects) {
 	bokeh_modes.push_back("\n#define MODE_BOKEH_CIRCULAR\n#define OUTPUT_WEIGHT\n");
 	bokeh_modes.push_back("\n#define MODE_COMPOSITE_BOKEH\n");
 	if (prefer_raster_effects) {
-		bokeh.raster_shader.initialize(bokeh_modes);
-
+		bokeh.raster_shader.initialize({ "#define PREFILTER", "#define CLASSIFY", "#define DILATE", "#define GATHER" });
 		bokeh.shader_version = bokeh.raster_shader.version_create();
-
-		const int att_count[BOKEH_MAX] = { 1, 2, 1, 2, 1, 2, 1 };
-		for (int i = 0; i < BOKEH_MAX; i++) {
-			RD::PipelineColorBlendState blend_state = (i == BOKEH_COMPOSITE) ? RD::PipelineColorBlendState::create_blend(att_count[i]) : RD::PipelineColorBlendState::create_disabled(att_count[i]);
-			bokeh.raster_pipelines[i].setup(bokeh.raster_shader.version_get_shader(bokeh.shader_version, i), RD::RENDER_PRIMITIVE_TRIANGLES, RD::PipelineRasterizationState(), RD::PipelineMultisampleState(), RD::PipelineDepthStencilState(), blend_state, 0);
+		for (int i = 0; i < 4; ++i) {
+			auto blend = RD::PipelineColorBlendState::create_disabled();
+			if (i == 3) {
+				auto &layer = blend.attachments.write[0];
+				layer.enable_blend = true;
+				layer.src_color_blend_factor = RD::BLEND_FACTOR_ONE;
+				layer.dst_color_blend_factor = RD::BLEND_FACTOR_ONE_MINUS_SRC_ALPHA;
+				layer.write_a = false;
+			}
+			bokeh.raster_pipelines[i].setup(bokeh.raster_shader.version_get_shader(bokeh.shader_version, i), RD::RENDER_PRIMITIVE_TRIANGLES, {}, {}, {}, blend, 0);
 		}
 	} else {
 		bokeh.compute_shader.initialize(bokeh_modes);
@@ -72,9 +80,6 @@ BokehDOF::BokehDOF(bool p_prefer_raster_effects) {
 			}
 		}
 
-		for (int i = 0; i < BOKEH_MAX; i++) {
-			bokeh.raster_pipelines[i].clear();
-		}
 	}
 }
 
@@ -296,208 +301,75 @@ void BokehDOF::bokeh_dof_compute(const BokehBuffers &p_buffers, RID p_camera_att
 	RD::get_singleton()->compute_list_end();
 }
 
-void BokehDOF::bokeh_dof_raster(const BokehBuffers &p_buffers, RID p_camera_attributes, float p_cam_znear, float p_cam_zfar, bool p_cam_orthogonal) {
-	ERR_FAIL_COND_MSG(!prefer_raster_effects, "Can't blur-based depth of field with the clustered renderer.");
-
-	UniformSetCacheRD *uniform_set_cache = UniformSetCacheRD::get_singleton();
-	ERR_FAIL_NULL(uniform_set_cache);
-	MaterialStorage *material_storage = MaterialStorage::get_singleton();
-	ERR_FAIL_NULL(material_storage);
-
-	bool dof_far = RSG::camera_attributes->camera_attributes_get_dof_far_enabled(p_camera_attributes);
-	float dof_far_begin = RSG::camera_attributes->camera_attributes_get_dof_far_distance(p_camera_attributes);
-	float dof_far_size = RSG::camera_attributes->camera_attributes_get_dof_far_transition(p_camera_attributes);
-	bool dof_near = RSG::camera_attributes->camera_attributes_get_dof_near_enabled(p_camera_attributes);
-	float dof_near_begin = RSG::camera_attributes->camera_attributes_get_dof_near_distance(p_camera_attributes);
-	float dof_near_size = RSG::camera_attributes->camera_attributes_get_dof_near_transition(p_camera_attributes);
-	float bokeh_size = RSG::camera_attributes->camera_attributes_get_dof_blur_amount(p_camera_attributes) * 64; // Base 64 pixel radius.
-
-	RSE::DOFBokehShape bokeh_shape = RSG::camera_attributes->camera_attributes_get_dof_blur_bokeh_shape();
-	RSE::DOFBlurQuality blur_quality = RSG::camera_attributes->camera_attributes_get_dof_blur_quality();
-
-	// setup our base push constant
-	memset(&bokeh.push_constant, 0, sizeof(BokehPushConstant));
-
-	bokeh.push_constant.orthogonal = p_cam_orthogonal;
-	bokeh.push_constant.size[0] = p_buffers.base_texture_size.width;
-	bokeh.push_constant.size[1] = p_buffers.base_texture_size.height;
-	bokeh.push_constant.z_far = p_cam_zfar;
-	bokeh.push_constant.z_near = p_cam_znear;
-
-	bokeh.push_constant.second_pass = false;
-	bokeh.push_constant.half_size = false;
-	bokeh.push_constant.blur_size = bokeh_size;
-
-	// setup our uniforms
-	RID default_sampler = material_storage->sampler_rd_get_default(RSE::CANVAS_ITEM_TEXTURE_FILTER_LINEAR, RSE::CANVAS_ITEM_TEXTURE_REPEAT_DISABLED);
-
-	RD::Uniform u_base_texture(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 0, Vector<RID>({ default_sampler, p_buffers.base_texture }));
-	RD::Uniform u_depth_texture(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 0, Vector<RID>({ default_sampler, p_buffers.depth_texture }));
-	RD::Uniform u_secondary_texture(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 0, Vector<RID>({ default_sampler, p_buffers.secondary_texture }));
-	RD::Uniform u_half_texture0(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 0, Vector<RID>({ default_sampler, p_buffers.half_texture[0] }));
-	RD::Uniform u_half_texture1(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 0, Vector<RID>({ default_sampler, p_buffers.half_texture[1] }));
-	RD::Uniform u_weight_texture0(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 0, Vector<RID>({ default_sampler, p_buffers.weight_texture[0] }));
-	RD::Uniform u_weight_texture1(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 0, Vector<RID>({ default_sampler, p_buffers.weight_texture[1] }));
-	RD::Uniform u_weight_texture2(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 0, Vector<RID>({ default_sampler, p_buffers.weight_texture[2] }));
-	RD::Uniform u_weight_texture3(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 0, Vector<RID>({ default_sampler, p_buffers.weight_texture[3] }));
-
-	if (dof_far || dof_near) {
-		if (dof_far) {
-			bokeh.push_constant.blur_far_active = true;
-			bokeh.push_constant.blur_far_begin = dof_far_begin;
-			bokeh.push_constant.blur_far_end = dof_far_begin + dof_far_size;
-		}
-
-		if (dof_near) {
-			bokeh.push_constant.blur_near_active = true;
-			bokeh.push_constant.blur_near_begin = dof_near_begin;
-			bokeh.push_constant.blur_near_end = dof_near_begin - dof_near_size;
-		}
-
-		{
-			// generate our depth data
-			RID shader = bokeh.raster_shader.version_get_shader(bokeh.shader_version, BOKEH_GEN_BLUR_SIZE);
-			ERR_FAIL_COND(shader.is_null());
-
-			RID framebuffer = p_buffers.base_weight_fb;
-			RD::DrawListID draw_list = RD::get_singleton()->draw_list_begin(framebuffer, RD::DRAW_IGNORE_ALL);
-			RD::get_singleton()->draw_list_bind_render_pipeline(draw_list, bokeh.raster_pipelines[BOKEH_GEN_BLUR_SIZE].get_render_pipeline(RD::INVALID_ID, RD::get_singleton()->framebuffer_get_format(framebuffer)));
-			RD::get_singleton()->draw_list_bind_uniform_set(draw_list, uniform_set_cache->get_cache(shader, 0, u_depth_texture), 0);
-
-			RD::get_singleton()->draw_list_set_push_constant(draw_list, &bokeh.push_constant, sizeof(BokehPushConstant));
-
-			RD::get_singleton()->draw_list_draw(draw_list, false, 1u, 3u);
-			RD::get_singleton()->draw_list_end();
-		}
-
-		if (bokeh_shape == RSE::DOF_BOKEH_BOX || bokeh_shape == RSE::DOF_BOKEH_HEXAGON) {
-			// double pass approach
-			BokehMode mode = bokeh_shape == RSE::DOF_BOKEH_BOX ? BOKEH_GEN_BOKEH_BOX : BOKEH_GEN_BOKEH_HEXAGONAL;
-
-			RID shader = bokeh.raster_shader.version_get_shader(bokeh.shader_version, mode);
-			ERR_FAIL_COND(shader.is_null());
-
-			if (blur_quality == RSE::DOF_BLUR_QUALITY_VERY_LOW || blur_quality == RSE::DOF_BLUR_QUALITY_LOW) {
-				//box and hexagon are more or less the same, and they can work in either half (very low and low quality) or full (medium and high quality_ sizes)
-				bokeh.push_constant.size[0] = p_buffers.base_texture_size.x >> 1;
-				bokeh.push_constant.size[1] = p_buffers.base_texture_size.y >> 1;
-				bokeh.push_constant.half_size = true;
-				bokeh.push_constant.blur_size *= 0.5;
-			}
-
-			static const int quality_samples[4] = { 6, 12, 12, 24 };
-			bokeh.push_constant.blur_scale = 0.5;
-			bokeh.push_constant.steps = quality_samples[blur_quality];
-
-			RID framebuffer = bokeh.push_constant.half_size ? p_buffers.half_fb[0] : p_buffers.secondary_fb;
-
-			// Pass 1
-			RD::DrawListID draw_list = RD::get_singleton()->draw_list_begin(framebuffer, RD::DRAW_IGNORE_ALL);
-			RD::get_singleton()->draw_list_bind_render_pipeline(draw_list, bokeh.raster_pipelines[mode].get_render_pipeline(RD::INVALID_ID, RD::get_singleton()->framebuffer_get_format(framebuffer)));
-			RD::get_singleton()->draw_list_bind_uniform_set(draw_list, uniform_set_cache->get_cache(shader, 0, u_base_texture), 0);
-			RD::get_singleton()->draw_list_bind_uniform_set(draw_list, uniform_set_cache->get_cache(shader, 1, u_weight_texture0), 1);
-
-			RD::get_singleton()->draw_list_set_push_constant(draw_list, &bokeh.push_constant, sizeof(BokehPushConstant));
-
-			RD::get_singleton()->draw_list_draw(draw_list, false, 1u, 3u);
-			RD::get_singleton()->draw_list_end();
-
-			// Pass 2
-			if (!bokeh.push_constant.half_size) {
-				// do not output weight, we're writing back into our base buffer
-				mode = bokeh_shape == RSE::DOF_BOKEH_BOX ? BOKEH_GEN_BOKEH_BOX_NOWEIGHT : BOKEH_GEN_BOKEH_HEXAGONAL_NOWEIGHT;
-
-				shader = bokeh.raster_shader.version_get_shader(bokeh.shader_version, mode);
-				ERR_FAIL_COND(shader.is_null());
-			}
-			bokeh.push_constant.second_pass = true;
-
-			framebuffer = bokeh.push_constant.half_size ? p_buffers.half_fb[1] : p_buffers.base_fb;
-			RD::Uniform texture = bokeh.push_constant.half_size ? u_half_texture0 : u_secondary_texture;
-			RD::Uniform weight = bokeh.push_constant.half_size ? u_weight_texture2 : u_weight_texture1;
-
-			draw_list = RD::get_singleton()->draw_list_begin(framebuffer, RD::DRAW_IGNORE_ALL);
-			RD::get_singleton()->draw_list_bind_render_pipeline(draw_list, bokeh.raster_pipelines[mode].get_render_pipeline(RD::INVALID_ID, RD::get_singleton()->framebuffer_get_format(framebuffer)));
-			RD::get_singleton()->draw_list_bind_uniform_set(draw_list, uniform_set_cache->get_cache(shader, 0, texture), 0);
-			RD::get_singleton()->draw_list_bind_uniform_set(draw_list, uniform_set_cache->get_cache(shader, 1, weight), 1);
-
-			RD::get_singleton()->draw_list_set_push_constant(draw_list, &bokeh.push_constant, sizeof(BokehPushConstant));
-
-			RD::get_singleton()->draw_list_draw(draw_list, false, 1u, 3u);
-			RD::get_singleton()->draw_list_end();
-
-			if (bokeh.push_constant.half_size) {
-				// Compose pass
-				mode = BOKEH_COMPOSITE;
-				shader = bokeh.raster_shader.version_get_shader(bokeh.shader_version, mode);
-				ERR_FAIL_COND(shader.is_null());
-
-				framebuffer = p_buffers.base_fb;
-
-				draw_list = RD::get_singleton()->draw_list_begin(framebuffer);
-				RD::get_singleton()->draw_list_bind_render_pipeline(draw_list, bokeh.raster_pipelines[mode].get_render_pipeline(RD::INVALID_ID, RD::get_singleton()->framebuffer_get_format(framebuffer)));
-				RD::get_singleton()->draw_list_bind_uniform_set(draw_list, uniform_set_cache->get_cache(shader, 0, u_half_texture1), 0);
-				RD::get_singleton()->draw_list_bind_uniform_set(draw_list, uniform_set_cache->get_cache(shader, 1, u_weight_texture3), 1);
-				RD::get_singleton()->draw_list_bind_uniform_set(draw_list, uniform_set_cache->get_cache(shader, 2, u_weight_texture0), 2);
-
-				RD::get_singleton()->draw_list_set_push_constant(draw_list, &bokeh.push_constant, sizeof(BokehPushConstant));
-
-				RD::get_singleton()->draw_list_draw(draw_list, false, 1u, 3u);
-				RD::get_singleton()->draw_list_end();
-			}
-
-		} else {
-			// circular is a single pass approach
-			BokehMode mode = BOKEH_GEN_BOKEH_CIRCULAR;
-
-			RID shader = bokeh.raster_shader.version_get_shader(bokeh.shader_version, mode);
-			ERR_FAIL_COND(shader.is_null());
-
-			{
-				// circle always runs in half size, otherwise too expensive (though the code below does support making this optional)
-				bokeh.push_constant.size[0] = p_buffers.base_texture_size.x >> 1;
-				bokeh.push_constant.size[1] = p_buffers.base_texture_size.y >> 1;
-				bokeh.push_constant.half_size = true;
-				// bokeh.push_constant.blur_size *= 0.5;
-			}
-
-			static const float quality_scale[4] = { 8.0, 4.0, 1.0, 0.5 };
-			bokeh.push_constant.blur_scale = quality_scale[blur_quality];
-			bokeh.push_constant.steps = 0.0;
-
-			RID framebuffer = bokeh.push_constant.half_size ? p_buffers.half_fb[0] : p_buffers.secondary_fb;
-
-			RD::DrawListID draw_list = RD::get_singleton()->draw_list_begin(framebuffer, RD::DRAW_IGNORE_ALL);
-			RD::get_singleton()->draw_list_bind_render_pipeline(draw_list, bokeh.raster_pipelines[mode].get_render_pipeline(RD::INVALID_ID, RD::get_singleton()->framebuffer_get_format(framebuffer)));
-			RD::get_singleton()->draw_list_bind_uniform_set(draw_list, uniform_set_cache->get_cache(shader, 0, u_base_texture), 0);
-			RD::get_singleton()->draw_list_bind_uniform_set(draw_list, uniform_set_cache->get_cache(shader, 1, u_weight_texture0), 1);
-
-			RD::get_singleton()->draw_list_set_push_constant(draw_list, &bokeh.push_constant, sizeof(BokehPushConstant));
-
-			RD::get_singleton()->draw_list_draw(draw_list, false, 1u, 3u);
-			RD::get_singleton()->draw_list_end();
-
-			if (bokeh.push_constant.half_size) {
-				// Compose
-				mode = BOKEH_COMPOSITE;
-				shader = bokeh.raster_shader.version_get_shader(bokeh.shader_version, mode);
-				ERR_FAIL_COND(shader.is_null());
-
-				framebuffer = p_buffers.base_fb;
-
-				draw_list = RD::get_singleton()->draw_list_begin(framebuffer);
-				RD::get_singleton()->draw_list_bind_render_pipeline(draw_list, bokeh.raster_pipelines[mode].get_render_pipeline(RD::INVALID_ID, RD::get_singleton()->framebuffer_get_format(framebuffer)));
-				RD::get_singleton()->draw_list_bind_uniform_set(draw_list, uniform_set_cache->get_cache(shader, 0, u_half_texture0), 0);
-				RD::get_singleton()->draw_list_bind_uniform_set(draw_list, uniform_set_cache->get_cache(shader, 1, u_weight_texture2), 1);
-				RD::get_singleton()->draw_list_bind_uniform_set(draw_list, uniform_set_cache->get_cache(shader, 2, u_weight_texture0), 2);
-
-				RD::get_singleton()->draw_list_set_push_constant(draw_list, &bokeh.push_constant, sizeof(BokehPushConstant));
-
-				RD::get_singleton()->draw_list_draw(draw_list, false, 1u, 3u);
-				RD::get_singleton()->draw_list_end();
-			} else {
-				CopyEffects::get_singleton()->copy_raster(p_buffers.secondary_texture, p_buffers.base_fb);
-			}
+void BokehDOF::process_pre_temporal(const RenderDataRD *p_data, bool p_back_depth, bool p_temporal) {
+	auto rb = p_data->render_buffers;
+	const RID camera = p_data->camera_attributes;
+	auto *attrs = RSG::camera_attributes;
+	if (p_data->transparent_bg || !attrs->camera_attributes_uses_dof(camera)) {
+		return;
+	}
+	rb->mark_dof_used();
+	static const bool trace = OS::get_singleton()->get_environment("ANGE_POSTFX_TRACE") == "1";
+	if (trace) {
+		rb->set_meta(SNAME("_ange_dof_taps"), p_temporal ? 9 : 13);
+	}
+	const Size2i half = (rb->get_internal_size() + Size2i(1, 1)) / 2;
+	const Size2i tiles = (half + Size2i(7, 7)) / 8;
+	const StringName names[] = { SNAME("prefilter"), SNAME("tiles"), SNAME("dilated") };
+	const StringName scope = SNAME("bokeh_dof");
+	for (int i = 0; i < 3; ++i) {
+		if (!rb->has_texture(scope, names[i])) {
+			rb->create_texture(scope, names[i], i ? RD::DATA_FORMAT_R16G16_SFLOAT : RD::DATA_FORMAT_R16G16B16A16_SFLOAT,
+					RD::TEXTURE_USAGE_SAMPLING_BIT | RD::TEXTURE_USAGE_COLOR_ATTACHMENT_BIT, RD::TEXTURE_SAMPLES_1, i ? tiles : half);
 		}
 	}
+	struct {
+		float near_z, far_z, near_focus, far_focus;
+		float near_transition, far_transition, radius, phase;
+		uint32_t near_enabled, far_enabled, orthogonal, temporal;
+	} push{};
+	push.near_focus = attrs->camera_attributes_get_dof_near_distance(camera);
+	push.far_focus = attrs->camera_attributes_get_dof_far_distance(camera);
+	push.near_transition = attrs->camera_attributes_get_dof_near_transition(camera);
+	push.far_transition = attrs->camera_attributes_get_dof_far_transition(camera);
+	push.radius = 32.f * attrs->camera_attributes_get_dof_blur_amount(camera);
+	push.phase = p_temporal ? float(RSG::rasterizer->get_frame_number() % 64) : 0.f;
+	push.near_enabled = attrs->camera_attributes_get_dof_near_enabled(camera);
+	push.far_enabled = attrs->camera_attributes_get_dof_far_enabled(camera);
+	push.orthogonal = p_data->scene_data->cam_orthogonal;
+	push.temporal = p_temporal;
+	RD *rd = RD::get_singleton();
+	auto *sets = UniformSetCacheRD::get_singleton();
+	RID sampler = MaterialStorage::get_singleton()->sampler_rd_get_default(RSE::CANVAS_ITEM_TEXTURE_FILTER_NEAREST, RSE::CANVAS_ITEM_TEXTURE_REPEAT_DISABLED);
+	auto sample = [&](int binding, RID texture) { return RD::Uniform(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, binding, { sampler, texture }); };
+	rd->draw_command_begin_label("Pre-temporal Bokeh DoF");
+	for (uint32_t eye = 0; eye < rb->get_view_count(); ++eye) {
+		RID color = rb->get_internal_texture(eye);
+		RID depth = p_back_depth ? rb->get_texture_slice(RB_SCOPE_BUFFERS, RB_TEX_BACK_DEPTH, eye, 0) : rb->get_depth_texture(eye);
+		push.near_z = p_data->scene_data->view_projection[eye].get_z_near();
+		push.far_z = p_data->scene_data->view_projection[eye].get_z_far();
+		RID images[3];
+		for (int i = 0; i < 3; ++i) {
+			images[i] = rb->get_texture_slice(scope, names[i], eye, 0);
+		}
+		for (int i = 0; i < 4; ++i) {
+			RID shader = bokeh.raster_shader.version_get_shader(bokeh.shader_version, i);
+			RID fb = FramebufferCacheRD::get_singleton()->get_cache(i == 3 ? color : images[i]);
+			RID set;
+			if (i == 0) {
+				set = sets->get_cache(shader, 0, sample(0, color), sample(1, depth));
+			} else if (i == 3) {
+				set = sets->get_cache(shader, 0, sample(0, images[0]), sample(1, depth), sample(2, images[2]));
+			} else {
+				set = sets->get_cache(shader, 0, sample(0, images[i - 1]));
+			}
+			auto list = rd->draw_list_begin(fb, i == 3 ? RD::DRAW_DEFAULT_ALL : RD::DRAW_IGNORE_COLOR_ALL);
+			rd->draw_list_bind_render_pipeline(list, bokeh.raster_pipelines[i].get_render_pipeline(RD::INVALID_ID, rd->framebuffer_get_format(fb)));
+			rd->draw_list_bind_uniform_set(list, set, 0);
+			rd->draw_list_set_push_constant(list, &push, sizeof(push));
+			rd->draw_list_draw(list, false, 1, 3);
+			rd->draw_list_end();
+		}
+	}
+	rd->draw_command_end_label();
 }

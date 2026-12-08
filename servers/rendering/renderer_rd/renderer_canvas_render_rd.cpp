@@ -728,6 +728,7 @@ void RendererCanvasRenderRD::canvas_render_items(RID p_to_render_target, Item *p
 		state_buffer.shadow_pixel_size = 1.0f / (float)(state.shadow_texture_size);
 
 		state_buffer.flags = use_linear_colors ? CANVAS_FLAGS_CONVERT_ATTRIBUTES_TO_LINEAR : 0;
+		state_buffer.flags |= uint32_t(texture_storage->render_target_get_output(p_to_render_target).color_space) << 8;
 
 		RD::get_singleton()->buffer_update(state.canvas_state_buffer, 0, sizeof(State::Buffer), &state_buffer);
 	}
@@ -1769,6 +1770,7 @@ RendererCanvasRenderRD::RendererCanvasRenderRD() {
 	{
 		//shader compiler
 		ShaderCompiler::DefaultIdentifierActions actions;
+		actions.canvas_display_linear = true;
 
 		actions.renames["VERTEX"] = "vertex";
 		actions.renames["LIGHT_VERTEX"] = "light_vertex";

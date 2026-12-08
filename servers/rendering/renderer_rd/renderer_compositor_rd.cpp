@@ -29,6 +29,7 @@
 /**************************************************************************/
 
 #include "renderer_compositor_rd.h"
+#include "effects/stbn.gen.h"
 
 #include "core/config/engine.h"
 #include "core/config/project_settings.h"
@@ -47,6 +48,7 @@ void RendererCompositorRD::blit_render_targets_to_screen(DisplayServerEnums::Win
 		return;
 	}
 
+	RID stbn = get_stbn_texture();
 	BlitPipelines blit_pipelines = _get_blit_pipelines_for_format(RD::get_singleton()->screen_get_framebuffer_format(p_screen));
 
 	Size2 logical_screen_size(RD::get_singleton()->screen_get_width(p_screen), RD::get_singleton()->screen_get_height(p_screen));
@@ -74,7 +76,7 @@ void RendererCompositorRD::blit_render_targets_to_screen(DisplayServerEnums::Win
 	const RD::ColorSpace color_space = RD::get_singleton()->screen_get_color_space(p_screen);
 	const float reference_luminance = RD::get_singleton()->get_context_driver()->window_get_hdr_output_reference_luminance(p_screen);
 	const float linear_luminance_scale = RD::get_singleton()->get_context_driver()->window_get_hdr_output_linear_luminance_scale(p_screen);
-	const float output_max_value = RD::get_singleton()->get_context_driver()->window_get_output_max_linear_value(p_screen);
+	const float output_max_value = RD::get_singleton()->screen_get_output(p_screen).peak / MAX(reference_luminance, 1.f);
 	const float reference_multiplier = _compute_reference_multiplier(color_space, reference_luminance, linear_luminance_scale);
 
 	for (int i = 0; i < p_amount; i++) {
@@ -90,6 +92,7 @@ void RendererCompositorRD::blit_render_targets_to_screen(DisplayServerEnums::Win
 			u.append_id(blit.sampler);
 			u.append_id(rd_texture);
 			uniforms.push_back(u);
+			uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 1, { blit.sampler, stbn }));
 			RID uniform_set = RD::get_singleton()->uniform_set_create(uniforms, blit.shader.version_get_shader(blit.shader_version, BLIT_MODE_NORMAL), 0);
 
 			it = render_target_descriptors.insert(rd_texture, uniform_set);
@@ -127,6 +130,8 @@ void RendererCompositorRD::blit_render_targets_to_screen(DisplayServerEnums::Win
 		blit.push_constant.k2 = p_render_targets[i].lens_distortion.k2;
 		blit.push_constant.upscale = p_render_targets[i].lens_distortion.upscale;
 		blit.push_constant.aspect_ratio = p_render_targets[i].lens_distortion.aspect_ratio;
+		blit.push_constant.frame_index = frame;
+		blit.push_constant.source_space = texture_storage->render_target_get_output(p_render_targets[i].render_target).color_space;
 		blit.push_constant.source_is_srgb = !texture_storage->render_target_is_using_hdr(p_render_targets[i].render_target);
 		blit.push_constant.use_debanding = texture_storage->render_target_is_using_debanding(p_render_targets[i].render_target);
 		blit.push_constant.target_color_space = color_space;
@@ -190,6 +195,21 @@ void RendererCompositorRD::initialize() {
 
 uint64_t RendererCompositorRD::frame = 1;
 
+RID RendererCompositorRD::get_stbn_texture() {
+	if (blit.stbn_texture.is_null()) {
+		RD::TextureFormat tf;
+		tf.format = RD::DATA_FORMAT_R8_UNORM;
+		tf.width = 64;
+		tf.height = sizeof(stbn_atlas) / tf.width;
+		tf.usage_bits = RD::TEXTURE_USAGE_SAMPLING_BIT;
+		Vector<uint8_t> bytes;
+		bytes.resize(sizeof(stbn_atlas));
+		memcpy(bytes.ptrw(), stbn_atlas, sizeof(stbn_atlas));
+		blit.stbn_texture = RD::get_singleton()->texture_create(tf, RD::TextureView(), { bytes });
+	}
+	return blit.stbn_texture;
+}
+
 void RendererCompositorRD::finalize() {
 	texture_storage->_tex_blit_shader_free();
 	memdelete(scene);
@@ -206,6 +226,7 @@ void RendererCompositorRD::finalize() {
 	blit.shader.version_free(blit.shader_version);
 	RD::get_singleton()->free_rid(blit.index_buffer);
 	RD::get_singleton()->free_rid(blit.sampler);
+	if (blit.stbn_texture.is_valid()) RD::get_singleton()->free_rid(blit.stbn_texture);
 }
 
 RendererCompositorRD::BlitPipelines RendererCompositorRD::_get_blit_pipelines_for_format(RenderingDevice::FramebufferFormatID format) {
@@ -224,6 +245,9 @@ RendererCompositorRD::BlitPipelines RendererCompositorRD::_get_blit_pipelines_fo
 
 float RendererCompositorRD::_compute_reference_multiplier(RD::ColorSpace p_color_space, const float p_reference_luminance, const float p_linear_luminance_scale) {
 	switch (p_color_space) {
+		case RD::COLOR_SPACE_REC2020_PQ:
+			return p_reference_luminance / 10000.f;
+		case RD::COLOR_SPACE_DISPLAY_P3_LINEAR:
 		case RD::COLOR_SPACE_REC709_LINEAR:
 			return p_reference_luminance / p_linear_luminance_scale;
 		default:
@@ -242,6 +266,7 @@ void RendererCompositorRD::set_boot_image_with_stretch(const Ref<Image> &p_image
 		return;
 	}
 
+	RID stbn = get_stbn_texture();
 	BlitPipelines blit_pipelines = _get_blit_pipelines_for_format(RD::get_singleton()->screen_get_framebuffer_format(DisplayServerEnums::MAIN_WINDOW_ID));
 
 	RID texture = texture_storage->texture_allocate();
@@ -263,6 +288,7 @@ void RendererCompositorRD::set_boot_image_with_stretch(const Ref<Image> &p_image
 		u.append_id(sampler);
 		u.append_id(rd_texture);
 		uniforms.push_back(u);
+		uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 1, { blit.sampler, stbn }));
 		uset = RD::get_singleton()->uniform_set_create(uniforms, blit.shader.version_get_shader(blit.shader_version, BLIT_MODE_NORMAL), 0);
 	}
 
@@ -279,7 +305,7 @@ void RendererCompositorRD::set_boot_image_with_stretch(const Ref<Image> &p_image
 	const float reference_multiplier = _compute_reference_multiplier(color_space, reference_luminance, linear_luminance_scale);
 
 	Color clear_color = p_color;
-	if (color_space != RD::COLOR_SPACE_REC709_NONLINEAR_SRGB) {
+	if (color_space == RD::COLOR_SPACE_REC709_LINEAR || color_space == RD::COLOR_SPACE_DISPLAY_P3_LINEAR) {
 		// draw_list_begin_for_screen requires linear-encoded Color when using an HDR buffer.
 		clear_color = p_color.srgb_to_linear();
 
@@ -313,6 +339,8 @@ void RendererCompositorRD::set_boot_image_with_stretch(const Ref<Image> &p_image
 	blit.push_constant.k2 = 0;
 	blit.push_constant.upscale = 1.0;
 	blit.push_constant.aspect_ratio = 1.0;
+	blit.push_constant.source_space = RD::COLOR_SPACE_REC709_NONLINEAR_SRGB;
+	blit.push_constant.frame_index = frame;
 	blit.push_constant.source_is_srgb = true;
 	blit.push_constant.use_debanding = false;
 	blit.push_constant.target_color_space = color_space;

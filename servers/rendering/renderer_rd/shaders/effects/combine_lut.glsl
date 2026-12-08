@@ -22,7 +22,9 @@ layout(rgb10_a2,set=0,binding=3) uniform writeonly image3D destination;
 layout(push_constant,std430) uniform Command {
 	uint mode, first, last, scene_grading;
 	float weight;
+	uint color_space;
 } cmd;
+#include "../display_color_inc.glsl"
 
 #include "tonemap_curves_inc.glsl"
 #include "aces2_output_inc.glsl"
@@ -78,12 +80,16 @@ void main() {
 	ivec3 cell = ivec3(gl_GlobalInvocationID.xyz);
 	uint index = gl_GlobalInvocationID.x + 32u*(gl_GlobalInvocationID.y + 32u*gl_GlobalInvocationID.z);
 	vec3 x = (exp2(vec3(cell) * (log2(4194305.0)/31.0)) - 1.0)/4096.0;
-	vec3 sum = cmd.weight * transform(x);
+	vec3 sum = cmd.weight * transform(display_to_rec709(x, cmd.color_space));
 	if (cmd.first == 0u) sum += total[index].rgb;
 	if (cmd.last == 0u) {
 		total[index] = vec4(sum,1);
 		return;
 	}
+	sum = display_primaries(sum, cmd.color_space);
+#ifndef HDR_LUT
+	sum = linear_to_srgb(clamp(sum, 0.0, 1.0));
+#endif
 #ifdef PACKED_BUFFER
 	uvec3 rgb = uvec3(round(clamp(sum,0.0,1.0)*1023.0));
 	packed_color[cell.x + 64*(cell.y + 32*cell.z)] = rgb.r | (rgb.g<<10) | (rgb.b<<20) | (3u<<30);

@@ -135,6 +135,7 @@ void RenderAngeUnified::RenderBufferDataAngeUnified::free_data() {
 			*id = RID();
 		}
 	}
+	compact_normal = RID();
 	last_resolved_color = RID();
 	last_resolved_depth = RID();
 	screen_history = ScreenGIHistory();
@@ -151,6 +152,7 @@ void RenderAngeUnified::RenderBufferDataAngeUnified::free_data() {
 	sdsm.generation = next_generation;
 	if (render_buffers) {
 		render_buffers->clear_context(RB_SCOPE_ANGE_UNIFIED);
+		render_buffers->clear_context(SNAME("compact_geometry"));
 		render_buffers->clear_context(SNAME("ange_taau"));
 		render_buffers->clear_context(SNAME("ange_unified_gi"));
 	}
@@ -178,6 +180,9 @@ void RenderAngeUnified::RenderBufferDataAngeUnified::ensure_allocated(RD::DataFo
 			*id = RID();
 		}
 	}
+
+	render_buffers->clear_context(SNAME("compact_geometry"));
+	compact_normal = RID();
 
 	// Keep SAMPLING_BIT off GBuf0/1/2 so Metal promotes them to MTL::StorageModeMemoryless
 	// and fuses all 5 TBDR subpasses inside a single hardware RenderCommandEncoder!
@@ -221,6 +226,27 @@ void RenderAngeUnified::RenderBufferDataAngeUnified::ensure_allocated(RD::DataFo
 	last_valid_depth_ping = 0;
 	prev_frame_valid = false;
 	velocity_static_cleared = false;
+	clear_cached_handles();
+}
+
+void RenderAngeUnified::RenderBufferDataAngeUnified::set_normal_export(bool p_needed) {
+	if (compact_normal.is_valid() == p_needed) {
+		return;
+	}
+	RD *rd = RD::get_singleton();
+	// The default GBuffer has only eight roughness bits. Widen its transient
+	// payload for exporting views so the 10-bit output retains source precision.
+	auto tf = rd->texture_get_format(gbuf0);
+	rd->free_rid(gbuf0);
+	tf.format = p_needed ? RD::DATA_FORMAT_R16G16B16A16_SFLOAT : RD::DATA_FORMAT_R8G8B8A8_UNORM;
+	gbuf0 = rd->texture_create(tf, RD::TextureView());
+	if (p_needed) {
+		compact_normal = render_buffers->create_texture(SNAME("compact_geometry"), SNAME("normal_roughness"),
+				RD::DATA_FORMAT_A2B10G10R10_UNORM_PACK32, RD::TEXTURE_USAGE_COLOR_ATTACHMENT_BIT | RD::TEXTURE_USAGE_SAMPLING_BIT);
+	} else {
+		render_buffers->clear_context(SNAME("compact_geometry"));
+		compact_normal = RID();
+	}
 	clear_cached_handles();
 }
 
@@ -314,6 +340,10 @@ RID RenderAngeUnified::RenderBufferDataAngeUnified::get_main_multipass_fb(RID p_
 	pass1.input_attachments.push_back(3);
 	pass1.input_attachments.push_back(4);
 	pass1.color_attachments.push_back(0);
+	if (compact_normal.is_valid()) {
+		pass1.color_attachments.push_back(textures.size());
+		textures.push_back(compact_normal);
+	}
 	pass1.depth_attachment = 5;
 	if (vis_att >= 0 && !coverage_resolve) {
 		pass1.preserve_attachments.push_back(vis_att);
@@ -379,6 +409,14 @@ RID RenderAngeUnified::RenderBufferDataAngeUnified::get_main_multipass_fb(RID p_
 		passes.push_back(pass2);
 	}
 
+	if (compact_normal.is_valid()) {
+		int index = textures.size() - 1;
+		for (RD::FramebufferPass &pass : passes) {
+			if (!pass.color_attachments.has(index)) {
+				pass.preserve_attachments.push_back(index);
+			}
+		}
+	}
 	if (p_output.is_valid()) {
 		RD::FramebufferPass output;
 		output.input_attachments.push_back(0);
@@ -483,6 +521,9 @@ bool RenderAngeUnified::_render_buffers_can_be_storage() {
 }
 
 RID RenderAngeUnified::_render_buffers_get_normal_texture(Ref<RenderSceneBuffersRD> p_render_buffers) {
+	if (p_render_buffers.is_valid() && p_render_buffers->has_texture(SNAME("compact_geometry"), SNAME("normal_roughness"))) {
+		return p_render_buffers->get_texture(SNAME("compact_geometry"), SNAME("normal_roughness"));
+	}
 	return RID();
 }
 
@@ -522,6 +563,9 @@ RID RenderAngeUnified::_get_tile_lighting_pipeline(const TilePipelineKey &p_key,
 
 	RD::PipelineColorBlendState blend;
 	blend.attachments.push_back(att);
+	if (p_key.variant & TILE_SHADER_COMPACT_NORMAL) {
+		blend.attachments.push_back(RD::PipelineColorBlendState::Attachment());
+	}
 
 	Vector<RD::PipelineSpecializationConstant> specs;
 	RD::PipelineSpecializationConstant sc;
@@ -835,6 +879,11 @@ void RenderAngeUnified::_populate_render_pass_uniforms(LocalVector<RD::Uniform> 
 			ctex = texture_storage->texture_rd_get_default(p_is_multiview ? RendererRD::TextureStorage::DEFAULT_RD_TEXTURE_2D_ARRAY_DEPTH : RendererRD::TextureStorage::DEFAULT_RD_TEXTURE_BLACK);
 		}
 		r_uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_TEXTURE, 10, ctex));
+		RID normal = p_render_list == RENDER_LIST_ALPHA ? _render_buffers_get_normal_texture(rb) : RID();
+		if (normal.is_null()) {
+			normal = texture_storage->texture_rd_get_default(p_is_multiview ? RendererRD::TextureStorage::DEFAULT_RD_TEXTURE_2D_ARRAY_BLACK : RendererRD::TextureStorage::DEFAULT_RD_TEXTURE_BLACK);
+		}
+		r_uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_TEXTURE, 44, normal));
 	}
 
 	{
@@ -996,6 +1045,10 @@ void RenderAngeUnified::_build_base_render_pass_uset_key(RenderPassUsetKey &r_ke
 	}
 
 	r_key.ctex = rb_data.is_valid() ? rb->get_back_buffer_texture() : RID();
+	r_key.normal_roughness = p_render_list == RENDER_LIST_ALPHA ? _render_buffers_get_normal_texture(rb) : RID();
+	if (r_key.normal_roughness.is_null()) {
+		r_key.normal_roughness = p_is_multiview ? texture_storage->texture_rd_get_default(RendererRD::TextureStorage::DEFAULT_RD_TEXTURE_2D_ARRAY_BLACK) : def_2d_black;
+	}
 	if (r_key.ctex.is_null()) {
 		r_key.ctex = p_is_multiview ? texture_storage->texture_rd_get_default(RendererRD::TextureStorage::DEFAULT_RD_TEXTURE_2D_ARRAY_DEPTH) : def_2d_black;
 	}
@@ -1120,6 +1173,7 @@ RID RenderAngeUnified::_resolve_cached_render_pass_uset(const RenderPassUsetKey 
 		rp_uniform_template.push_back(RD::Uniform(RD::UNIFORM_TYPE_UNIFORM_BUFFER, 41, p_key.voxel_params));
 		rp_uniform_template.push_back(RD::Uniform(RD::UNIFORM_TYPE_TEXTURE, 42, p_key.screen_rad));
 		rp_uniform_template.push_back(RD::Uniform(RD::UNIFORM_TYPE_TEXTURE, 43, p_key.pre_exposure));
+		rp_uniform_template.push_back(RD::Uniform(RD::UNIFORM_TYPE_TEXTURE, 44, p_key.normal_roughness));
 		rp_uniform_template_initialized = true;
 	} else {
 		uint32_t idx = 0;
@@ -1170,6 +1224,7 @@ RID RenderAngeUnified::_resolve_cached_render_pass_uset(const RenderPassUsetKey 
 		rp_uniform_template[idx++] = RD::Uniform(RD::UNIFORM_TYPE_UNIFORM_BUFFER, 41, p_key.voxel_params);
 		rp_uniform_template[idx++] = RD::Uniform(RD::UNIFORM_TYPE_TEXTURE, 42, p_key.screen_rad);
 		rp_uniform_template[idx++] = RD::Uniform(RD::UNIFORM_TYPE_TEXTURE, 43, p_key.pre_exposure);
+		rp_uniform_template[idx++] = RD::Uniform(RD::UNIFORM_TYPE_TEXTURE, 44, p_key.normal_roughness);
 	}
 
 	RID uset = UniformSetCacheRD::get_singleton()->get_cache_vec(p_key.shader_rd, RENDER_PASS_UNIFORM_SET, rp_uniform_template);
@@ -2035,7 +2090,19 @@ void RenderAngeUnified::_render_scene(RenderDataRD *p_render_data, const Color &
 	const bool ce_has_post_transparent = _has_compositor_effect(RSE::COMPOSITOR_EFFECT_CALLBACK_TYPE_POST_TRANSPARENT, p_render_data);
 	const bool msaa_dof = use_msaa && !is_reflection_probe && !p_render_data->transparent_bg && RSG::camera_attributes->camera_attributes_uses_dof(p_render_data->camera_attributes);
 	const bool msaa_gi = use_msaa && !is_reflection_probe && !is_multiview && (quality.screen_ao || quality.screen_bounce || quality.screen_bent_normal || quality.world_bounce || world_voxels.wants_reflections(quality.world_reflections));
-	const bool separate_transparents = !is_reflection_probe && (using_engine_taau || ce_has_pre_transparent || scene_state.used_screen_texture || scene_state.used_depth_texture || msaa_dof || (msaa_gi && scene_state.has_depth_writing_alpha));
+	const bool compact_export = !is_reflection_probe && scene_state.need_normal_roughness;
+	if (!is_reflection_probe) {
+		rb_data->set_normal_export(compact_export);
+		static const bool trace = OS::get_singleton()->get_environment("ANGE_POSTFX_TRACE") == "1";
+		if (trace) {
+			Array usage;
+			for (RID id : { rb_data->gbuf0, rb_data->gbuf1, rb_data->gbuf2 }) {
+				usage.push_back(int64_t(RD::get_singleton()->texture_get_format(id).usage_bits));
+			}
+			rb->set_meta(SNAME("_ange_gbuffer_usage"), usage);
+		}
+	}
+	const bool separate_transparents = !is_reflection_probe && (compact_export || using_engine_taau || ce_has_pre_transparent || scene_state.used_screen_texture || scene_state.used_depth_texture || msaa_dof || (msaa_gi && scene_state.has_depth_writing_alpha));
 
 	const bool override_depth = use_msaa && render_target.is_valid() && texture_storage->render_target_get_override_depth(render_target).is_valid();
 	const bool resolve_depth = use_msaa && !is_reflection_probe &&
@@ -2190,6 +2257,10 @@ void RenderAngeUnified::_render_scene(RenderDataRD *p_render_data, const Color &
 			}
 		}
 
+		if (compact_export) {
+			clear_flags |= uint32_t(RD::DRAW_CLEAR_COLOR_0) << clears.size();
+			clears.push_back(Color(0, 0, 0, 0));
+		}
 		if (tile_output) clears.push_back(Color());
 		RD::DrawListID draw_list = RD::get_singleton()->draw_list_begin(main_fb, clear_flags, clears, 0.0f, 0, p_render_data->render_region, RDD::BreadcrumbMarker::OPAQUE_PASS);
 
@@ -2318,7 +2389,7 @@ void RenderAngeUnified::_render_scene(RenderDataRD *p_render_data, const Color &
 			tkey.spec_packed_1 = tile_spec.packed_1;
 			tkey.spec_packed_2 = tile_spec.packed_2;
 
-			uint32_t tile_variant = 0u;
+			uint32_t tile_variant = compact_export ? TILE_SHADER_COMPACT_NORMAL : 0u;
 			if (tile_spec.area_lights != SceneShaderAngeUnified::SHADER_COUNT_NONE) {
 				tile_variant |= TILE_SHADER_AREA_LIGHTS;
 			}
@@ -2447,6 +2518,36 @@ void RenderAngeUnified::_render_scene(RenderDataRD *p_render_data, const Color &
 		}
 	}
 
+	// MSAA uses forward rendering. Rasterize its opaque surfaces into the same
+	// single-sample export; only transient depth is needed for visibility.
+	// For tile rendering, supplement the tile output with custom-forward draws.
+	if (compact_export && (use_msaa || !render_list[RENDER_LIST_CUSTOM_FORWARD].elements.is_empty())) {
+		RID depth;
+		if (use_msaa) {
+			if (!rb->has_texture(SNAME("compact_geometry"), SNAME("depth"))) {
+				rb->create_texture(SNAME("compact_geometry"), SNAME("depth"), RD::DATA_FORMAT_D32_SFLOAT,
+						RD::TEXTURE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT | RD::TEXTURE_USAGE_TRANSIENT_BIT, RD::TEXTURE_SAMPLES_1, Size2i(), 0, 1, false, true);
+			}
+			depth = rb->get_texture(SNAME("compact_geometry"), SNAME("depth"));
+		} else {
+			depth = rb->get_depth_texture();
+		}
+		auto *rd = RD::get_singleton();
+		RID fb = FramebufferCacheRD::get_singleton()->get_cache_multiview(rb->get_view_count(), rb_data->compact_normal, depth);
+		auto list = rd->draw_list_begin(fb, use_msaa ? RD::DRAW_CLEAR_ALL : RD::DRAW_DEFAULT_ALL, use_msaa ? Vector<Color>({ Color(0, 0, 0, 0) }) : Vector<Color>(), 0.f, 0, p_render_data->render_region);
+		auto fmt = rd->framebuffer_get_format(fb);
+		for (auto list_type : { RENDER_LIST_OPAQUE, RENDER_LIST_CUSTOM_FORWARD }) {
+			auto &items = render_list[list_type];
+			if (items.elements.is_empty() || (!use_msaa && list_type == RENDER_LIST_OPAQUE)) {
+				continue;
+			}
+			RID uniforms = resolve_main_rp_uset(scene_shader.default_shader_rd, list_type, true);
+			RenderListParameters params(items.elements.ptr(), items.element_info.ptr(), items.elements.size(), reverse_cull, PASS_MODE_COMPACT, uniforms, base_specialization, false, Vector2(), p_render_data->scene_data->lod_distance_multiplier, p_render_data->scene_data->screen_mesh_lod_threshold, rb->get_view_count(), 0, true);
+			params.framebuffer_format = fmt;
+			_render_list(list, fmt, &params, 0, params.element_count);
+		}
+		rd->draw_list_end();
+	}
 	// At this point opaque color (including its MSAA resolve) is available to effects and refractive materials.
 	if (separate_transparents) {
 		if (ce_has_pre_transparent) {
@@ -2562,9 +2663,18 @@ void RenderAngeUnified::_render_scene(RenderDataRD *p_render_data, const Color &
 		if (ce_has_post_transparent) {
 			_process_compositor_effects(RSE::COMPOSITOR_EFFECT_CALLBACK_TYPE_POST_TRANSPARENT, p_render_data);
 		}
+		RID scene_depth;
+		if (using_engine_taau || RSG::camera_attributes->camera_attributes_uses_dof(p_render_data->camera_attributes)) {
+			if (use_msaa && !resolve_depth) {
+				_render_buffers_copy_depth_texture(p_render_data, true, true);
+			}
+			scene_depth = use_msaa ? (resolve_depth ? rb->get_depth_texture() : rb->get_texture(RB_SCOPE_BUFFERS, RB_TEX_BACK_DEPTH)) : rb_data->gbuf_depth[rb_data->curr_depth_ping];
+			if (_debug_draw_can_use_effects(get_debug_draw_mode())) {
+				bokeh_dof->process_pre_temporal(p_render_data, use_msaa && !resolve_depth, using_engine_taau);
+			}
+		}
 		if (using_engine_taau && mobile_taau) {
-			mobile_taau->process(rb, *p_render_data->scene_data,
-					use_msaa ? (resolve_depth ? rb->get_depth_texture() : rb->get_texture(RB_SCOPE_BUFFERS, RB_TEX_BACK_DEPTH)) : rb_data->gbuf_depth[rb_data->curr_depth_ping],
+			mobile_taau->process(rb, *p_render_data->scene_data, scene_depth,
 					use_msaa ? RID() : rb_data->gbuf_depth[rb_data->curr_depth_ping ^ 1]);
 			if (rb_data->prev_frame_valid) {
 				rb_data->last_resolved_color = rb->get_taau_output_texture();
@@ -3167,6 +3277,7 @@ void RenderAngeUnified::_fill_render_list(RenderListType p_render_list, const Re
 		receiver_mask_count = 0;
 		scene_state.used_screen_texture = false;
 		scene_state.used_depth_texture = false;
+		scene_state.need_normal_roughness = false;
 		scene_state.used_lightmap = false;
 		scene_state.used_opaque_stencil = false;
 		scene_state.has_dynamic_opaque_motion = false;
@@ -3346,6 +3457,7 @@ void RenderAngeUnified::_fill_render_list(RenderListType p_render_list, const Re
 					surf->sort.uses_lightmap = 1;
 					scene_state.used_lightmap = true;
 				}
+				scene_state.need_normal_roughness |= bool(surf->flags & GeometryInstanceSurfaceDataCache::FLAG_USES_NORMAL_TEXTURE);
 				if (surf->flags & GeometryInstanceSurfaceDataCache::FLAG_USES_SCREEN_TEXTURE) {
 					scene_state.used_screen_texture = true;
 				}
@@ -3411,6 +3523,9 @@ void RenderAngeUnified::_render_list(RenderingDevice::DrawListID p_draw_list, Re
 			break;
 		case PASS_MODE_VOXEL:
 			_render_list_template<PASS_MODE_VOXEL>(p_draw_list, p_framebuffer_format, p_params, p_from_element, p_to_element);
+			break;
+		case PASS_MODE_COMPACT:
+			_render_list_template<PASS_MODE_COMPACT>(p_draw_list, p_framebuffer_format, p_params, p_from_element, p_to_element);
 			break;
 		case PASS_MODE_RSM:
 			_render_list_template<PASS_MODE_RSM>(p_draw_list, p_framebuffer_format, p_params, p_from_element, p_to_element);
@@ -3594,6 +3709,9 @@ void RenderAngeUnified::_render_list_template(RenderingDevice::DrawListID p_draw
 			} break;
 			case PASS_MODE_VOXEL: {
 				pipeline_key.version = SceneShaderAngeUnified::SHADER_VERSION_VOXEL_PASS;
+			} break;
+			case PASS_MODE_COMPACT: {
+				pipeline_key.version = p_params->view_count > 1 ? SceneShaderAngeUnified::SHADER_VERSION_COMPACT_MULTIVIEW : SceneShaderAngeUnified::SHADER_VERSION_COMPACT;
 			} break;
 			case PASS_MODE_RSM: {
 				pipeline_key.version = SceneShaderAngeUnified::SHADER_VERSION_RSM_PASS;
@@ -4665,6 +4783,9 @@ RenderAngeUnified::RenderAngeUnified() {
 		String fp16_def = scene_shader.use_fp16 ? "\n#define EXPLICIT_FP16\n" : "";
 		for (uint32_t v = 0; v < TILE_SHADER_VARIANT_MAX; v++) {
 			String vdef = fp16_def;
+			if (v & TILE_SHADER_COMPACT_NORMAL) {
+				vdef += "\n#define EXPORT_NORMAL_ROUGHNESS\n";
+			}
 			if (v & TILE_SHADER_AREA_LIGHTS) {
 				vdef += "\n#define TILE_AREA_LIGHTS\n";
 			}

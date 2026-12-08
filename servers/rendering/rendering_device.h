@@ -1319,6 +1319,17 @@ public:
 	int screen_get_height(DisplayServerEnums::WindowID p_screen = DisplayServerEnums::MAIN_WINDOW_ID) const;
 	int screen_get_pre_rotation_degrees(DisplayServerEnums::WindowID p_screen = DisplayServerEnums::MAIN_WINDOW_ID) const;
 	FramebufferFormatID screen_get_framebuffer_format(DisplayServerEnums::WindowID p_screen = DisplayServerEnums::MAIN_WINDOW_ID) const;
+	struct ScreenOutput {
+		DataFormat format = DATA_FORMAT_MAX;
+		ColorSpace color_space = COLOR_SPACE_REC709_NONLINEAR_SRGB;
+		float paper_white = 200.f;
+		float peak = 200.f;
+		float headroom = 1.f;
+		float linear_unit_nits = 200.f;
+		bool extended() const { return color_space == COLOR_SPACE_DISPLAY_P3_LINEAR || color_space == COLOR_SPACE_REC709_LINEAR || color_space == COLOR_SPACE_REC2020_PQ; }
+	};
+	void screen_update_output(DisplayServerEnums::WindowID p_screen);
+	ScreenOutput screen_get_output(DisplayServerEnums::WindowID p_screen) const;
 	ColorSpace screen_get_color_space(DisplayServerEnums::WindowID p_screen = DisplayServerEnums::MAIN_WINDOW_ID) const;
 	bool screen_get_hdr_output_supported(DisplayServerEnums::WindowID p_screen = DisplayServerEnums::MAIN_WINDOW_ID) const;
 	Error screen_free(DisplayServerEnums::WindowID p_screen = DisplayServerEnums::MAIN_WINDOW_ID);

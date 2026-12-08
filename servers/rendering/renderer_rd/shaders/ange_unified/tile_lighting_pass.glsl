@@ -86,6 +86,9 @@ layout(input_attachment_index = 2, set = 2, binding = 2) uniform subpassInput gb
 layout(input_attachment_index = 3, set = 2, binding = 3) uniform subpassInput gbuf_depth_in;
 
 layout(location = 0) out vec4 frag_lighting;
+#ifdef EXPORT_NORMAL_ROUGHNESS
+layout(location = 1) out vec4 compact_normal;
+#endif
 
 float ange_d_ggx(float ndoth, float alpha) {
 	float a = ndoth * alpha;
@@ -424,11 +427,21 @@ void main() {
 	// Evaluate derivatives across the whole quad before covered Flora lanes return.
 	vec3 dv_dx = dFdx(vertex);
 	vec3 dv_dy = dFdy(vertex);
+	vec4 g0 = subpassLoad(gbuf0_in);
+	vec4 g1 = subpassLoad(gbuf1_in);
+
+	float roughness = clamp(g0.a, 0.0, 1.0);
+	vec3 N = ange_oct_unpack_normal(g1.rg);
+#ifdef EXPORT_NORMAL_ROUGHNESS
+	compact_normal = raw_depth > 0.0 ? vec4(ange_oct_pack_normal(normalize(ange_inv_view_dir(N))), roughness, 1.0) : vec4(0.0);
+#endif
 	if ((flags & ANGE_GBUF_FLAG_VALID) == 0u) {
 		// A receiver with no lighting contribution preserves the HDR destination.
+#ifndef EXPORT_NORMAL_ROUGHNESS
 		if ((tile_view_features & TILE_SKIP_EMPTY_BLEND) != 0u) {
 			discard;
 		}
+#endif
 		frag_lighting = vec4(0.0);
 		return;
 	}
@@ -438,12 +451,7 @@ void main() {
 		return;
 	}
 
-	vec4 g0 = subpassLoad(gbuf0_in);
-	vec4 g1 = subpassLoad(gbuf1_in);
-
 	vec3 albedo = g0.rgb;
-	float roughness = clamp(g0.a, 0.0, 1.0);
-	vec3 N = ange_oct_unpack_normal(g1.rg);
 #ifdef TILE_EXTENDED_SHADING
 	const bool has_foliage = (tile_view_features & TILE_HAS_FOLIAGE) != 0u;
 	const bool has_clearcoat = (tile_view_features & TILE_HAS_CLEARCOAT) != 0u;

@@ -75,7 +75,6 @@ private:
 	bool blur_used = false;
 	bool dof_used = false;
 	bool back_color_used = false;
-	void free_dof_weights();
 	void free_buffer(const StringName &p_name);
 	bool force_hdr = false;
 	uint32_t max_cluster_elements = 512;
@@ -84,8 +83,7 @@ private:
 	RendererRD::VRS *vrs = nullptr;
 	uint64_t auto_exposure_version = 1;
 	RSE::ViewportVRSMode vrs_mode = RSE::VIEWPORT_VRS_DISABLED;
-	uint32_t taau_write_index = 0;
-	bool taau_ready = false;
+	StringName taau_output;
 	bool flora_tile_vis_active = false;
 	bool flora_desktop_tile_compute = false;
 	bool flora_has_translucent = true;
@@ -252,7 +250,7 @@ public:
 	int allocate_glow_textures(Size2i p_source_size, int p_levels, bool p_physical);
 	void mark_back_color_used() { back_color_used = true; }
 	void release_unused_raster_buffers();
-	void allocate_dof_weight_buffers();
+	void mark_dof_used() { dof_used = true; }
 
 	// Custom data
 	bool has_custom_data(const StringName &p_name);
@@ -342,26 +340,10 @@ public:
 		return get_texture_slice(RB_SCOPE_BUFFERS, RB_TEX_COLOR_UPSCALED, p_layer, 0);
 	}
 
-	_FORCE_INLINE_ uint32_t get_taau_write_index() const { return taau_write_index; }
-	_FORCE_INLINE_ void set_taau_output_state(uint32_t p_write_index, bool p_ready) {
-		taau_write_index = p_write_index;
-		taau_ready = p_ready;
-	}
-	_FORCE_INLINE_ bool has_taau_output() const {
-		return taau_ready && (taau_write_index == 2 || has_texture(SNAME("taau"), taau_write_index == 0 ? SNAME("history_0") : SNAME("history_1")));
-	}
-	_FORCE_INLINE_ RID get_taau_output_texture() const {
-		if (taau_write_index == 2) {
-			return get_texture(SNAME("taau"), SNAME("native_result"));
-		}
-		return get_texture(SNAME("taau"), taau_write_index == 0 ? SNAME("history_0") : SNAME("history_1"));
-	}
-	_FORCE_INLINE_ RID get_taau_output_texture(const uint32_t p_layer) {
-		if (taau_write_index == 2) {
-			return get_texture_slice(SNAME("taau"), SNAME("native_result"), p_layer, 0);
-		}
-		return get_texture_slice(SNAME("taau"), taau_write_index == 0 ? SNAME("history_0") : SNAME("history_1"), p_layer, 0);
-	}
+	void set_taau_output(const StringName &p_name);
+	bool has_taau_output() const { return !taau_output.is_empty() && has_texture(SNAME("taau"), taau_output); }
+	RID get_taau_output_texture() const { return get_texture(SNAME("taau"), taau_output); }
+	RID get_taau_output_texture(uint32_t p_layer) { return get_texture_slice(SNAME("taau"), taau_output, p_layer, 0); }
 
 	// FloraTileVis single-RenderPass multi-subpass visibility buffer API.
 	void set_flora_tile_vis_active(bool p_active, bool p_desktop_tile_compute = false);
@@ -522,12 +504,5 @@ private:
 
 	////////////////////////////////////////////////////////////////////////////////////////////////////////////
 	// Everything after this needs to be re-evaluated, this is all old implementation
-public:
-	struct WeightBuffers {
-		RID weight;
-		RID fb; // FB with both texture and weight writing into one level lower
-	};
 
-	// 2 full size, 2 half size
-	WeightBuffers weight_buffers[4]; // Only used in raster
 };

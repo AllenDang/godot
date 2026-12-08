@@ -1,4 +1,4 @@
-// Scene-linear Rec.709 -> log-shaped, texel-centred lattice.
+// Scene-linear target primaries -> log-shaped, texel-centred lattice.
 vec3 sample_combined_lut(sampler3D lut, vec3 scene, bool tetrahedral) {
 	vec3 u = clamp(log2(1.0 + max(scene, vec3(0.0)) * 4096.0) / log2(4194305.0), 0.0, 1.0);
 	if (!tetrahedral) {

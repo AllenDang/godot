@@ -30,29 +30,16 @@
 
 #pragma once
 
-#include "metal_fx.h"
+#include "core/object/ref_counted.h"
 
-#include "servers/rendering/renderer_rd/pipeline_cache_rd.h"
-#include "servers/rendering/renderer_rd/shaders/effects/mobile_taau.glsl.gen.h"
-#include "servers/rendering/renderer_rd/storage_rd/render_scene_buffers_rd.h"
-#include "servers/rendering/renderer_rd/storage_rd/render_scene_data_rd.h"
+class RenderSceneBuffersRD;
+class RenderSceneDataRD;
 
 namespace RendererRD {
+class TemporalKernels;
 
 class MobileTAAU {
-	enum Pass { CONVERT,
-		CONVERT_SAVE_DEPTH,
-		MOTION_ONLY,
-		UPSCALE,
-		PASS_COUNT };
-	MobileTaauShaderRD shader;
-	RID version;
-	PipelineCacheRD pipelines[PASS_COUNT];
-#ifdef METAL_MFXTEMPORAL_ENABLED
-	MFXTemporalEffect metal_fx;
-#endif
-	bool force_fragment = false;
-
+	TemporalKernels *kernels;
 public:
 	MobileTAAU();
 	~MobileTAAU();

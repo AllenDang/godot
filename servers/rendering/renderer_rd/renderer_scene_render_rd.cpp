@@ -32,6 +32,7 @@
 
 #include "effects/bilateral_grid.h"
 #include "effects/combine_lut.h"
+#include "renderer_compositor_rd.h"
 #include "effects/exposure_histogram.h"
 
 #include "core/config/project_settings.h"
@@ -478,6 +479,10 @@ void RendererSceneRenderRD::resolve_flora_tiles(const Ref<RenderSceneBuffersRD> 
 static void bind_combined_look(const Ref<RenderSceneBuffersRD> &rb, RID env, const Projection &projection, RendererRD::ToneMapper::TonemapSettings &settings) {
 	const Dictionary &state = RendererEnvironmentStorage::get_singleton()->environment_get_postfx_state(env);
 	settings.combined_lut = RendererRD::CombineLUT::get(rb);
+	auto *textures = RendererRD::TextureStorage::get_singleton();
+	const auto display = textures->render_target_get_output(rb->get_render_target());
+	settings.display_space = display.color_space;
+	settings.encoded_lut = display.format == RD::DATA_FORMAT_MAX ? !textures->render_target_is_using_hdr(rb->get_render_target()) : !display.extended();
 	settings.sharpen = state.get("sharpen_strength", 0);
 	settings.halation = state.get("halation", 0);
 	settings.lens_dirt = state.get("lens_dirt", false);
@@ -571,7 +576,7 @@ void RendererSceneRenderRD::_render_buffers_post_process_and_tonemap(const Rende
 		final_dither = mobile_debanding_mode(target);
 	}
 
-	if (can_use_effects && using_dof) {
+	if (can_use_storage && can_use_effects && using_dof) {
 		RENDER_TIMESTAMP("Depth of Field");
 		RD::get_singleton()->draw_command_begin_label("DOF");
 
@@ -585,41 +590,15 @@ void RendererSceneRenderRD::_render_buffers_post_process_and_tonemap(const Rende
 		buffers.half_texture[0] = rb->get_texture_slice(RB_SCOPE_BUFFERS, RB_TEX_BLUR_1, 0, 0);
 		buffers.half_texture[1] = rb->get_texture_slice(RB_SCOPE_BUFFERS, RB_TEX_BLUR_0, 0, 1);
 
-		if (can_use_storage) {
-			for (uint32_t i = 0; i < rb->get_view_count(); i++) {
-				buffers.base_texture = get_color_slice(i);
-				buffers.depth_texture = rb->get_depth_texture(i);
+		for (uint32_t i = 0; i < rb->get_view_count(); i++) {
+			buffers.base_texture = get_color_slice(i);
+			buffers.depth_texture = rb->get_depth_texture(i);
 
-				// In stereo p_render_data->z_near and p_render_data->z_far can be offset for our combined frustum.
-				float z_near = p_render_data->scene_data->view_projection[i].get_z_near();
-				float z_far = p_render_data->scene_data->view_projection[i].get_z_far();
-				bokeh_dof->bokeh_dof_compute(buffers, p_render_data->camera_attributes, z_near, z_far, p_render_data->scene_data->cam_orthogonal);
-			};
-		} else {
-			rb->allocate_dof_weight_buffers();
-			// Set framebuffers.
-			buffers.secondary_fb = rb->weight_buffers[1].fb;
-			buffers.half_fb[0] = rb->weight_buffers[2].fb;
-			buffers.half_fb[1] = rb->weight_buffers[3].fb;
-			buffers.weight_texture[0] = rb->weight_buffers[0].weight;
-			buffers.weight_texture[1] = rb->weight_buffers[1].weight;
-			buffers.weight_texture[2] = rb->weight_buffers[2].weight;
-			buffers.weight_texture[3] = rb->weight_buffers[3].weight;
-
-			// Set weight buffers.
-			buffers.base_weight_fb = rb->weight_buffers[0].fb;
-
-			for (uint32_t i = 0; i < rb->get_view_count(); i++) {
-				buffers.base_texture = get_color_slice(i);
-				buffers.depth_texture = p_use_msaa ? rb->get_texture_slice(RB_SCOPE_BUFFERS, RB_TEX_BACK_DEPTH, i, 0) : rb->get_depth_texture(i);
-				buffers.base_fb = FramebufferCacheRD::get_singleton()->get_cache(buffers.base_texture); // TODO move this into bokeh_dof_raster, we can do this internally
-
-				// In stereo p_render_data->z_near and p_render_data->z_far can be offset for our combined frustum.
-				float z_near = p_render_data->scene_data->view_projection[i].get_z_near();
-				float z_far = p_render_data->scene_data->view_projection[i].get_z_far();
-				bokeh_dof->bokeh_dof_raster(buffers, p_render_data->camera_attributes, z_near, z_far, p_render_data->scene_data->cam_orthogonal);
-			}
-		}
+			// In stereo p_render_data->z_near and p_render_data->z_far can be offset for our combined frustum.
+			float z_near = p_render_data->scene_data->view_projection[i].get_z_near();
+			float z_far = p_render_data->scene_data->view_projection[i].get_z_far();
+			bokeh_dof->bokeh_dof_compute(buffers, p_render_data->camera_attributes, z_near, z_far, p_render_data->scene_data->cam_orthogonal);
+		};
 		RD::get_singleton()->draw_command_end_label();
 	}
 
@@ -1660,7 +1639,7 @@ void RendererSceneRenderRD::render_scene(const Ref<RenderSceneBuffers> &p_render
 	//calls _pre_opaque_render between depth pre-pass and opaque pass
 	if (combine_lut && p_reflection_probe.is_null()) {
 		bool hdr = texture_storage->render_target_is_using_hdr(rb->get_render_target());
-		if (rb->get_use_debanding()) tone_mapper->prepare_debanding();
+		RendererCompositorRD::get_singleton()->get_stbn_texture();
 		const Dictionary &state = RendererEnvironmentStorage::get_singleton()->environment_get_postfx_state(p_environment);
 		exposure_histogram->begin_frame(rb, p_environment, p_camera_data->camera, p_camera_data->cut_revision, scene_data.cam_transform, scene_data.cam_projection,
 				bool(state.get("auto", false)) && _debug_draw_can_use_effects(debug_draw));
@@ -1672,7 +1651,7 @@ void RendererSceneRenderRD::render_scene(const Ref<RenderSceneBuffers> &p_render
 			rb->set_meta(SNAME("_ange_temporal_coverage"), temporal_coverage);
 		}
 		if (!temporal_coverage && rb->has_custom_data(SNAME("taau"))) {
-			rb->set_taau_output_state(0, false);
+			rb->set_taau_output(StringName());
 			rb->set_custom_data(SNAME("taau"), {});
 			rb->clear_context(SNAME("taau"));
 		}

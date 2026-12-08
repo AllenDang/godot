@@ -415,6 +415,9 @@ private:
 
 		bool is_transparent = false;
 		bool use_hdr = false;
+		int output_window = -1;
+		RD::ScreenOutput display;
+		bool linear_composition() const { return use_hdr || output_window >= 0; }
 		bool use_debanding = false;
 
 		bool sdf_enabled = false;
@@ -865,6 +868,10 @@ public:
 	virtual void render_target_set_msaa_needs_resolve(RID p_render_target, bool p_needs_resolve) override;
 	virtual bool render_target_get_msaa_needs_resolve(RID p_render_target) const override;
 	virtual void render_target_do_msaa_resolve(RID p_render_target) override;
+	void render_target_set_output_window(RID p_target, int p_window) override;
+	void render_target_update_output(RID p_target) override;
+	RD::ScreenOutput render_target_get_output(RID p_target) const;
+	bool render_target_get_scene_hdr(RID p_target) const;
 	virtual void render_target_set_use_hdr(RID p_render_target, bool p_use_hdr) override;
 	virtual bool render_target_is_using_hdr(RID p_render_target) const override;
 	virtual void render_target_set_use_debanding(RID p_render_target, bool p_use_debanding) override;

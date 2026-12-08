@@ -30,7 +30,6 @@
 
 #include "tone_mapper.h"
 
-#include "stbn.gen.h"
 
 #include "servers/rendering/renderer_rd/renderer_compositor_rd.h"
 #include "servers/rendering/renderer_rd/storage_rd/material_storage.h"
@@ -111,9 +110,7 @@ ToneMapper::ToneMapper(bool p_use_mobile_version) {
 ToneMapper::~ToneMapper() {
 	if (using_mobile_version) {
 		tonemap_mobile.shader.version_free(tonemap_mobile.shader_version);
-		if (tonemap_mobile.stbn_texture.is_valid()) {
-			RD::get_singleton()->free_rid(tonemap_mobile.stbn_texture);
-		}
+
 	} else {
 		tonemap.shader.version_free(tonemap.shader_version);
 	}
@@ -256,7 +253,7 @@ void ToneMapper::tonemapper_mobile(RID p_source_color, RID p_dst_framebuffer, co
 			(uint32_t(p_settings.local_grid[0].is_valid()) << 1) | (uint32_t(p_settings.lens_dirt) << 2);
 	tonemap_mobile.push_constant.ray_scale[0] = p_settings.ray_scale.x;
 	tonemap_mobile.push_constant.ray_scale[1] = p_settings.ray_scale.y;
-	tonemap_mobile.push_constant.lut_interpolation = p_settings.combined_lut.is_valid() ? (p_settings.tetrahedral ? 2 : 1) : 0;
+	tonemap_mobile.push_constant.lut_interpolation = (p_settings.display_space << 3) | (p_settings.combined_lut.is_valid() ? ((p_settings.tetrahedral ? 2u : 1u) | (p_settings.encoded_lut ? 4u : 0u)) : 0u);
 	tonemap_mobile.push_constant.exposure = p_settings.histogram_exposure.is_valid() ? 1.0f : p_settings.exposure;
 	tonemap_mobile.push_constant.white = p_settings.white;
 	tonemap_mobile.push_constant.luminance_multiplier = p_settings.luminance_multiplier;
@@ -318,7 +315,7 @@ void ToneMapper::tonemapper_mobile(RID p_source_color, RID p_dst_framebuffer, co
 	u_color_correction_texture.append_id(default_sampler);
 	u_color_correction_texture.append_id(p_settings.color_correction_texture);
 
-	RID noise = tonemap_mobile.stbn_texture.is_valid() ? tonemap_mobile.stbn_texture : p_settings.glow_map;
+	RID noise = RendererCompositorRD::get_singleton()->get_stbn_texture();
 	RD::Uniform u_noise(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 4, { default_sampler, noise });
 
 	RID meter = p_settings.histogram_exposure.is_valid() ? p_settings.histogram_exposure : TextureStorage::get_singleton()->texture_rd_get_default(TextureStorage::DEFAULT_RD_TEXTURE_2D_ARRAY_WHITE);
@@ -338,20 +335,6 @@ void ToneMapper::tonemapper_mobile(RID p_source_color, RID p_dst_framebuffer, co
 	RD::get_singleton()->draw_list_set_push_constant(draw_list, &tonemap_mobile.push_constant, sizeof(TonemapPushConstantMobile));
 	RD::get_singleton()->draw_list_draw(draw_list, false, 1u, 3u);
 	RD::get_singleton()->draw_list_end();
-}
-
-void ToneMapper::prepare_debanding() {
-	if (tonemap_mobile.stbn_texture.is_null()) {
-		RD::TextureFormat tf;
-		tf.format = RD::DATA_FORMAT_R8_UNORM;
-		tf.width = 64;
-		tf.height = sizeof(stbn_atlas) / tf.width;
-		tf.usage_bits = RD::TEXTURE_USAGE_SAMPLING_BIT;
-		Vector<uint8_t> bytes;
-		bytes.resize(sizeof(stbn_atlas));
-		memcpy(bytes.ptrw(), stbn_atlas, sizeof(stbn_atlas));
-		tonemap_mobile.stbn_texture = RD::get_singleton()->texture_create(tf, RD::TextureView(), { bytes });
-	}
 }
 
 void ToneMapper::tonemapper_subpass(RD::DrawListID p_subpass_draw_list, RID p_source_color, RD::FramebufferFormatID p_dst_format_id, const TonemapSettings &p_settings) {
@@ -377,7 +360,7 @@ void ToneMapper::tonemapper_subpass(RD::DrawListID p_subpass_draw_list, RID p_so
 	tonemap_mobile.push_constant.vignette = p_settings.vignette;
 	tonemap_mobile.push_constant.ray_scale[0] = p_settings.ray_scale.x;
 	tonemap_mobile.push_constant.ray_scale[1] = p_settings.ray_scale.y;
-	tonemap_mobile.push_constant.lut_interpolation = p_settings.combined_lut.is_valid() ? (p_settings.tetrahedral ? 2 : 1) : 0;
+	tonemap_mobile.push_constant.lut_interpolation = (p_settings.display_space << 3) | (p_settings.combined_lut.is_valid() ? ((p_settings.tetrahedral ? 2u : 1u) | (p_settings.encoded_lut ? 4u : 0u)) : 0u);
 	tonemap_mobile.push_constant.exposure = p_settings.exposure;
 	tonemap_mobile.push_constant.white = p_settings.white;
 	tonemap_mobile.push_constant.luminance_multiplier = p_settings.luminance_multiplier;
@@ -440,7 +423,7 @@ void ToneMapper::tonemapper_subpass(RD::DrawListID p_subpass_draw_list, RID p_so
 	u_color_correction_texture.append_id(default_sampler);
 	u_color_correction_texture.append_id(p_settings.color_correction_texture);
 
-	RID noise = tonemap_mobile.stbn_texture.is_valid() ? tonemap_mobile.stbn_texture : p_settings.glow_map;
+	RID noise = RendererCompositorRD::get_singleton()->get_stbn_texture();
 	RD::Uniform u_noise(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 4, { default_sampler, noise });
 	RID shader = tonemap_mobile.shader.version_get_shader(tonemap_mobile.shader_version, mode);
 	ERR_FAIL_COND(shader.is_null());

@@ -557,6 +557,7 @@ void DisplayServerMacOSBase::_update_hdr_output(DisplayServerEnums::WindowID p_w
 
 	CGFloat max_potential_edr, max_edr;
 	window_get_edr_values(p_window, &max_potential_edr, &max_edr);
+	rendering_context->window_set_edr_headroom(p_window, max_edr);
 	bool desired_hdr_enabled = p_hdr.requested && max_potential_edr > 1.0f;
 	bool current_hdr_enabled = rendering_context->window_get_hdr_output_enabled(p_window);
 	bool hdr_state_changed = false;
@@ -567,13 +568,13 @@ void DisplayServerMacOSBase::_update_hdr_output(DisplayServerEnums::WindowID p_w
 
 	float new_reference_luminance = _calculate_current_reference_luminance(max_potential_edr, max_edr);
 	float current_ref_luminance = rendering_context->window_get_hdr_output_reference_luminance(p_window);
-	if (!Math::is_equal_approx(current_ref_luminance, new_reference_luminance)) {
-		rendering_context->window_set_hdr_output_reference_luminance(p_window, new_reference_luminance);
+	if (!Math::is_equal_approx(current_ref_luminance, 200.f) || !Math::is_equal_approx(rendering_context->window_get_hdr_output_linear_luminance_scale(p_window), new_reference_luminance)) {
+		rendering_context->window_set_hdr_output_reference_luminance(p_window, 200.f);
 		rendering_context->window_set_hdr_output_linear_luminance_scale(p_window, new_reference_luminance);
 		hdr_state_changed = true;
 	}
 
-	float new_max_luminance = p_hdr.is_auto_max_luminance() ? max_potential_edr * HARDWARE_REFERENCE_LUMINANCE_NITS : p_hdr.max_luminance;
+	float new_max_luminance = p_hdr.is_auto_max_luminance() ? max_potential_edr * HARDWARE_REFERENCE_LUMINANCE_NITS : MIN(p_hdr.max_luminance, float(max_potential_edr * HARDWARE_REFERENCE_LUMINANCE_NITS));
 	float current_max_luminance = rendering_context->window_get_hdr_output_max_luminance(p_window);
 	if (!Math::is_equal_approx(current_max_luminance, new_max_luminance)) {
 		rendering_context->window_set_hdr_output_max_luminance(p_window, new_max_luminance);
@@ -669,7 +670,7 @@ float DisplayServerMacOSBase::window_get_hdr_output_reference_luminance(DisplayS
 }
 
 constexpr float DisplayServerMacOSBase::_calculate_current_reference_luminance(CGFloat p_max_potential_edr_value, CGFloat p_max_edr_value) const {
-	return (p_max_potential_edr_value * HARDWARE_REFERENCE_LUMINANCE_NITS) / p_max_edr_value;
+	return (p_max_potential_edr_value * HARDWARE_REFERENCE_LUMINANCE_NITS) / MAX(p_max_edr_value, 1.0);
 }
 
 float DisplayServerMacOSBase::window_get_hdr_output_current_reference_luminance(DisplayServerEnums::WindowID p_window) const {
@@ -678,7 +679,7 @@ float DisplayServerMacOSBase::window_get_hdr_output_current_reference_luminance(
 	ERR_FAIL_COND_V(!has_window(p_window), 0.0);
 #if defined(RD_ENABLED)
 	if (rendering_context) {
-		return rendering_context->window_get_hdr_output_reference_luminance(p_window);
+		return rendering_context->window_get_hdr_output_linear_luminance_scale(p_window);
 	}
 #endif
 	return 200.0f;

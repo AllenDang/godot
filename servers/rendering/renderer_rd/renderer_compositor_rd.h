@@ -89,7 +89,7 @@ protected:
 
 		float reference_multiplier; // 4 - 84
 		float output_max_value; // 4 - 88
-		uint32_t pad[2]; // 8 - 96 (padding to reach 16-byte boundary)
+		uint32_t frame_index, source_space;
 	};
 
 	struct BlitPipelines {
@@ -104,6 +104,7 @@ protected:
 		RID index_buffer;
 		RID array;
 		RID sampler;
+		RID stbn_texture;
 	} blit;
 
 	HashMap<RID, RID> render_target_descriptors;
@@ -163,6 +164,7 @@ public:
 		low_end = false;
 	}
 
+	RID get_stbn_texture();
 	static RendererCompositorRD *get_singleton() { return singleton; }
 	RendererCompositorRD();
 	~RendererCompositorRD();

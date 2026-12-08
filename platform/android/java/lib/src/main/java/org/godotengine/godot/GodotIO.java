@@ -197,6 +197,21 @@ public class GodotIO {
 		return selectedScaledDensity;
 	}
 
+	public float getHdr10PeakLuminance() {
+		Activity activity = godot.getActivity();
+		if (activity == null || Build.VERSION.SDK_INT < Build.VERSION_CODES.N) {
+			return 0.0f;
+		}
+		Display display = activity.getWindowManager().getDefaultDisplay();
+		Display.HdrCapabilities hdr = display.getHdrCapabilities();
+		for (int type : hdr.getSupportedHdrTypes()) {
+			if (type == Display.HdrCapabilities.HDR_TYPE_HDR10 || type == Display.HdrCapabilities.HDR_TYPE_HDR10_PLUS) {
+				return Math.max(0.0f, hdr.getDesiredMaxLuminance());
+			}
+		}
+		return 0.0f;
+	}
+
 	public double getScreenRefreshRate(double fallback) {
 		Activity activity = godot.getActivity();
 

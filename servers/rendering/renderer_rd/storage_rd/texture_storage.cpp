@@ -4287,10 +4287,10 @@ void TextureStorage::_update_render_target(RenderTarget *rt) {
 		return;
 	}
 
-	rt->color_format = render_target_get_color_format(rt->use_hdr, false);
-	rt->color_format_srgb = render_target_get_color_format(rt->use_hdr, true);
+	rt->color_format = render_target_get_color_format(rt->linear_composition(), false);
+	rt->color_format_srgb = render_target_get_color_format(rt->linear_composition(), true);
 
-	if (rt->use_hdr) {
+	if (rt->linear_composition()) {
 		rt->image_format = rt->is_transparent ? Image::FORMAT_RGBAH : Image::FORMAT_RGBH;
 	} else {
 		rt->image_format = rt->is_transparent ? Image::FORMAT_RGBA8 : Image::FORMAT_RGB8;
@@ -4377,7 +4377,7 @@ void TextureStorage::_update_render_target(RenderTarget *rt) {
 		tex->rd_format = rt->color_format;
 		tex->rd_format_srgb = rt->color_format_srgb;
 		tex->format = rt->image_format;
-		tex->validated_format = rt->use_hdr ? Image::FORMAT_RGBAH : Image::FORMAT_RGBA8;
+		tex->validated_format = rt->linear_composition() ? Image::FORMAT_RGBAH : Image::FORMAT_RGBA8;
 
 		Vector<RID> proxies = tex->proxies; //make a copy, since update may change it
 		for (int i = 0; i < proxies.size(); i++) {
@@ -4675,6 +4675,27 @@ void TextureStorage::render_target_do_msaa_resolve(RID p_render_target) {
 	rt->msaa_needs_resolve = false;
 }
 
+void TextureStorage::render_target_set_output_window(RID p_target, int p_window) {
+	RenderTarget *rt = get_render_target(p_target);
+	const bool was_linear = rt->linear_composition();
+	rt->output_window = p_window;
+	rt->display = RD::ScreenOutput();
+	if (was_linear != rt->linear_composition()) _update_render_target(rt);
+}
+
+void TextureStorage::render_target_update_output(RID p_target) {
+	RenderTarget *rt = get_render_target(p_target);
+	if (rt->output_window >= 0) rt->display = RD::get_singleton()->screen_get_output(rt->output_window);
+}
+
+RD::ScreenOutput TextureStorage::render_target_get_output(RID p_target) const {
+	return get_render_target(p_target)->display;
+}
+
+bool TextureStorage::render_target_get_scene_hdr(RID p_target) const {
+	return get_render_target(p_target)->use_hdr;
+}
+
 void TextureStorage::render_target_set_use_hdr(RID p_render_target, bool p_use_hdr) {
 	RenderTarget *rt = render_target_owner.get_or_null(p_render_target);
 	ERR_FAIL_NULL(rt);
@@ -4684,14 +4705,14 @@ void TextureStorage::render_target_set_use_hdr(RID p_render_target, bool p_use_h
 	}
 
 	rt->use_hdr = p_use_hdr;
-	_update_render_target(rt);
+	if (rt->output_window < 0) _update_render_target(rt);
 }
 
 bool TextureStorage::render_target_is_using_hdr(RID p_render_target) const {
 	RenderTarget *rt = render_target_owner.get_or_null(p_render_target);
 	ERR_FAIL_NULL_V(rt, false);
 
-	return rt->use_hdr;
+	return rt->linear_composition();
 }
 
 void TextureStorage::render_target_set_use_debanding(RID p_render_target, bool p_use_debanding) {
@@ -4800,7 +4821,7 @@ void TextureStorage::render_target_do_clear_request(RID p_render_target) {
 		return;
 	}
 	Vector<Color> clear_colors;
-	clear_colors.push_back(rt->use_hdr ? rt->clear_color.srgb_to_linear() : rt->clear_color);
+	clear_colors.push_back(rt->linear_composition() ? rt->clear_color.srgb_to_linear() : rt->clear_color);
 	RD::get_singleton()->draw_list_begin(rt->get_framebuffer(), RD::DRAW_CLEAR_COLOR_0, clear_colors);
 	RD::get_singleton()->draw_list_end();
 	rt->clear_requested = false;
@@ -5118,7 +5139,7 @@ void TextureStorage::render_target_copy_to_back_buffer(RID p_render_target, cons
 	// TODO figure out stereo support here
 
 	if (RendererSceneRenderRD::get_singleton()->_render_buffers_can_be_storage()) {
-		copy_effects->copy_to_rect(rt->color, rt->backbuffer_mipmap0, region, false, false, false, !rt->use_hdr, true);
+		copy_effects->copy_to_rect(rt->color, rt->backbuffer_mipmap0, region, false, false, false, !rt->linear_composition(), true);
 	} else {
 		Rect2 src_rect = Rect2(region);
 		src_rect.position /= Size2(rt->size);
@@ -5143,7 +5164,7 @@ void TextureStorage::render_target_copy_to_back_buffer(RID p_render_target, cons
 
 		RID mipmap = rt->backbuffer_mipmaps[i];
 		if (RendererSceneRenderRD::get_singleton()->_render_buffers_can_be_storage()) {
-			copy_effects->gaussian_blur(prev_texture, mipmap, region, texture_size, !rt->use_hdr);
+			copy_effects->gaussian_blur(prev_texture, mipmap, region, texture_size, !rt->linear_composition());
 		} else {
 			copy_effects->gaussian_blur_raster(prev_texture, mipmap, region, texture_size);
 		}
@@ -5175,7 +5196,7 @@ void TextureStorage::render_target_clear_back_buffer(RID p_render_target, const 
 
 	// Single texture copy for backbuffer.
 	if (RendererSceneRenderRD::get_singleton()->_render_buffers_can_be_storage()) {
-		copy_effects->set_color(rt->backbuffer_mipmap0, p_color, region, !rt->use_hdr);
+		copy_effects->set_color(rt->backbuffer_mipmap0, p_color, region, !rt->linear_composition());
 	} else {
 		copy_effects->set_color_raster(rt->backbuffer_mipmap0, p_color, region);
 	}
@@ -5215,7 +5236,7 @@ void TextureStorage::render_target_gen_back_buffer_mipmaps(RID p_render_target, 
 		RID mipmap = rt->backbuffer_mipmaps[i];
 
 		if (RendererSceneRenderRD::get_singleton()->_render_buffers_can_be_storage()) {
-			copy_effects->gaussian_blur(prev_texture, mipmap, region, texture_size, !rt->use_hdr);
+			copy_effects->gaussian_blur(prev_texture, mipmap, region, texture_size, !rt->linear_composition());
 		} else {
 			copy_effects->gaussian_blur_raster(prev_texture, mipmap, region, texture_size);
 		}

@@ -35,6 +35,9 @@
 #include "servers/rendering/renderer_rd/shaders/effects/bokeh_dof.glsl.gen.h"
 #include "servers/rendering/renderer_rd/shaders/effects/bokeh_dof_raster.glsl.gen.h"
 
+class RenderSceneBuffersRD;
+class RenderDataRD;
+
 namespace RendererRD {
 
 class BokehDOF {
@@ -88,7 +91,7 @@ private:
 		BokehDofRasterShaderRD raster_shader;
 		RID shader_version;
 		PipelineDeferredRD compute_pipelines[BOKEH_MAX];
-		PipelineCacheRD raster_pipelines[BOKEH_MAX];
+		PipelineCacheRD raster_pipelines[4];
 	} bokeh;
 
 public:
@@ -102,19 +105,14 @@ public:
 		RID secondary_texture;
 		RID half_texture[2];
 
-		// raster only
-		RID base_fb;
-		RID secondary_fb; // with weights
-		RID half_fb[2]; // with weights
-		RID base_weight_fb;
-		RID weight_texture[4];
+
 	};
 
 	BokehDOF(bool p_prefer_raster_effects);
 	~BokehDOF();
 
 	void bokeh_dof_compute(const BokehBuffers &p_buffers, RID p_camera_attributes, float p_cam_znear, float p_cam_zfar, bool p_cam_orthogonal);
-	void bokeh_dof_raster(const BokehBuffers &p_buffers, RID p_camera_attributes, float p_cam_znear, float p_cam_zfar, bool p_cam_orthogonal);
+	void process_pre_temporal(const RenderDataRD *p_data, bool p_back_depth, bool p_temporal);
 };
 
 } // namespace RendererRD

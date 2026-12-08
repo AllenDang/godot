@@ -365,6 +365,11 @@ void SceneShaderAngeUnified::ShaderData::_create_pipeline(PipelineKey p_pipeline
 		blend_state = RD::PipelineColorBlendState::create_disabled(1);
 		depth_stencil_state.enable_depth_test = false;
 		depth_stencil_state.enable_depth_write = false;
+	} else if (p_pipeline_key.version == SHADER_VERSION_COMPACT || p_pipeline_key.version == SHADER_VERSION_COMPACT_MULTIVIEW) {
+		blend_state = RD::PipelineColorBlendState::create_disabled(1);
+		depth_stencil_state.enable_depth_test = true;
+		depth_stencil_state.enable_depth_write = true;
+		depth_stencil_state.depth_compare_operator = RD::COMPARE_OP_GREATER_OR_EQUAL;
 	} else if (is_rsm_pass) {
 		// RSM writes 2 color targets: Flux + WorldNormal
 		blend_state = RD::PipelineColorBlendState::create_disabled(2);
@@ -596,6 +601,8 @@ void SceneShaderAngeUnified::init(const String p_defines) {
 				shader_versions.push_back(ShaderRD::VariantDefine(fog_group_multiview, base_define + "\n#define MODE_GBUFFER\n#define DEFER_GBUFFER_FOG\n#define USE_MULTIVIEW\n", false));
 				shader_versions.push_back(ShaderRD::VariantDefine(fog_group_multiview, base_define + "\n#define WRITE_FOG_MASK\n#define USE_MULTIVIEW\n", false));
 				shader_versions.push_back(ShaderRD::VariantDefine(fog_group_multiview, base_define + "\n#define USE_LIGHTMAP\n#define WRITE_FOG_MASK\n#define USE_MULTIVIEW\n", false));
+				shader_versions.push_back(ShaderRD::VariantDefine(shader_group, base_define + "\n#define MODE_RSM\n#define MODE_COMPACT\n", default_enabled));
+				shader_versions.push_back(ShaderRD::VariantDefine(shader_group_multiview, base_define + "\n#define MODE_RSM\n#define MODE_COMPACT\n#define USE_MULTIVIEW\n", false));
 				shader_versions.push_back(ShaderRD::VariantDefine(shader_group, base_define + "\n#define WRITE_REACTIVE\n", default_enabled));
 				shader_versions.push_back(ShaderRD::VariantDefine(shader_group, base_define + "\n#define WRITE_REACTIVE\n#define USE_LIGHTMAP\n", default_enabled));
 				shader_versions.push_back(ShaderRD::VariantDefine(shader_group_multiview, base_define + "\n#define WRITE_REACTIVE\n#define USE_MULTIVIEW\n", false));

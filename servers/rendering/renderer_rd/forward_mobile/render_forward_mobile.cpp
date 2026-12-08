@@ -1059,7 +1059,7 @@ void RenderForwardMobile::_render_scene(RenderDataRD *p_render_data, const Color
 		if (rb->get_scaling_3d_mode() != RSE::VIEWPORT_SCALING_3D_MODE_OFF || using_taa || using_upscaling) {
 			// can't do blit subpass because we're scaling or temporally resolving
 			using_subpass_post_process = false;
-		} else if (p_render_data->environment.is_valid() && (post_neighborhood || RendererRD::ExposureHistogram::display_texture(rb).is_valid() || environment_get_glow_enabled(p_render_data->environment) || RSG::camera_attributes->camera_attributes_uses_auto_exposure(p_render_data->camera_attributes) || RSG::camera_attributes->camera_attributes_uses_dof(p_render_data->camera_attributes) || environment_get_background(p_render_data->environment) == RSE::ENV_BG_CANVAS)) {
+		} else if (RSG::camera_attributes->camera_attributes_uses_dof(p_render_data->camera_attributes) || (p_render_data->environment.is_valid() && (post_neighborhood || RendererRD::ExposureHistogram::display_texture(rb).is_valid() || environment_get_glow_enabled(p_render_data->environment) || RSG::camera_attributes->camera_attributes_uses_auto_exposure(p_render_data->camera_attributes) || environment_get_background(p_render_data->environment) == RSE::ENV_BG_CANVAS))) {
 			// can't do blit subpass because we're using post processes
 			using_subpass_post_process = false;
 		}
@@ -1069,7 +1069,7 @@ void RenderForwardMobile::_render_scene(RenderDataRD *p_render_data, const Color
 			using_subpass_post_process = false;
 		}
 
-		if (use_msaa && p_render_data->environment.is_valid() && RSG::camera_attributes->camera_attributes_uses_dof(p_render_data->camera_attributes)) {
+		if (use_msaa && RSG::camera_attributes->camera_attributes_uses_dof(p_render_data->camera_attributes)) {
 			// Need to resolve depth texture for DOF when using MSAA.
 			scene_state.used_depth_texture = true;
 			resolve_depth_buffer = true;
@@ -1759,6 +1759,15 @@ void RenderForwardMobile::_render_scene(RenderDataRD *p_render_data, const Color
 			_process_compositor_effects(RSE::COMPOSITOR_EFFECT_CALLBACK_TYPE_POST_TRANSPARENT, p_render_data);
 		}
 
+		RID resolved_depth;
+		if (use_msaa && !supports_depth_resolve && (temporal_coverage || RSG::camera_attributes->camera_attributes_uses_dof(p_render_data->camera_attributes))) {
+			_render_buffers_copy_depth_texture(p_render_data, true, true);
+			resolved_depth = rb->get_texture(RB_SCOPE_BUFFERS, RB_TEX_BACK_DEPTH);
+		}
+		if (_debug_draw_can_use_effects(get_debug_draw_mode())) {
+			bokeh_dof->process_pre_temporal(p_render_data, resolved_depth.is_valid(), temporal_coverage || scale_type == SCALE_FSR2);
+		}
+
 		if (using_upscaling || using_taa) {
 			if (scale_type == SCALE_FSR2 && fsr2_effect) {
 				rb_data->ensure_fsr2(fsr2_effect);
@@ -1802,11 +1811,6 @@ void RenderForwardMobile::_render_scene(RenderDataRD *p_render_data, const Color
 				}
 				RD::get_singleton()->draw_command_end_label();
 			} else if (mobile_taau) {
-				RID resolved_depth;
-				if (use_msaa && !supports_depth_resolve) {
-					_render_buffers_copy_depth_texture(p_render_data, true, true);
-					resolved_depth = rb->get_texture(RB_SCOPE_BUFFERS, RB_TEX_BACK_DEPTH);
-				}
 				mobile_taau->process(rb, *p_render_data->scene_data, resolved_depth);
 			}
 		}

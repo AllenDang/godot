@@ -96,7 +96,8 @@ private:
 		TILE_SHADER_WORLD_REFLECTIONS = 1u << 2,
 		TILE_SHADER_EXTENDED_SHADING = 1u << 3,
 		TILE_SHADER_MULTIVIEW = 1u << 4,
-		TILE_SHADER_VARIANT_MAX = 1u << 5,
+		TILE_SHADER_COMPACT_NORMAL = 1u << 5,
+		TILE_SHADER_VARIANT_MAX = 1u << 6,
 	};
 
 	struct TilePipelineKey {
@@ -226,6 +227,8 @@ private:
 
 		void ensure_allocated(RD::DataFormat p_color_format);
 		RID tile_color;
+		RID compact_normal;
+		void set_normal_export(bool p_needed);
 		RID get_main_multipass_fb(RID p_output, bool p_use_flora = false, bool p_flora_desktop_compute = false, bool p_flora_has_velocity = false);
 		RID get_single_forward_fb(bool p_resolve_depth = false);
 		RID get_gbuffer_input_uniform_set(RID p_tile_shader_rd);
@@ -253,6 +256,7 @@ private:
 		PASS_MODE_SHADOW,
 		PASS_MODE_SHADOW_DP,
 		PASS_MODE_DEPTH_MATERIAL,
+		PASS_MODE_COMPACT,
 		PASS_MODE_RSM,
 		PASS_MODE_VOXEL,
 		PASS_MODE_MOTION_VECTORS,
@@ -327,6 +331,7 @@ private:
 		RID dsh_tex;
 		RID lightmaps[MAX_LIGHTMAPS * 2];
 		RID dtex;
+		RID normal_roughness;
 		RID ctex;
 		RID decal_sampler;
 		RID proj_sampler;
@@ -490,6 +495,7 @@ private:
 
 		bool used_screen_texture = false;
 		bool used_depth_texture = false;
+		bool need_normal_roughness = false;
 		bool used_lightmap = false;
 		bool used_opaque_stencil = false;
 		bool has_dynamic_opaque_motion = false;

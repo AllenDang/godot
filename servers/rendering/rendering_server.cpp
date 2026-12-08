@@ -2087,6 +2087,23 @@ String RenderingServer::get_current_rendering_driver_name() const {
 	return ::OS::get_singleton()->get_current_rendering_driver_name();
 }
 
+Dictionary RenderingServer::get_postfx_display_info(int p_window) const {
+	Dictionary info;
+	auto *rd = get_rendering_device();
+	if (!rd) return info;
+	const auto out = rd->screen_get_output(p_window);
+	if (out.format == RD::DATA_FORMAT_MAX || out.color_space == RD::COLOR_SPACE_MAX) return info;
+	info["pixel_format"] = RD::get_data_format_name(out.format);
+	info["primaries"] = out.color_space == RD::COLOR_SPACE_REC2020_PQ ? "Rec.2020" :
+			(out.color_space == RD::COLOR_SPACE_DISPLAY_P3_LINEAR || out.color_space == RD::COLOR_SPACE_DISPLAY_P3_SRGB) ? "Display P3" : "Rec.709";
+	info["transfer"] = out.color_space == RD::COLOR_SPACE_REC2020_PQ ? "ST2084 PQ" : out.extended() ? "Linear EDR" : "sRGB";
+	info["headroom"] = out.headroom;
+	info["linear_unit_nits"] = out.linear_unit_nits;
+	info["peak_nits"] = out.peak;
+	info["paper_white_nits"] = out.paper_white;
+	return info;
+}
+
 Dictionary RenderingServer::get_postfx_capabilities() const {
 	Dictionary caps;
 	const String method = get_current_rendering_method();
@@ -2099,6 +2116,9 @@ Dictionary RenderingServer::get_postfx_capabilities() const {
 		return caps;
 	}
 	if (method == "mobile" || method == "ange_unified") {
+		caps["display_color_space"] = true;
+		caps["pre_taau_dof"] = true;
+		caps["compact_normal_roughness"] = method == "ange_unified";
 		caps["combine_lut"] = true;
 		caps["histogram"] = true;
 		caps["taau_fragment"] = true;
@@ -2918,6 +2938,7 @@ void RenderingServer::_bind_methods() {
 	ClassDB::bind_method(D_METHOD("viewport_set_msaa_3d", "viewport", "msaa"), &RenderingServer::viewport_set_msaa_3d);
 	ClassDB::bind_method(D_METHOD("viewport_set_msaa_2d", "viewport", "msaa"), &RenderingServer::viewport_set_msaa_2d);
 	ClassDB::bind_method(D_METHOD("viewport_set_use_hdr_2d", "viewport", "enabled"), &RenderingServer::viewport_set_use_hdr_2d);
+	ClassDB::bind_method(D_METHOD("viewport_is_compositing_linear", "viewport"), &RenderingServer::viewport_is_using_hdr_2d);
 	ClassDB::bind_method(D_METHOD("viewport_set_screen_space_aa", "viewport", "mode"), &RenderingServer::viewport_set_screen_space_aa);
 	ClassDB::bind_method(D_METHOD("viewport_set_use_taa", "viewport", "enable"), &RenderingServer::viewport_set_use_taa);
 	ClassDB::bind_method(D_METHOD("viewport_set_use_debanding", "viewport", "enable"), &RenderingServer::viewport_set_use_debanding);
@@ -3108,6 +3129,7 @@ void RenderingServer::_bind_methods() {
 	ClassDB::bind_method(D_METHOD("environment_set_ssr", "env", "enable", "max_steps", "fade_in", "fade_out", "depth_tolerance"), &RenderingServer::environment_set_ssr);
 	ClassDB::bind_method(D_METHOD("environment_get_unified_lighting_state", "env"), &RenderingServer::environment_get_unified_lighting_state);
 	ClassDB::bind_method(D_METHOD("environment_set_postfx_state", "env", "state"), &RenderingServer::environment_set_postfx_state);
+	ClassDB::bind_method(D_METHOD("get_postfx_display_info", "window"), &RenderingServer::get_postfx_display_info, DEFVAL(0));
 	ClassDB::bind_method(D_METHOD("get_postfx_capabilities"), &RenderingServer::get_postfx_capabilities);
 	ClassDB::bind_method(D_METHOD("environment_set_unified_lighting", "env", "options"), &RenderingServer::environment_set_unified_lighting);
 	ClassDB::bind_method(D_METHOD("environment_set_ssao", "env", "enable", "radius", "intensity", "power", "detail", "horizon", "sharpness", "light_affect", "ao_channel_affect"), &RenderingServer::environment_set_ssao);

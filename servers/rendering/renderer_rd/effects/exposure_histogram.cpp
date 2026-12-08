@@ -62,7 +62,7 @@ void ExposureHistogram::begin_frame(const Ref<RenderSceneBuffersRD> &rb, RID env
 	Meter *m = meter(rb);
 	if (!enabled) {
 		if (m) {
-			rb->set_taau_output_state(0, false);
+			rb->set_taau_output(StringName());
 			rb->remove_meta(SNAME("_ange_pre_exposure"));
 			rb->set_custom_data(SNAME("metering"), {});
 		}
@@ -85,7 +85,7 @@ void ExposureHistogram::begin_frame(const Ref<RenderSceneBuffersRD> &rb, RID env
 	m->cut_revision = cut_revision;
 	m->projection = projection;
 	if (m->snap) {
-		rb->set_taau_output_state(0, false);
+		rb->set_taau_output(StringName());
 		// The old display exposure can already clip the first image after a cut.
 		// Seed this frame's shading with unity before the new measurement snaps.
 		if (m->exposure[0].is_valid()) {

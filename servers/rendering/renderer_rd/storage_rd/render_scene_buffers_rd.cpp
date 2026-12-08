@@ -142,6 +142,14 @@ void RenderSceneBuffersRD::update_samplers() {
 	samplers = material_storage->samplers_rd_allocate(computed_mipmap_bias, anisotropic_filtering_level);
 }
 
+void RenderSceneBuffersRD::set_taau_output(const StringName &p_name) {
+	taau_output = p_name;
+	if (p_name.is_empty() && has_meta(SNAME("_ange_temporal_output"))) {
+		remove_meta(SNAME("_ange_temporal_output"));
+		remove_meta(SNAME("_ange_temporal_reset"));
+	}
+}
+
 void RenderSceneBuffersRD::cleanup() {
 	// Free our data buffers (but don't destroy them)
 	for (KeyValue<StringName, Ref<RenderBufferCustomDataRD>> &E : data_buffers) {
@@ -153,9 +161,8 @@ void RenderSceneBuffersRD::cleanup() {
 		free_named_texture(E.value);
 	}
 	named_textures.clear();
-	taau_ready = false;
+	set_taau_output(StringName());
 
-	free_dof_weights();
 	glow_used = blur_used = dof_used = back_color_used = false;
 
 #ifdef METAL_ENABLED
@@ -170,7 +177,7 @@ void RenderSceneBuffersRD::configure(const RenderSceneBuffersConfiguration *p_co
 	RendererRD::TextureStorage *texture_storage = RendererRD::TextureStorage::get_singleton();
 
 	render_target = p_config->get_render_target();
-	force_hdr = texture_storage->render_target_is_using_hdr(render_target) || (preferred_data_format == RD::DATA_FORMAT_B10G11R11_UFLOAT_PACK32 && texture_storage->render_target_get_transparent(render_target));
+	force_hdr = texture_storage->render_target_get_scene_hdr(render_target) || (preferred_data_format == RD::DATA_FORMAT_B10G11R11_UFLOAT_PACK32 && texture_storage->render_target_get_transparent(render_target));
 
 	target_size = p_config->get_target_size();
 	internal_size = p_config->get_internal_size();
@@ -560,23 +567,13 @@ void RenderSceneBuffersRD::free_buffer(const StringName &p_name) {
 	}
 }
 
-void RenderSceneBuffersRD::free_dof_weights() {
-	for (WeightBuffers &weight_buffer : weight_buffers) {
-		if (weight_buffer.weight.is_valid()) {
-			RD::get_singleton()->free_rid(weight_buffer.weight);
-			weight_buffer.weight = RID();
-		}
-		weight_buffer.fb = RID();
-	}
-}
-
 // Called after all draws, including a viewport that switched back to a subpass.
 void RenderSceneBuffersRD::release_unused_raster_buffers() {
 	if (!glow_used && has_texture(RB_SCOPE_GLOW, RB_TEX_GLOW_DOWN)) {
 		clear_context(RB_SCOPE_GLOW);
 	}
-	if (!dof_used && weight_buffers[0].weight.is_valid()) {
-		free_dof_weights();
+	if (!dof_used && has_texture(SNAME("bokeh_dof"), SNAME("prefilter"))) {
+		clear_context(SNAME("bokeh_dof"));
 	}
 	if (!blur_used && has_texture(RB_SCOPE_BUFFERS, RB_TEX_BLUR_0)) {
 		free_buffer(RB_TEX_BLUR_0);
@@ -615,56 +612,6 @@ void RenderSceneBuffersRD::allocate_blur_textures() {
 	create_texture(RB_SCOPE_BUFFERS, RB_TEX_BLUR_1, get_base_data_format(), usage_bits, RD::TEXTURE_SAMPLES_1, Size2i(blur_size.x >> 1, blur_size.y >> 1), view_count, mipmaps_required - 1);
 }
 
-void RenderSceneBuffersRD::allocate_dof_weight_buffers() {
-	dof_used = true;
-	if (can_be_storage || weight_buffers[0].weight.is_valid()) {
-		return;
-	}
-	allocate_blur_textures();
-
-	Size2i blur_size = internal_size;
-	if (RSE::scaling_3d_mode_type(scaling_3d_mode) == RSE::VIEWPORT_SCALING_3D_TYPE_TEMPORAL) {
-		blur_size = target_size;
-	}
-
-	// Create 4 weight textures, 2 full size, 2 half size (only needed when Bokeh DoF raster path runs).
-	RD::TextureFormat tf;
-	tf.format = RD::DATA_FORMAT_R16_SFLOAT; // We could probably use DATA_FORMAT_R8_SNORM if we don't pre-multiply by blur_size but that depends on whether we can remove DEPTH_GAP
-	tf.width = blur_size.x;
-	tf.height = blur_size.y;
-	tf.texture_type = RD::TEXTURE_TYPE_2D;
-	tf.array_layers = 1; // Our DOF effect handles one eye per turn
-	tf.usage_bits = RD::TEXTURE_USAGE_SAMPLING_BIT | RD::TEXTURE_USAGE_CAN_COPY_TO_BIT | RD::TEXTURE_USAGE_COLOR_ATTACHMENT_BIT;
-	tf.mipmaps = 1;
-	for (uint32_t i = 0; i < 4; i++) {
-		// associated blur texture
-		RID texture;
-		if (i == 1) {
-			texture = get_texture_slice(RB_SCOPE_BUFFERS, RB_TEX_BLUR_0, 0, 0);
-		} else if (i == 2) {
-			texture = get_texture_slice(RB_SCOPE_BUFFERS, RB_TEX_BLUR_1, 0, 0);
-		} else if (i == 3) {
-			texture = get_texture_slice(RB_SCOPE_BUFFERS, RB_TEX_BLUR_0, 0, 1);
-		}
-
-		// create weight texture
-		weight_buffers[i].weight = RD::get_singleton()->texture_create(tf, RD::TextureView());
-
-		// create frame buffer
-		Vector<RID> fb;
-		if (i != 0) {
-			fb.push_back(texture);
-		}
-		fb.push_back(weight_buffers[i].weight);
-		weight_buffers[i].fb = RD::get_singleton()->framebuffer_create(fb);
-
-		if (i == 1) {
-			// next 2 are half size
-			tf.width = MAX(1u, tf.width >> 1);
-			tf.height = MAX(1u, tf.height >> 1);
-		}
-	}
-}
 
 // Data buffers
 
