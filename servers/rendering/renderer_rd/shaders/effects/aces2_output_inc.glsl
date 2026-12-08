@@ -299,8 +299,10 @@ vec4 aces2_output(vec4 inPixel)
   // Add Range processing
 
   {
-    outColor.rgb = max(vec3(0., 0., 0.), outColor.rgb);
-    outColor.rgb = min(vec3(params.output_max_value), outColor.rgb);
+    // The inverse CAM matrix above returns Rec.709 in units of 100 nits.
+    // Limit in the calibrated display gamut before grading in Rec.709.
+    vec3 target = display_primaries(outColor.rgb, cmd.color_space) * cmd.aces_reference_scale;
+    outColor.rgb = display_to_rec709(clamp(target, vec3(0.0), vec3(params.output_max_value)), cmd.color_space);
   }
 
   return outColor;

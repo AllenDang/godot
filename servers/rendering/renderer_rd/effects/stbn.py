@@ -1,4 +1,4 @@
-"""Build the original 64 x 64 x 16 rank-noise atlas for mobile tonemapping.
+"""Build the original 64 x 64 x 64 rank-noise atlas for mobile tonemapping.
 
 Each relaxation removes a toroidal spatial tent average and the same pixel's
 temporal tent average. Ranking each slice again restores a uniform marginal.
@@ -9,7 +9,7 @@ Integer arithmetic and a fixed xorshift seed make all builds byte-identical.
 def make_atlas():
     side = 64
     area = side * side
-    frames = 16
+    frames = 64
     values = []
     state = 0x9E3779B9
     for i in range(area * frames):

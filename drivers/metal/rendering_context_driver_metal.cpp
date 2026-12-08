@@ -122,21 +122,26 @@ void RenderingContextDriverMetal::driver_free(RenderingDeviceDriver *p_driver) {
 /// A framebuffer that defers drawable acquisition from a CAMetalLayer
 /// until the texture is actually needed (via get_texture).
 Error RenderingContextDriverMetal::Surface::configure_layer(CA::MetalLayer *layer, RDD::DataFormat &r_format, RDD::ColorSpace &r_color_space) {
+	const Class layer_class = object_getClass((id)layer);
+	const bool supports_edr = class_respondsToSelector(layer_class, sel_registerName("setWantsExtendedDynamicRangeContent:")) &&
+			class_respondsToSelector(layer_class, sel_registerName("wantsExtendedDynamicRangeContent"));
 	auto configure = [&](CFStringRef name, MTL::PixelFormat format, bool extended) {
 		CGColorSpaceRef space = CGColorSpaceCreateWithName(name);
 		if (!space) {
 			return false;
 		}
 		layer->setPixelFormat(format);
-		layer->setWantsExtendedDynamicRangeContent(extended);
+		if (supports_edr) {
+			layer->setWantsExtendedDynamicRangeContent(extended);
+		}
 		layer->setColorspace(space);
 		pixel_format = layer->pixelFormat();
 		const bool accepted = pixel_format == format && layer->colorspace() &&
-				CFEqual(layer->colorspace(), space) && layer->wantsExtendedDynamicRangeContent() == extended;
+				CFEqual(layer->colorspace(), space) && (!supports_edr || layer->wantsExtendedDynamicRangeContent() == extended);
 		CGColorSpaceRelease(space);
 		return accepted;
 	};
-	if (hdr_output && configure(wide_gamut ? kCGColorSpaceExtendedLinearDisplayP3 : kCGColorSpaceExtendedLinearSRGB, MTL::PixelFormatRGBA16Float, true)) {
+	if (hdr_output && supports_edr && configure(wide_gamut ? kCGColorSpaceExtendedLinearDisplayP3 : kCGColorSpaceExtendedLinearSRGB, MTL::PixelFormatRGBA16Float, true)) {
 		r_format = RDD::DATA_FORMAT_R16G16B16A16_SFLOAT;
 		r_color_space = wide_gamut ? RDD::COLOR_SPACE_DISPLAY_P3_LINEAR : RDD::COLOR_SPACE_REC709_LINEAR;
 	} else {

@@ -65,6 +65,7 @@ void MFXSpatialEffect::callback(RDD *p_driver, RDD::CommandBufferID p_command_bu
 	MTLFX::SpatialScalerBase *scaler = p_userdata->scaler;
 	scaler->setColorTexture(src_texture);
 	scaler->setOutputTexture(dst_texture);
+	scaler->setFence(obj->external_pass_fence());
 	MTLFX::SpatialScaler *s = static_cast<MTLFX::SpatialScaler *>(scaler);
 	MTL3::MDCommandBuffer *cmd = (MTL3::MDCommandBuffer *)(p_command_buffer.id);
 	s->encodeToCommandBuffer(cmd->get_command_buffer());
@@ -171,6 +172,7 @@ MFXTemporalContext *MFXTemporalEffect::create_context(CreateParams p_params) con
 	}
 	context->scaler->setMotionVectorScaleX(p_params.motion_vector_scale.x);
 	context->scaler->setMotionVectorScaleY(p_params.motion_vector_scale.y);
+	context->scaler->setPreExposure(1.0f); // colorTexture is in scene radiance.
 	context->scaler->setDepthReversed(true); // Godot uses reverse Z per https://github.com/godotengine/godot/pull/88328
 
 	return context;
@@ -228,6 +230,7 @@ void MFXTemporalEffect::callback(RDD *p_driver, RDD::CommandBufferID p_command_b
 	scaler->setJitterOffsetX(p_userdata->jitter_offset.x);
 	scaler->setJitterOffsetY(p_userdata->jitter_offset.y);
 	scaler->setOutputTexture(dst_texture);
+	scaler->setFence(obj->external_pass_fence());
 	MTLFX::TemporalScaler *s = static_cast<MTLFX::TemporalScaler *>(scaler);
 	MTL3::MDCommandBuffer *cmd = (MTL3::MDCommandBuffer *)(p_command_buffer.id);
 	s->encodeToCommandBuffer(cmd->get_command_buffer());

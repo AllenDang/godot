@@ -80,6 +80,7 @@ public:
 		bool use_occlusion_culling = false;
 		bool occlusion_buffer_dirty = false;
 
+		bool use_parent_output = false;
 		DisplayServerEnums::WindowID viewport_to_screen = DisplayServerEnums::INVALID_WINDOW_ID;
 		Rect2 viewport_to_screen_rect;
 		bool viewport_render_direct_to_screen = false;
@@ -225,6 +226,7 @@ public:
 
 	void viewport_set_size(RID p_viewport, int p_width, int p_height, int p_view_count = 1);
 
+	void viewport_set_use_parent_output(RID p_viewport, bool p_enable);
 	void viewport_attach_to_screen(RID p_viewport, const Rect2 &p_rect = Rect2(), DisplayServerEnums::WindowID p_screen = DisplayServerEnums::MAIN_WINDOW_ID);
 	void viewport_set_render_direct_to_screen(RID p_viewport, bool p_enable);
 

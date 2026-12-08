@@ -5551,17 +5551,18 @@ RenderingDevice::FramebufferFormatID RenderingDevice::screen_get_framebuffer_for
 
 // Refresh a changed presentation surface before building this frame's LUT and
 // Canvas state. Drawable acquisition still belongs to the final screen blit.
-void RenderingDevice::screen_update_output(DisplayServerEnums::WindowID p_screen) {
+Error RenderingDevice::screen_update_output(DisplayServerEnums::WindowID p_screen) {
 	_THREAD_SAFE_METHOD_
 	auto it = screen_swap_chains.find(p_screen);
 	if (it == screen_swap_chains.end()) {
-		return;
+		return ERR_DOES_NOT_EXIST;
 	}
 	const auto surface = context->surface_get_from_window(p_screen);
-	if (context->surface_get_needs_resize(surface)) {
+	if (context->surface_get_needs_resize(surface) || driver->swap_chain_get_format(it->value) == DATA_FORMAT_MAX) {
 		_flush_and_stall_for_all_frames();
-		driver->swap_chain_resize(main_queue, it->value, _get_swap_chain_desired_count());
+		return driver->swap_chain_resize(main_queue, it->value, _get_swap_chain_desired_count());
 	}
+	return OK;
 }
 
 RenderingDevice::ScreenOutput RenderingDevice::screen_get_output(DisplayServerEnums::WindowID p_screen) const {

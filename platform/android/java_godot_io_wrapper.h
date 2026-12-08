@@ -53,6 +53,7 @@ private:
 	jmethodID _get_model = nullptr;
 	jmethodID _get_screen_DPI = nullptr;
 	jmethodID _get_scaled_density = nullptr;
+	jmethodID _is_hdr10_supported = nullptr;
 	jmethodID _get_hdr10_peak_luminance = nullptr;
 	jmethodID _get_screen_refresh_rate = nullptr;
 	jmethodID _get_unique_id = nullptr;
@@ -77,6 +78,7 @@ public:
 	String get_model();
 	int get_screen_dpi();
 	float get_scaled_density();
+	bool is_hdr10_supported();
 	float get_hdr10_peak_luminance();
 	float get_screen_refresh_rate(float fallback);
 	TypedArray<Rect2> get_display_cutouts();

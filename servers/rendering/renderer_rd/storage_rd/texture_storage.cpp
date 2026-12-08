@@ -425,7 +425,7 @@ TextureStorage::TextureStorage() {
 		tformat.format = RD::DATA_FORMAT_R8G8B8A8_UNORM;
 		tformat.width = 4;
 		tformat.height = 4;
-		tformat.array_layers = 1;
+		tformat.array_layers = RendererSceneRender::MAX_RENDER_VIEWS;
 		tformat.usage_bits = RD::TEXTURE_USAGE_SAMPLING_BIT | RD::TEXTURE_USAGE_CAN_UPDATE_BIT;
 		tformat.texture_type = RD::TEXTURE_TYPE_2D_ARRAY;
 
@@ -440,7 +440,9 @@ TextureStorage::TextureStorage() {
 
 		{
 			Vector<Vector<uint8_t>> vpv;
-			vpv.push_back(pv);
+			for (uint32_t eye = 0; eye < tformat.array_layers; ++eye) {
+				vpv.push_back(pv);
+			}
 			default_rd_textures[DEFAULT_RD_TEXTURE_2D_ARRAY_WHITE] = RD::get_singleton()->texture_create(tformat, RD::TextureView(), vpv);
 		}
 	}
@@ -4675,17 +4677,28 @@ void TextureStorage::render_target_do_msaa_resolve(RID p_render_target) {
 	rt->msaa_needs_resolve = false;
 }
 
-void TextureStorage::render_target_set_output_window(RID p_target, int p_window) {
+void TextureStorage::render_target_set_output_window(RID p_target, int p_window, bool p_intermediate) {
 	RenderTarget *rt = get_render_target(p_target);
+	if (rt->output_window == p_window && rt->intermediate == p_intermediate) {
+		return;
+	}
+	rt->intermediate = p_intermediate;
 	const bool was_linear = rt->linear_composition();
 	rt->output_window = p_window;
 	rt->display = RD::ScreenOutput();
 	if (was_linear != rt->linear_composition()) _update_render_target(rt);
 }
 
-void TextureStorage::render_target_update_output(RID p_target) {
+void TextureStorage::render_target_update_output(RID p_target, bool p_ready) {
 	RenderTarget *rt = get_render_target(p_target);
-	if (rt->output_window >= 0) rt->display = RD::get_singleton()->screen_get_output(rt->output_window);
+	if (rt->output_window >= 0) {
+		rt->display = p_ready ? RD::get_singleton()->screen_get_output(rt->output_window) : RD::ScreenOutput();
+	}
+}
+
+RD::ColorSpace TextureStorage::render_target_get_composition_space(RID p_target) const {
+	const RenderTarget *rt = get_render_target(p_target);
+	return rt->intermediate ? RD::COLOR_SPACE_REC709_LINEAR : rt->display.color_space;
 }
 
 RD::ScreenOutput TextureStorage::render_target_get_output(RID p_target) const {
@@ -4713,6 +4726,20 @@ bool TextureStorage::render_target_is_using_hdr(RID p_render_target) const {
 	ERR_FAIL_NULL_V(rt, false);
 
 	return rt->linear_composition();
+}
+
+void TextureStorage::render_target_set_use_ign(RID p_render_target, bool p_use_ign) {
+	RenderTarget *rt = render_target_owner.get_or_null(p_render_target);
+	ERR_FAIL_NULL(rt);
+
+	rt->use_ign = p_use_ign;
+}
+
+bool TextureStorage::render_target_is_using_ign(RID p_render_target) const {
+	RenderTarget *rt = render_target_owner.get_or_null(p_render_target);
+	ERR_FAIL_NULL_V(rt, false);
+
+	return rt->use_ign;
 }
 
 void TextureStorage::render_target_set_use_debanding(RID p_render_target, bool p_use_debanding) {
@@ -4814,6 +4841,26 @@ void TextureStorage::render_target_disable_clear_request(RID p_render_target) {
 	rt->clear_requested = false;
 }
 
+Color TextureStorage::render_target_get_canvas_clear_color(RID p_target) const {
+	const RenderTarget *rt = get_render_target(p_target);
+	if (!rt->linear_composition()) {
+		return rt->clear_color;
+	}
+	const Color c = rt->clear_color.srgb_to_linear();
+	// Same D65 matrices as display_color_inc.glsl. Linear 1 is paper white.
+	switch (render_target_get_composition_space(p_target)) {
+		case RD::COLOR_SPACE_DISPLAY_P3_SRGB:
+		case RD::COLOR_SPACE_DISPLAY_P3_LINEAR:
+			return Color(0.822462f*c.r + 0.177538f*c.g, 0.033194f*c.r + 0.966806f*c.g,
+					0.017083f*c.r + 0.072397f*c.g + 0.910520f*c.b, c.a);
+		case RD::COLOR_SPACE_REC2020_PQ:
+			return Color(0.627404f*c.r + 0.329283f*c.g + 0.043313f*c.b,
+					0.069097f*c.r + 0.919540f*c.g + 0.011363f*c.b, 0.016391f*c.r + 0.088013f*c.g + 0.895596f*c.b, c.a);
+		default:
+			return c;
+	}
+}
+
 void TextureStorage::render_target_do_clear_request(RID p_render_target) {
 	RenderTarget *rt = render_target_owner.get_or_null(p_render_target);
 	ERR_FAIL_NULL(rt);
@@ -4821,7 +4868,7 @@ void TextureStorage::render_target_do_clear_request(RID p_render_target) {
 		return;
 	}
 	Vector<Color> clear_colors;
-	clear_colors.push_back(rt->linear_composition() ? rt->clear_color.srgb_to_linear() : rt->clear_color);
+	clear_colors.push_back(render_target_get_canvas_clear_color(p_render_target));
 	RD::get_singleton()->draw_list_begin(rt->get_framebuffer(), RD::DRAW_CLEAR_COLOR_0, clear_colors);
 	RD::get_singleton()->draw_list_end();
 	rt->clear_requested = false;

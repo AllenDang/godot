@@ -1,4 +1,5 @@
 #include "mobile_fog.h"
+#include "servers/rendering/renderer_rd/effects/exposure_histogram.h"
 
 #include "servers/rendering/renderer_rd/framebuffer_cache_rd.h"
 #include "servers/rendering/renderer_rd/storage_rd/texture_storage.h"
@@ -215,6 +216,7 @@ bool MobileFog::composite(MobileFogView *view, RID p_ao, RID p_guide, int p_algo
 	uniform(7, RD::UNIFORM_TYPE_TEXTURE, view->next_radiance);
 	uniform(8, RD::UNIFORM_TYPE_TEXTURE, view->ap[0]);
 	uniform(9, RD::UNIFORM_TYPE_TEXTURE, view->ap[1]);
+	uniform(10, RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, nearest_sampler, ExposureHistogram::previous_eye(rb, p_eye));
 	RID set = UniformSetCacheRD::get_singleton()->get_cache_vec(shader_rid, 0, uniforms);
 	ERR_FAIL_COND_V(set.is_null(), false);
 	struct Push {

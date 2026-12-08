@@ -20,12 +20,26 @@ layout(push_constant,std430) uniform Params {
 } params;
 vec3 ycocg(vec3 c) { return vec3(dot(c,vec3(.25,.5,.25)),(c.r-c.b)*.5,(-c.r+2.0*c.g-c.b)*.25); }
 vec3 rgb(vec3 c) { return vec3(c.x+c.y-c.z,c.x+c.z,c.x-c.y-c.z); }
-#ifdef CONVERT
+vec3 finite_hdr(vec3 c) {
+	return clamp(mix(c, vec3(0.0), isnan(c)), vec3(0.0), vec3(65000.0));
+}
+#ifdef RESTORE_EXPOSURE
+layout(set=0,binding=0) uniform sampler2D radiance;
+layout(set=0,binding=3) uniform sampler2D shading_exposure;
+layout(location=0) out vec4 resolved;
+void main() {
+	resolved = texelFetch(radiance, ivec2(uv * params.target_size), 0);
+	resolved.rgb = finite_hdr(resolved.rgb * texelFetch(shading_exposure, ivec2(0), 0).r);
+}
+#elif defined(CONVERT)
 layout(set=0,binding=1) uniform sampler2D depth;
 layout(set=0,binding=2) uniform sampler2D velocity;
 layout(location=0) out vec4 motion;
-#ifndef MOTION_ONLY
 layout(set=0,binding=0) uniform sampler2D color;
+#ifdef NATIVE_CONVERT
+layout(set=0,binding=3) uniform sampler2D shading_exposure;
+layout(location=1) out vec4 radiance;
+#else
 layout(set=0,binding=3) uniform sampler2D old_depth;
 layout(location=1) out vec4 mean_color;
 layout(location=2) out vec4 sigma_color;
@@ -49,8 +63,8 @@ void main() {
 		ivec2 q=clamp(p+ivec2(i%3-1,i/3-1),ivec2(0),size-1);
 		float z=texelFetch(depth,q,0).r;
 		if(z>nearest_z) { nearest_z=z; closest=q; }
-#ifndef MOTION_ONLY
-		vec3 c=ycocg(texelFetch(color,q,0).rgb);
+#ifndef NATIVE_CONVERT
+		vec3 c=ycocg(finite_hdr(texelFetch(color,q,0).rgb));
 		vec3 delta=c-mean;
 		mean+=delta/float(i+1);
 		m2+=delta*(c-mean);
@@ -64,7 +78,11 @@ void main() {
 	if(params.static_motion!=0u || all(equal(v,vec2(-1))) || any(isnan(v)) || any(isinf(v))) v=ndc.xy*.5+.5-unjittered;
 	else if(params.multiview!=0u) v*=vec2(-.5,.5);
 	motion=vec4(v,0,0);
-#ifndef MOTION_ONLY
+#ifdef NATIVE_CONVERT
+	float P = texelFetch(shading_exposure, ivec2(0), 0).r;
+	radiance = texelFetch(color, p, 0);
+	radiance.rgb = finite_hdr(radiance.rgb / max(P, 1e-6));
+#else
 	vec2 old_uv=unjittered+v+params.previous_jitter;
 	float expected=linear_z(clamp(ndc.z,0.0,1.0));
 	float observed=linear_z(textureLod(old_depth,old_uv,0.0).r);
@@ -153,6 +171,7 @@ vec3 sample_history_catmull_rom_5(highp vec2 uv) {
 void main() {
 	vec2 coord=uv+params.jitter/vec2(textureSize(color,0));
 	resolved=textureLod(color,coord,0.0);
+	resolved.rgb = finite_hdr(resolved.rgb);
 	vec3 mv=textureLod(motion,coord,0.0).xyz;
 	vec2 old_uv=uv+mv.xy;
 	if(mv.z<.5 || any(lessThan(old_uv,vec2(0))) || any(greaterThan(old_uv,vec2(1)))) return;
@@ -164,6 +183,6 @@ void main() {
 	float luma_consistency=1.0-smoothstep(1.0,2.5,abs(history.x-mean.x)/max(sigma.x,.01));
 	float lock=stable*luma_consistency*smoothstep(.08,.35,sigma.x/max(mean.x,.01))*(1.0-coverage);
 	history=clamp(history,mean-(1.25+.75*lock)*sigma,mean+(1.25+.75*lock)*sigma);
-	resolved.rgb=mix(resolved.rgb,max(rgb(history),vec3(0)),mix(.90,.98,lock)*(1.0-coverage));
+	resolved.rgb=mix(resolved.rgb,finite_hdr(rgb(history)),mix(.90,.98,lock)*(1.0-coverage));
 }
 #endif

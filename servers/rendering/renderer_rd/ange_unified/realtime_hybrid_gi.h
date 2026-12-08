@@ -24,6 +24,7 @@ struct ScreenGIHistory {
 	Transform3D camera;
 	Vector2 color_uv_offset;
 	float luminance_multiplier = 1.0f;
+	RID exposure;
 	Projection filtered_projection;
 	Transform3D filtered_camera;
 	uint32_t ping = 0;
@@ -60,6 +61,7 @@ struct ScreenGIHistory {
 		struct PyramidEntry {
 			RID src_z;
 			RID src_color;
+			RID exposure;
 			RID uset;
 		};
 		PyramidEntry pyramid_l0[2][2];
@@ -139,6 +141,7 @@ private:
 	struct ProbeUsetEntry {
 		RID prev_col;
 		RID prev_dep;
+		RID exposure;
 		RID uset;
 	};
 	ProbeUsetEntry probe_uset_cache[2][2];

@@ -170,7 +170,7 @@ public:
 		// BT.2408 recommendation of 203 nits for HDR Reference White, rounded to 200
 		// to be a more pleasant player-facing value.
 		float hdr_reference_luminance = 200.0f;
-		float hdr_max_luminance = 1000.0f;
+		float hdr_max_luminance = DEFAULT_HDR_MAX_LUMINANCE;
 		float hdr_linear_luminance_scale = 100.0f;
 	};
 

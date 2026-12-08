@@ -103,7 +103,7 @@ void ExposureHistogram::begin_frame(const Ref<RenderSceneBuffersRD> &rb, RID env
 		tf.usage_bits = RD::TEXTURE_USAGE_SAMPLING_BIT | RD::TEXTURE_USAGE_STORAGE_BIT | RD::TEXTURE_USAGE_CAN_COPY_TO_BIT | RD::TEXTURE_USAGE_CAN_COPY_FROM_BIT;
 		for (int i = 0; i < 2; i++) {
 			auto scalar_format = tf;
-			scalar_format.format = RD::DATA_FORMAT_R32_SFLOAT;
+			scalar_format.format = RD::DATA_FORMAT_R16_SFLOAT;
 			m->scalar[i] = rd->texture_create(scalar_format, RD::TextureView());
 			rd->texture_clear(m->scalar[i], Color(1, 1, 1, 1), 0, 1, 0, tf.array_layers);
 			m->exposure[i] = rd->texture_create(tf, RD::TextureView());
@@ -134,7 +134,7 @@ RID ExposureHistogram::native_exposure(const Ref<RenderSceneBuffersRD> &rb, uint
 		return m->scalar_layers[m->write ^ 1][eye];
 	}
 	if (!rb->has_texture(SNAME("taau"), SNAME("unity"))) {
-		RID tex = rb->create_texture(SNAME("taau"), SNAME("unity"), RD::DATA_FORMAT_R32_SFLOAT, RD::TEXTURE_USAGE_SAMPLING_BIT | RD::TEXTURE_USAGE_CAN_COPY_TO_BIT, RD::TEXTURE_SAMPLES_1, Size2i(1, 1), 1);
+		RID tex = rb->create_texture(SNAME("taau"), SNAME("unity"), RD::DATA_FORMAT_R16_SFLOAT, RD::TEXTURE_USAGE_SAMPLING_BIT | RD::TEXTURE_USAGE_CAN_COPY_TO_BIT, RD::TEXTURE_SAMPLES_1, Size2i(1, 1), 1);
 		RD::get_singleton()->texture_clear(tex, Color(1, 1, 1, 1), 0, 1, 0, 1);
 	}
 	return rb->get_texture(SNAME("taau"), SNAME("unity"));

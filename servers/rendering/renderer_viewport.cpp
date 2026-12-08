@@ -161,8 +161,7 @@ void RendererViewport::_configure_3d_render_buffers(Viewport *p_viewport) {
 
 			const String method = OS::get_singleton()->get_current_rendering_method();
 			const bool mobile_post = method == "mobile" || method == "ange_unified";
-			if ((mobile_post && scaling_3d_mode == RSE::VIEWPORT_SCALING_3D_MODE_FSR) ||
-					(method == "ange_unified" && scaling_3d_mode == RSE::VIEWPORT_SCALING_3D_MODE_FSR2)) {
+			if (mobile_post && (scaling_3d_mode == RSE::VIEWPORT_SCALING_3D_MODE_FSR || scaling_3d_mode == RSE::VIEWPORT_SCALING_3D_MODE_FSR2)) {
 				scaling_3d_mode = RSE::VIEWPORT_SCALING_3D_MODE_TAAU;
 				scaling_type = RSE::scaling_3d_mode_type(scaling_3d_mode);
 			}
@@ -365,8 +364,21 @@ void RendererViewport::_draw_viewport(Viewport *p_viewport) {
 		}
 	}
 
-	if (RD::get_singleton() && p_viewport->viewport_to_screen != DisplayServerEnums::INVALID_WINDOW_ID) {
-		RD::get_singleton()->screen_update_output(p_viewport->viewport_to_screen);
+	auto output_window = p_viewport->viewport_to_screen;
+	if (p_viewport->use_parent_output && output_window == DisplayServerEnums::INVALID_WINDOW_ID) {
+		const Viewport *parent = viewport_owner.get_or_null(p_viewport->parent);
+		if (parent) {
+			output_window = parent->viewport_to_screen;
+		}
+		RSG::texture_storage->render_target_set_output_window(p_viewport->render_target, output_window, output_window != DisplayServerEnums::INVALID_WINDOW_ID);
+	}
+	const bool ready = RD::get_singleton() && output_window != DisplayServerEnums::INVALID_WINDOW_ID &&
+			RD::get_singleton()->screen_update_output(output_window) == OK;
+	RSG::texture_storage->render_target_update_output(p_viewport->render_target, ready);
+	p_viewport->window_output_max_value = 1.f;
+	if (ready) {
+		const auto display = RD::get_singleton()->screen_get_output(output_window);
+		p_viewport->window_output_max_value = display.peak / MAX(display.paper_white, 1.f);
 	}
 	if (RSG::scene->is_scenario(p_viewport->scenario)) {
 		RID environment = RSG::scene->scenario_get_environment(p_viewport->scenario);
@@ -379,15 +391,8 @@ void RendererViewport::_draw_viewport(Viewport *p_viewport) {
 				force_clear_render_target = true;
 			}
 		}
-
-		p_viewport->window_output_max_value = 1.0;
-		if (RD::get_singleton() && p_viewport->viewport_to_screen != DisplayServerEnums::INVALID_WINDOW_ID) {
-			const auto display = RD::get_singleton()->screen_get_output(p_viewport->viewport_to_screen);
-			p_viewport->window_output_max_value = display.peak / MAX(display.paper_white, 1.f);
-		}
 	}
 
-	RSG::texture_storage->render_target_update_output(p_viewport->render_target);
 	bool can_draw_3d = RSG::scene->is_camera(p_viewport->camera) && !p_viewport->disable_3d;
 
 	if ((scenario_draw_canvas_bg || can_draw_3d) && !p_viewport->render_buffers.is_valid()) {
@@ -1130,6 +1135,16 @@ void RendererViewport::viewport_set_clear_mode(RID p_viewport, RSE::ViewportClea
 	ERR_FAIL_NULL(viewport);
 
 	viewport->clear_mode = p_clear_mode;
+}
+
+void RendererViewport::viewport_set_use_parent_output(RID p_viewport, bool p_enable) {
+	Viewport *viewport = viewport_owner.get_or_null(p_viewport);
+	ERR_FAIL_NULL(viewport);
+	const String &method = OS::get_singleton()->get_current_rendering_method();
+	viewport->use_parent_output = p_enable && (method == "mobile" || method == "ange_unified");
+	if (!viewport->use_parent_output && viewport->viewport_to_screen == DisplayServerEnums::INVALID_WINDOW_ID) {
+		RSG::texture_storage->render_target_set_output_window(viewport->render_target, DisplayServerEnums::INVALID_WINDOW_ID);
+	}
 }
 
 void RendererViewport::viewport_attach_to_screen(RID p_viewport, const Rect2 &p_rect, DisplayServerEnums::WindowID p_screen) {

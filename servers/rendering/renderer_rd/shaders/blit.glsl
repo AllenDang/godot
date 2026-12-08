@@ -19,7 +19,7 @@ layout(push_constant, std140) uniform Pos {
 
 	uint layer;
 	bool source_is_srgb;
-	bool use_debanding;
+	int dither_levels; // Negative selects animated IGN, positive selects STBN.
 	uint target_color_space;
 
 	float reference_multiplier;
@@ -65,7 +65,7 @@ layout(push_constant, std140) uniform Pos {
 
 	uint layer;
 	bool source_is_srgb;
-	bool use_debanding;
+	int dither_levels; // Negative selects animated IGN, positive selects STBN.
 	uint target_color_space;
 
 	float reference_multiplier;
@@ -100,8 +100,10 @@ vec3 linear_to_srgb(vec3 color) {
 
 #include "display_color_inc.glsl"
 layout(binding = 1) uniform sampler2D stbn_atlas;
+#include "effects/animated_dither_inc.glsl"
 float dither_code(ivec2 p) {
-	ivec2 row = ivec2(0, int(data.frame_index & 15u) * 64);
+	if (data.dither_levels < 0) return animated_ign_tpdf(vec2(p), data.frame_index);
+	ivec2 row = ivec2(0, int(data.frame_index & 63u) * 64);
 	ivec2 q = ivec2(-p.y, p.x) + ivec2(23, 41);
 	float a = texelFetch(stbn_atlas, (p & 63) + row, 0).r;
 	float b = texelFetch(stbn_atlas, (q & 63) + row, 0).r;
@@ -161,5 +163,5 @@ void main() {
 	} else {
 		color.rgb = linear_to_srgb(clamp(color.rgb, 0.0, 1.0));
 	}
-	if (!edr && data.use_debanding) color.rgb += dither_code(ivec2(gl_FragCoord.xy)) / (pq ? 1023.0 : 255.0);
+	if (data.dither_levels != 0) color.rgb += dither_code(ivec2(gl_FragCoord.xy)) / float(abs(data.dither_levels));
 }

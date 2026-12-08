@@ -55,11 +55,11 @@ BokehDOF::BokehDOF(bool p_prefer_raster_effects) {
 	bokeh_modes.push_back("\n#define MODE_BOKEH_CIRCULAR\n#define OUTPUT_WEIGHT\n");
 	bokeh_modes.push_back("\n#define MODE_COMPOSITE_BOKEH\n");
 	if (prefer_raster_effects) {
-		bokeh.raster_shader.initialize({ "#define PREFILTER", "#define CLASSIFY", "#define DILATE", "#define GATHER" });
+		bokeh.raster_shader.initialize({ "#define PREFILTER", "#define CLASSIFY", "#define DILATE", "#define GATHER", "#define COMPOSITE" });
 		bokeh.shader_version = bokeh.raster_shader.version_create();
-		for (int i = 0; i < 4; ++i) {
-			auto blend = RD::PipelineColorBlendState::create_disabled();
-			if (i == 3) {
+		for (int i = 0; i < bokeh.RASTER_PASS_COUNT; ++i) {
+			auto blend = RD::PipelineColorBlendState::create_disabled(i == bokeh.GATHER ? 2 : 1);
+			if (i == bokeh.COMPOSITE) {
 				auto &layer = blend.attachments.write[0];
 				layer.enable_blend = true;
 				layer.src_color_blend_factor = RD::BLEND_FACTOR_ONE;
@@ -315,12 +315,13 @@ void BokehDOF::process_pre_temporal(const RenderDataRD *p_data, bool p_back_dept
 	}
 	const Size2i half = (rb->get_internal_size() + Size2i(1, 1)) / 2;
 	const Size2i tiles = (half + Size2i(7, 7)) / 8;
-	const StringName names[] = { SNAME("prefilter"), SNAME("tiles"), SNAME("dilated") };
+	const StringName names[] = { SNAME("prefilter"), SNAME("tiles"), SNAME("dilated"), SNAME("near"), SNAME("far") };
 	const StringName scope = SNAME("bokeh_dof");
-	for (int i = 0; i < 3; ++i) {
+	for (int i = 0; i < 5; ++i) {
+		const bool tile = i == 1 || i == 2;
 		if (!rb->has_texture(scope, names[i])) {
-			rb->create_texture(scope, names[i], i ? RD::DATA_FORMAT_R16G16_SFLOAT : RD::DATA_FORMAT_R16G16B16A16_SFLOAT,
-					RD::TEXTURE_USAGE_SAMPLING_BIT | RD::TEXTURE_USAGE_COLOR_ATTACHMENT_BIT, RD::TEXTURE_SAMPLES_1, i ? tiles : half);
+			rb->create_texture(scope, names[i], tile ? RD::DATA_FORMAT_R16G16_SFLOAT : RD::DATA_FORMAT_R16G16B16A16_SFLOAT,
+					RD::TEXTURE_USAGE_SAMPLING_BIT | RD::TEXTURE_USAGE_COLOR_ATTACHMENT_BIT, RD::TEXTURE_SAMPLES_1, tile ? tiles : half);
 		}
 	}
 	struct {
@@ -341,29 +342,34 @@ void BokehDOF::process_pre_temporal(const RenderDataRD *p_data, bool p_back_dept
 	RD *rd = RD::get_singleton();
 	auto *sets = UniformSetCacheRD::get_singleton();
 	RID sampler = MaterialStorage::get_singleton()->sampler_rd_get_default(RSE::CANVAS_ITEM_TEXTURE_FILTER_NEAREST, RSE::CANVAS_ITEM_TEXTURE_REPEAT_DISABLED);
-	auto sample = [&](int binding, RID texture) { return RD::Uniform(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, binding, { sampler, texture }); };
+	RID linear = MaterialStorage::get_singleton()->sampler_rd_get_default(RSE::CANVAS_ITEM_TEXTURE_FILTER_LINEAR, RSE::CANVAS_ITEM_TEXTURE_REPEAT_DISABLED);
+	auto sample = [&](int binding, RID texture, bool filtered = false) { return RD::Uniform(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, binding, { filtered ? linear : sampler, texture }); };
 	rd->draw_command_begin_label("Pre-temporal Bokeh DoF");
 	for (uint32_t eye = 0; eye < rb->get_view_count(); ++eye) {
 		RID color = rb->get_internal_texture(eye);
 		RID depth = p_back_depth ? rb->get_texture_slice(RB_SCOPE_BUFFERS, RB_TEX_BACK_DEPTH, eye, 0) : rb->get_depth_texture(eye);
 		push.near_z = p_data->scene_data->view_projection[eye].get_z_near();
 		push.far_z = p_data->scene_data->view_projection[eye].get_z_far();
-		RID images[3];
-		for (int i = 0; i < 3; ++i) {
+		RID images[5];
+		for (int i = 0; i < 5; ++i) {
 			images[i] = rb->get_texture_slice(scope, names[i], eye, 0);
 		}
-		for (int i = 0; i < 4; ++i) {
+		auto *fbs = FramebufferCacheRD::get_singleton();
+		for (int i = 0; i < bokeh.RASTER_PASS_COUNT; ++i) {
 			RID shader = bokeh.raster_shader.version_get_shader(bokeh.shader_version, i);
-			RID fb = FramebufferCacheRD::get_singleton()->get_cache(i == 3 ? color : images[i]);
-			RID set;
-			if (i == 0) {
-				set = sets->get_cache(shader, 0, sample(0, color), sample(1, depth));
-			} else if (i == 3) {
-				set = sets->get_cache(shader, 0, sample(0, images[0]), sample(1, depth), sample(2, images[2]));
+			RID fb, set;
+			if (i == bokeh.GATHER) {
+				fb = fbs->get_cache(images[3], images[4]);
+				set = sets->get_cache(shader, 0, sample(0, images[0]), sample(2, images[2]));
+			} else if (i == bokeh.COMPOSITE) {
+				fb = fbs->get_cache(color);
+				set = sets->get_cache(shader, 0, sample(0, images[3], true), sample(1, depth), sample(2, images[2]), sample(3, images[4], true));
 			} else {
-				set = sets->get_cache(shader, 0, sample(0, images[i - 1]));
+				fb = fbs->get_cache(images[i]);
+				set = i == bokeh.PREFILTER ? sets->get_cache(shader, 0, sample(0, color), sample(1, depth)) :
+						sets->get_cache(shader, 0, sample(0, images[i - 1]));
 			}
-			auto list = rd->draw_list_begin(fb, i == 3 ? RD::DRAW_DEFAULT_ALL : RD::DRAW_IGNORE_COLOR_ALL);
+			auto list = rd->draw_list_begin(fb, i == bokeh.COMPOSITE ? RD::DRAW_DEFAULT_ALL : RD::DRAW_IGNORE_COLOR_ALL);
 			rd->draw_list_bind_render_pipeline(list, bokeh.raster_pipelines[i].get_render_pipeline(RD::INVALID_ID, rd->framebuffer_get_format(fb)));
 			rd->draw_list_bind_uniform_set(list, set, 0);
 			rd->draw_list_set_push_constant(list, &push, sizeof(push));

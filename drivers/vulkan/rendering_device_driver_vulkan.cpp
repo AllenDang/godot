@@ -3642,6 +3642,9 @@ void RenderingDeviceDriverVulkan::_swap_chain_release(SwapChain *swap_chain) {
 		vkDestroyImageView(vk_device, view, VKC::get_allocation_callbacks(VK_OBJECT_TYPE_IMAGE_VIEW));
 	}
 
+	swap_chain->format = VK_FORMAT_UNDEFINED;
+	swap_chain->color_space = VK_COLOR_SPACE_MAX_ENUM_KHR;
+	swap_chain->rdd_color_space = COLOR_SPACE_MAX;
 	swap_chain->image_index = UINT_MAX;
 	swap_chain->images.clear();
 	swap_chain->image_views.clear();
@@ -3700,7 +3703,8 @@ Error RenderingDeviceDriverVulkan::swap_chain_resize(CommandQueueID p_cmd_queue,
 	CommandQueue *command_queue = (CommandQueue *)(p_cmd_queue.id);
 	SwapChain *swap_chain = (SwapChain *)(p_swap_chain.id);
 
-	// Release all current contents of the swap chain.
+	// Leave failed or partial recreations pending until all attachments are ready.
+	context_driver->surface_set_needs_resize(swap_chain->surface, true);
 	_swap_chain_release(swap_chain);
 
 	// Validate if the command queue being used supports creating the swap chain for this surface.
@@ -3871,9 +3875,6 @@ Error RenderingDeviceDriverVulkan::swap_chain_resize(CommandQueueID p_cmd_queue,
 		err = device_functions.CreateSwapchainKHR(vk_device, &swap_create_info, VKC::get_allocation_callbacks(VK_OBJECT_TYPE_SWAPCHAIN_KHR), &swap_chain->vk_swapchain);
 	}
 	ERR_FAIL_COND_V_MSG(err != VK_SUCCESS, ERR_CANT_CREATE, vformat("Couldn't create Vulkan swapchain (VkResult error %d).", err));
-	swap_chain->format = format;
-	swap_chain->color_space = color_space;
-	swap_chain->rdd_color_space = rdd_color_space;
 #ifdef ANDROID_ENABLED
 	if (rdd_color_space == COLOR_SPACE_REC2020_PQ && enabled_device_extension_names.has(VK_EXT_HDR_METADATA_EXTENSION_NAME)) {
 		VkHdrMetadataEXT metadata{};
@@ -3929,7 +3930,7 @@ Error RenderingDeviceDriverVulkan::swap_chain_resize(CommandQueueID p_cmd_queue,
 	VkImageViewCreateInfo view_create_info = {};
 	view_create_info.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO;
 	view_create_info.viewType = VK_IMAGE_VIEW_TYPE_2D;
-	view_create_info.format = swap_chain->format;
+	view_create_info.format = format;
 	view_create_info.components.r = VK_COMPONENT_SWIZZLE_R;
 	view_create_info.components.g = VK_COMPONENT_SWIZZLE_G;
 	view_create_info.components.b = VK_COMPONENT_SWIZZLE_B;
@@ -4032,6 +4033,10 @@ Error RenderingDeviceDriverVulkan::swap_chain_resize(CommandQueueID p_cmd_queue,
 
 		swap_chain->present_semaphores.push_back(vk_semaphore);
 	}
+
+	swap_chain->format = format;
+	swap_chain->color_space = color_space;
+	swap_chain->rdd_color_space = rdd_color_space;
 
 	// Once everything's been created correctly, indicate the surface no longer needs to be resized.
 	context_driver->surface_set_needs_resize(swap_chain->surface, false);

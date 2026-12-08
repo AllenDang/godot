@@ -728,7 +728,7 @@ void RendererCanvasRenderRD::canvas_render_items(RID p_to_render_target, Item *p
 		state_buffer.shadow_pixel_size = 1.0f / (float)(state.shadow_texture_size);
 
 		state_buffer.flags = use_linear_colors ? CANVAS_FLAGS_CONVERT_ATTRIBUTES_TO_LINEAR : 0;
-		state_buffer.flags |= uint32_t(texture_storage->render_target_get_output(p_to_render_target).color_space) << 8;
+		state_buffer.flags |= uint32_t(texture_storage->render_target_get_composition_space(p_to_render_target)) << 8;
 
 		RD::get_singleton()->buffer_update(state.canvas_state_buffer, 0, sizeof(State::Buffer), &state_buffer);
 	}
@@ -2279,10 +2279,7 @@ void RendererCanvasRenderRD::_render_batch_items(RenderTarget p_to_render_target
 
 		if (texture_storage->render_target_is_clear_requested(p_to_render_target.render_target)) {
 			clear = true;
-			clear_color = texture_storage->render_target_get_clear_request_color(p_to_render_target.render_target);
-			if (texture_storage->render_target_is_using_hdr(p_to_render_target.render_target)) {
-				clear_color = clear_color.srgb_to_linear();
-			}
+			clear_color = texture_storage->render_target_get_canvas_clear_color(p_to_render_target.render_target);
 			texture_storage->render_target_disable_clear_request(p_to_render_target.render_target);
 		}
 		// TODO: Obtain from framebuffer format eventually when this is implemented.

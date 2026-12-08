@@ -171,56 +171,61 @@ void main() {
 #endif
 
 #ifdef MODE_GLOW_GATHER
-	vec2 d = blur.source_pixel_size;
 #if defined(METER_MRT) || defined(METER_ONLY)
 	float P = texelFetch(pre_exposure, ivec2(0), 0).r;
 #else
 	float P = 1.0;
 #endif
+	float scale = blur.luminance_multiplier / max(P, 1e-6);
 	vec3 footprint = vec3(0), selected = vec3(0);
 	float log_sum = 0.0;
 	ivec2 size = textureSize(source_color, 0), cell = ivec2(gl_FragCoord.xy);
-	vec2 extent = vec2(size) / vec2((size+3)/4);
-	vec2 lo = vec2(cell)*extent, hi = min(vec2(size),vec2(cell+1)*extent);
-	for (int y=int(lo.y); y<int(ceil(hi.y)); ++y) {
-		for (int x=int(lo.x); x<int(ceil(hi.x)); ++x) {
-			vec2 overlap = min(hi,vec2(x+1,y+1))-max(lo,vec2(x,y));
-			float area = overlap.x * overlap.y;
-			vec3 c = texelFetch(source_color, ivec2(x,y), 0).rgb * (blur.luminance_multiplier/P);
+	ivec2 count = (size + 3) / 4;
+	vec2 extent = vec2(size) / vec2(count);
+	vec2 lo = vec2(cell * size) / vec2(count), hi = vec2((cell + 1) * size) / vec2(count);
+	vec2 mid = (hi + lo) * 0.5;
+	vec3 groups[5] = vec3[](vec3(0), vec3(0), vec3(0), vec3(0), vec3(0));
+	for (int y = int(lo.y); y < int(ceil(hi.y)); ++y) {
+		for (int x = int(lo.x); x < int(ceil(hi.x)); ++x) {
+			vec2 a = max(lo, vec2(x,y)), b = min(hi, vec2(x+1,y+1));
+			vec2 span = b - a;
+			float area = span.x * span.y;
+			vec3 c = texelFetch(source_color, ivec2(x,y), 0).rgb * scale;
 			footprint += c * area;
 			log_sum += log2(max(dot(c, vec3(.2126, .7152, .0722)), exp2(-24.0))) * area;
 #ifdef PHYSICAL
 			selected += scatter_source(c) * area;
 #endif
+#ifndef METER_ONLY
+			// Four quarter-cell groups and a centered group of the same area.
+			// A boundary texel contributes to each intersected group exactly once.
+			vec2 lower = clamp(mid - a, vec2(0), span), upper = span - lower;
+			vec2 center = max(min(b, mid + extent * .25) - max(a, mid - extent * .25), vec2(0));
+			groups[0] += c * (lower.x * lower.y);
+			groups[1] += c * (upper.x * lower.y);
+			groups[2] += c * (lower.x * upper.y);
+			groups[3] += c * (upper.x * upper.y);
+			groups[4] += c * (center.x * center.y);
+#endif
 		}
 	}
 	float inv_cell = 1.0 / (extent.x * extent.y);
-	footprint *= inv_cell;
-	vec4 raw = vec4(footprint, log_sum * inv_cell);
+	vec4 raw = vec4(rne_fp16(footprint * inv_cell), log_sum * inv_cell);
 #ifdef METER_MRT
 	analysis_value = raw;
 #elif defined(METER_ONLY)
 	frag_color = raw;
 	return;
 #endif
-	// Jimenez's four overlapping 2x2 groups share a 3x3 lattice.
-	vec3 lattice[9];
-	for (int y=0;y<3;y++) for(int x=0;x<3;x++)
-		lattice[y*3+x]=textureLod(source_color,uv_interp+vec2(x-1,y-1)*2.0*d,0.0).rgb;
-	vec3 mid=vec3(0);
-	for(int y=-1;y<=1;y+=2) for(int x=-1;x<=1;x+=2)
-		mid+=textureLod(source_color,uv_interp+vec2(x,y)*d,0.0).rgb*.25;
-	float scale=blur.luminance_multiplier/P;
-	vec3 karis=vec3(0);
-	float weights=0.0;
-	for(int i=0;i<5;i++) {
-		int k=min(i,3)/2*3+min(i,3)%2;
-		vec3 group=i==4 ? mid : (lattice[k]+lattice[k+1]+lattice[k+3]+lattice[k+4])*.25;
-		float w=(i==4 ? .5 : .125)/(1.0+max(dot(group,vec3(.2126,.7152,.0722))*scale,0.0));
-		karis+=group*w;
-		weights+=w;
+	vec3 karis = vec3(0);
+	float weights = 0.0;
+	for (int i = 0; i < 5; ++i) {
+		vec3 group = groups[i] * (4.0 * inv_cell);
+		float w = (i == 4 ? .5 : .125) / (1.0 + max(dot(group, vec3(.2126,.7152,.0722)), 0.0));
+		karis += group * w;
+		weights += w;
 	}
-	frag_color=vec4(karis/weights,1);
+	frag_color = vec4(karis / (weights * scale), 1.0);
 #ifdef PHYSICAL
 	vec3 M=selected/(extent.x*extent.y);
 	footprint_mean=vec4(rne_fp16(M),1.0);

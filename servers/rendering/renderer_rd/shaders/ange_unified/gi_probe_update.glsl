@@ -14,6 +14,7 @@ layout(set = 0, binding = 3) uniform sampler2D rsm_flux_tex;
 layout(set = 0, binding = 4) uniform sampler2D rsm_normal_tex;
 layout(set = 0, binding = 5) uniform sampler2D rsm_depth_tex;
 layout(set = 0, binding = 6) uniform sampler2D prev_scene_color_tex;
+layout(set = 0, binding = 9) uniform sampler2D history_exposure;
 layout(set = 0, binding = 7) uniform sampler2D prev_scene_depth_tex;
 
 layout(set = 0, binding = 8, std140) uniform GiUpdateParams {
@@ -168,7 +169,7 @@ void main() {
 
 	// 2. Gather Local Colored & Lit Screen Surfels in Near Cascade (handles roofed alcoves & local lights without cross-zone wash!):
 	if (params.sky_top_and_prev_valid.w > 0.01 && cascade == 0) {
-		float lum_mult = params.sky_top_and_prev_valid.w;
+		float lum_mult = params.sky_top_and_prev_valid.w / max(texelFetch(history_exposure, ivec2(0), 0).r, 1e-6);
 		vec4 pclip = params.prev_view_proj * vec4(probe_pos, 1.0);
 		if (pclip.w > 0.15) {
 			vec2 center_uv = (pclip.xy / pclip.w) * 0.5 + 0.5;

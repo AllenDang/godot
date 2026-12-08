@@ -325,6 +325,13 @@ public:
 			return has_alpha || has_read_screen_alpha || no_depth_draw || no_depth_test;
 		}
 
+		_FORCE_INLINE_ bool writes_color_depth() const {
+			if (depth_test == DEPTH_TEST_DISABLED || depth_draw == DEPTH_DRAW_DISABLED) {
+				return false;
+			}
+			return depth_draw == DEPTH_DRAW_ALWAYS || !(uses_alpha || uses_blend_alpha) || !uses_alpha_pass() || is_cutout_or_a2c();
+		}
+
 		_FORCE_INLINE_ bool requires_forward_pass() const {
 			return uses_custom_light || uses_custom_fog || uses_custom_ibl || uses_anisotropy || uses_toon_or_vertex_shading || uses_shadow_to_opacity || stencil_enabled;
 		}

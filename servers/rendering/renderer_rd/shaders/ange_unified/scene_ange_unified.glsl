@@ -1578,7 +1578,7 @@ void main() {
 	#ifdef WRITE_REACTIVE
 	reactive_coverage = clamp(float(alpha),0.0,1.0);
 #endif
-	frag_color.rgb *= view_pre_exposure(int(ViewIndex));
+	frag_color.rgb = clamp(frag_color.rgb * view_pre_exposure(int(ViewIndex)), vec3(0.0), vec3(65000.0));
 	gbuf0_out = vec4(0.0, 0.0, 0.0, float(roughness));
 	gbuf1_out = vec4(ange_oct_pack_normal(normalize(vec3(normal))), 0.0, 0.0);
 	gbuf2_out = vec4(0.0); // Unshaded color is already complete.
@@ -1611,11 +1611,11 @@ void main() {
 		exposed_em *= fog_T;
 	}
 #endif
-	frag_color = vec4(clamp(exposed_em / float(sc_luminance_multiplier()), vec3(0.0), vec3(65000.0)), float(alpha));
+	frag_color = vec4(exposed_em / float(sc_luminance_multiplier()), float(alpha));
 	#ifdef WRITE_REACTIVE
 	reactive_coverage = clamp(float(alpha),0.0,1.0);
 #endif
-	frag_color.rgb *= view_pre_exposure(int(ViewIndex));
+	frag_color.rgb = clamp(frag_color.rgb * view_pre_exposure(int(ViewIndex)), vec3(0.0), vec3(65000.0));
 
 	vec3 view_n_pack = vec3(0.0, 0.0, 1.0);
 #ifdef NORMAL_USED
@@ -2197,7 +2197,7 @@ void main() {
 	#ifdef WRITE_REACTIVE
 	reactive_coverage = clamp(float(alpha),0.0,1.0);
 #endif
-	frag_color.rgb *= view_pre_exposure(int(ViewIndex));
+	frag_color.rgb = clamp(frag_color.rgb * view_pre_exposure(int(ViewIndex)), vec3(0.0), vec3(65000.0));
 	if (bool(scene_data.flags & SCENE_DATA_FLAGS_IN_REFLECTION_PROBE)) {
 		// A single nonfinite highlight otherwise contaminates many atlas texels
 		// during GGX prefiltering. Preserve every finite representable value.

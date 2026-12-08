@@ -179,21 +179,10 @@ void RenderForwardMobile::fill_push_constant_instance_indices(SceneState::Instan
 
 /* Render buffer */
 
-void RenderForwardMobile::RenderBufferDataForwardMobile::ensure_fsr2(RendererRD::FSR2Effect *p_effect) {
-	if (fsr2_context == nullptr && render_buffers != nullptr && p_effect != nullptr) {
-		fsr2_context = p_effect->create_context(render_buffers->get_internal_size(), render_buffers->get_target_size());
-	}
-}
-
-
 void RenderForwardMobile::RenderBufferDataForwardMobile::free_data() {
 	// this should already be done but JIC..
 	if (render_buffers) {
 		render_buffers->clear_context(RB_SCOPE_MOBILE);
-	}
-	if (fsr2_context) {
-		memdelete(fsr2_context);
-		fsr2_context = nullptr;
 	}
 }
 
@@ -919,30 +908,9 @@ void RenderForwardMobile::_render_scene(RenderDataRD *p_render_data, const Color
 	bool using_taa = !is_reflection_probe && rb->get_use_taa();
 	bool ce_needs_motion_vectors = _compositor_effects_has_flag(p_render_data, RSE::COMPOSITOR_EFFECT_FLAG_NEEDS_MOTION_VECTORS);
 
-	enum {
-		SCALE_NONE,
-		SCALE_TAAU,
-		SCALE_FSR2,
-	} scale_type = SCALE_NONE;
-
-	if (!is_reflection_probe) {
-		switch (rb->get_scaling_3d_mode()) {
-			case RSE::VIEWPORT_SCALING_3D_MODE_TAAU:
-				scale_type = SCALE_TAAU;
-				break;
-			case RSE::VIEWPORT_SCALING_3D_MODE_FSR2:
-				scale_type = SCALE_FSR2;
-				break;
-			case RSE::VIEWPORT_SCALING_3D_MODE_METALFX_TEMPORAL:
-				scale_type = SCALE_TAAU;
-				break;
-			default:
-				break;
-		}
-	}
-
-	bool using_upscaling = scale_type != SCALE_NONE;
-	const bool temporal_coverage = !is_reflection_probe && (using_taa || scale_type == SCALE_TAAU) && scale_type != SCALE_FSR2;
+	const bool using_upscaling = !is_reflection_probe && (rb->get_scaling_3d_mode() == RSE::VIEWPORT_SCALING_3D_MODE_TAAU ||
+			rb->get_scaling_3d_mode() == RSE::VIEWPORT_SCALING_3D_MODE_METALFX_TEMPORAL);
+	const bool temporal_coverage = using_taa || using_upscaling;
 	bool motion_vectors_required = !is_reflection_probe && (has_override_velocity || using_debug_mvs || ce_needs_motion_vectors || using_taa || using_upscaling);
 	p_render_data->scene_data->calculate_motion_vectors = motion_vectors_required;
 
@@ -1144,6 +1112,7 @@ void RenderForwardMobile::_render_scene(RenderDataRD *p_render_data, const Color
 	RID radiance_texture;
 	bool draw_sky = false;
 	bool draw_sky_fog_only = false;
+	Color flat_background;
 	// We invert luminance_multiplier for sky so that we can combine it with exposure value.
 	float inverse_luminance_multiplier = 1.0 / rb->get_luminance_multiplier();
 	float sky_luminance_multiplier = 1.0 / 2.0; // Hardcoded since sky always uses LDR in the mobile renderer
@@ -1175,9 +1144,10 @@ void RenderForwardMobile::_render_scene(RenderDataRD *p_render_data, const Color
 			case RSE::ENV_BG_COLOR: {
 				clear_color = bg_mode == RSE::ENV_BG_CLEAR_COLOR ? p_default_bg_color : environment_get_bg_color(p_render_data->environment);
 
-				if (!p_render_data->transparent_bg && (post_neighborhood || RendererRD::ExposureHistogram::display_texture(rb).is_valid() || environment_get_fog_enabled(p_render_data->environment) || RendererEnvironmentStorage::get_singleton()->environment_get_height_fog_data(p_render_data->environment).control[3] > 0.0f)) {
+				if (RendererRD::ExposureHistogram::display_texture(rb).is_valid() || (!p_render_data->transparent_bg && (post_neighborhood || environment_get_fog_enabled(p_render_data->environment) || RendererEnvironmentStorage::get_singleton()->environment_get_height_fog_data(p_render_data->environment).control[3] > 0.0f))) {
 					draw_sky_fog_only = true;
-					RendererRD::MaterialStorage::get_singleton()->material_set_param(sky.sky_scene_state.fog_material, "clear_color", Variant(clear_color));
+					flat_background = clear_color.srgb_to_linear();
+					flat_background.a = p_render_data->transparent_bg ? -1.0f : 1.0f;
 				}
 
 				clear_color = clear_color.srgb_to_linear();
@@ -1281,10 +1251,6 @@ void RenderForwardMobile::_render_scene(RenderDataRD *p_render_data, const Color
 		if (rb_data.is_valid() && motion_vectors_required && !has_override_velocity) {
 			rb->ensure_velocity();
 		}
-		if (rb_data.is_valid() && using_upscaling && scale_type != SCALE_TAAU) {
-			rb->ensure_upscaled();
-		}
-
 		if (rb_data.is_valid() && p_render_data->scene_data->calculate_motion_vectors && has_override_velocity) {
 			RID mv_fb = rb_data->get_motion_vectors_fb();
 
@@ -1375,7 +1341,7 @@ void RenderForwardMobile::_render_scene(RenderDataRD *p_render_data, const Color
 				draw_list = RD::get_singleton()->draw_list_switch_to_next_pass();
 				if (draw_sky || draw_sky_fog_only) {
 					RD::get_singleton()->draw_command_begin_label("Draw Sky");
-					sky.draw_sky(draw_list, rb, p_render_data->environment, flora_cfg.framebuffer, time, inverse_luminance_multiplier, sky_brightness_multiplier);
+					sky.draw_sky(draw_list, rb, p_render_data->environment, flora_cfg.framebuffer, time, inverse_luminance_multiplier, sky_brightness_multiplier, draw_sky_fog_only ? &flat_background : nullptr);
 					RD::get_singleton()->draw_command_end_label();
 				}
 
@@ -1472,7 +1438,7 @@ void RenderForwardMobile::_render_scene(RenderDataRD *p_render_data, const Color
 					draw_list = RD::get_singleton()->draw_list_begin(post_flora_fb, RD::DRAW_DEFAULT_ALL, Vector<Color>(), 1.0f, 0, p_render_data->render_region, breadcrumb);
 					if (draw_sky || draw_sky_fog_only) {
 						RD::get_singleton()->draw_command_begin_label("Draw Sky");
-						sky.draw_sky(draw_list, rb, p_render_data->environment, post_flora_fb, time, inverse_luminance_multiplier, sky_brightness_multiplier);
+						sky.draw_sky(draw_list, rb, p_render_data->environment, post_flora_fb, time, inverse_luminance_multiplier, sky_brightness_multiplier, draw_sky_fog_only ? &flat_background : nullptr);
 						RD::get_singleton()->draw_command_end_label();
 					}
 					if (merge_transparent_pass && render_list[RENDER_LIST_ALPHA].element_info.size() > 0) {
@@ -1606,7 +1572,7 @@ void RenderForwardMobile::_render_scene(RenderDataRD *p_render_data, const Color
 
 				// Note, sky.setup should have been called up above and setup stuff we need.
 
-				sky.draw_sky(draw_list, rb, p_render_data->environment, opaque_framebuffer, time, inverse_luminance_multiplier, sky_brightness_multiplier);
+				sky.draw_sky(draw_list, rb, p_render_data->environment, opaque_framebuffer, time, inverse_luminance_multiplier, sky_brightness_multiplier, draw_sky_fog_only ? &flat_background : nullptr);
 
 				RD::get_singleton()->draw_command_end_label(); // Draw Sky
 			}
@@ -1761,58 +1727,16 @@ void RenderForwardMobile::_render_scene(RenderDataRD *p_render_data, const Color
 
 		RID resolved_depth;
 		if (use_msaa && !supports_depth_resolve && (temporal_coverage || RSG::camera_attributes->camera_attributes_uses_dof(p_render_data->camera_attributes))) {
+			_render_buffers_ensure_depth_texture(p_render_data);
 			_render_buffers_copy_depth_texture(p_render_data, true, true);
 			resolved_depth = rb->get_texture(RB_SCOPE_BUFFERS, RB_TEX_BACK_DEPTH);
 		}
 		if (_debug_draw_can_use_effects(get_debug_draw_mode())) {
-			bokeh_dof->process_pre_temporal(p_render_data, resolved_depth.is_valid(), temporal_coverage || scale_type == SCALE_FSR2);
+			bokeh_dof->process_pre_temporal(p_render_data, resolved_depth.is_valid(), temporal_coverage);
 		}
 
-		if (using_upscaling || using_taa) {
-			if (scale_type == SCALE_FSR2 && fsr2_effect) {
-				rb_data->ensure_fsr2(fsr2_effect);
-				RID exposure;
-				if (RSG::camera_attributes->camera_attributes_uses_auto_exposure(p_render_data->camera_attributes)) {
-					exposure = luminance->get_current_luminance_buffer(rb);
-				}
-				RD::get_singleton()->draw_command_begin_label("FSR2");
-				RENDER_TIMESTAMP("FSR2");
-				for (uint32_t v = 0; v < rb->get_view_count(); v++) {
-					real_t fov = p_render_data->scene_data->cam_projection.get_fov();
-					real_t aspect = p_render_data->scene_data->cam_projection.get_aspect();
-					real_t fovy = p_render_data->scene_data->cam_projection.get_fovy(fov, 1.0 / aspect);
-					Vector2 jitter = p_render_data->scene_data->taa_jitter * Vector2(rb->get_internal_size()) * 0.5f;
-					RendererRD::FSR2Effect::Parameters params;
-					params.context = rb_data->get_fsr2_context();
-					params.internal_size = rb->get_internal_size();
-					params.sharpness = CLAMP(1.0f - (rb->get_fsr_sharpness() / 2.0f), 0.0f, 1.0f);
-					params.color = rb->get_internal_texture(v);
-					params.depth = rb->get_depth_texture(v);
-					params.velocity = rb->get_velocity_buffer(false, v);
-					params.reactive = rb->get_internal_texture_reactive(v);
-					params.exposure = exposure;
-					params.output = rb->get_upscaled_texture(v);
-					params.z_near = p_render_data->scene_data->z_near;
-					params.z_far = p_render_data->scene_data->z_far;
-					params.fovy = fovy;
-					params.jitter = jitter;
-					params.delta_time = float(time_step);
-					params.reset_accumulation = false;
-
-					Projection correction;
-					correction.set_depth_correction(true, true, false);
-					const Projection &prev_proj = p_render_data->scene_data->prev_cam_projection;
-					const Projection &cur_proj = p_render_data->scene_data->cam_projection;
-					const Transform3D &prev_transform = p_render_data->scene_data->prev_cam_transform;
-					const Transform3D &cur_transform = p_render_data->scene_data->cam_transform;
-					params.reprojection = (correction * prev_proj) * prev_transform.affine_inverse() * cur_transform * (correction * cur_proj).inverse();
-
-					fsr2_effect->upscale(params);
-				}
-				RD::get_singleton()->draw_command_end_label();
-			} else if (mobile_taau) {
-				mobile_taau->process(rb, *p_render_data->scene_data, resolved_depth);
-			}
+		if (temporal_coverage && mobile_taau) {
+			mobile_taau->process(rb, *p_render_data->scene_data, resolved_depth);
 		}
 
 		// If we need extra effects we do this in its own pass
@@ -1824,6 +1748,7 @@ void RenderForwardMobile::_render_scene(RenderDataRD *p_render_data, const Color
 	}
 
 	if (rb_data.is_valid()) {
+		texture_storage->render_target_set_use_ign(rb->get_render_target(), using_subpass_post_process);
 		_disable_clear_request(p_render_data);
 	}
 
@@ -4114,8 +4039,6 @@ RenderForwardMobile::RenderForwardMobile() {
 	_update_shader_quality_settings();
 	_update_global_pipeline_data_requirements_from_project();
 
-	fsr2_effect = memnew(RendererRD::FSR2Effect);
-
 	// Only update these from the project setting at init time.
 	const bool root_hdr_render_target = GLOBAL_GET("rendering/viewport/hdr_2d");
 	global_pipeline_data_required.use_hdr_render_target = root_hdr_render_target;
@@ -4123,10 +4046,6 @@ RenderForwardMobile::RenderForwardMobile() {
 }
 
 RenderForwardMobile::~RenderForwardMobile() {
-	if (fsr2_effect) {
-		memdelete(fsr2_effect);
-		fsr2_effect = nullptr;
-	}
 	RSG::light_storage->directional_shadow_atlas_set_size(0);
 
 	if (ltc.lut1_texture.is_valid()) {

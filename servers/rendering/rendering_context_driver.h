@@ -40,6 +40,7 @@ class RenderingDeviceDriver;
 
 class RenderingContextDriver {
 public:
+	static constexpr float DEFAULT_HDR_MAX_LUMINANCE = 1000.f;
 	typedef uint64_t SurfaceID;
 
 private:

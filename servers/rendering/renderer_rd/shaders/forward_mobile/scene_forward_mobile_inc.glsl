@@ -336,7 +336,8 @@ global_shader_uniforms;
 layout(set = 0, binding = 14) uniform sampler DEFAULT_SAMPLER_LINEAR_WITH_MIPMAPS_CLAMP;
 layout(set = 1, binding = 43) uniform texture2DArray scene_pre_exposure;
 float view_pre_exposure(int eye) {
-	return texelFetch(sampler2DArray(scene_pre_exposure,DEFAULT_SAMPLER_LINEAR_WITH_MIPMAPS_CLAMP),ivec3(0,0,eye),0).r;
+	int layers = textureSize(sampler2DArray(scene_pre_exposure, DEFAULT_SAMPLER_LINEAR_WITH_MIPMAPS_CLAMP), 0).z;
+	return texelFetch(sampler2DArray(scene_pre_exposure, DEFAULT_SAMPLER_LINEAR_WITH_MIPMAPS_CLAMP), ivec3(0, 0, min(eye, layers - 1)), 0).r;
 }
 
 layout(set = 0, binding = 15) uniform texture2D ltc_lut1;

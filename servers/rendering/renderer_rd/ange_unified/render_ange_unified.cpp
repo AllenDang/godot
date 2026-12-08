@@ -1928,6 +1928,7 @@ void RenderAngeUnified::_render_scene(RenderDataRD *p_render_data, const Color &
 	RID radiance_texture;
 	bool draw_sky = false;
 	bool draw_sky_fog_only = false;
+	Color flat_background;
 	const float inverse_luminance_multiplier = 1.0f / rb->get_luminance_multiplier();
 	const float sky_luminance_multiplier = inverse_luminance_multiplier;
 	float sky_brightness_multiplier = 1.0f;
@@ -1957,9 +1958,10 @@ void RenderAngeUnified::_render_scene(RenderDataRD *p_render_data, const Color &
 			case RSE::ENV_BG_CLEAR_COLOR:
 			case RSE::ENV_BG_COLOR: {
 				clear_color = bg_mode == RSE::ENV_BG_CLEAR_COLOR ? p_default_bg_color : environment_get_bg_color(p_render_data->environment);
-				if (!p_render_data->transparent_bg && (RendererRD::ExposureHistogram::display_texture(rb).is_valid() || environment_get_fog_enabled(p_render_data->environment) || RendererEnvironmentStorage::get_singleton()->environment_get_height_fog_data(p_render_data->environment).control[3] > 0.0f)) {
+				if (RendererRD::ExposureHistogram::display_texture(rb).is_valid() || (!p_render_data->transparent_bg && (environment_get_fog_enabled(p_render_data->environment) || RendererEnvironmentStorage::get_singleton()->environment_get_height_fog_data(p_render_data->environment).control[3] > 0.0f))) {
 					draw_sky_fog_only = true;
-					RendererRD::MaterialStorage::get_singleton()->material_set_param(sky.sky_scene_state.fog_material, "clear_color", Variant(clear_color));
+					flat_background = clear_color.srgb_to_linear();
+					flat_background.a = p_render_data->transparent_bg ? -1.0f : 1.0f;
 				}
 				clear_color = clear_color.srgb_to_linear();
 				clear_color.r *= bg_energy_multiplier;
@@ -2226,7 +2228,7 @@ void RenderAngeUnified::_render_scene(RenderDataRD *p_render_data, const Color &
 			dl = RD::get_singleton()->draw_list_switch_to_next_pass();
 		}
 		if (draw_sky || draw_sky_fog_only) {
-			sky.draw_sky(dl, rb, p_render_data->environment, fb, time, inverse_luminance_multiplier, sky_brightness_multiplier);
+			sky.draw_sky(dl, rb, p_render_data->environment, fb, time, inverse_luminance_multiplier, sky_brightness_multiplier, draw_sky_fog_only ? &flat_background : nullptr);
 		}
 		if (!separate_transparents) {
 			draw_transparents(dl, fb_fmt, 0);
@@ -2456,7 +2458,7 @@ void RenderAngeUnified::_render_scene(RenderDataRD *p_render_data, const Color &
 					_render_list(pdl, post_fmt, &params, 0, params.element_count);
 				}
 				if (draw_sky || draw_sky_fog_only) {
-					sky.draw_sky(pdl, rb, p_render_data->environment, post_fb, time, inverse_luminance_multiplier, sky_brightness_multiplier);
+					sky.draw_sky(pdl, rb, p_render_data->environment, post_fb, time, inverse_luminance_multiplier, sky_brightness_multiplier, draw_sky_fog_only ? &flat_background : nullptr);
 				}
 				if (!separate_transparents) {
 					draw_transparents(pdl, post_fmt, 0);
@@ -2483,7 +2485,7 @@ void RenderAngeUnified::_render_scene(RenderDataRD *p_render_data, const Color &
 			}
 
 			if (draw_sky || draw_sky_fog_only) {
-				sky.draw_sky(draw_list, rb, p_render_data->environment, main_fb, time, inverse_luminance_multiplier, sky_brightness_multiplier);
+				sky.draw_sky(draw_list, rb, p_render_data->environment, main_fb, time, inverse_luminance_multiplier, sky_brightness_multiplier, draw_sky_fog_only ? &flat_background : nullptr);
 			}
 
 			if (!separate_transparents) {
@@ -2638,6 +2640,19 @@ void RenderAngeUnified::_render_scene(RenderDataRD *p_render_data, const Color &
 		rb_data->screen_history.camera = p_render_data->scene_data->cam_transform;
 		rb_data->screen_history.color_uv_offset = using_engine_taau ? -p_render_data->scene_data->taa_jitter * 0.5f : Vector2();
 		rb_data->screen_history.luminance_multiplier = rb->get_luminance_multiplier();
+		// Screen GI consumes eye zero only. Retain the producing exposure across
+		// the next begin_frame(), which can reseed or release the meter ring.
+		rb_data->screen_history.exposure = RID();
+		if (rb->get_view_count() == 1 && RendererRD::ExposureHistogram::display_texture(rb).is_valid()) {
+			const StringName name = SNAME("history_exposure");
+			if (!rb->has_texture(RB_SCOPE_ANGE_UNIFIED, name)) {
+				rb->create_texture(RB_SCOPE_ANGE_UNIFIED, name, RD::DATA_FORMAT_R32G32B32A32_SFLOAT,
+						RD::TEXTURE_USAGE_SAMPLING_BIT | RD::TEXTURE_USAGE_CAN_COPY_TO_BIT, RD::TEXTURE_SAMPLES_1, Size2i(1, 1), 1);
+			}
+			rb_data->screen_history.exposure = rb->get_texture(RB_SCOPE_ANGE_UNIFIED, name);
+			RD::get_singleton()->texture_copy(RendererRD::ExposureHistogram::previous_eye(rb, 0), rb_data->screen_history.exposure,
+					Vector3(), Vector3(), Vector3(1, 1, 1), 0, 0, 0, 0);
+		}
 		rb_data->last_valid_depth_ping = rb_data->curr_depth_ping;
 		rb_data->last_resolved_depth = rb_data->gbuf_depth[rb_data->curr_depth_ping];
 		if (use_msaa) {
@@ -2673,6 +2688,16 @@ void RenderAngeUnified::_render_scene(RenderDataRD *p_render_data, const Color &
 				bokeh_dof->process_pre_temporal(p_render_data, use_msaa && !resolve_depth, using_engine_taau);
 			}
 		}
+		// Flora visibility and the compact custom-forward replay also write hardware Z.
+		const bool late_depth_writes = scene_state.has_depth_writing_alpha || scene_state.has_depth_writing_custom_forward ||
+				use_flora_tile_vis || (compact_export && !render_list[RENDER_LIST_CUSTOM_FORWARD].elements.is_empty());
+		if (using_engine_taau && !use_msaa && late_depth_writes) {
+			// Refresh this ping from final hardware Z. Both temporal backends
+			// see R32F every frame, and FS can read this exact ping next frame.
+			RID fb = FramebufferCacheRD::get_singleton()->get_cache_multiview(rb->get_view_count(), scene_depth);
+			copy_effects->copy_to_fb_rect(rb->get_depth_texture(), fb, Rect2i(Point2i(), screen_size),
+					false, false, false, false, RID(), is_multiview, false, false, false, Rect2(), 1.0f, false);
+		}
 		if (using_engine_taau && mobile_taau) {
 			mobile_taau->process(rb, *p_render_data->scene_data, scene_depth,
 					use_msaa ? RID() : rb_data->gbuf_depth[rb_data->curr_depth_ping ^ 1]);
@@ -2681,6 +2706,7 @@ void RenderAngeUnified::_render_scene(RenderDataRD *p_render_data, const Color &
 			}
 		}
 		if (!tile_output) _render_buffers_post_process_and_tonemap(p_render_data, use_msaa);
+		texture_storage->render_target_set_use_ign(rb->get_render_target(), quality.screen_quality == 0);
 		_disable_clear_request(p_render_data);
 	}
 
@@ -3281,6 +3307,7 @@ void RenderAngeUnified::_fill_render_list(RenderListType p_render_list, const Re
 		scene_state.used_lightmap = false;
 		scene_state.used_opaque_stencil = false;
 		scene_state.has_dynamic_opaque_motion = false;
+		scene_state.has_depth_writing_custom_forward = false;
 		scene_state.has_depth_writing_alpha = false;
 	}
 	uint32_t lightmap_captures_used = 0;
@@ -3438,6 +3465,7 @@ void RenderAngeUnified::_fill_render_list(RenderListType p_render_list, const Re
 					}
 					if (p_pass_mode == PASS_MODE_GBUFFER && use_forward) {
 						render_list[RENDER_LIST_CUSTOM_FORWARD].add_element(surf);
+						scene_state.has_depth_writing_custom_forward |= surf->shader->writes_color_depth();
 					} else {
 						rl->add_element(surf);
 						if (p_pass_mode == PASS_MODE_GBUFFER && !surf->shader->unshaded) {
@@ -3450,7 +3478,7 @@ void RenderAngeUnified::_fill_render_list(RenderListType p_render_list, const Re
 				}
 				if (force_alpha || (surf->flags & GeometryInstanceSurfaceDataCache::FLAG_PASS_ALPHA)) {
 					render_list[RENDER_LIST_ALPHA].add_element(surf);
-					scene_state.has_depth_writing_alpha |= surf->shader->depth_draw == SceneShaderAngeUnified::ShaderData::DEPTH_DRAW_ALWAYS;
+					scene_state.has_depth_writing_alpha |= surf->shader->writes_color_depth();
 				}
 
 				if (uses_lightmap) {

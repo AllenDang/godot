@@ -386,9 +386,7 @@ void SceneShaderAngeUnified::ShaderData::_create_pipeline(PipelineKey p_pipeline
 		if (p_pipeline_key.version >= SHADER_VERSION_REACTIVE || p_pipeline_key.version == SHADER_VERSION_COLOR_PASS || p_pipeline_key.version == SHADER_VERSION_COLOR_PASS_MULTIVIEW || p_pipeline_key.version == SHADER_VERSION_LIGHTMAP_COLOR_PASS || p_pipeline_key.version == SHADER_VERSION_LIGHTMAP_COLOR_PASS_MULTIVIEW) {
 			if (uses_alpha_pass()) {
 				blend_state = blend_state_blend;
-				if (depth_draw == DEPTH_DRAW_OPAQUE && !is_cutout_or_a2c()) {
-					depth_stencil_state.enable_depth_write = false;
-				}
+				depth_stencil_state.enable_depth_write = writes_color_depth();
 			} else {
 				blend_state = blend_state_opaque;
 			}

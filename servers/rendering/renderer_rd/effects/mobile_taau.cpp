@@ -113,7 +113,7 @@ struct TemporalPush {
 namespace RendererRD {
 class TemporalKernels {
 public:
-	enum Pass { CONVERT, CONVERT_SAVE_DEPTH, MOTION_ONLY, UPSCALE, PASS_COUNT };
+	enum Pass { CONVERT, CONVERT_SAVE_DEPTH, NATIVE_CONVERT, RESTORE_EXPOSURE, UPSCALE, PASS_COUNT };
 	MobileTaauShaderRD shader;
 	RID version;
 	PipelineCacheRD pipelines[PASS_COUNT];
@@ -138,9 +138,9 @@ public:
 } //namespace RendererRD
 TemporalKernels::TemporalKernels() {
 	force_fragment = OS::get_singleton()->get_environment("ANGE_POSTFX_FORCE_FS") == "1";
-	shader.initialize({ "#define CONVERT", "#define CONVERT\n#define SAVE_DEPTH", "#define CONVERT\n#define MOTION_ONLY", "" });
+	shader.initialize({ "#define CONVERT", "#define CONVERT\n#define SAVE_DEPTH", "#define CONVERT\n#define NATIVE_CONVERT", "#define RESTORE_EXPOSURE", "" });
 	version = shader.version_create();
-	const int attachments[] = { 3, 4, 1, 1 };
+	const int attachments[] = { 3, 4, 2, 1, 1 };
 	for (int i = 0; i < PASS_COUNT; ++i) {
 		pipelines[i].setup(shader.version_get_shader(version, i), RD::RENDER_PRIMITIVE_TRIANGLES, {}, {}, {}, RD::PipelineColorBlendState::create_disabled(attachments[i]), 0);
 	}
@@ -270,7 +270,7 @@ public:
 		MFXTemporalEffect::CreateParams cp;
 		cp.input_size = cfg.internal_size;
 		cp.output_size = cfg.target_size;
-		cp.input_format = rb.get_base_data_format();
+		cp.input_format = RD::DATA_FORMAT_R16G16B16A16_SFLOAT;
 		cp.depth_format = rd->texture_get_format(cfg.depth).format;
 		cp.motion_format = RD::DATA_FORMAT_R16G16_SFLOAT;
 		cp.output_format = RD::DATA_FORMAT_R16G16B16A16_SFLOAT;
@@ -282,28 +282,38 @@ public:
 			scalers.push_back(ctx);
 		}
 		attachment(&rb, SNAME("motion"), cp.motion_format, cfg.internal_size);
-		rb.create_texture(RB_SCOPE_TEMPORAL, SNAME("native_result"), cp.output_format, RD::TEXTURE_USAGE_STORAGE_BIT | raster_usage, RD::TEXTURE_SAMPLES_1, cfg.target_size);
+		attachment(&rb, SNAME("native_input"), cp.input_format, cfg.internal_size);
+		attachment(&rb, SNAME("native_result"), cp.output_format, cfg.target_size);
+		rb.create_texture(RB_SCOPE_TEMPORAL, SNAME("native_radiance"), cp.output_format, RD::TEXTURE_USAGE_STORAGE_BIT | raster_usage, RD::TEXTURE_SAMPLES_1, cfg.target_size);
 		return true;
 	}
 	StringName resolve(RenderSceneBuffersRD &rb, const Frame &f) override {
 		auto slice = [&](StringName n) { return rb.get_texture_slice(RB_SCOPE_TEMPORAL, n, f.eye, 0); };
-		RID shader = k.shader.version_get_shader(k.version, TemporalKernels::MOTION_ONLY);
-		RID motion = slice(SNAME("motion"));
-		k.draw(TemporalKernels::MOTION_ONLY, FramebufferCacheRD::get_singleton()->get_cache(motion),
-				UniformSetCacheRD::get_singleton()->get_cache(shader, 0, sample(1, f.depth), sample(2, f.velocity)),
-				temporal_push(rb, f), "MetalFX Motion Convert");
+		auto *fbs = FramebufferCacheRD::get_singleton();
+		auto *sets = UniformSetCacheRD::get_singleton();
+		const TemporalPush push = temporal_push(rb, f);
+		RID shader = k.shader.version_get_shader(k.version, TemporalKernels::NATIVE_CONVERT);
+		RID motion = slice(SNAME("motion")), radiance = slice(SNAME("native_input"));
+		// P is GPU-resident. Remove the exact shading multiplier here so MetalFX
+		// can apply its R16 exposure once and track changes in its own history.
+		k.draw(TemporalKernels::NATIVE_CONVERT, fbs->get_cache(motion, radiance),
+				sets->get_cache(shader, 0, sample(0, f.color), sample(1, f.depth), sample(2, f.velocity), sample(3, f.previous_exposure)),
+				push, "MetalFX Input and Motion");
 		MFXTemporalEffect::Params args;
-		args.src = f.color;
+		args.src = radiance;
 		args.motion = motion;
 		args.depth = f.depth;
 		args.exposure = f.exposure;
 		args.reactive = f.reactive;
-		args.dst = slice(SNAME("native_result"));
+		args.dst = slice(SNAME("native_radiance"));
 		args.jitter_offset = Vector2(f.jitter.x, -f.jitter.y);
 		args.reset = f.reset;
 		RD::get_singleton()->draw_command_begin_label("MetalFX Temporal Encode");
 		k.metal_fx.process(scalers[f.eye], args);
 		RD::get_singleton()->draw_command_end_label();
+		shader = k.shader.version_get_shader(k.version, TemporalKernels::RESTORE_EXPOSURE);
+		k.draw(TemporalKernels::RESTORE_EXPOSURE, fbs->get_cache(slice(SNAME("native_result"))),
+				sets->get_cache(shader, 0, sample(0, args.dst), sample(3, f.previous_exposure)), push, "MetalFX Restore Scene Exposure");
 		return SNAME("native_result");
 	}
 };

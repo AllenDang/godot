@@ -15,7 +15,7 @@ layout(push_constant, std430) uniform Params {
 	uint near_enabled, far_enabled, orthogonal, temporal;
 } params;
 layout(set = 0, binding = 0) uniform sampler2D source;
-#if defined(PREFILTER) || defined(GATHER)
+#if defined(PREFILTER) || defined(COMPOSITE)
 layout(set = 0, binding = 1) uniform sampler2D depth_buffer;
 float coc(ivec2 p) {
 	float z = texelFetch(depth_buffer, p, 0).r;
@@ -31,8 +31,13 @@ float coc(ivec2 p) {
 	return (near_layer ? -1.0 : 1.0) * min(params.radius * fraction, 32.0);
 }
 #endif
-#ifdef GATHER
+#if defined(GATHER) || defined(COMPOSITE)
 layout(set = 0, binding = 2) uniform sampler2D tile_bounds;
+#endif
+#ifdef GATHER
+layout(location = 1) out vec4 far_layer;
+#elif defined(COMPOSITE)
+layout(set = 0, binding = 3) uniform sampler2D gathered_far;
 #endif
 layout(location = 0) out vec4 result;
 void main() {
@@ -85,12 +90,14 @@ void main() {
 		}
 	}
 	result = vec4(bounds, 0.0, 0.0);
-#else
-	vec2 bounds = texelFetch(tile_bounds, p / 16, 0).rg;
+#elif defined(GATHER)
+	vec2 bounds = texelFetch(tile_bounds, p / 8, 0).rg;
 	if (max(abs(bounds.x), abs(bounds.y)) < 0.5) {
-		discard;
+		result = vec4(0.0);
+		far_layer = vec4(0.0);
+		return;
 	}
-	float c = coc(p);
+	float c = texelFetch(source, p, 0).a;
 	float far_radius = max(c, 0.0), near_radius = -bounds.x;
 	float angle = 0.0;
 	int taps = 13;
@@ -103,7 +110,7 @@ void main() {
 		float r = sqrt((float(i) + 0.5) / float(taps));
 		vec2 disk = r * vec2(cos(angle), sin(angle));
 		angle += 2.39996323;
-		vec2 center = (vec2(p) + 0.5) * 0.5;
+		vec2 center = vec2(p) + 0.5;
 		if (far_radius >= 0.5) {
 			vec4 s = texelFetch(source, clamp(ivec2(floor(center + disk * far_radius)), ivec2(0), last), 0);
 			float w = smoothstep(0.0, 1.0, s.a - far_radius * r + 0.5) * step(0.5, s.a);
@@ -115,9 +122,17 @@ void main() {
 			near_sum += vec4(s.rgb, 1.0) * w;
 		}
 	}
-	float f = smoothstep(0.5, 1.5, far_radius) * step(0.0001, far_sum.a);
-	vec4 far_layer = vec4(far_sum.rgb / max(far_sum.a, 0.0001) * f, f);
-	vec4 near_layer = near_sum / float(taps);
+	result = near_sum / float(taps);
+	far_layer = far_sum / float(taps);
+#elif defined(COMPOSITE)
+	vec2 bounds = texelFetch(tile_bounds, p / 16, 0).rg;
+	if (max(-bounds.x, bounds.y) < 0.5) discard;
+	vec2 uv = gl_FragCoord.xy / (2.0 * vec2(textureSize(source, 0)));
+	vec4 near_layer = textureLod(source, uv, 0.0);
+	vec4 far_layer = textureLod(gathered_far, uv, 0.0);
+	float far_coverage = smoothstep(0.5, 1.5, coc(p)) * step(0.0001, far_layer.a);
+	far_layer = vec4(far_layer.rgb / max(far_layer.a, 0.0001), 1.0) * far_coverage;
+	// Hardware source-over supplies the original sharp color and retains its alpha.
 	result = near_layer + (1.0 - near_layer.a) * far_layer;
 #endif
 }

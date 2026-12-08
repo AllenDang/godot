@@ -2433,7 +2433,7 @@ void main() {
 	#ifdef WRITE_REACTIVE
 	reactive_coverage = clamp(float(alpha),0.0,1.0);
 #endif
-	frag_color.rgb *= view_pre_exposure(int(ViewIndex));
+	frag_color.rgb = clamp(frag_color.rgb * view_pre_exposure(int(ViewIndex)), vec3(0.0), vec3(65000.0));
 
 	if (sc_use_material_debanding()) {
 		// From https://alex.vlachos.com/graphics/Alex_Vlachos_Advanced_VR_Rendering_GDC2015.pdf

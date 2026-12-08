@@ -12,8 +12,9 @@ class LutData : public RenderBufferCustomDataRD {
 public:
 	RID lut, aces_calibration;
 	float calibrated_peak = 0;
+	ACES2Display::LimitingPrimaries calibrated_primaries = ACES2Display::LimitingPrimaries::REC709;
 	Array looks, weights;
-	float peak = 0, paper_white = 0, headroom = 0;
+	float peak_nits = 0, paper_white = 0, headroom = 0;
 	RD::ColorSpace color_space = RD::COLOR_SPACE_MAX;
 	bool hdr = false;
 	int mode = -1;
@@ -95,22 +96,18 @@ RID CombineLUT::get(const Ref<RenderSceneBuffersRD> &rb) {
 	return static_cast<LutData *>(rb->get_custom_data(SNAME("combined_lut")).ptr())->lut;
 }
 
-void CombineLUT::prepare(const Ref<RenderSceneBuffersRD> &rb, RID env, const Vector3 &camera, bool hdr, float peak) {
+void CombineLUT::prepare(const Ref<RenderSceneBuffersRD> &rb, RID env, const Vector3 &camera, bool hdr, float output_max_value) {
 	const auto display = TextureStorage::get_singleton()->render_target_get_output(rb->get_render_target());
 	if (display.format != RD::DATA_FORMAT_MAX) {
 		hdr = display.extended();
-		peak = display.peak / MAX(display.paper_white, 1.f);
+		output_max_value = display.peak / MAX(display.paper_white, 1.f);
 	}
+	const float peak_nits = display.format == RD::DATA_FORMAT_MAX ? output_max_value * display.paper_white : display.peak;
 	auto *storage = RendererEnvironmentStorage::get_singleton();
 	const Dictionary &state = storage->environment_get_postfx_state(env);
 	int mode = env.is_valid() ? int(storage->environment_get_tone_mapper(env)) : 0;
 	Dictionary base = state.get("grading", Dictionary());
 	Array volumes = state.get("volumes", Array());
-	if (base.is_empty() && volumes.is_empty() && mode < 5) {
-		if (rb->has_meta(SNAME("_ange_combined_lut"))) rb->remove_meta(SNAME("_ange_combined_lut"));
-		rb->set_custom_data(SNAME("combined_lut"), {});
-		return;
-	}
 	Ref<LutData> data;
 	if (rb->has_custom_data(SNAME("combined_lut"))) {
 		data = static_cast<LutData *>(rb->get_custom_data(SNAME("combined_lut")).ptr());
@@ -139,12 +136,12 @@ void CombineLUT::prepare(const Ref<RenderSceneBuffersRD> &rb, RID env, const Vec
 		looks.push_back(base);
 		weights.push_back(1 - sum);
 	}
-	auto curve = storage->environment_get_tonemap_parameters(env,
-			rb->get_base_data_format() == RD::DATA_FORMAT_A2B10G10R10_UNORM_PACK32, peak);
+	auto curve = env.is_valid() ? storage->environment_get_tonemap_parameters(env,
+			rb->get_base_data_format() == RD::DATA_FORMAT_A2B10G10R10_UNORM_PACK32, output_max_value) : RendererEnvironmentStorage::TonemapParameters{};
 	Vector4 params(curve.tonemapper_params[0], curve.tonemapper_params[1], curve.tonemapper_params[2], curve.tonemapper_params[3]);
 	if (data->lut.is_valid() && data->mode == mode && data->looks == looks && data->weights == weights &&
 			data->color_space == display.color_space && data->paper_white == display.paper_white && data->headroom == display.headroom &&
-			data->peak == peak && data->hdr == hdr && data->parameters == params) {
+			data->peak_nits == peak_nits && data->hdr == hdr && data->parameters == params) {
 		return;
 	}
 
@@ -174,14 +171,21 @@ void CombineLUT::prepare(const Ref<RenderSceneBuffersRD> &rb, RID env, const Vec
 		packed = rd->storage_buffer_create(256 * 32 * 32);
 	}
 	RID accum = rd->storage_buffer_create(looks.size() > 1 ? 16 * 32 * 32 * 32 : 64);
-	if (mode == RSE::ENV_TONE_MAPPER_ACES2 && (data->aces_calibration.is_null() || data->calibrated_peak != peak)) {
+	auto primaries = ACES2Display::LimitingPrimaries::REC709;
+	if (display.color_space == RD::COLOR_SPACE_DISPLAY_P3_LINEAR || display.color_space == RD::COLOR_SPACE_DISPLAY_P3_SRGB) {
+		primaries = ACES2Display::LimitingPrimaries::P3;
+	} else if (display.color_space == RD::COLOR_SPACE_REC2020_PQ) {
+		primaries = ACES2Display::LimitingPrimaries::REC2020;
+	}
+	if (mode == RSE::ENV_TONE_MAPPER_ACES2 && (data->aces_calibration.is_null() || data->calibrated_peak != peak_nits || data->calibrated_primaries != primaries)) {
 		ACES2Display calibration = {};
-		calibration.configure(100.0f * peak);
+		calibration.configure(peak_nits, primaries);
 		if (data->aces_calibration.is_valid()) {
 			rd->free_rid(data->aces_calibration);
 		}
 		data->aces_calibration = rd->storage_buffer_create(sizeof(calibration), Span(reinterpret_cast<const uint8_t *>(&calibration), sizeof(calibration)));
-		data->calibrated_peak = peak;
+		data->calibrated_peak = peak_nits;
+		data->calibrated_primaries = primaries;
 	}
 	auto *textures = TextureStorage::get_singleton();
 	RID sampler = MaterialStorage::get_singleton()->sampler_rd_get_default(RSE::CANVAS_ITEM_TEXTURE_FILTER_LINEAR, RSE::CANVAS_ITEM_TEXTURE_REPEAT_DISABLED);
@@ -191,8 +195,11 @@ void CombineLUT::prepare(const Ref<RenderSceneBuffersRD> &rb, RID env, const Vec
 		LookUniform u = {};
 		memcpy(u.curve, curve.tonemapper_params, sizeof(u.curve));
 		const char *names[] = { "lift", "gamma", "gain", "shadows", "midtones", "highlights" };
+		bool neutral_scene = true;
 		for (int j = 0; j < 6; j++) {
-			Vector3 v = look.get(names[j], j == 0 ? Vector3() : Vector3(1, 1, 1));
+			const Vector3 neutral = j == 0 ? Vector3() : Vector3(1, 1, 1);
+			Vector3 v = look.get(names[j], neutral);
+			neutral_scene &= v == neutral;
 			for (int k = 0; k < 3; k++) {
 				u.rgb[j][k] = v[k];
 			}
@@ -201,7 +208,7 @@ void CombineLUT::prepare(const Ref<RenderSceneBuffersRD> &rb, RID env, const Vec
 		for (int j = 0; j < 3; j++) {
 			u.scale[j] = scale[j];
 		}
-		u.peak = peak;
+		u.peak = output_max_value;
 		u.bcs[0] = look.get("brightness", 1);
 		u.bcs[1] = look.get("contrast", 1);
 		u.bcs[2] = look.get("saturation", 1);
@@ -218,13 +225,18 @@ void CombineLUT::prepare(const Ref<RenderSceneBuffersRD> &rb, RID env, const Vec
 		auto list = rd->compute_list_begin();
 		rd->compute_list_bind_compute_pipeline(list, pipelines[variant]);
 		rd->compute_list_bind_uniform_set(list, set, 0);
+		const bool scene_grading = mode >= 5 || bool(look.get("scene_grading", false));
+		const bool identity = mode == RSE::ENV_TONE_MAPPER_LINEAR && (!scene_grading || (neutral_scene && scale == Vector3(1, 1, 1))) &&
+				u.bcs[0] == 1.f && u.bcs[1] == 1.f && u.bcs[2] == 1.f && u.bcs[3] == 0.f;
 		struct Command {
 			uint32_t mode, first, last, scene;
 			float weight;
 			uint32_t color_space;
+			float aces_reference_scale;
+			uint32_t identity;
 		} cmd = {
 			uint32_t(mode), uint32_t(i == 0), uint32_t(i + 1 == looks.size()),
-			uint32_t(mode >= 5 || bool(look.get("scene_grading", false))), float(weights[i]), uint32_t(display.color_space)
+			uint32_t(scene_grading), float(weights[i]), uint32_t(display.color_space), 100.f / display.paper_white, uint32_t(identity)
 		};
 		rd->compute_list_set_push_constant(list, &cmd, sizeof(cmd));
 		rd->compute_list_dispatch(list, 8, 8, 8);
@@ -251,7 +263,7 @@ void CombineLUT::prepare(const Ref<RenderSceneBuffersRD> &rb, RID env, const Vec
 	data->color_space = display.color_space;
 	data->paper_white = display.paper_white;
 	data->headroom = display.headroom;
-	data->peak = peak;
+	data->peak_nits = peak_nits;
 	data->hdr = hdr;
 	data->mode = mode;
 }

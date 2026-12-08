@@ -878,7 +878,11 @@ void MDCommandBuffer::_copy_texture_buffer(CopySource p_source,
 			}
 		}
 
-		if (!isArrayTexture(texture->textureType())) {
+		if (region.row_pitch) {
+			bytesPerRow = region.row_pitch;
+			bytesPerImg = pf.getBytesPerLayer(mtlPixFmt, bytesPerRow, buffImgHt);
+		}
+		if (!isArrayTexture(texture->textureType()) && texture->textureType() != MTL::TextureType3D) {
 			bytesPerImg = 0;
 		}
 

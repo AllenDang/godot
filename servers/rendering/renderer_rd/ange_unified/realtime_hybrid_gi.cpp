@@ -408,7 +408,9 @@ void RealtimeHybridGI::update_world_and_screen_probes(
 	const bool radiance = p_quality.screen_bounce || p_world_reflections;
 	const bool ao_only = p_quality.screen_ao && !p_quality.screen_bounce && !p_quality.screen_bent_normal;
 	const bool filter = p_quality.spatial_filter || p_quality.temporal_filter;
+	auto sampled = [](int p_binding, RID p_sampler, RID p_texture) { return RD::Uniform(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, p_binding, Vector<RID>({ p_sampler, p_texture })); };
 	const float lum_mult = r_screen_history.luminance_multiplier;
+	const RID exposure = r_screen_history.exposure.is_valid() ? r_screen_history.exposure : fallback_white_2d;
 
 	r_ubo.gi_params0[0] = 0.95f; // gi_intensity
 	r_ubo.gi_params0[1] = 0.38f; // multi_bounce_ao_strength
@@ -473,7 +475,7 @@ void RealtimeHybridGI::update_world_and_screen_probes(
 		RID uset;
 		for (int w = 0; w < 2; w++) {
 			const ProbeUsetEntry &ce = probe_uset_cache[dst_idx][w];
-			if (ce.prev_col == safe_prev_col && ce.prev_dep == safe_prev_dep && ce.uset.is_valid() && rd->uniform_set_is_valid(ce.uset)) {
+			if (ce.prev_col == safe_prev_col && ce.prev_dep == safe_prev_dep && ce.exposure == exposure && ce.uset.is_valid() && rd->uniform_set_is_valid(ce.uset)) {
 				uset = ce.uset;
 				break;
 			}
@@ -490,10 +492,10 @@ void RealtimeHybridGI::update_world_and_screen_probes(
 			RD::Uniform u8(RD::UNIFORM_TYPE_UNIFORM_BUFFER, 8, Vector<RID>({ probe_params_ubo }));
 
 			RID shader_rid = probe_shader.version_get_shader(probe_shader_version, 0);
-			uset = uset_cache->get_cache(shader_rid, 0, u0, u1, u2, u3, u4, u5, u6, u7, u8);
+			uset = uset_cache->get_cache(shader_rid, 0, u0, u1, u2, u3, u4, u5, u6, u7, u8, sampled(9, nearest_sampler, exposure));
 			const uint8_t slot = probe_uset_next[dst_idx] & 1u;
 			probe_uset_next[dst_idx] = slot ^ 1u;
-			probe_uset_cache[dst_idx][slot] = { safe_prev_col, safe_prev_dep, uset };
+			probe_uset_cache[dst_idx][slot] = { safe_prev_col, safe_prev_dep, exposure, uset };
 		}
 
 		pending_probe_uset = uset;
@@ -674,7 +676,6 @@ void RealtimeHybridGI::update_world_and_screen_probes(
 	rd->buffer_update(screen_params_ubo, 0, sizeof(sp), &sp);
 
 	auto image = [](int p_binding, RID p_texture) { return RD::Uniform(RD::UNIFORM_TYPE_IMAGE, p_binding, p_texture); };
-	auto sampled = [](int p_binding, RID p_sampler, RID p_texture) { return RD::Uniform(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, p_binding, Vector<RID>({ p_sampler, p_texture })); };
 	const int pyramid_mode = radiance ? 0 : 1;
 	const int pyramid_fused_mode = pyramid_mode + 2;
 	constexpr int PYRAMID_FUSED_GUIDE_MODE = 4;
@@ -723,7 +724,7 @@ void RealtimeHybridGI::update_world_and_screen_probes(
 			if (level == 0) {
 				for (int w = 0; w < 2; w++) {
 					const ScreenGIHistory::CachedResources::PyramidEntry &pe = rc.pyramid_l0[dst][w];
-					if (pe.src_z == src_z && (!radiance || pe.src_color == src_color) && pe.uset.is_valid() && rd->uniform_set_is_valid(pe.uset)) {
+					if (pe.src_z == src_z && (!radiance || (pe.src_color == src_color && pe.exposure == exposure)) && pe.uset.is_valid() && rd->uniform_set_is_valid(pe.uset)) {
 						set = pe.uset;
 						break;
 					}
@@ -736,7 +737,7 @@ void RealtimeHybridGI::update_world_and_screen_probes(
 				const RD::Uniform params(RD::UNIFORM_TYPE_UNIFORM_BUFFER, 4, screen_params_ubo);
 				if (radiance) {
 					set = uset_cache->get_cache(pyramid_fused, 0, image(0, z), image(1, rc.radiance_mip[level]),
-							sampled(2, nearest_sampler, src_z), sampled(3, linear_sampler, src_color), params,
+							sampled(2, nearest_sampler, src_z), sampled(3, linear_sampler, src_color), sampled(8, nearest_sampler, level == 0 ? exposure : fallback_white_2d), params,
 							image(5, z1), image(6, rc.radiance_mip[level + 1]));
 				} else {
 					set = uset_cache->get_cache(pyramid_fused, 0, image(0, z), sampled(2, nearest_sampler, src_z), params, image(5, z1));
@@ -744,7 +745,7 @@ void RealtimeHybridGI::update_world_and_screen_probes(
 				if (level == 0) {
 					const uint8_t slot = rc.pyramid_l0_next[dst] & 1u;
 					rc.pyramid_l0_next[dst] = slot ^ 1u;
-					rc.pyramid_l0[dst][slot] = { src_z, radiance ? src_color : RID(), set };
+					rc.pyramid_l0[dst][slot] = { src_z, radiance ? src_color : RID(), exposure, set };
 				} else {
 					rc.pyramid_uset[dst][level] = set;
 				}
@@ -773,7 +774,7 @@ void RealtimeHybridGI::update_world_and_screen_probes(
 			if (level == 0) {
 				for (int w = 0; w < 2; w++) {
 					const ScreenGIHistory::CachedResources::PyramidEntry &pe = rc.pyramid_l0[dst][w];
-					if (pe.src_z == src_z && (!radiance || pe.src_color == src_color) && pe.uset.is_valid() && rd->uniform_set_is_valid(pe.uset)) {
+					if (pe.src_z == src_z && (!radiance || (pe.src_color == src_color && pe.exposure == exposure)) && pe.uset.is_valid() && rd->uniform_set_is_valid(pe.uset)) {
 						set = pe.uset;
 						break;
 					}
@@ -786,18 +787,18 @@ void RealtimeHybridGI::update_world_and_screen_probes(
 				const RD::Uniform params(RD::UNIFORM_TYPE_UNIFORM_BUFFER, 4, screen_params_ubo);
 				if (can_fuse_guide) {
 					set = uset_cache->get_cache(pyramid, 0, image(0, z), image(1, rc.radiance_mip[level]),
-							sampled(2, nearest_sampler, src_z), sampled(3, linear_sampler, src_color), params,
+							sampled(2, nearest_sampler, src_z), sampled(3, linear_sampler, src_color), sampled(8, nearest_sampler, level == 0 ? exposure : fallback_white_2d), params,
 							image(7, rc.guide_mip[level]));
 				} else if (radiance) {
 					set = uset_cache->get_cache(pyramid, 0, image(0, z), image(1, rc.radiance_mip[level]),
-							sampled(2, nearest_sampler, src_z), sampled(3, linear_sampler, src_color), params);
+							sampled(2, nearest_sampler, src_z), sampled(3, linear_sampler, src_color), sampled(8, nearest_sampler, level == 0 ? exposure : fallback_white_2d), params);
 				} else {
 					set = uset_cache->get_cache(pyramid, 0, image(0, z), sampled(2, nearest_sampler, src_z), params);
 				}
 				if (level == 0) {
 					const uint8_t slot = rc.pyramid_l0_next[dst] & 1u;
 					rc.pyramid_l0_next[dst] = slot ^ 1u;
-					rc.pyramid_l0[dst][slot] = { src_z, radiance ? src_color : RID(), set };
+					rc.pyramid_l0[dst][slot] = { src_z, radiance ? src_color : RID(), exposure, set };
 				} else {
 					rc.pyramid_uset[dst][level] = set;
 				}

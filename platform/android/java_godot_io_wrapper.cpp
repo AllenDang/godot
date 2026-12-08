@@ -62,6 +62,7 @@ GodotIOJavaWrapper::GodotIOJavaWrapper(JNIEnv *p_env, jobject p_godot_io_instanc
 		_get_model = p_env->GetMethodID(cls, "getModel", "()Ljava/lang/String;");
 		_get_screen_DPI = p_env->GetMethodID(cls, "getScreenDPI", "()I");
 		_get_scaled_density = p_env->GetMethodID(cls, "getScaledDensity", "()F");
+		_is_hdr10_supported = p_env->GetMethodID(cls, "isHdr10Supported", "()Z");
 		_get_hdr10_peak_luminance = p_env->GetMethodID(cls, "getHdr10PeakLuminance", "()F");
 		_get_screen_refresh_rate = p_env->GetMethodID(cls, "getScreenRefreshRate", "(D)D");
 		_get_unique_id = p_env->GetMethodID(cls, "getUniqueID", "()Ljava/lang/String;");
@@ -173,6 +174,12 @@ float GodotIOJavaWrapper::get_scaled_density() {
 	} else {
 		return 1.0f;
 	}
+}
+
+bool GodotIOJavaWrapper::is_hdr10_supported() {
+	JNIEnv *env = get_jni_env();
+	ERR_FAIL_NULL_V(env, false);
+	return env->CallBooleanMethod(godot_io_instance, _is_hdr10_supported);
 }
 
 float GodotIOJavaWrapper::get_hdr10_peak_luminance() {

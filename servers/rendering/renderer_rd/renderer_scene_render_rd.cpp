@@ -482,18 +482,20 @@ static void bind_combined_look(const Ref<RenderSceneBuffersRD> &rb, RID env, con
 	auto *textures = RendererRD::TextureStorage::get_singleton();
 	const auto display = textures->render_target_get_output(rb->get_render_target());
 	settings.display_space = display.color_space;
+	settings.intermediate = textures->render_target_get_composition_space(rb->get_render_target()) != display.color_space;
 	settings.encoded_lut = display.format == RD::DATA_FORMAT_MAX ? !textures->render_target_is_using_hdr(rb->get_render_target()) : !display.extended();
 	settings.sharpen = state.get("sharpen_strength", 0);
 	settings.halation = state.get("halation", 0);
 	settings.lens_dirt = state.get("lens_dirt", false);
 	settings.vignette = state.get("vignette", 0);
 	settings.ray_scale = projection.is_orthogonal() ? Vector2() : Vector2(1.0f / projection[0][0], 1.0f / projection[1][1]);
-	settings.tetrahedral = state.get("tetrahedral",false);
-	if (settings.combined_lut.is_valid()) {
+	const bool high_precision = !settings.encoded_lut || display.color_space == RD::COLOR_SPACE_DISPLAY_P3_SRGB || bool(state.get("high_precision", false));
+	settings.tetrahedral = state.get("tetrahedral", high_precision);
+	if (settings.combined_lut.is_valid() && (state.has("grading") || state.has("volumes"))) {
 		settings.use_1d_color_correction = false;
 		settings.use_bcs = false;
 		settings.use_color_correction = false;
-		settings.color_correction_texture = settings.combined_lut;
+		settings.color_correction_texture = textures->texture_rd_get_default(RendererRD::TextureStorage::DEFAULT_RD_TEXTURE_3D_WHITE);
 	}
 }
 
@@ -738,9 +740,10 @@ void RendererSceneRenderRD::_render_buffers_post_process_and_tonemap(const Rende
 					RID blend_tex = rb->get_texture_slice(RB_SCOPE_GLOW, RB_TEX_GLOW_DOWN, l, 0);
 					source_size = vp_size;
 
-					copy_effects->gaussian_glow_upsample_raster(source, dest, blend_tex, luminance_multiplier, source_size, vp_size, glow_levels[0] * (physical ? 2.f : 1.f), 0.0);
+					copy_effects->gaussian_glow_upsample_raster(source, dest, blend_tex, luminance_multiplier, source_size, vp_size, glow_levels[0] * (physical ? 1.f : 0.5f), 0.0f, physical);
 				}
 
+				float tail_weight = glow_levels[max_glow_index];
 				for (int i = max_glow_index - 1; i >= 0; i--) {
 					source = dest;
 					source_size = rb->get_texture_slice_size(RB_SCOPE_GLOW, RB_TEX_GLOW_DOWN, i + 1);
@@ -748,13 +751,25 @@ void RendererSceneRenderRD::_render_buffers_post_process_and_tonemap(const Rende
 					dest = rb->get_texture_slice(RB_SCOPE_GLOW, RB_TEX_GLOW_UP, l, i);
 					RID blend_tex = rb->get_texture_slice(RB_SCOPE_GLOW, RB_TEX_GLOW_DOWN, l, i);
 
-					copy_effects->gaussian_glow_upsample_raster(source, dest, blend_tex, luminance_multiplier, source_size, vp_size, glow_levels[i] * (physical ? 2.f : 1.f), i == (max_glow_index - 1) ? glow_levels[i + 1] : 1.0);
+					float level = glow_levels[i] * 0.5f;
+					float base_strength = i == max_glow_index - 1 ? glow_levels[i + 1] : 1.0f;
+					if (physical) {
+						// Each intermediate is a normalized radiance average. A constant
+						// survives every FP16 store, including non-dyadic artist weights.
+						tail_weight += glow_levels[i];
+						level = tail_weight > 0.0f ? glow_levels[i] / tail_weight : 0.0f;
+						base_strength = tail_weight > 0.0f ? 1.0f - level : 0.0f;
+					}
+					copy_effects->gaussian_glow_upsample_raster(source, dest, blend_tex, luminance_multiplier, source_size, vp_size, level, base_strength, physical);
 				}
 				RD::get_singleton()->draw_command_end_label();
 			}
 		}
 	}
 
+	if (metering) {
+		RenderingServerDefault::redraw_request();
+	}
 	if (metering || local) {
 		for (uint32_t eye = 0; eye < rb->get_view_count(); ++eye) {
 			RID analysis = RendererRD::ExposureHistogram::analysis(rb,analysis_size,eye);
@@ -1644,9 +1659,8 @@ void RendererSceneRenderRD::render_scene(const Ref<RenderSceneBuffers> &p_render
 		exposure_histogram->begin_frame(rb, p_environment, p_camera_data->camera, p_camera_data->cut_revision, scene_data.cam_transform, scene_data.cam_projection,
 				bool(state.get("auto", false)) && _debug_draw_can_use_effects(debug_draw));
 		auto scaling = rb->get_scaling_3d_mode();
-		const bool temporal_coverage = (rb->get_use_taa() || scaling == RSE::VIEWPORT_SCALING_3D_MODE_TAAU ||
-											   scaling == RSE::VIEWPORT_SCALING_3D_MODE_METALFX_TEMPORAL) &&
-				scaling != RSE::VIEWPORT_SCALING_3D_MODE_FSR2;
+		const bool temporal_coverage = rb->get_use_taa() || scaling == RSE::VIEWPORT_SCALING_3D_MODE_TAAU ||
+				scaling == RSE::VIEWPORT_SCALING_3D_MODE_METALFX_TEMPORAL;
 		if (rb->get_msaa_3d() != RSE::VIEWPORT_MSAA_DISABLED) {
 			rb->set_meta(SNAME("_ange_temporal_coverage"), temporal_coverage);
 		}

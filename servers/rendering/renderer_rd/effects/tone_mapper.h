@@ -202,8 +202,16 @@ public:
 		Vector2 ray_scale;
 		RID combined_lut;
 		uint32_t display_space = RD::COLOR_SPACE_REC709_NONLINEAR_SRGB;
+		bool intermediate = false;
 		bool encoded_lut = false;
 		bool tetrahedral = false;
+		uint32_t get_lut_flags() const {
+			uint32_t flags = (display_space << 3) | (intermediate ? 0x100u : 0u);
+			if (combined_lut.is_valid()) {
+				flags |= (tetrahedral ? 2u : 1u) | (encoded_lut ? 4u : 0u);
+			}
+			return flags;
+		}
 		RID histogram_exposure;
 		bool use_color_correction = false;
 		bool use_1d_color_correction = false;

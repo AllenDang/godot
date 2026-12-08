@@ -738,15 +738,16 @@ void DisplayServerAndroid::window_request_hdr_output(bool p_enable, DisplayServe
 	if (!rendering_context_global) {
 		return;
 	}
-	const float peak = OS_Android::get_singleton()->get_godot_io_java()->get_hdr10_peak_luminance();
+	GodotIOJavaWrapper *io = OS_Android::get_singleton()->get_godot_io_java();
+	const float peak = io->get_hdr10_peak_luminance();
 	rendering_context_global->window_set_hdr_output_reference_luminance(p_window, 200.f);
-	rendering_context_global->window_set_hdr_output_max_luminance(p_window, MAX(200.f, peak));
-	rendering_context_global->window_set_hdr_output_enabled(p_window, p_enable && peak > 0.f);
+	rendering_context_global->window_set_hdr_output_max_luminance(p_window, peak > 0.f && Math::is_finite(peak) ? MAX(200.f, peak) : RenderingContextDriver::DEFAULT_HDR_MAX_LUMINANCE);
+	rendering_context_global->window_set_hdr_output_enabled(p_window, p_enable && io->is_hdr10_supported());
 }
 
 bool DisplayServerAndroid::window_is_hdr_output_supported(DisplayServerEnums::WindowID p_window) const {
 	return rendering_device && rendering_device->screen_get_hdr_output_supported(p_window) &&
-			OS_Android::get_singleton()->get_godot_io_java()->get_hdr10_peak_luminance() > 0.f;
+			OS_Android::get_singleton()->get_godot_io_java()->is_hdr10_supported();
 }
 
 bool DisplayServerAndroid::window_is_hdr_output_requested(DisplayServerEnums::WindowID) const {

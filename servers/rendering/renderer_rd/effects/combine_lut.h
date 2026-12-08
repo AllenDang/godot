@@ -13,7 +13,7 @@ class CombineLUT {
 public:
 	CombineLUT();
 	~CombineLUT();
-	void prepare(const Ref<RenderSceneBuffersRD> &p_buffers, RID p_env, const Vector3 &p_camera, bool p_hdr, float p_peak);
+	void prepare(const Ref<RenderSceneBuffersRD> &p_buffers, RID p_env, const Vector3 &p_camera, bool p_hdr, float p_output_max_value);
 	static RID get(const Ref<RenderSceneBuffersRD> &p_buffers);
 };
 } //namespace RendererRD

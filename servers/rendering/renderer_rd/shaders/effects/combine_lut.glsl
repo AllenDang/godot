@@ -23,6 +23,8 @@ layout(push_constant,std430) uniform Command {
 	uint mode, first, last, scene_grading;
 	float weight;
 	uint color_space;
+	float aces_reference_scale;
+	uint identity;
 } cmd;
 #include "../display_color_inc.glsl"
 
@@ -80,10 +82,17 @@ void main() {
 	ivec3 cell = ivec3(gl_GlobalInvocationID.xyz);
 	uint index = gl_GlobalInvocationID.x + 32u*(gl_GlobalInvocationID.y + 32u*gl_GlobalInvocationID.z);
 	vec3 x = (exp2(vec3(cell) * (log2(4194305.0)/31.0)) - 1.0)/4096.0;
-	vec3 sum = cmd.weight * transform(display_to_rec709(x, cmd.color_space));
-	if (cmd.first == 0u) sum += total[index].rgb;
+	vec3 sum = cmd.weight * transform(x);
+	// Preserve the exact unbounded Linear transform between quantized log-lattice
+	// nodes. Alpha marks cells that require the interpolated, graded RGB result.
+	float graded = cmd.identity == 0u && cmd.weight > 0.0 ? 1.0 : 0.0;
+	if (cmd.first == 0u) {
+		vec4 previous = total[index];
+		sum += previous.rgb;
+		graded = max(graded, previous.a);
+	}
 	if (cmd.last == 0u) {
-		total[index] = vec4(sum,1);
+		total[index] = vec4(sum, graded);
 		return;
 	}
 	sum = display_primaries(sum, cmd.color_space);
@@ -92,8 +101,8 @@ void main() {
 #endif
 #ifdef PACKED_BUFFER
 	uvec3 rgb = uvec3(round(clamp(sum,0.0,1.0)*1023.0));
-	packed_color[cell.x + 64*(cell.y + 32*cell.z)] = rgb.r | (rgb.g<<10) | (rgb.b<<20) | (3u<<30);
+	packed_color[cell.x + 64*(cell.y + 32*cell.z)] = rgb.r | (rgb.g<<10) | (rgb.b<<20) | (uint(graded * 3.0)<<30);
 #else
-	imageStore(destination, cell, vec4(sum,1));
+	imageStore(destination, cell, vec4(sum, graded));
 #endif
 }

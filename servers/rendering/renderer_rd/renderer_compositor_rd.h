@@ -84,7 +84,7 @@ protected:
 
 		uint32_t layer; // 4 - 68
 		uint32_t source_is_srgb; // 4 - 72
-		uint32_t use_debanding; // 4 - 76
+		int32_t dither_levels; // 4 - 76
 		uint32_t target_color_space; // 4 - 80
 
 		float reference_multiplier; // 4 - 84

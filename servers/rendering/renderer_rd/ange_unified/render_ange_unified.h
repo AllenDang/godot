@@ -499,6 +499,7 @@ private:
 		bool used_lightmap = false;
 		bool used_opaque_stencil = false;
 		bool has_dynamic_opaque_motion = false;
+		bool has_depth_writing_custom_forward = false;
 		bool has_depth_writing_alpha = false;
 
 		struct ShadowPass {

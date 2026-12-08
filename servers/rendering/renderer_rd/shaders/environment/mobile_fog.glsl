@@ -38,6 +38,7 @@ layout(set=0,binding=7) uniform texture2D radiance_octmap_next;
 #endif
 layout(set=0,binding=8) uniform texture3D aerial_perspective_volume;
 layout(set=0,binding=9) uniform texture3D aerial_perspective_volume_eye1;
+layout(set=0,binding=10) uniform sampler2D shading_exposure;
 layout(push_constant,std430) uniform Params {
  mat4 inv_proj;
  vec4 effect; // radius, intensity, max distance, luminance multiplier
@@ -112,6 +113,7 @@ void main() {
   vec4 h=pc.inv_proj*vec4(ndc,raw,1.0);
   vertex=h.xyz/h.w;
  }
+ float storage_scale = texelFetch(shading_exposure, ivec2(0), 0).r / pc.effect.w;
  float visibility=ao_visibility(xy,uv,raw,vertex);
  vec4 transport=vec4(0,0,0,1);
  if(eligible>0.5) {
@@ -139,10 +141,10 @@ void main() {
    }
   }
   float debug_mode=scene_data.aerial_perspective.z>0.0?scene_data.aerial_perspective.z:scene_data.height_fog.options.y;
-  if(debug_mode==1.0){color=vec4(vec3(transport.a)/pc.effect.w,0);return;}
-  if(debug_mode==2.0){color=vec4(transport.rgb/pc.effect.w,0);return;}
+  if(debug_mode==1.0){color=vec4(vec3(transport.a)*storage_scale,0);return;}
+  if(debug_mode==2.0){color=vec4(min(transport.rgb*storage_scale, vec3(65000.0)),0);return;}
  }
  // Hardware blending: source RGB + destination RGB * source alpha.
  // Preserve target alpha independently (ZERO, ONE).
- color=vec4(transport.rgb*scene_data.emissive_exposure_normalization/pc.effect.w,visibility*transport.a);
+ color=vec4(clamp(transport.rgb*scene_data.emissive_exposure_normalization*storage_scale,vec3(0),vec3(65000)),visibility*transport.a);
 }

@@ -653,8 +653,8 @@ bool DisplayServerMacOSBase::window_is_hdr_output_enabled(DisplayServerEnums::Wi
 
 	ERR_FAIL_COND_V(!has_window(p_window), false);
 #if defined(RD_ENABLED)
-	if (rendering_context) {
-		return rendering_context->window_get_hdr_output_enabled(p_window);
+	if (rendering_device) {
+		return rendering_device->screen_get_output(p_window).extended();
 	}
 #endif
 
@@ -723,8 +723,9 @@ float DisplayServerMacOSBase::window_get_output_max_linear_value(DisplayServerEn
 
 	ERR_FAIL_COND_V(!has_window(p_window), 1.0);
 #if defined(RD_ENABLED)
-	if (rendering_context) {
-		return rendering_context->window_get_output_max_linear_value(p_window);
+	if (rendering_device) {
+		const auto display = rendering_device->screen_get_output(p_window);
+		return MAX(1.f, display.peak / MAX(display.paper_white, 1.f));
 	}
 #endif
 

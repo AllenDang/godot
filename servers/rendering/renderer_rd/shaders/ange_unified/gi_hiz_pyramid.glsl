@@ -18,6 +18,7 @@ layout(set = 0, binding = 1, rgba16f) uniform writeonly image2D dst_color;
 layout(set = 0, binding = 2) uniform sampler2D src_depth;
 #ifndef DEPTH_ONLY
 layout(set = 0, binding = 3) uniform sampler2D src_color;
+layout(set = 0, binding = 8) uniform sampler2D history_exposure;
 #endif
 #ifdef FUSED_2MIP
 layout(set = 0, binding = 5, r32f) uniform writeonly image2D dst_depth_1;
@@ -37,7 +38,7 @@ layout(push_constant, std430) uniform PyramidPush { ivec4 level; } pc;
 
 #ifndef DEPTH_ONLY
 vec3 tone_compress_first(vec3 raw_rgb, out float out_w) {
-	vec3 color = max(raw_rgb * params.luminance_multiplier, vec3(0.0));
+	vec3 color = max(raw_rgb * (params.luminance_multiplier / max(texelFetch(history_exposure, ivec2(0), 0).r, 1e-6)), vec3(0.0));
 	float luma = dot(color, vec3(0.2126, 0.7152, 0.0722));
 	// Identity up to 8, continuous unit slope at the knee, asymptote 16.
 	float excess = max(luma - 8.0, 0.0);

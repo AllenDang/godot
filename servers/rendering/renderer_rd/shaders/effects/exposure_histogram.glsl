@@ -7,7 +7,7 @@ layout(set=0,binding=1) uniform sampler2D analysis;
 layout(set=0,binding=2) uniform sampler2D previous;
 layout(rgba32f,set=0,binding=3) uniform writeonly image2D result;
 #ifdef RESOLVE
-layout(r32f,set=0,binding=4) uniform writeonly image2D native_exposure;
+layout(r16f,set=0,binding=4) uniform writeonly image2D native_exposure;
 #endif
 layout(push_constant,std430) uniform Settings {
 	float min_ev, max_ev, speed, dt;
@@ -38,8 +38,11 @@ void main() {
 	float rate=meter.speed*(target>history.b ? 3.0 : 1.0);
 	float ev=meter.snap!=0u ? target : mix(history.b,target,1.0-exp(-meter.dt*rate));
 	float E=144.0*exp2(-ev)*meter.compensation;
-	imageStore(result,ivec2(0),vec4(E,history.r,ev,1));
-	imageStore(native_exposure,ivec2(0),vec4(E));
+	// The next frame shades with P. This frame shaded with history.r.
+	// Round once so scene shading, FS history and the R16F MetalFX input agree.
+	float P = unpackHalf2x16(packHalf2x16(vec2(clamp(E, 1.0 / 256.0, 256.0), 0.0))).x;
+	imageStore(result, ivec2(0), vec4(P, history.r, ev, E));
+	imageStore(native_exposure, ivec2(0), vec4(P));
 #else
 	if (lane<64u) {mass[lane]=0u;offsets[lane]=0u;}
 	barrier();

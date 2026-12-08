@@ -3,12 +3,17 @@
 // transform itself runs in combine_lut.glsl on the rendering device.
 #include "thirdparty/aces2/Transform.cpp"
 
-void RendererRD::ACES2Display::configure(float p_peak_nits) {
+void RendererRD::ACES2Display::configure(float p_peak_nits, LimitingPrimaries p_primaries) {
 	using namespace godot_ocio::ACES2;
 	constexpr Chromaticities d60(.32168, .33767), d65(.3127, .3290);
 	static const JMhParams input = init_JMhParams(Primaries({ .7347, .2653 }, { 0, 1 }, { .0001, -.077 }, d60));
 	static const JMhParams reach = init_JMhParams(Primaries({ .713, .293 }, { .165, .830 }, { .128, .044 }, d60));
-	static const JMhParams limit = init_JMhParams(Primaries({ .64, .33 }, { .30, .60 }, { .15, .06 }, d65));
+	constexpr Primaries limiting[] = {
+		{ { .64, .33 }, { .30, .60 }, { .15, .06 }, d65 },
+		{ { .68, .32 }, { .265, .69 }, { .15, .06 }, d65 },
+		{ { .708, .292 }, { .170, .797 }, { .131, .046 }, d65 },
+	};
+	const JMhParams limit = init_JMhParams(limiting[int(p_primaries)]);
 	auto t = init_ToneScaleParams(p_peak_nits);
 	auto s = init_SharedCompressionParams(p_peak_nits, input, reach);
 	auto c = init_ChromaCompressParams(p_peak_nits, t);

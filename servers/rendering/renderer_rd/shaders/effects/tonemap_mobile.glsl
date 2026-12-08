@@ -68,6 +68,7 @@ layout(set = 0, binding = 4) uniform sampler2D stbn_atlas;
 layout(set = 0, binding = 1) uniform SAMPLER_FORMAT source_glow;
 layout(set = 0, binding = 2) uniform sampler2D glow_map;
 
+layout(set = 0, binding = 11) uniform sampler3D combined_lut;
 #ifdef USE_1D_LUT
 layout(set = 0, binding = 3) uniform sampler2D source_color_correction;
 #else
@@ -124,13 +125,16 @@ layout(location = 0) out vec4 frag_color;
 #include "../display_color_inc.glsl"
 #include "combine_lut_sampling_inc.glsl"
 vec3 apply_tonemapping(vec3 color) {
-#ifndef USE_1D_LUT
 	uint interpolation = params.lut_interpolation & 3u;
 	if (interpolation != 0u) {
-		vec3 value = sample_combined_lut(source_color_correction, display_primaries(color, params.lut_interpolation >> 3), interpolation == 2u);
-		return (params.lut_interpolation & 4u) != 0u ? srgb_to_linear(value) : value;
+		vec4 lut = sample_combined_lut(combined_lut, color, interpolation == 2u);
+		uint space = (params.lut_interpolation >> 3) & 7u;
+		bool use_rec709 = use_bcs || (params.lut_interpolation & 0x100u) != 0u;
+		if (lut.a == 0.0) return use_rec709 ? color : display_primaries(color, space);
+		vec3 value = (params.lut_interpolation & 4u) != 0u ? srgb_to_linear(lut.rgb) : lut.rgb;
+		if (use_rec709) value = display_to_rec709(value, space);
+		return value;
 	}
-#endif // inputs are LINEAR
 	if (tonemapper_linear) {
 		return color;
 	}
@@ -305,7 +309,7 @@ float rgb2luma(vec3 rgb) {
 	return sqrt(dot(rgb, vec3(0.299, 0.587, 0.114)));
 }
 
-vec3 do_fxaa(vec3 color, float exposure, vec2 uv_interp) {
+vec2 fxaa_uv(vec3 color, float exposure, vec2 uv_interp) {
 	const float EDGE_THRESHOLD_MIN = 0.0312;
 	const float EDGE_THRESHOLD_MAX = 0.125;
 	const int ITERATIONS = 12;
@@ -328,7 +332,7 @@ vec3 do_fxaa(vec3 color, float exposure, vec2 uv_interp) {
 	float lumaRange = lumaMax - lumaMin;
 
 	if (lumaRange < max(EDGE_THRESHOLD_MIN, lumaMax * EDGE_THRESHOLD_MAX)) {
-		return color;
+		return uv_interp;
 	}
 
 	float lumaDownLeft = sqrt(dot(textureLodOffset(source_color, vec3(uv_interp, ViewIndex), 0.0, ivec2(-1, -1)).xyz, luma_w));
@@ -455,8 +459,7 @@ vec3 do_fxaa(vec3 color, float exposure, vec2 uv_interp) {
 		finalUv.x += finalOffset * stepLength;
 	}
 
-	vec3 finalColor = textureLod(source_color, finalUv, 0.0).xyz * exp_lum;
-	return finalColor;
+	return finalUv.xy;
 
 #else
 	float lumaUp = sqrt(dot(textureLodOffset(source_color, uv_interp, 0.0, ivec2(0, 1)).xyz, luma_w));
@@ -472,7 +475,7 @@ vec3 do_fxaa(vec3 color, float exposure, vec2 uv_interp) {
 	float lumaRange = lumaMax - lumaMin;
 
 	if (lumaRange < max(EDGE_THRESHOLD_MIN, lumaMax * EDGE_THRESHOLD_MAX)) {
-		return color;
+		return uv_interp;
 	}
 
 	float lumaDownLeft = sqrt(dot(textureLodOffset(source_color, uv_interp, 0.0, ivec2(-1, -1)).xyz, luma_w));
@@ -599,8 +602,7 @@ vec3 do_fxaa(vec3 color, float exposure, vec2 uv_interp) {
 		finalUv.x += finalOffset * stepLength;
 	}
 
-	vec3 finalColor = textureLod(source_color, finalUv, 0.0).xyz * exp_lum;
-	return finalColor;
+	return finalUv.xy;
 
 #endif
 }
@@ -612,7 +614,7 @@ vec3 do_fxaa(vec3 color, float exposure, vec2 uv_interp) {
 
 float screen_space_dither(vec2 pixel, float levels) {
 	ivec2 p = ivec2(pixel);
-	int row = int(params.frame_index & 15u) * 64;
+	int row = int(params.frame_index & 63u) * 64;
 	ivec2 q = ivec2(-p.y, p.x) + ivec2(23, 41);
 	float n1 = texelFetch(stbn_atlas, (p & 63) + ivec2(0, row), 0).r;
 	float n2 = texelFetch(stbn_atlas, (q & 63) + ivec2(0, row), 0).r;
@@ -623,16 +625,22 @@ float screen_space_dither(vec2 pixel, float levels) {
 }
 
 #ifndef SUBPASS
-vec3 rcas(vec3 c) {
-	vec3 n=textureLodOffset(source_color,SCENE_UV(uv_interp),0.0,ivec2(0,-1)).rgb;
-	vec3 s=textureLodOffset(source_color,SCENE_UV(uv_interp),0.0,ivec2(0,1)).rgb;
-	vec3 e=textureLodOffset(source_color,SCENE_UV(uv_interp),0.0,ivec2(1,0)).rgb;
-	vec3 w=textureLodOffset(source_color,SCENE_UV(uv_interp),0.0,ivec2(-1,0)).rgb;
-	vec3 lo=min(min(n,s),min(e,w)), hi=max(max(n,s),max(e,w));
-	vec3 peak=max(vec3(1.0),max(c,hi));
-	vec3 limit=max(-min(c,lo)/max(4.0*hi,vec3(1e-6)),(max(c,hi)-peak)/max(4.0*(peak-lo),vec3(1e-6)));
-	float lobe=clamp(max(max(limit.r,limit.g),limit.b),-0.1875,0.0)*clamp(2.0*params.sharpen,0.0,1.0);
-	return max((c+lobe*(n+s+e+w))/(1.0+4.0*lobe),vec3(0));
+vec3 rcas(vec2 uv, vec3 c) {
+	vec3 n = textureLodOffset(source_color, SCENE_UV(uv), 0.0, ivec2(0, -1)).rgb;
+	vec3 s = textureLodOffset(source_color, SCENE_UV(uv), 0.0, ivec2(0, 1)).rgb;
+	vec3 e = textureLodOffset(source_color, SCENE_UV(uv), 0.0, ivec2(1, 0)).rgb;
+	vec3 w = textureLodOffset(source_color, SCENE_UV(uv), 0.0, ivec2(-1, 0)).rgb;
+	vec3 lo = min(min(n, s), min(e, w)), hi = max(max(n, s), max(e, w));
+	// Evaluate both RCAS clipping limits after mapping [0, peak] into
+	// [0, 1). The linear map cancels in the final weighted sum.
+	vec3 peak = max(c, hi) + 1.0;
+	vec3 limit = max(-min(c, lo) / max(4.0 * hi, vec3(1e-6)),
+			(max(c, hi) - peak) / (4.0 * (peak - lo)));
+	vec3 range = max(c, hi) - min(c, lo);
+	limit = mix(limit, vec3(-0.1875), equal(range, vec3(0.0)));
+	float lobe = clamp(max(max(limit.r, limit.g), limit.b), -0.1875, 0.0) * clamp(2.0 * params.sharpen, 0.0, 1.0);
+	vec3 delta = lobe * (n + s + e + w - 4.0 * c) / (1.0 + 4.0 * lobe);
+	return clamp(c + clamp(delta, -0.25 * range, 0.25 * range), vec3(0.0), vec3(65000.0));
 }
 vec3 extraction_ratio(ivec2 q,float scale) {
 	vec3 M=texelFetch(footprint_mean,SCENE_TEXEL(q),0).rgb;
@@ -685,7 +693,6 @@ void main() {
 #endif
 #ifndef SUBPASS
 	vec3 unfiltered = color.rgb;
-	if (params.sharpen > 0.0) color.rgb = rcas(color.rgb);
 #endif
 	color.rgb *= params.luminance_multiplier;
 
@@ -698,7 +705,7 @@ void main() {
 #else
 	int eye = 0;
 #endif
-	vec2 adaptation = texelFetch(u_exposure, ivec3(0,0,eye),0).rg;
+	vec2 adaptation = texelFetch(u_exposure, ivec3(0, 0, min(eye, textureSize(u_exposure, 0).z - 1)), 0).ag;
 	exposure *= adaptation.x / adaptation.y;
 	float P = adaptation.y;
 	if ((params.optics & 2u) != 0u) {
@@ -717,10 +724,14 @@ void main() {
 
 #ifndef SUBPASS
 	// Single-pass FXAA and pre-tonemap glow.
+	vec2 sample_uv = uv_interp;
+	vec3 center = unfiltered;
 	if (use_fxaa) {
-		// FXAA must be performed before glow to preserve the "bleed" effect of glow.
-		color.rgb = do_fxaa(color.rgb, exposure, uv_interp);
+		sample_uv = fxaa_uv(color.rgb, exposure, uv_interp);
+		center = textureLod(source_color, SCENE_UV(sample_uv), 0.0).rgb;
 	}
+	if (params.sharpen > 0.0) center = rcas(sample_uv, center);
+	color.rgb = center * (exposure * params.luminance_multiplier);
 
 	if (use_glow && (!glow_mode_softlight || (params.optics & 1u)!=0u)) {
 		bool physical=(params.optics & 1u)!=0u;
@@ -798,7 +809,7 @@ void main() {
 		color.rgb = linear_to_srgb(color.rgb); // Regular linear -> SRGB conversion.
 	}
 
-	if ((params.lut_interpolation & 3u) == 0u) {
+	if ((params.lut_interpolation & 0x100u) == 0u && (use_bcs || (params.lut_interpolation & 3u) == 0u)) {
 		color.rgb = display_primaries(color.rgb, params.lut_interpolation >> 3);
 	}
 	// Debanding should be done at the end of tonemapping, but before writing to the LDR buffer.
@@ -811,7 +822,7 @@ void main() {
 		color.rgb += screen_space_dither(gl_FragCoord.xy, 1023.0);
 	}
 #ifndef SUBPASS
-	else if ((params.optics & 1u) != 0u && !convert_to_srgb) {
+	else if ((params.optics & 1u) != 0u && !convert_to_srgb && (params.lut_interpolation & 0x100u) == 0u) {
 		vec3 v = clamp(color.rgb, vec3(0.0), vec3(65504.0));
 		uvec3 u = floatBitsToUint(v);
 		uvec3 rounded = (u + 0x0FFFu + ((u >> 13u) & 1u)) & 0xFFFFE000u;
