@@ -1188,6 +1188,7 @@ Vector<ObjectID> RendererSceneCull::instances_cull_aabb(const AABB &p_aabb, RID 
 	CullAABB cull_aabb;
 	scenario->indexers[Scenario::INDEXER_GEOMETRY].aabb_query(p_aabb, cull_aabb);
 	scenario->indexers[Scenario::INDEXER_VOLUMES].aabb_query(p_aabb, cull_aabb);
+	scenario->local_fog.aabb_query(p_aabb, cull_aabb);
 	return cull_aabb.instances;
 }
 
@@ -1211,6 +1212,7 @@ Vector<ObjectID> RendererSceneCull::instances_cull_ray(const Vector3 &p_from, co
 	CullRay cull_ray;
 	scenario->indexers[Scenario::INDEXER_GEOMETRY].ray_query(p_from, p_to, cull_ray);
 	scenario->indexers[Scenario::INDEXER_VOLUMES].ray_query(p_from, p_to, cull_ray);
+	scenario->local_fog.ray_query(p_from, p_to, cull_ray);
 	return cull_ray.instances;
 }
 
@@ -1236,6 +1238,7 @@ Vector<ObjectID> RendererSceneCull::instances_cull_convex(const Vector<Plane> &p
 	CullConvex cull_convex;
 	scenario->indexers[Scenario::INDEXER_GEOMETRY].convex_query(p_convex.ptr(), p_convex.size(), points.ptr(), points.size(), cull_convex);
 	scenario->indexers[Scenario::INDEXER_VOLUMES].convex_query(p_convex.ptr(), p_convex.size(), points.ptr(), points.size(), cull_convex);
+	scenario->local_fog.convex_query(p_convex.ptr(), p_convex.size(), points.ptr(), points.size(), cull_convex);
 	return cull_convex.instances;
 }
 
@@ -1756,6 +1759,17 @@ void RendererSceneCull::_update_instance(Instance *p_instance) const {
 		}
 	}
 
+	if (p_instance->base_type == RSE::INSTANCE_FOG_VOLUME && RSG::fog->fog_volume_is_local(p_instance->base)) {
+		auto &tree = p_instance->scenario->local_fog;
+		if (p_instance->indexer_id.is_valid()) {
+			tree.update(p_instance->indexer_id, bvh_aabb);
+		} else {
+			p_instance->indexer_id = tree.insert(bvh_aabb, p_instance);
+		}
+		p_instance->prev_transformed_aabb = p_instance->transformed_aabb;
+		return;
+	}
+
 	if (!p_instance->indexer_id.is_valid()) {
 		if ((1 << p_instance->base_type) & RSE::INSTANCE_GEOMETRY_MASK) {
 			p_instance->indexer_id = p_instance->scenario->indexers[Scenario::INDEXER_GEOMETRY].insert(bvh_aabb, p_instance);
@@ -1915,6 +1929,12 @@ void RendererSceneCull::_update_instance(Instance *p_instance) const {
 void RendererSceneCull::_unpair_instance(Instance *p_instance) {
 	if (!p_instance->indexer_id.is_valid()) {
 		return; //nothing to do
+	}
+
+	if (p_instance->array_index == -1 && p_instance->base_type == RSE::INSTANCE_FOG_VOLUME) {
+		p_instance->scenario->local_fog.remove(p_instance->indexer_id);
+		p_instance->indexer_id = DynamicBVH::ID();
+		return;
 	}
 
 	while (p_instance->pairs.first()) {
@@ -3550,6 +3570,21 @@ void RendererSceneCull::_render_scene(const RendererSceneRender::CameraData *p_c
 
 	scene_cull_result.clear();
 
+	if (unified_lighting && !scenario->local_fog.is_empty()) {
+		Vector3 corners[8];
+		p_camera_data->main_projection.get_endpoints(p_camera_data->main_transform, corners);
+		auto collect = [&](void *p_leaf) {
+			const Instance *instance = static_cast<const Instance *>(p_leaf);
+			if ((instance->layer_mask & p_visible_layers) && InstanceBounds(instance->transformed_aabb).in_frustum(cull.frustum)) {
+				auto *fog = static_cast<const InstanceFogVolumeData *>(instance->base_data);
+				scene_cull_result.fog_volumes.push_back(fog->instance);
+				return scene_cull_result.fog_volumes.size() == 64;
+			}
+			return false;
+		};
+		scenario->local_fog.convex_query(planes.ptr(), planes.size(), corners, 8, collect);
+	}
+
 	{
 		uint64_t cull_from = 0;
 		uint64_t cull_to = scenario->instance_data.size();
@@ -4517,6 +4552,7 @@ void RendererSceneCull::update() {
 		Scenario *s = scenario_owner.get_or_null(rids[i]);
 		s->indexers[Scenario::INDEXER_GEOMETRY].optimize_incremental(indexer_update_iterations);
 		s->indexers[Scenario::INDEXER_VOLUMES].optimize_incremental(indexer_update_iterations);
+		if (!s->local_fog.is_empty()) s->local_fog.optimize_incremental(indexer_update_iterations);
 	}
 	scene_render->update();
 	update_dirty_instances();

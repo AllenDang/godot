@@ -4355,6 +4355,10 @@ RID RenderingDevice::uniform_buffer_create(uint32_t p_size_bytes, Span<uint8_t> 
 	Buffer buffer;
 	buffer.size = p_size_bytes;
 	buffer.usage = (RDD::BUFFER_USAGE_TRANSFER_TO_BIT | RDD::BUFFER_USAGE_UNIFORM_BIT);
+	if (p_creation_bits.has_flag(BUFFER_CREATION_AS_STORAGE_BIT)) {
+		ERR_FAIL_COND_V(p_creation_bits.has_flag(BUFFER_CREATION_DYNAMIC_PERSISTENT_BIT), RID());
+		buffer.usage.set_flag(RDD::BUFFER_USAGE_STORAGE_BIT);
+	}
 	if (p_creation_bits.has_flag(BUFFER_CREATION_DEVICE_ADDRESS_BIT)) {
 		buffer.usage.set_flag(RDD::BUFFER_USAGE_DEVICE_ADDRESS_BIT);
 	}
@@ -4371,7 +4375,7 @@ RID RenderingDevice::uniform_buffer_create(uint32_t p_size_bytes, Span<uint8_t> 
 	ERR_FAIL_COND_V(!buffer.driver_id, RID());
 
 	// Uniform buffers are assumed to be immutable unless they don't have initial data.
-	if (p_data.is_empty()) {
+	if (p_data.is_empty() || p_creation_bits.has_flag(BUFFER_CREATION_AS_STORAGE_BIT)) {
 		buffer.draw_tracker = RDG::resource_tracker_create();
 		buffer.draw_tracker->buffer_driver_id = buffer.driver_id;
 	}
@@ -4740,6 +4744,9 @@ RID RenderingDevice::uniform_set_create(const VectorView<RD::Uniform> &p_uniform
 				RID buffer_id = uniform.get_id(0);
 				if (storage_buffer_owner.owns(buffer_id)) {
 					buffer = storage_buffer_owner.get_or_null(buffer_id);
+				} else if (uniform_buffer_owner.owns(buffer_id)) {
+					buffer = uniform_buffer_owner.get_or_null(buffer_id);
+					ERR_FAIL_COND_V_MSG(!buffer->usage.has_flag(RDD::BUFFER_USAGE_STORAGE_BIT), RID(), "Uniform buffer was not created with storage usage.");
 				} else if (vertex_buffer_owner.owns(buffer_id)) {
 					buffer = vertex_buffer_owner.get_or_null(buffer_id);
 

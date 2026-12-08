@@ -43,6 +43,28 @@ AirSegment eval_chromatic_ap(vec4 raw, vec3 k) {
 	return AirSegment(raw.rgb, clamp(vec3(rb.x, raw.a, rb.y), vec3(0.0), vec3(1.0)));
 }
 
+// Intersections retain the world-distance ray parameter after the affine transform.
+vec2 lfv_interval(vec3 o, vec3 d, float dist, bool box) {
+	vec2 t = vec2(0.0, dist);
+	if (box) {
+		for (int i = 0; i < 3; ++i) {
+			if (d[i] == 0.0) {
+				if (abs(o[i]) > 1.0) return vec2(0);
+			} else {
+				vec2 face = (vec2(-1,1) - o[i]) / d[i];
+				t = vec2(max(t.x,min(face.x,face.y)), min(t.y,max(face.x,face.y)));
+			}
+		}
+	} else {
+		float a = dot(d,d), b = dot(o,d), c = dot(o,o)-1.0;
+		float disc = b*b - a*c;
+		if (disc <= 0.0 || a == 0.0) return vec2(0);
+		float root = sqrt(disc);
+		t = vec2(max((-b-root)/a,0.0), min((-b+root)/a,dist));
+	}
+	return t;
+}
+
 float height_fog_roughness(float base, float start_m, float distance_m, bool infinite_ray) {
 	float far_roughness = min(base, 0.05);
 	return infinite_ray ? far_roughness : mix(max(base, 0.75), far_roughness,

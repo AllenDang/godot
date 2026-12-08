@@ -19,6 +19,8 @@ struct FloraAirView {
 	mat3 sky_capture_next_xform;
 	vec4 depth; // curve, begin, end, density
 	vec4 depth_color; // linear RGB, sky tint
+	uvec4 light_grid;
+	vec4 grid_depth, fog_terrain_rect, fog_terrain_heights;
 	vec4 sampling; // border, max roughness LOD, camera exposure, depth fog enabled
 };
 
@@ -53,7 +55,19 @@ vec3 flora_capture(FloraAirView f, vec3 direction, float roughness) {
 	return rgb;
 }
 
-vec3 flora_air_radiance(FloraAirView f, vec3 hdr, vec3 vertex, mat4 inv_view, vec2 uv, bool additive) {
+#ifdef FLORA_LOCAL_FOG
+#include "../light_data_inc.glsl"
+#include "local_fog_volume_inc.glsl"
+layout(set=0,binding=32,std430) restrict readonly buffer FogGrid { uint data[]; } zbin_grid;
+layout(set=0,binding=33,std140) uniform FogVolumes { LocalFogVolumeGPU volumes[64]; } lfv;
+layout(set=0,binding=34) uniform sampler2D fog_terrain;
+layout(set=0,binding=35,std430) restrict readonly buffer FogPointLights { LightData data[]; } omni_lights;
+#define LFV_TERRAIN(uv) textureLod(fog_terrain,uv,0.0).r
+#include "tile_local_fog_inc.glsl"
+#undef LFV_TERRAIN
+#endif
+
+vec3 flora_air_radiance(FloraAirView f, vec3 hdr, vec3 vertex, mat4 inv_view, vec2 uv, vec2 pixel, bool additive) {
 	vec3 segment = f.view.x > 0.0 ? vec3(0.0, 0.0, vertex.z) : vertex;
 	float dist = length(segment);
 	vec3 view_ray = segment / max(dist, 1e-10);
@@ -82,6 +96,13 @@ vec3 flora_air_radiance(FloraAirView f, vec3 hdr, vec3 vertex, mat4 inv_view, ve
 				eval_chromatic_ap(textureLod(flora_ap, ap_sample_coord(uv, dist, spectral.w), 0.0), spectral.xyz);
 		air = f.aerial_perspective.z > 0.0 ? ap : air_compose(air, ap);
 	}
+#ifdef FLORA_LOCAL_FOG
+	if (f.grid_depth.w > 0.0) {
+		AirSegment local_air = eval_tile_local_fog_volumes(uvec2(pixel), f.light_grid.yz, f.grid_depth,
+				f.light_grid.w, f.fog_terrain_rect, f.fog_terrain_heights.xy, vertex, vertex-segment, inv_view);
+		air = air_compose(local_air,air);
+	}
+#endif
 	float debug = f.aerial_perspective.z > 0.0 ? f.aerial_perspective.z : f.height_fog.options.y;
 	if (debug == 1.0) return air.transmittance;
 	if (debug == 2.0) return air.inscatter;

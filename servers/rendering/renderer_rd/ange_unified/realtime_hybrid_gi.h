@@ -5,6 +5,7 @@
 #pragma once
 
 #include "ange_unified_types.h"
+#include "servers/rendering/renderer_rd/shaders/ange_unified/local_fog_lighting.glsl.gen.h"
 #include "core/math/projection.h"
 #include "core/math/transform_3d.h"
 #include "servers/rendering/renderer_rd/shaders/ange_unified/gi_hiz_pyramid.glsl.gen.h"
@@ -85,6 +86,8 @@ struct ScreenGITextures {
 //   Layer 2: Half-resolution GT-SSILVB, bent normals and depth-guided reconstruction.
 class RealtimeHybridGI {
 private:
+	LocalFogLightingShaderRD fog_shader;
+	RID fog_version, fog_pipeline;
 	RID irradiance_l0_ping[2]; // 32 x 16 x 96 RGBA16F
 	RID direction_l1_tex; // 32 x 16 x 96 RGBA8_SNORM
 	uint32_t current_ping = 0;
@@ -175,6 +178,8 @@ public:
 			ScreenGITextures &r_screen);
 
 	_FORCE_INLINE_ RID get_rsm_framebuffer() const { return rsm_framebuffer; }
+	void light_local_fog(RID p_volumes, uint32_t p_count, const AngeUnifiedParamsUBO &p_view,
+			const Color &p_sun, const Color &p_ambient, RID p_distant_sky, bool p_has_probes);
 	_FORCE_INLINE_ RID get_irradiance_l0_texture() const { return irradiance_l0_ping[current_ping]; }
 	_FORCE_INLINE_ RID get_direction_l1_texture() const { return direction_l1_tex; }
 	_FORCE_INLINE_ RID get_fallback_screen_gi_texture() const { return fallback_white_2d; }

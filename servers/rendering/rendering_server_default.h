@@ -685,6 +685,7 @@ public:
 
 	FUNC2(fog_volume_set_shape, RID, RSE::FogVolumeShape)
 	FUNC2(fog_volume_set_size, RID, const Vector3 &)
+	FUNC6(fog_volume_set_local_fog, RID, float, float, const Color &, float, bool)
 	FUNC2(fog_volume_set_material, RID, RID)
 
 	/* VISIBILITY_NOTIFIER */

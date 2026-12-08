@@ -286,6 +286,8 @@ struct AngeUnifiedParams {
 	vec4 gi_sky_ambient_ground;
 	vec3 flat_reflection;
 	float sdsm_active;
+	vec4 fog_terrain_rect;
+	vec4 fog_terrain_heights;
 	vec4 dir_soft_cone_radius[2];
 };
 
@@ -515,6 +517,7 @@ const uint TILE_SDSM_ACTIVE = 1u << 12;
 const uint TILE_WORLD_GI = 1u << 13;
 const uint TILE_VOXEL_LOBE_C0 = 1u << 14;
 const uint TILE_SCREEN_GI = 1u << 15;
+const uint TILE_LOCAL_FOG_VOLUMES = 1u << 23;
 const uint TILE_CLOUD_SHADOW = 1u << 22;
 const uint TILE_SKY_CAPTURE_BLEND = 1u << 16;
 const uint TILE_NO_DEBUG_DISABLED = 1u << 17;
@@ -570,6 +573,10 @@ layout(set = 1, binding = 35, std430) restrict readonly buffer ZBinLightGridBuff
 	uint data[];
 }
 zbin_grid;
+
+#include "../environment/local_fog_volume_inc.glsl"
+layout(set=1,binding=48,std140) uniform LocalFogVolumes { LocalFogVolumeGPU volumes[64]; } lfv;
+layout(set=1,binding=49) uniform texture2D local_fog_terrain;
 
 layout(set = 1, binding = 36) uniform texture2D prev_depth_pyramid;
 layout(set = 1, binding = 37) uniform texture2D gi_screen_bent_normal;

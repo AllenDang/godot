@@ -48,6 +48,9 @@ void main() {
 #endif
 #include "../environment/mobile_fog_transport_inc.glsl"
 #undef SKY_RADIANCE_SAMPLE_ONLY
+#ifdef TILE_NATIVE_FOG
+#include "native_local_fog_inc.glsl"
+#endif
 #include "pvsc_sample_inc.glsl"
 #include "gi_sample_inc.glsl"
 #include "local_reflection_inc.glsl"
@@ -1048,6 +1051,11 @@ void main() {
 			use_native_hfog = true;
 		}
 
+		if ((tile_view_features & TILE_LOCAL_FOG_VOLUMES) != 0u) {
+			if (!use_native_hfog) native_hfog = air_from_fog(vec4(legacy_fog.rgb * legacy_fog.a / max(scene_data.emissive_exposure_normalization,1e-8),1.0-legacy_fog.a));
+			native_hfog = air_compose(native_local_fog(vertex),native_hfog);
+			use_native_hfog = true;
+		}
 		if (use_native_hfog) {
 			vec3 fog_L = native_hfog.inscatter * scene_data.emissive_exposure_normalization / float(sc_luminance_multiplier());
 			out_rgb = out_rgb * native_hfog.transmittance + fog_L;

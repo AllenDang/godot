@@ -40,6 +40,17 @@ enum AngeGBufferFlags : uint32_t {
 	ANGE_GBUF_FLAG_SPECULAR_OCCLUSION_DISABLED = (1u << 4),
 };
 
+struct alignas(16) LocalFogVolumeGPU {
+	float inv_transform[3][4];
+	uint32_t packed_density_falloff;
+	uint32_t packed_height_soft_flags;
+	uint32_t packed_lit_inscatter_rgb;
+	uint32_t packed_phase_and_local_lit;
+};
+static_assert(sizeof(LocalFogVolumeGPU) == 64);
+
+static constexpr uint32_t ANGE_MAX_LOCAL_FOG = 64;
+
 // Exact std140 UBO shared by Subpass 0/1/2 and GI shaders (52 std140 vec4 slots).
 struct alignas(16) AngeUnifiedParamsUBO {
 	float prev_view_proj[16];
@@ -59,9 +70,11 @@ struct alignas(16) AngeUnifiedParamsUBO {
 	float gi_sky_ambient_ground[4]; // rgb=ground_irradiance, w=prev_depth_valid
 	float flat_reflection[3]; // Linear background radiance for escaped specular rays.
 	float sdsm_active;
+	float fog_terrain_rect[4];
+	float fog_terrain_heights[4];
 	float dir_soft_cone_radius[8]; // Precomputed PCSS emitter cone radius * soft_shadow_scale for directional lights 0..7.
 };
 
-static_assert(sizeof(AngeUnifiedParamsUBO) == 832, "AngeUnifiedParamsUBO must remain 832 bytes for std140 layout parity");
+static_assert(sizeof(AngeUnifiedParamsUBO) == 864, "AngeUnifiedParamsUBO must remain 864 bytes for std140 layout parity");
 
 } // namespace RendererSceneRenderImplementation

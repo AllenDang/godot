@@ -11,6 +11,8 @@ if "RD_GLSL" in env["BUILDERS"]:
             "../environment/mobile_fog_transport_inc.glsl",
             "../environment/height_fog_inc.glsl",
             "../environment/unified_air_transport_inc.glsl",
+            "../environment/tile_local_fog_inc.glsl",
+            "../environment/local_fog_volume_inc.glsl",
             "../environment/sky_capture_sample_inc.glsl",
         ]
     )

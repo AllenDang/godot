@@ -3,6 +3,7 @@
 /**************************************************************************/
 
 #include "render_ange_unified.h"
+#include "servers/rendering/renderer_rd/environment/physical_sky_view.h"
 
 #include "core/config/project_settings.h"
 #include "core/object/callable_mp.h"
@@ -736,6 +737,8 @@ void RenderAngeUnified::_populate_render_pass_uniforms(LocalVector<RD::Uniform> 
 	r_uniforms.clear();
 	RD::Uniform plate(RD::UNIFORM_TYPE_TEXTURE, 47, Vector<RID>({ RenderSceneDataRD::cloud_plate_resources(p_render_data ? p_render_data->environment : RID()) }));
 	r_uniforms.push_back(plate);
+	r_uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_UNIFORM_BUFFER, 48, zbin_light_grid.get_fog_ubo()));
+	r_uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_TEXTURE, 49, fog_terrain_texture(rb.ptr())));
 
 	for (int eye = 0; eye < 2; eye++) {
 		RD::Uniform ap_tex;
@@ -920,6 +923,12 @@ void RenderAngeUnified::_populate_render_pass_uniforms(LocalVector<RD::Uniform> 
 	r_uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_TEXTURE, 42, sample_unified_buffers && current_screen_gi.radiance.is_valid() ? current_screen_gi.radiance : texture_storage->texture_rd_get_default(RendererRD::TextureStorage::DEFAULT_RD_TEXTURE_BLACK)));
 }
 
+RID RenderAngeUnified::fog_terrain_texture(const RenderSceneBuffersRD *p_buffers) const {
+	RID terrain = p_buffers ? p_buffers->get_atmosphere_terrain() : RID();
+	return terrain.is_valid() && RD::get_singleton()->texture_is_valid(terrain) ? terrain :
+			RendererRD::TextureStorage::get_singleton()->texture_rd_get_default(RendererRD::TextureStorage::DEFAULT_RD_TEXTURE_BLACK);
+}
+
 void RenderAngeUnified::_build_base_render_pass_uset_key(RenderPassUsetKey &r_key, RID p_shader_rd, RenderListType p_render_list, const RenderDataRD *p_render_data, bool p_is_multiview, RID p_radiance_texture, const RendererRD::MaterialStorage::Samplers &p_samplers, bool p_use_directional_shadow_atlas, uint32_t p_pass_offset, bool p_voxel_capture) {
 	RendererRD::TextureStorage *texture_storage = RendererRD::TextureStorage::get_singleton();
 	RendererRD::LightStorage *light_storage = RendererRD::LightStorage::get_singleton();
@@ -1061,6 +1070,7 @@ void RenderAngeUnified::_build_base_render_pass_uset_key(RenderPassUsetKey &r_ke
 	r_key.gi_l0 = sample_unified_buffers ? hybrid_gi.get_irradiance_l0_texture() : def_3d_black;
 	r_key.gi_l1 = sample_unified_buffers ? hybrid_gi.get_direction_l1_texture() : def_3d_black;
 	r_key.short_range = (sample_unified_buffers && current_screen_gi.short_range.is_valid()) ? current_screen_gi.short_range : hybrid_gi.get_fallback_screen_gi_texture();
+	r_key.fog_terrain = fog_terrain_texture(rb.ptr());
 	r_key.zbin_buf = zbin_light_grid.get_buffer();
 	r_key.prev_depth = (sample_unified_buffers && rb.is_valid() && rb->get_msaa_3d() == RSE::VIEWPORT_MSAA_DISABLED && current_prev_depth_tex.is_valid()) ? current_prev_depth_tex : def_2d_black;
 	r_key.bent_normal = (sample_unified_buffers && current_screen_gi.bent_normal.is_valid()) ? current_screen_gi.bent_normal : hybrid_gi.get_fallback_bent_texture();
@@ -1121,6 +1131,8 @@ RID RenderAngeUnified::_resolve_cached_render_pass_uset(const RenderPassUsetKey 
 		rp_uniform_template.push_back(RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 40, p_key.voxel_geom));
 		rp_uniform_template.push_back(RD::Uniform(RD::UNIFORM_TYPE_UNIFORM_BUFFER, 41, p_key.voxel_params));
 		rp_uniform_template.push_back(RD::Uniform(RD::UNIFORM_TYPE_TEXTURE, 42, p_key.screen_rad));
+		rp_uniform_template.push_back(RD::Uniform(RD::UNIFORM_TYPE_UNIFORM_BUFFER, 48, zbin_light_grid.get_fog_ubo()));
+		rp_uniform_template.push_back(RD::Uniform(RD::UNIFORM_TYPE_TEXTURE, 49, p_key.fog_terrain));
 		rp_uniform_template.push_back(RD::Uniform(RD::UNIFORM_TYPE_TEXTURE, 47, p_key.cloud_plate));
 		rp_uniform_template_initialized = true;
 	} else {
@@ -1171,6 +1183,8 @@ RID RenderAngeUnified::_resolve_cached_render_pass_uset(const RenderPassUsetKey 
 		rp_uniform_template[idx++] = RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 40, p_key.voxel_geom);
 		rp_uniform_template[idx++] = RD::Uniform(RD::UNIFORM_TYPE_UNIFORM_BUFFER, 41, p_key.voxel_params);
 		rp_uniform_template[idx++] = RD::Uniform(RD::UNIFORM_TYPE_TEXTURE, 42, p_key.screen_rad);
+		idx++; // Persistent local fog UBO.
+		rp_uniform_template[idx++] = RD::Uniform(RD::UNIFORM_TYPE_TEXTURE, 49, p_key.fog_terrain);
 		rp_uniform_template[idx++] = RD::Uniform(RD::UNIFORM_TYPE_TEXTURE, 47, p_key.cloud_plate);
 	}
 
@@ -1604,7 +1618,16 @@ RenderAngeUnified::TileLightFeatures RenderAngeUnified::_build_unified_lighting_
 			p_render_data->scene_data->z_far,
 			scratch_zbin_entries.ptr(),
 			scratch_zbin_entries.size(),
+			*p_render_data->fog_volumes,
 			active_ubo_cpu);
+
+	if (rb->get_atmosphere_terrain().is_valid() && rd->texture_is_valid(rb->get_atmosphere_terrain())) {
+		const auto rect = rb->get_atmosphere_terrain_rect();
+		for (int i = 0; i < 4; ++i) active_ubo_cpu.fog_terrain_rect[i] = rect[i];
+		const auto heights = rb->get_atmosphere_height_range();
+		active_ubo_cpu.fog_terrain_heights[0] = heights.x;
+		active_ubo_cpu.fog_terrain_heights[1] = heights.y;
+	}
 
 	// 2. Collect Skinned Character Capsules (<= 16) for Grounded Shoe/Foot Ambient AO:
 	uint32_t capsule_count = 0;
@@ -1717,6 +1740,20 @@ RenderAngeUnified::TileLightFeatures RenderAngeUnified::_build_unified_lighting_
 	world_probe_gain = quality.world_bounce ? active_ubo_cpu.gi_params0[0] : 0.0f;
 
 	rd->buffer_update(unified_params_ubo, 0, sizeof(AngeUnifiedParamsUBO), &active_ubo_cpu);
+	if (zbin_light_grid.get_fog_count()) {
+		RID sky_irradiance;
+		Color fog_ambient = flat_ambient;
+		if (is_environment(p_render_data->environment)) {
+			const auto source = environment_get_ambient_source(p_render_data->environment);
+			if (source == RSE::ENV_AMBIENT_SOURCE_SKY || (source == RSE::ENV_AMBIENT_SOURCE_BG && environment_get_background(p_render_data->environment) == RSE::ENV_BG_SKY)) {
+				sky_irradiance = RendererRD::PhysicalSkyView::get_singleton()->get_distant_irradiance(environment_get_sky(p_render_data->environment));
+				if (sky_irradiance.is_valid()) fog_ambient = Color(0, 0, 0);
+			}
+		}
+		if (sky_irradiance.is_null()) sky_irradiance = RendererRD::TextureStorage::get_singleton()->texture_rd_get_default(RendererRD::TextureStorage::DEFAULT_RD_TEXTURE_BLACK);
+		hybrid_gi.light_local_fog(zbin_light_grid.get_fog_ubo(), zbin_light_grid.get_fog_count(), active_ubo_cpu,
+				sun_illuminance, fog_ambient, sky_irradiance, enable_gi);
+	}
 	return lights;
 }
 
@@ -2149,6 +2186,9 @@ void RenderAngeUnified::_render_scene(RenderDataRD *p_render_data, const Color &
 	} else {
 		// Primary Unified On-Chip Multi-Subpass Pipeline (with native 5-subpass FloraTileVis fusion when active):
 
+		static const bool profile = OS::get_singleton()->get_environment("ANGE_GPU_PASS_PROFILE") == "1";
+		const char *pass_profile = use_flora_tile_vis && !flora_desktop_compute ? "UnifiedMain5" : "UnifiedMain";
+		if (profile) RD::get_singleton()->capture_timestamp(String(pass_profile) + "/begin");
 		RID main_fb = rb_data->get_main_multipass_fb(use_raw_color, use_flora_tile_vis, flora_desktop_compute, flora_has_velocity);
 		RD::FramebufferFormatID main_fb_fmt = RD::get_singleton()->framebuffer_get_format(main_fb);
 
@@ -2256,6 +2296,7 @@ void RenderAngeUnified::_render_scene(RenderDataRD *p_render_data, const Color &
 			const bool native_height_fog = is_environment(p_render_data->environment) &&
 					RendererEnvironmentStorage::get_singleton()->environment_get_height_fog_data(p_render_data->environment).options[2] > 0.0f;
 			const Vector4 &ap = p_render_data->scene_data->aerial_perspective_parameters;
+			if (active_ubo_cpu.zbin_depth_params[3] > 0) tkey.view_features |= TILE_LOCAL_FOG_VOLUMES;
 			if (native_height_fog) {
 				tkey.view_features |= TILE_NATIVE_HEIGHT_FOG;
 				// Native height fog overrides legacy fog in tile_lighting_pass; dead-code eliminate legacy fog.
@@ -2304,7 +2345,7 @@ void RenderAngeUnified::_render_scene(RenderDataRD *p_render_data, const Color &
 			if (tile_spec.area_lights != SceneShaderAngeUnified::SHADER_COUNT_NONE) {
 				tile_variant |= TILE_SHADER_AREA_LIGHTS;
 			}
-			if ((tkey.view_features & (TILE_NATIVE_HEIGHT_FOG | TILE_AERIAL_PERSPECTIVE)) != 0u) {
+			if ((tkey.view_features & (TILE_NATIVE_HEIGHT_FOG | TILE_AERIAL_PERSPECTIVE | TILE_LOCAL_FOG_VOLUMES)) != 0u) {
 				tile_variant |= TILE_SHADER_NATIVE_FOG;
 			}
 			if ((tkey.view_features & TILE_WORLD_REFLECTIONS) != 0u) {
@@ -2340,6 +2381,7 @@ void RenderAngeUnified::_render_scene(RenderDataRD *p_render_data, const Color &
 			rb->get_flora_subpass_vis_callback().call(int64_t(draw_list), int64_t(main_fb_fmt), int64_t(RD::get_singleton()->draw_list_get_current_pass()), p_render_data);
 			RD::get_singleton()->draw_command_end_label();
 			RD::get_singleton()->draw_list_end();
+			if (profile) RD::get_singleton()->capture_timestamp(String(pass_profile) + "/end");
 
 			if (flora_has_velocity) {
 				RID mv_fb = rb_data->get_motion_vectors_fb();
@@ -2402,6 +2444,7 @@ void RenderAngeUnified::_render_scene(RenderDataRD *p_render_data, const Color &
 			}
 
 			RD::get_singleton()->draw_list_end();
+			if (profile) RD::get_singleton()->capture_timestamp(String(pass_profile) + "/end");
 		}
 	}
 

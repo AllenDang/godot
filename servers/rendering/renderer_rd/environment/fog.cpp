@@ -116,6 +116,33 @@ void Fog::fog_volume_set_size(RID p_fog_volume, const Vector3 &p_size) {
 	fog_volume->dependency.changed_notify(Dependency::DEPENDENCY_CHANGED_AABB);
 }
 
+bool Fog::fog_volume_is_local(RID p_volume) const {
+	const FogVolume *volume = fog_volume_owner.get_or_null(p_volume);
+	return volume && volume->local.density >= 0.0f;
+}
+
+void Fog::fog_volume_set_local_fog(RID p_volume, float p_density, float p_falloff, const Color &p_color, float p_softness, bool p_follow_terrain) {
+	FogVolume *volume = fog_volume_owner.get_or_null(p_volume);
+	ERR_FAIL_NULL(volume);
+	const bool bounds_changed = volume->local.density < 0 || (volume->local.density == 0) != (p_density == 0);
+	if (bounds_changed) volume->dependency.changed_notify(Dependency::DEPENDENCY_CHANGED_CULL_MASK);
+	volume->local = { p_color.srgb_to_linear(), p_density, p_falloff, p_softness, p_follow_terrain };
+	if (bounds_changed) volume->dependency.changed_notify(Dependency::DEPENDENCY_CHANGED_AABB);
+}
+
+bool Fog::get_visible_local_fog(RID p_instance, Transform3D &r_transform, bool &r_box, LocalFogParameters &r_params) const {
+	const FogVolumeInstance *instance = fog_volume_instance_owner.get_or_null(p_instance);
+	ERR_FAIL_NULL_V(instance, false);
+	const FogVolume *volume = fog_volume_owner.get_or_null(instance->volume);
+	if (volume->local.density <= 0.0f || !instance->active || instance->transform.basis.determinant() == 0) {
+		return false;
+	}
+	r_transform = instance->transform.scaled_local(volume->size * 0.5f);
+	r_box = volume->shape == RSE::FOG_VOLUME_SHAPE_BOX;
+	r_params = volume->local;
+	return true;
+}
+
 void Fog::fog_volume_set_material(RID p_fog_volume, RID p_material) {
 	FogVolume *fog_volume = fog_volume_owner.get_or_null(p_fog_volume);
 	ERR_FAIL_NULL(fog_volume);
@@ -139,6 +166,7 @@ RSE::FogVolumeShape Fog::fog_volume_get_shape(RID p_fog_volume) const {
 AABB Fog::fog_volume_get_aabb(RID p_fog_volume) const {
 	FogVolume *fog_volume = fog_volume_owner.get_or_null(p_fog_volume);
 	ERR_FAIL_NULL_V(fog_volume, AABB());
+	if (fog_volume->local.density == 0) return AABB();
 
 	switch (fog_volume->shape) {
 		case RSE::FOG_VOLUME_SHAPE_ELLIPSOID:

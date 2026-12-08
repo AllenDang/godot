@@ -63,6 +63,7 @@ String RenderSceneBuffersRD::get_flora_air_shader_source() {
 	if (RendererSceneRenderRD::get_singleton()->is_using_radiance_octmap_array()) {
 		defines = "#define USE_RADIANCE_OCTMAP_ARRAY\n";
 	}
+	if (OS::get_singleton()->get_current_rendering_method() == "ange_unified") defines += "#define FLORA_LOCAL_FOG\n";
 	return defines + flora_air_transport_inc_shader_glsl;
 }
 

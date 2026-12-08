@@ -5,6 +5,7 @@
 #pragma once
 
 #include "ange_unified_types.h"
+#include "core/templates/paged_array.h"
 #include "core/math/projection.h"
 #include "core/math/transform_3d.h"
 #include "servers/rendering/rendering_device.h"
@@ -29,7 +30,22 @@ public:
 	};
 
 private:
+	struct FogEntry {
+		LocalFogVolumeGPU volume;
+		Rect2i tiles;
+		float min_z;
+		bool operator<(const FogEntry &p_other) const;
+	};
+	LocalVector<FogEntry> fog_entries;
+	LocalVector<Rect2i> last_fog_tiles;
+	uint32_t last_fog_prefix[64] = {};
+	uint32_t fog_cols = 0, fog_rows = 0;
+	LocalVector<uint32_t> fog_masks;
+	RID fog_ubo;
 	RID storage_buffer;
+	void build_fog(const PagedArray<RID> &p_visible, const Projection &p_projection,
+			const Transform3D &p_view, const Size2i &p_size, uint32_t p_cols, uint32_t p_rows,
+			float p_near, float p_log_scale, float p_log_bias, bool p_reallocated);
 	uint32_t allocated_bytes = 0;
 	bool last_empty = false;
 	bool gpu_full_upload_needed = true;
@@ -52,8 +68,11 @@ public:
 			float p_z_far,
 			const LightEntry *p_lights,
 			uint32_t p_light_count,
+			const PagedArray<RID> &p_fog_volumes,
 			AngeUnifiedParamsUBO &r_ubo);
 
+	RID get_fog_ubo() const { return fog_ubo; }
+	uint32_t get_fog_count() const { return fog_entries.size(); }
 	_FORCE_INLINE_ RID get_buffer() const { return storage_buffer; }
 };
 

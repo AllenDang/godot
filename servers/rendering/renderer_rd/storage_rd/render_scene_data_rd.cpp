@@ -29,6 +29,7 @@
 /**************************************************************************/
 
 #include "render_scene_data_rd.h"
+#include "servers/rendering/renderer_rd/ange_unified/render_ange_unified.h"
 #include "servers/rendering/renderer_rd/environment/aerial_perspective.h"
 
 #include "servers/rendering/renderer_rd/renderer_scene_render_rd.h"
@@ -239,7 +240,6 @@ void RenderSceneDataRD::update_ubo(RID p_uniform_buffer, RSE::ViewportDebugDraw 
 		ubo.air.hfog_phase_and_mip[1] = -0.25f;
 		ubo.air.hfog_phase_and_mip[2] = MAX(ubo.height_fog.options[0], 0.75f);
 		ubo.air.hfog_phase_and_mip[3] = ubo.height_fog.density[3] + 600.0f;
-		ubo.height_fog_view[0] = cam_orthogonal ? 1.0f : 0.0f;
 		for (int i = 0; i < 4; i++) {
 			ubo.aerial_perspective[i] = aerial_perspective_parameters[i];
 		}
@@ -286,6 +286,7 @@ void RenderSceneDataRD::update_ubo(RID p_uniform_buffer, RSE::ViewportDebugDraw 
 		RendererRD::MaterialStorage::store_transform_3x3(old_capture_correction, ubo.sky_capture_old_xform);
 		RendererRD::MaterialStorage::store_transform_3x3(next_capture_correction, ubo.sky_capture_next_xform);
 	}
+	ubo.height_fog_view[0] = cam_orthogonal ? 1.0f : 0.0f;
 	if (p_camera_attributes.is_valid()) {
 		ubo.emissive_exposure_normalization = RSG::camera_attributes->camera_attributes_get_exposure_normalization_factor(p_camera_attributes);
 		ubo.IBL_exposure_normalization = 1.0;
@@ -360,9 +361,11 @@ void RenderSceneDataRD::update_ubo(RID p_uniform_buffer, RSE::ViewportDebugDraw 
 			UnifiedAirTransportGPU air;
 			float view[4], aerial_perspective[4], radiance_inverse_xform[12];
 			float capture_data[4], capture_fallback[4], old_xform[12], next_xform[12];
-			float depth[4], depth_color[4], sampling[4];
+			float depth[4], depth_color[4];
+			uint32_t light_grid[4];
+			float grid_depth[4], terrain_rect[4], terrain_heights[4], sampling[4];
 		};
-		static_assert(sizeof(FloraAirView) == 29 * 16);
+		static_assert(sizeof(FloraAirView) == 33 * 16);
 		FloraAirView f{};
 		f.height_fog = ubo.height_fog;
 		f.air = ubo.air;
@@ -386,6 +389,18 @@ void RenderSceneDataRD::update_ubo(RID p_uniform_buffer, RSE::ViewportDebugDraw 
 		f.sampling[1] = render_scene_render->get_roughness_layers() - 1;
 		f.sampling[2] = ubo.emissive_exposure_normalization;
 		f.sampling[3] = (ubo.flags & SCENE_DATA_FLAGS_USE_FOG) && render_scene_render->environment_get_fog_mode(p_env) == RSE::ENV_FOG_MODE_DEPTH;
+		RID grid, volumes, terrain, points;
+		if (auto *unified = RendererSceneRenderImplementation::RenderAngeUnified::get_singleton()) {
+			const auto &view = unified->get_view_params();
+			memcpy(f.light_grid, view.capsule_and_zbin_counts, sizeof(f.light_grid));
+			memcpy(f.grid_depth, view.zbin_depth_params, sizeof(f.grid_depth));
+			memcpy(f.terrain_rect, view.fog_terrain_rect, sizeof(f.terrain_rect));
+			memcpy(f.terrain_heights, view.fog_terrain_heights, sizeof(f.terrain_heights));
+			grid = unified->get_light_grid().get_buffer();
+			volumes = unified->get_light_grid().get_fog_ubo();
+			terrain = unified->fog_terrain_texture(p_flora_view);
+			points = RendererRD::LightStorage::get_singleton()->get_omni_light_buffer();
+		}
 		PackedByteArray params;
 		params.resize(sizeof(f));
 		memcpy(params.ptrw(), &f, sizeof(f));
@@ -394,7 +409,7 @@ void RenderSceneDataRD::update_ubo(RID p_uniform_buffer, RSE::ViewportDebugDraw 
 		}
 		RID next = p_env.is_valid() ? render_scene_render->get_sky()->sky_get_next_radiance_texture_rd(render_scene_render->environment_get_sky(p_env), false) : RID();
 		bool active = (f.height_fog.control[3] > 0 && f.height_fog.control[0] > 0 && f.height_fog.density[0] > 0) || f.sampling[3] > 0 || f.aerial_perspective[0] > 0;
-		p_flora_view->get_flora_air_callback().call(params, p_radiance, next.is_valid() ? next : p_radiance, RendererRD::AerialPerspective::get_singleton()->get_texture(0), cloud_plate_resources(p_env), active);
+		p_flora_view->get_flora_air_callback().call(params, p_radiance, next.is_valid() ? next : p_radiance, RendererRD::AerialPerspective::get_singleton()->get_texture(0), cloud_plate_resources(p_env), active || f.grid_depth[3] > 0, grid, volumes, terrain, points);
 	}
 
 	uniform_buffer = p_uniform_buffer;

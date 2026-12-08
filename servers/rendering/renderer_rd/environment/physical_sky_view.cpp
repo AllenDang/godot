@@ -383,6 +383,11 @@ Vector4 PhysicalSkyView::get_parameters(RID p_probe) const {
 	}
 	return Vector4();
 }
+RID PhysicalSkyView::get_distant_irradiance(RID p_sky) const {
+	const Descriptor *source = descriptors.getptr(p_sky);
+	return source && source->enabled && source->source.is_valid() ? source->source->get_distant_texture() : RID();
+}
+
 Dictionary PhysicalSkyView::get_status(RID p_sky) const {
 	Dictionary result;
 	const Descriptor *d = descriptors.getptr(p_sky);

@@ -77,6 +77,7 @@ private:
 		TILE_VOXEL_LOBE_C0 = 1u << 14,
 		TILE_SCREEN_GI = 1u << 15,
 		TILE_SKY_CAPTURE_BLEND = 1u << 16,
+		TILE_LOCAL_FOG_VOLUMES = 1u << 23,
 		TILE_CLOUD_SHADOW = 1u << 22,
 		TILE_NO_DEBUG_DISABLED = 1u << 17,
 	};
@@ -321,6 +322,7 @@ private:
 		RID shader_rd;
 		RID ap_tex[2];
 		RID cloud_plate;
+		RID fog_terrain;
 		RID scene_ubo;
 		RID inst_buf;
 		RID rad;
@@ -810,6 +812,9 @@ protected:
 	};
 
 public:
+	const ZBinLightGrid &get_light_grid() const { return zbin_light_grid; }
+	const AngeUnifiedParamsUBO &get_view_params() const { return active_ubo_cpu; }
+	RID fog_terrain_texture(const RenderSceneBuffersRD *p_buffers) const;
 	static RenderAngeUnified *get_singleton() { return singleton; }
 
 	virtual RID reflection_probe_create_framebuffer(RID p_color, RID p_depth) override;

@@ -224,6 +224,11 @@ void RealtimeHybridGI::free() {
 	}
 	pyramid_shader.version_free(pyramid_version);
 	denoise_shader.version_free(denoise_version);
+	if (fog_version.is_valid()) {
+		rd->free_rid(fog_pipeline);
+		fog_shader.version_free(fog_version);
+		fog_version = RID();
+	}
 	if (probe_shader_version.is_valid()) {
 		probe_shader.version_free(probe_shader_version);
 		probe_shader_version = RID();
@@ -876,6 +881,38 @@ void RealtimeHybridGI::update_world_and_screen_probes(
 	r_screen_history.filtered_camera = r_screen_history.camera;
 	r_screen_history.ping = dst;
 	r_screen_history.valid = true;
+}
+
+void RealtimeHybridGI::light_local_fog(RID p_volumes, uint32_t p_count, const AngeUnifiedParamsUBO &p_view,
+		const Color &p_sun, const Color &p_ambient, RID p_distant_sky, bool p_has_probes) {
+	if (!p_count) return;
+	RD *rd = RD::get_singleton();
+	if (fog_version.is_null()) {
+		fog_shader.initialize({ "" });
+		fog_version = fog_shader.version_create();
+		fog_pipeline = rd->compute_pipeline_create(fog_shader.version_get_shader(fog_version, 0));
+	}
+	struct alignas(16) Push {
+		float cascade[3][4];
+		float sun[4], ambient[4];
+	} pc{};
+	memcpy(pc.cascade, p_view.gi_cascade_origin_inv_step, sizeof(pc.cascade));
+	for (int i = 0; i < 3; ++i) {
+		pc.sun[i] = p_sun[i];
+		pc.ambient[i] = p_ambient[i];
+	}
+	pc.sun[3] = float(p_count);
+	pc.ambient[3] = p_has_probes && history_valid ? 1.0f : 0.0f;
+	RID set = UniformSetCacheRD::get_singleton()->get_cache(fog_shader.version_get_shader(fog_version, 0), 0,
+			RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 0, p_volumes),
+			RD::Uniform(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 1, Vector<RID>({ linear_sampler, get_irradiance_l0_texture() })),
+			RD::Uniform(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 2, Vector<RID>({ nearest_sampler, p_distant_sky })));
+	auto cl = rd->compute_list_begin();
+	rd->compute_list_bind_compute_pipeline(cl, fog_pipeline);
+	rd->compute_list_bind_uniform_set(cl, set, 0);
+	rd->compute_list_set_push_constant(cl, &pc, sizeof(pc));
+	rd->compute_list_dispatch(cl, 1, 1, 1);
+	rd->compute_list_end();
 }
 
 } // namespace RendererSceneRenderImplementation

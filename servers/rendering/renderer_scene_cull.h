@@ -372,6 +372,7 @@ public:
 		};
 
 		DynamicBVH indexers[INDEXER_MAX];
+		DynamicBVH local_fog; // Outside the flat geometry/visibility traversal.
 
 		RID self;
 

@@ -46,6 +46,15 @@ class ClusterBuilderRD;
 namespace RendererRD {
 
 class Fog : public RendererFog {
+public:
+	struct LocalFogParameters {
+		Color albedo;
+		float density = -1.0f; // A native volumetric fog material until configured as analytic fog.
+		float falloff = 0.0f;
+		float softness = 0.5f;
+		bool follow_terrain = false;
+	};
+
 private:
 	static Fog *singleton;
 
@@ -57,6 +66,7 @@ private:
 
 	struct FogVolume {
 		RID material;
+		LocalFogParameters local;
 		Vector3 size = Vector3(2, 2, 2);
 
 		RSE::FogVolumeShape shape = RSE::FOG_VOLUME_SHAPE_BOX;
@@ -257,6 +267,9 @@ public:
 
 	virtual void fog_volume_set_shape(RID p_fog_volume, RSE::FogVolumeShape p_shape) override;
 	virtual void fog_volume_set_size(RID p_fog_volume, const Vector3 &p_size) override;
+	bool fog_volume_is_local(RID p_volume) const override;
+	void fog_volume_set_local_fog(RID p_volume, float p_density, float p_falloff, const Color &p_color, float p_softness, bool p_follow_terrain) override;
+	bool get_visible_local_fog(RID p_instance, Transform3D &r_transform, bool &r_box, LocalFogParameters &r_params) const;
 	virtual void fog_volume_set_material(RID p_fog_volume, RID p_material) override;
 	virtual RSE::FogVolumeShape fog_volume_get_shape(RID p_fog_volume) const override;
 	RID fog_volume_get_material(RID p_fog_volume) const;
