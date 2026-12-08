@@ -2710,10 +2710,10 @@ Error gltf_yyjson_populate_state(
 								}
 							}
 							if (yyjson_val *cm_arr = yyjson_obj_get(acl_obj, "channelMasks"); cm_arr && yyjson_is_arr(cm_arr)) {
-								yyjson_arr_iter cit = yyjson_arr_iter_with(cm_arr);
-								yyjson_val *cv = nullptr;
-								while ((cv = yyjson_arr_iter_next(&cit)) != nullptr) {
-									anim->acl_data.channel_masks.push_back(uint8_t(yj_int(cv, 0)));
+								yyjson_arr_iter cmit = yyjson_arr_iter_with(cm_arr);
+								yyjson_val *cmv = nullptr;
+								while ((cmv = yyjson_arr_iter_next(&cmit)) != nullptr) {
+									anim->acl_data.channel_masks.push_back(uint8_t(yj_int(cmv, 0)));
 								}
 							}
 						}

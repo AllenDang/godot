@@ -1665,8 +1665,8 @@ int Animation::_find_acl_key(double p_time, FindMode p_find_mode, bool p_limit, 
 		k = p_backward ? int(Math::ceil(raw - CMP_EPSILON)) : int(Math::floor(raw + CMP_EPSILON));
 		k = CLAMP(k, 0, int(n - 1));
 	}
-	const double key_t = acl_data->get_sample_time(uint32_t(k));
-	if ((p_find_mode == FIND_MODE_APPROX && !Math::is_equal_approx(key_t, p_time)) || (p_find_mode == FIND_MODE_EXACT && key_t != p_time)) {
+	const double key_time = acl_data->get_sample_time(uint32_t(k));
+	if ((p_find_mode == FIND_MODE_APPROX && !Math::is_equal_approx(key_time, p_time)) || (p_find_mode == FIND_MODE_EXACT && key_time != p_time)) {
 		return -1;
 	}
 	return k;
