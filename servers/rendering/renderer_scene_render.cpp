@@ -30,10 +30,9 @@
 
 #include "renderer_scene_render.h"
 
-#include "renderer_rd/environment/atmosphere_shader_library.h"
-#include "renderer_rd/environment/sky_view_shader_library.h"
-
 #include "core/variant/typed_array.h"
+#include "servers/rendering/renderer_rd/environment/atmosphere_shader_library.h"
+#include "servers/rendering/renderer_rd/environment/sky_view_shader_library.h"
 
 /////////////////////////////////////////////////////////////////////////////
 // CameraData

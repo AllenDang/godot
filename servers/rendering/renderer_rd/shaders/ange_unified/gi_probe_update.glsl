@@ -39,15 +39,14 @@ float gi_hash13(vec3 p3) {
 
 // Precomputed (cos(2*pi*v_i), sin(2*pi*v_i)) for Van der Corput base-2 sequence i = 0..15.
 const vec2 kVdcDir16[16] = vec2[16](
-	vec2( 1.0000000,  0.0000000), vec2(-1.0000000,  0.0000000),
-	vec2( 0.0000000,  1.0000000), vec2( 0.0000000, -1.0000000),
-	vec2( 0.7071068,  0.7071068), vec2(-0.7071068, -0.7071068),
-	vec2(-0.7071068,  0.7071068), vec2( 0.7071068, -0.7071068),
-	vec2( 0.9238795,  0.3826834), vec2(-0.9238795, -0.3826834),
-	vec2(-0.3826834,  0.9238795), vec2( 0.3826834, -0.9238795),
-	vec2( 0.3826834,  0.9238795), vec2(-0.3826834, -0.9238795),
-	vec2(-0.9238795,  0.3826834), vec2( 0.9238795, -0.3826834)
-);
+		vec2(1.0000000, 0.0000000), vec2(-1.0000000, 0.0000000),
+		vec2(0.0000000, 1.0000000), vec2(0.0000000, -1.0000000),
+		vec2(0.7071068, 0.7071068), vec2(-0.7071068, -0.7071068),
+		vec2(-0.7071068, 0.7071068), vec2(0.7071068, -0.7071068),
+		vec2(0.9238795, 0.3826834), vec2(-0.9238795, -0.3826834),
+		vec2(-0.3826834, 0.9238795), vec2(0.3826834, -0.9238795),
+		vec2(0.3826834, 0.9238795), vec2(-0.3826834, -0.9238795),
+		vec2(-0.9238795, 0.3826834), vec2(0.9238795, -0.3826834));
 
 vec3 sample_prev_world_gi(vec3 world_p, int cascade) {
 	vec3 rel = (world_p - params.prev_cascade_origin_inv_step[cascade].xyz) * params.prev_cascade_origin_inv_step[cascade].w;
@@ -146,19 +145,19 @@ void main() {
 						float inv_dist = inversesqrt(max(dist2, 1e-8));
 						vec3 dir_from_surfel = to_probe * inv_dist;
 						float cos_emit = dot(surfel_normal, dir_from_surfel);
-					vec3 surfel_pos = probe_pos - to_probe;
-					vec3 surfel_albedo = textureLod(rsm_flux_tex, suv, 0.0).rgb;
-					float ndotl = max(dot(surfel_normal, params.sun_dir_and_rsm_valid.xyz), 0.0);
-					vec3 multi_bounce = sample_prev_world_gi(surfel_pos + surfel_normal * (spacing * 0.5), cascade);
-					float albedo_sat = max(max(surfel_albedo.r, surfel_albedo.g), surfel_albedo.b) - min(min(surfel_albedo.r, surfel_albedo.g), surfel_albedo.b);
-					float color_gain = mix(0.38, 1.45, clamp(albedo_sat * 1.45, 0.0, 1.0));
-					vec3 surfel_radiance = surfel_albedo * color_gain * (params.sun_color_and_hysteresis.rgb * ndotl + multi_bounce * 0.18) * (1.0 / 3.14159265);
-					// Strictly energy-conserving hemispherical form factor (16 * 0.022 = 0.352 <= 0.36):
-					float form_factor = min((cos_emit * ff_scale) / max(dist2, sp2_085), 0.022);
-					vec3 contrib = surfel_radiance * form_factor;
-					rsm_bounce += contrib;
-					// Incident light arrives FROM surfel (-dir_from_surfel points toward bright surfel):
-					accum_dir += (-dir_from_surfel) * dot(contrib, vec3(0.2126, 0.7152, 0.0722));
+						vec3 surfel_pos = probe_pos - to_probe;
+						vec3 surfel_albedo = textureLod(rsm_flux_tex, suv, 0.0).rgb;
+						float ndotl = max(dot(surfel_normal, params.sun_dir_and_rsm_valid.xyz), 0.0);
+						vec3 multi_bounce = sample_prev_world_gi(surfel_pos + surfel_normal * (spacing * 0.5), cascade);
+						float albedo_sat = max(max(surfel_albedo.r, surfel_albedo.g), surfel_albedo.b) - min(min(surfel_albedo.r, surfel_albedo.g), surfel_albedo.b);
+						float color_gain = mix(0.38, 1.45, clamp(albedo_sat * 1.45, 0.0, 1.0));
+						vec3 surfel_radiance = surfel_albedo * color_gain * (params.sun_color_and_hysteresis.rgb * ndotl + multi_bounce * 0.18) * (1.0 / 3.14159265);
+						// Strictly energy-conserving hemispherical form factor (16 * 0.022 = 0.352 <= 0.36):
+						float form_factor = min((cos_emit * ff_scale) / max(dist2, sp2_085), 0.022);
+						vec3 contrib = surfel_radiance * form_factor;
+						rsm_bounce += contrib;
+						// Incident light arrives FROM surfel (-dir_from_surfel points toward bright surfel):
+						accum_dir += (-dir_from_surfel) * dot(contrib, vec3(0.2126, 0.7152, 0.0722));
 					}
 				}
 			}

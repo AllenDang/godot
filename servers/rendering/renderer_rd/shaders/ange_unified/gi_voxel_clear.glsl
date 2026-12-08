@@ -18,7 +18,8 @@ layout(push_constant, std430) uniform ClearPC {
 	uint pad0;
 	uint pad1;
 	uint pad2;
-} pc;
+}
+pc;
 
 void main() {
 	if (pc.clear_bricks != 0u) {

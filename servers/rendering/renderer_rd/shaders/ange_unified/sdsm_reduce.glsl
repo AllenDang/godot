@@ -6,8 +6,13 @@
 
 layout(local_size_x = 8, local_size_y = 8) in;
 layout(set = 0, binding = 0) uniform sampler2D receiver_depth;
-layout(set = 0, binding = 1, std430) writeonly buffer ReceiverRanges { vec2 tiles[]; };
-layout(push_constant, std430) uniform Params { vec4 inverse_z; } params;
+layout(set = 0, binding = 1, std430) writeonly buffer ReceiverRanges {
+	vec2 tiles[];
+};
+layout(push_constant, std430) uniform Params {
+	vec4 inverse_z;
+}
+params;
 
 shared vec2 bounds[64];
 

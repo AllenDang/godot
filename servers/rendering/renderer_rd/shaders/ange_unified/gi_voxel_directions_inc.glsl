@@ -1,4 +1,4 @@
-// Eight world-anchored rotations decorrelate neighbouring probes at small
+// Eight world-anchored rotations decorrelate neighboring probes at small
 // emitters. Both gather and environment radiance use the exact same directions.
 struct SkyRay {
 	vec4 direction;

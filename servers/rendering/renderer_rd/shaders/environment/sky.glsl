@@ -92,7 +92,6 @@ layout(set = 0, binding = 2, std140) uniform SkySceneData {
 	vec4 height_fog_fallback;
 	vec4 height_fog_radiance;
 	vec4 physical_sky_view;
-
 }
 sky_scene_data;
 
@@ -181,35 +180,35 @@ vec4 volumetric_fog_process(vec2 screen_uv) {
 }
 
 vec3 height_fog_capture_sample(vec3 lookup_ray) {
- float border = sky_scene_data.height_fog_radiance.x;
- vec2 oct_uv = vec3_to_oct_with_border(sky_scene_data.height_fog_capture_old_xform * lookup_ray, vec2(border, 1.0 - 2.0 * border));
- float layer = sky_scene_data.height_fog.options.x * sky_scene_data.height_fog_capture.w;
- float blend = sky_scene_data.height_fog_capture.y;
+	float border = sky_scene_data.height_fog_radiance.x;
+	vec2 oct_uv = vec3_to_oct_with_border(sky_scene_data.height_fog_capture_old_xform * lookup_ray, vec2(border, 1.0 - 2.0 * border));
+	float layer = sky_scene_data.height_fog.options.x * sky_scene_data.height_fog_capture.w;
+	float blend = sky_scene_data.height_fog_capture.y;
 #ifdef HEIGHT_FOG_RADIANCE_ARRAY
- float low = floor(layer);
- float high = min(low + 1.0, sky_scene_data.height_fog_capture.w);
- float frac_layer = layer - low;
- vec3 old_color = textureLod(sampler2DArray(height_fog_radiance, SAMPLER_LINEAR_WITH_MIPMAPS_CLAMP), vec3(oct_uv, low), 0.0).rgb;
- if (frac_layer > 0.0) {
-  old_color = mix(old_color, textureLod(sampler2DArray(height_fog_radiance, SAMPLER_LINEAR_WITH_MIPMAPS_CLAMP), vec3(oct_uv, high), 0.0).rgb, frac_layer);
- }
- if (blend <= 0.0001) {
-  return old_color;
- }
- vec2 next_oct_uv = vec3_to_oct_with_border(sky_scene_data.height_fog_capture_next_xform * lookup_ray, vec2(border, 1.0 - 2.0 * border));
- vec3 next_color = textureLod(sampler2DArray(height_fog_radiance_next, SAMPLER_LINEAR_WITH_MIPMAPS_CLAMP), vec3(next_oct_uv, low), 0.0).rgb;
- if (frac_layer > 0.0) {
-  next_color = mix(next_color, textureLod(sampler2DArray(height_fog_radiance_next, SAMPLER_LINEAR_WITH_MIPMAPS_CLAMP), vec3(next_oct_uv, high), 0.0).rgb, frac_layer);
- }
+	float low = floor(layer);
+	float high = min(low + 1.0, sky_scene_data.height_fog_capture.w);
+	float frac_layer = layer - low;
+	vec3 old_color = textureLod(sampler2DArray(height_fog_radiance, SAMPLER_LINEAR_WITH_MIPMAPS_CLAMP), vec3(oct_uv, low), 0.0).rgb;
+	if (frac_layer > 0.0) {
+		old_color = mix(old_color, textureLod(sampler2DArray(height_fog_radiance, SAMPLER_LINEAR_WITH_MIPMAPS_CLAMP), vec3(oct_uv, high), 0.0).rgb, frac_layer);
+	}
+	if (blend <= 0.0001) {
+		return old_color;
+	}
+	vec2 next_oct_uv = vec3_to_oct_with_border(sky_scene_data.height_fog_capture_next_xform * lookup_ray, vec2(border, 1.0 - 2.0 * border));
+	vec3 next_color = textureLod(sampler2DArray(height_fog_radiance_next, SAMPLER_LINEAR_WITH_MIPMAPS_CLAMP), vec3(next_oct_uv, low), 0.0).rgb;
+	if (frac_layer > 0.0) {
+		next_color = mix(next_color, textureLod(sampler2DArray(height_fog_radiance_next, SAMPLER_LINEAR_WITH_MIPMAPS_CLAMP), vec3(next_oct_uv, high), 0.0).rgb, frac_layer);
+	}
 #else
- vec3 old_color = textureLod(sampler2D(height_fog_radiance, SAMPLER_LINEAR_WITH_MIPMAPS_CLAMP), oct_uv, layer).rgb;
- if (blend <= 0.0001) {
-  return old_color;
- }
- vec2 next_oct_uv = vec3_to_oct_with_border(sky_scene_data.height_fog_capture_next_xform * lookup_ray, vec2(border, 1.0 - 2.0 * border));
- vec3 next_color = textureLod(sampler2D(height_fog_radiance_next, SAMPLER_LINEAR_WITH_MIPMAPS_CLAMP), next_oct_uv, layer).rgb;
+	vec3 old_color = textureLod(sampler2D(height_fog_radiance, SAMPLER_LINEAR_WITH_MIPMAPS_CLAMP), oct_uv, layer).rgb;
+	if (blend <= 0.0001) {
+		return old_color;
+	}
+	vec2 next_oct_uv = vec3_to_oct_with_border(sky_scene_data.height_fog_capture_next_xform * lookup_ray, vec2(border, 1.0 - 2.0 * border));
+	vec3 next_color = textureLod(sampler2D(height_fog_radiance_next, SAMPLER_LINEAR_WITH_MIPMAPS_CLAMP), next_oct_uv, layer).rgb;
 #endif
- return mix(old_color, next_color, blend);
+	return mix(old_color, next_color, blend);
 }
 
 vec4 fog_process(vec3 view, vec3 sky_color) {
@@ -377,26 +376,29 @@ void main() {
 #if !defined(DISABLE_FOG) && !defined(USE_CUBEMAP_PASS)
 
 	// Draw "fixed" fog before volumetric fog to ensure volumetric fog can appear in front of the sky.
- if (sky_scene_data.height_fog.options.z > 0.0) {
+	if (sky_scene_data.height_fog.options.z > 0.0) {
 #if !defined(USE_HALF_RES_PASS) && !defined(USE_QUARTER_RES_PASS)
-  bool capture_ready = sky_scene_data.height_fog_view.y == 0.0 && sky_scene_data.height_fog_view.z > 0.0;
+		bool capture_ready = sky_scene_data.height_fog_view.y == 0.0 && sky_scene_data.height_fog_view.z > 0.0;
 #ifdef USE_CUBEMAP_PASS
-  capture_ready = false;
+		capture_ready = false;
 #endif
-  vec3 capture_color = capture_ready && sky_scene_data.height_fog.source.w > 0.0 ? height_fog_capture_sample(cube_normal) : vec3(0.0);
-  vec4 native_fog = height_fog_integrate(sky_scene_data.height_fog, height_fog_origin, height_fog_world_ray, 0.0, true, capture_color, capture_ready);
-  frag_color.rgb = frag_color.rgb * native_fog.a + native_fog.rgb * sky_scene_data.height_fog_view.w;
-  if (sky_scene_data.height_fog.options.y == 1.0) { frag_color.rgb = vec3(native_fog.a); }
-  else if (sky_scene_data.height_fog.options.y == 2.0) { frag_color.rgb = native_fog.rgb; }
+		vec3 capture_color = capture_ready && sky_scene_data.height_fog.source.w > 0.0 ? height_fog_capture_sample(cube_normal) : vec3(0.0);
+		vec4 native_fog = height_fog_integrate(sky_scene_data.height_fog, height_fog_origin, height_fog_world_ray, 0.0, true, capture_color, capture_ready);
+		frag_color.rgb = frag_color.rgb * native_fog.a + native_fog.rgb * sky_scene_data.height_fog_view.w;
+		if (sky_scene_data.height_fog.options.y == 1.0) {
+			frag_color.rgb = vec3(native_fog.a);
+		} else if (sky_scene_data.height_fog.options.y == 2.0) {
+			frag_color.rgb = native_fog.rgb;
+		}
 #endif
- } else if (sky_scene_data.fog_enabled && sky_scene_data.fog_sky_affect > 1e-4) {
-  vec4 fog = fog_process(cube_normal, frag_color.rgb);
-  if (abs(sky_scene_data.fog_sky_affect - 1.0) < 1e-4) {
-   frag_color.rgb = fog.rgb;
-  } else {
-   frag_color.rgb = mix(frag_color.rgb, fog.rgb, fog.a * sky_scene_data.fog_sky_affect);
-  }
- }
+	} else if (sky_scene_data.fog_enabled && sky_scene_data.fog_sky_affect > 1e-4) {
+		vec4 fog = fog_process(cube_normal, frag_color.rgb);
+		if (abs(sky_scene_data.fog_sky_affect - 1.0) < 1e-4) {
+			frag_color.rgb = fog.rgb;
+		} else {
+			frag_color.rgb = mix(frag_color.rgb, fog.rgb, fog.a * sky_scene_data.fog_sky_affect);
+		}
+	}
 
 	if (sky_scene_data.volumetric_fog_enabled) {
 		vec4 fog = volumetric_fog_process(uv);

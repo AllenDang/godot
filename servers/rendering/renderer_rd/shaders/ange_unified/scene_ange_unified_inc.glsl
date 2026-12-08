@@ -553,7 +553,6 @@ bool ange_screen_gi_enabled() {
 }
 #endif
 
-
 layout(set = 1, binding = 32) uniform texture3D gi_irradiance_l0;
 layout(set = 1, binding = 33) uniform texture3D gi_direction_l1;
 layout(set = 1, binding = 34) uniform texture2D gi_screen_short_range;

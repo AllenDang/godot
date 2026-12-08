@@ -113,26 +113,28 @@ shared vec4 gi_first[INNER.x * INNER.y];
 shared hvec4 bent_first[INNER.x * INNER.y];
 
 #ifdef USE_DEPTH_GUIDE
-#define DO_TAP_P1(dx, dy, sw_val, do_sm) { \
-	ivec2 tq = clamp(origin + cp + ivec2(dx, dy), ivec2(0), hi); \
-	float w = tap_weight_fast(center, neg96_inv_z, texelFetch(surface_guide, tq, 0), sw_val); \
-	vec4 val = texelFetch(raw_gi, tq, 0); \
-	gi_sum += w * val; \
-	bent_sum += w * texelFetch(raw_bent, tq, 0); \
-	if (do_sm) { \
-		second_moment += w * val.rgb * val.rgb; \
-	} \
-	total += w; \
-}
+#define DO_TAP_P1(dx, dy, sw_val, do_sm)                                                          \
+	{                                                                                             \
+		ivec2 tq = clamp(origin + cp + ivec2(dx, dy), ivec2(0), hi);                              \
+		float w = tap_weight_fast(center, neg96_inv_z, texelFetch(surface_guide, tq, 0), sw_val); \
+		vec4 val = texelFetch(raw_gi, tq, 0);                                                     \
+		gi_sum += w * val;                                                                        \
+		bent_sum += w * texelFetch(raw_bent, tq, 0);                                              \
+		if (do_sm) {                                                                              \
+			second_moment += w * val.rgb * val.rgb;                                               \
+		}                                                                                         \
+		total += w;                                                                               \
+	}
 
-#define DO_TAP_P2(dx, dy, sw_val) { \
-	ivec2 tq = clamp(origin + local + 2 * ivec2(dx, dy), ivec2(0), hi); \
-	float w = tap_weight_fast(center, neg96_inv_z, texelFetch(surface_guide, tq, 0), sw_val); \
-	int tap = inner + 2 * ((dy) * INNER.x + (dx)); \
-	gi_sum += w * gi_first[tap]; \
-	bent_sum += w * vec4(bent_first[tap]); \
-	total += w; \
-}
+#define DO_TAP_P2(dx, dy, sw_val)                                                                 \
+	{                                                                                             \
+		ivec2 tq = clamp(origin + local + 2 * ivec2(dx, dy), ivec2(0), hi);                       \
+		float w = tap_weight_fast(center, neg96_inv_z, texelFetch(surface_guide, tq, 0), sw_val); \
+		int tap = inner + 2 * ((dy) * INNER.x + (dx));                                            \
+		gi_sum += w * gi_first[tap];                                                              \
+		bent_sum += w * vec4(bent_first[tap]);                                                    \
+		total += w;                                                                               \
+	}
 #else
 vec4 load_guide(ivec2 point) {
 	return guides[(point.y + 3) * SOURCE.x + point.x + 3];
@@ -186,10 +188,10 @@ void main() {
 			vec4 bent_sum = bent * 4.0;
 			vec3 second_moment = gi.rgb * gi.rgb * 4.0;
 			float total = 4.0;
-			DO_TAP_P1(-1, -1, 1.0, true) DO_TAP_P1(0, -1, 2.0, true) DO_TAP_P1(1, -1, 1.0, true)
-			DO_TAP_P1(-1,  0, 2.0, true)                             DO_TAP_P1(1,  0, 2.0, true)
-			DO_TAP_P1(-1,  1, 1.0, true) DO_TAP_P1(0,  1, 2.0, true) DO_TAP_P1(1,  1, 1.0, true)
-			float inv_total = 1.0 / total;
+			DO_TAP_P1(-1, -1, 1.0, true)
+			DO_TAP_P1(0, -1, 2.0, true) DO_TAP_P1(1, -1, 1.0, true)
+					DO_TAP_P1(-1, 0, 2.0, true) DO_TAP_P1(1, 0, 2.0, true)
+							DO_TAP_P1(-1, 1, 1.0, true) DO_TAP_P1(0, 1, 2.0, true) DO_TAP_P1(1, 1, 1.0, true) float inv_total = 1.0 / total;
 			gi = gi_sum * inv_total;
 			bent = bent_sum * inv_total;
 			sigma = sqrt(max(second_moment * inv_total - gi.rgb * gi.rgb, vec3(0.0)));
@@ -225,10 +227,10 @@ void main() {
 			vec4 bent_sum = bent * 4.0;
 			vec3 second_moment = vec3(0.0);
 			float total = 4.0;
-			DO_TAP_P1(-1, -1, 1.0, false) DO_TAP_P1(0, -1, 2.0, false) DO_TAP_P1(1, -1, 1.0, false)
-			DO_TAP_P1(-1,  0, 2.0, false)                              DO_TAP_P1(1,  0, 2.0, false)
-			DO_TAP_P1(-1,  1, 1.0, false) DO_TAP_P1(0,  1, 2.0, false) DO_TAP_P1(1,  1, 1.0, false)
-			float inv_total = 1.0 / total;
+			DO_TAP_P1(-1, -1, 1.0, false)
+			DO_TAP_P1(0, -1, 2.0, false) DO_TAP_P1(1, -1, 1.0, false)
+					DO_TAP_P1(-1, 0, 2.0, false) DO_TAP_P1(1, 0, 2.0, false)
+							DO_TAP_P1(-1, 1, 1.0, false) DO_TAP_P1(0, 1, 2.0, false) DO_TAP_P1(1, 1, 1.0, false) float inv_total = 1.0 / total;
 			gi = gi_sum * inv_total;
 			bent = bent_sum * inv_total;
 		}
@@ -313,9 +315,10 @@ void main() {
 			vec4 bent_sum = vec4(bent_first[inner]) * 4.0;
 			float total = 4.0;
 #ifdef USE_DEPTH_GUIDE
-			DO_TAP_P2(-1, -1, 1.0) DO_TAP_P2(0, -1, 2.0) DO_TAP_P2(1, -1, 1.0)
-			DO_TAP_P2(-1,  0, 2.0)                       DO_TAP_P2(1,  0, 2.0)
-			DO_TAP_P2(-1,  1, 1.0) DO_TAP_P2(0,  1, 2.0) DO_TAP_P2(1,  1, 1.0)
+			DO_TAP_P2(-1, -1, 1.0)
+			DO_TAP_P2(0, -1, 2.0) DO_TAP_P2(1, -1, 1.0)
+					DO_TAP_P2(-1, 0, 2.0) DO_TAP_P2(1, 0, 2.0)
+							DO_TAP_P2(-1, 1, 1.0) DO_TAP_P2(0, 1, 2.0) DO_TAP_P2(1, 1, 1.0)
 #else
 			[[unroll]] for (int y = -1; y <= 1; y++) {
 				[[unroll]] for (int x = -1; x <= 1; x++) {
@@ -331,7 +334,7 @@ void main() {
 				}
 			}
 #endif
-			float inv_total = 1.0 / total;
+									float inv_total = 1.0 / total;
 			gi = gi_sum * inv_total;
 			bent = bent_sum * inv_total;
 		} else {

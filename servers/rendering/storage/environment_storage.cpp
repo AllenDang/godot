@@ -28,9 +28,9 @@
 /* SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.                 */
 /**************************************************************************/
 
-#include "core/config/project_settings.h"
 #include "environment_storage.h"
 
+#include "core/config/project_settings.h"
 #include "core/os/os.h"
 #include "servers/rendering/renderer_rd/environment/atmosphere_shader_library.h"
 
@@ -936,8 +936,7 @@ Dictionary RendererEnvironmentStorage::environment_get_unified_lighting_state(RI
 	state[SNAME("screen_quality")] = tiers[settings.screen_quality];
 	int distribution = settings.cascade_distribution;
 	if (distribution < 0) {
-		distribution = bool(GLOBAL_GET("rendering/lights_and_shadows/directional_shadow/ange_unified_near_first")) ?
-				(bool(GLOBAL_GET("rendering/lights_and_shadows/directional_shadow/ange_unified_sdsm")) ? 2 : 1) : 0;
+		distribution = bool(GLOBAL_GET("rendering/lights_and_shadows/directional_shadow/ange_unified_near_first")) ? (bool(GLOBAL_GET("rendering/lights_and_shadows/directional_shadow/ange_unified_sdsm")) ? 2 : 1) : 0;
 	}
 	const char *distributions[] = { "regular", "near_first", "sdsm" };
 	state[SNAME("cascade_distribution")] = distributions[distribution];

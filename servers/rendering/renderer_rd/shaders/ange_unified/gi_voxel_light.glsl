@@ -11,7 +11,8 @@
 layout(local_size_x = 4, local_size_y = 4, local_size_z = 4) in;
 layout(set = 0, binding = 2, std430) restrict readonly buffer Lights {
 	VoxelLight data[];
-} lights;
+}
+lights;
 layout(set = 0, binding = 3, rgba16f) uniform writeonly image3D lit_faces;
 
 void main() {
@@ -81,7 +82,7 @@ void main() {
 			if (l.shape.w == 1.0) {
 				att *= 1.0 - pow(clamp((1.0 - cone) / max(1.0 - l.direction_cosine.w, 1e-5), 0.0, 1.0), l.shape.x);
 			} else if (l.shape.w == 2.0) {
-				// Projected solid angle of a finite rectangular source at the voxel centre.
+				// Projected solid angle of a finite rectangular source at the voxel center.
 				float area = 4.0 * l.shape.y * l.shape.z;
 				att *= cone * area * dist_sq / (dist_sq + area / 3.141593);
 			}
