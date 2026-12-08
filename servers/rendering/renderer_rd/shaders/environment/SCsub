@@ -14,7 +14,7 @@ if "RD_GLSL" in env["BUILDERS"]:
     env.Depends([f + ".gen.h" for f in glsl_files], gl_include_files + ["#glsl_builders.py"])
 
     flora_header = env.GLSL_HEADER("flora_air_transport_inc.glsl")
-    env.Depends(flora_header, ["height_fog_inc.glsl", "unified_air_transport_inc.glsl", "tile_local_fog_inc.glsl", "local_fog_volume_inc.glsl", "../light_data_inc.glsl", "sky_capture_sample_inc.glsl", "../oct_inc.glsl", "../directional_cloud_shadow_inc.glsl", "../hemioct_cloud_inc.glsl"])
+    env.Depends(flora_header, ["near_shaft_sample_inc.glsl", "height_fog_inc.glsl", "unified_air_transport_inc.glsl", "tile_local_fog_inc.glsl", "local_fog_volume_inc.glsl", "local_fog_density_inc.glsl", "../light_data_inc.glsl", "sky_capture_sample_inc.glsl", "../oct_inc.glsl", "../directional_cloud_shadow_inc.glsl", "../hemioct_cloud_inc.glsl"])
 
     # compile shaders
     for glsl_file in glsl_files:

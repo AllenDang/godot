@@ -76,7 +76,7 @@ struct ScreenGIHistory {
 struct ScreenGITextures {
 	RID short_range;
 	RID bent_normal;
-	RID linear_depth;
+	RID linear_depth, quarter_depth;
 	RID radiance;
 };
 

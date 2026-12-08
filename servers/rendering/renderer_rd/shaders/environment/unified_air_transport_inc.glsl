@@ -27,6 +27,17 @@ AirSegment air_compose(AirSegment near_air, AirSegment far_air) {
 			near_air.transmittance * far_air.transmittance);
 }
 
+vec3 near_volume_coord(vec2 uv, float d) {
+	float w = clamp(log2(max(0.5, d) / 0.5) / 7.5849625, 0.0, 1.0);
+	return vec3(uv, (clamp(w * 24.0 - 1.0, 0.0, 23.0) + 0.5) / 24.0);
+}
+AirSegment near_reconstruct(vec4 integrated, float analytic_t, float max_opacity, float d) {
+	// Before the first stored boundary the ratio converges to one at the eye.
+	float ratio = mix(1.0, integrated.a, clamp(d / 0.622455, 0.0, 1.0));
+	float t = clamp(analytic_t * ratio, 1.0 - max_opacity, 1.0);
+	return AirSegment(integrated.rgb * (1.0 - t), vec3(t));
+}
+
 vec3 ap_sample_coord(vec2 uv, float distance_m, float start_m) {
 	float span = 96000.0 - start_m;
 	float depth = clamp(distance_m - start_m, 0.0, span);

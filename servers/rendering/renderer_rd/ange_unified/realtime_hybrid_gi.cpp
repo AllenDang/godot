@@ -805,6 +805,7 @@ void RealtimeHybridGI::update_world_and_screen_probes(
 		}
 	}
 	r_screen.linear_depth = rc.depth_mip[dst][0];
+	r_screen.quarter_depth = rc.depth_mip[dst][1];
 	r_screen.radiance = radiance ? rc.radiance_tex : RID();
 	if (!screen_trace) {
 		r_screen_history.valid = false;

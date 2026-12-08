@@ -29,6 +29,7 @@
 /**************************************************************************/
 
 #include "render_scene_data_rd.h"
+#include "servers/rendering/renderer_rd/ange_unified/near_volumetric_fog.h"
 #include "servers/rendering/renderer_rd/environment/hemioct_cloud_cache.h"
 #include "servers/rendering/renderer_rd/ange_unified/render_ange_unified.h"
 #include "servers/rendering/renderer_rd/environment/aerial_perspective.h"
@@ -241,6 +242,10 @@ void RenderSceneDataRD::update_ubo(RID p_uniform_buffer, RSE::ViewportDebugDraw 
 		for (int axis = 0; axis < 3; ++axis) {
 			ubo.air.cloud_shadow_origin_and_rect[axis] += cam_transform.origin[axis];
 		}
+		ubo.air.froxel_params[0] = NearVolumetricFog::mode(p_flora_view);
+		ubo.air.froxel_params[1] = 96.0f;
+		ubo.air.froxel_params[2] = 1.0f / 7.5849625f;
+		ubo.air.froxel_params[3] = 24.0f;
 		ubo.height_fog = RendererEnvironmentStorage::get_singleton()->environment_get_height_fog_data(p_env);
 		auto *ap = RendererRD::AerialPerspective::get_singleton();
 		const Vector4 spectral = ap ? ap->get_extinction_and_start(p_env) : Vector4(1, 1, 1, 32);
@@ -418,7 +423,7 @@ void RenderSceneDataRD::update_ubo(RID p_uniform_buffer, RSE::ViewportDebugDraw 
 		}
 		RID next = p_env.is_valid() ? render_scene_render->get_sky()->sky_get_next_radiance_texture_rd(render_scene_render->environment_get_sky(p_env), false) : RID();
 		bool active = (f.height_fog.control[3] > 0 && f.height_fog.control[0] > 0 && f.height_fog.density[0] > 0) || f.sampling[3] > 0 || f.aerial_perspective[0] > 0;
-		p_flora_view->get_flora_air_callback().call(params, p_radiance, next.is_valid() ? next : p_radiance, RendererRD::AerialPerspective::get_singleton()->get_texture(0), cloud_plate_resources(p_env), active || f.grid_depth[3] > 0, grid, volumes, terrain, points);
+		p_flora_view->get_flora_air_callback().call(params, p_radiance, next.is_valid() ? next : p_radiance, RendererRD::AerialPerspective::get_singleton()->get_texture(0), cloud_plate_resources(p_env), active || f.grid_depth[3] > 0 || f.air.froxel_params[0] > 0, grid, volumes, terrain, points, NearVolumetricFog::texture(p_flora_view, false), NearVolumetricFog::texture(p_flora_view, true));
 	}
 
 	uniform_buffer = p_uniform_buffer;

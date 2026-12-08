@@ -173,6 +173,7 @@ public:
 			float height_fog_capture[4]; // managed, shared blend, old complete, roughness layers
 			float height_fog_fallback[4];
 			float height_fog_radiance[4]; // border, reserved
+			float fog_grid[4], fog_terrain[4], fog_heights[4];
 			float physical_sky_view[4]; // active, ready, capture altitude km, reserved
 		};
 
@@ -200,7 +201,7 @@ public:
 		RID fog_only_texture_uniform_set;
 		RID fog_only_texture_multiview_uniform_set;
 
-		RID get_fog_only_texture_uniform_set(RID p_default_shader_rd, bool p_is_multiview);
+		RID get_fog_only_texture_uniform_set(RID p_default_shader_rd, bool p_is_multiview, RenderSceneBuffersRD *p_buffers);
 	} sky_scene_state;
 
 	struct ReflectionData {

@@ -3088,6 +3088,7 @@ void RenderingServer::_bind_methods() {
 	ClassDB::bind_method(D_METHOD("environment_set_unified_lighting", "env", "options"), &RenderingServer::environment_set_unified_lighting);
 	ClassDB::bind_method(D_METHOD("environment_set_ssao", "env", "enable", "radius", "intensity", "power", "detail", "horizon", "sharpness", "light_affect", "ao_channel_affect"), &RenderingServer::environment_set_ssao);
 	ClassDB::bind_method(D_METHOD("environment_set_sky_artistic_grading", "env", "zenith_tint", "horizon_tint", "sun_azimuth_tint", "horizon_power"), &RenderingServer::environment_set_sky_artistic_grading);
+	ClassDB::bind_method(D_METHOD("environment_set_volumetric_light_mode", "env", "mode", "intensity", "temporal_weight"), &RenderingServer::environment_set_volumetric_light_mode);
 	ClassDB::bind_method(D_METHOD("environment_set_dynamic_clouds", "env", "mode", "weather_or_plate_tex", "shape_params", "wind_and_shadow_params"), &RenderingServer::environment_set_dynamic_clouds);
 	ClassDB::bind_method(D_METHOD("environment_set_height_fog_state", "env", "state"), &RenderingServer::environment_set_height_fog_state);
 	ClassDB::bind_method(D_METHOD("environment_get_height_fog_state", "env"), &RenderingServer::environment_get_height_fog_state);

@@ -398,6 +398,10 @@ void RendererSceneRender::environment_set_sky_artistic_grading(RID p_env, Vector
 	environment_storage.environment_set_sky_artistic_grading(p_env, p_zenith_tint, p_horizon_tint, p_sun_azimuth_tint, p_horizon_power);
 }
 
+void RendererSceneRender::environment_set_volumetric_light_mode(RID p_env, int p_mode, float p_intensity, float p_temporal_weight) {
+	environment_storage.environment_set_volumetric_light_mode(p_env, p_mode, p_intensity, p_temporal_weight);
+}
+
 void RendererSceneRender::environment_set_dynamic_clouds(RID p_env, int p_mode, RID p_weather_or_plate_tex, Vector4 p_shape_params, Vector4 p_wind_and_shadow_params) {
 	environment_storage.environment_set_dynamic_clouds(p_env, p_mode, p_weather_or_plate_tex, p_shape_params, p_wind_and_shadow_params);
 }

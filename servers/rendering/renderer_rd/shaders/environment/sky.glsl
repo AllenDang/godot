@@ -91,6 +91,7 @@ layout(set = 0, binding = 2, std140) uniform SkySceneData {
 	vec4 height_fog_capture;
 	vec4 height_fog_fallback;
 	vec4 height_fog_radiance;
+	vec4 fog_grid, fog_terrain, fog_heights;
 	vec4 physical_sky_view;
 
 }
@@ -117,6 +118,29 @@ layout(set = 1, binding = 0, std140) uniform MaterialUniforms {
 
 layout(set = 2, binding = 0) uniform texture2D radiance;
 #include "../hemioct_cloud_inc.glsl"
+layout(set=2,binding=7) uniform texture3D sky_near_volume;
+layout(set=2,binding=8) uniform texture2D sky_shafts;
+#include "local_fog_volume_inc.glsl"
+layout(set=2,binding=9,std430) readonly buffer SkyFogTiles { uint data[]; } sky_grid;
+layout(set=2,binding=10,std430) readonly buffer SkyFogVolumes { LocalFogVolumeGPU data[]; } sky_volumes;
+layout(set=2,binding=11) uniform texture2D sky_terrain;
+#define LFV_TERRAIN(uv) textureLod(sampler2D(sky_terrain,SAMPLER_LINEAR_CLAMP),uv,0.0).r
+#include "local_fog_column_inc.glsl"
+#undef LFV_TERRAIN
+float sky_local_tau(vec3 origin, vec3 ray) {
+	uvec2 grid = uvec2(sky_scene_data.fog_grid.xy);
+	uvec2 xy = min(uvec2(gl_FragCoord.xy) / 16u, grid-1u);
+	uint addr = 320u + 4u*grid.x*grid.y + 2u*(xy.y*grid.x+xy.x);
+	float tau=0.0;
+	for (uint w=0u; w<2u; ++w) {
+		uint bits=sky_grid.data[addr+w];
+		while (bits!=0u) {
+			uint index=32u*w+uint(findLSB(bits)); bits &= bits-1u;
+			tau+=volume_column_tau(sky_volumes.data[index],origin,ray,96.0,sky_scene_data.fog_terrain,sky_scene_data.fog_heights.xy);
+		}
+	}
+	return tau;
+}
 layout(set=2,binding=6) uniform texture2D cloud_cache_octmap;
 layout(set = 2, binding = 5) uniform texture2D physical_sky_view_lut;
 #ifdef USE_CUBEMAP_PASS
@@ -285,7 +309,7 @@ void main() {
 #endif
 	// Physical fog follows the camera projection, independently of the artwork's
 	// custom sky FOV above. Two finite depths also support infinite far planes.
-	if (sky_scene_data.dynamic_clouds != 0u || sky_scene_data.height_fog.options.z > 0.0) {
+	if (sky_scene_data.dynamic_clouds != 0u || sky_scene_data.height_fog.options.z > 0.0 || sky_scene_data.height_fog_radiance.y == 2.0) {
 #ifdef USE_MULTIVIEW
 		mat4 fog_inverse_projection = sky_scene_data.view_inv_projections[ViewIndex];
 		vec4 fog_near_h = fog_inverse_projection * vec4(uv_interp, 1.0, 1.0);
@@ -381,25 +405,40 @@ void main() {
 #if !defined(DISABLE_FOG) && !defined(USE_CUBEMAP_PASS)
 
 	// Draw "fixed" fog before volumetric fog to ensure volumetric fog can appear in front of the sky.
- if (sky_scene_data.height_fog.options.z > 0.0) {
-#if !defined(USE_HALF_RES_PASS) && !defined(USE_QUARTER_RES_PASS)
-  bool capture_ready = sky_scene_data.height_fog_view.y == 0.0 && sky_scene_data.height_fog_view.z > 0.0;
-#ifdef USE_CUBEMAP_PASS
-  capture_ready = false;
-#endif
-  vec3 capture_color = capture_ready && sky_scene_data.height_fog.source.w > 0.0 ? height_fog_capture_sample(cube_normal) : vec3(0.0);
-  vec4 native_fog = height_fog_integrate(sky_scene_data.height_fog, height_fog_origin, height_fog_world_ray, 0.0, true, capture_color, capture_ready);
-  frag_color.rgb = frag_color.rgb * native_fog.a + native_fog.rgb * sky_scene_data.height_fog_view.w;
-  if (sky_scene_data.height_fog.options.y == 1.0) { frag_color.rgb = vec3(native_fog.a); }
-  else if (sky_scene_data.height_fog.options.y == 2.0) { frag_color.rgb = native_fog.rgb; }
-#endif
- } else if (sky_scene_data.fog_enabled && sky_scene_data.fog_sky_affect > 1e-4) {
+ if (sky_scene_data.height_fog.options.z == 0.0 && sky_scene_data.fog_enabled && sky_scene_data.fog_sky_affect > 1e-4) {
   vec4 fog = fog_process(cube_normal, frag_color.rgb);
   if (abs(sky_scene_data.fog_sky_affect - 1.0) < 1e-4) {
    frag_color.rgb = fog.rgb;
   } else {
    frag_color.rgb = mix(frag_color.rgb, fog.rgb, fog.a * sky_scene_data.fog_sky_affect);
   }
+ }
+ bool local_near = sky_scene_data.height_fog_radiance.y == 2.0 && sky_scene_data.fog_grid.z > 0.0;
+ if (sky_scene_data.height_fog.options.z > 0.0 || local_near) {
+#if !defined(USE_HALF_RES_PASS) && !defined(USE_QUARTER_RES_PASS)
+  bool capture_ready = sky_scene_data.height_fog_view.y == 0.0 && sky_scene_data.height_fog_view.z > 0.0;
+#ifdef USE_CUBEMAP_PASS
+  capture_ready = false;
+#endif
+  vec3 capture_color = capture_ready && sky_scene_data.height_fog.source.w > 0.0 ? height_fog_capture_sample(cube_normal) : vec3(0.0);
+  HeightFogData fog = sky_scene_data.height_fog;
+  float near_mode = sky_scene_data.height_fog_radiance.y;
+  if (near_mode == 1.0) fog.color0.rgb *= textureLod(sampler2D(sky_shafts,SAMPLER_LINEAR_CLAMP),uv,0.0).r;
+  if (near_mode == 2.0) fog.density.w = max(fog.density.w,96.0);
+  vec4 native_fog = height_fog_integrate(fog, height_fog_origin, height_fog_world_ray, 0.0, true, capture_color, capture_ready);
+  if (near_mode == 2.0) {
+    float near_tau=0.0, log_tau;
+    if (fog.control.w>0.0) height_fog_eval_tau(sky_scene_data.height_fog,height_fog_origin,height_fog_world_ray,96.0,false,near_tau,log_tau);
+    if (local_near) near_tau+=sky_local_tau(height_fog_origin,height_fog_world_ray);
+    float near_t=exp(-near_tau);
+    vec4 sample_value=textureLod(sampler3D(sky_near_volume,SAMPLER_LINEAR_CLAMP),near_volume_coord(uv,96.0),0.0);
+    AirSegment air=air_compose(near_reconstruct(sample_value,near_t,fog.control.w>0.0?fog.control.x:1.0,96.0),air_from_fog(native_fog));
+    native_fog=vec4(air.inscatter,air.transmittance.r);
+  }
+  frag_color.rgb = frag_color.rgb * native_fog.a + native_fog.rgb * sky_scene_data.height_fog_view.w;
+  if (sky_scene_data.height_fog.options.y == 1.0) { frag_color.rgb = vec3(native_fog.a); }
+  else if (sky_scene_data.height_fog.options.y == 2.0) { frag_color.rgb = native_fog.rgb; }
+#endif
  }
 
 	if (sky_scene_data.volumetric_fog_enabled) {

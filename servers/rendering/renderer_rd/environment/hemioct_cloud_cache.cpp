@@ -33,6 +33,18 @@ RID make_texture(uint32_t size, bool volume, RD::DataFormat format) {
 	return RD::get_singleton()->texture_create(f, RD::TextureView());
 }
 
+void fill_source(int i, RID texture) {
+	auto &p = *programs;
+	RD *rd = RD::get_singleton();
+	RID set = UniformSetCacheRD::get_singleton()->get_cache(p.shader.version_get_shader(p.version, i), 0,
+			RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 0, texture));
+	auto cl = rd->compute_list_begin();
+	rd->compute_list_bind_compute_pipeline(cl, p.pipelines[i]);
+	rd->compute_list_bind_uniform_set(cl, set, 0);
+	rd->compute_list_dispatch(cl, i == 0 ? 8 : 32, i == 0 ? 8 : 32, i == 0 ? 8 : 1);
+	rd->compute_list_end();
+}
+
 void initialize() {
 	programs = memnew(Programs);
 	auto &p = *programs;
@@ -43,20 +55,11 @@ void initialize() {
 		p.pipelines[i] = rd->compute_pipeline_create(p.shader.version_get_shader(p.version, i));
 	}
 	p.noise = make_texture(32, true, RD::DATA_FORMAT_R8_UNORM);
-	p.weather = make_texture(256, false, RD::DATA_FORMAT_R8G8B8A8_UNORM);
 	RD::SamplerState s;
 	s.mag_filter = s.min_filter = RD::SAMPLER_FILTER_LINEAR;
 	s.repeat_u = s.repeat_v = s.repeat_w = RD::SAMPLER_REPEAT_MODE_REPEAT;
 	p.sampler = rd->sampler_create(s);
-	for (int i = 0; i < 2; ++i) {
-		RID set = UniformSetCacheRD::get_singleton()->get_cache(p.shader.version_get_shader(p.version, i), 0,
-				RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 0, i == 0 ? p.noise : p.weather));
-		auto cl = rd->compute_list_begin();
-		rd->compute_list_bind_compute_pipeline(cl, p.pipelines[i]);
-		rd->compute_list_bind_uniform_set(cl, set, 0);
-		rd->compute_list_dispatch(cl, i == 0 ? 8 : 32, i == 0 ? 8 : 32, i == 0 ? 8 : 1);
-		rd->compute_list_end();
-	}
+	fill_source(0, p.noise);
 }
 } // namespace
 
@@ -125,6 +128,10 @@ void update(RID env, const Vector3 &eye, const Vector3 &forward, const Vector3 &
 	pc.sweep[2] = index / period;
 	pc.sweep[3] = warm ? 4 : (period == 4 ? 8 : 12);
 	auto &p = *programs;
+	if (cfg.texture.is_null() && p.weather.is_null()) {
+		p.weather = make_texture(256, false, RD::DATA_FORMAT_R8G8B8A8_UNORM);
+		fill_source(1, p.weather);
+	}
 	RID envelope = cfg.texture.is_valid() ? RendererRD::TextureStorage::get_singleton()->texture_get_rd_texture(cfg.texture, false) : p.weather;
 	RID set = UniformSetCacheRD::get_singleton()->get_cache(p.shader.version_get_shader(p.version, 2), 0,
 			RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 0, c.octmap),
@@ -156,7 +163,8 @@ RID texture(RID env) {
 	return c ? c->octmap : RID();
 }
 RID erosion_texture() {
-	return programs ? programs->noise : RID();
+	if (!programs) initialize();
+	return programs->noise;
 }
 Vector3 origin(RID env) {
 	const Cache *c = caches.getptr(env);
@@ -192,7 +200,7 @@ void shutdown() {
 	}
 	p.shader.version_free(p.version);
 	for (RID id : { p.sampler, p.weather, p.noise }) {
-		rd->free_rid(id);
+		if (id.is_valid()) rd->free_rid(id);
 	}
 	memdelete(programs);
 	programs = nullptr;

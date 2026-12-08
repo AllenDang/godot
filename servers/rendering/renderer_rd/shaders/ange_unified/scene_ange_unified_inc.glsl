@@ -517,6 +517,7 @@ const uint TILE_SDSM_ACTIVE = 1u << 12;
 const uint TILE_WORLD_GI = 1u << 13;
 const uint TILE_VOXEL_LOBE_C0 = 1u << 14;
 const uint TILE_SCREEN_GI = 1u << 15;
+const uint TILE_NEAR_VOLUMETRIC = 1u << 24;
 const uint TILE_LOCAL_FOG_VOLUMES = 1u << 23;
 const uint TILE_CLOUD_SHADOW = 1u << 22;
 const uint TILE_SKY_CAPTURE_BLEND = 1u << 16;
@@ -576,6 +577,8 @@ zbin_grid;
 
 #include "../environment/local_fog_volume_inc.glsl"
 layout(set=1,binding=48,std140) uniform LocalFogVolumes { LocalFogVolumeGPU volumes[64]; } lfv;
+layout(set=1,binding=50) uniform texture3D near_fog_volume;
+layout(set=1,binding=51) uniform texture2D near_fog_shafts;
 layout(set=1,binding=49) uniform texture2D local_fog_terrain;
 
 layout(set = 1, binding = 36) uniform texture2D prev_depth_pyramid;

@@ -9,6 +9,7 @@
 #include "core/templates/paged_allocator.h"
 #include "kulla_conty_lut.h"
 #include "realtime_hybrid_gi.h"
+#include "near_volumetric_fog.h"
 #include "world_voxel_gi.h"
 #include "scene_shader_ange_unified.h"
 #include "servers/rendering/multi_uma_buffer.h"
@@ -77,6 +78,7 @@ private:
 		TILE_VOXEL_LOBE_C0 = 1u << 14,
 		TILE_SCREEN_GI = 1u << 15,
 		TILE_SKY_CAPTURE_BLEND = 1u << 16,
+		TILE_NEAR_VOLUMETRIC = 1u << 24,
 		TILE_LOCAL_FOG_VOLUMES = 1u << 23,
 		TILE_CLOUD_SHADOW = 1u << 22,
 		TILE_NO_DEBUG_DISABLED = 1u << 17,
@@ -135,6 +137,7 @@ private:
 	RID rsm_cloud_environment;
 	uint64_t rsm_cloud_generation = 0;
 	RealtimeHybridGI hybrid_gi;
+	NearVolumetricFog near_fog;
 	WorldVoxelGI world_voxels;
 	float world_probe_gain = 0.0f;
 	AngeTemporalUpscaler temporal_upscaler;
@@ -180,6 +183,7 @@ private:
 		RID last_resolved_color;
 		RID last_resolved_depth;
 		ScreenGIHistory screen_history;
+		NearVolumetricFog::History fog_history;
 
 		struct ShadowDistribution {
 			RID buffer;
@@ -323,7 +327,7 @@ private:
 	struct RenderPassUsetKey {
 		RID shader_rd;
 		RID ap_tex[2];
-		RID cloud_plate;
+		RID cloud_plate, near_volume, near_shafts;
 		RID fog_terrain;
 		RID scene_ubo;
 		RID inst_buf;

@@ -1028,7 +1028,16 @@ void main() {
 		bool use_native_hfog = false;
 		vec4 legacy_fog = vec4(0.0);
 
-		if ((tile_view_features & TILE_NATIVE_HEIGHT_FOG) != 0u && scene_data.height_fog.options.z > 0.0) {
+		if ((tile_view_features & TILE_NEAR_VOLUMETRIC) != 0u && (scene_data.height_fog.control.w > 0.0 ||
+				(scene_data.air.froxel_params.x == 2.0 && ange_unified.zbin_depth_params.w > 0.0))) {
+			use_native_hfog = true;
+			native_hfog = native_near_fog(vertex);
+			if (scene_data.height_fog.options.z == 0.0 && !sc_disable_fog() && bool(scene_data.flags & SCENE_DATA_FLAGS_USE_FOG)) {
+				legacy_fog = ange_legacy_fog_process(vertex);
+				native_hfog = air_compose(native_hfog, air_from_fog(vec4(legacy_fog.rgb * legacy_fog.a /
+						max(scene_data.emissive_exposure_normalization, 1e-8), 1.0 - legacy_fog.a)));
+			}
+		} else if ((tile_view_features & TILE_NATIVE_HEIGHT_FOG) != 0u && scene_data.height_fog.options.z > 0.0) {
 			use_native_hfog = true;
 			native_hfog = air_from_fog(scene_data.height_fog_view.x > 0.0
 					? native_height_fog_process(vertex)
@@ -1051,7 +1060,7 @@ void main() {
 			use_native_hfog = true;
 		}
 
-		if ((tile_view_features & TILE_LOCAL_FOG_VOLUMES) != 0u) {
+		if ((tile_view_features & TILE_LOCAL_FOG_VOLUMES) != 0u && scene_data.air.froxel_params.x != 2.0) {
 			if (!use_native_hfog) native_hfog = air_from_fog(vec4(legacy_fog.rgb * legacy_fog.a / max(scene_data.emissive_exposure_normalization,1e-8),1.0-legacy_fog.a));
 			native_hfog = air_compose(native_local_fog(vertex),native_hfog);
 			use_native_hfog = true;

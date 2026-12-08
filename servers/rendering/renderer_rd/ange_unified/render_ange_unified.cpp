@@ -150,6 +150,8 @@ void RenderAngeUnified::RenderBufferDataAngeUnified::free_data() {
 	sdsm = ShadowDistribution();
 	sdsm.generation = next_generation;
 	if (render_buffers) {
+		fog_history = {};
+		render_buffers->clear_context(SNAME("near_volumetric"));
 		render_buffers->clear_context(RB_SCOPE_ANGE_UNIFIED);
 		render_buffers->clear_context(SNAME("ange_taau"));
 		render_buffers->clear_context(SNAME("ange_unified_gi"));
@@ -738,6 +740,8 @@ void RenderAngeUnified::_populate_render_pass_uniforms(LocalVector<RD::Uniform> 
 	r_uniforms.clear();
 	RD::Uniform plate(RD::UNIFORM_TYPE_TEXTURE, 47, Vector<RID>({ RenderSceneDataRD::cloud_plate_resources(p_render_data ? p_render_data->environment : RID()) }));
 	r_uniforms.push_back(plate);
+	r_uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_TEXTURE, 50, NearVolumetricFog::texture(rb.ptr(), false)));
+	r_uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_TEXTURE, 51, NearVolumetricFog::texture(rb.ptr(), true)));
 	r_uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_UNIFORM_BUFFER, 48, zbin_light_grid.get_fog_ubo()));
 	r_uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_TEXTURE, 49, fog_terrain_texture(rb.ptr())));
 
@@ -956,6 +960,8 @@ void RenderAngeUnified::_build_base_render_pass_uset_key(RenderPassUsetKey &r_ke
 	const RID def_depth = texture_storage->texture_rd_get_default(RendererRD::TextureStorage::DEFAULT_RD_TEXTURE_DEPTH);
 	const RID def_2d_arr_black = texture_storage->texture_rd_get_default(RendererRD::TextureStorage::DEFAULT_RD_TEXTURE_2D_ARRAY_BLACK);
 
+	r_key.near_volume = NearVolumetricFog::texture(rb.ptr(), false);
+	r_key.near_shafts = NearVolumetricFog::texture(rb.ptr(), true);
 	r_key.cloud_plate = RenderSceneDataRD::cloud_plate_resources(p_render_data ? p_render_data->environment : RID());
 	for (int eye = 0; eye < 2; eye++) {
 		r_key.ap_tex[eye] = p_render_data ? aerial_perspective.get_texture(eye) : def_3d_black;
@@ -1135,6 +1141,8 @@ RID RenderAngeUnified::_resolve_cached_render_pass_uset(const RenderPassUsetKey 
 		rp_uniform_template.push_back(RD::Uniform(RD::UNIFORM_TYPE_UNIFORM_BUFFER, 48, zbin_light_grid.get_fog_ubo()));
 		rp_uniform_template.push_back(RD::Uniform(RD::UNIFORM_TYPE_TEXTURE, 49, p_key.fog_terrain));
 		rp_uniform_template.push_back(RD::Uniform(RD::UNIFORM_TYPE_TEXTURE, 47, p_key.cloud_plate));
+		rp_uniform_template.push_back(RD::Uniform(RD::UNIFORM_TYPE_TEXTURE, 50, p_key.near_volume));
+		rp_uniform_template.push_back(RD::Uniform(RD::UNIFORM_TYPE_TEXTURE, 51, p_key.near_shafts));
 		rp_uniform_template_initialized = true;
 	} else {
 		uint32_t idx = 0;
@@ -1187,6 +1195,8 @@ RID RenderAngeUnified::_resolve_cached_render_pass_uset(const RenderPassUsetKey 
 		idx++; // Persistent local fog UBO.
 		rp_uniform_template[idx++] = RD::Uniform(RD::UNIFORM_TYPE_TEXTURE, 49, p_key.fog_terrain);
 		rp_uniform_template[idx++] = RD::Uniform(RD::UNIFORM_TYPE_TEXTURE, 47, p_key.cloud_plate);
+		rp_uniform_template[idx++] = RD::Uniform(RD::UNIFORM_TYPE_TEXTURE, 50, p_key.near_volume);
+		rp_uniform_template[idx++] = RD::Uniform(RD::UNIFORM_TYPE_TEXTURE, 51, p_key.near_shafts);
 	}
 
 	RID uset = UniformSetCacheRD::get_singleton()->get_cache_vec(p_key.shader_rd, RENDER_PASS_UNIFORM_SET, rp_uniform_template);
@@ -1784,6 +1794,11 @@ void RenderAngeUnified::_render_scene(RenderDataRD *p_render_data, const Color &
 	const bool is_multiview = rb->get_view_count() > 1;
 	const uint64_t frame = RSG::rasterizer->get_frame_number();
 
+	if (!is_reflection_probe && rb_data.is_valid()) {
+		const int mode = RendererEnvironmentStorage::get_singleton()->environment_get_volumetric_light(p_render_data->environment).mode;
+		if (mode != NearVolumetricFog::mode(rb.ptr())) rb_data->fog_history = {};
+		NearVolumetricFog::configure(rb.ptr(), mode);
+	}
 	_update_vrs(rb);
 
 	bool has_override_velocity = false;
@@ -1949,7 +1964,8 @@ void RenderAngeUnified::_render_scene(RenderDataRD *p_render_data, const Color &
 			case RSE::ENV_BG_CLEAR_COLOR:
 			case RSE::ENV_BG_COLOR: {
 				clear_color = bg_mode == RSE::ENV_BG_CLEAR_COLOR ? p_default_bg_color : environment_get_bg_color(p_render_data->environment);
-				if (!p_render_data->transparent_bg && (environment_get_fog_enabled(p_render_data->environment) || RendererEnvironmentStorage::get_singleton()->environment_get_height_fog_data(p_render_data->environment).control[3] > 0.0f)) {
+				if (!p_render_data->transparent_bg && (environment_get_fog_enabled(p_render_data->environment) || RendererEnvironmentStorage::get_singleton()->environment_get_height_fog_data(p_render_data->environment).control[3] > 0.0f ||
+						(NearVolumetricFog::mode(rb.ptr()) == 2 && p_render_data->fog_volumes && p_render_data->fog_volumes->size() > 0))) {
 					draw_sky_fog_only = true;
 					RendererRD::MaterialStorage::get_singleton()->material_set_param(sky.sky_scene_state.fog_material, "clear_color", Variant(clear_color));
 				}
@@ -2038,6 +2054,11 @@ void RenderAngeUnified::_render_scene(RenderDataRD *p_render_data, const Color &
 	}
 	const TileLightFeatures tile_lights = _build_unified_lighting_and_shadows(p_render_data, rb_data, is_reflection_probe, p_default_bg_color, quality.sky_reflections ? flat_reflection : Color());
 
+	if (!is_reflection_probe && rb_data.is_valid() && NearVolumetricFog::mode(rb.ptr())) {
+		NearVolumetricFog::Inputs inputs{zbin_light_grid.get_buffer(), zbin_light_grid.get_fog_ubo(),
+			fog_terrain_texture(rb.ptr()), hybrid_gi.get_irradiance_l0_texture(), current_screen_gi.quarter_depth, current_prev_depth_tex};
+		near_fog.dispatch(p_render_data, rb_data->fog_history, inputs, active_ubo_cpu, time, frame);
+	}
 	SceneShaderAngeUnified::ShaderSpecialization base_specialization = scene_shader.default_specialization;
 	{
 		base_specialization.use_directional_soft_shadows = p_render_data->directional_light_count > 0 ? p_render_data->directional_light_soft_shadows : false;
@@ -2305,6 +2326,7 @@ void RenderAngeUnified::_render_scene(RenderDataRD *p_render_data, const Color &
 					RendererEnvironmentStorage::get_singleton()->environment_get_height_fog_data(p_render_data->environment).options[2] > 0.0f;
 			const Vector4 &ap = p_render_data->scene_data->aerial_perspective_parameters;
 			if (active_ubo_cpu.zbin_depth_params[3] > 0) tkey.view_features |= TILE_LOCAL_FOG_VOLUMES;
+			if (NearVolumetricFog::mode(rb.ptr()) && !is_reflection_probe) tkey.view_features |= TILE_NEAR_VOLUMETRIC;
 			if (native_height_fog) {
 				tkey.view_features |= TILE_NATIVE_HEIGHT_FOG;
 				// Native height fog overrides legacy fog in tile_lighting_pass; dead-code eliminate legacy fog.
@@ -2353,7 +2375,7 @@ void RenderAngeUnified::_render_scene(RenderDataRD *p_render_data, const Color &
 			if (tile_spec.area_lights != SceneShaderAngeUnified::SHADER_COUNT_NONE) {
 				tile_variant |= TILE_SHADER_AREA_LIGHTS;
 			}
-			if ((tkey.view_features & (TILE_NATIVE_HEIGHT_FOG | TILE_AERIAL_PERSPECTIVE | TILE_LOCAL_FOG_VOLUMES)) != 0u) {
+			if ((tkey.view_features & (TILE_NATIVE_HEIGHT_FOG | TILE_AERIAL_PERSPECTIVE | TILE_LOCAL_FOG_VOLUMES | TILE_NEAR_VOLUMETRIC)) != 0u) {
 				tile_variant |= TILE_SHADER_NATIVE_FOG;
 			}
 			if ((tkey.view_features & TILE_WORLD_REFLECTIONS) != 0u) {

@@ -205,6 +205,7 @@ public:
 	// Fog
 	virtual void environment_set_sky_artistic_grading(RID p_env, Vector3 p_zenith_tint, Vector3 p_horizon_tint, Vector3 p_sun_azimuth_tint, float p_horizon_power) = 0;
 	virtual void environment_set_dynamic_clouds(RID p_env, int p_mode, RID p_weather_or_plate_tex, Vector4 p_shape_params, Vector4 p_wind_and_shadow_params) = 0;
+	virtual void environment_set_volumetric_light_mode(RID p_env, int p_mode, float p_intensity, float p_temporal_weight) = 0;
 	virtual void environment_set_height_fog_state(RID p_env, const Dictionary &p_state) = 0;
 	virtual Dictionary environment_get_height_fog_state(RID p_env) const = 0;
 	virtual Dictionary environment_get_height_fog_status(RID p_env) const = 0;

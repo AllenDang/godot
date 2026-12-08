@@ -405,6 +405,18 @@ RendererEnvironmentStorage::SkyArt RendererEnvironmentStorage::environment_get_s
 	return env ? env->sky_art : SkyArt();
 }
 
+void RendererEnvironmentStorage::environment_set_volumetric_light_mode(RID p_env, int p_mode, float p_intensity, float p_temporal_weight) {
+	Environment *env = environment_owner.get_or_null(p_env);
+	ERR_FAIL_NULL(env);
+	ERR_FAIL_UNSIGNED_INDEX(uint32_t(p_mode), 3);
+	env->volumetric_light = { p_mode, MAX(p_intensity, 0.0f), CLAMP(p_temporal_weight, 0.0f, 1.0f) };
+}
+
+RendererEnvironmentStorage::VolumetricLight RendererEnvironmentStorage::environment_get_volumetric_light(RID p_env) const {
+	const Environment *env = environment_owner.get_or_null(p_env);
+	return env ? env->volumetric_light : VolumetricLight();
+}
+
 void RendererEnvironmentStorage::environment_set_dynamic_clouds(RID p_env, int p_mode, RID p_texture, Vector4 p_shape, Vector4 p_wind) {
 	Environment *env = environment_owner.get_or_null(p_env);
 	ERR_FAIL_NULL(env);

@@ -51,8 +51,8 @@ AirSegment native_ap_process(vec3 vertex) {
  return native_ap_process_ray(uv, length(vertex-origin_view));
 }
 
-vec4 native_height_fog_process_ray(vec3 origin_view, vec3 view_ray, float distance_to_surface) {
- if (scene_data.height_fog.control.w == 0.0 || scene_data.height_fog.control.x == 0.0 || scene_data.height_fog.density.x <= 0.0 || distance_to_surface <= scene_data.height_fog.density.w) {
+vec4 native_height_fog_interval(HeightFogData fog, vec3 origin_view, vec3 view_ray, float distance_to_surface) {
+ if (fog.control.w == 0.0 || fog.control.x == 0.0 || fog.density.x <= 0.0 || distance_to_surface <= fog.density.w) {
   return vec4(0.0, 0.0, 0.0, 1.0);
  }
  // Row-major 3x4 inv_view_matrix -> world_dir = (dot(row0, v), dot(row1, v), dot(row2, v)).
@@ -67,9 +67,9 @@ vec4 native_height_fog_process_ray(vec3 origin_view, vec3 view_ray, float distan
    dot(scene_data.inv_view_matrix[2], vec4(origin_view, 1.0)));
  bool capture_ready = scene_data.height_fog_view.y == 0.0 && scene_data.height_fog_view.z > 0.0;
  vec3 capture_color = vec3(0.0);
- if (capture_ready && scene_data.height_fog.source.w > 0.0) {
+ if (capture_ready && fog.source.w > 0.0) {
   vec3 radiance_ray = scene_data.radiance_inverse_xform * view_ray;
-  float roughness_layer = height_fog_roughness(scene_data.height_fog.options.x, scene_data.height_fog.density.w, distance_to_surface, false) * MAX_ROUGHNESS_LOD;
+  float roughness_layer = height_fog_roughness(fog.options.x, fog.density.w, distance_to_surface, false) * MAX_ROUGHNESS_LOD;
 #ifdef USE_RADIANCE_OCTMAP_ARRAY
   float low_layer = floor(roughness_layer);
   float frac_layer = roughness_layer - low_layer;
@@ -84,9 +84,12 @@ vec4 native_height_fog_process_ray(vec3 origin_view, vec3 view_ray, float distan
   capture_color = sample_sky_radiance(radiance_ray, 0.0, roughness_layer).rgb;
 #endif
  }
- return height_fog_integrate(scene_data.height_fog, origin, ray, distance_to_surface, false, capture_color, capture_ready);
+ return height_fog_integrate(fog, origin, ray, distance_to_surface, false, capture_color, capture_ready);
 }
 
+vec4 native_height_fog_process_ray(vec3 origin_view, vec3 view_ray, float distance_to_surface) {
+	return native_height_fog_interval(scene_data.height_fog,origin_view,view_ray,distance_to_surface);
+}
 vec4 native_height_fog_process(vec3 vertex) {
  if (scene_data.height_fog.control.w == 0.0 || scene_data.height_fog.control.x == 0.0 || scene_data.height_fog.density.x <= 0.0) {
   return vec4(0.0, 0.0, 0.0, 1.0);
