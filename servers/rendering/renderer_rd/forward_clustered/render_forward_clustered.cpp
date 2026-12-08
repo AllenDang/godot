@@ -2541,10 +2541,13 @@ void RenderForwardClustered::_render_scene(RenderDataRD *p_render_data, const Co
 		} else if (scale_type == SCALE_TAAU && mobile_taau) {
 			RD::get_singleton()->draw_command_begin_label("TAAU");
 			RENDER_TIMESTAMP("TAAU");
-			mobile_taau->process(rb,
-					p_render_data->scene_data->cam_projection, p_render_data->scene_data->cam_transform,
-					p_render_data->scene_data->prev_cam_projection, p_render_data->scene_data->prev_cam_transform,
-					p_render_data->scene_data->taa_jitter);
+			mobile_taau->reactive_mask(rb);
+			for (uint32_t eye = 0; eye < rb->get_view_count(); ++eye) {
+				RID layer = rb->get_texture_slice(SNAME("taau"), SNAME("reactive"), eye, 0);
+				RD::get_singleton()->draw_list_begin(FramebufferCacheRD::get_singleton()->get_cache(layer), RD::DRAW_CLEAR_COLOR_0, Vector<Color>({ Color() }));
+				RD::get_singleton()->draw_list_end();
+			}
+			mobile_taau->process(rb, *p_render_data->scene_data);
 			RD::get_singleton()->draw_command_end_label();
 		} else if (using_taa) {
 			RD::get_singleton()->draw_command_begin_label("TAA");

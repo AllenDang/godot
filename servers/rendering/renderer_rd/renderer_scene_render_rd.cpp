@@ -29,6 +29,8 @@
 /**************************************************************************/
 
 #include "renderer_scene_render_rd.h"
+
+#include "effects/bilateral_grid.h"
 #include "effects/combine_lut.h"
 #include "effects/exposure_histogram.h"
 
@@ -465,9 +467,20 @@ void RendererSceneRenderRD::_render_buffers_copy_depth_texture(const RenderDataR
 	RD::get_singleton()->draw_command_end_label();
 }
 
+void RendererSceneRenderRD::resolve_flora_tiles(const Ref<RenderSceneBuffersRD> &rb, RenderDataRD *data, bool defer_fog, bool velocity) {
+	const StringName scope = SNAME("flora_vis"), name = SNAME("compute_color");
+	RID work = rb->has_texture(scope, name) ? rb->get_texture(scope, name) : rb->create_texture(scope, name, RD::DATA_FORMAT_R16G16B16A16_SFLOAT, RD::TEXTURE_USAGE_STORAGE_BIT | RD::TEXTURE_USAGE_SAMPLING_BIT | RD::TEXTURE_USAGE_CAN_COPY_TO_BIT, RD::TEXTURE_SAMPLES_1, rb->get_internal_size(), 1);
+	RD::get_singleton()->texture_clear(work, Color(0, 0, 0, 0), 0, 1, 0, 1);
+	rb->get_flora_subpass_resolve_callback().call(int64_t(0), int64_t(0), int64_t(-1), data, defer_fog, velocity);
+	copy_effects->composite_flora_tiles(work, rb->get_internal_texture(0));
+}
+
 static void bind_combined_look(const Ref<RenderSceneBuffersRD> &rb, RID env, const Projection &projection, RendererRD::ToneMapper::TonemapSettings &settings) {
 	const Dictionary &state = RendererEnvironmentStorage::get_singleton()->environment_get_postfx_state(env);
 	settings.combined_lut = RendererRD::CombineLUT::get(rb);
+	settings.sharpen = state.get("sharpen_strength", 0);
+	settings.halation = state.get("halation", 0);
+	settings.lens_dirt = state.get("lens_dirt", false);
 	settings.vignette = state.get("vignette", 0);
 	settings.ray_scale = projection.is_orthogonal() ? Vector2() : Vector2(1.0f / projection[0][0], 1.0f / projection[1][1]);
 	settings.tetrahedral = state.get("tetrahedral",false);
@@ -511,10 +524,10 @@ void RendererSceneRenderRD::_render_buffers_post_process_and_tonemap(const Rende
 	bool can_use_storage = _render_buffers_can_be_storage();
 
 	RSE::ViewportScaling3DMode scale_mode = rb->get_scaling_3d_mode();
-	bool use_taau_output = rb->has_taau_output() && (scale_mode == RSE::VIEWPORT_SCALING_3D_MODE_TAAU || (rb->get_use_taa() && !can_use_storage));
+	bool use_taau_output = rb->has_taau_output();
 	bool use_upscaled_texture = rb->has_upscaled_texture() && (scale_mode == RSE::VIEWPORT_SCALING_3D_MODE_FSR2 || scale_mode == RSE::VIEWPORT_SCALING_3D_MODE_METALFX_TEMPORAL);
 	SpatialUpscaler *spatial_upscaler = nullptr;
-	if (can_use_effects) {
+	if (can_use_effects && !use_taau_output) {
 		if (scale_mode == RSE::VIEWPORT_SCALING_3D_MODE_FSR) {
 			spatial_upscaler = fsr;
 		} else if (scale_mode == RSE::VIEWPORT_SCALING_3D_MODE_METALFX_SPATIAL) {
@@ -527,7 +540,7 @@ void RendererSceneRenderRD::_render_buffers_post_process_and_tonemap(const Rende
 	bool use_fxaa = rb->get_screen_space_aa() == RSE::VIEWPORT_SCREEN_SPACE_AA_FXAA;
 	bool use_smaa = smaa && rb->get_screen_space_aa() == RSE::VIEWPORT_SCREEN_SPACE_AA_SMAA;
 	// If doing bilinear or nearest scaling + FXAA / SMAA, the framebuffer must be scaled in a framebuffer copy after AA is applied.
-	bool using_scaling_pass = spatial_upscaler || ((use_fxaa || use_smaa) && (scale_mode == RSE::VIEWPORT_SCALING_3D_MODE_BILINEAR || scale_mode == RSE::VIEWPORT_SCALING_3D_MODE_NEAREST));
+	bool using_scaling_pass = spatial_upscaler || (!use_taau_output && (use_fxaa || use_smaa) && (scale_mode == RSE::VIEWPORT_SCALING_3D_MODE_BILINEAR || scale_mode == RSE::VIEWPORT_SCALING_3D_MODE_NEAREST));
 
 	RID render_target = rb->get_render_target();
 	RID color_texture = use_taau_output ? rb->get_taau_output_texture() : (use_upscaled_texture ? rb->get_upscaled_texture() : rb->get_internal_texture());
@@ -611,7 +624,12 @@ void RendererSceneRenderRD::_render_buffers_post_process_and_tonemap(const Rende
 	}
 
 	bool metering = exposure_histogram && RendererRD::ExposureHistogram::display_texture(rb).is_valid();
-	bool bloom = can_use_effects && p_render_data->environment.is_valid() && environment_get_glow_enabled(p_render_data->environment);
+	const bool optical_effects = can_use_effects || (!can_use_storage && _debug_draw_can_use_effects(debug_draw));
+	bool bloom = optical_effects && p_render_data->environment.is_valid() && environment_get_glow_enabled(p_render_data->environment);
+	const auto &optics = RendererEnvironmentStorage::get_singleton()->environment_get_postfx_state(p_render_data->environment);
+	const bool local = optical_effects && bilateral_grid && bool(optics.get("local", false));
+	const bool physical = bloom && !can_use_storage && bool(optics.get("physical", false));
+	RID grids[2];
 	const Size2i analysis_size((color_size.x+3)/4,(color_size.y+3)/4);
 	float auto_exposure_scale = 1.0;
 
@@ -639,7 +657,7 @@ void RendererSceneRenderRD::_render_buffers_post_process_and_tonemap(const Rende
 		RD::get_singleton()->draw_command_end_label();
 	}
 
-	if (can_use_effects && p_render_data->environment.is_valid() && environment_get_glow_enabled(p_render_data->environment)) {
+	if (bloom) {
 		RENDER_TIMESTAMP("Glow");
 
 		Vector<float> glow_levels = environment_get_glow_levels(p_render_data->environment);
@@ -656,7 +674,23 @@ void RendererSceneRenderRD::_render_buffers_post_process_and_tonemap(const Rende
 			rb->allocate_blur_textures();
 			mipmaps = rb->get_texture_format(RB_SCOPE_BUFFERS, RB_TEX_BLUR_1).mipmaps;
 		} else {
-			mipmaps = rb->allocate_glow_textures(color_size, MAX(1, max_glow_index + 1));
+			mipmaps = rb->allocate_glow_textures(color_size, 6, physical);
+			for (int i = mipmaps; i < glow_levels.size(); ++i) {
+				glow_levels.write[mipmaps - 1] += glow_levels[i];
+			}
+			max_glow_index = mipmaps - 1;
+			if (physical) {
+				float total = 0, radius_weight = 1;
+				const float strength = environment_get_glow_strength(p_render_data->environment);
+				for (int i = 0; i < mipmaps; ++i) {
+					glow_levels.write[i] *= radius_weight;
+					radius_weight *= strength;
+					total += glow_levels[i];
+				}
+				for (int i = 0; i < mipmaps; ++i) {
+					glow_levels.write[i] = total > 0 ? glow_levels[i] / total : 0;
+				}
+			}
 		}
 		max_glow_index = MIN(max_glow_index, mipmaps - 1);
 
@@ -697,7 +731,14 @@ void RendererSceneRenderRD::_render_buffers_post_process_and_tonemap(const Rende
 				source = get_color_slice(l);
 				dest = rb->get_texture_slice(RB_SCOPE_GLOW, RB_TEX_GLOW_DOWN, l, 0);
 
-				copy_effects->gaussian_glow_downsample_raster(source, dest, luminance_multiplier, source_size, environment_get_glow_strength(p_render_data->environment), true, environment_get_glow_hdr_luminance_cap(p_render_data->environment), metering ? 1.0f : environment_get_exposure(p_render_data->environment), environment_get_glow_bloom(p_render_data->environment), environment_get_glow_hdr_bleed_threshold(p_render_data->environment), environment_get_glow_hdr_bleed_scale(p_render_data->environment), metering ? RendererRD::ExposureHistogram::analysis(rb, analysis_size, l) : RID());
+				RID mean;
+				if (physical) {
+					if (!rb->has_texture(RB_SCOPE_GLOW, SNAME("source_mean"))) {
+						rb->create_texture(RB_SCOPE_GLOW, SNAME("source_mean"), RD::DATA_FORMAT_R16G16B16A16_SFLOAT, RD::TEXTURE_USAGE_COLOR_ATTACHMENT_BIT | RD::TEXTURE_USAGE_SAMPLING_BIT, RD::TEXTURE_SAMPLES_1, analysis_size);
+					}
+					mean = rb->get_texture_slice(RB_SCOPE_GLOW, SNAME("source_mean"), l, 0);
+				}
+				copy_effects->gaussian_glow_downsample_raster(source, dest, luminance_multiplier, source_size, environment_get_glow_strength(p_render_data->environment), true, environment_get_glow_hdr_luminance_cap(p_render_data->environment), metering ? 1.0f : environment_get_exposure(p_render_data->environment), environment_get_glow_bloom(p_render_data->environment), environment_get_glow_hdr_bleed_threshold(p_render_data->environment), environment_get_glow_hdr_bleed_scale(p_render_data->environment), RendererRD::ExposureHistogram::analysis(rb, analysis_size, l), RendererRD::ExposureHistogram::previous_eye(rb, l), mean);
 
 				Size2i vp_size;
 				for (int i = 1; i < (max_glow_index + 1); i++) {
@@ -705,7 +746,7 @@ void RendererSceneRenderRD::_render_buffers_post_process_and_tonemap(const Rende
 					vp_size = rb->get_texture_slice_size(RB_SCOPE_GLOW, RB_TEX_GLOW_DOWN, i - 1);
 					dest = rb->get_texture_slice(RB_SCOPE_GLOW, RB_TEX_GLOW_DOWN, l, i);
 
-					copy_effects->gaussian_glow_downsample_raster(source, dest, luminance_multiplier, vp_size, environment_get_glow_strength(p_render_data->environment));
+					copy_effects->gaussian_glow_downsample_raster(source, dest, luminance_multiplier, vp_size, physical ? 1.f : environment_get_glow_strength(p_render_data->environment));
 				}
 				RD::get_singleton()->draw_command_end_label();
 				RD::get_singleton()->draw_command_begin_label("Gaussian Glow upsample");
@@ -718,7 +759,7 @@ void RendererSceneRenderRD::_render_buffers_post_process_and_tonemap(const Rende
 					RID blend_tex = rb->get_texture_slice(RB_SCOPE_GLOW, RB_TEX_GLOW_DOWN, l, 0);
 					source_size = vp_size;
 
-					copy_effects->gaussian_glow_upsample_raster(source, dest, blend_tex, luminance_multiplier, source_size, vp_size, glow_levels[0], 0.0);
+					copy_effects->gaussian_glow_upsample_raster(source, dest, blend_tex, luminance_multiplier, source_size, vp_size, glow_levels[0] * (physical ? 2.f : 1.f), 0.0);
 				}
 
 				for (int i = max_glow_index - 1; i >= 0; i--) {
@@ -728,20 +769,25 @@ void RendererSceneRenderRD::_render_buffers_post_process_and_tonemap(const Rende
 					dest = rb->get_texture_slice(RB_SCOPE_GLOW, RB_TEX_GLOW_UP, l, i);
 					RID blend_tex = rb->get_texture_slice(RB_SCOPE_GLOW, RB_TEX_GLOW_DOWN, l, i);
 
-					copy_effects->gaussian_glow_upsample_raster(source, dest, blend_tex, luminance_multiplier, source_size, vp_size, glow_levels[i], i == (max_glow_index - 1) ? glow_levels[i + 1] : 1.0);
+					copy_effects->gaussian_glow_upsample_raster(source, dest, blend_tex, luminance_multiplier, source_size, vp_size, glow_levels[i] * (physical ? 2.f : 1.f), i == (max_glow_index - 1) ? glow_levels[i + 1] : 1.0);
 				}
 				RD::get_singleton()->draw_command_end_label();
 			}
 		}
 	}
 
-	if (metering) {
+	if (metering || local) {
 		for (uint32_t eye = 0; eye < rb->get_view_count(); ++eye) {
 			RID analysis = RendererRD::ExposureHistogram::analysis(rb,analysis_size,eye);
 			if (!bloom) {
-				copy_effects->gaussian_glow_downsample_raster(get_color_slice(eye),RID(),rb->get_luminance_multiplier(),color_size,1,true,0,1,0,0,0,analysis);
+				copy_effects->gaussian_glow_downsample_raster(get_color_slice(eye), RID(), rb->get_luminance_multiplier(), color_size, 1, true, 0, 1, 0, 0, 0, analysis, RendererRD::ExposureHistogram::previous_eye(rb, eye));
 			}
-			exposure_histogram->measure(rb,p_render_data->environment,analysis,eye,time_step);
+			if (local) {
+				grids[eye] = bilateral_grid->build(rb, analysis, eye);
+			}
+			if (metering) {
+				exposure_histogram->measure(rb, p_render_data->environment, analysis, eye, time_step);
+			}
 		}
 	}
 
@@ -753,6 +799,20 @@ void RendererSceneRenderRD::_render_buffers_post_process_and_tonemap(const Rende
 
 		bool using_hdr = texture_storage->render_target_is_using_hdr(render_target);
 
+		tonemap.local_grid[0] = grids[0];
+		tonemap.local_grid[1] = grids[1];
+		if (bloom && !can_use_storage) {
+			const int views = rb->get_view_count();
+			const int mips = rb->get_texture_format(RB_SCOPE_GLOW, RB_TEX_GLOW_DOWN).mipmaps;
+			tonemap.narrow = rb->get_texture_slice(RB_SCOPE_GLOW, RB_TEX_GLOW_DOWN, 0, 0, views);
+			tonemap.wide = rb->get_texture_slice(RB_SCOPE_GLOW, RB_TEX_GLOW_DOWN, 0, mips - 1, views);
+			if (physical) {
+				tonemap.mean = rb->get_texture_slice(RB_SCOPE_GLOW, SNAME("source_mean"), 0, 0, views);
+				tonemap.threshold = environment_get_glow_hdr_bleed_threshold(p_render_data->environment);
+				tonemap.knee = environment_get_glow_hdr_bleed_scale(p_render_data->environment);
+				tonemap.cap = environment_get_glow_hdr_luminance_cap(p_render_data->environment);
+			}
+		}
 		tonemap.histogram_exposure = RendererRD::ExposureHistogram::display_texture(rb);
 		tonemap.exposure_texture = metering ? RID() : luminance->get_current_luminance_buffer(rb);
 		if (can_use_effects && RSG::camera_attributes->camera_attributes_uses_auto_exposure(p_render_data->camera_attributes) && tonemap.exposure_texture.is_valid()) {
@@ -762,7 +822,7 @@ void RendererSceneRenderRD::_render_buffers_post_process_and_tonemap(const Rende
 			tonemap.exposure_texture = texture_storage->texture_rd_get_default(RendererRD::TextureStorage::DEFAULT_RD_TEXTURE_WHITE);
 		}
 
-		if (can_use_effects && p_render_data->environment.is_valid() && environment_get_glow_enabled(p_render_data->environment)) {
+		if (bloom) {
 			tonemap.use_glow = true;
 			tonemap.glow_mode = environment_get_glow_blend_mode(p_render_data->environment);
 			tonemap.glow_intensity = tonemap.glow_mode == RSE::ENV_GLOW_BLEND_MODE_MIX ? environment_get_glow_mix(p_render_data->environment) : environment_get_glow_intensity(p_render_data->environment);
@@ -781,6 +841,13 @@ void RendererSceneRenderRD::_render_buffers_post_process_and_tonemap(const Rende
 				tonemap.glow_texture = rb->get_texture_slice(RB_SCOPE_GLOW, RB_TEX_GLOW_UP, 0, 0, rb->get_view_count());
 			}
 
+			if (physical) {
+				bool active = false;
+				for (float weight : environment_get_glow_levels(p_render_data->environment)) {
+					active |= weight > 0;
+				}
+				tonemap.glow_intensity = active && environment_get_glow_strength(p_render_data->environment) > 0 ? CLAMP(tonemap.glow_intensity, 0.f, 1.f) : 0.f;
+			}
 			if (environment_get_glow_map(p_render_data->environment).is_valid()) {
 				tonemap.glow_map_strength = environment_get_glow_map_strength(p_render_data->environment);
 				tonemap.glow_map = texture_storage->texture_get_rd_texture(environment_get_glow_map(p_render_data->environment));
@@ -865,7 +932,9 @@ void RendererSceneRenderRD::_render_buffers_post_process_and_tonemap(const Rende
 			tonemap.bilinear_filtering = scale_mode != RSE::VIEWPORT_SCALING_3D_MODE_NEAREST;
 		}
 
-		if (combine_lut && can_use_effects) bind_combined_look(rb, p_render_data->environment, p_render_data->scene_data->cam_projection, tonemap);
+		if (combine_lut && optical_effects) {
+			bind_combined_look(rb, p_render_data->environment, p_render_data->scene_data->cam_projection, tonemap);
+		}
 		tonemap.debanding_mode = RendererRD::ToneMapper::TonemapSettings::DebandingMode::DEBANDING_MODE_DISABLED;
 		if (rb->get_use_debanding()) {
 			if (can_use_storage) {
@@ -1455,6 +1524,8 @@ void RendererSceneRenderRD::render_scene(const Ref<RenderSceneBuffers> &p_render
 	RenderSceneDataRD scene_data;
 	{
 		// Our first camera is used by default
+		scene_data.camera = p_camera_data->camera;
+		scene_data.cut_revision = p_camera_data->cut_revision;
 		scene_data.cam_transform = p_camera_data->main_transform;
 		scene_data.cam_projection = p_camera_data->main_projection;
 		scene_data.cam_orthogonal = p_camera_data->is_orthogonal;
@@ -1592,7 +1663,26 @@ void RendererSceneRenderRD::render_scene(const Ref<RenderSceneBuffers> &p_render
 		if (rb->get_use_debanding()) tone_mapper->prepare_debanding();
 		const Dictionary &state = RendererEnvironmentStorage::get_singleton()->environment_get_postfx_state(p_environment);
 		exposure_histogram->begin_frame(rb, p_environment, p_camera_data->camera, p_camera_data->cut_revision, scene_data.cam_transform, scene_data.cam_projection,
-				bool(state.get("auto",false)) && rb->get_target_size().x >= 8 && rb->get_target_size().y >= 8 && _debug_draw_can_use_effects(debug_draw));
+				bool(state.get("auto", false)) && _debug_draw_can_use_effects(debug_draw));
+		auto scaling = rb->get_scaling_3d_mode();
+		const bool temporal_coverage = (rb->get_use_taa() || scaling == RSE::VIEWPORT_SCALING_3D_MODE_TAAU ||
+											   scaling == RSE::VIEWPORT_SCALING_3D_MODE_METALFX_TEMPORAL) &&
+				scaling != RSE::VIEWPORT_SCALING_3D_MODE_FSR2;
+		if (rb->get_msaa_3d() != RSE::VIEWPORT_MSAA_DISABLED) {
+			rb->set_meta(SNAME("_ange_temporal_coverage"), temporal_coverage);
+		}
+		if (!temporal_coverage && rb->has_custom_data(SNAME("taau"))) {
+			rb->set_taau_output_state(0, false);
+			rb->set_custom_data(SNAME("taau"), {});
+			rb->clear_context(SNAME("taau"));
+		}
+		if (!bool(state.get("local", false))) {
+			rb->clear_context(SNAME("bilateral"));
+		}
+		if (!bool(state.get("local", false)) && !bool(state.get("auto", false)) &&
+				(!p_environment.is_valid() || !environment_get_glow_enabled(p_environment))) {
+			rb->clear_context(SNAME("postfx_analysis"));
+		}
 		combine_lut->prepare(rb, p_environment, scene_data.cam_transform.origin, hdr, hdr ? MAX(1.0f, p_window_output_max_value) : 1.0f);
 	}
 	_render_scene(&render_data, clear_color);
@@ -1976,6 +2066,7 @@ void RendererSceneRenderRD::init() {
 	smaa = memnew(RendererRD::SMAA);
 	if (!can_use_storage) {
 		combine_lut = memnew(RendererRD::CombineLUT);
+		bilateral_grid = memnew(RendererRD::BilateralGrid);
 		exposure_histogram = memnew(RendererRD::ExposureHistogram);
 	}
 	tone_mapper = memnew(RendererRD::ToneMapper(!can_use_storage));
@@ -2013,6 +2104,9 @@ RendererSceneRenderRD::~RendererSceneRenderRD() {
 		memdelete(smaa);
 	}
 	if (combine_lut) memdelete(combine_lut);
+	if (bilateral_grid) {
+		memdelete(bilateral_grid);
+	}
 	if (exposure_histogram) memdelete(exposure_histogram);
 	if (tone_mapper) {
 		memdelete(tone_mapper);

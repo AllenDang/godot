@@ -142,6 +142,8 @@ private:
 		float vignette;
 		uint32_t lut_interpolation;
 		float ray_scale[2];
+		float sharpen, halation, threshold, knee, cap;
+		uint32_t optics;
 	};
 
 	/* tonemap actually writes to a framebuffer, which is
@@ -195,6 +197,9 @@ public:
 		float saturation = 1.0;
 
 		float vignette = 0;
+		float sharpen = 0, halation = 0, threshold = 0, knee = 0, cap = 0;
+		bool lens_dirt = false;
+		RID mean, narrow, wide, local_grid[2];
 		Vector2 ray_scale;
 		RID combined_lut;
 		bool tetrahedral = false;

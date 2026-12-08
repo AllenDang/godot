@@ -16,6 +16,7 @@ public:
 	static RID shading_texture(const Ref<RenderSceneBuffersRD> &rb);
 	static RID display_texture(const Ref<RenderSceneBuffersRD> &rb);
 	static RID analysis(const Ref<RenderSceneBuffersRD> &rb, Size2i size, uint32_t eye);
+	static RID native_exposure(const Ref<RenderSceneBuffersRD> &rb, uint32_t eye);
 	static RID previous_eye(const Ref<RenderSceneBuffersRD> &rb, uint32_t eye);
 	void measure(const Ref<RenderSceneBuffersRD> &rb, RID env, RID input, uint32_t eye, float dt);
 };

@@ -6,6 +6,9 @@ layout(set=0,binding=0,std430) buffer Histogram { uint count[64]; uint fraction[
 layout(set=0,binding=1) uniform sampler2D analysis;
 layout(set=0,binding=2) uniform sampler2D previous;
 layout(rgba32f,set=0,binding=3) uniform writeonly image2D result;
+#ifdef RESOLVE
+layout(r32f,set=0,binding=4) uniform writeonly image2D native_exposure;
+#endif
 layout(push_constant,std430) uniform Settings {
 	float min_ev, max_ev, speed, dt;
 	float compensation;
@@ -34,15 +37,18 @@ void main() {
 	target=clamp(target,meter.min_ev,meter.max_ev);
 	float rate=meter.speed*(target>history.b ? 3.0 : 1.0);
 	float ev=meter.snap!=0u ? target : mix(history.b,target,1.0-exp(-meter.dt*rate));
-	imageStore(result,ivec2(0),vec4(144.0*exp2(-ev)*meter.compensation,history.r,ev,1));
+	float E=144.0*exp2(-ev)*meter.compensation;
+	imageStore(result,ivec2(0),vec4(E,history.r,ev,1));
+	imageStore(native_exposure,ivec2(0),vec4(E));
 #else
 	if (lane<64u) {mass[lane]=0u;offsets[lane]=0u;}
 	barrier();
 	ivec2 pixel=ivec2(gl_GlobalInvocationID.xy), size=textureSize(analysis,0);
 	if (all(lessThan(pixel,size))) {
-		float L=texelFetch(analysis,pixel,0).r / texelFetch(previous,ivec2(0),0).r;
+		vec4 sample_value = texelFetch(analysis, pixel, 0);
+		float L = max(max(sample_value.r, sample_value.g), sample_value.b);
 		if (L>0.0) {
-			float b=clamp((log2(L*800.0)+16.0)*(64.0/40.0),0.0,64.0);
+			float b=clamp(((sample_value.a + log2(800.0))+16.0)*(64.0/40.0),0.0,64.0);
 			uint i=min(uint(b),63u);
 			vec2 p=(vec2(pixel)+.5)/vec2(size)*2.0-1.0;
 			// A bin accumulates both mass and a four-bit fractional EV. Bound

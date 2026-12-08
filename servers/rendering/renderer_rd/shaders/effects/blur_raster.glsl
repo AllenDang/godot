@@ -51,74 +51,81 @@ layout(constant_id = 0) const bool use_blend_color = false;
 
 layout(location = 0) out vec4 frag_color;
 #ifdef METER_MRT
-layout(location = 1) out float analysis_y;
+layout(location = 1) out vec4 analysis_value;
 #endif
+
+#if defined(METER_MRT) || defined(METER_ONLY)
+layout(set=0,binding=1) uniform sampler2D pre_exposure;
+#endif
+#ifdef PHYSICAL
+layout(location=2) out vec4 footprint_mean;
+#endif
+
+// IEEE-754 half-float round-to-nearest-even so GPU RTZ FP16 render-target
+// stores preserve wide-radius subnormal bloom tails without systematic loss.
+vec3 rne_fp16(vec3 x) {
+	vec3 v = clamp(x, vec3(0.0), vec3(65504.0));
+	uvec3 u = floatBitsToUint(v);
+	uvec3 rounded = (u + 0x0FFFu + ((u >> 13u) & 1u)) & 0xFFFFE000u;
+	vec3 normal = uintBitsToFloat(rounded);
+	vec3 sub = roundEven(v * 16777216.0) * (1.0 / 16777216.0);
+	return mix(normal, sub, lessThan(v, vec3(6.103515625e-5)));
+}
 
 #ifdef MODE_GLOW_DOWNSAMPLE
 
-// https://www.shadertoy.com/view/mdsyDf
-vec4 BloomDownKernel4(sampler2D Tex, vec2 tc) {
-	vec2 RcpSrcTexRes = blur.source_pixel_size;
-
-	float la = 1.0 / 4.0;
-
-	vec2 o = (0.5 + la) * RcpSrcTexRes;
-
-	vec4 c = vec4(0.0);
-	c += textureLod(Tex, tc + vec2(-1.0, -1.0) * o, 0.0) * 0.25;
-	c += textureLod(Tex, tc + vec2(1.0, -1.0) * o, 0.0) * 0.25;
-	c += textureLod(Tex, tc + vec2(-1.0, 1.0) * o, 0.0) * 0.25;
-	c += textureLod(Tex, tc + vec2(1.0, 1.0) * o, 0.0) * 0.25;
-
-	return c;
+// Integrate an odd-ratio destination footprint. Pair adjacent source texels
+// into bilinear fetches. At a mip transition the support is at most 4x4.
+vec4 area_sample(sampler2D tex, vec2 center, vec2 width, vec2 shift) {
+	vec2 lo=center-.5*width, hi=center+.5*width, first=floor(lo);
+	vec4 sum=vec4(0);
+	for (int y=0;y<4;y+=2) for (int x=0;x<4;x+=2) {
+		vec2 p=first+vec2(x,y);
+		vec2 a=max(vec2(0),min(hi,p+1.0)-max(lo,p));
+		vec2 b=max(vec2(0),min(hi,p+2.0)-max(lo,p+1.0));
+		vec2 w=a+b;
+		if (w.x*w.y>0.0) sum+=textureLod(tex,(p+.5+b/w+shift)*blur.source_pixel_size,0.0)*(w.x*w.y);
+	}
+	return sum/(width.x*width.y);
 }
-
+vec4 BloomDownKernel5(sampler2D tex, vec2 uv) {
+	ivec2 dims=textureSize(tex,0);
+	vec2 width=vec2(dims)/vec2(max(dims/2,ivec2(1)));
+	if (any(greaterThan(width,vec2(2.0)))) {
+		vec2 center=uv*vec2(dims);
+		vec4 c=area_sample(tex,center,width,vec2(0))*.5;
+		for(int y=-1;y<=1;y+=2) for(int x=-1;x<=1;x+=2)
+			c+=area_sample(tex,center,width,vec2(x,y))*.125;
+		return c;
+	}
+	vec2 d = blur.source_pixel_size;
+	vec4 corners = textureLod(tex, uv - d, 0.0) + textureLod(tex, uv + d, 0.0)
+			+ textureLod(tex, uv + vec2(d.x,-d.y), 0.0) + textureLod(tex, uv + vec2(-d.x,d.y), 0.0);
+	return textureLod(tex, uv, 0.0) * 0.5 + corners * 0.125;
+}
 #endif
 
 #ifdef MODE_GLOW_UPSAMPLE
-
-// https://www.shadertoy.com/view/mdsyDf
-vec4 BloomUpKernel4(sampler2D Tex, vec2 uv0) {
-	vec2 RcpSrcTexRes = blur.source_pixel_size;
-
-	vec2 uv = uv0 * 0.5 + 0.5;
-
-	vec2 uvI = floor(uv);
-	vec2 uvF = uv - uvI;
-
-	// Anchor the two polyphase filters at the actual destination pixel center.
-	// An odd source extent has a different scale from exactly 2:1.
-	vec2 tc = uv_interp + (vec2(0.25) - uvF) * RcpSrcTexRes;
-
-	// optimal stop-band
-	float lw = 0.357386;
-	float la = 25.0 / 32.0; // 0.78125  ~ 0.779627;
-	float lb = 3.0 / 64.0; // 0.046875 ~ 0.0493871;
-
-	vec2 l = vec2(-1.5 + la, 0.5 + lb);
-
-	vec2 lx = uvF.x == 0.0 ? l.xy : -l.yx;
-	vec2 ly = uvF.y == 0.0 ? l.xy : -l.yx;
-
-	lx *= RcpSrcTexRes.xx;
-	ly *= RcpSrcTexRes.yy;
-
-	vec4 c00 = textureLod(Tex, tc + vec2(lx.x, ly.x), 0.0);
-	vec4 c10 = textureLod(Tex, tc + vec2(lx.y, ly.x), 0.0);
-	vec4 c01 = textureLod(Tex, tc + vec2(lx.x, ly.y), 0.0);
-	vec4 c11 = textureLod(Tex, tc + vec2(lx.y, ly.y), 0.0);
-
-	vec2 w = abs(uvF * 2.0 - lw);
-
-	vec4 cx0 = c00 * (1.0 - w.x) + (c10 * w.x);
-	vec4 cx1 = c01 * (1.0 - w.x) + (c11 * w.x);
-
-	vec4 cxy = cx0 * (1.0 - w.y) + (cx1 * w.y);
-
-	return cxy;
+vec4 tent9(sampler2D tex, vec2 uv) {
+	vec2 width=blur.dest_pixel_size/blur.source_pixel_size;
+	vec2 lo=uv/blur.source_pixel_size-width*.5;
+	// Exact box integral selects at most two source texels per axis on upsample.
+	if(any(notEqual(width,vec2(.5)))) uv=(floor(lo)+.5+clamp((fract(lo)+width-1.0)/width,0.0,1.0))*blur.source_pixel_size;
+	vec4 sum = vec4(0);
+	for (int y=-1; y<=1; ++y) for (int x=-1; x<=1; ++x)
+		sum += float((2-abs(x))*(2-abs(y))) * textureLod(tex, uv + vec2(x,y)*blur.source_pixel_size, 0.0);
+	return sum / 16.0;
 }
+#endif
 
-#endif // MODE_GLOW_UPSAMPLE
+#ifdef MODE_GLOW_GATHER
+vec3 scatter_source(vec3 c) {
+	float peak=max(c.r,max(c.g,c.b));
+	float t=blur.glow_hdr_threshold;
+	float f=t<=0.0 ? 1.0 : blur.glow_hdr_scale>0.0 ? smoothstep(t,t+blur.glow_hdr_scale,peak) : step(t,peak);
+	return min(c*f,vec3(blur.glow_luminance_cap));
+}
+#endif
 
 void main() {
 	// We do not apply our color scale for our mobile renderer here, we'll leave our colors at half brightness and apply scale in the tonemap raster.
@@ -164,30 +171,62 @@ void main() {
 #endif
 
 #ifdef MODE_GLOW_GATHER
-	// Each bilinear fetch gathers four source texels. Work in scene-linear
-	// luminance before thresholding, then normalize to preserve flat fields.
-	const vec2 offsets[4] = vec2[](vec2(-1, -1), vec2(1, -1), vec2(-1, 1), vec2(1, 1));
-	vec2 half_texel = 0.5 * blur.source_pixel_size;
-	vec4 weighted_color = vec4(0.0);
-	float weight_sum = 0.0;
-	float raw_y = 0.0;
-	for (int i = 0; i < 4; i++) {
-		vec2 uv = clamp(uv_interp + offsets[i] * blur.source_pixel_size, half_texel, 1.0 - half_texel);
-		vec4 sample_color = textureLod(source_color, uv, 0.0);
-		float y = dot(sample_color.rgb, vec3(0.2126, 0.7152, 0.0722)) * blur.luminance_multiplier;
-		raw_y += y * 0.25;
-		float weight = 1.0 / (1.0 + max(y, 0.0));
-		weighted_color += sample_color * weight;
-		weight_sum += weight;
+	vec2 d = blur.source_pixel_size;
+#if defined(METER_MRT) || defined(METER_ONLY)
+	float P = texelFetch(pre_exposure, ivec2(0), 0).r;
+#else
+	float P = 1.0;
+#endif
+	vec3 footprint = vec3(0), selected = vec3(0);
+	float log_sum = 0.0;
+	ivec2 size = textureSize(source_color, 0), cell = ivec2(gl_FragCoord.xy);
+	vec2 extent = vec2(size) / vec2((size+3)/4);
+	vec2 lo = vec2(cell)*extent, hi = min(vec2(size),vec2(cell+1)*extent);
+	for (int y=int(lo.y); y<int(ceil(hi.y)); ++y) {
+		for (int x=int(lo.x); x<int(ceil(hi.x)); ++x) {
+			vec2 overlap = min(hi,vec2(x+1,y+1))-max(lo,vec2(x,y));
+			float area = overlap.x * overlap.y;
+			vec3 c = texelFetch(source_color, ivec2(x,y), 0).rgb * (blur.luminance_multiplier/P);
+			footprint += c * area;
+			log_sum += log2(max(dot(c, vec3(.2126, .7152, .0722)), exp2(-24.0))) * area;
+#ifdef PHYSICAL
+			selected += scatter_source(c) * area;
+#endif
+		}
 	}
+	float inv_cell = 1.0 / (extent.x * extent.y);
+	footprint *= inv_cell;
+	vec4 raw = vec4(footprint, log_sum * inv_cell);
 #ifdef METER_MRT
-	analysis_y = raw_y;
+	analysis_value = raw;
 #elif defined(METER_ONLY)
-	frag_color = vec4(raw_y);
+	frag_color = raw;
 	return;
 #endif
-	frag_color = weighted_color / weight_sum;
-
+	// Jimenez's four overlapping 2x2 groups share a 3x3 lattice.
+	vec3 lattice[9];
+	for (int y=0;y<3;y++) for(int x=0;x<3;x++)
+		lattice[y*3+x]=textureLod(source_color,uv_interp+vec2(x-1,y-1)*2.0*d,0.0).rgb;
+	vec3 mid=vec3(0);
+	for(int y=-1;y<=1;y+=2) for(int x=-1;x<=1;x+=2)
+		mid+=textureLod(source_color,uv_interp+vec2(x,y)*d,0.0).rgb*.25;
+	float scale=blur.luminance_multiplier/P;
+	vec3 karis=vec3(0);
+	float weights=0.0;
+	for(int i=0;i<5;i++) {
+		int k=min(i,3)/2*3+min(i,3)%2;
+		vec3 group=i==4 ? mid : (lattice[k]+lattice[k+1]+lattice[k+3]+lattice[k+4])*.25;
+		float w=(i==4 ? .5 : .125)/(1.0+max(dot(group,vec3(.2126,.7152,.0722))*scale,0.0));
+		karis+=group*w;
+		weights+=w;
+	}
+	frag_color=vec4(karis/weights,1);
+#ifdef PHYSICAL
+	vec3 M=selected/(extent.x*extent.y);
+	footprint_mean=vec4(rne_fp16(M),1.0);
+	frag_color.rgb=rne_fp16(min(scatter_source(frag_color.rgb*scale),M)/scale);
+	return;
+#endif
 	// Apply strength a second time since it usually gets added at each level.
 	frag_color *= blur.glow_strength;
 	frag_color *= blur.glow_strength;
@@ -206,20 +245,23 @@ void main() {
 
 #ifdef MODE_GLOW_DOWNSAMPLE
 	// Regular downsample, apply a simple blur.
-	frag_color = BloomDownKernel4(source_color, uv_interp);
+	frag_color = BloomDownKernel5(source_color, uv_interp);
 	frag_color *= blur.glow_strength;
+	frag_color.rgb = rne_fp16(frag_color.rgb);
 #endif // MODE_GLOW_DOWNSAMPLE
 
 #ifdef MODE_GLOW_UPSAMPLE
 
-	frag_color = BloomUpKernel4(source_color, floor(gl_FragCoord.xy)) * blur.glow_strength; // "glow_strength" here is actually the glow level. It is always 1.0, except for the first upsample where we need to apply the level to two textures at once.
+	frag_color = tent9(source_color, uv_interp) * blur.glow_strength; // "glow_strength" here is actually the glow level. It is always 1.0, except for the first upsample where we need to apply the level to two textures at once.
 	if (use_blend_color) {
 		frag_color += textureLod(blend_color, uv_interp, 0.0) * blur.glow_level;
 	}
+	frag_color.rgb = rne_fp16(frag_color.rgb);
 #endif // MODE_GLOW_UPSAMPLE
 
 #ifdef MODE_COPY
 	vec4 color = textureLod(source_color, uv_interp, 0.0);
+	if (blur.flags != 0u && color.a == 0.0) discard;
 	frag_color = color;
 #endif
 }

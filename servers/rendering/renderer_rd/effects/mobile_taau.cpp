@@ -28,188 +28,268 @@
 /* SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.                 */
 /**************************************************************************/
 
-#include "servers/rendering/renderer_rd/effects/exposure_histogram.h"
 #include "mobile_taau.h"
 
+#include "exposure_histogram.h"
+
+#include "core/os/os.h"
+#include "servers/rendering/renderer_compositor.h"
+#include "servers/rendering/renderer_rd/framebuffer_cache_rd.h"
 #include "servers/rendering/renderer_rd/storage_rd/material_storage.h"
 #include "servers/rendering/renderer_rd/uniform_set_cache_rd.h"
+#include "servers/rendering/rendering_server_globals.h"
 
 using namespace RendererRD;
 
-MobileTAAU::MobileTAAU() {
-	Vector<String> modes;
-	modes.push_back("\n#define OUTPUT_R11G11B10F\n");
-	modes.push_back("\n#define OUTPUT_RGBA16F\n");
-	modes.push_back("\n#define OUTPUT_RGB10A2\n");
-	shader.initialize(modes);
-	shader_version = shader.version_create();
-}
+namespace {
+constexpr uint32_t raster_usage = RD::TEXTURE_USAGE_COLOR_ATTACHMENT_BIT | RD::TEXTURE_USAGE_SAMPLING_BIT;
+#define RB_SCOPE_TEMPORAL SNAME("taau")
 
-MobileTAAU::~MobileTAAU() {
-	RD *rd = RD::get_singleton();
-	for (int i = 0; i < OUTPUT_MODE_MAX; i++) {
-		for (int l = 0; l < 2; l++) {
-			for (int s = 0; s < 2; s++) {
-				if (pipelines[i][l][s].is_valid()) {
-					rd->free_rid(pipelines[i][l][s]);
+class TemporalView : public RenderBufferCustomDataRD {
+public:
+	RID camera, depth_source[2];
+	Vector<RID> depth_layers[2];
+	uint64_t cut = 0, last_frame = 0;
+#ifdef METAL_MFXTEMPORAL_ENABLED
+	Vector<MFXTemporalContext *> scalers;
+#endif
+	bool initialized = false;
+	bool native = false;
+	void configure(RenderSceneBuffersRD *) override { free_data(); }
+	void free_data() override {
+#ifdef METAL_MFXTEMPORAL_ENABLED
+		for (auto *scaler : scalers) {
+			if (scaler) {
+				memdelete(scaler);
+			}
+		}
+		scalers.clear();
+#endif
+		for (int i = 0; i < 2; ++i) {
+			for (RID layer : depth_layers[i]) {
+				if (RD::get_singleton()->texture_is_valid(layer)) {
+					RD::get_singleton()->free_rid(layer);
 				}
+			}
+			depth_layers[i].clear();
+			depth_source[i] = RID();
+		}
+		initialized = false;
+		native = false;
+	}
+	RID layer(RID base, uint32_t eye, uint32_t views) {
+		if (views == 1) {
+			return base;
+		}
+		int slot = depth_source[0] == base || depth_source[0].is_null() ? 0 : 1;
+		if (depth_source[slot] != base) {
+			for (RID layer : depth_layers[slot]) {
+				if (RD::get_singleton()->texture_is_valid(layer)) RD::get_singleton()->free_rid(layer);
+			}
+			depth_source[slot] = base;
+			depth_layers[slot].clear();
+			for (uint32_t i = 0; i < views; ++i) {
+				depth_layers[slot].push_back(RD::get_singleton()->texture_create_shared_from_slice(RD::TextureView(), base, i, 0));
+			}
+		}
+		return depth_layers[slot][eye];
+	}
+	~TemporalView() { free_data(); }
+};
+
+RID attachment(const Ref<RenderSceneBuffersRD> &rb, const StringName &name, RD::DataFormat format, Size2i size) {
+	if (!rb->has_texture(RB_SCOPE_TEMPORAL, name)) {
+		rb->create_texture(RB_SCOPE_TEMPORAL, name, format, raster_usage, RD::TEXTURE_SAMPLES_1, size);
+	}
+	return rb->get_texture(RB_SCOPE_TEMPORAL, name);
+}
+struct TemporalPush {
+	float reprojection[16];
+	float target[2], inverse_target[2], jitter[2], near_z, far_z;
+	uint32_t reset, ortho;
+	float previous_jitter[2];
+	uint32_t multiview, static_motion;
+};
+} //namespace
+
+MobileTAAU::MobileTAAU() {
+	force_fragment = OS::get_singleton()->get_environment("ANGE_POSTFX_FORCE_FS") == "1";
+	shader.initialize({ "#define CONVERT", "#define CONVERT\n#define SAVE_DEPTH", "#define CONVERT\n#define MOTION_ONLY", "" });
+	version = shader.version_create();
+	const int attachments[] = { 3, 4, 1, 1 };
+	for (int i = 0; i < PASS_COUNT; ++i) {
+		pipelines[i].setup(shader.version_get_shader(version, i), RD::RENDER_PRIMITIVE_TRIANGLES, {}, {}, {}, RD::PipelineColorBlendState::create_disabled(attachments[i]), 0);
+	}
+}
+MobileTAAU::~MobileTAAU() {
+	for (auto &pipe : pipelines) {
+		pipe.clear();
+	}
+	shader.version_free(version);
+}
+RID MobileTAAU::reactive_mask(const Ref<RenderSceneBuffersRD> &rb) {
+	return attachment(rb, SNAME("reactive"), RD::DATA_FORMAT_R8_UNORM, rb->get_internal_size());
+}
+RID MobileTAAU::reactive_framebuffer(const Ref<RenderSceneBuffersRD> &rb, bool resolve_depth) {
+	RID mask = reactive_mask(rb);
+	RD::FramebufferPass pass;
+	pass.color_attachments = { 0, 1 };
+	pass.depth_attachment = 2;
+	Vector<RID> targets;
+	if (rb->get_msaa_3d() == RSE::VIEWPORT_MSAA_DISABLED) {
+		targets = { rb->get_internal_texture(), mask, rb->get_depth_texture() };
+	} else {
+		if (!rb->has_texture(RB_SCOPE_TEMPORAL, SNAME("coverage_msaa"))) {
+			rb->create_texture(RB_SCOPE_TEMPORAL, SNAME("coverage_msaa"), RD::DATA_FORMAT_R8_UNORM, RD::TEXTURE_USAGE_COLOR_ATTACHMENT_BIT, rb->get_texture_samples());
+		}
+		targets = { rb->get_color_msaa(), rb->get_texture(RB_SCOPE_TEMPORAL, SNAME("coverage_msaa")), rb->get_depth_msaa(), rb->get_internal_texture(), mask };
+		pass.resolve_attachments = { 3, 4 };
+		if (resolve_depth) {
+			pass.depth_resolve_attachment = targets.size();
+			targets.push_back(rb->get_depth_texture());
+		}
+	}
+	RID fb = FramebufferCacheRD::get_singleton()->get_cache_multipass(targets, { pass }, rb->get_view_count());
+	rb->set_meta(SNAME("_ange_reactive_fb_format"), int64_t(RD::get_singleton()->framebuffer_get_format(fb)));
+	return fb;
+}
+void MobileTAAU::process(const Ref<RenderSceneBuffersRD> &rb, const RenderSceneDataRD &scene, RID current_depth, RID previous_depth) {
+	const Size2i src = rb->get_internal_size(), dst = rb->get_target_size();
+	const uint32_t views = rb->get_view_count();
+	RD *rd = RD::get_singleton();
+	TemporalView *view;
+	if (rb->has_custom_data(RB_SCOPE_TEMPORAL)) {
+		view = static_cast<TemporalView *>(rb->get_custom_data(RB_SCOPE_TEMPORAL).ptr());
+	} else {
+		Ref<TemporalView> data;
+		data.instantiate();
+		rb->set_custom_data(RB_SCOPE_TEMPORAL, data);
+		view = data.ptr();
+	}
+	if (!view->initialized) {
+		view->initialized = true;
+#ifdef METAL_MFXTEMPORAL_ENABLED
+		const bool native_device = !force_fragment && rd->has_feature(RD::SUPPORTS_METALFX_TEMPORAL);
+		const double min_scale = native_device ? double(rd->limit_get(RD::LIMIT_METALFX_TEMPORAL_SCALER_MIN_SCALE)) / 1000000.0 : 0;
+		const double max_scale = native_device ? double(rd->limit_get(RD::LIMIT_METALFX_TEMPORAL_SCALER_MAX_SCALE)) / 1000000.0 : 0;
+		const double sx = double(src.x) / dst.x, sy = double(src.y) / dst.y;
+		if (native_device && MIN(sx, sy) >= min_scale && MAX(sx, sy) <= max_scale) {
+			MFXTemporalEffect::CreateParams cp;
+			cp.input_size = src;
+			cp.output_size = dst;
+			cp.input_format = rb->get_base_data_format();
+			cp.depth_format = rd->texture_get_format(current_depth.is_valid() ? current_depth : rb->get_depth_texture(0)).format;
+			cp.motion_format = RD::DATA_FORMAT_R16G16_SFLOAT;
+			cp.output_format = RD::DATA_FORMAT_R16G16B16A16_SFLOAT;
+			cp.reactive_format = RD::DATA_FORMAT_R8_UNORM;
+			cp.motion_vector_scale = src;
+			for (uint32_t eye = 0; eye < views; ++eye) {
+				auto *scaler = metal_fx.create_context(cp);
+				if (!scaler) {
+					break;
+				}
+				view->scalers.push_back(scaler);
+			}
+			view->native = uint32_t(view->scalers.size()) == views;
+			if (view->native) {
+				rb->create_texture(RB_SCOPE_TEMPORAL, SNAME("native_result"), cp.output_format, RD::TEXTURE_USAGE_STORAGE_BIT | raster_usage, RD::TEXTURE_SAMPLES_1, dst);
+			}
+		}
+#endif
+	}
+	uint64_t frame = RSG::rasterizer->get_frame_number();
+	static const bool trace = OS::get_singleton()->get_environment("ANGE_POSTFX_TRACE") == "1";
+	if (trace) {
+		print_line(vformat("PostFX resolve frame=%d backend=%s views=%d", frame, view->native ? "MetalFX" : "FS", views));
+	}
+	bool reset = !rb->has_taau_output() || view->camera != scene.camera || view->cut != scene.cut_revision || view->last_frame + 1 != frame;
+	view->last_frame = frame;
+	view->camera = scene.camera;
+	view->cut = scene.cut_revision;
+	uint32_t write = rb->get_taau_write_index() == 0 ? 1 : 0;
+	const StringName history[] = { SNAME("history_0"), SNAME("history_1") };
+	const StringName depth[] = { SNAME("depth_0"), SNAME("depth_1") };
+	const Pass convert = view->native ? MOTION_ONLY : previous_depth.is_valid() ? CONVERT
+																				: CONVERT_SAVE_DEPTH;
+	attachment(rb, SNAME("motion"), view->native ? RD::DATA_FORMAT_R16G16_SFLOAT : RD::DATA_FORMAT_R16G16B16A16_SFLOAT, src);
+	if (!view->native) {
+		for (auto name : history) {
+			attachment(rb, name, rb->get_base_data_format(), dst);
+		}
+		for (auto name : { SNAME("mean"), SNAME("sigma") }) {
+			attachment(rb, name, RD::DATA_FORMAT_R16G16B16A16_SFLOAT, src);
+		}
+		if (convert == CONVERT_SAVE_DEPTH) {
+			for (auto name : depth) {
+				attachment(rb, name, RD::DATA_FORMAT_R32_SFLOAT, src);
 			}
 		}
 	}
-	if (shader_version.is_valid()) {
-		shader.version_free(shader_version);
-	}
-}
-
-RID MobileTAAU::get_pipeline(OutputMode p_mode, bool p_use_lds, bool p_static_velocity) {
-	RID &pipe = pipelines[p_mode][p_use_lds ? 1 : 0][p_static_velocity ? 1 : 0];
-	if (pipe.is_null()) {
-		Vector<RD::PipelineSpecializationConstant> specs;
-		RD::PipelineSpecializationConstant sc_lds;
-		sc_lds.type = RD::PIPELINE_SPECIALIZATION_CONSTANT_TYPE_BOOL;
-		sc_lds.constant_id = 0;
-		sc_lds.bool_value = p_use_lds;
-		specs.push_back(sc_lds);
-		RD::PipelineSpecializationConstant sc_static;
-		sc_static.type = RD::PIPELINE_SPECIALIZATION_CONSTANT_TYPE_BOOL;
-		sc_static.constant_id = 1;
-		sc_static.bool_value = p_static_velocity;
-		specs.push_back(sc_static);
-		pipe = RD::get_singleton()->compute_pipeline_create(shader.version_get_shader(shader_version, p_mode), specs);
-	}
-	return pipe;
-}
-
-RD::DataFormat MobileTAAU::select_history_format(RD::DataFormat p_preferred, OutputMode &r_mode) const {
-	const uint32_t req_usage = RD::TEXTURE_USAGE_SAMPLING_BIT | RD::TEXTURE_USAGE_STORAGE_BIT;
-	RD *rd = RD::get_singleton();
-	if (p_preferred == RD::DATA_FORMAT_B10G11R11_UFLOAT_PACK32 && rd->texture_is_format_supported_for_usage(RD::DATA_FORMAT_B10G11R11_UFLOAT_PACK32, req_usage)) {
-		r_mode = OUTPUT_MODE_R11G11B10F;
-		return RD::DATA_FORMAT_B10G11R11_UFLOAT_PACK32;
-	}
-	if (p_preferred == RD::DATA_FORMAT_A2B10G10R10_UNORM_PACK32 && rd->texture_is_format_supported_for_usage(RD::DATA_FORMAT_A2B10G10R10_UNORM_PACK32, req_usage)) {
-		r_mode = OUTPUT_MODE_RGB10A2;
-		return RD::DATA_FORMAT_A2B10G10R10_UNORM_PACK32;
-	}
-	r_mode = OUTPUT_MODE_RGBA16F;
-	return RD::DATA_FORMAT_R16G16B16A16_SFLOAT;
-}
-
-void MobileTAAU::process(
-		Ref<RenderSceneBuffersRD> p_render_buffers,
-		const Projection &p_current_projection,
-		const Transform3D &p_current_transform,
-		const Projection &p_previous_projection,
-		const Transform3D &p_previous_transform,
-		const Vector2 &p_taa_jitter,
-		bool p_static_velocity) {
-	ERR_FAIL_COND(p_render_buffers.is_null());
-	UniformSetCacheRD *uniform_set_cache = UniformSetCacheRD::get_singleton();
-	MaterialStorage *material_storage = MaterialStorage::get_singleton();
-	ERR_FAIL_NULL(uniform_set_cache);
-	ERR_FAIL_NULL(material_storage);
-
-	const Size2i internal_size = p_render_buffers->get_internal_size();
-	const Size2i target_size = p_render_buffers->get_target_size();
-	const uint32_t view_count = p_render_buffers->get_view_count();
-	if (internal_size.x <= 0 || internal_size.y <= 0 || target_size.x <= 0 || target_size.y <= 0) {
-		return;
-	}
-
-	OutputMode mode = OUTPUT_MODE_RGBA16F;
-	const RD::DataFormat history_fmt = select_history_format(p_render_buffers->get_base_data_format(), mode);
-	const uint32_t usage_bits = RD::TEXTURE_USAGE_SAMPLING_BIT | RD::TEXTURE_USAGE_STORAGE_BIT;
-
-	bool just_allocated = !p_render_buffers->has_taau_output();
-	if (!p_render_buffers->has_texture(SNAME("taau"), SNAME("history_0"))) {
-		p_render_buffers->create_texture(SNAME("taau"), SNAME("history_0"), history_fmt, usage_bits, RD::TEXTURE_SAMPLES_1, target_size);
-		p_render_buffers->create_texture(SNAME("taau"), SNAME("history_1"), history_fmt, usage_bits, RD::TEXTURE_SAMPLES_1, target_size);
-		just_allocated = true;
-	}
-
-	const uint32_t prev_idx = p_render_buffers->get_taau_write_index();
-	const uint32_t write_idx = just_allocated ? 0u : (prev_idx ^ 1u);
-	const StringName read_name = (write_idx == 0u) ? SNAME("history_1") : SNAME("history_0");
-	const StringName write_name = (write_idx == 0u) ? SNAME("history_0") : SNAME("history_1");
-
+	auto *ms = MaterialStorage::get_singleton();
+	RID nearest = ms->sampler_rd_get_default(RSE::CANVAS_ITEM_TEXTURE_FILTER_NEAREST, RSE::CANVAS_ITEM_TEXTURE_REPEAT_DISABLED);
+	RID linear = ms->sampler_rd_get_default(RSE::CANVAS_ITEM_TEXTURE_FILTER_LINEAR, RSE::CANVAS_ITEM_TEXTURE_REPEAT_DISABLED);
+	auto tex = [](int binding, RID sampler, RID image) { return RD::Uniform(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, binding, { sampler, image }); };
+	auto *sets = UniformSetCacheRD::get_singleton();
+	auto *fbs = FramebufferCacheRD::get_singleton();
 	Projection correction;
-	correction.set_depth_correction(true, true, false);
-	Projection reprojection = (correction * p_previous_projection) * p_previous_transform.affine_inverse() * p_current_transform * (correction * p_current_projection).inverse();
-	// Pre-fold internal pixel-center->NDC and previous NDC->UV into reprojection_matrix.
-	const float sx = 2.0f / float(internal_size.x);
-	const float sy = 2.0f / float(internal_size.y);
-	Projection px_to_ndc;
-	px_to_ndc.columns[0] = Vector4(sx, 0.0f, 0.0f, 0.0f);
-	px_to_ndc.columns[1] = Vector4(0.0f, sy, 0.0f, 0.0f);
-	px_to_ndc.columns[2] = Vector4(0.0f, 0.0f, 2.0f, 0.0f);
-	px_to_ndc.columns[3] = Vector4(0.5f * sx - 1.0f, 0.5f * sy - 1.0f, -1.0f, 1.0f);
-	Projection ndc_to_uv;
-	ndc_to_uv.columns[0] = Vector4(0.5f, 0.0f, 0.0f, 0.0f);
-	ndc_to_uv.columns[1] = Vector4(0.0f, 0.5f, 0.0f, 0.0f);
-	ndc_to_uv.columns[2] = Vector4(0.0f, 0.0f, 1.0f, 0.0f);
-	ndc_to_uv.columns[3] = Vector4(0.5f, 0.5f, 0.0f, 1.0f);
-	Projection folded_reprojection = ndc_to_uv * reprojection * px_to_ndc;
-
-	PushConstant push = {};
-	MaterialStorage::store_camera(folded_reprojection, push.reprojection_matrix);
-	push.internal_size[0] = float(internal_size.x);
-	push.internal_size[1] = float(internal_size.y);
-	push.target_size[0] = float(target_size.x);
-	push.target_size[1] = float(target_size.y);
-	push.inv_internal_size[0] = 1.0f / float(internal_size.x);
-	push.inv_internal_size[1] = 1.0f / float(internal_size.y);
-	push.inv_target_size[0] = 1.0f / float(target_size.x);
-	push.inv_target_size[1] = 1.0f / float(target_size.y);
-	// Convert NDC taa_jitter (±1/size) to internal pixel offset (±0.5).
-	push.jitter_pixels[0] = p_taa_jitter.x * 0.5f * float(internal_size.x);
-	push.jitter_pixels[1] = -p_taa_jitter.y * 0.5f * float(internal_size.y);
-	push.variance_gamma = CLAMP(1.15f * (1080.0f / float(MAX(target_size.y, 1))), 0.85f, 1.25f);
-	push.reset_history = just_allocated ? 1.0f : 0.0f;
-	const float upscale_ratio = CLAMP((float(internal_size.x) * float(internal_size.y)) / MAX(float(target_size.x) * float(target_size.y), 1.0f), 0.25f, 1.0f);
-	push.base_upscale_alpha = Math::lerp(0.05f, 0.10f, upscale_ratio);
-
-	// Worst-case 8x8 workgroup 3x3 internal neighborhood fits in 12x12 LDS whenever 7*internal <= 8*target
-	// (covers all <=1.0x upscaling/1:1 TAA and supersampling up to 1.14x with 1-texel FP rounding margin).
-	const bool use_lds = (int64_t(7) * internal_size.x <= int64_t(8) * target_size.x) &&
-			(int64_t(7) * internal_size.y <= int64_t(8) * target_size.y);
-
-	RID nearest_sampler = material_storage->sampler_rd_get_default(RSE::CANVAS_ITEM_TEXTURE_FILTER_NEAREST, RSE::CANVAS_ITEM_TEXTURE_REPEAT_DISABLED);
-	RID linear_sampler = material_storage->sampler_rd_get_default(RSE::CANVAS_ITEM_TEXTURE_FILTER_LINEAR, RSE::CANVAS_ITEM_TEXTURE_REPEAT_DISABLED);
-	RID shader_rid = shader.version_get_shader(shader_version, mode);
-	ERR_FAIL_COND(shader_rid.is_null());
-	RID pipe = get_pipeline(mode, use_lds, p_static_velocity);
-	ERR_FAIL_COND(pipe.is_null());
-
-	RD *rd = RD::get_singleton();
-	rd->draw_command_begin_label("Mobile TAAU");
-	RD::ComputeListID cl = rd->compute_list_begin();
-	rd->compute_list_bind_compute_pipeline(cl, pipe);
-
-	const uint32_t gx = uint32_t((target_size.x + 7) / 8);
-	const uint32_t gy = uint32_t((target_size.y + 7) / 8);
-
-	for (uint32_t v = 0; v < view_count; v++) {
-		RID color_tex = p_render_buffers->get_internal_texture(v);
-		RID depth_tex = p_render_buffers->get_depth_texture(v);
-		RID vel_tex = p_render_buffers->get_velocity_buffer(false, v);
-		RID hist_read = p_render_buffers->get_texture_slice(SNAME("taau"), read_name, v, 0);
-		RID hist_write = p_render_buffers->get_texture_slice(SNAME("taau"), write_name, v, 0);
-
-		RD::Uniform u_color(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 0, { nearest_sampler, color_tex });
-		RD::Uniform u_depth(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 1, { nearest_sampler, depth_tex });
-		RD::Uniform u_vel(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 2, { nearest_sampler, vel_tex });
-		RD::Uniform u_hist(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 3, { linear_sampler, hist_read });
-		RD::Uniform u_out(RD::UNIFORM_TYPE_IMAGE, 4, { hist_write });
-
-		RD::Uniform u_exposure(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE,5,{nearest_sampler,ExposureHistogram::previous_eye(p_render_buffers,v)});
-		RID set = uniform_set_cache->get_cache(shader_rid, 0, u_color, u_depth, u_vel, u_hist, u_out,u_exposure);
-		rd->compute_list_bind_uniform_set(cl, set, 0);
-		rd->compute_list_set_push_constant(cl, &push, sizeof(PushConstant));
-		rd->compute_list_dispatch(cl, gx, gy, 1);
+	correction.set_depth_correction(scene.flip_y);
+	for (uint32_t eye = 0; eye < views; ++eye) {
+		auto slice = [&](const StringName &name) { return rb->get_texture_slice(RB_SCOPE_TEMPORAL, name, eye, 0); };
+		TemporalPush push{};
+		Projection prev = correction * scene.prev_view_projection[eye], curr = correction * scene.view_projection[eye];
+		MaterialStorage::store_camera(prev * scene.prev_cam_transform.affine_inverse() * scene.cam_transform * curr.inverse(), push.reprojection);
+		push.target[0] = dst.x;
+		push.target[1] = dst.y;
+		push.inverse_target[0] = 1.f / dst.x;
+		push.inverse_target[1] = 1.f / dst.y;
+		push.jitter[0] = scene.taa_jitter.x * .5f * src.x;
+		push.jitter[1] = scene.taa_jitter.y * .5f * src.y;
+		push.near_z = scene.prev_cam_projection.get_z_near();
+		push.far_z = scene.prev_cam_projection.get_z_far();
+		push.reset = reset;
+		push.ortho = scene.cam_orthogonal;
+		push.previous_jitter[0] = .5f * scene.prev_taa_jitter.x;
+		push.previous_jitter[1] = .5f * scene.prev_taa_jitter.y;
+		push.multiview = views > 1;
+		push.static_motion = rb->get_msaa_3d() != RSE::VIEWPORT_MSAA_DISABLED && !rd->has_feature(RD::SUPPORTS_FRAMEBUFFER_DEPTH_RESOLVE);
+		auto draw = [&](Pass mode, RID fb, RID set, Span<char> label) {
+			rd->draw_command_begin_label(label);
+			auto list = rd->draw_list_begin(fb, RD::DRAW_IGNORE_COLOR_ALL);
+			rd->draw_list_bind_render_pipeline(list, pipelines[mode].get_render_pipeline(RD::INVALID_ID, rd->framebuffer_get_format(fb)));
+			rd->draw_list_bind_uniform_set(list, set, 0);
+			rd->draw_list_set_push_constant(list, &push, sizeof(push));
+			rd->draw_list_draw(list, false, 1, 3);
+			rd->draw_list_end();
+			rd->draw_command_end_label();
+		};
+		RID color = rb->get_internal_texture(eye), motion = slice(SNAME("motion"));
+		RID z = current_depth.is_valid() ? view->layer(current_depth, eye, views) : rb->get_depth_texture(eye);
+		auto udepth = tex(1, nearest, z), velocity = tex(2, nearest, rb->get_velocity_buffer(false, eye));
+		RID kernel = shader.version_get_shader(version, convert);
+#ifdef METAL_MFXTEMPORAL_ENABLED
+		if (view->native) {
+			draw(convert, fbs->get_cache(motion), sets->get_cache(kernel, 0, udepth, velocity), "MetalFX Motion Convert");
+			MFXTemporalEffect::Params args;
+			args.src = color;
+			args.motion = motion;
+			args.depth = z;
+			args.exposure = ExposureHistogram::native_exposure(rb, eye);
+			args.reactive = slice(SNAME("reactive"));
+			args.dst = slice(SNAME("native_result"));
+			args.jitter_offset = Vector2(push.jitter[0], -push.jitter[1]);
+			args.reset = reset;
+			rd->draw_command_begin_label("MetalFX Temporal Encode");
+			metal_fx.process(view->scalers[eye], args);
+			rd->draw_command_end_label();
+			continue;
+		}
+#endif
+		RID old_z = previous_depth.is_valid() ? view->layer(previous_depth, eye, views) : slice(depth[write ^ 1]);
+		RID mean = slice(SNAME("mean")), sigma = slice(SNAME("sigma"));
+		RID fb = convert == CONVERT_SAVE_DEPTH ? fbs->get_cache(motion, mean, sigma, slice(depth[write])) : fbs->get_cache(motion, mean, sigma);
+		draw(convert, fb, sets->get_cache(kernel, 0, tex(0, nearest, color), udepth, velocity, tex(3, nearest, old_z)), "TAAU FS Convert");
+		kernel = shader.version_get_shader(version, UPSCALE);
+		draw(UPSCALE, fbs->get_cache(slice(history[write])), sets->get_cache(kernel, 0, tex(0, linear, color), tex(1, nearest, motion), tex(2, nearest, mean), tex(3, nearest, sigma), tex(4, linear, slice(history[write ^ 1])), tex(5, nearest, ExposureHistogram::previous_eye(rb, eye)), tex(6, linear, slice(SNAME("reactive")))), "TAAU FS Upscale");
 	}
-
-	rd->compute_list_end();
-	rd->draw_command_end_label();
-
-	p_render_buffers->set_taau_output_state(write_idx, true);
+	rb->set_taau_output_state(view->native ? 2 : write, true);
 }

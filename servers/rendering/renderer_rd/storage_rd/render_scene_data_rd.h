@@ -40,6 +40,8 @@ class RenderSceneDataRD : public RenderSceneData {
 	GDCLASS(RenderSceneDataRD, RenderSceneData);
 
 public:
+	RID camera;
+	uint64_t cut_revision = 0;
 	bool calculate_motion_vectors = false;
 
 	Transform3D cam_transform;

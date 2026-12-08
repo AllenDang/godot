@@ -2093,11 +2093,19 @@ Dictionary RenderingServer::get_postfx_capabilities() const {
 	if (get_current_rendering_driver_name() == "dummy" || method == "dummy" ||
 			(!get_rendering_device() && method != "gl_compatibility")) {
 		caps["state_only"] = true;
+		caps["rcas"] = true;
+		caps["physical_bloom"] = true;
+		caps["local_exposure"] = true;
 		return caps;
 	}
 	if (method == "mobile" || method == "ange_unified") {
 		caps["combine_lut"] = true;
 		caps["histogram"] = true;
+		caps["taau_fragment"] = true;
+		caps["metalfx_temporal"] = get_rendering_device() && get_rendering_device()->has_feature(RenderingDevice::SUPPORTS_METALFX_TEMPORAL);
+		caps["rcas"] = true;
+		caps["physical_bloom"] = true;
+		caps["local_exposure"] = true;
 	}
 	return caps;
 }

@@ -249,7 +249,7 @@ public:
 
 	// Allocate shared buffers
 	void allocate_blur_textures();
-	int allocate_glow_textures(Size2i p_source_size, int p_levels);
+	int allocate_glow_textures(Size2i p_source_size, int p_levels, bool p_physical);
 	void mark_back_color_used() { back_color_used = true; }
 	void release_unused_raster_buffers();
 	void allocate_dof_weight_buffers();
@@ -348,12 +348,18 @@ public:
 		taau_ready = p_ready;
 	}
 	_FORCE_INLINE_ bool has_taau_output() const {
-		return taau_ready && has_texture(SNAME("taau"), taau_write_index == 0 ? SNAME("history_0") : SNAME("history_1"));
+		return taau_ready && (taau_write_index == 2 || has_texture(SNAME("taau"), taau_write_index == 0 ? SNAME("history_0") : SNAME("history_1")));
 	}
 	_FORCE_INLINE_ RID get_taau_output_texture() const {
+		if (taau_write_index == 2) {
+			return get_texture(SNAME("taau"), SNAME("native_result"));
+		}
 		return get_texture(SNAME("taau"), taau_write_index == 0 ? SNAME("history_0") : SNAME("history_1"));
 	}
 	_FORCE_INLINE_ RID get_taau_output_texture(const uint32_t p_layer) {
+		if (taau_write_index == 2) {
+			return get_texture_slice(SNAME("taau"), SNAME("native_result"), p_layer, 0);
+		}
 		return get_texture_slice(SNAME("taau"), taau_write_index == 0 ? SNAME("history_0") : SNAME("history_1"), p_layer, 0);
 	}
 

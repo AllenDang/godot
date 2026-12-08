@@ -1022,6 +1022,9 @@ layout(location = 1) out vec4 specular_buffer; //specular and SSS (subsurface sc
 #else
 
 layout(location = 0) out vec4 frag_color;
+#ifdef WRITE_REACTIVE
+layout(location = 1) out float reactive_coverage;
+#endif
 #ifdef DEFER_OPAQUE_FOG
 layout(location = 1) out float fog_eligibility;
 #endif
@@ -2427,6 +2430,9 @@ void main() {
 #endif
 #endif
 	frag_color = out_color;
+	#ifdef WRITE_REACTIVE
+	reactive_coverage = clamp(float(alpha),0.0,1.0);
+#endif
 	frag_color.rgb *= view_pre_exposure(int(ViewIndex));
 
 	if (sc_use_material_debanding()) {

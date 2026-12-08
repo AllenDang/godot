@@ -56,6 +56,10 @@ namespace RendererRD { class CombineLUT; class ExposureHistogram; }
 #include "servers/rendering/renderer_rd/effects/metal_fx.h"
 #endif
 
+namespace RendererRD {
+class BilateralGrid;
+}
+
 class RendererSceneRenderRD : public RendererSceneRender, public RenderingShaderLibrary {
 	friend RendererRD::SkyRD;
 	friend RendererRD::GI;
@@ -67,6 +71,7 @@ protected:
 	RendererRD::DebugEffects *debug_effects = nullptr;
 	RendererRD::Luminance *luminance = nullptr;
 	RendererRD::SMAA *smaa = nullptr;
+	RendererRD::BilateralGrid *bilateral_grid = nullptr;
 	RendererRD::ExposureHistogram *exposure_histogram = nullptr;
 	RendererRD::CombineLUT *combine_lut = nullptr;
 	RendererRD::ToneMapper *tone_mapper = nullptr;
@@ -94,6 +99,7 @@ protected:
 
 	virtual void setup_render_buffer_data(Ref<RenderSceneBuffersRD> p_render_buffers) = 0;
 
+	void resolve_flora_tiles(const Ref<RenderSceneBuffersRD> &rb, RenderDataRD *data, bool defer_fog, bool velocity);
 	virtual void _render_scene(RenderDataRD *p_render_data, const Color &p_default_color) = 0;
 	virtual void _render_buffers_debug_draw(const RenderDataRD *p_render_data);
 

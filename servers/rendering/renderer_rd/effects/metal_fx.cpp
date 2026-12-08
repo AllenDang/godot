@@ -32,6 +32,7 @@
 
 #include "metal_fx.h"
 
+#include "core/os/os.h"
 #include "drivers/metal/pixel_formats.h"
 #include "drivers/metal/rendering_device_driver_metal3.h"
 #include "servers/rendering/renderer_rd/storage_rd/render_scene_buffers_rd.h"
@@ -150,12 +151,24 @@ MFXTemporalContext *MFXTemporalEffect::create_context(CreateParams p_params) con
 	desc->setColorTextureFormat((MTL::PixelFormat)pf.getMTLPixelFormat(p_params.input_format));
 	desc->setDepthTextureFormat((MTL::PixelFormat)pf.getMTLPixelFormat(p_params.depth_format));
 	desc->setMotionTextureFormat((MTL::PixelFormat)pf.getMTLPixelFormat(p_params.motion_format));
+	if (p_params.reactive_format != RDD::DATA_FORMAT_MAX) {
+		if (!class_respondsToSelector(object_getClass((id)desc.get()), sel_registerName("setReactiveMaskTextureEnabled:")) ||
+				!class_respondsToSelector(object_getClass((id)desc.get()), sel_registerName("setReactiveMaskTextureFormat:"))) {
+			return nullptr;
+		}
+		desc->setReactiveMaskTextureEnabled(true);
+		desc->setReactiveMaskTextureFormat(MTL::PixelFormatR8Unorm);
+	}
 	desc->setAutoExposureEnabled(false);
 
 	desc->setOutputTextureFormat((MTL::PixelFormat)pf.getMTLPixelFormat(p_params.output_format));
 
 	MFXTemporalContext *context = memnew(MFXTemporalContext);
 	context->scaler = desc->newTemporalScaler(dev);
+	if (!context->scaler || (p_params.reactive_format != RDD::DATA_FORMAT_MAX && !class_respondsToSelector(object_getClass((id)context->scaler), sel_registerName("setReactiveMaskTexture:")))) {
+		memdelete(context);
+		return nullptr;
+	}
 	context->scaler->setMotionVectorScaleX(p_params.motion_vector_scale.x);
 	context->scaler->setMotionVectorScaleY(p_params.motion_vector_scale.y);
 	context->scaler->setDepthReversed(true); // Godot uses reverse Z per https://github.com/godotengine/godot/pull/88328
@@ -164,22 +177,32 @@ MFXTemporalContext *MFXTemporalEffect::create_context(CreateParams p_params) con
 }
 
 void MFXTemporalEffect::process(RendererRD::MFXTemporalContext *p_ctx, RendererRD::MFXTemporalEffect::Params p_params) {
+	p_ctx->scaler->retain();
 	CallbackArgs *userdata = args_allocator.alloc(
 			this,
 			RDD::TextureID(RD::get_singleton()->get_driver_resource(RDC::DRIVER_RESOURCE_TEXTURE, p_params.src)),
 			RDD::TextureID(RD::get_singleton()->get_driver_resource(RDC::DRIVER_RESOURCE_TEXTURE, p_params.depth)),
 			RDD::TextureID(RD::get_singleton()->get_driver_resource(RDC::DRIVER_RESOURCE_TEXTURE, p_params.motion)),
+			p_params.reactive.is_valid() ? RDD::TextureID(RD::get_singleton()->get_driver_resource(RDC::DRIVER_RESOURCE_TEXTURE, p_params.reactive)) : RDD::TextureID(),
 			p_params.exposure.is_valid() ? RDD::TextureID(RD::get_singleton()->get_driver_resource(RDC::DRIVER_RESOURCE_TEXTURE, p_params.exposure)) : RDD::TextureID(),
 			p_params.jitter_offset,
 			RDD::TextureID(RD::get_singleton()->get_driver_resource(RDC::DRIVER_RESOURCE_TEXTURE, p_params.dst)),
 			*p_ctx,
 			p_params.reset);
-	RD::CallbackResource res[3] = {
+	RD::CallbackResource res[6] = {
 		{ .rid = p_params.src, .usage = RD::CALLBACK_RESOURCE_USAGE_TEXTURE_SAMPLE },
 		{ .rid = p_params.depth, .usage = RD::CALLBACK_RESOURCE_USAGE_TEXTURE_SAMPLE },
+		{ .rid = p_params.motion, .usage = RD::CALLBACK_RESOURCE_USAGE_TEXTURE_SAMPLE },
 		{ .rid = p_params.dst, .usage = RD::CALLBACK_RESOURCE_USAGE_STORAGE_IMAGE_READ_WRITE },
 	};
-	RD::get_singleton()->driver_callback_add((RDD::DriverCallback)MFXTemporalEffect::callback, userdata, VectorView<RD::CallbackResource>(res, 3));
+	uint32_t count = 4;
+	if (p_params.exposure.is_valid()) {
+		res[count++] = { .rid = p_params.exposure, .usage = RD::CALLBACK_RESOURCE_USAGE_TEXTURE_SAMPLE };
+	}
+	if (p_params.reactive.is_valid()) {
+		res[count++] = { .rid = p_params.reactive, .usage = RD::CALLBACK_RESOURCE_USAGE_TEXTURE_SAMPLE };
+	}
+	RD::get_singleton()->driver_callback_add((RDD::DriverCallback)MFXTemporalEffect::callback, userdata, VectorView<RD::CallbackResource>(res, count));
 }
 
 void MFXTemporalEffect::callback(RDD *p_driver, RDD::CommandBufferID p_command_buffer, CallbackArgs *p_userdata) {
@@ -199,13 +222,22 @@ void MFXTemporalEffect::callback(RDD *p_driver, RDD::CommandBufferID p_command_b
 	scaler->setDepthTexture(depth);
 	scaler->setMotionTexture(motion);
 	scaler->setExposureTexture(exposure);
+	if (p_userdata->reactive.id) {
+		scaler->setReactiveMaskTexture(reinterpret_cast<MTL::Texture *>(p_userdata->reactive.id));
+	}
 	scaler->setJitterOffsetX(p_userdata->jitter_offset.x);
 	scaler->setJitterOffsetY(p_userdata->jitter_offset.y);
 	scaler->setOutputTexture(dst_texture);
 	MTLFX::TemporalScaler *s = static_cast<MTLFX::TemporalScaler *>(scaler);
 	MTL3::MDCommandBuffer *cmd = (MTL3::MDCommandBuffer *)(p_command_buffer.id);
 	s->encodeToCommandBuffer(cmd->get_command_buffer());
+	if (p_userdata->reset && p_userdata->reactive.id && exposure && OS::get_singleton()->get_environment("ANGE_POSTFX_TRACE") == "1") {
+		print_line(vformat("MetalFX Temporal encoded reset=1 motion=%dx%d reactive=%dx%d exposure=%dx%d",
+				int(motion->width()), int(motion->height()), int(scaler->reactiveMaskTexture()->width()),
+				int(scaler->reactiveMaskTexture()->height()), int(exposure->width()), int(exposure->height())));
+	}
 	obj->retain_resource(scaler);
+	scaler->release();
 
 	CallbackArgs::free(&p_userdata);
 }

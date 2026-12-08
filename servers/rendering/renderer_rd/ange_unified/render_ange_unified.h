@@ -4,7 +4,6 @@
 
 #pragma once
 
-#include "ange_temporal_upscaler.h"
 #include "ange_unified_types.h"
 #include "core/templates/paged_allocator.h"
 #include "kulla_conty_lut.h"
@@ -133,7 +132,7 @@ private:
 	RealtimeHybridGI hybrid_gi;
 	WorldVoxelGI world_voxels;
 	float world_probe_gain = 0.0f;
-	AngeTemporalUpscaler temporal_upscaler;
+
 	RendererRD::AerialPerspective aerial_perspective;
 	RendererRD::MobileFog mobile_fog;
 
@@ -156,7 +155,6 @@ private:
 			SceneShaderAngeUnified::ShaderData::GBUF_MODEL_CHARACTER;
 
 	bool disable_ubershaders = false;
-	bool enable_taau = false;
 
 	class RenderBufferDataAngeUnified : public RenderBufferCustomDataRD {
 		GDCLASS(RenderBufferDataAngeUnified, RenderBufferCustomDataRD);
@@ -171,7 +169,6 @@ private:
 		RID gbuf1; // RGB10A2_UNORM: OctNormal(10+10) + ParamB(10) + ShadingModel(2)
 		RID gbuf2; // RGBA8_UNORM: AO + ParamG + ParamB2 + Flags
 		RID gbuf_depth[2]; // Ping-pong R32_SFLOAT Reversed-Z depth (zero-copy prev_depth!)
-		RID raw_scene_color; // Jittered HDR scene target prior to TAAU resolve
 
 		RID last_resolved_color;
 		RID last_resolved_depth;
@@ -192,7 +189,7 @@ private:
 			bool pending = false;
 			bool requested = false;
 		} sdsm;
-		Projection prev_view_proj;
+
 		uint32_t curr_depth_ping = 0;
 		uint32_t last_valid_depth_ping = 0;
 		bool prev_frame_valid = false;
@@ -229,9 +226,8 @@ private:
 
 		void ensure_allocated(RD::DataFormat p_color_format);
 		RID tile_color;
-		RID ensure_raw_scene_color();
-		RID get_main_multipass_fb(RID p_output, bool p_use_raw_color, bool p_use_flora = false, bool p_flora_desktop_compute = false, bool p_flora_has_velocity = false);
-		RID get_single_forward_fb(bool p_use_raw_color, bool p_resolve_depth = false);
+		RID get_main_multipass_fb(RID p_output, bool p_use_flora = false, bool p_flora_desktop_compute = false, bool p_flora_has_velocity = false);
+		RID get_single_forward_fb(bool p_resolve_depth = false);
 		RID get_gbuffer_input_uniform_set(RID p_tile_shader_rd);
 		RID get_motion_vectors_fb();
 
@@ -284,6 +280,7 @@ private:
 		bool dynamic_motion_only = false;
 		bool allow_reflection_probes = true;
 		bool defer_opaque_fog = false;
+		bool write_reactive = false;
 
 		RenderListParameters(GeometryInstanceSurfaceDataCache **p_elements, RenderElementInfo *p_element_info, int p_element_count, bool p_reverse_cull, PassMode p_pass_mode, RID p_render_pass_uniform_set, SceneShaderAngeUnified::ShaderSpecialization p_base_specialization, bool p_force_wireframe = false, const Vector2 &p_uv_offset = Vector2(), float p_lod_distance_multiplier = 0.0f, float p_screen_mesh_lod_threshold = 0.0f, uint32_t p_view_count = 1, uint32_t p_element_offset = 0, bool p_use_material_feedback = false) {
 			elements = p_elements;

@@ -9,8 +9,8 @@ using namespace RendererRD;
 namespace {
 class Meter : public RenderBufferCustomDataRD {
 public:
-	RID camera, environment, exposure[2], bins;
-	Vector<RID> layers[2];
+	RID camera, environment, exposure[2], scalar[2], bins;
+	Vector<RID> layers[2], scalar_layers[2];
 	uint32_t write = 0;
 	bool snap = true;
 	Transform3D transform;
@@ -28,6 +28,13 @@ public:
 			RD::get_singleton()->free_rid(bins);
 		}
 		bins = RID();
+		for (int i = 0; i < 2; ++i) {
+			if (scalar[i].is_valid()) {
+				RD::get_singleton()->free_rid(scalar[i]);
+			}
+			scalar[i] = RID();
+			scalar_layers[i].clear();
+		}
 		layers[0].clear();
 		layers[1].clear();
 	}
@@ -58,7 +65,6 @@ void ExposureHistogram::begin_frame(const Ref<RenderSceneBuffersRD> &rb, RID env
 			rb->set_taau_output_state(0, false);
 			rb->remove_meta(SNAME("_ange_pre_exposure"));
 			rb->set_custom_data(SNAME("metering"), {});
-			rb->clear_context(SNAME("postfx_analysis"));
 		}
 		return;
 	}
@@ -83,6 +89,7 @@ void ExposureHistogram::begin_frame(const Ref<RenderSceneBuffersRD> &rb, RID env
 		// The old display exposure can already clip the first image after a cut.
 		// Seed this frame's shading with unity before the new measurement snaps.
 		if (m->exposure[0].is_valid()) {
+			RD::get_singleton()->texture_clear(m->scalar[m->write], Color(1, 1, 1, 1), 0, 1, 0, rb->get_view_count());
 			RD::get_singleton()->texture_clear(m->exposure[m->write], Color(1, 1, 0, 1), 0, 1, 0, rb->get_view_count());
 		}
 	}
@@ -95,10 +102,15 @@ void ExposureHistogram::begin_frame(const Ref<RenderSceneBuffersRD> &rb, RID env
 		tf.array_layers = rb->get_view_count();
 		tf.usage_bits = RD::TEXTURE_USAGE_SAMPLING_BIT | RD::TEXTURE_USAGE_STORAGE_BIT | RD::TEXTURE_USAGE_CAN_COPY_TO_BIT | RD::TEXTURE_USAGE_CAN_COPY_FROM_BIT;
 		for (int i = 0; i < 2; i++) {
+			auto scalar_format = tf;
+			scalar_format.format = RD::DATA_FORMAT_R32_SFLOAT;
+			m->scalar[i] = rd->texture_create(scalar_format, RD::TextureView());
+			rd->texture_clear(m->scalar[i], Color(1, 1, 1, 1), 0, 1, 0, tf.array_layers);
 			m->exposure[i] = rd->texture_create(tf, RD::TextureView());
 			rd->set_resource_name(m->exposure[i], i ? "Exposure ring B" : "Exposure ring A");
 			rd->texture_clear(m->exposure[i], Color(1, 1, 0, 1), 0, 1, 0, tf.array_layers);
 			for (uint32_t eye = 0; eye < tf.array_layers; eye++) {
+				m->scalar_layers[i].push_back(rd->texture_create_shared_from_slice(RD::TextureView(), m->scalar[i], eye, 0));
 				m->layers[i].push_back(rd->texture_create_shared_from_slice(RD::TextureView(), m->exposure[i], eye, 0));
 			}
 		}
@@ -116,6 +128,17 @@ RID ExposureHistogram::display_texture(const Ref<RenderSceneBuffersRD> &rb) {
 	Meter *m = meter(rb);
 	return m ? m->exposure[m->write] : RID();
 }
+RID ExposureHistogram::native_exposure(const Ref<RenderSceneBuffersRD> &rb, uint32_t eye) {
+	Meter *m = meter(rb);
+	if (m) {
+		return m->scalar_layers[m->write ^ 1][eye];
+	}
+	if (!rb->has_texture(SNAME("taau"), SNAME("unity"))) {
+		RID tex = rb->create_texture(SNAME("taau"), SNAME("unity"), RD::DATA_FORMAT_R32_SFLOAT, RD::TEXTURE_USAGE_SAMPLING_BIT | RD::TEXTURE_USAGE_CAN_COPY_TO_BIT, RD::TEXTURE_SAMPLES_1, Size2i(1, 1), 1);
+		RD::get_singleton()->texture_clear(tex, Color(1, 1, 1, 1), 0, 1, 0, 1);
+	}
+	return rb->get_texture(SNAME("taau"), SNAME("unity"));
+}
 RID ExposureHistogram::previous_eye(const Ref<RenderSceneBuffersRD> &rb, uint32_t eye) {
 	Meter *m = meter(rb);
 	return m ? m->layers[m->write ^ 1][eye] : TextureStorage::get_singleton()->texture_rd_get_default(TextureStorage::DEFAULT_RD_TEXTURE_WHITE);
@@ -126,7 +149,7 @@ RID ExposureHistogram::analysis(const Ref<RenderSceneBuffersRD> &rb, Size2i size
 		rb->clear_context(scope);
 	}
 	if (!rb->has_texture(scope, name)) {
-		rb->create_texture(scope, name, RD::DATA_FORMAT_R32_SFLOAT, RD::TEXTURE_USAGE_SAMPLING_BIT | RD::TEXTURE_USAGE_COLOR_ATTACHMENT_BIT, RD::TEXTURE_SAMPLES_1, size);
+		rb->create_texture(scope, name, RD::DATA_FORMAT_R16G16B16A16_SFLOAT, RD::TEXTURE_USAGE_SAMPLING_BIT | RD::TEXTURE_USAGE_COLOR_ATTACHMENT_BIT, RD::TEXTURE_SAMPLES_1, size);
 	}
 	return rb->get_texture_slice(scope, name, eye, 0);
 }
@@ -156,7 +179,8 @@ void ExposureHistogram::measure(const Ref<RenderSceneBuffersRD> &rb, RID env, RI
 		if (pipelines[pass].is_null()) {
 			pipelines[pass] = rd->compute_pipeline_create(kernel);
 		}
-		RID set = UniformSetCacheRD::get_singleton()->get_cache(kernel, 0, bins, tex, prev, out);
+		RD::Uniform scalar(RD::UNIFORM_TYPE_IMAGE, 4, m->scalar_layers[m->write][eye]);
+		RID set = pass ? UniformSetCacheRD::get_singleton()->get_cache(kernel, 0, bins, tex, prev, out, scalar) : UniformSetCacheRD::get_singleton()->get_cache(kernel, 0, bins, tex, prev, out);
 		auto list = rd->compute_list_begin();
 		rd->compute_list_bind_compute_pipeline(list, pipelines[pass]);
 		rd->compute_list_bind_uniform_set(list, set, 0);

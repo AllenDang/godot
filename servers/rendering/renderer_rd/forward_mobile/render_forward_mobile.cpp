@@ -28,10 +28,10 @@
 /* SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.                 */
 /**************************************************************************/
 
-#include "servers/rendering/renderer_rd/effects/exposure_histogram.h"
 #include "render_forward_mobile.h"
 
 #include "core/config/project_settings.h"
+#include "servers/rendering/renderer_rd/effects/exposure_histogram.h"
 #include "servers/rendering/renderer_rd/forward_mobile/flora_tile_vis.h"
 #include "servers/rendering/renderer_rd/framebuffer_cache_rd.h"
 #include "servers/rendering/renderer_rd/storage_rd/light_storage.h"
@@ -41,6 +41,7 @@
 #include "servers/rendering/renderer_rd/uniform_set_cache_rd.h"
 #include "servers/rendering/rendering_device.h"
 #include "servers/rendering/rendering_server_default.h"
+#include "servers/rendering/storage/environment_storage.h"
 #include "servers/rendering/storage/ltc_lut.gen.h"
 
 #ifndef XR_DISABLED
@@ -184,24 +185,6 @@ void RenderForwardMobile::RenderBufferDataForwardMobile::ensure_fsr2(RendererRD:
 	}
 }
 
-#ifdef METAL_MFXTEMPORAL_ENABLED
-bool RenderForwardMobile::RenderBufferDataForwardMobile::ensure_mfx_temporal(RendererRD::MFXTemporalEffect *p_effect) {
-	if (mfx_temporal_context == nullptr && render_buffers != nullptr && p_effect != nullptr) {
-		RendererRD::MFXTemporalEffect::CreateParams params;
-		params.input_size = render_buffers->get_internal_size();
-		params.output_size = render_buffers->get_target_size();
-		params.input_format = render_buffers->get_base_data_format();
-		params.depth_format = render_buffers->get_depth_format(false, false, render_buffers->get_can_be_storage());
-		params.motion_format = render_buffers->get_velocity_format();
-		params.reactive_format = render_buffers->get_base_data_format();
-		params.output_format = render_buffers->has_upscaled_texture() ? render_buffers->get_texture_format(RB_SCOPE_BUFFERS, RB_TEX_COLOR_UPSCALED).format : render_buffers->get_base_data_format();
-		params.motion_vector_scale = render_buffers->get_internal_size();
-		mfx_temporal_context = p_effect->create_context(params);
-		return true;
-	}
-	return false;
-}
-#endif
 
 void RenderForwardMobile::RenderBufferDataForwardMobile::free_data() {
 	// this should already be done but JIC..
@@ -212,12 +195,6 @@ void RenderForwardMobile::RenderBufferDataForwardMobile::free_data() {
 		memdelete(fsr2_context);
 		fsr2_context = nullptr;
 	}
-#ifdef METAL_MFXTEMPORAL_ENABLED
-	if (mfx_temporal_context) {
-		memdelete(mfx_temporal_context);
-		mfx_temporal_context = nullptr;
-	}
-#endif
 }
 
 void RenderForwardMobile::RenderBufferDataForwardMobile::configure(RenderSceneBuffersRD *p_render_buffers) {
@@ -946,7 +923,6 @@ void RenderForwardMobile::_render_scene(RenderDataRD *p_render_data, const Color
 		SCALE_NONE,
 		SCALE_TAAU,
 		SCALE_FSR2,
-		SCALE_MFX,
 	} scale_type = SCALE_NONE;
 
 	if (!is_reflection_probe) {
@@ -958,11 +934,7 @@ void RenderForwardMobile::_render_scene(RenderDataRD *p_render_data, const Color
 				scale_type = SCALE_FSR2;
 				break;
 			case RSE::VIEWPORT_SCALING_3D_MODE_METALFX_TEMPORAL:
-#ifdef METAL_MFXTEMPORAL_ENABLED
-				scale_type = SCALE_MFX;
-#else
 				scale_type = SCALE_TAAU;
-#endif
 				break;
 			default:
 				break;
@@ -970,6 +942,7 @@ void RenderForwardMobile::_render_scene(RenderDataRD *p_render_data, const Color
 	}
 
 	bool using_upscaling = scale_type != SCALE_NONE;
+	const bool temporal_coverage = !is_reflection_probe && (using_taa || scale_type == SCALE_TAAU) && scale_type != SCALE_FSR2;
 	bool motion_vectors_required = !is_reflection_probe && (has_override_velocity || using_debug_mvs || ce_needs_motion_vectors || using_taa || using_upscaling);
 	p_render_data->scene_data->calculate_motion_vectors = motion_vectors_required;
 
@@ -986,14 +959,16 @@ void RenderForwardMobile::_render_scene(RenderDataRD *p_render_data, const Color
 	Size2i screen_size;
 	RID framebuffer;
 	bool reverse_cull = p_render_data->scene_data->cam_transform.basis.determinant() < 0;
-	bool merge_transparent_pass = true; // If true: we can do our transparent pass in the same pass as our opaque pass.
+	bool merge_transparent_pass = !temporal_coverage; // If true: we can do our transparent pass in the same pass as our opaque pass.
+	const Dictionary &post_state = RendererEnvironmentStorage::get_singleton()->environment_get_postfx_state(p_render_data->environment);
+	const bool post_neighborhood = bool(post_state.get("local", false)) || float(post_state.get("sharpen_strength", 0)) > 0;
 	bool using_subpass_post_process = true; // If true: we can do our post processing in a subpass
 	RendererRD::MaterialStorage::Samplers samplers;
 	bool hdr_render_target = false;
 
 	RSE::ViewportMSAA msaa = rb->get_msaa_3d();
 	bool use_msaa = msaa != RSE::VIEWPORT_MSAA_DISABLED;
-	bool resolve_depth_buffer = (use_msaa && has_depth_texture_override); // We'll check more conditions later.
+	bool resolve_depth_buffer = (use_msaa && (has_depth_texture_override || temporal_coverage)); // We'll check more conditions later.
 
 	bool ce_has_post_opaque = _has_compositor_effect(RSE::COMPOSITOR_EFFECT_CALLBACK_TYPE_POST_OPAQUE, p_render_data);
 	bool ce_has_pre_transparent = _has_compositor_effect(RSE::COMPOSITOR_EFFECT_CALLBACK_TYPE_PRE_TRANSPARENT, p_render_data);
@@ -1084,7 +1059,7 @@ void RenderForwardMobile::_render_scene(RenderDataRD *p_render_data, const Color
 		if (rb->get_scaling_3d_mode() != RSE::VIEWPORT_SCALING_3D_MODE_OFF || using_taa || using_upscaling) {
 			// can't do blit subpass because we're scaling or temporally resolving
 			using_subpass_post_process = false;
-		} else if (p_render_data->environment.is_valid() && (RendererRD::ExposureHistogram::display_texture(rb).is_valid() || environment_get_glow_enabled(p_render_data->environment) || RSG::camera_attributes->camera_attributes_uses_auto_exposure(p_render_data->camera_attributes) || RSG::camera_attributes->camera_attributes_uses_dof(p_render_data->camera_attributes) || environment_get_background(p_render_data->environment) == RSE::ENV_BG_CANVAS)) {
+		} else if (p_render_data->environment.is_valid() && (post_neighborhood || RendererRD::ExposureHistogram::display_texture(rb).is_valid() || environment_get_glow_enabled(p_render_data->environment) || RSG::camera_attributes->camera_attributes_uses_auto_exposure(p_render_data->camera_attributes) || RSG::camera_attributes->camera_attributes_uses_dof(p_render_data->camera_attributes) || environment_get_background(p_render_data->environment) == RSE::ENV_BG_CANVAS)) {
 			// can't do blit subpass because we're using post processes
 			using_subpass_post_process = false;
 		}
@@ -1200,7 +1175,7 @@ void RenderForwardMobile::_render_scene(RenderDataRD *p_render_data, const Color
 			case RSE::ENV_BG_COLOR: {
 				clear_color = bg_mode == RSE::ENV_BG_CLEAR_COLOR ? p_default_bg_color : environment_get_bg_color(p_render_data->environment);
 
-				if (!p_render_data->transparent_bg && (RendererRD::ExposureHistogram::display_texture(rb).is_valid() || environment_get_fog_enabled(p_render_data->environment) || RendererEnvironmentStorage::get_singleton()->environment_get_height_fog_data(p_render_data->environment).control[3] > 0.0f)) {
+				if (!p_render_data->transparent_bg && (post_neighborhood || RendererRD::ExposureHistogram::display_texture(rb).is_valid() || environment_get_fog_enabled(p_render_data->environment) || RendererEnvironmentStorage::get_singleton()->environment_get_height_fog_data(p_render_data->environment).control[3] > 0.0f)) {
 					draw_sky_fog_only = true;
 					RendererRD::MaterialStorage::get_singleton()->material_set_param(sky.sky_scene_state.fog_material, "clear_color", Variant(clear_color));
 				}
@@ -1405,7 +1380,7 @@ void RenderForwardMobile::_render_scene(RenderDataRD *p_render_data, const Color
 				}
 
 				if (merge_transparent_pass) {
-					if (render_list[RENDER_LIST_ALPHA].element_info.size() > 0) {
+					if (!temporal_coverage && render_list[RENDER_LIST_ALPHA].element_info.size() > 0) {
 						RD::get_singleton()->draw_command_begin_label("Render Transparent");
 						rp_uniform_set = _setup_render_pass_uniform_set(RENDER_LIST_ALPHA, p_render_data, is_multiview, radiance_texture, samplers, true);
 						RenderListParameters render_list_params(render_list[RENDER_LIST_ALPHA].elements.ptr(), render_list[RENDER_LIST_ALPHA].element_info.ptr(), render_list[RENDER_LIST_ALPHA].elements.size(), reverse_cull, PASS_MODE_COLOR_TRANSPARENT, rp_uniform_set, base_specialization, get_debug_draw_mode() == RSE::VIEWPORT_DEBUG_DRAW_WIREFRAME, Vector2(), p_render_data->scene_data->lod_distance_multiplier, p_render_data->scene_data->screen_mesh_lod_threshold, p_render_data->scene_data->view_count, 0, !is_reflection_probe);
@@ -1414,7 +1389,9 @@ void RenderForwardMobile::_render_scene(RenderDataRD *p_render_data, const Color
 						_render_list(draw_list, fb_format, &render_list_params, 0, render_list_params.element_count);
 						RD::get_singleton()->draw_command_end_label();
 					}
-					rb->get_flora_subpass_resolve_callback().call(int64_t(draw_list), int64_t(fb_format), -2 - int64_t(RD::get_singleton()->draw_list_get_current_pass()), p_render_data, flora_cfg.defer_fog, flora_cfg.has_velocity);
+					if (!temporal_coverage) {
+						rb->get_flora_subpass_resolve_callback().call(int64_t(draw_list), int64_t(fb_format), -2 - int64_t(RD::get_singleton()->draw_list_get_current_pass()), p_render_data, flora_cfg.defer_fog, flora_cfg.has_velocity);
+					}
 
 					if (using_subpass_post_process) {
 						_post_process_subpass(rb->get_internal_texture(), flora_cfg.framebuffer, p_render_data);
@@ -1449,7 +1426,7 @@ void RenderForwardMobile::_render_scene(RenderDataRD *p_render_data, const Color
 						}
 					}
 
-					if (render_list[RENDER_LIST_ALPHA].element_info.size() > 0) {
+					if (!temporal_coverage && render_list[RENDER_LIST_ALPHA].element_info.size() > 0) {
 						RD::get_singleton()->draw_command_begin_label("Render Transparent Pass");
 						RENDER_TIMESTAMP("Render Transparent");
 						rp_uniform_set = _setup_render_pass_uniform_set(RENDER_LIST_ALPHA, p_render_data, is_multiview, radiance_texture, samplers, true);
@@ -1458,11 +1435,15 @@ void RenderForwardMobile::_render_scene(RenderDataRD *p_render_data, const Color
 						render_list_params.subpass = 0;
 						draw_list = RD::get_singleton()->draw_list_begin(framebuffer, RD::DRAW_DEFAULT_ALL, Vector<Color>(), 1.0f, 0, p_render_data->render_region, breadcrumb);
 						_render_list(draw_list, fb_format, &render_list_params, 0, render_list_params.element_count);
-						rb->get_flora_subpass_resolve_callback().call(int64_t(draw_list), int64_t(fb_format), -2 - int64_t(RD::get_singleton()->draw_list_get_current_pass()), p_render_data, flora_cfg.defer_fog, flora_cfg.has_velocity);
+						if (!temporal_coverage) {
+							rb->get_flora_subpass_resolve_callback().call(int64_t(draw_list), int64_t(fb_format), -2 - int64_t(RD::get_singleton()->draw_list_get_current_pass()), p_render_data, flora_cfg.defer_fog, flora_cfg.has_velocity);
+						}
 						RD::get_singleton()->draw_list_end();
 						RD::get_singleton()->draw_command_end_label();
 					} else {
-						rb->get_flora_subpass_resolve_callback().call(int64_t(0), int64_t(fb_format), int64_t(-2), p_render_data, flora_cfg.defer_fog, flora_cfg.has_velocity);
+						if (!temporal_coverage) {
+							rb->get_flora_subpass_resolve_callback().call(int64_t(0), int64_t(fb_format), int64_t(-2), p_render_data, flora_cfg.defer_fog, flora_cfg.has_velocity);
+						}
 					}
 				}
 			} else {
@@ -1482,7 +1463,7 @@ void RenderForwardMobile::_render_scene(RenderDataRD *p_render_data, const Color
 				}
 
 				RD::get_singleton()->draw_command_begin_label("Flora Tile Compute Resolve");
-				rb->get_flora_subpass_resolve_callback().call(int64_t(0), int64_t(0), int64_t(-1), p_render_data, flora_cfg.defer_fog, flora_cfg.has_velocity);
+				resolve_flora_tiles(rb, p_render_data, flora_cfg.defer_fog, flora_cfg.has_velocity);
 				RD::get_singleton()->draw_command_end_label();
 
 				RID post_flora_fb = rb_data->get_color_fbs(RenderBufferDataForwardMobile::FB_CONFIG_RENDER_PASS);
@@ -1504,11 +1485,15 @@ void RenderForwardMobile::_render_scene(RenderDataRD *p_render_data, const Color
 						RD::get_singleton()->draw_command_end_label();
 					}
 					if (merge_transparent_pass) {
-						rb->get_flora_subpass_resolve_callback().call(int64_t(draw_list), int64_t(fb_format), -2 - int64_t(RD::get_singleton()->draw_list_get_current_pass()), p_render_data, flora_cfg.defer_fog, flora_cfg.has_velocity);
+						if (!temporal_coverage) {
+							rb->get_flora_subpass_resolve_callback().call(int64_t(draw_list), int64_t(fb_format), -2 - int64_t(RD::get_singleton()->draw_list_get_current_pass()), p_render_data, flora_cfg.defer_fog, flora_cfg.has_velocity);
+						}
 					}
 					RD::get_singleton()->draw_list_end();
 				} else if (merge_transparent_pass) {
-					rb->get_flora_subpass_resolve_callback().call(int64_t(0), int64_t(fb_format), int64_t(-2), p_render_data, flora_cfg.defer_fog, flora_cfg.has_velocity);
+					if (!temporal_coverage) {
+						rb->get_flora_subpass_resolve_callback().call(int64_t(0), int64_t(fb_format), int64_t(-2), p_render_data, flora_cfg.defer_fog, flora_cfg.has_velocity);
+					}
 				}
 
 				if (!merge_transparent_pass) {
@@ -1531,7 +1516,7 @@ void RenderForwardMobile::_render_scene(RenderDataRD *p_render_data, const Color
 							_render_buffers_copy_depth_texture(p_render_data, false);
 						}
 					}
-					if (render_list[RENDER_LIST_ALPHA].element_info.size() > 0) {
+					if (!temporal_coverage && render_list[RENDER_LIST_ALPHA].element_info.size() > 0) {
 						RD::get_singleton()->draw_command_begin_label("Render Transparent Pass");
 						RENDER_TIMESTAMP("Render Transparent");
 						rp_uniform_set = _setup_render_pass_uniform_set(RENDER_LIST_ALPHA, p_render_data, is_multiview, radiance_texture, samplers, true);
@@ -1540,11 +1525,15 @@ void RenderForwardMobile::_render_scene(RenderDataRD *p_render_data, const Color
 						render_list_params.subpass = 0;
 						draw_list = RD::get_singleton()->draw_list_begin(post_flora_fb, RD::DRAW_DEFAULT_ALL, Vector<Color>(), 1.0f, 0, p_render_data->render_region, breadcrumb);
 						_render_list(draw_list, fb_format, &render_list_params, 0, render_list_params.element_count);
-						rb->get_flora_subpass_resolve_callback().call(int64_t(draw_list), int64_t(fb_format), -2 - int64_t(RD::get_singleton()->draw_list_get_current_pass()), p_render_data, flora_cfg.defer_fog, flora_cfg.has_velocity);
+						if (!temporal_coverage) {
+							rb->get_flora_subpass_resolve_callback().call(int64_t(draw_list), int64_t(fb_format), -2 - int64_t(RD::get_singleton()->draw_list_get_current_pass()), p_render_data, flora_cfg.defer_fog, flora_cfg.has_velocity);
+						}
 						RD::get_singleton()->draw_list_end();
 						RD::get_singleton()->draw_command_end_label();
 					} else {
-						rb->get_flora_subpass_resolve_callback().call(int64_t(0), int64_t(fb_format), int64_t(-2), p_render_data, flora_cfg.defer_fog, flora_cfg.has_velocity);
+						if (!temporal_coverage) {
+							rb->get_flora_subpass_resolve_callback().call(int64_t(0), int64_t(fb_format), int64_t(-2), p_render_data, flora_cfg.defer_fog, flora_cfg.has_velocity);
+						}
 					}
 				}
 			}
@@ -1623,7 +1612,7 @@ void RenderForwardMobile::_render_scene(RenderDataRD *p_render_data, const Color
 			}
 
 			if (merge_transparent_pass) {
-				if (render_list[RENDER_LIST_ALPHA].element_info.size() > 0) {
+				if (!temporal_coverage && render_list[RENDER_LIST_ALPHA].element_info.size() > 0) {
 					// transparent pass
 
 					RD::get_singleton()->draw_command_begin_label("Render Transparent");
@@ -1695,7 +1684,7 @@ void RenderForwardMobile::_render_scene(RenderDataRD *p_render_data, const Color
 					}
 				}
 
-				if (render_list[RENDER_LIST_ALPHA].element_info.size() > 0) {
+				if (!temporal_coverage && render_list[RENDER_LIST_ALPHA].element_info.size() > 0) {
 					RD::get_singleton()->draw_command_begin_label("Render Transparent Pass");
 					RENDER_TIMESTAMP("Render Transparent");
 
@@ -1718,7 +1707,23 @@ void RenderForwardMobile::_render_scene(RenderDataRD *p_render_data, const Color
 		}
 
 		// Sparse dynamic motion vectors (0 cost for static terrain/buildings; (-1, -1) sentinel derived inline).
-		if (rb_data.is_valid() && motion_vectors_required && !has_override_velocity && !use_msaa) {
+		if (temporal_coverage) {
+			RID fb = RendererRD::MobileTAAU::reactive_framebuffer(rb, resolve_depth_buffer && supports_depth_resolve);
+			auto fmt = RD::get_singleton()->framebuffer_get_format(fb);
+			auto dl = RD::get_singleton()->draw_list_begin(fb, RD::DRAW_CLEAR_COLOR_1, Vector<Color>({ Color(), Color(0, 0, 0, 0) }), 0.0f, 0, p_render_data->render_region);
+			if (!render_list[RENDER_LIST_ALPHA].elements.is_empty()) {
+				RID set = _setup_render_pass_uniform_set(RENDER_LIST_ALPHA, p_render_data, is_multiview, radiance_texture, samplers, true);
+				RenderListParameters params(render_list[RENDER_LIST_ALPHA].elements.ptr(), render_list[RENDER_LIST_ALPHA].element_info.ptr(), render_list[RENDER_LIST_ALPHA].elements.size(), reverse_cull, PASS_MODE_COLOR_TRANSPARENT, set, base_specialization, get_debug_draw_mode() == RSE::VIEWPORT_DEBUG_DRAW_WIREFRAME, Vector2(), p_render_data->scene_data->lod_distance_multiplier, p_render_data->scene_data->screen_mesh_lod_threshold, p_render_data->scene_data->view_count, 0, true);
+				params.framebuffer_format = fmt;
+				params.write_reactive = true;
+				_render_list(dl, fmt, &params, 0, params.element_count);
+			}
+			if (rb->get_flora_subpass_resolve_callback().is_valid() && rb->has_flora_translucent()) {
+				rb->get_flora_subpass_resolve_callback().call(int64_t(dl), int64_t(fmt), int64_t(-2), p_render_data, false, false);
+			}
+			RD::get_singleton()->draw_list_end();
+		}
+		if (rb_data.is_valid() && motion_vectors_required && !has_override_velocity && (!use_msaa || (temporal_coverage && supports_depth_resolve))) {
 			const bool need_clear = !velocity_cleared_by_flora_subpass;
 			const bool need_draw = scene_state.has_dynamic_opaque_motion;
 			if (need_clear || need_draw) {
@@ -1743,11 +1748,6 @@ void RenderForwardMobile::_render_scene(RenderDataRD *p_render_data, const Color
 					}
 					RD::get_singleton()->draw_command_end_label();
 				}
-			}
-			if (scale_type == SCALE_MFX && motion_vectors_store) {
-				motion_vectors_store->process(rb,
-						p_render_data->scene_data->cam_projection, p_render_data->scene_data->cam_transform,
-						p_render_data->scene_data->prev_cam_projection, p_render_data->scene_data->prev_cam_transform);
 			}
 		}
 	}
@@ -1801,39 +1801,13 @@ void RenderForwardMobile::_render_scene(RenderDataRD *p_render_data, const Color
 					fsr2_effect->upscale(params);
 				}
 				RD::get_singleton()->draw_command_end_label();
-			} else if (scale_type == SCALE_MFX) {
-#ifdef METAL_MFXTEMPORAL_ENABLED
-				if (mfx_temporal_effect) {
-					bool reset = rb_data->ensure_mfx_temporal(mfx_temporal_effect);
-					RID exposure;
-					if (RSG::camera_attributes->camera_attributes_uses_auto_exposure(p_render_data->camera_attributes)) {
-						exposure = luminance->get_current_luminance_buffer(rb);
-					}
-					RD::get_singleton()->draw_command_begin_label("MetalFX Temporal");
-					Vector2 jitter = p_render_data->scene_data->taa_jitter * 0.5f;
-					jitter *= Vector2(1.0, -1.0);
-					for (uint32_t v = 0; v < rb->get_view_count(); v++) {
-						RendererRD::MFXTemporalEffect::Params params;
-						params.src = rb->get_internal_texture(v);
-						params.depth = rb->get_depth_texture(v);
-						params.motion = rb->get_velocity_buffer(false, v);
-						params.exposure = exposure;
-						params.dst = rb->get_upscaled_texture(v);
-						params.jitter_offset = jitter;
-						params.reset = reset;
-						mfx_temporal_effect->process(rb_data->get_mfx_temporal_context(), params);
-					}
-					RD::get_singleton()->draw_command_end_label();
-				}
-#endif
 			} else if (mobile_taau) {
-				RD::get_singleton()->draw_command_begin_label("Mobile TAAU");
-				RENDER_TIMESTAMP("Mobile TAAU");
-				mobile_taau->process(rb,
-						p_render_data->scene_data->cam_projection, p_render_data->scene_data->cam_transform,
-						p_render_data->scene_data->prev_cam_projection, p_render_data->scene_data->prev_cam_transform,
-						p_render_data->scene_data->taa_jitter);
-				RD::get_singleton()->draw_command_end_label();
+				RID resolved_depth;
+				if (use_msaa && !supports_depth_resolve) {
+					_render_buffers_copy_depth_texture(p_render_data, true, true);
+					resolved_depth = rb->get_texture(RB_SCOPE_BUFFERS, RB_TEX_BACK_DEPTH);
+				}
+				mobile_taau->process(rb, *p_render_data->scene_data, resolved_depth);
 			}
 		}
 
@@ -3043,6 +3017,9 @@ void RenderForwardMobile::_render_list_template(RenderingDevice::DrawListID p_dr
 					bool lightmap = pipeline_key.version == SceneShaderForwardMobile::SHADER_VERSION_LIGHTMAP_COLOR_PASS || pipeline_key.version == SceneShaderForwardMobile::SHADER_VERSION_LIGHTMAP_COLOR_PASS_MULTIVIEW;
 					pipeline_key.version = p_params->view_count > 1 ? (lightmap ? SceneShaderForwardMobile::SHADER_VERSION_LIGHTMAP_FOG_MASK_MULTIVIEW : SceneShaderForwardMobile::SHADER_VERSION_COLOR_FOG_MASK_MULTIVIEW) : (lightmap ? SceneShaderForwardMobile::SHADER_VERSION_LIGHTMAP_FOG_MASK : SceneShaderForwardMobile::SHADER_VERSION_COLOR_FOG_MASK);
 				}
+				if (p_params->write_reactive) {
+					pipeline_key.version = p_params->view_count > 1 ? (element_info.uses_lightmap ? SceneShaderForwardMobile::SHADER_VERSION_REACTIVE_LIGHTMAP_MULTIVIEW : SceneShaderForwardMobile::SHADER_VERSION_REACTIVE_MULTIVIEW) : (element_info.uses_lightmap ? SceneShaderForwardMobile::SHADER_VERSION_REACTIVE_LIGHTMAP : SceneShaderForwardMobile::SHADER_VERSION_REACTIVE);
+				}
 			} break;
 			case PASS_MODE_SHADOW: {
 				pipeline_key.version = p_params->view_count > 1 ? SceneShaderForwardMobile::SHADER_VERSION_SHADOW_PASS_MULTIVIEW : SceneShaderForwardMobile::SHADER_VERSION_SHADOW_PASS;
@@ -4134,10 +4111,6 @@ RenderForwardMobile::RenderForwardMobile() {
 	_update_global_pipeline_data_requirements_from_project();
 
 	fsr2_effect = memnew(RendererRD::FSR2Effect);
-#ifdef METAL_MFXTEMPORAL_ENABLED
-	motion_vectors_store = memnew(RendererRD::MotionVectorsStore);
-	mfx_temporal_effect = memnew(RendererRD::MFXTemporalEffect);
-#endif
 
 	// Only update these from the project setting at init time.
 	const bool root_hdr_render_target = GLOBAL_GET("rendering/viewport/hdr_2d");
@@ -4150,16 +4123,6 @@ RenderForwardMobile::~RenderForwardMobile() {
 		memdelete(fsr2_effect);
 		fsr2_effect = nullptr;
 	}
-#ifdef METAL_MFXTEMPORAL_ENABLED
-	if (mfx_temporal_effect) {
-		memdelete(mfx_temporal_effect);
-		mfx_temporal_effect = nullptr;
-	}
-	if (motion_vectors_store) {
-		memdelete(motion_vectors_store);
-		motion_vectors_store = nullptr;
-	}
-#endif
 	RSG::light_storage->directional_shadow_atlas_set_size(0);
 
 	if (ltc.lut1_texture.is_valid()) {

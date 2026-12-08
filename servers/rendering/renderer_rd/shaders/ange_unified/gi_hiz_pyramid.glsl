@@ -214,6 +214,9 @@ void main() {
 	vec2 inv_src_size = 1.0 / vec2(src_size);
 	bool first = pc.level.x == 0;
 	bool zero_uv_off = all(equal(params.resolved_uv_offset, vec2(0.0)));
+#ifndef DEPTH_ONLY
+	zero_uv_off = zero_uv_off && all(equal(textureSize(src_color, 0), src_size));
+#endif
 
 #if defined(FUSED_GUIDE)
 	ivec2 wg0 = ivec2(gl_WorkGroupID.xy) * 8;

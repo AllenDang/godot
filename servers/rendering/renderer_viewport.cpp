@@ -159,13 +159,18 @@ void RendererViewport::_configure_3d_render_buffers(Viewport *p_viewport) {
 				WARN_PRINT_ONCE("Temporal and spatial upscaling are not supported in the Compatibility renderer. Falling back to bilinear scaling.");
 			}
 
-			if (scaling_3d_mode == RSE::VIEWPORT_SCALING_3D_MODE_FSR && (OS::get_singleton()->get_current_rendering_method() == "mobile" || OS::get_singleton()->get_current_rendering_method() == "ange_unified")) {
+			const String method = OS::get_singleton()->get_current_rendering_method();
+			const bool mobile_post = method == "mobile" || method == "ange_unified";
+			if ((mobile_post && scaling_3d_mode == RSE::VIEWPORT_SCALING_3D_MODE_FSR) ||
+					(method == "ange_unified" && scaling_3d_mode == RSE::VIEWPORT_SCALING_3D_MODE_FSR2)) {
 				scaling_3d_mode = RSE::VIEWPORT_SCALING_3D_MODE_TAAU;
 				scaling_type = RSE::scaling_3d_mode_type(scaling_3d_mode);
 			}
 
 			if (scaling_3d_mode == RSE::VIEWPORT_SCALING_3D_MODE_METALFX_TEMPORAL && !RD::get_singleton()->has_feature(RD::SUPPORTS_METALFX_TEMPORAL)) {
-				if (RD::get_singleton()->has_feature(RD::SUPPORTS_METALFX_SPATIAL)) {
+				if (mobile_post) {
+					scaling_3d_mode = RSE::VIEWPORT_SCALING_3D_MODE_TAAU;
+				} else if (RD::get_singleton()->has_feature(RD::SUPPORTS_METALFX_SPATIAL)) {
 					// Prefer MetalFX spatial if it is supported, which will be much more efficient than FSR2,
 					// as the hardware already will struggle with FSR2.
 					scaling_3d_mode = RSE::VIEWPORT_SCALING_3D_MODE_METALFX_SPATIAL;
@@ -185,7 +190,7 @@ void RendererViewport::_configure_3d_render_buffers(Viewport *p_viewport) {
 			RSE::ViewportMSAA msaa_3d = p_viewport->msaa_3d;
 
 			// If MetalFX Temporal upscaling is supported, verify limits.
-			if (scaling_3d_mode == RSE::VIEWPORT_SCALING_3D_MODE_METALFX_TEMPORAL) {
+			if (scaling_3d_mode == RSE::VIEWPORT_SCALING_3D_MODE_METALFX_TEMPORAL && !mobile_post) {
 				double min_scale = (double)RD::get_singleton()->limit_get(RD::LIMIT_METALFX_TEMPORAL_SCALER_MIN_SCALE) / 1000'000.0;
 				double max_scale = (double)RD::get_singleton()->limit_get(RD::LIMIT_METALFX_TEMPORAL_SCALER_MAX_SCALE) / 1000'000.0;
 				if ((double)scaling_3d_scale < min_scale || (double)scaling_3d_scale > max_scale) {

@@ -2,12 +2,12 @@
 /*  render_ange_unified.cpp                                               */
 /**************************************************************************/
 
-#include "servers/rendering/renderer_rd/effects/exposure_histogram.h"
 #include "render_ange_unified.h"
 
 #include "core/config/project_settings.h"
 #include "core/object/callable_mp.h"
 #include "core/os/os.h"
+#include "servers/rendering/renderer_rd/effects/exposure_histogram.h"
 #include "servers/rendering/renderer_rd/framebuffer_cache_rd.h"
 #include "servers/rendering/renderer_rd/storage_rd/light_storage.h"
 #include "servers/rendering/renderer_rd/storage_rd/mesh_storage.h"
@@ -16,6 +16,7 @@
 #include "servers/rendering/renderer_rd/uniform_set_cache_rd.h"
 #include "servers/rendering/rendering_device.h"
 #include "servers/rendering/rendering_server_default.h"
+#include "servers/rendering/storage/environment_storage.h"
 #include "servers/rendering/storage/ltc_lut.gen.h"
 
 #include "modules/modules_enabled.gen.h"
@@ -128,7 +129,7 @@ void RenderAngeUnified::fill_push_constant_instance_indices(SceneState::Instance
 
 void RenderAngeUnified::RenderBufferDataAngeUnified::free_data() {
 	RD *rd = RD::get_singleton();
-	for (RID *id : { &gbuf0, &gbuf1, &gbuf2, &gbuf_depth[0], &gbuf_depth[1], &tile_color, &raw_scene_color }) {
+	for (RID *id : { &gbuf0, &gbuf1, &gbuf2, &gbuf_depth[0], &gbuf_depth[1], &tile_color }) {
 		if (id->is_valid()) {
 			rd->free_rid(*id);
 			*id = RID();
@@ -171,7 +172,7 @@ void RenderAngeUnified::RenderBufferDataAngeUnified::ensure_allocated(RD::DataFo
 	}
 
 	RD *rd = RD::get_singleton();
-	for (RID *id : { &gbuf0, &gbuf1, &gbuf2, &gbuf_depth[0], &gbuf_depth[1], &tile_color, &raw_scene_color }) {
+	for (RID *id : { &gbuf0, &gbuf1, &gbuf2, &gbuf_depth[0], &gbuf_depth[1], &tile_color }) {
 		if (id->is_valid()) {
 			rd->free_rid(*id);
 			*id = RID();
@@ -223,25 +224,7 @@ void RenderAngeUnified::RenderBufferDataAngeUnified::ensure_allocated(RD::DataFo
 	clear_cached_handles();
 }
 
-RID RenderAngeUnified::RenderBufferDataAngeUnified::ensure_raw_scene_color() {
-	if (raw_scene_color.is_valid()) {
-		return raw_scene_color;
-	}
-	ERR_FAIL_NULL_V(render_buffers, RID());
-	RD::TextureFormat tf;
-	tf.format = allocated_color_format;
-	tf.width = allocated_size.x;
-	tf.height = allocated_size.y;
-	tf.usage_bits = RenderSceneBuffersRD::get_color_usage_bits(false, false, false);
-	if (allocated_views > 1) {
-		tf.texture_type = RD::TEXTURE_TYPE_2D_ARRAY;
-		tf.array_layers = allocated_views;
-	}
-	raw_scene_color = RD::get_singleton()->texture_create(tf, RD::TextureView());
-	return raw_scene_color;
-}
-
-RID RenderAngeUnified::RenderBufferDataAngeUnified::get_main_multipass_fb(RID p_output, bool p_use_raw_color, bool p_use_flora, bool p_flora_desktop_compute, bool p_flora_has_velocity) {
+RID RenderAngeUnified::RenderBufferDataAngeUnified::get_main_multipass_fb(RID p_output, bool p_use_flora, bool p_flora_desktop_compute, bool p_flora_has_velocity) {
 	ERR_FAIL_NULL_V(render_buffers, RID());
 	ensure_allocated(render_buffers->get_base_data_format());
 
@@ -255,7 +238,7 @@ RID RenderAngeUnified::RenderBufferDataAngeUnified::get_main_multipass_fb(RID p_
 		tile_color = RD::get_singleton()->texture_create(tf, RD::TextureView());
 		RD::get_singleton()->set_resource_name(tile_color, "Unified transient SceneColor");
 	}
-	const RID color_tex = p_output.is_valid() ? tile_color : (p_use_raw_color ? ensure_raw_scene_color() : render_buffers->get_internal_texture());
+	const RID color_tex = p_output.is_valid() ? tile_color : render_buffers->get_internal_texture();
 	const RID depth_tex = render_buffers->get_depth_texture();
 	RID vis_tex;
 	RID vel_tex;
@@ -276,7 +259,7 @@ RID RenderAngeUnified::RenderBufferDataAngeUnified::get_main_multipass_fb(RID p_
 
 	const bool coverage_resolve = p_use_flora && !p_flora_desktop_compute && render_buffers->get_flora_coverage_resolve_callback().is_valid();
 	const uint32_t views = render_buffers->get_view_count();
-	const uint32_t fb_idx = (p_use_raw_color ? 1u : 0u) | (p_use_flora ? 2u : 0u) |
+	const uint32_t fb_idx = (p_use_flora ? 2u : 0u) |
 			(p_flora_desktop_compute ? 4u : 0u) | (p_flora_has_velocity ? 8u : 0u) |
 			(coverage_resolve ? 16u : 0u) | ((curr_depth_ping & 1u) << 5);
 	MainFBCacheEntry &ce = cached_main_fb[fb_idx];
@@ -408,7 +391,7 @@ RID RenderAngeUnified::RenderBufferDataAngeUnified::get_main_multipass_fb(RID p_
 	return fb;
 }
 
-RID RenderAngeUnified::RenderBufferDataAngeUnified::get_single_forward_fb(bool p_use_raw_color, bool p_resolve_depth) {
+RID RenderAngeUnified::RenderBufferDataAngeUnified::get_single_forward_fb(bool p_resolve_depth) {
 	ERR_FAIL_NULL_V(render_buffers, RID());
 	ensure_allocated(render_buffers->get_base_data_format());
 
@@ -417,9 +400,9 @@ RID RenderAngeUnified::RenderBufferDataAngeUnified::get_single_forward_fb(bool p
 	if (use_msaa) {
 		textures.push_back(render_buffers->get_color_msaa());
 		textures.push_back(render_buffers->get_depth_msaa());
-		textures.push_back(p_use_raw_color ? ensure_raw_scene_color() : render_buffers->get_internal_texture());
+		textures.push_back(render_buffers->get_internal_texture());
 	} else {
-		textures.push_back(p_use_raw_color ? ensure_raw_scene_color() : render_buffers->get_internal_texture());
+		textures.push_back(render_buffers->get_internal_texture());
 		textures.push_back(render_buffers->get_depth_texture());
 	}
 
@@ -1773,7 +1756,7 @@ void RenderAngeUnified::_render_scene(RenderDataRD *p_render_data, const Color &
 	}
 	const bool using_debug_mvs = get_debug_draw_mode() == RSE::VIEWPORT_DEBUG_DRAW_MOTION_VECTORS;
 	const RSE::ViewportScaling3DMode scaling_mode = rb->get_scaling_3d_mode();
-	const bool using_engine_taau = !is_reflection_probe && (scaling_mode == RSE::VIEWPORT_SCALING_3D_MODE_TAAU || rb->get_use_taa());
+	const bool using_engine_taau = !is_reflection_probe && (scaling_mode == RSE::VIEWPORT_SCALING_3D_MODE_TAAU || scaling_mode == RSE::VIEWPORT_SCALING_3D_MODE_METALFX_TEMPORAL || rb->get_use_taa());
 	const bool ce_needs_mvs = _compositor_effects_has_flag(p_render_data, RSE::COMPOSITOR_EFFECT_FLAG_NEEDS_MOTION_VECTORS);
 	const bool motion_vectors_required = !is_reflection_probe && (has_override_velocity || using_debug_mvs || using_engine_taau || ce_needs_mvs);
 	p_render_data->scene_data->calculate_motion_vectors = motion_vectors_required;
@@ -1875,16 +1858,6 @@ void RenderAngeUnified::_render_scene(RenderDataRD *p_render_data, const Color &
 		global_pipeline_data_required.use_multiview = true;
 	}
 
-	// Mobile TAAU Halton-8 sub-pixel camera jitter (disabled when Viewport's own MobileTAAU / TAA is active so we don't double-jitter):
-	const bool run_taau = enable_taau && !using_engine_taau && scaling_mode != RSE::VIEWPORT_SCALING_3D_MODE_FSR2 && scaling_mode != RSE::VIEWPORT_SCALING_3D_MODE_METALFX_TEMPORAL && rb_data.is_valid() && !is_reflection_probe && !use_msaa && !is_multiview && !p_render_data->transparent_bg;
-	Vector2 jitter_pixels(0.0f, 0.0f);
-	if (run_taau && rb_data->prev_frame_valid) {
-		jitter_pixels = AngeTemporalUpscaler::compute_halton_jitter_pixels(frame);
-		p_render_data->scene_data->taa_jitter = Vector2(
-				(jitter_pixels.x * 2.0f) / float(MAX(1, screen_size.x)),
-				(jitter_pixels.y * 2.0f) / float(MAX(1, screen_size.y)));
-		p_render_data->scene_data->taa_frame_count = float(frame & 1023u);
-	}
 	if (rb_data.is_valid() && motion_vectors_required && !has_override_velocity) {
 		if (!rb->has_velocity_buffer(false)) {
 			rb_data->velocity_static_cleared = false;
@@ -2062,27 +2035,28 @@ void RenderAngeUnified::_render_scene(RenderDataRD *p_render_data, const Color &
 	const bool ce_has_post_transparent = _has_compositor_effect(RSE::COMPOSITOR_EFFECT_CALLBACK_TYPE_POST_TRANSPARENT, p_render_data);
 	const bool msaa_dof = use_msaa && !is_reflection_probe && !p_render_data->transparent_bg && RSG::camera_attributes->camera_attributes_uses_dof(p_render_data->camera_attributes);
 	const bool msaa_gi = use_msaa && !is_reflection_probe && !is_multiview && (quality.screen_ao || quality.screen_bounce || quality.screen_bent_normal || quality.world_bounce || world_voxels.wants_reflections(quality.world_reflections));
-	const bool separate_transparents = !is_reflection_probe && (ce_has_pre_transparent || scene_state.used_screen_texture || scene_state.used_depth_texture || msaa_dof || (msaa_gi && scene_state.has_depth_writing_alpha));
+	const bool separate_transparents = !is_reflection_probe && (using_engine_taau || ce_has_pre_transparent || scene_state.used_screen_texture || scene_state.used_depth_texture || msaa_dof || (msaa_gi && scene_state.has_depth_writing_alpha));
 
 	const bool override_depth = use_msaa && render_target.is_valid() && texture_storage->render_target_get_override_depth(render_target).is_valid();
 	const bool resolve_depth = use_msaa && !is_reflection_probe &&
-			(msaa_gi || msaa_dof || scene_state.used_depth_texture || override_depth || _compositor_effects_has_flag(p_render_data, RSE::COMPOSITOR_EFFECT_FLAG_ACCESS_RESOLVED_DEPTH)) &&
+			(using_engine_taau || msaa_gi || msaa_dof || scene_state.used_depth_texture || override_depth || _compositor_effects_has_flag(p_render_data, RSE::COMPOSITOR_EFFECT_FLAG_ACCESS_RESOLVED_DEPTH)) &&
 			RD::get_singleton()->has_feature(RD::SUPPORTS_FRAMEBUFFER_DEPTH_RESOLVE);
 	// GI consumes last frame's depth before the next opaque pass. On native resolve hardware it can
 	// reuse the attachment unless transparency can change it or the presentation target is external.
-	const bool copy_depth = !is_reflection_probe && (scene_state.used_depth_texture || msaa_dof || (msaa_gi && (!resolve_depth || scene_state.has_depth_writing_alpha || override_depth)));
+	const bool copy_depth = !is_reflection_probe && (scene_state.used_depth_texture || msaa_dof || (using_engine_taau && use_msaa && !resolve_depth) || (msaa_gi && (!resolve_depth || scene_state.has_depth_writing_alpha || override_depth)));
 
 	const bool use_flora_tile_vis = rb_data.is_valid() && !copy_canvas && RendererRD::FloraTileVis::is_supported(rb, is_reflection_probe, use_msaa);
 	const bool flora_desktop_compute = use_flora_tile_vis && rb->is_flora_desktop_tile_compute();
 	const bool flora_has_velocity = use_flora_tile_vis && motion_vectors_required && !has_override_velocity;
-	const bool use_raw_color = run_taau && !separate_transparents && !flora_desktop_compute;
 	// A transient attachment cannot provide history, cross-pass transparency, post-AA,
 	// a compositor input, or an MSAA resolve. Decide before any framebuffer is selected.
 	const bool screen_gi = quality.screen_ao || quality.screen_bounce || quality.screen_bent_normal ||
 			quality.world_bounce || world_voxels.wants_reflections(quality.world_reflections);
+	const Dictionary &post_state = RendererEnvironmentStorage::get_singleton()->environment_get_postfx_state(p_render_data->environment);
+	const bool post_neighborhood = bool(post_state.get("local", false)) || float(post_state.get("sharpen_strength", 0)) > 0;
 	const bool tile_output = !is_reflection_probe && !is_multiview && !use_msaa && !load_color &&
-			!copy_canvas && !defer_fog && !flora_desktop_compute && !run_taau && !motion_vectors_required &&
-			!separate_transparents && !screen_gi && !use_raw_color && !global_surface_data.screen_texture_used &&
+			!copy_canvas && !defer_fog && !flora_desktop_compute && !motion_vectors_required &&
+			!separate_transparents && !screen_gi && !global_surface_data.screen_texture_used &&
 			!global_surface_data.depth_texture_used && !p_render_data->compositor.is_valid() &&
 			get_debug_draw_mode() == RSE::VIEWPORT_DEBUG_DRAW_DISABLED &&
 			rb->get_screen_space_aa() == RSE::VIEWPORT_SCREEN_SPACE_AA_DISABLED &&
@@ -2092,11 +2066,10 @@ void RenderAngeUnified::_render_scene(RenderDataRD *p_render_data, const Color &
 			texture_storage->render_target_get_msaa(render_target) == RSE::VIEWPORT_MSAA_DISABLED &&
 			!RSG::camera_attributes->camera_attributes_uses_dof(p_render_data->camera_attributes) &&
 			!RSG::camera_attributes->camera_attributes_uses_auto_exposure(p_render_data->camera_attributes) &&
-			RendererRD::ExposureHistogram::display_texture(rb).is_null() &&
+			!post_neighborhood && RendererRD::ExposureHistogram::display_texture(rb).is_null() &&
 			(!p_render_data->environment.is_valid() || !environment_get_glow_enabled(p_render_data->environment));
 	const RID tile_target = tile_output ? texture_storage->render_target_get_rd_texture(render_target) : RID();
 	bool velocity_cleared_by_flora_subpass = false;
-	bool static_velocity = false;
 	const bool has_alpha = !render_list[RENDER_LIST_ALPHA].elements.is_empty();
 
 	RenderPassUsetKey main_rp_base_key;
@@ -2125,12 +2098,13 @@ void RenderAngeUnified::_render_scene(RenderDataRD *p_render_data, const Color &
 					? _setup_render_pass_uniform_set(RENDER_LIST_ALPHA, p_render_data, is_multiview, radiance_texture, samplers, true)
 					: resolve_main_rp_uset(scene_shader.default_shader_rd, RENDER_LIST_ALPHA, true);
 			RenderListParameters params(render_list[RENDER_LIST_ALPHA].elements.ptr(), render_list[RENDER_LIST_ALPHA].element_info.ptr(), render_list[RENDER_LIST_ALPHA].elements.size(), reverse_cull, PASS_MODE_COLOR_TRANSPARENT, rp_set, base_specialization, get_debug_draw_mode() == RSE::VIEWPORT_DEBUG_DRAW_WIREFRAME, Vector2(), p_render_data->scene_data->lod_distance_multiplier, p_render_data->scene_data->screen_mesh_lod_threshold, p_render_data->scene_data->view_count, 0, !is_reflection_probe);
+			params.write_reactive = using_engine_taau && p_refresh_back_buffers;
 			params.allow_reflection_probes = quality.local_reflections && !is_reflection_probe;
 			params.framebuffer_format = p_format;
 			params.subpass = p_subpass;
 			_render_list(p_list, p_format, &params, 0, params.element_count);
 		}
-		if (use_flora_tile_vis && rb->has_flora_translucent()) {
+		if ((use_flora_tile_vis || (using_engine_taau && use_msaa && rb->get_flora_subpass_resolve_callback().is_valid())) && rb->has_flora_translucent()) {
 			// Flora encodes transparent draws as -2 - subpass. A zero list lets the
 			// extension open a pass only if it actually has translucent clusters.
 			if (p_list == 0) {
@@ -2142,7 +2116,7 @@ void RenderAngeUnified::_render_scene(RenderDataRD *p_render_data, const Color &
 
 	if (is_reflection_probe || use_msaa) {
 		// Reflection captures and MSAA viewports use Forward shading.
-		RID fb = is_reflection_probe ? reflection_fb : (defer_fog ? mobile_fog.get_framebuffer(rb, resolve_depth) : rb_data->get_single_forward_fb(false, resolve_depth));
+		RID fb = is_reflection_probe ? reflection_fb : (defer_fog ? mobile_fog.get_framebuffer(rb, resolve_depth) : rb_data->get_single_forward_fb(resolve_depth));
 		Vector<Color> clears;
 		if (!load_color) {
 			Color cc = clear_color * inverse_luminance_multiplier;
@@ -2194,7 +2168,7 @@ void RenderAngeUnified::_render_scene(RenderDataRD *p_render_data, const Color &
 	} else {
 		// Primary Unified On-Chip Multi-Subpass Pipeline (with native 5-subpass FloraTileVis fusion when active):
 
-		RID main_fb = rb_data->get_main_multipass_fb(tile_target, use_raw_color, use_flora_tile_vis, flora_desktop_compute, flora_has_velocity);
+		RID main_fb = rb_data->get_main_multipass_fb(tile_target, use_flora_tile_vis, flora_desktop_compute, flora_has_velocity);
 		RD::FramebufferFormatID main_fb_fmt = RD::get_singleton()->framebuffer_get_format(main_fb);
 
 		Color cc = clear_color * inverse_luminance_multiplier;
@@ -2396,7 +2370,7 @@ void RenderAngeUnified::_render_scene(RenderDataRD *p_render_data, const Color &
 			}
 
 			RD::get_singleton()->draw_command_begin_label("Flora Tile Compute Resolve");
-			rb->get_flora_subpass_resolve_callback().call(int64_t(0), int64_t(0), int64_t(-1), p_render_data, false, flora_has_velocity);
+			resolve_flora_tiles(rb, p_render_data, false, flora_has_velocity);
 			RD::get_singleton()->draw_command_end_label();
 
 			if ((!defer_fog && !render_list[RENDER_LIST_CUSTOM_FORWARD].elements.is_empty()) || draw_sky || draw_sky_fog_only || (!separate_transparents && has_alpha)) {
@@ -2493,13 +2467,13 @@ void RenderAngeUnified::_render_scene(RenderDataRD *p_render_data, const Color &
 		_render_buffers_ensure_depth_texture(p_render_data);
 		if (copy_depth) {
 			aerial_perspective.record_scene_depth_copy(use_msaa && !resolve_depth);
-			_render_buffers_copy_depth_texture(p_render_data, use_msaa && !resolve_depth, msaa_gi || msaa_dof);
+			_render_buffers_copy_depth_texture(p_render_data, use_msaa && !resolve_depth, msaa_gi || msaa_dof || using_engine_taau);
 		}
 	}
 	if (separate_transparents) {
-		if (has_alpha) {
-			RID fb = rb_data->get_single_forward_fb(false, resolve_depth);
-			RD::DrawListID dl = RD::get_singleton()->draw_list_begin(fb, RD::DRAW_DEFAULT_ALL, Vector<Color>(), 1.0f, 0, p_render_data->render_region);
+		if (using_engine_taau || has_alpha) {
+			RID fb = using_engine_taau ? RendererRD::MobileTAAU::reactive_framebuffer(rb, resolve_depth) : rb_data->get_single_forward_fb(resolve_depth);
+			RD::DrawListID dl = RD::get_singleton()->draw_list_begin(fb, using_engine_taau ? RD::DRAW_CLEAR_COLOR_1 : RD::DRAW_DEFAULT_ALL, using_engine_taau ? Vector<Color>({ Color(), Color(0, 0, 0, 0) }) : Vector<Color>(), 1.0f, 0, p_render_data->render_region);
 			draw_transparents(dl, RD::get_singleton()->framebuffer_get_format(fb), 0, true);
 			RD::get_singleton()->draw_list_end();
 		} else if (use_flora_tile_vis && rb->has_flora_translucent()) {
@@ -2513,24 +2487,20 @@ void RenderAngeUnified::_render_scene(RenderDataRD *p_render_data, const Color &
 		rb_data->last_resolved_color = RID();
 		rb_data->last_resolved_depth = RID();
 	}
-	if (!tile_output && !is_reflection_probe && (!use_msaa || msaa_gi)) {
-		if (run_taau && !use_raw_color) {
-			copy_effects->copy_to_fb_rect(rb->get_internal_texture(), FramebufferCacheRD::get_singleton()->get_cache(rb_data->ensure_raw_scene_color()), Rect2i(Point2i(), screen_size));
-		}
-
+	if (!tile_output && !is_reflection_probe && (!use_msaa || msaa_gi || using_engine_taau)) {
 		// Sparse dynamic motion vectors (0 cost for static terrain/buildings; (-1, -1) sentinel derived inline by MobileTAAU):
 		if (rb_data.is_valid() && motion_vectors_required) {
-			if (has_override_velocity || use_msaa || flora_has_velocity || velocity_cleared_by_flora_subpass) {
+			if (has_override_velocity || (use_msaa && !resolve_depth)) {
 				rb_data->velocity_static_cleared = false;
 			} else {
 				const bool need_draw = scene_state.has_dynamic_opaque_motion;
-				const bool need_clear = need_draw || !rb_data->velocity_static_cleared;
+				const bool need_clear = !velocity_cleared_by_flora_subpass && (need_draw || !rb_data->velocity_static_cleared);
 				if (need_clear || need_draw) {
 					RID mv_fb = rb_data->get_motion_vectors_fb();
 					if (mv_fb.is_valid()) {
 						RD::get_singleton()->draw_command_begin_label("Render Dynamic Motion Vectors");
 						Vector<Color> mv_clear = { Color(-1.0f, -1.0f, 0.0f, 0.0f) };
-						BitField<RD::DrawFlags> mv_flags = RD::DRAW_CLEAR_COLOR_0;
+						BitField<RD::DrawFlags> mv_flags = need_clear ? RD::DRAW_CLEAR_COLOR_0 : RD::DRAW_DEFAULT_ALL;
 						if (need_draw) {
 							auto fmt = RD::get_singleton()->framebuffer_get_format(mv_fb);
 							auto list = RD::get_singleton()->draw_list_begin(mv_fb, mv_flags, mv_clear, 0.0f, 0u, p_render_data->render_region);
@@ -2557,38 +2527,16 @@ void RenderAngeUnified::_render_scene(RenderDataRD *p_render_data, const Color &
 						RD::get_singleton()->draw_command_end_label();
 					}
 				}
-				static_velocity = !need_draw;
 			}
 		} else if (rb_data.is_valid()) {
 			rb_data->velocity_static_cleared = false;
 		}
 
-		// Mobile TAAU Resolve + History Update:
-		Projection unjittered_corr;
-		unjittered_corr.set_depth_correction(true);
-		const Projection curr_view_proj = unjittered_corr * p_render_data->scene_data->cam_projection * Projection(p_render_data->scene_data->cam_transform.affine_inverse());
-
-		if (run_taau) {
-			RID resolved_tex = temporal_upscaler.resolve(
-					frame,
-					rb,
-					rb_data->ensure_raw_scene_color(),
-					rb_data->gbuf_depth[rb_data->curr_depth_ping],
-					curr_view_proj,
-					rb_data->prev_view_proj,
-					jitter_pixels,
-					rb_data->prev_frame_valid);
-			copy_effects->copy_to_fb_rect(resolved_tex, FramebufferCacheRD::get_singleton()->get_cache(rb->get_internal_texture()), Rect2i(Point2i(), screen_size));
-			rb_data->last_resolved_color = resolved_tex;
-		} else {
-			rb_data->last_resolved_color = rb->get_internal_texture();
-		}
-
+		rb_data->last_resolved_color = rb->get_internal_texture();
 		rb_data->screen_history.projection = p_render_data->scene_data->get_cam_projection();
 		rb_data->screen_history.camera = p_render_data->scene_data->cam_transform;
-		rb_data->screen_history.color_uv_offset = run_taau ? jitter_pixels / Vector2(screen_size) : Vector2();
+		rb_data->screen_history.color_uv_offset = using_engine_taau ? -p_render_data->scene_data->taa_jitter * 0.5f : Vector2();
 		rb_data->screen_history.luminance_multiplier = rb->get_luminance_multiplier();
-		rb_data->prev_view_proj = curr_view_proj;
 		rb_data->last_valid_depth_ping = rb_data->curr_depth_ping;
 		rb_data->last_resolved_depth = rb_data->gbuf_depth[rb_data->curr_depth_ping];
 		if (use_msaa) {
@@ -2615,12 +2563,12 @@ void RenderAngeUnified::_render_scene(RenderDataRD *p_render_data, const Color &
 			_process_compositor_effects(RSE::COMPOSITOR_EFFECT_CALLBACK_TYPE_POST_TRANSPARENT, p_render_data);
 		}
 		if (using_engine_taau && mobile_taau) {
-			RD::get_singleton()->draw_command_begin_label("Mobile TAAU");
-			mobile_taau->process(rb,
-					p_render_data->scene_data->cam_projection, p_render_data->scene_data->cam_transform,
-					p_render_data->scene_data->prev_cam_projection, p_render_data->scene_data->prev_cam_transform,
-					p_render_data->scene_data->taa_jitter, static_velocity);
-			RD::get_singleton()->draw_command_end_label();
+			mobile_taau->process(rb, *p_render_data->scene_data,
+					use_msaa ? (resolve_depth ? rb->get_depth_texture() : rb->get_texture(RB_SCOPE_BUFFERS, RB_TEX_BACK_DEPTH)) : rb_data->gbuf_depth[rb_data->curr_depth_ping],
+					use_msaa ? RID() : rb_data->gbuf_depth[rb_data->curr_depth_ping ^ 1]);
+			if (rb_data->prev_frame_valid) {
+				rb_data->last_resolved_color = rb->get_taau_output_texture();
+			}
 		}
 		if (!tile_output) _render_buffers_post_process_and_tonemap(p_render_data, use_msaa);
 		_disable_clear_request(p_render_data);
@@ -3630,6 +3578,9 @@ void RenderAngeUnified::_render_list_template(RenderingDevice::DrawListID p_draw
 					pipeline_key.version = p_params->view_count > 1 ? SceneShaderAngeUnified::SHADER_VERSION_LIGHTMAP_COLOR_PASS_MULTIVIEW : SceneShaderAngeUnified::SHADER_VERSION_LIGHTMAP_COLOR_PASS;
 				} else {
 					pipeline_key.version = p_params->view_count > 1 ? SceneShaderAngeUnified::SHADER_VERSION_COLOR_PASS_MULTIVIEW : SceneShaderAngeUnified::SHADER_VERSION_COLOR_PASS;
+				}
+				if (p_params->write_reactive) {
+					pipeline_key.version = p_params->view_count > 1 ? (element_info.uses_lightmap ? SceneShaderAngeUnified::SHADER_VERSION_REACTIVE_LIGHTMAP_MULTIVIEW : SceneShaderAngeUnified::SHADER_VERSION_REACTIVE_MULTIVIEW) : (element_info.uses_lightmap ? SceneShaderAngeUnified::SHADER_VERSION_REACTIVE_LIGHTMAP : SceneShaderAngeUnified::SHADER_VERSION_REACTIVE);
 				}
 			} break;
 			case PASS_MODE_SHADOW: {
@@ -4655,7 +4606,6 @@ RenderAngeUnified::RenderAngeUnified() {
 	singleton = this;
 
 	disable_ubershaders = RD::get_singleton()->get_driver_workarounds().disable_ubershaders;
-	enable_taau = (OS::get_singleton()->get_environment("ANGE_UNIFIED_INTERNAL_TAA") == "1");
 
 	RendererRD::LightStorage::get_singleton()->directional_shadow_atlas_set_size(MAX(int(GLOBAL_GET("rendering/lights_and_shadows/directional_shadow/size")), 2048), false);
 
@@ -4701,9 +4651,6 @@ RenderAngeUnified::RenderAngeUnified() {
 	zbin_light_grid.initialize();
 	hybrid_gi.initialize();
 	world_voxels.initialize(is_using_radiance_octmap_array());
-	if (enable_taau) {
-		temporal_upscaler.initialize();
-	}
 
 	Vector<uint8_t> ubo_zero;
 	ubo_zero.resize(sizeof(AngeUnifiedParamsUBO));
@@ -4784,7 +4731,6 @@ RenderAngeUnified::~RenderAngeUnified() {
 		unified_params_ubo = RID();
 	}
 
-	temporal_upscaler.free();
 	world_voxels.free();
 	hybrid_gi.free();
 	zbin_light_grid.free();

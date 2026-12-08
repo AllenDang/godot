@@ -957,6 +957,9 @@ layout(location = 1) out vec4 rsm_normal_out;
 #elif defined(MODE_GBUFFER)
 
 layout(location = 0) out vec4 frag_color;
+#ifdef WRITE_REACTIVE
+layout(location = 1) out float reactive_coverage;
+#endif
 layout(location = 1) out vec4 gbuf0_out;
 layout(location = 2) out vec4 gbuf1_out;
 layout(location = 3) out vec4 gbuf2_out;
@@ -965,6 +968,9 @@ layout(location = 4) out float gbuf_depth_out;
 #else
 
 layout(location = 0) out vec4 frag_color;
+#ifdef WRITE_REACTIVE
+layout(location = 1) out float reactive_coverage;
+#endif
 #ifdef WRITE_FOG_MASK
 layout(location = 1) out float fog_eligibility;
 #endif
@@ -1564,6 +1570,9 @@ void main() {
 	}
 #endif
 	frag_color = vec4(unshaded_rgb / float(sc_luminance_multiplier()), float(alpha));
+	#ifdef WRITE_REACTIVE
+	reactive_coverage = clamp(float(alpha),0.0,1.0);
+#endif
 	frag_color.rgb *= view_pre_exposure(int(ViewIndex));
 	gbuf0_out = vec4(0.0);
 	gbuf1_out = vec4(0.5, 0.5, 0.0, 0.0);
@@ -1598,6 +1607,9 @@ void main() {
 	}
 #endif
 	frag_color = vec4(clamp(exposed_em / float(sc_luminance_multiplier()), vec3(0.0), vec3(65000.0)), float(alpha));
+	#ifdef WRITE_REACTIVE
+	reactive_coverage = clamp(float(alpha),0.0,1.0);
+#endif
 	frag_color.rgb *= view_pre_exposure(int(ViewIndex));
 
 	vec3 view_n_pack = vec3(0.0, 0.0, 1.0);
@@ -2177,6 +2189,9 @@ void main() {
 #endif
 #endif
 	frag_color = vec4(out_color);
+	#ifdef WRITE_REACTIVE
+	reactive_coverage = clamp(float(alpha),0.0,1.0);
+#endif
 	frag_color.rgb *= view_pre_exposure(int(ViewIndex));
 	if (bool(scene_data.flags & SCENE_DATA_FLAGS_IN_REFLECTION_PROBE)) {
 		// A single nonfinite highlight otherwise contaminates many atlas texels

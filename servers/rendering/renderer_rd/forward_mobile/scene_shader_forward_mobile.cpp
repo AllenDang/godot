@@ -412,7 +412,7 @@ void SceneShaderForwardMobile::ShaderData::_create_pipeline(PipelineKey p_pipeli
 			multisample_state.enable_alpha_to_one = true;
 		}
 
-		if (p_pipeline_key.version == SHADER_VERSION_COLOR_PASS || p_pipeline_key.version == SHADER_VERSION_COLOR_PASS_MULTIVIEW || p_pipeline_key.version == SHADER_VERSION_LIGHTMAP_COLOR_PASS || p_pipeline_key.version == SHADER_VERSION_LIGHTMAP_COLOR_PASS_MULTIVIEW) {
+		if (p_pipeline_key.version >= SHADER_VERSION_REACTIVE || p_pipeline_key.version == SHADER_VERSION_COLOR_PASS || p_pipeline_key.version == SHADER_VERSION_COLOR_PASS_MULTIVIEW || p_pipeline_key.version == SHADER_VERSION_LIGHTMAP_COLOR_PASS || p_pipeline_key.version == SHADER_VERSION_LIGHTMAP_COLOR_PASS_MULTIVIEW) {
 			blend_state = blend_state_blend;
 			if (depth_draw == DEPTH_DRAW_OPAQUE && !uses_alpha_clip) {
 				// Alpha does not write to depth.
@@ -429,7 +429,7 @@ void SceneShaderForwardMobile::ShaderData::_create_pipeline(PipelineKey p_pipeli
 			// Do not use this version (error case).
 		}
 	} else {
-		if (p_pipeline_key.version == SHADER_VERSION_COLOR_PASS || p_pipeline_key.version == SHADER_VERSION_COLOR_PASS_MULTIVIEW || p_pipeline_key.version == SHADER_VERSION_LIGHTMAP_COLOR_PASS || p_pipeline_key.version == SHADER_VERSION_LIGHTMAP_COLOR_PASS_MULTIVIEW || p_pipeline_key.version == SHADER_VERSION_MOTION_VECTORS || p_pipeline_key.version == SHADER_VERSION_MOTION_VECTORS_MULTIVIEW) {
+		if (p_pipeline_key.version >= SHADER_VERSION_REACTIVE || p_pipeline_key.version == SHADER_VERSION_COLOR_PASS || p_pipeline_key.version == SHADER_VERSION_COLOR_PASS_MULTIVIEW || p_pipeline_key.version == SHADER_VERSION_LIGHTMAP_COLOR_PASS || p_pipeline_key.version == SHADER_VERSION_LIGHTMAP_COLOR_PASS_MULTIVIEW || p_pipeline_key.version == SHADER_VERSION_MOTION_VECTORS || p_pipeline_key.version == SHADER_VERSION_MOTION_VECTORS_MULTIVIEW) {
 			blend_state = blend_state_opaque;
 		} else if (p_pipeline_key.version == SHADER_VERSION_SHADOW_PASS || p_pipeline_key.version == SHADER_VERSION_SHADOW_PASS_MULTIVIEW || p_pipeline_key.version == SHADER_VERSION_SHADOW_PASS_DP) {
 			// Contains nothing.
@@ -441,12 +441,23 @@ void SceneShaderForwardMobile::ShaderData::_create_pipeline(PipelineKey p_pipeli
 		}
 	}
 
-	if (p_pipeline_key.version >= SHADER_VERSION_COLOR_FOG_MASK) {
+	if (p_pipeline_key.version >= SHADER_VERSION_COLOR_FOG_MASK && p_pipeline_key.version < SHADER_VERSION_REACTIVE) {
 		// These variants are only used by opaque/alpha-clipped surfaces.
 		blend_state = RD::PipelineColorBlendState::create_disabled(2);
 	}
 
 	// Convert the specialization from the key to pipeline specialization constants.
+	if (p_pipeline_key.version >= SHADER_VERSION_REACTIVE) {
+		RD::PipelineColorBlendState::Attachment coverage;
+		coverage.enable_blend = true;
+		coverage.src_color_blend_factor = RD::BLEND_FACTOR_ONE;
+		coverage.dst_color_blend_factor = RD::BLEND_FACTOR_ONE;
+		coverage.color_blend_op = RD::BLEND_OP_MAXIMUM;
+		coverage.src_alpha_blend_factor = RD::BLEND_FACTOR_ONE;
+		coverage.dst_alpha_blend_factor = RD::BLEND_FACTOR_ONE;
+		coverage.alpha_blend_op = RD::BLEND_OP_MAXIMUM;
+		blend_state.attachments.push_back(coverage);
+	}
 	Vector<RD::PipelineSpecializationConstant> specialization_constants;
 	RD::PipelineSpecializationConstant sc;
 	sc.constant_id = 0;
@@ -645,6 +656,10 @@ void SceneShaderForwardMobile::init(const String p_defines) {
 				shader_versions.push_back(ShaderRD::VariantDefine(shader_group, base_define + "\n#define DEFER_OPAQUE_FOG\n#define USE_LIGHTMAP\n", default_enabled));
 				shader_versions.push_back(ShaderRD::VariantDefine(shader_group_multiview, base_define + "\n#define DEFER_OPAQUE_FOG\n#define USE_MULTIVIEW\n", false));
 				shader_versions.push_back(ShaderRD::VariantDefine(shader_group_multiview, base_define + "\n#define DEFER_OPAQUE_FOG\n#define USE_MULTIVIEW\n#define USE_LIGHTMAP\n", false));
+				shader_versions.push_back(ShaderRD::VariantDefine(shader_group, base_define + "\n#define WRITE_REACTIVE\n", default_enabled));
+				shader_versions.push_back(ShaderRD::VariantDefine(shader_group, base_define + "\n#define WRITE_REACTIVE\n#define USE_LIGHTMAP\n", default_enabled));
+				shader_versions.push_back(ShaderRD::VariantDefine(shader_group_multiview, base_define + "\n#define WRITE_REACTIVE\n#define USE_MULTIVIEW\n", false));
+				shader_versions.push_back(ShaderRD::VariantDefine(shader_group_multiview, base_define + "\n#define WRITE_REACTIVE\n#define USE_LIGHTMAP\n#define USE_MULTIVIEW\n", false));
 			}
 		}
 

@@ -58,6 +58,7 @@ CopyEffects::CopyEffects(BitField<RasterEffects> p_raster_effects) {
 		blur_modes.push_back("\n#define MODE_GLOW_GATHER\n"); // BLUR_MODE_GAUSSIAN_GLOW_GATHER
 		blur_modes.push_back("\n#define MODE_GLOW_GATHER\n#define METER_MRT\n");
 		blur_modes.push_back("\n#define MODE_GLOW_GATHER\n#define METER_ONLY\n");
+		blur_modes.push_back("\n#define MODE_GLOW_GATHER\n#define METER_MRT\n#define PHYSICAL\n");
 		blur_modes.push_back("\n#define MODE_GLOW_DOWNSAMPLE\n"); // BLUR_MODE_GAUSSIAN_GLOW_DOWNSAMPLE
 		blur_modes.push_back("\n#define MODE_GLOW_UPSAMPLE\n"); // BLUR_MODE_GAUSSIAN_GLOW_UPSAMPLE
 		blur_modes.push_back("\n#define MODE_COPY\n"); // BLUR_MODE_COPY
@@ -68,7 +69,9 @@ CopyEffects::CopyEffects(BitField<RasterEffects> p_raster_effects) {
 		blur_raster.shader_version = blur_raster.shader.version_create();
 
 		for (int i = 0; i < BLUR_MODE_MAX; i++) {
-			blur_raster.pipelines[i].setup(blur_raster.shader.version_get_shader(blur_raster.shader_version, i), RD::RENDER_PRIMITIVE_TRIANGLES, RD::PipelineRasterizationState(), RD::PipelineMultisampleState(), RD::PipelineDepthStencilState(), RD::PipelineColorBlendState::create_disabled(i == BLUR_MODE_GLOW_AND_METER ? 2 : 1), 0);
+			blur_raster.pipelines[i].setup(blur_raster.shader.version_get_shader(blur_raster.shader_version, i), RD::RENDER_PRIMITIVE_TRIANGLES, RD::PipelineRasterizationState(), RD::PipelineMultisampleState(), RD::PipelineDepthStencilState(), RD::PipelineColorBlendState::create_disabled(i == BLUR_MODE_PHYSICAL_GATHER ? 3 : i == BLUR_MODE_GLOW_AND_METER ? 2
+																																																																																									: 1),
+					0);
 		}
 
 		RD::SamplerState sampler_state;
@@ -869,7 +872,22 @@ void CopyEffects::gaussian_glow(RID p_source_rd_texture, RID p_back_texture, con
 	RD::get_singleton()->compute_list_end();
 }
 
-void CopyEffects::gaussian_glow_downsample_raster(RID p_source_rd_texture, RID p_dest_texture, float p_luminance_multiplier, const Size2i &p_size, float p_strength, bool p_first_pass, float p_luminance_cap, float p_exposure, float p_bloom, float p_hdr_bleed_threshold, float p_hdr_bleed_scale, RID p_analysis) {
+void CopyEffects::composite_flora_tiles(RID source, RID dst) {
+	RD *rd = RD::get_singleton();
+	RID shader = blur_raster.shader.version_get_shader(blur_raster.shader_version, BLUR_MODE_COPY);
+	RD::Uniform tiles(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 0, { blur_raster.glow_sampler, source });
+	RID fb = FramebufferCacheRD::get_singleton()->get_cache(dst);
+	auto list = rd->draw_list_begin(fb);
+	rd->draw_list_bind_render_pipeline(list, blur_raster.pipelines[BLUR_MODE_COPY].get_render_pipeline(RD::INVALID_ID, rd->framebuffer_get_format(fb)));
+	rd->draw_list_bind_uniform_set(list, UniformSetCacheRD::get_singleton()->get_cache(shader, 0, tiles), 0);
+	BlurRasterPushConstant push{};
+	push.flags = 1;
+	rd->draw_list_set_push_constant(list, &push, sizeof(push));
+	rd->draw_list_draw(list, false, 1, 3);
+	rd->draw_list_end();
+}
+
+void CopyEffects::gaussian_glow_downsample_raster(RID p_source_rd_texture, RID p_dest_texture, float p_luminance_multiplier, const Size2i &p_size, float p_strength, bool p_first_pass, float p_luminance_cap, float p_exposure, float p_bloom, float p_hdr_bleed_threshold, float p_hdr_bleed_scale, RID p_analysis, RID p_pre_exposure, RID p_mean) {
 	ERR_FAIL_COND_MSG(!raster_effects.has_flag(RASTER_EFFECT_GAUSSIAN_BLUR), "Can't use the raster version of the gaussian glow.");
 
 	UniformSetCacheRD *uniform_set_cache = UniformSetCacheRD::get_singleton();
@@ -877,15 +895,18 @@ void CopyEffects::gaussian_glow_downsample_raster(RID p_source_rd_texture, RID p
 	MaterialStorage *material_storage = MaterialStorage::get_singleton();
 	ERR_FAIL_NULL(material_storage);
 
-	RID dest_framebuffer = p_analysis.is_valid() ?
-			(p_dest_texture.is_valid() ? FramebufferCacheRD::get_singleton()->get_cache(p_dest_texture, p_analysis) : FramebufferCacheRD::get_singleton()->get_cache(p_analysis)) :
-			FramebufferCacheRD::get_singleton()->get_cache(p_dest_texture);
+	RID dest_framebuffer = p_mean.is_valid() ? FramebufferCacheRD::get_singleton()->get_cache(p_dest_texture, p_analysis, p_mean) : p_analysis.is_valid() ? (p_dest_texture.is_valid() ? FramebufferCacheRD::get_singleton()->get_cache(p_dest_texture, p_analysis) : FramebufferCacheRD::get_singleton()->get_cache(p_analysis))
+																																						  : FramebufferCacheRD::get_singleton()->get_cache(p_dest_texture);
 
 	memset(&blur_raster.push_constant, 0, sizeof(BlurRasterPushConstant));
 
 	BlurRasterMode blur_mode = p_first_pass ? BLUR_MODE_GAUSSIAN_GLOW_GATHER : BLUR_MODE_GAUSSIAN_GLOW_DOWNSAMPLE;
 
-	if (p_analysis.is_valid()) blur_mode = p_dest_texture.is_valid() ? BLUR_MODE_GLOW_AND_METER : BLUR_MODE_METER_ONLY;
+	if (p_mean.is_valid()) {
+		blur_mode = BLUR_MODE_PHYSICAL_GATHER;
+	} else if (p_analysis.is_valid()) {
+		blur_mode = p_dest_texture.is_valid() ? BLUR_MODE_GLOW_AND_METER : BLUR_MODE_METER_ONLY;
+	}
 
 	blur_raster.push_constant.source_pixel_size[0] = 1.0 / float(p_size.x);
 	blur_raster.push_constant.source_pixel_size[1] = 1.0 / float(p_size.y);
@@ -908,7 +929,12 @@ void CopyEffects::gaussian_glow_downsample_raster(RID p_source_rd_texture, RID p
 
 	RD::DrawListID draw_list = RD::get_singleton()->draw_list_begin(dest_framebuffer, RD::DRAW_IGNORE_COLOR_ALL);
 	RD::get_singleton()->draw_list_bind_render_pipeline(draw_list, blur_raster.pipelines[blur_mode].get_render_pipeline(RD::INVALID_ID, RD::get_singleton()->framebuffer_get_format(dest_framebuffer)));
-	RD::get_singleton()->draw_list_bind_uniform_set(draw_list, uniform_set_cache->get_cache(shader, 0, u_source_rd_texture), 0);
+	if (p_analysis.is_valid()) {
+		RD::Uniform pre(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 1, { blur_raster.glow_sampler, p_pre_exposure });
+		RD::get_singleton()->draw_list_bind_uniform_set(draw_list, uniform_set_cache->get_cache(shader, 0, u_source_rd_texture, pre), 0);
+	} else {
+		RD::get_singleton()->draw_list_bind_uniform_set(draw_list, uniform_set_cache->get_cache(shader, 0, u_source_rd_texture), 0);
+	}
 
 	RD::get_singleton()->draw_list_set_push_constant(draw_list, &blur_raster.push_constant, sizeof(BlurRasterPushConstant));
 
@@ -938,7 +964,7 @@ void CopyEffects::gaussian_glow_upsample_raster(RID p_source_rd_texture, RID p_d
 	blur_raster.push_constant.level = p_level * 0.5;
 	blur_raster.push_constant.glow_strength = p_base_strength;
 
-	uint32_t spec_constant = p_level > 0.01 ? 1 : 0;
+	uint32_t spec_constant = p_level > 0.0 ? 1 : 0;
 
 	// setup our uniforms
 	RID default_sampler = material_storage->sampler_rd_get_default(RSE::CANVAS_ITEM_TEXTURE_FILTER_LINEAR, RSE::CANVAS_ITEM_TEXTURE_REPEAT_DISABLED);

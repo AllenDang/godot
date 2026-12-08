@@ -106,7 +106,7 @@ class MFXTemporalEffect {
 		MTLFX::TemporalScalerBase *scaler = nullptr;
 		RDD::TextureID src;
 		RDD::TextureID depth;
-		RDD::TextureID motion;
+		RDD::TextureID motion, reactive;
 		RDD::TextureID exposure;
 		Vector2 jitter_offset;
 		RDD::TextureID dst;
@@ -117,6 +117,7 @@ class MFXTemporalEffect {
 				RDD::TextureID p_src,
 				RDD::TextureID p_depth,
 				RDD::TextureID p_motion,
+				RDD::TextureID p_reactive,
 				RDD::TextureID p_exposure,
 				Vector2 p_jitter_offset,
 				RDD::TextureID p_dst,
@@ -127,6 +128,7 @@ class MFXTemporalEffect {
 				src(p_src),
 				depth(p_depth),
 				motion(p_motion),
+				reactive(p_reactive),
 				exposure(p_exposure),
 				jitter_offset(p_jitter_offset),
 				dst(p_dst),
@@ -152,7 +154,7 @@ public:
 		RDD::DataFormat input_format;
 		RDD::DataFormat depth_format;
 		RDD::DataFormat motion_format;
-		RDD::DataFormat reactive_format;
+		RDD::DataFormat reactive_format = RDD::DATA_FORMAT_MAX;
 		RDD::DataFormat output_format;
 		Vector2 motion_vector_scale;
 	};
@@ -162,7 +164,7 @@ public:
 	struct Params {
 		RID src;
 		RID depth;
-		RID motion;
+		RID motion, reactive;
 		RID exposure;
 		RID dst;
 		Vector2 jitter_offset;

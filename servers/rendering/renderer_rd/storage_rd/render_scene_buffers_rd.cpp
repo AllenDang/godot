@@ -197,12 +197,11 @@ void RenderSceneBuffersRD::configure(const RenderSceneBuffersConfiguration *p_co
 
 	// Create our color buffer.
 	const bool resolve_target = msaa_3d != RSE::VIEWPORT_MSAA_DISABLED;
-	const bool color_needs_storage = can_be_storage || flora_desktop_tile_compute;
 	const bool transparent_bg = render_target.is_valid() && texture_storage->render_target_get_transparent(render_target);
 	if (!transparent_bg && !can_be_storage) {
 		// Non-transparent Mobile 3D viewports use 32-bit packed float HDR (B10G11R11_UFLOAT_PACK32),
 		// enabling full linear HDR range (luminance_multiplier = 1.0) at 32bpp with hardware AFBC/UBWC.
-		const uint32_t probe_usage = get_color_usage_bits(resolve_target, false, color_needs_storage);
+		const uint32_t probe_usage = get_color_usage_bits(resolve_target, false, can_be_storage);
 		if (RD::get_singleton()->texture_is_format_supported_for_usage(RD::DATA_FORMAT_B10G11R11_UFLOAT_PACK32, probe_usage)) {
 			base_data_format = RD::DATA_FORMAT_B10G11R11_UFLOAT_PACK32;
 		} else {
@@ -211,7 +210,7 @@ void RenderSceneBuffersRD::configure(const RenderSceneBuffersConfiguration *p_co
 	} else {
 		base_data_format = force_hdr ? RD::DATA_FORMAT_R16G16B16A16_SFLOAT : preferred_data_format;
 	}
-	create_texture(RB_SCOPE_BUFFERS, RB_TEX_COLOR, get_base_data_format(), get_color_usage_bits(resolve_target, false, color_needs_storage));
+	create_texture(RB_SCOPE_BUFFERS, RB_TEX_COLOR, get_base_data_format(), get_color_usage_bits(resolve_target, false, can_be_storage));
 
 	// TODO: Detect when it is safe to use RD::TEXTURE_USAGE_TRANSIENT_BIT for RB_TEX_DEPTH, RB_TEX_COLOR_MSAA and/or RB_TEX_DEPTH_MSAA.
 	// (it means we cannot sample from it, we cannot copy from/to it) to save VRAM (and maybe performance too).
@@ -533,21 +532,22 @@ void RenderSceneBuffersRD::clear_context(const StringName &p_context) {
 	}
 }
 
-int RenderSceneBuffersRD::allocate_glow_textures(Size2i p_source_size, int p_levels) {
+int RenderSceneBuffersRD::allocate_glow_textures(Size2i p_source_size, int p_levels, bool p_physical) {
 	glow_used = true;
+	const RD::DataFormat glow_format = p_physical ? RD::DATA_FORMAT_R16G16B16A16_SFLOAT : get_base_data_format();
 	const Size2i size((p_source_size.x + 3) / 4, (p_source_size.y + 3) / 4);
 	const int mips = MIN(p_levels, Image::get_image_required_mipmaps(size.x, size.y, Image::FORMAT_RGBAH) + 1);
 	if (has_texture(RB_SCOPE_GLOW, RB_TEX_GLOW_DOWN)) {
 		const RD::TextureFormat format = get_texture_format(RB_SCOPE_GLOW, RB_TEX_GLOW_DOWN);
-		if (format.width == uint32_t(size.x) && format.height == uint32_t(size.y) && format.mipmaps == uint32_t(mips)) {
+		if (format.width == uint32_t(size.x) && format.height == uint32_t(size.y) && format.mipmaps == uint32_t(mips) && format.format == glow_format) {
 			return mips;
 		}
 		clear_context(RB_SCOPE_GLOW);
 	}
 
 	const uint32_t usage = RD::TEXTURE_USAGE_SAMPLING_BIT | RD::TEXTURE_USAGE_COLOR_ATTACHMENT_BIT;
-	create_texture(RB_SCOPE_GLOW, RB_TEX_GLOW_DOWN, get_base_data_format(), usage, RD::TEXTURE_SAMPLES_1, size, view_count, mips);
-	create_texture(RB_SCOPE_GLOW, RB_TEX_GLOW_UP, get_base_data_format(), usage, RD::TEXTURE_SAMPLES_1, size, view_count, MAX(1, mips - 1));
+	create_texture(RB_SCOPE_GLOW, RB_TEX_GLOW_DOWN, glow_format, usage, RD::TEXTURE_SAMPLES_1, size, view_count, mips);
+	create_texture(RB_SCOPE_GLOW, RB_TEX_GLOW_UP, glow_format, usage, RD::TEXTURE_SAMPLES_1, size, view_count, MAX(1, mips - 1));
 	return mips;
 }
 
@@ -826,15 +826,6 @@ void RenderSceneBuffersRD::set_flora_tile_vis_active(bool p_active, bool p_deskt
 	flora_desktop_tile_compute = p_desktop_tile_compute;
 	clear_context(SNAME("flora_vis"));
 	if (compute_changed && internal_size.x > 0 && internal_size.y > 0 && has_texture(RB_SCOPE_BUFFERS, RB_TEX_COLOR)) {
-		const bool resolve_target = msaa_3d != RSE::VIEWPORT_MSAA_DISABLED;
-		const bool color_needs_storage = can_be_storage || flora_desktop_tile_compute;
-		const uint32_t color_usage = get_color_usage_bits(resolve_target, false, color_needs_storage);
-		if (!RD::get_singleton()->texture_is_format_supported_for_usage(base_data_format, color_usage)) {
-			base_data_format = RD::DATA_FORMAT_R16G16B16A16_SFLOAT;
-		}
-		free_named_texture(named_textures[NTKey(RB_SCOPE_BUFFERS, RB_TEX_COLOR)]);
-		named_textures.erase(NTKey(RB_SCOPE_BUFFERS, RB_TEX_COLOR));
-		create_texture(RB_SCOPE_BUFFERS, RB_TEX_COLOR, base_data_format, color_usage);
 		if (has_texture(RB_SCOPE_BUFFERS, RB_TEX_VELOCITY)) {
 			free_named_texture(named_textures[NTKey(RB_SCOPE_BUFFERS, RB_TEX_VELOCITY)]);
 			named_textures.erase(NTKey(RB_SCOPE_BUFFERS, RB_TEX_VELOCITY));
@@ -892,7 +883,7 @@ RID RenderSceneBuffersRD::get_directional_shadow_texture() const {
 void RenderSceneBuffersRD::ensure_velocity() {
 	if (!has_texture(RB_SCOPE_BUFFERS, RB_TEX_VELOCITY)) {
 		const bool msaa = msaa_3d != RSE::VIEWPORT_MSAA_DISABLED;
-		const bool need_storage = can_be_storage || flora_desktop_tile_compute || scaling_3d_mode == RSE::VIEWPORT_SCALING_3D_MODE_METALFX_TEMPORAL;
+		const bool need_storage = can_be_storage || flora_desktop_tile_compute;
 		create_texture(RB_SCOPE_BUFFERS, RB_TEX_VELOCITY, get_velocity_format(), get_velocity_usage_bits(msaa, false, need_storage));
 
 		if (msaa) {
