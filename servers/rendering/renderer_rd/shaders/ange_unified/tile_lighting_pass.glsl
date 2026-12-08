@@ -1014,27 +1014,27 @@ void main() {
 	vec3 out_rgb = lit_radiance / float(sc_luminance_multiplier());
 	if ((flags & ANGE_GBUF_FLAG_FOG_DISABLED) == 0u) {
 #ifdef TILE_NATIVE_FOG
-		vec4 native_hfog = vec4(0.0, 0.0, 0.0, 1.0);
+		AirSegment native_hfog = air_identity();
 		bool use_native_hfog = false;
 		vec4 legacy_fog = vec4(0.0);
 
 		if ((tile_view_features & TILE_NATIVE_HEIGHT_FOG) != 0u && scene_data.height_fog.options.z > 0.0) {
 			use_native_hfog = true;
-			native_hfog = scene_data.height_fog_view.x > 0.0
+			native_hfog = air_from_fog(scene_data.height_fog_view.x > 0.0
 					? native_height_fog_process(vertex)
-					: native_height_fog_process_ray(view_origin, view_ray_dir, view_ray_len);
+					: native_height_fog_process_ray(view_origin, view_ray_dir, view_ray_len));
 		} else if (!sc_disable_fog() && bool(scene_data.flags & SCENE_DATA_FLAGS_USE_FOG)) {
 			legacy_fog = ange_legacy_fog_process(vertex);
 		}
 
 		if ((tile_view_features & TILE_AERIAL_PERSPECTIVE) != 0u && native_ap_enabled()) {
-			vec4 ap = scene_data.height_fog_view.x > 0.0
+			AirSegment ap = scene_data.height_fog_view.x > 0.0
 					? native_ap_process(vertex)
 					: native_ap_process_ray(gl_FragCoord.xy * scene_data.screen_pixel_size, view_ray_len);
 			if (!use_native_hfog) {
-				native_hfog = vec4(legacy_fog.rgb * legacy_fog.a / max(scene_data.emissive_exposure_normalization, 1e-8), 1.0 - legacy_fog.a);
+				native_hfog = air_from_fog(vec4(legacy_fog.rgb * legacy_fog.a / max(scene_data.emissive_exposure_normalization, 1e-8), 1.0 - legacy_fog.a));
 			}
-			native_hfog = vec4(native_hfog.rgb + native_hfog.a * ap.rgb, native_hfog.a * clamp(ap.a, 0.0, 1.0));
+			native_hfog = air_compose(native_hfog, ap);
 			if (scene_data.aerial_perspective.z > 0.0) {
 				native_hfog = ap;
 			}
@@ -1042,13 +1042,13 @@ void main() {
 		}
 
 		if (use_native_hfog) {
-			vec3 fog_L = native_hfog.rgb * scene_data.emissive_exposure_normalization / float(sc_luminance_multiplier());
-			out_rgb = out_rgb * native_hfog.a + fog_L;
+			vec3 fog_L = native_hfog.inscatter * scene_data.emissive_exposure_normalization / float(sc_luminance_multiplier());
+			out_rgb = out_rgb * native_hfog.transmittance + fog_L;
 			float air_debug = scene_data.aerial_perspective.z > 0.0 ? scene_data.aerial_perspective.z : scene_data.height_fog.options.y;
 			if (air_debug == 1.0) {
-				out_rgb = vec3(native_hfog.a) / float(sc_luminance_multiplier());
+				out_rgb = vec3(native_hfog.transmittance) / float(sc_luminance_multiplier());
 			} else if (air_debug == 2.0) {
-				out_rgb = native_hfog.rgb / float(sc_luminance_multiplier());
+				out_rgb = native_hfog.inscatter / float(sc_luminance_multiplier());
 			}
 		} else if (legacy_fog.a > 0.0) {
 			out_rgb = (lit_radiance * (1.0 - legacy_fog.a) + legacy_fog.rgb * legacy_fog.a) / float(sc_luminance_multiplier());

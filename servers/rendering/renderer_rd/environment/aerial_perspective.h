@@ -1,5 +1,7 @@
 #pragma once
 
+#include "physical_atmosphere_lut.h"
+
 #include "core/templates/hash_map.h"
 #include "core/templates/hash_set.h"
 #include "core/variant/dictionary.h"
@@ -40,18 +42,14 @@ public:
 	};
 
 private:
-	struct Source : public RefCounted {
-		RID textures[2];
-		RID originals[2];
-		int64_t generation = 0;
-		uint64_t bytes = 0;
-		~Source();
-	};
+
 	struct Environment {
+		int64_t source_generation = 0;
 		Dictionary accepted;
 		float medium[32] = {};
+		Vector4 extinction_and_start = Vector4(1, 1, 1, 32);
 		Vector3 scale = Vector3(1, 1, 1);
-		Ref<Source> source;
+		Ref<PhysicalAtmosphereLut> source;
 		RID medium_buffer;
 		uint64_t medium_buffer_revision = 0;
 		uint64_t revision = 0;
@@ -68,11 +66,11 @@ private:
 	Ref<View> current[2];
 	RID shader;
 	RID pipeline;
+	RID terrain_pipeline;
 	RID sampler;
 	String shader_error;
 	uint64_t serial = 0;
 	uint64_t total_dispatches = 0;
-	uint64_t total_source_copies = 0;
 	uint64_t scene_depth_copies = 0;
 	uint64_t scene_depth_copy_resolves = 0;
 	bool initialize();
@@ -95,6 +93,7 @@ public:
 	void prepare(const RenderDataRD *p_data);
 	RID get_texture(int p_eye) const;
 	Vector4 get_parameters() const;
+	Vector4 get_extinction_and_start(RID p_environment) const;
 	AerialPerspective();
 	~AerialPerspective();
 };

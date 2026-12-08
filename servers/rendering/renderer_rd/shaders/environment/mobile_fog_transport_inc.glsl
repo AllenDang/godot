@@ -44,24 +44,17 @@ bool native_ap_enabled() {
  return scene_data.aerial_perspective.x > 0.0;
 #endif
 }
-vec4 native_ap_process_ray(vec2 uv, float distance) {
- if(distance<=100.0) return vec4(0.0,0.0,0.0,1.0);
- // Sqrt locates the quadratic slice interval. Interpolate transport by
- // actual path distance inside it, not sqrt(distance): the latter biases
- // near-field radiance even when both cumulative slice integrals are exact.
- float depth=clamp(distance,100.0,96000.0);
- float slice=min(floor(sqrt((depth-100.0)/95900.0)*15.0),14.0);
- float d0=100.0+95900.0*(slice/15.0)*(slice/15.0);
- float d1=100.0+95900.0*((slice+1.0)/15.0)*((slice+1.0)/15.0);
- float weight=clamp((depth-d0)/(d1-d0),0.0,1.0);
- vec3 coord=vec3(clamp(uv,vec2(0.5/32.0),vec2(31.5/32.0)),(0.5+slice+weight)/16.0);
+AirSegment native_ap_process_ray(vec2 uv, float distance_m) {
+ vec4 spectral = scene_data.air.ap_extinction_ratio_and_start;
+ if (distance_m <= spectral.w) return air_identity();
+ vec3 coord = ap_sample_coord(uv, distance_m, spectral.w);
 #ifdef USE_MULTIVIEW
- if(ViewIndex==1) return textureLod(sampler3D(aerial_perspective_volume_eye1,DEFAULT_SAMPLER_LINEAR_WITH_MIPMAPS_CLAMP),coord,0.0);
+ if (ViewIndex == 1) return eval_chromatic_ap(textureLod(sampler3D(aerial_perspective_volume_eye1, DEFAULT_SAMPLER_LINEAR_WITH_MIPMAPS_CLAMP), coord, 0.0), spectral.xyz);
 #endif
- return textureLod(sampler3D(aerial_perspective_volume,DEFAULT_SAMPLER_LINEAR_WITH_MIPMAPS_CLAMP),coord,0.0);
+ return eval_chromatic_ap(textureLod(sampler3D(aerial_perspective_volume, DEFAULT_SAMPLER_LINEAR_WITH_MIPMAPS_CLAMP), coord, 0.0), spectral.xyz);
 }
 
-vec4 native_ap_process(vec3 vertex) {
+AirSegment native_ap_process(vec3 vertex) {
  vec3 origin_view=vec3(0.0);
 #ifdef USE_MULTIVIEW
  origin_view=scene_data.eye_offset[ViewIndex].xyz;
@@ -96,7 +89,7 @@ vec4 native_height_fog_process_ray(vec3 origin_view, vec3 view_ray, float distan
  vec3 capture_color = vec3(0.0);
  if (capture_ready && scene_data.height_fog.source.w > 0.0) {
   vec3 radiance_ray = scene_data.radiance_inverse_xform * view_ray;
-  float roughness_layer = scene_data.height_fog.options.x * MAX_ROUGHNESS_LOD;
+  float roughness_layer = height_fog_roughness(scene_data.height_fog.options.x, scene_data.height_fog.density.w, distance_to_surface, false) * MAX_ROUGHNESS_LOD;
 #ifdef USE_RADIANCE_OCTMAP_ARRAY
   float low_layer = floor(roughness_layer);
   float frac_layer = roughness_layer - low_layer;

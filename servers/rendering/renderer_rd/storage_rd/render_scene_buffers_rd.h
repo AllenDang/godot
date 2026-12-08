@@ -77,6 +77,9 @@ private:
 	RSE::ViewportVRSMode vrs_mode = RSE::VIEWPORT_VRS_DISABLED;
 	uint32_t taau_write_index = 0;
 	bool taau_ready = false;
+	RID atmosphere_terrain;
+	Vector4 atmosphere_terrain_rect;
+	Vector2 atmosphere_height_range;
 	bool flora_tile_vis_active = false;
 	bool flora_desktop_tile_compute = false;
 	bool flora_has_translucent = true;
@@ -348,6 +351,14 @@ public:
 	}
 
 	// FloraTileVis single-RenderPass multi-subpass visibility buffer API.
+	void set_atmosphere_terrain(RID p_texture, const Vector4 &p_rect, const Vector2 &p_heights) {
+		atmosphere_terrain = p_texture;
+		atmosphere_terrain_rect = p_rect;
+		atmosphere_height_range = p_heights;
+	}
+	RID get_atmosphere_terrain() const { return atmosphere_terrain; }
+	const Vector4 &get_atmosphere_terrain_rect() const { return atmosphere_terrain_rect; }
+	const Vector2 &get_atmosphere_height_range() const { return atmosphere_height_range; }
 	void set_flora_tile_vis_active(bool p_active, bool p_desktop_tile_compute = false);
 	_FORCE_INLINE_ bool is_flora_tile_vis_active() const { return flora_tile_vis_active; }
 	_FORCE_INLINE_ bool is_flora_desktop_tile_compute() const { return flora_desktop_tile_compute; }

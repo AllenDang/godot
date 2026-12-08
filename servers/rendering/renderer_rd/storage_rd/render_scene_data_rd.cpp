@@ -29,6 +29,7 @@
 /**************************************************************************/
 
 #include "render_scene_data_rd.h"
+#include "servers/rendering/renderer_rd/environment/aerial_perspective.h"
 
 #include "servers/rendering/renderer_rd/renderer_scene_render_rd.h"
 #include "servers/rendering/renderer_rd/storage_rd/light_storage.h"
@@ -210,6 +211,13 @@ void RenderSceneDataRD::update_ubo(RID p_uniform_buffer, RSE::ViewportDebugDraw 
 
 		ubo.flags |= render_scene_render->environment_get_fog_enabled(p_env) ? SCENE_DATA_FLAGS_USE_FOG : 0;
 		ubo.height_fog = RendererEnvironmentStorage::get_singleton()->environment_get_height_fog_data(p_env);
+		auto *ap = RendererRD::AerialPerspective::get_singleton();
+		const Vector4 spectral = ap ? ap->get_extinction_and_start(p_env) : Vector4(1, 1, 1, 32);
+		for (int i = 0; i < 4; ++i) ubo.air.ap_extinction_ratio_and_start[i] = spectral[i];
+		ubo.air.hfog_phase_and_mip[0] = ubo.height_fog.options[3];
+		ubo.air.hfog_phase_and_mip[1] = -0.25f;
+		ubo.air.hfog_phase_and_mip[2] = MAX(ubo.height_fog.options[0], 0.75f);
+		ubo.air.hfog_phase_and_mip[3] = ubo.height_fog.density[3] + 600.0f;
 		ubo.height_fog_view[0] = cam_orthogonal ? 1.0f : 0.0f;
 		for (int i = 0; i < 4; i++) {
 			ubo.aerial_perspective[i] = aerial_perspective_parameters[i];

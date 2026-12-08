@@ -1,0 +1,60 @@
+#ifndef UNIFIED_AIR_TRANSPORT_INC_GLSL
+#define UNIFIED_AIR_TRANSPORT_INC_GLSL
+
+struct UnifiedAirTransportGPU {
+	vec4 ap_extinction_ratio_and_start;
+	vec4 hfog_phase_and_mip;
+	vec4 froxel_params;
+	vec4 cloud_shadow_params;
+	vec4 cloud_shadow_origin_and_rect;
+};
+
+struct AirSegment {
+	vec3 inscatter;
+	vec3 transmittance;
+};
+
+AirSegment air_identity() {
+	return AirSegment(vec3(0.0), vec3(1.0));
+}
+
+AirSegment air_from_fog(vec4 fog) {
+	return AirSegment(fog.rgb, vec3(fog.a));
+}
+
+AirSegment air_compose(AirSegment near_air, AirSegment far_air) {
+	return AirSegment(near_air.inscatter + near_air.transmittance * far_air.inscatter,
+			near_air.transmittance * far_air.transmittance);
+}
+
+vec3 ap_sample_coord(vec2 uv, float distance_m, float start_m) {
+	float span = 96000.0 - start_m;
+	float depth = clamp(distance_m - start_m, 0.0, span);
+	float slice = min(floor(sqrt(depth / span) * 15.0), 14.0);
+	float d0 = span * (slice / 15.0) * (slice / 15.0);
+	float d1 = span * ((slice + 1.0) / 15.0) * ((slice + 1.0) / 15.0);
+	float w = clamp((depth - d0) / (d1 - d0), 0.0, 1.0);
+	return vec3(clamp(uv, vec2(0.5 / 32.0), vec2(31.5 / 32.0)), (0.5 + slice + w) / 16.0);
+}
+
+AirSegment eval_chromatic_ap(vec4 raw, vec3 k) {
+	float log_tg = log2(max(raw.a, 1e-6));
+	vec2 rb = exp2(k.rb * log_tg);
+	return AirSegment(raw.rgb, clamp(vec3(rb.x, raw.a, rb.y), vec3(0.0), vec3(1.0)));
+}
+
+float height_fog_roughness(float base, float start_m, float distance_m, bool infinite_ray) {
+	float far_roughness = min(base, 0.05);
+	return infinite_ray ? far_roughness : mix(max(base, 0.75), far_roughness,
+			smoothstep(start_m, start_m + 600.0, distance_m));
+}
+
+float fog_hg(float cosine, float g) {
+	float d = 1.0 + g * g - 2.0 * g * clamp(cosine, -1.0, 1.0);
+	return (1.0 - g * g) * inversesqrt(d) / d;
+}
+
+float fog_dual_hg(float cosine, float forward_g) {
+	return (0.86 * fog_hg(cosine, forward_g) + 0.14 * fog_hg(cosine, -0.25)) * (1.0 / (4.0 * 3.141592653589793));
+}
+#endif

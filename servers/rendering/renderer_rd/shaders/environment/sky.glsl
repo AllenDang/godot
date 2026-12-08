@@ -183,7 +183,7 @@ vec4 volumetric_fog_process(vec2 screen_uv) {
 vec3 height_fog_capture_sample(vec3 lookup_ray) {
  float border = sky_scene_data.height_fog_radiance.x;
  vec2 oct_uv = vec3_to_oct_with_border(sky_scene_data.height_fog_capture_old_xform * lookup_ray, vec2(border, 1.0 - 2.0 * border));
- float layer = sky_scene_data.height_fog.options.x * sky_scene_data.height_fog_capture.w;
+ float layer = height_fog_roughness(sky_scene_data.height_fog.options.x, sky_scene_data.height_fog.density.w, 0.0, true) * sky_scene_data.height_fog_capture.w;
  float blend = sky_scene_data.height_fog_capture.y;
 #ifdef HEIGHT_FOG_RADIANCE_ARRAY
  float low = floor(layer);

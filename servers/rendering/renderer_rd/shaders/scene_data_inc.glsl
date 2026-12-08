@@ -91,4 +91,5 @@ struct SceneData {
 	HeightFogData height_fog;
 	vec4 height_fog_view;
 	vec4 aerial_perspective;
+	UnifiedAirTransportGPU air;
 };

@@ -117,6 +117,15 @@ private:
 	};
 
 	// This struct is loaded into Set 1 - Binding 0, populated at start of rendering a frame, must match with shader code
+	struct alignas(16) UnifiedAirTransportGPU {
+		float ap_extinction_ratio_and_start[4];
+		float hfog_phase_and_mip[4];
+		float froxel_params[4];
+		float cloud_shadow_params[4];
+		float cloud_shadow_origin_and_rect[4];
+	};
+	static_assert(sizeof(UnifiedAirTransportGPU) == 80);
+
 	struct UBO {
 		float projection_matrix[16];
 		float inv_projection_matrix[16];
@@ -190,6 +199,7 @@ private:
 		RendererEnvironmentStorage::HeightFogData height_fog;
 		float height_fog_view[4]; // orthographic, capture view, complete radiance source, reserved
 		float aerial_perspective[4];
+		UnifiedAirTransportGPU air;
 	};
 
 	struct UBODATA {

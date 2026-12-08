@@ -57,6 +57,7 @@ bool RenderSceneBuffersRD::composite_mobile_ao(RID p_ao, RID p_guide, int p_algo
 	return get_custom_data(SNAME("mobile_fog"))->composite_mobile_ao(p_ao, p_guide, p_algorithm, p_view, p_radius, p_intensity, p_max_distance);
 }
 void RenderSceneBuffersRD::_bind_methods() {
+	ClassDB::bind_method(D_METHOD("set_atmosphere_terrain", "texture", "rect", "heights"), &RenderSceneBuffersRD::set_atmosphere_terrain);
 	ClassDB::bind_method(D_METHOD("composite_mobile_ao", "ao", "guide", "algorithm", "view", "radius", "intensity", "max_distance"), &RenderSceneBuffersRD::composite_mobile_ao);
 	ClassDB::bind_method(D_METHOD("set_flora_tile_vis_active", "active", "desktop_tile_compute"), &RenderSceneBuffersRD::set_flora_tile_vis_active, DEFVAL(false));
 	ClassDB::bind_method(D_METHOD("is_flora_tile_vis_active"), &RenderSceneBuffersRD::is_flora_tile_vis_active);

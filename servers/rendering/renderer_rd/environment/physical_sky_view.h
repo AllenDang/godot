@@ -1,5 +1,7 @@
 #pragma once
 
+#include "physical_atmosphere_lut.h"
+
 #include "core/math/vector3.h"
 #include "core/math/vector4.h"
 #include "core/object/ref_counted.h"
@@ -10,15 +12,10 @@ namespace RendererRD {
 // Render-thread provider for native ReflectionProbe captures. Native ONCE /
 // ALWAYS still own scheduling; one prepared immutable view serves all six faces.
 class PhysicalSkyView {
-	struct Source : public RefCounted {
-		RID textures[2];
-		RID originals[2];
-		int64_t generation = 0;
-		uint64_t bytes = 0;
-		~Source();
-	};
+
 	struct Descriptor {
-		Ref<Source> source;
+		int64_t source_generation = 0;
+		Ref<PhysicalAtmosphereLut> source;
 		float medium[32] = {};
 		int64_t generation = 0;
 		uint64_t revision = 0;
@@ -27,7 +24,7 @@ class PhysicalSkyView {
 		String reason;
 	};
 	struct View : public RefCounted {
-		Ref<Source> source;
+		Ref<PhysicalAtmosphereLut> source;
 		RID texture;
 		float medium[32] = {};
 		~View();
@@ -46,7 +43,6 @@ class PhysicalSkyView {
 	RID shader, pipeline, sampler;
 	String shader_error;
 	uint64_t revision = 0;
-	uint64_t source_copies = 0;
 	uint64_t dispatches = 0;
 	bool initialize();
 	void free_compute_resources();

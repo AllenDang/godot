@@ -443,6 +443,7 @@ void RendererEnvironmentStorage::environment_set_height_fog_state(RID p_env, con
 			return;
 		}
 		data.options[1] = int64_t(debug);
+		data.options[3] = CLAMP(1.0f - 2.0f / Math::sqrt(data.control[2] + 4.0f), 0.0f, 0.92f);
 		Variant sources_value = p_state.get("directional_sources", Variant());
 		if (sources_value.get_type() != Variant::ARRAY) {
 			environment_fail_height_fog(p_env, "invalid_directional_sources");

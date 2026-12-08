@@ -57,7 +57,9 @@ bool MobileFog::can_defer(const RenderDataRD *p_data) {
 	bool height_enabled = native_height && height_fog.control[3] > 0.0f && height_fog.density[0] > 0.0f && height_fog.control[0] > 0.0f;
 	bool ap_enabled = p_data->scene_data->aerial_perspective_parameters.x > 0.0f || p_data->scene_data->aerial_perspective_parameters.y > 0.0f;
 	bool legacy_fog = p_data->environment.is_valid() && RendererEnvironmentStorage::get_singleton()->environment_get_fog_enabled(p_data->environment) && !native_height;
-	return (height_enabled || ap_enabled) && !legacy_fog;
+	// The deferred AO blend has one destination factor for all channels.
+	// Spectral AP is composed in the existing material/lighting subpass.
+	return height_enabled && !ap_enabled && !legacy_fog;
 }
 bool MobileFog::prepare(const RenderDataRD *p_data, bool p_requested, RID p_radiance, RID p_next, RID p_ap0, RID p_ap1, bool p_array, int p_roughness_layers, float p_luminance) {
 	Ref<RenderSceneBuffersRD> rb = p_data->render_buffers;
