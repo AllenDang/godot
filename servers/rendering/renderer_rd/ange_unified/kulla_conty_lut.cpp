@@ -63,7 +63,6 @@ static float integrate_directional_albedo(float p_ndotv, float p_roughness) {
 		const float sin_theta = Math::sqrt(MAX(0.0f, 1.0f - cos_theta * cos_theta));
 
 		const float hx = sin_theta * Math::cos(phi);
-		const float hy = sin_theta * Math::sin(phi);
 		const float hz = cos_theta;
 
 		const float vdoth = MAX(vx * hx + vz * hz, 0.0f);
