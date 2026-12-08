@@ -67,9 +67,8 @@ public:
 
 	struct ACLData {
 		PackedByteArray bytes;
-		float sample_rate = 30.0f;
+		float sample_rate = 0.0f;
 		float duration = 0.0f;
-		bool has_scale = false;
 		Vector<int> node_indices;
 		Vector<uint8_t> channel_masks;
 	};

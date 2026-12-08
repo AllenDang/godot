@@ -4147,9 +4147,8 @@ Error GLTFDocument::_parse_animations(Ref<GLTFState> p_state) {
 						const Vector<uint8_t> bv_data = p_state->buffer_views[bvi]->load_buffer_view_data(p_state);
 						if (!bv_data.is_empty()) {
 							animation->acl_data.bytes = bv_data;
-							animation->acl_data.sample_rate = acl_dict.has("sampleRate") ? float(acl_dict["sampleRate"]) : 30.0f;
+							animation->acl_data.sample_rate = acl_dict.has("sampleRate") ? float(acl_dict["sampleRate"]) : 0.0f;
 							animation->acl_data.duration = acl_dict.has("duration") ? float(acl_dict["duration"]) : 0.0f;
-							animation->acl_data.has_scale = acl_dict.has("hasScale") ? bool(acl_dict["hasScale"]) : false;
 							if (acl_dict.has("nodeIndices")) {
 								const Array ni = acl_dict["nodeIndices"];
 								for (int k = 0; k < ni.size(); k++) {
@@ -7245,6 +7244,7 @@ HashSet<String> GLTFDocument::get_supported_gltf_extensions_hashset() {
 	HashSet<String> supported_extensions;
 	// If the extension is supported directly in GLTFDocument, list it here.
 	// Other built-in extensions are supported by GLTFDocumentExtension classes.
+	supported_extensions.insert("ANGE_animation_acl");
 	supported_extensions.insert("EXT_meshopt_compression");
 	supported_extensions.insert("GODOT_single_root");
 	supported_extensions.insert("KHR_animation_pointer");

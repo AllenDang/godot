@@ -31,7 +31,5 @@
 // See also: https://blog.libtorrent.org/2017/12/forward-declarations-and-abi/
 ////////////////////////////////////////////////////////////////////////////////
 
-#include "acl/compression/fwd.h"
 #include "acl/core/fwd.h"
 #include "acl/decompression/fwd.h"
-#include "acl/io/fwd.h"

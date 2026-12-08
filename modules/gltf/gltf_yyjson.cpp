@@ -2700,10 +2700,8 @@ Error gltf_yyjson_populate_state(
 								state_bvs[bvi]->get_view_span(p_state.ptr(), vptr, vlen) && vptr && vlen > 0) {
 							anim->acl_data.bytes.resize(int(vlen));
 							memcpy(anim->acl_data.bytes.ptrw(), vptr, size_t(vlen));
-							anim->acl_data.sample_rate = float(yj_num(yyjson_obj_get(acl_obj, "sampleRate"), 30.0));
+							anim->acl_data.sample_rate = float(yj_num(yyjson_obj_get(acl_obj, "sampleRate"), 0.0));
 							anim->acl_data.duration = float(yj_num(yyjson_obj_get(acl_obj, "duration"), 0.0));
-							yyjson_val *hs = yyjson_obj_get(acl_obj, "hasScale");
-							anim->acl_data.has_scale = hs && yyjson_is_true(hs);
 							if (yyjson_val *ni_arr = yyjson_obj_get(acl_obj, "nodeIndices"); ni_arr && yyjson_is_arr(ni_arr)) {
 								yyjson_arr_iter nit = yyjson_arr_iter_with(ni_arr);
 								yyjson_val *nv = nullptr;

@@ -52,7 +52,7 @@ bool Animation::_set(const StringName &p_name, const Variant &p_value) {
 		}
 		ERR_FAIL_COND_V(!comp.has("data"), false);
 		PackedByteArray data = comp["data"];
-		float sr = comp.has("sample_rate") ? float(comp["sample_rate"]) : 30.0f;
+		float sr = comp.has("sample_rate") ? float(comp["sample_rate"]) : 0.0f;
 		acl_data = AnimationACLData::create_from_bytes(data, sr);
 		return acl_data.is_valid();
 	} else if (p_name == SNAME("_compression")) {

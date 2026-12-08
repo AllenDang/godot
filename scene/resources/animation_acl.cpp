@@ -113,7 +113,7 @@ struct ThreadLocalPoseCache {
 			}
 		}
 
-		if (bound_acl_id != p_acl_id || ctx.is_dirty(*p_tracks)) {
+		if (bound_acl_id != p_acl_id || !ctx.is_bound_to(*p_tracks)) {
 			if (!ctx.initialize(*p_tracks)) {
 				bound_acl_id = 0;
 				return nullptr;
@@ -189,7 +189,8 @@ Ref<AnimationACLData> AnimationACLData::create(const uint8_t *p_data, uint32_t p
 	out->byte_size = declared_size;
 	out->num_tracks = tracks->get_num_tracks();
 	out->num_samples = tracks->get_num_samples_per_track();
-	out->sample_rate = (std::isfinite(p_sample_rate) && p_sample_rate > 0.0f) ? p_sample_rate : tracks->get_sample_rate();
+	out->sample_rate = tracks->get_sample_rate();
+	(void)p_sample_rate;
 	out->duration = tracks->get_finite_duration();
 	out->unique_id = g_acl_unique_id_counter.fetch_add(1, std::memory_order_relaxed);
 	return out;

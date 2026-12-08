@@ -1190,7 +1190,7 @@ Ref<Animation> build_animation_fast_impl(
 	// Pass 2b: ANGE_animation_acl compressed tracks (zero-decompression load; evaluated natively by AnimationACLData).
 	if (acl_inst.is_valid()) {
 		animation->set_acl_data(acl_inst);
-		const float eff_sr = anim->acl_data.sample_rate > 0.0f ? anim->acl_data.sample_rate : acl_inst->get_sample_rate();
+		const float eff_sr = acl_inst->get_sample_rate() > 0.0f ? acl_inst->get_sample_rate() : anim->acl_data.sample_rate;
 		if (eff_sr > 0.0f) {
 			animation->set_step(1.0 / double(eff_sr));
 		}
