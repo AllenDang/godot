@@ -2,6 +2,7 @@
 /*  render_ange_unified.cpp                                               */
 /**************************************************************************/
 
+#include "servers/rendering/renderer_rd/effects/exposure_histogram.h"
 #include "render_ange_unified.h"
 
 #include "core/config/project_settings.h"
@@ -127,7 +128,7 @@ void RenderAngeUnified::fill_push_constant_instance_indices(SceneState::Instance
 
 void RenderAngeUnified::RenderBufferDataAngeUnified::free_data() {
 	RD *rd = RD::get_singleton();
-	for (RID *id : { &gbuf0, &gbuf1, &gbuf2, &gbuf_depth[0], &gbuf_depth[1], &raw_scene_color }) {
+	for (RID *id : { &gbuf0, &gbuf1, &gbuf2, &gbuf_depth[0], &gbuf_depth[1], &tile_color, &raw_scene_color }) {
 		if (id->is_valid()) {
 			rd->free_rid(*id);
 			*id = RID();
@@ -170,7 +171,7 @@ void RenderAngeUnified::RenderBufferDataAngeUnified::ensure_allocated(RD::DataFo
 	}
 
 	RD *rd = RD::get_singleton();
-	for (RID *id : { &gbuf0, &gbuf1, &gbuf2, &gbuf_depth[0], &gbuf_depth[1], &raw_scene_color }) {
+	for (RID *id : { &gbuf0, &gbuf1, &gbuf2, &gbuf_depth[0], &gbuf_depth[1], &tile_color, &raw_scene_color }) {
 		if (id->is_valid()) {
 			rd->free_rid(*id);
 			*id = RID();
@@ -240,11 +241,21 @@ RID RenderAngeUnified::RenderBufferDataAngeUnified::ensure_raw_scene_color() {
 	return raw_scene_color;
 }
 
-RID RenderAngeUnified::RenderBufferDataAngeUnified::get_main_multipass_fb(bool p_use_raw_color, bool p_use_flora, bool p_flora_desktop_compute, bool p_flora_has_velocity) {
+RID RenderAngeUnified::RenderBufferDataAngeUnified::get_main_multipass_fb(RID p_output, bool p_use_raw_color, bool p_use_flora, bool p_flora_desktop_compute, bool p_flora_has_velocity) {
 	ERR_FAIL_NULL_V(render_buffers, RID());
 	ensure_allocated(render_buffers->get_base_data_format());
 
-	const RID color_tex = p_use_raw_color ? ensure_raw_scene_color() : render_buffers->get_internal_texture();
+	if (p_output.is_valid() && tile_color.is_null()) {
+		RD::TextureFormat tf;
+		tf.format = allocated_color_format;
+		tf.width = allocated_size.x;
+		tf.height = allocated_size.y;
+		tf.usage_bits = RD::TEXTURE_USAGE_COLOR_ATTACHMENT_BIT | RD::TEXTURE_USAGE_INPUT_ATTACHMENT_BIT | RD::TEXTURE_USAGE_TRANSIENT_BIT;
+		tf.is_discardable = true;
+		tile_color = RD::get_singleton()->texture_create(tf, RD::TextureView());
+		RD::get_singleton()->set_resource_name(tile_color, "Unified transient SceneColor");
+	}
+	const RID color_tex = p_output.is_valid() ? tile_color : (p_use_raw_color ? ensure_raw_scene_color() : render_buffers->get_internal_texture());
 	const RID depth_tex = render_buffers->get_depth_texture();
 	RID vis_tex;
 	RID vel_tex;
@@ -269,7 +280,7 @@ RID RenderAngeUnified::RenderBufferDataAngeUnified::get_main_multipass_fb(bool p
 			(p_flora_desktop_compute ? 4u : 0u) | (p_flora_has_velocity ? 8u : 0u) |
 			(coverage_resolve ? 16u : 0u) | ((curr_depth_ping & 1u) << 5);
 	MainFBCacheEntry &ce = cached_main_fb[fb_idx];
-	if (ce.fb.is_valid() && ce.color_tex == color_tex && ce.depth_tex == depth_tex &&
+	if (ce.fb.is_valid() && ce.output == p_output && ce.color_tex == color_tex && ce.depth_tex == depth_tex &&
 			ce.gbuf0_rid == gbuf0 && ce.vis_tex == vis_tex && ce.vel_tex == vel_tex &&
 			ce.views == views && RD::get_singleton()->framebuffer_is_valid(ce.fb)) {
 		return ce.fb;
@@ -385,8 +396,15 @@ RID RenderAngeUnified::RenderBufferDataAngeUnified::get_main_multipass_fb(bool p
 		passes.push_back(pass2);
 	}
 
+	if (p_output.is_valid()) {
+		RD::FramebufferPass output;
+		output.input_attachments.push_back(0);
+		output.color_attachments.push_back(textures.size());
+		textures.push_back(p_output);
+		passes.push_back(output);
+	}
 	RID fb = FramebufferCacheRD::get_singleton()->get_cache_multipass(textures, passes, views);
-	ce = { fb, color_tex, depth_tex, gbuf0, vis_tex, vel_tex, views };
+	ce = { fb, color_tex, depth_tex, gbuf0, vis_tex, vel_tex, p_output, views };
 	return fb;
 }
 
@@ -730,6 +748,8 @@ void RenderAngeUnified::_populate_render_pass_uniforms(LocalVector<RD::Uniform> 
 	}
 
 	r_uniforms.clear();
+	r_uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_TEXTURE,43,RendererRD::ExposureHistogram::shading_texture(
+			p_render_data && !p_voxel_capture && p_render_data->reflection_probe.is_null() ? rb : Ref<RenderSceneBuffersRD>())));
 
 	for (int eye = 0; eye < 2; eye++) {
 		RD::Uniform ap_tex;
@@ -933,6 +953,8 @@ void RenderAngeUnified::_build_base_render_pass_uset_key(RenderPassUsetKey &r_ke
 	}
 
 	memset(&r_key, 0, sizeof(r_key));
+	r_key.pre_exposure = RendererRD::ExposureHistogram::shading_texture(
+			p_render_data && !p_voxel_capture && p_render_data->reflection_probe.is_null() ? rb : Ref<RenderSceneBuffersRD>());
 	r_key.shader_rd = p_shader_rd;
 
 	const RID def_3d_black = texture_storage->texture_rd_get_default(RendererRD::TextureStorage::DEFAULT_RD_TEXTURE_3D_BLACK);
@@ -1114,6 +1136,7 @@ RID RenderAngeUnified::_resolve_cached_render_pass_uset(const RenderPassUsetKey 
 		rp_uniform_template.push_back(RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 40, p_key.voxel_geom));
 		rp_uniform_template.push_back(RD::Uniform(RD::UNIFORM_TYPE_UNIFORM_BUFFER, 41, p_key.voxel_params));
 		rp_uniform_template.push_back(RD::Uniform(RD::UNIFORM_TYPE_TEXTURE, 42, p_key.screen_rad));
+		rp_uniform_template.push_back(RD::Uniform(RD::UNIFORM_TYPE_TEXTURE, 43, p_key.pre_exposure));
 		rp_uniform_template_initialized = true;
 	} else {
 		uint32_t idx = 0;
@@ -1163,6 +1186,7 @@ RID RenderAngeUnified::_resolve_cached_render_pass_uset(const RenderPassUsetKey 
 		rp_uniform_template[idx++] = RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 40, p_key.voxel_geom);
 		rp_uniform_template[idx++] = RD::Uniform(RD::UNIFORM_TYPE_UNIFORM_BUFFER, 41, p_key.voxel_params);
 		rp_uniform_template[idx++] = RD::Uniform(RD::UNIFORM_TYPE_TEXTURE, 42, p_key.screen_rad);
+		rp_uniform_template[idx++] = RD::Uniform(RD::UNIFORM_TYPE_TEXTURE, 43, p_key.pre_exposure);
 	}
 
 	RID uset = UniformSetCacheRD::get_singleton()->get_cache_vec(p_key.shader_rd, RENDER_PASS_UNIFORM_SET, rp_uniform_template);
@@ -1905,7 +1929,7 @@ void RenderAngeUnified::_render_scene(RenderDataRD *p_render_data, const Color &
 			case RSE::ENV_BG_CLEAR_COLOR:
 			case RSE::ENV_BG_COLOR: {
 				clear_color = bg_mode == RSE::ENV_BG_CLEAR_COLOR ? p_default_bg_color : environment_get_bg_color(p_render_data->environment);
-				if (!p_render_data->transparent_bg && (environment_get_fog_enabled(p_render_data->environment) || RendererEnvironmentStorage::get_singleton()->environment_get_height_fog_data(p_render_data->environment).control[3] > 0.0f)) {
+				if (!p_render_data->transparent_bg && (RendererRD::ExposureHistogram::display_texture(rb).is_valid() || environment_get_fog_enabled(p_render_data->environment) || RendererEnvironmentStorage::get_singleton()->environment_get_height_fog_data(p_render_data->environment).control[3] > 0.0f)) {
 					draw_sky_fog_only = true;
 					RendererRD::MaterialStorage::get_singleton()->material_set_param(sky.sky_scene_state.fog_material, "clear_color", Variant(clear_color));
 				}
@@ -2052,6 +2076,25 @@ void RenderAngeUnified::_render_scene(RenderDataRD *p_render_data, const Color &
 	const bool flora_desktop_compute = use_flora_tile_vis && rb->is_flora_desktop_tile_compute();
 	const bool flora_has_velocity = use_flora_tile_vis && motion_vectors_required && !has_override_velocity;
 	const bool use_raw_color = run_taau && !separate_transparents && !flora_desktop_compute;
+	// A transient attachment cannot provide history, cross-pass transparency, post-AA,
+	// a compositor input, or an MSAA resolve. Decide before any framebuffer is selected.
+	const bool screen_gi = quality.screen_ao || quality.screen_bounce || quality.screen_bent_normal ||
+			quality.world_bounce || world_voxels.wants_reflections(quality.world_reflections);
+	const bool tile_output = !is_reflection_probe && !is_multiview && !use_msaa && !load_color &&
+			!copy_canvas && !defer_fog && !flora_desktop_compute && !run_taau && !motion_vectors_required &&
+			!separate_transparents && !screen_gi && !use_raw_color && !global_surface_data.screen_texture_used &&
+			!global_surface_data.depth_texture_used && !p_render_data->compositor.is_valid() &&
+			get_debug_draw_mode() == RSE::VIEWPORT_DEBUG_DRAW_DISABLED &&
+			rb->get_screen_space_aa() == RSE::VIEWPORT_SCREEN_SPACE_AA_DISABLED &&
+			rb->get_internal_size() == rb->get_target_size() &&
+			scaling_mode == RSE::VIEWPORT_SCALING_3D_MODE_OFF &&
+			(p_render_data->render_region == Rect2i() || p_render_data->render_region == Rect2i(Point2i(), rb->get_target_size())) &&
+			texture_storage->render_target_get_msaa(render_target) == RSE::VIEWPORT_MSAA_DISABLED &&
+			!RSG::camera_attributes->camera_attributes_uses_dof(p_render_data->camera_attributes) &&
+			!RSG::camera_attributes->camera_attributes_uses_auto_exposure(p_render_data->camera_attributes) &&
+			RendererRD::ExposureHistogram::display_texture(rb).is_null() &&
+			(!p_render_data->environment.is_valid() || !environment_get_glow_enabled(p_render_data->environment));
+	const RID tile_target = tile_output ? texture_storage->render_target_get_rd_texture(render_target) : RID();
 	bool velocity_cleared_by_flora_subpass = false;
 	bool static_velocity = false;
 	const bool has_alpha = !render_list[RENDER_LIST_ALPHA].elements.is_empty();
@@ -2151,7 +2194,7 @@ void RenderAngeUnified::_render_scene(RenderDataRD *p_render_data, const Color &
 	} else {
 		// Primary Unified On-Chip Multi-Subpass Pipeline (with native 5-subpass FloraTileVis fusion when active):
 
-		RID main_fb = rb_data->get_main_multipass_fb(use_raw_color, use_flora_tile_vis, flora_desktop_compute, flora_has_velocity);
+		RID main_fb = rb_data->get_main_multipass_fb(tile_target, use_raw_color, use_flora_tile_vis, flora_desktop_compute, flora_has_velocity);
 		RD::FramebufferFormatID main_fb_fmt = RD::get_singleton()->framebuffer_get_format(main_fb);
 
 		Color cc = clear_color * inverse_luminance_multiplier;
@@ -2173,6 +2216,7 @@ void RenderAngeUnified::_render_scene(RenderDataRD *p_render_data, const Color &
 			}
 		}
 
+		if (tile_output) clears.push_back(Color());
 		RD::DrawListID draw_list = RD::get_singleton()->draw_list_begin(main_fb, clear_flags, clears, 0.0f, 0, p_render_data->render_region, RDD::BreadcrumbMarker::OPAQUE_PASS);
 
 		if (copy_canvas && !is_multiview) {
@@ -2400,7 +2444,9 @@ void RenderAngeUnified::_render_scene(RenderDataRD *p_render_data, const Color &
 			if (!separate_transparents) {
 				draw_transparents(draw_list, main_fb_fmt, forward_subpass);
 			}
-
+			if (tile_output) {
+				_post_process_subpass(rb_data->tile_color, main_fb, p_render_data);
+			}
 			RD::get_singleton()->draw_list_end();
 		}
 	}
@@ -2461,7 +2507,13 @@ void RenderAngeUnified::_render_scene(RenderDataRD *p_render_data, const Color &
 		}
 	}
 
-	if (!is_reflection_probe && (!use_msaa || msaa_gi)) {
+	if (tile_output) {
+		rb_data->prev_frame_valid = false;
+		rb_data->screen_history.valid = false;
+		rb_data->last_resolved_color = RID();
+		rb_data->last_resolved_depth = RID();
+	}
+	if (!tile_output && !is_reflection_probe && (!use_msaa || msaa_gi)) {
 		if (run_taau && !use_raw_color) {
 			copy_effects->copy_to_fb_rect(rb->get_internal_texture(), FramebufferCacheRD::get_singleton()->get_cache(rb_data->ensure_raw_scene_color()), Rect2i(Point2i(), screen_size));
 		}
@@ -2570,7 +2622,7 @@ void RenderAngeUnified::_render_scene(RenderDataRD *p_render_data, const Color &
 					p_render_data->scene_data->taa_jitter, static_velocity);
 			RD::get_singleton()->draw_command_end_label();
 		}
-		_render_buffers_post_process_and_tonemap(p_render_data, use_msaa);
+		if (!tile_output) _render_buffers_post_process_and_tonemap(p_render_data, use_msaa);
 		_disable_clear_request(p_render_data);
 	}
 

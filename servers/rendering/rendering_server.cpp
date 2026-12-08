@@ -2087,6 +2087,21 @@ String RenderingServer::get_current_rendering_driver_name() const {
 	return ::OS::get_singleton()->get_current_rendering_driver_name();
 }
 
+Dictionary RenderingServer::get_postfx_capabilities() const {
+	Dictionary caps;
+	const String method = get_current_rendering_method();
+	if (get_current_rendering_driver_name() == "dummy" || method == "dummy" ||
+			(!get_rendering_device() && method != "gl_compatibility")) {
+		caps["state_only"] = true;
+		return caps;
+	}
+	if (method == "mobile" || method == "ange_unified") {
+		caps["combine_lut"] = true;
+		caps["histogram"] = true;
+	}
+	return caps;
+}
+
 String RenderingServer::get_current_rendering_method() const {
 	// Needs to remain in OS, since it's actually OS that interacts with it, but it's better exposed here.
 	return ::OS::get_singleton()->get_current_rendering_method();
@@ -3084,6 +3099,8 @@ void RenderingServer::_bind_methods() {
 	ClassDB::bind_method(D_METHOD("environment_set_adjustment", "env", "enable", "brightness", "contrast", "saturation", "use_1d_color_correction", "color_correction"), &RenderingServer::environment_set_adjustment);
 	ClassDB::bind_method(D_METHOD("environment_set_ssr", "env", "enable", "max_steps", "fade_in", "fade_out", "depth_tolerance"), &RenderingServer::environment_set_ssr);
 	ClassDB::bind_method(D_METHOD("environment_get_unified_lighting_state", "env"), &RenderingServer::environment_get_unified_lighting_state);
+	ClassDB::bind_method(D_METHOD("environment_set_postfx_state", "env", "state"), &RenderingServer::environment_set_postfx_state);
+	ClassDB::bind_method(D_METHOD("get_postfx_capabilities"), &RenderingServer::get_postfx_capabilities);
 	ClassDB::bind_method(D_METHOD("environment_set_unified_lighting", "env", "options"), &RenderingServer::environment_set_unified_lighting);
 	ClassDB::bind_method(D_METHOD("environment_set_ssao", "env", "enable", "radius", "intensity", "power", "detail", "horizon", "sharpness", "light_affect", "ao_channel_affect"), &RenderingServer::environment_set_ssao);
 	ClassDB::bind_method(D_METHOD("environment_set_height_fog_state", "env", "state"), &RenderingServer::environment_set_height_fog_state);
@@ -3148,6 +3165,9 @@ void RenderingServer::_bind_methods() {
 	BIND_ENUM_CONSTANT(RSE::ENV_TONE_MAPPER_FILMIC);
 	BIND_ENUM_CONSTANT(RSE::ENV_TONE_MAPPER_ACES);
 	BIND_ENUM_CONSTANT(RSE::ENV_TONE_MAPPER_AGX);
+	BIND_ENUM_CONSTANT(RSE::ENV_TONE_MAPPER_GT7);
+	BIND_ENUM_CONSTANT(RSE::ENV_TONE_MAPPER_ACES2);
+	BIND_ENUM_CONSTANT(RSE::ENV_TONE_MAPPER_PBR_NEUTRAL);
 
 	BIND_ENUM_CONSTANT(RSE::ENV_SSR_ROUGHNESS_QUALITY_DISABLED);
 	BIND_ENUM_CONSTANT(RSE::ENV_SSR_ROUGHNESS_QUALITY_LOW);

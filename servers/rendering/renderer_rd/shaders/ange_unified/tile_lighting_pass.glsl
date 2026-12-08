@@ -1083,5 +1083,5 @@ void main() {
 #endif
 	}
 
-	frag_lighting = vec4(clamp(out_rgb, vec3(0.0), vec3(65000.0)), 0.0);
+	frag_lighting = vec4(clamp(out_rgb * view_pre_exposure(int(ViewIndex)), vec3(0.0), vec3(65000.0)), 0.0);
 }

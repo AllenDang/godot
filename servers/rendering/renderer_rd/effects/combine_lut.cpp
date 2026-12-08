@@ -1,0 +1,246 @@
+#include "combine_lut.h"
+
+#include "aces2_display.h"
+
+#include "servers/rendering/renderer_rd/storage_rd/material_storage.h"
+#include "servers/rendering/renderer_rd/storage_rd/texture_storage.h"
+#include "servers/rendering/renderer_rd/uniform_set_cache_rd.h"
+
+using namespace RendererRD;
+namespace {
+class LutData : public RenderBufferCustomDataRD {
+public:
+	RID lut, aces_calibration;
+	float calibrated_peak = 0;
+	Array looks, weights;
+	float peak = 0;
+	bool hdr = false;
+	int mode = -1;
+	Vector4 parameters;
+	void configure(RenderSceneBuffersRD *) override { free_data(); }
+	void free_data() override {
+		if (lut.is_valid()) {
+			RD::get_singleton()->free_rid(lut);
+		}
+		lut = RID();
+		if (aces_calibration.is_valid()) {
+			RD::get_singleton()->free_rid(aces_calibration);
+		}
+		aces_calibration = RID();
+	}
+	~LutData() { free_data(); }
+};
+
+// CIE daylight locus for daylight temperatures, Planckian locus below D-series range.
+// Normalise to the D65 anchor so neutral has an exactly identity adaptation.
+Vector2 white_xy(float t) {
+	float m = 1000.0f / t;
+	float x, y;
+	if (t < 4000) {
+		x = -.2661239f * m * m * m - .2343580f * m * m + .8776956f * m + .179910f;
+		y = t < 2222 ? -1.1063814f * x * x * x - 1.34811020f * x * x + 2.18555832f * x - .20219683f : -.9549476f * x * x * x - 1.37418593f * x * x + 2.09137015f * x - .16748867f;
+	} else {
+		x = t <= 7000 ? -4.6070f * m * m * m + 2.9678f * m * m + .09911f * m + .244063f : -2.0064f * m * m * m + 1.9018f * m * m + .24748f * m + .237040f;
+		y = -3 * x * x + 2.87f * x - .275f;
+	}
+	return Vector2(x, y);
+}
+
+Vector2 white_uv(float t) {
+	Vector2 xy = white_xy(t);
+	return Vector2(4 * xy.x, 6 * xy.y) / (-2 * xy.x + 12 * xy.y + 3);
+}
+
+Vector3 bradford(float t, float tint) {
+	if (t == 6500 && tint == 0) {
+		return Vector3(1, 1, 1);
+	}
+	Vector2 tangent = (white_uv(t + 1) - white_uv(t - 1)).normalized();
+	Vector2 uv = white_uv(t) - white_uv(6500) + Vector2(.1978300, .3122133);
+	uv += Vector2(-tangent.y, tangent.x) * (tint * .025f);
+	float x = 3 * uv.x / (2 * uv.x - 8 * uv.y + 4);
+	float y = 2 * uv.y / (2 * uv.x - 8 * uv.y + 4);
+	Vector3 xyz(x / y, 1, (1 - x - y) / y);
+	Vector3 white(Vector3(.8951, .2664, -.1614).dot(xyz),
+			Vector3(-.7502, 1.7135, .0367).dot(xyz), Vector3(.0389, -.0685, 1.0296).dot(xyz));
+	return white / Vector3(.9414285, 1.0404175, 1.0895327);
+}
+struct LookUniform {
+	float curve[4];
+	float rgb[6][4];
+	float bcs[4];
+	float scale[3];
+	float peak;
+};
+} //namespace
+
+CombineLUT::CombineLUT() {
+	shader.initialize({ "", "#define HDR_LUT", "#define PACKED_BUFFER" });
+	version = shader.version_create();
+}
+CombineLUT::~CombineLUT() {
+	for (RID pipeline : pipelines) {
+		if (pipeline.is_valid()) {
+			RD::get_singleton()->free_rid(pipeline);
+		}
+	}
+	shader.version_free(version);
+}
+
+RID CombineLUT::get(const Ref<RenderSceneBuffersRD> &rb) {
+	if (!rb->has_custom_data(SNAME("combined_lut"))) {
+		return RID();
+	}
+	return static_cast<LutData *>(rb->get_custom_data(SNAME("combined_lut")).ptr())->lut;
+}
+
+void CombineLUT::prepare(const Ref<RenderSceneBuffersRD> &rb, RID env, const Vector3 &camera, bool hdr, float peak) {
+	auto *storage = RendererEnvironmentStorage::get_singleton();
+	const Dictionary &state = storage->environment_get_postfx_state(env);
+	int mode = env.is_valid() ? int(storage->environment_get_tone_mapper(env)) : 0;
+	Dictionary base = state.get("grading", Dictionary());
+	Array volumes = state.get("volumes", Array());
+	if (base.is_empty() && volumes.is_empty() && mode < 5) {
+		if (rb->has_meta(SNAME("_ange_combined_lut"))) rb->remove_meta(SNAME("_ange_combined_lut"));
+		rb->set_custom_data(SNAME("combined_lut"), {});
+		return;
+	}
+	Ref<LutData> data;
+	if (rb->has_custom_data(SNAME("combined_lut"))) {
+		data = static_cast<LutData *>(rb->get_custom_data(SNAME("combined_lut")).ptr());
+	} else {
+		data.instantiate();
+		rb->set_custom_data(SNAME("combined_lut"), data);
+	}
+	Array looks, weights;
+	float sum = 0;
+	for (int i = 0; i < volumes.size(); i++) {
+		Dictionary item = volumes[i];
+		float r = item["radius"];
+		float d = camera.distance_to(item["center"]);
+		if (r <= 0 || d >= r) {
+			continue;
+		}
+		float w = 1 - Math::smoothstep(0.0f, r, d);
+		looks.push_back(base.merged(item["look"], true));
+		weights.push_back(w);
+		sum += w;
+	}
+	for (int i = 0; i < weights.size(); ++i) {
+		weights[i] = float(weights[i]) / MAX(1.0f, sum);
+	}
+	if (sum < 1) {
+		looks.push_back(base);
+		weights.push_back(1 - sum);
+	}
+	auto curve = storage->environment_get_tonemap_parameters(env,
+			rb->get_base_data_format() == RD::DATA_FORMAT_A2B10G10R10_UNORM_PACK32, peak);
+	Vector4 params(curve.tonemapper_params[0], curve.tonemapper_params[1], curve.tonemapper_params[2], curve.tonemapper_params[3]);
+	if (data->lut.is_valid() && data->mode == mode && data->looks == looks && data->weights == weights &&
+			data->peak == peak && data->hdr == hdr && data->parameters == params) {
+		return;
+	}
+
+	RD *rd = RD::get_singleton();
+	RD::TextureFormat tf;
+	tf.format = hdr ? RD::DATA_FORMAT_R16G16B16A16_SFLOAT : RD::DATA_FORMAT_A2B10G10R10_UNORM_PACK32;
+	tf.texture_type = RD::TEXTURE_TYPE_3D;
+	tf.width = tf.height = tf.depth = 32;
+	tf.usage_bits = RD::TEXTURE_USAGE_SAMPLING_BIT | RD::TEXTURE_USAGE_STORAGE_BIT;
+	int variant = hdr ? 1 : 0;
+	if (!hdr && !rd->texture_is_format_supported_for_usage(tf.format, tf.usage_bits)) {
+		tf.usage_bits = RD::TEXTURE_USAGE_SAMPLING_BIT | RD::TEXTURE_USAGE_CAN_COPY_TO_BIT;
+		variant = 2;
+	}
+	ERR_FAIL_COND(!rd->texture_is_format_supported_for_usage(tf.format, tf.usage_bits) ||
+			!rd->sampler_is_format_supported_for_filter(tf.format, RD::SAMPLER_FILTER_LINEAR));
+	RID kernel = shader.version_get_shader(version, variant);
+	ERR_FAIL_COND(kernel.is_null());
+	if (pipelines[variant].is_null()) {
+		pipelines[variant] = rd->compute_pipeline_create(kernel);
+	}
+	RID output = rd->texture_create(tf, RD::TextureView());
+	ERR_FAIL_COND(output.is_null());
+	rd->set_resource_name(output, "Combined display LUT");
+	RID packed;
+	if (variant == 2) {
+		packed = rd->storage_buffer_create(256 * 32 * 32);
+	}
+	RID accum = rd->storage_buffer_create(looks.size() > 1 ? 16 * 32 * 32 * 32 : 64);
+	if (mode == RSE::ENV_TONE_MAPPER_ACES2 && (data->aces_calibration.is_null() || data->calibrated_peak != peak)) {
+		ACES2Display calibration = {};
+		calibration.configure(100.0f * peak);
+		if (data->aces_calibration.is_valid()) {
+			rd->free_rid(data->aces_calibration);
+		}
+		data->aces_calibration = rd->storage_buffer_create(sizeof(calibration), Span(reinterpret_cast<const uint8_t *>(&calibration), sizeof(calibration)));
+		data->calibrated_peak = peak;
+	}
+	auto *textures = TextureStorage::get_singleton();
+	RID sampler = MaterialStorage::get_singleton()->sampler_rd_get_default(RSE::CANVAS_ITEM_TEXTURE_FILTER_LINEAR, RSE::CANVAS_ITEM_TEXTURE_REPEAT_DISABLED);
+	rd->draw_command_begin_label("CombineLUT");
+	for (int i = 0; i < looks.size(); i++) {
+		Dictionary look = looks[i];
+		LookUniform u = {};
+		memcpy(u.curve, curve.tonemapper_params, sizeof(u.curve));
+		const char *names[] = { "lift", "gamma", "gain", "shadows", "midtones", "highlights" };
+		for (int j = 0; j < 6; j++) {
+			Vector3 v = look.get(names[j], j == 0 ? Vector3() : Vector3(1, 1, 1));
+			for (int k = 0; k < 3; k++) {
+				u.rgb[j][k] = v[k];
+			}
+		}
+		Vector3 scale = bradford(look.get("temperature", 6500), look.get("tint", 0));
+		for (int j = 0; j < 3; j++) {
+			u.scale[j] = scale[j];
+		}
+		u.peak = peak;
+		u.bcs[0] = look.get("brightness", 1);
+		u.bcs[1] = look.get("contrast", 1);
+		u.bcs[2] = look.get("saturation", 1);
+		RID asset = look.get("lut", RID());
+		u.bcs[3] = asset.is_valid() ? float(look.get("lut_strength", 1)) : 0;
+		RID external = asset.is_valid() ? textures->texture_get_rd_texture(asset) : textures->texture_rd_get_default(TextureStorage::DEFAULT_RD_TEXTURE_3D_WHITE);
+		RID uniform = rd->uniform_buffer_create(sizeof(u), Span(reinterpret_cast<const uint8_t *>(&u), sizeof(u)));
+		RD::Uniform block(RD::UNIFORM_TYPE_UNIFORM_BUFFER, 0, uniform);
+		RD::Uniform cube(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 1, { sampler, external });
+		RD::Uniform scratch(RD::UNIFORM_TYPE_STORAGE_BUFFER, 2, accum);
+		RD::Uniform target(variant == 2 ? RD::UNIFORM_TYPE_STORAGE_BUFFER : RD::UNIFORM_TYPE_IMAGE, 3, variant == 2 ? packed : output);
+		RD::Uniform display(RD::UNIFORM_TYPE_STORAGE_BUFFER, 4, data->aces_calibration.is_valid() ? data->aces_calibration : accum);
+		RID set = UniformSetCacheRD::get_singleton()->get_cache(kernel, 0, block, cube, scratch, target, display);
+		auto list = rd->compute_list_begin();
+		rd->compute_list_bind_compute_pipeline(list, pipelines[variant]);
+		rd->compute_list_bind_uniform_set(list, set, 0);
+		struct Command {
+			uint32_t mode, first, last, scene;
+			float weight;
+		} cmd = {
+			uint32_t(mode), uint32_t(i == 0), uint32_t(i + 1 == looks.size()),
+			uint32_t(mode >= 5 || bool(look.get("scene_grading", false))), float(weights[i])
+		};
+		rd->compute_list_set_push_constant(list, &cmd, sizeof(cmd));
+		rd->compute_list_dispatch(list, 8, 8, 8);
+		rd->compute_list_end();
+		rd->free_rid(uniform);
+	}
+	if (variant == 2) {
+		rd->buffer_copy_to_texture(packed, output, 256);
+		rd->free_rid(packed);
+	}
+	rd->free_rid(accum);
+	rd->draw_command_end_label();
+	// Render-buffer diagnostics are scoped to the view and change only on dispatch.
+	int64_t count = rb->get_meta(SNAME("_ange_lut_dispatches"), int64_t(0));
+	rb->set_meta(SNAME("_ange_lut_dispatches"), count + looks.size());
+	if (data->lut.is_valid()) {
+		rd->free_rid(data->lut);
+	}
+	data->lut = output;
+	rb->set_meta(SNAME("_ange_combined_lut"), output);
+	data->looks = looks;
+	data->weights = weights;
+	data->parameters = params;
+	data->peak = peak;
+	data->hdr = hdr;
+	data->mode = mode;
+}

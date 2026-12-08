@@ -196,11 +196,8 @@ public:
 		RID fog_shader;
 		RID fog_material;
 
-		// These are lazily initialized, use "get_fog_only_texture_uniform_set" instead.
-		RID fog_only_texture_uniform_set;
-		RID fog_only_texture_multiview_uniform_set;
 
-		RID get_fog_only_texture_uniform_set(RID p_default_shader_rd, bool p_is_multiview);
+		RID get_fog_only_texture_uniform_set(RID p_default_shader_rd, bool p_is_multiview, const Ref<RenderSceneBuffersRD> &rb);
 	} sky_scene_state;
 
 	struct ReflectionData {

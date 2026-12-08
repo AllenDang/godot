@@ -949,6 +949,18 @@ RendererEnvironmentStorage::UnifiedLighting RendererEnvironmentStorage::environm
 	return env ? env->unified_lighting : UnifiedLighting();
 }
 
+const Dictionary &RendererEnvironmentStorage::environment_get_postfx_state(RID p_env) const {
+	const Environment *env = environment_owner.get_or_null(p_env);
+	static const Dictionary empty;
+	return env ? env->postfx_state : empty;
+}
+
+void RendererEnvironmentStorage::environment_set_postfx_state(RID p_env, const Dictionary &p_state) {
+	Environment *env = environment_owner.get_or_null(p_env);
+	ERR_FAIL_NULL(env);
+	env->postfx_state = p_state.duplicate(true);
+}
+
 void RendererEnvironmentStorage::environment_set_unified_lighting(RID p_env, const Dictionary &p_options) {
 	Environment *env = environment_owner.get_or_null(p_env);
 	ERR_FAIL_NULL(env);

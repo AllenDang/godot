@@ -139,7 +139,9 @@ private:
 		float tonemapper_params[4]; //  16 - 64
 		float output_max_value; //  4 - 68
 		uint32_t frame_index;
-		float pad[2]; //  8 - 80
+		float vignette;
+		uint32_t lut_interpolation;
+		float ray_scale[2];
 	};
 
 	/* tonemap actually writes to a framebuffer, which is
@@ -192,6 +194,11 @@ public:
 		float contrast = 1.0;
 		float saturation = 1.0;
 
+		float vignette = 0;
+		Vector2 ray_scale;
+		RID combined_lut;
+		bool tetrahedral = false;
+		RID histogram_exposure;
 		bool use_color_correction = false;
 		bool use_1d_color_correction = false;
 		RID color_correction_texture;
@@ -213,6 +220,7 @@ public:
 
 	void tonemapper(RID p_source_color, RID p_dst_framebuffer, const TonemapSettings &p_settings);
 	void tonemapper_mobile(RID p_source_color, RID p_dst_framebuffer, const TonemapSettings &p_settings);
+	void prepare_debanding();
 	void tonemapper_subpass(RD::DrawListID p_subpass_draw_list, RID p_source_color, RD::FramebufferFormatID p_dst_format_id, const TonemapSettings &p_settings);
 };
 

@@ -39,6 +39,7 @@
 #include "servers/rendering/renderer_rd/effects/mobile_taau.h"
 #include "servers/rendering/renderer_rd/effects/resolve.h"
 #include "servers/rendering/renderer_rd/effects/smaa.h"
+namespace RendererRD { class CombineLUT; class ExposureHistogram; }
 #include "servers/rendering/renderer_rd/effects/tone_mapper.h"
 #include "servers/rendering/renderer_rd/effects/vrs.h"
 #include "servers/rendering/renderer_rd/environment/gi.h"
@@ -66,6 +67,8 @@ protected:
 	RendererRD::DebugEffects *debug_effects = nullptr;
 	RendererRD::Luminance *luminance = nullptr;
 	RendererRD::SMAA *smaa = nullptr;
+	RendererRD::ExposureHistogram *exposure_histogram = nullptr;
+	RendererRD::CombineLUT *combine_lut = nullptr;
 	RendererRD::ToneMapper *tone_mapper = nullptr;
 	RendererRD::FSR *fsr = nullptr;
 	RendererRD::MobileTAAU *mobile_taau = nullptr;

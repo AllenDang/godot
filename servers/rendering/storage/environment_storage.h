@@ -113,6 +113,7 @@ private:
 
 	// Environment
 	struct Environment {
+		Dictionary postfx_state;
 		UnifiedLighting unified_lighting;
 		// Note, we capture and store all environment parameters received from Godot here.
 		// Not all renderers support all effects and should just ignore the bits they don't support.
@@ -350,6 +351,8 @@ public:
 	// SSAO
 	UnifiedLighting environment_get_unified_lighting(RID p_env) const;
 	Dictionary environment_get_unified_lighting_state(RID p_env) const;
+	void environment_set_postfx_state(RID p_env, const Dictionary &p_state);
+	const Dictionary &environment_get_postfx_state(RID p_env) const;
 	void environment_set_unified_lighting(RID p_env, const Dictionary &p_options);
 	void environment_set_ssao(RID p_env, bool p_enable, float p_radius, float p_intensity, float p_power, float p_detail, float p_horizon, float p_sharpness, float p_light_affect, float p_ao_channel_affect);
 	bool environment_get_ssao_enabled(RID p_env) const;

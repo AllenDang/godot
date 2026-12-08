@@ -29,6 +29,8 @@
 /**************************************************************************/
 
 #include "renderer_scene_render_rd.h"
+#include "effects/combine_lut.h"
+#include "effects/exposure_histogram.h"
 
 #include "core/config/project_settings.h"
 #include "core/io/image.h"
@@ -463,6 +465,20 @@ void RendererSceneRenderRD::_render_buffers_copy_depth_texture(const RenderDataR
 	RD::get_singleton()->draw_command_end_label();
 }
 
+static void bind_combined_look(const Ref<RenderSceneBuffersRD> &rb, RID env, const Projection &projection, RendererRD::ToneMapper::TonemapSettings &settings) {
+	const Dictionary &state = RendererEnvironmentStorage::get_singleton()->environment_get_postfx_state(env);
+	settings.combined_lut = RendererRD::CombineLUT::get(rb);
+	settings.vignette = state.get("vignette", 0);
+	settings.ray_scale = projection.is_orthogonal() ? Vector2() : Vector2(1.0f / projection[0][0], 1.0f / projection[1][1]);
+	settings.tetrahedral = state.get("tetrahedral",false);
+	if (settings.combined_lut.is_valid()) {
+		settings.use_1d_color_correction = false;
+		settings.use_bcs = false;
+		settings.use_color_correction = false;
+		settings.color_correction_texture = settings.combined_lut;
+	}
+}
+
 static RendererRD::ToneMapper::TonemapSettings::DebandingMode mobile_debanding_mode(RID p_target) {
 	using Settings = RendererRD::ToneMapper::TonemapSettings;
 	switch (RD::get_singleton()->texture_get_format(p_target).format) {
@@ -594,9 +610,12 @@ void RendererSceneRenderRD::_render_buffers_post_process_and_tonemap(const Rende
 		RD::get_singleton()->draw_command_end_label();
 	}
 
+	bool metering = exposure_histogram && RendererRD::ExposureHistogram::display_texture(rb).is_valid();
+	bool bloom = can_use_effects && p_render_data->environment.is_valid() && environment_get_glow_enabled(p_render_data->environment);
+	const Size2i analysis_size((color_size.x+3)/4,(color_size.y+3)/4);
 	float auto_exposure_scale = 1.0;
 
-	if (can_use_effects && RSG::camera_attributes->camera_attributes_uses_auto_exposure(p_render_data->camera_attributes)) {
+	if (!metering && can_use_effects && RSG::camera_attributes->camera_attributes_uses_auto_exposure(p_render_data->camera_attributes)) {
 		RENDER_TIMESTAMP("Auto exposure");
 
 		RD::get_singleton()->draw_command_begin_label("Auto Exposure");
@@ -678,7 +697,7 @@ void RendererSceneRenderRD::_render_buffers_post_process_and_tonemap(const Rende
 				source = get_color_slice(l);
 				dest = rb->get_texture_slice(RB_SCOPE_GLOW, RB_TEX_GLOW_DOWN, l, 0);
 
-				copy_effects->gaussian_glow_downsample_raster(source, dest, luminance_multiplier, source_size, environment_get_glow_strength(p_render_data->environment), true, environment_get_glow_hdr_luminance_cap(p_render_data->environment), environment_get_exposure(p_render_data->environment), environment_get_glow_bloom(p_render_data->environment), environment_get_glow_hdr_bleed_threshold(p_render_data->environment), environment_get_glow_hdr_bleed_scale(p_render_data->environment));
+				copy_effects->gaussian_glow_downsample_raster(source, dest, luminance_multiplier, source_size, environment_get_glow_strength(p_render_data->environment), true, environment_get_glow_hdr_luminance_cap(p_render_data->environment), metering ? 1.0f : environment_get_exposure(p_render_data->environment), environment_get_glow_bloom(p_render_data->environment), environment_get_glow_hdr_bleed_threshold(p_render_data->environment), environment_get_glow_hdr_bleed_scale(p_render_data->environment), metering ? RendererRD::ExposureHistogram::analysis(rb, analysis_size, l) : RID());
 
 				Size2i vp_size;
 				for (int i = 1; i < (max_glow_index + 1); i++) {
@@ -716,6 +735,16 @@ void RendererSceneRenderRD::_render_buffers_post_process_and_tonemap(const Rende
 		}
 	}
 
+	if (metering) {
+		for (uint32_t eye = 0; eye < rb->get_view_count(); ++eye) {
+			RID analysis = RendererRD::ExposureHistogram::analysis(rb,analysis_size,eye);
+			if (!bloom) {
+				copy_effects->gaussian_glow_downsample_raster(get_color_slice(eye),RID(),rb->get_luminance_multiplier(),color_size,1,true,0,1,0,0,0,analysis);
+			}
+			exposure_histogram->measure(rb,p_render_data->environment,analysis,eye,time_step);
+		}
+	}
+
 	{
 		RENDER_TIMESTAMP("Tonemap");
 		RD::get_singleton()->draw_command_begin_label("Tonemap");
@@ -724,7 +753,8 @@ void RendererSceneRenderRD::_render_buffers_post_process_and_tonemap(const Rende
 
 		bool using_hdr = texture_storage->render_target_is_using_hdr(render_target);
 
-		tonemap.exposure_texture = luminance->get_current_luminance_buffer(rb);
+		tonemap.histogram_exposure = RendererRD::ExposureHistogram::display_texture(rb);
+		tonemap.exposure_texture = metering ? RID() : luminance->get_current_luminance_buffer(rb);
 		if (can_use_effects && RSG::camera_attributes->camera_attributes_uses_auto_exposure(p_render_data->camera_attributes) && tonemap.exposure_texture.is_valid()) {
 			tonemap.use_auto_exposure = true;
 			tonemap.auto_exposure_scale = auto_exposure_scale;
@@ -835,6 +865,7 @@ void RendererSceneRenderRD::_render_buffers_post_process_and_tonemap(const Rende
 			tonemap.bilinear_filtering = scale_mode != RSE::VIEWPORT_SCALING_3D_MODE_NEAREST;
 		}
 
+		if (combine_lut && can_use_effects) bind_combined_look(rb, p_render_data->environment, p_render_data->scene_data->cam_projection, tonemap);
 		tonemap.debanding_mode = RendererRD::ToneMapper::TonemapSettings::DebandingMode::DEBANDING_MODE_DISABLED;
 		if (rb->get_use_debanding()) {
 			if (can_use_storage) {
@@ -1028,6 +1059,7 @@ void RendererSceneRenderRD::_post_process_subpass(RID p_source_texture, RID p_fr
 		}
 	}
 
+	if (combine_lut && can_use_effects) bind_combined_look(rb, p_render_data->environment, p_render_data->scene_data->cam_projection, tonemap);
 	tonemap.texture_size = Vector2i(target_size.x, target_size.y);
 
 	tonemap.luminance_multiplier = rb->get_luminance_multiplier();
@@ -1555,6 +1587,14 @@ void RendererSceneRenderRD::render_scene(const Ref<RenderSceneBuffers> &p_render
 	}
 
 	//calls _pre_opaque_render between depth pre-pass and opaque pass
+	if (combine_lut && p_reflection_probe.is_null()) {
+		bool hdr = texture_storage->render_target_is_using_hdr(rb->get_render_target());
+		if (rb->get_use_debanding()) tone_mapper->prepare_debanding();
+		const Dictionary &state = RendererEnvironmentStorage::get_singleton()->environment_get_postfx_state(p_environment);
+		exposure_histogram->begin_frame(rb, p_environment, p_camera_data->camera, p_camera_data->cut_revision, scene_data.cam_transform, scene_data.cam_projection,
+				bool(state.get("auto",false)) && rb->get_target_size().x >= 8 && rb->get_target_size().y >= 8 && _debug_draw_can_use_effects(debug_draw));
+		combine_lut->prepare(rb, p_environment, scene_data.cam_transform.origin, hdr, hdr ? MAX(1.0f, p_window_output_max_value) : 1.0f);
+	}
 	_render_scene(&render_data, clear_color);
 	if (rb.is_valid() && p_reflection_probe.is_null() && !rb->get_can_be_storage()) {
 		rb->release_unused_raster_buffers();
@@ -1934,6 +1974,10 @@ void RendererSceneRenderRD::init() {
 	debug_effects = memnew(RendererRD::DebugEffects);
 	luminance = memnew(RendererRD::Luminance(!can_use_storage));
 	smaa = memnew(RendererRD::SMAA);
+	if (!can_use_storage) {
+		combine_lut = memnew(RendererRD::CombineLUT);
+		exposure_histogram = memnew(RendererRD::ExposureHistogram);
+	}
 	tone_mapper = memnew(RendererRD::ToneMapper(!can_use_storage));
 	if (can_use_vrs) {
 		vrs = memnew(RendererRD::VRS);
@@ -1968,6 +2012,8 @@ RendererSceneRenderRD::~RendererSceneRenderRD() {
 	if (smaa) {
 		memdelete(smaa);
 	}
+	if (combine_lut) memdelete(combine_lut);
+	if (exposure_histogram) memdelete(exposure_histogram);
 	if (tone_mapper) {
 		memdelete(tone_mapper);
 	}

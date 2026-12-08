@@ -223,6 +223,7 @@ private:
 	Error _buffer_update(Buffer *p_buffer, RID p_buffer_id, uint32_t p_offset, uint32_t p_size, const void *p_data);
 
 public:
+	Error buffer_copy_to_texture(RID p_buffer, RID p_texture, uint32_t p_row_pitch);
 	Error buffer_copy(RID p_src_buffer, RID p_dst_buffer, uint32_t p_src_offset, uint32_t p_dst_offset, uint32_t p_size);
 	/**
 	 * @brief Updates the given GPU buffer at offset and size with the given CPU data.

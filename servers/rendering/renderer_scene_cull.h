@@ -72,6 +72,7 @@ public:
 	/* CAMERA API */
 
 	struct Camera {
+		uint64_t cut_revision = 0;
 		enum Type {
 			PERSPECTIVE,
 			ORTHOGONAL,
@@ -111,6 +112,7 @@ public:
 	virtual void camera_set_orthogonal(RID p_camera, float p_size, float p_z_near, float p_z_far);
 	virtual void camera_set_frustum(RID p_camera, float p_size, Vector2 p_offset, float p_z_near, float p_z_far);
 	virtual void camera_set_transform(RID p_camera, const Transform3D &p_transform);
+	virtual void camera_notify_cut(RID p_camera);
 	virtual void camera_set_cull_mask(RID p_camera, uint32_t p_layers);
 	virtual void camera_set_environment(RID p_camera, RID p_env);
 	virtual void camera_set_camera_attributes(RID p_camera, RID p_attributes);
@@ -1394,6 +1396,7 @@ public:
 
 	// SSAO
 	PASS1RC(Dictionary, environment_get_unified_lighting_state, RID)
+	PASS2(environment_set_postfx_state, RID, const Dictionary &)
 	PASS2(environment_set_unified_lighting, RID, const Dictionary &)
 	PASS10(environment_set_ssao, RID, bool, float, float, float, float, float, float, float, float)
 

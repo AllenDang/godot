@@ -1564,6 +1564,7 @@ void main() {
 	}
 #endif
 	frag_color = vec4(unshaded_rgb / float(sc_luminance_multiplier()), float(alpha));
+	frag_color.rgb *= view_pre_exposure(int(ViewIndex));
 	gbuf0_out = vec4(0.0);
 	gbuf1_out = vec4(0.5, 0.5, 0.0, 0.0);
 	gbuf2_out = vec4(0.0); // Unshaded color is already complete.
@@ -1597,6 +1598,7 @@ void main() {
 	}
 #endif
 	frag_color = vec4(clamp(exposed_em / float(sc_luminance_multiplier()), vec3(0.0), vec3(65000.0)), float(alpha));
+	frag_color.rgb *= view_pre_exposure(int(ViewIndex));
 
 	vec3 view_n_pack = vec3(0.0, 0.0, 1.0);
 #ifdef NORMAL_USED
@@ -2175,6 +2177,7 @@ void main() {
 #endif
 #endif
 	frag_color = vec4(out_color);
+	frag_color.rgb *= view_pre_exposure(int(ViewIndex));
 	if (bool(scene_data.flags & SCENE_DATA_FLAGS_IN_REFLECTION_PROBE)) {
 		// A single nonfinite highlight otherwise contaminates many atlas texels
 		// during GGX prefiltering. Preserve every finite representable value.

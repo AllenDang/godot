@@ -613,6 +613,10 @@ Dictionary RendererSceneRender::environment_get_unified_lighting_state(RID p_env
 	return environment_storage.environment_get_unified_lighting_state(p_env);
 }
 
+void RendererSceneRender::environment_set_postfx_state(RID p_env, const Dictionary &p_state) {
+	environment_storage.environment_set_postfx_state(p_env, p_state);
+}
+
 void RendererSceneRender::environment_set_unified_lighting(RID p_env, const Dictionary &p_options) {
 	environment_storage.environment_set_unified_lighting(p_env, p_options);
 }

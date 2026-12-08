@@ -192,6 +192,10 @@ void Camera3D::_update_process_mode() {
 
 void Camera3D::_notification(int p_what) {
 	switch (p_what) {
+		case NOTIFICATION_RESET_PHYSICS_INTERPOLATION: {
+			RS::get_singleton()->camera_notify_cut(camera);
+		} break;
+
 		case NOTIFICATION_ENTER_WORLD: {
 			// Needs to track the Viewport because it's needed on NOTIFICATION_EXIT_WORLD
 			// and Spatial will handle it first, including clearing its reference to the Viewport,

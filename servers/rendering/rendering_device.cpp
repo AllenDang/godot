@@ -1041,6 +1041,33 @@ void RenderingDevice::_staging_buffer_execute_required_action(StagingBuffers &p_
 	}
 }
 
+// Transfer a complete 3D base level from a compute-produced, row-aligned buffer.
+Error RenderingDevice::buffer_copy_to_texture(RID p_buffer, RID p_texture, uint32_t p_row_pitch) {
+	ERR_RENDER_THREAD_GUARD_V(ERR_UNAVAILABLE);
+	ERR_FAIL_COND_V(draw_list.active || compute_list.active || raytracing_list.active, ERR_BUSY);
+	Buffer *src = _get_buffer_from_owner(p_buffer);
+	Texture *dst = texture_owner.get_or_null(p_texture);
+	ERR_FAIL_NULL_V(src, ERR_INVALID_PARAMETER);
+	ERR_FAIL_NULL_V(dst, ERR_INVALID_PARAMETER);
+	ERR_FAIL_COND_V(dst->type != TEXTURE_TYPE_3D || !(dst->usage_flags & TEXTURE_USAGE_CAN_COPY_TO_BIT), ERR_INVALID_PARAMETER);
+	ERR_FAIL_COND_V(p_row_pitch < dst->width * get_image_format_pixel_size(dst->format) ||
+			uint64_t(p_row_pitch) * dst->height * dst->depth > src->size, ERR_INVALID_PARAMETER);
+	_check_transfer_worker_buffer(src);
+	_check_transfer_worker_texture(dst);
+	if (_texture_make_mutable(dst, p_texture)) {
+		draw_graph.add_synchronization();
+	}
+	RDG::RecordedBufferToTextureCopy copy = {};
+	copy.from_buffer = src->driver_id;
+	copy.region.texture_subresource.aspect = RDD::TEXTURE_ASPECT_COLOR;
+	copy.region.texture_region_size = Vector3i(dst->width, dst->height, dst->depth);
+	copy.region.row_pitch = p_row_pitch;
+	// Track both ends: storage-write -> copy-read and copy-write -> subsequent sample.
+	draw_graph.add_texture_update(dst->driver_id, dst->draw_tracker, copy, src->draw_tracker);
+	_texture_update_shared_fallback(p_texture, dst, true);
+	return OK;
+}
+
 Error RenderingDevice::buffer_copy(RID p_src_buffer, RID p_dst_buffer, uint32_t p_src_offset, uint32_t p_dst_offset, uint32_t p_size) {
 	ERR_RENDER_THREAD_GUARD_V(ERR_UNAVAILABLE);
 

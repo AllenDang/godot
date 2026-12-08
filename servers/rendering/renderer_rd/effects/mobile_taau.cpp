@@ -28,6 +28,7 @@
 /* SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.                 */
 /**************************************************************************/
 
+#include "servers/rendering/renderer_rd/effects/exposure_histogram.h"
 #include "mobile_taau.h"
 
 #include "servers/rendering/renderer_rd/storage_rd/material_storage.h"
@@ -200,7 +201,8 @@ void MobileTAAU::process(
 		RD::Uniform u_hist(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 3, { linear_sampler, hist_read });
 		RD::Uniform u_out(RD::UNIFORM_TYPE_IMAGE, 4, { hist_write });
 
-		RID set = uniform_set_cache->get_cache(shader_rid, 0, u_color, u_depth, u_vel, u_hist, u_out);
+		RD::Uniform u_exposure(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE,5,{nearest_sampler,ExposureHistogram::previous_eye(p_render_buffers,v)});
+		RID set = uniform_set_cache->get_cache(shader_rid, 0, u_color, u_depth, u_vel, u_hist, u_out,u_exposure);
 		rd->compute_list_bind_uniform_set(cl, set, 0);
 		rd->compute_list_set_push_constant(cl, &push, sizeof(PushConstant));
 		rd->compute_list_dispatch(cl, gx, gy, 1);

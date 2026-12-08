@@ -2427,6 +2427,7 @@ void main() {
 #endif
 #endif
 	frag_color = out_color;
+	frag_color.rgb *= view_pre_exposure(int(ViewIndex));
 
 	if (sc_use_material_debanding()) {
 		// From https://alex.vlachos.com/graphics/Alex_Vlachos_Advanced_VR_Rendering_GDC2015.pdf

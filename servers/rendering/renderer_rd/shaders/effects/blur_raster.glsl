@@ -50,6 +50,9 @@ layout(constant_id = 0) const bool use_blend_color = false;
 #endif
 
 layout(location = 0) out vec4 frag_color;
+#ifdef METER_MRT
+layout(location = 1) out float analysis_y;
+#endif
 
 #ifdef MODE_GLOW_DOWNSAMPLE
 
@@ -167,14 +170,22 @@ void main() {
 	vec2 half_texel = 0.5 * blur.source_pixel_size;
 	vec4 weighted_color = vec4(0.0);
 	float weight_sum = 0.0;
+	float raw_y = 0.0;
 	for (int i = 0; i < 4; i++) {
 		vec2 uv = clamp(uv_interp + offsets[i] * blur.source_pixel_size, half_texel, 1.0 - half_texel);
 		vec4 sample_color = textureLod(source_color, uv, 0.0);
 		float y = dot(sample_color.rgb, vec3(0.2126, 0.7152, 0.0722)) * blur.luminance_multiplier;
+		raw_y += y * 0.25;
 		float weight = 1.0 / (1.0 + max(y, 0.0));
 		weighted_color += sample_color * weight;
 		weight_sum += weight;
 	}
+#ifdef METER_MRT
+	analysis_y = raw_y;
+#elif defined(METER_ONLY)
+	frag_color = vec4(raw_y);
+	return;
+#endif
 	frag_color = weighted_color / weight_sum;
 
 	// Apply strength a second time since it usually gets added at each level.

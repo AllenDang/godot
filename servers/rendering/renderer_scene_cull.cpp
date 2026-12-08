@@ -121,6 +121,12 @@ void RendererSceneCull::camera_set_transform(RID p_camera, const Transform3D &p_
 	camera->transform = p_transform.orthonormalized();
 }
 
+void RendererSceneCull::camera_notify_cut(RID p_camera) {
+	Camera *camera = camera_owner.get_or_null(p_camera);
+	ERR_FAIL_NULL(camera);
+	++camera->cut_revision;
+}
+
 void RendererSceneCull::camera_set_cull_mask(RID p_camera, uint32_t p_layers) {
 	Camera *camera = camera_owner.get_or_null(p_camera);
 	ERR_FAIL_NULL(camera);
@@ -2782,6 +2788,8 @@ void RendererSceneCull::render_camera(const Ref<RenderSceneBuffers> &p_render_bu
 	}
 
 	RendererSceneRender::CameraData camera_data;
+	camera_data.camera = p_camera;
+	camera_data.cut_revision = camera->cut_revision;
 
 	// Setup Camera(s)
 	if (p_xr_interface.is_null()) {

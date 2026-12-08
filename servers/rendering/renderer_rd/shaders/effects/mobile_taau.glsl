@@ -19,6 +19,7 @@ layout(set = 0, binding = 0) uniform sampler2D u_color;
 layout(set = 0, binding = 1) uniform sampler2D u_depth;
 layout(set = 0, binding = 2) uniform sampler2D u_velocity;
 layout(set = 0, binding = 3) uniform sampler2D u_history;
+layout(set=0,binding=5) uniform sampler2D u_pre_exposure;
 
 #if defined(OUTPUT_R11G11B10F)
 layout(r11f_g11f_b10f, set = 0, binding = 4) uniform restrict writeonly image2D u_output;
@@ -306,7 +307,8 @@ void main() {
 	vec3 aabb_min = mu - sigma * gamma;
 	vec3 aabb_max = mu + sigma * gamma;
 
-	vec3 history_rgb = sample_history_catmull_rom_5(prev_uv);
+	vec2 exposure = texelFetch(u_pre_exposure,ivec2(0),0).rg;
+	vec3 history_rgb = sample_history_catmull_rom_5(prev_uv) * (exposure.r / exposure.g);
 	vec3 history_ycocg = hdr_tonemap_ycocg_fast(history_rgb);
 	vec3 clamped_history = clip_ycocg_aabb(aabb_min, aabb_max, clamp(filtered_ycocg, aabb_min, aabb_max), history_ycocg);
 

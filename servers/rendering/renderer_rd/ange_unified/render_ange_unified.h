@@ -205,6 +205,7 @@ private:
 			RID gbuf0_rid;
 			RID vis_tex;
 			RID vel_tex;
+			RID output;
 			uint32_t views = 0;
 		};
 		MainFBCacheEntry cached_main_fb[64];
@@ -227,8 +228,9 @@ private:
 		}
 
 		void ensure_allocated(RD::DataFormat p_color_format);
+		RID tile_color;
 		RID ensure_raw_scene_color();
-		RID get_main_multipass_fb(bool p_use_raw_color, bool p_use_flora = false, bool p_flora_desktop_compute = false, bool p_flora_has_velocity = false);
+		RID get_main_multipass_fb(RID p_output, bool p_use_raw_color, bool p_use_flora = false, bool p_flora_desktop_compute = false, bool p_flora_has_velocity = false);
 		RID get_single_forward_fb(bool p_use_raw_color, bool p_resolve_depth = false);
 		RID get_gbuffer_input_uniform_set(RID p_tile_shader_rd);
 		RID get_motion_vectors_fb();
@@ -345,6 +347,7 @@ private:
 		RID voxel_geom;
 		RID voxel_params;
 		RID screen_rad;
+		RID pre_exposure;
 	};
 	static constexpr uint32_t RP_USET_MEMO_BUCKETS = 32;
 	struct RenderPassUsetMemoEntry {

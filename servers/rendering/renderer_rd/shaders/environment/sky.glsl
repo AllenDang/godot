@@ -257,6 +257,8 @@ float atan2_approx(float y, float x) {
 	return r;
 }
 
+layout(set=2,binding=6) uniform texture2DArray sky_pre_exposure;
+
 void main() {
 	vec2 uv = uv_interp * 0.5 + 0.5;
 	vec3 cube_normal;
@@ -422,6 +424,12 @@ void main() {
 	// Alpha is used for subsurface scattering so make sure it doesn't get applied to Sky.
 	if (!AT_CUBEMAP_PASS && !AT_HALF_RES_PASS && !AT_QUARTER_RES_PASS) {
 		frag_color.a = 0.0;
+#ifdef USE_MULTIVIEW
+		int eye = int(ViewIndex);
+#else
+		int eye = 0;
+#endif
+		frag_color.rgb *= texelFetch(sampler2DArray(sky_pre_exposure,SAMPLER_LINEAR_CLAMP),ivec3(0,0,eye),0).r;
 	}
 
 #ifdef USE_DEBANDING

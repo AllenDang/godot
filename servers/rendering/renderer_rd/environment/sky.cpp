@@ -28,6 +28,7 @@
 /* SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.                 */
 /**************************************************************************/
 
+#include "servers/rendering/renderer_rd/effects/exposure_histogram.h"
 #include "sky.h"
 
 #include "core/config/project_settings.h"
@@ -677,6 +678,8 @@ RID SkyRD::Sky::get_textures(SkyTextureSetVersion p_version, RID p_default_shade
 		uniforms.push_back(u);
 	}
 
+	uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_TEXTURE,6,ExposureHistogram::shading_texture(
+			p_version == SKY_TEXTURE_SET_BACKGROUND ? p_render_buffers : Ref<RenderSceneBuffersRD>())));
 	return UniformSetCacheRD::get_singleton()->get_cache_vec(p_default_shader_rd, SKY_SET_TEXTURES, uniforms);
 }
 
@@ -994,13 +997,11 @@ void sky() {
 	}
 }
 
-RID SkyRD::SkySceneState::get_fog_only_texture_uniform_set(RID p_default_shader_rd, bool p_is_multiview) {
-	RID &uniform_set_rid = p_is_multiview ? fog_only_texture_multiview_uniform_set : fog_only_texture_uniform_set;
-
-	if (uniform_set_rid.is_null()) {
+RID SkyRD::SkySceneState::get_fog_only_texture_uniform_set(RID p_default_shader_rd, bool p_is_multiview, const Ref<RenderSceneBuffersRD> &rb) {
+	{
 		RendererRD::TextureStorage *texture_storage = RendererRD::TextureStorage::get_singleton();
 
-		Vector<RD::Uniform> uniforms;
+		LocalVector<RD::Uniform> uniforms;
 		{
 			RD::Uniform u;
 			u.uniform_type = RD::UNIFORM_TYPE_TEXTURE;
@@ -1038,10 +1039,10 @@ RID SkyRD::SkySceneState::get_fog_only_texture_uniform_set(RID p_default_shader_
 			u.append_id(texture_storage->texture_rd_get_default(RendererRD::TextureStorage::DEFAULT_RD_TEXTURE_BLACK));
 			uniforms.push_back(u);
 		}
-		uniform_set_rid = RD::get_singleton()->uniform_set_create(uniforms, p_default_shader_rd, SKY_SET_TEXTURES);
+		uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_TEXTURE,6,ExposureHistogram::shading_texture(rb)));
+		return UniformSetCacheRD::get_singleton()->get_cache_vec(p_default_shader_rd,SKY_SET_TEXTURES,uniforms);
 	}
 
-	return uniform_set_rid;
 }
 
 void SkyRD::set_texture_format(RD::DataFormat p_texture_format) {
@@ -1071,13 +1072,7 @@ SkyRD::~SkyRD() {
 		RD::get_singleton()->free_rid(sky_scene_state.default_fog_uniform_set);
 	}
 
-	if (sky_scene_state.fog_only_texture_uniform_set.is_valid() && RD::get_singleton()->uniform_set_is_valid(sky_scene_state.fog_only_texture_uniform_set)) {
-		RD::get_singleton()->free_rid(sky_scene_state.fog_only_texture_uniform_set);
-	}
 
-	if (sky_scene_state.fog_only_texture_multiview_uniform_set.is_valid() && RD::get_singleton()->uniform_set_is_valid(sky_scene_state.fog_only_texture_multiview_uniform_set)) {
-		RD::get_singleton()->free_rid(sky_scene_state.fog_only_texture_multiview_uniform_set);
-	}
 }
 
 void SkyRD::setup_sky(const RenderDataRD *p_render_data, const Size2i p_screen_size) {
@@ -1641,7 +1636,7 @@ void SkyRD::draw_sky(RD::DrawListID p_draw_list, Ref<RenderSceneBuffersRD> p_ren
 		texture_uniform_set = sky->get_textures(SKY_TEXTURE_SET_BACKGROUND, default_shader_rd, is_multiview, p_render_buffers);
 		border_size = sky->uv_border_size;
 	} else {
-		texture_uniform_set = sky_scene_state.get_fog_only_texture_uniform_set(default_shader_rd, is_multiview);
+		texture_uniform_set = sky_scene_state.get_fog_only_texture_uniform_set(default_shader_rd, is_multiview, p_render_buffers);
 	}
 
 	_render_sky(p_draw_list, p_time, p_fb, pipeline, material_data->uniform_set, texture_uniform_set, projection, sky_transform, sky_scene_state.cam_transform.origin, p_luminance_multiplier, p_brightness_multiplier, border_size);

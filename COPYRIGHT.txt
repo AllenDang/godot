@@ -191,6 +191,11 @@ Comment: AccessKit
 Copyright: 2023, The AccessKit Authors.
 License: Expat
 
+Files: thirdparty/aces2/*
+Comment: OpenColorIO ACES 2.0 display calibration
+Copyright: Contributors to the OpenColorIO Project
+License: BSD-3-clause
+
 Files: thirdparty/amd-fsr/*
 Comment: AMD FidelityFX Super Resolution
 Copyright: 2021, Advanced Micro Devices, Inc.
