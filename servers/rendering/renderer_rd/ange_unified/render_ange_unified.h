@@ -41,7 +41,6 @@
 #include "servers/rendering/renderer_rd/ange_unified/zbin_light_grid.h"
 #include "servers/rendering/renderer_rd/environment/aerial_perspective.h"
 #include "servers/rendering/renderer_rd/environment/mobile_fog.h"
-#include "servers/rendering/renderer_rd/forward_mobile/flora_tile_vis.h"
 #include "servers/rendering/renderer_rd/renderer_scene_render_rd.h"
 #include "servers/rendering/renderer_rd/shaders/ange_unified/sdsm_reduce.glsl.gen.h"
 #include "servers/rendering/renderer_rd/shaders/ange_unified/tile_lighting_pass.glsl.gen.h"

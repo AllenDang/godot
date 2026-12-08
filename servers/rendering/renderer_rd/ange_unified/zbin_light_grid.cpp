@@ -31,6 +31,7 @@
 #include "zbin_light_grid.h"
 
 #include "core/templates/sort_array.h"
+#include "servers/rendering/rendering_device.h"
 
 #include <cstring>
 

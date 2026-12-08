@@ -31,6 +31,7 @@
 #include "kulla_conty_lut.h"
 
 #include "core/math/math_funcs.h"
+#include "servers/rendering/rendering_device.h"
 
 namespace RendererSceneRenderImplementation {
 

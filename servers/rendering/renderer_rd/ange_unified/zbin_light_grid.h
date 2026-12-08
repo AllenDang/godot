@@ -32,8 +32,10 @@
 
 #include "core/math/projection.h"
 #include "core/math/transform_3d.h"
+#include "core/math/vector2i.h"
+#include "core/templates/local_vector.h"
+#include "core/templates/rid.h"
 #include "servers/rendering/renderer_rd/ange_unified/ange_unified_types.h"
-#include "servers/rendering/rendering_device.h"
 
 namespace RendererSceneRenderImplementation {
 

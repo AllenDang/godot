@@ -31,11 +31,9 @@
 #pragma once
 
 #include "core/math/projection.h"
-#include "core/math/transform_3d.h"
 #include "servers/rendering/renderer_rd/pipeline_cache_rd.h"
 #include "servers/rendering/renderer_rd/shaders/ange_unified/ange_taau.glsl.gen.h"
 #include "servers/rendering/renderer_rd/storage_rd/render_scene_buffers_rd.h"
-#include "servers/rendering/rendering_device.h"
 
 namespace RendererSceneRenderImplementation {
 
