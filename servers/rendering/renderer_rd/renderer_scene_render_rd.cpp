@@ -29,6 +29,7 @@
 /**************************************************************************/
 
 #include "renderer_scene_render_rd.h"
+#include "environment/hemioct_cloud_cache.h"
 
 #include "core/config/project_settings.h"
 #include "core/io/image.h"
@@ -1395,6 +1396,22 @@ void RendererSceneRenderRD::render_scene(const Ref<RenderSceneBuffers> &p_render
 	Ref<RenderSceneBuffersRD> rb = p_render_buffers;
 	ERR_FAIL_COND(rb.is_null());
 
+	if (p_reflection_probe.is_null() && RendererEnvironmentStorage::get_singleton()->environment_get_cloud_plate(p_environment).mode == 2) {
+		Vector3 direction(0,1,0);
+		Color color(1,1,1);
+		float energy=0;
+		for (uint32_t i=0;i<p_lights.size();++i) {
+			const RID instance=p_lights[i], base=light_storage->light_instance_get_base_light(instance);
+			if (light_storage->light_get_type(base)!=RSE::LIGHT_DIRECTIONAL) continue;
+			const float intensity=light_storage->light_get_param(base,RSE::LIGHT_PARAM_ENERGY);
+			if (intensity <= energy) continue;
+			energy=intensity;
+			color=light_storage->light_get_color(base).srgb_to_linear();
+			direction=light_storage->light_instance_get_base_transform(instance).basis.get_column(2).normalized();
+		}
+		HemioctCloudCache::update(p_environment,p_camera_data->main_transform.origin,-p_camera_data->main_transform.basis.get_column(2),direction,color,energy,time,RSG::rasterizer->get_frame_number());
+	}
+
 	// setup scene data
 	RenderSceneDataRD scene_data;
 	{
@@ -1922,6 +1939,7 @@ void RendererSceneRenderRD::init() {
 }
 
 RendererSceneRenderRD::~RendererSceneRenderRD() {
+	HemioctCloudCache::shutdown();
 	if (forward_id_storage) {
 		memdelete(forward_id_storage);
 	}

@@ -383,6 +383,19 @@ Vector4 PhysicalSkyView::get_parameters(RID p_probe) const {
 	}
 	return Vector4();
 }
+Vector3 PhysicalSkyView::cloud_air_extinction(RID p_sky, float p_height_km) const {
+	const Descriptor *d = descriptors.getptr(p_sky);
+	if (!d || !d->enabled) return Vector3(.0118,.0195,.0391);
+	const float *m = d->medium;
+	const float ray = m[3] * Math::exp(-p_height_km / MAX(m[7], .001f));
+	const float mie = Math::exp(-p_height_km / MAX(m[16], .001f));
+	Vector3 extinction;
+	for (int channel = 0; channel < 3; ++channel) {
+		extinction[channel] = ray * m[4 + channel] + mie * (m[8] * m[9 + channel] + m[12] * m[13 + channel]);
+	}
+	return extinction;
+}
+
 RID PhysicalSkyView::get_distant_irradiance(RID p_sky) const {
 	const Descriptor *source = descriptors.getptr(p_sky);
 	return source && source->enabled && source->source.is_valid() ? source->source->get_distant_texture() : RID();

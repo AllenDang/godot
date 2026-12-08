@@ -57,6 +57,7 @@ public:
 	void set_source(RID p_sky, const Dictionary &p_source);
 	Dictionary get_status(RID p_sky) const;
 	RID get_distant_irradiance(RID p_sky) const;
+	Vector3 cloud_air_extinction(RID p_sky, float p_height_km) const;
 	void free_sky(RID p_sky);
 	void free_probe(RID p_probe);
 	bool prepare(RID p_sky, RID p_probe, const Vector3 &p_origin);

@@ -132,6 +132,8 @@ private:
 
 	KullaContyLut kulla_conty_lut;
 	ZBinLightGrid zbin_light_grid;
+	RID rsm_cloud_environment;
+	uint64_t rsm_cloud_generation = 0;
 	RealtimeHybridGI hybrid_gi;
 	WorldVoxelGI world_voxels;
 	float world_probe_gain = 0.0f;

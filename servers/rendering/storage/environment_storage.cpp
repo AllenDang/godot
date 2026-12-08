@@ -36,6 +36,7 @@
 
 #include <cfloat>
 #ifdef RD_ENABLED
+#include "servers/rendering/renderer_rd/environment/hemioct_cloud_cache.h"
 #include "servers/rendering/renderer_rd/environment/aerial_perspective.h"
 #endif
 
@@ -63,6 +64,7 @@ void RendererEnvironmentStorage::environment_initialize(RID p_rid) {
 
 void RendererEnvironmentStorage::environment_free(RID p_rid) {
 #ifdef RD_ENABLED
+	HemioctCloudCache::release(p_rid);
 	if (RendererRD::AerialPerspective::get_singleton()) {
 		RendererRD::AerialPerspective::get_singleton()->free_environment(p_rid);
 	}
@@ -406,6 +408,9 @@ RendererEnvironmentStorage::SkyArt RendererEnvironmentStorage::environment_get_s
 void RendererEnvironmentStorage::environment_set_dynamic_clouds(RID p_env, int p_mode, RID p_texture, Vector4 p_shape, Vector4 p_wind) {
 	Environment *env = environment_owner.get_or_null(p_env);
 	ERR_FAIL_NULL(env);
+#ifdef RD_ENABLED
+	if (env->cloud_plate.mode == 2 && p_mode != 2) HemioctCloudCache::release(p_env);
+#endif
 	env->cloud_plate = { p_mode, p_texture, p_shape, p_wind };
 }
 

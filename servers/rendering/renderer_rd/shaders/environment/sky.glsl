@@ -80,7 +80,7 @@ layout(set = 0, binding = 2, std140) uniform SkySceneData {
 	float z_far; // 4 - 52
 	uint directional_light_count; // 4 - 56
 	bool fog_use_legacy_blending; // 4 - 60
-	uint pad1; // 4 - 64
+	uint dynamic_clouds; // 4 - 64
 	HeightFogData height_fog;
 	mat4 height_fog_world_from_view;
 	mat4 height_fog_sky_orientation;
@@ -116,6 +116,8 @@ layout(set = 1, binding = 0, std140) uniform MaterialUniforms {
 #endif
 
 layout(set = 2, binding = 0) uniform texture2D radiance;
+#include "../hemioct_cloud_inc.glsl"
+layout(set=2,binding=6) uniform texture2D cloud_cache_octmap;
 layout(set = 2, binding = 5) uniform texture2D physical_sky_view_lut;
 #ifdef USE_CUBEMAP_PASS
 layout(set = 2, binding = 1) uniform texture2D half_res;
@@ -283,7 +285,7 @@ void main() {
 #endif
 	// Physical fog follows the camera projection, independently of the artwork's
 	// custom sky FOV above. Two finite depths also support infinite far planes.
-	if (sky_scene_data.height_fog.options.z > 0.0) {
+	if (sky_scene_data.dynamic_clouds != 0u || sky_scene_data.height_fog.options.z > 0.0) {
 #ifdef USE_MULTIVIEW
 		mat4 fog_inverse_projection = sky_scene_data.view_inv_projections[ViewIndex];
 		vec4 fog_near_h = fog_inverse_projection * vec4(uv_interp, 1.0, 1.0);
@@ -366,6 +368,10 @@ void main() {
 #CODE : SKY
 	}
 
+	if (sky_scene_data.dynamic_clouds != 0u && height_fog_world_ray.y > -.087155743) {
+		vec4 cloud=textureLod(sampler2D(cloud_cache_octmap,SAMPLER_LINEAR_CLAMP),cloud_hemi_encode(height_fog_world_ray),0.);
+		color=color*cloud.a+cloud.rgb;
+	}
 	frag_color.rgb = color;
 	frag_color.a = alpha;
 

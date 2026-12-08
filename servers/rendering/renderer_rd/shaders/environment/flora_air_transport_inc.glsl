@@ -110,6 +110,6 @@ vec3 flora_air_radiance(FloraAirView f, vec3 hdr, vec3 vertex, mat4 inv_view, ve
 }
 
 layout(set = 0, binding = 31) uniform sampler2D flora_cloud_plate;
-#define CLOUD_SAMPLE(uv) textureLod(flora_cloud_plate, uv, 0.0).rgb
+#define CLOUD_SAMPLE(uv) textureLod(flora_cloud_plate, uv, 0.0)
 #include "../directional_cloud_shadow_inc.glsl"
 #undef CLOUD_SAMPLE

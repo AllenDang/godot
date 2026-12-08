@@ -1438,7 +1438,9 @@ void main() {
 #ifdef NORMAL_USED
 	world_rsm_n = normalize(mat3(inv_view_matrix) * vec3(normal));
 #endif
-	rsm_flux_out = vec4(clamp(vec3(albedo), vec3(0.0), vec3(1.0)), 1.0);
+	float cloud_T = scene_data.air.cloud_shadow_params.x == 2.0 ?
+			sample_unified_cloud_transmittance((inv_view_matrix * vec4(vertex,1.0)).xyz,normalize(inv_view_matrix[2].xyz)) : 1.0;
+	rsm_flux_out = vec4(clamp(vec3(albedo), vec3(0.0), vec3(1.0))*cloud_T, cloud_T);
 	rsm_normal_out = vec4(world_rsm_n * 0.5 + 0.5, 1.0);
 	return;
 #endif

@@ -162,7 +162,7 @@ public:
 			float z_far; // 4 - 340
 			uint32_t directional_light_count; // 4 - 344
 			uint32_t fog_use_legacy_blending; // 4 - 348
-			uint32_t pad1; // 4 - 352
+			uint32_t dynamic_clouds; // 4 - 352
 			RendererEnvironmentStorage::HeightFogData height_fog;
 			float height_fog_world_from_view[16];
 			float height_fog_sky_orientation[16]; // artwork direction -> physical world ray in capture
@@ -273,6 +273,7 @@ private:
 
 public:
 	struct CaptureInput {
+		uint64_t cloud_generation = 0;
 		RID material;
 		int64_t generation = 0;
 		Vector3 origin;
@@ -284,6 +285,8 @@ public:
 		SkySceneState::UBO scene_ubo = {};
 	};
 	struct Sky {
+		RID cloud_environment;
+		uint64_t cloud_generation = 0;
 		static inline const int REAL_TIME_SIZE = 256;
 		static inline const int REAL_TIME_ROUGHNESS_LAYERS = 7;
 
@@ -297,6 +300,7 @@ public:
 		RID capture_scene_set;
 		int capture_phase = 0;
 		int capture_filter = 1;
+		uint64_t published_cloud_generation = 0;
 		int64_t published_generation = 0;
 		Vector3 published_origin;
 		Basis published_fog_orientation;

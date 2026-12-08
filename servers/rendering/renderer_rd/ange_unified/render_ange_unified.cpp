@@ -3,6 +3,7 @@
 /**************************************************************************/
 
 #include "render_ange_unified.h"
+#include "servers/rendering/renderer_rd/environment/hemioct_cloud_cache.h"
 #include "servers/rendering/renderer_rd/environment/physical_sky_view.h"
 
 #include "core/config/project_settings.h"
@@ -1407,7 +1408,14 @@ void RenderAngeUnified::_render_scene_shadows(RenderDataRD *p_render_data, RID p
 	if (!sun_casts_rsm && p_render_data->reflection_probe.is_null()) {
 		hybrid_gi.invalidate_rsm();
 	}
-	const bool want_rsm = sun_casts_rsm && hybrid_gi.should_refresh_rsm(cam_xform.origin, p_sun_direction, RSG::rasterizer->get_frame_number());
+	const uint64_t cloud_generation = HemioctCloudCache::generation(p_render_data->environment);
+	const RID cloud_environment = cloud_generation ? p_render_data->environment : RID();
+	const bool cloud_changed = cloud_generation != rsm_cloud_generation || cloud_environment != rsm_cloud_environment;
+	const bool want_rsm = sun_casts_rsm && (cloud_changed || hybrid_gi.should_refresh_rsm(cam_xform.origin, p_sun_direction, RSG::rasterizer->get_frame_number()));
+	if (want_rsm) {
+		rsm_cloud_generation = cloud_generation;
+		rsm_cloud_environment = cloud_environment;
+	}
 
 	if (!p_render_data->directional_shadows.is_empty() || !p_render_data->shadows.is_empty() || want_rsm) {
 		_render_shadow_begin();
@@ -2292,7 +2300,7 @@ void RenderAngeUnified::_render_scene(RenderDataRD *p_render_data, const Color &
 				tkey.view_features |= TILE_WORLD_REFLECTIONS;
 			}
 			const auto plate = RendererEnvironmentStorage::get_singleton()->environment_get_cloud_plate(p_render_data->environment);
-			if (plate.mode == 1 && plate.shape.w * plate.shape.z > 0 && plate.texture.is_valid()) tkey.view_features |= TILE_CLOUD_SHADOW;
+			if (plate.shape.w * plate.shape.z > 0 && ((plate.mode == 1 && plate.texture.is_valid()) || plate.mode == 2)) tkey.view_features |= TILE_CLOUD_SHADOW;
 			const bool native_height_fog = is_environment(p_render_data->environment) &&
 					RendererEnvironmentStorage::get_singleton()->environment_get_height_fog_data(p_render_data->environment).options[2] > 0.0f;
 			const Vector4 &ap = p_render_data->scene_data->aerial_perspective_parameters;
@@ -2794,6 +2802,7 @@ void RenderAngeUnified::_render_shadow_append(RID p_framebuffer, const PagedArra
 	RenderDataRD render_data;
 	render_data.scene_data = &scene_data;
 	render_data.instances = &p_instances;
+	if (p_override_mode == PASS_MODE_RSM) render_data.environment = rsm_cloud_environment;
 	render_data.render_info = p_render_info;
 
 	Size2i screen_size = RD::get_singleton()->framebuffer_get_size(p_framebuffer);
@@ -2857,6 +2866,8 @@ void RenderAngeUnified::_render_shadow_process() {
 		const uint32_t pass_offset = pass_count - 1u - i;
 		const bool is_voxel = (sp.pass_mode == PASS_MODE_VOXEL);
 		RenderPassUsetKey key = base_key;
+		if (sp.pass_mode == PASS_MODE_RSM && rsm_cloud_environment.is_valid())
+			key.cloud_plate = RenderSceneDataRD::cloud_plate_resources(rsm_cloud_environment);
 		key.scene_ubo = scene_state.uniform_buffers._get(uint32_t(0u - pass_offset));
 		if (is_voxel) {
 			if (voxel_shader.is_null()) {

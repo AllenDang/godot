@@ -29,6 +29,7 @@
 /**************************************************************************/
 
 #include "render_scene_data_rd.h"
+#include "servers/rendering/renderer_rd/environment/hemioct_cloud_cache.h"
 #include "servers/rendering/renderer_rd/ange_unified/render_ange_unified.h"
 #include "servers/rendering/renderer_rd/environment/aerial_perspective.h"
 
@@ -72,6 +73,14 @@ Projection RenderSceneDataRD::get_view_projection(uint32_t p_view) const {
 RID RenderSceneDataRD::cloud_plate_resources(RID p_env, float *r_control, float *r_origin) {
 	const auto plate = RendererEnvironmentStorage::get_singleton()->environment_get_cloud_plate(p_env);
 	auto *storage = RendererRD::TextureStorage::get_singleton();
+	if (plate.mode == 2 && HemioctCloudCache::texture(p_env).is_valid()) {
+		if (r_control) {
+			const Vector3 eye=HemioctCloudCache::origin(p_env);
+			r_control[0]=2; r_control[1]=plate.shape.x + MAX(400.f,plate.shape.x*.55f)*.5f; r_control[2]=plate.shape.w; r_control[3]=0;
+			r_origin[0]=eye.x; r_origin[1]=eye.y; r_origin[2]=eye.z; r_origin[3]=plate.wind.z;
+		}
+		return HemioctCloudCache::texture(p_env);
+	}
 	const bool active = plate.mode == 1 && plate.texture.is_valid() && plate.shape.w > 0 && plate.shape.z > 0;
 	if (r_control) {
 		r_control[0] = active ? 1.0f : 0.0f;
