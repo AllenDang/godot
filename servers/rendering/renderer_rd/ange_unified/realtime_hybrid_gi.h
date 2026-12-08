@@ -138,6 +138,7 @@ private:
 	struct ProbeUsetEntry {
 		RID prev_col;
 		RID prev_dep;
+		RID plate;
 		RID uset;
 	};
 	ProbeUsetEntry probe_uset_cache[2][2];
@@ -154,7 +155,7 @@ public:
 	_FORCE_INLINE_ void invalidate_rsm() { rsm_valid = false; }
 
 	void update_world_and_screen_probes(
-			Ref<RenderSceneBuffersRD> p_rb,
+			Ref<RenderSceneBuffersRD> p_rb, RID p_environment,
 			const Transform3D &p_cam_transform,
 			const AABB &p_voxel_bounds,
 			ScreenGIHistory &r_screen_history,

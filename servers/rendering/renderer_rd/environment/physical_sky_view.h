@@ -24,6 +24,7 @@ class PhysicalSkyView {
 		String reason;
 	};
 	struct View : public RefCounted {
+		uint64_t grading_revision = 0;
 		Ref<PhysicalAtmosphereLut> source;
 		RID texture;
 		float medium[32] = {};

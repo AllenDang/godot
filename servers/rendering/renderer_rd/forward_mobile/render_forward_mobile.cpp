@@ -532,6 +532,8 @@ RID RenderForwardMobile::_setup_render_pass_uniform_set(RenderListType p_render_
 
 	thread_local LocalVector<RD::Uniform> uniforms;
 	uniforms.clear();
+	RD::Uniform plate(RD::UNIFORM_TYPE_TEXTURE, 47, Vector<RID>({ RenderSceneDataRD::cloud_plate_resources(p_render_data ? p_render_data->environment : RID()) }));
+	uniforms.push_back(plate);
 	for (int eye = 0; eye < 2; eye++) {
 		RD::Uniform ap_texture;
 		ap_texture.binding = 27 + eye;

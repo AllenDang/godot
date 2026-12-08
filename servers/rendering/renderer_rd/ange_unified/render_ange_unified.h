@@ -77,6 +77,7 @@ private:
 		TILE_VOXEL_LOBE_C0 = 1u << 14,
 		TILE_SCREEN_GI = 1u << 15,
 		TILE_SKY_CAPTURE_BLEND = 1u << 16,
+		TILE_CLOUD_SHADOW = 1u << 22,
 		TILE_NO_DEBUG_DISABLED = 1u << 17,
 	};
 
@@ -319,6 +320,7 @@ private:
 	struct RenderPassUsetKey {
 		RID shader_rd;
 		RID ap_tex[2];
+		RID cloud_plate;
 		RID scene_ubo;
 		RID inst_buf;
 		RID rad;

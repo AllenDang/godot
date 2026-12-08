@@ -1313,6 +1313,8 @@ public:
 	PASS3RC(float, environment_get_white, RID, bool, float)
 
 	// Fog
+	PASS5(environment_set_sky_artistic_grading, RID, Vector3, Vector3, Vector3, float)
+	PASS5(environment_set_dynamic_clouds, RID, int, RID, Vector4, Vector4)
 	PASS2(environment_set_height_fog_state, RID, const Dictionary &)
 	PASS1RC(Dictionary, environment_get_height_fog_state, RID)
 	PASS1RC(Dictionary, environment_get_height_fog_status, RID)

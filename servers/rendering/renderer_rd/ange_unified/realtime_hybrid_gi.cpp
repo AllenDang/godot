@@ -1,3 +1,5 @@
+#include "servers/rendering/renderer_rd/storage_rd/material_storage.h"
+#include "servers/rendering/renderer_rd/storage_rd/render_scene_data_rd.h"
 /**************************************************************************/
 /*  realtime_hybrid_gi.cpp                                                */
 /**************************************************************************/
@@ -23,6 +25,7 @@ struct alignas(16) GiUpdateParamsCPU {
 	float sky_top_and_prev_valid[4];
 	float sky_ground[4];
 	int32_t slice_update_range[4];
+	float cloud_params[4], cloud_origin[4];
 };
 
 struct alignas(16) ScreenGiParamsCPU {
@@ -299,7 +302,7 @@ void RealtimeHybridGI::mark_rsm_rendered(const Vector3 &p_cam_origin, const Vect
 }
 
 void RealtimeHybridGI::update_world_and_screen_probes(
-		Ref<RenderSceneBuffersRD> p_rb,
+		Ref<RenderSceneBuffersRD> p_rb, RID p_environment,
 		const Transform3D &p_cam_transform,
 		const AABB &p_voxel_bounds,
 		ScreenGIHistory &r_screen_history,
@@ -336,6 +339,10 @@ void RealtimeHybridGI::update_world_and_screen_probes(
 	const Vector3 cam_pos = p_cam_transform.origin;
 
 	GiUpdateParamsCPU gp = {};
+	RID plate = RenderSceneDataRD::cloud_plate_resources(p_environment, gp.cloud_params, gp.cloud_origin);
+	for (int axis = 0; axis < 3; ++axis) {
+		gp.cloud_origin[axis] += cam_pos[axis];
+	}
 	copy_proj(last_rsm_world_to_uv, gp.rsm_world_to_uv);
 	copy_proj(last_rsm_uv_to_world, gp.rsm_uv_to_world);
 	copy_proj(prev_view_proj, gp.prev_view_proj);
@@ -455,7 +462,7 @@ void RealtimeHybridGI::update_world_and_screen_probes(
 		RID uset;
 		for (int w = 0; w < 2; w++) {
 			const ProbeUsetEntry &ce = probe_uset_cache[dst_idx][w];
-			if (ce.prev_col == safe_prev_col && ce.prev_dep == safe_prev_dep && ce.uset.is_valid() && rd->uniform_set_is_valid(ce.uset)) {
+			if (ce.prev_col == safe_prev_col && ce.prev_dep == safe_prev_dep && ce.plate == plate && ce.uset.is_valid() && rd->uniform_set_is_valid(ce.uset)) {
 				uset = ce.uset;
 				break;
 			}
@@ -471,11 +478,12 @@ void RealtimeHybridGI::update_world_and_screen_probes(
 			RD::Uniform u7(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 7, Vector<RID>({ nearest_sampler, safe_prev_dep }));
 			RD::Uniform u8(RD::UNIFORM_TYPE_UNIFORM_BUFFER, 8, Vector<RID>({ probe_params_ubo }));
 
+			RD::Uniform u9(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 9, Vector<RID>({ RendererRD::MaterialStorage::get_singleton()->sampler_rd_get_default(RSE::CANVAS_ITEM_TEXTURE_FILTER_LINEAR, RSE::CANVAS_ITEM_TEXTURE_REPEAT_ENABLED), plate }));
 			RID shader_rid = probe_shader.version_get_shader(probe_shader_version, 0);
-			uset = uset_cache->get_cache(shader_rid, 0, u0, u1, u2, u3, u4, u5, u6, u7, u8);
+			uset = uset_cache->get_cache(shader_rid, 0, u0, u1, u2, u3, u4, u5, u6, u7, u8, u9);
 			const uint8_t slot = probe_uset_next[dst_idx] & 1u;
 			probe_uset_next[dst_idx] = slot ^ 1u;
-			probe_uset_cache[dst_idx][slot] = { safe_prev_col, safe_prev_dep, uset };
+			probe_uset_cache[dst_idx][slot] = { safe_prev_col, safe_prev_dep, plate, uset };
 		}
 
 		RD::ComputeListID cl = rd->compute_list_begin();

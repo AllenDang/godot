@@ -42,6 +42,7 @@ class RenderSceneDataRD : public RenderSceneData {
 	GDCLASS(RenderSceneDataRD, RenderSceneData);
 
 public:
+	static RID cloud_plate_resources(RID p_env, float *r_control = nullptr, float *r_origin = nullptr);
 	bool calculate_motion_vectors = false;
 
 	Transform3D cam_transform;

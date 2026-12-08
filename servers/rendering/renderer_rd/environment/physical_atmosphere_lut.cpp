@@ -1,4 +1,6 @@
 #include "physical_atmosphere_lut.h"
+#include "sky_artistic_grading.h"
+#include "servers/rendering/storage/environment_storage.h"
 
 #include "atmosphere_shader_library.h"
 
@@ -251,7 +253,7 @@ void main() {
 		L += T * source * (1.0 - step_T) / max(ext, vec3(EPS));
 		T *= step_T;
 	}
-	light[lane] = L;
+	light[lane] = L * sky_art_multiplier(dir, s);
 	for (uint s = 32u; s > 0u; s >>= 1u) {
 		barrier();
 		if (lane < s)
@@ -277,6 +279,8 @@ bool initialize() {
 			source += "layout(push_constant,std430) uniform Scale { vec4 rgb; } scale;\n";
 		}
 		if (kernel == DISTANT) {
+			source += "#define ART_BINDING 5\n";
+			source += SKY_ARTISTIC_GRADING_GLSL;
 			source += "layout(set=0,binding=2) uniform sampler2D transmittance_lut;\n";
 			source += "layout(set=0,binding=3) uniform sampler2D multiscatter_lut;\n";
 		} else {
@@ -362,6 +366,7 @@ bool PhysicalAtmosphereLut::bake_medium(const PackedFloat32Array &p_medium, cons
 	ERR_FAIL_COND_V(p_medium.size() != 32 || params_buffer.is_valid(), false);
 	ERR_FAIL_COND_V(!initialize(), false);
 	RD *rd = RD::get_singleton();
+	grading_buffer = rd->uniform_buffer_create(sizeof(grade), Span<uint8_t>((const uint8_t *)grade, sizeof(grade)));
 	params_buffer = rd->uniform_buffer_create(128, Span<uint8_t>((const uint8_t *)p_medium.ptr(), 128));
 	transmittance = texture(256, 64, RD::DATA_FORMAT_R16G16B16A16_SFLOAT);
 	multiscatter = texture(32, 32, RD::DATA_FORMAT_R32G32B32A32_SFLOAT);
@@ -384,12 +389,19 @@ bool PhysicalAtmosphereLut::bake_medium(const PackedFloat32Array &p_medium, cons
 	return ok;
 }
 
-bool PhysicalAtmosphereLut::reduce_distant(const PackedFloat32Array &p_medium, const Vector3 &p_gain) {
+bool PhysicalAtmosphereLut::reduce_distant(const PackedFloat32Array &p_medium, const Vector3 &p_gain, RID p_env) {
 	ERR_FAIL_COND_V(p_medium.size() != 32 || multiscatter.is_null(), false);
 	RD *rd = RD::get_singleton();
 	if (distant_buffer.is_null()) {
 		distant_texture = texture(1, 1, RD::DATA_FORMAT_R16G16B16A16_SFLOAT);
 		distant_buffer = rd->storage_buffer_create(16);
+	}
+	auto art = RendererEnvironmentStorage::get_singleton()->environment_get_sky_art(p_env);
+	float packed[12] = { art.zenith.x, art.zenith.y, art.zenith.z, 0, art.horizon.x, art.horizon.y, art.horizon.z, art.horizon_power, art.azimuth.x, art.azimuth.y, art.azimuth.z, 0 };
+	if (memcmp(packed, grade, sizeof(grade)) != 0) {
+		memcpy(grade, packed, sizeof(grade));
+		rd->buffer_update(grading_buffer, 0, sizeof(grade), grade);
+		++grading_revision;
 	}
 	rd->buffer_update(params_buffer, 0, 128, p_medium.ptr());
 	LocalVector<RD::Uniform> uniforms;
@@ -398,12 +410,13 @@ bool PhysicalAtmosphereLut::reduce_distant(const PackedFloat32Array &p_medium, c
 	uniforms.push_back(binding(2, RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, transmittance));
 	uniforms.push_back(binding(3, RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, multiscatter));
 	uniforms.push_back(binding(4, RD::UNIFORM_TYPE_STORAGE_BUFFER, distant_buffer));
+	uniforms.push_back(binding(5, RD::UNIFORM_TYPE_UNIFORM_BUFFER, grading_buffer));
 	return dispatch(DISTANT, uniforms, p_gain, 1, 1);
 }
 
 void PhysicalAtmosphereLut::_bind_methods() {
 	ClassDB::bind_method(D_METHOD("bake_medium", "medium", "ground_albedo"), &PhysicalAtmosphereLut::bake_medium);
-	ClassDB::bind_method(D_METHOD("reduce_distant", "medium", "gain"), &PhysicalAtmosphereLut::reduce_distant);
+	ClassDB::bind_method(D_METHOD("reduce_distant", "medium", "gain", "environment"), &PhysicalAtmosphereLut::reduce_distant, DEFVAL(RID()));
 	ClassDB::bind_method(D_METHOD("get_transmittance"), &PhysicalAtmosphereLut::get_transmittance);
 	ClassDB::bind_method(D_METHOD("get_multiscatter"), &PhysicalAtmosphereLut::get_multiscatter);
 	ClassDB::bind_method(D_METHOD("get_distant_texture"), &PhysicalAtmosphereLut::get_distant_texture);
@@ -415,7 +428,7 @@ PhysicalAtmosphereLut::~PhysicalAtmosphereLut() {
 	if (!rd) {
 		return;
 	}
-	for (RID rid : { transmittance, multiscatter, distant_texture, distant_buffer, params_buffer }) {
+	for (RID rid : { transmittance, multiscatter, distant_texture, distant_buffer, params_buffer, grading_buffer }) {
 		if (rid.is_valid()) {
 			RS::get_singleton()->call_on_render_thread(callable_mp(rd, &RD::free_rid).bind(rid));
 		}

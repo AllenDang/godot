@@ -87,3 +87,8 @@ vec3 flora_air_radiance(FloraAirView f, vec3 hdr, vec3 vertex, mat4 inv_view, ve
 	if (debug == 2.0) return air.inscatter;
 	return hdr * air.transmittance + (additive ? vec3(0.0) : air.inscatter * f.sampling.z);
 }
+
+layout(set = 0, binding = 31) uniform sampler2D flora_cloud_plate;
+#define CLOUD_SAMPLE(uv) textureLod(flora_cloud_plate, uv, 0.0).rgb
+#include "../directional_cloud_shadow_inc.glsl"
+#undef CLOUD_SAMPLE

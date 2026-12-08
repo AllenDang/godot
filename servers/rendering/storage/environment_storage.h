@@ -38,6 +38,18 @@ class RendererEnvironmentStorage {
 public:
 	// Canonical linear radiance and per-meter coefficients. Matches HeightFogData
 	// in height_fog_inc.glsl; the author-unit conversion belongs to the caller.
+	struct SkyArt {
+		Vector3 zenith = Vector3(1, 1, 1), horizon = Vector3(1, 1, 1), azimuth = Vector3(1, 1, 1);
+		float horizon_power = 2.0f;
+	};
+	struct CloudPlate {
+		int mode = 0;
+		RID texture;
+		Vector4 shape; // altitude (m), coverage, opacity, shadow strength
+		Vector4 wind; // origin x/y/z, heading in turns
+	};
+	SkyArt environment_get_sky_art(RID p_env) const;
+	CloudPlate environment_get_cloud_plate(RID p_env) const;
 	struct HeightFogData {
 		float density[4] = {}; // beta0, falloff, reference height, excluded distance
 		float control[4] = {}; // max opacity, directional start, exponent, enabled
@@ -49,6 +61,8 @@ public:
 		float color1[4] = {};
 	};
 
+	void environment_set_sky_artistic_grading(RID p_env, Vector3 p_zenith_tint, Vector3 p_horizon_tint, Vector3 p_sun_azimuth_tint, float p_horizon_power);
+	void environment_set_dynamic_clouds(RID p_env, int p_mode, RID p_weather_or_plate_tex, Vector4 p_shape_params, Vector4 p_wind_and_shadow_params);
 	void environment_set_height_fog_state(RID p_env, const Dictionary &p_state);
 	Dictionary environment_get_height_fog_state(RID p_env) const;
 	Dictionary environment_get_height_fog_status(RID p_env) const;
@@ -143,6 +157,8 @@ private:
 		// Fog
 		Dictionary height_fog_state;
 		Dictionary aerial_perspective_state;
+		SkyArt sky_art;
+		CloudPlate cloud_plate;
 		HeightFogData height_fog_data;
 		String height_fog_error;
 		bool height_fog_configured = false;

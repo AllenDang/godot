@@ -68,6 +68,23 @@ Projection RenderSceneDataRD::get_view_projection(uint32_t p_view) const {
 	return correction * view_projection[p_view];
 }
 
+RID RenderSceneDataRD::cloud_plate_resources(RID p_env, float *r_control, float *r_origin) {
+	const auto plate = RendererEnvironmentStorage::get_singleton()->environment_get_cloud_plate(p_env);
+	auto *storage = RendererRD::TextureStorage::get_singleton();
+	const bool active = plate.mode == 1 && plate.texture.is_valid() && plate.shape.w > 0 && plate.shape.z > 0;
+	if (r_control) {
+		r_control[0] = active ? 1.0f : 0.0f;
+		r_control[1] = plate.shape.x;
+		r_control[2] = plate.shape.w * plate.shape.z;
+		r_control[3] = plate.wind.w;
+		r_origin[0] = plate.wind.x;
+		r_origin[1] = plate.wind.y;
+		r_origin[2] = plate.wind.z;
+		r_origin[3] = plate.shape.y;
+	}
+	return active ? storage->texture_get_rd_texture(plate.texture, true) : storage->texture_rd_get_default(RendererRD::TextureStorage::DEFAULT_RD_TEXTURE_WHITE);
+}
+
 RID RenderSceneDataRD::create_uniform_buffer() {
 	return RD::get_singleton()->uniform_buffer_create(sizeof(UBODATA));
 }
@@ -210,6 +227,10 @@ void RenderSceneDataRD::update_ubo(RID p_uniform_buffer, RSE::ViewportDebugDraw 
 		}
 
 		ubo.flags |= render_scene_render->environment_get_fog_enabled(p_env) ? SCENE_DATA_FLAGS_USE_FOG : 0;
+		cloud_plate_resources(p_env, ubo.air.cloud_shadow_params, ubo.air.cloud_shadow_origin_and_rect);
+		for (int axis = 0; axis < 3; ++axis) {
+			ubo.air.cloud_shadow_origin_and_rect[axis] += cam_transform.origin[axis];
+		}
 		ubo.height_fog = RendererEnvironmentStorage::get_singleton()->environment_get_height_fog_data(p_env);
 		auto *ap = RendererRD::AerialPerspective::get_singleton();
 		const Vector4 spectral = ap ? ap->get_extinction_and_start(p_env) : Vector4(1, 1, 1, 32);
@@ -373,7 +394,7 @@ void RenderSceneDataRD::update_ubo(RID p_uniform_buffer, RSE::ViewportDebugDraw 
 		}
 		RID next = p_env.is_valid() ? render_scene_render->get_sky()->sky_get_next_radiance_texture_rd(render_scene_render->environment_get_sky(p_env), false) : RID();
 		bool active = (f.height_fog.control[3] > 0 && f.height_fog.control[0] > 0 && f.height_fog.density[0] > 0) || f.sampling[3] > 0 || f.aerial_perspective[0] > 0;
-		p_flora_view->get_flora_air_callback().call(params, p_radiance, next.is_valid() ? next : p_radiance, RendererRD::AerialPerspective::get_singleton()->get_texture(0), active);
+		p_flora_view->get_flora_air_callback().call(params, p_radiance, next.is_valid() ? next : p_radiance, RendererRD::AerialPerspective::get_singleton()->get_texture(0), cloud_plate_resources(p_env), active);
 	}
 
 	uniform_buffer = p_uniform_buffer;

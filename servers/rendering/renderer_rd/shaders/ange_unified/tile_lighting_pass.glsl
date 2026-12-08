@@ -583,6 +583,13 @@ void main() {
 			}
 			shadow = mix(1.0, s_pssm, directional_lights.data[i].shadow_opacity);
 		}
+		if (i == 0u && (tile_view_features & TILE_CLOUD_SHADOW) != 0u) {
+			if (!have_world_pos) {
+				world_pos = ange_inv_view_point(vertex);
+				have_world_pos = true;
+			}
+			shadow *= sample_unified_cloud_transmittance(world_pos, ange_inv_view_dir(L));
+		}
 
 		if (shadow > 1e-5) {
 			vec3 l_rad = directional_lights.data[i].color * directional_lights.data[i].energy;

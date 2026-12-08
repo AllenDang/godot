@@ -392,6 +392,28 @@ void RendererEnvironmentStorage::environment_fail_height_fog(RID p_env, const St
 	env->height_fog_error = p_reason;
 }
 
+void RendererEnvironmentStorage::environment_set_sky_artistic_grading(RID p_env, Vector3 p_zenith_tint, Vector3 p_horizon_tint, Vector3 p_sun_azimuth_tint, float p_horizon_power) {
+	Environment *env = environment_owner.get_or_null(p_env);
+	ERR_FAIL_NULL(env);
+	env->sky_art = { p_zenith_tint, p_horizon_tint, p_sun_azimuth_tint, p_horizon_power };
+}
+
+RendererEnvironmentStorage::SkyArt RendererEnvironmentStorage::environment_get_sky_art(RID p_env) const {
+	const Environment *env = environment_owner.get_or_null(p_env);
+	return env ? env->sky_art : SkyArt();
+}
+
+void RendererEnvironmentStorage::environment_set_dynamic_clouds(RID p_env, int p_mode, RID p_texture, Vector4 p_shape, Vector4 p_wind) {
+	Environment *env = environment_owner.get_or_null(p_env);
+	ERR_FAIL_NULL(env);
+	env->cloud_plate = { p_mode, p_texture, p_shape, p_wind };
+}
+
+RendererEnvironmentStorage::CloudPlate RendererEnvironmentStorage::environment_get_cloud_plate(RID p_env) const {
+	const Environment *env = environment_owner.get_or_null(p_env);
+	return env ? env->cloud_plate : CloudPlate();
+}
+
 void RendererEnvironmentStorage::environment_set_height_fog_state(RID p_env, const Dictionary &p_state) {
 	Environment *env = environment_owner.get_or_null(p_env);
 	ERR_FAIL_NULL(env);

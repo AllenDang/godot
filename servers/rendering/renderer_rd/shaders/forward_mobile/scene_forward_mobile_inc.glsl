@@ -449,6 +449,14 @@ layout(set = 1, binding = 26) uniform texture2D radiance_octmap_next;
 #endif
 
 layout(set = 1, binding = 27) uniform texture3D aerial_perspective_volume;
+layout(set = 1, binding = 47) uniform texture2D unified_cloud_plate;
+#define CLOUD_CONTROL scene_data_block.data.air.cloud_shadow_params
+#define CLOUD_ORIGIN scene_data_block.data.air.cloud_shadow_origin_and_rect
+#define CLOUD_SAMPLE(uv) textureLod(sampler2D(unified_cloud_plate, SAMPLER_LINEAR_REPEAT), uv, 0.0).rgb
+#include "../directional_cloud_shadow_inc.glsl"
+#undef CLOUD_CONTROL
+#undef CLOUD_ORIGIN
+#undef CLOUD_SAMPLE
 #ifdef USE_MULTIVIEW
 layout(set = 1, binding = 28) uniform texture3D aerial_perspective_volume_eye1;
 #endif

@@ -734,6 +734,8 @@ void RenderAngeUnified::_populate_render_pass_uniforms(LocalVector<RD::Uniform> 
 	}
 
 	r_uniforms.clear();
+	RD::Uniform plate(RD::UNIFORM_TYPE_TEXTURE, 47, Vector<RID>({ RenderSceneDataRD::cloud_plate_resources(p_render_data ? p_render_data->environment : RID()) }));
+	r_uniforms.push_back(plate);
 
 	for (int eye = 0; eye < 2; eye++) {
 		RD::Uniform ap_tex;
@@ -944,6 +946,7 @@ void RenderAngeUnified::_build_base_render_pass_uset_key(RenderPassUsetKey &r_ke
 	const RID def_depth = texture_storage->texture_rd_get_default(RendererRD::TextureStorage::DEFAULT_RD_TEXTURE_DEPTH);
 	const RID def_2d_arr_black = texture_storage->texture_rd_get_default(RendererRD::TextureStorage::DEFAULT_RD_TEXTURE_2D_ARRAY_BLACK);
 
+	r_key.cloud_plate = RenderSceneDataRD::cloud_plate_resources(p_render_data ? p_render_data->environment : RID());
 	for (int eye = 0; eye < 2; eye++) {
 		r_key.ap_tex[eye] = p_render_data ? aerial_perspective.get_texture(eye) : def_3d_black;
 	}
@@ -1118,6 +1121,7 @@ RID RenderAngeUnified::_resolve_cached_render_pass_uset(const RenderPassUsetKey 
 		rp_uniform_template.push_back(RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 40, p_key.voxel_geom));
 		rp_uniform_template.push_back(RD::Uniform(RD::UNIFORM_TYPE_UNIFORM_BUFFER, 41, p_key.voxel_params));
 		rp_uniform_template.push_back(RD::Uniform(RD::UNIFORM_TYPE_TEXTURE, 42, p_key.screen_rad));
+		rp_uniform_template.push_back(RD::Uniform(RD::UNIFORM_TYPE_TEXTURE, 47, p_key.cloud_plate));
 		rp_uniform_template_initialized = true;
 	} else {
 		uint32_t idx = 0;
@@ -1167,6 +1171,7 @@ RID RenderAngeUnified::_resolve_cached_render_pass_uset(const RenderPassUsetKey 
 		rp_uniform_template[idx++] = RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 40, p_key.voxel_geom);
 		rp_uniform_template[idx++] = RD::Uniform(RD::UNIFORM_TYPE_UNIFORM_BUFFER, 41, p_key.voxel_params);
 		rp_uniform_template[idx++] = RD::Uniform(RD::UNIFORM_TYPE_TEXTURE, 42, p_key.screen_rad);
+		rp_uniform_template[idx++] = RD::Uniform(RD::UNIFORM_TYPE_TEXTURE, 47, p_key.cloud_plate);
 	}
 
 	RID uset = UniformSetCacheRD::get_singleton()->get_cache_vec(p_key.shader_rd, RENDER_PASS_UNIFORM_SET, rp_uniform_template);
@@ -1686,7 +1691,7 @@ RenderAngeUnified::TileLightFeatures RenderAngeUnified::_build_unified_lighting_
 	}
 
 	hybrid_gi.update_world_and_screen_probes(
-			rb,
+			rb, p_render_data->environment,
 			cam_xform,
 			world_voxels.is_valid() ? world_voxels.get_bounds() : AABB(),
 			p_rb_data->screen_history,
@@ -2246,6 +2251,8 @@ void RenderAngeUnified::_render_scene(RenderDataRD *p_render_data, const Color &
 			if (active_ubo_cpu.gi_cascade_scroll_offset[0][1] >= 0.5f) {
 				tkey.view_features |= TILE_WORLD_REFLECTIONS;
 			}
+			const auto plate = RendererEnvironmentStorage::get_singleton()->environment_get_cloud_plate(p_render_data->environment);
+			if (plate.mode == 1 && plate.shape.w * plate.shape.z > 0 && plate.texture.is_valid()) tkey.view_features |= TILE_CLOUD_SHADOW;
 			const bool native_height_fog = is_environment(p_render_data->environment) &&
 					RendererEnvironmentStorage::get_singleton()->environment_get_height_fog_data(p_render_data->environment).options[2] > 0.0f;
 			const Vector4 &ap = p_render_data->scene_data->aerial_perspective_parameters;

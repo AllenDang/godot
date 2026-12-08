@@ -116,6 +116,10 @@ void main() {
     if (pixel.x >= 192 || pixel.y >= 104) return;
     vec2 uv = (vec2(pixel) + vec2(0.5)) / vec2(192.0, 104.0);
     vec3 view_d = view_dir_from_uv(uv);
-    imageStore(sky_view_lut, pixel, vec4(atmosphere_radiance(view_d), 1.0));
+    vec3 radiance = atmosphere_radiance(view_d);
+#ifdef NATIVE_PROBE_GRADING
+    radiance *= sky_art_multiplier(view_d, sun_direction());
+#endif
+    imageStore(sky_view_lut, pixel, vec4(radiance, 1.0));
 }
 )GLSL";

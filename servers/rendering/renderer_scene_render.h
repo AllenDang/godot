@@ -164,6 +164,8 @@ public:
 	RendererEnvironmentStorage::TonemapParameters environment_get_tonemap_parameters(RID p_env, bool p_limit_agx_white, float p_output_max_value) const;
 
 	// Fog
+	void environment_set_sky_artistic_grading(RID p_env, Vector3 p_zenith_tint, Vector3 p_horizon_tint, Vector3 p_sun_azimuth_tint, float p_horizon_power);
+	void environment_set_dynamic_clouds(RID p_env, int p_mode, RID p_weather_or_plate_tex, Vector4 p_shape_params, Vector4 p_wind_and_shadow_params);
 	void environment_set_height_fog_state(RID p_env, const Dictionary &p_state);
 	Dictionary environment_get_height_fog_state(RID p_env) const;
 	Dictionary environment_get_height_fog_status(RID p_env) const;

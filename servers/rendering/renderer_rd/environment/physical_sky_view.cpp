@@ -29,6 +29,7 @@
 /**************************************************************************/
 
 #include "physical_sky_view.h"
+#include "sky_artistic_grading.h"
 
 #include "core/os/os.h"
 #include "core/templates/hash_set.h"
@@ -236,7 +237,7 @@ bool PhysicalSkyView::initialize() {
 	RD *rd = RD::get_singleton();
 	RD::ShaderStageSPIRVData stage;
 	stage.shader_stage = RD::SHADER_STAGE_COMPUTE;
-	stage.spirv = rd->shader_compile_spirv_from_source(RD::SHADER_STAGE_COMPUTE, get_shader_source(), RD::SHADER_LANGUAGE_GLSL, &shader_error);
+	stage.spirv = rd->shader_compile_spirv_from_source(RD::SHADER_STAGE_COMPUTE, String(SKY_VIEW_SHADER_DECLARATIONS) + "\n#define ART_BINDING 3\n#define NATIVE_PROBE_GRADING\n" + SKY_ARTISTIC_GRADING_GLSL + ATMOSPHERE_SHADER_LIBRARY + SKY_VIEW_SHADER_BODY, RD::SHADER_LANGUAGE_GLSL, &shader_error);
 	if (stage.spirv.is_empty()) {
 		shader_error = "sky_view_shader_compilation_failed: " + shader_error;
 		return false;
@@ -294,7 +295,7 @@ bool PhysicalSkyView::prepare(RID p_sky, RID p_probe, const Vector3 &p_origin) {
 	Ref<View> view;
 	for (const KeyValue<RID, Probe> &entry : probes) {
 		const Ref<View> &candidate = entry.value.view;
-		if (candidate.is_valid() && candidate->source == d->source && memcmp(candidate->medium, medium, sizeof(medium)) == 0) {
+		if (candidate.is_valid() && candidate->source == d->source && candidate->grading_revision == d->source->get_grading_revision() && memcmp(candidate->medium, medium, sizeof(medium)) == 0) {
 			view = candidate;
 			break;
 		}
@@ -319,7 +320,11 @@ bool PhysicalSkyView::prepare(RID p_sky, RID p_probe, const Vector3 &p_origin) {
 			fail(p_sky, *d, "view_allocation_failed");
 			return false;
 		}
-		RD::Uniform u[3];
+		view->grading_revision = d->source->get_grading_revision();
+		RD::Uniform u[4];
+		u[3].binding = 3;
+		u[3].uniform_type = RD::UNIFORM_TYPE_UNIFORM_BUFFER;
+		u[3].append_id(d->source->get_grading_buffer());
 		for (int i = 0; i < 2; i++) {
 			u[i].binding = i;
 			u[i].uniform_type = RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE;
@@ -334,7 +339,7 @@ bool PhysicalSkyView::prepare(RID p_sky, RID p_probe, const Vector3 &p_origin) {
 		if (!physical_sky_test_failure("uniform"))
 #endif
 		{
-			set = UniformSetCacheRD::get_singleton()->get_cache(shader, 0, u[0], u[1], u[2]);
+			set = UniformSetCacheRD::get_singleton()->get_cache(shader, 0, u[0], u[1], u[2], u[3]);
 		}
 		if (!set.is_valid()) {
 			fail(p_sky, *d, "view_uniform_set_failed");

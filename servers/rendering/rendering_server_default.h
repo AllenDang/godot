@@ -882,6 +882,8 @@ public:
 
 	FUNC7(environment_set_adjustment, RID, bool, float, float, float, bool, RID)
 
+	FUNC5(environment_set_sky_artistic_grading, RID, Vector3, Vector3, Vector3, float)
+	FUNC5(environment_set_dynamic_clouds, RID, int, RID, Vector4, Vector4)
 	FUNC2(environment_set_height_fog_state, RID, const Dictionary &)
 	FUNC1RC(Dictionary, environment_get_height_fog_state, RID)
 	FUNC1RC(Dictionary, environment_get_height_fog_status, RID)

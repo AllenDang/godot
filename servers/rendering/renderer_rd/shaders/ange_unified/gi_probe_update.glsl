@@ -28,8 +28,16 @@ layout(set = 0, binding = 8, std140) uniform GiUpdateParams {
 	vec4 sky_top_and_prev_valid; // rgb = sky zenith irradiance, w = prev_screen_valid (1/0)
 	vec4 sky_ground; // rgb = ground bounce base
 	ivec4 slice_update_range; // x = z_slice_begin, y = z_slice_end, z = full_refresh, w = perspective_view_z_check
+	vec4 cloud_params;
+	vec4 cloud_origin;
 }
 params;
+
+layout(set=0,binding=9) uniform sampler2D cloud_plate;
+#define CLOUD_CONTROL params.cloud_params
+#define CLOUD_ORIGIN params.cloud_origin
+#define CLOUD_SAMPLE(uv) textureLod(cloud_plate, uv, 0.0).rgb
+#include "../directional_cloud_shadow_inc.glsl"
 
 float gi_hash13(vec3 p3) {
 	p3 = fract(p3 * 0.1031);
@@ -152,7 +160,7 @@ void main() {
 					vec3 multi_bounce = sample_prev_world_gi(surfel_pos + surfel_normal * (spacing * 0.5), cascade);
 					float albedo_sat = max(max(surfel_albedo.r, surfel_albedo.g), surfel_albedo.b) - min(min(surfel_albedo.r, surfel_albedo.g), surfel_albedo.b);
 					float color_gain = mix(0.38, 1.45, clamp(albedo_sat * 1.45, 0.0, 1.0));
-					vec3 surfel_radiance = surfel_albedo * color_gain * (params.sun_color_and_hysteresis.rgb * ndotl + multi_bounce * 0.18) * (1.0 / 3.14159265);
+					vec3 surfel_radiance = surfel_albedo * color_gain * (params.sun_color_and_hysteresis.rgb * (ndotl * sample_unified_cloud_transmittance(surfel_pos, params.sun_dir_and_rsm_valid.xyz)) + multi_bounce * 0.18) * (1.0 / 3.14159265);
 					// Strictly energy-conserving hemispherical form factor (16 * 0.022 = 0.352 <= 0.36):
 					float form_factor = min((cos_emit * ff_scale) / max(dist2, sp2_085), 0.022);
 					vec3 contrib = surfel_radiance * form_factor;
