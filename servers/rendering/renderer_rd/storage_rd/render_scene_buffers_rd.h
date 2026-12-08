@@ -84,6 +84,7 @@ private:
 	bool flora_desktop_tile_compute = false;
 	bool flora_has_translucent = true;
 	Callable flora_shadow_cb;
+	Callable flora_air_cb;
 	Callable flora_subpass_vis_cb;
 	Callable flora_subpass_resolve_cb;
 	Callable flora_coverage_resolve_cb;
@@ -364,6 +365,9 @@ public:
 	_FORCE_INLINE_ bool is_flora_desktop_tile_compute() const { return flora_desktop_tile_compute; }
 	void set_flora_has_translucent(bool p_has_translucent) { flora_has_translucent = p_has_translucent; }
 	_FORCE_INLINE_ bool has_flora_translucent() const { return flora_has_translucent; }
+	static String get_flora_air_shader_source();
+	void set_flora_air_callback(const Callable &p_callback) { flora_air_cb = p_callback; }
+	const Callable &get_flora_air_callback() const { return flora_air_cb; }
 	void set_flora_pass_callbacks(const Callable &p_shadow_cb, const Callable &p_subpass_vis_cb, const Callable &p_subpass_resolve_cb);
 	_FORCE_INLINE_ const Callable &get_flora_shadow_callback() const { return flora_shadow_cb; }
 	_FORCE_INLINE_ const Callable &get_flora_subpass_vis_callback() const { return flora_subpass_vis_cb; }

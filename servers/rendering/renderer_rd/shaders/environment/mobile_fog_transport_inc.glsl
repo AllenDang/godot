@@ -1,39 +1,19 @@
-// Apply each completed map's capture orientation before octahedral encoding.
-// Layer, derivative LOD and border semantics remain identical to native sampling.
+#ifdef USE_RADIANCE_OCTMAP_ARRAY
+#define SKY_CAPTURE_SAMPLER sampler2DArray
+#else
+#define SKY_CAPTURE_SAMPLER sampler2D
+#endif
+
+#define SKY_CAPTURE_CURRENT SKY_CAPTURE_SAMPLER(radiance_octmap, DEFAULT_SAMPLER_LINEAR_WITH_MIPMAPS_CLAMP)
+#define SKY_CAPTURE_NEXT SKY_CAPTURE_SAMPLER(radiance_octmap_next, DEFAULT_SAMPLER_LINEAR_WITH_MIPMAPS_CLAMP)
+#include "sky_capture_sample_inc.glsl"
+#undef SKY_CAPTURE_CURRENT
+#undef SKY_CAPTURE_NEXT
+#undef SKY_CAPTURE_SAMPLER
+
 vec4 sample_sky_radiance(vec3 direction, float layer, float lod) {
-	vec2 border = vec2(scene_data_block.data.radiance_border_size, 1.0 - 2.0 * scene_data_block.data.radiance_border_size);
-#ifdef ANGE_TILE_LIGHTING_PASS
-	if ((tile_view_features & TILE_SKY_CAPTURE_BLEND) == 0u) {
-		vec2 old_uv = vec3_to_oct_with_border(direction, border);
-#ifdef USE_RADIANCE_OCTMAP_ARRAY
-		return textureLod(sampler2DArray(radiance_octmap, DEFAULT_SAMPLER_LINEAR_WITH_MIPMAPS_CLAMP), vec3(old_uv, layer), lod);
-#else
-		return textureLod(sampler2D(radiance_octmap, DEFAULT_SAMPLER_LINEAR_WITH_MIPMAPS_CLAMP), old_uv, lod);
-#endif
-	}
-#endif
-	uint fogged_maps = uint(scene_data_block.data.sky_capture_data.w);
-	vec3 old_direction = (fogged_maps & 1u) != 0u ? scene_data_block.data.sky_capture_old_xform * direction : direction;
-	vec2 old_uv = vec3_to_oct_with_border(old_direction, border);
-#ifdef USE_RADIANCE_OCTMAP_ARRAY
-	vec4 old_sample = textureLod(sampler2DArray(radiance_octmap, DEFAULT_SAMPLER_LINEAR_WITH_MIPMAPS_CLAMP), vec3(old_uv, layer), lod);
-#else
-	vec4 old_sample = textureLod(sampler2D(radiance_octmap, DEFAULT_SAMPLER_LINEAR_WITH_MIPMAPS_CLAMP), old_uv, lod);
-#endif
-	if (scene_data_block.data.sky_capture_data.x == 0.0) { return old_sample; }
-	vec3 old_rgb = scene_data_block.data.sky_capture_data.z > 0.0 ? old_sample.rgb : scene_data_block.data.sky_capture_fallback.rgb;
-	vec3 result = old_rgb;
-	if (scene_data_block.data.sky_capture_data.y > 0.0) {
-		vec3 next_direction = (fogged_maps & 2u) != 0u ? scene_data_block.data.sky_capture_next_xform * direction : direction;
-		vec2 next_uv = vec3_to_oct_with_border(next_direction, border);
-#ifdef USE_RADIANCE_OCTMAP_ARRAY
-		vec3 next_rgb = textureLod(sampler2DArray(radiance_octmap_next, DEFAULT_SAMPLER_LINEAR_WITH_MIPMAPS_CLAMP), vec3(next_uv, layer), lod).rgb;
-#else
-		vec3 next_rgb = textureLod(sampler2D(radiance_octmap_next, DEFAULT_SAMPLER_LINEAR_WITH_MIPMAPS_CLAMP), next_uv, lod).rgb;
-#endif
-		result = mix(old_rgb, next_rgb, scene_data_block.data.sky_capture_data.y);
-	}
-	return vec4(result, 1.0);
+	return sample_capture_pair(direction, layer, lod, scene_data_block.data.radiance_border_size, scene_data_block.data.sky_capture_data,
+			scene_data_block.data.sky_capture_fallback.rgb, scene_data_block.data.sky_capture_old_xform, scene_data_block.data.sky_capture_next_xform);
 }
 
 #ifndef SKY_RADIANCE_SAMPLE_ONLY
