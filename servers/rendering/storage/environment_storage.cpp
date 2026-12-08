@@ -33,11 +33,11 @@
 #include "core/config/project_settings.h"
 #include "core/os/os.h"
 #include "servers/rendering/renderer_rd/environment/atmosphere_shader_library.h"
+#include "servers/rendering/storage/utilities.h"
 
 #include <cfloat>
 #ifdef RD_ENABLED
 #include "servers/rendering/renderer_rd/environment/aerial_perspective.h"
-#include "servers/rendering/storage/utilities.h"
 #endif
 
 // Storage

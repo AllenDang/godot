@@ -958,7 +958,7 @@ void RenderAngeUnified::_build_base_render_pass_uset_key(RenderPassUsetKey &r_ke
 		scene_state.instance_buffer[p_render_list].prepare_for_upload();
 	}
 
-	memset(&r_key, 0, sizeof(r_key));
+	r_key = RenderPassUsetKey{};
 	r_key.shader_rd = p_shader_rd;
 
 	const RID def_3d_black = texture_storage->texture_rd_get_default(RendererRD::TextureStorage::DEFAULT_RD_TEXTURE_3D_BLACK);
@@ -1378,13 +1378,13 @@ void RenderAngeUnified::_render_scene_shadows(RenderDataRD *p_render_data, RID p
 			if (li == p_primary_sun) {
 				const auto &src_arr = p_render_data->render_shadows[i].instances;
 				for (uint32_t j = 0; j < src_arr.size(); j++) {
-					GeometryInstanceAngeUnified *gi = static_cast<GeometryInstanceAngeUnified *>(src_arr[j]);
-					if (gi->pvsc_visit_tag == visit_tag) {
+					GeometryInstanceAngeUnified *inst = static_cast<GeometryInstanceAngeUnified *>(src_arr[j]);
+					if (inst->pvsc_visit_tag == visit_tag) {
 						continue;
 					}
-					gi->pvsc_visit_tag = visit_tag;
-					if (!gi->data->skeleton.is_valid()) {
-						dir_casters_static.push_back(gi);
+					inst->pvsc_visit_tag = visit_tag;
+					if (!inst->data->skeleton.is_valid()) {
+						dir_casters_static.push_back(inst);
 					}
 				}
 			}
@@ -1433,9 +1433,9 @@ void RenderAngeUnified::_render_scene_shadows(RenderDataRD *p_render_data, RID p
 			page_instances.clear();
 			const AABB rsm_box(cam_xform.origin - Vector3(64, 64, 64), Vector3(128, 128, 128));
 			for (uint32_t k = 0; k < dir_casters_static.size(); k++) {
-				GeometryInstanceAngeUnified *gi = static_cast<GeometryInstanceAngeUnified *>(dir_casters_static[k]);
-				if (rsm_box.intersects(gi->transformed_aabb)) {
-					page_instances.push_back(gi);
+				GeometryInstanceAngeUnified *inst = static_cast<GeometryInstanceAngeUnified *>(dir_casters_static[k]);
+				if (rsm_box.intersects(inst->transformed_aabb)) {
+					page_instances.push_back(inst);
 				}
 			}
 			_render_shadow_append(
@@ -3470,8 +3470,8 @@ void RenderAngeUnified::_render_list_template(RenderingDevice::DrawListID p_draw
 	bool should_request_redraw = false;
 
 	SceneShaderAngeUnified::ShaderData *prev_shader = nullptr;
-	SceneShaderAngeUnified::ShaderData::PipelineKey pipeline_key;
-	SceneShaderAngeUnified::ShaderData::PipelineKey prev_pipeline_key;
+	SceneShaderAngeUnified::ShaderData::PipelineKey pipeline_key = {};
+	SceneShaderAngeUnified::ShaderData::PipelineKey prev_pipeline_key = {};
 	bool prev_pipeline_valid = false;
 	uint32_t prev_pipeline_hash = 0;
 
