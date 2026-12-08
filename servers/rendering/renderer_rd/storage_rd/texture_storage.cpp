@@ -37,6 +37,7 @@
 #include "servers/rendering/renderer_rd/storage_rd/material_storage.h"
 #include "servers/rendering/renderer_rd/uniform_set_cache_rd.h"
 #include "servers/rendering/rendering_server_globals.h"
+#include "servers/rendering/storage/utilities.h"
 
 using namespace RendererRD;
 
@@ -1637,6 +1638,9 @@ void TextureStorage::_texture_2d_update(RID p_texture, const Ref<Image> &p_image
 
 void TextureStorage::texture_2d_update(RID p_texture, const Ref<Image> &p_image, int p_layer) {
 	_texture_2d_update(p_texture, p_image, p_layer, false);
+	if (Texture *tex = texture_owner.get_or_null(p_texture); tex && !tex->is_render_target && tex->canvas_texture == nullptr) {
+		RendererUtilities::bump_gi_scene_mutation_epoch();
+	}
 }
 
 void TextureStorage::texture_3d_update(RID p_texture, const Vector<Ref<Image>> &p_data) {
@@ -2063,6 +2067,9 @@ void TextureStorage::texture_replace(RID p_texture, RID p_by_texture) {
 
 	decal_atlas_mark_dirty_on_texture(p_texture);
 	area_light_atlas_mark_dirty_on_texture(p_texture);
+	if (tex->canvas_texture == nullptr) {
+		RendererUtilities::bump_gi_scene_mutation_epoch();
+	}
 }
 
 void TextureStorage::texture_set_size_override(RID p_texture, int p_width, int p_height) {

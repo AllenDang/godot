@@ -525,25 +525,45 @@ private:
 		LocalVector<GeometryInstanceSurfaceDataCache *> elements;
 		LocalVector<RenderElementInfo> element_info;
 
+		struct SortKeyEntry {
+			uint64_t sort_key2;
+			uint64_t sort_key1;
+			GeometryInstanceSurfaceDataCache *surf;
+		};
+
+		struct SortKeyEntryComparator {
+			_FORCE_INLINE_ bool operator()(const SortKeyEntry &A, const SortKeyEntry &B) const {
+				return (A.sort_key2 == B.sort_key2) ? (A.sort_key1 < B.sort_key1) : (A.sort_key2 < B.sort_key2);
+			}
+		};
+
+		LocalVector<SortKeyEntry> sort_scratch;
+
 		void clear() {
 			elements.clear();
 			element_info.clear();
 		}
 
-		struct SortByKey {
-			_FORCE_INLINE_ bool operator()(const GeometryInstanceSurfaceDataCache *A, const GeometryInstanceSurfaceDataCache *B) const {
-				return (A->sort.sort_key2 == B->sort.sort_key2) ? (A->sort.sort_key1 < B->sort.sort_key1) : (A->sort.sort_key2 < B->sort.sort_key2);
-			}
-		};
-
 		void sort_by_key() {
-			SortArray<GeometryInstanceSurfaceDataCache *, SortByKey> sorter;
-			sorter.sort(elements.ptr(), elements.size());
+			sort_by_key_range(0u, elements.size());
 		}
 
 		void sort_by_key_range(uint32_t p_from, uint32_t p_size) {
-			SortArray<GeometryInstanceSurfaceDataCache *, SortByKey> sorter;
-			sorter.sort(elements.ptr() + p_from, p_size);
+			if (p_size <= 1u) {
+				return;
+			}
+			sort_scratch.resize(p_size);
+			GeometryInstanceSurfaceDataCache **elems = elements.ptr() + p_from;
+			SortKeyEntry *entries = sort_scratch.ptr();
+			for (uint32_t i = 0u; i < p_size; i++) {
+				GeometryInstanceSurfaceDataCache *s = elems[i];
+				entries[i] = { s->sort.sort_key2, s->sort.sort_key1, s };
+			}
+			SortArray<SortKeyEntry, SortKeyEntryComparator> sorter;
+			sorter.sort(entries, p_size);
+			for (uint32_t i = 0u; i < p_size; i++) {
+				elems[i] = entries[i].surf;
+			}
 		}
 
 		struct SortByReverseDepthAndPriority {

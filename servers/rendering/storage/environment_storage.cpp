@@ -37,6 +37,7 @@
 #include <cfloat>
 #ifdef RD_ENABLED
 #include "servers/rendering/renderer_rd/environment/aerial_perspective.h"
+#include "servers/rendering/storage/utilities.h"
 #endif
 
 // Storage
@@ -75,13 +76,19 @@ void RendererEnvironmentStorage::environment_free(RID p_rid) {
 void RendererEnvironmentStorage::environment_set_background(RID p_env, RSE::EnvironmentBG p_bg) {
 	Environment *env = environment_owner.get_or_null(p_env);
 	ERR_FAIL_NULL(env);
-	env->background = p_bg;
+	if (env->background != p_bg) {
+		env->background = p_bg;
+		RendererUtilities::bump_gi_scene_mutation_epoch();
+	}
 }
 
 void RendererEnvironmentStorage::environment_set_sky(RID p_env, RID p_sky) {
 	Environment *env = environment_owner.get_or_null(p_env);
 	ERR_FAIL_NULL(env);
-	env->sky = p_sky;
+	if (env->sky != p_sky) {
+		env->sky = p_sky;
+		RendererUtilities::bump_gi_scene_mutation_epoch();
+	}
 }
 
 void RendererEnvironmentStorage::environment_set_sky_custom_fov(RID p_env, float p_scale) {
@@ -93,20 +100,29 @@ void RendererEnvironmentStorage::environment_set_sky_custom_fov(RID p_env, float
 void RendererEnvironmentStorage::environment_set_sky_orientation(RID p_env, const Basis &p_orientation) {
 	Environment *env = environment_owner.get_or_null(p_env);
 	ERR_FAIL_NULL(env);
-	env->sky_orientation = p_orientation;
+	if (env->sky_orientation != p_orientation) {
+		env->sky_orientation = p_orientation;
+		RendererUtilities::bump_gi_scene_mutation_epoch();
+	}
 }
 
 void RendererEnvironmentStorage::environment_set_bg_color(RID p_env, const Color &p_color) {
 	Environment *env = environment_owner.get_or_null(p_env);
 	ERR_FAIL_NULL(env);
-	env->bg_color = p_color;
+	if (env->bg_color != p_color) {
+		env->bg_color = p_color;
+		RendererUtilities::bump_gi_scene_mutation_epoch();
+	}
 }
 
 void RendererEnvironmentStorage::environment_set_bg_energy(RID p_env, float p_multiplier, float p_intensity) {
 	Environment *env = environment_owner.get_or_null(p_env);
 	ERR_FAIL_NULL(env);
-	env->bg_energy_multiplier = p_multiplier;
-	env->bg_intensity = p_intensity;
+	if (env->bg_energy_multiplier != p_multiplier || env->bg_intensity != p_intensity) {
+		env->bg_energy_multiplier = p_multiplier;
+		env->bg_intensity = p_intensity;
+		RendererUtilities::bump_gi_scene_mutation_epoch();
+	}
 }
 
 void RendererEnvironmentStorage::environment_set_canvas_max_layer(RID p_env, int p_max_layer) {
@@ -118,11 +134,14 @@ void RendererEnvironmentStorage::environment_set_canvas_max_layer(RID p_env, int
 void RendererEnvironmentStorage::environment_set_ambient_light(RID p_env, const Color &p_color, RSE::EnvironmentAmbientSource p_ambient, float p_energy, float p_sky_contribution, RSE::EnvironmentReflectionSource p_reflection_source) {
 	Environment *env = environment_owner.get_or_null(p_env);
 	ERR_FAIL_NULL(env);
-	env->ambient_light = p_color;
-	env->ambient_source = p_ambient;
-	env->ambient_light_energy = p_energy;
-	env->ambient_sky_contribution = p_sky_contribution;
-	env->reflection_source = p_reflection_source;
+	if (env->ambient_light != p_color || env->ambient_source != p_ambient || env->ambient_light_energy != p_energy || env->ambient_sky_contribution != p_sky_contribution || env->reflection_source != p_reflection_source) {
+		env->ambient_light = p_color;
+		env->ambient_source = p_ambient;
+		env->ambient_light_energy = p_energy;
+		env->ambient_sky_contribution = p_sky_contribution;
+		env->reflection_source = p_reflection_source;
+		RendererUtilities::bump_gi_scene_mutation_epoch();
+	}
 }
 
 RSE::EnvironmentBG RendererEnvironmentStorage::environment_get_background(RID p_env) const {
@@ -957,7 +976,20 @@ void RendererEnvironmentStorage::environment_set_unified_lighting(RID p_env, con
 	ERR_FAIL_COND(next.world_rays != 0 && next.world_rays != 32 && next.world_rays != 64);
 	next.world_refresh_frames = CLAMP(int(p_options.get(SNAME("world_refresh_frames"), 8)), 1, 64);
 	next.cascade_distribution = CLAMP(int(p_options.get(SNAME("cascade_distribution"), -1)), -1, 2);
-	env->unified_lighting = next;
+	const UnifiedLighting &prev = env->unified_lighting;
+	if (prev.directional_shadows != next.directional_shadows || prev.local_shadows != next.local_shadows ||
+			prev.area_shadows != next.area_shadows || prev.sky_reflections != next.sky_reflections ||
+			prev.local_reflections != next.local_reflections || prev.screen_ao != next.screen_ao ||
+			prev.screen_bounce != next.screen_bounce || prev.screen_bent_normal != next.screen_bent_normal ||
+			prev.spatial_filter != next.spatial_filter || prev.temporal_filter != next.temporal_filter ||
+			prev.world_bounce != next.world_bounce || prev.voxel_visibility != next.voxel_visibility ||
+			prev.contact_shadows != next.contact_shadows || prev.far_leaf_cutout != next.far_leaf_cutout ||
+			prev.capsule_shadows != next.capsule_shadows || prev.world_reflections != next.world_reflections ||
+			prev.screen_quality != next.screen_quality || prev.world_rays != next.world_rays ||
+			prev.world_refresh_frames != next.world_refresh_frames || prev.cascade_distribution != next.cascade_distribution) {
+		env->unified_lighting = next;
+		RendererUtilities::bump_gi_scene_mutation_epoch();
+	}
 }
 
 void RendererEnvironmentStorage::environment_set_ssao(RID p_env, bool p_enable, float p_radius, float p_intensity, float p_power, float p_detail, float p_horizon, float p_sharpness, float p_light_affect, float p_ao_channel_affect) {

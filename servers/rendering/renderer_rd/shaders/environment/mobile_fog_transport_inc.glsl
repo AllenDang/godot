@@ -92,9 +92,17 @@ vec4 native_height_fog_process_ray(vec3 origin_view, vec3 view_ray, float distan
    dot(scene_data.inv_view_matrix[0], vec4(origin_view, 1.0)),
    dot(scene_data.inv_view_matrix[1], vec4(origin_view, 1.0)),
    dot(scene_data.inv_view_matrix[2], vec4(origin_view, 1.0)));
+ float tau;
+ float log_tau;
+ bool direct_tau = height_fog_eval_tau(scene_data.height_fog, origin, ray, distance_to_surface, false, tau, log_tau);
+ float raw_transmittance = exp2(-tau * 1.44269504089);
+ float transmittance = max(raw_transmittance, 1.0 - scene_data.height_fog.control.x);
+ if (raw_transmittance >= 1.0 - 1e-6) {
+  return vec4(0.0, 0.0, 0.0, 1.0);
+ }
  bool capture_ready = scene_data.height_fog_view.y == 0.0 && scene_data.height_fog_view.z > 0.0;
  vec3 capture_color = vec3(0.0);
- if (capture_ready && scene_data.height_fog.source.w > 0.0) {
+ if (capture_ready && scene_data.height_fog.source.w > 0.0 && transmittance < 1.0 - 1e-6) {
   vec3 radiance_ray = scene_data.radiance_inverse_xform * view_ray;
   float roughness_layer = scene_data.height_fog.options.x * MAX_ROUGHNESS_LOD;
 #ifdef USE_RADIANCE_OCTMAP_ARRAY
@@ -111,7 +119,7 @@ vec4 native_height_fog_process_ray(vec3 origin_view, vec3 view_ray, float distan
   capture_color = sample_sky_radiance(radiance_ray, 0.0, roughness_layer).rgb;
 #endif
  }
- return height_fog_integrate(scene_data.height_fog, origin, ray, distance_to_surface, false, capture_color, capture_ready);
+ return height_fog_integrate_from_tau(scene_data.height_fog, ray, distance_to_surface, false, capture_color, capture_ready, tau, log_tau, direct_tau, raw_transmittance, transmittance);
 }
 
 vec4 native_height_fog_process(vec3 vertex) {

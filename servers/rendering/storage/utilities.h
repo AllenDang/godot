@@ -42,6 +42,8 @@
 #include "servers/rendering/rendering_device_enums.h"
 #include "servers/rendering/rendering_server_enums.h"
 
+#include <atomic>
+
 class DependencyTracker;
 
 class Dependency {
@@ -196,4 +198,13 @@ public:
 	virtual Size2i get_maximum_viewport_size() const = 0;
 	virtual uint32_t get_maximum_shader_varyings() const = 0;
 	virtual uint64_t get_maximum_uniform_buffer_size() const = 0;
+
+	/* GI SCENE MUTATION EPOCH */
+	static inline std::atomic<uint64_t> gi_scene_mutation_epoch{ 1u };
+	_FORCE_INLINE_ static uint64_t get_gi_scene_mutation_epoch() {
+		return gi_scene_mutation_epoch.load(std::memory_order_relaxed);
+	}
+	_FORCE_INLINE_ static void bump_gi_scene_mutation_epoch() {
+		gi_scene_mutation_epoch.fetch_add(1u, std::memory_order_relaxed);
+	}
 };

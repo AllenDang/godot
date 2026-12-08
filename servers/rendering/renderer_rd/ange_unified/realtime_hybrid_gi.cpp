@@ -5,6 +5,7 @@
 #include "realtime_hybrid_gi.h"
 
 #include "servers/rendering/renderer_rd/uniform_set_cache_rd.h"
+#include "servers/rendering/rendering_server_globals.h"
 #include <cstring>
 
 namespace RendererSceneRenderImplementation {
@@ -44,9 +45,10 @@ struct alignas(16) ScreenGiParamsCPU {
 	int32_t padding;
 	float uv_to_view_sb[4];
 	float mip_sb[5][4];
+	int32_t mip_size_hi[5][4];
 };
 
-static_assert(sizeof(ScreenGiParamsCPU) == 416);
+static_assert(sizeof(ScreenGiParamsCPU) == 496);
 
 static void copy_depth_row(const Projection &p_view, float *r_dst) {
 	for (int i = 0; i < 4; i++) {
@@ -209,11 +211,13 @@ void RealtimeHybridGI::free() {
 		return;
 	}
 	RD *rd = RD::get_singleton();
-	for (RID id : { irradiance_l0_ping[0], irradiance_l0_ping[1], direction_l1_tex, rsm_flux_tex, rsm_normal_tex, rsm_depth_tex, fallback_white_2d, fallback_bent, pyramid_pipeline[0], pyramid_pipeline[1], pyramid_pipeline[2], pyramid_pipeline[3], pyramid_pipeline[4], denoise_pipeline[SCREEN_FULL], denoise_pipeline[SCREEN_AO_ONLY], denoise_pipeline[SCREEN_WITH_GUIDE], probe_pipeline, probe_params_ubo, screen_pipeline[SCREEN_FULL], screen_pipeline[SCREEN_AO_ONLY], screen_pipeline[SCREEN_WITH_GUIDE], guide_pipeline, screen_params_ubo, linear_sampler, nearest_sampler }) {
+	for (RID id : { irradiance_l0_ping[0], irradiance_l0_ping[1], direction_l1_tex, rsm_flux_tex, rsm_normal_tex, rsm_depth_tex, fallback_white_2d, fallback_bent, pyramid_pipeline[0], pyramid_pipeline[1], pyramid_pipeline[2], pyramid_pipeline[3], pyramid_pipeline[4], denoise_pipeline[SCREEN_FULL], denoise_pipeline[SCREEN_AO_ONLY], denoise_pipeline[SCREEN_WITH_GUIDE], probe_pipeline, probe_params_ubo, screen_pipeline[SCREEN_FULL], screen_pipeline[SCREEN_AO_ONLY], screen_pipeline[SCREEN_WITH_GUIDE], screen_params_ubo, guide_pipeline, linear_sampler, nearest_sampler }) {
 		if (id.is_valid()) {
 			rd->free_rid(id);
 		}
 	}
+	probe_params_ubo = RID();
+	screen_params_ubo = RID();
 	if (guide_version.is_valid()) {
 		guide_shader.version_free(guide_version);
 		guide_version = RID();
@@ -258,8 +262,8 @@ bool RealtimeHybridGI::should_refresh_rsm(const Vector3 &p_cam_origin, const Vec
 	if (p_sun_dir.normalized().dot(last_rsm_sun_dir) < 0.9992f) {
 		return true;
 	}
-	// Low-cost periodic refresh every 8 frames to capture dynamic scene edits.
-	return (p_frame & 7u) == 0u;
+	// Low-cost periodic refresh only when scene/lighting/material state changed.
+	return last_rsm_gi_epoch != RendererUtilities::get_gi_scene_mutation_epoch() && (p_frame & 7u) == 0u;
 }
 
 void RealtimeHybridGI::prepare_rsm_view(const Vector3 &p_cam_origin, const Vector3 &p_sun_dir, Projection &r_proj, Transform3D &r_xform) {
@@ -295,6 +299,7 @@ void RealtimeHybridGI::mark_rsm_rendered(const Vector3 &p_cam_origin, const Vect
 	last_rsm_uv_to_world = (depth_corr_clip * p_proj * inv_xform).inverse();
 	last_rsm_center = p_cam_origin;
 	last_rsm_sun_dir = p_sun_dir.normalized();
+	last_rsm_gi_epoch = RendererUtilities::get_gi_scene_mutation_epoch();
 	rsm_valid = true;
 }
 
@@ -339,7 +344,19 @@ void RealtimeHybridGI::update_world_and_screen_probes(
 	copy_proj(last_rsm_world_to_uv, gp.rsm_world_to_uv);
 	copy_proj(last_rsm_uv_to_world, gp.rsm_uv_to_world);
 	copy_proj(prev_view_proj, gp.prev_view_proj);
-	copy_proj(prev_view_proj.inverse(), gp.prev_inv_view_proj);
+	{
+		// Pre-fold UV [0,1] -> NDC [-1,1] scale/bias into prev_inv_view_proj so gi_probe_update
+		// reads inv_m0..inv_m3 directly without per-probe vector algebra.
+		const Projection inv_pvp = prev_view_proj.inverse();
+		for (int j = 0; j < 4; j++) {
+			const float c0 = inv_pvp.columns[0][j];
+			const float c1 = inv_pvp.columns[1][j];
+			gp.prev_inv_view_proj[0 * 4 + j] = 2.0f * c0;
+			gp.prev_inv_view_proj[1 * 4 + j] = 2.0f * c1;
+			gp.prev_inv_view_proj[2 * 4 + j] = inv_pvp.columns[2][j];
+			gp.prev_inv_view_proj[3 * 4 + j] = inv_pvp.columns[3][j] - c0 - c1;
+		}
+	}
 	copy_proj(prev_view_proj, r_ubo.prev_view_proj);
 
 	for (uint32_t c = 0; c < ANGE_GI_CASCADES; c++) {
@@ -408,6 +425,7 @@ void RealtimeHybridGI::update_world_and_screen_probes(
 	r_ubo.gi_sky_ambient_ground[2] = p_sky_ground.b;
 	r_ubo.gi_sky_ambient_ground[3] = depth_valid ? 1.0f : 0.0f;
 
+	RID pending_probe_uset;
 	if (p_enable_gi) {
 		const uint32_t prev_idx = current_ping;
 		const uint32_t dst_idx = 1u - current_ping;
@@ -478,21 +496,29 @@ void RealtimeHybridGI::update_world_and_screen_probes(
 			probe_uset_cache[dst_idx][slot] = { safe_prev_col, safe_prev_dep, uset };
 		}
 
-		RD::ComputeListID cl = rd->compute_list_begin();
-		rd->compute_list_bind_compute_pipeline(cl, probe_pipeline);
-		rd->compute_list_bind_uniform_set(cl, uset, 0);
-		rd->compute_list_dispatch_threads(cl, ANGE_GI_DIM_X, ANGE_GI_DIM_Y, ANGE_GI_TOTAL_Z);
-		rd->compute_list_end();
-
+		pending_probe_uset = uset;
 		current_ping = dst_idx;
 		history_valid = true;
 	}
+
+	auto flush_world_probes = [&]() {
+		if (pending_probe_uset.is_null()) {
+			return;
+		}
+		RD::ComputeListID cl = rd->compute_list_begin();
+		rd->compute_list_bind_compute_pipeline(cl, probe_pipeline);
+		rd->compute_list_bind_uniform_set(cl, pending_probe_uset, 0);
+		rd->compute_list_dispatch_threads(cl, ANGE_GI_DIM_X, ANGE_GI_DIM_Y, ANGE_GI_TOTAL_Z);
+		rd->compute_list_end();
+		pending_probe_uset = RID();
+	};
 
 	if (!p_enable_gi) {
 		history_valid = false;
 	}
 	const StringName ctx = SNAME("ange_unified_gi");
 	if ((!screen_trace && !radiance) || !depth_valid || (radiance && !prev_tex_ok) || p_rb.is_null()) {
+		flush_world_probes();
 		if (!screen_trace && !radiance && p_rb.is_valid() && p_rb->has_texture(ctx, SNAME("depth_0"))) {
 			p_rb->clear_context(ctx);
 			r_screen_history.cache.clear();
@@ -618,12 +644,18 @@ void RealtimeHybridGI::update_world_and_screen_probes(
 	sp.uv_to_view_sb[3] = uv_by;
 	for (int32_t l = 0; l < 5; l++) {
 		const Size2i extent = rc.mip_extents[l];
-		const float msx = uv_sx / float(MAX(1, extent.x));
-		const float msy = uv_sy / float(MAX(1, extent.y));
+		const int32_t ex = MAX(1, extent.x);
+		const int32_t ey = MAX(1, extent.y);
+		const float msx = uv_sx / float(ex);
+		const float msy = uv_sy / float(ey);
 		sp.mip_sb[l][0] = msx;
 		sp.mip_sb[l][1] = msy;
 		sp.mip_sb[l][2] = uv_bx + 0.5f * msx;
 		sp.mip_sb[l][3] = uv_by + 0.5f * msy;
+		sp.mip_size_hi[l][0] = ex;
+		sp.mip_size_hi[l][1] = ey;
+		sp.mip_size_hi[l][2] = ex - 1;
+		sp.mip_size_hi[l][3] = ey - 1;
 	}
 	sp.radius = CLAMP(p_ssao_radius * 1.6f, 0.4f, 4.0f);
 	sp.feedback_gain = p_quality.screen_bounce ? 0.65f : 0.0f;
@@ -672,6 +704,7 @@ void RealtimeHybridGI::update_world_and_screen_probes(
 	};
 	int ready_depth = 0;
 	int guide_done = 0;
+	flush_world_probes();
 	// Fuse pairs of mip reductions in 16x16 (17x17 odd-tail-safe) LDS passes, interleave
 	// completed depth mips' surface-guide passes into the next wave's ComputeList, and
 	// fuse the final odd mip's guide generation directly into pyramid mode 4 (-1 GPU barrier).

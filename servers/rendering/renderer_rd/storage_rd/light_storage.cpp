@@ -214,7 +214,10 @@ void LightStorage::light_set_color(RID p_light, const Color &p_color) {
 	Light *light = light_owner.get_or_null(p_light);
 	ERR_FAIL_NULL(light);
 
-	light->color = p_color;
+	if (light->color != p_color) {
+		light->color = p_color;
+		RendererUtilities::bump_gi_scene_mutation_epoch();
+	}
 }
 
 void LightStorage::light_set_param(RID p_light, RSE::LightParam p_param, float p_value) {
@@ -225,6 +228,7 @@ void LightStorage::light_set_param(RID p_light, RSE::LightParam p_param, float p
 	if (light->param[p_param] == p_value) {
 		return;
 	}
+	RendererUtilities::bump_gi_scene_mutation_epoch();
 
 	switch (p_param) {
 		case RSE::LIGHT_PARAM_RANGE:
@@ -255,6 +259,9 @@ void LightStorage::light_set_param(RID p_light, RSE::LightParam p_param, float p
 void LightStorage::light_set_shadow(RID p_light, bool p_enabled) {
 	Light *light = light_owner.get_or_null(p_light);
 	ERR_FAIL_NULL(light);
+	if (light->shadow != p_enabled) {
+		RendererUtilities::bump_gi_scene_mutation_epoch();
+	}
 	light->shadow = p_enabled;
 
 	light->version++;
@@ -269,6 +276,7 @@ void LightStorage::light_set_projector(RID p_light, RID p_texture) {
 	if (light->projector == p_texture) {
 		return;
 	}
+	RendererUtilities::bump_gi_scene_mutation_epoch();
 
 	ERR_FAIL_COND(p_texture.is_valid() && !texture_storage->owns_texture(p_texture));
 
@@ -290,13 +298,19 @@ void LightStorage::light_set_negative(RID p_light, bool p_enable) {
 	Light *light = light_owner.get_or_null(p_light);
 	ERR_FAIL_NULL(light);
 
-	light->negative = p_enable;
+	if (light->negative != p_enable) {
+		light->negative = p_enable;
+		RendererUtilities::bump_gi_scene_mutation_epoch();
+	}
 }
 
 void LightStorage::light_set_cull_mask(RID p_light, uint32_t p_mask) {
 	Light *light = light_owner.get_or_null(p_light);
 	ERR_FAIL_NULL(light);
 
+	if (light->cull_mask != p_mask) {
+		RendererUtilities::bump_gi_scene_mutation_epoch();
+	}
 	light->cull_mask = p_mask;
 
 	light->version++;
@@ -344,6 +358,9 @@ void LightStorage::light_set_bake_mode(RID p_light, RSE::LightBakeMode p_bake_mo
 	Light *light = light_owner.get_or_null(p_light);
 	ERR_FAIL_NULL(light);
 
+	if (light->bake_mode != p_bake_mode) {
+		RendererUtilities::bump_gi_scene_mutation_epoch();
+	}
 	light->bake_mode = p_bake_mode;
 
 	light->version++;
@@ -412,7 +429,10 @@ void LightStorage::light_directional_set_sky_mode(RID p_light, RSE::LightDirecti
 	Light *light = light_owner.get_or_null(p_light);
 	ERR_FAIL_NULL(light);
 
-	light->directional_sky_mode = p_mode;
+	if (light->directional_sky_mode != p_mode) {
+		light->directional_sky_mode = p_mode;
+		RendererUtilities::bump_gi_scene_mutation_epoch();
+	}
 }
 
 RSE::LightDirectionalSkyMode LightStorage::light_directional_get_sky_mode(RID p_light) const {
@@ -431,7 +451,11 @@ RSE::LightDirectionalShadowMode LightStorage::light_directional_get_shadow_mode(
 
 void LightStorage::light_area_set_size(RID p_light, const Vector2 &p_size) {
 	Light *light = light_owner.get_or_null(p_light);
-	light->area_size = p_size.maxf(0.0f);
+	const Vector2 new_size = p_size.maxf(0.0f);
+	if (light->area_size != new_size) {
+		RendererUtilities::bump_gi_scene_mutation_epoch();
+	}
+	light->area_size = new_size;
 	// The range in which objects are illuminated change, so the z-range of the shadow map needs to adjust accordingly.
 	light->version++;
 	light->dependency.changed_notify(Dependency::DEPENDENCY_CHANGED_LIGHT);
@@ -443,7 +467,10 @@ Vector2 LightStorage::light_area_get_size(RID p_light) const {
 
 void LightStorage::light_area_set_normalize_energy(RID p_light, bool p_enabled) {
 	Light *light = light_owner.get_or_null(p_light);
-	light->area_normalize_energy = p_enabled;
+	if (light->area_normalize_energy != p_enabled) {
+		light->area_normalize_energy = p_enabled;
+		RendererUtilities::bump_gi_scene_mutation_epoch();
+	}
 }
 bool LightStorage::light_area_get_normalize_energy(RID p_light) const {
 	const Light *light = light_owner.get_or_null(p_light);
@@ -598,7 +625,10 @@ void LightStorage::light_instance_set_transform(RID p_light_instance, const Tran
 	LightInstance *light_instance = light_instance_owner.get_or_null(p_light_instance);
 	ERR_FAIL_NULL(light_instance);
 
-	light_instance->transform = p_transform;
+	if (light_instance->transform != p_transform) {
+		light_instance->transform = p_transform;
+		RendererUtilities::bump_gi_scene_mutation_epoch();
+	}
 }
 
 void LightStorage::light_instance_set_aabb(RID p_light_instance, const AABB &p_aabb) {

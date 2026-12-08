@@ -99,17 +99,8 @@ bool height_fog_eval_tau(HeightFogData fog, vec3 origin, vec3 ray, float distanc
 	return false;
 }
 
-// Returns accumulated in-scattering L and transmittance T. Optional capture
-// scattering is disabled by the caller for every reflection capture view.
-vec4 height_fog_integrate(HeightFogData fog, vec3 origin, vec3 ray, float distance_to_surface, bool infinite_ray, vec3 capture_color, bool capture_ready) {
-	if (fog.control.w == 0.0 || fog.control.x == 0.0) {
-		return vec4(0.0, 0.0, 0.0, 1.0);
-	}
-	float tau;
-	float log_tau;
-	bool direct_tau = height_fog_eval_tau(fog, origin, ray, distance_to_surface, infinite_ray, tau, log_tau);
-	float raw_transmittance = exp2(-tau * 1.44269504089);
-	float transmittance = max(raw_transmittance, 1.0 - fog.control.x);
+// Integrates height fog scattering from pre-evaluated optical depth and transmittance.
+vec4 height_fog_integrate_from_tau(HeightFogData fog, vec3 ray, float distance_to_surface, bool infinite_ray, vec3 capture_color, bool capture_ready, float tau, float log_tau, bool direct_tau, float raw_transmittance, float transmittance) {
 	float strength = capture_ready ? fog.source.w : 0.0;
 	vec3 source = mix(fog.source.rgb, capture_color, strength);
 	vec3 scattering = source * (1.0 - transmittance);
@@ -155,6 +146,20 @@ vec4 height_fog_integrate(HeightFogData fog, vec3 origin, vec3 ray, float distan
 		scattering += directional * directional_opacity * (1.0 / (4.0 * 3.141592653589793));
 	}
 	return vec4(scattering, transmittance);
+}
+
+// Returns accumulated in-scattering L and transmittance T. Optional capture
+// scattering is disabled by the caller for every reflection capture view.
+vec4 height_fog_integrate(HeightFogData fog, vec3 origin, vec3 ray, float distance_to_surface, bool infinite_ray, vec3 capture_color, bool capture_ready) {
+	if (fog.control.w == 0.0 || fog.control.x == 0.0) {
+		return vec4(0.0, 0.0, 0.0, 1.0);
+	}
+	float tau;
+	float log_tau;
+	bool direct_tau = height_fog_eval_tau(fog, origin, ray, distance_to_surface, infinite_ray, tau, log_tau);
+	float raw_transmittance = exp2(-tau * 1.44269504089);
+	float transmittance = max(raw_transmittance, 1.0 - fog.control.x);
+	return height_fog_integrate_from_tau(fog, ray, distance_to_surface, infinite_ray, capture_color, capture_ready, tau, log_tau, direct_tau, raw_transmittance, transmittance);
 }
 
 // Transmittance-only fast path for G-buffer emission attenuation (identical to height_fog_integrate().a

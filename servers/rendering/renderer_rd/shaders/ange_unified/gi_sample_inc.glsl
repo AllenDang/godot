@@ -144,14 +144,13 @@ bool ange_sample_gi_cascade(int cascade, vec3 world_pos, vec3 world_normal, bool
 
 // Reproject into the source raster. All channels use the same bilinear/depth
 // weights, with confidence falling continuously at disocclusions and screen edges.
-vec4 ange_sample_screen_gi_bilateral(vec3 world_pos, out vec4 bent, out float confidence) {
+vec4 ange_sample_screen_gi_bilateral_clip(vec3 world_pos, vec4 clip, out vec4 bent, out float confidence) {
 	vec4 neutral = vec4(0.0, 0.0, 0.0, 1.0);
 	bent = vec4(0.0, 1.0, 0.0, 1.0);
 	confidence = 0.0;
 	if (!ange_screen_gi_enabled()) {
 		return neutral;
 	}
-	vec4 clip = ange_unified.prev_view_proj * vec4(world_pos, 1.0);
 	float expected = (ange_unified.prev_camera_origin_ortho.w > 0.5) ? dot(ange_unified.prev_view_depth_row, vec4(world_pos, 1.0)) : clip.w;
 	if (clip.w <= 0.0 || expected <= 0.0 || clip.z < 0.0 || clip.z > clip.w) {
 		return neutral;
@@ -230,8 +229,19 @@ vec4 ange_sample_screen_gi_bilateral(vec3 world_pos, out vec4 bent, out float co
 	return mix(neutral, gi_sum * inv_total, confidence);
 }
 
-void ange_evaluate_hybrid_gi(
+vec4 ange_sample_screen_gi_bilateral(vec3 world_pos, out vec4 bent, out float confidence) {
+	if (!ange_screen_gi_enabled()) {
+		bent = vec4(0.0, 1.0, 0.0, 1.0);
+		confidence = 0.0;
+		return vec4(0.0, 0.0, 0.0, 1.0);
+	}
+	return ange_sample_screen_gi_bilateral_clip(world_pos, ange_unified.prev_view_proj * vec4(world_pos, 1.0), bent, confidence);
+}
+
+void ange_evaluate_hybrid_gi_clip(
 		vec3 world_pos,
+		bool have_prev_clip,
+		vec4 prev_clip_pos,
 		vec3 world_normal,
 		float material_ao,
 		float capsule_ao,
@@ -247,7 +257,9 @@ void ange_evaluate_hybrid_gi(
 	r_aperture = vec4(0.0);
 	vec4 screen_bent;
 	float confidence;
-	vec4 sr = ange_sample_screen_gi_bilateral(world_pos, screen_bent, confidence);
+	vec4 sr = have_prev_clip
+			? ange_sample_screen_gi_bilateral_clip(world_pos, prev_clip_pos, screen_bent, confidence)
+			: ange_sample_screen_gi_bilateral(world_pos, screen_bent, confidence);
 	vec3 screen_bounce = sr.rgb;
 	float screen_ao = clamp(1.0 - ange_unified.gi_params0.z * (1.0 - sr.a), 0.04, 1.0);
 
@@ -386,9 +398,27 @@ void ange_evaluate_hybrid_gi(
 		out float r_sky_visibility,
 		out float r_combined_scalar_ao,
 		out vec4 r_aperture,
+		out vec4 r_rough_surface,
+		out vec3 r_colored_ao) {
+	ange_evaluate_hybrid_gi_clip(world_pos, false, vec4(0.0), world_normal, material_ao, capsule_ao, surface_albedo,
+			r_diffuse_gi_irradiance, r_world_bent_normal, r_sky_visibility, r_combined_scalar_ao,
+			r_aperture, r_rough_surface, r_colored_ao);
+}
+
+void ange_evaluate_hybrid_gi(
+		vec3 world_pos,
+		vec3 world_normal,
+		float material_ao,
+		float capsule_ao,
+		vec3 surface_albedo,
+		out vec3 r_diffuse_gi_irradiance,
+		out vec3 r_world_bent_normal,
+		out float r_sky_visibility,
+		out float r_combined_scalar_ao,
+		out vec4 r_aperture,
 		out vec4 r_rough_surface) {
 	vec3 unused_colored_ao;
-	ange_evaluate_hybrid_gi(world_pos, world_normal, material_ao, capsule_ao, surface_albedo,
+	ange_evaluate_hybrid_gi_clip(world_pos, false, vec4(0.0), world_normal, material_ao, capsule_ao, surface_albedo,
 			r_diffuse_gi_irradiance, r_world_bent_normal, r_sky_visibility, r_combined_scalar_ao,
 			r_aperture, r_rough_surface, unused_colored_ao);
 }

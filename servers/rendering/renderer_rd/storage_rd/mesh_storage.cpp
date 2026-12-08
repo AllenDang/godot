@@ -265,6 +265,7 @@ void MeshStorage::mesh_add_surface(RID p_mesh, const RenderingServerTypes::Surfa
 	ERR_FAIL_NULL(mesh);
 
 	ERR_FAIL_COND(mesh->surface_count == RSE::MAX_MESH_SURFACES);
+	RendererUtilities::bump_gi_scene_mutation_epoch();
 
 #ifdef DEBUG_ENABLED
 	//do a validation, to catch errors first
@@ -579,6 +580,7 @@ void MeshStorage::mesh_surface_update_vertex_region(RID p_mesh, int p_surface, i
 	const uint8_t *r = p_data.ptr();
 
 	RD::get_singleton()->buffer_update(mesh->surfaces[p_surface]->vertex_buffer, p_offset, data_size, r);
+	RendererUtilities::bump_gi_scene_mutation_epoch();
 }
 
 void MeshStorage::mesh_surface_update_attribute_region(RID p_mesh, int p_surface, int p_offset, const Vector<uint8_t> &p_data) {
@@ -592,6 +594,7 @@ void MeshStorage::mesh_surface_update_attribute_region(RID p_mesh, int p_surface
 	const uint8_t *r = p_data.ptr();
 
 	RD::get_singleton()->buffer_update(mesh->surfaces[p_surface]->attribute_buffer, p_offset, data_size, r);
+	RendererUtilities::bump_gi_scene_mutation_epoch();
 }
 
 void MeshStorage::mesh_surface_update_skin_region(RID p_mesh, int p_surface, int p_offset, const Vector<uint8_t> &p_data) {
@@ -605,6 +608,7 @@ void MeshStorage::mesh_surface_update_skin_region(RID p_mesh, int p_surface, int
 	const uint8_t *r = p_data.ptr();
 
 	RD::get_singleton()->buffer_update(mesh->surfaces[p_surface]->skin_buffer, p_offset, data_size, r);
+	RendererUtilities::bump_gi_scene_mutation_epoch();
 }
 
 void RendererRD::MeshStorage::mesh_surface_update_index_region(RID p_mesh, int p_surface, int p_offset, const Vector<uint8_t> &p_data) {
@@ -624,6 +628,9 @@ void MeshStorage::mesh_surface_set_material(RID p_mesh, int p_surface, RID p_mat
 	Mesh *mesh = mesh_owner.get_or_null(p_mesh);
 	ERR_FAIL_NULL(mesh);
 	ERR_FAIL_UNSIGNED_INDEX((uint32_t)p_surface, mesh->surface_count);
+	if (mesh->surfaces[p_surface]->material != p_material) {
+		RendererUtilities::bump_gi_scene_mutation_epoch();
+	}
 	mesh->surfaces[p_surface]->material = p_material;
 
 	mesh->dependency.changed_notify(Dependency::DEPENDENCY_CHANGED_MATERIAL);
@@ -872,6 +879,9 @@ void MeshStorage::mesh_clear(RID p_mesh) {
 
 	for (uint32_t i = 0; i < mesh->surface_count; i++) {
 		_mesh_surface_clear(mesh, i);
+	}
+	if (mesh->surface_count > 0) {
+		RendererUtilities::bump_gi_scene_mutation_epoch();
 	}
 	if (mesh->surfaces) {
 		memfree(mesh->surfaces);
@@ -1551,6 +1561,9 @@ void MeshStorage::_multimesh_allocate_data(RID p_multimesh, int p_instances, RSE
 	if (multimesh->instances == p_instances && multimesh->xform_format == p_transform_format && multimesh->uses_colors == p_use_colors && multimesh->uses_custom_data == p_use_custom_data) {
 		return;
 	}
+	if (p_transform_format == RSE::MULTIMESH_TRANSFORM_3D || multimesh->xform_format == RSE::MULTIMESH_TRANSFORM_3D) {
+		RendererUtilities::bump_gi_scene_mutation_epoch();
+	}
 
 	if (multimesh->buffer.is_valid()) {
 		RD::get_singleton()->free_rid(multimesh->buffer);
@@ -1888,6 +1901,9 @@ void MeshStorage::_multimesh_instance_set_transform(RID p_multimesh, int p_index
 	ERR_FAIL_INDEX(p_index, multimesh->instances);
 	ERR_FAIL_COND(multimesh->xform_format != RSE::MULTIMESH_TRANSFORM_3D);
 
+	if (multimesh->xform_format == RSE::MULTIMESH_TRANSFORM_3D) {
+		RendererUtilities::bump_gi_scene_mutation_epoch();
+	}
 	_multimesh_make_local(multimesh);
 
 	bool uses_motion_vectors = (RSG::viewport->get_num_viewports_with_motion_vectors() > 0) || (RendererCompositorStorage::get_singleton()->get_num_compositor_effects_with_motion_vectors() > 0);
@@ -1967,6 +1983,9 @@ void MeshStorage::_multimesh_instance_set_color(RID p_multimesh, int p_index, co
 	}
 
 	_multimesh_mark_dirty(multimesh, p_index, false);
+	if (multimesh->xform_format == RSE::MULTIMESH_TRANSFORM_3D) {
+		RendererUtilities::bump_gi_scene_mutation_epoch();
+	}
 }
 
 void MeshStorage::_multimesh_instance_set_custom_data(RID p_multimesh, int p_index, const Color &p_color) {
@@ -2112,6 +2131,9 @@ void MeshStorage::_multimesh_set_buffer(RID p_multimesh, const Vector<float> &p_
 	MultiMesh *multimesh = multimesh_owner.get_or_null(p_multimesh);
 	ERR_FAIL_NULL(multimesh);
 	ERR_FAIL_COND(p_buffer.size() != (multimesh->instances * (int)multimesh->stride_cache));
+	if (multimesh->xform_format == RSE::MULTIMESH_TRANSFORM_3D) {
+		RendererUtilities::bump_gi_scene_mutation_epoch();
+	}
 
 	bool used_motion_vectors = multimesh->motion_vectors_enabled;
 	bool uses_motion_vectors = (RSG::viewport->get_num_viewports_with_motion_vectors() > 0) || (RendererCompositorStorage::get_singleton()->get_num_compositor_effects_with_motion_vectors() > 0);

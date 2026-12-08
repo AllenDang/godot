@@ -18,6 +18,7 @@ layout(set = 0, binding = 4, std140) uniform ScreenGiParams {
 	int padding;
 	vec4 uv_to_view_sb;
 	vec4 mip_sb[5];
+	ivec4 mip_size_hi[5];
 } params;
 
 const float SKY_DEPTH = 1e6;

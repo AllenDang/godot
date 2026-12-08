@@ -582,6 +582,9 @@ void RendererSceneCull::instance_set_base(RID p_instance, RID p_base) {
 	ERR_FAIL_NULL(instance);
 
 	Scenario *scenario = instance->scenario;
+	if (scenario != nullptr && instance->base != p_base) {
+		RendererUtilities::bump_gi_scene_mutation_epoch();
+	}
 
 	if (instance->base_type != RSE::INSTANCE_NONE) {
 		//free anything related to that base
@@ -824,6 +827,11 @@ void RendererSceneCull::instance_set_scenario(RID p_instance, RID p_scenario) {
 	Instance *instance = instance_owner.get_or_null(p_instance);
 	ERR_FAIL_NULL(instance);
 
+	if ((instance->scenario != nullptr || p_scenario.is_valid()) &&
+			((1u << instance->base_type) & (RSE::INSTANCE_GEOMETRY_MASK | (1u << RSE::INSTANCE_LIGHT)))) {
+		RendererUtilities::bump_gi_scene_mutation_epoch();
+	}
+
 	if (instance->scenario) {
 		instance->scenario->instances.remove(&instance->scenario_item);
 
@@ -936,6 +944,9 @@ void RendererSceneCull::instance_set_layer_mask(RID p_instance, uint32_t p_mask)
 	}
 
 	instance->layer_mask = p_mask;
+	if (instance->scenario != nullptr && ((1u << instance->base_type) & (RSE::INSTANCE_GEOMETRY_MASK | (1u << RSE::INSTANCE_LIGHT)))) {
+		RendererUtilities::bump_gi_scene_mutation_epoch();
+	}
 	if (instance->scenario && instance->array_index >= 0) {
 		instance->scenario->instance_data[instance->array_index].layer_mask = p_mask;
 	}
@@ -1001,6 +1012,9 @@ void RendererSceneCull::instance_set_transform(RID p_instance, const Transform3D
 
 #endif
 	instance->transform = p_transform;
+	if (instance->scenario != nullptr && ((1u << instance->base_type) & (RSE::INSTANCE_GEOMETRY_MASK | (1u << RSE::INSTANCE_LIGHT)))) {
+		RendererUtilities::bump_gi_scene_mutation_epoch();
+	}
 	_instance_queue_update(instance, true);
 }
 
@@ -1037,6 +1051,9 @@ void RendererSceneCull::instance_set_surface_override_material(RID p_instance, i
 
 	ERR_FAIL_INDEX(p_surface, instance->materials.size());
 
+	if (instance->materials[p_surface] != p_material) {
+		RendererUtilities::bump_gi_scene_mutation_epoch();
+	}
 	instance->materials.write[p_surface] = p_material;
 
 	_instance_queue_update(instance, false, true);
@@ -1051,6 +1068,9 @@ void RendererSceneCull::instance_set_visible(RID p_instance, bool p_visible) {
 	}
 
 	instance->visible = p_visible;
+	if (instance->scenario != nullptr && ((1u << instance->base_type) & (RSE::INSTANCE_GEOMETRY_MASK | (1u << RSE::INSTANCE_LIGHT)))) {
+		RendererUtilities::bump_gi_scene_mutation_epoch();
+	}
 
 	if (p_visible) {
 		if (instance->scenario != nullptr) {
@@ -1352,6 +1372,9 @@ void RendererSceneCull::instance_geometry_set_material_override(RID p_instance, 
 	Instance *instance = instance_owner.get_or_null(p_instance);
 	ERR_FAIL_NULL(instance);
 
+	if (instance->material_override != p_material) {
+		RendererUtilities::bump_gi_scene_mutation_epoch();
+	}
 	instance->material_override = p_material;
 	_instance_queue_update(instance, false, true);
 
@@ -1566,6 +1589,9 @@ void RendererSceneCull::instance_geometry_set_shader_parameter(RID p_instance, c
 	Instance *instance = instance_owner.get_or_null(p_instance);
 	ERR_FAIL_NULL(instance);
 
+	if (instance->instance_uniforms.get(p_parameter) != p_value) {
+		RendererUtilities::bump_gi_scene_mutation_epoch();
+	}
 	instance->instance_uniforms.set(instance->self, p_parameter, p_value);
 }
 

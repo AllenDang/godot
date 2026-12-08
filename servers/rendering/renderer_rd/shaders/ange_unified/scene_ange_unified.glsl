@@ -1288,7 +1288,11 @@ void main() {
 #endif
 
 #ifdef NORMAL_USED
+#if defined(MODE_GBUFFER) && defined(NORMAL_MAP_USED)
+	hvec3 raw_geo_normal = normal;
+#else
 	hvec3 geo_normal = normalize(normal);
+#endif
 #endif
 
 #ifdef LIGHT_TRANSMITTANCE_USED
@@ -1444,10 +1448,13 @@ void main() {
 
 #if defined(MODE_GBUFFER)
 	// Subpass 0: Apply Decals + Geometric Specular AA + Pack 96-bit On-Chip G-Buffer!
-	vec3 vertex_ddx_gb = dFdx(vertex);
-	vec3 vertex_ddy_gb = dFdy(vertex);
 	uint decal_count_gb = sc_decals(8);
 	if (decal_count_gb > 0u) {
+		vec3 vertex_ddx_gb = dFdx(vertex);
+		vec3 vertex_ddy_gb = dFdy(vertex);
+#if defined(NORMAL_USED) && defined(NORMAL_MAP_USED)
+		hvec3 geo_normal = normalize(raw_geo_normal);
+#endif
 		uvec2 decal_indices_gb = instances.data[draw_call.instance_index].decals;
 		for (uint i = 0; i < decal_count_gb; i++) {
 			uint decal_index = (i > 3) ? ((decal_indices_gb.y >> ((i - 4) * 8)) & 0xFF) : ((decal_indices_gb.x >> (i * 8)) & 0xFF);

@@ -93,19 +93,15 @@ void main() {
 			uint h1 = hits.texels[base + uint(i * 2 + 1) * group_size];
 			backfaces += uint(h0 == BACKFACE) + uint(h1 == BACKFACE);
 
-			vec3 inc0 = vec3(0.0);
-			vec3 inc1 = vec3(0.0);
-			if (h0 < BACKFACE) {
-				inc0 = texelFetch(lit_faces, ivec3(h0 & 255u, (h0 >> 8u) & 255u, h0 >> 16u), 0).rgb;
-			}
-			if (h1 < BACKFACE) {
-				inc1 = texelFetch(lit_faces, ivec3(h1 & 255u, (h1 >> 8u) & 255u, h1 >> 16u), 0).rgb;
-			}
-			for (int k = 0; k < 3; k++) {
-				bool positive = axis[k] >= 0.0;
-				float wk = a_abs[k];
-				sum[2 * k].rgb += (positive ? inc0 : inc1) * wk;
-				sum[2 * k + 1].rgb += (positive ? inc1 : inc0) * wk;
+			if (h0 < BACKFACE || h1 < BACKFACE) {
+				vec3 inc0 = h0 < BACKFACE ? texelFetch(lit_faces, ivec3(h0 & 255u, (h0 >> 8u) & 255u, h0 >> 16u), 0).rgb : vec3(0.0);
+				vec3 inc1 = h1 < BACKFACE ? texelFetch(lit_faces, ivec3(h1 & 255u, (h1 >> 8u) & 255u, h1 >> 16u), 0).rgb : vec3(0.0);
+				for (int k = 0; k < 3; k++) {
+					bool positive = axis[k] >= 0.0;
+					float wk = a_abs[k];
+					sum[2 * k].rgb += (positive ? inc0 : inc1) * wk;
+					sum[2 * k + 1].rgb += (positive ? inc1 : inc0) * wk;
+				}
 			}
 		}
 	}

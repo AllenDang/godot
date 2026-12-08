@@ -59,6 +59,8 @@ class WorldVoxelGI {
 	RID scenario, environment;
 	uint32_t layers = 0;
 	uint64_t last_refresh = 0;
+	uint64_t building_gi_epoch = 0;
+	uint64_t published_gi_epoch = 0;
 	bool valid = false;
 	bool default_reflections = false;
 	uint32_t default_rays = 32;

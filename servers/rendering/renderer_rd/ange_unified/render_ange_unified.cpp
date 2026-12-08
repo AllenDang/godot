@@ -357,14 +357,10 @@ RID RenderAngeUnified::RenderBufferDataAngeUnified::get_main_multipass_fb(bool p
 			}
 			pass3.depth_attachment = 5;
 			if (coverage_resolve) {
-				// Shaded Flora consumes SceneColor. Invalidate its underlying G-buffer
-				// sample while preserving the other tile inputs for deferred lighting.
-				const int material_attachment = textures.find(gbuf2);
-				pass3.color_attachments.push_back(material_attachment);
+				// Hardware Early-Stencil ((S & 0x80) == 0) in Tile Lighting culls covered Flora quads
+				// before FS launch, so preserve all G-buffer inputs without a dead 3rd MRT write to gbuf2.
 				for (int attachment : pass1.input_attachments) {
-					if (attachment != material_attachment) {
-						pass3.preserve_attachments.push_back(attachment);
-					}
+					pass3.preserve_attachments.push_back(attachment);
 				}
 			}
 			passes.push_back(pass3);
@@ -1488,7 +1484,7 @@ RenderAngeUnified::TileLightFeatures RenderAngeUnified::_build_unified_lighting_
 				active_ubo_cpu.gi_params0[0] = world_probe_gain;
 			}
 		}
-		rd->buffer_update(unified_params_ubo, 0, sizeof(AngeUnifiedParamsUBO), &active_ubo_cpu);
+		RD::get_singleton()->buffer_update(unified_params_ubo, 0, sizeof(AngeUnifiedParamsUBO), &active_ubo_cpu);
 		return {};
 	}
 
@@ -1711,7 +1707,17 @@ RenderAngeUnified::TileLightFeatures RenderAngeUnified::_build_unified_lighting_
 			(!quality.world_bounce ? 8 : 0) | (!quality.voxel_visibility ? 16 : 0) | (!quality.contact_shadows ? 32 : 0));
 	world_probe_gain = quality.world_bounce ? active_ubo_cpu.gi_params0[0] : 0.0f;
 
-	rd->buffer_update(unified_params_ubo, 0, sizeof(AngeUnifiedParamsUBO), &active_ubo_cpu);
+	if (primary_sun_instance.is_valid()) {
+		const float *m = active_ubo_cpu.prev_view_proj;
+		for (int j = 0; j < 4; j++) {
+			active_ubo_cpu.primary_sun_prev_clip_dir[j] =
+					m[0 * 4 + j] * sun_dir_to_light.x +
+					m[1 * 4 + j] * sun_dir_to_light.y +
+					m[2 * 4 + j] * sun_dir_to_light.z;
+		}
+	}
+
+	RD::get_singleton()->buffer_update(unified_params_ubo, 0, sizeof(AngeUnifiedParamsUBO), &active_ubo_cpu);
 	return lights;
 }
 
@@ -3425,12 +3431,13 @@ void RenderAngeUnified::_render_list_with_draw_list(RenderListParameters *p_para
 
 template <RenderAngeUnified::PassMode p_pass_mode>
 void RenderAngeUnified::_render_list_template(RenderingDevice::DrawListID p_draw_list, RenderingDevice::FramebufferFormatID p_framebuffer_format, RenderListParameters *p_params, uint32_t p_from_element, uint32_t p_to_element) {
+	RD *rd = RD::get_singleton();
 	RendererRD::MeshStorage *mesh_storage = RendererRD::MeshStorage::get_singleton();
 	RendererRD::ParticlesStorage *particles_storage = RendererRD::ParticlesStorage::get_singleton();
 
-	RD::get_singleton()->draw_list_bind_uniform_set(p_draw_list, render_base_uniform_set, SCENE_UNIFORM_SET);
-	RD::get_singleton()->draw_list_bind_uniform_set(p_draw_list, p_params->render_pass_uniform_set, RENDER_PASS_UNIFORM_SET);
-	RD::get_singleton()->draw_list_bind_uniform_set(p_draw_list, scene_shader.default_vec4_xform_uniform_set, TRANSFORMS_UNIFORM_SET);
+	rd->draw_list_bind_uniform_set(p_draw_list, render_base_uniform_set, SCENE_UNIFORM_SET);
+	rd->draw_list_bind_uniform_set(p_draw_list, p_params->render_pass_uniform_set, RENDER_PASS_UNIFORM_SET);
+	rd->draw_list_bind_uniform_set(p_draw_list, scene_shader.default_vec4_xform_uniform_set, TRANSFORMS_UNIFORM_SET);
 
 	RID prev_material_uniform_set;
 	RID prev_vertex_array_rd;
@@ -3697,25 +3704,25 @@ void RenderAngeUnified::_render_list_template(RenderingDevice::DrawListID p_draw
 		if (pipeline_valid) {
 			index_array_rd = emulate_point_size ? RID() : mesh_storage->mesh_surface_get_index_array(mesh_surface, element_info.lod_index);
 			if (prev_vertex_array_rd != vertex_array_rd) {
-				RD::get_singleton()->draw_list_bind_vertex_array(p_draw_list, vertex_array_rd);
+				rd->draw_list_bind_vertex_array(p_draw_list, vertex_array_rd);
 				prev_vertex_array_rd = vertex_array_rd;
 			}
 			if (prev_index_array_rd != index_array_rd) {
 				if (index_array_rd.is_valid()) {
-					RD::get_singleton()->draw_list_bind_index_array(p_draw_list, index_array_rd);
+					rd->draw_list_bind_index_array(p_draw_list, index_array_rd);
 				}
 				prev_index_array_rd = index_array_rd;
 			}
 			if (pipeline_rd.is_valid()) {
-				RD::get_singleton()->draw_list_bind_render_pipeline(p_draw_list, pipeline_rd);
+				rd->draw_list_bind_render_pipeline(p_draw_list, pipeline_rd);
 			}
 			if (xforms_uniform_set.is_valid() && prev_xforms_uniform_set != xforms_uniform_set) {
-				RD::get_singleton()->draw_list_bind_uniform_set(p_draw_list, xforms_uniform_set, TRANSFORMS_UNIFORM_SET);
+				rd->draw_list_bind_uniform_set(p_draw_list, xforms_uniform_set, TRANSFORMS_UNIFORM_SET);
 				prev_xforms_uniform_set = xforms_uniform_set;
 			}
 			if (material_uniform_set != prev_material_uniform_set) {
-				if (material_uniform_set.is_valid() && RD::get_singleton()->uniform_set_is_valid(material_uniform_set)) {
-					RD::get_singleton()->draw_list_bind_uniform_set(p_draw_list, material_uniform_set, MATERIAL_UNIFORM_SET);
+				if (material_uniform_set.is_valid() && rd->uniform_set_is_valid(material_uniform_set)) {
+					rd->draw_list_bind_uniform_set(p_draw_list, material_uniform_set, MATERIAL_UNIFORM_SET);
 				}
 				prev_material_uniform_set = material_uniform_set;
 			}
@@ -3738,7 +3745,7 @@ void RenderAngeUnified::_render_list_template(RenderingDevice::DrawListID p_draw
 			} else {
 				pc_size = sizeof(SceneState::PushConstant) - sizeof(SceneState::PushConstantUbershader);
 			}
-			RD::get_singleton()->draw_list_set_push_constant(p_draw_list, &push_constant, pc_size);
+			rd->draw_list_set_push_constant(p_draw_list, &push_constant, pc_size);
 
 			uint32_t instance_count = surf->owner->instance_count > 1 ? surf->owner->instance_count : 1;
 			if (surf->flags & GeometryInstanceSurfaceDataCache::FLAG_USES_PARTICLE_TRAILS) {
@@ -3747,11 +3754,11 @@ void RenderAngeUnified::_render_list_template(RenderingDevice::DrawListID p_draw
 
 			bool indirect = bool(surf->owner->base_flags & INSTANCE_DATA_FLAG_MULTIMESH_INDIRECT);
 			if (emulate_point_size) {
-				RD::get_singleton()->draw_list_draw(p_draw_list, false, mesh_storage->mesh_surface_get_vertex_count(mesh_surface), instance_count * 6);
+				rd->draw_list_draw(p_draw_list, false, mesh_storage->mesh_surface_get_vertex_count(mesh_surface), instance_count * 6);
 			} else if (indirect) {
-				RD::get_singleton()->draw_list_draw_indirect(p_draw_list, index_array_rd.is_valid(), mesh_storage->_multimesh_get_command_buffer_rd_rid(surf->owner->data->base), surf->surface_index * sizeof(uint32_t) * mesh_storage->INDIRECT_MULTIMESH_COMMAND_STRIDE, 1, 0);
+				rd->draw_list_draw_indirect(p_draw_list, index_array_rd.is_valid(), mesh_storage->_multimesh_get_command_buffer_rd_rid(surf->owner->data->base), surf->surface_index * sizeof(uint32_t) * mesh_storage->INDIRECT_MULTIMESH_COMMAND_STRIDE, 1, 0);
 			} else {
-				RD::get_singleton()->draw_list_draw(p_draw_list, index_array_rd.is_valid(), instance_count);
+				rd->draw_list_draw(p_draw_list, index_array_rd.is_valid(), instance_count);
 			}
 		}
 	}

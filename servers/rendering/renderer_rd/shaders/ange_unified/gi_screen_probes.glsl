@@ -223,15 +223,14 @@ void main() {
 			float step_r = radius * t * t + footprint;
 			vec2 offset = axis_uv_pm * step_r;
 			int lod = clamp(int(floatBitsToUint(max(px_per_meter * step_r, 4.0)) >> 23u) - 129, 0, params.max_lod);
-			ivec2 mip_size = max(size >> lod, ivec2(1));
+			ivec4 msh = params.mip_size_hi[lod];
 			// Issue both independent depth reads unconditionally in one basic block so Adreno overlaps both TP requests.
 			vec2 uv0 = uv + offset;
 			vec2 uv1 = uv - offset;
 			bool in0 = all(greaterThanEqual(uv0, vec2(0.0))) && all(lessThan(uv0, vec2(1.0)));
 			bool in1 = all(greaterThanEqual(uv1, vec2(0.0))) && all(lessThan(uv1, vec2(1.0)));
-			ivec2 hi_mip = mip_size - 1;
-			ivec2 q0 = clamp(ivec2(uv0 * vec2(mip_size)), ivec2(0), hi_mip);
-			ivec2 q1 = clamp(ivec2(uv1 * vec2(mip_size)), ivec2(0), hi_mip);
+			ivec2 q0 = clamp(ivec2(uv0 * vec2(msh.xy)), ivec2(0), msh.zw);
+			ivec2 q1 = clamp(ivec2(uv1 * vec2(msh.xy)), ivec2(0), msh.zw);
 			float raw_z0 = texelFetch(linear_depth, q0, lod).r;
 			float raw_z1 = texelFetch(linear_depth, q1, lod).r;
 			float z0 = in0 ? raw_z0 : SKY_DEPTH;
@@ -256,15 +255,21 @@ void main() {
 					continue;
 				}
 				float inv_dist = inversesqrt(dist2);
+				float dv = dot(delta, vec3(view));
+				float h_front = dv * inv_dist;
+				float side_sign = side == 0 ? 1.0 : -1.0;
+				// Bit-exact tangent-plane early-out: h_back <= h_front always, so when h_front <= -side_sign*sn
+				// remap_cosine_fast clamps both endpoints identically, yielding an empty 0-bit sector mask.
+				if (h_front <= -side_sign * sn - 1e-5) {
+					continue;
+				}
 				float dist = dist2 * inv_dist;
 				float uw = clamp(dist * inv_half_radius - 1.0, 0.0, 1.0);
 				float w = 1.0 - uw * uw * (3.0 - 2.0 * uw);
-				float dv = dot(delta, vec3(view));
 				float th = base_thickness * w;
-				float h_front = dv * inv_dist;
 				float h_back = (dv - th) * inversesqrt(max(dist2 + th * (th - 2.0 * dv), 1e-10));
 				vec2 horizons = side == 0 ? vec2(h_front, h_back) : vec2(h_back, h_front);
-				vec2 interval = remap_cosine_fast(horizons, side == 0 ? 1.0 : -1.0, sn, u_pole, c_scale, s_scale);
+				vec2 interval = remap_cosine_fast(horizons, side_sign, sn, u_pole, c_scale, s_scale);
 				uint sector_mask = pack_sector_mask(interval, dither);
 				uint new_bits = sector_mask & ~slice_mask;
 				slice_mask |= sector_mask;

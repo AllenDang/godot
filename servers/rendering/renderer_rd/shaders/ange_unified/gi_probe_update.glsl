@@ -182,10 +182,10 @@ void main() {
 				float max_r_slab = spacing * 4.41;
 				bool use_view_z_precheck = params.slice_update_range.w != 0;
 				float inv_2sp2 = 1.0 / (spacing * spacing * 2.0);
-				vec4 inv_m0 = 2.0 * params.prev_inv_view_proj[0];
-				vec4 inv_m1 = 2.0 * params.prev_inv_view_proj[1];
+				vec4 inv_m0 = params.prev_inv_view_proj[0];
+				vec4 inv_m1 = params.prev_inv_view_proj[1];
 				vec4 inv_m2 = params.prev_inv_view_proj[2];
-				vec4 inv_m3 = params.prev_inv_view_proj[3] - params.prev_inv_view_proj[0] - params.prev_inv_view_proj[1];
+				vec4 inv_m3 = params.prev_inv_view_proj[3];
 				vec2 scr_rx = vec2(rc, rs) * 0.34;
 				vec2 scr_ry = vec2(-rs, rc) * 0.34;
 				vec3 screen_bounce = vec3(0.0);

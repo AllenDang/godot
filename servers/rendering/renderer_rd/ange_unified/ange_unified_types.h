@@ -40,7 +40,7 @@ enum AngeGBufferFlags : uint32_t {
 	ANGE_GBUF_FLAG_SPECULAR_OCCLUSION_DISABLED = (1u << 4),
 };
 
-// Exact std140 UBO shared by Subpass 0/1/2 and GI shaders (52 std140 vec4 slots).
+// Exact std140 UBO shared by Subpass 0/1/2 and GI shaders (53 std140 vec4 slots).
 struct alignas(16) AngeUnifiedParamsUBO {
 	float prev_view_proj[16];
 	float prev_view_depth_row[4];
@@ -60,8 +60,9 @@ struct alignas(16) AngeUnifiedParamsUBO {
 	float flat_reflection[3]; // Linear background radiance for escaped specular rays.
 	float sdsm_active;
 	float dir_soft_cone_radius[8]; // Precomputed PCSS emitter cone radius * soft_shadow_scale for directional lights 0..7.
+	float primary_sun_prev_clip_dir[4]; // Precomputed prev_view_proj * vec4(primary_sun_world_dir, 0.0) for SSCS.
 };
 
-static_assert(sizeof(AngeUnifiedParamsUBO) == 832, "AngeUnifiedParamsUBO must remain 832 bytes for std140 layout parity");
+static_assert(sizeof(AngeUnifiedParamsUBO) == 848, "AngeUnifiedParamsUBO must remain 848 bytes for std140 layout parity");
 
 } // namespace RendererSceneRenderImplementation

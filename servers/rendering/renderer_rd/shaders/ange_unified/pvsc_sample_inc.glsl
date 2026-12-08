@@ -156,6 +156,16 @@ float ange_sample_directional_pcss(
 
 	float blocker_distance = max(blocker_sum / blocker_cnt - depth, 0.0) * z_range;
 	vec2 radius_uv = min(abs(uv_scale) * (blocker_distance * cone_radius), px_size * 5.4);
+	// Sub-texel penumbra fast-path: when the entire Vogel disk lies strictly inside a single
+	// bilinear cell and radius <= 0.025 texels, a single hardware 2x2 PCF comparison is lossless.
+	if (all(lessThanEqual(radius_uv, px_size * 0.025))) {
+		vec2 inv_px = 1.0 / px_size;
+		vec2 lo_cell = floor((pos - radius_uv) * inv_px - 0.5);
+		vec2 hi_cell = floor((pos + radius_uv) * inv_px - 0.5);
+		if (lo_cell == hi_cell) {
+			return texture(sampler2DShadow(shadow_tex, shadow_sampler), vec3(clamp(pos, tile_min, tile_max), depth));
+		}
+	}
 	mat2 pcf_rot = mat2(rot[0] * radius_uv, rot[1] * radius_uv);
 
 	float sum = 0.0;

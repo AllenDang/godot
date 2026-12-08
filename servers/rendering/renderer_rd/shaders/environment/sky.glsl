@@ -278,8 +278,8 @@ void main() {
 	cube_normal += sky_scene_data.view_eye_offsets[ViewIndex].xyz;
 #else
 	cube_normal.z = -1.0;
-	cube_normal.x = (uv_interp.x + params.projection.x) / params.projection.y;
-	cube_normal.y = (uv_interp.y + params.projection.z) / params.projection.w;
+	cube_normal.x = fma(uv_interp.x, params.projection.y, params.projection.x);
+	cube_normal.y = fma(uv_interp.y, params.projection.w, params.projection.z);
 #endif
 	// Physical fog follows the camera projection, independently of the artwork's
 	// custom sky FOV above. Two finite depths also support infinite far planes.
@@ -319,6 +319,7 @@ void main() {
 	cube_normal = normalize(cube_normal);
 #endif
 
+#ifdef SKY_COORDS_USED
 	vec2 panorama_coords = vec2(atan2_approx(cube_normal.x, -cube_normal.z), acos_approx(cube_normal.y));
 
 	if (panorama_coords.x < 0.0) {
@@ -326,6 +327,7 @@ void main() {
 	}
 
 	panorama_coords /= vec2(M_PI * 2.0, M_PI);
+#endif
 
 	vec3 color = vec3(0.0, 0.0, 0.0);
 	float alpha = 1.0; // Only available to subpasses

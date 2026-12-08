@@ -100,6 +100,7 @@ private:
 	Vector3 last_rsm_center;
 	Vector3 last_rsm_sun_dir;
 	Vector3 prev_probe_sun_dir;
+	uint64_t last_rsm_gi_epoch = 0;
 	bool rsm_valid = false;
 
 	Vector3 prev_cascade_origins[ANGE_GI_CASCADES];

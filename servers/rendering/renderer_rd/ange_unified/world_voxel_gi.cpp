@@ -5,6 +5,7 @@
 #include "servers/rendering/renderer_rd/storage_rd/light_storage.h"
 #include "servers/rendering/renderer_rd/uniform_set_cache_rd.h"
 #include "servers/rendering/storage/camera_attributes_storage.h"
+#include "servers/rendering/storage/utilities.h"
 
 namespace RendererSceneRenderImplementation {
 
@@ -180,11 +181,13 @@ AABB WorldVoxelGI::request_region(ObjectID p_owner, RID p_scenario, RID p_enviro
 	// When p_refresh_frames >= 6, amortize across the full double-buffered window:
 	// Frame 0 = voxel capture + sky boundary only; middle frames = light + Z-slab trace/probe;
 	// final 3 frames = 1 bounce per frame (publishing on bounce 3). Immediate builds stay 1-frame.
+	const uint64_t gi_epoch = RendererUtilities::get_gi_scene_mutation_epoch();
 	const bool in_flight = next_group_z >= 0 || pending_bounce > 0;
 	if (!immediate && p_refresh_frames > 1 && in_flight) {
 		return AABB();
 	}
-	if (!immediate && !in_flight && next == volumes[published].bounds && p_frame - last_refresh < p_refresh_frames) {
+	if (!immediate && !in_flight && next == volumes[published].bounds &&
+			(published_gi_epoch == gi_epoch || p_frame - last_refresh < p_refresh_frames)) {
 		return AABB();
 	}
 	const bool full_amortize = !immediate && p_refresh_frames >= 6u;
@@ -216,6 +219,9 @@ AABB WorldVoxelGI::request_region(ObjectID p_owner, RID p_scenario, RID p_enviro
 	environment = p_environment;
 	layers = p_layers;
 	last_refresh = p_frame;
+	// Allow one amortized settle refresh after an immediate scene-mount/camera-cut capture
+	// (when sky/async textures/lights may still settle on frame 0), then gate steady-state to 0 ms.
+	building_gi_epoch = immediate ? 0u : gi_epoch;
 	return next;
 }
 
@@ -458,6 +464,7 @@ void WorldVoxelGI::integrate(uint64_t p_frame) {
 		}
 	}
 	published = building;
+	published_gi_epoch = building_gi_epoch;
 	valid = true;
 	next_group_z = -1;
 	pending_bounce = 0;
