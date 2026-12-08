@@ -155,14 +155,8 @@ void RenderSceneBuffersRD::cleanup() {
 	named_textures.clear();
 	taau_ready = false;
 
-	// Clear weight_buffer / blur textures.
-	for (WeightBuffers &weight_buffer : weight_buffers) {
-		if (weight_buffer.weight.is_valid()) {
-			RD::get_singleton()->free_rid(weight_buffer.weight);
-			weight_buffer.weight = RID();
-		}
-		weight_buffer.fb = RID();
-	}
+	free_dof_weights();
+	glow_used = blur_used = dof_used = back_color_used = false;
 
 #ifdef METAL_ENABLED
 	if (mfx_spatial_context) {
@@ -291,18 +285,14 @@ void RenderSceneBuffersRD::set_use_debanding(bool p_use_debanding) {
 }
 
 #ifdef METAL_ENABLED
-void RenderSceneBuffersRD::ensure_mfx(RendererRD::MFXSpatialEffect *p_effect) {
+void RenderSceneBuffersRD::ensure_mfx(RendererRD::MFXSpatialEffect *p_effect, RID p_destination) {
+	const RD::DataFormat output_format = RD::get_singleton()->texture_get_format(p_destination).format;
 	if (mfx_spatial_context) {
-		return;
+		if (mfx_spatial_context->output_format == output_format) {
+			return;
+		}
+		memdelete(mfx_spatial_context);
 	}
-
-	RendererRD::TextureStorage *texture_storage = RendererRD::TextureStorage::get_singleton();
-	RenderingDevice *rd = RD::get_singleton();
-
-	// Determine the output format of the render target.
-	RID dest = texture_storage->render_target_get_rd_texture(render_target);
-	RD::TextureFormat tf = rd->texture_get_format(dest);
-	RD::DataFormat output_format = tf.format;
 
 	RendererRD::MFXSpatialEffect::CreateParams params = {
 		.input_size = internal_size,
@@ -543,8 +533,64 @@ void RenderSceneBuffersRD::clear_context(const StringName &p_context) {
 	}
 }
 
+int RenderSceneBuffersRD::allocate_glow_textures(Size2i p_source_size, int p_levels) {
+	glow_used = true;
+	const Size2i size((p_source_size.x + 3) / 4, (p_source_size.y + 3) / 4);
+	const int mips = MIN(p_levels, Image::get_image_required_mipmaps(size.x, size.y, Image::FORMAT_RGBAH) + 1);
+	if (has_texture(RB_SCOPE_GLOW, RB_TEX_GLOW_DOWN)) {
+		const RD::TextureFormat format = get_texture_format(RB_SCOPE_GLOW, RB_TEX_GLOW_DOWN);
+		if (format.width == uint32_t(size.x) && format.height == uint32_t(size.y) && format.mipmaps == uint32_t(mips)) {
+			return mips;
+		}
+		clear_context(RB_SCOPE_GLOW);
+	}
+
+	const uint32_t usage = RD::TEXTURE_USAGE_SAMPLING_BIT | RD::TEXTURE_USAGE_COLOR_ATTACHMENT_BIT;
+	create_texture(RB_SCOPE_GLOW, RB_TEX_GLOW_DOWN, get_base_data_format(), usage, RD::TEXTURE_SAMPLES_1, size, view_count, mips);
+	create_texture(RB_SCOPE_GLOW, RB_TEX_GLOW_UP, get_base_data_format(), usage, RD::TEXTURE_SAMPLES_1, size, view_count, MAX(1, mips - 1));
+	return mips;
+}
+
+void RenderSceneBuffersRD::free_buffer(const StringName &p_name) {
+	const NTKey key(RB_SCOPE_BUFFERS, p_name);
+	NamedTexture *texture = named_textures.getptr(key);
+	if (texture) {
+		free_named_texture(*texture);
+		named_textures.erase(key);
+	}
+}
+
+void RenderSceneBuffersRD::free_dof_weights() {
+	for (WeightBuffers &weight_buffer : weight_buffers) {
+		if (weight_buffer.weight.is_valid()) {
+			RD::get_singleton()->free_rid(weight_buffer.weight);
+			weight_buffer.weight = RID();
+		}
+		weight_buffer.fb = RID();
+	}
+}
+
+// Called after all draws, including a viewport that switched back to a subpass.
+void RenderSceneBuffersRD::release_unused_raster_buffers() {
+	if (!glow_used && has_texture(RB_SCOPE_GLOW, RB_TEX_GLOW_DOWN)) {
+		clear_context(RB_SCOPE_GLOW);
+	}
+	if (!dof_used && weight_buffers[0].weight.is_valid()) {
+		free_dof_weights();
+	}
+	if (!blur_used && has_texture(RB_SCOPE_BUFFERS, RB_TEX_BLUR_0)) {
+		free_buffer(RB_TEX_BLUR_0);
+		free_buffer(RB_TEX_BLUR_1);
+	}
+	if (!back_color_used && has_texture(RB_SCOPE_BUFFERS, RB_TEX_BACK_COLOR)) {
+		free_buffer(RB_TEX_BACK_COLOR);
+	}
+	glow_used = blur_used = dof_used = back_color_used = false;
+}
+
 // Allocate shared buffers
 void RenderSceneBuffersRD::allocate_blur_textures() {
+	blur_used = true;
 	if (has_texture(RB_SCOPE_BUFFERS, RB_TEX_BLUR_0)) {
 		// already allocated...
 		return;
@@ -570,6 +616,7 @@ void RenderSceneBuffersRD::allocate_blur_textures() {
 }
 
 void RenderSceneBuffersRD::allocate_dof_weight_buffers() {
+	dof_used = true;
 	if (can_be_storage || weight_buffers[0].weight.is_valid()) {
 		return;
 	}

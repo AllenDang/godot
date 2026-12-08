@@ -32,6 +32,9 @@ layout(push_constant, std430) uniform Params {
 	uint flags;
 
 	vec4 color;
+	uint frame_index;
+	uint dither_levels;
+	uvec2 pad;
 }
 params;
 
@@ -79,6 +82,9 @@ layout(push_constant, std430) uniform Params {
 	uint flags;
 
 	vec4 color;
+	uint frame_index;
+	uint dither_levels;
+	uvec2 pad;
 }
 params;
 
@@ -102,6 +108,9 @@ layout(set = 1, binding = 0) uniform sampler2D source_color2;
 #endif /* MODE_TWO_SOURCES */
 #endif /* USE_MULTIVIEW */
 #endif /* !SET_COLOR */
+
+#include "animated_dither_inc.glsl"
+layout(constant_id = 0) const bool final_dither = false;
 
 layout(location = 0) out vec4 frag_color;
 
@@ -190,5 +199,8 @@ void main() {
 	}
 
 	frag_color = color / params.luminance_multiplier;
+	if (final_dither) {
+		frag_color.rgb += animated_ign_tpdf(gl_FragCoord.xy, params.frame_index) / float(params.dither_levels);
+	}
 #endif // MODE_SET_COLOR
 }

@@ -138,7 +138,8 @@ private:
 
 		float tonemapper_params[4]; //  16 - 64
 		float output_max_value; //  4 - 68
-		float pad[3]; //  12 - 80
+		uint32_t frame_index;
+		float pad[2]; //  8 - 80
 	};
 
 	/* tonemap actually writes to a framebuffer, which is
@@ -154,6 +155,7 @@ private:
 
 	struct TonemapMobile {
 		TonemapPushConstantMobile push_constant;
+		RID stbn_texture;
 		TonemapMobileShaderRD shader;
 		RID shader_version;
 		PipelineCacheRD pipelines[TONEMAP_MOBILE_MODE_MAX];
@@ -197,8 +199,8 @@ public:
 		bool use_fxaa = false;
 		enum DebandingMode {
 			DEBANDING_MODE_DISABLED,
-			DEBANDING_MODE_8_BIT,
-			DEBANDING_MODE_10_BIT,
+			DEBANDING_MODE_8_BIT = 255,
+			DEBANDING_MODE_10_BIT = 1023,
 		};
 		DebandingMode debanding_mode = DEBANDING_MODE_DISABLED;
 		Vector2i texture_size;

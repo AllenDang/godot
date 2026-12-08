@@ -68,18 +68,21 @@ void MFXSpatialEffect::callback(RDD *p_driver, RDD::CommandBufferID p_command_bu
 	MTL3::MDCommandBuffer *cmd = (MTL3::MDCommandBuffer *)(p_command_buffer.id);
 	s->encodeToCommandBuffer(cmd->get_command_buffer());
 	obj->retain_resource(scaler);
+	scaler->release();
 
 	CallbackArgs::free(&p_userdata);
 }
 
-void MFXSpatialEffect::ensure_context(Ref<RenderSceneBuffersRD> p_render_buffers) {
-	p_render_buffers->ensure_mfx(this);
+void MFXSpatialEffect::ensure_context(Ref<RenderSceneBuffersRD> p_render_buffers, RID p_destination) {
+	p_render_buffers->ensure_mfx(this, p_destination);
 }
 
 void MFXSpatialEffect::process(Ref<RenderSceneBuffersRD> p_render_buffers, RID p_src, RID p_dst) {
 	MFXSpatialContext *ctx = p_render_buffers->get_mfx_spatial_context();
-	DEV_ASSERT(ctx); // this should have been done by the caller via ensure_context
+	ERR_FAIL_COND(!ctx || !ctx->scaler);
 
+	// The next viewport configuration may replace this context before the driver callback executes.
+	ctx->scaler->retain();
 	CallbackArgs *userdata = args_allocator.alloc(
 			this,
 			RDD::TextureID(RD::get_singleton()->get_driver_resource(RDC::DRIVER_RESOURCE_TEXTURE, p_src)),
@@ -111,6 +114,7 @@ MFXSpatialContext *MFXSpatialEffect::create_context(CreateParams p_params) const
 	desc->setColorProcessingMode(MTLFX::SpatialScalerColorProcessingModeLinear);
 
 	MFXSpatialContext *context = memnew(MFXSpatialContext);
+	context->output_format = p_params.output_format;
 	context->scaler = desc->newSpatialScaler(dev);
 
 	return context;

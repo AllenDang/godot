@@ -355,15 +355,10 @@ void RendererSceneRenderRD::_render_buffers_ensure_screen_texture(const RenderDa
 	bool can_use_storage = _render_buffers_can_be_storage();
 	Size2i size = rb->get_internal_size();
 
-	// When upscaling, the blur texture needs to be at the target size for post-processing to work. We prefer to use a
-	// dedicated backbuffer copy texture instead if the blur texture is not an option so shader effects work correctly.
-	Size2i target_size = rb->get_target_size();
-	bool internal_size_matches = (size.width == target_size.width) && (size.height == target_size.height);
-	bool is_temporal_upscaling = RSE::scaling_3d_mode_type(rb->get_scaling_3d_mode()) == RSE::VIEWPORT_SCALING_3D_TYPE_TEMPORAL;
-	bool reuse_blur_texture = (!rb->has_upscaled_texture() && !is_temporal_upscaling) || internal_size_matches;
-	if (reuse_blur_texture) {
+	if (rb->can_reuse_blur_for_screen()) {
 		rb->allocate_blur_textures();
 	} else {
+		rb->mark_back_color_used();
 		if (!rb->has_texture(RB_SCOPE_BUFFERS, RB_TEX_BACK_COLOR)) {
 			uint32_t usage_bits = RD::TEXTURE_USAGE_SAMPLING_BIT | RD::TEXTURE_USAGE_CAN_COPY_TO_BIT;
 			usage_bits |= can_use_storage ? RD::TEXTURE_USAGE_STORAGE_BIT : RD::TEXTURE_USAGE_COLOR_ATTACHMENT_BIT;
@@ -385,21 +380,9 @@ void RendererSceneRenderRD::_render_buffers_copy_screen_texture(const RenderData
 
 	RD::get_singleton()->draw_command_begin_label("Copy Screen Texture");
 
-	StringName texture_name;
+	const StringName texture_name = rb->can_reuse_blur_for_screen() ? RB_TEX_BLUR_0 : RB_TEX_BACK_COLOR;
 	bool can_use_storage = _render_buffers_can_be_storage();
 	Size2i size = rb->get_internal_size();
-
-	// When upscaling, the blur texture needs to be at the target size for post-processing to work. We prefer to use a
-	// dedicated backbuffer copy texture instead if the blur texture is not an option so shader effects work correctly.
-	Size2i target_size = rb->get_target_size();
-	bool internal_size_matches = (size.width == target_size.width) && (size.height == target_size.height);
-	bool is_temporal_upscaling = RSE::scaling_3d_mode_type(rb->get_scaling_3d_mode()) == RSE::VIEWPORT_SCALING_3D_TYPE_TEMPORAL;
-	bool reuse_blur_texture = (!rb->has_upscaled_texture() && !is_temporal_upscaling) || internal_size_matches;
-	if (reuse_blur_texture) {
-		texture_name = RB_TEX_BLUR_0;
-	} else {
-		texture_name = RB_TEX_BACK_COLOR;
-	}
 
 	for (uint32_t v = 0; v < rb->get_view_count(); v++) {
 		RID texture = rb->get_internal_texture(v);
@@ -480,6 +463,20 @@ void RendererSceneRenderRD::_render_buffers_copy_depth_texture(const RenderDataR
 	RD::get_singleton()->draw_command_end_label();
 }
 
+static RendererRD::ToneMapper::TonemapSettings::DebandingMode mobile_debanding_mode(RID p_target) {
+	using Settings = RendererRD::ToneMapper::TonemapSettings;
+	switch (RD::get_singleton()->texture_get_format(p_target).format) {
+		case RD::DATA_FORMAT_R8G8B8A8_UNORM:
+		case RD::DATA_FORMAT_B8G8R8A8_UNORM:
+			return Settings::DEBANDING_MODE_8_BIT;
+		case RD::DATA_FORMAT_A2B10G10R10_UNORM_PACK32:
+		case RD::DATA_FORMAT_A2R10G10B10_UNORM_PACK32:
+			return Settings::DEBANDING_MODE_10_BIT;
+		default:
+			return Settings::DEBANDING_MODE_DISABLED;
+	}
+}
+
 void RendererSceneRenderRD::_render_buffers_post_process_and_tonemap(const RenderDataRD *p_render_data, bool p_use_msaa) {
 	RendererRD::TextureStorage *texture_storage = RendererRD::TextureStorage::get_singleton();
 
@@ -520,6 +517,16 @@ void RendererSceneRenderRD::_render_buffers_post_process_and_tonemap(const Rende
 	RID color_texture = use_taau_output ? rb->get_taau_output_texture() : (use_upscaled_texture ? rb->get_upscaled_texture() : rb->get_internal_texture());
 	Size2i color_size = (use_taau_output || use_upscaled_texture) ? target_size : rb->get_internal_size();
 
+	auto get_color_slice = [&](uint32_t p_view) {
+		if (rb->get_view_count() == 1) {
+			return color_texture;
+		}
+		if (use_taau_output) {
+			return rb->get_taau_output_texture(p_view);
+		}
+		return use_upscaled_texture ? rb->get_upscaled_texture(p_view) : rb->get_internal_texture(p_view);
+	};
+
 	bool dest_is_msaa_2d = rb->get_view_count() == 1 && texture_storage->render_target_get_msaa(render_target) != RSE::VIEWPORT_MSAA_DISABLED;
 
 	bool using_dof = RSG::camera_attributes->camera_attributes_uses_dof(p_render_data->camera_attributes);
@@ -527,6 +534,12 @@ void RendererSceneRenderRD::_render_buffers_post_process_and_tonemap(const Rende
 	if (using_dof && p_render_data->transparent_bg) {
 		WARN_PRINT_ONCE("Depth of field is not supported in viewports with a transparent background. Disabling DoF in transparent viewport.");
 		using_dof = false;
+	}
+
+	RendererRD::ToneMapper::TonemapSettings::DebandingMode final_dither = RendererRD::ToneMapper::TonemapSettings::DEBANDING_MODE_DISABLED;
+	if (!can_use_storage && rb->get_use_debanding()) {
+		RID target = dest_is_msaa_2d ? texture_storage->render_target_get_rd_texture_msaa(render_target) : texture_storage->render_target_get_rd_texture(render_target);
+		final_dither = mobile_debanding_mode(target);
 	}
 
 	if (can_use_effects && using_dof) {
@@ -545,7 +558,7 @@ void RendererSceneRenderRD::_render_buffers_post_process_and_tonemap(const Rende
 
 		if (can_use_storage) {
 			for (uint32_t i = 0; i < rb->get_view_count(); i++) {
-				buffers.base_texture = use_taau_output ? rb->get_taau_output_texture(i) : (use_upscaled_texture ? rb->get_upscaled_texture(i) : rb->get_internal_texture(i));
+				buffers.base_texture = get_color_slice(i);
 				buffers.depth_texture = rb->get_depth_texture(i);
 
 				// In stereo p_render_data->z_near and p_render_data->z_far can be offset for our combined frustum.
@@ -568,7 +581,7 @@ void RendererSceneRenderRD::_render_buffers_post_process_and_tonemap(const Rende
 			buffers.base_weight_fb = rb->weight_buffers[0].fb;
 
 			for (uint32_t i = 0; i < rb->get_view_count(); i++) {
-				buffers.base_texture = use_taau_output ? rb->get_taau_output_texture(i) : (use_upscaled_texture ? rb->get_upscaled_texture(i) : rb->get_internal_texture(i));
+				buffers.base_texture = get_color_slice(i);
 				buffers.depth_texture = p_use_msaa ? rb->get_texture_slice(RB_SCOPE_BUFFERS, RB_TEX_BACK_DEPTH, i, 0) : rb->get_depth_texture(i);
 				buffers.base_fb = FramebufferCacheRD::get_singleton()->get_cache(buffers.base_texture); // TODO move this into bokeh_dof_raster, we can do this internally
 
@@ -610,21 +623,22 @@ void RendererSceneRenderRD::_render_buffers_post_process_and_tonemap(const Rende
 	if (can_use_effects && p_render_data->environment.is_valid() && environment_get_glow_enabled(p_render_data->environment)) {
 		RENDER_TIMESTAMP("Glow");
 
-		rb->allocate_blur_textures();
-
-		int mipmaps = int(rb->get_texture_format(RB_SCOPE_BUFFERS, RB_TEX_BLUR_1).mipmaps);
 		Vector<float> glow_levels = environment_get_glow_levels(p_render_data->environment);
-		bool use_debanding = rb->get_use_debanding() && !texture_storage->render_target_is_using_hdr(render_target);
 
 		int max_glow_index = -1;
-		int min_glow_level = RSE::MAX_GLOW_LEVELS;
 		for (int i = 0; i < RSE::MAX_GLOW_LEVELS; i++) {
 			if (glow_levels[i] > 0.01) {
 				max_glow_index = MAX(max_glow_index, i);
-				min_glow_level = MIN(min_glow_level, i);
 			}
 		}
 
+		int mipmaps;
+		if (can_use_storage) {
+			rb->allocate_blur_textures();
+			mipmaps = rb->get_texture_format(RB_SCOPE_BUFFERS, RB_TEX_BLUR_1).mipmaps;
+		} else {
+			mipmaps = rb->allocate_glow_textures(color_size, MAX(1, max_glow_index + 1));
+		}
 		max_glow_index = MIN(max_glow_index, mipmaps - 1);
 
 		float luminance_multiplier = rb->get_luminance_multiplier();
@@ -659,18 +673,18 @@ void RendererSceneRenderRD::_render_buffers_post_process_and_tonemap(const Rende
 			for (uint32_t l = 0; l < rb->get_view_count(); l++) {
 				RD::get_singleton()->draw_command_begin_label("Gaussian Glow downsample");
 
-				Size2i source_size = rb->get_texture_slice_size(RB_SCOPE_BUFFERS, RB_TEX_COLOR, 0);
+				Size2i source_size = color_size;
 
-				source = rb->get_internal_texture(l);
-				dest = rb->get_texture_slice(RB_SCOPE_BUFFERS, RB_TEX_BLUR_1, l, 1); // Level 1 is quarter res.
+				source = get_color_slice(l);
+				dest = rb->get_texture_slice(RB_SCOPE_GLOW, RB_TEX_GLOW_DOWN, l, 0);
 
 				copy_effects->gaussian_glow_downsample_raster(source, dest, luminance_multiplier, source_size, environment_get_glow_strength(p_render_data->environment), true, environment_get_glow_hdr_luminance_cap(p_render_data->environment), environment_get_exposure(p_render_data->environment), environment_get_glow_bloom(p_render_data->environment), environment_get_glow_hdr_bleed_threshold(p_render_data->environment), environment_get_glow_hdr_bleed_scale(p_render_data->environment));
 
 				Size2i vp_size;
 				for (int i = 1; i < (max_glow_index + 1); i++) {
 					source = dest;
-					vp_size = rb->get_texture_slice_size(RB_SCOPE_BUFFERS, RB_TEX_BLUR_1, i);
-					dest = rb->get_texture_slice(RB_SCOPE_BUFFERS, RB_TEX_BLUR_1, l, i + 1);
+					vp_size = rb->get_texture_slice_size(RB_SCOPE_GLOW, RB_TEX_GLOW_DOWN, i - 1);
+					dest = rb->get_texture_slice(RB_SCOPE_GLOW, RB_TEX_GLOW_DOWN, l, i);
 
 					copy_effects->gaussian_glow_downsample_raster(source, dest, luminance_multiplier, vp_size, environment_get_glow_strength(p_render_data->environment));
 				}
@@ -680,22 +694,22 @@ void RendererSceneRenderRD::_render_buffers_post_process_and_tonemap(const Rende
 				if (max_glow_index <= 0) {
 					// Only layer 1 is visible, just copy over.
 					source = texture_storage->texture_rd_get_default(RendererRD::TextureStorage::DEFAULT_RD_TEXTURE_BLACK); // Technically a waste, but oh well. I'm not optimizing for the case of only level 1.
-					vp_size = rb->get_texture_slice_size(RB_SCOPE_BUFFERS, RB_TEX_BLUR_0, 2); // RB_TEX_BLUR_0 is double the size of RB_TEX_BLUR_1, so go up a mip level.
-					dest = rb->get_texture_slice(RB_SCOPE_BUFFERS, RB_TEX_BLUR_0, l, 2);
-					RID blend_tex = rb->get_texture_slice(RB_SCOPE_BUFFERS, RB_TEX_BLUR_1, l, 1);
+					vp_size = rb->get_texture_slice_size(RB_SCOPE_GLOW, RB_TEX_GLOW_UP, 0);
+					dest = rb->get_texture_slice(RB_SCOPE_GLOW, RB_TEX_GLOW_UP, l, 0);
+					RID blend_tex = rb->get_texture_slice(RB_SCOPE_GLOW, RB_TEX_GLOW_DOWN, l, 0);
 					source_size = vp_size;
 
-					copy_effects->gaussian_glow_upsample_raster(source, dest, blend_tex, luminance_multiplier, source_size, vp_size, glow_levels[0], 0.0, use_debanding);
+					copy_effects->gaussian_glow_upsample_raster(source, dest, blend_tex, luminance_multiplier, source_size, vp_size, glow_levels[0], 0.0);
 				}
 
 				for (int i = max_glow_index - 1; i >= 0; i--) {
 					source = dest;
-					source_size = rb->get_texture_slice_size(RB_SCOPE_BUFFERS, RB_TEX_BLUR_0, i + 3);
-					vp_size = rb->get_texture_slice_size(RB_SCOPE_BUFFERS, RB_TEX_BLUR_0, i + 2); // RB_TEX_BLUR_0 is double the size of RB_TEX_BLUR_1, so go up a mip level.
-					dest = rb->get_texture_slice(RB_SCOPE_BUFFERS, RB_TEX_BLUR_0, l, i + 2);
-					RID blend_tex = rb->get_texture_slice(RB_SCOPE_BUFFERS, RB_TEX_BLUR_1, l, i + 1);
+					source_size = rb->get_texture_slice_size(RB_SCOPE_GLOW, RB_TEX_GLOW_DOWN, i + 1);
+					vp_size = rb->get_texture_slice_size(RB_SCOPE_GLOW, RB_TEX_GLOW_UP, i);
+					dest = rb->get_texture_slice(RB_SCOPE_GLOW, RB_TEX_GLOW_UP, l, i);
+					RID blend_tex = rb->get_texture_slice(RB_SCOPE_GLOW, RB_TEX_GLOW_DOWN, l, i);
 
-					copy_effects->gaussian_glow_upsample_raster(source, dest, blend_tex, luminance_multiplier, source_size, vp_size, glow_levels[i], i == (max_glow_index - 1) ? glow_levels[i + 1] : 1.0, use_debanding);
+					copy_effects->gaussian_glow_upsample_raster(source, dest, blend_tex, luminance_multiplier, source_size, vp_size, glow_levels[i], i == (max_glow_index - 1) ? glow_levels[i + 1] : 1.0);
 				}
 				RD::get_singleton()->draw_command_end_label();
 			}
@@ -726,7 +740,7 @@ void RendererSceneRenderRD::_render_buffers_post_process_and_tonemap(const Rende
 				tonemap.glow_levels[i] = environment_get_glow_levels(p_render_data->environment)[i];
 			}
 
-			Size2i msize = rb->get_texture_slice_size(RB_SCOPE_BUFFERS, RB_TEX_BLUR_1, 0);
+			Size2i msize = can_use_storage ? rb->get_texture_slice_size(RB_SCOPE_BUFFERS, RB_TEX_BLUR_1, 0) : rb->get_texture_slice_size(RB_SCOPE_GLOW, RB_TEX_GLOW_UP, 0);
 			tonemap.glow_texture_size.x = msize.width;
 			tonemap.glow_texture_size.y = msize.height;
 			tonemap.glow_use_bicubic_upscale = glow_bicubic_upscale;
@@ -734,7 +748,7 @@ void RendererSceneRenderRD::_render_buffers_post_process_and_tonemap(const Rende
 			if (can_use_storage) {
 				tonemap.glow_texture = rb->get_texture(RB_SCOPE_BUFFERS, RB_TEX_BLUR_1);
 			} else {
-				tonemap.glow_texture = rb->get_texture_slice(RB_SCOPE_BUFFERS, RB_TEX_BLUR_0, 0, 2, rb->get_view_count());
+				tonemap.glow_texture = rb->get_texture_slice(RB_SCOPE_GLOW, RB_TEX_GLOW_UP, 0, 0, rb->get_view_count());
 			}
 
 			if (environment_get_glow_map(p_render_data->environment).is_valid()) {
@@ -746,7 +760,7 @@ void RendererSceneRenderRD::_render_buffers_post_process_and_tonemap(const Rende
 			}
 
 		} else {
-			tonemap.glow_texture = texture_storage->texture_rd_get_default(RendererRD::TextureStorage::DEFAULT_RD_TEXTURE_BLACK);
+			tonemap.glow_texture = texture_storage->texture_rd_get_default(rb->get_view_count() > 1 ? RendererRD::TextureStorage::DEFAULT_RD_TEXTURE_2D_ARRAY_BLACK : RendererRD::TextureStorage::DEFAULT_RD_TEXTURE_BLACK);
 			tonemap.glow_map = texture_storage->texture_rd_get_default(RendererRD::TextureStorage::DEFAULT_RD_TEXTURE_WHITE);
 		}
 
@@ -803,7 +817,7 @@ void RendererSceneRenderRD::_render_buffers_post_process_and_tonemap(const Rende
 			// Note that this is cached so we only create the texture the first time.
 			dest_fb_format = rb->get_base_data_format();
 			RID dest_texture = rb->create_texture(SNAME("Tonemapper"), SNAME("destination"), dest_fb_format, RD::TEXTURE_USAGE_SAMPLING_BIT | RD::TEXTURE_USAGE_STORAGE_BIT | RD::TEXTURE_USAGE_COLOR_ATTACHMENT_BIT, RD::TEXTURE_SAMPLES_1, Size2i(), 0, 1, true, true);
-			dest_fb = FramebufferCacheRD::get_singleton()->get_cache(dest_texture);
+			dest_fb = FramebufferCacheRD::get_singleton()->get_cache_multiview(rb->get_view_count(), dest_texture);
 			tonemap.dest_texture_size = rb->get_internal_size();
 		} else {
 			// If we do a nearest or bilinear upscale, we just render into our render target and our shader will upscale automatically.
@@ -822,18 +836,13 @@ void RendererSceneRenderRD::_render_buffers_post_process_and_tonemap(const Rende
 		}
 
 		tonemap.debanding_mode = RendererRD::ToneMapper::TonemapSettings::DebandingMode::DEBANDING_MODE_DISABLED;
-		if (rb->get_use_debanding() && !using_hdr) {
-			if (use_smaa) {
-				// SMAA will apply 8-bit debanding.
-				if (!can_use_storage) {
-					// When can_use_storage is false, the intermediate destination buffer will be 10 bit, so
-					// additional tonemap debanding is needed.
-					// This stage of debanding is especially needed for glow effects.
-					tonemap.debanding_mode = RendererRD::ToneMapper::TonemapSettings::DebandingMode::DEBANDING_MODE_10_BIT;
+		if (rb->get_use_debanding()) {
+			if (can_use_storage) {
+				if (!using_hdr && !use_smaa) {
+					tonemap.debanding_mode = RendererRD::ToneMapper::TonemapSettings::DEBANDING_MODE_8_BIT;
 				}
-			} else {
-				// The final destination buffer of this viewport will be 8-bit integer, so match that format.
-				tonemap.debanding_mode = RendererRD::ToneMapper::TonemapSettings::DebandingMode::DEBANDING_MODE_8_BIT;
+			} else if (!using_scaling_pass && !use_smaa) {
+				tonemap.debanding_mode = final_dither;
 			}
 		}
 
@@ -850,7 +859,8 @@ void RendererSceneRenderRD::_render_buffers_post_process_and_tonemap(const Rende
 		RENDER_TIMESTAMP("SMAA");
 		RD::get_singleton()->draw_command_begin_label("SMAA");
 
-		bool using_hdr = texture_storage->render_target_is_using_hdr(render_target);
+		// The legacy clustered path uses 1 for its original SMAA dither.
+		const uint32_t dither_levels = can_use_storage ? uint32_t(rb->get_use_debanding() && !texture_storage->render_target_is_using_hdr(render_target)) : (using_scaling_pass ? 0u : uint32_t(final_dither));
 
 		RID dest_fb;
 		if (using_scaling_pass) {
@@ -868,7 +878,7 @@ void RendererSceneRenderRD::_render_buffers_post_process_and_tonemap(const Rende
 				}
 				dest_fb = FramebufferCacheRD::get_singleton()->get_cache(dest_texture);
 
-				smaa->process(rb, source_texture, dest_fb, rb->get_use_debanding() && !using_hdr);
+				smaa->process(rb, source_texture, dest_fb, dither_levels);
 			}
 		} else {
 			RID source_texture = rb->get_texture(SNAME("Tonemapper"), SNAME("destination"));
@@ -885,31 +895,47 @@ void RendererSceneRenderRD::_render_buffers_post_process_and_tonemap(const Rende
 				}
 			}
 
-			smaa->process(rb, source_texture, dest_fb, rb->get_use_debanding() && !using_hdr);
+			smaa->process(rb, source_texture, dest_fb, dither_levels);
 		}
 
 		RD::get_singleton()->draw_command_end_label();
 	}
 
+	const bool dither_spatial_output = spatial_upscaler && final_dither != RendererRD::ToneMapper::TonemapSettings::DEBANDING_MODE_DISABLED;
+	if (!dither_spatial_output && rb->has_texture(SNAME("spatial_dither"), RB_TEXTURE)) {
+		rb->clear_context(SNAME("spatial_dither"));
+	}
 	if (rb.is_valid() && using_scaling_pass) {
 		RD::get_singleton()->draw_command_begin_label(spatial_upscaler ? spatial_upscaler->get_label() : "3D Viewport Scaling");
 
 		if (spatial_upscaler) {
-			spatial_upscaler->ensure_context(rb);
+			// Native scalers cannot add noise at the integer store. Preserve their
+			// output precision until the final quantizing draw when requested.
+			if (dither_spatial_output) {
+				rb->create_texture(SNAME("spatial_dither"), RB_TEXTURE, RD::DATA_FORMAT_R16G16B16A16_SFLOAT, RD::TEXTURE_USAGE_STORAGE_BIT | RD::TEXTURE_USAGE_SAMPLING_BIT, RD::TEXTURE_SAMPLES_1, target_size);
+			}
 
 			for (uint32_t v = 0; v < rb->get_view_count(); v++) {
 				RID source_texture = rb->get_texture_slice(use_smaa ? SNAME("SMAA") : SNAME("Tonemapper"), SNAME("destination"), v, 0);
 				RID dest_texture = texture_storage->render_target_get_rd_texture_slice(render_target, v);
 
-				spatial_upscaler->process(rb, source_texture, dest_texture);
+				RID scaled = dither_spatial_output ? rb->get_texture_slice(SNAME("spatial_dither"), RB_TEXTURE, v, 0) : dest_texture;
+				if (v == 0) {
+					spatial_upscaler->ensure_context(rb, scaled);
+				}
+				spatial_upscaler->process(rb, source_texture, scaled);
+				if (dither_spatial_output) {
+					RID fb = FramebufferCacheRD::get_singleton()->get_cache(dest_texture);
+					copy_effects->copy_to_fb_rect(scaled, fb, Rect2i(Point2i(), target_size), false, false, false, false, RID(), false, false, false, false, Rect2(), 1.0, false, final_dither);
+				}
 			}
 		} else {
 			// If no spatial upscaler is set, we are using bilinear or nearest filtering for scaling.
 			// This is only necessary if screen-space antialiasing is active, otherwise this happens automatically during tonemapping.
 			RID source_texture = rb->get_texture(use_smaa ? SNAME("SMAA") : SNAME("Tonemapper"), SNAME("destination"));
 			RID dest_texture = texture_storage->render_target_get_rd_texture(render_target);
-			RID dest_fb = FramebufferCacheRD::get_singleton()->get_cache(dest_texture);
-			copy_effects->copy_to_fb_rect(source_texture, dest_fb, Rect2i(Point2i(), rb->get_target_size()), false, false, false, false, RID(), rb->get_view_count() > 1, false, false, false, Rect2(), 1.0, scale_mode != RSE::VIEWPORT_SCALING_3D_MODE_NEAREST);
+			RID dest_fb = FramebufferCacheRD::get_singleton()->get_cache_multiview(rb->get_view_count(), dest_texture);
+			copy_effects->copy_to_fb_rect(source_texture, dest_fb, Rect2i(Point2i(), rb->get_target_size()), false, false, false, false, RID(), rb->get_view_count() > 1, false, false, false, Rect2(), 1.0, scale_mode != RSE::VIEWPORT_SCALING_3D_MODE_NEAREST, final_dither);
 		}
 
 		if (dest_is_msaa_2d) {
@@ -980,7 +1006,7 @@ void RendererSceneRenderRD::_post_process_subpass(RID p_source_texture, RID p_fr
 	}
 
 	tonemap.use_glow = false;
-	tonemap.glow_texture = texture_storage->texture_rd_get_default(RendererRD::TextureStorage::DEFAULT_RD_TEXTURE_BLACK);
+	tonemap.glow_texture = texture_storage->texture_rd_get_default(rb->get_view_count() > 1 ? RendererRD::TextureStorage::DEFAULT_RD_TEXTURE_2D_ARRAY_BLACK : RendererRD::TextureStorage::DEFAULT_RD_TEXTURE_BLACK);
 	tonemap.glow_map = texture_storage->texture_rd_get_default(RendererRD::TextureStorage::DEFAULT_RD_TEXTURE_WHITE);
 	tonemap.use_auto_exposure = false;
 	tonemap.exposure_texture = texture_storage->texture_rd_get_default(RendererRD::TextureStorage::DEFAULT_RD_TEXTURE_WHITE);
@@ -1007,10 +1033,8 @@ void RendererSceneRenderRD::_post_process_subpass(RID p_source_texture, RID p_fr
 	tonemap.luminance_multiplier = rb->get_luminance_multiplier();
 	tonemap.view_count = rb->get_view_count();
 
-	if (rb->get_use_debanding() && !using_hdr) {
-		tonemap.debanding_mode = RendererRD::ToneMapper::TonemapSettings::DebandingMode::DEBANDING_MODE_8_BIT;
-	} else {
-		tonemap.debanding_mode = RendererRD::ToneMapper::TonemapSettings::DebandingMode::DEBANDING_MODE_DISABLED;
+	if (rb->get_use_debanding()) {
+		tonemap.debanding_mode = mobile_debanding_mode(texture_storage->render_target_get_rd_texture(rb->get_render_target()));
 	}
 
 	tone_mapper->tonemapper_subpass(draw_list, p_source_texture, RD::get_singleton()->framebuffer_get_format(p_framebuffer), tonemap);
@@ -1532,6 +1556,9 @@ void RendererSceneRenderRD::render_scene(const Ref<RenderSceneBuffers> &p_render
 
 	//calls _pre_opaque_render between depth pre-pass and opaque pass
 	_render_scene(&render_data, clear_color);
+	if (rb.is_valid() && p_reflection_probe.is_null() && !rb->get_can_be_storage()) {
+		rb->release_unused_raster_buffers();
+	}
 }
 
 void RendererSceneRenderRD::render_material(const Transform3D &p_cam_transform, const Projection &p_cam_projection, bool p_cam_orthogonal, const PagedArray<RenderGeometryInstance *> &p_instances, RID p_framebuffer, const Rect2i &p_region) {

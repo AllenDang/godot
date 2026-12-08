@@ -42,6 +42,9 @@
 #endif
 
 #define RB_SCOPE_BUFFERS SNAME("render_buffers")
+#define RB_SCOPE_GLOW SNAME("raster_glow")
+#define RB_TEX_GLOW_DOWN SNAME("down")
+#define RB_TEX_GLOW_UP SNAME("up")
 #define RB_SCOPE_VRS SNAME("VRS")
 
 #define RB_TEXTURE SNAME("texture")
@@ -68,6 +71,12 @@ class RenderSceneBuffersRD : public RenderSceneBuffers {
 
 private:
 	bool can_be_storage = true;
+	bool glow_used = false;
+	bool blur_used = false;
+	bool dof_used = false;
+	bool back_color_used = false;
+	void free_dof_weights();
+	void free_buffer(const StringName &p_name);
 	bool force_hdr = false;
 	uint32_t max_cluster_elements = 512;
 	RD::DataFormat preferred_data_format = RD::DATA_FORMAT_MAX;
@@ -220,7 +229,7 @@ public:
 	virtual void set_use_debanding(bool p_use_debanding) override;
 
 #ifdef METAL_ENABLED
-	void ensure_mfx(RendererRD::MFXSpatialEffect *p_effect);
+	void ensure_mfx(RendererRD::MFXSpatialEffect *p_effect, RID p_destination);
 	_FORCE_INLINE_ RendererRD::MFXSpatialContext *get_mfx_spatial_context() const { return mfx_spatial_context; }
 #endif
 
@@ -240,6 +249,9 @@ public:
 
 	// Allocate shared buffers
 	void allocate_blur_textures();
+	int allocate_glow_textures(Size2i p_source_size, int p_levels);
+	void mark_back_color_used() { back_color_used = true; }
+	void release_unused_raster_buffers();
 	void allocate_dof_weight_buffers();
 
 	// Custom data
@@ -308,15 +320,13 @@ public:
 	RID get_depth_msaa_subsampled();
 
 	// back buffer (color)
+	bool can_reuse_blur_for_screen() const {
+		// Screen readers sample at the internal resolution. Temporal blur scratch can be larger.
+		return internal_size == target_size || (!has_upscaled_texture() && RSE::scaling_3d_mode_type(scaling_3d_mode) != RSE::VIEWPORT_SCALING_3D_TYPE_TEMPORAL);
+	}
 	RID get_back_buffer_texture() const {
-		// Prefer returning the dedicated backbuffer color texture if it was created. Return the reused blur texture otherwise.
-		if (has_texture(RB_SCOPE_BUFFERS, RB_TEX_BACK_COLOR)) {
-			return get_texture(RB_SCOPE_BUFFERS, RB_TEX_BACK_COLOR);
-		} else if (has_texture(RB_SCOPE_BUFFERS, RB_TEX_BLUR_0)) {
-			return get_texture(RB_SCOPE_BUFFERS, RB_TEX_BLUR_0);
-		} else {
-			return RID();
-		}
+		const StringName name = can_reuse_blur_for_screen() ? RB_TEX_BLUR_0 : RB_TEX_BACK_COLOR;
+		return has_texture(RB_SCOPE_BUFFERS, name) ? get_texture(RB_SCOPE_BUFFERS, name) : RID();
 	}
 
 	// Upscaled & TAAU.

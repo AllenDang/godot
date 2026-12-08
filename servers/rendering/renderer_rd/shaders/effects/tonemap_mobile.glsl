@@ -49,6 +49,7 @@ layout(location = 0) in vec2 uv_interp;
 layout(input_attachment_index = 0, set = 0, binding = 0) uniform subpassInput input_color;
 #else
 layout(set = 0, binding = 0) uniform SAMPLER_FORMAT source_color;
+layout(set = 0, binding = 4) uniform sampler2D stbn_atlas;
 #endif
 
 layout(set = 0, binding = 1) uniform SAMPLER_FORMAT source_glow;
@@ -94,7 +95,8 @@ layout(push_constant, std430) uniform Params {
 	vec4 tonemapper_params;
 
 	float output_max_value;
-	float pad[3];
+	uint frame_index;
+	float pad[2];
 }
 params;
 
@@ -273,17 +275,20 @@ vec3 apply_tonemapping(vec3 color) { // inputs are LINEAR
 	}
 }
 
+vec3 sample_glow(vec2 uv) {
 #ifdef USE_MULTIVIEW
-vec3 gather_glow() {
-	vec2 uv = gl_FragCoord.xy * params.dest_pixel_size;
-	return textureLod(source_glow, vec3(uv, ViewIndex), 0.0).rgb * params.luminance_multiplier;
-}
+	return textureLod(source_glow, vec3(uv, ViewIndex), 0.0).rgb;
 #else
-vec3 gather_glow() {
-	vec2 uv = gl_FragCoord.xy * params.dest_pixel_size;
-	return textureLod(source_glow, uv, 0.0).rgb * params.luminance_multiplier;
+	return textureLod(source_glow, uv, 0.0).rgb;
+#endif
 }
-#endif // !USE_MULTIVIEW
+
+vec3 gather_glow() {
+	vec2 delta = 0.5 / vec2(textureSize(source_glow, 0).xy);
+	vec3 sum = sample_glow(uv_interp - delta) + sample_glow(uv_interp + delta);
+	sum += sample_glow(uv_interp + vec2(delta.x, -delta.y)) + sample_glow(uv_interp + vec2(-delta.x, delta.y));
+	return sum * (0.25 * params.luminance_multiplier);
+}
 
 // Applies glow using the selected blending mode. Does not handle the mix blend mode.
 vec3 apply_glow(vec3 color, vec3 glow, float white) {
@@ -715,20 +720,24 @@ vec3 do_fxaa(vec3 color, float exposure, vec2 uv_interp) {
 }
 #endif // !SUBPASS
 
-// From https://alex.vlachos.com/graphics/Alex_Vlachos_Advanced_VR_Rendering_GDC2015.pdf
-// and https://www.shadertoy.com/view/MslGR8 (5th one starting from the bottom)
-// NOTE: `frag_coord` is in pixels (i.e. not normalized UV).
-// This dithering must be applied after encoding changes (linear/nonlinear) have been applied
-// as the final step before quantization from floating point to integer values.
-vec3 screen_space_dither(vec2 frag_coord, float bit_alignment_diviser) {
-	// Iestyn's RGB dither (7 asm instructions) from Portal 2 X360, slightly modified for VR.
-	// Removed the time component to avoid passing time into this shader.
-	vec3 dither = vec3(dot(vec2(171.0, 231.0), frag_coord));
-	dither.rgb = fract(dither.rgb / vec3(103.0, 71.0, 97.0));
+#ifdef SUBPASS
+#include "animated_dither_inc.glsl"
+#endif
 
-	// Subtract 0.5 to avoid slightly brightening the whole viewport.
-	// Use a dither strength of 100% rather than the 37.5% suggested by the original source.
-	return (dither.rgb - 0.5) / bit_alignment_diviser;
+float screen_space_dither(vec2 pixel, float levels) {
+#ifdef SUBPASS
+	return animated_ign_tpdf(pixel, params.frame_index) / levels;
+#else
+	ivec2 p = ivec2(pixel);
+	int row = int(params.frame_index & 15u) * 64;
+	ivec2 q = ivec2(-p.y, p.x) + ivec2(23, 41);
+	float n1 = texelFetch(stbn_atlas, (p & 63) + ivec2(0, row), 0).r;
+	float n2 = texelFetch(stbn_atlas, (q & 63) + ivec2(0, row), 0).r;
+	// Center each R8 rank within its uniform interval.
+	n1 = (n1 * 255.0 + 0.5) / 256.0;
+	n2 = (n2 * 255.0 + 0.5) / 256.0;
+	return (n1 + n2 - 1.0) / levels;
+#endif
 }
 
 void main() {

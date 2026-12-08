@@ -50,6 +50,7 @@ namespace RendererRD {
 
 struct MFXSpatialContext {
 	MTLFX::SpatialScalerBase *scaler = nullptr;
+	RDD::DataFormat output_format = RDD::DATA_FORMAT_MAX;
 	MFXSpatialContext() = default;
 	~MFXSpatialContext();
 };
@@ -75,7 +76,7 @@ class MFXSpatialEffect : public SpatialUpscaler {
 
 public:
 	virtual const Span<char> get_label() const final { return "MetalFX Spatial Upscale"; }
-	virtual void ensure_context(Ref<RenderSceneBuffersRD> p_render_buffers) final;
+	virtual void ensure_context(Ref<RenderSceneBuffersRD> p_render_buffers, RID p_destination) final;
 	virtual void process(Ref<RenderSceneBuffersRD> p_render_buffers, RID p_src, RID p_dst) final;
 
 	struct CreateParams {
