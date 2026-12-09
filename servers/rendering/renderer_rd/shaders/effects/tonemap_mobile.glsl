@@ -93,6 +93,13 @@ layout(constant_id = 14) const bool glow_mode_screen = false;
 layout(constant_id = 15) const bool glow_mode_softlight = false;
 layout(constant_id = 16) const bool glow_mode_replace = false;
 layout(constant_id = 17) const bool glow_mode_mix = false;
+layout(constant_id = 18) const bool use_combined_lut = false;
+layout(constant_id = 19) const bool use_tetrahedral_lut = false;
+layout(constant_id = 20) const bool use_rcas = false;
+layout(constant_id = 21) const bool use_physical_glow = false;
+layout(constant_id = 22) const bool use_local_exposure = false;
+layout(constant_id = 23) const bool use_lens_effects = false;
+layout(constant_id = 24) const bool use_even_glow_extent = false;
 
 layout(push_constant, std430) uniform Params {
 	vec3 bcs;
@@ -125,9 +132,8 @@ layout(location = 0) out vec4 frag_color;
 #include "../display_color_inc.glsl"
 #include "combine_lut_sampling_inc.glsl"
 vec3 apply_tonemapping(vec3 color) {
-	uint interpolation = params.lut_interpolation & 3u;
-	if (interpolation != 0u) {
-		vec4 lut = sample_combined_lut(combined_lut, color, interpolation == 2u);
+	if (use_combined_lut) {
+		vec4 lut = sample_combined_lut(combined_lut, color, use_tetrahedral_lut);
 		uint space = (params.lut_interpolation >> 3) & 7u;
 		bool use_rec709 = use_bcs || (params.lut_interpolation & 0x100u) != 0u;
 		if (lut.a == 0.0) return use_rec709 ? color : display_primaries(color, space);
@@ -168,7 +174,7 @@ vec2 footprint_uv(vec2 uv, vec2 size, vec2 width) {
 }
 vec3 gather_glow() {
 	vec2 delta = 0.5 / vec2(textureSize(source_glow, 0).xy);
-	if ((params.optics&1u)!=0u) {
+	if (use_physical_glow) {
 		vec2 size=vec2(textureSize(source_glow,0).xy), width=size*params.src_pixel_size;
 		vec3 sum=vec3(0);
 		for (int y=-1;y<=1;y+=2) for (int x=-1;x<=1;x+=2)
@@ -642,35 +648,44 @@ vec3 rcas(vec2 uv, vec3 c) {
 	vec3 delta = lobe * (n + s + e + w - 4.0 * c) / (1.0 + 4.0 * lobe);
 	return clamp(c + clamp(delta, -0.25 * range, 0.25 * range), vec3(0.0), vec3(65000.0));
 }
-vec3 extraction_ratio(ivec2 q,float scale) {
-	vec3 M=texelFetch(footprint_mean,SCENE_TEXEL(q),0).rgb;
-	vec3 K=texelFetch(narrow_glow,SCENE_TEXEL(q),0).rgb*scale;
-	return min(vec3(1),K/max(M,vec3(1e-12)));
+vec3 extraction_ratio(ivec2 q) {
+	return texelFetch(footprint_mean, SCENE_TEXEL(q), 0).rgb;
 }
-vec3 extracted(vec3 absolute,float scale) {
-	float peak=max(absolute.r,max(absolute.g,absolute.b));
-	float t=params.threshold;
-	float weight=t<=0.0 ? 1.0 : params.knee>0.0 ? smoothstep(t,t+params.knee,peak) : step(t,peak);
-	// A full-resolution pixel may straddle two equal-area cells on an odd axis.
-	vec2 size=vec2(textureSize(footprint_mean,0).xy);
-	vec2 width=size*params.src_pixel_size;
-	vec2 lo=max(uv_interp*size-width*.5,vec2(0)), hi=min(lo+width,size);
-	ivec2 a=ivec2(floor(lo)), b=min(ivec2(ceil(hi))-1,ivec2(size)-1);
-	vec2 f=clamp((hi-floor(lo)-1.0)/width,0.0,1.0);
-	vec3 k=extraction_ratio(a,scale);
-	if(a!=b) k=mix(mix(k,extraction_ratio(ivec2(b.x,a.y),scale),f.x),
-			mix(extraction_ratio(ivec2(a.x,b.y),scale),extraction_ratio(b,scale),f.x),f.y);
-	return min(absolute*weight,vec3(params.cap))*k;
+vec3 extracted(vec3 absolute) {
+	float peak = max(absolute.r, max(absolute.g, absolute.b));
+	float t = params.threshold;
+	float weight = t <= 0.0 ? 1.0 : params.knee > 0.0 ? smoothstep(t, t + params.knee, peak) : step(t, peak);
+	ivec2 isize = textureSize(footprint_mean, 0).xy;
+	vec3 k;
+	if (use_even_glow_extent) {
+		ivec2 q = clamp(ivec2(uv_interp * vec2(isize)), ivec2(0), isize - ivec2(1));
+		k = extraction_ratio(q);
+	} else {
+		// A full-resolution pixel may straddle two equal-area cells on an odd axis.
+		vec2 size = vec2(isize);
+		vec2 width = size * params.src_pixel_size;
+		vec2 lo = max(uv_interp * size - width * 0.5, vec2(0.0)), hi = min(lo + width, size);
+		ivec2 a = ivec2(floor(lo)), b = min(ivec2(ceil(hi)) - 1, isize - 1);
+		vec2 f = clamp((hi - floor(lo) - 1.0) / width, 0.0, 1.0);
+		k = extraction_ratio(a);
+		if (a != b) {
+			k = mix(mix(k, extraction_ratio(ivec2(b.x, a.y)), f.x),
+					mix(extraction_ratio(ivec2(a.x, b.y)), extraction_ratio(b), f.x), f.y);
+		}
+	}
+	return min(absolute * weight, vec3(params.cap)) * k;
 }
 vec3 add_lens_effects(vec3 glow, float optical_scale) {
-	if (params.halation>0.0) {
-		vec2 offset=vec2(1.5/float(textureSize(narrow_glow,0).x),0);
-		float red=textureLod(narrow_glow,SCENE_UV(uv_interp-offset),0.0).r;
-		glow += vec3(1.0,.12,.025)*red*params.halation*optical_scale;
-	}
-	if ((params.optics & 4u)!=0u)
-		glow += textureLod(wide_glow,SCENE_UV(uv_interp),0.0).rgb*textureLod(glow_map,uv_interp,0.0).r*optical_scale;
-	else if (use_glow_map) {
+	if (use_lens_effects) {
+		if (params.halation > 0.0) {
+			vec2 offset = vec2(1.5 / float(textureSize(narrow_glow, 0).x), 0.0);
+			float red = textureLod(narrow_glow, SCENE_UV(uv_interp - offset), 0.0).r;
+			glow += vec3(1.0, 0.12, 0.025) * red * params.halation * optical_scale;
+		}
+		if ((params.optics & 4u) != 0u) {
+			glow += textureLod(wide_glow, SCENE_UV(uv_interp), 0.0).rgb * textureLod(glow_map, uv_interp, 0.0).r * optical_scale;
+		}
+	} else if (use_glow_map) {
 		glow = mix(glow, texture(glow_map, uv_interp).rgb * glow, params.glow_map_strength);
 	}
 	return glow;
@@ -708,7 +723,7 @@ void main() {
 	vec2 adaptation = texelFetch(u_exposure, ivec3(0, 0, min(eye, textureSize(u_exposure, 0).z - 1)), 0).ag;
 	exposure *= adaptation.x / adaptation.y;
 	float P = adaptation.y;
-	if ((params.optics & 2u) != 0u) {
+	if (use_local_exposure) {
 		float y=dot(color.rgb,vec3(.2126,.7152,.0722))/P;
 		float logY=log2(max(y,exp2(-24.0)));
 		float z=(clamp((logY+12.0)/24.0,0.0,1.0)*15.0+.5)/16.0;
@@ -730,19 +745,18 @@ void main() {
 		sample_uv = fxaa_uv(color.rgb, exposure, uv_interp);
 		center = textureLod(source_color, SCENE_UV(sample_uv), 0.0).rgb;
 	}
-	if (params.sharpen > 0.0) center = rcas(sample_uv, center);
+	if (use_rcas) center = rcas(sample_uv, center);
 	color.rgb = center * (exposure * params.luminance_multiplier);
 
-	if (use_glow && (!glow_mode_softlight || (params.optics & 1u)!=0u)) {
-		bool physical=(params.optics & 1u)!=0u;
+	if (use_glow && (!glow_mode_softlight || use_physical_glow)) {
 		float optical_scale = exposure * params.glow_intensity;
-		if (!physical) optical_scale /= max(params.exposure, 1e-8);
+		if (!use_physical_glow) optical_scale /= max(params.exposure, 1e-8);
 		vec3 glow = gather_glow();
-		if (physical) glow -= P*extracted(unfiltered*params.luminance_multiplier/P,params.luminance_multiplier/P);
+		if (use_physical_glow) glow -= P * extracted(unfiltered * params.luminance_multiplier / P);
 		glow *= optical_scale;
-		glow = add_lens_effects(glow, params.luminance_multiplier*optical_scale);
+		glow = add_lens_effects(glow, params.luminance_multiplier * optical_scale);
 
-		if (physical) color.rgb += glow;
+		if (use_physical_glow) color.rgb += glow;
 		else if (glow_mode_mix) {
 			color.rgb = color.rgb * (1.0 - params.glow_intensity) + glow;
 		} else {
@@ -761,7 +775,7 @@ void main() {
 #ifndef SUBPASS
 	// Post-tonemap glow.
 
-	if (use_glow && glow_mode_softlight && (params.optics & 1u)==0u) {
+	if (use_glow && glow_mode_softlight && !use_physical_glow) {
 		// Apply soft light after tonemapping to mitigate the issue of discontinuity
 		// at 1.0 and higher. This makes the issue only appear with HDR output that
 		// can exceed a 1.0 output value.

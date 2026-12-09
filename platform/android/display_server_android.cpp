@@ -757,6 +757,30 @@ bool DisplayServerAndroid::window_is_hdr_output_requested(DisplayServerEnums::Wi
 bool DisplayServerAndroid::window_is_hdr_output_enabled(DisplayServerEnums::WindowID p_window) const {
 	return rendering_device && rendering_device->screen_get_output(p_window).color_space == RD::COLOR_SPACE_REC2020_PQ;
 }
+
+float DisplayServerAndroid::window_get_hdr_output_current_reference_luminance(DisplayServerEnums::WindowID p_window) const {
+	if (!rendering_device) {
+		return 0.0f;
+	}
+	const auto out = rendering_device->screen_get_output(p_window);
+	return out.extended() ? out.paper_white : 0.0f;
+}
+
+float DisplayServerAndroid::window_get_hdr_output_current_max_luminance(DisplayServerEnums::WindowID p_window) const {
+	if (!rendering_device) {
+		return 0.0f;
+	}
+	const auto out = rendering_device->screen_get_output(p_window);
+	return out.extended() ? out.peak : 0.0f;
+}
+
+float DisplayServerAndroid::window_get_output_max_linear_value(DisplayServerEnums::WindowID p_window) const {
+	if (!rendering_device) {
+		return 1.0f;
+	}
+	const auto out = rendering_device->screen_get_output(p_window);
+	return out.extended() ? MAX(out.headroom, 1.0f) : 1.0f;
+}
 #endif
 
 void DisplayServerAndroid::reset_window() {

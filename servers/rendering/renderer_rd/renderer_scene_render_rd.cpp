@@ -489,7 +489,7 @@ static void bind_combined_look(const Ref<RenderSceneBuffersRD> &rb, RID env, con
 	settings.lens_dirt = state.get("lens_dirt", false);
 	settings.vignette = state.get("vignette", 0);
 	settings.ray_scale = projection.is_orthogonal() ? Vector2() : Vector2(1.0f / projection[0][0], 1.0f / projection[1][1]);
-	const bool high_precision = !settings.encoded_lut || display.color_space == RD::COLOR_SPACE_DISPLAY_P3_SRGB || bool(state.get("high_precision", false));
+	const bool high_precision = !settings.encoded_lut || display.color_space == RD::COLOR_SPACE_DISPLAY_P3_SRGB;
 	settings.tetrahedral = state.get("tetrahedral", high_precision);
 	if (settings.combined_lut.is_valid() && (state.has("grading") || state.has("volumes"))) {
 		settings.use_1d_color_correction = false;
@@ -715,7 +715,9 @@ void RendererSceneRenderRD::_render_buffers_post_process_and_tonemap(const Rende
 				RID mean;
 				if (physical) {
 					if (!rb->has_texture(RB_SCOPE_GLOW, SNAME("source_mean"))) {
-						rb->create_texture(RB_SCOPE_GLOW, SNAME("source_mean"), RD::DATA_FORMAT_R16G16B16A16_SFLOAT, RD::TEXTURE_USAGE_COLOR_ATTACHMENT_BIT | RD::TEXTURE_USAGE_SAMPLING_BIT, RD::TEXTURE_SAMPLES_1, analysis_size);
+						const uint32_t mean_usage = RD::TEXTURE_USAGE_COLOR_ATTACHMENT_BIT | RD::TEXTURE_USAGE_SAMPLING_BIT;
+						const RD::DataFormat mean_format = RD::get_singleton()->texture_is_format_supported_for_usage(RD::DATA_FORMAT_A2B10G10R10_UNORM_PACK32, mean_usage) ? RD::DATA_FORMAT_A2B10G10R10_UNORM_PACK32 : RD::DATA_FORMAT_R16G16B16A16_SFLOAT;
+						rb->create_texture(RB_SCOPE_GLOW, SNAME("source_mean"), mean_format, mean_usage, RD::TEXTURE_SAMPLES_1, analysis_size);
 					}
 					mean = rb->get_texture_slice(RB_SCOPE_GLOW, SNAME("source_mean"), l, 0);
 				}

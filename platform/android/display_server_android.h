@@ -160,6 +160,9 @@ public:
 	bool window_is_hdr_output_supported(DisplayServerEnums::WindowID p_window) const override;
 	bool window_is_hdr_output_requested(DisplayServerEnums::WindowID p_window) const override;
 	bool window_is_hdr_output_enabled(DisplayServerEnums::WindowID p_window) const override;
+	float window_get_hdr_output_current_reference_luminance(DisplayServerEnums::WindowID p_window = DisplayServerEnums::MAIN_WINDOW_ID) const override;
+	float window_get_hdr_output_current_max_luminance(DisplayServerEnums::WindowID p_window = DisplayServerEnums::MAIN_WINDOW_ID) const override;
+	float window_get_output_max_linear_value(DisplayServerEnums::WindowID p_window = DisplayServerEnums::MAIN_WINDOW_ID) const override;
 #endif
 	virtual int screen_get_dpi(int p_screen = DisplayServerEnums::SCREEN_OF_MAIN_WINDOW) const override;
 	virtual float screen_get_scale(int p_screen = DisplayServerEnums::SCREEN_OF_MAIN_WINDOW) const override;

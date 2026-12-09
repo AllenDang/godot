@@ -227,9 +227,12 @@ void main() {
 	}
 	frag_color = vec4(karis / (weights * scale), 1.0);
 #ifdef PHYSICAL
-	vec3 M=selected/(extent.x*extent.y);
-	footprint_mean=vec4(rne_fp16(M),1.0);
-	frag_color.rgb=rne_fp16(min(scatter_source(frag_color.rgb*scale),M)/scale);
+	vec3 M = selected / (extent.x * extent.y);
+	vec3 K = min(scatter_source(frag_color.rgb * scale), M);
+	// Precompute the [0, 1] extraction ratio k = K / M at quarter resolution so full-res
+	// tonemap only performs a single low-bandwidth fetch without re-reading narrow_glow.
+	footprint_mean = vec4(min(vec3(1.0), K / max(M, vec3(1e-12))), 1.0);
+	frag_color.rgb = rne_fp16(K / scale);
 	return;
 #endif
 	// Apply strength a second time since it usually gets added at each level.

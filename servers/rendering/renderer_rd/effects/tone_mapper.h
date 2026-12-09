@@ -98,7 +98,14 @@ private:
 		TONEMAP_MOBILE_FLAG_GLOW_MODE_SOFTLIGHT = (1 << 15),
 		TONEMAP_MOBILE_FLAG_GLOW_MODE_REPLACE = (1 << 16),
 		TONEMAP_MOBILE_FLAG_GLOW_MODE_MIX = (1 << 17),
-		TONEMAP_MOBILE_ADRENO_BUG = (1 << 18), // Needs to be last so we force the pipeline cache to specify specializations for all variants.
+		TONEMAP_MOBILE_FLAG_USE_COMBINED_LUT = (1 << 18),
+		TONEMAP_MOBILE_FLAG_USE_TETRAHEDRAL_LUT = (1 << 19),
+		TONEMAP_MOBILE_FLAG_USE_RCAS = (1 << 20),
+		TONEMAP_MOBILE_FLAG_USE_PHYSICAL_GLOW = (1 << 21),
+		TONEMAP_MOBILE_FLAG_USE_LOCAL_EXPOSURE = (1 << 22),
+		TONEMAP_MOBILE_FLAG_USE_LENS_EFFECTS = (1 << 23),
+		TONEMAP_MOBILE_FLAG_USE_EVEN_GLOW_EXTENT = (1 << 24),
+		TONEMAP_MOBILE_ADRENO_BUG = (1 << 25), // Needs to be last so we force the pipeline cache to specify specializations for all variants.
 	};
 
 	struct TonemapPushConstant {
