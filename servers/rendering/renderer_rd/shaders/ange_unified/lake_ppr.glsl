@@ -1,0 +1,91 @@
+#[compute]
+#version 450
+#VERSION_DEFINES
+#include "gi_screen_common_inc.glsl"
+
+layout(local_size_x = 8, local_size_y = 8) in;
+layout(set = 0, binding = 0, r32i) uniform iimage2D winners;
+layout(set = 0, binding = 1) uniform sampler2D depths;
+#ifdef RESOLVE
+layout(set = 0, binding = 2) uniform sampler2D radiance;
+layout(set = 0, binding = 3, rgba16f) uniform writeonly image2D reflection;
+#endif
+// Signed world height of a view-space point relative to the selected plane.
+layout(push_constant, std430) uniform Plane { vec4 equation; uint bound_count; } lake;
+#ifdef LIMIT_LAYERS
+layout(set = 0, binding = 5, std430) readonly buffer LayerBounds { vec4 boxes[]; } layers;
+layout(set = 0, binding = 6) uniform sampler2D opaque_depth;
+bool layer_selected(vec2 uv, float expected_z) {
+	ivec2 size = textureSize(opaque_depth, 0);
+	ivec2 texel = ivec2(uv * vec2(size));
+	float depth = texelFetch(opaque_depth, texel, 0).r;
+	vec4 h = params.inv_proj * vec4((vec2(texel) + 0.5) / vec2(size) * 2.0 - 1.0, depth, 1.0);
+	vec3 view = h.xyz / h.w;
+	if (depth <= 0.0 || abs(view.z - expected_z) > max(0.16, -expected_z * 0.035)) return false;
+	vec3 world = (params.camera_to_world * vec4(view, 1.0)).xyz;
+	bool selected = false;
+	for (uint i = 0u; i < lake.bound_count; ++i) {
+		vec4 lo = layers.boxes[2u*i], hi = layers.boxes[2u*i+1u];
+		if (all(greaterThanEqual(world, lo.xyz - 0.005)) && all(lessThanEqual(world, hi.xyz + 0.005))) {
+			if (lo.w == 0.0) return false;
+			selected = true;
+		}
+	}
+	return selected;
+}
+#endif
+
+vec3 mirror_point(vec3 point) {
+	return point - 2.0 * dot(lake.equation, vec4(point, 1.0)) * lake.equation.xyz;
+}
+
+vec2 projected(vec3 point) {
+	vec4 clip = params.proj * vec4(point, 1.0);
+	return clip.xy / clip.w * 0.5 + 0.5;
+}
+
+bool inside(vec2 uv) {
+	return all(greaterThanEqual(uv, vec2(0.0))) && all(lessThan(uv, vec2(1.0)));
+}
+
+void main() {
+	ivec2 pixel = ivec2(gl_GlobalInvocationID.xy);
+	ivec2 extent = imageSize(winners);
+	if (any(greaterThanEqual(pixel, extent))) return;
+#ifndef RESOLVE
+	float z = texelFetch(depths, pixel, 0).r;
+	if (z >= 120.0 || z <= 0.0) return;
+	vec3 point = view_position((vec2(pixel) + 0.5) / vec2(extent), z);
+	if (dot(lake.equation, vec4(point, 1.0)) <= 0.01) return;
+	vec3 reflected = mirror_point(point);
+	if (reflected.z >= -0.01) return;
+	vec2 uv = projected(reflected);
+	// Positive depth bits preserve ordering. Bias into negative keys so a
+	// native integer clear to zero represents an empty pixel on every backend.
+	if (inside(uv)) imageAtomicMin(winners, ivec2(uv * vec2(extent)), floatBitsToInt(-reflected.z) - 2147483647);
+#else
+	ivec2 source = pixel;
+	int key = imageLoad(winners, source).r;
+	float confidence = 1.0;
+	if (key == 0) {
+		ivec2 left = max(pixel - ivec2(1, 0), ivec2(0));
+		ivec2 right = min(pixel + ivec2(1, 0), extent - 1);
+		int a = imageLoad(winners, left).r, b = imageLoad(winners, right).r;
+		source = a < b ? left : right;
+		key = min(a, b);
+		confidence = 0.65;
+	}
+	vec4 result = vec4(0);
+	if (key != 0) {
+		vec3 point = mirror_point(view_position((vec2(source) + 0.5) / vec2(extent), intBitsToFloat(key + 2147483647)));
+		vec2 uv = projected(point);
+		if (inside(uv) && abs(textureLod(depths, uv, 0).r + point.z) < max(0.16, -point.z * 0.035)) {
+			#ifdef LIMIT_LAYERS
+			if (layer_selected(uv, point.z))
+#endif
+				result = vec4(textureLod(radiance, uv, 0).rgb, confidence);
+		}
+	}
+	imageStore(reflection, pixel, result);
+#endif
+}

@@ -88,6 +88,10 @@ layout(set = 0, binding = 2, std140) uniform SkySceneData {
 	mat3 height_fog_capture_next_xform;
 	mat4 height_fog_inv_projection;
 	vec4 height_fog_view;
+	vec4 waterline;
+	vec4 water_extinction;
+	vec4 water_scatter;
+	vec4 water_ray_controls;
 	vec4 height_fog_capture;
 	vec4 height_fog_fallback;
 	vec4 height_fog_radiance;
@@ -256,9 +260,12 @@ float atan2_approx(float y, float x) {
 	return r;
 }
 
+#include "water_view_inc.glsl"
 void main() {
 	vec2 uv = uv_interp * 0.5 + 0.5;
 	vec3 cube_normal;
+	vec3 water_shafts = vec3(0.0);
+	float water_coverage=0., water_path=0., window=1.;
 	vec3 height_fog_world_ray = vec3(0.0, 1.0, 0.0);
 	vec3 height_fog_origin = params.position;
 #ifdef USE_CUBEMAP_PASS
@@ -282,7 +289,7 @@ void main() {
 #endif
 	// Physical fog follows the camera projection, independently of the artwork's
 	// custom sky FOV above. Two finite depths also support infinite far planes.
-	if (sky_scene_data.height_fog.options.z > 0.0) {
+	if (sky_scene_data.height_fog.options.z > 0.0 || sky_scene_data.water_extinction.w!=0.) {
 #ifdef USE_MULTIVIEW
 		mat4 fog_inverse_projection = sky_scene_data.view_inv_projections[ViewIndex];
 		vec4 fog_near_h = fog_inverse_projection * vec4(uv_interp, 1.0, 1.0);
@@ -316,6 +323,34 @@ void main() {
 	}
 	cube_normal = mat3(params.orientation) * cube_normal;
 	cube_normal = normalize(cube_normal);
+	if (sky_scene_data.water_extinction.w != 0.0) {
+		float d = camera_water_distance(sky_scene_data.waterline, uv);
+		water_coverage = camera_water_coverage(d);
+		if (sky_scene_data.water_scatter.w > 0.0 && water_coverage == 0.0) discard;
+		vec3 ray = height_fog_world_ray;
+		const float eta = 1.333;
+		float sin2_t = eta * eta * (1.0 - ray.y * ray.y);
+		window = 0.0;
+		water_path = ray.y > 0.0 ? max(-d, 0.0) / max(ray.y, 0.0001) : sky_scene_data.z_far;
+		if (d < 0.0 && sky_scene_data.directional_light_count > 0u) {
+			water_shafts = water_sun_shafts(height_fog_origin, ray, d, water_path,
+					directional_lights.data[0].direction_energy.xyz,
+					directional_lights.data[0].color_size.xyz * directional_lights.data[0].direction_energy.w,
+					sky_scene_data.water_extinction.rgb, params.time, sky_scene_data.water_ray_controls.xy);
+		}
+		if (ray.y > 0.0 && sin2_t < 1.0) {
+			float cos_t = sqrt(1.0 - sin2_t);
+			float rs = (eta * ray.y - cos_t) / (eta * ray.y + cos_t);
+			float rp = (ray.y - eta * cos_t) / (ray.y + eta * cos_t);
+			window = 1.0 - 0.5 * (rs * rs + rp * rp);
+			vec3 through = vec3(eta * ray.x, cos_t, eta * ray.z);
+			vec3 artwork = mat3(params.orientation) * transpose(mat3(sky_scene_data.height_fog_world_from_view)) * through;
+			cube_normal = normalize(mix(cube_normal, artwork, water_coverage));
+			height_fog_origin += ray * water_path * water_coverage;
+			height_fog_world_ray = normalize(mix(ray, through, water_coverage));
+		}
+	}
+
 #endif
 
 #ifdef SKY_COORDS_USED
@@ -373,6 +408,8 @@ void main() {
 	// Apply environment 'brightness' setting separately before fog to ensure consistent luminance.
 	frag_color.rgb = frag_color.rgb * params.brightness_multiplier;
 
+	vec3 clear_sky=frag_color.rgb;
+
 #if !defined(DISABLE_FOG) && !defined(USE_CUBEMAP_PASS)
 
 	// Draw "fixed" fog before volumetric fog to ensure volumetric fog can appear in front of the sky.
@@ -385,6 +422,7 @@ void main() {
 		vec3 capture_color = capture_ready && sky_scene_data.height_fog.source.w > 0.0 ? height_fog_capture_sample(cube_normal) : vec3(0.0);
 		vec4 native_fog = height_fog_integrate(sky_scene_data.height_fog, height_fog_origin, height_fog_world_ray, 0.0, true, capture_color, capture_ready);
 		frag_color.rgb = frag_color.rgb * native_fog.a + native_fog.rgb * sky_scene_data.height_fog_view.w;
+		clear_sky = frag_color.rgb;
 		if (sky_scene_data.height_fog.options.y == 1.0) {
 			frag_color.rgb = vec3(native_fog.a);
 		} else if (sky_scene_data.height_fog.options.y == 2.0) {
@@ -415,6 +453,12 @@ void main() {
 	}
 
 #endif // DISABLE_FOG
+
+	if (water_coverage>0.) {
+		vec3 source=sky_scene_data.water_scatter.rgb*sky_scene_data.height_fog_view.w;
+		vec3 interface_color=mix(source,clear_sky,window);
+		frag_color.rgb=mix(frag_color.rgb,camera_water_transport(interface_color,sky_scene_data.water_extinction.rgb,source,water_path) + water_shafts,water_coverage);
+	}
 
 	// For mobile renderer we're multiplying by 0.5 as we're using a UNORM buffer.
 	// For both mobile and clustered, we also bake in the exposure value for the environment and camera.

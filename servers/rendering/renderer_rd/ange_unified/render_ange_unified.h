@@ -37,6 +37,7 @@
 #include "servers/rendering/renderer_rd/ange_unified/kulla_conty_lut.h"
 #include "servers/rendering/renderer_rd/ange_unified/realtime_hybrid_gi.h"
 #include "servers/rendering/renderer_rd/ange_unified/scene_shader_ange_unified.h"
+#include "servers/rendering/renderer_rd/ange_unified/water_projected_area.h"
 #include "servers/rendering/renderer_rd/ange_unified/world_voxel_gi.h"
 #include "servers/rendering/renderer_rd/ange_unified/zbin_light_grid.h"
 #include "servers/rendering/renderer_rd/environment/aerial_perspective.h"
@@ -44,6 +45,7 @@
 #include "servers/rendering/renderer_rd/renderer_scene_render_rd.h"
 #include "servers/rendering/renderer_rd/shaders/ange_unified/sdsm_reduce.glsl.gen.h"
 #include "servers/rendering/renderer_rd/shaders/ange_unified/tile_lighting_pass.glsl.gen.h"
+#include "servers/rendering/storage/water_budget_view.h"
 
 #define RB_SCOPE_ANGE_UNIFIED SNAME("ange_unified")
 
@@ -154,6 +156,7 @@ private:
 	HashMap<TilePipelineKey, RID, TilePipelineKey> tile_lighting_pipelines;
 
 	KullaContyLut kulla_conty_lut;
+	RID water_absorption_lut;
 	ZBinLightGrid zbin_light_grid;
 	RealtimeHybridGI hybrid_gi;
 	WorldVoxelGI world_voxels;
@@ -169,6 +172,7 @@ private:
 	ScreenGITextures current_screen_gi;
 	RID current_prev_depth_tex;
 	AngeUnifiedParamsUBO active_ubo_cpu = {};
+	WaterProjectedArea water_area;
 
 	static constexpr uint32_t MAX_TILE_RECEIVER_MASKS = 8;
 	struct TileLightingPushConstant {
@@ -201,6 +205,8 @@ private:
 		RID last_resolved_color;
 		RID last_resolved_depth;
 		ScreenGIHistory screen_history;
+		WaterBudgetView water_budget;
+		WaterBudgetGovernor draw_budget;
 
 		struct ShadowDistribution {
 			RID buffer;
@@ -232,7 +238,7 @@ private:
 			RID vel_tex;
 			uint32_t views = 0;
 		};
-		MainFBCacheEntry cached_main_fb[64];
+		MainFBCacheEntry cached_main_fb[128];
 
 		struct GBufferInputUsetEntry {
 			RID shader_rd;
@@ -243,7 +249,7 @@ private:
 		GBufferInputUsetEntry cached_gbuf_input_uset[2];
 
 		void clear_cached_handles() {
-			for (int i = 0; i < 64; i++) {
+			for (int i = 0; i < 128; i++) {
 				cached_main_fb[i] = MainFBCacheEntry();
 			}
 			for (int i = 0; i < 2; i++) {
@@ -253,7 +259,7 @@ private:
 
 		void ensure_allocated(RD::DataFormat p_color_format);
 		RID ensure_raw_scene_color();
-		RID get_main_multipass_fb(bool p_use_raw_color, bool p_use_flora = false, bool p_flora_desktop_compute = false, bool p_flora_has_velocity = false);
+		RID get_main_multipass_fb(bool p_use_raw_color, bool p_use_flora = false, bool p_flora_desktop_compute = false, bool p_flora_has_velocity = false, bool p_water_input = false);
 		RID get_single_forward_fb(bool p_use_raw_color, bool p_resolve_depth = false);
 		RID get_gbuffer_input_uniform_set(RID p_tile_shader_rd);
 		RID get_motion_vectors_fb();
@@ -306,6 +312,13 @@ private:
 		bool use_material_feedback = false;
 		bool dynamic_motion_only = false;
 		bool allow_reflection_probes = true;
+		uint32_t water_quality = 0;
+		bool water_input = false;
+		bool water_depth_write = false;
+		bool water_zbin = false;
+		bool lake_ppr = false;
+		RD::FramebufferFormatID fused_format = 0;
+		int fused_subpass = -1;
 		bool defer_opaque_fog = false;
 
 		RenderListParameters(GeometryInstanceSurfaceDataCache **p_elements, RenderElementInfo *p_element_info, int p_element_count, bool p_reverse_cull, PassMode p_pass_mode, RID p_render_pass_uniform_set, SceneShaderAngeUnified::ShaderSpecialization p_base_specialization, bool p_force_wireframe = false, const Vector2 &p_uv_offset = Vector2(), float p_lod_distance_multiplier = 0.0f, float p_screen_mesh_lod_threshold = 0.0f, uint32_t p_view_count = 1, uint32_t p_element_offset = 0, bool p_use_material_feedback = false) {
@@ -333,7 +346,7 @@ private:
 	void _render_shadow_end(Ref<RenderSceneBuffersRD> p_rb = Ref<RenderSceneBuffersRD>(), bool p_far_leaf_cutout = true);
 
 	void _render_scene_shadows(RenderDataRD *p_render_data, RID p_primary_sun, const Vector3 &p_sun_direction);
-	TileLightFeatures _build_unified_lighting_and_shadows(RenderDataRD *p_render_data, Ref<RenderBufferDataAngeUnified> p_rb_data, bool p_is_reflection_probe, const Color &p_default_bg_color, const Color &p_flat_reflection);
+	TileLightFeatures _build_unified_lighting_and_shadows(RenderDataRD *p_render_data, Ref<RenderBufferDataAngeUnified> p_rb_data, bool p_is_reflection_probe, const Color &p_default_bg_color, const Color &p_flat_reflection, bool p_water);
 	RID _get_tile_lighting_shader(uint32_t p_variant);
 	RID _get_tile_lighting_pipeline(const TilePipelineKey &p_key, RID p_shader_rid);
 	RID _get_tile_base_uniform_set(uint32_t p_variant, RID p_tile_shader_rd);
@@ -370,6 +383,7 @@ private:
 		RID voxel_geom;
 		RID voxel_params;
 		RID screen_rad;
+		RID water_depth, water_hiz, water_radiance, water_input, lake_reflection;
 	};
 	static constexpr uint32_t RP_USET_MEMO_BUCKETS = 32;
 	struct RenderPassUsetMemoEntry {
@@ -743,6 +757,7 @@ protected:
 			RID pipeline;
 			bool valid = false;
 		};
+		mutable uint32_t fused_hash = 0, fused_generation = UINT32_MAX;
 		mutable PsoCache pso_cache[2]; // 0 = main pass, 1 = shadow pass (specialized PSOs only)
 
 		GeometryInstanceSurfaceDataCache *next = nullptr;

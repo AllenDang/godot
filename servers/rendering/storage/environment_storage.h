@@ -103,6 +103,8 @@ public:
 		bool capsule_shadows = true;
 		int world_reflections = -1;
 		int screen_quality = 1;
+		double water_budget_target_ms = 2.0;
+		double water_budget_frame_ms = 16.67;
 		int world_rays = 0;
 		int world_refresh_frames = 8;
 		int cascade_distribution = -1;

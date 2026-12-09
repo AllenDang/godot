@@ -39,6 +39,7 @@
 #include "servers/rendering/rendering_device.h"
 #include "servers/rendering/rendering_server_types.h"
 #include "servers/rendering/shader_compiler.h"
+#include "servers/rendering/storage/water_view_medium.h"
 
 // Forward declare RendererSceneRenderRD so we can pass it into some of our methods, these classes are pretty tightly bound
 class RendererSceneRenderRD;
@@ -169,6 +170,7 @@ public:
 			float height_fog_capture_next_xform[12];
 			float height_fog_inv_projection[16];
 			float height_fog_view[4]; // orthographic, capture view, complete source, exposure
+			WaterViewMedium water_view;
 			float height_fog_capture[4]; // managed, shared blend, old complete, roughness layers
 			float height_fog_fallback[4];
 			float height_fog_radiance[4]; // border, reserved

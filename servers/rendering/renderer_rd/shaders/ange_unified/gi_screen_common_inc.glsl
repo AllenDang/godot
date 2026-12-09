@@ -15,7 +15,7 @@ layout(set = 0, binding = 4, std140) uniform ScreenGiParams {
 	int step_count;
 	int use_bent;
 	int use_spatial_filter;
-	int padding;
+	int linear_radiance;
 	vec4 uv_to_view_sb;
 	vec4 mip_sb[5];
 	ivec4 mip_size_hi[5];
@@ -66,4 +66,11 @@ vec3 depth_normal(sampler2D depths, ivec2 p, int lod, vec3 center) {
 		return n * ((facing < 0.0 ? -1.0 : 1.0) * inversesqrt(len2));
 	}
 	return p23 == 0.0 ? vec3(0.0, 0.0, 1.0) : normalize(-center);
+}
+
+// Shared pyramids store scene-linear HDR. Bound the GI estimator at consumption.
+vec3 gi_compress_highlights(vec3 color) {
+	float y = dot(color, vec3(0.2126, 0.7152, 0.0722));
+	float excess = max(y - 8.0, 0.0);
+	return color * ((min(y, 8.0) + 8.0 * excess / (8.0 + excess)) / max(y, 1e-8));
 }

@@ -366,6 +366,12 @@ void QueryPool::get_results(uint32_t p_count, uint64_t *r_results) {
 }
 
 void MDCommandBuffer::timestamp_write(QueryPool *p_pool, uint32_t p_index) {
+	if (type == MDCommandBufferStateType::Render) {
+		if (render.encoder) {
+			render.encoder->sampleCountersInBuffer(p_pool->get_sample_buffer(), p_index, true);
+		}
+		return;
+	}
 	end();
 
 	NS::SharedPtr<MTL::BlitPassDescriptor> desc = NS::TransferPtr(MTL::BlitPassDescriptor::alloc()->init());

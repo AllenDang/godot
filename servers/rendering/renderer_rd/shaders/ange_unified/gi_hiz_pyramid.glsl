@@ -41,13 +41,9 @@ pc;
 #ifndef DEPTH_ONLY
 vec3 tone_compress_first(vec3 raw_rgb, out float out_w) {
 	vec3 color = max(raw_rgb * params.luminance_multiplier, vec3(0.0));
-	float luma = dot(color, vec3(0.2126, 0.7152, 0.0722));
-	// Identity up to 8, continuous unit slope at the knee, asymptote 16.
-	float excess = max(luma - 8.0, 0.0);
-	float new_luma = min(luma, 8.0) + 8.0 * excess / (8.0 + excess);
-	color *= new_luma / max(luma, 1e-8);
-	out_w = 1.0 / (1.0 + new_luma);
-	return color;
+	vec3 compressed = gi_compress_highlights(color);
+	out_w = 1.0 / (1.0 + dot(compressed, vec3(0.2126, 0.7152, 0.0722)));
+	return params.linear_radiance != 0 ? color : compressed;
 }
 
 void accum_first(ivec2 q, float z, float ndc_limit, vec2 inv_src_size, bool zero_uv_off, inout vec3 sum, inout float weight) {

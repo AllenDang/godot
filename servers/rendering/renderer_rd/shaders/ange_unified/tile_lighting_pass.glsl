@@ -412,6 +412,7 @@ vec4 ange_legacy_fog_process(vec3 vertex) {
 	return vec4(fog_color, clamp(fog_amount, 0.0, 1.0));
 }
 
+#include "camera_water_inc.glsl"
 void main() {
 	vec4 g2 = subpassLoad(gbuf2_in);
 	uint flags = uint(floor(g2.a * 255.0 + 0.5));
@@ -945,7 +946,8 @@ void main() {
 			}
 #ifdef TILE_WORLD_REFLECTIONS_ENABLED
 			if ((tile_view_features & TILE_WORLD_REFLECTIONS) != 0u) {
-				ange_reflect_world(world_pos, world_normal, world_ref_vec, roughness, max(f0.r, max(f0.g, f0.b)), material_visibility, rough_surface, local_reflection);
+				float base_f0 = max(f0.r, max(f0.g, f0.b));
+				ange_reflect_world(world_pos, world_normal, world_ref_vec, roughness, base_f0, mix(base_f0, 1.0, fdv_s5_px), material_visibility, rough_surface, local_reflection);
 			}
 #endif
 			if (local_reflection.a < 1.0) {
@@ -1008,7 +1010,7 @@ void main() {
 			}
 #ifdef TILE_WORLD_REFLECTIONS_ENABLED
 			if ((tile_view_features & TILE_WORLD_REFLECTIONS) != 0u) {
-				ange_reflect_world(world_pos, world_normal, world_ref_vec, cc_roughness, cc_f, material_visibility, vec4(0.0), local_coat);
+				ange_reflect_world(world_pos, world_normal, world_ref_vec, cc_roughness, 0.04 * g1.b, cc_f, material_visibility, vec4(0.0), local_coat);
 			}
 #endif
 			indirect_specular_light += local_coat.rgb * cc_f;
@@ -1084,5 +1086,9 @@ void main() {
 #endif
 	}
 
+	if (ange_unified.water_extinction.w != 0.) {
+		CameraWaterTransport w = camera_water_transport_for(vertex, (flags & ANGE_GBUF_FLAG_FOG_DISABLED) == 0u);
+		out_rgb=mix(out_rgb,camera_water_color(lit_radiance,w)/float(sc_luminance_multiplier()),w.coverage);
+	}
 	frag_lighting = vec4(clamp(out_rgb, vec3(0.0), vec3(65000.0)), 0.0);
 }

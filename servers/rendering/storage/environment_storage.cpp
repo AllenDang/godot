@@ -933,6 +933,8 @@ Dictionary RendererEnvironmentStorage::environment_get_unified_lighting_state(RI
 	state[SNAME("world_rays")] = String::num_int64(settings.world_rays ? settings.world_rays : int(GLOBAL_GET("rendering/global_illumination/ange_unified/world_probe_ray_count")));
 	state[SNAME("world_refresh_frames")] = String::num_int64(settings.world_refresh_frames);
 	const char *tiers[] = { "low", "medium", "high" };
+	state[SNAME("water_budget_target_ms")] = settings.water_budget_target_ms;
+	state[SNAME("water_budget_frame_ms")] = settings.water_budget_frame_ms;
 	state[SNAME("screen_quality")] = tiers[settings.screen_quality];
 	int distribution = settings.cascade_distribution;
 	if (distribution < 0) {
@@ -970,6 +972,9 @@ void RendererEnvironmentStorage::environment_set_unified_lighting(RID p_env, con
 	if (p_options.has(SNAME("world_reflections"))) {
 		next.world_reflections = bool(p_options[SNAME("world_reflections")]);
 	}
+	next.water_budget_target_ms = p_options.get(SNAME("water_budget_target_ms"), next.water_budget_target_ms);
+	next.water_budget_frame_ms = p_options.get(SNAME("water_budget_frame_ms"), next.water_budget_frame_ms);
+	ERR_FAIL_COND(!(next.water_budget_target_ms > 0 && next.water_budget_frame_ms > 0));
 	next.screen_quality = CLAMP(int(p_options.get(SNAME("screen_quality"), 1)), 0, 2);
 	next.world_rays = int(p_options.get(SNAME("world_rays"), 0));
 	ERR_FAIL_COND(next.world_rays != 0 && next.world_rays != 32 && next.world_rays != 64);

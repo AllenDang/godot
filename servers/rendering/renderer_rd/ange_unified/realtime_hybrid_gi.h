@@ -38,6 +38,7 @@
 #include "servers/rendering/renderer_rd/shaders/ange_unified/gi_screen_denoise.glsl.gen.h"
 #include "servers/rendering/renderer_rd/shaders/ange_unified/gi_screen_guide.glsl.gen.h"
 #include "servers/rendering/renderer_rd/shaders/ange_unified/gi_screen_probes.glsl.gen.h"
+#include "servers/rendering/renderer_rd/shaders/ange_unified/lake_ppr.glsl.gen.h"
 #include "servers/rendering/renderer_rd/storage_rd/render_scene_buffers_rd.h"
 #include "servers/rendering/storage/environment_storage.h"
 
@@ -45,6 +46,7 @@ namespace RendererSceneRenderImplementation {
 
 // Per render buffer: raster camera for the pending input and for the last filtered output.
 struct ScreenGIHistory {
+	uint64_t input_frame = 0;
 	Projection projection;
 	Transform3D camera;
 	Vector2 color_uv_offset;
@@ -67,19 +69,27 @@ struct ScreenGIHistory {
 		bool filter = false;
 		bool populated = false;
 
-		Size2i mip_extents[5];
+		// RD texture dimensions are uint32_t; even the largest chain fits.
+		static constexpr int MAX_MIPS = 32;
+		Size2i mip_extents[MAX_MIPS];
+		bool water_layout = false;
+		uint64_t produced_frame = 0;
+		RID produced_depth;
+		RID ppr_sets[2][3];
+		Projection produced_projection;
+		uint32_t produced_slot = 0;
 		RID depth_tex[2];
-		RID depth_mip[2][5];
-		RID radiance_tex;
-		RID radiance_mip[5];
+		RID depth_mip[2][MAX_MIPS];
+		RID radiance_tex[2];
+		RID radiance_mip[2][MAX_MIPS];
 		RID guide_tex;
-		RID guide_mip[5];
+		RID guide_mip[MAX_MIPS];
 		RID raw_gi_tex;
 		RID raw_bent_tex;
 		RID filtered_gi_tex[2];
 		RID filtered_bent_tex[2];
 
-		RID guide_uset[2][5];
+		RID guide_uset[2][MAX_MIPS];
 		RID screen_uset[2];
 		RID denoise_uset[2];
 		struct PyramidEntry {
@@ -87,9 +97,13 @@ struct ScreenGIHistory {
 			RID src_color;
 			RID uset;
 		};
-		PyramidEntry pyramid_l0[2][2];
-		uint8_t pyramid_l0_next[2] = {};
-		RID pyramid_uset[2][5];
+		struct ReductionSets {
+			PyramidEntry pyramid_l0[2][2];
+			uint8_t pyramid_l0_next[2] = {};
+			RID pyramid_uset[2][MAX_MIPS];
+			bool radiance = false;
+		};
+		ReductionSets gi_sets, water_sets;
 
 		void clear() {
 			*this = CachedResources();
@@ -145,6 +159,9 @@ private:
 	GiScreenGuideShaderRD guide_shader;
 	RID guide_version;
 	RID guide_pipeline;
+	LakePprShaderRD ppr_shader;
+	RID ppr_version, ppr_pipeline[3], ppr_bounds;
+	uint32_t ppr_bounds_capacity = 0;
 	GiHizPyramidShaderRD pyramid_shader;
 	RID pyramid_version;
 	RID pyramid_pipeline[5];
@@ -170,7 +187,11 @@ private:
 	uint8_t probe_uset_next[2] = {};
 	bool initialized = false;
 
+	void prepare_pyramid(Ref<RenderSceneBuffersRD> p_rb, ScreenGIHistory &r_history, const RendererEnvironmentStorage::UnifiedLighting &p_quality, bool p_radiance, bool p_water);
+	void reduce_pyramid(ScreenGIHistory::CachedResources &rc, uint32_t dst, RID src_z, RID src_color, bool water);
 public:
+	RID project_lake(Ref<RenderSceneBuffersRD> rb, ScreenGIHistory &history, const Vector4 &plane, const LocalVector<float> &layer_bounds, RID opaque_color);
+	void produce_water_pyramid(Ref<RenderSceneBuffersRD> p_rb, ScreenGIHistory &r_history, const RendererEnvironmentStorage::UnifiedLighting &p_quality, const Projection &p_projection, const Transform3D &p_camera, RID p_depth, RID p_color, uint64_t p_frame);
 	void initialize();
 	void free();
 
@@ -195,7 +216,7 @@ public:
 			float p_ssao_intensity,
 			RID p_prev_color_tex,
 			RID p_prev_depth_tex,
-			bool p_prev_frame_valid,
+			bool p_prev_frame_valid, bool p_water,
 			AngeUnifiedParamsUBO &r_ubo,
 			ScreenGITextures &r_screen);
 

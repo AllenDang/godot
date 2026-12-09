@@ -100,6 +100,7 @@ void RenderingDeviceDriverMetal::_resolve_sync_mode() {
 		// Apple GPUs only sample counters at stage boundaries, which is all the
 		// timestamp encoders rely on.
 		timestamp_queries_supported = device->supportsCounterSampling(MTL::CounterSamplingPointAtStageBoundary);
+		capabilities.draw_timestamps = timestamp_queries_supported && device->supportsCounterSampling(MTL::CounterSamplingPointAtDrawBoundary);
 	} else {
 		print_verbose("Metal 3: Native hazard tracking enabled.");
 	}

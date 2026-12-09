@@ -83,6 +83,7 @@ public:
 			TYPE_BIND_UNIFORM_SETS,
 			TYPE_BIND_VERTEX_BUFFERS,
 			TYPE_CLEAR_ATTACHMENTS,
+			TYPE_TIMESTAMP,
 			TYPE_DRAW,
 			TYPE_DRAW_INDEXED,
 			TYPE_DRAW_INDIRECT,
@@ -694,6 +695,11 @@ private:
 		}
 	};
 
+	struct DrawListTimestampInstruction : DrawListInstruction {
+		RDD::QueryPoolID pool;
+		uint32_t index;
+	};
+
 	struct DrawListNextSubpassInstruction : DrawListInstruction {
 		RDD::CommandBufferType command_buffer_type;
 	};
@@ -972,6 +978,7 @@ public:
 	void add_draw_list_draw_indirect(RDD::BufferID p_buffer, uint32_t p_offset, uint32_t p_draw_count, uint32_t p_stride);
 	void add_draw_list_draw_indexed_indirect(RDD::BufferID p_buffer, uint32_t p_offset, uint32_t p_draw_count, uint32_t p_stride);
 	void add_draw_list_execute_commands(RDD::CommandBufferID p_command_buffer);
+	void add_draw_list_timestamp(RDD::QueryPoolID p_pool, uint32_t p_index);
 	void add_draw_list_next_subpass(RDD::CommandBufferType p_command_buffer_type);
 	void add_draw_list_set_blend_constants(const Color &p_color);
 	void add_draw_list_set_line_width(float p_width);

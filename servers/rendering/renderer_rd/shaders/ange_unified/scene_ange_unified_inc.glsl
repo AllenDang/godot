@@ -267,7 +267,7 @@ layout(constant_id = 3) const bool sc_emulate_point_size = false;
 #define ANGE_GBUF_FLAG_FOG_DISABLED (1u << 3)
 #define ANGE_GBUF_FLAG_SPECULAR_OCCLUSION_DISABLED (1u << 4)
 
-// Exact std140 UBO matching AngeUnifiedParamsUBO (848 bytes):
+// Exact std140 UBO matching AngeUnifiedParamsUBO (928 bytes):
 struct AngeUnifiedParams {
 	mat4 prev_view_proj;
 	vec4 prev_view_depth_row;
@@ -288,6 +288,11 @@ struct AngeUnifiedParams {
 	float sdsm_active;
 	vec4 dir_soft_cone_radius[2];
 	vec4 primary_sun_prev_clip_dir;
+	vec4 waterline;
+	vec4 water_extinction;
+	vec4 water_scatter;
+	vec4 water_ray_controls;
+	vec4 water_budget;
 };
 
 /* Set 0: Base Pass */
@@ -381,6 +386,7 @@ layout(set = 0, binding = 15) uniform texture2D ltc_lut1;
 layout(set = 0, binding = 16) uniform texture2D ltc_lut2;
 layout(set = 0, binding = 17) uniform texture2D area_light_atlas;
 layout(set = 0, binding = 18) uniform texture2D kulla_conty_lut;
+layout(set = 0, binding = 19) uniform texture2D water_absorption_lut;
 
 /* Set 1: Render Pass */
 
@@ -566,6 +572,16 @@ layout(set = 1, binding = 36) uniform texture2D prev_depth_pyramid;
 layout(set = 1, binding = 37) uniform texture2D gi_screen_bent_normal;
 layout(set = 1, binding = 39) uniform texture3D gi_world_lobes;
 layout(set = 1, binding = 42) uniform texture2D gi_surface_radiance;
+#ifdef MODE_WATER_SUBPASS
+#ifdef WATER_FRAGMENT_STAGE
+layout(input_attachment_index = 0, set = 1, binding = 43) uniform subpassInput water_depth_in;
+#endif
+#else
+layout(set = 1, binding = 43) uniform texture2D water_opaque_depth;
+#endif
+layout(set = 1, binding = 44) uniform texture2D water_hiz;
+layout(set = 1, binding = 45) uniform texture2D water_radiance;
+layout(set = 1, binding = 46) uniform texture2D lake_reflection;
 // The forward, shadow and G-buffer variants share the render-pass layout.
 // Its canonical descriptor set is created from the default G-buffer shader.
 #if !defined(ANGE_TILE_LIGHTING_PASS) || defined(TILE_WORLD_REFLECTIONS_ENABLED)

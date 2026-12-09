@@ -762,6 +762,8 @@ void main() {
 
 #version 450
 
+#define WATER_FRAGMENT_STAGE
+
 #VERSION_DEFINES
 
 #define SHADER_IS_SRGB false
@@ -983,6 +985,9 @@ layout(location = 1) out float fog_eligibility;
 #include "gi_sample_inc.glsl"
 #include "local_reflection_inc.glsl"
 #include "pvsc_sample_inc.glsl"
+#ifdef SINGLE_LAYER_WATER
+#include "water_inc.glsl"
+#endif
 
 #endif
 
@@ -1045,6 +1050,7 @@ hvec4 fog_process(vec3 vertex) {
 
 #endif
 
+#include "camera_water_inc.glsl"
 void main() {
 #ifndef ANGE_SHADOW_DEPTH_ONLY
 #ifdef UBERSHADER
@@ -1088,7 +1094,7 @@ void main() {
 	float clearcoat_roughness_highp = 0.0;
 	float anisotropy_highp = 0.0;
 	vec2 anisotropy_flow_highp = vec2(1.0, 0.0);
-#ifdef PREMUL_ALPHA_USED
+#if defined(PREMUL_ALPHA_USED) || defined(SINGLE_LAYER_WATER)
 	float premul_alpha_highp = 1.0;
 #endif
 	vec4 fog_highp = vec4(0.0);
@@ -1213,6 +1219,17 @@ void main() {
 	}
 #endif
 
+#ifdef SINGLE_LAYER_WATER
+	vec4 water_hit = vec4(0.0);
+	vec3 water_transmission = vec3(0.0);
+#if !defined(MODE_GBUFFER) && !defined(MODE_RSM) && !defined(MODE_RENDER_DEPTH) && !defined(MODE_UNSHADED)
+#ifdef MODE_WATER_SUBPASS
+	water_hit = water_opaque_hit(screen_uv);
+#else
+	if ((draw_call.uv_offset_or_receiver_slot & 3u) != 0u) water_hit = water_opaque_hit(screen_uv);
+#endif
+#endif
+#endif
 	{
 #CODE : FRAGMENT
 	}
@@ -1563,6 +1580,10 @@ void main() {
 		unshaded_rgb = mix(unshaded_rgb, vec3(fog.rgb), float(fog.a));
 	}
 #endif
+	if (ange_unified.water_extinction.w != 0.) {
+		CameraWaterTransport w = camera_water_transport_for(vertex, true);
+		unshaded_rgb=mix(unshaded_rgb,camera_water_color(vec3(albedo),w),w.coverage);
+	}
 	frag_color = vec4(unshaded_rgb / float(sc_luminance_multiplier()), float(alpha));
 	gbuf0_out = vec4(0.0);
 	gbuf1_out = vec4(0.5, 0.5, 0.0, 0.0);
@@ -1596,6 +1617,10 @@ void main() {
 		exposed_em *= fog_T;
 	}
 #endif
+	if (ange_unified.water_extinction.w != 0.) {
+		CameraWaterTransport w = camera_water_transport_for(vertex, true);
+		exposed_em=mix(exposed_em,vec3(emission)*scene_data.emissive_exposure_normalization*w.transmittance,w.coverage);
+	}
 	frag_color = vec4(clamp(exposed_em / float(sc_luminance_multiplier()), vec3(0.0), vec3(65000.0)), float(alpha));
 
 	vec3 view_n_pack = vec3(0.0, 0.0, 1.0);
@@ -1920,13 +1945,37 @@ void main() {
 #endif
 		vec3 reflected_world = normalize(mat3(inv_view_matrix) * vec3(reflect(-view, indirect_normal)));
 		vec3 f0_local = vec3(F0(metallic, specular, albedo));
+		float base_f0 = max(f0_local.r, max(f0_local.g, f0_local.b));
+		float grazing = pow(1.0 - clamp(float(dot(indirect_normal, view)), 0.0, 1.0), 5.0);
 #if defined(CUSTOM_RADIANCE_USED) || defined(USE_LIGHTMAP)
 		rough_surface = vec4(0.0);
 #endif
-		ange_reflect_world(world_pos_fwd, world_n_fwd, reflected_world, float(roughness), max(f0_local.r, max(f0_local.g, f0_local.b)), material_visibility, rough_surface, local);
+#ifdef SINGLE_LAYER_WATER
+		vec3 water_geo_n = normalize(normal_interp);
+		vec3 water_world_geo_n = normalize(mat3(inv_view_matrix) * water_geo_n);
+		float refl_below = dot(reflected_world, water_world_geo_n);
+		if (refl_below < 0.02) {
+			reflected_world = normalize(reflected_world + water_world_geo_n * (0.02 - refl_below));
+		}
+		vec4 screen_hit = vec4(0.0);
+		if ((draw_call.uv_offset_or_receiver_slot & 3u) != 0u) {
+			if ((draw_call.uv_offset_or_receiver_slot & 8u) != 0u) screen_hit = water_lake_hit(screen_uv, world_n_fwd, vertex);
+			if (screen_hit.a < 1.0 && ange_unified.water_budget.x > 0.0) {
+				vec4 ssr = water_trace(vertex, water_geo_n, vec3(normal), vec3(view), float(roughness), int(ange_unified.water_budget.x));
+				float fill = (1.0 - screen_hit.a) * ssr.a;
+				float coverage = screen_hit.a + fill;
+				screen_hit = vec4((screen_hit.rgb * screen_hit.a + ssr.rgb * fill) / max(coverage, 1e-6), coverage);
+			}
+		}
+		vec4 water_reflection = vec4(screen_hit.rgb * screen_hit.a, screen_hit.a);
+		ange_reflect_world(world_pos_fwd, water_world_geo_n, reflected_world, float(roughness), base_f0, mix(base_f0, 1.0, grazing), material_visibility, rough_surface, water_reflection);
+		local = water_reflection + (1.0 - water_reflection.a) * local;
+#else
+		ange_reflect_world(world_pos_fwd, world_n_fwd, reflected_world, float(roughness), base_f0, mix(base_f0, 1.0, grazing), material_visibility, rough_surface, local);
+#endif
 #ifdef LIGHT_CLEARCOAT_USED
 		if (clearcoat > half(0.0)) {
-			ange_reflect_world(world_pos_fwd, world_n_fwd, normalize(mat3(inv_view_matrix) * vec3(cc_ref_vec)), coat_roughness, 0.04 * float(clearcoat), material_visibility, vec4(0.0), local_coat);
+			ange_reflect_world(world_pos_fwd, world_n_fwd, normalize(mat3(inv_view_matrix) * vec3(cc_ref_vec)), coat_roughness, 0.04 * float(clearcoat), mix(0.04, 1.0, pow(1.0 - clamp(float(dot(geo_normal, view)), 0.0, 1.0), 5.0)) * float(clearcoat), material_visibility, vec4(0.0), local_coat);
 		}
 #endif
 		indirect_specular_light = hvec3(vec3(indirect_specular_light) * (1.0 - local.a) + local.rgb);
@@ -2010,6 +2059,51 @@ void main() {
 	}
 
 #ifndef USE_VERTEX_LIGHTING
+#ifdef SINGLE_LAYER_WATER
+	uint water_grid = draw_call.uv_offset_or_receiver_slot & 4u;
+	uvec2 tiles = max(ange_unified.capsule_and_zbin_counts.yz, uvec2(1u));
+	uvec2 tile = min(uvec2(gl_FragCoord.xy * ange_unified.zbin_depth_params.z), tiles - 1u);
+	uint tile_base = 256u + 4u * (tile.y * tiles.x + tile.x);
+	int slice = clamp(int(floor(log2(max(-vertex.z, 0.001)) * ange_unified.zbin_depth_params.x + ange_unified.zbin_depth_params.y)), 0, 63);
+	uvec2 slots = uvec2(128u, 0u);
+	if (water_grid != 0u && ange_unified.capsule_and_zbin_counts.w != 0u) {
+		slots = uvec2(zbin_grid.data[128u + uint(slice) * 2u], min(127u, zbin_grid.data[129u + uint(slice) * 2u]));
+	}
+	uint word = slots.x >> 5u;
+	uint mask = 0u;
+	uint legacy_index = 0u;
+	uint omni_count = sc_omni_lights(8u), spot_count = sc_spot_lights(8u), area_count = sc_area_lights(8u);
+	while (true) {
+		uint light_index, type;
+		if (water_grid != 0u) {
+			while (mask == 0u && word <= (slots.y >> 5u)) {
+				mask = zbin_grid.data[tile_base + word];
+				if (word == (slots.x >> 5u)) mask &= ~0u << (slots.x & 31u);
+				if (word == (slots.y >> 5u)) mask &= ~0u >> (31u - (slots.y & 31u));
+				++word;
+			}
+			if (mask == 0u) break;
+			uint slot = ((word - 1u) << 5u) + uint(findLSB(mask));
+			mask &= mask - 1u;
+			uint packed = zbin_grid.data[slot];
+			type = packed >> 30u;
+			light_index = packed & 0x3fffffffu;
+			uint layers = instances.data[draw_call.instance_index].layer_mask;
+			if (type == 0u && (omni_lights.data[light_index].mask & layers) == 0u) continue;
+			if (type == 1u && (spot_lights.data[light_index].mask & layers) == 0u) continue;
+			if (type == 2u && (area_lights.data[light_index].mask & layers) == 0u) continue;
+		} else {
+			uint index = legacy_index++;
+			if (index >= omni_count + spot_count + area_count) break;
+			type = index < omni_count ? 0u : index < omni_count + spot_count ? 1u : 2u;
+			index -= type == 0u ? 0u : type == 1u ? omni_count : omni_count + spot_count;
+			uvec2 indices = type == 0u ? instances.data[draw_call.instance_index].omni_lights :
+					type == 1u ? instances.data[draw_call.instance_index].spot_lights : instances.data[draw_call.instance_index].area_lights;
+			light_index = (indices[index >> 2u] >> ((index & 3u) * 8u)) & 255u;
+			if (light_index == 255u) continue;
+		}
+		if (type == 0u) {
+#else
 	uint omni_light_count = sc_omni_lights(8);
 	uvec2 omni_indices = instances.data[draw_call.instance_index].omni_lights;
 	for (uint i = 0; i < omni_light_count; i++) {
@@ -2017,6 +2111,7 @@ void main() {
 		if (light_index == 0xFF) {
 			break;
 		}
+#endif
 		light_process_omni(light_index, vertex, view, normal, vertex_ddx, vertex_ddy, f0, roughness, metallic, scene_data.taa_frame_count, albedo, alpha, screen_uv, hvec3(1.0),
 #ifdef LIGHT_BACKLIGHT_USED
 				backlight,
@@ -2038,6 +2133,9 @@ void main() {
 				diffuse_light, direct_specular_light);
 	}
 
+#ifdef SINGLE_LAYER_WATER
+		else if (type == 1u) {
+#else
 	uint spot_light_count = sc_spot_lights(8);
 	uvec2 spot_indices = instances.data[draw_call.instance_index].spot_lights;
 	for (uint i = 0; i < spot_light_count; i++) {
@@ -2045,6 +2143,7 @@ void main() {
 		if (light_index == 0xFF) {
 			break;
 		}
+#endif
 		light_process_spot(light_index, vertex, view, normal, vertex_ddx, vertex_ddy, f0, roughness, metallic, scene_data.taa_frame_count, albedo, alpha, screen_uv, hvec3(1.0),
 #ifdef LIGHT_BACKLIGHT_USED
 				backlight,
@@ -2066,6 +2165,9 @@ void main() {
 				diffuse_light, direct_specular_light);
 	}
 
+#ifdef SINGLE_LAYER_WATER
+		else if (type == 2u) {
+#else
 	uint area_light_count = sc_area_lights(8);
 	uvec2 area_indices = instances.data[draw_call.instance_index].area_lights;
 	for (uint i = 0; i < area_light_count; i++) {
@@ -2073,6 +2175,7 @@ void main() {
 		if (light_index == 0xFF) {
 			break;
 		}
+#endif
 		light_process_area(light_index, vertex, view, normal, vertex_ddx, vertex_ddy, f0, roughness, metallic, scene_data.taa_frame_count, albedo, alpha, screen_uv, hvec3(1.0),
 #ifdef LIGHT_BACKLIGHT_USED
 				backlight,
@@ -2093,6 +2196,9 @@ void main() {
 #endif
 				diffuse_light, direct_specular_light);
 	}
+#ifdef SINGLE_LAYER_WATER
+	}
+#endif
 #endif
 #endif // !MODE_RENDER_DEPTH && !MODE_UNSHADED
 
@@ -2131,6 +2237,8 @@ void main() {
 #else
 	hvec4 out_color = hvec4(emission + ambient_light + diffuse_light + direct_specular_light + indirect_specular_light, alpha);
 #endif
+
+	vec3 unfogged=vec3(out_color.rgb);
 
 #ifndef FOG_DISABLED
 	if (!use_native_height_fog) {
@@ -2174,7 +2282,26 @@ void main() {
 	fog_eligibility = 1.0;
 #endif
 #endif
+	if (ange_unified.water_extinction.w != 0.) {
+		CameraWaterTransport w = camera_water_transport_for(vertex, true);
+		vec3 wet=camera_water_color(unfogged,w)/float(sc_luminance_multiplier());
+#ifdef PREMUL_ALPHA_USED
+		wet*=float(premul_alpha);
+#endif
+		out_color.rgb=hvec3(mix(vec3(out_color.rgb),wet,w.coverage));
+	}
 	frag_color = vec4(out_color);
+#if defined(SINGLE_LAYER_WATER) && !defined(MODE_UNSHADED)
+	// A dry edge must not occlude particles or become TAA history.
+	if (premul_alpha_highp <= 0.0) discard;
+	if ((draw_call.uv_offset_or_receiver_slot & 3u) != 0u) {
+		if (water_hit.w > 0.0 && dot(water_transmission, vec3(1.0)) > 0.001) {
+			vec4 refracted = water_refracted(vertex, normalize(normal_interp), vec3(normal), vec3(view), water_hit.xyz);
+			frag_color.rgb += premul_alpha_highp * refracted.a * water_transmission * refracted.rgb / float(sc_luminance_multiplier());
+			frag_color.a = mix(frag_color.a, premul_alpha_highp, refracted.a);
+		}
+	}
+#endif
 	if (bool(scene_data.flags & SCENE_DATA_FLAGS_IN_REFLECTION_PROBE)) {
 		// A single nonfinite highlight otherwise contaminates many atlas texels
 		// during GGX prefiltering. Preserve every finite representable value.

@@ -283,7 +283,8 @@ void main() {
 					hvec3 dir_h = hvec3(delta * inv_dist);
 					half facing = dot(hit_n, -dir_h);
 					if (facing > half(0.0)) {
-						bounce += hvec3(texelFetch(prev_color_mip_tex, q, lod).rgb) *
+						vec3 sample_rgb = texelFetch(prev_color_mip_tex, q, lod).rgb;
+						bounce += hvec3(params.linear_radiance != 0 ? gi_compress_highlights(sample_rgb) : sample_rgb) *
 								half(float(bitCount(new_bits)) * 0.03125 * slice_weight * float(facing) * w);
 					}
 				}

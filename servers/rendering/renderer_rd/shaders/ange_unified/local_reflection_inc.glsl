@@ -126,7 +126,7 @@ vec3 ange_refine_surface_radiance(vec3 hit, vec3 normal, vec3 radiance) {
 // Fill the uncovered part of a glossy reflection with the first world-space
 // surface it sees. The light cache contains emission, direct and bounced light.
 // An escaped ray retains the normal environment lookup.
-void ange_reflect_world(vec3 world_pos, vec3 normal, vec3 direction, float roughness, float reflectance, float material_visibility, vec4 broad_surface, inout vec4 local) {
+void ange_reflect_world(vec3 world_pos, vec3 normal, vec3 direction, float roughness, float f0, float view_reflectance, float material_visibility, vec4 broad_surface, inout vec4 local) {
 #if !defined(MODE_VOXEL_CAPTURE) && (!defined(ANGE_TILE_LIGHTING_PASS) || defined(TILE_WORLD_REFLECTIONS_ENABLED))
 	if (local.a >= 1.0 || ange_unified.gi_cascade_scroll_offset[0].y < 0.5) {
 		return;
@@ -145,12 +145,12 @@ void ange_reflect_world(vec3 world_pos, vec3 normal, vec3 direction, float rough
 	const float cone_slope2 = 0.171572875;
 	float tail = a2 * (1.0 + cone_slope2) / (a2 + cone_slope2);
 	// Low-reflectance surfaces give up the expensive sharp query earlier.
-	float importance = smoothstep(0.04, 0.25, reflectance);
+	float importance = smoothstep(0.04, 0.25, f0);
 	vec2 fade_range = mix(vec2(0.18, 0.35), vec2(0.65, 0.85), importance);
 	float broad = mix(tail, 1.0, smoothstep(fade_range.x, fade_range.y, roughness));
 #endif
 	local += vec4(broad_surface.rgb * material_visibility, broad_surface.a) * (available * broad);
-	if (broad >= 1.0 || reflectance <= 0.01) {
+	if (broad >= 1.0 || view_reflectance <= 0.01) {
 		return;
 	}
 	vec3 origin = (world_pos - voxel_params.origin_scale.xyz) * voxel_params.origin_scale.w;
@@ -171,7 +171,7 @@ void ange_reflect_world(vec3 world_pos, vec3 normal, vec3 direction, float rough
 	float distance_weight = 1.0 - smoothstep(24.0, 32.0, t);
 	vec3 border = min(origin, vec3(VOXEL_SIZE) - origin);
 	float coverage = smoothstep(0.0, 2.0, min(border.x, min(border.y, border.z))) * distance_weight;
-	coverage *= (1.0 - broad) * smoothstep(0.01, 0.04, reflectance);
+	coverage *= (1.0 - broad) * smoothstep(0.01, 0.04, view_reflectance);
 	float weight = coverage * available;
 	vec3 radiance = vec3(0.0);
 	if (hit_denom < 0.0) {

@@ -1,0 +1,43 @@
+#include "../environment/water_view_inc.glsl"
+
+struct CameraWaterTransport {
+	vec3 transmittance;
+	vec3 inscatter;
+	float coverage;
+};
+
+CameraWaterTransport camera_water_transport_for(vec3 vertex, bool receive_air_fog) {
+	float d = camera_water_distance(ange_unified.waterline, gl_FragCoord.xy * scene_data.screen_pixel_size);
+	bool ortho = projection_matrix[3][3] > 0.5;
+	vec3 ray = ortho ? vec3(0.0, 0.0, -1.0) : normalize(vertex);
+	float near_distance = scene_data.z_near / max(-ray.z, 1e-5);
+	float distance_m = max((ortho ? -vertex.z : length(vertex)) - near_distance, 0.0);
+	float up = dot(scene_data.inv_view_matrix[1].xyz, ray);
+	float wet_length = up > 0.0 ? min(distance_m, max(-d, 0.0) / up) : distance_m;
+	vec3 wet_T = exp(-ange_unified.water_extinction.rgb * wet_length);
+	vec4 air = vec4(0.0, 0.0, 0.0, 1.0);
+#if !defined(FOG_DISABLED) && (defined(TILE_NATIVE_FOG) || (!defined(ANGE_TILE_LIGHTING_PASS) && !defined(MODE_RENDER_DEPTH) && !defined(MODE_RSM)))
+	float air_length = distance_m - wet_length;
+	if (receive_air_fog && air_length > 0.0 && scene_data.height_fog.options.z > 0.0) {
+		air = native_height_fog_process_ray(vertex - ray * air_length, ray, air_length);
+	}
+#endif
+	CameraWaterTransport medium;
+	medium.transmittance = wet_T * air.a;
+	medium.inscatter = (ange_unified.water_scatter.rgb * (1.0 - wet_T) + wet_T * air.rgb) * scene_data.emissive_exposure_normalization;
+	if (d < 0.0 && scene_data.directional_light_count > 0u && ange_unified.water_ray_controls.x > 0.0) {
+		mat4 world = transpose(mat4(scene_data.inv_view_matrix[0], scene_data.inv_view_matrix[1],
+				scene_data.inv_view_matrix[2], vec4(0.0, 0.0, 0.0, 1.0)));
+		vec3 start = (world * vec4(vertex - ray * distance_m, 1.0)).xyz;
+		medium.inscatter += water_sun_shafts(start, mat3(world) * ray, d, wet_length,
+				mat3(world) * directional_lights.data[0].direction,
+				directional_lights.data[0].color * directional_lights.data[0].energy,
+				ange_unified.water_extinction.rgb, scene_data.time, ange_unified.water_ray_controls.xy)
+				* scene_data.emissive_exposure_normalization;
+	}
+	medium.coverage = camera_water_coverage(d);
+	return medium;
+}
+vec3 camera_water_color(vec3 lit, CameraWaterTransport medium) {
+	return lit * medium.transmittance + medium.inscatter;
+}

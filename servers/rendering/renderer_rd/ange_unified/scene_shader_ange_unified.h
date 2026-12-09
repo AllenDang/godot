@@ -65,6 +65,8 @@ public:
 		SHADER_VERSION_GBUFFER_DEFER_FOG_MULTIVIEW,
 		SHADER_VERSION_COLOR_FOG_MASK_MULTIVIEW,
 		SHADER_VERSION_LIGHTMAP_FOG_MASK_MULTIVIEW,
+		SHADER_VERSION_WATER_SUBPASS,
+		SHADER_VERSION_LIGHTMAP_WATER_SUBPASS,
 		SHADER_VERSION_MAX
 	};
 
@@ -93,6 +95,8 @@ public:
 		SHADER_GROUP_FOG_FP32_MULTIVIEW,
 		SHADER_GROUP_FOG_FP16,
 		SHADER_GROUP_FOG_FP16_MULTIVIEW,
+		SHADER_GROUP_WATER_FP32,
+		SHADER_GROUP_WATER_FP16,
 	};
 
 	struct ShaderSpecialization {
@@ -214,6 +218,7 @@ public:
 			ShaderSpecialization shader_specialization = {};
 			ShaderVersion version = SHADER_VERSION_MAX;
 			uint32_t render_pass = 0;
+			bool water_depth_write = false;
 			uint32_t wireframe = false;
 			uint32_t ubershader = false;
 
@@ -227,6 +232,7 @@ public:
 						shader_specialization.packed_2 == p_other.shader_specialization.packed_2 &&
 						version == p_other.version &&
 						render_pass == p_other.render_pass &&
+						water_depth_write == p_other.water_depth_write &&
 						wireframe == p_other.wireframe &&
 						ubershader == p_other.ubershader;
 			}
@@ -241,6 +247,7 @@ public:
 				h = hash_murmur3_one_float(shader_specialization.packed_2, h);
 				h = hash_murmur3_one_32(version, h);
 				h = hash_murmur3_one_32(render_pass, h);
+				h = hash_murmur3_one_32(water_depth_write, h);
 				h = hash_murmur3_one_32(wireframe, h);
 				h = hash_murmur3_one_32(ubershader, h);
 				return hash_fmix32(h);
@@ -262,6 +269,7 @@ public:
 
 		String code;
 
+		bool single_layer_water = false;
 		DepthDraw depth_draw = DEPTH_DRAW_OPAQUE;
 		DepthTest depth_test = DEPTH_TEST_ENABLED;
 
@@ -388,6 +396,8 @@ public:
 
 	struct MaterialData : public RendererRD::MaterialStorage::MaterialData {
 		ShaderData *shader_data = nullptr;
+		bool lake_ppr = false;
+		uint32_t lake_layers = UINT32_MAX;
 		RID uniform_set;
 		uint64_t last_pass = 0;
 		uint32_t index = 0;

@@ -71,6 +71,7 @@ void SceneShaderAngeUnified::ShaderData::set_code(const String &p_code) {
 	uses_bent_normal_map = false;
 	wireframe = false;
 
+	single_layer_water = false;
 	unshaded = false;
 	uses_vertex = false;
 	uses_sss = false;
@@ -129,6 +130,7 @@ void SceneShaderAngeUnified::ShaderData::set_code(const String &p_code) {
 	actions.render_mode_flags["fog_disabled"] = &uses_inline_fog;
 	actions.write_flag_pointers["DEPTH"] = &writes_depth;
 	actions.write_flag_pointers["POSITION"] = &uses_override_position;
+	actions.render_mode_flags["single_layer_water"] = &single_layer_water;
 	actions.render_mode_flags["unshaded"] = &unshaded;
 	actions.render_mode_flags["wireframe"] = &wireframe;
 	actions.render_mode_flags["particle_trails"] = &uses_particle_trails;
@@ -404,10 +406,12 @@ void SceneShaderAngeUnified::ShaderData::_create_pipeline(PipelineKey p_pipeline
 			}
 		}
 
-		if (p_pipeline_key.version == SHADER_VERSION_COLOR_PASS || p_pipeline_key.version == SHADER_VERSION_COLOR_PASS_MULTIVIEW || p_pipeline_key.version == SHADER_VERSION_LIGHTMAP_COLOR_PASS || p_pipeline_key.version == SHADER_VERSION_LIGHTMAP_COLOR_PASS_MULTIVIEW) {
+		if (p_pipeline_key.version == SHADER_VERSION_WATER_SUBPASS || p_pipeline_key.version == SHADER_VERSION_LIGHTMAP_WATER_SUBPASS || p_pipeline_key.version == SHADER_VERSION_COLOR_PASS || p_pipeline_key.version == SHADER_VERSION_COLOR_PASS_MULTIVIEW || p_pipeline_key.version == SHADER_VERSION_LIGHTMAP_COLOR_PASS || p_pipeline_key.version == SHADER_VERSION_LIGHTMAP_COLOR_PASS_MULTIVIEW) {
 			if (uses_alpha_pass()) {
 				blend_state = blend_state_blend;
-				if (depth_draw == DEPTH_DRAW_OPAQUE && !is_cutout_or_a2c()) {
+				if (single_layer_water) {
+					depth_stencil_state.enable_depth_write = p_pipeline_key.water_depth_write;
+				} else if (depth_draw == DEPTH_DRAW_OPAQUE && !is_cutout_or_a2c()) {
 					depth_stencil_state.enable_depth_write = false;
 				}
 			} else {
@@ -419,7 +423,7 @@ void SceneShaderAngeUnified::ShaderData::_create_pipeline(PipelineKey p_pipeline
 			blend_state = RD::PipelineColorBlendState::create_disabled(5);
 		}
 	} else {
-		if (p_pipeline_key.version == SHADER_VERSION_COLOR_PASS || p_pipeline_key.version == SHADER_VERSION_COLOR_PASS_MULTIVIEW || p_pipeline_key.version == SHADER_VERSION_LIGHTMAP_COLOR_PASS || p_pipeline_key.version == SHADER_VERSION_LIGHTMAP_COLOR_PASS_MULTIVIEW || p_pipeline_key.version == SHADER_VERSION_MOTION_VECTORS || p_pipeline_key.version == SHADER_VERSION_MOTION_VECTORS_MULTIVIEW) {
+		if (p_pipeline_key.version == SHADER_VERSION_WATER_SUBPASS || p_pipeline_key.version == SHADER_VERSION_LIGHTMAP_WATER_SUBPASS || p_pipeline_key.version == SHADER_VERSION_COLOR_PASS || p_pipeline_key.version == SHADER_VERSION_COLOR_PASS_MULTIVIEW || p_pipeline_key.version == SHADER_VERSION_LIGHTMAP_COLOR_PASS || p_pipeline_key.version == SHADER_VERSION_LIGHTMAP_COLOR_PASS_MULTIVIEW || p_pipeline_key.version == SHADER_VERSION_MOTION_VECTORS || p_pipeline_key.version == SHADER_VERSION_MOTION_VECTORS_MULTIVIEW) {
 			blend_state = blend_state_opaque;
 		} else if (p_pipeline_key.version == SHADER_VERSION_DEPTH_PASS_WITH_MATERIAL) {
 			blend_state = RD::PipelineColorBlendState::create_disabled(5);
@@ -538,6 +542,12 @@ void SceneShaderAngeUnified::MaterialData::set_next_pass(RID p_pass) {
 }
 
 bool SceneShaderAngeUnified::MaterialData::update_parameters(const HashMap<StringName, Variant> &p_parameters, bool p_uniform_dirty, bool p_textures_dirty) {
+	const Variant *lake = p_parameters.getptr(SNAME("lake_ppr_enabled"));
+	lake_ppr = shader_data->single_layer_water && (lake ? bool(*lake) : bool(shader_data->get_default_parameter(SNAME("lake_ppr_enabled"))));
+	if (lake_ppr) {
+		const Variant *layers = p_parameters.getptr(SNAME("lake_ppr_layers"));
+		lake_layers = layers ? uint32_t(int64_t(*layers)) : UINT32_MAX;
+	}
 	if (shader_data->version.is_valid()) {
 		RID base_shader = SceneShaderAngeUnified::singleton->shader.version_get_shader(shader_data->version, (SceneShaderAngeUnified::singleton->use_fp16 ? SHADER_VERSION_MAX * 2 : 0));
 		MutexLock lock(SceneShaderAngeUnified::singleton_mutex);
@@ -611,6 +621,9 @@ void SceneShaderAngeUnified::init(const String p_defines) {
 				shader_versions.push_back(ShaderRD::VariantDefine(fog_group_multiview, base_define + "\n#define MODE_GBUFFER\n#define DEFER_GBUFFER_FOG\n#define USE_MULTIVIEW\n", false));
 				shader_versions.push_back(ShaderRD::VariantDefine(fog_group_multiview, base_define + "\n#define WRITE_FOG_MASK\n#define USE_MULTIVIEW\n", false));
 				shader_versions.push_back(ShaderRD::VariantDefine(fog_group_multiview, base_define + "\n#define USE_LIGHTMAP\n#define WRITE_FOG_MASK\n#define USE_MULTIVIEW\n", false));
+				const int water_group = fp16 ? SHADER_GROUP_WATER_FP16 : SHADER_GROUP_WATER_FP32;
+				shader_versions.push_back(ShaderRD::VariantDefine(water_group, base_define + "\n#define MODE_WATER_SUBPASS\n", false));
+				shader_versions.push_back(ShaderRD::VariantDefine(water_group, base_define + "\n#define MODE_WATER_SUBPASS\n#define USE_LIGHTMAP\n", false));
 			}
 		}
 
@@ -665,6 +678,11 @@ void SceneShaderAngeUnified::init(const String p_defines) {
 		actions.renames["ALPHA_ANTIALIASING_EDGE"] = "alpha_antialiasing_edge_highp";
 		actions.renames["ALPHA_TEXTURE_COORDINATE"] = "alpha_texture_coordinate";
 
+		actions.renames["WATER_HIT"] = "water_hit";
+		actions.custom_samplers["WATER_ABSORPTION_LUT"] = "SAMPLER_LINEAR_CLAMP";
+		actions.renames["WATER_ABSORPTION_LUT"] = "water_absorption_lut";
+		actions.renames["WATER_BUDGET"] = "ange_unified.water_budget";
+		actions.renames["WATER_TRANSMISSION"] = "water_transmission";
 		actions.renames["TIME"] = "scene_data_block.data.time";
 		actions.renames["EXPOSURE"] = "(1.0 / scene_data_block.data.emissive_exposure_normalization)";
 		actions.renames["PI"] = String::num(Math::PI);
@@ -829,6 +847,7 @@ void SceneShaderAngeUnified::init(const String p_defines) {
 		}
 
 		actions.render_mode_defines["debug_shadow_splits"] = "#define DEBUG_DRAW_PSSM_SPLITS\n";
+		actions.render_mode_defines["single_layer_water"] = "#define SINGLE_LAYER_WATER\n";
 		actions.render_mode_defines["fog_disabled"] = "#define FOG_DISABLED\n";
 		actions.render_mode_defines["specular_occlusion_disabled"] = "#define SPECULAR_OCCLUSION_DISABLED\n";
 

@@ -1082,6 +1082,11 @@ void RenderingDeviceGraph::_run_draw_list_command(RDD::CommandBufferID p_command
 				driver->command_buffer_execute_secondary(p_command_buffer, execute_commands_instruction->command_buffer);
 				instruction_data_cursor += sizeof(DrawListExecuteCommandsInstruction);
 			} break;
+			case DrawListInstruction::TYPE_TIMESTAMP: {
+				const auto *sample = reinterpret_cast<const DrawListTimestampInstruction *>(instruction);
+				driver->command_timestamp_write(p_command_buffer, sample->pool, sample->index);
+				instruction_data_cursor += sizeof(DrawListTimestampInstruction);
+			} break;
 			case DrawListInstruction::TYPE_NEXT_SUBPASS: {
 				const DrawListNextSubpassInstruction *next_subpass_instruction = reinterpret_cast<const DrawListNextSubpassInstruction *>(instruction);
 				driver->command_next_render_subpass(p_command_buffer, next_subpass_instruction->command_buffer_type);
@@ -1680,6 +1685,10 @@ void RenderingDeviceGraph::_print_draw_list(const uint8_t *p_instruction_data, u
 			case DrawListInstruction::TYPE_EXECUTE_COMMANDS: {
 				print_line("\tEXECUTE COMMANDS");
 				instruction_data_cursor += sizeof(DrawListExecuteCommandsInstruction);
+			} break;
+			case DrawListInstruction::TYPE_TIMESTAMP: {
+				print_line("\tTIMESTAMP");
+				instruction_data_cursor += sizeof(DrawListTimestampInstruction);
 			} break;
 			case DrawListInstruction::TYPE_NEXT_SUBPASS: {
 				print_line("\tNEXT SUBPASS");
@@ -2351,6 +2360,13 @@ void RenderingDeviceGraph::add_draw_list_execute_commands(RDD::CommandBufferID p
 	DrawListExecuteCommandsInstruction *instruction = reinterpret_cast<DrawListExecuteCommandsInstruction *>(_allocate_draw_list_instruction(sizeof(DrawListExecuteCommandsInstruction)));
 	instruction->type = DrawListInstruction::TYPE_EXECUTE_COMMANDS;
 	instruction->command_buffer = p_command_buffer;
+}
+
+void RenderingDeviceGraph::add_draw_list_timestamp(RDD::QueryPoolID p_pool, uint32_t p_index) {
+	auto *sample = reinterpret_cast<DrawListTimestampInstruction *>(_allocate_draw_list_instruction(sizeof(DrawListTimestampInstruction)));
+	sample->type = DrawListInstruction::TYPE_TIMESTAMP;
+	sample->pool = p_pool;
+	sample->index = p_index;
 }
 
 void RenderingDeviceGraph::add_draw_list_next_subpass(RDD::CommandBufferType p_command_buffer_type) {

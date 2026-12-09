@@ -6114,6 +6114,7 @@ Error RenderingDeviceDriverD3D12::_check_capabilities() {
 
 	// Fill device capabilities.
 	device_capabilities.device_family = DEVICE_DIRECTX;
+	device_capabilities.draw_timestamps = true;
 	device_capabilities.version_major = feature_level / 10;
 	device_capabilities.version_minor = feature_level % 10;
 
