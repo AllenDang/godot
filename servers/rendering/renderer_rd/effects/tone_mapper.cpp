@@ -333,7 +333,7 @@ void ToneMapper::tonemapper_mobile(RID p_source_color, RID p_dst_framebuffer, co
 	RID empty_grid = TextureStorage::get_singleton()->texture_rd_get_default(TextureStorage::DEFAULT_RD_TEXTURE_3D_BLACK);
 	RD::Uniform grid0(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 6, { default_sampler, p_settings.local_grid[0].is_valid() ? p_settings.local_grid[0] : empty_grid });
 	RD::Uniform grid1(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 7, { default_sampler, p_settings.local_grid[1].is_valid() ? p_settings.local_grid[1] : empty_grid });
-	RD::Uniform mean(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 8, { nearest_sampler, p_settings.mean.is_valid() ? p_settings.mean : p_settings.glow_texture });
+	RD::Uniform mean(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 8, { default_sampler, p_settings.mean.is_valid() ? p_settings.mean : p_settings.glow_texture });
 	RD::Uniform narrow(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 9, { default_sampler, p_settings.narrow.is_valid() ? p_settings.narrow : p_settings.glow_texture });
 	RD::Uniform wide(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 10, { default_sampler, p_settings.wide.is_valid() ? p_settings.wide : p_settings.glow_texture });
 	RID shader = tonemap_mobile.shader.version_get_shader(tonemap_mobile.shader_version, mode);

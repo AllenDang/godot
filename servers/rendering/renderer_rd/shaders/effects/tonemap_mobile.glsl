@@ -648,9 +648,6 @@ vec3 rcas(vec2 uv, vec3 c) {
 	vec3 delta = lobe * (n + s + e + w - 4.0 * c) / (1.0 + 4.0 * lobe);
 	return clamp(c + clamp(delta, -0.25 * range, 0.25 * range), vec3(0.0), vec3(65000.0));
 }
-vec3 extraction_ratio(ivec2 q) {
-	return texelFetch(footprint_mean, SCENE_TEXEL(q), 0).rgb;
-}
 vec3 extracted(vec3 absolute) {
 	float peak = max(absolute.r, max(absolute.g, absolute.b));
 	float t = params.threshold;
@@ -659,19 +656,12 @@ vec3 extracted(vec3 absolute) {
 	vec3 k;
 	if (use_even_glow_extent) {
 		ivec2 q = clamp(ivec2(uv_interp * vec2(isize)), ivec2(0), isize - ivec2(1));
-		k = extraction_ratio(q);
+		k = texelFetch(footprint_mean, SCENE_TEXEL(q), 0).rgb;
 	} else {
-		// A full-resolution pixel may straddle two equal-area cells on an odd axis.
+		// On non-4-aligned axes (e.g. 2532x1170), footprint_uv computes the exact cell-straddle
+		// weight so one hardware bilinear tap replaces up to 4 straddling texelFetch calls.
 		vec2 size = vec2(isize);
-		vec2 width = size * params.src_pixel_size;
-		vec2 lo = max(uv_interp * size - width * 0.5, vec2(0.0)), hi = min(lo + width, size);
-		ivec2 a = ivec2(floor(lo)), b = min(ivec2(ceil(hi)) - 1, isize - 1);
-		vec2 f = clamp((hi - floor(lo) - 1.0) / width, 0.0, 1.0);
-		k = extraction_ratio(a);
-		if (a != b) {
-			k = mix(mix(k, extraction_ratio(ivec2(b.x, a.y)), f.x),
-					mix(extraction_ratio(ivec2(a.x, b.y)), extraction_ratio(b), f.x), f.y);
-		}
+		k = textureLod(footprint_mean, SCENE_UV(footprint_uv(uv_interp, size, size * params.src_pixel_size)), 0.0).rgb;
 	}
 	return min(absolute * weight, vec3(params.cap)) * k;
 }
@@ -734,8 +724,10 @@ void main() {
 		vec3 uvw=vec3(uv_interp,z);
 		vec2 sums=eye==0 ? textureLod(grid0,uvw,0.0).rg : textureLod(grid1,uvw,0.0).rg;
 		if (y>0.0 && sums.y>1e-6) {
-			float base=sums.x/sums.y;
-			exposure *= exp2(.6*(log2(.18)-base));
+			// Bilateral grid stores unexposed log2(L); shift by global exposure (exposure * P)
+			// so auto-exposure and local exposure compose cleanly without double-exposing flat fields.
+			float base = sums.x / sums.y + log2(max(exposure * P, exp2(-24.0)));
+			exposure *= exp2(.6 * (log2(.18) - base));
 		}
 	}
 #endif
