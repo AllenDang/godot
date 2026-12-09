@@ -24,7 +24,13 @@ env.scene_sources += thirdparty_obj
 
 scene_obj = []
 
-env.add_source_files(scene_obj, "*.cpp")
+env_acl = env.Clone()
+env_acl.Prepend(CPPPATH=["#thirdparty/acl/includes", "#thirdparty/acl/rtm/includes"])
+env_acl.disable_warnings()
+env_acl.add_source_files(scene_obj, "animation_acl.cpp")
+
+scene_sources = [f for f in Glob("*.cpp") if f.name != "animation_acl.cpp"]
+env.add_source_files(scene_obj, scene_sources)
 env.scene_sources += scene_obj
 
 # Needed to force rebuilding the scene files when the thirdparty code is updated.

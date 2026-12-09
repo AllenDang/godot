@@ -1307,6 +1307,13 @@
 				Returns version, renderer, supported, finite, infinite, generation, configured, state, error and reason. State is ACTIVE, DISABLED, UNSUPPORTED or FAILED. Missing optional sky capture radiance disables capture scattering only.
 			</description>
 		</method>
+		<method name="environment_get_unified_lighting_state" qualifiers="const">
+			<return type="Dictionary" />
+			<param index="0" name="env" type="RID" />
+			<description>
+				Returns the ANGE Unified lighting state dictionary for the environment [param env].
+			</description>
+		</method>
 		<method name="environment_glow_set_use_bicubic_upscale">
 			<return type="void" />
 			<param index="0" name="enable" type="bool" />
@@ -1589,6 +1596,14 @@
 			<param index="1" name="agx_contrast" type="float" />
 			<description>
 				See [member Environment.tonemap_agx_contrast] for more details.
+			</description>
+		</method>
+		<method name="environment_set_unified_lighting">
+			<return type="void" />
+			<param index="0" name="env" type="RID" />
+			<param index="1" name="options" type="Dictionary" />
+			<description>
+				Sets ANGE Unified lighting options for the environment [param env].
 			</description>
 		</method>
 		<method name="environment_set_volumetric_fog">

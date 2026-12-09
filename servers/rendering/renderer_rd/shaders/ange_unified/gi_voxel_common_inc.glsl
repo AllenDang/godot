@@ -21,7 +21,8 @@ layout(set = 0, binding = 0, std430) restrict readonly buffer VoxelGeometry {
 	// Explicit word indices keep large static member offsets out of the SSBO
 	// descriptor. Some mobile drivers return zero for faces behind large arrays.
 	uint words[];
-} voxels;
+}
+voxels;
 
 const int VOXEL_BRICKS = VOXEL_COUNT;
 const int VOXEL_PAYLOAD = VOXEL_BRICKS + VOXEL_COUNT / (64 * 32);
@@ -41,11 +42,12 @@ layout(set = 1, binding = 41, std140) uniform VoxelParams {
 #else
 layout(set = 0, binding = 1, std140) uniform VoxelParams {
 #endif
-	vec4 origin_scale; // world lower corner, cells per metre
+	vec4 origin_scale; // world lower corner, cells per meter
 	vec4 sun_direction;
 	vec4 sun_power; // rgb directional irradiance, w camera emission exposure
 	uvec4 counts; // local light count, primary sun cull mask
-} voxel_params;
+}
+voxel_params;
 #endif
 
 #if defined(ANGE_STORE_SURFACE_RADIANCE) || defined(ANGE_SAMPLE_WORLD_REFLECTION)

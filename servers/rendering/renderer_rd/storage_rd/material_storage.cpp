@@ -2482,6 +2482,13 @@ void MaterialStorage::material_set_shader(RID p_material, RID p_shader) {
 	Material *material = material_owner.get_or_null(p_material);
 	ERR_FAIL_NULL(material);
 
+	Shader *next_shader = p_shader.is_valid() ? shader_owner.get_or_null(p_shader) : nullptr;
+	if (material->shader != next_shader &&
+			((material->shader && (material->shader->type == SHADER_TYPE_3D || material->shader->type == SHADER_TYPE_SKY)) ||
+					(next_shader && (next_shader->type == SHADER_TYPE_3D || next_shader->type == SHADER_TYPE_SKY)))) {
+		RendererUtilities::bump_gi_scene_mutation_epoch();
+	}
+
 	if (material->data) {
 		memdelete(material->data);
 		material->data = nullptr;
@@ -2541,11 +2548,17 @@ void MaterialStorage::material_set_param(RID p_material, const StringName &p_par
 	Material *material = material_owner.get_or_null(p_material);
 	ERR_FAIL_NULL(material);
 
+	bool changed = false;
 	if (p_value.get_type() == Variant::NIL) {
-		material->params.erase(p_param);
+		changed = material->params.erase(p_param);
 	} else {
 		ERR_FAIL_COND(p_value.get_type() == Variant::OBJECT); //object not allowed
+		Variant *existing = material->params.getptr(p_param);
+		changed = (existing == nullptr) || (*existing != p_value);
 		material->params[p_param] = p_value;
+	}
+	if (changed && (!material->shader || material->shader->type == SHADER_TYPE_3D || material->shader->type == SHADER_TYPE_SKY)) {
+		RendererUtilities::bump_gi_scene_mutation_epoch();
 	}
 
 	if (material->shader && material->shader->data) { //shader is valid
@@ -2575,6 +2588,9 @@ void MaterialStorage::material_set_next_pass(RID p_material, RID p_next_material
 	}
 
 	material->next_pass = p_next_material;
+	if (!material->shader || material->shader->type == SHADER_TYPE_3D || material->shader->type == SHADER_TYPE_SKY) {
+		RendererUtilities::bump_gi_scene_mutation_epoch();
+	}
 	if (material->data) {
 		material->data->set_next_pass(p_next_material);
 	}
@@ -2585,6 +2601,9 @@ void MaterialStorage::material_set_next_pass(RID p_material, RID p_next_material
 void MaterialStorage::material_set_render_priority(RID p_material, int priority) {
 	Material *material = material_owner.get_or_null(p_material);
 	ERR_FAIL_NULL(material);
+	if (material->priority != priority && (!material->shader || material->shader->type == SHADER_TYPE_3D || material->shader->type == SHADER_TYPE_SKY)) {
+		RendererUtilities::bump_gi_scene_mutation_epoch();
+	}
 	material->priority = priority;
 	if (material->data) {
 		material->data->set_render_priority(priority);

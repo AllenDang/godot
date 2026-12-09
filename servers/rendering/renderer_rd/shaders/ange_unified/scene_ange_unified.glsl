@@ -980,9 +980,9 @@ layout(location = 1) out float fog_eligibility;
 #endif
 
 #include "../scene_forward_lights_inc.glsl"
-#include "pvsc_sample_inc.glsl"
 #include "gi_sample_inc.glsl"
 #include "local_reflection_inc.glsl"
+#include "pvsc_sample_inc.glsl"
 
 #endif
 
@@ -1289,7 +1289,11 @@ void main() {
 #endif
 
 #ifdef NORMAL_USED
+#if defined(MODE_GBUFFER) && defined(NORMAL_MAP_USED)
+	hvec3 raw_geo_normal = normal;
+#else
 	hvec3 geo_normal = normalize(normal);
+#endif
 #endif
 
 #ifdef LIGHT_TRANSMITTANCE_USED
@@ -1396,7 +1400,7 @@ void main() {
 			int idx = voxel_index(cell);
 			int slot = idx * 6 + f;
 			// Encode both words with the same depth key. Coplanar fragments reduce
-			// identically regardless of raster order. Sample the plane at cell centre.
+			// identically regardless of raster order. Sample the plane at cell center.
 			vec3 offset = vec3(cell) + 0.5 - point;
 			offset[axis] = 0.0;
 			float plane = clamp(point[axis] - float(cell[axis]) - dot(n, offset) / n[axis], 0.0, 1.0);
@@ -1447,10 +1451,13 @@ void main() {
 
 #if defined(MODE_GBUFFER)
 	// Subpass 0: Apply Decals + Geometric Specular AA + Pack 96-bit On-Chip G-Buffer!
-	vec3 vertex_ddx_gb = dFdx(vertex);
-	vec3 vertex_ddy_gb = dFdy(vertex);
 	uint decal_count_gb = sc_decals(8);
 	if (decal_count_gb > 0u) {
+		vec3 vertex_ddx_gb = dFdx(vertex);
+		vec3 vertex_ddy_gb = dFdy(vertex);
+#if defined(NORMAL_USED) && defined(NORMAL_MAP_USED)
+		hvec3 geo_normal = normalize(raw_geo_normal);
+#endif
 		uvec2 decal_indices_gb = instances.data[draw_call.instance_index].decals;
 		for (uint i = 0; i < decal_count_gb; i++) {
 			uint decal_index = (i > 3) ? ((decal_indices_gb.y >> ((i - 4) * 8)) & 0xFF) : ((decal_indices_gb.x >> (i * 8)) & 0xFF);
@@ -1476,8 +1483,8 @@ void main() {
 				albedo = hvec3(mix(vec3(albedo), decal_albedo.rgb, decal_albedo.a * decals.data[decal_index].albedo_mix));
 				if (decals.data[decal_index].normal_rect != vec4(0.0)) {
 					vec3 dn = (sc_decal_use_mipmaps()
-									  ? textureGrad(sampler2D(decal_atlas, decal_sampler), uv_local.xz * decals.data[decal_index].normal_rect.zw + decals.data[decal_index].normal_rect.xy, ddx * decals.data[decal_index].normal_rect.zw, ddy * decals.data[decal_index].normal_rect.zw)
-									  : textureLod(sampler2D(decal_atlas, decal_sampler), uv_local.xz * decals.data[decal_index].normal_rect.zw + decals.data[decal_index].normal_rect.xy, 0.0))
+									? textureGrad(sampler2D(decal_atlas, decal_sampler), uv_local.xz * decals.data[decal_index].normal_rect.zw + decals.data[decal_index].normal_rect.xy, ddx * decals.data[decal_index].normal_rect.zw, ddy * decals.data[decal_index].normal_rect.zw)
+									: textureLod(sampler2D(decal_atlas, decal_sampler), uv_local.xz * decals.data[decal_index].normal_rect.zw + decals.data[decal_index].normal_rect.xy, 0.0))
 									  .xyz;
 					dn.xy = dn.xy * vec2(2.0, -2.0) - vec2(1.0, -1.0);
 					dn.z = sqrt(max(0.0, 1.0 - dot(dn.xy, dn.xy)));
@@ -1486,8 +1493,8 @@ void main() {
 				}
 				if (decals.data[decal_index].orm_rect != vec4(0.0)) {
 					vec3 dorm = (sc_decal_use_mipmaps()
-										? textureGrad(sampler2D(decal_atlas, decal_sampler), uv_local.xz * decals.data[decal_index].orm_rect.zw + decals.data[decal_index].orm_rect.xy, ddx * decals.data[decal_index].orm_rect.zw, ddy * decals.data[decal_index].orm_rect.zw)
-										: textureLod(sampler2D(decal_atlas, decal_sampler), uv_local.xz * decals.data[decal_index].orm_rect.zw + decals.data[decal_index].orm_rect.xy, 0.0))
+									? textureGrad(sampler2D(decal_atlas, decal_sampler), uv_local.xz * decals.data[decal_index].orm_rect.zw + decals.data[decal_index].orm_rect.xy, ddx * decals.data[decal_index].orm_rect.zw, ddy * decals.data[decal_index].orm_rect.zw)
+									: textureLod(sampler2D(decal_atlas, decal_sampler), uv_local.xz * decals.data[decal_index].orm_rect.zw + decals.data[decal_index].orm_rect.xy, 0.0))
 										.xyz;
 					ao = half(mix(float(ao), dorm.r, decal_albedo.a));
 					roughness = half(mix(float(roughness), dorm.g, decal_albedo.a));
@@ -1496,8 +1503,8 @@ void main() {
 			}
 			if (decals.data[decal_index].emission_rect != vec4(0.0)) {
 				vec3 dem = (sc_decal_use_mipmaps()
-								   ? textureGrad(sampler2D(decal_atlas_srgb, decal_sampler), uv_local.xz * decals.data[decal_index].emission_rect.zw + decals.data[decal_index].emission_rect.xy, ddx * decals.data[decal_index].emission_rect.zw, ddy * decals.data[decal_index].emission_rect.zw)
-								   : textureLod(sampler2D(decal_atlas_srgb, decal_sampler), uv_local.xz * decals.data[decal_index].emission_rect.zw + decals.data[decal_index].emission_rect.xy, 0.0))
+								? textureGrad(sampler2D(decal_atlas_srgb, decal_sampler), uv_local.xz * decals.data[decal_index].emission_rect.zw + decals.data[decal_index].emission_rect.xy, ddx * decals.data[decal_index].emission_rect.zw, ddy * decals.data[decal_index].emission_rect.zw)
+								: textureLod(sampler2D(decal_atlas_srgb, decal_sampler), uv_local.xz * decals.data[decal_index].emission_rect.zw + decals.data[decal_index].emission_rect.xy, 0.0))
 								   .xyz;
 				emission += hvec3(dem * decals.data[decal_index].emission_energy * fade);
 			}
@@ -1726,8 +1733,8 @@ void main() {
 			}
 			if (decals.data[decal_index].emission_rect != vec4(0.0)) {
 				vec3 dem = (sc_decal_use_mipmaps()
-								   ? textureGrad(sampler2D(decal_atlas_srgb, decal_sampler), uv_local.xz * decals.data[decal_index].emission_rect.zw + decals.data[decal_index].emission_rect.xy, ddx * decals.data[decal_index].emission_rect.zw, ddy * decals.data[decal_index].emission_rect.zw)
-								   : textureLod(sampler2D(decal_atlas_srgb, decal_sampler), uv_local.xz * decals.data[decal_index].emission_rect.zw + decals.data[decal_index].emission_rect.xy, 0.0))
+								? textureGrad(sampler2D(decal_atlas_srgb, decal_sampler), uv_local.xz * decals.data[decal_index].emission_rect.zw + decals.data[decal_index].emission_rect.xy, ddx * decals.data[decal_index].emission_rect.zw, ddy * decals.data[decal_index].emission_rect.zw)
+								: textureLod(sampler2D(decal_atlas_srgb, decal_sampler), uv_local.xz * decals.data[decal_index].emission_rect.zw + decals.data[decal_index].emission_rect.xy, 0.0))
 								   .xyz;
 				emission += hvec3(dem * decals.data[decal_index].emission_energy * fade);
 			}
@@ -1798,7 +1805,7 @@ void main() {
 #endif
 
 #ifndef USE_LIGHTMAP
-		if (ange_unified.gi_sky_ambient_top.w > 0.5 || ange_lighting_disabled(ANGE_NO_WORLD_BOUNCE)) {
+	if (ange_unified.gi_sky_ambient_top.w > 0.5 || ange_lighting_disabled(ANGE_NO_WORLD_BOUNCE)) {
 		vec3 gi_irr_fwd;
 		vec3 gi_bn_fwd;
 		float gi_sky_vis_fwd;

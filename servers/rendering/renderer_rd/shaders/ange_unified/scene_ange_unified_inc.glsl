@@ -267,7 +267,7 @@ layout(constant_id = 3) const bool sc_emulate_point_size = false;
 #define ANGE_GBUF_FLAG_FOG_DISABLED (1u << 3)
 #define ANGE_GBUF_FLAG_SPECULAR_OCCLUSION_DISABLED (1u << 4)
 
-// Exact std140 UBO matching AngeUnifiedParamsUBO (832 bytes):
+// Exact std140 UBO matching AngeUnifiedParamsUBO (880 bytes):
 struct AngeUnifiedParams {
 	mat4 prev_view_proj;
 	vec4 prev_view_depth_row;
@@ -289,6 +289,7 @@ struct AngeUnifiedParams {
 	vec4 fog_terrain_rect;
 	vec4 fog_terrain_heights;
 	vec4 dir_soft_cone_radius[2];
+	vec4 primary_sun_prev_clip_dir;
 };
 
 /* Set 0: Base Pass */
@@ -564,7 +565,6 @@ bool ange_screen_gi_enabled() {
 	return !ange_lighting_disabled(ANGE_NO_SCREEN_AO | ANGE_NO_SCREEN_BOUNCE | ANGE_NO_SCREEN_BENT) && ange_unified.gi_sky_ambient_ground.w > 0.5;
 }
 #endif
-
 
 layout(set = 1, binding = 32) uniform texture3D gi_irradiance_l0;
 layout(set = 1, binding = 33) uniform texture3D gi_direction_l1;

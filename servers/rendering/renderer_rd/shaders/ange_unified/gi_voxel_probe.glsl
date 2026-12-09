@@ -15,10 +15,22 @@ layout(local_size_x = 4, local_size_y = 4, local_size_z = 4) in;
 layout(set = 0, binding = 2) uniform sampler3D lit_faces;
 layout(set = 0, binding = 3, rgba16f) uniform image3D probe_lobes;
 
-layout(set = 0, binding = 4, std430) restrict readonly buffer Boundary { SkyRay rays[]; } boundary;
-layout(set = 0, binding = 5, std430) restrict readonly buffer RayHits { uint texels[]; } hits;
+layout(set = 0, binding = 4, std430) restrict readonly buffer Boundary {
+	SkyRay rays[];
+}
+boundary;
+layout(set = 0, binding = 5, std430) restrict readonly buffer RayHits {
+	uint texels[];
+}
+hits;
 layout(set = 0, binding = 6, rgba16f) uniform writeonly image3D next_incident;
-layout(push_constant, std430) uniform Gather { uint first; uint last; uint z_offset; uint pad; } pc;
+layout(push_constant, std430) uniform Gather {
+	uint first;
+	uint last;
+	uint z_offset;
+	uint pad;
+}
+pc;
 
 const uint ESCAPE = 0xffffffffu;
 const uint BACKFACE = 0xfffffffeu;
@@ -93,19 +105,15 @@ void main() {
 			uint h1 = hits.texels[base + uint(i * 2 + 1) * group_size];
 			backfaces += uint(h0 == BACKFACE) + uint(h1 == BACKFACE);
 
-			vec3 inc0 = vec3(0.0);
-			vec3 inc1 = vec3(0.0);
-			if (h0 < BACKFACE) {
-				inc0 = texelFetch(lit_faces, ivec3(h0 & 255u, (h0 >> 8u) & 255u, h0 >> 16u), 0).rgb;
-			}
-			if (h1 < BACKFACE) {
-				inc1 = texelFetch(lit_faces, ivec3(h1 & 255u, (h1 >> 8u) & 255u, h1 >> 16u), 0).rgb;
-			}
-			for (int k = 0; k < 3; k++) {
-				bool positive = axis[k] >= 0.0;
-				float wk = a_abs[k];
-				sum[2 * k].rgb += (positive ? inc0 : inc1) * wk;
-				sum[2 * k + 1].rgb += (positive ? inc1 : inc0) * wk;
+			if (h0 < BACKFACE || h1 < BACKFACE) {
+				vec3 inc0 = h0 < BACKFACE ? texelFetch(lit_faces, ivec3(h0 & 255u, (h0 >> 8u) & 255u, h0 >> 16u), 0).rgb : vec3(0.0);
+				vec3 inc1 = h1 < BACKFACE ? texelFetch(lit_faces, ivec3(h1 & 255u, (h1 >> 8u) & 255u, h1 >> 16u), 0).rgb : vec3(0.0);
+				for (int k = 0; k < 3; k++) {
+					bool positive = axis[k] >= 0.0;
+					float wk = a_abs[k];
+					sum[2 * k].rgb += (positive ? inc0 : inc1) * wk;
+					sum[2 * k + 1].rgb += (positive ? inc1 : inc0) * wk;
+				}
 			}
 		}
 	}

@@ -1,10 +1,40 @@
+/**************************************************************************/
+/*  world_voxel_gi.cpp                                                    */
+/**************************************************************************/
+/*                         This file is part of:                          */
+/*                             GODOT ENGINE                               */
+/*                        https://godotengine.org                         */
+/**************************************************************************/
+/* Copyright (c) 2014-present Godot Engine contributors (see AUTHORS.md). */
+/* Copyright (c) 2007-2014 Juan Linietsky, Ariel Manzur.                  */
+/*                                                                        */
+/* Permission is hereby granted, free of charge, to any person obtaining  */
+/* a copy of this software and associated documentation files (the        */
+/* "Software"), to deal in the Software without restriction, including    */
+/* without limitation the rights to use, copy, modify, merge, publish,    */
+/* distribute, sublicense, and/or sell copies of the Software, and to     */
+/* permit persons to whom the Software is furnished to do so, subject to  */
+/* the following conditions:                                              */
+/*                                                                        */
+/* The above copyright notice and this permission notice shall be         */
+/* included in all copies or substantial portions of the Software.        */
+/*                                                                        */
+/* THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND,        */
+/* EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF     */
+/* MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. */
+/* IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY   */
+/* CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT,   */
+/* TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE      */
+/* SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.                 */
+/**************************************************************************/
+
 #include "world_voxel_gi.h"
 
 #include "core/config/project_settings.h"
-
 #include "servers/rendering/renderer_rd/storage_rd/light_storage.h"
 #include "servers/rendering/renderer_rd/uniform_set_cache_rd.h"
 #include "servers/rendering/storage/camera_attributes_storage.h"
+#include "servers/rendering/storage/utilities.h"
 
 namespace RendererSceneRenderImplementation {
 
@@ -180,11 +210,13 @@ AABB WorldVoxelGI::request_region(ObjectID p_owner, RID p_scenario, RID p_enviro
 	// When p_refresh_frames >= 6, amortize across the full double-buffered window:
 	// Frame 0 = voxel capture + sky boundary only; middle frames = light + Z-slab trace/probe;
 	// final 3 frames = 1 bounce per frame (publishing on bounce 3). Immediate builds stay 1-frame.
+	const uint64_t gi_epoch = RendererUtilities::get_gi_scene_mutation_epoch();
 	const bool in_flight = next_group_z >= 0 || pending_bounce > 0;
 	if (!immediate && p_refresh_frames > 1 && in_flight) {
 		return AABB();
 	}
-	if (!immediate && !in_flight && next == volumes[published].bounds && p_frame - last_refresh < p_refresh_frames) {
+	if (!immediate && !in_flight && next == volumes[published].bounds &&
+			(published_gi_epoch == gi_epoch || p_frame - last_refresh < p_refresh_frames)) {
 		return AABB();
 	}
 	const bool full_amortize = !immediate && p_refresh_frames >= 6u;
@@ -216,6 +248,9 @@ AABB WorldVoxelGI::request_region(ObjectID p_owner, RID p_scenario, RID p_enviro
 	environment = p_environment;
 	layers = p_layers;
 	last_refresh = p_frame;
+	// Allow one amortized settle refresh after an immediate scene-mount/camera-cut capture
+	// (when sky/async textures/lights may still settle on frame 0), then gate steady-state to 0 ms.
+	building_gi_epoch = immediate ? 0u : gi_epoch;
 	return next;
 }
 
@@ -458,6 +493,7 @@ void WorldVoxelGI::integrate(uint64_t p_frame) {
 		}
 	}
 	published = building;
+	published_gi_epoch = building_gi_epoch;
 	valid = true;
 	next_group_z = -1;
 	pending_bounce = 0;

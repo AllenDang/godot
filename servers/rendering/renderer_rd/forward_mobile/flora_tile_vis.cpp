@@ -116,7 +116,12 @@ FloraTileVisPassConfig FloraTileVis::prepare_pass(
 	}
 
 	int post_target_att = -1;
-	if (p_using_subpass_post_process && !desktop_compute && !p_defer_fog) {
+	// PowerVR (ImgTec) Vulkan drivers silently drop Subpass 4 writes to post_target_att
+	// when Tonemap is merged into the 5-subpass FloraTileVis render pass. Keep the
+	// 4-subpass FloraTileVis pass and fall back to a separate tonemap pass on ImgTec.
+	const bool allow_post_subpass = p_using_subpass_post_process && !desktop_compute && !p_defer_fog &&
+			RD::get_singleton()->get_device_vendor_name() != "ImgTec";
+	if (allow_post_subpass) {
 		RID rt = p_rb->get_render_target();
 		if (rt.is_valid() && p_rb->get_target_size() == p_rb->get_internal_size()) {
 			RID target_buf = (view_count > 1 || texture_storage->render_target_get_msaa(rt) == RSE::VIEWPORT_MSAA_DISABLED)

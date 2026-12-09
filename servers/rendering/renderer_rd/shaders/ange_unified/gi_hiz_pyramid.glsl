@@ -33,7 +33,10 @@ shared vec3 s_col[17 * 17];
 layout(set = 0, binding = 7, rgba32f) uniform writeonly image2D dst_guide;
 shared float s_d4[100];
 #endif
-layout(push_constant, std430) uniform PyramidPush { ivec4 level; } pc;
+layout(push_constant, std430) uniform PyramidPush {
+	ivec4 level;
+}
+pc;
 
 #ifndef DEPTH_ONLY
 vec3 tone_compress_first(vec3 raw_rgb, out float out_w) {
@@ -52,7 +55,7 @@ void accum_first(ivec2 q, float z, float ndc_limit, vec2 inv_src_size, bool zero
 		return;
 	}
 	vec3 raw_rgb = zero_uv_off ? texelFetch(src_color, q, 0).rgb
-			: textureLod(src_color, (vec2(q) + 0.5) * inv_src_size + params.resolved_uv_offset, 0.0).rgb;
+							   : textureLod(src_color, (vec2(q) + 0.5) * inv_src_size + params.resolved_uv_offset, 0.0).rgb;
 	float w;
 	vec3 color = tone_compress_first(raw_rgb, w);
 	sum += color * w;
@@ -88,8 +91,7 @@ void reduce_mip0_pixel(ivec2 p, ivec2 size, ivec2 src_size, vec2 inv_src_size, b
 		// Store row-major to reuse the exact source depths in the radiance loop.
 		vec2 uv = vec2(lo + 1) * inv_src_size;
 		depths = textureGather(src_depth, uv).wzxy;
-		closest = first ? max(max(depths.x, depths.y), max(depths.z, depths.w)) :
-				min(min(depths.x, depths.y), min(depths.z, depths.w));
+		closest = first ? max(max(depths.x, depths.y), max(depths.z, depths.w)) : min(min(depths.x, depths.y), min(depths.z, depths.w));
 	} else {
 		for (int y = lo.y; y < hi.y; y++) {
 			for (int x = lo.x; x < hi.x; x++) {
@@ -137,10 +139,14 @@ void reduce_mip0_pixel(ivec2 p, ivec2 size, ivec2 src_size, vec2 inv_src_size, b
 				c3 = textureLod(src_color, uv00 + inv_src_size, 0.0).rgb;
 			}
 			float w0, w1, w2, w3;
-			c0 = tone_compress_first(c0, w0); w0 *= float(depths.x > 1e-5 && depths.x >= ndc_limit);
-			c1 = tone_compress_first(c1, w1); w1 *= float(depths.y > 1e-5 && depths.y >= ndc_limit);
-			c2 = tone_compress_first(c2, w2); w2 *= float(depths.z > 1e-5 && depths.z >= ndc_limit);
-			c3 = tone_compress_first(c3, w3); w3 *= float(depths.w > 1e-5 && depths.w >= ndc_limit);
+			c0 = tone_compress_first(c0, w0);
+			w0 *= float(depths.x > 1e-5 && depths.x >= ndc_limit);
+			c1 = tone_compress_first(c1, w1);
+			w1 *= float(depths.y > 1e-5 && depths.y >= ndc_limit);
+			c2 = tone_compress_first(c2, w2);
+			w2 *= float(depths.z > 1e-5 && depths.z >= ndc_limit);
+			c3 = tone_compress_first(c3, w3);
+			w3 *= float(depths.w > 1e-5 && depths.w >= ndc_limit);
 			sum = c0 * w0 + c1 * w1 + c2 * w2 + c3 * w3;
 			weight = w0 + w1 + w2 + w3;
 		} else {
@@ -157,7 +163,8 @@ void reduce_mip0_pixel(ivec2 p, ivec2 size, ivec2 src_size, vec2 inv_src_size, b
 		}
 	} else {
 		float ndc_limit = first ? ((params.proj[3][2] - depth_limit * params.proj[2][2]) /
-				(params.proj[3][3] - depth_limit * params.proj[2][3])) : 0.0;
+										  (params.proj[3][3] - depth_limit * params.proj[2][3]))
+								: 0.0;
 		for (int y = lo.y; y < hi.y; y++) {
 			for (int x = lo.x; x < hi.x; x++) {
 				ivec2 q = ivec2(x, y);
@@ -187,8 +194,7 @@ float reduce_mip0_depth_only(ivec2 p, ivec2 size, ivec2 src_size, vec2 inv_src_s
 	if (all(equal(hi - lo, ivec2(2)))) {
 		vec2 uv = vec2(lo + 1) * inv_src_size;
 		vec4 depths = textureGather(src_depth, uv).wzxy;
-		closest = first ? max(max(depths.x, depths.y), max(depths.z, depths.w)) :
-				min(min(depths.x, depths.y), min(depths.z, depths.w));
+		closest = first ? max(max(depths.x, depths.y), max(depths.z, depths.w)) : min(min(depths.x, depths.y), min(depths.z, depths.w));
 	} else {
 		for (int y = lo.y; y < hi.y; y++) {
 			for (int x = lo.x; x < hi.x; x++) {

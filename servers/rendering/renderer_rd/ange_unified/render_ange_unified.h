@@ -1,25 +1,50 @@
 /**************************************************************************/
 /*  render_ange_unified.h                                                 */
 /**************************************************************************/
+/*                         This file is part of:                          */
+/*                             GODOT ENGINE                               */
+/*                        https://godotengine.org                         */
+/**************************************************************************/
+/* Copyright (c) 2014-present Godot Engine contributors (see AUTHORS.md). */
+/* Copyright (c) 2007-2014 Juan Linietsky, Ariel Manzur.                  */
+/*                                                                        */
+/* Permission is hereby granted, free of charge, to any person obtaining  */
+/* a copy of this software and associated documentation files (the        */
+/* "Software"), to deal in the Software without restriction, including    */
+/* without limitation the rights to use, copy, modify, merge, publish,    */
+/* distribute, sublicense, and/or sell copies of the Software, and to     */
+/* permit persons to whom the Software is furnished to do so, subject to  */
+/* the following conditions:                                              */
+/*                                                                        */
+/* The above copyright notice and this permission notice shall be         */
+/* included in all copies or substantial portions of the Software.        */
+/*                                                                        */
+/* THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND,        */
+/* EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF     */
+/* MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. */
+/* IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY   */
+/* CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT,   */
+/* TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE      */
+/* SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.                 */
+/**************************************************************************/
 
 #pragma once
 
-#include "ange_temporal_upscaler.h"
-#include "ange_unified_types.h"
 #include "core/templates/paged_allocator.h"
-#include "kulla_conty_lut.h"
-#include "realtime_hybrid_gi.h"
-#include "near_volumetric_fog.h"
-#include "world_voxel_gi.h"
-#include "scene_shader_ange_unified.h"
 #include "servers/rendering/multi_uma_buffer.h"
+#include "servers/rendering/renderer_rd/ange_unified/ange_temporal_upscaler.h"
+#include "servers/rendering/renderer_rd/ange_unified/ange_unified_types.h"
+#include "servers/rendering/renderer_rd/ange_unified/kulla_conty_lut.h"
+#include "servers/rendering/renderer_rd/ange_unified/near_volumetric_fog.h"
+#include "servers/rendering/renderer_rd/ange_unified/realtime_hybrid_gi.h"
+#include "servers/rendering/renderer_rd/ange_unified/scene_shader_ange_unified.h"
+#include "servers/rendering/renderer_rd/ange_unified/world_voxel_gi.h"
+#include "servers/rendering/renderer_rd/ange_unified/zbin_light_grid.h"
 #include "servers/rendering/renderer_rd/environment/aerial_perspective.h"
 #include "servers/rendering/renderer_rd/environment/mobile_fog.h"
-#include "servers/rendering/renderer_rd/forward_mobile/flora_tile_vis.h"
 #include "servers/rendering/renderer_rd/renderer_scene_render_rd.h"
-#include "servers/rendering/renderer_rd/shaders/ange_unified/tile_lighting_pass.glsl.gen.h"
 #include "servers/rendering/renderer_rd/shaders/ange_unified/sdsm_reduce.glsl.gen.h"
-#include "zbin_light_grid.h"
+#include "servers/rendering/renderer_rd/shaders/ange_unified/tile_lighting_pass.glsl.gen.h"
 
 #define RB_SCOPE_ANGE_UNIFIED SNAME("ange_unified")
 
@@ -535,25 +560,45 @@ private:
 		LocalVector<GeometryInstanceSurfaceDataCache *> elements;
 		LocalVector<RenderElementInfo> element_info;
 
+		struct SortKeyEntry {
+			uint64_t sort_key2;
+			uint64_t sort_key1;
+			GeometryInstanceSurfaceDataCache *surf;
+		};
+
+		struct SortKeyEntryComparator {
+			_FORCE_INLINE_ bool operator()(const SortKeyEntry &A, const SortKeyEntry &B) const {
+				return (A.sort_key2 == B.sort_key2) ? (A.sort_key1 < B.sort_key1) : (A.sort_key2 < B.sort_key2);
+			}
+		};
+
+		LocalVector<SortKeyEntry> sort_scratch;
+
 		void clear() {
 			elements.clear();
 			element_info.clear();
 		}
 
-		struct SortByKey {
-			_FORCE_INLINE_ bool operator()(const GeometryInstanceSurfaceDataCache *A, const GeometryInstanceSurfaceDataCache *B) const {
-				return (A->sort.sort_key2 == B->sort.sort_key2) ? (A->sort.sort_key1 < B->sort.sort_key1) : (A->sort.sort_key2 < B->sort.sort_key2);
-			}
-		};
-
 		void sort_by_key() {
-			SortArray<GeometryInstanceSurfaceDataCache *, SortByKey> sorter;
-			sorter.sort(elements.ptr(), elements.size());
+			sort_by_key_range(0u, elements.size());
 		}
 
 		void sort_by_key_range(uint32_t p_from, uint32_t p_size) {
-			SortArray<GeometryInstanceSurfaceDataCache *, SortByKey> sorter;
-			sorter.sort(elements.ptr() + p_from, p_size);
+			if (p_size <= 1u) {
+				return;
+			}
+			sort_scratch.resize(p_size);
+			GeometryInstanceSurfaceDataCache **elems = elements.ptr() + p_from;
+			SortKeyEntry *entries = sort_scratch.ptr();
+			for (uint32_t i = 0u; i < p_size; i++) {
+				GeometryInstanceSurfaceDataCache *s = elems[i];
+				entries[i] = { s->sort.sort_key2, s->sort.sort_key1, s };
+			}
+			SortArray<SortKeyEntry, SortKeyEntryComparator> sorter;
+			sorter.sort(entries, p_size);
+			for (uint32_t i = 0u; i < p_size; i++) {
+				elems[i] = entries[i].surf;
+			}
 		}
 
 		struct SortByReverseDepthAndPriority {
