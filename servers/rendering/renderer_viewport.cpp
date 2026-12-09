@@ -364,12 +364,8 @@ void RendererViewport::_draw_viewport(Viewport *p_viewport) {
 		}
 	}
 
-	auto output_window = p_viewport->viewport_to_screen;
-	if (p_viewport->use_parent_output && output_window == DisplayServerEnums::INVALID_WINDOW_ID) {
-		const Viewport *parent = viewport_owner.get_or_null(p_viewport->parent);
-		if (parent) {
-			output_window = parent->viewport_to_screen;
-		}
+	const auto output_window = _resolve_output_window(p_viewport);
+	if (p_viewport->use_parent_output && p_viewport->viewport_to_screen == DisplayServerEnums::INVALID_WINDOW_ID) {
 		RSG::texture_storage->render_target_set_output_window(p_viewport->render_target, output_window, output_window != DisplayServerEnums::INVALID_WINDOW_ID);
 	}
 	const bool ready = RD::get_singleton() && output_window != DisplayServerEnums::INVALID_WINDOW_ID &&
@@ -1123,11 +1119,31 @@ void RendererViewport::viewport_set_active(RID p_viewport, bool p_active) {
 	sorted_active_viewports_dirty = true;
 }
 
+DisplayServerEnums::WindowID RendererViewport::_resolve_output_window(const Viewport *p_viewport) const {
+	auto output_window = p_viewport->viewport_to_screen;
+	if (!p_viewport->use_parent_output || output_window != DisplayServerEnums::INVALID_WINDOW_ID) {
+		return output_window;
+	}
+	const Viewport *parent = viewport_owner.get_or_null(p_viewport->parent);
+	for (int depth = 0; parent && output_window == DisplayServerEnums::INVALID_WINDOW_ID && depth < 16; ++depth) {
+		output_window = parent->viewport_to_screen;
+		if (output_window != DisplayServerEnums::INVALID_WINDOW_ID || !parent->use_parent_output) {
+			break;
+		}
+		parent = viewport_owner.get_or_null(parent->parent);
+	}
+	return output_window;
+}
+
 void RendererViewport::viewport_set_parent_viewport(RID p_viewport, RID p_parent_viewport) {
 	Viewport *viewport = viewport_owner.get_or_null(p_viewport);
 	ERR_FAIL_NULL(viewport);
 
 	viewport->parent = p_parent_viewport;
+	if (viewport->use_parent_output && viewport->viewport_to_screen == DisplayServerEnums::INVALID_WINDOW_ID) {
+		const auto output_window = _resolve_output_window(viewport);
+		RSG::texture_storage->render_target_set_output_window(viewport->render_target, output_window, output_window != DisplayServerEnums::INVALID_WINDOW_ID);
+	}
 }
 
 void RendererViewport::viewport_set_clear_mode(RID p_viewport, RSE::ViewportClearMode p_clear_mode) {
@@ -1142,8 +1158,9 @@ void RendererViewport::viewport_set_use_parent_output(RID p_viewport, bool p_ena
 	ERR_FAIL_NULL(viewport);
 	const String &method = OS::get_singleton()->get_current_rendering_method();
 	viewport->use_parent_output = p_enable && (method == "mobile" || method == "ange_unified");
-	if (!viewport->use_parent_output && viewport->viewport_to_screen == DisplayServerEnums::INVALID_WINDOW_ID) {
-		RSG::texture_storage->render_target_set_output_window(viewport->render_target, DisplayServerEnums::INVALID_WINDOW_ID);
+	if (viewport->viewport_to_screen == DisplayServerEnums::INVALID_WINDOW_ID) {
+		const auto output_window = _resolve_output_window(viewport);
+		RSG::texture_storage->render_target_set_output_window(viewport->render_target, output_window, output_window != DisplayServerEnums::INVALID_WINDOW_ID);
 	}
 }
 
