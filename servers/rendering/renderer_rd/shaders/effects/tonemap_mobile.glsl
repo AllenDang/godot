@@ -683,9 +683,13 @@ vec3 add_lens_effects(vec3 glow, float optical_scale) {
 			glow += vec3(1.0, 0.12, 0.025) * red * params.halation * optical_scale;
 		}
 		if ((params.optics & 4u) != 0u) {
+			// Lens dirt consumes the glow map as its dirt mask, so it replaces the
+			// plain glow-map modulation below rather than stacking with it.
 			glow += textureLod(wide_glow, SCENE_UV(uv_interp), 0.0).rgb * textureLod(glow_map, uv_interp, 0.0).r * optical_scale;
+			return glow;
 		}
-	} else if (use_glow_map) {
+	}
+	if (use_glow_map) {
 		glow = mix(glow, texture(glow_map, uv_interp).rgb * glow, params.glow_map_strength);
 	}
 	return glow;

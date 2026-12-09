@@ -927,8 +927,17 @@ void CopyEffects::gaussian_glow_downsample_raster(RID p_source_rd_texture, RID p
 	RID shader = blur_raster.shader.version_get_shader(blur_raster.shader_version, blur_mode);
 	ERR_FAIL_COND(shader.is_null());
 
+	// MODE_GLOW_GATHER integrates an arbitrary source extent into ceil(size / 4)
+	// cells. When both axes are exact multiples of 4 every cell is a whole 4x4
+	// block, so the shader can take a fast path that skips the per-texel partial
+	// coverage math entirely (bit-identical result, see blur_raster.glsl).
+	uint32_t spec_constant = 0;
+	if (blur_mode != BLUR_MODE_GAUSSIAN_GLOW_DOWNSAMPLE && (p_size.x & 3) == 0 && (p_size.y & 3) == 0) {
+		spec_constant = 1; // constant_id 0: aligned_4x4.
+	}
+
 	RD::DrawListID draw_list = RD::get_singleton()->draw_list_begin(dest_framebuffer, RD::DRAW_IGNORE_COLOR_ALL);
-	RD::get_singleton()->draw_list_bind_render_pipeline(draw_list, blur_raster.pipelines[blur_mode].get_render_pipeline(RD::INVALID_ID, RD::get_singleton()->framebuffer_get_format(dest_framebuffer)));
+	RD::get_singleton()->draw_list_bind_render_pipeline(draw_list, blur_raster.pipelines[blur_mode].get_render_pipeline(RD::INVALID_ID, RD::get_singleton()->framebuffer_get_format(dest_framebuffer), false, 0, spec_constant));
 	if (p_analysis.is_valid()) {
 		RD::Uniform pre(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 1, { blur_raster.glow_sampler, p_pre_exposure });
 		RD::get_singleton()->draw_list_bind_uniform_set(draw_list, uniform_set_cache->get_cache(shader, 0, u_source_rd_texture, pre), 0);

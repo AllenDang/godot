@@ -286,9 +286,6 @@ void ToneMapper::tonemapper_mobile(RID p_source_color, RID p_dst_framebuffer, co
 	spec_constant |= p_settings.glow_mode == RSE::ENV_GLOW_BLEND_MODE_SOFTLIGHT ? TONEMAP_MOBILE_FLAG_GLOW_MODE_SOFTLIGHT : 0;
 	spec_constant |= p_settings.glow_mode == RSE::ENV_GLOW_BLEND_MODE_REPLACE ? TONEMAP_MOBILE_FLAG_GLOW_MODE_REPLACE : 0;
 	spec_constant |= p_settings.glow_mode == RSE::ENV_GLOW_BLEND_MODE_MIX ? TONEMAP_MOBILE_FLAG_GLOW_MODE_MIX : 0;
-	const uint32_t lut_interp = tonemap_mobile.push_constant.lut_interpolation & 3u;
-	spec_constant |= lut_interp != 0u ? TONEMAP_MOBILE_FLAG_USE_COMBINED_LUT : 0;
-	spec_constant |= lut_interp == 2u ? TONEMAP_MOBILE_FLAG_USE_TETRAHEDRAL_LUT : 0;
 	spec_constant |= p_settings.sharpen > 0.0f ? TONEMAP_MOBILE_FLAG_USE_RCAS : 0;
 	spec_constant |= p_settings.mean.is_valid() ? TONEMAP_MOBILE_FLAG_USE_PHYSICAL_GLOW : 0;
 	spec_constant |= p_settings.local_grid[0].is_valid() ? TONEMAP_MOBILE_FLAG_USE_LOCAL_EXPOSURE : 0;

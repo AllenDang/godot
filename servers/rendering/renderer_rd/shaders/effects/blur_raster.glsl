@@ -119,6 +119,9 @@ vec4 tent9(sampler2D tex, vec2 uv) {
 #endif
 
 #ifdef MODE_GLOW_GATHER
+// Set when both source axes are exact multiples of 4, so every destination cell
+// covers a full 4x4 block of source texels.
+layout(constant_id = 0) const bool aligned_4x4 = false;
 vec3 scatter_source(vec3 c) {
 	float peak=max(c.r,max(c.g,c.b));
 	float t=blur.glow_hdr_threshold;
@@ -179,34 +182,78 @@ void main() {
 	float scale = blur.luminance_multiplier / max(P, 1e-6);
 	vec3 footprint = vec3(0), selected = vec3(0);
 	float log_sum = 0.0;
-	ivec2 size = textureSize(source_color, 0), cell = ivec2(gl_FragCoord.xy);
-	ivec2 count = (size + 3) / 4;
-	vec2 extent = vec2(size) / vec2(count);
-	vec2 lo = vec2(cell * size) / vec2(count), hi = vec2((cell + 1) * size) / vec2(count);
-	vec2 mid = (hi + lo) * 0.5;
+	ivec2 cell = ivec2(gl_FragCoord.xy);
 	vec3 groups[5] = vec3[](vec3(0), vec3(0), vec3(0), vec3(0), vec3(0));
-	for (int y = int(lo.y); y < int(ceil(hi.y)); ++y) {
-		for (int x = int(lo.x); x < int(ceil(hi.x)); ++x) {
-			vec2 a = max(lo, vec2(x,y)), b = min(hi, vec2(x+1,y+1));
-			vec2 span = b - a;
-			float area = span.x * span.y;
-			vec3 c = texelFetch(source_color, ivec2(x,y), 0).rgb * scale;
-			footprint += c * area;
-			log_sum += log2(max(dot(c, vec3(.2126, .7152, .0722)), exp2(-24.0))) * area;
+	vec2 extent;
+	if (aligned_4x4) {
+		// Both source axes are exact multiples of 4, so count == size / 4 and
+		// extent == 4 exactly: this cell is a whole 4x4 source block. Every texel
+		// then has span (1,1) and area 1, no texel straddles the cell midpoint, the
+		// four quadrant groups are the 2x2 corners and the centered group is the
+		// middle 2x2. The general path multiplies by exactly 1.0 or 0.0 in that
+		// case, so dropping the span/area/clamp math is bit-identical while also
+		// giving the loop a constant trip count it can unroll.
+		extent = vec2(4.0);
+		ivec2 base = cell * 4;
+		for (int y = 0; y < 4; ++y) {
+			for (int x = 0; x < 4; ++x) {
+				vec3 c = texelFetch(source_color, base + ivec2(x, y), 0).rgb * scale;
+				footprint += c;
+				log_sum += log2(max(dot(c, vec3(.2126, .7152, .0722)), exp2(-24.0)));
 #ifdef PHYSICAL
-			selected += scatter_source(c) * area;
+				selected += scatter_source(c);
 #endif
 #ifndef METER_ONLY
-			// Four quarter-cell groups and a centered group of the same area.
-			// A boundary texel contributes to each intersected group exactly once.
-			vec2 lower = clamp(mid - a, vec2(0), span), upper = span - lower;
-			vec2 center = max(min(b, mid + extent * .25) - max(a, mid - extent * .25), vec2(0));
-			groups[0] += c * (lower.x * lower.y);
-			groups[1] += c * (upper.x * lower.y);
-			groups[2] += c * (lower.x * upper.y);
-			groups[3] += c * (upper.x * upper.y);
-			groups[4] += c * (center.x * center.y);
+				// Constant indices only, so the array never needs dynamic
+				// addressing (scratch spill risk) even if the loop is not unrolled.
+				if (y < 2) {
+					if (x < 2) {
+						groups[0] += c;
+					} else {
+						groups[1] += c;
+					}
+				} else {
+					if (x < 2) {
+						groups[2] += c;
+					} else {
+						groups[3] += c;
+					}
+				}
+				if (x >= 1 && x <= 2 && y >= 1 && y <= 2) {
+					groups[4] += c;
+				}
 #endif
+			}
+		}
+	} else {
+		ivec2 size = textureSize(source_color, 0);
+		ivec2 count = (size + 3) / 4;
+		extent = vec2(size) / vec2(count);
+		vec2 lo = vec2(cell * size) / vec2(count), hi = vec2((cell + 1) * size) / vec2(count);
+		vec2 mid = (hi + lo) * 0.5;
+		for (int y = int(lo.y); y < int(ceil(hi.y)); ++y) {
+			for (int x = int(lo.x); x < int(ceil(hi.x)); ++x) {
+				vec2 a = max(lo, vec2(x,y)), b = min(hi, vec2(x+1,y+1));
+				vec2 span = b - a;
+				float area = span.x * span.y;
+				vec3 c = texelFetch(source_color, ivec2(x,y), 0).rgb * scale;
+				footprint += c * area;
+				log_sum += log2(max(dot(c, vec3(.2126, .7152, .0722)), exp2(-24.0))) * area;
+#ifdef PHYSICAL
+				selected += scatter_source(c) * area;
+#endif
+#ifndef METER_ONLY
+				// Four quarter-cell groups and a centered group of the same area.
+				// A boundary texel contributes to each intersected group exactly once.
+				vec2 lower = clamp(mid - a, vec2(0), span), upper = span - lower;
+				vec2 center = max(min(b, mid + extent * .25) - max(a, mid - extent * .25), vec2(0));
+				groups[0] += c * (lower.x * lower.y);
+				groups[1] += c * (upper.x * lower.y);
+				groups[2] += c * (lower.x * upper.y);
+				groups[3] += c * (upper.x * upper.y);
+				groups[4] += c * (center.x * center.y);
+#endif
+			}
 		}
 	}
 	float inv_cell = 1.0 / (extent.x * extent.y);
