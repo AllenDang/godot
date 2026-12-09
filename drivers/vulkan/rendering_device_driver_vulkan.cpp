@@ -2917,7 +2917,15 @@ void RenderingDeviceDriverVulkan::command_pipeline_barrier(
 		VectorView<BufferBarrier> p_buffer_barriers,
 		VectorView<TextureBarrier> p_texture_barriers,
 		VectorView<AccelerationStructureBarrier> p_acceleration_structure_barriers) {
-	VkMemoryBarrier *vk_memory_barriers = ALLOCA_ARRAY(VkMemoryBarrier, p_memory_barriers.size());
+	// ange_vk_barrier_heap_fallback_v1
+	TightLocalVector<VkMemoryBarrier> heap_memory_barriers;
+	VkMemoryBarrier *vk_memory_barriers = nullptr;
+	if (p_memory_barriers.size() > 64) {
+		heap_memory_barriers.resize(p_memory_barriers.size());
+		vk_memory_barriers = heap_memory_barriers.ptr();
+	} else {
+		vk_memory_barriers = ALLOCA_ARRAY(VkMemoryBarrier, p_memory_barriers.size());
+	}
 	for (uint32_t i = 0; i < p_memory_barriers.size(); i++) {
 		vk_memory_barriers[i] = {};
 		vk_memory_barriers[i].sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER;
@@ -2925,7 +2933,14 @@ void RenderingDeviceDriverVulkan::command_pipeline_barrier(
 		vk_memory_barriers[i].dstAccessMask = _rd_to_vk_access_flags(p_memory_barriers[i].dst_access) & ~VK_ACCESS_ACCELERATION_STRUCTURE_READ_BIT_KHR;
 	}
 
-	VkBufferMemoryBarrier *vk_buffer_barriers = ALLOCA_ARRAY(VkBufferMemoryBarrier, p_buffer_barriers.size());
+	TightLocalVector<VkBufferMemoryBarrier> heap_buffer_barriers;
+	VkBufferMemoryBarrier *vk_buffer_barriers = nullptr;
+	if (p_buffer_barriers.size() > 64) {
+		heap_buffer_barriers.resize(p_buffer_barriers.size());
+		vk_buffer_barriers = heap_buffer_barriers.ptr();
+	} else {
+		vk_buffer_barriers = ALLOCA_ARRAY(VkBufferMemoryBarrier, p_buffer_barriers.size());
+	}
 	for (uint32_t i = 0; i < p_buffer_barriers.size(); i++) {
 		vk_buffer_barriers[i] = {};
 		vk_buffer_barriers[i].sType = VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER;
@@ -2938,7 +2953,14 @@ void RenderingDeviceDriverVulkan::command_pipeline_barrier(
 		vk_buffer_barriers[i].size = p_buffer_barriers[i].size;
 	}
 
-	VkImageMemoryBarrier *vk_image_barriers = ALLOCA_ARRAY(VkImageMemoryBarrier, p_texture_barriers.size());
+	TightLocalVector<VkImageMemoryBarrier> heap_image_barriers;
+	VkImageMemoryBarrier *vk_image_barriers = nullptr;
+	if (p_texture_barriers.size() > 64) {
+		heap_image_barriers.resize(p_texture_barriers.size());
+		vk_image_barriers = heap_image_barriers.ptr();
+	} else {
+		vk_image_barriers = ALLOCA_ARRAY(VkImageMemoryBarrier, p_texture_barriers.size());
+	}
 	for (uint32_t i = 0; i < p_texture_barriers.size(); i++) {
 		const TextureInfo *tex_info = (const TextureInfo *)p_texture_barriers[i].texture.id;
 		vk_image_barriers[i] = {};
