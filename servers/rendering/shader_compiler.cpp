@@ -999,6 +999,8 @@ String ShaderCompiler::_dump_node_code(const SL::Node *p_node, int p_level, Gene
 				if (p_actions.entry_point_stages.has(current_func_name) && p_actions.entry_point_stages[current_func_name] == STAGE_FRAGMENT) {
 					r_gen_code.uses_fragment_time = true;
 				}
+			} else if (vertex_camera_builtins.has(vnode->name) && p_actions.entry_point_stages.has(current_func_name) && p_actions.entry_point_stages[current_func_name] == STAGE_VERTEX) {
+				r_gen_code.uses_vertex_view_or_projection = true;
 			}
 
 		} break;
@@ -1119,6 +1121,8 @@ String ShaderCompiler::_dump_node_code(const SL::Node *p_node, int p_level, Gene
 				if (p_actions.entry_point_stages.has(current_func_name) && p_actions.entry_point_stages[current_func_name] == STAGE_FRAGMENT) {
 					r_gen_code.uses_fragment_time = true;
 				}
+			} else if (vertex_camera_builtins.has(anode->name) && p_actions.entry_point_stages.has(current_func_name) && p_actions.entry_point_stages[current_func_name] == STAGE_VERTEX) {
+				r_gen_code.uses_vertex_view_or_projection = true;
 			}
 
 		} break;
@@ -1639,6 +1643,7 @@ Error ShaderCompiler::compile(RSE::ShaderMode p_mode, const String &p_code, Iden
 	}
 	r_gen_code.uses_fragment_time = false;
 	r_gen_code.uses_vertex_time = false;
+	r_gen_code.uses_vertex_view_or_projection = false;
 	r_gen_code.uses_global_textures = false;
 	r_gen_code.uses_screen_texture_mipmaps = false;
 	r_gen_code.uses_screen_texture = false;
@@ -1662,6 +1667,20 @@ void ShaderCompiler::initialize(DefaultIdentifierActions p_actions) {
 	actions = p_actions;
 
 	time_name = "TIME";
+	vertex_camera_builtins.clear();
+	vertex_camera_builtins.insert("VIEW_MATRIX");
+	vertex_camera_builtins.insert("INV_VIEW_MATRIX");
+	vertex_camera_builtins.insert("PROJECTION_MATRIX");
+	vertex_camera_builtins.insert("INV_PROJECTION_MATRIX");
+	vertex_camera_builtins.insert("MODELVIEW_MATRIX");
+	vertex_camera_builtins.insert("MODELVIEW_NORMAL_MATRIX");
+	vertex_camera_builtins.insert("CAMERA_POSITION_WORLD");
+	vertex_camera_builtins.insert("CAMERA_DIRECTION_WORLD");
+	vertex_camera_builtins.insert("CAMERA_VISIBLE_LAYERS");
+	vertex_camera_builtins.insert("NODE_POSITION_VIEW");
+	vertex_camera_builtins.insert("EYE_OFFSET");
+	vertex_camera_builtins.insert("VIEWPORT_SIZE");
+	vertex_camera_builtins.insert("MAIN_CAM_INV_VIEW_MATRIX");
 
 	List<String> func_list;
 

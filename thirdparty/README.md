@@ -961,6 +961,8 @@ Files extracted from upstream source:
 - `re-spirv.h`
 - `LICENSE`
 
+Local change: inlining a single-block function omits the synthetic loop and its unreachable back edge.
+
 
 ## rvo2
 

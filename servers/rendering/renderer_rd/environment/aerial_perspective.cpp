@@ -138,8 +138,14 @@ AerialPerspective::~AerialPerspective() {
 	for (View *view : views) {
 		view->free_data();
 	}
-	environments.clear();
 	RD *rd = RD::get_singleton();
+	for (KeyValue<RID, Environment> &entry : environments) {
+		if (rd && entry.value.medium_buffer.is_valid()) {
+			rd->free_rid(entry.value.medium_buffer);
+			entry.value.medium_buffer = RID();
+		}
+	}
+	environments.clear();
 	if (pipeline.is_valid()) {
 		rd->free_rid(pipeline);
 	}
@@ -180,15 +186,17 @@ void AerialPerspective::View::free_data() {
 			}
 			texture = RID();
 		}
-		if (uniform_buffer.is_valid()) {
-			RD::get_singleton()->free_rid(uniform_buffer);
-		}
-		if (medium_buffer.is_valid()) {
-			RD::get_singleton()->free_rid(medium_buffer);
+		for (RID &ubo : uniform_buffers) {
+			if (ubo.is_valid()) {
+				RD::get_singleton()->free_rid(ubo);
+			}
+			ubo = RID();
 		}
 	}
-	uniform_buffer = RID();
-	medium_buffer = RID();
+	for (RID &ubo : uniform_buffers) {
+		ubo = RID();
+	}
+	uniform_cursor = 0;
 	key.clear();
 	revision = 0;
 	state = "DISABLED";
@@ -208,10 +216,22 @@ void AerialPerspective::fail(Environment &r_env, RID p_environment, const String
 	}
 	r_env.reason = p_reason;
 	r_env.source.unref();
+	if (RD::get_singleton() && r_env.medium_buffer.is_valid()) {
+		RD::get_singleton()->free_rid(r_env.medium_buffer);
+	}
+	r_env.medium_buffer = RID();
+	r_env.medium_buffer_revision = 0;
 	detach(p_environment);
 }
 void AerialPerspective::free_environment(RID p_environment) {
 	detach(p_environment);
+	if (Environment *env = environments.getptr(p_environment)) {
+		if (RD::get_singleton() && env->medium_buffer.is_valid()) {
+			RD::get_singleton()->free_rid(env->medium_buffer);
+		}
+		env->medium_buffer = RID();
+		env->medium_buffer_revision = 0;
+	}
 	environments.erase(p_environment);
 }
 
@@ -501,27 +521,32 @@ bool AerialPerspective::render_view(const RenderDataRD *p_data, Ref<View> view, 
 		}
 	}
 	const int back = 1 - view->front;
-	// buffer_update is deliberately not used: RD may group multiple updates
-	// before all draws, which would give serial probe faces the last face's
-	// camera. Immutable per-dispatch UBOs retain their own frame data.
-	if (view->uniform_buffer.is_valid()) {
-		rd->free_rid(view->uniform_buffer);
+	// Use a 6-slot persistent UBO ring (per probe face for serial 6-face captures,
+	// double-buffered for main views) and Environment-scoped medium_buffer so RD
+	// avoids per-frame UBO alloc/free churn while keeping 100% UniformSetCacheRD hits.
+	const int ubo_slot = (view->capture_face >= 0) ? (view->capture_face % 6) : ((view->uniform_cursor++) & 1);
+	if (view->uniform_buffers[ubo_slot].is_null()) {
+		view->uniform_buffers[ubo_slot] = rd->uniform_buffer_create(sizeof(data), Span<uint8_t>(reinterpret_cast<uint8_t *>(&data), sizeof(data)));
+	} else {
+		rd->buffer_update(view->uniform_buffers[ubo_slot], 0, sizeof(data), &data);
 	}
-	if (view->medium_buffer.is_valid()) {
-		rd->free_rid(view->medium_buffer);
-	}
-	view->uniform_buffer = rd->uniform_buffer_create(sizeof(data), Span<uint8_t>(reinterpret_cast<uint8_t *>(&data), sizeof(data)));
 #ifdef DEBUG_ENABLED
 	if (ap_test_failure("uniform")) {
-		// Allocator-return injection, not a claim that the GPU exhausted memory.
-		// Both real volumes and the first real UBO must be cleaned by fail().
-		view->medium_buffer = RID();
+		if (env->medium_buffer.is_valid()) {
+			rd->free_rid(env->medium_buffer);
+		}
+		env->medium_buffer = RID();
+		env->medium_buffer_revision = 0;
 	} else
 #endif
-	{
-		view->medium_buffer = rd->uniform_buffer_create(sizeof(env->medium), Span<uint8_t>(reinterpret_cast<uint8_t *>(env->medium), sizeof(env->medium)));
+			if (env->medium_buffer.is_null()) {
+		env->medium_buffer = rd->uniform_buffer_create(sizeof(env->medium), Span<uint8_t>(reinterpret_cast<uint8_t *>(env->medium), sizeof(env->medium)));
+		env->medium_buffer_revision = env->revision;
+	} else if (env->medium_buffer_revision != env->revision) {
+		rd->buffer_update(env->medium_buffer, 0, sizeof(env->medium), env->medium);
+		env->medium_buffer_revision = env->revision;
 	}
-	if (!view->uniform_buffer.is_valid() || !view->medium_buffer.is_valid()) {
+	if (!view->uniform_buffers[ubo_slot].is_valid() || !env->medium_buffer.is_valid()) {
 		fail(*env, p_data->environment, "view_uniform_allocation_failed");
 		view->state = "FAILED";
 		return false;
@@ -538,10 +563,10 @@ bool AerialPerspective::render_view(const RenderDataRD *p_data, Ref<View> view, 
 	u[2].append_id(view->volumes[back]);
 	u[3].binding = 3;
 	u[3].uniform_type = RD::UNIFORM_TYPE_UNIFORM_BUFFER;
-	u[3].append_id(view->medium_buffer);
+	u[3].append_id(env->medium_buffer);
 	u[4].binding = 4;
 	u[4].uniform_type = RD::UNIFORM_TYPE_UNIFORM_BUFFER;
-	u[4].append_id(view->uniform_buffer);
+	u[4].append_id(view->uniform_buffers[ubo_slot]);
 	RID set = UniformSetCacheRD::get_singleton()->get_cache(shader, 0, u[0], u[1], u[2], u[3], u[4]);
 	if (!set.is_valid()) {
 		fail(*env, p_data->environment, "view_uniform_set_failed");

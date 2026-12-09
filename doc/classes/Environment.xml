@@ -37,6 +37,12 @@
 				Returns native analytic height fog support and execution status.
 			</description>
 		</method>
+		<method name="get_unified_lighting_state" qualifiers="const">
+			<return type="Dictionary" />
+			<description>
+				Returns ANGE Unified lighting pipeline configuration and runtime status.
+			</description>
+		</method>
 		<method name="set_glow_level">
 			<return type="void" />
 			<param index="0" name="idx" type="int" />
@@ -350,8 +356,12 @@
 		</member>
 		<member name="tonemap_white" type="float" setter="set_tonemap_white" getter="get_tonemap_white" default="1.0">
 			The white reference value for tonemapping, which indicates where bright white is located in the scale of values provided to the tonemapper. For photorealistic lighting, it is recommended to set [member tonemap_white] to at least [code]6.0[/code]. Higher values result in less blown out highlights, but may make the scene appear lower contrast. [member tonemap_agx_white] will be used instead when using the [constant TONE_MAPPER_AGX] tonemapper. See also [member tonemap_exposure].
+			The ANGE Unified renderer initializes this value from [member ProjectSettings.rendering/environment/defaults/ange_unified_tonemap_white].
 			[b]Note:[/b] [member tonemap_white] must be set to [code]2.0[/code] or lower on the Mobile renderer to produce bright images.
 			[b]Note:[/b] [member tonemap_white] is ignored when using [constant TONE_MAPPER_LINEAR] and will be dynamically adjusted at runtime to never be less than the parent window's [method Window.get_output_max_linear_value] when using [constant TONE_MAPPER_REINHARDT] with [member Viewport.use_hdr_2d].
+		</member>
+		<member name="unified_lighting" type="Dictionary" setter="set_unified_lighting" getter="get_unified_lighting" default="{}">
+			Configuration dictionary for ANGE Unified lighting features such as hybrid GI, reflections, and shadow quality.
 		</member>
 		<member name="volumetric_fog_albedo" type="Color" setter="set_volumetric_fog_albedo" getter="get_volumetric_fog_albedo" default="Color(1, 1, 1, 1)">
 			The [Color] of the volumetric fog when interacting with lights. Mist and fog have an albedo close to [code]Color(1, 1, 1, 1)[/code] while smoke has a darker albedo.

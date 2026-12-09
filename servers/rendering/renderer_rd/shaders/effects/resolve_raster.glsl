@@ -28,7 +28,7 @@ layout(set = 0, binding = 0) uniform sampler2DMS source_depth;
 layout(push_constant, std430) uniform Params {
     ivec2 pad;
 	int sample_count;
-    int pad2;
+    bool nearest_surface;
 }
 params;
 
@@ -36,6 +36,16 @@ layout (location = 0) out float out_depth;
 
 void main() {
     ivec2 pos = ivec2(gl_FragCoord.xy);
+
+	// Reversed Z: keep the nearest covered sample for screen-space reconstruction.
+	if (params.nearest_surface) {
+		float depth = 0.0;
+		for (int i = 0; i < params.sample_count; i++) {
+			depth = max(depth, texelFetch(source_depth, pos, i).r);
+		}
+		out_depth = depth;
+		return;
+	}
 
 	float depth_avg = 0.0;
 	for (int i = 0; i < params.sample_count; i++) {

@@ -98,7 +98,7 @@ class RID_Alloc : public RID_AllocBase {
 	uint32_t **free_list_chunks = nullptr;
 
 	uint32_t elements_in_chunk;
-	uint32_t max_alloc = 0;
+	std::atomic<uint32_t> max_alloc{ 0 };
 	uint32_t alloc_count = 0;
 	uint32_t chunk_limit = 0;
 
@@ -111,9 +111,10 @@ class RID_Alloc : public RID_AllocBase {
 			mutex.lock();
 		}
 
-		if (alloc_count == max_alloc) {
+		uint32_t cur_max = max_alloc.load(std::memory_order_relaxed);
+		if (alloc_count == cur_max) {
 			//allocate a new chunk
-			uint32_t chunk_count = alloc_count == 0 ? 0 : (max_alloc / elements_in_chunk);
+			uint32_t chunk_count = alloc_count == 0 ? 0 : (cur_max / elements_in_chunk);
 			if (THREAD_SAFE && chunk_count == chunk_limit) {
 				mutex.unlock();
 				if (description != nullptr) {
@@ -142,10 +143,10 @@ class RID_Alloc : public RID_AllocBase {
 			}
 
 			if constexpr (THREAD_SAFE) {
-				// Store atomically to avoid data race with the load in get_or_null().
-				((std::atomic<uint32_t> *)&max_alloc)->store(max_alloc + elements_in_chunk, std::memory_order_relaxed);
+				// Release-publish chunk pointer & initialized validators before raising max_alloc.
+				max_alloc.store(cur_max + elements_in_chunk, std::memory_order_release);
 			} else {
-				max_alloc += elements_in_chunk;
+				max_alloc.store(cur_max + elements_in_chunk, std::memory_order_relaxed);
 			}
 		}
 
@@ -159,8 +160,11 @@ class RID_Alloc : public RID_AllocBase {
 		id <<= 32;
 		id |= free_index;
 
-		chunks[free_chunk][free_element].validator = validator;
-		chunks[free_chunk][free_element].validator |= 0x80000000; //mark uninitialized bit
+		if constexpr (THREAD_SAFE) {
+			reinterpret_cast<std::atomic<uint32_t> *>(&chunks[free_chunk][free_element].validator)->store(validator | 0x80000000u, std::memory_order_release);
+		} else {
+			chunks[free_chunk][free_element].validator = validator | 0x80000000u; //mark uninitialized bit
+		}
 
 		alloc_count++;
 
@@ -200,10 +204,10 @@ public:
 		uint64_t id = p_rid.get_id();
 		uint32_t idx = uint32_t(id & 0xFFFFFFFF);
 		uint32_t ma;
-		if constexpr (THREAD_SAFE) { // Read atomically to avoid data race with the store in _allocate_rid().
-			ma = ((std::atomic<uint32_t> *)&max_alloc)->load(std::memory_order_relaxed);
+		if constexpr (THREAD_SAFE) { // Acquire-pair with release store in _allocate_rid().
+			ma = max_alloc.load(std::memory_order_acquire);
 		} else {
-			ma = max_alloc;
+			ma = max_alloc.load(std::memory_order_relaxed);
 		}
 		if (unlikely(idx >= ma)) {
 			return nullptr;
@@ -231,19 +235,30 @@ public:
 #endif
 		}
 
+		uint32_t slot_val;
+		if constexpr (THREAD_SAFE) {
+			slot_val = reinterpret_cast<const std::atomic<uint32_t> *>(&c.validator)->load(std::memory_order_acquire);
+		} else {
+			slot_val = c.validator;
+		}
+
 		if (unlikely(p_initialize)) {
-			if (unlikely(!(c.validator & 0x80000000))) {
+			if (unlikely(!(slot_val & 0x80000000))) {
 				ERR_FAIL_V_MSG(nullptr, "Initializing already initialized RID");
 			}
 
-			if (unlikely((c.validator & 0x7FFFFFFF) != validator)) {
+			if (unlikely((slot_val & 0x7FFFFFFF) != validator)) {
 				ERR_FAIL_V_MSG(nullptr, "Attempting to initialize the wrong RID");
 			}
 
-			c.validator &= 0x7FFFFFFF; //initialized
+			if constexpr (THREAD_SAFE) {
+				reinterpret_cast<std::atomic<uint32_t> *>(&c.validator)->store(slot_val & 0x7FFFFFFFu, std::memory_order_release);
+			} else {
+				c.validator = slot_val & 0x7FFFFFFFu; //initialized
+			}
 
-		} else if (unlikely(c.validator != validator)) {
-			if ((c.validator & 0x80000000) && c.validator != 0xFFFFFFFF) {
+		} else if (unlikely(slot_val != validator)) {
+			if ((slot_val & 0x80000000) && slot_val != 0xFFFFFFFF) {
 				ERR_FAIL_V_MSG(nullptr, "Attempting to use an uninitialized RID");
 			}
 			return nullptr;
@@ -300,16 +315,19 @@ public:
 	}
 
 	_FORCE_INLINE_ bool owns(const RID &p_rid) const {
-		if constexpr (THREAD_SAFE) {
-			mutex.lock();
+		if (unlikely(p_rid == RID())) {
+			return false;
 		}
 
 		uint64_t id = p_rid.get_id();
 		uint32_t idx = uint32_t(id & 0xFFFFFFFF);
-		if (unlikely(idx >= max_alloc)) {
-			if constexpr (THREAD_SAFE) {
-				mutex.unlock();
-			}
+		uint32_t ma;
+		if constexpr (THREAD_SAFE) {
+			ma = max_alloc.load(std::memory_order_acquire);
+		} else {
+			ma = max_alloc.load(std::memory_order_relaxed);
+		}
+		if (unlikely(idx >= ma)) {
 			return false;
 		}
 
@@ -318,13 +336,14 @@ public:
 
 		uint32_t validator = uint32_t(id >> 32);
 
-		bool owned = (chunks[idx_chunk][idx_element].validator & 0x7FFFFFFF) == validator;
-
+		uint32_t slot_val;
 		if constexpr (THREAD_SAFE) {
-			mutex.unlock();
+			slot_val = reinterpret_cast<const std::atomic<uint32_t> *>(&chunks[idx_chunk][idx_element].validator)->load(std::memory_order_acquire);
+		} else {
+			slot_val = chunks[idx_chunk][idx_element].validator;
 		}
 
-		return owned;
+		return (slot_val & 0x7FFFFFFFu) == validator;
 	}
 
 	_FORCE_INLINE_ void free(const RID &p_rid) {
@@ -334,7 +353,8 @@ public:
 
 		uint64_t id = p_rid.get_id();
 		uint32_t idx = uint32_t(id & 0xFFFFFFFF);
-		if (unlikely(idx >= max_alloc)) {
+		uint32_t cur_max = max_alloc.load(std::memory_order_relaxed);
+		if (unlikely(idx >= cur_max)) {
 			if constexpr (THREAD_SAFE) {
 				mutex.unlock();
 			}
@@ -358,7 +378,11 @@ public:
 		}
 
 		chunks[idx_chunk][idx_element].data.~T();
-		chunks[idx_chunk][idx_element].validator = 0xFFFFFFFF; // go invalid
+		if constexpr (THREAD_SAFE) {
+			reinterpret_cast<std::atomic<uint32_t> *>(&chunks[idx_chunk][idx_element].validator)->store(0xFFFFFFFFu, std::memory_order_release);
+		} else {
+			chunks[idx_chunk][idx_element].validator = 0xFFFFFFFF; // go invalid
+		}
 
 		alloc_count--;
 		free_list_chunks[alloc_count / elements_in_chunk][alloc_count % elements_in_chunk] = idx;
@@ -376,7 +400,8 @@ public:
 		if constexpr (THREAD_SAFE) {
 			mutex.lock();
 		}
-		for (size_t i = 0; i < max_alloc; i++) {
+		uint32_t cur_max = max_alloc.load(std::memory_order_relaxed);
+		for (size_t i = 0; i < cur_max; i++) {
 			uint64_t validator = chunks[i / elements_in_chunk][i % elements_in_chunk].validator;
 			if (validator != 0xFFFFFFFF) {
 				owned.push_back(_make_from_id((validator << 32) | i));
@@ -394,7 +419,8 @@ public:
 			mutex.lock();
 		}
 		uint32_t idx = 0;
-		for (size_t i = 0; i < max_alloc; i++) {
+		uint32_t cur_max = max_alloc.load(std::memory_order_relaxed);
+		for (size_t i = 0; i < cur_max; i++) {
 			uint64_t validator = chunks[i / elements_in_chunk][i % elements_in_chunk].validator;
 			if (validator != 0xFFFFFFFF) {
 				p_rid_buffer[idx] = _make_from_id((validator << 32) | i);
@@ -426,11 +452,12 @@ public:
 			SYNC_ACQUIRE;
 		}
 
+		uint32_t cur_max = max_alloc.load(std::memory_order_relaxed);
 		if (alloc_count) {
 			print_error(vformat("ERROR: %d RID allocations of type '%s' were leaked at exit.",
 					alloc_count, description ? description : typeid(T).name()));
 
-			for (size_t i = 0; i < max_alloc; i++) {
+			for (size_t i = 0; i < cur_max; i++) {
 				uint32_t validator = chunks[i / elements_in_chunk][i % elements_in_chunk].validator;
 				if (validator & 0x80000000) {
 					continue; //uninitialized
@@ -441,7 +468,7 @@ public:
 			}
 		}
 
-		uint32_t chunk_count = max_alloc / elements_in_chunk;
+		uint32_t chunk_count = cur_max / elements_in_chunk;
 		for (uint32_t i = 0; i < chunk_count; i++) {
 			memfree(chunks[i]);
 			memfree(free_list_chunks[i]);

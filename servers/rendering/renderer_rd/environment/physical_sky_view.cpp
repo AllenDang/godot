@@ -83,10 +83,11 @@ String PhysicalSkyView::get_shader_source() {
 Dictionary PhysicalSkyView::get_capabilities() {
 	Dictionary d;
 	RD *rd = RD::get_singleton();
-	bool supported = rd && OS::get_singleton()->get_current_rendering_method() == "mobile" && rd->texture_is_format_supported_for_usage(RD::DATA_FORMAT_R16G16B16A16_SFLOAT, RD::TEXTURE_USAGE_SAMPLING_BIT | RD::TEXTURE_USAGE_STORAGE_BIT);
+	const String method = OS::get_singleton()->get_current_rendering_method();
+	bool supported = rd && (method == "mobile" || method == "ange_unified") && rd->texture_is_format_supported_for_usage(RD::DATA_FORMAT_R16G16B16A16_SFLOAT, RD::TEXTURE_USAGE_SAMPLING_BIT | RD::TEXTURE_USAGE_STORAGE_BIT);
 	d["supported"] = supported;
 	d["version"] = 1;
-	d["renderer"] = OS::get_singleton()->get_current_rendering_method();
+	d["renderer"] = method;
 	d["reason"] = supported ? "" : "mobile_storage_rgba16f_required";
 	d["width"] = 192;
 	d["height"] = 104;
@@ -319,7 +320,8 @@ bool PhysicalSkyView::initialize() {
 }
 bool PhysicalSkyView::prepare(RID p_sky, RID p_probe, const Vector3 &p_origin) {
 	finish();
-	if (OS::get_singleton()->get_current_rendering_method() != "mobile") {
+	const String method = OS::get_singleton()->get_current_rendering_method();
+	if (method != "mobile" && method != "ange_unified") {
 		return true; // The provider never changes native capture on unsupported renderers.
 	}
 	Descriptor *d = descriptors.getptr(p_sky);

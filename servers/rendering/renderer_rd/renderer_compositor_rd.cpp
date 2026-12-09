@@ -35,6 +35,7 @@
 #include "core/io/dir_access.h"
 #include "core/os/os.h"
 #include "servers/display/display_server.h"
+#include "servers/rendering/renderer_rd/ange_unified/render_ange_unified.h"
 #include "servers/rendering/renderer_rd/forward_clustered/render_forward_clustered.h"
 #include "servers/rendering/renderer_rd/forward_mobile/render_forward_mobile.h"
 #include "servers/rendering/rendering_server_types.h"
@@ -48,7 +49,26 @@ void RendererCompositorRD::blit_render_targets_to_screen(DisplayServerEnums::Win
 
 	BlitPipelines blit_pipelines = _get_blit_pipelines_for_format(RD::get_singleton()->screen_get_framebuffer_format(p_screen));
 
-	RD::DrawListID draw_list = RD::get_singleton()->draw_list_begin_for_screen(p_screen);
+	Size2 logical_screen_size(RD::get_singleton()->screen_get_width(p_screen), RD::get_singleton()->screen_get_height(p_screen));
+	const int pre_rot_deg = -RD::get_singleton()->screen_get_pre_rotation_degrees(p_screen);
+	if (pre_rot_deg % 180 != 0) {
+		SWAP(logical_screen_size.width, logical_screen_size.height);
+	}
+	bool full_screen_overwrite = false;
+	for (int i = 0; i < p_amount; i++) {
+		if (!p_render_targets[i].lens_distortion.apply &&
+				p_render_targets[i].dst_rect.position.x <= 0.0f &&
+				p_render_targets[i].dst_rect.position.y <= 0.0f &&
+				p_render_targets[i].dst_rect.position.x + p_render_targets[i].dst_rect.size.width >= logical_screen_size.width &&
+				p_render_targets[i].dst_rect.position.y + p_render_targets[i].dst_rect.size.height >= logical_screen_size.height) {
+			full_screen_overwrite = true;
+			break;
+		}
+	}
+
+	RD::DrawListID draw_list = full_screen_overwrite
+			? RD::get_singleton()->draw_list_begin_for_screen_discard(p_screen)
+			: RD::get_singleton()->draw_list_begin_for_screen(p_screen);
 	ERR_FAIL_COND(draw_list == RD::INVALID_ID);
 
 	const RD::ColorSpace color_space = RD::get_singleton()->screen_get_color_space(p_screen);
@@ -373,7 +393,9 @@ RendererCompositorRD::RendererCompositorRD() {
 	String rendering_method = OS::get_singleton()->get_current_rendering_method();
 	uint64_t textures_per_stage = RD::get_singleton()->limit_get(RD::LIMIT_MAX_TEXTURES_PER_SHADER_STAGE);
 
-	if (rendering_method == "mobile" || textures_per_stage < 48) {
+	if (rendering_method == "ange_unified") {
+		scene = memnew(RendererSceneRenderImplementation::RenderAngeUnified());
+	} else if (rendering_method == "mobile" || textures_per_stage < 48) {
 		if (rendering_method == "forward_plus") {
 			WARN_PRINT_ONCE("Platform supports less than 48 textures per stage which is less than required by the Clustered renderer. Defaulting to Mobile renderer.");
 		}

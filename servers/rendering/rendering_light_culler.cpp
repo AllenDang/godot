@@ -72,7 +72,7 @@ String RenderingLightCuller::Data::plane_bitfield_to_string(unsigned int BF) {
 }
 #endif
 
-void RenderingLightCuller::prepare_directional_light(const RendererSceneCull::Instance *p_instance, int32_t p_directional_light_id) {
+void RenderingLightCuller::prepare_directional_light(const RendererSceneCull::Instance *p_instance, int32_t p_directional_light_id, const real_t *p_distances, const real_t *p_slice_starts) {
 	//data.directional_light = p_instance;
 	// Something is probably going wrong, we shouldn't have this many directional lights...
 	ERR_FAIL_COND(p_directional_light_id > 512);
@@ -83,10 +83,10 @@ void RenderingLightCuller::prepare_directional_light(const RendererSceneCull::In
 		data.directional_cull_planes.resize(p_directional_light_id + 1);
 	}
 
-	_prepare_light(*p_instance, p_directional_light_id);
+	_prepare_light(*p_instance, p_directional_light_id, p_distances, p_slice_starts);
 }
 
-bool RenderingLightCuller::_prepare_light(const RendererSceneCull::Instance &p_instance, int32_t p_directional_light_id) {
+bool RenderingLightCuller::_prepare_light(const RendererSceneCull::Instance &p_instance, int32_t p_directional_light_id, const real_t *p_distances, const real_t *p_slice_starts) {
 	if (!data.is_active()) {
 		return true;
 	}
@@ -111,7 +111,6 @@ bool RenderingLightCuller::_prepare_light(const RendererSceneCull::Instance &p_i
 		case RSE::LIGHT_DIRECTIONAL:
 			lsource.type = LightSource::ST_DIRECTIONAL;
 
-			lsource.range = RSG::light_storage->light_get_param(p_instance.base, RSE::LIGHT_PARAM_SHADOW_MAX_DISTANCE);
 			switch (RSG::light_storage->light_directional_get_shadow_mode(p_instance.base)) {
 				case RSE::LIGHT_DIRECTIONAL_SHADOW_ORTHOGONAL:
 					lsource.cascade_count = 1;
@@ -126,10 +125,6 @@ bool RenderingLightCuller::_prepare_light(const RendererSceneCull::Instance &p_i
 					ERR_FAIL_V_MSG(false, "Only directional lights with 1, 2, or 4 shadow cascades are supported.");
 					break;
 			}
-			lsource.cascade_splits[0] = RSG::light_storage->light_get_param(p_instance.base, RSE::LIGHT_PARAM_SHADOW_SPLIT_1_OFFSET);
-			lsource.cascade_splits[1] = RSG::light_storage->light_get_param(p_instance.base, RSE::LIGHT_PARAM_SHADOW_SPLIT_2_OFFSET);
-			lsource.cascade_splits[2] = RSG::light_storage->light_get_param(p_instance.base, RSE::LIGHT_PARAM_SHADOW_SPLIT_3_OFFSET);
-			lsource.blend_splits = RSG::light_storage->light_directional_get_blend_splits(p_instance.base);
 			break;
 	}
 
@@ -143,44 +138,17 @@ bool RenderingLightCuller::_prepare_light(const RendererSceneCull::Instance &p_i
 	if (p_directional_light_id == -1) {
 		visible = _add_light_camera_planes(data.regular_cull_planes, lsource, { &data.frustum_planes[0], data.frustum_points });
 	} else {
-		int used_planes = 1 + lsource.cascade_count; // 2 for ortho (near+far), 3 for pssm2 (near+mid+far), 5 for pssm4 (near+3mids+far).
-		Plane boundary_planes[5];
-		{
-			constexpr const int MAX_PLANES = 5;
-			// Orthogonal cameras have fixed max shadow distance, determined by the camera far plane.
-			// That must be accounted for, or else GH-120457 happens.
-			// For perspective cameras, shadow far must also never be further than the camera far plane (otherwise things break).
-			float camera_far = data.camera_projection.get_z_far();
-			float shadow_far = data.camera_projection.is_orthogonal() ? camera_far : MIN(lsource.range, camera_far);
-			real_t plane_distances[MAX_PLANES] = {
-				data.camera_projection.get_z_near(),
-				lsource.cascade_splits[0] * shadow_far,
-				lsource.cascade_splits[1] * shadow_far,
-				lsource.cascade_splits[2] * shadow_far,
-				shadow_far,
-			};
-			// If not 4 cascades, replace last used cascade plane distance with max shadow range (shadow far plane distance).
-			plane_distances[used_planes - 1] = shadow_far;
+		DEV_ASSERT(p_distances && p_slice_starts);
+		const Vector3 camera_normal = data.camera_transform.basis.get_column(Vector3::AXIS_Z).normalized();
 #ifdef LIGHT_CULLER_DEBUG_LOGGING
-			if (is_logging()) {
-				print_line("cascade split planes (first " + itos(used_planes) + " used): " +
-						String(Variant(plane_distances[0])) + "m, " +
-						String(Variant(plane_distances[1])) + "m, " +
-						String(Variant(plane_distances[2])) + "m, " +
-						String(Variant(plane_distances[3])) + "m, " +
-						String(Variant(plane_distances[4])) + "m");
+		if (is_logging()) {
+			String message = "Cascade split planes:";
+			for (int i = 0; i <= lsource.cascade_count; i++) {
+				message += " " + rtos(p_distances[i]) + "m";
 			}
-#endif
-			Vector3 camera_normal = data.camera_transform.basis.xform(Vector3(0, 0, 1)).normalized();
-			for (int i = 0; i < used_planes; i++) {
-				real_t plane_distance = plane_distances[i];
-
-				//Plane compute
-				boundary_planes[i] = Plane(
-						camera_normal,
-						data.camera_transform.origin + camera_normal * -plane_distance);
-			}
+			print_line(message);
 		}
+#endif
 
 		for (int i = 0; i < lsource.cascade_count; i++) {
 			/*
@@ -195,8 +163,8 @@ bool RenderingLightCuller::_prepare_light(const RendererSceneCull::Instance &p_i
 			};
 			*/
 			Plane cull_planes[6] = {
-				boundary_planes[MAX(i - (lsource.blend_splits ? 1 : 0), 0)],
-				Plane(-boundary_planes[i + 1].normal, -boundary_planes[i + 1].d), // Normal flip to ensure far is outward-facing.
+				Plane(camera_normal, data.camera_transform.origin - camera_normal * p_slice_starts[i]),
+				Plane(-camera_normal, data.camera_transform.origin - camera_normal * p_distances[i + 1]),
 				data.frustum_planes[2],
 				data.frustum_planes[3],
 				data.frustum_planes[4],
@@ -225,34 +193,6 @@ bool RenderingLightCuller::_prepare_light(const RendererSceneCull::Instance &p_i
 	if (data.light_culling_active) {
 		return visible;
 	}
-	return true;
-}
-
-bool RenderingLightCuller::cull_directional_light(const RendererSceneCull::InstanceBounds &p_bound, int32_t p_directional_light_id, int32_t p_cascade) {
-	if (!data.is_active() || !is_caster_culling_active()) {
-		return true;
-	}
-
-	ERR_FAIL_INDEX_V(p_directional_light_id, (int32_t)data.directional_cull_planes.size(), true);
-
-	LightCullPlanes &cull_planes = data.directional_cull_planes[p_directional_light_id].planes[p_cascade];
-
-	Vector3 mins = Vector3(p_bound.bounds[0], p_bound.bounds[1], p_bound.bounds[2]);
-	Vector3 maxs = Vector3(p_bound.bounds[3], p_bound.bounds[4], p_bound.bounds[5]);
-	AABB bb(mins, maxs - mins);
-
-	real_t r_min, r_max;
-	for (int p = 0; p < cull_planes.num_cull_planes; p++) {
-		bb.project_range_in_plane(cull_planes.cull_planes[p], r_min, r_max);
-		if (r_min > 0.0f) {
-#ifdef LIGHT_CULLER_DEBUG_DIRECTIONAL_LIGHT
-			cull_planes.rejected_count++;
-#endif
-
-			return false;
-		}
-	}
-
 	return true;
 }
 
@@ -285,16 +225,24 @@ void RenderingLightCuller::cull_regular_light(PagedArray<RendererSceneCull::Inst
 		}
 #endif
 
-		real_t r_min, r_max;
+		const real_t b[6] = {
+			bb.position.x,
+			bb.position.y,
+			bb.position.z,
+			bb.position.x + bb.size.x,
+			bb.position.y + bb.size.y,
+			bb.position.z + bb.size.z,
+		};
 		bool show = true;
 
 		for (int p = 0; p < data.regular_cull_planes.num_cull_planes; p++) {
-			// As we only need r_min, could this be optimized?
-			bb.project_range_in_plane(data.regular_cull_planes.cull_planes[p], r_min, r_max);
+			const Plane &plane = data.regular_cull_planes.cull_planes[p];
+			const uint32_t *s = data.regular_cull_planes.plane_signs[p];
+			const real_t r_min = plane.normal.x * b[s[0]] + plane.normal.y * b[s[1]] + plane.normal.z * b[s[2]] - plane.d;
 
 #ifdef LIGHT_CULLER_DEBUG_LOGGING
 			if (is_logging()) {
-				print_line("\tplane " + itos(p) + " : " + String(data.regular_cull_planes.cull_planes[p]) + " r_min " + String(Variant(r_min)) + " r_max " + String(Variant(r_max)));
+				print_line("\tplane " + itos(p) + " : " + String(plane) + " r_min " + String(Variant(r_min)));
 			}
 #endif
 
@@ -329,7 +277,11 @@ void RenderingLightCuller::cull_regular_light(PagedArray<RendererSceneCull::Inst
 
 void RenderingLightCuller::LightCullPlanes::add_cull_plane(const Plane &p) {
 	ERR_FAIL_COND(num_cull_planes >= MAX_CULL_PLANES);
-	cull_planes[num_cull_planes++] = p;
+	const int idx = num_cull_planes++;
+	cull_planes[idx] = p;
+	plane_signs[idx][0] = p.normal.x > 0 ? 0u : 3u;
+	plane_signs[idx][1] = p.normal.y > 0 ? 1u : 4u;
+	plane_signs[idx][2] = p.normal.z > 0 ? 2u : 5u;
 }
 
 // Directional lights are different to points, as the origin is infinitely in the distance, so the plane third
@@ -337,16 +289,30 @@ void RenderingLightCuller::LightCullPlanes::add_cull_plane(const Plane &p) {
 bool RenderingLightCuller::add_light_camera_planes_directional(LightCullPlanes &r_cull_planes, const LightSource &p_light_source, const CullFrustumData &p_cull_frustum) {
 	uint32_t lookup = 0;
 	r_cull_planes.num_cull_planes = 0;
+	r_cull_planes.shared_camera_side_plane_count = 0;
 
 	const Plane *const cull_frustum_planes = p_cull_frustum.frustum_planes;
 
 	// Directional light, we will use dot against the light direction to determine back facing planes.
-	for (int n = 0; n < 6; n++) {
+	// Partition shared camera side planes (LEFT/TOP/RIGHT/BOTTOM, indices 2..5) first so instances that
+	// already passed the main camera frustum check can skip them cleanly in cull_directional_light.
+	for (int n = 2; n < 6; n++) {
 		float dot = cull_frustum_planes[n].normal.dot(p_light_source.dir);
 		if (dot > 0.0f) {
 			lookup |= 1 << n;
 
-			// Add backfacing camera frustum planes.
+			// Add backfacing camera frustum side planes.
+			r_cull_planes.add_cull_plane(cull_frustum_planes[n]);
+		}
+	}
+	r_cull_planes.shared_camera_side_plane_count = r_cull_planes.num_cull_planes;
+
+	for (int n = 0; n < 2; n++) {
+		float dot = cull_frustum_planes[n].normal.dot(p_light_source.dir);
+		if (dot > 0.0f) {
+			lookup |= 1 << n;
+
+			// Add backfacing cascade near/far planes.
 			r_cull_planes.add_cull_plane(cull_frustum_planes[n]);
 		}
 	}
@@ -360,7 +326,11 @@ bool RenderingLightCuller::add_light_camera_planes_directional(LightCullPlanes &
 	// Should never happen with directional light?? This may be able to be removed.
 	if (lookup == 63) {
 		r_cull_planes.num_cull_planes = 0;
-		for (int n = 0; n < 6; n++) {
+		for (int n = 2; n < 6; n++) {
+			r_cull_planes.add_cull_plane(cull_frustum_planes[n]);
+		}
+		r_cull_planes.shared_camera_side_plane_count = r_cull_planes.num_cull_planes;
+		for (int n = 0; n < 2; n++) {
 			r_cull_planes.add_cull_plane(cull_frustum_planes[n]);
 		}
 
@@ -626,7 +596,6 @@ bool RenderingLightCuller::prepare_camera(const Transform3D &p_cam_transform, co
 	}
 	// These are needed later to build per-cascade cull frustums for directional lights.
 	data.camera_transform = p_cam_transform;
-	data.camera_projection = p_cam_matrix;
 
 	// Get the camera frustum planes in world space.
 	data.frustum_planes = p_cam_matrix.get_projection_planes(p_cam_transform);

@@ -196,6 +196,9 @@ private:
 	void update_perf_report();
 	// Flag for batching descriptor sets.
 	bool descriptor_set_batching = true;
+	// Cached immutable driver API traits queried once during initialize().
+	bool driver_honors_pipeline_barriers = true;
+	uint64_t driver_shader_change_invalidation = 0;
 	// When true, the final draw call that copies our offscreen result into the Swapchain is put into its
 	// own cmd buffer, so that the whole rendering can start early instead of having to wait for the
 	// swapchain semaphore to be signaled (which causes bubbles).
@@ -671,8 +674,8 @@ private:
 		}
 	};
 
-	static RDD::RenderPassID _render_pass_create(RenderingDeviceDriver *p_driver, const Vector<AttachmentFormat> &p_attachments, const Vector<FramebufferPass> &p_passes, VectorView<RDD::AttachmentLoadOp> p_load_ops, VectorView<RDD::AttachmentStoreOp> p_store_ops, uint32_t p_view_count = 1, VRSMethod p_vrs_method = VRS_METHOD_NONE, int32_t p_vrs_attachment = -1, Size2i p_vrs_texel_size = Size2i(), Vector<TextureSamples> *r_samples = nullptr);
-	static RDD::RenderPassID _render_pass_create_from_graph(RenderingDeviceDriver *p_driver, VectorView<RDD::AttachmentLoadOp> p_load_ops, VectorView<RDD::AttachmentStoreOp> p_store_ops, void *p_user_data);
+	static RDD::RenderPassID _render_pass_create(RenderingDeviceDriver *p_driver, const Vector<AttachmentFormat> &p_attachments, const Vector<FramebufferPass> &p_passes, VectorView<RDD::AttachmentLoadOp> p_load_ops, VectorView<RDD::AttachmentStoreOp> p_store_ops, uint32_t p_view_count = 1, VRSMethod p_vrs_method = VRS_METHOD_NONE, int32_t p_vrs_attachment = -1, Size2i p_vrs_texel_size = Size2i(), Vector<TextureSamples> *r_samples = nullptr, VectorView<RDD::AttachmentLoadOp> p_stencil_load_ops = VectorView<RDD::AttachmentLoadOp>(), VectorView<RDD::AttachmentStoreOp> p_stencil_store_ops = VectorView<RDD::AttachmentStoreOp>());
+	static RDD::RenderPassID _render_pass_create_from_graph(RenderingDeviceDriver *p_driver, VectorView<RDD::AttachmentLoadOp> p_load_ops, VectorView<RDD::AttachmentStoreOp> p_store_ops, VectorView<RDD::AttachmentLoadOp> p_stencil_load_ops, VectorView<RDD::AttachmentStoreOp> p_stencil_store_ops, void *p_user_data);
 
 	// This is a cache and it's never freed, it ensures
 	// IDs for a given format are always unique.
@@ -825,6 +828,7 @@ private:
 		Vector<int32_t> transfer_worker_indices;
 		Vector<uint64_t> transfer_worker_operations;
 		HashSet<RID> untracked_buffers;
+		bool has_dynamic_buffers = false;
 	};
 
 	RID_Owner<VertexArray, true> vertex_array_owner;
@@ -1167,6 +1171,9 @@ private:
 		Vector<RID> acceleration_structures; // Used for validation.
 		InvalidationCallback invalidated_callback = nullptr;
 		void *invalidated_callback_userdata = nullptr;
+		uint64_t last_draw_list_usage_epoch = 0;
+		uint64_t last_compute_list_usage_epoch = 0;
+		bool has_dynamic_buffers = false;
 	};
 
 	RID_Owner<UniformSet, true> uniform_set_owner;
@@ -1444,12 +1451,16 @@ private:
 			uint32_t uniform_set_format = 0;
 			RDD::UniformSetID uniform_set_driver_id;
 			RID uniform_set;
+			UniformSet *uniform_set_ptr = nullptr;
 			bool bound = false;
+			bool has_dynamic_buffers = false;
 		};
 
 		struct State {
 			SetState sets[MAX_UNIFORM_SETS];
 			uint32_t set_count = 0;
+			uint32_t expected_sets_mask = 0;
+			uint32_t bound_sets_mask = 0;
 			RID pipeline;
 			RID pipeline_shader;
 			RDD::ShaderID pipeline_shader_driver_id;
@@ -1493,6 +1504,7 @@ private:
 	};
 
 	DrawList draw_list;
+	uint64_t draw_list_usage_epoch = 0;
 	uint32_t draw_list_subpass_count = 0;
 #ifdef DEBUG_ENABLED
 	FramebufferFormatID draw_list_framebuffer_format = INVALID_ID;
@@ -1539,6 +1551,7 @@ public:
 	 * @param p_clear_color Must use linear encoding when HDR 2D is active.
 	 */
 	DrawListID draw_list_begin_for_screen(DisplayServerEnums::WindowID p_screen = 0, const Color &p_clear_color = Color());
+	DrawListID draw_list_begin_for_screen_discard(DisplayServerEnums::WindowID p_screen = 0);
 	/**
 	 * @param p_clear_color_values Color values must use linear encoding when HDR 2D is active.
 	 */
@@ -1636,12 +1649,16 @@ private:
 			uint32_t uniform_set_format = 0;
 			RDD::UniformSetID uniform_set_driver_id;
 			RID uniform_set;
+			UniformSet *uniform_set_ptr = nullptr;
 			bool bound = false;
+			bool has_dynamic_buffers = false;
 		};
 
 		struct State {
 			SetState sets[MAX_UNIFORM_SETS];
 			uint32_t set_count = 0;
+			uint32_t expected_sets_mask = 0;
+			uint32_t bound_sets_mask = 0;
 			RID pipeline;
 			RID pipeline_shader;
 			RDD::ShaderID pipeline_shader_driver_id;
@@ -1669,6 +1686,10 @@ private:
 
 	ComputeList compute_list;
 	ComputeList::State compute_list_barrier_state;
+	uint64_t compute_list_usage_epoch = 0;
+	bool compute_list_barrier_pipeline_pending = false;
+	bool compute_list_barrier_pc_pending = false;
+	void _compute_list_flush_barrier_restore(ComputeListID p_list, bool p_flush_pc);
 
 public:
 	ComputeListID compute_list_begin();

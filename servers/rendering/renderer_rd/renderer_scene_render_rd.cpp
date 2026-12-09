@@ -446,7 +446,7 @@ void RendererSceneRenderRD::_render_buffers_ensure_depth_texture(const RenderDat
 	rb->create_texture(RB_SCOPE_BUFFERS, RB_TEX_BACK_DEPTH, RD::DATA_FORMAT_R32_SFLOAT, usage_bits, RD::TEXTURE_SAMPLES_1);
 }
 
-void RendererSceneRenderRD::_render_buffers_copy_depth_texture(const RenderDataRD *p_render_data, bool p_use_msaa) {
+void RendererSceneRenderRD::_render_buffers_copy_depth_texture(const RenderDataRD *p_render_data, bool p_use_msaa, bool p_nearest_surface) {
 	Ref<RenderSceneBuffersRD> rb = p_render_data->render_buffers;
 	ERR_FAIL_COND(rb.is_null());
 
@@ -470,7 +470,7 @@ void RendererSceneRenderRD::_render_buffers_copy_depth_texture(const RenderDataR
 			if (p_use_msaa) {
 				static const int texture_multisamples[RSE::VIEWPORT_MSAA_MAX] = { 1, 2, 4, 8 };
 
-				resolve_effects->resolve_depth_raster(rb->get_depth_msaa(v), depth_back_fb, texture_multisamples[rb->get_msaa_3d()]);
+				resolve_effects->resolve_depth_raster(rb->get_depth_msaa(v), depth_back_fb, texture_multisamples[rb->get_msaa_3d()], p_nearest_surface);
 			} else {
 				copy_effects->copy_to_fb_rect(depth_texture, depth_back_fb, Rect2i(0, 0, size.x, size.y));
 			}
@@ -554,6 +554,7 @@ void RendererSceneRenderRD::_render_buffers_post_process_and_tonemap(const Rende
 				bokeh_dof->bokeh_dof_compute(buffers, p_render_data->camera_attributes, z_near, z_far, p_render_data->scene_data->cam_orthogonal);
 			};
 		} else {
+			rb->allocate_dof_weight_buffers();
 			// Set framebuffers.
 			buffers.secondary_fb = rb->weight_buffers[1].fb;
 			buffers.half_fb[0] = rb->weight_buffers[2].fb;
@@ -1889,8 +1890,10 @@ void RendererSceneRenderRD::init() {
 		// This path can be used to redirect certain devices to use the raster version of the effect, either due to performance, lack of capabilities, or driver errors.
 		bool use_raster_for_octmaps = false;
 
-		// Some devices may not support the A2B10G10R10 format as a storage image on the Mobile renderer.
-		if (!RD::get_singleton()->texture_is_format_supported_for_usage(_render_buffers_get_preferred_color_format(), RD::TEXTURE_USAGE_COLOR_ATTACHMENT_BIT | RD::TEXTURE_USAGE_SAMPLING_BIT | RD::TEXTURE_USAGE_STORAGE_BIT)) {
+		// Compute octmap downsampler/filter/roughness shaders only support RGB10_A2 and RGBA16F;
+		// redirect B10G11R11F (and any format lacking storage support) to the raster octmap path.
+		RD::DataFormat preferred_color_format = _render_buffers_get_preferred_color_format();
+		if ((preferred_color_format != RD::DATA_FORMAT_A2B10G10R10_UNORM_PACK32 && preferred_color_format != RD::DATA_FORMAT_R16G16B16A16_SFLOAT) || !RD::get_singleton()->texture_is_format_supported_for_usage(preferred_color_format, RD::TEXTURE_USAGE_COLOR_ATTACHMENT_BIT | RD::TEXTURE_USAGE_SAMPLING_BIT | RD::TEXTURE_USAGE_STORAGE_BIT)) {
 			use_raster_for_octmaps = true;
 		}
 

@@ -79,9 +79,11 @@ private:
 	bool taau_ready = false;
 	bool flora_tile_vis_active = false;
 	bool flora_desktop_tile_compute = false;
+	bool flora_has_translucent = true;
 	Callable flora_shadow_cb;
 	Callable flora_subpass_vis_cb;
 	Callable flora_subpass_resolve_cb;
+	Callable flora_coverage_resolve_cb;
 
 	// Our render target represents our final destination that we display on screen.
 	RID render_target;
@@ -238,6 +240,7 @@ public:
 
 	// Allocate shared buffers
 	void allocate_blur_textures();
+	void allocate_dof_weight_buffers();
 
 	// Custom data
 	bool has_custom_data(const StringName &p_name);
@@ -348,10 +351,16 @@ public:
 	void set_flora_tile_vis_active(bool p_active, bool p_desktop_tile_compute = false);
 	_FORCE_INLINE_ bool is_flora_tile_vis_active() const { return flora_tile_vis_active; }
 	_FORCE_INLINE_ bool is_flora_desktop_tile_compute() const { return flora_desktop_tile_compute; }
+	void set_flora_has_translucent(bool p_has_translucent) { flora_has_translucent = p_has_translucent; }
+	_FORCE_INLINE_ bool has_flora_translucent() const { return flora_has_translucent; }
 	void set_flora_pass_callbacks(const Callable &p_shadow_cb, const Callable &p_subpass_vis_cb, const Callable &p_subpass_resolve_cb);
 	_FORCE_INLINE_ const Callable &get_flora_shadow_callback() const { return flora_shadow_cb; }
 	_FORCE_INLINE_ const Callable &get_flora_subpass_vis_callback() const { return flora_subpass_vis_cb; }
 	_FORCE_INLINE_ const Callable &get_flora_subpass_resolve_callback() const { return flora_subpass_resolve_cb; }
+	// Optional opaque resolve ABI. Its final color output clears the material flags
+	// of samples that actually replace the scene color (after any shader discard).
+	void set_flora_coverage_resolve_callback(const Callable &p_callback) { flora_coverage_resolve_cb = p_callback; }
+	const Callable &get_flora_coverage_resolve_callback() const { return flora_coverage_resolve_cb; }
 	RID ensure_flora_vis_texture();
 	RID get_flora_vis_texture() const;
 	RID get_flora_vis_layer(uint32_t p_layer);

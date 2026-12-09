@@ -250,11 +250,13 @@ void SkyRD::_render_sky(RD::DrawListID p_list, float p_time, RID p_fb, PipelineC
 
 	memset(&sky_push_constant, 0, sizeof(SkyPushConstant));
 
-	// We only need key components of our projection matrix
-	sky_push_constant.projection[0] = p_projection.columns[2][0];
-	sky_push_constant.projection[1] = p_projection.columns[0][0];
-	sky_push_constant.projection[2] = p_projection.columns[2][1];
-	sky_push_constant.projection[3] = p_projection.columns[1][1];
+	// Pre-invert projection scale/offset so sky.glsl evaluates fma(uv_interp, inv_scale, offset) without per-pixel divides.
+	const float inv_px = (p_projection.columns[0][0] != 0.0f) ? (1.0f / p_projection.columns[0][0]) : 0.0f;
+	const float inv_py = (p_projection.columns[1][1] != 0.0f) ? (1.0f / p_projection.columns[1][1]) : 0.0f;
+	sky_push_constant.projection[0] = p_projection.columns[2][0] * inv_px;
+	sky_push_constant.projection[1] = inv_px;
+	sky_push_constant.projection[2] = p_projection.columns[2][1] * inv_py;
+	sky_push_constant.projection[3] = inv_py;
 
 	sky_push_constant.position[0] = p_position.x;
 	sky_push_constant.position[1] = p_position.y;
@@ -883,6 +885,7 @@ void SkyRD::init() {
 		actions.custom_samplers["RADIANCE"] = "SAMPLER_LINEAR_WITH_MIPMAPS_CLAMP";
 		actions.usage_defines["HALF_RES_COLOR"] = "\n#define USES_HALF_RES_COLOR\n";
 		actions.usage_defines["QUARTER_RES_COLOR"] = "\n#define USES_QUARTER_RES_COLOR\n";
+		actions.usage_defines["SKY_COORDS"] = "\n#define SKY_COORDS_USED\n";
 		actions.render_mode_defines["disable_fog"] = "#define DISABLE_FOG\n";
 		actions.render_mode_defines["use_debanding"] = "#define USE_DEBANDING\n";
 
@@ -1520,6 +1523,8 @@ void SkyRD::update_radiance_buffers(Ref<RenderSceneBuffersRD> p_render_buffers, 
 		}
 		sky->baked_exposure = p_luminance_multiplier;
 		sky->reflection.dirty = false;
+		sky->radiance_revision++;
+		RendererUtilities::bump_gi_scene_mutation_epoch();
 
 	} else {
 		if (sky_mode == RSE::SKY_MODE_INCREMENTAL && sky->processing_layer < max_processing_layer) {
@@ -1530,6 +1535,8 @@ void SkyRD::update_radiance_buffers(Ref<RenderSceneBuffersRD> p_render_buffers, 
 			}
 
 			sky->processing_layer++;
+			sky->radiance_revision++;
+			RendererUtilities::bump_gi_scene_mutation_epoch();
 		}
 	}
 }
@@ -1645,6 +1652,8 @@ void SkyRD::invalidate_sky(Sky *p_sky) {
 		p_sky->dirty = true;
 		p_sky->dirty_list = dirty_sky_list;
 		dirty_sky_list = p_sky;
+		p_sky->radiance_revision++;
+		RendererUtilities::bump_gi_scene_mutation_epoch();
 	}
 }
 
@@ -1862,6 +1871,11 @@ RID SkyRD::sky_get_radiance_texture_rd(RID p_sky) const {
 	ERR_FAIL_NULL_V(sky, RID());
 
 	return sky->managed_capture && !sky->published_complete ? RID() : sky->radiance;
+}
+
+uint64_t SkyRD::sky_get_radiance_revision(RID p_sky) const {
+	Sky *sky = get_sky(p_sky);
+	return sky ? sky->radiance_revision : 0u;
 }
 
 float SkyRD::sky_get_uv_border_size(RID p_sky) {
@@ -2146,6 +2160,7 @@ bool SkyRD::_capture_step(Sky *sky) {
 	}
 	sky->blend_started = managed_sky_clock_seconds();
 	sky->blend_weight = 0.0;
+	sky->radiance_revision++;
 	return true;
 }
 
@@ -2163,6 +2178,8 @@ void SkyRD::process_captures() {
 			continue;
 		}
 		sky->blend_weight = CLAMP((now - sky->blend_started) / 0.2, 0.0, 1.0);
+		sky->radiance_revision++;
+		RendererUtilities::bump_gi_scene_mutation_epoch();
 		if (sky->blend_weight < 1.0) {
 			RenderingServerDefault::redraw_request();
 			continue;

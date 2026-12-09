@@ -12,6 +12,9 @@
 
 layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
 
+layout(constant_id = 0) const bool sc_use_lds_tile = true;
+layout(constant_id = 1) const bool sc_static_velocity = false;
+
 layout(set = 0, binding = 0) uniform sampler2D u_color;
 layout(set = 0, binding = 1) uniform sampler2D u_depth;
 layout(set = 0, binding = 2) uniform sampler2D u_velocity;
@@ -34,6 +37,10 @@ layout(push_constant, std430) uniform Params {
 	highp vec2 jitter_pixels; // Jitter in internal texels (±0.5)
 	float variance_gamma;
 	float reset_history;
+	float base_upscale_alpha;
+	float pad0;
+	float pad1;
+	float pad2;
 }
 params;
 
@@ -62,6 +69,12 @@ vec3 hdr_tonemap_ycocg(vec3 rgb) {
 	return rgb_to_ycocg(rgb / (1.0 + luma));
 }
 
+vec3 hdr_tonemap_ycocg_fast(vec3 rgb) {
+	rgb = clamp(rgb, vec3(0.0), vec3(65000.0));
+	float luma = dot(rgb, vec3(0.2126, 0.7152, 0.0722));
+	return rgb_to_ycocg(rgb / (1.0 + luma));
+}
+
 vec3 hdr_untonemap_ycocg(vec3 ycocg) {
 	vec3 rgb = ycocg_to_rgb(ycocg);
 	float luma = dot(rgb, vec3(0.2126, 0.7152, 0.0722));
@@ -73,15 +86,48 @@ vec3 sample_history_catmull_rom_5(highp vec2 uv) {
 	highp vec2 sample_pos = uv * params.target_size;
 	highp vec2 tc1 = floor(sample_pos - 0.5) + 0.5;
 	highp vec2 f = sample_pos - tc1;
+	if (abs(f.x) < 1e-4 && abs(f.y) < 1e-4) {
+		return max(textureLod(u_history, uv, 0.0).rgb, vec3(0.0));
+	}
+	if (abs(f.y) < 1e-4) {
+		highp float fx = f.x;
+		highp float fx2 = fx * fx;
+		highp float w0x = fx * (-0.5 * fx2 + fx - 0.5);
+		highp float w2x = fx * (-1.5 * fx2 + 2.0 * fx + 0.5);
+		highp float w3x = fx2 * (0.5 * fx - 0.5);
+		highp float w12x = 1.0 + fx * (0.5 - 0.5 * fx);
+		highp float tc0x = (tc1.x - 1.0) * params.inv_target_size.x;
+		highp float tc3x = (tc1.x + 2.0) * params.inv_target_size.x;
+		highp float tc12x = (tc1.x + w2x / max(w12x, 1e-5)) * params.inv_target_size.x;
+		vec3 accum =
+				textureLod(u_history, vec2(tc12x, uv.y), 0.0).rgb * w12x +
+				textureLod(u_history, vec2(tc0x, uv.y), 0.0).rgb * w0x +
+				textureLod(u_history, vec2(tc3x, uv.y), 0.0).rgb * w3x;
+		return max(accum, vec3(0.0));
+	}
+	if (abs(f.x) < 1e-4) {
+		highp float fy = f.y;
+		highp float fy2 = fy * fy;
+		highp float w0y = fy * (-0.5 * fy2 + fy - 0.5);
+		highp float w2y = fy * (-1.5 * fy2 + 2.0 * fy + 0.5);
+		highp float w3y = fy2 * (0.5 * fy - 0.5);
+		highp float w12y = 1.0 + fy * (0.5 - 0.5 * fy);
+		highp float tc0y = (tc1.y - 1.0) * params.inv_target_size.y;
+		highp float tc3y = (tc1.y + 2.0) * params.inv_target_size.y;
+		highp float tc12y = (tc1.y + w2y / max(w12y, 1e-5)) * params.inv_target_size.y;
+		vec3 accum =
+				textureLod(u_history, vec2(uv.x, tc12y), 0.0).rgb * w12y +
+				textureLod(u_history, vec2(uv.x, tc0y), 0.0).rgb * w0y +
+				textureLod(u_history, vec2(uv.x, tc3y), 0.0).rgb * w3y;
+		return max(accum, vec3(0.0));
+	}
 	highp vec2 f2 = f * f;
-	highp vec2 f3 = f2 * f;
 
-	highp vec2 w0 = -0.5 * f3 + f2 - 0.5 * f;
-	highp vec2 w1 = 1.5 * f3 - 2.5 * f2 + 1.0;
-	highp vec2 w2 = -1.5 * f3 + 2.0 * f2 + 0.5 * f;
-	highp vec2 w3 = 0.5 * f3 - 0.5 * f2;
+	highp vec2 w0 = f * (-0.5 * f2 + f - 0.5);
+	highp vec2 w2 = f * (-1.5 * f2 + 2.0 * f + 0.5);
+	highp vec2 w3 = f2 * (0.5 * f - 0.5);
+	highp vec2 w12 = 1.0 + f * (0.5 - 0.5 * f);
 
-	highp vec2 w12 = w1 + w2;
 	highp vec2 tc0 = (tc1 - 1.0) * params.inv_target_size;
 	highp vec2 tc3 = (tc1 + 2.0) * params.inv_target_size;
 	highp vec2 tc12 = (tc1 + w2 / max(w12, vec2(1e-5))) * params.inv_target_size;
@@ -91,15 +137,21 @@ vec3 sample_history_catmull_rom_5(highp vec2 uv) {
 	float wr = w3.x * w12.y;
 	float wt = w12.x * w0.y;
 	float wb = w12.x * w3.y;
-	float w_sum = wc + wl + wr + wt + wb;
+	float w_sum = w12.y + w12.x * (1.0 - w12.y);
 
 	vec3 accum =
-			sanitize_hdr(textureLod(u_history, vec2(tc12.x, tc12.y), 0.0).rgb) * wc +
-			sanitize_hdr(textureLod(u_history, vec2(tc0.x, tc12.y), 0.0).rgb) * wl +
-			sanitize_hdr(textureLod(u_history, vec2(tc3.x, tc12.y), 0.0).rgb) * wr +
-			sanitize_hdr(textureLod(u_history, vec2(tc12.x, tc0.y), 0.0).rgb) * wt +
-			sanitize_hdr(textureLod(u_history, vec2(tc12.x, tc3.y), 0.0).rgb) * wb;
+			textureLod(u_history, vec2(tc12.x, tc12.y), 0.0).rgb * wc +
+			textureLod(u_history, vec2(tc0.x, tc12.y), 0.0).rgb * wl +
+			textureLod(u_history, vec2(tc3.x, tc12.y), 0.0).rgb * wr +
+			textureLod(u_history, vec2(tc12.x, tc0.y), 0.0).rgb * wt +
+			textureLod(u_history, vec2(tc12.x, tc3.y), 0.0).rgb * wb;
 	return max(accum / max(w_sum, 1e-5), vec3(0.0));
+}
+
+highp vec2 derive_folded_motion_vector(ivec2 closest_coord, float closest_depth) {
+	highp vec4 prev_uv_h = params.reprojection_matrix * vec4(vec2(closest_coord), closest_depth, 1.0);
+	highp vec2 closest_uv = (vec2(closest_coord) + 0.5) * params.inv_internal_size;
+	return prev_uv_h.xy / prev_uv_h.w - closest_uv;
 }
 
 vec3 clip_ycocg_aabb(vec3 aabb_min, vec3 aabb_max, vec3 center, vec3 history) {
@@ -113,21 +165,60 @@ vec3 clip_ycocg_aabb(vec3 aabb_min, vec3 aabb_max, vec3 center, vec3 history) {
 	return history;
 }
 
-float blackman_harris_weight(vec2 delta) {
-	float d2 = dot(delta, delta);
-	return exp(-2.29 * d2);
-}
+// Exact fixed-point reciprocals ceil(65536 / w) for w in [1..12], exact for all u in [0..143].
+const uint kTaauRecip16[13] = uint[13](
+		0u, 65536u, 32768u, 21846u, 16384u, 13108u, 10923u, 9363u, 8192u, 7282u, 6554u, 5958u, 5462u);
+
+// Cooperative LDS tile cache for 8x8 workgroup's 3x3 internal neighborhood (2.25 KiB LDS, dense tile_w stride).
+// xyz = HDR-tonemapped YCoCg color, w = raw Reversed-Z depth.
+shared vec4 s_tile[144];
 
 void main() {
 	ivec2 dst_px = ivec2(gl_GlobalInvocationID.xy);
+	ivec2 max_src = ivec2(params.internal_size) - ivec2(1);
+	ivec2 tile_p0 = ivec2(0);
+	uint tile_w = 0u;
+	if (sc_use_lds_tile) {
+		ivec2 wg_dst0 = ivec2(gl_WorkGroupID.xy) * 8;
+		ivec2 wg_dst1 = min(wg_dst0 + ivec2(7), max(ivec2(params.target_size) - ivec2(1), ivec2(0)));
+		tile_p0 = clamp(ivec2(floor((vec2(wg_dst0) + 0.5) * params.inv_target_size * params.internal_size)) - ivec2(1), ivec2(0), max_src);
+		ivec2 tile_p1 = clamp(ivec2(floor((vec2(wg_dst1) + 0.5) * params.inv_target_size * params.internal_size)) + ivec2(1), ivec2(0), max_src);
+		ivec2 tile_ext = tile_p1 - tile_p0 + ivec2(1);
+		tile_w = uint(tile_ext.x);
+		uint u_end = tile_w * uint(tile_ext.y);
+		uint recip = kTaauRecip16[tile_w];
+		for (uint u = gl_LocalInvocationIndex; u < u_end; u += 64u) {
+			uint oy = (u * recip) >> 16u;
+			uint ox = u - oy * tile_w;
+			ivec2 tc = tile_p0 + ivec2(int(ox), int(oy));
+			s_tile[u] = vec4(hdr_tonemap_ycocg(texelFetch(u_color, tc, 0).rgb), texelFetch(u_depth, tc, 0).r);
+		}
+		barrier();
+	}
+
 	if (dst_px.x >= int(params.target_size.x) || dst_px.y >= int(params.target_size.y)) {
 		return;
 	}
 
 	highp vec2 dst_uv = (vec2(dst_px) + 0.5) * params.inv_target_size;
 	highp vec2 src_pos = dst_uv * params.internal_size;
-	ivec2 src_center = clamp(ivec2(floor(src_pos)), ivec2(0), ivec2(params.internal_size) - ivec2(1));
-	ivec2 max_src = ivec2(params.internal_size) - ivec2(1);
+	ivec2 src_center = clamp(ivec2(floor(src_pos)), ivec2(0), max_src);
+
+	// Separable Gaussian Blackman-Harris weights (6 exp2() instead of 9, exact even on clamped borders).
+	int cx[3], cy[3];
+	float wx[3], wy[3];
+	float wsum_x = 0.0;
+	float wsum_y = 0.0;
+	for (int k = 0; k < 3; k++) {
+		cx[k] = clamp(src_center.x + k - 1, 0, max_src.x);
+		cy[k] = clamp(src_center.y + k - 1, 0, max_src.y);
+		float ddx = (float(cx[k]) + 0.5) + params.jitter_pixels.x - src_pos.x;
+		float ddy = (float(cy[k]) + 0.5) + params.jitter_pixels.y - src_pos.y;
+		wx[k] = exp2((-2.29 * 1.44269504089) * ddx * ddx);
+		wy[k] = exp2((-2.29 * 1.44269504089) * ddy * ddy);
+		wsum_x += wx[k];
+		wsum_y += wy[k];
+	}
 
 	// 1. Reversed-Z (near = 1.0, far = 0.0) 3x3 closest-depth dilation + YCoCg neighborhood moments.
 	float closest_depth = -1.0;
@@ -136,42 +227,67 @@ void main() {
 	vec3 m1 = vec3(0.0);
 	vec3 m2 = vec3(0.0);
 	vec3 filtered_ycocg = vec3(0.0);
-	float weight_sum = 0.0;
+	float weight_sum = wsum_x * wsum_y;
 
-	for (int dy = -1; dy <= 1; dy++) {
-		for (int dx = -1; dx <= 1; dx++) {
-			ivec2 coord = clamp(src_center + ivec2(dx, dy), ivec2(0), max_src);
-			float d = texelFetch(u_depth, coord, 0).r;
-			if (d > closest_depth) {
-				closest_depth = d;
-				closest_coord = coord;
+	if (sc_use_lds_tile) {
+		int tw_i = int(tile_w);
+		for (int j = 0; j < 3; j++) {
+			int coord_y = cy[j];
+			int row_off = (coord_y - tile_p0.y) * tw_i - tile_p0.x;
+			vec3 row_ycocg = vec3(0.0);
+			for (int i = 0; i < 3; i++) {
+				int coord_x = cx[i];
+				vec4 t = s_tile[row_off + coord_x];
+				float d = t.w;
+				if (d > closest_depth) {
+					closest_depth = d;
+					closest_coord = ivec2(coord_x, coord_y);
+				}
+
+				vec3 c_ycocg = t.xyz;
+				m1 += c_ycocg;
+				m2 += c_ycocg * c_ycocg;
+				row_ycocg += c_ycocg * wx[i];
 			}
+			filtered_ycocg += row_ycocg * wy[j];
+		}
+	} else {
+		for (int j = 0; j < 3; j++) {
+			int coord_y = cy[j];
+			vec3 row_ycocg = vec3(0.0);
+			for (int i = 0; i < 3; i++) {
+				ivec2 coord = ivec2(cx[i], coord_y);
+				float d = texelFetch(u_depth, coord, 0).r;
+				if (d > closest_depth) {
+					closest_depth = d;
+					closest_coord = coord;
+				}
 
-			vec3 c_ycocg = hdr_tonemap_ycocg(texelFetch(u_color, coord, 0).rgb);
-			m1 += c_ycocg;
-			m2 += c_ycocg * c_ycocg;
-
-			// Sub-pixel jittered reconstruction kernel (un-jitters internal sample grid onto target pixel).
-			vec2 sample_center = (vec2(coord) + 0.5) + params.jitter_pixels;
-			float w = blackman_harris_weight(sample_center - src_pos);
-			filtered_ycocg += c_ycocg * w;
-			weight_sum += w;
+				vec3 c_ycocg = hdr_tonemap_ycocg(texelFetch(u_color, coord, 0).rgb);
+				m1 += c_ycocg;
+				m2 += c_ycocg * c_ycocg;
+				row_ycocg += c_ycocg * wx[i];
+			}
+			filtered_ycocg += row_ycocg * wy[j];
 		}
 	}
 
 	filtered_ycocg /= max(weight_sum, 1e-5);
 
-	// 2. Resolve exact motion vector (deriving camera velocity inline when sentinel <= -1.0).
-	highp vec2 raw_vel = texelFetch(u_velocity, closest_coord, 0).xy;
-	if (any(isnan(raw_vel)) || any(isinf(raw_vel))) {
-		raw_vel = vec2(-1.0);
-	}
+	// 2. Resolve exact motion vector (skip u_velocity fetch entirely when scene is static).
 	highp vec2 velocity;
-	if (all(lessThanEqual(raw_vel, vec2(-1.0)))) {
-		highp vec2 closest_uv = (vec2(closest_coord) + 0.5) * params.inv_internal_size;
-		velocity = derive_motion_vector(closest_uv, closest_depth, params.reprojection_matrix);
+	if (sc_static_velocity) {
+		velocity = derive_folded_motion_vector(closest_coord, closest_depth);
 	} else {
-		velocity = raw_vel;
+		highp vec2 raw_vel = texelFetch(u_velocity, closest_coord, 0).xy;
+		if (any(isnan(raw_vel)) || any(isinf(raw_vel))) {
+			raw_vel = vec2(-1.0);
+		}
+		if (all(lessThanEqual(raw_vel, vec2(-1.0)))) {
+			velocity = derive_folded_motion_vector(closest_coord, closest_depth);
+		} else {
+			velocity = raw_vel;
+		}
 	}
 
 	highp vec2 prev_uv = dst_uv + velocity;
@@ -191,12 +307,11 @@ void main() {
 	vec3 aabb_max = mu + sigma * gamma;
 
 	vec3 history_rgb = sample_history_catmull_rom_5(prev_uv);
-	vec3 history_ycocg = hdr_tonemap_ycocg(history_rgb);
+	vec3 history_ycocg = hdr_tonemap_ycocg_fast(history_rgb);
 	vec3 clamped_history = clip_ycocg_aabb(aabb_min, aabb_max, clamp(filtered_ycocg, aabb_min, aabb_max), history_ycocg);
 
-	// 4. Upscale-aware convergence blend weight (scales by area ratio internal/target + anti-flicker).
-	float upscale_ratio = clamp((params.internal_size.x * params.internal_size.y) / max(params.target_size.x * params.target_size.y, 1.0), 0.25, 1.0);
-	float base_alpha = mix(0.05, 0.10, upscale_ratio) * clamp(weight_sum * 0.85, 0.35, 1.25);
+	// 4. Upscale-aware convergence blend weight (precomputed upscale term + anti-flicker).
+	float base_alpha = params.base_upscale_alpha * clamp(weight_sum * 0.85, 0.35, 1.25);
 	float luma_diff = abs(filtered_ycocg.x - clamped_history.x) / max(max(filtered_ycocg.x, clamped_history.x), 0.15);
 	float alpha = clamp(mix(base_alpha * 0.65, base_alpha * 1.6, clamp(luma_diff, 0.0, 1.0)), 0.03, 0.35);
 

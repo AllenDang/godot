@@ -214,7 +214,10 @@ void LightStorage::light_set_color(RID p_light, const Color &p_color) {
 	Light *light = light_owner.get_or_null(p_light);
 	ERR_FAIL_NULL(light);
 
-	light->color = p_color;
+	if (light->color != p_color) {
+		light->color = p_color;
+		RendererUtilities::bump_gi_scene_mutation_epoch();
+	}
 }
 
 void LightStorage::light_set_param(RID p_light, RSE::LightParam p_param, float p_value) {
@@ -225,6 +228,7 @@ void LightStorage::light_set_param(RID p_light, RSE::LightParam p_param, float p
 	if (light->param[p_param] == p_value) {
 		return;
 	}
+	RendererUtilities::bump_gi_scene_mutation_epoch();
 
 	switch (p_param) {
 		case RSE::LIGHT_PARAM_RANGE:
@@ -255,6 +259,9 @@ void LightStorage::light_set_param(RID p_light, RSE::LightParam p_param, float p
 void LightStorage::light_set_shadow(RID p_light, bool p_enabled) {
 	Light *light = light_owner.get_or_null(p_light);
 	ERR_FAIL_NULL(light);
+	if (light->shadow != p_enabled) {
+		RendererUtilities::bump_gi_scene_mutation_epoch();
+	}
 	light->shadow = p_enabled;
 
 	light->version++;
@@ -269,6 +276,7 @@ void LightStorage::light_set_projector(RID p_light, RID p_texture) {
 	if (light->projector == p_texture) {
 		return;
 	}
+	RendererUtilities::bump_gi_scene_mutation_epoch();
 
 	ERR_FAIL_COND(p_texture.is_valid() && !texture_storage->owns_texture(p_texture));
 
@@ -290,13 +298,19 @@ void LightStorage::light_set_negative(RID p_light, bool p_enable) {
 	Light *light = light_owner.get_or_null(p_light);
 	ERR_FAIL_NULL(light);
 
-	light->negative = p_enable;
+	if (light->negative != p_enable) {
+		light->negative = p_enable;
+		RendererUtilities::bump_gi_scene_mutation_epoch();
+	}
 }
 
 void LightStorage::light_set_cull_mask(RID p_light, uint32_t p_mask) {
 	Light *light = light_owner.get_or_null(p_light);
 	ERR_FAIL_NULL(light);
 
+	if (light->cull_mask != p_mask) {
+		RendererUtilities::bump_gi_scene_mutation_epoch();
+	}
 	light->cull_mask = p_mask;
 
 	light->version++;
@@ -344,6 +358,9 @@ void LightStorage::light_set_bake_mode(RID p_light, RSE::LightBakeMode p_bake_mo
 	Light *light = light_owner.get_or_null(p_light);
 	ERR_FAIL_NULL(light);
 
+	if (light->bake_mode != p_bake_mode) {
+		RendererUtilities::bump_gi_scene_mutation_epoch();
+	}
 	light->bake_mode = p_bake_mode;
 
 	light->version++;
@@ -412,7 +429,10 @@ void LightStorage::light_directional_set_sky_mode(RID p_light, RSE::LightDirecti
 	Light *light = light_owner.get_or_null(p_light);
 	ERR_FAIL_NULL(light);
 
-	light->directional_sky_mode = p_mode;
+	if (light->directional_sky_mode != p_mode) {
+		light->directional_sky_mode = p_mode;
+		RendererUtilities::bump_gi_scene_mutation_epoch();
+	}
 }
 
 RSE::LightDirectionalSkyMode LightStorage::light_directional_get_sky_mode(RID p_light) const {
@@ -431,7 +451,11 @@ RSE::LightDirectionalShadowMode LightStorage::light_directional_get_shadow_mode(
 
 void LightStorage::light_area_set_size(RID p_light, const Vector2 &p_size) {
 	Light *light = light_owner.get_or_null(p_light);
-	light->area_size = p_size.maxf(0.0f);
+	const Vector2 new_size = p_size.maxf(0.0f);
+	if (light->area_size != new_size) {
+		RendererUtilities::bump_gi_scene_mutation_epoch();
+	}
+	light->area_size = new_size;
 	// The range in which objects are illuminated change, so the z-range of the shadow map needs to adjust accordingly.
 	light->version++;
 	light->dependency.changed_notify(Dependency::DEPENDENCY_CHANGED_LIGHT);
@@ -443,7 +467,10 @@ Vector2 LightStorage::light_area_get_size(RID p_light) const {
 
 void LightStorage::light_area_set_normalize_energy(RID p_light, bool p_enabled) {
 	Light *light = light_owner.get_or_null(p_light);
-	light->area_normalize_energy = p_enabled;
+	if (light->area_normalize_energy != p_enabled) {
+		light->area_normalize_energy = p_enabled;
+		RendererUtilities::bump_gi_scene_mutation_epoch();
+	}
 }
 bool LightStorage::light_area_get_normalize_energy(RID p_light) const {
 	const Light *light = light_owner.get_or_null(p_light);
@@ -598,7 +625,10 @@ void LightStorage::light_instance_set_transform(RID p_light_instance, const Tran
 	LightInstance *light_instance = light_instance_owner.get_or_null(p_light_instance);
 	ERR_FAIL_NULL(light_instance);
 
-	light_instance->transform = p_transform;
+	if (light_instance->transform != p_transform) {
+		light_instance->transform = p_transform;
+		RendererUtilities::bump_gi_scene_mutation_epoch();
+	}
 }
 
 void LightStorage::light_instance_set_aabb(RID p_light_instance, const AABB &p_aabb) {
@@ -622,6 +652,12 @@ void LightStorage::light_instance_set_shadow_transform(RID p_light_instance, con
 	light_instance->shadow_transform[p_pass].range_begin = p_range_begin;
 	light_instance->shadow_transform[p_pass].shadow_texel_size = p_shadow_texel_size;
 	light_instance->shadow_transform[p_pass].uv_scale = p_uv_scale;
+}
+
+void LightStorage::light_instance_set_directional_blend_override(RID p_light_instance, bool p_enable) {
+	LightInstance *light_instance = light_instance_owner.get_or_null(p_light_instance);
+	ERR_FAIL_NULL(light_instance);
+	light_instance->directional_blend_override = p_enable;
 }
 
 void LightStorage::light_instance_mark_visible(RID p_light_instance) {
@@ -712,7 +748,7 @@ void LightStorage::set_max_lights(const uint32_t p_max_lights) {
 	directional_light_buffer = RD::get_singleton()->uniform_buffer_create(directional_light_buffer_size);
 }
 
-void LightStorage::update_light_buffers(RenderDataRD *p_render_data, const PagedArray<RID> &p_lights, const Transform3D &p_camera_transform, RID p_shadow_atlas, bool p_using_shadows, uint32_t &r_directional_light_count, uint32_t &r_positional_light_count, bool &r_directional_light_soft_shadows) {
+void LightStorage::update_light_buffers(RenderDataRD *p_render_data, const PagedArray<RID> &p_lights, const Transform3D &p_camera_transform, RID p_shadow_atlas, bool p_using_shadows, uint32_t &r_directional_light_count, uint32_t &r_positional_light_count, bool &r_directional_light_soft_shadows, uint32_t p_shadow_light_types) {
 	ForwardIDStorage *forward_id_storage = ForwardIDStorage::get_singleton();
 	RendererRD::TextureStorage *texture_storage = RendererRD::TextureStorage::get_singleton();
 
@@ -779,7 +815,7 @@ void LightStorage::update_light_buffers(RenderDataRD *p_render_data, const Paged
 
 				light_data.size = 1.0 - Math::cos(Math::deg_to_rad(size)); //angle to cosine offset
 
-				light_data.shadow_opacity = (p_using_shadows && light->shadow)
+				light_data.shadow_opacity = (p_using_shadows && (p_shadow_light_types & (1u << RSE::LIGHT_DIRECTIONAL)) && light->shadow)
 						? light->param[RSE::LIGHT_PARAM_SHADOW_OPACITY]
 						: 0.0;
 
@@ -811,9 +847,15 @@ void LightStorage::update_light_buffers(RenderDataRD *p_render_data, const Paged
 					}
 
 					int limit = smode == RSE::LIGHT_DIRECTIONAL_SHADOW_ORTHOGONAL ? 0 : (smode == RSE::LIGHT_DIRECTIONAL_SHADOW_PARALLEL_2_SPLITS ? 1 : 3);
-					light_data.blend_splits = (smode != RSE::LIGHT_DIRECTIONAL_SHADOW_ORTHOGONAL) && light->directional_blend_splits;
+					light_data.blend_splits = (smode != RSE::LIGHT_DIRECTIONAL_SHADOW_ORTHOGONAL) && (light->directional_blend_splits || light_instance->directional_blend_override);
 					for (int j = 0; j < 4; j++) {
 						Rect2 atlas_rect = light_instance->shadow_transform[j].atlas_rect;
+						if (j == 0) {
+							Vector2i origin = atlas_rect.position * directional_shadow.size;
+							Vector2i extent = atlas_rect.size * directional_shadow.size;
+							light_data.atlas_tile[0] = uint32_t(origin.x) | (uint32_t(origin.y) << 16);
+							light_data.atlas_tile[1] = uint32_t(extent.x) | (uint32_t(extent.y) << 16);
+						}
 						Projection correction;
 						correction.set_depth_correction(false, true, false);
 						Projection matrix = correction * light_instance->shadow_transform[j].camera;
@@ -1142,7 +1184,7 @@ void LightStorage::update_light_buffers(RenderDataRD *p_render_data, const Paged
 		}
 
 		const bool needs_shadow =
-				p_using_shadows &&
+				p_using_shadows && (p_shadow_light_types & (1u << light->type)) &&
 				owns_shadow_atlas(p_shadow_atlas) &&
 				shadow_atlas_owns_light_instance(p_shadow_atlas, light_instance->self) &&
 				light->shadow;
@@ -1710,7 +1752,9 @@ bool LightStorage::reflection_probe_instance_has_reflection(RID p_instance) {
 	ReflectionProbeInstance *rpi = reflection_probe_instance_owner.get_or_null(p_instance);
 	ERR_FAIL_NULL_V(rpi, false);
 
-	return rpi->atlas.is_valid();
+	// Mips are filled over several frames for UPDATE_ONCE. A layer is
+	// sampleable only after the roughness chain has finished.
+	return rpi->atlas.is_valid() && rpi->atlas_index >= 0 && !rpi->rendering;
 }
 
 bool LightStorage::reflection_probe_instance_begin_render(RID p_instance, RID p_reflection_atlas) {
@@ -2782,7 +2826,13 @@ void LightStorage::update_directional_shadow_atlas() {
 	}
 }
 void LightStorage::directional_shadow_atlas_set_size(int p_size, bool p_16_bits) {
-	p_size = Math::nearest_power_of_2_templated(p_size);
+	if (p_size > 0) {
+		p_size = Math::nearest_power_of_2_templated(p_size);
+		if (RendererSceneRenderRD::get_singleton() && RendererSceneRenderRD::get_singleton()->get_name() == "ange_unified") {
+			p_size = MAX(p_size, 2048);
+			p_16_bits = false;
+		}
+	}
 
 	if (directional_shadow.size == p_size && directional_shadow.use_16_bits == p_16_bits) {
 		return;
@@ -2830,12 +2880,17 @@ Rect2i LightStorage::get_directional_shadow_rect() {
 }
 
 int LightStorage::get_directional_light_shadow_size(RID p_light_instance) {
-	ERR_FAIL_COND_V(directional_shadow.light_count == 0, 0);
+	const Size2i size = get_directional_light_shadow_extent(p_light_instance);
+	return MAX(size.x, size.y);
+}
+
+Size2i LightStorage::get_directional_light_shadow_extent(RID p_light_instance) {
+	ERR_FAIL_COND_V(directional_shadow.light_count == 0, Size2i());
 
 	Rect2i r = _get_directional_shadow_rect(directional_shadow.size, directional_shadow.light_count, 0);
 
 	LightInstance *light_instance = light_instance_owner.get_or_null(p_light_instance);
-	ERR_FAIL_NULL_V(light_instance, 0);
+	ERR_FAIL_NULL_V(light_instance, Size2i());
 
 	switch (light_directional_get_shadow_mode(light_instance->light)) {
 		case RSE::LIGHT_DIRECTIONAL_SHADOW_ORTHOGONAL:
@@ -2848,7 +2903,7 @@ int LightStorage::get_directional_light_shadow_size(RID p_light_instance) {
 			break;
 	}
 
-	return MAX(r.size.width, r.size.height);
+	return r.size;
 }
 
 /* SHADOW CUBEMAPS */

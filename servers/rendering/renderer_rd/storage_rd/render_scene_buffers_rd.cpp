@@ -61,6 +61,8 @@ void RenderSceneBuffersRD::_bind_methods() {
 	ClassDB::bind_method(D_METHOD("set_flora_tile_vis_active", "active", "desktop_tile_compute"), &RenderSceneBuffersRD::set_flora_tile_vis_active, DEFVAL(false));
 	ClassDB::bind_method(D_METHOD("is_flora_tile_vis_active"), &RenderSceneBuffersRD::is_flora_tile_vis_active);
 	ClassDB::bind_method(D_METHOD("is_flora_desktop_tile_compute"), &RenderSceneBuffersRD::is_flora_desktop_tile_compute);
+	ClassDB::bind_method(D_METHOD("set_flora_has_translucent", "has_translucent"), &RenderSceneBuffersRD::set_flora_has_translucent);
+	ClassDB::bind_method(D_METHOD("set_flora_coverage_resolve_callback", "callback"), &RenderSceneBuffersRD::set_flora_coverage_resolve_callback);
 	ClassDB::bind_method(D_METHOD("set_flora_pass_callbacks", "shadow_cb", "subpass_vis_cb", "subpass_resolve_cb"), &RenderSceneBuffersRD::set_flora_pass_callbacks);
 	ClassDB::bind_method(D_METHOD("get_flora_vis_texture"), &RenderSceneBuffersRD::get_flora_vis_texture);
 	ClassDB::bind_method(D_METHOD("get_flora_vis_layer", "layer"), &RenderSceneBuffersRD::get_flora_vis_layer);
@@ -159,6 +161,7 @@ void RenderSceneBuffersRD::cleanup() {
 			RD::get_singleton()->free_rid(weight_buffer.weight);
 			weight_buffer.weight = RID();
 		}
+		weight_buffer.fb = RID();
 	}
 
 #ifdef METAL_ENABLED
@@ -173,7 +176,7 @@ void RenderSceneBuffersRD::configure(const RenderSceneBuffersConfiguration *p_co
 	RendererRD::TextureStorage *texture_storage = RendererRD::TextureStorage::get_singleton();
 
 	render_target = p_config->get_render_target();
-	force_hdr = texture_storage->render_target_is_using_hdr(render_target);
+	force_hdr = texture_storage->render_target_is_using_hdr(render_target) || (preferred_data_format == RD::DATA_FORMAT_B10G11R11_UFLOAT_PACK32 && texture_storage->render_target_get_transparent(render_target));
 
 	target_size = p_config->get_target_size();
 	internal_size = p_config->get_internal_size();
@@ -219,8 +222,8 @@ void RenderSceneBuffersRD::configure(const RenderSceneBuffersConfiguration *p_co
 	// TODO: Detect when it is safe to use RD::TEXTURE_USAGE_TRANSIENT_BIT for RB_TEX_DEPTH, RB_TEX_COLOR_MSAA and/or RB_TEX_DEPTH_MSAA.
 	// (it means we cannot sample from it, we cannot copy from/to it) to save VRAM (and maybe performance too).
 
-	// Create our depth buffer.
-	create_texture(RB_SCOPE_BUFFERS, RB_TEX_DEPTH, get_depth_format(resolve_target, false, can_be_storage), get_depth_usage_bits(resolve_target, false, can_be_storage));
+	// Create our depth buffer. Non-MSAA depth is per-frame discardable so TBDR skips depth/stencil writeback when unread (and keeps stencilStoreOp=DONT_CARE even when depth is sampled by TAAU).
+	create_texture(RB_SCOPE_BUFFERS, RB_TEX_DEPTH, get_depth_format(resolve_target, false, can_be_storage), get_depth_usage_bits(resolve_target, false, can_be_storage), RD::TEXTURE_SAMPLES_1, Size2i(), 0, 1, true, !resolve_target);
 
 	// Create our MSAA buffers.
 	if (msaa_3d == RSE::VIEWPORT_MSAA_DISABLED) {
@@ -564,46 +567,54 @@ void RenderSceneBuffersRD::allocate_blur_textures() {
 
 	create_texture(RB_SCOPE_BUFFERS, RB_TEX_BLUR_0, get_base_data_format(), usage_bits, RD::TEXTURE_SAMPLES_1, blur_size, view_count, mipmaps_required);
 	create_texture(RB_SCOPE_BUFFERS, RB_TEX_BLUR_1, get_base_data_format(), usage_bits, RD::TEXTURE_SAMPLES_1, Size2i(blur_size.x >> 1, blur_size.y >> 1), view_count, mipmaps_required - 1);
+}
 
-	// TODO redo this:
-	if (!can_be_storage) {
-		// create 4 weight textures, 2 full size, 2 half size
+void RenderSceneBuffersRD::allocate_dof_weight_buffers() {
+	if (can_be_storage || weight_buffers[0].weight.is_valid()) {
+		return;
+	}
+	allocate_blur_textures();
 
-		RD::TextureFormat tf;
-		tf.format = RD::DATA_FORMAT_R16_SFLOAT; // We could probably use DATA_FORMAT_R8_SNORM if we don't pre-multiply by blur_size but that depends on whether we can remove DEPTH_GAP
-		tf.width = blur_size.x;
-		tf.height = blur_size.y;
-		tf.texture_type = RD::TEXTURE_TYPE_2D;
-		tf.array_layers = 1; // Our DOF effect handles one eye per turn
-		tf.usage_bits = RD::TEXTURE_USAGE_SAMPLING_BIT | RD::TEXTURE_USAGE_CAN_COPY_TO_BIT | RD::TEXTURE_USAGE_COLOR_ATTACHMENT_BIT;
-		tf.mipmaps = 1;
-		for (uint32_t i = 0; i < 4; i++) {
-			// associated blur texture
-			RID texture;
-			if (i == 1) {
-				texture = get_texture_slice(RB_SCOPE_BUFFERS, RB_TEX_BLUR_0, 0, 0);
-			} else if (i == 2) {
-				texture = get_texture_slice(RB_SCOPE_BUFFERS, RB_TEX_BLUR_1, 0, 0);
-			} else if (i == 3) {
-				texture = get_texture_slice(RB_SCOPE_BUFFERS, RB_TEX_BLUR_0, 0, 1);
-			}
+	Size2i blur_size = internal_size;
+	if (RSE::scaling_3d_mode_type(scaling_3d_mode) == RSE::VIEWPORT_SCALING_3D_TYPE_TEMPORAL) {
+		blur_size = target_size;
+	}
 
-			// create weight texture
-			weight_buffers[i].weight = RD::get_singleton()->texture_create(tf, RD::TextureView());
+	// Create 4 weight textures, 2 full size, 2 half size (only needed when Bokeh DoF raster path runs).
+	RD::TextureFormat tf;
+	tf.format = RD::DATA_FORMAT_R16_SFLOAT; // We could probably use DATA_FORMAT_R8_SNORM if we don't pre-multiply by blur_size but that depends on whether we can remove DEPTH_GAP
+	tf.width = blur_size.x;
+	tf.height = blur_size.y;
+	tf.texture_type = RD::TEXTURE_TYPE_2D;
+	tf.array_layers = 1; // Our DOF effect handles one eye per turn
+	tf.usage_bits = RD::TEXTURE_USAGE_SAMPLING_BIT | RD::TEXTURE_USAGE_CAN_COPY_TO_BIT | RD::TEXTURE_USAGE_COLOR_ATTACHMENT_BIT;
+	tf.mipmaps = 1;
+	for (uint32_t i = 0; i < 4; i++) {
+		// associated blur texture
+		RID texture;
+		if (i == 1) {
+			texture = get_texture_slice(RB_SCOPE_BUFFERS, RB_TEX_BLUR_0, 0, 0);
+		} else if (i == 2) {
+			texture = get_texture_slice(RB_SCOPE_BUFFERS, RB_TEX_BLUR_1, 0, 0);
+		} else if (i == 3) {
+			texture = get_texture_slice(RB_SCOPE_BUFFERS, RB_TEX_BLUR_0, 0, 1);
+		}
 
-			// create frame buffer
-			Vector<RID> fb;
-			if (i != 0) {
-				fb.push_back(texture);
-			}
-			fb.push_back(weight_buffers[i].weight);
-			weight_buffers[i].fb = RD::get_singleton()->framebuffer_create(fb);
+		// create weight texture
+		weight_buffers[i].weight = RD::get_singleton()->texture_create(tf, RD::TextureView());
 
-			if (i == 1) {
-				// next 2 are half size
-				tf.width = MAX(1u, tf.width >> 1);
-				tf.height = MAX(1u, tf.height >> 1);
-			}
+		// create frame buffer
+		Vector<RID> fb;
+		if (i != 0) {
+			fb.push_back(texture);
+		}
+		fb.push_back(weight_buffers[i].weight);
+		weight_buffers[i].fb = RD::get_singleton()->framebuffer_create(fb);
+
+		if (i == 1) {
+			// next 2 are half size
+			tf.width = MAX(1u, tf.width >> 1);
+			tf.height = MAX(1u, tf.height >> 1);
 		}
 	}
 }
@@ -788,6 +799,7 @@ void RenderSceneBuffersRD::set_flora_pass_callbacks(const Callable &p_shadow_cb,
 	flora_shadow_cb = p_shadow_cb;
 	flora_subpass_vis_cb = p_subpass_vis_cb;
 	flora_subpass_resolve_cb = p_subpass_resolve_cb;
+	flora_coverage_resolve_cb = Callable();
 }
 
 RID RenderSceneBuffersRD::ensure_flora_vis_texture() {

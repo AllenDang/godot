@@ -123,6 +123,7 @@ private:
 		uint32_t cull_mask = 0;
 		uint32_t light_directional_index = 0;
 
+		bool directional_blend_override = false;
 		Rect2 directional_rect;
 
 		HashSet<RID> shadow_atlases; //shadow atlases where this light is registered
@@ -208,7 +209,7 @@ private:
 		float shadow_opacity;
 		float fade_from;
 		float fade_to;
-		uint32_t pad[2];
+		uint32_t atlas_tile[2]; // Packed cascade-zero origin and size in atlas pixels.
 		uint32_t bake_mode;
 		float volumetric_fog_energy;
 		float shadow_bias[4];
@@ -631,6 +632,7 @@ public:
 	virtual void light_instance_set_transform(RID p_light_instance, const Transform3D &p_transform) override;
 	virtual void light_instance_set_aabb(RID p_light_instance, const AABB &p_aabb) override;
 	virtual void light_instance_set_shadow_transform(RID p_light_instance, const Projection &p_projection, const Transform3D &p_transform, float p_far, float p_split, int p_pass, float p_shadow_texel_size, float p_bias_scale = 1.0, float p_range_begin = 0, const Vector2 &p_uv_scale = Vector2()) override;
+	virtual void light_instance_set_directional_blend_override(RID p_light_instance, bool p_enable) override;
 	virtual void light_instance_mark_visible(RID p_light_instance) override;
 
 	virtual bool light_instance_is_shadow_visible_at_position(RID p_light_instance, const Vector3 &p_position) const override {
@@ -844,6 +846,15 @@ public:
 
 		return blend_splits;
 	}
+	bool directional_shadows_use_at_most_two_cascades(uint32_t p_count) const {
+		for (uint32_t i = 0; i < p_count; i++) {
+			const DirectionalLightData &light = directional_lights[i];
+			if (light.shadow_opacity > 0.001f && light.shadow_split_offsets[1] < light.shadow_split_offsets[3]) {
+				return false;
+			}
+		}
+		return true;
+	}
 	bool has_directional_shadows(const uint32_t p_directional_light_count) {
 		for (uint32_t i = 0; i < p_directional_light_count; i++) {
 			if (directional_lights[i].shadow_opacity > 0.001) {
@@ -852,7 +863,17 @@ public:
 		}
 		return false;
 	}
-	void update_light_buffers(RenderDataRD *p_render_data, const PagedArray<RID> &p_lights, const Transform3D &p_camera_transform, RID p_shadow_atlas, bool p_using_shadows, uint32_t &r_directional_light_count, uint32_t &r_positional_light_count, bool &r_directional_light_soft_shadows);
+	void fill_directional_soft_cone_radii(uint32_t p_directional_light_count, float *r_out, uint32_t p_capacity) const {
+		const uint32_t count = MIN(p_directional_light_count, MIN(max_directional_lights, p_capacity));
+		for (uint32_t i = 0; i < count; i++) {
+			const float diameter = std::abs(directional_lights[i].softshadow_angle);
+			r_out[i] = diameter > 0.0f ? (diameter / (1.0f + Math::sqrt(1.0f + diameter * diameter))) * directional_lights[i].soft_shadow_scale : 0.0f;
+		}
+		for (uint32_t i = count; i < p_capacity; i++) {
+			r_out[i] = 0.0f;
+		}
+	}
+	void update_light_buffers(RenderDataRD *p_render_data, const PagedArray<RID> &p_lights, const Transform3D &p_camera_transform, RID p_shadow_atlas, bool p_using_shadows, uint32_t &r_directional_light_count, uint32_t &r_positional_light_count, bool &r_directional_light_soft_shadows, uint32_t p_shadow_light_types = UINT32_MAX);
 
 	/* REFLECTION PROBE */
 
@@ -1003,6 +1024,11 @@ public:
 
 	void free_reflection_data();
 	void set_max_reflection_probes(const uint32_t p_max_reflection_probes);
+	uint32_t get_reflection_probe_count() const { return reflection_count; }
+	RID reflection_probe_instance_get_atlas(RID p_instance) const {
+		const ReflectionProbeInstance *instance = reflection_probe_instance_owner.get_or_null(p_instance);
+		return instance ? instance->atlas : RID();
+	}
 	RID get_reflection_probe_buffer() { return reflection_buffer; }
 	void update_reflection_probe_buffer(RenderDataRD *p_render_data, const PagedArray<RID> &p_reflections, const Transform3D &p_camera_inverse_transform, RID p_environment);
 	static RD::DataFormat get_reflection_probe_color_format();
@@ -1167,6 +1193,7 @@ public:
 
 	virtual void directional_shadow_atlas_set_size(int p_size, bool p_16_bits = true) override;
 	virtual int get_directional_light_shadow_size(RID p_light_instance) override;
+	virtual Size2i get_directional_light_shadow_extent(RID p_light_instance) override;
 	virtual void set_directional_shadow_count(int p_count) override;
 
 	Rect2i get_directional_shadow_rect();

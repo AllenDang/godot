@@ -276,6 +276,10 @@ public:
 		bool uses_time = false;
 		bool uses_vertex_time = false;
 		bool uses_fragment_time = false;
+		bool uses_vertex_view_or_projection = false;
+		bool uses_override_position = false;
+		bool uses_z_clip_scale = false;
+		bool uses_skip_vertex_transform = false;
 		bool writes_modelview_or_projection = false;
 		bool uses_world_coordinates = false;
 
@@ -301,6 +305,10 @@ public:
 			bool no_depth_draw = depth_draw == DEPTH_DRAW_DISABLED;
 			bool no_depth_test = depth_test != DEPTH_TEST_ENABLED;
 			return (uses_depth_prepass_alpha || uses_alpha_antialiasing) && !(no_depth_draw || no_depth_test);
+		}
+
+		_FORCE_INLINE_ bool uses_camera_dependent_vertex() const {
+			return writes_modelview_or_projection || uses_override_position || uses_z_clip_scale || uses_skip_vertex_transform || (uses_vertex && uses_vertex_view_or_projection);
 		}
 
 		_FORCE_INLINE_ bool uses_shared_shadow_material() const {

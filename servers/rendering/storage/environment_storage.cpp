@@ -30,8 +30,10 @@
 
 #include "environment_storage.h"
 
+#include "core/config/project_settings.h"
 #include "core/os/os.h"
 #include "servers/rendering/renderer_rd/environment/atmosphere_shader_library.h"
+#include "servers/rendering/storage/utilities.h"
 
 #include <cfloat>
 #ifdef RD_ENABLED
@@ -74,13 +76,19 @@ void RendererEnvironmentStorage::environment_free(RID p_rid) {
 void RendererEnvironmentStorage::environment_set_background(RID p_env, RSE::EnvironmentBG p_bg) {
 	Environment *env = environment_owner.get_or_null(p_env);
 	ERR_FAIL_NULL(env);
-	env->background = p_bg;
+	if (env->background != p_bg) {
+		env->background = p_bg;
+		RendererUtilities::bump_gi_scene_mutation_epoch();
+	}
 }
 
 void RendererEnvironmentStorage::environment_set_sky(RID p_env, RID p_sky) {
 	Environment *env = environment_owner.get_or_null(p_env);
 	ERR_FAIL_NULL(env);
-	env->sky = p_sky;
+	if (env->sky != p_sky) {
+		env->sky = p_sky;
+		RendererUtilities::bump_gi_scene_mutation_epoch();
+	}
 }
 
 void RendererEnvironmentStorage::environment_set_sky_custom_fov(RID p_env, float p_scale) {
@@ -92,20 +100,29 @@ void RendererEnvironmentStorage::environment_set_sky_custom_fov(RID p_env, float
 void RendererEnvironmentStorage::environment_set_sky_orientation(RID p_env, const Basis &p_orientation) {
 	Environment *env = environment_owner.get_or_null(p_env);
 	ERR_FAIL_NULL(env);
-	env->sky_orientation = p_orientation;
+	if (env->sky_orientation != p_orientation) {
+		env->sky_orientation = p_orientation;
+		RendererUtilities::bump_gi_scene_mutation_epoch();
+	}
 }
 
 void RendererEnvironmentStorage::environment_set_bg_color(RID p_env, const Color &p_color) {
 	Environment *env = environment_owner.get_or_null(p_env);
 	ERR_FAIL_NULL(env);
-	env->bg_color = p_color;
+	if (env->bg_color != p_color) {
+		env->bg_color = p_color;
+		RendererUtilities::bump_gi_scene_mutation_epoch();
+	}
 }
 
 void RendererEnvironmentStorage::environment_set_bg_energy(RID p_env, float p_multiplier, float p_intensity) {
 	Environment *env = environment_owner.get_or_null(p_env);
 	ERR_FAIL_NULL(env);
-	env->bg_energy_multiplier = p_multiplier;
-	env->bg_intensity = p_intensity;
+	if (env->bg_energy_multiplier != p_multiplier || env->bg_intensity != p_intensity) {
+		env->bg_energy_multiplier = p_multiplier;
+		env->bg_intensity = p_intensity;
+		RendererUtilities::bump_gi_scene_mutation_epoch();
+	}
 }
 
 void RendererEnvironmentStorage::environment_set_canvas_max_layer(RID p_env, int p_max_layer) {
@@ -117,11 +134,14 @@ void RendererEnvironmentStorage::environment_set_canvas_max_layer(RID p_env, int
 void RendererEnvironmentStorage::environment_set_ambient_light(RID p_env, const Color &p_color, RSE::EnvironmentAmbientSource p_ambient, float p_energy, float p_sky_contribution, RSE::EnvironmentReflectionSource p_reflection_source) {
 	Environment *env = environment_owner.get_or_null(p_env);
 	ERR_FAIL_NULL(env);
-	env->ambient_light = p_color;
-	env->ambient_source = p_ambient;
-	env->ambient_light_energy = p_energy;
-	env->ambient_sky_contribution = p_sky_contribution;
-	env->reflection_source = p_reflection_source;
+	if (env->ambient_light != p_color || env->ambient_source != p_ambient || env->ambient_light_energy != p_energy || env->ambient_sky_contribution != p_sky_contribution || env->reflection_source != p_reflection_source) {
+		env->ambient_light = p_color;
+		env->ambient_source = p_ambient;
+		env->ambient_light_energy = p_energy;
+		env->ambient_sky_contribution = p_sky_contribution;
+		env->reflection_source = p_reflection_source;
+		RendererUtilities::bump_gi_scene_mutation_epoch();
+	}
 }
 
 RSE::EnvironmentBG RendererEnvironmentStorage::environment_get_background(RID p_env) const {
@@ -485,9 +505,10 @@ void RendererEnvironmentStorage::environment_set_height_fog_state(RID p_env, con
 
 Dictionary RendererEnvironmentStorage::get_height_fog_capabilities() const {
 	Dictionary result;
+	const String method = OS::get_singleton()->get_current_rendering_method();
 	result["version"] = 1;
-	result["renderer"] = OS::get_singleton()->get_current_rendering_method();
-	bool supported = OS::get_singleton()->get_current_rendering_method() == "mobile";
+	result["renderer"] = method;
+	bool supported = method == "mobile" || method == "ange_unified";
 	result["supported"] = supported;
 	result["finite"] = supported;
 	result["infinite"] = supported;
@@ -531,7 +552,8 @@ RendererEnvironmentStorage::HeightFogData RendererEnvironmentStorage::environmen
 	if (env->fog_mode == RSE::ENV_FOG_MODE_DEPTH) {
 		return HeightFogData();
 	}
-	if (OS::get_singleton()->get_current_rendering_method() != "mobile") {
+	const String method = OS::get_singleton()->get_current_rendering_method();
+	if (method != "mobile" && method != "ange_unified") {
 		data.control[3] = 0.0f;
 	}
 	return data;
@@ -888,6 +910,86 @@ float RendererEnvironmentStorage::environment_get_ssr_depth_tolerance(RID p_env)
 }
 
 // SSAO
+
+Dictionary RendererEnvironmentStorage::environment_get_unified_lighting_state(RID p_env) const {
+	const auto settings = environment_get_unified_lighting(p_env);
+	Dictionary state;
+	state[SNAME("screen_ao")] = settings.screen_ao;
+	state[SNAME("screen_bounce")] = settings.screen_bounce;
+	state[SNAME("screen_bent_normal")] = settings.screen_bent_normal;
+	state[SNAME("world_bounce")] = settings.world_bounce;
+	state[SNAME("voxel_visibility")] = settings.voxel_visibility;
+	state[SNAME("spatial_filter")] = settings.spatial_filter;
+	state[SNAME("temporal_filter")] = settings.temporal_filter;
+	state[SNAME("far_leaf_cutout")] = settings.far_leaf_cutout;
+	state[SNAME("capsule_shadows")] = settings.capsule_shadows;
+	state[SNAME("contact_shadows")] = settings.contact_shadows;
+	state[SNAME("local_reflections")] = settings.local_reflections;
+	state[SNAME("sky_reflections")] = settings.sky_reflections;
+	state[SNAME("directional_shadows")] = settings.directional_shadows;
+	state[SNAME("local_shadows")] = settings.local_shadows;
+	state[SNAME("area_shadows")] = settings.area_shadows;
+	state[SNAME("world_reflections")] = settings.world_reflections < 0 ? bool(GLOBAL_GET("rendering/reflections/world_space/enabled")) : settings.world_reflections != 0;
+	state[SNAME("world_rays")] = String::num_int64(settings.world_rays ? settings.world_rays : int(GLOBAL_GET("rendering/global_illumination/ange_unified/world_probe_ray_count")));
+	state[SNAME("world_refresh_frames")] = String::num_int64(settings.world_refresh_frames);
+	const char *tiers[] = { "low", "medium", "high" };
+	state[SNAME("screen_quality")] = tiers[settings.screen_quality];
+	int distribution = settings.cascade_distribution;
+	if (distribution < 0) {
+		distribution = bool(GLOBAL_GET("rendering/lights_and_shadows/directional_shadow/ange_unified_near_first")) ? (bool(GLOBAL_GET("rendering/lights_and_shadows/directional_shadow/ange_unified_sdsm")) ? 2 : 1) : 0;
+	}
+	const char *distributions[] = { "regular", "near_first", "sdsm" };
+	state[SNAME("cascade_distribution")] = distributions[distribution];
+	return state;
+}
+
+RendererEnvironmentStorage::UnifiedLighting RendererEnvironmentStorage::environment_get_unified_lighting(RID p_env) const {
+	const Environment *env = environment_owner.get_or_null(p_env);
+	return env ? env->unified_lighting : UnifiedLighting();
+}
+
+void RendererEnvironmentStorage::environment_set_unified_lighting(RID p_env, const Dictionary &p_options) {
+	Environment *env = environment_owner.get_or_null(p_env);
+	ERR_FAIL_NULL(env);
+	UnifiedLighting next;
+	next.directional_shadows = p_options.get(SNAME("directional_shadows"), true);
+	next.local_shadows = p_options.get(SNAME("local_shadows"), true);
+	next.area_shadows = p_options.get(SNAME("area_shadows"), true);
+	next.sky_reflections = p_options.get(SNAME("sky_reflections"), true);
+	next.local_reflections = p_options.get(SNAME("local_reflections"), true);
+	next.screen_ao = p_options.get(SNAME("screen_ao"), true);
+	next.screen_bounce = p_options.get(SNAME("screen_bounce"), true);
+	next.screen_bent_normal = p_options.get(SNAME("screen_bent_normal"), true);
+	next.spatial_filter = p_options.get(SNAME("spatial_filter"), true);
+	next.temporal_filter = p_options.get(SNAME("temporal_filter"), true);
+	next.world_bounce = p_options.get(SNAME("world_bounce"), true);
+	next.voxel_visibility = p_options.get(SNAME("voxel_visibility"), true);
+	next.contact_shadows = p_options.get(SNAME("contact_shadows"), true);
+	next.far_leaf_cutout = p_options.get(SNAME("far_leaf_cutout"), true);
+	next.capsule_shadows = p_options.get(SNAME("capsule_shadows"), true);
+	if (p_options.has(SNAME("world_reflections"))) {
+		next.world_reflections = bool(p_options[SNAME("world_reflections")]);
+	}
+	next.screen_quality = CLAMP(int(p_options.get(SNAME("screen_quality"), 1)), 0, 2);
+	next.world_rays = int(p_options.get(SNAME("world_rays"), 0));
+	ERR_FAIL_COND(next.world_rays != 0 && next.world_rays != 32 && next.world_rays != 64);
+	next.world_refresh_frames = CLAMP(int(p_options.get(SNAME("world_refresh_frames"), 8)), 1, 64);
+	next.cascade_distribution = CLAMP(int(p_options.get(SNAME("cascade_distribution"), -1)), -1, 2);
+	const UnifiedLighting &prev = env->unified_lighting;
+	if (prev.directional_shadows != next.directional_shadows || prev.local_shadows != next.local_shadows ||
+			prev.area_shadows != next.area_shadows || prev.sky_reflections != next.sky_reflections ||
+			prev.local_reflections != next.local_reflections || prev.screen_ao != next.screen_ao ||
+			prev.screen_bounce != next.screen_bounce || prev.screen_bent_normal != next.screen_bent_normal ||
+			prev.spatial_filter != next.spatial_filter || prev.temporal_filter != next.temporal_filter ||
+			prev.world_bounce != next.world_bounce || prev.voxel_visibility != next.voxel_visibility ||
+			prev.contact_shadows != next.contact_shadows || prev.far_leaf_cutout != next.far_leaf_cutout ||
+			prev.capsule_shadows != next.capsule_shadows || prev.world_reflections != next.world_reflections ||
+			prev.screen_quality != next.screen_quality || prev.world_rays != next.world_rays ||
+			prev.world_refresh_frames != next.world_refresh_frames || prev.cascade_distribution != next.cascade_distribution) {
+		env->unified_lighting = next;
+		RendererUtilities::bump_gi_scene_mutation_epoch();
+	}
+}
 
 void RendererEnvironmentStorage::environment_set_ssao(RID p_env, bool p_enable, float p_radius, float p_intensity, float p_power, float p_detail, float p_horizon, float p_sharpness, float p_light_affect, float p_ao_channel_affect) {
 	Environment *env = environment_owner.get_or_null(p_env);

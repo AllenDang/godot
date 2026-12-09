@@ -1,0 +1,209 @@
+/**************************************************************************/
+/*  realtime_hybrid_gi.h                                                  */
+/**************************************************************************/
+/*                         This file is part of:                          */
+/*                             GODOT ENGINE                               */
+/*                        https://godotengine.org                         */
+/**************************************************************************/
+/* Copyright (c) 2014-present Godot Engine contributors (see AUTHORS.md). */
+/* Copyright (c) 2007-2014 Juan Linietsky, Ariel Manzur.                  */
+/*                                                                        */
+/* Permission is hereby granted, free of charge, to any person obtaining  */
+/* a copy of this software and associated documentation files (the        */
+/* "Software"), to deal in the Software without restriction, including    */
+/* without limitation the rights to use, copy, modify, merge, publish,    */
+/* distribute, sublicense, and/or sell copies of the Software, and to     */
+/* permit persons to whom the Software is furnished to do so, subject to  */
+/* the following conditions:                                              */
+/*                                                                        */
+/* The above copyright notice and this permission notice shall be         */
+/* included in all copies or substantial portions of the Software.        */
+/*                                                                        */
+/* THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND,        */
+/* EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF     */
+/* MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. */
+/* IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY   */
+/* CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT,   */
+/* TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE      */
+/* SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.                 */
+/**************************************************************************/
+
+#pragma once
+
+#include "core/math/projection.h"
+#include "core/math/transform_3d.h"
+#include "servers/rendering/renderer_rd/ange_unified/ange_unified_types.h"
+#include "servers/rendering/renderer_rd/shaders/ange_unified/gi_hiz_pyramid.glsl.gen.h"
+#include "servers/rendering/renderer_rd/shaders/ange_unified/gi_probe_update.glsl.gen.h"
+#include "servers/rendering/renderer_rd/shaders/ange_unified/gi_screen_denoise.glsl.gen.h"
+#include "servers/rendering/renderer_rd/shaders/ange_unified/gi_screen_guide.glsl.gen.h"
+#include "servers/rendering/renderer_rd/shaders/ange_unified/gi_screen_probes.glsl.gen.h"
+#include "servers/rendering/renderer_rd/storage_rd/render_scene_buffers_rd.h"
+#include "servers/rendering/storage/environment_storage.h"
+
+namespace RendererSceneRenderImplementation {
+
+// Per render buffer: raster camera for the pending input and for the last filtered output.
+struct ScreenGIHistory {
+	Projection projection;
+	Transform3D camera;
+	Vector2 color_uv_offset;
+	float luminance_multiplier = 1.0f;
+	Projection filtered_projection;
+	Transform3D filtered_camera;
+	uint32_t ping = 0;
+	uint32_t filter_signature = 0;
+	bool valid = false;
+
+	// Per-render-buffer cached textures, mip slices, extents, and UniformSetCacheRD handles
+	// so steady frames avoid RenderSceneBuffersRD HashMap lookups and Vector<RID> heap allocations.
+	struct CachedResources {
+		Size2i half_size;
+		int levels = 0;
+		bool use_guide = false;
+		bool radiance = false;
+		bool screen_trace = false;
+		bool ao_only = false;
+		bool filter = false;
+		bool populated = false;
+
+		Size2i mip_extents[5];
+		RID depth_tex[2];
+		RID depth_mip[2][5];
+		RID radiance_tex;
+		RID radiance_mip[5];
+		RID guide_tex;
+		RID guide_mip[5];
+		RID raw_gi_tex;
+		RID raw_bent_tex;
+		RID filtered_gi_tex[2];
+		RID filtered_bent_tex[2];
+
+		RID guide_uset[2][5];
+		RID screen_uset[2];
+		RID denoise_uset[2];
+		struct PyramidEntry {
+			RID src_z;
+			RID src_color;
+			RID uset;
+		};
+		PyramidEntry pyramid_l0[2][2];
+		uint8_t pyramid_l0_next[2] = {};
+		RID pyramid_uset[2][5];
+
+		void clear() {
+			*this = CachedResources();
+		}
+	} cache;
+};
+
+struct ScreenGITextures {
+	RID short_range;
+	RID bent_normal;
+	RID linear_depth;
+	RID radiance;
+};
+
+// 100% Zero-Bake Real-Time Hybrid Global Illumination:
+//   Layer 1: 3-Cascade 32x16x32 Toroidal World Radiance Clipmap (1m / 4m / 16m)
+//            fed by a 128x128 Directional RSM + Lit Screen Surfels + Multi-Bounce Feedback
+//   Layer 2: Half-resolution GT-SSILVB, bent normals and depth-guided reconstruction.
+class RealtimeHybridGI {
+private:
+	RID irradiance_l0_ping[2]; // 32 x 16 x 96 RGBA16F
+	RID direction_l1_tex; // 32 x 16 x 96 RGBA8_SNORM
+	uint32_t current_ping = 0;
+	bool history_valid = false;
+
+	// Lightweight 128x128 Directional Reflective Shadow Map (RSM)
+	RID rsm_flux_tex; // RGBA8_UNORM
+	RID rsm_normal_tex; // RGBA8_UNORM
+	RID rsm_depth_tex; // D16_UNORM / D32_SFLOAT
+	RID rsm_framebuffer;
+	Projection last_rsm_world_to_uv;
+	Projection last_rsm_uv_to_world;
+	Vector3 last_rsm_center;
+	Vector3 last_rsm_sun_dir;
+	Vector3 prev_probe_sun_dir;
+	uint64_t last_rsm_gi_epoch = 0;
+	bool rsm_valid = false;
+
+	Vector3 prev_cascade_origins[ANGE_GI_CASCADES];
+
+	GiProbeUpdateShaderRD probe_shader;
+	RID probe_shader_version;
+	RID probe_pipeline;
+	RID probe_params_ubo;
+
+	enum ScreenVariant {
+		SCREEN_FULL,
+		SCREEN_AO_ONLY,
+		SCREEN_WITH_GUIDE,
+		SCREEN_VARIANT_COUNT,
+	};
+
+	GiScreenGuideShaderRD guide_shader;
+	RID guide_version;
+	RID guide_pipeline;
+	GiHizPyramidShaderRD pyramid_shader;
+	RID pyramid_version;
+	RID pyramid_pipeline[5];
+	GiScreenDenoiseShaderRD denoise_shader;
+	RID denoise_version;
+	RID denoise_pipeline[SCREEN_VARIANT_COUNT];
+
+	GiScreenProbesShaderRD screen_shader;
+	RID screen_shader_version;
+	RID screen_pipeline[SCREEN_VARIANT_COUNT];
+	RID screen_params_ubo;
+
+	RID linear_sampler;
+	RID nearest_sampler;
+	RID fallback_white_2d;
+	RID fallback_bent;
+	struct ProbeUsetEntry {
+		RID prev_col;
+		RID prev_dep;
+		RID uset;
+	};
+	ProbeUsetEntry probe_uset_cache[2][2];
+	uint8_t probe_uset_next[2] = {};
+	bool initialized = false;
+
+public:
+	void initialize();
+	void free();
+
+	bool should_refresh_rsm(const Vector3 &p_cam_origin, const Vector3 &p_sun_dir, uint64_t p_frame) const;
+	void prepare_rsm_view(const Vector3 &p_cam_origin, const Vector3 &p_sun_dir, Projection &r_proj, Transform3D &r_xform);
+	void mark_rsm_rendered(const Vector3 &p_cam_origin, const Vector3 &p_sun_dir, const Projection &p_proj, const Transform3D &p_xform);
+	_FORCE_INLINE_ void invalidate_rsm() { rsm_valid = false; }
+
+	void update_world_and_screen_probes(
+			Ref<RenderSceneBuffersRD> p_rb,
+			const Transform3D &p_cam_transform,
+			const AABB &p_voxel_bounds,
+			ScreenGIHistory &r_screen_history,
+			const Vector3 &p_sun_dir,
+			const Color &p_sun_illuminance,
+			const Color &p_sky_zenith,
+			const Color &p_sky_ground,
+			const RendererEnvironmentStorage::UnifiedLighting &p_quality,
+			bool p_world_reflections,
+			bool p_enable_gi,
+			float p_ssao_radius,
+			float p_ssao_intensity,
+			RID p_prev_color_tex,
+			RID p_prev_depth_tex,
+			bool p_prev_frame_valid,
+			AngeUnifiedParamsUBO &r_ubo,
+			ScreenGITextures &r_screen);
+
+	_FORCE_INLINE_ RID get_rsm_framebuffer() const { return rsm_framebuffer; }
+	_FORCE_INLINE_ RID get_irradiance_l0_texture() const { return irradiance_l0_ping[current_ping]; }
+	_FORCE_INLINE_ RID get_direction_l1_texture() const { return direction_l1_tex; }
+	_FORCE_INLINE_ RID get_fallback_screen_gi_texture() const { return fallback_white_2d; }
+	_FORCE_INLINE_ RID get_fallback_bent_texture() const { return fallback_bent; }
+};
+
+} // namespace RendererSceneRenderImplementation

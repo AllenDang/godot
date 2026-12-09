@@ -2916,6 +2916,9 @@
 		<member name="rendering/driver/threads/thread_model" type="int" setter="" getter="" default="1" experimental="This setting has several known bugs which can lead to crashing, especially when using particles or resizing the window. Not recommended for use in production at this stage.">
 			The thread model to use for rendering. Rendering on a thread may improve performance, but synchronizing to the main thread can cause a bit more jitter.
 		</member>
+		<member name="rendering/environment/defaults/ange_unified_tonemap_white" type="float" setter="" getter="" default="6.0">
+			The initial [member Environment.tonemap_white] on the ANGE Unified renderer. The HDR color buffer retains values above diffuse white. A value of [code]6.0[/code] reserves headroom for highlights at the SDR output. Explicit white points on environment resources take precedence. Changes take effect on restart.
+		</member>
 		<member name="rendering/environment/defaults/default_clear_color" type="Color" setter="" getter="" default="Color(0.3, 0.3, 0.3, 1)">
 			Default background clear color. Overridable per [Viewport] using its [Environment]. See [member Environment.background_mode] and [member Environment.background_color] in particular. To change this default color programmatically, use [method RenderingServer.set_default_clear_color].
 		</member>
@@ -3059,6 +3062,12 @@
 			If [code]true[/code], disables the threaded optimization feature from the NVIDIA drivers, which are known to cause stuttering in most OpenGL applications.
 			[b]Note:[/b] This setting only works on Windows, as threaded optimization is disabled by default on other platforms.
 		</member>
+		<member name="rendering/global_illumination/ange_unified/world_probe_ray_count" type="int" setter="" getter="" default="64">
+			Number of world-space directions integrated per diffuse probe by the ANGE Unified renderer. Use 32 to reduce world GI refresh time and visibility-cache memory, or 64 for finer angular sampling. Both settings accumulate four diffuse path lengths. Changes take effect on restart.
+		</member>
+		<member name="rendering/global_illumination/ange_unified/world_probe_ray_count.mobile" type="int" setter="" getter="" default="32">
+			Mobile override for [member rendering/global_illumination/ange_unified/world_probe_ray_count].
+		</member>
 		<member name="rendering/global_illumination/gi/use_half_resolution" type="bool" setter="" getter="" default="false" keywords="size">
 			If [code]true[/code], renders [VoxelGI] and SDFGI ([member Environment.sdfgi_enabled]) buffers at halved resolution (e.g. 960×540 when the viewport size is 1920×1080). This improves performance significantly when VoxelGI or SDFGI is enabled, at the cost of artifacts that may be visible on polygon edges. The loss in quality becomes less noticeable as the viewport resolution increases. [LightmapGI] rendering is not affected by this setting.
 			[b]Note:[/b] This property is only read when the project starts. To set half-resolution GI at run-time, call [method RenderingServer.gi_set_use_half_resolution] instead.
@@ -3142,9 +3151,18 @@
 		</member>
 		<member name="rendering/lights_and_shadows/directional_shadow/16_bits" type="bool" setter="" getter="" default="true">
 			Use 16 bits for the directional shadow depth map. Enabling this results in shadows having less precision and may result in shadow acne, but can lead to performance improvements on some devices.
+			The ANGE Unified renderer uses a 32-bit floating-point directional shadow atlas.
+		</member>
+		<member name="rendering/lights_and_shadows/directional_shadow/ange_unified_near_first" type="bool" setter="" getter="" default="false">
+			If [code]true[/code], the ANGE Unified renderer distributes directional shadow cascades using an equal blend of linear and logarithmic view depths. This concentrates shadow texels near perspective cameras and may reduce detail farther away. The split depths are calculated for each view using the camera clipping planes and the light's shadow distance.
+			If [code]false[/code], the renderer uses the split offsets set on each [DirectionalLight3D]. Orthogonal cameras always use those offsets. This setting is independent of shadow atlas size and filter quality, and takes effect when the project starts.
+		</member>
+		<member name="rendering/lights_and_shadows/directional_shadow/ange_unified_sdsm" type="bool" setter="" getter="" default="false">
+			If enabled together with [member rendering/lights_and_shadows/directional_shadow/ange_unified_near_first], centered, single-view perspective cameras with four directional shadow cascades adapt the split depths to visible opaque receivers. The renderer periodically reads depth bounds asynchronously and stabilizes the cascade projections on a texel grid. Filtered hard shadows also reconstruct the edge along its tangent. The camera and light still determine the full shadow distance. Takes effect when the project starts.
 		</member>
 		<member name="rendering/lights_and_shadows/directional_shadow/size" type="int" setter="" getter="" default="4096">
 			The directional shadow's size in pixels. Higher values will result in sharper shadows, at the cost of performance. The value is rounded up to the nearest power of 2.
+			The ANGE Unified renderer uses a minimum size of 2048 for an enabled atlas. Directional lights and their cascades share this atlas.
 		</member>
 		<member name="rendering/lights_and_shadows/directional_shadow/size.mobile" type="int" setter="" getter="" default="2048">
 			Lower-end override for [member rendering/lights_and_shadows/directional_shadow/size] on mobile devices, due to performance concerns or driver support.
@@ -3275,6 +3293,9 @@
 		</member>
 		<member name="rendering/reflections/specular_occlusion/enabled" type="bool" setter="" getter="" default="true">
 			If [code]true[/code], reduces reflections based on ambient light.
+		</member>
+		<member name="rendering/reflections/world_space/enabled" type="bool" setter="" getter="" default="true">
+			Enables local reflections from the world-space GI volume in the ANGE Unified renderer. Smooth surfaces trace the reflected direction. Rough surfaces also use the volume’s cosine-weighted lighting and visibility. Authored [ReflectionProbe] coverage takes priority. Changes take effect on restart.
 		</member>
 		<member name="rendering/renderer/rendering_method" type="String" setter="" getter="" default="&quot;forward_plus&quot;">
 			Sets the renderer that will be used by the project. Options are:

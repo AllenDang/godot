@@ -159,7 +159,7 @@ void RendererViewport::_configure_3d_render_buffers(Viewport *p_viewport) {
 				WARN_PRINT_ONCE("Temporal and spatial upscaling are not supported in the Compatibility renderer. Falling back to bilinear scaling.");
 			}
 
-			if (scaling_3d_mode == RSE::VIEWPORT_SCALING_3D_MODE_FSR && OS::get_singleton()->get_current_rendering_method() == "mobile") {
+			if (scaling_3d_mode == RSE::VIEWPORT_SCALING_3D_MODE_FSR && (OS::get_singleton()->get_current_rendering_method() == "mobile" || OS::get_singleton()->get_current_rendering_method() == "ange_unified")) {
 				scaling_3d_mode = RSE::VIEWPORT_SCALING_3D_MODE_TAAU;
 				scaling_type = RSE::scaling_3d_mode_type(scaling_3d_mode);
 			}

@@ -194,6 +194,16 @@ private:
 
 			Mesh::Surface::Version *versions = nullptr; //allocated on demand
 			uint32_t version_count = 0;
+
+			struct VertexArrayCache {
+				uint64_t input_mask = 0;
+				uint32_t current_buffer = 0;
+				uint32_t previous_buffer = 0;
+				uint8_t flags = 0; // bit 0 = valid, bit 1 = motion_vectors, bit 2 = emulate_point_size
+				RID vertex_array;
+				RD::VertexFormatID vertex_format = -1;
+			};
+			mutable VertexArrayCache va_cache[2];
 		};
 		LocalVector<Surface> surfaces;
 		LocalVector<float> blend_weights;
@@ -552,6 +562,16 @@ public:
 		// Using the previous buffer is only allowed if the surface was updated this frame and motion vectors are required.
 		uint32_t previous_buffer = p_input_motion_vectors && (RSG::rasterizer->get_frame_number() == mis->last_change) ? mis->previous_buffer : current_buffer;
 
+		const uint8_t va_flags = 1u | (p_input_motion_vectors ? 2u : 0u) | (p_point_size_emulated ? 4u : 0u);
+		for (uint32_t c = 0; c < 2; c++) {
+			const MeshInstance::Surface::VertexArrayCache &vac = mis->va_cache[c];
+			if (likely(vac.flags == va_flags && vac.input_mask == p_input_mask && vac.current_buffer == current_buffer && vac.previous_buffer == previous_buffer)) {
+				r_vertex_format = vac.vertex_format;
+				r_vertex_array_rd = vac.vertex_array;
+				return;
+			}
+		}
+
 		s->version_lock.lock();
 
 		//there will never be more than, at much, 3 or 4 versions, so iterating is the fastest way
@@ -570,6 +590,8 @@ public:
 			//we have this version, hooray
 			r_vertex_format = mis->versions[i].vertex_format;
 			r_vertex_array_rd = mis->versions[i].vertex_array;
+			mis->va_cache[1] = mis->va_cache[0];
+			mis->va_cache[0] = { p_input_mask, current_buffer, previous_buffer, va_flags, r_vertex_array_rd, r_vertex_format };
 			s->version_lock.unlock();
 			return;
 		}
@@ -582,6 +604,8 @@ public:
 
 		r_vertex_format = mis->versions[version].vertex_format;
 		r_vertex_array_rd = mis->versions[version].vertex_array;
+		mis->va_cache[1] = mis->va_cache[0];
+		mis->va_cache[0] = { p_input_mask, current_buffer, previous_buffer, va_flags, r_vertex_array_rd, r_vertex_format };
 
 		s->version_lock.unlock();
 	}

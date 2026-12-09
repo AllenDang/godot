@@ -342,8 +342,7 @@ RDD::TextureID RenderingDeviceDriverMetal::texture_create(const TextureFormat &p
 					TEXTURE_USAGE_CPU_READ_BIT | TEXTURE_USAGE_CAN_COPY_FROM_BIT | TEXTURE_USAGE_CAN_UPDATE_BIT | TEXTURE_USAGE_CAN_COPY_TO_BIT);
 	const bool input_without_fbfetch = (p_format.usage_bits & TEXTURE_USAGE_INPUT_ATTACHMENT_BIT) && !fbfetch_enabled;
 	if (supports_memoryless && (p_format.usage_bits & TEXTURE_USAGE_TRANSIENT_BIT) && !external_non_tile_usage && !input_without_fbfetch) {
-		options = base_hazard_tracking | MTL::ResourceStorageModeMemoryless;
-		desc->setStorageMode(MTL::StorageModeMemoryless);
+		options = base_hazard_tracking;
 		is_memoryless = true;
 	} else {
 		options = base_hazard_tracking | MTL::ResourceCPUCacheModeDefaultCache;
@@ -359,6 +358,11 @@ RDD::TextureID RenderingDeviceDriverMetal::texture_create(const TextureFormat &p
 		}
 	}
 	desc->setResourceOptions(options);
+	if (is_memoryless) {
+		// The bundled metal-cpp aliases ResourceStorageModeMemoryless to Private.
+		// Set the typed property last so the combined options cannot overwrite it.
+		desc->setStorageMode(MTL::StorageModeMemoryless);
+	}
 
 	MTL::TextureUsage usage = desc->usage();
 	if (p_format.usage_bits & TEXTURE_USAGE_SAMPLING_BIT) {
@@ -2206,15 +2210,11 @@ std::shared_ptr<MDLibrary> RenderingDeviceDriverMetal::_get_or_create_remapped_f
 		return p_shader->frag;
 	}
 
-	size_t frag_pos = src.find("\nfragment ");
+	// SPIRV-Cross puts color outputs in a struct before main0 and framebuffer
+	// fetch inputs in its parameters. Stage attributes can precede "fragment".
+	size_t frag_pos = src.find(" main0(");
 	if (frag_pos == std::string::npos) {
-		if (src.rfind("fragment ", 0) == 0) {
-			frag_pos = 0;
-		} else {
-			frag_pos = src.size();
-		}
-	} else {
-		frag_pos += 1; // Point to 'f' in "fragment ".
+		frag_pos = src.size();
 	}
 
 	auto remap_section = [](const std::string &p_str, size_t p_begin, size_t p_end, const uint32_t *p_slots, uint32_t p_count) -> std::string {

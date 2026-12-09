@@ -89,8 +89,8 @@ FloraTileVisPassConfig FloraTileVis::prepare_pass(
 
 	const int vis_att = textures.size();
 	textures.push_back(vis_tex);
-	cfg.clear_colors.push_back(Color(0, 0, 0, 0)); // R32_UINT clears to 0u
-	cfg.clear_flags |= (RD::DRAW_CLEAR_COLOR_0 << next_color_idx);
+	cfg.clear_colors.push_back(Color(0, 0, 0, 0)); // R32_UINT clears to 0u when desktop compute reads full screen
+	cfg.clear_flags |= desktop_compute ? (RD::DRAW_CLEAR_COLOR_0 << next_color_idx) : (RD::DRAW_IGNORE_COLOR_0 << next_color_idx);
 	next_color_idx++;
 
 	int vel_att = -1;
@@ -134,6 +134,7 @@ FloraTileVisPassConfig FloraTileVis::prepare_pass(
 				post_target_att = textures.size();
 				textures.push_back(target_buf);
 				cfg.clear_colors.push_back(Color(0, 0, 0, 0));
+				cfg.clear_flags |= (RD::DRAW_IGNORE_COLOR_0 << next_color_idx);
 				next_color_idx++;
 			}
 		}

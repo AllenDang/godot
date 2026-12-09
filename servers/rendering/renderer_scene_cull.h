@@ -156,40 +156,80 @@ public:
 	};
 
 	struct Frustum {
-		Vector<Plane> planes;
-		Vector<PlaneSign> plane_signs;
-		const Plane *planes_ptr;
-		const PlaneSign *plane_signs_ptr;
-		uint32_t plane_count;
+		static constexpr uint32_t INLINE_CAPACITY = 12;
+		Plane inline_planes[INLINE_CAPACITY];
+		PlaneSign inline_plane_signs[INLINE_CAPACITY];
+		LocalVector<Plane> overflow_planes;
+		LocalVector<PlaneSign> overflow_plane_signs;
+		const Plane *planes_ptr = nullptr;
+		const PlaneSign *plane_signs_ptr = nullptr;
+		uint32_t plane_count = 0;
 
-		_ALWAYS_INLINE_ Frustum() {}
-		_ALWAYS_INLINE_ Frustum(const Frustum &p_frustum) {
-			planes = p_frustum.planes;
-			plane_signs = p_frustum.plane_signs;
-
-			planes_ptr = planes.ptr();
-			plane_signs_ptr = plane_signs.ptr();
-			plane_count = p_frustum.plane_count;
-		}
-		_ALWAYS_INLINE_ void operator=(const Frustum &p_frustum) {
-			planes = p_frustum.planes;
-			plane_signs = p_frustum.plane_signs;
-
-			planes_ptr = planes.ptr();
-			plane_signs_ptr = plane_signs.ptr();
-			plane_count = p_frustum.plane_count;
-		}
-		_ALWAYS_INLINE_ Frustum(const Vector<Plane> &p_planes) {
-			planes = p_planes;
-			planes_ptr = planes.ptrw();
-			plane_count = planes.size();
-			for (int i = 0; i < planes.size(); i++) {
-				PlaneSign ps(p_planes[i]);
-				plane_signs.push_back(ps);
+		_ALWAYS_INLINE_ void _sync_ptrs() {
+			if (plane_count <= INLINE_CAPACITY) {
+				planes_ptr = inline_planes;
+				plane_signs_ptr = inline_plane_signs;
+			} else {
+				planes_ptr = overflow_planes.ptr();
+				plane_signs_ptr = overflow_plane_signs.ptr();
 			}
-
-			plane_signs_ptr = plane_signs.ptr();
 		}
+
+		_ALWAYS_INLINE_ Frustum() {
+			planes_ptr = inline_planes;
+			plane_signs_ptr = inline_plane_signs;
+		}
+		_ALWAYS_INLINE_ Frustum(const Frustum &p_frustum) {
+			plane_count = p_frustum.plane_count;
+			if (plane_count <= INLINE_CAPACITY) {
+				for (uint32_t i = 0; i < plane_count; i++) {
+					inline_planes[i] = p_frustum.inline_planes[i];
+					inline_plane_signs[i] = p_frustum.inline_plane_signs[i];
+				}
+			} else {
+				overflow_planes = p_frustum.overflow_planes;
+				overflow_plane_signs = p_frustum.overflow_plane_signs;
+			}
+			_sync_ptrs();
+		}
+		_ALWAYS_INLINE_ Frustum &operator=(const Frustum &p_frustum) {
+			if (this == &p_frustum) {
+				return *this;
+			}
+			plane_count = p_frustum.plane_count;
+			if (plane_count <= INLINE_CAPACITY) {
+				overflow_planes.clear();
+				overflow_plane_signs.clear();
+				for (uint32_t i = 0; i < plane_count; i++) {
+					inline_planes[i] = p_frustum.inline_planes[i];
+					inline_plane_signs[i] = p_frustum.inline_plane_signs[i];
+				}
+			} else {
+				overflow_planes = p_frustum.overflow_planes;
+				overflow_plane_signs = p_frustum.overflow_plane_signs;
+			}
+			_sync_ptrs();
+			return *this;
+		}
+		_ALWAYS_INLINE_ Frustum(const Plane *p_planes, uint32_t p_count) {
+			plane_count = p_count;
+			if (plane_count <= INLINE_CAPACITY) {
+				for (uint32_t i = 0; i < plane_count; i++) {
+					inline_planes[i] = p_planes[i];
+					inline_plane_signs[i] = PlaneSign(p_planes[i]);
+				}
+			} else {
+				overflow_planes.resize(plane_count);
+				overflow_plane_signs.resize(plane_count);
+				for (uint32_t i = 0; i < plane_count; i++) {
+					overflow_planes[i] = p_planes[i];
+					overflow_plane_signs[i] = PlaneSign(p_planes[i]);
+				}
+			}
+			_sync_ptrs();
+		}
+		_ALWAYS_INLINE_ Frustum(const Vector<Plane> &p_planes) :
+				Frustum(p_planes.ptr(), (uint32_t)p_planes.size()) {}
 	};
 
 	struct InstanceBounds {
@@ -361,6 +401,9 @@ public:
 	};
 
 	int indexer_update_iterations = 0;
+	bool unified_lighting = false;
+	bool directional_shadow_near_first = false;
+	bool directional_shadow_sdsm = false;
 
 	mutable RID_Owner<Scenario, true> scenario_owner;
 
@@ -898,6 +941,7 @@ public:
 			PagedArray<RenderGeometryInstance *> cascade_geometry_instances[RendererSceneRender::MAX_DIRECTIONAL_LIGHT_CASCADES];
 		} directional_shadows[RendererSceneRender::MAX_DIRECTIONAL_LIGHTS];
 
+		uint32_t world_region_layers = 0;
 		PagedArray<RenderGeometryInstance *> sdfgi_region_geometry_instances[SDFGI_MAX_CASCADES * SDFGI_MAX_REGIONS_PER_CASCADE];
 		PagedArray<RID> sdfgi_cascade_lights[SDFGI_MAX_CASCADES];
 
@@ -917,6 +961,7 @@ public:
 				}
 			}
 
+			world_region_layers = 0;
 			for (int i = 0; i < SDFGI_MAX_CASCADES * SDFGI_MAX_REGIONS_PER_CASCADE; i++) {
 				sdfgi_region_geometry_instances[i].clear();
 			}
@@ -942,6 +987,7 @@ public:
 				}
 			}
 
+			world_region_layers = 0;
 			for (int i = 0; i < SDFGI_MAX_CASCADES * SDFGI_MAX_REGIONS_PER_CASCADE; i++) {
 				sdfgi_region_geometry_instances[i].reset();
 			}
@@ -968,6 +1014,7 @@ public:
 				}
 			}
 
+			world_region_layers |= p_cull_result.world_region_layers;
 			for (int i = 0; i < SDFGI_MAX_CASCADES * SDFGI_MAX_REGIONS_PER_CASCADE; i++) {
 				sdfgi_region_geometry_instances[i].merge_unordered(p_cull_result.sdfgi_region_geometry_instances[i]);
 			}
@@ -1013,6 +1060,7 @@ public:
 	RendererSceneRender::RenderSDFGIUpdateData sdfgi_update_data;
 
 	uint32_t thread_cull_threshold = 200;
+	uint32_t cull_thread_count = 1;
 
 	mutable RID_Owner<Instance, true> instance_owner{ 65536, 4194304 };
 
@@ -1079,7 +1127,7 @@ public:
 	_FORCE_INLINE_ void _update_instance_lightmap_captures(Instance *p_instance) const;
 	void _unpair_instance(Instance *p_instance);
 
-	void _light_instance_setup_directional_shadow(int p_shadow_index, Instance *p_instance, const Transform3D p_cam_transform, const Projection &p_cam_projection, bool p_cam_orthogonal, bool p_cam_vaspect);
+	void _light_instance_setup_directional_shadow(int p_shadow_index, Instance *p_instance, const Transform3D p_cam_transform, const Projection &p_cam_projection, bool p_cam_orthogonal, bool p_cam_vaspect, bool p_near_first, const Vector2 *p_receiver_depths);
 
 	_FORCE_INLINE_ bool _light_instance_update_shadow(Instance *p_instance, const Transform3D p_cam_transform, const Projection &p_cam_projection, bool p_cam_orthogonal, bool p_cam_vaspect, RID p_shadow_atlas, Scenario *p_scenario, float p_screen_mesh_lod_threshold, uint32_t p_visible_layers = 0xFFFFFF);
 
@@ -1090,6 +1138,11 @@ public:
 		struct Shadow {
 			RID light_instance;
 			uint32_t caster_mask;
+			Vector3 axis_normals[6];
+			PlaneSign axis_signs[6];
+			real_t union_d[6] = {};
+			real_t cascade_d[RendererSceneRender::MAX_DIRECTIONAL_LIGHT_CASCADES][6] = {};
+			bool ortho_fast_valid = false;
 			struct Cascade {
 				Frustum frustum;
 
@@ -1114,6 +1167,7 @@ public:
 			AABB region_aabb[SDFGI_MAX_CASCADES * SDFGI_MAX_REGIONS_PER_CASCADE]; //max 3 regions per cascade
 			uint32_t region_cascade[SDFGI_MAX_CASCADES * SDFGI_MAX_REGIONS_PER_CASCADE]; //max 3 regions per cascade
 			uint32_t region_count = 0;
+			bool world_probe_region = false;
 
 			uint32_t cascade_light_index[SDFGI_MAX_CASCADES];
 			uint32_t cascade_light_count = 0;
@@ -1139,6 +1193,7 @@ public:
 	_FORCE_INLINE_ int _visibility_range_check(InstanceVisibilityData &r_vis_data, const Vector3 &p_camera_pos, uint64_t p_viewport_mask);
 
 	struct CullData {
+		bool local_reflections = true;
 		Cull *cull = nullptr;
 		Scenario *scenario = nullptr;
 		RID shadow_atlas;
@@ -1338,6 +1393,8 @@ public:
 	PASS1(environment_set_ssr_roughness_quality, RSE::EnvironmentSSRRoughnessQuality)
 
 	// SSAO
+	PASS1RC(Dictionary, environment_get_unified_lighting_state, RID)
+	PASS2(environment_set_unified_lighting, RID, const Dictionary &)
 	PASS10(environment_set_ssao, RID, bool, float, float, float, float, float, float, float, float)
 
 	PASS1RC(bool, environment_get_ssao_enabled, RID)

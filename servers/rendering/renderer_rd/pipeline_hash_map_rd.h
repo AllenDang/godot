@@ -33,9 +33,8 @@
 #include "core/object/worker_thread_pool.h"
 #include "core/os/mutex.h"
 #include "core/templates/hash_map.h"
+#include "core/templates/hash_set.h"
 #include "core/templates/local_vector.h"
-#include "core/templates/rb_map.h"
-#include "core/templates/rb_set.h"
 #include "core/templates/rid.h"
 #include "core/templates/vector.h"
 #include "servers/rendering/rendering_device.h"
@@ -50,12 +49,13 @@ private:
 	CreationFunction creation_function = nullptr;
 	Mutex *compilations_mutex = nullptr;
 	uint32_t *compilations = nullptr;
-	RBMap<uint32_t, RID> hash_map;
+	HashMap<uint32_t, RID> hash_map;
 	LocalVector<Pair<uint32_t, RID>> compiled_queue;
 	Mutex compiled_queue_mutex;
-	RBSet<uint32_t> compilation_set;
+	HashSet<uint32_t> compilation_set;
 	HashMap<uint32_t, WorkerThreadPool::TaskID> compilation_tasks;
 	Mutex local_mutex;
+	uint32_t clear_generation = 1;
 
 	bool _add_new_pipelines_to_map() {
 		thread_local Vector<uint32_t> hashes_added;
@@ -177,12 +177,12 @@ public:
 
 	// Retrieve a pipeline. It'll return an empty pipeline if it's not available yet, but it'll be guaranteed to succeed if 'wait for compilation' is true and stall as necessary. Source is just an optional number to aid debugging.
 	RID get_pipeline(const Key &p_key, uint32_t p_key_hash, bool p_wait_for_compilation, RSE::PipelineSource p_source) {
-		RBMap<uint32_t, RID>::Element *e = hash_map.find(p_key_hash);
+		const RID *e = hash_map.getptr(p_key_hash);
 
 		if (e == nullptr) {
 			// Check if there's any new pipelines that need to be added and try again. This method triggers a mutex lock.
 			if (_add_new_pipelines_to_map()) {
-				e = hash_map.find(p_key_hash);
+				e = hash_map.getptr(p_key_hash);
 			}
 		}
 
@@ -194,9 +194,9 @@ public:
 				wait_for_pipeline(p_key_hash);
 				_add_new_pipelines_to_map();
 
-				e = hash_map.find(p_key_hash);
+				e = hash_map.getptr(p_key_hash);
 				if (e != nullptr) {
-					return e->value();
+					return *e;
 				} else {
 					// Pipeline could not be compiled due to an internal error. Store an empty RID so compilation is not attempted again.
 					hash_map[p_key_hash] = RID();
@@ -206,7 +206,7 @@ public:
 				return RID();
 			}
 		} else {
-			return e->value();
+			return *e;
 		}
 	}
 
@@ -221,6 +221,11 @@ public:
 
 		hash_map.clear();
 		compilation_set.clear();
+		clear_generation++;
+	}
+
+	_FORCE_INLINE_ uint32_t get_clear_generation() const {
+		return clear_generation;
 	}
 
 	// Set the external pipeline compilations array to increase the counters on every time a pipeline is compiled.
