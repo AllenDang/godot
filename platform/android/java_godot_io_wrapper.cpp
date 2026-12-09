@@ -63,7 +63,15 @@ GodotIOJavaWrapper::GodotIOJavaWrapper(JNIEnv *p_env, jobject p_godot_io_instanc
 		_get_screen_DPI = p_env->GetMethodID(cls, "getScreenDPI", "()I");
 		_get_scaled_density = p_env->GetMethodID(cls, "getScaledDensity", "()F");
 		_is_hdr10_supported = p_env->GetMethodID(cls, "isHdr10Supported", "()Z");
+		if (p_env->ExceptionCheck()) {
+			p_env->ExceptionClear();
+			_is_hdr10_supported = nullptr;
+		}
 		_get_hdr10_peak_luminance = p_env->GetMethodID(cls, "getHdr10PeakLuminance", "()F");
+		if (p_env->ExceptionCheck()) {
+			p_env->ExceptionClear();
+			_get_hdr10_peak_luminance = nullptr;
+		}
 		_get_screen_refresh_rate = p_env->GetMethodID(cls, "getScreenRefreshRate", "(D)D");
 		_get_unique_id = p_env->GetMethodID(cls, "getUniqueID", "()Ljava/lang/String;");
 		_show_keyboard = p_env->GetMethodID(cls, "showKeyboard", "(Ljava/lang/String;IIII)V");
