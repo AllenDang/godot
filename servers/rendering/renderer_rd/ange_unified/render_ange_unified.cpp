@@ -1,6 +1,32 @@
 /**************************************************************************/
 /*  render_ange_unified.cpp                                               */
 /**************************************************************************/
+/*                         This file is part of:                          */
+/*                             GODOT ENGINE                               */
+/*                        https://godotengine.org                         */
+/**************************************************************************/
+/* Copyright (c) 2014-present Godot Engine contributors (see AUTHORS.md). */
+/* Copyright (c) 2007-2014 Juan Linietsky, Ariel Manzur.                  */
+/*                                                                        */
+/* Permission is hereby granted, free of charge, to any person obtaining  */
+/* a copy of this software and associated documentation files (the        */
+/* "Software"), to deal in the Software without restriction, including    */
+/* without limitation the rights to use, copy, modify, merge, publish,    */
+/* distribute, sublicense, and/or sell copies of the Software, and to     */
+/* permit persons to whom the Software is furnished to do so, subject to  */
+/* the following conditions:                                              */
+/*                                                                        */
+/* The above copyright notice and this permission notice shall be         */
+/* included in all copies or substantial portions of the Software.        */
+/*                                                                        */
+/* THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND,        */
+/* EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF     */
+/* MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. */
+/* IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY   */
+/* CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT,   */
+/* TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE      */
+/* SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.                 */
+/**************************************************************************/
 
 #include "render_ange_unified.h"
 
@@ -8,6 +34,7 @@
 #include "core/object/callable_mp.h"
 #include "core/os/os.h"
 #include "servers/rendering/renderer_rd/effects/exposure_histogram.h"
+#include "servers/rendering/renderer_rd/forward_mobile/flora_tile_vis.h"
 #include "servers/rendering/renderer_rd/framebuffer_cache_rd.h"
 #include "servers/rendering/renderer_rd/storage_rd/light_storage.h"
 #include "servers/rendering/renderer_rd/storage_rd/mesh_storage.h"
@@ -19,7 +46,7 @@
 #include "servers/rendering/storage/environment_storage.h"
 #include "servers/rendering/storage/ltc_lut.gen.h"
 
-#include "modules/modules_enabled.gen.h"
+#include "modules/modules_enabled.gen.h" // IWYU pragma: keep
 #ifdef MODULE_TEXTURE_STREAMING_ENABLED
 #include "modules/texture_streaming/texture_streaming.h"
 #endif
@@ -984,7 +1011,7 @@ void RenderAngeUnified::_build_base_render_pass_uset_key(RenderPassUsetKey &r_ke
 		scene_state.instance_buffer[p_render_list].prepare_for_upload();
 	}
 
-	memset(&r_key, 0, sizeof(r_key));
+	r_key = RenderPassUsetKey{};
 	r_key.pre_exposure = RendererRD::ExposureHistogram::shading_texture(
 			p_render_data && !p_voxel_capture && p_render_data->reflection_probe.is_null() ? rb : Ref<RenderSceneBuffersRD>());
 	r_key.shader_rd = p_shader_rd;
@@ -1395,7 +1422,6 @@ AABB RenderAngeUnified::get_world_probe_region(const Ref<RenderSceneBuffers> &p_
 
 void RenderAngeUnified::_render_scene_shadows(RenderDataRD *p_render_data, RID p_primary_sun, const Vector3 &p_sun_direction) {
 	auto *light_storage = RendererRD::LightStorage::get_singleton();
-	RD *rd = RD::get_singleton();
 	const Transform3D &cam_xform = p_render_data->scene_data->cam_transform;
 	// 3. Partition & Render Frustum-Fitted D32_SFLOAT Directional PSSM Cascades + Local Shadows + 128x128 RSM:
 	p_render_data->cube_shadows.clear();
@@ -1415,13 +1441,13 @@ void RenderAngeUnified::_render_scene_shadows(RenderDataRD *p_render_data, RID p
 			if (li == p_primary_sun) {
 				const auto &src_arr = p_render_data->render_shadows[i].instances;
 				for (uint32_t j = 0; j < src_arr.size(); j++) {
-					GeometryInstanceAngeUnified *gi = static_cast<GeometryInstanceAngeUnified *>(src_arr[j]);
-					if (gi->pvsc_visit_tag == visit_tag) {
+					GeometryInstanceAngeUnified *inst = static_cast<GeometryInstanceAngeUnified *>(src_arr[j]);
+					if (inst->pvsc_visit_tag == visit_tag) {
 						continue;
 					}
-					gi->pvsc_visit_tag = visit_tag;
-					if (!gi->data->skeleton.is_valid()) {
-						dir_casters_static.push_back(gi);
+					inst->pvsc_visit_tag = visit_tag;
+					if (!inst->data->skeleton.is_valid()) {
+						dir_casters_static.push_back(inst);
 					}
 				}
 			}
@@ -1470,9 +1496,9 @@ void RenderAngeUnified::_render_scene_shadows(RenderDataRD *p_render_data, RID p
 			page_instances.clear();
 			const AABB rsm_box(cam_xform.origin - Vector3(64, 64, 64), Vector3(128, 128, 128));
 			for (uint32_t k = 0; k < dir_casters_static.size(); k++) {
-				GeometryInstanceAngeUnified *gi = static_cast<GeometryInstanceAngeUnified *>(dir_casters_static[k]);
-				if (rsm_box.intersects(gi->transformed_aabb)) {
-					page_instances.push_back(gi);
+				GeometryInstanceAngeUnified *inst = static_cast<GeometryInstanceAngeUnified *>(dir_casters_static[k]);
+				if (rsm_box.intersects(inst->transformed_aabb)) {
+					page_instances.push_back(inst);
 				}
 			}
 			_render_shadow_append(
@@ -1514,7 +1540,6 @@ void RenderAngeUnified::_render_scene_shadows(RenderDataRD *p_render_data, RID p
 
 RenderAngeUnified::TileLightFeatures RenderAngeUnified::_build_unified_lighting_and_shadows(RenderDataRD *p_render_data, Ref<RenderBufferDataAngeUnified> p_rb_data, bool p_is_reflection_probe, const Color &p_default_bg_color, const Color &p_flat_reflection) {
 	RendererRD::LightStorage *light_storage = RendererRD::LightStorage::get_singleton();
-	RD *rd = RD::get_singleton();
 	const uint64_t frame = RSG::rasterizer->get_frame_number();
 
 	const auto quality = RendererEnvironmentStorage::get_singleton()->environment_get_unified_lighting(p_render_data->environment);
@@ -3589,8 +3614,8 @@ void RenderAngeUnified::_render_list_template(RenderingDevice::DrawListID p_draw
 	bool should_request_redraw = false;
 
 	SceneShaderAngeUnified::ShaderData *prev_shader = nullptr;
-	SceneShaderAngeUnified::ShaderData::PipelineKey pipeline_key;
-	SceneShaderAngeUnified::ShaderData::PipelineKey prev_pipeline_key;
+	SceneShaderAngeUnified::ShaderData::PipelineKey pipeline_key = {};
+	SceneShaderAngeUnified::ShaderData::PipelineKey prev_pipeline_key = {};
 	bool prev_pipeline_valid = false;
 	uint32_t prev_pipeline_hash = 0;
 

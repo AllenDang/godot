@@ -1,7 +1,7 @@
 // Zero-Bake Real-Time Hybrid GI + Multi-Bounce Colored AO + Bent-Normal Specular Occlusion + Kulla-Conty GGX
 
 // Activision Multi-Bounce Colored Ambient Occlusion (Jimenez et al., SIGGRAPH 2016):
-// Prevents muddy grey/black creases by simulating warm inter-reflection tinted by surface Albedo.
+// Prevents muddy gray/black creases by simulating warm inter-reflection tinted by surface Albedo.
 vec3 ange_multi_bounce_ao(float visibility, vec3 surface_albedo) {
 	vec3 a = 2.0404 * surface_albedo - 0.3324;
 	vec3 b = -4.7951 * surface_albedo + 0.6417;
@@ -170,7 +170,8 @@ vec4 ange_sample_screen_gi_bilateral_clip(vec3 world_pos, vec4 clip, out vec4 be
 	// Fetch the same clamped 2x2 footprint as four texelFetch calls; the address
 	// is between texel centers so hardware subtexel rounding cannot select the next block.
 	vec4 depths = textureGather(sampler2D(gi_screen_linear_depth, SAMPLER_NEAREST_CLAMP),
-			(vec2(base) + 1.0) * inv_fsize, 0).wzxy;
+			(vec2(base) + 1.0) * inv_fsize, 0)
+						  .wzxy;
 	vec4 dz_abs = abs(depths - expected);
 	float inv_exp = 1.0 / max(expected, 1e-5);
 	float edge_conf = smoothstep(0.0, 2.0, min(edge.x * fsize.x, edge.y * fsize.y));

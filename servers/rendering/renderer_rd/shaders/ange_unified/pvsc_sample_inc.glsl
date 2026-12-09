@@ -110,7 +110,7 @@ float ange_sample_directional_pcss(
 	float sa = pcss_cs.y;
 	mat2 rot = mat2(vec2(ca, -sa), vec2(sa, ca));
 
-	// uv_scale converts metres to atlas UV, including the cascade tile scale.
+	// uv_scale converts meters to atlas UV, including the cascade tile scale.
 	// Limit the angular search footprint to the existing mobile sampling budget.
 	vec2 search_uv = min(abs(uv_scale) * max(z_range, 0.0) * cone_radius, px_size * 7.4);
 	vec2 sr0 = rot[0] * search_uv;
@@ -118,15 +118,15 @@ float ange_sample_directional_pcss(
 	float blocker_sum = 0.0;
 	float blocker_cnt = 0.0;
 	float depth_eps = depth + 1e-5;
-#define ANGE_BLOCKER_TAP(m_uv)                                                                   \
-	{                                                                                            \
-		float db = textureLod(sampler2D(shadow_tex, SAMPLER_NEAREST_CLAMP),                      \
-				clamp((m_uv), tile_min, tile_max), 0.0)                                          \
-						   .r;                                                                   \
-		if (db > depth_eps) {                                                                    \
-			blocker_sum += db;                                                                   \
-			blocker_cnt += 1.0;                                                                  \
-		}                                                                                        \
+#define ANGE_BLOCKER_TAP(m_uv)                                              \
+	{                                                                       \
+		float db = textureLod(sampler2D(shadow_tex, SAMPLER_NEAREST_CLAMP), \
+				clamp((m_uv), tile_min, tile_max), 0.0)                     \
+						   .r;                                              \
+		if (db > depth_eps) {                                               \
+			blocker_sum += db;                                              \
+			blocker_cnt += 1.0;                                             \
+		}                                                                   \
 	}
 	ANGE_BLOCKER_TAP(pos)
 	// 12-tap blocker disk is 6 antipodal pairs around pos: inner ring (+/-0.42*sr0, +/-0.42*sr1)
@@ -186,10 +186,10 @@ float ange_eval_directional_pssm_shadow(uint i, vec3 vertex, vec3 bias_normal, f
 	vec3 base_normal_bias = bias_normal * (1.0 - max(0.0, dot(light_dir, -bias_normal)));
 	base_normal_bias -= light_dir * dot(light_dir, base_normal_bias);
 
-#define ANGE_PSSM_BIAS(m_var, m_idx)                                                               \
-	{                                                                                              \
-		m_var.xyz += base_normal_bias * directional_lights.data[i].shadow_normal_bias[m_idx] +     \
-				light_dir * directional_lights.data[i].shadow_bias[m_idx];                         \
+#define ANGE_PSSM_BIAS(m_var, m_idx)                                                           \
+	{                                                                                          \
+		m_var.xyz += base_normal_bias * directional_lights.data[i].shadow_normal_bias[m_idx] + \
+				light_dir * directional_lights.data[i].shadow_bias[m_idx];                     \
 	}
 
 	// Directional shadow matrices are strictly orthographic (row 3 == (0,0,0,1)), so w == 1.0.

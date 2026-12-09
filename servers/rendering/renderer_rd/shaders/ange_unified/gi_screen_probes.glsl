@@ -158,7 +158,7 @@ void main() {
 #endif
 	bool ortho = params.proj[2][3] == 0.0;
 	hvec3 view = ortho ? hvec3(0.0, 0.0, 1.0) : hvec3(normalize(-center));
-	// Signed UV per view-space metre, including Vulkan's Y flip.
+	// Signed UV per view-space meter, including Vulkan's Y flip.
 	vec2 uv_per_meter = 0.5 * vec2(params.proj[0][0], params.proj[1][1]) / (ortho ? 1.0 : depth);
 	float radius = params.radius;
 	float radius2 = radius * radius;

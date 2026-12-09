@@ -15,10 +15,22 @@ layout(local_size_x = 4, local_size_y = 4, local_size_z = 4) in;
 layout(set = 0, binding = 2) uniform sampler3D lit_faces;
 layout(set = 0, binding = 3, rgba16f) uniform image3D probe_lobes;
 
-layout(set = 0, binding = 4, std430) restrict readonly buffer Boundary { SkyRay rays[]; } boundary;
-layout(set = 0, binding = 5, std430) restrict readonly buffer RayHits { uint texels[]; } hits;
+layout(set = 0, binding = 4, std430) restrict readonly buffer Boundary {
+	SkyRay rays[];
+}
+boundary;
+layout(set = 0, binding = 5, std430) restrict readonly buffer RayHits {
+	uint texels[];
+}
+hits;
 layout(set = 0, binding = 6, rgba16f) uniform writeonly image3D next_incident;
-layout(push_constant, std430) uniform Gather { uint first; uint last; uint z_offset; uint pad; } pc;
+layout(push_constant, std430) uniform Gather {
+	uint first;
+	uint last;
+	uint z_offset;
+	uint pad;
+}
+pc;
 
 const uint ESCAPE = 0xffffffffu;
 const uint BACKFACE = 0xfffffffeu;

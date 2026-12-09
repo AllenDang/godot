@@ -12,9 +12,21 @@
 #include "gi_voxel_directions_inc.glsl"
 
 layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
-layout(set = 0, binding = 4, std430) restrict readonly buffer Boundary { SkyRay rays[]; } boundary;
-layout(set = 0, binding = 5, std430) restrict writeonly buffer RayHits { uint texels[]; } hits;
-layout(push_constant, std430) uniform Gather { uint first; uint last; uint z_offset; uint pad; } pc;
+layout(set = 0, binding = 4, std430) restrict readonly buffer Boundary {
+	SkyRay rays[];
+}
+boundary;
+layout(set = 0, binding = 5, std430) restrict writeonly buffer RayHits {
+	uint texels[];
+}
+hits;
+layout(push_constant, std430) uniform Gather {
+	uint first;
+	uint last;
+	uint z_offset;
+	uint pad;
+}
+pc;
 
 const uint ESCAPE = 0xffffffffu;
 const uint BACKFACE = 0xfffffffeu;

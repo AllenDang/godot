@@ -539,7 +539,7 @@ bool AerialPerspective::render_view(const RenderDataRD *p_data, Ref<View> view, 
 		env->medium_buffer_revision = 0;
 	} else
 #endif
-	if (env->medium_buffer.is_null()) {
+			if (env->medium_buffer.is_null()) {
 		env->medium_buffer = rd->uniform_buffer_create(sizeof(env->medium), Span<uint8_t>(reinterpret_cast<uint8_t *>(env->medium), sizeof(env->medium)));
 		env->medium_buffer_revision = env->revision;
 	} else if (env->medium_buffer_revision != env->revision) {

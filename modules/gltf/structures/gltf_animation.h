@@ -65,10 +65,19 @@ public:
 		Vector<Channel<real_t>> weight_tracks;
 	};
 
+	struct ACLData {
+		PackedByteArray bytes;
+		float sample_rate = 0.0f;
+		float duration = 0.0f;
+		Vector<int> node_indices;
+		Vector<uint8_t> channel_masks;
+	};
+
 	String original_name;
 	bool loop = false;
 	HashMap<int, NodeTrack> node_tracks;
 	HashMap<String, Channel<Variant>> pointer_tracks;
+	ACLData acl_data;
 	Dictionary additional_data;
 
 public:

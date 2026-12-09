@@ -283,6 +283,13 @@
 				Call this after [method set_flora_pass_callbacks], which clears this callback. Pass an empty [Callable] to use the regular resolve order.
 			</description>
 		</method>
+		<method name="set_flora_has_translucent">
+			<return type="void" />
+			<param index="0" name="has_translucent" type="bool" />
+			<description>
+				Marks whether the active flora scene includes translucent geometry requiring a translucent flora pass.
+			</description>
+		</method>
 		<method name="set_flora_pass_callbacks">
 			<return type="void" />
 			<param index="0" name="shadow_cb" type="Callable" />

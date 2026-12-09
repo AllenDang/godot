@@ -37,9 +37,9 @@
 #include "core/object/worker_thread_pool.h"
 #include "core/os/os.h"
 #include "servers/rendering/rendering_light_culler.h"
-#include "servers/rendering/storage/environment_storage.h"
 #include "servers/rendering/rendering_server.h"
 #include "servers/rendering/rendering_server_default.h"
+#include "servers/rendering/storage/environment_storage.h"
 
 #ifndef XR_DISABLED
 #include "servers/xr/xr_interface.h"
