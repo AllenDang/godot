@@ -5088,8 +5088,10 @@ bool DisplayServerWindows::window_is_hdr_output_enabled(DisplayServerEnums::Wind
 
 	ERR_FAIL_COND_V(!windows.has(p_window), false);
 #if defined(RD_ENABLED)
-	if (rendering_context) {
-		return rendering_context->window_get_hdr_output_enabled(p_window);
+	// Report the negotiated swapchain color space, not the requested state, since the
+	// driver can fall back to SDR when the requested HDR format is unavailable.
+	if (rendering_device) {
+		return rendering_device->screen_get_output(p_window).extended();
 	}
 #endif
 

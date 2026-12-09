@@ -177,15 +177,23 @@ float GodotIOJavaWrapper::get_scaled_density() {
 }
 
 bool GodotIOJavaWrapper::is_hdr10_supported() {
-	JNIEnv *env = get_jni_env();
-	ERR_FAIL_NULL_V(env, false);
-	return env->CallBooleanMethod(godot_io_instance, _is_hdr10_supported);
+	if (_is_hdr10_supported) {
+		JNIEnv *env = get_jni_env();
+		ERR_FAIL_NULL_V(env, false);
+		return env->CallBooleanMethod(godot_io_instance, _is_hdr10_supported);
+	} else {
+		return false;
+	}
 }
 
 float GodotIOJavaWrapper::get_hdr10_peak_luminance() {
-	JNIEnv *env = get_jni_env();
-	ERR_FAIL_NULL_V(env, 0.0f);
-	return env->CallFloatMethod(godot_io_instance, _get_hdr10_peak_luminance);
+	if (_get_hdr10_peak_luminance) {
+		JNIEnv *env = get_jni_env();
+		ERR_FAIL_NULL_V(env, 0.0f);
+		return env->CallFloatMethod(godot_io_instance, _get_hdr10_peak_luminance);
+	} else {
+		return 0.0f;
+	}
 }
 
 float GodotIOJavaWrapper::get_screen_refresh_rate(float fallback) {

@@ -2148,7 +2148,11 @@ void RenderAngeUnified::_render_scene(RenderDataRD *p_render_data, const Color &
 			quality.world_bounce || world_voxels.wants_reflections(quality.world_reflections);
 	const Dictionary &post_state = RendererEnvironmentStorage::get_singleton()->environment_get_postfx_state(p_render_data->environment);
 	const bool post_neighborhood = bool(post_state.get("local", false)) || float(post_state.get("sharpen_strength", 0)) > 0;
-	const bool tile_output = !is_reflection_probe && !is_multiview && !use_msaa && !load_color &&
+	// PowerVR (ImgTec) Vulkan drivers silently drop the final subpass color write when
+	// Tonemap is merged into the main render pass. Fall back to a separate post-process
+	// and tonemap pass on ImgTec, matching the FloraTileVis workaround.
+	const bool tile_output = RD::get_singleton()->get_device_vendor_name() != "ImgTec" &&
+			!is_reflection_probe && !is_multiview && !use_msaa && !load_color &&
 			!copy_canvas && !defer_fog && !flora_desktop_compute && !motion_vectors_required &&
 			!separate_transparents && !screen_gi && !global_surface_data.screen_texture_used &&
 			!global_surface_data.depth_texture_used && !p_render_data->compositor.is_valid() &&

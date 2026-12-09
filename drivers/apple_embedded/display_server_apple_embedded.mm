@@ -945,7 +945,7 @@ float DisplayServerAppleEmbedded::window_get_hdr_output_reference_luminance(Disp
 float DisplayServerAppleEmbedded::_calculate_current_reference_luminance() const {
 	float potential = _screen_potential_edr_headroom();
 	float current = _screen_current_edr_headroom();
-	return potential * hardware_reference_luminance_nits / current;
+	return potential * hardware_reference_luminance_nits / MAX(current, 1.0f);
 }
 
 float DisplayServerAppleEmbedded::window_get_hdr_output_current_reference_luminance(DisplayServerEnums::WindowID p_window) const {

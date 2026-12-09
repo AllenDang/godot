@@ -180,6 +180,17 @@ void RealtimeHybridGI::initialize() {
 		fallback_white_2d = rd->texture_create(tf, RD::TextureView(), init_d);
 		tf.width = 1;
 		tf.height = 1;
+		// Neutral exposure divisor for the GI pyramid/probe passes, matching the exposure
+		// ring's initial Color(1, 1, 0, 1). Cannot reuse fallback_white_2d: its R=0 hits the
+		// shaders' 1e-6 divisor clamp and scales indirect radiance by ~1e6.
+		Vector<uint8_t> exposure_bytes;
+		exposure_bytes.resize(8);
+		uint16_t *e = reinterpret_cast<uint16_t *>(exposure_bytes.ptrw());
+		e[0] = one_h;
+		e[1] = one_h;
+		e[2] = 0;
+		e[3] = one_h;
+		fallback_exposure_2d = rd->texture_create(tf, RD::TextureView(), { exposure_bytes });
 		tf.format = RD::DATA_FORMAT_R8G8B8A8_SNORM;
 		fallback_bent = rd->texture_create(tf, RD::TextureView(), { Vector<uint8_t>({ 0, 127, 0, 127 }) });
 	}
@@ -238,7 +249,7 @@ void RealtimeHybridGI::free() {
 		return;
 	}
 	RD *rd = RD::get_singleton();
-	for (RID id : { irradiance_l0_ping[0], irradiance_l0_ping[1], direction_l1_tex, rsm_flux_tex, rsm_normal_tex, rsm_depth_tex, fallback_white_2d, fallback_bent, pyramid_pipeline[0], pyramid_pipeline[1], pyramid_pipeline[2], pyramid_pipeline[3], pyramid_pipeline[4], denoise_pipeline[SCREEN_FULL], denoise_pipeline[SCREEN_AO_ONLY], denoise_pipeline[SCREEN_WITH_GUIDE], probe_pipeline, probe_params_ubo, screen_pipeline[SCREEN_FULL], screen_pipeline[SCREEN_AO_ONLY], screen_pipeline[SCREEN_WITH_GUIDE], screen_params_ubo, guide_pipeline, linear_sampler, nearest_sampler }) {
+	for (RID id : { irradiance_l0_ping[0], irradiance_l0_ping[1], direction_l1_tex, rsm_flux_tex, rsm_normal_tex, rsm_depth_tex, fallback_white_2d, fallback_exposure_2d, fallback_bent, pyramid_pipeline[0], pyramid_pipeline[1], pyramid_pipeline[2], pyramid_pipeline[3], pyramid_pipeline[4], denoise_pipeline[SCREEN_FULL], denoise_pipeline[SCREEN_AO_ONLY], denoise_pipeline[SCREEN_WITH_GUIDE], probe_pipeline, probe_params_ubo, screen_pipeline[SCREEN_FULL], screen_pipeline[SCREEN_AO_ONLY], screen_pipeline[SCREEN_WITH_GUIDE], screen_params_ubo, guide_pipeline, linear_sampler, nearest_sampler }) {
 		if (id.is_valid()) {
 			rd->free_rid(id);
 		}
@@ -268,6 +279,7 @@ void RealtimeHybridGI::free() {
 	rsm_depth_tex = RID();
 	rsm_framebuffer = RID();
 	fallback_white_2d = RID();
+	fallback_exposure_2d = RID();
 	for (int d = 0; d < 2; d++) {
 		probe_uset_next[d] = 0;
 		for (int w = 0; w < 2; w++) {
@@ -437,7 +449,7 @@ void RealtimeHybridGI::update_world_and_screen_probes(
 	const bool filter = p_quality.spatial_filter || p_quality.temporal_filter;
 	auto sampled = [](int p_binding, RID p_sampler, RID p_texture) { return RD::Uniform(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, p_binding, Vector<RID>({ p_sampler, p_texture })); };
 	const float lum_mult = r_screen_history.luminance_multiplier;
-	const RID exposure = r_screen_history.exposure.is_valid() ? r_screen_history.exposure : fallback_white_2d;
+	const RID exposure = r_screen_history.exposure.is_valid() ? r_screen_history.exposure : fallback_exposure_2d;
 
 	r_ubo.gi_params0[0] = 0.95f; // gi_intensity
 	r_ubo.gi_params0[1] = 0.38f; // multi_bounce_ao_strength
@@ -764,7 +776,7 @@ void RealtimeHybridGI::update_world_and_screen_probes(
 				const RD::Uniform params(RD::UNIFORM_TYPE_UNIFORM_BUFFER, 4, screen_params_ubo);
 				if (radiance) {
 					set = uset_cache->get_cache(pyramid_fused, 0, image(0, z), image(1, rc.radiance_mip[level]),
-							sampled(2, nearest_sampler, src_z), sampled(3, linear_sampler, src_color), sampled(8, nearest_sampler, level == 0 ? exposure : fallback_white_2d), params,
+							sampled(2, nearest_sampler, src_z), sampled(3, linear_sampler, src_color), sampled(8, nearest_sampler, level == 0 ? exposure : fallback_exposure_2d), params,
 							image(5, z1), image(6, rc.radiance_mip[level + 1]));
 				} else {
 					set = uset_cache->get_cache(pyramid_fused, 0, image(0, z), sampled(2, nearest_sampler, src_z), params, image(5, z1));
@@ -814,11 +826,11 @@ void RealtimeHybridGI::update_world_and_screen_probes(
 				const RD::Uniform params(RD::UNIFORM_TYPE_UNIFORM_BUFFER, 4, screen_params_ubo);
 				if (can_fuse_guide) {
 					set = uset_cache->get_cache(pyramid, 0, image(0, z), image(1, rc.radiance_mip[level]),
-							sampled(2, nearest_sampler, src_z), sampled(3, linear_sampler, src_color), sampled(8, nearest_sampler, level == 0 ? exposure : fallback_white_2d), params,
+							sampled(2, nearest_sampler, src_z), sampled(3, linear_sampler, src_color), sampled(8, nearest_sampler, level == 0 ? exposure : fallback_exposure_2d), params,
 							image(7, rc.guide_mip[level]));
 				} else if (radiance) {
 					set = uset_cache->get_cache(pyramid, 0, image(0, z), image(1, rc.radiance_mip[level]),
-							sampled(2, nearest_sampler, src_z), sampled(3, linear_sampler, src_color), sampled(8, nearest_sampler, level == 0 ? exposure : fallback_white_2d), params);
+							sampled(2, nearest_sampler, src_z), sampled(3, linear_sampler, src_color), sampled(8, nearest_sampler, level == 0 ? exposure : fallback_exposure_2d), params);
 				} else {
 					set = uset_cache->get_cache(pyramid, 0, image(0, z), sampled(2, nearest_sampler, src_z), params);
 				}

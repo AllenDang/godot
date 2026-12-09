@@ -162,6 +162,7 @@ private:
 	RID linear_sampler;
 	RID nearest_sampler;
 	RID fallback_white_2d;
+	RID fallback_exposure_2d;
 	RID fallback_bent;
 	struct ProbeUsetEntry {
 		RID prev_col;
