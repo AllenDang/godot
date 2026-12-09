@@ -1543,8 +1543,7 @@ void main() {
 #ifdef MODE_UNSHADED
 	vec3 unshaded_rgb = vec3(albedo);
 #ifndef FOG_DISABLED
-	if (scene_data.air.froxel_params.x > 0.0 && (scene_data.height_fog.control.w > 0.0 ||
-			(scene_data.air.froxel_params.x == 2.0 && ange_unified.zbin_depth_params.w > 0.0))) {
+	if (scene_data.air.froxel_params.x > 0.0 && scene_data.height_fog.control.w > 0.0) {
 		use_native_height_fog = true;
 		native_height_fog = native_near_fog(vertex);
 		if (scene_data.height_fog.options.z == 0.0 && !sc_disable_fog() && bool(scene_data.flags & SCENE_DATA_FLAGS_USE_FOG)) {
@@ -1569,7 +1568,7 @@ void main() {
 		}
 		use_native_height_fog = true;
 	}
-	if (ange_unified.zbin_depth_params.w > 0.0 && scene_data.air.froxel_params.x != 2.0) {
+	if (ange_unified.zbin_depth_params.w > 0.0) {
 		if (!use_native_height_fog) native_height_fog = air_from_fog(vec4(vec3(fog.rgb)*float(fog.a)/max(scene_data.emissive_exposure_normalization,1e-8),1.0-float(fog.a)));
 		native_height_fog = air_compose(native_local_fog(vertex),native_height_fog);
 		use_native_height_fog = true;
@@ -1598,7 +1597,7 @@ void main() {
 #endif
 	if (may_have_emission && dot(exposed_em, exposed_em) > 1e-8) {
 		vec3 fog_T = vec3(1.0);
-		if (scene_data.air.froxel_params.x == 2.0 && (scene_data.height_fog.control.w > 0.0 || ange_unified.zbin_depth_params.w > 0.0)) {
+		if (scene_data.air.froxel_params.x == 2.0 && scene_data.height_fog.control.w > 0.0) {
 			fog_T = native_near_fog(vertex).transmittance;
 			if (scene_data.height_fog.options.z == 0.0 && !sc_disable_fog() && bool(scene_data.flags & SCENE_DATA_FLAGS_USE_FOG)) fog_T *= 1.0 - float(fog_process(vertex).a);
 		} else if (scene_data.height_fog.options.z > 0.0) {
@@ -1613,7 +1612,7 @@ void main() {
 		if (air_dbg > 0.5) {
 			fog_T = vec3(0.0);
 		}
-		if (ange_unified.zbin_depth_params.w > 0.0 && scene_data.air.froxel_params.x != 2.0) fog_T *= native_local_fog(vertex).transmittance;
+		if (ange_unified.zbin_depth_params.w > 0.0) fog_T *= native_local_fog(vertex).transmittance;
 		exposed_em *= fog_T;
 	}
 #endif
@@ -1668,8 +1667,7 @@ void main() {
 #ifndef MODE_RENDER_DEPTH
 #if !defined(FOG_DISABLED) && (!defined(WRITE_FOG_MASK) || defined(MATERIAL_INLINE_FOG))
 #ifndef CUSTOM_FOG_USED
-	if (scene_data.air.froxel_params.x > 0.0 && (scene_data.height_fog.control.w > 0.0 ||
-			(scene_data.air.froxel_params.x == 2.0 && ange_unified.zbin_depth_params.w > 0.0))) {
+	if (scene_data.air.froxel_params.x > 0.0 && scene_data.height_fog.control.w > 0.0) {
 		use_native_height_fog = true;
 		native_height_fog = native_near_fog(vertex);
 		if (scene_data.height_fog.options.z == 0.0 && !sc_disable_fog() && bool(scene_data.flags & SCENE_DATA_FLAGS_USE_FOG)) {
@@ -1695,7 +1693,7 @@ void main() {
 		}
 		use_native_height_fog = true;
 	}
-	if (ange_unified.zbin_depth_params.w > 0.0 && scene_data.air.froxel_params.x != 2.0) {
+	if (ange_unified.zbin_depth_params.w > 0.0) {
 		if (!use_native_height_fog) native_height_fog = air_from_fog(vec4(vec3(fog.rgb)*float(fog.a)/max(scene_data.emissive_exposure_normalization,1e-8),1.0-float(fog.a)));
 		native_height_fog = air_compose(native_local_fog(vertex),native_height_fog);
 		use_native_height_fog = true;

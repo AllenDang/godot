@@ -103,19 +103,12 @@ vec3 flora_air_radiance(FloraAirView f, vec3 hdr, vec3 vertex, mat4 inv_view, ve
 		}
 		air = AirSegment(source * opacity / max(f.sampling.z, 1e-8), vec3(1.0 - opacity));
 	}
-	if (froxel) {
+	if (froxel && f.height_fog.control.w > 0.0) {
 		float tau=0.0,log_tau;
-		if(f.height_fog.control.w>0.0) height_fog_eval_tau(f.height_fog,origin,ray,near_d,false,tau,log_tau);
+		height_fog_eval_tau(f.height_fog,origin,ray,near_d,false,tau,log_tau);
 		float near_t=exp(-tau);
-#ifdef FLORA_LOCAL_FOG
-		vec3 split=vertex-segment+view_ray*near_d;
-		if (f.grid_depth.w>0.0) {
-			near_t*=eval_tile_local_fog_volumes(uvec2(pixel),f.light_grid.yz,f.grid_depth,f.light_grid.w,f.fog_terrain_rect,f.fog_terrain_heights.xy,split,vertex-segment,inv_view).transmittance.r;
-			if(dist>96.0) air=air_compose(eval_tile_local_fog_volumes(uvec2(pixel),f.light_grid.yz,f.grid_depth,f.light_grid.w,f.fog_terrain_rect,f.fog_terrain_heights.xy,vertex,split,inv_view),air);
-		}
-#endif
 		vec4 integrated=textureLod(flora_near_volume,near_volume_coord(uv,near_d),0.0);
-		air=air_compose(near_reconstruct(integrated,near_t,f.height_fog.control.w>0.0?f.height_fog.control.x:1.0,near_d),air);
+		air=air_compose(near_reconstruct(integrated,near_t,f.height_fog.control.x,near_d),air);
 	}
 	if (f.aerial_perspective.x > 0.0) {
 		vec4 spectral = f.air.ap_extinction_ratio_and_start;
@@ -124,7 +117,7 @@ vec3 flora_air_radiance(FloraAirView f, vec3 hdr, vec3 vertex, mat4 inv_view, ve
 		air = f.aerial_perspective.z > 0.0 ? ap : air_compose(air, ap);
 	}
 #ifdef FLORA_LOCAL_FOG
-	if (f.grid_depth.w > 0.0 && !froxel) {
+	if (f.grid_depth.w > 0.0) {
 		AirSegment local_air = eval_tile_local_fog_volumes(uvec2(pixel), f.light_grid.yz, f.grid_depth,
 				f.light_grid.w, f.fog_terrain_rect, f.fog_terrain_heights.xy, vertex, vertex-segment, inv_view);
 		air = air_compose(local_air,air);

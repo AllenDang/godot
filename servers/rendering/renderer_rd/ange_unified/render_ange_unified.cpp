@@ -2409,6 +2409,9 @@ void RenderAngeUnified::_render_scene(RenderDataRD *p_render_data, const Color &
 			if ((tkey.view_features & (TILE_NATIVE_HEIGHT_FOG | TILE_AERIAL_PERSPECTIVE | TILE_LOCAL_FOG_VOLUMES | TILE_NEAR_VOLUMETRIC)) != 0u) {
 				tile_variant |= TILE_SHADER_NATIVE_FOG;
 			}
+			if ((tkey.view_features & (TILE_LOCAL_FOG_VOLUMES | TILE_NEAR_VOLUMETRIC)) != 0u) {
+				tile_variant |= TILE_SHADER_VOLUMETRIC_FOG;
+			}
 			if ((tkey.view_features & TILE_WORLD_REFLECTIONS) != 0u) {
 				tile_variant |= TILE_SHADER_WORLD_REFLECTIONS;
 			}
@@ -4778,6 +4781,9 @@ RenderAngeUnified::RenderAngeUnified() {
 			}
 			if (v & TILE_SHADER_NATIVE_FOG) {
 				vdef += "\n#define TILE_NATIVE_FOG\n";
+			}
+			if (v & TILE_SHADER_VOLUMETRIC_FOG) {
+				vdef += "\n#define TILE_VOLUMETRIC_FOG\n";
 			}
 			if (v & TILE_SHADER_WORLD_REFLECTIONS) {
 				vdef += "\n#define TILE_WORLD_REFLECTIONS_ENABLED\n";

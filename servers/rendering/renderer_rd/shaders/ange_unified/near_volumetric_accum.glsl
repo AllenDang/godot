@@ -14,31 +14,24 @@ void main() {
 	vec3 o, ray;
 	view_ray(uv, o, ray);
 	vec3 origin = (v.camera * vec4(o, 1)).xyz, world_ray = mat3(v.camera) * ray;
-	float t = 1.0, begin = 0.0;
+	float t = 1.0, begin = 0.0, tau_froxel = 0.0;
 	vec3 radiance = vec3(0);
 	for (int k = 0; k < 24; ++k) {
 		ivec3 at = ivec3(id, k);
 		vec4 raw = imageLoad(integrated, at);
 		imageStore(history, at, raw);
 		float end = slice_end(float(k + 1));
-		float step_t = exp(-raw.a * (end - begin));
+		float step_tau = raw.a * (end - begin);
+		tau_froxel += step_tau;
+		float step_t = exp(-step_tau);
 		radiance += t * (1.0 - step_t) * raw.rgb;
 		t *= step_t;
 		float tau = 0.0, log_tau;
 		if (v.fog.control.w > 0.0) {
 			height_fog_eval_tau(v.fog, origin, world_ray, end, false, tau, log_tau);
 		}
-		uvec2 mask = volume_mask(tile_index(uv), -(o.z + ray.z * end));
-		for (uint w = 0u; w < 2u; ++w) {
-			while (mask[w] != 0u) {
-				uint i = w * 32u + uint(findLSB(mask[w]));
-				mask[w] &= mask[w] - 1u;
-				LocalFogVolumeGPU f = lfv.volumes[i];
-				tau += volume_column_tau(f, origin, world_ray, end, v.terrain_rect, v.terrain_heights.xy);
-			}
-		}
-		float ratio = t / max(exp(-tau), 1e-4);
-		imageStore(integrated, at, vec4(radiance / max(1.0 - t, 1e-5), ratio));
+		float tau_ratio = tau > 1e-4 ? clamp(tau_froxel / tau, 0.65, 1.35) : 1.0;
+		imageStore(integrated, at, vec4(radiance / max(1.0 - t, 1e-5), tau_ratio));
 		begin = end;
 	}
 }

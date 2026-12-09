@@ -99,6 +99,10 @@ layout(rgba16f, set = 0, binding = 4) uniform writeonly image3D injection;
 layout(set = 0, binding = 5) uniform sampler3D history_map;
 layout(set = 0, binding = 6) uniform sampler3D erosion;
 layout(set = 0, binding = 7) uniform sampler3D gi_l0;
+layout(set = 0, binding = 8, std430) readonly buffer Grid {
+	uint data[];
+}
+zbin_grid;
 layout(set = 0, binding = 11, std430) readonly buffer Points {
 	LightData data[];
 }
@@ -194,20 +198,8 @@ void main() {
 	float d = mix(a, b, fract(ign(vec2(id.xy)) + halton(frame, 5u)));
 	vec3 p = o + d * ray, world = (v.camera * vec4(p, 1)).xyz;
 	float density = (v.fog.control.w > 0.0 && d >= v.fog.density.w) ? v.fog.density.x * exp(clamp(-v.fog.density.y * (world.y - v.fog.density.z), -60.0, 40.0)) : 0.0;
-	vec3 base = v.fog.source.rgb * density;
+	vec3 source = density > 0.0 ? v.fog.source.rgb : vec3(0.0);
 	uint tile = tile_index(uv);
-	uvec2 mask = volume_mask(tile, -p.z);
-	for (uint w = 0u; w < 2u; ++w) {
-		while (mask[w] != 0u) {
-			uint i = w * 32u + uint(findLSB(mask[w]));
-			mask[w] &= mask[w] - 1u;
-			LocalFogVolumeGPU f = lfv.volumes[i];
-			float rho = volume_density(f, local_point(f, vec4(world, 1)), world, v.terrain_rect, v.terrain_heights.xy);
-			base += rho * lfv_unpack_rgb(f.packed.z);
-			density += rho;
-		}
-	}
-	vec3 source = base / max(density, 1e-6);
 	if (v.screen.w > 0.0) {
 		source += sun.light.color * sun.light.energy * v.settings.x * sun_visibility(p, world) * fog_dual_hg(dot(ray, sun.light.direction), v.fog.options.w);
 	}

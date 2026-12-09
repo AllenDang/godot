@@ -56,11 +56,12 @@ void sky_near_uniforms(LocalVector<RD::Uniform> &uniforms, RenderSceneBuffersRD 
 	RID grid = MaterialStorage::get_singleton()->global_shader_uniforms_get_storage_buffer();
 	RID volumes = grid;
 	RID terrain = TextureStorage::get_singleton()->texture_rd_get_default(TextureStorage::DEFAULT_RD_TEXTURE_BLACK);
-	if (NearVolumetricFog::mode(view) == 2) {
-		auto *unified = RendererSceneRenderImplementation::RenderAngeUnified::get_singleton();
-		grid = unified->get_light_grid().get_buffer();
-		volumes = unified->get_light_grid().get_fog_ubo();
-		terrain = unified->fog_terrain_texture(view);
+	if (auto *unified = RendererSceneRenderImplementation::RenderAngeUnified::get_singleton()) {
+		if (unified->get_light_grid().get_buffer().is_valid()) {
+			grid = unified->get_light_grid().get_buffer();
+			volumes = unified->get_light_grid().get_fog_ubo();
+			terrain = unified->fog_terrain_texture(view);
+		}
 	}
 	uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 9, grid));
 	uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 10, volumes));
@@ -1432,7 +1433,8 @@ void SkyRD::setup_sky(const RenderDataRD *p_render_data, const Size2i p_screen_s
 	sky_scene_state.ubo.height_fog_radiance[1] = p_render_data->reflection_probe.is_valid() ? 0 : NearVolumetricFog::mode(p_render_data->render_buffers.ptr());
 	auto &ubo = sky_scene_state.ubo;
 	ubo.fog_grid[2] = 0;
-	if (ubo.height_fog_radiance[1] == 2 && p_render_data->fog_volumes && p_render_data->fog_volumes->size() > 0) {
+	auto *unified_renderer = RendererSceneRenderImplementation::RenderAngeUnified::get_singleton();
+	if (unified_renderer && unified_renderer->get_light_grid().get_buffer().is_valid() && !p_render_data->reflection_probe.is_valid() && p_render_data->fog_volumes && p_render_data->fog_volumes->size() > 0) {
 		const auto &rb = p_render_data->render_buffers;
 		const Size2i size = rb->get_internal_size();
 		ubo.fog_grid[0] = ((size.x + 15) / 16 + 1) & ~1;

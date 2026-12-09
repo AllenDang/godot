@@ -40,16 +40,12 @@ AirSegment native_near_fog(vec3 vertex) {
 		return air_from_fog(native_height_fog_interval(fog, origin, ray, distance_m));
 	}
 	float d = min(distance_m, 96.0);
-	vec3 split = origin + ray * d;
 	mat4 world = transpose(mat4(scene_data.inv_view_matrix[0], scene_data.inv_view_matrix[1], scene_data.inv_view_matrix[2], vec4(0, 0, 0, 1)));
 	float tau = 0.0, log_tau;
 	if (fog.control.w > 0.0) {
 		height_fog_eval_tau(fog, (world * vec4(origin, 1)).xyz, mat3(world) * ray, d, false, tau, log_tau);
 	}
 	float t = exp(-tau);
-	if (ange_unified.zbin_depth_params.w > 0.0) {
-		t *= native_local_interval(split, origin).transmittance.r;
-	}
 	vec4 integrated = textureLod(sampler3D(near_fog_volume, DEFAULT_SAMPLER_LINEAR_WITH_MIPMAPS_CLAMP), near_volume_coord(uv, d), 0.0);
 	AirSegment near_air = near_reconstruct(integrated, t, fog.control.w > 0.0 ? fog.control.x : 1.0, d);
 	if (distance_m <= 96.0) {
@@ -57,8 +53,5 @@ AirSegment native_near_fog(vec3 vertex) {
 	}
 	fog.density.w = max(fog.density.w, 96.0);
 	AirSegment far_air = air_from_fog(native_height_fog_interval(fog, origin, ray, distance_m));
-	if (ange_unified.zbin_depth_params.w > 0.0) {
-		far_air = air_compose(native_local_interval(vertex, split), far_air);
-	}
 	return air_compose(near_air, far_air);
 }

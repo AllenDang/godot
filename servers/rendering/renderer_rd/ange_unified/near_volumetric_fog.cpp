@@ -178,8 +178,6 @@ void NearVolumetricFog::dispatch(RenderDataRD *data, History &history, const Inp
 		uniforms.push_back(sampled(6, p.repeat, HemioctCloudCache::erosion_texture()));
 		uniforms.push_back(sampled(7, p.linear, sampled_texture(input.irradiance, Textures::DEFAULT_RD_TEXTURE_3D_BLACK)));
 		uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 8, input.grid));
-		uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_UNIFORM_BUFFER, 9, input.volumes));
-		uniforms.push_back(sampled(10, p.linear, input.terrain));
 		uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 11, lights->get_omni_light_buffer()));
 		uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 12, lights->get_spot_light_buffer()));
 		RID atlas = data->shadow_atlas.is_valid() ? lights->shadow_atlas_get_texture(data->shadow_atlas) : RID();
@@ -206,9 +204,7 @@ void NearVolumetricFog::dispatch(RenderDataRD *data, History &history, const Inp
 		}
 		RID accum_set = cache->get_cache(p.accum.version_get_shader(p.accum_version, 0), 0,
 				RD::Uniform(RD::UNIFORM_TYPE_UNIFORM_BUFFER, 0, p.params),
-				RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 1, target), RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 2, history_tex),
-				RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 8, input.grid),
-				RD::Uniform(RD::UNIFORM_TYPE_UNIFORM_BUFFER, 9, input.volumes), sampled(10, p.linear, input.terrain));
+				RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 1, target), RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 2, history_tex));
 		list = rd->compute_list_begin();
 		rd->compute_list_bind_compute_pipeline(list, p.pipeline[2]);
 		rd->compute_list_bind_uniform_set(list, accum_set, 0);
