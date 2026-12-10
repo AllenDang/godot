@@ -32,7 +32,16 @@
 
 #include <turbojpeg.h>
 
-Error jpeg_turbo_load_image_from_buffer(Image *p_image, const uint8_t *p_buffer, int p_buffer_len) {
+// Decodes into p_image. When p_max_width/p_max_height are positive and the
+// source is larger, libjpeg-turbo's IDCT produces a reduced-size image
+// directly: the smallest DCT scaling factor whose output still covers the
+// requested size is selected, so the result is never smaller than requested
+// and callers can finish with a high-quality resample of their own. A
+// non-positive limit means "no limit" on that axis.
+static Error jpeg_turbo_decode(Image *p_image, const uint8_t *p_buffer, int p_buffer_len, int p_max_width, int p_max_height) {
+	ERR_FAIL_NULL_V(p_image, ERR_INVALID_PARAMETER);
+	ERR_FAIL_COND_V(p_buffer == nullptr || p_buffer_len <= 0, ERR_INVALID_PARAMETER);
+
 	tjhandle tj_instance = tj3Init(TJINIT_DECOMPRESS);
 	if (tj_instance == nullptr) {
 		return FAILED;
@@ -43,9 +52,14 @@ Error jpeg_turbo_load_image_from_buffer(Image *p_image, const uint8_t *p_buffer,
 		return ERR_FILE_CORRUPT;
 	}
 
-	const unsigned int width = tj3Get(tj_instance, TJPARAM_JPEGWIDTH);
-	const unsigned int height = tj3Get(tj_instance, TJPARAM_JPEGHEIGHT);
+	const int jpeg_width = tj3Get(tj_instance, TJPARAM_JPEGWIDTH);
+	const int jpeg_height = tj3Get(tj_instance, TJPARAM_JPEGHEIGHT);
 	const TJCS colorspace = (TJCS)tj3Get(tj_instance, TJPARAM_COLORSPACE);
+
+	if (jpeg_width <= 0 || jpeg_height <= 0 || jpeg_width > Image::MAX_WIDTH || jpeg_height > Image::MAX_HEIGHT) {
+		tj3Destroy(tj_instance);
+		return ERR_FILE_CORRUPT;
+	}
 
 	if (tj3Get(tj_instance, TJPARAM_PRECISION) > 8) {
 		// TODO: Proceed anyway and convert to rgb8?
@@ -69,8 +83,60 @@ Error jpeg_turbo_load_image_from_buffer(Image *p_image, const uint8_t *p_buffer,
 		gd_pixel_format = Image::FORMAT_RGB8;
 	}
 
+	int width = jpeg_width;
+	int height = jpeg_height;
+	const bool limit_w = p_max_width > 0 && jpeg_width > p_max_width;
+	const bool limit_h = p_max_height > 0 && jpeg_height > p_max_height;
+	if (limit_w || limit_h) {
+		// Aspect-preserving fit inside the limits. The derived axis rounds up,
+		// so the factor chosen below never undershoots the fitted size.
+		int64_t target_w = jpeg_width;
+		int64_t target_h = jpeg_height;
+		if (limit_w) {
+			target_w = p_max_width;
+			target_h = ((int64_t)jpeg_height * p_max_width + jpeg_width - 1) / jpeg_width;
+		}
+		if (limit_h && target_h > p_max_height) {
+			target_h = p_max_height;
+			target_w = ((int64_t)jpeg_width * p_max_height + jpeg_height - 1) / jpeg_height;
+		}
+		// Scaling is a property of the IDCT, so it does not apply to lossless
+		// JPEGs. Leave those at full size.
+		int num_factors = 0;
+		tjscalingfactor *factors = tj3GetScalingFactors(&num_factors);
+		if (factors != nullptr && !tj3Get(tj_instance, TJPARAM_LOSSLESS)) {
+			// Smallest output that still covers the requested size on both axes.
+			int best = -1;
+			for (int i = 0; i < num_factors; i++) {
+				const int scaled_w = TJSCALED(jpeg_width, factors[i]);
+				const int scaled_h = TJSCALED(jpeg_height, factors[i]);
+				if (scaled_w < target_w || scaled_h < target_h) {
+					continue;
+				}
+				if (best < 0 || (int64_t)scaled_w * scaled_h < (int64_t)width * height) {
+					best = i;
+					width = scaled_w;
+					height = scaled_h;
+				}
+			}
+			if (best >= 0 && tj3SetScalingFactor(tj_instance, factors[best]) < 0) {
+				width = jpeg_width;
+				height = jpeg_height;
+			}
+		}
+	}
+
+	const uint64_t datasize = (uint64_t)width * (uint64_t)height * (uint64_t)tjPixelSize[tj_pixel_format];
+	if ((uint64_t)width * (uint64_t)height > (uint64_t)Image::MAX_PIXELS) {
+		tj3Destroy(tj_instance);
+		return ERR_FILE_CORRUPT;
+	}
+
 	Vector<uint8_t> data;
-	data.resize(width * height * tjPixelSize[tj_pixel_format]);
+	if (data.resize((int64_t)datasize) != OK) {
+		tj3Destroy(tj_instance);
+		return ERR_OUT_OF_MEMORY;
+	}
 
 	if (tj3Decompress8(tj_instance, p_buffer, p_buffer_len, data.ptrw(), 0, tj_pixel_format) < 0) {
 		if (tj3GetErrorCode(tj_instance) == TJERR_FATAL) {
@@ -84,6 +150,14 @@ Error jpeg_turbo_load_image_from_buffer(Image *p_image, const uint8_t *p_buffer,
 	tj3Destroy(tj_instance);
 	p_image->set_data(width, height, false, gd_pixel_format, data);
 	return OK;
+}
+
+static Error jpeg_turbo_load_image_from_buffer(Image *p_image, const uint8_t *p_buffer, int p_buffer_len) {
+	return jpeg_turbo_decode(p_image, p_buffer, p_buffer_len, 0, 0);
+}
+
+static Error jpeg_turbo_load_image_from_buffer_scaled(Image *p_image, const uint8_t *p_buffer, int p_buffer_len, int p_max_width, int p_max_height) {
+	return jpeg_turbo_decode(p_image, p_buffer, p_buffer_len, p_max_width, p_max_height);
 }
 
 Error ImageLoaderLibJPEGTurbo::load_image(Ref<Image> p_image, Ref<FileAccess> f, BitField<ImageFormatLoader::LoaderFlags> p_flags, float p_scale) {
@@ -110,6 +184,14 @@ static Ref<Image> _jpeg_turbo_mem_loader_func(const uint8_t *p_data, int p_size)
 	Ref<Image> img;
 	img.instantiate();
 	Error err = jpeg_turbo_load_image_from_buffer(img.ptr(), p_data, p_size);
+	ERR_FAIL_COND_V(err, Ref<Image>());
+	return img;
+}
+
+static Ref<Image> _jpeg_turbo_scaled_mem_loader_func(const uint8_t *p_data, int p_size, int p_max_width, int p_max_height) {
+	Ref<Image> img;
+	img.instantiate();
+	Error err = jpeg_turbo_load_image_from_buffer_scaled(img.ptr(), p_data, p_size, p_max_width, p_max_height);
 	ERR_FAIL_COND_V(err, Ref<Image>());
 	return img;
 }
@@ -193,6 +275,7 @@ static Error _jpeg_turbo_save_func(const String &p_path, const Ref<Image> &p_img
 
 ImageLoaderLibJPEGTurbo::ImageLoaderLibJPEGTurbo() {
 	Image::_jpg_mem_loader_func = _jpeg_turbo_mem_loader_func;
+	Image::_jpg_scaled_mem_loader_func = _jpeg_turbo_scaled_mem_loader_func;
 	Image::save_jpg_func = _jpeg_turbo_save_func;
 	Image::save_jpg_buffer_func = _jpeg_turbo_buffer_save_func;
 }

@@ -34,6 +34,9 @@ TEST_FORCE_LINK(test_image)
 
 #include "core/io/file_access.h"
 #include "core/io/image.h"
+#include "core/io/marshalls.h"
+#include "core/os/thread.h"
+#include "core/templates/local_vector.h"
 #include "tests/test_utils.h"
 
 #include "modules/modules_enabled.gen.h" // For bmp, jpg, svg, webp, tga.
@@ -485,6 +488,413 @@ TEST_CASE("[Image] Convert image") {
 	image2->convert((Image::Format)(Image::FORMAT_MAX + 1));
 	ERR_PRINT_ON;
 	CHECK_MESSAGE(image2->get_data() == image_data, "Image conversion to invalid type (Image::FORMAT_MAX + 1) should not alter image.");
+}
+
+#if defined(MODULE_WEBP_ENABLED) || defined(MODULE_JPG_ENABLED)
+// A horizontal/vertical gradient, so a downscale that lost a whole axis or
+// transposed the image would be visible in the sampled pixels.
+static Ref<Image> _make_gradient(int p_width, int p_height) {
+	Ref<Image> image = memnew(Image(p_width, p_height, false, Image::FORMAT_RGB8));
+	for (int y = 0; y < p_height; y++) {
+		for (int x = 0; x < p_width; x++) {
+			image->set_pixel(x, y, Color(float(x) / (p_width - 1), float(y) / (p_height - 1), 0.5f));
+		}
+	}
+	return image;
+}
+#endif // MODULE_WEBP_ENABLED || MODULE_JPG_ENABLED
+
+#ifdef MODULE_WEBP_ENABLED
+TEST_CASE("[Image] Load WebP from buffer scaled") {
+	const Ref<Image> source = _make_gradient(320, 240);
+	const PackedByteArray webp = source->save_webp_to_buffer(false);
+	REQUIRE(webp.size() > 0);
+
+	SUBCASE("Downscales to fit while preserving aspect ratio") {
+		Ref<Image> image = memnew(Image());
+		REQUIRE(image->load_webp_from_buffer_scaled(webp, 160, 160) == OK);
+		// 320x240 limited to 160x160 fits width first: 160x120.
+		CHECK(image->get_width() == 160);
+		CHECK(image->get_height() == 120);
+	}
+
+	SUBCASE("A single tight axis still constrains the other") {
+		Ref<Image> image = memnew(Image());
+		REQUIRE(image->load_webp_from_buffer_scaled(webp, 0, 60) == OK);
+		CHECK(image->get_height() == 60);
+		CHECK(image->get_width() == 80);
+	}
+
+	SUBCASE("Never upscales") {
+		Ref<Image> image = memnew(Image());
+		REQUIRE(image->load_webp_from_buffer_scaled(webp, 4096, 4096) == OK);
+		CHECK(image->get_width() == 320);
+		CHECK(image->get_height() == 240);
+	}
+
+	SUBCASE("Non-positive limits mean no limit") {
+		Ref<Image> image = memnew(Image());
+		REQUIRE(image->load_webp_from_buffer_scaled(webp, 0, 0) == OK);
+		CHECK(image->get_width() == 320);
+		CHECK(image->get_height() == 240);
+	}
+
+	SUBCASE("Preserves the alpha channel") {
+		Ref<Image> rgba = memnew(Image(64, 64, false, Image::FORMAT_RGBA8));
+		rgba->fill(Color(1, 0, 0, 0.25f));
+		const PackedByteArray lossless = rgba->save_webp_to_buffer(false);
+		REQUIRE(lossless.size() > 0);
+		Ref<Image> image = memnew(Image());
+		REQUIRE(image->load_webp_from_buffer_scaled(lossless, 16, 16) == OK);
+		CHECK(image->get_format() == Image::FORMAT_RGBA8);
+		CHECK(image->get_width() == 16);
+		CHECK(image->get_pixel(8, 8).a == doctest::Approx(0.25f).epsilon(0.02));
+	}
+
+	SUBCASE("Rejects a corrupt buffer") {
+		PackedByteArray corrupt = webp;
+		// Keep the RIFF/WEBP signature, destroy the bitstream behind it.
+		for (int i = 12; i < corrupt.size(); i++) {
+			corrupt.set(i, 0x7f);
+		}
+		Ref<Image> image = memnew(Image());
+		ERR_PRINT_OFF;
+		CHECK(image->load_webp_from_buffer_scaled(corrupt, 32, 32) != OK);
+		ERR_PRINT_ON;
+	}
+}
+
+TEST_CASE("[Image] Concurrent WebP decoding is lock-free and race-free") {
+	// libwebp initializes its DSP tables lazily on first decode, and Godot
+	// builds it without WEBP_USE_THREAD, so that init is unguarded. The module
+	// pre-initializes those tables once up front; this exercises many threads
+	// decoding at the same time, which would race or produce torn output if the
+	// tables were still being written concurrently.
+	const Ref<Image> source = _make_gradient(64, 48);
+	const PackedByteArray lossy = source->save_webp_to_buffer(true, 0.9f);
+	const PackedByteArray lossless = source->save_webp_to_buffer(false);
+	REQUIRE(lossy.size() > 0);
+	REQUIRE(lossless.size() > 0);
+
+	struct Decoder {
+		const PackedByteArray *lossy = nullptr;
+		const PackedByteArray *lossless = nullptr;
+		SafeNumeric<uint32_t> failures;
+
+		static void run(void *p_self) {
+			Decoder *self = static_cast<Decoder *>(p_self);
+			for (int i = 0; i < 200; i++) {
+				Ref<Image> image = memnew(Image());
+				const bool scaled = (i % 2) == 0;
+				const PackedByteArray &buffer = (i % 3) == 0 ? *self->lossless : *self->lossy;
+				const Error err = scaled
+						? image->load_webp_from_buffer_scaled(buffer, 32, 32)
+						: image->load_webp_from_buffer(buffer);
+				const int expected_width = scaled ? 32 : 64;
+				if (err != OK || image->get_width() != expected_width || image->is_empty()) {
+					self->failures.increment();
+				}
+			}
+		}
+	};
+
+	Decoder decoder;
+	decoder.lossy = &lossy;
+	decoder.lossless = &lossless;
+
+	TightLocalVector<Thread> threads;
+	threads.resize(4);
+	for (uint32_t i = 0; i < threads.size(); i++) {
+		threads[i].start(Decoder::run, &decoder);
+	}
+	for (uint32_t i = 0; i < threads.size(); i++) {
+		threads[i].wait_to_finish();
+	}
+	CHECK_MESSAGE(decoder.failures.get() == 0, "Every concurrent WebP decode should succeed.");
+}
+#endif // MODULE_WEBP_ENABLED
+
+#ifdef MODULE_JPG_ENABLED
+TEST_CASE("[Image] Load JPEG from buffer scaled") {
+	const Ref<Image> source = _make_gradient(512, 384);
+	const PackedByteArray jpg = source->save_jpg_to_buffer(0.9f);
+	REQUIRE(jpg.size() > 0);
+
+	SUBCASE("DCT scaling covers the request without going below it") {
+		Ref<Image> image = memnew(Image());
+		REQUIRE(image->load_jpg_from_buffer_scaled(jpg, 100, 100) == OK);
+		// Scaling factors are multiples of 1/8, so the result is the smallest
+		// of those that still covers 100x75: 1/4 -> 128x96.
+		CHECK(image->get_width() == 128);
+		CHECK(image->get_height() == 96);
+		CHECK_MESSAGE(image->get_width() < source->get_width(), "The decode should be smaller than the source.");
+	}
+
+	SUBCASE("An exact eighth is hit exactly") {
+		Ref<Image> image = memnew(Image());
+		REQUIRE(image->load_jpg_from_buffer_scaled(jpg, 256, 192) == OK);
+		CHECK(image->get_width() == 256);
+		CHECK(image->get_height() == 192);
+	}
+
+	SUBCASE("Never upscales and never crops") {
+		Ref<Image> image = memnew(Image());
+		REQUIRE(image->load_jpg_from_buffer_scaled(jpg, 4096, 4096) == OK);
+		CHECK(image->get_width() == 512);
+		CHECK(image->get_height() == 384);
+	}
+
+	SUBCASE("Scaled pixels still carry the source gradient") {
+		Ref<Image> image = memnew(Image());
+		REQUIRE(image->load_jpg_from_buffer_scaled(jpg, 64, 64) == OK);
+		REQUIRE(image->get_width() >= 64);
+		image->convert(Image::FORMAT_RGB8);
+		const Color left = image->get_pixel(1, image->get_height() / 2);
+		const Color right = image->get_pixel(image->get_width() - 2, image->get_height() / 2);
+		const Color top = image->get_pixel(image->get_width() / 2, 1);
+		const Color bottom = image->get_pixel(image->get_width() / 2, image->get_height() - 2);
+		CHECK_MESSAGE(left.r < right.r, "Red should still increase left to right.");
+		CHECK_MESSAGE(top.g < bottom.g, "Green should still increase top to bottom.");
+	}
+
+	SUBCASE("Rejects a corrupt buffer") {
+		PackedByteArray corrupt = jpg;
+		for (int i = 2; i < corrupt.size(); i++) {
+			corrupt.set(i, 0x5a);
+		}
+		Ref<Image> image = memnew(Image());
+		ERR_PRINT_OFF;
+		CHECK(image->load_jpg_from_buffer_scaled(corrupt, 32, 32) != OK);
+		ERR_PRINT_ON;
+	}
+}
+#endif // MODULE_JPG_ENABLED
+
+#ifdef MODULE_BMP_ENABLED
+// Builds a 24-bit BMP. A negative height marks the rows as stored top-down.
+static PackedByteArray _make_bmp(int p_width, int p_height, bool p_top_down) {
+	const uint32_t row_bytes = ((uint32_t)p_width * 3 + 3) & ~3u;
+	const uint32_t pixel_offset = 54;
+	const uint32_t file_size = pixel_offset + row_bytes * (uint32_t)p_height;
+	PackedByteArray bmp;
+	bmp.resize(file_size);
+	uint8_t *w = bmp.ptrw();
+	memset(w, 0, file_size);
+	w[0] = 'B';
+	w[1] = 'M';
+	encode_uint32(file_size, w + 2);
+	encode_uint32(pixel_offset, w + 10);
+	encode_uint32(40, w + 14); // Info header size.
+	encode_uint32((uint32_t)p_width, w + 18);
+	encode_uint32((uint32_t)(p_top_down ? -p_height : p_height), w + 22);
+	encode_uint16(1, w + 26); // Planes.
+	encode_uint16(24, w + 28); // Bit count.
+	// Mark the first stored row red and the rest blue, so row order is visible.
+	for (int row = 0; row < p_height; row++) {
+		uint8_t *line = w + pixel_offset + row_bytes * (uint32_t)row;
+		for (int x = 0; x < p_width; x++) {
+			// BMP stores BGR.
+			line[x * 3 + 0] = row == 0 ? 0 : 255;
+			line[x * 3 + 1] = 0;
+			line[x * 3 + 2] = row == 0 ? 255 : 0;
+		}
+	}
+	return bmp;
+}
+
+TEST_CASE("[Image] BMP row order and malformed header rejection") {
+	SUBCASE("Bottom-up rows are flipped into place") {
+		Ref<Image> image = memnew(Image());
+		REQUIRE(image->load_bmp_from_buffer(_make_bmp(4, 2, false)) == OK);
+		CHECK(image->get_width() == 4);
+		CHECK(image->get_height() == 2);
+		// The first stored row is red and, being bottom-up, ends up last.
+		CHECK(image->get_pixel(0, 1).r == doctest::Approx(1.0f));
+		CHECK(image->get_pixel(0, 0).b == doctest::Approx(1.0f));
+	}
+
+	SUBCASE("Top-down rows (negative height) keep their order") {
+		Ref<Image> image = memnew(Image());
+		REQUIRE(image->load_bmp_from_buffer(_make_bmp(4, 2, true)) == OK);
+		CHECK(image->get_width() == 4);
+		CHECK(image->get_height() == 2);
+		// The first stored row is red and stays first.
+		CHECK(image->get_pixel(0, 0).r == doctest::Approx(1.0f));
+		CHECK(image->get_pixel(0, 1).b == doctest::Approx(1.0f));
+	}
+
+	SUBCASE("A file size larger than the real file is rejected") {
+		PackedByteArray bmp = _make_bmp(4, 2, false);
+		// Claiming a gigabyte of pixels used to drive the allocation directly.
+		encode_uint32(1u << 30, bmp.ptrw() + 2);
+		Ref<Image> image = memnew(Image());
+		ERR_PRINT_OFF;
+		CHECK(image->load_bmp_from_buffer(bmp) != OK);
+		ERR_PRINT_ON;
+		CHECK(image->is_empty());
+	}
+
+	SUBCASE("A pixel offset outside the file is rejected") {
+		PackedByteArray bmp = _make_bmp(4, 2, false);
+		encode_uint32(1u << 24, bmp.ptrw() + 10);
+		Ref<Image> image = memnew(Image());
+		ERR_PRINT_OFF;
+		CHECK(image->load_bmp_from_buffer(bmp) != OK);
+		ERR_PRINT_ON;
+	}
+
+	SUBCASE("A pixel offset inside the headers is rejected") {
+		PackedByteArray bmp = _make_bmp(4, 2, false);
+		encode_uint32(20, bmp.ptrw() + 10);
+		Ref<Image> image = memnew(Image());
+		ERR_PRINT_OFF;
+		CHECK(image->load_bmp_from_buffer(bmp) != OK);
+		ERR_PRINT_ON;
+	}
+
+	SUBCASE("Oversized dimensions are rejected before allocating") {
+		PackedByteArray bmp = _make_bmp(4, 2, false);
+		encode_uint32(0x7fffffff, bmp.ptrw() + 18);
+		Ref<Image> image = memnew(Image());
+		ERR_PRINT_OFF;
+		CHECK(image->load_bmp_from_buffer(bmp) != OK);
+		ERR_PRINT_ON;
+	}
+
+	SUBCASE("INT32_MIN height has no positive counterpart and is rejected") {
+		PackedByteArray bmp = _make_bmp(4, 2, false);
+		encode_uint32(0x80000000, bmp.ptrw() + 22);
+		Ref<Image> image = memnew(Image());
+		ERR_PRINT_OFF;
+		CHECK(image->load_bmp_from_buffer(bmp) != OK);
+		ERR_PRINT_ON;
+	}
+
+	SUBCASE("A zero dimension is rejected") {
+		PackedByteArray bmp = _make_bmp(4, 2, false);
+		encode_uint32(0, bmp.ptrw() + 22);
+		Ref<Image> image = memnew(Image());
+		ERR_PRINT_OFF;
+		CHECK(image->load_bmp_from_buffer(bmp) != OK);
+		ERR_PRINT_ON;
+	}
+
+	SUBCASE("An unsupported bit count is rejected") {
+		PackedByteArray bmp = _make_bmp(4, 2, false);
+		encode_uint16(7, bmp.ptrw() + 28);
+		Ref<Image> image = memnew(Image());
+		ERR_PRINT_OFF;
+		CHECK(image->load_bmp_from_buffer(bmp) != OK);
+		ERR_PRINT_ON;
+	}
+
+	SUBCASE("A pixel array too short for the stated dimensions is rejected") {
+		PackedByteArray bmp = _make_bmp(64, 64, false);
+		// Keep the header consistent with the file, but truncate the pixels.
+		bmp.resize(54 + 64 * 3 * 4);
+		encode_uint32(bmp.size(), bmp.ptrw() + 2);
+		Ref<Image> image = memnew(Image());
+		ERR_PRINT_OFF;
+		CHECK(image->load_bmp_from_buffer(bmp) != OK);
+		ERR_PRINT_ON;
+	}
+}
+#endif // MODULE_BMP_ENABLED
+
+#ifdef MODULE_TGA_ENABLED
+TEST_CASE("[Image] TGA malformed and truncated data rejection") {
+	// 4x4 uncompressed 32-bit TGA, top-left origin.
+	PackedByteArray tga;
+	tga.resize(18 + 4 * 4 * 4);
+	uint8_t *w = tga.ptrw();
+	memset(w, 0, tga.size());
+	w[2] = 2; // Uncompressed true-color.
+	encode_uint16(4, w + 12); // Width.
+	encode_uint16(4, w + 14); // Height.
+	w[16] = 32; // Pixel depth.
+	w[17] = 0x28; // Top-left origin, 8 alpha bits.
+	for (int i = 18; i < tga.size(); i += 4) {
+		w[i + 0] = 32; // B
+		w[i + 1] = 64; // G
+		w[i + 2] = 200; // R
+		w[i + 3] = 255; // A
+	}
+
+	SUBCASE("A well-formed file still loads") {
+		Ref<Image> image = memnew(Image());
+		REQUIRE(image->load_tga_from_buffer(tga) == OK);
+		CHECK(image->get_width() == 4);
+		CHECK(image->get_height() == 4);
+		CHECK(image->get_pixel(0, 0).r == doctest::Approx(200.0f / 255.0f));
+	}
+
+	SUBCASE("Truncated pixel data is rejected") {
+		PackedByteArray truncated = tga;
+		truncated.resize(18 + 4 * 4 * 4 / 2);
+		Ref<Image> image = memnew(Image());
+		ERR_PRINT_OFF;
+		CHECK(image->load_tga_from_buffer(truncated) != OK);
+		ERR_PRINT_ON;
+	}
+
+	SUBCASE("A truncated RLE stream is rejected") {
+		PackedByteArray rle;
+		rle.resize(18 + 1);
+		uint8_t *rle_w = rle.ptrw();
+		memset(rle_w, 0, rle.size());
+		rle_w[2] = 10; // RLE true-color.
+		encode_uint16(64, rle_w + 12);
+		encode_uint16(64, rle_w + 14);
+		rle_w[16] = 32;
+		rle_w[17] = 0x28;
+		// A single packet header byte, with none of the pixel data it promises.
+		rle_w[18] = 0x80;
+		Ref<Image> image = memnew(Image());
+		ERR_PRINT_OFF;
+		CHECK(image->load_tga_from_buffer(rle) != OK);
+		ERR_PRINT_ON;
+	}
+
+	SUBCASE("A zero dimension is rejected") {
+		PackedByteArray zero = tga;
+		encode_uint16(0, zero.ptrw() + 14);
+		Ref<Image> image = memnew(Image());
+		ERR_PRINT_OFF;
+		CHECK(image->load_tga_from_buffer(zero) != OK);
+		ERR_PRINT_ON;
+	}
+
+	SUBCASE("An unsupported pixel depth is rejected") {
+		PackedByteArray depth = tga;
+		depth.ptrw()[16] = 7;
+		Ref<Image> image = memnew(Image());
+		ERR_PRINT_OFF;
+		CHECK(image->load_tga_from_buffer(depth) != OK);
+		ERR_PRINT_ON;
+	}
+}
+#endif // MODULE_TGA_ENABLED
+
+TEST_CASE("[Image] PNG malformed header rejection") {
+	const Ref<Image> source = memnew(Image(8, 8, false, Image::FORMAT_RGBA8));
+	const PackedByteArray png = source->save_png_to_buffer();
+	REQUIRE(png.size() > 0);
+
+	SUBCASE("A well-formed file still loads") {
+		Ref<Image> image = memnew(Image());
+		REQUIRE(image->load_png_from_buffer(png) == OK);
+		CHECK(image->get_width() == 8);
+		CHECK(image->get_height() == 8);
+	}
+
+	SUBCASE("A truncated file is rejected") {
+		PackedByteArray truncated = png;
+		truncated.resize(png.size() / 2);
+		Ref<Image> image = memnew(Image());
+		ERR_PRINT_OFF;
+		CHECK(image->load_png_from_buffer(truncated) != OK);
+		ERR_PRINT_ON;
+	}
 }
 
 } // namespace TestImage
