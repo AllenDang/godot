@@ -490,6 +490,7 @@ TEST_CASE("[Image] Convert image") {
 	CHECK_MESSAGE(image2->get_data() == image_data, "Image conversion to invalid type (Image::FORMAT_MAX + 1) should not alter image.");
 }
 
+#if defined(MODULE_WEBP_ENABLED) || defined(MODULE_JPG_ENABLED)
 // A horizontal/vertical gradient, so a downscale that lost a whole axis or
 // transposed the image would be visible in the sampled pixels.
 static Ref<Image> _make_gradient(int p_width, int p_height) {
@@ -501,6 +502,7 @@ static Ref<Image> _make_gradient(int p_width, int p_height) {
 	}
 	return image;
 }
+#endif // MODULE_WEBP_ENABLED || MODULE_JPG_ENABLED
 
 #ifdef MODULE_WEBP_ENABLED
 TEST_CASE("[Image] Load WebP from buffer scaled") {

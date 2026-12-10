@@ -310,8 +310,8 @@ Error ImageLoaderTGA::load_image(Ref<Image> p_image, Ref<FileAccess> f, BitField
 		err = FAILED; // TGA data appears to be truncated (fewer bytes than expected).
 	}
 
-	if (tga_header.image_width <= 0 || tga_header.image_height <= 0 ||
-			tga_header.image_width > Image::MAX_WIDTH || tga_header.image_height > Image::MAX_HEIGHT) {
+	// Both extents are uint16, so they cannot reach the Image::MAX_* ceilings.
+	if (tga_header.image_width == 0 || tga_header.image_height == 0) {
 		err = FAILED;
 	}
 
