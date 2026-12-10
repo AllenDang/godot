@@ -576,7 +576,8 @@ layout(set = 1, binding = 35, std430) restrict readonly buffer ZBinLightGridBuff
 zbin_grid;
 
 #include "../environment/local_fog_volume_inc.glsl"
-layout(set=1,binding=48,std140) uniform LocalFogVolumes { LocalFogVolumeGPU volumes[64]; } lfv;
+// Adreno 730 qglc fails to link fragment shaders that dynamically index this array as a UBO.
+layout(set=1,binding=48,std430) restrict readonly buffer LocalFogVolumes { LocalFogVolumeGPU volumes[]; } lfv;
 layout(set=1,binding=50) uniform texture3D near_fog_volume;
 layout(set=1,binding=51) uniform texture2D near_fog_shafts;
 layout(set=1,binding=49) uniform texture2D local_fog_terrain;
