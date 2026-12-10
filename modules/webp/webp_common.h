@@ -41,4 +41,11 @@ Vector<uint8_t> _webp_packer(const Ref<Image> &p_image, float p_quality, bool p_
 // Given a WebP file, unpack it into an image.
 Ref<Image> _webp_unpack(const Vector<uint8_t> &p_buffer);
 Error webp_load_image_from_buffer(Image *p_image, const uint8_t *p_buffer, int p_buffer_len);
+// As above, but decodes directly at a reduced size when the source exceeds
+// (p_max_width, p_max_height), preserving aspect ratio and never upscaling.
+// A non-positive limit means "no limit" on that axis.
+Error webp_load_image_from_buffer_scaled(Image *p_image, const uint8_t *p_buffer, int p_buffer_len, int p_max_width, int p_max_height);
+// Initializes libwebp's process-wide DSP function-pointer tables and lookup
+// tables exactly once, so concurrent decodes afterwards need no locking.
+void ensure_dsp_initialized();
 } //namespace WebPCommon

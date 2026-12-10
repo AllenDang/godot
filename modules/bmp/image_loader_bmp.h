@@ -63,7 +63,8 @@ protected:
 		struct bmp_info_header_s {
 			uint32_t bmp_header_size = 0;
 			uint32_t bmp_width = 0;
-			uint32_t bmp_height = 0;
+			// Signed: a negative height marks a top-down bitmap.
+			int32_t bmp_height = 0;
 			uint16_t bmp_planes = 0;
 			uint16_t bmp_bit_count = 0;
 			uint32_t bmp_compression = 0;

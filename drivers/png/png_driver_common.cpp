@@ -69,6 +69,16 @@ Error png_to_image(const uint8_t *p_source, size_t p_size, bool p_force_linear, 
 	ERR_FAIL_COND_V_MSG(check_error(png_img), ERR_FILE_CORRUPT, png_img.message);
 	ERR_FAIL_COND_V(!success, ERR_FILE_CORRUPT);
 
+	// Reject out-of-range dimensions before any pixel buffer is allocated.
+	const uint64_t png_width = png_img.width;
+	const uint64_t png_height = png_img.height;
+	if (png_width == 0 || png_height == 0 ||
+			png_width > (uint64_t)Image::MAX_WIDTH || png_height > (uint64_t)Image::MAX_HEIGHT ||
+			png_width * png_height > (uint64_t)Image::MAX_PIXELS) {
+		png_image_free(&png_img); // only required when we return before finish_read
+		ERR_FAIL_V_MSG(ERR_FILE_CORRUPT, vformat("PNG image dimensions are out of range: %dx%d.", (int64_t)png_width, (int64_t)png_height));
+	}
+
 	// flags to be masked out of input format to give target format
 	const png_uint_32 format_mask = ~(
 			// convert component order to RGBA
