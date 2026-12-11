@@ -2070,8 +2070,8 @@ void RenderAngeUnified::_render_scene(RenderDataRD *p_render_data, const Color &
 			(msaa_gi || msaa_dof || scene_state.used_depth_texture || override_depth || _compositor_effects_has_flag(p_render_data, RSE::COMPOSITOR_EFFECT_FLAG_ACCESS_RESOLVED_DEPTH)) &&
 			RD::get_singleton()->has_feature(RD::SUPPORTS_FRAMEBUFFER_DEPTH_RESOLVE);
 	// GI consumes last frame's depth before the next opaque pass. On native resolve hardware it can
-	// reuse the attachment unless transparency can change it or the presentation target is external.
-	const bool copy_depth = !is_reflection_probe && (scene_state.used_depth_texture || msaa_dof || (msaa_gi && (!resolve_depth || scene_state.has_depth_writing_alpha || override_depth)));
+	// reuse the attachment unless pre-transparent effects or transparency can change it or the presentation target is external.
+	const bool copy_depth = !is_reflection_probe && (scene_state.used_depth_texture || msaa_dof || (msaa_gi && (!resolve_depth || ce_has_pre_transparent || scene_state.has_depth_writing_alpha || override_depth)));
 
 	const bool use_flora_tile_vis = rb_data.is_valid() && !copy_canvas && RendererRD::FloraTileVis::is_supported(rb, is_reflection_probe, use_msaa);
 	const bool flora_desktop_compute = use_flora_tile_vis && rb->is_flora_desktop_tile_compute();
@@ -2471,8 +2471,9 @@ void RenderAngeUnified::_render_scene(RenderDataRD *p_render_data, const Color &
 	if (copy_depth || (separate_transparents && global_surface_data.depth_texture_used)) {
 		_render_buffers_ensure_depth_texture(p_render_data);
 		if (copy_depth) {
-			aerial_perspective.record_scene_depth_copy(use_msaa && !resolve_depth);
-			_render_buffers_copy_depth_texture(p_render_data, use_msaa && !resolve_depth, msaa_gi || msaa_dof);
+			const bool resolve_msaa_depth = use_msaa && (!resolve_depth || (msaa_gi && ce_has_pre_transparent));
+			aerial_perspective.record_scene_depth_copy(resolve_msaa_depth);
+			_render_buffers_copy_depth_texture(p_render_data, resolve_msaa_depth, msaa_gi || msaa_dof);
 		}
 	}
 	if (separate_transparents) {
