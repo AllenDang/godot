@@ -103,6 +103,12 @@ public:
 		bool capsule_shadows = true;
 		int world_reflections = -1;
 		int screen_quality = 1;
+		int water_tier = -1;
+		bool water_ray_query = true;
+		float water_reflection_scale = 0.5f;
+
+		int resolved_water_tier() const { return water_tier < 0 ? screen_quality : water_tier; }
+
 		double water_budget_target_ms = 2.0;
 		double water_budget_frame_ms = 16.67;
 		int world_rays = 0;

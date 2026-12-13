@@ -936,6 +936,9 @@ Dictionary RendererEnvironmentStorage::environment_get_unified_lighting_state(RI
 	state[SNAME("water_budget_target_ms")] = settings.water_budget_target_ms;
 	state[SNAME("water_budget_frame_ms")] = settings.water_budget_frame_ms;
 	state[SNAME("screen_quality")] = tiers[settings.screen_quality];
+	state[SNAME("water_tier")] = settings.water_tier;
+	state[SNAME("water_ray_query")] = settings.water_ray_query;
+	state[SNAME("water_reflection_scale")] = settings.water_reflection_scale;
 	int distribution = settings.cascade_distribution;
 	if (distribution < 0) {
 		distribution = bool(GLOBAL_GET("rendering/lights_and_shadows/directional_shadow/ange_unified_near_first")) ? (bool(GLOBAL_GET("rendering/lights_and_shadows/directional_shadow/ange_unified_sdsm")) ? 2 : 1) : 0;
@@ -976,6 +979,9 @@ void RendererEnvironmentStorage::environment_set_unified_lighting(RID p_env, con
 	next.water_budget_frame_ms = p_options.get(SNAME("water_budget_frame_ms"), next.water_budget_frame_ms);
 	ERR_FAIL_COND(!(next.water_budget_target_ms > 0 && next.water_budget_frame_ms > 0));
 	next.screen_quality = CLAMP(int(p_options.get(SNAME("screen_quality"), 1)), 0, 2);
+	next.water_tier = CLAMP(int(p_options.get(SNAME("water_tier"), -1)), -1, 3);
+	next.water_ray_query = p_options.get(SNAME("water_ray_query"), true);
+	next.water_reflection_scale = CLAMP(float(p_options.get(SNAME("water_reflection_scale"), 0.5f)), 0.25f, 0.5f);
 	next.world_rays = int(p_options.get(SNAME("world_rays"), 0));
 	ERR_FAIL_COND(next.world_rays != 0 && next.world_rays != 32 && next.world_rays != 64);
 	next.world_refresh_frames = CLAMP(int(p_options.get(SNAME("world_refresh_frames"), 8)), 1, 64);
@@ -990,6 +996,9 @@ void RendererEnvironmentStorage::environment_set_unified_lighting(RID p_env, con
 			prev.contact_shadows != next.contact_shadows || prev.far_leaf_cutout != next.far_leaf_cutout ||
 			prev.capsule_shadows != next.capsule_shadows || prev.world_reflections != next.world_reflections ||
 			prev.screen_quality != next.screen_quality || prev.world_rays != next.world_rays ||
+			prev.water_tier != next.water_tier || prev.water_ray_query != next.water_ray_query ||
+			prev.water_reflection_scale != next.water_reflection_scale ||
+			prev.water_budget_frame_ms != next.water_budget_frame_ms || prev.water_budget_target_ms != next.water_budget_target_ms ||
 			prev.world_refresh_frames != next.world_refresh_frames || prev.cascade_distribution != next.cascade_distribution) {
 		env->unified_lighting = next;
 		RendererUtilities::bump_gi_scene_mutation_epoch();

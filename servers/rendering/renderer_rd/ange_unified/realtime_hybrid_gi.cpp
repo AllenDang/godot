@@ -617,7 +617,7 @@ void RealtimeHybridGI::reduce_pyramid(ScreenGIHistory::CachedResources &rc, uint
 	}
 }
 
-RID RealtimeHybridGI::project_lake(Ref<RenderSceneBuffersRD> rb, ScreenGIHistory &history, const Vector4 &plane, const LocalVector<float> &layer_bounds, RID opaque_color) {
+RID RealtimeHybridGI::project_lake(Ref<RenderSceneBuffersRD> rb, ScreenGIHistory &history, const Vector4 &plane, const LocalVector<float> &layer_bounds) {
 	const auto &cache = history.cache;
 	const StringName ctx = SNAME("ange_unified_water");
 	const Size2i size = cache.half_size;
@@ -643,7 +643,9 @@ RID RealtimeHybridGI::project_lake(Ref<RenderSceneBuffersRD> rb, ScreenGIHistory
 	for (int pass = 0; pass < 2; ++pass) {
 		const int variant = pass == 1 && pc.bound_count ? 2 : pass;
 		RID &set = history.cache.ppr_sets[cache.produced_slot][variant];
-		if (set.is_null() || !rd->uniform_set_is_valid(set)) {
+		// Layer-filtered PPR reads the current attachment before water writes it.
+		// Its source and depth ping may change independently of the pyramid slot.
+		if (variant == 2 || set.is_null() || !rd->uniform_set_is_valid(set)) {
 			const RID shader = ppr_shader.version_get_shader(ppr_version, variant);
 			const RD::Uniform target(RD::UNIFORM_TYPE_IMAGE, 0, winners);
 			const RD::Uniform depth(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 1, {nearest_sampler, cache.depth_mip[cache.produced_slot][0]});
@@ -653,7 +655,7 @@ RID RealtimeHybridGI::project_lake(Ref<RenderSceneBuffersRD> rb, ScreenGIHistory
 				set = sets->get_cache(shader, 0, target, depth, params);
 			} else if (variant == 2) {
 				set = sets->get_cache(shader, 0, target, depth,
-						RD::Uniform(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 2, { nearest_sampler, opaque_color }),
+						RD::Uniform(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 2, { nearest_sampler, rb->get_internal_texture() }),
 						RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 3, reflection), params,
 						RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 5, ppr_bounds),
 						RD::Uniform(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 6, { nearest_sampler, cache.produced_depth }));
@@ -674,7 +676,7 @@ RID RealtimeHybridGI::project_lake(Ref<RenderSceneBuffersRD> rb, ScreenGIHistory
 }
 
 void RealtimeHybridGI::produce_water_pyramid(Ref<RenderSceneBuffersRD> rb, ScreenGIHistory &history,
-		const RendererEnvironmentStorage::UnifiedLighting &quality, const Projection &projection, const Transform3D &camera, RID depth, RID color, uint64_t frame) {
+		const RendererEnvironmentStorage::UnifiedLighting &quality, const Projection &projection, const Transform3D &camera, RID saved_depth, uint64_t frame) {
 	prepare_pyramid(rb, history, quality, true, true);
 	auto &rc = history.cache;
 	const uint32_t slot = 1 - history.ping;
@@ -690,11 +692,11 @@ void RealtimeHybridGI::produce_water_pyramid(Ref<RenderSceneBuffersRD> rb, Scree
 	sp.luminance_multiplier = rb->get_luminance_multiplier();
 	sp.linear_radiance = 1;
 	RD::get_singleton()->buffer_update(screen_params_ubo, 0, sizeof(sp), &sp);
-	reduce_pyramid(rc, slot, depth, color, true);
+	reduce_pyramid(rc, slot, rb->get_depth_texture(), rb->get_internal_texture(), true);
 	rc.produced_frame = frame;
 	rc.produced_slot = slot;
 	rc.produced_projection = projection;
-	rc.produced_depth = depth;
+	rc.produced_depth = saved_depth; // Stable after hardware depth becomes the water attachment.
 }
 
 void RealtimeHybridGI::update_world_and_screen_probes(
@@ -923,6 +925,9 @@ void RealtimeHybridGI::update_world_and_screen_probes(
 
 	const bool pending = r_screen_history.cache.produced_depth.is_valid() &&
 			r_screen_history.cache.produced_frame == r_screen_history.input_frame;
+	// The pending world probe set can reference the old pyramid. Submit before
+	// a quality change replaces those textures.
+	flush_world_probes();
 	prepare_pyramid(p_rb, r_screen_history, p_quality, radiance || p_water || pending, p_water || pending);
 	auto &rc = r_screen_history.cache;
 	const Size2i half = rc.half_size;
@@ -986,9 +991,13 @@ void RealtimeHybridGI::update_world_and_screen_probes(
 
 	auto image = [](int p_binding, RID p_texture) { return RD::Uniform(RD::UNIFORM_TYPE_IMAGE, p_binding, p_texture); };
 	auto sampled = [](int p_binding, RID p_sampler, RID p_texture) { return RD::Uniform(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, p_binding, Vector<RID>({ p_sampler, p_texture })); };
-	flush_world_probes();
 	const bool reuse = pending && rc.produced_depth == p_prev_depth_tex &&
 			rc.produced_projection == r_screen_history.projection && rc.produced_slot == dst;
+	if (pending && !reuse) {
+		// A half-resolution history cannot be reduced again as a full-size input.
+		r_screen_history.valid = false;
+		return;
+	}
 	if (!reuse) {
 		reduce_pyramid(rc, dst, p_prev_depth_tex, radiance ? p_prev_color_tex : RID(), false);
 	}

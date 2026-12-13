@@ -51,7 +51,8 @@ vec4 water_lake_hit(vec2 uv, vec3 world_normal, vec3 surface) {
 	vec2 sample_uv = uv + (mat3(scene_data.view_matrix) * vec3(offset.x, 0.0, offset.y)).xy;
 	vec2 edge = min(sample_uv, 1.0 - sample_uv);
 	if (min(edge.x, edge.y) <= 0.0 || world_normal.y < 0.75) return vec4(0.0);
-	vec4 hit = textureLod(sampler2D(lake_reflection, SAMPLER_NEAREST_CLAMP), sample_uv, 0.0);
+	vec4 hit = textureLod(sampler2D(lake_reflection, SAMPLER_LINEAR_CLAMP), sample_uv, 0.0);
+	if (hit.a > 1e-4) hit.rgb /= hit.a;
 	hit.a *= smoothstep(0.0, 0.02, min(edge.x, edge.y)) * smoothstep(0.75, 0.95, world_normal.y);
 	return hit;
 }

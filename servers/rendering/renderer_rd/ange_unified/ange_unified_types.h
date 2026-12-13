@@ -91,8 +91,12 @@ struct alignas(16) AngeUnifiedParamsUBO {
 	float primary_sun_prev_clip_dir[4]; // Precomputed prev_view_proj * vec4(primary_sun_world_dir, 0.0) for SSCS.
 	WaterViewMedium water_view;
 	float water_budget[4]; // SSR steps, budget level (-1 for static low quality), caustic strength, fine-wave period scale.
+	float water_height_grid_bounds[4];
+	float water_caustic_params[4];
+	float water_reflection_params[4];
+	float water_tier_flags[4];
 };
 
-static_assert(sizeof(AngeUnifiedParamsUBO) == 928, "AngeUnifiedParamsUBO must remain 928 bytes for std140 layout parity");
+static_assert(sizeof(AngeUnifiedParamsUBO) == 992, "AngeUnifiedParamsUBO must remain 992 bytes for std140 layout parity");
 
 } // namespace RendererSceneRenderImplementation

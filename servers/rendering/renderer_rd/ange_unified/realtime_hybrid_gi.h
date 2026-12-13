@@ -190,8 +190,8 @@ private:
 	void prepare_pyramid(Ref<RenderSceneBuffersRD> p_rb, ScreenGIHistory &r_history, const RendererEnvironmentStorage::UnifiedLighting &p_quality, bool p_radiance, bool p_water);
 	void reduce_pyramid(ScreenGIHistory::CachedResources &rc, uint32_t dst, RID src_z, RID src_color, bool water);
 public:
-	RID project_lake(Ref<RenderSceneBuffersRD> rb, ScreenGIHistory &history, const Vector4 &plane, const LocalVector<float> &layer_bounds, RID opaque_color);
-	void produce_water_pyramid(Ref<RenderSceneBuffersRD> p_rb, ScreenGIHistory &r_history, const RendererEnvironmentStorage::UnifiedLighting &p_quality, const Projection &p_projection, const Transform3D &p_camera, RID p_depth, RID p_color, uint64_t p_frame);
+	RID project_lake(Ref<RenderSceneBuffersRD> rb, ScreenGIHistory &history, const Vector4 &plane, const LocalVector<float> &layer_bounds);
+	void produce_water_pyramid(Ref<RenderSceneBuffersRD> p_rb, ScreenGIHistory &r_history, const RendererEnvironmentStorage::UnifiedLighting &p_quality, const Projection &p_projection, const Transform3D &p_camera, RID p_saved_depth, uint64_t p_frame);
 	void initialize();
 	void free();
 

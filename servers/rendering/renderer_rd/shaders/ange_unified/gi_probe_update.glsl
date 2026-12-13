@@ -25,7 +25,7 @@ layout(set = 0, binding = 8, std140) uniform GiUpdateParams {
 	vec4 prev_cascade_origin_inv_step[3]; // xyz = prev world min corner, w = 1 / spacing
 	vec4 sun_dir_and_rsm_valid; // xyz = sun dir toward light, w = rsm_valid (1/0)
 	vec4 sun_color_and_hysteresis; // rgb = sun illuminance, w = temporal hysteresis
-	vec4 sky_top_and_prev_valid; // rgb = sky zenith irradiance, w = prev_screen_valid (1/0)
+	vec4 sky_top_and_prev_valid; // rgb = sky zenith irradiance, w = scene-to-linear multiplier (1 for water radiance, 0 if invalid)
 	vec4 sky_ground; // rgb = ground bounce base
 	ivec4 slice_update_range; // x = z_slice_begin, y = z_slice_end, z = full_refresh, w = perspective_view_z_check
 }

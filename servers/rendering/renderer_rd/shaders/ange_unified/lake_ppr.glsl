@@ -68,22 +68,34 @@ void main() {
 	int key = imageLoad(winners, source).r;
 	float confidence = 1.0;
 	if (key == 0) {
-		ivec2 left = max(pixel - ivec2(1, 0), ivec2(0));
-		ivec2 right = min(pixel + ivec2(1, 0), extent - 1);
-		int a = imageLoad(winners, left).r, b = imageLoad(winners, right).r;
-		source = a < b ? left : right;
-		key = min(a, b);
-		confidence = 0.65;
+		// Nearest reflected depth within each priority group. Empty keys are zero.
+		const ivec2 offsets[8] = ivec2[8](ivec2(0, -1), ivec2(0, 1), ivec2(-1, 0), ivec2(1, 0),
+				ivec2(-1, -1), ivec2(1, -1), ivec2(-1, 1), ivec2(1, 1));
+		for (int i = 0; i < 8; ++i) {
+			if ((i == 2 || i == 4) && key != 0) break;
+			ivec2 candidate = pixel + offsets[i];
+			if (any(lessThan(candidate, ivec2(0))) || any(greaterThanEqual(candidate, extent))) continue;
+			int depth_key = imageLoad(winners, candidate).r;
+			if (depth_key < key) {
+				source = candidate;
+				key = depth_key;
+				confidence = i < 4 ? 0.85 : 0.68;
+			}
+		}
 	}
 	vec4 result = vec4(0);
 	if (key != 0) {
 		vec3 point = mirror_point(view_position((vec2(source) + 0.5) / vec2(extent), intBitsToFloat(key + 2147483647)));
 		vec2 uv = projected(point);
 		if (inside(uv) && abs(textureLod(depths, uv, 0).r + point.z) < max(0.16, -point.z * 0.035)) {
-			#ifdef LIMIT_LAYERS
-			if (layer_selected(uv, point.z))
+#ifdef LIMIT_LAYERS
+			if (layer_selected(uv, point.z)) {
+				vec3 linear_color = textureLod(radiance, uv, 0).rgb * params.luminance_multiplier;
+				result = vec4(linear_color * confidence, confidence);
+			}
+#else
+			result = vec4(textureLod(radiance, uv, 0).rgb * confidence, confidence);
 #endif
-				result = vec4(textureLod(radiance, uv, 0).rgb, confidence);
 		}
 	}
 	imageStore(reflection, pixel, result);

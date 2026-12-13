@@ -145,7 +145,7 @@ void ange_reflect_world(vec3 world_pos, vec3 normal, vec3 direction, float rough
 	const float cone_slope2 = 0.171572875;
 	float tail = a2 * (1.0 + cone_slope2) / (a2 + cone_slope2);
 	// Low-reflectance surfaces give up the expensive sharp query earlier.
-	float importance = smoothstep(0.04, 0.25, f0);
+	float importance = smoothstep(0.04, 0.25, max(f0, view_reflectance));
 	vec2 fade_range = mix(vec2(0.18, 0.35), vec2(0.65, 0.85), importance);
 	float broad = mix(tail, 1.0, smoothstep(fade_range.x, fade_range.y, roughness));
 #endif

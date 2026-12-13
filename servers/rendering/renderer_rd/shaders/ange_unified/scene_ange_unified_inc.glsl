@@ -267,7 +267,7 @@ layout(constant_id = 3) const bool sc_emulate_point_size = false;
 #define ANGE_GBUF_FLAG_FOG_DISABLED (1u << 3)
 #define ANGE_GBUF_FLAG_SPECULAR_OCCLUSION_DISABLED (1u << 4)
 
-// Exact std140 UBO matching AngeUnifiedParamsUBO (928 bytes):
+// Exact std140 UBO matching AngeUnifiedParamsUBO (992 bytes):
 struct AngeUnifiedParams {
 	mat4 prev_view_proj;
 	vec4 prev_view_depth_row;
@@ -293,6 +293,10 @@ struct AngeUnifiedParams {
 	vec4 water_scatter;
 	vec4 water_ray_controls;
 	vec4 water_budget;
+	vec4 water_height_grid_bounds;
+	vec4 water_caustic_params;
+	vec4 water_reflection_params;
+	vec4 water_tier_flags;
 };
 
 /* Set 0: Base Pass */
@@ -387,6 +391,9 @@ layout(set = 0, binding = 16) uniform texture2D ltc_lut2;
 layout(set = 0, binding = 17) uniform texture2D area_light_atlas;
 layout(set = 0, binding = 18) uniform texture2D kulla_conty_lut;
 layout(set = 0, binding = 19) uniform texture2D water_absorption_lut;
+layout(set = 0, binding = 20) uniform texture2D water_detail_atlas;
+layout(set = 0, binding = 21) uniform texture2D water_rain_flipbook;
+layout(set = 0, binding = 22) uniform texture2D water_breaker_lut;
 
 /* Set 1: Render Pass */
 

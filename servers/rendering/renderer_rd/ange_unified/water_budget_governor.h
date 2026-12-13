@@ -82,7 +82,9 @@ struct WaterBudgetGovernor {
 		ema_frame_gpu_ms += weight * (frame_ms - ema_frame_gpu_ms);
 		if (water_ms > 0) {
 			ema_water_gpu_ms += (ema_water_gpu_ms == 0 ? 1.0 : 0.125) * (water_ms - ema_water_gpu_ms);
-			upper_ms = water_ms;
+			// Mixed transparency contributes its projected share to the hot
+			// decision. Keep the measured full pass as the recovery bound.
+			upper_ms = std::max(upper_ms, water_ms);
 		}
 		if (!(upper_ms > 0) || !std::isfinite(upper_ms)) {
 			hot_frames = cool_frames = 0;
