@@ -118,6 +118,7 @@ public:
 	virtual void camera_set_camera_attributes(RID p_camera, RID p_attributes);
 	virtual void camera_set_compositor(RID p_camera, RID p_compositor);
 	virtual void camera_set_use_vertical_aspect(RID p_camera, bool p_enable);
+	virtual bool camera_uses_motion_blur(RID p_camera, RID p_scenario) override;
 	virtual bool camera_uses_physical_dof(RID p_camera, RID p_scenario) const override;
 	virtual bool is_camera(RID p_camera) const;
 
@@ -1397,6 +1398,8 @@ public:
 
 	// SSAO
 	PASS1RC(Dictionary, environment_get_unified_lighting_state, RID)
+	PASS4(environment_set_motion_blur, RID, bool, float, float)
+	PASS1RC(Dictionary, environment_get_motion_blur, RID)
 	PASS2(environment_set_postfx_state, RID, const Dictionary &)
 	PASS2(environment_set_unified_lighting, RID, const Dictionary &)
 	PASS10(environment_set_ssao, RID, bool, float, float, float, float, float, float, float, float)

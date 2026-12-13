@@ -871,6 +871,8 @@ public:
 	FUNC1(environment_set_ssr_roughness_quality, RSE::EnvironmentSSRRoughnessQuality)
 
 	FUNC1RC(Dictionary, environment_get_unified_lighting_state, RID)
+	FUNC4(environment_set_motion_blur, RID, bool, float, float)
+	FUNC1RC(Dictionary, environment_get_motion_blur, RID)
 	FUNC2(environment_set_postfx_state, RID, const Dictionary &)
 	FUNC2(environment_set_unified_lighting, RID, const Dictionary &)
 	FUNC10(environment_set_ssao, RID, bool, float, float, float, float, float, float, float, float)

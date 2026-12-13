@@ -395,7 +395,16 @@ void RendererViewport::_draw_viewport(Viewport *p_viewport) {
 	// Select scene precision before allocating attachments, including camera overrides.
 	const bool physical = can_draw_3d && !p_viewport->transparent_bg && p_viewport->postfx.profile == ViewportPostFX::MOBILE &&
 			RSG::scene->camera_uses_physical_dof(p_viewport->camera, p_viewport->scenario);
-	if ((scenario_draw_canvas_bg || can_draw_3d) && (!p_viewport->render_buffers.is_valid() || physical != p_viewport->postfx.physical_dof)) {
+	const bool blur = can_draw_3d && RendererEnvironmentStorage::get_singleton()->has_motion_blur() &&
+			RSG::scene->camera_uses_motion_blur(p_viewport->camera, p_viewport->scenario);
+	const bool blur_changed = blur != p_viewport->postfx.motion_blur;
+	if (blur_changed) {
+		// Mesh and particle storage need previous transforms even at native resolution.
+		const bool before = _viewport_requires_motion_vectors(p_viewport);
+		p_viewport->postfx.motion_blur = blur;
+		num_viewports_with_motion_vectors += int(_viewport_requires_motion_vectors(p_viewport)) - int(before);
+	}
+	if ((scenario_draw_canvas_bg || can_draw_3d) && (!p_viewport->render_buffers.is_valid() || blur_changed || physical != p_viewport->postfx.physical_dof)) {
 		p_viewport->postfx.physical_dof = physical;
 		if (p_viewport->render_buffers.is_null()) {
 			p_viewport->render_buffers = RSG::scene->render_buffers_create();
@@ -1074,7 +1083,7 @@ void RendererViewport::viewport_set_postfx(RID p_viewport, int p_profile, int p_
 	if (fx.profile == p_profile && fx.upscaler == p_upscaler && fx.mip_lod_bias_offset == p_mip_lod_bias_offset && fx.sharpness == p_sharpness) {
 		return;
 	}
-	fx = { ViewportPostFX::Profile(p_profile), ViewportPostFX::Upscaler(p_upscaler), p_mip_lod_bias_offset, p_sharpness, fx.physical_dof };
+	fx = { ViewportPostFX::Profile(p_profile), ViewportPostFX::Upscaler(p_upscaler), p_mip_lod_bias_offset, p_sharpness, fx.physical_dof, fx.motion_blur };
 	_configure_3d_render_buffers(viewport);
 }
 
@@ -1132,7 +1141,7 @@ void RendererViewport::_viewport_set_size(Viewport *p_viewport, int p_width, int
 }
 
 bool RendererViewport::_viewport_requires_motion_vectors(Viewport *p_viewport) {
-	return p_viewport->use_taa ||
+	return p_viewport->postfx.motion_blur || p_viewport->use_taa ||
 			RSE::scaling_3d_mode_type(p_viewport->scaling_3d_mode) == RSE::VIEWPORT_SCALING_3D_TYPE_TEMPORAL ||
 			p_viewport->debug_draw == RSE::VIEWPORT_DEBUG_DRAW_MOTION_VECTORS || p_viewport->force_motion_vectors;
 }

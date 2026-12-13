@@ -36,6 +36,15 @@
 
 class RendererEnvironmentStorage {
 public:
+	struct MotionBlurSettings {
+		bool enabled = false;
+		float shutter_angle = 180.0f;
+		float max_radius_px = 36.0f;
+	};
+
+	bool has_motion_blur() const { return motion_blur_count != 0; }
+	MotionBlurSettings environment_get_motion_blur_settings(RID p_env) const;
+
 	// Canonical linear radiance and per-meter coefficients. Matches HeightFogData
 	// in height_fog_inc.glsl; the author-unit conversion belongs to the caller.
 	struct HeightFogData {
@@ -113,6 +122,7 @@ private:
 
 	// Environment
 	struct Environment {
+		MotionBlurSettings motion_blur;
 		Dictionary postfx_state;
 		UnifiedLighting unified_lighting;
 		// Note, we capture and store all environment parameters received from Godot here.
@@ -238,6 +248,7 @@ private:
 		RID color_correction;
 	};
 
+	uint32_t motion_blur_count = 0;
 	mutable RID_Owner<Environment, true> environment_owner;
 
 public:
@@ -351,6 +362,8 @@ public:
 	// SSAO
 	UnifiedLighting environment_get_unified_lighting(RID p_env) const;
 	Dictionary environment_get_unified_lighting_state(RID p_env) const;
+	void environment_set_motion_blur(RID p_env, bool p_enabled, float p_shutter_angle, float p_max_radius_px);
+	Dictionary environment_get_motion_blur(RID p_env) const;
 	void environment_set_postfx_state(RID p_env, const Dictionary &p_state);
 	const Dictionary &environment_get_postfx_state(RID p_env) const;
 	void environment_set_unified_lighting(RID p_env, const Dictionary &p_options);

@@ -57,6 +57,7 @@ namespace RendererRD { class CombineLUT; class ExposureHistogram; }
 #endif
 
 namespace RendererRD {
+class MotionBlur;
 class BilateralGrid;
 }
 
@@ -76,6 +77,7 @@ protected:
 	RendererRD::CombineLUT *combine_lut = nullptr;
 	RendererRD::ToneMapper *tone_mapper = nullptr;
 	RendererRD::FSR *fsr = nullptr;
+	RendererRD::MotionBlur *motion_blur = nullptr;
 	RendererRD::MobileTAAU *mobile_taau = nullptr;
 	RendererRD::VRS *vrs = nullptr;
 	RendererRD::Resolve *resolve_effects = nullptr;
@@ -123,7 +125,7 @@ protected:
 	void _render_buffers_copy_screen_texture(const RenderDataRD *p_render_data);
 	void _render_buffers_ensure_depth_texture(const RenderDataRD *p_render_data);
 	void _render_buffers_copy_depth_texture(const RenderDataRD *p_render_data, bool p_use_msaa = false, bool p_nearest_surface = false);
-	void _render_buffers_post_process_and_tonemap(const RenderDataRD *p_render_data, bool p_use_msaa = false);
+	void _render_buffers_post_process_and_tonemap(const RenderDataRD *p_render_data, bool p_use_msaa = false, bool p_motion_blur = false);
 	void _post_process_subpass(RID p_source_texture, RID p_framebuffer, const RenderDataRD *p_render_data);
 	void _disable_clear_request(const RenderDataRD *p_render_data);
 

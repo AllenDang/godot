@@ -68,6 +68,9 @@ void RendererEnvironmentStorage::environment_free(RID p_rid) {
 		RendererRD::AerialPerspective::get_singleton()->free_environment(p_rid);
 	}
 #endif
+	if (motion_blur_count && environment_get_motion_blur_settings(p_rid).enabled) {
+		--motion_blur_count;
+	}
 	environment_owner.free(p_rid);
 }
 
@@ -946,6 +949,30 @@ Dictionary RendererEnvironmentStorage::environment_get_unified_lighting_state(RI
 RendererEnvironmentStorage::UnifiedLighting RendererEnvironmentStorage::environment_get_unified_lighting(RID p_env) const {
 	const Environment *env = environment_owner.get_or_null(p_env);
 	return env ? env->unified_lighting : UnifiedLighting();
+}
+
+void RendererEnvironmentStorage::environment_set_motion_blur(RID p_env, bool p_enabled, float p_shutter_angle, float p_max_radius_px) {
+	Environment *env = environment_owner.get_or_null(p_env);
+	ERR_FAIL_NULL(env);
+	ERR_FAIL_COND(!(p_shutter_angle >= 0 && p_shutter_angle <= 360 && p_max_radius_px >= 4 && p_max_radius_px <= 48));
+	if (env->motion_blur.enabled != p_enabled) {
+		motion_blur_count += p_enabled ? 1 : -1;
+	}
+	env->motion_blur = { p_enabled, p_shutter_angle, p_max_radius_px };
+}
+
+RendererEnvironmentStorage::MotionBlurSettings RendererEnvironmentStorage::environment_get_motion_blur_settings(RID p_env) const {
+	const Environment *env = environment_owner.get_or_null(p_env);
+	return env ? env->motion_blur : MotionBlurSettings();
+}
+
+Dictionary RendererEnvironmentStorage::environment_get_motion_blur(RID p_env) const {
+	const MotionBlurSettings blur = environment_get_motion_blur_settings(p_env);
+	Dictionary state;
+	state[SNAME("enabled")] = blur.enabled;
+	state[SNAME("shutter_angle")] = blur.shutter_angle;
+	state[SNAME("max_radius_px")] = blur.max_radius_px;
+	return state;
 }
 
 const Dictionary &RendererEnvironmentStorage::environment_get_postfx_state(RID p_env) const {

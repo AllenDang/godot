@@ -3131,6 +3131,8 @@ void RenderingServer::_bind_methods() {
 	ClassDB::bind_method(D_METHOD("environment_set_adjustment", "env", "enable", "brightness", "contrast", "saturation", "use_1d_color_correction", "color_correction"), &RenderingServer::environment_set_adjustment);
 	ClassDB::bind_method(D_METHOD("environment_set_ssr", "env", "enable", "max_steps", "fade_in", "fade_out", "depth_tolerance"), &RenderingServer::environment_set_ssr);
 	ClassDB::bind_method(D_METHOD("environment_get_unified_lighting_state", "env"), &RenderingServer::environment_get_unified_lighting_state);
+	ClassDB::bind_method(D_METHOD("environment_set_motion_blur", "env", "enabled", "shutter_angle", "max_radius_px"), &RenderingServer::environment_set_motion_blur);
+	ClassDB::bind_method(D_METHOD("environment_get_motion_blur", "env"), &RenderingServer::environment_get_motion_blur);
 	ClassDB::bind_method(D_METHOD("environment_set_postfx_state", "env", "state"), &RenderingServer::environment_set_postfx_state);
 	ClassDB::bind_method(D_METHOD("get_postfx_display_info", "window"), &RenderingServer::get_postfx_display_info, DEFVAL(0));
 	ClassDB::bind_method(D_METHOD("get_postfx_capabilities"), &RenderingServer::get_postfx_capabilities);

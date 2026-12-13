@@ -182,7 +182,7 @@ void RenderSceneBuffersRD::configure(const RenderSceneBuffersConfiguration *p_co
 
 	render_target = p_config->get_render_target();
 	postfx = p_config->get_postfx();
-	force_hdr = postfx.physical_dof || postfx.profile == ViewportPostFX::AAA || texture_storage->render_target_get_scene_hdr(render_target) || (preferred_data_format == RD::DATA_FORMAT_B10G11R11_UFLOAT_PACK32 && texture_storage->render_target_get_transparent(render_target));
+	force_hdr = postfx.motion_blur || postfx.physical_dof || postfx.profile == ViewportPostFX::AAA || texture_storage->render_target_get_scene_hdr(render_target) || (preferred_data_format == RD::DATA_FORMAT_B10G11R11_UFLOAT_PACK32 && texture_storage->render_target_get_transparent(render_target));
 
 	target_size = p_config->get_target_size();
 	internal_size = p_config->get_internal_size();
@@ -210,7 +210,7 @@ void RenderSceneBuffersRD::configure(const RenderSceneBuffersConfiguration *p_co
 	// Create our color buffer.
 	const bool resolve_target = msaa_3d != RSE::VIEWPORT_MSAA_DISABLED;
 	const bool transparent_bg = render_target.is_valid() && texture_storage->render_target_get_transparent(render_target);
-	if (postfx.profile == ViewportPostFX::MOBILE && !postfx.physical_dof && !transparent_bg && !can_be_storage) {
+	if (postfx.profile == ViewportPostFX::MOBILE && !postfx.motion_blur && !postfx.physical_dof && !transparent_bg && !can_be_storage) {
 		// Non-transparent Mobile 3D viewports use 32-bit packed float HDR (B10G11R11_UFLOAT_PACK32),
 		// enabling full linear HDR range (luminance_multiplier = 1.0) at 32bpp with hardware AFBC/UBWC.
 		const uint32_t probe_usage = get_color_usage_bits(resolve_target, false, can_be_storage);
@@ -228,7 +228,16 @@ void RenderSceneBuffersRD::configure(const RenderSceneBuffersConfiguration *p_co
 	// (it means we cannot sample from it, we cannot copy from/to it) to save VRAM (and maybe performance too).
 
 	// Create our depth buffer. Non-MSAA depth is per-frame discardable so TBDR skips depth/stencil writeback when unread (and keeps stencilStoreOp=DONT_CARE even when depth is sampled by TAAU).
-	create_texture(RB_SCOPE_BUFFERS, RB_TEX_DEPTH, get_depth_format(resolve_target, false, can_be_storage), get_depth_usage_bits(resolve_target, false, can_be_storage), RD::TEXTURE_SAMPLES_1, Size2i(), 0, 1, true, !resolve_target);
+	uint32_t depth_usage = get_depth_usage_bits(resolve_target, false, can_be_storage);
+	if (postfx.motion_blur && (depth_usage & RD::TEXTURE_USAGE_DEPTH_RESOLVE_ATTACHMENT_BIT)) {
+		// The sparse velocity pass depth-tests against this resolve attachment.
+		depth_usage |= RD::TEXTURE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT;
+	}
+	// Use float depth for shutter reprojection, retaining the scene stencil plane.
+	const bool shutter_depth = postfx.motion_blur && !can_be_storage;
+	const RD::DataFormat depth_format = shutter_depth && (depth_usage & RD::TEXTURE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT) ?
+			RD::DATA_FORMAT_D32_SFLOAT_S8_UINT : get_depth_format(resolve_target, false, can_be_storage);
+	create_texture(RB_SCOPE_BUFFERS, RB_TEX_DEPTH, depth_format, depth_usage, RD::TEXTURE_SAMPLES_1, Size2i(), 0, 1, true, !resolve_target);
 
 	// Create our MSAA buffers.
 	if (msaa_3d == RSE::VIEWPORT_MSAA_DISABLED) {
@@ -236,7 +245,7 @@ void RenderSceneBuffersRD::configure(const RenderSceneBuffersConfiguration *p_co
 	} else {
 		texture_samples = msaa_to_samples(msaa_3d);
 		create_texture(RB_SCOPE_BUFFERS, RB_TEX_COLOR_MSAA, get_base_data_format(), get_color_usage_bits(false, true, can_be_storage), texture_samples, Size2i(), 0, 1, true, true);
-		create_texture(RB_SCOPE_BUFFERS, RB_TEX_DEPTH_MSAA, get_depth_format(false, true, can_be_storage), get_depth_usage_bits(false, true, can_be_storage), texture_samples, Size2i(), 0, 1, true, true);
+		create_texture(RB_SCOPE_BUFFERS, RB_TEX_DEPTH_MSAA, shutter_depth ? RD::DATA_FORMAT_D32_SFLOAT_S8_UINT : get_depth_format(false, true, can_be_storage), get_depth_usage_bits(false, true, can_be_storage), texture_samples, Size2i(), 0, 1, true, true);
 	}
 
 	// VRS (note, our vrs object will only be set if VRS is supported)
@@ -842,6 +851,13 @@ void RenderSceneBuffersRD::ensure_velocity() {
 			create_texture(RB_SCOPE_BUFFERS, RB_TEX_VELOCITY_MSAA, get_velocity_format(), get_velocity_usage_bits(false, msaa, need_storage), texture_samples, Size2i(), 0, 1, true, true);
 		}
 	}
+}
+
+bool RenderSceneBuffersRD::uses_multisample_motion() const {
+	// Without hardware depth resolve the single-sample copy is R32F, not a depth attachment.
+	return postfx.motion_blur && msaa_3d != RSE::VIEWPORT_MSAA_DISABLED &&
+			!RD::get_singleton()->has_feature(RD::SUPPORTS_FRAMEBUFFER_DEPTH_RESOLVE) &&
+			RendererRD::TextureStorage::get_singleton()->render_target_get_override_velocity(render_target).is_null();
 }
 
 bool RenderSceneBuffersRD::has_velocity_buffer(bool p_has_msaa) {

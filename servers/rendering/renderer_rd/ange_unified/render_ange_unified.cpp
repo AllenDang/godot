@@ -506,6 +506,9 @@ RID RenderAngeUnified::RenderBufferDataAngeUnified::get_gbuffer_input_uniform_se
 
 RID RenderAngeUnified::RenderBufferDataAngeUnified::get_motion_vectors_fb() {
 	ERR_FAIL_NULL_V(render_buffers, RID());
+	if (render_buffers->uses_multisample_motion()) {
+		return FramebufferCacheRD::get_singleton()->get_cache_multiview(render_buffers->get_view_count(), render_buffers->get_velocity_buffer(true), render_buffers->get_depth_msaa());
+	}
 	RID velocity = render_buffers->get_velocity_buffer(false);
 	RID velocity_depth = render_buffers->get_velocity_depth_buffer();
 	if (velocity_depth.is_null()) {
@@ -1838,7 +1841,8 @@ void RenderAngeUnified::_render_scene(RenderDataRD *p_render_data, const Color &
 	const RSE::ViewportScaling3DMode scaling_mode = rb->get_scaling_3d_mode();
 	const bool using_engine_taau = !is_reflection_probe && (rb->uses_mobile_temporal_upscaler() || rb->get_use_taa());
 	const bool ce_needs_mvs = _compositor_effects_has_flag(p_render_data, RSE::COMPOSITOR_EFFECT_FLAG_NEEDS_MOTION_VECTORS);
-	const bool motion_vectors_required = !is_reflection_probe && (has_override_velocity || using_debug_mvs || using_engine_taau || ce_needs_mvs);
+	const bool motion_blur_active = !is_reflection_probe && rb->get_postfx().motion_blur && _debug_draw_can_use_effects(get_debug_draw_mode());
+	const bool motion_vectors_required = !is_reflection_probe && (motion_blur_active || has_override_velocity || using_debug_mvs || using_engine_taau || ce_needs_mvs);
 	p_render_data->scene_data->calculate_motion_vectors = motion_vectors_required;
 
 	p_render_data->scene_data->directional_light_count = 0;
@@ -2136,7 +2140,7 @@ void RenderAngeUnified::_render_scene(RenderDataRD *p_render_data, const Color &
 
 	const bool override_depth = use_msaa && render_target.is_valid() && texture_storage->render_target_get_override_depth(render_target).is_valid();
 	const bool resolve_depth = use_msaa && !is_reflection_probe &&
-			(using_engine_taau || msaa_gi || msaa_dof || scene_state.used_depth_texture || override_depth || _compositor_effects_has_flag(p_render_data, RSE::COMPOSITOR_EFFECT_FLAG_ACCESS_RESOLVED_DEPTH)) &&
+			(motion_blur_active || using_engine_taau || msaa_gi || msaa_dof || scene_state.used_depth_texture || override_depth || _compositor_effects_has_flag(p_render_data, RSE::COMPOSITOR_EFFECT_FLAG_ACCESS_RESOLVED_DEPTH)) &&
 			RD::get_singleton()->has_feature(RD::SUPPORTS_FRAMEBUFFER_DEPTH_RESOLVE);
 	// GI consumes last frame's depth before the next opaque pass. On native resolve hardware it can
 	// reuse the attachment unless transparency can change it or the presentation target is external.
@@ -2150,7 +2154,7 @@ void RenderAngeUnified::_render_scene(RenderDataRD *p_render_data, const Color &
 	const bool screen_gi = quality.screen_ao || quality.screen_bounce || quality.screen_bent_normal ||
 			quality.world_bounce || world_voxels.wants_reflections(quality.world_reflections);
 	const Dictionary &post_state = RendererEnvironmentStorage::get_singleton()->environment_get_postfx_state(p_render_data->environment);
-	const bool post_neighborhood = bool(post_state.get("local", false)) || float(post_state.get("sharpen_strength", 0)) > 0;
+	const bool post_neighborhood = motion_blur_active || bool(post_state.get("local", false)) || float(post_state.get("sharpen_strength", 0)) > 0;
 	// PowerVR (ImgTec) Vulkan drivers silently drop the final subpass color write when
 	// Tonemap is merged into the main render pass. Fall back to a separate post-process
 	// and tonemap pass on ImgTec, matching the FloraTileVis workaround.
@@ -2632,10 +2636,10 @@ void RenderAngeUnified::_render_scene(RenderDataRD *p_render_data, const Color &
 		rb_data->last_resolved_color = RID();
 		rb_data->last_resolved_depth = RID();
 	}
-	if (!tile_output && !is_reflection_probe && (!use_msaa || msaa_gi || using_engine_taau)) {
+	if (!tile_output && !is_reflection_probe && (!use_msaa || msaa_gi || using_engine_taau || motion_blur_active)) {
 		// Sparse dynamic motion vectors (0 cost for static terrain/buildings; (-1, -1) sentinel derived inline by MobileTAAU):
 		if (rb_data.is_valid() && motion_vectors_required) {
-			if (has_override_velocity || (use_msaa && !resolve_depth)) {
+			if (has_override_velocity || (use_msaa && !resolve_depth && !motion_blur_active)) {
 				rb_data->velocity_static_cleared = false;
 			} else {
 				const bool need_draw = scene_state.has_dynamic_opaque_motion;
@@ -2658,7 +2662,7 @@ void RenderAngeUnified::_render_scene(RenderDataRD *p_render_data, const Color &
 								_render_list(list, fmt, &params, 0, params.element_count);
 							};
 							draw_motion(RENDER_LIST_OPAQUE);
-							if (defer_fog && !render_list[RENDER_LIST_CUSTOM_FORWARD].elements.is_empty()) {
+							if ((motion_blur_active || defer_fog) && !render_list[RENDER_LIST_CUSTOM_FORWARD].elements.is_empty()) {
 								draw_motion(RENDER_LIST_CUSTOM_FORWARD);
 							}
 							RD::get_singleton()->draw_list_end();
@@ -2721,8 +2725,11 @@ void RenderAngeUnified::_render_scene(RenderDataRD *p_render_data, const Color &
 			_process_compositor_effects(RSE::COMPOSITOR_EFFECT_CALLBACK_TYPE_POST_TRANSPARENT, p_render_data);
 		}
 		RID scene_depth;
-		if (using_engine_taau || RSG::camera_attributes->camera_attributes_uses_dof(p_render_data->camera_attributes)) {
+		if ((motion_blur_active && has_override_velocity && use_msaa && !resolve_depth) || using_engine_taau || RSG::camera_attributes->camera_attributes_uses_dof(p_render_data->camera_attributes)) {
 			if (use_msaa && !resolve_depth) {
+				if (motion_blur_active && !copy_depth) {
+					_render_buffers_ensure_depth_texture(p_render_data);
+				}
 				_render_buffers_copy_depth_texture(p_render_data, true, true);
 			}
 			scene_depth = use_msaa ? (resolve_depth ? rb->get_depth_texture() : rb->get_texture(RB_SCOPE_BUFFERS, RB_TEX_BACK_DEPTH)) : rb_data->gbuf_depth[rb_data->curr_depth_ping];
@@ -2747,7 +2754,7 @@ void RenderAngeUnified::_render_scene(RenderDataRD *p_render_data, const Color &
 				rb_data->last_resolved_color = rb->get_taau_output_texture();
 			}
 		}
-		if (!tile_output) _render_buffers_post_process_and_tonemap(p_render_data, use_msaa);
+		if (!tile_output) _render_buffers_post_process_and_tonemap(p_render_data, use_msaa, motion_blur_active);
 		texture_storage->render_target_set_use_ign(rb->get_render_target(), quality.screen_quality == 0);
 		_disable_clear_request(p_render_data);
 	}

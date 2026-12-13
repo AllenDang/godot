@@ -681,6 +681,8 @@ public:
 	virtual void environment_set_ssr_roughness_quality(RSE::EnvironmentSSRRoughnessQuality p_quality) = 0;
 
 	virtual Dictionary environment_get_unified_lighting_state(RID p_env) const = 0;
+	virtual void environment_set_motion_blur(RID p_env, bool p_enabled, float p_shutter_angle, float p_max_radius_px) = 0;
+	virtual Dictionary environment_get_motion_blur(RID p_env) const = 0;
 	virtual void environment_set_postfx_state(RID p_env, const Dictionary &p_state) = 0;
 	Dictionary get_postfx_capabilities() const;
 	Dictionary get_postfx_display_info(int p_window = 0) const;

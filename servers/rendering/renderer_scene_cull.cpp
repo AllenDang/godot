@@ -159,6 +159,10 @@ void RendererSceneCull::camera_set_use_vertical_aspect(RID p_camera, bool p_enab
 	camera->vaspect = p_enable;
 }
 
+bool RendererSceneCull::camera_uses_motion_blur(RID p_camera, RID p_scenario) {
+	return RendererEnvironmentStorage::get_singleton()->environment_get_motion_blur_settings(_render_get_environment(p_camera, p_scenario)).enabled;
+}
+
 bool RendererSceneCull::camera_uses_physical_dof(RID p_camera, RID p_scenario) const {
 	const Camera *camera = camera_owner.get_or_null(p_camera);
 	const Scenario *scenario = scenario_owner.get_or_null(p_scenario);

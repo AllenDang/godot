@@ -612,6 +612,14 @@ Dictionary RendererSceneRender::environment_get_unified_lighting_state(RID p_env
 	return environment_storage.environment_get_unified_lighting_state(p_env);
 }
 
+void RendererSceneRender::environment_set_motion_blur(RID p_env, bool p_enabled, float p_shutter_angle, float p_max_radius_px) {
+	environment_storage.environment_set_motion_blur(p_env, p_enabled, p_shutter_angle, p_max_radius_px);
+}
+
+Dictionary RendererSceneRender::environment_get_motion_blur(RID p_env) const {
+	return environment_storage.environment_get_motion_blur(p_env);
+}
+
 void RendererSceneRender::environment_set_postfx_state(RID p_env, const Dictionary &p_state) {
 	environment_storage.environment_set_postfx_state(p_env, p_state);
 }

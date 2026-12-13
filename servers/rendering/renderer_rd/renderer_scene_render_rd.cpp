@@ -33,6 +33,7 @@
 #include "effects/bilateral_grid.h"
 #include "effects/combine_lut.h"
 #include "renderer_compositor_rd.h"
+#include "effects/motion_blur.h"
 #include "effects/exposure_histogram.h"
 
 #include "core/config/project_settings.h"
@@ -513,7 +514,7 @@ static RendererRD::ToneMapper::TonemapSettings::DebandingMode mobile_debanding_m
 	}
 }
 
-void RendererSceneRenderRD::_render_buffers_post_process_and_tonemap(const RenderDataRD *p_render_data, bool p_use_msaa) {
+void RendererSceneRenderRD::_render_buffers_post_process_and_tonemap(const RenderDataRD *p_render_data, bool p_use_msaa, bool p_motion_blur) {
 	RendererRD::TextureStorage *texture_storage = RendererRD::TextureStorage::get_singleton();
 
 	ERR_FAIL_NULL(p_render_data);
@@ -553,9 +554,21 @@ void RendererSceneRenderRD::_render_buffers_post_process_and_tonemap(const Rende
 	RID color_texture = use_taau_output ? rb->get_taau_output_texture() : (use_upscaled_texture ? rb->get_upscaled_texture() : rb->get_internal_texture());
 	Size2i color_size = (use_taau_output || use_upscaled_texture) ? target_size : rb->get_internal_size();
 
+	// Both mobile paths have finished temporal reconstruction. Keep its history sharp.
+	if (p_motion_blur) {
+		if (!motion_blur) {
+			motion_blur = memnew(RendererRD::MotionBlur);
+		}
+		const auto settings = RendererEnvironmentStorage::get_singleton()->environment_get_motion_blur_settings(p_render_data->environment);
+		color_texture = motion_blur->process(rb, *p_render_data->scene_data, settings, color_size, time_step);
+	}
+
 	auto get_color_slice = [&](uint32_t p_view) {
 		if (rb->get_view_count() == 1) {
 			return color_texture;
+		}
+		if (p_motion_blur) {
+			return RendererRD::MotionBlur::output_slice(rb, p_view);
 		}
 		if (use_taau_output) {
 			return rb->get_taau_output_texture(p_view);
@@ -619,6 +632,7 @@ void RendererSceneRenderRD::_render_buffers_post_process_and_tonemap(const Rende
 
 		RD::get_singleton()->draw_command_begin_label("Auto Exposure");
 
+		const Size2i meter_size = p_motion_blur ? color_size : rb->get_internal_size();
 		Ref<RendererRD::Luminance::LuminanceBuffers> luminance_buffers = luminance->get_luminance_buffers(rb);
 
 		uint64_t auto_exposure_version = RSG::camera_attributes->camera_attributes_get_auto_exposure_version(p_render_data->camera_attributes);
@@ -628,7 +642,7 @@ void RendererSceneRenderRD::_render_buffers_post_process_and_tonemap(const Rende
 		double step = RSG::camera_attributes->camera_attributes_get_auto_exposure_adjust_speed(p_render_data->camera_attributes) * time_step;
 		float auto_exposure_min_sensitivity = RSG::camera_attributes->camera_attributes_get_auto_exposure_min_sensitivity(p_render_data->camera_attributes);
 		float auto_exposure_max_sensitivity = RSG::camera_attributes->camera_attributes_get_auto_exposure_max_sensitivity(p_render_data->camera_attributes);
-		luminance->luminance_reduction(rb->get_internal_texture(), rb->get_internal_size(), luminance_buffers, auto_exposure_min_sensitivity, auto_exposure_max_sensitivity, step, set_immediate);
+		luminance->luminance_reduction(p_motion_blur ? color_texture : rb->get_internal_texture(), meter_size, luminance_buffers, auto_exposure_min_sensitivity, auto_exposure_max_sensitivity, step, set_immediate);
 
 		// Swap final reduce with prev luminance.
 
@@ -2111,6 +2125,9 @@ RendererSceneRenderRD::~RendererSceneRenderRD() {
 	}
 	if (fsr) {
 		memdelete(fsr);
+	}
+	if (motion_blur) {
+		memdelete(motion_blur);
 	}
 	if (mobile_taau) {
 		memdelete(mobile_taau);

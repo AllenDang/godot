@@ -202,6 +202,9 @@ RID RendererSceneRenderImplementation::RenderForwardMobile::RenderBufferDataForw
 	RendererRD::TextureStorage *texture_storage = RendererRD::TextureStorage::get_singleton();
 	ERR_FAIL_NULL_V(texture_storage, RID());
 
+	if (render_buffers->uses_multisample_motion()) {
+		return FramebufferCacheRD::get_singleton()->get_cache_multiview(render_buffers->get_view_count(), render_buffers->get_velocity_buffer(true), render_buffers->get_depth_msaa());
+	}
 	RID velocity = render_buffers->get_velocity_buffer(false);
 	RID velocity_depth = render_buffers->get_velocity_depth_buffer();
 	if (velocity_depth.is_null()) {
@@ -910,7 +913,8 @@ void RenderForwardMobile::_render_scene(RenderDataRD *p_render_data, const Color
 
 	const bool using_upscaling = !is_reflection_probe && rb->uses_mobile_temporal_upscaler();
 	const bool temporal_coverage = using_taa || using_upscaling;
-	bool motion_vectors_required = !is_reflection_probe && (has_override_velocity || using_debug_mvs || ce_needs_motion_vectors || using_taa || using_upscaling);
+	const bool motion_blur_active = !is_reflection_probe && rb->get_postfx().motion_blur && _debug_draw_can_use_effects(get_debug_draw_mode());
+	bool motion_vectors_required = !is_reflection_probe && (motion_blur_active || has_override_velocity || using_debug_mvs || ce_needs_motion_vectors || using_taa || using_upscaling);
 	p_render_data->scene_data->calculate_motion_vectors = motion_vectors_required;
 
 	p_render_data->scene_data->directional_light_count = 0;
@@ -928,14 +932,14 @@ void RenderForwardMobile::_render_scene(RenderDataRD *p_render_data, const Color
 	bool reverse_cull = p_render_data->scene_data->cam_transform.basis.determinant() < 0;
 	bool merge_transparent_pass = !temporal_coverage; // If true: we can do our transparent pass in the same pass as our opaque pass.
 	const Dictionary &post_state = RendererEnvironmentStorage::get_singleton()->environment_get_postfx_state(p_render_data->environment);
-	const bool post_neighborhood = bool(post_state.get("local", false)) || float(post_state.get("sharpen_strength", 0)) > 0;
+	const bool post_neighborhood = motion_blur_active || bool(post_state.get("local", false)) || float(post_state.get("sharpen_strength", 0)) > 0;
 	bool using_subpass_post_process = true; // If true: we can do our post processing in a subpass
 	RendererRD::MaterialStorage::Samplers samplers;
 	bool hdr_render_target = false;
 
 	RSE::ViewportMSAA msaa = rb->get_msaa_3d();
 	bool use_msaa = msaa != RSE::VIEWPORT_MSAA_DISABLED;
-	bool resolve_depth_buffer = (use_msaa && (has_depth_texture_override || temporal_coverage)); // We'll check more conditions later.
+	bool resolve_depth_buffer = (use_msaa && (has_depth_texture_override || temporal_coverage || motion_blur_active)); // We'll check more conditions later.
 
 	bool ce_has_post_opaque = _has_compositor_effect(RSE::COMPOSITOR_EFFECT_CALLBACK_TYPE_POST_OPAQUE, p_render_data);
 	bool ce_has_pre_transparent = _has_compositor_effect(RSE::COMPOSITOR_EFFECT_CALLBACK_TYPE_PRE_TRANSPARENT, p_render_data);
@@ -1688,7 +1692,7 @@ void RenderForwardMobile::_render_scene(RenderDataRD *p_render_data, const Color
 			}
 			RD::get_singleton()->draw_list_end();
 		}
-		if (rb_data.is_valid() && motion_vectors_required && !has_override_velocity && (!use_msaa || (temporal_coverage && supports_depth_resolve))) {
+		if (rb_data.is_valid() && motion_vectors_required && !has_override_velocity && (!use_msaa || motion_blur_active || (temporal_coverage && supports_depth_resolve))) {
 			const bool need_clear = !velocity_cleared_by_flora_subpass;
 			const bool need_draw = scene_state.has_dynamic_opaque_motion;
 			if (need_clear || need_draw) {
@@ -1725,7 +1729,7 @@ void RenderForwardMobile::_render_scene(RenderDataRD *p_render_data, const Color
 		}
 
 		RID resolved_depth;
-		if (use_msaa && !supports_depth_resolve && (temporal_coverage || RSG::camera_attributes->camera_attributes_uses_dof(p_render_data->camera_attributes))) {
+		if (use_msaa && !supports_depth_resolve && ((motion_blur_active && has_override_velocity) || temporal_coverage || RSG::camera_attributes->camera_attributes_uses_dof(p_render_data->camera_attributes))) {
 			_render_buffers_ensure_depth_texture(p_render_data);
 			_render_buffers_copy_depth_texture(p_render_data, true, true);
 			resolved_depth = rb->get_texture(RB_SCOPE_BUFFERS, RB_TEX_BACK_DEPTH);
@@ -1741,7 +1745,7 @@ void RenderForwardMobile::_render_scene(RenderDataRD *p_render_data, const Color
 		// If we need extra effects we do this in its own pass
 		RENDER_TIMESTAMP("Tonemap");
 
-		_render_buffers_post_process_and_tonemap(p_render_data, use_msaa);
+		_render_buffers_post_process_and_tonemap(p_render_data, use_msaa, motion_blur_active);
 
 		RD::get_singleton()->draw_command_end_label(); // Post process pass
 	}
