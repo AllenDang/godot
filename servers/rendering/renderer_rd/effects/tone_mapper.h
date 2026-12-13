@@ -150,7 +150,8 @@ private:
 		uint32_t lut_interpolation;
 		float ray_scale[2];
 		float sharpen, halation, threshold, knee, cap;
-		uint32_t optics;
+		uint32_t optics; // 112
+		float local_highlight_contrast, local_shadow_contrast, local_detail_strength, local_pad; // 128
 	};
 
 	/* tonemap actually writes to a framebuffer, which is
@@ -206,6 +207,9 @@ public:
 		float sharpen = 0, halation = 0, threshold = 0, knee = 0, cap = 0;
 		bool lens_dirt = false;
 		RID mean, narrow, wide, local_grid[2];
+		float local_highlight_contrast = 0.60f;
+		float local_shadow_contrast = 0.60f;
+		float local_detail_strength = 1.00f;
 		Vector2 ray_scale;
 		RID combined_lut;
 		uint32_t display_space = RD::COLOR_SPACE_REC709_NONLINEAR_SRGB;

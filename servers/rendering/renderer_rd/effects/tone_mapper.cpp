@@ -229,7 +229,11 @@ void ToneMapper::tonemapper_mobile(RID p_source_color, RID p_dst_framebuffer, co
 	MaterialStorage *material_storage = MaterialStorage::get_singleton();
 	ERR_FAIL_NULL(material_storage);
 
+	static_assert(sizeof(TonemapPushConstantMobile) <= 128, "TonemapPushConstantMobile must fit in 128-byte Vulkan push constant limit");
 	memset(&tonemap_mobile.push_constant, 0, sizeof(TonemapPushConstantMobile));
+	tonemap_mobile.push_constant.local_highlight_contrast = p_settings.local_highlight_contrast;
+	tonemap_mobile.push_constant.local_shadow_contrast = p_settings.local_shadow_contrast;
+	tonemap_mobile.push_constant.local_detail_strength = p_settings.local_detail_strength;
 
 	tonemap_mobile.push_constant.bcs[0] = p_settings.brightness;
 	tonemap_mobile.push_constant.bcs[1] = p_settings.contrast;
@@ -356,6 +360,9 @@ void ToneMapper::tonemapper_subpass(RD::DrawListID p_subpass_draw_list, RID p_so
 	ERR_FAIL_COND_MSG(p_settings.use_glow, "Glow is not supported when using subpasses.");
 
 	memset(&tonemap_mobile.push_constant, 0, sizeof(TonemapPushConstantMobile));
+	tonemap_mobile.push_constant.local_highlight_contrast = p_settings.local_highlight_contrast;
+	tonemap_mobile.push_constant.local_shadow_contrast = p_settings.local_shadow_contrast;
+	tonemap_mobile.push_constant.local_detail_strength = p_settings.local_detail_strength;
 
 	tonemap_mobile.push_constant.bcs[0] = p_settings.brightness;
 	tonemap_mobile.push_constant.bcs[1] = p_settings.contrast;

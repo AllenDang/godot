@@ -620,6 +620,10 @@ Dictionary RendererSceneRender::environment_get_motion_blur(RID p_env) const {
 	return environment_storage.environment_get_motion_blur(p_env);
 }
 
+Dictionary RendererSceneRender::environment_get_postfx_state(RID p_env) const {
+	return environment_storage.environment_get_postfx_state(p_env).duplicate(true);
+}
+
 void RendererSceneRender::environment_set_postfx_state(RID p_env, const Dictionary &p_state) {
 	environment_storage.environment_set_postfx_state(p_env, p_state);
 }

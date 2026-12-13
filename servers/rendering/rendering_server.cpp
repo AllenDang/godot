@@ -3134,6 +3134,7 @@ void RenderingServer::_bind_methods() {
 	ClassDB::bind_method(D_METHOD("environment_set_motion_blur", "env", "enabled", "shutter_angle", "max_radius_px"), &RenderingServer::environment_set_motion_blur);
 	ClassDB::bind_method(D_METHOD("environment_get_motion_blur", "env"), &RenderingServer::environment_get_motion_blur);
 	ClassDB::bind_method(D_METHOD("environment_set_postfx_state", "env", "state"), &RenderingServer::environment_set_postfx_state);
+	ClassDB::bind_method(D_METHOD("environment_get_postfx_state", "env"), &RenderingServer::environment_get_postfx_state);
 	ClassDB::bind_method(D_METHOD("get_postfx_display_info", "window"), &RenderingServer::get_postfx_display_info, DEFVAL(0));
 	ClassDB::bind_method(D_METHOD("get_postfx_capabilities"), &RenderingServer::get_postfx_capabilities);
 	ClassDB::bind_method(D_METHOD("environment_set_unified_lighting", "env", "options"), &RenderingServer::environment_set_unified_lighting);

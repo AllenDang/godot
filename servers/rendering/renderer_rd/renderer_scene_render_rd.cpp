@@ -783,17 +783,17 @@ void RendererSceneRenderRD::_render_buffers_post_process_and_tonemap(const Rende
 		}
 	}
 
-	if (metering) {
-		RenderingServerDefault::redraw_request();
-	}
 	if (metering || local) {
+		RenderingServerDefault::redraw_request();
+		const float temporal_speed = CLAMP(float(optics.get("local_temporal_speed", 6.0f)), 0.5f, 30.0f);
 		for (uint32_t eye = 0; eye < rb->get_view_count(); ++eye) {
 			RID analysis = RendererRD::ExposureHistogram::analysis(rb,analysis_size,eye);
 			if (!bloom) {
 				copy_effects->gaussian_glow_downsample_raster(get_color_slice(eye), RID(), rb->get_luminance_multiplier(), color_size, 1, true, 0, 1, 0, 0, 0, analysis, RendererRD::ExposureHistogram::previous_eye(rb, eye));
 			}
 			if (local) {
-				grids[eye] = bilateral_grid->build(rb, analysis, eye);
+				grids[eye] = bilateral_grid->build(rb, analysis, eye, p_render_data->environment,
+						p_render_data->scene_data->camera, p_render_data->scene_data->cut_revision, time_step, temporal_speed);
 			}
 			if (metering) {
 				exposure_histogram->measure(rb, p_render_data->environment, analysis, eye, time_step);
@@ -811,6 +811,11 @@ void RendererSceneRenderRD::_render_buffers_post_process_and_tonemap(const Rende
 
 		tonemap.local_grid[0] = grids[0];
 		tonemap.local_grid[1] = grids[1];
+		if (local) {
+			tonemap.local_highlight_contrast = optics.get("local_highlight_contrast", tonemap.local_highlight_contrast);
+			tonemap.local_shadow_contrast = optics.get("local_shadow_contrast", tonemap.local_shadow_contrast);
+			tonemap.local_detail_strength = optics.get("local_detail_strength", tonemap.local_detail_strength);
+		}
 		if (bloom && !can_use_storage) {
 			const int views = rb->get_view_count();
 			const int mips = rb->get_texture_format(RB_SCOPE_GLOW, RB_TEX_GLOW_DOWN).mipmaps;

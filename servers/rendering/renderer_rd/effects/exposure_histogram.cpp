@@ -158,13 +158,23 @@ void ExposureHistogram::measure(const Ref<RenderSceneBuffersRD> &rb, RID env, RI
 	ERR_FAIL_NULL(m);
 	auto *storage = RendererEnvironmentStorage::get_singleton();
 	const Dictionary &state = storage->environment_get_postfx_state(env);
+	const Variant mode = state.get("metering_mode", 0);
+	const uint32_t metering_mode = mode.get_type() == Variant::STRING ?
+			(String(mode) == "spot" ? 1u : String(mode) == "matrix" ? 2u : 0u) : uint32_t(mode);
 	struct Settings {
-		float min_ev, max_ev, speed, dt, compensation;
+		float min_ev, max_ev, speed, dt;
+		float compensation;
 		uint32_t snap;
+		uint32_t metering_mode;
+		float highlight_headroom_ev, deadband_ev;
+		float _pad0, _pad1, _pad2;
 	} settings = {
 		float(state.get("min_ev", -10)), float(state.get("max_ev", 20)), float(state.get("speed", 1)), dt,
-		storage->environment_get_exposure(env), uint32_t(m->snap)
+		storage->environment_get_exposure(env), uint32_t(m->snap), metering_mode,
+		CLAMP(float(state.get("highlight_headroom_ev", 4.0f)), 1.0f, 8.0f),
+		CLAMP(float(state.get("deadband_ev", 0.08f)), 0.0f, 0.5f), 0, 0, 0
 	};
+	static_assert(sizeof(Settings) == 48);
 	RD *rd = RD::get_singleton();
 	rd->buffer_clear(m->bins, 0, 128 * sizeof(uint32_t));
 	RID sampler = MaterialStorage::get_singleton()->sampler_rd_get_default(RSE::CANVAS_ITEM_TEXTURE_FILTER_NEAREST, RSE::CANVAS_ITEM_TEXTURE_REPEAT_DISABLED);

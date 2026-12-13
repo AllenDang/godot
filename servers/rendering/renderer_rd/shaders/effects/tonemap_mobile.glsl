@@ -122,6 +122,7 @@ layout(push_constant, std430) uniform Params {
 	vec2 ray_scale;
 	float sharpen, halation, threshold, knee, cap;
 	uint optics;
+	float local_highlight_contrast, local_shadow_contrast, local_detail_strength, local_pad;
 }
 params;
 
@@ -718,16 +719,21 @@ void main() {
 	exposure *= adaptation.x / adaptation.y;
 	float P = adaptation.y;
 	if (use_local_exposure) {
-		float y=dot(color.rgb,vec3(.2126,.7152,.0722))/P;
-		float logY=log2(max(y,exp2(-24.0)));
-		float z=(clamp((logY+12.0)/24.0,0.0,1.0)*15.0+.5)/16.0;
-		vec3 uvw=vec3(uv_interp,z);
-		vec2 sums=eye==0 ? textureLod(grid0,uvw,0.0).rg : textureLod(grid1,uvw,0.0).rg;
-		if (y>0.0 && sums.y>1e-6) {
-			// Bilateral grid stores unexposed log2(L); shift by global exposure (exposure * P)
-			// so auto-exposure and local exposure compose cleanly without double-exposing flat fields.
-			float base = sums.x / sums.y + log2(max(exposure * P, exp2(-24.0)));
-			exposure *= exp2(.6 * (log2(.18) - base));
+		float y = dot(color.rgb, vec3(0.2126, 0.7152, 0.0722)) / P;
+		float logY = log2(max(y, exp2(-24.0)));
+		float z = (clamp((logY + 14.0) / 28.0, 0.0, 1.0) * 31.0 + 0.5) / 32.0;
+		vec3 uvw = vec3(uv_interp, z);
+		vec2 sums = eye == 0 ? textureLod(grid0, uvw, 0.0).rg : textureLod(grid1, uvw, 0.0).rg;
+		if (y > 0.0 && sums.y > 1e-6) {
+			float exposed_log_scale = log2(max(exposure * P, exp2(-24.0)));
+			float L = logY + exposed_log_scale;
+			float B = sums.x / sums.y + exposed_log_scale;
+			float D = L - B;
+			float M = log2(0.18);
+			float c = B > M ? params.local_highlight_contrast : params.local_shadow_contrast;
+			float B_prime = M + (B - M) * c;
+			float L_prime = B_prime + D * params.local_detail_strength;
+			exposure *= exp2(clamp(L_prime - L, -4.0, 4.0));
 		}
 	}
 #endif

@@ -1401,6 +1401,7 @@ public:
 	PASS4(environment_set_motion_blur, RID, bool, float, float)
 	PASS1RC(Dictionary, environment_get_motion_blur, RID)
 	PASS2(environment_set_postfx_state, RID, const Dictionary &)
+	PASS1RC(Dictionary, environment_get_postfx_state, RID)
 	PASS2(environment_set_unified_lighting, RID, const Dictionary &)
 	PASS10(environment_set_ssao, RID, bool, float, float, float, float, float, float, float, float)
 

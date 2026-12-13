@@ -293,6 +293,7 @@ public:
 	virtual void environment_set_motion_blur(RID p_env, bool p_enabled, float p_shutter_angle, float p_max_radius_px) = 0;
 	virtual Dictionary environment_get_motion_blur(RID p_env) const = 0;
 	virtual void environment_set_postfx_state(RID p_env, const Dictionary &p_state) = 0;
+	virtual Dictionary environment_get_postfx_state(RID p_env) const = 0;
 	virtual void environment_set_unified_lighting(RID p_env, const Dictionary &p_options) = 0;
 	virtual void environment_set_ssao(RID p_env, bool p_enable, float p_radius, float p_intensity, float p_power, float p_detail, float p_horizon, float p_sharpness, float p_light_affect, float p_ao_channel_affect) = 0;
 

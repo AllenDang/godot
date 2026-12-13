@@ -874,6 +874,7 @@ public:
 	FUNC4(environment_set_motion_blur, RID, bool, float, float)
 	FUNC1RC(Dictionary, environment_get_motion_blur, RID)
 	FUNC2(environment_set_postfx_state, RID, const Dictionary &)
+	FUNC1RC(Dictionary, environment_get_postfx_state, RID)
 	FUNC2(environment_set_unified_lighting, RID, const Dictionary &)
 	FUNC10(environment_set_ssao, RID, bool, float, float, float, float, float, float, float, float)
 	FUNC6(environment_set_ssao_quality, RSE::EnvironmentSSAOQuality, bool, float, int, float, float)
