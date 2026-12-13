@@ -1408,6 +1408,9 @@ void SkyRD::setup_sky(const RenderDataRD *p_render_data, const Size2i p_screen_s
 	sky_scene_state.ubo.fog_sky_affect = RendererSceneRenderRD::get_singleton()->environment_get_fog_sky_affect(p_render_data->environment);
 	sky_scene_state.ubo.volumetric_fog_sky_affect = RendererSceneRenderRD::get_singleton()->environment_get_volumetric_fog_sky_affect(p_render_data->environment);
 	sky_scene_state.ubo.fog_use_legacy_blending = RendererSceneRenderRD::get_singleton()->fog_use_legacy_blending_get();
+	const bool working_acescg = !p_render_data->reflection_probe.is_valid() && p_render_data->environment.is_valid() &&
+			bool(RendererEnvironmentStorage::get_singleton()->environment_get_postfx_state(p_render_data->environment).get("working_acescg", false));
+	sky_scene_state.ubo.sky_flags = working_acescg ? 1u : 0u;
 
 	RD::get_singleton()->buffer_update(sky_scene_state.uniform_buffer, 0, sizeof(SkySceneState::UBO), &sky_scene_state.ubo);
 }

@@ -1612,6 +1612,13 @@ void main() {
 #endif // NORMAL_USED
 	//apply energy conservation
 
+#ifndef MODE_RENDER_DEPTH
+	if (bool(scene_data.flags & SCENE_DATA_FLAGS_WORKING_ACESCG)) {
+		albedo = hvec3(max(SCENE_REC709_TO_AP1 * vec3(albedo), vec3(0.0)));
+		emission = hvec3(max(SCENE_REC709_TO_AP1 * vec3(emission), vec3(0.0)));
+	}
+#endif
+
 	hvec3 indirect_specular_light = hvec3(0.0);
 	hvec3 direct_specular_light = hvec3(0.0);
 	hvec3 diffuse_light = hvec3(0.0);
@@ -1903,6 +1910,13 @@ void main() {
 	indirect_specular_light *= specular_occlusion;
 #endif // BENT_NORMAL_MAP_USED
 #endif // USE_SPECULAR_OCCLUSION
+	if (bool(scene_data.flags & SCENE_DATA_FLAGS_WORKING_ACESCG)) {
+		ambient_light = hvec3(max(SCENE_REC709_TO_AP1 * vec3(ambient_light), vec3(0.0)));
+		indirect_specular_light = hvec3(max(SCENE_REC709_TO_AP1 * vec3(indirect_specular_light), vec3(0.0)));
+#ifdef LIGHT_CLEARCOAT_USED
+		cc_specular_light = hvec3(max(SCENE_REC709_TO_AP1 * vec3(cc_specular_light), vec3(0.0)));
+#endif
+	}
 	ambient_light *= albedo.rgb;
 
 #endif // !AMBIENT_LIGHT_DISABLED
@@ -2178,7 +2192,7 @@ void main() {
 			float size_A = sc_use_light_soft_shadows() ? directional_lights.data[i].size : 0.0;
 
 			light_compute(normal, hvec3(directional_lights.data[i].direction), view, saturateHalf(size_A),
-					hvec3(directional_lights.data[i].color * directional_lights.data[i].energy * tint),
+					hvec3(scene_rec709_to_working(directional_lights.data[i].color * directional_lights.data[i].energy * tint, scene_data.flags)),
 					true, shadow, f0, roughness, metallic, half(directional_lights.data[i].specular), albedo, alpha,
 					screen_uv, hvec3(1.0),
 #ifdef LIGHT_BACKLIGHT_USED
@@ -2378,10 +2392,10 @@ void main() {
 
 #ifndef FOG_DISABLED
 	if (use_native_height_fog) {
-		diffuse_buffer.rgb = diffuse_buffer.rgb * native_height_fog.a + native_height_fog.rgb * scene_data.emissive_exposure_normalization;
+		diffuse_buffer.rgb = diffuse_buffer.rgb * native_height_fog.a + scene_rec709_to_working(native_height_fog.rgb, scene_data.flags) * scene_data.emissive_exposure_normalization;
 		specular_buffer.rgb *= native_height_fog.a;
 	} else {
-		diffuse_buffer.rgb = mix(diffuse_buffer.rgb, fog.rgb, fog.a);
+		diffuse_buffer.rgb = mix(diffuse_buffer.rgb, scene_rec709_to_working(fog.rgb, scene_data.flags), fog.a);
 		specular_buffer.rgb = mix(specular_buffer.rgb, vec3(0.0), fog.a);
 	}
 #endif // !FOG_DISABLED
@@ -2397,7 +2411,7 @@ void main() {
 #ifndef FOG_DISABLED
 	// Draw "fixed" fog before volumetric fog to ensure volumetric fog can appear in front of the sky.
 	if (!use_native_height_fog) {
-		out_color.rgb = mix(out_color.rgb, fog.rgb, fog.a);
+		out_color.rgb = mix(out_color.rgb, hvec3(scene_rec709_to_working(vec3(fog.rgb), scene_data.flags)), fog.a);
 	}
 #endif // !FOG_DISABLED
 
@@ -2410,7 +2424,7 @@ void main() {
 
 #ifndef FOG_DISABLED
 	if (use_native_height_fog) {
-		vec3 fog_L = native_height_fog.rgb * scene_data.emissive_exposure_normalization / sc_luminance_multiplier();
+		vec3 fog_L = scene_rec709_to_working(native_height_fog.rgb, scene_data.flags) * scene_data.emissive_exposure_normalization / sc_luminance_multiplier();
 #ifdef HEIGHT_FOG_BLEND_MUL
 		out_color.rgb = hvec3(mix(vec3(1.0), vec3(out_color.rgb), native_height_fog.a));
 #else

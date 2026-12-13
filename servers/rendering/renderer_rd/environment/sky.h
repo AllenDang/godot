@@ -161,7 +161,7 @@ public:
 			float z_far; // 4 - 340
 			uint32_t directional_light_count; // 4 - 344
 			uint32_t fog_use_legacy_blending; // 4 - 348
-			uint32_t pad1; // 4 - 352
+			uint32_t sky_flags; // 4 - 352
 			RendererEnvironmentStorage::HeightFogData height_fog;
 			float height_fog_world_from_view[16];
 			float height_fog_sky_orientation[16]; // artwork direction -> physical world ray in capture

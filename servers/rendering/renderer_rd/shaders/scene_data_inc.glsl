@@ -14,6 +14,16 @@
 #define SCENE_DATA_FLAGS_USE_PANCAKE_SHADOWS (1 << 6)
 #define SCENE_DATA_FLAGS_IN_SHADOW_PASS (1 << 7)
 #define SCENE_DATA_FLAGS_IN_REFLECTION_PROBE (1 << 8)
+#define SCENE_DATA_FLAGS_WORKING_ACESCG (1 << 9)
+
+const mat3 SCENE_REC709_TO_AP1 = mat3(
+		0.613097, 0.070194, 0.020616,
+		0.339523, 0.916354, 0.109570,
+		0.047379, 0.013452, 0.869815);
+
+vec3 scene_rec709_to_working(vec3 c, uint flags) {
+	return bool(flags & SCENE_DATA_FLAGS_WORKING_ACESCG) ? max(SCENE_REC709_TO_AP1 * c, vec3(0.0)) : c;
+}
 
 struct SceneData {
 	mat4 projection_matrix;

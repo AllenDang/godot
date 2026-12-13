@@ -165,13 +165,13 @@ vec3 ocio_gamut_compress0(vec3 JMh, float Jx, vec3 JMGcusp, float reachMaxM)
 
 // Declaration of the OCIO shader function
 
-vec4 aces2_output(vec4 inPixel)
+vec4 aces2_output_ex(vec4 inPixel, bool input_is_ap1)
 {
   vec4 outColor = inPixel;
 
-  // Add Matrix processing
+  // Add Matrix processing (skip Rec.709 -> AP1 when working color space is already ACEScg AP1)
 
-  {
+  if (!input_is_ap1) {
     vec4 res = vec4(outColor.rgb.r, outColor.rgb.g, outColor.rgb.b, outColor.a);
     vec4 tmp = res;
     res = mat4(0.61309741117081606, 0.070193709908839344, 0.02061559221865043, 0., 0.33952316347458622, 0.91635386633565452, 0.10956979255116646, 0., 0.047379464860622507, 0.013452358939758586, 0.86981464117554308, 0., 0., 0., 0., 1.) * tmp;
@@ -306,4 +306,9 @@ vec4 aces2_output(vec4 inPixel)
   }
 
   return outColor;
+}
+
+vec4 aces2_output(vec4 inPixel)
+{
+  return aces2_output_ex(inPixel, false);
 }

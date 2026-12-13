@@ -1206,6 +1206,13 @@ void RenderForwardMobile::_render_scene(RenderDataRD *p_render_data, const Color
 		if (bg_mode != RSE::ENV_BG_CLEAR_COLOR && bg_mode != RSE::ENV_BG_COLOR) {
 			clear_color = clear_color.srgb_to_linear();
 		}
+		if (!is_reflection_probe && !draw_sky && !draw_sky_fog_only &&
+				bool(RendererEnvironmentStorage::get_singleton()->environment_get_postfx_state(p_render_data->environment).get("working_acescg", false))) {
+			const float r = clear_color.r, g = clear_color.g, b = clear_color.b;
+			clear_color.r = MAX(0.613097f * r + 0.339523f * g + 0.047379f * b, 0.0f);
+			clear_color.g = MAX(0.070194f * r + 0.916354f * g + 0.013452f * b, 0.0f);
+			clear_color.b = MAX(0.020616f * r + 0.109570f * g + 0.869815f * b, 0.0f);
+		}
 	} else {
 		clear_color = p_default_bg_color.srgb_to_linear();
 	}

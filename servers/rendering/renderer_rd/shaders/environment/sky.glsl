@@ -82,7 +82,7 @@ layout(set = 0, binding = 2, std140) uniform SkySceneData {
 	float z_far; // 4 - 52
 	uint directional_light_count; // 4 - 56
 	bool fog_use_legacy_blending; // 4 - 60
-	uint pad1; // 4 - 64
+	uint sky_flags; // 4 - 64 (bit 0 = ACEScg AP1 working space)
 	HeightFogData height_fog;
 	mat4 height_fog_world_from_view;
 	mat4 height_fog_sky_orientation;
@@ -430,6 +430,13 @@ void main() {
 	// Blending is disabled for Sky, so alpha doesn't blend.
 	// Alpha is used for subsurface scattering so make sure it doesn't get applied to Sky.
 	if (!AT_CUBEMAP_PASS && !AT_HALF_RES_PASS && !AT_QUARTER_RES_PASS) {
+		if ((sky_scene_data.sky_flags & 1u) != 0u) {
+			const mat3 sky_rec709_to_ap1 = mat3(
+					0.613097, 0.070194, 0.020616,
+					0.339523, 0.916354, 0.109570,
+					0.047379, 0.013452, 0.869815);
+			frag_color.rgb = max(sky_rec709_to_ap1 * frag_color.rgb, vec3(0.0));
+		}
 		frag_color.a = 0.0;
 #ifdef USE_MULTIVIEW
 		int eye = int(ViewIndex);

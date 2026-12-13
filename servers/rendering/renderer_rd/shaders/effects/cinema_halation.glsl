@@ -12,6 +12,7 @@ layout(push_constant, std430) uniform Params {
 	float scale, threshold;
 	ivec2 axis;
 	float sigma;
+	int working_acescg;
 } params;
 
 const int EXTRACT = 0, BLUR = 1, DOWNSAMPLE = 2, COMBINE = 3;
@@ -31,7 +32,8 @@ void main() {
 		}
 		vec2 adapt = texelFetch(u_exposure, ivec3(0, 0, params.eye), 0).ag;
 		c *= 0.25 * params.scale * adapt.x / adapt.y;
-		float Y = dot(c, vec3(0.2126, 0.7152, 0.0722));
+		const vec3 luma = params.working_acescg != 0 ? vec3(0.2722287, 0.6740818, 0.0536895) : vec3(0.2126, 0.7152, 0.0722);
+		float Y = dot(c, luma);
 		c = max(c - params.threshold, vec3(0.0)) * smoothstep(0.2, 2.0, Y);
 	} else if (params.mode == BLUR) {
 		float sum = 0.0;

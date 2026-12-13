@@ -1586,6 +1586,7 @@ void main() {
 		unshaded_rgb = mix(unshaded_rgb, vec3(fog.rgb), float(fog.a));
 	}
 #endif
+	unshaded_rgb = scene_rec709_to_working(unshaded_rgb, scene_data.flags);
 	frag_color = vec4(unshaded_rgb / float(sc_luminance_multiplier()), float(alpha));
 #ifdef WRITE_REACTIVE
 	float mat_r_u = instances.data[draw_call.instance_index].material_reactive;
@@ -1624,6 +1625,7 @@ void main() {
 		exposed_em *= fog_T;
 	}
 #endif
+	exposed_em = scene_rec709_to_working(exposed_em, scene_data.flags);
 	frag_color = vec4(exposed_em / float(sc_luminance_multiplier()), float(alpha));
 #ifdef WRITE_REACTIVE
 	float mat_r_g = instances.data[draw_call.instance_index].material_reactive;
@@ -1748,6 +1750,13 @@ void main() {
 		half variance = half(scene_data.roughness_limiter_amount) * half(dot(dndu, dndu) + dot(dndv, dndv));
 		half kernelRoughness2 = min(half(2.0) * variance, half(scene_data.roughness_limiter_limit));
 		roughness = sqrt(min(half(1.0), roughness2 + kernelRoughness2));
+	}
+#endif
+
+#ifndef MODE_RENDER_DEPTH
+	if (bool(scene_data.flags & SCENE_DATA_FLAGS_WORKING_ACESCG)) {
+		albedo = hvec3(max(SCENE_REC709_TO_AP1 * vec3(albedo), vec3(0.0)));
+		emission = hvec3(max(SCENE_REC709_TO_AP1 * vec3(emission), vec3(0.0)));
 	}
 #endif
 
@@ -1967,6 +1976,13 @@ void main() {
 		cc_specular_light = hvec3(vec3(cc_specular_light) * (1.0 - local_coat.a) + local_coat.rgb);
 #endif
 	}
+	if (bool(scene_data.flags & SCENE_DATA_FLAGS_WORKING_ACESCG)) {
+		ambient_light = hvec3(max(SCENE_REC709_TO_AP1 * vec3(ambient_light), vec3(0.0)));
+		indirect_specular_light = hvec3(max(SCENE_REC709_TO_AP1 * vec3(indirect_specular_light), vec3(0.0)));
+#ifdef LIGHT_CLEARCOAT_USED
+		cc_specular_light = hvec3(max(SCENE_REC709_TO_AP1 * vec3(cc_specular_light), vec3(0.0)));
+#endif
+	}
 	ambient_light *= albedo.rgb;
 #endif // !AMBIENT_LIGHT_DISABLED
 
@@ -2017,7 +2033,7 @@ void main() {
 #endif
 		float size_A = sc_use_light_soft_shadows() ? directional_lights.data[i].size : 0.0;
 		light_compute(normal, hvec3(directional_lights.data[i].direction), view, saturateHalf(size_A),
-				hvec3(directional_lights.data[i].color * directional_lights.data[i].energy),
+				hvec3(scene_rec709_to_working(directional_lights.data[i].color * directional_lights.data[i].energy, scene_data.flags)),
 				true, shadow, f0, roughness, metallic, half(directional_lights.data[i].specular), albedo, alpha,
 				screen_uv, hvec3(1.0),
 #ifdef LIGHT_BACKLIGHT_USED
@@ -2167,7 +2183,7 @@ void main() {
 
 #ifndef FOG_DISABLED
 	if (!use_native_height_fog) {
-		out_color.rgb = mix(out_color.rgb, fog.rgb, fog.a);
+		out_color.rgb = mix(out_color.rgb, hvec3(scene_rec709_to_working(vec3(fog.rgb), scene_data.flags)), fog.a);
 	}
 #endif
 
@@ -2178,7 +2194,7 @@ void main() {
 
 #ifndef FOG_DISABLED
 	if (use_native_height_fog) {
-		vec3 fog_L = native_height_fog.rgb * scene_data.emissive_exposure_normalization / float(sc_luminance_multiplier());
+		vec3 fog_L = scene_rec709_to_working(native_height_fog.rgb, scene_data.flags) * scene_data.emissive_exposure_normalization / float(sc_luminance_multiplier());
 #ifdef HEIGHT_FOG_BLEND_MUL
 		out_color.rgb = hvec3(mix(vec3(1.0), vec3(out_color.rgb), native_height_fog.a));
 #else

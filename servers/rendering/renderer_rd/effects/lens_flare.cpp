@@ -75,10 +75,11 @@ void LensFlare::process(const Ref<RenderSceneBuffersRD> &rb, uint32_t eye, RID s
 			float scale, threshold;
 			int32_t x, y;
 			float sigma;
+			int32_t working_acescg;
 		};
-		static_assert(sizeof(Params) == 28);
+		static_assert(sizeof(Params) == 32);
 		auto run = [&](Mode mode, Size2i dims, RID src, RID dst, int x = 0, int y = 0, float sigma = 0, RID scatter = RID()) {
-			Params params{ mode, layer, scale, settings.halation_threshold, x, y, sigma };
+			Params params{ mode, layer, scale, settings.halation_threshold, x, y, sigma, settings.working_acescg ? 1 : 0 };
 			dispatch(HALATION, dims, params, sample(0, src), sample(1, scatter.is_valid() ? scatter : src), exposure(2), image(3, dst));
 		};
 		const Size2i eighth = extent(3);

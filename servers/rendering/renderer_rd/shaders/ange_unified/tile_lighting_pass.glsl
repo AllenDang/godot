@@ -452,7 +452,8 @@ void main() {
 		return;
 	}
 
-	vec3 albedo = g0.rgb;
+	const bool working_acescg = bool(scene_data.flags & SCENE_DATA_FLAGS_WORKING_ACESCG);
+	vec3 albedo = working_acescg ? max(SCENE_REC709_TO_AP1 * g0.rgb, vec3(0.0)) : g0.rgb;
 #ifdef TILE_EXTENDED_SHADING
 	const bool has_foliage = (tile_view_features & TILE_HAS_FOLIAGE) != 0u;
 	const bool has_clearcoat = (tile_view_features & TILE_HAS_CLEARCOAT) != 0u;
@@ -600,6 +601,9 @@ void main() {
 
 		if (shadow > 1e-5) {
 			vec3 l_rad = directional_lights.data[i].color * directional_lights.data[i].energy;
+			if (working_acescg) {
+				l_rad = max(SCENE_REC709_TO_AP1 * l_rad, vec3(0.0));
+			}
 			ange_eval_direct_brdf(
 					N, V, L, size_A, l_rad, shadow, directional_lights.data[i].specular,
 					shading_model, albedo, roughness, r_clamped_px, alpha_px, metallic, f0, f90_px,
@@ -710,6 +714,9 @@ void main() {
 									if (sc_use_light_projector() && omni_lights.data[idx].projector_rect != vec4(0.0)) {
 										radiance *= sample_omni_projector(idx, vertex, dv_dx, dv_dy);
 									}
+									if (working_acescg) {
+										radiance = max(SCENE_REC709_TO_AP1 * radiance, vec3(0.0));
+									}
 									eval_punctual = true;
 									p_ldir = ldir;
 									p_sz = sz;
@@ -770,6 +777,9 @@ void main() {
 									if (sc_use_light_projector() && spot_lights.data[idx].projector_rect != vec4(0.0)) {
 										radiance *= sample_spot_projector(idx, vertex, dv_dx, dv_dy);
 									}
+									if (working_acescg) {
+										radiance = max(SCENE_REC709_TO_AP1 * radiance, vec3(0.0));
+									}
 									eval_punctual = true;
 									p_ldir = ldir;
 									p_sz = sz;
@@ -814,6 +824,9 @@ void main() {
 									vec4 area_rect = (tile_view_features & TILE_AREA_TEXTURE) != 0u ? area_lights.data[idx].projector_rect : vec4(0.0);
 									float max_mip = area_lights.data[idx].cone_angle;
 									vec3 radiance = area_lights.data[idx].color * att_ltc;
+									if (working_acescg) {
+										radiance = max(SCENE_REC709_TO_AP1 * radiance, vec3(0.0));
+									}
 									vec3 area_specular = vec3(0.0);
 									float base_transmission = 1.0;
 #ifdef TILE_EXTENDED_SHADING
@@ -916,6 +929,9 @@ void main() {
 			base_env_amb = scene_data.ambient_light_color_energy.rgb;
 			gi_diffuse_irr += ange_sky_irradiance(base_env_amb, sky_vis, aperture) * colored_ao;
 		}
+		if (working_acescg) {
+			gi_diffuse_irr = max(SCENE_REC709_TO_AP1 * gi_diffuse_irr, vec3(0.0));
+		}
 		ambient_light = gi_diffuse_irr * albedo * (1.0 - metallic);
 
 		// Resolve local coverage before fetching sky radiance.
@@ -995,6 +1011,10 @@ void main() {
 				indirect_specular_light *= spec_occ;
 			}
 
+			if (working_acescg) {
+				indirect_specular_light = max(SCENE_REC709_TO_AP1 * indirect_specular_light, vec3(0.0));
+				local_reflection.rgb = max(SCENE_REC709_TO_AP1 * local_reflection.rgb, vec3(0.0));
+			}
 			indirect_specular_light = (indirect_specular_light * (1.0 - local_reflection.a) + local_reflection.rgb * (horizon * horizon)) * (single_ibl_brdf + multi_ibl_boost);
 		}
 
@@ -1019,7 +1039,7 @@ void main() {
 				ange_reflect_world(world_pos, world_normal, world_ref_vec, cc_roughness, cc_f, material_visibility, vec4(0.0), local_coat);
 			}
 #endif
-			indirect_specular_light += local_coat.rgb * cc_f;
+			indirect_specular_light += (working_acescg ? max(SCENE_REC709_TO_AP1 * local_coat.rgb, vec3(0.0)) : local_coat.rgb) * cc_f;
 			if (local_coat.a < 1.0 && sc_scene_use_reflection_cubemap()) {
 				vec3 cc_ref = scene_data.radiance_inverse_xform * cc_direction;
 #ifdef USE_RADIANCE_OCTMAP_ARRAY
@@ -1027,9 +1047,13 @@ void main() {
 #else
 				vec3 cc_ibl = sample_sky_radiance(cc_ref, 0.0, cc_lod).rgb;
 #endif
+				if (working_acescg) {
+					cc_ibl = max(SCENE_REC709_TO_AP1 * cc_ibl, vec3(0.0));
+				}
 				indirect_specular_light += cc_ibl * scene_data.IBL_exposure_normalization * scene_data.ambient_light_color_energy.a * (cc_f * (1.0 - local_coat.a));
 			} else if (!sc_scene_use_reflection_cubemap()) {
-				indirect_specular_light += ange_unified.flat_reflection.rgb * (cc_f * (1.0 - local_coat.a));
+				vec3 flat_cc = working_acescg ? max(SCENE_REC709_TO_AP1 * ange_unified.flat_reflection.rgb, vec3(0.0)) : ange_unified.flat_reflection.rgb;
+				indirect_specular_light += flat_cc * (cc_f * (1.0 - local_coat.a));
 			}
 		}
 #endif
@@ -1071,22 +1095,25 @@ void main() {
 		}
 
 		if (use_native_hfog) {
-			vec3 fog_L = native_hfog.rgb * scene_data.emissive_exposure_normalization / float(sc_luminance_multiplier());
+			vec3 fog_rgb = working_acescg ? max(SCENE_REC709_TO_AP1 * native_hfog.rgb, vec3(0.0)) : native_hfog.rgb;
+			vec3 fog_L = fog_rgb * scene_data.emissive_exposure_normalization / float(sc_luminance_multiplier());
 			out_rgb = out_rgb * native_hfog.a + fog_L;
 			float air_debug = scene_data.aerial_perspective.z > 0.0 ? scene_data.aerial_perspective.z : scene_data.height_fog.options.y;
 			if (air_debug == 1.0) {
 				out_rgb = vec3(native_hfog.a) / float(sc_luminance_multiplier());
 			} else if (air_debug == 2.0) {
-				out_rgb = native_hfog.rgb / float(sc_luminance_multiplier());
+				out_rgb = fog_rgb / float(sc_luminance_multiplier());
 			}
 		} else if (legacy_fog.a > 0.0) {
-			out_rgb = (lit_radiance * (1.0 - legacy_fog.a) + legacy_fog.rgb * legacy_fog.a) / float(sc_luminance_multiplier());
+			vec3 fog_rgb = working_acescg ? max(SCENE_REC709_TO_AP1 * legacy_fog.rgb, vec3(0.0)) : legacy_fog.rgb;
+			out_rgb = (lit_radiance * (1.0 - legacy_fog.a) + fog_rgb * legacy_fog.a) / float(sc_luminance_multiplier());
 		}
 #else
 		if (!sc_disable_fog() && bool(scene_data.flags & SCENE_DATA_FLAGS_USE_FOG)) {
 			vec4 legacy_fog = ange_legacy_fog_process(vertex);
 			if (legacy_fog.a > 0.0) {
-				out_rgb = (lit_radiance * (1.0 - legacy_fog.a) + legacy_fog.rgb * legacy_fog.a) / float(sc_luminance_multiplier());
+				vec3 fog_rgb = working_acescg ? max(SCENE_REC709_TO_AP1 * legacy_fog.rgb, vec3(0.0)) : legacy_fog.rgb;
+				out_rgb = (lit_radiance * (1.0 - legacy_fog.a) + fog_rgb * legacy_fog.a) / float(sc_luminance_multiplier());
 			}
 		}
 #endif

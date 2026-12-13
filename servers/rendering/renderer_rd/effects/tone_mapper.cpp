@@ -156,6 +156,7 @@ void ToneMapper::tonemapper(RID p_source_color, RID p_dst_framebuffer, const Ton
 	tonemap.push_constant.tonemapper_params[1] = p_settings.tonemapper_params[1];
 	tonemap.push_constant.tonemapper_params[2] = p_settings.tonemapper_params[2];
 	tonemap.push_constant.tonemapper_params[3] = p_settings.tonemapper_params[3];
+	tonemap.push_constant.frame_index = uint32_t(RendererCompositorRD::get_singleton()->get_frame_number());
 	tonemap.push_constant.flags |= p_settings.use_auto_exposure ? TONEMAP_FLAG_USE_AUTO_EXPOSURE : 0;
 	tonemap.push_constant.exposure = p_settings.exposure;
 	tonemap.push_constant.white = p_settings.white;
@@ -209,6 +210,9 @@ void ToneMapper::tonemapper(RID p_source_color, RID p_dst_framebuffer, const Ton
 	u_color_correction_texture.append_id(default_sampler);
 	u_color_correction_texture.append_id(p_settings.color_correction_texture);
 
+	RID stbn_noise = RendererCompositorRD::get_singleton()->get_stbn_texture();
+	RD::Uniform u_stbn_atlas(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 1, { default_sampler, stbn_noise });
+
 	RID shader = tonemap.shader.version_get_shader(tonemap.shader_version, mode);
 	ERR_FAIL_COND(shader.is_null());
 
@@ -217,7 +221,7 @@ void ToneMapper::tonemapper(RID p_source_color, RID p_dst_framebuffer, const Ton
 	RD::get_singleton()->draw_list_bind_uniform_set(draw_list, uniform_set_cache->get_cache(shader, 0, u_source_color), 0);
 	RD::get_singleton()->draw_list_bind_uniform_set(draw_list, uniform_set_cache->get_cache(shader, 1, u_exposure_texture), 1);
 	RD::get_singleton()->draw_list_bind_uniform_set(draw_list, uniform_set_cache->get_cache(shader, 2, u_glow_texture, u_glow_map), 2);
-	RD::get_singleton()->draw_list_bind_uniform_set(draw_list, uniform_set_cache->get_cache(shader, 3, u_color_correction_texture), 3);
+	RD::get_singleton()->draw_list_bind_uniform_set(draw_list, uniform_set_cache->get_cache(shader, 3, u_color_correction_texture, u_stbn_atlas), 3);
 
 	RD::get_singleton()->draw_list_set_push_constant(draw_list, &tonemap.push_constant, sizeof(TonemapPushConstant));
 	RD::get_singleton()->draw_list_draw(draw_list, false, 1u, 3u);
@@ -255,7 +259,8 @@ void ToneMapper::tonemapper_mobile(RID p_source_color, RID p_dst_framebuffer, co
 	tonemap_mobile.push_constant.knee = p_settings.knee;
 	tonemap_mobile.push_constant.cap = p_settings.cap;
 	tonemap_mobile.push_constant.optics = uint32_t(p_settings.mean.is_valid()) |
-			(uint32_t(p_settings.local_grid[0].is_valid()) << 1) | (uint32_t(p_settings.lens_dirt) << 2);
+			(uint32_t(p_settings.local_grid[0].is_valid()) << 1) | (uint32_t(p_settings.lens_dirt) << 2) |
+			(uint32_t(p_settings.working_acescg) << 3);
 	tonemap_mobile.push_constant.ray_scale[0] = p_settings.ray_scale.x;
 	tonemap_mobile.push_constant.ray_scale[1] = p_settings.ray_scale.y;
 	tonemap_mobile.push_constant.lut_interpolation = p_settings.get_lut_flags();
@@ -397,6 +402,7 @@ void ToneMapper::tonemapper_subpass(RD::DrawListID p_subpass_draw_list, RID p_so
 
 	tonemap_mobile.push_constant.frame_index = uint32_t(RendererCompositorRD::get_singleton()->get_frame_number());
 	tonemap_mobile.push_constant.vignette = p_settings.vignette;
+	tonemap_mobile.push_constant.optics = uint32_t(p_settings.working_acescg) << 3;
 	tonemap_mobile.push_constant.ray_scale[0] = p_settings.ray_scale.x;
 	tonemap_mobile.push_constant.ray_scale[1] = p_settings.ray_scale.y;
 	tonemap_mobile.push_constant.lut_interpolation = p_settings.get_lut_flags();

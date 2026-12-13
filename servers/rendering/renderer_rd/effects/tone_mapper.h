@@ -130,6 +130,8 @@ private:
 		float luminance_multiplier; //  4 - 96
 
 		float tonemapper_params[4]; //  16 - 112
+		uint32_t frame_index; //  4 - 116
+		uint32_t stbn_pad[3]; // 12 - 128
 	};
 
 	struct TonemapPushConstantMobile {
@@ -261,6 +263,7 @@ public:
 		bool bilinear_filtering = true;
 
 		bool convert_to_srgb = false;
+		bool working_acescg = false;
 	};
 
 	void tonemapper(RID p_source_color, RID p_dst_framebuffer, const TonemapSettings &p_settings);

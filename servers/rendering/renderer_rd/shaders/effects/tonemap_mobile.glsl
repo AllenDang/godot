@@ -626,10 +626,6 @@ vec2 fxaa_uv(vec3 color, float exposure, vec2 uv_interp) {
 }
 #endif // !SUBPASS
 
-#ifdef SUBPASS
-#include "animated_dither_inc.glsl"
-#endif
-
 float screen_space_dither(vec2 pixel, float levels) {
 	ivec2 p = ivec2(pixel);
 	int row = int(params.frame_index & 63u) * 64;
@@ -798,7 +794,8 @@ void main() {
 	global_exposure = exposure;
 	float P = adaptation.y;
 	if (use_local_exposure) {
-		float y = dot(color.rgb, vec3(0.2126, 0.7152, 0.0722)) / P;
+		const vec3 scene_luma = (params.optics & 8u) != 0u ? AP1_LUMA : vec3(0.2126, 0.7152, 0.0722);
+		float y = dot(color.rgb, scene_luma) / P;
 		float logY = log2(max(y, exp2(-24.0)));
 		float z = (clamp((logY + 14.0) / 28.0, 0.0, 1.0) * 31.0 + 0.5) / 32.0;
 		vec3 uvw = vec3(uv_dist, z);
@@ -916,7 +913,8 @@ void main() {
 	}
 
 	if ((params.lut_interpolation & 0x100u) == 0u && (use_bcs || (params.lut_interpolation & 3u) == 0u)) {
-		color.rgb = display_primaries(color.rgb, params.lut_interpolation >> 3);
+		uint out_space = params.lut_interpolation >> 3;
+		color.rgb = (params.optics & 8u) != 0u ? max(display_primaries_from_ap1(color.rgb, out_space), vec3(0.0)) : display_primaries(color.rgb, out_space);
 	}
 	if (use_cinema_optics && cinema.film_grain.x > 0.0) {
 		color.rgb = apply_film_grain(color.rgb);

@@ -188,6 +188,7 @@ void main() {
 #else
 	float P = 1.0;
 #endif
+	const vec3 luma_weights = bool(blur.flags & FLAG_WORKING_ACESCG) ? vec3(0.2722287, 0.6740818, 0.0536895) : vec3(.2126, .7152, .0722);
 	float scale = blur.luminance_multiplier / max(P, 1e-6);
 	vec3 footprint = vec3(0), selected = vec3(0);
 	float log_sum = 0.0;
@@ -208,7 +209,7 @@ void main() {
 			for (int x = 0; x < 4; ++x) {
 				vec3 c = texelFetch(source_color, base + ivec2(x, y), 0).rgb * scale;
 				footprint += c;
-				log_sum += log2(max(dot(c, vec3(.2126, .7152, .0722)), exp2(-24.0)));
+				log_sum += log2(max(dot(c, luma_weights), exp2(-24.0)));
 #ifdef PHYSICAL
 				selected += scatter_source(c);
 #endif
@@ -247,7 +248,7 @@ void main() {
 				float area = span.x * span.y;
 				vec3 c = texelFetch(source_color, ivec2(x,y), 0).rgb * scale;
 				footprint += c * area;
-				log_sum += log2(max(dot(c, vec3(.2126, .7152, .0722)), exp2(-24.0))) * area;
+				log_sum += log2(max(dot(c, luma_weights), exp2(-24.0))) * area;
 #ifdef PHYSICAL
 				selected += scatter_source(c) * area;
 #endif
@@ -277,7 +278,7 @@ void main() {
 	float weights = 0.0;
 	for (int i = 0; i < 5; ++i) {
 		vec3 group = groups[i] * (4.0 * inv_cell);
-		float w = (i == 4 ? .5 : .125) / (1.0 + max(dot(group, vec3(.2126,.7152,.0722)), 0.0));
+		float w = (i == 4 ? .5 : .125) / (1.0 + max(dot(group, luma_weights), 0.0));
 		karis += group * w;
 		weights += w;
 	}

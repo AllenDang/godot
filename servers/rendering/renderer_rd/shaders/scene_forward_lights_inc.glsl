@@ -630,6 +630,8 @@ void light_process_omni(uint idx, vec3 vertex, hvec3 eye_vec, hvec3 normal, vec3
 
 	vec3 color = omni_lights.data[idx].color;
 
+	color = scene_rec709_to_working(color, scene_data_block.data.flags);
+
 #ifdef LIGHT_TRANSMITTANCE_USED
 	half transmittance_z = transmittance_depth; //no transmittance by default
 	transmittance_color.a *= omni_attenuation;
@@ -884,6 +886,8 @@ void light_process_spot(uint idx, vec3 vertex, hvec3 eye_vec, hvec3 normal, vec3
 
 	vec3 color = spot_lights.data[idx].color;
 
+	color = scene_rec709_to_working(color, scene_data_block.data.flags);
+
 #ifdef LIGHT_TRANSMITTANCE_USED
 	half transmittance_z = transmittance_depth;
 	transmittance_color.a *= spot_attenuation;
@@ -1124,7 +1128,7 @@ void light_process_area(uint idx, vec3 vertex, hvec3 eye_vec, hvec3 normal, vec3
 #endif
 	light_attenuation_ltc = light_attenuation_ltc * shadow;
 	half light_attenuation = light_attenuation_raw * shadow;
-	hvec3 color = hvec3(area_lights.data[idx].color);
+	hvec3 color = hvec3(scene_rec709_to_working(area_lights.data[idx].color, scene_data_block.data.flags));
 	float max_mipmap = area_lights.data[idx].cone_angle;
 
 	vec3 points[4];

@@ -491,6 +491,7 @@ static void bind_combined_look(const Ref<RenderSceneBuffersRD> &rb, RID env, con
 	settings.sharpen = state.get("sharpen_strength", 0);
 	settings.lens_dirt = state.get("lens_dirt", false);
 	settings.vignette = state.get("vignette", 0);
+	settings.working_acescg = bool(state.get("working_acescg", false));
 	settings.ray_scale = projection.is_orthogonal() ? Vector2() : Vector2(1.0f / projection[0][0], 1.0f / projection[1][1]);
 	const bool high_precision = !settings.encoded_lut || display.color_space == RD::COLOR_SPACE_DISPLAY_P3_SRGB;
 	settings.tetrahedral = aaa_lut || bool(state.get("high_precision", false)) || bool(state.get("tetrahedral", high_precision));
@@ -753,7 +754,8 @@ void RendererSceneRenderRD::_render_buffers_post_process_and_tonemap(const Rende
 					}
 					mean = rb->get_texture_slice(RB_SCOPE_GLOW, SNAME("source_mean"), l, 0);
 				}
-				copy_effects->gaussian_glow_downsample_raster(source, dest, luminance_multiplier, source_size, environment_get_glow_strength(p_render_data->environment), true, environment_get_glow_hdr_luminance_cap(p_render_data->environment), metering ? 1.0f : environment_get_exposure(p_render_data->environment), environment_get_glow_bloom(p_render_data->environment), environment_get_glow_hdr_bleed_threshold(p_render_data->environment), environment_get_glow_hdr_bleed_scale(p_render_data->environment), RendererRD::ExposureHistogram::analysis(rb, analysis_size, l), RendererRD::ExposureHistogram::previous_eye(rb, l), mean);
+				const bool working_acescg = bool(optics.get("working_acescg", false));
+				copy_effects->gaussian_glow_downsample_raster(source, dest, luminance_multiplier, source_size, environment_get_glow_strength(p_render_data->environment), true, environment_get_glow_hdr_luminance_cap(p_render_data->environment), metering ? 1.0f : environment_get_exposure(p_render_data->environment), environment_get_glow_bloom(p_render_data->environment), environment_get_glow_hdr_bleed_threshold(p_render_data->environment), environment_get_glow_hdr_bleed_scale(p_render_data->environment), RendererRD::ExposureHistogram::analysis(rb, analysis_size, l), RendererRD::ExposureHistogram::previous_eye(rb, l), mean, working_acescg);
 
 				Size2i vp_size;
 				for (int i = 1; i < (max_glow_index + 1); i++) {
@@ -807,7 +809,8 @@ void RendererSceneRenderRD::_render_buffers_post_process_and_tonemap(const Rende
 		for (uint32_t eye = 0; eye < rb->get_view_count(); ++eye) {
 			RID analysis = RendererRD::ExposureHistogram::analysis(rb,analysis_size,eye);
 			if (!bloom) {
-				copy_effects->gaussian_glow_downsample_raster(get_color_slice(eye), RID(), rb->get_luminance_multiplier(), color_size, 1, true, 0, 1, 0, 0, 0, analysis, RendererRD::ExposureHistogram::previous_eye(rb, eye));
+				const bool working_acescg = bool(optics.get("working_acescg", false));
+				copy_effects->gaussian_glow_downsample_raster(get_color_slice(eye), RID(), rb->get_luminance_multiplier(), color_size, 1, true, 0, 1, 0, 0, 0, analysis, RendererRD::ExposureHistogram::previous_eye(rb, eye), RID(), working_acescg);
 			}
 			if (local) {
 				grids[eye] = bilateral_grid->build(rb, analysis, eye, p_render_data->environment,

@@ -118,6 +118,10 @@ void RenderSceneDataRD::update_ubo(RID p_uniform_buffer, RSE::ViewportDebugDraw 
 	ubo.z_near = z_near;
 
 	ubo.flags = p_reflection_probe_instance.is_valid() ? SCENE_DATA_FLAGS_IN_REFLECTION_PROBE : 0;
+	if (!p_reflection_probe_instance.is_valid() && p_env.is_valid() &&
+			bool(RendererEnvironmentStorage::get_singleton()->environment_get_postfx_state(p_env).get("working_acescg", false))) {
+		ubo.flags |= SCENE_DATA_FLAGS_WORKING_ACESCG;
+	}
 
 	ubo.flags |= p_pancake_shadows ? SCENE_DATA_FLAGS_USE_PANCAKE_SHADOWS : 0;
 

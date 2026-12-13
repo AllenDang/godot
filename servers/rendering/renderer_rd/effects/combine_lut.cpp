@@ -15,8 +15,10 @@ public:
 	ACES2Display::LimitingPrimaries calibrated_primaries = ACES2Display::LimitingPrimaries::REC709;
 	Array looks, weights;
 	float peak_nits = 0, paper_white = 0, headroom = 0;
+	float black_floor_nits = 0, custom_peak_nits = 0;
 	RD::ColorSpace color_space = RD::COLOR_SPACE_MAX;
 	bool hdr = false;
+	bool working_acescg = false;
 	int mode = -1;
 	uint32_t lut_size = 0, agx_look = 0;
 	Vector4 parameters;
@@ -75,8 +77,10 @@ struct LookUniform {
 	float scale[3];
 	float peak;
 	float cdl_slope[4], cdl_offset[4], cdl_power[4];
+	float hue_zones[6][4];
+	float mastering[4];
 };
-static_assert(sizeof(LookUniform) == 192);
+static_assert(sizeof(LookUniform) == 304);
 } //namespace
 
 CombineLUT::CombineLUT() {
@@ -105,9 +109,17 @@ void CombineLUT::prepare(const Ref<RenderSceneBuffersRD> &rb, RID env, const Vec
 		hdr = display.extended();
 		output_max_value = display.peak / MAX(display.paper_white, 1.f);
 	}
-	const float peak_nits = display.format == RD::DATA_FORMAT_MAX ? output_max_value * display.paper_white : display.peak;
 	auto *storage = RendererEnvironmentStorage::get_singleton();
 	const Dictionary &state = storage->environment_get_postfx_state(env);
+	const bool working_acescg = bool(state.get("working_acescg", false));
+	const float custom_peak_nits = float(state.get("display_peak_nits", 0.0f));
+	const float black_floor_nits = CLAMP(float(state.get("black_floor_nits", 0.0f)), 0.0f, 1.0f);
+	if (hdr && custom_peak_nits >= 100.0f) {
+		output_max_value = CLAMP(custom_peak_nits, 100.0f, 4000.0f) / MAX(display.paper_white, 1.f);
+	}
+	const float peak_nits = (hdr && custom_peak_nits >= 100.0f) ? CLAMP(custom_peak_nits, 100.0f, 4000.0f)
+			: (display.format == RD::DATA_FORMAT_MAX ? output_max_value * display.paper_white : display.peak);
+	const float black_floor_rel = black_floor_nits / MAX(display.paper_white, 100.0f);
 	int mode = env.is_valid() ? int(storage->environment_get_tone_mapper(env)) : 0;
 	const bool aaa_lut = rb->get_postfx().profile == ViewportPostFX::AAA;
 	const uint32_t lut_size = aaa_lut ? 64 : 32;
@@ -154,7 +166,8 @@ void CombineLUT::prepare(const Ref<RenderSceneBuffersRD> &rb, RID env, const Vec
 	Vector4 params(curve.tonemapper_params[0], curve.tonemapper_params[1], curve.tonemapper_params[2], curve.tonemapper_params[3]);
 	if (data->lut.is_valid() && data->mode == mode && data->lut_size == lut_size && data->agx_look == agx_look && data->looks == looks && data->weights == weights &&
 			data->color_space == display.color_space && data->paper_white == display.paper_white && data->headroom == display.headroom &&
-			data->peak_nits == peak_nits && data->hdr == hdr && data->parameters == params) {
+			data->peak_nits == peak_nits && data->hdr == hdr && data->working_acescg == working_acescg &&
+			data->black_floor_nits == black_floor_nits && data->custom_peak_nits == custom_peak_nits && data->parameters == params) {
 		return;
 	}
 
@@ -236,6 +249,33 @@ void CombineLUT::prepare(const Ref<RenderSceneBuffersRD> &rb, RID env, const Vec
 		u.bcs[2] = look.get("saturation", 1);
 		RID asset = look.get("lut", RID());
 		u.bcs[3] = asset.is_valid() ? float(look.get("lut_strength", 1)) : 0;
+		uint32_t film_stock = 0;
+		const Variant stock_token = look.get("film_stock", 0);
+		if (stock_token.get_type() == Variant::STRING) {
+			const String sname = stock_token;
+			film_stock = sname == "kodak_2383" ? 1u : (sname == "fuji_3513" ? 2u : 0u);
+		} else {
+			film_stock = CLAMP(int(stock_token), 0, 2);
+		}
+		bool hue_curves_active = false;
+		Array hue_zones = look.get("hue_curves", Array());
+		for (int z = 0; z < 6; ++z) {
+			Vector3 hz(0.0f, 1.0f, 1.0f);
+			if (z < hue_zones.size() && hue_zones[z].get_type() == Variant::VECTOR3) {
+				hz = hue_zones[z];
+			}
+			u.hue_zones[z][0] = Math::deg_to_rad(hz.x);
+			u.hue_zones[z][1] = hz.y;
+			u.hue_zones[z][2] = hz.z;
+			u.hue_zones[z][3] = 0.0f;
+			if (Math::abs(hz.x) > 1e-4f || Math::abs(hz.y - 1.0f) > 1e-4f || Math::abs(hz.z - 1.0f) > 1e-4f) {
+				hue_curves_active = true;
+			}
+		}
+		u.mastering[0] = float(film_stock);
+		u.mastering[1] = working_acescg ? 1.0f : 0.0f;
+		u.mastering[2] = black_floor_rel;
+		u.mastering[3] = hue_curves_active ? 1.0f : 0.0f;
 		RID external = asset.is_valid() ? textures->texture_get_rd_texture(asset) : textures->texture_rd_get_default(TextureStorage::DEFAULT_RD_TEXTURE_3D_WHITE);
 		RID uniform = rd->uniform_buffer_create(sizeof(u), Span(reinterpret_cast<const uint8_t *>(&u), sizeof(u)));
 		RD::Uniform block(RD::UNIFORM_TYPE_UNIFORM_BUFFER, 0, uniform);
@@ -247,8 +287,9 @@ void CombineLUT::prepare(const Ref<RenderSceneBuffersRD> &rb, RID env, const Vec
 		auto list = rd->compute_list_begin();
 		rd->compute_list_bind_compute_pipeline(list, pipelines[variant]);
 		rd->compute_list_bind_uniform_set(list, set, 0);
-		const bool scene_grading = !neutral_cdl || mode >= 5 || bool(look.get("scene_grading", false));
-		const bool identity = mode == RSE::ENV_TONE_MAPPER_LINEAR && (!scene_grading || (neutral_scene && scale == Vector3(1, 1, 1))) &&
+		const bool scene_grading = !neutral_cdl || mode >= 5 || film_stock != 0u || hue_curves_active || working_acescg || bool(look.get("scene_grading", false));
+		const bool identity = mode == RSE::ENV_TONE_MAPPER_LINEAR && !working_acescg && film_stock == 0u && !hue_curves_active && black_floor_rel <= 0.0f &&
+				(!scene_grading || (neutral_scene && scale == Vector3(1, 1, 1))) &&
 				u.bcs[0] == 1.f && u.bcs[1] == 1.f && u.bcs[2] == 1.f && u.bcs[3] == 0.f;
 		struct Command {
 			uint32_t mode, first, last, scene;
@@ -289,7 +330,10 @@ void CombineLUT::prepare(const Ref<RenderSceneBuffersRD> &rb, RID env, const Vec
 	data->paper_white = display.paper_white;
 	data->headroom = display.headroom;
 	data->peak_nits = peak_nits;
+	data->black_floor_nits = black_floor_nits;
+	data->custom_peak_nits = custom_peak_nits;
 	data->hdr = hdr;
+	data->working_acescg = working_acescg;
 	data->mode = mode;
 	data->lut_size = lut_size;
 	data->agx_look = agx_look;
