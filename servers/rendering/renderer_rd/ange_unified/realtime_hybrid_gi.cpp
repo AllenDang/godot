@@ -204,8 +204,14 @@ void RealtimeHybridGI::initialize() {
 		water_reflect_denoise_version = water_reflect_denoise_shader.version_create();
 		water_reflect_denoise_pipeline = rd->compute_pipeline_create(water_reflect_denoise_shader.version_get_shader(water_reflect_denoise_version, 0));
 		water_caustics_shader.initialize({ "" });
+		water_underwater_godrays_shader.initialize({ "" });
 		water_caustics_version = water_caustics_shader.version_create();
+		water_underwater_godrays_version = water_underwater_godrays_shader.version_create();
 		water_caustics_pipeline = rd->compute_pipeline_create(water_caustics_shader.version_get_shader(water_caustics_version, 0));
+		water_underwater_godrays_pipeline = rd->compute_pipeline_create(water_underwater_godrays_shader.version_get_shader(water_underwater_godrays_version, 0));
+		water_shafts_denoise_shader.initialize({ "" });
+		water_shafts_denoise_version = water_shafts_denoise_shader.version_create();
+		water_shafts_denoise_pipeline = rd->compute_pipeline_create(water_shafts_denoise_shader.version_get_shader(water_shafts_denoise_version, 0));
 		for (int i = 0; i < 3; ++i) {
 			ppr_pipeline[i] = rd->compute_pipeline_create(ppr_shader.version_get_shader(ppr_version, i));
 		}
@@ -278,6 +284,8 @@ void RealtimeHybridGI::free() {
 	water_reflect_trace_shader.version_free(water_reflect_trace_version);
 	water_reflect_denoise_shader.version_free(water_reflect_denoise_version);
 	water_caustics_shader.version_free(water_caustics_version);
+	water_underwater_godrays_shader.version_free(water_underwater_godrays_version);
+	water_shafts_denoise_shader.version_free(water_shafts_denoise_version);
 	pyramid_shader.version_free(pyramid_version);
 	denoise_shader.version_free(denoise_version);
 	if (probe_shader_version.is_valid()) {
@@ -687,7 +695,67 @@ RID RealtimeHybridGI::reflect_water(WaterReflectionBuffers &r, const ScreenGIHis
 	return r.water_refl_history[dst];
 }
 
-RID RealtimeHybridGI::project_caustics(Ref<RenderSceneBuffersRD> rb, int size, RID detail, const Vector3 &sun, float time) {
+RID RealtimeHybridGI::project_water_shafts(Ref<RenderSceneBuffersRD> rb, RID unified, RID lights, RID atlas,
+		RID shadow_sampler, RID caustics, const Projection &projection, const Transform3D &camera, float time, int frame, int tier) {
+	const Size2i half = (rb->get_internal_size() + Size2i(1, 1)) / 2;
+	// Store four cumulative path integrals. The current frame's opaque depth
+	// stays tile-local until lighting, where we truncate the ray at that depth.
+	constexpr int layers = 4;
+	auto volume = [&](const StringName &name) {
+		return rb->create_texture(SNAME("ange_water_volume"), name, RD::DATA_FORMAT_R16G16B16A16_SFLOAT,
+				RD::TEXTURE_USAGE_STORAGE_BIT | RD::TEXTURE_USAGE_SAMPLING_BIT, RD::TEXTURE_SAMPLES_1, half, layers);
+	};
+	const RID result = volume(SNAME("shaft_integrals"));
+	const RID scratch = volume(SNAME("shaft_integrals_h"));
+	struct Camera {
+		float inverse[16], rows[3][4];
+		float time;
+		int32_t frame, steps, ortho;
+	} pc = {};
+	static_assert(sizeof(Camera) == 128);
+	copy_proj(projection.inverse(), pc.inverse);
+	for (int i = 0; i < 3; ++i) {
+		for (int j = 0; j < 3; ++j) pc.rows[i][j] = camera.basis[i][j];
+		pc.rows[i][3] = camera.origin[i];
+	}
+	pc.time = time;
+	pc.frame = frame;
+	pc.steps = 4 + 4 * tier;
+	pc.ortho = projection.is_orthogonal();
+	auto *rd = RD::get_singleton();
+	RID set = UniformSetCacheRD::get_singleton()->get_cache(water_underwater_godrays_shader.version_get_shader(water_underwater_godrays_version, 0), 0,
+			RD::Uniform(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 0, { shadow_sampler, atlas }),
+			RD::Uniform(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 1, { water_repeat_sampler, caustics }),
+			RD::Uniform(RD::UNIFORM_TYPE_UNIFORM_BUFFER, 2, unified),
+			RD::Uniform(RD::UNIFORM_TYPE_UNIFORM_BUFFER, 3, lights),
+			RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 4, result));
+	auto list = rd->compute_list_begin();
+	rd->compute_list_bind_compute_pipeline(list, water_underwater_godrays_pipeline);
+	rd->compute_list_bind_uniform_set(list, set, 0);
+	rd->compute_list_set_push_constant(list, &pc, sizeof(pc));
+	rd->compute_list_dispatch_threads(list, half.x, half.y, 1);
+	rd->compute_list_end();
+
+	// Separate lists let RD track each storage write -> sampled read transition.
+	const RID filter_shader = water_shafts_denoise_shader.version_get_shader(water_shafts_denoise_version, 0);
+	auto filter = [&](RID src, RID dst, int32_t dx, int32_t dy) {
+		const RID filter_set = UniformSetCacheRD::get_singleton()->get_cache(filter_shader, 0,
+				RD::Uniform(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 0, { nearest_sampler, src }),
+				RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 1, dst));
+		const int32_t axis[2] = { dx, dy };
+		auto pass = rd->compute_list_begin();
+		rd->compute_list_bind_compute_pipeline(pass, water_shafts_denoise_pipeline);
+		rd->compute_list_bind_uniform_set(pass, filter_set, 0);
+		rd->compute_list_set_push_constant(pass, axis, sizeof(axis));
+		rd->compute_list_dispatch_threads(pass, half.x, half.y, layers);
+		rd->compute_list_end();
+	};
+	filter(result, scratch, 1, 0);
+	filter(scratch, result, 0, 1);
+	return result;
+}
+
+RID RealtimeHybridGI::project_caustics(Ref<RenderSceneBuffersRD> rb, int size, RID detail, const Vector3 &sun, float time, Vector4 wind) {
 	const StringName ctx = SNAME("ange_water_caustics");
 	const StringName name = SNAME("water_caustics_map");
 	if (rb->has_texture(ctx, name) && rb->get_texture_slice_size(ctx, name, 0).x != size) rb->clear_context(ctx);
@@ -696,7 +764,7 @@ RID RealtimeHybridGI::project_caustics(Ref<RenderSceneBuffersRD> rb, int size, R
 	RID set = UniformSetCacheRD::get_singleton()->get_cache(water_caustics_shader.version_get_shader(water_caustics_version, 0), 0,
 			RD::Uniform(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 0, { water_repeat_sampler, detail }),
 			RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 1, map));
-	const float pc[] = { float(sun.x), float(sun.y), float(sun.z), time };
+	const float pc[] = { float(sun.x), float(sun.y), float(sun.z), time, float(wind.x), float(wind.y), float(wind.z), float(wind.w) };
 	auto list = rd->compute_list_begin();
 	rd->compute_list_bind_compute_pipeline(list, water_caustics_pipeline);
 	rd->compute_list_bind_uniform_set(list, set, 0);

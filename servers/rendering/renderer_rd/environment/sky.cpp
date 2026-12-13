@@ -677,6 +677,10 @@ RID SkyRD::Sky::get_textures(SkyTextureSetVersion p_version, RID p_default_shade
 		uniforms.push_back(u);
 	}
 
+	const auto &state = RendererSceneRenderRD::get_singleton()->get_sky()->sky_scene_state;
+	const bool volume = p_version == SKY_TEXTURE_SET_BACKGROUND && state.water_shafts.is_valid();
+	uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_TEXTURE, 6, volume ? state.water_shafts : texture_storage->texture_rd_get_default(RendererRD::TextureStorage::DEFAULT_RD_TEXTURE_2D_ARRAY_BLACK)));
+	uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_TEXTURE, 7, volume ? state.water_caustics : texture_storage->texture_rd_get_default(RendererRD::TextureStorage::DEFAULT_RD_TEXTURE_BLACK)));
 	return UniformSetCacheRD::get_singleton()->get_cache_vec(p_default_shader_rd, SKY_SET_TEXTURES, uniforms);
 }
 
@@ -997,10 +1001,10 @@ void sky() {
 RID SkyRD::SkySceneState::get_fog_only_texture_uniform_set(RID p_default_shader_rd, bool p_is_multiview) {
 	RID &uniform_set_rid = p_is_multiview ? fog_only_texture_multiview_uniform_set : fog_only_texture_uniform_set;
 
-	if (uniform_set_rid.is_null()) {
+	if (uniform_set_rid.is_null() || water_shafts.is_valid()) {
 		RendererRD::TextureStorage *texture_storage = RendererRD::TextureStorage::get_singleton();
 
-		Vector<RD::Uniform> uniforms;
+		LocalVector<RD::Uniform> uniforms;
 		{
 			RD::Uniform u;
 			u.uniform_type = RD::UNIFORM_TYPE_TEXTURE;
@@ -1038,6 +1042,9 @@ RID SkyRD::SkySceneState::get_fog_only_texture_uniform_set(RID p_default_shader_
 			u.append_id(texture_storage->texture_rd_get_default(RendererRD::TextureStorage::DEFAULT_RD_TEXTURE_BLACK));
 			uniforms.push_back(u);
 		}
+		uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_TEXTURE, 6, water_shafts.is_valid() ? water_shafts : texture_storage->texture_rd_get_default(RendererRD::TextureStorage::DEFAULT_RD_TEXTURE_2D_ARRAY_BLACK)));
+		uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_TEXTURE, 7, water_caustics.is_valid() ? water_caustics : texture_storage->texture_rd_get_default(RendererRD::TextureStorage::DEFAULT_RD_TEXTURE_BLACK)));
+		if (water_shafts.is_valid()) return UniformSetCacheRD::get_singleton()->get_cache_vec(p_default_shader_rd, SKY_SET_TEXTURES, uniforms);
 		uniform_set_rid = RD::get_singleton()->uniform_set_create(uniforms, p_default_shader_rd, SKY_SET_TEXTURES);
 	}
 
@@ -1214,6 +1221,8 @@ void SkyRD::setup_sky(const RenderDataRD *p_render_data, const Size2i p_screen_s
 
 	bool sun_scatter_enabled = RendererSceneRenderRD::get_singleton()->environment_get_fog_enabled(p_render_data->environment) && RendererSceneRenderRD::get_singleton()->environment_get_fog_sun_scatter(p_render_data->environment) > 0.001;
 	sky_scene_state.ubo.directional_light_count = 0;
+	sky_scene_state.water_shafts = RID();
+	sky_scene_state.water_caustics = RID();
 	sky_scene_state.ubo.water_view = p_render_data->reflection_probe.is_null() && p_render_data->render_buffers.is_valid()
 			? get_viewport_water_medium(p_render_data->render_buffers->get_render_target()) : WaterViewMedium{};
 	if (shader_data->uses_light || sun_scatter_enabled || sky_scene_state.ubo.water_view.extinction[3]) {
@@ -1401,11 +1410,12 @@ void SkyRD::setup_sky(const RenderDataRD *p_render_data, const Size2i p_screen_s
 	sky_scene_state.ubo.height_fog_capture[3] = roughness_layers - 1;
 	sky_scene_state.ubo.height_fog_radiance[0] = sky ? sky->uv_border_size : 0.0f;
 	sky_scene_state.ubo.fog_enabled = RendererSceneRenderRD::get_singleton()->environment_get_fog_enabled(p_render_data->environment);
-	if (sky_scene_state.ubo.water_view.extinction[3] && !sky_scene_state.ubo.fog_enabled && !sky_scene_state.ubo.height_fog.control[3]) {
+	if (sky_scene_state.ubo.water_view.extinction[3] != 0.0f) {
 		const auto background = RendererSceneRenderRD::get_singleton()->environment_get_background(p_render_data->environment);
-		// Keep air-side pixels at their exact framebuffer clear value when only
-		// the submerged portion of a flat background needs this sky draw.
-		sky_scene_state.ubo.water_view.scatter[3] = background == RSE::ENV_BG_COLOR || background == RSE::ENV_BG_CLEAR_COLOR;
+		// Only the sky copy repurposes surface elevation as a clear-color mask.
+		// In air this lane still carries the lens fade.
+		const bool flat = background == RSE::ENV_BG_COLOR || background == RSE::ENV_BG_CLEAR_COLOR;
+		sky_scene_state.ubo.water_view.scatter[3] = !sky_scene_state.ubo.fog_enabled && !sky_scene_state.ubo.height_fog.control[3] && flat ? 1.0f : 0.0f;
 	}
 	sky_scene_state.ubo.fog_density = RendererSceneRenderRD::get_singleton()->environment_get_fog_density(p_render_data->environment);
 	sky_scene_state.ubo.fog_aerial_perspective = RendererSceneRenderRD::get_singleton()->environment_get_fog_aerial_perspective(p_render_data->environment);

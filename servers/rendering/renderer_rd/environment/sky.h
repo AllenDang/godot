@@ -141,6 +141,7 @@ private:
 public:
 	PhysicalSkyView physical_sky_view;
 	struct SkySceneState {
+		RID water_shafts, water_caustics;
 		struct UBO {
 			float combined_reprojection[RendererSceneRender::MAX_RENDER_VIEWS][16]; // 2 x 64 - 128
 			float view_inv_projections[RendererSceneRender::MAX_RENDER_VIEWS][16]; // 2 x 64 - 256

@@ -2253,7 +2253,7 @@ void RenderingServer::get_argument_options(const StringName &p_function, int p_i
 void RenderingServer::_bind_methods() {
 	bind_water_budget_methods();
   ClassDB::bind_static_method("RenderingServer", D_METHOD("viewport_set_water_medium","target","camera","waterline","extinction","scatter"), &set_viewport_water_medium);
-  ClassDB::bind_static_method("RenderingServer", D_METHOD("viewport_set_water_height_grid", "target", "camera", "texture", "origin_xz", "inv_span"), &set_viewport_water_height_grid);
+  ClassDB::bind_static_method("RenderingServer", D_METHOD("viewport_set_water_height_grid", "target", "camera", "texture", "origin_xz", "inv_span", "wind"), &set_viewport_water_height_grid);
 	BIND_CONSTANT(RSE::NO_INDEX_ARRAY);
 	BIND_CONSTANT(RSE::ARRAY_WEIGHTS_SIZE);
 	BIND_CONSTANT(RSE::CANVAS_ITEM_Z_MIN);

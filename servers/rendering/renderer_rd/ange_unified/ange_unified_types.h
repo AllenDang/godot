@@ -94,7 +94,7 @@ struct alignas(16) AngeUnifiedParamsUBO {
 	float water_budget[4]; // SSR steps, budget level (-1 for static low quality), caustic strength, fine-wave period scale.
 	float water_height_grid_bounds[4];
 	float water_caustic_params[4];
-	float water_reflection_params[4]; // Active, history valid, primary sun XZ.
+	float water_reflection_params[4]; // Active, history valid, shaft integral ready, lens droplet fade.
 	float water_tier_flags[4]; // Tier, flags, scale, unified water receivers active.
 };
 

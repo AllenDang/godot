@@ -689,6 +689,8 @@ void SceneShaderAngeUnified::init(const String p_defines) {
 		actions.renames["WATER_ABSORPTION_LUT"] = "water_absorption_lut";
 		actions.custom_samplers["WATER_DETAIL_ATLAS"] = "SAMPLER_LINEAR_WITH_MIPMAPS_REPEAT";
 		actions.renames["WATER_DETAIL_ATLAS"] = "water_detail_atlas";
+		actions.custom_samplers["WATER_LINEAR_DEPTH"] = "SAMPLER_LINEAR_CLAMP";
+		actions.renames["WATER_LINEAR_DEPTH"] = "water_hiz";
 		actions.custom_samplers["WATER_RAIN_FLIPBOOK"] = "SAMPLER_LINEAR_CLAMP";
 		actions.renames["WATER_RAIN_FLIPBOOK"] = "water_rain_flipbook";
 		actions.custom_samplers["WATER_BREAKER_LUT"] = "SAMPLER_LINEAR_CLAMP";
@@ -698,7 +700,7 @@ void SceneShaderAngeUnified::init(const String p_defines) {
 		actions.custom_samplers["WATER_CAUSTICS_MAP"] = "SAMPLER_LINEAR_REPEAT";
 		actions.renames["WATER_CAUSTICS_MAP"] = "water_caustics_map";
 		actions.renames["WATER_CAUSTIC_PARAMS"] = "ange_unified.water_caustic_params";
-		actions.renames["WATER_SUN_XZ"] = "ange_unified.water_reflection_params.zw";
+		actions.renames["WATER_SUN_XZ"] = "ange_unified.water_ray_controls.zw";
 		actions.renames["WATER_BUDGET"] = "ange_unified.water_budget";
 		actions.renames["WATER_TRANSMISSION"] = "water_transmission";
 		actions.renames["TIME"] = "scene_data_block.data.time";

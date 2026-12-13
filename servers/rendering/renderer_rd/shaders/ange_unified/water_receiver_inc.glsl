@@ -21,12 +21,13 @@ vec3 water_receiver_sun(vec3 world, float surface, vec3 sun) {
 	float depth = surface - world.y;
 	if (surface <= -1e4 || depth <= 0.0 || sun.y <= 0.0) return vec3(1.0);
 	vec4 cp = ange_unified.water_caustic_params;
-	vec2 uv = (world.xz + sun.xz * (depth / max(sun.y, 0.25))) * cp.x;
+	vec3 ray = refract(-sun, vec3(0.,1.,0.), 1.0 / 1.333);
+	vec2 uv = (world.xz - ray.xz * (depth / max(-ray.y, 0.25))) * cp.x;
 	vec3 caustic = vec3(textureLod(sampler2D(water_caustics_map, SAMPLER_LINEAR_REPEAT), uv, 0.0).r);
 	if (cp.y > 0.0) {
 		vec2 delta = sun.xz / max(length(sun.xz), 0.01) * cp.y / vec2(textureSize(sampler2D(water_caustics_map, SAMPLER_LINEAR_REPEAT), 0));
 		caustic.r = textureLod(sampler2D(water_caustics_map, SAMPLER_LINEAR_REPEAT), uv + delta, 0.0).r;
 		caustic.b = textureLod(sampler2D(water_caustics_map, SAMPLER_LINEAR_REPEAT), uv - delta, 0.0).r;
 	}
-	return 1.0 + caustic * (cp.z * cp.w * smoothstep(0.0, 0.12, depth) * exp(-0.35 * depth));
+	return 1.0 + caustic * (cp.z * cp.w * smoothstep(0.0, 0.12, depth) * exp(-0.16 * depth));
 }

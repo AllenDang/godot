@@ -7,6 +7,7 @@ namespace WaterRenderContract {
 constexpr int reflection = 47;
 constexpr int caustics = 48;
 constexpr int height_grid = 49;
+constexpr int shafts = 50;
 constexpr int bounds_offset = 928;
 constexpr int caustic_offset = 944;
 constexpr int reflection_offset = 960;

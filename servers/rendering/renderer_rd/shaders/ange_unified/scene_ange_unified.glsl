@@ -1605,7 +1605,7 @@ void main() {
 		CameraWaterTransport w = camera_water_transport_for(vertex, true);
 		unshaded_rgb=mix(unshaded_rgb,camera_water_color(vec3(albedo),w),w.coverage);
 	}
-	frag_color = vec4(unshaded_rgb / float(sc_luminance_multiplier()), float(alpha));
+	frag_color = vec4(camera_water_lens(unshaded_rgb) / float(sc_luminance_multiplier()), float(alpha));
 	gbuf0_out = vec4(0.0);
 	gbuf1_out = vec4(0.5, 0.5, 0.0, 0.0);
 	gbuf2_out = vec4(0.0); // Unshaded color is already complete.
@@ -2314,7 +2314,7 @@ void main() {
 #endif
 		out_color.rgb=hvec3(mix(vec3(out_color.rgb),wet,w.coverage));
 	}
-	frag_color = vec4(out_color);
+	frag_color = vec4(camera_water_lens(vec3(out_color.rgb)),float(out_color.a));
 #if defined(SINGLE_LAYER_WATER) && !defined(MODE_UNSHADED)
 	// A dry edge must not occlude particles or become TAA history.
 	if (premul_alpha_highp <= 0.0) discard;

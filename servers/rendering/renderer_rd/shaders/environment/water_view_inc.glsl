@@ -2,6 +2,63 @@
 float camera_water_distance(vec4 corners, vec2 uv) {
   return mix(mix(corners.x,corners.y,uv.x),mix(corners.z,corners.w,uv.x),uv.y);
 }
+float wave_meniscus_offset(vec2 uv, float time) {
+	return .0038 * sin(uv.x*15.0 + time*2.4) + .0019 * sin(uv.x*33.0 - time*3.2 + uv.y*2.1);
+}
+float wave_water_distance(vec4 corners, vec2 uv, float time) {
+	float d = camera_water_distance(corners, uv);
+	return d + wave_meniscus_offset(uv, time) * (1.0-smoothstep(.012,.045,abs(d)));
+}
+
+#ifndef WATER_RAY_COMPUTE
+// Bilateral reconstruction in screen XY and distance to the water/air interface.
+// Interpolate the cumulative integral in metres, truncated by this fragment's depth.
+vec3 water_path_light(texture2DArray volume, vec2 uv, float path, float exit_depth) {
+	ivec2 size = textureSize(sampler2DArray(volume,SAMPLER_LINEAR_CLAMP), 0).xy;
+	vec2 pixel = uv * vec2(size) - .5;
+	vec2 f = fract(pixel);
+	vec3 sum = vec3(0);
+	float weight = 0.;
+	float q = sqrt(clamp(path / max(exit_depth,.001),0.,1.))*4.;
+	int k = min(int(q),3);
+	for (int i=0;i<4;++i) {
+		ivec2 offset = ivec2(i & 1, i >> 1);
+		ivec2 tap = clamp(ivec2(floor(pixel))+offset,ivec2(0),size-1);
+		vec4 hi = texelFetch(sampler2DArray(volume,SAMPLER_LINEAR_CLAMP),ivec3(tap,k),0);
+		if (hi.a <= 0.) continue;
+		vec3 lo = k==0 ? vec3(0) : texelFetch(sampler2DArray(volume,SAMPLER_LINEAR_CLAMP),ivec3(tap,k-1),0).rgb;
+		vec2 spatial = mix(1.-f,f,vec2(offset));
+		float delta = (hi.a-exit_depth)/(.12+.06*exit_depth);
+		float w = spatial.x * spatial.y / (1.+delta*delta);
+		float fraction = (16.*path/hi.a-float(k*k))/float(2*k+1);
+		sum += mix(lo,hi.rgb,clamp(fraction,0.,1.))*w;
+		weight += w;
+	}
+	return sum / max(weight, .0001);
+}
+
+// A local first-order refractive offset keeps opaque samples on tile. Evaluate
+// derivatives before any per-pixel mask, including the dry side of the waterline.
+vec3 water_lens(vec3 color, vec2 uv, vec4 corners, float time, float fade) {
+	vec3 dx = dFdx(color), dy = dFdy(color);
+	float d = wave_water_distance(corners,uv,time);
+	float width = min(.014,max(.0001,3.5*fwidth(d)));
+	if (fade > 0.) {
+		vec2 grid = uv * vec2(22.,13.);
+		vec2 cell = floor(grid);
+		float seed = fract(52.982*fract(dot(cell,vec2(.06711056,.00583715))));
+		vec2 p = fract(grid) - vec2(.25+.5*seed,.23+.54*(1.-fade)*fract(seed*19.));
+		p.y *= .74;
+		float r = length(p) / (.052 + .11*fract(seed*7.));
+		float edge = smoothstep(.19,.47,max(abs(uv.x-.5),abs(uv.y-.5)));
+		float film = fade * edge * step(.64,seed) * (1.-smoothstep(.76,1.,r));
+		vec3 displaced = clamp((dx*p.x + dy*p.y)*6.,-color*.45,color*.45);
+		return max(vec3(0),color+film*(displaced+vec3(.49,.58,.61)*smoothstep(.35,.8,r)*smoothstep(.0,.055,-p.y)));
+	}
+	float band = 1.-smoothstep(.0,width,abs(d));
+	vec3 dispersed = clamp(dy*vec3(.73,.65,.58),-color*.32,color*.32);
+	return max(vec3(0), color+band*(dispersed*clamp(d/width*2.,-1.,1.)+vec3(.085,.105,.115)));
+}
 float camera_water_coverage(float distance_m) {
   float width=max(fwidth(distance_m),.0001);
   return 1.-smoothstep(-width*.5,width*.5,distance_m);
@@ -41,3 +98,4 @@ vec3 water_sun_shafts(vec3 start, vec3 ray, float d, float path, vec3 sun, vec3 
 	vec3 water_tint = vec3(0.55, 0.88, 0.96);
 	return (color * water_tint) * sum * step_length * (0.011 * sun.y * scatter_phase * controls.x);
 }
+#endif // WATER_RAY_COMPUTE

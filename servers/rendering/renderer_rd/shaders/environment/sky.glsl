@@ -120,6 +120,8 @@ layout(set = 1, binding = 0, std140) uniform MaterialUniforms {
 
 layout(set = 2, binding = 0) uniform texture2D radiance;
 layout(set = 2, binding = 5) uniform texture2D physical_sky_view_lut;
+layout(set = 2, binding = 6) uniform texture2DArray shaft_integrals;
+layout(set = 2, binding = 7) uniform texture2D underwater_caustics;
 #ifdef USE_CUBEMAP_PASS
 layout(set = 2, binding = 1) uniform texture2D half_res;
 layout(set = 2, binding = 2) uniform texture2D quarter_res;
@@ -265,6 +267,8 @@ void main() {
 	vec2 uv = uv_interp * 0.5 + 0.5;
 	vec3 cube_normal;
 	vec3 water_shafts = vec3(0.0);
+	vec3 tir_tint = vec3(1.);
+	float wave_time = sky_scene_data.water_ray_controls.y > .5 ? 0. : params.time;
 	float water_coverage=0., water_path=0., window=1.;
 	vec3 height_fog_world_ray = vec3(0.0, 1.0, 0.0);
 	vec3 height_fog_origin = params.position;
@@ -324,15 +328,27 @@ void main() {
 	cube_normal = mat3(params.orientation) * cube_normal;
 	cube_normal = normalize(cube_normal);
 	if (sky_scene_data.water_extinction.w != 0.0) {
-		float d = camera_water_distance(sky_scene_data.waterline, uv);
+		float d = wave_water_distance(sky_scene_data.waterline, uv, wave_time);
 		water_coverage = camera_water_coverage(d);
 		if (sky_scene_data.water_scatter.w > 0.0 && water_coverage == 0.0) discard;
 		vec3 ray = height_fog_world_ray;
 		const float eta = 1.333;
-		float sin2_t = eta * eta * (1.0 - ray.y * ray.y);
+		bool volume = textureSize(sampler2DArray(shaft_integrals,SAMPLER_LINEAR_CLAMP),0).z == 4;
 		window = 0.0;
 		water_path = ray.y > 0.0 ? max(-d, 0.0) / max(ray.y, 0.0001) : sky_scene_data.z_far;
-		if (d < 0.0 && sky_scene_data.directional_light_count > 0u) {
+		vec2 entry = height_fog_origin.xz + ray.xz * min(water_path,50.);
+		vec2 slope = vec2(.052,.019)*cos(dot(entry,vec2(1.42,.52))-3.9*wave_time)
+				+ vec2(-.012,.036)*cos(dot(entry,vec2(-.91,2.73))-5.31*wave_time)
+				+ vec2(.018,-.014)*sin(dot(entry,vec2(4.23,-3.29))-7.24*wave_time);
+		vec3 N_wave = normalize(vec3(-slope.x,1.,-slope.y));
+		float mu = clamp(dot(ray,N_wave),0.,1.);
+		float sin2_t = eta*eta*(1.-mu*mu);
+		vec3 bounced = reflect(ray,N_wave);
+		float shimmer = textureLod(sampler2D(underwater_caustics,SAMPLER_LINEAR_REPEAT),(entry+3.*bounced.xz)/15.48,0.).r;
+		tir_tint = vec3(.58,1.14,1.25)*(.79-.41*bounced.y+.085*shimmer);
+		if (volume && d < 0.) {
+			water_shafts = water_path_light(shaft_integrals,uv,water_path,min(18.,water_path))*sky_scene_data.height_fog_view.w;
+		} else if (d < 0.0 && sky_scene_data.directional_light_count > 0u) {
 			water_shafts = water_sun_shafts(height_fog_origin, ray, d, water_path,
 					directional_lights.data[0].direction_energy.xyz,
 					directional_lights.data[0].color_size.xyz * directional_lights.data[0].direction_energy.w,
@@ -340,10 +356,10 @@ void main() {
 		}
 		if (ray.y > 0.0 && sin2_t < 1.0) {
 			float cos_t = sqrt(1.0 - sin2_t);
-			float rs = (eta * ray.y - cos_t) / (eta * ray.y + cos_t);
-			float rp = (ray.y - eta * cos_t) / (ray.y + eta * cos_t);
+			float rs = (eta * mu - cos_t) / (eta * mu + cos_t);
+			float rp = (mu - eta * cos_t) / (mu + eta * cos_t);
 			window = 1.0 - 0.5 * (rs * rs + rp * rp);
-			vec3 through = vec3(eta * ray.x, cos_t, eta * ray.z);
+			vec3 through = refract(ray, -N_wave, eta);
 			vec3 artwork = mat3(params.orientation) * transpose(mat3(sky_scene_data.height_fog_world_from_view)) * through;
 			cube_normal = normalize(mix(cube_normal, artwork, water_coverage));
 			height_fog_origin += ray * water_path * water_coverage;
@@ -456,10 +472,15 @@ void main() {
 
 	if (water_coverage>0.) {
 		vec3 source=sky_scene_data.water_scatter.rgb*sky_scene_data.height_fog_view.w;
-		vec3 interface_color=mix(source,clear_sky,window);
+		vec3 interface_color=mix(source*tir_tint,clear_sky,window);
 		frag_color.rgb=mix(frag_color.rgb,camera_water_transport(interface_color,sky_scene_data.water_extinction.rgb,source,water_path) + water_shafts,water_coverage);
 	}
 
+#ifndef USE_CUBEMAP_PASS
+	float lens_fade = sky_scene_data.water_extinction.w == 0. ? sky_scene_data.water_scatter.w : 0.;
+	if (lens_fade > 0. || sky_scene_data.water_extinction.w != 0.)
+		frag_color.rgb = water_lens(frag_color.rgb,uv,sky_scene_data.waterline,wave_time,lens_fade);
+#endif
 	// For mobile renderer we're multiplying by 0.5 as we're using a UNORM buffer.
 	// For both mobile and clustered, we also bake in the exposure value for the environment and camera.
 	frag_color.rgb = frag_color.rgb * params.luminance_multiplier;

@@ -1106,5 +1106,5 @@ void main() {
 		CameraWaterTransport w = camera_water_transport_for(vertex, (flags & ANGE_GBUF_FLAG_FOG_DISABLED) == 0u);
 		out_rgb=mix(out_rgb,camera_water_color(lit_radiance,w)/float(sc_luminance_multiplier()),w.coverage);
 	}
-	frag_lighting = vec4(clamp(out_rgb, vec3(0.0), vec3(65000.0)), 0.0);
+	frag_lighting = vec4(clamp(camera_water_lens(out_rgb), vec3(0.0), vec3(65000.0)), 0.0);
 }
