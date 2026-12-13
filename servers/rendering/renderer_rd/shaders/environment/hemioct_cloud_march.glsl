@@ -163,7 +163,7 @@ void main() {
 	vec3 light = dot(sun, sun) >= dot(moon, moon) ? p.sun.xyz : p.moon.xyz;
 	vec3 sky = sky_radiance(dir);
 	Discharge bolt = cloud_discharge();
-	vec3 ambient = cloud_ambient(dir) + 0.18 * bolt.flash;
+	vec3 ambient = cloud_ambient(dir);
 	ambient += dot(direct, vec3(0.2126, 0.7152, 0.0722)) * vec3(0.018, 0.034, 0.064);
 	vec3 bounce = p.ground.rgb * (ambient + direct * max(0.0, light.y) / PI) * 0.48;
 	vec3 sun_phase = scattering(dot(dir, p.sun.xyz));
@@ -198,7 +198,7 @@ void main() {
 			vec3 beer_octaves = cloud_orders(tau);
 			vec3 multi = (orders * beer_octaves) * powder;
 			vec3 source = (cloud_diffuse(ambient, bounce, h) + multi) * (1.0 - 0.42*deck.rain*(1.0-h));
-			source = storm_scatter(source, bolt, pos, powder);
+			source = storm_scatter(source, bolt, pos, powder, rho, h);
 			float beer = exp(-ds * rho * 3.8);
 			float w = T * (1.0 - beer);
 			L += w * source;

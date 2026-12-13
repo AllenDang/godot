@@ -382,7 +382,14 @@ void main() {
 	vec4 weather_light = vec4(0);
 	if (sky_scene_data.dynamic_clouds != 0u) {
 		weather_light = texelFetch(sampler2D(weather_probe, SAMPLER_LINEAR_CLAMP), ivec2(0), 0);
-		color += 0.18 * weather_light.rgb;
+		float storm = sky_scene_data.physical_sky_view.w;
+		color *= mix(vec3(1), vec3(0.10, 0.14, 0.23), storm);
+		if (weather_light.b > 0.0) {
+			vec3 core = texelFetch(sampler2D(weather_probe, SAMPLER_LINEAR_CLAMP), ivec2(1,0), 0).xyz;
+			vec3 delta = core - height_fog_origin * 0.001;
+			float lobe = max(0.0, dot(height_fog_world_ray, delta) / max(0.001, length(delta)));
+			color += (0.001 + 0.035 * pow(lobe, 84.0)) * weather_light.rgb;
+		}
 	}
 
 #ifndef USE_CUBEMAP_PASS

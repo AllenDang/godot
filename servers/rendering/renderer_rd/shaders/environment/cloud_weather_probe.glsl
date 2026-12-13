@@ -15,16 +15,16 @@ void main() {
 	vec4 best = vec4(0);
 	if (p.lightning_color_intensity.a > 0.0) {
 		float angle = float(lane) * 2.39996323;
-		float distance_km = sqrt(float(lane)) * 0.56;
+		float distance_km = sqrt(float(lane)) * 0.32;
 		vec2 xz = p.lightning_pos_radius.xz + vec2(cos(angle), sin(angle)) * distance_km;
 		for (int i = 0; i < 4; ++i) {
-			float altitude = p.lightning_pos_radius.y + (float(i) - 1.5) * 0.13 * p.shell.y;
+			float altitude = p.lightning_pos_radius.y + (float(i) - 2.0) * 0.14 * p.shell.y;
 			vec3 world = vec3(xz.x, altitude, xz.y);
 			Deck deck;
 			float h;
 			float rho = density_at(world - p.eye.xyz, deck, h);
 			if (rho <= 0.0) continue;
-			float score = rho * (0.2 + deck.type * deck.type + deck.rain) / (1.0 + 0.52 * distance_km);
+			float score = rho * (0.2 + deck.type * deck.type + deck.rain) / (1.0 + 1.35 * distance_km + 2.0 * h);
 			if (score > best.w) best = vec4(world, score);
 		}
 	}

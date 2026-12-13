@@ -173,7 +173,7 @@ public:
 			float height_fog_fallback[4];
 			float height_fog_radiance[4]; // border, reserved
 			float cirrus_drift[4];
-			float physical_sky_view[4]; // active, ready, capture altitude km, reserved
+			float physical_sky_view[4]; // active, ready, capture altitude km, storm intensity
 			float solar_direction[4];
 			float solar_corona[4];
 		};

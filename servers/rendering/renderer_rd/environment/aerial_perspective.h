@@ -51,7 +51,7 @@ public:
 	public:
 		int width = 32;
 		RID volumes[2];
-		RID terrain_source, terrain_mips;
+		RID terrain_source, terrain_mips, horizon_source, horizon_mips;
 		RID uniform_buffers[6];
 		int uniform_cursor = 0;
 		RID environment;
@@ -79,6 +79,9 @@ private:
 	struct Environment {
 		int64_t source_generation = 0;
 		Dictionary accepted;
+		uint64_t last_meter = 0;
+		float adapted_ev = 0;
+		bool measure = false;
 		float medium[32] = {};
 		Vector4 extinction_and_start = Vector4(1, 1, 1, 32);
 		Vector3 scale = Vector3(1, 1, 1);
@@ -103,7 +106,8 @@ private:
 	RID terrain_pipeline;
 	TerrainMaxHeightShaderRD max_program;
 	RID max_pipeline, max_shader, max_version;
-	void update_height_mips(View &view, RID terrain);
+	void update_height_mips(RID &source, RID &mips, RID terrain);
+	static void receive_meter(PackedByteArray data, RID environment, float scale);
 	RID sampler;
 	String shader_error;
 	uint64_t serial = 0;
@@ -119,6 +123,7 @@ public:
 	static AerialPerspective *get_singleton() { return singleton; }
 	void set_state(RID p_environment, const Dictionary &p_state);
 	Dictionary get_state(RID p_environment) const;
+	void measure_exposure(RID environment, RID meter, float scale);
 	Dictionary get_status(RID p_environment) const;
 	static Dictionary get_capabilities();
 	// Renderer-wide actual Mobile copy calls, including AP-disabled frames.

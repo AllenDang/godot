@@ -212,11 +212,11 @@ void update(RID env, const Transform3D &camera, const Vector3 &sun, const Color 
 		pc.lightning_pos_radius[0] = c.strike.x;
 		pc.lightning_pos_radius[1] = pc.shell[0] + .4f * pc.shell[1];
 		pc.lightning_pos_radius[2] = c.strike.z;
-		pc.lightning_pos_radius[3] = CLAMP(.64f * pc.shell[1], .8f, 2.4f);
-		pc.lightning_color_intensity[0] = .74f;
-		pc.lightning_color_intensity[1] = .79f;
+		pc.lightning_pos_radius[3] = CLAMP(.20f * pc.shell[1], .32f, .64f);
+		pc.lightning_color_intensity[0] = .53f;
+		pc.lightning_color_intensity[1] = .88f;
 		pc.lightning_color_intensity[2] = 1.f;
-		pc.lightning_color_intensity[3] = 7.f * pulse;
+		pc.lightning_color_intensity[3] = 16.f * pulse;
 	}
 	c.pulse = pulse;
 	c.weather_controls = controls;

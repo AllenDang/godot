@@ -78,7 +78,7 @@ AirSegment integrate_volumes(uvec2 pixel, uvec2 grid, vec4 depth_params, uint li
 			float softness = float((v.packed.y>>16u)&255u)/255.0;
 			float base = unpackHalf2x16(v.packed.y).x;
 			bool terrain = (v.packed.y & (1u<<25)) != 0u;
-			vec3 ambient = lfv_unpack_rgb(v.packed.z) + 0.18 * texelFetch(weather_probe, ivec2(0), 0).rgb;
+			vec3 ambient = lfv_unpack_rgb(v.packed.z) + 0.006 * texelFetch(weather_probe, ivec2(0), 0).rgb;
 			vec3 albedo = lfv_unpack_rgb(v.packed.w);
 			float g = v.noise_phase.w;
 			// The second scattering order broadens the lobe in optically

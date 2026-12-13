@@ -30,6 +30,7 @@
 
 #include "renderer_scene_render_rd.h"
 #include "environment/hemioct_cloud_cache.h"
+#include "environment/aerial_perspective.h"
 
 #include "core/config/project_settings.h"
 #include "core/io/image.h"
@@ -715,6 +716,9 @@ void RendererSceneRenderRD::_render_buffers_post_process_and_tonemap(const Rende
 		if (can_use_effects && RSG::camera_attributes->camera_attributes_uses_auto_exposure(p_render_data->camera_attributes) && tonemap.exposure_texture.is_valid()) {
 			tonemap.use_auto_exposure = true;
 			tonemap.auto_exposure_scale = auto_exposure_scale;
+			if (auto *ap = RendererRD::AerialPerspective::get_singleton()) {
+				ap->measure_exposure(p_render_data->environment, tonemap.exposure_texture, auto_exposure_scale);
+			}
 		} else {
 			tonemap.exposure_texture = texture_storage->texture_rd_get_default(RendererRD::TextureStorage::DEFAULT_RD_TEXTURE_WHITE);
 		}

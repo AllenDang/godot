@@ -234,8 +234,10 @@ void RenderSceneDataRD::update_ubo(RID p_uniform_buffer, RSE::ViewportDebugDraw 
 
 		ubo.flags |= render_scene_render->environment_get_fog_enabled(p_env) ? SCENE_DATA_FLAGS_USE_FOG : 0;
 		cloud_plate_resources(p_env, ubo.air.cloud_shadow_params, ubo.air.cloud_shadow_origin_and_rect);
-		for (int axis = 0; axis < 3; ++axis) {
-			ubo.air.cloud_shadow_origin_and_rect[axis] += cam_transform.origin[axis];
+		if (ubo.air.cloud_shadow_params[0] != 2.0f) {
+			for (int axis = 0; axis < 3; ++axis) {
+				ubo.air.cloud_shadow_origin_and_rect[axis] += cam_transform.origin[axis];
+			}
 		}
 		ubo.air.froxel_params[0] = NearVolumetricFog::mode(p_flora_view);
 		ubo.air.froxel_params[1] = NearVolumetricFog::MAX_DISTANCE;

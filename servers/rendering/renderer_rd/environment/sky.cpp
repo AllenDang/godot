@@ -1410,12 +1410,14 @@ void SkyRD::setup_sky(const RenderDataRD *p_render_data, const Size2i p_screen_s
 	// Approximate slant path in km, bounded at the horizon. The SkyView LUT
 	// already contains broad Mie scatter, so only add the narrow forward lobe.
 	Vector4 corona;
-	corona.w = RendererEnvironmentStorage::get_singleton()->environment_get_weather(p_render_data->environment).effects.w;
+	const Vector4 weather = RendererEnvironmentStorage::get_singleton()->environment_get_weather(p_render_data->environment).effects;
+	physical_view.w = weather.x;
+	corona.w = weather.w;
 	if (lighting.sun.w > 0 && lighting.mie_scattering > 0) {
 		const float air_mass = 1.0f / MAX(float(lighting.sun.y) + 0.035f, 0.08f);
 		const Vector3 extinction = physical_sky_view.cloud_air_extinction(sky_rid, lighting.altitude);
 		const float scattered = 1.0f - Math::exp(-1.2f * air_mass * lighting.mie_scattering);
-		const float energy = lighting.sun.w * scattered * Math::smoothstep(-.04f, .025f, float(lighting.sun.y));
+		const float energy = (1.f - .96f * weather.x) * lighting.sun.w * scattered * Math::smoothstep(-.04f, .025f, float(lighting.sun.y));
 		for (int c = 0; c < 3; c++) {
 			corona[c] = lighting.gain[c] * energy * Math::exp(-extinction[c] * 7.5f * air_mass);
 		}

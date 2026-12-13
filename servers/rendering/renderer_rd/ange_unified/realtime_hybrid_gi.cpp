@@ -377,8 +377,10 @@ void RealtimeHybridGI::update_world_and_screen_probes(
 
 	GiUpdateParamsCPU gp = {};
 	RID plate = RenderSceneDataRD::cloud_plate_resources(p_environment, gp.cloud_params, gp.cloud_origin);
-	for (int axis = 0; axis < 3; ++axis) {
-		gp.cloud_origin[axis] += cam_pos[axis];
+	if (gp.cloud_params[0] != 2.0f) {
+		for (int axis = 0; axis < 3; ++axis) {
+			gp.cloud_origin[axis] += cam_pos[axis];
+		}
 	}
 	copy_proj(last_rsm_world_to_uv, gp.rsm_world_to_uv);
 	copy_proj(last_rsm_uv_to_world, gp.rsm_uv_to_world);
