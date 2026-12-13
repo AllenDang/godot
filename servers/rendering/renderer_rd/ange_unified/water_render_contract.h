@@ -1,5 +1,6 @@
 #pragma once
 
+#include <algorithm>
 #include <cstdint>
 
 // Set 1 and std140 contract shared by the renderer and the offline water tests.
@@ -24,5 +25,34 @@ constexpr bool use_history(bool camera_valid, uint64_t previous, uint64_t curren
 
 constexpr int caustic_extent(int tier, int budget_level) {
 	return tier < 1 || budget_level >= 2 ? 0 : (tier == 3 ? 512 : 256);
+}
+constexpr uint32_t max_rt_instances = 256;
+constexpr uint32_t max_blas_per_frame = 24;
+constexpr float rt_distance = 160.0f;
+
+struct alignas(16) InstanceRTData {
+	float albedo_roughness[4];
+	float emission_metallic[4];
+};
+static_assert(sizeof(InstanceRTData) == 32 && alignof(InstanceRTData) == 16);
+
+constexpr bool ray_query(bool supported, int tier, bool requested, uint32_t water_count, int budget_level) {
+	return supported && tier == 3 && requested && water_count > 0 && budget_level < 3;
+}
+
+constexpr float rt_priority(float radius, float distance) {
+	return distance <= rt_distance ? radius / (distance < 2.0f ? 2.0f : distance) : 0.0f;
+}
+
+// A budgeted-out surface must not evict a lower ranked resident BLAS.
+template <class Candidate, class Append>
+uint32_t select_instances(Candidate *items, uint32_t size, Append append) {
+	if (!size) return 0;
+	std::sort(items, items + size, [](const Candidate &a, const Candidate &b) { return a.priority > b.priority; });
+	uint32_t count = 0;
+	for (uint32_t i = 0; i < size && count < max_rt_instances && items[i].priority > 0; ++i) {
+		if (append(items[i], count)) ++count;
+	}
+	return count;
 }
 } // namespace WaterRenderContract

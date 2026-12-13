@@ -51,6 +51,7 @@ namespace RendererSceneRenderImplementation {
 
 // Per render buffer: raster camera for the pending input and for the last filtered output.
 struct WaterReflectionBuffers {
+	bool ray_query = false;
 	Size2i size;
 	int tier = 0;
 	uint64_t frame = 0;
@@ -178,6 +179,8 @@ private:
 	LakePprShaderRD ppr_shader;
 	WaterReflectTraceShaderRD water_reflect_trace_shader;
 	RID water_reflect_trace_version, water_reflect_trace_pipeline;
+	RID water_reflect_trace_rt_pipeline;
+	bool rt_supported = false;
 	WaterReflectDenoiseShaderRD water_reflect_denoise_shader;
 	RID water_reflect_denoise_version, water_reflect_denoise_pipeline;
 	WaterCausticsShaderRD water_caustics_shader;
@@ -218,7 +221,11 @@ private:
 	void reduce_pyramid(ScreenGIHistory::CachedResources &rc, uint32_t dst, RID src_z, RID src_color, bool water);
 public:
 	RID project_lake(Ref<RenderSceneBuffersRD> rb, ScreenGIHistory &history, const Vector4 &plane, const LocalVector<float> &layer_bounds);
-	RID reflect_water(WaterReflectionBuffers &r, const ScreenGIHistory::CachedResources &cache, RID unified, RID geometry, RID voxel_params, const ScreenGITextures &screen);
+	struct WaterRayInputs {
+		RID tlas, materials, scene, sky, next_sky, lights, shadow, shadow_sampler, probes;
+	};
+	bool supports_water_rt() const { return rt_supported; }
+	RID reflect_water(WaterReflectionBuffers &r, const ScreenGIHistory::CachedResources &cache, RID unified, RID geometry, RID voxel_params, const ScreenGITextures &screen, const WaterRayInputs &rt);
 	RID project_caustics(Ref<RenderSceneBuffersRD> rb, int size, RID detail, const Vector3 &sun, float time, Vector4 wind);
 	RID project_water_shafts(Ref<RenderSceneBuffersRD> rb, RID unified, RID lights, RID atlas,
 		RID shadow_sampler, RID caustics, const Projection &projection, const Transform3D &camera, float time, int frame, int tier);

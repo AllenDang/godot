@@ -1528,13 +1528,14 @@ RenderAngeUnified::TileLightFeatures RenderAngeUnified::_build_unified_lighting_
 		active_ubo_cpu.water_view = get_viewport_water_medium(p_render_data->render_buffers->get_render_target());
 	const WaterBudgetGovernor budget = !p_is_reflection_probe && p_rb_data.is_valid() ? p_rb_data->draw_budget : WaterBudgetGovernor();
 	const int tier = quality.resolved_water_tier();
-	active_ubo_cpu.water_budget[0] = budget.ssr_steps();
+	const bool rt_active = !p_is_reflection_probe && p_has_water && budget.pyramid.active && water_rt.get_tlas().is_valid();
+	active_ubo_cpu.water_budget[0] = rt_active ? 8 : budget.ssr_steps();
 	active_ubo_cpu.water_budget[1] = tier == 0 ? -1.0f : float(budget.budget_level);
 	active_ubo_cpu.water_budget[2] = budget.budget_level < 2;
 	active_ubo_cpu.water_budget[3] = budget.budget_level >= 3 ? 2.0f : 1.0f;
 	active_ubo_cpu.water_tier_flags[0] = float(tier);
-	// Numeric bit mask: bit 0 enables refraction dispersion, bit 1 enables glints, bit 4 requests ray queries on Ultra.
-	active_ubo_cpu.water_tier_flags[1] = float((tier >= 2 && budget.pyramid.active && budget.budget_level < 2 ? 1 : 0) | (budget.budget_level < 3 ? 2 : 0) | (tier == 3 && quality.water_ray_query ? 16 : 0));
+	// Numeric bit mask: bit 0 enables refraction dispersion, bit 1 enables glints, bit 4 selects a built TLAS for this view.
+	active_ubo_cpu.water_tier_flags[1] = float((tier >= 2 && budget.pyramid.active && budget.budget_level < 2 ? 1 : 0) | (budget.budget_level < 3 ? 2 : 0) | (rt_active ? 16 : 0));
 	active_ubo_cpu.water_tier_flags[2] = quality.water_reflection_scale;
 	current_water_caustics = RID();
 	current_water_height = RID();
@@ -1837,7 +1838,8 @@ RenderAngeUnified::TileLightFeatures RenderAngeUnified::_build_unified_lighting_
 			const float scale = quality.water_reflection_scale;
 			refl.prepare(rb, Size2i(MAX(1, int(Math::ceil(size.x * scale))), MAX(1, int(Math::ceil(size.y * scale)))), tier);
 			active_ubo_cpu.water_reflection_params[0] = 1;
-			active_ubo_cpu.water_reflection_params[1] = WaterRenderContract::use_history(p_rb_data->prev_frame_valid, refl.frame, frame);
+			active_ubo_cpu.water_reflection_params[1] = WaterRenderContract::use_history(p_rb_data->prev_frame_valid, refl.frame, frame) &&
+					refl.ray_query == rt_active;
 		}
 	}
 	active_ubo_cpu.water_reflection_params[2] = shafts;
@@ -1912,8 +1914,8 @@ static bool read_water_times(WaterBudgetView &view, double &frame_ms, double &wa
 				surface_share = name == "> Water surface" ? 1.0 : name.trim_prefix("> Water mixed ").to_float();
 			} else if (name == "> Water opaque pyramid") pyramid = t;
 			else if (name == "< Water opaque pyramid" && pyramid && t >= pyramid) water_ms += double(t - pyramid) / 1e6;
-			else if (name == "> Water caustics" || name == "> Water shafts") caustics = t;
-			else if ((name == "< Water caustics" || name == "< Water shafts") && caustics && t >= caustics) water_ms += double(t - caustics) / 1e6;
+			else if (name == "> Water caustics" || name == "> Water shafts" || name == "> Water acceleration structures") caustics = t;
+			else if ((name == "< Water caustics" || name == "< Water shafts" || name == "< Water acceleration structures") && caustics && t >= caustics) water_ms += double(t - caustics) / 1e6;
 			else if (name == "< Water surface" && surface && t > surface) {
 				const double pass_ms = double(t - surface) / 1e6;
 				upper_ms = water_ms + pass_ms;
@@ -2228,6 +2230,7 @@ void RenderAngeUnified::_render_scene(RenderDataRD *p_render_data, const Color &
 		}
 	}
 
+	uint32_t rt_count = 0;
 	bool measure_water = false;
 	if (!is_reflection_probe && rb_data.is_valid()) {
 		auto &view = rb_data->water_budget;
@@ -2244,6 +2247,13 @@ void RenderAngeUnified::_render_scene(RenderDataRD *p_render_data, const Color &
 		water_pyramid = WaterRenderContract::reflect(rb_data->draw_budget.pyramid.active, quality.resolved_water_tier(), water_count);
 		measure_water = timed && request_water_gpu_timing();
 		if (measure_water || (water_count && RSG::utilities->capturing_timestamps)) RD::get_singleton()->capture_timestamp(view.marker);
+		if (water_pyramid && WaterRenderContract::ray_query(hybrid_gi.supports_water_rt(), quality.resolved_water_tier(), quality.water_ray_query, water_count, rb_data->draw_budget.budget_level)) {
+			const bool profile = measure_water || RSG::utilities->capturing_timestamps;
+			if (profile) RD::get_singleton()->capture_timestamp(SNAME("> Water acceleration structures"));
+			rt_count = water_rt.build(p_render_data, frame);
+			if (profile) RD::get_singleton()->capture_timestamp(SNAME("< Water acceleration structures"));
+		}
+		if (!rt_count) water_rt.free();
 	}
 
 	_fill_instance_data(RENDER_LIST_OPAQUE, 0, -1, true, !(is_reflection_probe || use_msaa));
@@ -2823,8 +2833,14 @@ void RenderAngeUnified::_render_scene(RenderDataRD *p_render_data, const Color &
 				{ clear_water, 2 }, 0.0f);
 		_render_list(pre_list, pre.framebuffer_format, &pre, 0, water_count);
 		rd->draw_list_end();
+		RealtimeHybridGI::WaterRayInputs rt;
+		if (rt_count) {
+			rt = { water_rt.get_tlas(), water_rt.get_materials(), key.scene_ubo, key.rad, key.next_rad,
+				light_storage->get_directional_light_buffer(), key.dsh_tex, scene_shader.shadow_sampler, key.voxel_probes };
+		}
 		water_reflection_resolved = hybrid_gi.reflect_water(refl, cache, unified_params_ubo,
-				world_voxels.get_geometry(false), world_voxels.get_params(false), current_screen_gi);
+				key.voxel_geom, key.voxel_params, current_screen_gi, rt);
+		if (rt_count) rb_data->water_budget.traced_water(rt_count);
 		if (lake_found && lake_layers && !lake_conflict && rb_data->draw_budget.high_fx.active) {
 			const Transform3D &camera = p_render_data->scene_data->cam_transform;
 			Vector3 up = camera.basis[1];
@@ -5202,6 +5218,7 @@ RenderAngeUnified::~RenderAngeUnified() {
 
 	temporal_upscaler.free();
 	world_voxels.free();
+	water_rt.free();
 	hybrid_gi.free();
 	zbin_light_grid.free();
 	RD::get_singleton()->free_rid(water_absorption_lut);

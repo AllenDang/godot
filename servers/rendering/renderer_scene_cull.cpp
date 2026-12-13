@@ -1187,6 +1187,20 @@ void RendererSceneCull::instance_set_ignore_culling(RID p_instance, bool p_enabl
 	}
 }
 
+// Called synchronously after scene culling. Include off-camera reflectors in this view's scenario.
+void RendererSceneCull::cull_reflection_meshes(RID p_scenario, const AABB &p_bounds, uint32_t p_layers, LocalVector<RenderGeometryInstance *> &r_instances) const {
+	Scenario *scenario = scenario_owner.get_or_null(p_scenario);
+	auto collect = [&](void *p_data) {
+		const Instance *instance = static_cast<Instance *>(p_data);
+		if (instance->base_type == RSE::INSTANCE_MESH && instance->visible && (instance->layer_mask & p_layers) &&
+				instance->cast_shadows != RSE::SHADOW_CASTING_SETTING_SHADOWS_ONLY) {
+			r_instances.push_back(static_cast<InstanceGeometryData *>(instance->base_data)->geometry_instance);
+		}
+		return false;
+	};
+	scenario->indexers[Scenario::INDEXER_GEOMETRY].aabb_query(p_bounds, collect);
+}
+
 Vector<ObjectID> RendererSceneCull::instances_cull_aabb(const AABB &p_aabb, RID p_scenario) const {
 	Vector<ObjectID> instances;
 	Scenario *scenario = scenario_owner.get_or_null(p_scenario);
@@ -3812,6 +3826,7 @@ void RendererSceneCull::_render_scene(const RendererSceneRender::CameraData *p_c
 		// Q: Should this whole block be skipped if we're rendering our reflection probe?
 
 		sdfgi_update_data.update_static = false;
+		sdfgi_update_data.scenario = p_scenario;
 
 		if (cull.sdfgi.region_count > 0) {
 			//update regions

@@ -3,5 +3,5 @@ from misc.utility.scons_hints import *
 
 Import("env")
 
-# Includes water_textures_lut.cpp alongside the other startup LUTs.
+# Includes water_textures_lut.cpp and water_rt_reflections.cpp.
 env.add_source_files(env.servers_sources, "*.cpp")

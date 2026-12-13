@@ -81,6 +81,7 @@ private:
 
 			uint32_t vertex_count = 0;
 			RID vertex_buffer;
+			uint64_t position_revision = 0;
 			uint32_t vertex_buffer_size = 0;
 
 			RID attribute_buffer;
@@ -451,6 +452,10 @@ public:
 
 		return mesh->shadow_mesh;
 	}
+
+	// Positions precede a separate block of normals/tangents in the same buffer.
+	// A surface replacement gets a fresh vertex RID. In-place writes advance its revision.
+	bool mesh_surface_get_blas_input(void *p_surface, RD::AccelerationStructureGeometry &r_geometry, uint64_t &r_revision) const;
 
 	_FORCE_INLINE_ RSE::PrimitiveType mesh_surface_get_primitive(void *p_surface) {
 		Mesh::Surface *surface = reinterpret_cast<Mesh::Surface *>(p_surface);

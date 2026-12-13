@@ -17,6 +17,8 @@ struct WaterBudgetView {
 
 	float ray_strength = 1.0f;
 	int ppr_dispatches = 0;
+	uint32_t tlas_instances = 0;
+	void traced_water(uint32_t p_instances);
 	void lake_projected();
 	void detach();
 	WaterBudgetGovernor update(RID p_target, double pixels, double size, bool can_split, int quality, bool cut,

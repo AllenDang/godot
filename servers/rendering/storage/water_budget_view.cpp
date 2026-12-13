@@ -26,11 +26,13 @@ Dictionary budget_state(RID viewport) {
 	if (!view) return result;
 	const auto &s = (*view)->governor;
 	result["ppr_dispatches"] = (*view)->ppr_dispatches;
+	result["rt_active"] = (*view)->tlas_instances > 0;
+	result["tlas_instances"] = (*view)->tlas_instances;
 	result["coverage"] = s.coverage;
 	result["pyramid_active"] = s.pyramid.active;
 	result["high_fx_active"] = s.high_fx.active;
 	result["budget_level"] = s.budget_level;
-	result["ssr_steps"] = s.ssr_steps();
+	result["ssr_steps"] = (*view)->tlas_instances ? 8 : s.ssr_steps();
 	result["low_absorption"] = s.budget_level == 4 || s.screen_quality == 0;
 	result["ema_frame_gpu_ms"] = s.ema_frame_gpu_ms;
 	result["ema_water_gpu_ms"] = s.ema_water_gpu_ms;
@@ -92,6 +94,11 @@ void bind_water_budget_methods() {
 	ClassDB::bind_static_method("RenderingServer", D_METHOD("viewport_record_water_budget_sample", "viewport", "coverage", "frame_ms", "water_ms"), &record_sample);
 }
 
+void WaterBudgetView::traced_water(uint32_t p_instances) {
+	MutexLock lock(budget_mutex);
+	tlas_instances = p_instances;
+}
+
 void WaterBudgetView::lake_projected() {
 	MutexLock lock(budget_mutex);
 	ppr_dispatches = 2;
@@ -134,6 +141,7 @@ WaterBudgetGovernor WaterBudgetView::update(RID p_target, double pixels, double 
 	const float target_strength = governor.budget_level >= 2 ? 0.0f : governor.budget_level == 1 ? 0.5f : 1.0f;
 	ray_strength += std::clamp(target_strength - ray_strength, -0.1f, 0.1f);
 	ppr_dispatches = 0;
+	tlas_instances = 0;
 	return governor;
 }
 

@@ -269,7 +269,7 @@ Error RenderingDevice::_acceleration_structure_scratch_buffer_create(Acceleratio
 		ERR_FAIL_COND_V(!p_acceleration_structure->scratch_buffer, ERR_CANT_CREATE);
 
 		_THREAD_SAFE_LOCK_
-		buffer_memory += scratch_size;
+		buffer_memory += driver->buffer_get_allocation_size(p_acceleration_structure->scratch_buffer);
 		_THREAD_SAFE_UNLOCK_
 	}
 
@@ -518,7 +518,7 @@ Error RenderingDevice::tlas_build(RID p_tlas, Span<AccelerationStructureInstance
 		AccelerationStructure::InstanceBuffer instance_buffer;
 		instance_buffer.driver_id = instance_buffer_driver_id;
 		instance_buffer.frame_used = frames_drawn;
-		instance_buffer.used_size = 0;
+		instance_buffer.used_size = instance_buffer_used_size;
 		instance_buffer.data_ptr = data_ptr;
 
 		instance_buffer_index = tlas->instance_buffers.size();
@@ -543,7 +543,8 @@ Error RenderingDevice::tlas_build(RID p_tlas, Span<AccelerationStructureInstance
 		rdd_instance.flags = rd_instance.flags;
 
 		if (rd_instance.blas.is_valid()) {
-			ERR_FAIL_COND_V_MSG(!rd_instance.hit_sbt_range, ERR_INVALID_PARAMETER, "Instance " + itos(i) + " has an invalid hit shader binding table range.");
+			// Inline ray queries have no hit groups or shader binding table.
+			ERR_FAIL_COND_V_MSG(!rd_instance.hit_sbt_range && !has_feature(SUPPORTS_RAY_QUERY), ERR_INVALID_PARAMETER, "Instance " + itos(i) + " has an invalid hit shader binding table range.");
 
 			AccelerationStructure *blas = acceleration_structure_owner.get_or_null(rd_instance.blas);
 			ERR_FAIL_NULL_V(blas, ERR_INVALID_PARAMETER);
@@ -4073,8 +4074,13 @@ RID RenderingDevice::index_buffer_create(uint32_t p_index_count, IndexBufferForm
 	index_buffer.supports_restart_indices = p_use_restart_indices;
 	index_buffer.index_count = p_index_count;
 	uint32_t size_bytes = p_index_count * ((p_format == INDEX_BUFFER_FORMAT_UINT16) ? 2 : 4);
+	// BLAS validation also consumes max_index in release builds.
 #ifdef DEBUG_ENABLED
-	if (p_data.size()) {
+	const bool validate_indices = true;
+#else
+	const bool validate_indices = p_creation_bits.has_flag(BUFFER_CREATION_ACCELERATION_STRUCTURE_BUILD_INPUT_READ_ONLY_BIT);
+#endif
+	if (validate_indices && p_data.size()) {
 		index_buffer.max_index = 0;
 		ERR_FAIL_COND_V_MSG((uint32_t)p_data.size() != size_bytes, RID(),
 				"Default index buffer initializer array size (" + itos(p_data.size()) + ") does not match format required size (" + itos(size_bytes) + ").");
@@ -4099,9 +4105,6 @@ RID RenderingDevice::index_buffer_create(uint32_t p_index_count, IndexBufferForm
 	} else {
 		index_buffer.max_index = 0xFFFFFFFF;
 	}
-#else
-	index_buffer.max_index = 0xFFFFFFFF;
-#endif
 	index_buffer.size = size_bytes;
 	index_buffer.usage = (RDD::BUFFER_USAGE_TRANSFER_FROM_BIT | RDD::BUFFER_USAGE_TRANSFER_TO_BIT | RDD::BUFFER_USAGE_INDEX_BIT);
 	if (p_creation_bits.has_flag(BUFFER_CREATION_AS_STORAGE_BIT)) {

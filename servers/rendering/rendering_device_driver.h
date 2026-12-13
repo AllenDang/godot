@@ -767,6 +767,7 @@ public:
 	};
 
 	virtual AccelerationStructureID blas_create(VectorView<AccelerationStructureGeometry> p_geometries, BitField<AccelerationStructureFlagBits> p_flags) = 0;
+	virtual bool blas_format_supported(DataFormat p_format) const { return false; }
 
 	struct AccelerationStructureInstance {
 		Transform3D transform;

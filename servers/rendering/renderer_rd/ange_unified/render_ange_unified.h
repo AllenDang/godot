@@ -38,6 +38,7 @@
 #include "servers/rendering/renderer_rd/ange_unified/realtime_hybrid_gi.h"
 #include "servers/rendering/renderer_rd/ange_unified/scene_shader_ange_unified.h"
 #include "servers/rendering/renderer_rd/ange_unified/water_projected_area.h"
+#include "servers/rendering/renderer_rd/ange_unified/water_rt_reflections.h"
 #include "servers/rendering/renderer_rd/ange_unified/water_textures_lut.h"
 #include "servers/rendering/renderer_rd/ange_unified/world_voxel_gi.h"
 #include "servers/rendering/renderer_rd/ange_unified/zbin_light_grid.h"
@@ -159,6 +160,8 @@ private:
 	KullaContyLut kulla_conty_lut;
 	RID water_absorption_lut;
 	WaterTexturesLut water_textures;
+	friend class WaterRTReflections;
+	WaterRTReflections water_rt;
 	RID current_water_caustics, current_water_height, current_water_shafts;
 	ZBinLightGrid zbin_light_grid;
 	RealtimeHybridGI hybrid_gi;

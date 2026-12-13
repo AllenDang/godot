@@ -30,6 +30,7 @@
 
 #include "realtime_hybrid_gi.h"
 #include "servers/rendering/renderer_rd/framebuffer_cache_rd.h"
+#include "servers/rendering/renderer_rd/renderer_scene_render_rd.h"
 
 #include "servers/rendering/renderer_rd/uniform_set_cache_rd.h"
 #include "servers/rendering/rendering_device.h"
@@ -197,8 +198,25 @@ void RealtimeHybridGI::initialize() {
 		pyramid_shader.initialize({ "", "#define DEPTH_ONLY\n", "#define FUSED_2MIP\n", "#define DEPTH_ONLY\n#define FUSED_2MIP\n", "#define FUSED_GUIDE\n" });
 		ppr_shader.initialize({ "", "#define RESOLVE\n", "#define RESOLVE\n#define LIMIT_LAYERS\n" });
 		ppr_version = ppr_shader.version_create();
-		water_reflect_trace_shader.initialize({ "" });
+		rt_supported = rd->has_feature(RD::SUPPORTS_RAY_QUERY);
+		water_reflect_trace_shader.initialize({ "", "\n#define WATER_RAY_QUERY\n" },
+				RendererSceneRenderRD::get_singleton()->is_using_radiance_octmap_array() ? "#define USE_RADIANCE_OCTMAP_ARRAY\n" : "", {}, { ShaderRD::DynamicBuffer::encode(0, 15) });
+		water_reflect_trace_shader.set_variant_enabled(1, rt_supported);
 		water_reflect_trace_version = water_reflect_trace_shader.version_create();
+		if (rt_supported) {
+			RID shader = water_reflect_trace_shader.version_get_shader(water_reflect_trace_version, 1);
+			if (shader.is_valid()) {
+				water_reflect_trace_rt_pipeline = rd->compute_pipeline_create(shader);
+			}
+			if (water_reflect_trace_rt_pipeline.is_null()) {
+				WARN_PRINT_ONCE("Water ray query pipeline unavailable. Using Hi-Z and world voxels.");
+				rt_supported = false;
+				// ShaderRD invalidates the entire group if a single variant fails.
+				water_reflect_trace_shader.version_free(water_reflect_trace_version);
+				water_reflect_trace_shader.set_variant_enabled(1, false);
+				water_reflect_trace_version = water_reflect_trace_shader.version_create();
+			}
+		}
 		water_reflect_trace_pipeline = rd->compute_pipeline_create(water_reflect_trace_shader.version_get_shader(water_reflect_trace_version, 0));
 		water_reflect_denoise_shader.initialize({ "" });
 		water_reflect_denoise_version = water_reflect_denoise_shader.version_create();
@@ -282,6 +300,8 @@ void RealtimeHybridGI::free() {
 	}
 	ppr_shader.version_free(ppr_version); // Owns its dependent compute pipelines.
 	water_reflect_trace_shader.version_free(water_reflect_trace_version);
+	water_reflect_trace_rt_pipeline = RID();
+	rt_supported = false;
 	water_reflect_denoise_shader.version_free(water_reflect_denoise_version);
 	water_caustics_shader.version_free(water_caustics_version);
 	water_underwater_godrays_shader.version_free(water_underwater_godrays_version);
@@ -662,7 +682,7 @@ void WaterReflectionBuffers::prepare(Ref<RenderSceneBuffersRD> rb, Size2i extent
 	}
 }
 
-RID RealtimeHybridGI::reflect_water(WaterReflectionBuffers &r, const ScreenGIHistory::CachedResources &cache, RID unified, RID geometry, RID voxel_params, const ScreenGITextures &screen) {
+RID RealtimeHybridGI::reflect_water(WaterReflectionBuffers &r, const ScreenGIHistory::CachedResources &cache, RID unified, RID geometry, RID voxel_params, const ScreenGITextures &screen, const WaterRayInputs &rt) {
 	auto *rd = RD::get_singleton();
 	auto *sets = UniformSetCacheRD::get_singleton();
 	auto sample = [](int b, RID sampler, RID tex) { return RD::Uniform(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, b, { sampler, tex }); };
@@ -678,14 +698,28 @@ RID RealtimeHybridGI::reflect_water(WaterReflectionBuffers &r, const ScreenGIHis
 		rd->compute_list_end();
 	};
 	const int slot = cache.produced_slot;
-	dispatch(water_reflect_trace_pipeline, sets->get_cache(water_reflect_trace_shader.version_get_shader(water_reflect_trace_version, 0), 0,
-			RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 0, geometry),
-			RD::Uniform(RD::UNIFORM_TYPE_UNIFORM_BUFFER, 1, voxel_params), ubo, depth, camera, normal,
-			sample(6, nearest_sampler, cache.depth_tex[slot]), sample(7, water_mip_sampler, cache.radiance_tex[slot]),
-			RD::Uniform(RD::UNIFORM_TYPE_TEXTURE, 8, screen.linear_depth.is_valid() ? screen.linear_depth : fallback_white_2d),
-			RD::Uniform(RD::UNIFORM_TYPE_TEXTURE, 9, screen.radiance.is_valid() ? screen.radiance : fallback_white_2d),
-			RD::Uniform(RD::UNIFORM_TYPE_SAMPLER, 10, nearest_sampler), RD::Uniform(RD::UNIFORM_TYPE_SAMPLER, 11, linear_sampler),
-			RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 12, r.water_refl_raw), RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 13, r.water_refl_hit_dist)));
+	const RD::Uniform voxels(RD::UNIFORM_TYPE_STORAGE_BUFFER, 0, geometry);
+	const RD::Uniform volume(RD::UNIFORM_TYPE_UNIFORM_BUFFER, 1, voxel_params);
+	const RD::Uniform hiz = sample(6, nearest_sampler, cache.depth_tex[slot]);
+	const RD::Uniform radiance = sample(7, water_mip_sampler, cache.radiance_tex[slot]);
+	const RD::Uniform raw(RD::UNIFORM_TYPE_IMAGE, 12, r.water_refl_raw);
+	const RD::Uniform distance(RD::UNIFORM_TYPE_IMAGE, 13, r.water_refl_hit_dist);
+	r.ray_query = rt.tlas.is_valid();
+	if (r.ray_query) {
+		dispatch(water_reflect_trace_rt_pipeline, sets->get_cache(water_reflect_trace_shader.version_get_shader(water_reflect_trace_version, 1), 0,
+				voxels, volume, ubo, depth, camera, normal, hiz, radiance,
+				RD::Uniform(RD::UNIFORM_TYPE_TEXTURE, 8, rt.sky), RD::Uniform(RD::UNIFORM_TYPE_TEXTURE, 9, rt.next_sky),
+				RD::Uniform(RD::UNIFORM_TYPE_ACCELERATION_STRUCTURE, 10, rt.tlas), RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 11, rt.materials),
+				raw, distance, RD::Uniform(RD::UNIFORM_TYPE_SAMPLER, 14, water_mip_sampler),
+				RD::Uniform(RD::UNIFORM_TYPE_UNIFORM_BUFFER_DYNAMIC, 15, rt.scene), RD::Uniform(RD::UNIFORM_TYPE_UNIFORM_BUFFER, 16, rt.lights),
+				sample(17, rt.shadow_sampler, rt.shadow), sample(18, linear_sampler, rt.probes)));
+	} else {
+		dispatch(water_reflect_trace_pipeline, sets->get_cache(water_reflect_trace_shader.version_get_shader(water_reflect_trace_version, 0), 0,
+				voxels, volume, ubo, depth, camera, normal, hiz, radiance,
+				RD::Uniform(RD::UNIFORM_TYPE_TEXTURE, 8, screen.linear_depth.is_valid() ? screen.linear_depth : fallback_white_2d),
+				RD::Uniform(RD::UNIFORM_TYPE_TEXTURE, 9, screen.radiance.is_valid() ? screen.radiance : fallback_white_2d),
+				RD::Uniform(RD::UNIFORM_TYPE_SAMPLER, 10, nearest_sampler), RD::Uniform(RD::UNIFORM_TYPE_SAMPLER, 11, linear_sampler), raw, distance));
+	}
 	const uint32_t dst = 1 - r.ping;
 	dispatch(water_reflect_denoise_pipeline, sets->get_cache(water_reflect_denoise_shader.version_get_shader(water_reflect_denoise_version, 0), 0,
 			ubo, depth, camera, normal, sample(6, nearest_sampler, r.water_refl_raw), sample(7, nearest_sampler, r.water_refl_hit_dist),

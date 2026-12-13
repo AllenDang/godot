@@ -1,6 +1,13 @@
 #[compute]
-#version 450
+#version 460
 #VERSION_DEFINES
+#ifdef WATER_RAY_QUERY
+#extension GL_EXT_ray_query : require
+#define MAX_VIEWS 2
+#include "../oct_inc.glsl"
+#include "../scene_data_inc.glsl"
+#include "../light_data_inc.glsl"
+#endif
 #include "gi_screen_common_inc.glsl"
 #include "unified_params_inc.glsl"
 
@@ -13,17 +20,45 @@ layout(set = 0, binding = 3) uniform sampler2D water_pre_depth;
 layout(set = 0, binding = 5) uniform sampler2D water_pre_normal_rough;
 layout(set = 0, binding = 6) uniform sampler2D water_hiz;
 layout(set = 0, binding = 7) uniform sampler2D water_radiance;
+#ifdef WATER_RAY_QUERY
+#ifdef USE_RADIANCE_OCTMAP_ARRAY
+layout(set = 0, binding = 8) uniform texture2DArray radiance_octmap;
+layout(set = 0, binding = 9) uniform texture2DArray radiance_octmap_next;
+#else
+layout(set = 0, binding = 8) uniform texture2D radiance_octmap;
+layout(set = 0, binding = 9) uniform texture2D radiance_octmap_next;
+#endif
+layout(set = 0, binding = 10) uniform accelerationStructureEXT water_tlas;
+struct InstanceRTData {
+	vec4 albedo_roughness;
+	vec4 emission_metallic;
+};
+layout(set = 0, binding = 11, std430) restrict readonly buffer Materials {
+	InstanceRTData data[];
+} rt_instances;
+layout(set = 0, binding = 14) uniform sampler sky_sampler;
+layout(set = 0, binding = 15, std140) uniform CameraData { SceneData data; } scene_data_block;
+layout(set = 0, binding = 16, std140) uniform Sun { DirectionalLightData sun; };
+layout(set = 0, binding = 17) uniform sampler2DShadow pssm;
+layout(set = 0, binding = 18) uniform sampler3D world_probes;
+#define DEFAULT_SAMPLER_LINEAR_WITH_MIPMAPS_CLAMP sky_sampler
+#define SKY_RADIANCE_SAMPLE_ONLY
+#include "../environment/mobile_fog_transport_inc.glsl"
+#else
 layout(set = 0, binding = 8) uniform texture2D gi_screen_linear_depth;
 layout(set = 0, binding = 9) uniform texture2D gi_surface_radiance;
 layout(set = 0, binding = 10) uniform sampler SAMPLER_NEAREST_CLAMP;
 layout(set = 0, binding = 11) uniform sampler SAMPLER_LINEAR_CLAMP;
+#endif
 layout(set = 0, binding = 12, rgba16f) uniform writeonly image2D water_refl_raw;
 layout(set = 0, binding = 13, r16f) uniform writeonly image2D water_refl_hit_dist;
 
 #define ANGE_WATER_TRACE
 #define ANGE_SAMPLE_WORLD_REFLECTION
 #include "gi_voxel_common_inc.glsl"
+#ifndef WATER_RAY_QUERY
 #include "local_reflection_inc.glsl"
+#endif
 
 vec2 water_project(vec3 position) {
 	vec4 clip = params.proj * vec4(position, 1.0);
@@ -87,6 +122,115 @@ vec4 water_trace(vec3 surface, vec3 bias, vec3 direction, float roughness, int s
 	return vec4(0.0);
 }
 
+#ifdef WATER_RAY_QUERY
+float water_sun_visibility(vec3 view, vec3 normal) {
+	float z = -view.z;
+	if (sun.shadow_opacity <= 0.0 || z <= 0.0 || z >= sun.shadow_split_offsets.w) return 1.0;
+	vec4 splits = sun.shadow_split_offsets;
+	int c = z < splits.x ? 0 : (z < splits.y ? 1 : (z < splits.z ? 2 : 3));
+	vec4 biased = vec4(view + sun.direction * sun.shadow_bias[c] +
+			normal * sun.shadow_normal_bias[c] * (1.0 - abs(dot(normal, sun.direction))), 1.0);
+	vec3 coord;
+	if (c == 0) coord = (sun.shadow_matrix1 * biased).xyz;
+	else if (c == 1) coord = (sun.shadow_matrix2 * biased).xyz;
+	else if (c == 2) coord = (sun.shadow_matrix3 * biased).xyz;
+	else coord = (sun.shadow_matrix4 * biased).xyz;
+	// A hit outside the camera frustum may project into another cascade or sun.
+	vec2 origin = vec2(sun.atlas_tile.x & 65535u, sun.atlas_tile.x >> 16u);
+	vec2 extent = vec2(sun.atlas_tile.y & 65535u, sun.atlas_tile.y >> 16u);
+	origin += (splits.y == splits.w ? vec2(0, c) : vec2(c & 1, c >> 1)) * extent;
+	vec2 texel = coord.xy * vec2(textureSize(pssm, 0)) - origin;
+	if (coord.z <= 0.0 || coord.z >= 1.0 || any(lessThan(texel, vec2(0.5))) || any(greaterThan(texel, extent - 0.5))) return 1.0;
+	float fade = smoothstep(-sun.fade_from, -sun.fade_to, z);
+	return mix(1.0, textureLod(pssm, coord, 0.0), sun.shadow_opacity * (1.0 - fade));
+}
+
+vec3 water_sky(vec3 ray, float roughness) {
+	vec3 dir = scene_data_block.data.radiance_inverse_xform * (transpose(mat3(params.camera_to_world)) * ray);
+#ifdef USE_RADIANCE_OCTMAP_ARRAY
+	float layer = roughness * float(textureSize(sampler2DArray(radiance_octmap, sky_sampler), 0).z - 1);
+	vec3 color = sample_sky_radiance(dir, floor(layer + 0.5), 0.0).rgb;
+#else
+	vec3 color = sample_sky_radiance(dir, 0.0, roughness * float(textureQueryLevels(sampler2D(radiance_octmap, sky_sampler)) - 1)).rgb;
+#endif
+	return color * scene_data_block.data.IBL_exposure_normalization * scene_data_block.data.ambient_light_color_energy.a;
+}
+
+// KHR_ray_query alone has no triangle position fetch. Recover a local normal
+// from the facing voxel sheet and its cosine-integrated indirect light lobe.
+vec3 water_indirect(vec3 pos, vec3 ray, inout vec3 normal) {
+	if (ange_unified.gi_cascade_scroll_offset[0].x < 0.5) return vec3(0.0);
+	vec3 grid = (pos - voxel_params.origin_scale.xyz) * voxel_params.origin_scale.w;
+	ivec3 cell = ivec3(floor(grid));
+	if (!inside_voxels(cell)) return vec3(0.0);
+	int index = voxel_index(cell);
+	uint faces = voxel_faces(voxels.words[index]);
+	float best = 0.0;
+	while (faces != 0u) {
+		int f = findLSB(faces);
+		faces &= faces - 1u;
+		uvec2 sheet = voxel_surface(index * 6 + f);
+		vec3 n = decode_normal(sheet.x, f);
+		float offset = abs(dot(voxel_face_center(cell, f, sheet.y) - grid, n));
+		float score = -dot(ray, n) * max(0.0, 1.0 - offset);
+		if (score > best) {
+			normal = n;
+			best = score;
+		}
+	}
+	if ((uint(ange_unified.gi_cascade_scroll_offset[0].z) & 8u) != 0u) return vec3(0.0);
+	int axis = voxel_axis(normal);
+	int face = axis * 2 + int(normal[axis] < 0.0);
+	vec3 q = clamp(grid * 0.5 + normal * 0.6, vec3(0.5), vec3(31.5, 15.5, 31.5));
+	q.z += float(face * 32);
+	vec4 lobe = textureLod(world_probes, q / vec3(64, 16, 192), 0.0);
+	return lobe.rgb * (ange_unified.gi_params0.x / max(lobe.a, 1.0 / 64.0));
+}
+
+vec3 water_hardware_hit(vec3 origin, vec3 ray, float roughness, out float distance_m) {
+	rayQueryEXT query;
+	rayQueryInitializeEXT(query, water_tlas, gl_RayFlagsOpaqueEXT, 0xff, origin, 0.05, ray, 160.0);
+	while (rayQueryProceedEXT(query)) {}
+	if (rayQueryGetIntersectionTypeEXT(query, true) == gl_RayQueryCommittedIntersectionNoneEXT) {
+		distance_m = 160.0;
+		if ((scene_data_block.data.flags & SCENE_DATA_FLAGS_USE_REFLECTION_CUBEMAP) == 0u) return ange_unified.flat_reflection;
+		return water_sky(ray, roughness);
+	}
+	distance_m = rayQueryGetIntersectionTEXT(query, true);
+	vec3 pos = origin + distance_m * ray;
+	mat3 rotation = transpose(mat3(params.camera_to_world));
+	vec3 view = rotation * (pos - params.camera_to_world[3].xyz);
+	if (view.z < -0.01) {
+		vec2 uv = water_project(view);
+		if (all(greaterThan(uv, vec2(0.0))) && all(lessThan(uv, vec2(1.0))) &&
+				abs(textureLod(water_hiz, uv, 0.0).r + view.z) < clamp(-view.z * 0.02, 0.025, 0.2)) {
+			return textureLod(water_radiance, uv, roughness * float(textureQueryLevels(water_radiance) - 1)).rgb;
+		}
+	}
+	InstanceRTData material = rt_instances.data[rayQueryGetIntersectionInstanceCustomIndexEXT(query, true)];
+	vec3 normal = normalize(vec3(0, 0.35, 0) - ray);
+	vec3 indirect = water_indirect(pos, ray, normal);
+	vec3 hemi = scene_data_block.data.ambient_light_color_energy.rgb *
+			mix(vec3(0.72, 0.65, 0.58), vec3(1.10, 1.12, 1.16), normal.y * 0.5 + 0.5);
+	if ((scene_data_block.data.flags & SCENE_DATA_FLAGS_USE_AMBIENT_CUBEMAP) != 0u) {
+		hemi = mix(hemi, water_sky(normal, 1.0), scene_data_block.data.ambient_color_sky_mix);
+	}
+	if ((scene_data_block.data.flags & SCENE_DATA_FLAGS_USE_AMBIENT_LIGHT) == 0u) hemi = vec3(0.0);
+	vec3 direct = vec3(0.0);
+	if (scene_data_block.data.directional_light_count > 0u) {
+		vec3 n = rotation * normal;
+		float nl = max(dot(n, sun.direction) * 0.85 + 0.15, 0.0);
+		direct = sun.color * (sun.energy * nl * water_sun_visibility(view, n) / 3.14159265);
+	}
+	vec3 base = material.albedo_roughness.rgb;
+	float metal = material.emission_metallic.w;
+	float gloss = 1.0 - material.albedo_roughness.w;
+	vec3 diffuse = base * (1.0 - metal) * (direct + indirect + hemi);
+	vec3 specular = mix(vec3(0.04), base, metal) * (hemi + indirect + direct * gloss);
+	return diffuse + specular + material.emission_metallic.rgb * scene_data_block.data.emissive_exposure_normalization;
+}
+#endif
+
 void main() {
 	ivec2 p = ivec2(gl_GlobalInvocationID.xy);
 	ivec2 size = imageSize(water_refl_raw);
@@ -108,12 +252,24 @@ void main() {
 	if (n.y > 0.5 && incident.y < 0.0) ray = normalize(vec3(ray.x, max(ray.y, 0.035), ray.z));
 	float dist = 200.0;
 	vec4 hit = vec4(0.0);
+#ifdef WATER_RAY_QUERY
+	const int steps = 8;
+#else
 	int steps = int(ange_unified.water_budget.x);
+#endif
 	if (steps > 0) {
 		mat3 world_to_view = transpose(mat3(params.camera_to_world));
 		hit = water_trace(surface, world_to_view * n * max(0.03, -surface.z * 0.0008), world_to_view * ray, nr.w, steps, dist);
-		hit.rgb *= hit.a;
 	}
+#ifdef WATER_RAY_QUERY
+	if (hit.a <= 0.0) {
+		vec3 color = water_hardware_hit(world_pos + n * 0.04, ray, nr.w, dist);
+		hit = vec4(color, 1.0);
+	} else {
+		hit.a = 1.0;
+	}
+#else
+	hit.rgb *= hit.a;
 	if (hit.a < 1.0) {
 		float ssr_weight = hit.a;
 		float fresnel = mix(0.02037, 1.0, pow(1.0 - clamp(dot(-incident, n), 0.0, 1.0), 5.0));
@@ -121,6 +277,7 @@ void main() {
 		if (hit.a - ssr_weight > ssr_weight) dist = voxel_dist;
 		if (hit.a <= 0.0) dist = 200.0;
 	}
+#endif
 	imageStore(water_refl_raw, p, hit);
 	imageStore(water_refl_hit_dist, p, vec4(dist));
 }

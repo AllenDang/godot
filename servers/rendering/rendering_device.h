@@ -1377,6 +1377,8 @@ public:
 	};
 
 	RID blas_create(Span<AccelerationStructureGeometry> p_geometries, BitField<AccelerationStructureFlagBits> p_flags);
+	bool blas_format_supported(DataFormat p_format) const { return driver->blas_format_supported(p_format); }
+	bool acceleration_structure_is_valid(RID p_id) const { return acceleration_structure_owner.owns(p_id); }
 	RID tlas_create(uint32_t p_max_instance_count, BitField<AccelerationStructureFlagBits> p_flags);
 
 	typedef int64_t HitShaderBindingTableRange;
