@@ -377,6 +377,16 @@
 				Loads an image from the binary contents of a JPEG file.
 			</description>
 		</method>
+		<method name="load_jpg_from_buffer_scaled">
+			<return type="int" enum="Error" />
+			<param index="0" name="buffer" type="PackedByteArray" />
+			<param index="1" name="max_width" type="int" />
+			<param index="2" name="max_height" type="int" />
+			<description>
+				Loads an image from the binary contents of a JPEG file, decoding it at a reduced size when it is larger than [param max_width] by [param max_height]. The downscale happens inside the JPEG decoder's inverse DCT, so the full-size image is never allocated and decoding is faster than loading at full size and calling [method resize].
+				The decoder can only scale by multiples of 1/8, so the result is the smallest such size that still covers both limits. It may therefore be somewhat larger than requested, but never smaller; call [method resize] afterwards if an exact size is needed. The image is never upscaled. A [param max_width] or [param max_height] of [code]0[/code] or less means that axis is unlimited. Lossless JPEG files are always loaded at their full size.
+			</description>
+		</method>
 		<method name="load_ktx_from_buffer">
 			<return type="int" enum="Error" />
 			<param index="0" name="buffer" type="PackedByteArray" />
@@ -425,6 +435,16 @@
 			<param index="0" name="buffer" type="PackedByteArray" />
 			<description>
 				Loads an image from the binary contents of a WebP file.
+			</description>
+		</method>
+		<method name="load_webp_from_buffer_scaled">
+			<return type="int" enum="Error" />
+			<param index="0" name="buffer" type="PackedByteArray" />
+			<param index="1" name="max_width" type="int" />
+			<param index="2" name="max_height" type="int" />
+			<description>
+				Loads an image from the binary contents of a WebP file, decoding it directly at a reduced size when it is larger than [param max_width] by [param max_height]. The WebP decoder rescales while it decodes, so the full-size image is never allocated.
+				The result fits inside both limits and keeps the source aspect ratio. The image is never upscaled. A [param max_width] or [param max_height] of [code]0[/code] or less means that axis is unlimited.
 			</description>
 		</method>
 		<method name="normal_map_to_xy">

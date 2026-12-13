@@ -882,6 +882,7 @@ Error GLTFDocument::_parse_buffer_views(Ref<GLTFState> p_state) {
 		ERR_FAIL_COND_V(!dict.has("buffer"), ERR_PARSE_ERROR);
 		ERR_FAIL_COND_V(!dict.has("byteLength"), ERR_PARSE_ERROR);
 		Ref<GLTFBufferView> buffer_view = GLTFBufferView::from_dictionary(dict);
+		ERR_FAIL_COND_V(buffer_view.is_null(), ERR_PARSE_ERROR);
 		if (buffer_view->has_meshopt_compression()) {
 			meshopt_indices.push_back(i);
 		}
@@ -926,6 +927,7 @@ Error GLTFDocument::_parse_accessors(Ref<GLTFState> p_state) {
 		ERR_FAIL_COND_V(!dict.has("count"), ERR_PARSE_ERROR);
 		ERR_FAIL_COND_V(!dict.has("type"), ERR_PARSE_ERROR);
 		Ref<GLTFAccessor> accessor = GLTFAccessor::from_dictionary(dict);
+		ERR_FAIL_COND_V(accessor.is_null(), ERR_PARSE_ERROR);
 		p_state->accessors.push_back(accessor);
 	}
 
@@ -2919,6 +2921,10 @@ Error GLTFDocument::_serialize_materials(Ref<GLTFState> p_state) {
 					if (!ao_texture->get_path().is_empty()) {
 						common_paths.insert(ao_texture->get_path());
 					}
+					has_ao = !ao_image->is_compressed();
+					if (!has_ao) {
+						ERR_PRINT("glTF: Failed to decompress AO texture");
+					}
 				}
 				Ref<Image> roughness_image;
 				if (has_roughness) {
@@ -2927,6 +2933,10 @@ Error GLTFDocument::_serialize_materials(Ref<GLTFState> p_state) {
 					roughness_image = _duplicate_and_decompress_image(roughness_texture->get_image());
 					if (!roughness_texture->get_path().is_empty()) {
 						common_paths.insert(roughness_texture->get_path());
+					}
+					has_roughness = !roughness_image->is_compressed();
+					if (!has_roughness) {
+						ERR_PRINT("glTF: Failed to decompress roughness texture");
 					}
 				}
 				Ref<Image> metallness_image;
@@ -2937,6 +2947,10 @@ Error GLTFDocument::_serialize_materials(Ref<GLTFState> p_state) {
 					if (!metallic_texture->get_path().is_empty()) {
 						common_paths.insert(metallic_texture->get_path());
 					}
+					has_metalness = !metallness_image->is_compressed();
+					if (!has_metalness) {
+						ERR_PRINT("glTF: Failed to decompress metalness texture");
+					}
 				}
 				Ref<Texture2D> albedo_texture = base_material->get_texture(BaseMaterial3D::TEXTURE_ALBEDO);
 				if (albedo_texture.is_valid() && albedo_texture->get_image().is_valid()) {
@@ -2944,13 +2958,13 @@ Error GLTFDocument::_serialize_materials(Ref<GLTFState> p_state) {
 					width = albedo_texture->get_width();
 				}
 				orm_image->initialize_data(width, height, false, Image::FORMAT_RGBA8);
-				if (ao_image.is_valid() && ao_image->get_size() != Vector2(width, height)) {
+				if (has_ao && ao_image->get_size() != Vector2(width, height)) {
 					ao_image->resize(width, height, Image::INTERPOLATE_LANCZOS);
 				}
-				if (roughness_image.is_valid() && roughness_image->get_size() != Vector2(width, height)) {
+				if (has_roughness && roughness_image->get_size() != Vector2(width, height)) {
 					roughness_image->resize(width, height, Image::INTERPOLATE_LANCZOS);
 				}
-				if (metallness_image.is_valid() && metallness_image->get_size() != Vector2(width, height)) {
+				if (has_metalness && metallness_image->get_size() != Vector2(width, height)) {
 					metallness_image->resize(width, height, Image::INTERPOLATE_LANCZOS);
 				}
 				for (int32_t h = 0; h < height; h++) {
@@ -3041,19 +3055,23 @@ Error GLTFDocument::_serialize_materials(Ref<GLTFState> p_state) {
 					path = normal_texture->get_path();
 					// Code for uncompressing RG normal maps
 					Ref<Image> img = _duplicate_and_decompress_image(normal_texture->get_image());
-					img->convert(Image::FORMAT_RGBA8);
-					for (int32_t y = 0; y < img->get_height(); y++) {
-						for (int32_t x = 0; x < img->get_width(); x++) {
-							Color c = img->get_pixel(x, y);
-							Vector2 red_green = Vector2(c.r, c.g);
-							red_green = red_green * Vector2(2.0f, 2.0f) - Vector2(1.0f, 1.0f);
-							float blue = 1.0f - red_green.dot(red_green);
-							blue = MAX(0.0f, blue);
-							c.b = Math::sqrt(blue);
-							img->set_pixel(x, y, c);
+					if (!img->is_compressed()) {
+						img->convert(Image::FORMAT_RGBA8);
+						for (int32_t y = 0; y < img->get_height(); y++) {
+							for (int32_t x = 0; x < img->get_width(); x++) {
+								Color c = img->get_pixel(x, y);
+								Vector2 red_green = Vector2(c.r, c.g);
+								red_green = red_green * Vector2(2.0f, 2.0f) - Vector2(1.0f, 1.0f);
+								float blue = 1.0f - red_green.dot(red_green);
+								blue = MAX(0.0f, blue);
+								c.b = Math::sqrt(blue);
+								img->set_pixel(x, y, c);
+							}
 						}
+						tex->set_image(img);
+					} else {
+						ERR_PRINT("glTF: Failed to decompress normal texture");
 					}
-					tex->set_image(img);
 				}
 			}
 			GLTFTextureIndex gltf_texture_index = -1;
@@ -3744,9 +3762,7 @@ Error GLTFDocument::_parse_lights(Ref<GLTFState> p_state) {
 
 	for (GLTFLightIndex light_i = 0; light_i < lights.size(); light_i++) {
 		Ref<GLTFLight> light = GLTFLight::from_dictionary(lights[light_i]);
-		if (light.is_null()) {
-			return Error::ERR_PARSE_ERROR;
-		}
+		ERR_FAIL_COND_V(light.is_null(), ERR_PARSE_ERROR);
 		p_state->lights.push_back(light);
 	}
 
@@ -3763,7 +3779,9 @@ Error GLTFDocument::_parse_cameras(Ref<GLTFState> p_state) {
 	const Array cameras = p_state->json["cameras"];
 
 	for (GLTFCameraIndex i = 0; i < cameras.size(); i++) {
-		p_state->cameras.push_back(GLTFCamera::from_dictionary(cameras[i]));
+		Ref<GLTFCamera> camera = GLTFCamera::from_dictionary(cameras[i]);
+		ERR_FAIL_COND_V(camera.is_null(), ERR_PARSE_ERROR);
+		p_state->cameras.push_back(camera);
 	}
 
 	print_verbose("glTF: Total cameras: " + itos(p_state->cameras.size()));
@@ -5563,7 +5581,7 @@ Ref<GLTFObjectModelProperty> GLTFDocument::import_object_model_property(Ref<GLTF
 	// It should check `split.size() > 4 and split[0] == "nodes" and split[2] == "extensions" and split[3] == "MY_ext"`
 	// at the start of the function to check if this JSON pointer applies to it, then it can handle `split[4]`.
 	if (!ret->has_node_paths()) {
-		for (Ref<GLTFDocumentExtension> ext : all_document_extensions) {
+		for (Ref<GLTFDocumentExtension> ext : get_all_gltf_document_extensions()) {
 			ret = ext->import_object_model_property(p_state, split, partial_paths);
 			if (ret.is_valid() && ret->has_node_paths()) {
 				if (!ret->has_json_pointers()) {
@@ -5813,7 +5831,7 @@ Ref<GLTFObjectModelProperty> GLTFDocument::export_object_model_property(Ref<GLTF
 		ret->set_json_pointers(split_json_pointers);
 	} else {
 		// We don't have a mapping, so we need to ask GLTFDocumentExtension classes if they have a mapping.
-		for (Ref<GLTFDocumentExtension> ext : all_document_extensions) {
+		for (Ref<GLTFDocumentExtension> ext : get_all_gltf_document_extensions()) {
 			ret = ext->export_object_model_property(p_state, p_node_path, p_godot_node, p_gltf_node_index, target_object, target_prop_depth);
 			if (ret.is_valid() && ret->has_json_pointers()) {
 				if (!ret->has_node_paths()) {
@@ -6976,7 +6994,7 @@ Error GLTFDocument::_parse(Ref<GLTFState> p_state, const String &p_path, Ref<Fil
 	ERR_FAIL_COND_V(err != OK, err);
 
 	document_extensions.clear();
-	for (Ref<GLTFDocumentExtension> ext : all_document_extensions) {
+	for (Ref<GLTFDocumentExtension> ext : get_all_gltf_document_extensions()) {
 		ERR_CONTINUE(ext.is_null());
 		Ref<GLTFDocumentExtension> ext_dup = ext;
 		if (ClassDB::is_class_exposed(ext->get_class_name())) {
@@ -7207,8 +7225,10 @@ void GLTFDocument::_build_parent_hierarchy(Ref<GLTFState> p_state) {
 }
 
 Vector<Ref<GLTFDocumentExtension>> GLTFDocument::all_document_extensions;
+Mutex GLTFDocument::all_document_extensions_mutex;
 
 void GLTFDocument::register_gltf_document_extension(Ref<GLTFDocumentExtension> p_extension, bool p_first_priority) {
+	MutexLock lock(all_document_extensions_mutex);
 	if (!all_document_extensions.has(p_extension)) {
 		if (p_first_priority) {
 			all_document_extensions.insert(0, p_extension);
@@ -7219,14 +7239,17 @@ void GLTFDocument::register_gltf_document_extension(Ref<GLTFDocumentExtension> p
 }
 
 void GLTFDocument::unregister_gltf_document_extension(Ref<GLTFDocumentExtension> p_extension) {
+	MutexLock lock(all_document_extensions_mutex);
 	all_document_extensions.erase(p_extension);
 }
 
 void GLTFDocument::unregister_all_gltf_document_extensions() {
+	MutexLock lock(all_document_extensions_mutex);
 	all_document_extensions.clear();
 }
 
 Vector<Ref<GLTFDocumentExtension>> GLTFDocument::get_all_gltf_document_extensions() {
+	MutexLock lock(all_document_extensions_mutex);
 	return all_document_extensions;
 }
 
@@ -7266,7 +7289,7 @@ HashSet<String> GLTFDocument::get_supported_gltf_extensions_hashset() {
 	supported_extensions.insert("KHR_meshopt_compression");
 	supported_extensions.insert("KHR_node_visibility");
 	supported_extensions.insert("KHR_texture_transform");
-	for (Ref<GLTFDocumentExtension> ext : all_document_extensions) {
+	for (Ref<GLTFDocumentExtension> ext : get_all_gltf_document_extensions()) {
 		ERR_CONTINUE(ext.is_null());
 		Vector<String> ext_supported_extensions = ext->get_supported_extensions();
 		for (int i = 0; i < ext_supported_extensions.size(); ++i) {
@@ -7581,7 +7604,7 @@ Error GLTFDocument::append_from_scene(Node *p_node, Ref<GLTFState> p_state, uint
 	// Perform export preflight for document extensions. Only extensions that
 	// return OK will be used for the rest of the export steps.
 	document_extensions.clear();
-	for (Ref<GLTFDocumentExtension> ext : all_document_extensions) {
+	for (Ref<GLTFDocumentExtension> ext : get_all_gltf_document_extensions()) {
 		ERR_CONTINUE(ext.is_null());
 		Ref<GLTFDocumentExtension> ext_dup = ext;
 		if (ClassDB::is_class_exposed(ext->get_class_name())) {

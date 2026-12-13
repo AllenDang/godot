@@ -2302,12 +2302,13 @@ void main() {
 		}
 	}
 #endif
-	if (bool(scene_data.flags & SCENE_DATA_FLAGS_IN_REFLECTION_PROBE)) {
-		// A single nonfinite highlight otherwise contaminates many atlas texels
-		// during GGX prefiltering. Preserve every finite representable value.
+	{
+		// A single nonfinite highlight otherwise contaminates reflection prefiltering
+		// or downstream screen-space GI / Hi-Z mip pyramids. Preserve finite values.
 		vec3 capture = frag_color.rgb;
 		bvec3 invalid = bvec3(isnan(capture.x) || isinf(capture.x), isnan(capture.y) || isinf(capture.y), isnan(capture.z) || isinf(capture.z));
-		frag_color.rgb = clamp(mix(capture, vec3(0.0), invalid), vec3(0.0), vec3(65024.0, 65024.0, 64512.0));
+		vec3 max_rgb = bool(scene_data.flags & SCENE_DATA_FLAGS_IN_REFLECTION_PROBE) ? vec3(65024.0, 65024.0, 64512.0) : vec3(65000.0);
+		frag_color.rgb = clamp(mix(capture, vec3(0.0), invalid), vec3(0.0), max_rgb);
 	}
 
 	if (sc_use_material_debanding()) {
