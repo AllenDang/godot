@@ -33,6 +33,11 @@
 #include "core/os/os.h"
 
 #include "servers/rendering/renderer_rd/framebuffer_cache_rd.h"
+#include "servers/rendering/renderer_rd/shaders/effects/bokeh_dof_aaa_coc.glsl.gen.h"
+#include "servers/rendering/renderer_rd/shaders/effects/bokeh_dof_aaa_composite.glsl.gen.h"
+#include "servers/rendering/renderer_rd/shaders/effects/bokeh_dof_aaa_dilate.glsl.gen.h"
+#include "servers/rendering/renderer_rd/shaders/effects/bokeh_dof_aaa_gather.glsl.gen.h"
+#include "servers/rendering/renderer_rd/shaders/effects/bokeh_dof_aaa_highlights.glsl.gen.h"
 #include "servers/rendering/renderer_rd/storage_rd/render_data_rd.h"
 #include "servers/rendering/renderer_compositor.h"
 #include "servers/rendering/renderer_rd/storage_rd/material_storage.h"
@@ -41,6 +46,52 @@
 #include "servers/rendering/storage/camera_attributes_storage.h"
 
 using namespace RendererRD;
+
+struct BokehDOF::Diaphragm {
+	enum Pass { COC, PREFILTER, TILE_MIN, DILATE, GATHER, HIGHLIGHTS, FLOOD_FILL, COMPOSITE, PASS_COUNT };
+	BokehDofAaaCocShaderRD coc;
+	BokehDofAaaDilateShaderRD dilate;
+	BokehDofAaaGatherShaderRD gather;
+	BokehDofAaaHighlightsShaderRD highlights;
+	BokehDofAaaCompositeShaderRD composite;
+	ShaderRD *programs[5] = { &coc, &dilate, &gather, &highlights, &composite };
+	RID versions[5];
+	RID shaders[PASS_COUNT];
+	PipelineCacheRD pipelines[PASS_COUNT];
+
+	Diaphragm() {
+		coc.initialize({ "", "#define PREFILTER" });
+		dilate.initialize({ "", "#define DILATE" });
+		gather.initialize(Vector<String>{ "" });
+		highlights.initialize(Vector<String>{ "" });
+		composite.initialize({ "#define FLOOD_FILL", "" });
+		int pass = 0;
+		for (int i = 0; i < 5; ++i) {
+			ShaderRD *program = programs[i];
+			versions[i] = program->version_create();
+			const int count = (program == &gather || program == &highlights) ? 1 : 2;
+			for (int variant = 0; variant < count; ++variant, ++pass) {
+				shaders[pass] = program->version_get_shader(versions[i], variant);
+				const bool mrt = pass == PREFILTER || pass == GATHER || pass == FLOOD_FILL;
+				auto blend = RD::PipelineColorBlendState::create_disabled(mrt ? 2 : 1);
+				if (pass == COMPOSITE || pass == HIGHLIGHTS) {
+					auto &layer = blend.attachments.write[0];
+					layer.enable_blend = true;
+					layer.src_color_blend_factor = RD::BLEND_FACTOR_ONE;
+					layer.dst_color_blend_factor = pass == COMPOSITE ? RD::BLEND_FACTOR_ONE_MINUS_SRC_ALPHA : RD::BLEND_FACTOR_ONE;
+					layer.write_a = false;
+				}
+				pipelines[pass].setup(shaders[pass], RD::RENDER_PRIMITIVE_TRIANGLES, {}, {}, {}, blend, 0);
+			}
+		}
+	}
+
+	~Diaphragm() {
+		for (int i = 0; i < 5; ++i) {
+			programs[i]->version_free(versions[i]);
+		}
+	}
+};
 
 BokehDOF::BokehDOF(bool p_prefer_raster_effects) {
 	prefer_raster_effects = p_prefer_raster_effects;
@@ -84,6 +135,9 @@ BokehDOF::BokehDOF(bool p_prefer_raster_effects) {
 }
 
 BokehDOF::~BokehDOF() {
+	if (diaphragm) {
+		memdelete(diaphragm);
+	}
 	for (int i = 0; i < BOKEH_MAX; i++) {
 		bokeh.compute_pipelines[i].free();
 	}
@@ -309,9 +363,14 @@ void BokehDOF::process_pre_temporal(const RenderDataRD *p_data, bool p_back_dept
 		return;
 	}
 	rb->mark_dof_used();
+	const bool aaa = rb->get_postfx().profile == ViewportPostFX::AAA || attrs->get_camera_attributes(camera)->diaphragm.dof_physical_mode;
 	static const bool trace = OS::get_singleton()->get_environment("ANGE_POSTFX_TRACE") == "1";
 	if (trace) {
-		rb->set_meta(SNAME("_ange_dof_taps"), p_temporal ? 9 : 13);
+		rb->set_meta(SNAME("_ange_dof_taps"), aaa ? 37 : (p_temporal ? 9 : 13));
+	}
+	if (aaa) {
+		bokeh_dof_aaa(p_data, p_back_depth, p_temporal);
+		return;
 	}
 	const Size2i half = (rb->get_internal_size() + Size2i(1, 1)) / 2;
 	const Size2i tiles = (half + Size2i(7, 7)) / 8;
@@ -376,6 +435,105 @@ void BokehDOF::process_pre_temporal(const RenderDataRD *p_data, bool p_back_dept
 			rd->draw_list_draw(list, false, 1, 3);
 			rd->draw_list_end();
 		}
+	}
+	rd->draw_command_end_label();
+}
+
+void BokehDOF::bokeh_dof_aaa(const RenderDataRD *p_data, bool p_back_depth, bool p_temporal) {
+	if (!diaphragm) {
+		diaphragm = memnew(Diaphragm);
+	}
+	const auto rb = p_data->render_buffers;
+	const auto *camera = RSG::camera_attributes->get_camera_attributes(p_data->camera_attributes);
+	const auto &lens = camera->diaphragm;
+	struct {
+		float near_z, far_z, near_focus, far_focus;
+		float near_transition, far_transition, legacy_radius, frame;
+		uint32_t near_enabled, far_enabled, orthogonal, physical;
+		float focal_length_mm, aperture_fstop, focus_distance_m, max_coc_px;
+		float blades, curvature, rotation, cats_eye;
+	} push{};
+	push.near_focus = camera->dof_blur_near_distance;
+	push.far_focus = camera->dof_blur_far_distance;
+	push.near_transition = camera->dof_blur_near_transition;
+	push.far_transition = camera->dof_blur_far_transition;
+	push.legacy_radius = 32.0f * camera->dof_blur_amount;
+	push.frame = p_temporal ? float(RSG::rasterizer->get_frame_number() % 64) : -1.0f;
+	push.near_enabled = camera->dof_blur_near_enabled;
+	push.far_enabled = camera->dof_blur_far_enabled;
+	push.orthogonal = p_data->scene_data->cam_orthogonal;
+	push.physical = lens.dof_physical_mode;
+	push.focal_length_mm = lens.focal_length_mm;
+	push.aperture_fstop = lens.aperture_fstop;
+	push.focus_distance_m = lens.focus_distance_m;
+	push.max_coc_px = lens.max_coc_px;
+	push.blades = lens.aperture_blades;
+	push.curvature = lens.blade_curvature;
+	push.rotation = lens.blade_rotation_rad;
+	push.cats_eye = lens.cats_eye_vignetting;
+
+	const Size2i full = rb->get_internal_size();
+	const Size2i half = (full + Size2i(1, 1)) / 2;
+	const Size2i tiles = (half + Size2i(15, 15)) / 16;
+	const StringName scope = SNAME("bokeh_dof");
+	RD *rd = RD::get_singleton();
+	auto *sets = UniformSetCacheRD::get_singleton();
+	auto *fbs = FramebufferCacheRD::get_singleton();
+	auto *materials = MaterialStorage::get_singleton();
+	RID nearest = materials->sampler_rd_get_default(RSE::CANVAS_ITEM_TEXTURE_FILTER_NEAREST, RSE::CANVAS_ITEM_TEXTURE_REPEAT_DISABLED);
+	RID linear = materials->sampler_rd_get_default(RSE::CANVAS_ITEM_TEXTURE_FILTER_LINEAR, RSE::CANVAS_ITEM_TEXTURE_REPEAT_DISABLED);
+	auto sample = [&](int binding, RID texture, bool filtered = false) {
+		return RD::Uniform(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, binding, { filtered ? linear : nearest, texture });
+	};
+	using Pass = Diaphragm::Pass;
+	rd->draw_command_begin_label("Pre-temporal diaphragm DoF");
+	for (uint32_t eye = 0; eye < rb->get_view_count(); ++eye) {
+		push.near_z = p_data->scene_data->view_projection[eye].get_z_near();
+		push.far_z = p_data->scene_data->view_projection[eye].get_z_far();
+		const RID color = rb->get_internal_texture(eye);
+		const RID depth = p_back_depth ? rb->get_texture_slice(RB_SCOPE_BUFFERS, RB_TEX_BACK_DEPTH, eye, 0) : rb->get_depth_texture(eye);
+		auto target = [&](const StringName &name, Size2i size, RD::DataFormat format = RD::DATA_FORMAT_R16G16B16A16_SFLOAT) {
+			if (!rb->has_texture(scope, name)) {
+				rb->create_texture(scope, name, format, RD::TEXTURE_USAGE_SAMPLING_BIT | RD::TEXTURE_USAGE_COLOR_ATTACHMENT_BIT, RD::TEXTURE_SAMPLES_1, size);
+			}
+			return rb->get_texture_slice(scope, name, eye, 0);
+		};
+		const RID coc = target(SNAME("full_coc"), full, RD::DATA_FORMAT_R16_SFLOAT);
+		const RID source = target(SNAME("prefilter"), half);
+		const RID highlights = target(SNAME("highlights"), half);
+		RID tile = target(SNAME("fg_tile_coc"), tiles, RD::DATA_FORMAT_R16_SFLOAT);
+		RID dilated = target(SNAME("dilated_fg_coc"), tiles, RD::DATA_FORMAT_R16_SFLOAT);
+		const RID bg = target(SNAME("bg_gather"), half);
+		const RID fg = target(SNAME("fg_gather"), half);
+		const RID bg_fill = target(SNAME("bg_fill"), half);
+		const RID fg_fill = target(SNAME("fg_fill"), half);
+
+		auto draw = [&](Pass pass, RID fb, const auto &...inputs) {
+			const bool scatter = pass == Pass::HIGHLIGHTS;
+			const bool load = scatter || pass == Pass::COMPOSITE;
+			RID set = sets->get_cache(diaphragm->shaders[pass], 0, inputs...);
+			auto list = rd->draw_list_begin(fb, load ? RD::DRAW_DEFAULT_ALL : RD::DRAW_IGNORE_COLOR_ALL);
+			rd->draw_list_bind_render_pipeline(list, diaphragm->pipelines[pass].get_render_pipeline(RD::INVALID_ID, rd->framebuffer_get_format(fb)));
+			rd->draw_list_bind_uniform_set(list, set, 0);
+			if (pass == Pass::COC || pass == Pass::PREFILTER || pass == Pass::GATHER || scatter) {
+				rd->draw_list_set_push_constant(list, &push, sizeof(push));
+			}
+			rd->draw_list_draw(list, false, scatter ? half.x * half.y : 1, scatter ? 6 : 3);
+			rd->draw_list_end();
+		};
+		draw(Pass::COC, fbs->get_cache(coc), sample(0, depth));
+		draw(Pass::PREFILTER, fbs->get_cache(source, highlights), sample(0, color), sample(1, coc));
+		draw(Pass::TILE_MIN, fbs->get_cache(tile), sample(0, source));
+		draw(Pass::DILATE, fbs->get_cache(dilated), sample(0, tile));
+		if (lens.max_coc_px > 32.0f) {
+			// A 24 half-pixel radius can reach a second tile.
+			SWAP(tile, dilated);
+			draw(Pass::DILATE, fbs->get_cache(dilated), sample(0, tile));
+		}
+		draw(Pass::GATHER, fbs->get_cache(bg, fg), sample(0, source), sample(1, dilated), sample(2, highlights));
+		draw(Pass::HIGHLIGHTS, fbs->get_cache(bg), sample(0, source), sample(1, highlights));
+		draw(Pass::FLOOD_FILL, fbs->get_cache(bg_fill, fg_fill), sample(0, bg), sample(1, fg));
+		draw(Pass::COMPOSITE, fbs->get_cache(color), sample(0, bg_fill, true), sample(1, fg_fill, true), sample(2, coc));
 	}
 	rd->draw_command_end_label();
 }

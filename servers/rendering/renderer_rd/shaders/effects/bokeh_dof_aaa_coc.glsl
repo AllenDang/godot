@@ -1,0 +1,114 @@
+#[vertex]
+#version 450
+#VERSION_DEFINES
+void main() {
+	vec2 uv = vec2((gl_VertexIndex << 1) & 2, gl_VertexIndex & 2);
+	gl_Position = vec4(uv * 2.0 - 1.0, 0.0, 1.0);
+}
+
+#[fragment]
+#version 450
+#VERSION_DEFINES
+#include "bokeh_dof_aaa_inc.glsl"
+
+layout(set = 0, binding = 0) uniform sampler2D source;
+
+#ifndef PREFILTER
+layout(location = 0) out float full_coc;
+
+float signed_radius(float z) {
+	if (params.physical != 0u) {
+		float f = params.focal_length_mm;
+		float focus = params.focus_distance_m;
+		return 0.5 * f * f / (max(params.aperture_fstop, 0.5) * max(focus - f * 0.001, 0.01)) *
+				((z - focus) / max(z, 0.05)) * (float(textureSize(source, 0).x) / 36.0);
+	}
+	bool foreground = params.near_enabled != 0u && z < params.near_focus;
+	float delta = foreground ? params.near_focus - z : z - params.far_focus;
+	if (!foreground && (params.far_enabled == 0u || delta <= 0.0)) {
+		return 0.0;
+	}
+	float t = foreground ? params.near_transition : params.far_transition;
+	float fraction = t < 0.0 ? delta / z : smoothstep(0.0, max(t, 0.00001), delta);
+	return (foreground ? -1.0 : 1.0) * params.legacy_radius * fraction;
+}
+
+void main() {
+	float reversed_z = texelFetch(source, ivec2(gl_FragCoord.xy), 0).r;
+	float z = params.orthogonal != 0u ? mix(params.far_z, params.near_z, reversed_z)
+			: params.near_z * params.far_z / mix(params.near_z, params.far_z, reversed_z);
+	full_coc = clamp(signed_radius(z), -params.max_coc_px, params.max_coc_px);
+}
+#else
+layout(set = 0, binding = 1) uniform sampler2D circles;
+layout(location = 0) out vec4 half_color_coc;
+layout(location = 1) out vec4 highlights;
+
+vec3 finite_hdr(ivec2 q) {
+	vec3 c = texelFetch(source, q, 0).rgb;
+	return clamp(mix(c, vec3(0.0), isnan(c)), 0.0, 65000.0);
+}
+
+float peak(vec3 c) {
+	return max(c.r, max(c.g, c.b));
+}
+
+// Integrate the actual discrete footprint once per isolated emitter. A
+// normalized gather preserves DC but can miss a single bright texel entirely.
+float inverse_area(float radius, vec2 field) {
+	int extent = int(ceil(radius + 0.75));
+	float area = 0.0;
+	for (int y = -extent; y <= extent; ++y) {
+		for (int x = -extent; x <= extent; ++x) {
+			area += footprint(vec2(x, y), radius, field);
+		}
+	}
+	return area >= 0.01 ? 1.0 / area : 0.0;
+}
+
+void main() {
+	ivec2 p = ivec2(gl_FragCoord.xy) * 2;
+	ivec2 last = textureSize(source, 0) - 1;
+	float radii[4];
+	float nearest = 0.0, farthest = 0.0;
+	for (int i = 0; i < 4; ++i) {
+		ivec2 q = min(p + ivec2(i & 1, i >> 1), last);
+		radii[i] = texelFetch(circles, q, 0).r;
+		nearest = min(nearest, radii[i]);
+		farthest = max(farthest, radii[i]);
+	}
+	float layer = nearest < -0.5 ? nearest : farthest;
+	vec3 sum = vec3(0.0);
+	float weights = 0.0;
+	for (int i = 0; i < 4; ++i) {
+		ivec2 q = min(p + ivec2(i & 1, i >> 1), last);
+		float w = 1.0 - smoothstep(0.5, 2.0, abs(layer - radii[i]));
+		if (abs(layer) > 0.5 && radii[i] * sign(layer) <= 0.5) {
+			w = 0.0;
+		}
+		sum += finite_hdr(q) * w;
+		weights += w;
+	}
+	vec3 color = sum / weights;
+	float radius = layer * 0.5;
+	half_color_coc = vec4(color, radius);
+	highlights = vec4(0.0);
+	if (radius >= 4.0 && peak(color) > 1.0) {
+		// Split only unresolved HDR peaks. The gather and the additive
+		// footprint partition the same linear RGB, with no highlight gain.
+		int stride = int(ceil(radius));
+		float surround = 0.0;
+		for (int i = 0; i < 4; ++i) {
+			ivec2 offset = ivec2(2 * (i & 1) - 1, 2 * (i >> 1) - 1);
+			surround = max(surround, peak(finite_hdr(clamp(p + offset * stride, ivec2(0), last))));
+		}
+		if (peak(color) > surround + 1.0) {
+			vec2 field = field_position(gl_FragCoord.xy, vec2((last + 2) / 2));
+			float normalization = inverse_area(radius, field);
+			if (normalization > 0.0) {
+				highlights = vec4(color, normalization);
+			}
+		}
+	}
+}
+#endif

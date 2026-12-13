@@ -256,6 +256,12 @@ public:
 	void mark_back_color_used() { back_color_used = true; }
 	void release_unused_raster_buffers();
 	void mark_dof_used() { dof_used = true; }
+	RID get_dof_coc(uint32_t p_eye) {
+		if (dof_used && has_texture(SNAME("bokeh_dof"), SNAME("full_coc"))) {
+			return get_texture_slice(SNAME("bokeh_dof"), SNAME("full_coc"), p_eye, 0);
+		}
+		return RID();
+	}
 
 	// Custom data
 	bool has_custom_data(const StringName &p_name);

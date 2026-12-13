@@ -129,7 +129,7 @@ struct TemporalPush {
 namespace RendererRD {
 class TemporalKernels {
 public:
-	enum Pass { CONVERT, CONVERT_SAVE_DEPTH, NATIVE_CONVERT, RESTORE_EXPOSURE, UPSCALE, TSR, PUBLISH, PASS_COUNT };
+	enum Pass { CONVERT, CONVERT_SAVE_DEPTH, NATIVE_CONVERT, RESTORE_EXPOSURE, UPSCALE, TSR, PUBLISH, PUBLISH_DOF, PASS_COUNT };
 	MobileTaauShaderRD shader;
 	RID version;
 	PipelineCacheRD pipelines[PASS_COUNT];
@@ -145,7 +145,7 @@ public:
 		auto list = rd->draw_list_begin(fb, RD::DRAW_IGNORE_COLOR_ALL);
 		rd->draw_list_bind_render_pipeline(list, pipelines[mode].get_render_pipeline(RD::INVALID_ID, rd->framebuffer_get_format(fb)));
 		rd->draw_list_bind_uniform_set(list, set, 0);
-		if (mode != TSR && mode != PUBLISH) {
+		if (mode != TSR && mode != PUBLISH && mode != PUBLISH_DOF) {
 			rd->draw_list_set_push_constant(list, &push, sizeof(push));
 		}
 		rd->draw_list_draw(list, false, 1, 3);
@@ -156,9 +156,9 @@ public:
 } //namespace RendererRD
 TemporalKernels::TemporalKernels() {
 	force_fragment = OS::get_singleton()->get_environment("ANGE_POSTFX_FORCE_FS") == "1";
-	shader.initialize({ "#define CONVERT", "#define CONVERT\n#define SAVE_DEPTH", "#define CONVERT\n#define NATIVE_CONVERT", "#define RESTORE_EXPOSURE", "", "#define TSR", "#define PUBLISH" });
+	shader.initialize({ "#define CONVERT", "#define CONVERT\n#define SAVE_DEPTH", "#define CONVERT\n#define NATIVE_CONVERT", "#define RESTORE_EXPOSURE", "", "#define TSR", "#define PUBLISH", "#define PUBLISH\n#define DIAPHRAGM" });
 	version = shader.version_create();
-	const int attachments[] = { 3, 4, 2, 1, 1, 2, 1 };
+	const int attachments[] = { 3, 4, 2, 1, 1, 2, 1, 1 };
 	for (int i = 0; i < PASS_COUNT; ++i) {
 		pipelines[i].setup(shader.version_get_shader(version, i), RD::RENDER_PRIMITIVE_TRIANGLES, {}, {}, {}, RD::PipelineColorBlendState::create_disabled(attachments[i]), 0);
 	}
@@ -484,10 +484,14 @@ void MobileTAAU::process(const Ref<RenderSceneBuffersRD> &rb, const RenderSceneD
 			RID history = rb->get_texture_slice(RB_SCOPE_TEMPORAL, output_name, eye, 0);
 			output_name = SNAME("resolved");
 			RID fb = FramebufferCacheRD::get_singleton()->get_cache(rb->get_texture_slice(RB_SCOPE_TEMPORAL, output_name, eye, 0));
-			RID shader = kernels->shader.version_get_shader(kernels->version, TemporalKernels::PUBLISH);
-			RID set = UniformSetCacheRD::get_singleton()->get_cache(shader, 0,
-					RD::Uniform(RD::UNIFORM_TYPE_UNIFORM_BUFFER, 0, f.reconstruction_uniforms), sample(1, history), sample(2, f.color, true));
-			kernels->draw(TemporalKernels::PUBLISH, fb, set, {}, "Temporal Publish RCAS");
+			RID coc = rb->get_dof_coc(eye);
+			auto pass = coc.is_valid() ? TemporalKernels::PUBLISH_DOF : TemporalKernels::PUBLISH;
+			RID shader = kernels->shader.version_get_shader(kernels->version, pass);
+			auto *sets = UniformSetCacheRD::get_singleton();
+			RD::Uniform params(RD::UNIFORM_TYPE_UNIFORM_BUFFER, 0, f.reconstruction_uniforms);
+			RID set = coc.is_valid() ? sets->get_cache(shader, 0, params, sample(1, history), sample(2, f.color, true), sample(3, coc, true)) :
+					sets->get_cache(shader, 0, params, sample(1, history), sample(2, f.color, true));
+			kernels->draw(pass, fb, set, {}, "Temporal Publish RCAS");
 		}
 	}
 	rb->set_taau_output(output_name);

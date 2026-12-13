@@ -31,9 +31,23 @@
 #pragma once
 
 #include "core/templates/rid_owner.h"
+#include "core/variant/dictionary.h"
 #include "servers/rendering/rendering_server_enums.h"
 
 class RendererCameraAttributes {
+public:
+	struct Diaphragm {
+		bool dof_physical_mode = false;
+		float focal_length_mm = 50.0f;
+		float aperture_fstop = 2.8f;
+		float focus_distance_m = 10.0f;
+		int aperture_blades = 7;
+		float blade_curvature = 0.25f;
+		float blade_rotation_rad = 0.0f;
+		float cats_eye_vignetting = 0.0f;
+		float max_coc_px = 32.0f;
+	};
+
 private:
 	static RendererCameraAttributes *singleton;
 
@@ -49,6 +63,7 @@ private:
 		float auto_exposure_scale = 1.0;
 		uint64_t auto_exposure_version = 0;
 
+		Diaphragm diaphragm;
 		bool dof_blur_far_enabled = false;
 		float dof_blur_far_distance = 10;
 		float dof_blur_far_transition = 5;
@@ -81,6 +96,8 @@ public:
 	void camera_attributes_set_dof_blur_quality(RSE::DOFBlurQuality p_quality, bool p_use_jitter);
 	void camera_attributes_set_dof_blur_bokeh_shape(RSE::DOFBokehShape p_shape);
 
+	void camera_attributes_set_dof_diaphragm(RID p_camera_attributes, bool p_dof_physical_mode, float p_focal_length_mm, float p_aperture_fstop, float p_focus_distance_m, int p_aperture_blades, float p_blade_curvature, float p_blade_rotation_rad, float p_cats_eye_vignetting, float p_max_coc_px);
+	Dictionary camera_attributes_get_dof_diaphragm(RID p_camera_attributes) const;
 	void camera_attributes_set_dof_blur(RID p_camera_attributes, bool p_far_enable, float p_far_distance, float p_far_transition, bool p_near_enable, float p_near_distance, float p_near_transition, float p_amount);
 	bool camera_attributes_get_dof_far_enabled(RID p_camera_attributes);
 	float camera_attributes_get_dof_far_distance(RID p_camera_attributes);
@@ -93,7 +110,8 @@ public:
 	_FORCE_INLINE_ bool camera_attributes_uses_dof(RID p_camera_attributes) {
 		CameraAttributes *cam_attributes = camera_attributes_owner.get_or_null(p_camera_attributes);
 
-		return cam_attributes && (cam_attributes->dof_blur_near_enabled || cam_attributes->dof_blur_far_enabled) && cam_attributes->dof_blur_amount > 0.0;
+		return cam_attributes && (cam_attributes->diaphragm.dof_physical_mode ||
+				((cam_attributes->dof_blur_near_enabled || cam_attributes->dof_blur_far_enabled) && cam_attributes->dof_blur_amount > 0.0f));
 	}
 
 	void camera_attributes_set_exposure(RID p_camera_attributes, float p_multiplier, float p_exposure_normalization);

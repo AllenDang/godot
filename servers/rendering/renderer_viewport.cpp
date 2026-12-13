@@ -392,9 +392,14 @@ void RendererViewport::_draw_viewport(Viewport *p_viewport) {
 
 	bool can_draw_3d = RSG::scene->is_camera(p_viewport->camera) && !p_viewport->disable_3d;
 
-	if ((scenario_draw_canvas_bg || can_draw_3d) && !p_viewport->render_buffers.is_valid()) {
-		//wants to draw 3D but there is no render buffer, create
-		p_viewport->render_buffers = RSG::scene->render_buffers_create();
+	// Select scene precision before allocating attachments, including camera overrides.
+	const bool physical = can_draw_3d && !p_viewport->transparent_bg && p_viewport->postfx.profile == ViewportPostFX::MOBILE &&
+			RSG::scene->camera_uses_physical_dof(p_viewport->camera, p_viewport->scenario);
+	if ((scenario_draw_canvas_bg || can_draw_3d) && (!p_viewport->render_buffers.is_valid() || physical != p_viewport->postfx.physical_dof)) {
+		p_viewport->postfx.physical_dof = physical;
+		if (p_viewport->render_buffers.is_null()) {
+			p_viewport->render_buffers = RSG::scene->render_buffers_create();
+		}
 
 		_configure_3d_render_buffers(p_viewport);
 	}
@@ -1069,7 +1074,7 @@ void RendererViewport::viewport_set_postfx(RID p_viewport, int p_profile, int p_
 	if (fx.profile == p_profile && fx.upscaler == p_upscaler && fx.mip_lod_bias_offset == p_mip_lod_bias_offset && fx.sharpness == p_sharpness) {
 		return;
 	}
-	fx = { ViewportPostFX::Profile(p_profile), ViewportPostFX::Upscaler(p_upscaler), p_mip_lod_bias_offset, p_sharpness };
+	fx = { ViewportPostFX::Profile(p_profile), ViewportPostFX::Upscaler(p_upscaler), p_mip_lod_bias_offset, p_sharpness, fx.physical_dof };
 	_configure_3d_render_buffers(viewport);
 }
 

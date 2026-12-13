@@ -68,6 +68,36 @@ void RendererCameraAttributes::camera_attributes_set_dof_blur_bokeh_shape(RSE::D
 	dof_blur_bokeh_shape = p_shape;
 }
 
+void RendererCameraAttributes::camera_attributes_set_dof_diaphragm(RID p_camera_attributes, bool p_dof_physical_mode, float p_focal_length_mm, float p_aperture_fstop, float p_focus_distance_m, int p_aperture_blades, float p_blade_curvature, float p_blade_rotation_rad, float p_cats_eye_vignetting, float p_max_coc_px) {
+	CameraAttributes *camera = camera_attributes_owner.get_or_null(p_camera_attributes);
+	ERR_FAIL_NULL(camera);
+	ERR_FAIL_COND(!(p_focal_length_mm >= 12.0f && p_focal_length_mm <= 300.0f));
+	ERR_FAIL_COND(!(p_aperture_fstop >= 1.0f && p_aperture_fstop <= 22.0f));
+	ERR_FAIL_COND(!(p_focus_distance_m >= 0.1f && p_focus_distance_m <= 1000.0f));
+	ERR_FAIL_COND(!(p_aperture_blades >= 5 && p_aperture_blades <= 9));
+	ERR_FAIL_COND(!(p_blade_curvature >= 0.0f && p_blade_curvature <= 1.0f));
+	ERR_FAIL_COND(!(p_blade_rotation_rad >= 0.0f && p_blade_rotation_rad <= float(Math::TAU)));
+	ERR_FAIL_COND(!(p_cats_eye_vignetting >= 0.0f && p_cats_eye_vignetting <= 0.85f));
+	ERR_FAIL_COND(!(p_max_coc_px >= 4.0f && p_max_coc_px <= 48.0f));
+	camera->diaphragm = { p_dof_physical_mode, p_focal_length_mm, p_aperture_fstop, p_focus_distance_m, p_aperture_blades, p_blade_curvature, p_blade_rotation_rad, p_cats_eye_vignetting, p_max_coc_px };
+}
+
+Dictionary RendererCameraAttributes::camera_attributes_get_dof_diaphragm(RID p_camera_attributes) const {
+	const CameraAttributes *camera = camera_attributes_owner.get_or_null(p_camera_attributes);
+	ERR_FAIL_NULL_V(camera, Dictionary());
+	Dictionary result;
+	result["dof_physical_mode"] = camera->diaphragm.dof_physical_mode;
+	result["focal_length_mm"] = camera->diaphragm.focal_length_mm;
+	result["aperture_fstop"] = camera->diaphragm.aperture_fstop;
+	result["focus_distance_m"] = camera->diaphragm.focus_distance_m;
+	result["aperture_blades"] = camera->diaphragm.aperture_blades;
+	result["blade_curvature"] = camera->diaphragm.blade_curvature;
+	result["blade_rotation_rad"] = camera->diaphragm.blade_rotation_rad;
+	result["cats_eye_vignetting"] = camera->diaphragm.cats_eye_vignetting;
+	result["max_coc_px"] = camera->diaphragm.max_coc_px;
+	return result;
+}
+
 void RendererCameraAttributes::camera_attributes_set_dof_blur(RID p_camera_attributes, bool p_far_enable, float p_far_distance, float p_far_transition, bool p_near_enable, float p_near_distance, float p_near_transition, float p_amount) {
 	CameraAttributes *cam_attributes = camera_attributes_owner.get_or_null(p_camera_attributes);
 	ERR_FAIL_NULL(cam_attributes);

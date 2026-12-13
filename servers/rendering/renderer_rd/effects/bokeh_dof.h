@@ -42,6 +42,10 @@ namespace RendererRD {
 
 class BokehDOF {
 private:
+	struct Diaphragm;
+	Diaphragm *diaphragm = nullptr;
+	void bokeh_dof_aaa(const RenderDataRD *p_data, bool p_back_depth, bool p_temporal);
+
 	bool prefer_raster_effects;
 
 	struct BokehPushConstant {

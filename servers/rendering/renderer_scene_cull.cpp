@@ -39,6 +39,7 @@
 #include "servers/rendering/rendering_light_culler.h"
 #include "servers/rendering/rendering_server.h"
 #include "servers/rendering/rendering_server_default.h"
+#include "servers/rendering/storage/camera_attributes_storage.h"
 #include "servers/rendering/storage/environment_storage.h"
 
 #ifndef XR_DISABLED
@@ -156,6 +157,14 @@ void RendererSceneCull::camera_set_use_vertical_aspect(RID p_camera, bool p_enab
 	Camera *camera = camera_owner.get_or_null(p_camera);
 	ERR_FAIL_NULL(camera);
 	camera->vaspect = p_enable;
+}
+
+bool RendererSceneCull::camera_uses_physical_dof(RID p_camera, RID p_scenario) const {
+	const Camera *camera = camera_owner.get_or_null(p_camera);
+	const Scenario *scenario = scenario_owner.get_or_null(p_scenario);
+	RID attributes = camera && camera->attributes.is_valid() ? camera->attributes : (scenario ? scenario->camera_attributes : RID());
+	const auto *settings = RSG::camera_attributes->get_camera_attributes(attributes);
+	return settings && settings->diaphragm.dof_physical_mode;
 }
 
 bool RendererSceneCull::is_camera(RID p_camera) const {

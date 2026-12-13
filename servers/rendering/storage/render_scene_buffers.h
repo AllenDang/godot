@@ -40,6 +40,7 @@ struct ViewportPostFX {
 	Upscaler upscaler = AUTO;
 	float mip_lod_bias_offset = -0.38f;
 	float sharpness = 0.25f;
+	bool physical_dof = false;
 };
 
 class RenderSceneBuffersConfiguration : public RefCounted {

@@ -77,6 +77,9 @@ void main() {
 #else
 layout(set = 0, binding = 1) uniform sampler2D history_color;
 layout(set = 0, binding = 2) uniform sampler2D scene_color;
+#ifdef DIAPHRAGM
+layout(set = 0, binding = 3) uniform sampler2D full_coc;
+#endif
 
 vec3 load_color(ivec2 p) {
 	return finite_hdr(texelFetch(history_color, clamp(p, ivec2(0), textureSize(history_color, 0) - 1), 0).rgb);
@@ -87,7 +90,13 @@ void main() {
 	vec2 q = uv - params.jitter / vec2(textureSize(scene_color, 0));
 	vec3 c = load_color(p);
 	resolved = vec4(c, clamp(finite_value(textureLod(scene_color, q, 0.0).a), 0.0, 1.0));
-	if (params.sharpness <= 0.0) {
+	float sharpness = params.sharpness;
+#ifdef DIAPHRAGM
+	// Do not sharpen a resolved aperture back into the temporal sample pattern.
+	float bokeh_confidence = smoothstep(0.5, 4.0, abs(textureLod(full_coc, q, 0.0).r));
+	sharpness *= 1.0 - bokeh_confidence;
+#endif
+	if (sharpness <= 0.0) {
 		return;
 	}
 	vec3 b = load_color(p + ivec2(0, -1)), d = load_color(p + ivec2(-1, 0));
@@ -104,7 +113,7 @@ void main() {
 	vec3 hit_min = min(lo, c) / max(4.0 * hi, vec3(1e-6));
 	vec3 hit_max = (white - max(hi, c)) / max(4.0 * (white - lo), vec3(1e-6));
 	vec3 safe_lobe = -min(hit_min, hit_max);
-	float lobe = clamp(max(max(safe_lobe.r, safe_lobe.g), safe_lobe.b), -0.1875, 0.0) * params.sharpness;
+	float lobe = clamp(max(max(safe_lobe.r, safe_lobe.g), safe_lobe.b), -0.1875, 0.0) * sharpness;
 	resolved.rgb = clamp(finite_hdr((c + lobe * (b + d + f + h)) / (1.0 + 4.0 * lobe)), mn, mx);
 }
 #endif
