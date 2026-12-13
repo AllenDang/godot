@@ -685,6 +685,7 @@ void SceneShaderAngeUnified::init(const String p_defines) {
 		actions.renames["ALPHA_TEXTURE_COORDINATE"] = "alpha_texture_coordinate";
 
 		actions.renames["WATER_HIT"] = "water_hit";
+		actions.renames["WATER_RECEIVER_HEIGHT"] = "(water_receiver_heights((inv_view_matrix * vec4(water_hit.xyz, 1.0)).xz).x)";
 		actions.custom_samplers["WATER_ABSORPTION_LUT"] = "SAMPLER_LINEAR_CLAMP";
 		actions.renames["WATER_ABSORPTION_LUT"] = "water_absorption_lut";
 		actions.custom_samplers["WATER_DETAIL_ATLAS"] = "SAMPLER_LINEAR_WITH_MIPMAPS_REPEAT";
@@ -697,7 +698,7 @@ void SceneShaderAngeUnified::init(const String p_defines) {
 		actions.renames["WATER_BREAKER_LUT"] = "water_breaker_lut";
 		actions.renames["WATER_TIER_FLAGS"] = "ange_unified.water_tier_flags";
 		actions.renames["WATER_PREPASS"] = "water_prepass";
-		actions.custom_samplers["WATER_CAUSTICS_MAP"] = "SAMPLER_LINEAR_REPEAT";
+		actions.custom_samplers["WATER_CAUSTICS_MAP"] = "SAMPLER_LINEAR_WITH_MIPMAPS_REPEAT";
 		actions.renames["WATER_CAUSTICS_MAP"] = "water_caustics_map";
 		actions.renames["WATER_CAUSTIC_PARAMS"] = "ange_unified.water_caustic_params";
 		actions.renames["WATER_SUN_XZ"] = "ange_unified.water_ray_controls.zw";
@@ -830,6 +831,7 @@ void SceneShaderAngeUnified::init(const String p_defines) {
 		actions.usage_defines["VIEW_MATRIX"] = "#define VIEW_MATRIX_USED\n";
 		actions.usage_defines["INV_VIEW_MATRIX"] = "#define INV_VIEW_MATRIX_USED\n";
 		actions.usage_defines["CAMERA_POSITION_WORLD"] = "@INV_VIEW_MATRIX";
+		actions.usage_defines["WATER_RECEIVER_HEIGHT"] = "@INV_VIEW_MATRIX";
 		actions.usage_defines["CAMERA_DIRECTION_WORLD"] = "@INV_VIEW_MATRIX";
 		actions.usage_defines["NODE_POSITION_WORLD"] = "@MODEL_MATRIX";
 		actions.usage_defines["NODE_POSITION_VIEW"] = "#define NODE_POSITION_VIEW_USED\n";

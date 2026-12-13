@@ -162,7 +162,7 @@ private:
 	WaterTexturesLut water_textures;
 	friend class WaterRTReflections;
 	WaterRTReflections water_rt;
-	RID current_water_caustics, current_water_height, current_water_shafts;
+	RID current_water_caustics, current_water_height, current_water_shafts, current_water_wave;
 	ZBinLightGrid zbin_light_grid;
 	RealtimeHybridGI hybrid_gi;
 	WorldVoxelGI world_voxels;
@@ -392,7 +392,7 @@ private:
 		RID voxel_params;
 		RID screen_rad;
 		RID water_depth, water_hiz, water_radiance, water_input, lake_reflection;
-		RID water_reflection_resolved, water_caustics_map, water_height_grid, water_shafts, water_scene_color_full;
+		RID water_reflection_resolved, water_caustics_map, water_height_grid, water_shafts, water_scene_color_full, water_wave_field;
 	};
 	static constexpr uint32_t RP_USET_MEMO_BUCKETS = 32;
 	struct RenderPassUsetMemoEntry {

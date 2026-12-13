@@ -29,6 +29,7 @@
 /**************************************************************************/
 
 #include "realtime_hybrid_gi.h"
+#include "water_render_contract.h"
 #include "servers/rendering/renderer_rd/framebuffer_cache_rd.h"
 #include "servers/rendering/renderer_rd/renderer_scene_render_rd.h"
 
@@ -221,11 +222,12 @@ void RealtimeHybridGI::initialize() {
 		water_reflect_denoise_shader.initialize({ "" });
 		water_reflect_denoise_version = water_reflect_denoise_shader.version_create();
 		water_reflect_denoise_pipeline = rd->compute_pipeline_create(water_reflect_denoise_shader.version_get_shader(water_reflect_denoise_version, 0));
-		water_caustics_shader.initialize({ "" });
+		water_caustics_shader.initialize({ "", "#define CAUSTIC_DOWNSAMPLE\n" });
 		water_underwater_godrays_shader.initialize({ "" });
 		water_caustics_version = water_caustics_shader.version_create();
 		water_underwater_godrays_version = water_underwater_godrays_shader.version_create();
 		water_caustics_pipeline = rd->compute_pipeline_create(water_caustics_shader.version_get_shader(water_caustics_version, 0));
+		water_caustics_mip_pipeline = rd->compute_pipeline_create(water_caustics_shader.version_get_shader(water_caustics_version, 1));
 		water_underwater_godrays_pipeline = rd->compute_pipeline_create(water_underwater_godrays_shader.version_get_shader(water_underwater_godrays_version, 0));
 		water_shafts_denoise_shader.initialize({ "" });
 		water_shafts_denoise_version = water_shafts_denoise_shader.version_create();
@@ -303,6 +305,7 @@ void RealtimeHybridGI::free() {
 	water_reflect_trace_rt_pipeline = RID();
 	rt_supported = false;
 	water_reflect_denoise_shader.version_free(water_reflect_denoise_version);
+	// Version owns both pipelines. Per-viewport caustic views belong to RenderSceneBuffersRD.
 	water_caustics_shader.version_free(water_caustics_version);
 	water_underwater_godrays_shader.version_free(water_underwater_godrays_version);
 	water_shafts_denoise_shader.version_free(water_shafts_denoise_version);
@@ -789,22 +792,47 @@ RID RealtimeHybridGI::project_water_shafts(Ref<RenderSceneBuffersRD> rb, RID uni
 	return result;
 }
 
-RID RealtimeHybridGI::project_caustics(Ref<RenderSceneBuffersRD> rb, int size, RID detail, const Vector3 &sun, float time, Vector4 wind) {
+RID RealtimeHybridGI::project_caustics(Ref<RenderSceneBuffersRD> rb, int size, RID detail, const Vector3 &sun, float time, Vector4 wind, RID normals, Vector2 sea_origin, Vector2 center) {
 	const StringName ctx = SNAME("ange_water_caustics");
 	const StringName name = SNAME("water_caustics_map");
 	if (rb->has_texture(ctx, name) && rb->get_texture_slice_size(ctx, name, 0).x != size) rb->clear_context(ctx);
-	RID map = rb->create_texture(ctx, name, RD::DATA_FORMAT_R16_SFLOAT, RD::TEXTURE_USAGE_STORAGE_BIT | RD::TEXTURE_USAGE_SAMPLING_BIT, RD::TEXTURE_SAMPLES_1, Size2i(size, size), 1);
+	// The render buffer owns the image and caches its single-level views.
+	// clear_context releases them together on resize, including dependent sets.
+	constexpr int levels = WaterRenderContract::caustic_levels;
+	RID map = rb->create_texture(ctx, name, RD::DATA_FORMAT_R16_SFLOAT,
+			RD::TEXTURE_USAGE_STORAGE_BIT | RD::TEXTURE_USAGE_SAMPLING_BIT, RD::TEXTURE_SAMPLES_1, Size2i(size, size), 1, levels);
 	auto *rd = RD::get_singleton();
-	RID set = UniformSetCacheRD::get_singleton()->get_cache(water_caustics_shader.version_get_shader(water_caustics_version, 0), 0,
+	auto *cache = UniformSetCacheRD::get_singleton();
+	RID sets[levels];
+	RID prev = rb->get_texture_slice(ctx, name, 0, 0);
+	sets[0] = cache->get_cache(water_caustics_shader.version_get_shader(water_caustics_version, 0), 0,
 			RD::Uniform(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 0, { water_repeat_sampler, detail }),
-			RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 1, map));
-	const float pc[] = { float(sun.x), float(sun.y), float(sun.z), time, float(wind.x), float(wind.y), float(wind.z), float(wind.w) };
+			RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 1, prev),
+			RD::Uniform(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 2, { water_repeat_sampler, normals }));
+	const RID downsample = water_caustics_shader.version_get_shader(water_caustics_version, 1);
+	for (int i = 1; i < levels; ++i) {
+		const RID next = rb->get_texture_slice(ctx, name, 0, i);
+		sets[i] = cache->get_cache(downsample, 0,
+				RD::Uniform(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 0, { linear_sampler, prev }),
+				RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 1, next));
+		prev = next;
+	}
+	const float pc[] = { float(sun.x), float(sun.y), float(sun.z), time, float(wind.x), float(wind.y), float(wind.z), float(wind.w),
+		float(sea_origin.x), float(sea_origin.y), float(center.x), float(center.y) };
 	auto list = rd->compute_list_begin();
 	rd->compute_list_bind_compute_pipeline(list, water_caustics_pipeline);
-	rd->compute_list_bind_uniform_set(list, set, 0);
+	rd->compute_list_bind_uniform_set(list, sets[0], 0);
 	rd->compute_list_set_push_constant(list, pc, sizeof(pc));
 	rd->compute_list_dispatch_threads(list, size, size, 1);
 	rd->compute_list_end();
+	// Separate lists expose each storage-to-sampled transition to the RD graph.
+	for (int i = 1; i < levels; ++i) {
+		auto mip_list = rd->compute_list_begin();
+		rd->compute_list_bind_compute_pipeline(mip_list, water_caustics_mip_pipeline);
+		rd->compute_list_bind_uniform_set(mip_list, sets[i], 0);
+		rd->compute_list_dispatch_threads(mip_list, size >> i, size >> i, 1);
+		rd->compute_list_end();
+	}
 	return map;
 }
 

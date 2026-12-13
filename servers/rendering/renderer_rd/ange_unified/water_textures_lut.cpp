@@ -102,22 +102,41 @@ struct Profile {
 };
 
 Profile breaker(float u, float t) {
-	const float rise = ramp(0, .36f, t);
-	const float roll = ramp(.24f, .54f, t);
-	const float impact = ramp(.54f, .72f, t);
-	const float swash = ramp(.65f, .85f, t);
-	const float drain = 1 - ramp(.83f, 1, t);
-	const float q = u - .40f;
-	const float crest = std::exp(-(24 + 38 * rise) * q * q) * rise * (1 - impact);
-	// The upper lip advances over a recessed toe. The parametric front doubles
-	// back (dX/du < 0), then plunges and spreads into a shallow returning sheet.
-	const float lip = roll * crest * ramp(-.12f, .025f, q) * (1 - ramp(.035f, .15f, q));
-	const float toe = std::exp(-190 * (q - .16f) * (q - .16f)) * roll * (1 - impact);
-	const float front = .56f + .27f * swash - .18f * (1 - drain);
-	const float sheet = impact * drain * std::exp(-58 * (u - front) * (u - front));
-	return { .08f * crest + .16f * lip - .075f * toe + (.22f * drain - .09f) * sheet,
-		.19f * crest - (.04f + .12f * impact) * lip - .022f * toe + (.09f - .065f * swash) * sheet,
-		std::min(1.f, .65f * lip + (1.4f - .65f * swash) * sheet) };
+	// Traverse the back, crest, tip, underside, recessed face and finally
+	// the toe. The two sides of the pitching lip must stay distinct in X/Y.
+	static constexpr float barrel[][2] = {
+		{ -.12f, -.04f }, { 0, 0 }, { .16f, .14f }, { .31f, .57f },
+		{ .43f, .91f }, { .55f, 1.f }, { .66f, .88f }, { .715f, .61f },
+		{ .71f, .45f }, { .66f, .61f }, { .58f, .73f }, { .50f, .62f },
+		{ .47f, .37f }, { .51f, .13f }, { .64f, -.025f }, { .82f, -.04f },
+		{ 1, 0 }, { 1.18f, .04f }
+	};
+	const float section = u * 14;
+	const int i = std::clamp(int(section), 0, 13);
+	const float f = section - i;
+	auto curve = [&](int component) {
+		const float a = barrel[i][component], b = barrel[i + 1][component];
+		const float c = barrel[i + 2][component], d = barrel[i + 3][component];
+		return b + .5f * f * (c - a + f * (2*a - 5*b + 4*c - d + f * (3*(b - c) + d - a)));
+	};
+	const float rise = ramp(0, .28f, t);
+	const float roll = ramp(.28f, .53f, t);
+	const float plunge = ramp(.53f, .64f, t);
+	const float impact = ramp(.60f, .74f, t);
+	const float sheet = ramp(.74f, .84f, t);
+	const float retreat = 1 - ramp(.86f, 1, t);
+	const float lip = ramp(.31f, .48f, u) * (1 - ramp(.50f, .68f, u));
+	const float q = u - .41f;
+	const float swell = std::exp(-q * q * (q < 0 ? 20 : 62) * (.58f + .42f * rise));
+	const float barrel_y = curve(1) - plunge * .51f * lip;
+	const float height = rise * (swell + roll * (barrel_y - swell));
+	const float front = u - (.62f + .34f * sheet);
+	const float bore = std::exp(-front * front * (25 + 470 * sheet));
+	const float surge = (.48f - .445f * sheet) * bore;
+	const float white = ramp(.45f, .64f, t) * ramp(.18f, .45f, u) * (1 - ramp(.78f, .97f, u));
+	const float air = (.25f + .75f * roll) * rise * lip + white * (1 - sheet) + bore * impact;
+	return { roll * (1 - impact) * (curve(0) - u + plunge * .071f * lip),
+		(height * (1 - impact) + surge * impact) * retreat, std::min(1.f, air) * retreat };
 }
 
 void bake_breaker(uint16_t *dst) {

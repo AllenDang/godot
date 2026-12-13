@@ -35,14 +35,15 @@ WaterViewMedium get_viewport_water_medium(RID target) {
   return medium;
 }
 
-void set_viewport_water_height_grid(RID target, RID camera, RID texture, Vector2 origin, float inv_span, Vector4 wind) {
+void set_viewport_water_height_grid(RID target, RID camera, RID texture, Vector2 origin, float inv_span, Vector4 wind,
+                                    RID ocean_normals, Vector2 sea_origin, RID wave_texture) {
   MutexLock lock(medium_mutex);
   if (texture.is_null()) {
     const auto *old = grids.getptr(target);
     if (old && old->camera == camera) grids.erase(target);
     return;
   }
-  grids[target] = {camera, {texture, origin, inv_span, wind}};
+  grids[target] = {camera, {texture, origin, inv_span, wind, ocean_normals, sea_origin, wave_texture}};
 }
 
 WaterHeightGrid get_viewport_water_height_grid(RID target) {

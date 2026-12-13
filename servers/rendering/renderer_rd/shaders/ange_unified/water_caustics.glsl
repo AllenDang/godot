@@ -2,16 +2,29 @@
 #version 450
 #VERSION_DEFINES
 layout(local_size_x = 8, local_size_y = 8) in;
-layout(set = 0, binding = 0) uniform sampler2D detail_atlas;
 layout(set = 0, binding = 1, r16f) uniform writeonly image2D water_caustics_map;
+#ifdef CAUSTIC_DOWNSAMPLE
+layout(set = 0, binding = 0) uniform sampler2D previous_level;
+void main() {
+	ivec2 p = ivec2(gl_GlobalInvocationID.xy);
+	// A bilinear fetch exactly between the four source texel centers is a 2x2 box.
+	vec2 uv = (vec2(p) + 0.5) / vec2(imageSize(water_caustics_map));
+	imageStore(water_caustics_map, p, textureLod(previous_level, uv, 0.0));
+}
+#else
+layout(set = 0, binding = 0) uniform sampler2D detail_atlas;
+layout(set = 0, binding = 2) uniform sampler2DArray ocean_normals;
 layout(push_constant, std430) uniform Caustics {
 	vec3 sun_dir;
 	float time;
 	vec4 ocean; // Wind vector, speed and active ocean weight.
+	vec2 sea_origin;
+	vec2 center;
 } pc;
 
 shared vec2 offsets[10][10];
-const float tile = 15.48; // Three periods of the 12 m * .43 Gerstner band.
+// One exact wind-sea period at sea, three short wave periods inland.
+#define tile (pc.ocean.w > 0.0 ? 37.0 : 15.48)
 
 // Integer wave numbers keep both the phase and its slope periodic.
 vec2 slope(vec2 uv, vec2 cycles, float strength, float phase) {
@@ -19,19 +32,33 @@ vec2 slope(vec2 uv, vec2 cycles, float strength, float phase) {
 	return normalize(cycles) * strength * cos(6.2831853 * dot(cycles, uv) - sqrt(9.81 * k) * pc.time * mix(1.0, clamp(pc.ocean.z / 8.0, 0.45, 1.8), pc.ocean.w) + phase);
 }
 
+vec2 ocean_slope(vec2 uv, float layer) {
+	vec3 n = textureLod(ocean_normals, vec3(uv, layer), 0.0).xyz;
+	return -n.xz / max(n.y, 0.25);
+}
+
 vec2 projected_offset(vec2 uv) {
-	vec2 gradient = slope(uv, vec2(2, -2), 0.105, 3.1)
-			+ slope(uv, vec2(9, 4), 0.075, 0.0)
-			+ slope(uv, vec2(-7, 16), 0.060, 1.7)
-			+ slope(uv, vec2(21, -11), 0.052, 4.3)
-			+ slope(uv, vec2(18, 27), 0.034, 2.25);
-	if (pc.ocean.w > 0.0 && dot(pc.ocean.xy,pc.ocean.xy) > 0.01) {
-		vec2 band = round(pc.ocean.xy * 6.0);
-		gradient += slope(uv, band, 0.115, 0.0) + slope(uv, band * 2.0 + vec2(-1, 2), 0.065, 1.7);
+	vec2 gradient;
+	if (pc.ocean.w > 0.0) {
+		// The 217 m swell is not commensurate with the 37 m wind sea.
+		// Sample its native phase around the viewer, folding only the outer
+		// border back to the same phase and derivative on opposite edges.
+		vec2 q = fract(uv - pc.center / tile + 0.5) - 0.5;
+		q -= sign(q) * 0.5 * smoothstep(vec2(0.33), vec2(0.5), abs(q));
+		gradient = ocean_slope((pc.center - pc.sea_origin + q * tile) / 217.0, 0.0)
+				+ ocean_slope(uv - pc.sea_origin / tile, 1.0);
+		vec2 band = round(pc.ocean.xy * 28.0) + vec2(1, 0);
+		gradient += slope(uv, band, 0.058, 1.3) + slope(uv, vec2(-band.y,band.x) + vec2(11, 7), 0.042, 2.7);
+	} else {
+		gradient = slope(uv, vec2(2, -2), 0.105, 3.1)
+				+ slope(uv, vec2(9, 4), 0.075, 0.0)
+				+ slope(uv, vec2(-7, 16), 0.060, 1.7)
+				+ slope(uv, vec2(21, -11), 0.052, 4.3)
+				+ slope(uv, vec2(18, 27), 0.034, 2.25);
 	}
 	// The atlas alpha now varies over wind patches. Use the finer, warped
 	// height detail at an integer repeat to retain short, periodic ripples.
-	float ripple = textureLod(detail_atlas, uv * vec2(2.0, 1.0) + vec2(0.011, -0.015) * pc.time, 1.5).r - 0.43;
+	float ripple = textureLod(detail_atlas, uv * (pc.ocean.w > 0.0 ? vec2(4.0, 3.0) : vec2(2.0, 1.0)) + vec2(0.011, -0.015) * pc.time, 1.5).r - 0.43;
 	gradient += vec2(0.045, -0.034) * ripple;
 	vec3 n = normalize(vec3(-gradient.x, 1.0, -gradient.y));
 	vec3 ray = refract(-pc.sun_dir, n, 1.0 / 1.333);
@@ -64,3 +91,4 @@ void main() {
 	float intensity = 6.2 * focus * focus + 0.52 * focus;
 	imageStore(water_caustics_map, ivec2(gl_GlobalInvocationID.xy), vec4(intensity));
 }
+#endif

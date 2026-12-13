@@ -964,6 +964,7 @@ void RenderAngeUnified::_populate_render_pass_uniforms(LocalVector<RD::Uniform> 
 	r_uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_TEXTURE, WaterRenderContract::height_grid, sample_unified_buffers && current_water_height.is_valid() ? current_water_height : black));
 	r_uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_TEXTURE, WaterRenderContract::shafts, sample_unified_buffers && current_water_shafts.is_valid() ? current_water_shafts : texture_storage->texture_rd_get_default(RendererRD::TextureStorage::DEFAULT_RD_TEXTURE_2D_ARRAY_BLACK)));
 	r_uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_TEXTURE, WaterRenderContract::scene_color_full, black));
+	r_uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_TEXTURE, WaterRenderContract::wave_field, sample_unified_buffers && current_water_wave.is_valid() ? current_water_wave : black));
 }
 
 void RenderAngeUnified::_build_base_render_pass_uset_key(RenderPassUsetKey &r_key, RID p_shader_rd, RenderListType p_render_list, const RenderDataRD *p_render_data, bool p_is_multiview, RID p_radiance_texture, const RendererRD::MaterialStorage::Samplers &p_samplers, bool p_use_directional_shadow_atlas, uint32_t p_pass_offset, bool p_voxel_capture) {
@@ -1118,6 +1119,7 @@ void RenderAngeUnified::_build_base_render_pass_uset_key(RenderPassUsetKey &r_ke
 	r_key.water_reflection_resolved = r_key.water_scene_color_full = def_2d_black;
 	r_key.water_caustics_map = sample_unified_buffers && current_water_caustics.is_valid() ? current_water_caustics : def_2d_black;
 	r_key.water_height_grid = sample_unified_buffers && current_water_height.is_valid() ? current_water_height : def_2d_black;
+	r_key.water_wave_field = sample_unified_buffers && current_water_wave.is_valid() ? current_water_wave : def_2d_black;
 	r_key.water_shafts = sample_unified_buffers && current_water_shafts.is_valid() ? current_water_shafts : def_2d_arr_black;
 }
 
@@ -1180,6 +1182,7 @@ RID RenderAngeUnified::_resolve_cached_render_pass_uset(const RenderPassUsetKey 
 		rp_uniform_template.push_back(RD::Uniform(RD::UNIFORM_TYPE_TEXTURE, WaterRenderContract::height_grid, p_key.water_height_grid));
 		rp_uniform_template.push_back(RD::Uniform(RD::UNIFORM_TYPE_TEXTURE, WaterRenderContract::shafts, p_key.water_shafts));
 		rp_uniform_template.push_back(RD::Uniform(RD::UNIFORM_TYPE_TEXTURE, WaterRenderContract::scene_color_full, p_key.water_scene_color_full));
+		rp_uniform_template.push_back(RD::Uniform(RD::UNIFORM_TYPE_TEXTURE, WaterRenderContract::wave_field, p_key.water_wave_field));
 		rp_uniform_template_initialized = true;
 	} else {
 		uint32_t idx = 0;
@@ -1238,6 +1241,7 @@ RID RenderAngeUnified::_resolve_cached_render_pass_uset(const RenderPassUsetKey 
 		rp_uniform_template[idx++] = RD::Uniform(RD::UNIFORM_TYPE_TEXTURE, WaterRenderContract::height_grid, p_key.water_height_grid);
 		rp_uniform_template[idx++] = RD::Uniform(RD::UNIFORM_TYPE_TEXTURE, WaterRenderContract::shafts, p_key.water_shafts);
 		rp_uniform_template[idx++] = RD::Uniform(RD::UNIFORM_TYPE_TEXTURE, WaterRenderContract::scene_color_full, p_key.water_scene_color_full);
+		rp_uniform_template[idx++] = RD::Uniform(RD::UNIFORM_TYPE_TEXTURE, WaterRenderContract::wave_field, p_key.water_wave_field);
 	}
 
 	RID uset = UniformSetCacheRD::get_singleton()->get_cache_vec(p_key.shader_rd, RENDER_PASS_UNIFORM_SET, rp_uniform_template);
@@ -1545,6 +1549,7 @@ RenderAngeUnified::TileLightFeatures RenderAngeUnified::_build_unified_lighting_
 	active_ubo_cpu.water_tier_flags[1] = float((tier >= 2 && budget.pyramid.active && budget.budget_level < 2 ? 1 : 0) | (budget.budget_level < 3 ? 2 : 0) | (rt_active ? 16 : 0));
 	active_ubo_cpu.water_tier_flags[2] = quality.water_reflection_scale;
 	current_water_caustics = RID();
+	current_water_wave = RID();
 	current_water_height = RID();
 	current_water_shafts = RID();
 	sky.sky_scene_state.water_shafts = RID();
@@ -1829,10 +1834,22 @@ RenderAngeUnified::TileLightFeatures RenderAngeUnified::_build_unified_lighting_
 			get_water_ray_controls(rb->get_render_target(), controls);
 			const float wave_time = controls[1] > 0 || active_ubo_cpu.water_view.ray_controls[1] > 0 ? 0.0f : time;
 			if (p_time_water) RD::get_singleton()->capture_timestamp(SNAME("> Water caustics"));
-			current_water_caustics = hybrid_gi.project_caustics(rb, extent, water_textures.detail_atlas, sun_dir_to_light, wave_time, grid.wind);
+			auto *textures = RendererRD::TextureStorage::get_singleton();
+			if (grid.wave_texture.is_valid() && textures->owns_texture(grid.wave_texture)) {
+				current_water_wave = textures->texture_get_rd_texture(grid.wave_texture);
+				if (current_water_wave.is_valid()) active_ubo_cpu.water_tier_flags[1] += 4.0f;
+			}
+			RID normals;
+			if (grid.ocean_normals.is_valid() && textures->owns_texture(grid.ocean_normals))
+				normals = textures->texture_get_rd_texture(grid.ocean_normals);
+			const bool ocean = normals.is_valid();
+			if (!ocean) normals = textures->texture_rd_get_default(RendererRD::TextureStorage::DEFAULT_RD_TEXTURE_2D_ARRAY_NORMAL);
+			const Vector2 center(cam_xform.origin.x, cam_xform.origin.z);
+			current_water_caustics = hybrid_gi.project_caustics(rb, extent, water_textures.detail_atlas,
+					sun_dir_to_light, wave_time, ocean ? grid.wind : Vector4(), normals, grid.sea_origin, center);
 			if (p_time_water) RD::get_singleton()->capture_timestamp(SNAME("< Water caustics"));
 			auto &cp = active_ubo_cpu.water_caustic_params;
-			cp[0] = 1.0f / 15.48f;
+			cp[0] = 1.0f / (ocean ? 37.f : 15.48f);
 			cp[1] = tier == 3 ? 1.35f : (tier == 2 ? 0.72f : 0.0f);
 			cp[2] = 0.18f;
 			cp[3] = 1.9f;

@@ -10,6 +10,8 @@ constexpr int caustics = 48;
 constexpr int height_grid = 49;
 constexpr int shafts = 50;
 constexpr int scene_color_full = 51;
+constexpr int wave_field = 52;
+constexpr int caustic_levels = 4;
 constexpr int bounds_offset = 928;
 constexpr int caustic_offset = 944;
 constexpr int reflection_offset = 960;
@@ -30,7 +32,7 @@ constexpr bool use_history(bool camera_valid, uint64_t previous, uint64_t curren
 }
 
 constexpr int caustic_extent(int tier, int budget_level) {
-	return tier < 1 || budget_level >= 2 ? 0 : (tier == 3 ? 512 : 256);
+	return tier < 1 || budget_level >= 2 ? 0 : (tier >= 2 && budget_level == 0 ? 512 : 256);
 }
 constexpr uint32_t max_rt_instances = 256;
 constexpr uint32_t max_blas_per_frame = 24;
