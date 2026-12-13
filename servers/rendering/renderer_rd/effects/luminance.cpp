@@ -84,9 +84,14 @@ void Luminance::LuminanceBuffers::set_prefer_raster_effects(bool p_prefer_raster
 }
 
 void Luminance::LuminanceBuffers::configure(RenderSceneBuffersRD *p_render_buffers) {
-	Size2i internal_size = p_render_buffers->get_internal_size();
-	int w = internal_size.x;
-	int h = internal_size.y;
+	// The temporal upscaler may output a different size from the internal buffer.
+}
+
+void Luminance::LuminanceBuffers::allocate(Size2i p_size) {
+	free_data();
+	source_size = p_size;
+	int w = p_size.x;
+	int h = p_size.y;
 
 	while (true) {
 		w = MAX(w / 8, 1);
@@ -97,7 +102,8 @@ void Luminance::LuminanceBuffers::configure(RenderSceneBuffersRD *p_render_buffe
 		tf.width = w;
 		tf.height = h;
 
-		bool final = w == 1 && h == 1;
+		bool final = w == 1 && h == 1 && (!prefer_raster_effects || !reduce.is_empty());
+		if (prefer_raster_effects && !final) tf.format = RD::DATA_FORMAT_R32G32_SFLOAT;
 
 		if (prefer_raster_effects) {
 			tf.usage_bits = RD::TEXTURE_USAGE_COLOR_ATTACHMENT_BIT | RD::TEXTURE_USAGE_SAMPLING_BIT;
@@ -125,6 +131,7 @@ void Luminance::LuminanceBuffers::free_data() {
 		RD::get_singleton()->free_rid(reduce[i]);
 	}
 	reduce.clear();
+	source_size = Size2i();
 
 	if (current.is_valid()) {
 		RD::get_singleton()->free_rid(current);
@@ -156,7 +163,11 @@ RID Luminance::get_current_luminance_buffer(Ref<RenderSceneBuffersRD> p_render_b
 	return RID();
 }
 
-void Luminance::luminance_reduction(RID p_source_texture, const Size2i p_source_size, Ref<LuminanceBuffers> p_luminance_buffers, float p_min_luminance, float p_max_luminance, float p_adjust, bool p_set) {
+void Luminance::luminance_reduction(RID p_source_texture, const Size2i p_source_size, Ref<LuminanceBuffers> p_luminance_buffers, float p_min_luminance, float p_max_luminance, float p_adjust, bool p_set, float p_luminance_multiplier) {
+	if (p_luminance_buffers->source_size != p_source_size) {
+		p_luminance_buffers->allocate(p_source_size);
+		p_set = true;
+	}
 	UniformSetCacheRD *uniform_set_cache = UniformSetCacheRD::get_singleton();
 	ERR_FAIL_NULL(uniform_set_cache);
 	MaterialStorage *material_storage = MaterialStorage::get_singleton();
@@ -171,7 +182,8 @@ void Luminance::luminance_reduction(RID p_source_texture, const Size2i p_source_
 
 		push_constant.max_luminance = p_max_luminance;
 		push_constant.min_luminance = p_min_luminance;
-		push_constant.exposure_adjust = p_adjust;
+		push_constant.exposure_adjust = p_set ? 1.f : 1.f - Math::exp(-p_adjust);
+		push_constant.luminance_multiplier = p_luminance_multiplier;
 
 		for (int i = 0; i < p_luminance_buffers->reduce.size(); i++) {
 			push_constant.source_size[0] = i == 0 ? p_source_size.x : push_constant.dest_size[0];
@@ -179,7 +191,7 @@ void Luminance::luminance_reduction(RID p_source_texture, const Size2i p_source_
 			push_constant.dest_size[0] = MAX(push_constant.source_size[0] / 8, 1);
 			push_constant.dest_size[1] = MAX(push_constant.source_size[1] / 8, 1);
 
-			bool final = !p_set && (push_constant.dest_size[0] == 1) && (push_constant.dest_size[1] == 1);
+			bool final = i == p_luminance_buffers->reduce.size() - 1;
 			LuminanceReduceRasterMode mode = final ? LUMINANCE_REDUCE_FRAGMENT_FINAL : (i == 0 ? LUMINANCE_REDUCE_FRAGMENT_FIRST : LUMINANCE_REDUCE_FRAGMENT);
 			RID shader = luminance_reduce_raster.shader.version_get_shader(luminance_reduce_raster.shader_version, mode);
 

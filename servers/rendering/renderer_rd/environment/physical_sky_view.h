@@ -16,7 +16,7 @@ public:
 	struct CloudLighting {
 		RID view, transmittance;
 		Vector3 gain;
-		float altitude = 0, atmosphere_height = 0;
+		float altitude = 0, atmosphere_height = 0, mie_scattering = 0;
 		Vector4 sun, moon;
 	};
 	CloudLighting cloud_lighting(RID p_sky) const;

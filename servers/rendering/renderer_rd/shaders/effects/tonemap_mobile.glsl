@@ -4,7 +4,12 @@
 
 #VERSION_DEFINES
 
+#include "tonemap_mobile_params_inc.glsl"
 layout(location = 0) out vec2 uv_interp;
+layout(location = 1) flat out float v_effective_exposure;
+layout(location = 2) flat out float v_adapted_luma;
+layout(set = 0, binding = 4) uniform sampler2D source_auto_exposure;
+layout(constant_id = 18) const bool use_auto_exposure = false;
 
 void main() {
 	// old code, ARM driver bug on Mali-GXXx GPUs and Vulkan API 1.3.xxx
@@ -13,6 +18,12 @@ void main() {
 	//gl_Position = vec4(base_arr[gl_VertexIndex], 0.0, 1.0);
 	//uv_interp = clamp(gl_Position.xy, vec2(0.0, 0.0), vec2(1.0, 1.0)) * 2.0; // saturate(x) * 2.0
 
+	v_effective_exposure = params.exposure;
+	v_adapted_luma = 1.0;
+	if (use_auto_exposure) {
+		v_adapted_luma = max(texelFetch(source_auto_exposure, ivec2(0), 0).r, 1e-6);
+		v_effective_exposure *= params.auto_exposure_scale / v_adapted_luma;
+	}
 	vec2 vertex_base;
 	if (gl_VertexIndex == 0) {
 		vertex_base = vec2(-1.0, -1.0);
@@ -79,24 +90,10 @@ layout(constant_id = 15) const bool glow_mode_softlight = false;
 layout(constant_id = 16) const bool glow_mode_replace = false;
 layout(constant_id = 17) const bool glow_mode_mix = false;
 
-layout(push_constant, std430) uniform Params {
-	vec3 bcs;
-	float luminance_multiplier;
+#include "tonemap_mobile_params_inc.glsl"
+layout(location = 1) flat in float v_effective_exposure;
+layout(location = 2) flat in float v_adapted_luma;
 
-	vec2 src_pixel_size;
-	vec2 dest_pixel_size;
-
-	float glow_intensity;
-	float glow_map_strength;
-	float exposure;
-	float white;
-
-	vec4 tonemapper_params;
-
-	float output_max_value;
-	float pad[3];
-}
-params;
 
 layout(location = 0) out vec4 frag_color;
 
@@ -228,7 +225,14 @@ vec3 tonemap_agx(vec3 color) {
 
 	// Use the allenwp tonemapping curve to match the Blender AgX curve while
 	// providing stability across all variable dyanimc range (SDR, HDR, EDR).
+	// Roll off the shoulder by luminance so warm channels stay in proportion.
+	float y = dot(color, vec3(0.2627, 0.6780, 0.0593));
+	color *= 1.0 + 0.08 * (1.0 - smoothstep(0.0, 0.18, y));
+	color *= 1.0 - 0.12 * smoothstep(0.35, 4.0, y);
 	color = allenwp_curve(color);
+	float grey = dot(color, vec3(0.2627, 0.6780, 0.0593));
+	color = mix(vec3(grey), color, 1.0 + 0.075 * smoothstep(0.12, 0.45, grey) *
+			(1.0 - smoothstep(0.68, 1.0, grey / params.output_max_value)));
 
 	// Clipping to output_max_value is required to address a cyan colour that occurs
 	// with very bright inputs.
@@ -749,13 +753,13 @@ void main() {
 
 	// Exposure
 
-	color.rgb *= params.exposure;
+	color.rgb *= v_effective_exposure;
 
 #ifndef SUBPASS
 	// Single-pass FXAA and pre-tonemap glow.
 	if (use_fxaa) {
 		// FXAA must be performed before glow to preserve the "bleed" effect of glow.
-		color.rgb = do_fxaa(color.rgb, params.exposure, uv_interp);
+		color.rgb = do_fxaa(color.rgb, v_effective_exposure, uv_interp);
 	}
 
 	if (use_glow && !glow_mode_softlight) {
@@ -771,6 +775,13 @@ void main() {
 		}
 	}
 #endif
+
+	// Rod vision contributes only to low adapted luminance and dim pixels.
+	float night = 1.0 - smoothstep(0.008, 0.08, v_adapted_luma);
+	float luma = dot(color.rgb, vec3(0.2126, 0.7152, 0.0722));
+	float rods = dot(color.rgb, vec3(0.062, 0.608, 0.330));
+	float dark = 1.0 - smoothstep(0.04, 0.32, max(color.r, max(color.g, color.b)));
+	color.rgb = mix(color.rgb, vec3(0.76, 1.02, 1.27) * mix(luma, rods, 0.65), 0.32 * night * dark);
 
 	// Tonemap to lower dynamic range.
 

@@ -16,7 +16,7 @@ struct HeightFogData {
 	vec4 secondary;
 };
 
-float height_fog_log_phi(float x) {
+float height_fog_log_phi(const float x) {
 	if (x < 0.001) {
 		return log(1.0 - x * 0.5 + x * x / 6.0 - x * x * x / 24.0);
 	}
@@ -25,7 +25,7 @@ float height_fog_log_phi(float x) {
 
 // Use the denser endpoint and a positive phi argument; this avoids cancellation
 // of two overflowing exponentials on long downward rays.
-float height_fog_log_tau(HeightFogData fog, vec3 origin, vec3 ray, float distance_to_surface, bool infinite_ray) {
+float height_fog_log_tau(const HeightFogData fog, const vec3 origin, const vec3 ray, const float distance_to_surface, const bool infinite_ray) {
 	float beta = fog.density.x;
 	float falloff = fog.density.y;
 	float start = fog.density.w;
@@ -55,7 +55,7 @@ float height_fog_log_tau(HeightFogData fog, vec3 origin, vec3 ray, float distanc
 
 // Direct optical-depth evaluation avoiding log/exp roundtrips in the normal FP32 range.
 // Falls back to log-domain evaluation for infinite rays or extreme exponents.
-bool height_fog_layer_tau(HeightFogData fog, vec3 origin, vec3 ray, float distance_to_surface, bool infinite_ray, out float out_tau, out float out_log_tau) {
+bool height_fog_layer_tau(const HeightFogData fog, const vec3 origin, const vec3 ray, const float distance_to_surface, const bool infinite_ray, out float out_tau, out float out_log_tau) {
 	float beta = fog.density.x;
 	float falloff = fog.density.y;
 	float start = fog.density.w;
@@ -102,7 +102,7 @@ bool height_fog_layer_tau(HeightFogData fog, vec3 origin, vec3 ray, float distan
 	return false;
 }
 
-bool height_fog_eval_tau(HeightFogData fog, vec3 origin, vec3 ray, float distance_to_surface, bool infinite_ray, out float tau, out float log_tau) {
+bool height_fog_eval_tau(HeightFogData fog, const vec3 origin, const vec3 ray, const float distance_to_surface, const bool infinite_ray, out float tau, out float log_tau) {
 	bool direct = height_fog_layer_tau(fog, origin, ray, distance_to_surface, infinite_ray, tau, log_tau);
 	if (fog.secondary.x <= 0.0) {
 		return direct;
@@ -121,7 +121,7 @@ bool height_fog_eval_tau(HeightFogData fog, vec3 origin, vec3 ray, float distanc
 }
 
 // Integrates height fog scattering from pre-evaluated optical depth and transmittance.
-vec4 height_fog_integrate_from_tau(HeightFogData fog, vec3 ray, float distance_to_surface, bool infinite_ray, vec3 capture_color, bool capture_ready, float tau, float log_tau, bool direct_tau, float raw_transmittance, float transmittance) {
+vec4 height_fog_integrate_from_tau(const HeightFogData fog, const vec3 ray, const float distance_to_surface, const bool infinite_ray, const vec3 capture_color, const bool capture_ready, const float tau, const float log_tau, const bool direct_tau, const float raw_transmittance, const float transmittance) {
 	float strength = capture_ready ? fog.source.w : 0.0;
 	vec3 source = mix(fog.source.rgb, capture_color, strength);
 	vec3 scattering = source * (1.0 - transmittance);
@@ -157,7 +157,7 @@ vec4 height_fog_integrate_from_tau(HeightFogData fog, vec3 ray, float distance_t
 
 // Returns accumulated in-scattering L and transmittance T. Optional capture
 // scattering is disabled by the caller for every reflection capture view.
-vec4 height_fog_integrate(HeightFogData fog, vec3 origin, vec3 ray, float distance_to_surface, bool infinite_ray, vec3 capture_color, bool capture_ready) {
+vec4 height_fog_integrate(const HeightFogData fog, const vec3 origin, const vec3 ray, const float distance_to_surface, const bool infinite_ray, const vec3 capture_color, const bool capture_ready) {
 	if (fog.control.w == 0.0 || fog.control.x == 0.0) {
 		return vec4(0.0, 0.0, 0.0, 1.0);
 	}
@@ -171,7 +171,7 @@ vec4 height_fog_integrate(HeightFogData fog, vec3 origin, vec3 ray, float distan
 
 // Transmittance-only fast path for G-buffer emission attenuation (identical to height_fog_integrate().a
 // without sky capture sampling or directional scattering).
-float height_fog_transmittance(HeightFogData fog, vec3 origin, vec3 ray, float distance_to_surface) {
+float height_fog_transmittance(const HeightFogData fog, const vec3 origin, const vec3 ray, const float distance_to_surface) {
 	if (fog.control.w == 0.0 || fog.control.x == 0.0) {
 		return 1.0;
 	}

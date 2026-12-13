@@ -12,7 +12,7 @@ if "RD_GLSL" in env["BUILDERS"]:
             "../environment/height_fog_inc.glsl",
             "../environment/near_shaft_sample_inc.glsl",
             "../environment/unified_air_transport_inc.glsl",
-            "../environment/tile_local_fog_inc.glsl",
+            "../environment/fog_light_shadow_inc.glsl",
             "../environment/local_fog_volume_inc.glsl",
             "../environment/local_fog_density_inc.glsl",
             "../environment/local_fog_column_inc.glsl",

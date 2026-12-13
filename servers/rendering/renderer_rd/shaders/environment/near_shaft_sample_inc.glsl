@@ -1,5 +1,5 @@
 // SHAFT_SIZE and SHAFT_TEXEL select the native texture binding for this receiver.
-float near_shaft_visibility(vec2 uv, float linear_depth) {
+float near_shaft_visibility(const vec2 uv, const float linear_depth) {
 	ivec2 size = SHAFT_SIZE;
 	vec2 coord = uv * vec2(size) - 0.5;
 	ivec2 base = ivec2(floor(coord));

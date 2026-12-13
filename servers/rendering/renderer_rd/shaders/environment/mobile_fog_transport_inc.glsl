@@ -11,7 +11,7 @@
 #undef SKY_CAPTURE_NEXT
 #undef SKY_CAPTURE_SAMPLER
 
-vec4 sample_sky_radiance(vec3 direction, float layer, float lod) {
+vec4 sample_sky_radiance(const vec3 direction, const float layer, const float lod) {
 	return sample_capture_pair(direction, layer, lod, scene_data_block.data.radiance_border_size, scene_data_block.data.sky_capture_data,
 			scene_data_block.data.sky_capture_fallback.rgb, scene_data_block.data.sky_capture_old_xform, scene_data_block.data.sky_capture_next_xform);
 }
@@ -24,7 +24,7 @@ bool native_ap_enabled() {
 	return scene_data.aerial_perspective.x > 0.0;
 #endif
 }
-AirSegment native_ap_process_ray(vec2 uv, float distance_m) {
+AirSegment native_ap_process_ray(const vec2 uv, const float distance_m) {
 	vec4 spectral = scene_data.air.ap_extinction_ratio_and_start;
 	if (distance_m <= spectral.w) {
 		return air_identity();
@@ -39,7 +39,7 @@ AirSegment native_ap_process_ray(vec2 uv, float distance_m) {
 	return eval_chromatic_ap(textureLod(sampler3D(aerial_perspective_volume, DEFAULT_SAMPLER_LINEAR_WITH_MIPMAPS_CLAMP), coord, 0.0), spectral.xyz);
 }
 
-AirSegment native_ap_process(vec3 vertex) {
+AirSegment native_ap_process(const vec3 vertex) {
 	vec3 origin_view = vec3(0.0);
 #ifdef USE_MULTIVIEW
 	origin_view = scene_data.eye_offset[ViewIndex].xyz;
@@ -56,7 +56,7 @@ AirSegment native_ap_process(vec3 vertex) {
 	return native_ap_process_ray(uv, length(vertex - origin_view));
 }
 
-vec4 native_height_fog_interval(HeightFogData fog, vec3 origin_view, vec3 view_ray, float distance_to_surface) {
+vec4 native_height_fog_interval(const HeightFogData fog, const vec3 origin_view, const vec3 view_ray, const float distance_to_surface) {
 	if (fog.control.w == 0.0 || fog.control.x == 0.0 || distance_to_surface <= fog.density.w) {
 		return vec4(0.0, 0.0, 0.0, 1.0);
 	}
@@ -100,10 +100,10 @@ vec4 native_height_fog_interval(HeightFogData fog, vec3 origin_view, vec3 view_r
 	return height_fog_integrate_from_tau(fog, ray, distance_to_surface, false, capture_color, capture_ready, tau, log_tau, direct_tau, raw_transmittance, transmittance);
 }
 
-vec4 native_height_fog_process_ray(vec3 origin_view, vec3 view_ray, float distance_to_surface) {
+vec4 native_height_fog_process_ray(const vec3 origin_view, const vec3 view_ray, const float distance_to_surface) {
 	return native_height_fog_interval(scene_data.height_fog, origin_view, view_ray, distance_to_surface);
 }
-vec4 native_height_fog_process(vec3 vertex) {
+vec4 native_height_fog_process(const vec3 vertex) {
 	if (scene_data.height_fog.control.w == 0.0 || scene_data.height_fog.control.x == 0.0) {
 		return vec4(0.0, 0.0, 0.0, 1.0);
 	}
@@ -130,7 +130,7 @@ vec4 native_height_fog_process(vec3 vertex) {
 	return native_height_fog_process_ray(origin_view, view_ray, distance_to_surface);
 }
 
-float native_height_fog_transmittance(vec3 vertex) {
+float native_height_fog_transmittance(const vec3 vertex) {
 	if (scene_data.height_fog.control.w == 0.0 || scene_data.height_fog.control.x == 0.0) {
 		return 1.0;
 	}

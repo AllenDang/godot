@@ -119,26 +119,7 @@ layout(set = 0, binding = 12, std430) readonly buffer Spots {
 spots;
 layout(set = 0, binding = 13) uniform sampler2D local_shadows;
 shared vec4 neighborhood[128];
-float local_shadow(LightData l, bool spot, vec3 p) {
-	if (l.shadow_opacity <= 0.0) {
-		return 1.0;
-	}
-	vec4 local = l.shadow_matrix * vec4(p, 1);
-	vec4 rect = l.atlas_rect;
-	vec3 uvz;
-	if (spot) {
-		uvz = local.xyz / local.w;
-	} else {
-		float dist = length(local.xyz);
-		vec3 n = local.xyz / max(dist, 1e-6);
-		if (n.z >= 0.0) {
-			rect.xy += l.direction.xy;
-		}
-		uvz = vec3(0.5 + 0.5 * n.xy / (1.0 + abs(n.z)), 1.0 - (dist - l.shadow_bias) * l.inv_radius);
-	}
-	float depth = textureLod(local_shadows, rect.xy + uvz.xy * rect.zw, 0.0).r;
-	return mix(1.0, step(depth, uvz.z + 0.0001), l.shadow_opacity);
-}
+#include "../environment/fog_light_shadow_inc.glsl"
 vec3 local_lighting(uint tile, vec3 p, vec3 ray) {
 	vec3 result = vec3(0);
 	if (v.grid.w == 0u) {

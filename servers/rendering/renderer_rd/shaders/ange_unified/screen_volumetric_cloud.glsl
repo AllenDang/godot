@@ -50,9 +50,9 @@ void main() {
 		vec3 sun = incident(p.sun, mid) * solar;
 		vec3 moon = incident(p.moon, mid) * (1.0 - solar) * vec3(0.62, 0.78, 1.0);
 		vec3 light = dot(sun,sun) >= dot(moon,moon) ? p.sun.xyz : p.moon.xyz;
-		vec3 ambient = sky_radiance(normalize(vec3(ray.x, 0.6, ray.z))) * 0.65 + sky_radiance(vec3(0,1,0)) * 0.35;
+		vec3 ambient = cloud_ambient(ray);
 		vec3 phase_s = scattering(dot(ray,p.sun.xyz)), phase_m = scattering(dot(ray,p.moon.xyz));
-		vec3 bounce = p.ground.rgb * (sun + moon) * max(0.0,light.y) / PI;
+		vec3 bounce = p.ground.rgb * (ambient + (sun + moon) * max(0.0, light.y) / PI) * 0.48;
 		float seed = fract(52.982 * fract(dot(vec2(id) + 5.588238 * view.settings.w, vec2(0.06711056,0.00583715))));
 		bool high = view.settings.z > 0.0;
 		// A grazing ray can leave the shell through its inner wall and
@@ -70,10 +70,10 @@ void main() {
 				float rho = density_at(pos, deck, h);
 				if (rho <= 0.0) { start += coarse; continue; }
 				float tau = shadow_depth(pos,light,true,deck);
-				vec3 beer = exp(-tau * vec3(1.0,0.5,0.25));
+				vec3 beer = cloud_orders(tau);
 				float powder = 1.0 - exp(-2.0 * (tau + rho*ds*3.8));
 				vec3 multi = (sun * dot(phase_s,beer) + moon * dot(phase_m,beer)) * mix(0.32,1.0,powder);
-				vec3 source = ambient * mix(0.24,1.05,smoothstep(0.0,0.85,h)) + multi + bounce * (1.0-h) * beer.z;
+				vec3 source = cloud_diffuse(ambient, bounce, h) + multi;
 				source *= 1.0 - 0.42 * deck.rain * (1.0-h);
 				float fade = smoothstep(0.0,ds,scene*0.001-t);
 				float w = T * (1.0 - exp(-3.8*rho*ds*fade));

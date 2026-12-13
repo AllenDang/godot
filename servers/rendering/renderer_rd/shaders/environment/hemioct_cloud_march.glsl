@@ -160,8 +160,9 @@ void main() {
 	// During the brief overlap use the body with the higher incident flux.
 	vec3 light = dot(sun, sun) >= dot(moon, moon) ? p.sun.xyz : p.moon.xyz;
 	vec3 sky = sky_radiance(dir);
-	vec3 ambient = sky_radiance(vec3(0, 1, 0)) * 0.88 + sky * 0.085;
+	vec3 ambient = cloud_ambient(dir);
 	ambient += dot(direct, vec3(0.2126, 0.7152, 0.0722)) * vec3(0.018, 0.034, 0.064);
+	vec3 bounce = p.ground.rgb * (ambient + direct * max(0.0, light.y) / PI) * 0.48;
 	vec3 sun_phase = scattering(dot(dir, p.sun.xyz));
 	vec3 moon_phase = scattering(dot(dir, p.moon.xyz));
 	mat3 orders = mat3(sun * sun_phase.x + moon * moon_phase.x,
@@ -191,12 +192,9 @@ void main() {
 			}
 			float tau = shadow_depth(pos, light, high, deck);
 			float powder = 1.0 - 0.82 * exp(-2.5 * rho);
-			float broad = exp(-0.25 * tau);
-			vec3 beer_octaves = vec3(broad * broad * broad * broad, broad * broad, broad);
+			vec3 beer_octaves = cloud_orders(tau);
 			vec3 multi = (orders * beer_octaves) * powder;
-			float occlusion = mix(0.22, 1.05, smoothstep(0.0, 0.85, h));
-			vec3 bounce = p.ground.rgb * 0.06 * (1.0 - h) * direct;
-			vec3 source = (ambient * occlusion + multi + bounce) * (1.0 - 0.42*deck.rain*(1.0-h));
+			vec3 source = (cloud_diffuse(ambient, bounce, h) + multi) * (1.0 - 0.42*deck.rain*(1.0-h));
 			float beer = exp(-ds * rho * 3.8);
 			float w = T * (1.0 - beer);
 			L += w * source;

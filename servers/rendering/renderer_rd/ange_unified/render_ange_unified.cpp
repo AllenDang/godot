@@ -181,6 +181,9 @@ void RenderAngeUnified::RenderBufferDataAngeUnified::free_data() {
 		render_buffers->clear_context(SNAME("near_volumetric"));
 		render_buffers->clear_context(SNAME("screen_cloud"));
 		cloud_history = {};
+		render_buffers->clear_context(SNAME("half_res_local_fog"));
+		local_history = {};
+		render_buffers->clear_context(SNAME("radial_shafts"));
 		render_buffers->clear_context(RB_SCOPE_ANGE_UNIFIED);
 		render_buffers->clear_context(SNAME("ange_taau"));
 		render_buffers->clear_context(SNAME("ange_unified_gi"));
@@ -767,9 +770,6 @@ void RenderAngeUnified::_populate_render_pass_uniforms(LocalVector<RD::Uniform> 
 	r_uniforms.push_back(plate);
 	r_uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_TEXTURE, 50, NearVolumetricFog::texture(rb.ptr(), false)));
 	r_uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_TEXTURE, 51, NearVolumetricFog::texture(rb.ptr(), true)));
-	r_uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_TEXTURE, 52, HemioctCloudCache::erosion_texture()));
-	r_uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 48, zbin_light_grid.get_fog_ubo()));
-	r_uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_TEXTURE, 49, fog_terrain_texture(rb.ptr())));
 
 	for (int eye = 0; eye < 2; eye++) {
 		RD::Uniform ap_tex;
@@ -1103,7 +1103,6 @@ void RenderAngeUnified::_build_base_render_pass_uset_key(RenderPassUsetKey &r_ke
 	r_key.gi_l0 = sample_unified_buffers ? hybrid_gi.get_irradiance_l0_texture() : def_3d_black;
 	r_key.gi_l1 = sample_unified_buffers ? hybrid_gi.get_direction_l1_texture() : def_3d_black;
 	r_key.short_range = (sample_unified_buffers && current_screen_gi.short_range.is_valid()) ? current_screen_gi.short_range : hybrid_gi.get_fallback_screen_gi_texture();
-	r_key.fog_terrain = fog_terrain_texture(rb.ptr());
 	r_key.zbin_buf = zbin_light_grid.get_buffer();
 	r_key.prev_depth = (sample_unified_buffers && rb.is_valid() && rb->get_msaa_3d() == RSE::VIEWPORT_MSAA_DISABLED && current_prev_depth_tex.is_valid()) ? current_prev_depth_tex : def_2d_black;
 	r_key.bent_normal = (sample_unified_buffers && current_screen_gi.bent_normal.is_valid()) ? current_screen_gi.bent_normal : hybrid_gi.get_fallback_bent_texture();
@@ -1164,12 +1163,9 @@ RID RenderAngeUnified::_resolve_cached_render_pass_uset(const RenderPassUsetKey 
 		rp_uniform_template.push_back(RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 40, p_key.voxel_geom));
 		rp_uniform_template.push_back(RD::Uniform(RD::UNIFORM_TYPE_UNIFORM_BUFFER, 41, p_key.voxel_params));
 		rp_uniform_template.push_back(RD::Uniform(RD::UNIFORM_TYPE_TEXTURE, 42, p_key.screen_rad));
-		rp_uniform_template.push_back(RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 48, zbin_light_grid.get_fog_ubo()));
-		rp_uniform_template.push_back(RD::Uniform(RD::UNIFORM_TYPE_TEXTURE, 49, p_key.fog_terrain));
 		rp_uniform_template.push_back(RD::Uniform(RD::UNIFORM_TYPE_TEXTURE, 47, p_key.cloud_plate));
 		rp_uniform_template.push_back(RD::Uniform(RD::UNIFORM_TYPE_TEXTURE, 50, p_key.near_volume));
 		rp_uniform_template.push_back(RD::Uniform(RD::UNIFORM_TYPE_TEXTURE, 51, p_key.near_shafts));
-		rp_uniform_template.push_back(RD::Uniform(RD::UNIFORM_TYPE_TEXTURE, 52, HemioctCloudCache::erosion_texture()));
 		rp_uniform_template_initialized = true;
 	} else {
 		uint32_t idx = 0;
@@ -1219,8 +1215,6 @@ RID RenderAngeUnified::_resolve_cached_render_pass_uset(const RenderPassUsetKey 
 		rp_uniform_template[idx++] = RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 40, p_key.voxel_geom);
 		rp_uniform_template[idx++] = RD::Uniform(RD::UNIFORM_TYPE_UNIFORM_BUFFER, 41, p_key.voxel_params);
 		rp_uniform_template[idx++] = RD::Uniform(RD::UNIFORM_TYPE_TEXTURE, 42, p_key.screen_rad);
-		idx++; // Persistent local fog UBO.
-		rp_uniform_template[idx++] = RD::Uniform(RD::UNIFORM_TYPE_TEXTURE, 49, p_key.fog_terrain);
 		rp_uniform_template[idx++] = RD::Uniform(RD::UNIFORM_TYPE_TEXTURE, 47, p_key.cloud_plate);
 		rp_uniform_template[idx++] = RD::Uniform(RD::UNIFORM_TYPE_TEXTURE, 50, p_key.near_volume);
 		rp_uniform_template[idx++] = RD::Uniform(RD::UNIFORM_TYPE_TEXTURE, 51, p_key.near_shafts);
@@ -1672,7 +1666,7 @@ RenderAngeUnified::TileLightFeatures RenderAngeUnified::_build_unified_lighting_
 		active_ubo_cpu.fog_terrain_heights[1] = heights.y;
 	}
 
-	active_ubo_cpu.fog_terrain_heights[2] = 2 + 2 * RendererEnvironmentStorage::get_singleton()->environment_get_volumetric_light(p_render_data->environment).quality;
+	active_ubo_cpu.fog_terrain_heights[2] = RendererEnvironmentStorage::get_singleton()->environment_get_volumetric_light(p_render_data->environment).quality;
 	active_ubo_cpu.fog_terrain_heights[3] = time;
 
 	// 2. Collect Skinned Character Capsules (<= 16) for Grounded Shoe/Foot Ambient AO:
@@ -2143,15 +2137,21 @@ void RenderAngeUnified::_render_scene(RenderDataRD *p_render_data, const Color &
 	const bool ce_has_post_transparent = _has_compositor_effect(RSE::COMPOSITOR_EFFECT_CALLBACK_TYPE_POST_TRANSPARENT, p_render_data);
 	const bool msaa_dof = use_msaa && !is_reflection_probe && !p_render_data->transparent_bg && RSG::camera_attributes->camera_attributes_uses_dof(p_render_data->camera_attributes);
 	const bool msaa_gi = use_msaa && !is_reflection_probe && !is_multiview && (quality.screen_ao || quality.screen_bounce || quality.screen_bent_normal || quality.world_bounce || world_voxels.wants_reflections(quality.world_reflections));
-	const bool separate_transparents = !is_reflection_probe && (screen_clouds || ce_has_pre_transparent || scene_state.used_screen_texture || scene_state.used_depth_texture || msaa_dof || (msaa_gi && scene_state.has_depth_writing_alpha));
+	RadialLightShafts::Light shaft_light;
+	if (!is_reflection_probe && !is_multiview && !p_render_data->transparent_bg && active_ubo_cpu.fog_terrain_heights[2] > 0) {
+		shaft_light = RadialLightShafts::project(p_render_data);
+	}
+	const bool local_volumes = !is_reflection_probe && !is_multiview && zbin_light_grid.get_fog_count() > 0;
+	const bool screen_air = screen_clouds || local_volumes;
+	const bool separate_transparents = !is_reflection_probe && (screen_air || ce_has_pre_transparent || scene_state.used_screen_texture || scene_state.used_depth_texture || msaa_dof || (msaa_gi && scene_state.has_depth_writing_alpha));
 
 	const bool override_depth = use_msaa && render_target.is_valid() && texture_storage->render_target_get_override_depth(render_target).is_valid();
 	const bool resolve_depth = use_msaa && !is_reflection_probe &&
-			(msaa_gi || msaa_dof || scene_state.used_depth_texture || override_depth || _compositor_effects_has_flag(p_render_data, RSE::COMPOSITOR_EFFECT_FLAG_ACCESS_RESOLVED_DEPTH)) &&
+			(shaft_light.active() || msaa_gi || msaa_dof || scene_state.used_depth_texture || override_depth || _compositor_effects_has_flag(p_render_data, RSE::COMPOSITOR_EFFECT_FLAG_ACCESS_RESOLVED_DEPTH)) &&
 			RD::get_singleton()->has_feature(RD::SUPPORTS_FRAMEBUFFER_DEPTH_RESOLVE);
 	// GI consumes last frame's depth before the next opaque pass. On native resolve hardware it can
 	// reuse the attachment unless pre-transparent effects or transparency can change it or the presentation target is external.
-	const bool copy_depth = !is_reflection_probe && (scene_state.used_depth_texture || msaa_dof || (msaa_gi && (!resolve_depth || ce_has_pre_transparent || scene_state.has_depth_writing_alpha || override_depth)));
+	const bool copy_depth = !is_reflection_probe && ((use_msaa && shaft_light.active() && !resolve_depth) || scene_state.used_depth_texture || msaa_dof || (msaa_gi && (!resolve_depth || ce_has_pre_transparent || scene_state.has_depth_writing_alpha || override_depth)));
 
 	const bool use_flora_tile_vis = rb_data.is_valid() && !copy_canvas && RendererRD::FloraTileVis::is_supported(rb, is_reflection_probe, use_msaa);
 	const bool flora_desktop_compute = use_flora_tile_vis && rb->is_flora_desktop_tile_compute();
@@ -2366,7 +2366,6 @@ void RenderAngeUnified::_render_scene(RenderDataRD *p_render_data, const Color &
 			const bool native_height_fog = is_environment(p_render_data->environment) &&
 					RendererEnvironmentStorage::get_singleton()->environment_get_height_fog_data(p_render_data->environment).options[2] > 0.0f;
 			const Vector4 &ap = p_render_data->scene_data->aerial_perspective_parameters;
-			if (active_ubo_cpu.zbin_depth_params[3] > 0) tkey.view_features |= TILE_LOCAL_FOG_VOLUMES;
 			if (NearVolumetricFog::mode(rb.ptr()) && !is_reflection_probe) tkey.view_features |= TILE_NEAR_VOLUMETRIC;
 			if (native_height_fog) {
 				tkey.view_features |= TILE_NATIVE_HEIGHT_FOG;
@@ -2416,10 +2415,10 @@ void RenderAngeUnified::_render_scene(RenderDataRD *p_render_data, const Color &
 			if (tile_spec.area_lights != SceneShaderAngeUnified::SHADER_COUNT_NONE) {
 				tile_variant |= TILE_SHADER_AREA_LIGHTS;
 			}
-			if ((tkey.view_features & (TILE_NATIVE_HEIGHT_FOG | TILE_AERIAL_PERSPECTIVE | TILE_LOCAL_FOG_VOLUMES | TILE_NEAR_VOLUMETRIC)) != 0u) {
+			if ((tkey.view_features & (TILE_NATIVE_HEIGHT_FOG | TILE_AERIAL_PERSPECTIVE | TILE_NEAR_VOLUMETRIC)) != 0u) {
 				tile_variant |= TILE_SHADER_NATIVE_FOG;
 			}
-			if ((tkey.view_features & (TILE_LOCAL_FOG_VOLUMES | TILE_NEAR_VOLUMETRIC)) != 0u) {
+			if ((tkey.view_features & (TILE_NEAR_VOLUMETRIC)) != 0u) {
 				tile_variant |= TILE_SHADER_VOLUMETRIC_FOG;
 			}
 			if ((tkey.view_features & TILE_WORLD_REFLECTIONS) != 0u) {
@@ -2546,7 +2545,7 @@ void RenderAngeUnified::_render_scene(RenderDataRD *p_render_data, const Color &
 
 	// End of opaque rendering. Sample the completed hardware depth, including
 	// Flora, without exposing any memoryless G-buffer attachment.
-	if (screen_clouds) {
+	if (screen_air) {
 		RID depth = rb->get_depth_texture(0);
 		RID target;
 		if (use_msaa) {
@@ -2559,8 +2558,16 @@ void RenderAngeUnified::_render_scene(RenderDataRD *p_render_data, const Color &
 		} else {
 			target = FramebufferCacheRD::get_singleton()->get_cache(rb->get_internal_texture());
 		}
-		screen_cloud.render(p_render_data, rb_data->cloud_history, depth, target,
-				inverse_luminance_multiplier * sky_brightness_multiplier, frame);
+		if (screen_clouds) {
+			screen_cloud.render(p_render_data, rb_data->cloud_history, depth, target,
+					inverse_luminance_multiplier * sky_brightness_multiplier, frame);
+		}
+		if (local_volumes) {
+			const RID attributes = p_render_data->camera_attributes;
+			const float exposure = attributes.is_valid() ? RSG::camera_attributes->camera_attributes_get_exposure_normalization_factor(attributes) : 1.f;
+			local_fog.render(p_render_data, rb_data->local_history, depth, target, inverse_luminance_multiplier * exposure,
+					frame, zbin_light_grid.get_buffer(), zbin_light_grid.get_fog_ubo(), fog_terrain_texture(rb.ptr()), active_ubo_cpu);
+		}
 	}
 
 	// At this point opaque color (including its MSAA resolve) is available to effects and refractive materials.
@@ -2581,10 +2588,10 @@ void RenderAngeUnified::_render_scene(RenderDataRD *p_render_data, const Color &
 	// DoF and MSAA screen GI share the R32F opaque depth copy with depth-reading materials.
 	if (copy_depth || (separate_transparents && global_surface_data.depth_texture_used)) {
 		_render_buffers_ensure_depth_texture(p_render_data);
-		if (copy_depth && !(screen_clouds && use_msaa && !ce_has_pre_transparent)) {
+		if (copy_depth && !(screen_air && use_msaa && !ce_has_pre_transparent)) {
 			const bool resolve_msaa_depth = use_msaa && (!resolve_depth || (msaa_gi && ce_has_pre_transparent));
 			aerial_perspective.record_scene_depth_copy(resolve_msaa_depth);
-			_render_buffers_copy_depth_texture(p_render_data, resolve_msaa_depth, msaa_gi || msaa_dof);
+			_render_buffers_copy_depth_texture(p_render_data, resolve_msaa_depth, shaft_light.active() || msaa_gi || msaa_dof);
 		}
 	}
 	if (separate_transparents) {
@@ -2707,7 +2714,14 @@ void RenderAngeUnified::_render_scene(RenderDataRD *p_render_data, const Color &
 					p_render_data->scene_data->taa_jitter, static_velocity);
 			RD::get_singleton()->draw_command_end_label();
 		}
-		_render_buffers_post_process_and_tonemap(p_render_data, use_msaa);
+		RID shaft_color;
+		if (shaft_light.active()) {
+			const RID depth = use_msaa && !resolve_depth ? rb->get_texture_slice(RB_SCOPE_BUFFERS, RB_TEX_BACK_DEPTH, 0, 0) : rb->get_depth_texture(0);
+			const RID clouds = screen_clouds ? rb->get_texture(SNAME("screen_cloud"), (frame & 1) ? SNAME("odd") : SNAME("even")) :
+					texture_storage->texture_rd_get_default(RendererRD::TextureStorage::DEFAULT_RD_TEXTURE_WHITE);
+			shaft_color = radial_shafts.render(p_render_data, shaft_light, depth, clouds, using_engine_taau && rb->has_taau_output());
+		}
+		_render_buffers_post_process_and_tonemap(p_render_data, use_msaa, shaft_color);
 		_disable_clear_request(p_render_data);
 	}
 

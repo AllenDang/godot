@@ -991,11 +991,7 @@ layout(location = 1) out float fog_eligibility;
 
 #include "../environment/mobile_fog_transport_inc.glsl"
 #if !defined(MODE_GBUFFER) || defined(MODE_UNSHADED) || defined(EMISSION_USED)
-#if defined(MODE_GBUFFER) && !defined(MODE_UNSHADED)
-#define LFV_TRANSMITTANCE_ONLY
-#endif
 #include "native_local_fog_inc.glsl"
-#undef LFV_TRANSMITTANCE_ONLY
 #endif
 
 float legacy_fog_amount(vec3 vertex) {
@@ -1579,11 +1575,6 @@ void main() {
 		}
 		use_native_height_fog = true;
 	}
-	if (ange_unified.zbin_depth_params.w > 0.0) {
-		if (!use_native_height_fog) native_height_fog = air_from_fog(vec4(vec3(fog.rgb)*float(fog.a)/max(scene_data.emissive_exposure_normalization,1e-8),1.0-float(fog.a)));
-		native_height_fog = air_compose(native_local_fog(vertex),native_height_fog);
-		use_native_height_fog = true;
-	}
 	if (use_native_height_fog) {
 		unshaded_rgb = unshaded_rgb * native_height_fog.transmittance + native_height_fog.inscatter * scene_data.emissive_exposure_normalization;
 	} else {
@@ -1618,7 +1609,6 @@ void main() {
 		if (air_dbg > 0.5) {
 			fog_T = vec3(0.0);
 		}
-		if (ange_unified.zbin_depth_params.w > 0.0) fog_T *= native_local_fog_transmittance(vertex);
 		exposed_em *= fog_T;
 	}
 #else
@@ -1708,11 +1698,6 @@ void main() {
 		if (scene_data.aerial_perspective.z > 0.0) {
 			native_height_fog = ap;
 		}
-		use_native_height_fog = true;
-	}
-	if (ange_unified.zbin_depth_params.w > 0.0) {
-		if (!use_native_height_fog) native_height_fog = air_from_fog(vec4(vec3(fog.rgb)*float(fog.a)/max(scene_data.emissive_exposure_normalization,1e-8),1.0-float(fog.a)));
-		native_height_fog = air_compose(native_local_fog(vertex),native_height_fog);
 		use_native_height_fog = true;
 	}
 #endif

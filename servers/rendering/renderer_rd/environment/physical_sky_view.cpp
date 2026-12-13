@@ -208,6 +208,7 @@ void PhysicalSkyView::set_source(RID p_sky, const Dictionary &p_source) {
 	d.clouds.gain = p_source.get("radiance_scale", Vector3(1, 1, 1));
 	d.clouds.altitude = p_source.get("view_altitude", 0.0f);
 	d.clouds.atmosphere_height = medium[1];
+	d.clouds.mie_scattering = medium[8] * Math::exp(-d.clouds.altitude / MAX(medium[16], .001f));
 	d.clouds.transmittance = source->get_transmittance();
 	auto body = [&](float pitch, float lux) {
 		float cp = Math::cos(pitch);

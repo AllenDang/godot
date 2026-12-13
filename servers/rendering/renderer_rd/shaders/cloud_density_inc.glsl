@@ -75,7 +75,7 @@ float shape(vec3 coord, float h, Deck deck) {
 	float profile = smoothstep(0.0, mix(0.24, 0.10, deck.type), h) *
 			(1.0 - smoothstep(mix(0.43, 0.68, deck.type), 1.0, h));
 	float anvil = deck.type * deck.type * smoothstep(0.54, 0.82, h);
-	vec4 noise = textureLod(base_shape_tex, coord / 8.0, 0.0);
+	vec4 noise = textureLod(base_shape_tex, coord * (19.0 / 128.0), 0.0);
 	float worley_fbm = dot(noise.gba, OCTAVES);
 	// Nubis remap from [worley_fbm - 1, 1] into [0, 1].
 	float pw = 1.0 - (1.0 - noise.r) / (2.0 - worley_fbm);
@@ -118,10 +118,12 @@ float density_at(vec3 pos, out Deck deck, out float h) {
 	vec3 dz = dx.zyx;
 	vec2 curl = vec2(textureLod(erosion_tex,q+dz,0.0).a - textureLod(erosion_tex,q-dz,0.0).a,
 			textureLod(erosion_tex,q-dx,0.0).a - textureLod(erosion_tex,q+dx,0.0).a);
-	coord.xz += curl*0.15;
+	coord.xz += curl * (0.16 + 0.09 * h);
 	float fbm = dot(textureLod(erosion_tex, coord * 2.0, 0.0).rgb, OCTAVES);
 	float wisps = mix(fbm, 1.0 - fbm, smoothstep(0.05, 0.55, h));
-	return max(cloud - 0.37 * wisps * (1.0 - cloud), 0.0) * deck.gain;
+	// Carve the silhouette more strongly than the dense core.
+	float bite = mix(0.44, 0.68, smoothstep(0.12, 0.64, h));
+	return clamp((cloud - bite * wisps * (1.0 - cloud)) * 1.16, 0.0, 1.0) * deck.gain;
 }
 
 // Cone distances are in shell thicknesses. Compute the sheared sample
@@ -157,6 +159,22 @@ float shadow_depth(vec3 pos, vec3 light, bool high, Deck deck) {
 float hg(float mu, float g) {
 	float d = 1.0 + g * g - 2.0 * g * mu;
 	return (1.0 - g * g) / (d * sqrt(d));
+}
+
+// Higher orders redistribute some light into the optically thick interior.
+vec3 cloud_orders(float tau) {
+	vec3 beer = exp(-tau * vec3(1.0, 0.5, 0.25));
+	return mix(beer, vec3(1.0), vec3(0.0, 0.055, 0.16));
+}
+
+vec3 cloud_ambient(vec3 ray) {
+	vec3 side = sky_radiance(normalize(vec3(ray.x, 0.48, ray.z)));
+	return mix(side, sky_radiance(vec3(0, 1, 0)), 0.42);
+}
+
+vec3 cloud_diffuse(vec3 ambient, vec3 bounce, float h) {
+	float base = 1.0 - smoothstep(0.0, 0.85, h);
+	return ambient * mix(vec3(1.05), vec3(0.52, 0.53, 0.62), base) + bounce * (1.0 - h);
 }
 
 vec3 scattering(float mu) {

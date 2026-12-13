@@ -91,9 +91,10 @@ layout(set = 0, binding = 2, std140) uniform SkySceneData {
 	vec4 height_fog_capture;
 	vec4 height_fog_fallback;
 	vec4 height_fog_radiance;
-	vec4 fog_grid, fog_terrain, fog_heights, fog_cloud, fog_origin, fog_depth;
 	vec4 cirrus_drift;
 	vec4 physical_sky_view;
+	vec4 solar_direction;
+	vec4 solar_corona;
 }
 sky_scene_data;
 
@@ -121,42 +122,9 @@ layout(set=2,binding=17) uniform texture2D cloud_cache_octmap;
 layout(set=2,binding=18) uniform texture2D cirrus_weather;
 #define CIRRUS_MAP sampler2D(cirrus_weather, SAMPLER_LINEAR_REPEAT)
 #include "../cloud_cirrus_inc.glsl"
-layout(set=2,binding=6) uniform texture2D cloud_optical_map;
-#define CLOUD_SAMPLE(uv) textureLod(sampler2D(cloud_optical_map, SAMPLER_LINEAR_CLAMP), uv, 0.0)
-#define CLOUD_SIZE textureSize(sampler2D(cloud_optical_map, SAMPLER_LINEAR_CLAMP), 0)
-#include "../directional_cloud_shadow_inc.glsl"
-#undef CLOUD_SIZE
-#undef CLOUD_SAMPLE
-#include "../light_data_inc.glsl"
+#include "../hemioct_cloud_inc.glsl"
 layout(set=2,binding=7) uniform texture3D sky_near_volume;
 layout(set=2,binding=8) uniform texture2D sky_shafts;
-#include "local_fog_volume_inc.glsl"
-layout(set=2,binding=9,std430) readonly buffer SkyFogTiles { uint data[]; } zbin_grid;
-layout(set=2,binding=10,std430) readonly buffer SkyFogVolumes { LocalFogVolumeGPU volumes[]; } lfv;
-layout(set=2,binding=11) uniform texture2D sky_terrain;
-layout(set=2,binding=12) uniform texture3D local_fog_noise;
-layout(set=2,binding=13,std140) uniform SkyFogDirectional { DirectionalLightData light; } fog_sun;
-layout(set=2,binding=14) uniform texture2D directional_shadow_atlas;
-layout(set=2,binding=15,std430) readonly buffer SkyFogOmni { LightData data[]; } omni_lights;
-layout(set=2,binding=16,std430) readonly buffer SkyFogSpot { LightData data[]; } spot_lights;
-#define LFV_SUN fog_sun.light
-#define LFV_NOISE(p) textureLod(sampler3D(local_fog_noise, SAMPLER_LINEAR_REPEAT), p, 0.0).r
-#define LFV_SHADOW(uv) textureLod(sampler2D(directional_shadow_atlas, SAMPLER_LINEAR_CLAMP), uv, 0.0).r
-#define LFV_TERRAIN(uv) textureLod(sampler2D(sky_terrain,SAMPLER_LINEAR_CLAMP),uv,0.0).r
-#include "tile_local_fog_inc.glsl"
-#undef LFV_TERRAIN
-#undef LFV_NOISE
-#undef LFV_SHADOW
-#undef LFV_SUN
-AirSegment sky_local_fog(vec3 origin, vec3 ray) {
-	mat4 world = sky_scene_data.height_fog_world_from_view;
-	mat3 view = transpose(mat3(world));
-	vec3 eye = view * (origin - world[3].xyz);
-	return eval_tile_local_fog_volumes(uvec2(gl_FragCoord.xy), uvec2(sky_scene_data.fog_grid.xy),
-			sky_scene_data.fog_depth, 1u, sky_scene_data.fog_grid.w > 0.0,
-			sky_scene_data.fog_cloud, sky_scene_data.fog_origin, sky_scene_data.fog_terrain,
-			sky_scene_data.fog_heights, eye + view * ray * 1e6, eye, world);
-}
 layout(set = 2, binding = 5) uniform texture2D physical_sky_view_lut;
 #ifdef USE_CUBEMAP_PASS
 layout(set = 2, binding = 1) uniform texture2D half_res;
@@ -324,7 +292,7 @@ void main() {
 #endif
 	// Physical fog follows the camera projection, independently of the artwork's
 	// custom sky FOV above. Two finite depths also support infinite far planes.
-	if (sky_scene_data.dynamic_clouds != 0u || sky_scene_data.height_fog.options.z > 0.0 || sky_scene_data.height_fog_radiance.y == 2.0 || sky_scene_data.fog_grid.z > 0.0) {
+	if (sky_scene_data.dynamic_clouds != 0u || sky_scene_data.height_fog.options.z > 0.0 || sky_scene_data.height_fog_radiance.y == 2.0) {
 #ifdef USE_MULTIVIEW
 		mat4 fog_inverse_projection = sky_scene_data.view_inv_projections[ViewIndex];
 		vec4 fog_near_h = fog_inverse_projection * vec4(uv_interp, 1.0, 1.0);
@@ -410,6 +378,14 @@ void main() {
 	}
 
 #ifndef USE_CUBEMAP_PASS
+	// Evaluate before both cloud paths so the disk and corona receive the
+	// same transmittance, exactly once, including the camera's foreground deck.
+	if (sky_scene_data.solar_direction.w > 0.0) {
+		const float g = 0.98;
+		float mu = min(dot(cube_normal, sky_scene_data.solar_direction.xyz), 1.0);
+		float d = (1.0 - g) * (1.0 - g) + 2.0 * g * (1.0 - mu);
+		color += sky_scene_data.solar_corona.rgb * ((1.0 - g * g) * 0.07957747 / (d * sqrt(d)));
+	}
 	if (sky_scene_data.dynamic_clouds == 2u) {
 		// The foreground deck is drawn against hardware depth after opaque rendering.
 		float altitude = height_fog_origin.y * 0.001;
@@ -445,8 +421,7 @@ void main() {
 			frag_color.rgb = mix(frag_color.rgb, fog.rgb, fog.a * sky_scene_data.fog_sky_affect);
 		}
 	}
-	bool local_fog_active = sky_scene_data.fog_grid.z > 0.0;
-	if (sky_scene_data.height_fog.options.z > 0.0 || local_fog_active) {
+	if (sky_scene_data.height_fog.options.z > 0.0) {
 #if !defined(USE_HALF_RES_PASS) && !defined(USE_QUARTER_RES_PASS)
 		bool capture_ready = sky_scene_data.height_fog_view.y == 0.0 && sky_scene_data.height_fog_view.z > 0.0;
 #ifdef USE_CUBEMAP_PASS
@@ -471,9 +446,6 @@ void main() {
 			height_fog_eval_tau(sky_scene_data.height_fog, height_fog_origin, height_fog_world_ray, froxel.y, false, near_tau, log_tau);
 			vec4 sample_value = textureLod(sampler3D(sky_near_volume, SAMPLER_LINEAR_CLAMP), near_volume_coord(uv, froxel.y, froxel), 0.0);
 			air = air_compose(near_reconstruct(sample_value, near_tau, fog.control.x), air);
-		}
-		if (local_fog_active) {
-			air = air_compose(sky_local_fog(height_fog_origin, height_fog_world_ray), air);
 		}
 		vec4 native_fog = vec4(air.inscatter, air.transmittance.r);
 		frag_color.rgb = frag_color.rgb * native_fog.a + native_fog.rgb * sky_scene_data.height_fog_view.w;

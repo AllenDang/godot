@@ -1,73 +1,13 @@
 #include "screen_volumetric_cloud.h"
 
-#include "core/os/os.h"
+#include "half_res_air_impl.h"
 #include "servers/rendering/renderer_rd/environment/aerial_perspective.h"
 #include "servers/rendering/renderer_rd/environment/hemioct_cloud_cache.h"
 #include "servers/rendering/renderer_rd/shaders/ange_unified/screen_volumetric_cloud.glsl.gen.h"
 #include "servers/rendering/renderer_rd/shaders/ange_unified/screen_volumetric_cloud_reproject.glsl.gen.h"
-#include "servers/rendering/renderer_rd/shaders/ange_unified/screen_volumetric_cloud_upsample.glsl.gen.h"
-#include "servers/rendering/renderer_rd/storage_rd/material_storage.h"
-#include "servers/rendering/renderer_rd/storage_rd/render_scene_buffers_rd.h"
-#include "servers/rendering/renderer_rd/storage_rd/render_scene_data_rd.h"
-#include "servers/rendering/renderer_rd/uniform_set_cache_rd.h"
 #include "servers/rendering/storage/environment_storage.h"
 
-namespace {
-struct CloudView {
-	float inv_projection[16], camera[16], prev_view_proj[16];
-	float drift[4], spectral[4], settings[4], previous_eye[4];
-};
-RD::Uniform sampled(int binding, RID sampler, RID texture) {
-	return RD::Uniform(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, binding, Vector<RID>({ sampler, texture }));
-}
-} // namespace
-
-struct ScreenVolumetricCloud::Programs {
-	ScreenVolumetricCloudShaderRD march;
-	ScreenVolumetricCloudReprojectShaderRD temporal;
-	ScreenVolumetricCloudUpsampleShaderRD composite;
-	RID march_version, temporal_version, composite_version;
-	RID march_pipe, temporal_pipe, params, nearest;
-	HashMap<RD::FramebufferFormatID, RID> blend_pipes;
-
-	Programs() {
-		RD *rd = RD::get_singleton();
-		march.initialize(Vector<String>({ "" }));
-		temporal.initialize(Vector<String>({ "" }));
-		composite.initialize(Vector<String>({ "" }));
-		march_version = march.version_create();
-		temporal_version = temporal.version_create();
-		composite_version = composite.version_create();
-		march_pipe = rd->compute_pipeline_create(march.version_get_shader(march_version, 0));
-		temporal_pipe = rd->compute_pipeline_create(temporal.version_get_shader(temporal_version, 0));
-		params = rd->uniform_buffer_create(sizeof(CloudView));
-		nearest = rd->sampler_create(RD::SamplerState());
-	}
-	RID blend_pipeline(RD::FramebufferFormatID format) {
-		RID &pipe = blend_pipes[format];
-		if (pipe.is_valid()) return pipe;
-		RD *rd = RD::get_singleton();
-		RD::PipelineMultisampleState msaa;
-		msaa.sample_count = rd->framebuffer_format_get_texture_samples(format, 0);
-		RD::PipelineColorBlendState blend;
-		RD::PipelineColorBlendState::Attachment a;
-		a.enable_blend = true;
-		a.src_color_blend_factor = RD::BLEND_FACTOR_ONE;
-		a.dst_color_blend_factor = RD::BLEND_FACTOR_SRC_ALPHA;
-		a.write_a = false;
-		blend.attachments.push_back(a);
-		pipe = rd->render_pipeline_create(composite.version_get_shader(composite_version, 0), format, RD::INVALID_ID,
-				RD::RENDER_PRIMITIVE_TRIANGLES, RD::PipelineRasterizationState(), msaa, RD::PipelineDepthStencilState(), blend);
-		return pipe;
-	}
-	~Programs() {
-		march.version_free(march_version);
-		temporal.version_free(temporal_version);
-		composite.version_free(composite_version);
-		RD::get_singleton()->free_rid(params);
-		RD::get_singleton()->free_rid(nearest);
-	}
-};
+struct ScreenVolumetricCloud::Programs : HalfRes::HalfResAir<ScreenVolumetricCloudShaderRD, ScreenVolumetricCloudReprojectShaderRD> {};
 
 ScreenVolumetricCloud::~ScreenVolumetricCloud() {
 	if (programs) memdelete(programs);
@@ -75,76 +15,21 @@ ScreenVolumetricCloud::~ScreenVolumetricCloud() {
 
 void ScreenVolumetricCloud::render(const RenderDataRD *data, History &history, RID depth, RID framebuffer, float multiplier, uint64_t frame) {
 	if (!programs) programs = memnew(Programs);
-	auto &p = *programs;
-	RD *rd = RD::get_singleton();
-	auto *cache = UniformSetCacheRD::get_singleton();
-	const auto &rb = data->render_buffers;
-	const Size2i size = (rb->get_internal_size() + Size2i(1, 1)) / 2;
-	const StringName scope = SNAME("screen_cloud");
-	auto target = [&](StringName name, RD::DataFormat format) {
-		return rb->create_texture(scope, name, format, RD::TEXTURE_USAGE_STORAGE_BIT | RD::TEXTURE_USAGE_SAMPLING_BIT, RD::TEXTURE_SAMPLES_1, size);
-	};
-	const auto color = RD::DATA_FORMAT_R16G16B16A16_SFLOAT;
-	const auto meta = RD::DATA_FORMAT_R32G32B32A32_SFLOAT;
-	const RID current = target(SNAME("current"), color);
-	const RID filtered[] = { target(SNAME("even"), color), target(SNAME("odd"), color) };
-	const RID distances[] = { target(SNAME("depth_even"), meta), target(SNAME("depth_odd"), meta) };
-	const unsigned front = frame & 1;
 	const auto &field = HemioctCloudCache::field(data->environment);
 	const auto cfg = RendererEnvironmentStorage::get_singleton()->environment_get_cloud_plate(data->environment);
 	auto *ap = RendererRD::AerialPerspective::get_singleton();
 	const Vector4 spectral = ap->get_extinction_and_start(data->environment);
-	const Transform3D camera = data->scene_data->cam_transform;
-	const Projection projection = data->scene_data->get_cam_projection();
-	using M = RendererRD::MaterialStorage;
-	CloudView view{};
-	M::store_camera(projection.inverse(), view.inv_projection);
-	M::store_transform(camera, view.camera);
-	M::store_camera(history.view_projection, view.prev_view_proj);
-	for (int i = 0; i < 4; ++i) view.spectral[i] = spectral[i];
-	for (int i = 0; i < 3; ++i) view.previous_eye[i] = history.eye[i];
-	Vector2 wind(field.drift.x, field.drift.y);
-	for (int i = 0; i < 2; ++i) {
-		float delta = wind[i] - history.wind[i];
-		view.drift[i * 2] = (delta - 128.f * Math::round(delta / 128.f)) * 1000.f;
-	}
-	view.drift[3] = history.environment == data->environment && history.frame + 1 == frame;
-	view.settings[0] = multiplier;
-	view.settings[1] = ap->get_parameters().x;
-	view.settings[2] = cfg.wind.w == 2;
-	view.settings[3] = frame % 256;
-	rd->buffer_update(p.params, 0, sizeof(view), &view);
-	const RD::Uniform params(RD::UNIFORM_TYPE_UNIFORM_BUFFER, 8, p.params);
-	RID march_set = cache->get_cache(p.march.version_get_shader(p.march_version, 0), 0,
+	auto bind = [&](RID shader, RID current, RID meta, const RD::Uniform &params, RID nearest) {
+		using HalfRes::sampled;
+		return UniformSetCacheRD::get_singleton()->get_cache(shader, 0,
 			RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 0, current),
 			sampled(1, field.repeat, field.base), sampled(2, field.repeat, field.erosion),
 			sampled(3, field.repeat, field.weather), sampled(4, field.clamp, field.sky),
-			sampled(5, field.clamp, field.transmittance), sampled(6, p.nearest, depth),
+			sampled(5, field.clamp, field.transmittance), sampled(6, nearest, depth),
 			RD::Uniform(RD::UNIFORM_TYPE_UNIFORM_BUFFER, 7, field.params), params,
-			sampled(9, field.clamp, ap->get_texture(0)), RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 10, distances[front]));
-	RID temporal_set = cache->get_cache(p.temporal.version_get_shader(p.temporal_version, 0), 0,
-			RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 0, filtered[front]), sampled(1, p.nearest, current),
-			sampled(2, p.nearest, distances[front]), sampled(3, field.clamp, filtered[front ^ 1]),
-			sampled(4, p.nearest, distances[front ^ 1]), params);
-	RID composite_set = cache->get_cache(p.composite.version_get_shader(p.composite_version, 0), 0,
-			sampled(0, p.nearest, filtered[front]), sampled(1, p.nearest, distances[front]), sampled(2, p.nearest, depth), params);
-	RID pipe = p.blend_pipeline(rd->framebuffer_get_format(framebuffer));
-	static const bool profile = OS::get_singleton()->get_environment("ANGE_GPU_PASS_PROFILE") == "1";
-	if (profile) rd->capture_timestamp("ScreenVolumetricCloud/begin");
-	auto dispatch = [&](RID pipeline, RID set) {
-		auto list = rd->compute_list_begin();
-		rd->compute_list_bind_compute_pipeline(list, pipeline);
-		rd->compute_list_bind_uniform_set(list, set, 0);
-		rd->compute_list_dispatch_threads(list, size.x, size.y, 1);
-		rd->compute_list_end();
+			sampled(9, field.clamp, ap->get_texture(0)), RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 10, meta));
 	};
-	dispatch(p.march_pipe, march_set);
-	dispatch(p.temporal_pipe, temporal_set);
-	auto draw = rd->draw_list_begin(framebuffer, RD::DRAW_DEFAULT_ALL, {}, 1.f, 0, data->render_region);
-	rd->draw_list_bind_render_pipeline(draw, pipe);
-	rd->draw_list_bind_uniform_set(draw, composite_set, 0);
-	rd->draw_list_draw(draw, false, 1, 3);
-	rd->draw_list_end();
-	if (profile) rd->capture_timestamp("ScreenVolumetricCloud/end");
-	history = { projection * Projection(camera.affine_inverse()), camera.origin, wind, data->environment, frame };
+	programs->render(data, history, depth, framebuffer, multiplier, frame, SNAME("screen_cloud"),
+			"ScreenVolumetricCloud/begin", "ScreenVolumetricCloud/end", Vector2(field.drift.x, field.drift.y),
+			spectral, ap->get_parameters().x, cfg.wind.w == 2, nullptr, 0, bind);
 }

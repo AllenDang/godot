@@ -34,67 +34,38 @@ layout(set = 0, binding = 0) uniform sampler2D source_exposure;
 layout(set = 1, binding = 0) uniform sampler2D prev_luminance;
 #endif
 
+#ifdef FINAL_PASS
 layout(location = 0) out highp float luminance;
+#else
+layout(location = 0) out highp vec2 moments;
+#endif
 
 void main() {
-	ivec2 dest_pos = ivec2(uv_interp * settings.dest_size);
-	ivec2 src_pos = ivec2(uv_interp * settings.source_size);
-
-	ivec2 next_pos = (dest_pos + ivec2(1)) * settings.source_size / settings.dest_size;
-	next_pos = max(next_pos, src_pos + ivec2(1)); //so it at least reads one pixel
-
-	highp vec3 source_color = vec3(0.0);
+	// Disjoint integer footprints retain every row and column for odd resolutions.
+	ivec2 dst = ivec2(gl_FragCoord.xy);
+	ivec2 lo = dst * settings.source_size / settings.dest_size;
+	ivec2 hi = (dst + 1) * settings.source_size / settings.dest_size;
+	vec2 total = vec2(0);
+	for (int y = lo.y; y < hi.y; ++y) {
+		for (int x = lo.x; x < hi.x; ++x) {
+			ivec2 pixel = ivec2(x, y);
 #ifdef FIRST_PASS
-	// Source HDR texture is bound with linear filter; 2x2 bilinear taps cut full-res bandwidth by 75%.
-	highp vec2 inv_src = 1.0 / vec2(settings.source_size);
-	int w = next_pos.x - src_pos.x;
-	int h = next_pos.y - src_pos.y;
-	int x_end = src_pos.x + (w & ~1);
-	int y_end = src_pos.y + (h & ~1);
-	for (int i = src_pos.x; i < x_end; i += 2) {
-		for (int j = src_pos.y; j < y_end; j += 2) {
-			source_color += textureLod(source_exposure, vec2(float(i + 1), float(j + 1)) * inv_src, 0.0).rgb * 4.0;
-		}
-	}
-	if ((w & 1) != 0) {
-		for (int j = src_pos.y; j < y_end; j += 2) {
-			source_color += textureLod(source_exposure, vec2(float(x_end) + 0.5, float(j + 1)) * inv_src, 0.0).rgb * 2.0;
-		}
-	}
-	if ((h & 1) != 0) {
-		for (int i = src_pos.x; i < x_end; i += 2) {
-			source_color += textureLod(source_exposure, vec2(float(i + 1), float(y_end) + 0.5) * inv_src, 0.0).rgb * 2.0;
-		}
-	}
-	if (((w & 1) & (h & 1)) != 0) {
-		source_color += texelFetch(source_exposure, ivec2(x_end, y_end), 0).rgb;
-	}
+			vec3 rgb = texelFetch(source_exposure, pixel, 0).rgb * settings.luminance_multiplier;
+			float Y = dot(rgb, vec3(0.2126, 0.7152, 0.0722));
+			vec2 d = (vec2(pixel) + 0.5) / vec2(settings.source_size) - 0.5;
+			float weight = 0.35 + 0.65 * exp(-2.8 * dot(d, d));
+			// Bound isolated solar highlights without clipping the HDR scene.
+			total += vec2(log2(clamp(Y, 1e-6, 4096.0)), 1.0) * weight;
 #else
-	for (int i = src_pos.x; i < next_pos.x; i++) {
-		for (int j = src_pos.y; j < next_pos.y; j++) {
-			source_color += texelFetch(source_exposure, ivec2(i, j), 0).rgb;
+			total += texelFetch(source_exposure, pixel, 0).rg;
+#endif
 		}
 	}
-#endif
-
-	source_color /= float((next_pos.x - src_pos.x) * (next_pos.y - src_pos.y));
-
-#ifdef FIRST_PASS
-	luminance = max(source_color.r, max(source_color.g, source_color.b));
-
-	// This formula should be more "accurate" but gave an overexposed result when testing.
-	// Leaving it here so we can revisit it if we want.
-	// luminance = source_color.r * 0.21 + source_color.g * 0.71 + source_color.b * 0.07;
-#else
-	luminance = source_color.r;
-#endif
-
 #ifdef FINAL_PASS
-	// Obtain our target luminance
-	luminance = clamp(luminance, settings.min_luminance, settings.max_luminance);
-
-	// Now smooth to our transition
-	highp float prev_lum = texelFetch(prev_luminance, ivec2(0, 0), 0).r; //1 pixel previous luminance
-	luminance = prev_lum + (luminance - prev_lum) * clamp(settings.exposure_adjust, 0.0, 1.0);
+	float target = clamp(exp2(total.x / total.y), settings.min_luminance, settings.max_luminance);
+	float previous = texelFetch(prev_luminance, ivec2(0), 0).r;
+	luminance = previous > 0.0 ? exp2(mix(log2(previous), log2(max(target, 1e-6)), settings.exposure_adjust)) : target;
+#else
+	moments = total;
 #endif
 }

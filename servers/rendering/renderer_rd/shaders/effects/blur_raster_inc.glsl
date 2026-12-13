@@ -17,7 +17,7 @@ layout(push_constant, std430) uniform Blur {
 	float glow_hdr_scale; // 04 - 48
 
 	float glow_exposure; // 04 - 52
-	float glow_white; // 04 - 56
+	float auto_exposure_scale; // 04 - 56
 	float glow_luminance_cap; // 04 - 60
 	float luminance_multiplier; // 04 - 64
 }

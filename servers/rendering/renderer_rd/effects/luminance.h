@@ -77,7 +77,7 @@ private:
 		float exposure_adjust;
 		float min_luminance;
 		float max_luminance;
-		uint32_t pad1;
+		float luminance_multiplier;
 	};
 
 	struct LuminanceReduceFragment {
@@ -94,6 +94,8 @@ public:
 		bool prefer_raster_effects;
 
 	public:
+		Size2i source_size;
+		void allocate(Size2i p_size);
 		Vector<RID> reduce;
 		RID current;
 
@@ -105,7 +107,7 @@ public:
 
 	Ref<LuminanceBuffers> get_luminance_buffers(Ref<RenderSceneBuffersRD> p_render_buffers);
 	RID get_current_luminance_buffer(Ref<RenderSceneBuffersRD> p_render_buffers);
-	void luminance_reduction(RID p_source_texture, const Size2i p_source_size, Ref<LuminanceBuffers> p_luminance_buffers, float p_min_luminance, float p_max_luminance, float p_adjust, bool p_set = false);
+	void luminance_reduction(RID p_source_texture, const Size2i p_source_size, Ref<LuminanceBuffers> p_luminance_buffers, float p_min_luminance, float p_max_luminance, float p_adjust, bool p_set, float p_luminance_multiplier);
 
 	Luminance(bool p_prefer_raster_effects);
 	~Luminance();

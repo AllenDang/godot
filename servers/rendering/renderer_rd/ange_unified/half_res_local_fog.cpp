@@ -1,0 +1,54 @@
+#include "half_res_local_fog.h"
+
+#include "half_res_air_impl.h"
+#include "servers/rendering/renderer_rd/environment/hemioct_cloud_cache.h"
+#include "servers/rendering/renderer_rd/shaders/ange_unified/local_fog_march.glsl.gen.h"
+#include "servers/rendering/renderer_rd/shaders/ange_unified/local_fog_upsample.glsl.gen.h"
+#include "servers/rendering/renderer_rd/storage_rd/light_storage.h"
+#include "servers/rendering/renderer_rd/storage_rd/texture_storage.h"
+
+struct HalfResLocalFog::Programs : HalfRes::HalfResAir<LocalFogMarchShaderRD, LocalFogUpsampleShaderRD> {};
+
+HalfResLocalFog::~HalfResLocalFog() {
+	if (programs) memdelete(programs);
+}
+
+void HalfResLocalFog::render(const RenderDataRD *data, HalfResAirHistory &history, RID depth, RID framebuffer, float multiplier,
+		uint64_t frame, RID grid, RID volumes, RID terrain, const RendererSceneRenderImplementation::AngeUnifiedParamsUBO &lighting) {
+	if (!programs) programs = memnew(Programs);
+	struct {
+		uint32_t counts[4];
+		float zbin[4], rect[4], heights[4], cloud[4], origin[4];
+	} fog{};
+	memcpy(fog.counts, lighting.capsule_and_zbin_counts, sizeof(fog.counts));
+	fog.counts[0] = data->directional_light_count;
+	memcpy(fog.zbin, lighting.zbin_depth_params, sizeof(fog.zbin));
+	memcpy(fog.rect, lighting.fog_terrain_rect, sizeof(fog.rect));
+	memcpy(fog.heights, lighting.fog_terrain_heights, sizeof(fog.heights));
+	const int quality = int(fog.heights[2]);
+	fog.heights[2] = quality == 2 ? 16 : (quality == 1 ? 8 : 2);
+	const RID plate = RenderSceneDataRD::cloud_plate_resources(data->environment, fog.cloud, fog.origin);
+	auto *lights = RendererRD::LightStorage::get_singleton();
+	auto *materials = RendererRD::MaterialStorage::get_singleton();
+	const RID linear = materials->sampler_rd_get_default(RSE::CANVAS_ITEM_TEXTURE_FILTER_LINEAR, RSE::CANVAS_ITEM_TEXTURE_REPEAT_DISABLED);
+	const RID repeat = materials->sampler_rd_get_default(RSE::CANVAS_ITEM_TEXTURE_FILTER_LINEAR, RSE::CANVAS_ITEM_TEXTURE_REPEAT_ENABLED);
+	using Textures = RendererRD::TextureStorage;
+	const RID empty = Textures::get_singleton()->texture_rd_get_default(Textures::DEFAULT_RD_TEXTURE_DEPTH);
+	const RID csm = data->directional_light_count ? lights->directional_shadow_get_texture() : RID();
+	const RID atlas = data->shadow_atlas.is_valid() ? lights->shadow_atlas_get_texture(data->shadow_atlas) : RID();
+	auto bind = [&](RID shader, RID current, RID meta, const RD::Uniform &params, RID nearest) {
+		using HalfRes::sampled;
+		return UniformSetCacheRD::get_singleton()->get_cache(shader, 0,
+				RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 0, current),
+				RD::Uniform(RD::UNIFORM_TYPE_UNIFORM_BUFFER, 1, lights->get_directional_light_buffer()),
+				sampled(2, nearest, csm.is_valid() ? csm : empty), sampled(3, repeat, plate),
+				sampled(4, linear, terrain), sampled(5, repeat, HemioctCloudCache::erosion_texture()),
+				sampled(6, nearest, depth), RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 7, grid), params,
+				RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 9, volumes), RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 10, meta),
+				RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 11, lights->get_omni_light_buffer()),
+				RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 12, lights->get_spot_light_buffer()),
+				sampled(13, nearest, atlas.is_valid() ? atlas : empty));
+	};
+	programs->render(data, history, depth, framebuffer, multiplier, frame, SNAME("half_res_local_fog"),
+			"HalfResLocalFog/begin", "HalfResLocalFog/end", Vector2(), Vector4(), 0, false, &fog, sizeof(fog), bind);
+}

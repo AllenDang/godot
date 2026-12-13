@@ -41,6 +41,7 @@ vec3 lfv_point_source(uint tile, vec2 depth, vec3 pos, vec3 ray, float g) {
 				if (cone <= l.cone_angle) continue;
 				att *= 1.0 - pow(max((1.0 - cone) / max(1.0 - l.cone_angle, 1e-5), 0.0001), l.cone_attenuation);
 			}
+			att *= local_shadow(l, type == 1u, pos);
 			lit += l.color * (l.volumetric_fog_energy * att * fog_dual_hg(dot(ray, dir), g));
 		}
 	}

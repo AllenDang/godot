@@ -1083,13 +1083,6 @@ void main() {
 			use_native_hfog = true;
 		}
 
-#ifdef TILE_VOLUMETRIC_FOG
-		if ((tile_view_features & TILE_LOCAL_FOG_VOLUMES) != 0u) {
-			if (!use_native_hfog) native_hfog = air_from_fog(vec4(legacy_fog.rgb * legacy_fog.a / max(scene_data.emissive_exposure_normalization,1e-8),1.0-legacy_fog.a));
-			native_hfog = air_compose(native_local_fog(vertex),native_hfog);
-			use_native_hfog = true;
-		}
-#endif
 		if (use_native_hfog) {
 			vec3 fog_L = native_hfog.inscatter * scene_data.emissive_exposure_normalization / float(sc_luminance_multiplier());
 			out_rgb = out_rgb * native_hfog.transmittance + fog_L;
