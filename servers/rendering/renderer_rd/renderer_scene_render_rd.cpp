@@ -33,6 +33,7 @@
 #include "effects/bilateral_grid.h"
 #include "effects/combine_lut.h"
 #include "renderer_compositor_rd.h"
+#include "effects/lens_flare.h"
 #include "effects/motion_blur.h"
 #include "effects/exposure_histogram.h"
 
@@ -486,7 +487,6 @@ static void bind_combined_look(const Ref<RenderSceneBuffersRD> &rb, RID env, con
 	settings.intermediate = textures->render_target_get_composition_space(rb->get_render_target()) != display.color_space;
 	settings.encoded_lut = display.format == RD::DATA_FORMAT_MAX ? !textures->render_target_is_using_hdr(rb->get_render_target()) : !display.extended();
 	settings.sharpen = state.get("sharpen_strength", 0);
-	settings.halation = state.get("halation", 0);
 	settings.lens_dirt = state.get("lens_dirt", false);
 	settings.vignette = state.get("vignette", 0);
 	settings.ray_scale = projection.is_orthogonal() ? Vector2() : Vector2(1.0f / projection[0][0], 1.0f / projection[1][1]);
@@ -949,6 +949,40 @@ void RendererSceneRenderRD::_render_buffers_post_process_and_tonemap(const Rende
 
 		if (combine_lut && optical_effects) {
 			bind_combined_look(rb, p_render_data->environment, p_render_data->scene_data->cam_projection, tonemap);
+			tonemap.halation = optics.get("halation", 0);
+			if (tonemap.halation > 0) {
+				tonemap.halation_threshold = optics.get("halation_threshold", tonemap.halation_threshold);
+			}
+			if (bloom) {
+				tonemap.anamorphic_ratio = optics.get("anamorphic_ratio", 0);
+				tonemap.anamorphic_tint = optics.get("anamorphic_tint", tonemap.anamorphic_tint);
+			}
+			tonemap.lens_flare_intensity = optics.get("lens_flare_intensity", 0);
+			if (tonemap.lens_flare_intensity > 0) {
+				tonemap.lens_flare_threshold = optics.get("lens_flare_threshold", tonemap.lens_flare_threshold);
+				tonemap.ghost_dispersion = optics.get("lens_flare_ghost_dispersion", tonemap.ghost_dispersion);
+				tonemap.halo_radius = optics.get("lens_flare_halo_radius", tonemap.halo_radius);
+			}
+			tonemap.chromatic_aberration = optics.get("lens_chromatic_aberration", 0);
+			tonemap.lens_distortion = optics.get("lens_distortion", 0);
+			tonemap.film_grain_intensity = optics.get("film_grain_intensity", 0);
+			if (tonemap.film_grain_intensity > 0) {
+				tonemap.film_grain_size_px = optics.get("film_grain_size_px", tonemap.film_grain_size_px);
+				tonemap.film_grain_color_amount = optics.get("film_grain_color_amount", tonemap.film_grain_color_amount);
+			}
+			if (tonemap.needs_optical_textures()) {
+				if (!lens_flare) {
+					lens_flare = memnew(RendererRD::LensFlare);
+				}
+				if (!bloom && tonemap.lens_dirt && tonemap.lens_flare_intensity > 0) {
+					tonemap.glow_map = texture_storage->texture_get_rd_texture(environment_get_glow_map(p_render_data->environment));
+				}
+				const Vector3 fwd = p_render_data->scene_data->cam_transform.basis.get_column(2);
+				const float yaw = Math::atan2(fwd.x, fwd.z);
+				for (uint32_t eye = 0; eye < rb->get_view_count(); ++eye) {
+					lens_flare->process(rb, eye, get_color_slice(eye), yaw, tonemap);
+				}
+			}
 		}
 		tonemap.debanding_mode = RendererRD::ToneMapper::TonemapSettings::DebandingMode::DEBANDING_MODE_DISABLED;
 		if (rb->get_use_debanding()) {
@@ -2118,6 +2152,9 @@ RendererSceneRenderRD::~RendererSceneRenderRD() {
 		memdelete(smaa);
 	}
 	if (combine_lut) memdelete(combine_lut);
+	if (lens_flare) {
+		memdelete(lens_flare);
+	}
 	if (bilateral_grid) {
 		memdelete(bilateral_grid);
 	}

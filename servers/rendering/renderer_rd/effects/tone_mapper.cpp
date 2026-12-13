@@ -40,6 +40,7 @@ using namespace RendererRD;
 ToneMapper::ToneMapper(bool p_use_mobile_version) {
 	using_mobile_version = p_use_mobile_version;
 	if (using_mobile_version) {
+		cinema_ubo = RD::get_singleton()->uniform_buffer_create(sizeof(CinemaOpticsUBOData));
 		// Initialize tonemapper
 		Vector<String> tonemap_modes;
 		tonemap_modes.push_back("\n");
@@ -109,6 +110,7 @@ ToneMapper::ToneMapper(bool p_use_mobile_version) {
 
 ToneMapper::~ToneMapper() {
 	if (using_mobile_version) {
+		RD::get_singleton()->free_rid(cinema_ubo);
 		tonemap_mobile.shader.version_free(tonemap_mobile.shader_version);
 
 	} else {
@@ -249,7 +251,6 @@ void ToneMapper::tonemapper_mobile(RID p_source_color, RID p_dst_framebuffer, co
 	tonemap_mobile.push_constant.frame_index = uint32_t(RendererCompositorRD::get_singleton()->get_frame_number());
 	tonemap_mobile.push_constant.vignette = p_settings.vignette;
 	tonemap_mobile.push_constant.sharpen = p_settings.sharpen;
-	tonemap_mobile.push_constant.halation = p_settings.halation;
 	tonemap_mobile.push_constant.threshold = p_settings.threshold;
 	tonemap_mobile.push_constant.knee = p_settings.knee;
 	tonemap_mobile.push_constant.cap = p_settings.cap;
@@ -293,8 +294,24 @@ void ToneMapper::tonemapper_mobile(RID p_source_color, RID p_dst_framebuffer, co
 	spec_constant |= p_settings.sharpen > 0.0f ? TONEMAP_MOBILE_FLAG_USE_RCAS : 0;
 	spec_constant |= p_settings.mean.is_valid() ? TONEMAP_MOBILE_FLAG_USE_PHYSICAL_GLOW : 0;
 	spec_constant |= p_settings.local_grid[0].is_valid() ? TONEMAP_MOBILE_FLAG_USE_LOCAL_EXPOSURE : 0;
-	spec_constant |= (p_settings.halation > 0.0f || p_settings.lens_dirt) ? TONEMAP_MOBILE_FLAG_USE_LENS_EFFECTS : 0;
+	spec_constant |= p_settings.lens_dirt ? TONEMAP_MOBILE_FLAG_USE_LENS_EFFECTS : 0;
 	spec_constant |= ((p_settings.texture_size.x & 3) == 0 && (p_settings.texture_size.y & 3) == 0) ? TONEMAP_MOBILE_FLAG_USE_EVEN_GLOW_EXTENT : 0;
+
+	if (p_settings.needs_optical_textures() || p_settings.chromatic_aberration > 0 || Math::abs(p_settings.lens_distortion) > 1e-6f || p_settings.film_grain_intensity > 0) {
+		spec_constant |= TONEMAP_MOBILE_FLAG_USE_CINEMA_OPTICS;
+		const float aspect = float(p_settings.texture_size.x) / MAX(float(p_settings.texture_size.y), 1.0f);
+		const float r2_corner = 0.25f * (aspect * aspect + 1.0f);
+		const float k1 = p_settings.lens_distortion;
+		const float zoom = k1 > 0 ? 1.0f + k1 * r2_corner : 1.0f;
+		const Vector3 &tint = p_settings.anamorphic_tint;
+		CinemaOpticsUBOData data{
+			{ float(tint.x), float(tint.y), float(tint.z), p_settings.anamorphic_ratio },
+			{ p_settings.halation, p_settings.halation_threshold, p_settings.lens_flare_intensity, aspect },
+			{ p_settings.chromatic_aberration, k1, zoom, 0 },
+			{ p_settings.film_grain_intensity, p_settings.film_grain_size_px, p_settings.film_grain_color_amount, 0 }
+		};
+		RD::get_singleton()->buffer_update(cinema_ubo, 0, sizeof(data), &data);
+	}
 
 	int mode = p_settings.use_1d_color_correction ? TONEMAP_MOBILE_MODE_1D_LUT : TONEMAP_MOBILE_MODE_NORMAL;
 
@@ -340,12 +357,17 @@ void ToneMapper::tonemapper_mobile(RID p_source_color, RID p_dst_framebuffer, co
 	RD::Uniform mean(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 8, { default_sampler, p_settings.mean.is_valid() ? p_settings.mean : p_settings.glow_texture });
 	RD::Uniform narrow(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 9, { default_sampler, p_settings.narrow.is_valid() ? p_settings.narrow : p_settings.glow_texture });
 	RD::Uniform wide(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 10, { default_sampler, p_settings.wide.is_valid() ? p_settings.wide : p_settings.glow_texture });
+	RID black = TextureStorage::get_singleton()->texture_rd_get_default(p_settings.view_count > 1 ? TextureStorage::DEFAULT_RD_TEXTURE_2D_ARRAY_BLACK : TextureStorage::DEFAULT_RD_TEXTURE_BLACK);
+	RD::Uniform u_cinema_ubo(RD::UNIFORM_TYPE_UNIFORM_BUFFER, 12, cinema_ubo);
+	RD::Uniform u_halation(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 13, { default_sampler, p_settings.halation_tex.is_valid() ? p_settings.halation_tex : black });
+	RD::Uniform u_anamorphic(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 14, { default_sampler, p_settings.anamorphic_tex.is_valid() ? p_settings.anamorphic_tex : black });
+	RD::Uniform u_flare(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 15, { default_sampler, p_settings.lens_flare_tex.is_valid() ? p_settings.lens_flare_tex : black });
 	RID shader = tonemap_mobile.shader.version_get_shader(tonemap_mobile.shader_version, mode);
 	ERR_FAIL_COND(shader.is_null());
 
 	RD::DrawListID draw_list = RD::get_singleton()->draw_list_begin(p_dst_framebuffer, RD::DRAW_IGNORE_COLOR_ALL);
 	RD::get_singleton()->draw_list_bind_render_pipeline(draw_list, tonemap_mobile.pipelines[mode].get_render_pipeline(RD::INVALID_ID, RD::get_singleton()->framebuffer_get_format(p_dst_framebuffer), false, RD::get_singleton()->draw_list_get_current_pass(), spec_constant));
-	RD::get_singleton()->draw_list_bind_uniform_set(draw_list, uniform_set_cache->get_cache(shader, 0, u_source_color, u_glow_texture, u_glow_map, u_color_correction_texture, u_noise, u_exposure, grid0, grid1, mean, narrow, wide, u_combined), 0);
+	RD::get_singleton()->draw_list_bind_uniform_set(draw_list, uniform_set_cache->get_cache(shader, 0, u_source_color, u_glow_texture, u_glow_map, u_color_correction_texture, u_noise, u_exposure, grid0, grid1, mean, narrow, wide, u_combined, u_cinema_ubo, u_halation, u_anamorphic, u_flare), 0);
 	RD::get_singleton()->draw_list_set_push_constant(draw_list, &tonemap_mobile.push_constant, sizeof(TonemapPushConstantMobile));
 	RD::get_singleton()->draw_list_draw(draw_list, false, 1u, 3u);
 	RD::get_singleton()->draw_list_end();
@@ -451,7 +473,8 @@ void ToneMapper::tonemapper_subpass(RD::DrawListID p_subpass_draw_list, RID p_so
 	ERR_FAIL_COND(shader.is_null());
 
 	RD::get_singleton()->draw_list_bind_render_pipeline(p_subpass_draw_list, tonemap_mobile.pipelines[mode].get_render_pipeline(RD::INVALID_ID, p_dst_format_id, false, RD::get_singleton()->draw_list_get_current_pass(), spec_constant));
-	RD::get_singleton()->draw_list_bind_uniform_set(p_subpass_draw_list, uniform_set_cache->get_cache(shader, 0, u_source_color, u_glow_texture, u_glow_map, u_color_correction_texture, u_noise, u_combined), 0);
+	RD::Uniform u_cinema_ubo(RD::UNIFORM_TYPE_UNIFORM_BUFFER, 12, cinema_ubo);
+	RD::get_singleton()->draw_list_bind_uniform_set(p_subpass_draw_list, uniform_set_cache->get_cache(shader, 0, u_source_color, u_glow_texture, u_glow_map, u_color_correction_texture, u_noise, u_combined, u_cinema_ubo), 0);
 	RD::get_singleton()->draw_list_set_push_constant(p_subpass_draw_list, &tonemap_mobile.push_constant, sizeof(TonemapPushConstantMobile));
 	RD::get_singleton()->draw_list_draw(p_subpass_draw_list, false, 1u, 3u);
 }

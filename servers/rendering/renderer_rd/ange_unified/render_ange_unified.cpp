@@ -2154,7 +2154,10 @@ void RenderAngeUnified::_render_scene(RenderDataRD *p_render_data, const Color &
 	const bool screen_gi = quality.screen_ao || quality.screen_bounce || quality.screen_bent_normal ||
 			quality.world_bounce || world_voxels.wants_reflections(quality.world_reflections);
 	const Dictionary &post_state = RendererEnvironmentStorage::get_singleton()->environment_get_postfx_state(p_render_data->environment);
-	const bool post_neighborhood = motion_blur_active || bool(post_state.get("local", false)) || float(post_state.get("sharpen_strength", 0)) > 0;
+	const bool post_neighborhood = motion_blur_active || bool(post_state.get("local", false)) || float(post_state.get("sharpen_strength", 0)) > 0 ||
+			float(post_state.get("halation", 0)) > 0 || float(post_state.get("lens_flare_intensity", 0)) > 0 ||
+			float(post_state.get("lens_chromatic_aberration", 0)) > 0 || Math::abs(float(post_state.get("lens_distortion", 0))) > 1e-6f ||
+			float(post_state.get("film_grain_intensity", 0)) > 0;
 	// PowerVR (ImgTec) Vulkan drivers silently drop the final subpass color write when
 	// Tonemap is merged into the main render pass. Fall back to a separate post-process
 	// and tonemap pass on ImgTec, matching the FloraTileVis workaround.

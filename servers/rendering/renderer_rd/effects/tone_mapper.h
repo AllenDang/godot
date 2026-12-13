@@ -105,7 +105,8 @@ private:
 		TONEMAP_MOBILE_FLAG_USE_LOCAL_EXPOSURE = (1 << 22),
 		TONEMAP_MOBILE_FLAG_USE_LENS_EFFECTS = (1 << 23),
 		TONEMAP_MOBILE_FLAG_USE_EVEN_GLOW_EXTENT = (1 << 24),
-		TONEMAP_MOBILE_ADRENO_BUG = (1 << 25), // Needs to be last so we force the pipeline cache to specify specializations for all variants.
+		TONEMAP_MOBILE_FLAG_USE_CINEMA_OPTICS = (1 << 25),
+		TONEMAP_MOBILE_ADRENO_BUG = (1 << 26), // Needs to be last so we force the pipeline cache to specify specializations for all variants.
 	};
 
 	struct TonemapPushConstant {
@@ -149,7 +150,7 @@ private:
 		float vignette;
 		uint32_t lut_interpolation;
 		float ray_scale[2];
-		float sharpen, halation, threshold, knee, cap;
+		float sharpen, padding, threshold, knee, cap;
 		uint32_t optics; // 112
 		float local_highlight_contrast, local_shadow_contrast, local_detail_strength, local_pad; // 128
 	};
@@ -164,6 +165,15 @@ private:
 		RID shader_version;
 		PipelineCacheRD pipelines[TONEMAP_MODE_MAX];
 	} tonemap;
+
+	struct CinemaOpticsUBOData {
+		float anamorphic_tint_ratio[4];
+		float halation_flare[4];
+		float lens_optics[4];
+		float film_grain[4];
+	};
+	static_assert(sizeof(CinemaOpticsUBOData) == 64);
+	RID cinema_ubo;
 
 	struct TonemapMobile {
 		TonemapPushConstantMobile push_constant;
@@ -206,6 +216,16 @@ public:
 		float vignette = 0;
 		float sharpen = 0, halation = 0, threshold = 0, knee = 0, cap = 0;
 		bool lens_dirt = false;
+		float anamorphic_ratio = 0;
+		Vector3 anamorphic_tint = Vector3(0.45f, 0.72f, 1.0f);
+		float halation_threshold = 2;
+		float lens_flare_intensity = 0, lens_flare_threshold = 4, ghost_dispersion = 0.5f, halo_radius = 0.55f;
+		float chromatic_aberration = 0, lens_distortion = 0;
+		float film_grain_intensity = 0, film_grain_size_px = 1.25f, film_grain_color_amount = 0.35f;
+		RID halation_tex, anamorphic_tex, lens_flare_tex;
+		bool needs_optical_textures() const {
+			return halation > 0 || anamorphic_ratio > 0 || lens_flare_intensity > 0;
+		}
 		RID mean, narrow, wide, local_grid[2];
 		float local_highlight_contrast = 0.60f;
 		float local_shadow_contrast = 0.60f;

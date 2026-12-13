@@ -58,6 +58,7 @@ namespace RendererRD { class CombineLUT; class ExposureHistogram; }
 
 namespace RendererRD {
 class MotionBlur;
+class LensFlare;
 class BilateralGrid;
 }
 
@@ -77,6 +78,7 @@ protected:
 	RendererRD::CombineLUT *combine_lut = nullptr;
 	RendererRD::ToneMapper *tone_mapper = nullptr;
 	RendererRD::FSR *fsr = nullptr;
+	RendererRD::LensFlare *lens_flare = nullptr;
 	RendererRD::MotionBlur *motion_blur = nullptr;
 	RendererRD::MobileTAAU *mobile_taau = nullptr;
 	RendererRD::VRS *vrs = nullptr;
