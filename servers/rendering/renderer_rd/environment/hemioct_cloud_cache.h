@@ -4,12 +4,17 @@
 
 #include "core/math/color.h"
 #include "core/math/vector3.h"
+#include "core/math/vector4.h"
 #include "core/templates/rid.h"
 
-// Environment-local directional radiance and transmittance. Noise and the default
-// envelope are immutable RD textures shared by all active cloud environments.
+// Environment-local directional radiance and transmittance. Noise volumes are immutable RD textures shared by all active cloud environments.
 namespace HemioctCloudCache {
-float thickness(float base_m);
+struct Field {
+	RID params, base, erosion, weather, sky, transmittance, repeat, clamp;
+	Vector4 drift;
+};
+const Field &field(RID env);
+RID shadow(RID env, float *control = nullptr, float *origin = nullptr);
 void update(RID env, const Transform3D &camera, const Vector3 &sun, const Color &light, float energy, double time, uint64_t frame);
 void release(RID env);
 void shutdown();

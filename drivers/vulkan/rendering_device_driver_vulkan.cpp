@@ -6208,7 +6208,11 @@ RDD::PipelineID RenderingDeviceDriverVulkan::render_pipeline_create(
 #if RESPV_DONT_REMOVE_DEAD_CODE
 				respv_options.removeDeadCode = false;
 #endif
-				if (respv::Optimizer::run(shader_info->respv_stage_shaders[i], respv_spec_constants.ptr(), respv_spec_constants.size(), respv_optimized_data, respv_options)) {
+				// Inlining PCSS and local fog can make a specialized tile module larger
+				// than the Adreno 730 compiler accepts. Keep the compact module and
+				// Vulkan specialization constants when inlining exceeds its budget.
+				if (respv::Optimizer::run(shader_info->respv_stage_shaders[i], respv_spec_constants.ptr(), respv_spec_constants.size(), respv_optimized_data, respv_options) &&
+						(respv_optimized_data.size() < 286 * 1024 || !shader_info->name.begins_with("TileLightingPassShaderRD:"))) {
 #if RESPV_VERBOSE
 					String spec_constants;
 					for (uint32_t j = 0; j < p_specialization_constants.size(); j++) {

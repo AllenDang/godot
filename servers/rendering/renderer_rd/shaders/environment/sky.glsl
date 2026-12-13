@@ -92,6 +92,7 @@ layout(set = 0, binding = 2, std140) uniform SkySceneData {
 	vec4 height_fog_fallback;
 	vec4 height_fog_radiance;
 	vec4 fog_grid, fog_terrain, fog_heights, fog_cloud, fog_origin, fog_depth;
+	vec4 cirrus_drift;
 	vec4 physical_sky_view;
 }
 sky_scene_data;
@@ -116,9 +117,13 @@ layout(set = 1, binding = 0, std140) uniform MaterialUniforms {
 #endif
 
 layout(set = 2, binding = 0) uniform texture2D radiance;
-layout(set=2,binding=6) uniform texture2D cloud_cache_octmap;
-#define CLOUD_SAMPLE(uv) textureLod(sampler2D(cloud_cache_octmap, SAMPLER_LINEAR_CLAMP), uv, 0.0)
-#define CLOUD_SIZE textureSize(sampler2D(cloud_cache_octmap, SAMPLER_LINEAR_CLAMP), 0)
+layout(set=2,binding=17) uniform texture2D cloud_cache_octmap;
+layout(set=2,binding=18) uniform texture2D cirrus_weather;
+#define CIRRUS_MAP sampler2D(cirrus_weather, SAMPLER_LINEAR_REPEAT)
+#include "../cloud_cirrus_inc.glsl"
+layout(set=2,binding=6) uniform texture2D cloud_optical_map;
+#define CLOUD_SAMPLE(uv) textureLod(sampler2D(cloud_optical_map, SAMPLER_LINEAR_CLAMP), uv, 0.0)
+#define CLOUD_SIZE textureSize(sampler2D(cloud_optical_map, SAMPLER_LINEAR_CLAMP), 0)
 #include "../directional_cloud_shadow_inc.glsl"
 #undef CLOUD_SIZE
 #undef CLOUD_SAMPLE
@@ -404,9 +409,22 @@ void main() {
 #CODE : SKY
 	}
 
+#ifndef USE_CUBEMAP_PASS
+	if (sky_scene_data.dynamic_clouds == 2u) {
+		// The foreground deck is drawn against hardware depth after opaque rendering.
+		float altitude = height_fog_origin.y * 0.001;
+		float d = cloud_sphere(vec3(0,altitude,0),height_fog_world_ray,6360.0,9.8).y;
+		if (d > 0.0 && altitude < 9.8 && height_fog_world_ray.y > 0.0) {
+			vec2 world = height_fog_origin.xz * 0.001 + d * height_fog_world_ray.xz;
+			float tau = cirrus(world,sky_scene_data.cirrus_drift) * min(2.0,d*0.075);
+			vec3 upper = color;
+			if (sky_scene_data.directional_light_count > 0u)
+				upper += directional_lights.data[0].color_size.rgb * directional_lights.data[0].direction_energy.w * 0.35;
+			color = mix(upper,color,exp(-tau));
+		}
+	} else
+#endif
 	if (sky_scene_data.dynamic_clouds != 0u && height_fog_world_ray.y > -.087155743) {
-		// Shared by USE_CUBEMAP_PASS and the screen. Cloud RGB already
-		// includes the foreground air and alpha is remaining transmittance.
 		vec4 cloud = textureLod(sampler2D(cloud_cache_octmap, SAMPLER_LINEAR_CLAMP), cloud_hemi_encode(height_fog_world_ray), 0.0);
 		color = color * clamp(cloud.a, 0.0, 1.0) + cloud.rgb;
 	}

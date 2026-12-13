@@ -1315,7 +1315,7 @@ public:
 
 	// Fog
 	PASS5(environment_set_sky_artistic_grading, RID, Vector3, Vector3, Vector3, float)
-	PASS5(environment_set_dynamic_clouds, RID, int, RID, Vector4, Vector4)
+	PASS7(environment_set_dynamic_clouds, RID, int, RID, Vector4, Vector4, Vector2, Vector3)
 	PASS5(environment_set_volumetric_light_mode, RID, int, float, float, Vector3)
 	PASS2(environment_set_height_fog_state, RID, const Dictionary &)
 	PASS1RC(Dictionary, environment_get_height_fog_state, RID)

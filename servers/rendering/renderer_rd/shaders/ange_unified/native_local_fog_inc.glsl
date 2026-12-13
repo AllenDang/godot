@@ -8,7 +8,7 @@
 #undef LFV_SHADOW
 #undef LFV_SUN
 
-vec3 native_near_origin(vec3 vertex) {
+vec3 native_near_origin(const vec3 vertex) {
 	vec3 origin = scene_data.height_fog_view.x > 0.0 ? vec3(vertex.xy, 0.0) : vec3(0);
 #ifdef USE_MULTIVIEW
 	origin += scene_data.eye_offset[ViewIndex].xyz;
@@ -17,7 +17,7 @@ vec3 native_near_origin(vec3 vertex) {
 }
 
 #ifdef LFV_TRANSMITTANCE_ONLY
-float native_local_fog_transmittance(vec3 vertex) {
+float native_local_fog_transmittance(const vec3 vertex) {
 #else
 AirSegment native_local_fog(vec3 vertex) {
 #endif
@@ -44,7 +44,7 @@ AirSegment native_local_fog(vec3 vertex) {
 #undef SHAFT_SIZE
 #undef SHAFT_TEX
 
-AirSegment native_near_fog(vec3 vertex) {
+AirSegment native_near_fog(const vec3 vertex) {
 	vec2 uv = gl_FragCoord.xy * scene_data.screen_pixel_size;
 	vec3 origin = native_near_origin(vertex);
 	float distance_m = length(vertex - origin);

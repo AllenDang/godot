@@ -31,6 +31,7 @@
 #pragma once
 
 #include "physical_atmosphere_lut.h"
+#include "servers/rendering/renderer_rd/shaders/environment/terrain_max_height.glsl.gen.h"
 
 #include "core/templates/hash_map.h"
 #include "core/templates/hash_set.h"
@@ -48,8 +49,9 @@ public:
 		GDCLASS(View, RenderBufferCustomDataRD);
 
 	public:
-		bool high = false;
+		int width = 32;
 		RID volumes[2];
+		RID terrain_source, terrain_mips;
 		RID uniform_buffers[6];
 		int uniform_cursor = 0;
 		RID environment;
@@ -85,7 +87,7 @@ private:
 		uint64_t medium_buffer_revision = 0;
 		uint64_t revision = 0;
 		int64_t generation = 0;
-		bool high = false;
+		int width = 32;
 		bool enabled = false;
 		int debug = 0;
 		String state = "DISABLED";
@@ -99,6 +101,9 @@ private:
 	RID shader;
 	RID pipeline;
 	RID terrain_pipeline;
+	TerrainMaxHeightShaderRD max_program;
+	RID max_pipeline, max_shader, max_version;
+	void update_height_mips(View &view, RID terrain);
 	RID sampler;
 	String shader_error;
 	uint64_t serial = 0;

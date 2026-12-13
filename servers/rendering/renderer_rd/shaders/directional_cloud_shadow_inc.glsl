@@ -2,17 +2,21 @@
 // depth as the visible sky. The source is a repeating, linear-filtered sRGB view.
 #include "hemioct_cloud_inc.glsl"
 
-float unified_plate_transmittance(vec3 world_pos, vec3 sun_dir, vec4 control, vec4 origin) {
-	if (control.x == 0.0 || control.z <= 0.0 || sun_dir.y <= 0.02) return 1.0;
+float unified_plate_transmittance(const vec3 world_pos, const vec3 sun_dir, const vec4 control, const vec4 origin) {
+	if (control.x == 0.0 || control.z <= 0.0) return 1.0;
 	if (control.x == 2.0) {
-		vec3 w=(world_pos-vec3(origin.x,0,origin.z))*.001;
-		vec2 shell=cloud_sphere(w,sun_dir,origin.w,control.y*.001);
-		if(shell.y <= 0.) return 1.;
-		vec3 ray=normalize(w+sun_dir*shell.y-vec3(0,origin.y*.001,0));
+		// T is horizontal. Reconstruct B from its vertical component and L.y.
+		vec3 t = vec3(control.y, 0, control.w);
+		vec3 b = vec3(t.z * origin.x, origin.y, -t.x * origin.x);
+		vec2 uv = vec2(dot(t, world_pos), dot(b, world_pos)) * 0.0001 + origin.zw;
+		if (any(greaterThan(abs(uv - 0.5), vec2(0.5)))) return 1.0;
 		vec2 edge = 0.5 / vec2(CLOUD_SIZE);
-		float T = CLOUD_SAMPLE(clamp(cloud_hemi_encode(ray), edge, 1.0 - edge)).a;
-		return mix(1.0,T,control.z*smoothstep(.02,.12,sun_dir.y));
+		vec2 optical = CLOUD_SAMPLE(clamp(uv, edge, 1.0-edge)).rg;
+		// Reversed smoothstep edges are undefined in GLSL.
+		float below = 1.0 - smoothstep(optical.y - 120.0, optical.y + 180.0, world_pos.y);
+		return exp(-optical.x * control.z * below);
 	}
+	if (sun_dir.y <= 0.02) return 1.0;
 	vec3 relative = world_pos - origin.xyz;
 	if (relative.y >= control.y) return 1.0;
 	vec2 deck = relative.xz + sun_dir.xz * ((control.y - relative.y) / sun_dir.y);

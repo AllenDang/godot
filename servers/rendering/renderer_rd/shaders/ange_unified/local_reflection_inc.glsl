@@ -1,6 +1,6 @@
 // The atlas is ordered by decreasing probe size. Apply smaller volumes first.
 // RGB is premultiplied radiance, alpha is the covered fraction of the environment.
-void ange_accumulate_reflection(uint index, vec3 vertex, vec3 direction, float lod, inout vec4 result) {
+void ange_accumulate_reflection(const uint index, const vec3 vertex, const vec3 direction, const float lod, inout vec4 result) {
 	vec3 extents = reflections.data[index].box_extents;
 	vec3 pos = (reflections.data[index].local_matrix * vec4(vertex, 1.0)).xyz;
 	vec3 clearance = extents - abs(pos);
@@ -34,7 +34,7 @@ void ange_accumulate_reflection(uint index, vec3 vertex, vec3 direction, float l
 #if !defined(MODE_VOXEL_CAPTURE) && (!defined(ANGE_TILE_LIGHTING_PASS) || defined(TILE_WORLD_REFLECTIONS_ENABLED))
 // Interpolate radiosity only across the same coplanar material. Neighboring
 // sheets, different emissive surfaces and hard corners keep their own values.
-vec3 ange_surface_radiance(ivec3 cell, int face, uvec2 material, vec3 hit, vec3 hit_normal) {
+vec3 ange_surface_radiance(ivec3 cell, const int face, const uvec2 material, vec3 hit, const vec3 hit_normal) {
 	int axis = face / 2;
 	int u = (axis + 1) % 3;
 	int v = (axis + 2) % 3;
@@ -69,7 +69,7 @@ vec3 ange_surface_radiance(ivec3 cell, int face, uvec2 material, vec3 hit, vec3 
 
 // Color and depth come from the same previous-camera footprint in the M1
 // pyramid. Use only matte world hits and retain current-frame radiance.
-vec3 ange_refine_surface_radiance(vec3 hit, vec3 normal, vec3 radiance) {
+vec3 ange_refine_surface_radiance(const vec3 hit, const vec3 normal, const vec3 radiance) {
 	vec3 to_camera = ange_unified.prev_camera_origin_ortho.w > 0.5 ? -ange_unified.prev_view_depth_row.xyz : ange_unified.prev_camera_origin_ortho.xyz - hit;
 	if (dot(normal, to_camera) <= 0.0) {
 		return radiance;
@@ -126,7 +126,7 @@ vec3 ange_refine_surface_radiance(vec3 hit, vec3 normal, vec3 radiance) {
 // Fill the uncovered part of a glossy reflection with the first world-space
 // surface it sees. The light cache contains emission, direct and bounced light.
 // An escaped ray retains the normal environment lookup.
-void ange_reflect_world(vec3 world_pos, vec3 normal, vec3 direction, float roughness, float reflectance, float material_visibility, vec4 broad_surface, inout vec4 local) {
+void ange_reflect_world(const vec3 world_pos, const vec3 normal, const vec3 direction, const float roughness, const float reflectance, const float material_visibility, const vec4 broad_surface, inout vec4 local) {
 #if !defined(MODE_VOXEL_CAPTURE) && (!defined(ANGE_TILE_LIGHTING_PASS) || defined(TILE_WORLD_REFLECTIONS_ENABLED))
 	if (local.a >= 1.0 || ange_unified.gi_cascade_scroll_offset[0].y < 0.5) {
 		return;

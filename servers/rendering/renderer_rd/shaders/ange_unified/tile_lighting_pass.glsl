@@ -57,21 +57,21 @@ void main() {
 
 layout(early_fragment_tests) in;
 
-vec3 ange_inv_view_point(vec3 p) {
+vec3 ange_inv_view_point(const vec3 p) {
 	vec4 r0 = scene_data.inv_view_matrix[0];
 	vec4 r1 = scene_data.inv_view_matrix[1];
 	vec4 r2 = scene_data.inv_view_matrix[2];
 	return vec3(dot(r0.xyz, p) + r0.w, dot(r1.xyz, p) + r1.w, dot(r2.xyz, p) + r2.w);
 }
 
-vec3 ange_inv_view_dir(vec3 d) {
+vec3 ange_inv_view_dir(const vec3 d) {
 	return vec3(
 			dot(scene_data.inv_view_matrix[0].xyz, d),
 			dot(scene_data.inv_view_matrix[1].xyz, d),
 			dot(scene_data.inv_view_matrix[2].xyz, d));
 }
 
-vec3 ange_view_dir(vec3 d) {
+vec3 ange_view_dir(const vec3 d) {
 	return vec3(
 			dot(scene_data.view_matrix[0].xyz, d),
 			dot(scene_data.view_matrix[1].xyz, d),
@@ -91,24 +91,24 @@ layout(input_attachment_index = 3, set = 2, binding = 3) uniform subpassInput gb
 
 layout(location = 0) out vec4 frag_lighting;
 
-float ange_d_ggx(float ndoth, float alpha) {
+float ange_d_ggx(const float ndoth, const float alpha) {
 	float a = ndoth * alpha;
 	float denom = max(1.0 - ndoth * ndoth + a * a, 1e-6);
 	float k = alpha / denom;
 	return min(k * k * (1.0 / M_PI), 65000.0);
 }
 
-float ange_v_ggx_hammon(float ndotl, float ndotv, float alpha) {
+float ange_v_ggx_hammon(const float ndotl, const float ndotv, const float alpha) {
 	return clamp(0.5 / max(mix(2.0 * ndotl * ndotv, ndotl + ndotv, alpha), 1e-4), 0.0, 65000.0);
 }
 
-float ange_schlick5(float u) {
+float ange_schlick5(const float u) {
 	float m = clamp(1.0 - u, 0.0, 1.0);
 	float m2 = m * m;
 	return m2 * m2 * m;
 }
 
-float ange_omni_attenuation_sq(float dist_sq, float dist, float inv_range, float decay) {
+float ange_omni_attenuation_sq(const float dist_sq, const float dist, const float inv_range, const float decay) {
 	float nd2 = dist_sq * (inv_range * inv_range);
 	float nd = max(1.0 - nd2 * nd2, 0.0);
 	nd *= nd;
@@ -116,13 +116,13 @@ float ange_omni_attenuation_sq(float dist_sq, float dist, float inv_range, float
 	return nd * falloff;
 }
 
-float ange_omni_attenuation(float dist, float inv_range, float decay) {
+float ange_omni_attenuation(const float dist, const float inv_range, const float decay) {
 	return ange_omni_attenuation_sq(dist * dist, dist, inv_range, decay);
 }
 
 // Reversed-Z depth is affine in projected UV on a planar receiver. Project its
 // geometric normal into the two transverse axes of the square spotlight frustum.
-vec2 ange_spot_depth_gradient(uint idx, vec3 normal, vec3 receiver_from_light, float distance_to_light, float cone_cos) {
+vec2 ange_spot_depth_gradient(const uint idx, const vec3 normal, const vec3 receiver_from_light, const float distance_to_light, const float cone_cos) {
 	mat4 projection = spot_lights.data[idx].shadow_matrix;
 	vec4 projected_normal = projection * vec4(normal, 0.0);
 	float clip_z_at_light = (projection * vec4(spot_lights.data[idx].position, 1.0)).z + spot_lights.data[idx].shadow_bias;
@@ -136,7 +136,7 @@ vec2 ange_spot_depth_gradient(uint idx, vec3 normal, vec3 receiver_from_light, f
 	return (projected_normal.xy - 0.5 * projected_normal.ww) * (clip_z_at_light * inv_focal_sq * inv_distance) / spot_lights.data[idx].atlas_rect.zw;
 }
 
-float ange_sample_local_pcf(texture2D shadow_tex, vec2 filter_scale, vec3 coord, vec2 depth_gradient, vec4 rect, float frame_cnt) {
+float ange_sample_local_pcf(texture2D shadow_tex, const vec2 filter_scale, const vec3 coord, const vec2 depth_gradient, const vec4 rect, const float frame_cnt) {
 	vec2 texel = scene_data.shadow_atlas_pixel_size;
 	vec2 lower = rect.xy + 0.5 * texel;
 	vec2 upper = rect.xy + rect.zw - 0.5 * texel;
@@ -159,7 +159,7 @@ float ange_sample_local_pcf(texture2D shadow_tex, vec2 filter_scale, vec3 coord,
 	return sum / float(samples);
 }
 
-float ange_sample_omni_dp_pcf(texture2D shadow_tex, float blur_scale, vec2 coord, vec4 uv_rect, vec2 flip_offset, float depth, float frame_cnt) {
+float ange_sample_omni_dp_pcf(texture2D shadow_tex, const float blur_scale, const vec2 coord, const vec4 uv_rect, const vec2 flip_offset, const float depth, const float frame_cnt) {
 	uint samples = sc_soft_shadow_samples();
 	if (samples == 0u) {
 		vec2 pos = uv_rect.xy + (coord * 0.5 + 0.5) * uv_rect.zw;
@@ -191,7 +191,7 @@ float ange_sample_omni_dp_pcf(texture2D shadow_tex, float blur_scale, vec2 coord
 
 // 6-Step Micro-Range Screen-Space Contact Shadows (SSCS):
 // Seals <4.5cm shadow-map normal-bias Peter-Panning gaps at object bases without casting staircase bands!
-float ange_eval_screen_contact_shadow(vec4 prev_clip_pos, vec3 world_geo_n, vec4 clip_dir, float view_dist, float frame_cnt) {
+float ange_eval_screen_contact_shadow(const vec4 prev_clip_pos, const vec3 world_geo_n, const vec4 clip_dir, const float view_dist, const float frame_cnt) {
 	if ((tile_view_features & TILE_CONTACT_SHADOWS) == 0u || ange_lighting_disabled(ANGE_NO_CONTACT_SHADOW) || ange_unified.gi_sky_ambient_ground.w <= 0.5 || view_dist >= 20.0 || abs(projection_matrix[2][3]) < 0.5) {
 		return 1.0;
 	}
@@ -239,30 +239,30 @@ float ange_eval_screen_contact_shadow(vec4 prev_clip_pos, vec3 world_geo_n, vec4
 }
 
 void ange_eval_direct_brdf(
-		vec3 N,
-		vec3 V,
-		vec3 L,
-		float size_A,
-		vec3 light_radiance,
-		float attenuation,
-		float specular_amount,
-		uint shading_model,
-		vec3 albedo,
-		float roughness,
-		float r_clamped,
-		float alpha,
-		float metallic,
-		vec3 f0,
-		float f90,
-		float ndotv,
-		float fdv_s5,
+		const vec3 N,
+		const vec3 V,
+		const vec3 L,
+		const float size_A,
+		const vec3 light_radiance,
+		const float attenuation,
+		const float specular_amount,
+		const uint shading_model,
+		const vec3 albedo,
+		const float roughness,
+		const float r_clamped,
+		const float alpha,
+		const float metallic,
+		const vec3 f0,
+		const float f90,
+		const float ndotv,
+		const float fdv_s5,
 		inout vec2 r_kc_ev_clamped,
 		inout bool r_have_kc_ev,
 		inout vec3 r_kc_prefactor,
 		inout bool r_have_kc_prefactor,
-		float param_b,
-		float param_g,
-		float param_b2,
+		const float param_b,
+		const float param_g,
+		const float param_b2,
 		inout vec3 r_diffuse,
 		inout vec3 r_specular) {
 	if (attenuation <= 1e-5) {
@@ -373,7 +373,7 @@ void ange_eval_direct_brdf(
 	}
 }
 
-vec4 ange_legacy_fog_process(vec3 vertex) {
+vec4 ange_legacy_fog_process(const vec3 vertex) {
 	vec3 fog_color = scene_data.fog_light_color;
 	if (sc_use_fog_aerial_perspective()) {
 		vec3 cube_view = scene_data.radiance_inverse_xform * vertex;

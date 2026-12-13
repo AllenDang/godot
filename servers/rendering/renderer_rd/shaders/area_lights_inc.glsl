@@ -3,14 +3,14 @@
 #define M_PI 3.14159265359
 #define M_TAU 6.28318530718
 
-float acos_approx(float p_x) {
+float acos_approx(const float p_x) {
 	float x = abs(p_x);
 	float res = -0.156583f * x + (M_PI / 2.0);
 	res *= sqrt(1.0f - x);
 	return (p_x >= 0) ? res : M_PI - res;
 }
 
-vec3 fetch_ltc_lod(vec2 uv, vec4 texture_rect, float lod, float max_mipmap, texture2D area_light_atlas, sampler texture_sampler) {
+vec3 fetch_ltc_lod(const vec2 uv, vec4 texture_rect, const float lod, const float max_mipmap, texture2D area_light_atlas, sampler texture_sampler) {
 	float low = min(max(floor(lod), 0.0), max_mipmap - 1.0);
 	float high = min(max(floor(lod + 1.0), 1.0), max_mipmap);
 	vec2 sample_pos = texture_rect.xy + clamp(uv, 0.0, 1.0) * texture_rect.zw; // take border into account
@@ -22,7 +22,7 @@ vec3 fetch_ltc_lod(vec2 uv, vec4 texture_rect, float lod, float max_mipmap, text
 	return sample_col.rgb * sample_col.a; // premultiply alpha channel
 }
 
-vec3 integrate_edge_hill(vec3 p0, vec3 p1) {
+vec3 integrate_edge_hill(const vec3 p0, const vec3 p1) {
 	// Approximation suggested by Hill and Heitz, calculating the integral of the spherical cosine distribution over the line between p0 and p1.
 	// Runs faster than the exact formula of Baum et al. (1989).
 	float cosTheta = dot(p0, p1);
@@ -39,7 +39,7 @@ vec3 integrate_edge_hill(vec3 p0, vec3 p1) {
 	return theta_sintheta * cross(p0, p1);
 }
 
-float integrate_edge(vec3 p_proj0, vec3 p_proj1, vec3 p0, vec3 p1) {
+float integrate_edge(const vec3 p_proj0, const vec3 p_proj1, const vec3 p0, const vec3 p1) {
 	float epsilon = 0.00001;
 	bool opposite_sides = dot(p_proj0, p_proj1) < -1.0 + epsilon;
 	if (opposite_sides) {
@@ -93,7 +93,7 @@ float integrate_edge(vec3 p_proj0, vec3 p_proj1, vec3 p0, vec3 p1) {
 	}
 }
 
-vec3 fetch_ltc_filtered_texture_with_form_factor(vec4 texture_rect, vec3 L[4], float max_mipmap, texture2D area_light_atlas, sampler texture_sampler) {
+vec3 fetch_ltc_filtered_texture_with_form_factor(vec4 texture_rect, const vec3 L[4], const float max_mipmap, texture2D area_light_atlas, sampler texture_sampler) {
 	vec3 L0 = normalize(L[0]);
 	vec3 L1 = normalize(L[1]);
 	vec3 L2 = normalize(L[2]);
@@ -134,7 +134,7 @@ vec3 fetch_ltc_filtered_texture_with_form_factor(vec4 texture_rect, vec3 L[4], f
 }
 
 // Form factor function for area light, taken from Urena, Fajardo, et.al. (2013): An Area-Preserving Parametrization for Spherical Rectangles
-float quad_solid_angle(vec3 L[4]) {
+float quad_solid_angle(const vec3 L[4]) {
 	// The solid angle of a spherical rectangle is the difference of the sum of its angles
 	// and the sum of the angles of a plane rectangle (2*PI)
 	vec3 c1 = cross(L[0], L[1]);
@@ -156,95 +156,22 @@ float quad_solid_angle(vec3 L[4]) {
 }
 
 void clip_quad_to_horizon(inout vec3 L[5], out int vertex_count) {
-	// detect clipping config
-	int config = 0;
-	if (L[0].y > 0.0) {
-		config += 1;
-	}
-	if (L[1].y > 0.0) {
-		config += 2;
-	}
-	if (L[2].y > 0.0) {
-		config += 4;
-	}
-	if (L[3].y > 0.0) {
-		config += 8;
-	}
-
-	// clip
+	// Clip the convex quad against y=0. Each crossing contributes one
+	// homogeneous intersection. A single plane adds at most one vertex.
+	vec3 source[4] = vec3[](L[0], L[1], L[2], L[3]);
 	vertex_count = 0;
-
-	if (config == 0) {
-		// clip all
-	} else if (config == 1) { // V1 clip V2 V3 V4
-		vertex_count = 3;
-		L[1] = -L[1].y * L[0] + L[0].y * L[1];
-		L[2] = -L[3].y * L[0] + L[0].y * L[3];
-	} else if (config == 2) { // V2 clip V1 V3 V4
-		vertex_count = 3;
-		L[0] = -L[0].y * L[1] + L[1].y * L[0];
-		L[2] = -L[2].y * L[1] + L[1].y * L[2];
-	} else if (config == 3) { // V1 V2 clip V3 V4
-		vertex_count = 4;
-		L[2] = -L[2].y * L[1] + L[1].y * L[2];
-		L[3] = -L[3].y * L[0] + L[0].y * L[3];
-	} else if (config == 4) { // V3 clip V1 V2 V4
-		vertex_count = 3;
-		L[0] = -L[3].y * L[2] + L[2].y * L[3];
-		L[1] = -L[1].y * L[2] + L[2].y * L[1];
-	} else if (config == 5) { // V1 V3 clip V2 V4) impossible
-		vertex_count = 0;
-	} else if (config == 6) { // V2 V3 clip V1 V4
-		vertex_count = 4;
-		L[0] = -L[0].y * L[1] + L[1].y * L[0];
-		L[3] = -L[3].y * L[2] + L[2].y * L[3];
-	} else if (config == 7) { // V1 V2 V3 clip V4
-		vertex_count = 5;
-		L[4] = -L[3].y * L[0] + L[0].y * L[3];
-		L[3] = -L[3].y * L[2] + L[2].y * L[3];
-	} else if (config == 8) { // V4 clip V1 V2 V3
-		vertex_count = 3;
-		L[0] = -L[0].y * L[3] + L[3].y * L[0];
-		L[1] = -L[2].y * L[3] + L[3].y * L[2];
-		L[2] = L[3];
-	} else if (config == 9) { // V1 V4 clip V2 V3
-		vertex_count = 4;
-		L[1] = -L[1].y * L[0] + L[0].y * L[1];
-		L[2] = -L[2].y * L[3] + L[3].y * L[2];
-	} else if (config == 10) { // V2 V4 clip V1 V3) impossible
-		vertex_count = 0;
-	} else if (config == 11) { // V1 V2 V4 clip V3
-		vertex_count = 5;
-		L[4] = L[3];
-		L[3] = -L[2].y * L[3] + L[3].y * L[2];
-		L[2] = -L[2].y * L[1] + L[1].y * L[2];
-	} else if (config == 12) { // V3 V4 clip V1 V2
-		vertex_count = 4;
-		L[1] = -L[1].y * L[2] + L[2].y * L[1];
-		L[0] = -L[0].y * L[3] + L[3].y * L[0];
-	} else if (config == 13) { // V1 V3 V4 clip V2
-		vertex_count = 5;
-		L[4] = L[3];
-		L[3] = L[2];
-		L[2] = -L[1].y * L[2] + L[2].y * L[1];
-		L[1] = -L[1].y * L[0] + L[0].y * L[1];
-	} else if (config == 14) { // V2 V3 V4 clip V1
-		vertex_count = 5;
-		L[4] = -L[0].y * L[3] + L[3].y * L[0];
-		L[0] = -L[0].y * L[1] + L[1].y * L[0];
-	} else if (config == 15) { // V1 V2 V3 V4
-		vertex_count = 4;
+	for (int i = 0; i < 4; ++i) {
+		vec3 a = source[i], b = source[(i + 1) & 3];
+		if (a.y > 0.0) L[vertex_count++] = a;
+		if ((a.y > 0.0) != (b.y > 0.0)) {
+			L[vertex_count++] = abs(b.y) * a + abs(a.y) * b;
+		}
 	}
-
-	if (vertex_count == 3) {
-		L[3] = L[0];
-	}
-	if (vertex_count == 4) {
-		L[4] = L[0];
-	}
+	if (vertex_count == 3) L[3] = L[0];
+	if (vertex_count < 5) L[4] = L[0];
 }
 
-float ltc_integrate_clipped_quad(vec3 L[5], vec3 L_proj[5], int vertices_above_horizon) {
+float ltc_integrate_clipped_quad(const vec3 L[5], const vec3 L_proj[5], const int vertices_above_horizon) {
 	float I;
 	I = integrate_edge(L_proj[0], L_proj[1], L[0], L[1]);
 	I += integrate_edge(L_proj[1], L_proj[2], L[1], L[2]);
@@ -258,7 +185,7 @@ float ltc_integrate_clipped_quad(vec3 L[5], vec3 L_proj[5], int vertices_above_h
 	return abs(I);
 }
 
-void ltc_evaluate(vec3 normal, vec3 eye_vec, mat3 M_inv, vec3 points[4], vec4 texture_rect, float max_mipmap, texture2D area_light_atlas, sampler texture_sampler, out float integral, out vec3 tex_color) {
+void ltc_evaluate(const vec3 normal, const vec3 eye_vec, mat3 M_inv, const vec3 points[4], vec4 texture_rect, const float max_mipmap, texture2D area_light_atlas, sampler texture_sampler, out float integral, out vec3 tex_color) {
 	// default is white
 	tex_color = vec3(1.0);
 	// construct the orthonormal basis around the normal vector
@@ -322,7 +249,7 @@ void ltc_evaluate(vec3 normal, vec3 eye_vec, mat3 M_inv, vec3 points[4], vec4 te
 	integral = I / (2.0 * M_PI);
 }
 
-void ltc_evaluate_specular(vec3 normal, vec3 eye_vec, float roughness, vec3 points[4], vec4 texture_rect, float max_mipmap, texture2D area_light_atlas, sampler texture_sampler, sampler lut_sampler, texture2D ltc_lut1, texture2D ltc_lut2, out float ltc_specular, out vec2 fresnel, out vec3 ltc_specular_tex_color) {
+void ltc_evaluate_specular(const vec3 normal, const vec3 eye_vec, const float roughness, const vec3 points[4], vec4 texture_rect, const float max_mipmap, texture2D area_light_atlas, sampler texture_sampler, sampler lut_sampler, texture2D ltc_lut1, texture2D ltc_lut2, out float ltc_specular, out vec2 fresnel, out vec3 ltc_specular_tex_color) {
 	float theta = acos_approx(dot(normal, eye_vec));
 	const float LTC_LUT_SIZE = float(64.0);
 	vec2 lut_pos = vec2(max(roughness, float(0.02)), theta / float(0.5 * M_PI));
@@ -340,7 +267,7 @@ void ltc_evaluate_specular(vec3 normal, vec3 eye_vec, float roughness, vec3 poin
 	fresnel = vec2(M_brdf_e_mag_fres.yz);
 }
 
-void ltc_evaluate_diff(vec3 normal, vec3 points[4], vec4 texture_rect, float max_mipmap, texture2D area_light_atlas, sampler texture_sampler, out float integral, out vec3 tex_color) {
+void ltc_evaluate_diff(const vec3 normal, const vec3 points[4], vec4 texture_rect, const float max_mipmap, texture2D area_light_atlas, sampler texture_sampler, out float integral, out vec3 tex_color) {
 	// default is white
 	tex_color = vec3(1.0);
 	// construct the orthonormal basis around the normal vector

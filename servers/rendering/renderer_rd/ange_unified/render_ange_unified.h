@@ -36,6 +36,7 @@
 #include "servers/rendering/renderer_rd/ange_unified/ange_unified_types.h"
 #include "servers/rendering/renderer_rd/ange_unified/kulla_conty_lut.h"
 #include "servers/rendering/renderer_rd/ange_unified/near_volumetric_fog.h"
+#include "servers/rendering/renderer_rd/ange_unified/screen_volumetric_cloud.h"
 #include "servers/rendering/renderer_rd/ange_unified/realtime_hybrid_gi.h"
 #include "servers/rendering/renderer_rd/ange_unified/scene_shader_ange_unified.h"
 #include "servers/rendering/renderer_rd/ange_unified/world_voxel_gi.h"
@@ -164,6 +165,7 @@ private:
 	uint64_t rsm_cloud_generation = 0;
 	RealtimeHybridGI hybrid_gi;
 	NearVolumetricFog near_fog;
+	ScreenVolumetricCloud screen_cloud;
 	WorldVoxelGI world_voxels;
 	float world_probe_gain = 0.0f;
 	AngeTemporalUpscaler temporal_upscaler;
@@ -210,6 +212,7 @@ private:
 		RID last_resolved_depth;
 		ScreenGIHistory screen_history;
 		NearVolumetricFog::History fog_history;
+		ScreenVolumetricCloud::History cloud_history;
 
 		struct ShadowDistribution {
 			RID buffer;

@@ -707,7 +707,10 @@ RID SkyRD::Sky::get_textures(SkyTextureSetVersion p_version, RID p_default_shade
 
 	RenderSceneBuffersRD *near_view = p_version == SKY_TEXTURE_SET_BACKGROUND ? p_render_buffers.ptr() : nullptr;
 	sky_near_uniforms(uniforms, near_view);
-	// The same texture feeds visible dynamic clouds and the local fog shadow.
+	const RID cache = HemioctCloudCache::texture(cloud_environment);
+	const RID empty = texture_storage->texture_rd_get_default(RendererRD::TextureStorage::DEFAULT_RD_TEXTURE_BLACK);
+	uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_TEXTURE, 17, cache.is_valid() ? cache : empty));
+	uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_TEXTURE, 18, cache.is_valid() ? HemioctCloudCache::field(cloud_environment).weather : empty));
 	uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_TEXTURE, 6, RenderSceneDataRD::cloud_plate_resources(cloud_environment)));
 	return UniformSetCacheRD::get_singleton()->get_cache_vec(p_default_shader_rd, SKY_SET_TEXTURES, uniforms);
 }
@@ -1072,6 +1075,7 @@ RID SkyRD::SkySceneState::get_fog_only_texture_uniform_set(RID p_default_shader_
 			uniforms.push_back(u);
 		}
 		uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_TEXTURE,6,texture_storage->texture_rd_get_default(RendererRD::TextureStorage::DEFAULT_RD_TEXTURE_BLACK)));
+		for (int binding : { 17, 18 }) uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_TEXTURE, binding, texture_storage->texture_rd_get_default(RendererRD::TextureStorage::DEFAULT_RD_TEXTURE_BLACK)));
 		sky_near_uniforms(uniforms, p_buffers);
 		if (near_active) return UniformSetCacheRD::get_singleton()->get_cache_vec(p_default_shader_rd, SKY_SET_TEXTURES, uniforms);
 		uniform_set_rid = RD::get_singleton()->uniform_set_create(uniforms, p_default_shader_rd, SKY_SET_TEXTURES);
@@ -1116,7 +1120,7 @@ SkyRD::~SkyRD() {
 	}
 }
 
-void SkyRD::setup_sky(const RenderDataRD *p_render_data, const Size2i p_screen_size) {
+void SkyRD::setup_sky(const RenderDataRD *p_render_data, const Size2i p_screen_size, bool p_screen_clouds) {
 	RendererRD::LightStorage *light_storage = RendererRD::LightStorage::get_singleton();
 	ERR_FAIL_COND(p_render_data->environment.is_null());
 
@@ -1136,6 +1140,11 @@ void SkyRD::setup_sky(const RenderDataRD *p_render_data, const Size2i p_screen_s
 
 	Sky *sky = get_sky(RendererSceneRenderRD::get_singleton()->environment_get_sky(p_render_data->environment));
 	sky_scene_state.ubo.dynamic_clouds = HemioctCloudCache::texture(p_render_data->environment).is_valid();
+	if (p_screen_clouds) {
+		sky_scene_state.ubo.dynamic_clouds = 2;
+		const Vector4 drift = HemioctCloudCache::field(p_render_data->environment).drift;
+		for (int i = 0; i < 4; ++i) sky_scene_state.ubo.cirrus_drift[i] = drift[i];
+	}
 	if (sky) {
 		sky->cloud_environment=p_render_data->environment;
 		uint64_t gen=HemioctCloudCache::generation(p_render_data->environment);

@@ -179,6 +179,8 @@ void RenderAngeUnified::RenderBufferDataAngeUnified::free_data() {
 	if (render_buffers) {
 		fog_history = {};
 		render_buffers->clear_context(SNAME("near_volumetric"));
+		render_buffers->clear_context(SNAME("screen_cloud"));
+		cloud_history = {};
 		render_buffers->clear_context(RB_SCOPE_ANGE_UNIFIED);
 		render_buffers->clear_context(SNAME("ange_taau"));
 		render_buffers->clear_context(SNAME("ange_unified_gi"));
@@ -1969,6 +1971,9 @@ void RenderAngeUnified::_render_scene(RenderDataRD *p_render_data, const Color &
 
 	// Sky setup & Radiance buffers:
 	RID radiance_texture;
+	const bool screen_clouds = !is_reflection_probe && !is_multiview && !p_render_data->transparent_bg &&
+			HemioctCloudCache::texture(p_render_data->environment).is_valid() &&
+			RendererEnvironmentStorage::get_singleton()->environment_get_cloud_plate(p_render_data->environment).wind.w > 0;
 	bool draw_sky = false;
 	bool draw_sky_fog_only = false;
 	const float inverse_luminance_multiplier = 1.0f / rb->get_luminance_multiplier();
@@ -2029,7 +2034,7 @@ void RenderAngeUnified::_render_scene(RenderDataRD *p_render_data, const Color &
 		}
 
 		if (draw_sky || draw_sky_fog_only || RendererEnvironmentStorage::get_singleton()->environment_get_height_fog_data(p_render_data->environment).source[3] > 0.0f || (reflection_source == RSE::ENV_REFLECTION_SOURCE_BG && bg_mode == RSE::ENV_BG_SKY) || reflection_source == RSE::ENV_REFLECTION_SOURCE_SKY || ambient_source == RSE::ENV_AMBIENT_SOURCE_SKY) {
-			sky.setup_sky(p_render_data, screen_size);
+			sky.setup_sky(p_render_data, screen_size, screen_clouds);
 			sky_brightness_multiplier *= bg_energy_multiplier;
 			RID sky_rid = environment_get_sky(p_render_data->environment);
 			if (sky_rid.is_valid()) {
@@ -2138,7 +2143,7 @@ void RenderAngeUnified::_render_scene(RenderDataRD *p_render_data, const Color &
 	const bool ce_has_post_transparent = _has_compositor_effect(RSE::COMPOSITOR_EFFECT_CALLBACK_TYPE_POST_TRANSPARENT, p_render_data);
 	const bool msaa_dof = use_msaa && !is_reflection_probe && !p_render_data->transparent_bg && RSG::camera_attributes->camera_attributes_uses_dof(p_render_data->camera_attributes);
 	const bool msaa_gi = use_msaa && !is_reflection_probe && !is_multiview && (quality.screen_ao || quality.screen_bounce || quality.screen_bent_normal || quality.world_bounce || world_voxels.wants_reflections(quality.world_reflections));
-	const bool separate_transparents = !is_reflection_probe && (ce_has_pre_transparent || scene_state.used_screen_texture || scene_state.used_depth_texture || msaa_dof || (msaa_gi && scene_state.has_depth_writing_alpha));
+	const bool separate_transparents = !is_reflection_probe && (screen_clouds || ce_has_pre_transparent || scene_state.used_screen_texture || scene_state.used_depth_texture || msaa_dof || (msaa_gi && scene_state.has_depth_writing_alpha));
 
 	const bool override_depth = use_msaa && render_target.is_valid() && texture_storage->render_target_get_override_depth(render_target).is_valid();
 	const bool resolve_depth = use_msaa && !is_reflection_probe &&
@@ -2357,7 +2362,7 @@ void RenderAngeUnified::_render_scene(RenderDataRD *p_render_data, const Color &
 				tkey.view_features |= TILE_WORLD_REFLECTIONS;
 			}
 			const auto plate = RendererEnvironmentStorage::get_singleton()->environment_get_cloud_plate(p_render_data->environment);
-			if (plate.shape.w * plate.shape.z > 0 && ((plate.mode == 1 && plate.texture.is_valid()) || plate.mode == 2)) tkey.view_features |= TILE_CLOUD_SHADOW;
+			if (plate.shape.w * plate.shape.z > 0 && ((plate.mode == 1 && plate.texture.is_valid()) || HemioctCloudCache::shadow(p_render_data->environment).is_valid())) tkey.view_features |= TILE_CLOUD_SHADOW;
 			const bool native_height_fog = is_environment(p_render_data->environment) &&
 					RendererEnvironmentStorage::get_singleton()->environment_get_height_fog_data(p_render_data->environment).options[2] > 0.0f;
 			const Vector4 &ap = p_render_data->scene_data->aerial_perspective_parameters;
@@ -2539,6 +2544,25 @@ void RenderAngeUnified::_render_scene(RenderDataRD *p_render_data, const Color &
 		}
 	}
 
+	// End of opaque rendering. Sample the completed hardware depth, including
+	// Flora, without exposing any memoryless G-buffer attachment.
+	if (screen_clouds) {
+		RID depth = rb->get_depth_texture(0);
+		RID target;
+		if (use_msaa) {
+			_render_buffers_ensure_depth_texture(p_render_data);
+			aerial_perspective.record_scene_depth_copy(!resolve_depth);
+			_render_buffers_copy_depth_texture(p_render_data, !resolve_depth, true);
+			depth = rb->get_texture_slice(RB_SCOPE_BUFFERS, RB_TEX_BACK_DEPTH, 0, 0);
+			// Blend into the samples too, so transparent resolve retains the clouds.
+			target = rb_data->get_single_forward_fb(false, resolve_depth);
+		} else {
+			target = FramebufferCacheRD::get_singleton()->get_cache(rb->get_internal_texture());
+		}
+		screen_cloud.render(p_render_data, rb_data->cloud_history, depth, target,
+				inverse_luminance_multiplier * sky_brightness_multiplier, frame);
+	}
+
 	// At this point opaque color (including its MSAA resolve) is available to effects and refractive materials.
 	if (separate_transparents) {
 		if (ce_has_pre_transparent) {
@@ -2557,7 +2581,7 @@ void RenderAngeUnified::_render_scene(RenderDataRD *p_render_data, const Color &
 	// DoF and MSAA screen GI share the R32F opaque depth copy with depth-reading materials.
 	if (copy_depth || (separate_transparents && global_surface_data.depth_texture_used)) {
 		_render_buffers_ensure_depth_texture(p_render_data);
-		if (copy_depth) {
+		if (copy_depth && !(screen_clouds && use_msaa && !ce_has_pre_transparent)) {
 			const bool resolve_msaa_depth = use_msaa && (!resolve_depth || (msaa_gi && ce_has_pre_transparent));
 			aerial_perspective.record_scene_depth_copy(resolve_msaa_depth);
 			_render_buffers_copy_depth_texture(p_render_data, resolve_msaa_depth, msaa_gi || msaa_dof);
@@ -4785,7 +4809,8 @@ RenderAngeUnified::RenderAngeUnified() {
 			if (v & TILE_SHADER_AREA_LIGHTS) {
 				vdef += "\n#define TILE_AREA_LIGHTS\n";
 			}
-			if (v & TILE_SHADER_NATIVE_FOG) {
+			// Volumetric variants call the native height-fog interval helpers.
+			if (v & (TILE_SHADER_NATIVE_FOG | TILE_SHADER_VOLUMETRIC_FOG)) {
 				vdef += "\n#define TILE_NATIVE_FOG\n";
 			}
 			if (v & TILE_SHADER_VOLUMETRIC_FOG) {

@@ -122,7 +122,7 @@ float phase_mie(float c, float g) {
 // radial light cosines and view-dependent Rayleigh/Mie phase terms.
 #ifndef ATMOSPHERE_MEDIUM_ONLY
 vec3 atmosphere_sample_source(float nr, float alt, float sun_mu, float moon_mu,
-        vec2 sun_phase, vec2 moon_phase, float sun_visibility, out vec3 ext) {
+        vec2 sun_phase, vec2 moon_phase, vec2 visibility, out vec3 ext) {
     vec3 scat, ray_s, mie_s;
     medium(alt, scat, ext, ray_s, mie_s);
     vec3 sun_t = sky_trans(nr, sun_mu);
@@ -130,7 +130,7 @@ vec3 atmosphere_sample_source(float nr, float alt, float sun_mu, float moon_mu,
                      clamp(alt / max(atmosphere_height(), EPS), 0.0, 1.0));
     vec3 ms = texture(multiscatter_lut, ms_uv).rgb;
     float illuminance = sun_illuminance();
-    vec3 single = (ray_s * sun_phase.x + mie_s * sun_phase.y) * sun_t * (illuminance * sun_visibility);
+    vec3 single = (ray_s * sun_phase.x + mie_s * sun_phase.y) * sun_t * (illuminance * visibility.x);
     vec3 multi = scat * ms * params.art_absorption.y * illuminance;
     if (moon_illuminance() > 0.0) {
         vec3 moon_t = sky_trans(nr, moon_mu);
@@ -138,14 +138,14 @@ vec3 atmosphere_sample_source(float nr, float alt, float sun_mu, float moon_mu,
                            clamp(alt / max(atmosphere_height(), EPS), 0.0, 1.0));
         vec3 ms_m = texture(multiscatter_lut, ms_uv_m).rgb;
         float moon_lux = moon_illuminance();
-        single += (ray_s * moon_phase.x + mie_s * moon_phase.y) * moon_t * moon_lux;
+        single += (ray_s * moon_phase.x + mie_s * moon_phase.y) * moon_t * (moon_lux * visibility.y);
         multi += scat * ms_m * params.art_absorption.y * moon_lux;
     }
     return single + multi;
 }
 vec3 atmosphere_sample_source(float nr, float alt, float sun_mu, float moon_mu,
         vec2 sun_phase, vec2 moon_phase, out vec3 ext) {
-    return atmosphere_sample_source(nr,alt,sun_mu,moon_mu,sun_phase,moon_phase,1.0,ext);
+    return atmosphere_sample_source(nr,alt,sun_mu,moon_mu,sun_phase,moon_phase,vec2(1.0),ext);
 }
 #endif
 )GLSL";

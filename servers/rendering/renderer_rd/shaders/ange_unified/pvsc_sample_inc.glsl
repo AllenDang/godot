@@ -1,6 +1,6 @@
 // Cascaded directional shadows and grounded capsule ambient occlusion.
 
-float ange_shadow_ign(vec2 frag_xy, float taa_frame_count) {
+float ange_shadow_ign(const vec2 frag_xy, const float taa_frame_count) {
 	float taa_phase = taa_frame_count * 5.588238;
 	return fract(52.9829189 * fract(dot(frag_xy + vec2(taa_phase), vec2(0.06711056, 0.00583715))));
 }
@@ -26,14 +26,14 @@ const vec2 kAngeVogel16[16] = vec2[16](
 
 float ange_sample_directional_pcss(
 		texture2D shadow_tex,
-		vec3 coord,
-		vec2 uv_scale,
-		float z_range,
-		vec4 split_offsets,
-		float cone_radius,
-		float filter_scale,
-		vec2 pcss_cs,
-		uvec2 atlas_tile, uint cascade) {
+		const vec3 coord,
+		const vec2 uv_scale,
+		const float z_range,
+		const vec4 split_offsets,
+		const float cone_radius,
+		const float filter_scale,
+		const vec2 pcss_cs,
+		const uvec2 atlas_tile, const uint cascade) {
 	vec2 pos = coord.xy;
 	float depth = coord.z;
 	vec2 px_size = scene_data_block.data.directional_shadow_pixel_size;
@@ -118,36 +118,19 @@ float ange_sample_directional_pcss(
 	float blocker_sum = 0.0;
 	float blocker_cnt = 0.0;
 	float depth_eps = depth + 1e-5;
-#define ANGE_BLOCKER_TAP(m_uv)                                              \
-	{                                                                       \
-		float db = textureLod(sampler2D(shadow_tex, SAMPLER_NEAREST_CLAMP), \
-				clamp((m_uv), tile_min, tile_max), 0.0)                     \
-						   .r;                                              \
-		if (db > depth_eps) {                                               \
-			blocker_sum += db;                                              \
-			blocker_cnt += 1.0;                                             \
-		}                                                                   \
+	// One loop keeps the centre and six antipodal pairs in a single
+	// sampling site in the mobile tile shader.
+	vec2 diag0 = (sr0 + sr1) * 0.707107;
+	vec2 diag1 = (sr1 - sr0) * 0.707107;
+	vec2 disk[13] = vec2[](vec2(0), sr0 * 0.42, sr1 * 0.42, -sr0 * 0.42, -sr1 * 0.42,
+			sr0, diag0, sr1, diag1, -sr0, -diag0, -sr1, -diag1);
+	for (int k = 0; k < 13; ++k) {
+		float db = textureLod(sampler2D(shadow_tex, SAMPLER_NEAREST_CLAMP), clamp(pos + disk[k], tile_min, tile_max), 0.0).r;
+		if (db > depth_eps) {
+			blocker_sum += db;
+			blocker_cnt += 1.0;
+		}
 	}
-	ANGE_BLOCKER_TAP(pos)
-	// 12-tap blocker disk is 6 antipodal pairs around pos: inner ring (+/-0.42*sr0, +/-0.42*sr1)
-	// and outer octagon (+/-sr0, +/-sr1, +/-0.707107*(sr0+sr1), +/-0.707107*(sr1-sr0)).
-	vec2 b_in0 = sr0 * 0.42;
-	vec2 b_in1 = sr1 * 0.42;
-	vec2 b_diag0 = (sr0 + sr1) * 0.707107;
-	vec2 b_diag1 = (sr1 - sr0) * 0.707107;
-	ANGE_BLOCKER_TAP(pos + b_in0)
-	ANGE_BLOCKER_TAP(pos + b_in1)
-	ANGE_BLOCKER_TAP(pos - b_in0)
-	ANGE_BLOCKER_TAP(pos - b_in1)
-	ANGE_BLOCKER_TAP(pos + sr0)
-	ANGE_BLOCKER_TAP(pos + b_diag0)
-	ANGE_BLOCKER_TAP(pos + sr1)
-	ANGE_BLOCKER_TAP(pos + b_diag1)
-	ANGE_BLOCKER_TAP(pos - sr0)
-	ANGE_BLOCKER_TAP(pos - b_diag0)
-	ANGE_BLOCKER_TAP(pos - sr1)
-	ANGE_BLOCKER_TAP(pos - b_diag1)
-#undef ANGE_BLOCKER_TAP
 
 	// Fully lit samples skip the filter.
 	if (blocker_cnt <= 0.0) {
@@ -176,7 +159,7 @@ float ange_sample_directional_pcss(
 	return sum * (1.0 / 16.0);
 }
 
-float ange_eval_directional_pssm_shadow(uint i, vec3 vertex, vec3 bias_normal, float taa_frame_count) {
+float ange_eval_directional_pssm_shadow(const uint i, const vec3 vertex, const vec3 bias_normal, const float taa_frame_count) {
 	float depth_z = -vertex.z;
 	if (depth_z >= -directional_lights.data[i].fade_to) {
 		return 1.0;
@@ -186,52 +169,11 @@ float ange_eval_directional_pssm_shadow(uint i, vec3 vertex, vec3 bias_normal, f
 	vec3 base_normal_bias = bias_normal * (1.0 - max(0.0, dot(light_dir, -bias_normal)));
 	base_normal_bias -= light_dir * dot(light_dir, base_normal_bias);
 
-#define ANGE_PSSM_BIAS(m_var, m_idx)                                                           \
-	{                                                                                          \
-		m_var.xyz += base_normal_bias * directional_lights.data[i].shadow_normal_bias[m_idx] + \
-				light_dir * directional_lights.data[i].shadow_bias[m_idx];                     \
-	}
-
-	// Directional shadow matrices are strictly orthographic (row 3 == (0,0,0,1)), so w == 1.0.
 	vec4 split_offsets = directional_lights.data[i].shadow_split_offsets;
-	vec3 pssm_coord;
-	vec2 cascade_uv_scale;
-	float cascade_z_range;
-	float split_end;
-	uint cascade;
-	if (depth_z < split_offsets.x) {
-		vec4 v = vec4(vertex, 1.0);
-		ANGE_PSSM_BIAS(v, 0)
-		pssm_coord = (directional_lights.data[i].shadow_matrix1 * v).xyz;
-		cascade_uv_scale = directional_lights.data[i].uv_scale1;
-		cascade_z_range = directional_lights.data[i].shadow_z_range.x;
-		split_end = split_offsets.x;
-		cascade = 0u;
-	} else if (sc_at_most_two_shadow_cascades() || depth_z < split_offsets.y) {
-		vec4 v = vec4(vertex, 1.0);
-		ANGE_PSSM_BIAS(v, 1)
-		pssm_coord = (directional_lights.data[i].shadow_matrix2 * v).xyz;
-		cascade_uv_scale = directional_lights.data[i].uv_scale2;
-		cascade_z_range = directional_lights.data[i].shadow_z_range.y;
-		split_end = split_offsets.y;
-		cascade = 1u;
-	} else if (depth_z < split_offsets.z) {
-		vec4 v = vec4(vertex, 1.0);
-		ANGE_PSSM_BIAS(v, 2)
-		pssm_coord = (directional_lights.data[i].shadow_matrix3 * v).xyz;
-		cascade_uv_scale = directional_lights.data[i].uv_scale3;
-		cascade_z_range = directional_lights.data[i].shadow_z_range.z;
-		split_end = split_offsets.z;
-		cascade = 2u;
-	} else {
-		vec4 v = vec4(vertex, 1.0);
-		ANGE_PSSM_BIAS(v, 3)
-		pssm_coord = (directional_lights.data[i].shadow_matrix4 * v).xyz;
-		cascade_uv_scale = directional_lights.data[i].uv_scale4;
-		cascade_z_range = directional_lights.data[i].shadow_z_range.w;
-		split_end = split_offsets.w;
-		cascade = 3u;
-	}
+	uint first = depth_z < split_offsets.x ? 0u :
+			(sc_at_most_two_shadow_cascades() || depth_z < split_offsets.y ? 1u : (depth_z < split_offsets.z ? 2u : 3u));
+	float split_end = split_offsets[first];
+	bool blend = sc_directional_light_blend_split(i) && split_end < split_offsets.w && depth_z > 0.9 * split_end;
 
 	// The light buffer stores tan(angular diameter). Filter in terms of emitter radius.
 	// At the 90-degree endpoint, tan(pi/2) can round to either sign.
@@ -257,45 +199,32 @@ float ange_eval_directional_pssm_shadow(uint i, vec3 vertex, vec3 bias_normal, f
 		}
 	}
 
-	float shadow = ange_sample_directional_pcss(
-			directional_shadow_atlas,
-			pssm_coord,
-			cascade_uv_scale,
-			cascade_z_range,
-			split_offsets,
-			cone_radius,
-			soft_scale,
-			pcss_cs, directional_lights.data[i].atlas_tile, cascade);
-
-	// Repeated split offsets mark the last physical map in one- and two-cascade atlases.
-	if (sc_directional_light_blend_split(i) && split_end < split_offsets.w && depth_z > 0.9 * split_end) {
-		vec4 v = vec4(vertex, 1.0);
-		vec3 next_coord;
-		vec2 next_uv_scale;
-		float next_z_range;
-		if (sc_at_most_two_shadow_cascades() || cascade == 0u) {
-			ANGE_PSSM_BIAS(v, 1)
-			next_coord = (directional_lights.data[i].shadow_matrix2 * v).xyz;
-			next_uv_scale = directional_lights.data[i].uv_scale2;
-			next_z_range = directional_lights.data[i].shadow_z_range.y;
+	// Keep both sides of a cascade transition at the same PCSS call site.
+	float shadow = 1.0;
+	for (uint j = 0u; j <= uint(blend); ++j) {
+		uint cascade = first + j;
+		vec4 v = vec4(vertex + (base_normal_bias * directional_lights.data[i].shadow_normal_bias[cascade] +
+				light_dir * directional_lights.data[i].shadow_bias[cascade]), 1.0);
+		vec3 coord;
+		vec2 scale;
+		if (cascade == 0u) {
+			coord = (directional_lights.data[i].shadow_matrix1 * v).xyz;
+			scale = directional_lights.data[i].uv_scale1;
 		} else if (cascade == 1u) {
-			ANGE_PSSM_BIAS(v, 2)
-			next_coord = (directional_lights.data[i].shadow_matrix3 * v).xyz;
-			next_uv_scale = directional_lights.data[i].uv_scale3;
-			next_z_range = directional_lights.data[i].shadow_z_range.z;
+			coord = (directional_lights.data[i].shadow_matrix2 * v).xyz;
+			scale = directional_lights.data[i].uv_scale2;
+		} else if (cascade == 2u) {
+			coord = (directional_lights.data[i].shadow_matrix3 * v).xyz;
+			scale = directional_lights.data[i].uv_scale3;
 		} else {
-			ANGE_PSSM_BIAS(v, 3)
-			next_coord = (directional_lights.data[i].shadow_matrix4 * v).xyz;
-			next_uv_scale = directional_lights.data[i].uv_scale4;
-			next_z_range = directional_lights.data[i].shadow_z_range.w;
+			coord = (directional_lights.data[i].shadow_matrix4 * v).xyz;
+			scale = directional_lights.data[i].uv_scale4;
 		}
-		float next_shadow = ange_sample_directional_pcss(directional_shadow_atlas, next_coord, next_uv_scale, next_z_range,
-				split_offsets, cone_radius, soft_scale,
-				pcss_cs, directional_lights.data[i].atlas_tile, cascade + 1u);
-		shadow = mix(shadow, next_shadow, smoothstep(0.9 * split_end, split_end, depth_z));
+		float visibility = ange_sample_directional_pcss(directional_shadow_atlas, coord, scale,
+				directional_lights.data[i].shadow_z_range[cascade], split_offsets, cone_radius,
+				soft_scale, pcss_cs, directional_lights.data[i].atlas_tile, cascade);
+		shadow = j == 0u ? visibility : mix(shadow, visibility, smoothstep(0.9 * split_end, split_end, depth_z));
 	}
-
-#undef ANGE_PSSM_BIAS
 
 	// Exact distance fade parity with RenderForwardMobile (smoothstep on negative view-space vertex.z):
 	shadow = mix(shadow, 1.0, smoothstep(directional_lights.data[i].fade_from, directional_lights.data[i].fade_to, vertex.z));
@@ -303,7 +232,7 @@ float ange_eval_directional_pssm_shadow(uint i, vec3 vertex, vec3 bias_normal, f
 }
 
 // Subtle grounded analytical shoe/foot ambient contact occlusion for skinned characters.
-float ange_eval_capsule_ambient_ao(vec3 world_pos, vec3 world_normal) {
+float ange_eval_capsule_ambient_ao(const vec3 world_pos, const vec3 world_normal) {
 	uint count = min(ange_unified.capsule_and_zbin_counts.x, 16u);
 	if (count == 0u) {
 		return 1.0;

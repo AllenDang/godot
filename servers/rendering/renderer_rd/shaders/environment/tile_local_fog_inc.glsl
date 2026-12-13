@@ -3,12 +3,12 @@
 // The emission-only G-buffer path needs no extra textures or light buffers.
 #ifndef LFV_TRANSMITTANCE_ONLY
 #include "local_fog_column_inc.glsl"
-AirSegment eval_tile_local_fog_volumes(uvec2 pixel, uvec2 grid, vec4 depth_params, uint light_count,
-		bool has_sun, vec4 cloud, vec4 cloud_origin,
+AirSegment eval_tile_local_fog_volumes(const uvec2 pixel, const uvec2 grid, const vec4 depth_params, const uint light_count,
+		const bool has_sun, const vec4 cloud, const vec4 cloud_origin,
 #else
-float eval_tile_local_fog_transmittance(uvec2 pixel, uvec2 grid, vec4 depth_params,
+float eval_tile_local_fog_transmittance(const uvec2 pixel, const uvec2 grid, const vec4 depth_params,
 #endif
-		vec4 rect, vec4 heights, vec3 vertex, vec3 origin_view, mat4 inv_view) {
+		const vec4 rect, const vec4 heights, const vec3 vertex, const vec3 origin_view, const mat4 inv_view) {
 	uvec2 xy = min(pixel/16u,grid-1u);
 	uint tile = xy.y*grid.x+xy.x;
 	uint prefix_offset = 256u + grid.x*grid.y*4u;

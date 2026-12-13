@@ -29,6 +29,7 @@
 /**************************************************************************/
 
 #include "aerial_perspective.h"
+#include "servers/rendering/renderer_rd/shaders/environment/terrain_max_height.glsl.gen.h"
 #include "../ange_unified/near_volumetric_fog.h"
 
 #include "core/os/os.h"
@@ -75,19 +76,19 @@ layout(set=0,binding=6) uniform sampler2D cloud_plate;
 layout(constant_id=0) const bool has_terrain=false;
 )GLSL";
 const char *AP_MAIN = R"GLSL(
-// Compare two points toward the sun in the terrain's world-space footprint.
-float terrain_visibility(vec3 world, vec3 sun_dir) {
+float terrain_visibility(vec3 world, vec3 light) {
  vec2 uv=(world.xz-view.terrain_rect.xy)*view.terrain_rect.zw;
- if(any(lessThan(uv,vec2(0))) || any(greaterThan(uv,vec2(1)))) return 1.0;
- float horizon=-1.0;
- for(int i=0;i<2;++i) {
-  float d=view.terrain_heights.z*(i==0?1.0:4.0);
-  vec2 q=uv+normalize(sun_dir.xz+vec2(1e-10))*d*view.terrain_rect.zw;
+ float visibility=1.0;
+ int taps=int(view.terrain_heights.z);
+ for(int i=0;i<taps;++i) {
+  float u=float(i)/float(taps-1);
+  float d=60.0*exp2(u*7.64385619); // log2(12000/60)
+  vec2 q=uv+light.xz*d*view.terrain_rect.zw;
   if(any(lessThan(q,vec2(0))) || any(greaterThan(q,vec2(1)))) continue;
-  float h=view.terrain_heights.x+textureLod(terrain_height,q,0.0).r*view.terrain_heights.y-world.y;
-  horizon=max(horizon,h*inversesqrt(h*h+d*d));
+  float h=view.terrain_heights.x+textureLod(terrain_height,q,round(3.0*u)).r*view.terrain_heights.y;
+  visibility=min(visibility,smoothstep(-0.015,0.025,(world.y+light.y*d-h)/d));
  }
- return smoothstep(horizon-0.03,horizon+0.01,sun_dir.y);
+ return visibility;
 }
 void main() {
  ivec2 pixel=ivec2(gl_GlobalInvocationID.xy);
@@ -136,8 +137,11 @@ void main() {
    vec3 ext;
    vec3 world=view.origin_orthographic.xyz+mat3(view.world_from_view)*origin_v
               +ray*((begin+(float(step)+0.5)*dt)*1000.0);
-   float visibility=(has_terrain && z<=dim.z/2) ? terrain_visibility(world,sun_d) : 1.0;
-   visibility*=unified_plate_transmittance(world,sun_d,view.cloud_control,view.cloud_origin);
+   bool lunar=moon_illuminance()>0.0 && (sun_d.y<=0.0 || moon_illuminance()>sun_illuminance());
+   vec3 primary=lunar ? moon_d : sun_d;
+   float shadow=has_terrain ? terrain_visibility(world,primary) : 1.0;
+   shadow*=unified_plate_transmittance(world,primary,view.cloud_control,view.cloud_origin);
+   vec2 visibility=lunar ? vec2(1,shadow) : vec2(shadow,1);
    vec3 source=atmosphere_sample_source(nr,alt,sun_mu,moon_mu,phase_s,phase_m,visibility,ext);
    vec3 step_T=exp(-ext*dt);
    L+=T*source*(vec3(1.0)-step_T)/max(ext,vec3(EPS));
@@ -182,6 +186,7 @@ AerialPerspective::~AerialPerspective() {
 	if (pipeline.is_valid()) {
 		rd->free_rid(pipeline);
 	}
+	if (max_version.is_valid()) max_program.version_free(max_version);
 	if (terrain_pipeline.is_valid()) rd->free_rid(terrain_pipeline);
 	if (shader.is_valid()) {
 		rd->free_rid(shader);
@@ -204,6 +209,8 @@ AerialPerspective::View::~View() {
 }
 void AerialPerspective::View::free_data() {
 	if (RD::get_singleton()) {
+		if (terrain_mips.is_valid()) RD::get_singleton()->free_rid(terrain_mips);
+		terrain_source = terrain_mips = RID();
 		for (RID &texture : volumes) {
 			if (texture.is_valid()) {
 				RD::get_singleton()->free_rid(texture);
@@ -283,7 +290,7 @@ void AerialPerspective::set_state(RID p_environment, const Dictionary &p_state) 
 	if (incoming_generation.get_type() == Variant::INT && int64_t(incoming_generation) >= 0 && int64_t(incoming_generation) < env.generation) {
 		return;
 	}
-	const String allowed[] = { "version", "generation", "source_generation", "enabled", "source_ready", "medium", "lut", "radiance_scale", "debug_view", "extinction_ratio", "ap_start_m", "high" };
+	const String allowed[] = { "version", "generation", "source_generation", "enabled", "source_ready", "medium", "lut", "radiance_scale", "debug_view", "extinction_ratio", "ap_start_m", "high", "low" };
 	for (const Variant *key = p_state.next(nullptr); key; key = p_state.next(key)) {
 		bool known = false;
 		if (key->get_type() == Variant::STRING || key->get_type() == Variant::STRING_NAME) {
@@ -305,7 +312,7 @@ void AerialPerspective::set_state(RID p_environment, const Dictionary &p_state) 
 		detach(p_environment);
 		env.source.unref();
 		env.enabled = false;
-		env.high = false;
+		env.width = 32;
 		env.state = "DISABLED";
 		env.reason = String();
 		env.accepted = p_state.duplicate(true);
@@ -313,16 +320,18 @@ void AerialPerspective::set_state(RID p_environment, const Dictionary &p_state) 
 		return;
 	}
 	Variant high = p_state.get("high", false);
+	Variant low = p_state.get("low", false);
 	Variant ready = p_state.get("source_ready", Variant());
-	if (high.get_type() != Variant::BOOL || ready.get_type() != Variant::BOOL) {
+	if (high.get_type() != Variant::BOOL || low.get_type() != Variant::BOOL || (bool(high) && bool(low)) || ready.get_type() != Variant::BOOL) {
 		fail(env, p_environment, "invalid_source_readiness");
 		return;
 	}
+	const int width = bool(high) ? 64 : (bool(low) ? 32 : 48);
 	if (!bool(ready)) {
 		detach(p_environment);
 		env.source.unref();
 		env.enabled = false;
-		env.high = high;
+		env.width = width;
 		env.state = "PENDING";
 		env.reason = "source_not_ready";
 		env.accepted = p_state.duplicate(true);
@@ -376,8 +385,8 @@ void AerialPerspective::set_state(RID p_environment, const Dictionary &p_state) 
 		return;
 	}
 	env.source_generation = sg;
-	bool unchanged = env.enabled && env.high == bool(high) && env.generation == int64_t(generation) && env.source == source && env.debug == int64_t(debug) && env.scale == art && env.extinction_and_start == extinction_and_start && memcmp(env.medium, medium.ptr(), sizeof(env.medium)) == 0;
-	env.high = high;
+	bool unchanged = env.enabled && env.width == width && env.generation == int64_t(generation) && env.source == source && env.debug == int64_t(debug) && env.scale == art && env.extinction_and_start == extinction_and_start && memcmp(env.medium, medium.ptr(), sizeof(env.medium)) == 0;
+	env.width = width;
 	env.source = source;
 	memcpy(env.medium, medium.ptr(), sizeof(env.medium));
 	env.scale = art;
@@ -448,15 +457,49 @@ bool AerialPerspective::initialize() {
 	return true;
 }
 
+void AerialPerspective::update_height_mips(View &view, RID terrain) {
+	if (view.terrain_source == terrain) return;
+	RD *rd = RD::get_singleton();
+	if (max_shader.is_null()) {
+		max_program.initialize(Vector<String>({ "" }));
+		max_version = max_program.version_create();
+		max_shader = max_program.version_get_shader(max_version, 0);
+		max_pipeline = rd->compute_pipeline_create(max_shader);
+	}
+	if (view.terrain_mips.is_valid()) rd->free_rid(view.terrain_mips);
+	const auto src = rd->texture_get_format(terrain);
+	RD::TextureFormat fmt;
+	fmt.width = src.width;
+	fmt.height = src.height;
+	fmt.format = RD::DATA_FORMAT_R32_SFLOAT;
+	fmt.mipmaps = 4;
+	fmt.usage_bits = RD::TEXTURE_USAGE_SAMPLING_BIT | RD::TEXTURE_USAGE_STORAGE_BIT;
+	view.terrain_mips = rd->texture_create(fmt, RD::TextureView());
+	RID previous = terrain;
+	for (unsigned i = 0; i < fmt.mipmaps; ++i) {
+		RID dst = rd->texture_create_shared_from_slice(RD::TextureView(), view.terrain_mips, 0, i);
+		RID set = UniformSetCacheRD::get_singleton()->get_cache(max_shader, 0,
+				RD::Uniform(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 0, Vector<RID>({ sampler, previous })),
+				RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 1, dst));
+		auto list = rd->compute_list_begin();
+		rd->compute_list_bind_compute_pipeline(list, max_pipeline);
+		rd->compute_list_bind_uniform_set(list, set, 0);
+		rd->compute_list_dispatch_threads(list, MAX(1u, fmt.width >> i), MAX(1u, fmt.height >> i), 1);
+		rd->compute_list_end();
+		previous = dst;
+	}
+	view.terrain_source = terrain;
+}
+
 bool AerialPerspective::render_view(const RenderDataRD *p_data, Ref<View> view, int p_eye) {
 	Environment *env = environments.getptr(p_data->environment);
 	if (!env || !env->enabled || env->source.is_null()) {
 		view->free_data();
 		return false;
 	}
-	if (view->high != env->high) {
+	if (view->width != env->width) {
 		view->free_data();
-		view->high = env->high;
+		view->width = env->width;
 	}
 	view->environment = p_data->environment;
 	view->probe = p_data->reflection_probe;
@@ -488,7 +531,7 @@ bool AerialPerspective::render_view(const RenderDataRD *p_data, Ref<View> view, 
 		for (int i = 0; i < 4; ++i) data.terrain_rect[i] = rect[i];
 		data.terrain_heights[0] = heights.x;
 		data.terrain_heights[1] = heights.y;
-		data.terrain_heights[2] = 0.03125f / MAX(rect.z, rect.w);
+		data.terrain_heights[2] = view->width == 64 ? 8 : (view->width == 48 ? 4 : 2);
 	}
 	const RID cloud = RenderSceneDataRD::cloud_plate_resources(p_data->environment, data.cloud_control, data.cloud_origin);
 	const uint64_t receivers[] = { has_terrain ? terrain.get_id() : 0, cloud.get_id() };
@@ -516,7 +559,7 @@ bool AerialPerspective::render_view(const RenderDataRD *p_data, Ref<View> view, 
 	if (view->volumes[0].is_null()) {
 		RD::TextureFormat format;
 		format.texture_type = RD::TEXTURE_TYPE_3D;
-		format.width = view->high ? 64 : 32;
+		format.width = view->width;
 		format.height = format.width;
 		format.depth = format.width / 2;
 		format.array_layers = 1;
@@ -591,11 +634,12 @@ bool AerialPerspective::render_view(const RenderDataRD *p_data, Ref<View> view, 
 	u[4].append_id(view->uniform_buffers[ubo_slot]);
 	u[5].binding = 5;
 	u[5].uniform_type = RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE;
+	if (has_terrain) update_height_mips(*view.ptr(), terrain);
 	u[5].append_id(sampler);
-	u[5].append_id(has_terrain ? terrain : TextureStorage::get_singleton()->texture_rd_get_default(TextureStorage::DEFAULT_RD_TEXTURE_BLACK));
+	u[5].append_id(has_terrain ? view->terrain_mips : TextureStorage::get_singleton()->texture_rd_get_default(TextureStorage::DEFAULT_RD_TEXTURE_BLACK));
 	u[6].binding = 6;
 	u[6].uniform_type = RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE;
-	u[6].append_id(MaterialStorage::get_singleton()->sampler_rd_get_default(RSE::CANVAS_ITEM_TEXTURE_FILTER_LINEAR, RSE::CANVAS_ITEM_TEXTURE_REPEAT_ENABLED));
+	u[6].append_id(data.cloud_control[0] == 2 ? sampler : MaterialStorage::get_singleton()->sampler_rd_get_default(RSE::CANVAS_ITEM_TEXTURE_FILTER_LINEAR, RSE::CANVAS_ITEM_TEXTURE_REPEAT_ENABLED));
 	u[6].append_id(cloud);
 	RID set = UniformSetCacheRD::get_singleton()->get_cache(shader, 0, u[0], u[1], u[2], u[3], u[4], u[5], u[6]);
 	if (!set.is_valid()) {
@@ -610,7 +654,7 @@ bool AerialPerspective::render_view(const RenderDataRD *p_data, Ref<View> view, 
 	RD::ComputeListID list = rd->compute_list_begin();
 	rd->compute_list_bind_compute_pipeline(list, has_terrain ? terrain_pipeline : pipeline);
 	rd->compute_list_bind_uniform_set(list, set, 0);
-	rd->compute_list_dispatch(list, view->high ? 8 : 4, view->high ? 8 : 4, 1);
+	rd->compute_list_dispatch(list, view->width / 8, view->width / 8, 1);
 	rd->compute_list_end();
 	if (profile) {
 		rd->capture_timestamp("AerialPerspective/end");
@@ -706,9 +750,9 @@ Dictionary AerialPerspective::get_state(RID p_environment) const {
 Dictionary AerialPerspective::get_status(RID p_environment) const {
 	Dictionary result = get_capabilities();
 	const Environment *env = environments.getptr(p_environment);
-	if (env && env->high) {
-		result["dimensions"] = Vector3i(64, 64, 32);
-		result["volume_pair_bytes"] = int64_t(VOLUME_BYTES * 8 * 2);
+	if (env) {
+		result["dimensions"] = Vector3i(env->width, env->width, env->width / 2);
+		result["volume_pair_bytes"] = int64_t(env->width * env->width * env->width * 8);
 	}
 	result["state"] = env ? env->state : String("DISABLED");
 	result["reason"] = env ? env->reason : String();
@@ -730,7 +774,7 @@ Dictionary AerialPerspective::get_status(RID p_environment) const {
 		uint64_t allocated = 0;
 		for (RID texture : view->volumes) {
 			if (texture.is_valid()) {
-				allocated += VOLUME_BYTES * (view->high ? 8 : 1);
+				allocated += view->width * view->width * view->width * 4;
 			}
 		}
 		total_bytes += allocated;

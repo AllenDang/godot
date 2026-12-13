@@ -173,6 +173,7 @@ public:
 			float height_fog_fallback[4];
 			float height_fog_radiance[4]; // border, reserved
 			float fog_grid[4], fog_terrain[4], fog_heights[4], fog_cloud[4], fog_origin[4], fog_depth[4];
+			float cirrus_drift[4];
 			float physical_sky_view[4]; // active, ready, capture altitude km, reserved
 		};
 
@@ -395,7 +396,7 @@ public:
 	LocalVector<RID> capture_queue;
 	uint32_t capture_cursor = 0;
 	uint64_t last_capture_frame = UINT64_MAX;
-	void setup_sky(const RenderDataRD *p_render_data, const Size2i p_screen_size);
+	void setup_sky(const RenderDataRD *p_render_data, const Size2i p_screen_size, bool p_screen_clouds = false);
 	void update_radiance_buffers(Ref<RenderSceneBuffersRD> p_render_buffers, RID p_env, const Vector3 &p_global_pos, double p_time, float p_luminance_multiplier = 1.0, float p_brightness_multiplier = 1.0);
 	void update_res_buffers(Ref<RenderSceneBuffersRD> p_render_buffers, RID p_env, double p_time, float p_luminance_multiplier = 1.0, float p_brightness_multiplier = 1.0);
 	void draw_sky(RD::DrawListID p_draw_list, Ref<RenderSceneBuffersRD> p_render_buffers, RID p_env, RID p_fb, double p_time, float p_luminance_multiplier = 1.0, float p_brightness_multiplier = 1.0);
