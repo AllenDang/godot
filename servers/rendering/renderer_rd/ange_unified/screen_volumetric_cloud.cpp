@@ -7,7 +7,7 @@
 #include "servers/rendering/renderer_rd/shaders/ange_unified/screen_volumetric_cloud_reproject.glsl.gen.h"
 #include "servers/rendering/storage/environment_storage.h"
 
-struct ScreenVolumetricCloud::Programs : HalfRes::HalfResAir<ScreenVolumetricCloudShaderRD, ScreenVolumetricCloudReprojectShaderRD> {};
+struct ScreenVolumetricCloud::Programs : HalfRes::HalfResAir<ScreenVolumetricCloudShaderRD, ScreenVolumetricCloudReprojectShaderRD, true> {};
 
 ScreenVolumetricCloud::~ScreenVolumetricCloud() {
 	if (programs) memdelete(programs);
@@ -27,8 +27,10 @@ void ScreenVolumetricCloud::render(const RenderDataRD *data, History &history, R
 			sampled(3, field.repeat, field.weather), sampled(4, field.clamp, field.sky),
 			sampled(5, field.clamp, field.transmittance), sampled(6, nearest, depth),
 			RD::Uniform(RD::UNIFORM_TYPE_UNIFORM_BUFFER, 7, field.params), params,
-			sampled(9, field.clamp, ap->get_texture(0)), RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 10, meta));
+			sampled(9, field.clamp, ap->get_texture(0)), RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 10, meta),
+			sampled(11, nearest, field.probe));
 	};
+	if (field.flash_changed) history.environment = RID();
 	programs->render(data, history, depth, framebuffer, multiplier, frame, SNAME("screen_cloud"),
 			"ScreenVolumetricCloud/begin", "ScreenVolumetricCloud/end", Vector2(field.drift.x, field.drift.y),
 			spectral, ap->get_parameters().x, cfg.wind.w == 2, nullptr, 0, bind);

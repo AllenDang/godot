@@ -101,13 +101,15 @@ void main() {
 	float cover = smoothstep(0.19, 0.81, front.r * 0.83 + streets * 0.17);
 	cover = clamp((cover + weather.controls.x - 1.0)*1.85 + 0.30, 0.0, 1.0);
 	float type = clamp(weather.controls.y + (front.g-0.5)*0.6, 0.0, 1.0);
-	float rain = smoothstep(0.38,0.80,cover*type) * smoothstep(0.24,0.64,front.b);
+	type = mix(type, 1.0, weather.controls.z * smoothstep(0.28, 0.8, cover));
+	float rain = smoothstep(0.38,0.80,cover*mix(type,1.0,weather.controls.w)) * smoothstep(0.24,0.64,front.b);
 	float top = smoothstep(0.18,0.68,front.b*0.55 + type*cover*0.45);
 	imageStore(weather_out, id, vec4(cover, type, rain, top));
 }
 #endif
 #else
 #include "../cloud_density_inc.glsl"
+#include "../cloud_weather_inc.glsl"
 layout(local_size_x = 8, local_size_y = 8) in;
 layout(rgba16f, set = 0, binding = 0) uniform writeonly image2D cache_out;
 layout(set = 0, binding = 6) uniform sampler2D octmap_prev;
@@ -155,12 +157,13 @@ void main() {
 	// Below the lower deck's geometric sunset only the upper shell can
 	// still see the sun. Fade in lunar energy as the deck enters shadow.
 	vec3 sun = incident(p.sun, p.shell.x + p.shell.y * 0.5) * solar;
-	vec3 moon = incident(p.moon, p.shell.x + p.shell.y * 0.5) * (1.0 - solar) * vec3(0.62, 0.78, 1.0);
+	vec3 moon = lunar_incident(p.shell.x + p.shell.y * 0.5, 1.0 - solar);
 	vec3 direct = sun + moon;
 	// During the brief overlap use the body with the higher incident flux.
 	vec3 light = dot(sun, sun) >= dot(moon, moon) ? p.sun.xyz : p.moon.xyz;
 	vec3 sky = sky_radiance(dir);
-	vec3 ambient = cloud_ambient(dir);
+	Discharge bolt = cloud_discharge();
+	vec3 ambient = cloud_ambient(dir) + 0.18 * bolt.flash;
 	ambient += dot(direct, vec3(0.2126, 0.7152, 0.0722)) * vec3(0.018, 0.034, 0.064);
 	vec3 bounce = p.ground.rgb * (ambient + direct * max(0.0, light.y) / PI) * 0.48;
 	vec3 sun_phase = scattering(dot(dir, p.sun.xyz));
@@ -195,6 +198,7 @@ void main() {
 			vec3 beer_octaves = cloud_orders(tau);
 			vec3 multi = (orders * beer_octaves) * powder;
 			vec3 source = (cloud_diffuse(ambient, bounce, h) + multi) * (1.0 - 0.42*deck.rain*(1.0-h));
+			source = storm_scatter(source, bolt, pos, powder);
 			float beer = exp(-ds * rho * 3.8);
 			float w = T * (1.0 - beer);
 			L += w * source;

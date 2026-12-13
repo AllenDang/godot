@@ -9,6 +9,7 @@ layout(set = 0, binding = 1, std140) uniform Sun {
 sun;
 layout(set = 0, binding = 2) uniform sampler2D csm;
 layout(set = 0, binding = 3) uniform sampler2D cloud_map;
+layout(set = 0, binding = 14) uniform sampler2D weather_probe;
 #define CLOUD_SAMPLE(uv) textureLod(cloud_map, uv, 0.0)
 #define CLOUD_SIZE textureSize(cloud_map, 0)
 #include "../directional_cloud_shadow_inc.glsl"
@@ -97,7 +98,8 @@ void main() {
 			}
 		}
 	}
-	imageStore(shafts, id, vec4(mix(1.0, visibility, clamp(v.settings.x, 0.0, 1.0)), clamp(z, 0.0, 65000.0), 0, 0));
+	float flash = 0.18 * texelFetch(weather_probe, ivec2(0), 0).g;
+	imageStore(shafts, id, vec4(mix(1.0, visibility + flash, clamp(v.settings.x, 0.0, 1.0)), clamp(z, 0.0, 65000.0), 0, 0));
 }
 #else
 layout(local_size_x = 8, local_size_y = 4, local_size_z = 4) in;
@@ -211,6 +213,7 @@ void main() {
 	vec3 wind = vec3(v.wind_time.x, 0, v.wind_time.y) * v.wind_time.z;
 	vec3 advected = (world - wind) / 24.0;
 	float noise = 0.7 * textureLod(erosion, advected, 0.0).r + 0.3 * textureLod(erosion, advected * 2.0, 0.0).r;
+	source += 0.18 * texelFetch(weather_probe, ivec2(0), 0).rgb;
 	vec4 sample_value = vec4(min(source * v.settings.x, vec3(65000.0)), min(density * mix(0.65, 1.35, noise), 65000.0));
 	uint lane = gl_LocalInvocationIndex;
 	neighborhood[lane] = sample_value;

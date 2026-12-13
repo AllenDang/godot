@@ -688,6 +688,7 @@ RID SkyRD::Sky::get_textures(SkyTextureSetVersion p_version, RID p_default_shade
 	RenderSceneBuffersRD *near_view = p_version == SKY_TEXTURE_SET_BACKGROUND ? p_render_buffers.ptr() : nullptr;
 	sky_near_uniforms(uniforms, near_view);
 	const RID cache = HemioctCloudCache::texture(cloud_environment);
+	uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_TEXTURE, 6, HemioctCloudCache::weather_probe(cloud_environment)));
 	const RID empty = texture_storage->texture_rd_get_default(RendererRD::TextureStorage::DEFAULT_RD_TEXTURE_BLACK);
 	uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_TEXTURE, 17, cache.is_valid() ? cache : empty));
 	uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_TEXTURE, 18, cache.is_valid() ? HemioctCloudCache::field(cloud_environment).weather : empty));
@@ -1053,7 +1054,7 @@ RID SkyRD::SkySceneState::get_fog_only_texture_uniform_set(RID p_default_shader_
 			u.append_id(texture_storage->texture_rd_get_default(RendererRD::TextureStorage::DEFAULT_RD_TEXTURE_BLACK));
 			uniforms.push_back(u);
 		}
-		for (int binding : { 17, 18 }) uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_TEXTURE, binding, texture_storage->texture_rd_get_default(RendererRD::TextureStorage::DEFAULT_RD_TEXTURE_BLACK)));
+		for (int binding : { 6, 17, 18 }) uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_TEXTURE, binding, texture_storage->texture_rd_get_default(RendererRD::TextureStorage::DEFAULT_RD_TEXTURE_BLACK)));
 		sky_near_uniforms(uniforms, p_buffers);
 		if (near_active) return UniformSetCacheRD::get_singleton()->get_cache_vec(p_default_shader_rd, SKY_SET_TEXTURES, uniforms);
 		uniform_set_rid = RD::get_singleton()->uniform_set_create(uniforms, p_default_shader_rd, SKY_SET_TEXTURES);
@@ -1409,6 +1410,7 @@ void SkyRD::setup_sky(const RenderDataRD *p_render_data, const Size2i p_screen_s
 	// Approximate slant path in km, bounded at the horizon. The SkyView LUT
 	// already contains broad Mie scatter, so only add the narrow forward lobe.
 	Vector4 corona;
+	corona.w = RendererEnvironmentStorage::get_singleton()->environment_get_weather(p_render_data->environment).effects.w;
 	if (lighting.sun.w > 0 && lighting.mie_scattering > 0) {
 		const float air_mass = 1.0f / MAX(float(lighting.sun.y) + 0.035f, 0.08f);
 		const Vector3 extinction = physical_sky_view.cloud_air_extinction(sky_rid, lighting.altitude);

@@ -1,6 +1,7 @@
 #pragma once
 
 #include "half_res_air.h"
+#include "servers/rendering/renderer_rd/environment/hemioct_cloud_cache.h"
 #include "core/os/os.h"
 #include "servers/rendering/renderer_rd/shaders/ange_unified/screen_volumetric_cloud_upsample.glsl.gen.h"
 #include "servers/rendering/renderer_rd/storage_rd/material_storage.h"
@@ -19,7 +20,7 @@ inline RD::Uniform sampled(int binding, RID sampler, RID texture) {
 
 // Cloud and local fog share depth reconstruction, independent histories and
 // the same attachment blend. Only the march resources and motion model differ.
-template <typename March, typename Temporal>
+template <typename March, typename Temporal, bool Clouds = false>
 struct HalfResAir {
 	March march;
 	Temporal temporal;
@@ -32,7 +33,7 @@ struct HalfResAir {
 		RD *rd = RD::get_singleton();
 		march.initialize(Vector<String>({ "" }));
 		temporal.initialize(Vector<String>({ "" }));
-		composite.initialize(Vector<String>({ "" }));
+		composite.initialize(Vector<String>({ Clouds ? "#define CLOUD_BOW\n" : "" }));
 		march_version = march.version_create();
 		temporal_version = temporal.version_create();
 		composite_version = composite.version_create();
@@ -109,8 +110,17 @@ struct HalfResAir {
 				RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 0, filtered[front]), sampled(1, p.nearest, current),
 				sampled(2, p.nearest, distances[front]), sampled(3, p.nearest, filtered[front ^ 1]),
 				sampled(4, p.nearest, distances[front ^ 1]), params);
-		RID composite_set = cache->get_cache(p.composite.version_get_shader(p.composite_version, 0), 0,
-				sampled(0, p.nearest, filtered[front]), sampled(1, p.nearest, distances[front]), sampled(2, p.nearest, depth), params);
+		auto compose = [&](const auto &...extra) {
+			return cache->get_cache(p.composite.version_get_shader(p.composite_version, 0), 0,
+					sampled(0, p.nearest, filtered[front]), sampled(1, p.nearest, distances[front]), sampled(2, p.nearest, depth), params, extra...);
+		};
+		RID composite_set;
+		if constexpr (Clouds) {
+			const auto &field = HemioctCloudCache::field(data->environment);
+			composite_set = compose(sampled(3, p.nearest, field.probe), RD::Uniform(RD::UNIFORM_TYPE_UNIFORM_BUFFER, 7, field.params));
+		} else {
+			composite_set = compose();
+		}
 		RID pipe = p.blend_pipeline(rd->framebuffer_get_format(framebuffer));
 		static const bool profile = OS::get_singleton()->get_environment("ANGE_GPU_PASS_PROFILE") == "1";
 		if (profile) rd->capture_timestamp(begin_label);

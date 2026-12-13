@@ -4,25 +4,7 @@ layout(set = 0, binding = 2) uniform sampler3D erosion_tex;
 layout(set = 0, binding = 3) uniform sampler2D weather_tex;
 layout(set = 0, binding = 4) uniform sampler2D sky_view;
 layout(set = 0, binding = 5) uniform sampler2D transmittance_lut;
-layout(std140, set = 0, binding = 7) uniform Params {
-	vec4 eye; // world km, planet radius
-	vec4 shell; // base, depth, coverage, opacity
-	vec4 wind; // advection, shear
-	vec4 sun;
-	vec4 moon;
-	vec4 gain; // SkyView radiance scale, atmosphere height
-	vec4 extinction; // RGB per km, SkyView altitude
-	vec4 history; // camera + wind delta, current sample weight
-	vec4 zenith;
-	vec4 horizon;
-	vec4 azimuth;
-	ivec4 sweep;
-	vec4 ground; // ground albedo, authored type offset + 1 (0 = generated)
-	vec4 shadow_t, shadow_b; // light plane axes and snapped centre, km
-	vec4 lightning_pos_radius;
-	vec4 lightning_color_intensity;
-	vec4 rain_virga_params;
-} p;
+#include "cloud_params_inc.glsl"
 
 const float PI = 3.14159265;
 const vec3 OCTAVES = vec3(0.625, 0.25, 0.125);
@@ -113,12 +95,14 @@ float density_at(vec3 pos, out Deck deck, out float h) {
 	deck.gain = (1.0 + 0.65 * weather.a) * p.shell.w;
 	float cloud = shape(coord, h, deck);
 	if (cloud <= 0.0) return 0.0;
+	float storm = p.rain_virga_params.y;
 	vec3 q = coord*0.5;
+	q.y += 0.035 * storm * p.rain_virga_params.z;
 	vec3 dx = vec3(1.0/32.0,0,0);
 	vec3 dz = dx.zyx;
 	vec2 curl = vec2(textureLod(erosion_tex,q+dz,0.0).a - textureLod(erosion_tex,q-dz,0.0).a,
 			textureLod(erosion_tex,q-dx,0.0).a - textureLod(erosion_tex,q+dx,0.0).a);
-	coord.xz += curl * (0.16 + 0.09 * h);
+	coord.xz += curl * (0.16 + 0.09 * h) * (1.0 + 0.9 * storm);
 	float fbm = dot(textureLod(erosion_tex, coord * 2.0, 0.0).rgb, OCTAVES);
 	float wisps = mix(fbm, 1.0 - fbm, smoothstep(0.05, 0.55, h));
 	// Carve the silhouette more strongly than the dense core.
@@ -167,9 +151,18 @@ vec3 cloud_orders(float tau) {
 	return mix(beer, vec3(1.0), vec3(0.0, 0.055, 0.16));
 }
 
+vec3 lunar_incident(float altitude, float night) {
+	// Preserve lunar chromatic extinction and let the forward HG lobe form the rim.
+	float visible = night * smoothstep(-0.04, 0.08, p.moon.y);
+	vec3 light = incident(p.moon, altitude) * vec3(0.68, 0.81, 1.0);
+	return visible * (2.4 * light + vec3(0.023, 0.031, 0.046) * smoothstep(0.0, 0.001, p.moon.w));
+}
+
 vec3 cloud_ambient(vec3 ray) {
 	vec3 side = sky_radiance(normalize(vec3(ray.x, 0.48, ray.z)));
-	return mix(side, sky_radiance(vec3(0, 1, 0)), 0.42);
+	float night = 1.0 - smoothstep(-0.15, -0.035, p.sun.y);
+	vec3 indigo = vec3(0.005, 0.008, 0.017) * night;
+	return max(indigo, mix(side, sky_radiance(vec3(0, 1, 0)), 0.42));
 }
 
 vec3 cloud_diffuse(vec3 ambient, vec3 bounce, float h) {

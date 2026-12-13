@@ -11,8 +11,9 @@ float lfv_density(vec3 local, vec3 world, bool box, bool terrain, vec2 medium,
 	return medium.x * profile * exp(-medium.y*max(0.0,world.y-base));
 }
 
-float lfv_turbulence(vec3 world, vec3 controls, float time_s) {
+float lfv_turbulence(vec3 world, vec3 controls, float time_s, vec4 drift) {
 	vec3 wind = vec3(0.83, 0.055, 0.43) * (time_s * controls.z);
+	if (drift.w > 0.0) wind.xz = drift.xy;
 	vec3 uvw = (world - wind) * (controls.y / 24.0);
 	if (controls.x <= 0.0) return 1.0;
 	vec3 dx = vec3(1.0 / 32.0, 0, 0);

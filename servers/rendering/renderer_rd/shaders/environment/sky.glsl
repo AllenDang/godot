@@ -125,6 +125,8 @@ layout(set=2,binding=18) uniform texture2D cirrus_weather;
 #include "../hemioct_cloud_inc.glsl"
 layout(set=2,binding=7) uniform texture3D sky_near_volume;
 layout(set=2,binding=8) uniform texture2D sky_shafts;
+#include "../weather_light_inc.glsl"
+layout(set = 2, binding = 6) uniform texture2D weather_probe;
 layout(set = 2, binding = 5) uniform texture2D physical_sky_view_lut;
 #ifdef USE_CUBEMAP_PASS
 layout(set = 2, binding = 1) uniform texture2D half_res;
@@ -377,10 +379,24 @@ void main() {
 #CODE : SKY
 	}
 
+	vec4 weather_light = vec4(0);
+	if (sky_scene_data.dynamic_clouds != 0u) {
+		weather_light = texelFetch(sampler2D(weather_probe, SAMPLER_LINEAR_CLAMP), ivec2(0), 0);
+		color += 0.18 * weather_light.rgb;
+	}
+
 #ifndef USE_CUBEMAP_PASS
 	// Evaluate before both cloud paths so the disk and corona receive the
 	// same transmittance, exactly once, including the camera's foreground deck.
 	if (sky_scene_data.solar_direction.w > 0.0) {
+		if (sky_scene_data.solar_corona.w > 0.0) {
+			vec3 sun = sky_scene_data.solar_direction.xyz;
+			float visibility = sky_scene_data.dynamic_clouds != 0u ? weather_light.a : exp(-0.12 / max(0.01, sun.y));
+			// Match the hardware-depth composite even when the sky uses a custom FOV.
+			vec3 ray = sky_scene_data.dynamic_clouds != 0u ? height_fog_world_ray : cube_normal;
+			vec4 bow = solar_bows(ray, sun, sky_scene_data.solar_corona.w * visibility);
+			color = color * bow.a + bow.rgb;
+		}
 		const float g = 0.98;
 		float mu = min(dot(cube_normal, sky_scene_data.solar_direction.xyz), 1.0);
 		float d = (1.0 - g) * (1.0 - g) + 2.0 * g * (1.0 - mu);

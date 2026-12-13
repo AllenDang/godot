@@ -440,6 +440,17 @@ RendererEnvironmentStorage::VolumetricLight RendererEnvironmentStorage::environm
 	return env ? env->volumetric_light : VolumetricLight();
 }
 
+void RendererEnvironmentStorage::environment_set_weather(RID p_env, Vector4 p_weather, Vector4 p_wind) {
+	Environment *env = environment_owner.get_or_null(p_env);
+	ERR_FAIL_NULL(env);
+	env->weather = { p_weather, p_wind };
+}
+
+RendererEnvironmentStorage::Weather RendererEnvironmentStorage::environment_get_weather(RID p_env) const {
+	const Environment *env = environment_owner.get_or_null(p_env);
+	return env ? env->weather : Weather();
+}
+
 void RendererEnvironmentStorage::environment_set_dynamic_clouds(RID p_env, int p_mode, RID p_texture, Vector4 p_shape, Vector4 p_wind, Vector2 p_deck, Vector3 p_ground_albedo) {
 	Environment *env = environment_owner.get_or_null(p_env);
 	ERR_FAIL_NULL(env);

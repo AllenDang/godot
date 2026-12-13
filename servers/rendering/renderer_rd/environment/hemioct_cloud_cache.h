@@ -12,8 +12,12 @@ namespace HemioctCloudCache {
 struct Field {
 	RID params, base, erosion, weather, sky, transmittance, repeat, clamp;
 	Vector4 drift;
+	RID probe;
+	bool flash_changed = false;
 };
 const Field &field(RID env);
+RID weather_probe(RID env);
+Vector2 wind_offset(RID env, const Vector4 &wind, float time);
 RID shadow(RID env, float *control = nullptr, float *origin = nullptr);
 void update(RID env, const Transform3D &camera, const Vector3 &sun, const Color &light, float energy, double time, uint64_t frame);
 void release(RID env);

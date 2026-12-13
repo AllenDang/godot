@@ -65,6 +65,10 @@ void main() {
 				mean /= count;
 				vec4 sigma = sqrt(max(square / count - mean * mean, vec4(0))) * 1.25;
 				vec4 clipped = clamp(ycocg(previous / weight), mean - sigma, mean + sigma);
+#ifdef LOCAL_FOG_SURFACE
+				// Reuse only depth-compatible neighbours from the variance pass.
+				sample_now = mix(sample_now, rgb(mean), 0.22);
+#endif
 				sample_now = mix(sample_now, rgb(clipped), 0.90 * weight);
 			}
 		}

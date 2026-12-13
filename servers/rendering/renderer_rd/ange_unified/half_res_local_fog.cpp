@@ -1,6 +1,7 @@
 #include "half_res_local_fog.h"
 
 #include "half_res_air_impl.h"
+#include "servers/rendering/storage/environment_storage.h"
 #include "servers/rendering/renderer_rd/environment/hemioct_cloud_cache.h"
 #include "servers/rendering/renderer_rd/shaders/ange_unified/local_fog_march.glsl.gen.h"
 #include "servers/rendering/renderer_rd/shaders/ange_unified/local_fog_upsample.glsl.gen.h"
@@ -18,13 +19,20 @@ void HalfResLocalFog::render(const RenderDataRD *data, HalfResAirHistory &histor
 	if (!programs) programs = memnew(Programs);
 	struct {
 		uint32_t counts[4];
-		float zbin[4], rect[4], heights[4], cloud[4], origin[4];
+		float zbin[4], rect[4], heights[4], cloud[4], origin[4], wind[4];
 	} fog{};
 	memcpy(fog.counts, lighting.capsule_and_zbin_counts, sizeof(fog.counts));
 	fog.counts[0] = data->directional_light_count;
 	memcpy(fog.zbin, lighting.zbin_depth_params, sizeof(fog.zbin));
 	memcpy(fog.rect, lighting.fog_terrain_rect, sizeof(fog.rect));
 	memcpy(fog.heights, lighting.fog_terrain_heights, sizeof(fog.heights));
+	const Vector4 wind = RendererEnvironmentStorage::get_singleton()->environment_get_weather(data->environment).wind;
+	if (wind.w > 0) {
+		const Vector2 drift = HemioctCloudCache::wind_offset(data->environment, wind, fog.heights[3]);
+		fog.wind[0] = drift.x;
+		fog.wind[1] = drift.y;
+		fog.wind[3] = 1.f;
+	}
 	const int quality = int(fog.heights[2]);
 	fog.heights[2] = quality == 2 ? 16 : (quality == 1 ? 8 : 2);
 	const RID plate = RenderSceneDataRD::cloud_plate_resources(data->environment, fog.cloud, fog.origin);
@@ -47,7 +55,8 @@ void HalfResLocalFog::render(const RenderDataRD *data, HalfResAirHistory &histor
 				RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 9, volumes), RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 10, meta),
 				RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 11, lights->get_omni_light_buffer()),
 				RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 12, lights->get_spot_light_buffer()),
-				sampled(13, nearest, atlas.is_valid() ? atlas : empty));
+				sampled(13, nearest, atlas.is_valid() ? atlas : empty),
+				sampled(14, nearest, HemioctCloudCache::weather_probe(data->environment)));
 	};
 	programs->render(data, history, depth, framebuffer, multiplier, frame, SNAME("half_res_local_fog"),
 			"HalfResLocalFog/begin", "HalfResLocalFog/end", Vector2(), Vector4(), 0, false, &fog, sizeof(fog), bind);

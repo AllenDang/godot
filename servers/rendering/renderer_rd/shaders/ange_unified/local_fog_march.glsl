@@ -20,9 +20,10 @@ layout(rgba32f, set=0, binding=10) uniform writeonly image2D distances;
 layout(set=0, binding=11, std430) readonly buffer Omni { LightData data[]; } omni_lights;
 layout(set=0, binding=12, std430) readonly buffer Spot { LightData data[]; } spot_lights;
 layout(set=0, binding=13) uniform sampler2D local_shadows;
+layout(set=0, binding=14) uniform sampler2D weather_probe;
 layout(push_constant, std430) uniform Fog {
 	uvec4 grid;
-	vec4 depth, rect, heights, cloud, cloud_origin;
+	vec4 depth, rect, heights, cloud, cloud_origin, wind;
 } fog;
 
 #define CLOUD_SAMPLE(uv) textureLod(cloud_map, uv, 0.0)
@@ -77,7 +78,7 @@ AirSegment integrate_volumes(uvec2 pixel, uvec2 grid, vec4 depth_params, uint li
 			float softness = float((v.packed.y>>16u)&255u)/255.0;
 			float base = unpackHalf2x16(v.packed.y).x;
 			bool terrain = (v.packed.y & (1u<<25)) != 0u;
-			vec3 ambient = lfv_unpack_rgb(v.packed.z);
+			vec3 ambient = lfv_unpack_rgb(v.packed.z) + 0.18 * texelFetch(weather_probe, ivec2(0), 0).rgb;
 			vec3 albedo = lfv_unpack_rgb(v.packed.w);
 			float g = v.noise_phase.w;
 			// The second scattering order broadens the lobe in optically
@@ -93,7 +94,7 @@ AirSegment integrate_volumes(uvec2 pixel, uvec2 grid, vec4 depth_params, uint li
 				vec3 world = origin.xyz + ray * t;
 				vec3 pos = origin_view + view_ray * t;
 				float sigma = lfv_density(o+d*t,world,box,terrain,medium,softness,base,rect,heights.xy);
-				sigma *= lfv_turbulence(world, v.noise_phase.xyz, heights.w);
+				sigma *= lfv_turbulence(world, v.noise_phase.xyz, heights.w, fog.wind);
 				if (sigma <= 0.0) continue;
 				float step_tr = exp(-sigma * ds);
 				vec3 direct = vec3(0.0);
@@ -116,18 +117,27 @@ void main() {
 	if (any(greaterThanEqual(id, imageSize(radiance)))) return;
 	ivec2 size = textureSize(depth_tex, 0);
 	// Interleave near/far representatives to cover both sides of thin geometry.
-	float z = 0.0;
+	float z = 0.0, lo = 1.0, hi = 0.0, sum_z = 0.0;
 	ivec2 px = id * 2;
 	bool nearest = ((id.x + id.y) & 1) == 0;
 	for (int i = 0; i < 4; ++i) {
 		ivec2 q = min(id * 2 + ivec2(i & 1, i >> 1), size - 1);
 		float d = texelFetch(depth_tex, q, 0).r;
+		lo = min(lo, d);
+		hi = max(hi, d);
+		sum_z += d;
 		if (i == 0 || (nearest ? d > z : d < z)) {
 			z = d;
 			px = q;
 		}
 	}
 	vec2 uv = (vec2(px) + 0.5) / vec2(size);
+	// Sample continuous floor planes at the footprint centre. Keep a real
+	// near/far sample when the footprint crosses a pillar silhouette.
+	if (hi - lo <= 0.025 * hi) {
+		uv = min(vec2(id * 2 + 1), vec2(size) - 0.5) / vec2(size);
+		z = sum_z * 0.25;
+	}
 	vec3 eye, ray;
 	camera_ray(uv, eye, ray);
 	float scene = scene_distance(uv, z, eye);

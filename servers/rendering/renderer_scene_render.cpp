@@ -401,6 +401,10 @@ void RendererSceneRender::environment_set_volumetric_light_mode(RID p_env, int p
 	environment_storage.environment_set_volumetric_light_mode(p_env, p_mode, p_intensity, p_temporal_weight, p_extinction_phase_quality);
 }
 
+void RendererSceneRender::environment_set_weather(RID p_env, Vector4 p_weather, Vector4 p_wind) {
+	environment_storage.environment_set_weather(p_env, p_weather, p_wind);
+}
+
 void RendererSceneRender::environment_set_dynamic_clouds(RID p_env, int p_mode, RID p_weather_or_plate_tex, Vector4 p_shape_params, Vector4 p_wind_and_shadow_params, Vector2 p_deck, Vector3 p_ground_albedo) {
 	environment_storage.environment_set_dynamic_clouds(p_env, p_mode, p_weather_or_plate_tex, p_shape_params, p_wind_and_shadow_params, p_deck, p_ground_albedo);
 }

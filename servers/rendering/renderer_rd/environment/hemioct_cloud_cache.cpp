@@ -4,6 +4,7 @@
 #include "servers/rendering/renderer_rd/shaders/environment/cloud_shadow_map.glsl.gen.h"
 
 #include "core/os/os.h"
+#include "servers/rendering/renderer_rd/shaders/environment/cloud_weather_probe.glsl.gen.h"
 #include "servers/rendering/renderer_rd/shaders/environment/hemioct_cloud_march.glsl.gen.h"
 #include "servers/rendering/renderer_rd/storage_rd/texture_storage.h"
 #include "servers/rendering/renderer_rd/uniform_set_cache_rd.h"
@@ -12,7 +13,10 @@
 namespace HemioctCloudCache {
 namespace {
 struct Cache {
-	RID octmap[2], params, weather, generated, shadow;
+	RID octmap[2], params, weather, generated, shadow, probe;
+	Vector3 strike;
+	float pulse = 0.0f;
+	Vector2 weather_controls;
 	Field field;
 	Vector4 control, origin;
 	Vector2 deck;
@@ -39,6 +43,8 @@ enum Program {
 struct Programs {
 	HemioctCloudMarchShaderRD shader;
 	CloudShadowMapShaderRD shadow;
+	CloudWeatherProbeShaderRD probe;
+	RID probe_version, probe_pipeline;
 	RID shadow_version, shadow_pipeline;
 	RID version, pipelines[PROGRAM_COUNT], base_shape, erosion, repeat, clamp;
 };
@@ -65,6 +71,9 @@ void initialize() {
 	}
 	p.base_shape = make_texture(128, true, RD::DATA_FORMAT_R8G8B8A8_UNORM);
 	p.erosion = make_texture(32, true, RD::DATA_FORMAT_R8G8B8A8_UNORM);
+	p.probe.initialize(Vector<String>({ "" }));
+	p.probe_version = p.probe.version_create();
+	p.probe_pipeline = rd->compute_pipeline_create(p.probe.version_get_shader(p.probe_version, 0));
 	p.shadow.initialize(Vector<String>({ "" }));
 	p.shadow_version = p.shadow.version_create();
 	p.shadow_pipeline = rd->compute_pipeline_create(p.shadow.version_get_shader(p.shadow_version, 0));
@@ -100,7 +109,7 @@ void initialize() {
 }
 
 void free_cache(const Cache &c) {
-	for (RID id : { c.octmap[0], c.octmap[1], c.params, c.shadow, c.generated }) {
+	for (RID id : { c.octmap[0], c.octmap[1], c.params, c.shadow, c.generated, c.probe }) {
 		if (id.is_valid()) {
 			RD::get_singleton()->free_rid(id);
 		}
@@ -133,10 +142,22 @@ void update(RID env, const Transform3D &camera, const Vector3 &sun, const Color 
 	const bool high = cfg.wind.w == 2;
 	constexpr uint32_t size = 512;
 	auto &p = *programs;
-	const bool update_weather = cfg.texture.is_null() && (!c.generated.is_valid() || c.shape.y != cfg.shape.y || c.deck.y != cfg.deck.y || c.weather.is_valid());
+	const auto weather = storage->environment_get_weather(env);
+	const Vector4 &fx = weather.effects;
+	const Vector2 controls(fx.x, fx.z);
+	const bool update_weather = cfg.texture.is_null() && (!c.generated.is_valid() || c.weather_controls != controls || c.shape.y != cfg.shape.y || c.deck.y != cfg.deck.y || c.weather.is_valid());
 	const Vector3 &eye = camera.origin;
 	const double dt = time - c.time;
-	const bool warm = c.size != size || c.deck != cfg.deck || c.eye.distance_squared_to(eye) > 10000 || c.sun.dot(sun) < .985 ||
+	// A held flash overrides the periodic leader and secondary discharge.
+	const double interval = 3.0 / MAX(0.01f, fx.x);
+	const float phase = Math::fmod(time, interval);
+	float pulse = fx.y;
+	if (pulse == 0 && fx.x > 0 && phase < 0.35f) {
+		pulse = fx.x * MAX(Math::exp(-phase * 24.f), .62f * Math::exp(-Math::abs(phase - .12f) * 40.f));
+		if (pulse < .01f) pulse = 0;
+	}
+	const bool flash_changed = c.pulse != pulse;
+	const bool warm = flash_changed || c.size != size || c.deck != cfg.deck || c.eye.distance_squared_to(eye) > 10000 || c.sun.dot(sun) < .985 ||
 			(c.shape - cfg.shape).length_squared() > 0.04 || c.weather != cfg.texture || c.atmospheric != atmospheric || dt < 0 || dt > 1;
 	struct alignas(16) Params {
 		float eye[4], shell[4], wind[4], sun[4], moon[4], gain[4], extinction[4], history[4];
@@ -181,13 +202,36 @@ void update(RID env, const Transform3D &camera, const Vector3 &sun, const Color 
 	pc.shell[1] = (cfg.deck.x > 0 ? cfg.deck.x : thickness(cfg.shape.x)) * .001f;
 	pc.shell[2] = cfg.shape.y;
 	pc.shell[3] = cfg.shape.z;
+	if (pulse > 0) {
+		if (c.pulse == 0) {
+			Vector3 forward = -camera.basis.get_column(2);
+			forward.y = 0;
+			const float angle = fx.y > 0 ? 0 : .48f * Math::sin(Math::floor(time / interval) * 2.4);
+			c.strike = eye * .001f + forward.normalized().rotated(Vector3(0, 1, 0), angle) * MAX(2.f, pc.shell[0] * 1.8f);
+		}
+		pc.lightning_pos_radius[0] = c.strike.x;
+		pc.lightning_pos_radius[1] = pc.shell[0] + .4f * pc.shell[1];
+		pc.lightning_pos_radius[2] = c.strike.z;
+		pc.lightning_pos_radius[3] = CLAMP(.64f * pc.shell[1], .8f, 2.4f);
+		pc.lightning_color_intensity[0] = .74f;
+		pc.lightning_color_intensity[1] = .79f;
+		pc.lightning_color_intensity[2] = 1.f;
+		pc.lightning_color_intensity[3] = 7.f * pulse;
+	}
+	c.pulse = pulse;
+	c.weather_controls = controls;
+	pc.rain_virga_params[0] = fx.z;
+	pc.rain_virga_params[1] = fx.x;
+	pc.rain_virga_params[2] = time;
+	pc.rain_virga_params[3] = fx.w;
 	for (int i = 0; i < 2; ++i) {
 		// Integrate velocity, including changing headings, in the same
 		// world-space coordinates used to reproject the previous frame.
-		const float shift = MAX(dt, 0.0) * cfg.wind[i] * .001;
+		const float velocity = weather.wind.w > 0 ? weather.wind[i] : cfg.wind[i];
+		const float shift = MAX(dt, 0.0) * velocity * .001;
 		c.wind[i] = Math::fmod(c.wind[i] + shift, 128.f);
 		pc.wind[i] = c.wind[i];
-		pc.wind[2 + i] = cfg.wind[i] * .06f;
+		pc.wind[2 + i] = velocity * .06f;
 		pc.history[2 * i] -= shift;
 	}
 	pc.history[3] = 1.0 - Math::exp(-MAX(dt, .001) * period * period * 4.0);
@@ -230,7 +274,7 @@ void update(RID env, const Transform3D &camera, const Vector3 &sun, const Color 
 		if (c.generated.is_null()) c.generated = make_texture(512, false, RD::DATA_FORMAT_R8G8B8A8_UNORM);
 		const RID output = UniformSetCacheRD::get_singleton()->get_cache(p.shader.version_get_shader(p.version, WEATHER), 0,
 				RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 0, c.generated));
-		const float controls[4] = { cfg.shape.y, cfg.deck.y };
+		const float controls[4] = { cfg.shape.y, cfg.deck.y, fx.x, fx.z };
 		auto list = rd->compute_list_begin();
 		rd->compute_list_bind_compute_pipeline(list, p.pipelines[WEATHER]);
 		rd->compute_list_bind_uniform_set(list, output, 0);
@@ -245,7 +289,29 @@ void update(RID env, const Transform3D &camera, const Vector3 &sun, const Color 
 	auto sampled = [](int binding, RID sampler, RID texture) {
 		return RD::Uniform(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, binding, Vector<RID>({ sampler, texture }));
 	};
-	c.field = { c.params, p.base_shape, p.erosion, envelope, sky_view, trans, p.repeat, p.clamp, Vector4(c.wind.x, c.wind.y, cfg.shape.y, cfg.shape.z) };
+	RID probe = textures->texture_rd_get_default(RendererRD::TextureStorage::DEFAULT_RD_TEXTURE_BLACK);
+	if (pulse > 0 || fx.w > 0) {
+		if (c.probe.is_null()) {
+			RD::TextureFormat format;
+			format.width = 2;
+			format.height = 1;
+			format.format = RD::DATA_FORMAT_R32G32B32A32_SFLOAT;
+			format.usage_bits = RD::TEXTURE_USAGE_STORAGE_BIT | RD::TEXTURE_USAGE_SAMPLING_BIT;
+			c.probe = rd->texture_create(format, RD::TextureView());
+		}
+		probe = c.probe;
+		const RID output = UniformSetCacheRD::get_singleton()->get_cache(p.probe.version_get_shader(p.probe_version, 0), 0,
+				RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 0, probe),
+				sampled(1, p.repeat, p.base_shape), sampled(2, p.repeat, p.erosion), sampled(3, p.repeat, envelope),
+				sampled(4, p.clamp, sky_view), sampled(5, p.clamp, trans),
+				RD::Uniform(RD::UNIFORM_TYPE_UNIFORM_BUFFER, 7, c.params));
+		auto list = rd->compute_list_begin();
+		rd->compute_list_bind_compute_pipeline(list, p.probe_pipeline);
+		rd->compute_list_bind_uniform_set(list, output, 0);
+		rd->compute_list_dispatch(list, 1, 1, 1);
+		rd->compute_list_end();
+	}
+	c.field = { c.params, p.base_shape, p.erosion, envelope, sky_view, trans, p.repeat, p.clamp, Vector4(c.wind.x, c.wind.y, cfg.shape.y, cfg.shape.z), probe, flash_changed };
 	static const bool profile = OS::get_singleton()->get_environment("ANGE_GPU_PASS_PROFILE") == "1";
 	if (shadow_size) {
 		RID output = UniformSetCacheRD::get_singleton()->get_cache(p.shadow.version_get_shader(p.shadow_version, 0), 0,
@@ -265,6 +331,7 @@ void update(RID env, const Transform3D &camera, const Vector3 &sun, const Color 
 			RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 0, c.octmap[c.front]),
 			sampled(1, p.repeat, p.base_shape), sampled(2, p.repeat, p.erosion), sampled(3, p.repeat, envelope),
 			sampled(4, p.clamp, sky_view), sampled(5, p.clamp, trans), sampled(6, p.clamp, c.octmap[c.front ^ 1]),
+			sampled(11, p.clamp, probe),
 			RD::Uniform(RD::UNIFORM_TYPE_UNIFORM_BUFFER, 7, c.params));
 	if (profile) {
 		rd->capture_timestamp("HemioctCloud/begin");
@@ -298,6 +365,16 @@ void update(RID env, const Transform3D &camera, const Vector3 &sun, const Color 
 
 const Field &field(RID env) {
 	return caches[env].field;
+}
+
+Vector2 wind_offset(RID env, const Vector4 &wind, float time) {
+	const Cache *c = caches.getptr(env);
+	return c ? c->wind * 1000.f : Vector2(wind.x, wind.y) * time;
+}
+
+RID weather_probe(RID env) {
+	const Cache *c = caches.getptr(env);
+	return c && c->field.probe.is_valid() ? c->field.probe : RendererRD::TextureStorage::get_singleton()->texture_rd_get_default(RendererRD::TextureStorage::DEFAULT_RD_TEXTURE_BLACK);
 }
 
 RID shadow(RID env, float *control, float *origin) {
@@ -354,6 +431,7 @@ void shutdown() {
 		rd->free_rid(pipe);
 	}
 	p.shader.version_free(p.version);
+	p.probe.version_free(p.probe_version);
 	p.shadow.version_free(p.shadow_version);
 	for (RID id : { p.clamp, p.repeat, p.base_shape, p.erosion }) {
 		if (id.is_valid()) {

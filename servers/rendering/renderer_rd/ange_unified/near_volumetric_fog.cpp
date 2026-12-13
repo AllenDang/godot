@@ -147,6 +147,13 @@ void NearVolumetricFog::dispatch(RenderDataRD *data, History &history, const Inp
 	u.wind_time[0] = clouds.wind.x;
 	u.wind_time[1] = clouds.wind.y;
 	u.wind_time[2] = float(time);
+	const Vector4 wind = storage->environment_get_weather(data->environment).wind;
+	if (wind.w > 0) {
+		const Vector2 drift = HemioctCloudCache::wind_offset(data->environment, wind, time);
+		u.wind_time[0] = drift.x;
+		u.wind_time[1] = drift.y;
+		u.wind_time[2] = 1.0f;
+	}
 	u.wind_time[3] = float(frame % 4096);
 	u.screen[0] = size.x;
 	u.screen[1] = size.y;
@@ -169,6 +176,7 @@ void NearVolumetricFog::dispatch(RenderDataRD *data, History &history, const Inp
 	uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_UNIFORM_BUFFER, 1, lights->get_directional_light_buffer()));
 	uniforms.push_back(sampled(2, p.nearest, sampled_texture(directional, Textures::DEFAULT_RD_TEXTURE_DEPTH)));
 	uniforms.push_back(sampled(3, p.linear, plate));
+	uniforms.push_back(sampled(14, p.nearest, HemioctCloudCache::weather_probe(data->environment)));
 	const RID target = texture(rb.ptr(), active == 1);
 	uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 4, target));
 	RID history_tex;

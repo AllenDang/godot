@@ -51,6 +51,11 @@ public:
 		int quality = 0;
 	};
 	VolumetricLight environment_get_volumetric_light(RID p_env) const;
+	struct Weather {
+		Vector4 effects; // storm, manual discharge, precipitation, rainbow
+		Vector4 wind; // velocity XZ in m/s, gust, enabled
+	};
+	Weather environment_get_weather(RID p_env) const;
 	struct CloudPlate {
 		int mode = 0;
 		RID texture;
@@ -74,6 +79,7 @@ public:
 	};
 
 	void environment_set_sky_artistic_grading(RID p_env, Vector3 p_zenith_tint, Vector3 p_horizon_tint, Vector3 p_sun_azimuth_tint, float p_horizon_power);
+	void environment_set_weather(RID p_env, Vector4 p_weather, Vector4 p_wind);
 	void environment_set_dynamic_clouds(RID p_env, int p_mode, RID p_weather_or_plate_tex, Vector4 p_shape_params, Vector4 p_wind_and_shadow_params, Vector2 p_deck, Vector3 p_ground_albedo);
 	void environment_set_volumetric_light_mode(RID p_env, int p_mode, float p_intensity, float p_temporal_weight, Vector3 p_extinction_phase_quality);
 	void environment_set_height_fog_state(RID p_env, const Dictionary &p_state);
@@ -172,6 +178,7 @@ private:
 		Dictionary aerial_perspective_state;
 		SkyArt sky_art;
 		CloudPlate cloud_plate;
+		Weather weather;
 		VolumetricLight volumetric_light;
 		HeightFogData height_fog_data;
 		String height_fog_error;
