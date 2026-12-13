@@ -288,6 +288,7 @@ void RendererViewport::_configure_3d_render_buffers(Viewport *p_viewport) {
 			const float texture_mipmap_bias = std::log2(MIN(scaling_3d_scale, 1.0)) + p_viewport->texture_mipmap_bias;
 
 			RenderSceneBuffersConfiguration rb_config;
+			rb_config.set_postfx(p_viewport->postfx);
 			rb_config.set_render_target(p_viewport->render_target);
 			rb_config.set_internal_size(Size2i(render_width, render_height));
 			rb_config.set_target_size(Size2(target_width, target_height));
@@ -1042,6 +1043,33 @@ void RendererViewport::viewport_set_fsr_sharpness(RID p_viewport, float p_sharpn
 	ERR_FAIL_NULL(viewport);
 
 	viewport->fsr_sharpness = p_sharpness;
+	_configure_3d_render_buffers(viewport);
+}
+
+Dictionary RendererViewport::viewport_get_postfx(RID p_viewport) const {
+	const Viewport *viewport = viewport_owner.get_or_null(p_viewport);
+	ERR_FAIL_NULL_V(viewport, Dictionary());
+	const ViewportPostFX &fx = viewport->postfx;
+	Dictionary settings;
+	settings["profile"] = int(fx.profile);
+	settings["upscaler"] = int(fx.upscaler);
+	settings["mip_lod_bias_offset"] = fx.mip_lod_bias_offset;
+	settings["sharpness"] = fx.sharpness;
+	return settings;
+}
+
+void RendererViewport::viewport_set_postfx(RID p_viewport, int p_profile, int p_upscaler, float p_mip_lod_bias_offset, float p_sharpness) {
+	Viewport *viewport = viewport_owner.get_or_null(p_viewport);
+	ERR_FAIL_NULL(viewport);
+	ERR_FAIL_INDEX(p_profile, ViewportPostFX::AAA + 1);
+	ERR_FAIL_INDEX(p_upscaler, ViewportPostFX::SGSR2 + 1);
+	ERR_FAIL_COND(!(p_mip_lod_bias_offset >= -1.0f && p_mip_lod_bias_offset <= 0.5f));
+	ERR_FAIL_COND(!(p_sharpness >= 0.0f && p_sharpness <= 1.0f));
+	ViewportPostFX &fx = viewport->postfx;
+	if (fx.profile == p_profile && fx.upscaler == p_upscaler && fx.mip_lod_bias_offset == p_mip_lod_bias_offset && fx.sharpness == p_sharpness) {
+		return;
+	}
+	fx = { ViewportPostFX::Profile(p_profile), ViewportPostFX::Upscaler(p_upscaler), p_mip_lod_bias_offset, p_sharpness };
 	_configure_3d_render_buffers(viewport);
 }
 

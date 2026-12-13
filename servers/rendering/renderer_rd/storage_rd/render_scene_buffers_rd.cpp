@@ -122,24 +122,28 @@ void RenderSceneBuffersRD::free_named_texture(NamedTexture &p_named_texture) {
 }
 
 void RenderSceneBuffersRD::update_samplers() {
-	float computed_mipmap_bias = texture_mipmap_bias;
-
-	if (use_taa || (RSE::scaling_3d_mode_type(scaling_3d_mode) == RSE::VIEWPORT_SCALING_3D_TYPE_TEMPORAL)) {
-		// Use negative mipmap LOD bias when TAA or FSR2 is enabled to compensate for loss of sharpness.
-		// This restores sharpness in still images to be roughly at the same level as without TAA,
-		// but moving scenes will still be blurrier.
-		computed_mipmap_bias -= 0.5;
-	}
-
-	if (screen_space_aa == RSE::VIEWPORT_SCREEN_SPACE_AA_FXAA) {
-		// Use negative mipmap LOD bias when FXAA is enabled to compensate for loss of sharpness.
-		// If both TAA and FXAA are enabled, combine their negative LOD biases together.
-		computed_mipmap_bias -= 0.25;
+	// The viewport already folds scaling into texture_mipmap_bias. Recompute from
+	// the rounded size for temporal scaling instead of stacking generic AA offsets.
+	float computed_mipmap_bias = 0.0f;
+	auto aniso = anisotropic_filtering_level;
+	const bool upscaling = (uses_mobile_temporal_upscaler() || use_taa) && internal_size.x < target_size.x;
+	if (upscaling) {
+		computed_mipmap_bias = CLAMP(std::log2(float(internal_size.x) / float(target_size.x)) + postfx.mip_lod_bias_offset, -3.0f, 0.0f);
+		aniso = postfx.profile == ViewportPostFX::AAA ? RSE::VIEWPORT_ANISOTROPY_16X : MAX(aniso, RSE::VIEWPORT_ANISOTROPY_8X);
+	} else if (!uses_mobile_temporal_upscaler() && postfx.profile == ViewportPostFX::MOBILE && postfx.upscaler == ViewportPostFX::AUTO) {
+		// Preserve project mip settings, native TAA, FXAA and other renderer paths.
+		computed_mipmap_bias = texture_mipmap_bias;
+		if (use_taa || RSE::scaling_3d_mode_type(scaling_3d_mode) == RSE::VIEWPORT_SCALING_3D_TYPE_TEMPORAL) {
+			computed_mipmap_bias -= 0.5f;
+		}
+		if (screen_space_aa == RSE::VIEWPORT_SCREEN_SPACE_AA_FXAA) {
+			computed_mipmap_bias -= 0.25f;
+		}
 	}
 
 	RendererRD::MaterialStorage *material_storage = RendererRD::MaterialStorage::get_singleton();
 	material_storage->samplers_rd_free(samplers);
-	samplers = material_storage->samplers_rd_allocate(computed_mipmap_bias, anisotropic_filtering_level);
+	samplers = material_storage->samplers_rd_allocate(computed_mipmap_bias, aniso, upscaling);
 }
 
 void RenderSceneBuffersRD::set_taau_output(const StringName &p_name) {
@@ -177,7 +181,8 @@ void RenderSceneBuffersRD::configure(const RenderSceneBuffersConfiguration *p_co
 	RendererRD::TextureStorage *texture_storage = RendererRD::TextureStorage::get_singleton();
 
 	render_target = p_config->get_render_target();
-	force_hdr = texture_storage->render_target_get_scene_hdr(render_target) || (preferred_data_format == RD::DATA_FORMAT_B10G11R11_UFLOAT_PACK32 && texture_storage->render_target_get_transparent(render_target));
+	postfx = p_config->get_postfx();
+	force_hdr = postfx.profile == ViewportPostFX::AAA || texture_storage->render_target_get_scene_hdr(render_target) || (preferred_data_format == RD::DATA_FORMAT_B10G11R11_UFLOAT_PACK32 && texture_storage->render_target_get_transparent(render_target));
 
 	target_size = p_config->get_target_size();
 	internal_size = p_config->get_internal_size();
@@ -205,7 +210,7 @@ void RenderSceneBuffersRD::configure(const RenderSceneBuffersConfiguration *p_co
 	// Create our color buffer.
 	const bool resolve_target = msaa_3d != RSE::VIEWPORT_MSAA_DISABLED;
 	const bool transparent_bg = render_target.is_valid() && texture_storage->render_target_get_transparent(render_target);
-	if (!transparent_bg && !can_be_storage) {
+	if (postfx.profile == ViewportPostFX::MOBILE && !transparent_bg && !can_be_storage) {
 		// Non-transparent Mobile 3D viewports use 32-bit packed float HDR (B10G11R11_UFLOAT_PACK32),
 		// enabling full linear HDR range (luminance_multiplier = 1.0) at 32bpp with hardware AFBC/UBWC.
 		const uint32_t probe_usage = get_color_usage_bits(resolve_target, false, can_be_storage);

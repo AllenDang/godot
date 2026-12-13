@@ -1836,7 +1836,7 @@ void RenderAngeUnified::_render_scene(RenderDataRD *p_render_data, const Color &
 	}
 	const bool using_debug_mvs = get_debug_draw_mode() == RSE::VIEWPORT_DEBUG_DRAW_MOTION_VECTORS;
 	const RSE::ViewportScaling3DMode scaling_mode = rb->get_scaling_3d_mode();
-	const bool using_engine_taau = !is_reflection_probe && (scaling_mode == RSE::VIEWPORT_SCALING_3D_MODE_TAAU || scaling_mode == RSE::VIEWPORT_SCALING_3D_MODE_METALFX_TEMPORAL || rb->get_use_taa());
+	const bool using_engine_taau = !is_reflection_probe && (rb->uses_mobile_temporal_upscaler() || rb->get_use_taa());
 	const bool ce_needs_mvs = _compositor_effects_has_flag(p_render_data, RSE::COMPOSITOR_EFFECT_FLAG_NEEDS_MOTION_VECTORS);
 	const bool motion_vectors_required = !is_reflection_probe && (has_override_velocity || using_debug_mvs || using_engine_taau || ce_needs_mvs);
 	p_render_data->scene_data->calculate_motion_vectors = motion_vectors_required;
@@ -2117,7 +2117,10 @@ void RenderAngeUnified::_render_scene(RenderDataRD *p_render_data, const Color &
 	const bool ce_has_post_transparent = _has_compositor_effect(RSE::COMPOSITOR_EFFECT_CALLBACK_TYPE_POST_TRANSPARENT, p_render_data);
 	const bool msaa_dof = use_msaa && !is_reflection_probe && !p_render_data->transparent_bg && RSG::camera_attributes->camera_attributes_uses_dof(p_render_data->camera_attributes);
 	const bool msaa_gi = use_msaa && !is_reflection_probe && !is_multiview && (quality.screen_ao || quality.screen_bounce || quality.screen_bent_normal || quality.world_bounce || world_voxels.wants_reflections(quality.world_reflections));
-	const bool compact_export = !is_reflection_probe && scene_state.need_normal_roughness;
+	const auto &fx = rb->get_postfx();
+	const bool temporal_normals = using_engine_taau && fx.upscaler != ViewportPostFX::SGSR2 &&
+			(fx.profile == ViewportPostFX::AAA || fx.upscaler != ViewportPostFX::AUTO);
+	const bool compact_export = !is_reflection_probe && (scene_state.need_normal_roughness || temporal_normals);
 	if (!is_reflection_probe) {
 		rb_data->set_normal_export(compact_export);
 		static const bool trace = OS::get_singleton()->get_environment("ANGE_POSTFX_TRACE") == "1";
@@ -2739,7 +2742,7 @@ void RenderAngeUnified::_render_scene(RenderDataRD *p_render_data, const Color &
 		}
 		if (using_engine_taau && mobile_taau) {
 			mobile_taau->process(rb, *p_render_data->scene_data, scene_depth,
-					use_msaa ? RID() : rb_data->gbuf_depth[rb_data->curr_depth_ping ^ 1]);
+					use_msaa ? RID() : rb_data->gbuf_depth[rb_data->curr_depth_ping ^ 1], compact_export);
 			if (rb_data->prev_frame_valid) {
 				rb_data->last_resolved_color = rb->get_taau_output_texture();
 			}

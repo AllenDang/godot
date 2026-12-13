@@ -33,10 +33,20 @@
 #include "core/object/ref_counted.h"
 #include "servers/rendering/rendering_server_enums.h"
 
+struct ViewportPostFX {
+	enum Profile { MOBILE, AAA };
+	enum Upscaler { AUTO, TSR, METALFX, SGSR2 };
+	Profile profile = MOBILE;
+	Upscaler upscaler = AUTO;
+	float mip_lod_bias_offset = -0.38f;
+	float sharpness = 0.25f;
+};
+
 class RenderSceneBuffersConfiguration : public RefCounted {
 	GDCLASS(RenderSceneBuffersConfiguration, RefCounted);
 
 private:
+	ViewportPostFX postfx;
 	RID render_target;
 
 	Size2i internal_size;
@@ -57,6 +67,9 @@ protected:
 	static void _bind_methods();
 
 public:
+	const ViewportPostFX &get_postfx() const { return postfx; }
+	void set_postfx(const ViewportPostFX &p_postfx) { postfx = p_postfx; }
+
 	RID get_render_target() const { return render_target; }
 	void set_render_target(RID p_render_target) { render_target = p_render_target; }
 

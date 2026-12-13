@@ -76,6 +76,7 @@ private:
 	bool dof_used = false;
 	bool back_color_used = false;
 	void free_buffer(const StringName &p_name);
+	ViewportPostFX postfx;
 	bool force_hdr = false;
 	uint32_t max_cluster_elements = 512;
 	RD::DataFormat preferred_data_format = RD::DATA_FORMAT_MAX;
@@ -213,6 +214,10 @@ public:
 		base_data_format = force_hdr ? RD::DATA_FORMAT_R16G16B16A16_SFLOAT : preferred_data_format;
 	}
 	RD::DataFormat get_preferred_data_format() const { return preferred_data_format; }
+	bool uses_mobile_temporal_upscaler() const {
+		return scaling_3d_mode == RSE::VIEWPORT_SCALING_3D_MODE_TAAU || scaling_3d_mode == RSE::VIEWPORT_SCALING_3D_MODE_METALFX_TEMPORAL;
+	}
+	const ViewportPostFX &get_postfx() const { return postfx; }
 	RD::DataFormat get_base_data_format() const { return base_data_format; }
 	float get_luminance_multiplier() const;
 	void set_vrs(RendererRD::VRS *p_vrs) { vrs = p_vrs; }

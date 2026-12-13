@@ -32,6 +32,7 @@
 
 #include "exposure_histogram.h"
 #include "metal_fx.h"
+#include "sgsr2_upscaler.h"
 #include "temporal_upscaler.h"
 #include "servers/rendering/renderer_rd/pipeline_cache_rd.h"
 #include "servers/rendering/renderer_rd/shaders/effects/mobile_taau.glsl.gen.h"
@@ -57,6 +58,8 @@ public:
 	Vector<RID> depth_layers[2];
 	uint64_t cut = 0, last_frame = 0;
 	TemporalUpscaler *adapter = nullptr;
+	Vector<RID> uniforms;
+	bool reconstruct = false;
 	bool native = false;
 	void configure(RenderSceneBuffersRD *) override { free_data(); }
 	void free_data() override {
@@ -73,6 +76,11 @@ public:
 			depth_layers[i].clear();
 			depth_source[i] = RID();
 		}
+		for (RID buffer : uniforms) {
+			RD::get_singleton()->free_rid(buffer);
+		}
+		uniforms.clear();
+		reconstruct = false;
 		native = false;
 	}
 	RID layer(RID base, uint32_t eye, uint32_t views) {
@@ -101,6 +109,14 @@ RID attachment(const Ref<RenderSceneBuffersRD> &rb, const StringName &name, RD::
 	}
 	return rb->get_texture(RB_SCOPE_TEMPORAL, name);
 }
+// std140, shared by the raster TSR and compute SGSR2 paths.
+struct ReconstructionUniforms {
+	float reprojection[16], inverse_projection[16], previous_inverse_projection[16], camera[16];
+	float target[2], inverse_target[2], jitter[2], previous_jitter[2];
+	uint32_t reset, multiview, static_motion, has_normals;
+	float sharpness, orthogonal, padding[2];
+};
+static_assert(sizeof(ReconstructionUniforms) == 320);
 struct TemporalPush {
 	float reprojection[16];
 	float target[2], inverse_target[2], jitter[2], near_z, far_z;
@@ -113,7 +129,7 @@ struct TemporalPush {
 namespace RendererRD {
 class TemporalKernels {
 public:
-	enum Pass { CONVERT, CONVERT_SAVE_DEPTH, NATIVE_CONVERT, RESTORE_EXPOSURE, UPSCALE, PASS_COUNT };
+	enum Pass { CONVERT, CONVERT_SAVE_DEPTH, NATIVE_CONVERT, RESTORE_EXPOSURE, UPSCALE, TSR, PUBLISH, PASS_COUNT };
 	MobileTaauShaderRD shader;
 	RID version;
 	PipelineCacheRD pipelines[PASS_COUNT];
@@ -129,7 +145,9 @@ public:
 		auto list = rd->draw_list_begin(fb, RD::DRAW_IGNORE_COLOR_ALL);
 		rd->draw_list_bind_render_pipeline(list, pipelines[mode].get_render_pipeline(RD::INVALID_ID, rd->framebuffer_get_format(fb)));
 		rd->draw_list_bind_uniform_set(list, set, 0);
-		rd->draw_list_set_push_constant(list, &push, sizeof(push));
+		if (mode != TSR && mode != PUBLISH) {
+			rd->draw_list_set_push_constant(list, &push, sizeof(push));
+		}
 		rd->draw_list_draw(list, false, 1, 3);
 		rd->draw_list_end();
 		rd->draw_command_end_label();
@@ -138,9 +156,9 @@ public:
 } //namespace RendererRD
 TemporalKernels::TemporalKernels() {
 	force_fragment = OS::get_singleton()->get_environment("ANGE_POSTFX_FORCE_FS") == "1";
-	shader.initialize({ "#define CONVERT", "#define CONVERT\n#define SAVE_DEPTH", "#define CONVERT\n#define NATIVE_CONVERT", "#define RESTORE_EXPOSURE", "" });
+	shader.initialize({ "#define CONVERT", "#define CONVERT\n#define SAVE_DEPTH", "#define CONVERT\n#define NATIVE_CONVERT", "#define RESTORE_EXPOSURE", "", "#define TSR", "#define PUBLISH" });
 	version = shader.version_create();
-	const int attachments[] = { 3, 4, 2, 1, 1 };
+	const int attachments[] = { 3, 4, 2, 1, 1, 2, 1 };
 	for (int i = 0; i < PASS_COUNT; ++i) {
 		pipelines[i].setup(shader.version_get_shader(version, i), RD::RENDER_PRIMITIVE_TRIANGLES, {}, {}, {}, RD::PipelineColorBlendState::create_disabled(attachments[i]), 0);
 	}
@@ -202,6 +220,39 @@ TemporalPush temporal_push(RenderSceneBuffersRD &rb, const TemporalUpscaler::Fra
 	push.static_motion = f.static_motion;
 	return push;
 }
+class TSRTemporalAdapter final : public TemporalUpscaler {
+	TemporalKernels &kernels;
+	uint32_t write_index = 0;
+	const StringName history[2] = { SNAME("history_0"), SNAME("history_1") };
+	const StringName depth_vel[2] = { SNAME("prev_depth_vel_0"), SNAME("prev_depth_vel_1") };
+
+public:
+	explicit TSRTemporalAdapter(TemporalKernels &p_kernels) : kernels(p_kernels) {}
+	bool configure(RenderSceneBuffersRD &rb, const Configuration &cfg) override {
+		// Store geometry alongside history at the same unjittered sample locations.
+		for (int i = 0; i < 2; ++i) {
+			attachment(&rb, history[i], RD::DATA_FORMAT_R16G16B16A16_SFLOAT, cfg.target_size);
+			attachment(&rb, depth_vel[i], RD::DATA_FORMAT_R16G16B16A16_SFLOAT, cfg.target_size);
+		}
+		return true;
+	}
+	StringName resolve(RenderSceneBuffersRD &rb, const Frame &f) override {
+		if (f.eye == 0) {
+			write_index ^= 1;
+		}
+		auto slice = [&](const StringName &name) { return rb.get_texture_slice(RB_SCOPE_TEMPORAL, name, f.eye, 0); };
+		RID fb = FramebufferCacheRD::get_singleton()->get_cache(slice(history[write_index]), slice(depth_vel[write_index]));
+		RID shader = kernels.shader.version_get_shader(kernels.version, TemporalKernels::TSR);
+		RID set = UniformSetCacheRD::get_singleton()->get_cache(shader, 0,
+				RD::Uniform(RD::UNIFORM_TYPE_UNIFORM_BUFFER, 0, f.reconstruction_uniforms),
+				sample(1, f.color), sample(2, f.depth), sample(3, f.velocity), sample(4, f.reactive, true),
+				sample(5, f.normal_roughness.is_valid() ? f.normal_roughness : f.color),
+				sample(6, slice(depth_vel[write_index ^ 1])), sample(7, slice(history[write_index ^ 1]), true),
+				sample(8, f.previous_exposure));
+		kernels.draw(TemporalKernels::TSR, fb, set, {}, "TAAU v4 TSR");
+		return history[write_index];
+	}
+};
 class FragmentTemporalAdapter final : public TemporalUpscaler {
 	TemporalKernels &k;
 	uint32_t write_index = 0;
@@ -320,7 +371,7 @@ public:
 #endif
 } // namespace
 
-void MobileTAAU::process(const Ref<RenderSceneBuffersRD> &rb, const RenderSceneDataRD &scene, RID current_depth, RID previous_depth) {
+void MobileTAAU::process(const Ref<RenderSceneBuffersRD> &rb, const RenderSceneDataRD &scene, RID current_depth, RID previous_depth, bool has_normal_roughness) {
 	const Size2i src = rb->get_internal_size(), dst = rb->get_target_size();
 	const uint32_t views = rb->get_view_count();
 	RD *rd = RD::get_singleton();
@@ -333,10 +384,12 @@ void MobileTAAU::process(const Ref<RenderSceneBuffersRD> &rb, const RenderSceneD
 		rb->set_custom_data(RB_SCOPE_TEMPORAL, data);
 		view = data.ptr();
 	}
+	const ViewportPostFX &fx = rb->get_postfx();
+	const bool sgsr2 = fx.upscaler == ViewportPostFX::SGSR2;
 	if (!view->adapter) {
 		TemporalUpscaler::Configuration cfg{ src, dst, views, current_depth.is_valid() ? current_depth : rb->get_depth_texture(0) };
 #ifdef METAL_MFXTEMPORAL_ENABLED
-		if (!kernels->force_fragment && rd->has_feature(RD::SUPPORTS_METALFX_TEMPORAL)) {
+		if ((fx.upscaler == ViewportPostFX::METALFX || (fx.upscaler == ViewportPostFX::AUTO && !kernels->force_fragment)) && rd->has_feature(RD::SUPPORTS_METALFX_TEMPORAL)) {
 			auto *native = memnew(MetalTemporalAdapter(*kernels));
 			if (native->configure(*rb.ptr(), cfg)) {
 				view->native = true;
@@ -347,14 +400,30 @@ void MobileTAAU::process(const Ref<RenderSceneBuffersRD> &rb, const RenderSceneD
 		}
 #endif
 		if (!view->adapter) {
-			view->adapter = memnew(FragmentTemporalAdapter(*kernels));
-			view->adapter->configure(*rb.ptr(), cfg);
+			view->reconstruct = fx.profile == ViewportPostFX::AAA || fx.upscaler != ViewportPostFX::AUTO;
+			if (sgsr2) {
+				view->adapter = memnew(SGSR2TemporalUpscaler);
+			} else if (view->reconstruct) {
+				view->adapter = memnew(TSRTemporalAdapter(*kernels));
+			} else {
+				view->adapter = memnew(FragmentTemporalAdapter(*kernels));
+			}
+			if (!view->adapter->configure(*rb.ptr(), cfg)) {
+				view->free_data();
+				ERR_FAIL_MSG("Temporal reconstruction configuration failed.");
+			}
+			if (view->reconstruct) {
+				attachment(rb, SNAME("resolved"), RD::DATA_FORMAT_R16G16B16A16_SFLOAT, dst);
+				for (uint32_t eye = 0; eye < views; ++eye) {
+					view->uniforms.push_back(rd->uniform_buffer_create(sizeof(ReconstructionUniforms)));
+				}
+			}
 		}
 	}
 	uint64_t frame = RSG::rasterizer->get_frame_number();
 	static const bool trace = OS::get_singleton()->get_environment("ANGE_POSTFX_TRACE") == "1";
 	if (trace) {
-		print_line(vformat("PostFX resolve frame=%d backend=%s views=%d", frame, view->native ? "MetalFX" : "FS", views));
+		print_line(vformat("PostFX resolve frame=%d backend=%s views=%d", frame, view->native ? "MetalFX" : (sgsr2 ? "SGSR2" : (view->reconstruct ? "TSR" : "FS")), views));
 	}
 	bool reset = !rb->has_taau_output() || view->camera != scene.camera || view->cut != scene.cut_revision || view->last_frame + 1 != frame;
 	view->last_frame = frame;
@@ -382,7 +451,44 @@ void MobileTAAU::process(const Ref<RenderSceneBuffersRD> &rb, const RenderSceneD
 		f.reset = reset;
 		f.orthogonal = scene.cam_orthogonal;
 		f.static_motion = rb->get_msaa_3d() != RSE::VIEWPORT_MSAA_DISABLED && !rd->has_feature(RD::SUPPORTS_FRAMEBUFFER_DEPTH_RESOLVE);
+		if (view->reconstruct) {
+			f.projection = curr;
+			f.previous_projection = reset ? curr : prev;
+			if (has_normal_roughness) {
+				f.normal_roughness = rb->get_texture_slice(SNAME("compact_geometry"), SNAME("normal_roughness"), eye, 0);
+			}
+			f.reconstruction_uniforms = view->uniforms[eye];
+			ReconstructionUniforms u{};
+			MaterialStorage::store_camera(reset ? Projection() : f.reprojection, u.reprojection);
+			MaterialStorage::store_camera(f.projection.inverse(), u.inverse_projection);
+			MaterialStorage::store_camera(f.previous_projection.inverse(), u.previous_inverse_projection);
+			MaterialStorage::store_transform(scene.cam_transform, u.camera);
+			for (int axis = 0; axis < 2; ++axis) {
+				u.target[axis] = dst[axis];
+				u.inverse_target[axis] = 1.0f / dst[axis];
+				// Godot adds the projection offset to positions. The sampling jitter has opposite sign.
+				u.jitter[axis] = -f.jitter[axis];
+				u.previous_jitter[axis] = f.previous_jitter_uv[axis];
+			}
+			u.reset = reset;
+			u.multiview = views > 1;
+			u.static_motion = f.static_motion;
+			u.has_normals = f.normal_roughness.is_valid();
+			u.sharpness = fx.sharpness;
+			u.orthogonal = f.orthogonal;
+			rd->buffer_update(f.reconstruction_uniforms, 0, sizeof(u), &u);
+		}
 		output_name = view->adapter->resolve(*rb.ptr(), f);
+		if (view->reconstruct) {
+			// History alpha is a count. Restore scene alpha in the separate presentation image.
+			RID history = rb->get_texture_slice(RB_SCOPE_TEMPORAL, output_name, eye, 0);
+			output_name = SNAME("resolved");
+			RID fb = FramebufferCacheRD::get_singleton()->get_cache(rb->get_texture_slice(RB_SCOPE_TEMPORAL, output_name, eye, 0));
+			RID shader = kernels->shader.version_get_shader(kernels->version, TemporalKernels::PUBLISH);
+			RID set = UniformSetCacheRD::get_singleton()->get_cache(shader, 0,
+					RD::Uniform(RD::UNIFORM_TYPE_UNIFORM_BUFFER, 0, f.reconstruction_uniforms), sample(1, history), sample(2, f.color, true));
+			kernels->draw(TemporalKernels::PUBLISH, fb, set, {}, "Temporal Publish RCAS");
+		}
 	}
 	rb->set_taau_output(output_name);
 	if (trace) {

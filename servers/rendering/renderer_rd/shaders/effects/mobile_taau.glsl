@@ -10,6 +10,105 @@ void main() {
 #version 450
 #VERSION_DEFINES
 layout(location=0) in vec2 uv;
+#if defined(TSR) || defined(PUBLISH)
+#ifdef TSR
+#define TEMPORAL_INPUT
+#define TEMPORAL_HISTORY
+#endif
+#include "temporal_reconstruction_inc.glsl"
+layout(location = 0) out vec4 resolved;
+#ifdef TSR
+layout(set = 0, binding = 6) uniform sampler2D prev_depth_vel;
+layout(location = 1) out vec4 depth_vel;
+
+void main() {
+	ivec2 size = textureSize(color, 0);
+	vec2 q = uv * vec2(size) - params.jitter;
+	ivec2 center = ivec2(floor(q));
+	ivec2 base = ivec2(floor(q - 0.5));
+	vec3 low = vec3(65000.0), high = -low;
+	vec3 sum = vec3(0.0);
+	float mass = 0.0;
+	vec3 mu = vec3(0.0), m2 = vec3(0.0);
+	float weight = 0.0;
+	for (int i = 0; i < 9; ++i) {
+		ivec2 tap = center + ivec2(i % 3 - 1, i / 3 - 1);
+		vec2 d = vec2(tap) + 0.5 - q;
+		vec3 c = finite_hdr(texelFetch(color, clamp(tap, ivec2(0), size - 1), 0).rgb);
+		vec3 y = to_perceptual(ycocg(c));
+		float r2 = dot(d, d);
+		float sharp = exp(-4.5 * r2) * step(r2, 1.05 * 1.05);
+		sum += sharp * y;
+		mass += sharp;
+		if (central_tap(tap, base)) {
+			low = min(low, y);
+			high = max(high, y);
+		}
+		// The wider kernel estimates variance only. Perceptual compression
+		// already accounts for luminance in both current and history.
+		float w = exp(-2.29 * r2) * step(r2, 1.5 * 1.5);
+		vec3 delta = y - mu;
+		weight += w;
+		mu += delta * (w / max(weight, 1e-12));
+		m2 += w * delta * (y - mu);
+	}
+	vec3 current = clamp(sum / max(mass, 1e-12), low, high);
+	vec3 sigma = sqrt(max(m2 / max(weight, 1e-12), vec3(0.0)));
+	Geometry g = geometry_at(center);
+	depth_vel = vec4(g.linear_z, g.motion, mu.x);
+	vec2 old_uv = uv + g.motion;
+	float coverage = clamp(finite_value(textureLod(reactive, q / vec2(size), 0.0).r), 0.0, 1.0);
+	float confidence = 0.0;
+	if (params.reset == 0u && inside(old_uv) && g.expected_z >= 0.0 && coverage <= 0.85) {
+		vec3 old = textureLod(prev_depth_vel, old_uv, 0.0).xyz;
+		float error = abs(g.expected_z - old.x) / max(g.expected_z, 0.01);
+		float divergence = length((g.motion - old.yz) * params.target_size);
+		if (error <= 0.035 + 0.08 * (1.0 - g.guard) && divergence <= 2.5) {
+			confidence = 1.0 - 0.85 * coverage;
+		}
+	}
+	float speed = length(g.motion * params.target_size);
+	float gamma = mix(1.35, 0.85, smoothstep(0.0, 1.5, speed)) +
+			0.45 * pow(1.0 - g.roughness, 2.0) * step(speed, 0.5);
+	float d_min = clamp(length(floor(q) + 0.5 - q), 0.0, 0.75);
+	float proximity = mix(0.25, 1.0, exp(-3.5 * d_min * d_min));
+	resolved = accumulate_history(old_uv, current, mu, gamma * sigma, confidence, 0.04, proximity);
+}
+#else
+layout(set = 0, binding = 1) uniform sampler2D history_color;
+layout(set = 0, binding = 2) uniform sampler2D scene_color;
+
+vec3 load_color(ivec2 p) {
+	return finite_hdr(texelFetch(history_color, clamp(p, ivec2(0), textureSize(history_color, 0) - 1), 0).rgb);
+}
+
+void main() {
+	ivec2 p = ivec2(gl_FragCoord.xy);
+	vec2 q = uv - params.jitter / vec2(textureSize(scene_color, 0));
+	vec3 c = load_color(p);
+	resolved = vec4(c, clamp(finite_value(textureLod(scene_color, q, 0.0).a), 0.0, 1.0));
+	if (params.sharpness <= 0.0) {
+		return;
+	}
+	vec3 b = load_color(p + ivec2(0, -1)), d = load_color(p + ivec2(-1, 0));
+	vec3 f = load_color(p + ivec2(1, 0)), h = load_color(p + ivec2(0, 1));
+	vec3 lo = min(min(b, d), min(f, h)), hi = max(max(b, d), max(f, h));
+	vec3 mn = min(lo, c), mx = max(hi, c);
+	for (int i = 0; i < 4; ++i) {
+		vec3 corner = load_color(p + ivec2((i % 2) * 2 - 1, (i / 2) * 2 - 1));
+		mn = min(mn, corner);
+		mx = max(mx, corner);
+	}
+	// RCAS cross lobes, with a local white level for pre-exposed HDR.
+	vec3 white = max(vec3(1.0), mx * 1.25);
+	vec3 hit_min = min(lo, c) / max(4.0 * hi, vec3(1e-6));
+	vec3 hit_max = (white - max(hi, c)) / max(4.0 * (white - lo), vec3(1e-6));
+	vec3 safe_lobe = -min(hit_min, hit_max);
+	float lobe = clamp(max(max(safe_lobe.r, safe_lobe.g), safe_lobe.b), -0.1875, 0.0) * params.sharpness;
+	resolved.rgb = clamp(finite_hdr((c + lobe * (b + d + f + h)) / (1.0 + 4.0 * lobe)), mn, mx);
+}
+#endif
+#else
 layout(push_constant,std430) uniform Params {
 	mat4 reprojection;
 	vec2 target_size, inv_target_size, jitter;
@@ -101,73 +200,12 @@ layout(set=0,binding=4) uniform sampler2D u_history;
 layout(set=0,binding=5) uniform sampler2D pre_exposure;
 layout(set=0,binding=6) uniform sampler2D reactive;
 layout(location=0) out vec4 resolved;
-vec3 sample_history_catmull_rom_5(highp vec2 uv) {
-	highp vec2 sample_pos = uv * params.target_size;
-	highp vec2 tc1 = floor(sample_pos - 0.5) + 0.5;
-	highp vec2 f = sample_pos - tc1;
-	if (abs(f.x) < 1e-4 && abs(f.y) < 1e-4) {
-		return max(textureLod(u_history, uv, 0.0).rgb, vec3(0.0));
-	}
-	if (abs(f.y) < 1e-4) {
-		highp float fx = f.x;
-		highp float fx2 = fx * fx;
-		highp float w0x = fx * (-0.5 * fx2 + fx - 0.5);
-		highp float w2x = fx * (-1.5 * fx2 + 2.0 * fx + 0.5);
-		highp float w3x = fx2 * (0.5 * fx - 0.5);
-		highp float w12x = 1.0 + fx * (0.5 - 0.5 * fx);
-		highp float tc0x = (tc1.x - 1.0) * params.inv_target_size.x;
-		highp float tc3x = (tc1.x + 2.0) * params.inv_target_size.x;
-		highp float tc12x = (tc1.x + w2x / max(w12x, 1e-5)) * params.inv_target_size.x;
-		vec3 accum =
-				textureLod(u_history, vec2(tc12x, uv.y), 0.0).rgb * w12x +
-				textureLod(u_history, vec2(tc0x, uv.y), 0.0).rgb * w0x +
-				textureLod(u_history, vec2(tc3x, uv.y), 0.0).rgb * w3x;
-		return max(accum, vec3(0.0));
-	}
-	if (abs(f.x) < 1e-4) {
-		highp float fy = f.y;
-		highp float fy2 = fy * fy;
-		highp float w0y = fy * (-0.5 * fy2 + fy - 0.5);
-		highp float w2y = fy * (-1.5 * fy2 + 2.0 * fy + 0.5);
-		highp float w3y = fy2 * (0.5 * fy - 0.5);
-		highp float w12y = 1.0 + fy * (0.5 - 0.5 * fy);
-		highp float tc0y = (tc1.y - 1.0) * params.inv_target_size.y;
-		highp float tc3y = (tc1.y + 2.0) * params.inv_target_size.y;
-		highp float tc12y = (tc1.y + w2y / max(w12y, 1e-5)) * params.inv_target_size.y;
-		vec3 accum =
-				textureLod(u_history, vec2(uv.x, tc12y), 0.0).rgb * w12y +
-				textureLod(u_history, vec2(uv.x, tc0y), 0.0).rgb * w0y +
-				textureLod(u_history, vec2(uv.x, tc3y), 0.0).rgb * w3y;
-		return max(accum, vec3(0.0));
-	}
-	highp vec2 f2 = f * f;
+#endif
+#endif
 
-	highp vec2 w0 = f * (-0.5 * f2 + f - 0.5);
-	highp vec2 w2 = f * (-1.5 * f2 + 2.0 * f + 0.5);
-	highp vec2 w3 = f2 * (0.5 * f - 0.5);
-	highp vec2 w12 = 1.0 + f * (0.5 - 0.5 * f);
-
-	highp vec2 tc0 = (tc1 - 1.0) * params.inv_target_size;
-	highp vec2 tc3 = (tc1 + 2.0) * params.inv_target_size;
-	highp vec2 tc12 = (tc1 + w2 / max(w12, vec2(1e-5))) * params.inv_target_size;
-
-	float wc = w12.x * w12.y;
-	float wl = w0.x * w12.y;
-	float wr = w3.x * w12.y;
-	float wt = w12.x * w0.y;
-	float wb = w12.x * w3.y;
-	float w_sum = w12.y + w12.x * (1.0 - w12.y);
-
-	vec3 accum =
-			textureLod(u_history, vec2(tc12.x, tc12.y), 0.0).rgb * wc +
-			textureLod(u_history, vec2(tc0.x, tc12.y), 0.0).rgb * wl +
-			textureLod(u_history, vec2(tc3.x, tc12.y), 0.0).rgb * wr +
-			textureLod(u_history, vec2(tc12.x, tc0.y), 0.0).rgb * wt +
-			textureLod(u_history, vec2(tc12.x, tc3.y), 0.0).rgb * wb;
-	return max(accum / max(w_sum, 1e-5), vec3(0.0));
-}
-
-
+#if !defined(CONVERT) && !defined(RESTORE_EXPOSURE) && !defined(PUBLISH)
+#include "temporal_catmull_rom_inc.glsl"
+#ifndef TSR
 void main() {
 	vec2 coord=uv+params.jitter/vec2(textureSize(color,0));
 	resolved=textureLod(color,coord,0.0);
@@ -185,4 +223,5 @@ void main() {
 	history=clamp(history,mean-(1.25+.75*lock)*sigma,mean+(1.25+.75*lock)*sigma);
 	resolved.rgb=mix(resolved.rgb,finite_hdr(rgb(history)),mix(.90,.98,lock)*(1.0-coverage));
 }
+#endif
 #endif

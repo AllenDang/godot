@@ -908,8 +908,7 @@ void RenderForwardMobile::_render_scene(RenderDataRD *p_render_data, const Color
 	bool using_taa = !is_reflection_probe && rb->get_use_taa();
 	bool ce_needs_motion_vectors = _compositor_effects_has_flag(p_render_data, RSE::COMPOSITOR_EFFECT_FLAG_NEEDS_MOTION_VECTORS);
 
-	const bool using_upscaling = !is_reflection_probe && (rb->get_scaling_3d_mode() == RSE::VIEWPORT_SCALING_3D_MODE_TAAU ||
-			rb->get_scaling_3d_mode() == RSE::VIEWPORT_SCALING_3D_MODE_METALFX_TEMPORAL);
+	const bool using_upscaling = !is_reflection_probe && rb->uses_mobile_temporal_upscaler();
 	const bool temporal_coverage = using_taa || using_upscaling;
 	bool motion_vectors_required = !is_reflection_probe && (has_override_velocity || using_debug_mvs || ce_needs_motion_vectors || using_taa || using_upscaling);
 	p_render_data->scene_data->calculate_motion_vectors = motion_vectors_required;

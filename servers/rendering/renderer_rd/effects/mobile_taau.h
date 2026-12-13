@@ -45,6 +45,6 @@ public:
 	~MobileTAAU();
 	static RID reactive_framebuffer(const Ref<RenderSceneBuffersRD> &rb, bool resolve_depth);
 	static RID reactive_mask(const Ref<RenderSceneBuffersRD> &rb);
-	void process(const Ref<RenderSceneBuffersRD> &rb, const RenderSceneDataRD &scene, RID current_depth = RID(), RID previous_depth = RID());
+	void process(const Ref<RenderSceneBuffersRD> &rb, const RenderSceneDataRD &scene, RID current_depth = RID(), RID previous_depth = RID(), bool has_normal_roughness = false);
 };
 } //namespace RendererRD

@@ -1,6 +1,8 @@
 #pragma once
 
 #include "core/math/projection.h"
+#include "core/math/vector2.h"
+#include "core/math/vector2i.h"
 #include "core/string/string_name.h"
 #include "core/templates/rid.h"
 
@@ -20,9 +22,9 @@ public:
 	struct Frame {
 		uint32_t eye;
 		RID color, depth, history_depth, velocity, reactive;
-		RID exposure, previous_exposure;
+		RID exposure, previous_exposure, normal_roughness, reconstruction_uniforms;
 		Vector2 jitter, previous_jitter_uv;
-		Projection reprojection;
+		Projection reprojection, projection, previous_projection;
 		float near_z, far_z;
 		bool reset, orthogonal, static_motion;
 	};
