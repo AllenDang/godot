@@ -92,6 +92,8 @@ layout(set = 0, binding = 2, std140) uniform SkySceneData {
 	vec4 water_extinction;
 	vec4 water_scatter;
 	vec4 water_ray_controls;
+	vec4 water_near_profile[8];
+	vec4 water_profile_control;
 	vec4 height_fog_capture;
 	vec4 height_fog_fallback;
 	vec4 height_fog_radiance;
@@ -328,7 +330,7 @@ void main() {
 	cube_normal = mat3(params.orientation) * cube_normal;
 	cube_normal = normalize(cube_normal);
 	if (sky_scene_data.water_extinction.w != 0.0) {
-		float d = wave_water_distance(sky_scene_data.waterline, uv, wave_time);
+		float d = wave_water_distance(sky_scene_data.waterline, uv, wave_time, sky_scene_data.water_near_profile, sky_scene_data.water_profile_control.x);
 		water_coverage = camera_water_coverage(d);
 		if (sky_scene_data.water_scatter.w > 0.0 && water_coverage == 0.0) discard;
 		vec3 ray = height_fog_world_ray;
@@ -340,7 +342,7 @@ void main() {
 		vec2 slope = vec2(.052,.019)*cos(dot(entry,vec2(1.42,.52))-3.9*wave_time)
 				+ vec2(-.012,.036)*cos(dot(entry,vec2(-.91,2.73))-5.31*wave_time)
 				+ vec2(.018,-.014)*sin(dot(entry,vec2(4.23,-3.29))-7.24*wave_time);
-		vec3 N_wave = normalize(vec3(-slope.x,1.,-slope.y));
+		vec3 N_wave = normalize(vec3(-slope.x*.36,1.,-slope.y*.36));
 		float mu = clamp(dot(ray,N_wave),0.,1.);
 		float sin2_t = eta*eta*(1.-mu*mu);
 		vec3 bounced = reflect(ray,N_wave);
@@ -479,7 +481,7 @@ void main() {
 #ifndef USE_CUBEMAP_PASS
 	float lens_fade = sky_scene_data.water_extinction.w == 0. ? sky_scene_data.water_scatter.w : 0.;
 	if (lens_fade > 0. || sky_scene_data.water_extinction.w != 0.)
-		frag_color.rgb = water_lens(frag_color.rgb,uv,sky_scene_data.waterline,wave_time,lens_fade);
+		frag_color.rgb = water_lens(frag_color.rgb,uv,wave_water_distance(sky_scene_data.waterline,uv,wave_time,sky_scene_data.water_near_profile,sky_scene_data.water_profile_control.x),lens_fade);
 #endif
 	// For mobile renderer we're multiplying by 0.5 as we're using a UNORM buffer.
 	// For both mobile and clustered, we also bake in the exposure value for the environment and camera.

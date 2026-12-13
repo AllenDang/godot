@@ -223,6 +223,7 @@ void RealtimeHybridGI::initialize() {
 		water_reflect_denoise_version = water_reflect_denoise_shader.version_create();
 		water_reflect_denoise_pipeline = rd->compute_pipeline_create(water_reflect_denoise_shader.version_get_shader(water_reflect_denoise_version, 0));
 		water_caustics_shader.initialize({ "", "#define CAUSTIC_DOWNSAMPLE\n" });
+		near_shader.initialize({ "" });
 		water_underwater_godrays_shader.initialize({ "" });
 		water_caustics_version = water_caustics_shader.version_create();
 		water_underwater_godrays_version = water_underwater_godrays_shader.version_create();
@@ -307,6 +308,11 @@ void RealtimeHybridGI::free() {
 	water_reflect_denoise_shader.version_free(water_reflect_denoise_version);
 	// Version owns both pipelines. Per-viewport caustic views belong to RenderSceneBuffersRD.
 	water_caustics_shader.version_free(water_caustics_version);
+	if (near_version.is_valid()) {
+		near_shader.version_free(near_version);
+		rd->free_rid(near_buffer);
+		near_version = near_pipeline = near_buffer = RID();
+	}
 	water_underwater_godrays_shader.version_free(water_underwater_godrays_version);
 	water_shafts_denoise_shader.version_free(water_shafts_denoise_version);
 	pyramid_shader.version_free(pyramid_version);
@@ -685,7 +691,7 @@ void WaterReflectionBuffers::prepare(Ref<RenderSceneBuffersRD> rb, Size2i extent
 	}
 }
 
-RID RealtimeHybridGI::reflect_water(WaterReflectionBuffers &r, const ScreenGIHistory::CachedResources &cache, RID unified, RID geometry, RID voxel_params, const ScreenGITextures &screen, const WaterRayInputs &rt) {
+RID RealtimeHybridGI::reflect_water(WaterReflectionBuffers &r, const ScreenGIHistory::CachedResources &cache, RID scene_color_full, RID unified, RID geometry, RID voxel_params, const ScreenGITextures &screen, const WaterRayInputs &rt) {
 	auto *rd = RD::get_singleton();
 	auto *sets = UniformSetCacheRD::get_singleton();
 	auto sample = [](int b, RID sampler, RID tex) { return RD::Uniform(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, b, { sampler, tex }); };
@@ -705,6 +711,7 @@ RID RealtimeHybridGI::reflect_water(WaterReflectionBuffers &r, const ScreenGIHis
 	const RD::Uniform volume(RD::UNIFORM_TYPE_UNIFORM_BUFFER, 1, voxel_params);
 	const RD::Uniform hiz = sample(6, nearest_sampler, cache.depth_tex[slot]);
 	const RD::Uniform radiance = sample(7, water_mip_sampler, cache.radiance_tex[slot]);
+	const RD::Uniform full = sample(19, linear_sampler, scene_color_full);
 	const RD::Uniform raw(RD::UNIFORM_TYPE_IMAGE, 12, r.water_refl_raw);
 	const RD::Uniform distance(RD::UNIFORM_TYPE_IMAGE, 13, r.water_refl_hit_dist);
 	r.ray_query = rt.tlas.is_valid();
@@ -715,13 +722,13 @@ RID RealtimeHybridGI::reflect_water(WaterReflectionBuffers &r, const ScreenGIHis
 				RD::Uniform(RD::UNIFORM_TYPE_ACCELERATION_STRUCTURE, 10, rt.tlas), RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 11, rt.materials),
 				raw, distance, RD::Uniform(RD::UNIFORM_TYPE_SAMPLER, 14, water_mip_sampler),
 				RD::Uniform(RD::UNIFORM_TYPE_UNIFORM_BUFFER_DYNAMIC, 15, rt.scene), RD::Uniform(RD::UNIFORM_TYPE_UNIFORM_BUFFER, 16, rt.lights),
-				sample(17, rt.shadow_sampler, rt.shadow), sample(18, linear_sampler, rt.probes)));
+				sample(17, rt.shadow_sampler, rt.shadow), sample(18, linear_sampler, rt.probes), full));
 	} else {
 		dispatch(water_reflect_trace_pipeline, sets->get_cache(water_reflect_trace_shader.version_get_shader(water_reflect_trace_version, 0), 0,
 				voxels, volume, ubo, depth, camera, normal, hiz, radiance,
 				RD::Uniform(RD::UNIFORM_TYPE_TEXTURE, 8, screen.linear_depth.is_valid() ? screen.linear_depth : fallback_white_2d),
 				RD::Uniform(RD::UNIFORM_TYPE_TEXTURE, 9, screen.radiance.is_valid() ? screen.radiance : fallback_white_2d),
-				RD::Uniform(RD::UNIFORM_TYPE_SAMPLER, 10, nearest_sampler), RD::Uniform(RD::UNIFORM_TYPE_SAMPLER, 11, linear_sampler), raw, distance));
+				RD::Uniform(RD::UNIFORM_TYPE_SAMPLER, 10, nearest_sampler), RD::Uniform(RD::UNIFORM_TYPE_SAMPLER, 11, linear_sampler), raw, distance, full));
 	}
 	const uint32_t dst = 1 - r.ping;
 	dispatch(water_reflect_denoise_pipeline, sets->get_cache(water_reflect_denoise_shader.version_get_shader(water_reflect_denoise_version, 0), 0,
@@ -730,6 +737,51 @@ RID RealtimeHybridGI::reflect_water(WaterReflectionBuffers &r, const ScreenGIHis
 	r.ping = dst;
 	r.frame = cache.produced_frame;
 	return r.water_refl_history[dst];
+}
+
+RID RealtimeHybridGI::project_water_profile(RID unified, const WaterNearSource &source, Vector2 eye, float time) {
+	auto *rd = RD::get_singleton();
+	if (near_version.is_null()) {
+		near_version = near_shader.version_create();
+		near_pipeline = rd->compute_pipeline_create(near_shader.version_get_shader(near_version, 0));
+		near_buffer = rd->storage_buffer_create(sizeof(WaterNearProfile::samples));
+	}
+	auto *textures = RendererRD::TextureStorage::get_singleton();
+	auto resolve = [&](RID id) -> RID {
+		return id.is_valid() && textures->owns_texture(id) ? textures->texture_get_rd_texture(id) : RID();
+	};
+	RID fft = resolve(source.displacement), bed = resolve(source.bed), wave = resolve(source.wave);
+	struct Push {
+		float endpoints[4], domain[4], wake[4], eye[2], time;
+		int32_t layers;
+	} pc = {};
+	static_assert(sizeof(Push) == 64);
+	for (int i = 0; i < 4; ++i) {
+		pc.endpoints[i] = source.endpoints[i];
+		pc.domain[i] = bed.is_valid() ? source.domain[i] : (i < 2 ? source.domain[i] : 0);
+		pc.wake[i] = wave.is_valid() ? source.wake[i] : 0;
+	}
+	pc.eye[0] = eye.x;
+	pc.eye[1] = eye.y;
+	pc.time = time;
+	if (fft.is_valid()) {
+		pc.layers = MIN(3u, rd->texture_get_format(fft).array_layers);
+	} else {
+		fft = textures->texture_rd_get_default(RendererRD::TextureStorage::DEFAULT_RD_TEXTURE_2D_ARRAY_NORMAL);
+	}
+	const RID set = UniformSetCacheRD::get_singleton()->get_cache(near_shader.version_get_shader(near_version, 0), 0,
+			RD::Uniform(RD::UNIFORM_TYPE_UNIFORM_BUFFER, 0, unified),
+			RD::Uniform(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 1, { water_repeat_sampler, fft }),
+			RD::Uniform(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 2, { linear_sampler, bed.is_valid() ? bed : fallback_white_2d }),
+			RD::Uniform(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 3, { water_repeat_sampler, wave.is_valid() ? wave : fallback_white_2d }),
+			RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 4, near_buffer));
+	auto list = rd->compute_list_begin();
+	rd->compute_list_bind_compute_pipeline(list, near_pipeline);
+	rd->compute_list_bind_uniform_set(list, set, 0);
+	rd->compute_list_set_push_constant(list, &pc, sizeof(pc));
+	rd->compute_list_dispatch(list, 1, 1, 1);
+	rd->compute_list_end();
+	return near_buffer;
 }
 
 RID RealtimeHybridGI::project_water_shafts(Ref<RenderSceneBuffersRD> rb, RID unified, RID lights, RID atlas,

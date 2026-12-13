@@ -387,6 +387,11 @@ void SceneShaderAngeUnified::ShaderData::_create_pipeline(PipelineKey p_pipeline
 		depth_stencil_state.enable_depth_test = true;
 		depth_stencil_state.enable_depth_write = true;
 		depth_stencil_state.depth_compare_operator = RD::COMPARE_OP_GREATER_OR_EQUAL;
+	} else if (p_pipeline_key.version == SHADER_VERSION_WATER_UNDERSIDE || p_pipeline_key.version == SHADER_VERSION_WATER_UNDERSIDE_SUBPASS) {
+		blend_state = blend_state_blend;
+		depth_stencil_state.enable_depth_test = true;
+		depth_stencil_state.enable_depth_write = false;
+		depth_stencil_state.depth_compare_operator = RD::COMPARE_OP_GREATER_OR_EQUAL;
 	} else if (is_gbuffer_pass) {
 		// Subpass 0 writes 5 color targets: SceneColor + GBuf0 + GBuf1 + GBuf2 + GBufDepth
 		blend_state = RD::PipelineColorBlendState::create_disabled(5);
@@ -630,6 +635,8 @@ void SceneShaderAngeUnified::init(const String p_defines) {
 				shader_versions.push_back(ShaderRD::VariantDefine(water_group, base_define + "\n#define MODE_WATER_SUBPASS\n", false));
 				shader_versions.push_back(ShaderRD::VariantDefine(water_group, base_define + "\n#define MODE_WATER_SUBPASS\n#define USE_LIGHTMAP\n", false));
 				shader_versions.push_back(ShaderRD::VariantDefine(water_group, base_define + "\n#define MODE_WATER_PREPASS\n", false));
+				shader_versions.push_back(ShaderRD::VariantDefine(water_group, base_define + "\n#define MODE_WATER_UNDERSIDE\n", false));
+				shader_versions.push_back(ShaderRD::VariantDefine(water_group, base_define + "\n#define MODE_WATER_UNDERSIDE\n#define MODE_WATER_SUBPASS\n", false));
 			}
 		}
 

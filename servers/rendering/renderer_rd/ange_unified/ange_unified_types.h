@@ -90,18 +90,21 @@ struct alignas(16) AngeUnifiedParamsUBO {
 	float sdsm_active;
 	float dir_soft_cone_radius[8]; // Precomputed PCSS emitter cone radius * soft_shadow_scale for directional lights 0..7.
 	float primary_sun_prev_clip_dir[4]; // Precomputed prev_view_proj * vec4(primary_sun_world_dir, 0.0) for SSCS.
-	WaterViewMedium water_view;
+	WaterViewOptics water_view;
 	float water_budget[4]; // SSR steps, budget level (-1 for static low quality), caustic strength, fine-wave period scale.
 	float water_height_grid_bounds[4];
 	float water_caustic_params[4];
 	float water_reflection_params[4]; // Active, history valid, shaft integral ready, lens droplet fade.
 	float water_tier_flags[4]; // Tier, flags, scale, unified water receivers active.
+	WaterNearProfile water_profile;
 };
 
-static_assert(sizeof(AngeUnifiedParamsUBO) == WaterRenderContract::ubo_bytes, "AngeUnifiedParamsUBO must remain 992 bytes for std140 layout parity");
+static_assert(sizeof(AngeUnifiedParamsUBO) == WaterRenderContract::ubo_bytes, "AngeUnifiedParamsUBO must remain 1136 bytes for std140 layout parity");
 static_assert(offsetof(AngeUnifiedParamsUBO, water_height_grid_bounds) == WaterRenderContract::bounds_offset);
 static_assert(offsetof(AngeUnifiedParamsUBO, water_caustic_params) == WaterRenderContract::caustic_offset);
 static_assert(offsetof(AngeUnifiedParamsUBO, water_reflection_params) == WaterRenderContract::reflection_offset);
 static_assert(offsetof(AngeUnifiedParamsUBO, water_tier_flags) == WaterRenderContract::flags_offset);
+static_assert(offsetof(AngeUnifiedParamsUBO, water_profile) == WaterRenderContract::profile_offset);
+static_assert(offsetof(AngeUnifiedParamsUBO, water_profile) + offsetof(WaterNearProfile, control) == WaterRenderContract::profile_control_offset);
 
 } // namespace RendererSceneRenderImplementation

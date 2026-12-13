@@ -81,14 +81,113 @@ vec3 water_refracted(vec2 screen_uv, vec3 surface, vec3 geo_n, vec3 n, vec3 view
 }
 #endif
 
+#ifdef MODE_WATER_UNDERSIDE
+vec4 sample_sky_radiance(vec3 direction, float layer, float lod);
+vec3 water_window_sky(vec3 direction) {
+	vec3 color = ange_unified.flat_reflection;
+	if (sc_scene_use_reflection_cubemap()) {
+		color = sample_sky_radiance(scene_data.radiance_inverse_xform * direction, 0.0, 0.0).rgb *
+				scene_data.IBL_exposure_normalization * scene_data.ambient_light_color_energy.a;
+	}
+	return color * 2.8;
+}
+
+vec3 water_underside(vec3 vertex, vec3 wave_n) {
+	vec3 v = projection_matrix[3][3] > 0.5 ? vec3(0,0,1) : normalize(-vertex);
+	vec3 n = -normalize(wave_n);
+	float ci = clamp(dot(v, n), 0.0, 1.0);
+	const float eta = 1.333;
+	vec3 through = refract(-v, n, eta);
+	vec3 bounce = reflect(-v, n);
+	float ct = sqrt(max(0.0, 1.0 - eta*eta*(1.0-ci*ci)));
+	float fresnel = 1.0;
+	vec3 window = vec3(0.0);
+	if (ct > 0.0) {
+		float rs = (eta*ci-ct)/(eta*ci+ct);
+		float rp = (ci-eta*ct)/(ci+eta*ct);
+		fresnel = 0.5 * (rs*rs + rp*rp);
+		window = water_window_sky(through);
+		if (ct < 0.36) {
+			float fringe = .012 * (1.0 - smoothstep(0.0, .36, ct));
+			window.r = water_window_sky(normalize(through-n*fringe)).r;
+			window.b = water_window_sky(normalize(through+n*fringe)).b;
+			// Critical-angle liquid-silver rim where refracted rays graze the surface.
+			float rim = smoothstep(0.0, 0.08, ct) * (1.0 - smoothstep(0.14, 0.36, ct));
+			window += vec3(0.55, 0.95, 1.05) * rim * (1.15 * scene_data.emissive_exposure_normalization);
+		}
+		if (scene_data.directional_light_count > 0u) {
+			float sun = clamp(dot(through,directional_lights.data[0].direction),0.0,1.0);
+			window += directional_lights.data[0].color * directional_lights.data[0].energy *
+					(4.5*pow(sun,900.0)+.42*pow(sun,22.0));
+		}
+	}
+	vec3 up = scene_data.inv_view_matrix[1].xyz;
+	vec3 scatter = ange_unified.water_scatter.rgb * scene_data.emissive_exposure_normalization;
+	vec3 submerged = scatter * (.75 + .45 * (1.0 - abs(dot(up,bounce))));
+#ifndef MODE_WATER_SUBPASS
+	if ((draw_call.uv_offset_or_receiver_slot & 3u) != 0u && dot(up,bounce) < 0.0) {
+		// Only accept reflected opaque receivers inside the water column.
+		// Probe a bounded segment, never project through the eye plane.
+		for (int i=1; i<=6; ++i) {
+			vec3 q = vertex + bounce * (0.17 * float(i*i));
+			if (q.z >= -0.01) break;
+			vec2 st = water_project(q);
+			vec2 edge = min(st,1.0-st);
+			if (min(edge.x,edge.y) <= .001) break;
+			ivec2 pixel = ivec2(st * vec2(textureSize(sampler2D(water_opaque_depth,SAMPLER_NEAREST_CLAMP),0)));
+			float z = texelFetch(sampler2D(water_opaque_depth,SAMPLER_NEAREST_CLAMP),pixel,0).r;
+			if (z <= 0.0) continue;
+			vec4 p = inv_projection_matrix * vec4(st*2.0-1.0,z,1.0);
+			vec3 hit = p.xyz / p.w;
+			float below = dot(vertex-hit,up);
+			if (below < .025 || abs(hit.z-q.z) > .16+.17*float(i)) continue;
+			vec3 scene = texelFetch(sampler2D(water_scene_color_full,SAMPLER_NEAREST_CLAMP),pixel,0).rgb * float(sc_luminance_multiplier());
+			float w = smoothstep(0.,.06,min(edge.x,edge.y))*smoothstep(.025,.16,below);
+			submerged = mix(submerged, scene, w);
+			break;
+		}
+	}
+#endif
+	return mix(window,submerged,fresnel);
+}
+#endif
+
+vec4 water_sample_reflection(vec2 uv, vec3 vertex, vec3 macro_n, vec3 world_n) {
+	ivec2 size = textureSize(sampler2D(water_reflection_resolved, SAMPLER_LINEAR_CLAMP), 0);
+	mat3 to_view = transpose(mat3(scene_data.view_matrix));
+	vec3 slope = to_view * (world_n - macro_n);
+	vec3 v = normalize(-vertex);
+	vec2 edge = min(uv, 1.0 - uv);
+	float gain = smoothstep(0.0, 0.055, min(edge.x, edge.y)) * smoothstep(0.02, 0.30, dot(v, to_view * macro_n));
+	vec2 shift = (projection_matrix * vec4(slope, 0.0)).xy * 5.0;
+	shift *= gain * min(1.0, 1.5 / max(length(shift), 1e-5));
+	vec2 pixel = uv * vec2(size) - 0.5 + shift;
+	vec2 f = fract(pixel);
+	vec4 sum = vec4(0.0);
+	float mass = 0.0;
+	for (int i = 0; i < 4; ++i) {
+		ivec2 offset = ivec2(i & 1, i >> 1);
+		ivec2 p = clamp(ivec2(floor(pixel)) + offset, ivec2(0), size - 1);
+		vec4 hit = texelFetch(sampler2D(water_reflection_resolved, SAMPLER_LINEAR_CLAMP), p, 0);
+		vec3 guide = texelFetch(sampler2D(water_reflection_guide, SAMPLER_LINEAR_CLAMP), p, 0).xyz;
+		vec2 xy = mix(1.0 - f, f, vec2(offset));
+		float w = xy.x * xy.y * smoothstep(0.65, 0.995, dot(world_n, guide)) * step(1e-4, hit.a);
+		sum += w * hit;
+		mass += w;
+	}
+	// Preserve premultiplied confidence. Uncovered pixels retain sky/probe light.
+	return sum / max(mass, 0.025);
+}
+
 vec4 water_lake_hit(vec2 uv, vec3 world_normal, vec3 surface) {
 	vec2 offset = world_normal.xz * min(0.018, 0.16 / max(1.0, -surface.z));
-	vec2 sample_uv = uv + (mat3(scene_data.view_matrix) * vec3(offset.x, 0.0, offset.y)).xy;
-	vec2 edge = min(sample_uv, 1.0 - sample_uv);
+	vec2 raw_uv = uv + (mat3(scene_data.view_matrix) * vec3(offset.x, 0.0, offset.y)).xy;
+	vec2 sample_uv = clamp(raw_uv, vec2(0.002), vec2(0.998));
+	vec2 edge = min(uv, 1.0 - uv);
 	if (min(edge.x, edge.y) <= 0.0 || world_normal.y < 0.75) return vec4(0.0);
 	vec4 hit = textureLod(sampler2D(lake_reflection, SAMPLER_LINEAR_CLAMP), sample_uv, 0.0);
 	if (hit.a > 1e-4) hit.rgb /= hit.a;
-	hit.a *= smoothstep(0.0, 0.02, min(edge.x, edge.y)) * smoothstep(0.75, 0.95, world_normal.y);
+	hit.a *= smoothstep(0.0, 0.012, min(edge.x, edge.y)) * smoothstep(0.75, 0.95, world_normal.y);
 	return hit;
 }
 

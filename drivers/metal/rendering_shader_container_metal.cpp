@@ -563,6 +563,14 @@ bool RenderingShaderContainerMetal::_set_code_from_spirv(const ReflectShader &p_
 						found->get_indexes(UniformData::IndexType::ARG).texture = next_arg_index(binding_stride);
 						rb.basetype = SPIRType::BaseType::Image;
 					} break;
+					case RDC::UNIFORM_TYPE_ACCELERATION_STRUCTURE: {
+						found->data_type = MTL::DataTypeInstanceAccelerationStructure;
+						found->get_indexes(UniformData::IndexType::SLOT).buffer = next_index(Buffer, binding_stride);
+						found->get_indexes(UniformData::IndexType::ARG).buffer = next_arg_index(binding_stride);
+						// Padding uses the buffer index namespace. The SPIR-V type
+						// itself emits raytracing::instance_acceleration_structure.
+						rb.basetype = SPIRType::BaseType::Void;
+					} break;
 					case RDC::UNIFORM_TYPE_IMAGE_BUFFER:
 						CRASH_NOW_MSG("Unimplemented!"); // TODO.
 						break;

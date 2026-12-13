@@ -49,7 +49,7 @@ void main() {
 		}
 	}
 	vec4 mean = sum / max(total, 1e-6);
-	vec4 current = mix(center, mean, mix(0.25, 0.85, smoothstep(0.03, 0.4, nr.w)));
+	vec4 current = mix(center, mean, mix(0.08, 0.85, smoothstep(0.025, 0.35, nr.w)));
 	if (ange_unified.water_reflection_params.y > 0.5 && current.a > 0.0) {
 		vec2 uv = (vec2(p) + 0.5) / vec2(size);
 		vec4 pos = params.inv_proj * vec4(uv * 2.0 - 1.0, z, 1.0);

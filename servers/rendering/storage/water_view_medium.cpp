@@ -4,13 +4,15 @@
 #include "core/templates/hash_map.h"
 
 namespace {
-struct CameraMedium { RID camera; WaterViewMedium medium; };
+struct CameraMedium { RID camera; WaterViewMedium medium; WaterNearSource source; };
 Mutex medium_mutex;
 HashMap<RID,CameraMedium> media;
 struct CameraHeightGrid { RID camera; WaterHeightGrid grid; };
 HashMap<RID, CameraHeightGrid> grids;
 }
-void set_viewport_water_medium(RID target,RID camera,Vector4 waterline,Vector4 extinction,Vector4 scatter) {
+void set_viewport_water_medium(RID target,RID camera,Vector4 waterline,Vector4 extinction,Vector4 scatter,
+                               const PackedFloat32Array &profile, Vector4 control, Vector4 endpoints,
+                               Vector4 domain, Vector4 wake, RID displacement, RID bed, RID wave) {
   MutexLock lock(medium_mutex);
   if (!extinction.w && scatter.w <= 0) {
     const CameraMedium *old=media.getptr(target);
@@ -19,19 +21,26 @@ void set_viewport_water_medium(RID target,RID camera,Vector4 waterline,Vector4 e
   }
   auto &entry=media[target];
   entry.camera=camera;
+  entry.source = {endpoints, domain, wake, displacement, bed, wave};
+  entry.medium.profile = {};
+  if (extinction.w && profile.size() == 32) {
+    memcpy(entry.medium.profile.samples, profile.ptr(), sizeof(entry.medium.profile.samples));
+    for (int i=0;i<4;++i) entry.medium.profile.control[i] = control[i];
+  }
   for (int i=0;i<4;++i) {
-    entry.medium.waterline[i]=waterline[i];
-    entry.medium.extinction[i]=extinction[i];
-    entry.medium.scatter[i]=scatter[i];
+    entry.medium.optics.waterline[i]=waterline[i];
+    entry.medium.optics.extinction[i]=extinction[i];
+    entry.medium.optics.scatter[i]=scatter[i];
   }
 }
-WaterViewMedium get_viewport_water_medium(RID target) {
+WaterViewMedium get_viewport_water_medium(RID target, WaterNearSource *source) {
   MutexLock lock(medium_mutex);
   const CameraMedium *entry=media.getptr(target);
   if (!entry) return {};
+  if (source) *source = entry->source;
   auto medium = entry->medium;
-  get_water_ray_controls(target, medium.ray_controls);
-  if (medium.extinction[3] > 1.5f) medium.ray_controls[1] = 1;
+  get_water_ray_controls(target, medium.optics.ray_controls);
+  if (medium.optics.extinction[3] > 1.5f) medium.optics.ray_controls[1] = 1;
   return medium;
 }
 

@@ -579,6 +579,15 @@ struct RenderStateBase {
 	BitField<DirtyFlag> dirty = DIRTY_NONE;
 };
 
+struct MDAccelerationStructure {
+	NS::SharedPtr<MTL::AccelerationStructure> resource;
+	NS::SharedPtr<MTL::AccelerationStructureDescriptor> descriptor;
+	uint32_t scratch_size = 0;
+	// The instance descriptor retains the current array. Re-evaluate residency
+	// at dispatch since uniform sets survive TLAS rebuilds.
+	LocalVector<MTL::Resource *> children;
+};
+
 /// Abstract base class for Metal command buffers, shared between MTL3 and MTL4 implementations.
 class API_AVAILABLE(macos(11.0), ios(14.0), tvos(14.0), visionos(2.0)) MDCommandBufferBase {
 	LocalVector<CFTypeRef> _retained_resources;
@@ -732,6 +741,7 @@ public:
 
 #pragma mark - Synchronization
 
+	virtual void build_acceleration_structure(MDAccelerationStructure *p_as, MTL::Buffer *p_scratch) = 0;
 	virtual void pipeline_barrier(BitField<RDD::PipelineStageBits> p_src_stages,
 			BitField<RDD::PipelineStageBits> p_dst_stages,
 			VectorView<RDD::MemoryAccessBarrier> p_memory_barriers,
@@ -977,6 +987,7 @@ public:
 	Vector<uint8_t> arg_buffer_data; // Stored for dynamic uniform sets.
 	ResourceUsageMap usage_to_resources; // Used by Metal 3 for resource tracking.
 	Vector<RDD::BoundUniform> uniforms;
+	LocalVector<MDAccelerationStructure *> acceleration_structures;
 
 	_FORCE_INLINE_ MTL::Buffer *arg_buffer_mtl() const {
 		return arg_buffer_ptr ? arg_buffer_ptr : arg_buffer.buffer.get();

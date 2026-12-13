@@ -1225,7 +1225,7 @@ void SkyRD::setup_sky(const RenderDataRD *p_render_data, const Size2i p_screen_s
 	sky_scene_state.water_caustics = RID();
 	sky_scene_state.ubo.water_view = p_render_data->reflection_probe.is_null() && p_render_data->render_buffers.is_valid()
 			? get_viewport_water_medium(p_render_data->render_buffers->get_render_target()) : WaterViewMedium{};
-	if (shader_data->uses_light || sun_scatter_enabled || sky_scene_state.ubo.water_view.extinction[3]) {
+	if (shader_data->uses_light || sun_scatter_enabled || sky_scene_state.ubo.water_view.optics.extinction[3]) {
 		const PagedArray<RID> &lights = *p_render_data->lights;
 		// Run through the list of lights in the scene and pick out the Directional Lights.
 		// This can't be done in RenderSceneRenderRD::_setup lights because that needs to be called
@@ -1410,12 +1410,12 @@ void SkyRD::setup_sky(const RenderDataRD *p_render_data, const Size2i p_screen_s
 	sky_scene_state.ubo.height_fog_capture[3] = roughness_layers - 1;
 	sky_scene_state.ubo.height_fog_radiance[0] = sky ? sky->uv_border_size : 0.0f;
 	sky_scene_state.ubo.fog_enabled = RendererSceneRenderRD::get_singleton()->environment_get_fog_enabled(p_render_data->environment);
-	if (sky_scene_state.ubo.water_view.extinction[3] != 0.0f) {
+	if (sky_scene_state.ubo.water_view.optics.extinction[3] != 0.0f) {
 		const auto background = RendererSceneRenderRD::get_singleton()->environment_get_background(p_render_data->environment);
 		// Only the sky copy repurposes surface elevation as a clear-color mask.
 		// In air this lane still carries the lens fade.
 		const bool flat = background == RSE::ENV_BG_COLOR || background == RSE::ENV_BG_CLEAR_COLOR;
-		sky_scene_state.ubo.water_view.scatter[3] = !sky_scene_state.ubo.fog_enabled && !sky_scene_state.ubo.height_fog.control[3] && flat ? 1.0f : 0.0f;
+		sky_scene_state.ubo.water_view.optics.scatter[3] = !sky_scene_state.ubo.fog_enabled && !sky_scene_state.ubo.height_fog.control[3] && flat ? 1.0f : 0.0f;
 	}
 	sky_scene_state.ubo.fog_density = RendererSceneRenderRD::get_singleton()->environment_get_fog_density(p_render_data->environment);
 	sky_scene_state.ubo.fog_aerial_perspective = RendererSceneRenderRD::get_singleton()->environment_get_fog_aerial_perspective(p_render_data->environment);

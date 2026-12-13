@@ -1,4 +1,4 @@
-// Exact std140 UBO matching AngeUnifiedParamsUBO (992 bytes):
+// Exact std140 UBO matching AngeUnifiedParamsUBO (1136 bytes):
 struct AngeUnifiedParams {
 	mat4 prev_view_proj;
 	vec4 prev_view_depth_row;
@@ -28,4 +28,6 @@ struct AngeUnifiedParams {
 	vec4 water_caustic_params;
 	vec4 water_reflection_params;
 	vec4 water_tier_flags;
+	vec4 water_near_profile[8];
+	vec4 water_profile_control;
 };

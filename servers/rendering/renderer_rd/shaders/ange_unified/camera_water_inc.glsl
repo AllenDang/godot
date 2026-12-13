@@ -9,13 +9,18 @@ struct CameraWaterTransport {
 CameraWaterTransport camera_water_transport_for(vec3 vertex, bool receive_air_fog) {
 	vec2 uv = gl_FragCoord.xy * scene_data.screen_pixel_size;
 	float time = ange_unified.water_ray_controls.y > .5 ? 0. : scene_data.time;
-	float d = wave_water_distance(ange_unified.waterline, uv, time);
+	float d = wave_water_distance(ange_unified.waterline, uv, time, ange_unified.water_near_profile, ange_unified.water_profile_control.x);
 	bool ortho = projection_matrix[3][3] > 0.5;
 	vec3 ray = ortho ? vec3(0.0, 0.0, -1.0) : normalize(vertex);
 	float near_distance = scene_data.z_near / max(-ray.z, 1e-5);
 	float distance_m = max((ortho ? -vertex.z : length(vertex)) - near_distance, 0.0);
 	float up = dot(scene_data.inv_view_matrix[1].xyz, ray);
+#ifdef MODE_WATER_UNDERSIDE
+	// This fragment is the actual displaced exit point of the camera ray.
+	float wet_length = distance_m;
+#else
 	float wet_length = up > 0.0 ? min(distance_m, max(-d, 0.0) / up) : distance_m;
+#endif
 	vec3 wet_T = water_scene_transmission(ange_unified.water_extinction.rgb, wet_length);
 	vec4 air = vec4(0.0, 0.0, 0.0, 1.0);
 #if !defined(FOG_DISABLED) && (defined(TILE_NATIVE_FOG) || (!defined(ANGE_TILE_LIGHTING_PASS) && !defined(MODE_RENDER_DEPTH) && !defined(MODE_RSM)))
@@ -51,5 +56,7 @@ vec3 camera_water_lens(vec3 lit) {
 	float fade = ange_unified.water_reflection_params.w;
 	if (ange_unified.water_extinction.w == 0.0 && fade <= 0.0) return lit;
 	float time = ange_unified.water_ray_controls.y > .5 ? 0. : scene_data.time;
-	return water_lens(lit,gl_FragCoord.xy * scene_data.screen_pixel_size,ange_unified.waterline,time,fade);
+	vec2 uv = gl_FragCoord.xy * scene_data.screen_pixel_size;
+	float d = wave_water_distance(ange_unified.waterline,uv,time,ange_unified.water_near_profile,ange_unified.water_profile_control.x);
+	return water_lens(lit,uv,d,fade);
 }

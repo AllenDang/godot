@@ -276,6 +276,21 @@ MTL::CommandBuffer *MDCommandBuffer::command_buffer() {
 	return commandBuffer.get();
 }
 
+void MDCommandBuffer::build_acceleration_structure(MDAccelerationStructure *p_as, MTL::Buffer *p_scratch) {
+	_end();
+	MTL::AccelerationStructureCommandEncoder *enc = command_buffer()->accelerationStructureCommandEncoder();
+	// Participate in the same graph-level barrier chain as blit and compute,
+	// including when heap resources use untracked hazards.
+	if (MTL::Fence *wait = _fence_to_wait()) {
+		enc->waitForFence(wait);
+	}
+	enc->buildAccelerationStructure(p_as->resource.get(), p_as->descriptor.get(), p_scratch, 0);
+	if (MTL::Fence *signal = _fence_to_update()) {
+		enc->updateFence(signal);
+	}
+	enc->endEncoding();
+}
+
 void MDCommandBuffer::pipeline_barrier(BitField<RDD::PipelineStageBits> p_src_stages,
 		BitField<RDD::PipelineStageBits> p_dst_stages,
 		VectorView<RDD::MemoryAccessBarrier> p_memory_barriers,
@@ -1803,6 +1818,12 @@ void MDCommandBuffer::_compute_bind_uniform_sets() {
 		if (set == nullptr || index >= (uint32_t)shader->sets.size()) {
 			continue;
 		}
+		for (MDAccelerationStructure *as : set->acceleration_structures) {
+			compute.encoder->useResource(as->resource.get(), MTL::ResourceUsageRead);
+			if (!as->children.is_empty()) {
+				compute.encoder->useResources(as->children.ptr(), as->children.size(), MTL::ResourceUsageRead);
+			}
+		}
 		if (shader->uses_argument_buffers) {
 			_bind_uniforms_argument_buffers_compute(set, shader, index, dynamic_offsets);
 		} else {
@@ -2144,6 +2165,10 @@ void MDCommandBuffer::_bind_uniforms_direct(MDUniformSet *p_set, MDShader *p_sha
 			} break;
 			case RDD::UNIFORM_TYPE_IMAGE_BUFFER: {
 				CRASH_NOW_MSG("not implemented: UNIFORM_TYPE_IMAGE_BUFFER");
+			} break;
+			case RDD::UNIFORM_TYPE_ACCELERATION_STRUCTURE: {
+				auto *as = (MDAccelerationStructure *)uniform.ids[0].id;
+				compute.encoder->setAccelerationStructure(as->resource.get(), indexes.buffer);
 			} break;
 			case RDD::UNIFORM_TYPE_UNIFORM_BUFFER:
 			case RDD::UNIFORM_TYPE_STORAGE_BUFFER: {

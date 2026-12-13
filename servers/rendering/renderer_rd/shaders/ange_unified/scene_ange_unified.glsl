@@ -1223,7 +1223,7 @@ void main() {
 	}
 #endif
 
-#ifdef MODE_WATER_PREPASS
+#if defined(MODE_WATER_PREPASS) || defined(MODE_WATER_UNDERSIDE)
 	const bool water_prepass = true;
 #else
 	const bool water_prepass = false;
@@ -1235,6 +1235,8 @@ void main() {
 #if !defined(MODE_GBUFFER) && !defined(MODE_RSM) && !defined(MODE_RENDER_DEPTH) && !defined(MODE_UNSHADED)
 #ifdef MODE_WATER_PREPASS
 	float opaque_depth = textureLod(sampler2D(water_hiz, SAMPLER_NEAREST_CLAMP), water_project(vertex), 0.0).r;
+#elif defined(MODE_WATER_UNDERSIDE)
+	// Only evaluate the displaced surface and its normal below.
 #elif defined(MODE_WATER_SUBPASS)
 	water_hit = water_opaque_hit(screen_uv);
 #else
@@ -1246,7 +1248,17 @@ void main() {
 #CODE : FRAGMENT
 	}
 
-#ifdef MODE_WATER_PREPASS
+#ifdef MODE_WATER_UNDERSIDE
+#if defined(SINGLE_LAYER_WATER) && !defined(MODE_UNSHADED)
+	CameraWaterTransport path = camera_water_transport_for(vertex, false);
+	vec3 interface_rgb = water_underside(vertex, normal_highp);
+	vec3 lit = camera_water_color(interface_rgb, path) / float(sc_luminance_multiplier());
+	float coverage = premul_alpha_highp * path.coverage;
+	frag_color = vec4(clamp(camera_water_lens(lit), vec3(0.0), vec3(65000.0)) * coverage, coverage);
+#else
+	discard;
+#endif
+#elif defined(MODE_WATER_PREPASS)
 #if defined(SINGLE_LAYER_WATER) && !defined(MODE_UNSHADED)
 	if (-vertex.z >= opaque_depth || premul_alpha_highp <= 0.0) discard;
 	water_pre_depth = gl_FragCoord.z;
@@ -1984,7 +1996,7 @@ void main() {
 #endif
 #ifdef SINGLE_LAYER_WATER
 		if (ange_unified.water_reflection_params.x > 0.5) {
-			vec4 hit = textureLod(sampler2D(water_reflection_resolved, SAMPLER_LINEAR_CLAMP), screen_uv, 0.0);
+			vec4 hit = water_sample_reflection(screen_uv, vertex, ambient_n_fwd, world_n_fwd);
 			if ((draw_call.uv_offset_or_receiver_slot & 8u) != 0u) {
 				vec4 lake = water_lake_hit(screen_uv, world_n_fwd, vertex);
 				hit = vec4(lake.rgb * lake.a, lake.a) + (1.0 - lake.a) * hit;

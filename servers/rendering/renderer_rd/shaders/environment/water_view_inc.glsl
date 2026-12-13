@@ -2,12 +2,13 @@
 float camera_water_distance(vec4 corners, vec2 uv) {
   return mix(mix(corners.x,corners.y,uv.x),mix(corners.z,corners.w,uv.x),uv.y);
 }
-float wave_meniscus_offset(vec2 uv, float time) {
-	return .0038 * sin(uv.x*15.0 + time*2.4) + .0019 * sin(uv.x*33.0 - time*3.2 + uv.y*2.1);
-}
-float wave_water_distance(vec4 corners, vec2 uv, float time) {
+float wave_water_distance(vec4 corners, vec2 uv, float time, vec4 profile[8], float valid) {
 	float d = camera_water_distance(corners, uv);
-	return d + wave_meniscus_offset(uv, time) * (1.0-smoothstep(.012,.045,abs(d)));
+	if (valid < 0.5) return d;
+	float x = clamp(uv.x,0.,1.) * 31.;
+	int a = min(int(x),30), b = a+1;
+	d += mix(profile[a>>2][a&3],profile[b>>2][b&3],x-float(a));
+	return d + .002 * sin(uv.x*37.0 + time*3.2) * (1.0-smoothstep(.0,.016,abs(d)));
 }
 
 #ifndef WATER_RAY_COMPUTE
@@ -39,10 +40,9 @@ vec3 water_path_light(texture2DArray volume, vec2 uv, float path, float exit_dep
 
 // A local first-order refractive offset keeps opaque samples on tile. Evaluate
 // derivatives before any per-pixel mask, including the dry side of the waterline.
-vec3 water_lens(vec3 color, vec2 uv, vec4 corners, float time, float fade) {
+vec3 water_lens(vec3 color, vec2 uv, float d, float fade) {
 	vec3 dx = dFdx(color), dy = dFdy(color);
-	float d = wave_water_distance(corners,uv,time);
-	float width = min(.014,max(.0001,3.5*fwidth(d)));
+	float width = max(.00001,4.5*fwidth(d));
 	if (fade > 0.) {
 		vec2 grid = uv * vec2(22.,13.);
 		vec2 cell = floor(grid);
@@ -55,9 +55,12 @@ vec3 water_lens(vec3 color, vec2 uv, vec4 corners, float time, float fade) {
 		vec3 displaced = clamp((dx*p.x + dy*p.y)*6.,-color*.45,color*.45);
 		return max(vec3(0),color+film*(displaced+vec3(.49,.58,.61)*smoothstep(.35,.8,r)*smoothstep(.0,.055,-p.y)));
 	}
-	float band = 1.-smoothstep(.0,width,abs(d));
-	vec3 dispersed = clamp(dy*vec3(.73,.65,.58),-color*.32,color*.32);
-	return max(vec3(0), color+band*(dispersed*clamp(d/width*2.,-1.,1.)+vec3(.085,.105,.115)));
+	float q = d/width;
+	float band = 1.-smoothstep(.58,1.,abs(q));
+	float bevel = smoothstep(.08,.49,q)*(1.-smoothstep(.49,.91,q));
+	float tir = 1.-smoothstep(.08,.71,abs(q+.17));
+	vec3 bend = clamp(dy * vec3(2.5,2.22,1.98) * clamp(2.*q,-1.,1.), -color*.44,color*.44);
+	return max(vec3(0), (color+band*bend)*(1.-.62*tir)+bevel*vec3(.31,.38,.43));
 }
 float camera_water_coverage(float distance_m) {
   float width=max(fwidth(distance_m),.0001);

@@ -322,6 +322,7 @@ private:
 		uint32_t water_quality = 0;
 		bool water_input = false;
 		bool water_prepass = false;
+		bool water_underside = false;
 		bool water_depth_write = false;
 		bool water_zbin = false;
 		bool lake_ppr = false;
@@ -392,7 +393,7 @@ private:
 		RID voxel_params;
 		RID screen_rad;
 		RID water_depth, water_hiz, water_radiance, water_input, lake_reflection;
-		RID water_reflection_resolved, water_caustics_map, water_height_grid, water_shafts, water_scene_color_full, water_wave_field;
+		RID water_reflection_resolved, water_caustics_map, water_height_grid, water_shafts, water_scene_color_full, water_wave_field, water_reflection_guide;
 	};
 	static constexpr uint32_t RP_USET_MEMO_BUCKETS = 32;
 	struct RenderPassUsetMemoEntry {
