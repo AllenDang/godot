@@ -956,6 +956,9 @@ layout(location = 0) out float voxel_dummy;
 layout(location = 0) out vec4 rsm_flux_out;
 layout(location = 1) out vec4 rsm_normal_out;
 
+#elif defined(MODE_WATER_PREPASS)
+layout(location = 0) out float water_pre_depth;
+layout(location = 1) out vec4 water_pre_normal_rough;
 #elif defined(MODE_GBUFFER)
 
 layout(location = 0) out vec4 frag_color;
@@ -1051,6 +1054,7 @@ hvec4 fog_process(vec3 vertex) {
 #endif
 
 #include "camera_water_inc.glsl"
+#include "water_receiver_inc.glsl"
 void main() {
 #ifndef ANGE_SHADOW_DEPTH_ONLY
 #ifdef UBERSHADER
@@ -1219,11 +1223,18 @@ void main() {
 	}
 #endif
 
+#ifdef MODE_WATER_PREPASS
+	const bool water_prepass = true;
+#else
+	const bool water_prepass = false;
+#endif
 #ifdef SINGLE_LAYER_WATER
 	vec4 water_hit = vec4(0.0);
 	vec3 water_transmission = vec3(0.0);
 #if !defined(MODE_GBUFFER) && !defined(MODE_RSM) && !defined(MODE_RENDER_DEPTH) && !defined(MODE_UNSHADED)
-#ifdef MODE_WATER_SUBPASS
+#ifdef MODE_WATER_PREPASS
+	float opaque_depth = textureLod(sampler2D(water_hiz, SAMPLER_NEAREST_CLAMP), water_project(vertex), 0.0).r;
+#elif defined(MODE_WATER_SUBPASS)
 	water_hit = water_opaque_hit(screen_uv);
 #else
 	if ((draw_call.uv_offset_or_receiver_slot & 3u) != 0u) water_hit = water_opaque_hit(screen_uv);
@@ -1233,6 +1244,16 @@ void main() {
 	{
 #CODE : FRAGMENT
 	}
+
+#ifdef MODE_WATER_PREPASS
+#if defined(SINGLE_LAYER_WATER) && !defined(MODE_UNSHADED)
+	if (-vertex.z >= opaque_depth || premul_alpha_highp <= 0.0) discard;
+	water_pre_depth = gl_FragCoord.z;
+	water_pre_normal_rough = vec4(normalize(mat3(inv_view_matrix) * normal_highp), roughness_highp);
+#else
+	discard;
+#endif
+#else
 
 #ifdef ANGE_FRAG_NEEDS_VIEW
 	hvec3 view = hvec3(view_highp);
@@ -1769,6 +1790,9 @@ void main() {
 	if (sc_scene_use_reflection_cubemap()) {
 		hvec3 ref_vec = reflect(-view, indirect_normal);
 		ref_vec = mix(ref_vec, indirect_normal, roughness * roughness);
+#ifdef SINGLE_LAYER_WATER
+		ref_vec = hvec3(water_escape(vec3(ref_vec), mat3(inv_view_matrix), world_n_fwd));
+#endif
 		half horizon = min(half(1.0) + dot(ref_vec, indirect_normal), half(1.0));
 		ref_vec = hvec3(scene_data.radiance_inverse_xform * vec3(ref_vec));
 #ifdef USE_RADIANCE_OCTMAP_ARRAY
@@ -1913,6 +1937,9 @@ void main() {
 	{
 		uvec2 indices = instances.data[draw_call.instance_index].reflection_probes;
 		vec3 reflected = vec3(mix(reflect(-view, indirect_normal), indirect_normal, roughness * roughness));
+#ifdef SINGLE_LAYER_WATER
+		reflected = water_escape(reflected, mat3(inv_view_matrix), world_n_fwd);
+#endif
 		vec4 local = vec4(0.0);
 #ifdef LIGHT_CLEARCOAT_USED
 		vec4 local_coat = vec4(0.0);
@@ -1943,6 +1970,16 @@ void main() {
 		}
 #endif
 #endif
+#ifdef SINGLE_LAYER_WATER
+		if (ange_unified.water_reflection_params.x > 0.5) {
+			vec4 hit = textureLod(sampler2D(water_reflection_resolved, SAMPLER_LINEAR_CLAMP), screen_uv, 0.0);
+			if ((draw_call.uv_offset_or_receiver_slot & 8u) != 0u) {
+				vec4 lake = water_lake_hit(screen_uv, world_n_fwd, vertex);
+				hit = vec4(lake.rgb * lake.a, lake.a) + (1.0 - lake.a) * hit;
+			}
+			local = hit + (1.0 - hit.a) * local;
+		}
+#else
 		vec3 reflected_world = normalize(mat3(inv_view_matrix) * vec3(reflect(-view, indirect_normal)));
 		vec3 f0_local = vec3(F0(metallic, specular, albedo));
 		float base_f0 = max(f0_local.r, max(f0_local.g, f0_local.b));
@@ -1950,30 +1987,9 @@ void main() {
 #if defined(CUSTOM_RADIANCE_USED) || defined(USE_LIGHTMAP)
 		rough_surface = vec4(0.0);
 #endif
-#ifdef SINGLE_LAYER_WATER
-		vec3 water_geo_n = normalize(normal_interp);
-		vec3 water_world_geo_n = normalize(mat3(inv_view_matrix) * water_geo_n);
-		float refl_below = dot(reflected_world, water_world_geo_n);
-		if (refl_below < 0.02) {
-			reflected_world = normalize(reflected_world + water_world_geo_n * (0.02 - refl_below));
-		}
-		vec4 screen_hit = vec4(0.0);
-		if ((draw_call.uv_offset_or_receiver_slot & 3u) != 0u) {
-			if ((draw_call.uv_offset_or_receiver_slot & 8u) != 0u) screen_hit = water_lake_hit(screen_uv, world_n_fwd, vertex);
-			if (screen_hit.a < 1.0 && ange_unified.water_budget.x > 0.0) {
-				vec4 ssr = water_trace(vertex, water_geo_n, vec3(normal), vec3(view), float(roughness), int(ange_unified.water_budget.x));
-				float fill = (1.0 - screen_hit.a) * ssr.a;
-				float coverage = screen_hit.a + fill;
-				screen_hit = vec4((screen_hit.rgb * screen_hit.a + ssr.rgb * fill) / max(coverage, 1e-6), coverage);
-			}
-		}
-		vec4 water_reflection = vec4(screen_hit.rgb * screen_hit.a, screen_hit.a);
-		ange_reflect_world(world_pos_fwd, water_world_geo_n, reflected_world, float(roughness), base_f0, mix(base_f0, 1.0, grazing), material_visibility, rough_surface, water_reflection);
-		local = water_reflection + (1.0 - water_reflection.a) * local;
-#else
 		ange_reflect_world(world_pos_fwd, world_n_fwd, reflected_world, float(roughness), base_f0, mix(base_f0, 1.0, grazing), material_visibility, rough_surface, local);
 #endif
-#ifdef LIGHT_CLEARCOAT_USED
+#if defined(LIGHT_CLEARCOAT_USED) && !defined(SINGLE_LAYER_WATER)
 		if (clearcoat > half(0.0)) {
 			ange_reflect_world(world_pos_fwd, world_n_fwd, normalize(mat3(inv_view_matrix) * vec3(cc_ref_vec)), coat_roughness, 0.04 * float(clearcoat), mix(0.04, 1.0, pow(1.0 - clamp(float(dot(geo_normal, view)), 0.0, 1.0), 5.0)) * float(clearcoat), material_visibility, vec4(0.0), local_coat);
 		}
@@ -2032,8 +2048,16 @@ void main() {
 		}
 #endif
 		float size_A = sc_use_light_soft_shadows() ? directional_lights.data[i].size : 0.0;
+		vec3 sun_color = directional_lights.data[i].color * directional_lights.data[i].energy;
+#ifndef SINGLE_LAYER_WATER
+		// Bit 4 distinguishes the opaque custom-forward list from translucency.
+		if (i == 0u && shadow > half(0.01) && ange_unified.water_caustic_params.x > 0.0 && (draw_call.uv_offset_or_receiver_slot & 16u) != 0u) {
+			vec2 heights = water_receiver_heights(world_pos_fwd.xz);
+			sun_color *= water_receiver_sun(world_pos_fwd, heights.x, mat3(inv_view_matrix) * directional_lights.data[i].direction);
+		}
+#endif
 		light_compute(normal, hvec3(directional_lights.data[i].direction), view, saturateHalf(size_A),
-				hvec3(directional_lights.data[i].color * directional_lights.data[i].energy),
+				hvec3(sun_color),
 				true, shadow, f0, roughness, metallic, half(directional_lights.data[i].specular), albedo, alpha,
 				screen_uv, hvec3(1.0),
 #ifdef LIGHT_BACKLIGHT_USED
@@ -2332,5 +2356,6 @@ void main() {
 #endif
 #endif
 #endif // !MODE_GBUFFER && !MODE_RSM
+#endif // !MODE_WATER_PREPASS
 #endif // !ANGE_SHADOW_DEPTH_ONLY
 }

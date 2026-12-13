@@ -159,6 +159,7 @@ private:
 	KullaContyLut kulla_conty_lut;
 	RID water_absorption_lut;
 	WaterTexturesLut water_textures;
+	RID current_water_caustics, current_water_height;
 	ZBinLightGrid zbin_light_grid;
 	RealtimeHybridGI hybrid_gi;
 	WorldVoxelGI world_voxels;
@@ -207,6 +208,7 @@ private:
 		RID last_resolved_color;
 		RID last_resolved_depth;
 		ScreenGIHistory screen_history;
+		WaterReflectionBuffers water_reflections;
 		WaterBudgetView water_budget;
 		WaterBudgetGovernor draw_budget;
 
@@ -316,6 +318,7 @@ private:
 		bool allow_reflection_probes = true;
 		uint32_t water_quality = 0;
 		bool water_input = false;
+		bool water_prepass = false;
 		bool water_depth_write = false;
 		bool water_zbin = false;
 		bool lake_ppr = false;
@@ -348,7 +351,7 @@ private:
 	void _render_shadow_end(Ref<RenderSceneBuffersRD> p_rb = Ref<RenderSceneBuffersRD>(), bool p_far_leaf_cutout = true);
 
 	void _render_scene_shadows(RenderDataRD *p_render_data, RID p_primary_sun, const Vector3 &p_sun_direction);
-	TileLightFeatures _build_unified_lighting_and_shadows(RenderDataRD *p_render_data, Ref<RenderBufferDataAngeUnified> p_rb_data, bool p_is_reflection_probe, const Color &p_default_bg_color, const Color &p_flat_reflection, bool p_water);
+	TileLightFeatures _build_unified_lighting_and_shadows(RenderDataRD *p_render_data, Ref<RenderBufferDataAngeUnified> p_rb_data, bool p_is_reflection_probe, const Color &p_default_bg_color, const Color &p_flat_reflection, bool p_water, bool p_has_water, bool p_time_water);
 	RID _get_tile_lighting_shader(uint32_t p_variant);
 	RID _get_tile_lighting_pipeline(const TilePipelineKey &p_key, RID p_shader_rid);
 	RID _get_tile_base_uniform_set(uint32_t p_variant, RID p_tile_shader_rd);
@@ -386,6 +389,7 @@ private:
 		RID voxel_params;
 		RID screen_rad;
 		RID water_depth, water_hiz, water_radiance, water_input, lake_reflection;
+		RID water_reflection_resolved, water_caustics_map, water_height_grid;
 	};
 	static constexpr uint32_t RP_USET_MEMO_BUCKETS = 32;
 	struct RenderPassUsetMemoEntry {

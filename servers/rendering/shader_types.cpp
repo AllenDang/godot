@@ -157,10 +157,16 @@ ShaderTypes::ShaderTypes() {
 	shader_modes[RSE::SHADER_SPATIAL].functions["fragment"].built_ins["WATER_RAIN_FLIPBOOK"] = constt(ShaderLanguage::TYPE_SAMPLER2D);
 	shader_modes[RSE::SHADER_SPATIAL].functions["fragment"].built_ins["WATER_BREAKER_LUT"] = constt(ShaderLanguage::TYPE_SAMPLER2D);
 	shader_modes[RSE::SHADER_SPATIAL].functions["fragment"].built_ins["WATER_TIER_FLAGS"] = constt(ShaderLanguage::TYPE_VEC4);
+	shader_modes[RSE::SHADER_SPATIAL].functions["fragment"].built_ins["WATER_CAUSTICS_MAP"] = constt(ShaderLanguage::TYPE_SAMPLER2D);
+	shader_modes[RSE::SHADER_SPATIAL].functions["fragment"].built_ins["WATER_CAUSTIC_PARAMS"] = constt(ShaderLanguage::TYPE_VEC4);
+	shader_modes[RSE::SHADER_SPATIAL].functions["fragment"].built_ins["WATER_PREPASS"] = constt(ShaderLanguage::TYPE_BOOL);
 	shader_modes[RSE::SHADER_SPATIAL].functions["light"].built_ins["WATER_DETAIL_ATLAS"] = constt(ShaderLanguage::TYPE_SAMPLER2D);
 	shader_modes[RSE::SHADER_SPATIAL].functions["light"].built_ins["WATER_RAIN_FLIPBOOK"] = constt(ShaderLanguage::TYPE_SAMPLER2D);
 	shader_modes[RSE::SHADER_SPATIAL].functions["light"].built_ins["WATER_BREAKER_LUT"] = constt(ShaderLanguage::TYPE_SAMPLER2D);
 	shader_modes[RSE::SHADER_SPATIAL].functions["light"].built_ins["WATER_TIER_FLAGS"] = constt(ShaderLanguage::TYPE_VEC4);
+	shader_modes[RSE::SHADER_SPATIAL].functions["light"].built_ins["WATER_CAUSTICS_MAP"] = constt(ShaderLanguage::TYPE_SAMPLER2D);
+	shader_modes[RSE::SHADER_SPATIAL].functions["light"].built_ins["WATER_CAUSTIC_PARAMS"] = constt(ShaderLanguage::TYPE_VEC4);
+	shader_modes[RSE::SHADER_SPATIAL].functions["light"].built_ins["WATER_SUN_XZ"] = constt(ShaderLanguage::TYPE_VEC2);
 	shader_modes[RSE::SHADER_SPATIAL].functions["fragment"].built_ins["PREMUL_ALPHA_FACTOR"] = ShaderLanguage::TYPE_FLOAT;
 	shader_modes[RSE::SHADER_SPATIAL].functions["fragment"].built_ins["ALPHA"] = ShaderLanguage::TYPE_FLOAT;
 	shader_modes[RSE::SHADER_SPATIAL].functions["fragment"].built_ins["METALLIC"] = ShaderLanguage::TYPE_FLOAT;

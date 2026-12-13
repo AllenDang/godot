@@ -413,6 +413,7 @@ vec4 ange_legacy_fog_process(vec3 vertex) {
 }
 
 #include "camera_water_inc.glsl"
+#include "water_receiver_inc.glsl"
 void main() {
 	vec4 g2 = subpassLoad(gbuf2_in);
 	uint flags = uint(floor(g2.a * 255.0 + 0.5));
@@ -525,6 +526,20 @@ void main() {
 		}
 	}
 
+	vec3 world_pos = vec3(0.0);
+	bool have_world_pos = false;
+	vec2 water_y = vec2(-65504.0);
+	if (ange_unified.water_tier_flags.w > 0.5) {
+		world_pos = ange_inv_view_point(vertex);
+		have_world_pos = true;
+		water_y = water_receiver_heights(world_pos.xz);
+		if (water_y.x > -1e4 && water_y.y > water_y.x && world_pos.y < water_y.y) {
+			float wetness = smoothstep(water_y.x - 0.15, water_y.x - 0.06, world_pos.y)
+					* (1.0 - smoothstep(water_y.x, water_y.y, world_pos.y));
+			albedo *= mix(1.0, 0.55, wetness);
+			roughness = mix(roughness, 0.08, wetness * 0.85);
+		}
+	}
 	float dielectric_f0 = 0.16 * specular * specular;
 	vec3 f0 = mix(vec3(dielectric_f0), albedo, vec3(metallic));
 #ifdef TILE_EXTENDED_SHADING
@@ -553,8 +568,6 @@ void main() {
 	bool have_kc_prefactor = false;
 
 	// 1. Directional Lights + D32_SFLOAT 2048^2 PCSS Variable-Penumbra Shadows + Screen-Space Contact Shadows:
-	vec3 world_pos = vec3(0.0);
-	bool have_world_pos = false;
 	vec4 prev_clip_pos = vec4(0.0);
 	bool have_prev_clip = false;
 	uint dir_count = sc_directional_lights(scene_data.directional_light_count);
@@ -593,6 +606,9 @@ void main() {
 
 		if (shadow > 1e-5) {
 			vec3 l_rad = directional_lights.data[i].color * directional_lights.data[i].energy;
+			if (i == 0u && shadow > 0.01 && ange_unified.water_caustic_params.x > 0.0) {
+				l_rad *= water_receiver_sun(world_pos, water_y.x, ange_inv_view_dir(L));
+			}
 			ange_eval_direct_brdf(
 					N, V, L, size_A, l_rad, shadow, directional_lights.data[i].specular,
 					shading_model, albedo, roughness, r_clamped_px, alpha_px, metallic, f0, f90_px,

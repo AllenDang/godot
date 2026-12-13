@@ -39,12 +39,26 @@
 #include "servers/rendering/renderer_rd/shaders/ange_unified/gi_screen_guide.glsl.gen.h"
 #include "servers/rendering/renderer_rd/shaders/ange_unified/gi_screen_probes.glsl.gen.h"
 #include "servers/rendering/renderer_rd/shaders/ange_unified/lake_ppr.glsl.gen.h"
+#include "servers/rendering/renderer_rd/shaders/ange_unified/water_reflect_trace.glsl.gen.h"
+#include "servers/rendering/renderer_rd/shaders/ange_unified/water_reflect_denoise.glsl.gen.h"
+#include "servers/rendering/renderer_rd/shaders/ange_unified/water_caustics.glsl.gen.h"
 #include "servers/rendering/renderer_rd/storage_rd/render_scene_buffers_rd.h"
 #include "servers/rendering/storage/environment_storage.h"
 
 namespace RendererSceneRenderImplementation {
 
 // Per render buffer: raster camera for the pending input and for the last filtered output.
+struct WaterReflectionBuffers {
+	Size2i size;
+	int tier = 0;
+	uint64_t frame = 0;
+	uint32_t ping = 0;
+	RID water_pre_depth, water_pre_normal_rough, framebuffer;
+	RID water_refl_raw, water_refl_hit_dist, water_refl_history[2];
+
+	void prepare(Ref<RenderSceneBuffersRD> p_rb, Size2i p_size, int p_tier);
+};
+
 struct ScreenGIHistory {
 	uint64_t input_frame = 0;
 	Projection projection;
@@ -160,6 +174,13 @@ private:
 	RID guide_version;
 	RID guide_pipeline;
 	LakePprShaderRD ppr_shader;
+	WaterReflectTraceShaderRD water_reflect_trace_shader;
+	RID water_reflect_trace_version, water_reflect_trace_pipeline;
+	WaterReflectDenoiseShaderRD water_reflect_denoise_shader;
+	RID water_reflect_denoise_version, water_reflect_denoise_pipeline;
+	WaterCausticsShaderRD water_caustics_shader;
+	RID water_caustics_version, water_caustics_pipeline;
+	RID water_mip_sampler, water_repeat_sampler;
 	RID ppr_version, ppr_pipeline[3], ppr_bounds;
 	uint32_t ppr_bounds_capacity = 0;
 	GiHizPyramidShaderRD pyramid_shader;
@@ -191,7 +212,9 @@ private:
 	void reduce_pyramid(ScreenGIHistory::CachedResources &rc, uint32_t dst, RID src_z, RID src_color, bool water);
 public:
 	RID project_lake(Ref<RenderSceneBuffersRD> rb, ScreenGIHistory &history, const Vector4 &plane, const LocalVector<float> &layer_bounds);
-	void produce_water_pyramid(Ref<RenderSceneBuffersRD> p_rb, ScreenGIHistory &r_history, const RendererEnvironmentStorage::UnifiedLighting &p_quality, const Projection &p_projection, const Transform3D &p_camera, RID p_saved_depth, uint64_t p_frame);
+	RID reflect_water(WaterReflectionBuffers &r, const ScreenGIHistory::CachedResources &cache, RID unified, RID geometry, RID voxel_params, const ScreenGITextures &screen);
+	RID project_caustics(Ref<RenderSceneBuffersRD> rb, int size, RID detail, const Vector3 &sun, float time);
+	void produce_water_pyramid(Ref<RenderSceneBuffersRD> p_rb, ScreenGIHistory &r_history, const RendererEnvironmentStorage::UnifiedLighting &p_quality, const Projection &p_projection, const Transform3D &p_camera, RID p_saved_depth, uint64_t p_frame, bool p_m1_valid);
 	void initialize();
 	void free();
 

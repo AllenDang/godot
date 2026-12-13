@@ -104,8 +104,7 @@ struct WaterBudgetGovernor {
 
 	int ssr_steps() const {
 		if (!pyramid.active || budget_level >= 2) return 0;
-		const int steps = screen_quality >= 2 && high_fx.active ? 12 : 8;
-		// High quality halves its full-quality tracing budget on level one.
-		return budget_level == 1 ? (screen_quality >= 2 ? 6 : 4) : steps;
+		const int steps = screen_quality >= 3 ? 32 : (screen_quality == 2 ? 24 : 16);
+		return budget_level == 1 ? steps / 2 : steps;
 	}
 };

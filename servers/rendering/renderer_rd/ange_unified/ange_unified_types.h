@@ -31,6 +31,7 @@
 #pragma once
 
 #include "servers/rendering/storage/water_view_medium.h"
+#include "water_render_contract.h"
 
 #include <cstdint>
 
@@ -68,7 +69,7 @@ enum AngeGBufferFlags : uint32_t {
 	ANGE_GBUF_FLAG_SPECULAR_OCCLUSION_DISABLED = (1u << 4),
 };
 
-// Exact std140 UBO shared by Subpass 0/1/2 and GI shaders (58 std140 vec4 slots).
+// Exact std140 UBO shared by Subpass 0/1/2 and GI shaders (62 std140 vec4 slots).
 struct alignas(16) AngeUnifiedParamsUBO {
 	float prev_view_proj[16];
 	float prev_view_depth_row[4];
@@ -93,10 +94,14 @@ struct alignas(16) AngeUnifiedParamsUBO {
 	float water_budget[4]; // SSR steps, budget level (-1 for static low quality), caustic strength, fine-wave period scale.
 	float water_height_grid_bounds[4];
 	float water_caustic_params[4];
-	float water_reflection_params[4];
-	float water_tier_flags[4];
+	float water_reflection_params[4]; // Active, history valid, primary sun XZ.
+	float water_tier_flags[4]; // Tier, flags, scale, unified water receivers active.
 };
 
-static_assert(sizeof(AngeUnifiedParamsUBO) == 992, "AngeUnifiedParamsUBO must remain 992 bytes for std140 layout parity");
+static_assert(sizeof(AngeUnifiedParamsUBO) == WaterRenderContract::ubo_bytes, "AngeUnifiedParamsUBO must remain 992 bytes for std140 layout parity");
+static_assert(offsetof(AngeUnifiedParamsUBO, water_height_grid_bounds) == WaterRenderContract::bounds_offset);
+static_assert(offsetof(AngeUnifiedParamsUBO, water_caustic_params) == WaterRenderContract::caustic_offset);
+static_assert(offsetof(AngeUnifiedParamsUBO, water_reflection_params) == WaterRenderContract::reflection_offset);
+static_assert(offsetof(AngeUnifiedParamsUBO, water_tier_flags) == WaterRenderContract::flags_offset);
 
 } // namespace RendererSceneRenderImplementation

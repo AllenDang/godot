@@ -382,7 +382,12 @@ void SceneShaderAngeUnified::ShaderData::_create_pipeline(PipelineKey p_pipeline
 	const bool is_gbuffer_pass = (p_pipeline_key.version == SHADER_VERSION_GBUFFER_PASS || p_pipeline_key.version == SHADER_VERSION_GBUFFER_PASS_MULTIVIEW || p_pipeline_key.version == SHADER_VERSION_GBUFFER_DEFER_FOG || p_pipeline_key.version == SHADER_VERSION_GBUFFER_DEFER_FOG_MULTIVIEW);
 	const bool is_rsm_pass = (p_pipeline_key.version == SHADER_VERSION_RSM_PASS);
 
-	if (is_gbuffer_pass) {
+	if (p_pipeline_key.version == SHADER_VERSION_WATER_PREPASS) {
+		blend_state = RD::PipelineColorBlendState::create_disabled(2);
+		depth_stencil_state.enable_depth_test = true;
+		depth_stencil_state.enable_depth_write = true;
+		depth_stencil_state.depth_compare_operator = RD::COMPARE_OP_GREATER_OR_EQUAL;
+	} else if (is_gbuffer_pass) {
 		// Subpass 0 writes 5 color targets: SceneColor + GBuf0 + GBuf1 + GBuf2 + GBufDepth
 		blend_state = RD::PipelineColorBlendState::create_disabled(5);
 	} else if (p_pipeline_key.version == SHADER_VERSION_COLOR_FOG_MASK || p_pipeline_key.version == SHADER_VERSION_LIGHTMAP_FOG_MASK || p_pipeline_key.version == SHADER_VERSION_COLOR_FOG_MASK_MULTIVIEW || p_pipeline_key.version == SHADER_VERSION_LIGHTMAP_FOG_MASK_MULTIVIEW) {
@@ -624,6 +629,7 @@ void SceneShaderAngeUnified::init(const String p_defines) {
 				const int water_group = fp16 ? SHADER_GROUP_WATER_FP16 : SHADER_GROUP_WATER_FP32;
 				shader_versions.push_back(ShaderRD::VariantDefine(water_group, base_define + "\n#define MODE_WATER_SUBPASS\n", false));
 				shader_versions.push_back(ShaderRD::VariantDefine(water_group, base_define + "\n#define MODE_WATER_SUBPASS\n#define USE_LIGHTMAP\n", false));
+				shader_versions.push_back(ShaderRD::VariantDefine(water_group, base_define + "\n#define MODE_WATER_PREPASS\n", false));
 			}
 		}
 
@@ -688,6 +694,11 @@ void SceneShaderAngeUnified::init(const String p_defines) {
 		actions.custom_samplers["WATER_BREAKER_LUT"] = "SAMPLER_LINEAR_CLAMP";
 		actions.renames["WATER_BREAKER_LUT"] = "water_breaker_lut";
 		actions.renames["WATER_TIER_FLAGS"] = "ange_unified.water_tier_flags";
+		actions.renames["WATER_PREPASS"] = "water_prepass";
+		actions.custom_samplers["WATER_CAUSTICS_MAP"] = "SAMPLER_LINEAR_REPEAT";
+		actions.renames["WATER_CAUSTICS_MAP"] = "water_caustics_map";
+		actions.renames["WATER_CAUSTIC_PARAMS"] = "ange_unified.water_caustic_params";
+		actions.renames["WATER_SUN_XZ"] = "ange_unified.water_reflection_params.zw";
 		actions.renames["WATER_BUDGET"] = "ange_unified.water_budget";
 		actions.renames["WATER_TRANSMISSION"] = "water_transmission";
 		actions.renames["TIME"] = "scene_data_block.data.time";

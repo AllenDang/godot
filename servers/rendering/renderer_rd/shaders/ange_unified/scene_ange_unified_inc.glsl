@@ -1,3 +1,6 @@
+#ifdef MODE_WATER_PREPASS
+#undef USE_VERTEX_LIGHTING
+#endif
 #define M_PI 3.14159265359
 #define MAX_VIEWS 2
 
@@ -267,37 +270,7 @@ layout(constant_id = 3) const bool sc_emulate_point_size = false;
 #define ANGE_GBUF_FLAG_FOG_DISABLED (1u << 3)
 #define ANGE_GBUF_FLAG_SPECULAR_OCCLUSION_DISABLED (1u << 4)
 
-// Exact std140 UBO matching AngeUnifiedParamsUBO (992 bytes):
-struct AngeUnifiedParams {
-	mat4 prev_view_proj;
-	vec4 prev_view_depth_row;
-	vec4 prev_camera_origin_ortho;
-
-	vec4 capsule_p0_radius[16];
-	vec4 capsule_p1_strength[16];
-	uvec4 capsule_and_zbin_counts;
-
-	vec4 zbin_depth_params;
-
-	vec4 gi_cascade_origin_inv_step[3];
-	vec4 gi_cascade_scroll_offset[3];
-	vec4 gi_params0;
-	vec4 gi_sky_ambient_top;
-	vec4 gi_sky_ambient_ground;
-	vec3 flat_reflection;
-	float sdsm_active;
-	vec4 dir_soft_cone_radius[2];
-	vec4 primary_sun_prev_clip_dir;
-	vec4 waterline;
-	vec4 water_extinction;
-	vec4 water_scatter;
-	vec4 water_ray_controls;
-	vec4 water_budget;
-	vec4 water_height_grid_bounds;
-	vec4 water_caustic_params;
-	vec4 water_reflection_params;
-	vec4 water_tier_flags;
-};
+#include "unified_params_inc.glsl"
 
 /* Set 0: Base Pass */
 
@@ -589,6 +562,9 @@ layout(set = 1, binding = 43) uniform texture2D water_opaque_depth;
 layout(set = 1, binding = 44) uniform texture2D water_hiz;
 layout(set = 1, binding = 45) uniform texture2D water_radiance;
 layout(set = 1, binding = 46) uniform texture2D lake_reflection;
+layout(set = 1, binding = 47) uniform texture2D water_reflection_resolved;
+layout(set = 1, binding = 48) uniform texture2D water_caustics_map;
+layout(set = 1, binding = 49) uniform texture2D water_height_grid;
 // The forward, shadow and G-buffer variants share the render-pass layout.
 // Its canonical descriptor set is created from the default G-buffer shader.
 #if !defined(ANGE_TILE_LIGHTING_PASS) || defined(TILE_WORLD_REFLECTIONS_ENABLED)

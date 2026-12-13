@@ -7,6 +7,8 @@ namespace {
 struct CameraMedium { RID camera; WaterViewMedium medium; };
 Mutex medium_mutex;
 HashMap<RID,CameraMedium> media;
+struct CameraHeightGrid { RID camera; WaterHeightGrid grid; };
+HashMap<RID, CameraHeightGrid> grids;
 }
 void set_viewport_water_medium(RID target,RID camera,Vector4 waterline,Vector4 extinction,Vector4 scatter) {
   MutexLock lock(medium_mutex);
@@ -31,4 +33,20 @@ WaterViewMedium get_viewport_water_medium(RID target) {
   get_water_ray_controls(target, medium.ray_controls);
   if (medium.extinction[3] > 1.5f) medium.ray_controls[1] = 1;
   return medium;
+}
+
+void set_viewport_water_height_grid(RID target, RID camera, RID texture, Vector2 origin, float inv_span) {
+  MutexLock lock(medium_mutex);
+  if (texture.is_null()) {
+    const auto *old = grids.getptr(target);
+    if (old && old->camera == camera) grids.erase(target);
+    return;
+  }
+  grids[target] = {camera, {texture, origin, inv_span}};
+}
+
+WaterHeightGrid get_viewport_water_height_grid(RID target) {
+  MutexLock lock(medium_mutex);
+  const auto *entry = grids.getptr(target);
+  return entry ? entry->grid : WaterHeightGrid{};
 }

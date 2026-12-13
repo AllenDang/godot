@@ -168,6 +168,7 @@ void RenderAngeUnified::RenderBufferDataAngeUnified::free_data() {
 	last_resolved_color = RID();
 	last_resolved_depth = RID();
 	screen_history = ScreenGIHistory();
+	water_reflections = WaterReflectionBuffers();
 	clear_cached_handles();
 	allocated_size = Size2i();
 	allocated_views = 0;
@@ -952,8 +953,11 @@ void RenderAngeUnified::_populate_render_pass_uniforms(LocalVector<RD::Uniform> 
 	r_uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 40, world_voxels.get_geometry(p_voxel_capture)));
 	r_uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_UNIFORM_BUFFER, 41, world_voxels.get_params(p_voxel_capture)));
 	r_uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_TEXTURE, 42, sample_unified_buffers && current_screen_gi.radiance.is_valid() ? current_screen_gi.radiance : texture_storage->texture_rd_get_default(RendererRD::TextureStorage::DEFAULT_RD_TEXTURE_BLACK)));
-	for (int binding = 43; binding <= 45; ++binding)
+	for (int binding = 43; binding <= WaterRenderContract::reflection; ++binding)
 		r_uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_TEXTURE, binding, texture_storage->texture_rd_get_default(RendererRD::TextureStorage::DEFAULT_RD_TEXTURE_BLACK)));
+	const RID black = texture_storage->texture_rd_get_default(RendererRD::TextureStorage::DEFAULT_RD_TEXTURE_BLACK);
+	r_uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_TEXTURE, WaterRenderContract::caustics, sample_unified_buffers && current_water_caustics.is_valid() ? current_water_caustics : black));
+	r_uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_TEXTURE, WaterRenderContract::height_grid, sample_unified_buffers && current_water_height.is_valid() ? current_water_height : black));
 }
 
 void RenderAngeUnified::_build_base_render_pass_uset_key(RenderPassUsetKey &r_key, RID p_shader_rd, RenderListType p_render_list, const RenderDataRD *p_render_data, bool p_is_multiview, RID p_radiance_texture, const RendererRD::MaterialStorage::Samplers &p_samplers, bool p_use_directional_shadow_atlas, uint32_t p_pass_offset, bool p_voxel_capture) {
@@ -1105,6 +1109,9 @@ void RenderAngeUnified::_build_base_render_pass_uset_key(RenderPassUsetKey &r_ke
 	r_key.voxel_params = world_voxels.get_params(p_voxel_capture);
 	r_key.screen_rad = (sample_unified_buffers && current_screen_gi.radiance.is_valid()) ? current_screen_gi.radiance : def_2d_black;
 	r_key.lake_reflection = r_key.water_depth = r_key.water_hiz = r_key.water_radiance = def_2d_black;
+	r_key.water_reflection_resolved = def_2d_black;
+	r_key.water_caustics_map = sample_unified_buffers && current_water_caustics.is_valid() ? current_water_caustics : def_2d_black;
+	r_key.water_height_grid = sample_unified_buffers && current_water_height.is_valid() ? current_water_height : def_2d_black;
 }
 
 RID RenderAngeUnified::_resolve_cached_render_pass_uset(const RenderPassUsetKey &p_key, uint32_t p_bucket, const RendererRD::MaterialStorage::Samplers &p_samplers) {
@@ -1161,6 +1168,9 @@ RID RenderAngeUnified::_resolve_cached_render_pass_uset(const RenderPassUsetKey 
 		rp_uniform_template.push_back(RD::Uniform(RD::UNIFORM_TYPE_TEXTURE, 44, p_key.water_hiz));
 		rp_uniform_template.push_back(RD::Uniform(RD::UNIFORM_TYPE_TEXTURE, 45, p_key.water_radiance));
 		rp_uniform_template.push_back(RD::Uniform(RD::UNIFORM_TYPE_TEXTURE, 46, p_key.lake_reflection));
+		rp_uniform_template.push_back(RD::Uniform(RD::UNIFORM_TYPE_TEXTURE, WaterRenderContract::reflection, p_key.water_reflection_resolved));
+		rp_uniform_template.push_back(RD::Uniform(RD::UNIFORM_TYPE_TEXTURE, WaterRenderContract::caustics, p_key.water_caustics_map));
+		rp_uniform_template.push_back(RD::Uniform(RD::UNIFORM_TYPE_TEXTURE, WaterRenderContract::height_grid, p_key.water_height_grid));
 		rp_uniform_template_initialized = true;
 	} else {
 		uint32_t idx = 0;
@@ -1214,6 +1224,9 @@ RID RenderAngeUnified::_resolve_cached_render_pass_uset(const RenderPassUsetKey 
 		rp_uniform_template[idx++] = RD::Uniform(RD::UNIFORM_TYPE_TEXTURE, 44, p_key.water_hiz);
 		rp_uniform_template[idx++] = RD::Uniform(RD::UNIFORM_TYPE_TEXTURE, 45, p_key.water_radiance);
 		rp_uniform_template[idx++] = RD::Uniform(RD::UNIFORM_TYPE_TEXTURE, 46, p_key.lake_reflection);
+		rp_uniform_template[idx++] = RD::Uniform(RD::UNIFORM_TYPE_TEXTURE, WaterRenderContract::reflection, p_key.water_reflection_resolved);
+		rp_uniform_template[idx++] = RD::Uniform(RD::UNIFORM_TYPE_TEXTURE, WaterRenderContract::caustics, p_key.water_caustics_map);
+		rp_uniform_template[idx++] = RD::Uniform(RD::UNIFORM_TYPE_TEXTURE, WaterRenderContract::height_grid, p_key.water_height_grid);
 	}
 
 	RID uset = UniformSetCacheRD::get_singleton()->get_cache_vec(p_key.shader_rd, RENDER_PASS_UNIFORM_SET, rp_uniform_template);
@@ -1500,7 +1513,7 @@ void RenderAngeUnified::_render_scene_shadows(RenderDataRD *p_render_data, RID p
 	}
 }
 
-RenderAngeUnified::TileLightFeatures RenderAngeUnified::_build_unified_lighting_and_shadows(RenderDataRD *p_render_data, Ref<RenderBufferDataAngeUnified> p_rb_data, bool p_is_reflection_probe, const Color &p_default_bg_color, const Color &p_flat_reflection, bool p_water) {
+RenderAngeUnified::TileLightFeatures RenderAngeUnified::_build_unified_lighting_and_shadows(RenderDataRD *p_render_data, Ref<RenderBufferDataAngeUnified> p_rb_data, bool p_is_reflection_probe, const Color &p_default_bg_color, const Color &p_flat_reflection, bool p_water, bool p_has_water, bool p_time_water) {
 	RendererRD::LightStorage *light_storage = RendererRD::LightStorage::get_singleton();
 	const uint64_t frame = RSG::rasterizer->get_frame_number();
 
@@ -1516,9 +1529,11 @@ RenderAngeUnified::TileLightFeatures RenderAngeUnified::_build_unified_lighting_
 	active_ubo_cpu.water_budget[2] = budget.budget_level < 2;
 	active_ubo_cpu.water_budget[3] = budget.budget_level >= 3 ? 2.0f : 1.0f;
 	active_ubo_cpu.water_tier_flags[0] = float(tier);
-	// Numeric bit mask: bit 1 enables glints, bit 4 requests ray queries on Ultra.
-	active_ubo_cpu.water_tier_flags[1] = float((budget.budget_level < 3 ? 2 : 0) | (tier == 3 && quality.water_ray_query ? 16 : 0));
+	// Numeric bit mask: bit 0 enables refraction dispersion, bit 1 enables glints, bit 4 requests ray queries on Ultra.
+	active_ubo_cpu.water_tier_flags[1] = float((tier >= 2 && budget.pyramid.active && budget.budget_level < 2 ? 1 : 0) | (budget.budget_level < 3 ? 2 : 0) | (tier == 3 && quality.water_ray_query ? 16 : 0));
 	active_ubo_cpu.water_tier_flags[2] = quality.water_reflection_scale;
+	current_water_caustics = RID();
+	current_water_height = RID();
 	active_ubo_cpu.flat_reflection[0] = p_flat_reflection.r;
 	active_ubo_cpu.flat_reflection[1] = p_flat_reflection.g;
 	active_ubo_cpu.flat_reflection[2] = p_flat_reflection.b;
@@ -1778,6 +1793,42 @@ RenderAngeUnified::TileLightFeatures RenderAngeUnified::_build_unified_lighting_
 		}
 	}
 
+	if (p_has_water && tier >= 1) {
+		active_ubo_cpu.water_tier_flags[3] = 1.0f;
+		const auto grid = get_viewport_water_height_grid(rb->get_render_target());
+		if (grid.texture.is_valid()) {
+			current_water_height = RendererRD::TextureStorage::get_singleton()->texture_get_rd_texture(grid.texture);
+			auto &bounds = active_ubo_cpu.water_height_grid_bounds;
+			bounds[0] = grid.origin.x;
+			bounds[1] = grid.origin.y;
+			bounds[2] = grid.inv_span;
+			bounds[3] = current_water_height.is_valid();
+		}
+		const int extent = WaterRenderContract::caustic_extent(tier, budget.budget_level);
+		if (primary_sun_instance.is_valid() && sun_dir_to_light.y > 0.0f && extent > 0) {
+			float controls[4] = {};
+			get_water_ray_controls(rb->get_render_target(), controls);
+			const float wave_time = controls[1] > 0 || active_ubo_cpu.water_view.ray_controls[1] > 0 ? 0.0f : time;
+			if (p_time_water) RD::get_singleton()->capture_timestamp(SNAME("> Water caustics"));
+			current_water_caustics = hybrid_gi.project_caustics(rb, extent, water_textures.detail_atlas, sun_dir_to_light, wave_time);
+			if (p_time_water) RD::get_singleton()->capture_timestamp(SNAME("< Water caustics"));
+			auto &cp = active_ubo_cpu.water_caustic_params;
+			cp[0] = 1.0f / 25.8f;
+			cp[1] = tier >= 2 ? 0.85f : 0.0f;
+			cp[2] = 0.18f;
+			cp[3] = 1.6f;
+			active_ubo_cpu.water_reflection_params[2] = sun_dir_to_light.x;
+			active_ubo_cpu.water_reflection_params[3] = sun_dir_to_light.z;
+		}
+		if (budget.pyramid.active) {
+			auto &refl = p_rb_data->water_reflections;
+			const Size2i size = rb->get_internal_size();
+			const float scale = quality.water_reflection_scale;
+			refl.prepare(rb, Size2i(MAX(1, int(Math::ceil(size.x * scale))), MAX(1, int(Math::ceil(size.y * scale)))), tier);
+			active_ubo_cpu.water_reflection_params[0] = 1;
+			active_ubo_cpu.water_reflection_params[1] = WaterRenderContract::use_history(p_rb_data->prev_frame_valid, refl.frame, frame);
+		}
+	}
 	RD::get_singleton()->buffer_update(unified_params_ubo, 0, sizeof(AngeUnifiedParamsUBO), &active_ubo_cpu);
 	return lights;
 }
@@ -1815,7 +1866,7 @@ static bool read_water_times(WaterBudgetView &view, double &frame_ms, double &wa
 	const uint64_t frame = rd->get_captured_timestamps_frame();
 	if (view.last_readback == frame) return false;
 	view.last_readback = frame;
-	uint64_t begin = 0, surface = 0, pyramid = 0, bound = 0;
+	uint64_t begin = 0, surface = 0, pyramid = 0, caustics = 0, bound = 0;
 	double surface_share = 1.0;
 	bool own = false, saw_view = false, saw_surface = false;
 	for (uint32_t i = 0, n = rd->get_captured_timestamps_count(); i < n; ++i) {
@@ -1826,7 +1877,7 @@ static bool read_water_times(WaterBudgetView &view, double &frame_ms, double &wa
 		else if (name.begins_with("Water viewport ")) {
 			own = name == view.marker;
 			saw_view |= own;
-			surface = pyramid = bound = 0;
+			surface = pyramid = caustics = bound = 0;
 		} else if (own) {
 			if (name == "> Water containing pass") bound = t;
 			else if (name == "< Water containing pass" && bound && t > bound) upper_ms = double(t - bound) / 1e6;
@@ -1836,6 +1887,8 @@ static bool read_water_times(WaterBudgetView &view, double &frame_ms, double &wa
 				surface_share = name == "> Water surface" ? 1.0 : name.trim_prefix("> Water mixed ").to_float();
 			} else if (name == "> Water opaque pyramid") pyramid = t;
 			else if (name == "< Water opaque pyramid" && pyramid && t >= pyramid) water_ms += double(t - pyramid) / 1e6;
+			else if (name == "> Water caustics") caustics = t;
+			else if (name == "< Water caustics" && caustics && t >= caustics) water_ms += double(t - caustics) / 1e6;
 			else if (name == "< Water surface" && surface && t > surface) {
 				const double pass_ms = double(t - surface) / 1e6;
 				upper_ms = water_ms + pass_ms;
@@ -2123,6 +2176,7 @@ void RenderAngeUnified::_render_scene(RenderDataRD *p_render_data, const Color &
 	float lake_y = 0.0f;
 	uint32_t lake_layers = UINT32_MAX;
 	RID lake_reflection;
+	RID water_reflection_resolved;
 	water_area.clear();
 	if (!is_reflection_probe && !use_msaa && !is_multiview) {
 		const Transform3D view = p_render_data->scene_data->cam_transform.affine_inverse();
@@ -2162,7 +2216,7 @@ void RenderAngeUnified::_render_scene(RenderDataRD *p_render_data, const Color &
 		const bool completed = timed && read_water_times(view, frame_ms, water_ms, upper_ms);
 		rb_data->draw_budget = view.update(render_target, pixels, size, eligible, quality.resolved_water_tier(),
 				!rb_data->prev_frame_valid, quality.water_budget_frame_ms, quality.water_budget_target_ms, frame_ms, water_ms, upper_ms, completed);
-		water_pyramid = rb_data->draw_budget.pyramid.active;
+		water_pyramid = WaterRenderContract::reflect(rb_data->draw_budget.pyramid.active, quality.resolved_water_tier(), water_count);
 		measure_water = timed && request_water_gpu_timing();
 		if (measure_water || (water_count && RSG::utilities->capturing_timestamps)) RD::get_singleton()->capture_timestamp(view.marker);
 	}
@@ -2191,7 +2245,8 @@ void RenderAngeUnified::_render_scene(RenderDataRD *p_render_data, const Color &
 	// fused route. GI can keep its inputs without reallocating on recovery.
 	const bool keep_water_layout = water_count && quality.resolved_water_tier() >= 1 && rb_data.is_valid() &&
 			rb_data->screen_history.cache.water_layout;
-	const TileLightFeatures tile_lights = _build_unified_lighting_and_shadows(p_render_data, rb_data, is_reflection_probe, p_default_bg_color, quality.sky_reflections ? flat_reflection : Color(), water_pyramid || keep_water_layout);
+	const TileLightFeatures tile_lights = _build_unified_lighting_and_shadows(p_render_data, rb_data, is_reflection_probe, p_default_bg_color, quality.sky_reflections ? flat_reflection : Color(), water_pyramid || keep_water_layout,
+			!use_msaa && !is_multiview && (water_count > 0 || camera_in_water), measure_water || RSG::utilities->capturing_timestamps);
 
 	SceneShaderAngeUnified::ShaderSpecialization base_specialization = scene_shader.default_specialization;
 	{
@@ -2253,7 +2308,7 @@ void RenderAngeUnified::_render_scene(RenderDataRD *p_render_data, const Color &
 	// HardwareDepth; sample their complete depth on the split pyramid path.
 	const bool fused_water_layout = water_count && !other_split && !flora_desktop_compute;
 	const bool water_input = fused_water_layout && !water_pyramid;
-	if (fused_water_layout) {
+	if (fused_water_layout || water_pyramid) {
 		scene_shader.shader.enable_group(scene_shader.use_fp16 ? SceneShaderAngeUnified::SHADER_GROUP_WATER_FP16 : SceneShaderAngeUnified::SHADER_GROUP_WATER_FP32);
 	}
 	const bool flora_has_velocity = use_flora_tile_vis && motion_vectors_required && !has_override_velocity;
@@ -2330,6 +2385,7 @@ void RenderAngeUnified::_render_scene(RenderDataRD *p_render_data, const Color &
 						key.water_depth = cache.produced_depth;
 						key.water_hiz = cache.depth_tex[cache.produced_slot];
 						key.water_radiance = cache.radiance_tex[cache.produced_slot];
+						key.water_reflection_resolved = water_reflection_resolved;
 					}
 					water_params.render_pass_uniform_set = _resolve_cached_render_pass_uset(key, RP_USET_MEMO_BUCKETS - 1, samplers);
 				}
@@ -2722,7 +2778,26 @@ void RenderAngeUnified::_render_scene(RenderDataRD *p_render_data, const Color &
 					Rect2i(Point2i(), screen_size), false, false, false, false, RID(), false, false, false, false, Rect2(), 1.f, false);
 		}
 		hybrid_gi.produce_water_pyramid(rb, rb_data->screen_history, quality, p_render_data->scene_data->get_cam_projection(),
-				p_render_data->scene_data->cam_transform, saved_depth, frame);
+				p_render_data->scene_data->cam_transform, saved_depth, frame, current_screen_gi.linear_depth.is_valid() && current_screen_gi.radiance.is_valid());
+		auto &refl = rb_data->water_reflections;
+		const auto &cache = rb_data->screen_history.cache;
+		RenderPassUsetKey key;
+		_build_base_render_pass_uset_key(key, scene_shader.default_shader_rd, RENDER_LIST_ALPHA, p_render_data, false, radiance_texture, samplers, true, 0, false);
+		key.water_hiz = cache.depth_mip[cache.produced_slot][0];
+		RID pre_set = _resolve_cached_render_pass_uset(key, RP_USET_MEMO_BUCKETS - 2, samplers);
+		RenderListParameters pre(alpha_elements.ptr(), render_list[RENDER_LIST_ALPHA].element_info.ptr(), water_count, reverse_cull,
+				PASS_MODE_COLOR_TRANSPARENT, pre_set, base_specialization, false, Vector2(), p_render_data->scene_data->lod_distance_multiplier,
+				p_render_data->scene_data->screen_mesh_lod_threshold, 1, 0, true);
+		pre.water_prepass = true;
+		pre.subpass = 0;
+		pre.framebuffer_format = rd->framebuffer_get_format(refl.framebuffer);
+		const Color clear_water[2] = { Color(0, 0, 0, 0), Color(0, 0, 0, 0) };
+		auto pre_list = rd->draw_list_begin(refl.framebuffer, RD::DRAW_CLEAR_COLOR_0 | RD::DRAW_CLEAR_COLOR_1 | RD::DRAW_CLEAR_DEPTH,
+				{ clear_water, 2 }, 0.0f);
+		_render_list(pre_list, pre.framebuffer_format, &pre, 0, water_count);
+		rd->draw_list_end();
+		water_reflection_resolved = hybrid_gi.reflect_water(refl, cache, unified_params_ubo,
+				world_voxels.get_geometry(false), world_voxels.get_params(false), current_screen_gi);
 		if (lake_found && lake_layers && !lake_conflict && rb_data->draw_budget.high_fx.active) {
 			const Transform3D &camera = p_render_data->scene_data->cam_transform;
 			Vector3 up = camera.basis[1];
@@ -3807,7 +3882,7 @@ void RenderAngeUnified::_render_list_template(RenderingDevice::DrawListID p_draw
 		} else if constexpr (p_pass_mode == PASS_MODE_DEPTH_MATERIAL) {
 			push_constant.uv_offset_or_receiver_slot = (Math::make_half_float(p_params->uv_offset.y) << 16) | Math::make_half_float(p_params->uv_offset.x);
 		} else {
-			push_constant.uv_offset_or_receiver_slot = p_params->water_quality | (water_zbin ? 4u : 0u) | (p_params->lake_ppr && surf->material->lake_ppr ? 8u : 0u);
+			push_constant.uv_offset_or_receiver_slot = (p_pass_mode == PASS_MODE_COLOR ? 16u : 0u) | p_params->water_quality | (water_zbin ? 4u : 0u) | (p_params->lake_ppr && surf->material->lake_ppr ? 8u : 0u);
 		}
 
 		RID material_uniform_set;
@@ -3896,7 +3971,9 @@ void RenderAngeUnified::_render_list_template(RenderingDevice::DrawListID p_draw
 			} break;
 			case PASS_MODE_COLOR:
 			case PASS_MODE_COLOR_TRANSPARENT: {
-				if (p_params->water_input) {
+				if (p_params->water_prepass) {
+					pipeline_key.version = SceneShaderAngeUnified::SHADER_VERSION_WATER_PREPASS;
+				} else if (p_params->water_input) {
 					pipeline_key.version = element_info.uses_lightmap ? SceneShaderAngeUnified::SHADER_VERSION_LIGHTMAP_WATER_SUBPASS : SceneShaderAngeUnified::SHADER_VERSION_WATER_SUBPASS;
 				} else if (p_params->defer_opaque_fog) {
 					if (element_info.uses_lightmap) {
