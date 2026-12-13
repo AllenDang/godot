@@ -302,7 +302,7 @@ void ToneMapper::tonemapper_mobile(RID p_source_color, RID p_dst_framebuffer, co
 	spec_constant |= p_settings.lens_dirt ? TONEMAP_MOBILE_FLAG_USE_LENS_EFFECTS : 0;
 	spec_constant |= ((p_settings.texture_size.x & 3) == 0 && (p_settings.texture_size.y & 3) == 0) ? TONEMAP_MOBILE_FLAG_USE_EVEN_GLOW_EXTENT : 0;
 
-	if (p_settings.needs_optical_textures() || p_settings.chromatic_aberration > 0 || Math::abs(p_settings.lens_distortion) > 1e-6f || p_settings.film_grain_intensity > 0) {
+	if (p_settings.needs_optical_textures() || p_settings.chromatic_aberration > 0 || Math::abs(p_settings.lens_distortion) > 1e-6f || p_settings.film_grain_intensity > 0 || p_settings.vignette_physical) {
 		spec_constant |= TONEMAP_MOBILE_FLAG_USE_CINEMA_OPTICS;
 		const float aspect = float(p_settings.texture_size.x) / MAX(float(p_settings.texture_size.y), 1.0f);
 		const float r2_corner = 0.25f * (aspect * aspect + 1.0f);
@@ -312,8 +312,8 @@ void ToneMapper::tonemapper_mobile(RID p_source_color, RID p_dst_framebuffer, co
 		CinemaOpticsUBOData data{
 			{ float(tint.x), float(tint.y), float(tint.z), p_settings.anamorphic_ratio },
 			{ p_settings.halation, p_settings.halation_threshold, p_settings.lens_flare_intensity, aspect },
-			{ p_settings.chromatic_aberration, k1, zoom, 0 },
-			{ p_settings.film_grain_intensity, p_settings.film_grain_size_px, p_settings.film_grain_color_amount, 0 }
+			{ p_settings.chromatic_aberration, k1, zoom, p_settings.vignette_physical ? p_settings.vignette_tan_half_fov : 0.0f },
+			{ p_settings.film_grain_intensity, p_settings.film_grain_size_px, p_settings.film_grain_color_amount, p_settings.vignette_physical ? p_settings.vignette_cats_eye : 0.0f }
 		};
 		RD::get_singleton()->buffer_update(cinema_ubo, 0, sizeof(data), &data);
 	}

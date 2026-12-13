@@ -20,12 +20,20 @@ class MotionBlur {
 	RID versions[PASS_COUNT], kernels[PASS_COUNT], pipelines[PASS_COUNT];
 	RID msaa_kernel, msaa_pipeline;
 
-	void dispatch(Pass pass, RID set, Size2i size, uint32_t frame = 0, bool msaa = false);
+	struct GatherPush {
+		uint32_t frame;
+		uint32_t curved;
+		float inv_shutter_scale;
+		uint32_t pad;
+	};
+	static_assert(sizeof(GatherPush) == 16);
+
+	void dispatch(Pass pass, RID set, Size2i size, const GatherPush *gather_push = nullptr, bool msaa = false);
 
 public:
 	MotionBlur();
 	~MotionBlur();
-	RID process(const Ref<RenderSceneBuffersRD> &rb, const RenderSceneDataRD &scene, const RendererEnvironmentStorage::MotionBlurSettings &settings, Size2i size, double dt, RID p_color_override = RID());
+	RID process(const Ref<RenderSceneBuffersRD> &rb, const RenderSceneDataRD &scene, const RendererEnvironmentStorage::MotionBlurSettings &settings, Size2i size, double dt, RID p_color_override = RID(), bool p_curved = false);
 	static RID output_slice(const Ref<RenderSceneBuffersRD> &rb, uint32_t eye);
 };
 } //namespace RendererRD

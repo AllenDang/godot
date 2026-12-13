@@ -23,6 +23,8 @@ public:
 	Vector<RID> uniforms;
 	RID camera;
 	uint64_t cut = 0, last_frame = 0;
+	uint32_t parity = 0;
+	bool has_prev_flat = false;
 	Size2i size;
 
 	void configure(RenderSceneBuffersRD *) override { free_data(); }
@@ -32,6 +34,8 @@ public:
 		}
 		uniforms.clear();
 		size = Size2i();
+		parity = 0;
+		has_prev_flat = false;
 	}
 	~BlurView() { free_data(); }
 };
@@ -64,14 +68,14 @@ MotionBlur::~MotionBlur() {
 	}
 }
 
-void MotionBlur::dispatch(Pass pass, RID set, Size2i size, uint32_t frame, bool msaa) {
+void MotionBlur::dispatch(Pass pass, RID set, Size2i size, const GatherPush *gather_push, bool msaa) {
 	// Individual lists expose the image write -> sampled read transitions to RD.
 	RD *rd = RD::get_singleton();
 	auto list = rd->compute_list_begin();
 	rd->compute_list_bind_compute_pipeline(list, msaa ? msaa_pipeline : pipelines[pass]);
 	rd->compute_list_bind_uniform_set(list, set, 0);
-	if (pass == GATHER) {
-		rd->compute_list_set_push_constant(list, &frame, sizeof(frame));
+	if (pass == GATHER && gather_push) {
+		rd->compute_list_set_push_constant(list, gather_push, sizeof(GatherPush));
 	}
 	rd->compute_list_dispatch_threads(list, size.x, size.y, 1);
 	rd->compute_list_end();
@@ -81,7 +85,7 @@ RID MotionBlur::output_slice(const Ref<RenderSceneBuffersRD> &rb, uint32_t eye) 
 	return rb->get_texture_slice(RB_SCOPE_MOTION_BLUR, SNAME("output"), eye, 0);
 }
 
-RID MotionBlur::process(const Ref<RenderSceneBuffersRD> &rb, const RenderSceneDataRD &scene, const RendererEnvironmentStorage::MotionBlurSettings &settings, Size2i size, double dt, RID p_color_override) {
+RID MotionBlur::process(const Ref<RenderSceneBuffersRD> &rb, const RenderSceneDataRD &scene, const RendererEnvironmentStorage::MotionBlurSettings &settings, Size2i size, double dt, RID p_color_override, bool p_curved) {
 	RD *rd = RD::get_singleton();
 	const Size2i src = rb->get_internal_size();
 	const Size2i tiles = (size + Size2i(15, 15)) / 16;
@@ -99,9 +103,12 @@ RID MotionBlur::process(const Ref<RenderSceneBuffersRD> &rb, const RenderSceneDa
 		rb->clear_context(RB_SCOPE_MOTION_BLUR);
 		auto allocate = [&](const StringName &name, Size2i extent) {
 			rb->create_texture(RB_SCOPE_MOTION_BLUR, name, RD::DATA_FORMAT_R16G16B16A16_SFLOAT,
-					RD::TEXTURE_USAGE_STORAGE_BIT | RD::TEXTURE_USAGE_SAMPLING_BIT, RD::TEXTURE_SAMPLES_1, extent, views);
+					RD::TEXTURE_USAGE_STORAGE_BIT | RD::TEXTURE_USAGE_SAMPLING_BIT | RD::TEXTURE_USAGE_CAN_COPY_TO_BIT, RD::TEXTURE_SAMPLES_1, extent, views);
 		};
-		allocate(SNAME("velocity_flat"), size);
+		allocate(SNAME("velocity_flat_0"), size);
+		allocate(SNAME("velocity_flat_1"), size);
+		rd->texture_clear(rb->get_texture(RB_SCOPE_MOTION_BLUR, SNAME("velocity_flat_0")), Color(0, 0, 0, 0), 0, 1, 0, views);
+		rd->texture_clear(rb->get_texture(RB_SCOPE_MOTION_BLUR, SNAME("velocity_flat_1")), Color(0, 0, 0, 0), 0, 1, 0, views);
 		allocate(SNAME("tile_max"), tiles);
 		allocate(SNAME("neighbor_max"), tiles);
 		allocate(SNAME("output"), size);
@@ -110,9 +117,13 @@ RID MotionBlur::process(const Ref<RenderSceneBuffersRD> &rb, const RenderSceneDa
 		}
 		view->size = size;
 	}
+	const bool prev_flat_valid = !reset && view->has_prev_flat;
 	view->camera = scene.camera;
 	view->cut = scene.cut_revision;
 	view->last_frame = frame;
+	const uint32_t write_slot = view->parity;
+	const StringName flat_name = write_slot ? SNAME("velocity_flat_1") : SNAME("velocity_flat_0");
+	const StringName prev_flat_name = write_slot ? SNAME("velocity_flat_0") : SNAME("velocity_flat_1");
 
 	const float ratio = dt > 0.0 ? CLAMP((1.0 / 60.0) / MAX(dt, 1e-4), 0.35, 2.0) : 1.0;
 	const bool msaa = rb->uses_multisample_motion();
@@ -146,7 +157,8 @@ RID MotionBlur::process(const Ref<RenderSceneBuffersRD> &rb, const RenderSceneDa
 		rd->buffer_update(view->uniforms[eye], 0, sizeof(u), &u);
 
 		auto slice = [&](const StringName &name) { return rb->get_texture_slice(RB_SCOPE_MOTION_BLUR, name, eye, 0); };
-		RID flat = slice(SNAME("velocity_flat"));
+		RID flat = slice(flat_name);
+		RID prev_flat = slice(prev_flat_name);
 		RID tile = slice(SNAME("tile_max"));
 		RID neighbor = slice(SNAME("neighbor_max"));
 		RID depth = msaa ? rb->get_depth_msaa(eye) : rb->get_depth_texture(eye);
@@ -156,11 +168,19 @@ RID MotionBlur::process(const Ref<RenderSceneBuffersRD> &rb, const RenderSceneDa
 		RID color = (p_color_override.is_valid() && views == 1) ? p_color_override : (p_color_override.is_valid() ? rb->get_texture_slice(SNAME("separate_translucency"), SNAME("composited"), eye, 0) : (rb->has_taau_output() ? rb->get_taau_output_texture(eye) : rb->get_internal_texture(eye)));
 		RD::Uniform params(RD::UNIFORM_TYPE_UNIFORM_BUFFER, 0, view->uniforms[eye]);
 		dispatch(FLATTEN, sets->get_cache(msaa ? msaa_kernel : kernels[FLATTEN], 0, params,
-								  sample(1, rb->get_velocity_buffer(msaa, eye)), sample(2, depth), image(3, flat)), size, 0, msaa);
+								  sample(1, rb->get_velocity_buffer(msaa, eye)), sample(2, depth), image(3, flat)), size, nullptr, msaa);
 		dispatch(TILE_MAX, sets->get_cache(kernels[TILE_MAX], 0, sample(0, flat), image(1, tile)), size);
 		dispatch(NEIGHBOR_MAX, sets->get_cache(kernels[NEIGHBOR_MAX], 0, sample(0, tile), image(1, neighbor)), tiles);
-		dispatch(GATHER, sets->get_cache(kernels[GATHER], 0, sample(0, color), sample(1, flat), sample(2, neighbor), image(3, output_slice(rb, eye))), size, uint32_t(frame));
+		const GatherPush gather_push{
+			uint32_t(frame),
+			(p_curved && prev_flat_valid) ? 1u : 0u,
+			u.shutter_scale > 1e-4f ? (1.0f / u.shutter_scale) : 0.0f,
+			0u
+		};
+		dispatch(GATHER, sets->get_cache(kernels[GATHER], 0, sample(0, color), sample(1, flat), sample(2, neighbor), image(3, output_slice(rb, eye)), sample(4, prev_flat)), size, &gather_push);
 	}
+	view->parity ^= 1u;
+	view->has_prev_flat = !reset;
 	rd->draw_command_end_label();
 	return rb->get_texture(RB_SCOPE_MOTION_BLUR, SNAME("output"));
 }

@@ -856,9 +856,21 @@ void main() {
 
 	// Tonemap to lower dynamic range.
 
-	vec2 ray = (2.0 * uv_dist - 1.0) * params.ray_scale;
-	float cos2 = 1.0 / (1.0 + dot(ray, ray));
-	color.rgb *= mix(1.0, cos2 * cos2, params.vignette);
+#ifndef SUBPASS
+	if (use_cinema_optics && cinema.lens_optics.w > 0.0) {
+		float inv_aspect = 1.0 / max(cinema.halation_flare.w, 1e-4);
+		vec2 p_sensor = (2.0 * uv_dist - 1.0) * vec2(1.0, inv_aspect);
+		vec2 tan_ray = p_sensor * cinema.lens_optics.w;
+		float cos2 = 1.0 / (1.0 + dot(tan_ray, tan_ray));
+		float mech = 1.0 - 0.35 * cinema.film_grain.w * smoothstep(0.35, 1.15, length(p_sensor));
+		color.rgb *= (cos2 * cos2) * max(mech, 0.25);
+	} else
+#endif
+	{
+		vec2 ray = (2.0 * uv_dist - 1.0) * params.ray_scale;
+		float cos2 = 1.0 / (1.0 + dot(ray, ray));
+		color.rgb *= mix(1.0, cos2 * cos2, params.vignette);
+	}
 	color.rgb = apply_tonemapping(color.rgb);
 
 #ifndef SUBPASS

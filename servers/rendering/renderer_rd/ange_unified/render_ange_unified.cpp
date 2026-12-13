@@ -2169,7 +2169,7 @@ void RenderAngeUnified::_render_scene(RenderDataRD *p_render_data, const Color &
 	const bool post_neighborhood = motion_blur_active || bool(post_state.get("local", false)) || float(post_state.get("sharpen_strength", 0)) > 0 ||
 			float(post_state.get("halation", 0)) > 0 || float(post_state.get("lens_flare_intensity", 0)) > 0 ||
 			float(post_state.get("lens_chromatic_aberration", 0)) > 0 || Math::abs(float(post_state.get("lens_distortion", 0))) > 1e-6f ||
-			float(post_state.get("film_grain_intensity", 0)) > 0;
+			float(post_state.get("film_grain_intensity", 0)) > 0 || bool(post_state.get("lens_vignette_physical", false));
 	// PowerVR (ImgTec) Vulkan drivers silently drop the final subpass color write when
 	// Tonemap is merged into the main render pass. Fall back to a separate post-process
 	// and tonemap pass on ImgTec, matching the FloraTileVis workaround.
@@ -3670,6 +3670,16 @@ void RenderAngeUnified::_setup_environment(const RenderDataRD *p_render_data, bo
 
 	float lum_mult = p_render_data->render_buffers.is_valid() ? p_render_data->render_buffers->get_luminance_multiplier() : 1.0f;
 	scene_state.uniform_buffers.prepare_for_upload();
+	float scale_sq = 1.0f;
+	if (p_render_data->render_buffers.is_valid()) {
+		const Size2i in_sz = p_render_data->render_buffers->get_internal_size();
+		const Size2i out_sz = p_render_data->render_buffers->get_target_size();
+		if (in_sz.x > 0 && out_sz.x > 0 && in_sz.x < out_sz.x) {
+			const float ratio = float(in_sz.x) / float(out_sz.x);
+			scale_sq = CLAMP(ratio * ratio, 0.1f, 1.0f);
+		}
+	}
+	p_render_data->scene_data->roughness_limiter_scale = scale_sq;
 	p_render_data->scene_data->update_ubo(scene_state.uniform_buffers.get_for_upload(0u), get_debug_draw_mode(), env, ref_probe, p_render_data->camera_attributes, p_pancake_shadows, p_screen_size, p_viewport_size, p_default_bg_color, lum_mult, p_opaque_render_buffers, false);
 }
 

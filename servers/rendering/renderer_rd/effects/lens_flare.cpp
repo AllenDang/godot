@@ -1,10 +1,57 @@
 #include "lens_flare.h"
 
+#include "servers/rendering/renderer_compositor.h"
 #include "servers/rendering/renderer_rd/storage_rd/material_storage.h"
+#include "servers/rendering/renderer_rd/storage_rd/render_scene_data_rd.h"
 #include "servers/rendering/renderer_rd/storage_rd/texture_storage.h"
 #include "servers/rendering/renderer_rd/uniform_set_cache_rd.h"
+#include "servers/rendering/rendering_server_globals.h"
 
 using namespace RendererRD;
+
+namespace {
+#define RB_SCOPE_FLARE_OCCLUSION SNAME("flare_occlusion")
+
+struct alignas(16) EmitterUBOData {
+	float inv_projection[16];
+	float pos_uv_z_radius[LensFlare::MAX_EMITTERS][4];
+	float color_type[LensFlare::MAX_EMITTERS][4];
+	uint32_t count;
+	float ema_alpha;
+	float z_near;
+	float z_far;
+	uint32_t orthogonal;
+	uint32_t reset;
+	float aspect;
+	uint32_t pad;
+};
+static_assert(sizeof(EmitterUBOData) == 608);
+
+class FlareOcclusionView : public RenderBufferCustomDataRD {
+public:
+	Vector<RID> uniforms;
+	RID camera;
+	uint64_t cut = 0;
+	uint64_t last_frame = 0;
+	uint32_t parity = 0;
+	uint32_t views = 0;
+	Size2i size;
+
+	void configure(RenderSceneBuffersRD *) override { free_data(); }
+	void free_data() override {
+		for (RID buffer : uniforms) {
+			if (buffer.is_valid()) {
+				RD::get_singleton()->free_rid(buffer);
+			}
+		}
+		uniforms.clear();
+		size = Size2i();
+		views = 0;
+		parity = 0;
+	}
+	~FlareOcclusionView() { free_data(); }
+};
+} //namespace
 
 LensFlare::LensFlare() {
 	for (int i = 0; i < PASS_COUNT; ++i) {
@@ -22,7 +69,7 @@ LensFlare::~LensFlare() {
 	}
 }
 
-void LensFlare::process(const Ref<RenderSceneBuffersRD> &rb, uint32_t eye, RID source, float yaw, ToneMapper::TonemapSettings &settings) {
+void LensFlare::process(const Ref<RenderSceneBuffersRD> &rb, uint32_t eye, RID source, RID depth, const RenderSceneDataRD &scene, float yaw, double dt, const LocalVector<FlareEmitter> &emitters, ToneMapper::TonemapSettings &settings) {
 	const StringName scope = SNAME("cinema_optics");
 	const Size2i size = settings.texture_size;
 	auto extent = [&](int shift) { return Size2i(MAX(size.x >> shift, 1), MAX(size.y >> shift, 1)); };
@@ -62,6 +109,7 @@ void LensFlare::process(const Ref<RenderSceneBuffersRD> &rb, uint32_t eye, RID s
 	const RID meter = metering ? settings.histogram_exposure : TextureStorage::get_singleton()->texture_rd_get_default(TextureStorage::DEFAULT_RD_TEXTURE_2D_ARRAY_WHITE);
 	// The histogram stores RGBA32F. Linear filtering of that format is optional.
 	const RID nearest = MaterialStorage::get_singleton()->sampler_rd_get_default(RSE::CANVAS_ITEM_TEXTURE_FILTER_NEAREST, RSE::CANVAS_ITEM_TEXTURE_REPEAT_DISABLED);
+	auto sample_nearest = [&](int binding, RID tex) { return RD::Uniform(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, binding, { nearest, tex }); };
 	auto exposure = [&](int binding) { return RD::Uniform(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, binding, { nearest, meter }); };
 	const int layer = metering ? int(eye) : 0;
 	const float scale = settings.luminance_multiplier * (metering ? 1.0f : settings.exposure);
@@ -126,6 +174,80 @@ void LensFlare::process(const Ref<RenderSceneBuffersRD> &rb, uint32_t eye, RID s
 	}
 
 	if (settings.lens_flare_intensity > 0.0f) {
+		const uint32_t views = rb->get_view_count();
+		if (!rb->has_custom_data(RB_SCOPE_FLARE_OCCLUSION)) {
+			Ref<FlareOcclusionView> data;
+			data.instantiate();
+			rb->set_custom_data(RB_SCOPE_FLARE_OCCLUSION, data);
+		}
+		auto *view = static_cast<FlareOcclusionView *>(rb->get_custom_data(RB_SCOPE_FLARE_OCCLUSION).ptr());
+		const uint64_t frame = RSG::rasterizer->get_frame_number();
+		bool reset = false;
+		if (eye == 0) {
+			reset = view->size != size || view->views != views || view->camera != scene.camera ||
+					view->cut != scene.cut_revision || view->last_frame + 1 != frame;
+			if (view->size != size || view->views != views) {
+				view->free_data();
+				rb->clear_context(RB_SCOPE_FLARE_OCCLUSION);
+				for (const StringName &name : { SNAME("vis_0"), SNAME("vis_1") }) {
+					rb->create_texture(RB_SCOPE_FLARE_OCCLUSION, name, RD::DATA_FORMAT_R16_SFLOAT,
+							RD::TEXTURE_USAGE_STORAGE_BIT | RD::TEXTURE_USAGE_SAMPLING_BIT | RD::TEXTURE_USAGE_CAN_COPY_TO_BIT,
+							RD::TEXTURE_SAMPLES_1, Size2i(MAX_EMITTERS, 1), views);
+					rd->texture_clear(rb->get_texture(RB_SCOPE_FLARE_OCCLUSION, name), Color(0, 0, 0, 0), 0, 1, 0, views);
+				}
+				for (uint32_t v = 0; v < views; ++v) {
+					view->uniforms.push_back(rd->uniform_buffer_create(sizeof(EmitterUBOData)));
+				}
+				view->size = size;
+				view->views = views;
+			}
+			view->camera = scene.camera;
+			view->cut = scene.cut_revision;
+			view->last_frame = frame;
+			view->parity ^= 1u;
+		} else {
+			reset = view->size != size || view->camera != scene.camera || view->cut != scene.cut_revision;
+		}
+
+		const float aspect = float(size.x) / MAX(float(size.y), 1.0f);
+		EmitterUBOData u{};
+		Projection correction;
+		correction.set_depth_correction(scene.flip_y);
+		const Projection inv = (correction * scene.view_projection[eye]).inverse();
+		MaterialStorage::store_camera(inv, u.inv_projection);
+		const uint32_t emitter_count = MIN(emitters.size(), MAX_EMITTERS);
+		for (uint32_t i = 0; i < emitter_count; ++i) {
+			u.pos_uv_z_radius[i][0] = emitters[i].pos_uv_z_radius.x;
+			u.pos_uv_z_radius[i][1] = emitters[i].pos_uv_z_radius.y;
+			u.pos_uv_z_radius[i][2] = emitters[i].pos_uv_z_radius.z;
+			u.pos_uv_z_radius[i][3] = emitters[i].pos_uv_z_radius.w;
+			u.color_type[i][0] = emitters[i].color_type.x;
+			u.color_type[i][1] = emitters[i].color_type.y;
+			u.color_type[i][2] = emitters[i].color_type.z;
+			u.color_type[i][3] = emitters[i].color_type.w;
+		}
+		u.count = emitter_count;
+		const double clamped_dt = dt > 0.0 ? MIN(dt, 0.25) : (1.0 / 60.0);
+		u.ema_alpha = float(1.0 - Math::exp(-12.0 * clamped_dt));
+		u.z_near = scene.view_projection[eye].get_z_near();
+		u.z_far = scene.view_projection[eye].get_z_far();
+		u.orthogonal = scene.cam_orthogonal ? 1u : 0u;
+		u.reset = reset ? 1u : 0u;
+		u.aspect = aspect;
+		rd->buffer_update(view->uniforms[eye], 0, sizeof(u), &u);
+
+		RID vis_prev = rb->get_texture_slice(RB_SCOPE_FLARE_OCCLUSION, view->parity ? SNAME("vis_0") : SNAME("vis_1"), eye, 0);
+		RID vis_curr = rb->get_texture_slice(RB_SCOPE_FLARE_OCCLUSION, view->parity ? SNAME("vis_1") : SNAME("vis_0"), eye, 0);
+		RD::Uniform u_emitters(RD::UNIFORM_TYPE_UNIFORM_BUFFER, 0, view->uniforms[eye]);
+		if (settings.lens_flare_occlusion_enabled && depth.is_valid()) {
+			RID occ_set = sets->get_cache(kernels[OCCLUSION], 0, u_emitters, sample_nearest(1, depth), sample_nearest(2, vis_prev), image(3, vis_curr));
+			auto list = rd->compute_list_begin();
+			rd->compute_list_bind_compute_pipeline(list, pipelines[OCCLUSION]);
+			rd->compute_list_bind_uniform_set(list, occ_set, 0);
+			rd->compute_list_dispatch(list, 1, 1, 1);
+			rd->compute_list_end();
+		}
+
 		struct Extract {
 			int32_t eye;
 			float scale, threshold;
@@ -133,14 +255,29 @@ void LensFlare::process(const Ref<RenderSceneBuffersRD> &rb, uint32_t eye, RID s
 		struct Ghosts {
 			float dispersion, radius, aspect, yaw;
 			int32_t x, y;
+			float starburst_intensity;
+			float blade_rotation_rad;
+			int32_t aperture_blades;
+			uint32_t occlusion_enabled;
+			float exposure_scale;
+			uint32_t pad;
 		};
-		static_assert(sizeof(Extract) == 12 && sizeof(Ghosts) == 24);
+		static_assert(sizeof(Extract) == 12 && sizeof(Ghosts) == 48);
 		RID bright = texture(SNAME("bright"), quarter);
 		RID flare = texture(SNAME("flare"), quarter);
-		dispatch(THRESHOLD, quarter, Extract{ layer, scale, settings.lens_flare_threshold }, sample(0, source), exposure(1), image(2, bright));
+		if (!settings.lens_flare_occlusion_enabled) {
+			dispatch(THRESHOLD, quarter, Extract{ layer, scale, settings.lens_flare_threshold }, sample(0, source), exposure(1), image(2, bright));
+		}
+		RID vis_read = settings.lens_flare_occlusion_enabled ? vis_curr : TextureStorage::get_singleton()->texture_rd_get_default(TextureStorage::DEFAULT_RD_TEXTURE_WHITE);
+		RD::Uniform u_ghost_emitters(RD::UNIFORM_TYPE_UNIFORM_BUFFER, 2, view->uniforms[eye]);
 		auto run = [&](RID src, RID dst, int x, int y) {
-			Ghosts params{ settings.ghost_dispersion, settings.halo_radius, float(size.x) / size.y, yaw, x, y };
-			dispatch(GHOSTS, quarter, params, sample(0, src), image(1, dst));
+			Ghosts params{
+				settings.ghost_dispersion, settings.halo_radius, aspect, yaw, x, y,
+				settings.lens_flare_starburst_intensity, settings.blade_rotation_rad,
+				settings.aperture_blades, settings.lens_flare_occlusion_enabled ? 1u : 0u,
+				MAX(scale, 1e-4f), 0u
+			};
+			dispatch(GHOSTS, quarter, params, sample(0, src), image(1, dst), u_ghost_emitters, sample_nearest(3, vis_read));
 		};
 		run(bright, flare, 0, 0);
 		run(flare, bright, 1, 0);

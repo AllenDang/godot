@@ -161,6 +161,13 @@ void ExposureHistogram::measure(const Ref<RenderSceneBuffersRD> &rb, RID env, RI
 	const Variant mode = state.get("metering_mode", 0);
 	const uint32_t metering_mode = mode.get_type() == Variant::STRING ?
 			(String(mode) == "spot" ? 1u : String(mode) == "matrix" ? 2u : 0u) : uint32_t(mode);
+	float shutter_mult = 1.0f;
+	if (bool(state.get("motion_blur_shutter_exposure_link", false))) {
+		const auto mb = storage->environment_get_motion_blur_settings(env);
+		if (mb.enabled) {
+			shutter_mult = MAX(mb.shutter_angle, 1.0f) / 180.0f;
+		}
+	}
 	struct Settings {
 		float min_ev, max_ev, speed, dt;
 		float compensation;
@@ -170,7 +177,7 @@ void ExposureHistogram::measure(const Ref<RenderSceneBuffersRD> &rb, RID env, RI
 		float _pad0, _pad1, _pad2;
 	} settings = {
 		float(state.get("min_ev", -10)), float(state.get("max_ev", 20)), float(state.get("speed", 1)), dt,
-		storage->environment_get_exposure(env), uint32_t(m->snap), metering_mode,
+		storage->environment_get_exposure(env) * shutter_mult, uint32_t(m->snap), metering_mode,
 		CLAMP(float(state.get("highlight_headroom_ev", 4.0f)), 1.0f, 8.0f),
 		CLAMP(float(state.get("deadband_ev", 0.08f)), 0.0f, 0.5f), 0, 0, 0
 	};

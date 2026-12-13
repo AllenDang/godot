@@ -576,7 +576,9 @@ void RendererSceneRenderRD::_render_buffers_post_process_and_tonemap(const Rende
 			motion_blur = memnew(RendererRD::MotionBlur);
 		}
 		const auto settings = RendererEnvironmentStorage::get_singleton()->environment_get_motion_blur_settings(p_render_data->environment);
-		color_texture = motion_blur->process(rb, *p_render_data->scene_data, settings, color_size, time_step, composited_sep_trans ? color_texture : RID());
+		const Dictionary &mb_state = RendererEnvironmentStorage::get_singleton()->environment_get_postfx_state(p_render_data->environment);
+		const bool curved_mb = bool(mb_state.get("motion_blur_curved", false));
+		color_texture = motion_blur->process(rb, *p_render_data->scene_data, settings, color_size, time_step, composited_sep_trans ? color_texture : RID(), curved_mb);
 	}
 
 	auto get_color_slice = [&](uint32_t p_view) {
@@ -755,7 +757,14 @@ void RendererSceneRenderRD::_render_buffers_post_process_and_tonemap(const Rende
 					mean = rb->get_texture_slice(RB_SCOPE_GLOW, SNAME("source_mean"), l, 0);
 				}
 				const bool working_acescg = bool(optics.get("working_acescg", false));
-				copy_effects->gaussian_glow_downsample_raster(source, dest, luminance_multiplier, source_size, environment_get_glow_strength(p_render_data->environment), true, environment_get_glow_hdr_luminance_cap(p_render_data->environment), metering ? 1.0f : environment_get_exposure(p_render_data->environment), environment_get_glow_bloom(p_render_data->environment), environment_get_glow_hdr_bleed_threshold(p_render_data->environment), environment_get_glow_hdr_bleed_scale(p_render_data->environment), RendererRD::ExposureHistogram::analysis(rb, analysis_size, l), RendererRD::ExposureHistogram::previous_eye(rb, l), mean, working_acescg);
+				float glow_shutter_mult = 1.0f;
+				if (p_motion_blur && bool(optics.get("motion_blur_shutter_exposure_link", false))) {
+					const auto mb_s = RendererEnvironmentStorage::get_singleton()->environment_get_motion_blur_settings(p_render_data->environment);
+					if (mb_s.enabled) {
+						glow_shutter_mult = MAX(mb_s.shutter_angle, 1.0f) / 180.0f;
+					}
+				}
+				copy_effects->gaussian_glow_downsample_raster(source, dest, luminance_multiplier, source_size, environment_get_glow_strength(p_render_data->environment), true, environment_get_glow_hdr_luminance_cap(p_render_data->environment), metering ? 1.0f : (environment_get_exposure(p_render_data->environment) * glow_shutter_mult), environment_get_glow_bloom(p_render_data->environment), environment_get_glow_hdr_bleed_threshold(p_render_data->environment), environment_get_glow_hdr_bleed_scale(p_render_data->environment), RendererRD::ExposureHistogram::analysis(rb, analysis_size, l), RendererRD::ExposureHistogram::previous_eye(rb, l), mean, working_acescg);
 
 				Size2i vp_size;
 				for (int i = 1; i < (max_glow_index + 1); i++) {
@@ -920,6 +929,12 @@ void RendererSceneRenderRD::_render_buffers_post_process_and_tonemap(const Rende
 			tonemap.tonemapper_params[3] = params.tonemapper_params[3];
 			tonemap.white = environment_get_white(p_render_data->environment, limit_agx_white, max_value);
 			tonemap.exposure = environment_get_exposure(p_render_data->environment);
+			if (p_motion_blur && bool(optics.get("motion_blur_shutter_exposure_link", false))) {
+				const auto mb_s = RendererEnvironmentStorage::get_singleton()->environment_get_motion_blur_settings(p_render_data->environment);
+				if (mb_s.enabled) {
+					tonemap.exposure *= MAX(mb_s.shutter_angle, 1.0f) / 180.0f;
+				}
+			}
 			tonemap.max_value = max_value;
 		}
 
@@ -983,6 +998,19 @@ void RendererSceneRenderRD::_render_buffers_post_process_and_tonemap(const Rende
 				tonemap.lens_flare_threshold = optics.get("lens_flare_threshold", tonemap.lens_flare_threshold);
 				tonemap.ghost_dispersion = optics.get("lens_flare_ghost_dispersion", tonemap.ghost_dispersion);
 				tonemap.halo_radius = optics.get("lens_flare_halo_radius", tonemap.halo_radius);
+				tonemap.lens_flare_starburst_intensity = MAX(float(optics.get("lens_flare_starburst_intensity", 0.0f)), 0.0f);
+				tonemap.lens_flare_occlusion_enabled = bool(optics.get("lens_flare_occlusion_enabled", false));
+			}
+			const Dictionary diaphragm = p_render_data->camera_attributes.is_valid()
+					? RSG::camera_attributes->camera_attributes_get_dof_diaphragm(p_render_data->camera_attributes)
+					: Dictionary();
+			tonemap.aperture_blades = CLAMP(int(diaphragm.get("aperture_blades", 7)), 3, 12);
+			tonemap.blade_rotation_rad = float(diaphragm.get("blade_rotation_rad", 0.0f));
+			tonemap.vignette_physical = bool(optics.get("lens_vignette_physical", false));
+			if (tonemap.vignette_physical) {
+				const float focal_mm = CLAMP(float(diaphragm.get("focal_length_mm", 50.0f)), 10.0f, 300.0f);
+				tonemap.vignette_tan_half_fov = 18.0f / focal_mm;
+				tonemap.vignette_cats_eye = CLAMP(float(diaphragm.get("cats_eye_vignetting", 0.0f)), 0.0f, 0.85f);
 			}
 			tonemap.chromatic_aberration = optics.get("lens_chromatic_aberration", 0);
 			tonemap.lens_distortion = optics.get("lens_distortion", 0);
@@ -1000,8 +1028,94 @@ void RendererSceneRenderRD::_render_buffers_post_process_and_tonemap(const Rende
 				}
 				const Vector3 fwd = p_render_data->scene_data->cam_transform.basis.get_column(2);
 				const float yaw = Math::atan2(fwd.x, fwd.z);
+				const Transform3D cam_inv = p_render_data->scene_data->cam_transform.affine_inverse();
+				auto rec709_to_working = [&](const Color &lin) -> Vector3 {
+					if (!tonemap.working_acescg) {
+						return Vector3(lin.r, lin.g, lin.b);
+					}
+					return Vector3(
+							0.61309740f * lin.r + 0.33952315f * lin.g + 0.04737945f * lin.b,
+							0.07019372f * lin.r + 0.91635388f * lin.g + 0.01345240f * lin.b,
+							0.02061559f * lin.r + 0.10956977f * lin.g + 0.86981464f * lin.b);
+				};
+				auto collect_emitters = [&](uint32_t eye) -> LocalVector<RendererRD::LensFlare::FlareEmitter> {
+					LocalVector<RendererRD::LensFlare::FlareEmitter> out;
+					if (tonemap.lens_flare_intensity <= 0.0f || (!tonemap.lens_flare_occlusion_enabled && tonemap.lens_flare_starburst_intensity <= 0.0f)) {
+						return out;
+					}
+					Projection correction;
+					correction.set_depth_correction(p_render_data->scene_data->flip_y);
+					const Projection vp = correction * p_render_data->scene_data->view_projection[eye];
+					auto project_vec4 = [&](const Vector4 &v) -> Vector4 {
+						return vp.columns[0] * v.x + vp.columns[1] * v.y + vp.columns[2] * v.z + vp.columns[3] * v.w;
+					};
+					// 1. Directional sun lights from visible scene lights.
+					if (p_render_data->lights) {
+						RendererRD::LightStorage *light_storage = RendererRD::LightStorage::get_singleton();
+						for (uint32_t i = 0; i < p_render_data->lights->size() && out.size() < RendererRD::LensFlare::MAX_EMITTERS; ++i) {
+							RID li = (*p_render_data->lights)[i];
+							RID base = light_storage->light_instance_get_base_light(li);
+							if (light_storage->light_get_type(base) != RSE::LIGHT_DIRECTIONAL) {
+								continue;
+							}
+							const float energy = light_storage->light_get_param(base, RSE::LIGHT_PARAM_ENERGY);
+							if (energy <= 0.01f) {
+								continue;
+							}
+							const Transform3D lt = light_storage->light_instance_get_base_transform(li);
+							const Vector3 sun_dir = cam_inv.basis.xform(lt.basis.xform(Vector3(0, 0, 1))).normalized();
+							if (sun_dir.z >= -0.02f) {
+								continue;
+							}
+							Vector4 clip = p_render_data->scene_data->cam_orthogonal
+									? project_vec4(Vector4(sun_dir.x * 500.0f, sun_dir.y * 500.0f, sun_dir.z * 500.0f, 1.0f))
+									: project_vec4(Vector4(sun_dir.x, sun_dir.y, sun_dir.z, 0.0f));
+							if (clip.w <= 1e-5f) {
+								continue;
+							}
+							const Vector2 uv(clip.x / clip.w * 0.5f + 0.5f, clip.y / clip.w * 0.5f + 0.5f);
+							if (uv.x < -0.25f || uv.x > 1.25f || uv.y < -0.25f || uv.y > 1.25f) {
+								continue;
+							}
+							const Vector3 col = rec709_to_working(light_storage->light_get_color(base).srgb_to_linear()) * energy;
+							out.push_back({ Vector4(uv.x, uv.y, 0.0f, 0.025f), Vector4(col.x, col.y, col.z, 0.0f) });
+						}
+					}
+					// 2. Explicit local flare lights (light.flare: true).
+					const Array flare_lights = optics.get("flare_lights", Array());
+					for (int i = 0; i < flare_lights.size() && out.size() < RendererRD::LensFlare::MAX_EMITTERS; ++i) {
+						const Dictionary entry = flare_lights[i];
+						const Vector3 world_pos = entry.get("position", Vector3());
+						const float energy = float(entry.get("energy", 0.0f));
+						if (energy <= 0.01f) {
+							continue;
+						}
+						const Vector3 view_pos = cam_inv.xform(world_pos);
+						const float view_z = -view_pos.z;
+						if (view_z <= 0.05f) {
+							continue;
+						}
+						const Vector4 clip = project_vec4(Vector4(view_pos.x, view_pos.y, view_pos.z, 1.0f));
+						if (clip.w <= 1e-5f) {
+							continue;
+						}
+						const Vector2 uv(clip.x / clip.w * 0.5f + 0.5f, clip.y / clip.w * 0.5f + 0.5f);
+						if (uv.x < -0.25f || uv.x > 1.25f || uv.y < -0.25f || uv.y > 1.25f) {
+							continue;
+						}
+						const Color c = Color(entry.get("color", Color(1, 1, 1))).srgb_to_linear();
+						const float atten = 1.0f / (1.0f + 0.04f * view_z * view_z);
+						const Vector3 col = rec709_to_working(c) * (energy * atten);
+						const float probe_r = CLAMP(float(entry.get("radius", 0.018f)), 0.004f, 0.06f);
+						out.push_back({ Vector4(uv.x, uv.y, view_z, probe_r), Vector4(col.x, col.y, col.z, 1.0f) });
+					}
+					return out;
+				};
+				const bool back_depth = p_use_msaa && !RD::get_singleton()->has_feature(RD::SUPPORTS_FRAMEBUFFER_DEPTH_RESOLVE);
 				for (uint32_t eye = 0; eye < rb->get_view_count(); ++eye) {
-					lens_flare->process(rb, eye, get_color_slice(eye), yaw, tonemap);
+					RID depth_slice = back_depth ? rb->get_texture_slice(RB_SCOPE_BUFFERS, RB_TEX_BACK_DEPTH, eye, 0) : rb->get_depth_texture(eye);
+					const auto emitters = collect_emitters(eye);
+					lens_flare->process(rb, eye, get_color_slice(eye), depth_slice, *p_render_data->scene_data, yaw, time_step, emitters, tonemap);
 				}
 			}
 		}

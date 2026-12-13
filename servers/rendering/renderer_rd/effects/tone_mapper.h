@@ -222,6 +222,13 @@ public:
 		Vector3 anamorphic_tint = Vector3(0.45f, 0.72f, 1.0f);
 		float halation_threshold = 2;
 		float lens_flare_intensity = 0, lens_flare_threshold = 4, ghost_dispersion = 0.5f, halo_radius = 0.55f;
+		float lens_flare_starburst_intensity = 0.0f;
+		bool lens_flare_occlusion_enabled = false;
+		int aperture_blades = 7;
+		float blade_rotation_rad = 0.0f;
+		bool vignette_physical = false;
+		float vignette_tan_half_fov = 0.0f;
+		float vignette_cats_eye = 0.0f;
 		float chromatic_aberration = 0, lens_distortion = 0;
 		float film_grain_intensity = 0, film_grain_size_px = 1.25f, film_grain_color_amount = 0.35f;
 		RID halation_tex, anamorphic_tex, lens_flare_tex;
