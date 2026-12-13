@@ -1485,6 +1485,12 @@ bool RendererViewport::viewport_is_using_hdr_2d(RID p_viewport) const {
 	return RSG::texture_storage->render_target_is_using_hdr(viewport->render_target);
 }
 
+float RendererViewport::viewport_get_display_paper_white(RID p_viewport) const {
+	Viewport *viewport = viewport_owner.get_or_null(p_viewport);
+	ERR_FAIL_NULL_V(viewport, 200.0f);
+	return RSG::texture_storage->render_target_get_display_paper_white(viewport->render_target);
+}
+
 void RendererViewport::viewport_set_screen_space_aa(RID p_viewport, RSE::ViewportScreenSpaceAA p_mode) {
 	Viewport *viewport = viewport_owner.get_or_null(p_viewport);
 	ERR_FAIL_NULL(viewport);

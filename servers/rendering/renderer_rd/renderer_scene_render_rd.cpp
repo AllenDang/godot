@@ -485,13 +485,14 @@ static void bind_combined_look(const Ref<RenderSceneBuffersRD> &rb, RID env, con
 	const auto display = textures->render_target_get_output(rb->get_render_target());
 	settings.display_space = display.color_space;
 	settings.intermediate = textures->render_target_get_composition_space(rb->get_render_target()) != display.color_space;
-	settings.encoded_lut = display.format == RD::DATA_FORMAT_MAX ? !textures->render_target_is_using_hdr(rb->get_render_target()) : !display.extended();
+	const bool aaa_lut = rb->get_postfx().profile == ViewportPostFX::AAA;
+	settings.encoded_lut = !aaa_lut && (display.format == RD::DATA_FORMAT_MAX ? !textures->render_target_is_using_hdr(rb->get_render_target()) : !display.extended());
 	settings.sharpen = state.get("sharpen_strength", 0);
 	settings.lens_dirt = state.get("lens_dirt", false);
 	settings.vignette = state.get("vignette", 0);
 	settings.ray_scale = projection.is_orthogonal() ? Vector2() : Vector2(1.0f / projection[0][0], 1.0f / projection[1][1]);
 	const bool high_precision = !settings.encoded_lut || display.color_space == RD::COLOR_SPACE_DISPLAY_P3_SRGB;
-	settings.tetrahedral = state.get("tetrahedral", high_precision);
+	settings.tetrahedral = aaa_lut || bool(state.get("high_precision", false)) || bool(state.get("tetrahedral", high_precision));
 	if (settings.combined_lut.is_valid() && (state.has("grading") || state.has("volumes"))) {
 		settings.use_1d_color_correction = false;
 		settings.use_bcs = false;

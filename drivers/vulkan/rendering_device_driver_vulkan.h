@@ -429,6 +429,8 @@ private:
 		VkFormat format = VK_FORMAT_UNDEFINED;
 		VkColorSpaceKHR color_space = VK_COLOR_SPACE_MAX_ENUM_KHR;
 		RDD::ColorSpace rdd_color_space = RDD::COLOR_SPACE_MAX;
+		float hdr_meta_peak_nits = 0.0f;
+		float hdr_meta_paper_white_nits = 0.0f;
 		TightLocalVector<VkImage> images;
 		TightLocalVector<VkImageView> image_views;
 		TightLocalVector<VkSemaphore> present_semaphores;
@@ -444,6 +446,7 @@ private:
 #endif
 	};
 
+	void _apply_swap_chain_hdr_metadata(SwapChain *p_swap_chain);
 	bool _determine_swap_chain_format(RenderingContextDriver::SurfaceID p_surface, VkFormat &r_format, VkColorSpaceKHR &r_color_space, RDD::ColorSpace &r_rdd_color_space, bool p_force_sdr = false);
 	void _swap_chain_release(SwapChain *p_swap_chain);
 

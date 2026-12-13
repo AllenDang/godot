@@ -875,6 +875,10 @@ public:
 	RD::ColorSpace render_target_get_composition_space(RID p_target) const;
 	Color render_target_get_canvas_clear_color(RID p_target) const;
 	RD::ScreenOutput render_target_get_output(RID p_target) const;
+	float render_target_get_display_paper_white(RID p_target) const override {
+		const auto display = render_target_get_output(p_target);
+		return display.extended() && display.paper_white > 0.0f ? display.paper_white : 200.0f;
+	}
 	bool render_target_get_scene_hdr(RID p_target) const;
 	virtual void render_target_set_use_hdr(RID p_render_target, bool p_use_hdr) override;
 	virtual bool render_target_is_using_hdr(RID p_render_target) const override;
