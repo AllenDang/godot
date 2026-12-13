@@ -945,7 +945,7 @@ void RealtimeHybridGI::update_world_and_screen_probes(
 }
 
 void RealtimeHybridGI::light_local_fog(RID p_volumes, uint32_t p_count, const AngeUnifiedParamsUBO &p_view,
-		const Color &p_sun, const Color &p_ambient, RID p_distant_sky, bool p_has_probes) {
+		const Color &p_ambient, RID p_distant_sky, bool p_has_probes) {
 	if (!p_count) return;
 	RD *rd = RD::get_singleton();
 	if (fog_version.is_null()) {
@@ -955,14 +955,14 @@ void RealtimeHybridGI::light_local_fog(RID p_volumes, uint32_t p_count, const An
 	}
 	struct alignas(16) Push {
 		float cascade[3][4];
-		float sun[4], ambient[4];
+		float ambient[4];
+		uint32_t count;
 	} pc{};
 	memcpy(pc.cascade, p_view.gi_cascade_origin_inv_step, sizeof(pc.cascade));
 	for (int i = 0; i < 3; ++i) {
-		pc.sun[i] = p_sun[i];
 		pc.ambient[i] = p_ambient[i];
 	}
-	pc.sun[3] = float(p_count);
+	pc.count = p_count;
 	pc.ambient[3] = p_has_probes && history_valid ? 1.0f : 0.0f;
 	RID set = UniformSetCacheRD::get_singleton()->get_cache(fog_shader.version_get_shader(fog_version, 0), 0,
 			RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 0, p_volumes),

@@ -13,6 +13,7 @@ struct HeightFogData {
 	vec4 color0;
 	vec4 direction1;
 	vec4 color1;
+	vec4 secondary;
 };
 
 float height_fog_log_phi(float x) {
@@ -54,7 +55,7 @@ float height_fog_log_tau(HeightFogData fog, vec3 origin, vec3 ray, float distanc
 
 // Direct optical-depth evaluation avoiding log/exp roundtrips in the normal FP32 range.
 // Falls back to log-domain evaluation for infinite rays or extreme exponents.
-bool height_fog_eval_tau(HeightFogData fog, vec3 origin, vec3 ray, float distance_to_surface, bool infinite_ray, out float out_tau, out float out_log_tau) {
+bool height_fog_layer_tau(HeightFogData fog, vec3 origin, vec3 ray, float distance_to_surface, bool infinite_ray, out float out_tau, out float out_log_tau) {
 	float beta = fog.density.x;
 	float falloff = fog.density.y;
 	float start = fog.density.w;
@@ -99,6 +100,24 @@ bool height_fog_eval_tau(HeightFogData fog, vec3 origin, vec3 ray, float distanc
 	out_log_tau = height_fog_log_tau(fog, origin, ray, distance_to_surface, infinite_ray);
 	out_tau = exp(clamp(out_log_tau, -80.0, 69.0));
 	return false;
+}
+
+bool height_fog_eval_tau(HeightFogData fog, vec3 origin, vec3 ray, float distance_to_surface, bool infinite_ray, out float tau, out float log_tau) {
+	bool direct = height_fog_layer_tau(fog, origin, ray, distance_to_surface, infinite_ray, tau, log_tau);
+	if (fog.secondary.x <= 0.0) {
+		return direct;
+	}
+	fog.density.xyz = fog.secondary.xyz;
+	float second, log_second;
+	bool second_direct = height_fog_layer_tau(fog, origin, ray, distance_to_surface, infinite_ray, second, log_second);
+	if (!direct || !second_direct) {
+		// Retain the log-domain tail for infinite rays and extreme altitudes.
+		float a = direct ? (tau > 0.0 ? log(tau) : -1e30) : log_tau;
+		float b = second_direct ? (second > 0.0 ? log(second) : -1e30) : log_second;
+		log_tau = max(a, b) + log(1.0 + exp(-abs(a - b)));
+	}
+	tau += second;
+	return direct && second_direct;
 }
 
 // Integrates height fog scattering from pre-evaluated optical depth and transmittance.

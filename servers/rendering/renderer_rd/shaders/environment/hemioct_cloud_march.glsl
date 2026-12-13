@@ -175,62 +175,79 @@ vec3 incident(vec4 body, float altitude) {
 	return encoded * encoded * body.w * p.gain.rgb;
 }
 
-float cloud_remap(float x, float low, float high, float a, float b) {
-	return mix(a, b, clamp((x - low) / (high - low), 0.0, 1.0));
-}
+// Profile parameters are constant across each cone. The primary ray
+// rejects clear weather before accessing either 3D texture.
+struct Deck {
+	float bottom, inv_span, coverage, type, gain;
+};
 
-// Positions are camera relative, in km. Keep curvature in all shadow taps.
-float density_at(vec3 pos, bool detail, out float h) {
-	float altitude = p.eye.y + pos.y + dot(pos.xz, pos.xz) / (2.0 * p.eye.w);
-	h = (altitude - p.shell.x) / p.shell.y;
-	if (h <= 0.0 || h >= 1.0) return 0.0;
-	pos.xz += p.eye.xz + p.wind.xy + h * p.wind.zw;
-	vec4 weather = textureLod(weather_tex, pos.xz / 64.0, 0.0);
-	float coverage = clamp((weather.r + p.shell.z - 1.0) * 1.85 + 0.30, 0.0, 1.0);
-	float bottom = 0.035 + 0.12 * weather.b;
-	float top = 0.30 + 0.57 * weather.g + 0.13 * weather.b;
-	h = (h - bottom) / (top - bottom);
-	if (coverage <= 0.0 || h <= 0.0 || h >= 1.0) return 0.0;
-	float type = weather.g;
-	float profile = smoothstep(0.0, mix(0.24, 0.10, type), h) *
-			(1.0 - smoothstep(mix(0.43, 0.68, type), 1.0, h));
-	float anvil = type * type * smoothstep(0.54, 0.82, h);
-	vec3 coord = vec3(pos.x, altitude, pos.z);
-	if (detail) {
-		vec3 curl = textureLod(erosion_tex, coord * 0.5, 0.0).gba;
-		coord += (curl.yzx - curl.zxy) * 0.15;
-	}
+float shape(vec3 coord, float h, Deck deck) {
+	float profile = smoothstep(0.0, mix(0.24, 0.10, deck.type), h) *
+			(1.0 - smoothstep(mix(0.43, 0.68, deck.type), 1.0, h));
+	float anvil = deck.type * deck.type * smoothstep(0.54, 0.82, h);
 	vec4 noise = textureLod(base_shape_tex, coord / 8.0, 0.0);
 	float worley_fbm = dot(noise.gba, OCTAVES);
-	float pw = cloud_remap(noise.r, worley_fbm - 1.0, 1.0, 0.0, 1.0);
-	float base_cloud = clamp((pw + coverage * 0.64 + anvil * 0.16 - 0.99) * 2.7, 0.0, 1.0) * profile;
-	if (detail && base_cloud > 0.0) {
-		vec3 erosion = textureLod(erosion_tex, coord * 2.0, 0.0).gba;
-		float fbm = dot(erosion, OCTAVES);
-		float erosion_weight = clamp(1.0 - base_cloud, 0.0, 1.0);
-		float wisps = mix(fbm, 1.0 - fbm, smoothstep(0.05, 0.55, h));
-		base_cloud = max(base_cloud - 0.37 * wisps * erosion_weight, 0.0);
-	}
-	return base_cloud * (1.0 + 0.65 * weather.a) * p.shell.w;
+	// Nubis remap from [worley_fbm - 1, 1] into [0, 1].
+	float pw = 1.0 - (1.0 - noise.r) / (2.0 - worley_fbm);
+	return clamp((pw + deck.coverage * 0.64 + anvil * 0.16 - 0.99) * 2.7, 0.0, 1.0) * profile;
 }
 
-float shadow_depth(vec3 pos, vec3 light, bool high) {
+vec3 deck_coord(vec3 pos, out float h) {
+	float altitude = p.eye.y + pos.y + dot(pos.xz, pos.xz) / (2.0 * p.eye.w);
+	h = (altitude - p.shell.x) / p.shell.y;
+	pos.xz += p.eye.xz + p.wind.xy + h * p.wind.zw;
+	return vec3(pos.x, altitude, pos.z);
+}
+
+// Use a single shape classification at the fine sample location. The
+// advected curl displaces the erosion coordinates only at cloud edges.
+float density_at(vec3 pos, out Deck deck, out float h) {
+	vec3 coord = deck_coord(pos, h);
+	vec4 weather = textureLod(weather_tex, coord.xz / 64.0, 0.0);
+	deck.coverage = clamp((weather.r + p.shell.z - 1.0) * 1.85 + 0.30, 0.0, 1.0);
+	deck.bottom = 0.035 + 0.12 * weather.b;
+	deck.inv_span = 1.0 / (0.30 + 0.57 * weather.g + 0.13 * weather.b - deck.bottom);
+	h = (h - deck.bottom) * deck.inv_span;
+	if (deck.coverage <= 0.0 || h <= 0.0 || h >= 1.0) return 0.0;
+	deck.type = weather.g;
+	deck.gain = (1.0 + 0.65 * weather.a) * p.shell.w;
+	float cloud = shape(coord, h, deck);
+	if (cloud <= 0.0) return 0.0;
+	vec3 curl = textureLod(erosion_tex, coord * 0.5, 0.0).gba;
+	coord += (curl.yzx - curl.zxy) * 0.15;
+	float fbm = dot(textureLod(erosion_tex, coord * 2.0, 0.0).gba, OCTAVES);
+	float wisps = mix(fbm, 1.0 - fbm, smoothstep(0.05, 0.55, h));
+	return max(cloud - 0.37 * wisps * (1.0 - cloud), 0.0) * deck.gain;
+}
+
+// Cone distances are in shell thicknesses. Compute the sheared sample
+// coordinate from the common origin and the light offset. Only the base
+// shape is fetched. Spelling out the taps lets texture reads overlap.
+float shadow_density(vec3 pos, vec3 offset, Deck deck) {
+	float h;
+	vec3 coord = deck_coord(pos + offset, h);
+	h = (h - deck.bottom) * deck.inv_span;
+	if (h <= 0.0 || h >= 1.0) return 0.0;
+	return shape(coord, h, deck);
+}
+
+float shadow_depth(vec3 pos, vec3 light, bool high, Deck deck) {
 	vec3 axis = normalize(cross(light, abs(light.y) > 0.95 ? vec3(1, 0, 0) : vec3(0, 1, 0)));
 	vec3 side = cross(light, axis);
-	const vec2 disk[5] = vec2[5](vec2(0.0), vec2(-0.74, 0.68), vec2(0.09, -1.0), vec2(0.61, 0.79), vec2(-0.98, -0.17));
-	float tau = 0.0, h;
-	float step_km = p.shell.y * (high ? 0.032 : 0.12);
-	float d = 0.0;
-	for (int i = 0; i < (high ? 5 : 3); ++i) {
-		vec3 offset = (axis * disk[i].x + side * disk[i].y) * 0.18;
-		tau += step_km * density_at(pos + (light + offset) * (d + step_km * 0.5), false, h);
-		d += step_km;
-		step_km *= 2.0;
-	}
+	float stride = p.shell.y * (high ? 0.032 : 0.12);
+	vec3 d = light * stride;
+	axis *= 0.18 * stride;
+	side *= 0.18 * stride;
+	// Midpoints of consecutive intervals with lengths 1, 2, 4, 8, 16.
+	float tau = shadow_density(pos, d * 0.5, deck);
+	tau += 2.0 * shadow_density(pos, (d - axis * 0.74 + side * 0.68) * 2.0, deck);
+	tau += 4.0 * shadow_density(pos, (d + axis * 0.09 - side) * 5.0, deck);
 	if (high) {
-		tau += p.shell.y * density_at(pos + light * (2.5 * p.shell.y), false, h);
+		tau += 8.0 * shadow_density(pos, (d + axis * 0.61 + side * 0.79) * 11.0, deck);
+		tau += 16.0 * shadow_density(pos, (d - axis * 0.98 - side * 0.17) * 23.0, deck);
+		tau += 31.25 * shadow_density(pos, light * (2.5 * p.shell.y), deck);
 	}
-	return tau * 3.8;
+	return tau * (stride * 3.8 * deck.gain);
 }
 
 float hg(float mu, float g) {
@@ -263,8 +280,13 @@ float cirrus(vec2 world) {
 }
 
 void main() {
-	ivec2 pixel = ivec2(gl_GlobalInvocationID.xy);
 	ivec2 dim = imageSize(cache_out);
+#ifdef CLOUD_CARRY
+	ivec2 pixel = ivec2(gl_GlobalInvocationID.xy);
+	if (all(equal(pixel % p.sweep.x, p.sweep.yz))) return;
+#else
+	ivec2 pixel = ivec2(gl_GlobalInvocationID.xy) * p.sweep.x + p.sweep.yz;
+#endif
 	vec2 uv = (vec2(pixel) + 0.5) / vec2(dim);
 	vec3 dir = cloud_hemi_decode(uv);
 	float planet = p.eye.w;
@@ -288,12 +310,10 @@ void main() {
 		vec3 old_ray = dir * d + p.history.xyz;
 		vec2 old_uv = dot(old_ray, old_ray) > 1e-8 ? cloud_hemi_encode(normalize(old_ray)) : uv;
 		prev = textureLod(octmap_prev, old_uv, 0.0);
-		if (any(notEqual(pixel % p.sweep.x, p.sweep.yz))) {
-			imageStore(cache_out, pixel, prev);
-			return;
-		}
 	}
-
+#ifdef CLOUD_CARRY
+	imageStore(cache_out, pixel, prev);
+#else
 	bool high = dim.x == 1024;
 	float solar = smoothstep(-0.065, -0.026, p.sun.y);
 	// Below the lower deck's geometric sunset only the upper shell can
@@ -308,6 +328,8 @@ void main() {
 	ambient += dot(direct, vec3(0.2126, 0.7152, 0.0722)) * vec3(0.018, 0.034, 0.064);
 	vec3 sun_phase = scattering(dot(dir, p.sun.xyz));
 	vec3 moon_phase = scattering(dot(dir, p.moon.xyz));
+	mat3 orders = mat3(sun * sun_phase.x + moon * moon_phase.x,
+			sun * sun_phase.y + moon * moon_phase.y, sun * sun_phase.z + moon * moon_phase.z);
 	float T = 1.0, weighted_distance = 0.0;
 	vec3 L = vec3(0.0);
 	if (end > begin) {
@@ -318,33 +340,33 @@ void main() {
 		float seed = fract(ign + float(p.sweep.w) * 0.618034);
 		float coarse = (end - begin) / (high ? 28.0 : 16.0);
 		float fine = (end - begin) / (high ? 40.0 : 24.0);
+		float jitter_width = mix(0.12, 0.48, smoothstep(0.0, 0.08, dir.y));
 		float start = begin;
 		for (int i = 0; i < (high ? 40 : 24) && start < end; ++i) {
 			float h;
-			float jitter = mix(0.5, fract(seed + float(i) * 0.754878), 0.48);
-			float ds = min(coarse, end - start);
+			float jitter = mix(0.5, fract(seed + float(i) * 0.754878), jitter_width);
+			float ds = min(fine, end - start);
 			vec3 pos = dir * (start + ds * jitter);
-			float rho = density_at(pos, false, h);
-			if (rho > 0.0) {
-				ds = min(fine, end - start);
-				pos = dir * (start + ds * jitter);
-				rho = density_at(pos, true, h);
+			Deck deck;
+			float rho = density_at(pos, deck, h);
+			if (rho <= 0.0) {
+				start += coarse;
+				continue;
 			}
-			if (rho > 0.0) {
-				float tau = shadow_depth(pos, light, high);
-				float powder = 1.0 - 0.82 * exp(-2.5 * rho);
-				vec3 beer_octaves = exp(-tau * vec3(1.0, 0.50, 0.25));
-				vec3 multi = (sun * dot(sun_phase, beer_octaves) + moon * dot(moon_phase, beer_octaves)) * powder;
-				float occlusion = mix(0.22, 1.05, smoothstep(0.0, 0.85, h));
-				vec3 bounce = vec3(0.007, 0.005, 0.004) * (1.0 - h) * direct;
-				vec3 source = ambient * occlusion + multi + bounce;
-				float beer = exp(-ds * rho * 3.8);
-				float w = T * (1.0 - beer);
-				L += w * source;
-				weighted_distance += w * (start + 0.5 * ds);
-				T *= beer;
-				if (T < 0.008) break;
-			}
+			float tau = shadow_depth(pos, light, high, deck);
+			float powder = 1.0 - 0.82 * exp(-2.5 * rho);
+			float broad = exp(-0.25 * tau);
+			vec3 beer_octaves = vec3(broad * broad * broad * broad, broad * broad, broad);
+			vec3 multi = (orders * beer_octaves) * powder;
+			float occlusion = mix(0.22, 1.05, smoothstep(0.0, 0.85, h));
+			vec3 bounce = vec3(0.007, 0.005, 0.004) * (1.0 - h) * direct;
+			vec3 source = ambient * occlusion + multi + bounce;
+			float beer = exp(-ds * rho * 3.8);
+			float w = T * (1.0 - beer);
+			L += w * source;
+			weighted_distance += w * (start + 0.5 * ds);
+			T *= beer;
+			if (T < 0.008) break;
 			start += ds;
 		}
 	}
@@ -363,7 +385,11 @@ void main() {
 	vec3 air = exp(-mean_dist * p.extinction.rgb) * (1.0 - smoothstep(20.0, 100.0, mean_dist));
 	L = mix(sky * (1.0 - T), L, air);
 	vec4 current = vec4(min(L, vec3(64000.0)), T);
-	if (p.sweep.x > 1) current = mix(prev, current, p.history.w);
+	if (p.sweep.x > 1) {
+		float weight = min(p.history.w, mix(0.22, 0.48, smoothstep(0.0, 0.25, dir.y)));
+		current = mix(prev, current, weight);
+	}
 	imageStore(cache_out, pixel, current);
+#endif
 }
 #endif

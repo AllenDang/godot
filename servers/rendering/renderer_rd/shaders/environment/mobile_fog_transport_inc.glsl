@@ -57,7 +57,7 @@ AirSegment native_ap_process(vec3 vertex) {
 }
 
 vec4 native_height_fog_interval(HeightFogData fog, vec3 origin_view, vec3 view_ray, float distance_to_surface) {
-	if (fog.control.w == 0.0 || fog.control.x == 0.0 || fog.density.x <= 0.0 || distance_to_surface <= fog.density.w) {
+	if (fog.control.w == 0.0 || fog.control.x == 0.0 || distance_to_surface <= fog.density.w) {
 		return vec4(0.0, 0.0, 0.0, 1.0);
 	}
 	// Row-major 3x4 inv_view_matrix -> world_dir = (dot(row0, v), dot(row1, v), dot(row2, v)).
@@ -104,7 +104,7 @@ vec4 native_height_fog_process_ray(vec3 origin_view, vec3 view_ray, float distan
 	return native_height_fog_interval(scene_data.height_fog, origin_view, view_ray, distance_to_surface);
 }
 vec4 native_height_fog_process(vec3 vertex) {
-	if (scene_data.height_fog.control.w == 0.0 || scene_data.height_fog.control.x == 0.0 || scene_data.height_fog.density.x <= 0.0) {
+	if (scene_data.height_fog.control.w == 0.0 || scene_data.height_fog.control.x == 0.0) {
 		return vec4(0.0, 0.0, 0.0, 1.0);
 	}
 	vec3 origin_view = vec3(0.0);
@@ -131,7 +131,7 @@ vec4 native_height_fog_process(vec3 vertex) {
 }
 
 float native_height_fog_transmittance(vec3 vertex) {
-	if (scene_data.height_fog.control.w == 0.0 || scene_data.height_fog.control.x == 0.0 || scene_data.height_fog.density.x <= 0.0) {
+	if (scene_data.height_fog.control.w == 0.0 || scene_data.height_fog.control.x == 0.0) {
 		return 1.0;
 	}
 	vec3 origin_view = vec3(0.0);

@@ -685,7 +685,7 @@ public:
 
 	FUNC2(fog_volume_set_shape, RID, RSE::FogVolumeShape)
 	FUNC2(fog_volume_set_size, RID, const Vector3 &)
-	FUNC6(fog_volume_set_local_fog, RID, float, float, const Color &, float, bool)
+	FUNC7(fog_volume_set_local_fog, RID, float, float, const Color &, float, bool, Vector4)
 	FUNC2(fog_volume_set_material, RID, RID)
 
 	/* VISIBILITY_NOTIFIER */
@@ -885,7 +885,7 @@ public:
 
 	FUNC5(environment_set_sky_artistic_grading, RID, Vector3, Vector3, Vector3, float)
 	FUNC5(environment_set_dynamic_clouds, RID, int, RID, Vector4, Vector4)
-	FUNC4(environment_set_volumetric_light_mode, RID, int, float, float)
+	FUNC5(environment_set_volumetric_light_mode, RID, int, float, float, Vector3)
 	FUNC2(environment_set_height_fog_state, RID, const Dictionary &)
 	FUNC1RC(Dictionary, environment_get_height_fog_state, RID)
 	FUNC1RC(Dictionary, environment_get_height_fog_status, RID)

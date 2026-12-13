@@ -121,12 +121,12 @@ bool Fog::fog_volume_is_local(RID p_volume) const {
 	return volume && volume->local.density >= 0.0f;
 }
 
-void Fog::fog_volume_set_local_fog(RID p_volume, float p_density, float p_falloff, const Color &p_color, float p_softness, bool p_follow_terrain) {
+void Fog::fog_volume_set_local_fog(RID p_volume, float p_density, float p_falloff, const Color &p_color, float p_softness, bool p_follow_terrain, Vector4 p_noise_phase) {
 	FogVolume *volume = fog_volume_owner.get_or_null(p_volume);
 	ERR_FAIL_NULL(volume);
 	const bool bounds_changed = volume->local.density < 0 || (volume->local.density == 0) != (p_density == 0);
 	if (bounds_changed) volume->dependency.changed_notify(Dependency::DEPENDENCY_CHANGED_CULL_MASK);
-	volume->local = { p_color.srgb_to_linear(), p_density, p_falloff, p_softness, p_follow_terrain };
+	volume->local = { p_color.srgb_to_linear(), p_density, p_falloff, p_softness, p_follow_terrain, p_noise_phase };
 	if (bounds_changed) volume->dependency.changed_notify(Dependency::DEPENDENCY_CHANGED_AABB);
 }
 

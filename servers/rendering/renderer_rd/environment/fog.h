@@ -53,6 +53,7 @@ public:
 		float falloff = 0.0f;
 		float softness = 0.5f;
 		bool follow_terrain = false;
+		Vector4 noise_phase;
 	};
 
 private:
@@ -268,7 +269,7 @@ public:
 	virtual void fog_volume_set_shape(RID p_fog_volume, RSE::FogVolumeShape p_shape) override;
 	virtual void fog_volume_set_size(RID p_fog_volume, const Vector3 &p_size) override;
 	bool fog_volume_is_local(RID p_volume) const override;
-	void fog_volume_set_local_fog(RID p_volume, float p_density, float p_falloff, const Color &p_color, float p_softness, bool p_follow_terrain) override;
+	void fog_volume_set_local_fog(RID p_volume, float p_density, float p_falloff, const Color &p_color, float p_softness, bool p_follow_terrain, Vector4 p_noise_phase) override;
 	bool get_visible_local_fog(RID p_instance, Transform3D &r_transform, bool &r_box, LocalFogParameters &r_params) const;
 	virtual void fog_volume_set_material(RID p_fog_volume, RID p_material) override;
 	virtual RSE::FogVolumeShape fog_volume_get_shape(RID p_fog_volume) const override;

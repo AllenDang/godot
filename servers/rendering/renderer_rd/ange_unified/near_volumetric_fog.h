@@ -11,6 +11,8 @@ class NearVolumetricFog {
 	Programs *programs = nullptr;
 
 public:
+	static constexpr int WIDTH = 128, HEIGHT = 72, DEPTH = 48;
+	static constexpr float MAX_DISTANCE = 128.0f;
 	struct History {
 		Projection previous_view_projection;
 		Transform3D previous_camera;

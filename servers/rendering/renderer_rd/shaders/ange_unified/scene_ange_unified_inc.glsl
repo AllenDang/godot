@@ -589,6 +589,7 @@ layout(set=1,binding=48,std430) restrict readonly buffer LocalFogVolumes { Local
 layout(set=1,binding=50) uniform texture3D near_fog_volume;
 layout(set=1,binding=51) uniform texture2D near_fog_shafts;
 layout(set=1,binding=49) uniform texture2D local_fog_terrain;
+layout(set=1,binding=52) uniform texture3D local_fog_noise;
 
 layout(set = 1, binding = 36) uniform texture2D prev_depth_pyramid;
 layout(set = 1, binding = 37) uniform texture2D gi_screen_bent_normal;

@@ -27,14 +27,14 @@ AirSegment air_compose(AirSegment near_air, AirSegment far_air) {
 			near_air.transmittance * far_air.transmittance);
 }
 
-vec3 near_volume_coord(vec2 uv, float d) {
-	float w = clamp(log2(max(0.5, d) / 0.5) / 7.5849625, 0.0, 1.0);
-	return vec3(uv, (clamp(w * 24.0 - 1.0, 0.0, 23.0) + 0.5) / 24.0);
+// params = mode, far boundary, reciprocal log span, number of slices.
+// Each texel stores the integral through the END of its logarithmic cell.
+vec3 near_volume_coord(vec2 uv, float d, vec4 params) {
+	float w = log2(max(0.5, d) * 2.0) * params.z;
+	return vec3(uv, (clamp(w * params.w - 1.0, 0.0, params.w - 1.0) + 0.5) / params.w);
 }
-AirSegment near_reconstruct(vec4 integrated, float analytic_t, float max_opacity, float d) {
-	// Before the first stored boundary the optical-depth modulation converges to one at the eye.
-	float tau_ratio = mix(1.0, clamp(integrated.a, 0.65, 1.35), clamp(d / 0.622455, 0.0, 1.0));
-	float t = analytic_t >= 1.0 - 1e-6 ? 1.0 : clamp(exp2(log2(max(analytic_t, 1e-6)) * tau_ratio), 1.0 - max_opacity, 1.0);
+AirSegment near_reconstruct(vec4 integrated, float tau, float max_opacity) {
+	float t = max(1.0 - max_opacity, exp(-tau * integrated.a));
 	return AirSegment(integrated.rgb * (1.0 - t), vec3(t));
 }
 

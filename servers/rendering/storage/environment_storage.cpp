@@ -424,11 +424,15 @@ RendererEnvironmentStorage::SkyArt RendererEnvironmentStorage::environment_get_s
 	return env ? env->sky_art : SkyArt();
 }
 
-void RendererEnvironmentStorage::environment_set_volumetric_light_mode(RID p_env, int p_mode, float p_intensity, float p_temporal_weight) {
+void RendererEnvironmentStorage::environment_set_volumetric_light_mode(RID p_env, int p_mode, float p_intensity, float p_temporal_weight, Vector3 p_extinction_phase_quality) {
 	Environment *env = environment_owner.get_or_null(p_env);
 	ERR_FAIL_NULL(env);
 	ERR_FAIL_UNSIGNED_INDEX(uint32_t(p_mode), 3);
-	env->volumetric_light = { p_mode, MAX(p_intensity, 0.0f), CLAMP(p_temporal_weight, 0.0f, 1.0f) };
+	env->volumetric_light = { p_mode, MAX(p_intensity, 0.0f), CLAMP(p_temporal_weight, 0.0f, 1.0f),
+		CLAMP(p_extinction_phase_quality.x, 0.f, 16.f),
+		// Four-argument callers use the height layer's directional exponent.
+		p_extinction_phase_quality.z < 0 ? -1.0f : CLAMP(p_extinction_phase_quality.y, -0.9f, 0.95f),
+		p_extinction_phase_quality.z < 0 ? p_mode : CLAMP(int(p_extinction_phase_quality.z), 0, 2) };
 }
 
 RendererEnvironmentStorage::VolumetricLight RendererEnvironmentStorage::environment_get_volumetric_light(RID p_env) const {
@@ -460,7 +464,7 @@ void RendererEnvironmentStorage::environment_set_height_fog_state(RID p_env, con
 		env->height_fog_error = String();
 		return;
 	}
-	const String allowed[] = { "version", "generation", "enabled", "beta0_per_m", "falloff_per_m", "height_m", "start_distance_m", "max_opacity", "base_source", "directional_start_distance_m", "directional_exponent", "directional_sources", "sky_capture_strength", "sky_capture_roughness", "debug_view" };
+	const String allowed[] = { "version", "generation", "enabled", "secondary_beta0_per_m", "secondary_falloff_per_m", "secondary_height_m", "beta0_per_m", "falloff_per_m", "height_m", "start_distance_m", "max_opacity", "base_source", "directional_start_distance_m", "directional_exponent", "directional_sources", "sky_capture_strength", "sky_capture_roughness", "debug_view" };
 	for (const Variant *key = p_state.next(nullptr); key; key = p_state.next(key)) {
 		bool known = false;
 		if (key->get_type() == Variant::STRING || key->get_type() == Variant::STRING_NAME) {
@@ -484,7 +488,10 @@ void RendererEnvironmentStorage::environment_set_height_fog_state(RID p_env, con
 	data.options[2] = 1.0f;
 	bool requested = enabled;
 	if (requested || p_state.size() > 3) {
-		bool valid = height_fog_number(p_state, "beta0_per_m", 0, FLT_MAX, data.density[0]) &&
+		bool valid = (!p_state.has("secondary_beta0_per_m") || height_fog_number(p_state, "secondary_beta0_per_m", 0, FLT_MAX, data.secondary[0])) &&
+				(!p_state.has("secondary_falloff_per_m") || height_fog_number(p_state, "secondary_falloff_per_m", 0, FLT_MAX, data.secondary[1])) &&
+				(!p_state.has("secondary_height_m") || height_fog_number(p_state, "secondary_height_m", -FLT_MAX, FLT_MAX, data.secondary[2])) &&
+				height_fog_number(p_state, "beta0_per_m", 0, FLT_MAX, data.density[0]) &&
 				height_fog_number(p_state, "falloff_per_m", 0, FLT_MAX, data.density[1]) &&
 				height_fog_number(p_state, "height_m", -FLT_MAX, FLT_MAX, data.density[2]) &&
 				height_fog_number(p_state, "start_distance_m", 0, FLT_MAX, data.density[3]) &&
@@ -535,7 +542,7 @@ void RendererEnvironmentStorage::environment_set_height_fog_state(RID p_env, con
 				direction[j] = direction_vector[j];
 			}
 		}
-		data.control[3] = requested && data.density[0] > 0 && data.control[0] > 0 ? 1.0f : 0.0f;
+		data.control[3] = requested && (data.density[0] > 0 || data.secondary[0] > 0) && data.control[0] > 0 ? 1.0f : 0.0f;
 	}
 	env->height_fog_state = p_state.duplicate(true);
 	env->height_fog_data = data;

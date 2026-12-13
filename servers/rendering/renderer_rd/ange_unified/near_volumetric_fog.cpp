@@ -17,7 +17,7 @@ using Textures = RendererRD::TextureStorage;
 struct ViewParams {
 	float inv_projection[16], camera[16], previous_vp[16], previous_view[16];
 	RendererEnvironmentStorage::HeightFogData fog;
-	float cascade[3][4], cloud[4], cloud_origin[4], wind_time[4], screen[4], settings[4];
+	float cascade[3][4], cloud[4], cloud_origin[4], wind_time[4], screen[4], settings[4], volume[4];
 	uint32_t grid[4];
 	float zbin[4], terrain_rect[4], terrain_heights[4];
 };
@@ -95,9 +95,9 @@ void NearVolumetricFog::configure(RenderSceneBuffersRD *rb, int requested) {
 	RD::TextureFormat f;
 	f.usage_bits = RD::TEXTURE_USAGE_SAMPLING_BIT | RD::TEXTURE_USAGE_STORAGE_BIT;
 	if (requested == 2) {
-		f.width = 64;
-		f.height = 36;
-		f.depth = 24;
+		f.width = WIDTH;
+		f.height = HEIGHT;
+		f.depth = DEPTH;
 		f.texture_type = RD::TEXTURE_TYPE_3D;
 		f.format = RD::DATA_FORMAT_R16G16B16A16_SFLOAT;
 		rb->create_texture_from_format(SNAME("near_volumetric"), SNAME("history"), f);
@@ -153,6 +153,10 @@ void NearVolumetricFog::dispatch(RenderDataRD *data, History &history, const Inp
 	u.screen[2] = data->scene_data->cam_orthogonal;
 	u.screen[3] = data->directional_light_count;
 	u.settings[0] = settings.intensity;
+	u.volume[0] = MAX_DISTANCE;
+	u.volume[1] = DEPTH;
+	u.volume[2] = settings.extinction_scale;
+	u.volume[3] = settings.anisotropy < -0.9f ? u.fog.options[3] : settings.anisotropy;
 	u.settings[1] = history.environment == data->environment && history.frame + 1 == frame ? settings.temporal_weight : 1.0f;
 	u.settings[2] = input.quarter_depth.is_valid() ? 1.0f : (input.previous_depth.is_valid() ? 2.0f : 0.0f);
 	u.settings[3] = input.irradiance.is_valid() ? lighting.gi_params0[0] : 0.0f;
@@ -195,7 +199,7 @@ void NearVolumetricFog::dispatch(RenderDataRD *data, History &history, const Inp
 	if (active == 1) {
 		rd->compute_list_dispatch(list, (size.x + 31) / 32, (size.y + 31) / 32, 1);
 	} else {
-		rd->compute_list_dispatch(list, 8, 9, 6);
+		rd->compute_list_dispatch_threads(list, WIDTH, HEIGHT, DEPTH);
 	}
 	rd->compute_list_end();
 	if (active == 2) {
@@ -208,7 +212,7 @@ void NearVolumetricFog::dispatch(RenderDataRD *data, History &history, const Inp
 		list = rd->compute_list_begin();
 		rd->compute_list_bind_compute_pipeline(list, p.pipeline[2]);
 		rd->compute_list_bind_uniform_set(list, accum_set, 0);
-		rd->compute_list_dispatch(list, 8, 5, 1);
+		rd->compute_list_dispatch_threads(list, WIDTH, HEIGHT, 1);
 		rd->compute_list_end();
 	}
 	if (profile) {

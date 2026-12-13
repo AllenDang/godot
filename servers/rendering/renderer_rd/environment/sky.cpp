@@ -39,7 +39,9 @@
 #include "servers/rendering/renderer_rd/framebuffer_cache_rd.h"
 #include "servers/rendering/renderer_rd/renderer_compositor_rd.h"
 #include "servers/rendering/renderer_rd/renderer_scene_render_rd.h"
+#include "servers/rendering/renderer_rd/storage_rd/light_storage.h"
 #include "servers/rendering/renderer_rd/storage_rd/material_storage.h"
+#include "servers/rendering/renderer_rd/storage_rd/render_scene_data_rd.h"
 #include "servers/rendering/renderer_rd/storage_rd/render_data_rd.h"
 #include "servers/rendering/renderer_rd/storage_rd/render_scene_buffers_rd.h"
 #include "servers/rendering/renderer_rd/storage_rd/texture_storage.h"
@@ -66,6 +68,13 @@ void sky_near_uniforms(LocalVector<RD::Uniform> &uniforms, RenderSceneBuffersRD 
 	uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 9, grid));
 	uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 10, volumes));
 	uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_TEXTURE, 11, terrain));
+	auto *lights = LightStorage::get_singleton();
+	RID shadow = lights->directional_shadow_get_texture();
+	uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_TEXTURE, 12, HemioctCloudCache::erosion_texture()));
+	uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_UNIFORM_BUFFER, 13, lights->get_directional_light_buffer()));
+	uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_TEXTURE, 14, shadow.is_valid() ? shadow : TextureStorage::get_singleton()->texture_rd_get_default(TextureStorage::DEFAULT_RD_TEXTURE_DEPTH)));
+	uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 15, lights->get_omni_light_buffer()));
+	uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 16, lights->get_spot_light_buffer()));
 }
 bool sky_height_fog_is_active(const RendererEnvironmentStorage::HeightFogData &p_fog) {
 	// options[2] selects the new path and masks legacy fog even for identity.
@@ -698,8 +707,8 @@ RID SkyRD::Sky::get_textures(SkyTextureSetVersion p_version, RID p_default_shade
 
 	RenderSceneBuffersRD *near_view = p_version == SKY_TEXTURE_SET_BACKGROUND ? p_render_buffers.ptr() : nullptr;
 	sky_near_uniforms(uniforms, near_view);
-	RID clouds=HemioctCloudCache::texture(cloud_environment);
-	uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_TEXTURE,6,clouds.is_valid()?clouds:texture_storage->texture_rd_get_default(RendererRD::TextureStorage::DEFAULT_RD_TEXTURE_BLACK)));
+	// The same texture feeds visible dynamic clouds and the local fog shadow.
+	uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_TEXTURE, 6, RenderSceneDataRD::cloud_plate_resources(cloud_environment)));
 	return UniformSetCacheRD::get_singleton()->get_cache_vec(p_default_shader_rd, SKY_SET_TEXTURES, uniforms);
 }
 
@@ -1432,6 +1441,8 @@ void SkyRD::setup_sky(const RenderDataRD *p_render_data, const Size2i p_screen_s
 	sky_scene_state.ubo.height_fog_capture[3] = roughness_layers - 1;
 	sky_scene_state.ubo.height_fog_radiance[1] = p_render_data->reflection_probe.is_valid() ? 0 : NearVolumetricFog::mode(p_render_data->render_buffers.ptr());
 	auto &ubo = sky_scene_state.ubo;
+	ubo.height_fog_radiance[2] = NearVolumetricFog::MAX_DISTANCE;
+	ubo.height_fog_radiance[3] = NearVolumetricFog::DEPTH;
 	ubo.fog_grid[2] = 0;
 	auto *unified_renderer = RendererSceneRenderImplementation::RenderAngeUnified::get_singleton();
 	if (unified_renderer && unified_renderer->get_light_grid().get_buffer().is_valid() && !p_render_data->reflection_probe.is_valid() && p_render_data->fog_volumes && p_render_data->fog_volumes->size() > 0) {
@@ -1440,6 +1451,14 @@ void SkyRD::setup_sky(const RenderDataRD *p_render_data, const Size2i p_screen_s
 		ubo.fog_grid[0] = ((size.x + 15) / 16 + 1) & ~1;
 		ubo.fog_grid[1] = ((size.y + 15) / 16 + 1) & ~1;
 		ubo.fog_grid[2] = 1;
+		ubo.fog_grid[3] = p_render_data->directional_light_count;
+		const float near_z = MAX(p_render_data->scene_data->z_near, 0.05f);
+		const float far_z = MAX(p_render_data->scene_data->z_far, near_z + 1.0f);
+		ubo.fog_depth[0] = 64.0f / Math::log2(far_z / near_z);
+		ubo.fog_depth[1] = -Math::log2(near_z) * ubo.fog_depth[0];
+		RenderSceneDataRD::cloud_plate_resources(p_render_data->environment, ubo.fog_cloud, ubo.fog_origin);
+		ubo.fog_heights[2] = 2 + 2 * RendererEnvironmentStorage::get_singleton()->environment_get_volumetric_light(p_render_data->environment).quality;
+		ubo.fog_heights[3] = p_render_data->scene_data->time;
 		const auto rect = rb->get_atmosphere_terrain().is_valid() && RD::get_singleton()->texture_is_valid(rb->get_atmosphere_terrain()) ? rb->get_atmosphere_terrain_rect() : Vector4();
 		for (int i = 0; i < 4; ++i) ubo.fog_terrain[i] = rect[i];
 		const auto heights = rb->get_atmosphere_height_range();

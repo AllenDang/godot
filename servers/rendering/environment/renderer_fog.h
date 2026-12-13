@@ -29,6 +29,7 @@
 /**************************************************************************/
 
 #pragma once
+#include "core/math/vector4.h"
 
 #include "servers/rendering/rendering_server_enums.h"
 
@@ -51,7 +52,7 @@ public:
 	virtual void fog_volume_set_shape(RID p_fog_volume, RSE::FogVolumeShape p_shape) = 0;
 	virtual void fog_volume_set_size(RID p_fog_volume, const Vector3 &p_size) = 0;
 	virtual bool fog_volume_is_local(RID p_volume) const { return false; }
-	virtual void fog_volume_set_local_fog(RID p_volume, float p_density, float p_falloff, const Color &p_color, float p_softness, bool p_follow_terrain) {}
+	virtual void fog_volume_set_local_fog(RID p_volume, float p_density, float p_falloff, const Color &p_color, float p_softness, bool p_follow_terrain, Vector4 p_noise_phase) {}
 	virtual void fog_volume_set_material(RID p_fog_volume, RID p_material) = 0;
 	virtual AABB fog_volume_get_aabb(RID p_fog_volume) const = 0;
 	virtual RSE::FogVolumeShape fog_volume_get_shape(RID p_fog_volume) const = 0;

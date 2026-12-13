@@ -18,7 +18,7 @@ struct Cache {
 	uint32_t size = 0;
 	Vector4 shape;
 	double time = 0;
-	Vector3 eye, sun;
+	Vector3 eye, sun, forward;
 	uint64_t frame = UINT64_MAX, generation = 0;
 	unsigned phase = 0;
 };
@@ -28,6 +28,7 @@ enum Program {
 	WEATHER,
 	MARCH,
 	EROSION,
+	CARRY,
 	PROGRAM_COUNT
 };
 struct Programs {
@@ -50,7 +51,7 @@ void initialize() {
 	programs = memnew(Programs);
 	auto &p = *programs;
 	RD *rd = RD::get_singleton();
-	p.shader.initialize(Vector<String>({ "#define CLOUD_NOISE\n", "#define CLOUD_WEATHER\n", "", "#define CLOUD_NOISE\n#define CLOUD_EROSION\n" }));
+	p.shader.initialize(Vector<String>({ "#define CLOUD_NOISE\n", "#define CLOUD_WEATHER\n", "", "#define CLOUD_NOISE\n#define CLOUD_EROSION\n", "#define CLOUD_CARRY\n" }));
 	p.version = p.shader.version_create();
 	for (int i = 0; i < PROGRAM_COUNT; ++i) {
 		p.pipelines[i] = rd->compute_pipeline_create(p.shader.version_get_shader(p.version, i));
@@ -104,7 +105,7 @@ float thickness(float base_m) {
 	return CLAMP(base_m * 1.75f, 1600.f, 2800.f);
 }
 
-void update(RID env, const Vector3 &eye, const Vector3 &sun, const Color &light, float energy, double time, uint64_t frame) {
+void update(RID env, const Transform3D &camera, const Vector3 &sun, const Color &light, float energy, double time, uint64_t frame) {
 	auto *storage = RendererEnvironmentStorage::get_singleton();
 	const auto cfg = storage->environment_get_cloud_plate(env);
 	if (cfg.mode != 2) {
@@ -124,6 +125,8 @@ void update(RID env, const Vector3 &eye, const Vector3 &sun, const Color &light,
 	const bool atmospheric = source.view.is_valid();
 	const bool high = cfg.wind.w == 2;
 	const uint32_t size = high ? 1024 : 512;
+	const Vector3 &eye = camera.origin;
+	const Vector3 forward = -camera.basis.get_column(2);
 	const double dt = time - c.time;
 	const bool warm = c.size != size || c.eye.distance_squared_to(eye) > 10000 || c.sun.dot(sun) < .985 ||
 			(c.shape - cfg.shape).length_squared() > 0.04 || c.weather != cfg.texture || c.atmospheric != atmospheric || dt < 0 || dt > 1;
@@ -140,10 +143,12 @@ void update(RID env, const Vector3 &eye, const Vector3 &sun, const Color &light,
 		c.params = rd->uniform_buffer_create(sizeof(pc));
 		c.size = size;
 	}
-	const int period = high ? 2 : 4;
+	// Increase the update rate on rapid translations, pans or solar motion.
+	const bool fast = c.eye.distance_squared_to(eye) > 1.0 || c.forward.dot(forward) < 0.9994 || c.sun.dot(sun) < 0.999998;
+	const int period = high && fast ? 2 : 4;
 	static const uint8_t bayer2[4] = { 0, 3, 1, 2 };
 	static const uint8_t bayer4[16] = { 0, 10, 2, 8, 5, 15, 7, 13, 1, 11, 3, 9, 4, 14, 6, 12 };
-	const unsigned index = high ? bayer2[c.phase % 4] : bayer4[c.phase % 16];
+	const unsigned index = period == 2 ? bayer2[c.phase % 4] : bayer4[c.phase % 16];
 	const auto art = storage->environment_get_sky_art(env);
 	const Vector3 extinction = physical->cloud_air_extinction(sky, MAX(0.f, (eye.y + cfg.shape.x) * .0005f));
 	for (int i = 0; i < 3; ++i) {
@@ -178,10 +183,11 @@ void update(RID env, const Vector3 &eye, const Vector3 &sun, const Color &light,
 	}
 	pc.history[3] = 1.0 - Math::exp(-MAX(dt, .001) * period * period * 4.0);
 	pc.sweep[0] = warm ? 1 : period;
-	pc.sweep[1] = index % period;
-	pc.sweep[2] = index / period;
+	pc.sweep[1] = warm ? 0 : index % period;
+	pc.sweep[2] = warm ? 0 : index / period;
 	pc.sweep[3] = c.generation % 256;
 	c.eye = eye;
+	c.forward = forward;
 	c.sun = sun;
 	c.frame = frame;
 	c.time = time;
@@ -208,10 +214,23 @@ void update(RID env, const Vector3 &eye, const Vector3 &sun, const Color &light,
 	if (profile) {
 		rd->capture_timestamp("HemioctCloud/begin");
 	}
+	// Keep carry-over threads out of the ray marcher. The two kernels
+	// own disjoint texels, and both read only the previous octmap.
+	if (!warm) {
+		auto reproject = rd->compute_list_begin();
+		rd->compute_list_bind_compute_pipeline(reproject, p.pipelines[CARRY]);
+		rd->compute_list_bind_uniform_set(reproject, set, 0);
+		rd->compute_list_dispatch(reproject, size / 8, size / 8, 1);
+		rd->compute_list_end();
+		if (profile) {
+			rd->capture_timestamp("HemioctCloud/reprojected");
+		}
+	}
 	auto cl = rd->compute_list_begin();
 	rd->compute_list_bind_compute_pipeline(cl, p.pipelines[MARCH]);
 	rd->compute_list_bind_uniform_set(cl, set, 0);
-	rd->compute_list_dispatch(cl, size / 8, size / 8, 1);
+	const uint32_t groups = size / (8 * pc.sweep[0]);
+	rd->compute_list_dispatch(cl, groups, groups, 1);
 	rd->compute_list_end();
 	if (profile) {
 		rd->capture_timestamp("HemioctCloud/end");

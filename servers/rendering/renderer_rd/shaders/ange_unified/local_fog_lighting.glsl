@@ -11,8 +11,8 @@ layout(set=0, binding=1) uniform sampler3D irradiance;
 layout(set=0, binding=2) uniform sampler2D distant_sky;
 layout(push_constant, std430) uniform Params {
 	vec4 origin_inv_step[3];
-	vec4 sun_count;
 	vec4 ambient_probes;
+	uint count;
 } p;
 
 vec3 incident(vec3 position) {
@@ -31,13 +31,13 @@ vec3 incident(vec3 position) {
 
 void main() {
 	uint i = gl_LocalInvocationID.x;
-	if (i >= uint(p.sun_count.w)) return;
+	if (i >= p.count) return;
 	LocalFogVolumeGPU v = fog.data[i];
 	mat3 basis = inverse(transpose(mat3(v.row0.xyz, v.row1.xyz, v.row2.xyz)));
 	vec3 center = basis * -vec3(v.row0.w,v.row1.w,v.row2.w);
 	float offset = 0.5 * length(vec3(basis[0].y,basis[1].y,basis[2].y));
 	vec3 dy = vec3(0,offset,0);
 	vec3 sky = (incident(center) + incident(center+dy) + incident(center-dy)) / 3.0;
-	vec3 albedo = lfv_unpack_rgb(v.packed.z);
-	fog.data[i].packed.z = lfv_pack_rgb(albedo * (sky + p.sun_count.rgb * (1.0/3.14159265)));
+	vec3 albedo = lfv_unpack_rgb(v.packed.w);
+	fog.data[i].packed.z = lfv_pack_rgb(albedo * sky);
 }

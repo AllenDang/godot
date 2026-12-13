@@ -84,7 +84,7 @@ bool MobileFog::MobileFogView::composite_mobile_ao(RID p_ao, RID p_guide, int p_
 bool MobileFog::can_defer(const RenderDataRD *p_data) {
 	auto height_fog = p_data->environment.is_valid() ? RendererEnvironmentStorage::get_singleton()->environment_get_height_fog_data(p_data->environment) : RendererEnvironmentStorage::HeightFogData();
 	bool native_height = height_fog.options[2] > 0.0f;
-	bool height_enabled = native_height && height_fog.control[3] > 0.0f && height_fog.density[0] > 0.0f && height_fog.control[0] > 0.0f;
+	bool height_enabled = native_height && height_fog.control[3] > 0.0f && height_fog.control[0] > 0.0f;
 	bool ap_enabled = p_data->scene_data->aerial_perspective_parameters.x > 0.0f || p_data->scene_data->aerial_perspective_parameters.y > 0.0f;
 	bool legacy_fog = p_data->environment.is_valid() && RendererEnvironmentStorage::get_singleton()->environment_get_fog_enabled(p_data->environment) && !native_height;
 	// The deferred AO blend has one destination factor for all channels.

@@ -35,7 +35,11 @@ float sun_visibility(vec3 pos, vec3 world) {
 		}
 		vec4 q = matrix * vec4(pos, 1);
 		vec3 uvz = q.xyz / q.w;
-		visibility = mix(1.0, step(textureLod(csm, uvz.xy, 0.0).r, uvz.z + 0.0001), l.shadow_opacity);
+		float angle = 6.2831853 * fract(dot(vec2(gl_GlobalInvocationID.xy), vec2(0.7548777, 0.5698403)) + v.wind_time.w * 0.618034);
+		vec2 delta = 0.65 * vec2(cos(angle), sin(angle)) / vec2(textureSize(csm, 0));
+		float a = step(textureLod(csm, uvz.xy - delta, 0.0).r, uvz.z + 0.0001);
+		float b = step(textureLod(csm, uvz.xy + delta, 0.0).r, uvz.z + 0.0001);
+		visibility = mix(1.0, 0.5 * (a + b), l.shadow_opacity);
 	}
 	return visibility * unified_plate_transmittance(world, mat3(v.camera) * l.direction, v.cloud, v.cloud_origin);
 }
@@ -176,7 +180,7 @@ vec3 local_lighting(uint tile, vec3 p, vec3 ray) {
 				}
 				attenuation *= 1.0 - pow(max((1.0 - cone) / max(1.0 - l.cone_angle, 1e-5), 0.0001), l.cone_attenuation);
 			}
-			result += l.color * (attenuation * l.volumetric_fog_energy * local_shadow(l, spot, p) * fog_dual_hg(dot(ray, dir), v.fog.options.w));
+			result += l.color * (attenuation * l.volumetric_fog_energy * local_shadow(l, spot, p) * fog_dual_hg(dot(ray, dir), v.volume.w));
 		}
 	}
 	return result;
@@ -193,17 +197,24 @@ float halton(uint index, uint base) {
 void main() {
 	ivec3 id = ivec3(gl_GlobalInvocationID);
 	uint frame = uint(v.wind_time.w) % 64u + 1u;
-	vec2 uv = (vec2(id.xy) + vec2(halton(frame, 2u), halton(frame, 3u))) / vec2(64, 36);
+	vec2 uv = (vec2(id.xy) + vec2(halton(frame, 2u), halton(frame, 3u))) / vec2(imageSize(injection).xy);
 	vec3 o, ray;
 	view_ray(uv, o, ray);
-	float a = slice_end(float(id.z)), b = slice_end(float(id.z + 1));
+	float a = id.z == 0 ? 0.0 : slice_end(float(id.z)), b = slice_end(float(id.z + 1));
 	float d = mix(a, b, fract(ign(vec2(id.xy)) + halton(frame, 5u)));
 	vec3 p = o + d * ray, world = (v.camera * vec4(p, 1)).xyz;
-	float density = (v.fog.control.w > 0.0 && d >= v.fog.density.w) ? v.fog.density.x * exp(clamp(-v.fog.density.y * (world.y - v.fog.density.z), -60.0, 40.0)) : 0.0;
+	float density = 0.0;
+	if (v.fog.control.w > 0.0 && d >= v.fog.density.w) {
+		density = v.fog.density.x * exp(clamp(-v.fog.density.y * (world.y - v.fog.density.z), -60.0, 40.0));
+		if (v.fog.secondary.x > 0.0) {
+			density += v.fog.secondary.x * exp(clamp(-v.fog.secondary.y * (world.y - v.fog.secondary.z), -60.0, 40.0));
+		}
+		density *= v.volume.z;
+	}
 	vec3 source = density > 0.0 ? v.fog.source.rgb : vec3(0.0);
 	uint tile = tile_index(uv);
 	if (v.screen.w > 0.0) {
-		source += sun.light.color * sun.light.energy * v.settings.x * sun_visibility(p, world) * fog_dual_hg(dot(ray, sun.light.direction), v.fog.options.w);
+		source += sun.light.color * sun.light.energy * sun_visibility(p, world) * fog_dual_hg(dot(ray, sun.light.direction), v.volume.w);
 	}
 	if (v.settings.w > 0.0) {
 		for (int c = 0; c < 3; ++c) {
@@ -219,7 +230,7 @@ void main() {
 	vec3 wind = vec3(v.wind_time.x, 0, v.wind_time.y) * v.wind_time.z;
 	vec3 advected = (world - wind) / 24.0;
 	float noise = 0.7 * textureLod(erosion, advected, 0.0).r + 0.3 * textureLod(erosion, advected * 2.0, 0.0).r;
-	vec4 sample_value = vec4(source, min(density * mix(0.65, 1.35, noise), 65000.0));
+	vec4 sample_value = vec4(min(source * v.settings.x, vec3(65000.0)), min(density * mix(0.65, 1.35, noise), 65000.0));
 	uint lane = gl_LocalInvocationIndex;
 	neighborhood[lane] = sample_value;
 	barrier();
@@ -227,8 +238,8 @@ void main() {
 		vec4 clip = v.previous_vp * vec4(world, 1);
 		vec3 previous = (v.previous_view * vec4(world, 1)).xyz;
 		float depth = v.screen.z > 0.0 ? -previous.z : length(previous);
-		vec3 coord = vec3(clip.xy / clip.w * 0.5 + 0.5, clamp(log2(max(depth, 0.5) / 0.5) / 7.5849625, 0.0, 1.0));
-		if (clip.w > 0.0 && previous.z < 0.0 && depth <= 96.0 && all(greaterThanEqual(coord.xy, vec2(0))) && all(lessThanEqual(coord.xy, vec2(1)))) {
+		vec3 coord = vec3(clip.xy / clip.w * 0.5 + 0.5, clamp(log2(max(depth, 0.5) / 0.5) / log2(2.0 * v.volume.x), 0.0, 1.0));
+		if (clip.w > 0.0 && previous.z < 0.0 && depth <= v.volume.x && all(greaterThanEqual(coord.xy, vec2(0))) && all(lessThanEqual(coord.xy, vec2(1)))) {
 			vec4 lo = sample_value, hi = sample_value;
 			for (uint j = 0u; j < 3u; ++j) {
 				uint bit = j == 0u ? 1u : (j == 1u ? 8u : 32u);

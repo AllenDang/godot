@@ -63,6 +63,13 @@ vec3 flora_capture(FloraAirView f, vec3 direction, float roughness) {
 	return rgb;
 }
 
+layout(set = 0, binding = 31) uniform sampler2D flora_cloud_plate;
+#define CLOUD_SAMPLE(uv) textureLod(flora_cloud_plate, uv, 0.0)
+#define CLOUD_SIZE textureSize(flora_cloud_plate, 0)
+#include "../directional_cloud_shadow_inc.glsl"
+#undef CLOUD_SIZE
+#undef CLOUD_SAMPLE
+
 #ifdef FLORA_LOCAL_FOG
 #include "../light_data_inc.glsl"
 #include "local_fog_volume_inc.glsl"
@@ -70,9 +77,19 @@ layout(set=0,binding=32,std430) restrict readonly buffer FogGrid { uint data[]; 
 layout(set=0,binding=33,std140) uniform FogVolumes { LocalFogVolumeGPU volumes[64]; } lfv;
 layout(set=0,binding=34) uniform sampler2D fog_terrain;
 layout(set=0,binding=35,std430) restrict readonly buffer FogPointLights { LightData data[]; } omni_lights;
+layout(set=0,binding=37,std430) restrict readonly buffer FogSpotLights { LightData data[]; } spot_lights;
+layout(set=0,binding=38,std140) uniform FogDirectional { DirectionalLightData light; } fog_sun;
+layout(set=0,binding=39) uniform sampler2D fog_csm;
+layout(set=0,binding=40) uniform sampler3D fog_noise;
+#define LFV_SUN fog_sun.light
+#define LFV_NOISE(p) textureLod(fog_noise, p, 0.0).r
+#define LFV_SHADOW(uv) textureLod(fog_csm, uv, 0.0).r
 #define LFV_TERRAIN(uv) textureLod(fog_terrain,uv,0.0).r
 #include "tile_local_fog_inc.glsl"
 #undef LFV_TERRAIN
+#undef LFV_NOISE
+#undef LFV_SHADOW
+#undef LFV_SUN
 #endif
 
 vec3 flora_air_radiance(FloraAirView f, vec3 hdr, vec3 vertex, mat4 inv_view, vec2 uv, vec2 pixel, bool additive) {
@@ -83,10 +100,10 @@ vec3 flora_air_radiance(FloraAirView f, vec3 hdr, vec3 vertex, mat4 inv_view, ve
 	vec3 origin = f.view.x > 0.0 ? (inv_view * vec4(vertex.xy, 0.0, 1.0)).xyz : inv_view[3].xyz;
 	AirSegment air = air_identity();
 	bool froxel=f.air.froxel_params.x==2.0;
-	float near_d=min(dist,96.0);
+	float near_d=min(dist,f.air.froxel_params.y);
 	HeightFogData fog=f.height_fog;
 	if (f.air.froxel_params.x==1.0) fog.color0.rgb*=near_shaft_visibility(uv,-vertex.z);
-	if (froxel) fog.density.w=max(fog.density.w,96.0);
+	if (froxel) fog.density.w=max(fog.density.w,f.air.froxel_params.y);
 	if (f.height_fog.options.z > 0.0 && f.height_fog.control.w > 0.0) {
 		vec3 capture = vec3(0.0);
 		if (f.view.y > 0.0 && f.height_fog.source.w > 0.0 && dist > f.height_fog.density.w) {
@@ -106,9 +123,8 @@ vec3 flora_air_radiance(FloraAirView f, vec3 hdr, vec3 vertex, mat4 inv_view, ve
 	if (froxel && f.height_fog.control.w > 0.0) {
 		float tau=0.0,log_tau;
 		height_fog_eval_tau(f.height_fog,origin,ray,near_d,false,tau,log_tau);
-		float near_t=exp(-tau);
-		vec4 integrated=textureLod(flora_near_volume,near_volume_coord(uv,near_d),0.0);
-		air=air_compose(near_reconstruct(integrated,near_t,f.height_fog.control.x,near_d),air);
+		vec4 integrated=textureLod(flora_near_volume,near_volume_coord(uv,near_d,f.air.froxel_params),0.0);
+		air=air_compose(near_reconstruct(integrated,tau,f.height_fog.control.x),air);
 	}
 	if (f.aerial_perspective.x > 0.0) {
 		vec4 spectral = f.air.ap_extinction_ratio_and_start;
@@ -119,7 +135,8 @@ vec3 flora_air_radiance(FloraAirView f, vec3 hdr, vec3 vertex, mat4 inv_view, ve
 #ifdef FLORA_LOCAL_FOG
 	if (f.grid_depth.w > 0.0) {
 		AirSegment local_air = eval_tile_local_fog_volumes(uvec2(pixel), f.light_grid.yz, f.grid_depth,
-				f.light_grid.w, f.fog_terrain_rect, f.fog_terrain_heights.xy, vertex, vertex-segment, inv_view);
+				f.light_grid.w, f.grid_depth.z > 0.0, f.air.cloud_shadow_params, f.air.cloud_shadow_origin_and_rect,
+				f.fog_terrain_rect, f.fog_terrain_heights, vertex, vertex-segment, inv_view);
 		air = air_compose(local_air,air);
 	}
 #endif
@@ -128,10 +145,3 @@ vec3 flora_air_radiance(FloraAirView f, vec3 hdr, vec3 vertex, mat4 inv_view, ve
 	if (debug == 2.0) return air.inscatter;
 	return hdr * air.transmittance + (additive ? vec3(0.0) : air.inscatter * f.sampling.z);
 }
-
-layout(set = 0, binding = 31) uniform sampler2D flora_cloud_plate;
-#define CLOUD_SAMPLE(uv) textureLod(flora_cloud_plate, uv, 0.0)
-#define CLOUD_SIZE textureSize(flora_cloud_plate, 0)
-#include "../directional_cloud_shadow_inc.glsl"
-#undef CLOUD_SIZE
-#undef CLOUD_SAMPLE

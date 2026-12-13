@@ -7,16 +7,17 @@ layout(rgba16f, set = 0, binding = 1) uniform image3D integrated;
 layout(rgba16f, set = 0, binding = 2) uniform writeonly image3D history;
 void main() {
 	ivec2 id = ivec2(gl_GlobalInvocationID.xy);
-	if (id.y >= 36) {
+	ivec3 dim = imageSize(integrated);
+	if (any(greaterThanEqual(id, dim.xy))) {
 		return;
 	}
-	vec2 uv = (vec2(id) + 0.5) / vec2(64, 36);
+	vec2 uv = (vec2(id) + 0.5) / vec2(dim.xy);
 	vec3 o, ray;
 	view_ray(uv, o, ray);
 	vec3 origin = (v.camera * vec4(o, 1)).xyz, world_ray = mat3(v.camera) * ray;
 	float t = 1.0, begin = 0.0, tau_froxel = 0.0;
 	vec3 radiance = vec3(0);
-	for (int k = 0; k < 24; ++k) {
+	for (int k = 0; k < dim.z; ++k) {
 		ivec3 at = ivec3(id, k);
 		vec4 raw = imageLoad(integrated, at);
 		imageStore(history, at, raw);
@@ -30,7 +31,7 @@ void main() {
 		if (v.fog.control.w > 0.0) {
 			height_fog_eval_tau(v.fog, origin, world_ray, end, false, tau, log_tau);
 		}
-		float tau_ratio = tau > 1e-4 ? clamp(tau_froxel / tau, 0.65, 1.35) : 1.0;
+		float tau_ratio = tau > 1e-6 ? clamp(tau_froxel / tau, 0.65 * v.volume.z, 1.35 * v.volume.z) : v.volume.z;
 		imageStore(integrated, at, vec4(radiance / max(1.0 - t, 1e-5), tau_ratio));
 		begin = end;
 	}

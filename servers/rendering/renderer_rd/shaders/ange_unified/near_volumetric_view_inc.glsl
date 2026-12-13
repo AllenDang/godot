@@ -2,14 +2,14 @@
 layout(set = 0, binding = 0, std140) uniform View {
 	mat4 inv_proj, camera, previous_vp, previous_view;
 	HeightFogData fog;
-	vec4 cascade[3], cloud, cloud_origin, wind_time, screen, settings;
+	vec4 cascade[3], cloud, cloud_origin, wind_time, screen, settings, volume;
 	uvec4 grid;
 	vec4 zbin, terrain_rect, terrain_heights;
 }
 v;
 
 float slice_end(float k) {
-	return 0.5 * exp2(k * (7.5849625 / 24.0));
+	return 0.5 * exp2(k * (log2(2.0 * v.volume.x) / v.volume.y));
 }
 void view_ray(vec2 uv, out vec3 origin, out vec3 ray) {
 	vec4 p = v.inv_proj * vec4(uv * 2.0 - 1.0, 1.0, 1.0);

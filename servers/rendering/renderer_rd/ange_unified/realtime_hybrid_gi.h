@@ -205,7 +205,7 @@ public:
 
 	_FORCE_INLINE_ RID get_rsm_framebuffer() const { return rsm_framebuffer; }
 	void light_local_fog(RID p_volumes, uint32_t p_count, const AngeUnifiedParamsUBO &p_view,
-			const Color &p_sun, const Color &p_ambient, RID p_distant_sky, bool p_has_probes);
+			const Color &p_ambient, RID p_distant_sky, bool p_has_probes);
 	_FORCE_INLINE_ RID get_irradiance_l0_texture() const { return irradiance_l0_ping[current_ping]; }
 	_FORCE_INLINE_ RID get_direction_l1_texture() const { return direction_l1_tex; }
 	_FORCE_INLINE_ RID get_fallback_screen_gi_texture() const { return fallback_white_2d; }

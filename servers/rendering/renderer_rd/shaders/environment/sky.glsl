@@ -91,19 +91,19 @@ layout(set = 0, binding = 2, std140) uniform SkySceneData {
 	vec4 height_fog_capture;
 	vec4 height_fog_fallback;
 	vec4 height_fog_radiance;
-	vec4 fog_grid, fog_terrain, fog_heights;
+	vec4 fog_grid, fog_terrain, fog_heights, fog_cloud, fog_origin, fog_depth;
 	vec4 physical_sky_view;
 }
 sky_scene_data;
 
-struct DirectionalLightData {
+struct SkyDirectionalLightData {
 	vec4 direction_energy;
 	vec4 color_size;
 	bool enabled;
 };
 
 layout(set = 0, binding = 3, std140) uniform DirectionalLights {
-	DirectionalLightData data[MAX_DIRECTIONAL_LIGHT_DATA_STRUCTS];
+	SkyDirectionalLightData data[MAX_DIRECTIONAL_LIGHT_DATA_STRUCTS];
 }
 directional_lights;
 
@@ -116,36 +116,42 @@ layout(set = 1, binding = 0, std140) uniform MaterialUniforms {
 #endif
 
 layout(set = 2, binding = 0) uniform texture2D radiance;
-#include "../hemioct_cloud_inc.glsl"
+layout(set=2,binding=6) uniform texture2D cloud_cache_octmap;
+#define CLOUD_SAMPLE(uv) textureLod(sampler2D(cloud_cache_octmap, SAMPLER_LINEAR_CLAMP), uv, 0.0)
+#define CLOUD_SIZE textureSize(sampler2D(cloud_cache_octmap, SAMPLER_LINEAR_CLAMP), 0)
+#include "../directional_cloud_shadow_inc.glsl"
+#undef CLOUD_SIZE
+#undef CLOUD_SAMPLE
+#include "../light_data_inc.glsl"
 layout(set=2,binding=7) uniform texture3D sky_near_volume;
 layout(set=2,binding=8) uniform texture2D sky_shafts;
 #include "local_fog_volume_inc.glsl"
-layout(set=2,binding=9,std430) readonly buffer SkyFogTiles { uint data[]; } sky_grid;
-layout(set=2,binding=10,std430) readonly buffer SkyFogVolumes { LocalFogVolumeGPU data[]; } sky_volumes;
+layout(set=2,binding=9,std430) readonly buffer SkyFogTiles { uint data[]; } zbin_grid;
+layout(set=2,binding=10,std430) readonly buffer SkyFogVolumes { LocalFogVolumeGPU volumes[]; } lfv;
 layout(set=2,binding=11) uniform texture2D sky_terrain;
+layout(set=2,binding=12) uniform texture3D local_fog_noise;
+layout(set=2,binding=13,std140) uniform SkyFogDirectional { DirectionalLightData light; } fog_sun;
+layout(set=2,binding=14) uniform texture2D directional_shadow_atlas;
+layout(set=2,binding=15,std430) readonly buffer SkyFogOmni { LightData data[]; } omni_lights;
+layout(set=2,binding=16,std430) readonly buffer SkyFogSpot { LightData data[]; } spot_lights;
+#define LFV_SUN fog_sun.light
+#define LFV_NOISE(p) textureLod(sampler3D(local_fog_noise, SAMPLER_LINEAR_REPEAT), p, 0.0).r
+#define LFV_SHADOW(uv) textureLod(sampler2D(directional_shadow_atlas, SAMPLER_LINEAR_CLAMP), uv, 0.0).r
 #define LFV_TERRAIN(uv) textureLod(sampler2D(sky_terrain,SAMPLER_LINEAR_CLAMP),uv,0.0).r
-#include "local_fog_column_inc.glsl"
+#include "tile_local_fog_inc.glsl"
 #undef LFV_TERRAIN
+#undef LFV_NOISE
+#undef LFV_SHADOW
+#undef LFV_SUN
 AirSegment sky_local_fog(vec3 origin, vec3 ray) {
-	uvec2 grid = uvec2(sky_scene_data.fog_grid.xy);
-	uvec2 xy = min(uvec2(gl_FragCoord.xy) / 16u, grid-1u);
-	uint addr = 320u + 4u*grid.x*grid.y + 2u*(xy.y*grid.x+xy.x);
-	float tau = 0.0;
-	vec3 weighted = vec3(0.0);
-	for (uint w=0u; w<2u; ++w) {
-		uint bits=sky_grid.data[addr+w];
-		while (bits!=0u) {
-			uint index=32u*w+uint(findLSB(bits)); bits &= bits-1u;
-			LocalFogVolumeGPU vol = sky_volumes.data[index];
-			float vol_tau = volume_column_tau(vol, origin, ray, 1e6, sky_scene_data.fog_terrain, sky_scene_data.fog_heights.xy);
-			tau += vol_tau;
-			weighted += vol_tau * lfv_unpack_rgb(vol.packed.z);
-		}
-	}
-	float tr = exp(-tau);
-	return AirSegment(weighted * ((1.0 - tr) / max(tau, 1e-10)), vec3(tr));
+	mat4 world = sky_scene_data.height_fog_world_from_view;
+	mat3 view = transpose(mat3(world));
+	vec3 eye = view * (origin - world[3].xyz);
+	return eval_tile_local_fog_volumes(uvec2(gl_FragCoord.xy), uvec2(sky_scene_data.fog_grid.xy),
+			sky_scene_data.fog_depth, 1u, sky_scene_data.fog_grid.w > 0.0,
+			sky_scene_data.fog_cloud, sky_scene_data.fog_origin, sky_scene_data.fog_terrain,
+			sky_scene_data.fog_heights, eye + view * ray * 1e6, eye, world);
 }
-layout(set=2,binding=6) uniform texture2D cloud_cache_octmap;
 layout(set = 2, binding = 5) uniform texture2D physical_sky_view_lut;
 #ifdef USE_CUBEMAP_PASS
 layout(set = 2, binding = 1) uniform texture2D half_res;
@@ -430,22 +436,23 @@ void main() {
 #endif
 		vec3 capture_color = capture_ready && sky_scene_data.height_fog.source.w > 0.0 ? height_fog_capture_sample(cube_normal) : vec3(0.0);
 		HeightFogData fog = sky_scene_data.height_fog;
-		float near_mode = sky_scene_data.height_fog_radiance.y;
+		vec4 info = sky_scene_data.height_fog_radiance;
+		vec4 froxel = vec4(info.yz, 1.0 / log2(2.0 * info.z), info.w);
+		float near_mode = froxel.x;
 		if (near_mode == 1.0) {
 			fog.color0.rgb *= textureLod(sampler2D(sky_shafts, SAMPLER_LINEAR_CLAMP), uv, 0.0).r;
 		}
 		if (near_mode == 2.0 && fog.control.w > 0.0) {
-			fog.density.w = max(fog.density.w, 96.0);
+			fog.density.w = max(fog.density.w, froxel.y);
 		}
 		AirSegment air = fog.options.z > 0.0
 				? air_from_fog(height_fog_integrate(fog, height_fog_origin, height_fog_world_ray, 0.0, true, capture_color, capture_ready))
 				: air_identity();
 		if (near_mode == 2.0 && fog.control.w > 0.0) {
 			float near_tau = 0.0, log_tau;
-			height_fog_eval_tau(sky_scene_data.height_fog, height_fog_origin, height_fog_world_ray, 96.0, false, near_tau, log_tau);
-			float near_t = exp(-near_tau);
-			vec4 sample_value = textureLod(sampler3D(sky_near_volume, SAMPLER_LINEAR_CLAMP), near_volume_coord(uv, 96.0), 0.0);
-			air = air_compose(near_reconstruct(sample_value, near_t, fog.control.x, 96.0), air);
+			height_fog_eval_tau(sky_scene_data.height_fog, height_fog_origin, height_fog_world_ray, froxel.y, false, near_tau, log_tau);
+			vec4 sample_value = textureLod(sampler3D(sky_near_volume, SAMPLER_LINEAR_CLAMP), near_volume_coord(uv, froxel.y, froxel), 0.0);
+			air = air_compose(near_reconstruct(sample_value, near_tau, fog.control.x), air);
 		}
 		if (local_fog_active) {
 			air = air_compose(sky_local_fog(height_fog_origin, height_fog_world_ray), air);

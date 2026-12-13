@@ -1,5 +1,7 @@
 #pragma once
 
+#include "core/math/transform_3d.h"
+
 #include "core/math/color.h"
 #include "core/math/vector3.h"
 #include "core/templates/rid.h"
@@ -8,7 +10,7 @@
 // envelope are immutable RD textures shared by all active cloud environments.
 namespace HemioctCloudCache {
 float thickness(float base_m);
-void update(RID env, const Vector3 &eye, const Vector3 &sun, const Color &light, float energy, double time, uint64_t frame);
+void update(RID env, const Transform3D &camera, const Vector3 &sun, const Color &light, float energy, double time, uint64_t frame);
 void release(RID env);
 void shutdown();
 RID texture(RID env);

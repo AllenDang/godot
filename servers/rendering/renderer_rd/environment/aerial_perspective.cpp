@@ -29,6 +29,7 @@
 /**************************************************************************/
 
 #include "aerial_perspective.h"
+#include "../ange_unified/near_volumetric_fog.h"
 
 #include "core/os/os.h"
 #include "servers/rendering/renderer_rd/shaders/directional_cloud_shadow_inc.glsl.gen.h"
@@ -354,7 +355,7 @@ void AerialPerspective::set_state(RID p_environment, const Dictionary &p_state) 
 	Vector3 ratio = k;
 	float start_m = start;
 	if (k.get_type() != Variant::VECTOR3 || !ratio.is_finite() || ratio.x < 0 || ratio.y != 1 || ratio.z < 0 ||
-			(start_m != 32.0f && start_m != 96.0f)) {
+			(start_m != 32.0f && start_m != NearVolumetricFog::MAX_DISTANCE)) {
 		fail(env, p_environment, "invalid_ap_extinction_or_start");
 		return;
 	}

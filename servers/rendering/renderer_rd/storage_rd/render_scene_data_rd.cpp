@@ -243,9 +243,9 @@ void RenderSceneDataRD::update_ubo(RID p_uniform_buffer, RSE::ViewportDebugDraw 
 			ubo.air.cloud_shadow_origin_and_rect[axis] += cam_transform.origin[axis];
 		}
 		ubo.air.froxel_params[0] = NearVolumetricFog::mode(p_flora_view);
-		ubo.air.froxel_params[1] = 96.0f;
-		ubo.air.froxel_params[2] = 1.0f / 7.5849625f;
-		ubo.air.froxel_params[3] = 24.0f;
+		ubo.air.froxel_params[1] = NearVolumetricFog::MAX_DISTANCE;
+		ubo.air.froxel_params[2] = 1.0f / Math::log2(2.0f * NearVolumetricFog::MAX_DISTANCE);
+		ubo.air.froxel_params[3] = NearVolumetricFog::DEPTH;
 		ubo.height_fog = RendererEnvironmentStorage::get_singleton()->environment_get_height_fog_data(p_env);
 		auto *ap = RendererRD::AerialPerspective::get_singleton();
 		const Vector4 spectral = ap ? ap->get_extinction_and_start(p_env) : Vector4(1, 1, 1, 32);
@@ -379,7 +379,7 @@ void RenderSceneDataRD::update_ubo(RID p_uniform_buffer, RSE::ViewportDebugDraw 
 			uint32_t light_grid[4];
 			float grid_depth[4], terrain_rect[4], terrain_heights[4], sampling[4];
 		};
-		static_assert(sizeof(FloraAirView) == 33 * 16);
+		static_assert(sizeof(FloraAirView) == 34 * 16);
 		FloraAirView f{};
 		f.height_fog = ubo.height_fog;
 		f.air = ubo.air;
@@ -403,7 +403,8 @@ void RenderSceneDataRD::update_ubo(RID p_uniform_buffer, RSE::ViewportDebugDraw 
 		f.sampling[1] = render_scene_render->get_roughness_layers() - 1;
 		f.sampling[2] = ubo.emissive_exposure_normalization;
 		f.sampling[3] = (ubo.flags & SCENE_DATA_FLAGS_USE_FOG) && render_scene_render->environment_get_fog_mode(p_env) == RSE::ENV_FOG_MODE_DEPTH;
-		RID grid, volumes, terrain, points;
+		RID grid, volumes, terrain;
+		Array fog_lights;
 		if (auto *unified = RendererSceneRenderImplementation::RenderAngeUnified::get_singleton()) {
 			const auto &view = unified->get_view_params();
 			memcpy(f.light_grid, view.capsule_and_zbin_counts, sizeof(f.light_grid));
@@ -413,7 +414,14 @@ void RenderSceneDataRD::update_ubo(RID p_uniform_buffer, RSE::ViewportDebugDraw 
 			grid = unified->get_light_grid().get_buffer();
 			volumes = unified->get_light_grid().get_fog_ubo();
 			terrain = unified->fog_terrain_texture(p_flora_view);
-			points = RendererRD::LightStorage::get_singleton()->get_omni_light_buffer();
+			f.grid_depth[2] = directional_light_count;
+			auto *lights = RendererRD::LightStorage::get_singleton();
+			RID csm = directional_light_count ? lights->directional_shadow_get_texture() : RID();
+			fog_lights.push_back(lights->get_omni_light_buffer());
+			fog_lights.push_back(lights->get_spot_light_buffer());
+			fog_lights.push_back(lights->get_directional_light_buffer());
+			fog_lights.push_back(csm.is_valid() ? csm : RendererRD::TextureStorage::get_singleton()->texture_rd_get_default(RendererRD::TextureStorage::DEFAULT_RD_TEXTURE_DEPTH));
+			fog_lights.push_back(HemioctCloudCache::erosion_texture());
 		}
 		PackedByteArray params;
 		params.resize(sizeof(f));
@@ -422,8 +430,8 @@ void RenderSceneDataRD::update_ubo(RID p_uniform_buffer, RSE::ViewportDebugDraw 
 			p_radiance = RendererRD::TextureStorage::get_singleton()->texture_rd_get_default(render_scene_render->is_using_radiance_octmap_array() ? RendererRD::TextureStorage::DEFAULT_RD_TEXTURE_2D_ARRAY_BLACK : RendererRD::TextureStorage::DEFAULT_RD_TEXTURE_BLACK);
 		}
 		RID next = p_env.is_valid() ? render_scene_render->get_sky()->sky_get_next_radiance_texture_rd(render_scene_render->environment_get_sky(p_env), false) : RID();
-		bool active = (f.height_fog.control[3] > 0 && f.height_fog.control[0] > 0 && f.height_fog.density[0] > 0) || f.sampling[3] > 0 || f.aerial_perspective[0] > 0;
-		p_flora_view->get_flora_air_callback().call(params, p_radiance, next.is_valid() ? next : p_radiance, RendererRD::AerialPerspective::get_singleton()->get_texture(0), cloud_plate_resources(p_env), active || f.grid_depth[3] > 0 || f.air.froxel_params[0] > 0, grid, volumes, terrain, points, NearVolumetricFog::texture(p_flora_view, false), NearVolumetricFog::texture(p_flora_view, true));
+		bool active = (f.height_fog.control[3] > 0 && f.height_fog.control[0] > 0) || f.sampling[3] > 0 || f.aerial_perspective[0] > 0;
+		p_flora_view->get_flora_air_callback().call(params, p_radiance, next.is_valid() ? next : p_radiance, RendererRD::AerialPerspective::get_singleton()->get_texture(0), cloud_plate_resources(p_env), active || f.grid_depth[3] > 0 || f.air.froxel_params[0] > 0, grid, volumes, terrain, fog_lights, NearVolumetricFog::texture(p_flora_view, false), NearVolumetricFog::texture(p_flora_view, true));
 	}
 
 	uniform_buffer = p_uniform_buffer;
