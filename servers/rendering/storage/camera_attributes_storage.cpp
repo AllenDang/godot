@@ -79,7 +79,19 @@ void RendererCameraAttributes::camera_attributes_set_dof_diaphragm(RID p_camera_
 	ERR_FAIL_COND(!(p_blade_rotation_rad >= 0.0f && p_blade_rotation_rad <= float(Math::TAU)));
 	ERR_FAIL_COND(!(p_cats_eye_vignetting >= 0.0f && p_cats_eye_vignetting <= 0.85f));
 	ERR_FAIL_COND(!(p_max_coc_px >= 4.0f && p_max_coc_px <= 48.0f));
-	camera->diaphragm = { p_dof_physical_mode, p_focal_length_mm, p_aperture_fstop, p_focus_distance_m, p_aperture_blades, p_blade_curvature, p_blade_rotation_rad, p_cats_eye_vignetting, p_max_coc_px };
+	camera->diaphragm.dof_physical_mode = p_dof_physical_mode;
+	camera->diaphragm.focal_length_mm = p_focal_length_mm;
+	camera->diaphragm.aperture_fstop = p_aperture_fstop;
+	camera->diaphragm.focus_distance_m = p_focus_distance_m;
+	camera->diaphragm.aperture_blades = p_aperture_blades;
+	camera->diaphragm.blade_curvature = p_blade_curvature;
+	camera->diaphragm.blade_rotation_rad = p_blade_rotation_rad;
+	camera->diaphragm.cats_eye_vignetting = p_cats_eye_vignetting;
+	camera->diaphragm.max_coc_px = p_max_coc_px;
+	if (!camera->diaphragm.autofocus_enabled) {
+		camera->diaphragm.effective_focus_distance_m = p_focus_distance_m;
+		camera->diaphragm.autofocus_target_distance_m = p_focus_distance_m;
+	}
 }
 
 Dictionary RendererCameraAttributes::camera_attributes_get_dof_diaphragm(RID p_camera_attributes) const {
@@ -95,6 +107,71 @@ Dictionary RendererCameraAttributes::camera_attributes_get_dof_diaphragm(RID p_c
 	result["blade_rotation_rad"] = camera->diaphragm.blade_rotation_rad;
 	result["cats_eye_vignetting"] = camera->diaphragm.cats_eye_vignetting;
 	result["max_coc_px"] = camera->diaphragm.max_coc_px;
+	return result;
+}
+
+void RendererCameraAttributes::camera_attributes_set_dof_optics(RID p_camera_attributes, const Dictionary &p_optics) {
+	CameraAttributes *camera = camera_attributes_owner.get_or_null(p_camera_attributes);
+	ERR_FAIL_NULL(camera);
+	Diaphragm &d = camera->diaphragm;
+	const bool prev_af = d.autofocus_enabled;
+	if (p_optics.has("autofocus_enabled")) {
+		d.autofocus_enabled = bool(p_optics["autofocus_enabled"]);
+	}
+	if (p_optics.has("autofocus_mode")) {
+		d.autofocus_mode = CLAMP(int(p_optics["autofocus_mode"]), 0, 2);
+	}
+	if (p_optics.has("autofocus_uv_x")) {
+		d.autofocus_uv_x = CLAMP(float(p_optics["autofocus_uv_x"]), 0.0f, 1.0f);
+	}
+	if (p_optics.has("autofocus_uv_y")) {
+		d.autofocus_uv_y = CLAMP(float(p_optics["autofocus_uv_y"]), 0.0f, 1.0f);
+	}
+	if (p_optics.has("autofocus_speed")) {
+		d.autofocus_speed = CLAMP(float(p_optics["autofocus_speed"]), 0.1f, 60.0f);
+	}
+	if (p_optics.has("autofocus_hysteresis_m")) {
+		d.autofocus_hysteresis_m = CLAMP(float(p_optics["autofocus_hysteresis_m"]), 0.0f, 5.0f);
+	}
+	if (p_optics.has("autofocus_min_distance")) {
+		d.autofocus_min_distance = CLAMP(float(p_optics["autofocus_min_distance"]), 0.1f, 100.0f);
+	}
+	if (p_optics.has("autofocus_max_distance")) {
+		d.autofocus_max_distance = CLAMP(float(p_optics["autofocus_max_distance"]), d.autofocus_min_distance, 1000.0f);
+	}
+	if (p_optics.has("focus_breathing")) {
+		d.focus_breathing = CLAMP(float(p_optics["focus_breathing"]), 0.0f, 1.0f);
+	}
+	if (p_optics.has("chromatic_aberration")) {
+		d.chromatic_aberration = CLAMP(float(p_optics["chromatic_aberration"]), 0.0f, 1.0f);
+	}
+	if (p_optics.has("spherical_aberration")) {
+		d.spherical_aberration = CLAMP(float(p_optics["spherical_aberration"]), -1.0f, 1.0f);
+	}
+	if (!d.autofocus_enabled || !prev_af) {
+		d.effective_focus_distance_m = d.focus_distance_m;
+		d.autofocus_target_distance_m = d.focus_distance_m;
+	}
+}
+
+Dictionary RendererCameraAttributes::camera_attributes_get_dof_optics(RID p_camera_attributes) const {
+	const CameraAttributes *camera = camera_attributes_owner.get_or_null(p_camera_attributes);
+	ERR_FAIL_NULL_V(camera, Dictionary());
+	const Diaphragm &d = camera->diaphragm;
+	Dictionary result;
+	result["autofocus_enabled"] = d.autofocus_enabled;
+	result["autofocus_mode"] = d.autofocus_mode;
+	result["autofocus_uv_x"] = d.autofocus_uv_x;
+	result["autofocus_uv_y"] = d.autofocus_uv_y;
+	result["autofocus_speed"] = d.autofocus_speed;
+	result["autofocus_hysteresis_m"] = d.autofocus_hysteresis_m;
+	result["autofocus_min_distance"] = d.autofocus_min_distance;
+	result["autofocus_max_distance"] = d.autofocus_max_distance;
+	result["focus_breathing"] = d.focus_breathing;
+	result["chromatic_aberration"] = d.chromatic_aberration;
+	result["spherical_aberration"] = d.spherical_aberration;
+	result["effective_focus_distance_m"] = d.effective_focus_distance_m;
+	result["autofocus_target_distance_m"] = d.autofocus_target_distance_m;
 	return result;
 }
 

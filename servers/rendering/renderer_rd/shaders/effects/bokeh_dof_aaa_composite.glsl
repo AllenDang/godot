@@ -54,6 +54,7 @@ void main() {
 	float behind_w = max(far_blend * step(1e-5, bg.a), fg_defocus * step(1e-5, max(bg.a, fg.a)));
 	// Fully defocused receivers output alpha one. Source-over retains sharp
 	// scene color in focus and the attachment write mask preserves scene alpha.
-	result = fg + (1.0 - fg.a) * vec4(behind, 1.0) * behind_w;
+	float fg_a = clamp(fg.a, 0.0, 1.0);
+	result = vec4(fg.rgb, fg_a) + (1.0 - fg_a) * vec4(behind, 1.0) * behind_w;
 }
 #endif

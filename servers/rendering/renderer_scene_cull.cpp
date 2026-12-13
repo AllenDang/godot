@@ -2829,7 +2829,16 @@ void RendererSceneCull::render_camera(const Ref<RenderSceneBuffers> &p_render_bu
 						camera->znear,
 						camera->zfar,
 						camera->vaspect);
-
+				const Scenario *scenario = scenario_owner.get_or_null(p_scenario);
+				RID attr_rid = camera->attributes.is_valid() ? camera->attributes : (scenario ? scenario->camera_attributes : RID());
+				const auto *ca = RSG::camera_attributes ? RSG::camera_attributes->get_camera_attributes(attr_rid) : nullptr;
+				if (ca && ca->diaphragm.dof_physical_mode && ca->diaphragm.focus_breathing > 1e-4f) {
+					const float f_m = ca->diaphragm.focal_length_mm * 0.001f;
+					const float s1 = MAX(ca->diaphragm.effective_focus_distance_m, 0.1f);
+					const float m_breath = CLAMP(1.0f + ca->diaphragm.focus_breathing * f_m / MAX(s1 - f_m, 0.05f), 1.0f, 1.5f);
+					projection.columns[0][0] *= m_breath;
+					projection.columns[1][1] *= m_breath;
+				}
 			} break;
 			case Camera::FRUSTUM: {
 				projection.set_frustum(

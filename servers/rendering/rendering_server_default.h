@@ -944,6 +944,8 @@ public:
 
 	FUNC10(camera_attributes_set_dof_diaphragm, RID, bool, float, float, float, int, float, float, float, float)
 	FUNC1RC(Dictionary, camera_attributes_get_dof_diaphragm, RID)
+	FUNC2(camera_attributes_set_dof_optics, RID, const Dictionary &)
+	FUNC1RC(Dictionary, camera_attributes_get_dof_optics, RID)
 	FUNC8(camera_attributes_set_dof_blur, RID, bool, float, float, bool, float, float, float)
 	FUNC3(camera_attributes_set_exposure, RID, float, float)
 	FUNC6(camera_attributes_set_auto_exposure, RID, bool, float, float, float, float)

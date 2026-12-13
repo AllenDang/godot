@@ -3267,6 +3267,8 @@ void RenderingServer::_bind_methods() {
 
 	ClassDB::bind_method(D_METHOD("camera_attributes_set_dof_diaphragm", "camera_attributes", "dof_physical_mode", "focal_length_mm", "aperture_fstop", "focus_distance_m", "aperture_blades", "blade_curvature", "blade_rotation_rad", "cats_eye_vignetting", "max_coc_px"), &RenderingServer::camera_attributes_set_dof_diaphragm);
 	ClassDB::bind_method(D_METHOD("camera_attributes_get_dof_diaphragm", "camera_attributes"), &RenderingServer::camera_attributes_get_dof_diaphragm);
+	ClassDB::bind_method(D_METHOD("camera_attributes_set_dof_optics", "camera_attributes", "optics"), &RenderingServer::camera_attributes_set_dof_optics);
+	ClassDB::bind_method(D_METHOD("camera_attributes_get_dof_optics", "camera_attributes"), &RenderingServer::camera_attributes_get_dof_optics);
 	ClassDB::bind_method(D_METHOD("camera_attributes_set_dof_blur", "camera_attributes", "far_enable", "far_distance", "far_transition", "near_enable", "near_distance", "near_transition", "amount"), &RenderingServer::camera_attributes_set_dof_blur);
 	ClassDB::bind_method(D_METHOD("camera_attributes_set_exposure", "camera_attributes", "multiplier", "normalization"), &RenderingServer::camera_attributes_set_exposure);
 	ClassDB::bind_method(D_METHOD("camera_attributes_set_auto_exposure", "camera_attributes", "enable", "min_sensitivity", "max_sensitivity", "speed", "scale"), &RenderingServer::camera_attributes_set_auto_exposure);

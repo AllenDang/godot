@@ -53,7 +53,9 @@ void main() {
 			if (cat < 0.01) {
 				continue;
 			}
-			valid += cat;
+			float rho = clamp(r, 0.0, 1.0);
+			float sph = bokeh_spherical_weight(rho, params.spherical_aberration);
+			valid += cat * sph;
 			float distance_fraction = length(aperture);
 			if (far_radius > 0.25) {
 				ivec2 q = clamp(p + ivec2(round(aperture * far_radius)), ivec2(0), size - 1);
@@ -61,8 +63,11 @@ void main() {
 				float depth_ok = smoothstep(-0.25, 0.75, s.a) * smoothstep(center - 1.0, center + 0.5, s.a + 0.75);
 				float dist = far_radius * distance_fraction;
 				float overlap = smoothstep(dist - 0.75, dist + 0.75, s.a);
-				vec3 residual = texelFetch(highlights, q, 0).rgb;
-				bg += vec4(s.rgb - residual, 1.0) * (cat * depth_ok * overlap);
+				vec4 h = texelFetch(highlights, q, 0);
+				vec3 residual = h.a > 0.0 ? h.rgb : vec3(0.0);
+				float w = cat * depth_ok * overlap * sph;
+				vec3 tint = bokeh_loca_tint(rho, 1.0, params.chromatic_aberration);
+				bg += vec4((s.rgb - residual) * tint, 1.0) * w;
 			}
 			if (near_radius > 0.25) {
 				ivec2 q = clamp(p + ivec2(round(aperture * near_radius)), ivec2(0), size - 1);
@@ -70,13 +75,21 @@ void main() {
 				if (s.a < -0.25) {
 					float dist = near_radius * distance_fraction;
 					float overlap = smoothstep(dist - 0.75, dist + 0.75, -s.a);
-					fg += vec4(s.rgb, 1.0) * (cat * overlap);
+					vec4 h = texelFetch(highlights, q, 0);
+					if (h.a >= 0.0) {
+						float w = cat * overlap * sph;
+						vec3 tint = bokeh_loca_tint(rho, -1.0, params.chromatic_aberration);
+						fg += vec4(s.rgb * tint, 1.0) * w;
+					}
 				} else if (reconstruct) {
 					// Reuse the near aperture tap to see around the occluder.
 					// Include focused surfaces and leave HDR peaks to the sprite pass.
-					vec3 residual = texelFetch(highlights, q, 0).rgb;
-					bg += vec4(s.rgb - residual, 1.0) * cat;
-					background_coc += s.a * cat;
+					vec4 h = texelFetch(highlights, q, 0);
+					vec3 residual = h.a > 0.0 ? h.rgb : vec3(0.0);
+					float w = cat * sph;
+					vec3 tint = bokeh_loca_tint(rho, 1.0, params.chromatic_aberration);
+					bg += vec4((s.rgb - residual) * tint, 1.0) * w;
+					background_coc += s.a * w;
 				}
 			}
 		}

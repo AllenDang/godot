@@ -14,13 +14,14 @@ void main() {
 layout(set = 0, binding = 0) uniform sampler2D source;
 
 #ifndef PREFILTER
+layout(set = 0, binding = 1) uniform sampler2D autofocus_tex;
 layout(location = 0) out float full_coc;
 
 float signed_radius(float z) {
 	if (params.physical != 0u) {
 		float f = params.focal_length_mm;
 		float f_m = f * 0.001;
-		float focus = params.focus_distance_m;
+		float focus = params.autofocus_enabled != 0u ? texelFetch(autofocus_tex, ivec2(0, 0), 0).r : params.focus_distance_m;
 		return 0.5 * f * f_m / (max(params.aperture_fstop, 0.5) * max(focus - f_m, 0.01)) *
 				((z - focus) / max(z, 0.05)) * (float(textureSize(source, 0).x) / 36.0);
 	}
@@ -94,10 +95,11 @@ void main() {
 	float radius = layer * 0.5;
 	half_color_coc = vec4(color, radius);
 	highlights = vec4(0.0);
-	if (radius >= 4.0 && peak(color) > 1.0) {
-		// Split only unresolved HDR peaks. The gather and the additive
-		// footprint partition the same linear RGB, with no highlight gain.
-		int stride = int(ceil(radius));
+	float abs_r = abs(radius);
+	if (abs_r >= 4.0 && peak(color) > 1.0) {
+		// Split only unresolved HDR peaks (both far and near). The gather and the additive
+		// footprint partition the same linear RGB, with sign(highlights.a) tagging far (+) vs near (-).
+		int stride = int(ceil(abs_r));
 		float surround = 0.0;
 		for (int i = 0; i < 4; ++i) {
 			ivec2 offset = ivec2(2 * (i & 1) - 1, 2 * (i >> 1) - 1);
@@ -105,9 +107,9 @@ void main() {
 		}
 		if (peak(color) > surround + 1.0) {
 			vec2 field = field_position(gl_FragCoord.xy, vec2((last + 2) / 2));
-			float normalization = inverse_area(radius, field);
+			float normalization = inverse_area(abs_r, field);
 			if (normalization > 0.0) {
-				highlights = vec4(color, normalization);
+				highlights = vec4(color, radius >= 0.0 ? normalization : -normalization);
 			}
 		}
 	}

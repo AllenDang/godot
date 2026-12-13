@@ -30,6 +30,7 @@
 
 #include "bokeh_dof.h"
 
+#include "core/object/callable_mp.h"
 #include "core/os/os.h"
 
 #include "servers/rendering/renderer_rd/framebuffer_cache_rd.h"
@@ -38,48 +39,128 @@
 #include "servers/rendering/renderer_rd/shaders/effects/bokeh_dof_aaa_dilate.glsl.gen.h"
 #include "servers/rendering/renderer_rd/shaders/effects/bokeh_dof_aaa_gather.glsl.gen.h"
 #include "servers/rendering/renderer_rd/shaders/effects/bokeh_dof_aaa_highlights.glsl.gen.h"
+#include "servers/rendering/renderer_rd/shaders/effects/bokeh_dof_autofocus.glsl.gen.h"
 #include "servers/rendering/renderer_rd/storage_rd/render_data_rd.h"
 #include "servers/rendering/renderer_compositor.h"
 #include "servers/rendering/renderer_rd/storage_rd/material_storage.h"
+#include "servers/rendering/renderer_rd/storage_rd/texture_storage.h"
 #include "servers/rendering/renderer_rd/uniform_set_cache_rd.h"
 #include "servers/rendering/rendering_server_globals.h"
 #include "servers/rendering/storage/camera_attributes_storage.h"
 
+#include <cmath>
+#include <cstring>
+
 using namespace RendererRD;
 
+namespace RendererRD {
+
+class BokehDofAFView : public RenderBufferCustomDataRD {
+	GDSOFTCLASS(BokehDofAFView, RenderBufferCustomDataRD);
+
+public:
+	RID af_tex;
+	RID af_ssbo;
+	RID camera;
+	uint64_t cut_revision = 0;
+	uint64_t last_frame = 0;
+	uint64_t generation = 0;
+	uint64_t pending_generation = 0;
+	bool active = false;
+	bool readback_pending = false;
+
+	void configure(RenderSceneBuffersRD *) override { free_data(); }
+	void free_data() override {
+		++generation;
+		readback_pending = false;
+		active = false;
+		if (af_tex.is_valid()) {
+			RD::get_singleton()->free_rid(af_tex);
+			af_tex = RID();
+		}
+		if (af_ssbo.is_valid()) {
+			RD::get_singleton()->free_rid(af_ssbo);
+			af_ssbo = RID();
+		}
+	}
+	~BokehDofAFView() override { free_data(); }
+
+	static void receive_readback(const PackedByteArray &p_bytes, const Ref<BokehDofAFView> &p_view, RID p_camera_attributes, uint64_t p_generation) {
+		if (p_view.is_null()) {
+			return;
+		}
+		if (p_view->pending_generation == p_generation) {
+			p_view->readback_pending = false;
+		}
+		if (p_generation != p_view->generation || p_bytes.size() != int(2 * sizeof(float))) {
+			return;
+		}
+		float vals[2] = {};
+		memcpy(vals, p_bytes.ptr(), sizeof(vals));
+		if (!std::isfinite(vals[0]) || !(vals[0] > 0.0f) || !RSG::camera_attributes) {
+			return;
+		}
+		auto *ca = RSG::camera_attributes->get_camera_attributes(p_camera_attributes);
+		if (ca && ca->diaphragm.autofocus_enabled) {
+			ca->diaphragm.effective_focus_distance_m = CLAMP(vals[0], ca->diaphragm.autofocus_min_distance, ca->diaphragm.autofocus_max_distance);
+			if (std::isfinite(vals[1]) && vals[1] > 0.0f) {
+				ca->diaphragm.autofocus_target_distance_m = CLAMP(vals[1], ca->diaphragm.autofocus_min_distance, ca->diaphragm.autofocus_max_distance);
+			}
+		}
+	}
+};
+
+} // namespace RendererRD
+
 struct BokehDOF::Diaphragm {
-	enum Pass { COC, PREFILTER, TILE_MIN, DILATE, GATHER, HIGHLIGHTS, FLOOD_FILL, COMPOSITE, PASS_COUNT };
+	enum Pass { COC, PREFILTER, TILE_MIN, DILATE, GATHER, HIGHLIGHTS, HIGHLIGHTS_NEAR, FLOOD_FILL, COMPOSITE, PASS_COUNT };
 	BokehDofAaaCocShaderRD coc;
 	BokehDofAaaDilateShaderRD dilate;
 	BokehDofAaaGatherShaderRD gather;
 	BokehDofAaaHighlightsShaderRD highlights;
 	BokehDofAaaCompositeShaderRD composite;
+	BokehDofAutofocusShaderRD autofocus;
 	ShaderRD *programs[5] = { &coc, &dilate, &gather, &highlights, &composite };
 	RID versions[5];
 	RID shaders[PASS_COUNT];
 	PipelineCacheRD pipelines[PASS_COUNT];
+	RID autofocus_version;
+	RID autofocus_shader;
+	RID autofocus_pipeline;
 
 	Diaphragm() {
 		coc.initialize({ "", "#define PREFILTER" });
 		dilate.initialize({ "", "#define DILATE" });
 		gather.initialize(Vector<String>{ "" });
-		highlights.initialize(Vector<String>{ "" });
+		highlights.initialize({ "", "#define NEAR_HIGHLIGHTS" });
 		composite.initialize({ "#define FLOOD_FILL", "" });
+		autofocus.initialize(Vector<String>{ "" });
+		autofocus_version = autofocus.version_create();
+		autofocus_shader = autofocus.version_get_shader(autofocus_version, 0);
+		autofocus_pipeline = RD::get_singleton()->compute_pipeline_create(autofocus_shader);
 		int pass = 0;
 		for (int i = 0; i < 5; ++i) {
 			ShaderRD *program = programs[i];
 			versions[i] = program->version_create();
-			const int count = (program == &gather || program == &highlights) ? 1 : 2;
+			const int count = (program == &gather) ? 1 : 2;
 			for (int variant = 0; variant < count; ++variant, ++pass) {
 				shaders[pass] = program->version_get_shader(versions[i], variant);
 				const bool mrt = pass == PREFILTER || pass == GATHER || pass == FLOOD_FILL;
 				auto blend = RD::PipelineColorBlendState::create_disabled(mrt ? 2 : 1);
-				if (pass == COMPOSITE || pass == HIGHLIGHTS) {
+				if (pass == COMPOSITE || pass == HIGHLIGHTS || pass == HIGHLIGHTS_NEAR) {
 					auto &layer = blend.attachments.write[0];
 					layer.enable_blend = true;
+					layer.color_blend_op = RD::BLEND_OP_ADD;
+					layer.alpha_blend_op = RD::BLEND_OP_ADD;
 					layer.src_color_blend_factor = RD::BLEND_FACTOR_ONE;
 					layer.dst_color_blend_factor = pass == COMPOSITE ? RD::BLEND_FACTOR_ONE_MINUS_SRC_ALPHA : RD::BLEND_FACTOR_ONE;
-					layer.write_a = false;
+					if (pass == HIGHLIGHTS_NEAR) {
+						layer.src_alpha_blend_factor = RD::BLEND_FACTOR_ONE;
+						layer.dst_alpha_blend_factor = RD::BLEND_FACTOR_ONE;
+						layer.write_a = true;
+					} else {
+						layer.write_a = false;
+					}
 				}
 				pipelines[pass].setup(shaders[pass], RD::RENDER_PRIMITIVE_TRIANGLES, {}, {}, {}, blend, 0);
 			}
@@ -87,6 +168,12 @@ struct BokehDOF::Diaphragm {
 	}
 
 	~Diaphragm() {
+		if (autofocus_pipeline.is_valid()) {
+			RD::get_singleton()->free_rid(autofocus_pipeline);
+		}
+		if (autofocus_version.is_valid()) {
+			autofocus.version_free(autofocus_version);
+		}
 		for (int i = 0; i < 5; ++i) {
 			programs[i]->version_free(versions[i]);
 		}
@@ -452,7 +539,10 @@ void BokehDOF::bokeh_dof_aaa(const RenderDataRD *p_data, bool p_back_depth, bool
 		uint32_t near_enabled, far_enabled, orthogonal, physical;
 		float focal_length_mm, aperture_fstop, focus_distance_m, max_coc_px;
 		float blades, curvature, rotation, cats_eye;
+		uint32_t autofocus_enabled;
+		float chromatic_aberration, spherical_aberration, pad0;
 	} push{};
+	const bool af_active = lens.dof_physical_mode && lens.autofocus_enabled;
 	push.near_focus = camera->dof_blur_near_distance;
 	push.far_focus = camera->dof_blur_far_distance;
 	push.near_transition = camera->dof_blur_near_transition;
@@ -471,6 +561,9 @@ void BokehDOF::bokeh_dof_aaa(const RenderDataRD *p_data, bool p_back_depth, bool
 	push.curvature = lens.blade_curvature;
 	push.rotation = lens.blade_rotation_rad;
 	push.cats_eye = lens.cats_eye_vignetting;
+	push.autofocus_enabled = af_active ? 1u : 0u;
+	push.chromatic_aberration = lens.chromatic_aberration;
+	push.spherical_aberration = lens.spherical_aberration;
 
 	const Size2i full = rb->get_internal_size();
 	const Size2i half = (full + Size2i(1, 1)) / 2;
@@ -487,6 +580,87 @@ void BokehDOF::bokeh_dof_aaa(const RenderDataRD *p_data, bool p_back_depth, bool
 	};
 	using Pass = Diaphragm::Pass;
 	rd->draw_command_begin_label("Pre-temporal diaphragm DoF");
+	RID autofocus_tex = TextureStorage::get_singleton()->texture_rd_get_default(TextureStorage::DEFAULT_RD_TEXTURE_WHITE);
+	if (af_active) {
+		Ref<BokehDofAFView> af;
+		if (rb->has_custom_data(SNAME("bokeh_dof_af"))) {
+			af = rb->get_custom_data(SNAME("bokeh_dof_af"));
+		}
+		if (af.is_null()) {
+			af.instantiate();
+			rb->set_custom_data(SNAME("bokeh_dof_af"), af);
+		}
+		if (!af->af_tex.is_valid()) {
+			RD::TextureFormat tf;
+			tf.width = 1;
+			tf.height = 1;
+			tf.format = RD::DATA_FORMAT_R32G32_SFLOAT;
+			tf.usage_bits = RD::TEXTURE_USAGE_STORAGE_BIT | RD::TEXTURE_USAGE_SAMPLING_BIT;
+			PackedByteArray init_bytes;
+			init_bytes.resize(2 * sizeof(float));
+			memset(init_bytes.ptrw(), 0, init_bytes.size());
+			Vector<PackedByteArray> init_data;
+			init_data.push_back(init_bytes);
+			af->af_tex = rd->texture_create(tf, RD::TextureView(), init_data);
+		}
+		if (!af->af_ssbo.is_valid()) {
+			af->af_ssbo = rd->storage_buffer_create(2 * sizeof(float));
+		}
+		const uint64_t frame = RSG::rasterizer->get_frame_number();
+		const bool snap_reset = !af->active || af->camera != p_data->scene_data->camera || af->cut_revision != p_data->scene_data->cut_revision || frame > af->last_frame + 2;
+		af->active = true;
+		af->camera = p_data->scene_data->camera;
+		af->cut_revision = p_data->scene_data->cut_revision;
+		af->last_frame = frame;
+
+		struct AFParams {
+			float roi_uv[2];
+			float roi_radius_v;
+			float near_z;
+			float far_z;
+			float min_distance;
+			float max_distance;
+			float speed;
+			float hysteresis_m;
+			float dt;
+			float init_focus_m;
+			uint32_t flags;
+		} af_push{};
+		af_push.roi_uv[0] = lens.autofocus_mode == 0 ? 0.5f : lens.autofocus_uv_x;
+		af_push.roi_uv[1] = lens.autofocus_mode == 0 ? 0.5f : lens.autofocus_uv_y;
+		af_push.roi_radius_v = lens.autofocus_mode == 0 ? 0.12f : 0.04f;
+		af_push.near_z = p_data->scene_data->view_projection[0].get_z_near();
+		af_push.far_z = p_data->scene_data->view_projection[0].get_z_far();
+		af_push.min_distance = lens.autofocus_min_distance;
+		af_push.max_distance = lens.autofocus_max_distance;
+		af_push.speed = lens.autofocus_speed;
+		af_push.hysteresis_m = lens.autofocus_hysteresis_m;
+		af_push.dt = MAX(p_data->scene_data->time_step, 0.0f);
+		af_push.init_focus_m = lens.focus_distance_m;
+		af_push.flags = (p_data->scene_data->cam_orthogonal ? 1u : 0u) | (snap_reset ? 2u : 0u);
+
+		const RID depth0 = p_back_depth ? rb->get_texture_slice(RB_SCOPE_BUFFERS, RB_TEX_BACK_DEPTH, 0, 0) : rb->get_depth_texture(0);
+		RID af_set = sets->get_cache(diaphragm->autofocus_shader, 0,
+				sample(0, depth0),
+				RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 1, af->af_tex),
+				RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 2, af->af_ssbo));
+		RD::ComputeListID cl = rd->compute_list_begin();
+		rd->compute_list_bind_compute_pipeline(cl, diaphragm->autofocus_pipeline);
+		rd->compute_list_bind_uniform_set(cl, af_set, 0);
+		rd->compute_list_set_push_constant(cl, &af_push, sizeof(af_push));
+		rd->compute_list_dispatch(cl, 1, 1, 1);
+		rd->compute_list_end();
+		if (!af->readback_pending) {
+			af->pending_generation = af->generation;
+			af->readback_pending = rd->buffer_get_data_async(af->af_ssbo, callable_mp_static(&BokehDofAFView::receive_readback).bind(af, p_data->camera_attributes, af->generation)) == OK;
+		}
+		autofocus_tex = af->af_tex;
+	} else if (rb->has_custom_data(SNAME("bokeh_dof_af"))) {
+		Ref<BokehDofAFView> af = rb->get_custom_data(SNAME("bokeh_dof_af"));
+		if (af.is_valid()) {
+			af->active = false;
+		}
+	}
 	for (uint32_t eye = 0; eye < rb->get_view_count(); ++eye) {
 		push.near_z = p_data->scene_data->view_projection[eye].get_z_near();
 		push.far_z = p_data->scene_data->view_projection[eye].get_z_far();
@@ -509,7 +683,7 @@ void BokehDOF::bokeh_dof_aaa(const RenderDataRD *p_data, bool p_back_depth, bool
 		const RID fg_fill = target(SNAME("fg_fill"), half);
 
 		auto draw = [&](Pass pass, RID fb, const auto &...inputs) {
-			const bool scatter = pass == Pass::HIGHLIGHTS;
+			const bool scatter = pass == Pass::HIGHLIGHTS || pass == Pass::HIGHLIGHTS_NEAR;
 			const bool load = scatter || pass == Pass::COMPOSITE;
 			RID set = sets->get_cache(diaphragm->shaders[pass], 0, inputs...);
 			auto list = rd->draw_list_begin(fb, load ? RD::DRAW_DEFAULT_ALL : RD::DRAW_IGNORE_COLOR_ALL);
@@ -521,7 +695,7 @@ void BokehDOF::bokeh_dof_aaa(const RenderDataRD *p_data, bool p_back_depth, bool
 			rd->draw_list_draw(list, false, scatter ? half.x * half.y : 1, scatter ? 6 : 3);
 			rd->draw_list_end();
 		};
-		draw(Pass::COC, fbs->get_cache(coc), sample(0, depth));
+		draw(Pass::COC, fbs->get_cache(coc), sample(0, depth), sample(1, autofocus_tex));
 		draw(Pass::PREFILTER, fbs->get_cache(source, highlights), sample(0, color), sample(1, coc));
 		draw(Pass::TILE_MIN, fbs->get_cache(tile), sample(0, source));
 		draw(Pass::DILATE, fbs->get_cache(dilated), sample(0, tile));
@@ -532,6 +706,7 @@ void BokehDOF::bokeh_dof_aaa(const RenderDataRD *p_data, bool p_back_depth, bool
 		}
 		draw(Pass::GATHER, fbs->get_cache(bg, fg), sample(0, source), sample(1, dilated), sample(2, highlights));
 		draw(Pass::HIGHLIGHTS, fbs->get_cache(bg), sample(0, source), sample(1, highlights));
+		draw(Pass::HIGHLIGHTS_NEAR, fbs->get_cache(fg), sample(0, source), sample(1, highlights));
 		draw(Pass::FLOOD_FILL, fbs->get_cache(bg_fill, fg_fill), sample(0, bg), sample(1, fg));
 		draw(Pass::COMPOSITE, fbs->get_cache(color), sample(0, bg_fill, true), sample(1, fg_fill, true), sample(2, coc));
 	}
