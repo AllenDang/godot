@@ -4,6 +4,7 @@
 
 #VERSION_DEFINES
 
+#define ANGE_SCENE_VERTEX
 #include "../half_inc.glsl"
 #include "scene_ange_unified_inc.glsl"
 
@@ -115,7 +116,7 @@ layout(location = 6) out vec3 binormal_interp;
 #endif
 #endif // !ANGE_SHADOW_DEPTH_ONLY
 
-#if !defined(MODE_RENDER_DEPTH) && !defined(MODE_UNSHADED) && !defined(MODE_GBUFFER) && !defined(MODE_RSM) && defined(USE_VERTEX_LIGHTING)
+#ifdef ANGE_VERTEX_LIGHTING
 layout(location = 7) out vec4 diffuse_light_interp;
 layout(location = 8) out vec4 specular_light_interp;
 
@@ -500,7 +501,7 @@ void vertex_shader(in vec3 vertex,
 #endif
 #endif
 
-#if !defined(MODE_RENDER_DEPTH) && !defined(MODE_UNSHADED) && !defined(MODE_GBUFFER) && !defined(MODE_RSM) && defined(USE_VERTEX_LIGHTING)
+#ifdef ANGE_VERTEX_LIGHTING
 	hvec3 normal = hvec3(normal_interp);
 #ifdef USE_MULTIVIEW
 	hvec3 view = projection_matrix[3][3] > 0.5 ? hvec3(0.0, 0.0, 1.0) : hvec3(-normalize(vertex_interp - eye_offset));
@@ -829,7 +830,7 @@ layout(location = 6) in vec3 binormal_interp;
 #endif
 #endif // !ANGE_SHADOW_DEPTH_ONLY
 
-#if !defined(MODE_RENDER_DEPTH) && !defined(MODE_UNSHADED) && !defined(MODE_GBUFFER) && !defined(MODE_RSM) && defined(USE_VERTEX_LIGHTING)
+#ifdef ANGE_VERTEX_LIGHTING
 layout(location = 7) in vec4 diffuse_light_interp;
 layout(location = 8) in vec4 specular_light_interp;
 #endif
@@ -989,7 +990,36 @@ layout(location = 1) out float fog_eligibility;
 #if !defined(MODE_RENDER_DEPTH) && !defined(MODE_RSM)
 
 #include "../environment/mobile_fog_transport_inc.glsl"
+#if !defined(MODE_GBUFFER) || defined(MODE_UNSHADED) || defined(EMISSION_USED)
+#if defined(MODE_GBUFFER) && !defined(MODE_UNSHADED)
+#define LFV_TRANSMITTANCE_ONLY
+#endif
 #include "native_local_fog_inc.glsl"
+#undef LFV_TRANSMITTANCE_ONLY
+#endif
+
+float legacy_fog_amount(vec3 vertex) {
+	float fog_amount = 0.0;
+	if (sc_use_depth_fog()) {
+		float fog_z = smoothstep(scene_data_block.data.fog_depth_begin, scene_data_block.data.fog_depth_end, length(vertex));
+		fog_amount = pow(fog_z, scene_data_block.data.fog_depth_curve) * scene_data_block.data.fog_density;
+	} else {
+		fog_amount = 1.0 - exp(min(0.0, -length(vertex) * scene_data_block.data.fog_density));
+	}
+
+	if (sc_use_fog_height_density()) {
+		mat4 inv_view_matrix = transpose(mat4(scene_data_block.data.inv_view_matrix[0],
+				scene_data_block.data.inv_view_matrix[1],
+				scene_data_block.data.inv_view_matrix[2],
+				vec4(0.0, 0.0, 0.0, 1.0)));
+		float y = (inv_view_matrix * vec4(vertex, 1.0)).y;
+		float y_dist = y - scene_data_block.data.fog_height;
+		float vfog_amount = 1.0 - exp(min(0.0, y_dist * scene_data_block.data.fog_height_density));
+		fog_amount = max(vfog_amount, fog_amount);
+	}
+
+	return fog_amount;
+}
 
 hvec4 fog_process(vec3 vertex) {
 	vec3 fog_color = scene_data_block.data.fog_light_color;
@@ -1022,26 +1052,7 @@ hvec4 fog_process(vec3 vertex) {
 		}
 	}
 
-	float fog_amount = 0.0;
-	if (sc_use_depth_fog()) {
-		float fog_z = smoothstep(scene_data_block.data.fog_depth_begin, scene_data_block.data.fog_depth_end, length(vertex));
-		fog_amount = pow(fog_z, scene_data_block.data.fog_depth_curve) * scene_data_block.data.fog_density;
-	} else {
-		fog_amount = 1.0 - exp(min(0.0, -length(vertex) * scene_data_block.data.fog_density));
-	}
-
-	if (sc_use_fog_height_density()) {
-		mat4 inv_view_matrix = transpose(mat4(scene_data_block.data.inv_view_matrix[0],
-				scene_data_block.data.inv_view_matrix[1],
-				scene_data_block.data.inv_view_matrix[2],
-				vec4(0.0, 0.0, 0.0, 1.0)));
-		float y = (inv_view_matrix * vec4(vertex, 1.0)).y;
-		float y_dist = y - scene_data_block.data.fog_height;
-		float vfog_amount = 1.0 - exp(min(0.0, y_dist * scene_data_block.data.fog_height_density));
-		fog_amount = max(vfog_amount, fog_amount);
-	}
-
-	return hvec4(fog_color, fog_amount);
+	return hvec4(fog_color, legacy_fog_amount(vertex));
 }
 
 #endif
@@ -1586,24 +1597,19 @@ void main() {
 	gbuf_depth_out = gl_FragCoord.z;
 	return;
 #else
-	// Shaded surface: SceneColor stores exposed EMISSION (attenuated by fog transmittance if any),
-	// so Subpass 1 additive lighting + fog inscatter sums to exact (EMISSION + L_lit) * T_fog + L_fog!
+	// Subpass 1 adds lighting and inscatter to the exposed emission stored here.
 	vec3 exposed_em = vec3(emission) * scene_data.emissive_exposure_normalization;
 #ifndef FOG_DISABLED
 #ifdef EMISSION_USED
-	const bool may_have_emission = true;
-#else
-	bool may_have_emission = decal_count_gb > 0u;
-#endif
-	if (may_have_emission && dot(exposed_em, exposed_em) > 1e-8) {
+	if (dot(exposed_em, exposed_em) > 1e-8) {
 		vec3 fog_T = vec3(1.0);
 		if (scene_data.air.froxel_params.x == 2.0 && scene_data.height_fog.control.w > 0.0) {
 			fog_T = native_near_fog(vertex).transmittance;
-			if (scene_data.height_fog.options.z == 0.0 && !sc_disable_fog() && bool(scene_data.flags & SCENE_DATA_FLAGS_USE_FOG)) fog_T *= 1.0 - float(fog_process(vertex).a);
+			if (scene_data.height_fog.options.z == 0.0 && !sc_disable_fog() && bool(scene_data.flags & SCENE_DATA_FLAGS_USE_FOG)) fog_T *= 1.0 - legacy_fog_amount(vertex);
 		} else if (scene_data.height_fog.options.z > 0.0) {
 			fog_T = vec3(native_height_fog_transmittance(vertex));
 		} else if (!sc_disable_fog() && bool(scene_data.flags & SCENE_DATA_FLAGS_USE_FOG)) {
-			fog_T = vec3(1.0 - float(fog_process(vertex).a));
+			fog_T = vec3(1.0 - legacy_fog_amount(vertex));
 		}
 		if (native_ap_enabled()) {
 			fog_T *= native_ap_process(vertex).transmittance;
@@ -1612,9 +1618,20 @@ void main() {
 		if (air_dbg > 0.5) {
 			fog_T = vec3(0.0);
 		}
-		if (ange_unified.zbin_depth_params.w > 0.0) fog_T *= native_local_fog(vertex).transmittance;
+		if (ange_unified.zbin_depth_params.w > 0.0) fog_T *= native_local_fog_transmittance(vertex);
 		exposed_em *= fog_T;
 	}
+#else
+	// Decal-only emission must not pull volume textures or light lists into
+	// texture-heavy opaque materials (Adreno 730 pipeline link limit).
+	if (decal_count_gb > 0u && dot(exposed_em, exposed_em) > 1e-8) {
+		if (scene_data.height_fog.options.z > 0.0) {
+			exposed_em *= native_height_fog_transmittance(vertex);
+		} else if (!sc_disable_fog() && bool(scene_data.flags & SCENE_DATA_FLAGS_USE_FOG)) {
+			exposed_em *= 1.0 - legacy_fog_amount(vertex);
+		}
+	}
+#endif
 #endif
 	frag_color = vec4(clamp(exposed_em / float(sc_luminance_multiplier()), vec3(0.0), vec3(65000.0)), float(alpha));
 

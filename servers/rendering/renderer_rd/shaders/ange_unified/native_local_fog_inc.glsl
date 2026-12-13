@@ -2,14 +2,6 @@
 #include "../environment/tile_local_fog_inc.glsl"
 #undef LFV_TERRAIN
 
-AirSegment native_local_interval(vec3 vertex, vec3 origin) {
-	mat4 inv_view = transpose(mat4(scene_data.inv_view_matrix[0], scene_data.inv_view_matrix[1],
-			scene_data.inv_view_matrix[2], vec4(0, 0, 0, 1)));
-	return eval_tile_local_fog_volumes(uvec2(gl_FragCoord.xy), ange_unified.capsule_and_zbin_counts.yz,
-			ange_unified.zbin_depth_params, ange_unified.capsule_and_zbin_counts.w, ange_unified.fog_terrain_rect,
-			ange_unified.fog_terrain_heights.xy, vertex, origin, inv_view);
-}
-
 vec3 native_near_origin(vec3 vertex) {
 	vec3 origin = scene_data.height_fog_view.x > 0.0 ? vec3(vertex.xy, 0.0) : vec3(0);
 #ifdef USE_MULTIVIEW
@@ -17,8 +9,23 @@ vec3 native_near_origin(vec3 vertex) {
 #endif
 	return origin;
 }
+
+#ifdef LFV_TRANSMITTANCE_ONLY
+float native_local_fog_transmittance(vec3 vertex) {
+#else
 AirSegment native_local_fog(vec3 vertex) {
-	return native_local_interval(vertex, native_near_origin(vertex));
+#endif
+	vec3 origin = native_near_origin(vertex);
+	mat4 inv_view = transpose(mat4(scene_data.inv_view_matrix[0], scene_data.inv_view_matrix[1],
+			scene_data.inv_view_matrix[2], vec4(0, 0, 0, 1)));
+#ifdef LFV_TRANSMITTANCE_ONLY
+	return eval_tile_local_fog_transmittance(uvec2(gl_FragCoord.xy), ange_unified.capsule_and_zbin_counts.yz,
+			ange_unified.zbin_depth_params, ange_unified.fog_terrain_rect,
+#else
+	return eval_tile_local_fog_volumes(uvec2(gl_FragCoord.xy), ange_unified.capsule_and_zbin_counts.yz,
+			ange_unified.zbin_depth_params, ange_unified.capsule_and_zbin_counts.w, ange_unified.fog_terrain_rect,
+#endif
+			ange_unified.fog_terrain_heights.xy, vertex, origin, inv_view);
 }
 
 #define SHAFT_TEX sampler2D(near_fog_shafts, DEFAULT_SAMPLER_LINEAR_WITH_MIPMAPS_CLAMP)

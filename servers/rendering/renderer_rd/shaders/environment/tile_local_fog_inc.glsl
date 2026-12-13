@@ -1,5 +1,8 @@
 #include "local_fog_density_inc.glsl"
 
+// G-buffer emission needs extinction only. Specialize the same quadrature at
+// compile time so even unoptimized shaders have no local light accesses.
+#ifndef LFV_TRANSMITTANCE_ONLY
 vec3 lfv_point_source(uint tile, vec3 origin, vec3 ray, vec2 hit) {
 	vec3 lit = vec3(0);
 	for (uint w = 0u; w < 4u; ++w) {
@@ -27,13 +30,22 @@ vec3 lfv_point_source(uint tile, vec3 origin, vec3 ray, vec2 hit) {
 }
 
 AirSegment eval_tile_local_fog_volumes(uvec2 pixel, uvec2 grid, vec4 depth_params, uint light_count,
+#else
+float eval_tile_local_fog_transmittance(uvec2 pixel, uvec2 grid, vec4 depth_params,
+#endif
 		vec4 rect, vec2 heights, vec3 vertex, vec3 origin_view, mat4 inv_view) {
 	uvec2 xy = min(pixel/16u,grid-1u);
 	uint tile = xy.y*grid.x+xy.x;
 	uint prefix_offset = 256u + grid.x*grid.y*4u;
 	uint address = prefix_offset+64u+2u*tile;
 	uvec2 mask = uvec2(zbin_grid.data[address],zbin_grid.data[address+1u]);
-	if ((mask.x | mask.y) == 0u) return air_identity();
+	if ((mask.x | mask.y) == 0u) {
+#ifdef LFV_TRANSMITTANCE_ONLY
+		return 1.0;
+#else
+		return air_identity();
+#endif
+	}
 	uint slice = uint(clamp(floor(log2(max(0.05,-vertex.z))*depth_params.x+depth_params.y),0.0,63.0));
 	uint prefix = zbin_grid.data[prefix_offset+slice];
 	if (prefix < 32u) mask &= uvec2((1u<<prefix)-1u,0u);
@@ -44,7 +56,9 @@ AirSegment eval_tile_local_fog_volumes(uvec2 pixel, uvec2 grid, vec4 depth_param
 	vec3 ray = mat3(inv_view)*view_ray;
 	vec4 origin = inv_view*vec4(origin_view,1.0);
 	float tau = 0.0;
+#ifndef LFV_TRANSMITTANCE_ONLY
 	vec3 weighted = vec3(0);
+#endif
 	for (uint w = 0u; w < 2u; ++w) {
 		uint bits = mask[w];
 		while (bits != 0u) {
@@ -65,14 +79,20 @@ AirSegment eval_tile_local_fog_volumes(uvec2 pixel, uvec2 grid, vec4 depth_param
 			float optical_depth = 0.5*span*(
 					lfv_density(o+d*t.x,origin.xyz+ray*t.x,box,terrain,medium,softness,base,rect,heights) +
 					lfv_density(o+d*t.y,origin.xyz+ray*t.y,box,terrain,medium,softness,base,rect,heights));
+			tau += optical_depth;
+#ifndef LFV_TRANSMITTANCE_ONLY
 			vec3 source = lfv_unpack_rgb(v.packed.z);
 			float local_weight = unpackHalf2x16(v.packed.w).y;
 			if (light_count > 0u && local_weight > 0.0)
 				source += local_weight*lfv_point_source(tile,origin_view,view_ray,hit);
-			tau += optical_depth;
 			weighted += optical_depth*source;
+#endif
 		}
 	}
+#ifdef LFV_TRANSMITTANCE_ONLY
+	return exp(-tau);
+#else
 	float tr = exp(-tau);
 	return AirSegment(weighted*((1.0-tr)/max(tau,1e-10)),vec3(tr));
+#endif
 }

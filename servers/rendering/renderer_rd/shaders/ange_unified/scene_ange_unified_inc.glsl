@@ -472,8 +472,13 @@ layout(set = 1, binding = 26) uniform texture2DArray radiance_octmap_next;
 layout(set = 1, binding = 26) uniform texture2D radiance_octmap_next;
 #endif
 
+// Keep declarations stage-compatible with the canonical render-pass set.
 layout(set = 1, binding = 27) uniform texture3D aerial_perspective_volume;
 layout(set = 1, binding = 47) uniform texture2D unified_cloud_plate;
+#if !defined(MODE_RENDER_DEPTH) && !defined(MODE_UNSHADED) && !defined(MODE_GBUFFER) && !defined(MODE_RSM) && defined(USE_VERTEX_LIGHTING)
+#define ANGE_VERTEX_LIGHTING
+#endif
+#if !defined(ANGE_SCENE_VERTEX) || defined(ANGE_VERTEX_LIGHTING)
 #define CLOUD_CONTROL scene_data_block.data.air.cloud_shadow_params
 #define CLOUD_ORIGIN scene_data_block.data.air.cloud_shadow_origin_and_rect
 #define CLOUD_SAMPLE(uv) textureLod(sampler2D(unified_cloud_plate, SAMPLER_LINEAR_REPEAT), uv, 0.0)
@@ -481,6 +486,7 @@ layout(set = 1, binding = 47) uniform texture2D unified_cloud_plate;
 #undef CLOUD_CONTROL
 #undef CLOUD_ORIGIN
 #undef CLOUD_SAMPLE
+#endif
 #ifdef USE_MULTIVIEW
 layout(set = 1, binding = 28) uniform texture3D aerial_perspective_volume_eye1;
 #endif
