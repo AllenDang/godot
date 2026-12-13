@@ -1371,7 +1371,7 @@ void RenderAngeUnified::_receive_shadow_depths(const PackedByteArray &p_bytes, c
 	}
 }
 
-void RenderAngeUnified::_sample_shadow_depths(const Ref<RenderBufferDataAngeUnified> &p_data, uint64_t p_frame) {
+void RenderAngeUnified::_sample_shadow_depths(const Ref<RenderBufferDataAngeUnified> &p_data, const Projection &p_projection, uint64_t p_frame) {
 	auto &state = p_data->sdsm;
 	if (state.pending || p_frame < state.next_sample_frame || p_data->allocated_views != 1) {
 		return;
@@ -1393,7 +1393,7 @@ void RenderAngeUnified::_sample_shadow_depths(const Ref<RenderBufferDataAngeUnif
 	const RID set = UniformSetCacheRD::get_singleton()->get_cache(sdsm_shader.version_get_shader(sdsm_version, 0), 0,
 			RD::Uniform(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 0, Vector<RID>({ sampler, depth })),
 			RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 1, state.buffer));
-	const Projection inverse = p_data->screen_history.projection.inverse();
+	const Projection inverse = p_projection.inverse();
 	const float inverse_z[4] = { float(inverse[2][2]), float(inverse[3][2]), float(inverse[2][3]), float(inverse[3][3]) };
 	RD::ComputeListID cl = rd->compute_list_begin();
 	rd->compute_list_bind_compute_pipeline(cl, sdsm_pipeline);
@@ -2167,6 +2167,15 @@ void RenderAngeUnified::_render_scene(RenderDataRD *p_render_data, const Color &
 			!post_neighborhood && RendererRD::ExposureHistogram::display_texture(rb).is_null() &&
 			(!p_render_data->environment.is_valid() || !environment_get_glow_enabled(p_render_data->environment));
 	const RID tile_target = tile_output ? texture_storage->render_target_get_rd_texture(render_target) : RID();
+	if (tile_output && rb_data->sdsm.requested) {
+		// Sample the previous frame's GBufDepth before the fused pass. Reading it after
+		// the pass corrupted output tile rows on Adreno 830. A view reset this frame sets
+		// next_sample_frame = frame, which skips depth rendered from the old view.
+		rb_data->sdsm.requested = false;
+		if (rb_data->sdsm.last_view_frame == frame && frame > rb_data->sdsm.next_sample_frame) {
+			_sample_shadow_depths(rb_data, p_render_data->scene_data->get_cam_projection(), frame);
+		}
+	}
 	bool velocity_cleared_by_flora_subpass = false;
 	const bool has_alpha = !render_list[RENDER_LIST_ALPHA].elements.is_empty();
 
@@ -2614,6 +2623,7 @@ void RenderAngeUnified::_render_scene(RenderDataRD *p_render_data, const Color &
 	}
 
 	if (tile_output) {
+		rb_data->last_valid_depth_ping = rb_data->curr_depth_ping;
 		rb_data->prev_frame_valid = false;
 		rb_data->screen_history.valid = false;
 		rb_data->last_resolved_color = RID();
@@ -2691,7 +2701,7 @@ void RenderAngeUnified::_render_scene(RenderDataRD *p_render_data, const Color &
 		if (!use_msaa && rb_data->sdsm.requested) {
 			rb_data->sdsm.requested = false;
 			if (rb_data->sdsm.last_view_frame == frame) {
-				_sample_shadow_depths(rb_data, frame);
+				_sample_shadow_depths(rb_data, rb_data->screen_history.projection, frame);
 			}
 		}
 	}
