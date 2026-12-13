@@ -99,6 +99,9 @@ public:
 
 		virtual void set_render_priority(int p_priority) = 0;
 		virtual void set_next_pass(RID p_pass) = 0;
+		uint8_t postfx_translucency_stage = 0; // 0=auto, 1=main, 2=after_dof
+		float postfx_reactive = -1.0f; // <0 unset, 0..1 explicit reactive
+		bool postfx_motion_vectors = false;
 		virtual bool update_parameters(const HashMap<StringName, Variant> &p_parameters, bool p_uniform_dirty, bool p_textures_dirty) = 0;
 		virtual ~MaterialData();
 
@@ -299,6 +302,9 @@ private:
 		HashMap<StringName, Variant> params;
 		int32_t priority = 0;
 		RID next_pass;
+		uint8_t postfx_translucency_stage = 0;
+		float postfx_reactive = -1.0f;
+		bool postfx_motion_vectors = false;
 		SelfList<Material> update_element;
 
 		Dependency dependency;
@@ -499,6 +505,8 @@ public:
 
 	virtual void material_set_next_pass(RID p_material, RID p_next_material) override;
 	virtual void material_set_render_priority(RID p_material, int priority) override;
+	virtual void material_set_postfx_hints(RID p_material, int p_translucency_stage, float p_reactive, bool p_motion_vectors) override;
+	virtual Dictionary material_get_postfx_hints(RID p_material) const override;
 
 	virtual bool material_is_animated(RID p_material) override;
 	virtual bool material_casts_shadows(RID p_material) override;

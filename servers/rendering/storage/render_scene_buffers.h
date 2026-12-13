@@ -35,7 +35,7 @@
 
 struct ViewportPostFX {
 	enum Profile { MOBILE, AAA };
-	enum Upscaler { AUTO, TSR, METALFX, SGSR2 };
+	enum Upscaler { AUTO, TSR, METALFX, SGSR2, FSR2 };
 	Profile profile = MOBILE;
 	Upscaler upscaler = AUTO;
 	float mip_lod_bias_offset = -0.38f;

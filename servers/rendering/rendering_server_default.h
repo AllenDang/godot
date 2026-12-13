@@ -350,6 +350,8 @@ public:
 
 	FUNC2(material_set_render_priority, RID, int)
 	FUNC2(material_set_next_pass, RID, RID)
+	FUNC4(material_set_postfx_hints, RID, int, float, bool)
+	FUNC1RC(Dictionary, material_get_postfx_hints, RID)
 
 	/* MESH API */
 

@@ -35,6 +35,7 @@
 #include "renderer_compositor_rd.h"
 #include "effects/lens_flare.h"
 #include "effects/motion_blur.h"
+#include "effects/separate_translucency.h"
 #include "effects/exposure_histogram.h"
 
 #include "core/config/project_settings.h"
@@ -555,13 +556,26 @@ void RendererSceneRenderRD::_render_buffers_post_process_and_tonemap(const Rende
 	RID color_texture = use_taau_output ? rb->get_taau_output_texture() : (use_upscaled_texture ? rb->get_upscaled_texture() : rb->get_internal_texture());
 	Size2i color_size = (use_taau_output || use_upscaled_texture) ? target_size : rb->get_internal_size();
 
-	// Both mobile paths have finished temporal reconstruction. Keep its history sharp.
+	// Both mobile paths have finished temporal reconstruction. Composite after-DoF
+	// separate translucency before motion blur and bloom without mutating history.
+	bool composited_sep_trans = false;
+	if (rb->has_separate_translucency()) {
+		if (!separate_translucency) {
+			separate_translucency = memnew(RendererRD::SeparateTranslucency);
+		}
+		RID depth = (p_use_msaa && !RD::get_singleton()->has_feature(RD::SUPPORTS_FRAMEBUFFER_DEPTH_RESOLVE))
+				? rb->get_texture(RB_SCOPE_BUFFERS, RB_TEX_BACK_DEPTH)
+				: rb->get_depth_texture();
+		color_texture = separate_translucency->composite(rb, *p_render_data->scene_data, color_texture, color_size, depth);
+		composited_sep_trans = true;
+	}
+
 	if (p_motion_blur) {
 		if (!motion_blur) {
 			motion_blur = memnew(RendererRD::MotionBlur);
 		}
 		const auto settings = RendererEnvironmentStorage::get_singleton()->environment_get_motion_blur_settings(p_render_data->environment);
-		color_texture = motion_blur->process(rb, *p_render_data->scene_data, settings, color_size, time_step);
+		color_texture = motion_blur->process(rb, *p_render_data->scene_data, settings, color_size, time_step, composited_sep_trans ? color_texture : RID());
 	}
 
 	auto get_color_slice = [&](uint32_t p_view) {
@@ -570,6 +584,9 @@ void RendererSceneRenderRD::_render_buffers_post_process_and_tonemap(const Rende
 		}
 		if (p_motion_blur) {
 			return RendererRD::MotionBlur::output_slice(rb, p_view);
+		}
+		if (composited_sep_trans) {
+			return RendererRD::SeparateTranslucency::output_slice(rb, p_view);
 		}
 		if (use_taau_output) {
 			return rb->get_taau_output_texture(p_view);
@@ -1645,6 +1662,7 @@ void RendererSceneRenderRD::render_scene(const Ref<RenderSceneBuffers> &p_render
 
 		scene_data.time = time;
 		scene_data.time_step = time_step;
+		scene_data.prev_time_step = prev_time_step;
 	}
 
 	//assign render data
@@ -1799,6 +1817,9 @@ void RendererSceneRenderRD::update_sky_captures() {
 }
 
 void RendererSceneRenderRD::set_time(double p_time, double p_step) {
+	if (p_step > 0.0) {
+		prev_time_step = MIN(p_step, 1.0 / 60.0);
+	}
 	time = p_time;
 	time_step = p_step;
 }
@@ -2171,6 +2192,9 @@ RendererSceneRenderRD::~RendererSceneRenderRD() {
 	}
 	if (motion_blur) {
 		memdelete(motion_blur);
+	}
+	if (separate_translucency) {
+		memdelete(separate_translucency);
 	}
 	if (mobile_taau) {
 		memdelete(mobile_taau);

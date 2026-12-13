@@ -34,6 +34,7 @@
 #include "core/object/callable_mp.h"
 #include "core/os/os.h"
 #include "servers/rendering/renderer_rd/effects/exposure_histogram.h"
+#include "servers/rendering/renderer_rd/effects/separate_translucency.h"
 #include "servers/rendering/renderer_rd/forward_mobile/flora_tile_vis.h"
 #include "servers/rendering/renderer_rd/framebuffer_cache_rd.h"
 #include "servers/rendering/renderer_rd/storage_rd/light_storage.h"
@@ -909,7 +910,7 @@ void RenderAngeUnified::_populate_render_pass_uniforms(LocalVector<RD::Uniform> 
 			ctex = texture_storage->texture_rd_get_default(p_is_multiview ? RendererRD::TextureStorage::DEFAULT_RD_TEXTURE_2D_ARRAY_DEPTH : RendererRD::TextureStorage::DEFAULT_RD_TEXTURE_BLACK);
 		}
 		r_uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_TEXTURE, 10, ctex));
-		RID normal = p_render_list == RENDER_LIST_ALPHA ? _render_buffers_get_normal_texture(rb) : RID();
+		RID normal = (p_render_list == RENDER_LIST_ALPHA || p_render_list == RENDER_LIST_ALPHA_AFTER_DOF) ? _render_buffers_get_normal_texture(rb) : RID();
 		if (normal.is_null()) {
 			normal = texture_storage->texture_rd_get_default(p_is_multiview ? RendererRD::TextureStorage::DEFAULT_RD_TEXTURE_2D_ARRAY_BLACK : RendererRD::TextureStorage::DEFAULT_RD_TEXTURE_BLACK);
 		}
@@ -1075,7 +1076,7 @@ void RenderAngeUnified::_build_base_render_pass_uset_key(RenderPassUsetKey &r_ke
 	}
 
 	r_key.ctex = rb_data.is_valid() ? rb->get_back_buffer_texture() : RID();
-	r_key.normal_roughness = p_render_list == RENDER_LIST_ALPHA ? _render_buffers_get_normal_texture(rb) : RID();
+	r_key.normal_roughness = (p_render_list == RENDER_LIST_ALPHA || p_render_list == RENDER_LIST_ALPHA_AFTER_DOF) ? _render_buffers_get_normal_texture(rb) : RID();
 	if (r_key.normal_roughness.is_null()) {
 		r_key.normal_roughness = p_is_multiview ? texture_storage->texture_rd_get_default(RendererRD::TextureStorage::DEFAULT_RD_TEXTURE_2D_ARRAY_BLACK) : def_2d_black;
 	}
@@ -2055,10 +2056,12 @@ void RenderAngeUnified::_render_scene(RenderDataRD *p_render_data, const Color &
 	render_list[RENDER_LIST_OPAQUE].sort_by_key();
 	render_list[RENDER_LIST_CUSTOM_FORWARD].sort_by_key();
 	render_list[RENDER_LIST_ALPHA].sort_by_reverse_depth_and_priority();
+	render_list[RENDER_LIST_ALPHA_AFTER_DOF].sort_by_reverse_depth_and_priority();
 
 	_fill_instance_data(RENDER_LIST_OPAQUE, 0, -1, true, !(is_reflection_probe || use_msaa));
 	_fill_instance_data(RENDER_LIST_CUSTOM_FORWARD);
 	_fill_instance_data(RENDER_LIST_ALPHA);
+	_fill_instance_data(RENDER_LIST_ALPHA_AFTER_DOF);
 	if (scene_state.used_lightmap) {
 		global_pipeline_data_required.use_lightmaps = true;
 	}
@@ -2122,10 +2125,11 @@ void RenderAngeUnified::_render_scene(RenderDataRD *p_render_data, const Color &
 	const bool msaa_dof = use_msaa && !is_reflection_probe && !p_render_data->transparent_bg && RSG::camera_attributes->camera_attributes_uses_dof(p_render_data->camera_attributes);
 	const bool msaa_gi = use_msaa && !is_reflection_probe && !is_multiview && (quality.screen_ao || quality.screen_bounce || quality.screen_bent_normal || quality.world_bounce || world_voxels.wants_reflections(quality.world_reflections));
 	const auto &fx = rb->get_postfx();
-	const bool temporal_normals = using_engine_taau && fx.upscaler != ViewportPostFX::SGSR2 &&
+	const bool temporal_normals = using_engine_taau && fx.upscaler != ViewportPostFX::SGSR2 && fx.upscaler != ViewportPostFX::FSR2 &&
 			(fx.profile == ViewportPostFX::AAA || fx.upscaler != ViewportPostFX::AUTO);
 	const bool compact_export = !is_reflection_probe && (scene_state.need_normal_roughness || temporal_normals);
 	if (!is_reflection_probe) {
+		rb->set_separate_translucency_active(false);
 		rb_data->set_normal_export(compact_export);
 		static const bool trace = OS::get_singleton()->get_environment("ANGE_POSTFX_TRACE") == "1";
 		if (trace) {
@@ -2136,6 +2140,7 @@ void RenderAngeUnified::_render_scene(RenderDataRD *p_render_data, const Color &
 			rb->set_meta(SNAME("_ange_gbuffer_usage"), usage);
 		}
 	}
+	const bool has_after_dof_alpha = !is_reflection_probe && !render_list[RENDER_LIST_ALPHA_AFTER_DOF].elements.is_empty();
 	const bool separate_transparents = !is_reflection_probe && (compact_export || using_engine_taau || ce_has_pre_transparent || scene_state.used_screen_texture || scene_state.used_depth_texture || msaa_dof || (msaa_gi && scene_state.has_depth_writing_alpha));
 
 	const bool override_depth = use_msaa && render_target.is_valid() && texture_storage->render_target_get_override_depth(render_target).is_valid();
@@ -2164,7 +2169,7 @@ void RenderAngeUnified::_render_scene(RenderDataRD *p_render_data, const Color &
 	const bool tile_output = RD::get_singleton()->get_device_vendor_name() != "ImgTec" &&
 			!is_reflection_probe && !is_multiview && !use_msaa && !load_color &&
 			!copy_canvas && !defer_fog && !flora_desktop_compute && !motion_vectors_required &&
-			!separate_transparents && !screen_gi && !global_surface_data.screen_texture_used &&
+			!separate_transparents && !has_after_dof_alpha && !screen_gi && !global_surface_data.screen_texture_used &&
 			!global_surface_data.depth_texture_used && !p_render_data->compositor.is_valid() &&
 			get_debug_draw_mode() == RSE::VIEWPORT_DEBUG_DRAW_DISABLED &&
 			rb->get_screen_space_aa() == RSE::VIEWPORT_SCREEN_SPACE_AA_DISABLED &&
@@ -2625,11 +2630,45 @@ void RenderAngeUnified::_render_scene(RenderDataRD *p_render_data, const Color &
 		if (using_engine_taau || has_alpha) {
 			RID fb = using_engine_taau ? RendererRD::MobileTAAU::reactive_framebuffer(rb, resolve_depth) : rb_data->get_single_forward_fb(resolve_depth);
 			RD::DrawListID dl = RD::get_singleton()->draw_list_begin(fb, using_engine_taau ? RD::DRAW_CLEAR_COLOR_1 : RD::DRAW_DEFAULT_ALL, using_engine_taau ? Vector<Color>({ Color(), Color(0, 0, 0, 0) }) : Vector<Color>(), 1.0f, 0, p_render_data->render_region);
-			draw_transparents(dl, RD::get_singleton()->framebuffer_get_format(fb), 0, true);
+			RD::FramebufferFormatID fb_fmt = RD::get_singleton()->framebuffer_get_format(fb);
+			if (using_engine_taau && scene_state.has_reactive_opaque) {
+				auto draw_reactive_opaque = [&](RenderListType p_list) {
+					if (render_list[p_list].elements.is_empty()) {
+						return;
+					}
+					RID rp_set = resolve_main_rp_uset(scene_shader.default_shader_rd, p_list, false);
+					RenderListParameters params(render_list[p_list].elements.ptr(), render_list[p_list].element_info.ptr(), render_list[p_list].elements.size(), reverse_cull, PASS_MODE_REACTIVE_OPAQUE, rp_set, base_specialization, false, Vector2(), p_render_data->scene_data->lod_distance_multiplier, p_render_data->scene_data->screen_mesh_lod_threshold, p_render_data->scene_data->view_count, 0, false);
+					params.framebuffer_format = fb_fmt;
+					_render_list(dl, fb_fmt, &params, 0, params.element_count);
+				};
+				draw_reactive_opaque(RENDER_LIST_OPAQUE);
+				draw_reactive_opaque(RENDER_LIST_CUSTOM_FORWARD);
+			}
+			draw_transparents(dl, fb_fmt, 0, true);
 			RD::get_singleton()->draw_list_end();
 		} else if (use_flora_tile_vis && rb->has_flora_translucent()) {
 			draw_transparents(0, 0, 0, true);
 		}
+	}
+
+	if (has_after_dof_alpha) {
+		if (use_msaa && !resolve_depth && !copy_depth) {
+			_render_buffers_ensure_depth_texture(p_render_data);
+			_render_buffers_copy_depth_texture(p_render_data, true, true);
+		}
+		RD::get_singleton()->draw_command_begin_label("Separate Translucency (After-DoF)");
+		RID sep_fb = RendererRD::SeparateTranslucency::framebuffer(rb, use_msaa, resolve_depth);
+		RD::FramebufferFormatID sep_fmt = RD::get_singleton()->framebuffer_get_format(sep_fb);
+		Vector<Color> sep_clears = { Color(0.0f, 0.0f, 0.0f, 0.0f), Color(1.0f, 1.0f, 1.0f, 1.0f) };
+		RD::DrawListID sep_dl = RD::get_singleton()->draw_list_begin(sep_fb, RD::DRAW_CLEAR_COLOR_0 | RD::DRAW_CLEAR_COLOR_1, sep_clears, 0.0f, 0, p_render_data->render_region);
+		RID rp_set = _setup_render_pass_uniform_set(RENDER_LIST_ALPHA_AFTER_DOF, p_render_data, is_multiview, radiance_texture, samplers, true);
+		RenderListParameters params(render_list[RENDER_LIST_ALPHA_AFTER_DOF].elements.ptr(), render_list[RENDER_LIST_ALPHA_AFTER_DOF].element_info.ptr(), render_list[RENDER_LIST_ALPHA_AFTER_DOF].elements.size(), reverse_cull, PASS_MODE_SEPARATE_TRANSLUCENCY, rp_set, base_specialization, get_debug_draw_mode() == RSE::VIEWPORT_DEBUG_DRAW_WIREFRAME, Vector2(), p_render_data->scene_data->lod_distance_multiplier, p_render_data->scene_data->screen_mesh_lod_threshold, p_render_data->scene_data->view_count, 0, true);
+		params.allow_reflection_probes = quality.local_reflections;
+		params.framebuffer_format = sep_fmt;
+		_render_list(sep_dl, sep_fmt, &params, 0, params.element_count);
+		RD::get_singleton()->draw_list_end();
+		rb->set_separate_translucency_active(true);
+		RD::get_singleton()->draw_command_end_label();
 	}
 
 	if (tile_output) {
@@ -2645,7 +2684,7 @@ void RenderAngeUnified::_render_scene(RenderDataRD *p_render_data, const Color &
 			if (has_override_velocity || (use_msaa && !resolve_depth && !motion_blur_active)) {
 				rb_data->velocity_static_cleared = false;
 			} else {
-				const bool need_draw = scene_state.has_dynamic_opaque_motion;
+				const bool need_draw = scene_state.has_dynamic_opaque_motion || scene_state.has_dynamic_alpha_motion;
 				const bool need_clear = !velocity_cleared_by_flora_subpass && (need_draw || !rb_data->velocity_static_cleared);
 				if (need_clear || need_draw) {
 					RID mv_fb = rb_data->get_motion_vectors_fb();
@@ -2656,17 +2695,27 @@ void RenderAngeUnified::_render_scene(RenderDataRD *p_render_data, const Color &
 						if (need_draw) {
 							auto fmt = RD::get_singleton()->framebuffer_get_format(mv_fb);
 							auto list = RD::get_singleton()->draw_list_begin(mv_fb, mv_flags, mv_clear, 0.0f, 0u, p_render_data->render_region);
-							auto draw_motion = [&](RenderListType p_list) {
+							auto draw_motion = [&](RenderListType p_list, bool p_alpha_only = false) {
 								RenderList &surfaces = render_list[p_list];
+								if (surfaces.elements.is_empty()) {
+									return;
+								}
 								RID set = _setup_render_pass_uniform_set(p_list, nullptr, is_multiview, RID(), samplers);
 								RenderListParameters params(surfaces.elements.ptr(), surfaces.element_info.ptr(), surfaces.elements.size(), reverse_cull, PASS_MODE_MOTION_VECTORS, set, base_specialization, false, Vector2(), p_render_data->scene_data->lod_distance_multiplier, p_render_data->scene_data->screen_mesh_lod_threshold, p_render_data->scene_data->view_count);
-								params.dynamic_motion_only = true;
+								params.dynamic_motion_only = !p_alpha_only;
+								params.alpha_motion_only = p_alpha_only;
 								params.framebuffer_format = fmt;
 								_render_list(list, fmt, &params, 0, params.element_count);
 							};
-							draw_motion(RENDER_LIST_OPAQUE);
-							if ((motion_blur_active || defer_fog) && !render_list[RENDER_LIST_CUSTOM_FORWARD].elements.is_empty()) {
-								draw_motion(RENDER_LIST_CUSTOM_FORWARD);
+							if (scene_state.has_dynamic_opaque_motion) {
+								draw_motion(RENDER_LIST_OPAQUE);
+								if ((motion_blur_active || defer_fog || using_engine_taau) && !render_list[RENDER_LIST_CUSTOM_FORWARD].elements.is_empty()) {
+									draw_motion(RENDER_LIST_CUSTOM_FORWARD);
+								}
+							}
+							if (scene_state.has_dynamic_alpha_motion) {
+								draw_motion(RENDER_LIST_ALPHA, true);
+								draw_motion(RENDER_LIST_ALPHA_AFTER_DOF, true);
 							}
 							RD::get_singleton()->draw_list_end();
 							rb_data->velocity_static_cleared = false;
@@ -2752,7 +2801,7 @@ void RenderAngeUnified::_render_scene(RenderDataRD *p_render_data, const Color &
 		}
 		if (using_engine_taau && mobile_taau) {
 			mobile_taau->process(rb, *p_render_data->scene_data, scene_depth,
-					use_msaa ? RID() : rb_data->gbuf_depth[rb_data->curr_depth_ping ^ 1], compact_export);
+					use_msaa ? RID() : rb_data->gbuf_depth[rb_data->curr_depth_ping ^ 1], compact_export, time_step);
 			if (rb_data->prev_frame_valid) {
 				rb_data->last_resolved_color = rb->get_taau_output_texture();
 			}
@@ -3333,6 +3382,8 @@ void RenderAngeUnified::_fill_instance_data(RenderListType p_render_list, uint32
 		instance_data.set_compressed_aabb(surface->compressed_aabb);
 		instance_data.material_feedback_index = material_feedback_index;
 		instance_data.set_uv_scale(surface->compressed_uv_scale);
+		instance_data.material_reactive = surface->material ? surface->material->postfx_reactive : -1.0f;
+		instance_data.padding = 0u;
 
 		rl->element_info[p_offset + i].value = uint32_t(surface->sort.sort_key1 & 0x1FF);
 	}
@@ -3359,6 +3410,8 @@ void RenderAngeUnified::_fill_render_list(RenderListType p_render_list, const Re
 		scene_state.used_lightmap = false;
 		scene_state.used_opaque_stencil = false;
 		scene_state.has_dynamic_opaque_motion = false;
+		scene_state.has_dynamic_alpha_motion = false;
+		scene_state.has_reactive_opaque = false;
 		scene_state.has_depth_writing_custom_forward = false;
 		scene_state.has_depth_writing_alpha = false;
 	}
@@ -3379,6 +3432,7 @@ void RenderAngeUnified::_fill_render_list(RenderListType p_render_list, const Re
 		if (p_render_list == RENDER_LIST_OPAQUE) {
 			render_list[RENDER_LIST_CUSTOM_FORWARD].clear();
 			render_list[RENDER_LIST_ALPHA].clear();
+			render_list[RENDER_LIST_ALPHA_AFTER_DOF].clear();
 			scratch_skinned_instances.clear();
 		}
 	}
@@ -3497,40 +3551,71 @@ void RenderAngeUnified::_fill_render_list(RenderListType p_render_list, const Re
 #else
 				bool force_alpha = false;
 #endif
-				if (!force_alpha && (surf->flags & GeometryInstanceSurfaceDataCache::FLAG_PASS_OPAQUE)) {
-					// Geometry with custom depth/position or per-material fog writes its eligibility in Forward.
-					bool use_forward = (surf->flags & GeometryInstanceSurfaceDataCache::FLAG_PASS_CUSTOM_FORWARD) || uses_lightmap || (p_defer_fog && surf->shader->uses_inline_fog);
-					if (p_pass_mode == PASS_MODE_GBUFFER && !use_forward) {
-						if (!receiver_slot_assigned) {
-							// Three flag bits select the complete mask. Forward-only surfaces need no slot.
-							uint32_t slot = 0;
-							while (slot < receiver_mask_count && tile_lighting_constants.receiver_masks[slot] != inst->layer_mask) {
-								++slot;
+				const uint8_t postfx_stage = surf->material ? surf->material->postfx_translucency_stage : 0;
+				const bool explicit_after_dof = !force_alpha && p_render_data->reflection_probe.is_null() &&
+						postfx_stage == 2 &&
+						!(surf->flags & GeometryInstanceSurfaceDataCache::FLAG_USES_SCREEN_TEXTURE) &&
+						surf->shader->blend_mode != SceneShaderAngeUnified::ShaderData::BLEND_MODE_MUL &&
+						surf->shader->blend_mode != SceneShaderAngeUnified::ShaderData::BLEND_MODE_SUB;
+				if (explicit_after_dof) {
+					render_list[RENDER_LIST_ALPHA_AFTER_DOF].add_element(surf);
+					if (surf->material && surf->material->postfx_motion_vectors) {
+						scene_state.has_dynamic_alpha_motion = true;
+					}
+				} else {
+					if (!force_alpha && (surf->flags & GeometryInstanceSurfaceDataCache::FLAG_PASS_OPAQUE)) {
+						// Geometry with custom depth/position or per-material fog writes its eligibility in Forward.
+						bool use_forward = (surf->flags & GeometryInstanceSurfaceDataCache::FLAG_PASS_CUSTOM_FORWARD) || uses_lightmap || (p_defer_fog && surf->shader->uses_inline_fog);
+						if (p_pass_mode == PASS_MODE_GBUFFER && !use_forward) {
+							if (!receiver_slot_assigned) {
+								// Three flag bits select the complete mask. Forward-only surfaces need no slot.
+								uint32_t slot = 0;
+								while (slot < receiver_mask_count && tile_lighting_constants.receiver_masks[slot] != inst->layer_mask) {
+									++slot;
+								}
+								if (slot == receiver_mask_count && slot < MAX_TILE_RECEIVER_MASKS) {
+									tile_lighting_constants.receiver_masks[receiver_mask_count++] = inst->layer_mask;
+								}
+								inst->receiver_mask_slot = slot;
+								receiver_slot_assigned = true;
 							}
-							if (slot == receiver_mask_count && slot < MAX_TILE_RECEIVER_MASKS) {
-								tile_lighting_constants.receiver_masks[receiver_mask_count++] = inst->layer_mask;
+							use_forward = inst->receiver_mask_slot >= MAX_TILE_RECEIVER_MASKS;
+						}
+						if (p_pass_mode == PASS_MODE_GBUFFER && use_forward) {
+							render_list[RENDER_LIST_CUSTOM_FORWARD].add_element(surf);
+							scene_state.has_depth_writing_custom_forward |= surf->shader->writes_color_depth();
+						} else {
+							rl->add_element(surf);
+							if (p_pass_mode == PASS_MODE_GBUFFER && !surf->shader->unshaded) {
+								gbuffer_model_mask |= surf->shader->gbuffer_model_mask;
 							}
-							inst->receiver_mask_slot = slot;
-							receiver_slot_assigned = true;
 						}
-						use_forward = inst->receiver_mask_slot >= MAX_TILE_RECEIVER_MASKS;
-					}
-					if (p_pass_mode == PASS_MODE_GBUFFER && use_forward) {
-						render_list[RENDER_LIST_CUSTOM_FORWARD].add_element(surf);
-						scene_state.has_depth_writing_custom_forward |= surf->shader->writes_color_depth();
-					} else {
-						rl->add_element(surf);
-						if (p_pass_mode == PASS_MODE_GBUFFER && !surf->shader->unshaded) {
-							gbuffer_model_mask |= surf->shader->gbuffer_model_mask;
+						if ((inst->flags_cache & INSTANCE_DATA_FLAGS_DYNAMIC) || (surf->shader && (surf->shader->uses_camera_dependent_vertex() || surf->shader->uses_vertex_time))) {
+							scene_state.has_dynamic_opaque_motion = true;
+						}
+						if (surf->material && surf->material->postfx_reactive > 0.0f) {
+							scene_state.has_reactive_opaque = true;
 						}
 					}
-					if ((inst->flags_cache & INSTANCE_DATA_FLAGS_DYNAMIC) || (surf->shader && surf->shader->uses_camera_dependent_vertex())) {
-						scene_state.has_dynamic_opaque_motion = true;
+					if (force_alpha || (surf->flags & GeometryInstanceSurfaceDataCache::FLAG_PASS_ALPHA)) {
+						const bool is_particle = (inst->base_flags & INSTANCE_DATA_FLAG_PARTICLES) != 0;
+						const bool can_after_dof = !surf->shader->writes_color_depth() &&
+								!(surf->flags & GeometryInstanceSurfaceDataCache::FLAG_USES_SCREEN_TEXTURE) &&
+								surf->shader->blend_mode != SceneShaderAngeUnified::ShaderData::BLEND_MODE_MUL &&
+								surf->shader->blend_mode != SceneShaderAngeUnified::ShaderData::BLEND_MODE_SUB;
+						const bool is_aaa = p_render_data->render_buffers.is_valid() && p_render_data->render_buffers->get_postfx().profile == ViewportPostFX::AAA;
+						const bool after_dof = !force_alpha && p_render_data->reflection_probe.is_null() && can_after_dof &&
+								(postfx_stage == 0 && is_aaa && is_particle);
+						if (after_dof) {
+							render_list[RENDER_LIST_ALPHA_AFTER_DOF].add_element(surf);
+						} else {
+							render_list[RENDER_LIST_ALPHA].add_element(surf);
+							scene_state.has_depth_writing_alpha |= surf->shader->writes_color_depth();
+						}
+						if (surf->material && surf->material->postfx_motion_vectors) {
+							scene_state.has_dynamic_alpha_motion = true;
+						}
 					}
-				}
-				if (force_alpha || (surf->flags & GeometryInstanceSurfaceDataCache::FLAG_PASS_ALPHA)) {
-					render_list[RENDER_LIST_ALPHA].add_element(surf);
-					scene_state.has_depth_writing_alpha |= surf->shader->writes_color_depth();
 				}
 
 				if (uses_lightmap) {
@@ -3591,6 +3676,12 @@ void RenderAngeUnified::_render_list(RenderingDevice::DrawListID p_draw_list, Re
 			break;
 		case PASS_MODE_COLOR_TRANSPARENT:
 			_render_list_template<PASS_MODE_COLOR_TRANSPARENT>(p_draw_list, p_framebuffer_format, p_params, p_from_element, p_to_element);
+			break;
+		case PASS_MODE_SEPARATE_TRANSLUCENCY:
+			_render_list_template<PASS_MODE_SEPARATE_TRANSLUCENCY>(p_draw_list, p_framebuffer_format, p_params, p_from_element, p_to_element);
+			break;
+		case PASS_MODE_REACTIVE_OPAQUE:
+			_render_list_template<PASS_MODE_REACTIVE_OPAQUE>(p_draw_list, p_framebuffer_format, p_params, p_from_element, p_to_element);
 			break;
 		case PASS_MODE_SHADOW:
 			_render_list_template<PASS_MODE_SHADOW>(p_draw_list, p_framebuffer_format, p_params, p_from_element, p_to_element);
@@ -3656,7 +3747,15 @@ void RenderAngeUnified::_render_list_template(RenderingDevice::DrawListID p_draw
 			continue;
 		}
 		if constexpr (p_pass_mode == PASS_MODE_MOTION_VECTORS) {
-			if (p_params->dynamic_motion_only && !(inst->flags_cache & INSTANCE_DATA_FLAGS_DYNAMIC) && !(surf->shader && surf->shader->uses_camera_dependent_vertex())) {
+			if (p_params->alpha_motion_only) {
+				if (!surf->material || !surf->material->postfx_motion_vectors) {
+					continue;
+				}
+			} else if (p_params->dynamic_motion_only && !(inst->flags_cache & INSTANCE_DATA_FLAGS_DYNAMIC) && !(surf->shader && (surf->shader->uses_camera_dependent_vertex() || surf->shader->uses_vertex_time))) {
+				continue;
+			}
+		} else if constexpr (p_pass_mode == PASS_MODE_REACTIVE_OPAQUE) {
+			if (!surf->material || surf->material->postfx_reactive <= 0.0f) {
 				continue;
 			}
 		}
@@ -3777,6 +3876,12 @@ void RenderAngeUnified::_render_list_template(RenderingDevice::DrawListID p_draw
 				if (p_params->write_reactive) {
 					pipeline_key.version = p_params->view_count > 1 ? (element_info.uses_lightmap ? SceneShaderAngeUnified::SHADER_VERSION_REACTIVE_LIGHTMAP_MULTIVIEW : SceneShaderAngeUnified::SHADER_VERSION_REACTIVE_MULTIVIEW) : (element_info.uses_lightmap ? SceneShaderAngeUnified::SHADER_VERSION_REACTIVE_LIGHTMAP : SceneShaderAngeUnified::SHADER_VERSION_REACTIVE);
 				}
+			} break;
+			case PASS_MODE_SEPARATE_TRANSLUCENCY: {
+				pipeline_key.version = p_params->view_count > 1 ? (element_info.uses_lightmap ? SceneShaderAngeUnified::SHADER_VERSION_SEPARATE_TRANSLUCENCY_LIGHTMAP_MULTIVIEW : SceneShaderAngeUnified::SHADER_VERSION_SEPARATE_TRANSLUCENCY_MULTIVIEW) : (element_info.uses_lightmap ? SceneShaderAngeUnified::SHADER_VERSION_SEPARATE_TRANSLUCENCY_LIGHTMAP : SceneShaderAngeUnified::SHADER_VERSION_SEPARATE_TRANSLUCENCY);
+			} break;
+			case PASS_MODE_REACTIVE_OPAQUE: {
+				pipeline_key.version = p_params->view_count > 1 ? SceneShaderAngeUnified::SHADER_VERSION_REACTIVE_OPAQUE_MULTIVIEW : SceneShaderAngeUnified::SHADER_VERSION_REACTIVE_OPAQUE;
 			} break;
 			case PASS_MODE_SHADOW: {
 				pipeline_key.version = p_params->view_count > 1 ? SceneShaderAngeUnified::SHADER_VERSION_SHADOW_PASS_MULTIVIEW : SceneShaderAngeUnified::SHADER_VERSION_SHADOW_PASS;

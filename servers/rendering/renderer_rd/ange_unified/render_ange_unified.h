@@ -74,6 +74,7 @@ private:
 		RENDER_LIST_OPAQUE, // Subpass 0: 96-bit G-Buffer (Opaque & Cutout Foliage/Grass/RVT Terrain)
 		RENDER_LIST_CUSTOM_FORWARD, // Subpass 2: Forward Escape-Hatch (custom light() / toon / lightmap)
 		RENDER_LIST_ALPHA, // Subpass 2 (or post-backbuffer copy): Sorted Transparents
+		RENDER_LIST_ALPHA_AFTER_DOF, // Separate Translucency bucket (composited post-DoF / post-TSR)
 		RENDER_LIST_SECONDARY, // PVSC virtual shadow slices, RSM, local light shadows, material baking
 		RENDER_LIST_MAX
 	};
@@ -278,6 +279,8 @@ private:
 		PASS_MODE_GBUFFER,
 		PASS_MODE_COLOR,
 		PASS_MODE_COLOR_TRANSPARENT,
+		PASS_MODE_SEPARATE_TRANSLUCENCY,
+		PASS_MODE_REACTIVE_OPAQUE,
 		PASS_MODE_SHADOW,
 		PASS_MODE_SHADOW_DP,
 		PASS_MODE_DEPTH_MATERIAL,
@@ -307,6 +310,7 @@ private:
 		uint32_t subpass = 0;
 		bool use_material_feedback = false;
 		bool dynamic_motion_only = false;
+		bool alpha_motion_only = false;
 		bool allow_reflection_probes = true;
 		bool defer_opaque_fog = false;
 		bool write_reactive = false;
@@ -453,7 +457,8 @@ private:
 			uint32_t spot_lights[2];
 			uint32_t area_lights[2];
 			uint32_t decals[2];
-			uint32_t padding[2];
+			float material_reactive;
+			uint32_t padding;
 #ifdef REAL_T_IS_DOUBLE
 			float model_precision[4];
 			float prev_model_precision[4];
@@ -503,6 +508,7 @@ private:
 			MultiUmaBuffer<1u>("ANGE_RENDER_LIST_OPAQUE"),
 			MultiUmaBuffer<1u>("ANGE_RENDER_LIST_CUSTOM_FORWARD"),
 			MultiUmaBuffer<1u>("ANGE_RENDER_LIST_ALPHA"),
+			MultiUmaBuffer<1u>("ANGE_RENDER_LIST_ALPHA_AFTER_DOF"),
 			MultiUmaBuffer<1u>("ANGE_RENDER_LIST_SECONDARY")
 		};
 		InstanceData *curr_gpu_ptr[RENDER_LIST_MAX] = {};
@@ -524,6 +530,8 @@ private:
 		bool used_lightmap = false;
 		bool used_opaque_stencil = false;
 		bool has_dynamic_opaque_motion = false;
+		bool has_dynamic_alpha_motion = false;
+		bool has_reactive_opaque = false;
 		bool has_depth_writing_custom_forward = false;
 		bool has_depth_writing_alpha = false;
 

@@ -2391,6 +2391,8 @@ void RenderingServer::_bind_methods() {
 	ClassDB::bind_method(D_METHOD("material_set_render_priority", "material", "priority"), &RenderingServer::material_set_render_priority);
 
 	ClassDB::bind_method(D_METHOD("material_set_next_pass", "material", "next_material"), &RenderingServer::material_set_next_pass);
+	ClassDB::bind_method(D_METHOD("material_set_postfx_hints", "material", "translucency_stage", "reactive", "motion_vectors"), &RenderingServer::material_set_postfx_hints);
+	ClassDB::bind_method(D_METHOD("material_get_postfx_hints", "material"), &RenderingServer::material_get_postfx_hints);
 
 	ClassDB::bind_method(D_METHOD("material_set_use_debanding", "enable"), &RenderingServer::material_set_use_debanding);
 

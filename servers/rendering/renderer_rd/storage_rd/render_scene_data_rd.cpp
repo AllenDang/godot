@@ -322,7 +322,7 @@ void RenderSceneDataRD::update_ubo(RID p_uniform_buffer, RSE::ViewportDebugDraw 
 		}
 		prev_ubo.taa_jitter[0] = prev_taa_jitter.x;
 		prev_ubo.taa_jitter[1] = prev_taa_jitter.y;
-		prev_ubo.time -= time_step;
+		prev_ubo.time -= time_step > 0.0f ? time_step : prev_time_step;
 	}
 
 	uniform_buffer = p_uniform_buffer;

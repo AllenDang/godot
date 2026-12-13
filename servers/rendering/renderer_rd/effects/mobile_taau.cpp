@@ -31,6 +31,7 @@
 #include "mobile_taau.h"
 
 #include "exposure_histogram.h"
+#include "fsr2_upscaler.h"
 #include "metal_fx.h"
 #include "sgsr2_upscaler.h"
 #include "temporal_upscaler.h"
@@ -61,6 +62,8 @@ public:
 	Vector<RID> uniforms;
 	bool reconstruct = false;
 	bool native = false;
+	ViewportPostFX::Upscaler active_upscaler = ViewportPostFX::AUTO;
+	ViewportPostFX::Profile active_profile = ViewportPostFX::MOBILE;
 	void configure(RenderSceneBuffersRD *) override { free_data(); }
 	void free_data() override {
 		if (adapter) {
@@ -158,7 +161,7 @@ TemporalKernels::TemporalKernels() {
 	force_fragment = OS::get_singleton()->get_environment("ANGE_POSTFX_FORCE_FS") == "1";
 	shader.initialize({ "#define CONVERT", "#define CONVERT\n#define SAVE_DEPTH", "#define CONVERT\n#define NATIVE_CONVERT", "#define RESTORE_EXPOSURE", "", "#define TSR", "#define PUBLISH", "#define PUBLISH\n#define DIAPHRAGM" });
 	version = shader.version_create();
-	const int attachments[] = { 3, 4, 2, 1, 1, 2, 1, 1 };
+	const int attachments[] = { 3, 4, 3, 1, 1, 2, 1, 1 };
 	for (int i = 0; i < PASS_COUNT; ++i) {
 		pipelines[i].setup(shader.version_get_shader(version, i), RD::RENDER_PRIMITIVE_TRIANGLES, {}, {}, {}, RD::PipelineColorBlendState::create_disabled(attachments[i]), 0);
 	}
@@ -173,7 +176,7 @@ MobileTAAU::MobileTAAU() { kernels = memnew(TemporalKernels); }
 MobileTAAU::~MobileTAAU() { memdelete(kernels); }
 
 RID MobileTAAU::reactive_mask(const Ref<RenderSceneBuffersRD> &rb) {
-	return attachment(rb, SNAME("reactive"), RD::DATA_FORMAT_R8_UNORM, rb->get_internal_size());
+	return attachment(rb, SNAME("reactive"), RD::DATA_FORMAT_R8G8_UNORM, rb->get_internal_size());
 }
 RID MobileTAAU::reactive_framebuffer(const Ref<RenderSceneBuffersRD> &rb, bool resolve_depth) {
 	RID mask = reactive_mask(rb);
@@ -185,7 +188,7 @@ RID MobileTAAU::reactive_framebuffer(const Ref<RenderSceneBuffersRD> &rb, bool r
 		targets = { rb->get_internal_texture(), mask, rb->get_depth_texture() };
 	} else {
 		if (!rb->has_texture(RB_SCOPE_TEMPORAL, SNAME("coverage_msaa"))) {
-			rb->create_texture(RB_SCOPE_TEMPORAL, SNAME("coverage_msaa"), RD::DATA_FORMAT_R8_UNORM, RD::TEXTURE_USAGE_COLOR_ATTACHMENT_BIT, rb->get_texture_samples());
+			rb->create_texture(RB_SCOPE_TEMPORAL, SNAME("coverage_msaa"), RD::DATA_FORMAT_R8G8_UNORM, RD::TEXTURE_USAGE_COLOR_ATTACHMENT_BIT, rb->get_texture_samples());
 		}
 		targets = { rb->get_color_msaa(), rb->get_texture(RB_SCOPE_TEMPORAL, SNAME("coverage_msaa")), rb->get_depth_msaa(), rb->get_internal_texture(), mask };
 		pass.resolve_attachments = { 3, 4 };
@@ -334,44 +337,56 @@ public:
 		}
 		attachment(&rb, SNAME("motion"), cp.motion_format, cfg.internal_size);
 		attachment(&rb, SNAME("native_input"), cp.input_format, cfg.internal_size);
+		attachment(&rb, SNAME("native_reactive"), RD::DATA_FORMAT_R8_UNORM, cfg.internal_size);
 		attachment(&rb, SNAME("native_result"), cp.output_format, cfg.target_size);
 		rb.create_texture(RB_SCOPE_TEMPORAL, SNAME("native_radiance"), cp.output_format, RD::TEXTURE_USAGE_STORAGE_BIT | raster_usage, RD::TEXTURE_SAMPLES_1, cfg.target_size);
 		return true;
 	}
 	StringName resolve(RenderSceneBuffersRD &rb, const Frame &f) override {
 		auto slice = [&](StringName n) { return rb.get_texture_slice(RB_SCOPE_TEMPORAL, n, f.eye, 0); };
-		auto *fbs = FramebufferCacheRD::get_singleton();
-		auto *sets = UniformSetCacheRD::get_singleton();
-		const TemporalPush push = temporal_push(rb, f);
-		RID shader = k.shader.version_get_shader(k.version, TemporalKernels::NATIVE_CONVERT);
-		RID motion = slice(SNAME("motion")), radiance = slice(SNAME("native_input"));
+		RID motion = slice(SNAME("motion")), radiance = slice(SNAME("native_input")), reactive_r8 = slice(SNAME("native_reactive"));
 		// P is GPU-resident. Remove the exact shading multiplier here so MetalFX
 		// can apply its R16 exposure once and track changes in its own history.
-		k.draw(TemporalKernels::NATIVE_CONVERT, fbs->get_cache(motion, radiance),
-				sets->get_cache(shader, 0, sample(0, f.color), sample(1, f.depth), sample(2, f.velocity), sample(3, f.previous_exposure)),
-				push, "MetalFX Input and Motion");
+		MobileTAAU::convert_native_inputs(k, rb, f, motion, radiance, reactive_r8);
 		MFXTemporalEffect::Params args;
 		args.src = radiance;
 		args.motion = motion;
 		args.depth = f.depth;
 		args.exposure = f.exposure;
-		args.reactive = f.reactive;
+		args.reactive = reactive_r8;
 		args.dst = slice(SNAME("native_radiance"));
 		args.jitter_offset = Vector2(f.jitter.x, -f.jitter.y);
 		args.reset = f.reset;
 		RD::get_singleton()->draw_command_begin_label("MetalFX Temporal Encode");
 		k.metal_fx.process(scalers[f.eye], args);
 		RD::get_singleton()->draw_command_end_label();
-		shader = k.shader.version_get_shader(k.version, TemporalKernels::RESTORE_EXPOSURE);
-		k.draw(TemporalKernels::RESTORE_EXPOSURE, fbs->get_cache(slice(SNAME("native_result"))),
-				sets->get_cache(shader, 0, sample(0, args.dst), sample(3, f.previous_exposure)), push, "MetalFX Restore Scene Exposure");
+		MobileTAAU::restore_native_exposure(k, rb, f, args.dst, slice(SNAME("native_result")));
 		return SNAME("native_result");
 	}
 };
 #endif
 } // namespace
 
-void MobileTAAU::process(const Ref<RenderSceneBuffersRD> &rb, const RenderSceneDataRD &scene, RID current_depth, RID previous_depth, bool has_normal_roughness) {
+void MobileTAAU::convert_native_inputs(TemporalKernels &p_kernels, RenderSceneBuffersRD &rb, const TemporalUpscaler::Frame &f, RID p_motion, RID p_radiance, RID p_reactive_r8) {
+	auto *fbs = FramebufferCacheRD::get_singleton();
+	auto *sets = UniformSetCacheRD::get_singleton();
+	const TemporalPush push = temporal_push(rb, f);
+	RID shader = p_kernels.shader.version_get_shader(p_kernels.version, TemporalKernels::NATIVE_CONVERT);
+	p_kernels.draw(TemporalKernels::NATIVE_CONVERT, fbs->get_cache(p_motion, p_radiance, p_reactive_r8),
+			sets->get_cache(shader, 0, sample(0, f.color), sample(1, f.depth), sample(2, f.velocity), sample(3, f.previous_exposure), sample(4, f.reactive)),
+			push, "Temporal Native Input and Motion");
+}
+
+void MobileTAAU::restore_native_exposure(TemporalKernels &p_kernels, RenderSceneBuffersRD &rb, const TemporalUpscaler::Frame &f, RID p_src, RID p_dst) {
+	auto *fbs = FramebufferCacheRD::get_singleton();
+	auto *sets = UniformSetCacheRD::get_singleton();
+	const TemporalPush push = temporal_push(rb, f);
+	RID shader = p_kernels.shader.version_get_shader(p_kernels.version, TemporalKernels::RESTORE_EXPOSURE);
+	p_kernels.draw(TemporalKernels::RESTORE_EXPOSURE, fbs->get_cache(p_dst),
+			sets->get_cache(shader, 0, sample(0, p_src), sample(3, f.previous_exposure)), push, "Temporal Restore Scene Exposure");
+}
+
+void MobileTAAU::process(const Ref<RenderSceneBuffersRD> &rb, const RenderSceneDataRD &scene, RID current_depth, RID previous_depth, bool has_normal_roughness, double delta_time) {
 	const Size2i src = rb->get_internal_size(), dst = rb->get_target_size();
 	const uint32_t views = rb->get_view_count();
 	RD *rd = RD::get_singleton();
@@ -386,7 +401,14 @@ void MobileTAAU::process(const Ref<RenderSceneBuffersRD> &rb, const RenderSceneD
 	}
 	const ViewportPostFX &fx = rb->get_postfx();
 	const bool sgsr2 = fx.upscaler == ViewportPostFX::SGSR2;
+	const bool fsr2 = fx.upscaler == ViewportPostFX::FSR2;
+	if (view->adapter && (view->active_upscaler != fx.upscaler || view->active_profile != fx.profile)) {
+		view->free_data();
+		rb->set_taau_output(StringName());
+	}
 	if (!view->adapter) {
+		view->active_upscaler = fx.upscaler;
+		view->active_profile = fx.profile;
 		TemporalUpscaler::Configuration cfg{ src, dst, views, current_depth.is_valid() ? current_depth : rb->get_depth_texture(0) };
 #ifdef METAL_MFXTEMPORAL_ENABLED
 		if ((fx.upscaler == ViewportPostFX::METALFX || (fx.upscaler == ViewportPostFX::AUTO && !kernels->force_fragment)) && rd->has_feature(RD::SUPPORTS_METALFX_TEMPORAL)) {
@@ -399,6 +421,15 @@ void MobileTAAU::process(const Ref<RenderSceneBuffersRD> &rb, const RenderSceneD
 			}
 		}
 #endif
+		if (!view->adapter && fsr2) {
+			auto *fsr2_adapter = memnew(FSR2TemporalUpscaler(*kernels));
+			if (fsr2_adapter->configure(*rb.ptr(), cfg)) {
+				view->native = true;
+				view->adapter = fsr2_adapter;
+			} else {
+				memdelete(fsr2_adapter);
+			}
+		}
 		if (!view->adapter) {
 			view->reconstruct = fx.profile == ViewportPostFX::AAA || fx.upscaler != ViewportPostFX::AUTO;
 			if (sgsr2) {
@@ -423,7 +454,7 @@ void MobileTAAU::process(const Ref<RenderSceneBuffersRD> &rb, const RenderSceneD
 	uint64_t frame = RSG::rasterizer->get_frame_number();
 	static const bool trace = OS::get_singleton()->get_environment("ANGE_POSTFX_TRACE") == "1";
 	if (trace) {
-		print_line(vformat("PostFX resolve frame=%d backend=%s views=%d", frame, view->native ? "MetalFX" : (sgsr2 ? "SGSR2" : (view->reconstruct ? "TSR" : "FS")), views));
+		print_line(vformat("PostFX resolve frame=%d backend=%s views=%d", frame, view->native ? (fsr2 ? "FSR2" : "MetalFX") : (sgsr2 ? "SGSR2" : (view->reconstruct ? "TSR" : "FS")), views));
 	}
 	bool reset = !rb->has_taau_output() || view->camera != scene.camera || view->cut != scene.cut_revision || view->last_frame + 1 != frame;
 	view->last_frame = frame;
@@ -448,6 +479,9 @@ void MobileTAAU::process(const Ref<RenderSceneBuffersRD> &rb, const RenderSceneD
 		f.reprojection = prev * scene.prev_cam_transform.affine_inverse() * scene.cam_transform * curr.inverse();
 		f.near_z = scene.prev_cam_projection.get_z_near();
 		f.far_z = scene.prev_cam_projection.get_z_far();
+		f.fovy = scene.cam_orthogonal ? 1.0f : (2.0f * Math::atan(1.0f / MAX(Math::abs(scene.view_projection[eye][1][1]), 1e-4f)));
+		f.delta_time = delta_time > 1e-5 ? float(delta_time) : (1.0f / 60.0f);
+		f.sharpness = fx.sharpness;
 		f.reset = reset;
 		f.orthogonal = scene.cam_orthogonal;
 		f.static_motion = rb->get_msaa_3d() != RSE::VIEWPORT_MSAA_DISABLED && !rd->has_feature(RD::SUPPORTS_FRAMEBUFFER_DEPTH_RESOLVE);

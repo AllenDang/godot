@@ -2261,6 +2261,9 @@ void MaterialStorage::shader_set_code(RID p_shader, const String &p_code) {
 				material->data->self = material->self;
 				material->data->set_next_pass(material->next_pass);
 				material->data->set_render_priority(material->priority);
+				material->data->postfx_translucency_stage = material->postfx_translucency_stage;
+				material->data->postfx_reactive = material->postfx_reactive;
+				material->data->postfx_motion_vectors = material->postfx_motion_vectors;
 			}
 			material->shader_type = new_type;
 		}
@@ -2530,6 +2533,9 @@ void MaterialStorage::material_set_shader(RID p_material, RID p_shader) {
 	material->data->self = p_material;
 	material->data->set_next_pass(material->next_pass);
 	material->data->set_render_priority(material->priority);
+	material->data->postfx_translucency_stage = material->postfx_translucency_stage;
+	material->data->postfx_reactive = material->postfx_reactive;
+	material->data->postfx_motion_vectors = material->postfx_motion_vectors;
 	//updating happens later
 	material->dependency.changed_notify(Dependency::DEPENDENCY_CHANGED_MATERIAL);
 	_material_queue_update(material, true, true);
@@ -2609,6 +2615,34 @@ void MaterialStorage::material_set_render_priority(RID p_material, int priority)
 		material->data->set_render_priority(priority);
 	}
 	material->dependency.changed_notify(Dependency::DEPENDENCY_CHANGED_MATERIAL);
+}
+
+void MaterialStorage::material_set_postfx_hints(RID p_material, int p_translucency_stage, float p_reactive, bool p_motion_vectors) {
+	Material *material = material_owner.get_or_null(p_material);
+	ERR_FAIL_NULL(material);
+	const uint8_t stage = uint8_t(CLAMP(p_translucency_stage, 0, 2));
+	const float reactive = p_reactive < 0.0f ? -1.0f : CLAMP(p_reactive, 0.0f, 1.0f);
+	material->postfx_translucency_stage = stage;
+	material->postfx_reactive = reactive;
+	material->postfx_motion_vectors = p_motion_vectors;
+	if (material->data) {
+		material->data->postfx_translucency_stage = stage;
+		material->data->postfx_reactive = reactive;
+		material->data->postfx_motion_vectors = p_motion_vectors;
+	}
+	material->dependency.changed_notify(Dependency::DEPENDENCY_CHANGED_MATERIAL);
+}
+
+Dictionary MaterialStorage::material_get_postfx_hints(RID p_material) const {
+	Dictionary out;
+	const Material *material = material_owner.get_or_null(p_material);
+	if (!material) {
+		return out;
+	}
+	out["translucency_stage"] = int(material->postfx_translucency_stage);
+	out["reactive"] = material->postfx_reactive;
+	out["motion_vectors"] = material->postfx_motion_vectors;
+	return out;
 }
 
 bool MaterialStorage::material_is_animated(RID p_material) {

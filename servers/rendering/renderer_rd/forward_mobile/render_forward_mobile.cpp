@@ -2542,6 +2542,8 @@ void RenderForwardMobile::_fill_instance_data(RenderListType p_render_list, uint
 		instance_data.set_compressed_aabb(surface_aabb);
 		instance_data.material_feedback_index = material_feedback_index;
 		instance_data.set_uv_scale(uv_scale);
+		instance_data.material_reactive = surface->material ? surface->material->postfx_reactive : -1.0f;
+		instance_data.padding = 0u;
 
 		scene_state.curr_gpu_ptr[p_render_list][i + p_offset] = instance_data;
 
@@ -2720,7 +2722,7 @@ void RenderForwardMobile::_fill_render_list(RenderListType p_render_list, const 
 #endif
 				if (!force_alpha && (surf->flags & GeometryInstanceSurfaceDataCache::FLAG_PASS_OPAQUE)) {
 					rl->add_element(surf);
-					if ((inst->flags_cache & INSTANCE_DATA_FLAGS_DYNAMIC) || (surf->shader && surf->shader->uses_camera_dependent_vertex())) {
+					if ((inst->flags_cache & INSTANCE_DATA_FLAGS_DYNAMIC) || (surf->shader && (surf->shader->uses_camera_dependent_vertex() || surf->shader->uses_vertex_time))) {
 						scene_state.has_dynamic_opaque_motion = true;
 					}
 				}
@@ -2859,7 +2861,7 @@ void RenderForwardMobile::_render_list_template(RenderingDevice::DrawListID p_dr
 			continue;
 		}
 		if constexpr (p_pass_mode == PASS_MODE_MOTION_VECTORS) {
-			if (p_params->dynamic_motion_only && !(inst->flags_cache & INSTANCE_DATA_FLAGS_DYNAMIC) && !(surf->shader && surf->shader->uses_camera_dependent_vertex())) {
+			if (p_params->dynamic_motion_only && !(inst->flags_cache & INSTANCE_DATA_FLAGS_DYNAMIC) && !(surf->shader && (surf->shader->uses_camera_dependent_vertex() || surf->shader->uses_vertex_time))) {
 				continue;
 			}
 		}

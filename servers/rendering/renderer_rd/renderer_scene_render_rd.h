@@ -60,6 +60,7 @@ namespace RendererRD {
 class MotionBlur;
 class LensFlare;
 class BilateralGrid;
+class SeparateTranslucency;
 }
 
 class RendererSceneRenderRD : public RendererSceneRender, public RenderingShaderLibrary {
@@ -80,6 +81,7 @@ protected:
 	RendererRD::FSR *fsr = nullptr;
 	RendererRD::LensFlare *lens_flare = nullptr;
 	RendererRD::MotionBlur *motion_blur = nullptr;
+	RendererRD::SeparateTranslucency *separate_translucency = nullptr;
 	RendererRD::MobileTAAU *mobile_taau = nullptr;
 	RendererRD::VRS *vrs = nullptr;
 	RendererRD::Resolve *resolve_effects = nullptr;
@@ -88,6 +90,7 @@ protected:
 #endif
 	double time = 0.0;
 	double time_step = 0.0;
+	double prev_time_step = 0.0;
 
 	/* ENVIRONMENT */
 

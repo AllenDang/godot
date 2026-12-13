@@ -372,7 +372,8 @@ struct InstanceData {
 	uvec2 spot_lights;
 	uvec2 area_lights;
 	uvec2 decals;
-	uvec2 padding;
+	float material_reactive;
+	uint padding;
 #ifdef USE_DOUBLE_PRECISION
 	vec4 model_precision;
 	vec4 prev_model_precision;

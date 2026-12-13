@@ -1076,7 +1076,7 @@ void RendererViewport::viewport_set_postfx(RID p_viewport, int p_profile, int p_
 	Viewport *viewport = viewport_owner.get_or_null(p_viewport);
 	ERR_FAIL_NULL(viewport);
 	ERR_FAIL_INDEX(p_profile, ViewportPostFX::AAA + 1);
-	ERR_FAIL_INDEX(p_upscaler, ViewportPostFX::SGSR2 + 1);
+	ERR_FAIL_INDEX(p_upscaler, ViewportPostFX::FSR2 + 1);
 	ERR_FAIL_COND(!(p_mip_lod_bias_offset >= -1.0f && p_mip_lod_bias_offset <= 0.5f));
 	ERR_FAIL_COND(!(p_sharpness >= 0.0f && p_sharpness <= 1.0f));
 	ViewportPostFX &fx = viewport->postfx;

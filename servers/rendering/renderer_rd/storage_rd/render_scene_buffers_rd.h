@@ -75,6 +75,7 @@ private:
 	bool blur_used = false;
 	bool dof_used = false;
 	bool back_color_used = false;
+	bool separate_translucency_active = false;
 	void free_buffer(const StringName &p_name);
 	ViewportPostFX postfx;
 	bool force_hdr = false;
@@ -256,6 +257,8 @@ public:
 	void mark_back_color_used() { back_color_used = true; }
 	void release_unused_raster_buffers();
 	void mark_dof_used() { dof_used = true; }
+	void set_separate_translucency_active(bool p_active) { separate_translucency_active = p_active; }
+	bool has_separate_translucency() const { return separate_translucency_active; }
 	RID get_dof_coc(uint32_t p_eye) {
 		if (dof_used && has_texture(SNAME("bokeh_dof"), SNAME("full_coc"))) {
 			return get_texture_slice(SNAME("bokeh_dof"), SNAME("full_coc"), p_eye, 0);

@@ -31,6 +31,7 @@
 #pragma once
 
 #include "core/object/ref_counted.h"
+#include "temporal_upscaler.h"
 
 class RenderSceneBuffersRD;
 class RenderSceneDataRD;
@@ -45,6 +46,8 @@ public:
 	~MobileTAAU();
 	static RID reactive_framebuffer(const Ref<RenderSceneBuffersRD> &rb, bool resolve_depth);
 	static RID reactive_mask(const Ref<RenderSceneBuffersRD> &rb);
-	void process(const Ref<RenderSceneBuffersRD> &rb, const RenderSceneDataRD &scene, RID current_depth = RID(), RID previous_depth = RID(), bool has_normal_roughness = false);
+	static void convert_native_inputs(TemporalKernels &p_kernels, RenderSceneBuffersRD &rb, const TemporalUpscaler::Frame &f, RID p_motion, RID p_radiance, RID p_reactive_r8);
+	static void restore_native_exposure(TemporalKernels &p_kernels, RenderSceneBuffersRD &rb, const TemporalUpscaler::Frame &f, RID p_src, RID p_dst);
+	void process(const Ref<RenderSceneBuffersRD> &rb, const RenderSceneDataRD &scene, RID current_depth = RID(), RID previous_depth = RID(), bool has_normal_roughness = false, double delta_time = 1.0 / 60.0);
 };
 } //namespace RendererRD

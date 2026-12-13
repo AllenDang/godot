@@ -81,7 +81,7 @@ RID MotionBlur::output_slice(const Ref<RenderSceneBuffersRD> &rb, uint32_t eye) 
 	return rb->get_texture_slice(RB_SCOPE_MOTION_BLUR, SNAME("output"), eye, 0);
 }
 
-RID MotionBlur::process(const Ref<RenderSceneBuffersRD> &rb, const RenderSceneDataRD &scene, const RendererEnvironmentStorage::MotionBlurSettings &settings, Size2i size, double dt) {
+RID MotionBlur::process(const Ref<RenderSceneBuffersRD> &rb, const RenderSceneDataRD &scene, const RendererEnvironmentStorage::MotionBlurSettings &settings, Size2i size, double dt, RID p_color_override) {
 	RD *rd = RD::get_singleton();
 	const Size2i src = rb->get_internal_size();
 	const Size2i tiles = (size + Size2i(15, 15)) / 16;
@@ -153,7 +153,7 @@ RID MotionBlur::process(const Ref<RenderSceneBuffersRD> &rb, const RenderSceneDa
 		if (back_depth) {
 			depth = rb->get_texture_slice(RB_SCOPE_BUFFERS, RB_TEX_BACK_DEPTH, eye, 0);
 		}
-		RID color = rb->has_taau_output() ? rb->get_taau_output_texture(eye) : rb->get_internal_texture(eye);
+		RID color = (p_color_override.is_valid() && views == 1) ? p_color_override : (p_color_override.is_valid() ? rb->get_texture_slice(SNAME("separate_translucency"), SNAME("composited"), eye, 0) : (rb->has_taau_output() ? rb->get_taau_output_texture(eye) : rb->get_internal_texture(eye)));
 		RD::Uniform params(RD::UNIFORM_TYPE_UNIFORM_BUFFER, 0, view->uniforms[eye]);
 		dispatch(FLATTEN, sets->get_cache(msaa ? msaa_kernel : kernels[FLATTEN], 0, params,
 								  sample(1, rb->get_velocity_buffer(msaa, eye)), sample(2, depth), image(3, flat)), size, 0, msaa);

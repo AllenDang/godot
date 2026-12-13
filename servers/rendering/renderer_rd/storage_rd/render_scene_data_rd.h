@@ -88,6 +88,7 @@ public:
 
 	float time;
 	float time_step;
+	float prev_time_step = 0.0f;
 
 	virtual Transform3D get_cam_transform() const override;
 	virtual Projection get_cam_projection() const override;

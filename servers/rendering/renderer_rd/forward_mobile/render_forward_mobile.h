@@ -241,7 +241,8 @@ private:
 			uint32_t spot_lights[2]; // Packed spot lights.
 			uint32_t area_lights[2]; // Packed area lights.
 			uint32_t decals[2]; // Packed spot lights.
-			uint32_t padding[2];
+			float material_reactive;
+			uint32_t padding;
 #ifdef REAL_T_IS_DOUBLE
 			float model_precision[4];
 			float prev_model_precision[4];

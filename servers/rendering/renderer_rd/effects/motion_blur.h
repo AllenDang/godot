@@ -25,7 +25,7 @@ class MotionBlur {
 public:
 	MotionBlur();
 	~MotionBlur();
-	RID process(const Ref<RenderSceneBuffersRD> &rb, const RenderSceneDataRD &scene, const RendererEnvironmentStorage::MotionBlurSettings &settings, Size2i size, double dt);
+	RID process(const Ref<RenderSceneBuffersRD> &rb, const RenderSceneDataRD &scene, const RendererEnvironmentStorage::MotionBlurSettings &settings, Size2i size, double dt, RID p_color_override = RID());
 	static RID output_slice(const Ref<RenderSceneBuffersRD> &rb, uint32_t eye);
 };
 } //namespace RendererRD

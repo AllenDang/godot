@@ -164,6 +164,8 @@ layout(location = 14) out vec2 point_coord_interp;
 
 invariant gl_Position;
 
+float scene_time;
+
 #GLOBALS
 
 #define scene_data scene_data_block.data
@@ -263,7 +265,9 @@ void vertex_shader(in vec3 vertex,
 		in mat3x4 in_inv_view_matrix,
 		in vec2 viewport_size,
 		in uint scene_directional_light_count,
+		in float p_scene_time,
 		out vec4 screen_position_output) {
+	scene_time = p_scene_time;
 	vec4 instance_custom = vec4(0.0);
 #ifdef ANGE_SHADOW_DEPTH_ONLY
 	vec3 vertex_interp;
@@ -695,6 +699,7 @@ void main() {
 			scene_data_block.prev_data.inv_view_matrix,
 			scene_data_block.prev_data.viewport_size,
 			scene_data_block.prev_data.directional_light_count,
+			scene_data_block.prev_data.time,
 			prev_screen_position);
 #else
 	vec4 screen_position;
@@ -755,6 +760,7 @@ void main() {
 			scene_data_block.data.inv_view_matrix,
 			scene_data_block.data.viewport_size,
 			scene_data_block.data.directional_light_count,
+			scene_data_block.data.time,
 			screen_position);
 }
 
@@ -932,6 +938,8 @@ layout(set = MATERIAL_UNIFORM_SET, binding = 0, std140) uniform MaterialUniforms
 /* clang-format on */
 #endif
 
+float scene_time;
+
 #GLOBALS
 
 #define scene_data scene_data_block.data
@@ -960,7 +968,7 @@ layout(location = 1) out vec4 rsm_normal_out;
 
 layout(location = 0) out vec4 frag_color;
 #ifdef WRITE_REACTIVE
-layout(location = 1) out float reactive_coverage;
+layout(location = 1) out vec2 reactive_coverage;
 #endif
 layout(location = 1) out vec4 gbuf0_out;
 layout(location = 2) out vec4 gbuf1_out;
@@ -971,7 +979,10 @@ layout(location = 4) out float gbuf_depth_out;
 
 layout(location = 0) out vec4 frag_color;
 #ifdef WRITE_REACTIVE
-layout(location = 1) out float reactive_coverage;
+layout(location = 1) out vec2 reactive_coverage;
+#endif
+#ifdef SEPARATE_TRANSLUCENCY
+layout(location = 1) out vec4 trans_modulate;
 #endif
 #ifdef WRITE_FOG_MASK
 layout(location = 1) out float fog_eligibility;
@@ -1054,6 +1065,7 @@ hvec4 fog_process(vec3 vertex) {
 #endif
 
 void main() {
+	scene_time = scene_data_block.data.time;
 #ifndef ANGE_SHADOW_DEPTH_ONLY
 #ifdef UBERSHADER
 	bool front_facing = gl_FrontFacing;
@@ -1575,8 +1587,9 @@ void main() {
 	}
 #endif
 	frag_color = vec4(unshaded_rgb / float(sc_luminance_multiplier()), float(alpha));
-	#ifdef WRITE_REACTIVE
-	reactive_coverage = clamp(float(alpha),0.0,1.0);
+#ifdef WRITE_REACTIVE
+	float mat_r_u = instances.data[draw_call.instance_index].material_reactive;
+	reactive_coverage = vec2(mat_r_u >= 0.0 ? clamp(mat_r_u, 0.0, 1.0) : clamp(float(alpha), 0.0, 1.0), 0.0);
 #endif
 	frag_color.rgb = clamp(frag_color.rgb * view_pre_exposure(int(ViewIndex)), vec3(0.0), vec3(65000.0));
 	gbuf0_out = vec4(0.0, 0.0, 0.0, float(roughness));
@@ -1612,8 +1625,9 @@ void main() {
 	}
 #endif
 	frag_color = vec4(exposed_em / float(sc_luminance_multiplier()), float(alpha));
-	#ifdef WRITE_REACTIVE
-	reactive_coverage = clamp(float(alpha),0.0,1.0);
+#ifdef WRITE_REACTIVE
+	float mat_r_g = instances.data[draw_call.instance_index].material_reactive;
+	reactive_coverage = vec2(mat_r_g >= 0.0 ? clamp(mat_r_g, 0.0, 1.0) : clamp(float(alpha), 0.0, 1.0), 0.0);
 #endif
 	frag_color.rgb = clamp(frag_color.rgb * view_pre_exposure(int(ViewIndex)), vec3(0.0), vec3(65000.0));
 
@@ -2194,8 +2208,23 @@ void main() {
 #endif
 #endif
 	frag_color = vec4(out_color);
-	#ifdef WRITE_REACTIVE
-	reactive_coverage = clamp(float(alpha),0.0,1.0);
+#ifdef WRITE_REACTIVE
+	float mat_reactive = instances.data[draw_call.instance_index].material_reactive;
+	float reactive_r = mat_reactive >= 0.0 ? clamp(mat_reactive, 0.0, 1.0) : clamp(float(alpha), 0.0, 1.0);
+	float shading_change = 0.0;
+#if !defined(MODE_UNSHADED) && defined(NORMAL_USED) && defined(ANGE_FRAG_NEEDS_VIEW)
+	{
+		float gloss = 1.0 - clamp(float(roughness), 0.0, 1.0);
+		vec3 n_v = normalize(vec3(normal));
+		float n_curv = length(dFdx(n_v)) + length(dFdy(n_v));
+		float fresnel = pow(1.0 - clamp(dot(n_v, vec3(view)), 0.0, 1.0), 4.0);
+		shading_change = gloss * gloss * clamp(4.0 * n_curv + fresnel, 0.0, 1.0);
+	}
+#endif
+	reactive_coverage = vec2(reactive_r, shading_change);
+#endif
+#ifdef SEPARATE_TRANSLUCENCY
+	trans_modulate = vec4(1.0 - clamp(float(alpha), 0.0, 1.0));
 #endif
 	frag_color.rgb = clamp(frag_color.rgb * view_pre_exposure(int(ViewIndex)), vec3(0.0), vec3(65000.0));
 	if (bool(scene_data.flags & SCENE_DATA_FLAGS_IN_REFLECTION_PROBE)) {

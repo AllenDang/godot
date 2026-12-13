@@ -26,6 +26,7 @@ public:
 		Vector2 jitter, previous_jitter_uv;
 		Projection reprojection, projection, previous_projection;
 		float near_z, far_z;
+		float fovy = 0.0f, delta_time = 1.0f / 60.0f, sharpness = 0.0f;
 		bool reset, orthogonal, static_motion;
 	};
 	// The adapter owns the target HDR image until reconfigure/release. The

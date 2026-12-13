@@ -21,6 +21,28 @@ layout(location = 0) out vec4 resolved;
 layout(set = 0, binding = 6) uniform sampler2D prev_depth_vel;
 layout(location = 1) out vec4 depth_vel;
 
+// Sub-pixel thin-feature ridge detector (opposing 1D luminance gradient lock).
+float thin_feature_lock(vec3 c_m, vec3 c_l, vec3 c_r, vec3 c_u, vec3 c_d) {
+	float lm = c_m.x;
+	float ridge_h = max(0.0, min(lm - c_l.x, lm - c_r.x)) + max(0.0, min(c_l.x - lm, c_r.x - lm));
+	float ridge_v = max(0.0, min(lm - c_u.x, lm - c_d.x)) + max(0.0, min(c_u.x - lm, c_d.x - lm));
+	return smoothstep(0.04, 0.18, max(ridge_h, ridge_v) / max(lm, 0.08));
+}
+
+float linear_depth_at(ivec2 tap, ivec2 size) {
+	float z = finite_value(texelFetch(depth, tap, 0).r);
+	vec2 tap_uv = (vec2(tap) + 0.5 + params.jitter) / vec2(size);
+	vec4 view = params.inverse_projection * vec4(2.0 * tap_uv - 1.0, z, 1.0);
+	return clamp(finite_value(-view.z / max(view.w, 1e-8)), 0.0, 65000.0);
+}
+
+vec3 unpack_oct_normal(vec2 f) {
+	f = f * 2.0 - 1.0;
+	vec3 n = vec3(f, 1.0 - abs(f.x) - abs(f.y));
+	n.xy -= sign(n.xy) * max(-n.z, 0.0);
+	return normalize(n);
+}
+
 void main() {
 	ivec2 size = textureSize(color, 0);
 	vec2 q = uv * vec2(size) - params.jitter;
@@ -31,11 +53,13 @@ void main() {
 	float mass = 0.0;
 	vec3 mu = vec3(0.0), m2 = vec3(0.0);
 	float weight = 0.0;
+	vec3 y_taps[9];
 	for (int i = 0; i < 9; ++i) {
 		ivec2 tap = center + ivec2(i % 3 - 1, i / 3 - 1);
 		vec2 d = vec2(tap) + 0.5 - q;
 		vec3 c = finite_hdr(texelFetch(color, clamp(tap, ivec2(0), size - 1), 0).rgb);
 		vec3 y = to_perceptual(ycocg(c));
+		y_taps[i] = y;
 		float r2 = dot(d, d);
 		float sharp = exp(-4.5 * r2) * step(r2, 1.05 * 1.05);
 		sum += sharp * y;
@@ -57,22 +81,64 @@ void main() {
 	Geometry g = geometry_at(center);
 	depth_vel = vec4(g.linear_z, g.motion, mu.x);
 	vec2 old_uv = uv + g.motion;
-	float coverage = clamp(finite_value(textureLod(reactive, q / vec2(size), 0.0).r), 0.0, 1.0);
+	vec2 rm_raw = textureLod(reactive, q / vec2(size), 0.0).rg;
+	float coverage = clamp(finite_value(rm_raw.r), 0.0, 1.0);
+	float shading_change = clamp(finite_value(rm_raw.g), 0.0, 1.0);
+	if (params.has_normals != 0u) {
+		ivec2 c_ip = clamp(center, ivec2(0), size - 1);
+		vec4 nr_c = texelFetch(normal_roughness, c_ip, 0);
+		if (nr_c.a > 0.0) {
+			vec3 n_c = unpack_oct_normal(nr_c.xy);
+			vec4 nr_r = texelFetch(normal_roughness, clamp(c_ip + ivec2(1, 0), ivec2(0), size - 1), 0);
+			vec4 nr_d = texelFetch(normal_roughness, clamp(c_ip + ivec2(0, 1), ivec2(0), size - 1), 0);
+			float curv = 0.0;
+			if (nr_r.a > 0.0) {
+				curv += length(n_c - unpack_oct_normal(nr_r.xy));
+			}
+			if (nr_d.a > 0.0) {
+				curv += length(n_c - unpack_oct_normal(nr_d.xy));
+			}
+			float gloss = 1.0 - clamp(nr_c.b, 0.0, 1.0);
+			float fresnel = pow(1.0 - clamp(g.guard, 0.0, 1.0), 4.0);
+			float opaque_sc = gloss * gloss * clamp(4.0 * curv + fresnel, 0.0, 1.0);
+			shading_change = max(shading_change, opaque_sc);
+		}
+	}
 	float confidence = 0.0;
 	if (params.reset == 0u && inside(old_uv) && g.expected_z >= 0.0 && coverage <= 0.85) {
 		vec3 old = textureLod(prev_depth_vel, old_uv, 0.0).xyz;
 		float error = abs(g.expected_z - old.x) / max(g.expected_z, 0.01);
 		float divergence = length((g.motion - old.yz) * params.target_size);
 		if (error <= 0.035 + 0.08 * (1.0 - g.guard) && divergence <= 2.5) {
-			confidence = 1.0 - 0.85 * coverage;
+			confidence = (1.0 - 0.85 * coverage) * (1.0 - 0.55 * shading_change);
 		}
 	}
+	// 3x3 Bilateral depth-aware spatial inpainting on geometric disocclusion (removes 1-frame stair-stepping).
+	if (confidence < 0.05 && coverage <= 0.5) {
+		vec3 inpaint_sum = vec3(0.0);
+		float inpaint_w = 0.0;
+		for (int i = 0; i < 9; ++i) {
+			ivec2 tap = clamp(center + ivec2(i % 3 - 1, i / 3 - 1), ivec2(0), size - 1);
+			float dz = abs(linear_depth_at(tap, size) - g.linear_z) / max(g.linear_z, 0.05);
+			vec2 td = vec2(tap) + 0.5 - q;
+			float w = exp(-2.0 * dot(td, td)) * step(dz, 0.05);
+			inpaint_sum += y_taps[i] * w;
+			inpaint_w += w;
+		}
+		if (inpaint_w > 1e-4) {
+			current = inpaint_sum / inpaint_w;
+		}
+	}
+	float thin_lock = thin_feature_lock(y_taps[4], y_taps[3], y_taps[5], y_taps[1], y_taps[7]);
 	float speed = length(g.motion * params.target_size);
 	float gamma = mix(1.35, 0.85, smoothstep(0.0, 1.5, speed)) +
-			0.45 * pow(1.0 - g.roughness, 2.0) * step(speed, 0.5);
+			0.45 * pow(1.0 - g.roughness, 2.0) * step(speed, 0.5) +
+			0.35 * thin_lock * (1.0 - coverage) * step(speed, 1.25);
+	gamma *= mix(1.0, 0.72, shading_change);
 	float d_min = clamp(length(floor(q) + 0.5 - q), 0.0, 0.75);
 	float proximity = mix(0.25, 1.0, exp(-3.5 * d_min * d_min));
-	resolved = accumulate_history(old_uv, current, mu, gamma * sigma, confidence, 0.04, proximity);
+	float alpha_min = mix(0.04, 0.02, thin_lock * (1.0 - coverage) * step(speed, 0.75));
+	resolved = accumulate_history(old_uv, current, mu, gamma * sigma, confidence, alpha_min, proximity);
 }
 #else
 layout(set = 0, binding = 1) uniform sampler2D history_color;
@@ -146,7 +212,9 @@ layout(location=0) out vec4 motion;
 layout(set=0,binding=0) uniform sampler2D color;
 #ifdef NATIVE_CONVERT
 layout(set=0,binding=3) uniform sampler2D shading_exposure;
+layout(set=0,binding=4) uniform sampler2D reactive_in;
 layout(location=1) out vec4 radiance;
+layout(location=2) out float reactive_out;
 #else
 layout(set=0,binding=3) uniform sampler2D old_depth;
 layout(location=1) out vec4 mean_color;
@@ -190,6 +258,8 @@ void main() {
 	float P = texelFetch(shading_exposure, ivec2(0), 0).r;
 	radiance = texelFetch(color, p, 0);
 	radiance.rgb = finite_hdr(radiance.rgb / max(P, 1e-6));
+	vec2 rm = texelFetch(reactive_in, p, 0).rg;
+	reactive_out = clamp(max(rm.r, rm.g * 0.65), 0.0, 1.0);
 #else
 	vec2 old_uv=unjittered+v+params.previous_jitter;
 	float expected=linear_z(clamp(ndc.z,0.0,1.0));
