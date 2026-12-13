@@ -76,7 +76,7 @@ float eval_tile_local_fog_transmittance(uvec2 pixel, uvec2 grid, vec4 depth_para
 #endif
 			for (int i = 0; i < steps; ++i) {
 				float phase = fract(jitter + float(i) * 0.618034);
-				float t = hit.x + (float(i) + mix(0.36, 0.64, phase)) * ds;
+				float t = hit.x + (float(i) + mix(0.42, 0.58, phase)) * ds;
 				vec3 world = origin.xyz + ray * t;
 				vec3 pos = origin_view + view_ray * t;
 				float sigma = lfv_density(o+d*t,world,box,terrain,medium,softness,base,rect,heights.xy);
