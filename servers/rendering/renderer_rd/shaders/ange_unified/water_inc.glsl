@@ -15,47 +15,71 @@ vec4 water_opaque_hit(vec2 uv) {
 	return vec4(hit.xyz / hit.w, 1.0);
 }
 
-vec3 water_unproject_linear(vec2 uv, float axial_depth) {
-	float clip_w = projection_matrix[3][3] - axial_depth * projection_matrix[2][3];
-	float clip_z = projection_matrix[3][2] - axial_depth * projection_matrix[2][2];
-	return (inv_projection_matrix * vec4((uv * 2.0 - 1.0) * clip_w, clip_z, clip_w)).xyz;
+#ifndef MODE_WATER_SUBPASS
+// All channels share one validated full-resolution bilinear footprint. On
+// disocclusion retain the unshifted radiance, never a scalar transmission.
+vec3 water_scene_rgb(vec2 uv) {
+	return textureLod(sampler2D(water_scene_color_full, SAMPLER_LINEAR_CLAMP), uv, 0.0).rgb;
 }
 
-// Validate all four taps that contribute to the filtered opaque color. A
-// foreground leaf in just one tap must invalidate the reconstruction.
-vec4 water_refracted(vec3 surface, vec3 geo_n, vec3 n, vec3 view, vec3 hit) {
-	float distance_m = length(hit - surface);
-	float blend = smoothstep(0.05, 0.35, distance_m) * (1.0 - smoothstep(mix(35.0, 18.0, step(3.0, ange_unified.water_budget.y)), mix(60.0, 32.0, step(3.0, ange_unified.water_budget.y)), length(surface)));
-	if (blend == 0.0) return vec4(0.0);
-	vec3 ray = refract(-view, n, 1.0 / 1.333);
-	if (ray.z >= -0.001) return vec4(0.0);
-	vec2 uv = water_project(surface + ray * ((hit.z - surface.z) / ray.z));
-	ivec2 size = textureSize(sampler2D(water_hiz, SAMPLER_NEAREST_CLAMP), 0);
+vec3 water_refracted(vec2 screen_uv, vec3 surface, vec3 geo_n, vec3 n, vec3 view, vec4 hit) {
+	if (hit.w == 0.0) return water_scene_rgb(screen_uv);
+	float distance_m = length(hit.xyz - surface);
+	float blend = smoothstep(0.015, 0.18, distance_m);
+	if (ange_unified.water_budget.y >= 3.0) blend *= 1.0 - smoothstep(18.0, 32.0, length(surface));
+	if (blend <= 0.0) return water_scene_rgb(screen_uv);
+
+	// Anchor the bend at the opaque hit. Only the wave perturbation gets
+	// the longer lever arm, even when a refracted ray is parallel to the screen.
+	vec3 base_ray = refract(-view, geo_n, 1.0 / 1.333);
+	vec3 wave_ray = refract(-view, n, 1.0 / 1.333);
+	if (dot(base_ray, base_ray) < 0.5 || dot(wave_ray, wave_ray) < 0.5) return water_scene_rgb(screen_uv);
+	vec3 disp = (base_ray + view) * min(distance_m, 0.24)
+			+ (wave_ray - base_ray) * min(distance_m, 1.35);
+	if (hit.z + disp.z >= -1e-4) return water_scene_rgb(screen_uv);
+	vec2 raw_uv = water_project(hit.xyz + disp);
+	vec2 delta = raw_uv - screen_uv;
+	delta /= 1.0 + length(delta) / 0.045;
+	vec2 uv = screen_uv + delta;
+	ivec2 size = textureSize(sampler2D(water_scene_color_full, SAMPLER_LINEAR_CLAMP), 0);
 	ivec2 base = ivec2(floor(uv * vec2(size) - 0.5));
-	if (any(lessThan(base, ivec2(0))) || any(greaterThanEqual(base + 1, size))) return vec4(0.0);
-	float valid = 1.0;
-	for (int i = 0; i < 4; ++i) {
-		ivec2 tap = base + ivec2(i & 1, i >> 1);
-		float depth = texelFetch(sampler2D(water_hiz, SAMPLER_NEAREST_CLAMP), tap, 0).r;
-		vec3 position = water_unproject_linear((vec2(tap) + 0.5) / vec2(size), depth);
-		float below = dot(surface - position, geo_n);
-		valid = min(valid, smoothstep(0.005, 0.08, below) * float(depth < 1e6));
-	}
+	if (any(lessThan(base, ivec2(0))) || any(greaterThanEqual(base + 1, size))) return water_scene_rgb(screen_uv);
+	vec2 pixel = 1.0 / vec2(size);
+	// Gather order is (01,11,10,00). Project the plane once into clip
+	// space and evaluate its signed distance for all four opaque taps.
+	vec4 z = textureGather(sampler2D(water_opaque_depth, SAMPLER_NEAREST_CLAMP), uv, 0);
+	if (any(lessThanEqual(z, vec4(0.0)))) return water_scene_rgb(screen_uv);
+	vec4 plane = transpose(inv_projection_matrix) * vec4(-geo_n, dot(surface, geo_n));
+	vec2 corner = (vec2(base) + 0.5) * pixel * 2.0 - 1.0;
+	vec2 plane_step = 2.0 * pixel * plane.xy;
+	vec4 heights = dot(corner, plane.xy) + plane.w + plane.z * z + vec4(plane_step.y, plane_step.x + plane_step.y, plane_step.x, 0.0);
+	heights /= z * inv_projection_matrix[2].w + inv_projection_matrix[3].w;
+	float below = min(min(heights.x, heights.y), min(heights.z, heights.w));
+	blend *= smoothstep(0.002, 0.045, below);
+	// A submerged hull can pass the plane test. Require both a large
+	// absolute jump and a shallow relative depth to reject its footprint.
+	float hit_depth = dot(surface - hit.xyz, geo_n);
+	float jump = hit_depth - below;
+	float shallow = 1.0 - smoothstep(0.30, 0.55, below / max(hit_depth, 0.05));
+	blend *= 1.0 - smoothstep(0.28, 0.70, jump) * shallow;
 	vec2 edge = min(uv, 1.0 - uv) * vec2(size);
-	blend *= valid * smoothstep(1.0, 3.0, min(edge.x, edge.y));
-	if (blend <= 0.0) return vec4(0.0);
-	vec3 color = textureLod(sampler2D(water_radiance, SAMPLER_LINEAR_CLAMP), uv, 0.0).rgb;
+	blend *= smoothstep(1.0, 3.0, min(edge.x, edge.y));
+	if (blend <= 0.0) return water_scene_rgb(screen_uv);
+	vec2 lo = (vec2(base) + 0.5) * pixel;
+	vec2 hi = lo + pixel;
+	// Broaden the bilinear kernel slightly with optical path length.
+	uv = mix(uv, (lo + hi) * 0.5, 0.24 * smoothstep(0.6, 6.0, distance_m));
+	vec3 color = water_scene_rgb(uv);
 	if ((uint(ange_unified.water_tier_flags.y) & 1u) != 0u) {
-		vec2 offset = uv - water_project(surface);
+		vec2 offset = uv - screen_uv;
 		vec2 prism = offset / max(length(offset), 0.0022) * (0.0022 * clamp(distance_m * 0.45, 0.0, 1.0));
-		// Keep both footprints inside the four validated opaque taps.
-		vec2 lo = (vec2(base) + 0.5) / vec2(size);
-		vec2 hi = lo + 1.0 / vec2(size);
-		color.r = textureLod(sampler2D(water_radiance, SAMPLER_LINEAR_CLAMP), clamp(uv + prism, lo, hi), 0.0).r;
-		color.b = textureLod(sampler2D(water_radiance, SAMPLER_LINEAR_CLAMP), clamp(uv - prism, lo, hi), 0.0).b;
+		color.r = textureLod(sampler2D(water_scene_color_full, SAMPLER_LINEAR_CLAMP), clamp(uv + prism, lo, hi), 0.0).r;
+		color.b = textureLod(sampler2D(water_scene_color_full, SAMPLER_LINEAR_CLAMP), clamp(uv - prism, lo, hi), 0.0).b;
 	}
-	return vec4(color, blend);
+	if (blend < 1.0) color = mix(water_scene_rgb(screen_uv), color, blend);
+	return color;
 }
+#endif
 
 vec4 water_lake_hit(vec2 uv, vec3 world_normal, vec3 surface) {
 	vec2 offset = world_normal.xz * min(0.018, 0.16 / max(1.0, -surface.z));

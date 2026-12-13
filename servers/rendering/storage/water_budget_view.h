@@ -29,6 +29,3 @@ void get_water_ray_controls(RID target, float *controls);
 void bind_water_budget_methods();
 void register_water_budget_target(RID viewport, RID target);
 void invalidate_water_budget_camera(RID target);
-void water_budget_frame_begin();
-void water_budget_frame_end();
-bool request_water_gpu_timing();

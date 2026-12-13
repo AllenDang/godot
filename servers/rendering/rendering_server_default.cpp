@@ -29,7 +29,6 @@
 /**************************************************************************/
 
 #include "rendering_server_default.h"
-#include "storage/water_budget_view.h"
 
 #include "core/object/callable_mp.h"
 #include "core/os/os.h"
@@ -79,7 +78,6 @@ void RenderingServerDefault::_draw(bool p_swap_buffers, double frame_step) {
 	RSG::rasterizer->begin_frame(frame_step);
 
 	TIMESTAMP_BEGIN()
-	water_budget_frame_begin();
 
 	uint64_t time_usec = OS::get_singleton()->get_ticks_usec();
 
@@ -114,7 +112,6 @@ void RenderingServerDefault::_draw(bool p_swap_buffers, double frame_step) {
 	RSG::canvas_render->update();
 
 	GodotProfileZoneGrouped(_profile_zone, "rasterizer->end_frame");
-	water_budget_frame_end();
 	RSG::rasterizer->end_frame(p_swap_buffers);
 
 #ifndef XR_DISABLED

@@ -1231,6 +1231,7 @@ void main() {
 #ifdef SINGLE_LAYER_WATER
 	vec4 water_hit = vec4(0.0);
 	vec3 water_transmission = vec3(0.0);
+	vec3 water_scattering = vec3(0.0);
 #if !defined(MODE_GBUFFER) && !defined(MODE_RSM) && !defined(MODE_RENDER_DEPTH) && !defined(MODE_UNSHADED)
 #ifdef MODE_WATER_PREPASS
 	float opaque_depth = textureLod(sampler2D(water_hiz, SAMPLER_NEAREST_CLAMP), water_project(vertex), 0.0).r;
@@ -1776,9 +1777,16 @@ void main() {
 #if !defined(MODE_RENDER_DEPTH) && !defined(MODE_UNSHADED)
 	vec3 world_pos_fwd = (inv_view_matrix * vec4(vertex, 1.0)).xyz;
 	vec3 world_n_fwd = normalize(mat3(inv_view_matrix) * vec3(normal));
+#ifdef SINGLE_LAYER_WATER
+	// The water column sees a hemisphere about the geometric surface. Keep
+	// the ripple normal for the specular path, including the reflected ray.
+	vec3 ambient_n_fwd = normalize(mat3(inv_view_matrix) * normal_interp);
+#else
+	vec3 ambient_n_fwd = world_n_fwd;
+#endif
 	vec4 rough_surface = vec4(0.0);
 	float material_ao_fwd = float(ao);
-	float capsule_ao_fwd = ange_eval_capsule_ambient_ao(world_pos_fwd, world_n_fwd);
+	float capsule_ao_fwd = ange_eval_capsule_ambient_ao(world_pos_fwd, ambient_n_fwd);
 
 #ifndef AMBIENT_LIGHT_DISABLED
 #ifdef BENT_NORMAL_MAP_USED
@@ -1825,7 +1833,7 @@ void main() {
 		float gi_sky_vis_fwd;
 		float gi_scalar_ao_fwd;
 		vec4 aperture;
-		ange_evaluate_hybrid_gi(world_pos_fwd, world_n_fwd, float(ao), capsule_ao_fwd, vec3(albedo), gi_irr_fwd, gi_bn_fwd, gi_sky_vis_fwd, gi_scalar_ao_fwd, aperture, rough_surface);
+		ange_evaluate_hybrid_gi(world_pos_fwd, ambient_n_fwd, float(ao), capsule_ao_fwd, vec3(albedo), gi_irr_fwd, gi_bn_fwd, gi_sky_vis_fwd, gi_scalar_ao_fwd, aperture, rough_surface);
 		vec3 base_amb_fwd = vec3(0.0);
 		if (bool(scene_data.flags & SCENE_DATA_FLAGS_USE_AMBIENT_LIGHT) && sc_scene_use_ambient_cubemap()) {
 			float bent_hemi_fwd = clamp(gi_bn_fwd.y * 0.5 + 0.5, 0.0, 1.0);
@@ -1861,7 +1869,11 @@ void main() {
 	} else if (bool(scene_data.flags & SCENE_DATA_FLAGS_USE_AMBIENT_LIGHT)) {
 		ambient_light = hvec3(scene_data.ambient_light_color_energy.rgb);
 		if (sc_scene_use_ambient_cubemap()) {
+#ifdef SINGLE_LAYER_WATER
+			vec3 ambient_dir = scene_data.radiance_inverse_xform * normalize(normal_interp);
+#else
 			vec3 ambient_dir = scene_data.radiance_inverse_xform * vec3(indirect_normal);
+#endif
 #ifdef USE_RADIANCE_OCTMAP_ARRAY
 			float ambient_lod = vec3_to_oct_lod(dFdx(ambient_dir), dFdy(ambient_dir), scene_data_block.data.radiance_pixel_size);
 			hvec3 octmap_ambient = hvec3(sample_sky_radiance(ambient_dir, MAX_ROUGHNESS_LOD, ambient_lod).rgb);
@@ -1885,7 +1897,7 @@ void main() {
 		float fade = 1.0 - smoothstep(0.72, 0.94, max(edge.x, max(edge.y, edge.z)));
 		if (fade > 0.0) {
 			vec4 incoming, aperture;
-			ange_sample_voxel_lobes(world_pos_fwd, world_n_fwd, origin, incoming, aperture);
+			ange_sample_voxel_lobes(world_pos_fwd, ambient_n_fwd, origin, incoming, aperture);
 			vec3 irradiance = incoming.rgb * ange_unified.gi_params0.x;
 			if (bool(scene_data.flags & SCENE_DATA_FLAGS_USE_AMBIENT_LIGHT)) {
 				irradiance += 0.96 * aperture.rgb;
@@ -1999,7 +2011,12 @@ void main() {
 		cc_specular_light = hvec3(vec3(cc_specular_light) * (1.0 - local_coat.a) + local_coat.rgb);
 #endif
 	}
+#ifdef SINGLE_LAYER_WATER
+	hvec3 ambient_sky_irradiance = ambient_light;
+	ambient_light = ambient_sky_irradiance * (albedo.rgb + hvec3(water_scattering));
+#else
 	ambient_light *= albedo.rgb;
+#endif
 #endif // !AMBIENT_LIGHT_DISABLED
 
 	ao = mix(half(1.0), ao, ao_light_affect);
@@ -2043,7 +2060,11 @@ void main() {
 		half shadow = half(1.0);
 #ifndef SHADOWS_DISABLED
 		if (directional_lights.data[i].shadow_opacity > 0.001) {
+#ifdef SINGLE_LAYER_WATER
+			float s_pssm = ange_eval_directional_pssm_shadow(i, vertex, normalize(normal_interp), scene_data.taa_frame_count);
+#else
 			float s_pssm = ange_eval_directional_pssm_shadow(i, vertex, vec3(geo_normal), scene_data.taa_frame_count);
+#endif
 			shadow = mix(half(1.0), half(s_pssm), half(directional_lights.data[i].shadow_opacity));
 		}
 #endif
@@ -2318,13 +2339,17 @@ void main() {
 #if defined(SINGLE_LAYER_WATER) && !defined(MODE_UNSHADED)
 	// A dry edge must not occlude particles or become TAA history.
 	if (premul_alpha_highp <= 0.0) discard;
-	if ((draw_call.uv_offset_or_receiver_slot & 3u) != 0u) {
-		if (water_hit.w > 0.0 && dot(water_transmission, vec3(1.0)) > 0.001) {
-			vec4 refracted = water_refracted(vertex, normalize(normal_interp), vec3(normal), vec3(view), water_hit.xyz);
-			frag_color.rgb += premul_alpha_highp * refracted.a * water_transmission * refracted.rgb / float(sc_luminance_multiplier());
-			frag_color.a = mix(frag_color.a, premul_alpha_highp, refracted.a);
+#ifndef MODE_WATER_SUBPASS
+	if ((draw_call.uv_offset_or_receiver_slot & 3u) != 0u && ange_unified.water_reflection_params.x > 0.5) {
+		// The snapshot and frag_color already share attachment exposure. Alpha
+		// represents geometric coverage only, even if the refracted ray escaped.
+		if (any(greaterThan(water_transmission, vec3(0.0)))) {
+			vec3 background = water_refracted(screen_uv, vertex, normalize(normal_interp), vec3(normal), vec3(view), water_hit);
+			frag_color.rgb += premul_alpha_highp * water_transmission * background;
 		}
+		frag_color.a = premul_alpha_highp;
 	}
+#endif
 #endif
 	{
 		// A single nonfinite highlight otherwise contaminates reflection prefiltering

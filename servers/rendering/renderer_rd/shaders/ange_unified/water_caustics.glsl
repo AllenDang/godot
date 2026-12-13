@@ -29,7 +29,9 @@ vec2 projected_offset(vec2 uv) {
 		vec2 band = round(pc.ocean.xy * 6.0);
 		gradient += slope(uv, band, 0.115, 0.0) + slope(uv, band * 2.0 + vec2(-1, 2), 0.065, 1.7);
 	}
-	float ripple = textureLod(detail_atlas, uv + vec2(0.011, -0.015) * pc.time, 1.5).a - 0.5;
+	// The atlas alpha now varies over wind patches. Use the finer, warped
+	// height detail at an integer repeat to retain short, periodic ripples.
+	float ripple = textureLod(detail_atlas, uv * vec2(2.0, 1.0) + vec2(0.011, -0.015) * pc.time, 1.5).r - 0.43;
 	gradient += vec2(0.045, -0.034) * ripple;
 	vec3 n = normalize(vec3(-gradient.x, 1.0, -gradient.y));
 	vec3 ray = refract(-pc.sun_dir, n, 1.0 / 1.333);

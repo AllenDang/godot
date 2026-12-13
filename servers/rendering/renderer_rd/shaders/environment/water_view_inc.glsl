@@ -63,8 +63,18 @@ float camera_water_coverage(float distance_m) {
   float width=max(fwidth(distance_m),.0001);
   return 1.-smoothstep(-width*.5,width*.5,distance_m);
 }
+// Effective path for scene contrast. Preserve the first half metre and
+// reach 10.8 optical metres at 4 m for the clear ocean material.
+float water_optical_path(float path_m) {
+	return path_m + 0.40 * smoothstep(0.50, 1.00, path_m) + 6.40 * smoothstep(2.30, 4.00, path_m);
+}
+
+vec3 water_scene_transmission(vec3 extinction, float path) {
+	return exp(-max(extinction, vec3(0.0)) * water_optical_path(max(path, 0.0)));
+}
+
 vec3 camera_water_transport(vec3 color, vec3 extinction, vec3 source, float path) {
-  vec3 transmission=exp(-max(extinction,vec3(0))*max(path,0.));
+  vec3 transmission=water_scene_transmission(extinction, path);
   return mix(source,color,transmission);
 }
 

@@ -9,11 +9,17 @@ constexpr int reflection = 47;
 constexpr int caustics = 48;
 constexpr int height_grid = 49;
 constexpr int shafts = 50;
+constexpr int scene_color_full = 51;
 constexpr int bounds_offset = 928;
 constexpr int caustic_offset = 944;
 constexpr int reflection_offset = 960;
 constexpr int flags_offset = 976;
 constexpr int ubo_bytes = 992;
+
+// The GPU bracket must belong to one rendered viewport, never the swap interval.
+constexpr double viewport_ms(uint64_t begin_ns, uint64_t end_ns) {
+	return begin_ns && end_ns > begin_ns ? double(end_ns - begin_ns) / 1e6 : 0.0;
+}
 
 constexpr bool reflect(bool pyramid, int tier, uint32_t water_count) {
 	return pyramid && tier >= 1 && water_count > 0;

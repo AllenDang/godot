@@ -6,6 +6,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <vector>
 
 namespace RendererSceneRenderImplementation {
 namespace {
@@ -26,46 +27,45 @@ uint8_t unorm(float v) {
 	return uint8_t(std::clamp(v, 0.f, 1.f) * 255.f + 0.5f);
 }
 
-// Periods are powers of two. Wrap the lattice keys, never the displacements.
-float noise(float u, float v, int nx, int ny) {
-	const int x = int(std::floor(u * nx)), y = int(std::floor(v * ny));
-	const float a = ramp(0, 1, u * nx - x), b = ramp(0, 1, v * ny - y);
-	auto row = [&](int j) {
-		return (1 - a) * random_unit(x & (nx - 1), j & (ny - 1), nx) +
-				a * random_unit((x + 1) & (nx - 1), j & (ny - 1), nx);
-	};
-	return (1 - b) * row(y) + b * row(y + 1);
-}
-
-float foam(float u, float v, int n) {
-	float d1 = 9, d2 = 9;
-	const int x = int(std::floor(u * n)), y = int(std::floor(v * n));
-	for (int j = y - 1; j <= y + 1; ++j) {
-		for (int i = x - 1; i <= x + 1; ++i) {
-			const int a = i & (n - 1), b = j & (n - 1);
-			const float dx = i + 0.15f + 0.7f * random_unit(a, b, 17) - u * n;
-			const float dy = j + 0.15f + 0.7f * random_unit(a, b, 23) - v * n;
-			const float d = dx * dx + dy * dy;
-			d2 = std::min(d2, std::max(d1, d));
-			d1 = std::min(d1, d);
-		}
-	}
-	return 1 - ramp(0.02f, 0.20f, std::sqrt(d2) - std::sqrt(d1));
-}
-
 void bake_detail(uint8_t *dst) {
+	// Share a periodic lattice across octaves. Only the lattice is hashed,
+	// not the four corners of every warped sample at every output texel.
+	std::vector<float> lattice(256 * 256);
+	for (int i = 0; i < 256 * 256; ++i) {
+		lattice[i] = random_unit(i & 255, i >> 8, 71);
+	}
+	auto noise = [&](float u, float v, int nx, int ny) {
+		const float x = u * nx, y = v * ny;
+		const int i = int(std::floor(x)), j = int(std::floor(y));
+		const float a = ramp(0, 1, x - i), b = ramp(0, 1, y - j);
+		const int left = i & (nx - 1), right = (i + 1) & (nx - 1);
+		auto row = [&](int k) {
+			const float *p = lattice.data() + (k & (ny - 1)) * 256;
+			return (1 - a) * p[left] + a * p[right];
+		};
+		return (1 - b) * row(j) + b * row(j + 1);
+	};
 	for (int y = 0; y < 512; ++y) {
 		for (int x = 0; x < 512; ++x) {
 			const float u = (x + .5f) / 512, v = (y + .5f) / 512;
-			const float warp = noise(u, v, 16, 16) - .5f;
-			const float cloud = noise(u + .09f * warp, v, 8, 8) * .55f +
-					noise(u, v, 32, 32) * .3f + noise(u, v, 64, 64) * .15f;
-			const float strand = u + .015f * noise(u, v, 16, 4);
-			const float flow = .6f * noise(strand, v, 128, 4) + .4f * noise(strand, v, 256, 16);
-			*dst++ = unorm(foam(u, v, 32) + foam(u, v, 64) * cloud);
-			*dst++ = unorm(ramp(.16f, .84f, cloud));
-			*dst++ = unorm(ramp(.26f, .76f, flow));
-			*dst++ = unorm(ramp(.15f, .85f, noise(u + .035f * warp, v, 256, 64)));
+			const float a = noise(u, v, 4, 4);
+			const float b = noise(v + .31f, u, 8, 8);
+			const float c = noise(u + .08f * b, v + .06f * a, 16, 16);
+			const float s = u + .085f * b + .033f * c;
+			const float t = v + .11f * a + .023f * noise(v, u, 32, 32);
+			const float clusters = noise(s, t, 32, 32);
+			const float strands = noise(t, s, 64, 64);
+			const float pores = noise(s, t, 128, 128);
+			const float mist = noise(t, s, 256, 256);
+			const float density = .44f * clusters + .28f * strands + .18f * pores + .10f * mist;
+			const float holes = ramp(.56f, .84f, .7f * pores + .3f * mist);
+			const float filament = u + .013f * noise(u, v, 16, 4);
+			const float flow = .41f * noise(filament, v, 64, 4) + .34f * noise(filament, v, 128, 8) +
+					.25f * noise(filament, v, 256, 16);
+			*dst++ = unorm(ramp(.24f, .75f, density) * (1.f - .94f * holes));
+			*dst++ = unorm(ramp(.23f, .79f, .50f * c + .29f * strands + .21f * mist));
+			*dst++ = unorm(ramp(.25f, .75f, flow));
+			*dst++ = unorm(ramp(.19f, .81f, .57f * a + .30f * b + .13f * c));
 		}
 	}
 }

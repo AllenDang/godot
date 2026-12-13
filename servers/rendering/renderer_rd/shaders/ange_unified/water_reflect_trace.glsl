@@ -113,7 +113,7 @@ vec4 water_trace(vec3 surface, vec3 bias, vec3 direction, float roughness, int s
 			hit_dist = length(bias + direction * travel);
 			vec2 edge = min(uv, 1.0 - uv);
 			float confidence = smoothstep(0.0, 0.07, min(edge.x, edge.y)) * (1.0 - smoothstep(0.0, thickness, error));
-			vec3 color = textureLod(water_radiance, uv, roughness * float(levels - 1)).rgb;
+			vec3 color = textureLod(water_radiance, uv, roughness < 0.08 ? 0.0 : roughness * float(levels - 1)).rgb;
 			return vec4(color, confidence);
 		}
 		t = exit_t;
@@ -204,7 +204,7 @@ vec3 water_hardware_hit(vec3 origin, vec3 ray, float roughness, out float distan
 		vec2 uv = water_project(view);
 		if (all(greaterThan(uv, vec2(0.0))) && all(lessThan(uv, vec2(1.0))) &&
 				abs(textureLod(water_hiz, uv, 0.0).r + view.z) < clamp(-view.z * 0.02, 0.025, 0.2)) {
-			return textureLod(water_radiance, uv, roughness * float(textureQueryLevels(water_radiance) - 1)).rgb;
+			return textureLod(water_radiance, uv, roughness < 0.08 ? 0.0 : roughness * float(textureQueryLevels(water_radiance) - 1)).rgb;
 		}
 	}
 	InstanceRTData material = rt_instances.data[rayQueryGetIntersectionInstanceCustomIndexEXT(query, true)];

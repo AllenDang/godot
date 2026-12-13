@@ -16,7 +16,7 @@ CameraWaterTransport camera_water_transport_for(vec3 vertex, bool receive_air_fo
 	float distance_m = max((ortho ? -vertex.z : length(vertex)) - near_distance, 0.0);
 	float up = dot(scene_data.inv_view_matrix[1].xyz, ray);
 	float wet_length = up > 0.0 ? min(distance_m, max(-d, 0.0) / up) : distance_m;
-	vec3 wet_T = exp(-ange_unified.water_extinction.rgb * wet_length);
+	vec3 wet_T = water_scene_transmission(ange_unified.water_extinction.rgb, wet_length);
 	vec4 air = vec4(0.0, 0.0, 0.0, 1.0);
 #if !defined(FOG_DISABLED) && (defined(TILE_NATIVE_FOG) || (!defined(ANGE_TILE_LIGHTING_PASS) && !defined(MODE_RENDER_DEPTH) && !defined(MODE_RSM)))
 	float air_length = distance_m - wet_length;

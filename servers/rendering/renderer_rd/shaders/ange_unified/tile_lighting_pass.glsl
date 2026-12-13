@@ -533,11 +533,8 @@ void main() {
 		world_pos = ange_inv_view_point(vertex);
 		have_world_pos = true;
 		water_y = water_receiver_heights(world_pos.xz);
-		if (water_y.x > -1e4 && water_y.y > water_y.x && world_pos.y < water_y.y) {
-			float wetness = smoothstep(water_y.x - 0.15, water_y.x - 0.06, world_pos.y)
-					* (1.0 - smoothstep(water_y.x, water_y.y, world_pos.y));
-			albedo *= mix(1.0, 0.55, wetness);
-			roughness = mix(roughness, 0.08, wetness * 0.85);
+		if (water_y.x > -1e4 && water_y.y > water_y.x && world_pos.y > water_y.x - 0.15 && world_pos.y < water_y.y + 0.18) {
+			water_wet_material(world_pos, ange_inv_view_dir(geo_N), water_y, albedo, roughness);
 		}
 	}
 	float dielectric_f0 = 0.16 * specular * specular;

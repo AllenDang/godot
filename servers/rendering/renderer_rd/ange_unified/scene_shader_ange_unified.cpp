@@ -703,6 +703,7 @@ void SceneShaderAngeUnified::init(const String p_defines) {
 		actions.renames["WATER_SUN_XZ"] = "ange_unified.water_ray_controls.zw";
 		actions.renames["WATER_BUDGET"] = "ange_unified.water_budget";
 		actions.renames["WATER_TRANSMISSION"] = "water_transmission";
+		actions.renames["WATER_SCATTERING"] = "water_scattering";
 		actions.renames["TIME"] = "scene_data_block.data.time";
 		actions.renames["EXPOSURE"] = "(1.0 / scene_data_block.data.emissive_exposure_normalization)";
 		actions.renames["PI"] = String::num(Math::PI);

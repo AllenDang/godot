@@ -3,17 +3,11 @@
 #include "core/object/class_db.h"
 #include "core/os/mutex.h"
 #include "core/templates/hash_map.h"
-#include "servers/rendering/rendering_server_globals.h"
-#include "servers/rendering/storage/utilities.h"
 
 namespace {
 Mutex budget_mutex;
 HashMap<RID, WaterBudgetView *> views;
 HashMap<RID, RID> viewport_targets;
-// Render-thread only, arm the whole-frame bracket on the next frame with water.
-bool requested = false;
-bool recording = false;
-
 WaterBudgetView **lookup(RID viewport) {
 	const RID *target = viewport_targets.getptr(viewport);
 	return target ? views.getptr(*target) : nullptr;
@@ -143,17 +137,4 @@ WaterBudgetGovernor WaterBudgetView::update(RID p_target, double pixels, double 
 	ppr_dispatches = 0;
 	tlas_instances = 0;
 	return governor;
-}
-
-void water_budget_frame_begin() {
-	recording = requested;
-	requested = false;
-	if (recording) RSG::utilities->capture_timestamp(SNAME("Water budget frame begin"));
-}
-void water_budget_frame_end() {
-	if (recording) RSG::utilities->capture_timestamp(SNAME("Water budget frame end"));
-}
-bool request_water_gpu_timing() {
-	requested = true;
-	return recording;
 }

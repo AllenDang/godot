@@ -151,6 +151,7 @@ ShaderTypes::ShaderTypes() {
 	shader_modes[RSE::SHADER_SPATIAL].functions["fragment"].built_ins["ALBEDO"] = ShaderLanguage::TYPE_VEC3;
 	shader_modes[RSE::SHADER_SPATIAL].functions["fragment"].built_ins["WATER_HIT"] = constt(ShaderLanguage::TYPE_VEC4);
 	shader_modes[RSE::SHADER_SPATIAL].functions["fragment"].built_ins["WATER_TRANSMISSION"] = ShaderLanguage::TYPE_VEC3;
+	shader_modes[RSE::SHADER_SPATIAL].functions["fragment"].built_ins["WATER_SCATTERING"] = ShaderLanguage::TYPE_VEC3;
 	shader_modes[RSE::SHADER_SPATIAL].functions["fragment"].built_ins["WATER_ABSORPTION_LUT"] = constt(ShaderLanguage::TYPE_SAMPLER2D);
 	shader_modes[RSE::SHADER_SPATIAL].functions["fragment"].built_ins["WATER_BUDGET"] = constt(ShaderLanguage::TYPE_VEC4);
 	shader_modes[RSE::SHADER_SPATIAL].functions["fragment"].built_ins["WATER_DETAIL_ATLAS"] = constt(ShaderLanguage::TYPE_SAMPLER2D);

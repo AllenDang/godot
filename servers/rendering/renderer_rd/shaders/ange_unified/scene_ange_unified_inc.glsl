@@ -566,6 +566,7 @@ layout(set = 1, binding = 47) uniform texture2D water_reflection_resolved;
 layout(set = 1, binding = 48) uniform texture2D water_caustics_map;
 layout(set = 1, binding = 49) uniform texture2D water_height_grid;
 layout(set = 1, binding = 50) uniform texture2DArray water_shafts;
+layout(set = 1, binding = 51) uniform texture2D water_scene_color_full;
 // The forward, shadow and G-buffer variants share the render-pass layout.
 // Its canonical descriptor set is created from the default G-buffer shader.
 #if !defined(ANGE_TILE_LIGHTING_PASS) || defined(TILE_WORLD_REFLECTIONS_ENABLED)
