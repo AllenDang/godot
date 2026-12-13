@@ -123,10 +123,19 @@ vec4 tent9(sampler2D tex, vec2 uv) {
 // covers a full 4x4 block of source texels.
 layout(constant_id = 0) const bool aligned_4x4 = false;
 vec3 scatter_source(vec3 c) {
-	float peak=max(c.r,max(c.g,c.b));
-	float t=blur.glow_hdr_threshold;
-	float f=t<=0.0 ? 1.0 : blur.glow_hdr_scale>0.0 ? smoothstep(t,t+blur.glow_hdr_scale,peak) : step(t,peak);
-	return min(c*f,vec3(blur.glow_luminance_cap));
+	float peak = max(c.r, max(c.g, c.b));
+	if (peak <= 1e-6) {
+		return vec3(0.0);
+	}
+	float t = blur.glow_hdr_threshold;
+	float ratio = 1.0;
+	if (t > 0.0) {
+		float k = max(blur.glow_hdr_scale, 0.0);
+		float soft = clamp(peak - t + k, 0.0, 2.0 * k);
+		float soft_contrib = k > 1e-5 ? (soft * soft) / (4.0 * k) : 0.0;
+		ratio = max(peak - t, soft_contrib) / peak;
+	}
+	return min(c * ratio, vec3(blur.glow_luminance_cap));
 }
 #endif
 

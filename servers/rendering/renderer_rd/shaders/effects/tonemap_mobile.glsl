@@ -662,8 +662,17 @@ vec3 rcas(vec2 uv, vec3 c) {
 }
 vec3 extracted(vec3 absolute, vec2 uv) {
 	float peak = max(absolute.r, max(absolute.g, absolute.b));
+	if (peak <= 1e-6) {
+		return vec3(0.0);
+	}
 	float t = params.threshold;
-	float weight = t <= 0.0 ? 1.0 : params.knee > 0.0 ? smoothstep(t, t + params.knee, peak) : step(t, peak);
+	float ratio = 1.0;
+	if (t > 0.0) {
+		float knee = max(params.knee, 0.0);
+		float soft = clamp(peak - t + knee, 0.0, 2.0 * knee);
+		float soft_contrib = knee > 1e-5 ? (soft * soft) / (4.0 * knee) : 0.0;
+		ratio = max(peak - t, soft_contrib) / peak;
+	}
 	ivec2 isize = textureSize(footprint_mean, 0).xy;
 	vec3 k;
 	if (use_even_glow_extent) {
@@ -675,7 +684,7 @@ vec3 extracted(vec3 absolute, vec2 uv) {
 		vec2 size = vec2(isize);
 		k = textureLod(footprint_mean, SCENE_UV(footprint_uv(uv, size, size * params.src_pixel_size)), 0.0).rgb;
 	}
-	return min(absolute * weight, vec3(params.cap)) * k;
+	return min(absolute * ratio, vec3(params.cap)) * k;
 }
 vec3 add_lens_effects(vec3 glow, float optical_scale, vec2 uv) {
 	if (use_lens_effects && (params.optics & 4u) != 0u) {
@@ -777,6 +786,7 @@ void main() {
 	// Exposure
 
 	float exposure = params.exposure;
+	float global_exposure = exposure;
 #ifndef SUBPASS
 #ifdef USE_MULTIVIEW
 	int eye = int(ViewIndex);
@@ -785,6 +795,7 @@ void main() {
 #endif
 	vec2 adaptation = texelFetch(u_exposure, ivec3(0, 0, min(eye, textureSize(u_exposure, 0).z - 1)), 0).ag;
 	exposure *= adaptation.x / adaptation.y;
+	global_exposure = exposure;
 	float P = adaptation.y;
 	if (use_local_exposure) {
 		float y = dot(color.rgb, vec3(0.2126, 0.7152, 0.0722)) / P;
@@ -820,7 +831,7 @@ void main() {
 	color.rgb = center * (exposure * params.luminance_multiplier);
 
 	if (use_glow && (!glow_mode_softlight || use_physical_glow)) {
-		float optical_scale = exposure * params.glow_intensity;
+		float optical_scale = global_exposure * params.glow_intensity;
 		if (!use_physical_glow) optical_scale /= max(params.exposure, 1e-8);
 		vec3 glow = optical_bloom(uv_dist);
 		if (use_physical_glow) glow -= P * extracted(unfiltered * params.luminance_multiplier / P, uv_dist);
@@ -860,7 +871,7 @@ void main() {
 		// Apply soft light after tonemapping to mitigate the issue of discontinuity
 		// at 1.0 and higher. This makes the issue only appear with HDR output that
 		// can exceed a 1.0 output value.
-		float optical_scale = params.glow_intensity * exposure / max(params.exposure, 1e-8);
+		float optical_scale = params.glow_intensity * global_exposure / max(params.exposure, 1e-8);
 		vec3 glow = add_lens_effects(optical_bloom(uv_dist)*optical_scale, params.luminance_multiplier*optical_scale, uv_dist);
 		glow = apply_tonemapping(glow);
 		color.rgb = apply_glow(color.rgb, glow, params.white);

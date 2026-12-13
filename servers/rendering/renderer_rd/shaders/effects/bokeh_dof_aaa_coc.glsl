@@ -19,8 +19,9 @@ layout(location = 0) out float full_coc;
 float signed_radius(float z) {
 	if (params.physical != 0u) {
 		float f = params.focal_length_mm;
+		float f_m = f * 0.001;
 		float focus = params.focus_distance_m;
-		return 0.5 * f * f / (max(params.aperture_fstop, 0.5) * max(focus - f * 0.001, 0.01)) *
+		return 0.5 * f * f_m / (max(params.aperture_fstop, 0.5) * max(focus - f_m, 0.01)) *
 				((z - focus) / max(z, 0.05)) * (float(textureSize(source, 0).x) / 36.0);
 	}
 	bool foreground = params.near_enabled != 0u && z < params.near_focus;
