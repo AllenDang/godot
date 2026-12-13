@@ -31,6 +31,8 @@
 #include "aerial_perspective.h"
 
 #include "core/os/os.h"
+#include "servers/rendering/renderer_rd/shaders/directional_cloud_shadow_inc.glsl.gen.h"
+#include "servers/rendering/renderer_rd/storage_rd/render_scene_data_rd.h"
 #include "servers/rendering/renderer_rd/environment/atmosphere_shader_library.h"
 #include "servers/rendering/renderer_rd/storage_rd/material_storage.h"
 #include "servers/rendering/renderer_rd/storage_rd/texture_storage.h"
@@ -63,8 +65,12 @@ layout(std140,set=0,binding=4) uniform ViewParams {
  mat4 inverse_projection; mat4 world_from_view;
  vec4 origin_orthographic; vec4 radiance_scale; vec4 eye_offset;
  vec4 terrain_rect; vec4 terrain_heights;
+ vec4 cloud_control; vec4 cloud_origin;
 } view;
 layout(set=0,binding=5) uniform sampler2D terrain_height;
+layout(set=0,binding=6) uniform sampler2D cloud_plate;
+#define CLOUD_SAMPLE(uv) textureLod(cloud_plate, uv, 0.0)
+#define CLOUD_SIZE textureSize(cloud_plate, 0)
 layout(constant_id=0) const bool has_terrain=false;
 )GLSL";
 const char *AP_MAIN = R"GLSL(
@@ -84,8 +90,9 @@ float terrain_visibility(vec3 world, vec3 sun_dir) {
 }
 void main() {
  ivec2 pixel=ivec2(gl_GlobalInvocationID.xy);
- if(any(greaterThanEqual(pixel,ivec2(32)))) return;
- vec2 ndc=((vec2(pixel)+0.5)/32.0)*2.0-1.0;
+ ivec3 dim=imageSize(ap_volume);
+ if(any(greaterThanEqual(pixel,dim.xy))) return;
+ vec2 ndc=((vec2(pixel)+0.5)/vec2(dim.xy))*2.0-1.0;
  vec4 a=view.inverse_projection*vec4(ndc,1.0,1.0);
  vec4 b=view.inverse_projection*vec4(ndc,0.5,1.0);
  vec3 near_p=a.xyz/a.w;
@@ -114,8 +121,8 @@ void main() {
  imageStore(ap_volume,ivec3(pixel,0),vec4(0.0,0.0,0.0,1.0));
  float start=view.radiance_scale.w*0.001;
  float previous=start;
- for(int z=1;z<16;++z) {
-  float u=float(z)/15.0;
+ for(int z=1;z<dim.z;++z) {
+  float u=float(z)/float(dim.z-1);
   float distance=start+(96.0-start)*u*u;
   float begin=max(previous,enter), end=min(distance,limit);
   float dt=max(0.0,end-begin)*0.5;
@@ -126,12 +133,10 @@ void main() {
    float sun_mu=dot(pos,sun_d)/max(nr,EPS);
    float moon_mu=dot(pos,moon_d)/max(nr,EPS);
    vec3 ext;
-   float visibility=1.0;
-   if(has_terrain && z<=8) {
-    vec3 world=view.origin_orthographic.xyz+mat3(view.world_from_view)*origin_v
-                +ray*((begin+(float(step)+0.5)*dt)*1000.0);
-    visibility=terrain_visibility(world,sun_d);
-   }
+   vec3 world=view.origin_orthographic.xyz+mat3(view.world_from_view)*origin_v
+              +ray*((begin+(float(step)+0.5)*dt)*1000.0);
+   float visibility=(has_terrain && z<=dim.z/2) ? terrain_visibility(world,sun_d) : 1.0;
+   visibility*=unified_plate_transmittance(world,sun_d,view.cloud_control,view.cloud_origin);
    vec3 source=atmosphere_sample_source(nr,alt,sun_mu,moon_mu,phase_s,phase_m,visibility,ext);
    vec3 step_T=exp(-ext*dt);
    L+=T*source*(vec3(1.0)-step_T)/max(ext,vec3(EPS));
@@ -150,6 +155,7 @@ struct ViewUniform {
 	float eye_offset[4];
 	float terrain_rect[4];
 	float terrain_heights[4];
+	float cloud_control[4], cloud_origin[4];
 };
 } //namespace
 
@@ -276,7 +282,7 @@ void AerialPerspective::set_state(RID p_environment, const Dictionary &p_state) 
 	if (incoming_generation.get_type() == Variant::INT && int64_t(incoming_generation) >= 0 && int64_t(incoming_generation) < env.generation) {
 		return;
 	}
-	const String allowed[] = { "version", "generation", "source_generation", "enabled", "source_ready", "medium", "lut", "radiance_scale", "debug_view", "extinction_ratio", "ap_start_m" };
+	const String allowed[] = { "version", "generation", "source_generation", "enabled", "source_ready", "medium", "lut", "radiance_scale", "debug_view", "extinction_ratio", "ap_start_m", "high" };
 	for (const Variant *key = p_state.next(nullptr); key; key = p_state.next(key)) {
 		bool known = false;
 		if (key->get_type() == Variant::STRING || key->get_type() == Variant::STRING_NAME) {
@@ -298,14 +304,16 @@ void AerialPerspective::set_state(RID p_environment, const Dictionary &p_state) 
 		detach(p_environment);
 		env.source.unref();
 		env.enabled = false;
+		env.high = false;
 		env.state = "DISABLED";
 		env.reason = String();
 		env.accepted = p_state.duplicate(true);
 		env.generation = generation;
 		return;
 	}
+	Variant high = p_state.get("high", false);
 	Variant ready = p_state.get("source_ready", Variant());
-	if (ready.get_type() != Variant::BOOL) {
+	if (high.get_type() != Variant::BOOL || ready.get_type() != Variant::BOOL) {
 		fail(env, p_environment, "invalid_source_readiness");
 		return;
 	}
@@ -313,6 +321,7 @@ void AerialPerspective::set_state(RID p_environment, const Dictionary &p_state) 
 		detach(p_environment);
 		env.source.unref();
 		env.enabled = false;
+		env.high = high;
 		env.state = "PENDING";
 		env.reason = "source_not_ready";
 		env.accepted = p_state.duplicate(true);
@@ -366,7 +375,8 @@ void AerialPerspective::set_state(RID p_environment, const Dictionary &p_state) 
 		return;
 	}
 	env.source_generation = sg;
-	bool unchanged = env.enabled && env.generation == int64_t(generation) && env.source == source && env.debug == int64_t(debug) && env.scale == art && env.extinction_and_start == extinction_and_start && memcmp(env.medium, medium.ptr(), sizeof(env.medium)) == 0;
+	bool unchanged = env.enabled && env.high == bool(high) && env.generation == int64_t(generation) && env.source == source && env.debug == int64_t(debug) && env.scale == art && env.extinction_and_start == extinction_and_start && memcmp(env.medium, medium.ptr(), sizeof(env.medium)) == 0;
+	env.high = high;
 	env.source = source;
 	memcpy(env.medium, medium.ptr(), sizeof(env.medium));
 	env.scale = art;
@@ -396,7 +406,7 @@ bool AerialPerspective::initialize() {
 	}
 	RD::ShaderStageSPIRVData stage;
 	stage.shader_stage = RD::SHADER_STAGE_COMPUTE;
-	String compute_source = String(AP_DECLARATIONS) + ATMOSPHERE_SHADER_LIBRARY + AP_MAIN;
+	String compute_source = String(AP_DECLARATIONS) + ATMOSPHERE_SHADER_LIBRARY + directional_cloud_shadow_inc_shader_glsl + AP_MAIN;
 #ifdef DEBUG_ENABLED
 	if (ap_test_failure("shader")) {
 		// This is a real compiler rejection, not a fabricated FAILED status.
@@ -443,6 +453,10 @@ bool AerialPerspective::render_view(const RenderDataRD *p_data, Ref<View> view, 
 		view->free_data();
 		return false;
 	}
+	if (view->high != env->high) {
+		view->free_data();
+		view->high = env->high;
+	}
 	view->environment = p_data->environment;
 	view->probe = p_data->reflection_probe;
 	view->capture_face = p_data->reflection_probe.is_valid() ? p_data->reflection_probe_pass : -1;
@@ -475,15 +489,18 @@ bool AerialPerspective::render_view(const RenderDataRD *p_data, Ref<View> view, 
 		data.terrain_heights[1] = heights.y;
 		data.terrain_heights[2] = 0.03125f / MAX(rect.z, rect.w);
 	}
-	const uint64_t terrain_id = has_terrain ? terrain.get_id() : 0;
+	const RID cloud = RenderSceneDataRD::cloud_plate_resources(p_data->environment, data.cloud_control, data.cloud_origin);
+	const uint64_t receivers[] = { has_terrain ? terrain.get_id() : 0, cloud.get_id() };
 	const Size2i internal = p_data->render_buffers->get_internal_size(), target = p_data->render_buffers->get_target_size();
 	int32_t dimensions[] = { internal.x, internal.y, target.x, target.y, int32_t(p_data->reflection_probe_pass) };
 	PackedByteArray key;
-	key.resize(sizeof(data) + sizeof(dimensions) + sizeof(terrain_id));
-	memcpy(key.ptrw() + sizeof(data) + sizeof(dimensions), &terrain_id, sizeof(terrain_id));
+	key.resize(sizeof(data) + sizeof(dimensions) + sizeof(receivers));
+	memcpy(key.ptrw() + sizeof(data) + sizeof(dimensions), receivers, sizeof(receivers));
 	memcpy(key.ptrw(), &data, sizeof(data));
 	memcpy(key.ptrw() + sizeof(data), dimensions, sizeof(dimensions));
-	if (view->revision == env->revision && view->key == key && view->state == "READY") {
+	// A view skipped for an even number of frames can see the same ping-pong
+	// RID with different transmittance. Only static plates permit view reuse.
+	if (data.cloud_control[0] != 2.0f && view->revision == env->revision && view->key == key && view->state == "READY") {
 		return true;
 	}
 	view->state = "PENDING";
@@ -498,9 +515,9 @@ bool AerialPerspective::render_view(const RenderDataRD *p_data, Ref<View> view, 
 	if (view->volumes[0].is_null()) {
 		RD::TextureFormat format;
 		format.texture_type = RD::TEXTURE_TYPE_3D;
-		format.width = 32;
-		format.height = 32;
-		format.depth = 16;
+		format.width = view->high ? 64 : 32;
+		format.height = format.width;
+		format.depth = format.width / 2;
 		format.array_layers = 1;
 		format.mipmaps = 1;
 		format.format = RD::DATA_FORMAT_R16G16B16A16_SFLOAT;
@@ -555,7 +572,7 @@ bool AerialPerspective::render_view(const RenderDataRD *p_data, Ref<View> view, 
 		view->state = "FAILED";
 		return false;
 	}
-	RD::Uniform u[6];
+	RD::Uniform u[7];
 	for (int i = 0; i < 2; i++) {
 		u[i].binding = i;
 		u[i].uniform_type = RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE;
@@ -575,17 +592,28 @@ bool AerialPerspective::render_view(const RenderDataRD *p_data, Ref<View> view, 
 	u[5].uniform_type = RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE;
 	u[5].append_id(sampler);
 	u[5].append_id(has_terrain ? terrain : TextureStorage::get_singleton()->texture_rd_get_default(TextureStorage::DEFAULT_RD_TEXTURE_BLACK));
-	RID set = UniformSetCacheRD::get_singleton()->get_cache(shader, 0, u[0], u[1], u[2], u[3], u[4], u[5]);
+	u[6].binding = 6;
+	u[6].uniform_type = RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE;
+	u[6].append_id(MaterialStorage::get_singleton()->sampler_rd_get_default(RSE::CANVAS_ITEM_TEXTURE_FILTER_LINEAR, RSE::CANVAS_ITEM_TEXTURE_REPEAT_ENABLED));
+	u[6].append_id(cloud);
+	RID set = UniformSetCacheRD::get_singleton()->get_cache(shader, 0, u[0], u[1], u[2], u[3], u[4], u[5], u[6]);
 	if (!set.is_valid()) {
 		fail(*env, p_data->environment, "view_uniform_set_failed");
 		view->state = "FAILED";
 		return false;
 	}
+	static const bool profile = OS::get_singleton()->get_environment("ANGE_GPU_PASS_PROFILE") == "1";
+	if (profile) {
+		rd->capture_timestamp("AerialPerspective/begin");
+	}
 	RD::ComputeListID list = rd->compute_list_begin();
 	rd->compute_list_bind_compute_pipeline(list, has_terrain ? terrain_pipeline : pipeline);
 	rd->compute_list_bind_uniform_set(list, set, 0);
-	rd->compute_list_dispatch(list, 4, 4, 1);
+	rd->compute_list_dispatch(list, view->high ? 8 : 4, view->high ? 8 : 4, 1);
 	rd->compute_list_end();
+	if (profile) {
+		rd->capture_timestamp("AerialPerspective/end");
+	}
 	// The same texture RID is subsequently bound as sampled data, so RD's
 	// resource graph emits the storage-write -> fragment-read dependency. This
 	// also orders a serial probe face before the pool's next compute overwrite.
@@ -677,6 +705,10 @@ Dictionary AerialPerspective::get_state(RID p_environment) const {
 Dictionary AerialPerspective::get_status(RID p_environment) const {
 	Dictionary result = get_capabilities();
 	const Environment *env = environments.getptr(p_environment);
+	if (env && env->high) {
+		result["dimensions"] = Vector3i(64, 64, 32);
+		result["volume_pair_bytes"] = int64_t(VOLUME_BYTES * 8 * 2);
+	}
 	result["state"] = env ? env->state : String("DISABLED");
 	result["reason"] = env ? env->reason : String();
 	result["generation"] = env ? env->generation : int64_t(0);
@@ -697,7 +729,7 @@ Dictionary AerialPerspective::get_status(RID p_environment) const {
 		uint64_t allocated = 0;
 		for (RID texture : view->volumes) {
 			if (texture.is_valid()) {
-				allocated += VOLUME_BYTES;
+				allocated += VOLUME_BYTES * (view->high ? 8 : 1);
 			}
 		}
 		total_bytes += allocated;

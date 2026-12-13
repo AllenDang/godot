@@ -10,7 +10,9 @@ sun;
 layout(set = 0, binding = 2) uniform sampler2D csm;
 layout(set = 0, binding = 3) uniform sampler2D cloud_map;
 #define CLOUD_SAMPLE(uv) textureLod(cloud_map, uv, 0.0)
+#define CLOUD_SIZE textureSize(cloud_map, 0)
 #include "../directional_cloud_shadow_inc.glsl"
+#undef CLOUD_SIZE
 #undef CLOUD_SAMPLE
 
 float sun_visibility(vec3 pos, vec3 world) {

@@ -38,14 +38,16 @@ AirSegment near_reconstruct(vec4 integrated, float analytic_t, float max_opacity
 	return AirSegment(integrated.rgb * (1.0 - t), vec3(t));
 }
 
-vec3 ap_sample_coord(vec2 uv, float distance_m, float start_m) {
+vec3 ap_sample_coord(vec2 uv, float distance_m, float start_m, ivec3 ap_dim) {
+	float last = float(ap_dim.z - 1);
+	vec2 edge = 0.5 / vec2(ap_dim.xy);
 	float span = 96000.0 - start_m;
 	float depth = clamp(distance_m - start_m, 0.0, span);
-	float slice = min(floor(sqrt(depth / span) * 15.0), 14.0);
-	float d0 = span * (slice / 15.0) * (slice / 15.0);
-	float d1 = span * ((slice + 1.0) / 15.0) * ((slice + 1.0) / 15.0);
+	float slice = min(floor(sqrt(depth / span) * last), last - 1.0);
+	float d0 = span * (slice / last) * (slice / last);
+	float d1 = span * ((slice + 1.0) / last) * ((slice + 1.0) / last);
 	float w = clamp((depth - d0) / (d1 - d0), 0.0, 1.0);
-	return vec3(clamp(uv, vec2(0.5 / 32.0), vec2(31.5 / 32.0)), (0.5 + slice + w) / 16.0);
+	return vec3(clamp(uv, edge, 1.0 - edge), (0.5 + slice + w) / float(ap_dim.z));
 }
 
 AirSegment eval_chromatic_ap(vec4 raw, vec3 k) {

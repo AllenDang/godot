@@ -48,6 +48,7 @@ public:
 		GDCLASS(View, RenderBufferCustomDataRD);
 
 	public:
+		bool high = false;
 		RID volumes[2];
 		RID uniform_buffers[6];
 		int uniform_cursor = 0;
@@ -84,6 +85,7 @@ private:
 		uint64_t medium_buffer_revision = 0;
 		uint64_t revision = 0;
 		int64_t generation = 0;
+		bool high = false;
 		bool enabled = false;
 		int debug = 0;
 		String state = "DISABLED";

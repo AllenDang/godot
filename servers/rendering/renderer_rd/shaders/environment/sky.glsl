@@ -399,8 +399,10 @@ void main() {
 	}
 
 	if (sky_scene_data.dynamic_clouds != 0u && height_fog_world_ray.y > -.087155743) {
-		vec4 cloud=textureLod(sampler2D(cloud_cache_octmap,SAMPLER_LINEAR_CLAMP),cloud_hemi_encode(height_fog_world_ray),0.);
-		color=color*cloud.a+cloud.rgb;
+		// Shared by USE_CUBEMAP_PASS and the screen. Cloud RGB already
+		// includes the foreground air and alpha is remaining transmittance.
+		vec4 cloud = textureLod(sampler2D(cloud_cache_octmap, SAMPLER_LINEAR_CLAMP), cloud_hemi_encode(height_fog_world_ray), 0.0);
+		color = color * clamp(cloud.a, 0.0, 1.0) + cloud.rgb;
 	}
 	frag_color.rgb = color;
 	frag_color.a = alpha;

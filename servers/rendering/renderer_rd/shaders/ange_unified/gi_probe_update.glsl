@@ -37,6 +37,7 @@ layout(set=0,binding=9) uniform sampler2D cloud_plate;
 #define CLOUD_CONTROL params.cloud_params
 #define CLOUD_ORIGIN params.cloud_origin
 #define CLOUD_SAMPLE(uv) textureLod(cloud_plate, uv, 0.0)
+#define CLOUD_SIZE textureSize(cloud_plate, 0)
 #include "../directional_cloud_shadow_inc.glsl"
 
 float gi_hash13(vec3 p3) {

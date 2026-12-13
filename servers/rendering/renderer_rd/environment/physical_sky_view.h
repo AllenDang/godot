@@ -12,8 +12,20 @@ namespace RendererRD {
 // Render-thread provider for native ReflectionProbe captures. Native ONCE /
 // ALWAYS still own scheduling; one prepared immutable view serves all six faces.
 class PhysicalSkyView {
+public:
+	struct CloudLighting {
+		RID view, transmittance;
+		Vector3 gain;
+		float altitude = 0, atmosphere_height = 0;
+		Vector4 sun, moon;
+	};
+	CloudLighting cloud_lighting(RID p_sky) const;
+
+private:
 
 	struct Descriptor {
+		CloudLighting clouds;
+		bool high = false;
 		int64_t source_generation = 0;
 		Ref<PhysicalAtmosphereLut> source;
 		float medium[32] = {};
@@ -24,6 +36,7 @@ class PhysicalSkyView {
 		String reason;
 	};
 	struct View : public RefCounted {
+		bool high = false;
 		uint64_t grading_revision = 0;
 		Ref<PhysicalAtmosphereLut> source;
 		RID texture;

@@ -29,7 +29,8 @@ AirSegment native_ap_process_ray(vec2 uv, float distance_m) {
 	if (distance_m <= spectral.w) {
 		return air_identity();
 	}
-	vec3 coord = ap_sample_coord(uv, distance_m, spectral.w);
+	ivec3 ap_dim = textureSize(sampler3D(aerial_perspective_volume, DEFAULT_SAMPLER_LINEAR_WITH_MIPMAPS_CLAMP), 0);
+	vec3 coord = ap_sample_coord(uv, distance_m, spectral.w, ap_dim);
 #ifdef USE_MULTIVIEW
 	if (ViewIndex == 1) {
 		return eval_chromatic_ap(textureLod(sampler3D(aerial_perspective_volume_eye1, DEFAULT_SAMPLER_LINEAR_WITH_MIPMAPS_CLAMP), coord, 0.0), spectral.xyz);

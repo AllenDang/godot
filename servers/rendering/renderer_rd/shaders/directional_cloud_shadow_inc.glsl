@@ -9,7 +9,8 @@ float unified_plate_transmittance(vec3 world_pos, vec3 sun_dir, vec4 control, ve
 		vec2 shell=cloud_sphere(w,sun_dir,origin.w,control.y*.001);
 		if(shell.y <= 0.) return 1.;
 		vec3 ray=normalize(w+sun_dir*shell.y-vec3(0,origin.y*.001,0));
-		float T=CLOUD_SAMPLE(clamp(cloud_hemi_encode(ray),vec2(.5/512.),vec2(1.-.5/512.))).a;
+		vec2 edge = 0.5 / vec2(CLOUD_SIZE);
+		float T = CLOUD_SAMPLE(clamp(cloud_hemi_encode(ray), edge, 1.0 - edge)).a;
 		return mix(1.0,T,control.z*smoothstep(.02,.12,sun_dir.y));
 	}
 	vec3 relative = world_pos - origin.xyz;

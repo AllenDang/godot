@@ -130,7 +130,7 @@ void PhysicalSkyView::set_source(RID p_sky, const Dictionary &p_source) {
 	if (generation.get_type() == Variant::INT && int64_t(generation) >= 0 && int64_t(generation) < d.generation) {
 		return;
 	}
-	const String allowed[] = { "version", "generation", "source_generation", "enabled", "medium", "lut", "fallback" };
+	const String allowed[] = { "version", "generation", "source_generation", "enabled", "medium", "lut", "fallback", "sky_view", "radiance_scale", "view_altitude" };
 	for (const Variant *key = p_source.next(nullptr); key; key = p_source.next(key)) {
 		bool known = false;
 		if (key->get_type() == Variant::STRING || key->get_type() == Variant::STRING_NAME) {
@@ -198,13 +198,32 @@ void PhysicalSkyView::set_source(RID p_sky, const Dictionary &p_source) {
 		return;
 	}
 	d.source_generation = sg;
-	bool unchanged = d.enabled && d.source == source && memcmp(d.medium, medium.ptr(), sizeof(d.medium)) == 0;
+	// The main view is borrowed from the publisher. Probe views retain their
+	// own altitude and only depend on the resolution, not the camera RID.
+	d.clouds.view = p_source.get("sky_view", RID());
+	if (d.clouds.view.is_valid() && !RD::get_singleton()->texture_is_valid(d.clouds.view)) {
+		fail(p_sky, d, "invalid_sky_view");
+		return;
+	}
+	d.clouds.gain = p_source.get("radiance_scale", Vector3(1, 1, 1));
+	d.clouds.altitude = p_source.get("view_altitude", 0.0f);
+	d.clouds.atmosphere_height = medium[1];
+	d.clouds.transmittance = source->get_transmittance();
+	auto body = [&](float pitch, float lux) {
+		float cp = Math::cos(pitch);
+		return Vector4(Math::sin(medium[28]) * cp, Math::sin(pitch), Math::cos(medium[28]) * cp, lux);
+	};
+	d.clouds.sun = body(medium[29], medium[30]);
+	d.clouds.moon = body(medium[29] - medium[2], medium[31]);
+	const bool high = d.clouds.view.is_valid() && RD::get_singleton()->texture_get_format(d.clouds.view).width == 256;
+	bool unchanged = d.high == high && d.enabled && d.source == source && memcmp(d.medium, medium.ptr(), sizeof(d.medium)) == 0;
 	// Drop superseded per-probe views immediately; old native reflection atlas
 	// pixels remain complete until the native scheduler captures again.
 	if (!unchanged) {
 		detach(p_sky);
 		d.revision = ++revision;
 	}
+	d.high = high;
 	d.source = source;
 	memcpy(d.medium, medium.ptr(), sizeof(d.medium));
 	d.enabled = true;
@@ -295,7 +314,7 @@ bool PhysicalSkyView::prepare(RID p_sky, RID p_probe, const Vector3 &p_origin) {
 	Ref<View> view;
 	for (const KeyValue<RID, Probe> &entry : probes) {
 		const Ref<View> &candidate = entry.value.view;
-		if (candidate.is_valid() && candidate->source == d->source && candidate->grading_revision == d->source->get_grading_revision() && memcmp(candidate->medium, medium, sizeof(medium)) == 0) {
+		if (candidate.is_valid() && candidate->high == d->high && candidate->source == d->source && candidate->grading_revision == d->source->get_grading_revision() && memcmp(candidate->medium, medium, sizeof(medium)) == 0) {
 			view = candidate;
 			break;
 		}
@@ -307,8 +326,9 @@ bool PhysicalSkyView::prepare(RID p_sky, RID p_probe, const Vector3 &p_origin) {
 		RD *rd = RD::get_singleton();
 		RD::TextureFormat f;
 		f.texture_type = RD::TEXTURE_TYPE_2D;
-		f.width = 192;
-		f.height = 104;
+		view->high = d->high;
+		f.width = d->high ? 256 : 192;
+		f.height = d->high ? 144 : 104;
 		f.format = RD::DATA_FORMAT_R16G16B16A16_SFLOAT;
 		f.usage_bits = RD::TEXTURE_USAGE_STORAGE_BIT | RD::TEXTURE_USAGE_SAMPLING_BIT;
 #ifdef DEBUG_ENABLED
@@ -349,7 +369,7 @@ bool PhysicalSkyView::prepare(RID p_sky, RID p_probe, const Vector3 &p_origin) {
 		rd->compute_list_bind_compute_pipeline(list, pipeline);
 		rd->compute_list_bind_uniform_set(list, set, 0);
 		rd->compute_list_set_push_constant(list, medium, sizeof(medium));
-		rd->compute_list_dispatch(list, 24, 13, 1);
+		rd->compute_list_dispatch(list, f.width / 8, f.height / 8, 1);
 		rd->compute_list_end();
 		// Immutable output: RD orders this storage write before the six faces'
 		// sampled reads. No source or output is overwritten while a face uses it.
@@ -383,6 +403,11 @@ Vector4 PhysicalSkyView::get_parameters(RID p_probe) const {
 	}
 	return Vector4();
 }
+PhysicalSkyView::CloudLighting PhysicalSkyView::cloud_lighting(RID p_sky) const {
+	const Descriptor *d = descriptors.getptr(p_sky);
+	return d && d->enabled ? d->clouds : CloudLighting();
+}
+
 Vector3 PhysicalSkyView::cloud_air_extinction(RID p_sky, float p_height_km) const {
 	const Descriptor *d = descriptors.getptr(p_sky);
 	if (!d || !d->enabled) return Vector3(.0118,.0195,.0391);
@@ -437,7 +462,11 @@ Dictionary PhysicalSkyView::get_status(RID p_sky) const {
 		records.push_back(r);
 	}
 	result["source_bytes"] = source_bytes;
-	result["view_bytes"] = uint64_t(views.size()) * VIEW_BYTES;
+	uint64_t view_bytes = 0;
+	for (const View *view : views) {
+		view_bytes += view->high ? 256 * 144 * 8 : VIEW_BYTES;
+	}
+	result["view_bytes"] = view_bytes;
 	result["view_count"] = views.size();
 	result["probe_count"] = probes.size();
 	result["probe_views"] = records;

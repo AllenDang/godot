@@ -1409,7 +1409,7 @@ void RendererSceneRenderRD::render_scene(const Ref<RenderSceneBuffers> &p_render
 			color=light_storage->light_get_color(base).srgb_to_linear();
 			direction=light_storage->light_instance_get_base_transform(instance).basis.get_column(2).normalized();
 		}
-		HemioctCloudCache::update(p_environment,p_camera_data->main_transform.origin,-p_camera_data->main_transform.basis.get_column(2),direction,color,energy,time,RSG::rasterizer->get_frame_number());
+		HemioctCloudCache::update(p_environment, p_camera_data->main_transform.origin, direction, color, energy, time, RSG::rasterizer->get_frame_number());
 	}
 
 	// setup scene data

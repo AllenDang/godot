@@ -32,7 +32,7 @@ inline constexpr const char *SKY_VIEW_SHADER_BODY = R"GLSL(
 // UE's FromSubUvsToUnit (SkyAtmosphereCommon.ush:39). Applied before parsing
 // the canonical [0,1] mapping so bake and sample agree at the zenith / seam.
 vec2 sky_view_sub_to_unit(vec2 uv_sub) {
-    vec2 W = vec2(192.0, 104.0);
+    vec2 W = vec2(imageSize(sky_view_lut));
     return (uv_sub - 0.5 / W) * W / (W - 1.0);
 }
 
@@ -113,8 +113,8 @@ vec3 atmosphere_radiance(vec3 view_d) {
 
 void main() {
     ivec2 pixel = ivec2(gl_GlobalInvocationID.xy);
-    if (pixel.x >= 192 || pixel.y >= 104) return;
-    vec2 uv = (vec2(pixel) + vec2(0.5)) / vec2(192.0, 104.0);
+    if (any(greaterThanEqual(pixel, imageSize(sky_view_lut)))) return;
+    vec2 uv = (vec2(pixel) + vec2(0.5)) / vec2(imageSize(sky_view_lut));
     vec3 view_d = view_dir_from_uv(uv);
     vec3 radiance = atmosphere_radiance(view_d);
 #ifdef NATIVE_PROBE_GRADING

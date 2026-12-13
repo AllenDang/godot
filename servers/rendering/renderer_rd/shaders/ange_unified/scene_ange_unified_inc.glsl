@@ -482,9 +482,11 @@ layout(set = 1, binding = 47) uniform texture2D unified_cloud_plate;
 #define CLOUD_CONTROL scene_data_block.data.air.cloud_shadow_params
 #define CLOUD_ORIGIN scene_data_block.data.air.cloud_shadow_origin_and_rect
 #define CLOUD_SAMPLE(uv) textureLod(sampler2D(unified_cloud_plate, SAMPLER_LINEAR_REPEAT), uv, 0.0)
+#define CLOUD_SIZE textureSize(sampler2D(unified_cloud_plate, SAMPLER_LINEAR_REPEAT), 0)
 #include "../directional_cloud_shadow_inc.glsl"
 #undef CLOUD_CONTROL
 #undef CLOUD_ORIGIN
+#undef CLOUD_SIZE
 #undef CLOUD_SAMPLE
 #endif
 #ifdef USE_MULTIVIEW

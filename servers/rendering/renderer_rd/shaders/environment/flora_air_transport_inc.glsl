@@ -113,7 +113,7 @@ vec3 flora_air_radiance(FloraAirView f, vec3 hdr, vec3 vertex, mat4 inv_view, ve
 	if (f.aerial_perspective.x > 0.0) {
 		vec4 spectral = f.air.ap_extinction_ratio_and_start;
 		AirSegment ap = dist <= spectral.w ? air_identity() :
-				eval_chromatic_ap(textureLod(flora_ap, ap_sample_coord(uv, dist, spectral.w), 0.0), spectral.xyz);
+				eval_chromatic_ap(textureLod(flora_ap, ap_sample_coord(uv, dist, spectral.w, textureSize(flora_ap, 0)), 0.0), spectral.xyz);
 		air = f.aerial_perspective.z > 0.0 ? ap : air_compose(air, ap);
 	}
 #ifdef FLORA_LOCAL_FOG
@@ -131,5 +131,7 @@ vec3 flora_air_radiance(FloraAirView f, vec3 hdr, vec3 vertex, mat4 inv_view, ve
 
 layout(set = 0, binding = 31) uniform sampler2D flora_cloud_plate;
 #define CLOUD_SAMPLE(uv) textureLod(flora_cloud_plate, uv, 0.0)
+#define CLOUD_SIZE textureSize(flora_cloud_plate, 0)
 #include "../directional_cloud_shadow_inc.glsl"
+#undef CLOUD_SIZE
 #undef CLOUD_SAMPLE

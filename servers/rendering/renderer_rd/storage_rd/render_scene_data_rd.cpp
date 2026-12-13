@@ -77,7 +77,7 @@ RID RenderSceneDataRD::cloud_plate_resources(RID p_env, float *r_control, float 
 	if (plate.mode == 2 && HemioctCloudCache::texture(p_env).is_valid()) {
 		if (r_control) {
 			const Vector3 eye=HemioctCloudCache::origin(p_env);
-			r_control[0]=2; r_control[1]=plate.shape.x + MAX(400.f,plate.shape.x*.55f)*.5f; r_control[2]=plate.shape.w; r_control[3]=0;
+			r_control[0]=2; r_control[1]=plate.shape.x + HemioctCloudCache::thickness(plate.shape.x)*.5f; r_control[2]=plate.shape.w; r_control[3]=0;
 			r_origin[0]=eye.x; r_origin[1]=eye.y; r_origin[2]=eye.z; r_origin[3]=plate.wind.z;
 		}
 		return HemioctCloudCache::texture(p_env);
