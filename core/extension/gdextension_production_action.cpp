@@ -176,7 +176,7 @@ Error Registry::production_incoming_readbacks_validate_locked(const ProductionRe
 	return OK;
 }
 
-Error Registry::production_dispatch_closure_locked(const ProductionRequest &request, RenderingDevice &rd, const ProductionActionCell &action, const GDExtensionProductionDispatchV2 &dispatch) const {
+Error Registry::production_dispatch_closure_locked(const ProductionRequest &request, RenderingDevice &rd, const ProductionActionCell &action, const GDExtensionProductionDispatchV2 &dispatch, bool *r_static_ok) const {
 	if (dispatch.unit_slot >= request.resource_count || dispatch.first_set_slot > request.resource_count || dispatch.set_count > request.resource_count - dispatch.first_set_slot || dispatch.set_count > RenderingDevice::MAX_UNIFORM_SETS) {
 		return ERR_INVALID_DATA;
 	}
@@ -190,12 +190,19 @@ Error Registry::production_dispatch_closure_locked(const ProductionRequest &requ
 	if (declaration.first_use > request.use_count || declaration.use_count > request.use_count - declaration.first_use) {
 		return ERR_INVALID_DATA;
 	}
-	auto binding_covers_use = [](const GDExtensionProductionSetBindingV1 &binding, bool storage_writable, const GDExtensionProductionUseV1 &use) {
-		// Binding spans are physical windows; sealed uses are logical accesses.
-		// A writable alias's use must not be imposed on a readonly alias.
-		return use.resource_slot == binding.resource_slot && use.byte_size && use.byte_offset >= binding.offset &&
-				use.byte_offset - binding.offset <= binding.bytes && use.byte_size <= binding.bytes - (use.byte_offset - binding.offset) &&
-				(storage_writable || use.access == GDEXTENSION_PRODUCTION_READ_V1);
+	bool static_ok = !unit.retiring;
+	auto has_qual_dep = [](const LocalVector<QualificationPhysicalReturn *> &p_deps, const QualificationPhysicalReturn *p_phys, uint32_t p_hint) -> bool {
+		const uint32_t n = p_deps.size();
+		const QualificationPhysicalReturn *const *ptr = p_deps.ptr();
+		if (p_hint < n && ptr[p_hint] == p_phys) {
+			return true;
+		}
+		for (uint32_t k = 0; k < n; ++k) {
+			if (ptr[k] == p_phys) {
+				return true;
+			}
+		}
+		return false;
 	};
 	auto build_set_masks = [](const Vector<RenderingDevice::ShaderUniform> &p_uniforms, uint64_t &r_writable_mask, uint64_t &r_storage_mask, uint64_t &r_storage_writable_mask) {
 		r_writable_mask = 0;
@@ -237,21 +244,75 @@ Error Registry::production_dispatch_closure_locked(const ProductionRequest &requ
 			}
 		}
 	};
-	uint8_t use_covered_stack[64];
-	LocalVector<uint8_t> use_covered_heap;
-	uint8_t *use_covered = use_covered_stack;
-	if (declaration.use_count > 64u) {
-		use_covered_heap.resize(declaration.use_count);
-		use_covered = use_covered_heap.ptr();
+	struct StorageUseInfo {
+		uint64_t byte_offset;
+		uint64_t byte_size;
+		uint32_t access;
+		uint8_t covered;
+	};
+	uint32_t storage_use_slots_stack[64];
+	StorageUseInfo storage_use_info_stack[64];
+	LocalVector<uint32_t> storage_use_slots_heap;
+	LocalVector<StorageUseInfo> storage_use_info_heap;
+	uint32_t *storage_use_slots = storage_use_slots_stack;
+	StorageUseInfo *storage_use_info = storage_use_info_stack;
+	if (unlikely(declaration.use_count > 64u)) {
+		storage_use_slots_heap.resize(declaration.use_count);
+		storage_use_info_heap.resize(declaration.use_count);
+		storage_use_slots = storage_use_slots_heap.ptr();
+		storage_use_info = storage_use_info_heap.ptr();
 	}
-	if (declaration.use_count > 0) {
-		std::memset(use_covered, 0, declaration.use_count);
+	uint32_t storage_use_count = 0;
+	for (uint32_t u = 0; u < declaration.use_count; ++u) {
+		const auto &use = request.uses[declaration.first_use + u].declaration;
+		if (unlikely(use.resource_slot >= request.resource_count)) {
+			return ERR_INVALID_DATA;
+		}
+		if (request.resources[use.resource_slot].declaration.resource_kind != GDEXTENSION_PRODUCTION_STORAGE_V1) {
+			continue;
+		}
+		storage_use_slots[storage_use_count] = use.resource_slot;
+		storage_use_info[storage_use_count] = { use.byte_offset, use.byte_size, use.access, 0u };
+		++storage_use_count;
 	}
-	uint32_t uncovered_uses = declaration.use_count;
+	uint32_t uncovered_uses = storage_use_count;
+	auto match_binding_uses = [&](const GDExtensionProductionSetBindingV1 &p_binding, bool p_storage_writable) -> bool {
+		// Binding spans are physical windows; sealed uses are logical accesses.
+		// A writable alias's use must not be imposed on a readonly alias.
+		bool covered = false;
+		const uint32_t target_slot = p_binding.resource_slot;
+		const uint64_t bind_off = p_binding.offset;
+		const uint64_t bind_bytes = p_binding.bytes;
+		for (uint32_t u = 0; u < storage_use_count; ++u) {
+			if (storage_use_slots[u] != target_slot) {
+				continue;
+			}
+			auto &info = storage_use_info[u];
+			if (covered && info.covered) {
+				continue;
+			}
+			if (info.byte_size && info.byte_offset >= bind_off &&
+					info.byte_offset - bind_off <= bind_bytes &&
+					info.byte_size <= bind_bytes - (info.byte_offset - bind_off) &&
+					(p_storage_writable || info.access == GDEXTENSION_PRODUCTION_READ_V1)) {
+				covered = true;
+				if (!info.covered) {
+					info.covered = 1u;
+					if (--uncovered_uses == 0u) {
+						return true;
+					}
+				}
+			}
+		}
+		return covered;
+	};
 	for (uint32_t i = 0; i < dispatch.set_count; ++i) {
 		const auto &slot = request.resources[dispatch.first_set_slot + i];
 		const auto *set = rd.uniform_set_owner.get_or_null(slot.primary);
 		if (slot.scene_depth_set1 || slot.curve_lut_set1 || slot.record_ring_set1) {
+			if (slot.scene_depth_set1 || !slot.imported || slot.creating || slot.retiring || slot.output_set_deferred) {
+				static_ok = false;
+			}
 			const uint32_t sd_entry_count = slot.scene_depth_set1 ? slot.scene_depth_lease_count : 0u;
 			const uint32_t lut_count = slot.curve_lut_set1 ? slot.curve_lut_count : 0u;
 			const uint32_t ring_count = slot.record_ring_set1 ? slot.record_ring_count : 0u;
@@ -270,8 +331,8 @@ Error Registry::production_dispatch_closure_locked(const ProductionRequest &requ
 					slot.first_binding > request.capacity.resource_uses ||
 					slot.binding_count > request.capacity.resource_uses - slot.first_binding ||
 					slot.use_count != 1u || !slot.uses[0].linked() || !slot.uses[0].same_physical() ||
-					set->qualification_return != &slot.owned_physical ||
-					unit.use_count != 2u || !set->qualification_dependencies.has(unit.uses[0].physical) ||
+					set->qualification_return != (slot.cached_persistent_set ? slot.uses[0].physical : &slot.owned_physical) ||
+					unit.use_count != 2u || !has_qual_dep(set->qualification_dependencies, unit.uses[0].physical, 0u) ||
 					(storage_count == 0u && set->qualification_dependencies.size() != 1u) ||
 					set->qualification_dependencies.size() > 1u + storage_count) {
 				return ERR_INVALID_DATA;
@@ -453,14 +514,18 @@ Error Registry::production_dispatch_closure_locked(const ProductionRequest &requ
 					return ERR_INVALID_DATA;
 				}
 				const auto &storage = request.resources[binding.resource_slot];
-				bool physical_dependency = storage.use_count == 1 && storage.uses[0].linked() && storage.uses[0].same_physical() && set->qualification_dependencies.has(storage.uses[0].physical);
+				const bool pred_empty = storage.output_predecessor_view.is_empty();
+				if (static_ok && (!storage.imported || storage.retiring || storage.output_alias_prepared || storage.output_guard_readonly || storage.output_guard_history || !pred_empty)) {
+					static_ok = false;
+				}
+				bool physical_dependency = storage.use_count == 1 && storage.uses[0].linked() && storage.uses[0].same_physical() && has_qual_dep(set->qualification_dependencies, storage.uses[0].physical, s + 1u);
 				const bool history_guard = storage.output_guard_history && production_output_history_guard_uses_locked(request, storage, action.declaration.action_ordinal) && production_output_guard_matches_locked(request, storage, rd);
 				if (storage.output_guard_readonly && !history_guard) { return ERR_UNAUTHORIZED; }
 				bool any_writable = false;
 				bool has_storage_uniform = false;
 				bool storage_writable = false;
 				lookup_set_uniform(shader->uniform_sets[1], sd_writable_mask, sd_storage_mask, sd_storage_writable_mask, binding.binding, any_writable, has_storage_uniform, storage_writable);
-				const bool predecessor = production_output_predecessor_matches_locked(request, storage, rd) || history_guard;
+				const bool predecessor = (!pred_empty && production_output_predecessor_matches_locked(request, storage, rd)) || history_guard;
 				if (predecessor) {
 					physical_dependency = false;
 					for (const auto &dependency : set->production_output_dependencies) {
@@ -474,25 +539,7 @@ Error Registry::production_dispatch_closure_locked(const ProductionRequest &requ
 				if (!has_storage_uniform) {
 					return ERR_INVALID_DATA;
 				}
-				bool covered = false;
-				for (uint32_t u = 0; u < declaration.use_count; ++u) {
-					if (covered) {
-						if (uncovered_uses == 0) {
-							break;
-						}
-						if (use_covered[u]) {
-							continue;
-						}
-					}
-					if (binding_covers_use(binding, storage_writable, request.uses[declaration.first_use + u].declaration)) {
-						covered = true;
-						if (!use_covered[u]) {
-							use_covered[u] = 1;
-							--uncovered_uses;
-						}
-					}
-				}
-				if (!covered) {
+				if (!match_binding_uses(binding, storage_writable)) {
 					return ERR_INVALID_DATA;
 				}
 			}
@@ -501,6 +548,9 @@ Error Registry::production_dispatch_closure_locked(const ProductionRequest &requ
 		const bool deferred = !request.frozen && slot.output_set_deferred && !slot.imported && !set && slot.owned_serial && !slot.creating && !slot.retiring;
 		if ((!deferred && (!slot.imported || !set || !set->driver_id || set->shader_id != pipeline->shader || set->format != pipeline->set_formats[i] || !set->shared_textures_to_update.is_empty() || !set->pending_clear_textures.is_empty())) || slot.imported_unit_slot != dispatch.unit_slot || slot.shader_set != i || slot.binding_count != shader->uniform_sets[i].size() || slot.first_binding > request.capacity.resource_uses || slot.binding_count > request.capacity.resource_uses - slot.first_binding) {
 			return ERR_INVALID_DATA;
+		}
+		if (static_ok && (!slot.imported || slot.creating || slot.retiring || slot.output_set_deferred)) {
+			static_ok = false;
 		}
 		uint64_t set_writable_mask = 0;
 		uint64_t set_storage_mask = 0;
@@ -514,7 +564,11 @@ Error Registry::production_dispatch_closure_locked(const ProductionRequest &requ
 				return ERR_INVALID_DATA;
 			}
 			const auto &storage = request.resources[binding.resource_slot];
-			bool physical_dependency = storage.use_count == 1 && storage.uses[0].linked() && storage.uses[0].same_physical() && (deferred || set->qualification_dependencies.has(storage.uses[0].physical));
+			const bool pred_empty = storage.output_predecessor_view.is_empty();
+			if (static_ok && (!storage.imported || storage.retiring || storage.output_alias_prepared || storage.output_guard_readonly || storage.output_guard_history || !pred_empty)) {
+				static_ok = false;
+			}
+			bool physical_dependency = storage.use_count == 1 && storage.uses[0].linked() && storage.uses[0].same_physical() && (deferred || has_qual_dep(set->qualification_dependencies, storage.uses[0].physical, b + 1u));
 			if (storage.output_alias_prepared) {
 				physical_dependency = deferred && !storage.imported && storage.output_action_ordinal < action.declaration.action_ordinal && storage.output_action_ordinal < request.action_count && request.actions[storage.output_action_ordinal].prepared;
 				if (!deferred && production_output_alias_matches_locked(request, storage, rd)) {
@@ -529,7 +583,7 @@ Error Registry::production_dispatch_closure_locked(const ProductionRequest &requ
 			bool has_storage_uniform = false;
 			bool storage_writable = false;
 			lookup_set_uniform(shader->uniform_sets[i], set_writable_mask, set_storage_mask, set_storage_writable_mask, binding.binding, any_writable, has_storage_uniform, storage_writable);
-			const bool predecessor = production_output_predecessor_matches_locked(request, storage, rd) || history_guard;
+			const bool predecessor = (!pred_empty && production_output_predecessor_matches_locked(request, storage, rd)) || history_guard;
 			if (predecessor) {
 				physical_dependency = deferred;
 				if (!deferred) {
@@ -545,25 +599,7 @@ Error Registry::production_dispatch_closure_locked(const ProductionRequest &requ
 			if (!has_storage_uniform) {
 				return ERR_INVALID_DATA;
 			}
-			bool covered = false;
-			for (uint32_t u = 0; u < declaration.use_count; ++u) {
-				if (covered) {
-					if (uncovered_uses == 0) {
-						break;
-					}
-					if (use_covered[u]) {
-						continue;
-					}
-				}
-				if (binding_covers_use(binding, storage_writable, request.uses[declaration.first_use + u].declaration)) {
-					covered = true;
-					if (!use_covered[u]) {
-						use_covered[u] = 1;
-						--uncovered_uses;
-					}
-				}
-			}
-			if (!covered) {
+			if (!match_binding_uses(binding, storage_writable)) {
 				return ERR_INVALID_DATA;
 			}
 		}
@@ -572,17 +608,11 @@ Error Registry::production_dispatch_closure_locked(const ProductionRequest &requ
 	// write or out-of-window use. Every sealed storage use needs a match too.
 	// UNIT/SET metadata associations retain the original reservation checks;
 	// their actual owners/identities are validated above, not as SSBO spans.
-	for (uint32_t u = 0; u < declaration.use_count; ++u) {
-		const auto &use = request.uses[declaration.first_use + u].declaration;
-		if (use.resource_slot >= request.resource_count) {
-			return ERR_INVALID_DATA;
-		}
-		if (request.resources[use.resource_slot].declaration.resource_kind != GDEXTENSION_PRODUCTION_STORAGE_V1) {
-			continue;
-		}
-		if (!use_covered[u]) {
-			return ERR_INVALID_DATA;
-		}
+	if (uncovered_uses != 0u) {
+		return ERR_INVALID_DATA;
+	}
+	if (r_static_ok) {
+		*r_static_ok = static_ok;
 	}
 	return OK;
 }

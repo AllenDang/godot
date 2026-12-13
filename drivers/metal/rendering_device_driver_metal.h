@@ -152,7 +152,7 @@ protected:
 	static constexpr uint64_t COMPUTE_ARCHIVE_MAX_DISK_BYTES = 128ull * 1024ull * 1024ull;
 	static constexpr uint32_t COMPUTE_ARCHIVE_FLUSH_IDLE_FRAMES = 12;
 	static constexpr uint32_t COMPUTE_ARCHIVE_WARMUP_MAX_FRAMES = 120;
-	static constexpr uint32_t PERSIST_ARCHIVE_FLUSH_IDLE_FRAMES = 60;
+	static constexpr uint32_t PERSIST_ARCHIVE_FLUSH_IDLE_FRAMES = 15;
 
 	Mutex archive_mutex;
 	// Serializes disk serializeToURL() flushes across both render and compute archives
@@ -336,7 +336,7 @@ protected:
 		uint64_t last_used_tick = 0;
 	};
 
-	static constexpr uint32_t MAX_RENDER_PSO_CACHE_ENTRIES = 128;
+	static constexpr uint32_t MAX_RENDER_PSO_CACHE_ENTRIES = 512;
 	static constexpr uint32_t MAX_COMPUTE_PSO_CACHE_ENTRIES = 2048;
 	mutable Mutex pipeline_state_cache_mutex;
 	uint64_t render_pso_cache_lru_clock = 0;
@@ -368,6 +368,7 @@ protected:
 	struct WarmLazyLibraryEvict {
 		std::shared_ptr<MDLibrary> library;
 		bool is_render = false;
+		bool is_prewarm = false;
 	};
 	std::atomic<uint32_t> last_segment_frame{ 0 };
 	bool local_driver_registered = false;
@@ -484,7 +485,8 @@ protected:
 	 * To prevent unbounded growth of the cache, cache entries are automatically freed when
 	 * there are no more references to the MDLibrary associated with the cache entry.
 	 */
-	static constexpr uint32_t MAX_PREWARMED_COMPUTE_LIBRARIES = 256u;
+	static constexpr uint32_t MAX_PREWARMED_COMPUTE_LIBRARIES = 1024u;
+	static constexpr uint32_t PREWARMED_COMPUTE_IDLE_FRAMES = 60u;
 	HashMap<SHA256Digest, ShaderCacheEntry *> _shader_cache;
 	HashMap<SHA256Digest, std::shared_ptr<MDLibrary>> _prewarmed_libraries;
 	LocalVector<SHA256Digest> _prewarmed_order;
@@ -721,7 +723,7 @@ private:
 	String _pipeline_get_compute_cache_path() const;
 #if TARGET_OS_OSX
 	static constexpr uint32_t RENDER_AIR_CACHE_MIN_SOURCE_BYTES = 0u;
-	static constexpr uint64_t RENDER_AIR_CACHE_MAX_DIR_BYTES = 64ull * 1024ull * 1024ull;
+	static constexpr uint64_t RENDER_AIR_CACHE_MAX_DIR_BYTES = 128ull * 1024ull * 1024ull;
 	dispatch_group_t _air_compile_group = nullptr;
 	Mutex air_compile_mutex;
 	HashSet<String> air_compile_dispatched;

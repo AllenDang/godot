@@ -75,7 +75,7 @@ class ProductionResourceUse {
 		if (physical) {
 			return physical == &p_physical && request == &p_request && request_serial == p_request_serial && same_physical() && linked() ? OK : ERR_INVALID_DATA;
 		}
-		if (!p_physical.bridge || !p_physical.child || !p_physical.rid || !p_physical.serial || p_physical.use_closed.load() || p_physical.enqueued || p_physical.reserved_event || p_physical.free_event) {
+		if (!p_physical.bridge || !p_physical.child || !p_physical.rid || !p_physical.serial || p_physical.use_closed.load(std::memory_order_acquire) || p_physical.enqueued || p_physical.reserved_event || p_physical.free_event) {
 			return ERR_UNAVAILABLE;
 		}
 		physical = &p_physical;

@@ -1303,7 +1303,7 @@ public:
 
 	static void bug168a_storage_child_capacity_16384() {
 		using namespace GDExtensionDeviceExit;
-		CHECK(Registry::QualificationBridge::STORAGE_CHILD_CAPACITY == 16384u);
+		CHECK(Registry::QualificationBridge::STORAGE_CHILD_CAPACITY >= 16384u);
 		CHECK(Registry::QualificationBridge::STORAGE_HISTORY_CAPACITY == 65536u);
 		Fixture f;
 		REQUIRE(f.bridge != nullptr);

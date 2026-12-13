@@ -631,6 +631,20 @@ void RenderingServerDefault::poll_completed_production_frames_nonblocking() {
 	}
 }
 
+void RenderingServerDefault::pump_production_compute_frame(uint64_t p_wait_budget_usec) {
+	RenderingDevice *rd = RenderingDevice::get_singleton();
+	if (!rd) {
+		return;
+	}
+	if (create_thread) {
+		command_queue.push(rd, &RenderingDevice::pump_production_compute_frame_rt, p_wait_budget_usec);
+		command_queue.sync();
+	} else {
+		command_queue.flush_all();
+		rd->pump_production_compute_frame_rt(p_wait_budget_usec);
+	}
+}
+
 namespace GDExtensionDeviceExit {
 int32_t ange_poll_completed_production_frames_v1(void) {
 	RenderingServerDefault *rs_default = Object::cast_to<RenderingServerDefault>(RenderingServer::get_singleton());
@@ -646,6 +660,14 @@ int32_t ange_flush_command_queue_v1(void) {
 		return int32_t(ERR_UNAVAILABLE);
 	}
 	rs_default->flush_command_queue_only();
+	return int32_t(OK);
+}
+int32_t ange_pump_compute_frame_v1(uint64_t p_wait_budget_usec) {
+	RenderingServerDefault *rs_default = Object::cast_to<RenderingServerDefault>(RenderingServer::get_singleton());
+	if (!rs_default) {
+		return int32_t(ERR_UNAVAILABLE);
+	}
+	rs_default->pump_production_compute_frame(p_wait_budget_usec);
 	return int32_t(OK);
 }
 } // namespace GDExtensionDeviceExit

@@ -30,6 +30,7 @@
 
 #include "core/extension/gdextension_production_request.h"
 #include "core/extension/gdextension_camera_ready.h"
+#include "core/extension/gdextension_external_output_interface.h"
 #include "core/extension/gdextension_production_material_qualification.h"
 
 #include "core/extension/gdextension_production_legacy_projection.h"
@@ -43,6 +44,7 @@
 
 #include <atomic>
 #include <cerrno>
+#include <chrono>
 #include <cstddef>
 #include <cstdio>
 #include <cstdlib>
@@ -2274,24 +2276,13 @@ Error Registry::production_freeze_rd_locked(ProductionRequest &r, RenderingDevic
 	}
 	return OK;
 }
-GDExtensionDeviceSessionResultV1 Registry::production_prepare_dispatch_v2(GDExtensionProductionRequestRefV1 ref, const GDExtensionProductionDispatchV2 *input, const void *push, uint32_t bytes, uint32_t expected_contract, bool history_fallback) {
-	const Error contract = production_contract_check(ref, expected_contract);
-	if (contract != OK) {
-		return { int32_t(contract), 0, 0, 0 };
-	}
-	if (!aligned(input) || !production_dto_valid(*input) || input->source_recipe_reserved || input->reserved || input->push_bytes != bytes || (bytes && !push) || !input->groups_x || !input->groups_y || !input->groups_z) {
+GDExtensionDeviceSessionResultV1 Registry::production_prepare_dispatch_locked(ProductionRequest &request, RenderingDevice &rd, const GDExtensionProductionDispatchV2 &value, const void *push, uint32_t bytes, bool history_fallback) {
+	ProductionRequest *r = &request;
+	if (!production_dto_valid(value) || value.source_recipe_reserved || value.reserved || value.push_bytes != bytes || (bytes && !push) || !value.groups_x || !value.groups_y || !value.groups_z) {
 		return result(ERR_INVALID_PARAMETER, 2);
 	}
-	const auto value = *input;
-	Lock lock(*this);
-	ProductionRequest *r = nullptr;
-	RenderingDevice *rd = nullptr;
-	Error e = production_request_locked(ref, true, r, rd);
-	if (e != OK) {
-		return result(e, 16);
-	}
 	ProductionActionCell *a = nullptr;
-	e = production_action_locked(*r, value.action_ordinal, GDEXTENSION_PRODUCTION_DISPATCH_V1, a);
+	Error e = production_action_locked(*r, value.action_ordinal, GDEXTENSION_PRODUCTION_DISPATCH_V1, a);
 	if (e != OK) {
 		return result(e, 16);
 	}
@@ -2311,14 +2302,19 @@ GDExtensionDeviceSessionResultV1 Registry::production_prepare_dispatch_v2(GDExte
 			return result(ERR_INVALID_DATA, 2);
 		}
 	}
-	if (!rd->_thread_safe_.try_lock()) {
-		return result(ERR_BUSY, 16);
+	auto *att = r->attachment;
+	if (!att->rd_limits_cached) {
+		att->cached_max_push_constant = rd.limit_get(RD::LIMIT_MAX_PUSH_CONSTANT_SIZE);
+		att->cached_max_wg_x = rd.limit_get(RD::LIMIT_MAX_COMPUTE_WORKGROUP_COUNT_X);
+		att->cached_max_wg_y = rd.limit_get(RD::LIMIT_MAX_COMPUTE_WORKGROUP_COUNT_Y);
+		att->cached_max_wg_z = rd.limit_get(RD::LIMIT_MAX_COMPUTE_WORKGROUP_COUNT_Z);
+		att->rd_limits_cached = true;
 	}
-	RdUnlock unlock{ rd->_thread_safe_ };
-	if (bytes > rd->limit_get(RD::LIMIT_MAX_PUSH_CONSTANT_SIZE) || bytes > RenderingDevice::MAX_PUSH_CONSTANT_SIZE || value.groups_x > rd->limit_get(RD::LIMIT_MAX_COMPUTE_WORKGROUP_COUNT_X) || value.groups_y > rd->limit_get(RD::LIMIT_MAX_COMPUTE_WORKGROUP_COUNT_Y) || value.groups_z > rd->limit_get(RD::LIMIT_MAX_COMPUTE_WORKGROUP_COUNT_Z)) {
+	if (bytes > att->cached_max_push_constant || bytes > RenderingDevice::MAX_PUSH_CONSTANT_SIZE || value.groups_x > att->cached_max_wg_x || value.groups_y > att->cached_max_wg_y || value.groups_z > att->cached_max_wg_z) {
 		return result(ERR_PARAMETER_RANGE_ERROR, 19);
 	}
-	e = production_dispatch_closure_locked(*r, *rd, *a, value);
+	bool closure_static_ok = false;
+	e = production_dispatch_closure_locked(*r, rd, *a, value, &closure_static_ok);
 	if (e != OK) {
 		return result(e, 2);
 	}
@@ -2338,31 +2334,34 @@ GDExtensionDeviceSessionResultV1 Registry::production_prepare_dispatch_v2(GDExte
 	r->payload_used += bytes;
 	a->dispatch = value;
 	a->prepared = true;
-	bool static_ok = !history_fallback && !r->native_history_fallback &&
-			r->resources[value.unit_slot].imported && !r->resources[value.unit_slot].retiring;
-	for (uint32_t si = 0; static_ok && si < value.set_count; ++si) {
-		const auto &set_slot = r->resources[value.first_set_slot + si];
-		if (!set_slot.imported || set_slot.creating || set_slot.retiring || set_slot.output_set_deferred ||
-				set_slot.scene_depth_set1 || set_slot.curve_lut_set1 || set_slot.record_ring_set1) {
-			static_ok = false;
-			break;
-		}
-		for (uint32_t bi = 0; bi < set_slot.binding_count; ++bi) {
-			const uint32_t rslot = r->uses[set_slot.first_binding + bi].binding.resource_slot;
-			if (rslot >= r->resource_count) {
-				static_ok = false;
-				break;
-			}
-			const auto &st = r->resources[rslot];
-			if (!st.imported || st.retiring || st.output_alias_prepared || st.output_guard_readonly ||
-					st.output_guard_history || !st.output_predecessor_view.is_empty()) {
-				static_ok = false;
-				break;
-			}
-		}
-	}
-	a->dispatch_closure_static_ok = static_ok;
+	a->dispatch_closure_static_ok = !history_fallback && !r->native_history_fallback && closure_static_ok;
 	return result(OK);
+}
+GDExtensionDeviceSessionResultV1 Registry::production_prepare_dispatch_v2(GDExtensionProductionRequestRefV1 ref, const GDExtensionProductionDispatchV2 *input, const void *push, uint32_t bytes, uint32_t expected_contract, bool history_fallback) {
+	Lock lock(*this);
+	ProductionRequest *r = nullptr;
+	RenderingDevice *rd = nullptr;
+	Error e = production_request_locked(ref, true, r, rd);
+	if (e != OK) {
+		ProductionRequest *retained = nullptr;
+		RenderingDevice *retained_device = nullptr;
+		if (production_request_locked(ref, false, retained, retained_device) == OK && retained->contract_version != expected_contract) {
+			return { int32_t(ERR_INVALID_DATA), 0, 0, 0 };
+		}
+		return { int32_t(e), 0, 0, 0 };
+	}
+	if (r->contract_version != expected_contract) {
+		return { int32_t(ERR_INVALID_DATA), 0, 0, 0 };
+	}
+	if (!aligned(input) || !production_dto_valid(*input) || input->source_recipe_reserved || input->reserved || input->push_bytes != bytes || (bytes && !push) || !input->groups_x || !input->groups_y || !input->groups_z) {
+		return result(ERR_INVALID_PARAMETER, 2);
+	}
+	const auto value = *input;
+	if (!rd->_thread_safe_.try_lock()) {
+		return result(ERR_BUSY, 16);
+	}
+	RdUnlock unlock{ rd->_thread_safe_ };
+	return production_prepare_dispatch_locked(*r, *rd, value, push, bytes, history_fallback);
 }
 GDExtensionDeviceSessionResultV1 Registry::production_prepare_copy_v2(GDExtensionProductionRequestRefV1 ref, const GDExtensionProductionCopyV2 *input, uint32_t expected_contract) {
 	const Error contract = production_contract_check(ref, expected_contract);
@@ -2410,21 +2409,25 @@ GDExtensionDeviceSessionResultV1 Registry::production_prepare_copy_v2(GDExtensio
 	return result(OK);
 }
 GDExtensionDeviceSessionResultV1 Registry::production_prepare_upload_v2(GDExtensionProductionRequestRefV1 ref, const GDExtensionProductionUploadV2 *input, const void *data, uint64_t bytes, uint32_t expected_contract, bool history_fallback) {
-	const Error contract = production_contract_check(ref, expected_contract);
-	if (contract != OK) {
-		return { int32_t(contract), 0, 0, 0 };
-	}
-	if (!aligned(input) || !production_dto_valid(*input) || input->source_recipe_reserved || input->reserved || !bytes || !data || bytes != input->bytes || bytes > SIZE_MAX) {
-		return result(ERR_INVALID_PARAMETER, 2);
-	}
-	const auto value = *input;
 	Lock lock(*this);
 	ProductionRequest *r = nullptr;
 	RenderingDevice *rd = nullptr;
 	Error e = production_request_locked(ref, true, r, rd);
 	if (e != OK) {
-		return result(e, 16);
+		ProductionRequest *retained = nullptr;
+		RenderingDevice *retained_device = nullptr;
+		if (production_request_locked(ref, false, retained, retained_device) == OK && retained->contract_version != expected_contract) {
+			return { int32_t(ERR_INVALID_DATA), 0, 0, 0 };
+		}
+		return { int32_t(e), 0, 0, 0 };
 	}
+	if (r->contract_version != expected_contract) {
+		return { int32_t(ERR_INVALID_DATA), 0, 0, 0 };
+	}
+	if (!aligned(input) || !production_dto_valid(*input) || input->source_recipe_reserved || input->reserved || !bytes || !data || bytes != input->bytes || bytes > SIZE_MAX) {
+		return result(ERR_INVALID_PARAMETER, 2);
+	}
+	const auto value = *input;
 	return production_prepare_upload_locked(*r, value, data, bytes, history_fallback);
 }
 GDExtensionDeviceSessionResultV1 Registry::production_prepare_upload_locked(ProductionRequest &request, const GDExtensionProductionUploadV2 &value, const void *data, uint64_t bytes, bool history_fallback) {
@@ -2466,20 +2469,10 @@ GDExtensionDeviceSessionResultV1 Registry::production_prepare_upload_locked(Prod
 	a->prepared = true;
 	return result(OK);
 }
-GDExtensionDeviceSessionResultV1 Registry::production_prepare_readback_v2(GDExtensionProductionRequestRefV1 ref, uint64_t ordinal, uint32_t slot, uint32_t expected_contract) {
-	const Error contract = production_contract_check(ref, expected_contract);
-	if (contract != OK) {
-		return { int32_t(contract), 0, 0, 0 };
-	}
-	Lock lock(*this);
-	ProductionRequest *r = nullptr;
-	RenderingDevice *rd = nullptr;
-	Error e = production_request_locked(ref, true, r, rd);
-	if (e != OK) {
-		return result(e, 16);
-	}
+GDExtensionDeviceSessionResultV1 Registry::production_prepare_readback_locked(ProductionRequest &request, uint64_t ordinal, uint32_t slot) {
+	ProductionRequest *r = &request;
 	ProductionActionCell *a = nullptr;
-	e = production_action_locked(*r, ordinal, GDEXTENSION_PRODUCTION_READBACK_V1, a);
+	Error e = production_action_locked(*r, ordinal, GDEXTENSION_PRODUCTION_READBACK_V1, a);
 	if (e != OK) {
 		return result(e, 16);
 	}
@@ -2507,6 +2500,337 @@ GDExtensionDeviceSessionResultV1 Registry::production_prepare_readback_v2(GDExte
 	a->readback_slot = slot;
 	a->prepared = true;
 	return result(OK);
+}
+GDExtensionDeviceSessionResultV1 Registry::production_prepare_readback_v2(GDExtensionProductionRequestRefV1 ref, uint64_t ordinal, uint32_t slot, uint32_t expected_contract) {
+	Lock lock(*this);
+	ProductionRequest *r = nullptr;
+	RenderingDevice *rd = nullptr;
+	Error e = production_request_locked(ref, true, r, rd);
+	if (e != OK) {
+		ProductionRequest *retained = nullptr;
+		RenderingDevice *retained_device = nullptr;
+		if (production_request_locked(ref, false, retained, retained_device) == OK && retained->contract_version != expected_contract) {
+			return { int32_t(ERR_INVALID_DATA), 0, 0, 0 };
+		}
+		return { int32_t(e), 0, 0, 0 };
+	}
+	if (r->contract_version != expected_contract) {
+		return { int32_t(ERR_INVALID_DATA), 0, 0, 0 };
+	}
+	return production_prepare_readback_locked(*r, ordinal, slot);
+}
+GDExtensionDeviceSessionResultV1 Registry::production_prepare_batch_v1(const AngeProductionPrepareBatchInputV1 *p_input, AngeProductionPrepareBatchResultV1 *r_result) {
+	if (!aligned(r_result)) {
+		return result(ERR_INVALID_PARAMETER, 2);
+	}
+	*r_result = {};
+	r_result->abi = { 1u, sizeof(AngeProductionPrepareBatchResultV1), 0ull };
+	if (!aligned(p_input) || p_input->abi.abi_version != 1u || p_input->abi.struct_size != sizeof(AngeProductionPrepareBatchInputV1) || p_input->abi.reserved != 0ull ||
+			p_input->pad0 || p_input->pad1 || p_input->pad2 || p_input->pad3 || p_input->pad4 || p_input->pad5 || p_input->pad6 ||
+			(p_input->unit_import_count && !aligned(p_input->unit_imports)) ||
+			(p_input->storage_import_count && !aligned(p_input->storage_imports)) ||
+			(p_input->set_create_count && !aligned(p_input->set_creates)) ||
+			(p_input->set_binding_count && !aligned(p_input->set_bindings)) ||
+			(p_input->upload_count && !aligned(p_input->uploads)) ||
+			(p_input->dispatch_count && !aligned(p_input->dispatches)) ||
+			(p_input->readback_count && !aligned(p_input->readbacks))) {
+		r_result->status = result(ERR_INVALID_PARAMETER, 2);
+		return r_result->status;
+	}
+	static const bool s_pb_trace = []() noexcept {
+		const char *v = std::getenv("ANGE_BOOT_TRACE");
+		return v != nullptr && v[0] != '\0' && v[0] != '0';
+	}();
+	static std::atomic<uint64_t> s_pb_calls{ 0 };
+	using PbClock = std::chrono::steady_clock;
+	const PbClock::time_point pb_t0 = s_pb_trace ? PbClock::now() : PbClock::time_point{};
+	double pb_lock_ms = 0.0, pb_u_ms = 0.0, pb_s_ms = 0.0, pb_set_ms = 0.0, pb_up_ms = 0.0, pb_d_ms = 0.0, pb_rb_ms = 0.0;
+	uint32_t pb_set_hits = 0, pb_set_misses = 0, pb_set_sd = 0, pb_set_m_lk = 0, pb_set_m_nc = 0, pb_set_m_s1 = 0, pb_set_m_rt = 0, pb_set_ps = 0;
+	struct PbTraceGuard {
+		bool enabled;
+		PbClock::time_point t0;
+		double &lock_ms, &u_ms, &s_ms, &set_ms, &up_ms, &d_ms, &rb_ms;
+		uint32_t &set_hits, &set_misses, &set_sd, &m_lk, &m_nc, &m_s1, &m_rt, &ps_sz;
+		AngeProductionPrepareBatchResultV1 *res;
+		~PbTraceGuard() noexcept {
+			if (!enabled) {
+				return;
+			}
+			const double tot_ms = std::chrono::duration<double, std::milli>(PbClock::now() - t0).count();
+			const uint64_t call_no = s_pb_calls.fetch_add(1u, std::memory_order_relaxed);
+			if (tot_ms >= 1.5 || (call_no & 255u) == 0u) {
+				std::printf("[GODOT_PB] tot=%.2f lock=%.2f u=%.2f(%u) s=%.2f(%u) set=%.2f(h=%u,m=%u[lk=%u,nc=%u,s1=%u,rt=%u],sd=%u,ps=%u) up=%.2f(%u) d=%.2f(%u) rb=%.2f(%u) st=%d\n",
+						tot_ms, lock_ms, u_ms, res->units_done, s_ms, res->storages_done,
+						set_ms, set_hits, set_misses, m_lk, m_nc, m_s1, m_rt, set_sd, ps_sz,
+						up_ms, res->uploads_done, d_ms, res->dispatches_done, rb_ms, res->readbacks_done,
+						int(res->status.native_error));
+				std::fflush(stdout);
+			}
+		}
+	} pb_trace_guard{ s_pb_trace, pb_t0, pb_lock_ms, pb_u_ms, pb_s_ms, pb_set_ms, pb_up_ms, pb_d_ms, pb_rb_ms, pb_set_hits, pb_set_misses, pb_set_sd, pb_set_m_lk, pb_set_m_nc, pb_set_m_s1, pb_set_m_rt, pb_set_ps, r_result };
+	auto pb_elapsed_ms = [](PbClock::time_point p_since) -> double {
+		return std::chrono::duration<double, std::milli>(PbClock::now() - p_since).count();
+	};
+	auto fail = [&](uint32_t p_stage, uint32_t p_index, GDExtensionDeviceSessionResultV1 p_status) {
+		r_result->failed_stage = p_stage;
+		r_result->failed_index = p_index;
+		r_result->status = p_status;
+		return p_status;
+	};
+	Lock lock(*this);
+	ProductionRequest *request = nullptr;
+	RenderingDevice *rd = nullptr;
+	Error error = production_request_locked(p_input->request, true, request, rd);
+	if (error != OK) {
+		ProductionRequest *retained = nullptr;
+		RenderingDevice *retained_device = nullptr;
+		if (production_request_locked(p_input->request, false, retained, retained_device) == OK && retained->contract_version != 2u) {
+			return fail(0, 0, { int32_t(ERR_INVALID_DATA), 0, 0, 0 });
+		}
+		return fail(0, 0, result(error, 16));
+	}
+	if (request->contract_version != 2u) {
+		return fail(0, 0, { int32_t(ERR_INVALID_DATA), 0, 0, 0 });
+	}
+	const bool need_rd_initial = p_input->unit_import_count > 0u || p_input->storage_import_count > 0u;
+	bool rd_locked = false;
+	if (need_rd_initial) {
+		if (!rd->_thread_safe_.try_lock()) {
+			return fail(0, 0, result(ERR_BUSY, 16));
+		}
+		rd_locked = true;
+	}
+	struct ConditionalRdUnlock {
+		RenderingDevice *&rd;
+		bool &locked;
+		~ConditionalRdUnlock() {
+			if (locked && rd) {
+				rd->_thread_safe_.unlock();
+				locked = false;
+			}
+		}
+	} rd_unlock{ rd, rd_locked };
+	if (unlikely(s_pb_trace)) {
+		pb_lock_ms = pb_elapsed_ms(pb_t0);
+	}
+
+	// Stage 1: Unit imports.
+	const PbClock::time_point pb_tu = s_pb_trace ? PbClock::now() : PbClock::time_point{};
+	for (uint32_t i = 0; i < p_input->unit_import_count; ++i) {
+		const auto &item = p_input->unit_imports[i];
+		if (item.reserved) {
+			return fail(1, i, result(ERR_INVALID_PARAMETER, 2));
+		}
+		const auto res = production_import_unit_locked(*request, *rd, item.resource_slot, item.backing);
+		if (res.native_error != OK) {
+			return fail(1, i, res);
+		}
+		++r_result->units_done;
+	}
+	if (unlikely(s_pb_trace)) {
+		pb_u_ms = pb_elapsed_ms(pb_tu);
+	}
+
+	// Stage 2: Storage imports.
+	const PbClock::time_point pb_ts = s_pb_trace ? PbClock::now() : PbClock::time_point{};
+	for (uint32_t i = 0; i < p_input->storage_import_count; ++i) {
+		const auto &item = p_input->storage_imports[i];
+		if (item.reserved) {
+			return fail(2, i, result(ERR_INVALID_PARAMETER, 2));
+		}
+		const auto res = production_import_storage_locked(*request, *rd, item.resource_slot, item.backing);
+		if (res.native_error != OK) {
+			return fail(2, i, res);
+		}
+		++r_result->storages_done;
+	}
+	if (unlikely(s_pb_trace)) {
+		pb_s_ms = pb_elapsed_ms(pb_ts);
+	}
+
+	// Stage 3: Set creates (persistent cache hits + deferred output sets directly under Lock;
+	// misses / scene-depth Set-1 cleanly invoke production_set_create or return partial progress).
+	const PbClock::time_point pb_tset = s_pb_trace ? PbClock::now() : PbClock::time_point{};
+	for (uint32_t i = 0; i < p_input->set_create_count; ++i) {
+		const auto &item = p_input->set_creates[i];
+		if (item.reserved || !item.binding_count || item.first_binding > p_input->set_binding_count ||
+				item.binding_count > p_input->set_binding_count - item.first_binding) {
+			if (unlikely(s_pb_trace)) {
+				pb_set_ms = pb_elapsed_ms(pb_tset);
+			}
+			return fail(3, i, result(ERR_INVALID_PARAMETER, 2));
+		}
+		const GDExtensionProductionSetBindingV1 *bindings = p_input->set_bindings + item.first_binding;
+		bool handled = false;
+		uint32_t miss_kind = 0u;
+		GDExtensionDeviceSessionResultV1 res = production_set_create_try_fast_locked(
+				*request, item.resource_slot, item.unit_slot, item.shader_set, bindings, item.binding_count, handled, &miss_kind);
+		if (!handled) {
+			if (unlikely(s_pb_trace)) {
+				if (miss_kind == 2u) {
+					++pb_set_sd;
+				} else {
+					++pb_set_misses;
+					if (miss_kind == 1u) {
+						++pb_set_m_lk;
+					} else if (miss_kind == 3u) {
+						++pb_set_m_nc;
+					} else if (miss_kind == 5u) {
+						++pb_set_m_s1;
+					} else {
+						++pb_set_m_rt;
+					}
+				}
+			}
+			// On the render thread, handle cacheable normal-set misses directly under
+			// Registry::Lock + RD lock without dropping/reacquiring RD lock or cycling
+			// the control cell 4x per miss.
+			if (miss_kind == 1u && rd && rd->render_thread_id == Thread::get_caller_id() &&
+					request->control.state == ProductionControlState::OWNER_CONSUMED &&
+					request->creating_set_count == 0) {
+				if (!rd_locked && rd->_thread_safe_.try_lock()) {
+					rd_locked = true;
+				}
+				if (rd_locked) {
+					res = production_set_create_miss_rt_locked(
+							*request, *rd, item.resource_slot, item.unit_slot, item.shader_set, bindings, item.binding_count, handled);
+					if (handled) {
+						if (res.native_error != OK) {
+							if (unlikely(s_pb_trace)) {
+								pb_set_ms = pb_elapsed_ms(pb_tset);
+							}
+							return fail(3, i, res);
+						}
+						if (unlikely(request->cancelled || request->release_started || request->frozen ||
+								request->attachment->closing || request->control.state != ProductionControlState::OWNER_CONSUMED)) {
+							error = production_request_locked(p_input->request, true, request, rd);
+							if (error != OK) {
+								++r_result->sets_done;
+								if (unlikely(s_pb_trace)) {
+									pb_set_ms = pb_elapsed_ms(pb_tset);
+								}
+								return fail(3, i + 1u, result(error, 16));
+							}
+						}
+					}
+				}
+			}
+			if (!handled) {
+				if (rd_locked) {
+					rd->_thread_safe_.unlock();
+					rd_locked = false;
+				}
+				unlock_mutex_for_call();
+				res = production_set_create(p_input->request, item.resource_slot, item.unit_slot, item.shader_set, bindings, item.binding_count);
+				relock_mutex_after_call();
+				if (res.native_error != OK) {
+					if (unlikely(s_pb_trace)) {
+						pb_set_ms = pb_elapsed_ms(pb_tset);
+					}
+					return fail(3, i, res);
+				}
+				// Re-resolve request; RD lock will be re-acquired once before Stage 5 if needed.
+				error = production_request_locked(p_input->request, true, request, rd);
+				if (error != OK) {
+					++r_result->sets_done;
+					if (unlikely(s_pb_trace)) {
+						pb_set_ms = pb_elapsed_ms(pb_tset);
+					}
+					return fail(3, i + 1u, result(error, 16));
+				}
+			}
+		} else if (res.native_error != OK) {
+			if (unlikely(s_pb_trace)) {
+				pb_set_ms = pb_elapsed_ms(pb_tset);
+			}
+			return fail(3, i, res);
+		} else if (unlikely(s_pb_trace)) {
+			++pb_set_hits;
+		}
+		++r_result->sets_done;
+	}
+	if (unlikely(s_pb_trace)) {
+		pb_set_ms = pb_elapsed_ms(pb_tset);
+		pb_set_ps = (request && request->attachment) ? request->attachment->persistent_set_lookup.size() : 0u;
+	}
+
+	// Stage 4: Context / data uploads.
+	const PbClock::time_point pb_tup = s_pb_trace ? PbClock::now() : PbClock::time_point{};
+	for (uint32_t i = 0; i < p_input->upload_count; ++i) {
+		const auto &item = p_input->uploads[i];
+		const auto res = production_prepare_upload_locked(*request, item.upload, item.payload, item.payload_bytes, false);
+		if (res.native_error != OK) {
+			if (unlikely(s_pb_trace)) {
+				pb_up_ms = pb_elapsed_ms(pb_tup);
+			}
+			return fail(4, i, res);
+		}
+		++r_result->uploads_done;
+	}
+	if (unlikely(s_pb_trace)) {
+		pb_up_ms = pb_elapsed_ms(pb_tup);
+	}
+
+	// Stage 5: Dispatches (acquire RD lock once here if not already held).
+	const PbClock::time_point pb_td = s_pb_trace ? PbClock::now() : PbClock::time_point{};
+	if (p_input->dispatch_count > 0u && !rd_locked) {
+		if (!rd->_thread_safe_.try_lock()) {
+			return fail(5, 0, result(ERR_BUSY, 16));
+		}
+		rd_locked = true;
+	}
+	for (uint32_t i = 0; i < p_input->dispatch_count; ++i) {
+		const auto &item = p_input->dispatches[i];
+		if (item.push_bytes > UINT32_MAX) {
+			if (unlikely(s_pb_trace)) {
+				pb_d_ms = pb_elapsed_ms(pb_td);
+			}
+			return fail(5, i, result(ERR_INVALID_PARAMETER, 2));
+		}
+		const auto res = production_prepare_dispatch_locked(*request, *rd, item.dispatch, item.push_data, uint32_t(item.push_bytes), false);
+		if (res.native_error != OK) {
+			if (unlikely(s_pb_trace)) {
+				pb_d_ms = pb_elapsed_ms(pb_td);
+			}
+			return fail(5, i, res);
+		}
+		++r_result->dispatches_done;
+	}
+	if (rd_locked) {
+		rd->_thread_safe_.unlock();
+		rd_locked = false;
+	}
+	if (unlikely(s_pb_trace)) {
+		pb_d_ms = pb_elapsed_ms(pb_td);
+	}
+
+	// Stage 6: Readbacks.
+	const PbClock::time_point pb_trb = s_pb_trace ? PbClock::now() : PbClock::time_point{};
+	for (uint32_t i = 0; i < p_input->readback_count; ++i) {
+		const auto &item = p_input->readbacks[i];
+		if (item.reserved) {
+			if (unlikely(s_pb_trace)) {
+				pb_rb_ms = pb_elapsed_ms(pb_trb);
+			}
+			return fail(6, i, result(ERR_INVALID_PARAMETER, 2));
+		}
+		const auto res = production_prepare_readback_locked(*request, item.copy_action_ordinal, item.readback_slot);
+		if (res.native_error != OK) {
+			if (unlikely(s_pb_trace)) {
+				pb_rb_ms = pb_elapsed_ms(pb_trb);
+			}
+			return fail(6, i, res);
+		}
+		++r_result->readbacks_done;
+	}
+	if (unlikely(s_pb_trace)) {
+		pb_rb_ms = pb_elapsed_ms(pb_trb);
+	}
+
+	r_result->failed_stage = 0;
+	r_result->failed_index = 0;
+	r_result->status = result(OK);
+	return r_result->status;
 }
 GDExtensionDeviceSessionResultV1 Registry::production_control_receipt(GDExtensionProductionRequestRefV1 ref, uint64_t expected, GDExtensionProductionControlReceiptV1 *out) {
 	if (!aligned(out)) {
@@ -3367,7 +3691,7 @@ Error Registry::production_poll_native_locked(ProductionRequest &r, RDD &driver,
 }
 
 void Registry::production_observe_completed_frames_rt(RenderingDevice &p_rd, bool p_allow_pure_compute_wait) {
-	production_persistent_sets_reap_and_retire_rt(&p_rd, false);
+	production_persistent_sets_reap_and_retire_rt(&p_rd, false, !p_allow_pure_compute_wait);
 	if (!p_rd.driver || p_rd.native_disposal_active || p_rd.frame_wait_draining || p_rd.render_thread_id != Thread::get_caller_id()) {
 		return;
 	}
@@ -3757,6 +4081,164 @@ GDExtensionDeviceSessionResultV1 Registry::production_copy(GDExtensionProduction
 	std::memcpy(destination, request->attachment->readback_bytes + cell.bytes_offset, size_t(declaration.byte_size));
 	*written = declaration.byte_size;
 	return result(OK);
+}
+
+GDExtensionDeviceSessionResultV1 Registry::production_copy_readbacks_batch_v1(
+		GDExtensionProductionRequestRefV1 p_request,
+		uint64_t p_revision,
+		const AngeProductionCopyReadbacksBatchInputV1 *p_input,
+		AngeProductionCopyReadbacksBatchResultV1 *r_result) {
+	if (!aligned(r_result)) {
+		return result(ERR_INVALID_PARAMETER, 2);
+	}
+	const bool result_abi_zero = r_result->abi.abi_version == 0u &&
+			r_result->abi.struct_size == 0u &&
+			r_result->abi.reserved == 0ull;
+	const bool result_abi_valid = r_result->abi.abi_version == 1u &&
+			r_result->abi.struct_size == sizeof(AngeProductionCopyReadbacksBatchResultV1) &&
+			r_result->abi.reserved == 0ull;
+	if (!result_abi_zero && !result_abi_valid) {
+		return result(ERR_INVALID_PARAMETER, 2);
+	}
+	*r_result = {};
+	r_result->abi = { 1u, sizeof(AngeProductionCopyReadbacksBatchResultV1), 0ull };
+	r_result->copied_count = 0u;
+	r_result->failed_index = UINT32_MAX;
+
+	if (!aligned(p_input) ||
+			p_input->abi.abi_version != 1u ||
+			p_input->abi.struct_size != sizeof(AngeProductionCopyReadbacksBatchInputV1) ||
+			p_input->abi.reserved != 0ull ||
+			p_input->reserved != 0u ||
+			!separate(p_input, sizeof(*p_input), r_result, sizeof(*r_result))) {
+		r_result->status = result(ERR_INVALID_PARAMETER, 2);
+		return r_result->status;
+	}
+	const uint32_t count = p_input->count;
+	AngeProductionCopyReadbackItemV1 *items = p_input->items;
+	if (count > 0u) {
+		if (!aligned(items) ||
+				uint64_t(count) > SIZE_MAX / sizeof(AngeProductionCopyReadbackItemV1) ||
+				!separate(items, size_t(count) * sizeof(AngeProductionCopyReadbackItemV1), r_result, sizeof(*r_result))) {
+			r_result->status = result(ERR_INVALID_PARAMETER, 2);
+			return r_result->status;
+		}
+	}
+
+	Lock lock(*this);
+	ProductionRequest *request = nullptr;
+	RenderingDevice *rd = nullptr;
+	const Error error = production_request_locked(p_request, false, request, rd);
+	if (error != OK) {
+		r_result->status = result(error, 16);
+		return r_result->status;
+	}
+	if (request->capture_inflight || request->continuation_inflight) {
+		r_result->status = result(ERR_BUSY, 16);
+		return r_result->status;
+	}
+	if (p_revision != request->revision) {
+		r_result->status = result(ERR_DOES_NOT_EXIST, 16);
+		return r_result->status;
+	}
+
+	const size_t items_bytes = size_t(count) * sizeof(AngeProductionCopyReadbackItemV1);
+	const void *arena = request->attachment->arena;
+	const size_t arena_bytes = size_t(request->attachment->quote.allocation_bytes);
+	if (!separate(r_result, sizeof(*r_result), arena, arena_bytes) ||
+			(count > 0u && !separate(items, items_bytes, arena, arena_bytes))) {
+		r_result->status = result(ERR_INVALID_PARAMETER, 2);
+		return r_result->status;
+	}
+
+	const uint64_t attachment_rb_bytes = request->attachment->quote.capacity.readback_bytes;
+	const uint64_t request_rb_offset = request->readback_offset;
+	const uint64_t request_rb_bytes = request->capacity.readback_bytes;
+	const uint8_t *rb_src_base = request->attachment->readback_bytes;
+
+	for (uint32_t i = 0u; i < count; ++i) {
+		auto fail_item = [&](GDExtensionDeviceSessionResultV1 p_err) {
+			r_result->copied_count = i;
+			r_result->failed_index = i;
+			r_result->status = p_err;
+			return p_err;
+		};
+		AngeProductionCopyReadbackItemV1 &item = items[i];
+		if (item.reserved != 0u ||
+				item.capacity > SIZE_MAX ||
+				(item.capacity > 0u && (!item.dst ||
+						!separate(item.dst, size_t(item.capacity), items, items_bytes) ||
+						!separate(item.dst, size_t(item.capacity), r_result, sizeof(*r_result))))) {
+			return fail_item(result(ERR_INVALID_PARAMETER, 2));
+		}
+		if (item.readback_slot >= request->readback_count) {
+			return fail_item(result(ERR_INVALID_PARAMETER, 2));
+		}
+		const auto &cell = request->readbacks[item.readback_slot];
+		const auto &declaration = cell.declaration;
+		if (cell.request != request || declaration.resource_slot >= request->resource_count) {
+			return fail_item(result(ERR_INVALID_DATA, 16));
+		}
+		const auto &resource = request->resources[declaration.resource_slot];
+		if (!resource.imported || !same_request_readback_complete(cell.source, request->serial, resource.backing_serial, declaration.byte_offset, declaration.byte_size)) {
+			return fail_item(result(cell.source.error != OK ? cell.source.error : ERR_BUSY, 16));
+		}
+		bool covered = false;
+		if (declaration.copy_action_ordinal < request->action_count) {
+			for (uint32_t g = request->actions[declaration.copy_action_ordinal].first_graph; g != UINT32_MAX; g = request->graphs[g].action_next_graph) {
+				if (g >= request->graph_count) {
+					return fail_item(result(ERR_BUSY, 16));
+				}
+				const auto &graph = request->graphs[g];
+				if (graph.fact.action_ordinal != declaration.copy_action_ordinal) {
+					continue;
+				}
+				if (graph.pending || graph.fact.issue_error != OK) {
+					return fail_item(result(ERR_BUSY, 16));
+				}
+				bool issued = false;
+				for (uint32_t n = graph.first_native; n != UINT32_MAX; n = request->natives[n].graph_next_native) {
+					if (n >= request->native_count) {
+						return fail_item(result(ERR_BUSY, 16));
+					}
+					if (request->natives[n].fact.membership_parent != g) {
+						continue;
+					}
+					const ProductionNativeCell *owner = nullptr;
+					if (production_native_owner_locked(*request, n, owner) != OK || owner->observation.state != NativeSourceObservation::State::Complete) {
+						return fail_item(result(ERR_BUSY, 16));
+					}
+					issued = true;
+				}
+				if (!issued) {
+					return fail_item(result(ERR_BUSY, 16));
+				}
+				covered = true;
+			}
+		}
+		if (!covered) {
+			return fail_item(result(ERR_BUSY, 16));
+		}
+		if (item.capacity < declaration.byte_size) {
+			return fail_item(result(ERR_PARAMETER_RANGE_ERROR, 19));
+		}
+		if (!range(cell.bytes_offset, declaration.byte_size, attachment_rb_bytes) ||
+				cell.bytes_offset < request_rb_offset ||
+				!range(cell.bytes_offset - request_rb_offset, declaration.byte_size, request_rb_bytes) ||
+				!item.dst) {
+			return fail_item(result(ERR_INVALID_DATA, 16));
+		}
+		if (!separate(item.dst, size_t(declaration.byte_size), arena, arena_bytes)) {
+			return fail_item(result(ERR_INVALID_PARAMETER, 2));
+		}
+		std::memcpy(item.dst, rb_src_base + cell.bytes_offset, size_t(declaration.byte_size));
+		item.written = declaration.byte_size;
+	}
+
+	r_result->copied_count = count;
+	r_result->failed_index = UINT32_MAX;
+	r_result->status = result(OK);
+	return r_result->status;
 }
 
 GDExtensionDeviceSessionResultV1 Registry::production_cancel(GDExtensionProductionRequestRefV1 ref) {
@@ -6124,7 +6606,9 @@ GDExtensionDeviceSessionResultV1 Registry::production_close(GDExtensionProductio
 	CRASH_COND(!a->persistent_sets_pending_reap.is_empty());
 	CRASH_COND(a->persistent_set_lru_head != nullptr || a->persistent_set_lru_tail != nullptr);
 	CRASH_COND(!a->persistent_set_lookup.is_empty());
+	CRASH_COND(!a->persistent_set_physicals.is_empty());
 	CRASH_COND(!a->persistent_sets_by_dep.is_empty());
+	CRASH_COND(!a->persistent_sets_by_external_rid.is_empty());
 	destroy(a->requests, a->quote.capacity.requests);
 	destroy_dual(a->actions, a->actions_hwm, a->actions_top_lwm, a->quote.capacity.suboperations);
 	destroy_dual(a->resources, a->resources_hwm, a->resources_top_lwm, a->quote.capacity.resources);

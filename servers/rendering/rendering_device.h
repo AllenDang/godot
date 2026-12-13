@@ -3097,6 +3097,7 @@ public:
 	Error _flush_and_stall_for_all_frames(bool p_begin_frame = true);
 	void pump_qualification_frame_if_idle();
 	void poll_completed_production_frames_nonblocking();
+	void pump_production_compute_frame_rt(uint64_t p_wait_budget_usec);
 
 	template <typename T>
 	void _free_rids(T &p_owner, const char *p_type);

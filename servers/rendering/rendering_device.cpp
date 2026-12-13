@@ -14509,6 +14509,94 @@ void RenderingDevice::poll_completed_production_frames_nonblocking() {
 	}
 }
 
+void RenderingDevice::pump_production_compute_frame_rt(uint64_t p_wait_budget_usec) {
+	if (!is_main_instance || render_thread_id != Thread::get_caller_id() || !driver || frames.size() < 2 || uint32_t(frame) >= frames.size() || !draw_graph.is_initialized()) {
+		return;
+	}
+	if (frame_wait_draining || draw_list.active || compute_list.active || raytracing_list.active) {
+		return;
+	}
+	auto &exit_reg = GDExtensionDeviceExit::Registry::get_singleton();
+	if (has_pending_production_frame_maintenance()) {
+		exit_reg.try_complete_pending_production_frame_maintenance(*this);
+	}
+	if (native_disposal_active) {
+		(void)_native_disposal_maintenance();
+	}
+	if (qualification_frame_advance_pending) {
+		(void)_begin_frame(true);
+	}
+	if (native_disposal_active || has_pending_production_frame_maintenance()) {
+		exit_reg.production_observe_completed_frames_rt(*this, true);
+		return;
+	}
+	if (!frames[frame].swap_chains_to_present.is_empty() || !frames[frame].download_texture_get_data_requests.is_empty()) {
+		return;
+	}
+	if (_ensure_recording_ready() != OK) {
+		return;
+	}
+	// Dispatch queued SCENE_PHASE_BEFORE_PARTICLES production RECORD requests
+	// directly on the render thread without forcing a full 3D viewport redraw.
+	exit_reg.scene_phase_dispatch(*this);
+	const bool has_recorded_compute = frames[frame].primary_command_buffer_begun &&
+			(!frames[frame].download_buffer_get_data_requests.is_empty() ||
+					!frames[frame].qualification_tickets.is_empty() ||
+					draw_graph.qualification_command_count() > 0 ||
+					draw_graph.has_driver_callbacks() ||
+					exit_reg.has_active_production_requests(this) ||
+					exit_reg.has_natural_close_pending_work(this));
+	if (has_recorded_compute) {
+		// Same-slot in-place compute submit: seal and execute the current pure-compute
+		// frame slot without rotating into an in-flight 3D display swapchain slot
+		// (which otherwise blocks 12-20ms on CAMetalLayer VSync inside _begin_frame).
+		const uint32_t submitted_slot = uint32_t(frame);
+		if (_end_frame() == OK && _execute_frame(false) == OK) {
+			qualification_frame_advance_pending = true;
+			bool slot_completed = !frames[submitted_slot].fence_signaled;
+			if (!slot_completed && p_wait_budget_usec > 0 && submitted_slot < frames.size() && !frames[submitted_slot].disposal.active) {
+				const uint64_t deadline = OS::get_singleton()->get_ticks_usec() + p_wait_budget_usec;
+				while (frames[submitted_slot].fence_signaled && frame_issue_error == OK && frame_wait_error == OK && OS::get_singleton()->get_ticks_usec() < deadline) {
+					if (_stall_for_frame(submitted_slot, true) == OK) {
+						slot_completed = true;
+						break;
+					}
+					OS::get_singleton()->delay_usec(50);
+				}
+			}
+			if (has_pending_production_frame_maintenance()) {
+				exit_reg.try_complete_pending_production_frame_maintenance(*this);
+			}
+			if (native_disposal_active) {
+				(void)_native_disposal_maintenance();
+			}
+			if (slot_completed && qualification_frame_advance_pending) {
+				(void)_begin_frame(true, true);
+			}
+		}
+	} else if (p_wait_budget_usec > 0) {
+		const uint64_t deadline = OS::get_singleton()->get_ticks_usec() + p_wait_budget_usec;
+		while (frame_issue_error == OK && frame_wait_error == OK && OS::get_singleton()->get_ticks_usec() < deadline) {
+			bool any_pending = false;
+			for (uint32_t fi = 0; fi < frames.size(); ++fi) {
+				if (fi == uint32_t(frame)) {
+					continue;
+				}
+				if (frames[fi].fence_signaled && !frames[fi].disposal.active) {
+					if (_stall_for_frame(fi, true) != OK) {
+						any_pending = true;
+					}
+				}
+			}
+			if (!any_pending) {
+				break;
+			}
+			OS::get_singleton()->delay_usec(50);
+		}
+	}
+	exit_reg.production_observe_completed_frames_rt(*this, true);
+}
+
 void RenderingDevice::pump_qualification_frame_if_idle() {
 	if (!is_main_instance || render_thread_id != Thread::get_caller_id() || frames.is_empty() || uint32_t(frame) >= frames.size() || !draw_graph.is_initialized()) {
 		return;

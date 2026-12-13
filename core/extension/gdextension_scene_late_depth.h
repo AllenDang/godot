@@ -88,5 +88,6 @@ void dispatch_late_transparent_depth_phase(RenderingDevice &p_device);
 void dispatch_late_transparent_depth_phase(RenderingDevice &p_device, const LateTransparentDepthDescriptor &p_descriptor);
 bool get_current_late_transparent_depth_descriptor(LateTransparentDepthDescriptor &r_descriptor);
 bool get_last_published_late_transparent_depth_descriptor(RID p_viewport, LateTransparentDepthDescriptor &r_descriptor);
+bool production_persistent_sets_evict_for_external_rids_rt(RenderingDevice *p_rd, const RID *p_rids, uint32_t p_count);
 
 } // namespace GDExtensionDeviceExit

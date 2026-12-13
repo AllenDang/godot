@@ -1593,12 +1593,12 @@ std::optional<std::shared_ptr<MDLibrary>> RenderingDeviceDriverMetal::shader_cac
 				if (std::shared_ptr<MDLibrary> *ep = _prewarmed_libraries.getptr(key); ep != nullptr) {
 					dropped_prewarm = std::move(*ep);
 					_prewarmed_libraries.erase(key);
-				}
-				for (uint32_t i = 0; i < _prewarmed_order.size();) {
-					if (memcmp(_prewarmed_order[i].data, key.data, sizeof(key.data)) == 0) {
-						_prewarmed_order.remove_at(i);
-					} else {
-						++i;
+					for (uint32_t i = 0; i < _prewarmed_order.size();) {
+						if (memcmp(_prewarmed_order[i].data, key.data, sizeof(key.data)) == 0) {
+							_prewarmed_order.remove_at(i);
+						} else {
+							++i;
+						}
 					}
 				}
 				result = std::move(lib);
@@ -1608,12 +1608,12 @@ std::optional<std::shared_ptr<MDLibrary>> RenderingDeviceDriverMetal::shader_cac
 				if (std::shared_ptr<MDLibrary> *ep = _prewarmed_libraries.getptr(key); ep != nullptr) {
 					dropped_prewarm = std::move(*ep);
 					_prewarmed_libraries.erase(key);
-				}
-				for (uint32_t i = 0; i < _prewarmed_order.size();) {
-					if (memcmp(_prewarmed_order[i].data, key.data, sizeof(key.data)) == 0) {
-						_prewarmed_order.remove_at(i);
-					} else {
-						++i;
+					for (uint32_t i = 0; i < _prewarmed_order.size();) {
+						if (memcmp(_prewarmed_order[i].data, key.data, sizeof(key.data)) == 0) {
+							_prewarmed_order.remove_at(i);
+						} else {
+							++i;
+						}
 					}
 				}
 			}
@@ -1638,12 +1638,12 @@ void RenderingDeviceDriverMetal::_erase_prewarmed_library(const SHA256Digest &p_
 		if (std::shared_ptr<MDLibrary> *ep = _prewarmed_libraries.getptr(p_key); ep != nullptr) {
 			dropped = std::move(*ep);
 			_prewarmed_libraries.erase(p_key);
-		}
-		for (uint32_t i = 0; i < _prewarmed_order.size();) {
-			if (memcmp(_prewarmed_order[i].data, p_key.data, sizeof(p_key.data)) == 0) {
-				_prewarmed_order.remove_at(i);
-			} else {
-				++i;
+			for (uint32_t i = 0; i < _prewarmed_order.size();) {
+				if (memcmp(_prewarmed_order[i].data, p_key.data, sizeof(p_key.data)) == 0) {
+					_prewarmed_order.remove_at(i);
+				} else {
+					++i;
+				}
 			}
 		}
 	}
@@ -1800,9 +1800,9 @@ void RenderingDeviceDriverMetal::shader_prewarm_container_async(const Ref<Render
 				}
 
 				NS::SharedPtr<NS::AutoreleasePool> pso_pool = NS::TransferPtr(NS::AutoreleasePool::alloc()->init());
+				NS::Error *lib_err = nullptr;
 				NS::SharedPtr<NS::String> source_ns = NS::TransferPtr(
 						NS::String::alloc()->init((void *)decompressed_code.ptr(), shader_data.source_size, NS::UTF8StringEncoding));
-				NS::Error *lib_err = nullptr;
 				NS::SharedPtr<MTL::Library> temp_lib = NS::TransferPtr(device->newLibrary(source_ns.get(), options.get(), &lib_err));
 				if (temp_lib && lib_err == nullptr) {
 					NS::SharedPtr<MTL::Function> func = NS::TransferPtr(temp_lib->newFunction(MTLSTR("main0")));
@@ -1851,7 +1851,7 @@ void RenderingDeviceDriverMetal::shader_prewarm_container_async(const Ref<Render
 							desc->setBinaryArchives(archives.get());
 							{
 								std::shared_lock<std::shared_mutex> compute_read_lock(compute_archive_serialize_mutex);
-								if (!already_in_compute_archive && compute_arc_loaded_from_disk) {
+								if (compute_arc_loaded_from_disk) {
 									NS::Error *probe_err = nullptr;
 									state = NS::TransferPtr(device->newComputePipelineState(
 											desc.get(), MTL::PipelineOptionFailOnBinaryArchiveMiss, nullptr, &probe_err));
@@ -1860,11 +1860,18 @@ void RenderingDeviceDriverMetal::shader_prewarm_container_async(const Ref<Render
 									} else {
 										state.reset();
 									}
-								}
-								if (!state) {
+								} else if (already_in_compute_archive) {
 									state = NS::TransferPtr(device->newComputePipelineState(
 											desc.get(), MTL::PipelineOptionNone, nullptr, &pso_err));
 								}
+							}
+							if (!state && pso_err == nullptr) {
+								// Cold compile fallback runs unlocked so worker threads never form
+								// a reader-writer lock convoy against addComputePipelineFunctions.
+								desc->setBinaryArchives(nullptr);
+								state = NS::TransferPtr(device->newComputePipelineState(
+										desc.get(), MTL::PipelineOptionNone, nullptr, &pso_err));
+								desc->setBinaryArchives(archives.get());
 							}
 							if (pso_err == nullptr && state) {
 								if (already_in_compute_archive || compute_arc_probed_hit) {
@@ -1963,7 +1970,15 @@ void RenderingDeviceDriverMetal::shader_prewarm_container_async(const Ref<Render
 					to_start = std::move(existing);
 				} else {
 					_shader_cache.erase(library_key);
-					_prewarmed_libraries.erase(library_key);
+					if (_prewarmed_libraries.erase(library_key)) {
+						for (uint32_t i = 0; i < _prewarmed_order.size();) {
+							if (memcmp(_prewarmed_order[i].data, library_key.data, sizeof(library_key.data)) == 0) {
+								_prewarmed_order.remove_at(i);
+							} else {
+								++i;
+							}
+						}
+					}
 				}
 			}
 			if (!to_start) {
@@ -1988,8 +2003,14 @@ void RenderingDeviceDriverMetal::shader_prewarm_container_async(const Ref<Render
 			}
 		}
 		// Drop evicted libraries outside _shader_cache_lock (~MDLibrary calls shader_cache_free_entry).
+		for (std::shared_ptr<MDLibrary> &ev : evicted) {
+			if (ev) {
+				(void)ev->release_loaded_library();
+			}
+		}
 		evicted.clear();
 		if (to_start) {
+			to_start->mark_used_frame(last_segment_frame.load(std::memory_order_relaxed));
 			if (p_wait_ready) {
 				// Running on a background worker thread: compile/wait here so
 				// Main/Render Thread compute_pipeline_create hits an already-loaded MTLLibrary.
@@ -1997,7 +2018,6 @@ void RenderingDeviceDriverMetal::shader_prewarm_container_async(const Ref<Render
 			} else {
 				to_start->start_async_compile(_async_prewarm_group);
 			}
-			_track_warm_lazy_library(to_start, false);
 		}
 	}
 }
@@ -2215,7 +2235,8 @@ RDD::ShaderID RenderingDeviceDriverMetal::shader_create_from_container(const Ref
 			if (library &&
 					pipeline_cache_mode == PipelineCacheMode::PERSIST &&
 					!mtl_reflection_data.needs_debug_logging() &&
-					(shader.shader_stage == RDD::SHADER_STAGE_VERTEX || shader.shader_stage == RDD::SHADER_STAGE_FRAGMENT) &&
+					(shader.shader_stage == RDD::SHADER_STAGE_VERTEX ||
+							shader.shader_stage == RDD::SHADER_STAGE_FRAGMENT) &&
 					shader_data.source_size >= RENDER_AIR_CACHE_MIN_SOURCE_BYTES) {
 				MDLibrary::AirCacheSpec air_spec;
 				air_spec.path = _pipeline_get_air_cache_dir().path_join(String::hex_encode_buffer(key_bytes.ptr(), key_bytes.size()) + ".metallib");
@@ -2975,7 +2996,9 @@ namespace {
 struct RenderAirCompileJob {
 	RenderingDeviceDriverMetal *driver = nullptr;
 	std::shared_ptr<MDLibrary> library;
+	Vector<uint8_t> raw_source_bytes;
 	MDLibrary::AirCacheSpec spec;
+	uint64_t max_dir_bytes = 0;
 	std::atomic<bool> *tearing_down = nullptr;
 	dispatch_group_t group = nullptr;
 };
@@ -2983,6 +3006,146 @@ struct RenderAirCompileJob {
 static bool _has_xcrun_metal_toolchain() {
 	static const bool available = (::access("/usr/bin/xcrun", X_OK) == 0);
 	return available;
+}
+
+static void _run_air_compile_job(void *p_ctx) {
+	static dispatch_semaphore_t air_compile_sem = dispatch_semaphore_create(3);
+	static std::atomic<uint64_t> air_tmp_seq{ 1 };
+	RenderAirCompileJob *j = static_cast<RenderAirCompileJob *>(p_ctx);
+	dispatch_group_t grp = j->group;
+	auto cleanup_and_exit = [&]() {
+		delete j;
+		if (grp != nullptr) {
+			dispatch_group_leave(grp);
+		}
+	};
+	if (j->tearing_down->load(std::memory_order_acquire) || FileAccess::exists(j->spec.path)) {
+		cleanup_and_exit();
+		return;
+	}
+	dispatch_semaphore_wait(air_compile_sem, DISPATCH_TIME_FOREVER);
+	if (!j->tearing_down->load(std::memory_order_acquire) && !FileAccess::exists(j->spec.path)) {
+		String air_dir = j->spec.path.get_base_dir();
+		DirAccess::make_dir_recursive_absolute(air_dir);
+
+		uint64_t existing_bytes = 0;
+		Ref<DirAccess> dir = DirAccess::open(air_dir);
+		if (dir.is_valid()) {
+			dir->list_dir_begin();
+			String fname = dir->get_next();
+			while (!fname.is_empty()) {
+				if (!dir->current_is_dir() && fname.ends_with(".metallib") && !fname.begins_with(".tmp.")) {
+					const int64_t fsz = FileAccess::get_size(air_dir.path_join(fname));
+					if (fsz > 0) {
+						existing_bytes += uint64_t(fsz);
+					}
+				}
+				fname = dir->get_next();
+			}
+			dir->list_dir_end();
+		}
+
+		Vector<uint8_t> src_bytes;
+		const bool has_src = !j->raw_source_bytes.is_empty()
+				? ((src_bytes = std::move(j->raw_source_bytes)), true)
+				: (j->library && j->library->copy_decompressed_source(src_bytes) && !src_bytes.is_empty());
+		if (existing_bytes < j->max_dir_bytes && has_src && !src_bytes.is_empty()) {
+			const uint64_t seq = air_tmp_seq.fetch_add(1, std::memory_order_relaxed);
+			const String prefix = air_dir.path_join(vformat(".tmp.%d.%s", int(::getpid()), String::num_uint64(seq)));
+			const String tmp_src = prefix + ".metal";
+			const String tmp_out = prefix + ".metallib";
+
+			bool wrote_src = false;
+			{
+				Ref<FileAccess> sf = FileAccess::open(tmp_src, FileAccess::WRITE);
+				if (sf.is_valid()) {
+					sf->store_buffer(src_bytes.ptr(), src_bytes.size());
+					sf->flush();
+					wrote_src = true;
+				}
+			}
+			if (wrote_src && !j->tearing_down->load(std::memory_order_acquire)) {
+				const uint32_t msl_maj = j->spec.msl_version / 10000u;
+				const uint32_t msl_min = (j->spec.msl_version / 100u) % 100u;
+				CharString std_arg = vformat("-std=metal%d.%d", int(msl_maj > 0 ? msl_maj : 3u), int(msl_maj > 0 ? msl_min : 1u)).utf8();
+				CharString math_arg = CharString(j->spec.disable_fast_math ? "-fmetal-math-mode=safe" : "-fmetal-math-mode=fast");
+				CharString src_arg = tmp_src.utf8();
+				CharString out_arg = tmp_out.utf8();
+
+				LocalVector<char *> argv;
+				argv.push_back(const_cast<char *>("/usr/bin/xcrun"));
+				argv.push_back(const_cast<char *>("-sdk"));
+				argv.push_back(const_cast<char *>("macosx"));
+				argv.push_back(const_cast<char *>("metal"));
+				argv.push_back(const_cast<char *>("-O3"));
+				argv.push_back(const_cast<char *>("-Wno-unused-variable"));
+				argv.push_back(const_cast<char *>("-Wno-uninitialized"));
+				argv.push_back(const_cast<char *>("-Wno-unused-function"));
+				argv.push_back(const_cast<char *>(std_arg.get_data()));
+				if (j->spec.position_invariant) {
+					argv.push_back(const_cast<char *>("-fpreserve-invariance"));
+				}
+				argv.push_back(const_cast<char *>(math_arg.get_data()));
+				argv.push_back(const_cast<char *>(src_arg.get_data()));
+				argv.push_back(const_cast<char *>("-o"));
+				argv.push_back(const_cast<char *>(out_arg.get_data()));
+				argv.push_back(nullptr);
+
+				posix_spawn_file_actions_t actions;
+				posix_spawn_file_actions_init(&actions);
+				posix_spawn_file_actions_addopen(&actions, STDOUT_FILENO, "/dev/null", O_WRONLY, 0);
+				posix_spawn_file_actions_addopen(&actions, STDERR_FILENO, "/dev/null", O_WRONLY, 0);
+
+				posix_spawnattr_t attr;
+				posix_spawnattr_init(&attr);
+				posix_spawnattr_setflags(&attr, POSIX_SPAWN_SETPGROUP);
+				posix_spawnattr_setpgroup(&attr, 0);
+
+				pid_t child_pid = -1;
+				const int spawn_rc = ::posix_spawn(&child_pid, "/usr/bin/xcrun", &actions, &attr, argv.ptr(), environ);
+				posix_spawnattr_destroy(&attr);
+				posix_spawn_file_actions_destroy(&actions);
+
+				if (spawn_rc == 0 && child_pid > 0) {
+					int status = 0;
+					bool exited = false;
+					for (uint32_t poll_i = 0; poll_i < 750u; ++poll_i) {
+						const pid_t w = ::waitpid(child_pid, &status, WNOHANG);
+						if (w == child_pid) {
+							exited = true;
+							break;
+						}
+						if (w < 0) {
+							break;
+						}
+						if (j->tearing_down->load(std::memory_order_acquire)) {
+							::kill(-child_pid, SIGKILL);
+							::waitpid(child_pid, &status, 0);
+							break;
+						}
+						::usleep(20000);
+					}
+					if (!exited && !j->tearing_down->load(std::memory_order_acquire)) {
+						::kill(-child_pid, SIGKILL);
+						::waitpid(child_pid, &status, 0);
+					}
+					if (exited && WIFEXITED(status) && WEXITSTATUS(status) == 0 &&
+							!j->tearing_down->load(std::memory_order_acquire) &&
+							FileAccess::exists(tmp_out) && FileAccess::get_size(tmp_out) > 0) {
+						DirAccess::rename_absolute(tmp_out, j->spec.path);
+					}
+				}
+			}
+			if (FileAccess::exists(tmp_src)) {
+				DirAccess::remove_absolute(tmp_src);
+			}
+			if (FileAccess::exists(tmp_out)) {
+				DirAccess::remove_absolute(tmp_out);
+			}
+		}
+	}
+	dispatch_semaphore_signal(air_compile_sem);
+	cleanup_and_exit();
 }
 } // namespace
 
@@ -3017,150 +3180,15 @@ void RenderingDeviceDriverMetal::_maybe_enqueue_render_air_cache_compile(const s
 	auto *job = new RenderAirCompileJob{
 		this,
 		p_library,
+		Vector<uint8_t>(),
 		*spec,
+		RENDER_AIR_CACHE_MAX_DIR_BYTES,
 		&archive_tearing_down,
 		_air_compile_group,
 	};
 	dispatch_group_enter(_air_compile_group);
 	dispatch_queue_t q = dispatch_get_global_queue(QOS_CLASS_UTILITY, 0);
-	dispatch_async_f(q, job, [](void *p_ctx) {
-		static dispatch_semaphore_t air_compile_sem = dispatch_semaphore_create(3);
-		static std::atomic<uint64_t> air_tmp_seq{ 1 };
-		RenderAirCompileJob *j = static_cast<RenderAirCompileJob *>(p_ctx);
-		dispatch_group_t grp = j->group;
-		auto cleanup_and_exit = [&]() {
-			delete j;
-			if (grp != nullptr) {
-				dispatch_group_leave(grp);
-			}
-		};
-		if (j->tearing_down->load(std::memory_order_acquire) || FileAccess::exists(j->spec.path)) {
-			cleanup_and_exit();
-			return;
-		}
-		dispatch_semaphore_wait(air_compile_sem, DISPATCH_TIME_FOREVER);
-		if (!j->tearing_down->load(std::memory_order_acquire) && !FileAccess::exists(j->spec.path)) {
-			String air_dir = j->spec.path.get_base_dir();
-			DirAccess::make_dir_recursive_absolute(air_dir);
-
-			uint64_t existing_bytes = 0;
-			Ref<DirAccess> dir = DirAccess::open(air_dir);
-			if (dir.is_valid()) {
-				dir->list_dir_begin();
-				String fname = dir->get_next();
-				while (!fname.is_empty()) {
-					if (!dir->current_is_dir() && fname.ends_with(".metallib")) {
-						const int64_t fsz = FileAccess::get_size(air_dir.path_join(fname));
-						if (fsz > 0) {
-							existing_bytes += uint64_t(fsz);
-						}
-					}
-					fname = dir->get_next();
-				}
-				dir->list_dir_end();
-			}
-
-			Vector<uint8_t> src_bytes;
-			if (existing_bytes < RenderingDeviceDriverMetal::RENDER_AIR_CACHE_MAX_DIR_BYTES &&
-					j->library->copy_decompressed_source(src_bytes) &&
-					!src_bytes.is_empty()) {
-				const uint64_t seq = air_tmp_seq.fetch_add(1, std::memory_order_relaxed);
-				const String prefix = air_dir.path_join(vformat(".tmp.%d.%s", int(::getpid()), String::num_uint64(seq)));
-				const String tmp_src = prefix + ".metal";
-				const String tmp_out = prefix + ".metallib";
-
-				bool wrote_src = false;
-				{
-					Ref<FileAccess> sf = FileAccess::open(tmp_src, FileAccess::WRITE);
-					if (sf.is_valid()) {
-						sf->store_buffer(src_bytes.ptr(), src_bytes.size());
-						sf->flush();
-						wrote_src = true;
-					}
-				}
-				if (wrote_src && !j->tearing_down->load(std::memory_order_acquire)) {
-					const uint32_t msl_maj = j->spec.msl_version / 10000u;
-					const uint32_t msl_min = (j->spec.msl_version / 100u) % 100u;
-					CharString std_arg = vformat("-std=metal%d.%d", int(msl_maj > 0 ? msl_maj : 3u), int(msl_maj > 0 ? msl_min : 1u)).utf8();
-					CharString math_arg = CharString(j->spec.disable_fast_math ? "-fmetal-math-mode=safe" : "-fmetal-math-mode=fast");
-					CharString src_arg = tmp_src.utf8();
-					CharString out_arg = tmp_out.utf8();
-
-					LocalVector<char *> argv;
-					argv.push_back(const_cast<char *>("/usr/bin/xcrun"));
-					argv.push_back(const_cast<char *>("-sdk"));
-					argv.push_back(const_cast<char *>("macosx"));
-					argv.push_back(const_cast<char *>("metal"));
-					argv.push_back(const_cast<char *>("-O3"));
-					argv.push_back(const_cast<char *>("-Wno-unused-variable"));
-					argv.push_back(const_cast<char *>("-Wno-uninitialized"));
-					argv.push_back(const_cast<char *>("-Wno-unused-function"));
-					argv.push_back(const_cast<char *>(std_arg.get_data()));
-					if (j->spec.position_invariant) {
-						argv.push_back(const_cast<char *>("-fpreserve-invariance"));
-					}
-					argv.push_back(const_cast<char *>(math_arg.get_data()));
-					argv.push_back(const_cast<char *>(src_arg.get_data()));
-					argv.push_back(const_cast<char *>("-o"));
-					argv.push_back(const_cast<char *>(out_arg.get_data()));
-					argv.push_back(nullptr);
-
-					posix_spawn_file_actions_t actions;
-					posix_spawn_file_actions_init(&actions);
-					posix_spawn_file_actions_addopen(&actions, STDOUT_FILENO, "/dev/null", O_WRONLY, 0);
-					posix_spawn_file_actions_addopen(&actions, STDERR_FILENO, "/dev/null", O_WRONLY, 0);
-
-					posix_spawnattr_t attr;
-					posix_spawnattr_init(&attr);
-					posix_spawnattr_setflags(&attr, POSIX_SPAWN_SETPGROUP);
-					posix_spawnattr_setpgroup(&attr, 0);
-
-					pid_t child_pid = -1;
-					const int spawn_rc = ::posix_spawn(&child_pid, "/usr/bin/xcrun", &actions, &attr, argv.ptr(), environ);
-					posix_spawnattr_destroy(&attr);
-					posix_spawn_file_actions_destroy(&actions);
-
-					if (spawn_rc == 0 && child_pid > 0) {
-						int status = 0;
-						bool exited = false;
-						for (uint32_t poll_i = 0; poll_i < 750u; ++poll_i) {
-							const pid_t w = ::waitpid(child_pid, &status, WNOHANG);
-							if (w == child_pid) {
-								exited = true;
-								break;
-							}
-							if (w < 0) {
-								break;
-							}
-							if (j->tearing_down->load(std::memory_order_acquire)) {
-								::kill(-child_pid, SIGKILL);
-								::waitpid(child_pid, &status, 0);
-								break;
-							}
-							::usleep(20000);
-						}
-						if (!exited && !j->tearing_down->load(std::memory_order_acquire)) {
-							::kill(-child_pid, SIGKILL);
-							::waitpid(child_pid, &status, 0);
-						}
-						if (exited && WIFEXITED(status) && WEXITSTATUS(status) == 0 &&
-								!j->tearing_down->load(std::memory_order_acquire) &&
-								FileAccess::exists(tmp_out) && FileAccess::get_size(tmp_out) > 0) {
-							DirAccess::rename_absolute(tmp_out, j->spec.path);
-						}
-					}
-				}
-				if (FileAccess::exists(tmp_src)) {
-					DirAccess::remove_absolute(tmp_src);
-				}
-				if (FileAccess::exists(tmp_out)) {
-					DirAccess::remove_absolute(tmp_out);
-				}
-			}
-		}
-		dispatch_semaphore_signal(air_compile_sem);
-		cleanup_and_exit();
-	});
+	dispatch_async_f(q, job, &_run_air_compile_job);
 }
 #endif
 
@@ -3621,7 +3649,6 @@ NS::SharedPtr<MTL::BinaryArchive> RenderingDeviceDriverMetal::_ensure_compute_ar
 			return nullptr;
 		}
 		if (compute_archive && (!p_enable_disk || compute_archive_disk_backed)) {
-			compute_archive_activity_this_frame = true;
 			return compute_archive;
 		}
 	}
@@ -3642,7 +3669,6 @@ NS::SharedPtr<MTL::BinaryArchive> RenderingDeviceDriverMetal::_ensure_compute_ar
 	{
 		MutexLock lock(compute_archive_mutex);
 		if (compute_archive && (!p_enable_disk || compute_archive_disk_backed)) {
-			compute_archive_activity_this_frame = true;
 			return compute_archive;
 		}
 	}
@@ -3723,7 +3749,6 @@ NS::SharedPtr<MTL::BinaryArchive> RenderingDeviceDriverMetal::_ensure_compute_ar
 			return nullptr;
 		}
 		if (compute_archive && (!p_enable_disk || compute_archive_disk_backed)) {
-			compute_archive_activity_this_frame = true;
 			return compute_archive;
 		}
 		replaced = std::move(compute_archive);
@@ -4259,7 +4284,8 @@ void RenderingDeviceDriverMetal::pipeline_cache_free() {
 	}
 	{
 		MutexLock lock(compute_archive_mutex);
-		persist_compute_archive = finish_compute_archive && compute_archive_disk_backed && compute_archive_dirty;
+		persist_compute_archive = finish_compute_archive && compute_archive_disk_backed &&
+				compute_archive_dirty && !compute_archive_loaded_from_disk;
 		compute_write_idx = compute_archive_write_layer_index;
 		compute_to_release = std::move(compute_archive);
 		for (uint32_t li = 0; li < MAX_READONLY_ARCHIVE_LAYERS; ++li) {
@@ -4325,7 +4351,7 @@ Vector<uint8_t> RenderingDeviceDriverMetal::pipeline_cache_serialize() {
 	uint32_t render_write_idx = 0;
 	{
 		MutexLock lock(archive_mutex);
-		was_dirty = archive_dirty;
+		was_dirty = archive_dirty && !archive_loaded_from_disk;
 		if (was_dirty) {
 			local_archive = archive;
 			local_archive_count = archive_count;
@@ -4692,7 +4718,7 @@ void RenderingDeviceDriverMetal::_track_warm_lazy_library(const std::shared_ptr<
 			to_evict.reserve(excess);
 			for (uint32_t i = 0; i < excess; ++i) {
 				if (std::shared_ptr<MDLibrary> locked = queue[i].library.lock()) {
-					to_evict.push_back({ std::move(locked), p_is_render });
+					to_evict.push_back({ std::move(locked), p_is_render, false });
 				}
 			}
 			const uint32_t remaining = queue.size() - excess;
@@ -4723,41 +4749,62 @@ bool RenderingDeviceDriverMetal::_sweep_warm_lazy_libraries(uint32_t p_frames_dr
 	LocalVector<WarmLazyLibraryEvict> to_evict;
 	{
 		MutexLock lock(warm_lazy_libraries_mutex);
-		if (warm_lazy_libraries.is_empty() && warm_render_lazy_libraries.is_empty()) {
-			return false;
-		}
-		temp_refs.reserve(warm_lazy_libraries.size() + warm_render_lazy_libraries.size());
-		auto sweep_queue = [&](LocalVector<WarmLazyLibraryEntry> &r_queue, uint32_t p_idle_frames, bool p_is_render) {
-			uint32_t write_idx = 0;
-			uint32_t evicted_here = 0;
-			constexpr uint32_t MAX_EVICTS_PER_FRAME = 4u;
-			for (uint32_t i = 0; i < r_queue.size(); ++i) {
-				std::shared_ptr<MDLibrary> locked = r_queue[i].library.lock();
-				if (!locked) {
-					continue;
+		if (!warm_lazy_libraries.is_empty() || !warm_render_lazy_libraries.is_empty()) {
+			temp_refs.reserve(warm_lazy_libraries.size() + warm_render_lazy_libraries.size());
+			auto sweep_queue = [&](LocalVector<WarmLazyLibraryEntry> &r_queue, uint32_t p_idle_frames, bool p_is_render) {
+				uint32_t write_idx = 0;
+				uint32_t evicted_here = 0;
+				constexpr uint32_t MAX_EVICTS_PER_FRAME = 4u;
+				for (uint32_t i = 0; i < r_queue.size(); ++i) {
+					std::shared_ptr<MDLibrary> locked = r_queue[i].library.lock();
+					if (!locked) {
+						continue;
+					}
+					const uint32_t used_frame = locked->get_last_used_frame();
+					const bool idle_expired = p_force_all ||
+							(p_frames_drawn >= used_frame && (p_frames_drawn - used_frame) >= p_idle_frames);
+					if (idle_expired && (p_force_all || (evicted_here < MAX_EVICTS_PER_FRAME && locked->retire_ready_nonblocking()))) {
+						to_evict.push_back({ std::move(locked), p_is_render, false });
+						++evicted_here;
+						continue;
+					}
+					temp_refs.push_back(std::move(locked));
+					if (write_idx != i) {
+						r_queue[write_idx] = std::move(r_queue[i]);
+					}
+					++write_idx;
 				}
-				const uint32_t used_frame = locked->get_last_used_frame();
-				const bool idle_expired = p_force_all ||
-						(p_frames_drawn >= used_frame && (p_frames_drawn - used_frame) >= p_idle_frames);
-				if (idle_expired && (p_force_all || (evicted_here < MAX_EVICTS_PER_FRAME && locked->retire_ready_nonblocking()))) {
-					to_evict.push_back({ std::move(locked), p_is_render });
-					++evicted_here;
-					continue;
-				}
-				temp_refs.push_back(std::move(locked));
-				if (write_idx != i) {
-					r_queue[write_idx] = std::move(r_queue[i]);
-				}
-				++write_idx;
+				r_queue.resize(write_idx);
+			};
+			sweep_queue(warm_lazy_libraries, LAZY_LIB_IDLE_FRAMES, false);
+			const bool hold_render_for_archive = !p_force_all &&
+					(archive_dirty_flag.load(std::memory_order_acquire) ||
+							archive_pending_flushes.load(std::memory_order_acquire) > 0u);
+			if (!hold_render_for_archive) {
+				sweep_queue(warm_render_lazy_libraries, RENDER_LAZY_LIB_IDLE_FRAMES, true);
 			}
-			r_queue.resize(write_idx);
-		};
-		sweep_queue(warm_lazy_libraries, LAZY_LIB_IDLE_FRAMES, false);
-		const bool hold_render_for_archive = !p_force_all &&
-				(archive_dirty_flag.load(std::memory_order_acquire) ||
-						archive_pending_flushes.load(std::memory_order_acquire) > 0u);
-		if (!hold_render_for_archive) {
-			sweep_queue(warm_render_lazy_libraries, RENDER_LAZY_LIB_IDLE_FRAMES, true);
+		}
+	}
+	if (!p_force_all) {
+		MutexLock lock(_shader_cache_lock);
+		if (!_prewarmed_libraries.is_empty()) {
+			uint32_t evicted_prewarm = 0;
+			constexpr uint32_t MAX_PREWARM_EVICTS_PER_FRAME = 4u;
+			for (KeyValue<SHA256Digest, std::shared_ptr<MDLibrary>> &kv : _prewarmed_libraries) {
+				if (evicted_prewarm >= MAX_PREWARM_EVICTS_PER_FRAME) {
+					break;
+				}
+				const std::shared_ptr<MDLibrary> &lib = kv.value;
+				if (!lib || !lib->is_library_loaded()) {
+					continue;
+				}
+				const uint32_t used_frame = lib->get_last_used_frame();
+				if (p_frames_drawn >= used_frame && (p_frames_drawn - used_frame) >= PREWARMED_COMPUTE_IDLE_FRAMES &&
+						lib->retire_ready_nonblocking()) {
+					to_evict.push_back({ lib, false, true });
+					++evicted_prewarm;
+				}
+			}
 		}
 	}
 
@@ -4769,7 +4816,9 @@ bool RenderingDeviceDriverMetal::_sweep_warm_lazy_libraries(uint32_t p_frames_dr
 				continue;
 			}
 			if (!p_force_all) {
-				const uint32_t idle_frames = evict.is_render ? RENDER_LAZY_LIB_IDLE_FRAMES : LAZY_LIB_IDLE_FRAMES;
+				const uint32_t idle_frames = evict.is_render
+						? RENDER_LAZY_LIB_IDLE_FRAMES
+						: (evict.is_prewarm ? PREWARMED_COMPUTE_IDLE_FRAMES : LAZY_LIB_IDLE_FRAMES);
 				const uint32_t used_frame = evict.library->get_last_used_frame();
 				if (p_frames_drawn < used_frame || (p_frames_drawn - used_frame) < idle_frames) {
 					continue;
@@ -5294,6 +5343,7 @@ RDD::PipelineID RenderingDeviceDriverMetal::render_pipeline_create(
 	}
 
 	// Blend state.
+	bool has_color_attachment = false;
 	{
 		for (uint32_t i = 0; i < p_color_attachments.size(); i++) {
 			if (p_color_attachments[i] == ATTACHMENT_UNUSED) {
@@ -5325,6 +5375,9 @@ RDD::PipelineID RenderingDeviceDriverMetal::render_pipeline_create(
 			}
 			if (bs.write_a) {
 				writeMask |= MTL::ColorWriteMaskAlpha;
+			}
+			if (writeMask != MTL::ColorWriteMaskNone && ca_desc->pixelFormat() != MTL::PixelFormatInvalid) {
+				has_color_attachment = true;
 			}
 			ca_desc->setWriteMask(writeMask);
 		}
@@ -5436,7 +5489,9 @@ RDD::PipelineID RenderingDeviceDriverMetal::render_pipeline_create(
 				pipeline->state = NS::TransferPtr(device->newRenderPipelineState(desc.get(), options, nullptr, &error));
 			}
 		}
-		if (error == nullptr && pipeline->state && !arc_probed_hit && _can_add_to_pipeline_archive(arc, false)) {
+		if (error == nullptr && pipeline->state && !arc_probed_hit &&
+				desc->fragmentFunction() != nullptr && desc->isRasterizationEnabled() && has_color_attachment &&
+				_can_add_to_pipeline_archive(arc, false)) {
 			std::unique_lock<std::shared_mutex> write_lock(archive_serialize_mutex);
 			if (_can_add_to_pipeline_archive(arc, false)) {
 				NS::Error *arc_err = nullptr;
@@ -6654,6 +6709,14 @@ RenderingDeviceDriverMetal::RenderingDeviceDriverMetal(RenderingContextDriverMet
 }
 
 RenderingDeviceDriverMetal::~RenderingDeviceDriverMetal() {
+	const bool exit_trace = []() noexcept {
+		const char *v = ::getenv("ANGE_BOOT_TRACE");
+		return v != nullptr && v[0] != '\0' && v[0] != '0';
+	}();
+	const auto clk_us = []() noexcept -> uint64_t {
+		return OS::get_singleton() ? OS::get_singleton()->get_ticks_usec() : 0u;
+	};
+	const uint64_t t_d0 = exit_trace ? clk_us() : 0u;
 	_unregister_local_driver();
 	archive_tearing_down.store(true, std::memory_order_release);
 #if TARGET_OS_OSX
@@ -6663,6 +6726,7 @@ RenderingDeviceDriverMetal::~RenderingDeviceDriverMetal() {
 		_air_compile_group = nullptr;
 	}
 #endif
+	const uint64_t t_d1 = exit_trace ? clk_us() : 0u;
 	{
 		LocalVector<std::shared_ptr<MDLibrary>> dropped_prewarm;
 		{
@@ -6674,13 +6738,22 @@ RenderingDeviceDriverMetal::~RenderingDeviceDriverMetal() {
 			_prewarmed_libraries.clear();
 			_prewarmed_order.clear();
 		}
-		dropped_prewarm.clear();
+		if (!dropped_prewarm.is_empty()) {
+			NS::SharedPtr<NS::AutoreleasePool> pool = NS::TransferPtr(NS::AutoreleasePool::alloc()->init());
+			for (std::shared_ptr<MDLibrary> &lib : dropped_prewarm) {
+				if (lib) {
+					(void)lib->release_loaded_library();
+				}
+			}
+			dropped_prewarm.clear();
+		}
 	}
 	if (_async_prewarm_group != nullptr) {
 		dispatch_group_wait(_async_prewarm_group, DISPATCH_TIME_FOREVER);
 		dispatch_release(_async_prewarm_group);
 		_async_prewarm_group = nullptr;
 	}
+	const uint64_t t_d2 = exit_trace ? clk_us() : 0u;
 	{
 		MutexLock lock(pipeline_state_cache_mutex);
 		{
@@ -6692,11 +6765,13 @@ RenderingDeviceDriverMetal::~RenderingDeviceDriverMetal() {
 		compute_shader_owners_by_library.clear();
 	}
 	_sweep_warm_lazy_libraries(0, true);
+	const uint64_t t_d3 = exit_trace ? clk_us() : 0u;
 	{
 		NS::SharedPtr<NS::AutoreleasePool> pool = NS::TransferPtr(NS::AutoreleasePool::alloc()->init());
 		pipeline_cache_free();
 		drain_completion_records();
 	}
+	const uint64_t t_d4 = exit_trace ? clk_us() : 0u;
 	{
 		LocalVector<ShaderCacheEntry *> shader_entries;
 		{
@@ -6741,6 +6816,13 @@ RenderingDeviceDriverMetal::~RenderingDeviceDriverMetal() {
 			memdelete(allocator);
 			allocator = nullptr;
 		}
+	}
+	if (exit_trace) {
+		const uint64_t t_d5 = clk_us();
+		::fprintf(stdout, "[BOOT_TRACE] phase=metal_dtor_breakdown air_wait_ms=%.1f prewarm_ms=%.1f pso_clear_ms=%.1f cache_free_ms=%.1f alloc_free_ms=%.1f total_ms=%.1f\n",
+				double(t_d1 - t_d0) * 1e-3, double(t_d2 - t_d1) * 1e-3, double(t_d3 - t_d2) * 1e-3,
+				double(t_d4 - t_d3) * 1e-3, double(t_d5 - t_d4) * 1e-3, double(t_d5 - t_d0) * 1e-3);
+		::fflush(stdout);
 	}
 }
 

@@ -99,6 +99,11 @@ struct Access;
 namespace TestProductionRequest {
 struct Access;
 }
+struct AngeProductionPrepareBatchInputV1;
+struct AngeProductionPrepareBatchResultV1;
+struct AngeProductionAppendBatchResultV1;
+struct AngeProductionCopyReadbacksBatchInputV1;
+struct AngeProductionCopyReadbacksBatchResultV1;
 namespace GDExtensionDeviceExit {
 struct QualificationRtCell;
 class QualificationPhysicalReturn;
@@ -1127,7 +1132,7 @@ private:
 	Error production_action_locked(ProductionRequest &, uint64_t, uint32_t, ProductionActionCell *&);
 	Error production_membership_bound_locked(RenderingDevice &, uint32_t, uint32_t, uint32_t &) const;
 	Error production_membership_bound_idle_locked(RenderingDevice &, uint32_t, uint32_t, uint32_t &) const;
-	Error production_dispatch_closure_locked(const ProductionRequest &, RenderingDevice &, const ProductionActionCell &, const GDExtensionProductionDispatchV2 &) const;
+	Error production_dispatch_closure_locked(const ProductionRequest &, RenderingDevice &, const ProductionActionCell &, const GDExtensionProductionDispatchV2 &, bool *r_static_ok = nullptr) const;
 	bool production_use_matches_locked(const ProductionRequest &, const ProductionActionCell &, uint32_t, uint64_t, uint64_t, uint32_t) const;
 	Error production_freeze_locked(ProductionRequest &);
 	GDExtensionDeviceSessionResultV1 production_request_requirements_internal(GDExtensionProductionAttachmentRefV1 ref, const GDExtensionProductionActionV2 *actions, uint32_t action_count, const GDExtensionProductionResourceV1 *resources, uint32_t resource_count, const GDExtensionProductionUseV1 *uses, uint32_t use_count, const GDExtensionProductionUploadV2 *uploads, uint32_t upload_count, const GDExtensionProductionReadbackSourceV1 *readbacks, uint32_t readback_count, uint32_t binding_count, uint64_t payload_bytes, const GDExtensionProductionOutputDemandInputV1 *outputs, uint32_t output_count, GDExtensionProductionOutputGuardDemandV1 *demands, uint32_t demand_capacity, GDExtensionProductionMetadataQuoteV1 *out);
@@ -1166,11 +1171,21 @@ private:
 	void production_set_create_cancel_batched_locked(ProductionRequest &, Error);
 	bool production_persistent_set_build_key_locked(const ProductionRequest &, uint32_t, uint32_t, const GDExtensionProductionSetBindingV1 *, uint32_t, PersistentSetKey &) const;
 	bool production_persistent_set_build_key_from_slot_locked(const ProductionRequest &, const ProductionResourceSlot &, PersistentSetKey &) const;
+	bool production_persistent_set_build_special_set1_key_locked(const ProductionRequest &, uint32_t, const GDExtensionProductionSetBindingV1 *, uint32_t, uint64_t, uint64_t, uint64_t, PersistentSetKey &, uint32_t &, uint32_t &) const;
 	void production_persistent_set_index_deps_locked(ProductionAttachment &, PersistentSetEntry &);
 	void production_persistent_set_unindex_deps_locked(ProductionAttachment &, PersistentSetEntry &);
+	void production_persistent_set_index_external_rids_locked(ProductionAttachment &, PersistentSetEntry &);
+	void production_persistent_set_unindex_external_rids_locked(ProductionAttachment &, PersistentSetEntry &);
 	void production_persistent_sets_evict_lru_locked(ProductionAttachment &);
+	bool production_attachment_is_closing_locked(const ProductionAttachment &, const RenderingDevice *) const;
 	void production_persistent_sets_evict_for_dependency_rt(RenderingDevice *, QualificationPhysicalReturn *);
-	void production_persistent_sets_reap_and_retire_rt(RenderingDevice *, bool p_unlock_rd_around_free);
+	void production_persistent_sets_reap_and_retire_rt(RenderingDevice *, bool p_unlock_rd_around_free, bool p_advance_idle_ttl = true);
+	GDExtensionDeviceSessionResultV1 production_set_create_try_fast_locked(ProductionRequest &, uint32_t, uint32_t, uint32_t, const GDExtensionProductionSetBindingV1 *, uint32_t, bool &r_handled, uint32_t *r_miss_kind = nullptr);
+	GDExtensionDeviceSessionResultV1 production_set_create_miss_rt_locked(ProductionRequest &, RenderingDevice &, uint32_t, uint32_t, uint32_t, const GDExtensionProductionSetBindingV1 *, uint32_t, bool &r_handled);
+	GDExtensionDeviceSessionResultV1 production_import_storage_locked(ProductionRequest &, RenderingDevice &, uint32_t, const GDExtensionStorageBackingV1 &);
+	GDExtensionDeviceSessionResultV1 production_import_unit_locked(ProductionRequest &, RenderingDevice &, uint32_t, const GDExtensionNativeUnitBackingV1 &);
+	GDExtensionDeviceSessionResultV1 production_prepare_dispatch_locked(ProductionRequest &, RenderingDevice &, const GDExtensionProductionDispatchV2 &, const void *, uint32_t, bool = false);
+	GDExtensionDeviceSessionResultV1 production_prepare_readback_locked(ProductionRequest &, uint64_t, uint32_t);
 	Error production_observe_service(GDExtensionProductionRequestRefV1, const GDExtensionProductionServiceBudgetV1 &);
 	Error production_sets_step_locked(ProductionRequest &, RenderingDevice &, const GDExtensionProductionServiceBudgetV1 &, ProductionServiceUsage &);
 	Error production_readback_delivery(BufferReadbackSourceCapture &, bool);
@@ -1332,8 +1347,11 @@ public:
 	GDExtensionDeviceSessionResultV1 production_prepare_copy_v2(GDExtensionProductionRequestRefV1 ref, const GDExtensionProductionCopyV2 *input, uint32_t expected_contract = 2);
 	GDExtensionDeviceSessionResultV1 production_prepare_upload_v2(GDExtensionProductionRequestRefV1 ref, const GDExtensionProductionUploadV2 *input, const void *data, uint64_t bytes, uint32_t expected_contract = 2, bool history_fallback = false);
 	GDExtensionDeviceSessionResultV1 production_prepare_readback_v2(GDExtensionProductionRequestRefV1 ref, uint64_t ordinal, uint32_t slot, uint32_t expected_contract = 2);
+	GDExtensionDeviceSessionResultV1 production_prepare_batch_v1(const AngeProductionPrepareBatchInputV1 *p_input, AngeProductionPrepareBatchResultV1 *r_result);
+	bool production_persistent_sets_evict_for_external_rids_rt(RenderingDevice *, const RID *, uint32_t);
 	GDExtensionDeviceSessionResultV1 production_read_revision(ProductionPhysicalContextRef, GDExtensionProductionRequestRefV1, uint64_t *);
 	GDExtensionDeviceSessionResultV1 production_append_v2(ProductionPhysicalContextRef context, GDExtensionProductionRequestRefV1 ref, uint64_t ordinal, uint64_t revision, GDExtensionProductionAppendV2 *out, uint32_t expected_contract = 2);
+	GDExtensionDeviceSessionResultV1 production_append_phase_separated_v1(ProductionPhysicalContextRef context, GDExtensionProductionRequestRefV1 ref, uint32_t p_max_actions, AngeProductionAppendBatchResultV1 *r_result);
 	void production_begin_simulation_timestamp(ProductionPhysicalContextRef, GDExtensionProductionRequestRefV1, uint32_t);
 	GDExtensionDeviceSessionResultV1 production_close_segment_v2(ProductionPhysicalContextRef context, GDExtensionProductionRequestRefV1 ref, GDExtensionProductionSegmentV2 *out, uint32_t expected_contract = 2);
 	GDExtensionDeviceSessionResultV1 production_record_consume_v2(GDExtensionProductionRequestRefV1 ref, uint64_t serial, GDExtensionProductionRecordReportV2 *out, uint32_t expected_contract = 2);
@@ -1392,6 +1410,7 @@ public:
 	GDExtensionDeviceSessionResultV1 production_observe(GDExtensionProductionRequestRefV1, const GDExtensionProductionServiceBudgetV1 *, GDExtensionProductionReportV1 *);
 	GDExtensionDeviceSessionResultV1 production_facts(GDExtensionProductionRequestRefV1, uint64_t, uint32_t, GDExtensionProductionFactV1 *, uint32_t, uint32_t *);
 	GDExtensionDeviceSessionResultV1 production_copy(GDExtensionProductionRequestRefV1, uint64_t, uint32_t, void *, uint64_t, uint64_t *);
+	GDExtensionDeviceSessionResultV1 production_copy_readbacks_batch_v1(GDExtensionProductionRequestRefV1 p_request, uint64_t p_revision, const AngeProductionCopyReadbacksBatchInputV1 *p_input, AngeProductionCopyReadbacksBatchResultV1 *r_result);
 	GDExtensionDeviceSessionResultV1 production_cancel(GDExtensionProductionRequestRefV1);
 	GDExtensionDeviceSessionResultV1 production_release(GDExtensionProductionRequestRefV1);
 	GDExtensionDeviceSessionResultV1 production_release(GDExtensionProductionRequestRefV1, const GDExtensionProductionServiceBudgetV1 *, GDExtensionProductionServiceBudgetV1 *, GDExtensionProductionReportV1 *);

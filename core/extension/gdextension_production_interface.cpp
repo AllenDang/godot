@@ -609,6 +609,29 @@ GDExtensionDeviceSessionResultV1 device_session_production_stage_output_history_
  return Registry::get_singleton().production_stage_output_history_static_v2(request, ordinal, input, out);
 }
 static_assert(std::is_same_v<decltype(&device_session_production_stage_output_history_static_v2), GDExtensionInterfaceDeviceSessionProductionStageOutputHistoryStaticV2>);
+
+GDExtensionDeviceSessionResultV1 ange_production_prepare_batch_v1(
+		const AngeProductionPrepareBatchInputV1 *p_input,
+		AngeProductionPrepareBatchResultV1 *r_result) {
+	return Registry::get_singleton().production_prepare_batch_v1(p_input, r_result);
+}
+
+GDExtensionDeviceSessionResultV1 ange_production_append_phase_separated_v1(
+		GDExtensionProductionPhysicalContextRefV1 p_context,
+		GDExtensionProductionRequestRefV1 p_request,
+		uint32_t p_max_actions,
+		AngeProductionAppendBatchResultV1 *r_result) {
+	return Registry::get_singleton().production_append_phase_separated_v1(p_context, p_request, p_max_actions, r_result);
+}
+
+GDExtensionDeviceSessionResultV1 ange_production_copy_readbacks_batch_v1(
+		GDExtensionProductionRequestRefV1 p_request,
+		uint64_t p_revision,
+		const AngeProductionCopyReadbacksBatchInputV1 *p_input,
+		AngeProductionCopyReadbacksBatchResultV1 *r_result) {
+	return Registry::get_singleton().production_copy_readbacks_batch_v1(p_request, p_revision, p_input, r_result);
+}
+static_assert(std::is_same_v<decltype(&ange_production_copy_readbacks_batch_v1), AngeProductionCopyReadbacksBatchFnV1>);
 void register_production_interfaces() {
  GDExtension::register_interface_function("device_session_production_stage_output_history_static_v2", reinterpret_cast<GDExtensionInterfaceFunctionPtr>(&device_session_production_stage_output_history_static_v2));
 	GDExtension::register_interface_function("device_session_production_prepare_output_v2", reinterpret_cast<GDExtensionInterfaceFunctionPtr>(&device_session_production_prepare_output_v2));
@@ -789,6 +812,56 @@ void register_production_interfaces() {
 	static_assert(sizeof(GDExtensionViewportDepthTripleQueryInputV1) == 16);
 	static_assert(std::is_standard_layout_v<GDExtensionViewportDepthTripleResultV1> && std::is_trivially_copyable_v<GDExtensionViewportDepthTripleResultV1>);
 	static_assert(sizeof(GDExtensionViewportDepthTripleResultV1) == 56);
+	static_assert(std::is_standard_layout_v<AngeProductionUnitImportItemV1> && std::is_trivially_copyable_v<AngeProductionUnitImportItemV1>);
+	static_assert(sizeof(AngeProductionUnitImportItemV1) == 104);
+	static_assert(alignof(AngeProductionUnitImportItemV1) == 8);
+	static_assert(offsetof(AngeProductionUnitImportItemV1, backing) == 8);
+	static_assert(std::is_standard_layout_v<AngeProductionStorageImportItemV1> && std::is_trivially_copyable_v<AngeProductionStorageImportItemV1>);
+	static_assert(sizeof(AngeProductionStorageImportItemV1) == 80);
+	static_assert(alignof(AngeProductionStorageImportItemV1) == 8);
+	static_assert(offsetof(AngeProductionStorageImportItemV1, backing) == 8);
+	static_assert(std::is_standard_layout_v<AngeProductionSetCreateItemV1> && std::is_trivially_copyable_v<AngeProductionSetCreateItemV1>);
+	static_assert(sizeof(AngeProductionSetCreateItemV1) == 24);
+	static_assert(alignof(AngeProductionSetCreateItemV1) == 4);
+	static_assert(std::is_standard_layout_v<AngeProductionUploadItemV1> && std::is_trivially_copyable_v<AngeProductionUploadItemV1>);
+	static_assert(sizeof(AngeProductionUploadItemV1) == 80);
+	static_assert(alignof(AngeProductionUploadItemV1) == 8);
+	static_assert(offsetof(AngeProductionUploadItemV1, payload) == 64);
+	static_assert(offsetof(AngeProductionUploadItemV1, payload_bytes) == 72);
+	static_assert(std::is_standard_layout_v<AngeProductionDispatchItemV1> && std::is_trivially_copyable_v<AngeProductionDispatchItemV1>);
+	static_assert(sizeof(AngeProductionDispatchItemV1) == 88);
+	static_assert(alignof(AngeProductionDispatchItemV1) == 8);
+	static_assert(offsetof(AngeProductionDispatchItemV1, push_data) == 72);
+	static_assert(offsetof(AngeProductionDispatchItemV1, push_bytes) == 80);
+	static_assert(std::is_standard_layout_v<AngeProductionReadbackItemV1> && std::is_trivially_copyable_v<AngeProductionReadbackItemV1>);
+	static_assert(sizeof(AngeProductionReadbackItemV1) == 16);
+	static_assert(alignof(AngeProductionReadbackItemV1) == 8);
+	static_assert(std::is_standard_layout_v<AngeProductionPrepareBatchInputV1> && std::is_trivially_copyable_v<AngeProductionPrepareBatchInputV1>);
+	static_assert(sizeof(AngeProductionPrepareBatchInputV1) == 144);
+	static_assert(alignof(AngeProductionPrepareBatchInputV1) == 8);
+	static_assert(offsetof(AngeProductionPrepareBatchInputV1, request) == 16);
+	static_assert(offsetof(AngeProductionPrepareBatchInputV1, unit_imports) == 32);
+	static_assert(offsetof(AngeProductionPrepareBatchInputV1, storage_imports) == 48);
+	static_assert(offsetof(AngeProductionPrepareBatchInputV1, set_creates) == 64);
+	static_assert(offsetof(AngeProductionPrepareBatchInputV1, set_bindings) == 80);
+	static_assert(offsetof(AngeProductionPrepareBatchInputV1, uploads) == 96);
+	static_assert(offsetof(AngeProductionPrepareBatchInputV1, dispatches) == 112);
+	static_assert(offsetof(AngeProductionPrepareBatchInputV1, readbacks) == 128);
+	static_assert(std::is_standard_layout_v<AngeProductionPrepareBatchResultV1> && std::is_trivially_copyable_v<AngeProductionPrepareBatchResultV1>);
+	static_assert(sizeof(AngeProductionPrepareBatchResultV1) == 72);
+	static_assert(alignof(AngeProductionPrepareBatchResultV1) == 8);
+	static_assert(offsetof(AngeProductionPrepareBatchResultV1, status) == 16);
+	static_assert(offsetof(AngeProductionPrepareBatchResultV1, units_done) == 40);
+	static_assert(offsetof(AngeProductionPrepareBatchResultV1, failed_stage) == 64);
+	static_assert(offsetof(AngeProductionPrepareBatchResultV1, failed_index) == 68);
+	static_assert(std::is_standard_layout_v<AngeProductionAppendBatchResultV1> && std::is_trivially_copyable_v<AngeProductionAppendBatchResultV1>);
+	static_assert(sizeof(AngeProductionAppendBatchResultV1) == 56);
+	static_assert(alignof(AngeProductionAppendBatchResultV1) == 8);
+	static_assert(offsetof(AngeProductionAppendBatchResultV1, status) == 16);
+	static_assert(offsetof(AngeProductionAppendBatchResultV1, actions_appended) == 40);
+	static_assert(offsetof(AngeProductionAppendBatchResultV1, encoder_switches) == 44);
+	static_assert(offsetof(AngeProductionAppendBatchResultV1, hoisted_uploads) == 48);
+	static_assert(offsetof(AngeProductionAppendBatchResultV1, deferred_readbacks) == 52);
 	GDExtension::register_interface_function("ange_external_output_begin_fast_refresh_v1", reinterpret_cast<GDExtensionInterfaceFunctionPtr>(&ange_external_output_begin_fast_refresh_v1));
 	GDExtension::register_interface_function("ange_external_output_begin_fast_refresh_v2", reinterpret_cast<GDExtensionInterfaceFunctionPtr>(&ange_external_output_begin_fast_refresh_v2));
 	GDExtension::register_interface_function("ange_external_output_end_fast_refresh_v1", reinterpret_cast<GDExtensionInterfaceFunctionPtr>(&ange_external_output_end_fast_refresh_v1));
@@ -802,5 +875,9 @@ void register_production_interfaces() {
 	GDExtension::register_interface_function("ange_external_output_kick_render_pipeline_shaders_v1", reinterpret_cast<GDExtensionInterfaceFunctionPtr>(&ange_external_output_kick_render_pipeline_shaders_v1));
 	GDExtension::register_interface_function("ange_poll_completed_production_frames_v1", reinterpret_cast<GDExtensionInterfaceFunctionPtr>(&ange_poll_completed_production_frames_v1));
 	GDExtension::register_interface_function("ange_flush_command_queue_v1", reinterpret_cast<GDExtensionInterfaceFunctionPtr>(&ange_flush_command_queue_v1));
+	GDExtension::register_interface_function("ange_pump_compute_frame_v1", reinterpret_cast<GDExtensionInterfaceFunctionPtr>(&ange_pump_compute_frame_v1));
+	GDExtension::register_interface_function("ange_production_prepare_batch_v1", reinterpret_cast<GDExtensionInterfaceFunctionPtr>(&ange_production_prepare_batch_v1));
+	GDExtension::register_interface_function("ange_production_append_phase_separated_v1", reinterpret_cast<GDExtensionInterfaceFunctionPtr>(&ange_production_append_phase_separated_v1));
+	GDExtension::register_interface_function("ange_production_copy_readbacks_batch_v1", reinterpret_cast<GDExtensionInterfaceFunctionPtr>(&ange_production_copy_readbacks_batch_v1));
 }
 } // namespace GDExtensionDeviceExit

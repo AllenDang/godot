@@ -46,6 +46,66 @@ GDExtensionDeviceSessionResultV1 result(Error p_error) {
 using RdUnlock = MutexScopeUnlock<Mutex>;
 } // namespace
 
+GDExtensionDeviceSessionResultV1 Registry::production_import_storage_locked(ProductionRequest &request, RenderingDevice &rd, uint32_t p_slot, const GDExtensionStorageBackingV1 &p_backing) {
+	if (!abi(p_backing.abi)) {
+		return result(ERR_INVALID_PARAMETER);
+	}
+	ProductionResourceSlot *slot = nullptr;
+	Error error = production_resource_slot_locked(request, p_slot, slot);
+	if (error != OK) {
+		return result(error);
+	}
+	const auto &decl = slot->declaration;
+	if (decl.resource_kind != GDEXTENSION_PRODUCTION_STORAGE_V1 || decl.ownership != GDEXTENSION_PRODUCTION_RETAINED_PREPARED_V1 || p_backing.backing.registry_instance != instance || !p_backing.backing.handle_serial || request.frozen) {
+		return result(ERR_INVALID_DATA);
+	}
+	auto try_import_storage_from_bridge = [&](QualificationBridge *bridge, uint32_t bridge_slot, GDExtensionDeviceSessionResultV1 &out_res) -> bool {
+		if (!bridge || bridge->library != request.attachment->library || bridge->device != request.attachment->device || bridge->epoch != request.attachment->epoch) {
+			return false;
+		}
+		auto *child = bridge->find_storage_by_serial_locked(p_backing.backing.handle_serial);
+		if (!child) {
+			return false;
+		}
+		request.attachment->cached_bridge_slot = bridge_slot;
+		const auto &stored = child->backing;
+		auto *buffer = rd.storage_buffer_owner.get_or_null(RID::from_uint64(stored.rid));
+		if (child->creating || child->retiring || child->acknowledged || child->maintenance_error != OK || !abi(stored.abi) || stored.state != 1 || stored.native_error != OK || stored.backing.registry_instance != instance || stored.backing.handle_serial != child->serial || stored.rid != p_backing.rid || stored.backing_serial != p_backing.backing_serial || stored.byte_size != p_backing.byte_size || stored.usage_bits != p_backing.usage_bits || stored.native_error != p_backing.native_error || stored.state != p_backing.state || child->origin.allocation_slot != decl.original_slot || child->origin.part != decl.original_part || child->origin.allocation_generation != decl.original_generation || child->origin.bytes != decl.physical_bytes || stored.byte_size != decl.physical_bytes || (decl.required_usage & ~stored.usage_bits) || !buffer || !buffer->driver_id || buffer->qualification_return != &child->physical || buffer->backing_serial != stored.backing_serial || buffer->size != stored.byte_size || child->physical.bridge != bridge->serial || child->physical.child != child->serial || child->physical.rid != stored.rid || child->physical.serial != stored.backing_serial) {
+			out_res = result(ERR_INVALID_DATA);
+			return true;
+		}
+		if (slot->imported && (slot->primary.get_id() != stored.rid || slot->backing_serial != stored.backing_serial || slot->use_count != 1)) {
+			out_res = result(ERR_INVALID_DATA);
+			return true;
+		}
+		error = slot->uses[0].attach(child->physical, request, request.serial);
+		if (error != OK) {
+			out_res = result(error);
+			return true;
+		}
+		slot->primary = RID::from_uint64(stored.rid);
+		slot->backing_serial = stored.backing_serial;
+		slot->use_count = 1;
+		slot->imported = true;
+		out_res = result(OK);
+		return true;
+	};
+	GDExtensionDeviceSessionResultV1 out_res = {};
+	const uint32_t cached_slot = request.attachment->cached_bridge_slot;
+	if (cached_slot < RECORD_CAPACITY && try_import_storage_from_bridge(qualification_bridges[cached_slot], cached_slot, out_res)) {
+		return out_res;
+	}
+	for (uint32_t bi = 0; bi < RECORD_CAPACITY; ++bi) {
+		if (bi == cached_slot) {
+			continue;
+		}
+		if (try_import_storage_from_bridge(qualification_bridges[bi], bi, out_res)) {
+			return out_res;
+		}
+	}
+	return result(ERR_DOES_NOT_EXIST);
+}
+
 GDExtensionDeviceSessionResultV1 Registry::production_import_storage(GDExtensionProductionRequestRefV1 p_ref, uint32_t p_slot, const GDExtensionStorageBackingV1 *p_backing) {
 	if (!aligned(p_backing) || !abi(p_backing->abi)) {
 		return result(ERR_INVALID_PARAMETER);
@@ -57,44 +117,91 @@ GDExtensionDeviceSessionResultV1 Registry::production_import_storage(GDExtension
 	if (error != OK) {
 		return result(error);
 	}
-	ProductionResourceSlot *slot = nullptr;
-	error = production_resource_slot_locked(*request, p_slot, slot);
-	if (error != OK) {
-		return result(error);
-	}
-	const auto &decl = slot->declaration;
-	if (decl.resource_kind != GDEXTENSION_PRODUCTION_STORAGE_V1 || decl.ownership != GDEXTENSION_PRODUCTION_RETAINED_PREPARED_V1 || p_backing->backing.registry_instance != instance || !p_backing->backing.handle_serial || request->frozen) {
-		return result(ERR_INVALID_DATA);
-	}
 	if (!rd->_thread_safe_.try_lock()) {
 		return result(ERR_BUSY);
 	}
 	RdUnlock unlock{ rd->_thread_safe_ };
-	for (auto *bridge : qualification_bridges) {
-		if (!bridge || bridge->library != request->attachment->library || bridge->device != request->attachment->device || bridge->epoch != request->attachment->epoch) {
-			continue;
+	return production_import_storage_locked(*request, *rd, p_slot, *p_backing);
+}
+
+GDExtensionDeviceSessionResultV1 Registry::production_import_unit_locked(ProductionRequest &request, RenderingDevice &rd, uint32_t p_slot, const GDExtensionNativeUnitBackingV1 &p_backing) {
+	if (!abi(p_backing.abi)) {
+		return result(ERR_INVALID_PARAMETER);
+	}
+	ProductionResourceSlot *slot = nullptr;
+	Error error = production_resource_slot_locked(request, p_slot, slot);
+	if (error != OK) {
+		return result(error);
+	}
+	const auto &decl = slot->declaration;
+	if (decl.resource_kind != GDEXTENSION_PRODUCTION_UNIT_V1 || decl.ownership != GDEXTENSION_PRODUCTION_RETAINED_PREPARED_V1 || p_backing.unit.registry_instance != instance || !p_backing.unit.handle_serial || request.frozen || decl.physical_bytes || decl.required_usage) {
+		return result(ERR_INVALID_DATA);
+	}
+	auto try_import_unit_from_bridge = [&](QualificationBridge *bridge, uint32_t bridge_slot, GDExtensionDeviceSessionResultV1 &out_res) -> bool {
+		if (!bridge || bridge->library != request.attachment->library || bridge->device != request.attachment->device || bridge->epoch != request.attachment->epoch) {
+			return false;
 		}
-		auto *child = bridge->find_storage_by_serial_locked(p_backing->backing.handle_serial);
+		QualificationBridge::NativeUnit *child = bridge->find_unit_by_serial_locked(p_backing.unit.handle_serial);
 		if (!child) {
+			return false;
+		}
+		request.attachment->cached_bridge_slot = bridge_slot;
+		{
+			const auto &stored = child->backing;
+			auto *shader = rd.shader_owner.get_or_null(RID::from_uint64(stored.shader_rid));
+			auto *pipeline = rd.compute_pipeline_owner.get_or_null(RID::from_uint64(stored.pipeline_rid));
+			if (child->creating || child->retiring || child->acknowledged || child->maintenance_error != OK || !abi(stored.abi) || stored.unit.registry_instance != instance || stored.unit.handle_serial != child->serial || stored.known_mask != 3 || stored.possible_mask || stored.native_error != OK || stored.state != 1 || stored.shader_rid != p_backing.shader_rid || stored.pipeline_rid != p_backing.pipeline_rid || stored.shader_serial != p_backing.shader_serial || stored.pipeline_serial != p_backing.pipeline_serial || stored.known_mask != p_backing.known_mask || stored.possible_mask != p_backing.possible_mask || stored.state != p_backing.state || stored.effective_flags != p_backing.effective_flags || stored.native_error != p_backing.native_error || stored.phase != p_backing.phase || stored.event_seq != p_backing.event_seq || child->origin.library_generation != request.attachment->library_generation || child->origin.record_slot != decl.original_slot || child->origin.physical_unit != decl.original_part || child->origin.preparation_generation != decl.original_generation || !shader || !shader->driver_id || !pipeline || !pipeline->driver_id || pipeline->shader.get_id() != stored.shader_rid || pipeline->shader_driver_id != shader->driver_id || shader->qualification_return != &child->shader || pipeline->qualification_return != &child->pipeline || child->shader.bridge != bridge->serial || child->pipeline.bridge != bridge->serial || child->shader.child != child->serial || child->pipeline.child != child->serial || child->shader.rid != stored.shader_rid || child->pipeline.rid != stored.pipeline_rid || child->shader.serial != stored.shader_serial || child->pipeline.serial != stored.pipeline_serial) {
+				out_res = result(ERR_INVALID_DATA);
+				return true;
+			}
+			if (slot->imported && (slot->primary.get_id() != stored.pipeline_rid || slot->secondary.get_id() != stored.shader_rid || slot->use_count != 2)) {
+				out_res = result(ERR_INVALID_DATA);
+				return true;
+			}
+			// Check both original physical children before installing either edge.
+			if (child->shader.use_closed.load(std::memory_order_acquire) || child->pipeline.use_closed.load(std::memory_order_acquire) || child->shader.enqueued || child->pipeline.enqueued || child->shader.reserved_event || child->pipeline.reserved_event || child->shader.free_event || child->pipeline.free_event) {
+				out_res = result(ERR_UNAVAILABLE);
+				return true;
+			}
+			error = slot->uses[0].attach(child->shader, request, request.serial);
+			if (error != OK) {
+				out_res = result(error);
+				return true;
+			}
+			error = slot->uses[1].attach(child->pipeline, request, request.serial);
+			if (error != OK) {
+				// The first edge was either preexisting or this no-effect prefix.
+				if (!slot->imported) {
+					const Error rollback = slot->uses[0].detach(request, request.serial);
+					if (rollback != OK) {
+						out_res = result(rollback);
+						return true;
+					}
+				}
+				out_res = result(error);
+				return true;
+			}
+			slot->primary = RID::from_uint64(stored.pipeline_rid);
+			slot->secondary = RID::from_uint64(stored.shader_rid);
+			slot->backing_serial = stored.pipeline_serial;
+			slot->use_count = 2;
+			slot->imported = true;
+			out_res = result(OK);
+			return true;
+		}
+	};
+	GDExtensionDeviceSessionResultV1 out_res = {};
+	const uint32_t cached_slot = request.attachment->cached_bridge_slot;
+	if (cached_slot < RECORD_CAPACITY && try_import_unit_from_bridge(qualification_bridges[cached_slot], cached_slot, out_res)) {
+		return out_res;
+	}
+	for (uint32_t bi = 0; bi < RECORD_CAPACITY; ++bi) {
+		if (bi == cached_slot) {
 			continue;
 		}
-		const auto &stored = child->backing;
-		auto *buffer = rd->storage_buffer_owner.get_or_null(RID::from_uint64(stored.rid));
-		if (child->creating || child->retiring || child->acknowledged || child->maintenance_error != OK || !abi(stored.abi) || stored.state != 1 || stored.native_error != OK || stored.backing.registry_instance != instance || stored.backing.handle_serial != child->serial || stored.rid != p_backing->rid || stored.backing_serial != p_backing->backing_serial || stored.byte_size != p_backing->byte_size || stored.usage_bits != p_backing->usage_bits || stored.native_error != p_backing->native_error || stored.state != p_backing->state || child->origin.allocation_slot != decl.original_slot || child->origin.part != decl.original_part || child->origin.allocation_generation != decl.original_generation || child->origin.bytes != decl.physical_bytes || stored.byte_size != decl.physical_bytes || (decl.required_usage & ~stored.usage_bits) || !buffer || !buffer->driver_id || buffer->qualification_return != &child->physical || buffer->backing_serial != stored.backing_serial || buffer->size != stored.byte_size || child->physical.bridge != bridge->serial || child->physical.child != child->serial || child->physical.rid != stored.rid || child->physical.serial != stored.backing_serial) {
-			return result(ERR_INVALID_DATA);
+		if (try_import_unit_from_bridge(qualification_bridges[bi], bi, out_res)) {
+			return out_res;
 		}
-		if (slot->imported && (slot->primary.get_id() != stored.rid || slot->backing_serial != stored.backing_serial || slot->use_count != 1)) {
-			return result(ERR_INVALID_DATA);
-		}
-		error = slot->uses[0].attach(child->physical, *request, request->serial);
-		if (error != OK) {
-			return result(error);
-		}
-		slot->primary = RID::from_uint64(stored.rid);
-		slot->backing_serial = stored.backing_serial;
-		slot->use_count = 1;
-		slot->imported = true;
-		return result(OK);
 	}
 	return result(ERR_DOES_NOT_EXIST);
 }
@@ -110,65 +217,11 @@ GDExtensionDeviceSessionResultV1 Registry::production_import_unit(GDExtensionPro
 	if (error != OK) {
 		return result(error);
 	}
-	ProductionResourceSlot *slot = nullptr;
-	error = production_resource_slot_locked(*request, p_slot, slot);
-	if (error != OK) {
-		return result(error);
-	}
-	const auto &decl = slot->declaration;
-	if (decl.resource_kind != GDEXTENSION_PRODUCTION_UNIT_V1 || decl.ownership != GDEXTENSION_PRODUCTION_RETAINED_PREPARED_V1 || p_backing->unit.registry_instance != instance || !p_backing->unit.handle_serial || request->frozen || decl.physical_bytes || decl.required_usage) {
-		return result(ERR_INVALID_DATA);
-	}
 	if (!rd->_thread_safe_.try_lock()) {
 		return result(ERR_BUSY);
 	}
 	RdUnlock unlock{ rd->_thread_safe_ };
-	for (auto *bridge : qualification_bridges) {
-		if (!bridge || bridge->library != request->attachment->library || bridge->device != request->attachment->device || bridge->epoch != request->attachment->epoch) {
-			continue;
-		}
-		QualificationBridge::NativeUnit *child = bridge->find_unit_by_serial_locked(p_backing->unit.handle_serial);
-		if (!child) {
-			continue;
-		}
-		{
-			const auto &stored = child->backing;
-			auto *shader = rd->shader_owner.get_or_null(RID::from_uint64(stored.shader_rid));
-			auto *pipeline = rd->compute_pipeline_owner.get_or_null(RID::from_uint64(stored.pipeline_rid));
-			if (child->creating || child->retiring || child->acknowledged || child->maintenance_error != OK || !abi(stored.abi) || stored.unit.registry_instance != instance || stored.unit.handle_serial != child->serial || stored.known_mask != 3 || stored.possible_mask || stored.native_error != OK || stored.state != 1 || stored.shader_rid != p_backing->shader_rid || stored.pipeline_rid != p_backing->pipeline_rid || stored.shader_serial != p_backing->shader_serial || stored.pipeline_serial != p_backing->pipeline_serial || stored.known_mask != p_backing->known_mask || stored.possible_mask != p_backing->possible_mask || stored.state != p_backing->state || stored.effective_flags != p_backing->effective_flags || stored.native_error != p_backing->native_error || stored.phase != p_backing->phase || stored.event_seq != p_backing->event_seq || child->origin.library_generation != request->attachment->library_generation || child->origin.record_slot != decl.original_slot || child->origin.physical_unit != decl.original_part || child->origin.preparation_generation != decl.original_generation || !shader || !shader->driver_id || !pipeline || !pipeline->driver_id || pipeline->shader.get_id() != stored.shader_rid || pipeline->shader_driver_id != shader->driver_id || shader->qualification_return != &child->shader || pipeline->qualification_return != &child->pipeline || child->shader.bridge != bridge->serial || child->pipeline.bridge != bridge->serial || child->shader.child != child->serial || child->pipeline.child != child->serial || child->shader.rid != stored.shader_rid || child->pipeline.rid != stored.pipeline_rid || child->shader.serial != stored.shader_serial || child->pipeline.serial != stored.pipeline_serial) {
-				return result(ERR_INVALID_DATA);
-			}
-			if (slot->imported && (slot->primary.get_id() != stored.pipeline_rid || slot->secondary.get_id() != stored.shader_rid || slot->use_count != 2)) {
-				return result(ERR_INVALID_DATA);
-			}
-			// Check both original physical children before installing either edge.
-			if (child->shader.use_closed.load() || child->pipeline.use_closed.load() || child->shader.enqueued || child->pipeline.enqueued || child->shader.reserved_event || child->pipeline.reserved_event || child->shader.free_event || child->pipeline.free_event) {
-				return result(ERR_UNAVAILABLE);
-			}
-			error = slot->uses[0].attach(child->shader, *request, request->serial);
-			if (error != OK) {
-				return result(error);
-			}
-			error = slot->uses[1].attach(child->pipeline, *request, request->serial);
-			if (error != OK) {
-				// The first edge was either preexisting or this no-effect prefix.
-				if (!slot->imported) {
-					const Error rollback = slot->uses[0].detach(*request, request->serial);
-					if (rollback != OK) {
-						return result(rollback);
-					}
-				}
-				return result(error);
-			}
-			slot->primary = RID::from_uint64(stored.pipeline_rid);
-			slot->secondary = RID::from_uint64(stored.shader_rid);
-			slot->backing_serial = stored.pipeline_serial;
-			slot->use_count = 2;
-			slot->imported = true;
-			return result(OK);
-		}
-	}
-	return result(ERR_DOES_NOT_EXIST);
+	return production_import_unit_locked(*request, *rd, p_slot, *p_backing);
 }
 
 Error Registry::production_unpin_resources_locked(ProductionRequest &p_request) {

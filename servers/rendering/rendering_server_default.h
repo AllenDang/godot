@@ -1260,6 +1260,7 @@ public:
 	virtual void flush_command_queue_only() override;
 	virtual void wait_submitted_frames_for_capture() override;
 	void poll_completed_production_frames_nonblocking();
+	void pump_production_compute_frame(uint64_t p_wait_budget_usec);
 	virtual bool has_changed() const override;
 	virtual void init() override;
 	virtual void finish() override;

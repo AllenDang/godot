@@ -35,6 +35,7 @@
 #include "core/extension/gdextension_production_resource_use.h"
 #include "core/extension/gdextension_record_source.h"
 #include "core/extension/gdextension_scene_phase.h"
+#include "core/templates/hash_set.h"
 #include "servers/rendering/native_disposal_witness.h"
 #include "servers/rendering/renderer_viewport.h"
 #include "servers/rendering/renderer_rd/storage_rd/external_output_packet.h"
@@ -1387,16 +1388,46 @@ struct PersistentSetBindingKey {
 };
 
 struct PersistentSetKey {
+	static constexpr uint32_t INLINE_CAP = 16u;
 	uint64_t shader_rid = 0;
 	uint64_t shader_serial = 0;
 	uint32_t shader_set = 0;
-	LocalVector<PersistentSetBindingKey> bindings; // Sorted ascending by binding.
+	uint32_t binding_count = 0;
+	PersistentSetBindingKey inline_bindings[INLINE_CAP] = {}; // Sorted ascending by binding.
+	LocalVector<PersistentSetBindingKey> overflow_bindings; // Only used when binding_count > INLINE_CAP.
+
+	_FORCE_INLINE_ uint32_t size() const { return binding_count; }
+	_FORCE_INLINE_ const PersistentSetBindingKey *data() const {
+		return binding_count <= INLINE_CAP ? inline_bindings : overflow_bindings.ptr();
+	}
+	_FORCE_INLINE_ PersistentSetBindingKey *data() {
+		return binding_count <= INLINE_CAP ? inline_bindings : overflow_bindings.ptr();
+	}
+	_FORCE_INLINE_ void clear_bindings() {
+		binding_count = 0;
+		if (unlikely(!overflow_bindings.is_empty())) {
+			overflow_bindings.clear();
+		}
+	}
+	_FORCE_INLINE_ PersistentSetBindingKey *prepare_bindings(uint32_t p_count) {
+		binding_count = p_count;
+		if (likely(p_count <= INLINE_CAP)) {
+			if (unlikely(!overflow_bindings.is_empty())) {
+				overflow_bindings.clear();
+			}
+			return inline_bindings;
+		}
+		overflow_bindings.resize(p_count);
+		return overflow_bindings.ptr();
+	}
 	bool operator==(const PersistentSetKey &p_other) const {
-		if (shader_rid != p_other.shader_rid || shader_serial != p_other.shader_serial || shader_set != p_other.shader_set || bindings.size() != p_other.bindings.size()) {
+		if (shader_rid != p_other.shader_rid || shader_serial != p_other.shader_serial || shader_set != p_other.shader_set || binding_count != p_other.binding_count) {
 			return false;
 		}
-		for (uint32_t i = 0; i < bindings.size(); ++i) {
-			if (!(bindings[i] == p_other.bindings[i])) {
+		const PersistentSetBindingKey *a = data();
+		const PersistentSetBindingKey *b = p_other.data();
+		for (uint32_t i = 0; i < binding_count; ++i) {
+			if (!(a[i] == b[i])) {
 				return false;
 			}
 		}
@@ -1409,11 +1440,13 @@ struct PersistentSetKeyHasher {
 		uint32_t h = hash_murmur3_one_64(p_key.shader_rid);
 		h = hash_murmur3_one_64(p_key.shader_serial, h);
 		h = hash_murmur3_one_32(p_key.shader_set, h);
-		h = hash_murmur3_one_32(p_key.bindings.size(), h);
-		for (uint32_t i = 0; i < p_key.bindings.size(); ++i) {
-			h = hash_murmur3_one_32(p_key.bindings[i].binding, h);
-			h = hash_murmur3_one_64(p_key.bindings[i].rid, h);
-			h = hash_murmur3_one_64(p_key.bindings[i].backing_serial, h);
+		const uint32_t n = p_key.binding_count;
+		h = hash_murmur3_one_32(n, h);
+		const PersistentSetBindingKey *b = p_key.data();
+		for (uint32_t i = 0; i < n; ++i) {
+			h = hash_murmur3_one_32(b[i].binding, h);
+			h = hash_murmur3_one_64(b[i].rid, h);
+			h = hash_murmur3_one_64(b[i].backing_serial, h);
 		}
 		return hash_fmix32(h);
 	}
@@ -1426,6 +1459,8 @@ struct PersistentSetEntry {
 	QualificationPhysicalReturn physical;
 	LocalVector<QualificationPhysicalReturn *> dependencies;
 	LocalVector<uint32_t> dep_bucket_indices;
+	LocalVector<uint64_t> external_rids; // Non-qualification RD RIDs (e.g. scene depth meta/depth/normal) for eviction before free_rid.
+	LocalVector<uint32_t> external_rid_bucket_indices;
 	uint64_t last_used_tick = 0;
 	uint64_t last_used_frame = 0;
 	PersistentSetEntry *lru_prev = nullptr;
@@ -1532,8 +1567,12 @@ class ProductionAttachment {
 	uint64_t payload_reclaim_hwm = 0, readback_reclaim_hwm = 0, natives_reclaim_hwm = 0;
 	uint64_t payload_reclaim_top_lwm = UINT64_MAX, readback_reclaim_top_lwm = UINT64_MAX, natives_reclaim_top_lwm = UINT64_MAX, graphs_reclaim_top_lwm = UINT64_MAX;
 	uint32_t mq_reclaim_hwm = 0, mq_reclaim_top_lwm = UINT32_MAX;
-	static constexpr uint32_t ARENA_IDLE_RECLAIM_FRAMES = 2u;
-	static constexpr uint32_t ARENA_TAIL_RECLAIM_FRAMES = 2u;
+	uint32_t cached_bridge_slot = UINT32_MAX;
+	bool rd_limits_cached = false;
+	uint64_t cached_max_push_constant = 0;
+	uint64_t cached_max_wg_x = 0, cached_max_wg_y = 0, cached_max_wg_z = 0;
+	static constexpr uint32_t ARENA_IDLE_RECLAIM_FRAMES = 120u;
+	static constexpr uint32_t ARENA_TAIL_RECLAIM_FRAMES = 120u;
 	static constexpr size_t ARENA_TAIL_RECLAIM_CUSHION_BYTES = 32u * 1024u;
 	static constexpr size_t ARENA_TAIL_LARGE_RECLAIM_MIN_BYTES = 64u * 1024u;
 	uint32_t idle_reclaim_frames = 0;
@@ -1610,13 +1649,19 @@ class ProductionAttachment {
 	static constexpr uint32_t PERSISTENT_SET_SOFT_MAX_LIVE = 28672u;
 	static constexpr uint64_t PERSISTENT_SET_IDLE_TTL_FRAMES = 600u;
 	HashMap<PersistentSetKey, PersistentSetEntry *, PersistentSetKeyHasher> persistent_set_lookup;
+	HashSet<const QualificationPhysicalReturn *> persistent_set_physicals;
 	HashMap<QualificationPhysicalReturn *, LocalVector<PersistentSetEntry *>> persistent_sets_by_dep;
+	HashMap<uint64_t, LocalVector<PersistentSetEntry *>> persistent_sets_by_external_rid;
+	uint64_t cached_curve_lut_zero_rid = 0;
+	uint64_t cached_ring_stats_rid = 0;
+	uint64_t cached_ring_payload_rid = 0;
 	LocalVector<PersistentSetEntry *> persistent_sets;
 	LocalVector<PersistentSetEntry *> persistent_sets_pending_reap;
 	PersistentSetEntry *persistent_set_lru_head = nullptr; // Most recently used.
 	PersistentSetEntry *persistent_set_lru_tail = nullptr; // Least recently used (O(1) eviction tail).
 	uint64_t persistent_set_tick = 0;
 	uint64_t persistent_set_frame = 0;
+	uint64_t persistent_set_last_engine_frame = UINT64_MAX;
 	uint64_t persistent_set_reap_entries_scanned = 0;
 	uint32_t persistent_set_freed_this_frame = 0;
 	uint32_t persistent_set_reap_cursor = 0;
@@ -1666,6 +1711,16 @@ class ProductionAttachment {
 		}
 		p_entry->list_index = persistent_sets.size();
 		persistent_sets.push_back(p_entry);
+		persistent_set_physicals.insert(&p_entry->physical);
+	}
+	void persistent_set_lookup_erase_if_match(PersistentSetEntry *p_entry) {
+		if (!p_entry || persistent_set_lookup.is_empty()) {
+			return;
+		}
+		PersistentSetEntry **found = persistent_set_lookup.getptr(p_entry->key);
+		if (found && *found == p_entry) {
+			persistent_set_lookup.erase(p_entry->key);
+		}
 	}
 	void persistent_set_mark_evicted(PersistentSetEntry *p_entry) {
 		if (!p_entry) {
@@ -1673,7 +1728,7 @@ class ProductionAttachment {
 		}
 		if (!p_entry->evicted) {
 			p_entry->evicted = true;
-			persistent_set_lookup.erase(p_entry->key);
+			persistent_set_lookup_erase_if_match(p_entry);
 		}
 		persistent_set_lru_unlink(p_entry);
 		if (p_entry->pending_reap_index == UINT32_MAX) {
@@ -1686,6 +1741,7 @@ class ProductionAttachment {
 			return;
 		}
 		persistent_set_lru_unlink(p_entry);
+		persistent_set_physicals.erase(&p_entry->physical);
 		if (p_entry->pending_reap_index < persistent_sets_pending_reap.size() && persistent_sets_pending_reap[p_entry->pending_reap_index] == p_entry) {
 			const uint32_t idx = p_entry->pending_reap_index;
 			persistent_sets_pending_reap.remove_at_unordered(idx);

@@ -416,6 +416,22 @@ void ParticlesCollisionSceneRD::DepthSnapshotGeneration::release_gpu_resources()
 	}
 	ERR_FAIL_COND_MSG(!is_on_device_owner_thread(live_rd, device_guard.ptr()),
 			"ParticlesCollisionSceneRD::DepthSnapshotGeneration::release_gpu_resources must run on the owning render thread.");
+	{
+		RID ext_rids[3];
+		uint32_t ext_count = 0;
+		if (depth_texture.is_valid()) {
+			ext_rids[ext_count++] = depth_texture;
+		}
+		if (normal_texture.is_valid()) {
+			ext_rids[ext_count++] = normal_texture;
+		}
+		if (meta_buffer.is_valid()) {
+			ext_rids[ext_count++] = meta_buffer;
+		}
+		if (ext_count > 0) {
+			(void)GDExtensionDeviceExit::production_persistent_sets_evict_for_external_rids_rt(live_rd, ext_rids, ext_count);
+		}
+	}
 	// Strict RD disposal order: free framebuffers BEFORE their attached textures and meta_buffer.
 	if (framebuffer_rid.is_valid()) {
 		const bool tex_still_live = depth_texture.is_valid() && live_rd->texture_is_valid(depth_texture);
@@ -636,6 +652,7 @@ void ParticlesCollisionSceneRD::shutdown() {
 		}
 		if (rd_to_clean) {
 			if (dummy_normal_to_clean.is_valid()) {
+				(void)GDExtensionDeviceExit::production_persistent_sets_evict_for_external_rids_rt(rd_to_clean, &dummy_normal_to_clean, 1);
 				rd_to_clean->free_rid(dummy_normal_to_clean);
 				live_rid_counter.decrement();
 			}
@@ -692,6 +709,45 @@ void ParticlesCollisionSceneRD::reap_retired_depth_snapshots_locked(LocalVector<
 	retired_depth_snapshots.resize(write_idx);
 }
 
+void ParticlesCollisionSceneRD::release_retired_depth_snapshots(LocalVector<Ref<DepthSnapshotGeneration>> &p_to_release) {
+	if (p_to_release.is_empty()) {
+		return;
+	}
+	LocalVector<Ref<DepthSnapshotGeneration>> deferred;
+	for (uint32_t i = 0; i < p_to_release.size(); ++i) {
+		Ref<DepthSnapshotGeneration> &gen = p_to_release[i];
+		if (gen.is_null()) {
+			continue;
+		}
+		RenderingDevice *live_rd = gen->device_guard.is_valid() ? gen->device_guard->get_device() : gen->rd;
+		if (live_rd && is_on_device_owner_thread(live_rd, gen->device_guard.ptr())) {
+			RID ext_rids[3];
+			uint32_t ext_count = 0;
+			if (gen->depth_texture.is_valid()) {
+				ext_rids[ext_count++] = gen->depth_texture;
+			}
+			if (gen->normal_texture.is_valid()) {
+				ext_rids[ext_count++] = gen->normal_texture;
+			}
+			if (gen->meta_buffer.is_valid()) {
+				ext_rids[ext_count++] = gen->meta_buffer;
+			}
+			if (ext_count > 0 && !GDExtensionDeviceExit::production_persistent_sets_evict_for_external_rids_rt(live_rd, ext_rids, ext_count)) {
+				deferred.push_back(gen);
+				continue;
+			}
+		}
+		gen->release_gpu_resources();
+	}
+	p_to_release.clear();
+	if (!deferred.is_empty()) {
+		MutexLock lock(snapshot_mutex);
+		for (uint32_t i = 0; i < deferred.size(); ++i) {
+			retired_depth_snapshots.push_back(deferred[i]);
+		}
+	}
+}
+
 void ParticlesCollisionSceneRD::reap_retired_depth_snapshots() {
 	LocalVector<Ref<DepthSnapshotGeneration>> to_release;
 	bool can_release_gpu = false;
@@ -703,9 +759,7 @@ void ParticlesCollisionSceneRD::reap_retired_depth_snapshots() {
 		}
 	}
 	if (can_release_gpu) {
-		for (uint32_t i = 0; i < to_release.size(); ++i) {
-			to_release[i]->release_gpu_resources();
-		}
+		release_retired_depth_snapshots(to_release);
 	}
 	to_release.clear();
 }
@@ -907,9 +961,7 @@ Error ParticlesCollisionSceneRD::query_and_arm_viewport_depth_pair(
 		}
 	}
 
-	for (uint32_t i = 0; i < to_release.size(); ++i) {
-		to_release[i]->release_gpu_resources();
-	}
+	release_retired_depth_snapshots(to_release);
 	r_out.native_error = int32_t(result_err);
 	return result_err;
 }
@@ -968,9 +1020,7 @@ Error ParticlesCollisionSceneRD::query_and_arm_viewport_depth_triple(
 		}
 	}
 
-	for (uint32_t i = 0; i < to_release.size(); ++i) {
-		to_release[i]->release_gpu_resources();
-	}
+	release_retired_depth_snapshots(to_release);
 	r_out.status = uint32_t(result_err);
 	return result_err;
 }
@@ -1058,9 +1108,7 @@ Error ParticlesCollisionSceneRD::acquire_depth_snapshot_read_lease(
 		}
 	}
 
-	for (uint32_t i = 0; i < to_release.size(); ++i) {
-		to_release[i]->release_gpu_resources();
-	}
+	release_retired_depth_snapshots(to_release);
 	return result_err;
 }
 
@@ -1188,9 +1236,7 @@ Error ParticlesCollisionSceneRD::acquire_depth_snapshot_read_lease(
 		}
 	}
 
-	for (uint32_t i = 0; i < to_release.size(); ++i) {
-		to_release[i]->release_gpu_resources();
-	}
+	release_retired_depth_snapshots(to_release);
 	return result_err;
 }
 
@@ -1267,9 +1313,7 @@ Error ParticlesCollisionSceneRD::prepare_viewport_depth_snapshot_target(
 		}
 	}
 
-	for (uint32_t i = 0; i < to_release.size(); ++i) {
-		to_release[i]->release_gpu_resources();
-	}
+	release_retired_depth_snapshots(to_release);
 	return result_err;
 }
 
@@ -1348,9 +1392,7 @@ Error ParticlesCollisionSceneRD::finalize_viewport_depth_snapshot_target(
 		}
 	}
 
-	for (uint32_t i = 0; i < to_release.size(); ++i) {
-		to_release[i]->release_gpu_resources();
-	}
+	release_retired_depth_snapshots(to_release);
 	return result_err;
 }
 
@@ -1659,9 +1701,7 @@ void ParticlesCollisionSceneRD::invalidate_viewport_depth_snapshot(RID p_viewpor
 		}
 	}
 	if (can_release_gpu) {
-		for (uint32_t i = 0; i < to_release.size(); ++i) {
-			to_release[i]->release_gpu_resources();
-		}
+		release_retired_depth_snapshots(to_release);
 	}
 	to_release.clear();
 }

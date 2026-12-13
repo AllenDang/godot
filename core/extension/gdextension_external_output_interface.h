@@ -33,7 +33,9 @@
 // Internal implementation declarations; public ABI comes only from JSON.
 #include "gdextension_interface.gen.h"
 
+#include <cstddef>
 #include <cstdint>
+#include <type_traits>
 
 typedef struct {
 	uint32_t abi_version;
@@ -111,6 +113,146 @@ enum {
 	GDEXTENSION_FAST_REFRESH_END_FLAG_TRUSTED_TIER2 = 0x1u,
 };
 
+typedef struct AngeProductionUnitImportItemV1 {
+	uint32_t resource_slot;
+	uint32_t reserved;
+	GDExtensionNativeUnitBackingV1 backing;
+} AngeProductionUnitImportItemV1;
+
+typedef struct AngeProductionStorageImportItemV1 {
+	uint32_t resource_slot;
+	uint32_t reserved;
+	GDExtensionStorageBackingV1 backing;
+} AngeProductionStorageImportItemV1;
+
+typedef struct AngeProductionSetCreateItemV1 {
+	uint32_t resource_slot;
+	uint32_t unit_slot;
+	uint32_t shader_set;
+	uint32_t first_binding;
+	uint32_t binding_count;
+	uint32_t reserved;
+} AngeProductionSetCreateItemV1;
+
+typedef struct AngeProductionUploadItemV1 {
+	GDExtensionProductionUploadV2 upload;
+	const void *payload;
+	uint64_t payload_bytes;
+} AngeProductionUploadItemV1;
+
+typedef struct AngeProductionDispatchItemV1 {
+	GDExtensionProductionDispatchV2 dispatch;
+	const void *push_data;
+	uint64_t push_bytes;
+} AngeProductionDispatchItemV1;
+
+typedef struct AngeProductionReadbackItemV1 {
+	uint64_t copy_action_ordinal;
+	uint32_t readback_slot;
+	uint32_t reserved;
+} AngeProductionReadbackItemV1;
+
+typedef struct AngeProductionPrepareBatchInputV1 {
+	GDExtensionDeviceExitAbi abi; // abi_version=1, struct_size=sizeof(...)
+	GDExtensionProductionRequestRefV1 request;
+	const AngeProductionUnitImportItemV1 *unit_imports;
+	uint32_t unit_import_count;
+	uint32_t pad0;
+	const AngeProductionStorageImportItemV1 *storage_imports;
+	uint32_t storage_import_count;
+	uint32_t pad1;
+	const AngeProductionSetCreateItemV1 *set_creates;
+	uint32_t set_create_count;
+	uint32_t pad2;
+	const GDExtensionProductionSetBindingV1 *set_bindings;
+	uint32_t set_binding_count;
+	uint32_t pad3;
+	const AngeProductionUploadItemV1 *uploads;
+	uint32_t upload_count;
+	uint32_t pad4;
+	const AngeProductionDispatchItemV1 *dispatches;
+	uint32_t dispatch_count;
+	uint32_t pad5;
+	const AngeProductionReadbackItemV1 *readbacks;
+	uint32_t readback_count;
+	uint32_t pad6;
+} AngeProductionPrepareBatchInputV1;
+
+typedef struct AngeProductionPrepareBatchResultV1 {
+	GDExtensionDeviceExitAbi abi; // abi_version=1, struct_size=sizeof(...)
+	GDExtensionDeviceSessionResultV1 status;
+	uint32_t units_done;
+	uint32_t storages_done;
+	uint32_t sets_done;
+	uint32_t uploads_done;
+	uint32_t dispatches_done;
+	uint32_t readbacks_done;
+	uint32_t failed_stage; // 0=none, 1=unit, 2=storage, 3=set, 4=upload, 5=dispatch, 6=readback
+	uint32_t failed_index;
+} AngeProductionPrepareBatchResultV1;
+
+typedef struct AngeProductionAppendBatchResultV1 {
+	GDExtensionDeviceExitAbi abi; // abi_version=1, struct_size=sizeof(...)
+	GDExtensionDeviceSessionResultV1 status;
+	uint32_t actions_appended;
+	uint32_t encoder_switches;
+	uint32_t hoisted_uploads;
+	uint32_t deferred_readbacks;
+} AngeProductionAppendBatchResultV1;
+
+typedef struct AngeProductionCopyReadbackItemV1 {
+	uint32_t readback_slot;
+	uint32_t reserved;
+	void *dst;
+	uint64_t capacity;
+	uint64_t written;
+} AngeProductionCopyReadbackItemV1;
+
+typedef struct AngeProductionCopyReadbacksBatchInputV1 {
+	GDExtensionDeviceExitAbi abi; // abi_version=1, struct_size=sizeof(...), reserved=0
+	uint32_t count;
+	uint32_t reserved;
+	AngeProductionCopyReadbackItemV1 *items;
+} AngeProductionCopyReadbacksBatchInputV1;
+
+typedef struct AngeProductionCopyReadbacksBatchResultV1 {
+	GDExtensionDeviceExitAbi abi; // abi_version=1, struct_size=sizeof(...), reserved=0
+	GDExtensionDeviceSessionResultV1 status;
+	uint32_t copied_count;
+	uint32_t failed_index; // UINT32_MAX if all succeeded
+} AngeProductionCopyReadbacksBatchResultV1;
+
+typedef GDExtensionDeviceSessionResultV1 (*AngeProductionCopyReadbacksBatchFnV1)(
+		GDExtensionProductionRequestRefV1 p_request,
+		uint64_t p_revision,
+		const AngeProductionCopyReadbacksBatchInputV1 *p_input,
+		AngeProductionCopyReadbacksBatchResultV1 *r_result);
+
+static_assert(std::is_standard_layout_v<AngeProductionCopyReadbackItemV1> && std::is_trivially_copyable_v<AngeProductionCopyReadbackItemV1>);
+static_assert(sizeof(AngeProductionCopyReadbackItemV1) == 32);
+static_assert(alignof(AngeProductionCopyReadbackItemV1) == 8);
+static_assert(offsetof(AngeProductionCopyReadbackItemV1, readback_slot) == 0);
+static_assert(offsetof(AngeProductionCopyReadbackItemV1, reserved) == 4);
+static_assert(offsetof(AngeProductionCopyReadbackItemV1, dst) == 8);
+static_assert(offsetof(AngeProductionCopyReadbackItemV1, capacity) == 16);
+static_assert(offsetof(AngeProductionCopyReadbackItemV1, written) == 24);
+
+static_assert(std::is_standard_layout_v<AngeProductionCopyReadbacksBatchInputV1> && std::is_trivially_copyable_v<AngeProductionCopyReadbacksBatchInputV1>);
+static_assert(sizeof(AngeProductionCopyReadbacksBatchInputV1) == 32);
+static_assert(alignof(AngeProductionCopyReadbacksBatchInputV1) == 8);
+static_assert(offsetof(AngeProductionCopyReadbacksBatchInputV1, abi) == 0);
+static_assert(offsetof(AngeProductionCopyReadbacksBatchInputV1, count) == 16);
+static_assert(offsetof(AngeProductionCopyReadbacksBatchInputV1, reserved) == 20);
+static_assert(offsetof(AngeProductionCopyReadbacksBatchInputV1, items) == 24);
+
+static_assert(std::is_standard_layout_v<AngeProductionCopyReadbacksBatchResultV1> && std::is_trivially_copyable_v<AngeProductionCopyReadbacksBatchResultV1>);
+static_assert(sizeof(AngeProductionCopyReadbacksBatchResultV1) == 48);
+static_assert(alignof(AngeProductionCopyReadbacksBatchResultV1) == 8);
+static_assert(offsetof(AngeProductionCopyReadbacksBatchResultV1, abi) == 0);
+static_assert(offsetof(AngeProductionCopyReadbacksBatchResultV1, status) == 16);
+static_assert(offsetof(AngeProductionCopyReadbacksBatchResultV1, copied_count) == 40);
+static_assert(offsetof(AngeProductionCopyReadbacksBatchResultV1, failed_index) == 44);
+
 namespace GDExtensionDeviceExit {
 typedef struct {
 	uint32_t abi_version; // 1
@@ -167,6 +309,20 @@ int32_t ange_external_output_warm_render_pipeline_v1(uint64_t p_material_rid, ui
 int32_t ange_external_output_kick_render_pipeline_shaders_v1(uint64_t p_material_rid, uint64_t p_mesh_rid, uint32_t p_surface_index, uint32_t p_profile, uint32_t p_pass_mask);
 int32_t ange_poll_completed_production_frames_v1(void);
 int32_t ange_flush_command_queue_v1(void);
+int32_t ange_pump_compute_frame_v1(uint64_t p_wait_budget_usec);
+GDExtensionDeviceSessionResultV1 ange_production_prepare_batch_v1(
+		const AngeProductionPrepareBatchInputV1 *p_input,
+		AngeProductionPrepareBatchResultV1 *r_result);
+GDExtensionDeviceSessionResultV1 ange_production_append_phase_separated_v1(
+		GDExtensionProductionPhysicalContextRefV1 p_context,
+		GDExtensionProductionRequestRefV1 p_request,
+		uint32_t p_max_actions,
+		AngeProductionAppendBatchResultV1 *r_result);
+GDExtensionDeviceSessionResultV1 ange_production_copy_readbacks_batch_v1(
+		GDExtensionProductionRequestRefV1 p_request,
+		uint64_t p_revision,
+		const AngeProductionCopyReadbacksBatchInputV1 *p_input,
+		AngeProductionCopyReadbacksBatchResultV1 *r_result);
 GDExtensionDeviceSessionResultV1 device_session_output_selection_facts_v2(GDExtensionProductionAttachmentRefV1, GDExtensionOutputMetadataSelectionRefV2, const GDExtensionOutputSelectionFactsInputV2 *, GDExtensionOutputSelectionFactsV2 *);
 GDExtensionDeviceSessionResultV1 device_session_output_metadata_selection_query_v2(const GDExtensionOutputMetadataSelectionQueryV2*, GDExtensionOutputMetadataSelectionRequirementsV2*);
 GDExtensionDeviceSessionResultV1 device_session_output_metadata_selection_prepare_v2(GDExtensionProductionPhysicalContextRefV1, GDExtensionProductionRequestRefV1, const GDExtensionOutputMetadataSelectionPrepareV2*, GDExtensionOutputMetadataSelectionResultV2*);

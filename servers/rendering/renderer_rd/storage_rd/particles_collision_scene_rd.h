@@ -351,6 +351,7 @@ private:
 	SafeNumeric<uint32_t> simulate_fb_fail_once{ 0 };
 
 	void reap_retired_depth_snapshots_locked(LocalVector<Ref<DepthSnapshotGeneration>> &r_to_release);
+	void release_retired_depth_snapshots(LocalVector<Ref<DepthSnapshotGeneration>> &p_to_release);
 	RID ensure_dummy_normal_texture_locked();
 	Error ensure_standalone_nearest_copy_pipeline(RenderingDevice *p_rd, int64_t p_fb_format);
 	Error ensure_standalone_normal_copy_pipeline(RenderingDevice *p_rd, int64_t p_fb_format);

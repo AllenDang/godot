@@ -39,6 +39,8 @@
 #include "servers/rendering/renderer_rd/storage_rd/height_frame_resources.h"
 #include "servers/rendering/renderer_rd/storage_rd/height_frame.h"
 
+#include <cstring>
+
 namespace GDExtensionDeviceExit {
 // Deterministic non-zero 64-bit origin-key hashes for O(1) retired-history indexing.
 inline uint64_t qualification_hash_mix64(uint64_t p_x) {
@@ -523,7 +525,7 @@ struct Registry::QualificationBridge {
 	// Finite engineering Storage table, independent of World/System/U08 grants.
 	// Original private-ref/serial/history gates still limit actual admission.
 	// ACKed-but-pinned metadata keeps its slot until original collection.
-	static constexpr uint32_t STORAGE_CHILD_CAPACITY = 16384;
+	static constexpr uint32_t STORAGE_CHILD_CAPACITY = 32768;
 	// Origins, including collected cold entries, retain their independent
 	// finite session credit until bridge close; physical refunds do not reset it.
 	static constexpr uint32_t STORAGE_HISTORY_CAPACITY = STORAGE_CHILD_CAPACITY * 4;
@@ -643,7 +645,114 @@ struct Registry::QualificationBridge {
 			return hash_fmix32(h);
 		}
 	};
-	HashMap<uint64_t, uint32_t> storage_by_serial;
+	struct FlatSerialSlotMap {
+		struct Entry {
+			uint64_t key = 0; // 0 = empty.
+			uint32_t value = 0;
+			uint32_t _pad = 0;
+		};
+		LocalVector<Entry> entries;
+		uint32_t mask = 0;
+		uint32_t count = 0;
+
+		static _FORCE_INLINE_ uint32_t hash_key(uint64_t p_key) {
+			p_key ^= p_key >> 33;
+			p_key *= 0xff51afd7ed558ccdULL;
+			p_key ^= p_key >> 33;
+			return uint32_t(p_key);
+		}
+		_FORCE_INLINE_ bool is_empty() const { return count == 0; }
+		_FORCE_INLINE_ const uint32_t *getptr(uint64_t p_key) const {
+			if (!p_key || count == 0) {
+				return nullptr;
+			}
+			const Entry *data = entries.ptr();
+			uint32_t pos = hash_key(p_key) & mask;
+			for (;;) {
+				const uint64_t k = data[pos].key;
+				if (k == p_key) {
+					return &data[pos].value;
+				}
+				if (k == 0) {
+					return nullptr;
+				}
+				pos = (pos + 1u) & mask;
+			}
+		}
+		void grow() {
+			const uint32_t new_cap = entries.is_empty() ? 64u : (entries.size() << 1);
+			LocalVector<Entry> next;
+			next.resize(new_cap);
+			std::memset(next.ptr(), 0, sizeof(Entry) * new_cap);
+			const uint32_t new_mask = new_cap - 1u;
+			Entry *dst = next.ptr();
+			for (uint32_t i = 0; i < entries.size(); ++i) {
+				if (entries[i].key != 0) {
+					uint32_t pos = hash_key(entries[i].key) & new_mask;
+					while (dst[pos].key != 0) {
+						pos = (pos + 1u) & new_mask;
+					}
+					dst[pos] = entries[i];
+				}
+			}
+			entries = std::move(next);
+			mask = new_mask;
+		}
+		void insert(uint64_t p_key, uint32_t p_value) {
+			if (!p_key) {
+				return;
+			}
+			if (entries.is_empty() || (count + 1u) * 2u >= entries.size()) {
+				grow();
+			}
+			Entry *data = entries.ptr();
+			uint32_t pos = hash_key(p_key) & mask;
+			for (;;) {
+				if (data[pos].key == p_key) {
+					data[pos].value = p_value;
+					return;
+				}
+				if (data[pos].key == 0) {
+					data[pos].key = p_key;
+					data[pos].value = p_value;
+					++count;
+					return;
+				}
+				pos = (pos + 1u) & mask;
+			}
+		}
+		void erase(uint64_t p_key) {
+			if (!p_key || count == 0) {
+				return;
+			}
+			Entry *data = entries.ptr();
+			uint32_t pos = hash_key(p_key) & mask;
+			for (;;) {
+				if (data[pos].key == 0) {
+					return;
+				}
+				if (data[pos].key == p_key) {
+					break;
+				}
+				pos = (pos + 1u) & mask;
+			}
+			--count;
+			uint32_t hole = pos;
+			uint32_t cur = (hole + 1u) & mask;
+			while (data[cur].key != 0) {
+				const uint32_t ideal = hash_key(data[cur].key) & mask;
+				const uint32_t dist_cur = (cur - ideal) & mask;
+				const uint32_t dist_hole = (cur - hole) & mask;
+				if (dist_cur >= dist_hole) {
+					data[hole] = data[cur];
+					hole = cur;
+				}
+				cur = (cur + 1u) & mask;
+			}
+			data[hole] = Entry{};
+		}
+	};
+	FlatSerialSlotMap storage_by_serial;
 	HashMap<uint64_t, uint32_t> storage_by_retire_serial;
 	HashMap<StorageOriginKey, uint32_t, StorageOriginKeyHasher> storage_by_origin;
 	LocalVector<Storage *> live_storage;
@@ -711,7 +820,7 @@ struct Registry::QualificationBridge {
 			return hash_fmix32(h);
 		}
 	};
-	HashMap<uint64_t, uint32_t> unit_slot_by_serial;
+	FlatSerialSlotMap unit_slot_by_serial;
 	HashMap<uint64_t, uint32_t> unit_slot_by_retire_serial;
 	HashMap<UnitOriginKey, uint32_t, UnitOriginKeyHasher> unit_slot_by_origin;
 	LocalVector<NativeUnit *> live_units;
