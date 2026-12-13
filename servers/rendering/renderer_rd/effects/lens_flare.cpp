@@ -33,6 +33,7 @@ public:
 	RID camera;
 	uint64_t cut = 0;
 	uint64_t last_frame = 0;
+	double last_time = -1.0;
 	uint32_t parity = 0;
 	uint32_t views = 0;
 	Size2i size;
@@ -48,6 +49,7 @@ public:
 		size = Size2i();
 		views = 0;
 		parity = 0;
+		last_time = -1.0;
 	}
 	~FlareOcclusionView() { free_data(); }
 };
@@ -227,8 +229,16 @@ void LensFlare::process(const Ref<RenderSceneBuffersRD> &rb, uint32_t eye, RID s
 			u.color_type[i][3] = emitters[i].color_type.w;
 		}
 		u.count = emitter_count;
-		const double clamped_dt = dt > 0.0 ? MIN(dt, 0.25) : (1.0 / 60.0);
-		u.ema_alpha = float(1.0 - Math::exp(-12.0 * clamped_dt));
+		// Track elapsed scene time so 12 Hz occlusion EMA remains frame-rate independent;
+		// zero-dt synchronous redraws (force_draw / paused capture) resolve current depth occlusion directly.
+		double elapsed = dt;
+		if (!reset && view->last_time >= 0.0 && scene.time > view->last_time) {
+			elapsed = MAX(elapsed, scene.time - view->last_time);
+		}
+		if (eye == 0) {
+			view->last_time = scene.time;
+		}
+		u.ema_alpha = elapsed > 0.0 ? float(1.0 - Math::exp(-12.0 * MIN(elapsed, 2.0))) : 1.0f;
 		u.z_near = scene.view_projection[eye].get_z_near();
 		u.z_far = scene.view_projection[eye].get_z_far();
 		u.orthogonal = scene.cam_orthogonal ? 1u : 0u;

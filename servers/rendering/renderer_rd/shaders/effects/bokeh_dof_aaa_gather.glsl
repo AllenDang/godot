@@ -32,6 +32,7 @@ void main() {
 	float near_radius = -texelFetch(dilated_fg, p / 16, 0).r;
 	vec4 bg = vec4(0.0), fg = vec4(0.0);
 	float valid = 0.0;
+	float fg_cov = 0.0;
 	float frame = max(params.frame, 0.0);
 	// Equal area per tap. Stratify radial jitter in squared radius so the
 	// outer ring stays inside the pupil without bunching at its rim.
@@ -53,9 +54,7 @@ void main() {
 			if (cat < 0.01) {
 				continue;
 			}
-			float rho = clamp(r, 0.0, 1.0);
-			float sph = bokeh_spherical_weight(rho, params.spherical_aberration);
-			valid += cat * sph;
+			valid += cat;
 			float distance_fraction = length(aperture);
 			if (far_radius > 0.25) {
 				ivec2 q = clamp(p + ivec2(round(aperture * far_radius)), ivec2(0), size - 1);
@@ -65,8 +64,10 @@ void main() {
 				float overlap = smoothstep(dist - 0.75, dist + 0.75, s.a);
 				vec4 h = texelFetch(highlights, q, 0);
 				vec3 residual = h.a > 0.0 ? h.rgb : vec3(0.0);
-				float w = cat * depth_ok * overlap * sph;
-				vec3 tint = bokeh_loca_tint(rho, 1.0, params.chromatic_aberration);
+				float far_rho = clamp(dist / max(s.a, 1e-4), 0.0, 1.0);
+				float far_sph = bokeh_spherical_weight(far_rho, params.spherical_aberration);
+				float w = cat * depth_ok * overlap * far_sph;
+				vec3 tint = bokeh_loca_tint(far_rho, 1.0, params.chromatic_aberration * smoothstep(0.5, 2.5, s.a));
 				bg += vec4((s.rgb - residual) * tint, 1.0) * w;
 			}
 			if (near_radius > 0.25) {
@@ -77,17 +78,25 @@ void main() {
 					float overlap = smoothstep(dist - 0.75, dist + 0.75, -s.a);
 					vec4 h = texelFetch(highlights, q, 0);
 					if (h.a >= 0.0) {
-						float w = cat * overlap * sph;
-						vec3 tint = bokeh_loca_tint(rho, -1.0, params.chromatic_aberration);
+						// Evaluate radial optical weights in the sample's own bokeh disk radius (-s.a),
+						// not the dilated 16x16 tile max, so flat foreground surfaces stay neutral and tile-seam-free.
+						float near_rho = clamp(dist / max(-s.a, 1e-4), 0.0, 1.0);
+						float near_sph = bokeh_spherical_weight(near_rho, params.spherical_aberration);
+						float w = cat * overlap * near_sph;
+						vec3 tint = bokeh_loca_tint(near_rho, -1.0, params.chromatic_aberration * smoothstep(0.5, 2.5, -s.a));
 						fg += vec4(s.rgb * tint, 1.0) * w;
+						fg_cov += cat * overlap;
 					}
 				} else if (reconstruct) {
 					// Reuse the near aperture tap to see around the occluder.
 					// Include focused surfaces and leave HDR peaks to the sprite pass.
 					vec4 h = texelFetch(highlights, q, 0);
 					vec3 residual = h.a > 0.0 ? h.rgb : vec3(0.0);
-					float w = cat * sph;
-					vec3 tint = bokeh_loca_tint(rho, 1.0, params.chromatic_aberration);
+					float dist = near_radius * distance_fraction;
+					float far_rho = s.a > 0.25 ? clamp(dist / max(s.a, 1e-4), 0.0, 1.0) : 0.0;
+					float far_sph = s.a > 0.25 ? bokeh_spherical_weight(far_rho, params.spherical_aberration) : 1.0;
+					float w = cat * far_sph;
+					vec3 tint = s.a > 0.25 ? bokeh_loca_tint(far_rho, 1.0, params.chromatic_aberration * smoothstep(0.5, 2.5, s.a)) : vec3(1.0);
 					bg += vec4((s.rgb - residual) * tint, 1.0) * w;
 					background_coc += s.a * w;
 				}
@@ -97,7 +106,7 @@ void main() {
 	// The tent recognizes CoC > 0.25 as valid, even for a reconstructed focal plane.
 	float bg_coc = reconstruct ? max(background_coc / max(bg.a, 1e-5), 0.5) : center;
 	background = vec4(bg.rgb / max(bg.a, 1e-5), bg.a > 0.0 ? bg_coc : 0.0);
-	float alpha = clamp(2.0 * fg.a / max(valid, 1.0), 0.0, 1.0);
+	float alpha = clamp(2.0 * fg_cov / max(valid, 1.0), 0.0, 1.0);
 	// Premultiply before the tent and bilinear reads to avoid dark fringes.
 	foreground = vec4(fg.rgb / max(fg.a, 1e-5) * alpha, alpha);
 }
