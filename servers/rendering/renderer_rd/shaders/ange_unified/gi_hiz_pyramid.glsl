@@ -40,7 +40,11 @@ pc;
 
 #ifndef DEPTH_ONLY
 vec3 tone_compress_first(vec3 raw_rgb, out float out_w) {
-	vec3 color = max(raw_rgb * params.luminance_multiplier, vec3(0.0));
+	if (any(isnan(raw_rgb)) || any(isinf(raw_rgb))) {
+		out_w = 0.0;
+		return vec3(0.0);
+	}
+	vec3 color = clamp(raw_rgb, vec3(0.0), vec3(65000.0)) * params.luminance_multiplier;
 	float luma = dot(color, vec3(0.2126, 0.7152, 0.0722));
 	// Identity up to 8, continuous unit slope at the knee, asymptote 16.
 	float excess = max(luma - 8.0, 0.0);
@@ -67,6 +71,10 @@ void accum_mip(ivec2 q, float z, float depth_limit, inout vec3 sum, inout float 
 		return;
 	}
 	vec3 color = texelFetch(src_color, q, 0).rgb;
+	if (any(isnan(color)) || any(isinf(color))) {
+		return;
+	}
+	color = clamp(color, vec3(0.0), vec3(65000.0));
 	float w = 1.0 / (1.0 + dot(color, vec3(0.2126, 0.7152, 0.0722)));
 	sum += color * w;
 	weight += w;
@@ -154,10 +162,18 @@ void reduce_mip0_pixel(ivec2 p, ivec2 size, ivec2 src_size, vec2 inv_src_size, b
 			vec3 c1 = texelFetch(src_color, lo + ivec2(1, 0), 0).rgb;
 			vec3 c2 = texelFetch(src_color, lo + ivec2(0, 1), 0).rgb;
 			vec3 c3 = texelFetch(src_color, lo + ivec2(1, 1), 0).rgb;
-			float w0 = float(depths.x <= depth_limit) / (1.0 + dot(c0, vec3(0.2126, 0.7152, 0.0722)));
-			float w1 = float(depths.y <= depth_limit) / (1.0 + dot(c1, vec3(0.2126, 0.7152, 0.0722)));
-			float w2 = float(depths.z <= depth_limit) / (1.0 + dot(c2, vec3(0.2126, 0.7152, 0.0722)));
-			float w3 = float(depths.w <= depth_limit) / (1.0 + dot(c3, vec3(0.2126, 0.7152, 0.0722)));
+			bool ok0 = !(any(isnan(c0)) || any(isinf(c0)));
+			bool ok1 = !(any(isnan(c1)) || any(isinf(c1)));
+			bool ok2 = !(any(isnan(c2)) || any(isinf(c2)));
+			bool ok3 = !(any(isnan(c3)) || any(isinf(c3)));
+			c0 = ok0 ? clamp(c0, vec3(0.0), vec3(65000.0)) : vec3(0.0);
+			c1 = ok1 ? clamp(c1, vec3(0.0), vec3(65000.0)) : vec3(0.0);
+			c2 = ok2 ? clamp(c2, vec3(0.0), vec3(65000.0)) : vec3(0.0);
+			c3 = ok3 ? clamp(c3, vec3(0.0), vec3(65000.0)) : vec3(0.0);
+			float w0 = float(ok0 && depths.x <= depth_limit) / (1.0 + dot(c0, vec3(0.2126, 0.7152, 0.0722)));
+			float w1 = float(ok1 && depths.y <= depth_limit) / (1.0 + dot(c1, vec3(0.2126, 0.7152, 0.0722)));
+			float w2 = float(ok2 && depths.z <= depth_limit) / (1.0 + dot(c2, vec3(0.2126, 0.7152, 0.0722)));
+			float w3 = float(ok3 && depths.w <= depth_limit) / (1.0 + dot(c3, vec3(0.2126, 0.7152, 0.0722)));
 			sum = c0 * w0 + c1 * w1 + c2 * w2 + c3 * w3;
 			weight = w0 + w1 + w2 + w3;
 		}
@@ -385,9 +401,12 @@ void main() {
 			int idx = y * 17 + x;
 			if (s_z[idx] <= depth_limit1) {
 				vec3 col = s_col[idx];
-				float w = 1.0 / (1.0 + dot(col, vec3(0.2126, 0.7152, 0.0722)));
-				sum1 += col * w;
-				weight1 += w;
+				if (!(any(isnan(col)) || any(isinf(col)))) {
+					col = clamp(col, vec3(0.0), vec3(65000.0));
+					float w = 1.0 / (1.0 + dot(col, vec3(0.2126, 0.7152, 0.0722)));
+					sum1 += col * w;
+					weight1 += w;
+				}
 			}
 		}
 	}

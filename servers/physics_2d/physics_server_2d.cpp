@@ -34,6 +34,12 @@
 #include "core/config/project_settings.h"
 #include "core/object/class_db.h"
 #include "core/variant/typed_array.h"
+#include "servers/physics_2d/queries/physics_cast_motion_result_2d.h"
+#include "servers/physics_2d/queries/physics_collide_shape_result_2d.h"
+#include "servers/physics_2d/queries/physics_get_rest_info_result_2d.h"
+#include "servers/physics_2d/queries/physics_intersect_point_result_2d.h"
+#include "servers/physics_2d/queries/physics_intersect_ray_result_2d.h"
+#include "servers/physics_2d/queries/physics_intersect_shape_result_2d.h"
 
 PhysicsServer2D *PhysicsServer2D::singleton = nullptr;
 
@@ -458,6 +464,55 @@ Dictionary PhysicsDirectSpaceState2D::_get_rest_info(RequiredParam<PhysicsShapeQ
 	return r;
 }
 
+bool PhysicsDirectSpaceState2D::_intersect_ray_into(RequiredParam<PhysicsRayQueryParameters2D> rp_ray_query, RequiredParam<PhysicsIntersectRayResult2D> rp_result) {
+	EXTRACT_PARAM_OR_FAIL_V(p_ray_query, rp_ray_query, false);
+	EXTRACT_PARAM_OR_FAIL_V(p_result, rp_result, false);
+
+	return intersect_ray(p_ray_query->get_parameters(), p_result->result);
+}
+
+bool PhysicsDirectSpaceState2D::_intersect_point_into(RequiredParam<PhysicsPointQueryParameters2D> rp_point_query, RequiredParam<PhysicsIntersectPointResult2D> rp_result) {
+	EXTRACT_PARAM_OR_FAIL_V(p_point_query, rp_point_query, false);
+	EXTRACT_PARAM_OR_FAIL_V(p_result, rp_result, false);
+
+	p_result->intersection_count = intersect_point(p_point_query->get_parameters(), p_result->result.ptr(), p_result->get_max_intersections());
+
+	return p_result->intersection_count > 0;
+}
+
+bool PhysicsDirectSpaceState2D::_intersect_shape_into(RequiredParam<PhysicsShapeQueryParameters2D> rp_shape_query, RequiredParam<PhysicsIntersectShapeResult2D> rp_result) {
+	EXTRACT_PARAM_OR_FAIL_V(p_shape_query, rp_shape_query, false);
+	EXTRACT_PARAM_OR_FAIL_V(p_result, rp_result, false);
+
+	p_result->intersection_count = intersect_shape(p_shape_query->get_parameters(), p_result->result.ptr(), p_result->get_max_intersections());
+
+	return p_result->intersection_count > 0;
+}
+
+bool PhysicsDirectSpaceState2D::_cast_motion_into(RequiredParam<PhysicsShapeQueryParameters2D> rp_shape_query, RequiredParam<PhysicsCastMotionResult2D> rp_result) {
+	EXTRACT_PARAM_OR_FAIL_V(p_shape_query, rp_shape_query, false);
+	EXTRACT_PARAM_OR_FAIL_V(p_result, rp_result, false);
+
+	p_result->safe_fraction = 1.0;
+	p_result->unsafe_fraction = 1.0;
+
+	return cast_motion(p_shape_query->get_parameters(), p_result->safe_fraction, p_result->unsafe_fraction) && p_result->safe_fraction < 1.0;
+}
+
+bool PhysicsDirectSpaceState2D::_collide_shape_into(RequiredParam<PhysicsShapeQueryParameters2D> rp_shape_query, RequiredParam<PhysicsCollideShapeResult2D> rp_result) {
+	EXTRACT_PARAM_OR_FAIL_V(p_shape_query, rp_shape_query, false);
+	EXTRACT_PARAM_OR_FAIL_V(p_result, rp_result, false);
+
+	return collide_shape(p_shape_query->get_parameters(), p_result->result.ptr(), p_result->get_max_collisions(), p_result->collision_count);
+}
+
+bool PhysicsDirectSpaceState2D::_get_rest_info_into(RequiredParam<PhysicsShapeQueryParameters2D> rp_shape_query, RequiredParam<PhysicsGetRestInfoResult2D> rp_result) {
+	EXTRACT_PARAM_OR_FAIL_V(p_shape_query, rp_shape_query, false);
+	EXTRACT_PARAM_OR_FAIL_V(p_result, rp_result, false);
+
+	return rest_info(p_shape_query->get_parameters(), &p_result->result);
+}
+
 PhysicsDirectSpaceState2D::PhysicsDirectSpaceState2D() {
 }
 
@@ -468,6 +523,13 @@ void PhysicsDirectSpaceState2D::_bind_methods() {
 	ClassDB::bind_method(D_METHOD("cast_motion", "parameters"), &PhysicsDirectSpaceState2D::_cast_motion);
 	ClassDB::bind_method(D_METHOD("collide_shape", "parameters", "max_results"), &PhysicsDirectSpaceState2D::_collide_shape, DEFVAL(32));
 	ClassDB::bind_method(D_METHOD("get_rest_info", "parameters"), &PhysicsDirectSpaceState2D::_get_rest_info);
+
+	ClassDB::bind_method(D_METHOD("intersect_ray_into", "parameters", "result"), &PhysicsDirectSpaceState2D::_intersect_ray_into);
+	ClassDB::bind_method(D_METHOD("intersect_point_into", "parameters", "result"), &PhysicsDirectSpaceState2D::_intersect_point_into);
+	ClassDB::bind_method(D_METHOD("intersect_shape_into", "parameters", "result"), &PhysicsDirectSpaceState2D::_intersect_shape_into);
+	ClassDB::bind_method(D_METHOD("cast_motion_into", "parameters", "result"), &PhysicsDirectSpaceState2D::_cast_motion_into);
+	ClassDB::bind_method(D_METHOD("collide_shape_into", "parameters", "result"), &PhysicsDirectSpaceState2D::_collide_shape_into);
+	ClassDB::bind_method(D_METHOD("get_rest_info_into", "parameters", "result"), &PhysicsDirectSpaceState2D::_get_rest_info_into);
 }
 
 ///////////////////////////////
