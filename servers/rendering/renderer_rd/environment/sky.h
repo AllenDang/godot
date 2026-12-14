@@ -176,6 +176,8 @@ public:
 			float physical_sky_view[4]; // active, ready, capture altitude km, storm intensity
 			float solar_direction[4];
 			float solar_corona[4];
+			float aurora_strength;
+			float padding[3];
 		};
 
 		UBO ubo;

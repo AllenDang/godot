@@ -808,6 +808,7 @@ SkyRD::SkyRD() {
 }
 
 void SkyRD::init() {
+	sky_scene_state.ubo.aurora_strength = GLOBAL_DEF("rendering/environment/sky/aurora_strength", 0.32);
 	HemioctCloudCache::init_rainbow();
 	RendererRD::TextureStorage *texture_storage = RendererRD::TextureStorage::get_singleton();
 	RendererRD::MaterialStorage *material_storage = RendererRD::MaterialStorage::get_singleton();

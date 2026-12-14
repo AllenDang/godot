@@ -95,6 +95,7 @@ layout(set = 0, binding = 2, std140) uniform SkySceneData {
 	vec4 physical_sky_view;
 	vec4 solar_direction;
 	vec4 solar_corona;
+	float aurora_strength;
 }
 sky_scene_data;
 
@@ -270,6 +271,28 @@ float atan2_approx(float y, float x) {
 	return r;
 }
 
+#ifndef USE_CUBEMAP_PASS
+// Integrate thin luminous sheets at increasing distances along the ray.
+// Use the screen pass clock so aurora motion never dirties the IBL cache.
+vec3 polar_curtain(vec3 ray, float time) {
+	vec3 emission = vec3(0.0);
+	float az = atan(ray.x, -ray.z);
+	float slope = ray.y * inversesqrt(max(0.001, dot(ray.xz, ray.xz)));
+	for (int i = 0; i < 4; ++i) {
+		float layer = float(i);
+		float u = az + 0.04 * layer + 0.017 * time;
+		float fold = sin(6.0 * u + 1.8 * sin(2.0 * u - 0.13 * time));
+		float range_km = 224.0 + 44.0 * layer + 42.0 * fold + 15.0 * sin(u * 17.0 + fold);
+		float h = (range_km * slope - 95.0) / 122.0;
+		float arc = smoothstep(0.0, 0.07, h) * exp2(-4.3 * max(h, 0.0));
+		float rays = 0.55 + 0.30 * sin(97.0 * u + fold * 6.0) + 0.15 * sin(213.0 * u + 3.0 * fold);
+		vec3 tint = mix(vec3(0.014, 0.119, 0.068), vec3(0.094, 0.021, 0.151), smoothstep(0.12, 0.6, h));
+		emission += tint * arc * rays * (0.6 + 0.4 * cos(4.0 * u + 1.3 * layer));
+	}
+	return emission;
+}
+#endif
+
 void main() {
 	vec2 uv = uv_interp * 0.5 + 0.5;
 	vec3 cube_normal;
@@ -395,6 +418,11 @@ void main() {
 	}
 
 #ifndef USE_CUBEMAP_PASS
+	if (sky_scene_data.physical_sky_view.x > 0.0 && sky_scene_data.aurora_strength > 0.0 &&
+			sky_scene_data.solar_direction.y < -0.12 && cube_normal.y > 0.12 && cube_normal.y < 0.94) {
+		float polar_night = smoothstep(0.12, 0.24, -sky_scene_data.solar_direction.y);
+		color += polar_curtain(cube_normal, params.time) * (polar_night * sky_scene_data.aurora_strength);
+	}
 	// Evaluate before both cloud paths so the disk and corona receive the
 	// same transmittance, exactly once, including the camera's foreground deck.
 	if (sky_scene_data.solar_direction.w > 0.0) {
