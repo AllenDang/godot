@@ -561,7 +561,7 @@ void RealtimeHybridGI::update_world_and_screen_probes(
 	const StringName ctx = SNAME("ange_unified_gi");
 	if ((!screen_trace && !radiance) || !depth_valid || (radiance && !prev_tex_ok) || p_rb.is_null()) {
 		flush_world_probes();
-		if (!screen_trace && !radiance && p_rb.is_valid() && p_rb->has_texture(ctx, SNAME("depth_0"))) {
+		if (!screen_trace && !radiance && p_rb.is_valid() && p_rb->has_texture(ctx, SNAME("depth_1"))) {
 			p_rb->clear_context(ctx);
 			r_screen_history.cache.clear();
 		}
@@ -575,7 +575,8 @@ void RealtimeHybridGI::update_world_and_screen_probes(
 	r_ubo.gi_cascade_scroll_offset[1][1] = float(half.y);
 	r_ubo.gi_cascade_scroll_offset[1][2] = 1.0f / float(half.x);
 	r_ubo.gi_cascade_scroll_offset[2][0] = 1.0f / float(half.y);
-	const int levels = screen_trace ? MIN(5, Image::get_image_required_mipmaps(half.x, half.y, Image::FORMAT_RF) + 1) : 1;
+	const int mip_count = MIN(5, Image::get_image_required_mipmaps(half.x, half.y, Image::FORMAT_RF) + 1);
+	const int levels = screen_trace ? mip_count : 1;
 	const bool use_guide = p_quality.screen_bounce && filter && guide_pipeline.is_valid();
 	ScreenGIHistory::CachedResources &rc = r_screen_history.cache;
 	const bool cache_valid = rc.populated && rc.half_size == half && rc.levels == levels &&
@@ -590,7 +591,7 @@ void RealtimeHybridGI::update_world_and_screen_probes(
 		const StringName raw_gi = SNAME("raw_gi");
 		const StringName raw_bent = SNAME("raw_bent");
 		const uint32_t usage = RD::TEXTURE_USAGE_SAMPLING_BIT | RD::TEXTURE_USAGE_STORAGE_BIT;
-		if (!p_rb->has_texture(ctx, depths[0]) || p_rb->get_texture_slice_size(ctx, depths[0], 0) != half ||
+		if (!p_rb->has_texture(ctx, depths[1]) || p_rb->get_texture_slice_size(ctx, depths[0], 0) != half ||
 				p_rb->has_texture(ctx, surface_guide) != use_guide || p_rb->has_texture(ctx, colors) != radiance ||
 				p_rb->has_texture(ctx, raw_gi) != screen_trace || p_rb->has_texture(ctx, raw_bent) != (screen_trace && !ao_only) ||
 				p_rb->has_texture(ctx, filtered_gi[0]) != (screen_trace && filter)) {
@@ -611,7 +612,7 @@ void RealtimeHybridGI::update_world_and_screen_probes(
 				}
 			}
 			for (int i = 0; i < 2; i++) {
-				allocate(depths[i], RD::DATA_FORMAT_R32_SFLOAT, levels);
+				allocate(depths[i], RD::DATA_FORMAT_R32_SFLOAT, mip_count);
 				if (screen_trace && filter) {
 					allocate(filtered_gi[i], ao_only ? RD::DATA_FORMAT_R32_SFLOAT : RD::DATA_FORMAT_R16G16B16A16_SFLOAT);
 					if (!ao_only) {
@@ -944,6 +945,53 @@ void RealtimeHybridGI::update_world_and_screen_probes(
 	r_screen_history.filtered_camera = r_screen_history.camera;
 	r_screen_history.ping = dst;
 	r_screen_history.valid = true;
+}
+
+// After opaque GI has consumed the older ping-pong slot, its depth is
+// scratch until next frame. Never overwrite the temporal denoiser's input.
+RID RealtimeHybridGI::prepare_transparent_depth(Ref<RenderSceneBuffersRD> p_rb, const ScreenGIHistory &p_history, RID p_depth, const Projection &p_projection) {
+	const Size2i half = p_rb->get_internal_size() / 2;
+	if (half.x < 16 || half.y < 16 || p_depth.is_null()) {
+		return RID();
+	}
+	initialize();
+	const StringName ctx = SNAME("ange_unified_gi");
+	// Only filtered GI advances ping. With filtering disabled the most
+	// recent linear depth (still sampled by forward draws) is 1 - ping.
+	const uint32_t scratch = p_history.valid ? 1 - p_history.ping : p_history.ping;
+	const StringName slot = p_history.cache.populated && scratch ? SNAME("depth_1") : SNAME("depth_0");
+	if (!p_rb->has_texture(ctx, slot)) {
+		p_rb->create_texture(ctx, slot, RD::DATA_FORMAT_R32_SFLOAT, RD::TEXTURE_USAGE_SAMPLING_BIT | RD::TEXTURE_USAGE_STORAGE_BIT, RD::TEXTURE_SAMPLES_1, half, 1, 5);
+	}
+	RD *rd = RD::get_singleton();
+	ScreenGiParamsCPU params = {};
+	copy_proj(p_projection.inverse(), params.inv_proj);
+	rd->buffer_update(screen_params_ubo, 0, sizeof(params), &params);
+	RID source = p_depth;
+	for (int level = 0; level < 5; level += 2) {
+		const bool fused = level < 4;
+		const int mode = fused ? 3 : 1;
+		const RID shader = pyramid_shader.version_get_shader(pyramid_version, mode);
+		const RID dst = p_rb->get_texture_slice(ctx, slot, 0, level);
+		const RID last = fused ? p_rb->get_texture_slice(ctx, slot, 0, level + 1) : dst;
+		const RD::Uniform image(RD::UNIFORM_TYPE_IMAGE, 0, dst);
+		const RD::Uniform input(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 2, Vector<RID>({ nearest_sampler, source }));
+		const RD::Uniform ubo(RD::UNIFORM_TYPE_UNIFORM_BUFFER, 4, screen_params_ubo);
+		auto *cache = UniformSetCacheRD::get_singleton();
+		const RID set = fused ? cache->get_cache(shader, 0, image, input, ubo, RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 5, last))
+							  : cache->get_cache(shader, 0, image, input, ubo);
+		const Size2i size = p_rb->get_texture_slice_size(ctx, slot, level + int(fused));
+		const int32_t push[4] = { level, 0, 0, 0 };
+		RD::ComputeListID cl = rd->compute_list_begin();
+		rd->compute_list_bind_compute_pipeline(cl, pyramid_pipeline[mode]);
+		rd->compute_list_bind_uniform_set(cl, set, 0);
+		rd->compute_list_set_push_constant(cl, push, sizeof(push));
+		// Fused groups have 16x16 lanes producing 8x8 second-level cells.
+		rd->compute_list_dispatch(cl, (size.x + 7) / 8, (size.y + 7) / 8, 1);
+		rd->compute_list_end();
+		source = last;
+	}
+	return p_rb->get_texture(ctx, slot);
 }
 
 void RealtimeHybridGI::light_local_fog(RID p_volumes, uint32_t p_count, const AngeUnifiedParamsUBO &p_view,

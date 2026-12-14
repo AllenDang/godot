@@ -181,6 +181,7 @@ private:
 	RID unified_params_ubo;
 	ScreenGITextures current_screen_gi;
 	RID current_prev_depth_tex;
+	RID transparent_hiz;
 	AngeUnifiedParamsUBO active_ubo_cpu = {};
 
 	static constexpr uint32_t MAX_TILE_RECEIVER_MASKS = 8;
@@ -532,6 +533,7 @@ private:
 
 		bool used_screen_texture = false;
 		bool used_depth_texture = false;
+		bool used_linear_hiz = false;
 		bool used_lightmap = false;
 		bool used_opaque_stencil = false;
 		bool has_dynamic_opaque_motion = false;
@@ -707,6 +709,7 @@ protected:
 			FLAG_USES_DOUBLE_SIDED_SHADOWS = 32768,
 			FLAG_USES_PARTICLE_TRAILS = 65536,
 			FLAG_USES_STENCIL = 131072,
+			FLAG_USES_LINEAR_HIZ = 262144,
 		};
 
 		union {

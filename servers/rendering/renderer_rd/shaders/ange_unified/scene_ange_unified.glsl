@@ -1808,7 +1808,11 @@ void main() {
 	indirect_specular_light = mix(indirect_specular_light, custom_radiance.rgb, custom_radiance.a);
 #endif
 
+#if defined(ANGE_LINEAR_HIZ_USED) && defined(CUSTOM_RADIANCE_USED)
+#define WATER_SCREEN_REFLECTION
+#endif
 #ifndef USE_LIGHTMAP
+#ifndef WATER_SCREEN_REFLECTION
 	if (ange_unified.gi_sky_ambient_top.w > 0.5 || ange_lighting_disabled(ANGE_NO_WORLD_BOUNCE)) {
 		vec3 gi_irr_fwd;
 		vec3 gi_bn_fwd;
@@ -1848,7 +1852,9 @@ void main() {
 			indirect_specular_light *= half(ange_compute_specular_occlusion(ndv_fwd, gi_scalar_ao_fwd, float(roughness), wref_fwd, gi_bn_fwd, gi_sky_vis_fwd, ange_unified.gi_params0.w));
 		}
 #endif
-	} else if (bool(scene_data.flags & SCENE_DATA_FLAGS_USE_AMBIENT_LIGHT)) {
+	} else
+#endif
+	if (bool(scene_data.flags & SCENE_DATA_FLAGS_USE_AMBIENT_LIGHT)) {
 		ambient_light = hvec3(scene_data.ambient_light_color_energy.rgb);
 		if (sc_scene_use_ambient_cubemap()) {
 			vec3 ambient_dir = scene_data.radiance_inverse_xform * vec3(indirect_normal);
@@ -1866,6 +1872,7 @@ void main() {
 		}
 		ambient_light *= ao;
 	}
+#ifndef WATER_SCREEN_REFLECTION
 	// Probe capture has no screen GI. Fade the same six world lobes used by
 	// the main camera into the native environment at the volume boundary.
 	if (ange_unified.gi_sky_ambient_top.w == 0.0 && !ange_lighting_disabled(ANGE_NO_WORLD_BOUNCE) && ange_unified.gi_cascade_scroll_offset[0].x > 0.5) {
@@ -1883,6 +1890,7 @@ void main() {
 			ambient_light = hvec3(mix(vec3(ambient_light), irradiance * float(ao) + 0.04 * vec3(ambient_light), fade));
 		}
 	}
+#endif
 #endif
 
 #if defined(CUSTOM_IRRADIANCE_USED)
@@ -1922,6 +1930,9 @@ void main() {
 	}
 #endif
 
+	// Water already blended its own screen trace over the sky above.
+	// A second world trace would overwrite that hit and sample GI again.
+#ifndef WATER_SCREEN_REFLECTION
 	// The per-instance list uses the same volume priority as the tile pass.
 	uint probe_count = sc_reflection_probes(8u);
 	{
@@ -1973,6 +1984,7 @@ void main() {
 		cc_specular_light = hvec3(vec3(cc_specular_light) * (1.0 - local_coat.a) + local_coat.rgb);
 #endif
 	}
+#endif
 	ambient_light *= albedo.rgb;
 #endif // !AMBIENT_LIGHT_DISABLED
 

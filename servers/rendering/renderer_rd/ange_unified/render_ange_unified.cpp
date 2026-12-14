@@ -1106,6 +1106,9 @@ void RenderAngeUnified::_build_base_render_pass_uset_key(RenderPassUsetKey &r_ke
 	r_key.short_range = (sample_unified_buffers && current_screen_gi.short_range.is_valid()) ? current_screen_gi.short_range : hybrid_gi.get_fallback_screen_gi_texture();
 	r_key.zbin_buf = zbin_light_grid.get_buffer();
 	r_key.prev_depth = (sample_unified_buffers && rb.is_valid() && rb->get_msaa_3d() == RSE::VIEWPORT_MSAA_DISABLED && current_prev_depth_tex.is_valid()) ? current_prev_depth_tex : def_2d_black;
+	if (p_render_list == RENDER_LIST_ALPHA) {
+		r_key.prev_depth = transparent_hiz.is_valid() ? transparent_hiz : def_2d_black;
+	}
 	r_key.bent_normal = (sample_unified_buffers && current_screen_gi.bent_normal.is_valid()) ? current_screen_gi.bent_normal : hybrid_gi.get_fallback_bent_texture();
 	r_key.lin_depth = (sample_unified_buffers && current_screen_gi.linear_depth.is_valid()) ? current_screen_gi.linear_depth : def_2d_black;
 	r_key.voxel_probes = (sample_unified_buffers && world_voxels.is_valid()) ? world_voxels.get_probes() : def_3d_black;
@@ -2600,6 +2603,11 @@ void RenderAngeUnified::_render_scene(RenderDataRD *p_render_data, const Color &
 			_render_buffers_copy_depth_texture(p_render_data, resolve_msaa_depth, msaa_gi || msaa_dof);
 		}
 	}
+	transparent_hiz = RID();
+	if (separate_transparents && has_alpha && scene_state.used_linear_hiz && !is_multiview) {
+		transparent_hiz = hybrid_gi.prepare_transparent_depth(rb, rb_data->screen_history,
+				rb->get_texture_slice(RB_SCOPE_BUFFERS, RB_TEX_BACK_DEPTH, 0, 0), p_render_data->scene_data->get_cam_projection());
+	}
 	if (separate_transparents) {
 		if (has_alpha) {
 			RID fb = rb_data->get_single_forward_fb(false, resolve_depth);
@@ -3320,6 +3328,7 @@ void RenderAngeUnified::_fill_render_list(RenderListType p_render_list, const Re
 		receiver_mask_count = 0;
 		scene_state.used_screen_texture = false;
 		scene_state.used_depth_texture = false;
+		scene_state.used_linear_hiz = false;
 		scene_state.used_lightmap = false;
 		scene_state.used_opaque_stencil = false;
 		scene_state.has_dynamic_opaque_motion = false;
@@ -3504,6 +3513,7 @@ void RenderAngeUnified::_fill_render_list(RenderListType p_render_list, const Re
 				}
 				if (surf->flags & GeometryInstanceSurfaceDataCache::FLAG_USES_DEPTH_TEXTURE) {
 					scene_state.used_depth_texture = true;
+					scene_state.used_linear_hiz |= (surf->flags & GeometryInstanceSurfaceDataCache::FLAG_USES_LINEAR_HIZ) != 0;
 				}
 			} else if (p_pass_mode == PASS_MODE_SHADOW || p_pass_mode == PASS_MODE_SHADOW_DP) {
 				if (surf->flags & GeometryInstanceSurfaceDataCache::FLAG_PASS_SHADOW) {
@@ -4092,6 +4102,9 @@ void RenderAngeUnified::_geometry_instance_add_surface_with_material(GeometryIns
 	if (p_material->shader_data->uses_screen_texture) {
 		flags |= GeometryInstanceSurfaceDataCache::FLAG_USES_SCREEN_TEXTURE;
 		global_surface_data.screen_texture_used = true;
+	}
+	if (p_material->shader_data->uses_linear_hiz) {
+		flags |= GeometryInstanceSurfaceDataCache::FLAG_USES_LINEAR_HIZ;
 	}
 	if (p_material->shader_data->uses_depth_texture) {
 		flags |= GeometryInstanceSurfaceDataCache::FLAG_USES_DEPTH_TEXTURE;

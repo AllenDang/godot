@@ -176,6 +176,7 @@ private:
 
 public:
 	void initialize();
+	RID prepare_transparent_depth(Ref<RenderSceneBuffersRD> p_rb, const ScreenGIHistory &p_history, RID p_depth, const Projection &p_projection);
 	void free();
 
 	bool should_refresh_rsm(const Vector3 &p_cam_origin, const Vector3 &p_sun_dir, uint64_t p_frame) const;
