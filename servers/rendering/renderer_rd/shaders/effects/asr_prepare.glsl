@@ -1,5 +1,6 @@
 #[compute]
 #version 450
+#VERSION_DEFINES
 
 #define TEMPORAL_INPUT
 #include "temporal_reconstruction_inc.glsl"
@@ -22,7 +23,8 @@ void main() {
 	}
 
 	vec3 c = finite_hdr(texelFetch(color, p, 0).rgb);
-	vec3 y = to_perceptual(ycocg(c));
+	vec3 y_lin = ycocg(c);
+	vec3 y = y_lin / (1.0 + max(y_lin.x, 0.0));
 
 	Geometry g = geometry_at(p);
 	vec2 uv = (vec2(p) + 0.5) / vec2(size);

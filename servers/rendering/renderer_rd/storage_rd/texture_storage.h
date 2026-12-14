@@ -404,6 +404,11 @@ private:
 		RID color;
 		Vector<RID> color_slices;
 		RID color_multisample; // Needed when 2D MSAA is enabled.
+		RID ui_overlay; // Lazy RGBA8_UNORM premul sRGB 2D UI layer for HDR10/EDR root viewports.
+		bool ui_overlay_used = false;
+		bool ui_overlay_allowed = true;
+		float ui_paper_white_nits = 0.0f; // <= 1.0 => follow display paper white.
+		float hdr_ui_scrim_nits = 250.0f; // Soft luminance ceiling behind UI in HDR10/EDR.
 
 		RSE::ViewportMSAA msaa = RSE::VIEWPORT_MSAA_DISABLED; // 2D MSAA mode
 		bool msaa_needs_resolve = false; // 2D MSAA needs resolved
@@ -419,6 +424,9 @@ private:
 		bool intermediate = false; // Sampled by a parent Canvas in linear Rec.709.
 		RD::ScreenOutput display;
 		bool linear_composition() const { return use_hdr || output_window >= 0; }
+		bool uses_hdr_ui_overlay() const {
+			return ui_overlay_allowed && !intermediate && output_window >= 0 && display.extended() && !is_transparent && overridden.color.is_null() && size.width > 0 && size.height > 0;
+		}
 		bool use_debanding = false;
 		bool use_ign = false;
 
@@ -879,6 +887,15 @@ public:
 		const auto display = render_target_get_output(p_target);
 		return display.extended() && display.paper_white > 0.0f ? display.paper_white : 200.0f;
 	}
+	bool render_target_uses_hdr_ui_overlay(RID p_target) const override;
+	void render_target_set_ui_overlay_allowed(RID p_target, bool p_allowed) override;
+	void render_target_set_ui_overlay_used(RID p_target, bool p_used) override;
+	bool render_target_is_ui_overlay_used(RID p_target) const;
+	void render_target_set_hdr_ui_calibration(RID p_target, float p_paper_white_nits, float p_scrim_nits) override;
+	float render_target_get_ui_paper_white_nits(RID p_target) const;
+	float render_target_get_hdr_ui_scrim_nits(RID p_target) const;
+	RID render_target_get_rd_ui_overlay_texture(RID p_target);
+	RID render_target_get_rd_ui_overlay_framebuffer(RID p_target);
 	bool render_target_get_scene_hdr(RID p_target) const;
 	virtual void render_target_set_use_hdr(RID p_render_target, bool p_use_hdr) override;
 	virtual bool render_target_is_using_hdr(RID p_render_target) const override;

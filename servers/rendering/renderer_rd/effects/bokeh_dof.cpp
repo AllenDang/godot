@@ -30,6 +30,7 @@
 
 #include "bokeh_dof.h"
 #include "exposure_histogram.h"
+#include "postfx_tier.h"
 
 #include "core/object/callable_mp.h"
 #include "core/os/os.h"
@@ -664,9 +665,10 @@ void BokehDOF::bokeh_dof_aaa(const RenderDataRD *p_data, bool p_back_depth, bool
 	push.rotation = lens.blade_rotation_rad;
 	push.cats_eye = lens.cats_eye_vignetting;
 	push.autofocus_enabled = af_active ? 1u : 0u;
+	const PostFXTierBudget tier_budget = PostFXTier::budget_for(rb->get_postfx().tier);
 	push.chromatic_aberration = lens.chromatic_aberration;
 	push.spherical_aberration = lens.spherical_aberration;
-	push.max_rings = 3u;
+	push.max_rings = tier_budget.dof_max_rings;
 
 	const Size2i max_full = rb->get_internal_size();
 	const Size2i max_half = (max_full + Size2i(1, 1)) / 2;
@@ -906,7 +908,8 @@ void BokehDOF::bokeh_dof_aaa(const RenderDataRD *p_data, bool p_back_depth, bool
 		};
 		draw(Pass::COC, fbs->get_cache(coc), sample(0, depth), sample(1, autofocus_tex));
 		draw(Pass::PREFILTER, fbs->get_cache(source, highlights), sample(0, color), sample(1, coc));
-		{
+		const bool scatter_enabled = tier_budget.dof_max_scatter_sprites > 0;
+		if (scatter_enabled) {
 			const uint32_t init_args[8] = { 6u, 0u, 0u, 0u, 6u, 0u, 0u, 0u };
 			rd->buffer_update(indirect_buf, 0, sizeof(init_args), init_args);
 			RID emit_set = sets->get_cache(diaphragm->emit_shader, 0,
@@ -915,7 +918,7 @@ void BokehDOF::bokeh_dof_aaa(const RenderDataRD *p_data, bool p_back_depth, bool
 					RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 2, indirect_buf),
 					RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 3, far_buf),
 					RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 4, near_buf));
-			const int32_t emit_push[4] = { eff_half.x, eff_half.y, 16384, 0 };
+			const int32_t emit_push[4] = { eff_half.x, eff_half.y, tier_budget.dof_max_scatter_sprites, 0 };
 			RD::ComputeListID emit_cl = rd->compute_list_begin();
 			rd->compute_list_bind_compute_pipeline(emit_cl, diaphragm->emit_pipeline);
 			rd->compute_list_bind_uniform_set(emit_cl, emit_set, 0);
@@ -931,8 +934,10 @@ void BokehDOF::bokeh_dof_aaa(const RenderDataRD *p_data, bool p_back_depth, bool
 			draw(Pass::DILATE, fbs->get_cache(dilated), sample(0, tile));
 		}
 		draw(Pass::GATHER, fbs->get_cache(bg, fg), sample(0, source), sample(1, dilated), sample(2, highlights));
-		draw(Pass::HIGHLIGHTS, fbs->get_cache(bg), sample(0, source), RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 1, far_buf));
-		draw(Pass::HIGHLIGHTS_NEAR, fbs->get_cache(fg), sample(0, source), RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 1, near_buf));
+		if (scatter_enabled) {
+			draw(Pass::HIGHLIGHTS, fbs->get_cache(bg), sample(0, source), RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 1, far_buf));
+			draw(Pass::HIGHLIGHTS_NEAR, fbs->get_cache(fg), sample(0, source), RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 1, near_buf));
+		}
 		if (temporal_dof) {
 			struct TemporalDofPush {
 				float reprojection[16];

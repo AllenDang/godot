@@ -755,6 +755,8 @@ public:
 	FUNC2(viewport_set_fsr_sharpness, RID, float)
 	FUNC1RC(Dictionary, viewport_get_postfx, RID)
 	FUNC5(viewport_set_postfx, RID, int, int, float, float)
+	FUNC2(viewport_set_postfx_tier, RID, int)
+	FUNC1RC(Dictionary, viewport_get_postfx_tier, RID)
 	FUNC5(viewport_set_drs, RID, bool, float, float, float)
 	FUNC1RC(Dictionary, viewport_get_drs_info, RID)
 	FUNC2(viewport_set_texture_mipmap_bias, RID, float)
@@ -781,7 +783,9 @@ public:
 	FUNC2(viewport_set_transparent_background, RID, bool)
 	FUNC2(viewport_set_use_hdr_2d, RID, bool)
 	FUNC1RC(bool, viewport_is_using_hdr_2d, RID)
+	FUNC1RC(bool, viewport_is_compositing_linear, RID)
 	FUNC1RC(float, viewport_get_display_paper_white, RID)
+	FUNC3(viewport_set_hdr_ui_calibration, RID, float, float)
 	FUNC2(viewport_set_snap_2d_transforms_to_pixel, RID, bool)
 	FUNC2(viewport_set_snap_2d_vertices_to_pixel, RID, bool)
 

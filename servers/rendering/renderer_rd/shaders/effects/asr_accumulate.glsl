@@ -1,5 +1,6 @@
 #[compute]
 #version 450
+#VERSION_DEFINES
 
 #define TEMPORAL_HISTORY
 #include "temporal_reconstruction_inc.glsl"

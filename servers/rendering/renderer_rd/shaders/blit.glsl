@@ -26,6 +26,11 @@ layout(push_constant, std140) uniform Pos {
 	float output_max_value;
 	uint frame_index;
 	uint source_space;
+
+	float ui_paper_white_scale;
+	float hdr_ui_scrim_scale;
+	uint use_ui_overlay;
+	uint pad_ui;
 }
 data;
 
@@ -72,6 +77,11 @@ layout(push_constant, std140) uniform Pos {
 	float output_max_value;
 	uint frame_index;
 	uint source_space;
+
+	float ui_paper_white_scale;
+	float hdr_ui_scrim_scale;
+	uint use_ui_overlay;
+	uint pad_ui;
 }
 data;
 
@@ -100,6 +110,7 @@ vec3 linear_to_srgb(vec3 color) {
 
 #include "display_color_inc.glsl"
 layout(binding = 1) uniform sampler2D stbn_atlas;
+layout(binding = 2) uniform sampler2D ui_overlay_rt;
 #include "effects/animated_dither_inc.glsl"
 float dither_code(ivec2 p) {
 	if (data.dither_levels < 0) return animated_ign_tpdf(vec2(p), data.frame_index);
@@ -154,6 +165,27 @@ void main() {
 	if (data.source_is_srgb) color.rgb = srgb_to_linear(color.rgb);
 	if (data.source_space != data.target_color_space) {
 		color.rgb = display_primaries(display_to_rec709(color.rgb, data.source_space), data.target_color_space);
+	}
+	if (data.use_ui_overlay != 0u) {
+		vec4 ui = textureLod(ui_overlay_rt, uv, 0.0);
+		float ui_a = clamp(ui.a, 0.0, 1.0);
+		if (ui_a > 1e-4) {
+			vec3 ui_straight = clamp(ui.rgb / max(ui_a, 1e-4), 0.0, 1.0);
+			vec3 ui_lin = srgb_to_linear(ui_straight);
+			if (data.target_color_space != COLOR_SPACE_REC709_LINEAR && data.target_color_space != COLOR_SPACE_REC709_NONLINEAR_SRGB) {
+				ui_lin = display_primaries(ui_lin, data.target_color_space);
+			}
+			ui_lin *= data.ui_paper_white_scale;
+			// Soft-knee HDR background scrim protection behind translucent/opaque UI over bright 3D highlights.
+			if (data.hdr_ui_scrim_scale > 0.0) {
+				float bg_luma = max(dot(color.rgb, vec3(0.2126, 0.7152, 0.0722)), 1e-5);
+				float scrim_cap = data.hdr_ui_scrim_scale;
+				float target_luma = bg_luma > scrim_cap ? (scrim_cap + (bg_luma - scrim_cap) * 0.15) : bg_luma;
+				float scrim_gain = mix(1.0, target_luma / bg_luma, smoothstep(0.05, 0.45, ui_a));
+				color.rgb *= scrim_gain;
+			}
+			color.rgb = color.rgb * (1.0 - ui_a) + ui_lin * ui_a;
+		}
 	}
 	bool pq = data.target_color_space == DISPLAY_REC2020_PQ;
 	bool edr = data.target_color_space == DISPLAY_P3_LINEAR || data.target_color_space == COLOR_SPACE_REC709_LINEAR;

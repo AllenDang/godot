@@ -89,7 +89,12 @@ protected:
 
 		float reference_multiplier; // 4 - 84
 		float output_max_value; // 4 - 88
-		uint32_t frame_index, source_space;
+		uint32_t frame_index, source_space; // 8 - 96
+
+		float ui_paper_white_scale; // 4 - 100
+		float hdr_ui_scrim_scale; // 4 - 104
+		uint32_t use_ui_overlay; // 4 - 108
+		uint32_t pad_ui; // 4 - 112
 	};
 
 	struct BlitPipelines {
@@ -107,7 +112,11 @@ protected:
 		RID stbn_texture;
 	} blit;
 
-	HashMap<RID, RID> render_target_descriptors;
+	struct BlitDescriptor {
+		RID uniform_set;
+		RID ui_texture;
+	};
+	HashMap<RID, BlitDescriptor> render_target_descriptors;
 
 	double time = 0.0;
 	double delta = 0.0;

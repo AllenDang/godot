@@ -4251,6 +4251,11 @@ void TextureStorage::_clear_render_target(RenderTarget *rt) {
 	if (rt->color_multisample.is_valid()) {
 		RD::get_singleton()->free_rid(rt->color_multisample);
 	}
+	if (rt->ui_overlay.is_valid()) {
+		RD::get_singleton()->free_rid(rt->ui_overlay);
+		rt->ui_overlay = RID();
+		rt->ui_overlay_used = false;
+	}
 
 	if (rt->backbuffer.is_valid()) {
 		RD::get_singleton()->free_rid(rt->backbuffer);
@@ -4707,6 +4712,72 @@ RD::ScreenOutput TextureStorage::render_target_get_output(RID p_target) const {
 
 bool TextureStorage::render_target_get_scene_hdr(RID p_target) const {
 	return get_render_target(p_target)->use_hdr;
+}
+
+bool TextureStorage::render_target_uses_hdr_ui_overlay(RID p_target) const {
+	const RenderTarget *rt = render_target_owner.get_or_null(p_target);
+	return rt && rt->uses_hdr_ui_overlay();
+}
+
+void TextureStorage::render_target_set_ui_overlay_allowed(RID p_target, bool p_allowed) {
+	RenderTarget *rt = render_target_owner.get_or_null(p_target);
+	if (rt) {
+		rt->ui_overlay_allowed = p_allowed;
+	}
+}
+
+void TextureStorage::render_target_set_ui_overlay_used(RID p_target, bool p_used) {
+	RenderTarget *rt = render_target_owner.get_or_null(p_target);
+	if (rt) {
+		rt->ui_overlay_used = p_used;
+	}
+}
+
+bool TextureStorage::render_target_is_ui_overlay_used(RID p_target) const {
+	const RenderTarget *rt = render_target_owner.get_or_null(p_target);
+	return rt && rt->ui_overlay_used && rt->ui_overlay.is_valid();
+}
+
+void TextureStorage::render_target_set_hdr_ui_calibration(RID p_target, float p_paper_white_nits, float p_scrim_nits) {
+	RenderTarget *rt = render_target_owner.get_or_null(p_target);
+	if (!rt) {
+		return;
+	}
+	rt->ui_paper_white_nits = p_paper_white_nits > 1.0f ? CLAMP(p_paper_white_nits, 80.0f, 600.0f) : 0.0f;
+	rt->hdr_ui_scrim_nits = p_scrim_nits > 1.0f ? CLAMP(p_scrim_nits, 80.0f, 1000.0f) : 0.0f;
+}
+
+float TextureStorage::render_target_get_ui_paper_white_nits(RID p_target) const {
+	const RenderTarget *rt = render_target_owner.get_or_null(p_target);
+	return rt ? rt->ui_paper_white_nits : 0.0f;
+}
+
+float TextureStorage::render_target_get_hdr_ui_scrim_nits(RID p_target) const {
+	const RenderTarget *rt = render_target_owner.get_or_null(p_target);
+	return rt ? rt->hdr_ui_scrim_nits : 250.0f;
+}
+
+RID TextureStorage::render_target_get_rd_ui_overlay_texture(RID p_target) {
+	RenderTarget *rt = render_target_owner.get_or_null(p_target);
+	ERR_FAIL_NULL_V(rt, RID());
+	if (rt->size.width <= 0 || rt->size.height <= 0) {
+		return RID();
+	}
+	if (rt->ui_overlay.is_null()) {
+		RD::TextureFormat tf;
+		tf.format = RD::DATA_FORMAT_R8G8B8A8_UNORM;
+		tf.width = uint32_t(rt->size.width);
+		tf.height = uint32_t(rt->size.height);
+		tf.usage_bits = RD::TEXTURE_USAGE_SAMPLING_BIT | RD::TEXTURE_USAGE_COLOR_ATTACHMENT_BIT | RD::TEXTURE_USAGE_CAN_COPY_FROM_BIT;
+		rt->ui_overlay = RD::get_singleton()->texture_create(tf, RD::TextureView());
+	}
+	return rt->ui_overlay;
+}
+
+RID TextureStorage::render_target_get_rd_ui_overlay_framebuffer(RID p_target) {
+	RID tex = render_target_get_rd_ui_overlay_texture(p_target);
+	ERR_FAIL_COND_V(tex.is_null(), RID());
+	return FramebufferCacheRD::get_singleton()->get_cache(tex);
 }
 
 void TextureStorage::render_target_set_use_hdr(RID p_render_target, bool p_use_hdr) {

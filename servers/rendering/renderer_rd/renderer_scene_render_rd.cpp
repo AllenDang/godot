@@ -35,6 +35,7 @@
 #include "renderer_compositor_rd.h"
 #include "effects/lens_flare.h"
 #include "effects/motion_blur.h"
+#include "effects/postfx_tier.h"
 #include "effects/separate_translucency.h"
 #include "effects/exposure_histogram.h"
 
@@ -589,7 +590,8 @@ void RendererSceneRenderRD::_render_buffers_post_process_and_tonemap(const Rende
 		const auto settings = RendererEnvironmentStorage::get_singleton()->environment_get_motion_blur_settings(p_render_data->environment);
 		const Dictionary &mb_state = RendererEnvironmentStorage::get_singleton()->environment_get_postfx_state(p_render_data->environment);
 		const bool curved_mb = bool(mb_state.get("motion_blur_curved", false));
-		color_texture = motion_blur->process(rb, *p_render_data->scene_data, settings, color_size, time_step, composited_sep_trans ? color_texture : RID(), curved_mb, fuse_sep_trans_mb, taau_history_direct);
+		const RendererRD::PostFXTierBudget tier_budget = RendererRD::PostFXTier::budget_for(rb->get_postfx().tier);
+		color_texture = motion_blur->process(rb, *p_render_data->scene_data, settings, color_size, time_step, composited_sep_trans ? color_texture : RID(), curved_mb, fuse_sep_trans_mb, taau_history_direct, tier_budget.mb_half_res_velocity);
 	}
 
 	auto get_color_slice = [&](uint32_t p_view) {
@@ -701,7 +703,8 @@ void RendererSceneRenderRD::_render_buffers_post_process_and_tonemap(const Rende
 			rb->allocate_blur_textures();
 			mipmaps = rb->get_texture_format(RB_SCOPE_BUFFERS, RB_TEX_BLUR_1).mipmaps;
 		} else {
-			mipmaps = rb->allocate_glow_textures(color_size, physical ? 7 : 6, physical);
+			const RendererRD::PostFXTierBudget glow_tier = RendererRD::PostFXTier::budget_for(rb->get_postfx().tier);
+			mipmaps = rb->allocate_glow_textures(color_size, physical ? glow_tier.glow_max_octaves : 6, physical);
 			for (int i = mipmaps; i < glow_levels.size(); ++i) {
 				glow_levels.write[mipmaps - 1] += glow_levels[i];
 			}

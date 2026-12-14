@@ -32,6 +32,7 @@
 
 #include "asr_upscaler.h"
 #include "exposure_histogram.h"
+#include "postfx_tier.h"
 #include "fsr2_upscaler.h"
 #include "metal_fx.h"
 #include "sgsr2_upscaler.h"
@@ -418,10 +419,14 @@ void MobileTAAU::process(const Ref<RenderSceneBuffersRD> &rb, const RenderSceneD
 		view = data.ptr();
 	}
 	const ViewportPostFX &fx = rb->get_postfx();
-	const bool sgsr2 = fx.upscaler == ViewportPostFX::SGSR2;
-	const bool fsr2 = fx.upscaler == ViewportPostFX::FSR2;
-	const bool asr = fx.upscaler == ViewportPostFX::ASR;
-	if (view->adapter && (view->active_upscaler != fx.upscaler || view->active_profile != fx.profile)) {
+	const PostFXTierBudget tier_budget = PostFXTier::budget_for(fx.tier);
+	const ViewportPostFX::Upscaler eff_upscaler = (fx.upscaler == ViewportPostFX::AUTO && fx.profile == ViewportPostFX::AAA)
+			? tier_budget.auto_upscaler
+			: fx.upscaler;
+	const bool sgsr2 = eff_upscaler == ViewportPostFX::SGSR2;
+	const bool fsr2 = eff_upscaler == ViewportPostFX::FSR2;
+	const bool asr = eff_upscaler == ViewportPostFX::ASR;
+	if (view->adapter && (view->active_upscaler != eff_upscaler || view->active_profile != fx.profile)) {
 		view->free_data();
 		rb->set_taau_output(StringName());
 		// Free adapter-owned temporal textures so switching between raster TSR/FS and
@@ -438,7 +443,7 @@ void MobileTAAU::process(const Ref<RenderSceneBuffersRD> &rb, const RenderSceneD
 	}
 	const bool transparent_bg = rb->get_render_target().is_valid() && TextureStorage::get_singleton()->render_target_get_transparent(rb->get_render_target());
 	if (!view->adapter) {
-		view->active_upscaler = fx.upscaler;
+		view->active_upscaler = eff_upscaler;
 		view->active_profile = fx.profile;
 		TemporalUpscaler::Configuration cfg{ max_src, dst, views, current_depth.is_valid() ? current_depth : rb->get_depth_texture(0) };
 #ifdef METAL_MFXTEMPORAL_ENABLED

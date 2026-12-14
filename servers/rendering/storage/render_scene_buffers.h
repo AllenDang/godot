@@ -36,8 +36,10 @@
 struct ViewportPostFX {
 	enum Profile { MOBILE, AAA };
 	enum Upscaler { AUTO, TSR, METALFX, SGSR2, FSR2, ASR };
+	enum Tier { TIER_AUTO = 0, TIER_ULTRA = 1, TIER_HIGH = 2, TIER_MEDIUM = 3, TIER_LOW = 4 };
 	Profile profile = MOBILE;
 	Upscaler upscaler = AUTO;
+	Tier tier = TIER_AUTO;
 	float mip_lod_bias_offset = -0.38f;
 	float sharpness = 0.25f;
 	bool physical_dof = false;

@@ -44,6 +44,9 @@
 #include "servers/rendering/rendering_method.h"
 #include "servers/rendering/rendering_server_globals.h"
 #include "servers/rendering/storage/texture_storage.h"
+#ifdef RD_ENABLED
+#include "servers/rendering/renderer_rd/effects/postfx_tier.h"
+#endif
 
 #ifndef XR_DISABLED
 #include "servers/xr/xr_interface.h"
@@ -451,6 +454,9 @@ void RendererViewport::_draw_viewport(Viewport *p_viewport) {
 			}
 		}
 	}
+
+	RSG::texture_storage->render_target_set_ui_overlay_allowed(p_viewport->render_target, !scenario_draw_canvas_bg);
+	RSG::texture_storage->render_target_set_ui_overlay_used(p_viewport->render_target, false);
 
 	bool can_draw_3d = RSG::scene->is_camera(p_viewport->camera) && !p_viewport->disable_3d;
 
@@ -1145,8 +1151,44 @@ void RendererViewport::viewport_set_postfx(RID p_viewport, int p_profile, int p_
 	if (fx.profile == p_profile && fx.upscaler == p_upscaler && fx.mip_lod_bias_offset == p_mip_lod_bias_offset && fx.sharpness == p_sharpness) {
 		return;
 	}
-	fx = { ViewportPostFX::Profile(p_profile), ViewportPostFX::Upscaler(p_upscaler), p_mip_lod_bias_offset, p_sharpness, fx.physical_dof, fx.motion_blur };
+	fx = { ViewportPostFX::Profile(p_profile), ViewportPostFX::Upscaler(p_upscaler), fx.tier, p_mip_lod_bias_offset, p_sharpness, fx.physical_dof, fx.motion_blur };
 	_configure_3d_render_buffers(viewport);
+}
+
+void RendererViewport::viewport_set_postfx_tier(RID p_viewport, int p_tier) {
+	Viewport *viewport = viewport_owner.get_or_null(p_viewport);
+	ERR_FAIL_NULL(viewport);
+	ERR_FAIL_INDEX(p_tier, ViewportPostFX::TIER_LOW + 1);
+	if (viewport->postfx.tier == p_tier) {
+		return;
+	}
+	viewport->postfx.tier = ViewportPostFX::Tier(p_tier);
+	_configure_3d_render_buffers(viewport);
+}
+
+Dictionary RendererViewport::viewport_get_postfx_tier(RID p_viewport) const {
+	const Viewport *viewport = viewport_owner.get_or_null(p_viewport);
+	ERR_FAIL_NULL_V(viewport, Dictionary());
+	Dictionary d;
+	d["requested"] = int(viewport->postfx.tier);
+#ifdef RD_ENABLED
+	const RendererRD::PostFXTierBudget b = RendererRD::PostFXTier::budget_for(viewport->postfx.tier);
+	d["resolved"] = int(b.resolved);
+	d["resolved_name"] = String(RendererRD::PostFXTier::tier_name(b.resolved));
+	d["dof_max_rings"] = int(b.dof_max_rings);
+	d["dof_max_scatter_sprites"] = int(b.dof_max_scatter_sprites);
+	d["mb_half_res_velocity"] = b.mb_half_res_velocity;
+	d["glow_max_octaves"] = int(b.glow_max_octaves);
+	d["auto_upscaler"] = int(b.auto_upscaler);
+	if (RD::get_singleton()) {
+		d["gpu_name"] = RD::get_singleton()->get_device_name();
+		d["vendor_name"] = RD::get_singleton()->get_device_vendor_name();
+	}
+#else
+	d["resolved"] = int(ViewportPostFX::TIER_HIGH);
+	d["resolved_name"] = String("high");
+#endif
+	return d;
 }
 
 void RendererViewport::viewport_set_drs(RID p_viewport, bool p_enabled, float p_target_fps, float p_min_scale, float p_max_scale) {
@@ -1613,10 +1655,25 @@ bool RendererViewport::viewport_is_using_hdr_2d(RID p_viewport) const {
 	return RSG::texture_storage->render_target_is_using_hdr(viewport->render_target);
 }
 
+bool RendererViewport::viewport_is_compositing_linear(RID p_viewport) const {
+	Viewport *viewport = viewport_owner.get_or_null(p_viewport);
+	ERR_FAIL_NULL_V(viewport, false);
+	if (RSG::texture_storage->render_target_uses_hdr_ui_overlay(viewport->render_target)) {
+		return false;
+	}
+	return RSG::texture_storage->render_target_is_using_hdr(viewport->render_target);
+}
+
 float RendererViewport::viewport_get_display_paper_white(RID p_viewport) const {
 	Viewport *viewport = viewport_owner.get_or_null(p_viewport);
 	ERR_FAIL_NULL_V(viewport, 200.0f);
 	return RSG::texture_storage->render_target_get_display_paper_white(viewport->render_target);
+}
+
+void RendererViewport::viewport_set_hdr_ui_calibration(RID p_viewport, float p_paper_white_nits, float p_scrim_nits) {
+	Viewport *viewport = viewport_owner.get_or_null(p_viewport);
+	ERR_FAIL_NULL(viewport);
+	RSG::texture_storage->render_target_set_hdr_ui_calibration(viewport->render_target, p_paper_white_nits, p_scrim_nits);
 }
 
 void RendererViewport::viewport_set_screen_space_aa(RID p_viewport, RSE::ViewportScreenSpaceAA p_mode) {

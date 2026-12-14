@@ -78,12 +78,22 @@ void RendererCompositorRD::blit_render_targets_to_screen(DisplayServerEnums::Win
 	const float output_max_value = display.peak / MAX(display.paper_white, 1.f);
 	const float reference_multiplier = _compute_reference_multiplier(color_space, display.paper_white, display.linear_unit_nits);
 
+	const RID default_ui_tex = texture_storage->texture_rd_get_default(RendererRD::TextureStorage::DEFAULT_RD_TEXTURE_BLACK);
 	for (int i = 0; i < p_amount; i++) {
 		RID rd_texture = texture_storage->render_target_get_rd_texture(p_render_targets[i].render_target);
 		ERR_CONTINUE(rd_texture.is_null());
+		const bool has_ui_overlay = texture_storage->render_target_uses_hdr_ui_overlay(p_render_targets[i].render_target) &&
+				texture_storage->render_target_is_ui_overlay_used(p_render_targets[i].render_target);
+		RID ui_texture = has_ui_overlay ? texture_storage->render_target_get_rd_ui_overlay_texture(p_render_targets[i].render_target) : default_ui_tex;
+		if (ui_texture.is_null()) {
+			ui_texture = default_ui_tex;
+		}
 
-		HashMap<RID, RID>::Iterator it = render_target_descriptors.find(rd_texture);
-		if (it == render_target_descriptors.end() || !RD::get_singleton()->uniform_set_is_valid(it->value)) {
+		HashMap<RID, BlitDescriptor>::Iterator it = render_target_descriptors.find(rd_texture);
+		if (it == render_target_descriptors.end() || !RD::get_singleton()->uniform_set_is_valid(it->value.uniform_set) || it->value.ui_texture != ui_texture) {
+			if (it != render_target_descriptors.end() && it->value.uniform_set.is_valid() && RD::get_singleton()->uniform_set_is_valid(it->value.uniform_set)) {
+				RD::get_singleton()->free_rid(it->value.uniform_set);
+			}
 			Vector<RD::Uniform> uniforms;
 			RD::Uniform u;
 			u.uniform_type = RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE;
@@ -92,9 +102,10 @@ void RendererCompositorRD::blit_render_targets_to_screen(DisplayServerEnums::Win
 			u.append_id(rd_texture);
 			uniforms.push_back(u);
 			uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 1, { blit.sampler, stbn }));
+			uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 2, { blit.sampler, ui_texture }));
 			RID uniform_set = RD::get_singleton()->uniform_set_create(uniforms, blit.shader.version_get_shader(blit.shader_version, BLIT_MODE_NORMAL), 0);
 
-			it = render_target_descriptors.insert(rd_texture, uniform_set);
+			it = render_target_descriptors.insert(rd_texture, BlitDescriptor{ uniform_set, ui_texture });
 		}
 
 		Size2 screen_size(RD::get_singleton()->screen_get_width(p_screen), RD::get_singleton()->screen_get_height(p_screen));
@@ -102,7 +113,7 @@ void RendererCompositorRD::blit_render_targets_to_screen(DisplayServerEnums::Win
 
 		RD::get_singleton()->draw_list_bind_render_pipeline(draw_list, blit_pipelines.pipelines[mode]);
 		RD::get_singleton()->draw_list_bind_index_array(draw_list, blit.array);
-		RD::get_singleton()->draw_list_bind_uniform_set(draw_list, it->value, 0);
+		RD::get_singleton()->draw_list_bind_uniform_set(draw_list, it->value.uniform_set, 0);
 
 		// We need to invert the phone rotation.
 		const int screen_rotation_degrees = -RD::get_singleton()->screen_get_pre_rotation_degrees(p_screen);
@@ -155,6 +166,14 @@ void RendererCompositorRD::blit_render_targets_to_screen(DisplayServerEnums::Win
 		blit.push_constant.target_color_space = color_space;
 		blit.push_constant.reference_multiplier = reference_multiplier;
 		blit.push_constant.output_max_value = output_max_value;
+		const float display_pw = MAX(display.paper_white, 1.0f);
+		const float ui_pw_req = texture_storage->render_target_get_ui_paper_white_nits(p_render_targets[i].render_target);
+		const float eff_ui_pw = ui_pw_req > 1.0f ? ui_pw_req : display_pw;
+		const float scrim_nits = texture_storage->render_target_get_hdr_ui_scrim_nits(p_render_targets[i].render_target);
+		blit.push_constant.ui_paper_white_scale = eff_ui_pw / display_pw;
+		blit.push_constant.hdr_ui_scrim_scale = scrim_nits > 1.0f ? (scrim_nits / display_pw) : 0.0f;
+		blit.push_constant.use_ui_overlay = (has_ui_overlay && ui_texture != default_ui_tex) ? 1u : 0u;
+		blit.push_constant.pad_ui = 0u;
 
 		RD::get_singleton()->draw_list_set_push_constant(draw_list, &blit.push_constant, sizeof(BlitPushConstant));
 		RD::get_singleton()->draw_list_draw(draw_list, true);
@@ -307,6 +326,7 @@ void RendererCompositorRD::set_boot_image_with_stretch(const Ref<Image> &p_image
 		u.append_id(rd_texture);
 		uniforms.push_back(u);
 		uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 1, { blit.sampler, stbn }));
+		uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 2, { blit.sampler, texture_storage->texture_rd_get_default(RendererRD::TextureStorage::DEFAULT_RD_TEXTURE_BLACK) }));
 		uset = RD::get_singleton()->uniform_set_create(uniforms, blit.shader.version_get_shader(blit.shader_version, BLIT_MODE_NORMAL), 0);
 	}
 
@@ -363,6 +383,10 @@ void RendererCompositorRD::set_boot_image_with_stretch(const Ref<Image> &p_image
 	blit.push_constant.target_color_space = color_space;
 	blit.push_constant.reference_multiplier = reference_multiplier;
 	blit.push_constant.output_max_value = output_max_value;
+	blit.push_constant.ui_paper_white_scale = 1.0f;
+	blit.push_constant.hdr_ui_scrim_scale = 0.0f;
+	blit.push_constant.use_ui_overlay = 0u;
+	blit.push_constant.pad_ui = 0u;
 
 	RD::get_singleton()->draw_list_set_push_constant(draw_list, &blit.push_constant, sizeof(BlitPushConstant));
 	RD::get_singleton()->draw_list_draw(draw_list, true);

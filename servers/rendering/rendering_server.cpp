@@ -2910,6 +2910,8 @@ void RenderingServer::_bind_methods() {
 	ClassDB::bind_method(D_METHOD("viewport_set_fsr_sharpness", "viewport", "sharpness"), &RenderingServer::viewport_set_fsr_sharpness);
 	ClassDB::bind_method(D_METHOD("viewport_get_postfx", "viewport"), &RenderingServer::viewport_get_postfx);
 	ClassDB::bind_method(D_METHOD("viewport_set_postfx", "viewport", "profile", "upscaler", "mip_lod_bias_offset", "sharpness"), &RenderingServer::viewport_set_postfx);
+	ClassDB::bind_method(D_METHOD("viewport_set_postfx_tier", "viewport", "tier"), &RenderingServer::viewport_set_postfx_tier);
+	ClassDB::bind_method(D_METHOD("viewport_get_postfx_tier", "viewport"), &RenderingServer::viewport_get_postfx_tier);
 	ClassDB::bind_method(D_METHOD("viewport_set_drs", "viewport", "enabled", "target_fps", "min_scale", "max_scale"), &RenderingServer::viewport_set_drs);
 	ClassDB::bind_method(D_METHOD("viewport_get_drs_info", "viewport"), &RenderingServer::viewport_get_drs_info);
 	ClassDB::bind_method(D_METHOD("viewport_set_texture_mipmap_bias", "viewport", "mipmap_bias"), &RenderingServer::viewport_set_texture_mipmap_bias);
@@ -2945,8 +2947,9 @@ void RenderingServer::_bind_methods() {
 	ClassDB::bind_method(D_METHOD("viewport_set_msaa_3d", "viewport", "msaa"), &RenderingServer::viewport_set_msaa_3d);
 	ClassDB::bind_method(D_METHOD("viewport_set_msaa_2d", "viewport", "msaa"), &RenderingServer::viewport_set_msaa_2d);
 	ClassDB::bind_method(D_METHOD("viewport_set_use_hdr_2d", "viewport", "enabled"), &RenderingServer::viewport_set_use_hdr_2d);
-	ClassDB::bind_method(D_METHOD("viewport_is_compositing_linear", "viewport"), &RenderingServer::viewport_is_using_hdr_2d);
+	ClassDB::bind_method(D_METHOD("viewport_is_compositing_linear", "viewport"), &RenderingServer::viewport_is_compositing_linear);
 	ClassDB::bind_method(D_METHOD("viewport_get_display_paper_white", "viewport"), &RenderingServer::viewport_get_display_paper_white);
+	ClassDB::bind_method(D_METHOD("viewport_set_hdr_ui_calibration", "viewport", "paper_white_nits", "scrim_nits"), &RenderingServer::viewport_set_hdr_ui_calibration);
 	ClassDB::bind_method(D_METHOD("viewport_set_screen_space_aa", "viewport", "mode"), &RenderingServer::viewport_set_screen_space_aa);
 	ClassDB::bind_method(D_METHOD("viewport_set_use_taa", "viewport", "enable"), &RenderingServer::viewport_set_use_taa);
 	ClassDB::bind_method(D_METHOD("viewport_set_use_debanding", "viewport", "enable"), &RenderingServer::viewport_set_use_debanding);

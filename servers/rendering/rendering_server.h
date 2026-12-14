@@ -557,6 +557,8 @@ public:
 	virtual void viewport_set_fsr_sharpness(RID p_viewport, float p_fsr_sharpness) = 0;
 	virtual Dictionary viewport_get_postfx(RID p_viewport) const = 0;
 	virtual void viewport_set_postfx(RID p_viewport, int p_profile, int p_upscaler, float p_mip_lod_bias_offset, float p_sharpness) = 0;
+	virtual void viewport_set_postfx_tier(RID p_viewport, int p_tier) = 0;
+	virtual Dictionary viewport_get_postfx_tier(RID p_viewport) const = 0;
 	virtual void viewport_set_drs(RID p_viewport, bool p_enabled, float p_target_fps, float p_min_scale, float p_max_scale) = 0;
 	virtual Dictionary viewport_get_drs_info(RID p_viewport) const = 0;
 	virtual void viewport_set_texture_mipmap_bias(RID p_viewport, float p_texture_mipmap_bias) = 0;
@@ -582,7 +584,9 @@ public:
 	virtual void viewport_set_transparent_background(RID p_viewport, bool p_enabled) = 0;
 	virtual void viewport_set_use_hdr_2d(RID p_viewport, bool p_use_hdr) = 0;
 	virtual bool viewport_is_using_hdr_2d(RID p_viewport) const = 0;
+	virtual bool viewport_is_compositing_linear(RID p_viewport) const = 0;
 	virtual float viewport_get_display_paper_white(RID p_viewport) const = 0;
+	virtual void viewport_set_hdr_ui_calibration(RID p_viewport, float p_paper_white_nits, float p_scrim_nits) = 0;
 	virtual void viewport_set_snap_2d_transforms_to_pixel(RID p_viewport, bool p_enabled) = 0;
 	virtual void viewport_set_snap_2d_vertices_to_pixel(RID p_viewport, bool p_enabled) = 0;
 

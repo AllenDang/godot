@@ -254,6 +254,8 @@ public:
 	void viewport_set_fsr_sharpness(RID p_viewport, float p_sharpness);
 	Dictionary viewport_get_postfx(RID p_viewport) const;
 	void viewport_set_postfx(RID p_viewport, int p_profile, int p_upscaler, float p_mip_lod_bias_offset, float p_sharpness);
+	void viewport_set_postfx_tier(RID p_viewport, int p_tier);
+	Dictionary viewport_get_postfx_tier(RID p_viewport) const;
 	void viewport_set_drs(RID p_viewport, bool p_enabled, float p_target_fps, float p_min_scale, float p_max_scale);
 	Dictionary viewport_get_drs_info(RID p_viewport) const;
 	void viewport_set_texture_mipmap_bias(RID p_viewport, float p_mipmap_bias);
@@ -287,7 +289,9 @@ public:
 	void viewport_set_use_hdr_2d(RID p_viewport, bool p_use_hdr_2d);
 
 	bool viewport_is_using_hdr_2d(RID p_viewport) const;
+	bool viewport_is_compositing_linear(RID p_viewport) const;
 	float viewport_get_display_paper_white(RID p_viewport) const;
+	void viewport_set_hdr_ui_calibration(RID p_viewport, float p_paper_white_nits, float p_scrim_nits);
 
 	void viewport_set_global_canvas_transform(RID p_viewport, const Transform2D &p_transform);
 	void viewport_set_canvas_stacking(RID p_viewport, RID p_canvas, int p_layer, int p_sublayer);
