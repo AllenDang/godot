@@ -93,6 +93,7 @@ private:
 
 public:
 	struct BokehBuffers {
+		bool half_res_circle = false;
 		// bokeh buffers
 
 		// textures

@@ -2143,7 +2143,7 @@ void RenderAngeUnified::_render_scene(RenderDataRD *p_render_data, const Color &
 	}
 
 	const bool ce_has_post_transparent = _has_compositor_effect(RSE::COMPOSITOR_EFFECT_CALLBACK_TYPE_POST_TRANSPARENT, p_render_data);
-	const bool msaa_dof = use_msaa && !is_reflection_probe && !p_render_data->transparent_bg && RSG::camera_attributes->camera_attributes_uses_dof(p_render_data->camera_attributes);
+	const bool msaa_dof = use_msaa && ultra && !p_render_data->transparent_bg && RSG::camera_attributes->camera_attributes_uses_dof(p_render_data->camera_attributes);
 	const bool msaa_gi = use_msaa && !is_reflection_probe && !is_multiview && (quality.screen_ao || quality.screen_bounce || quality.screen_bent_normal || quality.world_bounce || world_voxels.wants_reflections(quality.world_reflections));
 	const bool shafts = !is_reflection_probe && !is_multiview && !p_render_data->transparent_bg &&
 			p_render_data->directional_light_count > 0 && active_ubo_cpu.fog_terrain_heights[2] > 0 &&
@@ -2741,7 +2741,7 @@ void RenderAngeUnified::_render_scene(RenderDataRD *p_render_data, const Color &
 			}
 		}
 		const RID flare_clouds = screen_clouds ? rb->get_texture(SNAME("screen_cloud"), (frame & 1) ? SNAME("odd") : SNAME("even")) : RID();
-		_render_buffers_post_process_and_tonemap(p_render_data, use_msaa, RID(), flare_depth, flare_clouds);
+		_render_buffers_post_process_and_tonemap(p_render_data, use_msaa, RID(), flare_depth, flare_clouds, ultra ? DofPolicy::HALF_RES_CIRCLE : DofPolicy::DISABLED);
 		_disable_clear_request(p_render_data);
 	}
 
