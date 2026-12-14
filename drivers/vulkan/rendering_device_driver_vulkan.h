@@ -554,6 +554,7 @@ private:
 	};
 
 	bool adreno_5xx_empty_descriptor_set_layout_workaround = false;
+	bool adreno_8xx_disable_respv_workaround = false;
 
 public:
 	virtual UniformSetID uniform_set_create(VectorView<BoundUniform> p_uniforms, ShaderID p_shader, uint32_t p_set_index, int p_linear_pool_index) override final;

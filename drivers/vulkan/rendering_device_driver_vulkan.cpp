@@ -746,6 +746,18 @@ void RenderingDeviceDriverVulkan::_check_driver_workarounds(const VkPhysicalDevi
 				p_device_properties.vendorID == RenderingContextDriver::Vendor::VENDOR_QUALCOMM &&
 				strstr(p_driver_properties->driverInfo, "Compiler Version: EV031.32.02.") != nullptr;
 	}
+
+	// Workaround a shader compiler bug on Qualcomm Adreno 8xx GPUs (e.g. Adreno 830, QCC E031.47.18.50)
+	// where re-spirv's eager function inlining and synthetic OpLoopMerge wrappers inflate fragment
+	// shader CFGs (2100+ basic blocks, 116+ loops in ange_unified tile lighting and forward passes),
+	// causing QCC to drop hardware synchronization barriers (barrier/fence count -> 0), nearly double
+	// instruction count, and corrupt 8x4/8x8 fragment wavefronts. Passing raw SPIR-V with native
+	// VkSpecializationInfo avoids the bug, cuts instruction count by ~44%, and raises ALU occupancy.
+	adreno_8xx_disable_respv_workaround =
+			p_device_properties.vendorID == RenderingContextDriver::Vendor::VENDOR_QUALCOMM &&
+			((p_device_properties.deviceID >= 0x44000000u && p_device_properties.deviceID < 0x45000000u) ||
+					strstr(p_device_properties.deviceName, "Adreno (TM) 8") != nullptr) &&
+			strstr(p_device_properties.deviceName, "Turnip") == nullptr;
 }
 
 void RenderingDeviceDriverVulkan::_get_device_properties() {
@@ -4377,7 +4389,7 @@ RDD::ShaderID RenderingDeviceDriverVulkan::shader_create_from_container(const Re
 	Vector<uint8_t> decompressed_code;
 	VkShaderModule vk_module;
 	PackedByteArray decoded_spirv;
-	const bool use_respv = (RESPV_ENABLED == 1) && !shader_container_format.get_debug_info_enabled();
+	const bool use_respv = (RESPV_ENABLED == 1) && !adreno_8xx_disable_respv_workaround && !shader_container_format.get_debug_info_enabled();
 	const bool store_respv = use_respv && !shader_refl.specialization_constants.is_empty();
 	const int64_t stage_count = shader_refl.stages_vector.size();
 	shader_info.vk_stages_create_info.reserve(stage_count);
