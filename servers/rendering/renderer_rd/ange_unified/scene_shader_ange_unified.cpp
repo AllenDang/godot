@@ -189,8 +189,11 @@ void SceneShaderAngeUnified::ShaderData::set_code(const String &p_code) {
 	actions.stencil_reference = &stencil_referencei;
 	actions.uniforms = &uniforms;
 
-	MutexLock lock(SceneShaderAngeUnified::singleton_mutex);
-	Error err = SceneShaderAngeUnified::singleton->compiler.compile(RSE::SHADER_SPATIAL, code, &actions, path, gen_code);
+	Error err = OK;
+	{
+		MutexLock lock(SceneShaderAngeUnified::singleton_mutex);
+		err = SceneShaderAngeUnified::singleton->compiler.compile(RSE::SHADER_SPATIAL, code, &actions, path, gen_code);
+	}
 
 	if (err != OK) {
 		if (version.is_valid()) {
@@ -293,7 +296,6 @@ bool SceneShaderAngeUnified::ShaderData::casts_shadows() const {
 
 RenderingServerTypes::ShaderNativeSourceCode SceneShaderAngeUnified::ShaderData::get_native_source_code() const {
 	if (version.is_valid()) {
-		MutexLock lock(SceneShaderAngeUnified::singleton_mutex);
 		return SceneShaderAngeUnified::singleton->shader.version_get_native_source_code(version);
 	}
 	return RenderingServerTypes::ShaderNativeSourceCode();
@@ -301,7 +303,6 @@ RenderingServerTypes::ShaderNativeSourceCode SceneShaderAngeUnified::ShaderData:
 
 Pair<ShaderRD *, RID> SceneShaderAngeUnified::ShaderData::get_native_shader_and_version() const {
 	if (version.is_valid()) {
-		MutexLock lock(SceneShaderAngeUnified::singleton_mutex);
 		return { &SceneShaderAngeUnified::singleton->shader, version };
 	}
 	return {};
@@ -479,7 +480,6 @@ void SceneShaderAngeUnified::ShaderData::_clear_vertex_input_mask_cache() {
 
 RID SceneShaderAngeUnified::ShaderData::get_shader_variant(ShaderVersion p_shader_version, bool p_ubershader) const {
 	if (version.is_valid()) {
-		MutexLock lock(SceneShaderAngeUnified::singleton_mutex);
 		ERR_FAIL_NULL_V(SceneShaderAngeUnified::singleton, RID());
 		return SceneShaderAngeUnified::singleton->shader.version_get_shader(version, p_shader_version + (SceneShaderAngeUnified::singleton->use_fp16 ? SHADER_VERSION_MAX * 2 : 0) + (p_ubershader ? SHADER_VERSION_MAX : 0));
 	}
@@ -500,7 +500,6 @@ uint64_t SceneShaderAngeUnified::ShaderData::get_vertex_input_mask(ShaderVersion
 
 bool SceneShaderAngeUnified::ShaderData::is_valid() const {
 	if (version.is_valid()) {
-		MutexLock lock(SceneShaderAngeUnified::singleton_mutex);
 		ERR_FAIL_NULL_V(SceneShaderAngeUnified::singleton, false);
 		return SceneShaderAngeUnified::singleton->shader.version_is_valid(version);
 	}
@@ -516,7 +515,6 @@ SceneShaderAngeUnified::ShaderData::ShaderData() :
 SceneShaderAngeUnified::ShaderData::~ShaderData() {
 	pipeline_hash_map.clear_pipelines();
 	if (version.is_valid()) {
-		MutexLock lock(SceneShaderAngeUnified::singleton_mutex);
 		ERR_FAIL_NULL(SceneShaderAngeUnified::singleton);
 		SceneShaderAngeUnified::singleton->shader.version_free(version);
 	}
