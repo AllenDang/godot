@@ -139,7 +139,7 @@ void update(RID env, const Transform3D &camera, const Vector3 &sun, const Color 
 	auto *physical = RendererRD::PhysicalSkyView::get_singleton();
 	const auto source = physical->cloud_lighting(sky);
 	const bool atmospheric = source.view.is_valid();
-	const bool high = cfg.wind.w == 2;
+	const bool high = cfg.wind.w >= 2;
 	constexpr uint32_t size = 512;
 	auto &p = *programs;
 	const auto weather = storage->environment_get_weather(env);

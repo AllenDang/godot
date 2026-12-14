@@ -33,5 +33,5 @@ void ScreenVolumetricCloud::render(const RenderDataRD *data, History &history, R
 	if (field.flash_changed) history.environment = RID();
 	programs->render(data, history, depth, framebuffer, multiplier, frame, SNAME("screen_cloud"),
 			"ScreenVolumetricCloud/begin", "ScreenVolumetricCloud/end", Vector2(field.drift.x, field.drift.y),
-			spectral, ap->get_parameters().x, cfg.wind.w == 2, nullptr, 0, bind);
+			spectral, ap->get_parameters().x, cfg.wind.w >= 2, nullptr, 0, bind);
 }

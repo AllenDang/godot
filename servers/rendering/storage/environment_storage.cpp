@@ -432,7 +432,7 @@ void RendererEnvironmentStorage::environment_set_volumetric_light_mode(RID p_env
 		CLAMP(p_extinction_phase_quality.x, 0.f, 16.f),
 		// Four-argument callers use the height layer's directional exponent.
 		p_extinction_phase_quality.z < 0 ? -1.0f : CLAMP(p_extinction_phase_quality.y, -0.9f, 0.95f),
-		p_extinction_phase_quality.z < 0 ? p_mode : CLAMP(int(p_extinction_phase_quality.z), 0, 2) };
+		p_extinction_phase_quality.z < 0 ? p_mode : CLAMP(int(p_extinction_phase_quality.z), 0, 3) };
 }
 
 RendererEnvironmentStorage::VolumetricLight RendererEnvironmentStorage::environment_get_volumetric_light(RID p_env) const {

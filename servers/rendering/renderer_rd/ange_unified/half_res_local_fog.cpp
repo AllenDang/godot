@@ -34,7 +34,7 @@ void HalfResLocalFog::render(const RenderDataRD *data, HalfResAirHistory &histor
 		fog.wind[3] = 1.f;
 	}
 	const int quality = int(fog.heights[2]);
-	fog.heights[2] = quality == 2 ? 16 : (quality == 1 ? 8 : 2);
+	fog.heights[2] = quality >= 2 ? 16 : (quality == 1 ? 8 : 2);
 	const RID plate = RenderSceneDataRD::cloud_plate_resources(data->environment, fog.cloud, fog.origin);
 	auto *lights = RendererRD::LightStorage::get_singleton();
 	auto *materials = RendererRD::MaterialStorage::get_singleton();
