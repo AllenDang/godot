@@ -1559,6 +1559,9 @@ void main() {
 #ifdef SPECULAR_OCCLUSION_DISABLED
 	gbuf_flags |= ANGE_GBUF_FLAG_SPECULAR_OCCLUSION_DISABLED;
 #endif
+#if defined(ALPHA_SCISSOR_USED) || defined(ALPHA_HASH_USED) || defined(LIGHT_BACKLIGHT_USED)
+	gbuf_flags |= ANGE_GBUF_FLAG_THIN_GEOMETRY;
+#endif
 
 #ifdef MODE_UNSHADED
 	vec3 unshaded_rgb = vec3(albedo);

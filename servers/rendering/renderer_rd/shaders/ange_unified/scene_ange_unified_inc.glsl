@@ -266,6 +266,7 @@ layout(constant_id = 3) const bool sc_emulate_point_size = false;
 #define ANGE_GBUF_FLAG_AMBIENT_DISABLED (1u << 2)
 #define ANGE_GBUF_FLAG_FOG_DISABLED (1u << 3)
 #define ANGE_GBUF_FLAG_SPECULAR_OCCLUSION_DISABLED (1u << 4)
+#define ANGE_GBUF_FLAG_THIN_GEOMETRY (1u << 5)
 
 // Exact std140 UBO matching AngeUnifiedParamsUBO (848 bytes):
 struct AngeUnifiedParams {

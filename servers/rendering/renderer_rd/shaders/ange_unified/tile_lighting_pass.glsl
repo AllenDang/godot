@@ -434,7 +434,9 @@ void main() {
 	float roughness = clamp(g0.a, 0.0, 1.0);
 	vec3 N = ange_oct_unpack_normal(g1.rg);
 #ifdef EXPORT_NORMAL_ROUGHNESS
-	compact_normal = raw_depth > 0.0 ? vec4(ange_oct_pack_normal(normalize(ange_inv_view_dir(N))), roughness, 1.0) : vec4(0.0);
+	// Encode thin/cutout/foliage lock hint in alpha (0.5 vs 1.0) so TSR 5.0 protects sub-pixel geometry at zero extra bandwidth.
+	float compact_flag = ((flags & ANGE_GBUF_FLAG_THIN_GEOMETRY) != 0u) ? 0.5 : 1.0;
+	compact_normal = raw_depth > 0.0 ? vec4(ange_oct_pack_normal(normalize(ange_inv_view_dir(N))), roughness, compact_flag) : vec4(0.0);
 #endif
 	if ((flags & ANGE_GBUF_FLAG_VALID) == 0u) {
 		// A receiver with no lighting contribution preserves the HDR destination.

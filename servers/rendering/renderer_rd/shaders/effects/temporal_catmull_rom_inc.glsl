@@ -15,11 +15,11 @@ vec3 sample_history_catmull_rom_5(highp vec2 uv) {
 		highp float tc0x = (tc1.x - 1.0) * params.inv_target_size.x;
 		highp float tc3x = (tc1.x + 2.0) * params.inv_target_size.x;
 		highp float tc12x = (tc1.x + w2x / max(w12x, 1e-5)) * params.inv_target_size.x;
-		vec3 accum =
-				textureLod(u_history, vec2(tc12x, uv.y), 0.0).rgb * w12x +
-				textureLod(u_history, vec2(tc0x, uv.y), 0.0).rgb * w0x +
-				textureLod(u_history, vec2(tc3x, uv.y), 0.0).rgb * w3x;
-		return max(accum, vec3(0.0));
+		vec3 s12 = textureLod(u_history, vec2(tc12x, uv.y), 0.0).rgb;
+		vec3 s0 = textureLod(u_history, vec2(tc0x, uv.y), 0.0).rgb;
+		vec3 s3 = textureLod(u_history, vec2(tc3x, uv.y), 0.0).rgb;
+		vec3 accum = s12 * w12x + s0 * w0x + s3 * w3x;
+		return clamp(accum, max(min(s12, min(s0, s3)), vec3(0.0)), max(s12, max(s0, s3)));
 	}
 	if (abs(f.x) < 1e-4) {
 		highp float fy = f.y;
@@ -31,11 +31,11 @@ vec3 sample_history_catmull_rom_5(highp vec2 uv) {
 		highp float tc0y = (tc1.y - 1.0) * params.inv_target_size.y;
 		highp float tc3y = (tc1.y + 2.0) * params.inv_target_size.y;
 		highp float tc12y = (tc1.y + w2y / max(w12y, 1e-5)) * params.inv_target_size.y;
-		vec3 accum =
-				textureLod(u_history, vec2(uv.x, tc12y), 0.0).rgb * w12y +
-				textureLod(u_history, vec2(uv.x, tc0y), 0.0).rgb * w0y +
-				textureLod(u_history, vec2(uv.x, tc3y), 0.0).rgb * w3y;
-		return max(accum, vec3(0.0));
+		vec3 s12 = textureLod(u_history, vec2(uv.x, tc12y), 0.0).rgb;
+		vec3 s0 = textureLod(u_history, vec2(uv.x, tc0y), 0.0).rgb;
+		vec3 s3 = textureLod(u_history, vec2(uv.x, tc3y), 0.0).rgb;
+		vec3 accum = s12 * w12y + s0 * w0y + s3 * w3y;
+		return clamp(accum, max(min(s12, min(s0, s3)), vec3(0.0)), max(s12, max(s0, s3)));
 	}
 	highp vec2 f2 = f * f;
 
@@ -55,11 +55,14 @@ vec3 sample_history_catmull_rom_5(highp vec2 uv) {
 	float wb = w12.x * w3.y;
 	float w_sum = w12.y + w12.x * (1.0 - w12.y);
 
-	vec3 accum =
-			textureLod(u_history, vec2(tc12.x, tc12.y), 0.0).rgb * wc +
-			textureLod(u_history, vec2(tc0.x, tc12.y), 0.0).rgb * wl +
-			textureLod(u_history, vec2(tc3.x, tc12.y), 0.0).rgb * wr +
-			textureLod(u_history, vec2(tc12.x, tc0.y), 0.0).rgb * wt +
-			textureLod(u_history, vec2(tc12.x, tc3.y), 0.0).rgb * wb;
-	return max(accum / max(w_sum, 1e-5), vec3(0.0));
+	vec3 sc = textureLod(u_history, vec2(tc12.x, tc12.y), 0.0).rgb;
+	vec3 sl = textureLod(u_history, vec2(tc0.x, tc12.y), 0.0).rgb;
+	vec3 sr = textureLod(u_history, vec2(tc3.x, tc12.y), 0.0).rgb;
+	vec3 st = textureLod(u_history, vec2(tc12.x, tc0.y), 0.0).rgb;
+	vec3 sb = textureLod(u_history, vec2(tc12.x, tc3.y), 0.0).rgb;
+	vec3 accum = (sc * wc + sl * wl + sr * wr + st * wt + sb * wb) / max(w_sum, 1e-5);
+	// Anti-ringing clamp to the 5-tap convex hull eliminates negative-lobe dark halos on foliage & brick seams.
+	vec3 lo = min(sc, min(min(sl, sr), min(st, sb)));
+	vec3 hi = max(sc, max(max(sl, sr), max(st, sb)));
+	return clamp(accum, max(lo, vec3(0.0)), hi);
 }

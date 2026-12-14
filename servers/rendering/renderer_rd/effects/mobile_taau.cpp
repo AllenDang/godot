@@ -30,6 +30,7 @@
 
 #include "mobile_taau.h"
 
+#include "asr_upscaler.h"
 #include "exposure_histogram.h"
 #include "fsr2_upscaler.h"
 #include "metal_fx.h"
@@ -419,15 +420,17 @@ void MobileTAAU::process(const Ref<RenderSceneBuffersRD> &rb, const RenderSceneD
 	const ViewportPostFX &fx = rb->get_postfx();
 	const bool sgsr2 = fx.upscaler == ViewportPostFX::SGSR2;
 	const bool fsr2 = fx.upscaler == ViewportPostFX::FSR2;
+	const bool asr = fx.upscaler == ViewportPostFX::ASR;
 	if (view->adapter && (view->active_upscaler != fx.upscaler || view->active_profile != fx.profile)) {
 		view->free_data();
 		rb->set_taau_output(StringName());
 		// Free adapter-owned temporal textures so switching between raster TSR/FS and
-		// compute SGSR2/FSR2 at the same resolution recreates textures with matching usage/format.
+		// compute SGSR2/FSR2/ASR at the same resolution recreates textures with matching usage/format.
 		// Preserve reactive, coverage_msaa, and unity which are shared with main pass / histogram.
 		for (const StringName &name : { SNAME("history_0"), SNAME("history_1"), SNAME("prev_depth_vel_0"), SNAME("prev_depth_vel_1"),
 					 SNAME("motion"), SNAME("motion_depth_0"), SNAME("motion_depth_1"), SNAME("mean"), SNAME("sigma"),
 					 SNAME("depth_0"), SNAME("depth_1"), SNAME("resolved"), SNAME("ycocg"), SNAME("activation"),
+					 SNAME("asr_ycocg"), SNAME("asr_motion"), SNAME("luma_depth_0"), SNAME("luma_depth_1"),
 					 SNAME("native_input"), SNAME("native_reactive"), SNAME("native_result"), SNAME("native_radiance"),
 					 SNAME("fsr2_radiance") }) {
 			rb->clear_texture(RB_SCOPE_TEMPORAL, name);
@@ -460,7 +463,9 @@ void MobileTAAU::process(const Ref<RenderSceneBuffersRD> &rb, const RenderSceneD
 		}
 		if (!view->adapter) {
 			view->reconstruct = fx.profile == ViewportPostFX::AAA || fx.upscaler != ViewportPostFX::AUTO;
-			if (sgsr2) {
+			if (asr) {
+				view->adapter = memnew(ASRTemporalUpscaler);
+			} else if (sgsr2) {
 				view->adapter = memnew(SGSR2TemporalUpscaler);
 			} else if (view->reconstruct) {
 				view->adapter = memnew(TSRTemporalAdapter(*kernels));
@@ -484,7 +489,7 @@ void MobileTAAU::process(const Ref<RenderSceneBuffersRD> &rb, const RenderSceneD
 	uint64_t frame = RSG::rasterizer->get_frame_number();
 	static const bool trace = OS::get_singleton()->get_environment("ANGE_POSTFX_TRACE") == "1";
 	if (trace) {
-		print_line(vformat("PostFX resolve frame=%d backend=%s views=%d", frame, view->native ? (fsr2 ? "FSR2" : "MetalFX") : (sgsr2 ? "SGSR2" : (view->reconstruct ? "TSR" : "FS")), views));
+		print_line(vformat("PostFX resolve frame=%d backend=%s views=%d", frame, view->native ? (fsr2 ? "FSR2" : "MetalFX") : (asr ? "ASR" : (sgsr2 ? "SGSR2" : (view->reconstruct ? "TSR" : "FS"))), views));
 	}
 	bool reset = !rb->has_taau_output() || view->camera != scene.camera || view->cut != scene.cut_revision || view->last_frame + 1 != frame;
 	view->last_frame = frame;

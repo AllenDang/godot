@@ -61,7 +61,9 @@ void main() {
 		vec3 y = to_perceptual(ycocg(c));
 		y_taps[i] = y;
 		float r2 = dot(d, d);
-		float sharp = exp(-4.5 * r2) * step(r2, 1.05 * 1.05);
+		// Karis specular-firefly weight suppresses sub-pixel highlight shimmer while staying neutral on uniform surfaces.
+		float karis = 1.0 / (1.0 + 1.5 * max(y.x, 0.0));
+		float sharp = exp(-4.5 * r2) * step(r2, 1.05 * 1.05) * karis;
 		sum += sharp * y;
 		mass += sharp;
 		if (central_tap(tap, base)) {
@@ -85,10 +87,12 @@ void main() {
 	vec2 rm_raw = textureLod(reactive, reactive_uv, 0.0).rg;
 	float coverage = clamp(finite_value(rm_raw.r), 0.0, 1.0);
 	float shading_change = clamp(finite_value(rm_raw.g), 0.0, 1.0);
+	float mat_thin = 0.0;
 	if (params.has_normals != 0u) {
 		ivec2 c_ip = clamp(center, ivec2(0), size - 1);
 		vec4 nr_c = texelFetch(normal_roughness, c_ip, 0);
 		if (nr_c.a > 0.0) {
+			mat_thin = (nr_c.a > 0.25 && nr_c.a < 0.75) ? 1.0 : 0.0;
 			vec3 n_c = unpack_oct_normal(nr_c.xy);
 			vec4 nr_r = texelFetch(normal_roughness, clamp(c_ip + ivec2(1, 0), ivec2(0), size - 1), 0);
 			vec4 nr_d = texelFetch(normal_roughness, clamp(c_ip + ivec2(0, 1), ivec2(0), size - 1), 0);
@@ -110,7 +114,7 @@ void main() {
 		vec3 old = textureLod(prev_depth_vel, old_uv, 0.0).xyz;
 		float error = abs(g.expected_z - old.x) / max(g.expected_z, 0.01);
 		float divergence = length((g.motion - old.yz) * params.target_size);
-		if (error <= 0.035 + 0.08 * (1.0 - g.guard) && divergence <= 2.5) {
+		if (error <= 0.035 + 0.08 * (1.0 - g.guard) + 0.04 * mat_thin && divergence <= 2.5) {
 			confidence = (1.0 - 0.85 * coverage) * (1.0 - 0.55 * shading_change);
 		}
 	}
@@ -130,7 +134,7 @@ void main() {
 			current = inpaint_sum / inpaint_w;
 		}
 	}
-	float thin_lock = thin_feature_lock(y_taps[4], y_taps[3], y_taps[5], y_taps[1], y_taps[7]);
+	float thin_lock = max(thin_feature_lock(y_taps[4], y_taps[3], y_taps[5], y_taps[1], y_taps[7]), mat_thin);
 	float speed = length(g.motion * params.target_size);
 	float gamma = mix(1.35, 0.85, smoothstep(0.0, 1.5, speed)) +
 			0.45 * pow(1.0 - g.roughness, 2.0) * step(speed, 0.5) +
