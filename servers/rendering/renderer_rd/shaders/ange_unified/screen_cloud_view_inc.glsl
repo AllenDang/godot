@@ -4,7 +4,7 @@ layout(std140, set = 0, binding = 8) uniform CloudView {
 	mat4 prev_view_proj;
 	vec4 drift; // wind displacement in metres, history valid
 	vec4 spectral; // AP extinction ratios, start in metres
-	vec4 settings; // HDR multiplier, AP ready, high tier, frame
+	vec4 settings; // HDR multiplier, AP ready, quality tier, frame
 	vec4 previous_eye;
 } view;
 

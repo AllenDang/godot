@@ -11,9 +11,11 @@ void main() {
 #VERSION_DEFINES
 #include "screen_cloud_view_inc.glsl"
 layout(set = 0, binding = 0) uniform sampler2D filtered;
+#ifndef NATIVE_CLOUD
 layout(set = 0, binding = 1) uniform sampler2D distances;
+#endif
 layout(set = 0, binding = 2) uniform sampler2D depth_tex;
-#ifdef CLOUD_BOW
+#ifdef NATIVE_CLOUD
 #include "../cloud_params_inc.glsl"
 #include "../weather_light_inc.glsl"
 layout(set = 0, binding = 3) uniform sampler2D weather_probe;
@@ -22,12 +24,18 @@ layout(location = 0) out vec4 cloud;
 
 void main() {
 	ivec2 pixel = ivec2(gl_FragCoord.xy);
+#ifdef NATIVE_CLOUD
+	cloud = texelFetch(filtered, pixel, 0);
+	if (p.rain_virga_params.w <= 0.0) return;
+#endif
 	vec2 size = vec2(textureSize(depth_tex,0));
 	vec2 uv = gl_FragCoord.xy / size;
 	vec3 eye, ray;
 	camera_ray(uv,eye,ray);
 	float z = texelFetch(depth_tex,pixel,0).r;
 	float scene = scene_distance(uv,z,eye);
+#ifndef NATIVE_CLOUD
+	// Only local fog still needs a depth-aware spatial expansion.
 	vec4 sum = vec4(0);
 	float weights = 0.0;
 	for (int y=-1; y<=1; ++y) for (int x=-1; x<=1; ++x) {
@@ -42,10 +50,10 @@ void main() {
 	}
 	// Blend ONE, SRC_ALPHA keeps the resolved scene in the attachment.
 	cloud = weights > 1e-5 ? sum/weights : vec4(0,0,0,1);
-#ifdef CLOUD_BOW
+#else
 	// Sky pixels already carry the bow. Keep foreground geometry and cloud
 	// radiance in front of both the spectral scatter and the dark band.
-	if (z > 0.0 && scene > 600.0 && p.rain_virga_params.w > 0.0) {
+	if (z > 0.0 && scene > 600.0) {
 		float moisture = p.rain_virga_params.w * texelFetch(weather_probe, ivec2(0), 0).a;
 		vec4 bow = solar_bows(ray, p.sun.xyz, moisture * smoothstep(600.0, 3200.0, scene));
 		cloud.rgb += cloud.a * bow.rgb * view.settings.x;

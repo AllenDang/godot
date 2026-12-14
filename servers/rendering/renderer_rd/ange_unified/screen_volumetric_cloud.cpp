@@ -19,6 +19,7 @@ void ScreenVolumetricCloud::render(const RenderDataRD *data, History &history, R
 	const auto cfg = RendererEnvironmentStorage::get_singleton()->environment_get_cloud_plate(data->environment);
 	auto *ap = RendererRD::AerialPerspective::get_singleton();
 	const Vector4 spectral = ap->get_extinction_and_start(data->environment);
+	const auto &maps = ap->get_height_maps();
 	auto bind = [&](RID shader, RID current, RID meta, const RD::Uniform &params, RID nearest) {
 		using HalfRes::sampled;
 		return UniformSetCacheRD::get_singleton()->get_cache(shader, 0,
@@ -28,10 +29,12 @@ void ScreenVolumetricCloud::render(const RenderDataRD *data, History &history, R
 			sampled(5, field.clamp, field.transmittance), sampled(6, nearest, depth),
 			RD::Uniform(RD::UNIFORM_TYPE_UNIFORM_BUFFER, 7, field.params), params,
 			sampled(9, field.clamp, ap->get_texture(0)), RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 10, meta),
-			sampled(11, nearest, field.probe));
+			sampled(11, nearest, field.probe),
+			sampled(12, field.clamp, maps.terrain.is_valid() ? maps.terrain : field.weather),
+			sampled(13, field.clamp, maps.horizon.is_valid() ? maps.horizon : field.weather));
 	};
-	if (field.flash_changed) history.environment = RID();
+	if (field.reset_history) history.environment = RID();
 	programs->render(data, history, depth, framebuffer, multiplier, frame, SNAME("screen_cloud"),
 			"ScreenVolumetricCloud/begin", "ScreenVolumetricCloud/end", Vector2(field.drift.x, field.drift.y),
-			spectral, ap->get_parameters().x, cfg.wind.w >= 2, nullptr, 0, bind);
+			spectral, ap->get_parameters().x, int(cfg.wind.w), &maps.relief, sizeof(maps.relief), bind);
 }

@@ -13,7 +13,7 @@ struct Field {
 	RID params, base, erosion, weather, sky, transmittance, repeat, clamp;
 	Vector4 drift;
 	RID probe;
-	bool flash_changed = false;
+	bool reset_history = false;
 };
 const Field &field(RID env);
 RID weather_probe(RID env);

@@ -3,6 +3,7 @@
 #version 450
 #VERSION_DEFINES
 
+#define CLOUD_TERRAIN
 #include "../cloud_density_inc.glsl"
 #include "../cloud_weather_inc.glsl"
 #include "../environment/unified_air_transport_inc.glsl"
@@ -63,22 +64,28 @@ void main() {
 	if (any(greaterThanEqual(id, imageSize(radiance)))) return;
 	ivec2 size = textureSize(depth_tex, 0);
 	int frame = int(view.settings.w);
-	// Interleave the near and far representatives on discontinuities.
-	// A flat footprint cycles all four centres over four frames.
-	float nearest = -1.0, farthest = 2.0;
-	ivec2 near_px, far_px;
-	for (int i = 0; i < 4; ++i) {
-		int j = (i + frame) & 3;
-		ivec2 px = min(id * 2 + ivec2(j & 1, j >> 1), size - 1);
-		float z = texelFetch(depth_tex, px, 0).r;
-		if (z < farthest) { farthest = z; far_px = px; }
-		if (z > nearest) { nearest = z; near_px = px; }
+	const ivec2 bayer[4] = ivec2[4](ivec2(0), ivec2(1), ivec2(1, 0), ivec2(0, 1));
+	ivec2 full_px = min(id * 2 + bayer[frame & 3], size - 1);
+	float z = texelFetch(depth_tex, full_px, 0).r;
+	// Alternate foreground and background only on discontinuities. Start
+	// with the Bayer centre so ties still cycle through the actual pixels.
+	float nearest = z, farthest = z;
+	ivec2 near_px = full_px, far_px = full_px;
+	for (int i = 1; i < 4; ++i) {
+		ivec2 px = min(id * 2 + bayer[(frame + i) & 3], size - 1);
+		float depth = texelFetch(depth_tex, px, 0).r;
+		if (depth < farthest) { farthest = depth; far_px = px; }
+		if (depth > nearest) { nearest = depth; near_px = px; }
 	}
-	bool foreground = ((id.x + id.y + frame) & 1) == 0;
-	vec2 uv = (vec2(foreground ? near_px : far_px) + 0.5) / vec2(size);
+	if (nearest - farthest > 0.03 * nearest) {
+		bool foreground = ((id.x + id.y + frame) & 1) == 0;
+		full_px = foreground ? near_px : far_px;
+		z = foreground ? nearest : farthest;
+	}
+	vec2 uv = (vec2(full_px) + 0.5) / vec2(size);
 	vec3 eye, ray;
 	camera_ray(uv, eye, ray);
-	float scene = scene_distance(uv, foreground ? nearest : farthest, eye);
+	float scene = scene_distance(uv, z, eye);
 	vec3 offset = eye * 0.001 - p.eye.xyz;
 	vec3 radial = offset + vec3(0, p.eye.y, 0);
 	vec2 inner = cloud_sphere(radial, ray, p.eye.w, p.shell.x);
@@ -99,27 +106,46 @@ void main() {
 		vec3 moon = lunar_incident(mid, 1.0 - solar);
 		vec3 light = dot(sun,sun) >= dot(moon,moon) ? p.sun.xyz : p.moon.xyz;
 		vec3 ambient = cloud_ambient(ray);
-		vec3 phase_s = scattering(dot(ray,p.sun.xyz)), phase_m = scattering(dot(ray,p.moon.xyz));
+		vec4 phase_s = scattering(dot(ray,p.sun.xyz)), phase_m = scattering(dot(ray,p.moon.xyz));
 		vec3 bounce = p.ground.rgb * (ambient + (sun + moon) * max(0.0, light.y) / PI) * 0.48;
-		bool high = view.settings.z > 0.0;
+		bool high = view.settings.z >= 2.0;
+		bool ultra = view.settings.z >= 3.0;
 		// A grazing ray can leave the shell through its inner wall and
 		// enter again. March only the occupied intervals, in front-to-back order.
 		for (int segment = 0; segment < 2; ++segment) {
 			float end = inner.x > start && inner.y > inner.x ? min(stop,inner.x) : stop;
-			float fine = (end-start) / (high ? 48.0 : 28.0);
-			float coarse = (end-start) / (high ? 32.0 : 20.0);
-			for (int i = 0; i < (high ? 48 : 28) && start < end && T > 0.008; ++i) {
-				float ds = min(fine, end-start);
-				float t = start + ds * (0.1 + 0.8 * fract(seed + float(i)*0.754878));
-				vec3 pos = offset + ray*t;
+			float coarse = (end - start) / (ultra ? 32.0 : (high ? 22.0 : 16.0));
+			float fine = min(coarse * 0.5, ultra ? 0.016 : (high ? 0.026 : 0.042));
+			float boundary = -1.0;
+			int budget = ultra ? 56 : (high ? 38 : 26);
+			for (int i = 0; i < budget && start < end && T >= 0.01; ++i) {
 				Deck deck;
 				float h;
+				if (boundary < 0.0) {
+					vec3 coord;
+					float probe = min(end, start + 0.5 * coarse);
+					if (base_shape_only(offset + ray * probe, deck, h, coord) <= 0.0) {
+						start += coarse;
+						continue;
+					}
+					// Back up half a coarse stride from the occupied midpoint.
+					boundary = probe - 0.5 * coarse;
+				}
+				float interior = max(coarse, (end - start) / float(budget - i));
+				float stride = mix(fine, interior, smoothstep(0.15, 0.30, start - boundary));
+				float ds = min(end - start, stride);
+				float t = start + ds * (0.15 + 0.7 * fract(seed + float(i) * 0.754878));
+				vec3 pos = offset + ray * t;
 				float rho = density_at(pos, deck, h);
-				if (rho <= 0.0) { start += coarse; continue; }
-				float tau = shadow_depth(pos,light,true,deck);
-				vec3 beer = cloud_orders(tau);
-				float powder = 1.0 - exp(-2.0 * (tau + rho*ds*3.8));
-				vec3 multi = (sun * dot(phase_s,beer) + moon * dot(phase_m,beer)) * mix(0.32,1.0,powder);
+				if (rho <= 0.0) {
+					start += ds;
+					if (start - boundary >= 0.30) boundary = -1.0;
+					continue;
+				}
+				float tau = shadow_depth(pos, light, ultra || (high && start - boundary < 0.25), deck);
+				vec4 beer = cloud_orders(tau);
+				float powder = beer_powder(rho, tau);
+				vec3 multi = (sun * dot(phase_s, beer) + moon * dot(phase_m, beer)) * powder;
 				vec3 source = cloud_diffuse(ambient, bounce, h) + multi;
 				source *= 1.0 - 0.42 * deck.rain * (1.0-h);
 				source = storm_scatter(source, bolt, pos, powder, rho, h);
@@ -130,7 +156,7 @@ void main() {
 				T -= w;
 				start += ds;
 			}
-			if (end >= stop || inner.y >= stop || T <= 0.008) break;
+			if (end >= stop || inner.y >= stop || T < 0.01) break;
 			start = inner.y;
 		}
 	}

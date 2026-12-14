@@ -656,6 +656,12 @@ bool AerialPerspective::render_view(const RenderDataRD *p_data, Ref<View> view, 
 	u[5].uniform_type = RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE;
 	if (near_grid) update_height_mips(view->terrain_source, view->terrain_mips, terrain);
 	if (horizon.is_valid()) update_height_mips(view->horizon_source, view->horizon_mips, horizon);
+	auto &maps = view->height_maps;
+	maps.terrain = near_grid ? view->terrain_mips : RID();
+	maps.horizon = horizon.is_valid() ? view->horizon_mips : RID();
+	memcpy(maps.relief.rect, data.terrain_rect, sizeof(maps.relief.rect));
+	memcpy(maps.relief.horizon_rect, data.horizon_rect, sizeof(maps.relief.horizon_rect));
+	memcpy(maps.relief.heights, data.terrain_heights, sizeof(maps.relief.heights));
 	u[5].append_id(sampler);
 	u[5].append_id(near_grid ? view->terrain_mips : TextureStorage::get_singleton()->texture_rd_get_default(TextureStorage::DEFAULT_RD_TEXTURE_BLACK));
 	u[6].binding = 6;
@@ -743,6 +749,11 @@ void AerialPerspective::prepare(const RenderDataRD *p_data) {
 		}
 	}
 }
+const AerialPerspective::HeightMaps &AerialPerspective::get_height_maps() const {
+	static const HeightMaps empty;
+	return current[0].is_valid() && current[0]->state == "READY" ? current[0]->height_maps : empty;
+}
+
 RID AerialPerspective::get_texture(int p_eye) const {
 	if (p_eye >= 0 && p_eye < 2 && current[p_eye].is_valid() && current[p_eye]->state == "READY") {
 		return current[p_eye]->volumes[current[p_eye]->front];

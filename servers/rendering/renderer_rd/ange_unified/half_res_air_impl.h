@@ -33,7 +33,7 @@ struct HalfResAir {
 		RD *rd = RD::get_singleton();
 		march.initialize(Vector<String>({ "" }));
 		temporal.initialize(Vector<String>({ "" }));
-		composite.initialize(Vector<String>({ Clouds ? "#define CLOUD_BOW\n" : "" }));
+		composite.initialize(Vector<String>({ Clouds ? "#define NATIVE_CLOUD\n" : "" }));
 		march_version = march.version_create();
 		temporal_version = temporal.version_create();
 		composite_version = composite.version_create();
@@ -70,21 +70,25 @@ struct HalfResAir {
 	template <typename Bind>
 	void render(const RenderDataRD *data, HalfResAirHistory &history, RID depth, RID framebuffer,
 			float multiplier, uint64_t frame, StringName scope, const char *begin_label, const char *end_label,
-			Vector2 wind, Vector4 spectral, float ap_ready, bool high, const void *push, uint32_t push_bytes, Bind bind) {
+			Vector2 wind, Vector4 spectral, float ap_ready, int quality, const void *push, uint32_t push_bytes, Bind bind) {
 		auto &p = *this;
 		RD *rd = RD::get_singleton();
 		auto *cache = UniformSetCacheRD::get_singleton();
 		const auto &rb = data->render_buffers;
 		const Size2i size = (rb->get_internal_size() + Size2i(1, 1)) / 2;
-		auto target = [&](StringName name, RD::DataFormat format) {
-			return rb->create_texture(scope, name, format, RD::TEXTURE_USAGE_STORAGE_BIT | RD::TEXTURE_USAGE_SAMPLING_BIT, RD::TEXTURE_SAMPLES_1, size);
+		const Size2i history_size = Clouds ? rb->get_internal_size() : size;
+		auto target = [&](StringName name, RD::DataFormat format, Size2i extent) {
+			return rb->create_texture(scope, name, format, RD::TEXTURE_USAGE_STORAGE_BIT | RD::TEXTURE_USAGE_SAMPLING_BIT, RD::TEXTURE_SAMPLES_1, extent);
 		};
 		const auto color = RD::DATA_FORMAT_R16G16B16A16_SFLOAT;
-		const auto meta = RD::DATA_FORMAT_R32G32B32A32_SFLOAT;
-		const RID current = target(SNAME("current"), color);
-		const RID filtered[] = { target(SNAME("even"), color), target(SNAME("odd"), color) };
-		const RID distances[] = { target(SNAME("depth_even"), meta), target(SNAME("depth_odd"), meta) };
+		// Fog keeps its half-size sample UVs. Native cloud history only needs
+		// scene and optical distances, since the pixel centre is implicit.
+		const auto meta = Clouds ? RD::DATA_FORMAT_R32G32_SFLOAT : RD::DATA_FORMAT_R32G32B32A32_SFLOAT;
+		const RID current = target(SNAME("current"), color, size);
+		const RID filtered[] = { target(SNAME("even"), color, history_size), target(SNAME("odd"), color, history_size) };
+		const RID distances[] = { target(SNAME("depth_even"), meta, history_size), target(SNAME("depth_odd"), meta, history_size) };
 		const unsigned front = frame & 1;
+		const RID samples = Clouds ? target(SNAME("samples"), RD::DATA_FORMAT_R32G32B32A32_SFLOAT, size) : distances[front];
 		const Transform3D camera = data->scene_data->cam_transform;
 		const Projection projection = data->scene_data->get_cam_projection();
 		using M = RendererRD::MaterialStorage;
@@ -101,39 +105,43 @@ struct HalfResAir {
 		view.drift[3] = history.environment == data->environment && history.frame + 1 == frame;
 		view.settings[0] = multiplier;
 		view.settings[1] = ap_ready;
-		view.settings[2] = high;
+		view.settings[2] = quality;
 		view.settings[3] = frame % 256;
 		rd->buffer_update(p.params, 0, sizeof(view), &view);
 		const RD::Uniform params(RD::UNIFORM_TYPE_UNIFORM_BUFFER, 8, p.params);
-		RID march_set = bind(p.march.version_get_shader(p.march_version, 0), current, distances[front], params, p.nearest);
-		RID temporal_set = cache->get_cache(p.temporal.version_get_shader(p.temporal_version, 0), 0,
-				RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 0, filtered[front]), sampled(1, p.nearest, current),
-				sampled(2, p.nearest, distances[front]), sampled(3, p.nearest, filtered[front ^ 1]),
-				sampled(4, p.nearest, distances[front ^ 1]), params);
+		RID march_set = bind(p.march.version_get_shader(p.march_version, 0), current, samples, params, p.nearest);
+		auto reconstruct = [&](const auto &...extra) {
+			return cache->get_cache(p.temporal.version_get_shader(p.temporal_version, 0), 0,
+					RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 0, filtered[front]), sampled(1, p.nearest, current),
+					sampled(2, p.nearest, samples), sampled(3, p.nearest, filtered[front ^ 1]),
+					sampled(4, p.nearest, distances[front ^ 1]), params, extra...);
+		};
 		auto compose = [&](const auto &...extra) {
 			return cache->get_cache(p.composite.version_get_shader(p.composite_version, 0), 0,
-					sampled(0, p.nearest, filtered[front]), sampled(1, p.nearest, distances[front]), sampled(2, p.nearest, depth), params, extra...);
+					sampled(0, p.nearest, filtered[front]), sampled(2, p.nearest, depth), params, extra...);
 		};
-		RID composite_set;
+		RID composite_set, temporal_set;
 		if constexpr (Clouds) {
 			const auto &field = HemioctCloudCache::field(data->environment);
+			temporal_set = reconstruct(sampled(5, p.nearest, depth), RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 6, distances[front]));
 			composite_set = compose(sampled(3, p.nearest, field.probe), RD::Uniform(RD::UNIFORM_TYPE_UNIFORM_BUFFER, 7, field.params));
 		} else {
-			composite_set = compose();
+			temporal_set = reconstruct();
+			composite_set = compose(sampled(1, p.nearest, distances[front]));
 		}
 		RID pipe = p.blend_pipeline(rd->framebuffer_get_format(framebuffer));
 		static const bool profile = OS::get_singleton()->get_environment("ANGE_GPU_PASS_PROFILE") == "1";
 		if (profile) rd->capture_timestamp(begin_label);
-		auto dispatch = [&](RID pipeline, RID set, const void *constants, uint32_t bytes) {
+		auto dispatch = [&](RID pipeline, RID set, Size2i extent, const void *constants, uint32_t bytes) {
 			auto list = rd->compute_list_begin();
 			rd->compute_list_bind_compute_pipeline(list, pipeline);
 			rd->compute_list_bind_uniform_set(list, set, 0);
 			if (bytes) rd->compute_list_set_push_constant(list, constants, bytes);
-			rd->compute_list_dispatch_threads(list, size.x, size.y, 1);
+			rd->compute_list_dispatch_threads(list, extent.x, extent.y, 1);
 			rd->compute_list_end();
 		};
-		dispatch(p.march_pipe, march_set, push, push_bytes);
-		dispatch(p.temporal_pipe, temporal_set, nullptr, 0);
+		dispatch(p.march_pipe, march_set, size, push, push_bytes);
+		dispatch(p.temporal_pipe, temporal_set, history_size, nullptr, 0);
 		auto draw = rd->draw_list_begin(framebuffer, RD::DRAW_DEFAULT_ALL, {}, 1.f, 0, data->render_region);
 		rd->draw_list_bind_render_pipeline(draw, pipe);
 		rd->draw_list_bind_uniform_set(draw, composite_set, 0);

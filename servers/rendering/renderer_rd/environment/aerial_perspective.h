@@ -45,12 +45,21 @@ namespace RendererRD {
 // and deferred destruction; no CPU readback or host fence is used as readiness.
 class AerialPerspective {
 public:
+	struct HeightMaps {
+		RID terrain, horizon;
+		struct {
+			float rect[4] = {}, horizon_rect[4] = {}, heights[4] = {};
+		} relief;
+	};
+	const HeightMaps &get_height_maps() const;
+
 	class View : public RenderBufferCustomDataRD {
 		GDCLASS(View, RenderBufferCustomDataRD);
 
 	public:
 		int width = 32;
 		RID volumes[2];
+		HeightMaps height_maps;
 		RID terrain_source, terrain_mips, horizon_source, horizon_mips;
 		RID uniform_buffers[6];
 		int uniform_cursor = 0;

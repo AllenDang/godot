@@ -22,7 +22,8 @@ struct Cache {
 	Vector2 deck;
 	uint32_t shadow_size = 0;
 	bool atmospheric = false;
-	Vector2 wind;
+	Vector2 wind, shadow_wind;
+	uint64_t shadow_frame = 0;
 	unsigned front = 0;
 	uint32_t size = 0;
 	Vector4 shape;
@@ -174,9 +175,12 @@ void update(RID env, const Transform3D &camera, const Vector3 &sun, const Color 
 		c.params = rd->uniform_buffer_create(sizeof(pc));
 		c.size = size;
 	}
-	constexpr int period = 4;
+	constexpr int period = 8;
 	static const uint8_t bayer4[16] = { 0, 10, 2, 8, 5, 15, 7, 13, 1, 11, 3, 9, 4, 14, 6, 12 };
-	const unsigned index = bayer4[c.phase % 16];
+	// Interleave the four subpixels of the 8x8 sweep for each 4x4 phase.
+	static const uint8_t quadrant[] = { 0, 1, 9, 8 };
+	const unsigned cell = bayer4[c.phase / 4];
+	const unsigned index = (cell % 4) * 2 + (cell / 4) * 16 + quadrant[c.phase % 4];
 	const auto art = storage->environment_get_sky_art(env);
 	const Vector3 extinction = physical->cloud_air_extinction(sky, MAX(0.f, (eye.y + cfg.shape.x) * .0005f));
 	for (int i = 0; i < 3; ++i) {
@@ -239,6 +243,9 @@ void update(RID env, const Transform3D &camera, const Vector3 &sun, const Color 
 	pc.sweep[1] = warm ? 0 : index % period;
 	pc.sweep[2] = warm ? 0 : index / period;
 	pc.sweep[3] = c.generation % 256;
+	// Never reuse an optical map under a different light projection.
+	bool refresh_shadow = update_weather || c.deck != cfg.deck || c.shape != cfg.shape ||
+			c.weather != cfg.texture || c.sun != sun || dt < 0 || dt > 1;
 	c.eye = eye;
 	c.deck = cfg.deck;
 	c.sun = sun;
@@ -250,6 +257,7 @@ void update(RID env, const Transform3D &camera, const Vector3 &sun, const Color 
 	c.front ^= 1;
 	const uint32_t shadow_size = cfg.wind.w > 0 && cfg.shape.w > 0 && cfg.shape.z > 0 && sun.y > .02f ? (high ? 512 : 256) : 0;
 	if (c.shadow_size != shadow_size) {
+		refresh_shadow = true;
 		if (c.shadow.is_valid()) rd->free_rid(c.shadow);
 		c.shadow = shadow_size ? make_texture(shadow_size, false, RD::DATA_FORMAT_R16G16_SFLOAT) : RID();
 		c.shadow_size = shadow_size;
@@ -266,8 +274,10 @@ void update(RID env, const Transform3D &camera, const Vector3 &sun, const Color 
 		}
 		pc.shadow_t[3] = Math::round(center.dot(t)/pitch) * pitch * .001f;
 		pc.shadow_b[3] = Math::round(center.dot(b)/pitch) * pitch * .001f;
+		const Vector4 origin(sun.y, b.y, .5f - pc.shadow_t[3]*.1f, .5f - pc.shadow_b[3]*.1f);
+		refresh_shadow |= c.origin != origin || (frame - c.shadow_frame >= 2 && (c.wind != c.shadow_wind || fx.x > 0));
 		c.control = Vector4(2, t.x, cfg.shape.w, t.z);
-		c.origin = Vector4(sun.y, b.y, .5f - pc.shadow_t[3]*.1f, .5f - pc.shadow_b[3]*.1f);
+		c.origin = origin;
 	}
 	rd->buffer_update(c.params, 0, sizeof(pc), &pc);
 	if (update_weather) {
@@ -311,9 +321,11 @@ void update(RID env, const Transform3D &camera, const Vector3 &sun, const Color 
 		rd->compute_list_dispatch(list, 1, 1, 1);
 		rd->compute_list_end();
 	}
-	c.field = { c.params, p.base_shape, p.erosion, envelope, sky_view, trans, p.repeat, p.clamp, Vector4(c.wind.x, c.wind.y, cfg.shape.y, cfg.shape.z), probe, flash_changed };
+	c.field = { c.params, p.base_shape, p.erosion, envelope, sky_view, trans, p.repeat, p.clamp, Vector4(c.wind.x, c.wind.y, cfg.shape.y, cfg.shape.z), probe, warm };
 	static const bool profile = OS::get_singleton()->get_environment("ANGE_GPU_PASS_PROFILE") == "1";
-	if (shadow_size) {
+	if (shadow_size && refresh_shadow) {
+		c.shadow_frame = frame;
+		c.shadow_wind = c.wind;
 		RID output = UniformSetCacheRD::get_singleton()->get_cache(p.shadow.version_get_shader(p.shadow_version, 0), 0,
 				RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 0, c.shadow),
 				sampled(1, p.repeat, p.base_shape), sampled(2, p.repeat, p.erosion), sampled(3, p.repeat, envelope),

@@ -166,10 +166,11 @@ void main() {
 	vec3 ambient = cloud_ambient(dir);
 	ambient += dot(direct, vec3(0.2126, 0.7152, 0.0722)) * vec3(0.018, 0.034, 0.064);
 	vec3 bounce = p.ground.rgb * (ambient + direct * max(0.0, light.y) / PI) * 0.48;
-	vec3 sun_phase = scattering(dot(dir, p.sun.xyz));
-	vec3 moon_phase = scattering(dot(dir, p.moon.xyz));
-	mat3 orders = mat3(sun * sun_phase.x + moon * moon_phase.x,
-			sun * sun_phase.y + moon * moon_phase.y, sun * sun_phase.z + moon * moon_phase.z);
+	vec4 sun_phase = scattering(dot(dir, p.sun.xyz));
+	vec4 moon_phase = scattering(dot(dir, p.moon.xyz));
+	mat4x3 orders = mat4x3(sun * sun_phase.x + moon * moon_phase.x,
+			sun * sun_phase.y + moon * moon_phase.y, sun * sun_phase.z + moon * moon_phase.z,
+			sun * sun_phase.w + moon * moon_phase.w);
 	float T = 1.0, weighted_distance = 0.0;
 	vec3 L = vec3(0.0);
 	if (end > begin) {
@@ -194,8 +195,8 @@ void main() {
 				continue;
 			}
 			float tau = shadow_depth(pos, light, high, deck);
-			float powder = 1.0 - 0.82 * exp(-2.5 * rho);
-			vec3 beer_octaves = cloud_orders(tau);
+			float powder = beer_powder(rho, tau);
+			vec4 beer_octaves = cloud_orders(tau);
 			vec3 multi = (orders * beer_octaves) * powder;
 			vec3 source = (cloud_diffuse(ambient, bounce, h) + multi) * (1.0 - 0.42*deck.rain*(1.0-h));
 			source = storm_scatter(source, bolt, pos, powder, rho, h);

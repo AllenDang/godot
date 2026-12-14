@@ -416,9 +416,16 @@ void main() {
 		if (d > 0.0 && altitude < 9.8 && height_fog_world_ray.y > 0.0) {
 			vec2 world = height_fog_origin.xz * 0.001 + d * height_fog_world_ray.xz;
 			float tau = cirrus(world,sky_scene_data.cirrus_drift) * min(2.0,d*0.075);
-			vec3 upper = color;
-			if (sky_scene_data.directional_light_count > 0u)
-				upper += directional_lights.data[0].color_size.rgb * directional_lights.data[0].direction_energy.w * 0.35;
+			vec3 upper = color * 0.88;
+			if (sky_scene_data.directional_light_count > 0u) {
+				vec3 sun = sky_scene_data.solar_direction.xyz;
+				float mu = clamp(dot(height_fog_world_ray, sun), -1.0, 1.0);
+				float phase = 0.04 / pow(1.49 - 1.4 * mu, 1.5);
+				float dusk = 1.0 - smoothstep(0.02, 0.28, sun.y);
+				vec3 tint = mix(vec3(1.0), vec3(1.26, 0.65, 0.41), dusk);
+				vec3 light = directional_lights.data[0].color_size.rgb * directional_lights.data[0].direction_energy.w;
+				upper += light * tint * (0.32 + phase) * smoothstep(-0.065, 0.0, sun.y);
+			}
 			color = mix(upper,color,exp(-tau));
 		}
 	} else

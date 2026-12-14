@@ -54,14 +54,14 @@ struct Deck {
 };
 
 float shape(vec3 coord, float h, Deck deck) {
-	float profile = smoothstep(0.0, mix(0.24, 0.10, deck.type), h) *
+	float profile = smoothstep(0.0, mix(0.10, 0.055, deck.type), h) *
 			(1.0 - smoothstep(mix(0.43, 0.68, deck.type), 1.0, h));
 	float anvil = deck.type * deck.type * smoothstep(0.54, 0.82, h);
 	vec4 noise = textureLod(base_shape_tex, coord * (19.0 / 128.0), 0.0);
 	float worley_fbm = dot(noise.gba, OCTAVES);
 	// Nubis remap from [worley_fbm - 1, 1] into [0, 1].
 	float pw = 1.0 - (1.0 - noise.r) / (2.0 - worley_fbm);
-	return clamp((pw + deck.coverage * 0.64 + anvil * 0.16 - 0.99) * 2.7, 0.0, 1.0) * profile;
+	return clamp((pw + deck.coverage * 0.64 + anvil * 0.16 - 0.99) * 3.15, 0.0, 1.0) * profile;
 }
 
 vec3 deck_coord(vec3 pos, out float h) {
@@ -71,10 +71,27 @@ vec3 deck_coord(vec3 pos, out float h) {
 	return vec3(pos.x, altitude, pos.z);
 }
 
-// Use a single shape classification at the fine sample location. The
-// advected curl displaces the erosion coordinates only at cloud edges.
-float density_at(vec3 pos, out Deck deck, out float h) {
-	vec3 coord = deck_coord(pos, h);
+#ifdef CLOUD_TERRAIN
+layout(set = 0, binding = 12) uniform sampler2D terrain_max_height;
+layout(set = 0, binding = 13) uniform sampler2D horizon_max_height;
+layout(push_constant, std430) uniform Relief {
+	vec4 rect, horizon_rect, heights;
+} relief;
+
+float ridge_height(vec2 world) {
+	vec2 uv = (world - relief.rect.xy) * relief.rect.zw;
+	if (relief.rect.z > 0.0 && all(lessThanEqual(abs(uv - 0.5), vec2(0.5))))
+		return relief.heights.x + textureLod(terrain_max_height, uv, 2.0).r * relief.heights.y;
+	uv = (world - relief.horizon_rect.xy) * relief.horizon_rect.zw;
+	if (relief.heights.w > 0.0 && all(lessThanEqual(abs(uv - 0.5), vec2(0.5))))
+		return textureLod(horizon_max_height, uv, 1.0).r * relief.heights.w;
+	return 0.0;
+}
+#endif
+
+// An upper bound before subtractive erosion. Empty steps skip all curl taps.
+float base_shape_only(vec3 pos, out Deck deck, out float h, out vec3 coord) {
+	coord = deck_coord(pos, h);
 	vec4 weather = textureLod(weather_tex, coord.xz / 64.0, 0.0);
 	if (p.ground.w > 0.0) {
 		// Existing authored maps use the original envelope encoding.
@@ -89,11 +106,37 @@ float density_at(vec3 pos, out Deck deck, out float h) {
 		deck.inv_span = 1.0 / (0.44 + 0.34*weather.g + 0.22*weather.a);
 		deck.rain = weather.b;
 	}
+	// Shallow decks roll with the advected field. Keep the floor inside
+	// the spherical interval and vary the crest height independently.
+	float sea = 1.0 - smoothstep(0.28, 0.75, p.shell.y);
+	if (sea > 0.0) {
+		float wave = textureLod(base_shape_tex, vec3(coord.xz * vec2(0.22, 0.46), 0.3), 0.0).r;
+		deck.bottom += sea * (0.18 * wave);
+		deck.inv_span = mix(deck.inv_span, 1.0 / (0.30 + 0.52 * wave), sea);
+		deck.coverage = min(1.0, deck.coverage + sea * 0.22 * wave);
+	}
+#ifdef CLOUD_TERRAIN
+	vec2 world = (pos.xz + p.eye.xz) * 1000.0;
+	float ridge = ridge_height(world);
+	if (ridge > 0.0) {
+		vec2 wind = p.wind.zw / max(length(p.wind.zw), 0.01);
+		float rise = ridge - ridge_height(world - wind * 320.0);
+		float lift = smoothstep(-550.0, 250.0, ridge - 1000.0 * p.shell.x);
+		deck.bottom += lift * 0.14;
+		deck.coverage = min(1.0, deck.coverage + lift * (0.07 + 0.24 * smoothstep(0.0, 220.0, rise)));
+	}
+#endif
+	deck.inv_span = max(deck.inv_span, 1.0 / (1.0 - deck.bottom));
 	h = (h - deck.bottom) * deck.inv_span;
 	if (p.shell.z <= 0.0 || deck.coverage <= 0.0 || h <= 0.0 || h >= 1.0) return 0.0;
 	deck.type = weather.g;
 	deck.gain = (1.0 + 0.65 * weather.a) * p.shell.w;
-	float cloud = shape(coord, h, deck);
+	return shape(coord, h, deck);
+}
+
+float density_at(vec3 pos, out Deck deck, out float h) {
+	vec3 coord;
+	float cloud = base_shape_only(pos, deck, h, coord);
 	if (cloud <= 0.0) return 0.0;
 	float storm = p.rain_virga_params.y;
 	vec3 q = coord*0.5;
@@ -102,11 +145,11 @@ float density_at(vec3 pos, out Deck deck, out float h) {
 	vec3 dz = dx.zyx;
 	vec2 curl = vec2(textureLod(erosion_tex,q+dz,0.0).a - textureLod(erosion_tex,q-dz,0.0).a,
 			textureLod(erosion_tex,q-dx,0.0).a - textureLod(erosion_tex,q+dx,0.0).a);
-	coord.xz += curl * (0.16 + 0.09 * h) * (1.0 + 0.9 * storm);
+	coord.xz += curl * (0.11 + 0.32 * h * h) * (1.0 + 0.9 * storm);
 	float fbm = dot(textureLod(erosion_tex, coord * 2.0, 0.0).rgb, OCTAVES);
 	float wisps = mix(fbm, 1.0 - fbm, smoothstep(0.05, 0.55, h));
 	// Carve the silhouette more strongly than the dense core.
-	float bite = mix(0.44, 0.68, smoothstep(0.12, 0.64, h));
+	float bite = mix(0.35, 0.79, smoothstep(0.12, 0.64, h));
 	return clamp((cloud - bite * wisps * (1.0 - cloud)) * 1.16, 0.0, 1.0) * deck.gain;
 }
 
@@ -146,9 +189,13 @@ float hg(float mu, float g) {
 }
 
 // Higher orders redistribute some light into the optically thick interior.
-vec3 cloud_orders(float tau) {
-	vec3 beer = exp(-tau * vec3(1.0, 0.5, 0.25));
-	return mix(beer, vec3(1.0), vec3(0.0, 0.055, 0.16));
+vec4 cloud_orders(float tau) {
+	return exp(-tau * vec4(1.0, 0.45, 0.2025, 0.091125));
+}
+
+float beer_powder(float rho, float tau) {
+	// Bounded escape factor: preserve exposed rims, deepen recessed edges.
+	return 1.0 - 0.68 * exp(-2.5 * rho) * (1.0 - exp(-tau));
 }
 
 vec3 lunar_incident(float altitude, float night) {
@@ -167,16 +214,17 @@ vec3 cloud_ambient(vec3 ray) {
 
 vec3 cloud_diffuse(vec3 ambient, vec3 bounce, float h) {
 	float base = 1.0 - smoothstep(0.0, 0.85, h);
-	return ambient * mix(vec3(1.05), vec3(0.52, 0.53, 0.62), base) + bounce * (1.0 - h);
+	return ambient * mix(vec3(1.14, 1.06, 0.98), vec3(0.32, 0.39, 0.61), base) + bounce * (1.0 - h);
 }
 
-vec3 scattering(float mu) {
-	vec3 phase;
+vec4 scattering(float mu) {
+	vec4 phase;
 	float a = 1.0, c = 1.0;
-	for (int i = 0; i < 3; ++i) {
-		phase[i] = a * mix(hg(mu, -0.30 * c), hg(mu, 0.82 * c), 0.79) / (4.0 * PI);
-		a *= 0.55;
-		c *= 0.70;
+	for (int i = 0; i < 4; ++i) {
+		phase[i] = a * mix(hg(mu, -0.35 * c), hg(mu, 0.82 * c), 0.79) / (4.0 * PI);
+		a *= 0.52;
+		c *= 0.55;
 	}
-	return phase;
+	// Normalize the four HG weights so their angular integral stays one.
+	return phase / (1.0 + 0.52 + 0.2704 + 0.140608);
 }
