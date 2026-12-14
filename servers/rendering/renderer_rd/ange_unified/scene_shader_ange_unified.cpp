@@ -233,6 +233,7 @@ void SceneShaderAngeUnified::ShaderData::set_code(const String &p_code) {
 	uses_inline_fog |= writes_depth || uses_override_position;
 	uses_screen_texture_mipmaps = gen_code.uses_screen_texture_mipmaps;
 	uses_screen_texture = gen_code.uses_screen_texture;
+	uses_lake = gen_code.defines.has("#define ANGE_LAKE_USED\n");
 	uses_linear_hiz = gen_code.defines.has("#define ANGE_LINEAR_HIZ_USED\n");
 	uses_depth_texture = gen_code.uses_depth_texture || uses_linear_hiz;
 	uses_normal_texture = gen_code.uses_normal_roughness_texture;
@@ -707,6 +708,13 @@ void SceneShaderAngeUnified::init(const String p_defines) {
 		actions.renames["DEPTH"] = "gl_FragDepth";
 		// Opt-in hint_depth_texture alias for transparent materials. Set 1:36
 		// is only read by the contact pass during opaque lighting.
+		actions.usage_defines["ange_lake_displacement"] = "#define ANGE_LAKE_USED\n";
+		actions.renames["ange_lake_displacement"] = "lake_displacement";
+		actions.renames["ange_lake_normal"] = "lake_normal";
+		actions.renames["ange_lake_planar"] = "lake_planar";
+		actions.custom_samplers["ange_lake_displacement"] = "SAMPLER_LINEAR_REPEAT";
+		actions.custom_samplers["ange_lake_normal"] = "SAMPLER_LINEAR_REPEAT";
+		actions.custom_samplers["ange_lake_planar"] = "SAMPLER_LINEAR_CLAMP";
 		actions.renames["ange_linear_hiz"] = "prev_depth_pyramid";
 		actions.custom_samplers["ange_linear_hiz"] = "SAMPLER_NEAREST_WITH_MIPMAPS_CLAMP";
 		actions.usage_defines["ange_linear_hiz"] = "#define ANGE_LINEAR_HIZ_USED\n";

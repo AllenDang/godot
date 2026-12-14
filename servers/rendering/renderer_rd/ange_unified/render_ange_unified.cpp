@@ -179,6 +179,7 @@ void RenderAngeUnified::RenderBufferDataAngeUnified::free_data() {
 	if (render_buffers) {
 		fog_history = {};
 		render_buffers->clear_context(SNAME("near_volumetric"));
+		render_buffers->clear_context(SNAME("ultra_water"));
 		render_buffers->clear_context(SNAME("screen_cloud"));
 		cloud_history = {};
 		render_buffers->clear_context(SNAME("half_res_local_fog"));
@@ -771,6 +772,10 @@ void RenderAngeUnified::_populate_render_pass_uniforms(LocalVector<RD::Uniform> 
 	r_uniforms.push_back(plate);
 	r_uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_TEXTURE, 50, NearVolumetricFog::texture(rb.ptr(), false)));
 	r_uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_TEXTURE, 51, NearVolumetricFog::texture(rb.ptr(), true)));
+	const RID black_water = texture_storage->texture_rd_get_default(RendererRD::TextureStorage::DEFAULT_RD_TEXTURE_BLACK);
+	r_uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_TEXTURE, 52, p_render_list == RENDER_LIST_ALPHA && water_maps.displacement.is_valid() ? water_maps.displacement : black_water));
+	r_uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_TEXTURE, 53, p_render_list == RENDER_LIST_ALPHA && water_maps.normal.is_valid() ? water_maps.normal : black_water));
+	r_uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_TEXTURE, 54, p_render_list == RENDER_LIST_ALPHA && water_maps.planar.is_valid() ? water_maps.planar : black_water));
 
 	for (int eye = 0; eye < 2; eye++) {
 		RD::Uniform ap_tex;
@@ -989,6 +994,9 @@ void RenderAngeUnified::_build_base_render_pass_uset_key(RenderPassUsetKey &r_ke
 
 	r_key.near_volume = NearVolumetricFog::texture(rb.ptr(), false);
 	r_key.near_shafts = NearVolumetricFog::texture(rb.ptr(), true);
+	r_key.water.displacement = p_render_list == RENDER_LIST_ALPHA && water_maps.displacement.is_valid() ? water_maps.displacement : def_2d_black;
+	r_key.water.normal = p_render_list == RENDER_LIST_ALPHA && water_maps.normal.is_valid() ? water_maps.normal : def_2d_black;
+	r_key.water.planar = p_render_list == RENDER_LIST_ALPHA && water_maps.planar.is_valid() ? water_maps.planar : def_2d_black;
 	r_key.cloud_plate = RenderSceneDataRD::cloud_plate_resources(p_render_data ? p_render_data->environment : RID());
 	for (int eye = 0; eye < 2; eye++) {
 		r_key.ap_tex[eye] = p_render_data ? aerial_perspective.get_texture(eye) : def_3d_black;
@@ -1170,6 +1178,9 @@ RID RenderAngeUnified::_resolve_cached_render_pass_uset(const RenderPassUsetKey 
 		rp_uniform_template.push_back(RD::Uniform(RD::UNIFORM_TYPE_TEXTURE, 47, p_key.cloud_plate));
 		rp_uniform_template.push_back(RD::Uniform(RD::UNIFORM_TYPE_TEXTURE, 50, p_key.near_volume));
 		rp_uniform_template.push_back(RD::Uniform(RD::UNIFORM_TYPE_TEXTURE, 51, p_key.near_shafts));
+		rp_uniform_template.push_back(RD::Uniform(RD::UNIFORM_TYPE_TEXTURE, 52, p_key.water.displacement));
+		rp_uniform_template.push_back(RD::Uniform(RD::UNIFORM_TYPE_TEXTURE, 53, p_key.water.normal));
+		rp_uniform_template.push_back(RD::Uniform(RD::UNIFORM_TYPE_TEXTURE, 54, p_key.water.planar));
 		rp_uniform_template_initialized = true;
 	} else {
 		uint32_t idx = 0;
@@ -1222,6 +1233,9 @@ RID RenderAngeUnified::_resolve_cached_render_pass_uset(const RenderPassUsetKey 
 		rp_uniform_template[idx++] = RD::Uniform(RD::UNIFORM_TYPE_TEXTURE, 47, p_key.cloud_plate);
 		rp_uniform_template[idx++] = RD::Uniform(RD::UNIFORM_TYPE_TEXTURE, 50, p_key.near_volume);
 		rp_uniform_template[idx++] = RD::Uniform(RD::UNIFORM_TYPE_TEXTURE, 51, p_key.near_shafts);
+		rp_uniform_template[idx++] = RD::Uniform(RD::UNIFORM_TYPE_TEXTURE, 52, p_key.water.displacement);
+		rp_uniform_template[idx++] = RD::Uniform(RD::UNIFORM_TYPE_TEXTURE, 53, p_key.water.normal);
+		rp_uniform_template[idx++] = RD::Uniform(RD::UNIFORM_TYPE_TEXTURE, 54, p_key.water.planar);
 	}
 
 	RID uset = UniformSetCacheRD::get_singleton()->get_cache_vec(p_key.shader_rd, RENDER_PASS_UNIFORM_SET, rp_uniform_template);
@@ -2608,6 +2622,12 @@ void RenderAngeUnified::_render_scene(RenderDataRD *p_render_data, const Color &
 		}
 	}
 	transparent_hiz = RID();
+	water_maps = {};
+	if (ultra && separate_transparents && has_alpha && scene_state.used_lake && !is_multiview) {
+		water_maps = water_fft.render(p_render_data, scene_state.lake_bounds, time);
+	} else if (rb->has_texture(SNAME("ultra_water"), SNAME("spectrum"))) {
+		rb->clear_context(SNAME("ultra_water"));
+	}
 	if (separate_transparents && has_alpha && scene_state.used_linear_hiz && !is_multiview) {
 		transparent_hiz = hybrid_gi.prepare_transparent_depth(rb, rb_data->screen_history,
 				rb->get_texture_slice(RB_SCOPE_BUFFERS, RB_TEX_BACK_DEPTH, 0, 0), p_render_data->scene_data->get_cam_projection());
@@ -3342,6 +3362,7 @@ void RenderAngeUnified::_fill_render_list(RenderListType p_render_list, const Re
 		scene_state.used_screen_texture = false;
 		scene_state.used_depth_texture = false;
 		scene_state.used_linear_hiz = false;
+		scene_state.used_lake = false;
 		scene_state.used_lightmap = false;
 		scene_state.used_opaque_stencil = false;
 		scene_state.has_dynamic_opaque_motion = false;
@@ -3527,6 +3548,12 @@ void RenderAngeUnified::_fill_render_list(RenderListType p_render_list, const Re
 				if (surf->flags & GeometryInstanceSurfaceDataCache::FLAG_USES_DEPTH_TEXTURE) {
 					scene_state.used_depth_texture = true;
 					scene_state.used_linear_hiz |= (surf->flags & GeometryInstanceSurfaceDataCache::FLAG_USES_LINEAR_HIZ) != 0;
+					if (surf->shader->uses_lake && inst->data->base_type == RSE::INSTANCE_MESH) {
+						// The generated mesh bakes the water elevation into its vertices.
+						// Use the raw bounds before the symmetric wave culling margin.
+						scene_state.used_lake = true;
+						scene_state.lake_bounds = inst->transform.xform(mesh_storage->mesh_get_aabb(inst->data->base));
+					}
 				}
 			} else if (p_pass_mode == PASS_MODE_SHADOW || p_pass_mode == PASS_MODE_SHADOW_DP) {
 				if (surf->flags & GeometryInstanceSurfaceDataCache::FLAG_PASS_SHADOW) {

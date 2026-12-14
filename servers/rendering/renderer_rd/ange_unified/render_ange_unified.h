@@ -38,6 +38,7 @@
 #include "half_res_local_fog.h"
 #include "world_volumetric_shafts.h"
 #include "servers/rendering/renderer_rd/ange_unified/near_volumetric_fog.h"
+#include "servers/rendering/renderer_rd/ange_unified/water_fft.h"
 #include "servers/rendering/renderer_rd/ange_unified/screen_volumetric_cloud.h"
 #include "servers/rendering/renderer_rd/ange_unified/realtime_hybrid_gi.h"
 #include "servers/rendering/renderer_rd/ange_unified/scene_shader_ange_unified.h"
@@ -182,6 +183,8 @@ private:
 	ScreenGITextures current_screen_gi;
 	RID current_prev_depth_tex;
 	RID transparent_hiz;
+	WaterFFT water_fft;
+	WaterFFT::Textures water_maps;
 	AngeUnifiedParamsUBO active_ubo_cpu = {};
 
 	static constexpr uint32_t MAX_TILE_RECEIVER_MASKS = 8;
@@ -362,6 +365,7 @@ private:
 		RID shader_rd;
 		RID ap_tex[2];
 		RID cloud_plate, near_volume, near_shafts;
+		WaterFFT::Textures water;
 		RID scene_ubo;
 		RID inst_buf;
 		RID rad;
@@ -534,6 +538,8 @@ private:
 		bool used_screen_texture = false;
 		bool used_depth_texture = false;
 		bool used_linear_hiz = false;
+		bool used_lake = false;
+		AABB lake_bounds;
 		bool used_lightmap = false;
 		bool used_opaque_stencil = false;
 		bool has_dynamic_opaque_motion = false;

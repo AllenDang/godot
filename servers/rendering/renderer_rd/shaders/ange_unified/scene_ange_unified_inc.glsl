@@ -584,6 +584,9 @@ zbin_grid;
 
 layout(set=1,binding=50) uniform texture3D near_fog_volume;
 layout(set=1,binding=51) uniform texture2D near_fog_shafts;
+layout(set=1,binding=52) uniform texture2D lake_displacement;
+layout(set=1,binding=53) uniform texture2D lake_normal;
+layout(set=1,binding=54) uniform texture2D lake_planar;
 
 layout(set = 1, binding = 36) uniform texture2D prev_depth_pyramid;
 layout(set = 1, binding = 37) uniform texture2D gi_screen_bent_normal;
