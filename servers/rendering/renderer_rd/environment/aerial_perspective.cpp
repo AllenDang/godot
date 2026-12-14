@@ -376,7 +376,7 @@ void AerialPerspective::set_state(RID p_environment, const Dictionary &p_state) 
 	Vector3 ratio = k;
 	float start_m = start;
 	if (k.get_type() != Variant::VECTOR3 || !ratio.is_finite() || ratio.x < 0 || ratio.y != 1 || ratio.z < 0 ||
-			(start_m != 32.0f && start_m != NearVolumetricFog::MAX_DISTANCE)) {
+			(start_m != 32.0f && start_m != NearVolumetricFog::MAX_DISTANCE && start_m != NearVolumetricFog::ULTRA_DISTANCE)) {
 		fail(env, p_environment, "invalid_ap_extinction_or_start");
 		return;
 	}

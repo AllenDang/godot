@@ -22,7 +22,10 @@ public:
 	struct Inputs {
 		RID grid, volumes, terrain, irradiance, quarter_depth, previous_depth;
 	};
-	static void configure(RenderSceneBuffersRD *buffers, int mode);
+	static constexpr float ULTRA_DISTANCE = 180.0f;
+	static constexpr int ULTRA_WIDTH = 160, ULTRA_HEIGHT = 90, ULTRA_DEPTH = 64;
+	static bool ultra(RenderSceneBuffersRD *buffers);
+	static void configure(RenderSceneBuffersRD *buffers, int mode, bool dense);
 	static int mode(RenderSceneBuffersRD *buffers);
 	static RID texture(RenderSceneBuffersRD *buffers, bool shaft);
 	void dispatch(RenderDataRD *data, History &history, const Inputs &inputs, const RendererSceneRenderImplementation::AngeUnifiedParamsUBO &lighting, double time, uint64_t frame);

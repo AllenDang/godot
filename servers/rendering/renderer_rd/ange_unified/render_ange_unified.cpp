@@ -1828,12 +1828,16 @@ void RenderAngeUnified::_render_scene(RenderDataRD *p_render_data, const Color &
 
 	const bool is_reflection_probe = p_render_data->reflection_probe.is_valid();
 	const bool is_multiview = rb->get_view_count() > 1;
+	const auto volumetric = RendererEnvironmentStorage::get_singleton()->environment_get_volumetric_light(p_render_data->environment);
+	const bool ultra = !is_reflection_probe && volumetric.quality >= 3;
 	const uint64_t frame = RSG::rasterizer->get_frame_number();
 
 	if (!is_reflection_probe && rb_data.is_valid()) {
-		const int mode = RendererEnvironmentStorage::get_singleton()->environment_get_volumetric_light(p_render_data->environment).mode;
-		if (mode != NearVolumetricFog::mode(rb.ptr())) rb_data->fog_history = {};
-		NearVolumetricFog::configure(rb.ptr(), mode);
+		const bool dense = ultra && volumetric.mode == 2;
+		if (volumetric.mode != NearVolumetricFog::mode(rb.ptr()) || dense != NearVolumetricFog::ultra(rb.ptr())) {
+			rb_data->fog_history = {};
+		}
+		NearVolumetricFog::configure(rb.ptr(), volumetric.mode, dense);
 	}
 	_update_vrs(rb);
 

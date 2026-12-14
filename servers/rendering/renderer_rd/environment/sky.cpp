@@ -1451,8 +1451,9 @@ void SkyRD::setup_sky(const RenderDataRD *p_render_data, const Size2i p_screen_s
 	sky_scene_state.ubo.height_fog_capture[3] = roughness_layers - 1;
 	sky_scene_state.ubo.height_fog_radiance[1] = p_render_data->reflection_probe.is_valid() ? 0 : NearVolumetricFog::mode(p_render_data->render_buffers.ptr());
 	auto &ubo = sky_scene_state.ubo;
-	ubo.height_fog_radiance[2] = NearVolumetricFog::MAX_DISTANCE;
-	ubo.height_fog_radiance[3] = NearVolumetricFog::DEPTH;
+	const bool dense_fog = NearVolumetricFog::ultra(p_render_data->render_buffers.ptr());
+	ubo.height_fog_radiance[2] = dense_fog ? NearVolumetricFog::ULTRA_DISTANCE : NearVolumetricFog::MAX_DISTANCE;
+	ubo.height_fog_radiance[3] = dense_fog ? NearVolumetricFog::ULTRA_DEPTH : NearVolumetricFog::DEPTH;
 	sky_scene_state.ubo.height_fog_radiance[0] = sky ? sky->uv_border_size : 0.0f;
 	sky_scene_state.ubo.fog_enabled = RendererSceneRenderRD::get_singleton()->environment_get_fog_enabled(p_render_data->environment);
 	sky_scene_state.ubo.fog_density = RendererSceneRenderRD::get_singleton()->environment_get_fog_density(p_render_data->environment);

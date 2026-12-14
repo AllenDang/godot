@@ -8,41 +8,45 @@
 #include "servers/rendering/renderer_rd/storage_rd/texture_storage.h"
 #include "servers/rendering/storage/environment_storage.h"
 
+RID WorldVolumetricShafts::create_blue_noise() {
+	// Progressive blue-noise ranks on a torus. Fill the largest void
+	// under a Gaussian kernel, once, independently of view resolution.
+	constexpr int size = 32;
+	Vector<uint8_t> ranks;
+	ranks.resize(size * size);
+	float energy[size * size] = {};
+	float kernel[size * size];
+	for (int i = 0; i < size * size; ++i) {
+		int x = MIN(i % size, size - i % size);
+		int y = MIN(i / size, size - i / size);
+		kernel[i] = Math::exp(-float(x*x + y*y) / 4.5f);
+		energy[i] = float((i * 2654435761u) >> 24) * 1e-7f;
+	}
+	int site = 0;
+	for (int rank = 0; rank < size * size; ++rank) {
+		ranks.set(site, rank / 4);
+		energy[site] = 1e9f;
+		int next = 0;
+		for (int i = 0; i < size * size; ++i) {
+			int x = (i - site) & (size - 1);
+			int y = (i / size - site / size) & (size - 1);
+			energy[i] += kernel[y * size + x];
+			if (energy[i] < energy[next]) next = i;
+		}
+		site = next;
+	}
+	RD::TextureFormat format;
+	format.width = format.height = size;
+	format.format = RD::DATA_FORMAT_R8_UNORM;
+	format.usage_bits = RD::TEXTURE_USAGE_SAMPLING_BIT;
+	return RD::get_singleton()->texture_create(format, RD::TextureView(), Vector<Vector<uint8_t>>({ ranks }));
+}
+
 struct WorldVolumetricShafts::Programs : HalfRes::HalfResAir<WorldVolumetricShaftsShaderRD, LocalFogUpsampleShaderRD, false, 4> {
 	RID blue_noise;
 
 	Programs() {
-		// Progressive blue-noise ranks on a torus. Fill the largest void
-		// under a Gaussian kernel, once, independently of view resolution.
-		constexpr int size = 32;
-		Vector<uint8_t> ranks;
-		ranks.resize(size * size);
-		float energy[size * size] = {};
-		float kernel[size * size];
-		for (int i = 0; i < size * size; ++i) {
-			int x = MIN(i % size, size - i % size);
-			int y = MIN(i / size, size - i / size);
-			kernel[i] = Math::exp(-float(x*x + y*y) / 4.5f);
-			energy[i] = float((i * 2654435761u) >> 24) * 1e-7f;
-		}
-		int site = 0;
-		for (int rank = 0; rank < size * size; ++rank) {
-			ranks.set(site, rank / 4);
-			energy[site] = 1e9f;
-			int next = 0;
-			for (int i = 0; i < size * size; ++i) {
-				int x = (i - site) & (size - 1);
-				int y = (i / size - site / size) & (size - 1);
-				energy[i] += kernel[y * size + x];
-				if (energy[i] < energy[next]) next = i;
-			}
-			site = next;
-		}
-		RD::TextureFormat format;
-		format.width = format.height = size;
-		format.format = RD::DATA_FORMAT_R8_UNORM;
-		format.usage_bits = RD::TEXTURE_USAGE_SAMPLING_BIT;
-		blue_noise = RD::get_singleton()->texture_create(format, RD::TextureView(), Vector<Vector<uint8_t>>({ ranks }));
+		blue_noise = create_blue_noise();
 	}
 
 	~Programs() {

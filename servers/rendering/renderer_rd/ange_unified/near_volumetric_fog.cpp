@@ -1,4 +1,5 @@
 #include "near_volumetric_fog.h"
+#include "world_volumetric_shafts.h"
 
 #include "core/os/os.h"
 #include "servers/rendering/renderer_compositor.h"
@@ -35,6 +36,7 @@ RD::Uniform sampled(int binding, RID sampler, RID texture) {
 struct NearVolumetricFog::Programs {
 	NearVolumetricInjectShaderRD inject;
 	NearVolumetricAccumShaderRD accum;
+	RID noise;
 	RID inject_version, accum_version, pipeline[3], params, linear, repeat, nearest;
 	Programs() {
 		RD *rd = RD::get_singleton();
@@ -54,6 +56,7 @@ struct NearVolumetricFog::Programs {
 		repeat = rd->sampler_create(s);
 	}
 	~Programs() {
+		if (noise.is_valid()) RD::get_singleton()->free_rid(noise);
 		inject.version_free(inject_version);
 		accum.version_free(accum_version);
 		for (RID rid : { params, linear, repeat, nearest }) {
@@ -84,8 +87,12 @@ RID NearVolumetricFog::texture(RenderSceneBuffersRD *rb, bool shaft) {
 	}
 	return Textures::get_singleton()->texture_rd_get_default(shaft ? Textures::DEFAULT_RD_TEXTURE_WHITE : Textures::DEFAULT_RD_TEXTURE_3D_BLACK);
 }
-void NearVolumetricFog::configure(RenderSceneBuffersRD *rb, int requested) {
-	if (requested == mode(rb)) {
+bool NearVolumetricFog::ultra(RenderSceneBuffersRD *rb) {
+	return mode(rb) == 2 && rb->get_texture_format(SNAME("near_volumetric"), SNAME("integrated")).depth == ULTRA_DEPTH;
+}
+
+void NearVolumetricFog::configure(RenderSceneBuffersRD *rb, int requested, bool dense) {
+	if (requested == mode(rb) && dense == ultra(rb)) {
 		return;
 	}
 	rb->clear_context(SNAME("near_volumetric"));
@@ -95,9 +102,9 @@ void NearVolumetricFog::configure(RenderSceneBuffersRD *rb, int requested) {
 	RD::TextureFormat f;
 	f.usage_bits = RD::TEXTURE_USAGE_SAMPLING_BIT | RD::TEXTURE_USAGE_STORAGE_BIT;
 	if (requested == 2) {
-		f.width = WIDTH;
-		f.height = HEIGHT;
-		f.depth = DEPTH;
+		f.width = dense ? ULTRA_WIDTH : WIDTH;
+		f.height = dense ? ULTRA_HEIGHT : HEIGHT;
+		f.depth = dense ? ULTRA_DEPTH : DEPTH;
 		f.texture_type = RD::TEXTURE_TYPE_3D;
 		f.format = RD::DATA_FORMAT_R16G16B16A16_SFLOAT;
 		rb->create_texture_from_format(SNAME("near_volumetric"), SNAME("history"), f);
@@ -160,11 +167,14 @@ void NearVolumetricFog::dispatch(RenderDataRD *data, History &history, const Inp
 	u.screen[2] = data->scene_data->cam_orthogonal;
 	u.screen[3] = data->directional_light_count;
 	u.settings[0] = settings.intensity;
-	u.volume[0] = MAX_DISTANCE;
-	u.volume[1] = DEPTH;
+	const bool dense = ultra(rb.ptr());
+	const int width = dense ? ULTRA_WIDTH : WIDTH;
+	const int height = dense ? ULTRA_HEIGHT : HEIGHT;
+	u.volume[0] = dense ? ULTRA_DISTANCE : MAX_DISTANCE;
+	u.volume[1] = dense ? ULTRA_DEPTH : DEPTH;
 	u.volume[2] = settings.extinction_scale;
 	u.volume[3] = settings.anisotropy < -0.9f ? u.fog.options[3] : settings.anisotropy;
-	u.settings[1] = history.environment == data->environment && history.frame + 1 == frame ? settings.temporal_weight : 1.0f;
+	u.settings[1] = history.environment == data->environment && history.frame + 1 == frame ? (dense ? 0.25f : settings.temporal_weight) : 1.0f;
 	u.settings[2] = input.quarter_depth.is_valid() ? 1.0f : (input.previous_depth.is_valid() ? 2.0f : 0.0f);
 	u.settings[3] = input.irradiance.is_valid() ? lighting.gi_params0[0] : 0.0f;
 	rd->buffer_update(p.params, 0, sizeof(u), &u);
@@ -194,9 +204,11 @@ void NearVolumetricFog::dispatch(RenderDataRD *data, History &history, const Inp
 		uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 12, lights->get_spot_light_buffer()));
 		RID atlas = data->shadow_atlas.is_valid() ? lights->shadow_atlas_get_texture(data->shadow_atlas) : RID();
 		uniforms.push_back(sampled(13, p.nearest, sampled_texture(atlas, Textures::DEFAULT_RD_TEXTURE_DEPTH)));
+		if (dense && !p.noise.is_valid()) p.noise = WorldVolumetricShafts::create_blue_noise();
+		uniforms.push_back(sampled(15, p.nearest, sampled_texture(p.noise, Textures::DEFAULT_RD_TEXTURE_BLACK)));
 	}
 	const RID set = cache->get_cache_vec(shader, 0, uniforms);
-	const char *label = active == 2 ? "NearVolumetric/High/" : "NearVolumetric/Balanced/";
+	const char *label = dense ? "NearVolumetric/Ultra/" : active == 2 ? "NearVolumetric/High/" : "NearVolumetric/Balanced/";
 	static const bool profile = OS::get_singleton()->get_environment("ANGE_GPU_PASS_PROFILE") == "1";
 	if (profile) {
 		rd->capture_timestamp(String(label) + "begin");
@@ -207,7 +219,7 @@ void NearVolumetricFog::dispatch(RenderDataRD *data, History &history, const Inp
 	if (active == 1) {
 		rd->compute_list_dispatch(list, (size.x + 31) / 32, (size.y + 31) / 32, 1);
 	} else {
-		rd->compute_list_dispatch_threads(list, WIDTH, HEIGHT, DEPTH);
+		rd->compute_list_dispatch_threads(list, width, height, dense ? ULTRA_DEPTH : DEPTH);
 	}
 	rd->compute_list_end();
 	if (active == 2) {
@@ -220,7 +232,7 @@ void NearVolumetricFog::dispatch(RenderDataRD *data, History &history, const Inp
 		list = rd->compute_list_begin();
 		rd->compute_list_bind_compute_pipeline(list, p.pipeline[2]);
 		rd->compute_list_bind_uniform_set(list, accum_set, 0);
-		rd->compute_list_dispatch_threads(list, WIDTH, HEIGHT, 1);
+		rd->compute_list_dispatch_threads(list, width, height, 1);
 		rd->compute_list_end();
 	}
 	if (profile) {

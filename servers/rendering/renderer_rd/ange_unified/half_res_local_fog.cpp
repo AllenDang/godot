@@ -59,5 +59,5 @@ void HalfResLocalFog::render(const RenderDataRD *data, HalfResAirHistory &histor
 				sampled(14, nearest, HemioctCloudCache::weather_probe(data->environment)));
 	};
 	programs->render(data, history, depth, framebuffer, multiplier, frame, SNAME("half_res_local_fog"),
-			"HalfResLocalFog/begin", "HalfResLocalFog/end", Vector2(), Vector4(), 0, false, &fog, sizeof(fog), bind);
+			"HalfResLocalFog/begin", "HalfResLocalFog/end", Vector2(), Vector4(), 0, RendererEnvironmentStorage::get_singleton()->environment_get_volumetric_light(data->environment).quality, &fog, sizeof(fog), bind);
 }

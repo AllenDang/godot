@@ -120,7 +120,9 @@ layout(set = 0, binding = 12, std430) readonly buffer Spots {
 }
 spots;
 layout(set = 0, binding = 13) uniform sampler2D local_shadows;
+layout(set = 0, binding = 15) uniform sampler2D blue_noise;
 shared vec4 neighborhood[128];
+#define VOLUME_PCF (v.volume.y >= 64.0)
 #include "../environment/fog_light_shadow_inc.glsl"
 vec3 local_lighting(uint tile, vec3 p, vec3 ray) {
 	vec3 result = vec3(0);
@@ -179,12 +181,23 @@ float halton(uint index, uint base) {
 }
 void main() {
 	ivec3 id = ivec3(gl_GlobalInvocationID);
+	// Pad the last workgroup with copies of the edge so every lane
+	// reaches the neighborhood barrier, including rows 90 and 91.
+	ivec3 dim = imageSize(injection);
+	id = min(id, dim - 1);
 	uint frame = uint(v.wind_time.w) % 64u + 1u;
-	vec2 uv = (vec2(id.xy) + vec2(halton(frame, 2u), halton(frame, 3u))) / vec2(imageSize(injection).xy);
+	vec3 jitter;
+	if (VOLUME_PCF) {
+		float rank = texelFetch(blue_noise, (id.xy + id.z * ivec2(7, 13)) & 31, 0).r;
+		jitter = fract(vec3(rank, rank * 2.0, rank * 3.0) + vec3(0.25, 0.75, 0.25) * float(frame & 3u));
+	} else {
+		jitter = vec3(halton(frame, 2u), halton(frame, 3u), fract(ign(vec2(id.xy)) + halton(frame, 5u)));
+	}
+	vec2 uv = (vec2(id.xy) + jitter.xy) / vec2(dim.xy);
 	vec3 o, ray;
 	view_ray(uv, o, ray);
 	float a = id.z == 0 ? 0.0 : slice_end(float(id.z)), b = slice_end(float(id.z + 1));
-	float d = mix(a, b, fract(ign(vec2(id.xy)) + halton(frame, 5u)));
+	float d = mix(a, b, jitter.z);
 	vec3 p = o + d * ray, world = (v.camera * vec4(p, 1)).xyz;
 	float density = 0.0;
 	if (v.fog.control.w > 0.0 && d >= v.fog.density.w) {
@@ -218,6 +231,7 @@ void main() {
 	uint lane = gl_LocalInvocationIndex;
 	neighborhood[lane] = sample_value;
 	barrier();
+	if (any(greaterThanEqual(ivec3(gl_GlobalInvocationID), dim))) return;
 	if (v.settings.y < 1.0) {
 		vec4 clip = v.previous_vp * vec4(world, 1);
 		vec3 previous = (v.previous_view * vec4(world, 1)).xyz;

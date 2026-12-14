@@ -33,6 +33,7 @@ layout(push_constant, std430) uniform Fog {
 #define LFV_NOISE(p) textureLod(noise_tex, p, 0.0)
 #define LFV_SHADOW(uv) textureLod(csm, uv, 0.0).r
 #define LFV_TERRAIN(uv) textureLod(terrain_map, uv, 0.0).r
+#define VOLUME_PCF (view.settings.z >= 3.0)
 #include "../environment/fog_light_shadow_inc.glsl"
 #include "../environment/local_fog_density_inc.glsl"
 #include "volume_sun_inc.glsl"

@@ -240,9 +240,10 @@ void RenderSceneDataRD::update_ubo(RID p_uniform_buffer, RSE::ViewportDebugDraw 
 			}
 		}
 		ubo.air.froxel_params[0] = NearVolumetricFog::mode(p_flora_view);
-		ubo.air.froxel_params[1] = NearVolumetricFog::MAX_DISTANCE;
-		ubo.air.froxel_params[2] = 1.0f / Math::log2(2.0f * NearVolumetricFog::MAX_DISTANCE);
-		ubo.air.froxel_params[3] = NearVolumetricFog::DEPTH;
+		const bool dense_fog = NearVolumetricFog::ultra(p_flora_view);
+		ubo.air.froxel_params[1] = dense_fog ? NearVolumetricFog::ULTRA_DISTANCE : NearVolumetricFog::MAX_DISTANCE;
+		ubo.air.froxel_params[2] = 1.0f / Math::log2(2.0f * ubo.air.froxel_params[1]);
+		ubo.air.froxel_params[3] = dense_fog ? NearVolumetricFog::ULTRA_DEPTH : NearVolumetricFog::DEPTH;
 		ubo.height_fog = RendererEnvironmentStorage::get_singleton()->environment_get_height_fog_data(p_env);
 		auto *ap = RendererRD::AerialPerspective::get_singleton();
 		const Vector4 spectral = ap ? ap->get_extinction_and_start(p_env) : Vector4(1, 1, 1, 32);
