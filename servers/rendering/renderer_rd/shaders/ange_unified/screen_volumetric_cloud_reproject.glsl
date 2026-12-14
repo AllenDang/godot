@@ -35,14 +35,17 @@ void main() {
 	vec3 eye, ray;
 	camera_ray(uv, eye, ray);
 	float scene = scene_distance(uv, texelFetch(scene_depth, pixel, 0).r, eye);
-	float best = 1e6, count = 0.0, mean_t = 0.0;
+	float weight = 0.0, count = 0.0, mean_t = 0.0;
 	float anchor = 0.0, anchor_score = 1e6;
-	vec4 sample_now = vec4(0, 0, 0, 1);
+	vec4 sample_now = vec4(0);
 	vec4 sum = vec4(0), square = vec4(0);
 	for (int y = -1; y <= 1; ++y) for (int x = -1; x <= 1; ++x) {
 		int tap = centre + y * 6 + x;
 		vec4 m = samples[tap];
-		if (abs(m.x - scene) > 0.03 * scene || m.y > scene) continue;
+		// A layer entirely in front of both surfaces remains usable when
+		// a thin disocclusion has no same-surface samples in this tile.
+		float dz = abs(m.x - scene) / max(0.25, 0.03 * scene);
+		if (m.y > scene || (dz > 1.0 && (m.y == 0.0 || m.y > 0.85 * min(scene, m.x)))) continue;
 		vec4 c = colors[tap];
 		vec4 v = ycocg(c);
 		sum += v;
@@ -56,20 +59,28 @@ void main() {
 			anchor = m.y;
 			anchor_score = score;
 		}
-		if (score < best) {
-			best = score;
-			sample_now = c;
-			mean_t = m.y;
-		}
+		// Interpolate the actual Bayer centres, including any depth
+		// overrides. A compact tent retains equal weights on half steps.
+		vec2 tent = max(vec2(0.0), 1.0 - abs(d) * 0.5);
+		float w = (tent.x * tent.y + 0.012 / (1.0 + score)) / (1.0 + 8.0 * min(dz * dz, 64.0));
+		weight += w;
+		sample_now += w * c;
+		mean_t += w * m.y;
 	}
 	vec4 previous;
 	float confidence, optical;
 	if (previous_air(pixel, size, vec4(scene, anchor, uv), previous, confidence, optical) &&
-			confidence > 0.25 && optical > 0.0 && optical <= scene) {
+			confidence >= 0.05 && optical > 0.0 && optical <= scene) {
 		vec4 mean = sum / count;
 		vec4 sigma = 1.75 * sqrt(max(square / count - mean * mean, vec4(0)));
 		sample_now = rgb(clamp(ycocg(previous), mean - sigma, mean + sigma));
 		mean_t = optical;
+	} else if (weight > 0.0) {
+		sample_now /= weight;
+		mean_t /= weight;
+	} else {
+		// No measured layer lies in front of this foreground surface.
+		sample_now.a = 1.0;
 	}
 	imageStore(filtered, pixel, clamp(sample_now, vec4(0), vec4(64000,64000,64000,1)));
 	imageStore(history_depth, pixel, vec4(scene, mean_t, 0, 0));
