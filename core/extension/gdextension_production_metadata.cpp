@@ -133,6 +133,7 @@ Error Registry::production_output_metadata_create(ProductionPhysicalContextRef c
 	out.resource_slot = slot;
 	out.data = data;
 	out.bytes = declaration.physical_bytes;
+	request->has_output_alias_or_metadata = true;
 	resource.metadata_created = true;
 	resource.metadata_returned = false;
 	resource.metadata_data = data;

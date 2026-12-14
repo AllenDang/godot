@@ -59,6 +59,22 @@ bool abi(const GDExtensionDeviceExitAbi &value) {
 	return value.abi_version == 1 && value.struct_size == sizeof(value) && !value.reserved;
 }
 using RdUnlock = MutexScopeUnlock<Mutex>;
+#define fill_persistent_set_uniform_meta(p_entry_expr, p_us_expr)                                                                  \
+	do {                                                                                                                           \
+		PersistentSetEntry *_pe_meta = (p_entry_expr);                                                                             \
+		const auto *_us_meta = (p_us_expr);                                                                                        \
+		_pe_meta->cached_uniform_set = const_cast<std::remove_const_t<std::remove_pointer_t<decltype(_us_meta)>> *>(_us_meta);     \
+		if (_us_meta && _us_meta->driver_id && _us_meta->shared_textures_to_update.is_empty() &&                                   \
+				_us_meta->pending_clear_textures.is_empty()) {                                                                     \
+			_pe_meta->cached_shader_rid = _us_meta->shader_id.get_id();                                                            \
+			_pe_meta->cached_set_format = _us_meta->format;                                                                        \
+			_pe_meta->cached_set_fast_valid = true;                                                                                \
+		} else {                                                                                                                   \
+			_pe_meta->cached_shader_rid = 0;                                                                                       \
+			_pe_meta->cached_set_format = 0;                                                                                       \
+			_pe_meta->cached_set_fast_valid = false;                                                                               \
+		}                                                                                                                          \
+	} while (0)
 } //namespace
 
 Error Registry::production_create_accept_locked(ProductionRequest &request, ProductionControlKind kind, uint32_t index) {
@@ -172,6 +188,8 @@ GDExtensionDeviceSessionResultV1 Registry::production_storage_create(GDExtension
 			}
 			production_serials.take(slot->owned_serial);
 			production_serials.take(slot->retire_serial);
+			request->has_created_non_set_resource = true;
+			slot->owned_physical_used = true;
 			slot->create_origin = origin;
 			slot->owned_physical.bridge = request->attachment->serial;
 			slot->owned_physical.child = slot->owned_serial;
@@ -221,6 +239,8 @@ GDExtensionDeviceSessionResultV1 Registry::production_storage_retire(GDExtension
 			return result(ERR_PARAMETER_RANGE_ERROR);
 		}
 		++request->revision;
+		request->has_created_non_set_resource = true;
+		slot.owned_physical_used = true;
 		slot.retiring = true;
 		slot.owned_physical.use_closed.store(true);
 		bump_resource_permission_epoch();
@@ -696,15 +716,20 @@ void Registry::production_persistent_sets_reap_and_retire_rt(RenderingDevice *p_
 					attachment->persistent_set_last_engine_frame = engine_frame;
 					attachment->persistent_set_freed_this_frame = 0;
 					const uint64_t cur_frame = ++attachment->persistent_set_frame;
-					PersistentSetEntry *cursor = attachment->persistent_set_lru_tail;
-					while (cursor != nullptr &&
-							cur_frame >= cursor->last_used_frame &&
-							(cur_frame - cursor->last_used_frame) >= ProductionAttachment::PERSISTENT_SET_IDLE_TTL_FRAMES) {
-						PersistentSetEntry *prev = cursor->lru_prev;
-						if (!cursor->evicted && cursor->physical.production_uses == nullptr) {
-							attachment->persistent_set_mark_evicted(cursor);
+					// Only run idle TTL eviction when live set count exceeds half the soft cap;
+					// dependency/external-RID/close evictions remain immediate and exact, so
+					// steady-state multi-in-flight working sets well below cap never hit TTL cliffs.
+					if (attachment->persistent_set_lookup.size() > (ProductionAttachment::PERSISTENT_SET_SOFT_MAX_LIVE / 2u)) {
+						PersistentSetEntry *cursor = attachment->persistent_set_lru_tail;
+						while (cursor != nullptr &&
+								cur_frame >= cursor->last_used_frame &&
+								(cur_frame - cursor->last_used_frame) >= ProductionAttachment::PERSISTENT_SET_IDLE_TTL_FRAMES) {
+							PersistentSetEntry *prev = cursor->lru_prev;
+							if (!cursor->evicted && cursor->physical.production_uses == nullptr) {
+								attachment->persistent_set_mark_evicted(cursor);
+							}
+							cursor = prev;
 						}
-						cursor = prev;
 					}
 				}
 				if (attachment->persistent_sets_pending_reap.is_empty()) {
@@ -1066,6 +1091,10 @@ void Registry::production_persistent_sets_close_drain_rt(uint64_t p_registry_ins
 		return;
 	}
 	MutexScopeUnlock<Mutex> unlock(rd->_thread_safe_);
+	if (rd->qualification_frame_advance_pending && !rd->native_disposal_active && !rd->frame_wait_draining &&
+			rd->frame_issue_error == OK && rd->frame_wait_error == OK && !rd->frame_wait_native_code_valid.load()) {
+		(void)rd->_begin_frame(true);
+	}
 	production_persistent_sets_reap_and_retire_rt(rd, true);
 	bool still_closing_with_sets = false;
 	{
@@ -1354,6 +1383,7 @@ GDExtensionDeviceSessionResultV1 Registry::production_set_create(GDExtensionProd
 								slot.owned_serial = entry->serial;
 								slot.primary = entry->rid;
 								slot.backing_serial = entry->physical.serial;
+								slot.cached_uniform_set = entry->cached_uniform_set;
 								slot.imported_unit_slot = unit_index;
 								slot.shader_set = shader_set;
 								slot.scene_depth_set1 = false;
@@ -1371,6 +1401,7 @@ GDExtensionDeviceSessionResultV1 Registry::production_set_create(GDExtensionProd
 								slot.use_count = 1;
 								slot.imported = true;
 								slot.cached_persistent_set = true;
+								slot.was_cached_persistent_set = true;
 								request->set_slot_creating(slot, false);
 								slot.handoff_error = OK;
 								request->returns[index].pending = false;
@@ -1406,6 +1437,9 @@ GDExtensionDeviceSessionResultV1 Registry::production_set_create(GDExtensionProd
 									slot.curve_lut_set1 = (hit_curve_lut_count > 0u);
 									slot.curve_lut_count = hit_curve_lut_count;
 									slot.record_ring_set1 = (hit_record_ring_count > 0u);
+									if (slot.record_ring_set1) {
+										request->has_record_ring_set1 = true;
+									}
 									slot.record_ring_count = hit_record_ring_count;
 									slot.first_binding = request->use_count + request->binding_used;
 									slot.binding_count = count;
@@ -1417,6 +1451,7 @@ GDExtensionDeviceSessionResultV1 Registry::production_set_create(GDExtensionProd
 									slot.use_count = 1;
 									slot.imported = true;
 									slot.cached_persistent_set = true;
+									slot.was_cached_persistent_set = true;
 									request->set_slot_creating(slot, false);
 									slot.handoff_error = OK;
 									request->returns[index].pending = false;
@@ -1431,6 +1466,7 @@ GDExtensionDeviceSessionResultV1 Registry::production_set_create(GDExtensionProd
 				}
 				production_serials.take(slot.owned_serial);
 				production_serials.take(slot.retire_serial);
+				slot.owned_physical_used = true;
 				production_serials.take(slot.owned_physical.serial);
 				slot.owned_physical.bridge = request->attachment->serial;
 				slot.owned_physical.child = slot.owned_serial;
@@ -1442,6 +1478,9 @@ GDExtensionDeviceSessionResultV1 Registry::production_set_create(GDExtensionProd
 				slot.curve_lut_set1 = curve_lut_set1;
 				slot.curve_lut_count = 0;
 				slot.record_ring_set1 = record_ring_set1;
+				if (record_ring_set1) {
+					request->has_record_ring_set1 = true;
+				}
 				slot.record_ring_count = 0;
 				slot.cached_persistent_set = cache_eligible;
 				for (uint32_t i = 0; i < count; ++i) {
@@ -1497,7 +1536,8 @@ GDExtensionDeviceSessionResultV1 Registry::production_set_create_try_fast_locked
 		const GDExtensionProductionSetBindingV1 *bindings,
 		uint32_t count,
 		bool &r_handled,
-		uint32_t *r_miss_kind) {
+		uint32_t *r_miss_kind,
+		ProductionBatchPrepCache *p_batch_cache) {
 	r_handled = false;
 	if (r_miss_kind) {
 		*r_miss_kind = 0u;
@@ -1511,10 +1551,18 @@ GDExtensionDeviceSessionResultV1 Registry::production_set_create_try_fast_locked
 		return result(ERR_INVALID_DATA);
 	}
 	auto &slot = request.resources[index];
-	const auto &unit = request.resources[unit_index];
-	if (slot.declaration.resource_kind != GDEXTENSION_PRODUCTION_SET_V1 || slot.declaration.ownership != GDEXTENSION_PRODUCTION_CREATED_BY_OWNER_V1 || !unit.imported || unit.declaration.resource_kind != GDEXTENSION_PRODUCTION_UNIT_V1 || unit.use_count != 2 || slot.declaration.original_part != shader_set) {
-		r_handled = true;
-		return result(ERR_INVALID_DATA);
+	const ProductionBatchPrepCache::SlotSummary *cached_unit = p_batch_cache ? p_batch_cache->get_retained_unit(unit_index) : nullptr;
+	if (likely(cached_unit != nullptr)) {
+		if (unlikely(slot.declaration.resource_kind != GDEXTENSION_PRODUCTION_SET_V1 || slot.declaration.ownership != GDEXTENSION_PRODUCTION_CREATED_BY_OWNER_V1 || slot.declaration.original_part != shader_set)) {
+			r_handled = true;
+			return result(ERR_INVALID_DATA);
+		}
+	} else {
+		const auto &unit = request.resources[unit_index];
+		if (slot.declaration.resource_kind != GDEXTENSION_PRODUCTION_SET_V1 || slot.declaration.ownership != GDEXTENSION_PRODUCTION_CREATED_BY_OWNER_V1 || !unit.imported || unit.declaration.resource_kind != GDEXTENSION_PRODUCTION_UNIT_V1 || unit.use_count != 2 || slot.declaration.original_part != shader_set) {
+			r_handled = true;
+			return result(ERR_INVALID_DATA);
+		}
 	}
 	if (slot.owned_serial) {
 		if (slot.imported_unit_slot != unit_index || slot.shader_set != shader_set || slot.binding_count != count) {
@@ -1552,10 +1600,31 @@ GDExtensionDeviceSessionResultV1 Registry::production_set_create_try_fast_locked
 		r_handled = true;
 		return result(ERR_INVALID_DATA);
 	}
-	const bool unit_cacheable = !request.attachment->closing && !unit.retiring &&
-			unit.uses[0].same_physical() && unit.uses[0].linked() &&
-			unit.uses[0].physical && !unit.uses[0].physical->use_closed.load(std::memory_order_acquire) &&
-			!unit.secondary.is_null() && unit.uses[0].physical->serial != 0ull;
+	bool unit_cacheable = false;
+	uint64_t unit_shader_rid = 0;
+	uint64_t unit_shader_serial = 0;
+	if (likely(cached_unit != nullptr)) {
+		unit_cacheable = !request.attachment->closing;
+		unit_shader_rid = cached_unit->primary_rid;
+		unit_shader_serial = cached_unit->backing_serial;
+	} else {
+		const auto &unit = request.resources[unit_index];
+		unit_cacheable = !request.attachment->closing && !unit.retiring &&
+				unit.uses[0].same_physical() && unit.uses[0].linked() &&
+				unit.uses[0].physical && !unit.uses[0].physical->use_closed.load(std::memory_order_acquire) &&
+				!unit.secondary.is_null() && unit.uses[0].physical->serial != 0ull;
+		if (unit_cacheable) {
+			unit_shader_rid = unit.secondary.get_id();
+			unit_shader_serial = unit.uses[0].physical->serial;
+			if (p_batch_cache && !p_batch_cache->slots_survived_unlock) {
+				p_batch_cache->record_retained_unit(unit_index, unit_shader_rid, unit_shader_serial, unit.uses[0].physical);
+			}
+		}
+	}
+	const bool fast_batch_slots = p_batch_cache != nullptr && !p_batch_cache->slots_survived_unlock;
+	const ProductionBatchPrepCache::SlotSummary *batch_slot_ptr = fast_batch_slots ? p_batch_cache->slots.ptr() : nullptr;
+	const uint32_t batch_slot_count = fast_batch_slots ? p_batch_cache->slots.size() : 0u;
+	const uint32_t batch_slot_epoch = fast_batch_slots ? p_batch_cache->slot_epoch : 0u;
 	const bool special_set1 = (shader_set == 1u &&
 			(is_scene_depth_snapshot_resource_slot(bindings[0].resource_slot) ||
 					bindings[0].resource_slot == CURVE_LUT_READONLY_RESOURCE_SLOT ||
@@ -1596,11 +1665,13 @@ GDExtensionDeviceSessionResultV1 Registry::production_set_create_try_fast_locked
 				(record_ring_count == 0u || (ring_stats_rid != 0ull && ring_payload_rid != 0ull));
 		thread_local PersistentSetKey tls_special_key;
 		PersistentSetBindingKey *key_bindings = nullptr;
+		uint64_t key_hash_acc = 0;
 		if (cacheable) {
-			tls_special_key.shader_rid = unit.secondary.get_id();
-			tls_special_key.shader_serial = unit.uses[0].physical->serial;
+			tls_special_key.shader_rid = unit_shader_rid;
+			tls_special_key.shader_serial = unit_shader_serial;
 			tls_special_key.shader_set = 1u;
 			key_bindings = tls_special_key.prepare_bindings(count);
+			key_hash_acc = PersistentSetKey::hash_begin(tls_special_key.shader_rid, tls_special_key.shader_serial, 1u, count);
 		}
 		for (uint32_t l = 0; l < curve_lut_count; ++l) {
 			const auto &binding = bindings[l];
@@ -1612,6 +1683,7 @@ GDExtensionDeviceSessionResultV1 Registry::production_set_create_try_fast_locked
 			}
 			if (key_bindings) {
 				key_bindings[l] = { binding.binding, lut_zero_rid, PERSISTENT_SET_IMMORTAL_SERIAL };
+				key_hash_acc = PersistentSetKey::hash_mix_binding(key_hash_acc, binding.binding, lut_zero_rid, PERSISTENT_SET_IMMORTAL_SERIAL);
 			}
 		}
 		for (uint32_t r = 0; r < record_ring_count; ++r) {
@@ -1631,6 +1703,8 @@ GDExtensionDeviceSessionResultV1 Registry::production_set_create_try_fast_locked
 			if (key_bindings) {
 				key_bindings[stats_binding_idx] = { stats_binding.binding, ring_stats_rid, PERSISTENT_SET_IMMORTAL_SERIAL };
 				key_bindings[payload_binding_idx] = { payload_binding.binding, ring_payload_rid, PERSISTENT_SET_IMMORTAL_SERIAL };
+				key_hash_acc = PersistentSetKey::hash_mix_binding(key_hash_acc, stats_binding.binding, ring_stats_rid, PERSISTENT_SET_IMMORTAL_SERIAL);
+				key_hash_acc = PersistentSetKey::hash_mix_binding(key_hash_acc, payload_binding.binding, ring_payload_rid, PERSISTENT_SET_IMMORTAL_SERIAL);
 			}
 		}
 		const uint32_t trailing_start = curve_lut_count + 2u * record_ring_count;
@@ -1647,6 +1721,26 @@ GDExtensionDeviceSessionResultV1 Registry::production_set_create_try_fast_locked
 				r_handled = true;
 				return result(ERR_INVALID_DATA);
 			}
+			const ProductionBatchPrepCache::SlotSummary *cached_slot = nullptr;
+			if (likely(fast_batch_slots && binding.resource_slot < batch_slot_count)) {
+				const auto &s = batch_slot_ptr[binding.resource_slot];
+				if (likely(s.epoch == batch_slot_epoch && (s.flags & ProductionBatchPrepCache::FLAG_RETAINED_STORAGE) != 0u)) {
+					cached_slot = &s;
+				}
+			} else if (p_batch_cache) {
+				cached_slot = p_batch_cache->get_retained_storage(binding.resource_slot);
+			}
+			if (cached_slot) {
+				if (unlikely(binding.bytes != cached_slot->physical_bytes)) {
+					r_handled = true;
+					return result(ERR_INVALID_DATA);
+				}
+				if (key_bindings) {
+					key_bindings[i] = { binding.binding, cached_slot->primary_rid, cached_slot->backing_serial };
+					key_hash_acc = PersistentSetKey::hash_mix_binding(key_hash_acc, binding.binding, cached_slot->primary_rid, cached_slot->backing_serial);
+				}
+				continue;
+			}
 			const auto &resource = request.resources[binding.resource_slot];
 			const bool res_use0_ok = resource.use_count == 1 && resource.uses[0].same_physical() && resource.uses[0].linked();
 			const bool pred_empty = resource.output_predecessor_view.is_empty();
@@ -1655,44 +1749,63 @@ GDExtensionDeviceSessionResultV1 Registry::production_set_create_try_fast_locked
 				r_handled = true;
 				return result(ERR_INVALID_DATA);
 			}
-			if (cacheable) {
-				if (resource.declaration.ownership == GDEXTENSION_PRODUCTION_RETAINED_PREPARED_V1 &&
-						pred_empty && !resource.output_guard_readonly && !resource.output_guard_history &&
-						res_use0_ok && resource.uses[0].physical &&
-						!resource.uses[0].physical->use_closed.load(std::memory_order_acquire) &&
-						!resource.primary.is_null() && resource.backing_serial != 0ull) {
-					key_bindings[i] = { binding.binding, resource.primary.get_id(), resource.backing_serial };
-				} else {
-					cacheable = false;
+			if (resource.declaration.ownership == GDEXTENSION_PRODUCTION_RETAINED_PREPARED_V1 &&
+					pred_empty && !resource.output_guard_readonly && !resource.output_guard_history &&
+					res_use0_ok && resource.uses[0].physical &&
+					!resource.uses[0].physical->use_closed.load(std::memory_order_acquire) &&
+					!resource.primary.is_null() && resource.backing_serial != 0ull) {
+				if (p_batch_cache) {
+					p_batch_cache->record_retained_storage(binding.resource_slot, resource.declaration.physical_bytes, resource.primary.get_id(), resource.backing_serial, resource.uses[0].physical);
 				}
+				if (key_bindings) {
+					key_bindings[i] = { binding.binding, resource.primary.get_id(), resource.backing_serial };
+					key_hash_acc = PersistentSetKey::hash_mix_binding(key_hash_acc, binding.binding, resource.primary.get_id(), resource.backing_serial);
+				}
+			} else if (cacheable) {
+				cacheable = false;
 			}
 		}
 		if (cacheable) {
+			tls_special_key.cached_hash64 = PersistentSetKey::hash_finish(key_hash_acc);
 			PersistentSetEntry **found = request.attachment->persistent_set_lookup.getptr(tls_special_key);
-			if (found && *found && !(*found)->evicted && !(*found)->physical.use_closed.load(std::memory_order_acquire)) {
+			if (found && *found && !(*found)->evicted && !(*found)->physical.use_closed.load(std::memory_order_relaxed)) {
 				PersistentSetEntry *entry = *found;
-				const Error attach_err = slot.uses[0].attach(entry->physical, request, request.serial);
+				const Error attach_err = slot.uses[0].attach_locked_fast(entry->physical, request, request.serial);
 				if (attach_err == OK) {
 					slot.owned_serial = entry->serial;
 					slot.primary = entry->rid;
 					slot.backing_serial = entry->physical.serial;
+					slot.cached_uniform_set = entry->cached_uniform_set;
 					slot.imported_unit_slot = unit_index;
 					slot.shader_set = shader_set;
 					slot.scene_depth_set1 = false;
 					slot.curve_lut_set1 = (curve_lut_count > 0u);
 					slot.curve_lut_count = curve_lut_count;
 					slot.record_ring_set1 = (record_ring_count > 0u);
+					if (slot.record_ring_set1) {
+						request.has_record_ring_set1 = true;
+					}
 					slot.record_ring_count = record_ring_count;
 					slot.first_binding = request.use_count + request.binding_used;
 					slot.binding_count = count;
+					ProductionUseCell *dst_uses = request.uses + slot.first_binding;
 					for (uint32_t i = 0; i < count; ++i) {
-						request.uses[slot.first_binding + i].binding = bindings[i];
+#if defined(__GNUC__) || defined(__clang__)
+						if (i + 4u < count) {
+							__builtin_prefetch(&dst_uses[i + 4u].binding, 1, 1);
+						}
+#endif
+						dst_uses[i].binding = bindings[i];
 					}
 					request.binding_used += count;
 					request.note_use_touched_end(request.use_count + request.binding_used);
 					slot.use_count = 1;
 					slot.imported = true;
 					slot.cached_persistent_set = true;
+					slot.was_cached_persistent_set = true;
+					if (p_batch_cache && !slot.retiring) {
+						p_batch_cache->record_verified_persistent_set(index, entry->rid.get_id(), entry->physical.serial, entry->cached_uniform_set, entry->cached_shader_rid, entry->cached_set_format, entry->cached_set_fast_valid, bindings, count, unit_index, shader_set, slot.first_binding, false);
+					}
 					request.set_slot_creating(slot, false);
 					slot.handoff_error = OK;
 					request.returns[index].pending = false;
@@ -1714,17 +1827,39 @@ GDExtensionDeviceSessionResultV1 Registry::production_set_create_try_fast_locked
 	bool cacheable = unit_cacheable;
 	thread_local PersistentSetKey tls_lookup_key;
 	PersistentSetBindingKey *key_bindings = nullptr;
-	if (cacheable) {
-		tls_lookup_key.shader_rid = unit.secondary.get_id();
-		tls_lookup_key.shader_serial = unit.uses[0].physical->serial;
+	uint64_t key_hash_acc = 0;
+	if (likely(cacheable)) {
+		tls_lookup_key.shader_rid = unit_shader_rid;
+		tls_lookup_key.shader_serial = unit_shader_serial;
 		tls_lookup_key.shader_set = shader_set;
 		key_bindings = tls_lookup_key.prepare_bindings(count);
+		key_hash_acc = PersistentSetKey::hash_begin(tls_lookup_key.shader_rid, tls_lookup_key.shader_serial, shader_set, count);
 	}
 	for (uint32_t i = 0; i < count; ++i) {
 		const auto &binding = bindings[i];
-		if (!production_dto_valid(binding) || binding.set != shader_set || binding.array_element || binding.offset || binding.resource_slot >= request.resource_count || (i && bindings[i - 1].binding >= binding.binding)) {
+		if (unlikely(!production_dto_valid(binding) || binding.set != shader_set || binding.array_element || binding.offset || binding.resource_slot >= request.resource_count || (i && bindings[i - 1].binding >= binding.binding))) {
 			r_handled = true;
 			return result(ERR_INVALID_DATA);
+		}
+		const ProductionBatchPrepCache::SlotSummary *cached_slot = nullptr;
+		if (likely(fast_batch_slots && binding.resource_slot < batch_slot_count)) {
+			const auto &s = batch_slot_ptr[binding.resource_slot];
+			if (likely(s.epoch == batch_slot_epoch && (s.flags & ProductionBatchPrepCache::FLAG_RETAINED_STORAGE) != 0u)) {
+				cached_slot = &s;
+			}
+		} else if (p_batch_cache) {
+			cached_slot = p_batch_cache->get_retained_storage(binding.resource_slot);
+		}
+		if (likely(cached_slot != nullptr)) {
+			if (unlikely(binding.bytes != cached_slot->physical_bytes)) {
+				r_handled = true;
+				return result(ERR_INVALID_DATA);
+			}
+			if (likely(key_bindings != nullptr)) {
+				key_bindings[i] = { binding.binding, cached_slot->primary_rid, cached_slot->backing_serial };
+				key_hash_acc = PersistentSetKey::hash_mix_binding(key_hash_acc, binding.binding, cached_slot->primary_rid, cached_slot->backing_serial);
+			}
+			continue;
 		}
 		const auto &resource = request.resources[binding.resource_slot];
 		const bool res_use0_ok = resource.use_count == 1 && resource.uses[0].same_physical() && resource.uses[0].linked();
@@ -1736,22 +1871,28 @@ GDExtensionDeviceSessionResultV1 Registry::production_set_create_try_fast_locked
 			return result(ERR_INVALID_DATA);
 		}
 		has_output_alias |= resource.output_alias_prepared;
-		if (cacheable) {
-			if (resource.declaration.ownership == GDEXTENSION_PRODUCTION_RETAINED_PREPARED_V1 &&
-					resource.imported && !resource.output_alias_prepared &&
-					pred_empty && !resource.output_guard_readonly && !resource.output_guard_history &&
-					res_use0_ok && resource.uses[0].physical &&
-					!resource.uses[0].physical->use_closed.load(std::memory_order_acquire) &&
-					!resource.primary.is_null() && resource.backing_serial != 0ull) {
-				key_bindings[i] = { binding.binding, resource.primary.get_id(), resource.backing_serial };
-			} else {
-				cacheable = false;
+		if (resource.declaration.ownership == GDEXTENSION_PRODUCTION_RETAINED_PREPARED_V1 &&
+				resource.imported && !resource.output_alias_prepared &&
+				pred_empty && !resource.output_guard_readonly && !resource.output_guard_history &&
+				res_use0_ok && resource.uses[0].physical &&
+				!resource.uses[0].physical->use_closed.load(std::memory_order_acquire) &&
+				!resource.primary.is_null() && resource.backing_serial != 0ull) {
+			if (p_batch_cache) {
+				p_batch_cache->record_retained_storage(binding.resource_slot, resource.declaration.physical_bytes, resource.primary.get_id(), resource.backing_serial, resource.uses[0].physical);
 			}
+			if (key_bindings) {
+				key_bindings[i] = { binding.binding, resource.primary.get_id(), resource.backing_serial };
+				key_hash_acc = PersistentSetKey::hash_mix_binding(key_hash_acc, binding.binding, resource.primary.get_id(), resource.backing_serial);
+			}
+		} else if (cacheable) {
+			cacheable = false;
 		}
 	}
-	if (has_output_alias) {
+	if (unlikely(has_output_alias)) {
+		request.has_output_alias_or_metadata = true;
 		production_serials.take(slot.owned_serial);
 		production_serials.take(slot.retire_serial);
+		slot.owned_physical_used = true;
 		production_serials.take(slot.owned_physical.serial);
 		slot.owned_physical.bridge = request.attachment->serial;
 		slot.owned_physical.child = slot.owned_serial;
@@ -1774,15 +1915,17 @@ GDExtensionDeviceSessionResultV1 Registry::production_set_create_try_fast_locked
 		r_handled = true;
 		return result(OK);
 	}
-	if (cacheable) {
+	if (likely(cacheable)) {
+		tls_lookup_key.cached_hash64 = PersistentSetKey::hash_finish(key_hash_acc);
 		PersistentSetEntry **found = request.attachment->persistent_set_lookup.getptr(tls_lookup_key);
-		if (found && *found && !(*found)->evicted && !(*found)->physical.use_closed.load(std::memory_order_acquire)) {
+		if (likely(found && *found && !(*found)->evicted && !(*found)->physical.use_closed.load(std::memory_order_relaxed))) {
 			PersistentSetEntry *entry = *found;
-			const Error attach_err = slot.uses[0].attach(entry->physical, request, request.serial);
-			if (attach_err == OK) {
+			const Error attach_err = slot.uses[0].attach_locked_fast(entry->physical, request, request.serial);
+			if (likely(attach_err == OK)) {
 				slot.owned_serial = entry->serial;
 				slot.primary = entry->rid;
 				slot.backing_serial = entry->physical.serial;
+				slot.cached_uniform_set = entry->cached_uniform_set;
 				slot.imported_unit_slot = unit_index;
 				slot.shader_set = shader_set;
 				slot.scene_depth_set1 = false;
@@ -1792,14 +1935,24 @@ GDExtensionDeviceSessionResultV1 Registry::production_set_create_try_fast_locked
 				slot.record_ring_count = 0;
 				slot.first_binding = request.use_count + request.binding_used;
 				slot.binding_count = count;
+				ProductionUseCell *dst_uses = request.uses + slot.first_binding;
 				for (uint32_t i = 0; i < count; ++i) {
-					request.uses[slot.first_binding + i].binding = bindings[i];
+#if defined(__GNUC__) || defined(__clang__)
+					if (i + 4u < count) {
+						__builtin_prefetch(&dst_uses[i + 4u].binding, 1, 1);
+					}
+#endif
+					dst_uses[i].binding = bindings[i];
 				}
 				request.binding_used += count;
 				request.note_use_touched_end(request.use_count + request.binding_used);
 				slot.use_count = 1;
 				slot.imported = true;
 				slot.cached_persistent_set = true;
+				slot.was_cached_persistent_set = true;
+				if (p_batch_cache && !slot.retiring) {
+					p_batch_cache->record_verified_persistent_set(index, entry->rid.get_id(), entry->physical.serial, entry->cached_uniform_set, entry->cached_shader_rid, entry->cached_set_format, entry->cached_set_fast_valid, bindings, count, unit_index, shader_set, slot.first_binding, true);
+				}
 				request.set_slot_creating(slot, false);
 				slot.handoff_error = OK;
 				request.returns[index].pending = false;
@@ -1816,6 +1969,591 @@ GDExtensionDeviceSessionResultV1 Registry::production_set_create_try_fast_locked
 		*r_miss_kind = cacheable ? 1u : 3u;
 	}
 	return result(ERR_BUSY);
+}
+
+GDExtensionDeviceSessionResultV1 Registry::production_set_create_batch_fast_locked(
+		ProductionRequest &request,
+		const AngeProductionSetCreateItemV1 *p_items,
+		uint32_t p_count,
+		const GDExtensionProductionSetBindingV1 *p_all_bindings,
+		uint32_t p_all_binding_count,
+		uint32_t p_start,
+		uint32_t &r_consumed,
+		uint32_t &r_failed_index,
+		ProductionBatchPrepCache *p_batch_cache) {
+	r_consumed = 0u;
+	r_failed_index = p_start;
+	if (p_start >= p_count || !p_batch_cache || p_batch_cache->slots_survived_unlock ||
+			!request.attachment || request.attachment->closing ||
+			request.frozen || request.capture_inflight ||
+			request.binding_used > request.capacity.resource_uses - request.use_count ||
+			request.revision > UINT64_MAX - uint64_t(request.capacity.graph_memberships) * 2 - uint64_t(request.capacity.native_memberships) * 2 - request.capacity.readbacks - request.capacity.resources - 8 ||
+			production_serials.exhausted || production_serials.next > UINT64_MAX - 2 || !request.next_control_serial) {
+		return result(OK);
+	}
+	auto &att = *request.attachment;
+	auto &table = att.persistent_set_lookup;
+	if (unlikely(table.is_empty())) {
+		return result(OK);
+	}
+
+	const uint32_t res_count = request.resource_count;
+	const uint32_t ret_cap = request.capacity.return_cells;
+	const uint32_t use_cap = request.capacity.resource_uses;
+	const uint64_t req_serial = request.serial;
+	ProductionResourceSlot *const res_ptr = request.resources;
+	ProductionUseCell *const uses_ptr = request.uses;
+	ProductionReturnCell *const ret_ptr = request.returns;
+	const ProductionBatchPrepCache::SlotSummary *const batch_slot_ptr = p_batch_cache->slots.ptr();
+	const uint32_t batch_slot_count = p_batch_cache->slots.size();
+	const uint32_t batch_slot_epoch = p_batch_cache->slot_epoch;
+
+	constexpr uint32_t PIPE_WIN = 8u;
+	struct PipelinedSet {
+		uint32_t item_idx;
+		uint32_t slot_idx;
+		uint32_t unit_idx;
+		uint32_t shader_set;
+		uint32_t binding_count;
+		const GDExtensionProductionSetBindingV1 *bindings;
+		uint64_t hash64;
+		PersistentSetEntry *entry;
+	};
+	thread_local PersistentSetKey tls_keys[PIPE_WIN];
+	PipelinedSet win[PIPE_WIN];
+
+	uint32_t cur = p_start;
+	while (cur < p_count) {
+		uint32_t w = 0u;
+		uint32_t projected_binding_used = request.binding_used;
+		const uint32_t max_w = MIN(PIPE_WIN, p_count - cur);
+
+		// Pass A: validate bindings against compact batch_slot_ptr, build keys + hash64, prefetch hash table slots.
+		for (; w < max_w; ++w) {
+			const uint32_t idx = cur + w;
+			const auto &item = p_items[idx];
+			if (unlikely(item.reserved || !item.binding_count || item.first_binding > p_all_binding_count ||
+						item.binding_count > p_all_binding_count - item.first_binding)) {
+				break;
+			}
+			const uint32_t slot_idx = item.resource_slot;
+			const uint32_t unit_idx = item.unit_slot;
+			const uint32_t shader_set = item.shader_set;
+			const uint32_t b_cnt = item.binding_count;
+			if (unlikely(slot_idx >= res_count || unit_idx >= res_count || slot_idx >= ret_cap ||
+						b_cnt > use_cap - request.use_count - projected_binding_used)) {
+				break;
+			}
+			const GDExtensionProductionSetBindingV1 *bindings = p_all_bindings + item.first_binding;
+			if (unlikely(shader_set == 1u &&
+						(is_scene_depth_snapshot_resource_slot(bindings[0].resource_slot) ||
+								bindings[0].resource_slot == CURVE_LUT_READONLY_RESOURCE_SLOT ||
+								bindings[0].resource_slot == RECORD_RING_STATS_RESOURCE_SLOT ||
+								bindings[0].resource_slot == RECORD_RING_PAYLOAD_RESOURCE_SLOT))) {
+				break;
+			}
+			if (unlikely(unit_idx >= batch_slot_count)) {
+				break;
+			}
+			const auto &unit_s = batch_slot_ptr[unit_idx];
+			if (unlikely(unit_s.epoch != batch_slot_epoch || (unit_s.flags & ProductionBatchPrepCache::FLAG_RETAINED_UNIT) == 0u)) {
+				break;
+			}
+			const auto &slot = res_ptr[slot_idx];
+			if (unlikely(slot.owned_serial != 0ull ||
+						slot.declaration.resource_kind != GDEXTENSION_PRODUCTION_SET_V1 ||
+						slot.declaration.ownership != GDEXTENSION_PRODUCTION_CREATED_BY_OWNER_V1 ||
+						slot.declaration.original_part != shader_set)) {
+				break;
+			}
+			PersistentSetKey &key = tls_keys[w];
+			key.shader_rid = unit_s.primary_rid;
+			key.shader_serial = unit_s.backing_serial;
+			key.shader_set = shader_set;
+			PersistentSetBindingKey *kb = key.prepare_bindings(b_cnt);
+			uint64_t h_acc = PersistentSetKey::hash_begin(unit_s.primary_rid, unit_s.backing_serial, shader_set, b_cnt);
+			bool all_ok = true;
+			for (uint32_t b = 0; b < b_cnt; ++b) {
+				const auto &binding = bindings[b];
+				if (unlikely(!production_dto_valid(binding) || binding.set != shader_set ||
+							binding.array_element || binding.offset || binding.resource_slot >= batch_slot_count ||
+							(b && bindings[b - 1u].binding >= binding.binding))) {
+					all_ok = false;
+					break;
+				}
+				const auto &bs = batch_slot_ptr[binding.resource_slot];
+				if (unlikely(bs.epoch != batch_slot_epoch ||
+							(bs.flags & ProductionBatchPrepCache::FLAG_RETAINED_STORAGE) == 0u ||
+							binding.bytes != bs.physical_bytes)) {
+					all_ok = false;
+					break;
+				}
+				kb[b] = { binding.binding, bs.primary_rid, bs.backing_serial };
+				h_acc = PersistentSetKey::hash_mix_binding(h_acc, binding.binding, bs.primary_rid, bs.backing_serial);
+			}
+			if (unlikely(!all_ok)) {
+				break;
+			}
+			const uint64_t h64 = PersistentSetKey::hash_finish(h_acc);
+			key.cached_hash64 = h64;
+			table.prefetch_slot(h64);
+			win[w] = { idx, slot_idx, unit_idx, shader_set, b_cnt, bindings, h64, nullptr };
+			projected_binding_used += b_cnt;
+		}
+		if (w == 0u) {
+			break;
+		}
+
+		// Pass B: probe hash table slots and prefetch PersistentSetEntry + target slot + binding uses.
+		uint32_t hit_w = 0u;
+		uint32_t pf_binding_cursor = request.use_count + request.binding_used;
+		for (; hit_w < w; ++hit_w) {
+			uint32_t pos = UINT32_MAX;
+			PersistentSetEntry *entry = table.probe_first_hash_match(win[hit_w].hash64, pos);
+			if (unlikely(entry == nullptr)) {
+				break;
+			}
+			win[hit_w].entry = entry;
+#if defined(__GNUC__) || defined(__clang__)
+			const uint8_t *eb = reinterpret_cast<const uint8_t *>(entry);
+			__builtin_prefetch(eb, 1, 1);
+			__builtin_prefetch(eb + 128, 0, 1);
+			__builtin_prefetch(eb + 256, 0, 1);
+			const uint8_t *sb = reinterpret_cast<const uint8_t *>(&res_ptr[win[hit_w].slot_idx]);
+			__builtin_prefetch(sb + 128, 1, 1);
+			__builtin_prefetch(sb + 256, 1, 1);
+			__builtin_prefetch(&ret_ptr[win[hit_w].slot_idx], 1, 1);
+			__builtin_prefetch(&uses_ptr[pf_binding_cursor].binding, 1, 1);
+			if (win[hit_w].binding_count > 1u) {
+				__builtin_prefetch(&uses_ptr[pf_binding_cursor + 1u].binding, 1, 1);
+			}
+#endif
+			pf_binding_cursor += win[hit_w].binding_count;
+		}
+		if (hit_w == 0u) {
+			break;
+		}
+
+		// Pass C: exact key verify, attach, populate slot & verified_sets, touch LRU.
+		bool stopped_mid_window = false;
+		for (uint32_t k = 0; k < hit_w; ++k) {
+			const auto &pw = win[k];
+			PersistentSetEntry *entry = pw.entry;
+			if (unlikely(!(entry->key == tls_keys[k]))) {
+				PersistentSetEntry **found = table.getptr(tls_keys[k]);
+				entry = (found && *found) ? *found : nullptr;
+			}
+			if (unlikely(!entry || entry->evicted || entry->physical.use_closed.load(std::memory_order_relaxed))) {
+				stopped_mid_window = true;
+				break;
+			}
+			auto &slot = res_ptr[pw.slot_idx];
+			const Error attach_err = slot.uses[0].attach_locked_fast(entry->physical, request, req_serial);
+			if (unlikely(attach_err != OK)) {
+				stopped_mid_window = true;
+				break;
+			}
+			const uint32_t first_b = request.use_count + request.binding_used;
+			slot.owned_serial = entry->serial;
+			slot.primary = entry->rid;
+			slot.backing_serial = entry->physical.serial;
+			slot.cached_uniform_set = entry->cached_uniform_set;
+			slot.imported_unit_slot = pw.unit_idx;
+			slot.shader_set = pw.shader_set;
+			slot.scene_depth_set1 = false;
+			slot.curve_lut_set1 = false;
+			slot.curve_lut_count = 0;
+			slot.record_ring_set1 = false;
+			slot.record_ring_count = 0;
+			slot.first_binding = first_b;
+			slot.binding_count = pw.binding_count;
+			ProductionUseCell *dst_uses = uses_ptr + first_b;
+			const GDExtensionProductionSetBindingV1 *src_b = pw.bindings;
+			const uint32_t bc = pw.binding_count;
+			for (uint32_t b = 0; b < bc; ++b) {
+#if defined(__GNUC__) || defined(__clang__)
+				if (b + 4u < bc) {
+					__builtin_prefetch(&dst_uses[b + 4u].binding, 1, 1);
+				}
+#endif
+				dst_uses[b].binding = src_b[b];
+			}
+			request.binding_used += bc;
+			request.note_use_touched_end(request.use_count + request.binding_used);
+			slot.use_count = 1;
+			slot.imported = true;
+			slot.cached_persistent_set = true;
+			slot.was_cached_persistent_set = true;
+			if (likely(!slot.retiring)) {
+				p_batch_cache->record_verified_persistent_set(
+						pw.slot_idx, entry->rid.get_id(), entry->physical.serial,
+						entry->cached_uniform_set, entry->cached_shader_rid, entry->cached_set_format,
+						entry->cached_set_fast_valid, src_b, bc, pw.unit_idx, pw.shader_set, first_b, true);
+			}
+			if (unlikely(slot.creating || slot.creating_set_counted)) {
+				request.set_slot_creating(slot, false);
+			}
+			slot.handoff_error = OK;
+			ret_ptr[pw.slot_idx].pending = false;
+			ret_ptr[pw.slot_idx].serial = 0;
+			entry->last_used_tick = ++att.persistent_set_tick;
+			att.persistent_set_lru_touch(entry);
+			++cur;
+			++r_consumed;
+		}
+		if (stopped_mid_window || hit_w < w || w < max_w) {
+			break;
+		}
+	}
+	return result(OK);
+}
+
+GDExtensionDeviceSessionResultV1 Registry::production_set_create_scene_depth_rt_locked(
+		ProductionRequest &request,
+		RenderingDevice &rd,
+		uint32_t index,
+		uint32_t unit_index,
+		uint32_t shader_set,
+		const GDExtensionProductionSetBindingV1 *bindings,
+		uint32_t count,
+		bool &r_handled,
+		bool &r_rd_locked) {
+	r_handled = false;
+	if (!count || !valid(bindings) || shader_set != 1u ||
+			index >= request.resource_count || unit_index >= request.resource_count || index >= request.capacity.return_cells) {
+		return result(ERR_BUSY);
+	}
+	if (rd.render_thread_id != Thread::get_caller_id() || !rd.driver ||
+			rd.production_finalization_started.load(std::memory_order_acquire) || rd._recording_error() != OK) {
+		return result(ERR_BUSY);
+	}
+	const auto &attachment = *request.attachment;
+	const auto &owner = records[attachment.library];
+	const auto &device = device_records[attachment.device];
+	if (attachment.closing || owner.natural_close_draining || !owner.attached || owner.quiescing || owner.close_started || owner.close_error != OK ||
+			owner.guard_enrollment != GuardEnrollment::QUALIFIED || request.cancelled || request.release_started ||
+			request.frozen || request.capture_inflight || request.creating_set_count != 0 ||
+			request.control.state != ProductionControlState::OWNER_CONSUMED || !device.live) {
+		return result(ERR_BUSY);
+	}
+	if (request.binding_used > request.capacity.resource_uses - request.use_count ||
+			count > request.capacity.resource_uses - request.use_count - request.binding_used ||
+			request.revision > UINT64_MAX - uint64_t(request.capacity.graph_memberships) * 2 - uint64_t(request.capacity.native_memberships) * 2 - request.capacity.readbacks - request.capacity.resources - 8 ||
+			production_serials.exhausted || production_serials.next > UINT64_MAX - 2) {
+		return result(ERR_BUSY);
+	}
+	auto &slot = request.resources[index];
+	const auto &unit = request.resources[unit_index];
+	if (slot.owned_serial || slot.declaration.resource_kind != GDEXTENSION_PRODUCTION_SET_V1 ||
+			slot.declaration.ownership != GDEXTENSION_PRODUCTION_CREATED_BY_OWNER_V1 ||
+			slot.declaration.original_part != 1u || !unit.imported || unit.retiring ||
+			unit.declaration.resource_kind != GDEXTENSION_PRODUCTION_UNIT_V1 || unit.use_count != 2 ||
+			!unit.uses[0].same_physical() || !unit.uses[0].linked() || !unit.uses[0].physical ||
+			unit.uses[0].physical->use_closed.load(std::memory_order_relaxed) ||
+			unit.secondary.is_null() || unit.uses[0].physical->serial == 0ull) {
+		return result(ERR_BUSY);
+	}
+	uint32_t sd_entry_count = 0;
+	while (sd_entry_count < count && is_scene_depth_snapshot_resource_slot(bindings[sd_entry_count].resource_slot)) {
+		++sd_entry_count;
+	}
+	uint32_t curve_lut_count = 0;
+	while (sd_entry_count + curve_lut_count < count &&
+			bindings[sd_entry_count + curve_lut_count].resource_slot == CURVE_LUT_READONLY_RESOURCE_SLOT) {
+		++curve_lut_count;
+	}
+	const uint32_t ring_base = sd_entry_count + curve_lut_count;
+	uint32_t ring_entries = 0;
+	while (ring_base + ring_entries < count &&
+			(bindings[ring_base + ring_entries].resource_slot == RECORD_RING_STATS_RESOURCE_SLOT ||
+					bindings[ring_base + ring_entries].resource_slot == RECORD_RING_PAYLOAD_RESOURCE_SLOT)) {
+		++ring_entries;
+	}
+	if (sd_entry_count == 0u || sd_entry_count > MAX_SCENE_DEPTH_SET1_PAIRS ||
+			curve_lut_count > MAX_CURVE_LUT_SET1_SLOTS || (ring_entries % 2u) != 0u) {
+		return result(ERR_BUSY);
+	}
+	const uint32_t record_ring_count = ring_entries / 2u;
+	if (record_ring_count > MAX_RECORD_RING_SET1_SLOTS) {
+		return result(ERR_BUSY);
+	}
+	if (!r_rd_locked) {
+		if (!rd._thread_safe_.try_lock()) {
+			return result(ERR_BUSY);
+		}
+		r_rd_locked = true;
+	}
+	const auto *shader = rd.shader_owner.get_or_null(unit.secondary);
+	if (!shader || uint32_t(shader->uniform_sets.size()) <= 1u) {
+		return result(ERR_BUSY);
+	}
+	struct SceneDepthSpec {
+		uint64_t viewport_rid = 0ull;
+		float slab_m = 0.50f;
+		float jump_m = 0.50f;
+		uint32_t base_binding = 0u;
+		bool want_normal = false;
+	};
+	SceneDepthSpec specs[MAX_SCENE_DEPTH_SET1_PAIRS];
+	uint32_t sd_expanded_bindings = 0u;
+	for (uint32_t d = 0; d < sd_entry_count; ++d) {
+		const auto &b = bindings[d];
+		const bool want_normal = (b.resource_slot == SCENE_DEPTH_SNAPSHOT_TRIPLE_RESOURCE_SLOT);
+		if (!production_dto_valid(b) || b.set != 1u || b.binding != sd_expanded_bindings ||
+				b.array_element > 1u || !is_scene_depth_snapshot_resource_slot(b.resource_slot) ||
+				!decode_scene_depth_pair_params(b.bytes, specs[d].slab_m, specs[d].jump_m)) {
+			return result(ERR_BUSY);
+		}
+		specs[d].viewport_rid = b.offset;
+		specs[d].base_binding = sd_expanded_bindings;
+		specs[d].want_normal = want_normal;
+		sd_expanded_bindings += want_normal ? 3u : 2u;
+	}
+	const uint32_t prefix_count = sd_entry_count + curve_lut_count + 2u * record_ring_count;
+	const uint32_t storage_count = count - prefix_count;
+	if (uint32_t(shader->uniform_sets[1].size()) != sd_expanded_bindings + curve_lut_count + 2u * record_ring_count + storage_count) {
+		return result(ERR_BUSY);
+	}
+	for (uint32_t l = 0; l < curve_lut_count; ++l) {
+		const auto &b = bindings[sd_entry_count + l];
+		if (!production_dto_valid(b) || b.set != 1u || b.binding != sd_expanded_bindings + l ||
+				b.array_element != 0u || b.resource_slot != CURVE_LUT_READONLY_RESOURCE_SLOT ||
+				b.offset != l || b.bytes != CURVE_LUT_READONLY_BYTES) {
+			return result(ERR_BUSY);
+		}
+	}
+	for (uint32_t r = 0; r < record_ring_count; ++r) {
+		const uint32_t stats_idx = sd_expanded_bindings + curve_lut_count + 2u * r;
+		const uint32_t payload_idx = stats_idx + 1u;
+		const auto &sb = bindings[ring_base + 2u * r];
+		const auto &pb = bindings[ring_base + 2u * r + 1u];
+		if (!production_dto_valid(sb) || sb.set != 1u || sb.binding != stats_idx ||
+				sb.array_element != 0u || sb.resource_slot != RECORD_RING_STATS_RESOURCE_SLOT ||
+				sb.offset != r || sb.bytes != RECORD_RING_STATS_BYTES ||
+				!production_dto_valid(pb) || pb.set != 1u || pb.binding != payload_idx ||
+				pb.array_element != 0u || pb.resource_slot != RECORD_RING_PAYLOAD_RESOURCE_SLOT ||
+				pb.offset != r || !is_valid_record_ring_payload_bytes(pb.bytes)) {
+			return result(ERR_BUSY);
+		}
+	}
+	thread_local LocalVector<PersistentSetBindingKey> tls_trailing_keys;
+	tls_trailing_keys.resize(storage_count);
+	for (uint32_t s = 0; s < storage_count; ++s) {
+		const auto &b = bindings[prefix_count + s];
+		if (!production_dto_valid(b) || b.set != 1u || b.array_element || b.offset ||
+				b.resource_slot >= request.resource_count ||
+				b.binding < sd_expanded_bindings + curve_lut_count + 2u * record_ring_count ||
+				(s > 0 && bindings[prefix_count + s - 1u].binding >= b.binding)) {
+			return result(ERR_BUSY);
+		}
+		const auto &res = request.resources[b.resource_slot];
+		if (res.declaration.resource_kind != GDEXTENSION_PRODUCTION_STORAGE_V1 ||
+				res.declaration.ownership != GDEXTENSION_PRODUCTION_RETAINED_PREPARED_V1 ||
+				!res.imported || res.retiring || res.output_alias_prepared ||
+				!res.output_predecessor_view.is_empty() || res.output_guard_readonly || res.output_guard_history ||
+				res.use_count != 1 || !res.uses[0].same_physical() || !res.uses[0].linked() ||
+				!res.uses[0].physical || res.uses[0].physical->use_closed.load(std::memory_order_relaxed) ||
+				res.primary.is_null() || !res.backing_serial || b.bytes != res.declaration.physical_bytes) {
+			return result(ERR_BUSY);
+		}
+		tls_trailing_keys[s] = { b.binding, res.primary.get_id(), res.backing_serial };
+	}
+	const uint64_t lut_zero_rid = request.attachment->cached_curve_lut_zero_rid;
+	const uint64_t ring_stats_rid = request.attachment->cached_ring_stats_rid;
+	const uint64_t ring_payload_rid = request.attachment->cached_ring_payload_rid;
+	if ((curve_lut_count > 0u && lut_zero_rid == 0ull) ||
+			(record_ring_count > 0u && (ring_stats_rid == 0ull || ring_payload_rid == 0ull))) {
+		return result(ERR_BUSY);
+	}
+	const uint64_t unit_shader_rid = unit.secondary.get_id();
+	const uint64_t unit_shader_serial = unit.uses[0].physical->serial;
+	const uint64_t req_serial = request.serial;
+
+	Ref<RendererRD::ParticlesCollisionSceneRD::DepthReadLease> acquired_leases[MAX_SCENE_DEPTH_SET1_PAIRS];
+	RID acquired_normal_textures[MAX_SCENE_DEPTH_SET1_PAIRS];
+	RID sd_meta_rids[MAX_SCENE_DEPTH_SET1_PAIRS];
+	RID sd_depth_rids[MAX_SCENE_DEPTH_SET1_PAIRS];
+	RendererRD::ParticlesCollisionSceneRD *collision_scene = nullptr;
+	Error acq_err = OK;
+
+	++request.capture_inflight;
+	rd._thread_safe_.unlock();
+	r_rd_locked = false;
+	unlock_mutex_for_call();
+	{
+		collision_scene = RendererRD::ParticlesCollisionSceneRD::get_for_device(&rd);
+		if (!collision_scene || !collision_scene->is_initialized()) {
+			acq_err = ERR_UNAVAILABLE;
+		} else {
+			for (uint32_t d = 0; d < sd_entry_count; ++d) {
+				GDExtensionSceneOpaque32V1 sample_token = {};
+				acq_err = collision_scene->acquire_depth_snapshot_read_lease(
+						RID::from_uint64(specs[d].viewport_rid),
+						specs[d].slab_m,
+						specs[d].jump_m,
+						acquired_leases[d],
+						sample_token,
+						nullptr,
+						specs[d].want_normal);
+				if (acq_err != OK || acquired_leases[d].is_null()) {
+					if (acq_err == OK) {
+						acq_err = ERR_CANT_CREATE;
+					}
+					break;
+				}
+				const Ref<RendererRD::ParticlesCollisionSceneRD::DepthSnapshotGeneration> gen = acquired_leases[d]->get_generation();
+				if (gen.is_null() || gen->meta_buffer.is_null() || gen->depth_texture.is_null() ||
+						!rd.texture_is_valid(gen->depth_texture)) {
+					acq_err = ERR_CANT_CREATE;
+					break;
+				}
+				sd_meta_rids[d] = gen->meta_buffer;
+				sd_depth_rids[d] = gen->depth_texture;
+				if (specs[d].want_normal) {
+					const RID normal_tex = collision_scene->get_depth_snapshot_normal_texture(gen);
+					if (normal_tex.is_null()) {
+						acq_err = ERR_CANT_CREATE;
+						break;
+					}
+					acquired_normal_textures[d] = normal_tex;
+				}
+			}
+			if (acq_err != OK && collision_scene) {
+				for (uint32_t d = 0; d < sd_entry_count; ++d) {
+					if (acquired_leases[d].is_valid()) {
+						(void)collision_scene->release_depth_snapshot_read_lease(acquired_leases[d]);
+					}
+				}
+			}
+		}
+	}
+	rd._thread_safe_.lock();
+	r_rd_locked = true;
+	relock_mutex_after_call();
+	CRASH_COND(!request.capture_inflight || slot.request != &request);
+
+	auto release_leases_and_bail = [&]() -> GDExtensionDeviceSessionResultV1 {
+		if (collision_scene) {
+			rd._thread_safe_.unlock();
+			r_rd_locked = false;
+			unlock_mutex_for_call();
+			for (uint32_t d = 0; d < sd_entry_count; ++d) {
+				if (acquired_leases[d].is_valid()) {
+					(void)collision_scene->release_depth_snapshot_read_lease(acquired_leases[d]);
+				}
+			}
+			rd._thread_safe_.lock();
+			r_rd_locked = true;
+			relock_mutex_after_call();
+		}
+		--request.capture_inflight;
+		return result(ERR_BUSY);
+	};
+
+	if (acq_err != OK) {
+		--request.capture_inflight;
+		return result(ERR_BUSY);
+	}
+	if (unlikely(request.serial != req_serial || request.cancelled || request.release_started || request.frozen ||
+				request.source_device_lost || !request.attachment || request.attachment->closing ||
+				slot.owned_serial != 0ull ||
+				request.binding_used > request.capacity.resource_uses - request.use_count ||
+				count > request.capacity.resource_uses - request.use_count - request.binding_used)) {
+		return release_leases_and_bail();
+	}
+
+	thread_local PersistentSetKey tls_sd_key;
+	tls_sd_key.shader_rid = unit_shader_rid;
+	tls_sd_key.shader_serial = unit_shader_serial;
+	tls_sd_key.shader_set = 1u;
+	const uint32_t total_key_bindings = sd_expanded_bindings + curve_lut_count + 2u * record_ring_count + storage_count;
+	PersistentSetBindingKey *ck = tls_sd_key.prepare_bindings(total_key_bindings);
+	uint64_t h_acc = PersistentSetKey::hash_begin(unit_shader_rid, unit_shader_serial, 1u, total_key_bindings);
+	for (uint32_t d = 0; d < sd_entry_count; ++d) {
+		const uint32_t base = specs[d].base_binding;
+		ck[base + 0u] = { base + 0u, sd_meta_rids[d].get_id(), PERSISTENT_SET_EXTERNAL_SERIAL };
+		ck[base + 1u] = { base + 1u, sd_depth_rids[d].get_id(), PERSISTENT_SET_EXTERNAL_SERIAL };
+		h_acc = PersistentSetKey::hash_mix_binding(h_acc, base + 0u, sd_meta_rids[d].get_id(), PERSISTENT_SET_EXTERNAL_SERIAL);
+		h_acc = PersistentSetKey::hash_mix_binding(h_acc, base + 1u, sd_depth_rids[d].get_id(), PERSISTENT_SET_EXTERNAL_SERIAL);
+		if (specs[d].want_normal) {
+			ck[base + 2u] = { base + 2u, acquired_normal_textures[d].get_id(), PERSISTENT_SET_EXTERNAL_SERIAL };
+			h_acc = PersistentSetKey::hash_mix_binding(h_acc, base + 2u, acquired_normal_textures[d].get_id(), PERSISTENT_SET_EXTERNAL_SERIAL);
+		}
+	}
+	for (uint32_t l = 0; l < curve_lut_count; ++l) {
+		const uint32_t b_idx = sd_expanded_bindings + l;
+		ck[b_idx] = { b_idx, lut_zero_rid, PERSISTENT_SET_IMMORTAL_SERIAL };
+		h_acc = PersistentSetKey::hash_mix_binding(h_acc, b_idx, lut_zero_rid, PERSISTENT_SET_IMMORTAL_SERIAL);
+	}
+	for (uint32_t r = 0; r < record_ring_count; ++r) {
+		const uint32_t stats_idx = sd_expanded_bindings + curve_lut_count + 2u * r;
+		const uint32_t payload_idx = stats_idx + 1u;
+		ck[stats_idx] = { stats_idx, ring_stats_rid, PERSISTENT_SET_IMMORTAL_SERIAL };
+		ck[payload_idx] = { payload_idx, ring_payload_rid, PERSISTENT_SET_IMMORTAL_SERIAL };
+		h_acc = PersistentSetKey::hash_mix_binding(h_acc, stats_idx, ring_stats_rid, PERSISTENT_SET_IMMORTAL_SERIAL);
+		h_acc = PersistentSetKey::hash_mix_binding(h_acc, payload_idx, ring_payload_rid, PERSISTENT_SET_IMMORTAL_SERIAL);
+	}
+	for (uint32_t s = 0; s < storage_count; ++s) {
+		const uint32_t b_idx = sd_expanded_bindings + curve_lut_count + 2u * record_ring_count + s;
+		ck[b_idx] = tls_trailing_keys[s];
+		h_acc = PersistentSetKey::hash_mix_binding(h_acc, tls_trailing_keys[s].binding, tls_trailing_keys[s].rid, tls_trailing_keys[s].backing_serial);
+	}
+	tls_sd_key.cached_hash64 = PersistentSetKey::hash_finish(h_acc);
+
+	PersistentSetEntry **existing = request.attachment->persistent_set_lookup.getptr(tls_sd_key);
+	if (unlikely(!existing || !*existing || (*existing)->evicted || (*existing)->physical.use_closed.load(std::memory_order_relaxed))) {
+		return release_leases_and_bail();
+	}
+	PersistentSetEntry *entry = *existing;
+	const auto *existing_set = rd.uniform_set_owner.get_or_null(entry->rid);
+	if (unlikely(!existing_set || !existing_set->driver_id || existing_set->qualification_return != &entry->physical)) {
+		return release_leases_and_bail();
+	}
+	const Error attach_err = slot.uses[0].attach_locked_fast(entry->physical, request, req_serial);
+	if (unlikely(attach_err != OK)) {
+		return release_leases_and_bail();
+	}
+	--request.capture_inflight;
+	fill_persistent_set_uniform_meta(entry, existing_set);
+	slot.owned_serial = entry->serial;
+	slot.primary = entry->rid;
+	slot.backing_serial = entry->physical.serial;
+	slot.cached_uniform_set = entry->cached_uniform_set;
+	slot.imported_unit_slot = unit_index;
+	slot.shader_set = 1u;
+	slot.scene_depth_set1 = true;
+	slot.scene_depth_lease_count = sd_entry_count;
+	for (uint32_t d = 0; d < sd_entry_count; ++d) {
+		slot.scene_depth_leases[d] = acquired_leases[d];
+		slot.scene_depth_normal_textures[d] = acquired_normal_textures[d];
+	}
+	slot.curve_lut_set1 = (curve_lut_count > 0u);
+	slot.curve_lut_count = curve_lut_count;
+	slot.record_ring_set1 = (record_ring_count > 0u);
+	if (slot.record_ring_set1) {
+		request.has_record_ring_set1 = true;
+	}
+	slot.record_ring_count = record_ring_count;
+	slot.first_binding = request.use_count + request.binding_used;
+	slot.binding_count = count;
+	ProductionUseCell *dst_uses = request.uses + slot.first_binding;
+	for (uint32_t i = 0; i < count; ++i) {
+		dst_uses[i].binding = bindings[i];
+	}
+	request.binding_used += count;
+	request.note_use_touched_end(request.use_count + request.binding_used);
+	slot.use_count = 1;
+	slot.imported = true;
+	slot.cached_persistent_set = true;
+	slot.was_cached_persistent_set = true;
+	request.set_slot_creating(slot, false);
+	slot.handoff_error = OK;
+	request.returns[index].pending = false;
+	request.returns[index].serial = 0;
+	entry->last_used_tick = ++request.attachment->persistent_set_tick;
+	request.attachment->persistent_set_lru_touch(entry);
+	r_handled = true;
+	return result(OK);
 }
 
 GDExtensionDeviceSessionResultV1 Registry::production_set_create_miss_rt_locked(
@@ -1931,6 +2669,7 @@ GDExtensionDeviceSessionResultV1 Registry::production_set_create_miss_rt_locked(
 		return result(ERR_BUSY);
 	}
 	entry->rid = rid;
+	fill_persistent_set_uniform_meta(entry, rd.uniform_set_owner.get_or_null(rid));
 	entry->physical.rid = rid.get_id();
 	entry->last_used_tick = ++request.attachment->persistent_set_tick;
 	request.attachment->persistent_set_push_live(entry);
@@ -1947,6 +2686,7 @@ GDExtensionDeviceSessionResultV1 Registry::production_set_create_miss_rt_locked(
 		slot.owned_serial = entry->serial;
 		slot.primary = entry->rid;
 		slot.backing_serial = entry->physical.serial;
+		slot.cached_uniform_set = entry->cached_uniform_set;
 		slot.imported_unit_slot = unit_index;
 		slot.shader_set = shader_set;
 		slot.scene_depth_set1 = false;
@@ -1964,6 +2704,7 @@ GDExtensionDeviceSessionResultV1 Registry::production_set_create_miss_rt_locked(
 		slot.use_count = 1;
 		slot.imported = true;
 		slot.cached_persistent_set = true;
+		slot.was_cached_persistent_set = true;
 		request.returns[index].pending = false;
 		request.returns[index].serial = 0;
 	}
@@ -2058,6 +2799,7 @@ GDExtensionDeviceSessionResultV1 Registry::production_raster_prepare(GDExtension
 			for (uint32_t i = 0; i < 4; ++i) {
 				auto &slot = request->resources[i];
 				slot.owned_serial = owner; // One raster owner, four distinct physical identities.
+				slot.owned_physical_used = true;
 				production_serials.take(slot.retire_serial);
 				production_serials.take(slot.owned_physical.serial);
 				slot.owned_physical.bridge = request->attachment->serial;
@@ -2677,6 +3419,7 @@ Error Registry::production_create_execute_locked(ProductionRequest &request, Ren
 					const auto *existing_set = rd.uniform_set_owner.get_or_null((*existing)->rid);
 					if (existing_set && existing_set->driver_id && existing_set->qualification_return == &(*existing)->physical) {
 						PersistentSetEntry *entry = *existing;
+						fill_persistent_set_uniform_meta(entry, existing_set);
 						const Error attach_err = slot.uses[0].attach(entry->physical, request, request.serial);
 						if (attach_err != OK) {
 							release_acquired_leases_unlocked();
@@ -2687,9 +3430,11 @@ Error Registry::production_create_execute_locked(ProductionRequest &request, Ren
 						slot.owned_serial = entry->serial;
 						slot.primary = entry->rid;
 						slot.backing_serial = entry->physical.serial;
+						slot.cached_uniform_set = entry->cached_uniform_set;
 						slot.use_count = 1;
 						slot.imported = true;
 						slot.cached_persistent_set = true;
+						slot.was_cached_persistent_set = true;
 						slot.scene_depth_lease_count = sd_entry_count;
 						for (uint32_t d = 0; d < sd_entry_count; ++d) {
 							slot.scene_depth_leases[d] = acquired_leases[d];
@@ -2736,6 +3481,7 @@ Error Registry::production_create_execute_locked(ProductionRequest &request, Ren
 					return fail_err == ERR_BUSY ? ERR_BUSY : finish(fail_err);
 				}
 				entry->rid = rid;
+				fill_persistent_set_uniform_meta(entry, rd.uniform_set_owner.get_or_null(rid));
 				entry->physical.rid = rid.get_id();
 				entry->last_used_tick = ++request.attachment->persistent_set_tick;
 				request.attachment->persistent_set_push_live(entry);
@@ -2757,9 +3503,11 @@ Error Registry::production_create_execute_locked(ProductionRequest &request, Ren
 				slot.owned_serial = entry->serial;
 				slot.primary = entry->rid;
 				slot.backing_serial = entry->physical.serial;
+				slot.cached_uniform_set = entry->cached_uniform_set;
 				slot.use_count = 1;
 				slot.imported = true;
 				slot.cached_persistent_set = true;
+				slot.was_cached_persistent_set = true;
 				slot.scene_depth_lease_count = sd_entry_count;
 				for (uint32_t d = 0; d < sd_entry_count; ++d) {
 					slot.scene_depth_leases[d] = acquired_leases[d];
@@ -2834,9 +3582,13 @@ Error Registry::production_create_execute_locked(ProductionRequest &request, Ren
 					PersistentSetEntry **existing = request.attachment->persistent_set_lookup.getptr(cache_key);
 					if (existing && *existing && !(*existing)->evicted && !(*existing)->physical.use_closed.load()) {
 						PersistentSetEntry *entry = *existing;
+						if (!entry->cached_uniform_set || !entry->cached_set_fast_valid) {
+							fill_persistent_set_uniform_meta(entry, rd.uniform_set_owner.get_or_null(entry->rid));
+						}
 						slot.owned_serial = entry->serial;
 						slot.primary = entry->rid;
 						slot.backing_serial = entry->physical.serial;
+						slot.cached_uniform_set = entry->cached_uniform_set;
 						const Error attach_err = slot.uses[0].attach(entry->physical, request, request.serial);
 						if (attach_err == OK) {
 							slot.use_count = 1;
@@ -2877,6 +3629,7 @@ Error Registry::production_create_execute_locked(ProductionRequest &request, Ren
 						return fail_err == ERR_BUSY ? ERR_BUSY : finish(fail_err);
 					}
 					entry->rid = rid;
+					fill_persistent_set_uniform_meta(entry, rd.uniform_set_owner.get_or_null(rid));
 					entry->physical.rid = rid.get_id();
 					entry->last_used_tick = ++request.attachment->persistent_set_tick;
 					request.attachment->persistent_set_push_live(entry);
@@ -2891,6 +3644,7 @@ Error Registry::production_create_execute_locked(ProductionRequest &request, Ren
 					slot.owned_serial = entry->serial;
 					slot.primary = entry->rid;
 					slot.backing_serial = entry->physical.serial;
+					slot.cached_uniform_set = entry->cached_uniform_set;
 					const Error attach_err = slot.uses[0].attach(entry->physical, request, request.serial);
 					if (attach_err == OK) {
 						slot.use_count = 1;

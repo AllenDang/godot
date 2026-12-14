@@ -571,6 +571,7 @@ GDExtensionDeviceSessionResultV1 Registry::camera_ready_bind_request(GDExtension
 			}
 			return status(ERR_ALREADY_IN_USE);
 		}
+		request->has_native_output_action = true;
 		auto &subscriber = action.camera_ready_subscriber;
 		subscriber.registry = this;
 		subscriber.attachment = { instance, attachment->serial };

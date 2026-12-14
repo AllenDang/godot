@@ -356,6 +356,7 @@ GDExtensionDeviceSessionResultV1 Registry::qualification_close(GDExtensionQualif
 	for (auto *&entry : qualification_bridges) {
 		if (entry == bridge) {
 			entry = nullptr;
+			bump_resource_permission_epoch();
 			break;
 		}
 	}

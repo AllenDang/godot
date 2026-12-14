@@ -371,13 +371,49 @@ class ProductionResourceSlot {
 	ProductionRequest *request = nullptr;
 	uint64_t request_serial = 0;
 	GDExtensionProductionResourceV1 declaration = {};
-	ProductionResourceUse uses[2];
-	uint32_t use_count = 0;
+	// Hot fields grouped at the top of ProductionResourceSlot so Stage 2,
+	// val_cache, report, release, unpin, and fast reset touch only 2 cache
+	// lines (CL0: identity + decl + RIDs + hot flags; CL1: uses[0]) instead
+	// of 4-13 across ~1.6 KB.
 	RID primary, secondary;
 	uint64_t backing_serial = 0;
+	void *cached_uniform_set = nullptr;
+	uint32_t use_count = 0;
+	uint32_t hazard_canonical_slot = UINT32_MAX;
+	bool imported = false;
+	bool creating = false, creating_set_counted = false, batched_set_create = false, cached_persistent_set = false, was_cached_persistent_set = false, owned_physical_used = false, retiring = false, returned = false;
+	bool output_alias_prepared = false;
+	bool output_set_deferred = false;
+	bool output_guard_readonly = false;
+	bool output_guard_history = false;
+	bool scene_depth_set1 = false;
+	bool curve_lut_set1 = false;
+	bool record_ring_set1 = false;
+	bool transfer_pending = false, transfer_staged = false;
+	ProductionResourceUse uses[2];
 	uint32_t imported_unit_slot = UINT32_MAX;
 	uint32_t shader_set = UINT32_MAX;
 	uint32_t first_binding = UINT32_MAX, binding_count = 0;
+	uint64_t owned_serial = 0, retire_serial = 0;
+	uint32_t scene_depth_lease_count = 0;
+	uint32_t curve_lut_count = 0;
+	uint32_t record_ring_count = 0;
+	Error handoff_error = OK;
+	uint32_t last_dispatch_write_epoch = 0;
+	uint32_t last_dispatch_write_span_count = 0;
+	uint32_t last_dispatch_read_epoch = 0;
+	uint32_t last_dispatch_read_span_count = 0;
+	// Independent CPU allocation pointers & material hold check fields kept in
+	// the warm prefix so report/release/reset avoid touching the cold tail.
+	ProductionOutputMetadataLease *metadata_consumer = nullptr;
+	void *metadata_data = nullptr;
+	RID material_pipeline_reservation;
+	// Readonly predecessor custody; distinct from writable current-slot aliases.
+	// The original paid ViewCell pins both its arena and slot incarnation.
+	RendererRD::ExternalPacketViewLease output_predecessor_view;
+	// Original request storage; never a borrowed stack address or Output cell.
+	RenderingDevice::NativeImmutableHold material_pipeline_shader_hold;
+	// --- Cold tail (never read/written on steady-state compute/upload/readback/persistent-set slots) ---
 	// Per-resource bounded disjoint multi-span RAW/WAW/WAR hazard tracker within
 	// the active compute list (BUG-195A, BUG-196A). Storing up to MAX_HAZARD_SPANS
 	// sorted disjoint spans avoids false-positive bounding-hull splits across
@@ -387,22 +423,10 @@ class ProductionResourceSlot {
 		uint64_t begin = 0;
 		uint64_t end = 0;
 	};
-	uint32_t last_dispatch_write_epoch = 0;
-	uint32_t last_dispatch_write_span_count = 0;
 	HazardSpan last_dispatch_write_spans[MAX_HAZARD_SPANS] = {};
-	uint32_t last_dispatch_read_epoch = 0;
-	uint32_t last_dispatch_read_span_count = 0;
 	HazardSpan last_dispatch_read_spans[MAX_HAZARD_SPANS] = {};
-	uint32_t hazard_canonical_slot = UINT32_MAX;
-	bool imported = false;
-	bool scene_depth_set1 = false;
-	uint32_t scene_depth_lease_count = 0;
 	Ref<SceneReadContent> scene_depth_leases[MAX_SCENE_DEPTH_SET1_PAIRS];
 	RID scene_depth_normal_textures[MAX_SCENE_DEPTH_SET1_PAIRS];
-	bool curve_lut_set1 = false;
-	uint32_t curve_lut_count = 0;
-	bool record_ring_set1 = false;
-	uint32_t record_ring_count = 0;
 	// Nonowning alias of an actual output DISPOSAL_MEMBER. The native group
 	// remains the sole free owner; owned_physical is never populated for this.
 	NativeDisposalWitness output_witness;
@@ -410,9 +434,6 @@ class ProductionResourceSlot {
 	uint64_t output_group_serial = 0, output_root_serial = 0;
 	uint32_t output_member_ordinal = UINT32_MAX;
 	uint32_t output_member_use_index = UINT32_MAX;
-	// Readonly predecessor custody; distinct from writable current-slot aliases.
-	// The original paid ViewCell pins both its arena and slot incarnation.
-	RendererRD::ExternalPacketViewLease output_predecessor_view;
 	bool output_predecessor_no_records = false; // Explicit cap0 old-status retention anchor, never a records source.
 	NativeDisposalWitness output_predecessor_witness;
 	GDExtensionOutputTokenV1 output_predecessor_token = {};
@@ -422,30 +443,17 @@ class ProductionResourceSlot {
 	uint32_t output_predecessor_use = UINT32_MAX;
 	uint64_t output_predecessor_action = UINT64_MAX;
 	// K-owned GuardStatus32, never one of the producer-writable output roles.
-	bool output_guard_readonly = false;
 	// One prior K status association. All declared physical consumers are checked;
 	// no singleton gather, semantic shader tag, or independent view pin.
-	bool output_guard_history = false;
 	uint32_t output_guard_anchor = UINT32_MAX;
 	uint64_t output_guard_consumer = UINT64_MAX, output_guard_finalizer = UINT64_MAX;
-	bool output_alias_prepared = false;
-	bool output_set_deferred = false;
 	uint32_t transfer_worker = UINT32_MAX;
 	uint64_t transfer_operation = 0, transfer_action_ordinal = 0;
-	bool transfer_pending = false, transfer_staged = false;
 	QualificationPhysicalReturn owned_physical;
-	// Original request storage; never a borrowed stack address or Output cell.
-	RenderingDevice::NativeImmutableHold material_pipeline_shader_hold;
-	RID material_pipeline_reservation;
 	GDExtensionStorageCreateRequestV1 create_origin = {};
 	GDExtensionStorageBackingV1 owned_backing = {};
 	GDExtensionStorageRetireRequestV1 retire_origin = {};
 	GDExtensionStorageRetireReportV1 retire_report = {};
-	uint64_t owned_serial = 0, retire_serial = 0;
-	bool creating = false, creating_set_counted = false, batched_set_create = false, cached_persistent_set = false, retiring = false, returned = false;
-	// Independent CPU allocation, not a GPU storage backing or return fact.
-	ProductionOutputMetadataLease *metadata_consumer = nullptr;
-	void *metadata_data = nullptr;
 	uint64_t metadata_root_serial = 0;
 	bool metadata_created = false, metadata_returned = false;
 	uint32_t metadata_kind = 0; // 0: original output allocation; 2: early CPU native selection slab.
@@ -456,35 +464,36 @@ class ProductionResourceSlot {
 	uint64_t metadata_consumed_control_serial = 0;
 	uint64_t metadata_consumed_particles = 0;
 	uint64_t metadata_consumed_generation = 0;
-	Error handoff_error = OK;
-	void reset_fast() {
-		if (!scene_depth_set1 && scene_depth_lease_count == 0 &&
+	void reset_fast(bool p_clean_cold_request = false) {
+		const bool hot_clean = !scene_depth_set1 && scene_depth_lease_count == 0 &&
 				!curve_lut_set1 && curve_lut_count == 0 &&
 				!record_ring_set1 && record_ring_count == 0 &&
-				output_action_ordinal == UINT64_MAX && output_group_serial == 0 && output_root_serial == 0 &&
-				output_member_ordinal == UINT32_MAX && output_member_use_index == UINT32_MAX &&
-				output_predecessor_view.is_empty() && !output_predecessor_no_records &&
-				output_predecessor_use == UINT32_MAX && output_predecessor_action == UINT64_MAX &&
+				output_predecessor_view.is_empty() &&
 				!output_guard_readonly && !output_guard_history &&
-				output_guard_anchor == UINT32_MAX && output_guard_consumer == UINT64_MAX && output_guard_finalizer == UINT64_MAX &&
 				!output_alias_prepared && !output_set_deferred &&
-				transfer_worker == UINT32_MAX && transfer_operation == 0 && transfer_action_ordinal == 0 &&
 				!transfer_pending && !transfer_staged &&
-				!material_pipeline_reservation.is_valid() &&
+				!material_pipeline_reservation.is_valid() && !material_pipeline_shader_hold.is_active() &&
 				!creating && !creating_set_counted && !retiring &&
-				metadata_consumer == nullptr && metadata_data == nullptr && metadata_root_serial == 0 &&
-				!metadata_created && !metadata_returned && metadata_kind == 0 && !metadata_generation_bound &&
-				metadata_consumed_control_serial == 0 && metadata_consumed_particles == 0 && metadata_consumed_generation == 0 &&
-				owned_backing.abi.struct_size == 0 && create_origin.abi.struct_size == 0 &&
-				retire_origin.abi.struct_size == 0 && retire_report.abi.struct_size == 0) {
+				metadata_consumer == nullptr && metadata_data == nullptr;
+		if (likely(hot_clean && (p_clean_cold_request ||
+					(output_action_ordinal == UINT64_MAX && output_group_serial == 0 && output_root_serial == 0 &&
+							output_member_ordinal == UINT32_MAX && output_member_use_index == UINT32_MAX &&
+							!output_predecessor_no_records &&
+							output_predecessor_use == UINT32_MAX && output_predecessor_action == UINT64_MAX &&
+							output_guard_anchor == UINT32_MAX && output_guard_consumer == UINT64_MAX && output_guard_finalizer == UINT64_MAX &&
+							transfer_worker == UINT32_MAX && transfer_operation == 0 && transfer_action_ordinal == 0 &&
+							metadata_root_serial == 0 && !metadata_created && !metadata_returned && metadata_kind == 0 && !metadata_generation_bound &&
+							metadata_consumed_control_serial == 0 && metadata_consumed_particles == 0 && metadata_consumed_generation == 0 &&
+							owned_backing.abi.struct_size == 0 && create_origin.abi.struct_size == 0 &&
+							retire_origin.abi.struct_size == 0 && retire_report.abi.struct_size == 0)))) {
 			request = nullptr;
 			request_serial = 0;
 			declaration = {};
-			if (uses[0].physical || uses[0].request) {
+			if (unlikely(uses[0].physical || uses[0].request)) {
 				uses[0].~ProductionResourceUse();
 				new (&uses[0]) ProductionResourceUse();
 			}
-			if (uses[1].physical || uses[1].request) {
+			if (unlikely(uses[1].physical || uses[1].request)) {
 				uses[1].~ProductionResourceUse();
 				new (&uses[1]) ProductionResourceUse();
 			}
@@ -492,6 +501,7 @@ class ProductionResourceSlot {
 			primary = RID();
 			secondary = RID();
 			backing_serial = 0;
+			cached_uniform_set = nullptr;
 			imported_unit_slot = UINT32_MAX;
 			shader_set = UINT32_MAX;
 			first_binding = UINT32_MAX;
@@ -506,7 +516,7 @@ class ProductionResourceSlot {
 			}
 			hazard_canonical_slot = UINT32_MAX;
 			imported = false;
-			if (owned_serial && !cached_persistent_set) {
+			if (unlikely(owned_physical_used || (owned_serial && !was_cached_persistent_set))) {
 				owned_physical.~QualificationPhysicalReturn();
 				new (&owned_physical) QualificationPhysicalReturn();
 			}
@@ -514,6 +524,8 @@ class ProductionResourceSlot {
 			retire_serial = 0;
 			batched_set_create = false;
 			cached_persistent_set = false;
+			was_cached_persistent_set = false;
+			owned_physical_used = false;
 			returned = false;
 			handoff_error = OK;
 			return;
@@ -540,10 +552,10 @@ struct ProductionOutputHistoryBorrow {
 // rows. A partial action with progress owns its first new graph row; a terminal
 // no-graph action owns its original action row. No renderer allocation or ACK.
 struct ProductionNativeBatchCell {
-	GDExtensionProductionPreparedActionResultV2 result{};
-	GDExtensionProductionSegmentV2 segment{};
 	uint64_t next = 0, control = 0;
 	bool live = false, read = false, has_segment = false;
+	GDExtensionProductionPreparedActionResultV2 result{};
+	GDExtensionProductionSegmentV2 segment{};
 };
 struct ProductionOutputGuardSource {
 	RID buffer;
@@ -561,7 +573,9 @@ class ProductionActionCell {
 	friend struct ::TestProductionNativeObserve::Access;
 #endif
 	ProductionActionCell() = default;
-	ProductionNativeBatchCell native_batch;
+	// Hot fields grouped at offset 0 so prepare_batch, phase_separated, readback copy,
+	// release validation, and reset_fast() stay in the opening 2-3 cache lines
+	// instead of skipping past the ~240B native_batch and touching all ~1.2 KB.
 	ProductionRequest *request = nullptr;
 	GDExtensionProductionActionV2 declaration = {};
 	GDExtensionProductionDispatchV2 dispatch = {};
@@ -571,37 +585,49 @@ class ProductionActionCell {
 	uint32_t graph_schedule_bound = 0, graph_suffix_bound = 0;
 	uint32_t recorded_bytes = 0;
 	uint32_t readback_slot = UINT32_MAX;
-	// Original checked append fact, stored in its original action row. No once table.
-	CheckedRecordAppend original_append;
-	ScenePhaseAttempt scene_attempt;
-	GDExtensionSceneOperationKeyV1 scene_key = {};
-	bool scene_key_bound = false;
-	uint64_t original_append_fact_serial = 0;
+	uint32_t first_graph = UINT32_MAX, last_graph = UINT32_MAX;
 	bool prepared = false;
 	bool dispatch_closure_static_ok = false;
-	// Same original arena quote pays every result variant; never a DSO payload write.
-	GDExtensionProductionPreparedActionResultV2 native_prepared_result = {};
-	bool native_prepared_result_valid = false;
-	bool native_prepared_record_consumed = false;
-	bool native_prepared_result_read = false;
+	bool scene_key_bound = false;
+	bool output_plan_prepared = false;
+	bool output_source_prepared = false;
+	bool preinput_host_prepared = false, preinput_host_returned = false;
+	bool material_qualification_constructed = false;
 	enum class OutputState : uint8_t { UNBOUND,
 		RESERVING,
 		BOUND,
 		RETIRING,
 		RETURNED,
 		UNKNOWN };
+	OutputState output_state = OutputState::UNBOUND;
+	uint64_t output_root = 0;
+	MaterialQualificationState *material_qualification = nullptr;
+	// Original existing camera / scene refs kept in the hot prefix so release
+	// and fast-reset checks stay cache-local even under direct test injection.
+	Ref<RendererViewport::Viewport::CameraCapture> preinput_camera_source;
+	Ref<RendererViewport::Viewport::CameraCapture> scene_cull_capture;
+	ScenePhaseAttempt scene_attempt;
+	// Original checked append fact, stored in its original action row. No once table.
+	CheckedRecordAppend original_append;
+	uint64_t original_append_fact_serial = 0;
+	// --- Cold tail (native batch, camera/host/output/scene-cull metadata) ---
+	ProductionNativeBatchCell native_batch;
+	GDExtensionSceneOperationKeyV1 scene_key = {};
+	// Same original arena quote pays every result variant; never a DSO payload write.
+	GDExtensionProductionPreparedActionResultV2 native_prepared_result = {};
+	bool native_prepared_result_valid = false;
+	bool native_prepared_record_consumed = false;
+	bool native_prepared_result_read = false;
 	struct OutputRole {
 		uint32_t role = 0, resource_slot = UINT32_MAX, use_index = UINT32_MAX;
 		uint64_t generation = 0, bytes = 0;
 	};
-	OutputState output_state = OutputState::UNBOUND;
 	GDExtensionOutputAcquireInputV1 output_input = {};
 	GDExtensionOutputConsumedProofRefV2 consumed_read_ref = {};
 	bool consumed_proof_returned = false;
 	bool consumed_proof_requested = false;
 	// Original existing camera source only; never creates a sample/identity.
 	// Both fields are paid by sizeof(ProductionActionCell) in the arena quote.
-	Ref<RendererViewport::Viewport::CameraCapture> preinput_camera_source;
 	GDExtensionProductionCameraSampleV1 preinput_camera_sample = {};
 	bool preinput_camera_returned = false;
 	ProductionCameraReadySubscriber camera_ready_subscriber;
@@ -611,14 +637,12 @@ class ProductionActionCell {
 	RendererViewport::Viewport::ViewPresentationKey host_view_key;
 	bool host_view_prepared = false, host_view_received = false;
 	GDExtensionProductionHostTransformV1 preinput_host_transform = {};
-	bool preinput_host_prepared = false, preinput_host_returned = false;
 	// Paid by the existing sizeof(ProductionActionCell) metadata quote.
 	// Original E09 retains the actual scene instance through native release.
 	GDExtensionProductionOutputSceneInputV1 output_scene = {};
 	bool output_scene_prepared = false;
 	// Original selected-view pre-cull observation, paid by the ActionCell quote.
 	// SceneCull owns the synchronous window. This Ref retains only its capture.
-	Ref<RendererViewport::Viewport::CameraCapture> scene_cull_capture;
 	GDExtensionOutputCameraV1 scene_cull_attempted_camera = {};
 	uint64_t scene_cull_version = 0;
 	AABB scene_cull_local, scene_cull_world, scene_cull_required_world;
@@ -626,7 +650,6 @@ class ProductionActionCell {
 	bool scene_cull_prepared = false;
 	bool scene_cull_attempted = false;
 	GDExtensionProductionOutputPlanV1 output_plan = {};
-	bool output_plan_prepared = false;
 	bool output_roles_pending_v3 = false;
 	uint64_t output_acquire_action_ordinal = UINT64_MAX;
 	CheckedRecordAppend output_guard_append;
@@ -644,45 +667,44 @@ class ProductionActionCell {
 	uint32_t output_first_source_use = UINT32_MAX, output_source_use_count = 0;
 	uint64_t output_source_generation = 0;
 	RID output_particles;
-	uint64_t output_generation = 0, output_lease = 0, output_root = 0;
+	uint64_t output_generation = 0, output_lease = 0;
 	uint32_t output_slot = UINT32_MAX;
 	uint32_t output_read_capacity = 0, output_read_graph_capacity = 0, output_read_cursor = 0;
 	uint64_t output_preparation_borrower_headroom = 0; // Paid simultaneous L, never an issued pin or a read grant.
-	bool output_source_prepared = false;
 	uint32_t camera_payload_kind = 0; // Explicit staged upload codec: 1 view24, 2 sort18, 3 control3.
 	bool output_camera_pending = false; // Only explicit staged preparation may leave camera fields unresolved.
-	bool material_qualification_constructed = false;
-	MaterialQualificationState *material_qualification = nullptr;
-	uint32_t first_graph = UINT32_MAX, last_graph = UINT32_MAX;
-	void reset_fast() {
-		if (!native_batch.live && !native_batch.read && !native_batch.has_segment &&
-				native_batch.next == 0 && native_batch.control == 0 &&
-				!scene_key_bound && !scene_attempt.content.is_valid() &&
+	void reset_fast(bool p_clean_cold_request = false) {
+		const bool hot_clean = !scene_key_bound && !scene_attempt.content.is_valid() &&
 				scene_attempt.occurrence == 0 && scene_attempt.physical_frame == 0 && !scene_attempt.consumed &&
-				!native_prepared_result_valid && !native_prepared_record_consumed && !native_prepared_result_read &&
 				output_state == OutputState::UNBOUND &&
-				!consumed_proof_returned && !consumed_proof_requested &&
-				!preinput_camera_source.is_valid() && !preinput_camera_returned &&
-				!camera_ready_viewport.is_valid() &&
-				!host_view_camera.is_valid() && !host_view_prepared && !host_view_received &&
+				!preinput_camera_source.is_valid() && !scene_cull_capture.is_valid() &&
 				!preinput_host_prepared && !preinput_host_returned &&
-				!output_scene_prepared &&
-				!scene_cull_capture.is_valid() && !scene_cull_prepared && !scene_cull_attempted &&
-				!output_plan_prepared && !output_roles_pending_v3 &&
-				output_acquire_action_ordinal == UINT64_MAX &&
-				!output_guard_entered && !output_guard_complete &&
-				!staged_predecessor_intent && staged_history_guard == UINT32_MAX &&
-				output_guard_upload_bytes == 0 && output_guard_dispatch_cursor == 0 &&
-				output_guard_graph_begin == 0 && output_guard_record_serial == 0 &&
-				output_source == nullptr && output_source_use == UINT32_MAX &&
-				output_first_source_use == UINT32_MAX && output_source_use_count == 0 &&
-				output_source_generation == 0 && !output_particles.is_valid() &&
-				output_generation == 0 && output_lease == 0 && output_root == 0 &&
-				output_slot == UINT32_MAX &&
-				output_read_capacity == 0 && output_read_graph_capacity == 0 && output_read_cursor == 0 &&
-				output_preparation_borrower_headroom == 0 && !output_source_prepared &&
-				camera_payload_kind == 0 && !output_camera_pending &&
-				!material_qualification_constructed && material_qualification == nullptr) {
+				!output_plan_prepared && !output_source_prepared && output_root == 0 &&
+				!material_qualification_constructed && material_qualification == nullptr;
+		if (likely(hot_clean && (p_clean_cold_request ||
+					(!native_batch.live && !native_batch.read && !native_batch.has_segment &&
+							native_batch.next == 0 && native_batch.control == 0 &&
+							!native_prepared_result_valid && !native_prepared_record_consumed && !native_prepared_result_read &&
+							!consumed_proof_returned && !consumed_proof_requested &&
+							!preinput_camera_returned &&
+							!camera_ready_viewport.is_valid() &&
+							!host_view_camera.is_valid() && !host_view_prepared && !host_view_received &&
+							!output_scene_prepared &&
+							!scene_cull_prepared && !scene_cull_attempted &&
+							!output_roles_pending_v3 &&
+							output_acquire_action_ordinal == UINT64_MAX &&
+							!output_guard_entered && !output_guard_complete &&
+							!staged_predecessor_intent && staged_history_guard == UINT32_MAX &&
+							output_guard_upload_bytes == 0 && output_guard_dispatch_cursor == 0 &&
+							output_guard_graph_begin == 0 && output_guard_record_serial == 0 &&
+							output_source == nullptr && output_source_use == UINT32_MAX &&
+							output_first_source_use == UINT32_MAX && output_source_use_count == 0 &&
+							output_source_generation == 0 && !output_particles.is_valid() &&
+							output_generation == 0 && output_lease == 0 &&
+							output_slot == UINT32_MAX &&
+							output_read_capacity == 0 && output_read_graph_capacity == 0 && output_read_cursor == 0 &&
+							output_preparation_borrower_headroom == 0 &&
+							camera_payload_kind == 0 && !output_camera_pending)))) {
 			const uint32_t kind = declaration.action_kind;
 			request = nullptr;
 			declaration = {};
@@ -732,12 +754,9 @@ class ProductionUseCell {
 	friend class ::TestProductionResourceUseAccess;
 #endif
 	ProductionUseCell() = default;
+	// Hot fields grouped inside the opening 128B cache line so reserve, PB, PS,
+	// and steady-state teardown touch 1 cache line per ProductionUseCell instead of 3.
 	ProductionRequest *request = nullptr;
-	GDExtensionProductionUseV1 declaration = {};
-	GDExtensionProductionSetBindingV1 binding = {};
-	ProductionResourceUse dependency;
-	// Spare resource-use cells may retain one exact native consumer after
-	// immutable preparation freezes. Declaration and binding rows stay intact.
 	enum class OutputRole : uint8_t { UNUSED,
 		NATIVE_CONSUMER,
 		DISPOSAL_GROUP,
@@ -746,6 +765,11 @@ class ProductionUseCell {
 		DISPOSAL_RESERVED };
 	OutputRole output_role = OutputRole::UNUSED;
 	ProductionOutputPin *output_consumer = nullptr;
+	GDExtensionProductionUseV1 declaration = {};
+	GDExtensionProductionSetBindingV1 binding = {};
+	ProductionResourceUse dependency;
+	// Spare resource-use cells may retain one exact native consumer after
+	// immutable preparation freezes. Declaration and binding rows stay intact.
 	uint64_t output_pin_serial = 0;
 	// Exact native owner locator on the ORIGINAL root pin row. Borrow rows
 	// remain unlinked. No wrapper/owner address is retained here.
@@ -765,21 +789,27 @@ class ProductionUseCell {
 	uint32_t disposal_group_count = 0, disposal_ordinal = UINT32_MAX;
 	uint32_t disposal_group_native_hold_count = 0;
 	bool disposal_group_release = false, disposal_group_dropped = false, disposal_group_native_hold = false;
-	void reset_fast() {
-		if (output_role == OutputRole::UNUSED && !output_consumer && !output_pin_serial &&
-				output_owner_kind == ProductionOutputOwnerKind::NONE && !output_particles.is_valid() &&
-				output_generation == 0 && output_lease == 0 && output_slot == UINT32_MAX &&
-				!output_demand_ready && !output_demand_live.load(std::memory_order_relaxed) &&
-				output_prev == UINT32_MAX && output_next == UINT32_MAX &&
-				disposal_group_prev == UINT32_MAX && disposal_group_next == UINT32_MAX &&
-				disposal_group_serial == 0 && disposal_group_pin_serial == 0 &&
-				disposal_group_count == 0 && disposal_ordinal == UINT32_MAX &&
-				disposal_group_native_hold_count == 0 &&
-				!disposal_group_release && !disposal_group_dropped && !disposal_group_native_hold) {
+	void reset_fast(bool p_clean_cold_uses = false, bool p_is_decl_slot = false, bool p_is_binding_slot = false) {
+		if (likely(output_role == OutputRole::UNUSED && !output_consumer &&
+					(p_clean_cold_uses ||
+							(!output_pin_serial &&
+									output_owner_kind == ProductionOutputOwnerKind::NONE && !output_particles.is_valid() &&
+									output_generation == 0 && output_lease == 0 && output_slot == UINT32_MAX &&
+									!output_demand_ready && !output_demand_live.load(std::memory_order_relaxed) &&
+									output_prev == UINT32_MAX && output_next == UINT32_MAX &&
+									disposal_group_prev == UINT32_MAX && disposal_group_next == UINT32_MAX &&
+									disposal_group_serial == 0 && disposal_group_pin_serial == 0 &&
+									disposal_group_count == 0 && disposal_ordinal == UINT32_MAX &&
+									disposal_group_native_hold_count == 0 &&
+									!disposal_group_release && !disposal_group_dropped && !disposal_group_native_hold)))) {
 			request = nullptr;
-			declaration = {};
-			binding = {};
-			if (dependency.physical || dependency.request) {
+			if (!p_is_binding_slot) {
+				declaration = {};
+			}
+			if (!p_is_decl_slot) {
+				binding = {};
+			}
+			if (unlikely(dependency.physical || dependency.request)) {
 				dependency.~ProductionResourceUse();
 				new (&dependency) ProductionResourceUse();
 			}
@@ -815,10 +845,8 @@ public:
 	static constexpr uint32_t MAX_OUTPUT_READ_TRANSFERS = 32;
 private:
 	ProductionGraphCell() = default;
-	ProductionNativeBatchCell native_batch;
 	ProductionRequest *request = nullptr;
 	RDG::RecordHandle handle;
-	BufferUploadSourceSegment captured;
 	GDExtensionProductionFactV2 fact = {};
 	uint64_t device_epoch = 0;
 	uint32_t device_frame = UINT32_MAX;
@@ -826,12 +854,82 @@ private:
 	uint32_t action_next_graph = UINT32_MAX, first_native = UINT32_MAX, last_native = UINT32_MAX;
 	bool pending = false;
 	bool output_read = false; // Actual native read graph; no shader recipe credit.
+	BufferUploadSourceSegment captured;
+	// Cold fields placed at the tail so capture/seal/issue touch only the hot prefix.
+	ProductionNativeBatchCell native_batch;
 	struct OutputReadTransfer {
 		uint64_t operation = 0;
 		uint32_t worker = UINT32_MAX;
 		bool pending = false;
 	};
 	OutputReadTransfer output_read_transfers[MAX_OUTPUT_READ_TRANSFERS];
+	_FORCE_INLINE_ void init_fast(ProductionRequest *p_request) {
+		request = p_request;
+		handle = RDG::RecordHandle();
+		fact = {};
+		device_epoch = 0;
+		device_frame = UINT32_MAX;
+		output_read_transfer_count = 0;
+		action_next_graph = UINT32_MAX;
+		first_native = UINT32_MAX;
+		last_native = UINT32_MAX;
+		pending = false;
+		output_read = false;
+		native_batch.next = 0;
+		native_batch.control = 0;
+		native_batch.live = false;
+		native_batch.read = false;
+		native_batch.has_segment = false;
+	}
+	_FORCE_INLINE_ void init_captured_fast(ProductionRequest *p_request, const RDG::RecordHandle &p_handle, uint32_t p_dev_frame, uint64_t p_dev_epoch, uint64_t p_ordinal, uint64_t p_canonical_subop, uint32_t p_recipe_substep, bool p_native_batch_enabled = false) {
+		request = p_request;
+		handle = p_handle;
+		fact = {};
+		fact.action_ordinal = p_ordinal;
+		fact.canonical_suboperation = p_canonical_subop;
+		fact.source_recipe_substep = p_recipe_substep;
+		fact.graph_instance = p_handle.graph_instance;
+		fact.graph_frame = p_handle.graph_frame;
+		fact.graph_kind = p_handle.kind;
+		fact.graph_index = p_handle.index;
+		fact.graph_offset = p_handle.offset;
+		fact.command_slot = UINT32_MAX;
+		fact.membership_parent = UINT32_MAX;
+		fact.phase = 1;
+		device_epoch = p_dev_epoch;
+		device_frame = p_dev_frame;
+		output_read_transfer_count = 0;
+		action_next_graph = UINT32_MAX;
+		first_native = UINT32_MAX;
+		last_native = UINT32_MAX;
+		pending = true;
+		output_read = false;
+		if (unlikely(p_native_batch_enabled)) {
+			native_batch.next = 0;
+			native_batch.control = 0;
+			native_batch.live = false;
+			native_batch.read = false;
+			native_batch.has_segment = false;
+		}
+	}
+	_FORCE_INLINE_ void reset_fast() {
+		if (likely(output_read_transfer_count == 0u && !native_batch.live && !native_batch.read && !native_batch.has_segment &&
+					native_batch.next == 0ull && native_batch.control == 0ull)) {
+			request = nullptr;
+			handle = RDG::RecordHandle();
+			fact = {};
+			device_epoch = 0;
+			device_frame = UINT32_MAX;
+			action_next_graph = UINT32_MAX;
+			first_native = UINT32_MAX;
+			last_native = UINT32_MAX;
+			pending = false;
+			output_read = false;
+			captured = BufferUploadSourceSegment{};
+			return;
+		}
+		new (this) ProductionGraphCell();
+	}
 };
 class ProductionNativeCell {
 	friend class ProductionRequest;
@@ -1080,6 +1178,15 @@ class ProductionRequest {
 	uint32_t pending_resource_transfer_count = 0;
 	bool has_incoming_readbacks = false;
 	bool has_guarded_output_action = false;
+	// Sticky cold-feature flags for O(1) teardown/reset fast paths (never cleared until request reset).
+	bool has_native_output_action = false;
+	bool has_output_alias_or_metadata = false;
+	bool has_created_non_set_resource = false;
+	bool ever_had_transfer = false;
+	bool ever_had_material_qualification = false;
+	bool ever_had_output_predecessor = false;
+	bool ever_had_scene_action = false;
+	bool has_record_ring_set1 = false;
 	uint32_t material_qualification_action_count = 0;
 	uint32_t material_qualification_constructed_count = 0;
 	uint32_t creating_set_count = 0;
@@ -1391,11 +1498,38 @@ struct PersistentSetKey {
 	static constexpr uint32_t INLINE_CAP = 16u;
 	uint64_t shader_rid = 0;
 	uint64_t shader_serial = 0;
+	mutable uint64_t cached_hash64 = 0;
 	uint32_t shader_set = 0;
 	uint32_t binding_count = 0;
 	PersistentSetBindingKey inline_bindings[INLINE_CAP] = {}; // Sorted ascending by binding.
 	LocalVector<PersistentSetBindingKey> overflow_bindings; // Only used when binding_count > INLINE_CAP.
 
+	static _FORCE_INLINE_ uint64_t hash_begin(uint64_t p_shader_rid, uint64_t p_shader_serial, uint32_t p_shader_set, uint32_t p_binding_count) {
+		return p_shader_rid ^ (p_shader_serial * 0x9e3779b97f4a7c15ull) ^ (uint64_t(p_shader_set) << 32) ^ uint64_t(p_binding_count);
+	}
+	static _FORCE_INLINE_ uint64_t hash_mix_binding(uint64_t p_h, uint32_t p_binding, uint64_t p_rid, uint64_t p_backing_serial) {
+		const uint64_t k = p_rid ^ (p_backing_serial * 0xbf58476d1ce4e5b9ull) ^ (uint64_t(p_binding) * 0x94d049bb133111ebull);
+		return p_h ^ (k + 0x9e3779b97f4a7c15ull + (p_h << 6) + (p_h >> 2));
+	}
+	static _FORCE_INLINE_ uint64_t hash_finish(uint64_t p_h) {
+		p_h ^= p_h >> 33;
+		p_h *= 0xff51afd7ed558ccdull;
+		p_h ^= p_h >> 33;
+		return p_h ? p_h : 1ull;
+	}
+	_FORCE_INLINE_ uint64_t get_hash64() const {
+		if (likely(cached_hash64 != 0ull)) {
+			return cached_hash64;
+		}
+		uint64_t h = hash_begin(shader_rid, shader_serial, shader_set, binding_count);
+		const uint32_t n = binding_count;
+		const PersistentSetBindingKey *b = data();
+		for (uint32_t i = 0; i < n; ++i) {
+			h = hash_mix_binding(h, b[i].binding, b[i].rid, b[i].backing_serial);
+		}
+		cached_hash64 = hash_finish(h);
+		return cached_hash64;
+	}
 	_FORCE_INLINE_ uint32_t size() const { return binding_count; }
 	_FORCE_INLINE_ const PersistentSetBindingKey *data() const {
 		return binding_count <= INLINE_CAP ? inline_bindings : overflow_bindings.ptr();
@@ -1405,12 +1539,14 @@ struct PersistentSetKey {
 	}
 	_FORCE_INLINE_ void clear_bindings() {
 		binding_count = 0;
+		cached_hash64 = 0;
 		if (unlikely(!overflow_bindings.is_empty())) {
 			overflow_bindings.clear();
 		}
 	}
 	_FORCE_INLINE_ PersistentSetBindingKey *prepare_bindings(uint32_t p_count) {
 		binding_count = p_count;
+		cached_hash64 = 0;
 		if (likely(p_count <= INLINE_CAP)) {
 			if (unlikely(!overflow_bindings.is_empty())) {
 				overflow_bindings.clear();
@@ -1437,39 +1573,239 @@ struct PersistentSetKey {
 
 struct PersistentSetKeyHasher {
 	static uint32_t hash(const PersistentSetKey &p_key) {
-		uint32_t h = hash_murmur3_one_64(p_key.shader_rid);
-		h = hash_murmur3_one_64(p_key.shader_serial, h);
-		h = hash_murmur3_one_32(p_key.shader_set, h);
-		const uint32_t n = p_key.binding_count;
-		h = hash_murmur3_one_32(n, h);
-		const PersistentSetBindingKey *b = p_key.data();
-		for (uint32_t i = 0; i < n; ++i) {
-			h = hash_murmur3_one_32(b[i].binding, h);
-			h = hash_murmur3_one_64(b[i].rid, h);
-			h = hash_murmur3_one_64(b[i].backing_serial, h);
-		}
-		return hash_fmix32(h);
+		const uint64_t h = p_key.get_hash64();
+		return uint32_t(h ^ (h >> 32));
 	}
 };
 
 struct PersistentSetEntry {
+	// Hot lookup/hit fields grouped in the opening cache lines so 500+ persistent
+	// set hits per batch touch 2-4 cache lines instead of 9-10 across ~4.5 MB.
 	uint64_t serial = 0;
 	RID rid;
-	PersistentSetKey key;
+	void *cached_uniform_set = nullptr;
+	uint64_t cached_shader_rid = 0;
+	uint32_t cached_set_format = 0;
+	bool cached_set_fast_valid = false;
+	bool evicted = false;
+	bool in_lru = false;
+	bool retire_enqueued = false;
+	uint64_t last_used_tick = 0;
+	uint64_t last_used_frame = 0;
 	QualificationPhysicalReturn physical;
+	PersistentSetKey key;
+	// Cold eviction/reap fields at the tail.
 	LocalVector<QualificationPhysicalReturn *> dependencies;
 	LocalVector<uint32_t> dep_bucket_indices;
 	LocalVector<uint64_t> external_rids; // Non-qualification RD RIDs (e.g. scene depth meta/depth/normal) for eviction before free_rid.
 	LocalVector<uint32_t> external_rid_bucket_indices;
-	uint64_t last_used_tick = 0;
-	uint64_t last_used_frame = 0;
 	PersistentSetEntry *lru_prev = nullptr;
 	PersistentSetEntry *lru_next = nullptr;
 	uint32_t list_index = UINT32_MAX;
 	uint32_t pending_reap_index = UINT32_MAX;
-	bool in_lru = false;
-	bool evicted = false;
-	bool retire_enqueued = false;
+};
+
+// Compact flat open-addressed lookup table for persistent UniformSet cache.
+// Stores 16 bytes/slot (hash64 + entry*) instead of heap HashMapElement nodes
+// duplicating 432-byte PersistentSetKey copies (~12x smaller footprint, 1 chase).
+struct PersistentSetTable {
+	struct Slot {
+		uint64_t hash64 = 0;
+		PersistentSetEntry *entry = nullptr;
+	};
+	static _FORCE_INLINE_ PersistentSetEntry *tombstone() {
+		return reinterpret_cast<PersistentSetEntry *>(uintptr_t(1));
+	}
+	LocalVector<Slot> slots;
+	uint32_t mask = 0;
+	uint32_t live_count = 0;
+	uint32_t used_count = 0;
+
+	_FORCE_INLINE_ uint32_t size() const { return live_count; }
+	_FORCE_INLINE_ bool is_empty() const { return live_count == 0; }
+	void clear() {
+		if (!slots.is_empty()) {
+			std::memset(slots.ptr(), 0, sizeof(Slot) * slots.size());
+		}
+		live_count = 0;
+		used_count = 0;
+	}
+	void rehash(uint32_t p_new_cap) {
+		LocalVector<Slot> next;
+		next.resize(p_new_cap);
+		std::memset(next.ptr(), 0, sizeof(Slot) * p_new_cap);
+		const uint32_t next_mask = p_new_cap - 1u;
+		PersistentSetEntry *const tomb = tombstone();
+		for (uint32_t i = 0; i < slots.size(); ++i) {
+			PersistentSetEntry *e = slots[i].entry;
+			if (!e || e == tomb) {
+				continue;
+			}
+			const uint64_t h = slots[i].hash64;
+			uint32_t pos = uint32_t(h ^ (h >> 32)) & next_mask;
+			while (next[pos].entry != nullptr) {
+				pos = (pos + 1u) & next_mask;
+			}
+			next[pos] = { h, e };
+		}
+		slots = std::move(next);
+		mask = next_mask;
+		used_count = live_count;
+	}
+	_FORCE_INLINE_ void prefetch_slot(uint64_t p_hash64) const {
+#if defined(__GNUC__) || defined(__clang__)
+		if (likely(live_count != 0u && !slots.is_empty())) {
+			const uint32_t pos = uint32_t(p_hash64 ^ (p_hash64 >> 32)) & mask;
+			__builtin_prefetch(&slots.ptr()[pos], 0, 1);
+		}
+#else
+		(void)p_hash64;
+#endif
+	}
+	// Stage B probe for software-pipelined batch lookups: returns the first
+	// entry whose 64-bit hash matches p_hash64 (at ~0% false positive rate)
+	// and outputs the slot index so Stage C can verify exact key equality or
+	// continue probing on a rare 64-bit hash collision.
+	_FORCE_INLINE_ PersistentSetEntry *probe_first_hash_match(uint64_t p_hash64, uint32_t &r_pos) const {
+		if (unlikely(live_count == 0u || slots.is_empty())) {
+			r_pos = UINT32_MAX;
+			return nullptr;
+		}
+		const uint32_t m = mask;
+		const Slot *ptr = slots.ptr();
+		PersistentSetEntry *const tomb = tombstone();
+		uint32_t pos = uint32_t(p_hash64 ^ (p_hash64 >> 32)) & m;
+		for (;;) {
+			const Slot &s = ptr[pos];
+			PersistentSetEntry *e = s.entry;
+			if (unlikely(e == nullptr)) {
+				r_pos = UINT32_MAX;
+				return nullptr;
+			}
+			if (likely(s.hash64 == p_hash64) && likely(e != tomb)) {
+				r_pos = pos;
+				return e;
+			}
+			pos = (pos + 1u) & m;
+		}
+	}
+	_FORCE_INLINE_ PersistentSetEntry **getptr(const PersistentSetKey &p_key) {
+		if (unlikely(live_count == 0u || slots.is_empty())) {
+			return nullptr;
+		}
+		const uint64_t h = p_key.get_hash64();
+		const uint32_t m = mask;
+		Slot *ptr = slots.ptr();
+		PersistentSetEntry *const tomb = tombstone();
+		uint32_t pos = uint32_t(h ^ (h >> 32)) & m;
+		for (;;) {
+			Slot &s = ptr[pos];
+			PersistentSetEntry *e = s.entry;
+			if (unlikely(e == nullptr)) {
+				return nullptr;
+			}
+			// Tombstones always clear hash64 to 0 while hash_finish() is non-zero,
+			// so checking hash64 == h first rejects both tombstones and misses in 1 test.
+			if (likely(s.hash64 == h) && likely(e != tomb && e->key == p_key)) {
+				return &s.entry;
+			}
+			pos = (pos + 1u) & m;
+		}
+	}
+	_FORCE_INLINE_ bool has(const PersistentSetKey &p_key) {
+		return getptr(p_key) != nullptr;
+	}
+	void insert(const PersistentSetKey &p_key, PersistentSetEntry *p_entry) {
+		if (!p_entry) {
+			return;
+		}
+		if (slots.is_empty()) {
+			rehash(256u);
+		} else if ((used_count + 1u) * 5u > slots.size() * 2u) {
+			// Keep open-addressing load factor <= 40% so probe chains stay ~1.1
+			// even at ps=7000+ persistent sets.
+			const uint32_t next_cap = (live_count * 5u >= slots.size()) ? (slots.size() * 2u) : slots.size();
+			rehash(next_cap);
+		}
+		const uint64_t h = p_key.get_hash64();
+		p_entry->key.cached_hash64 = h;
+		const uint32_t m = mask;
+		Slot *ptr = slots.ptr();
+		PersistentSetEntry *const tomb = tombstone();
+		uint32_t pos = uint32_t(h ^ (h >> 32)) & m;
+		uint32_t first_tomb = UINT32_MAX;
+		for (;;) {
+			Slot &s = ptr[pos];
+			PersistentSetEntry *e = s.entry;
+			if (e == nullptr) {
+				if (first_tomb != UINT32_MAX) {
+					ptr[first_tomb] = { h, p_entry };
+				} else {
+					s = { h, p_entry };
+					++used_count;
+				}
+				++live_count;
+				return;
+			}
+			if (e == tomb) {
+				if (first_tomb == UINT32_MAX) {
+					first_tomb = pos;
+				}
+			} else if (s.hash64 == h && e->key == p_key) {
+				s.entry = p_entry;
+				return;
+			}
+			pos = (pos + 1u) & m;
+		}
+	}
+	bool erase(const PersistentSetKey &p_key) {
+		if (live_count == 0u || slots.is_empty()) {
+			return false;
+		}
+		const uint64_t h = p_key.get_hash64();
+		const uint32_t m = mask;
+		Slot *ptr = slots.ptr();
+		PersistentSetEntry *const tomb = tombstone();
+		uint32_t pos = uint32_t(h ^ (h >> 32)) & m;
+		for (;;) {
+			Slot &s = ptr[pos];
+			PersistentSetEntry *e = s.entry;
+			if (e == nullptr) {
+				return false;
+			}
+			if (e != tomb && s.hash64 == h && e->key == p_key) {
+				s.entry = tomb;
+				s.hash64 = 0;
+				--live_count;
+				return true;
+			}
+			pos = (pos + 1u) & m;
+		}
+	}
+	bool erase_if_match(PersistentSetEntry *p_entry) {
+		if (!p_entry || live_count == 0u || slots.is_empty()) {
+			return false;
+		}
+		const uint64_t h = p_entry->key.get_hash64();
+		const uint32_t m = mask;
+		Slot *ptr = slots.ptr();
+		PersistentSetEntry *const tomb = tombstone();
+		uint32_t pos = uint32_t(h ^ (h >> 32)) & m;
+		for (;;) {
+			Slot &s = ptr[pos];
+			PersistentSetEntry *e = s.entry;
+			if (e == nullptr) {
+				return false;
+			}
+			if (e == p_entry) {
+				s.entry = tomb;
+				s.hash64 = 0;
+				--live_count;
+				return true;
+			}
+			pos = (pos + 1u) & m;
+		}
+	}
 };
 
 class ProductionAttachment {
@@ -1647,8 +1983,8 @@ class ProductionAttachment {
 	// Attachment-scoped persistent UniformSet cache for long-lived retained storage bindings (BUG-195D-1).
 	static constexpr uint32_t PERSISTENT_SET_MAX_LIVE = 32768u;
 	static constexpr uint32_t PERSISTENT_SET_SOFT_MAX_LIVE = 28672u;
-	static constexpr uint64_t PERSISTENT_SET_IDLE_TTL_FRAMES = 600u;
-	HashMap<PersistentSetKey, PersistentSetEntry *, PersistentSetKeyHasher> persistent_set_lookup;
+	static constexpr uint64_t PERSISTENT_SET_IDLE_TTL_FRAMES = 3600u;
+	PersistentSetTable persistent_set_lookup;
 	HashSet<const QualificationPhysicalReturn *> persistent_set_physicals;
 	HashMap<QualificationPhysicalReturn *, LocalVector<PersistentSetEntry *>> persistent_sets_by_dep;
 	HashMap<uint64_t, LocalVector<PersistentSetEntry *>> persistent_sets_by_external_rid;
@@ -1684,12 +2020,15 @@ class ProductionAttachment {
 		p_entry->lru_next = nullptr;
 		p_entry->in_lru = false;
 	}
-	void persistent_set_lru_touch(PersistentSetEntry *p_entry) {
-		if (!p_entry || p_entry->evicted) {
+	_FORCE_INLINE_ void persistent_set_lru_touch(PersistentSetEntry *p_entry) {
+		if (unlikely(!p_entry || p_entry->evicted)) {
 			return;
 		}
+		const uint64_t prev_frame = p_entry->last_used_frame;
 		p_entry->last_used_frame = persistent_set_frame;
-		if (p_entry->in_lru && persistent_set_lru_head == p_entry) {
+		if (likely(p_entry->in_lru && (persistent_set_lru_head == p_entry ||
+					(persistent_set_frame >= prev_frame && (persistent_set_frame - prev_frame) < 8u &&
+						persistent_set_lookup.size() <= (PERSISTENT_SET_SOFT_MAX_LIVE / 2u))))) {
 			return;
 		}
 		if (p_entry->in_lru) {
@@ -1714,18 +2053,14 @@ class ProductionAttachment {
 		persistent_set_physicals.insert(&p_entry->physical);
 	}
 	void persistent_set_lookup_erase_if_match(PersistentSetEntry *p_entry) {
-		if (!p_entry || persistent_set_lookup.is_empty()) {
-			return;
-		}
-		PersistentSetEntry **found = persistent_set_lookup.getptr(p_entry->key);
-		if (found && *found == p_entry) {
-			persistent_set_lookup.erase(p_entry->key);
-		}
+		persistent_set_lookup.erase_if_match(p_entry);
 	}
 	void persistent_set_mark_evicted(PersistentSetEntry *p_entry) {
 		if (!p_entry) {
 			return;
 		}
+		p_entry->cached_uniform_set = nullptr;
+		p_entry->cached_set_fast_valid = false;
 		if (!p_entry->evicted) {
 			p_entry->evicted = true;
 			persistent_set_lookup_erase_if_match(p_entry);
@@ -1761,6 +2096,516 @@ class ProductionAttachment {
 	}
 	// Open must acquire the original device holder and operation-window receiver.
 	// Metadata reservations do not satisfy those two obligations.
+};
+
+struct ProductionBatchPrepCache {
+	static constexpr uint32_t MAX_SETS = 16u;
+	static constexpr uint32_t FLAG_RETAINED_STORAGE = 1u << 0;
+	static constexpr uint32_t FLAG_PERSISTENT_SET_VERIFIED = 1u << 1;
+	static constexpr uint32_t FLAG_RETAINED_UNIT = 1u << 2;
+	static constexpr uint32_t PIPE_CACHE_SETS = 256u;
+	static constexpr uint32_t PIPE_CACHE_SET_MASK = PIPE_CACHE_SETS - 1u;
+	static constexpr uint32_t PIPE_CACHE_SIZE = PIPE_CACHE_SETS * 2u;
+	static constexpr uint32_t SET_PTR_CACHE_SIZE = 2048u;
+	static constexpr uint32_t SET_PTR_CACHE_MASK = SET_PTR_CACHE_SIZE - 1u;
+	// 2-way set-associative retained storage serial cache (2048 sets * 2 = 4096 slots, 256 KB L2-resident).
+	static constexpr uint32_t STORAGE_SERIAL_SETS = 2048u;
+	static constexpr uint32_t STORAGE_SERIAL_SET_MASK = STORAGE_SERIAL_SETS - 1u;
+	static constexpr uint32_t STORAGE_SERIAL_CACHE_SIZE = STORAGE_SERIAL_SETS * 2u;
+	// 2-way set-associative retained unit serial cache (256 sets * 2 = 512 slots).
+	static constexpr uint32_t UNIT_SERIAL_SETS = 256u;
+	static constexpr uint32_t UNIT_SERIAL_SET_MASK = UNIT_SERIAL_SETS - 1u;
+	static constexpr uint32_t UNIT_SERIAL_CACHE_SIZE = UNIT_SERIAL_SETS * 2u;
+	struct StorageSerialSummary {
+		uint32_t epoch = 0;
+		uint32_t origin_slot = 0;
+		uint32_t origin_part = 0;
+		uint32_t usage_bits = 0;
+		uint64_t handle_serial = 0;
+		uint64_t origin_generation = 0;
+		uint64_t rid = 0;
+		uint64_t backing_serial = 0;
+		uint64_t byte_size = 0;
+		QualificationPhysicalReturn *phys = nullptr;
+	};
+	static_assert(sizeof(StorageSerialSummary) == 64, "StorageSerialSummary must fit 2 ways per 128B cache line");
+	struct UnitSerialSummary {
+		uint32_t epoch = 0;
+		uint32_t bridge_slot = 0;
+		uint32_t origin_slot = 0;
+		uint32_t origin_part = 0;
+		uint64_t handle_serial = 0;
+		uint64_t library_generation = 0;
+		uint64_t origin_generation = 0;
+		uint64_t shader_rid = 0;
+		uint64_t pipeline_rid = 0;
+		uint64_t shader_serial = 0;
+		uint64_t pipeline_serial = 0;
+		uint64_t effective_flags = 0;
+		uint32_t phase = 0;
+		uint64_t event_seq = 0;
+		QualificationPhysicalReturn *shader_phys = nullptr;
+		QualificationPhysicalReturn *pipeline_phys = nullptr;
+	};
+	struct SlotSummary {
+		uint32_t epoch = 0;
+		uint32_t flags = 0;
+		uint64_t physical_bytes = 0;
+		uint64_t primary_rid = 0;
+		uint64_t backing_serial = 0;
+	};
+	static_assert(sizeof(SlotSummary) == 32, "SlotSummary must stay compact (4 per 128B cache line)");
+	struct VerifiedSetSummary {
+		uint32_t epoch = 0;
+		uint32_t cached_set_format = 0;
+		uint32_t batch_binding_count = 0;
+		uint32_t imported_unit_slot = UINT32_MAX;
+		uint32_t first_binding = UINT32_MAX;
+		uint16_t shader_set = UINT16_MAX;
+		uint8_t cached_set_fast_valid = 0;
+		uint8_t is_normal_set = 0;
+		uint64_t primary_rid = 0;
+		uint64_t backing_serial = 0;
+		uint64_t cached_shader_rid = 0;
+		void *set_ptr = nullptr;
+		const GDExtensionProductionSetBindingV1 *batch_bindings = nullptr;
+	};
+	static_assert(sizeof(VerifiedSetSummary) == 64, "VerifiedSetSummary must fit 2 per 128B cache line");
+	struct PipeSummary {
+		uint32_t epoch = 0;
+		uint32_t push_constant_size = 0;
+		uint32_t set_count = 0;
+		uint64_t pipe_rid = 0;
+		uint64_t shader_rid = 0;
+		const void *shader_ptr = nullptr;
+		uint32_t set_formats[MAX_SETS] = {};
+		uint32_t set_uniform_counts[MAX_SETS] = {};
+		uint64_t writable_masks[MAX_SETS] = {};
+		uint64_t storage_masks[MAX_SETS] = {};
+		uint64_t storage_writable_masks[MAX_SETS] = {};
+		uint16_t set_masks_built_bits = 0;
+	};
+	struct SetPtrSummary {
+		uint32_t epoch = 0;
+		uint64_t set_rid = 0;
+		const void *set_ptr = nullptr;
+	};
+	LocalVector<SlotSummary> slots;
+	LocalVector<QualificationPhysicalReturn *> slot_phys0;
+	LocalVector<uint8_t> slot_storage_bits;
+	LocalVector<VerifiedSetSummary> verified_sets;
+	// Compact per-slot pointer into pipe_cache (replaces 2.14 MB per-slot UnitSummary array).
+	LocalVector<uint32_t> unit_pipe_epochs;
+	LocalVector<PipeSummary *> unit_pipe_ptrs;
+	LocalVector<uint8_t> unit_retiring_flags;
+	PipeSummary pipe_cache[PIPE_CACHE_SIZE];
+	SetPtrSummary set_ptr_cache[SET_PTR_CACHE_SIZE];
+	alignas(128) StorageSerialSummary storage_serial_cache[STORAGE_SERIAL_CACHE_SIZE];
+	UnitSerialSummary unit_serial_cache[UNIT_SERIAL_CACHE_SIZE];
+	uint32_t pipe_replace_cursor = 0;
+	uint32_t storage_serial_replace_cursor = 0;
+	uint32_t unit_serial_replace_cursor = 0;
+	uint32_t slot_epoch = 0;
+	uint32_t unit_epoch = 0;
+	// Cross-batch persistent epochs for retained storage/unit serials and compute pipelines
+	// (valid across batches as long as registry, rd, attachment, and retained_physical_epoch match).
+	const void *serial_cache_registry = nullptr;
+	const void *serial_cache_rd = nullptr;
+	uint64_t serial_cache_attachment = 0;
+	uint64_t serial_cache_perm_epoch = 0;
+	uint32_t serial_cache_epoch = 0;
+	const void *pipe_cache_registry = nullptr;
+	const void *pipe_cache_rd = nullptr;
+	uint64_t pipe_cache_attachment = 0;
+	uint64_t pipe_cache_perm_epoch = 0;
+	uint32_t pipe_cache_epoch = 0;
+	bool slots_survived_unlock = false;
+
+	void begin_slots(uint32_t p_resource_count, const void *p_registry = nullptr, const void *p_rd = nullptr, uint64_t p_attachment_serial = 0, uint64_t p_phys_epoch = 0) {
+		if (slots.size() < p_resource_count) {
+			slots.resize(p_resource_count);
+			slot_phys0.resize(p_resource_count);
+			slot_storage_bits.resize(p_resource_count);
+			verified_sets.resize(p_resource_count);
+		}
+		if (p_resource_count > 0u) {
+			std::memset(slot_storage_bits.ptr(), 0, p_resource_count);
+		}
+		slots_survived_unlock = false;
+		if (++slot_epoch == 0u) {
+			for (uint32_t i = 0; i < slots.size(); ++i) {
+				slots[i].epoch = 0u;
+				verified_sets[i].epoch = 0u;
+			}
+			slot_epoch = 1u;
+		}
+		const bool serial_cache_valid = p_phys_epoch != 0ull &&
+				serial_cache_epoch != 0u &&
+				serial_cache_registry == p_registry &&
+				serial_cache_rd == p_rd &&
+				serial_cache_attachment == p_attachment_serial &&
+				serial_cache_perm_epoch == p_phys_epoch;
+		if (!serial_cache_valid) {
+			serial_cache_registry = p_registry;
+			serial_cache_rd = p_rd;
+			serial_cache_attachment = p_attachment_serial;
+			serial_cache_perm_epoch = p_phys_epoch;
+			if (++serial_cache_epoch == 0u) {
+				for (uint32_t i = 0; i < STORAGE_SERIAL_CACHE_SIZE; ++i) {
+					storage_serial_cache[i].epoch = 0u;
+				}
+				for (uint32_t i = 0; i < UNIT_SERIAL_CACHE_SIZE; ++i) {
+					unit_serial_cache[i].epoch = 0u;
+				}
+				serial_cache_epoch = 1u;
+			}
+		}
+	}
+	void invalidate_slots(bool p_invalidate_physical = true) {
+		slots_survived_unlock = false;
+		if (!slot_storage_bits.is_empty()) {
+			std::memset(slot_storage_bits.ptr(), 0, slot_storage_bits.size());
+		}
+		if (++slot_epoch == 0u) {
+			for (uint32_t i = 0; i < slots.size(); ++i) {
+				slots[i].epoch = 0u;
+				verified_sets[i].epoch = 0u;
+			}
+			slot_epoch = 1u;
+		}
+		if (p_invalidate_physical) {
+			serial_cache_perm_epoch = 0;
+			if (++serial_cache_epoch == 0u) {
+				for (uint32_t i = 0; i < STORAGE_SERIAL_CACHE_SIZE; ++i) {
+					storage_serial_cache[i].epoch = 0u;
+				}
+				for (uint32_t i = 0; i < UNIT_SERIAL_CACHE_SIZE; ++i) {
+					unit_serial_cache[i].epoch = 0u;
+				}
+				serial_cache_epoch = 1u;
+			}
+			pipe_cache_perm_epoch = 0;
+		}
+	}
+	_FORCE_INLINE_ void invalidate_slot(uint32_t p_slot) {
+		if (likely(p_slot < slots.size())) {
+			slots[p_slot].epoch = 0u;
+			slot_storage_bits[p_slot] = 0u;
+			verified_sets[p_slot].epoch = 0u;
+		}
+	}
+	static _FORCE_INLINE_ uint32_t storage_serial_set_index(uint64_t p_handle_serial) {
+		return uint32_t(((p_handle_serial * 0x9e3779b97f4a7c15ull) >> 53) & STORAGE_SERIAL_SET_MASK);
+	}
+	static _FORCE_INLINE_ uint32_t unit_serial_set_index(uint64_t p_handle_serial) {
+		return uint32_t(((p_handle_serial * 0x9e3779b97f4a7c15ull) >> 56) & UNIT_SERIAL_SET_MASK);
+	}
+	_FORCE_INLINE_ void prefetch_storage_serial(uint64_t p_handle_serial) const {
+#if defined(__GNUC__) || defined(__clang__)
+		const uint32_t base = storage_serial_set_index(p_handle_serial) * 2u;
+		__builtin_prefetch(&storage_serial_cache[base], 0, 1);
+#endif
+	}
+	_FORCE_INLINE_ const StorageSerialSummary *find_storage_serial(uint64_t p_handle_serial) const {
+		if (unlikely(slots_survived_unlock || serial_cache_epoch == 0u)) {
+			return nullptr;
+		}
+		const uint32_t base = storage_serial_set_index(p_handle_serial) * 2u;
+		const uint32_t ep = serial_cache_epoch;
+		const auto &e0 = storage_serial_cache[base];
+		if (e0.epoch == ep && e0.handle_serial == p_handle_serial) {
+			return &e0;
+		}
+		const auto &e1 = storage_serial_cache[base + 1u];
+		if (e1.epoch == ep && e1.handle_serial == p_handle_serial) {
+			return &e1;
+		}
+		return nullptr;
+	}
+	_FORCE_INLINE_ void record_storage_serial(uint64_t p_handle_serial, uint32_t p_bridge_slot, uint32_t p_origin_slot, uint32_t p_origin_part, uint64_t p_origin_gen, uint64_t p_rid, uint64_t p_backing_serial, uint64_t p_byte_size, uint64_t p_usage_bits, QualificationPhysicalReturn *p_phys) {
+		(void)p_bridge_slot;
+		if (unlikely((p_usage_bits >> 32) != 0ull)) {
+			return;
+		}
+		const uint32_t base = storage_serial_set_index(p_handle_serial) * 2u;
+		const uint32_t ep = serial_cache_epoch;
+		uint32_t way = 0u;
+		if (storage_serial_cache[base].epoch == ep && storage_serial_cache[base].handle_serial == p_handle_serial) {
+			way = 0u;
+		} else if (storage_serial_cache[base + 1u].epoch == ep && storage_serial_cache[base + 1u].handle_serial == p_handle_serial) {
+			way = 1u;
+		} else if (storage_serial_cache[base].epoch != ep) {
+			way = 0u;
+		} else if (storage_serial_cache[base + 1u].epoch != ep) {
+			way = 1u;
+		} else {
+			way = (storage_serial_replace_cursor++) & 1u;
+		}
+		auto &e = storage_serial_cache[base + way];
+		e.epoch = ep;
+		e.origin_slot = p_origin_slot;
+		e.origin_part = p_origin_part;
+		e.usage_bits = uint32_t(p_usage_bits);
+		e.handle_serial = p_handle_serial;
+		e.origin_generation = p_origin_gen;
+		e.rid = p_rid;
+		e.backing_serial = p_backing_serial;
+		e.byte_size = p_byte_size;
+		e.phys = p_phys;
+	}
+	_FORCE_INLINE_ const UnitSerialSummary *find_unit_serial(uint64_t p_handle_serial) const {
+		if (unlikely(slots_survived_unlock || serial_cache_epoch == 0u)) {
+			return nullptr;
+		}
+		const uint32_t base = unit_serial_set_index(p_handle_serial) * 2u;
+		const uint32_t ep = serial_cache_epoch;
+		const auto &e0 = unit_serial_cache[base];
+		if (e0.epoch == ep && e0.handle_serial == p_handle_serial) {
+			return &e0;
+		}
+		const auto &e1 = unit_serial_cache[base + 1u];
+		if (e1.epoch == ep && e1.handle_serial == p_handle_serial) {
+			return &e1;
+		}
+		return nullptr;
+	}
+	_FORCE_INLINE_ void record_unit_serial(uint64_t p_handle_serial, uint32_t p_bridge_slot, uint64_t p_lib_gen, uint32_t p_origin_slot, uint32_t p_origin_part, uint64_t p_origin_gen, uint64_t p_shader_rid, uint64_t p_pipeline_rid, uint64_t p_shader_serial, uint64_t p_pipeline_serial, uint64_t p_effective_flags, uint32_t p_phase, uint64_t p_event_seq, QualificationPhysicalReturn *p_shader_phys, QualificationPhysicalReturn *p_pipeline_phys) {
+		const uint32_t base = unit_serial_set_index(p_handle_serial) * 2u;
+		const uint32_t ep = serial_cache_epoch;
+		uint32_t way = 0u;
+		if (unit_serial_cache[base].epoch == ep && unit_serial_cache[base].handle_serial == p_handle_serial) {
+			way = 0u;
+		} else if (unit_serial_cache[base + 1u].epoch == ep && unit_serial_cache[base + 1u].handle_serial == p_handle_serial) {
+			way = 1u;
+		} else if (unit_serial_cache[base].epoch != ep) {
+			way = 0u;
+		} else if (unit_serial_cache[base + 1u].epoch != ep) {
+			way = 1u;
+		} else {
+			way = (unit_serial_replace_cursor++) & 1u;
+		}
+		auto &e = unit_serial_cache[base + way];
+		e.epoch = ep;
+		e.bridge_slot = p_bridge_slot;
+		e.origin_slot = p_origin_slot;
+		e.origin_part = p_origin_part;
+		e.handle_serial = p_handle_serial;
+		e.library_generation = p_lib_gen;
+		e.origin_generation = p_origin_gen;
+		e.shader_rid = p_shader_rid;
+		e.pipeline_rid = p_pipeline_rid;
+		e.shader_serial = p_shader_serial;
+		e.pipeline_serial = p_pipeline_serial;
+		e.effective_flags = p_effective_flags;
+		e.phase = p_phase;
+		e.event_seq = p_event_seq;
+		e.shader_phys = p_shader_phys;
+		e.pipeline_phys = p_pipeline_phys;
+	}
+	_FORCE_INLINE_ void record_retained_unit(uint32_t p_slot, uint64_t p_shader_rid, uint64_t p_shader_serial, QualificationPhysicalReturn *p_shader_phys) {
+		if (likely(p_slot < slots.size())) {
+			auto &s = slots[p_slot];
+			s.epoch = slot_epoch;
+			s.flags = FLAG_RETAINED_UNIT;
+			s.physical_bytes = 0;
+			s.primary_rid = p_shader_rid;
+			s.backing_serial = p_shader_serial;
+			slot_phys0[p_slot] = p_shader_phys;
+			slot_storage_bits[p_slot] = 0u;
+		}
+	}
+	_FORCE_INLINE_ const SlotSummary *get_retained_unit(uint32_t p_slot) const {
+		if (likely(!slots_survived_unlock && p_slot < slots.size())) {
+			const auto &s = slots[p_slot];
+			if (s.epoch == slot_epoch && (s.flags & FLAG_RETAINED_UNIT) != 0u) {
+				return &s;
+			}
+		}
+		return nullptr;
+	}
+	_FORCE_INLINE_ void record_verified_persistent_set(uint32_t p_slot, uint64_t p_set_rid, uint64_t p_backing_serial, void *p_set_ptr = nullptr, uint64_t p_cached_shader_rid = 0, uint32_t p_cached_set_format = 0, bool p_cached_set_fast_valid = false, const GDExtensionProductionSetBindingV1 *p_batch_bindings = nullptr, uint32_t p_batch_binding_count = 0, uint32_t p_imported_unit_slot = UINT32_MAX, uint32_t p_shader_set = UINT32_MAX, uint32_t p_first_binding = UINT32_MAX, bool p_is_normal_set = false) {
+		if (likely(p_slot < slots.size())) {
+			auto &s = slots[p_slot];
+			s.epoch = slot_epoch;
+			s.flags = FLAG_PERSISTENT_SET_VERIFIED;
+			s.primary_rid = p_set_rid;
+			s.backing_serial = p_backing_serial;
+			slot_storage_bits[p_slot] = 0u;
+			auto &vs = verified_sets[p_slot];
+			vs.epoch = slot_epoch;
+			vs.cached_set_format = p_cached_set_format;
+			vs.batch_binding_count = p_batch_binding_count;
+			vs.imported_unit_slot = p_imported_unit_slot;
+			vs.first_binding = p_first_binding;
+			vs.shader_set = p_shader_set < UINT16_MAX ? uint16_t(p_shader_set) : UINT16_MAX;
+			vs.cached_set_fast_valid = p_cached_set_fast_valid ? 1u : 0u;
+			vs.is_normal_set = p_is_normal_set ? 1u : 0u;
+			vs.primary_rid = p_set_rid;
+			vs.backing_serial = p_backing_serial;
+			vs.cached_shader_rid = p_cached_shader_rid;
+			vs.set_ptr = p_set_ptr;
+			vs.batch_bindings = p_batch_bindings;
+		}
+	}
+	_FORCE_INLINE_ const VerifiedSetSummary *get_verified_persistent_set_fast(uint32_t p_slot) const {
+		if (likely(!slots_survived_unlock && p_slot < verified_sets.size())) {
+			const auto &vs = verified_sets[p_slot];
+			if (likely(vs.epoch == slot_epoch && vs.is_normal_set != 0u && vs.cached_set_fast_valid != 0u)) {
+				return &vs;
+			}
+		}
+		return nullptr;
+	}
+	_FORCE_INLINE_ const VerifiedSetSummary *get_verified_persistent_set(uint32_t p_slot, uint64_t p_set_rid, uint64_t p_backing_serial) const {
+		if (likely(!slots_survived_unlock && p_slot < verified_sets.size())) {
+			const auto &vs = verified_sets[p_slot];
+			if (vs.epoch == slot_epoch && vs.primary_rid == p_set_rid && vs.backing_serial == p_backing_serial) {
+				return &vs;
+			}
+		}
+		return nullptr;
+	}
+	_FORCE_INLINE_ bool is_verified_persistent_set(uint32_t p_slot, uint64_t p_set_rid, uint64_t p_backing_serial, const void **r_set_ptr = nullptr) const {
+		const VerifiedSetSummary *vs = get_verified_persistent_set(p_slot, p_set_rid, p_backing_serial);
+		if (vs) {
+			if (r_set_ptr) {
+				*r_set_ptr = vs->set_ptr;
+			}
+			return true;
+		}
+		return false;
+	}
+	_FORCE_INLINE_ QualificationPhysicalReturn *get_slot_phys0(uint32_t p_slot) const {
+		return likely(p_slot < slot_phys0.size()) ? slot_phys0[p_slot] : nullptr;
+	}
+	void _bump_unit_epoch() {
+		if (++unit_epoch == 0u) {
+			if (!unit_pipe_epochs.is_empty()) {
+				std::memset(unit_pipe_epochs.ptr(), 0, sizeof(uint32_t) * unit_pipe_epochs.size());
+			}
+			for (uint32_t i = 0; i < SET_PTR_CACHE_SIZE; ++i) {
+				set_ptr_cache[i].epoch = 0u;
+			}
+			unit_epoch = 1u;
+		}
+	}
+	void begin_units(uint32_t p_resource_count, const void *p_registry = nullptr, const void *p_rd = nullptr, uint64_t p_attachment_serial = 0, uint64_t p_perm_epoch = 0) {
+		if (unit_pipe_epochs.size() < p_resource_count) {
+			const uint32_t prev_sz = unit_pipe_epochs.size();
+			unit_pipe_epochs.resize(p_resource_count);
+			unit_pipe_ptrs.resize(p_resource_count);
+			unit_retiring_flags.resize(p_resource_count);
+			std::memset(unit_pipe_epochs.ptr() + prev_sz, 0, sizeof(uint32_t) * (p_resource_count - prev_sz));
+			std::memset(unit_pipe_ptrs.ptr() + prev_sz, 0, sizeof(PipeSummary *) * (p_resource_count - prev_sz));
+			std::memset(unit_retiring_flags.ptr() + prev_sz, 0, p_resource_count - prev_sz);
+		}
+		_bump_unit_epoch();
+		const bool pipe_cache_valid = p_perm_epoch != 0ull &&
+				pipe_cache_epoch != 0u &&
+				pipe_cache_registry == p_registry &&
+				pipe_cache_rd == p_rd &&
+				pipe_cache_attachment == p_attachment_serial &&
+				pipe_cache_perm_epoch == p_perm_epoch;
+		if (!pipe_cache_valid) {
+			pipe_cache_registry = p_registry;
+			pipe_cache_rd = p_rd;
+			pipe_cache_attachment = p_attachment_serial;
+			pipe_cache_perm_epoch = p_perm_epoch;
+			if (++pipe_cache_epoch == 0u) {
+				for (uint32_t i = 0; i < PIPE_CACHE_SIZE; ++i) {
+					pipe_cache[i].epoch = 0u;
+				}
+				pipe_cache_epoch = 1u;
+			}
+		}
+	}
+	_FORCE_INLINE_ PipeSummary *find_unit_pipe(uint32_t p_unit_slot, bool &r_retiring) const {
+		if (likely(p_unit_slot < unit_pipe_epochs.size() && unit_pipe_epochs[p_unit_slot] == unit_epoch)) {
+			r_retiring = unit_retiring_flags[p_unit_slot] != 0u;
+			return unit_pipe_ptrs[p_unit_slot];
+		}
+		return nullptr;
+	}
+	_FORCE_INLINE_ void record_unit_pipe(uint32_t p_unit_slot, PipeSummary *p_pipe, bool p_retiring) {
+		if (likely(p_unit_slot < unit_pipe_epochs.size())) {
+			unit_pipe_epochs[p_unit_slot] = unit_epoch;
+			unit_pipe_ptrs[p_unit_slot] = p_pipe;
+			unit_retiring_flags[p_unit_slot] = p_retiring ? 1u : 0u;
+		}
+	}
+	static _FORCE_INLINE_ uint32_t pipe_cache_set_base(uint64_t p_pipe_rid, uint64_t p_shader_rid) {
+		return uint32_t((p_pipe_rid ^ (p_pipe_rid >> 16) ^ (p_shader_rid * 0x9e3779b97f4a7c15ull)) & PIPE_CACHE_SET_MASK) * 2u;
+	}
+	_FORCE_INLINE_ PipeSummary *find_pipe(uint64_t p_pipe_rid, uint64_t p_shader_rid) {
+		const uint32_t base = pipe_cache_set_base(p_pipe_rid, p_shader_rid);
+		const uint32_t ep = pipe_cache_epoch;
+		auto &e0 = pipe_cache[base];
+		if (e0.epoch == ep && e0.pipe_rid == p_pipe_rid && e0.shader_rid == p_shader_rid) {
+			return &e0;
+		}
+		auto &e1 = pipe_cache[base + 1u];
+		if (e1.epoch == ep && e1.pipe_rid == p_pipe_rid && e1.shader_rid == p_shader_rid) {
+			return &e1;
+		}
+		return nullptr;
+	}
+	_FORCE_INLINE_ PipeSummary &slot_pipe(uint64_t p_pipe_rid, uint64_t p_shader_rid) {
+		const uint32_t base = pipe_cache_set_base(p_pipe_rid, p_shader_rid);
+		const uint32_t ep = pipe_cache_epoch;
+		auto &e0 = pipe_cache[base];
+		if (e0.epoch != ep || (e0.pipe_rid == p_pipe_rid && e0.shader_rid == p_shader_rid)) {
+			return e0;
+		}
+		auto &e1 = pipe_cache[base + 1u];
+		if (e1.epoch != ep || (e1.pipe_rid == p_pipe_rid && e1.shader_rid == p_shader_rid)) {
+			return e1;
+		}
+		// Evicting a live pipe entry: invalidate unit_pipe_ptrs so no stale pointer can alias.
+		_bump_unit_epoch();
+		return pipe_cache[base + ((pipe_replace_cursor++) & 1u)];
+	}
+	_FORCE_INLINE_ const void *find_set_ptr(uint64_t p_set_rid) const {
+		const uint32_t idx = uint32_t((p_set_rid ^ (p_set_rid >> 12) ^ (p_set_rid >> 24)) & SET_PTR_CACHE_MASK);
+		const auto &e = set_ptr_cache[idx];
+		if (e.epoch == unit_epoch && e.set_rid == p_set_rid) {
+			return e.set_ptr;
+		}
+		return nullptr;
+	}
+	_FORCE_INLINE_ void record_set_ptr(uint64_t p_set_rid, const void *p_set_ptr) {
+		const uint32_t idx = uint32_t((p_set_rid ^ (p_set_rid >> 12) ^ (p_set_rid >> 24)) & SET_PTR_CACHE_MASK);
+		auto &e = set_ptr_cache[idx];
+		e.epoch = unit_epoch;
+		e.set_rid = p_set_rid;
+		e.set_ptr = p_set_ptr;
+	}
+	_FORCE_INLINE_ void record_retained_storage(uint32_t p_slot, uint64_t p_physical_bytes, uint64_t p_primary_rid, uint64_t p_backing_serial, QualificationPhysicalReturn *p_phys0) {
+		if (likely(p_slot < slots.size())) {
+			auto &s = slots[p_slot];
+			s.epoch = slot_epoch;
+			s.flags = FLAG_RETAINED_STORAGE;
+			s.physical_bytes = p_physical_bytes;
+			s.primary_rid = p_primary_rid;
+			s.backing_serial = p_backing_serial;
+			slot_phys0[p_slot] = p_phys0;
+			slot_storage_bits[p_slot] = 1u;
+		}
+	}
+	_FORCE_INLINE_ const SlotSummary *get_retained_storage(uint32_t p_slot) const {
+		if (likely(p_slot < slots.size())) {
+			const auto &s = slots[p_slot];
+			if (s.epoch == slot_epoch && (s.flags & FLAG_RETAINED_STORAGE) != 0u) {
+				if (unlikely(slots_survived_unlock)) {
+					QualificationPhysicalReturn *phys = slot_phys0[p_slot];
+					if (!phys || phys->use_closed.load(std::memory_order_acquire)) {
+						return nullptr;
+					}
+				}
+				return &s;
+			}
+		}
+		return nullptr;
+	}
 };
 
 bool production_serial_index_has_attachment(const Registry &p_registry, uint64_t p_serial);

@@ -465,6 +465,13 @@ public:
 	Error native_call_release(uint64_t p_native_serial) override;
 	void encode_imported_resources(MTL::RenderCommandEncoder *p_enc);
 	void encode_imported_resources(MTL::ComputeCommandEncoder *p_enc);
+	MTL::ComputePipelineState *get_scatter_copy_pipeline();
+
+private:
+	Mutex scatter_copy_pipeline_mutex;
+	NS::SharedPtr<MTL::ComputePipelineState> scatter_copy_pipeline;
+	std::atomic<MTL::ComputePipelineState *> scatter_copy_pipeline_raw{ nullptr };
+	std::atomic<bool> scatter_copy_pipeline_attempted{ false };
 
 protected:
 	virtual Error _create_device();
@@ -509,6 +516,7 @@ public:
 		// Descriptor-visible bytes, excluding allocator padding and all other
 		// persistent frames. Dynamic size_bytes is a stride, not this extent.
 		uint64_t logical_size = 0;
+		uint64_t gpu_address = 0;
 		_FORCE_INLINE_ bool is_dynamic() const { return _frame_idx != UINT32_MAX; }
 		_FORCE_INLINE_ uint32_t frame_index() const { return _frame_idx; }
 		_FORCE_INLINE_ void set_frame_index(uint32_t p_frame_index) { _frame_idx = p_frame_index; }
@@ -692,6 +700,7 @@ public:
 public:
 	virtual void command_clear_buffer(CommandBufferID p_cmd_buffer, BufferID p_buffer, uint64_t p_offset, uint64_t p_size) override final;
 	virtual void command_copy_buffer(CommandBufferID p_cmd_buffer, BufferID p_src_buffer, BufferID p_dst_buffer, VectorView<BufferCopyRegion> p_regions) override final;
+	virtual void command_copy_buffer_batch(CommandBufferID p_cmd_buffer, VectorView<BufferBatchCopy> p_copies) override final;
 
 	virtual void command_copy_texture(CommandBufferID p_cmd_buffer, TextureID p_src_texture, TextureLayout p_src_texture_layout, TextureID p_dst_texture, TextureLayout p_dst_texture_layout, VectorView<TextureCopyRegion> p_regions) override final;
 	virtual void command_resolve_texture(CommandBufferID p_cmd_buffer, TextureID p_src_texture, TextureLayout p_src_texture_layout, uint32_t p_src_layer, uint32_t p_src_mipmap, TextureID p_dst_texture, TextureLayout p_dst_texture_layout, uint32_t p_dst_layer, uint32_t p_dst_mipmap) override final;

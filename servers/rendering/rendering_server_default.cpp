@@ -706,6 +706,9 @@ void RenderingServerDefault::draw(bool p_present, double frame_step) {
 	if (create_thread) {
 		command_queue.push(this, &RenderingServerDefault::_draw, p_present, frame_step);
 	} else {
+		// Match threaded FIFO ordering: flush any RT controls (e.g. staged camera output
+		// RECORD subscriptions) queued during frame_pre_draw before _draw() captures cameras.
+		command_queue.flush_all();
 		_draw(p_present, frame_step);
 	}
 }

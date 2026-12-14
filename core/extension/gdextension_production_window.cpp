@@ -43,10 +43,9 @@
 #include "servers/rendering/renderer_rd/storage_rd/external_output_owner.h"
 #include "servers/rendering/renderer_rd/storage_rd/scene_connect_config.h"
 
-#include <atomic>
-#include <chrono>
-#include <cstdio>
-#include <cstdlib>
+#include "modules/modules_enabled.gen.h"
+
+#include <algorithm>
 #include <cstring>
 #include <type_traits>
 
@@ -1685,7 +1684,11 @@ Error Registry::scene_phase_bind_operation(GDExtensionProductionRequestRefV1 ref
 	if (auth_err != OK) {
 		return auth_err;
 	}
-	return commit_scene_operation_key_slot(action.scene_key, action.scene_key_bound, key, true);
+	const Error committed = commit_scene_operation_key_slot(action.scene_key, action.scene_key_bound, key, true);
+	if (committed == OK) {
+		request->ever_had_scene_action = true;
+	}
+	return committed;
 }
 
 Error Registry::scene_phase_borrow(ProductionPhysicalContextRef context, GDExtensionProductionRequestRefV1 ref, uint64_t ordinal, const GDExtensionSceneOperationKeyV1 &key, const GDExtensionSceneOpaque32V1 &sample, const Ref<SceneReadContent> &content, GDExtensionSceneReadOutcomeV1 &out) {
@@ -2138,36 +2141,6 @@ GDExtensionDeviceSessionResultV1 Registry::production_append_phase_separated_v1(
 	*r_result = {};
 	r_result->abi = { 1u, sizeof(AngeProductionAppendBatchResultV1), 0ull };
 
-	static const bool s_ps_trace = []() noexcept {
-		const char *v = std::getenv("ANGE_BOOT_TRACE");
-		return v != nullptr && v[0] != '\0' && v[0] != '0';
-	}();
-	static std::atomic<uint64_t> s_ps_calls{ 0 };
-	using PsClock = std::chrono::steady_clock;
-	const PsClock::time_point ps_t0 = s_ps_trace ? PsClock::now() : PsClock::time_point{};
-	uint32_t ps_wins = 0, ps_seq = 0, ps_split_hz = 0, ps_split_cl = 0, ps_split_ns = 0;
-	uint32_t ps_split_hz_up = 0, ps_split_hz_rb = 0, ps_barriers = 0, ps_skip_pipe = 0, ps_skip_set = 0;
-	struct PsTraceGuard {
-		bool enabled;
-		PsClock::time_point t0;
-		uint32_t &wins, &seq, &split_hz, &split_cl, &split_ns;
-		uint32_t &split_hz_up, &split_hz_rb, &barriers, &skip_pipe, &skip_set;
-		AngeProductionAppendBatchResultV1 *res;
-		~PsTraceGuard() noexcept {
-			if (!enabled) {
-				return;
-			}
-			const double tot_ms = std::chrono::duration<double, std::milli>(PsClock::now() - t0).count();
-			const uint64_t call_no = s_ps_calls.fetch_add(1u, std::memory_order_relaxed);
-			if (tot_ms >= 1.5 || (call_no & 255u) == 0u) {
-				std::printf("[GODOT_PS] acts=%u wins=%u seq=%u enc_sw=%u hoist_up=%u def_rb=%u split(hz=%u,cl=%u,ns=%u) hz_det(up=%u,rb=%u) bar=%u skip(p=%u,s=%u) ms=%.2f st=%d\n",
-						res->actions_appended, wins, seq, res->encoder_switches, res->hoisted_uploads, res->deferred_readbacks,
-						split_hz, split_cl, split_ns, split_hz_up, split_hz_rb, barriers, skip_pipe, skip_set, tot_ms, int(res->status.native_error));
-				std::fflush(stdout);
-			}
-		}
-	} ps_trace_guard{ s_ps_trace, ps_t0, ps_wins, ps_seq, ps_split_hz, ps_split_cl, ps_split_ns, ps_split_hz_up, ps_split_hz_rb, ps_barriers, ps_skip_pipe, ps_skip_set, r_result };
-
 	Lock lock(*this);
 	ProductionRequest *request = nullptr;
 	RenderingDevice *device = nullptr;
@@ -2263,7 +2236,6 @@ GDExtensionDeviceSessionResultV1 Registry::production_append_phase_separated_v1(
 		update_control_append(p_idx, first_graph, request->graph_count - first_graph, observed);
 		if (observed.state == CheckedRecordAppend::State::Appended && observed.error == OK) {
 			++r_result->actions_appended;
-			++ps_seq;
 			r_continue = true;
 		}
 		return window_result(observed.error);
@@ -2340,144 +2312,231 @@ GDExtensionDeviceSessionResultV1 Registry::production_append_phase_separated_v1(
 		r_count = 1;
 	};
 
-	struct HazardSpanList {
-		enum : uint32_t { INLINE_CAP = 16u };
+	struct CompactRangeNode {
+		uint64_t begin;
+		uint64_t end;
+		uint32_t next;
+	};
+	struct CompactRangeList {
 		uint32_t epoch = 0;
 		uint32_t count = 0;
-		ProductionResourceSlot::HazardSpan inline_spans[INLINE_CAP] = {};
-		LocalVector<ProductionResourceSlot::HazardSpan> overflow_spans;
+		uint64_t b0 = 0;
+		uint64_t e0 = 0;
+		uint32_t head = UINT32_MAX;
 
-		_FORCE_INLINE_ const ProductionResourceSlot::HazardSpan *data() const {
-			return count <= INLINE_CAP ? inline_spans : overflow_spans.ptr();
-		}
-		_FORCE_INLINE_ ProductionResourceSlot::HazardSpan *data() {
-			return count <= INLINE_CAP ? inline_spans : overflow_spans.ptr();
-		}
-		_FORCE_INLINE_ bool overlaps(uint32_t p_epoch, uint64_t p_begin, uint64_t p_end) const {
+		_FORCE_INLINE_ bool overlaps(uint32_t p_epoch, uint64_t p_begin, uint64_t p_end, const CompactRangeNode *p_pool) const {
 			if (epoch != p_epoch || count == 0u || p_begin >= p_end) {
 				return false;
 			}
-			const auto *spans = data();
-			if (count <= 8u) {
-				for (uint32_t i = 0; i < count; ++i) {
-					if (spans[i].begin < p_end && p_begin < spans[i].end) {
+			if (b0 < p_end && p_begin < e0) {
+				return true;
+			}
+			if (count > 1u && count != UINT32_MAX) {
+				for (uint32_t idx = head; idx != UINT32_MAX; idx = p_pool[idx].next) {
+					if (p_pool[idx].begin < p_end && p_begin < p_pool[idx].end) {
 						return true;
 					}
-					if (spans[i].begin >= p_end) {
-						break;
-					}
-				}
-				return false;
-			}
-			uint32_t lo = 0u;
-			uint32_t hi = count;
-			while (lo < hi) {
-				const uint32_t mid = lo + ((hi - lo) >> 1);
-				if (spans[mid].end <= p_begin) {
-					lo = mid + 1u;
-				} else {
-					hi = mid;
 				}
 			}
-			return lo < count && spans[lo].begin < p_end;
+			return false;
 		}
-		void record(uint32_t p_epoch, uint64_t p_begin, uint64_t p_end) {
+		void record(uint32_t p_epoch, uint64_t p_begin, uint64_t p_end, LocalVector<CompactRangeNode> &r_pool) {
 			if (p_begin >= p_end) {
 				return;
 			}
 			if (epoch != p_epoch || count == 0u) {
 				epoch = p_epoch;
 				count = 1u;
-				inline_spans[0] = { p_begin, p_end };
+				b0 = p_begin;
+				e0 = p_end;
+				head = UINT32_MAX;
 				return;
 			}
-			auto *spans = data();
-			uint32_t first = 0u;
-			if (count <= 8u) {
-				while (first < count && spans[first].end < p_begin) {
-					++first;
+			if (count == UINT32_MAX) {
+				if (p_begin < b0) {
+					b0 = p_begin;
 				}
-			} else {
-				uint32_t hi = count;
-				while (first < hi) {
-					const uint32_t mid = first + ((hi - first) >> 1);
-					if (spans[mid].end < p_begin) {
-						first = mid + 1u;
-					} else {
-						hi = mid;
+				if (p_end > e0) {
+					e0 = p_end;
+				}
+				return;
+			}
+			if (p_begin <= e0 && b0 <= p_end) {
+				if (p_begin < b0) {
+					b0 = p_begin;
+				}
+				if (p_end > e0) {
+					e0 = p_end;
+				}
+				return;
+			}
+			for (uint32_t idx = head; idx != UINT32_MAX; idx = r_pool[idx].next) {
+				auto &n = r_pool[idx];
+				if (p_begin <= n.end && n.begin <= p_end) {
+					if (p_begin < n.begin) {
+						n.begin = p_begin;
+					}
+					if (p_end > n.end) {
+						n.end = p_end;
+					}
+					return;
+				}
+			}
+			constexpr uint32_t MAX_EXACT_RANGES = 32u;
+			if (count >= MAX_EXACT_RANGES) {
+				uint64_t mb = MIN(b0, p_begin);
+				uint64_t me = MAX(e0, p_end);
+				for (uint32_t idx = head; idx != UINT32_MAX; idx = r_pool[idx].next) {
+					if (r_pool[idx].begin < mb) {
+						mb = r_pool[idx].begin;
+					}
+					if (r_pool[idx].end > me) {
+						me = r_pool[idx].end;
 					}
 				}
-			}
-			uint32_t last = first;
-			uint64_t merged_begin = p_begin;
-			uint64_t merged_end = p_end;
-			while (last < count && spans[last].begin <= merged_end) {
-				if (spans[last].begin < merged_begin) {
-					merged_begin = spans[last].begin;
-				}
-				if (spans[last].end > merged_end) {
-					merged_end = spans[last].end;
-				}
-				++last;
-			}
-			const uint32_t merged_removed = last - first;
-			if (merged_removed > 0u) {
-				spans[first] = { merged_begin, merged_end };
-				if (merged_removed > 1u) {
-					const uint32_t new_count = count - (merged_removed - 1u);
-					const uint32_t tail = count - last;
-					if (count > INLINE_CAP && new_count <= INLINE_CAP) {
-						for (uint32_t i = 0; i <= first; ++i) {
-							inline_spans[i] = spans[i];
-						}
-						for (uint32_t i = 0; i < tail; ++i) {
-							inline_spans[first + 1u + i] = spans[last + i];
-						}
-					} else {
-						for (uint32_t i = 0; i < tail; ++i) {
-							spans[first + 1u + i] = spans[last + i];
-						}
-					}
-					count = new_count;
-				}
+				b0 = mb;
+				e0 = me;
+				head = UINT32_MAX;
+				count = UINT32_MAX;
 				return;
 			}
-			const uint32_t new_count = count + 1u;
-			if (new_count <= INLINE_CAP) {
-				for (uint32_t i = count; i > first; --i) {
-					inline_spans[i] = inline_spans[i - 1u];
-				}
-				inline_spans[first] = { merged_begin, merged_end };
-				count = new_count;
-				return;
-			}
-			if (overflow_spans.size() < new_count) {
-				overflow_spans.resize_uninitialized(new_count);
-			}
-			auto *dst = overflow_spans.ptr();
-			if (count == INLINE_CAP) {
-				for (uint32_t i = 0; i < first; ++i) {
-					dst[i] = inline_spans[i];
-				}
-				dst[first] = { merged_begin, merged_end };
-				for (uint32_t i = first; i < count; ++i) {
-					dst[i + 1u] = inline_spans[i];
-				}
-			} else {
-				for (uint32_t i = count; i > first; --i) {
-					dst[i] = dst[i - 1u];
-				}
-				dst[first] = { merged_begin, merged_end };
-			}
-			count = new_count;
+			const uint32_t new_idx = r_pool.size();
+			r_pool.push_back({ p_begin, p_end, head });
+			head = new_idx;
+			++count;
 		}
 	};
-	struct WindowSlotHazard {
-		HazardSpanList rw;
-		HazardSpanList rb;
-		HazardSpanList dw;
-		HazardSpanList dr;
-		uint32_t tc_epoch = 0;
+	struct WaveSpanNode {
+		uint64_t begin;
+		uint64_t end;
+		uint32_t level;
+		uint32_t next;
+	};
+	struct WaveSpanList {
+		uint32_t epoch = 0;
+		uint32_t count = 0;
+		uint64_t b0 = 0;
+		uint64_t e0 = 0;
+		uint32_t l0 = 0;
+		uint32_t head = UINT32_MAX;
+
+		_FORCE_INLINE_ int32_t max_overlap_level(uint32_t p_epoch, uint64_t p_begin, uint64_t p_end, const WaveSpanNode *p_pool) const {
+			if (epoch != p_epoch || count == 0u || p_begin >= p_end) {
+				return -1;
+			}
+			int32_t best = -1;
+			if (b0 < p_end && p_begin < e0) {
+				best = int32_t(l0);
+			}
+			if (count > 1u && count != UINT32_MAX) {
+				for (uint32_t idx = head; idx != UINT32_MAX; idx = p_pool[idx].next) {
+					const auto &n = p_pool[idx];
+					if (n.begin < p_end && p_begin < n.end && int32_t(n.level) > best) {
+						best = int32_t(n.level);
+					}
+				}
+			}
+			return best;
+		}
+		void record(uint32_t p_epoch, uint64_t p_begin, uint64_t p_end, uint32_t p_level, LocalVector<WaveSpanNode> &r_pool) {
+			if (p_begin >= p_end) {
+				return;
+			}
+			if (epoch != p_epoch || count == 0u) {
+				epoch = p_epoch;
+				count = 1u;
+				b0 = p_begin;
+				e0 = p_end;
+				l0 = p_level;
+				head = UINT32_MAX;
+				return;
+			}
+			if (count == UINT32_MAX) {
+				if (p_begin < b0) {
+					b0 = p_begin;
+				}
+				if (p_end > e0) {
+					e0 = p_end;
+				}
+				if (p_level > l0) {
+					l0 = p_level;
+				}
+				return;
+			}
+			if (b0 == p_begin && e0 == p_end) {
+				if (p_level > l0) {
+					l0 = p_level;
+				}
+				return;
+			}
+			if ((p_begin <= b0 && p_end >= e0 && p_level >= l0) ||
+					(p_level == l0 && p_begin <= e0 && b0 <= p_end)) {
+				if (p_begin < b0) {
+					b0 = p_begin;
+				}
+				if (p_end > e0) {
+					e0 = p_end;
+				}
+				if (p_level > l0) {
+					l0 = p_level;
+				}
+				return;
+			}
+			for (uint32_t idx = head; idx != UINT32_MAX; idx = r_pool[idx].next) {
+				auto &n = r_pool[idx];
+				if (n.begin == p_begin && n.end == p_end) {
+					if (p_level > n.level) {
+						n.level = p_level;
+					}
+					return;
+				}
+				if ((p_begin <= n.begin && p_end >= n.end && p_level >= n.level) ||
+						(p_level == n.level && p_begin <= n.end && n.begin <= p_end)) {
+					if (p_begin < n.begin) {
+						n.begin = p_begin;
+					}
+					if (p_end > n.end) {
+						n.end = p_end;
+					}
+					if (p_level > n.level) {
+						n.level = p_level;
+					}
+					return;
+				}
+			}
+			constexpr uint32_t MAX_EXACT_SPANS = 32u;
+			if (count >= MAX_EXACT_SPANS) {
+				uint64_t mb = MIN(b0, p_begin);
+				uint64_t me = MAX(e0, p_end);
+				uint32_t ml = MAX(l0, p_level);
+				for (uint32_t idx = head; idx != UINT32_MAX; idx = r_pool[idx].next) {
+					const auto &n = r_pool[idx];
+					if (n.begin < mb) {
+						mb = n.begin;
+					}
+					if (n.end > me) {
+						me = n.end;
+					}
+					if (n.level > ml) {
+						ml = n.level;
+					}
+				}
+				b0 = mb;
+				e0 = me;
+				l0 = ml;
+				head = UINT32_MAX;
+				count = UINT32_MAX;
+				return;
+			}
+			const uint32_t new_idx = r_pool.size();
+			r_pool.push_back({ p_begin, p_end, p_level, head });
+			head = new_idx;
+			++count;
+		}
+	};
+	struct WaveSlot {
+		WaveSpanList dw;
+		WaveSpanList dr;
 	};
 	struct BatchActionExec {
 		CheckedRecordAppend observed;
@@ -2487,18 +2546,68 @@ GDExtensionDeviceSessionResultV1 Registry::production_append_phase_separated_v1(
 		uint32_t graph_count = 0;
 		uint64_t recorded_bytes = 0;
 		bool executed = false;
+		bool handle_preverified = false;
 	};
-	static thread_local LocalVector<WindowSlotHazard> tls_hazards;
+	static thread_local LocalVector<CompactRangeList> tls_rw_hazards;
+	static thread_local LocalVector<CompactRangeList> tls_rb_hazards;
+	static thread_local LocalVector<CompactRangeNode> tls_range_pool;
+	static thread_local LocalVector<uint32_t> tls_tc_epoch;
+	static thread_local LocalVector<RenderingDevice::Buffer *> tls_slot_buffers;
+	static thread_local LocalVector<uint32_t> tls_set_checked_epoch;
+	struct PipeRidCacheEntry {
+		uint32_t epoch = 0u;
+		uint64_t rid = 0ull;
+		RenderingDevice::ComputePipeline *ptr = nullptr;
+	};
+	struct UsRidCacheEntry {
+		uint32_t epoch = 0u;
+		uint64_t rid = 0ull;
+		RenderingDevice::UniformSet *ptr = nullptr;
+	};
+	static constexpr uint32_t kPipeRidCacheMask = 63u;
+	static constexpr uint32_t kUsRidCacheMask = 1023u;
+	static thread_local PipeRidCacheEntry tls_pipe_rid_cache[64];
+	static thread_local UsRidCacheEntry tls_us_rid_cache[1024];
+	static thread_local LocalVector<uint32_t> tls_slot_pipe_epoch;
+	static thread_local LocalVector<RenderingDevice::ComputePipeline *> tls_slot_pipelines;
+	static thread_local LocalVector<uint32_t> tls_slot_us_epoch;
+	static thread_local LocalVector<RenderingDevice::UniformSet *> tls_slot_uniform_sets;
+	static thread_local LocalVector<WaveSlot> tls_wave_slots;
+	static thread_local LocalVector<WaveSpanNode> tls_wave_pool;
+	static thread_local LocalVector<uint32_t> tls_disp_levels;
+	static thread_local LocalVector<uint32_t> tls_level_counts;
+	static thread_local LocalVector<uint32_t> tls_level_offsets;
+	static thread_local LocalVector<uint32_t> tls_sched_dispatches;
+	static thread_local LocalVector<uint32_t> tls_sched_levels;
+	static thread_local LocalVector<uint64_t> tls_sched_pipes;
 	static thread_local uint32_t tls_hazard_epoch = 0;
-	static thread_local uint32_t tls_disp_epoch = 0;
+	static thread_local uint32_t tls_wave_epoch = 0;
+	struct CompactDispUse {
+		uint32_t cslot;
+		uint8_t rw_flags;
+		uint64_t begin;
+		uint64_t end;
+	};
+	struct CompactDispUseRange {
+		uint32_t first;
+		uint32_t count;
+		bool valid;
+	};
 	static thread_local LocalVector<uint32_t> tls_uploads;
 	static thread_local LocalVector<uint32_t> tls_dispatches;
 	static thread_local LocalVector<uint32_t> tls_readbacks;
+	static thread_local LocalVector<CompactDispUse> tls_disp_uses;
+	static thread_local LocalVector<CompactDispUseRange> tls_disp_use_ranges;
 	static thread_local LocalVector<BatchActionExec> tls_exec;
 	static thread_local LocalVector<BufferUploadSourceSegment> tls_segments;
 	static thread_local LocalVector<BufferUploadSourceSegment> tls_scratch_segs;
 
+	const uint32_t *canonical_slots_ptr = nullptr;
+	uint32_t canonical_slots_count = 0u;
 	auto canonical_slot = [&](uint32_t p_slot) -> uint32_t {
+		if (likely(canonical_slots_ptr != nullptr && p_slot < canonical_slots_count)) {
+			return canonical_slots_ptr[p_slot];
+		}
 		const uint32_t c = request->resources[p_slot].hazard_canonical_slot;
 		return c < request->resource_count ? c : p_slot;
 	};
@@ -2537,6 +2646,11 @@ GDExtensionDeviceSessionResultV1 Registry::production_append_phase_separated_v1(
 	uint32_t last_dispatch_in_batch = 0u;
 	bool has_any_dispatch_in_batch = false;
 	for (uint32_t i = request->next_action; i < target_end; ++i) {
+#if defined(__GNUC__) || defined(__clang__)
+		if (i + 4u < target_end) {
+			__builtin_prefetch(&request->actions[i + 4u], 0, 1);
+		}
+#endif
 		const uint32_t k = request->actions[i].declaration.action_kind;
 		if (k == GDEXTENSION_PRODUCTION_UPLOAD_V1) {
 			last_upload_in_batch = i;
@@ -2594,15 +2708,164 @@ GDExtensionDeviceSessionResultV1 Registry::production_append_phase_separated_v1(
 				!val_cache.prepared_upload_before_acquire &&
 				val_cache.resource_count == request->resource_count;
 		if (!val_cache_hit) {
-			// Let the first action run through production_record_effect_locked to populate
-			// val_cache and hazard_canonical_slot cleanly, or if index_dependent_slots is non-empty,
-			// fall back to sequential execution.
-			bool cont = false;
-			const auto seq_res = run_single_sequential(win_begin, cont);
-			if (!cont) {
-				return r_result->status = seq_res;
+			// Single-pass inline population of val_cache + hazard_canonical_slot when all slots
+			// pass the static permission check, avoiding a sequential fallback on action 0 (seq=1 -> seq=0).
+			bool inline_pop_ok = false;
+			const auto &first_act = request->actions[win_begin];
+			const bool prepared_upload_before_acquire = request->contract_version == 2 &&
+					request->native_prepared_executor && request->native_static_sealed &&
+					first_act.prepared && first_act.declaration.action_kind == GDEXTENSION_PRODUCTION_UPLOAD_V1 &&
+					win_begin < anchor && anchor < request->action_count &&
+					request->actions[anchor].output_plan_prepared &&
+					request->actions[anchor].output_state == ProductionActionCell::OutputState::UNBOUND;
+			if (likely(active_frame_serial != 0 && request->frozen && request->resource_count >= 16u && !prepared_upload_before_acquire)) {
+				const uint32_t res_count = request->resource_count;
+				uint32_t table_cap = 64u;
+				const uint64_t target_cap = uint64_t(res_count) * 2u + 256u;
+				while (uint64_t(table_cap) < target_cap && table_cap <= (1u << 24)) {
+					table_cap <<= 1;
+				}
+				if (uint64_t(table_cap) >= target_cap) {
+					val_cache.invalidate();
+					val_cache.index_dependent_slots.clear();
+					val_cache.canonical_slots.resize_uninitialized(res_count);
+					uint32_t *canon_out = val_cache.canonical_slots.ptr();
+					val_cache.rid_to_slot.resize(table_cap);
+					auto *table_ptr = val_cache.rid_to_slot.ptr();
+					std::memset(table_ptr, 0, sizeof(RenderingDevice::ProductionResourceValidationCache::SlotEntry) * table_cap);
+					const uint32_t mask = table_cap - 1u;
+					val_cache.rid_mask = mask;
+					const uint32_t max_entries = (table_cap * 3u) / 4u;
+					uint32_t inserted = 0u;
+					const uint64_t req_serial = request->serial;
+					ProductionResourceSlot *res_ptr = request->resources;
+					bool ok = true;
+					auto insert_rid = [&](uint64_t rid_id, uint32_t slot_index, bool match_primary) -> uint32_t {
+						uint64_t h = rid_id;
+						h ^= h >> 33;
+						h *= 0xff51afd7ed558ccdULL;
+						h ^= h >> 33;
+						uint32_t pos = uint32_t(h) & mask;
+						uint32_t first_slot = slot_index;
+						while (table_ptr[pos].rid_id != 0) {
+							if (match_primary && table_ptr[pos].rid_id == rid_id) {
+								const uint32_t cand = table_ptr[pos].slot_index;
+								if (cand < first_slot && res_ptr[cand].primary.get_id() == rid_id) {
+									first_slot = cand;
+								}
+							}
+							pos = (pos + 1u) & mask;
+						}
+						table_ptr[pos].rid_id = rid_id;
+						table_ptr[pos].slot_index = slot_index;
+						++inserted;
+						return first_slot;
+					};
+					const bool check_pred_view = request->ever_had_output_predecessor;
+					for (uint32_t i = 0; i < res_count; ++i) {
+#if defined(__GNUC__) || defined(__clang__)
+						if (i + 8u < res_count) {
+							const uint8_t *r8 = reinterpret_cast<const uint8_t *>(&res_ptr[i + 8u]);
+							__builtin_prefetch(r8, 0, 1);
+							__builtin_prefetch(r8 + 128, 0, 1);
+						}
+						if (i + 4u < res_count) {
+							const auto &u4 = res_ptr[i + 4u].uses[0];
+							if (likely(u4.physical != nullptr)) {
+								__builtin_prefetch(u4.physical, 0, 1);
+							}
+							if (u4.previous != nullptr) {
+								__builtin_prefetch(u4.previous, 0, 1);
+							}
+							if (u4.next != nullptr) {
+								__builtin_prefetch(u4.next, 0, 1);
+							}
+						}
+#endif
+						auto &resource = res_ptr[i];
+						resource.hazard_canonical_slot = i;
+						canon_out[i] = i;
+						if (unlikely(resource.declaration.resource_kind == GDEXTENSION_PRODUCTION_OUTPUT_METADATA_V1)) {
+							continue;
+						}
+						if (unlikely(resource.output_guard_readonly ||
+									(check_pred_view && !resource.output_predecessor_view.is_empty()) ||
+									resource.output_alias_prepared ||
+									resource.output_set_deferred ||
+									!resource.imported)) {
+							ok = false;
+							break;
+						}
+						const uint64_t prid = resource.primary.get_id();
+						bool p_ok = false;
+						for (uint32_t u = 0; u < resource.use_count; ++u) {
+							const auto &use = resource.uses[u];
+							if (likely(use.rid == prid && use.request == request && use.request_serial == req_serial &&
+										use.same_physical() && use.linked() && !use.physical->use_closed.load(std::memory_order_relaxed))) {
+								p_ok = true;
+								break;
+							}
+						}
+						if (unlikely(!p_ok)) {
+							ok = false;
+							break;
+						}
+						const uint64_t srid = resource.secondary.get_id();
+						const bool has_distinct_sec = (srid != 0ull && srid != prid);
+						if (unlikely(has_distinct_sec)) {
+							bool s_ok = false;
+							for (uint32_t u = 0; u < resource.use_count; ++u) {
+								const auto &use = resource.uses[u];
+								if (use.rid == srid && use.request == request && use.request_serial == req_serial &&
+										use.same_physical() && use.linked() && !use.physical->use_closed.load(std::memory_order_relaxed)) {
+									s_ok = true;
+									break;
+								}
+							}
+							if (unlikely(!s_ok)) {
+								ok = false;
+								break;
+							}
+						}
+						if (unlikely(inserted + (has_distinct_sec ? 2u : 1u) > max_entries)) {
+							ok = false;
+							break;
+						}
+						if (likely(prid != 0ull)) {
+							const uint32_t canon = insert_rid(prid, i, true);
+							resource.hazard_canonical_slot = canon;
+							canon_out[i] = canon;
+						}
+						if (unlikely(has_distinct_sec)) {
+							insert_rid(srid, i, false);
+						}
+					}
+					if (likely(ok)) {
+						val_cache.request = request;
+						val_cache.request_serial = req_serial;
+						val_cache.frame_serial = active_frame_serial;
+						val_cache.permission_epoch = current_permission_epoch;
+						val_cache.anchor_ordinal = anchor;
+						val_cache.anchor_output_state = current_anchor_output_state;
+						val_cache.prepared_upload_before_acquire = false;
+						val_cache.resource_count = res_count;
+						val_cache.valid = true;
+						val_cache.rid_index_valid = true;
+						inline_pop_ok = true;
+					} else {
+						val_cache.invalidate();
+					}
+				}
 			}
-			continue;
+			if (unlikely(!inline_pop_ok)) {
+				// Fall back to sequential execution for index-dependent, output-guarded, or error cases.
+				bool cont = false;
+				const auto seq_res = run_single_sequential(win_begin, cont);
+				if (!cont) {
+					return r_result->status = seq_res;
+				}
+				continue;
+			}
 		}
 		if (!val_cache.index_dependent_slots.is_empty()) {
 			bool cont = false;
@@ -2612,41 +2875,198 @@ GDExtensionDeviceSessionResultV1 Registry::production_append_phase_separated_v1(
 			}
 			continue;
 		}
+		if (likely(val_cache.canonical_slots.size() == request->resource_count)) {
+			canonical_slots_ptr = val_cache.canonical_slots.ptr();
+			canonical_slots_count = request->resource_count;
+		} else {
+			canonical_slots_ptr = nullptr;
+			canonical_slots_count = 0u;
+		}
 
 		// Build maximal hazard-free phase-separated window [win_begin .. win_end).
-		if (tls_hazards.size() < request->resource_count) {
-			tls_hazards.resize(request->resource_count);
-		}
-		if (++tls_hazard_epoch == 0) {
-			for (uint32_t r = 0; r < tls_hazards.size(); ++r) {
-				tls_hazards[r].rw.epoch = 0;
-				tls_hazards[r].rw.count = 0;
-				tls_hazards[r].rb.epoch = 0;
-				tls_hazards[r].rb.count = 0;
-				tls_hazards[r].tc_epoch = 0;
+		if (tls_tc_epoch.size() < request->resource_count) {
+			const uint32_t prev_sz = tls_tc_epoch.size();
+			tls_tc_epoch.resize(request->resource_count);
+			tls_slot_buffers.resize(request->resource_count);
+			tls_set_checked_epoch.resize(request->resource_count);
+			tls_slot_pipe_epoch.resize(request->resource_count);
+			tls_slot_pipelines.resize(request->resource_count);
+			tls_slot_us_epoch.resize(request->resource_count);
+			tls_slot_uniform_sets.resize(request->resource_count);
+			for (uint32_t r = prev_sz; r < request->resource_count; ++r) {
+				tls_tc_epoch[r] = 0u;
+				tls_slot_buffers[r] = nullptr;
+				tls_set_checked_epoch[r] = 0u;
+				tls_slot_pipe_epoch[r] = 0u;
+				tls_slot_pipelines[r] = nullptr;
+				tls_slot_us_epoch[r] = 0u;
+				tls_slot_uniform_sets[r] = nullptr;
 			}
-			tls_hazard_epoch = 1;
+		}
+		if (tls_rw_hazards.size() < request->resource_count) {
+			tls_rw_hazards.resize(request->resource_count);
+		}
+		if (tls_rb_hazards.size() < request->resource_count) {
+			tls_rb_hazards.resize(request->resource_count);
+		}
+		if (++tls_hazard_epoch == 0u) {
+			for (uint32_t r = 0; r < tls_rw_hazards.size(); ++r) {
+				tls_rw_hazards[r].epoch = 0u;
+				tls_rw_hazards[r].count = 0u;
+			}
+			for (uint32_t r = 0; r < tls_rb_hazards.size(); ++r) {
+				tls_rb_hazards[r].epoch = 0u;
+				tls_rb_hazards[r].count = 0u;
+			}
+			std::memset(tls_tc_epoch.ptr(), 0, sizeof(uint32_t) * tls_tc_epoch.size());
+			std::memset(tls_set_checked_epoch.ptr(), 0, sizeof(uint32_t) * tls_set_checked_epoch.size());
+			std::memset(tls_slot_pipe_epoch.ptr(), 0, sizeof(uint32_t) * tls_slot_pipe_epoch.size());
+			std::memset(tls_slot_us_epoch.ptr(), 0, sizeof(uint32_t) * tls_slot_us_epoch.size());
+			for (auto &e : tls_pipe_rid_cache) {
+				e.epoch = 0u;
+			}
+			for (auto &e : tls_us_rid_cache) {
+				e.epoch = 0u;
+			}
+			tls_hazard_epoch = 1u;
 		}
 		const uint32_t hz_epoch = tls_hazard_epoch;
+		tls_range_pool.clear();
 		tls_uploads.clear();
 		tls_dispatches.clear();
 		tls_readbacks.clear();
+		tls_disp_uses.clear();
+		tls_disp_use_ranges.clear();
 
+		// Transfer worker staging guard + single-pass storage pre-validation state.
+		bool transfer_effect_entered = false;
+		bool any_transfer_staged = false;
+		auto finish_transfer_staging = [&]() {
+			if (!any_transfer_staged) {
+				return;
+			}
+			for (uint32_t r = 0; r < request->resource_count; ++r) {
+				auto &resource = request->resources[r];
+				if (resource.transfer_staged) {
+					if (!transfer_effect_entered) {
+						if (resource.transfer_pending) {
+							resource.transfer_pending = false;
+							--request->pending_resource_transfer_count;
+						}
+					}
+					resource.transfer_staged = false;
+				}
+			}
+			any_transfer_staged = false;
+		};
+		struct TransferGuard {
+			decltype(finish_transfer_staging) &fn;
+			~TransferGuard() { fn(); }
+		} transfer_guard{ finish_transfer_staging };
+
+		bool any_retiring_or_invalid_storage = false;
+		bool any_immutable_held_storage = false;
+		bool any_record_ring_in_window = false;
+#if defined(TESTS_ENABLED) && defined(MODULE_SKINNED_MESH_CAPTURE_TESTS_ENABLED)
+		const bool allow_direct_rd_fast = false;
+#else
+		const bool allow_direct_rd_fast = true;
+#endif
+		const bool check_transfer_workers = device->transfer_worker_pool_size > 0;
+		const bool check_storage_in_window = check_transfer_workers || allow_direct_rd_fast;
+		uint32_t *tc_epoch_ptr = tls_tc_epoch.ptr();
+		RenderingDevice::Buffer **slot_buf_ptr = tls_slot_buffers.ptr();
+		uint32_t *set_checked_ptr = tls_set_checked_epoch.ptr();
+		auto check_window_storage_resource = [&](uint32_t resource_slot, uint64_t act_ordinal) -> Error {
+			if (unlikely(resource_slot >= request->resource_count)) {
+				return OK;
+			}
+			if (likely(tc_epoch_ptr[resource_slot] == hz_epoch)) {
+				return OK;
+			}
+			auto &resource = request->resources[resource_slot];
+			if (unlikely(resource.declaration.resource_kind != GDEXTENSION_PRODUCTION_STORAGE_V1)) {
+				tc_epoch_ptr[resource_slot] = hz_epoch;
+				slot_buf_ptr[resource_slot] = nullptr;
+				return OK;
+			}
+			const uint32_t cslot = canonical_slot(resource_slot);
+			RenderingDevice::Buffer *buffer = nullptr;
+			if (cslot != resource_slot && tc_epoch_ptr[cslot] == hz_epoch) {
+				buffer = slot_buf_ptr[cslot];
+				slot_buf_ptr[resource_slot] = buffer;
+				if (likely(!check_transfer_workers || !buffer || buffer->transfer_worker_index < 0)) {
+					tc_epoch_ptr[resource_slot] = hz_epoch;
+					return OK;
+				}
+			} else {
+				buffer = device->storage_buffer_owner.get_or_null(resource.primary);
+				if (unlikely(!buffer)) {
+					buffer = device->_get_buffer_from_owner(resource.primary);
+				}
+				slot_buf_ptr[resource_slot] = buffer;
+				if (cslot != resource_slot) {
+					slot_buf_ptr[cslot] = buffer;
+					tc_epoch_ptr[cslot] = hz_epoch;
+				}
+				if (unlikely(!buffer || !buffer->driver_id || buffer->native_immutable_retire_requested)) {
+					any_retiring_or_invalid_storage = true;
+				} else if (unlikely(buffer->native_immutable_holds != 0u)) {
+					any_immutable_held_storage = true;
+				}
+			}
+			if (unlikely(check_transfer_workers && !resource.transfer_staged && buffer && buffer->transfer_worker_index >= 0)) {
+				const uint32_t worker_index = uint32_t(buffer->transfer_worker_index);
+				if (worker_index >= device->transfer_worker_pool_size || !device->transfer_worker_pool[worker_index]->operations_mutex.try_lock()) {
+					return ERR_BUSY;
+				}
+				const bool already_returned = device->transfer_worker_pool[worker_index]->operations_processed >= buffer->transfer_worker_operation;
+				device->transfer_worker_pool[worker_index]->operations_mutex.unlock();
+				if (already_returned) {
+					tc_epoch_ptr[resource_slot] = hz_epoch;
+					return OK;
+				}
+				const bool was_pending = resource.transfer_pending;
+				resource.transfer_staged = !was_pending;
+				if (resource.transfer_staged) {
+					any_transfer_staged = true;
+				}
+				request->ever_had_transfer = true;
+				resource.transfer_worker = worker_index;
+				resource.transfer_operation = buffer->transfer_worker_operation;
+				resource.transfer_action_ordinal = act_ordinal;
+				resource.transfer_pending = true;
+				if (!was_pending) {
+					++request->pending_resource_transfer_count;
+				}
+			}
+			tc_epoch_ptr[resource_slot] = hz_epoch;
+			return OK;
+		};
+
+		bool window_valid = true;
+		bool any_unverified_dispatch = false;
+		bool transfer_busy = false;
+		const bool req_frozen = request->frozen;
 		uint32_t win_end = win_begin;
 		for (uint32_t i = win_begin; i < target_end; ++i) {
-			if (!is_phase_separable(i)) {
-				++ps_split_ns;
+#if defined(__GNUC__) || defined(__clang__)
+			if (i + 4u < target_end) {
+				__builtin_prefetch(&request->actions[i + 4u], 0, 1);
+			}
+#endif
+			if (unlikely(!is_phase_separable(i))) {
 				break;
 			}
 			const auto &act = request->actions[i];
 			const uint32_t kind = act.declaration.action_kind;
 			if (kind == GDEXTENSION_PRODUCTION_UPLOAD_V1) {
+				const auto &up = act.upload;
 				if (!tls_dispatches.is_empty() || !tls_readbacks.is_empty()) {
-					const auto &up = act.upload;
 					bool conflict = false;
 					if (up.destination_slot < request->resource_count && up.bytes > 0) {
-						const auto &hz = tls_hazards[canonical_slot(up.destination_slot)];
-						if (hz.rw.overlaps(hz_epoch, up.destination_offset, range_end(up.destination_offset, up.bytes))) {
+						const auto &rw = tls_rw_hazards[canonical_slot(up.destination_slot)];
+						if (rw.overlaps(hz_epoch, up.destination_offset, range_end(up.destination_offset, up.bytes), tls_range_pool.ptr())) {
 							conflict = true;
 						}
 					}
@@ -2655,18 +3075,46 @@ GDExtensionDeviceSessionResultV1 Registry::production_append_phase_separated_v1(
 						if (!use.byte_size || use.resource_slot >= request->resource_count) {
 							continue;
 						}
-						const auto &hz = tls_hazards[canonical_slot(use.resource_slot)];
-						if (hz.rw.overlaps(hz_epoch, use.byte_offset, range_end(use.byte_offset, use.byte_size))) {
+						if (likely(use.resource_slot == up.destination_slot &&
+									use.byte_offset == up.destination_offset &&
+									use.byte_size == up.bytes)) {
+							continue;
+						}
+						const auto &rw = tls_rw_hazards[canonical_slot(use.resource_slot)];
+						if (rw.overlaps(hz_epoch, use.byte_offset, range_end(use.byte_offset, use.byte_size), tls_range_pool.ptr())) {
 							conflict = true;
 						}
 					}
 					if (conflict) {
-						++ps_split_hz;
-						++ps_split_hz_up;
 						break;
 					}
 				}
 				tls_uploads.push_back(i);
+				if (likely(check_storage_in_window)) {
+					if (unlikely(up.destination_slot < request->resource_count && tc_epoch_ptr[up.destination_slot] != hz_epoch)) {
+						if (check_window_storage_resource(up.destination_slot, act.declaration.action_ordinal) == ERR_BUSY) {
+							transfer_busy = true;
+							win_end = i + 1u;
+							break;
+						}
+					}
+					if (unlikely(!(req_frozen && act.prepared && act.declaration.use_count == 1u))) {
+						for (uint32_t u = 0; u < act.declaration.use_count; ++u) {
+							const uint32_t uslot = request->uses[act.declaration.first_use + u].declaration.resource_slot;
+							if (likely(uslot == up.destination_slot || (uslot < request->resource_count && tc_epoch_ptr[uslot] == hz_epoch))) {
+								continue;
+							}
+							if (check_window_storage_resource(uslot, act.declaration.action_ordinal) == ERR_BUSY) {
+								transfer_busy = true;
+								break;
+							}
+						}
+						if (unlikely(transfer_busy)) {
+							win_end = i + 1u;
+							break;
+						}
+					}
+				}
 			} else if (kind == GDEXTENSION_PRODUCTION_DISPATCH_V1) {
 				if (!tls_readbacks.is_empty()) {
 					bool conflict = false;
@@ -2675,47 +3123,173 @@ GDExtensionDeviceSessionResultV1 Registry::production_append_phase_separated_v1(
 						if (!use.byte_size || use.resource_slot >= request->resource_count || !is_write_access(use.access)) {
 							continue;
 						}
-						const auto &hz = tls_hazards[canonical_slot(use.resource_slot)];
-						if (hz.rb.overlaps(hz_epoch, use.byte_offset, range_end(use.byte_offset, use.byte_size))) {
+						const auto &rb = tls_rb_hazards[canonical_slot(use.resource_slot)];
+						if (rb.overlaps(hz_epoch, use.byte_offset, range_end(use.byte_offset, use.byte_size), tls_range_pool.ptr())) {
 							conflict = true;
 							break;
 						}
 					}
 					if (conflict) {
-						++ps_split_hz;
-						++ps_split_hz_rb;
 						break;
 					}
 				}
 				tls_dispatches.push_back(i);
-				if (has_any_upload_in_batch && i < last_upload_in_batch) {
-					for (uint32_t u = 0; u < act.declaration.use_count; ++u) {
-						const auto &use = request->uses[act.declaration.first_use + u].declaration;
-						if (!use.byte_size || use.resource_slot >= request->resource_count) {
+				const bool disp_static_ok = req_frozen && act.prepared && act.dispatch_closure_static_ok;
+				if (unlikely(!disp_static_ok)) {
+					any_unverified_dispatch = true;
+				}
+				const bool record_rw = has_any_upload_in_batch && i < last_upload_in_batch;
+				if (likely(disp_static_ok)) {
+					// Single pass over declared uses checks storage resources, records upload-vs-dispatch
+					// hazards (if any), and packs compact {cslot, rw_flags, begin, end} for Phase 2 wave
+					// scheduling — eliminating both 1.7 MB uses[].binding reads in p0 and duplicate
+					// uses[].declaration reads in p2.
+					if (unlikely(request->has_record_ring_set1)) {
+						const auto &disp = act.dispatch;
+						for (uint32_t si = 0; si < disp.set_count; ++si) {
+							if (request->resources[disp.first_set_slot + si].record_ring_set1) {
+								any_record_ring_in_window = true;
+								break;
+							}
+						}
+					}
+					const uint32_t first_u = act.declaration.first_use;
+					const uint32_t u_cnt = act.declaration.use_count;
+					const uint32_t packed_first = tls_disp_uses.size();
+					bool packed_valid = true;
+					for (uint32_t u = 0; u < u_cnt; ++u) {
+#if defined(__GNUC__) || defined(__clang__)
+						if (u + 4u < u_cnt) {
+							__builtin_prefetch(&request->uses[first_u + u + 4u].declaration, 0, 1);
+						}
+#endif
+						const auto &use = request->uses[first_u + u].declaration;
+						const uint32_t uslot = use.resource_slot;
+						if (likely(check_storage_in_window && uslot < request->resource_count && tc_epoch_ptr[uslot] != hz_epoch)) {
+							if (unlikely(check_window_storage_resource(uslot, act.declaration.action_ordinal) == ERR_BUSY)) {
+								transfer_busy = true;
+								break;
+							}
+						}
+						if (!use.byte_size) {
 							continue;
 						}
-						if (is_write_access(use.access) || is_read_access(use.access)) {
-							auto &hz = tls_hazards[canonical_slot(use.resource_slot)];
-							hz.rw.record(hz_epoch, use.byte_offset, range_end(use.byte_offset, use.byte_size));
+						if (unlikely(uslot >= request->resource_count)) {
+							packed_valid = false;
+							continue;
+						}
+						const bool u_writes = is_write_access(use.access);
+						const bool u_reads = is_read_access(use.access);
+						if (!u_writes && !u_reads) {
+							continue;
+						}
+						const uint32_t cslot = canonical_slot(uslot);
+						const uint64_t u_begin = use.byte_offset;
+						const uint64_t u_end = range_end(use.byte_offset, use.byte_size);
+						if (unlikely(record_rw)) {
+							tls_rw_hazards[cslot].record(hz_epoch, u_begin, u_end, tls_range_pool);
+						}
+						tls_disp_uses.push_back({ cslot, uint8_t((u_writes ? 1u : 0u) | (u_reads ? 2u : 0u)), u_begin, u_end });
+					}
+					tls_disp_use_ranges.push_back({ packed_first, tls_disp_uses.size() - packed_first, packed_valid && !transfer_busy });
+					if (unlikely(transfer_busy)) {
+						win_end = i + 1u;
+						break;
+					}
+				} else {
+					tls_disp_use_ranges.push_back({ 0u, 0u, false });
+					if (record_rw) {
+						for (uint32_t u = 0; u < act.declaration.use_count; ++u) {
+							const auto &use = request->uses[act.declaration.first_use + u].declaration;
+							if (!use.byte_size || use.resource_slot >= request->resource_count) {
+								continue;
+							}
+							if (is_write_access(use.access) || is_read_access(use.access)) {
+								tls_rw_hazards[canonical_slot(use.resource_slot)].record(hz_epoch, use.byte_offset, range_end(use.byte_offset, use.byte_size), tls_range_pool);
+							}
+						}
+					}
+					if (likely(check_storage_in_window)) {
+						const auto &disp = act.dispatch;
+						for (uint32_t si = 0; si < disp.set_count; ++si) {
+							const uint32_t set_slot_idx = disp.first_set_slot + si;
+							if (set_checked_ptr[set_slot_idx] == hz_epoch) {
+								continue;
+							}
+							set_checked_ptr[set_slot_idx] = hz_epoch;
+							const auto &set = request->resources[set_slot_idx];
+							if (unlikely(set.record_ring_set1)) {
+								any_record_ring_in_window = true;
+							}
+							const uint32_t b_start = (set.scene_depth_set1 ? set.scene_depth_lease_count : 0u) +
+									(set.curve_lut_set1 ? set.curve_lut_count : 0u) +
+									(set.record_ring_set1 ? 2u * set.record_ring_count : 0u);
+							for (uint32_t b = b_start; b < set.binding_count; ++b) {
+#if defined(__GNUC__) || defined(__clang__)
+								if (b + 4u < set.binding_count) {
+									__builtin_prefetch(&request->uses[set.first_binding + b + 4u].binding, 0, 1);
+								}
+#endif
+								const uint32_t bslot = request->uses[set.first_binding + b].binding.resource_slot;
+								if (likely(bslot < request->resource_count && tc_epoch_ptr[bslot] == hz_epoch)) {
+									continue;
+								}
+								if (check_window_storage_resource(bslot, act.declaration.action_ordinal) == ERR_BUSY) {
+									transfer_busy = true;
+									break;
+								}
+							}
+							if (unlikely(transfer_busy)) {
+								break;
+							}
+						}
+						if (unlikely(transfer_busy)) {
+							win_end = i + 1u;
+							break;
 						}
 					}
 				}
 			} else {
 				// READBACK: always safe after earlier Phase 1 uploads & Phase 2 dispatches in this window.
 				tls_readbacks.push_back(i);
+				const auto &rb_cell = request->readbacks[act.readback_slot];
+				const auto &rb_decl = rb_cell.declaration;
+				const bool rb_single_prepared = req_frozen && act.prepared && act.declaration.use_count == 1u;
+				if (likely(window_valid)) {
+					if (likely(rb_single_prepared)) {
+						if (unlikely(rb_cell.request != request || rb_decl.copy_action_ordinal != i || rb_decl.resource_slot >= request->resource_count)) {
+							window_valid = false;
+						}
+					} else {
+						bool use_ok = false;
+						if (likely(act.declaration.use_count == 1u && act.declaration.first_use < request->use_count)) {
+							const auto &uc = request->uses[act.declaration.first_use];
+							const auto &ud = uc.declaration;
+							use_ok = uc.request == request && ud.resource_slot == rb_decl.resource_slot &&
+									(ud.access == GDEXTENSION_PRODUCTION_READ_V1 || ud.access == GDEXTENSION_PRODUCTION_READ_WRITE_V1) &&
+									rb_decl.byte_offset >= ud.byte_offset &&
+									(rb_decl.byte_offset - ud.byte_offset) <= ud.byte_size &&
+									rb_decl.byte_size <= ud.byte_size - (rb_decl.byte_offset - ud.byte_offset);
+						} else {
+							use_ok = production_use_matches_locked(*request, act, rb_decl.resource_slot, rb_decl.byte_offset, rb_decl.byte_size, GDEXTENSION_PRODUCTION_READ_V1);
+						}
+						if (unlikely(rb_cell.request != request || rb_decl.copy_action_ordinal != i || rb_decl.resource_slot >= request->resource_count || !use_ok)) {
+							window_valid = false;
+						}
+					}
+				}
 				const bool need_rw = has_any_upload_in_batch && i < last_upload_in_batch;
 				const bool need_rb = has_any_dispatch_in_batch && i < last_dispatch_in_batch;
-				if (need_rw || need_rb) {
-					const auto &rb_decl = request->readbacks[act.readback_slot].declaration;
+				if (unlikely(need_rw || need_rb)) {
 					const bool has_rb_decl = rb_decl.resource_slot < request->resource_count && rb_decl.byte_size > 0;
 					if (has_rb_decl) {
-						auto &hz = tls_hazards[canonical_slot(rb_decl.resource_slot)];
+						const uint32_t cslot = canonical_slot(rb_decl.resource_slot);
 						const uint64_t rb_end = range_end(rb_decl.byte_offset, rb_decl.byte_size);
 						if (need_rw) {
-							hz.rw.record(hz_epoch, rb_decl.byte_offset, rb_end);
+							tls_rw_hazards[cslot].record(hz_epoch, rb_decl.byte_offset, rb_end, tls_range_pool);
 						}
 						if (need_rb) {
-							hz.rb.record(hz_epoch, rb_decl.byte_offset, rb_end);
+							tls_rb_hazards[cslot].record(hz_epoch, rb_decl.byte_offset, rb_end, tls_range_pool);
 						}
 					}
 					for (uint32_t u = 0; u < act.declaration.use_count; ++u) {
@@ -2727,28 +3301,51 @@ GDExtensionDeviceSessionResultV1 Registry::production_append_phase_separated_v1(
 								use.byte_offset == rb_decl.byte_offset && use.byte_size == rb_decl.byte_size) {
 							continue;
 						}
-						auto &hz = tls_hazards[canonical_slot(use.resource_slot)];
+						const uint32_t cslot = canonical_slot(use.resource_slot);
 						const uint64_t u_end = range_end(use.byte_offset, use.byte_size);
 						if (need_rw) {
-							hz.rw.record(hz_epoch, use.byte_offset, u_end);
+							tls_rw_hazards[cslot].record(hz_epoch, use.byte_offset, u_end, tls_range_pool);
 						}
 						if (need_rb) {
-							hz.rb.record(hz_epoch, use.byte_offset, u_end);
+							tls_rb_hazards[cslot].record(hz_epoch, use.byte_offset, u_end, tls_range_pool);
 						}
+					}
+				}
+				if (likely(check_storage_in_window)) {
+					if (likely(rb_single_prepared)) {
+						const uint32_t uslot = rb_decl.resource_slot;
+						if (unlikely(uslot < request->resource_count && tc_epoch_ptr[uslot] != hz_epoch)) {
+							if (check_window_storage_resource(uslot, act.declaration.action_ordinal) == ERR_BUSY) {
+								transfer_busy = true;
+							}
+						}
+					} else {
+						for (uint32_t u = 0; u < act.declaration.use_count; ++u) {
+							const uint32_t uslot = request->uses[act.declaration.first_use + u].declaration.resource_slot;
+							if (likely(uslot < request->resource_count && tc_epoch_ptr[uslot] == hz_epoch)) {
+								continue;
+							}
+							if (check_window_storage_resource(uslot, act.declaration.action_ordinal) == ERR_BUSY) {
+								transfer_busy = true;
+								break;
+							}
+						}
+					}
+					if (unlikely(transfer_busy)) {
+						win_end = i + 1u;
+						break;
 					}
 				}
 			}
 			win_end = i + 1u;
-			if (act.declaration.list_boundary == GDEXTENSION_PRODUCTION_LIST_CLOSE_AFTER_V1) {
-				if (win_end < target_end) {
-					++ps_split_cl;
-				}
+			if (unlikely(act.declaration.list_boundary == GDEXTENSION_PRODUCTION_LIST_CLOSE_AFTER_V1)) {
 				break;
 			}
 		}
 
 		const uint32_t win_count = win_end - win_begin;
-		if (win_count == 0u) {
+		if (unlikely(win_count == 0u)) {
+			finish_transfer_staging();
 			bool cont = false;
 			const auto seq_res = run_single_sequential(win_begin, cont);
 			if (!cont) {
@@ -2792,32 +3389,20 @@ GDExtensionDeviceSessionResultV1 Registry::production_append_phase_separated_v1(
 			}
 		}
 
-		// Pre-validate dispatches and readbacks in the window. If any fails validation,
-		// fall back to sequential execution so exact per-ordinal errors are preserved.
-		bool window_valid = true;
-		for (uint32_t d_idx : tls_dispatches) {
-			auto &act = request->actions[d_idx];
-			if (!(request->frozen && act.prepared && act.dispatch_closure_static_ok)) {
-				if (production_dispatch_closure_locked(*request, *device, act, act.dispatch) != OK) {
-					window_valid = false;
-					break;
+		// Finish dispatch closure check only if any dispatch in the window was not pre-verified.
+		if (unlikely(any_unverified_dispatch && window_valid)) {
+			for (uint32_t d_idx : tls_dispatches) {
+				auto &act = request->actions[d_idx];
+				if (!(req_frozen && act.prepared && act.dispatch_closure_static_ok)) {
+					if (production_dispatch_closure_locked(*request, *device, act, act.dispatch) != OK) {
+						window_valid = false;
+						break;
+					}
 				}
 			}
 		}
-		for (uint32_t r_idx : tls_readbacks) {
-			if (!window_valid) {
-				break;
-			}
-			const auto &act = request->actions[r_idx];
-			const auto &cell = request->readbacks[act.readback_slot];
-			const auto &decl = cell.declaration;
-			if (cell.request != request || decl.copy_action_ordinal != r_idx || decl.resource_slot >= request->resource_count ||
-					!production_use_matches_locked(*request, act, decl.resource_slot, decl.byte_offset, decl.byte_size, GDEXTENSION_PRODUCTION_READ_V1)) {
-				window_valid = false;
-				break;
-			}
-		}
-		if (!window_valid) {
+		if (unlikely(!window_valid)) {
+			finish_transfer_staging();
 			bool cont = false;
 			const auto seq_res = run_single_sequential(win_begin, cont);
 			if (!cont) {
@@ -2825,104 +3410,28 @@ GDExtensionDeviceSessionResultV1 Registry::production_append_phase_separated_v1(
 			}
 			continue;
 		}
-
-		// Check transfer worker dependencies for the window.
-		bool transfer_effect_entered = false;
-		bool any_transfer_staged = false;
-		auto finish_transfer_staging = [&]() {
-			if (!any_transfer_staged) {
-				return;
-			}
-			for (uint32_t r = 0; r < request->resource_count; ++r) {
-				auto &resource = request->resources[r];
-				if (resource.transfer_staged) {
-					if (!transfer_effect_entered) {
-						if (resource.transfer_pending) {
-							resource.transfer_pending = false;
-							--request->pending_resource_transfer_count;
-						}
-					}
-					resource.transfer_staged = false;
-				}
-			}
-		};
-		struct TransferGuard {
-			decltype(finish_transfer_staging) &fn;
-			~TransferGuard() { fn(); }
-		} transfer_guard{ finish_transfer_staging };
-
-		if (device->transfer_worker_pool_size > 0) {
-			auto check_transfer_resource = [&](uint32_t resource_slot, uint64_t act_ordinal) -> Error {
-				if (resource_slot >= request->resource_count) {
-					return OK;
-				}
-				auto &hz = tls_hazards[resource_slot];
-				if (hz.tc_epoch == hz_epoch) {
-					return OK;
-				}
-				auto &resource = request->resources[resource_slot];
-				if (resource.declaration.resource_kind != GDEXTENSION_PRODUCTION_STORAGE_V1 || resource.transfer_staged) {
-					hz.tc_epoch = hz_epoch;
-					return OK;
-				}
-				const auto *buffer = device->_get_buffer_from_owner(resource.primary);
-				if (buffer && buffer->transfer_worker_index >= 0) {
-					const uint32_t worker_index = uint32_t(buffer->transfer_worker_index);
-					if (worker_index >= device->transfer_worker_pool_size || !device->transfer_worker_pool[worker_index]->operations_mutex.try_lock()) {
-						return ERR_BUSY;
-					}
-					const bool already_returned = device->transfer_worker_pool[worker_index]->operations_processed >= buffer->transfer_worker_operation;
-					device->transfer_worker_pool[worker_index]->operations_mutex.unlock();
-					if (already_returned) {
-						hz.tc_epoch = hz_epoch;
-						return OK;
-					}
-					const bool was_pending = resource.transfer_pending;
-					resource.transfer_staged = !was_pending;
-					if (resource.transfer_staged) {
-						any_transfer_staged = true;
-					}
-					resource.transfer_worker = worker_index;
-					resource.transfer_operation = buffer->transfer_worker_operation;
-					resource.transfer_action_ordinal = act_ordinal;
-					resource.transfer_pending = true;
-					if (!was_pending) {
-						++request->pending_resource_transfer_count;
-					}
-				}
-				hz.tc_epoch = hz_epoch;
-				return OK;
-			};
-			for (uint32_t i = win_begin; i < win_end; ++i) {
-				const auto &act = request->actions[i];
-				if (act.declaration.action_kind == GDEXTENSION_PRODUCTION_DISPATCH_V1) {
-					const auto &disp = act.dispatch;
-					for (uint32_t si = 0; si < disp.set_count; ++si) {
-						const auto &set = request->resources[disp.first_set_slot + si];
-						const uint32_t b_start = (set.scene_depth_set1 ? set.scene_depth_lease_count : 0u) +
-								(set.curve_lut_set1 ? set.curve_lut_count : 0u) +
-								(set.record_ring_set1 ? 2u * set.record_ring_count : 0u);
-						for (uint32_t b = b_start; b < set.binding_count; ++b) {
-							if (check_transfer_resource(request->uses[set.first_binding + b].binding.resource_slot, act.declaration.action_ordinal) == ERR_BUSY) {
-								return r_result->status = window_result(ERR_BUSY);
-							}
-						}
-					}
-				} else {
-					for (uint32_t u = 0; u < act.declaration.use_count; ++u) {
-						if (check_transfer_resource(request->uses[act.declaration.first_use + u].declaration.resource_slot, act.declaration.action_ordinal) == ERR_BUSY) {
-							return r_result->status = window_result(ERR_BUSY);
-						}
-					}
-				}
+		if (unlikely(transfer_busy)) {
+			return r_result->status = window_result(ERR_BUSY);
+		}
+		if (unlikely(any_record_ring_in_window && !any_retiring_or_invalid_storage)) {
+			const auto *stats_buf = device->storage_buffer_owner.get_or_null(device->production_record_ring_stats_scratch_buffer);
+			const auto *payload_buf = device->storage_buffer_owner.get_or_null(device->production_record_ring_payload_scratch_buffer);
+			if (!stats_buf || !payload_buf || stats_buf->native_immutable_retire_requested ||
+					payload_buf->native_immutable_retire_requested) {
+				any_retiring_or_invalid_storage = true;
+			} else if (stats_buf->native_immutable_holds != 0u || payload_buf->native_immutable_holds != 0u) {
+				any_immutable_held_storage = true;
 			}
 		}
 
-		// Execute Phase 1 (Hoisted Uploads), Phase 2 (Single Compute List Dispatches), Phase 3 (Deferred Readbacks).
-		++ps_wins;
-		tls_exec.resize(win_count);
+		// Execute Phase 1 (Hoisted Uploads), Phase 2 (Wave-Scheduled Single Compute List Dispatches), Phase 3 (Deferred Readbacks).
+		if (tls_exec.size() < win_count) {
+			tls_exec.resize(win_count);
+		}
+		BatchActionExec *exec_ptr = tls_exec.ptr();
 		for (uint32_t k = 0; k < win_count; ++k) {
-			tls_exec[k] = BatchActionExec{};
+			exec_ptr[k].executed = false;
+			exec_ptr[k].handle_preverified = false;
 		}
 		tls_segments.clear();
 
@@ -2938,6 +3447,7 @@ GDExtensionDeviceSessionResultV1 Registry::production_append_phase_separated_v1(
 		uint32_t remaining_unexecuted = win_count;
 		uint32_t commit_limit = win_end;
 		bool fatal_unknown = false;
+		Error first_fatal_error = OK;
 		uint32_t win_encoder_switches = 0;
 		uint32_t win_hoisted_uploads = 0;
 		uint32_t win_deferred_readbacks = 0;
@@ -2966,9 +3476,166 @@ GDExtensionDeviceSessionResultV1 Registry::production_append_phase_separated_v1(
 				(void)device->_compute_list_end_recorded();
 				list_open = device->compute_list.active;
 			}
-			for (uint32_t u_idx : tls_uploads) {
+			// Per-upload buffer checks below validate !native_immutable_retire_requested && native_immutable_holds == 0,
+			// so an immutable read-only buffer elsewhere in the window must never disable batched uploads.
+			const bool can_fast_upload_base = allow_direct_rd_fast &&
+					device->_recording_error() == OK &&
+					!device->draw_list.active && !device->compute_list.active && !device->raytracing_list.active;
+			auto &usb = device->upload_staging_buffers;
+			struct QueuedUploadBatchItem {
+				uint32_t u_idx = 0;
+				uint32_t copy_bytes = 0;
+				bool became_mutable = false;
+			};
+			thread_local LocalVector<RDG::RecordedBufferBatchCopy> tls_up_batch_copies;
+			thread_local LocalVector<RDG::ResourceTracker *> tls_up_batch_trackers;
+			thread_local LocalVector<QueuedUploadBatchItem> tls_up_batch_items;
+			thread_local LocalVector<uint32_t> tls_up_trk_epoch;
+			thread_local uint32_t tls_up_trk_epoch_cur = 0u;
+			if (unlikely(tls_up_trk_epoch.size() < request->resource_count)) {
+				const uint32_t old_sz = tls_up_trk_epoch.size();
+				tls_up_trk_epoch.resize(request->resource_count);
+				memset(tls_up_trk_epoch.ptr() + old_sz, 0, size_t(request->resource_count - old_sz) * sizeof(uint32_t));
+			}
+			auto bump_up_trk_epoch = [&]() {
+				if (++tls_up_trk_epoch_cur == 0u) {
+					memset(tls_up_trk_epoch.ptr(), 0, size_t(tls_up_trk_epoch.size()) * sizeof(uint32_t));
+					tls_up_trk_epoch_cur = 1u;
+				}
+			};
+			tls_up_batch_copies.clear();
+			tls_up_batch_trackers.clear();
+			tls_up_batch_items.clear();
+			bump_up_trk_epoch();
+
+			auto flush_upload_batch = [&]() -> bool {
+				if (tls_up_batch_items.is_empty()) {
+					return true;
+				}
+				const RDG::RecordHandle base = device->draw_graph.add_buffer_update_batch(
+						VectorView(tls_up_batch_copies.ptr(), tls_up_batch_copies.size()),
+						VectorView(tls_up_batch_trackers.ptr(), tls_up_batch_trackers.size()));
+				const bool ok = base.is_valid();
+				const bool base_verified = ok && device->draw_graph.contains_record(base);
+				for (uint32_t k = 0; k < tls_up_batch_items.size(); ++k) {
+					const auto &qi = tls_up_batch_items[k];
+					CheckedRecordAppend obs = id_probe;
+					obs.became_mutable = qi.became_mutable;
+					if (ok) {
+						obs.handle = { base.graph_instance, base.graph_frame, base.kind, base.index, k };
+						obs.error = OK;
+						obs.state = CheckedRecordAppend::State::Appended;
+					} else {
+						obs.error = FAILED;
+						obs.state = CheckedRecordAppend::State::Unknown;
+					}
+					auto &slot_res = tls_exec[qi.u_idx - win_begin];
+					slot_res.observed = obs;
+					slot_res.seg_offset = 0;
+					slot_res.seg_count = 0;
+					slot_res.recorded_bytes = qi.copy_bytes;
+					slot_res.executed = true;
+					slot_res.handle_preverified = base_verified;
+					if (ok && remaining_graph_room > 0u) {
+						--remaining_graph_room;
+					}
+					if (remaining_unexecuted > 0u) {
+						--remaining_unexecuted;
+					}
+					if (ok && qi.u_idx > first_non_upload) {
+						++win_hoisted_uploads;
+					}
+				}
+				const uint32_t first_fail_idx = tls_up_batch_items[0].u_idx;
+				tls_up_batch_copies.clear();
+				tls_up_batch_trackers.clear();
+				tls_up_batch_items.clear();
+				bump_up_trk_epoch();
+				if (!ok) {
+					commit_limit = first_fail_idx;
+					fatal_unknown = true;
+					first_fatal_error = FAILED;
+					return false;
+				}
+				return true;
+			};
+
+			const uint32_t up_total = tls_uploads.size();
+			const uint32_t *up_idx_ptr = tls_uploads.ptr();
+			const uint8_t *payload_base = request->attachment->payload;
+			for (uint32_t ui = 0; ui < up_total; ++ui) {
+#if defined(__GNUC__) || defined(__clang__)
+				if (ui + 4u < up_total) {
+					const auto &pf_act = request->actions[up_idx_ptr[ui + 4u]];
+					__builtin_prefetch(&pf_act, 0, 1);
+					__builtin_prefetch(payload_base + pf_act.payload_offset, 0, 1);
+				}
+#endif
+				const uint32_t u_idx = up_idx_ptr[ui];
 				const auto &act = request->actions[u_idx];
 				const auto &val = act.upload;
+				if (likely(can_fast_upload_base && val.bytes > 0 && act.recorded_bytes == 0 &&
+							remaining_graph_room > tls_up_batch_items.size() &&
+							!usb.blocks.is_empty() && val.bytes <= uint64_t(usb.block_size))) {
+					RenderingDevice::Buffer *buf = (val.destination_slot < tls_tc_epoch.size() && tls_tc_epoch[val.destination_slot] == hz_epoch)
+							? tls_slot_buffers[val.destination_slot]
+							: device->storage_buffer_owner.get_or_null(request->resources[val.destination_slot].primary);
+					if (likely(buf && buf->driver_id && buf->draw_tracker && !buf->native_immutable_retire_requested && buf->native_immutable_holds == 0u &&
+								!buf->usage.has_flag(RDD::BUFFER_USAGE_DYNAMIC_PERSISTENT_BIT) && buf->transfer_worker_index < 0 &&
+								val.destination_offset <= buf->size && val.bytes <= buf->size - val.destination_offset)) {
+						const uint32_t copy_bytes = uint32_t(val.bytes);
+						uint32_t alloc_off = 0u;
+						bool staging_ready = false;
+						if (likely(usb.blocks[usb.current].frame_used == device->frames_drawn)) {
+							const uint32_t aligned_off = (usb.blocks[usb.current].fill_amount + 31u) & ~31u;
+							if (likely(aligned_off < usb.block_size && copy_bytes < usb.block_size - aligned_off)) {
+								alloc_off = aligned_off;
+								staging_ready = true;
+							}
+						}
+						if (unlikely(!staging_ready)) {
+							uint32_t alloc_sz = 0u;
+							RenderingDevice::StagingRequiredAction req_act = RenderingDevice::STAGING_REQUIRED_ACTION_NONE;
+							if (device->_staging_buffer_allocate(usb, copy_bytes, 32u, alloc_off, alloc_sz, req_act, false) == OK &&
+									alloc_sz == copy_bytes) {
+								if (req_act != RenderingDevice::STAGING_REQUIRED_ACTION_NONE) {
+									if (!flush_upload_batch()) {
+										break;
+									}
+									if (device->_staging_buffer_execute_required_action(usb, req_act) == OK) {
+										staging_ready = true;
+									}
+								} else {
+									staging_ready = true;
+								}
+							}
+						}
+						if (likely(staging_ready)) {
+							auto &blk = usb.blocks.write[usb.current];
+							std::memcpy(blk.data_ptr + alloc_off, payload_base + act.payload_offset, size_t(copy_bytes));
+							blk.fill_amount = alloc_off + copy_bytes;
+							usb.used = true;
+							const uint32_t c_slot = canonical_slot(val.destination_slot);
+							if (tls_up_trk_epoch[c_slot] != tls_up_trk_epoch_cur) {
+								tls_up_trk_epoch[c_slot] = tls_up_trk_epoch_cur;
+								tls_up_batch_trackers.push_back(buf->draw_tracker);
+							}
+							RDG::RecordedBufferBatchCopy copy;
+							copy.source = blk.driver_id;
+							copy.destination = buf->driver_id;
+							copy.region = { alloc_off, uint32_t(val.destination_offset), copy_bytes };
+							tls_up_batch_copies.push_back(copy);
+							tls_up_batch_items.push_back({ u_idx, copy_bytes, false });
+							device->copy_bytes_count += copy_bytes;
+							device->gpu_copy_count++;
+							continue;
+						}
+					}
+				}
+				const RID dst_rid = request->resources[val.destination_slot].primary;
+				if (!flush_upload_batch()) {
+					break;
+				}
 				const uint32_t cap = remaining_graph_room > (remaining_unexecuted - 1u)
 						? (remaining_graph_room - (remaining_unexecuted - 1u))
 						: 1u;
@@ -2983,7 +3650,7 @@ GDExtensionDeviceSessionResultV1 Registry::production_append_phase_separated_v1(
 				upload.consumed = act.recorded_bytes;
 				const CheckedRecordAppend obs = device->_record_source_buffer_upload(
 						identity,
-						request->resources[val.destination_slot].primary,
+						dst_rid,
 						uint32_t(val.destination_offset),
 						uint32_t(val.bytes),
 						request->attachment->payload + act.payload_offset,
@@ -3007,189 +3674,745 @@ GDExtensionDeviceSessionResultV1 Registry::production_append_phase_separated_v1(
 					}
 				} else {
 					commit_limit = u_idx;
+					first_fatal_error = obs.error;
 					if (obs.state == CheckedRecordAppend::State::Unknown) {
 						fatal_unknown = true;
 					}
 					break;
 				}
 			}
+			if (!fatal_unknown) {
+				(void)flush_upload_batch();
+			}
 		}
 
-		// Phase 2: All dispatches in [win_begin .. commit_limit) in ONE compute list!
+		// Phase 2: Wave-level topological scheduling + per-wave pipeline grouping + direct compute list recording.
+		// All independent dispatches across disjoint buffers/ranges pack into the SAME barrier wave (level),
+		// eliminating ~6x unnecessary intra-pass barriers and maximizing compute pipeline reuse across systems.
 		uint32_t last_dispatch_in_prefix = 0u;
 		bool any_dispatch_in_prefix = false;
-		bool use_tls_disp_hazards = false;
-		auto bump_tls_disp_epoch = [&]() {
-			if (++tls_disp_epoch == 0u) {
-				for (uint32_t r = 0; r < tls_hazards.size(); ++r) {
-					tls_hazards[r].dw.epoch = 0u;
-					tls_hazards[r].dw.count = 0u;
-					tls_hazards[r].dr.epoch = 0u;
-					tls_hazards[r].dr.count = 0u;
-				}
-				tls_disp_epoch = 1u;
-			}
-		};
+		uint32_t executed_disp_count = 0u;
+		uint32_t last_level_start_k = 0u;
+		uint32_t last_exec_level = 0u;
+		const bool continuing_from_prior_list = list_open;
 		if (!fatal_unknown && !tls_dispatches.is_empty()) {
-			for (uint32_t d_idx : tls_dispatches) {
-				if (d_idx >= commit_limit) {
-					break;
-				}
-				const auto &act = request->actions[d_idx];
-				const auto &dispatch = act.dispatch;
-				const RID pipeline = request->resources[dispatch.unit_slot].primary;
-				const bool continuing_compute_list = list_open;
-				const auto list = list_open
-						? RenderingDevice::ComputeListID(RenderingDevice::ID_TYPE_COMPUTE_LIST)
-						: device->compute_list_begin();
-				if (list == RenderingDevice::INVALID_ID) {
-					auto &slot_res = tls_exec[d_idx - win_begin];
-					slot_res.observed = id_probe;
-					slot_res.observed.error = ERR_CANT_CREATE;
-					slot_res.observed.state = CheckedRecordAppend::State::Rejected;
-					slot_res.executed = true;
-					commit_limit = d_idx;
-					fatal_unknown = true;
-					break;
-				}
-				if (!continuing_compute_list) {
-					list_open = true;
-					++win_encoder_switches;
-					use_tls_disp_hazards = true;
-					bump_tls_disp_epoch();
-				} else {
-					bool needs_barrier = false;
-					if (use_tls_disp_hazards) {
-						const uint32_t disp_epoch = tls_disp_epoch;
-						for (uint32_t use_index = 0; use_index < act.declaration.use_count; ++use_index) {
-							const auto &use = request->uses[act.declaration.first_use + use_index].declaration;
-							if (!use.byte_size || use.resource_slot >= request->resource_count) {
-								continue;
-							}
-							const auto &hz = tls_hazards[canonical_slot(use.resource_slot)];
-							const uint64_t use_begin = use.byte_offset;
-							const uint64_t use_end = range_end(use.byte_offset, use.byte_size);
-							if (hz.dw.overlaps(disp_epoch, use_begin, use_end)) {
-								needs_barrier = true;
-								break;
-							}
-							if (is_write_access(use.access) && hz.dr.overlaps(disp_epoch, use_begin, use_end)) {
-								needs_barrier = true;
+			uint32_t disp_count = 0u;
+			while (disp_count < tls_dispatches.size() && tls_dispatches[disp_count] < commit_limit) {
+				++disp_count;
+			}
+			if (disp_count > 0u) {
+				tls_sched_dispatches.resize_uninitialized(disp_count);
+				tls_sched_levels.resize_uninitialized(disp_count);
+				const uint32_t prior_req_epoch = request->dispatch_barrier_epoch;
+				if (disp_count == 1u) {
+					const uint32_t d_idx = tls_dispatches[0];
+					uint32_t lvl = 0u;
+					if (continuing_from_prior_list) {
+						const auto &act = request->actions[d_idx];
+						for (uint32_t si = 0; si < act.dispatch.set_count; ++si) {
+							if (unlikely(request->resources[act.dispatch.first_set_slot + si].record_ring_set1)) {
+								lvl = 1u;
 								break;
 							}
 						}
-					} else {
-						const uint32_t epoch = request->dispatch_barrier_epoch;
-						for (uint32_t use_index = 0; use_index < act.declaration.use_count; ++use_index) {
+						for (uint32_t use_index = 0; lvl == 0u && use_index < act.declaration.use_count; ++use_index) {
 							const auto &use = request->uses[act.declaration.first_use + use_index].declaration;
 							if (!use.byte_size || use.resource_slot >= request->resource_count) {
 								continue;
 							}
 							const auto &res = request->resources[canonical_slot(use.resource_slot)];
-							const uint64_t use_begin = use.byte_offset;
-							const uint64_t use_end = range_end(use.byte_offset, use.byte_size);
-							if (res.last_dispatch_write_epoch == epoch &&
-									spans_overlap(res.last_dispatch_write_spans, res.last_dispatch_write_span_count, use_begin, use_end)) {
-								needs_barrier = true;
-								break;
-							}
-							if (is_write_access(use.access) && res.last_dispatch_read_epoch == epoch &&
-									spans_overlap(res.last_dispatch_read_spans, res.last_dispatch_read_span_count, use_begin, use_end)) {
-								needs_barrier = true;
+							const uint64_t u_begin = use.byte_offset;
+							const uint64_t u_end = range_end(use.byte_offset, use.byte_size);
+							if ((res.last_dispatch_write_epoch == prior_req_epoch &&
+										spans_overlap(res.last_dispatch_write_spans, res.last_dispatch_write_span_count, u_begin, u_end)) ||
+									(is_write_access(use.access) && res.last_dispatch_read_epoch == prior_req_epoch &&
+											spans_overlap(res.last_dispatch_read_spans, res.last_dispatch_read_span_count, u_begin, u_end))) {
+								lvl = 1u;
 								break;
 							}
 						}
 					}
-					if (needs_barrier) {
-						device->_compute_list_add_intra_pass_barrier(list);
-						++ps_barriers;
-						use_tls_disp_hazards = true;
-						bump_tls_disp_epoch();
-					}
-				}
-				if (use_tls_disp_hazards) {
-					const uint32_t disp_epoch = tls_disp_epoch;
-					for (uint32_t use_index = 0; use_index < act.declaration.use_count; ++use_index) {
-						const auto &use = request->uses[act.declaration.first_use + use_index].declaration;
-						if (!use.byte_size || use.resource_slot >= request->resource_count) {
-							continue;
-						}
-						const bool use_writes = is_write_access(use.access);
-						const bool use_reads = is_read_access(use.access);
-						if (!use_writes && !use_reads) {
-							continue;
-						}
-						auto &hz = tls_hazards[canonical_slot(use.resource_slot)];
-						const uint64_t span_begin = use.byte_offset;
-						const uint64_t span_end = range_end(use.byte_offset, use.byte_size);
-						if (use_writes) {
-							hz.dw.record(disp_epoch, span_begin, span_end);
-						}
-						if (use_reads) {
-							hz.dr.record(disp_epoch, span_begin, span_end);
-						}
-					}
+					tls_sched_dispatches[0] = d_idx;
+					tls_sched_levels[0] = lvl;
 				} else {
-					const uint32_t epoch = request->dispatch_barrier_epoch;
-					for (uint32_t use_index = 0; use_index < act.declaration.use_count; ++use_index) {
-						const auto &use = request->uses[act.declaration.first_use + use_index].declaration;
-						if (!use.byte_size || use.resource_slot >= request->resource_count) {
+					const uint32_t record_ring_vslot = request->resource_count;
+					if (tls_wave_slots.size() < record_ring_vslot + 1u) {
+						tls_wave_slots.resize(record_ring_vslot + 1u);
+					}
+					if (++tls_wave_epoch == 0u) {
+						for (uint32_t r = 0; r < tls_wave_slots.size(); ++r) {
+							tls_wave_slots[r].dw.epoch = 0u;
+							tls_wave_slots[r].dw.count = 0u;
+							tls_wave_slots[r].dr.epoch = 0u;
+							tls_wave_slots[r].dr.count = 0u;
+						}
+						tls_wave_epoch = 1u;
+					}
+					const uint32_t wave_ep = tls_wave_epoch;
+					tls_wave_pool.clear();
+					tls_disp_levels.resize_uninitialized(disp_count);
+					uint32_t max_level = 0u;
+					const bool check_record_ring = any_record_ring_in_window || request->has_record_ring_set1;
+					const CompactDispUse *compact_uses_ptr = tls_disp_uses.ptr();
+					const CompactDispUseRange *compact_ranges_ptr = tls_disp_use_ranges.ptr();
+					const uint32_t compact_ranges_count = tls_disp_use_ranges.size();
+					for (uint32_t k = 0; k < disp_count; ++k) {
+						uint32_t min_level = 0u;
+						bool uses_record_ring = false;
+						if (unlikely(check_record_ring)) {
+							const auto &act_rr = request->actions[tls_dispatches[k]];
+							for (uint32_t si = 0; si < act_rr.dispatch.set_count; ++si) {
+								if (request->resources[act_rr.dispatch.first_set_slot + si].record_ring_set1) {
+									uses_record_ring = true;
+									break;
+								}
+							}
+						}
+						const WaveSpanNode *pool_ptr = tls_wave_pool.ptr();
+						if (unlikely(uses_record_ring)) {
+							const auto &rws = tls_wave_slots[record_ring_vslot];
+							const int32_t mw = rws.dw.max_overlap_level(wave_ep, 0, 1, pool_ptr);
+							if (mw >= 0 && uint32_t(mw) + 1u > min_level) {
+								min_level = uint32_t(mw) + 1u;
+							}
+							const int32_t mr = rws.dr.max_overlap_level(wave_ep, 0, 1, pool_ptr);
+							if (mr >= 0 && uint32_t(mr) + 1u > min_level) {
+								min_level = uint32_t(mr) + 1u;
+							}
+							if (continuing_from_prior_list && min_level == 0u) {
+								min_level = 1u;
+							}
+						}
+						if (likely(k < compact_ranges_count && compact_ranges_ptr[k].valid)) {
+							const auto &rng = compact_ranges_ptr[k];
+							const CompactDispUse *du = compact_uses_ptr + rng.first;
+							const uint32_t du_cnt = rng.count;
+							for (uint32_t u = 0; u < du_cnt; ++u) {
+								const auto &ue = du[u];
+								const auto &ws = tls_wave_slots[ue.cslot];
+								const int32_t mw = ws.dw.max_overlap_level(wave_ep, ue.begin, ue.end, pool_ptr);
+								if (mw >= 0 && uint32_t(mw) + 1u > min_level) {
+									min_level = uint32_t(mw) + 1u;
+								}
+								if (ue.rw_flags & 1u) {
+									const int32_t mr = ws.dr.max_overlap_level(wave_ep, ue.begin, ue.end, pool_ptr);
+									if (mr >= 0 && uint32_t(mr) + 1u > min_level) {
+										min_level = uint32_t(mr) + 1u;
+									}
+								}
+								if (unlikely(continuing_from_prior_list && min_level == 0u)) {
+									const auto &res = request->resources[ue.cslot];
+									if ((res.last_dispatch_write_epoch == prior_req_epoch &&
+												spans_overlap(res.last_dispatch_write_spans, res.last_dispatch_write_span_count, ue.begin, ue.end)) ||
+											((ue.rw_flags & 1u) && res.last_dispatch_read_epoch == prior_req_epoch &&
+													spans_overlap(res.last_dispatch_read_spans, res.last_dispatch_read_span_count, ue.begin, ue.end))) {
+										min_level = 1u;
+									}
+								}
+							}
+							tls_disp_levels[k] = min_level;
+							if (min_level > max_level) {
+								max_level = min_level;
+							}
+							if (unlikely(uses_record_ring)) {
+								auto &rws = tls_wave_slots[record_ring_vslot];
+								rws.dw.record(wave_ep, 0, 1, min_level, tls_wave_pool);
+								rws.dr.record(wave_ep, 0, 1, min_level, tls_wave_pool);
+							}
+							for (uint32_t u = 0; u < du_cnt; ++u) {
+								const auto &ue = du[u];
+								auto &ws = tls_wave_slots[ue.cslot];
+								if (ue.rw_flags & 1u) {
+									ws.dw.record(wave_ep, ue.begin, ue.end, min_level, tls_wave_pool);
+								}
+								if (ue.rw_flags & 2u) {
+									ws.dr.record(wave_ep, ue.begin, ue.end, min_level, tls_wave_pool);
+								}
+							}
 							continue;
 						}
-						const bool use_writes = is_write_access(use.access);
-						const bool use_reads = is_read_access(use.access);
-						if (!use_writes && !use_reads) {
+						const uint32_t d_idx = tls_dispatches[k];
+						const auto &act = request->actions[d_idx];
+						const uint32_t first_u = act.declaration.first_use;
+						const uint32_t u_cnt = act.declaration.use_count;
+						struct WaveUseTmp {
+							uint32_t cslot;
+							uint8_t rw_flags;
+							uint64_t begin;
+							uint64_t end;
+						};
+						WaveUseTmp stack_uses[32];
+						uint32_t stack_use_count = 0u;
+						bool use_stack_complete = true;
+						for (uint32_t u = 0; u < u_cnt; ++u) {
+#if defined(__GNUC__) || defined(__clang__)
+							if (u + 4u < u_cnt) {
+								__builtin_prefetch(&request->uses[first_u + u + 4u].declaration, 0, 1);
+							}
+#endif
+							const auto &use = request->uses[first_u + u].declaration;
+							if (!use.byte_size) {
+								continue;
+							}
+							if (unlikely(use.resource_slot >= request->resource_count)) {
+								min_level = MAX(min_level, max_level + 1u);
+								continue;
+							}
+							const bool u_writes = is_write_access(use.access);
+							const bool u_reads = is_read_access(use.access);
+							if (!u_writes && !u_reads) {
+								continue;
+							}
+							const uint32_t cslot = canonical_slot(use.resource_slot);
+							const uint64_t u_begin = use.byte_offset;
+							const uint64_t u_end = range_end(use.byte_offset, use.byte_size);
+							if (likely(stack_use_count < 32u)) {
+								stack_uses[stack_use_count++] = { cslot, uint8_t((u_writes ? 1u : 0u) | (u_reads ? 2u : 0u)), u_begin, u_end };
+							} else {
+								use_stack_complete = false;
+							}
+							const auto &ws = tls_wave_slots[cslot];
+							const int32_t mw = ws.dw.max_overlap_level(wave_ep, u_begin, u_end, pool_ptr);
+							if (mw >= 0 && uint32_t(mw) + 1u > min_level) {
+								min_level = uint32_t(mw) + 1u;
+							}
+							if (u_writes) {
+								const int32_t mr = ws.dr.max_overlap_level(wave_ep, u_begin, u_end, pool_ptr);
+								if (mr >= 0 && uint32_t(mr) + 1u > min_level) {
+									min_level = uint32_t(mr) + 1u;
+								}
+							}
+							if (unlikely(continuing_from_prior_list && min_level == 0u)) {
+								const auto &res = request->resources[cslot];
+								if ((res.last_dispatch_write_epoch == prior_req_epoch &&
+											spans_overlap(res.last_dispatch_write_spans, res.last_dispatch_write_span_count, u_begin, u_end)) ||
+										(u_writes && res.last_dispatch_read_epoch == prior_req_epoch &&
+												spans_overlap(res.last_dispatch_read_spans, res.last_dispatch_read_span_count, u_begin, u_end))) {
+									min_level = 1u;
+								}
+							}
+						}
+						tls_disp_levels[k] = min_level;
+						if (min_level > max_level) {
+							max_level = min_level;
+						}
+						if (unlikely(uses_record_ring)) {
+							auto &rws = tls_wave_slots[record_ring_vslot];
+							rws.dw.record(wave_ep, 0, 1, min_level, tls_wave_pool);
+							rws.dr.record(wave_ep, 0, 1, min_level, tls_wave_pool);
+						}
+						if (likely(use_stack_complete)) {
+							for (uint32_t su = 0; su < stack_use_count; ++su) {
+								const auto &ue = stack_uses[su];
+								auto &ws = tls_wave_slots[ue.cslot];
+								if (ue.rw_flags & 1u) {
+									ws.dw.record(wave_ep, ue.begin, ue.end, min_level, tls_wave_pool);
+								}
+								if (ue.rw_flags & 2u) {
+									ws.dr.record(wave_ep, ue.begin, ue.end, min_level, tls_wave_pool);
+								}
+							}
+						} else {
+							for (uint32_t u = 0; u < u_cnt; ++u) {
+								const auto &use = request->uses[first_u + u].declaration;
+								if (!use.byte_size || use.resource_slot >= request->resource_count) {
+									continue;
+								}
+								const bool u_writes = is_write_access(use.access);
+								const bool u_reads = is_read_access(use.access);
+								if (!u_writes && !u_reads) {
+									continue;
+								}
+								auto &ws = tls_wave_slots[canonical_slot(use.resource_slot)];
+								const uint64_t u_begin = use.byte_offset;
+								const uint64_t u_end = range_end(use.byte_offset, use.byte_size);
+								if (u_writes) {
+									ws.dw.record(wave_ep, u_begin, u_end, min_level, tls_wave_pool);
+								}
+								if (u_reads) {
+									ws.dr.record(wave_ep, u_begin, u_end, min_level, tls_wave_pool);
+								}
+							}
+						}
+					}
+					// Counting sort dispatches by wave level in O(D + max_level).
+					const uint32_t num_levels = max_level + 1u;
+					tls_level_counts.resize_uninitialized(num_levels);
+					std::memset(tls_level_counts.ptr(), 0, sizeof(uint32_t) * num_levels);
+					for (uint32_t k = 0; k < disp_count; ++k) {
+						++tls_level_counts[tls_disp_levels[k]];
+					}
+					tls_level_offsets.resize_uninitialized(num_levels + 1u);
+					uint32_t running = 0u;
+					for (uint32_t l = 0; l < num_levels; ++l) {
+						tls_level_offsets[l] = running;
+						running += tls_level_counts[l];
+						tls_level_counts[l] = tls_level_offsets[l]; // reuse as write cursor
+					}
+					tls_level_offsets[num_levels] = running;
+					tls_sched_pipes.resize_uninitialized(disp_count);
+					auto pipe_rid_of = [&](uint32_t p_d_idx) -> uint64_t {
+						return request->resources[request->actions[p_d_idx].dispatch.unit_slot].primary.get_id();
+					};
+					for (uint32_t k = 0; k < disp_count; ++k) {
+						const uint32_t l = tls_disp_levels[k];
+						const uint32_t dst = tls_level_counts[l]++;
+						const uint32_t d_idx = tls_dispatches[k];
+						tls_sched_dispatches[dst] = d_idx;
+						tls_sched_levels[dst] = l;
+						tls_sched_pipes[dst] = pipe_rid_of(d_idx);
+					}
+					// Within each independent wave, group dispatches by compute pipeline RID
+					// so sibling systems executing the same shader share a single pipeline bind.
+					for (uint32_t l = 0; l < num_levels; ++l) {
+						const uint32_t b_begin = tls_level_offsets[l];
+						const uint32_t b_end = tls_level_offsets[l + 1u];
+						const uint32_t b_len = b_end - b_begin;
+						if (b_len < 2u) {
 							continue;
 						}
-						auto &res = request->resources[canonical_slot(use.resource_slot)];
-						const uint64_t span_begin = use.byte_offset;
-						const uint64_t span_end = range_end(use.byte_offset, use.byte_size);
-						if (use_writes) {
-							record_span(res.last_dispatch_write_epoch, res.last_dispatch_write_span_count, res.last_dispatch_write_spans, epoch, span_begin, span_end);
-						}
-						if (use_reads) {
-							record_span(res.last_dispatch_read_epoch, res.last_dispatch_read_span_count, res.last_dispatch_read_spans, epoch, span_begin, span_end);
+						uint32_t *bucket = tls_sched_dispatches.ptr() + b_begin;
+						uint64_t *pbucket = tls_sched_pipes.ptr() + b_begin;
+						if (b_len <= 64u) {
+							for (uint32_t bi = 1u; bi < b_len; ++bi) {
+								const uint64_t val_p = pbucket[bi];
+								if (pbucket[bi - 1u] <= val_p) {
+									continue;
+								}
+								const uint32_t val_d = bucket[bi];
+								uint32_t bj = bi;
+								while (bj > 0u && pbucket[bj - 1u] > val_p) {
+									bucket[bj] = bucket[bj - 1u];
+									pbucket[bj] = pbucket[bj - 1u];
+									--bj;
+								}
+								bucket[bj] = val_d;
+								pbucket[bj] = val_p;
+							}
+						} else {
+							bool sorted = true;
+							for (uint32_t bi = 1u; bi < b_len; ++bi) {
+								if (pbucket[bi - 1u] > pbucket[bi]) {
+									sorted = false;
+									break;
+								}
+							}
+							if (!sorted) {
+								std::stable_sort(bucket, bucket + b_len, [&](uint32_t a, uint32_t b) {
+									return pipe_rid_of(a) < pipe_rid_of(b);
+								});
+							}
 						}
 					}
 				}
-				if (!continuing_compute_list || device->compute_list.state.pipeline != pipeline) {
-					device->compute_list_bind_compute_pipeline(list, pipeline);
-				} else {
-					++ps_skip_pipe;
-				}
-				for (uint32_t s = 0; s < dispatch.set_count; ++s) {
-					const RID set_rid = request->resources[dispatch.first_set_slot + s].primary;
-					if (!continuing_compute_list ||
-							s >= device->compute_list.state.set_count ||
-							!device->compute_list.state.sets[s].bound ||
-							device->compute_list.state.sets[s].uniform_set != set_rid) {
-						device->compute_list_bind_uniform_set(list, set_rid, s);
-					} else {
-						++ps_skip_set;
-					}
-				}
-				CheckedRecordAppend obs = device->_record_source_dispatch(
-						identity, list, dispatch.groups_x, dispatch.groups_y, dispatch.groups_z,
-						request->attachment->payload + act.payload_offset, dispatch.push_bytes);
-				if (obs.state == CheckedRecordAppend::State::Rejected) {
-					obs.state = CheckedRecordAppend::State::Unknown;
-				}
-				auto &slot_res = tls_exec[d_idx - win_begin];
-				slot_res.observed = obs;
-				slot_res.executed = true;
-				if (obs.handle.is_valid() && remaining_graph_room > 0u) {
-					--remaining_graph_room;
-				}
-				if (remaining_unexecuted > 0u) {
-					--remaining_unexecuted;
-				}
-				if (obs.state != CheckedRecordAppend::State::Appended) {
-					commit_limit = d_idx;
+
+				const auto list = list_open
+						? RenderingDevice::ComputeListID(RenderingDevice::ID_TYPE_COMPUTE_LIST)
+						: device->compute_list_begin();
+				if (list == RenderingDevice::INVALID_ID) {
+					const uint32_t first_d = tls_dispatches[0];
+					auto &slot_res = tls_exec[first_d - win_begin];
+					slot_res.observed = id_probe;
+					slot_res.observed.error = ERR_CANT_CREATE;
+					slot_res.observed.state = CheckedRecordAppend::State::Rejected;
+					slot_res.seg_offset = 0;
+					slot_res.seg_count = 0;
+					slot_res.recorded_bytes = 0;
+					slot_res.executed = true;
+					commit_limit = MIN(commit_limit, first_d);
 					fatal_unknown = true;
-					break;
+					first_fatal_error = ERR_CANT_CREATE;
+				} else {
+					if (!list_open) {
+						list_open = true;
+						++win_encoder_switches;
+					}
+					auto &dg = device->draw_graph;
+					auto &cl = device->compute_list;
+					const bool use_direct_dispatch_fast = allow_direct_rd_fast &&
+							!any_retiring_or_invalid_storage &&
+							device->native_height_active_checked_range.is_null() &&
+							device->_recording_error() == OK &&
+							cl.active;
+					const uint64_t shader_invalidation = use_direct_dispatch_fast
+							? device->driver->api_trait_get(RDD::API_TRAIT_SHADER_CHANGE_INVALIDATION)
+							: 0ull;
+					const bool honors_pipeline_barriers = use_direct_dispatch_fast
+							? (device->driver->api_trait_get(RDD::API_TRAIT_HONORS_PIPELINE_BARRIERS) != 0)
+							: true;
+					const bool desc_batching = device->descriptor_set_batching;
+					const int32_t cl_list_index = dg.compute_instruction_list.index;
+
+					if (likely(use_direct_dispatch_fast && disp_count > 0u)) {
+						dg.compute_instruction_list.data.reserve(dg.compute_instruction_list.data.size() + disp_count * 192u);
+						dg.compute_record_offsets.reserve(dg.compute_record_offsets.size() + disp_count);
+					}
+					auto add_compute_list_usages_fast = [&](const Vector<RDG::ResourceTracker *> &p_trackers, const Vector<RDG::ResourceUsage> &p_usages) {
+						const uint32_t t_cnt = uint32_t(p_trackers.size());
+						RDG::ResourceTracker *const *t_ptr = p_trackers.ptr();
+						const RDG::ResourceUsage *u_ptr = p_usages.ptr();
+						const int64_t t_frame = dg.tracking_frame;
+						auto &cmd_trackers = dg.compute_instruction_list.command_trackers;
+						auto &cmd_usages = dg.compute_instruction_list.command_tracker_usages;
+						for (uint32_t ti = 0; ti < t_cnt; ++ti) {
+#if defined(__GNUC__) || defined(__clang__)
+							if (ti + 4u < t_cnt) {
+								__builtin_prefetch(t_ptr[ti + 4u], 1, 1);
+							}
+#endif
+							RDG::ResourceTracker *tracker = t_ptr[ti];
+							const RDG::ResourceUsage usage = u_ptr[ti];
+							if (likely(tracker->command_frame == t_frame && tracker->compute_list_index == cl_list_index)) {
+								if (likely(tracker->compute_list_usage == usage ||
+											tracker->compute_list_usage == RDG::RESOURCE_USAGE_STORAGE_BUFFER_READ_WRITE)) {
+									continue;
+								}
+								if (tracker->compute_list_usage == RDG::RESOURCE_USAGE_STORAGE_BUFFER_READ &&
+										usage == RDG::RESOURCE_USAGE_STORAGE_BUFFER_READ_WRITE) {
+									tracker->compute_list_usage = RDG::RESOURCE_USAGE_STORAGE_BUFFER_READ_WRITE;
+									const uint32_t pos = tracker->compute_list_pos;
+									if (likely(pos < cmd_trackers.size() && cmd_trackers[pos] == tracker)) {
+										cmd_usages[pos] = RDG::RESOURCE_USAGE_STORAGE_BUFFER_READ_WRITE;
+									} else {
+										for (uint32_t ri = cmd_trackers.size(); ri > 0u; --ri) {
+											if (cmd_trackers[ri - 1u] == tracker) {
+												cmd_usages[ri - 1u] = RDG::RESOURCE_USAGE_STORAGE_BUFFER_READ_WRITE;
+												break;
+											}
+										}
+									}
+								}
+								continue;
+							}
+							tracker->reset_if_outdated(t_frame);
+							const uint32_t pos = cmd_trackers.size();
+							cmd_trackers.push_back(tracker);
+							cmd_usages.push_back(usage);
+							tracker->compute_list_index = cl_list_index;
+							tracker->compute_list_usage = usage;
+							tracker->compute_list_pos = pos;
+						}
+					};
+
+					uint32_t *pipe_ep_ptr = tls_slot_pipe_epoch.ptr();
+					RenderingDevice::ComputePipeline **pipe_cache_ptr = tls_slot_pipelines.ptr();
+					uint32_t *us_ep_ptr = tls_slot_us_epoch.ptr();
+					RenderingDevice::UniformSet **us_cache_ptr = tls_slot_uniform_sets.ptr();
+					uint32_t prev_exec_level = UINT32_MAX;
+					for (uint32_t k = 0; k < disp_count; ++k) {
+#if defined(__GNUC__) || defined(__clang__)
+						if (k + 4u < disp_count) {
+							__builtin_prefetch(&request->actions[tls_sched_dispatches[k + 4u]], 0, 1);
+						}
+						if (k + 2u < disp_count) {
+							const auto &pf_d2 = request->actions[tls_sched_dispatches[k + 2u]].dispatch;
+							if (likely(pf_d2.unit_slot < request->resource_count)) {
+								__builtin_prefetch(&request->resources[pf_d2.unit_slot], 0, 1);
+							}
+							if (likely(pf_d2.first_set_slot < request->resource_count)) {
+								__builtin_prefetch(&request->resources[pf_d2.first_set_slot], 0, 1);
+								if (pf_d2.set_count > 1u && pf_d2.first_set_slot + 1u < request->resource_count) {
+									__builtin_prefetch(&request->resources[pf_d2.first_set_slot + 1u], 0, 1);
+								}
+							}
+						}
+						if (k + 1u < disp_count) {
+							const auto &pf_d1 = request->actions[tls_sched_dispatches[k + 1u]].dispatch;
+							if (likely(pf_d1.first_set_slot < request->resource_count)) {
+								const auto &s1 = request->resources[pf_d1.first_set_slot];
+								if (likely(s1.cached_persistent_set && s1.cached_uniform_set != nullptr)) {
+									const auto *us1 = static_cast<const RenderingDevice::UniformSet *>(s1.cached_uniform_set);
+									__builtin_prefetch(us1, 0, 1);
+									if (!us1->draw_trackers.is_empty()) {
+										__builtin_prefetch(us1->draw_trackers.ptr(), 0, 1);
+										__builtin_prefetch(us1->draw_trackers_usage.ptr(), 0, 1);
+									}
+								}
+							}
+						}
+#endif
+						const uint32_t d_idx = tls_sched_dispatches[k];
+						const uint32_t cur_level = tls_sched_levels[k];
+						const bool emit_barrier = (prev_exec_level == UINT32_MAX)
+								? (continuing_from_prior_list && cur_level > 0u)
+								: (cur_level != prev_exec_level);
+						if (emit_barrier) {
+							if (likely(use_direct_dispatch_fast)) {
+								dg.add_compute_list_memory_barrier();
+							} else {
+								device->_compute_list_add_intra_pass_barrier(list);
+							}
+							last_level_start_k = k;
+						} else if (prev_exec_level == UINT32_MAX) {
+							last_level_start_k = k;
+						}
+						prev_exec_level = cur_level;
+						last_exec_level = cur_level;
+
+						const auto &act = request->actions[d_idx];
+						const auto &dispatch = act.dispatch;
+						const auto &unit_slot = request->resources[dispatch.unit_slot];
+						const RID pipeline = unit_slot.primary;
+						const bool continuing_compute_list = (k > 0u) || continuing_from_prior_list;
+
+						CheckedRecordAppend obs = id_probe;
+						bool recorded_via_fast = false;
+						if (likely(use_direct_dispatch_fast && dispatch.set_count <= RenderingDevice::MAX_UNIFORM_SETS)) {
+							bool fast_ok = true;
+							// 1. Bind pipeline (only if changed).
+							if (!continuing_compute_list || cl.state.pipeline != pipeline) {
+								RenderingDevice::ComputePipeline *pipe = nullptr;
+								if (pipe_ep_ptr[dispatch.unit_slot] == hz_epoch) {
+									pipe = pipe_cache_ptr[dispatch.unit_slot];
+								} else {
+									const uint64_t prid = pipeline.get_id();
+									auto &pce = tls_pipe_rid_cache[uint32_t((prid ^ (prid >> 12)) & kPipeRidCacheMask)];
+									if (pce.epoch == hz_epoch && pce.rid == prid) {
+										pipe = pce.ptr;
+									} else {
+										pipe = device->compute_pipeline_owner.get_or_null(pipeline);
+										pce.epoch = hz_epoch;
+										pce.rid = prid;
+										pce.ptr = pipe;
+									}
+									pipe_ep_ptr[dispatch.unit_slot] = hz_epoch;
+									pipe_cache_ptr[dispatch.unit_slot] = pipe;
+								}
+								if (unlikely(!pipe || !pipe->driver_id || !pipe->shader_driver_id ||
+											pipe->shader != unit_slot.secondary ||
+											pipe->push_constant_size != dispatch.push_bytes ||
+											pipe->set_formats.size() != dispatch.set_count)) {
+									fast_ok = false;
+								} else {
+									cl.state.pipeline = pipeline;
+									dg.add_compute_list_bind_pipeline(pipe->driver_id);
+									if (cl.state.pipeline_shader != pipe->shader) {
+										const uint32_t pcount = uint32_t(pipe->set_formats.size());
+										cl.state.set_count = MAX(cl.state.set_count, pcount);
+										const uint32_t *pformats = pipe->set_formats.ptr();
+										uint32_t first_invalid_set = UINT32_MAX;
+										switch (shader_invalidation) {
+											case RDD::SHADER_CHANGE_INVALIDATION_ALL_BOUND_UNIFORM_SETS: {
+												first_invalid_set = 0;
+											} break;
+											case RDD::SHADER_CHANGE_INVALIDATION_INCOMPATIBLE_SETS_PLUS_CASCADE: {
+												for (uint32_t si = 0; si < pcount; ++si) {
+													if (cl.state.sets[si].pipeline_expected_format != pformats[si]) {
+														first_invalid_set = si;
+														break;
+													}
+												}
+											} break;
+											case RDD::SHADER_CHANGE_INVALIDATION_ALL_OR_NONE_ACCORDING_TO_LAYOUT_HASH: {
+												if (cl.state.pipeline_shader_layout_hash != pipe->shader_layout_hash) {
+													first_invalid_set = 0;
+												}
+											} break;
+										}
+										for (uint32_t si = 0; si < pcount; ++si) {
+											cl.state.sets[si].bound = cl.state.sets[si].bound && si < first_invalid_set;
+											cl.state.sets[si].pipeline_expected_format = pformats[si];
+										}
+										for (uint32_t si = pcount; si < cl.state.set_count; ++si) {
+											cl.state.sets[si].bound = false;
+										}
+										cl.state.set_count = pcount;
+#ifdef DEBUG_ENABLED
+										if (pipe->push_constant_size) {
+											cl.validation.pipeline_push_constant_supplied = false;
+										}
+#endif
+										cl.state.pipeline_shader = pipe->shader;
+										cl.state.pipeline_shader_driver_id = pipe->shader_driver_id;
+										cl.state.pipeline_shader_layout_hash = pipe->shader_layout_hash;
+										cl.state.local_group_size[0] = pipe->local_group_size[0];
+										cl.state.local_group_size[1] = pipe->local_group_size[1];
+										cl.state.local_group_size[2] = pipe->local_group_size[2];
+									}
+#ifdef DEBUG_ENABLED
+									cl.validation.pipeline_active = true;
+									cl.validation.pipeline_push_constant_size = pipe->push_constant_size;
+#endif
+								}
+							} else if (unlikely(cl.state.set_count != dispatch.set_count || !cl.state.pipeline_shader_driver_id)) {
+								fast_ok = false;
+							}
+							// 2. Bind uniform sets (1 owner lookup per changed set; skip _native_immutable_uniform_set_writes & persistent _track_native_disposal).
+							RenderingDevice::UniformSet *bound_sets[RenderingDevice::MAX_UNIFORM_SETS] = {};
+							if (likely(fast_ok)) {
+								for (uint32_t s = 0; s < dispatch.set_count; ++s) {
+									const uint32_t set_slot_idx = dispatch.first_set_slot + s;
+									const auto &set_slot = request->resources[set_slot_idx];
+									const RID set_rid = set_slot.primary;
+									if (continuing_compute_list &&
+											s < cl.state.set_count &&
+											cl.state.sets[s].bound &&
+											cl.state.sets[s].uniform_set == set_rid) {
+										continue;
+									}
+									RenderingDevice::UniformSet *us = nullptr;
+									if (likely(set_slot.cached_persistent_set && set_slot.cached_uniform_set != nullptr)) {
+										us = static_cast<RenderingDevice::UniformSet *>(set_slot.cached_uniform_set);
+									} else if (us_ep_ptr[set_slot_idx] == hz_epoch) {
+										us = us_cache_ptr[set_slot_idx];
+									} else {
+										const uint64_t srid = set_rid.get_id();
+										auto &uce = tls_us_rid_cache[uint32_t((srid ^ (srid >> 12) ^ (srid >> 24)) & kUsRidCacheMask)];
+										if (uce.epoch == hz_epoch && uce.rid == srid) {
+											us = uce.ptr;
+										} else {
+											us = device->uniform_set_owner.get_or_null(set_rid);
+											uce.epoch = hz_epoch;
+											uce.rid = srid;
+											uce.ptr = us;
+										}
+										us_ep_ptr[set_slot_idx] = hz_epoch;
+										us_cache_ptr[set_slot_idx] = us;
+									}
+									if (unlikely(!us || !us->driver_id || us->shader_set != s ||
+												us->format != cl.state.sets[s].pipeline_expected_format ||
+												!us->shared_textures_to_update.is_empty() ||
+												!us->pending_clear_textures.is_empty())) {
+										fast_ok = false;
+										break;
+									}
+									if (unlikely(any_immutable_held_storage && !us->writable_resources.is_empty())) {
+										for (const RID &wr : us->writable_resources) {
+											const RenderingDevice::Buffer *wbuf = device->storage_buffer_owner.get_or_null(wr);
+											if (wbuf && (wbuf->native_immutable_retire_requested || wbuf->native_immutable_holds != 0u)) {
+												fast_ok = false;
+												break;
+											}
+										}
+										if (!fast_ok) {
+											break;
+										}
+									}
+									if (unlikely(!set_slot.cached_persistent_set)) {
+										device->_track_native_disposal_uniform_set_use(set_rid);
+									}
+									cl.state.sets[s].uniform_set_driver_id = us->driver_id;
+									cl.state.sets[s].bound = false;
+									cl.state.sets[s].uniform_set_format = us->format;
+									cl.state.sets[s].uniform_set = set_rid;
+									bound_sets[s] = us;
+								}
+							}
+							// 3. Push constants + batched descriptor bind + O(1) tracker usages + dispatch.
+							if (likely(fast_ok)) {
+								if (dispatch.push_bytes > 0u) {
+									const uint8_t *pc_data = request->attachment->payload + act.payload_offset;
+									dg.add_compute_list_set_push_constant(cl.state.pipeline_shader_driver_id, pc_data, dispatch.push_bytes);
+									std::memcpy(cl.state.push_constant_data, pc_data, dispatch.push_bytes);
+									cl.state.push_constant_size = dispatch.push_bytes;
+#ifdef DEBUG_ENABLED
+									cl.validation.pipeline_push_constant_supplied = true;
+#endif
+								}
+								RDD::UniformSetID valid_descriptor_ids[RenderingDevice::MAX_UNIFORM_SETS];
+								uint32_t valid_set_count = 0u;
+								uint32_t batch_first_set = 0u;
+								uint32_t last_set_index = 0u;
+								for (uint32_t si = 0; si < cl.state.set_count; ++si) {
+									if (cl.state.sets[si].pipeline_expected_format == 0u) {
+										continue;
+									}
+									if (!honors_pipeline_barriers) {
+										dg.add_compute_list_uniform_set_prepare_for_use(cl.state.pipeline_shader_driver_id, cl.state.sets[si].uniform_set_driver_id, si);
+									}
+									if (!cl.state.sets[si].bound) {
+										if (desc_batching) {
+											if (valid_set_count > 0u && si != last_set_index + 1u) {
+												dg.add_compute_list_bind_uniform_sets_static(cl.state.pipeline_shader_driver_id, VectorView(valid_descriptor_ids, valid_set_count), batch_first_set, valid_set_count);
+												batch_first_set = si;
+												valid_set_count = 1u;
+												valid_descriptor_ids[0] = cl.state.sets[si].uniform_set_driver_id;
+											} else {
+												if (valid_set_count == 0u) {
+													batch_first_set = si;
+												}
+												valid_descriptor_ids[valid_set_count++] = cl.state.sets[si].uniform_set_driver_id;
+											}
+											last_set_index = si;
+										} else {
+											dg.add_compute_list_bind_uniform_set(cl.state.pipeline_shader_driver_id, cl.state.sets[si].uniform_set_driver_id, si);
+										}
+										RenderingDevice::UniformSet *us = bound_sets[si];
+										if (unlikely(!us)) {
+											us = device->uniform_set_owner.get_or_null(cl.state.sets[si].uniform_set);
+										}
+										if (likely(us)) {
+											if (us->fast_cl_frame != dg.tracking_frame || us->fast_cl_index != cl_list_index) {
+												add_compute_list_usages_fast(us->draw_trackers, us->draw_trackers_usage);
+												us->fast_cl_frame = dg.tracking_frame;
+												us->fast_cl_index = cl_list_index;
+											}
+										}
+										cl.state.sets[si].bound = true;
+									}
+								}
+								if (valid_set_count > 0u) {
+									dg.add_compute_list_bind_uniform_sets_static(cl.state.pipeline_shader_driver_id, VectorView(valid_descriptor_ids, valid_set_count), batch_first_set, valid_set_count);
+								}
+								obs.handle = dg.add_compute_list_dispatch(dispatch.groups_x, dispatch.groups_y, dispatch.groups_z);
+#ifdef TESTS_ENABLED
+								if (obs.handle.is_valid()) {
+									device->test_compute_dispatch_count++;
+								}
+#endif
+								cl.state.dispatch_count++;
+								obs.state = obs.handle.is_valid() ? CheckedRecordAppend::State::Appended : CheckedRecordAppend::State::Unknown;
+								obs.error = obs.handle.is_valid() ? OK : FAILED;
+								recorded_via_fast = true;
+							}
+						}
+						if (unlikely(!recorded_via_fast)) {
+							if (!continuing_compute_list || cl.state.pipeline != pipeline) {
+								device->compute_list_bind_compute_pipeline(list, pipeline);
+							}
+							for (uint32_t s = 0; s < dispatch.set_count; ++s) {
+								const RID set_rid = request->resources[dispatch.first_set_slot + s].primary;
+								if (!continuing_compute_list ||
+										s >= cl.state.set_count ||
+										!cl.state.sets[s].bound ||
+										cl.state.sets[s].uniform_set != set_rid) {
+									device->compute_list_bind_uniform_set(list, set_rid, s);
+								}
+							}
+							obs = device->_record_source_dispatch(
+									identity, list, dispatch.groups_x, dispatch.groups_y, dispatch.groups_z,
+									request->attachment->payload + act.payload_offset, dispatch.push_bytes);
+							if (obs.state == CheckedRecordAppend::State::Rejected) {
+								obs.state = CheckedRecordAppend::State::Unknown;
+							}
+						}
+
+						auto &slot_res = tls_exec[d_idx - win_begin];
+						slot_res.observed = obs;
+						slot_res.seg_offset = 0;
+						slot_res.seg_count = 0;
+						slot_res.recorded_bytes = 0;
+						slot_res.executed = true;
+						slot_res.handle_preverified = recorded_via_fast && obs.handle.is_valid();
+						++executed_disp_count;
+						if (obs.handle.is_valid() && remaining_graph_room > 0u) {
+							--remaining_graph_room;
+						}
+						if (remaining_unexecuted > 0u) {
+							--remaining_unexecuted;
+						}
+						if (obs.state != CheckedRecordAppend::State::Appended) {
+							commit_limit = MIN(commit_limit, d_idx);
+							fatal_unknown = true;
+							first_fatal_error = obs.error;
+							break;
+						}
+						if (!any_dispatch_in_prefix || d_idx > last_dispatch_in_prefix) {
+							last_dispatch_in_prefix = d_idx;
+							any_dispatch_in_prefix = true;
+						}
+					}
 				}
-				last_dispatch_in_prefix = d_idx;
-				any_dispatch_in_prefix = true;
 			}
 		}
 
@@ -3220,48 +4443,256 @@ GDExtensionDeviceSessionResultV1 Registry::production_append_phase_separated_v1(
 				}
 			}
 		}
-		if (list_open && use_tls_disp_hazards) {
-			// Compute list remains open across return boundary: sync active TLS dispatch
-			// hazard spans back to request->resources so any subsequent sequential append sees them.
-			bump_dispatch_epoch();
+		if (list_open && executed_disp_count > 0u) {
+			// Compute list remains open across return boundary: sync ONLY the final executed wave's
+			// hazard spans back to request->resources in O(final wave uses) so subsequent appends stay exact.
+			if (!continuing_from_prior_list || last_exec_level > 0u) {
+				bump_dispatch_epoch();
+			}
 			const uint32_t req_epoch = request->dispatch_barrier_epoch;
-			const uint32_t disp_epoch = tls_disp_epoch;
-			auto copy_to_slot = [&](const HazardSpanList &p_src, uint32_t &r_epoch, uint32_t &r_count, ProductionResourceSlot::HazardSpan *p_dst) {
-				if (p_src.epoch != disp_epoch || p_src.count == 0u) {
-					return;
-				}
-				r_epoch = req_epoch;
-				const auto *src_spans = p_src.data();
-				if (p_src.count <= ProductionResourceSlot::MAX_HAZARD_SPANS) {
-					r_count = p_src.count;
-					for (uint32_t k = 0; k < p_src.count; ++k) {
-						p_dst[k] = src_spans[k];
+			for (uint32_t k = last_level_start_k; k < executed_disp_count; ++k) {
+				const auto &act = request->actions[tls_sched_dispatches[k]];
+				for (uint32_t use_index = 0; use_index < act.declaration.use_count; ++use_index) {
+					const auto &use = request->uses[act.declaration.first_use + use_index].declaration;
+					if (!use.byte_size || use.resource_slot >= request->resource_count) {
+						continue;
 					}
-				} else {
-					r_count = 1u;
-					p_dst[0] = { src_spans[0].begin, src_spans[p_src.count - 1u].end };
-				}
-			};
-			for (uint32_t r = 0; r < request->resource_count; ++r) {
-				const auto &hz = tls_hazards[r];
-				if (hz.dw.epoch == disp_epoch || hz.dr.epoch == disp_epoch) {
-					auto &res = request->resources[r];
-					copy_to_slot(hz.dw, res.last_dispatch_write_epoch, res.last_dispatch_write_span_count, res.last_dispatch_write_spans);
-					copy_to_slot(hz.dr, res.last_dispatch_read_epoch, res.last_dispatch_read_span_count, res.last_dispatch_read_spans);
+					const bool use_writes = is_write_access(use.access);
+					const bool use_reads = is_read_access(use.access);
+					if (!use_writes && !use_reads) {
+						continue;
+					}
+					auto &res = request->resources[canonical_slot(use.resource_slot)];
+					const uint64_t span_begin = use.byte_offset;
+					const uint64_t span_end = range_end(use.byte_offset, use.byte_size);
+					if (use_writes) {
+						record_span(res.last_dispatch_write_epoch, res.last_dispatch_write_span_count, res.last_dispatch_write_spans, req_epoch, span_begin, span_end);
+					}
+					if (use_reads) {
+						record_span(res.last_dispatch_read_epoch, res.last_dispatch_read_span_count, res.last_dispatch_read_spans, req_epoch, span_begin, span_end);
+					}
 				}
 			}
 		}
 
 		// Phase 3: Deferred readbacks in [win_begin .. commit_limit).
 		if (!fatal_unknown && rb_to_run > 0u) {
+			const bool can_fast_readback_base =
+#if defined(TESTS_ENABLED) && defined(MODULE_SKINNED_MESH_CAPTURE_TESTS_ENABLED)
+					false;
+#else
+					allow_direct_rd_fast &&
+					device->_recording_error() == OK &&
+					!device->draw_list.active && !device->compute_list.active && !device->raytracing_list.active;
+#endif
+			auto &dsb = device->download_staging_buffers;
+			struct QueuedReadbackBatchItem {
+				uint32_t r_idx = 0;
+				uint32_t seg_index = 0;
+				bool became_mutable = false;
+			};
+			thread_local LocalVector<RDG::RecordedBufferBatchCopy> tls_rb_batch_copies;
+			thread_local LocalVector<RDG::ResourceTracker *> tls_rb_batch_trackers;
+			thread_local LocalVector<QueuedReadbackBatchItem> tls_rb_batch_items;
+			thread_local LocalVector<uint32_t> tls_rb_trk_epoch;
+			thread_local uint32_t tls_rb_trk_epoch_cur = 0u;
+			if (unlikely(tls_rb_trk_epoch.size() < request->resource_count)) {
+				const uint32_t old_sz = tls_rb_trk_epoch.size();
+				tls_rb_trk_epoch.resize(request->resource_count);
+				memset(tls_rb_trk_epoch.ptr() + old_sz, 0, size_t(request->resource_count - old_sz) * sizeof(uint32_t));
+			}
+			auto bump_rb_trk_epoch = [&]() {
+				if (++tls_rb_trk_epoch_cur == 0u) {
+					memset(tls_rb_trk_epoch.ptr(), 0, size_t(tls_rb_trk_epoch.size()) * sizeof(uint32_t));
+					tls_rb_trk_epoch_cur = 1u;
+				}
+			};
+			tls_rb_batch_copies.clear();
+			tls_rb_batch_trackers.clear();
+			tls_rb_batch_items.clear();
+			bump_rb_trk_epoch();
+
 			uint32_t rb_rem = rb_to_run;
-			for (uint32_t r_idx : tls_readbacks) {
+			auto flush_readback_batch = [&]() -> bool {
+				if (tls_rb_batch_items.is_empty()) {
+					return true;
+				}
+				const RDG::RecordHandle base = device->draw_graph.add_buffer_get_data_batch(
+						VectorView(tls_rb_batch_copies.ptr(), tls_rb_batch_copies.size()),
+						VectorView(tls_rb_batch_trackers.ptr(), tls_rb_batch_trackers.size()));
+				const bool ok = base.is_valid();
+				const bool base_verified = ok && device->draw_graph.contains_record(base);
+				for (uint32_t k = 0; k < tls_rb_batch_items.size(); ++k) {
+					const auto &qi = tls_rb_batch_items[k];
+					CheckedRecordAppend obs = id_probe;
+					obs.became_mutable = qi.became_mutable;
+					if (ok) {
+						const RDG::RecordHandle h = { base.graph_instance, base.graph_frame, base.kind, base.index, k };
+						obs.handle = h;
+						obs.error = OK;
+						obs.state = CheckedRecordAppend::State::Appended;
+						tls_segments[qi.seg_index].handle = h;
+					} else {
+						obs.error = FAILED;
+						obs.state = CheckedRecordAppend::State::Unknown;
+					}
+					auto &slot_res = tls_exec[qi.r_idx - win_begin];
+					slot_res.observed = obs;
+					slot_res.seg_offset = qi.seg_index;
+					slot_res.seg_count = ok ? 1u : 0u;
+					slot_res.executed = true;
+					slot_res.handle_preverified = base_verified;
+					if (ok && remaining_graph_room > 0u) {
+						--remaining_graph_room;
+					}
+					if (rb_rem > 0u) {
+						--rb_rem;
+					}
+					if (ok && any_dispatch_in_prefix && qi.r_idx < last_dispatch_in_prefix) {
+						++win_deferred_readbacks;
+					}
+				}
+				const uint32_t first_fail_idx = tls_rb_batch_items[0].r_idx;
+				tls_rb_batch_copies.clear();
+				tls_rb_batch_trackers.clear();
+				tls_rb_batch_items.clear();
+				bump_rb_trk_epoch();
+				if (!ok) {
+					commit_limit = MIN(commit_limit, first_fail_idx);
+					fatal_unknown = true;
+					first_fatal_error = FAILED;
+					return false;
+				}
+				return true;
+			};
+
+			if (likely(can_fast_readback_base && rb_to_run > 0u)) {
+				auto &cur_frame = device->frames[device->frame];
+				cur_frame.download_buffer_staging_buffers.reserve(cur_frame.download_buffer_staging_buffers.size() + rb_to_run);
+				cur_frame.download_buffer_copy_regions.reserve(cur_frame.download_buffer_copy_regions.size() + rb_to_run);
+				cur_frame.download_buffer_get_data_requests.reserve(cur_frame.download_buffer_get_data_requests.size() + rb_to_run);
+			}
+			const uint32_t rb_total = tls_readbacks.size();
+			const uint32_t *rb_idx_ptr = tls_readbacks.ptr();
+			for (uint32_t ri = 0; ri < rb_total; ++ri) {
+#if defined(__GNUC__) || defined(__clang__)
+				if (ri + 4u < rb_total) {
+					const uint32_t pf_r = rb_idx_ptr[ri + 4u];
+					if (likely(pf_r < commit_limit)) {
+						const auto &pf_act = request->actions[pf_r];
+						__builtin_prefetch(&pf_act, 0, 1);
+						__builtin_prefetch(&request->readbacks[pf_act.readback_slot], 1, 1);
+					}
+				}
+#endif
+				const uint32_t r_idx = rb_idx_ptr[ri];
 				if (r_idx >= commit_limit) {
 					break;
 				}
 				const auto &act = request->actions[r_idx];
 				auto &cell = request->readbacks[act.readback_slot];
 				const auto &decl = cell.declaration;
+				auto *readback = &cell.capture;
+				if (likely(can_fast_readback_base && decl.byte_size > 0 && remaining_graph_room > tls_rb_batch_items.size() &&
+							!dsb.blocks.is_empty() && decl.byte_size <= uint64_t(dsb.block_size) &&
+							readback->state && readback->state->request_serial && readback->bytes &&
+							readback->byte_capacity == decl.byte_size && readback->state->issued == 0 &&
+							!readback->state->delivered && readback->state->error == OK)) {
+					const RID src_rid = request->resources[decl.resource_slot].primary;
+					RenderingDevice::Buffer *buf = (decl.resource_slot < tls_tc_epoch.size() && tls_tc_epoch[decl.resource_slot] == hz_epoch)
+							? tls_slot_buffers[decl.resource_slot]
+							: device->storage_buffer_owner.get_or_null(src_rid);
+					if (likely(buf && buf->driver_id && buf->backing_serial && buf->transfer_worker_index < 0 &&
+								decl.byte_offset <= buf->size && decl.byte_size <= buf->size - decl.byte_offset &&
+								(readback->state->backing_serial == 0 ||
+										(readback->state->backing_serial == buf->backing_serial &&
+												readback->state->offset == decl.byte_offset &&
+												readback->state->size == decl.byte_size)))) {
+						const uint32_t copy_bytes = uint32_t(decl.byte_size);
+						uint32_t alloc_off = 0u;
+						bool staging_ready = false;
+						if (likely(dsb.blocks[dsb.current].frame_used == device->frames_drawn)) {
+							const uint32_t aligned_off = (dsb.blocks[dsb.current].fill_amount + 31u) & ~31u;
+							if (likely(aligned_off < dsb.block_size && copy_bytes < dsb.block_size - aligned_off)) {
+								alloc_off = aligned_off;
+								staging_ready = true;
+							}
+						}
+						if (unlikely(!staging_ready)) {
+							uint32_t alloc_sz = 0u;
+							RenderingDevice::StagingRequiredAction req_act = RenderingDevice::STAGING_REQUIRED_ACTION_NONE;
+							if (device->_staging_buffer_allocate(dsb, copy_bytes, 32u, alloc_off, alloc_sz, req_act, false) == OK &&
+									alloc_sz == copy_bytes) {
+								if (req_act != RenderingDevice::STAGING_REQUIRED_ACTION_NONE) {
+									if (!flush_readback_batch()) {
+										break;
+									}
+									if (device->_staging_buffer_execute_required_action(dsb, req_act) == OK) {
+										staging_ready = true;
+									}
+								} else {
+									staging_ready = true;
+								}
+							}
+						}
+						if (likely(staging_ready)) {
+							auto &state = *readback->state;
+							state.backing_serial = buf->backing_serial;
+							state.offset = uint32_t(decl.byte_offset);
+							state.size = copy_bytes;
+							state.owned_bytes = readback->byte_capacity;
+							bool became_mutable = false;
+							if (unlikely(buf->draw_tracker == nullptr && device->_buffer_make_mutable(buf, src_rid))) {
+								if (!flush_readback_batch()) {
+									break;
+								}
+								became_mutable = true;
+								readback->became_mutable = true;
+								device->draw_graph.add_synchronization();
+							}
+							auto &blk = dsb.blocks.write[dsb.current];
+							auto &cur_frame = device->frames[device->frame];
+							const uint32_t local_idx = cur_frame.download_buffer_copy_regions.size();
+							const RDD::BufferCopyRegion region{ uint32_t(decl.byte_offset), alloc_off, copy_bytes };
+							cur_frame.download_buffer_staging_buffers.push_back(blk.driver_id);
+							cur_frame.download_buffer_copy_regions.push_back(region);
+							blk.fill_amount = alloc_off + copy_bytes;
+							dsb.used = true;
+
+							RenderingDevice::BufferGetDataRequest bgdr;
+							bgdr.buffer = src_rid;
+							bgdr.frame_local_index = local_idx;
+							bgdr.frame_local_count = 1;
+							bgdr.size = copy_bytes;
+							bgdr.result_offset = 0;
+							bgdr.final_segment = true;
+							bgdr.capture = readback;
+							cur_frame.download_buffer_get_data_requests.push_back(bgdr);
+							state.issued += copy_bytes;
+
+							if (buf->draw_tracker) {
+								const uint32_t c_slot = canonical_slot(decl.resource_slot);
+								if (tls_rb_trk_epoch[c_slot] != tls_rb_trk_epoch_cur) {
+									tls_rb_trk_epoch[c_slot] = tls_rb_trk_epoch_cur;
+									tls_rb_batch_trackers.push_back(buf->draw_tracker);
+								}
+							}
+							RDG::RecordedBufferBatchCopy copy;
+							copy.source = buf->driver_id;
+							copy.destination = blk.driver_id;
+							copy.region = region;
+							tls_rb_batch_copies.push_back(copy);
+
+							const uint32_t seg_index = tls_segments.size();
+							tls_segments.push_back({ RDG::RecordHandle(), 0u, copy_bytes });
+							tls_rb_batch_items.push_back({ r_idx, seg_index, became_mutable });
+							continue;
+						}
+					}
+				}
+				if (!flush_readback_batch()) {
+					break;
+				}
 				const uint32_t cap = remaining_graph_room > (rb_rem - 1u)
 						? (remaining_graph_room - (rb_rem - 1u))
 						: 1u;
@@ -3269,7 +4700,6 @@ GDExtensionDeviceSessionResultV1 Registry::production_append_phase_separated_v1(
 					tls_scratch_segs.resize(cap);
 				}
 				BufferUploadSourceSegment *seg_buf = tls_scratch_segs.ptr();
-				auto *readback = &cell.capture;
 				readback->segments = seg_buf;
 				readback->segment_stride = sizeof(BufferUploadSourceSegment);
 				readback->capacity = cap;
@@ -3307,12 +4737,16 @@ GDExtensionDeviceSessionResultV1 Registry::production_append_phase_separated_v1(
 						++win_deferred_readbacks;
 					}
 				} else {
-					commit_limit = r_idx;
+					commit_limit = MIN(commit_limit, r_idx);
+					first_fatal_error = obs.error;
 					if (obs.state == CheckedRecordAppend::State::Unknown) {
 						fatal_unknown = true;
 					}
 					break;
 				}
+			}
+			if (!fatal_unknown) {
+				(void)flush_readback_batch();
 			}
 		}
 
@@ -3327,94 +4761,287 @@ GDExtensionDeviceSessionResultV1 Registry::production_append_phase_separated_v1(
 		r_result->hoisted_uploads += win_hoisted_uploads;
 		r_result->deferred_readbacks += win_deferred_readbacks;
 
-		// Capture graph facts in TRUE GPU execution order (Phase 1 -> Phase 2 -> Phase 3)
+		// Capture graph facts in TRUE GPU execution order (Phase 1 -> Wave-Scheduled Phase 2 -> Phase 3)
 		// so draw_graph RecordHandles remain monotonically ascending per kind (avoiding
 		// graph_handle_index HashMap materialization on every wave).
+		const bool fast_graph_capture_ok = request->frozen &&
+				uint32_t(device->frame) < device->frames.size() &&
+				device->frames[device->frame].qualification_epoch != 0ull;
+		const uint32_t cap_dev_frame = fast_graph_capture_ok ? uint32_t(device->frame) : 0u;
+		const uint64_t cap_dev_epoch = fast_graph_capture_ok ? device->frames[device->frame].qualification_epoch : 0ull;
+		const uint64_t cap_dg_instance = device->draw_graph.graph_instance;
+		const uint64_t cap_dg_frame = uint64_t(device->draw_graph.tracking_frame);
+		const bool cap_lazy_top = request->lazy_top_cells;
+		const bool cap_native_batch_enabled = request->native_batch_enabled;
+		const uint32_t cap_graph_start = request->graph_count;
+		uint32_t cap_fast_captured = 0;
+		bool cap_any_captured = false;
+		const bool can_fuse_commit = !fatal_unknown &&
+				commit_limit == win_end &&
+				!request->source_device_lost &&
+				!request->effects_pending &&
+				(tls_uploads.size() + executed_disp_count + tls_readbacks.size()) == win_count;
+		bool all_fused_committed = can_fuse_commit;
+		auto capture_one_graph_fast = [&](ProductionActionCell &p_act, uint64_t p_ordinal, const CheckedRecordAppend &p_append, const RDG::RecordHandle &p_handle, bool p_preverified) -> Error {
+			if (unlikely(!fast_graph_capture_ok)) {
+				CheckedRecordAppend seg = p_append;
+				seg.handle = p_handle;
+				return production_capture_graph_locked(*request, *device, p_ordinal, seg);
+			}
+			const auto &handle = p_handle;
+			if (likely(p_preverified)) {
+				if (unlikely(!handle.is_valid() ||
+							handle.graph_instance != cap_dg_instance ||
+							handle.graph_frame != cap_dg_frame ||
+							request->graph_count >= request->capacity.graph_memberships ||
+							p_ordinal >= request->action_count || p_act.request != request ||
+							p_act.declaration.action_ordinal != p_ordinal)) {
+					CheckedRecordAppend seg = p_append;
+					seg.handle = p_handle;
+					return production_capture_graph_locked(*request, *device, p_ordinal, seg);
+				}
+			} else if (unlikely(!p_append.operation_bound ||
+							p_append.operation.owner_request_nonce != request->operation.owner_request_nonce ||
+							p_append.operation.library_generation != request->attachment->library_generation ||
+							p_append.operation.record_generation != request->operation.record_generation ||
+							p_append.operation.record_range_begin != request->operation.canonical_begin ||
+							p_append.operation.record_range_end != request->operation.canonical_end ||
+							!handle.is_valid() || request->graph_count >= request->capacity.graph_memberships ||
+							!device->draw_graph.contains_record(handle) ||
+							p_ordinal >= request->action_count || p_act.request != request ||
+							p_act.declaration.action_ordinal != p_ordinal)) {
+				CheckedRecordAppend seg = p_append;
+				seg.handle = p_handle;
+				return production_capture_graph_locked(*request, *device, p_ordinal, seg);
+			}
+			const auto &declaration = p_act.declaration;
+			const uint32_t existing = request->find_graph_by_handle(handle);
+			if (unlikely(existing != UINT32_MAX)) {
+				const auto &old = request->graphs[existing];
+				return old.fact.action_ordinal == p_ordinal &&
+								old.fact.canonical_suboperation == declaration.canonical_suboperation &&
+								old.fact.source_recipe_substep == declaration.source_recipe_substep
+						? OK
+						: ERR_INVALID_DATA;
+			}
+			const uint32_t g = request->graph_count++;
+			auto &cell = request->graphs[g];
+			if (likely(cap_lazy_top)) {
+				cell.init_captured_fast(request, handle, cap_dev_frame, cap_dev_epoch, p_ordinal, declaration.canonical_suboperation, declaration.source_recipe_substep, cap_native_batch_enabled);
+				++request->pending_graph_count;
+			} else {
+				cell.handle = handle;
+				cell.device_frame = cap_dev_frame;
+				cell.device_epoch = cap_dev_epoch;
+				if (!cell.pending) {
+					cell.pending = true;
+					++request->pending_graph_count;
+				}
+				cell.action_next_graph = UINT32_MAX;
+				cell.first_native = UINT32_MAX;
+				cell.last_native = UINT32_MAX;
+				cell.fact.action_ordinal = p_ordinal;
+				cell.fact.canonical_suboperation = declaration.canonical_suboperation;
+				cell.fact.source_recipe_substep = declaration.source_recipe_substep;
+				cell.fact.graph_instance = handle.graph_instance;
+				cell.fact.graph_frame = handle.graph_frame;
+				cell.fact.graph_kind = handle.kind;
+				cell.fact.graph_index = handle.index;
+				cell.fact.graph_offset = handle.offset;
+				cell.fact.command_slot = UINT32_MAX;
+				cell.fact.membership_parent = UINT32_MAX;
+				cell.fact.phase = 1;
+			}
+			if (likely(p_act.first_graph == UINT32_MAX)) {
+				p_act.first_graph = g;
+			} else {
+				request->graphs[p_act.last_graph].action_next_graph = g;
+			}
+			p_act.last_graph = g;
+			request->index_graph_handle(g, handle);
+			++cap_fast_captured;
+			cap_any_captured = true;
+			return OK;
+		};
 		auto capture_action_graphs = [&](uint32_t p_ordinal) {
 			auto &slot_res = tls_exec[p_ordinal - win_begin];
-			if (!slot_res.executed) {
+			if (unlikely(!slot_res.executed)) {
+				all_fused_committed = false;
 				return;
 			}
-			const auto &act = request->actions[p_ordinal];
+			auto &act = request->actions[p_ordinal];
 			slot_res.first_graph = request->graph_count;
 			CheckedRecordAppend &obs = slot_res.observed;
 			for (uint32_t s = 0; s < slot_res.seg_count; ++s) {
-				CheckedRecordAppend seg = obs;
-				seg.handle = tls_segments[slot_res.seg_offset + s].handle;
-				if (production_capture_graph_locked(*request, *device, act.declaration.action_ordinal, seg) != OK) {
+				if (unlikely(capture_one_graph_fast(act, act.declaration.action_ordinal, obs, tls_segments[slot_res.seg_offset + s].handle, slot_res.handle_preverified) != OK)) {
 					obs.state = CheckedRecordAppend::State::Unknown;
 				}
 			}
 			if (slot_res.seg_count == 0u && obs.handle.is_valid() &&
-					production_capture_graph_locked(*request, *device, act.declaration.action_ordinal, obs) != OK) {
+					unlikely(capture_one_graph_fast(act, act.declaration.action_ordinal, obs, obs.handle, slot_res.handle_preverified) != OK)) {
 				obs.state = CheckedRecordAppend::State::Unknown;
 			}
 			slot_res.graph_count = request->graph_count - slot_res.first_graph;
+			if (likely(all_fused_committed)) {
+				if (likely(obs.state == CheckedRecordAppend::State::Appended)) {
+					if (act.declaration.action_kind == GDEXTENSION_PRODUCTION_UPLOAD_V1) {
+						act.recorded_bytes = slot_res.recorded_bytes;
+					}
+					act.original_append = obs;
+				} else {
+					all_fused_committed = false;
+				}
+			}
 		};
-		for (uint32_t u_idx : tls_uploads) {
-			capture_action_graphs(u_idx);
+		for (uint32_t ui = 0; ui < tls_uploads.size(); ++ui) {
+#if defined(__GNUC__) || defined(__clang__)
+			if (ui + 4u < tls_uploads.size()) {
+				const uint32_t pf_ord = tls_uploads[ui + 4u];
+				__builtin_prefetch(&request->actions[pf_ord], 1, 1);
+				__builtin_prefetch(&tls_exec[pf_ord - win_begin], 0, 1);
+			}
+			if (request->graph_count + 4u < request->capacity.graph_memberships) {
+				__builtin_prefetch(&request->graphs[request->graph_count + 4u], 1, 1);
+			}
+#endif
+			capture_action_graphs(tls_uploads[ui]);
 		}
-		for (uint32_t d_idx : tls_dispatches) {
-			capture_action_graphs(d_idx);
+		for (uint32_t k = 0; k < executed_disp_count; ++k) {
+#if defined(__GNUC__) || defined(__clang__)
+			if (k + 4u < executed_disp_count) {
+				const uint32_t pf_ord = tls_sched_dispatches[k + 4u];
+				__builtin_prefetch(&request->actions[pf_ord], 1, 1);
+				__builtin_prefetch(&tls_exec[pf_ord - win_begin], 0, 1);
+			}
+			if (request->graph_count + 4u < request->capacity.graph_memberships) {
+				__builtin_prefetch(&request->graphs[request->graph_count + 4u], 1, 1);
+			}
+#endif
+			capture_action_graphs(tls_sched_dispatches[k]);
 		}
-		for (uint32_t r_idx : tls_readbacks) {
-			capture_action_graphs(r_idx);
+		for (uint32_t ri = 0; ri < tls_readbacks.size(); ++ri) {
+#if defined(__GNUC__) || defined(__clang__)
+			if (ri + 4u < tls_readbacks.size()) {
+				const uint32_t pf_ord = tls_readbacks[ri + 4u];
+				__builtin_prefetch(&request->actions[pf_ord], 1, 1);
+				__builtin_prefetch(&tls_exec[pf_ord - win_begin], 0, 1);
+			}
+			if (request->graph_count + 4u < request->capacity.graph_memberships) {
+				__builtin_prefetch(&request->graphs[request->graph_count + 4u], 1, 1);
+			}
+#endif
+			capture_action_graphs(tls_readbacks[ri]);
+		}
+		if (likely(cap_fast_captured > 0u)) {
+			request->revision += uint64_t(cap_fast_captured);
+		}
+		if (likely(cap_lazy_top && request->graph_count > cap_graph_start)) {
+			if (request->graph_count > request->graphs_touched_hwm) {
+				request->graphs_touched_hwm = request->graph_count;
+			}
+			if (request->attachment && request->attachment->graphs) {
+				const uint32_t first_idx = uint32_t(&request->graphs[cap_graph_start] - request->attachment->graphs);
+				const uint32_t last_idx = uint32_t(&request->graphs[request->graph_count - 1u] - request->attachment->graphs);
+				if (last_idx >= request->attachment->graphs_hwm) {
+					const uint64_t reclaim_lo = MAX(uint64_t(first_idx), uint64_t(request->attachment->graphs_hwm));
+					request->attachment->graphs_reclaim_top_lwm = MIN(request->attachment->graphs_reclaim_top_lwm, reclaim_lo);
+				}
+			}
+		}
+		if (cap_any_captured) {
+			production_append_effect_enter_locked(*request);
+			device->frames_pending_resources_for_processing = uint32_t(device->frames.size());
+		}
+
+		// If a wave-reordered failure left an earlier ordinal unexecuted, clamp commit_limit so
+		// request->next_action never skips past an unexecuted ordinal.
+		if (unlikely(fatal_unknown || commit_limit < win_end)) {
+			for (uint32_t k = 0; k < win_count; ++k) {
+				if (!tls_exec[k].executed) {
+					commit_limit = MIN(commit_limit, win_begin + k);
+					break;
+				}
+			}
 		}
 
 		// Commit action state in STRICT MONOTONIC ORDINAL ORDER [win_begin .. win_end).
+		// When all_fused_committed holds, every action in [win_begin .. win_end) was already
+		// committed inline while hot in L1D during capture_action_graphs, eliminating the
+		// second 3 MB sweep over ProductionActionCell.
 		bool stopped = false;
 		Error stop_error = OK;
-		bool have_last_append = false;
-		uint32_t last_append_ordinal = 0;
-		uint32_t last_append_first_graph = 0;
-		uint32_t last_append_graph_count = 0;
-		CheckedRecordAppend last_append_obs{};
-		for (uint32_t k = 0; k < win_count; ++k) {
-			const uint32_t ordinal = win_begin + k;
-			auto &slot_res = tls_exec[k];
-			if (!slot_res.executed) {
-				continue;
+		if (likely(all_fused_committed)) {
+			request->revision += uint64_t(win_count);
+			request->next_action += win_count;
+			r_result->actions_appended += win_count;
+			production_physical_frame->append_calls += win_count;
+			if (likely(win_count > 0u)) {
+				const auto &last_res = tls_exec[win_count - 1u];
+				update_control_append(win_end - 1u, last_res.first_graph, last_res.graph_count, last_res.observed);
 			}
-			auto &act = request->actions[ordinal];
-			CheckedRecordAppend obs = slot_res.observed;
-			if (act.declaration.action_kind == GDEXTENSION_PRODUCTION_UPLOAD_V1) {
-				act.recorded_bytes = slot_res.recorded_bytes;
+		} else {
+			bool have_last_append = false;
+			uint32_t last_append_k = 0;
+			uint32_t commit_revisions = 0;
+			uint32_t commit_appended = 0;
+			uint32_t commit_append_calls = 0;
+			ProductionActionCell *actions_ptr = request->actions;
+			BatchActionExec *commit_exec_ptr = tls_exec.ptr();
+			for (uint32_t k = 0; k < win_count; ++k) {
+#if defined(__GNUC__) || defined(__clang__)
+				if (k + 4u < win_count) {
+					__builtin_prefetch(&actions_ptr[win_begin + k + 4u], 1, 1);
+					__builtin_prefetch(&commit_exec_ptr[k + 4u], 0, 1);
+				}
+#endif
+				const uint32_t ordinal = win_begin + k;
+				auto &slot_res = commit_exec_ptr[k];
+				if (unlikely(!slot_res.executed)) {
+					if (!stopped) {
+						stopped = true;
+						stop_error = first_fatal_error != OK ? first_fatal_error : FAILED;
+					}
+					continue;
+				}
+				auto &act = actions_ptr[ordinal];
+				CheckedRecordAppend &obs = slot_res.observed;
+				if (act.declaration.action_kind == GDEXTENSION_PRODUCTION_UPLOAD_V1) {
+					act.recorded_bytes = slot_res.recorded_bytes;
+				}
+				if (unlikely(obs.state == CheckedRecordAppend::State::KnownPrefix && act.declaration.action_kind != GDEXTENSION_PRODUCTION_UPLOAD_V1)) {
+					request->cancelled = true;
+				}
+				if (unlikely(request->source_device_lost || obs.state == CheckedRecordAppend::State::Unknown)) {
+					request->effects_pending = true;
+					obs.state = CheckedRecordAppend::State::Unknown;
+				}
+				act.original_append = obs;
+				++commit_revisions;
+				if (likely(!stopped && ordinal < commit_limit && obs.state == CheckedRecordAppend::State::Appended && !request->effects_pending)) {
+					++commit_appended;
+					++commit_append_calls;
+					have_last_append = true;
+					last_append_k = k;
+				} else if (!stopped) {
+					++commit_append_calls;
+					have_last_append = true;
+					last_append_k = k;
+					stopped = true;
+					stop_error = obs.error;
+				} else {
+					// Extra action that was hoisted onto RD before an earlier failure:
+					// its graph facts were captured above; mark effects_pending so disposal stays exact.
+					request->effects_pending = true;
+				}
 			}
-			if (obs.state == CheckedRecordAppend::State::KnownPrefix && act.declaration.action_kind != GDEXTENSION_PRODUCTION_UPLOAD_V1) {
-				request->cancelled = true;
+			request->revision += uint64_t(commit_revisions);
+			request->next_action += commit_appended;
+			r_result->actions_appended += commit_appended;
+			production_physical_frame->append_calls += commit_append_calls;
+			if (have_last_append) {
+				const auto &last_res = commit_exec_ptr[last_append_k];
+				update_control_append(win_begin + last_append_k, last_res.first_graph, last_res.graph_count, last_res.observed);
 			}
-			if (request->source_device_lost || obs.state == CheckedRecordAppend::State::Unknown) {
-				request->effects_pending = true;
-				obs.state = CheckedRecordAppend::State::Unknown;
-			}
-			act.original_append = obs;
-			++request->revision;
-			if (!stopped && ordinal < commit_limit && obs.state == CheckedRecordAppend::State::Appended && !request->effects_pending) {
-				++request->next_action;
-				++r_result->actions_appended;
-				++production_physical_frame->append_calls;
-				have_last_append = true;
-				last_append_ordinal = ordinal;
-				last_append_first_graph = slot_res.first_graph;
-				last_append_graph_count = slot_res.graph_count;
-				last_append_obs = obs;
-			} else if (!stopped) {
-				++production_physical_frame->append_calls;
-				have_last_append = true;
-				last_append_ordinal = ordinal;
-				last_append_first_graph = slot_res.first_graph;
-				last_append_graph_count = slot_res.graph_count;
-				last_append_obs = obs;
-				stopped = true;
-				stop_error = obs.error;
-			} else {
-				// Extra action that was hoisted onto RD before an earlier failure:
-				// its graph facts were captured above; mark effects_pending so disposal stays exact.
-				request->effects_pending = true;
-			}
-		}
-		if (have_last_append) {
-			update_control_append(last_append_ordinal, last_append_first_graph, last_append_graph_count, last_append_obs);
 		}
 
 		if (stopped) {

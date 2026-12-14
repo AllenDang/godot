@@ -53,12 +53,14 @@ class Registry;
 struct QualificationTicket;
 struct QualificationResource;
 class ProductionResourceUse;
+struct ProductionBatchPrepCache;
 // One exact object return cell within an original Registry child. This is not
 // a completion source: only the original RD queue and driver-free return write
 // it. Its parent retains it through the owner's later acknowledgment.
 class QualificationPhysicalReturn {
 	friend class Registry;
 	friend class ProductionResourceUse;
+	friend struct ProductionBatchPrepCache;
 	friend struct QualificationTicket;
 	struct QualificationResource;
 	friend class ::RenderingDevice;

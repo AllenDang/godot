@@ -513,6 +513,12 @@ RDD::BufferID RenderingDeviceDriverMetal::buffer_create(uint64_t p_size, BitFiel
 	}
 	*static_cast<MetalBuffer *>(buf_info) = buffer;
 	buf_info->logical_size = original_size;
+	buf_info->gpu_address = 0;
+	if (device_properties && device_properties->features.supports_gpu_address) {
+		if (__builtin_available(macOS 13.0, iOS 16.0, tvOS 16.0, *)) {
+			buf_info->gpu_address = buffer.buffer.get()->gpuAddress();
+		}
+	}
 
 	return BufferID(buf_info);
 }
@@ -583,7 +589,7 @@ uint64_t RenderingDeviceDriverMetal::buffer_get_dynamic_offsets(Span<BufferID> p
 uint64_t RenderingDeviceDriverMetal::buffer_get_device_address(BufferID p_buffer) {
 	if (__builtin_available(iOS 16.0, macOS 13.0, *)) {
 		const BufferInfo *buf_info = (const BufferInfo *)p_buffer.id;
-		return buf_info->buffer.get()->gpuAddress();
+		return buf_info->gpu_address ? buf_info->gpu_address : buf_info->buffer.get()->gpuAddress();
 	} else {
 #if DEV_ENABLED
 		WARN_PRINT_ONCE("buffer_get_device_address is not supported on this OS version.");
@@ -2709,6 +2715,11 @@ void RenderingDeviceDriverMetal::command_copy_buffer(CommandBufferID p_cmd_buffe
 	cmd->copy_buffer(p_src_buffer, p_dst_buffer, p_regions);
 }
 
+void RenderingDeviceDriverMetal::command_copy_buffer_batch(CommandBufferID p_cmd_buffer, VectorView<BufferBatchCopy> p_copies) {
+	MDCommandBufferBase *cmd = (MDCommandBufferBase *)(p_cmd_buffer.id);
+	cmd->copy_buffer_batch(p_copies);
+}
+
 void RenderingDeviceDriverMetal::command_copy_texture(CommandBufferID p_cmd_buffer, TextureID p_src_texture, TextureLayout p_src_texture_layout, TextureID p_dst_texture, TextureLayout p_dst_texture_layout, VectorView<TextureCopyRegion> p_regions) {
 	MDCommandBufferBase *cmd = (MDCommandBufferBase *)(p_cmd_buffer.id);
 	cmd->copy_texture(p_src_texture, p_dst_texture, p_regions);
@@ -4809,7 +4820,16 @@ bool RenderingDeviceDriverMetal::_sweep_warm_lazy_libraries(uint32_t p_frames_dr
 	}
 
 	uint32_t released_count = 0;
-	if (!to_evict.is_empty() || !temp_refs.is_empty()) {
+	bool need_autorelease_pool = !to_evict.is_empty();
+	if (!need_autorelease_pool && !temp_refs.is_empty()) {
+		for (const std::shared_ptr<MDLibrary> &ref : temp_refs) {
+			if (ref.use_count() == 1) {
+				need_autorelease_pool = true;
+				break;
+			}
+		}
+	}
+	if (need_autorelease_pool) {
 		NS::SharedPtr<NS::AutoreleasePool> pool = NS::TransferPtr(NS::AutoreleasePool::alloc()->init());
 		for (const WarmLazyLibraryEvict &evict : to_evict) {
 			if (!evict.library) {
@@ -4833,6 +4853,8 @@ bool RenderingDeviceDriverMetal::_sweep_warm_lazy_libraries(uint32_t p_frames_dr
 			}
 		}
 		to_evict.clear();
+		temp_refs.clear();
+	} else {
 		temp_refs.clear();
 	}
 	return released_count > 0;
@@ -6533,6 +6555,8 @@ uint64_t RenderingDeviceDriverMetal::api_trait_get(ApiTrait p_trait) {
 			return false;
 		case API_TRAIT_COALESCE_COMPUTE_PASSES:
 			return sync_mode == Barriers;
+		case API_TRAIT_LEVEL_FENCE_SYNCHRONIZATION:
+			return sync_mode == Barriers;
 		default:
 			return RenderingDeviceDriver::api_trait_get(p_trait);
 	}
@@ -6709,14 +6733,6 @@ RenderingDeviceDriverMetal::RenderingDeviceDriverMetal(RenderingContextDriverMet
 }
 
 RenderingDeviceDriverMetal::~RenderingDeviceDriverMetal() {
-	const bool exit_trace = []() noexcept {
-		const char *v = ::getenv("ANGE_BOOT_TRACE");
-		return v != nullptr && v[0] != '\0' && v[0] != '0';
-	}();
-	const auto clk_us = []() noexcept -> uint64_t {
-		return OS::get_singleton() ? OS::get_singleton()->get_ticks_usec() : 0u;
-	};
-	const uint64_t t_d0 = exit_trace ? clk_us() : 0u;
 	_unregister_local_driver();
 	archive_tearing_down.store(true, std::memory_order_release);
 #if TARGET_OS_OSX
@@ -6726,7 +6742,6 @@ RenderingDeviceDriverMetal::~RenderingDeviceDriverMetal() {
 		_air_compile_group = nullptr;
 	}
 #endif
-	const uint64_t t_d1 = exit_trace ? clk_us() : 0u;
 	{
 		LocalVector<std::shared_ptr<MDLibrary>> dropped_prewarm;
 		{
@@ -6753,25 +6768,24 @@ RenderingDeviceDriverMetal::~RenderingDeviceDriverMetal() {
 		dispatch_release(_async_prewarm_group);
 		_async_prewarm_group = nullptr;
 	}
-	const uint64_t t_d2 = exit_trace ? clk_us() : 0u;
 	{
 		MutexLock lock(pipeline_state_cache_mutex);
 		{
 			NS::SharedPtr<NS::AutoreleasePool> pool = NS::TransferPtr(NS::AutoreleasePool::alloc()->init());
 			render_pso_cache.clear();
 			compute_pso_cache.clear();
+			scatter_copy_pipeline_raw.store(nullptr, std::memory_order_release);
+			scatter_copy_pipeline.reset();
 		}
 		compute_pso_keys_by_library.clear();
 		compute_shader_owners_by_library.clear();
 	}
 	_sweep_warm_lazy_libraries(0, true);
-	const uint64_t t_d3 = exit_trace ? clk_us() : 0u;
 	{
 		NS::SharedPtr<NS::AutoreleasePool> pool = NS::TransferPtr(NS::AutoreleasePool::alloc()->init());
 		pipeline_cache_free();
 		drain_completion_records();
 	}
-	const uint64_t t_d4 = exit_trace ? clk_us() : 0u;
 	{
 		LocalVector<ShaderCacheEntry *> shader_entries;
 		{
@@ -6817,13 +6831,6 @@ RenderingDeviceDriverMetal::~RenderingDeviceDriverMetal() {
 			allocator = nullptr;
 		}
 	}
-	if (exit_trace) {
-		const uint64_t t_d5 = clk_us();
-		::fprintf(stdout, "[BOOT_TRACE] phase=metal_dtor_breakdown air_wait_ms=%.1f prewarm_ms=%.1f pso_clear_ms=%.1f cache_free_ms=%.1f alloc_free_ms=%.1f total_ms=%.1f\n",
-				double(t_d1 - t_d0) * 1e-3, double(t_d2 - t_d1) * 1e-3, double(t_d3 - t_d2) * 1e-3,
-				double(t_d4 - t_d3) * 1e-3, double(t_d5 - t_d4) * 1e-3, double(t_d5 - t_d0) * 1e-3);
-		::fflush(stdout);
-	}
 }
 
 #pragma mark - Initialization
@@ -6850,6 +6857,79 @@ void RenderingDeviceDriverMetal::encode_imported_resources(MTL::ComputeCommandEn
 	if (!imported_textures.is_empty()) {
 		p_enc->useResources((const MTL::Resource *const *)imported_textures.ptr(), imported_textures.size(), MTL::ResourceUsageRead);
 	}
+}
+
+MTL::ComputePipelineState *RenderingDeviceDriverMetal::get_scatter_copy_pipeline() {
+	MTL::ComputePipelineState *cached = scatter_copy_pipeline_raw.load(std::memory_order_acquire);
+	if (likely(cached != nullptr)) {
+		return cached;
+	}
+	if (scatter_copy_pipeline_attempted.load(std::memory_order_acquire)) {
+		return nullptr;
+	}
+	MutexLock lock(scatter_copy_pipeline_mutex);
+	cached = scatter_copy_pipeline_raw.load(std::memory_order_relaxed);
+	if (cached != nullptr || scatter_copy_pipeline_attempted.load(std::memory_order_relaxed)) {
+		return cached;
+	}
+	scatter_copy_pipeline_attempted.store(true, std::memory_order_release);
+	if (device == nullptr || device_properties == nullptr || !device_properties->features.supports_gpu_address) {
+		return nullptr;
+	}
+	NS::SharedPtr<NS::AutoreleasePool> pool = NS::TransferPtr(NS::AutoreleasePool::alloc()->init());
+	static constexpr const char *SCATTER_COPY_MSL = R"(
+#include <metal_stdlib>
+using namespace metal;
+
+struct ScatterCopyDesc {
+	device const uchar *src;
+	device uchar *dst;
+	uint size_bytes;
+	uint aligned4;
+};
+
+kernel void scatter_copy_batch(
+		device const ScatterCopyDesc *descs [[buffer(0)]],
+		constant uint &desc_count [[buffer(1)]],
+		uint gid [[thread_position_in_grid]]) {
+	if (gid >= desc_count) {
+		return;
+	}
+	const ScatterCopyDesc d = descs[gid];
+	const uint n = d.size_bytes;
+	if (d.aligned4 != 0u) {
+		device const uint *s4 = reinterpret_cast<device const uint *>(d.src);
+		device uint *d4 = reinterpret_cast<device uint *>(d.dst);
+		const uint words = n >> 2;
+		for (uint i = 0; i < words; ++i) {
+			d4[i] = s4[i];
+		}
+	} else {
+		device const uchar *sb = d.src;
+		device uchar *db = d.dst;
+		for (uint i = 0; i < n; ++i) {
+			db[i] = sb[i];
+		}
+	}
+}
+)";
+	NS::Error *err = nullptr;
+	NS::SharedPtr<MTL::CompileOptions> options = NS::TransferPtr(MTL::CompileOptions::alloc()->init());
+	NS::SharedPtr<MTL::Library> lib = NS::TransferPtr(device->newLibrary(NS::String::string(SCATTER_COPY_MSL, NS::UTF8StringEncoding), options.get(), &err));
+	if (!lib || err != nullptr) {
+		return nullptr;
+	}
+	NS::SharedPtr<MTL::Function> fn = NS::TransferPtr(lib->newFunction(MTLSTR("scatter_copy_batch")));
+	if (!fn) {
+		return nullptr;
+	}
+	NS::SharedPtr<MTL::ComputePipelineState> pso = NS::TransferPtr(device->newComputePipelineState(fn.get(), &err));
+	if (!pso || err != nullptr) {
+		return nullptr;
+	}
+	scatter_copy_pipeline = pso;
+	scatter_copy_pipeline_raw.store(scatter_copy_pipeline.get(), std::memory_order_release);
+	return scatter_copy_pipeline.get();
 }
 
 void RenderingDeviceDriverMetal::_check_capabilities() {
@@ -6983,6 +7063,10 @@ Error RenderingDeviceDriverMetal::_initialize(uint32_t p_device_index, uint32_t 
 
 	if (is_local_rendering_device()) {
 		_register_local_driver();
+	} else if (sync_mode == Barriers && device_properties && device_properties->features.supports_gpu_address) {
+		// Prewarm the scatter-copy compute pipeline at RD initialization so the
+		// first batched copy_buffer_batch() submission pays 0 ms MSL compile cost.
+		(void)get_scatter_copy_pipeline();
 	}
 
 	return OK;

@@ -176,26 +176,107 @@ Error Registry::production_incoming_readbacks_validate_locked(const ProductionRe
 	return OK;
 }
 
-Error Registry::production_dispatch_closure_locked(const ProductionRequest &request, RenderingDevice &rd, const ProductionActionCell &action, const GDExtensionProductionDispatchV2 &dispatch, bool *r_static_ok) const {
+Error Registry::production_dispatch_closure_locked(const ProductionRequest &request, RenderingDevice &rd, const ProductionActionCell &action, const GDExtensionProductionDispatchV2 &dispatch, bool *r_static_ok, ProductionBatchPrepCache *p_batch_cache) const {
+	static_assert(ProductionBatchPrepCache::MAX_SETS == RenderingDevice::MAX_UNIFORM_SETS, "ProductionBatchPrepCache::MAX_SETS must match RenderingDevice::MAX_UNIFORM_SETS");
 	if (dispatch.unit_slot >= request.resource_count || dispatch.first_set_slot > request.resource_count || dispatch.set_count > request.resource_count - dispatch.first_set_slot || dispatch.set_count > RenderingDevice::MAX_UNIFORM_SETS) {
 		return ERR_INVALID_DATA;
 	}
-	const auto &unit = request.resources[dispatch.unit_slot];
-	const auto *pipeline = rd.compute_pipeline_owner.get_or_null(unit.primary);
-	const auto *shader = rd.shader_owner.get_or_null(unit.secondary);
-	if (!unit.imported || !pipeline || !shader || !pipeline->driver_id || !pipeline->shader_driver_id || pipeline->shader != unit.secondary || pipeline->push_constant_size != dispatch.push_bytes || pipeline->set_formats.size() != dispatch.set_count || shader->uniform_sets.size() != dispatch.set_count) {
-		return ERR_INVALID_DATA;
+	ProductionBatchPrepCache::PipeSummary *pipe_cache = nullptr;
+	RID pipeline_shader_rid;
+	const uint32_t *pipeline_set_formats = nullptr;
+	const RenderingDevice::Shader *shader = nullptr;
+	bool static_ok = false;
+	if (likely(p_batch_cache != nullptr)) {
+		bool cached_unit_retiring = false;
+		pipe_cache = p_batch_cache->find_unit_pipe(dispatch.unit_slot, cached_unit_retiring);
+		if (likely(pipe_cache != nullptr)) {
+			if (unlikely(pipe_cache->push_constant_size != dispatch.push_bytes || pipe_cache->set_count != dispatch.set_count)) {
+				return ERR_INVALID_DATA;
+			}
+			pipeline_shader_rid = RID::from_uint64(pipe_cache->shader_rid);
+			pipeline_set_formats = pipe_cache->set_formats;
+			shader = static_cast<const RenderingDevice::Shader *>(pipe_cache->shader_ptr);
+			static_ok = !cached_unit_retiring;
+		}
+	}
+	if (!pipe_cache) {
+		const auto &unit = request.resources[dispatch.unit_slot];
+		if (p_batch_cache && unit.imported && !unit.primary.is_null() && !unit.secondary.is_null()) {
+			pipe_cache = p_batch_cache->find_pipe(unit.primary.get_id(), unit.secondary.get_id());
+		}
+		if (pipe_cache) {
+			if (unlikely(pipe_cache->push_constant_size != dispatch.push_bytes || pipe_cache->set_count != dispatch.set_count)) {
+				return ERR_INVALID_DATA;
+			}
+			pipeline_shader_rid = RID::from_uint64(pipe_cache->shader_rid);
+			pipeline_set_formats = pipe_cache->set_formats;
+			shader = static_cast<const RenderingDevice::Shader *>(pipe_cache->shader_ptr);
+			static_ok = !unit.retiring;
+			if (dispatch.set_count <= ProductionBatchPrepCache::MAX_SETS) {
+				p_batch_cache->record_unit_pipe(dispatch.unit_slot, pipe_cache, unit.retiring);
+			}
+		} else {
+			const auto *pipeline = rd.compute_pipeline_owner.get_or_null(unit.primary);
+			shader = rd.shader_owner.get_or_null(unit.secondary);
+			if (!unit.imported || !pipeline || !shader || !pipeline->driver_id || !pipeline->shader_driver_id || pipeline->shader != unit.secondary || pipeline->push_constant_size != dispatch.push_bytes || pipeline->set_formats.size() != dispatch.set_count || shader->uniform_sets.size() != dispatch.set_count) {
+				return ERR_INVALID_DATA;
+			}
+			pipeline_shader_rid = pipeline->shader;
+			pipeline_set_formats = pipeline->set_formats.ptr();
+			static_ok = !unit.retiring;
+			if (p_batch_cache && dispatch.set_count <= ProductionBatchPrepCache::MAX_SETS) {
+				auto &pc = p_batch_cache->slot_pipe(unit.primary.get_id(), unit.secondary.get_id());
+				pc.epoch = p_batch_cache->pipe_cache_epoch;
+				pc.pipe_rid = unit.primary.get_id();
+				pc.shader_rid = pipeline->shader.get_id();
+				pc.push_constant_size = pipeline->push_constant_size;
+				pc.set_count = dispatch.set_count;
+				pc.shader_ptr = shader;
+				pc.set_masks_built_bits = 0u;
+				for (uint32_t si = 0; si < dispatch.set_count; ++si) {
+					pc.set_formats[si] = pipeline->set_formats[si];
+					pc.set_uniform_counts[si] = uint32_t(shader->uniform_sets[si].size());
+				}
+				pipe_cache = &pc;
+				pipeline_set_formats = pc.set_formats;
+				p_batch_cache->record_unit_pipe(dispatch.unit_slot, pipe_cache, unit.retiring);
+			}
+		}
 	}
 	const auto &declaration = action.declaration;
 	if (declaration.first_use > request.use_count || declaration.use_count > request.use_count - declaration.first_use) {
 		return ERR_INVALID_DATA;
 	}
-	bool static_ok = !unit.retiring;
-	auto has_qual_dep = [](const LocalVector<QualificationPhysicalReturn *> &p_deps, const QualificationPhysicalReturn *p_phys, uint32_t p_hint) -> bool {
+	auto has_qual_dep = [](const LocalVector<QualificationPhysicalReturn *> &p_deps, const QualificationPhysicalReturn *p_phys, uint32_t p_hint, uint32_t *p_cursor = nullptr) -> bool {
 		const uint32_t n = p_deps.size();
 		const QualificationPhysicalReturn *const *ptr = p_deps.ptr();
-		if (p_hint < n && ptr[p_hint] == p_phys) {
+		if (p_cursor && *p_cursor < n && ptr[*p_cursor] == p_phys) {
+			++(*p_cursor);
 			return true;
+		}
+		if (p_hint < n && ptr[p_hint] == p_phys) {
+			if (p_cursor) {
+				*p_cursor = p_hint + 1u;
+			}
+			return true;
+		}
+		if (p_cursor) {
+			const uint32_t cur = *p_cursor;
+			if (cur > 0u && cur - 1u < n && ptr[cur - 1u] == p_phys) {
+				return true;
+			}
+			for (uint32_t k = cur; k < n; ++k) {
+				if (ptr[k] == p_phys) {
+					*p_cursor = k + 1u;
+					return true;
+				}
+			}
+			for (uint32_t k = 0; k < MIN(cur, n); ++k) {
+				if (ptr[k] == p_phys) {
+					return true;
+				}
+			}
+			return false;
 		}
 		for (uint32_t k = 0; k < n; ++k) {
 			if (ptr[k] == p_phys) {
@@ -250,43 +331,97 @@ Error Registry::production_dispatch_closure_locked(const ProductionRequest &requ
 		uint32_t access;
 		uint8_t covered;
 	};
-	uint32_t storage_use_slots_stack[64];
 	StorageUseInfo storage_use_info_stack[64];
-	LocalVector<uint32_t> storage_use_slots_heap;
+	uint32_t storage_use_next_stack[64];
 	LocalVector<StorageUseInfo> storage_use_info_heap;
-	uint32_t *storage_use_slots = storage_use_slots_stack;
+	LocalVector<uint32_t> storage_use_next_heap;
 	StorageUseInfo *storage_use_info = storage_use_info_stack;
+	uint32_t *storage_use_next = storage_use_next_stack;
 	if (unlikely(declaration.use_count > 64u)) {
-		storage_use_slots_heap.resize(declaration.use_count);
-		storage_use_info_heap.resize(declaration.use_count);
-		storage_use_slots = storage_use_slots_heap.ptr();
+		storage_use_info_heap.resize_uninitialized(declaration.use_count);
+		storage_use_next_heap.resize_uninitialized(declaration.use_count);
 		storage_use_info = storage_use_info_heap.ptr();
+		storage_use_next = storage_use_next_heap.ptr();
 	}
+	struct UseSlotEntry {
+		uint32_t epoch = 0u;
+		uint32_t head = UINT32_MAX;
+	};
+	static thread_local LocalVector<UseSlotEntry> tls_use_slots;
+	static thread_local uint32_t tls_use_epoch = 0u;
+	if (unlikely(tls_use_slots.size() < request.resource_count)) {
+		const uint32_t prev_sz = tls_use_slots.size();
+		tls_use_slots.resize(request.resource_count);
+		for (uint32_t k = prev_sz; k < request.resource_count; ++k) {
+			tls_use_slots[k] = { 0u, UINT32_MAX };
+		}
+	}
+	if (++tls_use_epoch == 0u) {
+		for (uint32_t k = 0; k < tls_use_slots.size(); ++k) {
+			tls_use_slots[k].epoch = 0u;
+		}
+		tls_use_epoch = 1u;
+	}
+	const uint32_t cur_use_epoch = tls_use_epoch;
+	UseSlotEntry *use_slots_ptr = tls_use_slots.ptr();
+	const bool fast_batch_slots = p_batch_cache != nullptr && !p_batch_cache->slots_survived_unlock;
+	const ProductionBatchPrepCache::SlotSummary *batch_slot_ptr = fast_batch_slots ? p_batch_cache->slots.ptr() : nullptr;
+	const uint8_t *batch_storage_bits_ptr = fast_batch_slots ? p_batch_cache->slot_storage_bits.ptr() : nullptr;
+	const uint32_t batch_slot_count = fast_batch_slots ? p_batch_cache->slots.size() : 0u;
+	const uint32_t batch_slot_epoch = fast_batch_slots ? p_batch_cache->slot_epoch : 0u;
 	uint32_t storage_use_count = 0;
+	const ProductionUseCell *action_uses = request.uses + declaration.first_use;
 	for (uint32_t u = 0; u < declaration.use_count; ++u) {
-		const auto &use = request.uses[declaration.first_use + u].declaration;
+#if defined(__GNUC__) || defined(__clang__)
+		if (u + 4u < declaration.use_count) {
+			__builtin_prefetch(&action_uses[u + 4u].declaration, 0, 1);
+		}
+#endif
+		const auto &use = action_uses[u].declaration;
 		if (unlikely(use.resource_slot >= request.resource_count)) {
 			return ERR_INVALID_DATA;
 		}
-		if (request.resources[use.resource_slot].declaration.resource_kind != GDEXTENSION_PRODUCTION_STORAGE_V1) {
+		bool is_storage = false;
+		if (likely(fast_batch_slots && use.resource_slot < batch_slot_count)) {
+			if (likely(batch_storage_bits_ptr[use.resource_slot] != 0u)) {
+				is_storage = true;
+			} else {
+				const auto &s = batch_slot_ptr[use.resource_slot];
+				is_storage = (s.epoch == batch_slot_epoch)
+						? false
+						: (request.resources[use.resource_slot].declaration.resource_kind == GDEXTENSION_PRODUCTION_STORAGE_V1);
+			}
+		} else {
+			is_storage = (p_batch_cache && p_batch_cache->get_retained_storage(use.resource_slot) != nullptr) ||
+					request.resources[use.resource_slot].declaration.resource_kind == GDEXTENSION_PRODUCTION_STORAGE_V1;
+		}
+		if (!is_storage) {
 			continue;
 		}
-		storage_use_slots[storage_use_count] = use.resource_slot;
-		storage_use_info[storage_use_count] = { use.byte_offset, use.byte_size, use.access, 0u };
-		++storage_use_count;
+		const uint32_t idx = storage_use_count++;
+		storage_use_info[idx] = { use.byte_offset, use.byte_size, use.access, 0u };
+		auto &use_slot = use_slots_ptr[use.resource_slot];
+		if (use_slot.epoch != cur_use_epoch) {
+			use_slot.epoch = cur_use_epoch;
+			storage_use_next[idx] = UINT32_MAX;
+		} else {
+			storage_use_next[idx] = use_slot.head;
+		}
+		use_slot.head = idx;
 	}
 	uint32_t uncovered_uses = storage_use_count;
 	auto match_binding_uses = [&](const GDExtensionProductionSetBindingV1 &p_binding, bool p_storage_writable) -> bool {
 		// Binding spans are physical windows; sealed uses are logical accesses.
 		// A writable alias's use must not be imposed on a readonly alias.
-		bool covered = false;
 		const uint32_t target_slot = p_binding.resource_slot;
+		const auto &use_slot = use_slots_ptr[target_slot];
+		if (use_slot.epoch != cur_use_epoch) {
+			return false;
+		}
+		bool covered = false;
 		const uint64_t bind_off = p_binding.offset;
 		const uint64_t bind_bytes = p_binding.bytes;
-		for (uint32_t u = 0; u < storage_use_count; ++u) {
-			if (storage_use_slots[u] != target_slot) {
-				continue;
-			}
+		for (uint32_t u = use_slot.head; u != UINT32_MAX; u = storage_use_next[u]) {
 			auto &info = storage_use_info[u];
 			if (covered && info.covered) {
 				continue;
@@ -307,9 +442,78 @@ Error Registry::production_dispatch_closure_locked(const ProductionRequest &requ
 		return covered;
 	};
 	for (uint32_t i = 0; i < dispatch.set_count; ++i) {
-		const auto &slot = request.resources[dispatch.first_set_slot + i];
-		const auto *set = rd.uniform_set_owner.get_or_null(slot.primary);
-		if (slot.scene_depth_set1 || slot.curve_lut_set1 || slot.record_ring_set1) {
+		const uint32_t set_slot_idx = dispatch.first_set_slot + i;
+		const ProductionBatchPrepCache::VerifiedSetSummary *fast_vs =
+				p_batch_cache ? p_batch_cache->get_verified_persistent_set_fast(set_slot_idx) : nullptr;
+		if (likely(fast_vs != nullptr)) {
+			const uint32_t expected_uniform_count = pipe_cache ? pipe_cache->set_uniform_counts[i] : uint32_t(shader->uniform_sets[i].size());
+			if (unlikely(fast_vs->cached_shader_rid != pipeline_shader_rid.get_id() ||
+						fast_vs->cached_set_format != pipeline_set_formats[i] ||
+						fast_vs->imported_unit_slot != dispatch.unit_slot ||
+						fast_vs->shader_set != i ||
+						fast_vs->batch_binding_count != expected_uniform_count ||
+						fast_vs->first_binding > request.capacity.resource_uses ||
+						fast_vs->batch_binding_count > request.capacity.resource_uses - fast_vs->first_binding ||
+						fast_vs->batch_bindings == nullptr)) {
+				return ERR_INVALID_DATA;
+			}
+			uint64_t set_writable_mask = 0;
+			uint64_t set_storage_mask = 0;
+			uint64_t set_storage_writable_mask = 0;
+			if (expected_uniform_count > 0u) {
+				if (likely(pipe_cache && (pipe_cache->set_masks_built_bits & (1u << i)) != 0u)) {
+					set_writable_mask = pipe_cache->writable_masks[i];
+					set_storage_mask = pipe_cache->storage_masks[i];
+					set_storage_writable_mask = pipe_cache->storage_writable_masks[i];
+				} else {
+					build_set_masks(shader->uniform_sets[i], set_writable_mask, set_storage_mask, set_storage_writable_mask);
+					if (pipe_cache) {
+						pipe_cache->writable_masks[i] = set_writable_mask;
+						pipe_cache->storage_masks[i] = set_storage_mask;
+						pipe_cache->storage_writable_masks[i] = set_storage_writable_mask;
+						pipe_cache->set_masks_built_bits |= uint16_t(1u << i);
+					}
+				}
+			}
+			const GDExtensionProductionSetBindingV1 *compact_bindings = fast_vs->batch_bindings;
+			for (uint32_t b = 0; b < expected_uniform_count; ++b) {
+				const auto &binding = compact_bindings[b];
+				bool any_writable = false;
+				bool has_storage_uniform = false;
+				bool storage_writable = false;
+				lookup_set_uniform(shader->uniform_sets[i], set_writable_mask, set_storage_mask, set_storage_writable_mask, binding.binding, any_writable, has_storage_uniform, storage_writable);
+				if (unlikely(!has_storage_uniform || !match_binding_uses(binding, storage_writable))) {
+					return ERR_INVALID_DATA;
+				}
+			}
+			continue;
+		}
+		const auto &slot = request.resources[set_slot_idx];
+		const bool special_set1 = slot.scene_depth_set1 || slot.curve_lut_set1 || slot.record_ring_set1;
+		const ProductionBatchPrepCache::VerifiedSetSummary *verified_set_summary =
+				(!special_set1 && slot.cached_persistent_set && p_batch_cache != nullptr)
+				? p_batch_cache->get_verified_persistent_set(set_slot_idx, slot.primary.get_id(), slot.backing_serial)
+				: nullptr;
+		const bool fast_verified_set = verified_set_summary != nullptr && verified_set_summary->cached_set_fast_valid && !slot.output_set_deferred;
+		const RenderingDevice::UniformSet *set = nullptr;
+		if (unlikely(!fast_verified_set)) {
+			if (likely(slot.cached_persistent_set && slot.cached_uniform_set != nullptr)) {
+				set = static_cast<const RenderingDevice::UniformSet *>(slot.cached_uniform_set);
+			} else if (p_batch_cache && !slot.primary.is_null()) {
+				const uint64_t set_rid = slot.primary.get_id();
+				set = static_cast<const RenderingDevice::UniformSet *>(p_batch_cache->find_set_ptr(set_rid));
+				if (!set) {
+					set = rd.uniform_set_owner.get_or_null(slot.primary);
+					if (set) {
+						p_batch_cache->record_set_ptr(set_rid, set);
+					}
+				}
+			} else {
+				set = rd.uniform_set_owner.get_or_null(slot.primary);
+			}
+		}
+		if (unlikely(special_set1)) {
+			const auto &unit = request.resources[dispatch.unit_slot];
 			if (slot.scene_depth_set1 || !slot.imported || slot.creating || slot.retiring || slot.output_set_deferred) {
 				static_ok = false;
 			}
@@ -319,8 +523,8 @@ Error Registry::production_dispatch_closure_locked(const ProductionRequest &requ
 			const uint32_t prefix_count = sd_entry_count + lut_count + 2u * ring_count;
 			const uint32_t storage_count = slot.binding_count >= prefix_count ? (slot.binding_count - prefix_count) : 0u;
 			if (i != 1u || slot.output_set_deferred || !slot.imported || slot.creating || slot.retiring || slot.returned ||
-					!set || !set->driver_id || set->shader_id != pipeline->shader || set->shader_set != 1u ||
-					set->format != pipeline->set_formats[1] || !set->shared_textures_to_update.is_empty() ||
+					!set || !set->driver_id || set->shader_id != pipeline_shader_rid || set->shader_set != 1u ||
+					set->format != pipeline_set_formats[1] || !set->shared_textures_to_update.is_empty() ||
 					!set->pending_clear_textures.is_empty() ||
 					(storage_count == 0u && ring_count == 0u && !set->writable_resources.is_empty()) ||
 					slot.imported_unit_slot != dispatch.unit_slot || slot.shader_set != 1u ||
@@ -500,8 +704,21 @@ Error Registry::production_dispatch_closure_locked(const ProductionRequest &requ
 			uint64_t sd_storage_mask = 0;
 			uint64_t sd_storage_writable_mask = 0;
 			if (storage_count > 0) {
-				build_set_masks(shader->uniform_sets[1], sd_writable_mask, sd_storage_mask, sd_storage_writable_mask);
+				if (pipe_cache && (pipe_cache->set_masks_built_bits & (1u << 1)) != 0u) {
+					sd_writable_mask = pipe_cache->writable_masks[1];
+					sd_storage_mask = pipe_cache->storage_masks[1];
+					sd_storage_writable_mask = pipe_cache->storage_writable_masks[1];
+				} else {
+					build_set_masks(shader->uniform_sets[1], sd_writable_mask, sd_storage_mask, sd_storage_writable_mask);
+					if (pipe_cache) {
+						pipe_cache->writable_masks[1] = sd_writable_mask;
+						pipe_cache->storage_masks[1] = sd_storage_mask;
+						pipe_cache->storage_writable_masks[1] = sd_storage_writable_mask;
+						pipe_cache->set_masks_built_bits |= uint16_t(1u << 1);
+					}
+				}
 			}
+			uint32_t sd_dep_cursor = 1u;
 			for (uint32_t s = 0; s < storage_count; ++s) {
 				const auto &binding = request.uses[slot.first_binding + prefix_count + s].binding;
 				if (is_scene_depth_snapshot_resource_slot(binding.resource_slot) ||
@@ -512,6 +729,20 @@ Error Registry::production_dispatch_closure_locked(const ProductionRequest &requ
 						binding.array_element || binding.binding < sd_expanded_bindings + lut_count + 2u * ring_count ||
 						(s > 0 && request.uses[slot.first_binding + prefix_count + s - 1].binding.binding >= binding.binding)) {
 					return ERR_INVALID_DATA;
+				}
+				const ProductionBatchPrepCache::SlotSummary *cached_storage = p_batch_cache ? p_batch_cache->get_retained_storage(binding.resource_slot) : nullptr;
+				if (cached_storage) {
+					if (!has_qual_dep(set->qualification_dependencies, p_batch_cache->get_slot_phys0(binding.resource_slot), s + 1u, &sd_dep_cursor)) {
+						return ERR_INVALID_DATA;
+					}
+					bool any_writable = false;
+					bool has_storage_uniform = false;
+					bool storage_writable = false;
+					lookup_set_uniform(shader->uniform_sets[1], sd_writable_mask, sd_storage_mask, sd_storage_writable_mask, binding.binding, any_writable, has_storage_uniform, storage_writable);
+					if (!has_storage_uniform || !match_binding_uses(binding, storage_writable)) {
+						return ERR_INVALID_DATA;
+					}
+					continue;
 				}
 				const auto &storage = request.resources[binding.resource_slot];
 				const bool pred_empty = storage.output_predecessor_view.is_empty();
@@ -545,8 +776,18 @@ Error Registry::production_dispatch_closure_locked(const ProductionRequest &requ
 			}
 			continue;
 		}
-		const bool deferred = !request.frozen && slot.output_set_deferred && !slot.imported && !set && slot.owned_serial && !slot.creating && !slot.retiring;
-		if ((!deferred && (!slot.imported || !set || !set->driver_id || set->shader_id != pipeline->shader || set->format != pipeline->set_formats[i] || !set->shared_textures_to_update.is_empty() || !set->pending_clear_textures.is_empty())) || slot.imported_unit_slot != dispatch.unit_slot || slot.shader_set != i || slot.binding_count != shader->uniform_sets[i].size() || slot.first_binding > request.capacity.resource_uses || slot.binding_count > request.capacity.resource_uses - slot.first_binding) {
+		const bool deferred = !fast_verified_set && !request.frozen && slot.output_set_deferred && !slot.imported && !set && slot.owned_serial && !slot.creating && !slot.retiring;
+		const uint32_t expected_uniform_count = pipe_cache ? pipe_cache->set_uniform_counts[i] : uint32_t(shader->uniform_sets[i].size());
+		if (likely(fast_verified_set)) {
+			if (unlikely(!slot.imported || verified_set_summary->cached_shader_rid != pipeline_shader_rid.get_id() ||
+						verified_set_summary->cached_set_format != pipeline_set_formats[i] ||
+						slot.imported_unit_slot != dispatch.unit_slot || slot.shader_set != i ||
+						slot.binding_count != expected_uniform_count ||
+						slot.first_binding > request.capacity.resource_uses ||
+						slot.binding_count > request.capacity.resource_uses - slot.first_binding)) {
+				return ERR_INVALID_DATA;
+			}
+		} else if ((!deferred && (!slot.imported || !set || !set->driver_id || set->shader_id != pipeline_shader_rid || set->format != pipeline_set_formats[i] || !set->shared_textures_to_update.is_empty() || !set->pending_clear_textures.is_empty())) || slot.imported_unit_slot != dispatch.unit_slot || slot.shader_set != i || slot.binding_count != expected_uniform_count || slot.first_binding > request.capacity.resource_uses || slot.binding_count > request.capacity.resource_uses - slot.first_binding) {
 			return ERR_INVALID_DATA;
 		}
 		if (static_ok && (!slot.imported || slot.creating || slot.retiring || slot.output_set_deferred)) {
@@ -556,12 +797,73 @@ Error Registry::production_dispatch_closure_locked(const ProductionRequest &requ
 		uint64_t set_storage_mask = 0;
 		uint64_t set_storage_writable_mask = 0;
 		if (slot.binding_count > 0) {
-			build_set_masks(shader->uniform_sets[i], set_writable_mask, set_storage_mask, set_storage_writable_mask);
+			if (pipe_cache && (pipe_cache->set_masks_built_bits & (1u << i)) != 0u) {
+				set_writable_mask = pipe_cache->writable_masks[i];
+				set_storage_mask = pipe_cache->storage_masks[i];
+				set_storage_writable_mask = pipe_cache->storage_writable_masks[i];
+			} else {
+				build_set_masks(shader->uniform_sets[i], set_writable_mask, set_storage_mask, set_storage_writable_mask);
+				if (pipe_cache) {
+					pipe_cache->writable_masks[i] = set_writable_mask;
+					pipe_cache->storage_masks[i] = set_storage_mask;
+					pipe_cache->storage_writable_masks[i] = set_storage_writable_mask;
+					pipe_cache->set_masks_built_bits |= uint16_t(1u << i);
+				}
+			}
+		}
+		const bool batch_verified_persistent_set = !deferred && verified_set_summary != nullptr;
+		const GDExtensionProductionSetBindingV1 *compact_bindings =
+				(batch_verified_persistent_set && verified_set_summary->batch_bindings != nullptr && verified_set_summary->batch_binding_count == slot.binding_count)
+				? verified_set_summary->batch_bindings
+				: nullptr;
+		uint32_t dep_cursor = 1u;
+		if (likely(batch_verified_persistent_set && compact_bindings != nullptr)) {
+			// Every binding in compact_bindings was already validated in Stage 3 under this
+			// unbroken lock as a live retained storage buffer with matching set/array_element.
+			for (uint32_t b = 0; b < slot.binding_count; ++b) {
+				const auto &binding = compact_bindings[b];
+				bool any_writable = false;
+				bool has_storage_uniform = false;
+				bool storage_writable = false;
+				lookup_set_uniform(shader->uniform_sets[i], set_writable_mask, set_storage_mask, set_storage_writable_mask, binding.binding, any_writable, has_storage_uniform, storage_writable);
+				if (unlikely(!has_storage_uniform || !match_binding_uses(binding, storage_writable))) {
+					return ERR_INVALID_DATA;
+				}
+			}
+			continue;
 		}
 		for (uint32_t b = 0; b < slot.binding_count; ++b) {
-			const auto &binding = request.uses[slot.first_binding + b].binding;
-			if (binding.resource_slot >= request.resource_count || binding.set != i || binding.array_element) {
+			const auto &binding = compact_bindings ? compact_bindings[b] : request.uses[slot.first_binding + b].binding;
+			if (unlikely(binding.resource_slot >= request.resource_count || binding.set != i || binding.array_element)) {
 				return ERR_INVALID_DATA;
+			}
+			const ProductionBatchPrepCache::SlotSummary *cached_storage = nullptr;
+			if (likely(fast_batch_slots && binding.resource_slot < batch_slot_count)) {
+				const auto &s = batch_slot_ptr[binding.resource_slot];
+				if (likely(s.epoch == batch_slot_epoch && (s.flags & ProductionBatchPrepCache::FLAG_RETAINED_STORAGE) != 0u)) {
+					cached_storage = &s;
+				}
+			} else if (p_batch_cache) {
+				cached_storage = p_batch_cache->get_retained_storage(binding.resource_slot);
+			}
+			if (likely(cached_storage != nullptr)) {
+				if (!deferred && !batch_verified_persistent_set && !has_qual_dep(set->qualification_dependencies, p_batch_cache->get_slot_phys0(binding.resource_slot), b + 1u, &dep_cursor)) {
+					return ERR_INVALID_DATA;
+				}
+				bool any_writable = false;
+				bool has_storage_uniform = false;
+				bool storage_writable = false;
+				lookup_set_uniform(shader->uniform_sets[i], set_writable_mask, set_storage_mask, set_storage_writable_mask, binding.binding, any_writable, has_storage_uniform, storage_writable);
+				if (unlikely(!has_storage_uniform || !match_binding_uses(binding, storage_writable))) {
+					return ERR_INVALID_DATA;
+				}
+				continue;
+			}
+			if (unlikely(!deferred && set == nullptr)) {
+				set = slot.cached_uniform_set ? static_cast<const RenderingDevice::UniformSet *>(slot.cached_uniform_set) : rd.uniform_set_owner.get_or_null(slot.primary);
+				if (!set) {
+					return ERR_INVALID_DATA;
+				}
 			}
 			const auto &storage = request.resources[binding.resource_slot];
 			const bool pred_empty = storage.output_predecessor_view.is_empty();
@@ -595,6 +897,14 @@ Error Registry::production_dispatch_closure_locked(const ProductionRequest &requ
 			}
 			if ((!storage.imported && !(deferred && storage.output_alias_prepared)) || storage.retiring || storage.declaration.resource_kind != GDEXTENSION_PRODUCTION_STORAGE_V1 || !physical_dependency) {
 				return ERR_INVALID_DATA;
+			}
+			if (p_batch_cache && storage.declaration.ownership == GDEXTENSION_PRODUCTION_RETAINED_PREPARED_V1 &&
+					storage.imported && !storage.output_alias_prepared && pred_empty &&
+					!storage.output_guard_readonly && !storage.output_guard_history &&
+					storage.use_count == 1 && storage.uses[0].linked() && storage.uses[0].same_physical() &&
+					storage.uses[0].physical && !storage.uses[0].physical->use_closed.load(std::memory_order_acquire) &&
+					!storage.primary.is_null() && storage.backing_serial != 0ull) {
+				p_batch_cache->record_retained_storage(binding.resource_slot, storage.declaration.physical_bytes, storage.primary.get_id(), storage.backing_serial, storage.uses[0].physical);
 			}
 			if (!has_storage_uniform) {
 				return ERR_INVALID_DATA;
@@ -695,6 +1005,8 @@ void Registry::production_seal_graphs_locked(RenderingDevice &rd) {
 	if (!active_att) {
 		return;
 	}
+	const uint32_t cur_frame = uint32_t(rd.frame);
+	const uint64_t cur_epoch = cur_frame < rd.frames.size() ? rd.frames[cur_frame].qualification_epoch : 0;
 	for (uint32_t a_slot : *active_att) {
 		ProductionAttachment *attachment = production_attachments[a_slot];
 		if (!attachment || attachment->held_device != &rd) {
@@ -706,7 +1018,18 @@ void Registry::production_seal_graphs_locked(RenderingDevice &rd) {
 				continue;
 			}
 			bool all_prefix_done = true;
+			uint32_t cached_kind = 0;
+			uint32_t cached_index = UINT32_MAX;
+			uint32_t cached_slot = UINT32_MAX;
+			uint32_t cached_limit = 0;
+			uint32_t cached_compute_cursor = 0;
+			uint64_t sealed_revisions = 0;
 			for (uint32_t g = request.pending_seal_graph_begin; g < request.graph_count; ++g) {
+#if defined(__GNUC__) || defined(__clang__)
+				if (g + 4u < request.graph_count) {
+					__builtin_prefetch(&request.graphs[g + 4u], 1, 1);
+				}
+#endif
 				auto &cell = request.graphs[g];
 				if (!cell.pending || cell.fact.phase >= 2) {
 					if (all_prefix_done) {
@@ -714,12 +1037,12 @@ void Registry::production_seal_graphs_locked(RenderingDevice &rd) {
 					}
 					continue;
 				}
-				if (cell.device_frame != uint32_t(rd.frame) || cell.device_epoch != rd.frames[rd.frame].qualification_epoch) {
+				if (cell.device_frame != cur_frame || cell.device_epoch != cur_epoch) {
 					all_prefix_done = false;
 					continue;
 				}
 				uint32_t slot = UINT32_MAX;
-				if (rd.draw_graph.record_mapping_state(cell.handle) != RDG::RecordMappingState::Recorded || !rd.draw_graph.resolve_record_command_buffer_slot(cell.handle, slot)) {
+				if (!rd.draw_graph.resolve_record_command_buffer_slot_batch(cell.handle, slot, cached_kind, cached_index, cached_slot, cached_limit, cached_compute_cursor)) {
 					cell.fact.issue_error = FAILED;
 					request.effects_pending = true;
 					all_prefix_done = false;
@@ -731,8 +1054,9 @@ void Registry::production_seal_graphs_locked(RenderingDevice &rd) {
 						request.pending_seal_graph_begin = g + 1;
 					}
 				}
-				++request.revision;
+				++sealed_revisions;
 			}
+			request.revision += sealed_revisions;
 		}
 	}
 }
@@ -772,22 +1096,36 @@ void Registry::production_capture_issue_locked(RenderingDevice &rd, uint32_t slo
 				}
 			}
 			bool all_prefix_done = true;
+			uint64_t issue_revisions = 0;
+			const uint32_t call_count = report.calls.size();
+			uint32_t call_owner_cache[8] = { UINT32_MAX, UINT32_MAX, UINT32_MAX, UINT32_MAX, UINT32_MAX, UINT32_MAX, UINT32_MAX, UINT32_MAX };
+			uint8_t call_owner_state[8] = { 0, 0, 0, 0, 0, 0, 0, 0 }; // 0=unknown, 1=owner cached, 2=source mismatch
 			for (uint32_t g = request.pending_issue_graph_begin; g < request.graph_count; ++g) {
+#if defined(__GNUC__) || defined(__clang__)
+				if (g + 4u < request.graph_count) {
+					__builtin_prefetch(&request.graphs[g + 4u], 1, 1);
+				}
+				if (request.native_count + 4u < request.capacity.native_memberships) {
+					__builtin_prefetch(&request.natives[request.native_count + 4u], 1, 1);
+				}
+#endif
 				auto &graph = request.graphs[g];
 				bool transfer = false, read_transfer = false;
 				bool any_output_read_transfer_pending = false;
-				for (uint32_t t = 0; t < graph.output_read_transfer_count; ++t) {
-					const auto &dependency = graph.output_read_transfers[t];
-					if (dependency.pending) {
-						any_output_read_transfer_pending = true;
-						if (worker != UINT32_MAX && dependency.worker == worker && dependency.operation >= first_operation && dependency.operation <= last_operation) {
-							read_transfer = true;
+				if (unlikely(graph.output_read_transfer_count > 0)) {
+					for (uint32_t t = 0; t < graph.output_read_transfer_count; ++t) {
+						const auto &dependency = graph.output_read_transfers[t];
+						if (dependency.pending) {
+							any_output_read_transfer_pending = true;
+							if (worker != UINT32_MAX && dependency.worker == worker && dependency.operation >= first_operation && dependency.operation <= last_operation) {
+								read_transfer = true;
+							}
 						}
 					}
 				}
 				transfer = read_transfer;
 				const bool same_frame_epoch = graph.device_frame == cur_frame && graph.device_epoch == cur_epoch;
-				if (any_matching_resource_transfer && same_frame_epoch) {
+				if (unlikely(any_matching_resource_transfer && same_frame_epoch)) {
 					for (uint32_t u = 0; u < request.resource_count; ++u) {
 						const auto &resource = request.resources[u];
 						if (resource.transfer_pending && resource.transfer_worker == worker && resource.transfer_operation >= first_operation && resource.transfer_operation <= last_operation && resource.transfer_action_ordinal == graph.fact.action_ordinal) {
@@ -809,8 +1147,9 @@ void Registry::production_capture_issue_locked(RenderingDevice &rd, uint32_t slo
 				const uint32_t native_before = request.native_count;
 				const bool pending_before = graph.pending;
 				const int32_t error_before = graph.fact.issue_error;
-				bool captured = !report.calls.is_empty();
-				for (const auto &source : report.calls) {
+				bool captured = call_count > 0;
+				for (uint32_t ci = 0; ci < call_count; ++ci) {
+					const auto &source = report.calls[ci];
 					// A source fact comes only from this real command-slot issue.
 					// Aliases preserve every edge; only one row owns retain/release.
 					if (source.presentation_only || !source.serial || !source.queue_index || !source.completion_serial || source.completion == RDD::CompletionCapability::Disabled) {
@@ -819,7 +1158,26 @@ void Registry::production_capture_issue_locked(RenderingDevice &rd, uint32_t slo
 					}
 					uint32_t owner = UINT32_MAX;
 					bool duplicate = false;
-					if (request.native_count > 0 && request.native_owner_count == 0 && !request.native_owners_overflowed) {
+					if (likely(ci < 8u && call_owner_state[ci] != 0u)) {
+						if (unlikely(call_owner_state[ci] == 2u)) {
+							captured = false;
+							duplicate = true;
+						} else {
+							owner = call_owner_cache[ci];
+							if (unlikely(graph.first_native != UINT32_MAX)) {
+								for (uint32_t n = graph.first_native; n != UINT32_MAX; n = request.natives[n].graph_next_native) {
+									if (n >= request.native_count) {
+										break;
+									}
+									const auto &gn = request.natives[n];
+									if (gn.owner_index == owner && gn.fact.membership_parent == g) {
+										duplicate = true;
+										break;
+									}
+								}
+							}
+						}
+					} else if (request.native_count > 0 && request.native_owner_count == 0 && !request.native_owners_overflowed) {
 						for (uint32_t n = 0; n < request.native_count; ++n) {
 							const auto &old = request.natives[n];
 							if (old.member.source.serial == source.serial && old.member.source.queue_index == source.queue_index && old.member.source.completion_serial == source.completion_serial) {
@@ -827,11 +1185,18 @@ void Registry::production_capture_issue_locked(RenderingDevice &rd, uint32_t slo
 								if (prior.issue != source.issue || prior.error != source.error || prior.native_code != source.native_code || prior.completion != source.completion || prior.present != source.present || prior.presentation_only != source.presentation_only || prior.source_owner_returned != source.source_owner_returned || prior.frame_observer_owned != source.frame_observer_owned) {
 									captured = false;
 									duplicate = true;
+									if (ci < 8u) {
+										call_owner_state[ci] = 2u;
+									}
 									break;
 								}
 								owner = old.owner_index;
 								duplicate |= old.fact.membership_parent == g;
 							}
+						}
+						if (ci < 8u && call_owner_state[ci] == 0u && owner != UINT32_MAX) {
+							call_owner_cache[ci] = owner;
+							call_owner_state[ci] = 1u;
 						}
 					} else {
 						const uint32_t existing_owner = request.find_native_owner_by_source(source.serial, source.queue_index, source.completion_serial);
@@ -841,16 +1206,25 @@ void Registry::production_capture_issue_locked(RenderingDevice &rd, uint32_t slo
 							if (prior.issue != source.issue || prior.error != source.error || prior.native_code != source.native_code || prior.completion != source.completion || prior.present != source.present || prior.presentation_only != source.presentation_only || prior.source_owner_returned != source.source_owner_returned || prior.frame_observer_owned != source.frame_observer_owned) {
 								captured = false;
 								duplicate = true;
+								if (ci < 8u) {
+									call_owner_state[ci] = 2u;
+								}
 							} else {
 								owner = old.owner_index;
-								for (uint32_t n = graph.first_native; n != UINT32_MAX; n = request.natives[n].graph_next_native) {
-									if (n >= request.native_count) {
-										break;
-									}
-									const auto &gn = request.natives[n];
-									if (gn.owner_index == owner && gn.fact.membership_parent == g) {
-										duplicate = true;
-										break;
+								if (ci < 8u) {
+									call_owner_cache[ci] = owner;
+									call_owner_state[ci] = 1u;
+								}
+								if (unlikely(graph.first_native != UINT32_MAX)) {
+									for (uint32_t n = graph.first_native; n != UINT32_MAX; n = request.natives[n].graph_next_native) {
+										if (n >= request.native_count) {
+											break;
+										}
+										const auto &gn = request.natives[n];
+										if (gn.owner_index == owner && gn.fact.membership_parent == g) {
+											duplicate = true;
+											break;
+										}
 									}
 								}
 							}
@@ -864,18 +1238,24 @@ void Registry::production_capture_issue_locked(RenderingDevice &rd, uint32_t slo
 						continue;
 					}
 					const uint32_t index = request.native_count++;
-					if (index == 0 && (request.native_owner_count != 0 || request.native_owners_overflowed || !request.native_owner_map.is_empty())) {
+					if (unlikely(index == 0 && (request.native_owner_count != 0 || request.native_owners_overflowed || !request.native_owner_map.is_empty()))) {
 						request.native_owner_count = 0;
 						request.native_owners_overflowed = false;
 						request.native_owner_map.clear();
 					}
 					auto &native = request.natives[index];
-					new (&native) ProductionNativeCell();
 					native.request = &request;
+					native.member = NativeSourceMember{};
+					native.observation = NativeSourceObservation{};
+					native.release_error = OK;
 					native.owner_index = owner == UINT32_MAX ? index : owner;
 					native.member.source = source;
-					if (owner == UINT32_MAX) {
+					if (unlikely(owner == UINT32_MAX)) {
 						request.note_native_owner(index);
+						if (ci < 8u) {
+							call_owner_cache[ci] = index;
+							call_owner_state[ci] = 1u;
+						}
 					}
 					native.member.frame = cur_frame;
 					native.member.epoch = read_transfer ? cur_epoch : graph.device_epoch;
@@ -891,7 +1271,7 @@ void Registry::production_capture_issue_locked(RenderingDevice &rd, uint32_t slo
 					native.fact.issue_native_code = source.native_code;
 					native.fact.issue_error = source.error;
 					native.graph_next_native = UINT32_MAX;
-					if (graph.first_native == UINT32_MAX) {
+					if (likely(graph.first_native == UINT32_MAX)) {
 						graph.first_native = index;
 					} else {
 						request.natives[graph.last_native].graph_next_native = index;
@@ -936,8 +1316,7 @@ void Registry::production_capture_issue_locked(RenderingDevice &rd, uint32_t slo
 																					  : FAILED;
 				}
 				if (native_before != request.native_count || pending_before != graph.pending || error_before != graph.fact.issue_error) {
-					CRASH_COND(request.revision == UINT64_MAX);
-					++request.revision;
+					++issue_revisions;
 				}
 				if (all_prefix_done) {
 					if (!graph.pending && !any_output_read_transfer_pending && graph.device_epoch < cur_epoch && request.pending_resource_transfer_count == 0) {
@@ -946,6 +1325,10 @@ void Registry::production_capture_issue_locked(RenderingDevice &rd, uint32_t slo
 						all_prefix_done = false;
 					}
 				}
+			}
+			if (issue_revisions > 0) {
+				CRASH_COND(request.revision > UINT64_MAX - issue_revisions);
+				request.revision += issue_revisions;
 			}
 		}
 	}
@@ -1249,6 +1632,7 @@ CheckedRecordAppend Registry::production_record_effect_locked(ProductionRequest 
 			if (resource.transfer_staged) {
 				any_transfer_staged = true;
 			}
+			request.ever_had_transfer = true;
 			resource.transfer_worker = uint32_t(buffer->transfer_worker_index);
 			resource.transfer_operation = buffer->transfer_worker_operation;
 			resource.transfer_action_ordinal = action.declaration.action_ordinal;
@@ -1935,6 +2319,73 @@ Error Registry::production_readback_delivery(BufferReadbackSourceCapture &captur
 		++request->revision;
 	}
 	return OK;
+}
+
+Error Registry::production_readback_delivery_batch_begin(uint64_t p_request_serial, BufferReadbackSourceCapture *const *p_captures, uint32_t p_count, void *&r_request_cookie) {
+	r_request_cookie = nullptr;
+	if (!p_request_serial || !p_captures || p_count == 0) {
+		return ERR_INVALID_DATA;
+	}
+	Lock lock(*this);
+	ProductionRequest *request = nullptr;
+	RenderingDevice *rd = nullptr;
+	uint32_t att_slot = UINT32_MAX;
+	uint32_t req_idx = UINT32_MAX;
+	if (production_serial_index_lookup_request(*this, p_request_serial, att_slot, req_idx) && att_slot < RECORD_CAPACITY) {
+		ProductionAttachment *attachment = production_attachments[att_slot];
+		if (attachment && attachment->requests && req_idx < attachment->quote.capacity.requests) {
+			auto &candidate = attachment->requests[req_idx];
+			if (candidate.serial == p_request_serial && candidate.attachment == attachment) {
+				request = &candidate;
+				rd = attachment->held_device;
+			}
+		}
+	}
+	if (!request || !rd || rd->render_thread_id != Thread::get_caller_id()) {
+		return ERR_UNAUTHORIZED;
+	}
+	if (request->readback_count == 0 || !request->readbacks) {
+		return ERR_INVALID_DATA;
+	}
+	if (request->capture_inflight == UINT32_MAX || request->revision > UINT64_MAX - uint64_t(p_count) ||
+			(request->capture_inflight && (!rd || rd->render_thread_id != Thread::get_caller_id() || rd->production_recording_request))) {
+		return ERR_BUSY;
+	}
+	const uintptr_t base_addr = reinterpret_cast<uintptr_t>(&request->readbacks[0].capture);
+	const uintptr_t stride = sizeof(ProductionReadbackCell);
+	const uintptr_t max_offset = uintptr_t(request->readback_count - 1) * stride;
+	for (uint32_t i = 0; i < p_count; ++i) {
+		const BufferReadbackSourceCapture *cap = p_captures[i];
+		if (!cap || cap->registry != this || cap->request_serial != p_request_serial) {
+			return ERR_INVALID_DATA;
+		}
+		const uintptr_t cap_addr = reinterpret_cast<uintptr_t>(cap);
+		if (cap_addr < base_addr) {
+			return ERR_INVALID_DATA;
+		}
+		const uintptr_t delta = cap_addr - base_addr;
+		if (delta > max_offset || (delta % stride) != 0) {
+			return ERR_INVALID_DATA;
+		}
+		const uint32_t idx = uint32_t(delta / stride);
+		if (&request->readbacks[idx].capture != cap || cap->state != &request->readbacks[idx].source) {
+			return ERR_INVALID_DATA;
+		}
+	}
+	++request->capture_inflight;
+	r_request_cookie = request;
+	return OK;
+}
+
+void Registry::production_readback_delivery_batch_end(void *p_request_cookie, uint32_t p_revision_steps) {
+	if (!p_request_cookie) {
+		return;
+	}
+	Lock lock(*this);
+	auto *request = static_cast<ProductionRequest *>(p_request_cookie);
+	CRASH_COND(!request->capture_inflight);
+	--request->capture_inflight;
+	request->revision += uint64_t(p_revision_steps);
 }
 
 Error Registry::production_close_lists_locked(ProductionRequest &request, RenderingDevice &rd) {

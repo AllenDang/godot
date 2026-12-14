@@ -1126,6 +1126,8 @@ Error Registry::production_output_predecessor_accept_locked(ProductionRequest &r
 		}
 		const Error retained = production_output_view_retain_locked(source, resource.output_predecessor_view, rd);
 		if (retained != OK) { return retained; }
+		request.ever_had_output_predecessor = true;
+		request.has_output_alias_or_metadata = true;
 		resource.primary = guard.buffer;
 		resource.backing_serial = guard.backing;
 		resource.output_predecessor_witness = *guard.witness;
@@ -1172,6 +1174,8 @@ Error Registry::production_output_predecessor_accept_locked(ProductionRequest &r
 	if (retained != OK) {
 		return retained;
 	}
+	request.ever_had_output_predecessor = true;
+	request.has_output_alias_or_metadata = true;
 	resource.primary = storage.rid;
 	resource.backing_serial = buffer->backing_serial;
 	resource.output_predecessor_witness = storage.witness;
@@ -1341,6 +1345,7 @@ Error Registry::production_output_history_guard_accept_locked(ProductionRequest 
 				production_output_guard_matches_locked(request, guard, rd) ? OK : ERR_ALREADY_IN_USE;
 	}
 	if (guard.imported || guard.primary.is_valid() || guard.backing_serial || guard.output_witness.cell.is_valid()) { if (output_history_invalid_trace_once()) { std::fprintf(stderr, "[OUTPUT-HISTORY-INVALID] site=guard.data.3 request=%llu action=%llu resource=%u use=%u\n", (unsigned long long)request.serial, (unsigned long long)acquire, anchor_index, guard_index); } return ERR_INVALID_DATA; }
+	request.has_output_alias_or_metadata = true;
 	guard.output_guard_readonly = true; guard.output_guard_history = true; guard.output_action_ordinal = acquire; guard.output_guard_anchor = anchor_index;
 	const Error bound = production_output_guard_bind_locked(request, guard, rd);
 	if (bound != OK) { guard.output_guard_readonly = false; guard.output_guard_history = false; guard.output_action_ordinal = UINT64_MAX; guard.output_guard_anchor = UINT32_MAX; }

@@ -368,6 +368,7 @@ private:
 			uint32_t slot_index = 0;
 		};
 		LocalVector<SlotEntry> rid_to_slot;
+		LocalVector<uint32_t> canonical_slots;
 		uint32_t rid_mask = 0;
 		bool rid_index_valid = false;
 		bool rid_index_active = false;
@@ -375,6 +376,7 @@ private:
 			valid = false;
 			rid_index_valid = false;
 			rid_index_active = false;
+			canonical_slots.clear();
 		}
 	};
 	ProductionResourceValidationCache production_resource_validation_cache;
@@ -1927,6 +1929,8 @@ private:
 		LocalVector<AttachableTexture> attachable_textures; // Used for validation.
 		Vector<RDG::ResourceTracker *> draw_trackers;
 		Vector<RDG::ResourceUsage> draw_trackers_usage;
+		int64_t fast_cl_frame = -1;
+		int32_t fast_cl_index = -1;
 		HashMap<RID, RDG::ResourceUsage> untracked_usage;
 		LocalVector<SharedTexture> shared_textures_to_update;
 		LocalVector<RID> pending_clear_textures;

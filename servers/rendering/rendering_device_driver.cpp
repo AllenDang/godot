@@ -30,6 +30,8 @@
 
 #include "rendering_device_driver.h"
 
+#include "core/templates/local_vector.h"
+
 thread_local RenderingDeviceDriver::QueueCallReport *RenderingDeviceDriver::active_queue_call_report = nullptr;
 thread_local RenderingDeviceDriver::NativeSourceAdmission *RenderingDeviceDriver::active_native_source_admission = nullptr;
 
@@ -63,6 +65,8 @@ uint64_t RenderingDeviceDriver::api_trait_get(ApiTrait p_trait) {
 			return false;
 		case API_TRAIT_COALESCE_COMPUTE_PASSES:
 			return false;
+		case API_TRAIT_LEVEL_FENCE_SYNCHRONIZATION:
+			return false;
 		default:
 			ERR_FAIL_V(0);
 	}
@@ -77,6 +81,70 @@ void RenderingDeviceDriver::command_end_compute_pass(CommandBufferID p_cmd_buffe
 }
 
 void RenderingDeviceDriver::command_compute_memory_barrier(CommandBufferID p_cmd_buffer) {
+}
+
+void RenderingDeviceDriver::command_copy_buffer_batch(CommandBufferID p_cmd_buffer, VectorView<BufferBatchCopy> p_copies) {
+	const uint32_t count = p_copies.size();
+	BufferCopyRegion stack_regions[32];
+	thread_local LocalVector<BufferCopyRegion> tls_overflow_regions;
+	uint32_t j = 0;
+	while (j < count) {
+		const BufferID src = p_copies[j].source;
+		const BufferID dst = p_copies[j].destination;
+		if (unlikely(!src.id || !dst.id)) {
+			ERR_PRINT("RDD: Skipping batched buffer copy with null buffer ID.");
+			++j;
+			continue;
+		}
+		uint32_t region_count = 0;
+		bool using_overflow = false;
+		BufferCopyRegion merged = p_copies[j].region;
+		++j;
+		while (j < count && p_copies[j].source.id == src.id && p_copies[j].destination.id == dst.id) {
+			const BufferCopyRegion &next = p_copies[j].region;
+			if (next.src_offset == merged.src_offset + merged.size &&
+					next.dst_offset == merged.dst_offset + merged.size) {
+				merged.size += next.size;
+			} else {
+				if (!using_overflow) {
+					if (region_count < 32u) {
+						stack_regions[region_count++] = merged;
+					} else {
+						tls_overflow_regions.clear();
+						tls_overflow_regions.reserve(64u);
+						for (uint32_t r = 0; r < region_count; ++r) {
+							tls_overflow_regions.push_back(stack_regions[r]);
+						}
+						tls_overflow_regions.push_back(merged);
+						using_overflow = true;
+					}
+				} else {
+					tls_overflow_regions.push_back(merged);
+				}
+				merged = next;
+			}
+			++j;
+		}
+		if (!using_overflow) {
+			if (region_count == 0u) {
+				command_copy_buffer(p_cmd_buffer, src, dst, merged);
+			} else if (region_count < 32u) {
+				stack_regions[region_count++] = merged;
+				command_copy_buffer(p_cmd_buffer, src, dst, VectorView(stack_regions, region_count));
+			} else {
+				tls_overflow_regions.clear();
+				tls_overflow_regions.reserve(33u);
+				for (uint32_t r = 0; r < region_count; ++r) {
+					tls_overflow_regions.push_back(stack_regions[r]);
+				}
+				tls_overflow_regions.push_back(merged);
+				command_copy_buffer(p_cmd_buffer, src, dst, VectorView(tls_overflow_regions.ptr(), tls_overflow_regions.size()));
+			}
+		} else {
+			tls_overflow_regions.push_back(merged);
+			command_copy_buffer(p_cmd_buffer, src, dst, VectorView(tls_overflow_regions.ptr(), tls_overflow_regions.size()));
+		}
+	}
 }
 
 RenderingDeviceDriver::FencePollResult RenderingDeviceDriver::fence_poll(FenceID p_fence, uint64_t p_expected_submission_serial) {

@@ -59,23 +59,23 @@ class ProductionResourceUse {
 	ProductionResourceUse *previous = nullptr;
 	ProductionResourceUse *next = nullptr;
 
-	bool same_physical() const {
+	_FORCE_INLINE_ bool same_physical() const {
 		return physical && physical->bridge == bridge && physical->child == child && physical->rid == rid && physical->serial == serial;
 	}
 
-	bool linked() const {
+	_FORCE_INLINE_ bool linked() const {
 		return physical && (previous ? previous->physical == physical && previous->next == this : physical->production_uses == this) &&
 				(!next || (next->physical == physical && next->previous == this));
 	}
 
-	Error attach(QualificationPhysicalReturn &p_physical, ProductionRequest &p_request, uint64_t p_request_serial) {
-		if (!p_request_serial) {
+	_FORCE_INLINE_ Error attach(QualificationPhysicalReturn &p_physical, ProductionRequest &p_request, uint64_t p_request_serial) {
+		if (unlikely(!p_request_serial)) {
 			return ERR_INVALID_PARAMETER;
 		}
-		if (physical) {
+		if (unlikely(physical != nullptr)) {
 			return physical == &p_physical && request == &p_request && request_serial == p_request_serial && same_physical() && linked() ? OK : ERR_INVALID_DATA;
 		}
-		if (!p_physical.bridge || !p_physical.child || !p_physical.rid || !p_physical.serial || p_physical.use_closed.load(std::memory_order_acquire) || p_physical.enqueued || p_physical.reserved_event || p_physical.free_event) {
+		if (unlikely(!p_physical.bridge || !p_physical.child || !p_physical.rid || !p_physical.serial || p_physical.use_closed.load(std::memory_order_acquire) || p_physical.enqueued || p_physical.reserved_event || p_physical.free_event)) {
 			return ERR_UNAVAILABLE;
 		}
 		physical = &p_physical;
@@ -85,9 +85,39 @@ class ProductionResourceUse {
 		child = p_physical.child;
 		rid = p_physical.rid;
 		serial = p_physical.serial;
-		next = p_physical.production_uses;
-		if (next) {
-			next->previous = this;
+		ProductionResourceUse *head = p_physical.production_uses;
+		next = head;
+		if (head) {
+			head->previous = this;
+		}
+		p_physical.production_uses = this;
+		return OK;
+	}
+
+	// Fast attach when Registry::Lock is held: every write to use_closed is
+	// serialized under Registry::Lock, so a relaxed load avoids per-slot ldar
+	// acquire stalls across thousands of batch imports/persistent set hits.
+	_FORCE_INLINE_ Error attach_locked_fast(QualificationPhysicalReturn &p_physical, ProductionRequest &p_request, uint64_t p_request_serial) {
+		if (unlikely(!p_request_serial)) {
+			return ERR_INVALID_PARAMETER;
+		}
+		if (unlikely(physical != nullptr)) {
+			return physical == &p_physical && request == &p_request && request_serial == p_request_serial && same_physical() && linked() ? OK : ERR_INVALID_DATA;
+		}
+		if (unlikely(!p_physical.bridge || !p_physical.child || !p_physical.rid || !p_physical.serial || p_physical.use_closed.load(std::memory_order_relaxed) || p_physical.enqueued || p_physical.reserved_event || p_physical.free_event)) {
+			return ERR_UNAVAILABLE;
+		}
+		physical = &p_physical;
+		request = &p_request;
+		request_serial = p_request_serial;
+		bridge = p_physical.bridge;
+		child = p_physical.child;
+		rid = p_physical.rid;
+		serial = p_physical.serial;
+		ProductionResourceUse *head = p_physical.production_uses;
+		next = head;
+		if (head) {
+			head->previous = this;
 		}
 		p_physical.production_uses = this;
 		return OK;
@@ -95,11 +125,11 @@ class ProductionResourceUse {
 
 	// The request owner must establish all its real native/readback returns
 	// before invoking this. No destructor or timeout unlinks a live edge.
-	Error detach(ProductionRequest &p_request, uint64_t p_request_serial) {
-		if (!physical || request != &p_request || request_serial != p_request_serial || !same_physical()) {
+	_FORCE_INLINE_ Error detach(ProductionRequest &p_request, uint64_t p_request_serial) {
+		if (unlikely(!physical || request != &p_request || request_serial != p_request_serial || !same_physical())) {
 			return ERR_INVALID_DATA;
 		}
-		if (!linked()) {
+		if (unlikely(!linked())) {
 			return ERR_INVALID_DATA;
 		}
 		if (previous) {

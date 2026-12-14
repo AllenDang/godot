@@ -6356,20 +6356,26 @@ RID RenderingDevice::_uniform_set_create_qualification(const VectorView<RD::Unif
 		qualification_dependencies.push_back(shader->qualification_return);
 	}
 	for (uint32_t u = 0; u < p_uniforms.size(); ++u) {
-		for (uint32_t i = 0; i < p_uniforms[u].get_id_count(); ++i) {
-			ERR_FAIL_COND_V(native_immutable_resource_is_retiring(p_uniforms[u].get_id(i)), RID());
-			const auto &uniform = p_uniforms[u];
-			auto *texture = texture_owner.owns(uniform.get_id(i)) ? texture_owner.get_or_null(uniform.get_id(i)) : nullptr;
-			ERR_FAIL_COND_V(texture && texture->qualification_return && (!p_children || !p_children->has(texture->qualification_return)), RID());
-			if (texture && texture->qualification_return && !qualification_dependencies.has(texture->qualification_return)) {
-				qualification_dependencies.push_back(texture->qualification_return);
+		const auto &uniform = p_uniforms[u];
+		for (uint32_t i = 0; i < uniform.get_id_count(); ++i) {
+			const RID uid = uniform.get_id(i);
+			Buffer *buffer = (uniform.uniform_type == UNIFORM_TYPE_STORAGE_BUFFER) ? storage_buffer_owner.get_or_null(uid) : nullptr;
+			if (likely(buffer != nullptr)) {
+				ERR_FAIL_COND_V(buffer->native_immutable_retire_requested, RID());
+			} else {
+				ERR_FAIL_COND_V(native_immutable_resource_is_retiring(uid), RID());
+				auto *texture = texture_owner.owns(uid) ? texture_owner.get_or_null(uid) : nullptr;
+				ERR_FAIL_COND_V(texture && texture->qualification_return && (!p_children || !p_children->has(texture->qualification_return)), RID());
+				if (texture && texture->qualification_return && !qualification_dependencies.has(texture->qualification_return)) {
+					qualification_dependencies.push_back(texture->qualification_return);
+				}
+				auto *sampler = sampler_owner.owns(uid) ? sampler_owner.get_or_null(uid) : nullptr;
+				ERR_FAIL_COND_V(sampler && sampler->qualification_return && (!p_children || !p_children->has(sampler->qualification_return)), RID());
+				if (sampler && sampler->qualification_return && !qualification_dependencies.has(sampler->qualification_return)) {
+					qualification_dependencies.push_back(sampler->qualification_return);
+				}
+				buffer = _production_output_storage_buffer(uid);
 			}
-			auto *sampler = sampler_owner.owns(uniform.get_id(i)) ? sampler_owner.get_or_null(uniform.get_id(i)) : nullptr;
-			ERR_FAIL_COND_V(sampler && sampler->qualification_return && (!p_children || !p_children->has(sampler->qualification_return)), RID());
-			if (sampler && sampler->qualification_return && !qualification_dependencies.has(sampler->qualification_return)) {
-				qualification_dependencies.push_back(sampler->qualification_return);
-			}
-			auto *buffer = _production_output_storage_buffer(uniform.get_id(i));
 			if (buffer && buffer->qualification_return && !qualification_dependencies.has(buffer->qualification_return)) {
 				qualification_dependencies.push_back(buffer->qualification_return);
 			}
@@ -14516,6 +14522,9 @@ void RenderingDevice::pump_production_compute_frame_rt(uint64_t p_wait_budget_us
 	if (frame_wait_draining || draw_list.active || compute_list.active || raytracing_list.active) {
 		return;
 	}
+	const uint64_t wait_deadline = (p_wait_budget_usec > 0 && OS::get_singleton())
+			? (OS::get_singleton()->get_ticks_usec() + p_wait_budget_usec)
+			: 0ull;
 	auto &exit_reg = GDExtensionDeviceExit::Registry::get_singleton();
 	if (has_pending_production_frame_maintenance()) {
 		exit_reg.try_complete_pending_production_frame_maintenance(*this);
@@ -14524,10 +14533,44 @@ void RenderingDevice::pump_production_compute_frame_rt(uint64_t p_wait_budget_us
 		(void)_native_disposal_maintenance();
 	}
 	if (qualification_frame_advance_pending) {
-		(void)_begin_frame(true);
+		// If the previously submitted slot is still in flight and we have a wait budget,
+		// wait directly on THAT in-flight slot (up to wait_deadline) and observe its
+		// completion BEFORE beginning/rotating into a fresh frame slot.
+		if (p_wait_budget_usec > 0 && frames[frame].fence_signaled && !frames[frame].disposal.active) {
+			const uint32_t pending_slot = uint32_t(frame);
+			bool pending_completed = false;
+			while (frames[pending_slot].fence_signaled && frame_issue_error == OK && frame_wait_error == OK) {
+				if (_stall_for_frame(pending_slot, true) == OK) {
+					pending_completed = true;
+					break;
+				}
+				if (OS::get_singleton()->get_ticks_usec() >= wait_deadline) {
+					break;
+				}
+				OS::get_singleton()->delay_usec(50);
+			}
+			if (has_pending_production_frame_maintenance()) {
+				exit_reg.try_complete_pending_production_frame_maintenance(*this);
+			}
+			if (native_disposal_active) {
+				(void)_native_disposal_maintenance();
+			}
+			if (!pending_completed && frames[pending_slot].fence_signaled) {
+				// Still in flight at budget expiry: observe any other completed slots and return
+				// without blocking unboundedly or submitting an empty frame.
+				exit_reg.production_observe_completed_frames_rt(*this, true, false);
+				return;
+			}
+			exit_reg.production_observe_completed_frames_rt(*this, true, false);
+			if (qualification_frame_advance_pending) {
+				(void)_begin_frame(true, true);
+			}
+		} else {
+			(void)_begin_frame(true);
+		}
 	}
 	if (native_disposal_active || has_pending_production_frame_maintenance()) {
-		exit_reg.production_observe_completed_frames_rt(*this, true);
+		exit_reg.production_observe_completed_frames_rt(*this, p_wait_budget_usec > 0, false);
 		return;
 	}
 	if (!frames[frame].swap_chains_to_present.is_empty() || !frames[frame].download_texture_get_data_requests.is_empty()) {
@@ -14539,24 +14582,30 @@ void RenderingDevice::pump_production_compute_frame_rt(uint64_t p_wait_budget_us
 	// Dispatch queued SCENE_PHASE_BEFORE_PARTICLES production RECORD requests
 	// directly on the render thread without forcing a full 3D viewport redraw.
 	exit_reg.scene_phase_dispatch(*this);
+	// Only treat the current slot as having recorded compute if this slot actually
+	// recorded commands, readbacks, tickets, callbacks, or natural-close work — NEVER
+	// merely because an older in-flight slot still has active production requests.
 	const bool has_recorded_compute = frames[frame].primary_command_buffer_begun &&
 			(!frames[frame].download_buffer_get_data_requests.is_empty() ||
 					!frames[frame].qualification_tickets.is_empty() ||
 					draw_graph.qualification_command_count() > 0 ||
 					draw_graph.has_driver_callbacks() ||
-					exit_reg.has_active_production_requests(this) ||
 					exit_reg.has_natural_close_pending_work(this));
+	bool observed_in_begin = false;
 	if (has_recorded_compute) {
-		// Same-slot in-place compute submit: seal and execute the current pure-compute
-		// frame slot without rotating into an in-flight 3D display swapchain slot
-		// (which otherwise blocks 12-20ms on CAMetalLayer VSync inside _begin_frame).
 		const uint32_t submitted_slot = uint32_t(frame);
-		if (_end_frame() == OK && _execute_frame(false) == OK) {
+		const Error end_err = _end_frame();
+		Error exec_err = ERR_BUSY;
+		if (end_err == OK) {
+			exec_err = _execute_frame(false);
+		}
+		if (end_err == OK && exec_err == OK) {
 			qualification_frame_advance_pending = true;
 			bool slot_completed = !frames[submitted_slot].fence_signaled;
 			if (!slot_completed && p_wait_budget_usec > 0 && submitted_slot < frames.size() && !frames[submitted_slot].disposal.active) {
-				const uint64_t deadline = OS::get_singleton()->get_ticks_usec() + p_wait_budget_usec;
-				while (frames[submitted_slot].fence_signaled && frame_issue_error == OK && frame_wait_error == OK && OS::get_singleton()->get_ticks_usec() < deadline) {
+				// Blocking bringup / capture settle path: wait on this exact submitted slot
+				// without rotating into an unrelated swapchain slot.
+				while (frames[submitted_slot].fence_signaled && frame_issue_error == OK && frame_wait_error == OK && OS::get_singleton()->get_ticks_usec() < wait_deadline) {
 					if (_stall_for_frame(submitted_slot, true) == OK) {
 						slot_completed = true;
 						break;
@@ -14571,30 +14620,67 @@ void RenderingDevice::pump_production_compute_frame_rt(uint64_t p_wait_budget_us
 				(void)_native_disposal_maintenance();
 			}
 			if (slot_completed && qualification_frame_advance_pending) {
-				(void)_begin_frame(true, true);
+				const Error begin_err = _begin_frame(true, true);
+				if (begin_err == OK && !native_disposal_active && !frame_wait_draining && production_entity_registry.load(std::memory_order_acquire) != nullptr) {
+					observed_in_begin = true;
+				}
+			} else if (!slot_completed && p_wait_budget_usec == 0 && frames.size() >= 3 &&
+					qualification_frame_advance_pending && !native_disposal_active &&
+					!has_pending_production_frame_maintenance() &&
+					frame_issue_error == OK && frame_wait_error == OK &&
+					!frame_wait_native_code_valid.load()) {
+				// Async triple-buffered compute kick: rotate to the next frame slot (matching
+				// swap_buffers(false)) and try a NON-BLOCKING begin so RenderingServer::draw()
+				// overlaps 3D rendering on the rotated slot while frames[submitted_slot] executes
+				// pure compute on the GPU, without stalling the compute pump on an in-flight 3D
+				// frame two slots ago (if busy, qualification_frame_advance_pending stays set
+				// and _ensure_recording_ready / swap_buffers finishes _begin_frame when needed).
+				frame = (frame + 1) % frames.size();
+				const Error begin_err = _begin_frame(true, true);
+				if (begin_err == OK && !native_disposal_active && !frame_wait_draining && production_entity_registry.load(std::memory_order_acquire) != nullptr) {
+					observed_in_begin = true;
+				}
+				if (begin_err != OK && !(begin_err == ERR_BUSY && frame_issue_error.load() == OK && frame_wait_error.load() == OK && !frame_wait_native_code_valid.load())) {
+					ERR_PRINT(vformat("Failed to begin rotated frame after async compute pump: error=%d issue=%d wait=%d native_code_valid=%d native_code=%d.",
+							int(begin_err), int(frame_issue_error.load()), int(frame_wait_error.load()),
+							int(frame_wait_native_code_valid.load()), frame_wait_native_code.load()));
+				}
 			}
 		}
 	} else if (p_wait_budget_usec > 0) {
-		const uint64_t deadline = OS::get_singleton()->get_ticks_usec() + p_wait_budget_usec;
-		while (frame_issue_error == OK && frame_wait_error == OK && OS::get_singleton()->get_ticks_usec() < deadline) {
+		// Nothing recorded on the current slot: wait on any older signaled compute slot
+		// (oldest first) up to wait_deadline instead of submitting an empty Metal command buffer.
+		const uint32_t frame_count = uint32_t(frames.size());
+		while (frame_issue_error == OK && frame_wait_error == OK) {
 			bool any_pending = false;
-			for (uint32_t fi = 0; fi < frames.size(); ++fi) {
-				if (fi == uint32_t(frame)) {
-					continue;
-				}
+			for (uint32_t step = 1; step < frame_count; ++step) {
+				const uint32_t fi = (uint32_t(frame) + step) % frame_count;
 				if (frames[fi].fence_signaled && !frames[fi].disposal.active) {
-					if (_stall_for_frame(fi, true) != OK) {
+					bool slot_presented = frames[fi].present_attempted;
+					if (!slot_presented) {
+						for (uint32_t ci = 0; ci < frames[fi].chain_reports.size(); ++ci) {
+							if (frames[fi].chain_reports[ci].present_attempted) {
+								slot_presented = true;
+								break;
+							}
+						}
+					}
+					if (!slot_presented && _stall_for_frame(fi, true) != OK) {
 						any_pending = true;
 					}
 				}
 			}
-			if (!any_pending) {
+			if (!any_pending || OS::get_singleton()->get_ticks_usec() >= wait_deadline) {
 				break;
 			}
 			OS::get_singleton()->delay_usec(50);
 		}
 	}
-	exit_reg.production_observe_completed_frames_rt(*this, true);
+	// When p_wait_budget_usec == 0 (async kick) and _begin_frame already ran
+	// production_observe_completed_frames_rt(*this), skip the redundant second pass.
+	if (!observed_in_begin || p_wait_budget_usec > 0) {
+		exit_reg.production_observe_completed_frames_rt(*this, p_wait_budget_usec > 0, false);
+	}
 }
 
 void RenderingDevice::pump_qualification_frame_if_idle() {
@@ -16847,11 +16933,70 @@ Error RenderingDevice::_stall_for_frame(uint32_t p_frame, bool p_nonblocking) {
 			const LocalVector<BufferGetDataRequest> requests = std::move(frames[p_frame].download_buffer_get_data_requests);
 			LocalVector<BufferGetDataRequest> remaining_requests;
 			Error deferred_error = OK;
+
+			// Batch-lock homogeneous production readback deliveries under ONE Registry::Lock
+			// instead of 2*N locks + 2*N HashMap lookups, falling back seamlessly on mixed/busy batches.
+			bool whole_batch_locked = false;
+			GDExtensionDeviceExit::Registry *batch_registry = nullptr;
+			void *batch_cookie = nullptr;
+			uint32_t batch_delivered_count = 0;
+			if (requests.size() >= 2 && requests[0].capture && requests[0].capture->registry && requests[0].capture->request_serial) {
+				GDExtensionDeviceExit::Registry *cand_reg = requests[0].capture->registry;
+				const uint64_t cand_serial = requests[0].capture->request_serial;
+				bool all_same = true;
+				for (uint32_t bi = 1; bi < requests.size(); ++bi) {
+					auto *cap = requests[bi].capture;
+					if (!cap || cap->registry != cand_reg || cap->request_serial != cand_serial) {
+						all_same = false;
+						break;
+					}
+				}
+				if (all_same) {
+					static thread_local LocalVector<GDExtensionDeviceExit::BufferReadbackSourceCapture *> tls_batch_caps;
+					tls_batch_caps.resize(requests.size());
+					for (uint32_t bi = 0; bi < requests.size(); ++bi) {
+						tls_batch_caps[bi] = requests[bi].capture;
+					}
+					if (cand_reg->production_readback_delivery_batch_begin(cand_serial, tls_batch_caps.ptr(), requests.size(), batch_cookie) == OK) {
+						whole_batch_locked = true;
+						batch_registry = cand_reg;
+					}
+				}
+			}
+			auto finish_batch_delivery = [&]() {
+				if (whole_batch_locked && batch_registry) {
+					batch_registry->production_readback_delivery_batch_end(batch_cookie, batch_delivered_count);
+					whole_batch_locked = false;
+					batch_registry = nullptr;
+					batch_cookie = nullptr;
+				}
+			};
+			struct BatchDeliveryGuard {
+				decltype(finish_batch_delivery) &finish;
+				~BatchDeliveryGuard() { finish(); }
+			} batch_delivery_guard{ finish_batch_delivery };
+
+			// Cache the currently mapped readback staging buffer across requests so contiguous
+			// segments in the same staging block do 1 map/unmap instead of N.
+			RDD::BufferID mapped_staging_buf;
+			uint8_t *mapped_staging_ptr = nullptr;
+			auto unmap_cached_staging = [&]() {
+				if (mapped_staging_buf) {
+					driver->buffer_unmap(mapped_staging_buf);
+					mapped_staging_buf = RDD::BufferID();
+					mapped_staging_ptr = nullptr;
+				}
+			};
+			struct StagingUnmapGuard {
+				decltype(unmap_cached_staging) &unmap;
+				~StagingUnmapGuard() { unmap(); }
+			} staging_unmap_guard{ unmap_cached_staging };
+
 			for (uint32_t i = 0; i < requests.size(); i++) {
 				const BufferGetDataRequest &request = requests[i];
 				const Ref<BufferGetDataResult> result = request.result;
 				auto *capture = request.capture;
-				if (capture) {
+				if (capture && !whole_batch_locked) {
 					if (!capture->registry) {
 						continue;
 					}
@@ -16884,7 +17029,11 @@ Error RenderingDevice::_stall_for_frame(uint32_t p_frame, bool p_nonblocking) {
 						if (capture->state->returned <= capture->state->issued && request.size <= capture->state->issued - capture->state->returned) {
 							capture->state->returned += request.size;
 						}
-						capture->registry->production_readback_delivery(*capture, false);
+						if (whole_batch_locked) {
+							++batch_delivered_count;
+						} else {
+							capture->registry->production_readback_delivery(*capture, false);
+						}
 					}
 				};
 				struct DeliveryReturn {
@@ -16940,20 +17089,24 @@ Error RenderingDevice::_stall_for_frame(uint32_t p_frame, bool p_nonblocking) {
 						result_error = ERR_INVALID_DATA;
 						break;
 					}
-					int64_t native_code = 0;
-					uint8_t *buffer_data = driver->buffer_map_observed(frames[p_frame].download_buffer_staging_buffers[local_index], native_code);
-					if (buffer_data == nullptr) {
-						result_error = ERR_CANT_ACQUIRE_RESOURCE;
-						if (capture) {
-							capture->native_code = native_code;
-						} else {
-							result->native_code = native_code;
+					const RDD::BufferID staging_buf = frames[p_frame].download_buffer_staging_buffers[local_index];
+					if (staging_buf != mapped_staging_buf) {
+						unmap_cached_staging();
+						int64_t native_code = 0;
+						mapped_staging_ptr = driver->buffer_map_observed(staging_buf, native_code);
+						if (mapped_staging_ptr == nullptr) {
+							result_error = ERR_CANT_ACQUIRE_RESOURCE;
+							if (capture) {
+								capture->native_code = native_code;
+							} else {
+								result->native_code = native_code;
+							}
+							ERR_PRINT("Failed to map an asynchronous readback staging buffer.");
+							break;
 						}
-						ERR_PRINT("Failed to map an asynchronous readback staging buffer.");
-						break;
+						mapped_staging_buf = staging_buf;
 					}
-					memcpy(byte_data + request.result_offset + array_offset, buffer_data + region.dst_offset, region.size);
-					driver->buffer_unmap(frames[p_frame].download_buffer_staging_buffers[local_index]);
+					memcpy(byte_data + request.result_offset + array_offset, mapped_staging_ptr + region.dst_offset, region.size);
 					array_offset += region.size;
 				}
 				if (result_error != OK) {
@@ -16984,6 +17137,7 @@ Error RenderingDevice::_stall_for_frame(uint32_t p_frame, bool p_nonblocking) {
 				RenderCaptureTestHooks::observe_readback_completed(request.buffer.get_id(), byte_size);
 #endif
 				if (!capture && !result->qualification_owned) {
+					unmap_cached_staging();
 					request.callback.call(result->bytes);
 				}
 			}

@@ -166,6 +166,7 @@ Error Registry::output_metadata_selection_prepare(ProductionPhysicalContextRef c
 	for (uint32_t i = 0; i < owner->mesh_count; ++i) { new (&owner->mesh_rows[i]) SelectionMeshRow; }
 	for (uint32_t i = 0; i < owner->material_count; ++i) { new (&owner->material_rows[i]) SelectionMaterialRow; }
 	production_output_metadata_move(owner->lease, allocation);
+	request->has_output_alias_or_metadata = true;
 	resource.metadata_kind = 2;
 	out.selection = { ref, input.metadata_resource_slot, 0, resource.declaration.original_generation };
 	auto finish = [&](Error result) {

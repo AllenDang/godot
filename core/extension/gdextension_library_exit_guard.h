@@ -78,6 +78,8 @@ class GDExtensionLoader;
 class GDExtensionLibraryLoader;
 class Object;
 class ClassDB;
+struct AngeProductionSetCreateItemV1;
+struct AngeProductionStorageImportItemV1;
 #ifdef TESTS_ENABLED
 namespace TestDeviceExitEntry {
 struct Access;
@@ -120,6 +122,7 @@ struct BufferReadbackSourceCapture;
 struct NativeSourceIssueView;
 struct PersistentSetKey;
 struct PersistentSetEntry;
+struct ProductionBatchPrepCache;
 // Core physical call-frame identity only. Its serial is issued by the actual
 // protected RT entry and expires on return; no Runtime/source authority.
 using ProductionPhysicalContextRef = GDExtensionProductionPhysicalContextRefV1;
@@ -712,7 +715,7 @@ private:
 #endif
 	void production_control_dispatch(uint64_t, uint64_t, uint64_t, uint64_t);
 	void production_persistent_sets_close_drain_rt(uint64_t, uint64_t);
-	void production_observe_completed_frames_rt(RenderingDevice &, bool p_allow_pure_compute_wait = false);
+	void production_observe_completed_frames_rt(RenderingDevice &, bool p_allow_pure_compute_wait = false, bool p_advance_idle_ttl = true);
 	static constexpr uint32_t RECORD_CAPACITY = MAX_LIVE_GENERATIONS;
 	static constexpr uint32_t VIEW_CAPACITY = 8192;
 	static constexpr uint32_t NORMAL_RELAY_CAPACITY = 4096;
@@ -1032,8 +1035,12 @@ private:
 #endif
 	static thread_local ProductionOutputPreparationScope *production_output_preparation_scope;
 	std::atomic<uint64_t> resource_permission_epoch{ 1 };
-	void bump_resource_permission_epoch() {
+	std::atomic<uint64_t> retained_physical_epoch{ 1 };
+	void bump_resource_permission_epoch(bool p_physical_changed = true) {
 		resource_permission_epoch.fetch_add(1, std::memory_order_release);
+		if (p_physical_changed) {
+			retained_physical_epoch.fetch_add(1, std::memory_order_release);
+		}
 	}
 	Error production_output_preparation_begin(ProductionOutputPin &, RenderingDevice &, uint32_t, uint32_t, uint64_t, ProductionOutputPreparationScope &);
 	Error production_output_preparation_begin_row(ProductionOutputPin &, RenderingDevice &, uint32_t, uint32_t, uint32_t, uint64_t, ProductionOutputPreparationScope &, const ::RendererRD::ExternalPacketViewLease * = nullptr);
@@ -1132,7 +1139,7 @@ private:
 	Error production_action_locked(ProductionRequest &, uint64_t, uint32_t, ProductionActionCell *&);
 	Error production_membership_bound_locked(RenderingDevice &, uint32_t, uint32_t, uint32_t &) const;
 	Error production_membership_bound_idle_locked(RenderingDevice &, uint32_t, uint32_t, uint32_t &) const;
-	Error production_dispatch_closure_locked(const ProductionRequest &, RenderingDevice &, const ProductionActionCell &, const GDExtensionProductionDispatchV2 &, bool *r_static_ok = nullptr) const;
+	Error production_dispatch_closure_locked(const ProductionRequest &, RenderingDevice &, const ProductionActionCell &, const GDExtensionProductionDispatchV2 &, bool *r_static_ok = nullptr, ProductionBatchPrepCache *p_batch_cache = nullptr) const;
 	bool production_use_matches_locked(const ProductionRequest &, const ProductionActionCell &, uint32_t, uint64_t, uint64_t, uint32_t) const;
 	Error production_freeze_locked(ProductionRequest &);
 	GDExtensionDeviceSessionResultV1 production_request_requirements_internal(GDExtensionProductionAttachmentRefV1 ref, const GDExtensionProductionActionV2 *actions, uint32_t action_count, const GDExtensionProductionResourceV1 *resources, uint32_t resource_count, const GDExtensionProductionUseV1 *uses, uint32_t use_count, const GDExtensionProductionUploadV2 *uploads, uint32_t upload_count, const GDExtensionProductionReadbackSourceV1 *readbacks, uint32_t readback_count, uint32_t binding_count, uint64_t payload_bytes, const GDExtensionProductionOutputDemandInputV1 *outputs, uint32_t output_count, GDExtensionProductionOutputGuardDemandV1 *demands, uint32_t demand_capacity, GDExtensionProductionMetadataQuoteV1 *out);
@@ -1180,15 +1187,20 @@ private:
 	bool production_attachment_is_closing_locked(const ProductionAttachment &, const RenderingDevice *) const;
 	void production_persistent_sets_evict_for_dependency_rt(RenderingDevice *, QualificationPhysicalReturn *);
 	void production_persistent_sets_reap_and_retire_rt(RenderingDevice *, bool p_unlock_rd_around_free, bool p_advance_idle_ttl = true);
-	GDExtensionDeviceSessionResultV1 production_set_create_try_fast_locked(ProductionRequest &, uint32_t, uint32_t, uint32_t, const GDExtensionProductionSetBindingV1 *, uint32_t, bool &r_handled, uint32_t *r_miss_kind = nullptr);
+	GDExtensionDeviceSessionResultV1 production_set_create_try_fast_locked(ProductionRequest &, uint32_t, uint32_t, uint32_t, const GDExtensionProductionSetBindingV1 *, uint32_t, bool &r_handled, uint32_t *r_miss_kind = nullptr, ProductionBatchPrepCache *p_batch_cache = nullptr);
+	GDExtensionDeviceSessionResultV1 production_set_create_batch_fast_locked(ProductionRequest &, const AngeProductionSetCreateItemV1 *, uint32_t, const GDExtensionProductionSetBindingV1 *, uint32_t, uint32_t p_start, uint32_t &r_consumed, uint32_t &r_failed_index, ProductionBatchPrepCache *p_batch_cache);
 	GDExtensionDeviceSessionResultV1 production_set_create_miss_rt_locked(ProductionRequest &, RenderingDevice &, uint32_t, uint32_t, uint32_t, const GDExtensionProductionSetBindingV1 *, uint32_t, bool &r_handled);
-	GDExtensionDeviceSessionResultV1 production_import_storage_locked(ProductionRequest &, RenderingDevice &, uint32_t, const GDExtensionStorageBackingV1 &);
-	GDExtensionDeviceSessionResultV1 production_import_unit_locked(ProductionRequest &, RenderingDevice &, uint32_t, const GDExtensionNativeUnitBackingV1 &);
-	GDExtensionDeviceSessionResultV1 production_prepare_dispatch_locked(ProductionRequest &, RenderingDevice &, const GDExtensionProductionDispatchV2 &, const void *, uint32_t, bool = false);
+	GDExtensionDeviceSessionResultV1 production_set_create_scene_depth_rt_locked(ProductionRequest &, RenderingDevice &, uint32_t, uint32_t, uint32_t, const GDExtensionProductionSetBindingV1 *, uint32_t, bool &r_handled, bool &r_rd_locked);
+	GDExtensionDeviceSessionResultV1 production_import_storage_locked(ProductionRequest &, RenderingDevice &, uint32_t, const GDExtensionStorageBackingV1 &, ProductionBatchPrepCache *p_batch_cache = nullptr);
+	GDExtensionDeviceSessionResultV1 production_import_storage_batch_locked(ProductionRequest &, RenderingDevice &, const AngeProductionStorageImportItemV1 *, uint32_t, uint32_t &r_done, ProductionBatchPrepCache *p_batch_cache);
+	GDExtensionDeviceSessionResultV1 production_import_unit_locked(ProductionRequest &, RenderingDevice &, uint32_t, const GDExtensionNativeUnitBackingV1 &, ProductionBatchPrepCache *p_batch_cache = nullptr);
+	GDExtensionDeviceSessionResultV1 production_prepare_dispatch_locked(ProductionRequest &, RenderingDevice &, const GDExtensionProductionDispatchV2 &, const void *, uint32_t, bool = false, ProductionBatchPrepCache *p_batch_cache = nullptr);
 	GDExtensionDeviceSessionResultV1 production_prepare_readback_locked(ProductionRequest &, uint64_t, uint32_t);
-	Error production_observe_service(GDExtensionProductionRequestRefV1, const GDExtensionProductionServiceBudgetV1 &);
+	Error production_observe_service(GDExtensionProductionRequestRefV1, const GDExtensionProductionServiceBudgetV1 &, GDExtensionProductionReportV2 *r_fast_report = nullptr, bool *r_fast_report_ready = nullptr);
 	Error production_sets_step_locked(ProductionRequest &, RenderingDevice &, const GDExtensionProductionServiceBudgetV1 &, ProductionServiceUsage &);
 	Error production_readback_delivery(BufferReadbackSourceCapture &, bool);
+	Error production_readback_delivery_batch_begin(uint64_t p_request_serial, BufferReadbackSourceCapture *const *p_captures, uint32_t p_count, void *&r_request_cookie);
+	void production_readback_delivery_batch_end(void *p_request_cookie, uint32_t p_revision_steps);
 	bool production_readback_ready_to_pump(const BufferReadbackSourceCapture &);
 	void production_native_effect_enter_locked(ProductionRequest &);
 	void production_append_effect_enter_locked(ProductionRequest &);
@@ -1204,7 +1216,7 @@ private:
 	void production_seal_graphs_locked(RenderingDevice &);
 	Error production_retain_sources_locked(RenderingDevice &, uint32_t, uint64_t, const NativeSourceIssueView * = nullptr);
 	void production_capture_issue_locked(RenderingDevice &, uint32_t, const NativeSourceIssueView &, Error, uint32_t = UINT32_MAX, uint64_t = 0, uint64_t = 0);
-	GDExtensionDeviceSessionResultV1 production_prepare_upload_locked(ProductionRequest &, const GDExtensionProductionUploadV2 &, const void *, uint64_t, bool = false);
+	GDExtensionDeviceSessionResultV1 production_prepare_upload_locked(ProductionRequest &, const GDExtensionProductionUploadV2 &, const void *, uint64_t, bool = false, ProductionBatchPrepCache *p_batch_cache = nullptr);
 	GDExtensionDeviceSessionResultV1 production_prepare_upload_locked(ProductionRequest &, const GDExtensionProductionUploadV1 &, const void *, uint64_t);
 	Error production_material_qualification_observe_locked(ProductionRequest &, RenderingDevice &, const GDExtensionProductionServiceBudgetV1 &, ProductionServiceUsage &);
 	bool production_material_qualification_needs_in_place_maintenance_locked(const ProductionRequest &) const;
@@ -1219,11 +1231,11 @@ private:
 	Error production_unpin_resources_locked(ProductionRequest &);
 	Error production_entity_return_locked(ProductionAttachment &);
 	GDExtensionDeviceSessionResultV1 production_cancel_locked(ProductionRequest &);
-	GDExtensionDeviceSessionResultV1 production_release_locked(ProductionRequest &, RenderingDevice *, bool, const GDExtensionProductionServiceBudgetV1 * = nullptr, ProductionServiceUsage * = nullptr, bool = false);
-	bool production_release_main_fast_path_eligible_locked(const ProductionRequest &, const GDExtensionProductionServiceBudgetV1 &, const GDExtensionProductionReportV2 &) const;
+	GDExtensionDeviceSessionResultV1 production_release_locked(ProductionRequest &, RenderingDevice *, bool, const GDExtensionProductionServiceBudgetV1 * = nullptr, ProductionServiceUsage * = nullptr, bool = false, bool p_fast_path_preverified = false, bool p_fast_path_has_pins = false);
+	bool production_release_main_fast_path_eligible_locked(const ProductionRequest &, const GDExtensionProductionServiceBudgetV1 &, const GDExtensionProductionReportV2 &, RenderingDevice * = nullptr, uint32_t *r_sd_slot_count = nullptr, bool *r_has_pins = nullptr) const;
 	bool production_release_owner_tail_locked(const ProductionRequest &, RenderingDevice *, bool) const;
 	void production_release_owner_execute_locked(ProductionRequest &, RenderingDevice *);
-	Error production_native_owner_locked(const ProductionRequest &, uint32_t, const ProductionNativeCell *&) const;
+	Error production_native_owner_locked(const ProductionRequest &, uint32_t, const ProductionNativeCell *&, bool p_graphs_verified = false) const;
 	Error production_poll_native_locked(ProductionRequest &, RenderingDeviceDriver &, const GDExtensionProductionServiceBudgetV1 &, bool, ProductionServiceUsage &);
 	Error production_native_fact_locked(const ProductionRequest &, uint32_t, GDExtensionProductionFactV2 &) const;
 	Error production_report_contents_locked(const ProductionRequest &, GDExtensionProductionReportV2 &, Error *r_native_cause = nullptr) const;

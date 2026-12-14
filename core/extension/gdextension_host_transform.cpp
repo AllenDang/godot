@@ -114,6 +114,7 @@ GDExtensionDeviceSessionResultV1 Registry::production_prepare_host_transform(GDE
 	}
 	// Runtime's original HostControlService authenticates and pins its source.
 	// This immutable value copy issues neither that authority nor a view grant.
+	request->ever_had_scene_action = true;
 	action.preinput_host_transform = sample;
 	action.preinput_host_prepared = true;
 	return status(OK);
@@ -144,6 +145,7 @@ GDExtensionDeviceSessionResultV1 Registry::production_prepare_output_scene(GDExt
 	// Same trust boundary as prepare_host_transform: original E09 checks and
 	// retains the semantic source. Core binds only physical values here, and
 	// checks the actual committed instance later in the original RT operation.
+	request->ever_had_scene_action = true;
 	action.output_scene = *input;
 	action.output_scene_prepared = true;
 	return status(OK);

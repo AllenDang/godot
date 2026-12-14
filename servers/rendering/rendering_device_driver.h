@@ -840,6 +840,12 @@ public:
 		uint64_t size = 0;
 	};
 
+	struct BufferBatchCopy {
+		BufferID source;
+		BufferID destination;
+		BufferCopyRegion region;
+	};
+
 	struct TextureCopyRegion {
 		TextureSubresourceLayers src_subresources;
 		Vector3i src_offset;
@@ -858,6 +864,7 @@ public:
 
 	virtual void command_clear_buffer(CommandBufferID p_cmd_buffer, BufferID p_buffer, uint64_t p_offset, uint64_t p_size) = 0;
 	virtual void command_copy_buffer(CommandBufferID p_cmd_buffer, BufferID p_src_buffer, BufferID p_dst_buffer, VectorView<BufferCopyRegion> p_regions) = 0;
+	virtual void command_copy_buffer_batch(CommandBufferID p_cmd_buffer, VectorView<BufferBatchCopy> p_copies);
 
 	virtual void command_copy_texture(CommandBufferID p_cmd_buffer, TextureID p_src_texture, TextureLayout p_src_texture_layout, TextureID p_dst_texture, TextureLayout p_dst_texture_layout, VectorView<TextureCopyRegion> p_regions) = 0;
 	virtual void command_resolve_texture(CommandBufferID p_cmd_buffer, TextureID p_src_texture, TextureLayout p_src_texture_layout, uint32_t p_src_layer, uint32_t p_src_mipmap, TextureID p_dst_texture, TextureLayout p_dst_texture_layout, uint32_t p_dst_layer, uint32_t p_dst_mipmap) = 0;
@@ -1207,6 +1214,7 @@ public:
 		API_TRAIT_SHADER_GROUP_BASE_ALIGNMENT,
 		API_TRAIT_SHADER_GROUP_HANDLE_ALIGNMENT,
 		API_TRAIT_COALESCE_COMPUTE_PASSES,
+		API_TRAIT_LEVEL_FENCE_SYNCHRONIZATION,
 	};
 
 	enum ShaderChangeInvalidation {
