@@ -684,7 +684,9 @@ float linearize_sep_depth(float z) {
 }
 
 vec3 composite_sep_trans(vec2 uv, vec3 base_rgb) {
-	ivec2 isize = textureSize(sep_trans_color, 0).xy;
+	ivec2 isize = (cinema.sep_trans_params.x > 0.5 && cinema.sep_trans_params.y > 0.5)
+			? ivec2(cinema.sep_trans_params.xy)
+			: textureSize(sep_trans_color, 0).xy;
 	vec3 trans_premul = vec3(0.0);
 	float trans_mod = 1.0;
 	if ((params.optics & 128u) == 0u) {

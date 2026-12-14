@@ -1796,6 +1796,12 @@ RenderAngeUnified::TileLightFeatures RenderAngeUnified::_build_unified_lighting_
 	active_ubo_cpu.gi_cascade_scroll_offset[0][2] = float((!quality.screen_ao ? 1 : 0) |
 			(!quality.screen_bounce ? 2 : 0) | (!quality.screen_bent_normal ? 4 : 0) |
 			(!quality.world_bounce ? 8 : 0) | (!quality.voxel_visibility ? 16 : 0) | (!quality.contact_shadows ? 32 : 0));
+	{
+		const Size2i max_in = rb->get_internal_size();
+		const Size2i prev_eff = rb->get_prev_effective_internal_size();
+		active_ubo_cpu.gi_cascade_scroll_offset[2][1] = float(MAX(prev_eff.x, 1)) / float(MAX(max_in.x, 1));
+		active_ubo_cpu.gi_cascade_scroll_offset[2][2] = float(MAX(prev_eff.y, 1)) / float(MAX(max_in.y, 1));
+	}
 	world_probe_gain = quality.world_bounce ? active_ubo_cpu.gi_params0[0] : 0.0f;
 
 	if (primary_sun_instance.is_valid()) {
@@ -3673,7 +3679,7 @@ void RenderAngeUnified::_setup_environment(const RenderDataRD *p_render_data, bo
 	scene_state.uniform_buffers.prepare_for_upload();
 	float scale_sq = 1.0f;
 	if (p_render_data->render_buffers.is_valid()) {
-		const Size2i in_sz = p_render_data->render_buffers->get_internal_size();
+		const Size2i in_sz = p_render_data->render_buffers->get_effective_internal_size();
 		const Size2i out_sz = p_render_data->render_buffers->get_target_size();
 		if (in_sz.x > 0 && out_sz.x > 0 && in_sz.x < out_sz.x) {
 			const float ratio = float(in_sz.x) / float(out_sz.x);

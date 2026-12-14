@@ -47,13 +47,15 @@ void main() {
 	vec3 trans_premul = vec3(0.0);
 	float trans_mod = 1.0;
 
+	ivec2 isize = (params.internal_size.x > 0.5 && params.internal_size.y > 0.5)
+			? ivec2(params.internal_size)
+			: textureSize(sep_trans_color, 0);
 	if (params.upscaled == 0u) {
-		ivec2 ip = clamp(p, ivec2(0), textureSize(sep_trans_color, 0) - 1);
+		ivec2 ip = clamp(p, ivec2(0), isize - 1);
 		trans_premul = texelFetch(sep_trans_color, ip, 0).rgb;
 		trans_mod = clamp(texelFetch(sep_trans_modulate, ip, 0).r, 0.0, 1.0);
 	} else {
 		// Depth-guarded 2x2 bilateral upsample prevents foreground translucency bleeding across silhouettes.
-		ivec2 isize = textureSize(sep_trans_color, 0);
 		vec2 fpos = uv * vec2(isize) - 0.5;
 		ivec2 p0 = ivec2(floor(fpos));
 		vec2 f = fract(fpos);

@@ -439,6 +439,8 @@ void RealtimeHybridGI::update_world_and_screen_probes(
 	r_ubo.gi_cascade_scroll_offset[1][1] = 2.0f;
 	r_ubo.gi_cascade_scroll_offset[1][2] = 0.5f;
 	r_ubo.gi_cascade_scroll_offset[2][0] = 0.5f;
+	r_ubo.gi_cascade_scroll_offset[2][1] = 1.0f;
+	r_ubo.gi_cascade_scroll_offset[2][2] = 1.0f;
 
 	const bool depth_valid = p_prev_frame_valid && p_prev_depth_tex.is_valid();
 	// Switching Flora resolve paths can replace scene color while the depth history is still valid.

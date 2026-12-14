@@ -57,7 +57,7 @@ RID SeparateTranslucency::output_slice(const Ref<RenderSceneBuffersRD> &rb, uint
 RID SeparateTranslucency::composite(const Ref<RenderSceneBuffersRD> &rb, const RenderSceneDataRD &scene, RID p_scene_color, Size2i p_color_size, RID p_depth) {
 	constexpr uint32_t usage = RD::TEXTURE_USAGE_COLOR_ATTACHMENT_BIT | RD::TEXTURE_USAGE_SAMPLING_BIT;
 	const uint32_t views = rb->get_view_count();
-	const Size2i internal_size = rb->get_internal_size();
+	const Size2i internal_size = rb->get_effective_internal_size();
 	if (!rb->has_texture(RB_SCOPE_SEP_TRANS, SNAME("composited")) ||
 			rb->get_texture_slice_size(RB_SCOPE_SEP_TRANS, SNAME("composited"), 0) != p_color_size) {
 		rb->create_texture(RB_SCOPE_SEP_TRANS, SNAME("composited"), RD::DATA_FORMAT_R16G16B16A16_SFLOAT, usage, RD::TEXTURE_SAMPLES_1, p_color_size, views);

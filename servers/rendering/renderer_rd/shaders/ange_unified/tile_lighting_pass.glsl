@@ -222,7 +222,9 @@ float ange_eval_screen_contact_shadow(vec4 prev_clip_pos, vec3 world_geo_n, vec4
 		if (any(lessThan(suv, vec2(0.003))) || any(greaterThan(suv, vec2(0.997)))) {
 			break;
 		}
-		float scene_ndc_z = textureLod(sampler2D(prev_depth_pyramid, SAMPLER_NEAREST_CLAMP), suv, 0.0).r;
+		vec2 prev_depth_scale = ange_unified.gi_cascade_scroll_offset[2].yz;
+		vec2 depth_uv = suv * (prev_depth_scale.x > 0.0 ? prev_depth_scale : vec2(1.0));
+		float scene_ndc_z = textureLod(sampler2D(prev_depth_pyramid, SAMPLER_NEAREST_CLAMP), depth_uv, 0.0).r;
 		if (scene_ndc_z <= 1e-6 || scene_ndc_z <= pclip.z * inv_w) {
 			continue;
 		}
