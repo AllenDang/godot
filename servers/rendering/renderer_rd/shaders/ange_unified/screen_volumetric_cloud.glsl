@@ -120,10 +120,10 @@ void main() {
 		// enter again. March only the occupied intervals, in front-to-back order.
 		for (int segment = 0; segment < 2; ++segment) {
 			float end = inner.x > start && inner.y > inner.x ? min(stop,inner.x) : stop;
-			float coarse = (end - start) / (ultra ? 32.0 : (high ? 22.0 : 16.0));
-			float fine = min(coarse * 0.5, ultra ? 0.016 : (high ? 0.026 : 0.042));
+			float coarse = (end - start) / (ultra ? 32.0 : (high ? 16.0 : 12.0));
+			float fine = min(coarse * 0.5, ultra ? 0.016 : (high ? 0.036 : 0.050));
 			float boundary = -1.0;
-			int budget = ultra ? 56 : (high ? 38 : 26);
+			int budget = ultra ? 56 : (high ? 24 : 18);
 			for (int i = 0; i < budget && start < end && T >= 0.01; ++i) {
 				Deck deck;
 				float h;
@@ -148,7 +148,7 @@ void main() {
 					if (start - boundary >= 0.30) boundary = -1.0;
 					continue;
 				}
-				float tau = shadow_depth(pos, light, ultra || (high && start - boundary < 0.25), deck);
+				float tau = shadow_depth(pos, light, ultra || (high && start - boundary < 0.14), deck);
 				vec4 beer = cloud_orders(tau);
 				float powder = beer_powder(rho, tau);
 				vec3 multi = (sun * dot(phase_s, beer) + moon * dot(phase_m, beer)) * powder;

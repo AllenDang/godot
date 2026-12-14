@@ -31,7 +31,7 @@ layout(push_constant, std430) uniform Shafts {
 float mountain_light(vec3 world, vec3 sun, float jitter) {
 	float visibility = 1.0;
 	float distance_m = 65.0 * exp2(1.5 * jitter);
-	for (int j = 0; j < 4; ++j) {
+	for (int j = 0; j < 3; ++j) {
 		vec3 q = world + sun * distance_m;
 		if (q.y > max(shaft.heights.x + shaft.heights.y, shaft.heights.w)) break;
 		vec2 uv = (q.xz - shaft.rect.xy) * shaft.rect.zw;
@@ -44,7 +44,7 @@ float mountain_light(vec3 world, vec3 sun, float jitter) {
 				height = shaft.heights.w * textureLod(horizon_max_height, uv, float(j)).r;
 		}
 		visibility = min(visibility, smoothstep(-0.035, 0.035, (q.y - height) / distance_m));
-		distance_m *= 3.6;
+		distance_m *= 4.6;
 	}
 	return visibility;
 }
@@ -76,7 +76,7 @@ void main() {
 	// already carry the low-frequency atmospheric light.
 	vec3 flux = LFV_SUN.color * LFV_SUN.energy * shaft.medium.x * (phase / (1.0 + 2.5 * phase));
 	float seed = fract(texelFetch(blue_noise,id & 31,0).r + 0.61803399 * view.settings.w);
-	int count = view.settings.z >= 3.0 ? 24 : (view.settings.z >= 2.0 ? 20 : 16);
+	int count = view.settings.z >= 3.0 ? 20 : (view.settings.z >= 2.0 ? 12 : 10);
 	float span = min(scene, 7200.0);
 	float ratio = exp2(log2(1.0 + span / 9.0) / float(count));
 	float start = 0.0, T = 1.0, lit = 0.0, moment = 0.0;

@@ -122,10 +122,8 @@ float density_at(vec3 pos, out Deck deck, out float h) {
 	float storm = p.rain_virga_params.y;
 	vec3 q = coord*0.5;
 	q.y += 0.035 * storm * p.rain_virga_params.z;
-	vec3 dx = vec3(1.0/32.0,0,0);
-	vec3 dz = dx.zyx;
-	vec2 curl = vec2(textureLod(erosion_tex,q+dz,0.0).a - textureLod(erosion_tex,q-dz,0.0).a,
-			textureLod(erosion_tex,q-dx,0.0).a - textureLod(erosion_tex,q+dx,0.0).a);
+	vec4 warp = textureLod(erosion_tex, q, 0.0);
+	vec2 curl = (warp.ga * 2.0 - 1.0) * 0.55;
 	coord.xz += curl * (0.11 + 0.32 * h * h) * (1.0 + 0.9 * storm);
 	float fbm = dot(textureLod(erosion_tex, coord * 2.0, 0.0).rgb, OCTAVES);
 	float wisps = mix(fbm, 1.0 - fbm, smoothstep(0.05, 0.55, h));
