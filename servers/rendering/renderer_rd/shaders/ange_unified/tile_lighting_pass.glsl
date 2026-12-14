@@ -192,15 +192,15 @@ float ange_sample_omni_dp_pcf(texture2D shadow_tex, const float blur_scale, cons
 // 6-Step Micro-Range Screen-Space Contact Shadows (SSCS):
 // Seals <4.5cm shadow-map normal-bias Peter-Panning gaps at object bases without casting staircase bands!
 float ange_eval_screen_contact_shadow(const vec4 prev_clip_pos, const vec3 world_geo_n, const vec4 clip_dir, const float view_dist, const float frame_cnt) {
-	if ((tile_view_features & TILE_CONTACT_SHADOWS) == 0u || ange_lighting_disabled(ANGE_NO_CONTACT_SHADOW) || ange_unified.gi_sky_ambient_ground.w <= 0.5 || view_dist >= 20.0 || abs(projection_matrix[2][3]) < 0.5) {
+	if ((tile_view_features & TILE_CONTACT_SHADOWS) == 0u || ange_lighting_disabled(ANGE_NO_CONTACT_SHADOW) || ange_unified.gi_sky_ambient_ground.w <= 0.5 || view_dist >= 45.0 || abs(projection_matrix[2][3]) < 0.5) {
 		return 1.0;
 	}
-	float dist_fade = 1.0 - smoothstep(12.0, 20.0, view_dist);
+	float dist_fade = 1.0 - smoothstep(35.0, 45.0, view_dist);
 	float jitter = ange_shadow_ign(gl_FragCoord.xy + vec2(17.0, 31.0), frame_cnt);
 	float normal_bias = max(0.008, view_dist * 0.0025);
 	const float t_min = 0.008;
-	const float t_max = 0.046;
-	const float t_span = t_max - t_min;
+	float t_max = mix(0.06, 0.42, smoothstep(2.0, 35.0, view_dist));
+	float t_span = t_max - t_min;
 	// Reuse shared prev_clip_pos and CPU-precomputed primary_sun_prev_clip_dir (1 mat4*vec4 instead of 2).
 	vec4 clip_origin = prev_clip_pos + (ange_unified.prev_view_proj * vec4(world_geo_n, 0.0)) * normal_bias;
 	float proj32 = projection_matrix[3][2];
@@ -229,10 +229,10 @@ float ange_eval_screen_contact_shadow(const vec4 prev_clip_pos, const vec3 world
 		float scene_lin_z = proj32 / max(scene_ndc_z + proj22, 1e-6);
 		float occ_thickness = pclip.w - scene_lin_z;
 		float min_thick = max(0.007, pclip.w * 0.0035);
-		const float max_thick = 0.042;
+		float max_thick = t_max * 0.82;
 		if (occ_thickness > min_thick && occ_thickness < max_thick) {
 			float atten = (1.0 - frac_t * 0.55) * (1.0 - smoothstep(max_thick * 0.55, max_thick, occ_thickness));
-			hit_occ = max(hit_occ, atten);
+			hit_occ = max(hit_occ, atten * smoothstep(min_thick, min_thick * 1.5, occ_thickness));
 		}
 	}
 	return 1.0 - clamp(hit_occ * dist_fade * 0.72, 0.0, 0.72);
