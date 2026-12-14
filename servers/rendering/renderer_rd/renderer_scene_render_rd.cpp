@@ -474,7 +474,7 @@ void RendererSceneRenderRD::_render_buffers_copy_depth_texture(const RenderDataR
 
 				resolve_effects->resolve_depth_raster(rb->get_depth_msaa(v), depth_back_fb, texture_multisamples[rb->get_msaa_3d()], p_nearest_surface);
 			} else {
-				copy_effects->copy_to_fb_rect(depth_texture, depth_back_fb, Rect2i(0, 0, size.x, size.y));
+				copy_effects->copy_to_fb_rect(depth_texture, depth_back_fb, Rect2i(0, 0, size.x, size.y), false, false, false, false, RID(), false, false, false, false, Rect2(), 1.0, false);
 			}
 		}
 	}
@@ -630,11 +630,14 @@ void RendererSceneRenderRD::_render_buffers_post_process_and_tonemap(const Rende
 			}
 		}
 
-		max_glow_index = MIN(max_glow_index, mipmaps - 1);
+		max_glow_index = MIN(max_glow_index, can_use_storage ? (mipmaps - 1) : (mipmaps - 2));
+		if (!can_use_storage && mipmaps < 2) {
+			max_glow_index = -1;
+		}
 
 		float luminance_multiplier = rb->get_luminance_multiplier();
 		const RID luminance_texture = RSG::camera_attributes->camera_attributes_uses_auto_exposure(p_render_data->camera_attributes) ? luminance->get_current_luminance_buffer(rb) : RID();
-		if (can_use_storage) {
+		if (max_glow_index >= 0 && can_use_storage) {
 			RD::get_singleton()->draw_command_begin_label("Gaussian Glow");
 			for (uint32_t l = 0; l < rb->get_view_count(); l++) {
 				Size2i vp_size = rb->get_texture_slice_size(RB_SCOPE_BUFFERS, RB_TEX_BLUR_1, 0);
@@ -650,7 +653,7 @@ void RendererSceneRenderRD::_render_buffers_post_process_and_tonemap(const Rende
 				}
 			}
 			RD::get_singleton()->draw_command_end_label();
-		} else {
+		} else if (max_glow_index >= 0) {
 			// For the mobile renderer we blur down and up the mip chain. Which works out to (2*level-1) passes. This
 			// allows us to gather our levels at low resolutions and ultimately save a lot of texture read bandwidth.
 			// The tradeoff is that we need to use single-pass blur to minimize the number of render passes.

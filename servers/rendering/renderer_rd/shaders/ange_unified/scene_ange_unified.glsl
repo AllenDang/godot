@@ -991,7 +991,11 @@ layout(location = 1) out float fog_eligibility;
 
 #include "../environment/mobile_fog_transport_inc.glsl"
 #if !defined(MODE_GBUFFER) || defined(MODE_UNSHADED) || defined(EMISSION_USED)
+#if defined(MODE_GBUFFER) && !defined(MODE_UNSHADED)
+#define NATIVE_NEAR_FOG_TRANSMITTANCE_ONLY
+#endif
 #include "native_local_fog_inc.glsl"
+#undef NATIVE_NEAR_FOG_TRANSMITTANCE_ONLY
 #endif
 
 float legacy_fog_amount(vec3 vertex) {
@@ -1595,7 +1599,7 @@ void main() {
 	if (dot(exposed_em, exposed_em) > 1e-8) {
 		vec3 fog_T = vec3(1.0);
 		if (scene_data.air.froxel_params.x == 2.0 && scene_data.height_fog.control.w > 0.0) {
-			fog_T = native_near_fog(vertex).transmittance;
+			fog_T = native_near_fog_transmittance(vertex);
 			if (scene_data.height_fog.options.z == 0.0 && !sc_disable_fog() && bool(scene_data.flags & SCENE_DATA_FLAGS_USE_FOG)) fog_T *= 1.0 - legacy_fog_amount(vertex);
 		} else if (scene_data.height_fog.options.z > 0.0) {
 			fog_T = vec3(native_height_fog_transmittance(vertex));
