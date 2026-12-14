@@ -31,7 +31,7 @@
 #pragma once
 
 #include "servers/rendering/renderer_rd/pipeline_cache_rd.h"
-#include "servers/rendering/renderer_rd/shaders/effects/luminance_reduce.glsl.gen.h"
+#include "servers/rendering/renderer_rd/shaders/effects/luminance_histogram.glsl.gen.h"
 #include "servers/rendering/renderer_rd/shaders/effects/luminance_reduce_raster.glsl.gen.h"
 #include "servers/rendering/renderer_rd/storage_rd/render_scene_buffers_rd.h"
 
@@ -43,26 +43,16 @@ class Luminance {
 private:
 	bool prefer_raster_effects;
 
-	enum LuminanceReduceMode {
-		LUMINANCE_REDUCE_READ,
-		LUMINANCE_REDUCE,
-		LUMINANCE_REDUCE_WRITE,
-		LUMINANCE_REDUCE_MAX
+	struct HistogramParams {
+		float min_luminance, max_luminance, adjustment, multiplier;
+		float low_percentile, high_percentile;
 	};
 
-	struct LuminanceReducePushConstant {
-		int32_t source_size[2];
-		float max_luminance;
-		float min_luminance;
-		float exposure_adjust;
-		float pad[3];
-	};
-
-	struct LuminanceReduce {
-		LuminanceReduceShaderRD shader;
-		RID shader_version;
-		RID pipelines[LUMINANCE_REDUCE_MAX];
-	} luminance_reduce;
+	LuminanceHistogramShaderRD histogram_shader;
+	RID histogram_version;
+	RID histogram_pipeline[2];
+	float low_percentile = 0.15f;
+	float high_percentile = 0.95f;
 
 	enum LuminanceReduceRasterMode {
 		LUMINANCE_REDUCE_FRAGMENT_FIRST,
@@ -98,6 +88,7 @@ public:
 		void allocate(Size2i p_size);
 		Vector<RID> reduce;
 		RID current;
+		RID histogram;
 
 		virtual void configure(RenderSceneBuffersRD *p_render_buffers) override;
 		virtual void free_data() override;

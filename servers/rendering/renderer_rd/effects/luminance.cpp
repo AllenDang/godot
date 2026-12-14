@@ -30,6 +30,7 @@
 
 #include "luminance.h"
 
+#include "core/config/project_settings.h"
 #include "servers/rendering/renderer_rd/framebuffer_cache_rd.h"
 #include "servers/rendering/renderer_rd/storage_rd/material_storage.h"
 #include "servers/rendering/renderer_rd/uniform_set_cache_rd.h"
@@ -37,7 +38,10 @@
 using namespace RendererRD;
 
 Luminance::Luminance(bool p_prefer_raster_effects) {
-	prefer_raster_effects = p_prefer_raster_effects;
+	// Mobile scene color only needs sampling. The sole storage image
+	// is our own 1x1 R32F result, independent of the scene attachment.
+	prefer_raster_effects = p_prefer_raster_effects && !RD::get_singleton()->texture_is_format_supported_for_usage(
+			RD::DATA_FORMAT_R32_SFLOAT, RD::TEXTURE_USAGE_STORAGE_BIT | RD::TEXTURE_USAGE_SAMPLING_BIT);
 
 	if (prefer_raster_effects) {
 		Vector<String> luminance_reduce_modes;
@@ -52,21 +56,14 @@ Luminance::Luminance(bool p_prefer_raster_effects) {
 			luminance_reduce_raster.pipelines[i].setup(luminance_reduce_raster.shader.version_get_shader(luminance_reduce_raster.shader_version, i), RD::RENDER_PRIMITIVE_TRIANGLES, RD::PipelineRasterizationState(), RD::PipelineMultisampleState(), RD::PipelineDepthStencilState(), RD::PipelineColorBlendState::create_disabled(), 0);
 		}
 	} else {
-		// Initialize luminance_reduce
-		Vector<String> luminance_reduce_modes;
-		luminance_reduce_modes.push_back("\n#define READ_TEXTURE\n");
-		luminance_reduce_modes.push_back("\n");
-		luminance_reduce_modes.push_back("\n#define WRITE_LUMINANCE\n");
-
-		luminance_reduce.shader.initialize(luminance_reduce_modes);
-		luminance_reduce.shader_version = luminance_reduce.shader.version_create();
-
-		for (int i = 0; i < LUMINANCE_REDUCE_MAX; i++) {
-			luminance_reduce.pipelines[i] = RD::get_singleton()->compute_pipeline_create(luminance_reduce.shader.version_get_shader(luminance_reduce.shader_version, i));
-		}
-
-		for (int i = 0; i < LUMINANCE_REDUCE_FRAGMENT_MAX; i++) {
-			luminance_reduce_raster.pipelines[i].clear();
+		low_percentile = GLOBAL_DEF("rendering/environment/auto_exposure/low_percentile", 0.15);
+		high_percentile = GLOBAL_DEF("rendering/environment/auto_exposure/high_percentile", 0.95);
+		low_percentile = CLAMP(low_percentile, 0.0f, 0.99f);
+		high_percentile = CLAMP(high_percentile, low_percentile + 0.01f, 1.0f);
+		histogram_shader.initialize({ "", "#define RESOLVE_HISTOGRAM\n" });
+		histogram_version = histogram_shader.version_create();
+		for (int i = 0; i < 2; ++i) {
+			histogram_pipeline[i] = RD::get_singleton()->compute_pipeline_create(histogram_shader.version_get_shader(histogram_version, i));
 		}
 	}
 }
@@ -75,7 +72,7 @@ Luminance::~Luminance() {
 	if (prefer_raster_effects) {
 		luminance_reduce_raster.shader.version_free(luminance_reduce_raster.shader_version);
 	} else {
-		luminance_reduce.shader.version_free(luminance_reduce.shader_version);
+		histogram_shader.version_free(histogram_version);
 	}
 }
 
@@ -90,12 +87,15 @@ void Luminance::LuminanceBuffers::configure(RenderSceneBuffersRD *p_render_buffe
 void Luminance::LuminanceBuffers::allocate(Size2i p_size) {
 	free_data();
 	source_size = p_size;
+	if (!prefer_raster_effects) {
+		histogram = RD::get_singleton()->storage_buffer_create(64 * 2 * sizeof(uint32_t));
+	}
 	int w = p_size.x;
 	int h = p_size.y;
 
 	while (true) {
-		w = MAX(w / 8, 1);
-		h = MAX(h / 8, 1);
+		w = prefer_raster_effects ? MAX(w / 8, 1) : 1;
+		h = prefer_raster_effects ? MAX(h / 8, 1) : 1;
 
 		RD::TextureFormat tf;
 		tf.format = RD::DATA_FORMAT_R32_SFLOAT;
@@ -131,6 +131,10 @@ void Luminance::LuminanceBuffers::free_data() {
 		RD::get_singleton()->free_rid(reduce[i]);
 	}
 	reduce.clear();
+	if (histogram.is_valid()) {
+		RD::get_singleton()->free_rid(histogram);
+		histogram = RID();
+	}
 	source_size = Size2i();
 
 	if (current.is_valid()) {
@@ -213,56 +217,26 @@ void Luminance::luminance_reduction(RID p_source_texture, const Size2i p_source_
 			RD::get_singleton()->draw_list_end();
 		}
 	} else {
-		LuminanceReducePushConstant push_constant;
-		memset(&push_constant, 0, sizeof(LuminanceReducePushConstant));
-
-		push_constant.source_size[0] = p_source_size.x;
-		push_constant.source_size[1] = p_source_size.y;
-		push_constant.max_luminance = p_max_luminance;
-		push_constant.min_luminance = p_min_luminance;
-		push_constant.exposure_adjust = p_adjust;
-
-		RD::ComputeListID compute_list = RD::get_singleton()->compute_list_begin();
-
-		for (int i = 0; i < p_luminance_buffers->reduce.size(); i++) {
-			RID shader;
-
-			if (i == 0) {
-				shader = luminance_reduce.shader.version_get_shader(luminance_reduce.shader_version, LUMINANCE_REDUCE_READ);
-				RD::Uniform u_source_texture(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 0, Vector<RID>({ default_sampler, p_source_texture }));
-
-				RD::get_singleton()->compute_list_bind_compute_pipeline(compute_list, luminance_reduce.pipelines[LUMINANCE_REDUCE_READ]);
-				RD::get_singleton()->compute_list_bind_uniform_set(compute_list, uniform_set_cache->get_cache(shader, 0, u_source_texture), 0);
-			} else {
-				RD::get_singleton()->compute_list_add_barrier(compute_list); //needs barrier, wait until previous is done
-
-				if (i == p_luminance_buffers->reduce.size() - 1 && !p_set) {
-					shader = luminance_reduce.shader.version_get_shader(luminance_reduce.shader_version, LUMINANCE_REDUCE_WRITE);
-					RD::Uniform u_current_texture(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 0, Vector<RID>({ default_sampler, p_luminance_buffers->current }));
-
-					RD::get_singleton()->compute_list_bind_compute_pipeline(compute_list, luminance_reduce.pipelines[LUMINANCE_REDUCE_WRITE]);
-					RD::get_singleton()->compute_list_bind_uniform_set(compute_list, uniform_set_cache->get_cache(shader, 2, u_current_texture), 2);
-				} else {
-					shader = luminance_reduce.shader.version_get_shader(luminance_reduce.shader_version, LUMINANCE_REDUCE);
-					RD::get_singleton()->compute_list_bind_compute_pipeline(compute_list, luminance_reduce.pipelines[LUMINANCE_REDUCE]);
-				}
-
-				RD::Uniform u_source_texture(RD::UNIFORM_TYPE_IMAGE, 0, p_luminance_buffers->reduce[i - 1]);
-				RD::get_singleton()->compute_list_bind_uniform_set(compute_list, uniform_set_cache->get_cache(shader, 0, u_source_texture), 0);
-			}
-
-			RD::Uniform u_reduce_texture(RD::UNIFORM_TYPE_IMAGE, 0, p_luminance_buffers->reduce[i]);
-			RD::get_singleton()->compute_list_bind_uniform_set(compute_list, uniform_set_cache->get_cache(shader, 1, u_reduce_texture), 1);
-
-			RD::get_singleton()->compute_list_set_push_constant(compute_list, &push_constant, sizeof(LuminanceReducePushConstant));
-
-			RD::get_singleton()->compute_list_dispatch_threads(compute_list, push_constant.source_size[0], push_constant.source_size[1], 1);
-
-			push_constant.source_size[0] = MAX(push_constant.source_size[0] / 8, 1);
-			push_constant.source_size[1] = MAX(push_constant.source_size[1] / 8, 1);
+		RD *rd = RD::get_singleton();
+		const HistogramParams params = { p_min_luminance, p_max_luminance, p_set ? 1.0f : 1.0f - Math::exp(-p_adjust),
+			p_luminance_multiplier, low_percentile, high_percentile };
+		const RD::Uniform bins(RD::UNIFORM_TYPE_STORAGE_BUFFER, 0, p_luminance_buffers->histogram);
+		const RID nearest = material_storage->sampler_rd_get_default(RSE::CANVAS_ITEM_TEXTURE_FILTER_NEAREST, RSE::CANVAS_ITEM_TEXTURE_REPEAT_DISABLED);
+		const RD::Uniform source(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 1, Vector<RID>({ nearest, p_source_texture }));
+		const RD::Uniform previous(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 1, Vector<RID>({ nearest, p_luminance_buffers->current }));
+		const RD::Uniform output(RD::UNIFORM_TYPE_IMAGE, 2, p_luminance_buffers->reduce[0]);
+		rd->buffer_clear(p_luminance_buffers->histogram, 0, 64 * 2 * sizeof(uint32_t));
+		for (int pass = 0; pass < 2; ++pass) {
+			const RID shader = histogram_shader.version_get_shader(histogram_version, pass);
+			const RID set = pass ? uniform_set_cache->get_cache(shader, 0, bins, previous, output)
+								 : uniform_set_cache->get_cache(shader, 0, bins, source);
+			RD::ComputeListID list = rd->compute_list_begin();
+			rd->compute_list_bind_compute_pipeline(list, histogram_pipeline[pass]);
+			rd->compute_list_bind_uniform_set(list, set, 0);
+			rd->compute_list_set_push_constant(list, &params, sizeof(params));
+			rd->compute_list_dispatch(list, pass ? 1 : (p_source_size.x + 15) / 16, pass ? 1 : (p_source_size.y + 15) / 16, 1);
+			rd->compute_list_end();
 		}
-
-		RD::get_singleton()->compute_list_end();
 	}
 
 	SWAP(p_luminance_buffers->current, p_luminance_buffers->reduce.write[p_luminance_buffers->reduce.size() - 1]);
