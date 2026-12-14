@@ -2728,7 +2728,16 @@ void RenderAngeUnified::_render_scene(RenderDataRD *p_render_data, const Color &
 					p_render_data->scene_data->taa_jitter, static_velocity);
 			RD::get_singleton()->draw_command_end_label();
 		}
-		_render_buffers_post_process_and_tonemap(p_render_data, use_msaa, RID());
+		RID flare_depth;
+		if (draw_sky && !is_multiview) {
+			if (!use_msaa || resolve_depth) {
+				flare_depth = rb->get_depth_texture(0);
+			} else if (copy_depth || screen_air) {
+				flare_depth = rb->get_texture_slice(RB_SCOPE_BUFFERS, RB_TEX_BACK_DEPTH, 0, 0);
+			}
+		}
+		const RID flare_clouds = screen_clouds ? rb->get_texture(SNAME("screen_cloud"), (frame & 1) ? SNAME("odd") : SNAME("even")) : RID();
+		_render_buffers_post_process_and_tonemap(p_render_data, use_msaa, RID(), flare_depth, flare_clouds);
 		_disable_clear_request(p_render_data);
 	}
 

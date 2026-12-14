@@ -6,6 +6,14 @@
 
 #include "tonemap_mobile_params_inc.glsl"
 layout(location = 0) out vec2 uv_interp;
+layout(location = 3) flat out float v_solar;
+#ifndef SUBPASS
+layout(set = 0, binding = 5) uniform sampler2D opaque_depth;
+layout(set = 0, binding = 6) uniform sampler2D foreground_clouds;
+#ifndef USE_MULTIVIEW
+layout(set = 0, binding = 0) uniform sampler2D source_color;
+#endif
+#endif
 layout(location = 1) flat out float v_effective_exposure;
 layout(location = 2) flat out float v_adapted_luma;
 layout(set = 0, binding = 4) uniform sampler2D source_auto_exposure;
@@ -24,6 +32,25 @@ void main() {
 		v_adapted_luma = max(texelFetch(source_auto_exposure, ivec2(0), 0).r, 1e-6);
 		v_effective_exposure *= params.auto_exposure_scale / v_adapted_luma;
 	}
+	// Three fullscreen vertices share the visibility test across all pixels.
+	v_solar = 0.0;
+#if !defined(SUBPASS) && !defined(USE_MULTIVIEW)
+	if (params.sun_uv.x >= 0.0 && textureLod(opaque_depth, params.sun_uv, 0.0).r <= 0.0) {
+		float visible = 0.0;
+		for (int i = 0; i < 4; ++i) {
+			vec2 offset = (vec2(i & 1, i >> 1) - 0.5) * params.src_pixel_size * 2.5;
+			vec2 uv = params.sun_uv + offset;
+			vec3 hdr = textureLod(source_color, uv, 0.0).rgb * params.luminance_multiplier;
+			float disk = dot(hdr, vec3(0.2126, 0.7152, 0.0722));
+			visible += float(textureLod(opaque_depth, uv, 0.0).r <= 0.0) * smoothstep(1.5, 6.0, disk);
+		}
+		vec2 edge = min(params.sun_uv, 1.0 - params.sun_uv);
+		// Bright cloud tops can exceed the HDR threshold even with the
+		// solar disk hidden. Test the same transmittance used to composite.
+		float transmittance = textureLod(foreground_clouds, params.sun_uv, 0.0).a;
+		v_solar = 0.25 * visible * smoothstep(0.0, 0.045, min(edge.x, edge.y)) * smoothstep(0.015, 0.56, transmittance);
+	}
+#endif
 	vec2 vertex_base;
 	if (gl_VertexIndex == 0) {
 		vertex_base = vec2(-1.0, -1.0);
@@ -93,6 +120,22 @@ layout(constant_id = 17) const bool glow_mode_mix = false;
 #include "tonemap_mobile_params_inc.glsl"
 layout(location = 1) flat in float v_effective_exposure;
 layout(location = 2) flat in float v_adapted_luma;
+layout(location = 3) flat in float v_solar;
+
+vec3 lens_ghosts(vec2 uv) {
+	vec2 aspect = vec2(params.src_pixel_size.y / params.src_pixel_size.x, 1.0);
+	vec2 axis = (params.sun_uv - 0.5) * aspect;
+	vec2 p = (uv - 0.5) * aspect;
+	vec2 d = p - axis;
+	float streak = exp2(-abs(d.y) * 610.0 - abs(d.x) * 6.5);
+	vec2 a = p + axis * 0.38;
+	vec2 b = p + axis * 0.93;
+	vec2 c = p - axis * 0.54;
+	vec3 r2 = vec3(dot(a,a), dot(b,b), dot(c,c));
+	vec3 ghost = exp2(-r2 * vec3(780.0, 156.0, 2850.0));
+	return vec3(0.14, 0.097, 0.051) * streak + ghost.x * vec3(0.011, 0.023, 0.019)
+			+ ghost.y * vec3(0.019, 0.008, 0.003) + ghost.z * vec3(0.022, 0.015, 0.009);
+}
 
 
 layout(location = 0) out vec4 frag_color;
@@ -760,6 +803,10 @@ void main() {
 	if (use_fxaa) {
 		// FXAA must be performed before glow to preserve the "bleed" effect of glow.
 		color.rgb = do_fxaa(color.rgb, v_effective_exposure, uv_interp);
+	}
+
+	if (v_solar > 0.0) {
+		color.rgb += lens_ghosts(uv_interp) * v_solar;
 	}
 
 	if (use_glow && !glow_mode_softlight) {

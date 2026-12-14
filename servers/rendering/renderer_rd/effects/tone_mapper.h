@@ -140,7 +140,7 @@ private:
 		float tonemapper_params[4]; //  16 - 64
 		float output_max_value; //  4 - 68
 		float auto_exposure_scale; // 4 - 72
-		float pad[2]; // 8 - 80
+		float sun_uv[2]; // 8 - 80
 	};
 
 	/* tonemap actually writes to a framebuffer, which is
@@ -185,6 +185,9 @@ public:
 		bool use_auto_exposure = false;
 		float auto_exposure_scale = 0.5;
 		RID exposure_texture;
+		RID flare_depth;
+		RID flare_clouds;
+		Vector2 sun_uv = Vector2(-1, -1);
 		float luminance_multiplier = 1.0;
 
 		bool use_bcs = false;

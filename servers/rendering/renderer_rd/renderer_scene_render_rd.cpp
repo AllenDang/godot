@@ -482,7 +482,7 @@ void RendererSceneRenderRD::_render_buffers_copy_depth_texture(const RenderDataR
 	RD::get_singleton()->draw_command_end_label();
 }
 
-void RendererSceneRenderRD::_render_buffers_post_process_and_tonemap(const RenderDataRD *p_render_data, bool p_use_msaa, RID p_post_color) {
+void RendererSceneRenderRD::_render_buffers_post_process_and_tonemap(const RenderDataRD *p_render_data, bool p_use_msaa, RID p_post_color, RID p_flare_depth, RID p_flare_clouds) {
 	RendererRD::TextureStorage *texture_storage = RendererRD::TextureStorage::get_singleton();
 
 	ERR_FAIL_NULL(p_render_data);
@@ -848,6 +848,20 @@ void RendererSceneRenderRD::_render_buffers_post_process_and_tonemap(const Rende
 		if (can_use_storage) {
 			tone_mapper->tonemapper(color_texture, dest_fb, tonemap);
 		} else {
+			tonemap.flare_clouds = p_flare_clouds.is_valid() ? p_flare_clouds : texture_storage->texture_rd_get_default(RendererRD::TextureStorage::DEFAULT_RD_TEXTURE_WHITE);
+			if (p_flare_depth.is_valid() && p_render_data->environment.is_valid() && !p_render_data->scene_data->cam_orthogonal) {
+				const RID dome = environment_get_sky(p_render_data->environment);
+				const Vector4 sun = sky.physical_sky_view.cloud_lighting(dome).sun;
+				if (sun.y > 0 && sun.w > 0) {
+					const auto *view = p_render_data->scene_data;
+					const Vector3 dir = view->cam_transform.basis.xform_inv(Vector3(sun.x, sun.y, sun.z));
+					const Vector4 clip = view->get_cam_projection().xform(Vector4(dir.x, dir.y, dir.z, 0));
+					if (clip.w > 0 && Math::abs(clip.x) < clip.w && Math::abs(clip.y) < clip.w) {
+						tonemap.sun_uv = Vector2(clip.x, clip.y) * (0.5f / clip.w) + Vector2(0.5f, 0.5f);
+						tonemap.flare_depth = p_flare_depth;
+					}
+				}
+			}
 			tone_mapper->tonemapper_mobile(color_texture, dest_fb, tonemap);
 		}
 

@@ -14,6 +14,6 @@ layout(push_constant, std430) uniform Params {
 
 	float output_max_value;
 	float auto_exposure_scale;
-	float pad[2];
+	vec2 sun_uv;
 }
 params;
