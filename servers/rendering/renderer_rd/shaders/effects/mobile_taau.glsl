@@ -118,13 +118,16 @@ void main() {
 			confidence = (1.0 - 0.85 * coverage) * (1.0 - 0.55 * shading_change);
 		}
 	}
-	// 3x3 Bilateral depth-aware spatial inpainting on geometric disocclusion (removes 1-frame stair-stepping).
-	if (confidence < 0.05 && coverage <= 0.5) {
+	// 3x3 Bilateral depth-aware spatial inpainting on moving geometric disocclusion (removes 1-frame stair-stepping).
+	// Anchor depth to the undilated center texel so background pixels near silhouettes never bleed foreground color.
+	float speed = length(g.motion * params.target_size);
+	if (confidence < 0.05 && coverage <= 0.5 && speed > 0.25) {
+		float center_z = linear_depth_at(clamp(center, ivec2(0), size - 1), size);
 		vec3 inpaint_sum = vec3(0.0);
 		float inpaint_w = 0.0;
 		for (int i = 0; i < 9; ++i) {
 			ivec2 tap = clamp(center + ivec2(i % 3 - 1, i / 3 - 1), ivec2(0), size - 1);
-			float dz = abs(linear_depth_at(tap, size) - g.linear_z) / max(g.linear_z, 0.05);
+			float dz = abs(linear_depth_at(tap, size) - center_z) / max(center_z, 0.05);
 			vec2 td = vec2(tap) + 0.5 - q;
 			float w = exp(-2.0 * dot(td, td)) * step(dz, 0.05);
 			inpaint_sum += y_taps[i] * w;
@@ -135,7 +138,6 @@ void main() {
 		}
 	}
 	float thin_lock = max(thin_feature_lock(y_taps[4], y_taps[3], y_taps[5], y_taps[1], y_taps[7]), mat_thin);
-	float speed = length(g.motion * params.target_size);
 	float gamma = mix(1.35, 0.85, smoothstep(0.0, 1.5, speed)) +
 			0.45 * pow(1.0 - g.roughness, 2.0) * step(speed, 0.5) +
 			0.35 * thin_lock * (1.0 - coverage) * step(speed, 1.25);
