@@ -8,4 +8,5 @@ struct HalfResAirHistory {
 	Vector2 wind;
 	RID environment;
 	uint64_t frame = UINT64_MAX;
+	int phases = 0;
 };

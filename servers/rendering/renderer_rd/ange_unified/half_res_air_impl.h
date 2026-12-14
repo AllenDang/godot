@@ -103,6 +103,14 @@ struct HalfResAir {
 			view.drift[i * 2] = (delta - 128.f * Math::round(delta / 128.f)) * 1000.f;
 		}
 		view.drift[3] = history.environment == data->environment && history.frame + 1 == frame;
+		if (Clouds) {
+			const Vector3 forward = -camera.basis.get_column(2);
+			const Vector4 prev = history.view_projection.xform(Vector4(forward.x, forward.y, forward.z, 0));
+			if (camera.origin.distance_squared_to(history.eye) > 100.0f || (!projection.is_orthogonal() && prev.w < 0.92f)) {
+				view.drift[3] = 0.0f;
+			}
+			view.previous_eye[3] = view.drift[3] ? history.phases : 0;
+		}
 		view.settings[0] = multiplier;
 		view.settings[1] = ap_ready;
 		view.settings[2] = quality;
@@ -151,7 +159,7 @@ struct HalfResAir {
 		rd->draw_list_draw(draw, false, 1, 3);
 		rd->draw_list_end();
 		if (profile) rd->capture_timestamp(end_label);
-		history = { projection * Projection(camera.affine_inverse()), camera.origin, wind, data->environment, frame };
+		history = { projection * Projection(camera.affine_inverse()), camera.origin, wind, data->environment, frame, MIN(4, int(view.previous_eye[3]) + 1) };
 	}
 };
 } // namespace HalfRes

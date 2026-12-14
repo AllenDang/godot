@@ -26,7 +26,9 @@ void main() {
 	int centre = quad.y * 6 + quad.x;
 	vec4 local = samples[centre];
 	// The march records the actual centre, including its silhouette override.
-	if (all(equal(pixel, ivec2(local.zw * vec2(size))))) {
+	bool measured = all(equal(pixel, ivec2(local.zw * vec2(size))));
+	float acquired = view.previous_eye.w * 0.25;
+	if (measured && acquired >= 1.0) {
 		imageStore(filtered, pixel, colors[centre]);
 		imageStore(history_depth, pixel, local);
 		return;
@@ -59,28 +61,32 @@ void main() {
 			anchor = m.y;
 			anchor_score = score;
 		}
-		// Interpolate the actual Bayer centres, including any depth
-		// overrides. A compact tent retains equal weights on half steps.
-		vec2 tent = max(vec2(0.0), 1.0 - abs(d) * 0.5);
-		float w = (tent.x * tent.y + 0.012 / (1.0 + score)) / (1.0 + 8.0 * min(dz * dz, 64.0));
+		// Continuous radial support also covers diagonal and shifted
+		// silhouette samples. Only use depth falloff near the cloud layer.
+		float edge = smoothstep(0.70, 1.0, m.y / max(0.01, min(scene, m.x)));
+		float w = exp2(-0.56 * score) / (1.0 + 6.0 * edge * dz * dz);
 		weight += w;
 		sample_now += w * c;
 		mean_t += w * m.y;
 	}
 	vec4 previous;
 	float confidence, optical;
-	if (previous_air(pixel, size, vec4(scene, anchor, uv), previous, confidence, optical) &&
-			confidence >= 0.05 && optical > 0.0 && optical <= scene) {
-		vec4 mean = sum / count;
-		vec4 sigma = 1.75 * sqrt(max(square / count - mean * mean, vec4(0)));
-		sample_now = rgb(clamp(ycocg(previous), mean - sigma, mean + sigma));
-		mean_t = optical;
-	} else if (weight > 0.0) {
+	if (weight > 0.0) {
 		sample_now /= weight;
 		mean_t /= weight;
 	} else {
-		// No measured layer lies in front of this foreground surface.
 		sample_now.a = 1.0;
+	}
+	if (measured) {
+		sample_now = mix(sample_now, colors[centre], acquired);
+		mean_t = mix(mean_t, local.y, acquired);
+	} else if (count > 0.0 && previous_air(pixel, size, vec4(scene, anchor, uv), previous, confidence, optical) &&
+			confidence >= 0.05 && optical > 0.0 && optical <= scene) {
+		vec4 mean = sum / count;
+		vec4 sigma = 1.75 * sqrt(max(square / count - mean * mean, vec4(0)));
+		float keep = acquired * smoothstep(0.05, 0.65, confidence);
+		sample_now = mix(sample_now, rgb(clamp(ycocg(previous), mean - sigma, mean + sigma)), keep);
+		mean_t = mix(mean_t, optical, keep);
 	}
 	imageStore(filtered, pixel, clamp(sample_now, vec4(0), vec4(64000,64000,64000,1)));
 	imageStore(history_depth, pixel, vec4(scene, mean_t, 0, 0));

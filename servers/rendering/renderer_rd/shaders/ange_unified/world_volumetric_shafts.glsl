@@ -43,7 +43,7 @@ float mountain_light(vec3 world, vec3 sun, float jitter) {
 			if (shaft.heights.w > 0.0 && all(lessThanEqual(abs(uv-0.5), vec2(0.5))))
 				height = shaft.heights.w * textureLod(horizon_max_height, uv, float(j)).r;
 		}
-		visibility = min(visibility, smoothstep(-0.018, 0.017, (q.y - height) / distance_m));
+		visibility = min(visibility, smoothstep(-0.035, 0.035, (q.y - height) / distance_m));
 		distance_m *= 3.6;
 	}
 	return visibility;
@@ -87,18 +87,22 @@ void main() {
 		float t = mix(start, end, fract(seed + float(i)*0.75487767));
 		vec3 world = eye + ray*t;
 		float density = 0.000095 * exp(-max(0.0, world.y) / 900.0) + 0.0022 * exp(-t / 70.0);
+		// AP already supplies the broad far-field radiance. Partition its
+		// directional source without changing the extinction integral.
+		float gain = mix(1.0, 0.24, smoothstep(36.0, 120.0, t));
 		float scatter = T * (1.0 - exp(-density * min(3.0, shaft.medium.y) * (end - start)));
 		float visibility = lfv_sun_visibility(o + d*t);
 		visibility *= unified_plate_transmittance(world, sun, shaft.cloud, shaft.origin);
 		if (visibility > 0.001 && sun.y > 0.0)
 			visibility *= mountain_light(world, sun, fract(seed + float(i)*0.381966));
-		lit += scatter * visibility;
-		moment += scatter * t;
+		float source = scatter * visibility * gain;
+		lit += source;
+		moment += source * t;
 		T -= scatter;
 		start = end;
 	}
 	// Existing atmospheric transport owns extinction. Add only the
 	// shadowed direct component and reproject at the optical centroid.
 	imageStore(radiance, id, vec4(min(flux * lit * view.settings.x, vec3(64000)), 1));
-	imageStore(distances, id, vec4(scene, moment / max(1.0-T,1e-6), uv));
+	imageStore(distances, id, vec4(scene, moment / max(lit,1e-6), uv));
 }

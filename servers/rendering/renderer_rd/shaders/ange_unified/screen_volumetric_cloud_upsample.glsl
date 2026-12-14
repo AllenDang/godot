@@ -55,13 +55,25 @@ void main() {
 		if (any(lessThan(id,ivec2(0))) || any(greaterThanEqual(id,textureSize(filtered,0)))) continue;
 		vec4 meta = texelFetch(distances,id,0);
 		float delta = (meta.x-scene)/max(0.25,0.025*scene);
+#ifdef WORLD_SHAFTS
+		// A continuous depth kernel keeps the sparse samples on steep
+		// slopes from dropping to black as the four weights underflow.
+		vec2 wxy = 1.0 - abs(gl_FragCoord.xy * 0.25 - 0.5 - vec2(id));
+		delta *= mix(1.0, 0.32, smoothstep(60.0, 240.0, scene));
+		float w = wxy.x * wxy.y / (1.0 + delta * delta);
+#else
 		vec2 d = (meta.zw-uv)*size * (2.0 / float(scale));
 		float w = exp2(-0.45*dot(d,d)-delta*delta);
+#endif
 		sum += w * texelFetch(filtered,id,0);
 		weights += w;
 	}
 	// Blend ONE, SRC_ALPHA keeps the resolved scene in the attachment.
+	#ifdef WORLD_SHAFTS
+	cloud = vec4(sum.rgb / max(weights, 0.0001), 1.0);
+#else
 	cloud = weights > 1e-5 ? sum/weights : vec4(0,0,0,1);
+#endif
 #else
 	vec4 weather = texelFetch(weather_probe, ivec2(0), 0);
 	if (p.lightning_color_intensity.w > 0.0) {
