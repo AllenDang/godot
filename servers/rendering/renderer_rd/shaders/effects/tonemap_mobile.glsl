@@ -30,6 +30,7 @@ void main() {
 #version 450
 
 #VERSION_DEFINES
+#include "../half_inc.glsl"
 
 #ifdef USE_MULTIVIEW
 #extension GL_EXT_multiview : enable
@@ -56,8 +57,11 @@ layout(set = 0, binding = 5) uniform sampler2DArray u_exposure;
 layout(set=0,binding=6) uniform sampler3D grid0;
 layout(set=0,binding=7) uniform sampler3D grid1;
 layout(set=0,binding=8) uniform SAMPLER_FORMAT footprint_mean;
-layout(set=0,binding=9) uniform SAMPLER_FORMAT narrow_glow;
+layout(set=0,binding=9) uniform SAMPLER_FORMAT dof_coc_tex;
 layout(set=0,binding=10) uniform SAMPLER_FORMAT wide_glow;
+layout(set = 0, binding = 16) uniform SAMPLER_FORMAT sep_trans_color;
+layout(set = 0, binding = 17) uniform SAMPLER_FORMAT sep_trans_modulate;
+layout(set = 0, binding = 18) uniform SAMPLER_FORMAT sep_trans_depth;
 #ifdef USE_MULTIVIEW
 #define SCENE_UV(p) vec3(p,ViewIndex)
 #define SCENE_TEXEL(p) ivec3(p,ViewIndex)
@@ -71,6 +75,7 @@ layout(set = 0, binding = 12, std140) uniform CinemaOpticsUBO {
 	vec4 halation_flare;
 	vec4 lens_optics;
 	vec4 film_grain;
+	vec4 sep_trans_params; // xy = internal_size, z = near_z, w = far_z
 } cinema;
 
 layout(set = 0, binding = 4) uniform sampler2D stbn_atlas;
@@ -111,6 +116,7 @@ layout(constant_id = 22) const bool use_local_exposure = false;
 layout(constant_id = 23) const bool use_lens_effects = false;
 layout(constant_id = 24) const bool use_even_glow_extent = false;
 layout(constant_id = 25) const bool use_cinema_optics = false;
+layout(constant_id = 26) const bool use_sep_trans = false;
 
 layout(push_constant, std430) uniform Params {
 	vec3 bcs;
@@ -188,14 +194,14 @@ vec3 gather_glow(vec2 uv) {
 	vec2 delta = 0.5 / vec2(textureSize(source_glow, 0).xy);
 	if (use_physical_glow) {
 		vec2 size=vec2(textureSize(source_glow,0).xy), width=size*params.src_pixel_size;
-		vec3 sum=vec3(0);
+		hvec3 sum=hvec3(0.0);
 		for (int y=-1;y<=1;y+=2) for (int x=-1;x<=1;x+=2)
-			sum+=sample_glow(footprint_uv(uv+vec2(x,y)*delta,size,width));
-		return sum*(.25*params.luminance_multiplier);
+			sum+=hvec3(sample_glow(footprint_uv(uv+vec2(x,y)*delta,size,width)));
+		return vec3(sum) * (0.25 * params.luminance_multiplier);
 	}
-	vec3 sum = sample_glow(uv - delta) + sample_glow(uv + delta);
-	sum += sample_glow(uv + vec2(delta.x, -delta.y)) + sample_glow(uv + vec2(-delta.x, delta.y));
-	return sum * (0.25 * params.luminance_multiplier);
+	hvec3 sum = hvec3(sample_glow(uv - delta)) + hvec3(sample_glow(uv + delta));
+	sum += hvec3(sample_glow(uv + vec2(delta.x, -delta.y))) + hvec3(sample_glow(uv + vec2(-delta.x, delta.y)));
+	return vec3(sum) * (0.25 * params.luminance_multiplier);
 }
 
 // Applies glow using the selected blending mode. Does not handle the mix blend mode.
@@ -652,9 +658,65 @@ vec3 rcas(vec2 uv, vec3 c) {
 			(max(c, hi) - peak) / (4.0 * (peak - lo)));
 	vec3 range = max(c, hi) - min(c, lo);
 	limit = mix(limit, vec3(-0.1875), equal(range, vec3(0.0)));
-	float lobe = clamp(max(max(limit.r, limit.g), limit.b), -0.1875, 0.0) * clamp(2.0 * params.sharpen, 0.0, 1.0);
+	float sharp_strength = clamp(2.0 * params.sharpen, 0.0, 1.0);
+	if ((params.optics & 32u) != 0u) {
+		// Suppress RCAS sharpening on out-of-focus diaphragm bokeh areas (matches PUBLISH_DOF).
+		float coc_val = textureLod(dof_coc_tex, SCENE_UV(uv), 0.0).r;
+		sharp_strength *= 1.0 - smoothstep(0.5, 4.0, abs(coc_val));
+	}
+	float lobe = clamp(max(max(limit.r, limit.g), limit.b), -0.1875, 0.0) * sharp_strength;
 	vec3 delta = lobe * (n + s + e + w - 4.0 * c) / (1.0 + 4.0 * lobe);
 	return clamp(c + clamp(delta, -0.25 * range, 0.25 * range), vec3(0.0), vec3(65000.0));
+}
+
+float linearize_sep_depth(float z) {
+	float n = cinema.sep_trans_params.z;
+	float f = cinema.sep_trans_params.w;
+	if ((params.optics & 64u) != 0u) {
+		return mix(f, n, z);
+	}
+	return n * f / max(n + z * (f - n), 1e-6);
+}
+
+vec3 composite_sep_trans(vec2 uv, vec3 base_rgb) {
+	ivec2 isize = textureSize(sep_trans_color, 0).xy;
+	vec3 trans_premul = vec3(0.0);
+	float trans_mod = 1.0;
+	if ((params.optics & 128u) == 0u) {
+		ivec2 ip = clamp(ivec2(floor(uv * vec2(isize))), ivec2(0), isize - 1);
+		trans_premul = texelFetch(sep_trans_color, SCENE_TEXEL(ip), 0).rgb;
+		trans_mod = clamp(texelFetch(sep_trans_modulate, SCENE_TEXEL(ip), 0).r, 0.0, 1.0);
+	} else {
+		vec2 fpos = uv * vec2(isize) - 0.5;
+		ivec2 p0 = ivec2(floor(fpos));
+		vec2 f = fract(fpos);
+		ivec2 center_ip = clamp(ivec2(floor(uv * vec2(isize))), ivec2(0), isize - 1);
+		float z_center = linearize_sep_depth(texelFetch(sep_trans_depth, SCENE_TEXEL(center_ip), 0).r);
+		float z_tol = max(0.05 * z_center, 0.02);
+
+		ivec2 t00 = clamp(p0, ivec2(0), isize - 1);
+		ivec2 t10 = clamp(p0 + ivec2(1, 0), ivec2(0), isize - 1);
+		ivec2 t01 = clamp(p0 + ivec2(0, 1), ivec2(0), isize - 1);
+		ivec2 t11 = clamp(p0 + ivec2(1, 1), ivec2(0), isize - 1);
+
+		float w00 = max((1.0 - f.x) * (1.0 - f.y) * exp(-abs(linearize_sep_depth(texelFetch(sep_trans_depth, SCENE_TEXEL(t00), 0).r) - z_center) / z_tol), 1e-5);
+		float w10 = max(f.x * (1.0 - f.y) * exp(-abs(linearize_sep_depth(texelFetch(sep_trans_depth, SCENE_TEXEL(t10), 0).r) - z_center) / z_tol), 1e-5);
+		float w01 = max((1.0 - f.x) * f.y * exp(-abs(linearize_sep_depth(texelFetch(sep_trans_depth, SCENE_TEXEL(t01), 0).r) - z_center) / z_tol), 1e-5);
+		float w11 = max(f.x * f.y * exp(-abs(linearize_sep_depth(texelFetch(sep_trans_depth, SCENE_TEXEL(t11), 0).r) - z_center) / z_tol), 1e-5);
+
+		float w_sum = w00 + w10 + w01 + w11;
+		vec3 acc_rgb = texelFetch(sep_trans_color, SCENE_TEXEL(t00), 0).rgb * w00 +
+				texelFetch(sep_trans_color, SCENE_TEXEL(t10), 0).rgb * w10 +
+				texelFetch(sep_trans_color, SCENE_TEXEL(t01), 0).rgb * w01 +
+				texelFetch(sep_trans_color, SCENE_TEXEL(t11), 0).rgb * w11;
+		float acc_mod = clamp(texelFetch(sep_trans_modulate, SCENE_TEXEL(t00), 0).r, 0.0, 1.0) * w00 +
+				clamp(texelFetch(sep_trans_modulate, SCENE_TEXEL(t10), 0).r, 0.0, 1.0) * w10 +
+				clamp(texelFetch(sep_trans_modulate, SCENE_TEXEL(t01), 0).r, 0.0, 1.0) * w01 +
+				clamp(texelFetch(sep_trans_modulate, SCENE_TEXEL(t11), 0).r, 0.0, 1.0) * w11;
+		trans_premul = acc_rgb / w_sum;
+		trans_mod = clamp(acc_mod / w_sum, 0.0, 1.0);
+	}
+	return clamp(base_rgb * trans_mod + trans_premul, vec3(0.0), vec3(65000.0));
 }
 vec3 extracted(vec3 absolute, vec2 uv) {
 	float peak = max(absolute.r, max(absolute.g, absolute.b));
@@ -775,6 +837,9 @@ void main() {
 	vec4 color = subpassLoad(input_color);
 #else
 	vec4 color = textureLod(source_color, SCENE_UV(uv_dist), 0.0f);
+	if ((params.optics & 16u) != 0u) {
+		color.a = 1.0;
+	}
 	vec3 unfiltered = color.rgb;
 #endif
 	color.rgb *= params.luminance_multiplier;
@@ -824,6 +889,7 @@ void main() {
 		center = textureLod(source_color, SCENE_UV(sample_uv), 0.0).rgb;
 	}
 	if (use_rcas) center = rcas(sample_uv, center);
+	if (use_sep_trans) center = composite_sep_trans(sample_uv, center);
 	if (use_cinema_optics && cinema.lens_optics.x > 0.0) center = spectral_ca(sample_uv, center);
 	color.rgb = center * (exposure * params.luminance_multiplier);
 

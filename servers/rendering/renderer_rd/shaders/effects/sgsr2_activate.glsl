@@ -7,7 +7,7 @@ layout(local_size_x = 8, local_size_y = 8) in;
 layout(set = 0, binding = 1) uniform sampler2D motion_depth_clip_alpha;
 layout(set = 0, binding = 2) uniform sampler2D ycocg_color;
 layout(set = 0, binding = 3) uniform sampler2D prev_motion_depth;
-layout(set = 0, binding = 4, rgba16f) uniform restrict writeonly image2D activation;
+layout(set = 0, binding = 4, rg8) uniform restrict writeonly image2D activation;
 
 void main() {
 	ivec2 p = ivec2(gl_GlobalInvocationID.xy);
@@ -30,5 +30,5 @@ void main() {
 		float reaction = max(m.a, prev.a);
 		confidence = (1.0 - depth_clip) * (1.0 - motion_clip) * (1.0 - reaction);
 	}
-	imageStore(activation, p, vec4(m.xy, motion_clip, confidence));
+	imageStore(activation, p, vec4(motion_clip, confidence, 0.0, 0.0));
 }

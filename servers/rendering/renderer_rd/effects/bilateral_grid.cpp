@@ -36,7 +36,8 @@ public:
 } //namespace
 
 BilateralGrid::BilateralGrid() {
-	shader.initialize({ "", "#define BLUR", "#define TEMPORAL" });
+	const String fp16_def = RD::get_singleton()->has_feature(RD::SUPPORTS_HALF_FLOAT) ? "#define EXPLICIT_FP16\n" : "";
+	shader.initialize({ fp16_def, fp16_def + "#define BLUR", fp16_def + "#define BLUR\n#define TEMPORAL" });
 	version = shader.version_create();
 }
 BilateralGrid::~BilateralGrid() {
@@ -96,8 +97,8 @@ RID BilateralGrid::build(const Ref<RenderSceneBuffersRD> &rb, RID analysis, uint
 	} settings = { 0, history->valid[eye] ? CLAMP(1.0f - Math::exp(-MAX(dt, 0.0f) * temporal_speed), 0.0f, 1.0f) : 1.0f };
 	RID sampler = MaterialStorage::get_singleton()->sampler_rd_get_default(RSE::CANVAS_ITEM_TEXTURE_FILTER_NEAREST, RSE::CANVAS_ITEM_TEXTURE_REPEAT_DISABLED);
 	rd->draw_command_begin_label("Local Exposure Bilateral Grid");
-	for (int pass = 0; pass <= 4; ++pass) {
-		const bool temporal = pass == 4;
+	for (int pass = 0; pass <= 3; ++pass) {
+		const bool temporal = pass == 3;
 		const int mode = temporal ? 2 : (pass != 0);
 		RID kernel = shader.version_get_shader(version, mode);
 		if (pipelines[mode].is_null()) {

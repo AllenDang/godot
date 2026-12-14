@@ -1,41 +1,40 @@
 #[compute]
 #version 450
 #VERSION_DEFINES
+#include "../half_inc.glsl"
 layout(push_constant,std430) uniform Settings { int axis; float alpha; } settings;
 layout(rg16f,set=0,binding=1) uniform writeonly image3D dst;
+#ifdef BLUR
+layout(local_size_x=4,local_size_y=4,local_size_z=4) in;
+layout(set=0,binding=0) uniform sampler3D src;
 #ifdef TEMPORAL
-layout(local_size_x=4,local_size_y=4,local_size_z=4) in;
-layout(set=0,binding=0) uniform sampler3D src;
 layout(set=0,binding=2) uniform sampler3D previous;
-void main() {
-	ivec3 p = ivec3(gl_GlobalInvocationID);
-	vec2 sums = texelFetch(src, p, 0).rg;
-	// Snap without sampling uninitialized history. Filter numerator and mass together.
-	if (settings.alpha < 1.0) {
-		sums = mix(texelFetch(previous, p, 0).rg, sums, settings.alpha);
-	}
-	imageStore(dst, p, vec4(sums, 0.0, 0.0));
-}
-#elif defined(BLUR)
-layout(local_size_x=4,local_size_y=4,local_size_z=4) in;
-layout(set=0,binding=0) uniform sampler3D src;
+#endif
 void main() {
 	ivec3 p = ivec3(gl_GlobalInvocationID);
 	ivec3 dir = ivec3(int(settings.axis == 0), int(settings.axis == 1), int(settings.axis == 2));
-	vec2 sum=vec2(0);
+	hvec2 result;
 	if (settings.axis == 2) {
 		// Edge-preserving range kernel (~0.90 EV bin spacing over [-14, +14] EV).
-		sum = texelFetch(src, clamp(p - dir, ivec3(0), ivec3(15, 11, 31)), 0).rg
-				+ 6.0 * texelFetch(src, p, 0).rg
-				+ texelFetch(src, clamp(p + dir, ivec3(0), ivec3(15, 11, 31)), 0).rg;
-		imageStore(dst, p, vec4(sum / 8.0, 0, 0));
+		hvec2 sum = hvec2(texelFetch(src, clamp(p - dir, ivec3(0), ivec3(15, 11, 31)), 0).rg)
+				+ half(6.0) * hvec2(texelFetch(src, p, 0).rg)
+				+ hvec2(texelFetch(src, clamp(p + dir, ivec3(0), ivec3(15, 11, 31)), 0).rg);
+		result = sum * half(0.125);
 	} else {
+		hvec2 sum = hvec2(0.0);
 		for(int i=-2;i<=2;i++) {
-			float w=i==0 ? 6.0 : abs(i)==1 ? 4.0 : 1.0;
-			sum+=texelFetch(src,clamp(p+i*dir,ivec3(0),ivec3(15,11,31)),0).rg*w;
+			half w = i == 0 ? half(6.0) : (abs(i) == 1 ? half(4.0) : half(1.0));
+			sum += hvec2(texelFetch(src, clamp(p + i * dir, ivec3(0), ivec3(15, 11, 31)), 0).rg) * w;
 		}
-		imageStore(dst,p,vec4(sum/16.0,0,0));
+		result = sum * half(0.0625);
 	}
+#ifdef TEMPORAL
+	// Snap without sampling uninitialized history. Filter numerator and mass together.
+	if (settings.alpha < 1.0) {
+		result = mix(hvec2(texelFetch(previous, p, 0).rg), result, half(settings.alpha));
+	}
+#endif
+	imageStore(dst, p, vec4(vec2(result), 0.0, 0.0));
 }
 #else
 layout(local_size_x=64) in;

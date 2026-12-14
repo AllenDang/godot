@@ -4,7 +4,7 @@
 
 layout(local_size_x = 8, local_size_y = 8) in;
 layout(set = 0, binding = 0) uniform sampler2D src;
-layout(set = 0, binding = 1, rgba16f) uniform writeonly image2D dst;
+layout(set = 0, binding = 1, DST_FORMAT) uniform writeonly image2D dst;
 layout(set = 0, binding = 2, std140) uniform EmitterParams {
 	mat4 inv_projection;
 	vec4 pos_uv_z_radius[16];
@@ -168,5 +168,5 @@ void main() {
 			}
 		}
 	}
-	imageStore(dst, p, vec4(c, 1.0));
+	imageStore(dst, p, vec4(clamp(c, vec3(0.0), vec3(65024.0)), 1.0));
 }

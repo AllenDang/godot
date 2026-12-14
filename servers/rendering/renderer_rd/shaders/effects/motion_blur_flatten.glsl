@@ -5,10 +5,10 @@
 layout(local_size_x = 8, local_size_y = 8) in;
 layout(set = 0, binding = 0, std140) uniform Flatten {
 	mat4 reprojection, inverse_projection;
-	vec2 target_size, internal_size, jitter_px;
+	vec2 target_size, internal_size, flat_size, jitter_px;
 	float shutter_scale, max_radius_px;
 	float near_z, far_z;
-	uint orthogonal, multiview, static_motion;
+	uint orthogonal, multiview, static_motion, pad;
 } params;
 #ifdef MSAA_INPUT
 layout(set = 0, binding = 1) uniform sampler2DMS velocity;
@@ -21,12 +21,12 @@ layout(set = 0, binding = 3, rgba16f) uniform writeonly image2D dst;
 
 void main() {
 	ivec2 p = ivec2(gl_GlobalInvocationID.xy);
-	if (any(greaterThanEqual(p, ivec2(params.target_size)))) {
+	if (any(greaterThanEqual(p, ivec2(params.flat_size)))) {
 		return;
 	}
 
 	// Undo the reconstruction sampling offset, then dilate the nearest reversed-Z surface.
-	vec2 q = (vec2(p) + 0.5) * params.internal_size / params.target_size - params.jitter_px;
+	vec2 q = (vec2(p) + 0.5) * params.internal_size / params.flat_size - params.jitter_px;
 	ivec2 last = ivec2(params.internal_size) - 1;
 	ivec2 center = clamp(ivec2(floor(q)), ivec2(0), last);
 	ivec2 closest = center;

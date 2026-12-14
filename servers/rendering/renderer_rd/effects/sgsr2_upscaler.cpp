@@ -25,8 +25,8 @@ bool SGSR2TemporalUpscaler::configure(RenderSceneBuffersRD &rb, const Configurat
 		pipelines[i] = RD::get_singleton()->compute_pipeline_create(kernels[i]);
 		ERR_FAIL_COND_V(pipelines[i].is_null(), false);
 	}
-	auto allocate = [&](const StringName &name, Size2i size) {
-		rb.create_texture(SNAME("taau"), name, RD::DATA_FORMAT_R16G16B16A16_SFLOAT,
+	auto allocate = [&](const StringName &name, Size2i size, RD::DataFormat format = RD::DATA_FORMAT_R16G16B16A16_SFLOAT) {
+		rb.create_texture(SNAME("taau"), name, format,
 				RD::TEXTURE_USAGE_STORAGE_BIT | RD::TEXTURE_USAGE_SAMPLING_BIT, RD::TEXTURE_SAMPLES_1, size, cfg.views);
 	};
 	for (int i = 0; i < 2; ++i) {
@@ -34,7 +34,7 @@ bool SGSR2TemporalUpscaler::configure(RenderSceneBuffersRD &rb, const Configurat
 		allocate(motion[i], cfg.internal_size);
 	}
 	allocate(SNAME("ycocg"), cfg.internal_size);
-	allocate(SNAME("activation"), cfg.internal_size);
+	allocate(SNAME("activation"), cfg.internal_size, RD::DATA_FORMAT_R8G8_UNORM);
 	return true;
 }
 
@@ -71,7 +71,7 @@ StringName SGSR2TemporalUpscaler::resolve(RenderSceneBuffersRD &rb, const Frame 
 							   sample(3, slice(motion[write_index ^ 1])), image(4, activation)),
 			rb.get_internal_size());
 	dispatch(UPSCALE, sets->get_cache(kernels[UPSCALE], 0, params, sample(1, ycocg), sample(2, activation),
-							  image(3, slice(history[write_index])), sample(7, slice(history[write_index ^ 1]), true), sample(8, f.previous_exposure)),
+							  image(3, slice(history[write_index])), sample(4, current), sample(7, slice(history[write_index ^ 1]), true), sample(8, f.previous_exposure)),
 			rb.get_target_size());
 	RD::get_singleton()->draw_command_end_label();
 	return history[write_index];

@@ -52,6 +52,7 @@ CopyEffects::CopyEffects(BitField<RasterEffects> p_raster_effects) {
 	if (raster_effects.has_flag(RASTER_EFFECT_GAUSSIAN_BLUR)) {
 		// init blur shader (on compute use copy shader)
 
+		const String fp16_def = RD::get_singleton()->has_feature(RD::SUPPORTS_HALF_FLOAT) ? "\n#define EXPLICIT_FP16\n" : "";
 		Vector<String> blur_modes;
 		blur_modes.push_back("\n#define MODE_MIPMAP\n"); // BLUR_MIPMAP
 		blur_modes.push_back("\n#define MODE_GAUSSIAN_BLUR\n"); // BLUR_MODE_GAUSSIAN_BLUR
@@ -59,8 +60,8 @@ CopyEffects::CopyEffects(BitField<RasterEffects> p_raster_effects) {
 		blur_modes.push_back("\n#define MODE_GLOW_GATHER\n#define METER_MRT\n");
 		blur_modes.push_back("\n#define MODE_GLOW_GATHER\n#define METER_ONLY\n");
 		blur_modes.push_back("\n#define MODE_GLOW_GATHER\n#define METER_MRT\n#define PHYSICAL\n");
-		blur_modes.push_back("\n#define MODE_GLOW_DOWNSAMPLE\n"); // BLUR_MODE_GAUSSIAN_GLOW_DOWNSAMPLE
-		blur_modes.push_back("\n#define MODE_GLOW_UPSAMPLE\n"); // BLUR_MODE_GAUSSIAN_GLOW_UPSAMPLE
+		blur_modes.push_back(fp16_def + "\n#define MODE_GLOW_DOWNSAMPLE\n"); // BLUR_MODE_GAUSSIAN_GLOW_DOWNSAMPLE
+		blur_modes.push_back(fp16_def + "\n#define MODE_GLOW_UPSAMPLE\n"); // BLUR_MODE_GAUSSIAN_GLOW_UPSAMPLE
 		blur_modes.push_back("\n#define MODE_COPY\n"); // BLUR_MODE_COPY
 		blur_modes.push_back("\n#define MODE_SET_COLOR\n"); // BLUR_MODE_SET_COLOR
 

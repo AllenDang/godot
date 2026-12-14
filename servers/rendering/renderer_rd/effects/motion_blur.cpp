@@ -3,6 +3,7 @@
 #include "servers/rendering/renderer_compositor.h"
 #include "servers/rendering/renderer_rd/storage_rd/material_storage.h"
 #include "servers/rendering/renderer_rd/storage_rd/render_scene_data_rd.h"
+#include "servers/rendering/renderer_rd/storage_rd/texture_storage.h"
 #include "servers/rendering/renderer_rd/uniform_set_cache_rd.h"
 #include "servers/rendering/rendering_server_globals.h"
 
@@ -13,9 +14,9 @@ namespace {
 
 struct alignas(16) FlattenUniforms {
 	float reprojection[16], inverse_projection[16];
-	float target_size[2], internal_size[2], jitter_px[2];
+	float target_size[2], internal_size[2], flat_size[2], jitter_px[2];
 	float shutter_scale, max_radius_px, near_z, far_z;
-	uint32_t orthogonal, multiview, static_motion;
+	uint32_t orthogonal, multiview, static_motion, pad;
 };
 
 class BlurView : public RenderBufferCustomDataRD {
@@ -26,6 +27,8 @@ public:
 	uint32_t parity = 0;
 	bool has_prev_flat = false;
 	Size2i size;
+	Size2i flat_size;
+	RD::DataFormat output_format = RD::DATA_FORMAT_MAX;
 
 	void configure(RenderSceneBuffersRD *) override { free_data(); }
 	void free_data() override {
@@ -34,6 +37,8 @@ public:
 		}
 		uniforms.clear();
 		size = Size2i();
+		flat_size = Size2i();
+		output_format = RD::DATA_FORMAT_MAX;
 		parity = 0;
 		has_prev_flat = false;
 	}
@@ -42,18 +47,44 @@ public:
 } //namespace
 
 MotionBlur::MotionBlur() {
+	RD *rd = RD::get_singleton();
+	const String fp16_def = rd->has_feature(RD::SUPPORTS_HALF_FLOAT) ? "#define EXPLICIT_FP16\n" : "";
+	supports_packed_output = rd->texture_is_format_supported_for_usage(RD::DATA_FORMAT_B10G11R11_UFLOAT_PACK32,
+			RD::TEXTURE_USAGE_STORAGE_BIT | RD::TEXTURE_USAGE_SAMPLING_BIT | RD::TEXTURE_USAGE_CAN_COPY_TO_BIT);
 	for (int i = 0; i < PASS_COUNT; ++i) {
+		if (i == GATHER) {
+			Vector<String> variants;
+			variants.push_back(fp16_def + "#define DST_FORMAT rgba16f\n");
+			variants.push_back(fp16_def + "#define DST_FORMAT r11f_g11f_b10f\n");
+			variants.push_back(fp16_def + "#define DST_FORMAT rgba16f\n#define FUSE_SEP_TRANS\n");
+			variants.push_back(fp16_def + "#define DST_FORMAT r11f_g11f_b10f\n#define FUSE_SEP_TRANS\n");
+			gather.initialize(variants);
+			if (!supports_packed_output) {
+				gather.set_variant_enabled(1, false);
+				gather.set_variant_enabled(3, false);
+			}
+			versions[i] = gather.version_create();
+			for (int v = 0; v < 4; ++v) {
+				if (gather.is_variant_enabled(v)) {
+					gather_kernels[v] = gather.version_get_shader(versions[i], v);
+					gather_pipelines[v] = rd->compute_pipeline_create(gather_kernels[v]);
+				}
+			}
+			kernels[i] = gather_kernels[0];
+			pipelines[i] = gather_pipelines[0];
+			continue;
+		}
 		Vector<String> variants{ "" };
-		if (i == FLATTEN && !RD::get_singleton()->has_feature(RD::SUPPORTS_FRAMEBUFFER_DEPTH_RESOLVE)) {
+		if (i == FLATTEN && !rd->has_feature(RD::SUPPORTS_FRAMEBUFFER_DEPTH_RESOLVE)) {
 			variants.push_back("#define MSAA_INPUT");
 		}
 		shaders[i]->initialize(variants);
 		versions[i] = shaders[i]->version_create();
 		kernels[i] = shaders[i]->version_get_shader(versions[i], 0);
-		pipelines[i] = RD::get_singleton()->compute_pipeline_create(kernels[i]);
+		pipelines[i] = rd->compute_pipeline_create(kernels[i]);
 		if (variants.size() > 1) {
 			msaa_kernel = flatten.version_get_shader(versions[FLATTEN], 1);
-			msaa_pipeline = RD::get_singleton()->compute_pipeline_create(msaa_kernel);
+			msaa_pipeline = rd->compute_pipeline_create(msaa_kernel);
 		}
 	}
 }
@@ -62,17 +93,25 @@ MotionBlur::~MotionBlur() {
 	if (msaa_pipeline.is_valid()) {
 		RD::get_singleton()->free_rid(msaa_pipeline);
 	}
+	for (int v = 0; v < 4; ++v) {
+		if (gather_pipelines[v].is_valid()) {
+			RD::get_singleton()->free_rid(gather_pipelines[v]);
+		}
+	}
 	for (int i = 0; i < PASS_COUNT; ++i) {
-		RD::get_singleton()->free_rid(pipelines[i]);
+		if (i != GATHER && pipelines[i].is_valid()) {
+			RD::get_singleton()->free_rid(pipelines[i]);
+		}
 		shaders[i]->version_free(versions[i]);
 	}
 }
 
-void MotionBlur::dispatch(Pass pass, RID set, Size2i size, const GatherPush *gather_push, bool msaa) {
+void MotionBlur::dispatch(Pass pass, RID set, Size2i size, const GatherPush *gather_push, bool msaa, int gather_variant) {
 	// Individual lists expose the image write -> sampled read transitions to RD.
 	RD *rd = RD::get_singleton();
 	auto list = rd->compute_list_begin();
-	rd->compute_list_bind_compute_pipeline(list, msaa ? msaa_pipeline : pipelines[pass]);
+	RID pipe = pass == GATHER ? gather_pipelines[gather_variant] : (msaa ? msaa_pipeline : pipelines[pass]);
+	rd->compute_list_bind_compute_pipeline(list, pipe);
 	rd->compute_list_bind_uniform_set(list, set, 0);
 	if (pass == GATHER && gather_push) {
 		rd->compute_list_set_push_constant(list, gather_push, sizeof(GatherPush));
@@ -85,11 +124,18 @@ RID MotionBlur::output_slice(const Ref<RenderSceneBuffersRD> &rb, uint32_t eye) 
 	return rb->get_texture_slice(RB_SCOPE_MOTION_BLUR, SNAME("output"), eye, 0);
 }
 
-RID MotionBlur::process(const Ref<RenderSceneBuffersRD> &rb, const RenderSceneDataRD &scene, const RendererEnvironmentStorage::MotionBlurSettings &settings, Size2i size, double dt, RID p_color_override, bool p_curved) {
+RID MotionBlur::process(const Ref<RenderSceneBuffersRD> &rb, const RenderSceneDataRD &scene, const RendererEnvironmentStorage::MotionBlurSettings &settings, Size2i size, double dt, RID p_color_override, bool p_curved, bool p_fuse_sep_trans, bool p_force_opaque_alpha, bool p_half_res_velocity) {
 	RD *rd = RD::get_singleton();
 	const Size2i src = rb->get_internal_size();
-	const Size2i tiles = (size + Size2i(15, 15)) / 16;
+	Size2i flat_size(MIN(src.x, size.x), MIN(src.y, size.y));
+	if (p_half_res_velocity) {
+		flat_size = Size2i(MIN(flat_size.x, MAX(size.x / 2, 1)), MIN(flat_size.y, MAX(size.y / 2, 1)));
+	}
+	const Size2i tiles = (flat_size + Size2i(15, 15)) / 16;
 	const uint32_t views = rb->get_view_count();
+	const bool transparent_bg = rb->get_render_target().is_valid() && TextureStorage::get_singleton()->render_target_get_transparent(rb->get_render_target());
+	const bool use_packed_output = supports_packed_output && !transparent_bg;
+	const RD::DataFormat output_format = use_packed_output ? RD::DATA_FORMAT_B10G11R11_UFLOAT_PACK32 : RD::DATA_FORMAT_R16G16B16A16_SFLOAT;
 	if (!rb->has_custom_data(RB_SCOPE_MOTION_BLUR)) {
 		Ref<BlurView> data;
 		data.instantiate();
@@ -97,33 +143,42 @@ RID MotionBlur::process(const Ref<RenderSceneBuffersRD> &rb, const RenderSceneDa
 	}
 	auto *view = static_cast<BlurView *>(rb->get_custom_data(RB_SCOPE_MOTION_BLUR).ptr());
 	const uint64_t frame = RSG::rasterizer->get_frame_number();
-	const bool reset = view->size != size || view->camera != scene.camera || view->cut != scene.cut_revision || view->last_frame + 1 != frame;
-	if (view->size != size) {
+	const bool need_alloc = view->size != size || view->flat_size != flat_size || view->output_format != output_format;
+	const bool reset = need_alloc || view->camera != scene.camera || view->cut != scene.cut_revision || view->last_frame + 1 != frame;
+	constexpr uint32_t mb_usage = RD::TEXTURE_USAGE_STORAGE_BIT | RD::TEXTURE_USAGE_SAMPLING_BIT | RD::TEXTURE_USAGE_CAN_COPY_TO_BIT;
+	if (need_alloc) {
 		view->free_data();
 		rb->clear_context(RB_SCOPE_MOTION_BLUR);
-		auto allocate = [&](const StringName &name, Size2i extent) {
-			rb->create_texture(RB_SCOPE_MOTION_BLUR, name, RD::DATA_FORMAT_R16G16B16A16_SFLOAT,
-					RD::TEXTURE_USAGE_STORAGE_BIT | RD::TEXTURE_USAGE_SAMPLING_BIT | RD::TEXTURE_USAGE_CAN_COPY_TO_BIT, RD::TEXTURE_SAMPLES_1, extent, views);
+		auto allocate = [&](const StringName &name, Size2i extent, RD::DataFormat fmt = RD::DATA_FORMAT_R16G16B16A16_SFLOAT) {
+			rb->create_texture(RB_SCOPE_MOTION_BLUR, name, fmt, mb_usage, RD::TEXTURE_SAMPLES_1, extent, views);
 		};
-		allocate(SNAME("velocity_flat_0"), size);
-		allocate(SNAME("velocity_flat_1"), size);
+		allocate(SNAME("velocity_flat_0"), flat_size);
 		rd->texture_clear(rb->get_texture(RB_SCOPE_MOTION_BLUR, SNAME("velocity_flat_0")), Color(0, 0, 0, 0), 0, 1, 0, views);
-		rd->texture_clear(rb->get_texture(RB_SCOPE_MOTION_BLUR, SNAME("velocity_flat_1")), Color(0, 0, 0, 0), 0, 1, 0, views);
+		if (p_curved) {
+			allocate(SNAME("velocity_flat_1"), flat_size);
+			rd->texture_clear(rb->get_texture(RB_SCOPE_MOTION_BLUR, SNAME("velocity_flat_1")), Color(0, 0, 0, 0), 0, 1, 0, views);
+		}
 		allocate(SNAME("tile_max"), tiles);
 		allocate(SNAME("neighbor_max"), tiles);
-		allocate(SNAME("output"), size);
+		allocate(SNAME("output"), size, output_format);
 		for (uint32_t eye = 0; eye < views; ++eye) {
 			view->uniforms.push_back(rd->uniform_buffer_create(sizeof(FlattenUniforms)));
 		}
 		view->size = size;
+		view->flat_size = flat_size;
+		view->output_format = output_format;
+	} else if (p_curved && !rb->has_texture(RB_SCOPE_MOTION_BLUR, SNAME("velocity_flat_1"))) {
+		rb->create_texture(RB_SCOPE_MOTION_BLUR, SNAME("velocity_flat_1"), RD::DATA_FORMAT_R16G16B16A16_SFLOAT, mb_usage, RD::TEXTURE_SAMPLES_1, flat_size, views);
+		rd->texture_clear(rb->get_texture(RB_SCOPE_MOTION_BLUR, SNAME("velocity_flat_1")), Color(0, 0, 0, 0), 0, 1, 0, views);
+		view->has_prev_flat = false;
 	}
-	const bool prev_flat_valid = !reset && view->has_prev_flat;
+	const bool prev_flat_valid = p_curved && !reset && view->has_prev_flat && rb->has_texture(RB_SCOPE_MOTION_BLUR, SNAME("velocity_flat_1"));
 	view->camera = scene.camera;
 	view->cut = scene.cut_revision;
 	view->last_frame = frame;
-	const uint32_t write_slot = view->parity;
+	const uint32_t write_slot = p_curved ? view->parity : 0u;
 	const StringName flat_name = write_slot ? SNAME("velocity_flat_1") : SNAME("velocity_flat_0");
-	const StringName prev_flat_name = write_slot ? SNAME("velocity_flat_0") : SNAME("velocity_flat_1");
+	const StringName prev_flat_name = p_curved ? (write_slot ? SNAME("velocity_flat_0") : SNAME("velocity_flat_1")) : SNAME("velocity_flat_0");
 
 	const float ratio = dt > 0.0 ? CLAMP((1.0 / 60.0) / MAX(dt, 1e-4), 0.35, 2.0) : 1.0;
 	const bool msaa = rb->uses_multisample_motion();
@@ -135,6 +190,9 @@ RID MotionBlur::process(const Ref<RenderSceneBuffersRD> &rb, const RenderSceneDa
 	auto sample = [&](int binding, RID texture) { return RD::Uniform(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, binding, { sampler, texture }); };
 	auto image = [](int binding, RID texture) { return RD::Uniform(RD::UNIFORM_TYPE_IMAGE, binding, texture); };
 
+	const bool fuse_sep = p_fuse_sep_trans && rb->has_texture(SNAME("separate_translucency"), SNAME("color")) && rb->has_texture(SNAME("separate_translucency"), SNAME("modulate"));
+	const int gather_variant = (use_packed_output ? 1 : 0) | (fuse_sep ? 2 : 0);
+
 	rd->draw_command_begin_label("Motion Blur");
 	for (uint32_t eye = 0; eye < views; ++eye) {
 		FlattenUniforms u{};
@@ -145,6 +203,7 @@ RID MotionBlur::process(const Ref<RenderSceneBuffersRD> &rb, const RenderSceneDa
 		for (int axis = 0; axis < 2; ++axis) {
 			u.target_size[axis] = size[axis];
 			u.internal_size[axis] = src[axis];
+			u.flat_size[axis] = flat_size[axis];
 			u.jitter_px[axis] = -scene.taa_jitter[axis] * src[axis] * 0.5f;
 		}
 		u.shutter_scale = reset ? 0.0f : settings.shutter_angle / 360.0f * ratio;
@@ -168,19 +227,47 @@ RID MotionBlur::process(const Ref<RenderSceneBuffersRD> &rb, const RenderSceneDa
 		RID color = (p_color_override.is_valid() && views == 1) ? p_color_override : (p_color_override.is_valid() ? rb->get_texture_slice(SNAME("separate_translucency"), SNAME("composited"), eye, 0) : (rb->has_taau_output() ? rb->get_taau_output_texture(eye) : rb->get_internal_texture(eye)));
 		RD::Uniform params(RD::UNIFORM_TYPE_UNIFORM_BUFFER, 0, view->uniforms[eye]);
 		dispatch(FLATTEN, sets->get_cache(msaa ? msaa_kernel : kernels[FLATTEN], 0, params,
-								  sample(1, rb->get_velocity_buffer(msaa, eye)), sample(2, depth), image(3, flat)), size, nullptr, msaa);
-		dispatch(TILE_MAX, sets->get_cache(kernels[TILE_MAX], 0, sample(0, flat), image(1, tile)), size);
+								  sample(1, rb->get_velocity_buffer(msaa, eye)), sample(2, depth), image(3, flat)), flat_size, nullptr, msaa);
+		dispatch(TILE_MAX, sets->get_cache(kernels[TILE_MAX], 0, sample(0, flat), image(1, tile)), flat_size);
 		dispatch(NEIGHBOR_MAX, sets->get_cache(kernels[NEIGHBOR_MAX], 0, sample(0, tile), image(1, neighbor)), tiles);
+		uint32_t gflags = 0u;
+		if (prev_flat_valid) {
+			gflags |= 1u;
+		}
+		if (p_force_opaque_alpha || !transparent_bg) {
+			gflags |= 2u;
+		}
+		if (scene.cam_orthogonal) {
+			gflags |= 4u;
+		}
+		if (size != src) {
+			gflags |= 8u;
+		}
 		const GatherPush gather_push{
 			uint32_t(frame),
-			(p_curved && prev_flat_valid) ? 1u : 0u,
+			gflags,
 			u.shutter_scale > 1e-4f ? (1.0f / u.shutter_scale) : 0.0f,
-			0u
+			u.near_z,
+			u.far_z,
+			{ 0.0f, 0.0f, 0.0f }
 		};
-		dispatch(GATHER, sets->get_cache(kernels[GATHER], 0, sample(0, color), sample(1, flat), sample(2, neighbor), image(3, output_slice(rb, eye)), sample(4, prev_flat)), size, &gather_push);
+		if (fuse_sep) {
+			RID sep_col = rb->get_texture_slice(SNAME("separate_translucency"), SNAME("color"), eye, 0);
+			RID sep_mod = rb->get_texture_slice(SNAME("separate_translucency"), SNAME("modulate"), eye, 0);
+			RID sep_depth = (rb->get_msaa_3d() != RSE::VIEWPORT_MSAA_DISABLED && !rd->has_feature(RD::SUPPORTS_FRAMEBUFFER_DEPTH_RESOLVE))
+					? rb->get_texture_slice(RB_SCOPE_BUFFERS, RB_TEX_BACK_DEPTH, eye, 0)
+					: rb->get_depth_texture(eye);
+			dispatch(GATHER, sets->get_cache(gather_kernels[gather_variant], 0, sample(0, color), sample(1, flat), sample(2, neighbor), image(3, output_slice(rb, eye)), sample(4, prev_flat), sample(5, sep_col), sample(6, sep_mod), sample(7, sep_depth)), size, &gather_push, false, gather_variant);
+		} else {
+			dispatch(GATHER, sets->get_cache(gather_kernels[gather_variant], 0, sample(0, color), sample(1, flat), sample(2, neighbor), image(3, output_slice(rb, eye)), sample(4, prev_flat)), size, &gather_push, false, gather_variant);
+		}
 	}
-	view->parity ^= 1u;
-	view->has_prev_flat = !reset;
+	if (p_curved) {
+		view->parity ^= 1u;
+		view->has_prev_flat = !reset;
+	} else {
+		view->has_prev_flat = false;
+	}
 	rd->draw_command_end_label();
 	return rb->get_texture(RB_SCOPE_MOTION_BLUR, SNAME("output"));
 }

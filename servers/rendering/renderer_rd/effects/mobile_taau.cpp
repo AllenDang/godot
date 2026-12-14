@@ -44,6 +44,7 @@
 #include "servers/rendering/renderer_compositor.h"
 #include "servers/rendering/renderer_rd/framebuffer_cache_rd.h"
 #include "servers/rendering/renderer_rd/storage_rd/material_storage.h"
+#include "servers/rendering/renderer_rd/storage_rd/texture_storage.h"
 #include "servers/rendering/renderer_rd/uniform_set_cache_rd.h"
 #include "servers/rendering/rendering_server_globals.h"
 
@@ -416,6 +417,7 @@ void MobileTAAU::process(const Ref<RenderSceneBuffersRD> &rb, const RenderSceneD
 			rb->clear_texture(RB_SCOPE_TEMPORAL, name);
 		}
 	}
+	const bool transparent_bg = rb->get_render_target().is_valid() && TextureStorage::get_singleton()->render_target_get_transparent(rb->get_render_target());
 	if (!view->adapter) {
 		view->active_upscaler = fx.upscaler;
 		view->active_profile = fx.profile;
@@ -440,7 +442,8 @@ void MobileTAAU::process(const Ref<RenderSceneBuffersRD> &rb, const RenderSceneD
 				memdelete(fsr2_adapter);
 			}
 		}
-		if (!view->adapter) {
+		const bool transparent_bg = rb->get_render_target().is_valid() && TextureStorage::get_singleton()->render_target_get_transparent(rb->get_render_target());
+	if (!view->adapter) {
 			view->reconstruct = fx.profile == ViewportPostFX::AAA || fx.upscaler != ViewportPostFX::AUTO;
 			if (sgsr2) {
 				view->adapter = memnew(SGSR2TemporalUpscaler);
@@ -454,7 +457,9 @@ void MobileTAAU::process(const Ref<RenderSceneBuffersRD> &rb, const RenderSceneD
 				ERR_FAIL_MSG("Temporal reconstruction configuration failed.");
 			}
 			if (view->reconstruct) {
-				attachment(rb, SNAME("resolved"), RD::DATA_FORMAT_R16G16B16A16_SFLOAT, dst);
+				if (transparent_bg) {
+					attachment(rb, SNAME("resolved"), RD::DATA_FORMAT_R16G16B16A16_SFLOAT, dst);
+				}
 				for (uint32_t eye = 0; eye < views; ++eye) {
 					view->uniforms.push_back(rd->uniform_buffer_create(sizeof(ReconstructionUniforms)));
 				}
@@ -523,8 +528,11 @@ void MobileTAAU::process(const Ref<RenderSceneBuffersRD> &rb, const RenderSceneD
 			rd->buffer_update(f.reconstruction_uniforms, 0, sizeof(u), &u);
 		}
 		output_name = view->adapter->resolve(*rb.ptr(), f);
-		if (view->reconstruct) {
-			// History alpha is a count. Restore scene alpha in the separate presentation image.
+		if (view->reconstruct && transparent_bg) {
+			// History alpha is a count. Restore scene alpha in the separate presentation image for transparent viewports.
+			if (!rb->has_texture(RB_SCOPE_TEMPORAL, SNAME("resolved"))) {
+				attachment(rb, SNAME("resolved"), RD::DATA_FORMAT_R16G16B16A16_SFLOAT, dst);
+			}
 			RID history = rb->get_texture_slice(RB_SCOPE_TEMPORAL, output_name, eye, 0);
 			output_name = SNAME("resolved");
 			RID fb = FramebufferCacheRD::get_singleton()->get_cache(rb->get_texture_slice(RB_SCOPE_TEMPORAL, output_name, eye, 0));
@@ -539,6 +547,7 @@ void MobileTAAU::process(const Ref<RenderSceneBuffersRD> &rb, const RenderSceneD
 		}
 	}
 	rb->set_taau_output(output_name);
+	rb->set_taau_history_direct(view->reconstruct && !transparent_bg);
 	if (trace) {
 		rb->set_meta(SNAME("_ange_temporal_output"), rb->get_taau_output_texture());
 		rb->set_meta(SNAME("_ange_temporal_reset"), reset);

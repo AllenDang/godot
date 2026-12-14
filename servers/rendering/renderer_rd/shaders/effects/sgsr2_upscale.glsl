@@ -9,6 +9,7 @@ layout(local_size_x = 8, local_size_y = 8) in;
 layout(set = 0, binding = 1) uniform sampler2D ycocg_color;
 layout(set = 0, binding = 2) uniform sampler2D activation;
 layout(set = 0, binding = 3, rgba16f) uniform restrict writeonly image2D output_history;
+layout(set = 0, binding = 4) uniform sampler2D current_motion_depth;
 
 float lanczos2(float x) {
 	if (abs(x) < 1e-4) {
@@ -27,7 +28,10 @@ void main() {
 	vec2 uv = (vec2(p) + 0.5) * params.inv_target_size;
 	vec2 q = uv * vec2(size) - params.jitter - 0.5;
 	ivec2 base = ivec2(floor(q));
-	vec4 lock_data = texelFetch(activation, clamp(ivec2(floor(q + 0.5)), ivec2(0), size - 1), 0);
+	ivec2 act_ip = clamp(ivec2(floor(q + 0.5)), ivec2(0), size - 1);
+	vec2 act_data = texelFetch(activation, act_ip, 0).rg;
+	vec2 motion_xy = texelFetch(current_motion_depth, act_ip, 0).xy;
+	vec4 lock_data = vec4(motion_xy, act_data.x, act_data.y);
 	vec3 sum = vec3(0), mu = vec3(0), m2 = vec3(0);
 	vec3 low = vec3(65000.0), high = -low;
 	float total = 0.0, mass = 0.0;

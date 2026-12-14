@@ -19,21 +19,25 @@ class MotionBlur {
 	ShaderRD *shaders[PASS_COUNT] = { &flatten, &tile_max, &neighbor_max, &gather };
 	RID versions[PASS_COUNT], kernels[PASS_COUNT], pipelines[PASS_COUNT];
 	RID msaa_kernel, msaa_pipeline;
+	RID gather_kernels[4], gather_pipelines[4];
+	bool supports_packed_output = false;
 
 	struct GatherPush {
 		uint32_t frame;
-		uint32_t curved;
+		uint32_t flags; // bit0: curved, bit1: force_opaque_alpha, bit2: sep_trans_ortho, bit3: sep_trans_upscaled
 		float inv_shutter_scale;
-		uint32_t pad;
+		float near_z;
+		float far_z;
+		float pad[3];
 	};
-	static_assert(sizeof(GatherPush) == 16);
+	static_assert(sizeof(GatherPush) == 32);
 
-	void dispatch(Pass pass, RID set, Size2i size, const GatherPush *gather_push = nullptr, bool msaa = false);
+	void dispatch(Pass pass, RID set, Size2i size, const GatherPush *gather_push = nullptr, bool msaa = false, int gather_variant = 0);
 
 public:
 	MotionBlur();
 	~MotionBlur();
-	RID process(const Ref<RenderSceneBuffersRD> &rb, const RenderSceneDataRD &scene, const RendererEnvironmentStorage::MotionBlurSettings &settings, Size2i size, double dt, RID p_color_override = RID(), bool p_curved = false);
+	RID process(const Ref<RenderSceneBuffersRD> &rb, const RenderSceneDataRD &scene, const RendererEnvironmentStorage::MotionBlurSettings &settings, Size2i size, double dt, RID p_color_override = RID(), bool p_curved = false, bool p_fuse_sep_trans = false, bool p_force_opaque_alpha = false, bool p_half_res_velocity = false);
 	static RID output_slice(const Ref<RenderSceneBuffersRD> &rb, uint32_t eye);
 };
 } //namespace RendererRD

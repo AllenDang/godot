@@ -1,19 +1,82 @@
 #[compute]
 #version 450
 #VERSION_DEFINES
+#include "../half_inc.glsl"
 
 layout(local_size_x = 8, local_size_y = 8) in;
 layout(push_constant, std430) uniform Gather {
 	uint frame;
-	uint curved;
+	uint flags; // bit0: curved, bit1: force_opaque_alpha, bit2: sep_trans_ortho, bit3: sep_trans_upscaled
 	float inv_shutter_scale;
-	uint pad;
+	float near_z;
+	float far_z;
+	float pad0, pad1, pad2;
 } params;
 layout(set = 0, binding = 0) uniform sampler2D color;
 layout(set = 0, binding = 1) uniform sampler2D velocity_flat;
 layout(set = 0, binding = 2) uniform sampler2D neighbor_max;
-layout(set = 0, binding = 3, rgba16f) uniform writeonly image2D dst;
+layout(set = 0, binding = 3, DST_FORMAT) uniform writeonly image2D dst;
 layout(set = 0, binding = 4) uniform sampler2D prev_velocity_flat;
+#ifdef FUSE_SEP_TRANS
+layout(set = 0, binding = 5) uniform sampler2D sep_trans_color;
+layout(set = 0, binding = 6) uniform sampler2D sep_trans_modulate;
+layout(set = 0, binding = 7) uniform sampler2D sep_trans_depth;
+
+float linearize_sep_depth(float z) {
+	float n = params.near_z;
+	float f = params.far_z;
+	if ((params.flags & 4u) != 0u) {
+		return mix(f, n, z);
+	}
+	return n * f / max(n + z * (f - n), 1e-6);
+}
+
+vec3 composite_sep_trans(ivec2 p, ivec2 size, vec3 base_rgb) {
+	ivec2 isize = textureSize(sep_trans_color, 0);
+	vec3 trans_premul = vec3(0.0);
+	float trans_mod = 1.0;
+	if ((params.flags & 8u) == 0u) {
+		ivec2 ip = clamp(p, ivec2(0), isize - 1);
+		trans_premul = texelFetch(sep_trans_color, ip, 0).rgb;
+		trans_mod = clamp(texelFetch(sep_trans_modulate, ip, 0).r, 0.0, 1.0);
+	} else {
+		vec2 uv = (vec2(p) + 0.5) / vec2(size);
+		vec2 fpos = uv * vec2(isize) - 0.5;
+		ivec2 p0 = ivec2(floor(fpos));
+		vec2 f = fract(fpos);
+		ivec2 center_ip = clamp(ivec2(floor(uv * vec2(isize))), ivec2(0), isize - 1);
+		float z_center = linearize_sep_depth(texelFetch(sep_trans_depth, center_ip, 0).r);
+		float z_tol = max(0.05 * z_center, 0.02);
+
+		ivec2 t00 = clamp(p0, ivec2(0), isize - 1);
+		ivec2 t10 = clamp(p0 + ivec2(1, 0), ivec2(0), isize - 1);
+		ivec2 t01 = clamp(p0 + ivec2(0, 1), ivec2(0), isize - 1);
+		ivec2 t11 = clamp(p0 + ivec2(1, 1), ivec2(0), isize - 1);
+
+		float w00 = max((1.0 - f.x) * (1.0 - f.y) * exp(-abs(linearize_sep_depth(texelFetch(sep_trans_depth, t00, 0).r) - z_center) / z_tol), 1e-5);
+		float w10 = max(f.x * (1.0 - f.y) * exp(-abs(linearize_sep_depth(texelFetch(sep_trans_depth, t10, 0).r) - z_center) / z_tol), 1e-5);
+		float w01 = max((1.0 - f.x) * f.y * exp(-abs(linearize_sep_depth(texelFetch(sep_trans_depth, t01, 0).r) - z_center) / z_tol), 1e-5);
+		float w11 = max(f.x * f.y * exp(-abs(linearize_sep_depth(texelFetch(sep_trans_depth, t11, 0).r) - z_center) / z_tol), 1e-5);
+
+		float w_sum = w00 + w10 + w01 + w11;
+		vec3 acc_rgb = texelFetch(sep_trans_color, t00, 0).rgb * w00 +
+				texelFetch(sep_trans_color, t10, 0).rgb * w10 +
+				texelFetch(sep_trans_color, t01, 0).rgb * w01 +
+				texelFetch(sep_trans_color, t11, 0).rgb * w11;
+		float acc_mod = clamp(texelFetch(sep_trans_modulate, t00, 0).r, 0.0, 1.0) * w00 +
+				clamp(texelFetch(sep_trans_modulate, t10, 0).r, 0.0, 1.0) * w10 +
+				clamp(texelFetch(sep_trans_modulate, t01, 0).r, 0.0, 1.0) * w01 +
+				clamp(texelFetch(sep_trans_modulate, t11, 0).r, 0.0, 1.0) * w11;
+		trans_premul = acc_rgb / w_sum;
+		trans_mod = clamp(acc_mod / w_sum, 0.0, 1.0);
+	}
+	return clamp(base_rgb * trans_mod + trans_premul, vec3(0.0), vec3(65000.0));
+}
+#endif
+
+ivec2 to_flat(ivec2 tp, vec2 flat_scale, ivec2 flat_max) {
+	return clamp(ivec2((vec2(tp) + 0.5) * flat_scale), ivec2(0), flat_max);
+}
 
 vec4 finite_hdr(vec4 c) {
 	return vec4(clamp(mix(c.rgb, vec3(0.0), isnan(c.rgb)), vec3(0.0), vec3(65504.0)), c.a);
@@ -44,13 +107,24 @@ void main() {
 		return;
 	}
 	vec4 center = finite_hdr(texelFetch(color, p, 0));
-	vec4 nb = texelFetch(neighbor_max, p / 16, 0);
+	if ((params.flags & 2u) != 0u) {
+		center.a = 1.0;
+	}
+	ivec2 flat_size = textureSize(velocity_flat, 0);
+	ivec2 flat_max = flat_size - 1;
+	vec2 flat_scale = vec2(flat_size) / vec2(size);
+	ivec2 p_flat = to_flat(p, flat_scale, flat_max);
+	vec4 nb = texelFetch(neighbor_max, p_flat / 16, 0);
 	if (nb.w < 0.5) {
-		imageStore(dst, p, center);
+		vec3 out_rgb = center.rgb;
+#ifdef FUSE_SEP_TRANS
+		out_rgb = composite_sep_trans(p, size, out_rgb);
+#endif
+		imageStore(dst, p, vec4(out_rgb, center.a));
 		return;
 	}
 
-	vec4 v = texelFetch(velocity_flat, p, 0);
+	vec4 v = texelFetch(velocity_flat, p_flat, 0);
 	vec2 dir_n = nb.xy / max(nb.w, 1e-5);
 	vec2 dir_c = v.w > 0.5 ? v.xy / v.w : dir_n;
 	float jitter = ign(vec2(p) + 0.5, params.frame) - 0.5;
@@ -61,14 +135,14 @@ void main() {
 	vec2 acc_c = vec2(0.0);
 	vec2 v0_c = v.xy;
 	bool use_curve_c = false;
-	if (params.curved != 0u && params.inv_shutter_scale > 0.0) {
+	if ((params.flags & 1u) != 0u && params.inv_shutter_scale > 0.0) {
 		vec4 v_seed = v;
 		ivec2 p_seed = p;
 		if (v_seed.w <= 1.0 && nb.w > 1.0) {
 			ivec2 p_fwd = clamp(p + ivec2(round(nb.xy * 0.5)), ivec2(0), size - 1);
 			ivec2 p_bwd = clamp(p - ivec2(round(nb.xy * 0.5)), ivec2(0), size - 1);
-			vec4 vf = texelFetch(velocity_flat, p_fwd, 0);
-			vec4 vb = texelFetch(velocity_flat, p_bwd, 0);
+			vec4 vf = texelFetch(velocity_flat, to_flat(p_fwd, flat_scale, flat_max), 0);
+			vec4 vb = texelFetch(velocity_flat, to_flat(p_bwd, flat_scale, flat_max), 0);
 			if (vf.w >= vb.w && vf.w > 1.0) {
 				v_seed = vf;
 				p_seed = p_fwd;
@@ -79,7 +153,7 @@ void main() {
 		}
 		if (v_seed.w > 1.0) {
 			ivec2 p_prev = clamp(p_seed + ivec2(round(v_seed.xy * params.inv_shutter_scale)), ivec2(0), size - 1);
-			vec4 vp = texelFetch(prev_velocity_flat, p_prev, 0);
+			vec4 vp = texelFetch(prev_velocity_flat, to_flat(p_prev, flat_scale, flat_max), 0);
 			if (vp.w > 0.5) {
 				float z_diff = abs(vp.z - v_seed.z) / max(v_seed.z, 0.5);
 				float speed_ratio = min(v_seed.w, vp.w) / max(v_seed.w, vp.w);
@@ -100,7 +174,7 @@ void main() {
 	}
 
 	float total = 1.0 / max(v.w, 0.5);
-	vec3 sum = center.rgb * total;
+	hvec3 sum = hvec3(center.rgb) * half(total);
 	for (int k = 1; k <= 9; ++k) {
 		float t = (float(k) + 0.75 * jitter) / 9.5;
 		vec2 delta0;
@@ -126,15 +200,15 @@ void main() {
 		ivec2 p0 = clamp(p + ivec2(round(delta0)), ivec2(0), size - 1);
 		ivec2 p1 = clamp(p + ivec2(round(delta1)), ivec2(0), size - 1);
 		// Match each radiance tap to its own depth and speed, without filtering across edges.
-		vec2 y0 = texelFetch(velocity_flat, p0, 0).zw;
-		vec2 y1 = texelFetch(velocity_flat, p1, 0).zw;
+		vec2 y0 = texelFetch(velocity_flat, to_flat(p0, flat_scale, flat_max), 0).zw;
+		vec2 y1 = texelFetch(velocity_flat, to_flat(p1, flat_scale, flat_max), 0).zw;
 		float w0 = weight(v.zw, y0, d0, inv_extent);
 		float w1 = weight(v.zw, y1, d1, inv_extent);
 		// Use subpixel bilinear color on continuous-depth moving surfaces; keep crisp texelFetch across depth discontinuities.
 		bool cont0 = abs(y0.x - v.z) < 0.08 * v.z;
 		bool cont1 = abs(y1.x - v.z) < 0.08 * v.z;
-		vec3 c0 = finite_hdr(cont0 ? textureLod(color, clamp(uv_center + delta0 * inv_size, inv_size * 0.5, 1.0 - inv_size * 0.5), 0.0) : texelFetch(color, p0, 0)).rgb;
-		vec3 c1 = finite_hdr(cont1 ? textureLod(color, clamp(uv_center + delta1 * inv_size, inv_size * 0.5, 1.0 - inv_size * 0.5), 0.0) : texelFetch(color, p1, 0)).rgb;
+		hvec3 c0 = hvec3(finite_hdr(cont0 ? textureLod(color, clamp(uv_center + delta0 * inv_size, inv_size * 0.5, 1.0 - inv_size * 0.5), 0.0) : texelFetch(color, p0, 0)).rgb);
+		hvec3 c1 = hvec3(finite_hdr(cont1 ? textureLod(color, clamp(uv_center + delta1 * inv_size, inv_size * 0.5, 1.0 - inv_size * 0.5), 0.0) : texelFetch(color, p1, 0)).rgb);
 		// Mirror the opposite unoccluded sample when a static foreground occludes one side.
 		if (y0.x < v.z - 0.08 * v.z && y0.y < 0.5 && v.w > 1.0) {
 			c0 = c1;
@@ -143,8 +217,12 @@ void main() {
 			c1 = c0;
 			w1 = max(w1, w0 * 0.5);
 		}
-		sum += c0 * w0 + c1 * w1;
+		sum += c0 * half(w0) + c1 * half(w1);
 		total += w0 + w1;
 	}
-	imageStore(dst, p, finite_hdr(vec4(sum / total, center.a)));
+	vec3 out_rgb = clamp(vec3(sum) / max(total, 1e-5), vec3(0.0), vec3(65504.0));
+#ifdef FUSE_SEP_TRANS
+	out_rgb = composite_sep_trans(p, size, out_rgb);
+#endif
+	imageStore(dst, p, vec4(out_rgb, center.a));
 }

@@ -37,6 +37,7 @@ void main() {
 #VERSION_DEFINES
 
 #include "blur_raster_inc.glsl"
+#include "../half_inc.glsl"
 
 layout(location = 0) in vec2 uv_interp;
 /* clang-format on */
@@ -309,19 +310,18 @@ void main() {
 #endif // MODE_GLOW_GATHER
 
 #ifdef MODE_GLOW_DOWNSAMPLE
-	// Regular downsample, apply a simple blur.
-	frag_color = BloomDownKernel5(source_color, uv_interp);
-	frag_color *= blur.glow_strength;
-	frag_color.rgb = rne_fp16(frag_color.rgb);
+	// Regular downsample, apply a simple blur in FP16 for mobile TBDR throughput.
+	hvec3 down_rgb = hvec3(BloomDownKernel5(source_color, uv_interp).rgb) * half(blur.glow_strength);
+	frag_color = vec4(rne_fp16(vec3(down_rgb)), 1.0);
 #endif // MODE_GLOW_DOWNSAMPLE
 
 #ifdef MODE_GLOW_UPSAMPLE
 
-	frag_color = tent9(source_color, uv_interp) * blur.glow_strength; // "glow_strength" here is actually the glow level. It is always 1.0, except for the first upsample where we need to apply the level to two textures at once.
+	hvec3 up_rgb = hvec3(tent9(source_color, uv_interp).rgb) * half(blur.glow_strength); // "glow_strength" here is actually the glow level. It is always 1.0, except for the first upsample where we need to apply the level to two textures at once.
 	if (use_blend_color) {
-		frag_color += textureLod(blend_color, uv_interp, 0.0) * blur.glow_level;
+		up_rgb += hvec3(textureLod(blend_color, uv_interp, 0.0).rgb) * half(blur.glow_level);
 	}
-	frag_color.rgb = rne_fp16(frag_color.rgb);
+	frag_color = vec4(rne_fp16(vec3(up_rgb)), 1.0);
 #endif // MODE_GLOW_UPSAMPLE
 
 #ifdef MODE_COPY

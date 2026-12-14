@@ -106,7 +106,8 @@ private:
 		TONEMAP_MOBILE_FLAG_USE_LENS_EFFECTS = (1 << 23),
 		TONEMAP_MOBILE_FLAG_USE_EVEN_GLOW_EXTENT = (1 << 24),
 		TONEMAP_MOBILE_FLAG_USE_CINEMA_OPTICS = (1 << 25),
-		TONEMAP_MOBILE_ADRENO_BUG = (1 << 26), // Needs to be last so we force the pipeline cache to specify specializations for all variants.
+		TONEMAP_MOBILE_FLAG_USE_SEP_TRANS = (1 << 26),
+		TONEMAP_MOBILE_ADRENO_BUG = (1 << 27), // Needs to be last so we force the pipeline cache to specify specializations for all variants.
 	};
 
 	struct TonemapPushConstant {
@@ -173,8 +174,9 @@ private:
 		float halation_flare[4];
 		float lens_optics[4];
 		float film_grain[4];
+		float sep_trans_params[4]; // xy = internal_size, z = near_z, w = far_z
 	};
-	static_assert(sizeof(CinemaOpticsUBOData) == 64);
+	static_assert(sizeof(CinemaOpticsUBOData) == 80);
 	RID cinema_ubo;
 
 	struct TonemapMobile {
@@ -232,6 +234,15 @@ public:
 		float chromatic_aberration = 0, lens_distortion = 0;
 		float film_grain_intensity = 0, film_grain_size_px = 1.25f, film_grain_color_amount = 0.35f;
 		RID halation_tex, anamorphic_tex, lens_flare_tex;
+		RID dof_coc_tex;
+		bool force_opaque_alpha = false;
+		bool use_sep_trans = false;
+		bool sep_trans_ortho = false;
+		bool sep_trans_upscaled = false;
+		Vector2i sep_trans_internal_size;
+		float sep_trans_near_z = 0.05f;
+		float sep_trans_far_z = 4000.0f;
+		RID sep_trans_color, sep_trans_modulate, sep_trans_depth;
 		bool needs_optical_textures() const {
 			return halation > 0 || anamorphic_ratio > 0 || lens_flare_intensity > 0;
 		}

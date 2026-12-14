@@ -56,11 +56,16 @@ public:
 } //namespace
 
 LensFlare::LensFlare() {
+	RD *rd = RD::get_singleton();
+	const String fp16_def = rd->has_feature(RD::SUPPORTS_HALF_FLOAT) ? "#define EXPLICIT_FP16\n" : "";
+	use_packed_optics = rd->texture_is_format_supported_for_usage(RD::DATA_FORMAT_B10G11R11_UFLOAT_PACK32,
+			RD::TEXTURE_USAGE_STORAGE_BIT | RD::TEXTURE_USAGE_SAMPLING_BIT);
+	const String optics_def = fp16_def + (use_packed_optics ? "#define DST_FORMAT r11f_g11f_b10f\n" : "#define DST_FORMAT rgba16f\n");
 	for (int i = 0; i < PASS_COUNT; ++i) {
-		shaders[i]->initialize({ "" });
+		shaders[i]->initialize({ i == OCCLUSION ? String("") : optics_def });
 		versions[i] = shaders[i]->version_create();
 		kernels[i] = shaders[i]->version_get_shader(versions[i], 0);
-		pipelines[i] = RD::get_singleton()->compute_pipeline_create(kernels[i]);
+		pipelines[i] = rd->compute_pipeline_create(kernels[i]);
 	}
 }
 
@@ -71,15 +76,17 @@ LensFlare::~LensFlare() {
 	}
 }
 
-void LensFlare::process(const Ref<RenderSceneBuffersRD> &rb, uint32_t eye, RID source, RID depth, const RenderSceneDataRD &scene, float yaw, double dt, const LocalVector<FlareEmitter> &emitters, ToneMapper::TonemapSettings &settings) {
+void LensFlare::process(const Ref<RenderSceneBuffersRD> &rb, uint32_t eye, RID source, RID depth, RID analysis, const RenderSceneDataRD &scene, float yaw, double dt, const LocalVector<FlareEmitter> &emitters, ToneMapper::TonemapSettings &settings) {
 	const StringName scope = SNAME("cinema_optics");
 	const Size2i size = settings.texture_size;
 	auto extent = [&](int shift) { return Size2i(MAX(size.x >> shift, 1), MAX(size.y >> shift, 1)); };
-	const Size2i half = extent(1), quarter = extent(2);
+	const Size2i quarter = extent(2);
+	const Size2i eighth = extent(3);
+	const RD::DataFormat optics_format = use_packed_optics ? RD::DATA_FORMAT_B10G11R11_UFLOAT_PACK32 : RD::DATA_FORMAT_R16G16B16A16_SFLOAT;
 	if (eye == 0) {
-		// All levels are derived from these two extents. Check inactive chains too.
-		for (const StringName &name : { SNAME("halation"), SNAME("streak_0"), SNAME("flare") }) {
-			if (rb->has_texture(scope, name) && rb->get_texture_slice_size(scope, name, 0) != (name == SNAME("halation") ? half : quarter)) {
+		// All unified optical pyramid levels derive from quarter/eighth extents.
+		for (const StringName &name : { SNAME("halation"), SNAME("anamorphic"), SNAME("flare") }) {
+			if (rb->has_texture(scope, name) && rb->get_texture_slice_size(scope, name, 0) != quarter) {
 				rb->clear_context(scope);
 				break;
 			}
@@ -87,7 +94,7 @@ void LensFlare::process(const Ref<RenderSceneBuffersRD> &rb, uint32_t eye, RID s
 	}
 	auto texture = [&](const StringName &name, Size2i dims) {
 		if (!rb->has_texture(scope, name)) {
-			rb->create_texture(scope, name, RD::DATA_FORMAT_R16G16B16A16_SFLOAT,
+			rb->create_texture(scope, name, optics_format,
 					RD::TEXTURE_USAGE_STORAGE_BIT | RD::TEXTURE_USAGE_SAMPLING_BIT, RD::TEXTURE_SAMPLES_1, dims);
 		}
 		return rb->get_texture_slice(scope, name, eye, 0);
@@ -108,6 +115,7 @@ void LensFlare::process(const Ref<RenderSceneBuffersRD> &rb, uint32_t eye, RID s
 	};
 
 	const bool metering = settings.histogram_exposure.is_valid();
+	const bool use_analysis = analysis.is_valid();
 	const RID meter = metering ? settings.histogram_exposure : TextureStorage::get_singleton()->texture_rd_get_default(TextureStorage::DEFAULT_RD_TEXTURE_2D_ARRAY_WHITE);
 	// The histogram stores RGBA32F. Linear filtering of that format is optional.
 	const RID nearest = MaterialStorage::get_singleton()->sampler_rd_get_default(RSE::CANVAS_ITEM_TEXTURE_FILTER_NEAREST, RSE::CANVAS_ITEM_TEXTURE_REPEAT_DISABLED);
@@ -115,64 +123,61 @@ void LensFlare::process(const Ref<RenderSceneBuffersRD> &rb, uint32_t eye, RID s
 	auto exposure = [&](int binding) { return RD::Uniform(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, binding, { nearest, meter }); };
 	const int layer = metering ? int(eye) : 0;
 	const float scale = settings.luminance_multiplier * (metering ? 1.0f : settings.exposure);
+	const float analysis_scale = metering ? 1.0f : settings.exposure;
 	if (settings.halation > 0.0f) {
-		enum Mode { EXTRACT,
-			BLUR,
-			DOWNSAMPLE,
-			COMBINE };
+		enum Mode { EXTRACT = 0,
+			WIDE_H = 1,
+			COMBINE = 2 };
 		struct Params {
 			int32_t mode, eye;
 			float scale, threshold;
-			int32_t x, y;
-			float sigma;
-			int32_t working_acescg;
+			uint32_t flags; // bit0: working_acescg, bit1: use_analysis
+			uint32_t pad[3];
 		};
 		static_assert(sizeof(Params) == 32);
-		auto run = [&](Mode mode, Size2i dims, RID src, RID dst, int x = 0, int y = 0, float sigma = 0, RID scatter = RID()) {
-			Params params{ mode, layer, scale, settings.halation_threshold, x, y, sigma, settings.working_acescg ? 1 : 0 };
+		const uint32_t hflags = (settings.working_acescg ? 1u : 0u) | (use_analysis ? 2u : 0u);
+		auto run = [&](Mode mode, Size2i dims, RID src, RID dst, RID scatter = RID()) {
+			Params params{ mode, layer, (mode == EXTRACT && use_analysis) ? analysis_scale : scale, settings.halation_threshold, hflags, { 0u, 0u, 0u } };
 			dispatch(HALATION, dims, params, sample(0, src), sample(1, scatter.is_valid() ? scatter : src), exposure(2), image(3, dst));
 		};
-		const Size2i eighth = extent(3);
-		RID core = texture(SNAME("core"), half);
-		RID output = texture(SNAME("halation"), half);
-		RID mid = texture(SNAME("quarter"), quarter);
-		RID wide = texture(SNAME("scatter"), eighth);
-		RID temp = texture(SNAME("scatter_h"), eighth);
-		run(EXTRACT, half, source, core);
-		run(BLUR, half, core, output, 1, 0, 2.0f);
-		run(BLUR, half, output, core, 0, 1, 2.0f);
-		run(DOWNSAMPLE, quarter, core, mid);
-		run(DOWNSAMPLE, eighth, mid, wide);
-		run(BLUR, eighth, wide, temp, 1, 0, 2.25f);
-		run(BLUR, eighth, temp, wide, 0, 1, 2.25f);
-		run(COMBINE, half, core, output, 0, 0, 0, wide);
+		// Unified 3-pass quarter/eighth halation pyramid (down from 8 passes & 5 half-res RGBA16F textures).
+		RID core_q = texture(SNAME("halation_q"), quarter);
+		RID wide_e = texture(SNAME("halation_e"), eighth);
+		RID output = texture(SNAME("halation"), quarter);
+		run(EXTRACT, quarter, use_analysis ? analysis : source, core_q);
+		run(WIDE_H, eighth, core_q, wide_e);
+		run(COMBINE, quarter, core_q, output, wide_e);
 		settings.halation_tex = rb->get_texture(scope, SNAME("halation"));
 	}
 
-	if (settings.anamorphic_ratio > 0.0f) {
+	if (settings.anamorphic_ratio > 0.0f && rb->has_texture(RB_SCOPE_GLOW, RB_TEX_GLOW_DOWN)) {
 		struct Params {
-			int32_t stride;
-			float weight;
+			int32_t mode; // 0 = STREAK, 1 = COMBINE
+			float tail_weight;
 		};
 		static_assert(sizeof(Params) == 8);
-		// Use independent levels so even a viewport smaller than 64px keeps all five convolutions.
-		const StringName levels[] = { SNAME("streak_0"), SNAME("streak_1"), SNAME("streak_2"), SNAME("streak_3"), SNAME("streak_4") };
-		const StringName scratch[] = { SNAME("quarter"), SNAME("streak_h1"), SNAME("streak_h2"), SNAME("streak_h3"), SNAME("streak_h4") };
-		RID down[5], temp[5];
-		RID src = rb->get_texture_slice(RB_SCOPE_GLOW, RB_TEX_GLOW_DOWN, eye, 0);
-		for (int m = 0; m < 5; ++m) {
-			Size2i dims = extent(m + 2);
-			down[m] = texture(levels[m], dims);
-			temp[m] = texture(scratch[m], dims);
-			dispatch(ANAMORPHIC, dims, Params{ 1, 0 }, sample(0, src), sample(1, src), image(2, temp[m]));
-			dispatch(ANAMORPHIC, dims, Params{ 4, 0 }, sample(0, temp[m]), sample(1, temp[m]), image(2, down[m]));
-			src = down[m];
-		}
-		for (int m = 3; m >= 0; --m) {
-			dispatch(ANAMORPHIC, extent(m + 2), Params{ 0, 1.0f / (5 - m) }, sample(0, down[m]), sample(1, src), image(2, temp[m]));
-			src = temp[m];
-		}
-		settings.anamorphic_tex = rb->get_texture(scope, scratch[0]);
+		// Reuse Glow Down mips 0..4 directly: 4 dispatches & 4 tiny R11G11B10F targets (down from 14 dispatches & 10 RGBA16F).
+		const int glow_mips = MAX(1, int(rb->get_texture_format(RB_SCOPE_GLOW, RB_TEX_GLOW_DOWN).mipmaps));
+		auto glow_mip = [&](int m) {
+			return rb->get_texture_slice(RB_SCOPE_GLOW, RB_TEX_GLOW_DOWN, eye, MIN(m, glow_mips - 1));
+		};
+		RID m0 = glow_mip(0);
+		RID m1 = glow_mip(1);
+		RID m2 = glow_mip(2);
+		RID m3 = glow_mip(3);
+		RID m4 = glow_mip(4);
+		const Size2i s1_dims = extent(3);
+		const Size2i s2_dims = extent(4);
+		const Size2i s3_dims = extent(5);
+		RID s1 = texture(SNAME("streak_1"), s1_dims);
+		RID s2 = texture(SNAME("streak_2"), s2_dims);
+		RID s3 = texture(SNAME("streak_3"), s3_dims);
+		RID out = texture(SNAME("anamorphic"), quarter);
+		dispatch(ANAMORPHIC, s1_dims, Params{ 0, 0.0f }, sample(0, m1), sample(1, m1), sample(2, m1), sample(3, m1), image(4, s1));
+		dispatch(ANAMORPHIC, s2_dims, Params{ 0, 0.0f }, sample(0, m2), sample(1, m2), sample(2, m2), sample(3, m2), image(4, s2));
+		dispatch(ANAMORPHIC, s3_dims, Params{ 0, glow_mips >= 5 ? 0.5f : 0.0f }, sample(0, m3), sample(1, m4), sample(2, m3), sample(3, m3), image(4, s3));
+		dispatch(ANAMORPHIC, quarter, Params{ 1, 0.0f }, sample(0, m0), sample(1, s1), sample(2, s2), sample(3, s3), image(4, out));
+		settings.anamorphic_tex = rb->get_texture(scope, SNAME("anamorphic"));
 	}
 
 	if (settings.lens_flare_intensity > 0.0f) {
@@ -261,6 +266,7 @@ void LensFlare::process(const Ref<RenderSceneBuffersRD> &rb, uint32_t eye, RID s
 		struct Extract {
 			int32_t eye;
 			float scale, threshold;
+			uint32_t use_analysis;
 		};
 		struct Ghosts {
 			float dispersion, radius, aspect, yaw;
@@ -272,11 +278,11 @@ void LensFlare::process(const Ref<RenderSceneBuffersRD> &rb, uint32_t eye, RID s
 			float exposure_scale;
 			uint32_t pad;
 		};
-		static_assert(sizeof(Extract) == 12 && sizeof(Ghosts) == 48);
+		static_assert(sizeof(Extract) == 16 && sizeof(Ghosts) == 48);
 		RID bright = texture(SNAME("bright"), quarter);
 		RID flare = texture(SNAME("flare"), quarter);
 		if (!settings.lens_flare_occlusion_enabled) {
-			dispatch(THRESHOLD, quarter, Extract{ layer, scale, settings.lens_flare_threshold }, sample(0, source), exposure(1), image(2, bright));
+			dispatch(THRESHOLD, quarter, Extract{ layer, use_analysis ? analysis_scale : scale, settings.lens_flare_threshold, use_analysis ? 1u : 0u }, sample(0, use_analysis ? analysis : source), exposure(1), image(2, bright));
 		}
 		RID vis_read = settings.lens_flare_occlusion_enabled ? vis_curr : TextureStorage::get_singleton()->texture_rd_get_default(TextureStorage::DEFAULT_RD_TEXTURE_WHITE);
 		RD::Uniform u_ghost_emitters(RD::UNIFORM_TYPE_UNIFORM_BUFFER, 2, view->uniforms[eye]);

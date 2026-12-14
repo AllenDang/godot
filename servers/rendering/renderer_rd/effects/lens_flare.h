@@ -25,6 +25,7 @@ class LensFlare {
 	LensFlareGhostsShaderRD ghosts;
 	ShaderRD *shaders[PASS_COUNT] = { &halation, &anamorphic, &threshold, &occlusion, &ghosts };
 	RID versions[PASS_COUNT], kernels[PASS_COUNT], pipelines[PASS_COUNT];
+	bool use_packed_optics = false;
 
 public:
 	static constexpr uint32_t MAX_EMITTERS = 16;
@@ -35,6 +36,6 @@ public:
 
 	LensFlare();
 	~LensFlare();
-	void process(const Ref<RenderSceneBuffersRD> &rb, uint32_t eye, RID source, RID depth, const RenderSceneDataRD &scene, float yaw, double dt, const LocalVector<FlareEmitter> &emitters, ToneMapper::TonemapSettings &settings);
+	void process(const Ref<RenderSceneBuffersRD> &rb, uint32_t eye, RID source, RID depth, RID analysis, const RenderSceneDataRD &scene, float yaw, double dt, const LocalVector<FlareEmitter> &emitters, ToneMapper::TonemapSettings &settings);
 };
 } //namespace RendererRD

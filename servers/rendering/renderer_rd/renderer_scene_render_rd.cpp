@@ -557,10 +557,15 @@ void RendererSceneRenderRD::_render_buffers_post_process_and_tonemap(const Rende
 	RID color_texture = use_taau_output ? rb->get_taau_output_texture() : (use_upscaled_texture ? rb->get_upscaled_texture() : rb->get_internal_texture());
 	Size2i color_size = (use_taau_output || use_upscaled_texture) ? target_size : rb->get_internal_size();
 
-	// Both mobile paths have finished temporal reconstruction. Composite after-DoF
-	// separate translucency before motion blur and bloom without mutating history.
+	// Both mobile paths have finished temporal reconstruction.
+	// Zero-copy SeparateTranslucency fusion: avoid full-res composited RT & pass by fusing
+	// directly into MotionBlur::GATHER (when MB is active) or TonemapMobile (mobile/unified path).
+	const bool sep_trans_active = rb->has_separate_translucency();
+	const bool fuse_sep_trans_mb = sep_trans_active && p_motion_blur;
+	const bool fuse_sep_trans_tonemap = sep_trans_active && !p_motion_blur && !can_use_storage;
+	const bool taau_history_direct = use_taau_output && rb->is_taau_history_direct();
 	bool composited_sep_trans = false;
-	if (rb->has_separate_translucency()) {
+	if (sep_trans_active && !fuse_sep_trans_mb && !fuse_sep_trans_tonemap) {
 		if (!separate_translucency) {
 			separate_translucency = memnew(RendererRD::SeparateTranslucency);
 		}
@@ -569,6 +574,8 @@ void RendererSceneRenderRD::_render_buffers_post_process_and_tonemap(const Rende
 				: rb->get_depth_texture();
 		color_texture = separate_translucency->composite(rb, *p_render_data->scene_data, color_texture, color_size, depth);
 		composited_sep_trans = true;
+	} else if (rb->has_texture(SNAME("separate_translucency"), SNAME("composited"))) {
+		rb->clear_texture(SNAME("separate_translucency"), SNAME("composited"));
 	}
 
 	if (p_motion_blur) {
@@ -578,7 +585,7 @@ void RendererSceneRenderRD::_render_buffers_post_process_and_tonemap(const Rende
 		const auto settings = RendererEnvironmentStorage::get_singleton()->environment_get_motion_blur_settings(p_render_data->environment);
 		const Dictionary &mb_state = RendererEnvironmentStorage::get_singleton()->environment_get_postfx_state(p_render_data->environment);
 		const bool curved_mb = bool(mb_state.get("motion_blur_curved", false));
-		color_texture = motion_blur->process(rb, *p_render_data->scene_data, settings, color_size, time_step, composited_sep_trans ? color_texture : RID(), curved_mb);
+		color_texture = motion_blur->process(rb, *p_render_data->scene_data, settings, color_size, time_step, composited_sep_trans ? color_texture : RID(), curved_mb, fuse_sep_trans_mb, taau_history_direct);
 	}
 
 	auto get_color_slice = [&](uint32_t p_view) {
@@ -985,6 +992,14 @@ void RendererSceneRenderRD::_render_buffers_post_process_and_tonemap(const Rende
 
 		if (combine_lut && optical_effects) {
 			bind_combined_look(rb, p_render_data->environment, p_render_data->scene_data->cam_projection, tonemap);
+			if (taau_history_direct) {
+				const float taau_sharp = rb->get_postfx().sharpness;
+				if (taau_sharp > 0.0f) {
+					tonemap.sharpen = MAX(tonemap.sharpen, 0.5f * taau_sharp);
+				}
+				tonemap.dof_coc_tex = rb->get_dof_coc_texture();
+				tonemap.force_opaque_alpha = !p_motion_blur;
+			}
 			tonemap.halation = optics.get("halation", 0);
 			if (tonemap.halation > 0) {
 				tonemap.halation_threshold = optics.get("halation_threshold", tonemap.halation_threshold);
@@ -1114,10 +1129,31 @@ void RendererSceneRenderRD::_render_buffers_post_process_and_tonemap(const Rende
 				const bool back_depth = p_use_msaa && !RD::get_singleton()->has_feature(RD::SUPPORTS_FRAMEBUFFER_DEPTH_RESOLVE);
 				for (uint32_t eye = 0; eye < rb->get_view_count(); ++eye) {
 					RID depth_slice = back_depth ? rb->get_texture_slice(RB_SCOPE_BUFFERS, RB_TEX_BACK_DEPTH, eye, 0) : rb->get_depth_texture(eye);
+					RID analysis_slice = (metering || local) ? RendererRD::ExposureHistogram::analysis(rb, analysis_size, eye) : RID();
 					const auto emitters = collect_emitters(eye);
-					lens_flare->process(rb, eye, get_color_slice(eye), depth_slice, *p_render_data->scene_data, yaw, time_step, emitters, tonemap);
+					lens_flare->process(rb, eye, get_color_slice(eye), depth_slice, analysis_slice, *p_render_data->scene_data, yaw, time_step, emitters, tonemap);
 				}
 			}
+		} else if (taau_history_direct) {
+			const float taau_sharp = rb->get_postfx().sharpness;
+			if (taau_sharp > 0.0f) {
+				tonemap.sharpen = MAX(tonemap.sharpen, 0.5f * taau_sharp);
+			}
+			tonemap.dof_coc_tex = rb->get_dof_coc_texture();
+			tonemap.force_opaque_alpha = !p_motion_blur;
+		}
+		if (fuse_sep_trans_tonemap) {
+			tonemap.use_sep_trans = true;
+			tonemap.sep_trans_color = rb->get_texture(SNAME("separate_translucency"), SNAME("color"));
+			tonemap.sep_trans_modulate = rb->get_texture(SNAME("separate_translucency"), SNAME("modulate"));
+			tonemap.sep_trans_depth = (p_use_msaa && !RD::get_singleton()->has_feature(RD::SUPPORTS_FRAMEBUFFER_DEPTH_RESOLVE))
+					? rb->get_texture(RB_SCOPE_BUFFERS, RB_TEX_BACK_DEPTH)
+					: rb->get_depth_texture();
+			tonemap.sep_trans_internal_size = rb->get_internal_size();
+			tonemap.sep_trans_near_z = p_render_data->scene_data->view_projection[0].get_z_near();
+			tonemap.sep_trans_far_z = p_render_data->scene_data->view_projection[0].get_z_far();
+			tonemap.sep_trans_ortho = p_render_data->scene_data->cam_orthogonal;
+			tonemap.sep_trans_upscaled = (color_size != rb->get_internal_size());
 		}
 		tonemap.debanding_mode = RendererRD::ToneMapper::TonemapSettings::DebandingMode::DEBANDING_MODE_DISABLED;
 		if (rb->get_use_debanding()) {

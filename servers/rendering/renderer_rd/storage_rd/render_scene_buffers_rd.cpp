@@ -148,6 +148,9 @@ void RenderSceneBuffersRD::update_samplers() {
 
 void RenderSceneBuffersRD::set_taau_output(const StringName &p_name) {
 	taau_output = p_name;
+	if (p_name.is_empty()) {
+		taau_history_direct = false;
+	}
 	if (p_name.is_empty() && has_meta(SNAME("_ange_temporal_output"))) {
 		remove_meta(SNAME("_ange_temporal_output"));
 		remove_meta(SNAME("_ange_temporal_reset"));
@@ -166,6 +169,7 @@ void RenderSceneBuffersRD::cleanup() {
 	}
 	named_textures.clear();
 	set_taau_output(StringName());
+	taau_history_direct = false;
 
 	glow_used = blur_used = dof_used = back_color_used = false;
 
@@ -563,7 +567,9 @@ void RenderSceneBuffersRD::clear_texture(const StringName &p_context, const Stri
 
 int RenderSceneBuffersRD::allocate_glow_textures(Size2i p_source_size, int p_levels, bool p_physical) {
 	glow_used = true;
-	const RD::DataFormat glow_format = p_physical ? RD::DATA_FORMAT_R16G16B16A16_SFLOAT : get_base_data_format();
+	const uint32_t usage = RD::TEXTURE_USAGE_SAMPLING_BIT | RD::TEXTURE_USAGE_COLOR_ATTACHMENT_BIT;
+	const bool supports_packed = RD::get_singleton()->texture_is_format_supported_for_usage(RD::DATA_FORMAT_B10G11R11_UFLOAT_PACK32, usage);
+	const RD::DataFormat glow_format = supports_packed ? RD::DATA_FORMAT_B10G11R11_UFLOAT_PACK32 : (p_physical ? RD::DATA_FORMAT_R16G16B16A16_SFLOAT : get_base_data_format());
 	const Size2i size((p_source_size.x + 3) / 4, (p_source_size.y + 3) / 4);
 	const int mips = MIN(p_levels, Image::get_image_required_mipmaps(size.x, size.y, Image::FORMAT_RGBAH) + 1);
 	if (has_texture(RB_SCOPE_GLOW, RB_TEX_GLOW_DOWN)) {
@@ -574,7 +580,6 @@ int RenderSceneBuffersRD::allocate_glow_textures(Size2i p_source_size, int p_lev
 		clear_context(RB_SCOPE_GLOW);
 	}
 
-	const uint32_t usage = RD::TEXTURE_USAGE_SAMPLING_BIT | RD::TEXTURE_USAGE_COLOR_ATTACHMENT_BIT;
 	create_texture(RB_SCOPE_GLOW, RB_TEX_GLOW_DOWN, glow_format, usage, RD::TEXTURE_SAMPLES_1, size, view_count, mips);
 	create_texture(RB_SCOPE_GLOW, RB_TEX_GLOW_UP, glow_format, usage, RD::TEXTURE_SAMPLES_1, size, view_count, MAX(1, mips - 1));
 	return mips;

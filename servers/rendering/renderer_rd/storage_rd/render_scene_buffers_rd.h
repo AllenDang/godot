@@ -76,6 +76,7 @@ private:
 	bool dof_used = false;
 	bool back_color_used = false;
 	bool separate_translucency_active = false;
+	bool taau_history_direct = false;
 	void free_buffer(const StringName &p_name);
 	ViewportPostFX postfx;
 	bool force_hdr = false;
@@ -266,6 +267,12 @@ public:
 		}
 		return RID();
 	}
+	RID get_dof_coc_texture() const {
+		if (dof_used && has_texture(SNAME("bokeh_dof"), SNAME("full_coc"))) {
+			return get_texture(SNAME("bokeh_dof"), SNAME("full_coc"));
+		}
+		return RID();
+	}
 
 	// Custom data
 	bool has_custom_data(const StringName &p_name);
@@ -359,6 +366,8 @@ public:
 	bool has_taau_output() const { return !taau_output.is_empty() && has_texture(SNAME("taau"), taau_output); }
 	RID get_taau_output_texture() const { return get_texture(SNAME("taau"), taau_output); }
 	RID get_taau_output_texture(uint32_t p_layer) { return get_texture_slice(SNAME("taau"), taau_output, p_layer, 0); }
+	void set_taau_history_direct(bool p_direct) { taau_history_direct = p_direct; }
+	bool is_taau_history_direct() const { return taau_history_direct && has_taau_output(); }
 
 	// FloraTileVis single-RenderPass multi-subpass visibility buffer API.
 	void set_flora_tile_vis_active(bool p_active, bool p_desktop_tile_compute = false);
