@@ -1,5 +1,7 @@
 #pragma once
 
+#include "water_render_contract.h"
+
 #include "core/templates/hash_map.h"
 #include "servers/rendering/rendering_device.h"
 
@@ -17,6 +19,10 @@ class WaterRTReflections {
 	RID tlas, materials;
 	uint64_t quota_frame = UINT64_MAX;
 	uint32_t builds = 0;
+	bool tlas_built = false;
+	uint32_t last_count = 0;
+	RD::AccelerationStructureInstance last_instances[WaterRenderContract::max_rt_instances];
+	WaterRenderContract::InstanceRTData last_materials[WaterRenderContract::max_rt_instances];
 
 public:
 	uint32_t build(const RenderDataRD *p_view, uint64_t p_frame);

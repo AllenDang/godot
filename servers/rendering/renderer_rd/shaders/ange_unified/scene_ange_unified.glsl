@@ -1248,6 +1248,7 @@ void main() {
 #endif
 #ifdef SINGLE_LAYER_WATER
 	vec4 water_hit = vec4(0.0);
+	float water_opaque_z = 0.0;
 	vec3 water_transmission_highp = vec3(0.0);
 	vec3 water_scattering_highp = vec3(0.0);
 #if !defined(MODE_GBUFFER) && !defined(MODE_RSM) && !defined(MODE_RENDER_DEPTH) && !defined(MODE_UNSHADED)
@@ -1258,7 +1259,29 @@ void main() {
 #elif defined(MODE_WATER_SUBPASS)
 	water_hit = water_opaque_hit(screen_uv);
 #else
-	if ((draw_call.uv_offset_or_receiver_slot & 3u) != 0u) water_hit = water_opaque_hit(screen_uv);
+	if ((draw_call.uv_offset_or_receiver_slot & 3u) != 0u) {
+		// Software quad-uniform Early-Z for SINGLE_LAYER_WATER (whose shoreline discard
+		// disables hardware Early-Z/LRZ on mobile TBDR GPUs). Gathering all four opaque depths
+		// of the 2x2 quad and testing against the quad-uniform maximum fragment depth guarantees
+		// all 4 lanes take discard identically, preserving exact dFdx/dFdy on every visible pixel.
+		ivec2 wd_px = ivec2(gl_FragCoord.xy);
+		vec2 wd_quad_uv = (vec2(wd_px & ~1) + vec2(1.0)) / vec2(textureSize(sampler2D(water_opaque_depth, SAMPLER_NEAREST_CLAMP), 0));
+		vec4 wd_qz = textureGather(sampler2D(water_opaque_depth, SAMPLER_NEAREST_CLAMP), wd_quad_uv, 0);
+		float wd_ddx = dFdx(gl_FragCoord.z);
+		float wd_ddy = dFdy(gl_FragCoord.z);
+		vec2 wd_qpos = vec2(wd_px & 1) - 0.5;
+		float wd_z_center = gl_FragCoord.z
+				- wd_qpos.x * wd_ddx * sign(dFdx(gl_FragCoord.x))
+				- wd_qpos.y * wd_ddy * sign(dFdy(gl_FragCoord.y));
+		float wd_quad_max_z = wd_z_center + 0.5 * (abs(wd_ddx) + abs(wd_ddy)) + 1e-5;
+		if (min(min(wd_qz.x, wd_qz.y), min(wd_qz.z, wd_qz.w)) > wd_quad_max_z) {
+			discard;
+		}
+		// textureGather order: w=(0,0), z=(1,0), x=(0,1), y=(1,1)
+		vec2 wd_row = (wd_px.y & 1) == 0 ? wd_qz.wz : wd_qz.xy;
+		water_opaque_z = (wd_px.x & 1) == 0 ? wd_row.x : wd_row.y;
+		water_hit = water_opaque_hit_z(screen_uv, water_opaque_z);
+	}
 #endif
 #endif
 #endif
@@ -1831,7 +1854,8 @@ void main() {
 #ifdef SINGLE_LAYER_WATER
 	// The water column sees a hemisphere about the geometric surface. Keep
 	// the ripple normal for the specular path, including the reflected ray.
-	vec3 ambient_n_fwd = normalize(ange_inv_view_dir(normal_interp));
+	vec3 geo_view_n = normalize(normal_interp);
+	vec3 ambient_n_fwd = normalize(ange_inv_view_dir(geo_view_n));
 #else
 	vec3 ambient_n_fwd = world_n_fwd;
 #endif
@@ -1846,12 +1870,10 @@ void main() {
 	hvec3 indirect_normal = normal;
 #endif
 
+#ifndef SINGLE_LAYER_WATER
 	if (sc_scene_use_reflection_cubemap()) {
 		hvec3 ref_vec = reflect(-view, indirect_normal);
 		ref_vec = mix(ref_vec, indirect_normal, roughness * roughness);
-#ifdef SINGLE_LAYER_WATER
-		ref_vec = hvec3(water_escape(vec3(ref_vec), world_n_fwd));
-#endif
 		half horizon = min(half(1.0) + dot(ref_vec, indirect_normal), half(1.0));
 		ref_vec = hvec3(scene_data.radiance_inverse_xform * vec3(ref_vec));
 #ifdef USE_RADIANCE_OCTMAP_ARRAY
@@ -1876,6 +1898,7 @@ void main() {
 #if defined(CUSTOM_RADIANCE_USED)
 	indirect_specular_light = mix(indirect_specular_light, custom_radiance.rgb, custom_radiance.a);
 #endif
+#endif // !SINGLE_LAYER_WATER
 
 #ifndef USE_LIGHTMAP
 #ifdef SINGLE_LAYER_WATER
@@ -1926,17 +1949,20 @@ void main() {
 		if (bool(scene_data.flags & SCENE_DATA_FLAGS_USE_AMBIENT_LIGHT) && sc_scene_use_ambient_cubemap()) {
 			float bent_hemi_fwd = clamp(ambient_n_fwd.y * 0.5 + 0.5, 0.0, 1.0);
 			vec3 flat_amb_fwd = scene_data.ambient_light_color_energy.rgb * mix(vec3(0.72, 0.65, 0.58), vec3(1.10, 1.12, 1.16), bent_hemi_fwd);
-			vec3 ambient_dir_fwd = scene_data.radiance_inverse_xform * normalize(normal_interp);
+			vec3 base_amb_fwd = flat_amb_fwd;
+			if (scene_data.ambient_color_sky_mix > 0.0001) {
+				vec3 ambient_dir_fwd = scene_data.radiance_inverse_xform * geo_view_n;
 #ifdef USE_RADIANCE_OCTMAP_ARRAY
-			vec3 oct_amb_fwd = sample_sky_radiance(ambient_dir_fwd, MAX_ROUGHNESS_LOD, 0.0).rgb;
+				vec3 oct_amb_fwd = sample_sky_radiance(ambient_dir_fwd, MAX_ROUGHNESS_LOD, 0.0).rgb;
 #else
-			vec3 oct_amb_fwd = sample_sky_radiance(ambient_dir_fwd, 0.0, MAX_ROUGHNESS_LOD).rgb;
+				vec3 oct_amb_fwd = sample_sky_radiance(ambient_dir_fwd, 0.0, MAX_ROUGHNESS_LOD).rgb;
 #endif
-			if (scene_data.sky_capture_data.x == 0.0) {
-				oct_amb_fwd *= float(REFLECTION_MULTIPLIER);
+				if (scene_data.sky_capture_data.x == 0.0) {
+					oct_amb_fwd *= float(REFLECTION_MULTIPLIER);
+				}
+				oct_amb_fwd *= scene_data.IBL_exposure_normalization;
+				base_amb_fwd = mix(flat_amb_fwd, oct_amb_fwd * scene_data.ambient_light_color_energy.a, scene_data.ambient_color_sky_mix);
 			}
-			oct_amb_fwd *= scene_data.IBL_exposure_normalization;
-			vec3 base_amb_fwd = mix(flat_amb_fwd, oct_amb_fwd * scene_data.ambient_light_color_energy.a, scene_data.ambient_color_sky_mix);
 			gi_irr_w += ange_sky_irradiance(base_amb_fwd, gi_sky_vis_w, gi_ap_w) * scalar_ao_w;
 		} else if (ange_lighting_disabled(ANGE_NO_WORLD_BOUNCE) && bool(scene_data.flags & SCENE_DATA_FLAGS_USE_AMBIENT_LIGHT)) {
 			gi_irr_w += ange_sky_irradiance(scene_data.ambient_light_color_energy.rgb, gi_sky_vis_w, gi_ap_w) * scalar_ao_w;
@@ -1990,7 +2016,7 @@ void main() {
 		ambient_light = hvec3(scene_data.ambient_light_color_energy.rgb);
 		if (sc_scene_use_ambient_cubemap()) {
 #ifdef SINGLE_LAYER_WATER
-			vec3 ambient_dir = scene_data.radiance_inverse_xform * normalize(normal_interp);
+			vec3 ambient_dir = scene_data.radiance_inverse_xform * geo_view_n;
 #else
 			vec3 ambient_dir = scene_data.radiance_inverse_xform * vec3(indirect_normal);
 #endif
@@ -2115,6 +2141,36 @@ void main() {
 			}
 			local = hit + (1.0 - hit.a) * local;
 		}
+		if (sc_scene_use_reflection_cubemap()) {
+			vec3 sky_ref_vec = scene_data.radiance_inverse_xform * reflected;
+#ifdef USE_RADIANCE_OCTMAP_ARRAY
+			float ref_lod = vec3_to_oct_lod(dFdx(sky_ref_vec), dFdy(sky_ref_vec), scene_data_block.data.radiance_pixel_size);
+#endif
+			if (local.a < 0.999) {
+				half horizon = min(half(1.0) + dot(hvec3(reflected), indirect_normal), half(1.0));
+#ifdef USE_RADIANCE_OCTMAP_ARRAY
+				float lod;
+				half blend = half(modf(float(sqrt(roughness)) * MAX_ROUGHNESS_LOD, lod));
+				hvec3 indirect_sample_a = hvec3(sample_sky_radiance(sky_ref_vec, float(lod), ref_lod).rgb);
+				hvec3 indirect_sample_b = hvec3(sample_sky_radiance(sky_ref_vec, min(float(lod) + 1.0, MAX_ROUGHNESS_LOD), ref_lod).rgb);
+				indirect_specular_light = mix(indirect_sample_a, indirect_sample_b, blend);
+#else
+				float lod = float(sqrt(roughness)) * MAX_ROUGHNESS_LOD;
+				indirect_specular_light = hvec3(sample_sky_radiance(sky_ref_vec, 0.0, lod).rgb);
+#endif
+				if (scene_data.sky_capture_data.x == 0.0) {
+					indirect_specular_light *= REFLECTION_MULTIPLIER;
+				}
+				indirect_specular_light *= half(scene_data.IBL_exposure_normalization) * horizon * horizon * half(scene_data.ambient_light_color_energy.a);
+			}
+		} else if (local.a < 0.999) {
+			indirect_specular_light = hvec3(ange_unified.flat_reflection.rgb);
+		}
+#if defined(CUSTOM_RADIANCE_USED)
+		if (local.a < 0.999) {
+			indirect_specular_light = mix(indirect_specular_light, custom_radiance.rgb, custom_radiance.a);
+		}
+#endif
 #else
 		if (ange_fwd_feature(FWD_WORLD_REFLECTIONS)) {
 			vec3 reflected_world = normalize(ange_inv_view_dir(vec3(reflect(-view, indirect_normal))));
@@ -2187,7 +2243,7 @@ void main() {
 #ifndef SHADOWS_DISABLED
 		if (directional_lights.data[i].shadow_opacity > 0.001) {
 #ifdef SINGLE_LAYER_WATER
-			float s_pssm = ange_eval_directional_pssm_shadow(i, vertex, normalize(normal_interp), scene_data.taa_frame_count);
+			float s_pssm = ange_eval_directional_pssm_shadow(i, vertex, geo_view_n, scene_data.taa_frame_count);
 #else
 			float s_pssm = ange_eval_directional_pssm_shadow(i, vertex, vec3(geo_normal), scene_data.taa_frame_count);
 #endif
@@ -2500,8 +2556,8 @@ void main() {
 		// The snapshot and frag_color already share attachment exposure. Alpha
 		// represents geometric coverage only, even if the refracted ray escaped.
 		if (any(greaterThan(water_transmission, hvec3(0.002)))) {
-			// Re-fetch opaque hit (L1-cached alongside textureGather in water_refracted) so vec4 water_hit dies right after #CODE : FRAGMENT.
-			vec3 background = water_refracted(screen_uv, vertex, normalize(normal_interp), vec3(normal), vec3(view), water_opaque_hit(screen_uv));
+			// Reuse the opaque depth gathered before #CODE : FRAGMENT (1 scalar register vs 4) to avoid a second depth fetch.
+			vec3 background = water_refracted(screen_uv, vertex, geo_view_n, vec3(normal), vec3(view), water_opaque_hit_z(screen_uv, water_opaque_z));
 			frag_color.rgb += premul_alpha_highp * vec3(water_transmission) * background;
 		}
 		frag_color.a = premul_alpha_highp;

@@ -4,15 +4,19 @@ vec2 water_project(vec3 position) {
 	return clip.xy / clip.w * 0.5 + 0.5;
 }
 
+vec4 water_opaque_hit_z(vec2 uv, float z) {
+	if (z <= 0.0 || z > gl_FragCoord.z) return vec4(0.0);
+	vec4 hit = inv_projection_matrix * vec4(uv * 2.0 - 1.0, z, 1.0);
+	return vec4(hit.xyz / hit.w, 1.0);
+}
+
 vec4 water_opaque_hit(vec2 uv) {
 #ifdef MODE_WATER_SUBPASS
 	float z = subpassLoad(water_depth_in).r;
 #else
 	float z = texelFetch(sampler2D(water_opaque_depth, SAMPLER_NEAREST_CLAMP), ivec2(gl_FragCoord.xy), 0).r;
 #endif
-	if (z <= 0.0 || z > gl_FragCoord.z) return vec4(0.0);
-	vec4 hit = inv_projection_matrix * vec4(uv * 2.0 - 1.0, z, 1.0);
-	return vec4(hit.xyz / hit.w, 1.0);
+	return water_opaque_hit_z(uv, z);
 }
 
 #ifndef MODE_WATER_SUBPASS
@@ -42,9 +46,10 @@ vec3 water_refracted(vec2 screen_uv, vec3 surface, vec3 geo_n, vec3 n, vec3 view
 	delta /= 1.0 + length(delta) / 0.045;
 	vec2 uv = screen_uv + delta;
 	ivec2 size = textureSize(sampler2D(water_scene_color_full, SAMPLER_LINEAR_CLAMP), 0);
-	ivec2 base = ivec2(floor(uv * vec2(size) - 0.5));
+	vec2 size_f = vec2(size);
+	ivec2 base = ivec2(floor(uv * size_f - 0.5));
 	if (any(lessThan(base, ivec2(0))) || any(greaterThanEqual(base + 1, size))) return water_scene_rgb(screen_uv);
-	vec2 pixel = 1.0 / vec2(size);
+	vec2 pixel = 1.0 / size_f;
 	// Gather order is (01,11,10,00). Project the plane once into clip
 	// space and evaluate its signed distance for all four opaque taps.
 	vec4 z = textureGather(sampler2D(water_opaque_depth, SAMPLER_NEAREST_CLAMP), uv, 0);
@@ -67,7 +72,7 @@ vec3 water_refracted(vec2 screen_uv, vec3 surface, vec3 geo_n, vec3 n, vec3 view
 	float jump = hit_depth - below;
 	float shallow = 1.0 - smoothstep(0.30, 0.55, below / max(hit_depth, 0.05));
 	blend *= 1.0 - smoothstep(0.28, 0.70, jump) * shallow;
-	vec2 edge = min(uv, 1.0 - uv) * vec2(size);
+	vec2 edge = min(uv, 1.0 - uv) * size_f;
 	blend *= smoothstep(1.0, 3.0, min(edge.x, edge.y));
 	if (blend <= 0.0) return water_scene_rgb(screen_uv);
 	vec2 lo = (vec2(base) + 0.5) * pixel;
@@ -77,9 +82,12 @@ vec3 water_refracted(vec2 screen_uv, vec3 surface, vec3 geo_n, vec3 n, vec3 view
 	vec3 color = water_scene_rgb(uv);
 	if (ange_fwd_feature(FWD_WATER_REFRACTION_CHROMA) && (uint(ange_unified.water_tier_flags.y) & 1u) != 0u) {
 		vec2 offset = uv - screen_uv;
-		vec2 prism = offset / max(length(offset), 0.0022) * (0.0022 * clamp(distance_m * 0.45, 0.0, 1.0));
-		color.r = textureLod(sampler2D(water_scene_color_full, SAMPLER_LINEAR_CLAMP), clamp(uv + prism, lo, hi), 0.0).r;
-		color.b = textureLod(sampler2D(water_scene_color_full, SAMPLER_LINEAR_CLAMP), clamp(uv - prism, lo, hi), 0.0).b;
+		float offset_len2 = dot(offset, offset);
+		if (offset_len2 > 1e-10) {
+			vec2 prism = offset / max(sqrt(offset_len2), 0.0022) * (0.0022 * clamp(distance_m * 0.45, 0.0, 1.0));
+			color.r = textureLod(sampler2D(water_scene_color_full, SAMPLER_LINEAR_CLAMP), clamp(uv + prism, lo, hi), 0.0).r;
+			color.b = textureLod(sampler2D(water_scene_color_full, SAMPLER_LINEAR_CLAMP), clamp(uv - prism, lo, hi), 0.0).b;
+		}
 	}
 	if (blend < 1.0) color = mix(water_scene_rgb(screen_uv), color, blend);
 	return color;

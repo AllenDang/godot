@@ -134,16 +134,86 @@ uint32_t WaterRTReflections::build(const RenderDataRD *p_view, uint64_t p_frame)
 	};
 	const uint32_t count = select_instances(candidates.ptr(), candidates.size(), append);
 	if (!count) {
+		tlas_built = false;
+		last_count = 0;
 		return 0;
+	}
+	// Canonicalize selected slot order by BLAS + transform so smooth camera motion within the
+	// same active mesh set preserves an identical TLAS layout without per-frame BVH rebuilds.
+	uint32_t order[max_rt_instances];
+	for (uint32_t i = 0; i < count; ++i) {
+		order[i] = i;
+	}
+	std::sort(order, order + count, [&](uint32_t a, uint32_t b) {
+		const auto &ia = instances[a];
+		const auto &ib = instances[b];
+		if (ia.blas.get_id() != ib.blas.get_id()) {
+			return ia.blas.get_id() < ib.blas.get_id();
+		}
+		if (ia.transform.origin.x != ib.transform.origin.x) {
+			return ia.transform.origin.x < ib.transform.origin.x;
+		}
+		if (ia.transform.origin.y != ib.transform.origin.y) {
+			return ia.transform.origin.y < ib.transform.origin.y;
+		}
+		if (ia.transform.origin.z != ib.transform.origin.z) {
+			return ia.transform.origin.z < ib.transform.origin.z;
+		}
+		return a < b;
+	});
+	RD::AccelerationStructureInstance sorted_instances[max_rt_instances];
+	InstanceRTData sorted_data[max_rt_instances];
+	for (uint32_t i = 0; i < count; ++i) {
+		sorted_instances[i] = instances[order[i]];
+		sorted_instances[i].id = i;
+		sorted_data[i] = data[order[i]];
 	}
 	if (tlas.is_null()) {
 		tlas = rd->tlas_create(max_rt_instances, RD::ACCELERATION_STRUCTURE_PREFER_FAST_BUILD_BIT);
 		materials = rd->storage_buffer_create(sizeof(data));
+		tlas_built = false;
 	}
-	if (tlas.is_null() || materials.is_null() || rd->buffer_update(materials, 0, count * sizeof(InstanceRTData), data) != OK ||
-			rd->tlas_build(tlas, { instances, count }) != OK) {
+	if (tlas.is_null() || materials.is_null()) {
+		tlas_built = false;
 		return 0;
 	}
+	bool instances_dirty = !tlas_built || count != last_count;
+	bool materials_dirty = !tlas_built || count != last_count;
+	if (!instances_dirty) {
+		for (uint32_t i = 0; i < count; ++i) {
+			const auto &a = sorted_instances[i];
+			const auto &b = last_instances[i];
+			if (a.blas != b.blas || a.id != b.id || a.mask != b.mask || a.flags != b.flags ||
+					a.transform.origin != b.transform.origin ||
+					a.transform.basis.rows[0] != b.transform.basis.rows[0] ||
+					a.transform.basis.rows[1] != b.transform.basis.rows[1] ||
+					a.transform.basis.rows[2] != b.transform.basis.rows[2]) {
+				instances_dirty = true;
+				break;
+			}
+		}
+	}
+	if (!materials_dirty) {
+		materials_dirty = memcmp(sorted_data, last_materials, count * sizeof(InstanceRTData)) != 0;
+	}
+	if (materials_dirty) {
+		if (rd->buffer_update(materials, 0, count * sizeof(InstanceRTData), sorted_data) != OK) {
+			tlas_built = false;
+			return 0;
+		}
+		memcpy(last_materials, sorted_data, count * sizeof(InstanceRTData));
+	}
+	if (instances_dirty) {
+		if (rd->tlas_build(tlas, { sorted_instances, count }) != OK) {
+			tlas_built = false;
+			return 0;
+		}
+		for (uint32_t i = 0; i < count; ++i) {
+			last_instances[i] = sorted_instances[i];
+		}
+	}
+	tlas_built = true;
+	last_count = count;
 	return count;
 }
 
@@ -156,6 +226,8 @@ void WaterRTReflections::free() {
 		rd->free_rid(materials);
 	}
 	tlas = materials = RID();
+	tlas_built = false;
+	last_count = 0;
 	for (const auto &entry : surfaces) {
 		if (rd->acceleration_structure_is_valid(entry.value.blas)) {
 			rd->free_rid(entry.value.blas);

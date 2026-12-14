@@ -1730,9 +1730,11 @@ RenderAngeUnified::TileLightFeatures RenderAngeUnified::_build_unified_lighting_
 	}
 	active_ubo_cpu.capsule_and_zbin_counts[0] = capsule_count;
 
+	RENDER_TIMESTAMP("Unified Shadows & RSM");
 	_render_scene_shadows(p_render_data, quality.world_bounce ? primary_sun_instance : RID(), sun_dir_to_light);
 
 	if (p_render_data->render_sdfgi_region_count > 0) {
+		RENDER_TIMESTAMP("World Voxel Capture");
 		uint32_t sun_mask = 0;
 		Color indirect_sun = sun_illuminance;
 		if (primary_sun_instance.is_valid()) {
@@ -1757,6 +1759,7 @@ RenderAngeUnified::TileLightFeatures RenderAngeUnified::_build_unified_lighting_
 		_render_shadow_process();
 		_render_shadow_end(Ref<RenderSceneBuffersRD>());
 	}
+	RENDER_TIMESTAMP("World Voxel Integrate");
 	world_voxels.integrate(frame);
 
 	// 4. Update Zero-Bake Real-Time Hybrid GI (3-Cascade World Probes + Quarter-Res Screen Probes & Contact AO):
@@ -1876,6 +1879,7 @@ RenderAngeUnified::TileLightFeatures RenderAngeUnified::_build_unified_lighting_
 	active_ubo_cpu.water_reflection_params[2] = shafts;
 	RD::get_singleton()->buffer_update(unified_params_ubo, 0, sizeof(AngeUnifiedParamsUBO), &active_ubo_cpu);
 	if (active_ubo_cpu.water_profile.control[0] > 0.5f) {
+		RENDER_TIMESTAMP("Water Near Profile");
 		RID profile = hybrid_gi.project_water_profile(unified_params_ubo, near_source, Vector2(cam_xform.origin.x, cam_xform.origin.z),
 				medium.ray_controls[1] > 0 ? 0 : time);
 		auto *rd = RD::get_singleton();
@@ -2314,10 +2318,12 @@ void RenderAngeUnified::_render_scene(RenderDataRD *p_render_data, const Color &
 
 	_update_dirty_geometry_pipelines();
 
+	RENDER_TIMESTAMP("Pre-Opaque Compositor");
 	_process_compositor_effects(RSE::COMPOSITOR_EFFECT_CALLBACK_TYPE_PRE_OPAQUE, p_render_data);
 
 	// Execute PVSC Virtual Shadows + Local Light Shadows + Z-Bin Light Grid + Hybrid GI Compute!
 	if (p_render_data->render_sdfgi_region_count > 0 && !is_reflection_probe) {
+		RENDER_TIMESTAMP("World Voxel Boundary");
 		RID ambient_map = radiance_texture.is_valid() ? radiance_texture : texture_storage->texture_rd_get_default(is_using_radiance_octmap_array() ? RendererRD::TextureStorage::DEFAULT_RD_TEXTURE_2D_ARRAY_BLACK : RendererRD::TextureStorage::DEFAULT_RD_TEXTURE_BLACK);
 		RID next_map;
 		if (is_environment(p_render_data->environment) && environment_get_sky(p_render_data->environment).is_valid()) {
@@ -2649,6 +2655,7 @@ void RenderAngeUnified::_render_scene(RenderDataRD *p_render_data, const Color &
 		}
 
 		if (measure_water && !inline_water_timing && water_input) water_timestamp(SNAME("> Water containing pass"));
+		RENDER_TIMESTAMP("Main Multipass (GBuf+Flora+Tile+Sky)");
 		RD::DrawListID draw_list = RD::get_singleton()->draw_list_begin(main_fb, clear_flags, clears, 0.0f, 0, p_render_data->render_region, RDD::BreadcrumbMarker::OPAQUE_PASS);
 
 		if (copy_canvas && !is_multiview) {
@@ -2929,6 +2936,9 @@ void RenderAngeUnified::_render_scene(RenderDataRD *p_render_data, const Color &
 
 	// At this point opaque color (including its MSAA resolve) is available to effects and refractive materials.
 	if (separate_transparents) {
+		if (ce_has_pre_transparent || scene_state.used_screen_texture || global_surface_data.screen_texture_used) {
+			RENDER_TIMESTAMP("Pre-Transparent Copies & Effects");
+		}
 		if (ce_has_pre_transparent) {
 			_process_compositor_effects(RSE::COMPOSITOR_EFFECT_CALLBACK_TYPE_PRE_TRANSPARENT, p_render_data);
 			if (defer_fog) {
@@ -2955,6 +2965,7 @@ void RenderAngeUnified::_render_scene(RenderDataRD *p_render_data, const Color &
 		auto *rd = RD::get_singleton();
 		rd->draw_command_begin_label("Water opaque pyramid");
 		water_timestamp(SNAME("> Water opaque pyramid"));
+		RENDER_TIMESTAMP("Water Scene & Depth Copy");
 		// Snapshot the opaque scene in native attachment units, before any transparent draw.
 		water_scene_color_full = rb->create_texture(SNAME("ange_water_refraction"), SNAME("scene_color_full"),
 				rb->get_base_data_format(), RD::TEXTURE_USAGE_CAN_COPY_TO_BIT | RD::TEXTURE_USAGE_SAMPLING_BIT);
@@ -2965,8 +2976,10 @@ void RenderAngeUnified::_render_scene(RenderDataRD *p_render_data, const Color &
 			copy_effects->copy_to_fb_rect(rb->get_depth_texture(), FramebufferCacheRD::get_singleton()->get_cache(saved_depth),
 					Rect2i(Point2i(), screen_size), false, false, false, false, RID(), false, false, false, false, Rect2(), 1.f, false);
 		}
+		RENDER_TIMESTAMP("Water HiZ Pyramid");
 		hybrid_gi.produce_water_pyramid(rb, rb_data->screen_history, quality, p_render_data->scene_data->get_cam_projection(),
 				p_render_data->scene_data->cam_transform, saved_depth, frame, current_screen_gi.linear_depth.is_valid() && current_screen_gi.radiance.is_valid());
+		RENDER_TIMESTAMP("Water Prepass");
 		auto &refl = rb_data->water_reflections;
 		const auto &cache = rb_data->screen_history.cache;
 		RenderPassUsetKey key;
@@ -3015,6 +3028,7 @@ void RenderAngeUnified::_render_scene(RenderDataRD *p_render_data, const Color &
 				}
 			}
 			if (lake_layers == UINT32_MAX || !bounds.is_empty()) {
+				RENDER_TIMESTAMP("Water Lake PPR");
 				lake_reflection = hybrid_gi.project_lake(rb, rb_data->screen_history,
 						Vector4(up.x, up.y, up.z, camera.origin.y - lake_y), bounds);
 				rb_data->water_budget.lake_projected();
@@ -3043,6 +3057,7 @@ void RenderAngeUnified::_render_scene(RenderDataRD *p_render_data, const Color &
 				}
 			}
 			RID fb = rb_data->get_single_forward_fb(false, resolve_depth);
+			RENDER_TIMESTAMP("Transparent & Water Surface");
 			RD::DrawListID dl = RD::get_singleton()->draw_list_begin(fb, RD::DRAW_DEFAULT_ALL, Vector<Color>(), 1.0f, 0, p_render_data->render_region);
 			draw_transparents(dl, RD::get_singleton()->framebuffer_get_format(fb), 0, true);
 			RD::get_singleton()->draw_list_end();
@@ -3053,6 +3068,7 @@ void RenderAngeUnified::_render_scene(RenderDataRD *p_render_data, const Color &
 	}
 
 	if (!is_reflection_probe && (!use_msaa || msaa_gi)) {
+		RENDER_TIMESTAMP("Motion Vectors & TAAU");
 		if (run_taau && !use_raw_color) {
 			copy_effects->copy_to_fb_rect(rb->get_internal_texture(), FramebufferCacheRD::get_singleton()->get_cache(rb_data->ensure_raw_scene_color()), Rect2i(Point2i(), screen_size));
 		}
@@ -3156,6 +3172,7 @@ void RenderAngeUnified::_render_scene(RenderDataRD *p_render_data, const Color &
 	}
 
 	if (!is_reflection_probe && rb_data.is_valid()) {
+		RENDER_TIMESTAMP("PostProcess & Tonemap");
 		if (ce_has_post_transparent) {
 			_process_compositor_effects(RSE::COMPOSITOR_EFFECT_CALLBACK_TYPE_POST_TRANSPARENT, p_render_data);
 		}
@@ -3172,6 +3189,7 @@ void RenderAngeUnified::_render_scene(RenderDataRD *p_render_data, const Color &
 	}
 
 	_render_buffers_debug_draw(p_render_data);
+	RENDER_TIMESTAMP("Unified Scene End");
 	if (measure_water) RD::get_singleton()->capture_timestamp(SNAME("Water budget frame end"));
 }
 
