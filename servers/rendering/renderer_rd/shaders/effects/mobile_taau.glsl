@@ -154,11 +154,12 @@ highp vec2 derive_folded_motion_vector(ivec2 closest_coord, float closest_depth)
 	return prev_uv_h.xy / prev_uv_h.w - closest_uv;
 }
 
-vec3 clip_ycocg_aabb(vec3 aabb_min, vec3 aabb_max, vec3 center, vec3 history) {
+vec3 clip_ycocg_aabb(vec3 aabb_min, vec3 aabb_max, vec3 center, vec3 history, out float r_clip_ratio) {
 	vec3 d = history - center;
 	vec3 half_ext = max((aabb_max - aabb_min) * 0.5, vec3(1e-5));
 	vec3 unit = abs(d / half_ext);
 	float max_comp = max(unit.x, max(unit.y, unit.z));
+	r_clip_ratio = max_comp;
 	if (max_comp > 1.0) {
 		return center + d / max_comp;
 	}
@@ -220,12 +221,17 @@ void main() {
 		wsum_y += wy[k];
 	}
 
-	// 1. Reversed-Z (near = 1.0, far = 0.0) 3x3 closest-depth dilation + YCoCg neighborhood moments.
+	// 1. Reversed-Z (near = 1.0, far = 0.0) 3x3 closest-depth dilation + YCoCg neighborhood moments & bounds.
 	float closest_depth = -1.0;
+	float center_depth = 0.0;
 	ivec2 closest_coord = src_center;
 
 	vec3 m1 = vec3(0.0);
 	vec3 m2 = vec3(0.0);
+	vec3 c_min = vec3(1e9);
+	vec3 c_max = vec3(-1e9);
+	vec3 cross_min = vec3(1e9);
+	vec3 cross_max = vec3(-1e9);
 	vec3 filtered_ycocg = vec3(0.0);
 	float weight_sum = wsum_x * wsum_y;
 
@@ -239,6 +245,9 @@ void main() {
 				int coord_x = cx[i];
 				vec4 t = s_tile[row_off + coord_x];
 				float d = t.w;
+				if (i == 1 && j == 1) {
+					center_depth = d;
+				}
 				if (d > closest_depth) {
 					closest_depth = d;
 					closest_coord = ivec2(coord_x, coord_y);
@@ -247,6 +256,12 @@ void main() {
 				vec3 c_ycocg = t.xyz;
 				m1 += c_ycocg;
 				m2 += c_ycocg * c_ycocg;
+				c_min = min(c_min, c_ycocg);
+				c_max = max(c_max, c_ycocg);
+				if (i == 1 || j == 1) {
+					cross_min = min(cross_min, c_ycocg);
+					cross_max = max(cross_max, c_ycocg);
+				}
 				row_ycocg += c_ycocg * wx[i];
 			}
 			filtered_ycocg += row_ycocg * wy[j];
@@ -258,6 +273,9 @@ void main() {
 			for (int i = 0; i < 3; i++) {
 				ivec2 coord = ivec2(cx[i], coord_y);
 				float d = texelFetch(u_depth, coord, 0).r;
+				if (i == 1 && j == 1) {
+					center_depth = d;
+				}
 				if (d > closest_depth) {
 					closest_depth = d;
 					closest_coord = coord;
@@ -266,6 +284,12 @@ void main() {
 				vec3 c_ycocg = hdr_tonemap_ycocg(texelFetch(u_color, coord, 0).rgb);
 				m1 += c_ycocg;
 				m2 += c_ycocg * c_ycocg;
+				c_min = min(c_min, c_ycocg);
+				c_max = max(c_max, c_ycocg);
+				if (i == 1 || j == 1) {
+					cross_min = min(cross_min, c_ycocg);
+					cross_max = max(cross_max, c_ycocg);
+				}
 				row_ycocg += c_ycocg * wx[i];
 			}
 			filtered_ycocg += row_ycocg * wy[j];
@@ -298,22 +322,41 @@ void main() {
 		return;
 	}
 
-	// 3. Variance AABB clipping in perceptual YCoCg HDR space.
+	// 3. Variance AABB clipping intersected with motion-tightened rounded cross+box hull in YCoCg HDR space.
 	vec3 mu = m1 * (1.0 / 9.0);
 	vec3 sigma = sqrt(max(m2 * (1.0 / 9.0) - mu * mu, vec3(0.0)));
 	float speed_px = length(velocity * params.target_size);
-	float gamma = mix(params.variance_gamma, max(0.75, params.variance_gamma * 0.68), clamp(speed_px * 0.08, 0.0, 1.0));
-	vec3 aabb_min = mu - sigma * gamma;
-	vec3 aabb_max = mu + sigma * gamma;
+	float motion_t = smoothstep(0.5, 10.0, speed_px);
+	float gamma = mix(params.variance_gamma, max(0.70, params.variance_gamma * 0.62), clamp(speed_px * 0.12, 0.0, 1.0));
+	vec3 hull_min = mix(c_min, cross_min, 0.5 * motion_t);
+	vec3 hull_max = mix(c_max, cross_max, 0.5 * motion_t);
+	vec3 aabb_min = max(mu - sigma * gamma, hull_min);
+	vec3 aabb_max = min(mu + sigma * gamma, hull_max);
+	aabb_min = min(aabb_min, filtered_ycocg);
+	aabb_max = max(aabb_max, filtered_ycocg);
 
 	vec3 history_rgb = sample_history_catmull_rom_5(prev_uv);
 	vec3 history_ycocg = hdr_tonemap_ycocg_fast(history_rgb);
-	vec3 clamped_history = clip_ycocg_aabb(aabb_min, aabb_max, clamp(filtered_ycocg, aabb_min, aabb_max), history_ycocg);
+	float clip_ratio = 0.0;
+	vec3 clamped_history = clip_ycocg_aabb(aabb_min, aabb_max, clamp(filtered_ycocg, aabb_min, aabb_max), history_ycocg, clip_ratio);
 
-	// 4. Upscale-aware convergence blend weight (precomputed upscale term + anti-flicker).
+	// 4. Upscale-, motion-, and disocclusion-aware convergence blend weight:
+	//    - Static camera (speed_px < 0.35): preserves low base_alpha for jitter-free upscaling & zero foliage shimmer.
+	//    - Camera drag / object motion: raises blend responsiveness with speed and rejects clipped/disoccluded history.
 	float base_alpha = params.base_upscale_alpha * clamp(weight_sum * 0.85, 0.35, 1.25);
 	float luma_diff = abs(filtered_ycocg.x - clamped_history.x) / max(max(filtered_ycocg.x, clamped_history.x), 0.15);
-	float alpha = clamp(mix(base_alpha * 0.65, base_alpha * 1.6, clamp(luma_diff, 0.0, 1.0)), 0.03, 0.35);
+	float static_alpha = mix(base_alpha * 0.65, base_alpha * 1.6, clamp(luma_diff, 0.0, 1.0));
+
+	float motion_gate = smoothstep(0.35, 2.5, speed_px);
+	float motion_alpha = mix(static_alpha, max(static_alpha, 0.32), motion_t);
+	float raw_luma_diff = abs(filtered_ycocg.x - history_ycocg.x) / max(max(filtered_ycocg.x, history_ycocg.x), 0.12);
+	float clip_reject = smoothstep(1.02, 2.2, clip_ratio) * motion_gate;
+	float luma_reject = smoothstep(0.18, 0.65, raw_luma_diff) * smoothstep(0.5, 3.0, speed_px);
+	float depth_gap = closest_depth - center_depth;
+	bool bg_near_fg_edge = (depth_gap > max(0.0025, closest_depth * 0.15));
+	float edge_boost = bg_near_fg_edge ? (0.35 * motion_gate) : 0.0;
+	float disocc_alpha = clamp(max(clip_reject, luma_reject * 0.85) * 0.85 + edge_boost, 0.0, 0.90);
+	float alpha = clamp(max(motion_alpha, disocc_alpha), 0.03, 0.90);
 
 	vec3 resolved_ycocg = mix(clamped_history, filtered_ycocg, alpha);
 	vec3 resolved_rgb = hdr_untonemap_ycocg(resolved_ycocg);
