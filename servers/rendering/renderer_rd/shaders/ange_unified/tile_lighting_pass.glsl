@@ -191,15 +191,16 @@ float ange_sample_omni_dp_pcf(texture2D shadow_tex, const float blur_scale, cons
 
 // 6-Step Micro-Range Screen-Space Contact Shadows (SSCS):
 // Seals <4.5cm shadow-map normal-bias Peter-Panning gaps at object bases without casting staircase bands!
-float ange_eval_screen_contact_shadow(const vec4 prev_clip_pos, const vec3 world_geo_n, const vec4 clip_dir, const float view_dist, const float frame_cnt) {
+float ange_eval_screen_contact_shadow(const vec4 prev_clip_pos, const vec3 world_geo_n, const vec4 clip_dir, const float view_dist, const float frame_cnt, float facing) {
 	if ((tile_view_features & TILE_CONTACT_SHADOWS) == 0u || ange_lighting_disabled(ANGE_NO_CONTACT_SHADOW) || ange_unified.gi_sky_ambient_ground.w <= 0.5 || view_dist >= 45.0 || abs(projection_matrix[2][3]) < 0.5) {
 		return 1.0;
 	}
 	float dist_fade = 1.0 - smoothstep(35.0, 45.0, view_dist);
 	float jitter = ange_shadow_ign(gl_FragCoord.xy + vec2(17.0, 31.0), frame_cnt);
-	float normal_bias = max(0.008, view_dist * 0.0025);
 	const float t_min = 0.008;
 	float t_max = mix(0.06, 0.42, smoothstep(2.0, 35.0, view_dist));
+	float normal_bias = 0.12 * t_max + view_dist * 0.0025;
+	dist_fade *= smoothstep(0.05, 0.32, facing);
 	float t_span = t_max - t_min;
 	// Reuse shared prev_clip_pos and CPU-precomputed primary_sun_prev_clip_dir (1 mat4*vec4 instead of 2).
 	vec4 clip_origin = prev_clip_pos + (ange_unified.prev_view_proj * vec4(world_geo_n, 0.0)) * normal_bias;
@@ -228,7 +229,7 @@ float ange_eval_screen_contact_shadow(const vec4 prev_clip_pos, const vec3 world
 		}
 		float scene_lin_z = proj32 / max(scene_ndc_z + proj22, 1e-6);
 		float occ_thickness = pclip.w - scene_lin_z;
-		float min_thick = max(0.007, pclip.w * 0.0035);
+		float min_thick = 0.105 * t_max + pclip.w * 0.0035;
 		float max_thick = t_max * 0.82;
 		if (occ_thickness > min_thick && occ_thickness < max_thick) {
 			float atten = (1.0 - frac_t * 0.55) * (1.0 - smoothstep(max_thick * 0.55, max_thick, occ_thickness));
@@ -576,7 +577,7 @@ void main() {
 		float shadow = 1.0;
 		if ((tile_view_features & TILE_DIRECTIONAL_SHADOWS) != 0u && (flags & ANGE_GBUF_FLAG_SHADOWS_DISABLED) == 0u && directional_lights.data[i].shadow_opacity > 0.001) {
 			float s_pssm = ange_eval_directional_pssm_shadow(i, vertex, geo_N, scene_data.taa_frame_count);
-			if ((tile_view_features & TILE_CONTACT_SHADOWS) != 0u && view_dist < 20.0 && s_pssm > 0.02 && (!has_foliage || shading_model != ANGE_SHADING_TWO_SIDED_FOLIAGE) && dot(geo_N, L) > 0.02) {
+			if ((tile_view_features & TILE_CONTACT_SHADOWS) != 0u && view_dist < 45.0 && s_pssm > 0.02 && (!has_foliage || shading_model != ANGE_SHADING_TWO_SIDED_FOLIAGE) && dot(geo_N, L) > 0.02) {
 				if (!have_world_pos) {
 					world_pos = ange_inv_view_point(vertex);
 					have_world_pos = true;
@@ -588,7 +589,7 @@ void main() {
 				// inv_view_matrix 3x3 is orthonormalized in RendererSceneCull; inputs are unit vectors.
 				vec3 cs_world_geo_N = ange_inv_view_dir(geo_N);
 				vec4 cs_clip_dir = (i == 0u) ? ange_unified.primary_sun_prev_clip_dir : (ange_unified.prev_view_proj * vec4(ange_inv_view_dir(L), 0.0));
-				s_pssm *= ange_eval_screen_contact_shadow(prev_clip_pos, cs_world_geo_N, cs_clip_dir, view_dist, scene_data.taa_frame_count);
+				s_pssm *= ange_eval_screen_contact_shadow(prev_clip_pos, cs_world_geo_N, cs_clip_dir, view_dist, scene_data.taa_frame_count, dot(geo_N, V));
 			}
 			shadow = mix(1.0, s_pssm, directional_lights.data[i].shadow_opacity);
 		}
