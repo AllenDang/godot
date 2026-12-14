@@ -528,15 +528,6 @@ void main() {
 
 	vec3 world_pos = vec3(0.0);
 	bool have_world_pos = false;
-	vec2 water_y = vec2(-65504.0);
-	if (ange_unified.water_tier_flags.w > 0.5) {
-		world_pos = ange_inv_view_point(vertex);
-		have_world_pos = true;
-		water_y = water_receiver_heights(world_pos.xz);
-		if (water_y.x > -1e4 && water_y.y > water_y.x && world_pos.y > water_y.x - 0.15 && world_pos.y < water_y.y + 0.18) {
-			water_wet_material(world_pos, ange_inv_view_dir(geo_N), water_y, albedo, roughness);
-		}
-	}
 	float dielectric_f0 = 0.16 * specular * specular;
 	vec3 f0 = mix(vec3(dielectric_f0), albedo, vec3(metallic));
 #ifdef TILE_EXTENDED_SHADING
@@ -603,8 +594,15 @@ void main() {
 
 		if (shadow > 1e-5) {
 			vec3 l_rad = directional_lights.data[i].color * directional_lights.data[i].energy;
-			if (i == 0u && shadow > 0.01 && ange_unified.water_caustic_params.x > 0.0) {
-				l_rad *= water_receiver_sun(world_pos, water_y.x, ange_inv_view_dir(L));
+			if ((tile_view_features & TILE_WATER_RECEIVER) != 0u && i == 0u && ange_unified.water_caustic_params.x > 0.0) {
+				if (!have_world_pos) {
+					world_pos = ange_inv_view_point(vertex);
+					have_world_pos = true;
+				}
+				float wy = water_receiver_surface_y(world_pos.xz);
+				if (wy > -1e4 && wy - world_pos.y > 0.08) {
+					l_rad *= water_receiver_sun(world_pos, wy, ange_inv_view_dir(L));
+				}
 			}
 			ange_eval_direct_brdf(
 					N, V, L, size_A, l_rad, shadow, directional_lights.data[i].specular,
@@ -1099,9 +1097,12 @@ void main() {
 #endif
 	}
 
-	if (ange_unified.water_extinction.w != 0.) {
-		CameraWaterTransport w = camera_water_transport_for(vertex, (flags & ANGE_GBUF_FLAG_FOG_DISABLED) == 0u);
-		out_rgb=mix(out_rgb,camera_water_color(lit_radiance,w)/float(sc_luminance_multiplier()),w.coverage);
+	if ((tile_view_features & TILE_CAMERA_WATER) != 0u) {
+		if (ange_unified.water_extinction.w != 0.) {
+			CameraWaterTransport w = camera_water_transport_for(vertex, (flags & ANGE_GBUF_FLAG_FOG_DISABLED) == 0u);
+			out_rgb = mix(out_rgb, camera_water_color(lit_radiance, w) / float(sc_luminance_multiplier()), w.coverage);
+		}
+		out_rgb = camera_water_lens(out_rgb);
 	}
-	frag_lighting = vec4(clamp(camera_water_lens(out_rgb), vec3(0.0), vec3(65000.0)), 0.0);
+	frag_lighting = vec4(clamp(out_rgb, vec3(0.0), vec3(65000.0)), 0.0);
 }

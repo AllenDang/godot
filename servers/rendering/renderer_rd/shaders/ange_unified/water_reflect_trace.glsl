@@ -199,15 +199,27 @@ vec3 water_indirect(vec3 pos, vec3 water_dir, inout vec3 normal) {
 }
 
 vec3 water_hardware_hit(vec3 origin, vec3 water_dir, float roughness, out float distance_m) {
-	rayQueryEXT query;
-	rayQueryInitializeEXT(query, water_tlas, gl_RayFlagsOpaqueEXT, 0xff, origin, 0.05, water_dir, 160.0);
-	while (rayQueryProceedEXT(query)) {}
-	if (rayQueryGetIntersectionTypeEXT(query, true) == gl_RayQueryCommittedIntersectionNoneEXT) {
-		distance_m = 160.0;
+	// Keep rayQueryEXT in a tight inner scope so the Metal intersector/result
+	// registers die immediately before texture/shadow/BRDF evaluation.
+	bool hit_geom = false;
+	uint inst_idx = 0u;
+	vec3 axis = vec3(0.0, 1.0, 0.0);
+	distance_m = 160.0;
+	{
+		rayQueryEXT query;
+		rayQueryInitializeEXT(query, water_tlas, gl_RayFlagsOpaqueEXT, 0xff, origin, 0.05, water_dir, 160.0);
+		while (rayQueryProceedEXT(query)) {}
+		if (rayQueryGetIntersectionTypeEXT(query, true) != gl_RayQueryCommittedIntersectionNoneEXT) {
+			hit_geom = true;
+			distance_m = rayQueryGetIntersectionTEXT(query, true);
+			inst_idx = rayQueryGetIntersectionInstanceCustomIndexEXT(query, true);
+			axis = rayQueryGetIntersectionObjectToWorldEXT(query, true)[1];
+		}
+	}
+	if (!hit_geom) {
 		if ((scene_data_block.data.flags & SCENE_DATA_FLAGS_USE_REFLECTION_CUBEMAP) == 0u) return ange_unified.flat_reflection;
 		return water_sky(water_dir, roughness);
 	}
-	distance_m = rayQueryGetIntersectionTEXT(query, true);
 	vec3 pos = origin + distance_m * water_dir;
 	mat3 rotation = transpose(mat3(params.camera_to_world));
 	vec3 view = rotation * (pos - params.camera_to_world[3].xyz);
@@ -218,13 +230,13 @@ vec3 water_hardware_hit(vec3 origin, vec3 water_dir, float roughness, out float 
 			return water_hit_color(uv, roughness);
 		}
 	}
-	InstanceRTData material = rt_instances.data[rayQueryGetIntersectionInstanceCustomIndexEXT(query, true)];
 	// Instance basis is portable across KHR and Metal. A facing voxel
 	// sheet overrides this smooth fallback, without triangle position fetch.
-	vec3 axis = rayQueryGetIntersectionObjectToWorldEXT(query, true)[1];
 	vec3 up = axis * inversesqrt(max(dot(axis, axis), 1e-8));
 	vec3 normal = normalize(0.64 * up * sign(-dot(up, water_dir)) - water_dir);
 	vec3 indirect = water_indirect(pos, water_dir, normal);
+	float sun_vis = scene_data_block.data.directional_light_count > 0u ? water_sun_visibility(view, rotation * normal) : 0.0;
+	InstanceRTData material = rt_instances.data[inst_idx];
 	vec3 hemi = scene_data_block.data.ambient_light_color_energy.rgb *
 			mix(vec3(0.72, 0.65, 0.58), vec3(1.10, 1.12, 1.16), normal.y * 0.5 + 0.5);
 	if ((scene_data_block.data.flags & SCENE_DATA_FLAGS_USE_AMBIENT_CUBEMAP) != 0u) {
@@ -243,7 +255,7 @@ vec3 water_hardware_hit(vec3 origin, vec3 water_dir, float roughness, out float 
 		vec3 n = rotation * normal;
 		vec3 v = -rotation * water_dir;
 		float nl = max(dot(n, sun.direction), 0.0);
-		vec3 flux = sun.color * sun.energy * water_sun_visibility(view, n);
+		vec3 flux = sun.color * sun.energy * sun_vis;
 		irradiance += flux * (nl / 3.14159265);
 		vec3 h = v + sun.direction;
 		h *= inversesqrt(max(dot(h,h), 1e-6));

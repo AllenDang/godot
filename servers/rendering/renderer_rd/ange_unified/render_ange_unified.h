@@ -107,6 +107,10 @@ private:
 		TILE_SCREEN_GI = 1u << 15,
 		TILE_SKY_CAPTURE_BLEND = 1u << 16,
 		TILE_NO_DEBUG_DISABLED = 1u << 17,
+		TILE_CAMERA_WATER = 1u << 18,
+		TILE_WATER_RECEIVER = 1u << 19,
+		TILE_WATER_WAVE_FIELD = 1u << 20,
+		TILE_WATER_CAUSTIC_CHROMA = 1u << 21,
 	};
 
 	struct TileLightFeatures {
@@ -311,6 +315,7 @@ private:
 		bool force_wireframe = false;
 		Vector2 uv_offset;
 		SceneShaderAngeUnified::ShaderSpecialization base_specialization;
+		uint32_t forward_features = 0;
 		float lod_distance_multiplier = 0.0f;
 		float screen_mesh_lod_threshold = 0.0f;
 		RD::FramebufferFormatID framebuffer_format = 0;

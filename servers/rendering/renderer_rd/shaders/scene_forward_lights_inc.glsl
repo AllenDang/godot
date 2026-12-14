@@ -120,6 +120,10 @@ void light_compute(hvec3 N, hvec3 L, hvec3 V, half A, hvec3 light_color, bool is
 		inout hvec3 diffuse_light, inout hvec3 specular_light) {
 #if defined(LIGHT_CODE_USED)
 	// Light is written by the user shader.
+#ifdef ANGE_FORWARD_VIEW_FEATURES
+#define inv_view_matrix ange_get_inv_view_matrix()
+#define read_view_matrix ange_get_view_matrix()
+#else
 	mat4 inv_view_matrix = transpose(mat4(scene_data_block.data.inv_view_matrix[0],
 			scene_data_block.data.inv_view_matrix[1],
 			scene_data_block.data.inv_view_matrix[2],
@@ -128,6 +132,7 @@ void light_compute(hvec3 N, hvec3 L, hvec3 V, half A, hvec3 light_color, bool is
 			scene_data_block.data.view_matrix[1],
 			scene_data_block.data.view_matrix[2],
 			vec4(0.0, 0.0, 0.0, 1.0)));
+#endif
 
 #ifdef USING_MOBILE_RENDERER
 	uint instance_index = draw_call.instance_index;
@@ -169,6 +174,10 @@ void light_compute(hvec3 N, hvec3 L, hvec3 V, half A, hvec3 light_color, bool is
 	vec3 area_specular_tex_color = vec3(1.0);
 
 #CODE : LIGHT
+#ifdef ANGE_FORWARD_VIEW_FEATURES
+#undef inv_view_matrix
+#undef read_view_matrix
+#endif
 
 	alpha = half(alpha_highp);
 	diffuse_light = hvec3(diffuse_light_highp);
@@ -1151,6 +1160,10 @@ void light_process_area(uint idx, vec3 vertex, hvec3 eye_vec, hvec3 normal, vec3
 
 #if defined(LIGHT_CODE_USED) && defined(AREA_LIGHT_CODE_USED)
 	// Light is written by the user shader.
+#ifdef ANGE_FORWARD_VIEW_FEATURES
+#define inv_view_matrix ange_get_inv_view_matrix()
+#define read_view_matrix ange_get_view_matrix()
+#else
 	mat4 inv_view_matrix = transpose(mat4(scene_data_block.data.inv_view_matrix[0],
 			scene_data_block.data.inv_view_matrix[1],
 			scene_data_block.data.inv_view_matrix[2],
@@ -1159,6 +1172,7 @@ void light_process_area(uint idx, vec3 vertex, hvec3 eye_vec, hvec3 normal, vec3
 			scene_data_block.data.view_matrix[1],
 			scene_data_block.data.view_matrix[2],
 			vec4(0.0, 0.0, 0.0, 1.0)));
+#endif
 
 #ifdef USING_MOBILE_RENDERER
 	uint instance_index = draw_call.instance_index;
@@ -1199,6 +1213,10 @@ void light_process_area(uint idx, vec3 vertex, hvec3 eye_vec, hvec3 normal, vec3
 	vec3 area_specular = ltc_specular * vec3(fresnel_color) * ltc_specular_tex_color;
 
 #CODE : LIGHT
+#ifdef ANGE_FORWARD_VIEW_FEATURES
+#undef inv_view_matrix
+#undef read_view_matrix
+#endif
 
 	alpha = half(alpha_highp);
 	diffuse_light = hvec3(diffuse_light_highp);

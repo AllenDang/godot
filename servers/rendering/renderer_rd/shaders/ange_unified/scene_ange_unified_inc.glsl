@@ -496,7 +496,11 @@ const uint TILE_VOXEL_LOBE_C0 = 1u << 14;
 const uint TILE_SCREEN_GI = 1u << 15;
 const uint TILE_SKY_CAPTURE_BLEND = 1u << 16;
 const uint TILE_NO_DEBUG_DISABLED = 1u << 17;
-layout(constant_id = 4) const uint tile_view_features = 0x1FE2Fu;
+const uint TILE_CAMERA_WATER = 1u << 18;
+const uint TILE_WATER_RECEIVER = 1u << 19;
+const uint TILE_WATER_WAVE_FIELD = 1u << 20;
+const uint TILE_WATER_CAUSTIC_CHROMA = 1u << 21;
+layout(constant_id = 4) const uint tile_view_features = 0x3FFE2Fu;
 
 bool ange_lighting_disabled(uint mask) {
 	return ((tile_view_features & TILE_NO_DEBUG_DISABLED) == 0u) && ((uint(ange_unified.gi_cascade_scroll_offset[0].z) & mask) == mask);
@@ -517,25 +521,90 @@ bool ange_voxel_lobe_c0_enabled() {
 bool ange_screen_gi_enabled() {
 	return (tile_view_features & TILE_SCREEN_GI) != 0u;
 }
+
+bool ange_sky_capture_blend_enabled() {
+	return (tile_view_features & TILE_SKY_CAPTURE_BLEND) != 0u;
+}
+
+bool ange_water_wave_field_enabled() {
+	return (tile_view_features & TILE_WATER_WAVE_FIELD) != 0u;
+}
+
+bool ange_water_caustic_chroma_enabled() {
+	return (tile_view_features & TILE_WATER_CAUSTIC_CHROMA) != 0u;
+}
 #else
+#define ANGE_FORWARD_VIEW_FEATURES
+// Matches SceneShaderAngeUnified::ForwardViewFeature.
+const uint FWD_CAMERA_WATER = 1u << 0;
+const uint FWD_CAPSULE_AO = 1u << 1;
+const uint FWD_WORLD_GI = 1u << 2;
+const uint FWD_VOXEL_LOBE_C0 = 1u << 3;
+const uint FWD_SCREEN_GI = 1u << 4;
+const uint FWD_WORLD_REFLECTIONS = 1u << 5;
+const uint FWD_SDSM_ACTIVE = 1u << 6;
+const uint FWD_NO_DEBUG_DISABLED = 1u << 7;
+const uint FWD_WATER_RECEIVER = 1u << 8;
+const uint FWD_PROBE_VOXEL_FALLBACK = 1u << 9;
+const uint FWD_WATER_LAKE_PPR = 1u << 10;
+const uint FWD_WATER_REFLECTION = 1u << 11;
+const uint FWD_WATER_HIGH_REFL = 1u << 12;
+const uint FWD_NATIVE_HEIGHT_FOG = 1u << 13;
+const uint FWD_AERIAL_PERSPECTIVE = 1u << 14;
+const uint FWD_SKY_CAPTURE_BLEND = 1u << 15;
+const uint FWD_WATER_WAVE_FIELD = 1u << 16;
+const uint FWD_WATER_CAUSTIC_CHROMA = 1u << 17;
+const uint FWD_WATER_REFRACTION_CHROMA = 1u << 18;
+const uint FWD_WATER_HIGH_TIER = 1u << 19;
+const uint FWD_WATER_WET = 1u << 20;
+#ifndef UBERSHADER
+layout(constant_id = 4) const uint forward_view_features = 0x1FFF7Fu;
+#else
+const uint forward_view_features = 0x1FFF7Fu;
+#endif
+
+bool ange_fwd_feature(uint bit) {
+	return (forward_view_features & bit) != 0u;
+}
+
+vec4 ange_water_tier_flags() {
+#ifdef UBERSHADER
+	return ange_unified.water_tier_flags;
+#else
+	return vec4(ange_unified.water_tier_flags.xyz, ange_fwd_feature(FWD_WATER_HIGH_TIER) ? 1.0 : 0.0);
+#endif
+}
+
 bool ange_lighting_disabled(uint mask) {
-	return (uint(ange_unified.gi_cascade_scroll_offset[0].z) & mask) == mask;
+	return ((forward_view_features & FWD_NO_DEBUG_DISABLED) == 0u) && ((uint(ange_unified.gi_cascade_scroll_offset[0].z) & mask) == mask);
 }
 
 bool ange_sdsm_active() {
-	return ange_unified.sdsm_active > 0.5;
+	return ange_fwd_feature(FWD_SDSM_ACTIVE) && ange_unified.sdsm_active > 0.5;
 }
 
 bool ange_world_gi_enabled() {
-	return ange_unified.gi_sky_ambient_top.w > 0.5;
+	return ange_fwd_feature(FWD_WORLD_GI) && ange_unified.gi_sky_ambient_top.w > 0.5;
 }
 
 bool ange_voxel_lobe_c0_enabled() {
-	return ange_unified.gi_cascade_scroll_offset[0].x > 0.5;
+	return ange_fwd_feature(FWD_VOXEL_LOBE_C0) && ange_unified.gi_cascade_scroll_offset[0].x > 0.5;
 }
 
 bool ange_screen_gi_enabled() {
-	return !ange_lighting_disabled(ANGE_NO_SCREEN_AO | ANGE_NO_SCREEN_BOUNCE | ANGE_NO_SCREEN_BENT) && ange_unified.gi_sky_ambient_ground.w > 0.5;
+	return ange_fwd_feature(FWD_SCREEN_GI) && !ange_lighting_disabled(ANGE_NO_SCREEN_AO | ANGE_NO_SCREEN_BOUNCE | ANGE_NO_SCREEN_BENT) && ange_unified.gi_sky_ambient_ground.w > 0.5;
+}
+
+bool ange_sky_capture_blend_enabled() {
+	return ange_fwd_feature(FWD_SKY_CAPTURE_BLEND);
+}
+
+bool ange_water_wave_field_enabled() {
+	return ange_fwd_feature(FWD_WATER_WAVE_FIELD);
+}
+
+bool ange_water_caustic_chroma_enabled() {
+	return ange_fwd_feature(FWD_WATER_CAUSTIC_CHROMA);
 }
 #endif
 

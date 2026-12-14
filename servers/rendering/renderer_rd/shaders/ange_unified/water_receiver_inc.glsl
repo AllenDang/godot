@@ -1,3 +1,21 @@
+// Fast single-gather water surface elevation for caustic receivers (channel 0 only).
+float water_receiver_surface_y(vec2 xz) {
+	vec4 bounds = ange_unified.water_height_grid_bounds;
+	vec2 uv = (xz - bounds.xy) * bounds.z;
+	if (bounds.w > 0.5 && all(greaterThanEqual(uv, vec2(0.0))) && all(lessThan(uv, vec2(1.0)))) {
+		vec4 y = textureGather(sampler2D(water_height_grid, SAMPLER_LINEAR_CLAMP), uv, 0);
+		if (all(lessThanEqual(y, vec4(-1e4)))) return -65504.0;
+		hvec2 f = hvec2(fract(uv * vec2(textureSize(sampler2D(water_height_grid, SAMPLER_LINEAR_CLAMP), 0)) - 0.5));
+		hvec4 weights = hvec4(half(1.0) - f.x, f.x, f.x, half(1.0) - f.x) * hvec4(f.y, f.y, half(1.0) - f.y, half(1.0) - f.y);
+		weights *= hvec4(greaterThan(y, vec4(-1e4)));
+		half total = dot(weights, hvec4(1.0));
+		if (total > half(0.0)) return dot(vec4(weights), y) / float(total);
+	} else if (ange_unified.water_extinction.w != 0.0) {
+		return ange_unified.water_scatter.w;
+	}
+	return -65504.0;
+}
+
 // Grid texels store surface elevation and top of wet band. Filter valid
 // pairs together; the dry half-float sentinel must never enter a weighted sum.
 vec2 water_receiver_heights(vec2 xz) {
@@ -28,11 +46,14 @@ float water_capillary_noise(vec2 p) {
 	return mix(mix(v.x, v.y, f.x), mix(v.z, v.w, f.x), f.y);
 }
 
-void water_wet_material(vec3 p, vec3 normal, vec2 heights, inout vec3 base, inout float rough) {
+void water_wet_material(vec3 p, float abs_world_ny, vec2 heights, inout vec3 base, inout float rough) {
 	float grain = water_capillary_noise(p.xz * 6.5);
-	float wall = 1.0 - smoothstep(0.15, 0.72, abs(normal.y));
+	float wall = 1.0 - smoothstep(0.15, 0.72, abs_world_ny);
 	// Long, vertically correlated rivulets with centimetre-wide fingers.
-	float trails = wall * smoothstep(0.55, 0.86, water_capillary_noise(p.xz * 32.0 + p.y * vec2(1.1, -0.7)));
+	float trails = 0.0;
+	if (wall > 0.0) {
+		trails = wall * smoothstep(0.55, 0.86, water_capillary_noise(p.xz * 32.0 + p.y * vec2(1.1, -0.7)));
+	}
 	// Fade the scallop with the wet band so it cannot revive the dry
 	// padding. Both sides of a bilinear footprint approach the same dry BRDF.
 	float band = heights.y - heights.x;
@@ -53,36 +74,38 @@ vec3 water_receiver_sun(vec3 world, float surface, vec3 sun) {
 	float depth = surface - world.y;
 	if (surface <= -1e4 || depth <= 0.08 || sun.y <= 0.0) return vec3(1.0);
 	vec4 cp = ange_unified.water_caustic_params;
-	vec3 ray = refract(-sun, vec3(0.,1.,0.), 1.0 / 1.333);
-	vec2 entry = world.xz - ray.xz * (depth / max(-ray.y, 0.25));
+	// Closed-form Snell refraction through horizontal water surface N=(0,1,0) avoids full vec3 refract() register load.
+	const float eta = 1.0 / 1.333;
+	float cos_t = max(sqrt(max(1.0 - eta * eta * max(0.0, 1.0 - sun.y * sun.y), 0.0625)), 0.25);
+	vec2 entry = world.xz + sun.xz * (eta * depth / cos_t);
 	// The solver uses toroidal world slots. Its 64 m window tracks the eye
 	// up to 2 m closer than the wet grid. Fade inside their common footprint.
-	if ((uint(ange_unified.water_tier_flags.y) & 4u) != 0u) {
+	if (ange_water_wave_field_enabled() && (uint(ange_unified.water_tier_flags.y) & 4u) != 0u) {
 		vec2 local = abs(entry - ange_unified.water_height_grid_bounds.xy - 32.0);
-		float weight = 1.0 - smoothstep(27.0, 29.0, max(local.x, local.y));
-		if (weight > 0.0) {
+		half weight = half(1.0 - smoothstep(27.0, 29.0, max(local.x, local.y)));
+		if (weight > half(0.0)) {
 			// Interpolate before differentiating so the wake moves continuously
 			// over the receiver instead of stepping at the 25 cm solver pitch.
 			vec2 q = entry / 64.0;
 			const vec2 h = vec2(1.0 / 256.0, 0.0);
-			vec2 slope = vec2(
+			hvec2 slope = hvec2(
 					textureLod(sampler2D(water_wave_field, SAMPLER_LINEAR_REPEAT), q+h, 0.0).r -
 					textureLod(sampler2D(water_wave_field, SAMPLER_LINEAR_REPEAT), q-h, 0.0).r,
 					textureLod(sampler2D(water_wave_field, SAMPLER_LINEAR_REPEAT), q+h.yx, 0.0).r -
-					textureLod(sampler2D(water_wave_field, SAMPLER_LINEAR_REPEAT), q-h.yx, 0.0).r) * 2.0;
-			entry += slope * (0.25 * min(depth, 2.2) * weight);
+					textureLod(sampler2D(water_wave_field, SAMPLER_LINEAR_REPEAT), q-h.yx, 0.0).r) * half(2.0);
+			entry += vec2(slope) * (0.25 * min(depth, 2.2) * float(weight));
 		}
 	}
 	vec2 uv = entry * cp.x;
-	float focus = smoothstep(0.08, 0.38, depth);
-	float lod = 0.5 * (1.0 - focus) + smoothstep(1.8, 2.4, depth)
+	half focus = half(smoothstep(0.08, 0.38, depth));
+	float lod = 0.5 * (1.0 - float(focus)) + smoothstep(1.8, 2.4, depth)
 			* clamp(log2(max(depth, 0.5) / 0.9), 0.0, 3.0);
-	vec3 caustic = vec3(textureLod(sampler2D(water_caustics_map, SAMPLER_LINEAR_WITH_MIPMAPS_REPEAT), uv, lod).r);
-	if (cp.y > 0.0) {
+	hvec3 caustic = hvec3(half(textureLod(sampler2D(water_caustics_map, SAMPLER_LINEAR_WITH_MIPMAPS_REPEAT), uv, lod).r));
+	if (ange_water_caustic_chroma_enabled() && cp.y > 0.0) {
 		vec2 delta = sun.xz / max(length(sun.xz), 0.01) * (cp.y * clamp(depth, 0.15, 2.2)) / vec2(textureSize(sampler2D(water_caustics_map, SAMPLER_LINEAR_WITH_MIPMAPS_REPEAT), 0));
-		caustic.r = textureLod(sampler2D(water_caustics_map, SAMPLER_LINEAR_WITH_MIPMAPS_REPEAT), uv + delta, lod).r;
-		caustic.b = textureLod(sampler2D(water_caustics_map, SAMPLER_LINEAR_WITH_MIPMAPS_REPEAT), uv - delta, lod).r;
+		caustic.r = half(textureLod(sampler2D(water_caustics_map, SAMPLER_LINEAR_WITH_MIPMAPS_REPEAT), uv + delta, lod).r);
+		caustic.b = half(textureLod(sampler2D(water_caustics_map, SAMPLER_LINEAR_WITH_MIPMAPS_REPEAT), uv - delta, lod).r);
 	}
-	float gain = min(cp.z * cp.w, mix(0.28, 0.36, focus));
-	return 1.0 + caustic * (gain * focus * exp(-0.22 * depth));
+	half gain = min(half(cp.z * cp.w), mix(half(0.28), half(0.36), focus));
+	return vec3(hvec3(1.0) + caustic * (gain * focus * half(exp(-0.22 * depth))));
 }

@@ -49,7 +49,12 @@ vec3 water_refracted(vec2 screen_uv, vec3 surface, vec3 geo_n, vec3 n, vec3 view
 	// space and evaluate its signed distance for all four opaque taps.
 	vec4 z = textureGather(sampler2D(water_opaque_depth, SAMPLER_NEAREST_CLAMP), uv, 0);
 	if (any(lessThanEqual(z, vec4(0.0)))) return water_scene_rgb(screen_uv);
-	vec4 plane = transpose(inv_projection_matrix) * vec4(-geo_n, dot(surface, geo_n));
+	vec4 plane_v = vec4(-geo_n, dot(surface, geo_n));
+	vec4 plane = vec4(
+			dot(inv_projection_matrix[0], plane_v),
+			dot(inv_projection_matrix[1], plane_v),
+			dot(inv_projection_matrix[2], plane_v),
+			dot(inv_projection_matrix[3], plane_v));
 	vec2 corner = (vec2(base) + 0.5) * pixel * 2.0 - 1.0;
 	vec2 plane_step = 2.0 * pixel * plane.xy;
 	vec4 heights = dot(corner, plane.xy) + plane.w + plane.z * z + vec4(plane_step.y, plane_step.x + plane_step.y, plane_step.x, 0.0);
@@ -70,7 +75,7 @@ vec3 water_refracted(vec2 screen_uv, vec3 surface, vec3 geo_n, vec3 n, vec3 view
 	// Broaden the bilinear kernel slightly with optical path length.
 	uv = mix(uv, (lo + hi) * 0.5, 0.24 * smoothstep(0.6, 6.0, distance_m));
 	vec3 color = water_scene_rgb(uv);
-	if ((uint(ange_unified.water_tier_flags.y) & 1u) != 0u) {
+	if (ange_fwd_feature(FWD_WATER_REFRACTION_CHROMA) && (uint(ange_unified.water_tier_flags.y) & 1u) != 0u) {
 		vec2 offset = uv - screen_uv;
 		vec2 prism = offset / max(length(offset), 0.0022) * (0.0022 * clamp(distance_m * 0.45, 0.0, 1.0));
 		color.r = textureLod(sampler2D(water_scene_color_full, SAMPLER_LINEAR_CLAMP), clamp(uv + prism, lo, hi), 0.0).r;
@@ -154,29 +159,16 @@ vec3 water_underside(vec3 vertex, vec3 wave_n) {
 
 vec4 water_sample_reflection(vec2 uv, vec3 vertex, vec3 macro_n, vec3 world_n) {
 	ivec2 size = textureSize(sampler2D(water_reflection_resolved, SAMPLER_LINEAR_CLAMP), 0);
-	mat3 to_view = transpose(mat3(scene_data.view_matrix));
-	vec3 slope = to_view * (world_n - macro_n);
+	vec3 slope = ange_view_dir(world_n - macro_n);
 	vec3 v = normalize(-vertex);
 	vec2 edge = min(uv, 1.0 - uv);
-	float gain = smoothstep(0.0, 0.055, min(edge.x, edge.y)) * smoothstep(0.02, 0.30, dot(v, to_view * macro_n));
+	float gain = smoothstep(0.0, 0.055, min(edge.x, edge.y)) * smoothstep(0.02, 0.30, dot(v, ange_view_dir(macro_n)));
 	vec2 shift = (projection_matrix * vec4(slope, 0.0)).xy * 5.0;
 	shift *= gain * min(1.0, 1.5 / max(length(shift), 1e-5));
-	vec2 pixel = uv * vec2(size) - 0.5 + shift;
-	vec2 f = fract(pixel);
-	vec4 sum = vec4(0.0);
-	float mass = 0.0;
-	for (int i = 0; i < 4; ++i) {
-		ivec2 offset = ivec2(i & 1, i >> 1);
-		ivec2 p = clamp(ivec2(floor(pixel)) + offset, ivec2(0), size - 1);
-		vec4 hit = texelFetch(sampler2D(water_reflection_resolved, SAMPLER_LINEAR_CLAMP), p, 0);
-		vec3 guide = texelFetch(sampler2D(water_reflection_guide, SAMPLER_LINEAR_CLAMP), p, 0).xyz;
-		vec2 xy = mix(1.0 - f, f, vec2(offset));
-		float w = xy.x * xy.y * smoothstep(0.65, 0.995, dot(world_n, guide)) * step(1e-4, hit.a);
-		sum += w * hit;
-		mass += w;
-	}
-	// Preserve premultiplied confidence. Uncovered pixels retain sky/probe light.
-	return sum / max(mass, 0.025);
+	// water_reflection_resolved is already normal-guided denoised by water_reflect_denoise;
+	// hardware bilinear lookup preserves smooth slope parallax while cutting 8x texelFetch + register spill.
+	vec2 sample_uv = clamp(uv + shift / vec2(size), vec2(0.0), vec2(1.0));
+	return textureLod(sampler2D(water_reflection_resolved, SAMPLER_LINEAR_CLAMP), sample_uv, 0.0);
 }
 
 vec4 water_lake_hit(vec2 uv, vec3 world_normal, vec3 surface) {
@@ -191,11 +183,11 @@ vec4 water_lake_hit(vec2 uv, vec3 world_normal, vec3 surface) {
 	return hit;
 }
 
-vec3 water_escape(vec3 ray, mat3 to_world, vec3 world_n) {
-	vec3 direction = to_world * ray;
+vec3 water_escape(vec3 ray, vec3 world_n) {
+	vec3 direction = ange_inv_view_dir(ray);
 	if (world_n.y > 0.5 && direction.y < 0.035) {
 		direction.y = 0.035;
-		return transpose(to_world) * normalize(direction);
+		return ange_view_dir(normalize(direction));
 	}
 	return ray;
 }

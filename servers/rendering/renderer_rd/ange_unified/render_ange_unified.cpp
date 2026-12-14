@@ -2359,10 +2359,76 @@ void RenderAngeUnified::_render_scene(RenderDataRD *p_render_data, const Color &
 		base_specialization.luminance_multiplier = rb.is_valid() ? rb->get_luminance_multiplier() : 1.0f;
 	}
 
+	uint32_t base_forward_features = 0u;
+	{
+		const uint32_t gi_disable_mask_fwd = uint32_t(active_ubo_cpu.gi_cascade_scroll_offset[0][2]);
+		if (active_ubo_cpu.water_view.extinction[3] != 0.0f || active_ubo_cpu.water_reflection_params[3] > 0.0f) {
+			base_forward_features |= SceneShaderAngeUnified::FWD_CAMERA_WATER;
+		}
+		if (active_ubo_cpu.capsule_and_zbin_counts[0] > 0u) {
+			base_forward_features |= SceneShaderAngeUnified::FWD_CAPSULE_AO;
+		}
+		if (active_ubo_cpu.gi_sky_ambient_top[3] > 0.5f) {
+			base_forward_features |= SceneShaderAngeUnified::FWD_WORLD_GI;
+		}
+		if (active_ubo_cpu.gi_cascade_scroll_offset[0][0] > 0.5f) {
+			base_forward_features |= SceneShaderAngeUnified::FWD_VOXEL_LOBE_C0;
+		}
+		if (active_ubo_cpu.gi_sky_ambient_ground[3] > 0.5f && (gi_disable_mask_fwd & 7u) != 7u) {
+			base_forward_features |= SceneShaderAngeUnified::FWD_SCREEN_GI;
+		}
+		if (active_ubo_cpu.gi_cascade_scroll_offset[0][1] >= 0.5f) {
+			base_forward_features |= SceneShaderAngeUnified::FWD_WORLD_REFLECTIONS;
+		}
+		if (active_ubo_cpu.sdsm_active > 0.5f) {
+			base_forward_features |= SceneShaderAngeUnified::FWD_SDSM_ACTIVE;
+		}
+		if (gi_disable_mask_fwd == 0u) {
+			base_forward_features |= SceneShaderAngeUnified::FWD_NO_DEBUG_DISABLED;
+		}
+		if (active_ubo_cpu.water_caustic_params[0] > 0.0f) {
+			base_forward_features |= SceneShaderAngeUnified::FWD_WATER_RECEIVER;
+		}
+		if (is_reflection_probe && active_ubo_cpu.gi_cascade_scroll_offset[0][0] > 0.5f) {
+			base_forward_features |= SceneShaderAngeUnified::FWD_PROBE_VOXEL_FALLBACK;
+		}
+		if (active_ubo_cpu.water_reflection_params[0] > 0.5f) {
+			base_forward_features |= SceneShaderAngeUnified::FWD_WATER_REFLECTION;
+		}
+		if ((uint32_t(active_ubo_cpu.water_tier_flags[1]) & 4u) != 0u) {
+			base_forward_features |= SceneShaderAngeUnified::FWD_WATER_WAVE_FIELD;
+		}
+		if (active_ubo_cpu.water_caustic_params[1] > 0.0f) {
+			base_forward_features |= SceneShaderAngeUnified::FWD_WATER_CAUSTIC_CHROMA;
+		}
+		if ((uint32_t(active_ubo_cpu.water_tier_flags[1]) & 1u) != 0u) {
+			base_forward_features |= SceneShaderAngeUnified::FWD_WATER_REFRACTION_CHROMA;
+		}
+		if (active_ubo_cpu.water_tier_flags[3] > 0.5f) {
+			base_forward_features |= SceneShaderAngeUnified::FWD_WATER_HIGH_TIER;
+			if (active_ubo_cpu.water_height_grid_bounds[3] > 0.5f) {
+				base_forward_features |= SceneShaderAngeUnified::FWD_WATER_WET;
+			}
+		}
+	}
+
 	p_render_data->scene_data->directional_light_count = p_render_data->directional_light_count;
 	_update_render_base_uniform_set();
 
 	_setup_environment(p_render_data, is_reflection_probe, screen_size, screen_size, p_default_bg_color, rb.is_valid());
+	if (is_environment(p_render_data->environment)) {
+		if (RendererEnvironmentStorage::get_singleton()->environment_get_height_fog_data(p_render_data->environment).options[2] > 0.0f) {
+			base_forward_features |= SceneShaderAngeUnified::FWD_NATIVE_HEIGHT_FOG;
+		}
+		float cap_data[4] = {};
+		float cap_fallback[4] = {};
+		if (sky.sky_get_capture_sampling(environment_get_sky(p_render_data->environment), false, cap_data, cap_fallback) && cap_data[0] != 0.0f) {
+			base_forward_features |= SceneShaderAngeUnified::FWD_SKY_CAPTURE_BLEND;
+		}
+	}
+	if (p_render_data->scene_data->aerial_perspective_parameters.x > 0.0f || p_render_data->scene_data->aerial_perspective_parameters.y > 0.0f) {
+		base_forward_features |= SceneShaderAngeUnified::FWD_AERIAL_PERSPECTIVE;
+	}
 
 	// Shadow and voxel passes can advance the scene UBO ring. Bind the final camera UBO for compositing.
 	bool defer_fog = false;
@@ -2447,8 +2513,12 @@ void RenderAngeUnified::_render_scene(RenderDataRD *p_render_data, const Color &
 			params.water_zbin = !is_reflection_probe;
 			params.fused_format = fused_format;
 			params.fused_subpass = fused_subpass;
+			params.forward_features = base_forward_features;
 			params.base_specialization.use_light_projector = tile_lights.projector;
 			params.base_specialization.use_light_soft_shadows = tile_lights.has_light_size;
+			params.base_specialization.omni_lights = SceneShaderAngeUnified::shader_count_for(tile_lights.types & 1u);
+			params.base_specialization.spot_lights = SceneShaderAngeUnified::shader_count_for((tile_lights.types >> 1) & 1u);
+			params.base_specialization.area_lights = SceneShaderAngeUnified::shader_count_for((tile_lights.types >> 2) & 1u);
 			if (water_count) {
 				auto water_params = params;
 				water_params.water_input = water_input;
@@ -2528,6 +2598,7 @@ void RenderAngeUnified::_render_scene(RenderDataRD *p_render_data, const Color &
 			RenderListParameters params(render_list[RENDER_LIST_OPAQUE].elements.ptr(), render_list[RENDER_LIST_OPAQUE].element_info.ptr(), render_list[RENDER_LIST_OPAQUE].elements.size(), reverse_cull, PASS_MODE_COLOR, rp_set, base_specialization, get_debug_draw_mode() == RSE::VIEWPORT_DEBUG_DRAW_WIREFRAME, Vector2(), p_render_data->scene_data->lod_distance_multiplier, p_render_data->scene_data->screen_mesh_lod_threshold, p_render_data->scene_data->view_count, 0, !is_reflection_probe);
 			params.allow_reflection_probes = quality.local_reflections && !is_reflection_probe;
 			params.defer_opaque_fog = defer_fog;
+			params.forward_features = base_forward_features;
 			params.framebuffer_format = fb_fmt;
 			params.subpass = 0;
 			_render_list(dl, fb_fmt, &params, 0, params.element_count);
@@ -2537,6 +2608,7 @@ void RenderAngeUnified::_render_scene(RenderDataRD *p_render_data, const Color &
 			RenderListParameters params(render_list[RENDER_LIST_CUSTOM_FORWARD].elements.ptr(), render_list[RENDER_LIST_CUSTOM_FORWARD].element_info.ptr(), render_list[RENDER_LIST_CUSTOM_FORWARD].elements.size(), reverse_cull, PASS_MODE_COLOR, rp_set, base_specialization, get_debug_draw_mode() == RSE::VIEWPORT_DEBUG_DRAW_WIREFRAME, Vector2(), p_render_data->scene_data->lod_distance_multiplier, p_render_data->scene_data->screen_mesh_lod_threshold, p_render_data->scene_data->view_count, 0, !is_reflection_probe);
 			params.allow_reflection_probes = quality.local_reflections && !is_reflection_probe;
 			params.defer_opaque_fog = defer_fog;
+			params.forward_features = base_forward_features;
 			params.framebuffer_format = fb_fmt;
 			params.subpass = 0;
 			_render_list(dl, fb_fmt, &params, 0, params.element_count);
@@ -2590,6 +2662,7 @@ void RenderAngeUnified::_render_scene(RenderDataRD *p_render_data, const Color &
 			RID rp_opaque_set = resolve_main_rp_uset(scene_shader.default_shader_rd, RENDER_LIST_OPAQUE, false);
 			RenderListParameters params(render_list[RENDER_LIST_OPAQUE].elements.ptr(), render_list[RENDER_LIST_OPAQUE].element_info.ptr(), render_list[RENDER_LIST_OPAQUE].elements.size(), reverse_cull, PASS_MODE_GBUFFER, rp_opaque_set, base_specialization, get_debug_draw_mode() == RSE::VIEWPORT_DEBUG_DRAW_WIREFRAME, Vector2(), p_render_data->scene_data->lod_distance_multiplier, p_render_data->scene_data->screen_mesh_lod_threshold, p_render_data->scene_data->view_count, 0, true);
 			params.defer_opaque_fog = defer_fog;
+			params.forward_features = base_forward_features;
 			params.framebuffer_format = main_fb_fmt;
 			params.subpass = 0;
 			_render_list(draw_list, main_fb_fmt, &params, 0, params.element_count);
@@ -2700,6 +2773,18 @@ void RenderAngeUnified::_render_scene(RenderDataRD *p_render_data, const Color &
 					tkey.view_features |= TILE_SKY_CAPTURE_BLEND;
 				}
 			}
+			if (active_ubo_cpu.water_view.extinction[3] != 0.0f || active_ubo_cpu.water_reflection_params[3] > 0.0f) {
+				tkey.view_features |= TILE_CAMERA_WATER;
+			}
+			if (active_ubo_cpu.water_caustic_params[0] > 0.0f) {
+				tkey.view_features |= TILE_WATER_RECEIVER;
+				if ((uint32_t(active_ubo_cpu.water_tier_flags[1]) & 4u) != 0u) {
+					tkey.view_features |= TILE_WATER_WAVE_FIELD;
+				}
+				if (active_ubo_cpu.water_caustic_params[1] > 0.0f) {
+					tkey.view_features |= TILE_WATER_CAUSTIC_CHROMA;
+				}
+			}
 			tkey.spec_packed_0 = tile_spec.packed_0;
 			tkey.spec_packed_1 = tile_spec.packed_1;
 			tkey.spec_packed_2 = tile_spec.packed_2;
@@ -2768,6 +2853,7 @@ void RenderAngeUnified::_render_scene(RenderDataRD *p_render_data, const Color &
 				if (!defer_fog && !render_list[RENDER_LIST_CUSTOM_FORWARD].elements.is_empty()) {
 					RID rp_cf_set = resolve_main_rp_uset(scene_shader.default_shader_rd, RENDER_LIST_CUSTOM_FORWARD, true);
 					RenderListParameters params(render_list[RENDER_LIST_CUSTOM_FORWARD].elements.ptr(), render_list[RENDER_LIST_CUSTOM_FORWARD].element_info.ptr(), render_list[RENDER_LIST_CUSTOM_FORWARD].elements.size(), reverse_cull, PASS_MODE_COLOR, rp_cf_set, base_specialization, get_debug_draw_mode() == RSE::VIEWPORT_DEBUG_DRAW_WIREFRAME, Vector2(), p_render_data->scene_data->lod_distance_multiplier, p_render_data->scene_data->screen_mesh_lod_threshold, p_render_data->scene_data->view_count, 0, true);
+					params.forward_features = base_forward_features;
 					params.framebuffer_format = post_fmt;
 					params.subpass = 0;
 					_render_list(pdl, post_fmt, &params, 0, params.element_count);
@@ -2799,6 +2885,7 @@ void RenderAngeUnified::_render_scene(RenderDataRD *p_render_data, const Color &
 			if (!defer_fog && !render_list[RENDER_LIST_CUSTOM_FORWARD].elements.is_empty()) {
 				RID rp_cf_set = resolve_main_rp_uset(scene_shader.default_shader_rd, RENDER_LIST_CUSTOM_FORWARD, true);
 				RenderListParameters params(render_list[RENDER_LIST_CUSTOM_FORWARD].elements.ptr(), render_list[RENDER_LIST_CUSTOM_FORWARD].element_info.ptr(), render_list[RENDER_LIST_CUSTOM_FORWARD].elements.size(), reverse_cull, PASS_MODE_COLOR, rp_cf_set, base_specialization, get_debug_draw_mode() == RSE::VIEWPORT_DEBUG_DRAW_WIREFRAME, Vector2(), p_render_data->scene_data->lod_distance_multiplier, p_render_data->scene_data->screen_mesh_lod_threshold, p_render_data->scene_data->view_count, 0, true);
+				params.forward_features = base_forward_features;
 				params.framebuffer_format = main_fb_fmt;
 				params.subpass = forward_subpass;
 				_render_list(draw_list, main_fb_fmt, &params, 0, params.element_count);
@@ -2833,6 +2920,7 @@ void RenderAngeUnified::_render_scene(RenderDataRD *p_render_data, const Color &
 			RenderListParameters params(render_list[RENDER_LIST_CUSTOM_FORWARD].elements.ptr(), render_list[RENDER_LIST_CUSTOM_FORWARD].element_info.ptr(), render_list[RENDER_LIST_CUSTOM_FORWARD].elements.size(), reverse_cull, PASS_MODE_COLOR, set, base_specialization, get_debug_draw_mode() == RSE::VIEWPORT_DEBUG_DRAW_WIREFRAME, Vector2(), p_render_data->scene_data->lod_distance_multiplier, p_render_data->scene_data->screen_mesh_lod_threshold, p_render_data->scene_data->view_count, 0, true);
 			params.defer_opaque_fog = true;
 			params.allow_reflection_probes = quality.local_reflections;
+			params.forward_features = base_forward_features;
 			params.framebuffer_format = fmt;
 			_render_list(dl, fmt, &params, 0, params.element_count);
 			RD::get_singleton()->draw_list_end();
@@ -4006,9 +4094,9 @@ void RenderAngeUnified::_render_list_template(RenderingDevice::DrawListID p_draw
 			if constexpr (p_pass_mode == PASS_MODE_COLOR || p_pass_mode == PASS_MODE_COLOR_TRANSPARENT) {
 				pipeline_specialization.use_light_projector = water_zbin ? p_params->base_specialization.use_light_projector : inst->use_projector;
 				pipeline_specialization.use_light_soft_shadows = water_zbin ? p_params->base_specialization.use_light_soft_shadows : inst->use_soft_shadow;
-				pipeline_specialization.omni_lights = SceneShaderAngeUnified::shader_count_for(inst->omni_light_count);
-				pipeline_specialization.spot_lights = SceneShaderAngeUnified::shader_count_for(inst->spot_light_count);
-				pipeline_specialization.area_lights = SceneShaderAngeUnified::shader_count_for(inst->area_light_count);
+				pipeline_specialization.omni_lights = water_zbin ? p_params->base_specialization.omni_lights : SceneShaderAngeUnified::shader_count_for(inst->omni_light_count);
+				pipeline_specialization.spot_lights = water_zbin ? p_params->base_specialization.spot_lights : SceneShaderAngeUnified::shader_count_for(inst->spot_light_count);
+				pipeline_specialization.area_lights = water_zbin ? p_params->base_specialization.area_lights : SceneShaderAngeUnified::shader_count_for(inst->area_light_count);
 				pipeline_specialization.reflection_probes = SceneShaderAngeUnified::shader_count_for(p_params->allow_reflection_probes ? inst->reflection_probe_count : 0);
 				pipeline_specialization.decals = inst->decals_count > 0;
 			} else if constexpr (p_pass_mode == PASS_MODE_GBUFFER) {
@@ -4067,6 +4155,57 @@ void RenderAngeUnified::_render_list_template(RenderingDevice::DrawListID p_draw
 
 		pipeline_key.water_depth_write = p_params->water_depth_write;
 		pipeline_key.primitive_type = surf->primitive;
+		uint32_t draw_forward_features = 0u;
+		if constexpr (p_pass_mode == PASS_MODE_GBUFFER) {
+			constexpr uint32_t kGBufferMask = SceneShaderAngeUnified::FWD_CAMERA_WATER |
+					SceneShaderAngeUnified::FWD_NATIVE_HEIGHT_FOG |
+					SceneShaderAngeUnified::FWD_AERIAL_PERSPECTIVE |
+					SceneShaderAngeUnified::FWD_SKY_CAPTURE_BLEND |
+					SceneShaderAngeUnified::FWD_WATER_WET;
+			draw_forward_features = p_params->forward_features & kGBufferMask;
+		} else if constexpr (p_pass_mode == PASS_MODE_COLOR || p_pass_mode == PASS_MODE_COLOR_TRANSPARENT) {
+			if (!p_params->water_prepass && !p_params->water_underside) {
+				if (shader->single_layer_water) {
+					constexpr uint32_t kWaterBaseMask = SceneShaderAngeUnified::FWD_CAMERA_WATER |
+							SceneShaderAngeUnified::FWD_CAPSULE_AO |
+							SceneShaderAngeUnified::FWD_WORLD_GI |
+							SceneShaderAngeUnified::FWD_VOXEL_LOBE_C0 |
+							SceneShaderAngeUnified::FWD_SDSM_ACTIVE |
+							SceneShaderAngeUnified::FWD_NO_DEBUG_DISABLED |
+							SceneShaderAngeUnified::FWD_PROBE_VOXEL_FALLBACK |
+							SceneShaderAngeUnified::FWD_NATIVE_HEIGHT_FOG |
+							SceneShaderAngeUnified::FWD_AERIAL_PERSPECTIVE |
+							SceneShaderAngeUnified::FWD_SKY_CAPTURE_BLEND |
+							SceneShaderAngeUnified::FWD_WATER_HIGH_TIER;
+					draw_forward_features = p_params->forward_features & kWaterBaseMask;
+					if (!p_params->water_input && (p_params->forward_features & SceneShaderAngeUnified::FWD_WATER_REFLECTION) != 0u) {
+						draw_forward_features |= SceneShaderAngeUnified::FWD_WATER_REFLECTION;
+						draw_forward_features |= p_params->forward_features & SceneShaderAngeUnified::FWD_WATER_REFRACTION_CHROMA;
+						if (p_params->lake_ppr && surf->material->lake_ppr) {
+							draw_forward_features |= SceneShaderAngeUnified::FWD_WATER_LAKE_PPR;
+						}
+						if (p_params->water_quality >= 2u) {
+							draw_forward_features |= SceneShaderAngeUnified::FWD_WATER_HIGH_REFL;
+						}
+					}
+				} else {
+					constexpr uint32_t kNonWaterMask = SceneShaderAngeUnified::FWD_CAMERA_WATER |
+							SceneShaderAngeUnified::FWD_CAPSULE_AO |
+							SceneShaderAngeUnified::FWD_WORLD_GI |
+							SceneShaderAngeUnified::FWD_VOXEL_LOBE_C0 |
+							SceneShaderAngeUnified::FWD_SCREEN_GI |
+							SceneShaderAngeUnified::FWD_WORLD_REFLECTIONS |
+							SceneShaderAngeUnified::FWD_SDSM_ACTIVE |
+							SceneShaderAngeUnified::FWD_NO_DEBUG_DISABLED |
+							SceneShaderAngeUnified::FWD_PROBE_VOXEL_FALLBACK |
+							SceneShaderAngeUnified::FWD_NATIVE_HEIGHT_FOG |
+							SceneShaderAngeUnified::FWD_AERIAL_PERSPECTIVE |
+							SceneShaderAngeUnified::FWD_SKY_CAPTURE_BLEND |
+							(p_pass_mode == PASS_MODE_COLOR ? (SceneShaderAngeUnified::FWD_WATER_RECEIVER | SceneShaderAngeUnified::FWD_WATER_WAVE_FIELD | SceneShaderAngeUnified::FWD_WATER_CAUSTIC_CHROMA) : 0u);
+					draw_forward_features = p_params->forward_features & kNonWaterMask;
+				}
+			}
+		}
 		RID xforms_uniform_set = surf->owner->transforms_uniform_set;
 
 		switch (p_pass_mode) {
@@ -4153,9 +4292,11 @@ void RenderAngeUnified::_render_list_template(RenderingDevice::DrawListID p_draw
 			pipeline_key.vertex_format_id = vertex_format;
 			if (pipeline_key.ubershader) {
 				pipeline_key.shader_specialization = {};
+				pipeline_key.forward_features = 0u;
 				pipeline_key.cull_mode = RD::POLYGON_CULL_DISABLED;
 			} else {
 				pipeline_key.shader_specialization = pipeline_specialization;
+				pipeline_key.forward_features = draw_forward_features;
 				pipeline_key.cull_mode = cull_mode;
 			}
 
@@ -4168,6 +4309,7 @@ void RenderAngeUnified::_render_list_template(RenderingDevice::DrawListID p_draw
 				fused.render_pass = p_params->fused_subpass;
 				if (p_params->water_depth_write) {
 					fused.version = element_info.uses_lightmap ? SceneShaderAngeUnified::SHADER_VERSION_LIGHTMAP_WATER_SUBPASS : SceneShaderAngeUnified::SHADER_VERSION_WATER_SUBPASS;
+					fused.forward_features &= ~(SceneShaderAngeUnified::FWD_WATER_REFLECTION | SceneShaderAngeUnified::FWD_WATER_LAKE_PPR | SceneShaderAngeUnified::FWD_WATER_HIGH_REFL | SceneShaderAngeUnified::FWD_WATER_REFRACTION_CHROMA);
 				}
 				const uint32_t hash = fused.hash();
 				const uint32_t generation = shader->pipeline_hash_map.get_clear_generation();
@@ -4184,6 +4326,7 @@ void RenderAngeUnified::_render_list_template(RenderingDevice::DrawListID p_draw
 						pipeline_key.primitive_type == prev_pipeline_key.primitive_type &&
 						pipeline_key.version == prev_pipeline_key.version &&
 						pipeline_key.ubershader == prev_pipeline_key.ubershader &&
+						pipeline_key.forward_features == prev_pipeline_key.forward_features &&
 						pipeline_key.shader_specialization.packed_0 == prev_pipeline_key.shader_specialization.packed_0 &&
 						pipeline_key.shader_specialization.packed_1 == prev_pipeline_key.shader_specialization.packed_1 &&
 						pipeline_key.shader_specialization.packed_2 == prev_pipeline_key.shader_specialization.packed_2)) {

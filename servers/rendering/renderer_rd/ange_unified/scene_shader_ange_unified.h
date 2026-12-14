@@ -102,6 +102,30 @@ public:
 		SHADER_GROUP_WATER_FP16,
 	};
 
+	enum ForwardViewFeature : uint32_t {
+		FWD_CAMERA_WATER = 1u << 0,
+		FWD_CAPSULE_AO = 1u << 1,
+		FWD_WORLD_GI = 1u << 2,
+		FWD_VOXEL_LOBE_C0 = 1u << 3,
+		FWD_SCREEN_GI = 1u << 4,
+		FWD_WORLD_REFLECTIONS = 1u << 5,
+		FWD_SDSM_ACTIVE = 1u << 6,
+		FWD_NO_DEBUG_DISABLED = 1u << 7,
+		FWD_WATER_RECEIVER = 1u << 8,
+		FWD_PROBE_VOXEL_FALLBACK = 1u << 9,
+		FWD_WATER_LAKE_PPR = 1u << 10,
+		FWD_WATER_REFLECTION = 1u << 11,
+		FWD_WATER_HIGH_REFL = 1u << 12,
+		FWD_NATIVE_HEIGHT_FOG = 1u << 13,
+		FWD_AERIAL_PERSPECTIVE = 1u << 14,
+		FWD_SKY_CAPTURE_BLEND = 1u << 15,
+		FWD_WATER_WAVE_FIELD = 1u << 16,
+		FWD_WATER_CAUSTIC_CHROMA = 1u << 17,
+		FWD_WATER_REFRACTION_CHROMA = 1u << 18,
+		FWD_WATER_HIGH_TIER = 1u << 19,
+		FWD_WATER_WET = 1u << 20,
+	};
+
 	struct ShaderSpecialization {
 		union {
 			uint32_t packed_0;
@@ -219,6 +243,7 @@ public:
 			RD::PolygonCullMode cull_mode = RD::POLYGON_CULL_MAX;
 			RSE::PrimitiveType primitive_type = RSE::PRIMITIVE_MAX;
 			ShaderSpecialization shader_specialization = {};
+			uint32_t forward_features = 0;
 			ShaderVersion version = SHADER_VERSION_MAX;
 			uint32_t render_pass = 0;
 			bool water_depth_write = false;
@@ -233,6 +258,7 @@ public:
 						shader_specialization.packed_0 == p_other.shader_specialization.packed_0 &&
 						shader_specialization.packed_1 == p_other.shader_specialization.packed_1 &&
 						shader_specialization.packed_2 == p_other.shader_specialization.packed_2 &&
+						forward_features == p_other.forward_features &&
 						version == p_other.version &&
 						render_pass == p_other.render_pass &&
 						water_depth_write == p_other.water_depth_write &&
@@ -248,6 +274,7 @@ public:
 				h = hash_murmur3_one_32(shader_specialization.packed_0, h);
 				h = hash_murmur3_one_32(shader_specialization.packed_1, h);
 				h = hash_murmur3_one_float(shader_specialization.packed_2, h);
+				h = hash_murmur3_one_32(forward_features, h);
 				h = hash_murmur3_one_32(version, h);
 				h = hash_murmur3_one_32(render_pass, h);
 				h = hash_murmur3_one_32(water_depth_write, h);

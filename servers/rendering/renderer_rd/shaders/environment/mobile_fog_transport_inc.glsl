@@ -2,8 +2,8 @@
 // Layer, derivative LOD and border semantics remain identical to native sampling.
 vec4 sample_sky_radiance(vec3 direction, float layer, float lod) {
 	vec2 border = vec2(scene_data_block.data.radiance_border_size, 1.0 - 2.0 * scene_data_block.data.radiance_border_size);
-#ifdef ANGE_TILE_LIGHTING_PASS
-	if ((tile_view_features & TILE_SKY_CAPTURE_BLEND) == 0u) {
+#if defined(ANGE_TILE_LIGHTING_PASS) || defined(ANGE_FORWARD_VIEW_FEATURES)
+	if (!ange_sky_capture_blend_enabled()) {
 		vec2 old_uv = vec3_to_oct_with_border(direction, border);
 #ifdef USE_RADIANCE_OCTMAP_ARRAY
 		return textureLod(sampler2DArray(radiance_octmap, DEFAULT_SAMPLER_LINEAR_WITH_MIPMAPS_CLAMP), vec3(old_uv, layer), lod);
