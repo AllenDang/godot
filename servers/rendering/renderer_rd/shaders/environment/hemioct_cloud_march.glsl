@@ -103,6 +103,10 @@ void main() {
 	float type = clamp(weather.controls.y + (front.g-0.5)*0.6, 0.0, 1.0);
 	type = mix(type, 1.0, weather.controls.z * smoothstep(0.28, 0.8, cover));
 	float rain = smoothstep(0.38,0.80,cover*mix(type,1.0,weather.controls.w)) * smoothstep(0.24,0.64,front.b);
+	// A clearing shower can survive below a broken low-coverage front
+	// long after convective cores disappear. Keep dry gaps between streets.
+	float shower = smoothstep(0.12, 0.37, front.b) * smoothstep(0.12, 0.55, cover);
+	rain = max(rain, shower * smoothstep(0.0, 0.16, weather.controls.w) * (0.48 + 0.52 * streets));
 	float top = smoothstep(0.18,0.68,front.b*0.55 + type*cover*0.45);
 	imageStore(weather_out, id, vec4(cover, type, rain, top));
 }

@@ -1,6 +1,7 @@
 #include "hemioct_cloud_cache.h"
 
 #include "physical_sky_view.h"
+#include "servers/rendering/renderer_rd/shaders/environment/rainbow_lut.glsl.gen.h"
 #include "servers/rendering/renderer_rd/shaders/environment/cloud_shadow_map.glsl.gen.h"
 
 #include "core/os/os.h"
@@ -50,6 +51,7 @@ struct Programs {
 	RID version, pipelines[PROGRAM_COUNT], base_shape, erosion, repeat, clamp;
 };
 Programs *programs = nullptr;
+RID spectrum;
 
 RID make_texture(uint32_t size, bool volume, RD::DataFormat format) {
 	RD::TextureFormat f;
@@ -117,6 +119,32 @@ void free_cache(const Cache &c) {
 	}
 }
 } // namespace
+
+void init_rainbow() {
+	RD *rd = RD::get_singleton();
+	RD::TextureFormat format;
+	format.width = 256;
+	format.height = 1;
+	format.format = RD::DATA_FORMAT_R16G16B16A16_SFLOAT;
+	format.usage_bits = RD::TEXTURE_USAGE_STORAGE_BIT | RD::TEXTURE_USAGE_SAMPLING_BIT;
+	spectrum = rd->texture_create(format, RD::TextureView());
+	RainbowLutShaderRD shader;
+	shader.initialize(Vector<String>({ "" }));
+	RID version = shader.version_create();
+	RID program = shader.version_get_shader(version, 0);
+	RID pipeline = rd->compute_pipeline_create(program);
+	RID output = UniformSetCacheRD::get_singleton()->get_cache(program, 0, RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 0, spectrum));
+	auto list = rd->compute_list_begin();
+	rd->compute_list_bind_compute_pipeline(list, pipeline);
+	rd->compute_list_bind_uniform_set(list, output, 0);
+	rd->compute_list_dispatch(list, 4, 1, 1);
+	rd->compute_list_end();
+	shader.version_free(version);
+}
+
+RID rainbow_lut() {
+	return spectrum;
+}
 
 float thickness(float base_m) {
 	return CLAMP(base_m * 1.75f, 1600.f, 2800.f);
@@ -207,7 +235,7 @@ void update(RID env, const Transform3D &camera, const Vector3 &sun, const Color 
 	pc.shell[2] = cfg.shape.y;
 	pc.shell[3] = cfg.shape.z;
 	if (pulse > 0) {
-		if (c.pulse == 0) {
+		if (c.pulse == 0 || (fx.y > 0 && warm)) {
 			Vector3 forward = -camera.basis.get_column(2);
 			forward.y = 0;
 			const float angle = fx.y > 0 ? 0 : .48f * Math::sin(Math::floor(time / interval) * 2.4);
@@ -303,7 +331,7 @@ void update(RID env, const Transform3D &camera, const Vector3 &sun, const Color 
 	if (pulse > 0 || fx.w > 0) {
 		if (c.probe.is_null()) {
 			RD::TextureFormat format;
-			format.width = 2;
+			format.width = 4;
 			format.height = 1;
 			format.format = RD::DATA_FORMAT_R32G32B32A32_SFLOAT;
 			format.usage_bits = RD::TEXTURE_USAGE_STORAGE_BIT | RD::TEXTURE_USAGE_SAMPLING_BIT;
@@ -321,7 +349,7 @@ void update(RID env, const Transform3D &camera, const Vector3 &sun, const Color 
 		rd->compute_list_dispatch(list, 1, 1, 1);
 		rd->compute_list_end();
 	}
-	c.field = { c.params, p.base_shape, p.erosion, envelope, sky_view, trans, p.repeat, p.clamp, Vector4(c.wind.x, c.wind.y, cfg.shape.y, cfg.shape.z), probe, warm };
+	c.field = { c.params, p.base_shape, p.erosion, envelope, sky_view, trans, p.repeat, p.clamp, Vector4(c.wind.x, c.wind.y, cfg.shape.y, cfg.shape.z), probe, warm, pulse > 0 };
 	static const bool profile = OS::get_singleton()->get_environment("ANGE_GPU_PASS_PROFILE") == "1";
 	if (shadow_size && refresh_shadow) {
 		c.shadow_frame = frame;
@@ -430,6 +458,10 @@ void release(RID env) {
 }
 
 void shutdown() {
+	if (spectrum.is_valid()) {
+		RD::get_singleton()->free_rid(spectrum);
+		spectrum = RID();
+	}
 	if (!programs) {
 		return;
 	}

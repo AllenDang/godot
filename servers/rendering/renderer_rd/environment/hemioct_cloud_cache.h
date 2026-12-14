@@ -14,8 +14,11 @@ struct Field {
 	Vector4 drift;
 	RID probe;
 	bool reset_history = false;
+	bool flashing = false;
 };
 const Field &field(RID env);
+void init_rainbow();
+RID rainbow_lut();
 RID weather_probe(RID env);
 Vector2 wind_offset(RID env, const Vector4 &wind, float time);
 RID shadow(RID env, float *control = nullptr, float *origin = nullptr);

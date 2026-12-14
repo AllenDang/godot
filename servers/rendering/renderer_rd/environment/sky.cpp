@@ -688,6 +688,7 @@ RID SkyRD::Sky::get_textures(SkyTextureSetVersion p_version, RID p_default_shade
 	RenderSceneBuffersRD *near_view = p_version == SKY_TEXTURE_SET_BACKGROUND ? p_render_buffers.ptr() : nullptr;
 	sky_near_uniforms(uniforms, near_view);
 	const RID cache = HemioctCloudCache::texture(cloud_environment);
+	uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_TEXTURE, 19, HemioctCloudCache::rainbow_lut()));
 	uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_TEXTURE, 6, HemioctCloudCache::weather_probe(cloud_environment)));
 	const RID empty = texture_storage->texture_rd_get_default(RendererRD::TextureStorage::DEFAULT_RD_TEXTURE_BLACK);
 	uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_TEXTURE, 17, cache.is_valid() ? cache : empty));
@@ -807,6 +808,7 @@ SkyRD::SkyRD() {
 }
 
 void SkyRD::init() {
+	HemioctCloudCache::init_rainbow();
 	RendererRD::TextureStorage *texture_storage = RendererRD::TextureStorage::get_singleton();
 	RendererRD::MaterialStorage *material_storage = RendererRD::MaterialStorage::get_singleton();
 

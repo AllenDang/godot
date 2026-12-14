@@ -1,13 +1,66 @@
 #include "screen_volumetric_cloud.h"
 
 #include "half_res_air_impl.h"
+#include "servers/rendering/renderer_rd/shaders/ange_unified/lightning_ribbon.glsl.gen.h"
 #include "servers/rendering/renderer_rd/environment/aerial_perspective.h"
 #include "servers/rendering/renderer_rd/environment/hemioct_cloud_cache.h"
 #include "servers/rendering/renderer_rd/shaders/ange_unified/screen_volumetric_cloud.glsl.gen.h"
 #include "servers/rendering/renderer_rd/shaders/ange_unified/screen_volumetric_cloud_reproject.glsl.gen.h"
 #include "servers/rendering/storage/environment_storage.h"
 
-struct ScreenVolumetricCloud::Programs : HalfRes::HalfResAir<ScreenVolumetricCloudShaderRD, ScreenVolumetricCloudReprojectShaderRD, true> {};
+struct ScreenVolumetricCloud::Programs : HalfRes::HalfResAir<ScreenVolumetricCloudShaderRD, ScreenVolumetricCloudReprojectShaderRD, true> {
+	LightningRibbonShaderRD ribbon;
+	RID ribbon_version;
+	HashMap<RD::FramebufferFormatID, RID> additive;
+
+	~Programs() {
+		if (ribbon_version.is_valid()) ribbon.version_free(ribbon_version);
+	}
+
+	void draw_bolt(const RenderDataRD *data, RID depth, RID target, float gain, uint64_t frame, RID probe) {
+		if (ribbon_version.is_null()) {
+			ribbon.initialize(Vector<String>({ "" }));
+			ribbon_version = ribbon.version_create();
+		}
+		RD *rd = RD::get_singleton();
+		const RID shader = ribbon.version_get_shader(ribbon_version, 0);
+		const auto format = rd->framebuffer_get_format(target);
+		RID &pipeline = additive[format];
+		if (pipeline.is_null()) {
+			RD::PipelineMultisampleState msaa;
+			msaa.sample_count = rd->framebuffer_format_get_texture_samples(format, 0);
+			RD::PipelineColorBlendState blend;
+			RD::PipelineColorBlendState::Attachment a;
+			a.enable_blend = true;
+			a.src_color_blend_factor = a.dst_color_blend_factor = RD::BLEND_FACTOR_ONE;
+			a.write_a = false;
+			blend.attachments.push_back(a);
+			RD::PipelineRasterizationState raster;
+			raster.cull_mode = RD::POLYGON_CULL_DISABLED;
+			pipeline = rd->render_pipeline_create(shader, format, RD::INVALID_ID, RD::RENDER_PRIMITIVE_TRIANGLES,
+					raster, msaa, RD::PipelineDepthStencilState(), blend);
+		}
+		const auto &rb = data->render_buffers;
+		const RID color = rb->get_texture(SNAME("screen_cloud"), (frame & 1) ? SNAME("odd") : SNAME("even"));
+		const RID distances = rb->get_texture(SNAME("screen_cloud"), (frame & 1) ? SNAME("depth_odd") : SNAME("depth_even"));
+		using HalfRes::sampled;
+		const RID set = UniformSetCacheRD::get_singleton()->get_cache(shader, 0,
+				sampled(0, nearest, probe), sampled(1, nearest, depth), sampled(2, nearest, color), sampled(3, nearest, distances));
+		struct {
+			float view_projection[16], eye_gain[4];
+		} push;
+		const Transform3D camera = data->scene_data->cam_transform;
+		RendererRD::MaterialStorage::store_camera(data->scene_data->get_cam_projection() * Projection(camera.affine_inverse()), push.view_projection);
+		for (int i = 0; i < 3; ++i) push.eye_gain[i] = camera.origin[i];
+		push.eye_gain[3] = gain;
+		auto draw = rd->draw_list_begin(target, RD::DRAW_DEFAULT_ALL, {}, 1.f, 0, data->render_region);
+		rd->draw_list_bind_render_pipeline(draw, pipeline);
+		rd->draw_list_bind_uniform_set(draw, set, 0);
+		rd->draw_list_set_push_constant(draw, &push, sizeof(push));
+		rd->draw_list_draw(draw, false, 1, 128 * 6);
+		rd->draw_list_end();
+	}
+};
 
 ScreenVolumetricCloud::~ScreenVolumetricCloud() {
 	if (programs) memdelete(programs);
@@ -37,4 +90,5 @@ void ScreenVolumetricCloud::render(const RenderDataRD *data, History &history, R
 	programs->render(data, history, depth, framebuffer, multiplier, frame, SNAME("screen_cloud"),
 			"ScreenVolumetricCloud/begin", "ScreenVolumetricCloud/end", Vector2(field.drift.x, field.drift.y),
 			spectral, ap->get_parameters().x, int(cfg.wind.w), &maps.relief, sizeof(maps.relief), bind);
+	if (field.flashing) programs->draw_bolt(data, depth, framebuffer, multiplier, frame, field.probe);
 }

@@ -125,6 +125,8 @@ layout(set=2,binding=18) uniform texture2D cirrus_weather;
 #include "../hemioct_cloud_inc.glsl"
 layout(set=2,binding=7) uniform texture3D sky_near_volume;
 layout(set=2,binding=8) uniform texture2D sky_shafts;
+layout(set=2,binding=19) uniform texture2D rainbow_lut;
+#define BOW_SPECTRUM sampler2D(rainbow_lut, SAMPLER_LINEAR_CLAMP)
 #include "../weather_light_inc.glsl"
 layout(set = 2, binding = 6) uniform texture2D weather_probe;
 layout(set = 2, binding = 5) uniform texture2D physical_sky_view_lut;
@@ -396,7 +398,8 @@ void main() {
 	// Evaluate before both cloud paths so the disk and corona receive the
 	// same transmittance, exactly once, including the camera's foreground deck.
 	if (sky_scene_data.solar_direction.w > 0.0) {
-		if (sky_scene_data.solar_corona.w > 0.0) {
+		// The screen cloud pass evaluates sky and surface rays together.
+		if (sky_scene_data.solar_corona.w > 0.0 && sky_scene_data.dynamic_clouds != 2u) {
 			vec3 sun = sky_scene_data.solar_direction.xyz;
 			float visibility = sky_scene_data.dynamic_clouds != 0u ? weather_light.a : exp(-0.12 / max(0.01, sun.y));
 			// Match the hardware-depth composite even when the sky uses a custom FOV.

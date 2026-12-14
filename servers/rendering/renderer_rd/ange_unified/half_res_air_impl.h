@@ -124,7 +124,10 @@ struct HalfResAir {
 		if constexpr (Clouds) {
 			const auto &field = HemioctCloudCache::field(data->environment);
 			temporal_set = reconstruct(sampled(5, p.nearest, depth), RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 6, distances[front]));
-			composite_set = compose(sampled(3, p.nearest, field.probe), RD::Uniform(RD::UNIFORM_TYPE_UNIFORM_BUFFER, 7, field.params));
+			const RID shadow = HemioctCloudCache::shadow(data->environment);
+			composite_set = compose(sampled(3, p.nearest, field.probe),
+					sampled(4, field.clamp, HemioctCloudCache::rainbow_lut()), sampled(5, field.repeat, field.weather),
+					sampled(6, field.clamp, shadow.is_valid() ? shadow : field.weather), RD::Uniform(RD::UNIFORM_TYPE_UNIFORM_BUFFER, 7, field.params));
 		} else {
 			temporal_set = reconstruct();
 			composite_set = compose(sampled(1, p.nearest, distances[front]));

@@ -36,13 +36,17 @@ void virga(vec3 eye, vec3 ray, float scene, float seed, Discharge bolt, inout ve
 		vec4 cell = textureLod(weather_tex, coord / 64.0, 0.0);
 		float mask = p.ground.w > 0.0 ? smoothstep(0.5, 0.9, cell.r) : cell.b;
 		if (mask <= 0.0) continue;
-		float streak = textureLod(erosion_tex, vec3(coord * 1.4, (pos.y + p.rain_virga_params.z * 0.012) * 0.45), 0.0).r;
+		// A falling drop trails the moving cell. Two transverse scales
+		// separate broad shafts from the narrow, fast-falling streaks.
+		float fall = pos.y + p.rain_virga_params.z * 0.012;
+		float curtain = textureLod(erosion_tex, vec3(coord * 1.4, fall * 0.45), 0.0).r;
+		float streak = textureLod(erosion_tex, vec3(coord * 6.0, fall * 1.8), 0.0).g;
 		float falloff = smoothstep(0.2, 0.9, t) * smoothstep(0.0, 0.38, pos.y / p.shell.x);
-		float sigma = p.rain_virga_params.x * mask * falloff * (0.12 + 0.9 * streak * streak);
+		float sigma = p.rain_virga_params.x * mask * falloff * (0.10 + curtain * (0.34 + 1.2 * smoothstep(0.36, 0.72, streak)));
 		float w = rain_T * (1.0 - exp(-sigma * ds));
-		vec3 lit = source;
+		vec3 lit = source + sun * (0.018 * streak * hg(dot(ray, p.sun.xyz), 0.85));
 		if (p.lightning_color_intensity.a > 0.0) {
-			float d = distance(pos, bolt.pos_radius.xyz);
+			float d = discharge_distance(bolt, pos);
 			lit += 0.20 * bolt.flash * exp(-1.6 * d) / (1.0 + d * d);
 		}
 		rain_L += w * lit;
@@ -78,7 +82,9 @@ void main() {
 		if (depth > nearest) { nearest = depth; near_px = px; }
 	}
 	if (nearest - farthest > 0.03 * nearest) {
-		bool foreground = ((id.x + id.y + frame) & 1) == 0;
+		// Always cover an isolated sky opening. Nearer surfaces can
+		// reject a layer behind them, but cannot reconstruct a missing sky.
+		bool foreground = farthest > 0.0 && ((id.x + id.y + frame) & 1) == 0;
 		full_px = foreground ? near_px : far_px;
 		z = foreground ? nearest : farthest;
 	}
