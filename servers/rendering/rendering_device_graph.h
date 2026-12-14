@@ -279,6 +279,7 @@ public:
 
 	struct WorkaroundsState {
 		bool draw_list_found = false;
+		bool compute_list_found = false;
 	};
 
 	enum AttachmentOperation {

@@ -190,6 +190,7 @@ void CombineLUT::prepare(const Ref<RenderSceneBuffersRD> &rb, RID env, const Vec
 	if (pipelines[variant].is_null()) {
 		pipelines[variant] = rd->compute_pipeline_create(kernel);
 	}
+	ERR_FAIL_COND(pipelines[variant].is_null());
 	RID output = rd->texture_create(tf, RD::TextureView());
 	ERR_FAIL_COND(output.is_null());
 	rd->set_resource_name(output, "Combined display LUT");

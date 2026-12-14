@@ -9,14 +9,62 @@ vec4 sample_combined_lut(sampler3D lut, vec3 scene, bool tetrahedral) {
 	vec3 cell = u * max_idx;
 	ivec3 i = min(ivec3(cell), ivec3(n - 2));
 	vec3 f = cell - vec3(i);
-	int hi = f.x >= f.y ? (f.x >= f.z ? 0 : 2) : (f.y >= f.z ? 1 : 2);
-	int lo = f.x < f.y ? (f.x < f.z ? 0 : 2) : (f.y < f.z ? 1 : 2);
-	int mid = 3 - hi - lo;
-	ivec3 b = i, c = i + 1;
-	b[hi]++;
-	c[lo]--;
-	return (1.0 - f[hi]) * texelFetch(lut, i, 0) +
-			(f[hi] - f[mid]) * texelFetch(lut, b, 0) +
-			(f[mid] - f[lo]) * texelFetch(lut, c, 0) +
-			f[lo] * texelFetch(lut, i + 1, 0);
+	// Explicit 6-simplex tetrahedral lookup avoids dynamic vector indexing (OpAccessChain on
+	// Function storage), which Adreno 830 QGLC miscompiles for the f.y > f.x > f.z simplex.
+	vec4 c0 = texelFetch(lut, i, 0);
+	vec4 c3 = texelFetch(lut, i + ivec3(1), 0);
+	ivec3 o1;
+	ivec3 o2;
+	float w0;
+	float w1;
+	float w2;
+	float w3;
+	if (f.x >= f.y) {
+		if (f.y >= f.z) {
+			o1 = ivec3(1, 0, 0);
+			o2 = ivec3(1, 1, 0);
+			w0 = 1.0 - f.x;
+			w1 = f.x - f.y;
+			w2 = f.y - f.z;
+			w3 = f.z;
+		} else if (f.x >= f.z) {
+			o1 = ivec3(1, 0, 0);
+			o2 = ivec3(1, 0, 1);
+			w0 = 1.0 - f.x;
+			w1 = f.x - f.z;
+			w2 = f.z - f.y;
+			w3 = f.y;
+		} else {
+			o1 = ivec3(0, 0, 1);
+			o2 = ivec3(1, 0, 1);
+			w0 = 1.0 - f.z;
+			w1 = f.z - f.x;
+			w2 = f.x - f.y;
+			w3 = f.y;
+		}
+	} else {
+		if (f.z >= f.y) {
+			o1 = ivec3(0, 0, 1);
+			o2 = ivec3(0, 1, 1);
+			w0 = 1.0 - f.z;
+			w1 = f.z - f.y;
+			w2 = f.y - f.x;
+			w3 = f.x;
+		} else if (f.z >= f.x) {
+			o1 = ivec3(0, 1, 0);
+			o2 = ivec3(0, 1, 1);
+			w0 = 1.0 - f.y;
+			w1 = f.y - f.z;
+			w2 = f.z - f.x;
+			w3 = f.x;
+		} else {
+			o1 = ivec3(0, 1, 0);
+			o2 = ivec3(1, 1, 0);
+			w0 = 1.0 - f.y;
+			w1 = f.y - f.x;
+			w2 = f.x - f.z;
+			w3 = f.z;
+		}
+	}
+	return w0 * c0 + w1 * texelFetch(lut, i + o1, 0) + w2 * texelFetch(lut, i + o2, 0) + w3 * c3;
 }

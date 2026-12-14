@@ -553,6 +553,14 @@ void RenderSceneBuffersRD::clear_context(const StringName &p_context) {
 	}
 }
 
+void RenderSceneBuffersRD::clear_texture(const StringName &p_context, const StringName &p_texture_name) {
+	NTKey key(p_context, p_texture_name);
+	if (named_textures.has(key)) {
+		free_named_texture(named_textures[key]);
+		named_textures.erase(key);
+	}
+}
+
 int RenderSceneBuffersRD::allocate_glow_textures(Size2i p_source_size, int p_levels, bool p_physical) {
 	glow_used = true;
 	const RD::DataFormat glow_format = p_physical ? RD::DATA_FORMAT_R16G16B16A16_SFLOAT : get_base_data_format();

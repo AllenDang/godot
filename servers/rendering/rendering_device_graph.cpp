@@ -1237,6 +1237,10 @@ void RenderingDeviceGraph::_run_render_commands(int32_t p_level, const RecordedC
 					driver->command_buffer_begin(r_command_buffer);
 				}
 
+				if (driver_workarounds.avoid_draw_after_compute) {
+					workarounds_state.compute_list_found = true;
+				}
+
 				const RecordedComputeListCommand *compute_list_command = reinterpret_cast<const RecordedComputeListCommand *>(command);
 				driver->command_begin_compute_pass(r_command_buffer);
 				_run_compute_list_command(r_command_buffer, compute_list_command->instruction_data(), compute_list_command->instruction_data_size);
@@ -1249,8 +1253,13 @@ void RenderingDeviceGraph::_run_render_commands(int32_t p_level, const RecordedC
 				}
 
 				const RecordedDrawListCommand *draw_list_command = reinterpret_cast<const RecordedDrawListCommand *>(command);
+				bool should_split = draw_list_command->split_cmd_buffer;
+				if (driver_workarounds.avoid_draw_after_compute && workarounds_state.compute_list_found) {
+					workarounds_state.compute_list_found = false;
+					should_split = true;
+				}
 
-				if (draw_list_command->split_cmd_buffer) {
+				if (should_split) {
 					// Create or reuse a command buffer and finish recording the current one.
 					driver->command_buffer_end(r_command_buffer);
 
@@ -2825,6 +2834,9 @@ void RenderingDeviceGraph::end(bool p_reorder_commands, bool p_full_barriers, RD
 		if (driver_workarounds.avoid_compute_after_draw) {
 			// Reset the state of the workaround.
 			workarounds_state.draw_list_found = false;
+		}
+		if (driver_workarounds.avoid_draw_after_compute) {
+			workarounds_state.compute_list_found = false;
 		}
 
 #if PRINT_DRAW_LIST_STATS

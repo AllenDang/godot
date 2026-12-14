@@ -1,33 +1,34 @@
 #[vertex]
 #version 450
 #VERSION_DEFINES
+
+const uint MAX_HIGHLIGHT_EMITTERS = 16384u;
+
+struct HighlightEmitter {
+	vec4 pos_rad_norm; // xy = center, z = abs_radius, w = normalization
+	vec4 radiance_pad; // rgb = light.rgb * norm
+};
+
 layout(set = 0, binding = 0) uniform sampler2D source;
-layout(set = 0, binding = 1) uniform sampler2D highlights;
+layout(set = 0, binding = 1, std430) readonly buffer EmitterList {
+	HighlightEmitter emitters[];
+} emitter_list;
 layout(location = 0) flat out vec4 emitter; // xy = center, z = abs_radius, w = normalization
 layout(location = 1) flat out vec3 radiance;
 
 void main() {
+	if (uint(gl_InstanceIndex) >= MAX_HIGHLIGHT_EMITTERS) {
+		gl_Position = vec4(0.0, 0.0, 0.0, 1.0);
+		return;
+	}
+	HighlightEmitter e = emitter_list.emitters[gl_InstanceIndex];
+	emitter = e.pos_rad_norm;
+	radiance = e.radiance_pad.rgb;
 	ivec2 size = textureSize(source, 0);
-	ivec2 p = ivec2(gl_InstanceIndex % size.x, gl_InstanceIndex / size.x);
-	vec4 light = texelFetch(highlights, p, 0);
-#ifdef NEAR_HIGHLIGHTS
-	if (light.a >= 0.0) {
-		gl_Position = vec4(0.0, 0.0, 0.0, 1.0);
-		return;
-	}
-	float norm = -light.a;
-#else
-	if (light.a <= 0.0) {
-		gl_Position = vec4(0.0, 0.0, 0.0, 1.0);
-		return;
-	}
-	float norm = light.a;
-#endif
-	float abs_radius = abs(texelFetch(source, p, 0).a);
-	emitter = vec4(vec2(p) + 0.5, abs_radius, norm);
-	radiance = light.rgb * norm;
-	const vec2 corners[6] = vec2[](vec2(-1,-1), vec2(1,-1), vec2(-1,1), vec2(-1,1), vec2(1,-1), vec2(1,1));
-	vec2 pixel = emitter.xy + corners[gl_VertexIndex] * (abs_radius + 1.0);
+	vec2 corner = vec2(
+			(gl_VertexIndex == 1 || gl_VertexIndex >= 4) ? 1.0 : -1.0,
+			(gl_VertexIndex == 2 || gl_VertexIndex == 3 || gl_VertexIndex == 5) ? 1.0 : -1.0);
+	vec2 pixel = emitter.xy + corner * (emitter.z + 1.0);
 	gl_Position = vec4(pixel / vec2(size) * 2.0 - 1.0, 0.0, 1.0);
 }
 

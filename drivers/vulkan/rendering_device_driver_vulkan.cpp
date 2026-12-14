@@ -718,6 +718,18 @@ void RenderingDeviceDriverVulkan::_check_driver_workarounds(const VkPhysicalDevi
 			p_device_properties.driverVersion < VK_MAKE_VERSION(512, 503, 0) &&
 			strstr(p_device_properties.deviceName, "Turnip") == nullptr;
 
+	// Workaround for Qualcomm Adreno 8xx (observed on Adreno 830, driver 512.800.73):
+	// When full-resolution raster passes (Main 3D + TSR + Publish) precede compute work
+	// and a subsequent full-resolution raster pass (TonemapMobile -> RGBA8 render target)
+	// in the same command buffer, Adreno 830 can corrupt an 8x4 macrotile band during GMEM
+	// store. Splitting the command buffer on compute->draw transitions isolates post-compute
+	// rasterization into a fresh command buffer synchronized via semaphore.
+	driver_workarounds.avoid_draw_after_compute =
+			p_device_properties.vendorID == RenderingContextDriver::Vendor::VENDOR_QUALCOMM &&
+			p_device_properties.deviceID >= 0x44000000 && // Adreno 8xx
+			p_device_properties.deviceID < 0x45000000 &&
+			strstr(p_device_properties.deviceName, "Turnip") == nullptr;
+
 	// Don't print pipeline compilation errors on Adreno 660, as they are expected to happen on this device with ubershaders.
 	// Unhandled error cases will still pop up elsewhere in RD. (eg. when attempting to bind an invalid pipeline.)
 	driver_workarounds.dont_print_on_render_pipeline_creation_failure =

@@ -405,6 +405,16 @@ void MobileTAAU::process(const Ref<RenderSceneBuffersRD> &rb, const RenderSceneD
 	if (view->adapter && (view->active_upscaler != fx.upscaler || view->active_profile != fx.profile)) {
 		view->free_data();
 		rb->set_taau_output(StringName());
+		// Free adapter-owned temporal textures so switching between raster TSR/FS and
+		// compute SGSR2/FSR2 at the same resolution recreates textures with matching usage/format.
+		// Preserve reactive, coverage_msaa, and unity which are shared with main pass / histogram.
+		for (const StringName &name : { SNAME("history_0"), SNAME("history_1"), SNAME("prev_depth_vel_0"), SNAME("prev_depth_vel_1"),
+					 SNAME("motion"), SNAME("motion_depth_0"), SNAME("motion_depth_1"), SNAME("mean"), SNAME("sigma"),
+					 SNAME("depth_0"), SNAME("depth_1"), SNAME("resolved"), SNAME("ycocg"), SNAME("activation"),
+					 SNAME("native_input"), SNAME("native_reactive"), SNAME("native_result"), SNAME("native_radiance"),
+					 SNAME("fsr2_radiance") }) {
+			rb->clear_texture(RB_SCOPE_TEMPORAL, name);
+		}
 	}
 	if (!view->adapter) {
 		view->active_upscaler = fx.upscaler;

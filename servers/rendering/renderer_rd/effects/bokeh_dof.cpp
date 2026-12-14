@@ -37,6 +37,7 @@
 #include "servers/rendering/renderer_rd/shaders/effects/bokeh_dof_aaa_coc.glsl.gen.h"
 #include "servers/rendering/renderer_rd/shaders/effects/bokeh_dof_aaa_composite.glsl.gen.h"
 #include "servers/rendering/renderer_rd/shaders/effects/bokeh_dof_aaa_dilate.glsl.gen.h"
+#include "servers/rendering/renderer_rd/shaders/effects/bokeh_dof_aaa_emit.glsl.gen.h"
 #include "servers/rendering/renderer_rd/shaders/effects/bokeh_dof_aaa_gather.glsl.gen.h"
 #include "servers/rendering/renderer_rd/shaders/effects/bokeh_dof_aaa_highlights.glsl.gen.h"
 #include "servers/rendering/renderer_rd/shaders/effects/bokeh_dof_autofocus.glsl.gen.h"
@@ -110,6 +111,53 @@ public:
 	}
 };
 
+class BokehDofScatterView : public RenderBufferCustomDataRD {
+	GDSOFTCLASS(BokehDofScatterView, RenderBufferCustomDataRD);
+
+public:
+	static constexpr uint32_t MAX_EMITTERS = 16384u;
+	Vector<RID> indirect_bufs;
+	Vector<RID> far_emitters;
+	Vector<RID> near_emitters;
+
+	void ensure_views(uint32_t p_views) {
+		if (indirect_bufs.size() == int(p_views)) {
+			return;
+		}
+		free_data();
+		RD *rd = RD::get_singleton();
+		for (uint32_t i = 0; i < p_views; ++i) {
+			indirect_bufs.push_back(rd->storage_buffer_create(8 * sizeof(uint32_t), {}, RD::STORAGE_BUFFER_USAGE_DISPATCH_INDIRECT));
+			far_emitters.push_back(rd->storage_buffer_create(MAX_EMITTERS * 8 * sizeof(float)));
+			near_emitters.push_back(rd->storage_buffer_create(MAX_EMITTERS * 8 * sizeof(float)));
+		}
+	}
+
+	void configure(RenderSceneBuffersRD *) override { free_data(); }
+	void free_data() override {
+		RD *rd = RD::get_singleton();
+		for (RID id : indirect_bufs) {
+			if (id.is_valid()) {
+				rd->free_rid(id);
+			}
+		}
+		for (RID id : far_emitters) {
+			if (id.is_valid()) {
+				rd->free_rid(id);
+			}
+		}
+		for (RID id : near_emitters) {
+			if (id.is_valid()) {
+				rd->free_rid(id);
+			}
+		}
+		indirect_bufs.clear();
+		far_emitters.clear();
+		near_emitters.clear();
+	}
+	~BokehDofScatterView() override { free_data(); }
+};
+
 } // namespace RendererRD
 
 struct BokehDOF::Diaphragm {
@@ -120,6 +168,7 @@ struct BokehDOF::Diaphragm {
 	BokehDofAaaHighlightsShaderRD highlights;
 	BokehDofAaaCompositeShaderRD composite;
 	BokehDofAutofocusShaderRD autofocus;
+	BokehDofAaaEmitShaderRD emit;
 	ShaderRD *programs[5] = { &coc, &dilate, &gather, &highlights, &composite };
 	RID versions[5];
 	RID shaders[PASS_COUNT];
@@ -127,6 +176,9 @@ struct BokehDOF::Diaphragm {
 	RID autofocus_version;
 	RID autofocus_shader;
 	RID autofocus_pipeline;
+	RID emit_version;
+	RID emit_shader;
+	RID emit_pipeline;
 
 	Diaphragm() {
 		coc.initialize({ "", "#define PREFILTER" });
@@ -138,6 +190,10 @@ struct BokehDOF::Diaphragm {
 		autofocus_version = autofocus.version_create();
 		autofocus_shader = autofocus.version_get_shader(autofocus_version, 0);
 		autofocus_pipeline = RD::get_singleton()->compute_pipeline_create(autofocus_shader);
+		emit.initialize(Vector<String>{ "" });
+		emit_version = emit.version_create();
+		emit_shader = emit.version_get_shader(emit_version, 0);
+		emit_pipeline = RD::get_singleton()->compute_pipeline_create(emit_shader);
 		int pass = 0;
 		for (int i = 0; i < 5; ++i) {
 			ShaderRD *program = programs[i];
@@ -168,6 +224,15 @@ struct BokehDOF::Diaphragm {
 	}
 
 	~Diaphragm() {
+		for (auto &pipe : pipelines) {
+			pipe.clear();
+		}
+		if (emit_pipeline.is_valid()) {
+			RD::get_singleton()->free_rid(emit_pipeline);
+		}
+		if (emit_version.is_valid()) {
+			emit.version_free(emit_version);
+		}
 		if (autofocus_pipeline.is_valid()) {
 			RD::get_singleton()->free_rid(autofocus_pipeline);
 		}
@@ -661,6 +726,16 @@ void BokehDOF::bokeh_dof_aaa(const RenderDataRD *p_data, bool p_back_depth, bool
 			af->active = false;
 		}
 	}
+	Ref<BokehDofScatterView> scatter_view;
+	if (rb->has_custom_data(SNAME("bokeh_dof_scatter"))) {
+		scatter_view = rb->get_custom_data(SNAME("bokeh_dof_scatter"));
+	}
+	if (scatter_view.is_null()) {
+		scatter_view.instantiate();
+		rb->set_custom_data(SNAME("bokeh_dof_scatter"), scatter_view);
+	}
+	scatter_view->ensure_views(rb->get_view_count());
+
 	for (uint32_t eye = 0; eye < rb->get_view_count(); ++eye) {
 		push.near_z = p_data->scene_data->view_projection[eye].get_z_near();
 		push.far_z = p_data->scene_data->view_projection[eye].get_z_far();
@@ -681,6 +756,9 @@ void BokehDOF::bokeh_dof_aaa(const RenderDataRD *p_data, bool p_back_depth, bool
 		const RID fg = target(SNAME("fg_gather"), half);
 		const RID bg_fill = target(SNAME("bg_fill"), half);
 		const RID fg_fill = target(SNAME("fg_fill"), half);
+		const RID indirect_buf = scatter_view->indirect_bufs[eye];
+		const RID far_buf = scatter_view->far_emitters[eye];
+		const RID near_buf = scatter_view->near_emitters[eye];
 
 		auto draw = [&](Pass pass, RID fb, const auto &...inputs) {
 			const bool scatter = pass == Pass::HIGHLIGHTS || pass == Pass::HIGHLIGHTS_NEAR;
@@ -692,11 +770,30 @@ void BokehDOF::bokeh_dof_aaa(const RenderDataRD *p_data, bool p_back_depth, bool
 			if (pass == Pass::COC || pass == Pass::PREFILTER || pass == Pass::GATHER || scatter) {
 				rd->draw_list_set_push_constant(list, &push, sizeof(push));
 			}
-			rd->draw_list_draw(list, false, scatter ? half.x * half.y : 1, scatter ? 6 : 3);
+			if (scatter) {
+				rd->draw_list_draw_indirect(list, false, indirect_buf, pass == Pass::HIGHLIGHTS_NEAR ? 16u : 0u, 1u, 16u);
+			} else {
+				rd->draw_list_draw(list, false, 1, 3);
+			}
 			rd->draw_list_end();
 		};
 		draw(Pass::COC, fbs->get_cache(coc), sample(0, depth), sample(1, autofocus_tex));
 		draw(Pass::PREFILTER, fbs->get_cache(source, highlights), sample(0, color), sample(1, coc));
+		{
+			const uint32_t init_args[8] = { 6u, 0u, 0u, 0u, 6u, 0u, 0u, 0u };
+			rd->buffer_update(indirect_buf, 0, sizeof(init_args), init_args);
+			RID emit_set = sets->get_cache(diaphragm->emit_shader, 0,
+					sample(0, source),
+					sample(1, highlights),
+					RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 2, indirect_buf),
+					RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 3, far_buf),
+					RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 4, near_buf));
+			RD::ComputeListID emit_cl = rd->compute_list_begin();
+			rd->compute_list_bind_compute_pipeline(emit_cl, diaphragm->emit_pipeline);
+			rd->compute_list_bind_uniform_set(emit_cl, emit_set, 0);
+			rd->compute_list_dispatch(emit_cl, (half.x + 7) / 8, (half.y + 7) / 8, 1);
+			rd->compute_list_end();
+		}
 		draw(Pass::TILE_MIN, fbs->get_cache(tile), sample(0, source));
 		draw(Pass::DILATE, fbs->get_cache(dilated), sample(0, tile));
 		if (lens.max_coc_px > 32.0f) {
@@ -705,8 +802,8 @@ void BokehDOF::bokeh_dof_aaa(const RenderDataRD *p_data, bool p_back_depth, bool
 			draw(Pass::DILATE, fbs->get_cache(dilated), sample(0, tile));
 		}
 		draw(Pass::GATHER, fbs->get_cache(bg, fg), sample(0, source), sample(1, dilated), sample(2, highlights));
-		draw(Pass::HIGHLIGHTS, fbs->get_cache(bg), sample(0, source), sample(1, highlights));
-		draw(Pass::HIGHLIGHTS_NEAR, fbs->get_cache(fg), sample(0, source), sample(1, highlights));
+		draw(Pass::HIGHLIGHTS, fbs->get_cache(bg), sample(0, source), RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 1, far_buf));
+		draw(Pass::HIGHLIGHTS_NEAR, fbs->get_cache(fg), sample(0, source), RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 1, near_buf));
 		draw(Pass::FLOOD_FILL, fbs->get_cache(bg_fill, fg_fill), sample(0, bg), sample(1, fg));
 		draw(Pass::COMPOSITE, fbs->get_cache(color), sample(0, bg_fill, true), sample(1, fg_fill, true), sample(2, coc));
 	}

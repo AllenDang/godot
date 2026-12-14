@@ -55,16 +55,41 @@ float peak(vec3 c) {
 	return max(c.r, max(c.g, c.b));
 }
 
-// Integrate the actual discrete footprint once per isolated emitter. A
-// normalized gather preserves DC but can miss a single bright texel entirely.
+// Constant-time polar quadrature of the diaphragm footprint (12 angles x 4 interior + 3 rim).
+// Replaces O(r^2) 2D grid summation (~961 atan/cos calls at max_coc) while staying accurate across
+// blades, curvature, cat's-eye vignetting, and spherical aberration.
 float inverse_area(float radius, vec2 field) {
-	int extent = int(ceil(radius + 0.75));
+	const int NA = 12;
+	const float dtheta = TAU / float(NA);
+	vec2 ce_shift = field * params.cats_eye;
+	bool use_ce = params.cats_eye > 1e-4;
+	float inv_r = 1.0 / max(radius, 1e-4);
 	float area = 0.0;
-	for (int y = -extent; y <= extent; ++y) {
-		for (int x = -extent; x <= extent; ++x) {
-			area += footprint(vec2(x, y), radius, field);
+	for (int ka = 0; ka < NA; ++ka) {
+		float theta = dtheta * (float(ka) + 0.5);
+		vec2 dir = vec2(cos(theta), sin(theta));
+		float edge = radius * aperture_scale(theta);
+		float inv_edge = 1.0 / max(edge, 1e-4);
+		float r_in = max(edge - 0.75, 0.0);
+		float dr_in = r_in * 0.25;
+		float ray = 0.0;
+		for (int kr = 0; kr < 4; ++kr) {
+			float r = (float(kr) + 0.5) * dr_in;
+			float m = use_ce ? (1.0 - smoothstep(0.92, 1.04, length(dir * (r * inv_r) - ce_shift))) : 1.0;
+			ray += r * m * bokeh_spherical_weight(r * inv_edge, params.spherical_aberration) * dr_in;
 		}
+		float dr_rim = (edge + 0.75 - r_in) * (1.0 / 3.0);
+		for (int kr = 0; kr < 3; ++kr) {
+			float r = r_in + (float(kr) + 0.5) * dr_rim;
+			float m = 1.0 - smoothstep(edge - 0.75, edge + 0.75, r);
+			if (use_ce) {
+				m *= 1.0 - smoothstep(0.92, 1.04, length(dir * (r * inv_r) - ce_shift));
+			}
+			ray += r * m * bokeh_spherical_weight(min(r * inv_edge, 1.0), params.spherical_aberration) * dr_rim;
+		}
+		area += ray;
 	}
+	area *= dtheta;
 	return area >= 0.01 ? 1.0 / area : 0.0;
 }
 

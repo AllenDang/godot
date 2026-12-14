@@ -250,6 +250,7 @@ public:
 	Size2i get_texture_slice_size(const StringName &p_context, const StringName &p_texture_name, const uint32_t p_mipmap);
 
 	void clear_context(const StringName &p_context);
+	void clear_texture(const StringName &p_context, const StringName &p_texture_name);
 
 	// Allocate shared buffers
 	void allocate_blur_textures();

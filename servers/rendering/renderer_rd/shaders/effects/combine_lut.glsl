@@ -155,10 +155,16 @@ vec3 transform(vec3 c) {
 	const vec3 luma = working_acescg ? AP1_LUMA : vec3(.2126, .7152, .0722);
 	if (cmd.scene_grading != 0u) {
 		// Bradford XYZ cone responses composed with Rec.709 -> XYZ or AP1 -> XYZ.
+		// Keep both matrices compile-time constant (avoid ternary mat3 + inverse, which re-spirv + Adreno QGLC rejects).
 		const mat3 rec709_lms = mat3(.422725,.055699,.021383, .491346,.961535,.087642, .027358,.023183,.980509);
 		const mat3 ap1_lms = mat3(.656110,-.030833,.001508, .294155,1.059301,-.039769, -.008835,.011950,1.127795);
-		mat3 rgb_lms = working_acescg ? ap1_lms : rec709_lms;
-		if (any(notEqual(params.lms_scale, vec3(1.0)))) c = max(inverse(rgb_lms) * (params.lms_scale * (rgb_lms * c)), vec3(0.0));
+		if (any(notEqual(params.lms_scale, vec3(1.0)))) {
+			if (working_acescg) {
+				c = max(inverse(ap1_lms) * (params.lms_scale * (ap1_lms * c)), vec3(0.0));
+			} else {
+				c = max(inverse(rec709_lms) * (params.lms_scale * (rec709_lms * c)), vec3(0.0));
+			}
+		}
 		if (any(notEqual(params.cdl_slope.rgb, vec3(1.0))) ||
 				any(notEqual(params.cdl_offset.rgb, vec3(0.0))) ||
 				any(notEqual(params.cdl_power.rgb, vec3(1.0)))) {

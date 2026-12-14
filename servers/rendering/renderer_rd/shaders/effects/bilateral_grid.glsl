@@ -20,8 +20,8 @@ void main() {
 layout(local_size_x=4,local_size_y=4,local_size_z=4) in;
 layout(set=0,binding=0) uniform sampler3D src;
 void main() {
-	ivec3 p=ivec3(gl_GlobalInvocationID), dir=ivec3(0);
-	dir[settings.axis]=1;
+	ivec3 p = ivec3(gl_GlobalInvocationID);
+	ivec3 dir = ivec3(int(settings.axis == 0), int(settings.axis == 1), int(settings.axis == 2));
 	vec2 sum=vec2(0);
 	if (settings.axis == 2) {
 		// Edge-preserving range kernel (~0.90 EV bin spacing over [-14, +14] EV).
