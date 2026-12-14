@@ -90,18 +90,23 @@ vec4 water_trace(vec3 surface, vec3 bias, vec3 direction, float roughness, int s
 	float pixels = length(span * vec2(size));
 	if (pixels < 1.0) return vec4(0.0);
 	vec2 safe_span = mix(span, vec2(1e-7), lessThan(abs(span), vec2(1e-7)));
-	float t = 1.0 / pixels;
+	vec2 inv_safe_span = 1.0 / safe_span;
+	float inv_pixels = 1.0 / pixels;
+	bool ortho = params.proj[3][3] > 0.5;
+	float inv_oz = ortho ? origin.z : (1.0 / origin.z);
+	float inv_ez = ortho ? end.z : (1.0 / end.z);
+	float t = inv_pixels;
 	int mip = min(1, levels - 1);
 	for (int i = 0; i < steps && t < 1.0; ++i) {
 		vec2 uv = start_uv + span * t;
 		if (any(lessThanEqual(uv, vec2(0.0))) || any(greaterThanEqual(uv, vec2(1.0)))) break;
-		vec2 extent = vec2(textureSize(water_hiz, mip));
+		vec2 extent = vec2(max(size >> mip, ivec2(1)));
 		vec2 cell = floor(uv * extent);
-		vec2 next = ((cell + step(vec2(0.0), safe_span)) / extent - uv) / safe_span;
-		float exit_t = min(1.0, t + max(0.0, min(next.x, next.y)) + 0.02 / pixels);
+		vec2 next = ((cell + step(vec2(0.0), safe_span)) / extent - uv) * inv_safe_span;
+		float exit_t = min(1.0, t + max(0.0, min(next.x, next.y)) + 0.02 * inv_pixels);
 		vec2 tt = vec2(t, exit_t);
-		vec2 depth = params.proj[3][3] > 0.5 ? -mix(vec2(origin.z), vec2(end.z), tt)
-				: -1.0 / mix(vec2(1.0 / origin.z), vec2(1.0 / end.z), tt);
+		vec2 depth = ortho ? -mix(vec2(inv_oz), vec2(inv_ez), tt)
+				: -1.0 / mix(vec2(inv_oz), vec2(inv_ez), tt);
 		float z = texelFetch(water_hiz, ivec2(cell), mip).r;
 		if (max(depth.x, depth.y) >= z && mip > 0) {
 			--mip;
@@ -111,16 +116,16 @@ vec4 water_trace(vec3 surface, vec3 bias, vec3 direction, float roughness, int s
 		float thickness = clamp(z * 0.065, 0.20, 2.8);
 		if (max(depth.x, depth.y) >= z && error < thickness) {
 			// Refine the interval in perspective-correct water_dir distance.
-			float lo = t, hi = max(t, exit_t - 0.021 / pixels);
+			float lo = t, hi = max(t, exit_t - 0.021 * inv_pixels);
 			for (int b = 0; b < 3; b++) {
 				float mid = (lo + hi) * 0.5;
-				float d = params.proj[3][3] > 0.5 ? -mix(origin.z, end.z, mid) : -1.0 / mix(1.0 / origin.z, 1.0 / end.z, mid);
+				float d = ortho ? -mix(inv_oz, inv_ez, mid) : -1.0 / mix(inv_oz, inv_ez, mid);
 				float scene_z = textureLod(water_hiz, start_uv + span * mid, 0.0).r;
 				if (depth.y >= depth.x ? d >= scene_z : d <= scene_z) hi = mid;
 				else lo = mid;
 			}
 			uv = start_uv + span * hi;
-			float travel = ray_length * (params.proj[3][3] > 0.5 ? hi : hi * origin.z / mix(end.z, origin.z, hi));
+			float travel = ray_length * (ortho ? hi : hi * origin.z / mix(end.z, origin.z, hi));
 			hit_dist = length(bias + direction * travel);
 			vec2 edge = min(uv, 1.0 - uv);
 			float confidence = smoothstep(0.0, 0.07, min(edge.x, edge.y)) * (1.0 - smoothstep(0.0, thickness, error));
@@ -248,7 +253,9 @@ vec3 water_hardware_hit(vec3 origin, vec3 water_dir, float roughness, out float 
 	float r = clamp(material.albedo_roughness.w, 0.16, 1.0);
 	vec3 f0 = mix(vec3(0.04), base, metal);
 	float nv = max(dot(normal, -water_dir), 0.001);
-	vec3 fresnel = mix(f0, vec3(1.0), pow(1.0 - min(nv, 1.0), 5.0));
+	float onv = 1.0 - min(nv, 1.0);
+	float onv2 = onv * onv;
+	vec3 fresnel = mix(f0, vec3(1.0), onv2 * onv2 * onv);
 	vec3 specular = fresnel * (hemi + indirect) * (1.0 - 0.55 * r);
 	vec3 irradiance = hemi + indirect;
 	if (scene_data_block.data.directional_light_count > 0u) {
@@ -260,10 +267,13 @@ vec3 water_hardware_hit(vec3 origin, vec3 water_dir, float roughness, out float 
 		vec3 h = v + sun.direction;
 		h *= inversesqrt(max(dot(h,h), 1e-6));
 		float nh = clamp(dot(n,h),0.0,1.0);
-		float a2 = pow(r, 4.0);
+		float r2 = r * r;
+		float a2 = r2 * r2;
 		float d = 1.0 + (a2 - 1.0) * nh * nh;
-		float vis = 0.5 / max(mix(2.0 * nl * nv, nl + nv, r*r), 0.001);
-		vec3 f = mix(f0, vec3(1.0), pow(1.0 - clamp(dot(v,h),0.0,1.0), 5.0));
+		float vis = 0.5 / max(mix(2.0 * nl * nv, nl + nv, r2), 0.001);
+		float ovh = 1.0 - clamp(dot(v, h), 0.0, 1.0);
+		float ovh2 = ovh * ovh;
+		vec3 f = mix(f0, vec3(1.0), ovh2 * ovh2 * ovh);
 		specular += flux * f * min(4.0, nl * vis * a2 / (3.14159265 * d*d));
 	}
 	vec3 diffuse = base * (1.0 - metal) * (1.0 - fresnel) * irradiance;
