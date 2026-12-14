@@ -4,6 +4,7 @@ struct CameraWaterTransport {
 	vec3 transmittance;
 	vec3 inscatter;
 	float coverage;
+	float water_d;
 };
 
 CameraWaterTransport camera_water_transport_for(vec3 vertex, bool receive_air_fog) {
@@ -45,16 +46,32 @@ CameraWaterTransport camera_water_transport_for(vec3 vertex, bool receive_air_fo
 				ange_unified.water_extinction.rgb, scene_data.time, ange_unified.water_ray_controls.xy)
 				* scene_data.emissive_exposure_normalization;
 	}
-	medium.coverage = camera_water_coverage(d);
+	medium.coverage = water_view_fully_submerged(ange_unified.waterline, ange_unified.water_near_profile, ange_unified.water_profile_control.x)
+			? 1.0
+			: camera_water_coverage(d);
+	medium.water_d = d;
 	return medium;
 }
 vec3 camera_water_color(vec3 lit, CameraWaterTransport medium) {
 	return lit * medium.transmittance + medium.inscatter;
 }
 
+vec3 camera_water_lens_with_d(vec3 lit, float d) {
+	float fade = ange_unified.water_reflection_params.w;
+	if (ange_unified.water_extinction.w == 0.0 && fade <= 0.0) return lit;
+	if (!water_lens_needed(ange_unified.waterline, ange_unified.water_near_profile, ange_unified.water_profile_control.x, fade)) {
+		return max(vec3(0.0), lit);
+	}
+	vec2 uv = gl_FragCoord.xy * scene_data.screen_pixel_size;
+	return water_lens(lit, uv, d, fade);
+}
+
 vec3 camera_water_lens(vec3 lit) {
 	float fade = ange_unified.water_reflection_params.w;
 	if (ange_unified.water_extinction.w == 0.0 && fade <= 0.0) return lit;
+	if (!water_lens_needed(ange_unified.waterline, ange_unified.water_near_profile, ange_unified.water_profile_control.x, fade)) {
+		return max(vec3(0.0), lit);
+	}
 	float time = ange_unified.water_ray_controls.y > .5 ? 0. : scene_data.time;
 	vec2 uv = gl_FragCoord.xy * scene_data.screen_pixel_size;
 	float d = wave_water_distance(ange_unified.waterline,uv,time,ange_unified.water_near_profile,ange_unified.water_profile_control.x);

@@ -11,17 +11,57 @@ float wave_water_distance(vec4 corners, vec2 uv, float time, vec4 profile[8], fl
 	return d + .002 * sin(uv.x*37.0 + time*3.2) * (1.0-smoothstep(.0,.016,abs(d)));
 }
 
+// Draw-call uniform conservative [d_lo, d_hi] across the entire viewport.
+vec2 water_view_distance_bounds(vec4 corners, vec4 profile[8], float valid) {
+	float c_min = min(min(corners.x, corners.y), min(corners.z, corners.w));
+	float c_max = max(max(corners.x, corners.y), max(corners.z, corners.w));
+	if (valid < 0.5) {
+		return vec2(c_min, c_max);
+	}
+	vec4 p_lo4 = min(min(min(profile[0], profile[1]), min(profile[2], profile[3])),
+			min(min(profile[4], profile[5]), min(profile[6], profile[7])));
+	vec4 p_hi4 = max(max(max(profile[0], profile[1]), max(profile[2], profile[3])),
+			max(max(profile[4], profile[5]), max(profile[6], profile[7])));
+	float p_min = min(min(p_lo4.x, p_lo4.y), min(p_lo4.z, p_lo4.w));
+	float p_max = max(max(p_hi4.x, p_hi4.y), max(p_hi4.z, p_hi4.w));
+	return vec2(c_min + p_min - 0.005, c_max + p_max + 0.005);
+}
+
+bool water_lens_needed(vec4 corners, vec4 profile[8], float valid, float fade) {
+	if (fade > 0.0) return true;
+	vec2 b = water_view_distance_bounds(corners, profile, valid);
+	float margin = max(0.05, 0.25 * (b.y - b.x));
+	return b.y >= -margin && b.x <= margin;
+}
+
+bool water_view_fully_submerged(vec4 corners, vec4 profile[8], float valid) {
+	vec2 b = water_view_distance_bounds(corners, profile, valid);
+	float margin = max(0.05, 0.25 * (b.y - b.x));
+	return b.y < -margin;
+}
+
 #ifndef WATER_RAY_COMPUTE
 // Bilateral reconstruction in screen XY and distance to the water/air interface.
 // Interpolate the cumulative integral in metres, truncated by this fragment's depth.
 vec3 water_path_light(texture2DArray volume, vec2 uv, float path, float exit_depth) {
+	float q = sqrt(clamp(path / max(exit_depth,.001),0.,1.))*4.;
+	int k = min(int(q),3);
+	// Smooth underwater interior fast path: when all 4 quarter-res taps are wet and agree
+	// with exit_depth within 5% of the bilateral range (weight >= 0.9975), hardware bilinear
+	// matches the 4-tap bilateral sum while replacing 8 texelFetches with 1 gather + 1-2 textureLods.
+	vec4 ga = textureGather(sampler2DArray(volume, SAMPLER_LINEAR_CLAMP), vec3(uv, float(k)), 3);
+	float range_tol = 0.05 * (0.12 + 0.06 * exit_depth);
+	if (all(greaterThan(ga, vec4(0.0))) && all(lessThan(abs(ga - exit_depth), vec4(range_tol)))) {
+		vec3 hi_rgb = textureLod(sampler2DArray(volume, SAMPLER_LINEAR_CLAMP), vec3(uv, float(k)), 0.0).rgb;
+		vec3 lo_rgb = (k == 0) ? vec3(0.0) : textureLod(sampler2DArray(volume, SAMPLER_LINEAR_CLAMP), vec3(uv, float(k - 1)), 0.0).rgb;
+		float fraction = (16.0 * path / max(exit_depth, 0.001) - float(k * k)) / float(2 * k + 1);
+		return mix(lo_rgb, hi_rgb, clamp(fraction, 0.0, 1.0));
+	}
 	ivec2 size = textureSize(sampler2DArray(volume,SAMPLER_LINEAR_CLAMP), 0).xy;
 	vec2 pixel = uv * vec2(size) - .5;
 	vec2 f = fract(pixel);
 	vec3 sum = vec3(0);
 	float weight = 0.;
-	float q = sqrt(clamp(path / max(exit_depth,.001),0.,1.))*4.;
-	int k = min(int(q),3);
 	for (int i=0;i<4;++i) {
 		ivec2 offset = ivec2(i & 1, i >> 1);
 		ivec2 tap = clamp(ivec2(floor(pixel))+offset,ivec2(0),size-1);

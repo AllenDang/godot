@@ -22,13 +22,14 @@ vec2 water_receiver_heights(vec2 xz) {
 	vec4 bounds = ange_unified.water_height_grid_bounds;
 	vec2 uv = (xz - bounds.xy) * bounds.z;
 	if (bounds.w > 0.5 && all(greaterThanEqual(uv, vec2(0.0))) && all(lessThan(uv, vec2(1.0)))) {
-		vec2 f = fract(uv * vec2(textureSize(sampler2D(water_height_grid, SAMPLER_LINEAR_CLAMP), 0)) - 0.5);
 		vec4 y = textureGather(sampler2D(water_height_grid, SAMPLER_LINEAR_CLAMP), uv, 0);
+		if (all(lessThanEqual(y, vec4(-1e4)))) return vec2(-65504.0);
 		vec4 top = textureGather(sampler2D(water_height_grid, SAMPLER_LINEAR_CLAMP), uv, 1);
-		vec4 weights = vec4(1.0 - f.x, f.x, f.x, 1.0 - f.x) * vec4(f.y, f.y, 1.0 - f.y, 1.0 - f.y);
-		weights *= vec4(greaterThan(y, vec4(-1e4)));
-		float total = dot(weights, vec4(1.0));
-		if (total > 0.0) return vec2(dot(weights, y), dot(weights, top)) / total;
+		hvec2 f = hvec2(fract(uv * vec2(textureSize(sampler2D(water_height_grid, SAMPLER_LINEAR_CLAMP), 0)) - 0.5));
+		hvec4 weights = hvec4(half(1.0) - f.x, f.x, f.x, half(1.0) - f.x) * hvec4(f.y, f.y, half(1.0) - f.y, half(1.0) - f.y);
+		weights *= hvec4(greaterThan(y, vec4(-1e4)));
+		half total = dot(weights, hvec4(1.0));
+		if (total > half(0.0)) return vec2(dot(vec4(weights), y), dot(vec4(weights), top)) / float(total);
 	} else if (ange_unified.water_extinction.w != 0.0) {
 		return vec2(ange_unified.water_scatter.w);
 	}
@@ -102,7 +103,7 @@ vec3 water_receiver_sun(vec3 world, float surface, vec3 sun) {
 			* clamp(log2(max(depth, 0.5) / 0.9), 0.0, 3.0);
 	hvec3 caustic = hvec3(half(textureLod(sampler2D(water_caustics_map, SAMPLER_LINEAR_WITH_MIPMAPS_REPEAT), uv, lod).r));
 	if (ange_water_caustic_chroma_enabled() && cp.y > 0.0) {
-		vec2 delta = sun.xz / max(length(sun.xz), 0.01) * (cp.y * clamp(depth, 0.15, 2.2)) / vec2(textureSize(sampler2D(water_caustics_map, SAMPLER_LINEAR_WITH_MIPMAPS_REPEAT), 0));
+		vec2 delta = (sun.xz * inversesqrt(max(dot(sun.xz, sun.xz), 1e-4))) * (cp.y * clamp(depth, 0.15, 2.2)) / vec2(textureSize(sampler2D(water_caustics_map, SAMPLER_LINEAR_WITH_MIPMAPS_REPEAT), 0));
 		caustic.r = half(textureLod(sampler2D(water_caustics_map, SAMPLER_LINEAR_WITH_MIPMAPS_REPEAT), uv + delta, lod).r);
 		caustic.b = half(textureLod(sampler2D(water_caustics_map, SAMPLER_LINEAR_WITH_MIPMAPS_REPEAT), uv - delta, lod).r);
 	}

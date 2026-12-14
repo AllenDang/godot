@@ -141,13 +141,14 @@ vec3 water_underside(vec3 vertex, vec3 wave_n) {
 	if ((draw_call.uv_offset_or_receiver_slot & 3u) != 0u && dot(up,bounce) < 0.0) {
 		// Only accept reflected opaque receivers inside the water column.
 		// Probe a bounded segment, never project through the eye plane.
+		vec2 depth_size = vec2(textureSize(sampler2D(water_opaque_depth,SAMPLER_NEAREST_CLAMP),0));
 		for (int i=1; i<=6; ++i) {
 			vec3 q = vertex + bounce * (0.17 * float(i*i));
 			if (q.z >= -0.01) break;
 			vec2 st = water_project(q);
 			vec2 edge = min(st,1.0-st);
 			if (min(edge.x,edge.y) <= .001) break;
-			ivec2 pixel = ivec2(st * vec2(textureSize(sampler2D(water_opaque_depth,SAMPLER_NEAREST_CLAMP),0)));
+			ivec2 pixel = ivec2(st * depth_size);
 			float z = texelFetch(sampler2D(water_opaque_depth,SAMPLER_NEAREST_CLAMP),pixel,0).r;
 			if (z <= 0.0) continue;
 			vec4 p = inv_projection_matrix * vec4(st*2.0-1.0,z,1.0);

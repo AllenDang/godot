@@ -1045,8 +1045,10 @@ void main() {
 	vec3 lit_radiance = ambient_light + direct_lit * direct_ao + indirect_specular_light;
 
 	// 4. Unified Single-Pass Height Fog & Aerial Perspective Transport:
+	bool full_underwater = (tile_view_features & TILE_CAMERA_WATER) != 0u && ange_unified.water_extinction.w != 0.0
+			&& water_view_fully_submerged(ange_unified.waterline, ange_unified.water_near_profile, ange_unified.water_profile_control.x);
 	vec3 out_rgb = lit_radiance / float(sc_luminance_multiplier());
-	if ((flags & ANGE_GBUF_FLAG_FOG_DISABLED) == 0u) {
+	if ((flags & ANGE_GBUF_FLAG_FOG_DISABLED) == 0u && !full_underwater) {
 #ifdef TILE_NATIVE_FOG
 		vec4 native_hfog = vec4(0.0, 0.0, 0.0, 1.0);
 		bool use_native_hfog = false;
@@ -1100,9 +1102,12 @@ void main() {
 	if ((tile_view_features & TILE_CAMERA_WATER) != 0u) {
 		if (ange_unified.water_extinction.w != 0.) {
 			CameraWaterTransport w = camera_water_transport_for(vertex, (flags & ANGE_GBUF_FLAG_FOG_DISABLED) == 0u);
-			out_rgb = mix(out_rgb, camera_water_color(lit_radiance, w) / float(sc_luminance_multiplier()), w.coverage);
+			vec3 wet_rgb = camera_water_color(lit_radiance, w) / float(sc_luminance_multiplier());
+			out_rgb = full_underwater ? wet_rgb : mix(out_rgb, wet_rgb, w.coverage);
+			out_rgb = camera_water_lens_with_d(out_rgb, w.water_d);
+		} else {
+			out_rgb = camera_water_lens(out_rgb);
 		}
-		out_rgb = camera_water_lens(out_rgb);
 	}
 	frag_lighting = vec4(clamp(out_rgb, vec3(0.0), vec3(65000.0)), 0.0);
 }
