@@ -105,6 +105,9 @@ public:
 	virtual void free_buffer(MetalBuffer &p_buffer) = 0;
 	virtual void free_texture(MetalTexture &p_texture) = 0;
 
+	virtual MTL::Heap *create_aliasing_heap(uint64_t p_size, bool p_hazard_tracked) = 0;
+	virtual void free_aliasing_heap(MTL::Heap *p_heap) = 0;
+
 	/// Appends all live heaps to r_heaps and returns the generation the
 	/// snapshot corresponds to. The generation increments whenever a heap is
 	/// created or destroyed; callers cache their heap arrays against it.
@@ -130,6 +133,8 @@ public:
 	MetalTexture new_texture(const MTL::TextureDescriptor *p_desc) override;
 	void free_buffer(MetalBuffer &p_buffer) override;
 	void free_texture(MetalTexture &p_texture) override;
+	MTL::Heap *create_aliasing_heap(uint64_t p_size, bool p_hazard_tracked) override;
+	void free_aliasing_heap(MTL::Heap *p_heap) override;
 	uint64_t get_heaps(LocalVector<MTL::Heap *> &r_heaps) override;
 	uint64_t get_heap_generation() const override;
 #ifdef DEBUG_ENABLED
@@ -210,6 +215,8 @@ public:
 	MetalTexture new_texture(const MTL::TextureDescriptor *p_desc) override;
 	void free_buffer(MetalBuffer &p_buffer) override;
 	void free_texture(MetalTexture &p_texture) override;
+	MTL::Heap *create_aliasing_heap(uint64_t p_size, bool p_hazard_tracked) override;
+	void free_aliasing_heap(MTL::Heap *p_heap) override;
 	uint64_t get_heaps(LocalVector<MTL::Heap *> &r_heaps) override;
 	uint64_t get_heap_generation() const override;
 #ifdef DEBUG_ENABLED

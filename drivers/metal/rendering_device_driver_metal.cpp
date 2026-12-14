@@ -441,6 +441,120 @@ RDD::TextureID RenderingDeviceDriverMetal::texture_create(const TextureFormat &p
 	return TextureID(tex_info);
 }
 
+NS::SharedPtr<MTL::TextureDescriptor> RenderingDeviceDriverMetal::_build_aliased_texture_descriptor(const TextureFormat &p_format, const TextureView &p_view) const {
+	if (!p_format.shareable_formats.is_empty() || (p_format.usage_bits & (TEXTURE_USAGE_CPU_READ_BIT | TEXTURE_USAGE_TRANSIENT_BIT | TEXTURE_USAGE_VRS_ATTACHMENT_BIT))) {
+		return NS::SharedPtr<MTL::TextureDescriptor>();
+	}
+	NS::SharedPtr<MTL::TextureDescriptor> desc = NS::TransferPtr(MTL::TextureDescriptor::alloc()->init());
+	desc->setTextureType(TEXTURE_TYPE[p_format.texture_type]);
+	PixelFormats &formats = *pixel_formats;
+	desc->setPixelFormat((MTL::PixelFormat)formats.getMTLPixelFormat(p_format.format));
+	MTLFmtCaps format_caps = formats.getCapabilities(desc->pixelFormat());
+	desc->setWidth(p_format.width);
+	desc->setHeight(p_format.height);
+	desc->setDepth(p_format.depth);
+	desc->setMipmapLevelCount(p_format.mipmaps);
+	if (p_format.texture_type == TEXTURE_TYPE_1D_ARRAY || p_format.texture_type == TEXTURE_TYPE_2D_ARRAY) {
+		desc->setArrayLength(p_format.array_layers);
+	} else if (p_format.texture_type == TEXTURE_TYPE_CUBE_ARRAY) {
+		desc->setArrayLength(p_format.array_layers / 6);
+	}
+	if (p_format.samples > TEXTURE_SAMPLES_1) {
+		return NS::SharedPtr<MTL::TextureDescriptor>();
+	}
+	MTL::ResourceOptions options = base_hazard_tracking | MTL::ResourceCPUCacheModeDefaultCache | MTL::ResourceStorageModePrivate;
+	desc->setResourceOptions(options);
+
+	MTL::TextureUsage usage = MTL::TextureUsageUnknown;
+	if (p_format.usage_bits & TEXTURE_USAGE_SAMPLING_BIT) {
+		usage |= MTL::TextureUsageShaderRead;
+	}
+	if (p_format.usage_bits & TEXTURE_USAGE_STORAGE_BIT) {
+		usage |= MTL::TextureUsageShaderWrite;
+	}
+	bool can_be_attachment = flags::any(format_caps, (kMTLFmtCapsColorAtt | kMTLFmtCapsDSAtt));
+	if (flags::any(p_format.usage_bits, TEXTURE_USAGE_COLOR_ATTACHMENT_BIT | TEXTURE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT | TEXTURE_USAGE_CAN_UPDATE_BIT | TEXTURE_USAGE_CAN_COPY_TO_BIT) && can_be_attachment) {
+		usage |= MTL::TextureUsageRenderTarget;
+	}
+	if (p_format.usage_bits & TEXTURE_USAGE_INPUT_ATTACHMENT_BIT) {
+		usage |= MTL::TextureUsageShaderRead;
+	}
+	desc->setUsage(usage);
+	return desc;
+}
+
+bool RenderingDeviceDriverMetal::texture_get_aliasing_requirements(const TextureFormat &p_format, uint64_t &r_size, uint64_t &r_alignment, uint32_t &r_memory_type_bits) {
+	NS::SharedPtr<MTL::TextureDescriptor> desc = _build_aliased_texture_descriptor(p_format, TextureView());
+	if (!desc) {
+		return false;
+	}
+	MTL::SizeAndAlign sa = device->heapTextureSizeAndAlign(desc.get());
+	if (sa.size == 0) {
+		return false;
+	}
+	r_size = uint64_t(sa.size);
+	r_alignment = MAX(uint64_t(sa.align), uint64_t(1));
+	r_memory_type_bits = 1u;
+	return true;
+}
+
+RDD::AliasingPoolID RenderingDeviceDriverMetal::aliasing_pool_create(uint64_t p_size, uint32_t p_memory_type_bits) {
+	if (p_size == 0) {
+		return AliasingPoolID();
+	}
+	MTL::Heap *heap = allocator->create_aliasing_heap(p_size, sync_mode == HazardTracking);
+	if (!heap) {
+		return AliasingPoolID();
+	}
+	if (main_residency_set) {
+		main_residency_set->addAllocation(heap);
+		main_residency_set->commit();
+	}
+	AliasingPoolInfo *pool_info = memnew(AliasingPoolInfo);
+	pool_info->heap = heap;
+	pool_info->size = uint64_t(heap->size());
+	return AliasingPoolID(pool_info);
+}
+
+void RenderingDeviceDriverMetal::aliasing_pool_free(AliasingPoolID p_pool) {
+	AliasingPoolInfo *pool_info = (AliasingPoolInfo *)p_pool.id;
+	if (!pool_info) {
+		return;
+	}
+	if (pool_info->heap) {
+		if (main_residency_set) {
+			main_residency_set->removeAllocation(pool_info->heap);
+			main_residency_set->commit();
+		}
+		allocator->free_aliasing_heap(pool_info->heap);
+	}
+	memdelete(pool_info);
+}
+
+uint64_t RenderingDeviceDriverMetal::aliasing_pool_get_size(AliasingPoolID p_pool) {
+	const AliasingPoolInfo *pool_info = (const AliasingPoolInfo *)p_pool.id;
+	return pool_info ? pool_info->size : 0;
+}
+
+RDD::TextureID RenderingDeviceDriverMetal::texture_create_aliased(const TextureFormat &p_format, const TextureView &p_view, AliasingPoolID p_pool, uint64_t p_offset) {
+	const AliasingPoolInfo *pool_info = (const AliasingPoolInfo *)p_pool.id;
+	if (!pool_info || !pool_info->heap) {
+		return TextureID();
+	}
+	NS::SharedPtr<MTL::TextureDescriptor> desc = _build_aliased_texture_descriptor(p_format, p_view);
+	if (!desc) {
+		return TextureID();
+	}
+	MTL::Texture *mtl_tex = pool_info->heap->newTexture(desc.get(), p_offset);
+	if (!mtl_tex) {
+		return TextureID();
+	}
+	TextureInfo *tex_info = VersatileResource::allocate<TextureInfo>(resources_allocator);
+	tex_info->texture = NS::TransferPtr(mtl_tex);
+	tex_info->is_aliased = true;
+	return TextureID(tex_info);
+}
+
 RDD::TextureID RenderingDeviceDriverMetal::texture_create_from_extension(uint64_t p_native_texture, TextureType p_type, DataFormat p_format, uint32_t p_array_layers, bool p_depth_stencil, uint32_t p_mipmaps) {
 	MTL::Texture *res = reinterpret_cast<MTL::Texture *>(p_native_texture);
 
@@ -599,14 +713,18 @@ void RenderingDeviceDriverMetal::texture_free(TextureID p_texture) {
 			main_residency_set->commit();
 		}
 	}
-	allocator->free_texture(*tex_info);
-	allocator->free_buffer(tex_info->linear_backing);
+	if (tex_info->is_aliased) {
+		tex_info->texture.reset();
+	} else {
+		allocator->free_texture(*tex_info);
+		allocator->free_buffer(tex_info->linear_backing);
+	}
 	VersatileResource::free(resources_allocator, tex_info);
 }
 
 uint64_t RenderingDeviceDriverMetal::texture_get_allocation_size(TextureID p_texture) {
 	TextureInfo *tex_info = (TextureInfo *)p_texture.id;
-	if (tex_info->rasterization_rate_map) {
+	if (tex_info->rasterization_rate_map || tex_info->is_aliased) {
 		return 0;
 	}
 	return tex_info->texture.get()->allocatedSize();

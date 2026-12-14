@@ -531,10 +531,11 @@ void BokehDOF::process_pre_temporal(const RenderDataRD *p_data, bool p_back_dept
 	for (int i = 0; i < 5; ++i) {
 		const bool tile = i == 1 || i == 2;
 		if (!rb->has_texture(scope, names[i])) {
-			rb->create_texture(scope, names[i], tile ? RD::DATA_FORMAT_R16G16_SFLOAT : RD::DATA_FORMAT_R16G16B16A16_SFLOAT,
+			rb->create_transient_texture(scope, names[i], RenderSceneBuffersRD::TRANSIENT_GROUP_DOF, tile ? RD::DATA_FORMAT_R16G16_SFLOAT : RD::DATA_FORMAT_R16G16B16A16_SFLOAT,
 					RD::TEXTURE_USAGE_SAMPLING_BIT | RD::TEXTURE_USAGE_COLOR_ATTACHMENT_BIT, RD::TEXTURE_SAMPLES_1, tile ? tiles : half);
 		}
 	}
+	rb->begin_transient_group(RenderSceneBuffersRD::TRANSIENT_GROUP_DOF);
 	struct {
 		float near_z, far_z, near_focus, far_focus;
 		float near_transition, far_transition, radius, phase;
@@ -741,13 +742,19 @@ void BokehDOF::bokeh_dof_aaa(const RenderDataRD *p_data, bool p_back_depth, bool
 		push.far_z = p_data->scene_data->view_projection[eye].get_z_far();
 		const RID color = rb->get_internal_texture(eye);
 		const RID depth = p_back_depth ? rb->get_texture_slice(RB_SCOPE_BUFFERS, RB_TEX_BACK_DEPTH, eye, 0) : rb->get_depth_texture(eye);
-		auto target = [&](const StringName &name, Size2i size, RD::DataFormat format = RD::DATA_FORMAT_R16G16B16A16_SFLOAT) {
+		auto target = [&](const StringName &name, Size2i size, RD::DataFormat format = RD::DATA_FORMAT_R16G16B16A16_SFLOAT, bool transient = true) {
 			if (!rb->has_texture(scope, name)) {
-				rb->create_texture(scope, name, format, RD::TEXTURE_USAGE_SAMPLING_BIT | RD::TEXTURE_USAGE_COLOR_ATTACHMENT_BIT, RD::TEXTURE_SAMPLES_1, size);
+				if (transient) {
+					rb->create_transient_texture(scope, name, RenderSceneBuffersRD::TRANSIENT_GROUP_DOF, format, RD::TEXTURE_USAGE_SAMPLING_BIT | RD::TEXTURE_USAGE_COLOR_ATTACHMENT_BIT, RD::TEXTURE_SAMPLES_1, size);
+				} else {
+					rb->create_texture(scope, name, format, RD::TEXTURE_USAGE_SAMPLING_BIT | RD::TEXTURE_USAGE_COLOR_ATTACHMENT_BIT, RD::TEXTURE_SAMPLES_1, size);
+				}
 			}
 			return rb->get_texture_slice(scope, name, eye, 0);
 		};
-		const RID coc = target(SNAME("full_coc"), full, RD::DATA_FORMAT_R16_SFLOAT);
+		// full_coc is read later by TonemapMobile RCAS suppression so it stays persistent;
+		// all half-res & tile DoF intermediates alias cleanly in TRANSIENT_GROUP_DOF.
+		const RID coc = target(SNAME("full_coc"), full, RD::DATA_FORMAT_R16_SFLOAT, false);
 		const RID source = target(SNAME("prefilter"), half);
 		const RID highlights = target(SNAME("highlights"), half);
 		RID tile = target(SNAME("fg_tile_coc"), tiles, RD::DATA_FORMAT_R16_SFLOAT);
@@ -756,6 +763,9 @@ void BokehDOF::bokeh_dof_aaa(const RenderDataRD *p_data, bool p_back_depth, bool
 		const RID fg = target(SNAME("fg_gather"), half);
 		const RID bg_fill = target(SNAME("bg_fill"), half);
 		const RID fg_fill = target(SNAME("fg_fill"), half);
+		if (eye == 0) {
+			rb->begin_transient_group(RenderSceneBuffersRD::TRANSIENT_GROUP_DOF);
+		}
 		const RID indirect_buf = scatter_view->indirect_bufs[eye];
 		const RID far_buf = scatter_view->far_emitters[eye];
 		const RID near_buf = scatter_view->near_emitters[eye];

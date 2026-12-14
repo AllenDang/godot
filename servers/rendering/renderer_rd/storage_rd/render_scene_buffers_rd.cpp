@@ -115,9 +115,24 @@ void RenderSceneBuffersRD::update_sizes(NamedTexture &p_named_texture) {
 
 void RenderSceneBuffersRD::free_named_texture(NamedTexture &p_named_texture) {
 	if (p_named_texture.texture.is_valid()) {
+		if (p_named_texture.transient_group >= 0 && p_named_texture.transient_group < TRANSIENT_GROUP_COUNT) {
+			Vector<RID> &group_list = transient_group_textures[p_named_texture.transient_group];
+			int64_t idx = group_list.find(p_named_texture.texture);
+			if (idx >= 0) {
+				group_list.remove_at(idx);
+			}
+			Vector<TransientAlloc> &allocs = transient_group_allocs[p_named_texture.transient_group];
+			for (int i = 0; i < allocs.size(); ++i) {
+				if (allocs[i].texture == p_named_texture.texture) {
+					allocs.remove_at(i);
+					break;
+				}
+			}
+		}
 		RD::get_singleton()->free_rid(p_named_texture.texture);
 	}
 	p_named_texture.texture = RID();
+	p_named_texture.transient_group = -1;
 	p_named_texture.slices.clear(); // slices should be freed automatically as dependents...
 }
 
@@ -168,6 +183,17 @@ void RenderSceneBuffersRD::cleanup() {
 		free_named_texture(E.value);
 	}
 	named_textures.clear();
+	for (int g = 0; g < TRANSIENT_GROUP_COUNT; ++g) {
+		transient_group_textures[g].clear();
+		transient_group_allocs[g].clear();
+	}
+	active_transient_group = -1;
+	if (transient_alias_pool.is_valid()) {
+		RD::get_singleton()->free_rid(transient_alias_pool);
+		transient_alias_pool = RID();
+		transient_pool_capacity = 0;
+		transient_pool_mem_bits = 0;
+	}
 	set_taau_output(StringName());
 	taau_history_direct = false;
 
@@ -360,6 +386,109 @@ RID RenderSceneBuffersRD::create_texture(const StringName &p_context, const Stri
 	tf.is_discardable = p_discardable;
 
 	return create_texture_from_format(p_context, p_texture_name, tf, RD::TextureView(), p_unique);
+}
+
+RID RenderSceneBuffersRD::create_transient_texture(const StringName &p_context, const StringName &p_texture_name, TransientGroup p_group, const RD::DataFormat p_data_format, const uint32_t p_usage_bits, const RD::TextureSamples p_texture_samples, const Size2i p_size, const uint32_t p_layers, const uint32_t p_mipmaps, bool p_unique) {
+	NTKey key(p_context, p_texture_name);
+	if (named_textures.has(key)) {
+		return named_textures[key].texture;
+	}
+
+	Size2i size = p_size == Size2i(0, 0) ? internal_size : p_size;
+	uint32_t layers = p_layers == 0 ? view_count : p_layers;
+	uint32_t mipmaps = p_mipmaps == 0 ? 1 : p_mipmaps;
+
+	RD::TextureFormat tf;
+	tf.format = p_data_format;
+	if (layers > 1) {
+		tf.texture_type = RD::TEXTURE_TYPE_2D_ARRAY;
+	}
+	tf.width = size.x;
+	tf.height = size.y;
+	tf.depth = 1;
+	tf.array_layers = layers;
+	tf.mipmaps = mipmaps;
+	tf.usage_bits = p_usage_bits;
+	tf.samples = p_texture_samples;
+	tf.is_discardable = false;
+
+	RD *rd = RD::get_singleton();
+	uint64_t req_size = 0;
+	uint64_t req_align = 1;
+	uint32_t mem_bits = 0;
+	if (p_group >= 0 && p_group < TRANSIENT_GROUP_COUNT && rd->texture_get_aliasing_requirements(tf, req_size, req_align, mem_bits)) {
+		if (!transient_alias_pool.is_valid()) {
+			const uint64_t full_w = MAX(internal_size.x, target_size.x);
+			const uint64_t full_h = MAX(internal_size.y, target_size.y);
+			const uint64_t px_full = full_w * full_h * MAX(view_count, 1u);
+			const uint64_t px_half = uint64_t((internal_size.x + 1) / 2) * uint64_t((internal_size.y + 1) / 2) * MAX(view_count, 1u);
+			// Size once proportionally to viewport so Group 0 (DoF), Group 1 (TAAU), and Group 2 (MB+Optics+Glow)
+			// share a single backing allocation with zero reallocation churn.
+			uint64_t budget = MAX(px_half * 56ull, px_full * 14ull) + (2ull * 1024ull * 1024ull);
+			budget = MAX(budget, ((req_size + 65535ull) & ~65535ull));
+			transient_alias_pool = rd->aliasing_pool_create(budget, mem_bits);
+			if (transient_alias_pool.is_valid()) {
+				transient_pool_capacity = budget;
+				transient_pool_mem_bits = mem_bits;
+			}
+		}
+
+		if (transient_alias_pool.is_valid() && (transient_pool_mem_bits & mem_bits) != 0) {
+			const uint64_t mask = MAX(req_align, uint64_t(1)) - 1ull;
+			// Exact first-fit non-overlapping interval placement within this group (reclaims freed holes on effect toggles).
+			const Vector<TransientAlloc> &allocs = transient_group_allocs[p_group];
+			uint64_t candidate = 0;
+			bool moved = true;
+			while (moved) {
+				moved = false;
+				candidate = (candidate + mask) & ~mask;
+				for (int i = 0; i < allocs.size(); ++i) {
+					const uint64_t a0 = allocs[i].offset;
+					const uint64_t a1 = a0 + allocs[i].size;
+					if (candidate < a1 && candidate + req_size > a0) {
+						candidate = a1;
+						moved = true;
+					}
+				}
+			}
+			if (candidate + req_size <= transient_pool_capacity) {
+				RID tex = rd->texture_create_aliased(tf, RD::TextureView(), transient_alias_pool, candidate);
+				if (tex.is_valid()) {
+					NamedTexture &named_texture = named_textures[key];
+					named_texture.format = tf;
+					named_texture.is_unique = p_unique;
+					named_texture.transient_group = int(p_group);
+					named_texture.texture = tex;
+					Array arr = { p_context, p_texture_name };
+					rd->set_resource_name(named_texture.texture, String("RenderBuffer Transient {0}/{1}").format(arr));
+					update_sizes(named_texture);
+					transient_group_allocs[p_group].push_back({ tex, candidate, req_size });
+					transient_group_textures[p_group].push_back(tex);
+					return tex;
+				}
+			}
+		}
+	}
+
+	return create_texture_from_format(p_context, p_texture_name, tf, RD::TextureView(), p_unique);
+}
+
+void RenderSceneBuffersRD::begin_transient_group(TransientGroup p_group) {
+	if (p_group < 0 || p_group >= TRANSIENT_GROUP_COUNT) {
+		return;
+	}
+	if (active_transient_group == int(p_group)) {
+		return;
+	}
+	if (active_transient_group >= 0) {
+		RD::get_singleton()->texture_discard_aliased(transient_group_textures[p_group]);
+	}
+	active_transient_group = int(p_group);
+}
+
+void RenderSceneBuffersRD::end_transient_frame() {
+	// Keep active_transient_group across frame boundary so Frame N+1's first group
+	// still emits a clean aliasing barrier if Frame N ended in a different group.
 }
 
 RID RenderSceneBuffersRD::_create_texture_from_format(const StringName &p_context, const StringName &p_texture_name, const Ref<RDTextureFormat> &p_texture_format, const Ref<RDTextureView> &p_view, bool p_unique) {
@@ -580,8 +709,8 @@ int RenderSceneBuffersRD::allocate_glow_textures(Size2i p_source_size, int p_lev
 		clear_context(RB_SCOPE_GLOW);
 	}
 
-	create_texture(RB_SCOPE_GLOW, RB_TEX_GLOW_DOWN, glow_format, usage, RD::TEXTURE_SAMPLES_1, size, view_count, mips);
-	create_texture(RB_SCOPE_GLOW, RB_TEX_GLOW_UP, glow_format, usage, RD::TEXTURE_SAMPLES_1, size, view_count, MAX(1, mips - 1));
+	create_transient_texture(RB_SCOPE_GLOW, RB_TEX_GLOW_DOWN, TRANSIENT_GROUP_POST_OPTICS, glow_format, usage, RD::TEXTURE_SAMPLES_1, size, view_count, mips);
+	create_transient_texture(RB_SCOPE_GLOW, RB_TEX_GLOW_UP, TRANSIENT_GROUP_POST_OPTICS, glow_format, usage, RD::TEXTURE_SAMPLES_1, size, view_count, MAX(1, mips - 1));
 	return mips;
 }
 

@@ -25,16 +25,22 @@ bool SGSR2TemporalUpscaler::configure(RenderSceneBuffersRD &rb, const Configurat
 		pipelines[i] = RD::get_singleton()->compute_pipeline_create(kernels[i]);
 		ERR_FAIL_COND_V(pipelines[i].is_null(), false);
 	}
-	auto allocate = [&](const StringName &name, Size2i size, RD::DataFormat format = RD::DATA_FORMAT_R16G16B16A16_SFLOAT) {
-		rb.create_texture(SNAME("taau"), name, format,
-				RD::TEXTURE_USAGE_STORAGE_BIT | RD::TEXTURE_USAGE_SAMPLING_BIT, RD::TEXTURE_SAMPLES_1, size, cfg.views);
+	auto allocate = [&](const StringName &name, Size2i size, RD::DataFormat format = RD::DATA_FORMAT_R16G16B16A16_SFLOAT, bool transient = false) {
+		if (transient) {
+			rb.create_transient_texture(SNAME("taau"), name, RenderSceneBuffersRD::TRANSIENT_GROUP_TAAU, format,
+					RD::TEXTURE_USAGE_STORAGE_BIT | RD::TEXTURE_USAGE_SAMPLING_BIT, RD::TEXTURE_SAMPLES_1, size, cfg.views);
+		} else {
+			rb.create_texture(SNAME("taau"), name, format,
+					RD::TEXTURE_USAGE_STORAGE_BIT | RD::TEXTURE_USAGE_SAMPLING_BIT, RD::TEXTURE_SAMPLES_1, size, cfg.views);
+		}
 	};
 	for (int i = 0; i < 2; ++i) {
 		allocate(history[i], cfg.target_size);
 		allocate(motion[i], cfg.internal_size);
 	}
-	allocate(SNAME("ycocg"), cfg.internal_size);
-	allocate(SNAME("activation"), cfg.internal_size, RD::DATA_FORMAT_R8G8_UNORM);
+	// Intra-frame scratch buffers alias cleanly with DoF and Post-Optics groups.
+	allocate(SNAME("ycocg"), cfg.internal_size, RD::DATA_FORMAT_R16G16B16A16_SFLOAT, true);
+	allocate(SNAME("activation"), cfg.internal_size, RD::DATA_FORMAT_R8G8_UNORM, true);
 	return true;
 }
 

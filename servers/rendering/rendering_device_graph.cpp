@@ -2692,6 +2692,24 @@ void RenderingDeviceGraph::add_synchronization() {
 	}
 }
 
+void RenderingDeviceGraph::discard_resource_tracker(ResourceTracker *p_tracker) {
+	if (p_tracker == nullptr) {
+		return;
+	}
+	ResourceTracker *child = p_tracker->dirty_shared_list;
+	while (child != nullptr) {
+		ResourceTracker *next = child->next_shared;
+		child->in_parent_dirty_list = false;
+		child->next_shared = nullptr;
+		child->usage = RESOURCE_USAGE_NONE;
+		child->usage_access.clear();
+		child = next;
+	}
+	p_tracker->dirty_shared_list = nullptr;
+	p_tracker->usage = RESOURCE_USAGE_NONE;
+	p_tracker->usage_access.clear();
+}
+
 void RenderingDeviceGraph::begin_label(const Span<char> &p_label_name, const Color &p_color) {
 	uint32_t command_label_offset = command_label_chars.size();
 	int command_label_size = p_label_name.size();

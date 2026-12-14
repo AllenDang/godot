@@ -2463,6 +2463,163 @@ RDD::TextureID RenderingDeviceDriverVulkan::texture_create(const TextureFormat &
 	return TextureID(tex_info);
 }
 
+void RenderingDeviceDriverVulkan::_fill_aliased_image_create_info(const TextureFormat &p_format, VkImageCreateInfo &r_create_info) {
+	r_create_info = {};
+	r_create_info.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO;
+	r_create_info.flags = VK_IMAGE_CREATE_ALIAS_BIT;
+	if (p_format.texture_type == TEXTURE_TYPE_CUBE || p_format.texture_type == TEXTURE_TYPE_CUBE_ARRAY) {
+		r_create_info.flags |= VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT;
+	}
+	r_create_info.imageType = RD_TEX_TYPE_TO_VK_IMG_TYPE[p_format.texture_type];
+	r_create_info.format = RD_TO_VK_FORMAT[p_format.format];
+	r_create_info.extent.width = p_format.width;
+	r_create_info.extent.height = p_format.height;
+	r_create_info.extent.depth = p_format.depth;
+	r_create_info.mipLevels = p_format.mipmaps;
+	r_create_info.arrayLayers = p_format.array_layers;
+	r_create_info.samples = _ensure_supported_sample_count(p_format.samples);
+	r_create_info.tiling = VK_IMAGE_TILING_OPTIMAL;
+	if (p_format.usage_bits & TEXTURE_USAGE_SAMPLING_BIT) {
+		r_create_info.usage |= VK_IMAGE_USAGE_SAMPLED_BIT;
+	}
+	if (p_format.usage_bits & TEXTURE_USAGE_STORAGE_BIT) {
+		r_create_info.usage |= VK_IMAGE_USAGE_STORAGE_BIT;
+	}
+	if (p_format.usage_bits & TEXTURE_USAGE_COLOR_ATTACHMENT_BIT) {
+		r_create_info.usage |= VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
+	}
+	if (p_format.usage_bits & (TEXTURE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT | TEXTURE_USAGE_DEPTH_RESOLVE_ATTACHMENT_BIT)) {
+		r_create_info.usage |= VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT;
+	}
+	if (p_format.usage_bits & TEXTURE_USAGE_INPUT_ATTACHMENT_BIT) {
+		r_create_info.usage |= VK_IMAGE_USAGE_INPUT_ATTACHMENT_BIT;
+	}
+	if (p_format.usage_bits & (TEXTURE_USAGE_CAN_UPDATE_BIT | TEXTURE_USAGE_CAN_COPY_TO_BIT)) {
+		r_create_info.usage |= VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+	}
+	if (p_format.usage_bits & TEXTURE_USAGE_CAN_COPY_FROM_BIT) {
+		r_create_info.usage |= VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
+	}
+	r_create_info.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+	r_create_info.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+}
+
+bool RenderingDeviceDriverVulkan::texture_get_aliasing_requirements(const TextureFormat &p_format, uint64_t &r_size, uint64_t &r_alignment, uint32_t &r_memory_type_bits) {
+	if (physical_device_properties.apiVersion < VK_API_VERSION_1_1) {
+		return false;
+	}
+	if (!p_format.shareable_formats.is_empty() || (p_format.usage_bits & (TEXTURE_USAGE_CPU_READ_BIT | TEXTURE_USAGE_TRANSIENT_BIT)) || p_format.is_subsampled) {
+		return false;
+	}
+	VkImageCreateInfo create_info;
+	_fill_aliased_image_create_info(p_format, create_info);
+	VkImage tmp_image = VK_NULL_HANDLE;
+	if (vkCreateImage(vk_device, &create_info, VKC::get_allocation_callbacks(VK_OBJECT_TYPE_IMAGE), &tmp_image) != VK_SUCCESS) {
+		return false;
+	}
+	VkMemoryRequirements mem_req = {};
+	vkGetImageMemoryRequirements(vk_device, tmp_image, &mem_req);
+	vkDestroyImage(vk_device, tmp_image, VKC::get_allocation_callbacks(VK_OBJECT_TYPE_IMAGE));
+	if (mem_req.size == 0 || mem_req.memoryTypeBits == 0) {
+		return false;
+	}
+	r_size = mem_req.size;
+	r_alignment = MAX(uint64_t(mem_req.alignment), uint64_t(1));
+	r_memory_type_bits = mem_req.memoryTypeBits;
+	return true;
+}
+
+RDD::AliasingPoolID RenderingDeviceDriverVulkan::aliasing_pool_create(uint64_t p_size, uint32_t p_memory_type_bits) {
+	if (p_size == 0 || p_memory_type_bits == 0) {
+		return AliasingPoolID();
+	}
+	VkMemoryRequirements mem_req = {};
+	mem_req.size = p_size;
+	mem_req.alignment = 65536;
+	mem_req.memoryTypeBits = p_memory_type_bits;
+
+	VmaAllocationCreateInfo alloc_ci = {};
+	alloc_ci.usage = VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE;
+	alloc_ci.preferredFlags = VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT;
+
+	VmaAllocation allocation = nullptr;
+	VmaAllocationInfo alloc_info = {};
+	VkResult err = vmaAllocateMemory(allocator, &mem_req, &alloc_ci, &allocation, &alloc_info);
+	if (err != VK_SUCCESS || allocation == nullptr) {
+		return AliasingPoolID();
+	}
+
+	AliasingPoolInfo *pool_info = memnew(AliasingPoolInfo);
+	pool_info->allocation = allocation;
+	pool_info->size = alloc_info.size;
+	return AliasingPoolID(pool_info);
+}
+
+void RenderingDeviceDriverVulkan::aliasing_pool_free(AliasingPoolID p_pool) {
+	AliasingPoolInfo *pool_info = (AliasingPoolInfo *)p_pool.id;
+	if (!pool_info) {
+		return;
+	}
+	if (pool_info->allocation) {
+		vmaFreeMemory(allocator, pool_info->allocation);
+	}
+	memdelete(pool_info);
+}
+
+uint64_t RenderingDeviceDriverVulkan::aliasing_pool_get_size(AliasingPoolID p_pool) {
+	const AliasingPoolInfo *pool_info = (const AliasingPoolInfo *)p_pool.id;
+	return pool_info ? pool_info->size : 0;
+}
+
+RDD::TextureID RenderingDeviceDriverVulkan::texture_create_aliased(const TextureFormat &p_format, const TextureView &p_view, AliasingPoolID p_pool, uint64_t p_offset) {
+	const AliasingPoolInfo *pool_info = (const AliasingPoolInfo *)p_pool.id;
+	if (!pool_info || !pool_info->allocation) {
+		return TextureID();
+	}
+	VkImageCreateInfo create_info;
+	_fill_aliased_image_create_info(p_format, create_info);
+
+	VkImage vk_image = VK_NULL_HANDLE;
+	VkResult err = vmaCreateAliasingImage2(allocator, pool_info->allocation, p_offset, &create_info, &vk_image);
+	if (err != VK_SUCCESS || vk_image == VK_NULL_HANDLE) {
+		return TextureID();
+	}
+
+	VkImageViewCreateInfo image_view_create_info = {};
+	image_view_create_info.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO;
+	image_view_create_info.image = vk_image;
+	image_view_create_info.viewType = (VkImageViewType)p_format.texture_type;
+	image_view_create_info.format = RD_TO_VK_FORMAT[p_view.format];
+	image_view_create_info.components.r = (VkComponentSwizzle)p_view.swizzle_r;
+	image_view_create_info.components.g = (VkComponentSwizzle)p_view.swizzle_g;
+	image_view_create_info.components.b = (VkComponentSwizzle)p_view.swizzle_b;
+	image_view_create_info.components.a = (VkComponentSwizzle)p_view.swizzle_a;
+	image_view_create_info.subresourceRange.levelCount = create_info.mipLevels;
+	image_view_create_info.subresourceRange.layerCount = create_info.arrayLayers;
+	if ((p_format.usage_bits & (TEXTURE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT | TEXTURE_USAGE_DEPTH_RESOLVE_ATTACHMENT_BIT))) {
+		image_view_create_info.subresourceRange.aspectMask = VK_IMAGE_ASPECT_DEPTH_BIT;
+	} else {
+		image_view_create_info.subresourceRange.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+	}
+
+	VkImageView vk_image_view = VK_NULL_HANDLE;
+	err = vkCreateImageView(vk_device, &image_view_create_info, VKC::get_allocation_callbacks(VK_OBJECT_TYPE_IMAGE_VIEW), &vk_image_view);
+	if (err != VK_SUCCESS) {
+		vkDestroyImage(vk_device, vk_image, VKC::get_allocation_callbacks(VK_OBJECT_TYPE_IMAGE));
+		return TextureID();
+	}
+
+	TextureInfo *tex_info = VersatileResource::allocate<TextureInfo>(resources_allocator);
+	tex_info->vk_image = vk_image;
+	tex_info->vk_view = vk_image_view;
+	tex_info->rd_format = p_format.format;
+	tex_info->vk_create_info = create_info;
+	tex_info->vk_view_create_info = image_view_create_info;
+	tex_info->allocation = {};
+	tex_info->is_aliased = true;
+	return TextureID(tex_info);
+}
+
 RDD::TextureID RenderingDeviceDriverVulkan::texture_create_from_extension(uint64_t p_native_texture, TextureType p_type, DataFormat p_format, uint32_t p_array_layers, bool p_depth_stencil, uint32_t p_mipmaps) {
 	VkImage vk_image = (VkImage)p_native_texture;
 
@@ -2503,7 +2660,7 @@ RDD::TextureID RenderingDeviceDriverVulkan::texture_create_from_extension(uint64
 RDD::TextureID RenderingDeviceDriverVulkan::texture_create_shared(TextureID p_original_texture, const TextureView &p_view) {
 	const TextureInfo *owner_tex_info = (const TextureInfo *)p_original_texture.id;
 #ifdef DEBUG_ENABLED
-	ERR_FAIL_COND_V(!owner_tex_info->allocation.handle && !owner_tex_info->created_from_extension, TextureID());
+	ERR_FAIL_COND_V(!owner_tex_info->allocation.handle && !owner_tex_info->created_from_extension && !owner_tex_info->is_aliased, TextureID());
 #endif
 	VkImageViewCreateInfo image_view_create_info = owner_tex_info->vk_view_create_info;
 	image_view_create_info.format = RD_TO_VK_FORMAT[p_view.format];
@@ -2549,6 +2706,7 @@ RDD::TextureID RenderingDeviceDriverVulkan::texture_create_shared(TextureID p_or
 	tex_info->vk_view = new_vk_image_view;
 	tex_info->vk_view_create_info = image_view_create_info;
 	tex_info->allocation = {};
+	tex_info->is_aliased = false;
 
 #if PRINT_NATIVE_COMMANDS
 	print_line(vformat("vkCreateImageView: 0x%uX for 0x%uX", uint64_t(new_vk_image_view), uint64_t(owner_tex_info->vk_view_create_info.image)));
@@ -2560,7 +2718,7 @@ RDD::TextureID RenderingDeviceDriverVulkan::texture_create_shared(TextureID p_or
 RDD::TextureID RenderingDeviceDriverVulkan::texture_create_shared_from_slice(TextureID p_original_texture, const TextureView &p_view, TextureSliceType p_slice_type, uint32_t p_layer, uint32_t p_layers, uint32_t p_mipmap, uint32_t p_mipmaps) {
 	const TextureInfo *owner_tex_info = (const TextureInfo *)p_original_texture.id;
 #ifdef DEBUG_ENABLED
-	ERR_FAIL_COND_V(!owner_tex_info->allocation.handle && !owner_tex_info->created_from_extension, TextureID());
+	ERR_FAIL_COND_V(!owner_tex_info->allocation.handle && !owner_tex_info->created_from_extension && !owner_tex_info->is_aliased, TextureID());
 #endif
 
 	VkImageViewCreateInfo image_view_create_info = owner_tex_info->vk_view_create_info;
@@ -2602,6 +2760,7 @@ RDD::TextureID RenderingDeviceDriverVulkan::texture_create_shared_from_slice(Tex
 	tex_info->vk_view = new_vk_image_view;
 	tex_info->vk_view_create_info = image_view_create_info;
 	tex_info->allocation = {};
+	tex_info->is_aliased = false;
 
 #if PRINT_NATIVE_COMMANDS
 	print_line(vformat("vkCreateImageView: 0x%uX for 0x%uX (%d %d %d %d)", uint64_t(new_vk_image_view), uint64_t(owner_tex_info->vk_view_create_info.image), p_mipmap, p_mipmaps, p_layer, p_layers));
@@ -2613,7 +2772,11 @@ RDD::TextureID RenderingDeviceDriverVulkan::texture_create_shared_from_slice(Tex
 void RenderingDeviceDriverVulkan::texture_free(TextureID p_texture) {
 	TextureInfo *tex_info = (TextureInfo *)p_texture.id;
 	vkDestroyImageView(vk_device, tex_info->vk_view, VKC::get_allocation_callbacks(VK_OBJECT_TYPE_IMAGE_VIEW));
-	if (tex_info->allocation.handle) {
+	if (tex_info->is_aliased) {
+		if (tex_info->vk_image != VK_NULL_HANDLE) {
+			vkDestroyImage(vk_device, tex_info->vk_image, VKC::get_allocation_callbacks(VK_OBJECT_TYPE_IMAGE));
+		}
+	} else if (tex_info->allocation.handle) {
 		if (!Engine::get_singleton()->is_extra_gpu_memory_tracking_enabled()) {
 			vmaDestroyImage(allocator, tex_info->vk_view_create_info.image, tex_info->allocation.handle);
 		} else {

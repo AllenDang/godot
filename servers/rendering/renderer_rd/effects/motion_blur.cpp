@@ -149,8 +149,12 @@ RID MotionBlur::process(const Ref<RenderSceneBuffersRD> &rb, const RenderSceneDa
 	if (need_alloc) {
 		view->free_data();
 		rb->clear_context(RB_SCOPE_MOTION_BLUR);
-		auto allocate = [&](const StringName &name, Size2i extent, RD::DataFormat fmt = RD::DATA_FORMAT_R16G16B16A16_SFLOAT) {
-			rb->create_texture(RB_SCOPE_MOTION_BLUR, name, fmt, mb_usage, RD::TEXTURE_SAMPLES_1, extent, views);
+		auto allocate = [&](const StringName &name, Size2i extent, RD::DataFormat fmt = RD::DATA_FORMAT_R16G16B16A16_SFLOAT, bool transient = false) {
+			if (transient) {
+				rb->create_transient_texture(RB_SCOPE_MOTION_BLUR, name, RenderSceneBuffersRD::TRANSIENT_GROUP_POST_OPTICS, fmt, mb_usage, RD::TEXTURE_SAMPLES_1, extent, views);
+			} else {
+				rb->create_texture(RB_SCOPE_MOTION_BLUR, name, fmt, mb_usage, RD::TEXTURE_SAMPLES_1, extent, views);
+			}
 		};
 		allocate(SNAME("velocity_flat_0"), flat_size);
 		rd->texture_clear(rb->get_texture(RB_SCOPE_MOTION_BLUR, SNAME("velocity_flat_0")), Color(0, 0, 0, 0), 0, 1, 0, views);
@@ -158,9 +162,9 @@ RID MotionBlur::process(const Ref<RenderSceneBuffersRD> &rb, const RenderSceneDa
 			allocate(SNAME("velocity_flat_1"), flat_size);
 			rd->texture_clear(rb->get_texture(RB_SCOPE_MOTION_BLUR, SNAME("velocity_flat_1")), Color(0, 0, 0, 0), 0, 1, 0, views);
 		}
-		allocate(SNAME("tile_max"), tiles);
-		allocate(SNAME("neighbor_max"), tiles);
-		allocate(SNAME("output"), size, output_format);
+		allocate(SNAME("tile_max"), tiles, RD::DATA_FORMAT_R16G16B16A16_SFLOAT, true);
+		allocate(SNAME("neighbor_max"), tiles, RD::DATA_FORMAT_R16G16B16A16_SFLOAT, true);
+		allocate(SNAME("output"), size, output_format, true);
 		for (uint32_t eye = 0; eye < views; ++eye) {
 			view->uniforms.push_back(rd->uniform_buffer_create(sizeof(FlattenUniforms)));
 		}

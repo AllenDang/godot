@@ -267,7 +267,9 @@ public:
 			attachment(&rb, n, rb.get_base_data_format(), cfg.target_size);
 		}
 		for (auto n : { SNAME("motion"), SNAME("mean"), SNAME("sigma") }) {
-			attachment(&rb, n, RD::DATA_FORMAT_R16G16B16A16_SFLOAT, cfg.internal_size);
+			if (!rb.has_texture(RB_SCOPE_TEMPORAL, n)) {
+				rb.create_transient_texture(RB_SCOPE_TEMPORAL, n, RenderSceneBuffersRD::TRANSIENT_GROUP_TAAU, RD::DATA_FORMAT_R16G16B16A16_SFLOAT, raster_usage, RD::TEXTURE_SAMPLES_1, cfg.internal_size);
+			}
 		}
 		return true;
 	}
@@ -478,6 +480,7 @@ void MobileTAAU::process(const Ref<RenderSceneBuffersRD> &rb, const RenderSceneD
 	Projection correction;
 	correction.set_depth_correction(scene.flip_y);
 	StringName output_name;
+	rb->begin_transient_group(RenderSceneBuffersRD::TRANSIENT_GROUP_TAAU);
 	for (uint32_t eye = 0; eye < views; ++eye) {
 		TemporalUpscaler::Frame f{};
 		f.eye = eye;

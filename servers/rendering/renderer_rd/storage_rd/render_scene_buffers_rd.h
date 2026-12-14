@@ -77,6 +77,27 @@ private:
 	bool back_color_used = false;
 	bool separate_translucency_active = false;
 	bool taau_history_direct = false;
+
+public:
+	enum TransientGroup {
+		TRANSIENT_GROUP_DOF = 0,
+		TRANSIENT_GROUP_TAAU = 1,
+		TRANSIENT_GROUP_POST_OPTICS = 2,
+		TRANSIENT_GROUP_COUNT = 3,
+	};
+
+private:
+	struct TransientAlloc {
+		RID texture;
+		uint64_t offset = 0;
+		uint64_t size = 0;
+	};
+	RID transient_alias_pool;
+	uint64_t transient_pool_capacity = 0;
+	uint32_t transient_pool_mem_bits = 0;
+	Vector<TransientAlloc> transient_group_allocs[TRANSIENT_GROUP_COUNT];
+	Vector<RID> transient_group_textures[TRANSIENT_GROUP_COUNT];
+	int active_transient_group = -1;
 	void free_buffer(const StringName &p_name);
 	ViewportPostFX postfx;
 	bool force_hdr = false;
@@ -179,6 +200,7 @@ private:
 		// Cache the data used to create our texture
 		RD::TextureFormat format;
 		bool is_unique; // If marked as unique, we return it into our pool
+		int transient_group = -1; // -1 = persistent, 0..TRANSIENT_GROUP_COUNT-1 = aliased transient group
 
 		// Our texture objects, slices are lazy (i.e. only created when requested).
 		RID texture;
@@ -242,6 +264,9 @@ public:
 
 	bool has_texture(const StringName &p_context, const StringName &p_texture_name) const;
 	RID create_texture(const StringName &p_context, const StringName &p_texture_name, const RD::DataFormat p_data_format, const uint32_t p_usage_bits, const RD::TextureSamples p_texture_samples = RD::TEXTURE_SAMPLES_1, const Size2i p_size = Size2i(0, 0), const uint32_t p_layers = 0, const uint32_t p_mipmaps = 1, bool p_unique = true, bool p_discardable = false);
+	RID create_transient_texture(const StringName &p_context, const StringName &p_texture_name, TransientGroup p_group, const RD::DataFormat p_data_format, const uint32_t p_usage_bits, const RD::TextureSamples p_texture_samples = RD::TEXTURE_SAMPLES_1, const Size2i p_size = Size2i(0, 0), const uint32_t p_layers = 0, const uint32_t p_mipmaps = 1, bool p_unique = true);
+	void begin_transient_group(TransientGroup p_group);
+	void end_transient_frame();
 	RID create_texture_from_format(const StringName &p_context, const StringName &p_texture_name, const RD::TextureFormat &p_texture_format, RD::TextureView p_view = RD::TextureView(), bool p_unique = true);
 	RID create_texture_view(const StringName &p_context, const StringName &p_texture_name, const StringName &p_view_name, RD::TextureView p_view = RD::TextureView());
 	RID get_texture(const StringName &p_context, const StringName &p_texture_name) const;

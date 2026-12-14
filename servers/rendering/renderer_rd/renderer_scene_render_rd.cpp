@@ -557,6 +557,10 @@ void RendererSceneRenderRD::_render_buffers_post_process_and_tonemap(const Rende
 	RID color_texture = use_taau_output ? rb->get_taau_output_texture() : (use_upscaled_texture ? rb->get_upscaled_texture() : rb->get_internal_texture());
 	Size2i color_size = (use_taau_output || use_upscaled_texture) ? target_size : rb->get_internal_size();
 
+	// Switch to TRANSIENT_GROUP_POST_OPTICS (disjoint from DoF & TAAU scratch groups)
+	// before MotionBlur, Glow, and Cinema Optics write into aliased transient memory.
+	rb->begin_transient_group(RenderSceneBuffersRD::TRANSIENT_GROUP_POST_OPTICS);
+
 	// Both mobile paths have finished temporal reconstruction.
 	// Zero-copy SeparateTranslucency fusion: avoid full-res composited RT & pass by fusing
 	// directly into MotionBlur::GATHER (when MB is active) or TonemapMobile (mobile/unified path).

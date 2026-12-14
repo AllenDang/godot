@@ -465,6 +465,10 @@ public:
 	};
 
 	RID texture_create(const TextureFormat &p_format, const TextureView &p_view, const Vector<Vector<uint8_t>> &p_data = Vector<Vector<uint8_t>>());
+	bool texture_get_aliasing_requirements(const TextureFormat &p_format, uint64_t &r_size, uint64_t &r_alignment, uint32_t &r_memory_type_bits);
+	RID aliasing_pool_create(uint64_t p_size, uint32_t p_memory_type_bits);
+	RID texture_create_aliased(const TextureFormat &p_format, const TextureView &p_view, RID p_pool, uint64_t p_offset);
+	void texture_discard_aliased(Span<RID> p_textures);
 	RID texture_create_shared(const TextureView &p_view, RID p_with_texture);
 	RID texture_create_from_extension(TextureType p_type, DataFormat p_format, TextureSamples p_samples, BitField<RenderingDevice::TextureUsageBits> p_usage, uint64_t p_image, uint64_t p_width, uint64_t p_height, uint64_t p_depth, uint64_t p_layers, uint64_t p_mipmaps = 1);
 	RID texture_create_shared_from_slice(const TextureView &p_view, RID p_with_texture, uint32_t p_layer, uint32_t p_mipmap, uint32_t p_mipmaps = 1, TextureSliceType p_slice_type = TEXTURE_SLICE_2D, uint32_t p_layers = 0);
@@ -1810,10 +1814,17 @@ private:
 	// nature of the GPU. They will get deleted
 	// when the frame is cycled.
 
+	struct AliasingPool {
+		RDD::AliasingPoolID driver_id;
+		uint64_t size = 0;
+	};
+	RID_Owner<AliasingPool> aliasing_pool_owner;
+
 	struct Frame {
 		// List in usage order, from last to free to first to free.
 		List<Buffer> buffers_to_dispose_of;
 		List<Texture> textures_to_dispose_of;
+		List<AliasingPool> aliasing_pools_to_dispose_of;
 		List<Framebuffer> framebuffers_to_dispose_of;
 		List<RDD::SamplerID> samplers_to_dispose_of;
 		List<Shader> shaders_to_dispose_of;

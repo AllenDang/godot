@@ -94,7 +94,7 @@ void LensFlare::process(const Ref<RenderSceneBuffersRD> &rb, uint32_t eye, RID s
 	}
 	auto texture = [&](const StringName &name, Size2i dims) {
 		if (!rb->has_texture(scope, name)) {
-			rb->create_texture(scope, name, optics_format,
+			rb->create_transient_texture(scope, name, RenderSceneBuffersRD::TRANSIENT_GROUP_POST_OPTICS, optics_format,
 					RD::TEXTURE_USAGE_STORAGE_BIT | RD::TEXTURE_USAGE_SAMPLING_BIT, RD::TEXTURE_SAMPLES_1, dims);
 		}
 		return rb->get_texture_slice(scope, name, eye, 0);

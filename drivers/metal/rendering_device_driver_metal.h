@@ -269,9 +269,23 @@ public:
 		// True for texture_create_from_extension imports (needs explicit
 		// residency in Metal 3 barriers mode; see encode_imported_resources).
 		bool imported = false;
+		// True for textures placed inside an explicit transient aliasing MTL::Heap.
+		bool is_aliased = false;
 	};
 
+	struct AliasingPoolInfo {
+		MTL::Heap *heap = nullptr;
+		uint64_t size = 0;
+	};
+
+	NS::SharedPtr<MTL::TextureDescriptor> _build_aliased_texture_descriptor(const TextureFormat &p_format, const TextureView &p_view) const;
+
 	virtual TextureID texture_create(const TextureFormat &p_format, const TextureView &p_view) override final;
+	virtual bool texture_get_aliasing_requirements(const TextureFormat &p_format, uint64_t &r_size, uint64_t &r_alignment, uint32_t &r_memory_type_bits) override final;
+	virtual AliasingPoolID aliasing_pool_create(uint64_t p_size, uint32_t p_memory_type_bits) override final;
+	virtual void aliasing_pool_free(AliasingPoolID p_pool) override final;
+	virtual uint64_t aliasing_pool_get_size(AliasingPoolID p_pool) override final;
+	virtual TextureID texture_create_aliased(const TextureFormat &p_format, const TextureView &p_view, AliasingPoolID p_pool, uint64_t p_offset) override final;
 	virtual TextureID texture_create_from_extension(uint64_t p_native_texture, TextureType p_type, DataFormat p_format, uint32_t p_array_layers, bool p_depth_stencil, uint32_t p_mipmaps) override final;
 	virtual TextureID texture_create_shared(TextureID p_original_texture, const TextureView &p_view) override final;
 	virtual TextureID texture_create_shared_from_slice(TextureID p_original_texture, const TextureView &p_view, TextureSliceType p_slice_type, uint32_t p_layer, uint32_t p_layers, uint32_t p_mipmap, uint32_t p_mipmaps) override final;

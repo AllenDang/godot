@@ -1792,6 +1792,92 @@ RID RenderingDevice::texture_create(const TextureFormat &p_format, const Texture
 	return id;
 }
 
+bool RenderingDevice::texture_get_aliasing_requirements(const TextureFormat &p_format, uint64_t &r_size, uint64_t &r_alignment, uint32_t &r_memory_type_bits) {
+	ERR_RENDER_THREAD_GUARD_V(false);
+	RDD::TextureFormat format = p_format;
+	if (!p_format.shareable_formats.is_empty() && !p_format.shareable_formats.has(p_format.format)) {
+		format.shareable_formats.push_back(p_format.format);
+	}
+	return driver->texture_get_aliasing_requirements(format, r_size, r_alignment, r_memory_type_bits);
+}
+
+RID RenderingDevice::aliasing_pool_create(uint64_t p_size, uint32_t p_memory_type_bits) {
+	ERR_RENDER_THREAD_GUARD_V(RID());
+	RDD::AliasingPoolID driver_id = driver->aliasing_pool_create(p_size, p_memory_type_bits);
+	if (!driver_id) {
+		return RID();
+	}
+	AliasingPool pool;
+	pool.driver_id = driver_id;
+	pool.size = driver->aliasing_pool_get_size(driver_id);
+	texture_memory += pool.size;
+	return aliasing_pool_owner.make_rid(pool);
+}
+
+RID RenderingDevice::texture_create_aliased(const TextureFormat &p_format, const TextureView &p_view, RID p_pool, uint64_t p_offset) {
+	ERR_RENDER_THREAD_GUARD_V(RID());
+	AliasingPool *pool = aliasing_pool_owner.get_or_null(p_pool);
+	if (!pool) {
+		return RID();
+	}
+	RDD::TextureFormat format = p_format;
+	RDD::TextureView tv;
+	tv.format = (p_view.format_override == DATA_FORMAT_MAX) ? format.format : p_view.format_override;
+	tv.swizzle_r = p_view.swizzle_r;
+	tv.swizzle_g = p_view.swizzle_g;
+	tv.swizzle_b = p_view.swizzle_b;
+	tv.swizzle_a = p_view.swizzle_a;
+
+	Texture texture;
+	texture.driver_id = driver->texture_create_aliased(format, tv, pool->driver_id, p_offset);
+	if (!texture.driver_id) {
+		return RID();
+	}
+	texture.type = format.texture_type;
+	texture.format = format.format;
+	texture.width = format.width;
+	texture.height = format.height;
+	texture.depth = format.depth;
+	texture.layers = format.array_layers;
+	texture.mipmaps = format.mipmaps;
+	texture.base_mipmap = 0;
+	texture.base_layer = 0;
+	texture.is_resolve_buffer = format.is_resolve_buffer;
+	texture.is_discardable = format.is_discardable;
+	texture.is_subsampled = format.is_subsampled;
+	texture.usage_flags = format.usage_bits;
+	texture.samples = format.samples;
+	texture.allowed_shared_formats = format.shareable_formats;
+	texture.has_initial_data = false;
+
+	if ((format.usage_bits & (TEXTURE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT | TEXTURE_USAGE_DEPTH_RESOLVE_ATTACHMENT_BIT))) {
+		texture.read_aspect_flags.set_flag(RDD::TEXTURE_ASPECT_DEPTH_BIT);
+		texture.barrier_aspect_flags.set_flag(RDD::TEXTURE_ASPECT_DEPTH_BIT);
+		if (format_has_stencil(format.format)) {
+			texture.barrier_aspect_flags.set_flag(RDD::TEXTURE_ASPECT_STENCIL_BIT);
+		}
+	} else {
+		texture.read_aspect_flags.set_flag(RDD::TEXTURE_ASPECT_COLOR_BIT);
+		texture.barrier_aspect_flags.set_flag(RDD::TEXTURE_ASPECT_COLOR_BIT);
+	}
+	texture.bound = false;
+	_texture_make_mutable(&texture, RID());
+	// Backing memory is already accounted for by the aliasing pool itself.
+	RID id = texture_owner.make_rid(texture);
+	return id;
+}
+
+void RenderingDevice::texture_discard_aliased(Span<RID> p_textures) {
+	ERR_RENDER_THREAD_GUARD();
+	draw_graph.add_synchronization();
+	for (uint32_t i = 0; i < p_textures.size(); ++i) {
+		Texture *tex = texture_owner.get_or_null(p_textures[i]);
+		if (tex && tex->draw_tracker) {
+			draw_graph.discard_resource_tracker(tex->draw_tracker);
+		}
+	}
+}
+
 RID RenderingDevice::texture_create_shared(const TextureView &p_view, RID p_with_texture) {
 	Texture *src_texture = texture_owner.get_or_null(p_with_texture);
 	ERR_FAIL_NULL_V(src_texture, RID());
@@ -8100,6 +8186,10 @@ void RenderingDevice::_free_internal(RID p_id) {
 		RDG::resource_tracker_free(hit_sbt->draw_tracker);
 		frames[frame].buffers_to_dispose_of.push_back(*hit_sbt);
 		hit_sbt_owner.free(p_id);
+	} else if (aliasing_pool_owner.owns(p_id)) {
+		AliasingPool *pool = aliasing_pool_owner.get_or_null(p_id);
+		frames[frame].aliasing_pools_to_dispose_of.push_back(*pool);
+		aliasing_pool_owner.free(p_id);
 	} else {
 #ifdef DEV_ENABLED
 		ERR_PRINT("Attempted to free invalid ID: " + itos(p_id.get_id()) + " " + resource_name);
@@ -8374,6 +8464,14 @@ void RenderingDevice::_free_pending_resources(int p_frame) {
 		driver->texture_free(texture->driver_id);
 
 		frames[p_frame].textures_to_dispose_of.pop_front();
+	}
+
+	// Aliasing pools (freed strictly after all aliased textures bound to them).
+	while (frames[p_frame].aliasing_pools_to_dispose_of.front()) {
+		AliasingPool &pool = frames[p_frame].aliasing_pools_to_dispose_of.front()->get();
+		texture_memory -= pool.size;
+		driver->aliasing_pool_free(pool.driver_id);
+		frames[p_frame].aliasing_pools_to_dispose_of.pop_front();
 	}
 
 	// Buffers.
