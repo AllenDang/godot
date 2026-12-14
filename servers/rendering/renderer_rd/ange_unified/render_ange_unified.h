@@ -36,7 +36,7 @@
 #include "servers/rendering/renderer_rd/ange_unified/ange_unified_types.h"
 #include "servers/rendering/renderer_rd/ange_unified/kulla_conty_lut.h"
 #include "half_res_local_fog.h"
-#include "radial_light_shafts.h"
+#include "world_volumetric_shafts.h"
 #include "servers/rendering/renderer_rd/ange_unified/near_volumetric_fog.h"
 #include "servers/rendering/renderer_rd/ange_unified/screen_volumetric_cloud.h"
 #include "servers/rendering/renderer_rd/ange_unified/realtime_hybrid_gi.h"
@@ -168,7 +168,7 @@ private:
 	NearVolumetricFog near_fog;
 	ScreenVolumetricCloud screen_cloud;
 	HalfResLocalFog local_fog;
-	RadialLightShafts radial_shafts;
+	WorldVolumetricShafts world_shafts;
 	WorldVoxelGI world_voxels;
 	float world_probe_gain = 0.0f;
 	AngeTemporalUpscaler temporal_upscaler;
@@ -216,7 +216,7 @@ private:
 		ScreenGIHistory screen_history;
 		NearVolumetricFog::History fog_history;
 		ScreenVolumetricCloud::History cloud_history;
-		HalfResAirHistory local_history;
+		HalfResAirHistory local_history, shaft_history;
 
 		struct ShadowDistribution {
 			RID buffer;

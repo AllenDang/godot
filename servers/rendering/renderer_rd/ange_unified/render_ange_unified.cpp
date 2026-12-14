@@ -183,7 +183,8 @@ void RenderAngeUnified::RenderBufferDataAngeUnified::free_data() {
 		cloud_history = {};
 		render_buffers->clear_context(SNAME("half_res_local_fog"));
 		local_history = {};
-		render_buffers->clear_context(SNAME("radial_shafts"));
+		render_buffers->clear_context(SNAME("world_shafts"));
+		shaft_history = {};
 		render_buffers->clear_context(RB_SCOPE_ANGE_UNIFIED);
 		render_buffers->clear_context(SNAME("ange_taau"));
 		render_buffers->clear_context(SNAME("ange_unified_gi"));
@@ -2137,21 +2138,20 @@ void RenderAngeUnified::_render_scene(RenderDataRD *p_render_data, const Color &
 	const bool ce_has_post_transparent = _has_compositor_effect(RSE::COMPOSITOR_EFFECT_CALLBACK_TYPE_POST_TRANSPARENT, p_render_data);
 	const bool msaa_dof = use_msaa && !is_reflection_probe && !p_render_data->transparent_bg && RSG::camera_attributes->camera_attributes_uses_dof(p_render_data->camera_attributes);
 	const bool msaa_gi = use_msaa && !is_reflection_probe && !is_multiview && (quality.screen_ao || quality.screen_bounce || quality.screen_bent_normal || quality.world_bounce || world_voxels.wants_reflections(quality.world_reflections));
-	RadialLightShafts::Light shaft_light;
-	if (!is_reflection_probe && !is_multiview && !p_render_data->transparent_bg && active_ubo_cpu.fog_terrain_heights[2] > 0) {
-		shaft_light = RadialLightShafts::project(p_render_data);
-	}
+	const bool shafts = !is_reflection_probe && !is_multiview && !p_render_data->transparent_bg &&
+			p_render_data->directional_light_count > 0 && active_ubo_cpu.fog_terrain_heights[2] > 0 &&
+			RendererEnvironmentStorage::get_singleton()->environment_get_volumetric_light(p_render_data->environment).mode > 0;
 	const bool local_volumes = !is_reflection_probe && !is_multiview && zbin_light_grid.get_fog_count() > 0;
-	const bool screen_air = screen_clouds || local_volumes;
+	const bool screen_air = screen_clouds || local_volumes || shafts;
 	const bool separate_transparents = !is_reflection_probe && (screen_air || ce_has_pre_transparent || scene_state.used_screen_texture || scene_state.used_depth_texture || msaa_dof || (msaa_gi && scene_state.has_depth_writing_alpha));
 
 	const bool override_depth = use_msaa && render_target.is_valid() && texture_storage->render_target_get_override_depth(render_target).is_valid();
 	const bool resolve_depth = use_msaa && !is_reflection_probe &&
-			(shaft_light.active() || msaa_gi || msaa_dof || scene_state.used_depth_texture || override_depth || _compositor_effects_has_flag(p_render_data, RSE::COMPOSITOR_EFFECT_FLAG_ACCESS_RESOLVED_DEPTH)) &&
+			(shafts || msaa_gi || msaa_dof || scene_state.used_depth_texture || override_depth || _compositor_effects_has_flag(p_render_data, RSE::COMPOSITOR_EFFECT_FLAG_ACCESS_RESOLVED_DEPTH)) &&
 			RD::get_singleton()->has_feature(RD::SUPPORTS_FRAMEBUFFER_DEPTH_RESOLVE);
 	// GI consumes last frame's depth before the next opaque pass. On native resolve hardware it can
 	// reuse the attachment unless pre-transparent effects or transparency can change it or the presentation target is external.
-	const bool copy_depth = !is_reflection_probe && ((use_msaa && shaft_light.active() && !resolve_depth) || scene_state.used_depth_texture || msaa_dof || (msaa_gi && (!resolve_depth || ce_has_pre_transparent || scene_state.has_depth_writing_alpha || override_depth)));
+	const bool copy_depth = !is_reflection_probe && (scene_state.used_depth_texture || msaa_dof || (msaa_gi && (!resolve_depth || ce_has_pre_transparent || scene_state.has_depth_writing_alpha || override_depth)));
 
 	const bool use_flora_tile_vis = rb_data.is_valid() && !copy_canvas && RendererRD::FloraTileVis::is_supported(rb, is_reflection_probe, use_msaa);
 	const bool flora_desktop_compute = use_flora_tile_vis && rb->is_flora_desktop_tile_compute();
@@ -2562,11 +2562,17 @@ void RenderAngeUnified::_render_scene(RenderDataRD *p_render_data, const Color &
 			screen_cloud.render(p_render_data, rb_data->cloud_history, depth, target,
 					inverse_luminance_multiplier * sky_brightness_multiplier, frame);
 		}
-		if (local_volumes) {
+		if (shafts || local_volumes) {
 			const RID attributes = p_render_data->camera_attributes;
 			const float exposure = attributes.is_valid() ? RSG::camera_attributes->camera_attributes_get_exposure_normalization_factor(attributes) : 1.f;
-			local_fog.render(p_render_data, rb_data->local_history, depth, target, inverse_luminance_multiplier * exposure,
-					frame, zbin_light_grid.get_buffer(), zbin_light_grid.get_fog_ubo(), fog_terrain_texture(rb.ptr()), active_ubo_cpu);
+			const float gain = inverse_luminance_multiplier * exposure;
+			if (shafts) {
+				world_shafts.render(p_render_data, rb_data->shaft_history, depth, target, gain, frame);
+			}
+			if (local_volumes) {
+				local_fog.render(p_render_data, rb_data->local_history, depth, target, gain,
+						frame, zbin_light_grid.get_buffer(), zbin_light_grid.get_fog_ubo(), fog_terrain_texture(rb.ptr()), active_ubo_cpu);
+			}
 		}
 	}
 
@@ -2591,7 +2597,7 @@ void RenderAngeUnified::_render_scene(RenderDataRD *p_render_data, const Color &
 		if (copy_depth && !(screen_air && use_msaa && !ce_has_pre_transparent)) {
 			const bool resolve_msaa_depth = use_msaa && (!resolve_depth || (msaa_gi && ce_has_pre_transparent));
 			aerial_perspective.record_scene_depth_copy(resolve_msaa_depth);
-			_render_buffers_copy_depth_texture(p_render_data, resolve_msaa_depth, shaft_light.active() || msaa_gi || msaa_dof);
+			_render_buffers_copy_depth_texture(p_render_data, resolve_msaa_depth, msaa_gi || msaa_dof);
 		}
 	}
 	if (separate_transparents) {
@@ -2714,14 +2720,7 @@ void RenderAngeUnified::_render_scene(RenderDataRD *p_render_data, const Color &
 					p_render_data->scene_data->taa_jitter, static_velocity);
 			RD::get_singleton()->draw_command_end_label();
 		}
-		RID shaft_color;
-		if (shaft_light.active()) {
-			const RID depth = use_msaa && !resolve_depth ? rb->get_texture_slice(RB_SCOPE_BUFFERS, RB_TEX_BACK_DEPTH, 0, 0) : rb->get_depth_texture(0);
-			const RID clouds = screen_clouds ? rb->get_texture(SNAME("screen_cloud"), (frame & 1) ? SNAME("odd") : SNAME("even")) :
-					texture_storage->texture_rd_get_default(RendererRD::TextureStorage::DEFAULT_RD_TEXTURE_WHITE);
-			shaft_color = radial_shafts.render(p_render_data, shaft_light, depth, clouds, using_engine_taau && rb->has_taau_output());
-		}
-		_render_buffers_post_process_and_tonemap(p_render_data, use_msaa, shaft_color);
+		_render_buffers_post_process_and_tonemap(p_render_data, use_msaa, RID());
 		_disable_clear_request(p_render_data);
 	}
 

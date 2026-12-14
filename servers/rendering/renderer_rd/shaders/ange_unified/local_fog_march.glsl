@@ -35,6 +35,7 @@ layout(push_constant, std430) uniform Fog {
 #define LFV_TERRAIN(uv) textureLod(terrain_map, uv, 0.0).r
 #include "../environment/fog_light_shadow_inc.glsl"
 #include "../environment/local_fog_density_inc.glsl"
+#include "volume_sun_inc.glsl"
 #include "../environment/local_fog_column_inc.glsl"
 
 AirSegment integrate_volumes(uvec2 pixel, uvec2 grid, vec4 depth_params, uint light_count,
@@ -78,14 +79,14 @@ AirSegment integrate_volumes(uvec2 pixel, uvec2 grid, vec4 depth_params, uint li
 			float softness = float((v.packed.y>>16u)&255u)/255.0;
 			float base = unpackHalf2x16(v.packed.y).x;
 			bool terrain = (v.packed.y & (1u<<25)) != 0u;
-			vec3 ambient = lfv_unpack_rgb(v.packed.z) + 0.006 * texelFetch(weather_probe, ivec2(0), 0).rgb;
+			vec3 ambient = 0.24 * lfv_unpack_rgb(v.packed.z) + 0.006 * texelFetch(weather_probe, ivec2(0), 0).rgb;
 			vec3 albedo = lfv_unpack_rgb(v.packed.w);
 			float g = v.noise_phase.w;
 			// The second scattering order broadens the lobe in optically
 			// thick media. Both orders receive the same CSM and cloud visibility.
 			float mu = dot(ray, sun_dir);
 			float scatter = fog_dual_hg(mu, g);
-			scatter += 0.68 * (1.0 - exp(-0.5 * span * medium.x)) * fog_dual_hg(mu, g*g);
+			scatter += 0.34 * (1.0 - exp(-0.5 * span * medium.x)) * fog_dual_hg(mu, g*g);
 			vec3 sun = has_sun ? LFV_SUN.color * (LFV_SUN.energy * scatter) : vec3(0.0);
 			float ds = span / float(steps);
 			for (int i = 0; i < steps && tr > 0.002; ++i) {
@@ -101,7 +102,7 @@ AirSegment integrate_volumes(uvec2 pixel, uvec2 grid, vec4 depth_params, uint li
 				if (has_sun) {
 					float visibility = lfv_sun_visibility(pos);
 					visibility *= unified_plate_transmittance(world, sun_dir, cloud, cloud_origin);
-					direct = sun * visibility;
+					direct = sun * vec3(1.16, 1.02, 0.84) * visibility;
 				}
 				if (light_count > 0u) direct += lfv_point_source(tile, depth_params.xy, pos, view_ray, g);
 				radiance += tr * (1.0 - step_tr) * (ambient + albedo * direct);

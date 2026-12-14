@@ -39,15 +39,23 @@ void main() {
 	float z = texelFetch(depth_tex,pixel,0).r;
 	float scene = scene_distance(uv,z,eye);
 #ifndef NATIVE_CLOUD
-	// Only local fog still needs a depth-aware spatial expansion.
+#ifdef WORLD_SHAFTS
+	const int scale = 4;
+	ivec2 first = ivec2(floor(gl_FragCoord.xy / 4.0 - 0.5));
+	const int taps = 2;
+#else
+	const int scale = 2;
+	ivec2 first = pixel/2 - 1;
+	const int taps = 3;
+#endif
 	vec4 sum = vec4(0);
 	float weights = 0.0;
-	for (int y=-1; y<=1; ++y) for (int x=-1; x<=1; ++x) {
-		ivec2 id = pixel/2+ivec2(x,y);
+	for (int y=0; y<taps; ++y) for (int x=0; x<taps; ++x) {
+		ivec2 id = first+ivec2(x,y);
 		if (any(lessThan(id,ivec2(0))) || any(greaterThanEqual(id,textureSize(filtered,0)))) continue;
 		vec4 meta = texelFetch(distances,id,0);
 		float delta = (meta.x-scene)/max(0.25,0.025*scene);
-		vec2 d = (meta.zw-uv)*size;
+		vec2 d = (meta.zw-uv)*size * (2.0 / float(scale));
 		float w = exp2(-0.45*dot(d,d)-delta*delta);
 		sum += w * texelFetch(filtered,id,0);
 		weights += w;

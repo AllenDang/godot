@@ -19,7 +19,7 @@ bool previous_air(ivec2 id, ivec2 size, vec4 meta, out vec4 result, out float co
 	camera_ray(meta.zw, eye, ray);
 	vec3 world = eye + ray * meta.y - view.drift.xyz;
 	vec4 clip = view.prev_view_proj * vec4(world, 1.0);
-#ifdef LOCAL_FOG_SURFACE
+#if defined(LOCAL_FOG_SURFACE) && !defined(WORLD_SHAFTS)
 	if (meta.x >= 80000.0) clip = view.prev_view_proj * vec4(view.previous_eye.xyz + ray * meta.x, 1.0);
 #endif
 	vec2 uv = clip.xy / max(clip.w, 1e-6) * 0.5 + 0.5;
@@ -73,7 +73,9 @@ void main() {
 		mean /= count;
 		vec4 sigma = sqrt(max(square / count - mean * mean, vec4(0))) * 1.25;
 		vec4 clipped = clamp(ycocg(previous), mean - sigma, mean + sigma);
+#ifndef WORLD_SHAFTS
 		sample_now = mix(sample_now, rgb(mean), 0.22);
+#endif
 		sample_now = mix(sample_now, rgb(clipped), 0.90 * weight);
 	}
 	imageStore(filtered,id,clamp(sample_now,vec4(0),vec4(64000,64000,64000,1)));

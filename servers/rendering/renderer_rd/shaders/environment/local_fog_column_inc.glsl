@@ -1,19 +1,3 @@
-// Evaluate a single world-space sample of the clipped column. The ambient
-// term is prelit per volume, but direct light is always shadowed here.
-float lfv_sun_visibility(vec3 pos) {
-	float z = -pos.z;
-	vec4 splits = LFV_SUN.shadow_split_offsets;
-	if (LFV_SUN.shadow_opacity <= 0.0 || z >= splits.w) return 1.0;
-	vec4 p = vec4(pos, 1.0);
-	vec4 q;
-	if (z < splits.x) q = LFV_SUN.shadow_matrix1 * p;
-	else if (z < splits.y) q = LFV_SUN.shadow_matrix2 * p;
-	else if (z < splits.z) q = LFV_SUN.shadow_matrix3 * p;
-	else q = LFV_SUN.shadow_matrix4 * p;
-	vec3 uvz = q.xyz / q.w;
-	return mix(1.0, step(LFV_SHADOW(uvz.xy), uvz.z + 0.0001), LFV_SUN.shadow_opacity);
-}
-
 vec3 lfv_point_source(uint tile, vec2 depth, vec3 pos, vec3 ray, float g) {
 	uint slice = uint(clamp(floor(log2(max(0.05, -pos.z)) * depth.x + depth.y), 0.0, 63.0));
 	uint first = zbin_grid.data[128u + 2u * slice], last = zbin_grid.data[129u + 2u * slice];

@@ -18,9 +18,9 @@ inline RD::Uniform sampled(int binding, RID sampler, RID texture) {
 	return RD::Uniform(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, binding, Vector<RID>({ sampler, texture }));
 }
 
-// Cloud and local fog share depth reconstruction, independent histories and
+// Clouds, shafts and local fog share depth reconstruction, independent histories and
 // the same attachment blend. Only the march resources and motion model differ.
-template <typename March, typename Temporal, bool Clouds = false>
+template <typename March, typename Temporal, bool Clouds = false, int Scale = 2>
 struct HalfResAir {
 	March march;
 	Temporal temporal;
@@ -32,8 +32,8 @@ struct HalfResAir {
 	HalfResAir() {
 		RD *rd = RD::get_singleton();
 		march.initialize(Vector<String>({ "" }));
-		temporal.initialize(Vector<String>({ "" }));
-		composite.initialize(Vector<String>({ Clouds ? "#define NATIVE_CLOUD\n" : "" }));
+		temporal.initialize(Vector<String>({ Scale == 4 ? "#define WORLD_SHAFTS\n" : "" }));
+		composite.initialize(Vector<String>({ Clouds ? "#define NATIVE_CLOUD\n" : (Scale == 4 ? "#define WORLD_SHAFTS\n" : "") }));
 		march_version = march.version_create();
 		temporal_version = temporal.version_create();
 		composite_version = composite.version_create();
@@ -75,7 +75,7 @@ struct HalfResAir {
 		RD *rd = RD::get_singleton();
 		auto *cache = UniformSetCacheRD::get_singleton();
 		const auto &rb = data->render_buffers;
-		const Size2i size = (rb->get_internal_size() + Size2i(1, 1)) / 2;
+		const Size2i size = (rb->get_internal_size() + Size2i(Scale - 1, Scale - 1)) / Scale;
 		const Size2i history_size = Clouds ? rb->get_internal_size() : size;
 		auto target = [&](StringName name, RD::DataFormat format, Size2i extent) {
 			return rb->create_texture(scope, name, format, RD::TEXTURE_USAGE_STORAGE_BIT | RD::TEXTURE_USAGE_SAMPLING_BIT, RD::TEXTURE_SAMPLES_1, extent);
