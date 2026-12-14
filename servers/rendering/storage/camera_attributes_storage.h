@@ -57,6 +57,7 @@ public:
 		float focus_breathing = 0.0f;
 		float chromatic_aberration = 0.0f;
 		float spherical_aberration = 0.0f;
+		bool dof_temporal = true;
 		float effective_focus_distance_m = 10.0f;
 		float autofocus_target_distance_m = 10.0f;
 	};

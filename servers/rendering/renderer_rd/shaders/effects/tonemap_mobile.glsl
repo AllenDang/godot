@@ -751,8 +751,8 @@ vec3 extracted(vec3 absolute, vec2 uv) {
 }
 vec3 add_lens_effects(vec3 glow, float optical_scale, vec2 uv) {
 	if (use_lens_effects && (params.optics & 4u) != 0u) {
-		// Dirt replaces ordinary glow-map modulation.
-		return glow + textureLod(wide_glow, SCENE_UV(uv), 0.0).rgb * textureLod(glow_map, uv, 0.0).r * optical_scale;
+		// Chromatic RGB lens dirt replaces ordinary glow-map modulation.
+		return glow + textureLod(wide_glow, SCENE_UV(uv), 0.0).rgb * textureLod(glow_map, uv, 0.0).rgb * optical_scale;
 	}
 	if (use_glow_map) {
 		glow = mix(glow, texture(glow_map, uv).rgb * glow, params.glow_map_strength);
@@ -919,7 +919,7 @@ void main() {
 		}
 		if (cinema.halation_flare.z > 0.0) {
 			vec3 flare = textureLod(lens_flare_tex, SCENE_UV(uv_dist), 0.0).rgb;
-			if ((params.optics & 4u) != 0u) flare *= 1.0 + 2.5 * textureLod(glow_map, uv_dist, 0.0).r;
+			if ((params.optics & 4u) != 0u) flare *= vec3(1.0) + 2.5 * textureLod(glow_map, uv_dist, 0.0).rgb;
 			color.rgb += flare * cinema.halation_flare.z;
 		}
 	}

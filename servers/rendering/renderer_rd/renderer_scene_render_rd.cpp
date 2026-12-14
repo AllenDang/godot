@@ -701,7 +701,7 @@ void RendererSceneRenderRD::_render_buffers_post_process_and_tonemap(const Rende
 			rb->allocate_blur_textures();
 			mipmaps = rb->get_texture_format(RB_SCOPE_BUFFERS, RB_TEX_BLUR_1).mipmaps;
 		} else {
-			mipmaps = rb->allocate_glow_textures(color_size, 6, physical);
+			mipmaps = rb->allocate_glow_textures(color_size, physical ? 7 : 6, physical);
 			for (int i = mipmaps; i < glow_levels.size(); ++i) {
 				glow_levels.write[mipmaps - 1] += glow_levels[i];
 			}
@@ -710,7 +710,9 @@ void RendererSceneRenderRD::_render_buffers_post_process_and_tonemap(const Rende
 				float total = 0, radius_weight = 1;
 				const float strength = environment_get_glow_strength(p_render_data->environment);
 				for (int i = 0; i < mipmaps; ++i) {
-					glow_levels.write[i] *= radius_weight;
+					// Energy-conserving dual-lobe Airy PSF: core exponential decay + broad atmospheric veil on coarse octaves.
+					const float broad_veil = (i >= 3) ? (0.035f * Math::pow(1.25f, float(i - 3))) : 0.0f;
+					glow_levels.write[i] *= (radius_weight + broad_veil);
 					radius_weight *= strength;
 					total += glow_levels[i];
 				}

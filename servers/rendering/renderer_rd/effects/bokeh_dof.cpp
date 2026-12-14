@@ -29,6 +29,7 @@
 /**************************************************************************/
 
 #include "bokeh_dof.h"
+#include "exposure_histogram.h"
 
 #include "core/object/callable_mp.h"
 #include "core/os/os.h"
@@ -158,10 +159,30 @@ public:
 	~BokehDofScatterView() override { free_data(); }
 };
 
+class BokehDofTemporalView : public RenderBufferCustomDataRD {
+	GDSOFTCLASS(BokehDofTemporalView, RenderBufferCustomDataRD);
+
+public:
+	uint32_t write_index = 0;
+	uint64_t last_frame = 0;
+	RID camera;
+	uint64_t cut_revision = 0;
+	Size2i prev_eff_half;
+	float last_focus_m = 0.0f;
+	float last_fstop = 0.0f;
+	float last_focal_mm = 0.0f;
+	float last_sph = 0.0f;
+	float last_loca = 0.0f;
+	bool valid = false;
+
+	void configure(RenderSceneBuffersRD *p_render_buffers) override {}
+	void free_data() override { valid = false; }
+};
+
 } // namespace RendererRD
 
 struct BokehDOF::Diaphragm {
-	enum Pass { COC, PREFILTER, TILE_MIN, DILATE, GATHER, HIGHLIGHTS, HIGHLIGHTS_NEAR, FLOOD_FILL, COMPOSITE, PASS_COUNT };
+	enum Pass { COC, PREFILTER, TILE_MIN, DILATE, GATHER, HIGHLIGHTS, HIGHLIGHTS_NEAR, FLOOD_FILL, FLOOD_FILL_TEMPORAL, COMPOSITE, PASS_COUNT };
 	BokehDofAaaCocShaderRD coc;
 	BokehDofAaaDilateShaderRD dilate;
 	BokehDofAaaGatherShaderRD gather;
@@ -185,7 +206,7 @@ struct BokehDOF::Diaphragm {
 		dilate.initialize({ "", "#define DILATE" });
 		gather.initialize(Vector<String>{ "" });
 		highlights.initialize({ "", "#define NEAR_HIGHLIGHTS" });
-		composite.initialize({ "#define FLOOD_FILL", "" });
+		composite.initialize({ "#define FLOOD_FILL", "#define FLOOD_FILL\n#define TEMPORAL_DOF", "" });
 		autofocus.initialize(Vector<String>{ "" });
 		autofocus_version = autofocus.version_create();
 		autofocus_shader = autofocus.version_get_shader(autofocus_version, 0);
@@ -198,10 +219,10 @@ struct BokehDOF::Diaphragm {
 		for (int i = 0; i < 5; ++i) {
 			ShaderRD *program = programs[i];
 			versions[i] = program->version_create();
-			const int count = (program == &gather) ? 1 : 2;
+			const int count = (program == &gather) ? 1 : ((program == &composite) ? 3 : 2);
 			for (int variant = 0; variant < count; ++variant, ++pass) {
 				shaders[pass] = program->version_get_shader(versions[i], variant);
-				const bool mrt = pass == PREFILTER || pass == GATHER || pass == FLOOD_FILL;
+				const bool mrt = pass == PREFILTER || pass == GATHER || pass == FLOOD_FILL || pass == FLOOD_FILL_TEMPORAL;
 				auto blend = RD::PipelineColorBlendState::create_disabled(mrt ? 2 : 1);
 				if (pass == COMPOSITE || pass == HIGHLIGHTS || pass == HIGHLIGHTS_NEAR) {
 					auto &layer = blend.attachments.write[0];
@@ -765,6 +786,49 @@ void BokehDOF::bokeh_dof_aaa(const RenderDataRD *p_data, bool p_back_depth, bool
 	}
 	scatter_view->ensure_views(rb->get_view_count());
 
+	const bool temporal_dof = p_temporal && lens.dof_temporal;
+	Ref<BokehDofTemporalView> tdof;
+	bool tdof_reset = true;
+	Size2i tdof_prev_eff_half = eff_half;
+	if (temporal_dof) {
+		if (rb->has_custom_data(SNAME("bokeh_dof_temporal"))) {
+			tdof = rb->get_custom_data(SNAME("bokeh_dof_temporal"));
+		}
+		if (tdof.is_null()) {
+			tdof.instantiate();
+			rb->set_custom_data(SNAME("bokeh_dof_temporal"), tdof);
+		}
+		const uint64_t frame = RSG::rasterizer->get_frame_number();
+		const auto &scene = *p_data->scene_data;
+		const float active_focus_m = af_active ? lens.effective_focus_distance_m : lens.focus_distance_m;
+		const bool optics_changed = Math::abs(active_focus_m - tdof->last_focus_m) > MAX(0.05f, active_focus_m * 0.02f) ||
+				Math::abs(lens.aperture_fstop - tdof->last_fstop) > 0.05f ||
+				Math::abs(lens.focal_length_mm - tdof->last_focal_mm) > 0.5f ||
+				Math::abs(lens.spherical_aberration - tdof->last_sph) > 0.02f ||
+				Math::abs(lens.chromatic_aberration - tdof->last_loca) > 0.02f;
+		tdof_reset = !tdof->valid || tdof->camera != scene.camera || tdof->cut_revision != scene.cut_revision || tdof->last_frame + 1 != frame || optics_changed;
+		tdof_prev_eff_half = tdof_reset ? eff_half : tdof->prev_eff_half;
+		tdof->write_index ^= 1u;
+		tdof->valid = true;
+		tdof->last_frame = frame;
+		tdof->camera = scene.camera;
+		tdof->cut_revision = scene.cut_revision;
+		tdof->prev_eff_half = eff_half;
+		tdof->last_focus_m = active_focus_m;
+		tdof->last_fstop = lens.aperture_fstop;
+		tdof->last_focal_mm = lens.focal_length_mm;
+		tdof->last_sph = lens.spherical_aberration;
+		tdof->last_loca = lens.chromatic_aberration;
+	} else if (rb->has_custom_data(SNAME("bokeh_dof_temporal"))) {
+		Ref<BokehDofTemporalView> old_tdof = rb->get_custom_data(SNAME("bokeh_dof_temporal"));
+		if (old_tdof.is_valid()) {
+			old_tdof->valid = false;
+		}
+	}
+
+	Projection tdof_correction;
+	tdof_correction.set_depth_correction(p_data->scene_data->flip_y);
+
 	for (uint32_t eye = 0; eye < rb->get_view_count(); ++eye) {
 		push.near_z = p_data->scene_data->view_projection[eye].get_z_near();
 		push.far_z = p_data->scene_data->view_projection[eye].get_z_far();
@@ -789,8 +853,20 @@ void BokehDOF::bokeh_dof_aaa(const RenderDataRD *p_data, bool p_back_depth, bool
 		RID dilated = target(SNAME("dilated_fg_coc"), max_tiles, RD::DATA_FORMAT_R16_SFLOAT);
 		const RID bg = target(SNAME("bg_gather"), max_half);
 		const RID fg = target(SNAME("fg_gather"), max_half);
-		const RID bg_fill = target(SNAME("bg_fill"), max_half);
-		const RID fg_fill = target(SNAME("fg_fill"), max_half);
+		RID bg_out, fg_out, bg_hist_read, fg_hist_read;
+		if (temporal_dof) {
+			const StringName bg_names[2] = { SNAME("bg_hist_0"), SNAME("bg_hist_1") };
+			const StringName fg_names[2] = { SNAME("fg_hist_0"), SNAME("fg_hist_1") };
+			const uint32_t wi = tdof->write_index;
+			const uint32_t ri = wi ^ 1u;
+			bg_out = target(bg_names[wi], max_half, RD::DATA_FORMAT_R16G16B16A16_SFLOAT, false);
+			fg_out = target(fg_names[wi], max_half, RD::DATA_FORMAT_R16G16B16A16_SFLOAT, false);
+			bg_hist_read = target(bg_names[ri], max_half, RD::DATA_FORMAT_R16G16B16A16_SFLOAT, false);
+			fg_hist_read = target(fg_names[ri], max_half, RD::DATA_FORMAT_R16G16B16A16_SFLOAT, false);
+		} else {
+			bg_out = target(SNAME("bg_fill"), max_half);
+			fg_out = target(SNAME("fg_fill"), max_half);
+		}
 		if (eye == 0) {
 			rb->begin_transient_group(RenderSceneBuffersRD::TRANSIENT_GROUP_DOF);
 		}
@@ -857,8 +933,47 @@ void BokehDOF::bokeh_dof_aaa(const RenderDataRD *p_data, bool p_back_depth, bool
 		draw(Pass::GATHER, fbs->get_cache(bg, fg), sample(0, source), sample(1, dilated), sample(2, highlights));
 		draw(Pass::HIGHLIGHTS, fbs->get_cache(bg), sample(0, source), RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 1, far_buf));
 		draw(Pass::HIGHLIGHTS_NEAR, fbs->get_cache(fg), sample(0, source), RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 1, near_buf));
-		draw(Pass::FLOOD_FILL, fbs->get_cache(bg_fill, fg_fill), sample(0, bg), sample(1, fg));
-		draw(Pass::COMPOSITE, fbs->get_cache(color), sample(0, bg_fill, true), sample(1, fg_fill, true), sample(2, coc));
+		if (temporal_dof) {
+			struct TemporalDofPush {
+				float reprojection[16];
+				int32_t eff_half[2];
+				int32_t prev_eff_half[2];
+				int32_t eff_full[2];
+				uint32_t flags;
+				uint32_t pad;
+			} tpush{};
+			static_assert(sizeof(TemporalDofPush) == 96);
+			const auto &scene = *p_data->scene_data;
+			const Projection prev_proj = tdof_correction * scene.prev_view_projection[eye];
+			const Projection curr_proj = tdof_correction * scene.view_projection[eye];
+			const Projection reproj = prev_proj * scene.prev_cam_transform.affine_inverse() * scene.cam_transform * curr_proj.inverse();
+			MaterialStorage::store_camera(reproj, tpush.reprojection);
+			tpush.eff_half[0] = eff_half.x;
+			tpush.eff_half[1] = eff_half.y;
+			tpush.prev_eff_half[0] = tdof_prev_eff_half.x;
+			tpush.prev_eff_half[1] = tdof_prev_eff_half.y;
+			tpush.eff_full[0] = eff_full.x;
+			tpush.eff_full[1] = eff_full.y;
+			const bool has_vel = rb->has_velocity_buffer(false);
+			const RID vel_tex = has_vel ? rb->get_velocity_buffer(false, eye) : TextureStorage::get_singleton()->texture_rd_get_default(TextureStorage::DEFAULT_RD_TEXTURE_BLACK);
+			const RID prev_exp = ExposureHistogram::previous_eye(rb, eye);
+			const bool static_motion = rb->get_msaa_3d() != RSE::VIEWPORT_MSAA_DISABLED && !rd->has_feature(RD::SUPPORTS_FRAMEBUFFER_DEPTH_RESOLVE);
+			tpush.flags = (tdof_reset ? 1u : 0u) | ((has_vel && !static_motion) ? 2u : 0u) | (rb->get_view_count() > 1 ? 4u : 0u);
+			RID fb = fbs->get_cache(bg_out, fg_out);
+			RID set = sets->get_cache(diaphragm->shaders[Pass::FLOOD_FILL_TEMPORAL], 0,
+					sample(0, bg), sample(1, fg), sample(2, bg_hist_read, true), sample(3, fg_hist_read, true),
+					sample(4, depth), sample(5, vel_tex), sample(6, prev_exp));
+			const Rect2i region = drs_active ? Rect2i(Point2i(), eff_half) : Rect2i();
+			auto list = rd->draw_list_begin(fb, RD::DRAW_IGNORE_COLOR_ALL, Vector<Color>(), 1.0f, 0, region);
+			rd->draw_list_bind_render_pipeline(list, diaphragm->pipelines[Pass::FLOOD_FILL_TEMPORAL].get_render_pipeline(RD::INVALID_ID, rd->framebuffer_get_format(fb)));
+			rd->draw_list_bind_uniform_set(list, set, 0);
+			rd->draw_list_set_push_constant(list, &tpush, sizeof(tpush));
+			rd->draw_list_draw(list, false, 1, 3);
+			rd->draw_list_end();
+		} else {
+			draw(Pass::FLOOD_FILL, fbs->get_cache(bg_out, fg_out), sample(0, bg), sample(1, fg));
+		}
+		draw(Pass::COMPOSITE, fbs->get_cache(color), sample(0, bg_out, true), sample(1, fg_out, true), sample(2, coc));
 	}
 	rd->draw_command_end_label();
 }

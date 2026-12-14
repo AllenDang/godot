@@ -96,18 +96,35 @@ void main() {
 		}
 	}
 
-	// Rings 1..3 (6 + 12 + 18 = 36 taps): angle-step rotation recurrence, SFU-free
-	// polynomial polygon aperture, squared-distance cat's-eye, and stratified annulus jitter.
+	// CoC-adaptive stratified rings (7 / 19 / 37 taps) clamped by tier max_rings.
+	// Each ring count uses exact area-conserving annuli spanning [0, 1] with outer
+	// nominal radius = ring / num_rings so rim sampling and LoCA/SA radial profiles stay exact.
+	float max_r = max(far_radius, near_radius);
+	int tier_rings = max_r <= 1.75 ? 1 : (max_r <= 4.5 ? 2 : 3);
+	int cap_rings = int(clamp(params.max_rings, 1u, 3u));
+	int num_rings = min(tier_rings, cap_rings);
+
 	float base_ign = ign(gl_FragCoord.xy, frame);
 	float base_ign_yx = ign(gl_FragCoord.yx, frame);
-	for (int ring = 1; ring <= 3; ++ring) {
+	for (int ring = 1; ring <= num_rings; ++ring) {
 		int count = 6 * ring;
 		float dtheta = ring == 1 ? 1.04719755 : (ring == 2 ? 0.52359878 : 0.34906585);
 		float cs = ring == 1 ? 0.5 : (ring == 2 ? 0.86602540 : 0.93969262);
 		float sn = ring == 1 ? 0.86602540 : (ring == 2 ? 0.5 : 0.34202014);
-		float rl = ring == 1 ? 0.16439899 : (ring == 2 ? 0.43495884 : 0.71660166);
-		float rh = ring == 1 ? 0.43495884 : (ring == 2 ? 0.71660166 : 1.00000000);
-		float radius = float(ring) * (1.0 / 3.0);
+		float rl, rh, radius;
+		if (num_rings == 1) {
+			rl = 0.37796447;
+			rh = 1.00000000;
+			radius = 1.00000000;
+		} else if (num_rings == 2) {
+			rl = ring == 1 ? 0.22941573 : 0.60697698;
+			rh = ring == 1 ? 0.60697698 : 1.00000000;
+			radius = float(ring) * 0.5;
+		} else {
+			rl = ring == 1 ? 0.16439899 : (ring == 2 ? 0.43495884 : 0.71660166);
+			rh = ring == 1 ? 0.43495884 : (ring == 2 ? 0.71660166 : 1.00000000);
+			radius = float(ring) * (1.0 / 3.0);
+		}
 		float theta = dtheta * fract(base_ign + 0.371 * float(ring));
 		vec2 dir = vec2(cos(theta), sin(theta));
 		for (int i = 0; i < count; ++i) {

@@ -148,6 +148,9 @@ void RendererCameraAttributes::camera_attributes_set_dof_optics(RID p_camera_att
 	if (p_optics.has("spherical_aberration")) {
 		d.spherical_aberration = CLAMP(float(p_optics["spherical_aberration"]), -1.0f, 1.0f);
 	}
+	if (p_optics.has("temporal")) {
+		d.dof_temporal = bool(p_optics["temporal"]);
+	}
 	if (!d.autofocus_enabled || !prev_af) {
 		d.effective_focus_distance_m = d.focus_distance_m;
 		d.autofocus_target_distance_m = d.focus_distance_m;
@@ -170,6 +173,7 @@ Dictionary RendererCameraAttributes::camera_attributes_get_dof_optics(RID p_came
 	result["focus_breathing"] = d.focus_breathing;
 	result["chromatic_aberration"] = d.chromatic_aberration;
 	result["spherical_aberration"] = d.spherical_aberration;
+	result["temporal"] = d.dof_temporal;
 	result["effective_focus_distance_m"] = d.effective_focus_distance_m;
 	result["autofocus_target_distance_m"] = d.autofocus_target_distance_m;
 	return result;
