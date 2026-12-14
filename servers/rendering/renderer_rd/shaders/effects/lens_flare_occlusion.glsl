@@ -16,6 +16,8 @@ layout(set = 0, binding = 0, std140) uniform OcclusionParams {
 	uint reset;
 	float aspect;
 	uint pad;
+	vec2 depth_uv_scale;
+	vec2 depth_uv_max;
 } params;
 
 layout(set = 0, binding = 1) uniform sampler2D depth_tex;
@@ -48,7 +50,8 @@ void main() {
 			continue;
 		}
 		valid_taps += 1.0;
-		float raw_d = textureLod(depth_tex, tap_uv, 0.0).r;
+		vec2 depth_uv = min(tap_uv * params.depth_uv_scale, params.depth_uv_max);
+		float raw_d = textureLod(depth_tex, depth_uv, 0.0).r;
 		if (is_sun) {
 			unoccluded += (raw_d <= 1e-5) ? 1.0 : 0.0;
 		} else {

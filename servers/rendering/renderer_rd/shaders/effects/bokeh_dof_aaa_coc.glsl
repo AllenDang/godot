@@ -23,7 +23,7 @@ float signed_radius(float z) {
 		float f_m = f * 0.001;
 		float focus = params.autofocus_enabled != 0u ? texelFetch(autofocus_tex, ivec2(0, 0), 0).r : params.focus_distance_m;
 		return 0.5 * f * f_m / (max(params.aperture_fstop, 0.5) * max(focus - f_m, 0.01)) *
-				((z - focus) / max(z, 0.05)) * (float(textureSize(source, 0).x) / 36.0);
+				((z - focus) / max(z, 0.05)) * (float(unpack_size(params.eff_full_packed).x) / 36.0);
 	}
 	bool foreground = params.near_enabled != 0u && z < params.near_focus;
 	float delta = foreground ? params.near_focus - z : z - params.far_focus;
@@ -95,7 +95,7 @@ float inverse_area(float radius, vec2 field) {
 
 void main() {
 	ivec2 p = ivec2(gl_FragCoord.xy) * 2;
-	ivec2 last = textureSize(source, 0) - 1;
+	ivec2 last = unpack_size(params.eff_full_packed) - 1;
 	float radii[4];
 	float nearest = 0.0, farthest = 0.0;
 	for (int i = 0; i < 4; ++i) {

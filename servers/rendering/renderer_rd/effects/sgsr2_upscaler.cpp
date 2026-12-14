@@ -69,13 +69,14 @@ StringName SGSR2TemporalUpscaler::resolve(RenderSceneBuffersRD &rb, const Frame 
 	RID current = slice(motion[write_index]);
 	RID ycocg = slice(SNAME("ycocg"));
 	RID activation = slice(SNAME("activation"));
+	const Size2i eff = rb.get_effective_internal_size();
 	RD::get_singleton()->draw_command_begin_label("SGSR2 Temporal");
 	dispatch(CONVERT, sets->get_cache(kernels[CONVERT], 0, params, sample(1, f.color), sample(2, f.depth),
 							  sample(3, f.velocity), sample(4, f.reactive), image(6, current), image(7, ycocg)),
-			rb.get_internal_size());
+			eff);
 	dispatch(ACTIVATE, sets->get_cache(kernels[ACTIVATE], 0, params, sample(1, current), sample(2, ycocg),
 							   sample(3, slice(motion[write_index ^ 1])), image(4, activation)),
-			rb.get_internal_size());
+			eff);
 	dispatch(UPSCALE, sets->get_cache(kernels[UPSCALE], 0, params, sample(1, ycocg), sample(2, activation),
 							  image(3, slice(history[write_index])), sample(4, current), sample(7, slice(history[write_index ^ 1]), true), sample(8, f.previous_exposure)),
 			rb.get_target_size());

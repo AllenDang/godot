@@ -755,6 +755,8 @@ public:
 	FUNC2(viewport_set_fsr_sharpness, RID, float)
 	FUNC1RC(Dictionary, viewport_get_postfx, RID)
 	FUNC5(viewport_set_postfx, RID, int, int, float, float)
+	FUNC5(viewport_set_drs, RID, bool, float, float, float)
+	FUNC1RC(Dictionary, viewport_get_drs_info, RID)
 	FUNC2(viewport_set_texture_mipmap_bias, RID, float)
 	FUNC2(viewport_set_anisotropic_filtering_level, RID, RSE::ViewportAnisotropicFiltering)
 

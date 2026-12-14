@@ -9,6 +9,10 @@ void main() {
 #[fragment]
 #version 450
 #VERSION_DEFINES
+layout(push_constant, std430) uniform SizePush {
+	ivec2 eff_half;
+	ivec2 eff_tiles;
+} sz;
 layout(set = 0, binding = 0) uniform sampler2D background;
 layout(set = 0, binding = 1) uniform sampler2D foreground;
 layout(location = 0) out vec4 result;
@@ -18,7 +22,7 @@ layout(location = 1) out vec4 near_result;
 
 void main() {
 	ivec2 p = ivec2(gl_FragCoord.xy);
-	ivec2 last = textureSize(background, 0) - 1;
+	ivec2 last = sz.eff_half - 1;
 	float center = texelFetch(background, p, 0).a;
 	vec4 bg = vec4(0.0), fg = vec4(0.0);
 	for (int y = -1; y <= 1; ++y) {
@@ -43,7 +47,8 @@ layout(set = 0, binding = 2) uniform sampler2D circles;
 
 void main() {
 	float coc = texelFetch(circles, ivec2(gl_FragCoord.xy), 0).r;
-	vec2 uv = gl_FragCoord.xy / (2.0 * vec2(textureSize(background, 0)));
+	vec2 half_pos = clamp(gl_FragCoord.xy * 0.5, vec2(0.5), vec2(sz.eff_half) - 0.5);
+	vec2 uv = half_pos / vec2(textureSize(background, 0));
 	vec4 bg = textureLod(background, uv, 0.0);
 	vec4 fg = textureLod(foreground, uv, 0.0);
 	float far_blend = smoothstep(0.5, 2.0, coc);

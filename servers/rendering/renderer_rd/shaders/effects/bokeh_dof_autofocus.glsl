@@ -23,6 +23,8 @@ layout(push_constant, std430) uniform AFParams {
 	float dt;
 	float init_focus_m;
 	uint flags; // bit 0: orthogonal, bit 1: snap_reset
+	ivec2 eff_size;
+	ivec2 pad;
 } params;
 
 shared float s_depths[25];
@@ -35,7 +37,7 @@ void main() {
 	if (lx < 5u && ly < 5u) {
 		uint k = ly * 5u + lx;
 		vec2 u_off = vec2(float(lx) - 2.0, float(ly) - 2.0) * 0.5;
-		ivec2 tex_size = textureSize(depth_tex, 0);
+		ivec2 tex_size = (params.eff_size.x > 0 && params.eff_size.y > 0) ? params.eff_size : textureSize(depth_tex, 0);
 		vec2 size = max(vec2(tex_size), vec2(1.0));
 		float aspect = size.x / size.y;
 		vec2 uv = clamp(params.roi_uv + vec2(u_off.x * params.roi_radius_v / aspect, u_off.y * params.roi_radius_v), vec2(0.0), vec2(1.0));

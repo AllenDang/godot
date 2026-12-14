@@ -524,23 +524,33 @@ void BokehDOF::process_pre_temporal(const RenderDataRD *p_data, bool p_back_dept
 		bokeh_dof_aaa(p_data, p_back_depth, p_temporal);
 		return;
 	}
-	const Size2i half = (rb->get_internal_size() + Size2i(1, 1)) / 2;
-	const Size2i tiles = (half + Size2i(7, 7)) / 8;
+	const Size2i max_full = rb->get_internal_size();
+	const Size2i max_half = (max_full + Size2i(1, 1)) / 2;
+	const Size2i max_tiles = (max_half + Size2i(7, 7)) / 8;
+	const Size2i eff_full = rb->get_effective_internal_size();
+	const Size2i eff_half = (eff_full + Size2i(1, 1)) / 2;
+	const Size2i eff_tiles = (eff_half + Size2i(7, 7)) / 8;
+	const bool drs_active = rb->is_dynamic_resolution_active();
 	const StringName names[] = { SNAME("prefilter"), SNAME("tiles"), SNAME("dilated"), SNAME("near"), SNAME("far") };
 	const StringName scope = SNAME("bokeh_dof");
 	for (int i = 0; i < 5; ++i) {
 		const bool tile = i == 1 || i == 2;
 		if (!rb->has_texture(scope, names[i])) {
 			rb->create_transient_texture(scope, names[i], RenderSceneBuffersRD::TRANSIENT_GROUP_DOF, tile ? RD::DATA_FORMAT_R16G16_SFLOAT : RD::DATA_FORMAT_R16G16B16A16_SFLOAT,
-					RD::TEXTURE_USAGE_SAMPLING_BIT | RD::TEXTURE_USAGE_COLOR_ATTACHMENT_BIT, RD::TEXTURE_SAMPLES_1, tile ? tiles : half);
+					RD::TEXTURE_USAGE_SAMPLING_BIT | RD::TEXTURE_USAGE_COLOR_ATTACHMENT_BIT, RD::TEXTURE_SAMPLES_1, tile ? max_tiles : max_half);
 		}
 	}
 	rb->begin_transient_group(RenderSceneBuffersRD::TRANSIENT_GROUP_DOF);
+	auto pack_sz = [](const Size2i &s) -> uint32_t { return (uint32_t(s.y) << 16u) | (uint32_t(s.x) & 0xffffu); };
 	struct {
 		float near_z, far_z, near_focus, far_focus;
 		float near_transition, far_transition, radius, phase;
 		uint32_t near_enabled, far_enabled, orthogonal, temporal;
+		uint32_t eff_full_packed, eff_half_packed, eff_tiles_packed, pad;
 	} push{};
+	push.eff_full_packed = pack_sz(eff_full);
+	push.eff_half_packed = pack_sz(eff_half);
+	push.eff_tiles_packed = pack_sz(eff_tiles);
 	push.near_focus = attrs->camera_attributes_get_dof_near_distance(camera);
 	push.far_focus = attrs->camera_attributes_get_dof_far_distance(camera);
 	push.near_transition = attrs->camera_attributes_get_dof_near_transition(camera);
@@ -581,7 +591,9 @@ void BokehDOF::process_pre_temporal(const RenderDataRD *p_data, bool p_back_dept
 				set = i == bokeh.PREFILTER ? sets->get_cache(shader, 0, sample(0, color), sample(1, depth)) :
 						sets->get_cache(shader, 0, sample(0, images[i - 1]));
 			}
-			auto list = rd->draw_list_begin(fb, i == bokeh.COMPOSITE ? RD::DRAW_DEFAULT_ALL : RD::DRAW_IGNORE_COLOR_ALL);
+			const Size2i pass_sz = (i == bokeh.COMPOSITE) ? eff_full : ((i == bokeh.CLASSIFY || i == bokeh.DILATE) ? eff_tiles : eff_half);
+			const Rect2i region = drs_active ? Rect2i(Point2i(), pass_sz) : Rect2i();
+			auto list = rd->draw_list_begin(fb, i == bokeh.COMPOSITE ? RD::DRAW_DEFAULT_ALL : RD::DRAW_IGNORE_COLOR_ALL, Vector<Color>(), 1.0f, 0, region);
 			rd->draw_list_bind_render_pipeline(list, bokeh.raster_pipelines[i].get_render_pipeline(RD::INVALID_ID, rd->framebuffer_get_format(fb)));
 			rd->draw_list_bind_uniform_set(list, set, 0);
 			rd->draw_list_set_push_constant(list, &push, sizeof(push));
@@ -606,8 +618,11 @@ void BokehDOF::bokeh_dof_aaa(const RenderDataRD *p_data, bool p_back_depth, bool
 		float focal_length_mm, aperture_fstop, focus_distance_m, max_coc_px;
 		float blades, curvature, rotation, cats_eye;
 		uint32_t autofocus_enabled;
-		float chromatic_aberration, spherical_aberration, pad0;
+		float chromatic_aberration, spherical_aberration;
+		uint32_t max_rings;
+		uint32_t eff_full_packed, eff_half_packed, eff_tiles_packed, pad1;
 	} push{};
+	static_assert(sizeof(push) <= 128);
 	const bool af_active = lens.dof_physical_mode && lens.autofocus_enabled;
 	push.near_focus = camera->dof_blur_near_distance;
 	push.far_focus = camera->dof_blur_far_distance;
@@ -630,10 +645,19 @@ void BokehDOF::bokeh_dof_aaa(const RenderDataRD *p_data, bool p_back_depth, bool
 	push.autofocus_enabled = af_active ? 1u : 0u;
 	push.chromatic_aberration = lens.chromatic_aberration;
 	push.spherical_aberration = lens.spherical_aberration;
+	push.max_rings = 3u;
 
-	const Size2i full = rb->get_internal_size();
-	const Size2i half = (full + Size2i(1, 1)) / 2;
-	const Size2i tiles = (half + Size2i(15, 15)) / 16;
+	const Size2i max_full = rb->get_internal_size();
+	const Size2i max_half = (max_full + Size2i(1, 1)) / 2;
+	const Size2i max_tiles = (max_half + Size2i(15, 15)) / 16;
+	const Size2i eff_full = rb->get_effective_internal_size();
+	const Size2i eff_half = (eff_full + Size2i(1, 1)) / 2;
+	const Size2i eff_tiles = (eff_half + Size2i(15, 15)) / 16;
+	const bool drs_active = rb->is_dynamic_resolution_active();
+	auto pack_sz = [](const Size2i &s) -> uint32_t { return (uint32_t(s.y) << 16u) | (uint32_t(s.x) & 0xffffu); };
+	push.eff_full_packed = pack_sz(eff_full);
+	push.eff_half_packed = pack_sz(eff_half);
+	push.eff_tiles_packed = pack_sz(eff_tiles);
 	const StringName scope = SNAME("bokeh_dof");
 	RD *rd = RD::get_singleton();
 	auto *sets = UniformSetCacheRD::get_singleton();
@@ -691,6 +715,8 @@ void BokehDOF::bokeh_dof_aaa(const RenderDataRD *p_data, bool p_back_depth, bool
 			float dt;
 			float init_focus_m;
 			uint32_t flags;
+			int32_t eff_size[2];
+			int32_t pad[2];
 		} af_push{};
 		af_push.roi_uv[0] = lens.autofocus_mode == 0 ? 0.5f : lens.autofocus_uv_x;
 		af_push.roi_uv[1] = lens.autofocus_mode == 0 ? 0.5f : lens.autofocus_uv_y;
@@ -704,6 +730,8 @@ void BokehDOF::bokeh_dof_aaa(const RenderDataRD *p_data, bool p_back_depth, bool
 		af_push.dt = MAX(p_data->scene_data->time_step, 0.0f);
 		af_push.init_focus_m = lens.focus_distance_m;
 		af_push.flags = (p_data->scene_data->cam_orthogonal ? 1u : 0u) | (snap_reset ? 2u : 0u);
+		af_push.eff_size[0] = eff_full.x;
+		af_push.eff_size[1] = eff_full.y;
 
 		const RID depth0 = p_back_depth ? rb->get_texture_slice(RB_SCOPE_BUFFERS, RB_TEX_BACK_DEPTH, 0, 0) : rb->get_depth_texture(0);
 		RID af_set = sets->get_cache(diaphragm->autofocus_shader, 0,
@@ -753,16 +781,16 @@ void BokehDOF::bokeh_dof_aaa(const RenderDataRD *p_data, bool p_back_depth, bool
 			return rb->get_texture_slice(scope, name, eye, 0);
 		};
 		// full_coc is read later by TonemapMobile RCAS suppression so it stays persistent;
-		// all half-res & tile DoF intermediates alias cleanly in TRANSIENT_GROUP_DOF.
-		const RID coc = target(SNAME("full_coc"), full, RD::DATA_FORMAT_R16_SFLOAT, false);
-		const RID source = target(SNAME("prefilter"), half);
-		const RID highlights = target(SNAME("highlights"), half);
-		RID tile = target(SNAME("fg_tile_coc"), tiles, RD::DATA_FORMAT_R16_SFLOAT);
-		RID dilated = target(SNAME("dilated_fg_coc"), tiles, RD::DATA_FORMAT_R16_SFLOAT);
-		const RID bg = target(SNAME("bg_gather"), half);
-		const RID fg = target(SNAME("fg_gather"), half);
-		const RID bg_fill = target(SNAME("bg_fill"), half);
-		const RID fg_fill = target(SNAME("fg_fill"), half);
+		// all half-res & tile DoF intermediates alias cleanly in TRANSIENT_GROUP_DOF at fixed max sizes.
+		const RID coc = target(SNAME("full_coc"), max_full, RD::DATA_FORMAT_R16_SFLOAT, false);
+		const RID source = target(SNAME("prefilter"), max_half);
+		const RID highlights = target(SNAME("highlights"), max_half);
+		RID tile = target(SNAME("fg_tile_coc"), max_tiles, RD::DATA_FORMAT_R16_SFLOAT);
+		RID dilated = target(SNAME("dilated_fg_coc"), max_tiles, RD::DATA_FORMAT_R16_SFLOAT);
+		const RID bg = target(SNAME("bg_gather"), max_half);
+		const RID fg = target(SNAME("fg_gather"), max_half);
+		const RID bg_fill = target(SNAME("bg_fill"), max_half);
+		const RID fg_fill = target(SNAME("fg_fill"), max_half);
 		if (eye == 0) {
 			rb->begin_transient_group(RenderSceneBuffersRD::TRANSIENT_GROUP_DOF);
 		}
@@ -770,15 +798,28 @@ void BokehDOF::bokeh_dof_aaa(const RenderDataRD *p_data, bool p_back_depth, bool
 		const RID far_buf = scatter_view->far_emitters[eye];
 		const RID near_buf = scatter_view->near_emitters[eye];
 
+		auto pass_extent = [&](Pass pass) -> Size2i {
+			if (pass == Pass::COC || pass == Pass::COMPOSITE) {
+				return eff_full;
+			}
+			if (pass == Pass::TILE_MIN || pass == Pass::DILATE) {
+				return eff_tiles;
+			}
+			return eff_half;
+		};
 		auto draw = [&](Pass pass, RID fb, const auto &...inputs) {
 			const bool scatter = pass == Pass::HIGHLIGHTS || pass == Pass::HIGHLIGHTS_NEAR;
 			const bool load = scatter || pass == Pass::COMPOSITE;
 			RID set = sets->get_cache(diaphragm->shaders[pass], 0, inputs...);
-			auto list = rd->draw_list_begin(fb, load ? RD::DRAW_DEFAULT_ALL : RD::DRAW_IGNORE_COLOR_ALL);
+			const Rect2i region = drs_active ? Rect2i(Point2i(), pass_extent(pass)) : Rect2i();
+			auto list = rd->draw_list_begin(fb, load ? RD::DRAW_DEFAULT_ALL : RD::DRAW_IGNORE_COLOR_ALL, Vector<Color>(), 1.0f, 0, region);
 			rd->draw_list_bind_render_pipeline(list, diaphragm->pipelines[pass].get_render_pipeline(RD::INVALID_ID, rd->framebuffer_get_format(fb)));
 			rd->draw_list_bind_uniform_set(list, set, 0);
 			if (pass == Pass::COC || pass == Pass::PREFILTER || pass == Pass::GATHER || scatter) {
 				rd->draw_list_set_push_constant(list, &push, sizeof(push));
+			} else if (pass == Pass::TILE_MIN || pass == Pass::DILATE || pass == Pass::FLOOD_FILL || pass == Pass::COMPOSITE) {
+				const int32_t sz_push[4] = { eff_half.x, eff_half.y, eff_tiles.x, eff_tiles.y };
+				rd->draw_list_set_push_constant(list, sz_push, sizeof(sz_push));
 			}
 			if (scatter) {
 				rd->draw_list_draw_indirect(list, false, indirect_buf, pass == Pass::HIGHLIGHTS_NEAR ? 16u : 0u, 1u, 16u);
@@ -798,10 +839,12 @@ void BokehDOF::bokeh_dof_aaa(const RenderDataRD *p_data, bool p_back_depth, bool
 					RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 2, indirect_buf),
 					RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 3, far_buf),
 					RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 4, near_buf));
+			const int32_t emit_push[4] = { eff_half.x, eff_half.y, 16384, 0 };
 			RD::ComputeListID emit_cl = rd->compute_list_begin();
 			rd->compute_list_bind_compute_pipeline(emit_cl, diaphragm->emit_pipeline);
 			rd->compute_list_bind_uniform_set(emit_cl, emit_set, 0);
-			rd->compute_list_dispatch(emit_cl, (half.x + 7) / 8, (half.y + 7) / 8, 1);
+			rd->compute_list_set_push_constant(emit_cl, emit_push, sizeof(emit_push));
+			rd->compute_list_dispatch(emit_cl, (eff_half.x + 7) / 8, (eff_half.y + 7) / 8, 1);
 			rd->compute_list_end();
 		}
 		draw(Pass::TILE_MIN, fbs->get_cache(tile), sample(0, source));

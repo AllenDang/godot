@@ -1325,7 +1325,7 @@ Vector2 RenderAngeUnified::get_shadow_receiver_depths(const Ref<RenderSceneBuffe
 	const uint64_t frame = RSG::rasterizer->get_frame_number();
 	const Transform3D &camera = p_camera.main_transform;
 	if (state.scenario != p_scenario || state.layers != p_layers || frame > state.last_view_frame + 1 ||
-			state.size != rb->get_internal_size() || state.projection != p_camera.main_projection ||
+			state.size != rb->get_effective_internal_size() || state.projection != p_camera.main_projection ||
 			state.camera.origin.distance_to(camera.origin) > MAX(real_t(1.0), state.depths.x * 0.5) ||
 			state.camera.basis.get_column(2).dot(camera.basis.get_column(2)) < 0.94 ||
 			state.camera.basis.get_column(0).dot(camera.basis.get_column(0)) < 0.94) {
@@ -1333,7 +1333,7 @@ Vector2 RenderAngeUnified::get_shadow_receiver_depths(const Ref<RenderSceneBuffe
 		state.depths = Vector2();
 		state.next_sample_frame = frame;
 	}
-	state.size = rb->get_internal_size();
+	state.size = rb->get_effective_internal_size();
 	state.scenario = p_scenario;
 	state.layers = p_layers;
 	state.last_view_frame = frame;
@@ -1679,7 +1679,7 @@ RenderAngeUnified::TileLightFeatures RenderAngeUnified::_build_unified_lighting_
 	}
 
 	zbin_light_grid.build(
-			rb->get_internal_size(),
+			rb->get_effective_internal_size(),
 			cam_proj,
 			view_inv_xform,
 			p_render_data->scene_data->z_near,
@@ -1928,7 +1928,7 @@ void RenderAngeUnified::_render_scene(RenderDataRD *p_render_data, const Color &
 		samplers = RendererRD::MaterialStorage::get_singleton()->samplers_rd_get_default();
 		global_pipeline_data_required.use_reflection_probes = true;
 	} else if (rb_data.is_valid()) {
-		screen_size = rb->get_internal_size();
+		screen_size = rb->get_effective_internal_size();
 		rb_data->ensure_allocated(rb->get_base_data_format());
 		rb_data->curr_depth_ping = rb_data->prev_frame_valid ? (1u - rb_data->last_valid_depth_ping) : 0u;
 		samplers = rb->get_samplers();
@@ -2180,7 +2180,8 @@ void RenderAngeUnified::_render_scene(RenderDataRD *p_render_data, const Color &
 			!global_surface_data.depth_texture_used && !p_render_data->compositor.is_valid() &&
 			get_debug_draw_mode() == RSE::VIEWPORT_DEBUG_DRAW_DISABLED &&
 			rb->get_screen_space_aa() == RSE::VIEWPORT_SCREEN_SPACE_AA_DISABLED &&
-			rb->get_internal_size() == rb->get_target_size() &&
+			rb->get_effective_internal_size() == rb->get_target_size() &&
+			!rb->is_dynamic_resolution_active() &&
 			scaling_mode == RSE::VIEWPORT_SCALING_3D_MODE_OFF &&
 			(p_render_data->render_region == Rect2i() || p_render_data->render_region == Rect2i(Point2i(), rb->get_target_size())) &&
 			texture_storage->render_target_get_msaa(render_target) == RSE::VIEWPORT_MSAA_DISABLED &&

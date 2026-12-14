@@ -795,7 +795,8 @@ void RealtimeHybridGI::update_world_and_screen_probes(
 			RD::ComputeListID cl = rd->compute_list_begin();
 			rd->compute_list_bind_compute_pipeline(cl, pyramid_pipeline[pyramid_fused_mode]);
 			rd->compute_list_bind_uniform_set(cl, set, 0);
-			const int32_t push[4] = { level, 0, 0, 0 };
+			const Size2i prev_src_sz = (level == 0) ? p_rb->get_prev_effective_internal_size() : Size2i();
+			const int32_t push[4] = { level, prev_src_sz.x, prev_src_sz.y, 0 };
 			rd->compute_list_set_push_constant(cl, push, sizeof(push));
 			rd->compute_list_dispatch(cl, uint32_t((extent_next.x + 7) / 8), uint32_t((extent_next.y + 7) / 8), 1u);
 			if (screen_trace && use_guide && guide_done < ready_depth) {
@@ -848,7 +849,8 @@ void RealtimeHybridGI::update_world_and_screen_probes(
 			RD::ComputeListID cl = rd->compute_list_begin();
 			rd->compute_list_bind_compute_pipeline(cl, pyramid_pipeline[active_mode]);
 			rd->compute_list_bind_uniform_set(cl, set, 0);
-			const int32_t push[4] = { level, 0, 0, 0 };
+			const Size2i prev_src_sz = (level == 0) ? p_rb->get_prev_effective_internal_size() : Size2i();
+			const int32_t push[4] = { level, prev_src_sz.x, prev_src_sz.y, 0 };
 			rd->compute_list_set_push_constant(cl, push, sizeof(push));
 			rd->compute_list_dispatch_threads(cl, extent.x, extent.y, 1);
 			if (screen_trace && use_guide && guide_done < ready_depth) {

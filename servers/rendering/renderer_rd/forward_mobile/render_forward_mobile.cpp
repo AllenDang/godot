@@ -1028,9 +1028,9 @@ void RenderForwardMobile::_render_scene(RenderDataRD *p_render_data, const Color
 		global_pipeline_data_required.use_reflection_probes = true;
 	} else if (rb_data.is_valid()) {
 		// setup rendering to render buffer
-		screen_size = p_render_data->render_buffers->get_internal_size();
+		screen_size = p_render_data->render_buffers->get_effective_internal_size();
 
-		if (rb->get_scaling_3d_mode() != RSE::VIEWPORT_SCALING_3D_MODE_OFF || using_taa || using_upscaling) {
+		if (rb->get_scaling_3d_mode() != RSE::VIEWPORT_SCALING_3D_MODE_OFF || rb->is_dynamic_resolution_active() || using_taa || using_upscaling) {
 			// can't do blit subpass because we're scaling or temporally resolving
 			using_subpass_post_process = false;
 		} else if (RSG::camera_attributes->camera_attributes_uses_dof(p_render_data->camera_attributes) || (p_render_data->environment.is_valid() && (post_neighborhood || RendererRD::ExposureHistogram::display_texture(rb).is_valid() || environment_get_glow_enabled(p_render_data->environment) || RSG::camera_attributes->camera_attributes_uses_auto_exposure(p_render_data->camera_attributes) || environment_get_background(p_render_data->environment) == RSE::ENV_BG_CANVAS))) {

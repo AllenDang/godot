@@ -44,7 +44,7 @@ vec3 unpack_oct_normal(vec2 f) {
 }
 
 void main() {
-	ivec2 size = textureSize(color, 0);
+	ivec2 size = ivec2(params.render_size);
 	vec2 q = uv * vec2(size) - params.jitter;
 	ivec2 center = ivec2(floor(q));
 	ivec2 base = ivec2(floor(q - 0.5));
@@ -81,7 +81,8 @@ void main() {
 	Geometry g = geometry_at(center);
 	depth_vel = vec4(g.linear_z, g.motion, mu.x);
 	vec2 old_uv = uv + g.motion;
-	vec2 rm_raw = textureLod(reactive, q / vec2(size), 0.0).rg;
+	vec2 reactive_uv = clamp(q, vec2(0.5), vec2(size) - 0.5) / vec2(textureSize(reactive, 0));
+	vec2 rm_raw = textureLod(reactive, reactive_uv, 0.0).rg;
 	float coverage = clamp(finite_value(rm_raw.r), 0.0, 1.0);
 	float shading_change = clamp(finite_value(rm_raw.g), 0.0, 1.0);
 	if (params.has_normals != 0u) {
@@ -153,7 +154,8 @@ vec3 load_color(ivec2 p) {
 
 void main() {
 	ivec2 p = ivec2(gl_FragCoord.xy);
-	vec2 q = uv - params.jitter / vec2(textureSize(scene_color, 0));
+	vec2 q_px = clamp(uv * params.render_size - params.jitter, vec2(0.5), params.render_size - 0.5);
+	vec2 q = q_px / vec2(textureSize(scene_color, 0));
 	vec3 c = load_color(p);
 	resolved = vec4(c, clamp(finite_value(textureLod(scene_color, q, 0.0).a), 0.0, 1.0));
 	float sharpness = params.sharpness;
@@ -191,6 +193,7 @@ layout(push_constant,std430) uniform Params {
 	uint reset, ortho;
 	vec2 previous_jitter;
 	uint multiview, static_motion;
+	uint render_size_packed, prev_render_size_packed;
 } params;
 vec3 ycocg(vec3 c) { return vec3(dot(c,vec3(.25,.5,.25)),(c.r-c.b)*.5,(-c.r+2.0*c.g-c.b)*.25); }
 vec3 rgb(vec3 c) { return vec3(c.x+c.y-c.z,c.x+c.z,c.x-c.y-c.z); }
@@ -228,9 +231,10 @@ float linear_z(float z) {
 }
 #endif
 void main() {
-	ivec2 p=ivec2(gl_FragCoord.xy), size=textureSize(depth,0);
-	ivec2 closest=p;
-	float nearest_z=texelFetch(depth,p,0).r;
+	ivec2 p=ivec2(gl_FragCoord.xy);
+	ivec2 size=ivec2(params.render_size_packed & 0xffffu, params.render_size_packed >> 16u);
+	ivec2 closest=clamp(p,ivec2(0),size-1);
+	float nearest_z=texelFetch(depth,closest,0).r;
 #ifdef SAVE_DEPTH
 	saved_depth=nearest_z;
 #endif
@@ -263,7 +267,9 @@ void main() {
 #else
 	vec2 old_uv=unjittered+v+params.previous_jitter;
 	float expected=linear_z(clamp(ndc.z,0.0,1.0));
-	float observed=linear_z(textureLod(old_depth,old_uv,0.0).r);
+	vec2 prev_rsize=vec2(params.prev_render_size_packed & 0xffffu, params.prev_render_size_packed >> 16u);
+	vec2 old_depth_uv=clamp(old_uv*prev_rsize,vec2(0.5),prev_rsize-0.5)/vec2(textureSize(old_depth,0));
+	float observed=linear_z(textureLod(old_depth,old_depth_uv,0.0).r);
 	bool inside=prev.w>0.0 && all(greaterThanEqual(old_uv,vec2(0))) && all(lessThanEqual(old_uv,vec2(1)));
 	motion.z=float(params.reset==0u && inside && abs(expected-observed)<=max(.02,.025*expected));
 	mean_color=vec4(mean,0);
@@ -286,7 +292,8 @@ layout(location=0) out vec4 resolved;
 #include "temporal_catmull_rom_inc.glsl"
 #ifndef TSR
 void main() {
-	vec2 coord=uv+params.jitter/vec2(textureSize(color,0));
+	vec2 rsize=vec2(params.render_size_packed & 0xffffu, params.render_size_packed >> 16u);
+	vec2 coord=clamp(uv*rsize+params.jitter,vec2(0.5),rsize-0.5)/vec2(textureSize(color,0));
 	resolved=textureLod(color,coord,0.0);
 	resolved.rgb = finite_hdr(resolved.rgb);
 	vec3 mv=textureLod(motion,coord,0.0).xyz;

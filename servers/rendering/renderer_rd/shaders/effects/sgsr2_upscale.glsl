@@ -24,7 +24,7 @@ void main() {
 	if (any(greaterThanEqual(p, imageSize(output_history)))) {
 		return;
 	}
-	ivec2 size = textureSize(ycocg_color, 0);
+	ivec2 size = ivec2(params.render_size);
 	vec2 uv = (vec2(p) + 0.5) * params.inv_target_size;
 	vec2 q = uv * vec2(size) - params.jitter - 0.5;
 	ivec2 base = ivec2(floor(q));

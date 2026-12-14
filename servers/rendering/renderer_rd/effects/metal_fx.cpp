@@ -161,6 +161,16 @@ MFXTemporalContext *MFXTemporalEffect::create_context(CreateParams p_params) con
 		desc->setReactiveMaskTextureFormat(MTL::PixelFormatR8Unorm);
 	}
 	desc->setAutoExposureEnabled(false);
+	if (p_params.dynamic_resolution) {
+		float dev_min = MTLFX::TemporalScalerDescriptor::supportedInputContentMinScale(dev);
+		float dev_max = MTLFX::TemporalScalerDescriptor::supportedInputContentMaxScale(dev);
+		if (dev_max > dev_min && dev_min >= 1.0f &&
+				class_respondsToSelector(object_getClass((id)desc.get()), sel_registerName("setInputContentPropertiesEnabled:"))) {
+			desc->setInputContentPropertiesEnabled(true);
+			desc->setInputContentMinScale(dev_min);
+			desc->setInputContentMaxScale(MIN(dev_max, 3.0f));
+		}
+	}
 
 	desc->setOutputTextureFormat((MTL::PixelFormat)pf.getMTLPixelFormat(p_params.output_format));
 
@@ -188,6 +198,7 @@ void MFXTemporalEffect::process(RendererRD::MFXTemporalContext *p_ctx, RendererR
 			p_params.reactive.is_valid() ? RDD::TextureID(RD::get_singleton()->get_driver_resource(RDC::DRIVER_RESOURCE_TEXTURE, p_params.reactive)) : RDD::TextureID(),
 			p_params.exposure.is_valid() ? RDD::TextureID(RD::get_singleton()->get_driver_resource(RDC::DRIVER_RESOURCE_TEXTURE, p_params.exposure)) : RDD::TextureID(),
 			p_params.jitter_offset,
+			p_params.input_content_size,
 			RDD::TextureID(RD::get_singleton()->get_driver_resource(RDC::DRIVER_RESOURCE_TEXTURE, p_params.dst)),
 			*p_ctx,
 			p_params.reset);
@@ -229,6 +240,14 @@ void MFXTemporalEffect::callback(RDD *p_driver, RDD::CommandBufferID p_command_b
 	}
 	scaler->setJitterOffsetX(p_userdata->jitter_offset.x);
 	scaler->setJitterOffsetY(p_userdata->jitter_offset.y);
+	if (p_userdata->input_content_size.x > 0 && p_userdata->input_content_size.y > 0) {
+		if (class_respondsToSelector(object_getClass((id)scaler), sel_registerName("setInputContentWidth:"))) {
+			scaler->setInputContentWidth((NS::UInteger)p_userdata->input_content_size.x);
+			scaler->setInputContentHeight((NS::UInteger)p_userdata->input_content_size.y);
+		}
+		scaler->setMotionVectorScaleX(float(p_userdata->input_content_size.x));
+		scaler->setMotionVectorScaleY(float(p_userdata->input_content_size.y));
+	}
 	scaler->setOutputTexture(dst_texture);
 	scaler->setFence(obj->external_pass_fence());
 	MTLFX::TemporalScaler *s = static_cast<MTLFX::TemporalScaler *>(scaler);

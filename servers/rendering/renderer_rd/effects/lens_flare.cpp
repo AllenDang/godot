@@ -24,8 +24,10 @@ struct alignas(16) EmitterUBOData {
 	uint32_t reset;
 	float aspect;
 	uint32_t pad;
+	float depth_uv_scale[2];
+	float depth_uv_max[2];
 };
-static_assert(sizeof(EmitterUBOData) == 608);
+static_assert(sizeof(EmitterUBOData) == 624);
 
 class FlareOcclusionView : public RenderBufferCustomDataRD {
 public:
@@ -249,6 +251,12 @@ void LensFlare::process(const Ref<RenderSceneBuffersRD> &rb, uint32_t eye, RID s
 		u.orthogonal = scene.cam_orthogonal ? 1u : 0u;
 		u.reset = reset ? 1u : 0u;
 		u.aspect = aspect;
+		const Size2i max_in = rb->get_internal_size();
+		const Size2i eff_in = rb->get_effective_internal_size();
+		u.depth_uv_scale[0] = float(eff_in.x) / float(MAX(max_in.x, 1));
+		u.depth_uv_scale[1] = float(eff_in.y) / float(MAX(max_in.y, 1));
+		u.depth_uv_max[0] = (float(eff_in.x) - 0.5f) / float(MAX(max_in.x, 1));
+		u.depth_uv_max[1] = (float(eff_in.y) - 0.5f) / float(MAX(max_in.y, 1));
 		rd->buffer_update(view->uniforms[eye], 0, sizeof(u), &u);
 
 		RID vis_prev = rb->get_texture_slice(RB_SCOPE_FLARE_OCCLUSION, view->parity ? SNAME("vis_0") : SNAME("vis_1"), eye, 0);

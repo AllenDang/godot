@@ -5,8 +5,14 @@ layout(push_constant, std430) uniform Params {
 	float focal_length_mm, aperture_fstop, focus_distance_m, max_coc_px;
 	float blades, curvature, rotation, cats_eye;
 	uint autofocus_enabled;
-	float chromatic_aberration, spherical_aberration, pad0;
+	float chromatic_aberration, spherical_aberration;
+	uint max_rings;
+	uint eff_full_packed, eff_half_packed, eff_tiles_packed, pad1;
 } params;
+
+ivec2 unpack_size(uint packed) {
+	return ivec2(packed & 0xffffu, packed >> 16u);
+}
 
 const float TAU = 6.28318530718;
 

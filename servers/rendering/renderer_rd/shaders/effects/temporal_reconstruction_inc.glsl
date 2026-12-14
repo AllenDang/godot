@@ -4,6 +4,7 @@ layout(set = 0, binding = 0, std140) uniform ReconstructionUniforms {
 	uint reset, multiview, static_motion, has_normals;
 	float sharpness, orthogonal;
 	vec2 padding;
+	vec2 render_size, prev_render_size;
 } params;
 
 float finite_value(float v) {
@@ -53,7 +54,7 @@ struct Geometry {
 };
 
 Geometry geometry_at(ivec2 p) {
-	ivec2 size = textureSize(depth, 0);
+	ivec2 size = ivec2(params.render_size);
 	ivec2 closest = clamp(p, ivec2(0), size - 1);
 	float z = finite_value(texelFetch(depth, closest, 0).r);
 	// Reverse Z. Dilate the foreground vector across the silhouette.

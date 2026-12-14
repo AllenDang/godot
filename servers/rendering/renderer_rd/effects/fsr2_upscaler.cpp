@@ -62,7 +62,7 @@ StringName FSR2TemporalUpscaler::resolve(RenderSceneBuffersRD &rb, const Frame &
 	RID fsr2_out = slice(SNAME("fsr2_radiance"));
 	FSR2Effect::Parameters params{};
 	params.context = contexts[f.eye];
-	params.internal_size = rb.get_internal_size();
+	params.internal_size = rb.get_effective_internal_size();
 	params.color = radiance;
 	params.depth = f.depth;
 	params.velocity = motion;

@@ -555,7 +555,7 @@ void RendererSceneRenderRD::_render_buffers_post_process_and_tonemap(const Rende
 
 	RID render_target = rb->get_render_target();
 	RID color_texture = use_taau_output ? rb->get_taau_output_texture() : (use_upscaled_texture ? rb->get_upscaled_texture() : rb->get_internal_texture());
-	Size2i color_size = (use_taau_output || use_upscaled_texture) ? target_size : rb->get_internal_size();
+	Size2i color_size = (use_taau_output || use_upscaled_texture) ? target_size : rb->get_effective_internal_size();
 
 	// Switch to TRANSIENT_GROUP_POST_OPTICS (disjoint from DoF & TAAU scratch groups)
 	// before MotionBlur, Glow, and Cinema Optics write into aliased transient memory.
@@ -664,7 +664,7 @@ void RendererSceneRenderRD::_render_buffers_post_process_and_tonemap(const Rende
 
 		RD::get_singleton()->draw_command_begin_label("Auto Exposure");
 
-		const Size2i meter_size = p_motion_blur ? color_size : rb->get_internal_size();
+		const Size2i meter_size = p_motion_blur ? color_size : rb->get_effective_internal_size();
 		Ref<RendererRD::Luminance::LuminanceBuffers> luminance_buffers = luminance->get_luminance_buffers(rb);
 
 		uint64_t auto_exposure_version = RSG::camera_attributes->camera_attributes_get_auto_exposure_version(p_render_data->camera_attributes);
@@ -1146,6 +1146,7 @@ void RendererSceneRenderRD::_render_buffers_post_process_and_tonemap(const Rende
 			tonemap.dof_coc_tex = rb->get_dof_coc_texture();
 			tonemap.force_opaque_alpha = !p_motion_blur;
 		}
+		tonemap.sep_trans_internal_size = rb->get_effective_internal_size();
 		if (fuse_sep_trans_tonemap) {
 			tonemap.use_sep_trans = true;
 			tonemap.sep_trans_color = rb->get_texture(SNAME("separate_translucency"), SNAME("color"));
@@ -1153,11 +1154,10 @@ void RendererSceneRenderRD::_render_buffers_post_process_and_tonemap(const Rende
 			tonemap.sep_trans_depth = (p_use_msaa && !RD::get_singleton()->has_feature(RD::SUPPORTS_FRAMEBUFFER_DEPTH_RESOLVE))
 					? rb->get_texture(RB_SCOPE_BUFFERS, RB_TEX_BACK_DEPTH)
 					: rb->get_depth_texture();
-			tonemap.sep_trans_internal_size = rb->get_internal_size();
 			tonemap.sep_trans_near_z = p_render_data->scene_data->view_projection[0].get_z_near();
 			tonemap.sep_trans_far_z = p_render_data->scene_data->view_projection[0].get_z_far();
 			tonemap.sep_trans_ortho = p_render_data->scene_data->cam_orthogonal;
-			tonemap.sep_trans_upscaled = (color_size != rb->get_internal_size());
+			tonemap.sep_trans_upscaled = (color_size != rb->get_effective_internal_size());
 		}
 		tonemap.debanding_mode = RendererRD::ToneMapper::TonemapSettings::DebandingMode::DEBANDING_MODE_DISABLED;
 		if (rb->get_use_debanding()) {
@@ -1856,6 +1856,9 @@ void RendererSceneRenderRD::render_scene(const Ref<RenderSceneBuffers> &p_render
 		if (p_render_buffers.is_valid() && p_reflection_probe.is_null()) {
 			render_data.transparent_bg = texture_storage->render_target_get_transparent(rb->get_render_target());
 			render_data.render_region = texture_storage->render_target_get_render_region(rb->get_render_target());
+			if (render_data.render_region == Rect2i() && rb->is_dynamic_resolution_active()) {
+				render_data.render_region = Rect2i(Point2i(), rb->get_effective_internal_size());
+			}
 		}
 	}
 

@@ -136,14 +136,15 @@ void RenderSceneBuffersRD::free_named_texture(NamedTexture &p_named_texture) {
 	p_named_texture.slices.clear(); // slices should be freed automatically as dependents...
 }
 
-void RenderSceneBuffersRD::update_samplers() {
+void RenderSceneBuffersRD::update_samplers(bool p_force) {
 	// The viewport already folds scaling into texture_mipmap_bias. Recompute from
-	// the rounded size for temporal scaling instead of stacking generic AA offsets.
+	// the effective render size for temporal scaling instead of stacking generic AA offsets.
 	float computed_mipmap_bias = 0.0f;
 	auto aniso = anisotropic_filtering_level;
-	const bool upscaling = (uses_mobile_temporal_upscaler() || use_taa) && internal_size.x < target_size.x;
+	const Size2i active_size = get_effective_internal_size();
+	const bool upscaling = (uses_mobile_temporal_upscaler() || use_taa) && active_size.x < target_size.x;
 	if (upscaling) {
-		computed_mipmap_bias = CLAMP(std::log2(float(internal_size.x) / float(target_size.x)) + postfx.mip_lod_bias_offset, -3.0f, 0.0f);
+		computed_mipmap_bias = CLAMP(std::log2(float(active_size.x) / float(target_size.x)) + postfx.mip_lod_bias_offset, -3.0f, 0.0f);
 		aniso = postfx.profile == ViewportPostFX::AAA ? RSE::VIEWPORT_ANISOTROPY_16X : MAX(aniso, RSE::VIEWPORT_ANISOTROPY_8X);
 	} else if (!uses_mobile_temporal_upscaler() && postfx.profile == ViewportPostFX::MOBILE && postfx.upscaler == ViewportPostFX::AUTO) {
 		// Preserve project mip settings, native TAA, FXAA and other renderer paths.
@@ -156,9 +157,33 @@ void RenderSceneBuffersRD::update_samplers() {
 		}
 	}
 
+	if (!p_force && upscaling == last_sampler_upscaling && Math::abs(computed_mipmap_bias - last_sampler_mipmap_bias) < 0.04f) {
+		return;
+	}
+	last_sampler_mipmap_bias = computed_mipmap_bias;
+	last_sampler_upscaling = upscaling;
+
 	RendererRD::MaterialStorage *material_storage = RendererRD::MaterialStorage::get_singleton();
 	material_storage->samplers_rd_free(samplers);
 	samplers = material_storage->samplers_rd_allocate(computed_mipmap_bias, aniso, upscaling);
+}
+
+void RenderSceneBuffersRD::set_effective_internal_size(const Size2i &p_size) {
+	if (internal_size.x <= 0 || internal_size.y <= 0) {
+		return;
+	}
+	Size2i clamped;
+	if (p_size.x <= 0 || p_size.y <= 0) {
+		clamped = internal_size;
+	} else {
+		clamped.x = CLAMP(p_size.x, 16, internal_size.x);
+		clamped.y = CLAMP(p_size.y, 16, internal_size.y);
+	}
+	prev_effective_internal_size = (effective_internal_size.x > 0 && effective_internal_size.y > 0) ? effective_internal_size : internal_size;
+	if (effective_internal_size != clamped) {
+		effective_internal_size = clamped;
+		update_samplers(false);
+	}
 }
 
 void RenderSceneBuffersRD::set_taau_output(const StringName &p_name) {
@@ -216,6 +241,8 @@ void RenderSceneBuffersRD::configure(const RenderSceneBuffersConfiguration *p_co
 
 	target_size = p_config->get_target_size();
 	internal_size = p_config->get_internal_size();
+	effective_internal_size = internal_size;
+	prev_effective_internal_size = internal_size;
 	view_count = p_config->get_view_count();
 
 	scaling_3d_mode = p_config->get_scaling_3d_mode();
@@ -296,6 +323,8 @@ void RenderSceneBuffersRD::configure_for_reflections(const Size2i p_reflection_s
 
 	target_size = p_reflection_size;
 	internal_size = p_reflection_size;
+	effective_internal_size = p_reflection_size;
+	prev_effective_internal_size = p_reflection_size;
 	render_target = RID();
 	scaling_3d_mode = RSE::VIEWPORT_SCALING_3D_MODE_OFF;
 	fsr_sharpness = 0.0;

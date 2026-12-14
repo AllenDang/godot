@@ -10,7 +10,7 @@ layout(set = 0, binding = 7, rgba16f) uniform restrict writeonly image2D ycocg_c
 
 void main() {
 	ivec2 p = ivec2(gl_GlobalInvocationID.xy);
-	if (any(greaterThanEqual(p, textureSize(color, 0)))) {
+	if (any(greaterThanEqual(p, ivec2(params.render_size)))) {
 		return;
 	}
 	Geometry g = geometry_at(p);

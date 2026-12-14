@@ -129,4 +129,6 @@ public:
 	virtual void set_texture_mipmap_bias(float p_texture_mipmap_bias) = 0;
 	virtual void set_anisotropic_filtering_level(RSE::ViewportAnisotropicFiltering p_anisotropic_filtering_level) = 0;
 	virtual void set_use_debanding(bool p_use_debanding) = 0;
+	virtual void set_effective_internal_size(const Size2i &p_size) {}
+	virtual Size2i get_effective_internal_size() const { return Size2i(); }
 };

@@ -121,8 +121,13 @@ private:
 	Size2i target_size = Size2i(0, 0);
 	uint32_t view_count = 1;
 
-	// The internal size of the textures we render 3D to in case we render at a lower resolution and upscale
+	// The internal size of the textures we render 3D to in case we render at a lower resolution and upscale.
+	// When DRS is active, internal_size is the fixed maximum allocation while effective_internal_size scales per-frame with zero reallocation.
 	Size2i internal_size = Size2i(0, 0);
+	Size2i effective_internal_size = Size2i(0, 0);
+	Size2i prev_effective_internal_size = Size2i(0, 0);
+	float last_sampler_mipmap_bias = 999.0f;
+	bool last_sampler_upscaling = false;
 	RSE::ViewportScaling3DMode scaling_3d_mode = RSE::VIEWPORT_SCALING_3D_MODE_OFF;
 	float fsr_sharpness = 0.2f;
 	float texture_mipmap_bias = 0.0f;
@@ -218,7 +223,7 @@ private:
 	// Samplers.
 	RendererRD::MaterialStorage::Samplers samplers;
 
-	void update_samplers();
+	void update_samplers(bool p_force = true);
 
 protected:
 	static void _bind_methods();
@@ -254,6 +259,25 @@ public:
 	virtual void set_texture_mipmap_bias(float p_texture_mipmap_bias) override;
 	virtual void set_anisotropic_filtering_level(RSE::ViewportAnisotropicFiltering p_anisotropic_filtering_level) override;
 	virtual void set_use_debanding(bool p_use_debanding) override;
+	virtual void set_effective_internal_size(const Size2i &p_size) override;
+	virtual Size2i get_effective_internal_size() const override {
+		return (effective_internal_size.x > 0 && effective_internal_size.y > 0) ? effective_internal_size : internal_size;
+	}
+	_FORCE_INLINE_ Size2i get_prev_effective_internal_size() const {
+		return (prev_effective_internal_size.x > 0 && prev_effective_internal_size.y > 0) ? prev_effective_internal_size : get_effective_internal_size();
+	}
+	_FORCE_INLINE_ Vector2 get_dynamic_uv_scale() const {
+		const Size2i eff = get_effective_internal_size();
+		return Vector2(float(eff.x) / float(MAX(internal_size.x, 1)), float(eff.y) / float(MAX(internal_size.y, 1)));
+	}
+	_FORCE_INLINE_ Vector2 get_prev_dynamic_uv_scale() const {
+		const Size2i eff = get_prev_effective_internal_size();
+		return Vector2(float(eff.x) / float(MAX(internal_size.x, 1)), float(eff.y) / float(MAX(internal_size.y, 1)));
+	}
+	_FORCE_INLINE_ bool is_dynamic_resolution_active() const {
+		const Size2i eff = get_effective_internal_size();
+		return eff.x > 0 && eff.y > 0 && eff != internal_size;
+	}
 
 #ifdef METAL_ENABLED
 	void ensure_mfx(RendererRD::MFXSpatialEffect *p_effect, RID p_destination);

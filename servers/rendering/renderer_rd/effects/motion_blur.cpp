@@ -126,8 +126,10 @@ RID MotionBlur::output_slice(const Ref<RenderSceneBuffersRD> &rb, uint32_t eye) 
 
 RID MotionBlur::process(const Ref<RenderSceneBuffersRD> &rb, const RenderSceneDataRD &scene, const RendererEnvironmentStorage::MotionBlurSettings &settings, Size2i size, double dt, RID p_color_override, bool p_curved, bool p_fuse_sep_trans, bool p_force_opaque_alpha, bool p_half_res_velocity) {
 	RD *rd = RD::get_singleton();
-	const Size2i src = rb->get_internal_size();
-	Size2i flat_size(MIN(src.x, size.x), MIN(src.y, size.y));
+	const Size2i max_src = rb->get_internal_size();
+	const Size2i src = rb->get_effective_internal_size();
+	// Size velocity_flat from fixed max_src so DRS changes cause zero reallocations.
+	Size2i flat_size(MIN(max_src.x, size.x), MIN(max_src.y, size.y));
 	if (p_half_res_velocity) {
 		flat_size = Size2i(MIN(flat_size.x, MAX(size.x / 2, 1)), MIN(flat_size.y, MAX(size.y / 2, 1)));
 	}
@@ -253,7 +255,7 @@ RID MotionBlur::process(const Ref<RenderSceneBuffersRD> &rb, const RenderSceneDa
 			u.shutter_scale > 1e-4f ? (1.0f / u.shutter_scale) : 0.0f,
 			u.near_z,
 			u.far_z,
-			{ 0.0f, 0.0f, 0.0f }
+			{ float(src.x), float(src.y), 0.0f }
 		};
 		if (fuse_sep) {
 			RID sep_col = rb->get_texture_slice(SNAME("separate_translucency"), SNAME("color"), eye, 0);

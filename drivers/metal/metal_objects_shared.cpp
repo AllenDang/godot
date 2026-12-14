@@ -107,7 +107,7 @@ typedef struct {
 
 	char line[128];
 	for (uint32_t caIdx = 0; caIdx < ClearAttKey::COLOR_COUNT; caIdx++) {
-		if (p_key.is_enabled(caIdx)) {
+		if (p_key.is_color_written(caIdx)) {
 			const char *typeStr = get_format_type_string((MTL::PixelFormat)p_key.pixel_formats[caIdx]);
 			snprintf(line, sizeof(line), "    %s4 color%u [[color(%u)]];\n", typeStr, caIdx, caIdx);
 			msl += line;
@@ -120,7 +120,7 @@ fragment ClearColorsOut fragClear(VaryingsPos varyings [[stage_in]], constant Cl
     ClearColorsOut ccOut;
 )";
 	for (uint32_t caIdx = 0; caIdx < ClearAttKey::COLOR_COUNT; caIdx++) {
-		if (p_key.is_enabled(caIdx)) {
+		if (p_key.is_color_written(caIdx)) {
 			const char *typeStr = get_format_type_string((MTL::PixelFormat)p_key.pixel_formats[caIdx]);
 			snprintf(line, sizeof(line), "    ccOut.color%u = %s4(ccIn.colors[%u]);\n", caIdx, typeStr, caIdx);
 			msl += line;
@@ -191,7 +191,7 @@ NS::SharedPtr<MTL::RenderPipelineState> MDResourceFactory::new_clear_pipeline_st
 	for (uint32_t caIdx = 0; caIdx < ClearAttKey::COLOR_COUNT; caIdx++) {
 		MTL::RenderPipelineColorAttachmentDescriptor *colorDesc = plDesc->colorAttachments()->object(caIdx);
 		colorDesc->setPixelFormat((MTL::PixelFormat)p_key.pixel_formats[caIdx]);
-		colorDesc->setWriteMask(p_key.is_enabled(caIdx) ? MTL::ColorWriteMaskAll : MTL::ColorWriteMaskNone);
+		colorDesc->setWriteMask(p_key.is_color_written(caIdx) ? MTL::ColorWriteMaskAll : MTL::ColorWriteMaskNone);
 	}
 
 	MTL::PixelFormat mtlDepthFormat = (MTL::PixelFormat)p_key.depth_format();
@@ -739,11 +739,14 @@ void MDCommandBufferBase::_render_clear_render_area() {
 	const MDSubpass &subpass = get_current_subpass();
 	LocalVector<RDD::RenderPassClearValue> &clear_values = get_clear_values();
 
-	uint32_t ds_index = subpass.depth_stencil_reference.attachment;
-	bool clear_depth = (ds_index != RDD::AttachmentReference::UNUSED && pass.attachments[ds_index].shouldClear(subpass, false));
-	bool clear_stencil = (ds_index != RDD::AttachmentReference::UNUSED && pass.attachments[ds_index].shouldClear(subpass, true));
+	uint32_t ds_index = pass.is_tile_fused ? pass.fused_depth_stencil_attachment : subpass.depth_stencil_reference.attachment;
+	const MDSubpass &ds_sp = (pass.is_tile_fused && ds_index != RDD::AttachmentReference::UNUSED && pass.attachments[ds_index].getFirstUseSubpassIndex() != UINT32_MAX)
+			? pass.subpasses[pass.attachments[ds_index].getFirstUseSubpassIndex()]
+			: subpass;
+	bool clear_depth = (ds_index != RDD::AttachmentReference::UNUSED && pass.attachments[ds_index].shouldClear(ds_sp, false));
+	bool clear_stencil = (ds_index != RDD::AttachmentReference::UNUSED && pass.attachments[ds_index].shouldClear(ds_sp, true));
 
-	uint32_t color_count = subpass.color_references.size();
+	uint32_t color_count = pass.is_tile_fused ? pass.attachments.size() : subpass.color_references.size();
 	uint32_t clears_size = color_count + (clear_depth || clear_stencil ? 1 : 0);
 	if (clears_size == 0) {
 		return;
@@ -752,10 +755,23 @@ void MDCommandBufferBase::_render_clear_render_area() {
 	RDD::AttachmentClear *clears = ALLOCA_ARRAY(RDD::AttachmentClear, clears_size);
 	uint32_t clears_count = 0;
 
-	for (uint32_t i = 0; i < color_count; i++) {
-		uint32_t idx = subpass.color_references[i].attachment;
-		if (idx != RDD::AttachmentReference::UNUSED && pass.attachments[idx].shouldClear(subpass, false)) {
-			clears[clears_count++] = { .aspect = RDD::TEXTURE_ASPECT_COLOR_BIT, .color_attachment = idx, .value = clear_values[idx] };
+	if (pass.is_tile_fused) {
+		for (uint32_t idx = 0; idx < pass.attachments.size(); idx++) {
+			const MDAttachment &att = pass.attachments[idx];
+			if (att.getFirstUseSubpassIndex() == UINT32_MAX || !(att.type & MDAttachmentType::Color) || att.metal_color_slot == UINT32_MAX) {
+				continue;
+			}
+			const MDSubpass &first_sp = pass.subpasses[att.getFirstUseSubpassIndex()];
+			if (att.shouldClear(first_sp, false)) {
+				clears[clears_count++] = { .aspect = RDD::TEXTURE_ASPECT_COLOR_BIT, .color_attachment = idx, .value = clear_values[idx] };
+			}
+		}
+	} else {
+		for (uint32_t i = 0; i < color_count; i++) {
+			uint32_t idx = subpass.color_references[i].attachment;
+			if (idx != RDD::AttachmentReference::UNUSED && pass.attachments[idx].shouldClear(subpass, false)) {
+				clears[clears_count++] = { .aspect = RDD::TEXTURE_ASPECT_COLOR_BIT, .color_attachment = idx, .value = clear_values[idx] };
+			}
 		}
 	}
 

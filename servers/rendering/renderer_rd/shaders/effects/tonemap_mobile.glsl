@@ -661,7 +661,12 @@ vec3 rcas(vec2 uv, vec3 c) {
 	float sharp_strength = clamp(2.0 * params.sharpen, 0.0, 1.0);
 	if ((params.optics & 32u) != 0u) {
 		// Suppress RCAS sharpening on out-of-focus diaphragm bokeh areas (matches PUBLISH_DOF).
-		float coc_val = textureLod(dof_coc_tex, SCENE_UV(uv), 0.0).r;
+		vec2 coc_uv = uv;
+		if (cinema.sep_trans_params.x > 0.0 && cinema.sep_trans_params.y > 0.0) {
+			vec2 coc_max = vec2(textureSize(dof_coc_tex, 0).xy);
+			coc_uv = clamp(uv * cinema.sep_trans_params.xy, vec2(0.5), cinema.sep_trans_params.xy - 0.5) / max(coc_max, vec2(1.0));
+		}
+		float coc_val = textureLod(dof_coc_tex, SCENE_UV(coc_uv), 0.0).r;
 		sharp_strength *= 1.0 - smoothstep(0.5, 4.0, abs(coc_val));
 	}
 	float lobe = clamp(max(max(limit.r, limit.g), limit.b), -0.1875, 0.0) * sharp_strength;

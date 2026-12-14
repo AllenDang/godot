@@ -109,6 +109,7 @@ class MFXTemporalEffect {
 		RDD::TextureID motion, reactive;
 		RDD::TextureID exposure;
 		Vector2 jitter_offset;
+		Vector2i input_content_size;
 		RDD::TextureID dst;
 		bool reset = false;
 
@@ -120,6 +121,7 @@ class MFXTemporalEffect {
 				RDD::TextureID p_reactive,
 				RDD::TextureID p_exposure,
 				Vector2 p_jitter_offset,
+				Vector2i p_input_content_size,
 				RDD::TextureID p_dst,
 				const MFXTemporalContext &p_ctx,
 				bool p_reset) :
@@ -131,6 +133,7 @@ class MFXTemporalEffect {
 				reactive(p_reactive),
 				exposure(p_exposure),
 				jitter_offset(p_jitter_offset),
+				input_content_size(p_input_content_size),
 				dst(p_dst),
 				reset(p_reset) {}
 
@@ -157,6 +160,7 @@ public:
 		RDD::DataFormat reactive_format = RDD::DATA_FORMAT_MAX;
 		RDD::DataFormat output_format;
 		Vector2 motion_vector_scale;
+		bool dynamic_resolution = false;
 	};
 
 	MFXTemporalContext *create_context(CreateParams p_params) const;
@@ -168,6 +172,7 @@ public:
 		RID exposure;
 		RID dst;
 		Vector2 jitter_offset;
+		Vector2i input_content_size;
 		bool reset = false;
 	};
 

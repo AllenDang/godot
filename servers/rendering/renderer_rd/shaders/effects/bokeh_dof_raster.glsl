@@ -13,7 +13,12 @@ layout(push_constant, std430) uniform Params {
 	float near_z, far_z, near_focus, far_focus;
 	float near_transition, far_transition, radius, phase;
 	uint near_enabled, far_enabled, orthogonal, temporal;
+	uint eff_full_packed, eff_half_packed, eff_tiles_packed, pad;
 } params;
+
+ivec2 unpack_size(uint packed) {
+	return ivec2(packed & 0xffffu, packed >> 16u);
+}
 layout(set = 0, binding = 0) uniform sampler2D source;
 #if defined(PREFILTER) || defined(COMPOSITE)
 layout(set = 0, binding = 1) uniform sampler2D depth_buffer;
@@ -42,7 +47,13 @@ layout(set = 0, binding = 3) uniform sampler2D gathered_far;
 layout(location = 0) out vec4 result;
 void main() {
 	ivec2 p = ivec2(gl_FragCoord.xy);
-	ivec2 last = textureSize(source, 0) - 1;
+#ifdef PREFILTER
+	ivec2 last = unpack_size(params.eff_full_packed) - 1;
+#elif defined(DILATE)
+	ivec2 last = unpack_size(params.eff_tiles_packed) - 1;
+#else
+	ivec2 last = unpack_size(params.eff_half_packed) - 1;
+#endif
 #ifdef PREFILTER
 	float circles[4];
 	vec3 colors[4];
@@ -127,7 +138,8 @@ void main() {
 #elif defined(COMPOSITE)
 	vec2 bounds = texelFetch(tile_bounds, p / 16, 0).rg;
 	if (max(-bounds.x, bounds.y) < 0.5) discard;
-	vec2 uv = gl_FragCoord.xy / (2.0 * vec2(textureSize(source, 0)));
+	vec2 half_pos = clamp(gl_FragCoord.xy * 0.5, vec2(0.5), vec2(unpack_size(params.eff_half_packed)) - 0.5);
+	vec2 uv = half_pos / vec2(textureSize(source, 0));
 	vec4 near_layer = textureLod(source, uv, 0.0);
 	vec4 far_layer = textureLod(gathered_far, uv, 0.0);
 	float far_coverage = smoothstep(0.5, 1.5, coc(p)) * step(0.0001, far_layer.a);

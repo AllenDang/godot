@@ -119,15 +119,18 @@ struct ReconstructionUniforms {
 	float target[2], inverse_target[2], jitter[2], previous_jitter[2];
 	uint32_t reset, multiview, static_motion, has_normals;
 	float sharpness, orthogonal, padding[2];
+	float render_size[2], prev_render_size[2];
 };
-static_assert(sizeof(ReconstructionUniforms) == 320);
+static_assert(sizeof(ReconstructionUniforms) == 336);
 struct TemporalPush {
 	float reprojection[16];
 	float target[2], inverse_target[2], jitter[2], near_z, far_z;
 	uint32_t reset, ortho;
 	float previous_jitter[2];
 	uint32_t multiview, static_motion;
+	uint32_t render_size_packed, prev_render_size_packed;
 };
+static_assert(sizeof(TemporalPush) <= 128);
 } //namespace
 
 namespace RendererRD {
@@ -143,10 +146,10 @@ public:
 	bool force_fragment;
 	TemporalKernels();
 	~TemporalKernels();
-	void draw(Pass mode, RID fb, RID set, const TemporalPush &push, Span<char> label) {
+	void draw(Pass mode, RID fb, RID set, const TemporalPush &push, Span<char> label, const Rect2i &p_region = Rect2i()) {
 		RD *rd = RD::get_singleton();
 		rd->draw_command_begin_label(label);
-		auto list = rd->draw_list_begin(fb, RD::DRAW_IGNORE_COLOR_ALL);
+		auto list = rd->draw_list_begin(fb, RD::DRAW_IGNORE_COLOR_ALL, Vector<Color>(), 1.0f, 0, p_region);
 		rd->draw_list_bind_render_pipeline(list, pipelines[mode].get_render_pipeline(RD::INVALID_ID, rd->framebuffer_get_format(fb)));
 		rd->draw_list_bind_uniform_set(list, set, 0);
 		if (mode != TSR && mode != PUBLISH && mode != PUBLISH_DOF) {
@@ -222,6 +225,10 @@ TemporalPush temporal_push(RenderSceneBuffersRD &rb, const TemporalUpscaler::Fra
 	push.ortho = f.orthogonal;
 	push.multiview = rb.get_view_count() > 1;
 	push.static_motion = f.static_motion;
+	const Size2i eff = rb.get_effective_internal_size();
+	const Size2i prev_eff = rb.get_prev_effective_internal_size();
+	push.render_size_packed = (uint32_t(eff.y) << 16u) | (uint32_t(eff.x) & 0xffffu);
+	push.prev_render_size_packed = (uint32_t(prev_eff.y) << 16u) | (uint32_t(prev_eff.x) & 0xffffu);
 	return push;
 }
 class TSRTemporalAdapter final : public TemporalUpscaler {
@@ -296,8 +303,9 @@ public:
 			fb = fbs->get_cache(motion, mean, sigma);
 		}
 		auto push = temporal_push(rb, f);
+		const Rect2i convert_region = rb.is_dynamic_resolution_active() ? Rect2i(Point2i(), rb.get_effective_internal_size()) : Rect2i();
 		RID shader = k.shader.version_get_shader(k.version, mode);
-		k.draw(mode, fb, sets->get_cache(shader, 0, sample(0, f.color), sample(1, f.depth), sample(2, f.velocity), sample(3, old_z)), push, "TAAU FS Convert");
+		k.draw(mode, fb, sets->get_cache(shader, 0, sample(0, f.color), sample(1, f.depth), sample(2, f.velocity), sample(3, old_z)), push, "TAAU FS Convert", convert_region);
 		shader = k.shader.version_get_shader(k.version, TemporalKernels::UPSCALE);
 		k.draw(TemporalKernels::UPSCALE, fbs->get_cache(slice(history[write_index])),
 				sets->get_cache(shader, 0, sample(0, f.color, true), sample(1, motion), sample(2, mean), sample(3, sigma),
@@ -333,6 +341,7 @@ public:
 		cp.output_format = RD::DATA_FORMAT_R16G16B16A16_SFLOAT;
 		cp.reactive_format = RD::DATA_FORMAT_R8_UNORM;
 		cp.motion_vector_scale = cfg.internal_size;
+		cp.dynamic_resolution = true;
 		for (uint32_t i = 0; i < cfg.views; ++i) {
 			auto *ctx = k.metal_fx.create_context(cp);
 			if (!ctx) return false;
@@ -359,6 +368,7 @@ public:
 		args.reactive = reactive_r8;
 		args.dst = slice(SNAME("native_radiance"));
 		args.jitter_offset = Vector2(f.jitter.x, -f.jitter.y);
+		args.input_content_size = rb.get_effective_internal_size();
 		args.reset = f.reset;
 		RD::get_singleton()->draw_command_begin_label("MetalFX Temporal Encode");
 		k.metal_fx.process(scalers[f.eye], args);
@@ -374,10 +384,11 @@ void MobileTAAU::convert_native_inputs(TemporalKernels &p_kernels, RenderSceneBu
 	auto *fbs = FramebufferCacheRD::get_singleton();
 	auto *sets = UniformSetCacheRD::get_singleton();
 	const TemporalPush push = temporal_push(rb, f);
+	const Rect2i region = rb.is_dynamic_resolution_active() ? Rect2i(Point2i(), rb.get_effective_internal_size()) : Rect2i();
 	RID shader = p_kernels.shader.version_get_shader(p_kernels.version, TemporalKernels::NATIVE_CONVERT);
 	p_kernels.draw(TemporalKernels::NATIVE_CONVERT, fbs->get_cache(p_motion, p_radiance, p_reactive_r8),
 			sets->get_cache(shader, 0, sample(0, f.color), sample(1, f.depth), sample(2, f.velocity), sample(3, f.previous_exposure), sample(4, f.reactive)),
-			push, "Temporal Native Input and Motion");
+			push, "Temporal Native Input and Motion", region);
 }
 
 void MobileTAAU::restore_native_exposure(TemporalKernels &p_kernels, RenderSceneBuffersRD &rb, const TemporalUpscaler::Frame &f, RID p_src, RID p_dst) {
@@ -390,7 +401,10 @@ void MobileTAAU::restore_native_exposure(TemporalKernels &p_kernels, RenderScene
 }
 
 void MobileTAAU::process(const Ref<RenderSceneBuffersRD> &rb, const RenderSceneDataRD &scene, RID current_depth, RID previous_depth, bool has_normal_roughness, double delta_time) {
-	const Size2i src = rb->get_internal_size(), dst = rb->get_target_size();
+	const Size2i max_src = rb->get_internal_size();
+	const Size2i src = rb->get_effective_internal_size();
+	const Size2i prev_src = rb->get_prev_effective_internal_size();
+	const Size2i dst = rb->get_target_size();
 	const uint32_t views = rb->get_view_count();
 	RD *rd = RD::get_singleton();
 	TemporalView *view;
@@ -423,7 +437,7 @@ void MobileTAAU::process(const Ref<RenderSceneBuffersRD> &rb, const RenderSceneD
 	if (!view->adapter) {
 		view->active_upscaler = fx.upscaler;
 		view->active_profile = fx.profile;
-		TemporalUpscaler::Configuration cfg{ src, dst, views, current_depth.is_valid() ? current_depth : rb->get_depth_texture(0) };
+		TemporalUpscaler::Configuration cfg{ max_src, dst, views, current_depth.is_valid() ? current_depth : rb->get_depth_texture(0) };
 #ifdef METAL_MFXTEMPORAL_ENABLED
 		if ((fx.upscaler == ViewportPostFX::METALFX || (fx.upscaler == ViewportPostFX::AUTO && !kernels->force_fragment)) && rd->has_feature(RD::SUPPORTS_METALFX_TEMPORAL)) {
 			auto *native = memnew(MetalTemporalAdapter(*kernels));
@@ -444,8 +458,7 @@ void MobileTAAU::process(const Ref<RenderSceneBuffersRD> &rb, const RenderSceneD
 				memdelete(fsr2_adapter);
 			}
 		}
-		const bool transparent_bg = rb->get_render_target().is_valid() && TextureStorage::get_singleton()->render_target_get_transparent(rb->get_render_target());
-	if (!view->adapter) {
+		if (!view->adapter) {
 			view->reconstruct = fx.profile == ViewportPostFX::AAA || fx.upscaler != ViewportPostFX::AUTO;
 			if (sgsr2) {
 				view->adapter = memnew(SGSR2TemporalUpscaler);
@@ -528,6 +541,10 @@ void MobileTAAU::process(const Ref<RenderSceneBuffersRD> &rb, const RenderSceneD
 			u.has_normals = f.normal_roughness.is_valid();
 			u.sharpness = fx.sharpness;
 			u.orthogonal = f.orthogonal;
+			u.render_size[0] = float(src.x);
+			u.render_size[1] = float(src.y);
+			u.prev_render_size[0] = float(prev_src.x);
+			u.prev_render_size[1] = float(prev_src.y);
 			rd->buffer_update(f.reconstruction_uniforms, 0, sizeof(u), &u);
 		}
 		output_name = view->adapter->resolve(*rb.ptr(), f);

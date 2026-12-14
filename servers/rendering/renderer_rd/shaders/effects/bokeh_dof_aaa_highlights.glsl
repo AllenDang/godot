@@ -1,6 +1,7 @@
 #[vertex]
 #version 450
 #VERSION_DEFINES
+#include "bokeh_dof_aaa_inc.glsl"
 
 const uint MAX_HIGHLIGHT_EMITTERS = 16384u;
 
@@ -24,7 +25,7 @@ void main() {
 	HighlightEmitter e = emitter_list.emitters[gl_InstanceIndex];
 	emitter = e.pos_rad_norm;
 	radiance = e.radiance_pad.rgb;
-	ivec2 size = textureSize(source, 0);
+	ivec2 size = unpack_size(params.eff_half_packed);
 	vec2 corner = vec2(
 			(gl_VertexIndex == 1 || gl_VertexIndex >= 4) ? 1.0 : -1.0,
 			(gl_VertexIndex == 2 || gl_VertexIndex == 3 || gl_VertexIndex == 5) ? 1.0 : -1.0);
@@ -43,7 +44,7 @@ layout(location = 0) out vec4 contribution;
 
 void main() {
 	vec2 offset = emitter.xy - gl_FragCoord.xy;
-	vec2 field = field_position(emitter.xy, vec2(textureSize(source, 0)));
+	vec2 field = field_position(emitter.xy, vec2(unpack_size(params.eff_half_packed)));
 	float w = footprint(offset, emitter.z, field);
 	float rho = footprint_rho(offset, emitter.z);
 #ifdef NEAR_HIGHLIGHTS

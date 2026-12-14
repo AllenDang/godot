@@ -11,6 +11,12 @@ struct HighlightEmitter {
 	vec4 radiance_pad; // rgb = light.rgb * norm
 };
 
+layout(push_constant, std430) uniform EmitPush {
+	ivec2 eff_half;
+	uint max_emitters;
+	uint pad;
+} ep;
+
 layout(set = 0, binding = 0) uniform sampler2D source;
 layout(set = 0, binding = 1) uniform sampler2D highlights;
 layout(set = 0, binding = 2, std430) buffer IndirectArgs {
@@ -32,7 +38,7 @@ layout(set = 0, binding = 4, std430) writeonly buffer NearEmitterList {
 
 void main() {
 	ivec2 p = ivec2(gl_GlobalInvocationID.xy);
-	ivec2 size = textureSize(highlights, 0);
+	ivec2 size = ep.eff_half;
 	if (p.x >= size.x || p.y >= size.y) {
 		return;
 	}
@@ -45,14 +51,15 @@ void main() {
 	HighlightEmitter e;
 	e.pos_rad_norm = vec4(vec2(p) + 0.5, abs_radius, norm);
 	e.radiance_pad = vec4(light.rgb * norm, 0.0);
+	uint cap = min(ep.max_emitters, MAX_HIGHLIGHT_EMITTERS);
 	if (light.a > 0.0) {
 		uint idx = atomicAdd(indirect.far_instance_count, 1u);
-		if (idx < MAX_HIGHLIGHT_EMITTERS) {
+		if (idx < cap) {
 			far_list.emitters[idx] = e;
 		}
 	} else {
 		uint idx = atomicAdd(indirect.near_instance_count, 1u);
-		if (idx < MAX_HIGHLIGHT_EMITTERS) {
+		if (idx < cap) {
 			near_list.emitters[idx] = e;
 		}
 	}

@@ -10,7 +10,7 @@ layout(push_constant, std430) uniform Gather {
 	float inv_shutter_scale;
 	float near_z;
 	float far_z;
-	float pad0, pad1, pad2;
+	float sep_internal_w, sep_internal_h, pad2;
 } params;
 layout(set = 0, binding = 0) uniform sampler2D color;
 layout(set = 0, binding = 1) uniform sampler2D velocity_flat;
@@ -32,7 +32,7 @@ float linearize_sep_depth(float z) {
 }
 
 vec3 composite_sep_trans(ivec2 p, ivec2 size, vec3 base_rgb) {
-	ivec2 isize = textureSize(sep_trans_color, 0);
+	ivec2 isize = (params.sep_internal_w > 0.0 && params.sep_internal_h > 0.0) ? ivec2(params.sep_internal_w, params.sep_internal_h) : textureSize(sep_trans_color, 0);
 	vec3 trans_premul = vec3(0.0);
 	float trans_mod = 1.0;
 	if ((params.flags & 8u) == 0u) {

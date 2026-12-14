@@ -9,12 +9,20 @@ void main() {
 #[fragment]
 #version 450
 #VERSION_DEFINES
+layout(push_constant, std430) uniform SizePush {
+	ivec2 eff_half;
+	ivec2 eff_tiles;
+} sz;
 layout(set = 0, binding = 0) uniform sampler2D source;
 layout(location = 0) out float foreground;
 
 void main() {
 	ivec2 p = ivec2(gl_FragCoord.xy);
-	ivec2 last = textureSize(source, 0) - 1;
+#ifdef DILATE
+	ivec2 last = sz.eff_tiles - 1;
+#else
+	ivec2 last = sz.eff_half - 1;
+#endif
 	foreground = 0.0;
 #ifdef DILATE
 	for (int y = -1; y <= 1; ++y) {

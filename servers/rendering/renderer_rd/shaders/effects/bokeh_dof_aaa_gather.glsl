@@ -23,7 +23,7 @@ float ign(vec2 p, float frame) {
 
 void main() {
 	ivec2 p = ivec2(gl_FragCoord.xy);
-	ivec2 size = textureSize(source, 0);
+	ivec2 size = unpack_size(params.eff_half_packed);
 	vec2 field = field_position(gl_FragCoord.xy, vec2(size));
 	float center = texelFetch(source, p, 0).a;
 	bool reconstruct = center < -0.25;

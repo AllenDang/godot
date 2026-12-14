@@ -154,6 +154,20 @@ public:
 
 		HashMap<RID, CanvasData> canvas_map;
 
+		struct DRSState {
+			bool enabled = false;
+			float target_fps = 60.0f;
+			float min_scale = 0.55f;
+			float max_scale = 1.0f;
+			float allocated_max_scale = 1.0f;
+			float current_scale = 1.0f;
+			float ema_gpu_ms = 0.0f;
+			bool has_ema = false;
+			int cooldown = 0;
+			uint64_t realloc_count = 0;
+			Size2i active_effective_size;
+		} drs;
+
 		RenderingServerTypes::RenderInfo render_info;
 
 		Viewport() {
@@ -240,6 +254,8 @@ public:
 	void viewport_set_fsr_sharpness(RID p_viewport, float p_sharpness);
 	Dictionary viewport_get_postfx(RID p_viewport) const;
 	void viewport_set_postfx(RID p_viewport, int p_profile, int p_upscaler, float p_mip_lod_bias_offset, float p_sharpness);
+	void viewport_set_drs(RID p_viewport, bool p_enabled, float p_target_fps, float p_min_scale, float p_max_scale);
+	Dictionary viewport_get_drs_info(RID p_viewport) const;
 	void viewport_set_texture_mipmap_bias(RID p_viewport, float p_mipmap_bias);
 	void viewport_set_anisotropic_filtering_level(RID p_viewport, RSE::ViewportAnisotropicFiltering p_anisotropic_filtering_level);
 

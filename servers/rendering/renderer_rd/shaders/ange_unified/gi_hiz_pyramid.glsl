@@ -90,7 +90,7 @@ void reduce_mip0_pixel(ivec2 p, ivec2 size, ivec2 src_size, vec2 inv_src_size, b
 	if (quad) {
 		// Gather returns offsets (0,1), (1,1), (1,0), (0,0).
 		// Store row-major to reuse the exact source depths in the radiance loop.
-		vec2 uv = vec2(lo + 1) * inv_src_size;
+		vec2 uv = vec2(lo + 1) / vec2(textureSize(src_depth, 0));
 		depths = textureGather(src_depth, uv).wzxy;
 		closest = first ? max(max(depths.x, depths.y), max(depths.z, depths.w)) : min(min(depths.x, depths.y), min(depths.z, depths.w));
 	} else {
@@ -193,7 +193,7 @@ float reduce_mip0_depth_only(ivec2 p, ivec2 size, ivec2 src_size, vec2 inv_src_s
 	}
 	float closest = first ? 0.0 : SKY_DEPTH;
 	if (all(equal(hi - lo, ivec2(2)))) {
-		vec2 uv = vec2(lo + 1) * inv_src_size;
+		vec2 uv = vec2(lo + 1) / vec2(textureSize(src_depth, 0));
 		vec4 depths = textureGather(src_depth, uv).wzxy;
 		closest = first ? max(max(depths.x, depths.y), max(depths.z, depths.w)) : min(min(depths.x, depths.y), min(depths.z, depths.w));
 	} else {
@@ -217,12 +217,13 @@ float reduce_mip0_depth_only(ivec2 p, ivec2 size, ivec2 src_size, vec2 inv_src_s
 
 void main() {
 	ivec2 size = imageSize(dst_depth);
-	ivec2 src_size = textureSize(src_depth, 0);
-	vec2 inv_src_size = 1.0 / vec2(src_size);
 	bool first = pc.level.x == 0;
+	ivec2 tex_src_size = textureSize(src_depth, 0);
+	ivec2 src_size = (first && pc.level.y > 0 && pc.level.z > 0) ? pc.level.yz : tex_src_size;
+	vec2 inv_src_size = 1.0 / vec2(src_size);
 	bool zero_uv_off = all(equal(params.resolved_uv_offset, vec2(0.0)));
 #ifndef DEPTH_ONLY
-	zero_uv_off = zero_uv_off && all(equal(textureSize(src_color, 0), src_size));
+	zero_uv_off = zero_uv_off && all(equal(textureSize(src_color, 0), tex_src_size));
 #endif
 
 #if defined(FUSED_GUIDE)
