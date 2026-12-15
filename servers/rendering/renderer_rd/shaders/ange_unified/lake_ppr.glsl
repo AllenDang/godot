@@ -54,7 +54,7 @@ void main() {
 	if (any(greaterThanEqual(pixel, extent))) return;
 #ifndef RESOLVE
 	float z = texelFetch(depths, pixel, 0).r;
-	if (z >= 120.0 || z <= 0.0) return;
+	if (z >= 240.0 || z <= 0.0) return;
 	vec3 point = view_position((vec2(pixel) + 0.5) / vec2(extent), z);
 	if (dot(lake.equation, vec4(point, 1.0)) <= 0.01) return;
 	vec3 reflected = mirror_point(point);
@@ -80,6 +80,17 @@ void main() {
 				source = candidate;
 				key = depth_key;
 				confidence = i < 4 ? 0.85 : 0.68;
+			}
+		}
+		// Bridge 2-pixel vertical scatter gaps strictly inside a grazing reflected slope
+		// (only when BOTH above and below have valid hits, never expanding silhouettes into sky).
+		if (key == 0 && pixel.y >= 2 && pixel.y + 2 < extent.y) {
+			int k_up = imageLoad(winners, pixel + ivec2(0, -2)).r;
+			int k_dn = imageLoad(winners, pixel + ivec2(0, 2)).r;
+			if (k_up != 0 && k_dn != 0) {
+				source = k_up < k_dn ? (pixel + ivec2(0, -2)) : (pixel + ivec2(0, 2));
+				key = min(k_up, k_dn);
+				confidence = 0.65;
 			}
 		}
 	}

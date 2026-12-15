@@ -228,7 +228,7 @@ public:
 		RID tlas, materials, scene, sky, next_sky, lights, shadow, shadow_sampler, probes;
 	};
 	bool supports_water_rt() const { return rt_supported; }
-	RID reflect_water(WaterReflectionBuffers &r, const ScreenGIHistory::CachedResources &cache, RID scene_color_full, RID unified, RID geometry, RID voxel_params, const ScreenGITextures &screen, const WaterRayInputs &rt);
+	RID reflect_water(WaterReflectionBuffers &r, const ScreenGIHistory::CachedResources &cache, RID scene_color_full, RID lake_reflection, RID unified, RID geometry, RID voxel_params, const ScreenGITextures &screen, const WaterRayInputs &rt);
 	RID project_caustics(Ref<RenderSceneBuffersRD> rb, int size, RID detail, const Vector3 &sun, float time, Vector4 wind, RID normals, Vector2 sea_origin, Vector2 center);
 	RID project_water_profile(RID unified, const WaterNearSource &source, Vector2 eye, float time);
 	RID project_water_shafts(Ref<RenderSceneBuffersRD> rb, RID unified, RID lights, RID atlas,

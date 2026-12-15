@@ -1360,8 +1360,18 @@ void main() {
 #elif defined(MODE_WATER_PREPASS)
 #if defined(SINGLE_LAYER_WATER) && !defined(MODE_UNSHADED)
 	if (-vertex.z >= opaque_depth || premul_alpha_highp <= 0.0) discard;
-	water_pre_depth = gl_FragCoord.z;
-	water_pre_normal_rough = vec4(normalize(ange_inv_view_dir(normal_highp)), roughness_highp);
+	// Encode per-draw lake-PPR eligibility in the sign of R32F water_pre_depth so
+	// water_reflect_trace / water_reflect_denoise can skip redundant SSR/RT on PPR-covered interiors.
+	float wp_z = max(gl_FragCoord.z, 1e-7);
+	water_pre_depth = (draw_call.uv_offset_or_receiver_slot & 8u) != 0u ? -wp_z : wp_z;
+	// Half-resolution reflection rays trace along a macro-stabilized water normal so high-frequency
+	// capillary chop does not Nyquist-alias across 2x2 texels; full-resolution water_sample_reflection
+	// reapplies the fine (world_n - ambient_n) parallax, while damped-out ripple energy widens lobe roughness.
+	vec3 wp_geo_n = normalize(normal_interp);
+	vec3 wp_trace_n = normalize(mix(wp_geo_n, normal_highp, 0.28));
+	float wp_ripple_var = max(0.0, 1.0 - dot(wp_geo_n, normal_highp));
+	float wp_rough = clamp(sqrt(roughness_highp * roughness_highp + wp_ripple_var * 1.4), roughness_highp, 0.35);
+	water_pre_normal_rough = vec4(normalize(ange_inv_view_dir(wp_trace_n)), wp_rough);
 #else
 	discard;
 #endif

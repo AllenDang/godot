@@ -948,6 +948,20 @@ Dictionary RendererEnvironmentStorage::environment_get_unified_lighting_state(RI
 	return state;
 }
 
+double RendererEnvironmentStorage::UnifiedLighting::default_water_budget_target_ms() {
+	// Mobile GPUs (High/Ultra targets at 720p+ internal resolution) need wider
+	// water-pass budgets than desktop 60 FPS (2.0 ms) so quality does not
+	// silently step down on healthy 25-60 FPS frames while severe overload
+	// (<20 FPS with >10 ms water) still throttles cleanly.
+	const bool is_mobile = OS::get_singleton() && OS::get_singleton()->has_feature("mobile");
+	return is_mobile ? 10.0 : 2.0;
+}
+
+double RendererEnvironmentStorage::UnifiedLighting::default_water_budget_frame_ms() {
+	const bool is_mobile = OS::get_singleton() && OS::get_singleton()->has_feature("mobile");
+	return is_mobile ? 50.0 : 16.67;
+}
+
 RendererEnvironmentStorage::UnifiedLighting RendererEnvironmentStorage::environment_get_unified_lighting(RID p_env) const {
 	const Environment *env = environment_owner.get_or_null(p_env);
 	return env ? env->unified_lighting : UnifiedLighting();

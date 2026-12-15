@@ -109,8 +109,11 @@ public:
 
 		int resolved_water_tier() const { return water_tier < 0 ? screen_quality : water_tier; }
 
-		double water_budget_target_ms = 2.0;
-		double water_budget_frame_ms = 16.67;
+		static double default_water_budget_target_ms();
+		static double default_water_budget_frame_ms();
+
+		double water_budget_target_ms = default_water_budget_target_ms();
+		double water_budget_frame_ms = default_water_budget_frame_ms();
 		int world_rays = 0;
 		int world_refresh_frames = 8;
 		int cascade_distribution = -1;

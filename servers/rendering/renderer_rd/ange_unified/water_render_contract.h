@@ -31,6 +31,10 @@ constexpr bool reflect(bool pyramid, int tier, uint32_t water_count) {
 	return pyramid && tier >= 1 && water_count > 0;
 }
 
+constexpr bool lake_ppr(bool pyramid, int tier, int budget_level) {
+	return pyramid && tier >= 1 && budget_level < 3;
+}
+
 constexpr bool use_history(bool camera_valid, uint64_t previous, uint64_t current) {
 	return camera_valid && previous != 0 && previous + 1 == current;
 }

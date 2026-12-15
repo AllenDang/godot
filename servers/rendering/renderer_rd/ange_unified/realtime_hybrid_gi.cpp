@@ -692,7 +692,7 @@ void WaterReflectionBuffers::prepare(Ref<RenderSceneBuffersRD> rb, Size2i extent
 	}
 }
 
-RID RealtimeHybridGI::reflect_water(WaterReflectionBuffers &r, const ScreenGIHistory::CachedResources &cache, RID scene_color_full, RID unified, RID geometry, RID voxel_params, const ScreenGITextures &screen, const WaterRayInputs &rt) {
+RID RealtimeHybridGI::reflect_water(WaterReflectionBuffers &r, const ScreenGIHistory::CachedResources &cache, RID scene_color_full, RID lake_reflection, RID unified, RID geometry, RID voxel_params, const ScreenGITextures &screen, const WaterRayInputs &rt) {
 	auto *rd = RD::get_singleton();
 	auto *sets = UniformSetCacheRD::get_singleton();
 	auto sample = [](int b, RID sampler, RID tex) { return RD::Uniform(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, b, { sampler, tex }); };
@@ -713,6 +713,7 @@ RID RealtimeHybridGI::reflect_water(WaterReflectionBuffers &r, const ScreenGIHis
 	const RD::Uniform hiz = sample(6, nearest_sampler, cache.depth_tex[slot]);
 	const RD::Uniform radiance = sample(7, water_mip_sampler, cache.radiance_tex[slot]);
 	const RD::Uniform full = sample(19, linear_sampler, scene_color_full);
+	const RD::Uniform lake = sample(20, linear_sampler, lake_reflection);
 	const RD::Uniform raw(RD::UNIFORM_TYPE_IMAGE, 12, r.water_refl_raw);
 	const RD::Uniform distance(RD::UNIFORM_TYPE_IMAGE, 13, r.water_refl_hit_dist);
 	r.ray_query = rt.tlas.is_valid();
@@ -724,13 +725,13 @@ RID RealtimeHybridGI::reflect_water(WaterReflectionBuffers &r, const ScreenGIHis
 				RD::Uniform(RD::UNIFORM_TYPE_ACCELERATION_STRUCTURE, 10, rt.tlas), RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 11, rt.materials),
 				raw, distance, RD::Uniform(RD::UNIFORM_TYPE_SAMPLER, 14, water_mip_sampler),
 				RD::Uniform(RD::UNIFORM_TYPE_UNIFORM_BUFFER_DYNAMIC, 15, rt.scene), RD::Uniform(RD::UNIFORM_TYPE_UNIFORM_BUFFER, 16, rt.lights),
-				sample(17, rt.shadow_sampler, rt.shadow), sample(18, linear_sampler, rt.probes), full));
+				sample(17, rt.shadow_sampler, rt.shadow), sample(18, linear_sampler, rt.probes), full, lake));
 	} else {
 		dispatch(water_reflect_trace_pipeline, sets->get_cache(water_reflect_trace_shader.version_get_shader(water_reflect_trace_version, 0), 0,
 				voxels, volume, ubo, depth, camera, normal, hiz, radiance,
 				RD::Uniform(RD::UNIFORM_TYPE_TEXTURE, 8, screen.linear_depth.is_valid() ? screen.linear_depth : fallback_white_2d),
 				RD::Uniform(RD::UNIFORM_TYPE_TEXTURE, 9, screen.radiance.is_valid() ? screen.radiance : fallback_white_2d),
-				RD::Uniform(RD::UNIFORM_TYPE_SAMPLER, 10, nearest_sampler), RD::Uniform(RD::UNIFORM_TYPE_SAMPLER, 11, linear_sampler), raw, distance, full));
+				RD::Uniform(RD::UNIFORM_TYPE_SAMPLER, 10, nearest_sampler), RD::Uniform(RD::UNIFORM_TYPE_SAMPLER, 11, linear_sampler), raw, distance, full, lake));
 	}
 	const uint32_t dst = 1 - r.ping;
 	RENDER_TIMESTAMP("Water Reflect Denoise");

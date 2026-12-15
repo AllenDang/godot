@@ -2987,34 +2987,7 @@ void RenderAngeUnified::_render_scene(RenderDataRD *p_render_data, const Color &
 		RENDER_TIMESTAMP("Water HiZ Pyramid");
 		hybrid_gi.produce_water_pyramid(rb, rb_data->screen_history, quality, p_render_data->scene_data->get_cam_projection(),
 				p_render_data->scene_data->cam_transform, saved_depth, frame, current_screen_gi.linear_depth.is_valid() && current_screen_gi.radiance.is_valid());
-		RENDER_TIMESTAMP("Water Prepass");
-		auto &refl = rb_data->water_reflections;
-		const auto &cache = rb_data->screen_history.cache;
-		RenderPassUsetKey key;
-		_build_base_render_pass_uset_key(key, scene_shader.default_shader_rd, RENDER_LIST_ALPHA, p_render_data, false, radiance_texture, samplers, true, 0, false);
-		key.water_hiz = cache.depth_mip[cache.produced_slot][0];
-		RID pre_set = _resolve_cached_render_pass_uset(key, RP_USET_MEMO_BUCKETS - 2, samplers);
-		RenderListParameters pre(alpha_elements.ptr(), render_list[RENDER_LIST_ALPHA].element_info.ptr(), water_count, reverse_cull,
-				PASS_MODE_COLOR_TRANSPARENT, pre_set, base_specialization, false, Vector2(), p_render_data->scene_data->lod_distance_multiplier,
-				p_render_data->scene_data->screen_mesh_lod_threshold, 1, 0, true);
-		pre.water_prepass = true;
-		pre.subpass = 0;
-		pre.framebuffer_format = rd->framebuffer_get_format(refl.framebuffer);
-		const Color clear_water[2] = { Color(0, 0, 0, 0), Color(0, 0, 0, 0) };
-		auto pre_list = rd->draw_list_begin(refl.framebuffer, RD::DRAW_CLEAR_COLOR_0 | RD::DRAW_CLEAR_COLOR_1 | RD::DRAW_CLEAR_DEPTH,
-				{ clear_water, 2 }, 0.0f);
-		_render_list(pre_list, pre.framebuffer_format, &pre, 0, water_count);
-		rd->draw_list_end();
-		RealtimeHybridGI::WaterRayInputs rt;
-		if (rt_count) {
-			rt = { water_rt.get_tlas(), water_rt.get_materials(), key.scene_ubo, key.rad, key.next_rad,
-				light_storage->get_directional_light_buffer(), key.dsh_tex, scene_shader.shadow_sampler, key.voxel_probes };
-		}
-		water_reflection_guide = refl.water_pre_normal_rough;
-		water_reflection_resolved = hybrid_gi.reflect_water(refl, cache, water_scene_color_full, unified_params_ubo,
-				key.voxel_geom, key.voxel_params, current_screen_gi, rt);
-		if (rt_count) rb_data->water_budget.traced_water(rt_count);
-		if (lake_found && lake_layers && !lake_conflict && rb_data->draw_budget.high_fx.active) {
+		if (lake_found && lake_layers && !lake_conflict && WaterRenderContract::lake_ppr(rb_data->draw_budget.pyramid.active, quality.resolved_water_tier(), rb_data->draw_budget.budget_level)) {
 			const Transform3D &camera = p_render_data->scene_data->cam_transform;
 			Vector3 up = camera.basis[1];
 			LocalVector<float> bounds;
@@ -3042,6 +3015,35 @@ void RenderAngeUnified::_render_scene(RenderDataRD *p_render_data, const Color &
 				rb_data->water_budget.lake_projected();
 			}
 		}
+		RENDER_TIMESTAMP("Water Prepass");
+		auto &refl = rb_data->water_reflections;
+		const auto &cache = rb_data->screen_history.cache;
+		RenderPassUsetKey key;
+		_build_base_render_pass_uset_key(key, scene_shader.default_shader_rd, RENDER_LIST_ALPHA, p_render_data, false, radiance_texture, samplers, true, 0, false);
+		key.water_hiz = cache.depth_mip[cache.produced_slot][0];
+		RID pre_set = _resolve_cached_render_pass_uset(key, RP_USET_MEMO_BUCKETS - 2, samplers);
+		RenderListParameters pre(alpha_elements.ptr(), render_list[RENDER_LIST_ALPHA].element_info.ptr(), water_count, reverse_cull,
+				PASS_MODE_COLOR_TRANSPARENT, pre_set, base_specialization, false, Vector2(), p_render_data->scene_data->lod_distance_multiplier,
+				p_render_data->scene_data->screen_mesh_lod_threshold, 1, 0, true);
+		pre.water_prepass = true;
+		pre.lake_ppr = lake_reflection.is_valid();
+		pre.subpass = 0;
+		pre.framebuffer_format = rd->framebuffer_get_format(refl.framebuffer);
+		const Color clear_water[2] = { Color(0, 0, 0, 0), Color(0, 0, 0, 0) };
+		auto pre_list = rd->draw_list_begin(refl.framebuffer, RD::DRAW_CLEAR_COLOR_0 | RD::DRAW_CLEAR_COLOR_1 | RD::DRAW_CLEAR_DEPTH,
+				{ clear_water, 2 }, 0.0f);
+		_render_list(pre_list, pre.framebuffer_format, &pre, 0, water_count);
+		rd->draw_list_end();
+		RealtimeHybridGI::WaterRayInputs rt;
+		if (rt_count) {
+			rt = { water_rt.get_tlas(), water_rt.get_materials(), key.scene_ubo, key.rad, key.next_rad,
+				light_storage->get_directional_light_buffer(), key.dsh_tex, scene_shader.shadow_sampler, key.voxel_probes };
+		}
+		water_reflection_guide = refl.water_pre_normal_rough;
+		RID lake_for_trace = lake_reflection.is_valid() ? lake_reflection : texture_storage->texture_rd_get_default(RendererRD::TextureStorage::DEFAULT_RD_TEXTURE_BLACK);
+		water_reflection_resolved = hybrid_gi.reflect_water(refl, cache, water_scene_color_full, lake_for_trace, unified_params_ubo,
+				key.voxel_geom, key.voxel_params, current_screen_gi, rt);
+		if (rt_count) rb_data->water_budget.traced_water(rt_count);
 		water_timestamp(SNAME("< Water opaque pyramid"));
 		rd->draw_command_end_label();
 	}

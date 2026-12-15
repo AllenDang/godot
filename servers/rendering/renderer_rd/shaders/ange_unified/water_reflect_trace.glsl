@@ -21,6 +21,7 @@ layout(set = 0, binding = 5) uniform sampler2D water_pre_normal_rough;
 layout(set = 0, binding = 6) uniform sampler2D water_hiz;
 layout(set = 0, binding = 7) uniform sampler2D water_radiance;
 layout(set = 0, binding = 19) uniform sampler2D water_scene_color_full;
+layout(set = 0, binding = 20) uniform sampler2D water_lake_ppr;
 #ifdef WATER_RAY_QUERY
 #ifdef USE_RADIANCE_OCTMAP_ARRAY
 layout(set = 0, binding = 8) uniform texture2DArray radiance_octmap;
@@ -81,8 +82,9 @@ vec4 water_trace(vec3 surface, vec3 bias, vec3 direction, float roughness, int s
 	ivec2 size = textureSize(water_hiz, 0);
 	int levels = textureQueryLevels(water_hiz);
 	// Project a finite water_dir; march in screen coordinates with perspective-correct
-	// depth. Advance to a cell boundary on a miss, descend in place on overlap.
-	float ray_length = direction.z > 0.0 ? min(80.0, (-origin.z - 0.01) / direction.z) : 80.0;
+	// depth. Advance to a cell boundary on a miss; on coarse-mip overlap advance analytically
+	// to the conservative min-depth plane before descending so sloped surfaces never stall.
+	float ray_length = direction.z > 0.0 ? min(160.0, (-origin.z - 0.01) / direction.z) : 160.0;
 	if (ray_length <= 0.01) return vec4(0.0);
 	vec3 end = origin + ray_length * direction;
 	vec2 start_uv = water_project(origin);
@@ -95,8 +97,12 @@ vec4 water_trace(vec3 surface, vec3 bias, vec3 direction, float roughness, int s
 	bool ortho = params.proj[3][3] > 0.5;
 	float inv_oz = ortho ? origin.z : (1.0 / origin.z);
 	float inv_ez = ortho ? end.z : (1.0 / end.z);
+	float inv_dz = inv_ez - inv_oz;
+	float rcp_dz = abs(inv_dz) > 1e-12 ? (1.0 / inv_dz) : 0.0;
 	float t = inv_pixels;
-	int mip = min(1, levels - 1);
+	int max_mip = min(levels - 1, 5);
+	int mip = min(1, max_mip);
+	int climb_hold = 0;
 	for (int i = 0; i < steps && t < 1.0; ++i) {
 		vec2 uv = start_uv + span * t;
 		if (any(lessThanEqual(uv, vec2(0.0))) || any(greaterThanEqual(uv, vec2(1.0)))) break;
@@ -109,11 +115,20 @@ vec4 water_trace(vec3 surface, vec3 bias, vec3 direction, float roughness, int s
 				: -1.0 / mix(vec2(inv_oz), vec2(inv_ez), tt);
 		float z = texelFetch(water_hiz, ivec2(cell), mip).r;
 		if (max(depth.x, depth.y) >= z && mip > 0) {
+			if (depth.x < z && depth.y > depth.x && rcp_dz != 0.0) {
+				// water_hiz stores conservative cell min-depth, so [t, t_plane) is strictly empty.
+				float target_inv_z = ortho ? -z : (-1.0 / z);
+				float t_plane = (target_inv_z - inv_oz) * rcp_dz;
+				t = clamp(t_plane, t, exit_t);
+				climb_hold = 1;
+			} else {
+				climb_hold = 2;
+			}
 			--mip;
 			continue;
 		}
 		float error = max(0.0, min(depth.x, depth.y) - z);
-		float thickness = clamp(z * 0.065, 0.20, 2.8);
+		float thickness = clamp(z * 0.075, 0.22, 6.0);
 		if (max(depth.x, depth.y) >= z && error < thickness) {
 			// Refine the interval in perspective-correct water_dir distance.
 			float lo = t, hi = max(t, exit_t - 0.021 * inv_pixels);
@@ -133,7 +148,11 @@ vec4 water_trace(vec3 surface, vec3 bias, vec3 direction, float roughness, int s
 			return vec4(color, confidence);
 		}
 		t = exit_t;
-		mip = min(mip + 1, levels - 1);
+		if (climb_hold > 0) {
+			--climb_hold;
+		} else {
+			mip = min(mip + 1, max_mip);
+		}
 	}
 	return vec4(0.0);
 }
@@ -285,21 +304,50 @@ void main() {
 	ivec2 p = ivec2(gl_GlobalInvocationID.xy);
 	ivec2 size = imageSize(water_refl_raw);
 	if (any(greaterThanEqual(p, size))) return;
-	float z = texelFetch(water_pre_depth, p, 0).r;
-	if (z <= 0.0) {
+	float raw_z = texelFetch(water_pre_depth, p, 0).r;
+	if (raw_z == 0.0) {
 		imageStore(water_refl_raw, p, vec4(0.0));
 		imageStore(water_refl_hit_dist, p, vec4(0.0));
 		return;
 	}
+	bool is_lake = raw_z < 0.0;
+	float z = abs(raw_z);
 	vec2 uv = (vec2(p) + 0.5) / vec2(size);
+	vec4 nr = texelFetch(water_pre_normal_rough, p, 0);
+	vec3 n = normalize(nr.xyz);
+	if (is_lake && n.y >= 0.96 && min(min(uv.x, 1.0 - uv.x), min(uv.y, 1.0 - uv.y)) > 0.018) {
+		// 4 bilinear taps at (+-1.5, +-1.5) half-res px verify full 4x4 neighborhood coverage.
+		// When lake PPR covers the entire ripple/filter footprint, full-res shading skips
+		// water_sample_reflection; bypass SSR/RT + denoise while storing exact PPR radiance for border neighbors.
+		vec2 texel = 1.0 / vec2(size);
+		float a0 = textureLod(water_lake_ppr, uv + vec2(-1.5, -1.5) * texel, 0.0).a;
+		float a1 = textureLod(water_lake_ppr, uv + vec2(1.5, -1.5) * texel, 0.0).a;
+		float a2 = textureLod(water_lake_ppr, uv + vec2(-1.5, 1.5) * texel, 0.0).a;
+		float a3 = textureLod(water_lake_ppr, uv + vec2(1.5, 1.5) * texel, 0.0).a;
+		if (min(min(a0, a1), min(a2, a3)) >= 0.995) {
+			vec4 ppr = textureLod(water_lake_ppr, uv, 0.0);
+			imageStore(water_refl_raw, p, vec4(ppr.rgb, 1.0));
+			imageStore(water_refl_hit_dist, p, vec4(-1.0));
+			return;
+		}
+	}
 	vec4 pos = params.inv_proj * vec4(uv * 2.0 - 1.0, z, 1.0);
 	vec3 surface = pos.xyz / pos.w;
 	vec3 world_pos = (params.camera_to_world * vec4(surface, 1.0)).xyz;
-	vec4 nr = texelFetch(water_pre_normal_rough, p, 0);
-	vec3 n = normalize(nr.xyz);
-	vec3 incident = mat3(params.camera_to_world) * (params.proj[3][3] > 0.5 ? vec3(0, 0, -1) : normalize(surface));
-	vec3 water_dir = reflect(incident, n);
-	if (n.y > 0.5 && incident.y < 0.0) water_dir = normalize(vec3(water_dir.x, max(water_dir.y, 0.035), water_dir.z));
+	bool ortho = params.proj[3][3] > 0.5;
+	vec3 incident = mat3(params.camera_to_world) * (ortho ? vec3(0, 0, -1) : normalize(surface));
+	// Geometry-to-BRDF grazing transition: when a half-res pixel footprint spans metres of
+	// foreshortened horizontal waves, relax sub-pixel macro tilt toward the mean horizon plane
+	// and transfer the damped slope variance into reflection roughness to prevent Nyquist blocks.
+	float px_angle = ortho ? 0.0 : (2.0 / (abs(params.proj[1][1]) * float(size.y)));
+	float ndv_raw = max(abs(dot(-incident, n)), 0.03);
+	float footprint_m = (-surface.z * px_angle) / ndv_raw;
+	float horizon_relax = smoothstep(0.55, 3.2, footprint_m) * smoothstep(0.72, 0.90, n.y);
+	vec3 n_trace = normalize(mix(n, vec3(0.0, 1.0, 0.0), horizon_relax * 0.82));
+	float damped_var = max(0.0, 1.0 - dot(n, n_trace));
+	float trace_rough = clamp(sqrt(nr.w * nr.w + damped_var * 2.2), nr.w, 0.42);
+	vec3 water_dir = reflect(incident, n_trace);
+	if (n_trace.y > 0.5 && incident.y < 0.0) water_dir = normalize(vec3(water_dir.x, max(water_dir.y, 0.035), water_dir.z));
 	float dist = 200.0;
 	vec4 hit = vec4(0.0);
 #ifdef WATER_RAY_QUERY
@@ -309,12 +357,12 @@ void main() {
 #endif
 	if (steps > 0) {
 		mat3 world_to_view = transpose(mat3(params.camera_to_world));
-		hit = water_trace(surface, world_to_view * n * max(0.03, -surface.z * 0.0008), world_to_view * water_dir, nr.w, steps, dist);
+		hit = water_trace(surface, world_to_view * n_trace * max(0.03, -surface.z * 0.0008), world_to_view * water_dir, trace_rough, steps, dist);
 	}
 #ifdef WATER_RAY_QUERY
-	if (hit.a <= 0.0) {
-		vec3 color = water_hardware_hit(world_pos + n * 0.04, water_dir, nr.w, dist);
-		hit = vec4(color, 1.0);
+	if (hit.a < 0.25) {
+		vec3 color = water_hardware_hit(world_pos + n_trace * 0.04, water_dir, trace_rough, dist);
+		hit = vec4(mix(color, hit.rgb, hit.a), 1.0);
 	} else {
 		hit.a = 1.0;
 	}
@@ -322,8 +370,8 @@ void main() {
 	hit.rgb *= hit.a;
 	if (hit.a < 1.0) {
 		float ssr_weight = hit.a;
-		float fresnel = mix(0.02037, 1.0, pow(1.0 - clamp(dot(-incident, n), 0.0, 1.0), 5.0));
-		float voxel_dist = ange_reflect_world(world_pos, n, water_dir, nr.w, 0.02037, fresnel, 1.0, vec4(0.0), hit);
+		float fresnel = mix(0.02037, 1.0, pow(1.0 - clamp(dot(-incident, n_trace), 0.0, 1.0), 5.0));
+		float voxel_dist = ange_reflect_world(world_pos, n_trace, water_dir, trace_rough, 0.02037, fresnel, 1.0, vec4(0.0), hit);
 		if (hit.a - ssr_weight > ssr_weight) dist = voxel_dist;
 		if (hit.a <= 0.0) dist = 200.0;
 	}
