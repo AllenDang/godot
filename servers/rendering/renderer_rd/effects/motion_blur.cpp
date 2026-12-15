@@ -232,10 +232,16 @@ RID MotionBlur::process(const Ref<RenderSceneBuffersRD> &rb, const RenderSceneDa
 		}
 		RID color = (p_color_override.is_valid() && views == 1) ? p_color_override : (p_color_override.is_valid() ? rb->get_texture_slice(SNAME("separate_translucency"), SNAME("composited"), eye, 0) : (rb->has_taau_output() ? rb->get_taau_output_texture(eye) : rb->get_internal_texture(eye)));
 		RD::Uniform params(RD::UNIFORM_TYPE_UNIFORM_BUFFER, 0, view->uniforms[eye]);
+		if (eye == 0) {
+			RENDER_TIMESTAMP("MB: Flatten+Tile");
+		}
 		dispatch(FLATTEN, sets->get_cache(msaa ? msaa_kernel : kernels[FLATTEN], 0, params,
 								  sample(1, rb->get_velocity_buffer(msaa, eye)), sample(2, depth), image(3, flat)), flat_size, nullptr, msaa);
 		dispatch(TILE_MAX, sets->get_cache(kernels[TILE_MAX], 0, sample(0, flat), image(1, tile)), flat_size);
 		dispatch(NEIGHBOR_MAX, sets->get_cache(kernels[NEIGHBOR_MAX], 0, sample(0, tile), image(1, neighbor)), tiles);
+		if (eye == 0) {
+			RENDER_TIMESTAMP("MB: Gather");
+		}
 		uint32_t gflags = 0u;
 		if (prev_flat_valid) {
 			gflags |= 1u;

@@ -36,6 +36,31 @@ vec3 clip_aabb_ycocg(vec3 mu, vec3 extent, vec3 history, out float clip_amount) 
 	return mu + ray * t;
 }
 
+#ifdef HALF_INC_H
+hvec3 finite_hdr_h(hvec3 c) {
+	return clamp(mix(c, hvec3(0.0), isnan(c)), hvec3(0.0), hvec3(65000.0));
+}
+
+hvec3 ycocg_h(hvec3 c) {
+	// Overflow-safe FP16 YCoCg (never forms 2.0 * c.g which could overflow half at 65000).
+	half rb = (c.r + c.b) * half(0.25);
+	half g_half = c.g * half(0.5);
+	return hvec3(rb + g_half, (c.r - c.b) * half(0.5), g_half - rb);
+}
+
+hvec3 to_perceptual_h(hvec3 y) {
+	return y * (half(1.0) / (half(1.0) + max(y.x, half(0.0))));
+}
+
+hvec3 clip_aabb_ycocg_h(hvec3 mu, hvec3 extent, hvec3 history, out half clip_amount) {
+	hvec3 ray = history - mu;
+	hvec3 ratio = abs(ray) / max(extent, hvec3(1e-4));
+	half t = half(1.0) / max(half(1.0), max(max(ratio.x, ratio.y), ratio.z));
+	clip_amount = half(1.0) - t;
+	return mu + ray * t;
+}
+#endif
+
 #ifdef TEMPORAL_INPUT
 layout(set = 0, binding = 1) uniform sampler2D color;
 layout(set = 0, binding = 2) uniform sampler2D depth;
@@ -70,10 +95,11 @@ Geometry geometry_at(ivec2 p) {
 	vec4 clip = vec4(2.0 * uv - 1.0, z, 1.0);
 	vec4 view = params.inverse_projection * clip;
 	vec4 prev = params.reprojection * clip;
-	vec4 old_view = params.previous_inverse_projection * prev;
+	float old_vz = dot(vec4(params.previous_inverse_projection[0].z, params.previous_inverse_projection[1].z, params.previous_inverse_projection[2].z, params.previous_inverse_projection[3].z), prev);
+	float old_vw = dot(vec4(params.previous_inverse_projection[0].w, params.previous_inverse_projection[1].w, params.previous_inverse_projection[2].w, params.previous_inverse_projection[3].w), prev);
 	Geometry g;
 	g.linear_z = clamp(finite_value(-view.z / max(view.w, 1e-8)), 0.0, 65000.0);
-	g.expected_z = prev.w > 0.0 ? clamp(finite_value(-old_view.z / max(old_view.w, 1e-8)), 0.0, 65000.0) : -1.0;
+	g.expected_z = prev.w > 0.0 ? clamp(finite_value(-old_vz / max(old_vw, 1e-8)), 0.0, 65000.0) : -1.0;
 	vec2 v = texelFetch(velocity, closest, 0).rg;
 	if (params.static_motion != 0u || all(equal(v, vec2(-1))) || any(isnan(v)) || any(isinf(v))) {
 		v = prev.xy / max(prev.w, 1e-8) * 0.5 + 0.5 - uv;
@@ -103,6 +129,7 @@ Geometry geometry_at(ivec2 p) {
 
 #ifdef TEMPORAL_HISTORY
 layout(set = 0, binding = 7) uniform sampler2D u_history;
+vec4 sample_history_catmull_rom_5_rgba(highp vec2 uv);
 vec3 sample_history_catmull_rom_5(highp vec2 uv);
 layout(set = 0, binding = 8) uniform sampler2D pre_exposure;
 
@@ -125,14 +152,35 @@ vec4 accumulate_history(vec2 uv, vec3 current, vec3 mu, vec3 extent, float confi
 		return vec4(finite_hdr(rgb(from_perceptual(current))), 1.0);
 	}
 	vec2 exposure = texelFetch(pre_exposure, ivec2(0), 0).rg;
-	vec3 linear_history = sample_history_catmull_rom_5(uv) * (exposure.x / max(exposure.y, 1e-6));
+	vec4 history_rgba = sample_history_catmull_rom_5_rgba(uv);
+	vec3 linear_history = history_rgba.rgb * (exposure.x / max(exposure.y, 1e-6));
 	vec3 history = to_perceptual(ycocg(finite_hdr(linear_history)));
-	float prev_n = clamp(finite_value(textureLod(u_history, uv, 0.0).a), 0.0, 24.0);
+	float prev_n = clamp(finite_value(history_rgba.a), 0.0, 24.0);
 	float clip_amount;
 	vec3 clipped = clip_aabb_ycocg(mu, extent, history, clip_amount);
-	float valid = prev_n * confidence * exp(-2.0 * clip_amount);
+	float valid = prev_n * confidence * exp2((-2.0 * 1.44269504089) * clip_amount);
 	float count = min(valid + 1.0, 24.0);
 	float alpha = count <= 1.5 ? 1.0 : max(1.0 / count, alpha_min) * proximity;
 	return vec4(finite_hdr(rgb(from_perceptual(mix(clipped, current, alpha)))), count);
 }
+
+#ifdef HALF_INC_H
+vec4 accumulate_history_h(highp vec2 uv, hvec3 current, hvec3 mu, hvec3 extent, half confidence, half alpha_min, half proximity) {
+	if (confidence <= half(0.0) || !inside(uv) || params.reset != 0u) {
+		return vec4(finite_hdr(rgb(from_perceptual(vec3(current)))), 1.0);
+	}
+	vec2 exposure = texelFetch(pre_exposure, ivec2(0), 0).rg;
+	vec4 history_rgba = sample_history_catmull_rom_5_rgba(uv);
+	hvec3 linear_history = hvec3(finite_hdr(history_rgba.rgb * (exposure.x / max(exposure.y, 1e-6))));
+	hvec3 history = to_perceptual_h(ycocg_h(linear_history));
+	half prev_n = clamp(half(finite_value(history_rgba.a)), half(0.0), half(24.0));
+	half clip_amount;
+	hvec3 clipped = clip_aabb_ycocg_h(mu, extent, history, clip_amount);
+	half valid = prev_n * confidence * exp2(half(-2.0 * 1.44269504089) * clip_amount);
+	half count = min(valid + half(1.0), half(24.0));
+	half alpha = count <= half(1.5) ? half(1.0) : max(half(1.0) / count, alpha_min) * proximity;
+	// Keep final inverse perceptual transform in FP32 to preserve HDR precision above L > 100.
+	return vec4(finite_hdr(rgb(from_perceptual(vec3(mix(clipped, current, alpha))))), float(count));
+}
+#endif
 #endif

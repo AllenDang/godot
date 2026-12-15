@@ -34,6 +34,7 @@
 #include "core/object/callable_mp.h"
 #include "core/os/os.h"
 #include "servers/rendering/renderer_rd/effects/exposure_histogram.h"
+#include "servers/rendering/renderer_rd/effects/postfx_tier.h"
 #include "servers/rendering/renderer_rd/effects/separate_translucency.h"
 #include "servers/rendering/renderer_rd/forward_mobile/flora_tile_vis.h"
 #include "servers/rendering/renderer_rd/framebuffer_cache_rd.h"
@@ -2092,6 +2093,7 @@ void RenderAngeUnified::_render_scene(RenderDataRD *p_render_data, const Color &
 		}
 		world_voxels.update_boundary(scene_state.uniform_buffers._get(0u), ambient_map, next_map.is_valid() ? next_map : ambient_map);
 	}
+	RENDER_TIMESTAMP("Unified: Shadows & GI");
 	const TileLightFeatures tile_lights = _build_unified_lighting_and_shadows(p_render_data, rb_data, is_reflection_probe, p_default_bg_color, quality.sky_reflections ? flat_reflection : Color());
 
 	SceneShaderAngeUnified::ShaderSpecialization base_specialization = scene_shader.default_specialization;
@@ -2138,7 +2140,15 @@ void RenderAngeUnified::_render_scene(RenderDataRD *p_render_data, const Color &
 	const bool msaa_dof = use_msaa && !is_reflection_probe && !p_render_data->transparent_bg && RSG::camera_attributes->camera_attributes_uses_dof(p_render_data->camera_attributes);
 	const bool msaa_gi = use_msaa && !is_reflection_probe && !is_multiview && (quality.screen_ao || quality.screen_bounce || quality.screen_bent_normal || quality.world_bounce || world_voxels.wants_reflections(quality.world_reflections));
 	const auto &fx = rb->get_postfx();
-	const bool temporal_normals = using_engine_taau && fx.upscaler != ViewportPostFX::SGSR2 && fx.upscaler != ViewportPostFX::FSR2 &&
+	const RendererRD::PostFXTierBudget tier_budget = RendererRD::PostFXTier::budget_for(fx.tier);
+	const ViewportPostFX::Upscaler eff_upscaler = (fx.upscaler == ViewportPostFX::AUTO && fx.profile == ViewportPostFX::AAA)
+			? tier_budget.auto_upscaler
+			: fx.upscaler;
+	const bool temporal_normals = using_engine_taau &&
+			eff_upscaler != ViewportPostFX::SGSR2 &&
+			eff_upscaler != ViewportPostFX::FSR2 &&
+			eff_upscaler != ViewportPostFX::ASR &&
+			eff_upscaler != ViewportPostFX::METALFX &&
 			(fx.profile == ViewportPostFX::AAA || fx.upscaler != ViewportPostFX::AUTO);
 	const bool compact_export = !is_reflection_probe && (scene_state.need_normal_roughness || temporal_normals);
 	if (!is_reflection_probe) {
@@ -2250,6 +2260,9 @@ void RenderAngeUnified::_render_scene(RenderDataRD *p_render_data, const Color &
 		}
 	};
 
+	if (!is_reflection_probe) {
+		RENDER_TIMESTAMP("Unified: GBuffer+TileLight");
+	}
 	if (is_reflection_probe || use_msaa) {
 		// Reflection captures and MSAA viewports use Forward shading.
 		RID fb = is_reflection_probe ? reflection_fb : (defer_fog ? mobile_fog.get_framebuffer(rb, resolve_depth) : rb_data->get_single_forward_fb(resolve_depth));
@@ -2643,6 +2656,7 @@ void RenderAngeUnified::_render_scene(RenderDataRD *p_render_data, const Color &
 	}
 	if (separate_transparents) {
 		if (using_engine_taau || has_alpha) {
+			RENDER_TIMESTAMP("Unified: Transparents+Reactive");
 			RID fb = using_engine_taau ? RendererRD::MobileTAAU::reactive_framebuffer(rb, resolve_depth) : rb_data->get_single_forward_fb(resolve_depth);
 			RD::DrawListID dl = RD::get_singleton()->draw_list_begin(fb, using_engine_taau ? RD::DRAW_CLEAR_COLOR_1 : RD::DRAW_DEFAULT_ALL, using_engine_taau ? Vector<Color>({ Color(), Color(0, 0, 0, 0) }) : Vector<Color>(), 1.0f, 0, p_render_data->render_region);
 			RD::FramebufferFormatID fb_fmt = RD::get_singleton()->framebuffer_get_format(fb);
@@ -2667,6 +2681,7 @@ void RenderAngeUnified::_render_scene(RenderDataRD *p_render_data, const Color &
 	}
 
 	if (has_after_dof_alpha) {
+		RENDER_TIMESTAMP("Unified: SepTrans Pass");
 		if (use_msaa && !resolve_depth && !copy_depth) {
 			_render_buffers_ensure_depth_texture(p_render_data);
 			_render_buffers_copy_depth_texture(p_render_data, true, true);
@@ -2705,6 +2720,7 @@ void RenderAngeUnified::_render_scene(RenderDataRD *p_render_data, const Color &
 				if (need_clear || need_draw) {
 					RID mv_fb = rb_data->get_motion_vectors_fb();
 					if (mv_fb.is_valid()) {
+						RENDER_TIMESTAMP("Unified: Motion Vectors");
 						RD::get_singleton()->draw_command_begin_label("Render Dynamic Motion Vectors");
 						Vector<Color> mv_clear = need_clear ? Vector<Color>({ Color(-1.0f, -1.0f, 0.0f, 0.0f) }) : Vector<Color>();
 						BitField<RD::DrawFlags> mv_flags = need_clear ? BitField<RD::DrawFlags>(RD::DRAW_CLEAR_COLOR_0) : BitField<RD::DrawFlags>(RD::DRAW_DEFAULT_ALL);
@@ -2819,6 +2835,7 @@ void RenderAngeUnified::_render_scene(RenderDataRD *p_render_data, const Color &
 					false, false, false, false, RID(), is_multiview, false, false, false, Rect2(), 1.0f, false);
 		}
 		if (using_engine_taau && mobile_taau) {
+			RENDER_TIMESTAMP("PostFX: Temporal Upscale");
 			mobile_taau->process(rb, *p_render_data->scene_data, scene_depth,
 					use_msaa ? RID() : rb_data->gbuf_depth[rb_data->curr_depth_ping ^ 1], compact_export, time_step);
 			if (rb_data->prev_frame_valid) {

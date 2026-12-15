@@ -695,6 +695,7 @@ void BokehDOF::bokeh_dof_aaa(const RenderDataRD *p_data, bool p_back_depth, bool
 	rd->draw_command_begin_label("Pre-temporal diaphragm DoF");
 	RID autofocus_tex = TextureStorage::get_singleton()->texture_rd_get_default(TextureStorage::DEFAULT_RD_TEXTURE_WHITE);
 	if (af_active) {
+		RENDER_TIMESTAMP("DoF: Autofocus");
 		Ref<BokehDofAFView> af;
 		if (rb->has_custom_data(SNAME("bokeh_dof_af"))) {
 			af = rb->get_custom_data(SNAME("bokeh_dof_af"));
@@ -906,10 +907,19 @@ void BokehDOF::bokeh_dof_aaa(const RenderDataRD *p_data, bool p_back_depth, bool
 			}
 			rd->draw_list_end();
 		};
+		if (eye == 0) {
+			RENDER_TIMESTAMP("DoF: CoC");
+		}
 		draw(Pass::COC, fbs->get_cache(coc), sample(0, depth), sample(1, autofocus_tex));
+		if (eye == 0) {
+			RENDER_TIMESTAMP("DoF: Prefilter");
+		}
 		draw(Pass::PREFILTER, fbs->get_cache(source, highlights), sample(0, color), sample(1, coc));
 		const bool scatter_enabled = tier_budget.dof_max_scatter_sprites > 0;
 		if (scatter_enabled) {
+			if (eye == 0) {
+				RENDER_TIMESTAMP("DoF: Emit");
+			}
 			const uint32_t init_args[8] = { 6u, 0u, 0u, 0u, 6u, 0u, 0u, 0u };
 			rd->buffer_update(indirect_buf, 0, sizeof(init_args), init_args);
 			RID emit_set = sets->get_cache(diaphragm->emit_shader, 0,
@@ -926,6 +936,9 @@ void BokehDOF::bokeh_dof_aaa(const RenderDataRD *p_data, bool p_back_depth, bool
 			rd->compute_list_dispatch(emit_cl, (eff_half.x + 7) / 8, (eff_half.y + 7) / 8, 1);
 			rd->compute_list_end();
 		}
+		if (eye == 0) {
+			RENDER_TIMESTAMP("DoF: Tile+Dilate");
+		}
 		draw(Pass::TILE_MIN, fbs->get_cache(tile), sample(0, source));
 		draw(Pass::DILATE, fbs->get_cache(dilated), sample(0, tile));
 		if (lens.max_coc_px > 32.0f) {
@@ -933,10 +946,19 @@ void BokehDOF::bokeh_dof_aaa(const RenderDataRD *p_data, bool p_back_depth, bool
 			SWAP(tile, dilated);
 			draw(Pass::DILATE, fbs->get_cache(dilated), sample(0, tile));
 		}
+		if (eye == 0) {
+			RENDER_TIMESTAMP("DoF: Gather");
+		}
 		draw(Pass::GATHER, fbs->get_cache(bg, fg), sample(0, source), sample(1, dilated), sample(2, highlights));
 		if (scatter_enabled) {
+			if (eye == 0) {
+				RENDER_TIMESTAMP("DoF: Scatter");
+			}
 			draw(Pass::HIGHLIGHTS, fbs->get_cache(bg), sample(0, source), RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 1, far_buf));
 			draw(Pass::HIGHLIGHTS_NEAR, fbs->get_cache(fg), sample(0, source), RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 1, near_buf));
+		}
+		if (eye == 0) {
+			RENDER_TIMESTAMP("DoF: FloodFill+Temporal");
 		}
 		if (temporal_dof) {
 			struct TemporalDofPush {
@@ -977,6 +999,9 @@ void BokehDOF::bokeh_dof_aaa(const RenderDataRD *p_data, bool p_back_depth, bool
 			rd->draw_list_end();
 		} else {
 			draw(Pass::FLOOD_FILL, fbs->get_cache(bg_out, fg_out), sample(0, bg), sample(1, fg));
+		}
+		if (eye == 0) {
+			RENDER_TIMESTAMP("DoF: Composite");
 		}
 		draw(Pass::COMPOSITE, fbs->get_cache(color), sample(0, bg_out, true), sample(1, fg_out, true), sample(2, coc));
 	}

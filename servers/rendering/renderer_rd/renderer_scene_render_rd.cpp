@@ -577,6 +577,7 @@ void RendererSceneRenderRD::_render_buffers_post_process_and_tonemap(const Rende
 		RID depth = (p_use_msaa && !RD::get_singleton()->has_feature(RD::SUPPORTS_FRAMEBUFFER_DEPTH_RESOLVE))
 				? rb->get_texture(RB_SCOPE_BUFFERS, RB_TEX_BACK_DEPTH)
 				: rb->get_depth_texture();
+		RENDER_TIMESTAMP("PostFX: SepTrans Composite");
 		color_texture = separate_translucency->composite(rb, *p_render_data->scene_data, color_texture, color_size, depth);
 		composited_sep_trans = true;
 	} else if (rb->has_texture(SNAME("separate_translucency"), SNAME("composited"))) {
@@ -584,6 +585,7 @@ void RendererSceneRenderRD::_render_buffers_post_process_and_tonemap(const Rende
 	}
 
 	if (p_motion_blur) {
+		RENDER_TIMESTAMP("PostFX: Motion Blur");
 		if (!motion_blur) {
 			motion_blur = memnew(RendererRD::MotionBlur);
 		}
@@ -791,6 +793,9 @@ void RendererSceneRenderRD::_render_buffers_post_process_and_tonemap(const Rende
 					copy_effects->gaussian_glow_downsample_raster(source, dest, luminance_multiplier, vp_size, physical ? 1.f : environment_get_glow_strength(p_render_data->environment));
 				}
 				RD::get_singleton()->draw_command_end_label();
+				if (l == 0) {
+					RENDER_TIMESTAMP("Glow Upsample");
+				}
 				RD::get_singleton()->draw_command_begin_label("Gaussian Glow upsample");
 
 				if (max_glow_index <= 0) {
@@ -838,17 +843,22 @@ void RendererSceneRenderRD::_render_buffers_post_process_and_tonemap(const Rende
 				copy_effects->gaussian_glow_downsample_raster(get_color_slice(eye), RID(), rb->get_luminance_multiplier(), color_size, 1, true, 0, 1, 0, 0, 0, analysis, RendererRD::ExposureHistogram::previous_eye(rb, eye), RID(), working_acescg);
 			}
 			if (local) {
+				if (eye == 0) {
+					RENDER_TIMESTAMP("PostFX: Local Exposure");
+				}
 				grids[eye] = bilateral_grid->build(rb, analysis, eye, p_render_data->environment,
 						p_render_data->scene_data->camera, p_render_data->scene_data->cut_revision, time_step, temporal_speed);
 			}
 			if (metering) {
+				if (eye == 0) {
+					RENDER_TIMESTAMP("PostFX: Exposure Histogram");
+				}
 				exposure_histogram->measure(rb, p_render_data->environment, analysis, eye, time_step);
 			}
 		}
 	}
 
 	{
-		RENDER_TIMESTAMP("Tonemap");
 		RD::get_singleton()->draw_command_begin_label("Tonemap");
 
 		RendererRD::ToneMapper::TonemapSettings tonemap;
@@ -1000,6 +1010,7 @@ void RendererSceneRenderRD::_render_buffers_post_process_and_tonemap(const Rende
 		}
 
 		if (combine_lut && optical_effects) {
+			RENDER_TIMESTAMP("PostFX: CombineLUT");
 			bind_combined_look(rb, p_render_data->environment, p_render_data->scene_data->cam_projection, tonemap);
 			if (taau_history_direct) {
 				const float taau_sharp = rb->get_postfx().sharpness;
@@ -1175,6 +1186,7 @@ void RendererSceneRenderRD::_render_buffers_post_process_and_tonemap(const Rende
 			}
 		}
 
+		RENDER_TIMESTAMP("Tonemap");
 		if (can_use_storage) {
 			tone_mapper->tonemapper(color_texture, dest_fb, tonemap);
 		} else {

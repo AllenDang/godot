@@ -165,7 +165,9 @@ public:
 } //namespace RendererRD
 TemporalKernels::TemporalKernels() {
 	force_fragment = OS::get_singleton()->get_environment("ANGE_POSTFX_FORCE_FS") == "1";
-	shader.initialize({ "#define CONVERT", "#define CONVERT\n#define SAVE_DEPTH", "#define CONVERT\n#define NATIVE_CONVERT", "#define RESTORE_EXPOSURE", "", "#define TSR", "#define PUBLISH", "#define PUBLISH\n#define DIAPHRAGM" });
+	RD *rd = RD::get_singleton();
+	const String fp16_def = rd->has_feature(RD::SUPPORTS_HALF_FLOAT) ? "#define EXPLICIT_FP16\n" : "";
+	shader.initialize({ "#define CONVERT", "#define CONVERT\n#define SAVE_DEPTH", "#define CONVERT\n#define NATIVE_CONVERT", "#define RESTORE_EXPOSURE", fp16_def, fp16_def + "#define TSR", "#define PUBLISH", "#define PUBLISH\n#define DIAPHRAGM" });
 	version = shader.version_create();
 	const int attachments[] = { 3, 4, 3, 1, 1, 2, 1, 1 };
 	for (int i = 0; i < PASS_COUNT; ++i) {
@@ -243,6 +245,8 @@ public:
 	explicit TSRTemporalAdapter(TemporalKernels &p_kernels) : kernels(p_kernels) {}
 	bool configure(RenderSceneBuffersRD &rb, const Configuration &cfg) override {
 		// Store geometry alongside history at the same unjittered sample locations.
+		// Keep COLOR_ATTACHMENT_BIT + SAMPLING_BIT (no STORAGE_BIT) so mobile TBDR GPUs (Adreno UBWC /
+		// Mali AFBC / Apple lossless) keep hardware framebuffer compression active for both RGBA16F outputs.
 		for (int i = 0; i < 2; ++i) {
 			attachment(&rb, history[i], RD::DATA_FORMAT_R16G16B16A16_SFLOAT, cfg.target_size);
 			attachment(&rb, depth_vel[i], RD::DATA_FORMAT_R16G16B16A16_SFLOAT, cfg.target_size);
@@ -254,15 +258,15 @@ public:
 			write_index ^= 1;
 		}
 		auto slice = [&](const StringName &name) { return rb.get_texture_slice(RB_SCOPE_TEMPORAL, name, f.eye, 0); };
-		RID fb = FramebufferCacheRD::get_singleton()->get_cache(slice(history[write_index]), slice(depth_vel[write_index]));
 		RID shader = kernels.shader.version_get_shader(kernels.version, TemporalKernels::TSR);
+		RID fb = FramebufferCacheRD::get_singleton()->get_cache(slice(history[write_index]), slice(depth_vel[write_index]));
 		RID set = UniformSetCacheRD::get_singleton()->get_cache(shader, 0,
 				RD::Uniform(RD::UNIFORM_TYPE_UNIFORM_BUFFER, 0, f.reconstruction_uniforms),
 				sample(1, f.color), sample(2, f.depth), sample(3, f.velocity), sample(4, f.reactive, true),
 				sample(5, f.normal_roughness.is_valid() ? f.normal_roughness : f.color),
 				sample(6, slice(depth_vel[write_index ^ 1])), sample(7, slice(history[write_index ^ 1]), true),
 				sample(8, f.previous_exposure));
-		kernels.draw(TemporalKernels::TSR, fb, set, {}, "TAAU v4 TSR");
+		kernels.draw(TemporalKernels::TSR, fb, set, {}, "TAAU v5 TSR FP16");
 		return history[write_index];
 	}
 };

@@ -9,6 +9,7 @@ void main() {
 #[fragment]
 #version 450
 #VERSION_DEFINES
+#include "../half_inc.glsl"
 layout(location=0) in vec2 uv;
 #if defined(TSR) || defined(PUBLISH)
 #ifdef TSR
@@ -21,131 +22,231 @@ layout(location = 0) out vec4 resolved;
 layout(set = 0, binding = 6) uniform sampler2D prev_depth_vel;
 layout(location = 1) out vec4 depth_vel;
 
-// Sub-pixel thin-feature ridge detector (opposing 1D luminance gradient lock).
-float thin_feature_lock(vec3 c_m, vec3 c_l, vec3 c_r, vec3 c_u, vec3 c_d) {
-	float lm = c_m.x;
-	float ridge_h = max(0.0, min(lm - c_l.x, lm - c_r.x)) + max(0.0, min(c_l.x - lm, c_r.x - lm));
-	float ridge_v = max(0.0, min(lm - c_u.x, lm - c_d.x)) + max(0.0, min(c_u.x - lm, c_d.x - lm));
-	return smoothstep(0.04, 0.18, max(ridge_h, ridge_v) / max(lm, 0.08));
+// Sub-pixel thin-feature ridge detector using only 5 scalar luminances (eliminates 27-VGPR y_taps[9] spill).
+half thin_feature_lock_luma(half lm, half ll, half lr, half lu, half ld) {
+	half ridge_h = max(half(0.0), min(lm - ll, lm - lr)) + max(half(0.0), min(ll - lm, lr - lm));
+	half ridge_v = max(half(0.0), min(lm - lu, lm - ld)) + max(half(0.0), min(lu - lm, ld - lm));
+	return smoothstep(half(0.04), half(0.18), max(ridge_h, ridge_v) / max(lm, half(0.08)));
 }
 
-float linear_depth_at(ivec2 tap, ivec2 size) {
-	float z = finite_value(texelFetch(depth, tap, 0).r);
+float linear_depth_from_raw(float z, ivec2 tap, ivec2 size) {
 	vec2 tap_uv = (vec2(tap) + 0.5 + params.jitter) / vec2(size);
-	vec4 view = params.inverse_projection * vec4(2.0 * tap_uv - 1.0, z, 1.0);
-	return clamp(finite_value(-view.z / max(view.w, 1e-8)), 0.0, 65000.0);
+	vec4 clip = vec4(2.0 * tap_uv - 1.0, z, 1.0);
+	float vz = dot(vec4(params.inverse_projection[0].z, params.inverse_projection[1].z, params.inverse_projection[2].z, params.inverse_projection[3].z), clip);
+	float vw = dot(vec4(params.inverse_projection[0].w, params.inverse_projection[1].w, params.inverse_projection[2].w, params.inverse_projection[3].w), clip);
+	return clamp(finite_value(-vz / max(vw, 1e-8)), 0.0, 65000.0);
 }
 
-vec3 unpack_oct_normal(vec2 f) {
-	f = f * 2.0 - 1.0;
-	vec3 n = vec3(f, 1.0 - abs(f.x) - abs(f.y));
-	n.xy -= sign(n.xy) * max(-n.z, 0.0);
+hvec3 unpack_oct_normal_h(hvec2 f) {
+	f = f * half(2.0) - half(1.0);
+	hvec3 n = hvec3(f, half(1.0) - abs(f.x) - abs(f.y));
+	n.xy -= sign(n.xy) * max(-n.z, half(0.0));
 	return normalize(n);
 }
 
 void main() {
 	ivec2 size = ivec2(params.render_size);
-	vec2 q = uv * vec2(size) - params.jitter;
+	ivec2 max_src = size - 1;
+	highp vec2 q = uv * params.render_size - params.jitter;
 	ivec2 center = ivec2(floor(q));
 	ivec2 base = ivec2(floor(q - 0.5));
-	vec3 low = vec3(65000.0), high = -low;
-	vec3 sum = vec3(0.0);
-	float mass = 0.0;
-	vec3 mu = vec3(0.0), m2 = vec3(0.0);
-	float weight = 0.0;
-	vec3 y_taps[9];
-	for (int i = 0; i < 9; ++i) {
-		ivec2 tap = center + ivec2(i % 3 - 1, i / 3 - 1);
-		vec2 d = vec2(tap) + 0.5 - q;
-		vec3 c = finite_hdr(texelFetch(color, clamp(tap, ivec2(0), size - 1), 0).rgb);
-		vec3 y = to_perceptual(ycocg(c));
-		y_taps[i] = y;
-		float r2 = dot(d, d);
-		// Karis specular-firefly weight suppresses sub-pixel highlight shimmer while staying neutral on uniform surfaces.
-		float karis = 1.0 / (1.0 + 1.5 * max(y.x, 0.0));
-		float sharp = exp(-4.5 * r2) * step(r2, 1.05 * 1.05) * karis;
-		sum += sharp * y;
-		mass += sharp;
-		if (central_tap(tap, base)) {
-			low = min(low, y);
-			high = max(high, y);
+	ivec2 c_ip = clamp(center, ivec2(0), max_src);
+
+	// Separable Gaussian weights in vector registers (12 scalar exp2 instead of 18 exp).
+	ivec3 cx = clamp(ivec3(center.x - 1, center.x, center.x + 1), ivec3(0), ivec3(max_src.x));
+	ivec3 cy = clamp(ivec3(center.y - 1, center.y, center.y + 1), ivec3(0), ivec3(max_src.y));
+	vec3 ddx = vec3(center.x - 1, center.x, center.x + 1) + 0.5 - q.x;
+	vec3 ddy = vec3(center.y - 1, center.y, center.y + 1) + 0.5 - q.y;
+	vec3 ddx2_f = ddx * ddx;
+	vec3 ddy2_f = ddy * ddy;
+	hvec3 dx2 = hvec3(ddx2_f);
+	hvec3 dy2 = hvec3(ddy2_f);
+	hvec3 wx_s = hvec3(exp2((-4.5 * 1.44269504089) * ddx2_f));
+	hvec3 wy_s = hvec3(exp2((-4.5 * 1.44269504089) * ddy2_f));
+	hvec3 wx_w = hvec3(exp2((-2.29 * 1.44269504089) * ddx2_f));
+	hvec3 wy_w = hvec3(exp2((-2.29 * 1.44269504089) * ddy2_f));
+
+	// Fetch center once (fused color + depth, 9 taps total, zero duplicate center fetch, zero delta at center).
+	hvec3 y_center = to_perceptual_h(ycocg_h(finite_hdr_h(hvec3(texelFetch(color, c_ip, 0).rgb))));
+	float center_z_raw = finite_value(texelFetch(depth, c_ip, 0).r);
+	float closest_z = center_z_raw;
+	ivec2 closest = c_ip;
+
+	half c_karis = half(1.0) / (half(1.0) + half(1.5) * max(y_center.x, half(0.0)));
+	half mass = (wx_s.y * wy_s.y) * c_karis;
+	hvec3 sum = mass * y_center;
+	hvec3 low = y_center;
+	hvec3 high = y_center;
+	half weight = wx_w.y * wy_w.y;
+	hvec3 dy_sum = hvec3(0.0);
+	hvec3 dy2_sum = hvec3(0.0);
+	half lum_l = y_center.x, lum_r = y_center.x, lum_u = y_center.x, lum_d = y_center.x;
+
+	for (int j = 0; j < 3; ++j) {
+		int ty = center.y + j - 1;
+		bool central_y = (ty >= base.y) && (ty <= base.y + 1);
+		int cy_j = (j == 0) ? cy.x : ((j == 1) ? cy.y : cy.z);
+		half dy2_j = (j == 0) ? dy2.x : ((j == 1) ? dy2.y : dy2.z);
+		half wys_j = (j == 0) ? wy_s.x : ((j == 1) ? wy_s.y : wy_s.z);
+		half wyw_j = (j == 0) ? wy_w.x : ((j == 1) ? wy_w.y : wy_w.z);
+		for (int i = 0; i < 3; ++i) {
+			if (i == 1 && j == 1) {
+				continue;
+			}
+			int tx = center.x + i - 1;
+			int cx_i = (i == 0) ? cx.x : ((i == 1) ? cx.y : cx.z);
+			ivec2 gtap = ivec2(cx_i, cy_j);
+
+			hvec3 y = to_perceptual_h(ycocg_h(finite_hdr_h(hvec3(texelFetch(color, gtap, 0).rgb))));
+			float d_raw = texelFetch(depth, gtap, 0).r;
+			if (d_raw > closest_z) {
+				closest_z = d_raw;
+				closest = gtap;
+			}
+			if (j == 1 && i == 0) lum_l = y.x;
+			else if (j == 1 && i == 2) lum_r = y.x;
+			else if (j == 0 && i == 1) lum_u = y.x;
+			else if (j == 2 && i == 1) lum_d = y.x;
+
+			half dx2_i = (i == 0) ? dx2.x : ((i == 1) ? dx2.y : dx2.z);
+			half wxs_i = (i == 0) ? wx_s.x : ((i == 1) ? wx_s.y : wx_s.z);
+			half wxw_i = (i == 0) ? wx_w.x : ((i == 1) ? wx_w.y : wx_w.z);
+
+			half karis = half(1.0) / (half(1.0) + half(1.5) * max(y.x, half(0.0)));
+			half r2 = dx2_i + dy2_j;
+			half sharp = (r2 <= half(1.1025)) ? (wxs_i * wys_j * karis) : half(0.0);
+			sum += sharp * y;
+			mass += sharp;
+			if (central_y && tx >= base.x && tx <= base.x + 1) {
+				low = min(low, y);
+				high = max(high, y);
+			}
+			half w = (r2 <= half(2.25)) ? (wxw_i * wyw_j) : half(0.0);
+			hvec3 delta = y - y_center;
+			weight += w;
+			dy_sum += w * delta;
+			dy2_sum += w * (delta * delta);
 		}
-		// The wider kernel estimates variance only. Perceptual compression
-		// already accounts for luminance in both current and history.
-		float w = exp(-2.29 * r2) * step(r2, 1.5 * 1.5);
-		vec3 delta = y - mu;
-		weight += w;
-		mu += delta * (w / max(weight, 1e-12));
-		m2 += w * delta * (y - mu);
 	}
-	vec3 current = clamp(sum / max(mass, 1e-12), low, high);
-	vec3 sigma = sqrt(max(m2 / max(weight, 1e-12), vec3(0.0)));
-	Geometry g = geometry_at(center);
-	depth_vel = vec4(g.linear_z, g.motion, mu.x);
-	vec2 old_uv = uv + g.motion;
-	vec2 reactive_uv = clamp(q, vec2(0.5), vec2(size) - 0.5) / vec2(textureSize(reactive, 0));
-	vec2 rm_raw = textureLod(reactive, reactive_uv, 0.0).rg;
-	float coverage = clamp(finite_value(rm_raw.r), 0.0, 1.0);
-	float shading_change = clamp(finite_value(rm_raw.g), 0.0, 1.0);
-	float mat_thin = 0.0;
+
+	hvec3 current = clamp(sum / max(mass, half(1e-5)), low, high);
+	half inv_w = half(1.0) / max(weight, half(1e-5));
+	hvec3 d_mean = dy_sum * inv_w;
+	hvec3 mu = y_center + d_mean;
+	hvec3 sigma = sqrt(max(dy2_sum * inv_w - d_mean * d_mean, hvec3(0.0)));
+	half thin_ridge = thin_feature_lock_luma(y_center.x, lum_l, lum_r, lum_u, lum_d);
+
+	// Reconstruct dilated geometry & motion from the already-found closest Reversed-Z tap.
+	vec2 closest_uv = (vec2(closest) + 0.5 + params.jitter) / params.render_size;
+	vec4 clip = vec4(2.0 * closest_uv - 1.0, closest_z, 1.0);
+	vec4 view = params.inverse_projection * clip;
+	vec4 prev = params.reprojection * clip;
+	float old_vz = dot(vec4(params.previous_inverse_projection[0].z, params.previous_inverse_projection[1].z, params.previous_inverse_projection[2].z, params.previous_inverse_projection[3].z), prev);
+	float old_vw = dot(vec4(params.previous_inverse_projection[0].w, params.previous_inverse_projection[1].w, params.previous_inverse_projection[2].w, params.previous_inverse_projection[3].w), prev);
+	float g_linear_z = clamp(finite_value(-view.z / max(view.w, 1e-8)), 0.0, 65000.0);
+	float g_expected_z = prev.w > 0.0 ? clamp(finite_value(-old_vz / max(old_vw, 1e-8)), 0.0, 65000.0) : -1.0;
+
+	vec2 v = texelFetch(velocity, closest, 0).rg;
+	if (params.static_motion != 0u || all(equal(v, vec2(-1.0))) || any(isnan(v)) || any(isinf(v))) {
+		v = prev.xy / max(prev.w, 1e-8) * 0.5 + 0.5 - closest_uv;
+	} else if (params.multiview != 0u) {
+		v *= vec2(-0.5, 0.5);
+	}
+	vec2 g_motion = clamp(vec2(finite_value(v.x), finite_value(v.y)), vec2(-2.0), vec2(2.0));
+	depth_vel = vec4(g_linear_z, g_motion, float(mu.x));
+
+	highp vec2 old_uv = uv + g_motion;
+	vec2 reactive_uv = clamp(q, vec2(0.5), params.render_size - 0.5) / vec2(textureSize(reactive, 0));
+	hvec2 rm_raw = hvec2(textureLod(reactive, reactive_uv, 0.0).rg);
+	half coverage = clamp(half(finite_value(float(rm_raw.r))), half(0.0), half(1.0));
+	half shading_change = clamp(half(finite_value(float(rm_raw.g))), half(0.0), half(1.0));
+
+	half g_guard = half(1.0);
+	half g_roughness = half(0.5);
+	half mat_thin = half(0.0);
 	if (params.has_normals != 0u) {
-		ivec2 c_ip = clamp(center, ivec2(0), size - 1);
-		vec4 nr_c = texelFetch(normal_roughness, c_ip, 0);
-		if (nr_c.a > 0.0) {
-			mat_thin = (nr_c.a > 0.25 && nr_c.a < 0.75) ? 1.0 : 0.0;
-			vec3 n_c = unpack_oct_normal(nr_c.xy);
-			vec4 nr_r = texelFetch(normal_roughness, clamp(c_ip + ivec2(1, 0), ivec2(0), size - 1), 0);
-			vec4 nr_d = texelFetch(normal_roughness, clamp(c_ip + ivec2(0, 1), ivec2(0), size - 1), 0);
-			float curv = 0.0;
-			if (nr_r.a > 0.0) {
-				curv += length(n_c - unpack_oct_normal(nr_r.xy));
+		hvec4 nr_closest = hvec4(texelFetch(normal_roughness, closest, 0));
+		if (nr_closest.a > half(0.0)) {
+			hvec3 n_cl = unpack_oct_normal_h(nr_closest.xy);
+			vec3 dir = params.orthogonal > 0.0 ? vec3(0.0, 0.0, -1.0) : view.xyz;
+			dir = mat3(params.camera) * dir;
+			g_guard = half(clamp(abs(dot(vec3(n_cl), dir * inversesqrt(max(dot(dir, dir), 1e-14)))), 0.0, 1.0));
+			g_roughness = nr_closest.b;
+		}
+		hvec4 nr_c = (closest == c_ip) ? nr_closest : hvec4(texelFetch(normal_roughness, c_ip, 0));
+		if (nr_c.a > half(0.0)) {
+			mat_thin = (nr_c.a > half(0.25) && nr_c.a < half(0.75)) ? half(1.0) : half(0.0);
+			half gloss = half(1.0) - clamp(nr_c.b, half(0.0), half(1.0));
+			// Skip 2 neighbor normal fetches + 3 octahedral unpacks on matte pixels (gloss^2 <= 0.0025).
+			if (gloss > half(0.05)) {
+				hvec3 n_c = unpack_oct_normal_h(nr_c.xy);
+				hvec4 nr_r = hvec4(texelFetch(normal_roughness, ivec2(min(c_ip.x + 1, max_src.x), c_ip.y), 0));
+				hvec4 nr_d = hvec4(texelFetch(normal_roughness, ivec2(c_ip.x, min(c_ip.y + 1, max_src.y)), 0));
+				half curv = half(0.0);
+				if (nr_r.a > half(0.0)) {
+					curv += length(n_c - unpack_oct_normal_h(nr_r.xy));
+				}
+				if (nr_d.a > half(0.0)) {
+					curv += length(n_c - unpack_oct_normal_h(nr_d.xy));
+				}
+				half one_minus_g = half(1.0) - clamp(g_guard, half(0.0), half(1.0));
+				half f2 = one_minus_g * one_minus_g;
+				half fresnel = f2 * f2;
+				half opaque_sc = gloss * gloss * clamp(half(4.0) * curv + fresnel, half(0.0), half(1.0));
+				shading_change = max(shading_change, opaque_sc);
 			}
-			if (nr_d.a > 0.0) {
-				curv += length(n_c - unpack_oct_normal(nr_d.xy));
-			}
-			float gloss = 1.0 - clamp(nr_c.b, 0.0, 1.0);
-			float fresnel = pow(1.0 - clamp(g.guard, 0.0, 1.0), 4.0);
-			float opaque_sc = gloss * gloss * clamp(4.0 * curv + fresnel, 0.0, 1.0);
-			shading_change = max(shading_change, opaque_sc);
 		}
 	}
-	float confidence = 0.0;
-	if (params.reset == 0u && inside(old_uv) && g.expected_z >= 0.0 && coverage <= 0.85) {
+
+	half confidence = half(0.0);
+	if (params.reset == 0u && inside(old_uv) && g_expected_z >= 0.0 && coverage <= half(0.85)) {
 		vec3 old = textureLod(prev_depth_vel, old_uv, 0.0).xyz;
-		float error = abs(g.expected_z - old.x) / max(g.expected_z, 0.01);
-		float divergence = length((g.motion - old.yz) * params.target_size);
-		if (error <= 0.035 + 0.08 * (1.0 - g.guard) + 0.04 * mat_thin && divergence <= 2.5) {
-			confidence = (1.0 - 0.85 * coverage) * (1.0 - 0.55 * shading_change);
+		float error = abs(g_expected_z - old.x) / max(g_expected_z, 0.01);
+		float divergence = length((g_motion - old.yz) * params.target_size);
+		if (error <= 0.035 + 0.08 * (1.0 - float(g_guard)) + 0.04 * float(mat_thin) && divergence <= 2.5) {
+			confidence = (half(1.0) - half(0.85) * coverage) * (half(1.0) - half(0.55) * shading_change);
 		}
 	}
-	// 3x3 Bilateral depth-aware spatial inpainting on moving geometric disocclusion (removes 1-frame stair-stepping).
-	// Anchor depth to the undilated center texel so background pixels near silhouettes never bleed foreground color.
-	float speed = length(g.motion * params.target_size);
-	if (confidence < 0.05 && coverage <= 0.5 && speed > 0.25) {
-		float center_z = linear_depth_at(clamp(center, ivec2(0), size - 1), size);
-		vec3 inpaint_sum = vec3(0.0);
-		float inpaint_w = 0.0;
-		for (int i = 0; i < 9; ++i) {
-			ivec2 tap = clamp(center + ivec2(i % 3 - 1, i / 3 - 1), ivec2(0), size - 1);
-			float dz = abs(linear_depth_at(tap, size) - center_z) / max(center_z, 0.05);
-			vec2 td = vec2(tap) + 0.5 - q;
-			float w = exp(-2.0 * dot(td, td)) * step(dz, 0.05);
-			inpaint_sum += y_taps[i] * w;
-			inpaint_w += w;
+
+	// 3x3 bilateral depth-aware spatial inpainting on moving geometric disocclusion (removes 1-frame stair-stepping).
+	float speed = length(g_motion * params.target_size);
+	if (confidence < half(0.05) && coverage <= half(0.5) && speed > 0.25) {
+		float center_z = linear_depth_from_raw(center_z_raw, c_ip, size);
+		hvec3 inpaint_sum = hvec3(0.0);
+		half inpaint_w = half(0.0);
+		for (int j = 0; j < 3; ++j) {
+			int cy_j = (j == 0) ? cy.x : ((j == 1) ? cy.y : cy.z);
+			for (int i = 0; i < 3; ++i) {
+				int cx_i = (i == 0) ? cx.x : ((i == 1) ? cx.y : cx.z);
+				ivec2 gtap = ivec2(cx_i, cy_j);
+				float raw_d = finite_value(texelFetch(depth, gtap, 0).r);
+				float dz = abs(linear_depth_from_raw(raw_d, gtap, size) - center_z) / max(center_z, 0.05);
+				if (dz <= 0.05) {
+					vec2 td = vec2(gtap) + 0.5 - q;
+					half w = half(exp2((-2.0 * 1.44269504089) * dot(td, td)));
+					hvec3 ty = to_perceptual_h(ycocg_h(finite_hdr_h(hvec3(texelFetch(color, gtap, 0).rgb))));
+					inpaint_sum += ty * w;
+					inpaint_w += w;
+				}
+			}
 		}
-		if (inpaint_w > 1e-4) {
+		if (inpaint_w > half(1e-4)) {
 			current = inpaint_sum / inpaint_w;
 		}
 	}
-	float thin_lock = max(thin_feature_lock(y_taps[4], y_taps[3], y_taps[5], y_taps[1], y_taps[7]), mat_thin);
-	float gamma = mix(1.35, 0.85, smoothstep(0.0, 1.5, speed)) +
-			0.45 * pow(1.0 - g.roughness, 2.0) * step(speed, 0.5) +
-			0.35 * thin_lock * (1.0 - coverage) * step(speed, 1.25);
-	gamma *= mix(1.0, 0.72, shading_change);
-	float d_min = clamp(length(floor(q) + 0.5 - q), 0.0, 0.75);
-	float proximity = mix(0.25, 1.0, exp(-3.5 * d_min * d_min));
-	float alpha_min = mix(0.04, 0.02, thin_lock * (1.0 - coverage) * step(speed, 0.75));
-	resolved = accumulate_history(old_uv, current, mu, gamma * sigma, confidence, alpha_min, proximity);
+
+	half thin_lock = max(thin_ridge, mat_thin);
+	half h_speed = half(min(speed, 100.0));
+	half one_minus_r = half(1.0) - g_roughness;
+	half gamma = mix(half(1.35), half(0.85), smoothstep(half(0.0), half(1.5), h_speed)) +
+			half(0.45) * one_minus_r * one_minus_r * step(h_speed, half(0.5)) +
+			half(0.35) * thin_lock * (half(1.0) - coverage) * step(h_speed, half(1.25));
+	gamma *= mix(half(1.0), half(0.72), shading_change);
+	half d_min = half(clamp(length(floor(q) + 0.5 - q), 0.0, 0.75));
+	half proximity = mix(half(0.25), half(1.0), exp2(half(-3.5 * 1.44269504089) * d_min * d_min));
+	half alpha_min = mix(half(0.04), half(0.02), thin_lock * (half(1.0) - coverage) * step(h_speed, half(0.75)));
+
+	resolved = accumulate_history_h(old_uv, current, mu, gamma * sigma, confidence, alpha_min, proximity);
 }
 #else
 layout(set = 0, binding = 1) uniform sampler2D history_color;
@@ -317,3 +418,4 @@ void main() {
 }
 #endif
 #endif
+

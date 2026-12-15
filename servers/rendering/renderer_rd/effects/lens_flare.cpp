@@ -127,6 +127,9 @@ void LensFlare::process(const Ref<RenderSceneBuffersRD> &rb, uint32_t eye, RID s
 	const float scale = settings.luminance_multiplier * (metering ? 1.0f : settings.exposure);
 	const float analysis_scale = metering ? 1.0f : settings.exposure;
 	if (settings.halation > 0.0f) {
+		if (eye == 0) {
+			RENDER_TIMESTAMP("Optics: Halation");
+		}
 		enum Mode { EXTRACT = 0,
 			WIDE_H = 1,
 			COMBINE = 2 };
@@ -153,6 +156,9 @@ void LensFlare::process(const Ref<RenderSceneBuffersRD> &rb, uint32_t eye, RID s
 	}
 
 	if (settings.anamorphic_ratio > 0.0f && rb->has_texture(RB_SCOPE_GLOW, RB_TEX_GLOW_DOWN)) {
+		if (eye == 0) {
+			RENDER_TIMESTAMP("Optics: Anamorphic");
+		}
 		struct Params {
 			int32_t mode; // 0 = STREAK, 1 = COMBINE
 			float tail_weight;
@@ -183,6 +189,9 @@ void LensFlare::process(const Ref<RenderSceneBuffersRD> &rb, uint32_t eye, RID s
 	}
 
 	if (settings.lens_flare_intensity > 0.0f) {
+		if (eye == 0) {
+			RENDER_TIMESTAMP("Optics: LensFlare");
+		}
 		const uint32_t views = rb->get_view_count();
 		if (!rb->has_custom_data(RB_SCOPE_FLARE_OCCLUSION)) {
 			Ref<FlareOcclusionView> data;
