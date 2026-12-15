@@ -47,6 +47,7 @@ static const float earth_gravity = 9.80665;
 @interface GDTView () {
 	UITouch *godot_touches[max_touches];
 	CGFloat last_edr_headroom;
+	int touch_count[max_touches];
 }
 
 @property(assign, nonatomic) BOOL isActive;
@@ -123,17 +124,28 @@ static const float earth_gravity = 9.80665;
 - (void)godot_commonInit {
 	self.preferredFrameRate = 60;
 	self.useCADisplayLink = bool(GLOBAL_DEF("display.AppleEmbedded/use_cadisplaylink", true)) ? YES : NO;
+	self.hingeClosed = YES;
 	last_edr_headroom = 0.0;
 
 #if !defined(VISIONOS_ENABLED)
 	self.contentScaleFactor = [UIScreen mainScreen].scale;
+#if __IPHONE_OS_VERSION_MAX_ALLOWED >= 270100
+	if (@available(iOS 27.1, *)) {
+		__weak GDTView *weak_self = self;
+		[self addInteraction:[[UIHingeInteraction alloc] initWithUpdateHandler:^(UIHingeInteraction *interaction, UIHingeInteractionUpdate *update) {
+			if (update.hinge) {
+				weak_self.hingeClosed = update.hinge.status == UIHingeStatusClosed;
+			}
+		}]];
+	}
+#endif
 #endif
 
 	if (@available(iOS 17.0, *)) {
 		[self registerForTraitChanges:@[ [UITraitUserInterfaceStyle class] ] withTarget:self action:@selector(traitCollectionDidChangeWithView:previousTraitCollection:)];
 	}
 
-	[self initTouches];
+	[self clearTouches];
 
 	self.multipleTouchEnabled = YES;
 }
@@ -374,12 +386,6 @@ static const float earth_gravity = 9.80665;
 
 // MARK: Touches
 
-- (void)initTouches {
-	for (int i = 0; i < max_touches; i++) {
-		godot_touches[i] = nullptr;
-	}
-}
-
 - (int)getTouchIDForTouch:(UITouch *)p_touch {
 	int first = -1;
 	for (int i = 0; i < max_touches; i++) {
@@ -408,6 +414,7 @@ static const float earth_gravity = 9.80665;
 		}
 		if (godot_touches[i] == p_touch) {
 			godot_touches[i] = nullptr;
+			touch_count[i] = 0;
 		} else {
 			++remaining;
 		}
@@ -418,6 +425,7 @@ static const float earth_gravity = 9.80665;
 - (void)clearTouches {
 	for (int i = 0; i < max_touches; i++) {
 		godot_touches[i] = nullptr;
+		touch_count[i] = 0;
 	}
 }
 
@@ -426,6 +434,7 @@ static const float earth_gravity = 9.80665;
 		int tid = [self getTouchIDForTouch:touch];
 		ERR_FAIL_COND(tid == -1);
 		CGPoint touchPoint = [touch locationInView:self];
+		touch_count[tid] = touch.tapCount;
 		DisplayServerAppleEmbedded::get_singleton()->touch_press(tid, touchPoint.x * self.contentScaleFactor, touchPoint.y * self.contentScaleFactor, true, touch.tapCount > 1);
 	}
 }
@@ -446,9 +455,9 @@ static const float earth_gravity = 9.80665;
 	for (UITouch *touch in touches) {
 		int tid = [self getTouchIDForTouch:touch];
 		ERR_FAIL_COND(tid == -1);
-		[self removeTouch:touch];
 		CGPoint touchPoint = [touch locationInView:self];
-		DisplayServerAppleEmbedded::get_singleton()->touch_press(tid, touchPoint.x * self.contentScaleFactor, touchPoint.y * self.contentScaleFactor, false, false);
+		DisplayServerAppleEmbedded::get_singleton()->touch_press(tid, touchPoint.x * self.contentScaleFactor, touchPoint.y * self.contentScaleFactor, false, touch_count[tid] > 1);
+		[self removeTouch:touch];
 	}
 }
 

@@ -1,5 +1,5 @@
 /**************************************************************************/
-/*  jolt_custom_double_sided_shape.h                                      */
+/*  physics_collide_shape_result_2d.cpp                                   */
 /**************************************************************************/
 /*                         This file is part of:                          */
 /*                             GODOT ENGINE                               */
@@ -28,46 +28,45 @@
 /* SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.                 */
 /**************************************************************************/
 
-#pragma once
+#include "physics_collide_shape_result_2d.h"
 
-#include "jolt_custom_decorated_shape.h"
-#include "jolt_custom_shape_type.h"
+#include "core/object/class_db.h"
 
-class JoltCustomDoubleSidedShapeSettings final : public JoltCustomDecoratedShapeSettings {
-public:
-	bool back_face_collision = false;
+PhysicsCollideShapeResult2D::PhysicsCollideShapeResult2D(int p_max_collisions) {
+	ERR_FAIL_COND(p_max_collisions < 0);
+	result.resize(2 * p_max_collisions);
+}
 
-	JoltCustomDoubleSidedShapeSettings() = default;
+int PhysicsCollideShapeResult2D::get_max_collisions() const {
+	return result.size() / 2;
+}
 
-	JoltCustomDoubleSidedShapeSettings(const ShapeSettings *p_inner_settings, bool p_back_face_collision) :
-			JoltCustomDecoratedShapeSettings(p_inner_settings), back_face_collision(p_back_face_collision) {}
+void PhysicsCollideShapeResult2D::set_max_collisions(int p_max_collisions) {
+	ERR_FAIL_COND(p_max_collisions < 0);
+	result.resize(2 * p_max_collisions);
+	collision_count = MIN(collision_count, static_cast<int>(result.size() / 2));
+}
 
-	JoltCustomDoubleSidedShapeSettings(const JPH::Shape *p_inner_shape, bool p_back_face_collision) :
-			JoltCustomDecoratedShapeSettings(p_inner_shape), back_face_collision(p_back_face_collision) {}
+int PhysicsCollideShapeResult2D::get_collision_count() const {
+	return collision_count;
+}
 
-	virtual JPH::Shape::ShapeResult Create() const override;
-};
+Vector2 PhysicsCollideShapeResult2D::get_point_on_queried_shape(int p_collision_index) const {
+	ERR_FAIL_INDEX_V(p_collision_index, collision_count, Vector2());
+	return result[2 * p_collision_index];
+}
 
-class JoltCustomDoubleSidedShape final : public JoltCustomDecoratedShape {
-	bool back_face_collision = false;
+Vector2 PhysicsCollideShapeResult2D::get_point_on_colliding_shape(int p_collision_index) const {
+	ERR_FAIL_INDEX_V(p_collision_index, collision_count, Vector2());
+	return result[2 * p_collision_index + 1];
+}
 
-public:
-	static void register_type();
+void PhysicsCollideShapeResult2D::_bind_methods() {
+	ClassDB::bind_method(D_METHOD("get_max_collisions"), &PhysicsCollideShapeResult2D::get_max_collisions);
+	ClassDB::bind_method(D_METHOD("set_max_collisions", "max_collisions"), &PhysicsCollideShapeResult2D::set_max_collisions);
+	ClassDB::bind_method(D_METHOD("get_collision_count"), &PhysicsCollideShapeResult2D::get_collision_count);
+	ClassDB::bind_method(D_METHOD("get_point_on_queried_shape", "collision_index"), &PhysicsCollideShapeResult2D::get_point_on_queried_shape);
+	ClassDB::bind_method(D_METHOD("get_point_on_colliding_shape", "collision_index"), &PhysicsCollideShapeResult2D::get_point_on_colliding_shape);
 
-	JoltCustomDoubleSidedShape() :
-			JoltCustomDecoratedShape(JoltCustomShapeSubType::DOUBLE_SIDED) {}
-
-	JoltCustomDoubleSidedShape(const JoltCustomDoubleSidedShapeSettings &p_settings, JPH::Shape::ShapeResult &p_result) :
-			JoltCustomDecoratedShape(JoltCustomShapeSubType::DOUBLE_SIDED, p_settings, p_result), back_face_collision(p_settings.back_face_collision) {
-		if (!p_result.HasError()) {
-			p_result.Set(this);
-		}
-	}
-
-	JoltCustomDoubleSidedShape(const JPH::Shape *p_inner_shape, bool p_back_face_collision) :
-			JoltCustomDecoratedShape(JoltCustomShapeSubType::DOUBLE_SIDED, p_inner_shape), back_face_collision(p_back_face_collision) {}
-
-	virtual void CastRay(const JPH::RayCast &p_ray, const JPH::RayCastSettings &p_ray_cast_settings, const JPH::SubShapeIDCreator &p_sub_shape_id_creator, JPH::CastRayCollector &p_collector, const JPH::ShapeFilter &p_shape_filter = JPH::ShapeFilter()) const override;
-
-	bool should_collide_with_back_faces() const { return back_face_collision; }
-};
+	ADD_PROPERTY(PropertyInfo(Variant::INT, "max_collisions"), "set_max_collisions", "get_max_collisions");
+}

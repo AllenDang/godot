@@ -1,5 +1,5 @@
 /**************************************************************************/
-/*  jolt_custom_user_data_shape.h                                         */
+/*  physics_cast_motion_result_2d.cpp                                     */
 /**************************************************************************/
 /*                         This file is part of:                          */
 /*                             GODOT ENGINE                               */
@@ -28,31 +28,22 @@
 /* SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.                 */
 /**************************************************************************/
 
-#pragma once
+#include "physics_cast_motion_result_2d.h"
 
-#include "jolt_custom_decorated_shape.h"
-#include "jolt_custom_shape_type.h"
+#include "core/object/class_db.h"
 
-class JoltCustomUserDataShapeSettings final : public JoltCustomDecoratedShapeSettings {
-public:
-	using JoltCustomDecoratedShapeSettings::JoltCustomDecoratedShapeSettings;
+real_t PhysicsCastMotionResult2D::get_safe_fraction() const {
+	return safe_fraction;
+}
 
-	virtual ShapeResult Create() const override;
-};
+real_t PhysicsCastMotionResult2D::get_unsafe_fraction() const {
+	return unsafe_fraction;
+}
 
-class JoltCustomUserDataShape final : public JoltCustomDecoratedShape {
-public:
-	static void register_type();
+void PhysicsCastMotionResult2D::_bind_methods() {
+	ClassDB::bind_method(D_METHOD("get_safe_fraction"), &PhysicsCastMotionResult2D::get_safe_fraction);
+	ClassDB::bind_method(D_METHOD("get_unsafe_fraction"), &PhysicsCastMotionResult2D::get_unsafe_fraction);
 
-	JoltCustomUserDataShape() :
-			JoltCustomDecoratedShape(JoltCustomShapeSubType::OVERRIDE_USER_DATA) {}
-
-	JoltCustomUserDataShape(const JoltCustomUserDataShapeSettings &p_settings, ShapeResult &p_result) :
-			JoltCustomDecoratedShape(JoltCustomShapeSubType::OVERRIDE_USER_DATA, p_settings, p_result) {
-		if (!p_result.HasError()) {
-			p_result.Set(this);
-		}
-	}
-
-	virtual JPH::uint64 GetSubShapeUserData(const JPH::SubShapeID &p_sub_shape_id) const override { return GetUserData(); }
-};
+	ADD_PROPERTY(PropertyInfo(Variant::FLOAT, "safe_fraction"), "", "get_safe_fraction");
+	ADD_PROPERTY(PropertyInfo(Variant::FLOAT, "unsafe_fraction"), "", "get_unsafe_fraction");
+}

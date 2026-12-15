@@ -32,6 +32,6 @@
 
 #include "core/io/image.h"
 
-void _compress_astc(Image *r_img, Image::ASTCFormat p_format);
+void _compress_astc(Image *r_img, Image::UsedChannels p_channels, Image::CompressProfile p_profile);
 
 void _decompress_astc(Image *r_img);

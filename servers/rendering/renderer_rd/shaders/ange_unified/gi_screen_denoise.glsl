@@ -53,7 +53,8 @@ void main() {
 		float z = texelFetch(linear_depth, q, 0).r;
 		vec3 pos = view_position_mip(q, 0, z);
 		ao_guides[i] = vec4(z < SKY_DEPTH ? depth_normal(linear_depth, q, 0, pos) : vec3(0.0), z);
-		ao_values[i] = texelFetch(raw_gi, q, 0).r;
+		float raw_ao = texelFetch(raw_gi, q, 0).r;
+		ao_values[i] = (isnan(raw_ao) || isinf(raw_ao)) ? 1.0 : clamp(raw_ao, 0.04, 1.0);
 	}
 	barrier();
 	ivec2 p = ivec2(gl_GlobalInvocationID.xy);
@@ -90,10 +91,14 @@ void main() {
 			ivec2 q = ivec2(uv * vec2(size));
 			if (abs(texelFetch(history_depth, q, 0).r - expected) < 0.04 * expected) {
 				float previous = texelFetch(history_gi, q, 0).r;
-				ao = mix(ao, previous, 0.55 * exp2(-8.0 * abs(previous - ao)));
+				if (!(isnan(previous) || isinf(previous))) {
+					previous = clamp(previous, 0.04, 1.0);
+					ao = mix(ao, previous, 0.55 * exp2(-8.0 * abs(previous - ao)));
+				}
 			}
 		}
 	}
+	ao = (isnan(ao) || isinf(ao)) ? 1.0 : clamp(ao, 0.04, 1.0);
 	imageStore(dst_gi, p, vec4(ao));
 }
 #else
@@ -112,12 +117,19 @@ shared uint bent_tile[SOURCE.x * SOURCE.y];
 shared vec4 gi_first[INNER.x * INNER.y];
 shared hvec4 bent_first[INNER.x * INNER.y];
 
+vec4 sanitize_gi(vec4 v) {
+	if (any(isnan(v)) || any(isinf(v))) {
+		return vec4(0.0, 0.0, 0.0, 1.0);
+	}
+	return vec4(clamp(v.rgb, vec3(0.0), vec3(65000.0)), clamp(v.a, 0.04, 1.0));
+}
+
 #ifdef USE_DEPTH_GUIDE
 #define DO_TAP_P1(dx, dy, sw_val, do_sm)                                                          \
 	do {                                                                                          \
 		ivec2 tq = clamp(origin + cp + ivec2(dx, dy), ivec2(0), hi);                              \
 		float w = tap_weight_fast(center, neg96_inv_z, texelFetch(surface_guide, tq, 0), sw_val); \
-		vec4 val = texelFetch(raw_gi, tq, 0);                                                     \
+		vec4 val = sanitize_gi(texelFetch(raw_gi, tq, 0));                                        \
 		gi_sum += w * val;                                                                        \
 		bent_sum += w * texelFetch(raw_bent, tq, 0);                                              \
 		if (do_sm) {                                                                              \
@@ -160,7 +172,7 @@ void main() {
 		float z = texelFetch(linear_depth, q, 0).r;
 		vec3 pos = view_position_mip(q, 0, z);
 		guides[i] = vec4(z < SKY_DEPTH ? depth_normal(linear_depth, q, 0, pos) : vec3(0.0), z);
-		gi_tile[i] = texelFetch(raw_gi, q, 0);
+		gi_tile[i] = sanitize_gi(texelFetch(raw_gi, q, 0));
 		bent_tile[i] = packSnorm4x8(texelFetch(raw_bent, q, 0));
 	}
 	barrier();
@@ -181,7 +193,7 @@ void main() {
 		vec4 gi = vec4(0.0, 0.0, 0.0, 1.0);
 		vec4 bent = vec4(0.0, 1.0, 0.0, 1.0);
 		if (center.w < SKY_DEPTH) {
-			gi = texelFetch(raw_gi, cq, 0);
+			gi = sanitize_gi(texelFetch(raw_gi, cq, 0));
 			bent = texelFetch(raw_bent, cq, 0);
 			float neg96_inv_z = -96.0 / max(center.w, 1e-5);
 			vec4 gi_sum = gi * 4.0;
@@ -225,7 +237,7 @@ void main() {
 		vec4 gi = vec4(0.0, 0.0, 0.0, 1.0);
 		vec4 bent = vec4(0.0, 1.0, 0.0, 1.0);
 		if (center.w < SKY_DEPTH) {
-			gi = texelFetch(raw_gi, cq, 0);
+			gi = sanitize_gi(texelFetch(raw_gi, cq, 0));
 			bent = texelFetch(raw_bent, cq, 0);
 			float neg96_inv_z = -96.0 / max(center.w, 1e-5);
 			vec4 gi_sum = gi * 4.0;
@@ -353,12 +365,16 @@ void main() {
 			bent = bent_sum * inv_total;
 		} else {
 #ifdef USE_DEPTH_GUIDE
-			gi = texelFetch(raw_gi, p, 0);
+			gi = sanitize_gi(texelFetch(raw_gi, p, 0));
 			bent = texelFetch(raw_bent, p, 0);
 #else
 			gi = load_gi(local);
 			bent = load_bent(local);
 #endif
+		}
+		gi = sanitize_gi(gi);
+		if (any(isnan(sigma)) || any(isinf(sigma))) {
+			sigma = vec3(0.0);
 		}
 		if (params.history_valid != 0) {
 			vec4 pos = vec4(view_position_mip(p, 0, center.w), 1.0);
@@ -370,10 +386,16 @@ void main() {
 				float z = texelFetch(history_depth, q, 0).r;
 				if (z < SKY_DEPTH && abs(z - expected) < 0.04 * expected) {
 					vec4 hist = texelFetch(history_gi, q, 0);
-					hist.rgb = clamp(hist.rgb, gi.rgb - 1.5 * sigma, gi.rgb + 1.5 * sigma);
-					float blend = 0.55 * exp2(-8.0 * abs(hist.a - gi.a));
-					gi = mix(gi, hist, blend);
-					bent = mix(bent, texelFetch(history_bent, q, 0), blend);
+					if (!(any(isnan(hist)) || any(isinf(hist)))) {
+						hist = vec4(clamp(hist.rgb, vec3(0.0), vec3(65000.0)), clamp(hist.a, 0.04, 1.0));
+						hist.rgb = clamp(hist.rgb, gi.rgb - 1.5 * sigma, gi.rgb + 1.5 * sigma);
+						float blend = 0.55 * exp2(-8.0 * abs(hist.a - gi.a));
+						gi = mix(gi, hist, blend);
+						vec4 hbent = texelFetch(history_bent, q, 0);
+						if (!(any(isnan(hbent)) || any(isinf(hbent)))) {
+							bent = mix(bent, hbent, blend);
+						}
+					}
 				}
 			}
 		}
@@ -386,6 +408,7 @@ void main() {
 		bent.xyz = blen2 > 1e-8 ? (bent.xyz * inversesqrt(blen2)) : load_bent(local).xyz;
 #endif
 	}
+	gi = sanitize_gi(gi);
 	imageStore(dst_gi, p, gi);
 	imageStore(dst_bent, p, bent);
 }

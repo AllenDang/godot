@@ -2161,8 +2161,8 @@ void RenderAngeUnified::_render_scene(RenderDataRD *p_render_data, const Color &
 			(motion_blur_active || using_engine_taau || msaa_gi || msaa_dof || scene_state.used_depth_texture || override_depth || _compositor_effects_has_flag(p_render_data, RSE::COMPOSITOR_EFFECT_FLAG_ACCESS_RESOLVED_DEPTH)) &&
 			RD::get_singleton()->has_feature(RD::SUPPORTS_FRAMEBUFFER_DEPTH_RESOLVE);
 	// GI consumes last frame's depth before the next opaque pass. On native resolve hardware it can
-	// reuse the attachment unless transparency can change it or the presentation target is external.
-	const bool copy_depth = !is_reflection_probe && (scene_state.used_depth_texture || msaa_dof || (using_engine_taau && use_msaa && !resolve_depth) || (msaa_gi && (!resolve_depth || scene_state.has_depth_writing_alpha || override_depth)));
+	// reuse the attachment unless pre-transparent effects or transparency can change it or the presentation target is external.
+	const bool copy_depth = !is_reflection_probe && (scene_state.used_depth_texture || msaa_dof || (using_engine_taau && use_msaa && !resolve_depth) || (msaa_gi && (!resolve_depth || ce_has_pre_transparent || scene_state.has_depth_writing_alpha || override_depth)));
 
 	const bool use_flora_tile_vis = rb_data.is_valid() && !copy_canvas && RendererRD::FloraTileVis::is_supported(rb, is_reflection_probe, use_msaa);
 	const bool flora_desktop_compute = use_flora_tile_vis && rb->is_flora_desktop_tile_compute();
@@ -2636,8 +2636,9 @@ void RenderAngeUnified::_render_scene(RenderDataRD *p_render_data, const Color &
 	if (copy_depth || (separate_transparents && global_surface_data.depth_texture_used)) {
 		_render_buffers_ensure_depth_texture(p_render_data);
 		if (copy_depth) {
-			aerial_perspective.record_scene_depth_copy(use_msaa && !resolve_depth);
-			_render_buffers_copy_depth_texture(p_render_data, use_msaa && !resolve_depth, msaa_gi || msaa_dof || using_engine_taau);
+			const bool resolve_msaa_depth = use_msaa && (!resolve_depth || (msaa_gi && ce_has_pre_transparent));
+			aerial_perspective.record_scene_depth_copy(resolve_msaa_depth);
+			_render_buffers_copy_depth_texture(p_render_data, resolve_msaa_depth, msaa_gi || msaa_dof || using_engine_taau);
 		}
 	}
 	if (separate_transparents) {
@@ -2698,14 +2699,15 @@ void RenderAngeUnified::_render_scene(RenderDataRD *p_render_data, const Color &
 			if (has_override_velocity || (use_msaa && !resolve_depth && !motion_blur_active)) {
 				rb_data->velocity_static_cleared = false;
 			} else {
+				const bool flora_populated = flora_has_velocity || velocity_cleared_by_flora_subpass;
 				const bool need_draw = scene_state.has_dynamic_opaque_motion || scene_state.has_dynamic_alpha_motion;
-				const bool need_clear = !velocity_cleared_by_flora_subpass && (need_draw || !rb_data->velocity_static_cleared);
+				const bool need_clear = !flora_populated && (need_draw || !rb_data->velocity_static_cleared);
 				if (need_clear || need_draw) {
 					RID mv_fb = rb_data->get_motion_vectors_fb();
 					if (mv_fb.is_valid()) {
 						RD::get_singleton()->draw_command_begin_label("Render Dynamic Motion Vectors");
-						Vector<Color> mv_clear = { Color(-1.0f, -1.0f, 0.0f, 0.0f) };
-						BitField<RD::DrawFlags> mv_flags = need_clear ? RD::DRAW_CLEAR_COLOR_0 : RD::DRAW_DEFAULT_ALL;
+						Vector<Color> mv_clear = need_clear ? Vector<Color>({ Color(-1.0f, -1.0f, 0.0f, 0.0f) }) : Vector<Color>();
+						BitField<RD::DrawFlags> mv_flags = need_clear ? BitField<RD::DrawFlags>(RD::DRAW_CLEAR_COLOR_0) : BitField<RD::DrawFlags>(RD::DRAW_DEFAULT_ALL);
 						if (need_draw) {
 							auto fmt = RD::get_singleton()->framebuffer_get_format(mv_fb);
 							auto list = RD::get_singleton()->draw_list_begin(mv_fb, mv_flags, mv_clear, 0.0f, 0u, p_render_data->render_region);
@@ -2741,6 +2743,9 @@ void RenderAngeUnified::_render_scene(RenderDataRD *p_render_data, const Color &
 						}
 						RD::get_singleton()->draw_command_end_label();
 					}
+				}
+				if (flora_populated) {
+					rb_data->velocity_static_cleared = false;
 				}
 			}
 		} else if (rb_data.is_valid()) {
@@ -4249,8 +4254,8 @@ void RenderAngeUnified::_update_global_pipeline_data_requirements_from_project()
 	const bool positional_shadow_16_bits = GLOBAL_GET("rendering/lights_and_shadows/positional_shadow/atlas_16_bits");
 	global_pipeline_data_required.use_16_bit_shadows = directional_shadow_16_bits || positional_shadow_16_bits;
 	global_pipeline_data_required.use_32_bit_shadows = !directional_shadow_16_bits || !positional_shadow_16_bits;
-	global_pipeline_data_required.target_samples = RenderSceneBuffersRD::msaa_to_samples(RSE::ViewportMSAA(msaa_2d_mode));
-	global_pipeline_data_required.texture_samples = RenderSceneBuffersRD::msaa_to_samples(RSE::ViewportMSAA(msaa_3d_mode));
+	global_pipeline_data_required.target_samples = RenderSceneBuffersRD::msaa_to_samples(RendererRD::TextureStorage::render_target_get_nearest_supported_msaa(RSE::ViewportMSAA(msaa_2d_mode), false));
+	global_pipeline_data_required.texture_samples = RenderSceneBuffersRD::msaa_to_samples(RenderSceneBuffersRD::get_nearest_supported_msaa_3d(RSE::ViewportMSAA(msaa_3d_mode), _render_buffers_can_be_storage()));
 }
 
 void RenderAngeUnified::_update_global_pipeline_data_requirements_from_light_storage() {

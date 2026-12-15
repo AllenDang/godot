@@ -413,11 +413,13 @@ void vertex_shader(in vec3 vertex,
 #if !defined(SKIP_TRANSFORM_USED) && defined(VERTEX_WORLD_COORDS_USED)
 	vertex = (model_matrix * vec4(vertex, 1.0)).xyz;
 #ifdef NORMAL_USED
+	// For correct non-uniform scale handling, normal has to be transformed by normal matrix, but tangent vectors need to use model matrix as is
 	normal_highp = model_normal_matrix * normal_highp;
 #endif
 #ifdef ANGE_TANGENT_FRAME_ACTIVE
-	tangent_highp = model_normal_matrix * tangent_highp;
-	binormal_highp = model_normal_matrix * binormal_highp;
+	// For non-uniform scale, this produces non-orthogonal TBNs; ideally binormal should be reconstructed in fragment shader with cross
+	tangent_highp = mat3(model_matrix) * tangent_highp;
+	binormal_highp = mat3(model_matrix) * binormal_highp;
 #endif
 #endif
 
@@ -469,11 +471,13 @@ void vertex_shader(in vec3 vertex,
 	vertex = (modelview * vec4(vertex, 1.0)).xyz;
 #ifndef ANGE_SHADOW_DEPTH_ONLY
 #ifdef NORMAL_USED
+	// For correct non-uniform scale handling, normal has to be transformed by normal matrix, but tangent vectors need to use model matrix as is
 	normal_highp = modelview_normal * normal_highp;
 #endif
 #ifdef ANGE_TANGENT_FRAME_ACTIVE
-	binormal_highp = modelview_normal * binormal_highp;
-	tangent_highp = modelview_normal * tangent_highp;
+	// For non-uniform scale, this produces non-orthogonal TBNs; ideally binormal should be reconstructed in fragment shader with cross
+	tangent_highp = mat3(modelview) * tangent_highp;
+	binormal_highp = mat3(modelview) * binormal_highp;
 #endif
 #endif
 #endif
@@ -2245,13 +2249,14 @@ void main() {
 #ifdef SEPARATE_TRANSLUCENCY
 	trans_modulate = vec4(1.0 - clamp(float(alpha), 0.0, 1.0));
 #endif
-	frag_color.rgb = clamp(frag_color.rgb * view_pre_exposure(int(ViewIndex)), vec3(0.0), vec3(65000.0));
-	if (bool(scene_data.flags & SCENE_DATA_FLAGS_IN_REFLECTION_PROBE)) {
-		// A single nonfinite highlight otherwise contaminates many atlas texels
-		// during GGX prefiltering. Preserve every finite representable value.
+	frag_color.rgb *= view_pre_exposure(int(ViewIndex));
+	{
+		// A single nonfinite highlight otherwise contaminates reflection prefiltering
+		// or downstream screen-space GI / Hi-Z mip pyramids. Preserve finite values.
 		vec3 capture = frag_color.rgb;
 		bvec3 invalid = bvec3(isnan(capture.x) || isinf(capture.x), isnan(capture.y) || isinf(capture.y), isnan(capture.z) || isinf(capture.z));
-		frag_color.rgb = clamp(mix(capture, vec3(0.0), invalid), vec3(0.0), vec3(65024.0, 65024.0, 64512.0));
+		vec3 max_rgb = bool(scene_data.flags & SCENE_DATA_FLAGS_IN_REFLECTION_PROBE) ? vec3(65024.0, 65024.0, 64512.0) : vec3(65000.0);
+		frag_color.rgb = clamp(mix(capture, vec3(0.0), invalid), vec3(0.0), max_rgb);
 	}
 
 	if (sc_use_material_debanding()) {
