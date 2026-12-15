@@ -405,7 +405,7 @@ void main() {
 			int idx = y * 17 + x;
 			if (s_z[idx] <= depth_limit1) {
 				vec3 col = s_col[idx];
-				if (!(any(isnan(col)) || any(isinf(col)))) {
+				if (!any(equal(floatBitsToUint(col) & uvec3(0x7F800000u), uvec3(0x7F800000u)))) {
 					col = clamp(col, vec3(0.0), vec3(65000.0));
 					float w = 1.0 / (1.0 + dot(col, vec3(0.2126, 0.7152, 0.0722)));
 					sum1 += col * w;

@@ -1752,11 +1752,9 @@ void main() {
 		ref_vec = hvec3(scene_data.radiance_inverse_xform * vec3(ref_vec));
 #ifdef USE_RADIANCE_OCTMAP_ARRAY
 		float lod;
-		half blend = half(modf(float(sqrt(roughness)) * MAX_ROUGHNESS_LOD, lod));
+		float blend = modf(float(sqrt(roughness)) * MAX_ROUGHNESS_LOD, lod);
 		float ref_lod = vec3_to_oct_lod(dFdx(vec3(ref_vec)), dFdy(vec3(ref_vec)), scene_data_block.data.radiance_pixel_size);
-		hvec3 indirect_sample_a = hvec3(sample_sky_radiance(vec3(ref_vec), float(lod), ref_lod).rgb);
-		hvec3 indirect_sample_b = hvec3(sample_sky_radiance(vec3(ref_vec), min(float(lod) + 1.0, MAX_ROUGHNESS_LOD), ref_lod).rgb);
-		indirect_specular_light = mix(indirect_sample_a, indirect_sample_b, blend);
+		indirect_specular_light = hvec3(sample_sky_radiance_pair(vec3(ref_vec), lod, min(lod + 1.0, MAX_ROUGHNESS_LOD), blend, ref_lod));
 #else
 		float lod = float(sqrt(roughness)) * MAX_ROUGHNESS_LOD;
 		indirect_specular_light = hvec3(sample_sky_radiance(vec3(ref_vec), 0.0, lod).rgb);
@@ -1780,7 +1778,8 @@ void main() {
 		float gi_sky_vis_fwd;
 		float gi_scalar_ao_fwd;
 		vec4 aperture;
-		ange_evaluate_hybrid_gi(world_pos_fwd, world_n_fwd, float(ao), capsule_ao_fwd, vec3(albedo), gi_irr_fwd, gi_bn_fwd, gi_sky_vis_fwd, gi_scalar_ao_fwd, aperture, rough_surface);
+		vec3 col_ao_fwd;
+		ange_evaluate_hybrid_gi(world_pos_fwd, world_n_fwd, float(ao), capsule_ao_fwd, vec3(albedo), gi_irr_fwd, gi_bn_fwd, gi_sky_vis_fwd, gi_scalar_ao_fwd, aperture, rough_surface, col_ao_fwd);
 		vec3 base_amb_fwd = vec3(0.0);
 		if (bool(scene_data.flags & SCENE_DATA_FLAGS_USE_AMBIENT_LIGHT) && sc_scene_use_ambient_cubemap()) {
 			float bent_hemi_fwd = clamp(gi_bn_fwd.y * 0.5 + 0.5, 0.0, 1.0);
@@ -1798,11 +1797,9 @@ void main() {
 			}
 			oct_amb_fwd *= scene_data.IBL_exposure_normalization;
 			base_amb_fwd = mix(flat_amb_fwd, oct_amb_fwd * scene_data.ambient_light_color_energy.a, scene_data.ambient_color_sky_mix);
-			vec3 col_ao_fwd = mix(vec3(gi_scalar_ao_fwd), ange_multi_bounce_ao(gi_scalar_ao_fwd, vec3(albedo)), ange_unified.gi_params0.y);
 			gi_irr_fwd += ange_sky_irradiance(base_amb_fwd, gi_sky_vis_fwd, aperture) * col_ao_fwd;
 		} else if (ange_lighting_disabled(ANGE_NO_WORLD_BOUNCE) && bool(scene_data.flags & SCENE_DATA_FLAGS_USE_AMBIENT_LIGHT)) {
-			vec3 colored_ao = mix(vec3(gi_scalar_ao_fwd), ange_multi_bounce_ao(gi_scalar_ao_fwd, vec3(albedo)), ange_unified.gi_params0.y);
-			gi_irr_fwd += ange_sky_irradiance(scene_data.ambient_light_color_energy.rgb, gi_sky_vis_fwd, aperture) * colored_ao;
+			gi_irr_fwd += ange_sky_irradiance(scene_data.ambient_light_color_energy.rgb, gi_sky_vis_fwd, aperture) * col_ao_fwd;
 		}
 		ambient_light = hvec3(gi_irr_fwd);
 		ao = half(gi_scalar_ao_fwd);
@@ -1813,39 +1810,41 @@ void main() {
 			indirect_specular_light *= half(ange_compute_specular_occlusion(ndv_fwd, gi_scalar_ao_fwd, float(roughness), wref_fwd, gi_bn_fwd, gi_sky_vis_fwd, ange_unified.gi_params0.w));
 		}
 #endif
-	} else if (bool(scene_data.flags & SCENE_DATA_FLAGS_USE_AMBIENT_LIGHT)) {
-		ambient_light = hvec3(scene_data.ambient_light_color_energy.rgb);
-		if (sc_scene_use_ambient_cubemap()) {
-			vec3 ambient_dir = scene_data.radiance_inverse_xform * vec3(indirect_normal);
+	} else {
+		if (bool(scene_data.flags & SCENE_DATA_FLAGS_USE_AMBIENT_LIGHT)) {
+			ambient_light = hvec3(scene_data.ambient_light_color_energy.rgb);
+			if (sc_scene_use_ambient_cubemap()) {
+				vec3 ambient_dir = scene_data.radiance_inverse_xform * vec3(indirect_normal);
 #ifdef USE_RADIANCE_OCTMAP_ARRAY
-			float ambient_lod = vec3_to_oct_lod(dFdx(ambient_dir), dFdy(ambient_dir), scene_data_block.data.radiance_pixel_size);
-			hvec3 octmap_ambient = hvec3(sample_sky_radiance(ambient_dir, MAX_ROUGHNESS_LOD, ambient_lod).rgb);
+				float ambient_lod = vec3_to_oct_lod(dFdx(ambient_dir), dFdy(ambient_dir), scene_data_block.data.radiance_pixel_size);
+				hvec3 octmap_ambient = hvec3(sample_sky_radiance(ambient_dir, MAX_ROUGHNESS_LOD, ambient_lod).rgb);
 #else
-			hvec3 octmap_ambient = hvec3(sample_sky_radiance(ambient_dir, 0.0, MAX_ROUGHNESS_LOD).rgb);
+				hvec3 octmap_ambient = hvec3(sample_sky_radiance(ambient_dir, 0.0, MAX_ROUGHNESS_LOD).rgb);
 #endif
-			if (scene_data.sky_capture_data.x == 0.0) {
-				octmap_ambient *= REFLECTION_MULTIPLIER;
+				if (scene_data.sky_capture_data.x == 0.0) {
+					octmap_ambient *= REFLECTION_MULTIPLIER;
+				}
+				octmap_ambient *= half(scene_data.IBL_exposure_normalization);
+				ambient_light = mix(ambient_light, octmap_ambient * half(scene_data.ambient_light_color_energy.a), half(scene_data.ambient_color_sky_mix));
 			}
-			octmap_ambient *= half(scene_data.IBL_exposure_normalization);
-			ambient_light = mix(ambient_light, octmap_ambient * half(scene_data.ambient_light_color_energy.a), half(scene_data.ambient_color_sky_mix));
+			ambient_light *= ao;
 		}
-		ambient_light *= ao;
-	}
-	// Probe capture has no screen GI. Fade the same six world lobes used by
-	// the main camera into the native environment at the volume boundary.
-	if (ange_unified.gi_sky_ambient_top.w == 0.0 && !ange_lighting_disabled(ANGE_NO_WORLD_BOUNCE) && ange_unified.gi_cascade_scroll_offset[0].x > 0.5) {
-		vec4 origin = ange_unified.gi_cascade_origin_inv_step[0];
-		vec3 uvw = (world_pos_fwd - origin.xyz) * origin.w / vec3(32, 16, 32);
-		vec3 edge = abs(2.0 * uvw - 1.0);
-		float fade = 1.0 - smoothstep(0.72, 0.94, max(edge.x, max(edge.y, edge.z)));
-		if (fade > 0.0) {
-			vec4 incoming, aperture;
-			ange_sample_voxel_lobes(world_pos_fwd, world_n_fwd, origin, incoming, aperture);
-			vec3 irradiance = incoming.rgb * ange_unified.gi_params0.x;
-			if (bool(scene_data.flags & SCENE_DATA_FLAGS_USE_AMBIENT_LIGHT)) {
-				irradiance += 0.96 * aperture.rgb;
+		// Probe capture has no screen GI. Fade the same six world lobes used by
+		// the main camera into the native environment at the volume boundary.
+		if (ange_unified.gi_sky_ambient_top.w == 0.0 && ange_unified.gi_cascade_scroll_offset[0].x > 0.5) {
+			vec4 origin = ange_unified.gi_cascade_origin_inv_step[0];
+			vec3 uvw = (world_pos_fwd - origin.xyz) * origin.w / vec3(32, 16, 32);
+			vec3 edge = abs(2.0 * uvw - 1.0);
+			float fade = 1.0 - smoothstep(0.72, 0.94, max(edge.x, max(edge.y, edge.z)));
+			if (fade > 0.0) {
+				vec4 incoming, aperture;
+				ange_sample_voxel_lobes(world_pos_fwd, world_n_fwd, origin, incoming, aperture);
+				vec3 irradiance = incoming.rgb * ange_unified.gi_params0.x;
+				if (bool(scene_data.flags & SCENE_DATA_FLAGS_USE_AMBIENT_LIGHT)) {
+					irradiance += 0.96 * aperture.rgb;
+				}
+				ambient_light = hvec3(mix(vec3(ambient_light), irradiance * float(ao) + 0.04 * vec3(ambient_light), fade));
 			}
-			ambient_light = hvec3(mix(vec3(ambient_light), irradiance * float(ao) + 0.04 * vec3(ambient_light), fade));
 		}
 	}
 #endif
@@ -1985,6 +1984,17 @@ void main() {
 		if (!bool(directional_lights.data[i].mask & instances.data[draw_call.instance_index].layer_mask)) {
 			continue;
 		}
+		float size_A = sc_use_light_soft_shadows() ? directional_lights.data[i].size : 0.0;
+		half size_A_h = saturateHalf(size_A);
+		hvec3 light_dir_h = hvec3(directional_lights.data[i].direction);
+#if !defined(LIGHT_CODE_USED) && !defined(LIGHT_TRANSMITTANCE_USED) && !defined(LIGHT_RIM_USED) && !defined(LIGHT_BACKLIGHT_USED) && !defined(DIFFUSE_LAMBERT_WRAP) && !defined(DIFFUSE_TOON) && !defined(SPECULAR_TOON) && !defined(LIGHT_CLEARCOAT_USED) && !defined(USE_SHADOW_TO_OPACITY)
+		// Standard opaque PBR multiplies both diffuse and specular by max(NdotL, 0), so
+		// back-facing pixels outside the finite sun disk contribute identically zero and
+		// skip the entire PSSM/PCSS shadow evaluation and BRDF.
+		if (size_A_h + dot(normal, light_dir_h) <= half(0.0)) {
+			continue;
+		}
+#endif
 		half shadow = half(1.0);
 #ifndef SHADOWS_DISABLED
 		if (directional_lights.data[i].shadow_opacity > 0.001) {
@@ -1992,8 +2002,7 @@ void main() {
 			shadow = mix(half(1.0), half(s_pssm), half(directional_lights.data[i].shadow_opacity));
 		}
 #endif
-		float size_A = sc_use_light_soft_shadows() ? directional_lights.data[i].size : 0.0;
-		light_compute(normal, hvec3(directional_lights.data[i].direction), view, saturateHalf(size_A),
+		light_compute(normal, light_dir_h, view, size_A_h,
 				hvec3(directional_lights.data[i].color * directional_lights.data[i].energy),
 				true, shadow, f0, roughness, metallic, half(directional_lights.data[i].specular), albedo, alpha,
 				screen_uv, hvec3(1.0),
@@ -2189,7 +2198,7 @@ void main() {
 		// A single nonfinite highlight otherwise contaminates reflection prefiltering
 		// or downstream screen-space GI / Hi-Z mip pyramids. Preserve finite values.
 		vec3 capture = frag_color.rgb;
-		bvec3 invalid = bvec3(isnan(capture.x) || isinf(capture.x), isnan(capture.y) || isinf(capture.y), isnan(capture.z) || isinf(capture.z));
+		bvec3 invalid = equal(floatBitsToUint(capture) & uvec3(0x7F800000u), uvec3(0x7F800000u));
 		vec3 max_rgb = bool(scene_data.flags & SCENE_DATA_FLAGS_IN_REFLECTION_PROBE) ? vec3(65024.0, 65024.0, 64512.0) : vec3(65000.0);
 		frag_color.rgb = clamp(mix(capture, vec3(0.0), invalid), vec3(0.0), max_rgb);
 	}

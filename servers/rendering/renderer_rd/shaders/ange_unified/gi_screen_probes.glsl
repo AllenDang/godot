@@ -9,7 +9,7 @@
 
 #include "gi_screen_common_inc.glsl"
 
-layout(local_size_x = 8, local_size_y = 8) in;
+layout(local_size_x = 16, local_size_y = 8) in;
 #ifdef AO_ONLY
 layout(r32f, set = 0, binding = 0) uniform writeonly image2D dst_gi;
 #else
@@ -74,6 +74,17 @@ vec2 remap_cosine_fast(vec2 h_pair, float side_sign, float sn, float u_pole, flo
 	return clamp(u_pole + side_sign * (1.0 - hc * hc) * c_scale + f_h * s_scale, 0.0, 1.0);
 }
 
+// Scalar fast path when h_back clamps to the tangent plane (-side_sign * sn), where
+// the CDF boundary evaluates identically to 1.0 (side 0) or 0.0 (side 1).
+float remap_cosine_scalar(float h, float side_sign, float sn, float u_pole, float c_scale, float s_scale) {
+	float hc = clamp(max(h, -side_sign * sn), -1.0, 1.0);
+	float ah = abs(hc);
+	float omh = 1.0 - ah;
+	float f_pos = sqrt(omh) * omh * ((((-0.003115 * ah + 0.0153855) * ah - 0.0535044) * ah + 0.3560507) * ah + 1.570799);
+	float f_h = hc >= 0.0 ? f_pos : (PI - f_pos);
+	return clamp(u_pole + side_sign * (1.0 - hc * hc) * c_scale + f_h * s_scale, 0.0, 1.0);
+}
+
 #ifndef AO_ONLY
 // Accumulate the open-direction first moment in the 2D slice plane (view-space) and
 // apply camera_to_world once after all slices finish.
@@ -101,7 +112,7 @@ void integrate_open_directions_2d(uint mask, hvec3 up_v, hvec3 view_v, hvec3 tan
 	uint inv_mask = ~mask;
 	float half_c = 0.5 * c_scale;
 	vec2 half_cs = vec2(half_c, -0.5 * s_scale);
-	for (int i = 0; i < 8; i++) {
+	[[unroll]] for (int i = 0; i < 8; i++) {
 		uint end_bit = 32u;
 		if (i < 7) {
 			float theta = n - PI * 0.5 + float(i + 1) * (PI / 8.0);
@@ -258,18 +269,31 @@ void main() {
 				float dv = dot(delta, vec3(view));
 				float h_front = dv * inv_dist;
 				float side_sign = side == 0 ? 1.0 : -1.0;
-				// Bit-exact tangent-plane early-out: h_back <= h_front always, so when h_front <= -side_sign*sn
+				float tan_lim = -side_sign * sn;
+				// Bit-exact tangent-plane early-out: h_back <= h_front always, so when h_front <= tan_lim
 				// remap_cosine_fast clamps both endpoints identically, yielding an empty 0-bit sector mask.
-				if (h_front <= -side_sign * sn - 1e-5) {
+				if (h_front <= tan_lim - 1e-5) {
 					continue;
 				}
 				float dist = dist2 * inv_dist;
-				float uw = clamp(dist * inv_half_radius - 1.0, 0.0, 1.0);
-				float w = 1.0 - uw * uw * (3.0 - 2.0 * uw);
-				float th = base_thickness * w;
-				float h_back = (dv - th) * inversesqrt(max(dist2 + th * (th - 2.0 * dv), 1e-10));
-				vec2 horizons = side == 0 ? vec2(h_front, h_back) : vec2(h_back, h_front);
-				vec2 interval = remap_cosine_fast(horizons, side_sign, sn, u_pole, c_scale, s_scale);
+				half uw = clamp(half(dist * inv_half_radius - 1.0), half(0.0), half(1.0));
+				half w = half(1.0) - uw * uw * (half(3.0) - half(2.0) * uw);
+				float th = base_thickness * float(w);
+				float dv_back = dv - th;
+				vec2 interval;
+				if (dv_back <= 0.0 && tan_lim >= 0.0) {
+					float uf = remap_cosine_scalar(h_front, side_sign, sn, u_pole, c_scale, s_scale);
+					interval = side == 0 ? vec2(uf, 1.0) : vec2(0.0, uf);
+				} else {
+					float h_back = dv_back * inversesqrt(max(dist2 + th * (th - 2.0 * dv), 1e-10));
+					if (h_back <= tan_lim) {
+						float uf = remap_cosine_scalar(h_front, side_sign, sn, u_pole, c_scale, s_scale);
+						interval = side == 0 ? vec2(uf, 1.0) : vec2(0.0, uf);
+					} else {
+						vec2 horizons = side == 0 ? vec2(h_front, h_back) : vec2(h_back, h_front);
+						interval = remap_cosine_fast(horizons, side_sign, sn, u_pole, c_scale, s_scale);
+					}
+				}
 				uint sector_mask = pack_sector_mask(interval, dither);
 				uint new_bits = sector_mask & ~slice_mask;
 				slice_mask |= sector_mask;
@@ -284,7 +308,7 @@ void main() {
 					half facing = dot(hit_n, -dir_h);
 					if (facing > half(0.0)) {
 						bounce += hvec3(texelFetch(prev_color_mip_tex, q, lod).rgb) *
-								half(float(bitCount(new_bits)) * 0.03125 * slice_weight * float(facing) * w);
+								half(float(bitCount(new_bits)) * 0.03125 * slice_weight * float(facing) * float(w));
 					}
 				}
 #endif
@@ -304,7 +328,7 @@ void main() {
 #endif
 	}
 	float visibility = float(open_sum) / max(float(measure), 1e-5);
-	float ao = clamp(visibility, 0.04, 1.0);
+	float ao = ((floatBitsToUint(visibility) & 0x7F800000u) == 0x7F800000u) ? 1.0 : clamp(visibility, 0.04, 1.0);
 #ifdef AO_ONLY
 	imageStore(dst_gi, p, vec4(ao));
 #else
@@ -318,7 +342,11 @@ void main() {
 	} else {
 		bent = normalize(mat3(params.camera_to_world) * vec3(normal));
 	}
-	imageStore(dst_gi, p, vec4(vec3(bounce) * (gain / max(float(measure), 1e-5)), ao));
+	vec3 out_bounce = vec3(bounce) * (gain / max(float(measure), 1e-5));
+	if (any(equal(floatBitsToUint(out_bounce) & uvec3(0x7F800000u), uvec3(0x7F800000u)))) {
+		out_bounce = vec3(0.0);
+	}
+	imageStore(dst_gi, p, vec4(clamp(out_bounce, vec3(0.0), vec3(65000.0)), ao));
 	float sky_open = (params.use_bent == 0 || !any_blocked) ? 1.0 : (sky.y > half(0.0) ? float(sky.x) / float(sky.y) : visibility);
 	imageStore(dst_bent, p, vec4(bent, sky_open));
 #endif

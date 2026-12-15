@@ -34,10 +34,10 @@ layout(set = 0, binding = 8) uniform sampler2D history_depth;
 
 float tap_weight_fast(vec4 center, float neg96_inv_z, vec4 neighbor, float sw) {
 	float dz_term = abs(neighbor.w - center.w) * neg96_inv_z;
-	float cosine = clamp(dot(center.xyz, neighbor.xyz), 0.0, 1.0);
-	float c2 = cosine * cosine;
-	float c4 = c2 * c2;
-	return sw * exp2(dz_term) * (c4 * c4 * c4);
+	half cosine = clamp(dot(hvec3(center.xyz), hvec3(neighbor.xyz)), half(0.0), half(1.0));
+	half c2 = cosine * cosine;
+	half c4 = c2 * c2;
+	return sw * exp2(dz_term) * float(c4 * c4 * c4);
 }
 
 #ifdef AO_ONLY
@@ -125,13 +125,14 @@ vec4 sanitize_gi(vec4 v) {
 }
 
 #ifdef USE_DEPTH_GUIDE
+// raw_gi is sanitized once on write by gi_screen_probes.glsl, avoiding 17x redundant checks per pixel.
 #define DO_TAP_P1(dx, dy, sw_val, do_sm)                                                          \
 	do {                                                                                          \
 		ivec2 tq = clamp(origin + cp + ivec2(dx, dy), ivec2(0), hi);                              \
 		float w = tap_weight_fast(center, neg96_inv_z, texelFetch(surface_guide, tq, 0), sw_val); \
-		vec4 val = sanitize_gi(texelFetch(raw_gi, tq, 0));                                        \
+		vec4 val = texelFetch(raw_gi, tq, 0);                                                     \
 		gi_sum += w * val;                                                                        \
-		bent_sum += w * texelFetch(raw_bent, tq, 0);                                              \
+		bent_sum += half(w) * hvec4(texelFetch(raw_bent, tq, 0));                                 \
 		if (do_sm) {                                                                              \
 			second_moment += w * val.rgb * val.rgb;                                               \
 		}                                                                                         \
@@ -144,7 +145,7 @@ vec4 sanitize_gi(vec4 v) {
 		float w = tap_weight_fast(center, neg96_inv_z, texelFetch(surface_guide, tq, 0), sw_val); \
 		int tap = inner + 2 * ((dy) * INNER.x + (dx));                                            \
 		gi_sum += w * gi_first[tap];                                                              \
-		bent_sum += w * vec4(bent_first[tap]);                                                    \
+		bent_sum += half(w) * bent_first[tap];                                                    \
 		total += w;                                                                               \
 	} while (false)
 #else
@@ -191,13 +192,13 @@ void main() {
 		vec4 center = texelFetch(surface_guide, cq, 0);
 		center_p0 = center;
 		vec4 gi = vec4(0.0, 0.0, 0.0, 1.0);
-		vec4 bent = vec4(0.0, 1.0, 0.0, 1.0);
+		hvec4 bent = hvec4(0.0, 1.0, 0.0, 1.0);
 		if (center.w < SKY_DEPTH) {
-			gi = sanitize_gi(texelFetch(raw_gi, cq, 0));
-			bent = texelFetch(raw_bent, cq, 0);
+			gi = texelFetch(raw_gi, cq, 0);
+			bent = hvec4(texelFetch(raw_bent, cq, 0));
 			float neg96_inv_z = -96.0 / max(center.w, 1e-5);
 			vec4 gi_sum = gi * 4.0;
-			vec4 bent_sum = bent * 4.0;
+			hvec4 bent_sum = bent * half(4.0);
 			vec3 second_moment = gi.rgb * gi.rgb * 4.0;
 			float total = 4.0;
 			DO_TAP_P1(-1, -1, 1.0, true);
@@ -210,11 +211,11 @@ void main() {
 			DO_TAP_P1(1, 1, 1.0, true);
 			float inv_total = 1.0 / total;
 			gi = gi_sum * inv_total;
-			bent = bent_sum * inv_total;
+			bent = bent_sum * half(inv_total);
 			sigma = sqrt(max(second_moment * inv_total - gi.rgb * gi.rgb, vec3(0.0)));
 		}
 		gi_first[idx] = gi;
-		bent_first[idx] = hvec4(bent);
+		bent_first[idx] = bent;
 	}
 	if (params.use_spatial_filter != 0 && lane < INNER.x * INNER.y - LANES) {
 		ivec2 point;
@@ -235,13 +236,13 @@ void main() {
 		ivec2 cq = clamp(origin + cp, ivec2(0), hi);
 		vec4 center = texelFetch(surface_guide, cq, 0);
 		vec4 gi = vec4(0.0, 0.0, 0.0, 1.0);
-		vec4 bent = vec4(0.0, 1.0, 0.0, 1.0);
+		hvec4 bent = hvec4(0.0, 1.0, 0.0, 1.0);
 		if (center.w < SKY_DEPTH) {
-			gi = sanitize_gi(texelFetch(raw_gi, cq, 0));
-			bent = texelFetch(raw_bent, cq, 0);
+			gi = texelFetch(raw_gi, cq, 0);
+			bent = hvec4(texelFetch(raw_bent, cq, 0));
 			float neg96_inv_z = -96.0 / max(center.w, 1e-5);
 			vec4 gi_sum = gi * 4.0;
-			vec4 bent_sum = bent * 4.0;
+			hvec4 bent_sum = bent * half(4.0);
 			vec3 second_moment = vec3(0.0);
 			float total = 4.0;
 			DO_TAP_P1(-1, -1, 1.0, false);
@@ -254,10 +255,10 @@ void main() {
 			DO_TAP_P1(1, 1, 1.0, false);
 			float inv_total = 1.0 / total;
 			gi = gi_sum * inv_total;
-			bent = bent_sum * inv_total;
+			bent = bent_sum * half(inv_total);
 		}
 		gi_first[idx] = gi;
-		bent_first[idx] = hvec4(bent);
+		bent_first[idx] = bent;
 	}
 #else
 	for (int part = 0; part < 2; part++) {
@@ -334,7 +335,11 @@ void main() {
 		if (params.use_spatial_filter != 0) {
 			float neg96_inv_z = -96.0 / max(center.w, 1e-5);
 			vec4 gi_sum = gi_first[inner] * 4.0;
+#ifdef USE_DEPTH_GUIDE
+			hvec4 bent_sum = bent_first[inner] * half(4.0);
+#else
 			vec4 bent_sum = vec4(bent_first[inner]) * 4.0;
+#endif
 			float total = 4.0;
 #ifdef USE_DEPTH_GUIDE
 			DO_TAP_P2(-1, -1, 1.0);
@@ -345,6 +350,9 @@ void main() {
 			DO_TAP_P2(-1, 1, 1.0);
 			DO_TAP_P2(0, 1, 2.0);
 			DO_TAP_P2(1, 1, 1.0);
+			float inv_total = 1.0 / total;
+			gi = gi_sum * inv_total;
+			bent = vec4(bent_sum * half(inv_total));
 #else
 			[[unroll]] for (int y = -1; y <= 1; y++) {
 				[[unroll]] for (int x = -1; x <= 1; x++) {
@@ -359,13 +367,13 @@ void main() {
 					total += w;
 				}
 			}
-#endif
 			float inv_total = 1.0 / total;
 			gi = gi_sum * inv_total;
 			bent = bent_sum * inv_total;
+#endif
 		} else {
 #ifdef USE_DEPTH_GUIDE
-			gi = sanitize_gi(texelFetch(raw_gi, p, 0));
+			gi = texelFetch(raw_gi, p, 0);
 			bent = texelFetch(raw_bent, p, 0);
 #else
 			gi = load_gi(local);
@@ -373,7 +381,7 @@ void main() {
 #endif
 		}
 		gi = sanitize_gi(gi);
-		if (any(isnan(sigma)) || any(isinf(sigma))) {
+		if (any(equal(floatBitsToUint(sigma) & uvec3(0x7F800000u), uvec3(0x7F800000u)))) {
 			sigma = vec3(0.0);
 		}
 		if (params.history_valid != 0) {
@@ -386,13 +394,13 @@ void main() {
 				float z = texelFetch(history_depth, q, 0).r;
 				if (z < SKY_DEPTH && abs(z - expected) < 0.04 * expected) {
 					vec4 hist = texelFetch(history_gi, q, 0);
-					if (!(any(isnan(hist)) || any(isinf(hist)))) {
+					if (!any(equal(floatBitsToUint(hist) & uvec4(0x7F800000u), uvec4(0x7F800000u)))) {
 						hist = vec4(clamp(hist.rgb, vec3(0.0), vec3(65000.0)), clamp(hist.a, 0.04, 1.0));
 						hist.rgb = clamp(hist.rgb, gi.rgb - 1.5 * sigma, gi.rgb + 1.5 * sigma);
 						float blend = 0.55 * exp2(-8.0 * abs(hist.a - gi.a));
 						gi = mix(gi, hist, blend);
 						vec4 hbent = texelFetch(history_bent, q, 0);
-						if (!(any(isnan(hbent)) || any(isinf(hbent)))) {
+						if (!any(equal(floatBitsToUint(hbent) & uvec4(0x7F800000u), uvec4(0x7F800000u)))) {
 							bent = mix(bent, hbent, blend);
 						}
 					}
