@@ -29,13 +29,15 @@ float discharge_distance(Discharge bolt, vec3 world) {
 // through the sample. Distances to the internal source are in world kilometres.
 vec3 storm_scatter(vec3 source, Discharge bolt, vec3 pos, float powder, float density, float h) {
 	float storm = p.rain_virga_params.y;
-	float belly = (1.0 - smoothstep(0.08, 0.74, h)) * smoothstep(0.0, 0.66, density);
-	vec3 albedo = mix(vec3(0.25, 0.31, 0.43), vec3(0.038, 0.056, 0.105), belly);
-	source *= mix(vec3(1.0), albedo, storm * (2.0 - storm));
+	if (storm > 0.0) {
+		float belly = (1.0 - smoothstep(0.08, 0.74, h)) * smoothstep(0.0, 0.66, density);
+		vec3 albedo = mix(vec3(0.25, 0.31, 0.43), vec3(0.038, 0.056, 0.105), belly);
+		source *= mix(vec3(1.0), albedo, storm * (2.0 - storm));
+	}
 	if (p.lightning_color_intensity.a > 0.0) {
 		float d = discharge_distance(bolt, pos + p.eye.xyz);
 		float r = d / bolt.pos_radius.w;
-		source += bolt.flash * mix(0.45, 1.0, powder) * exp(-2.05 * d) / (1.0 + r * r);
+		source += bolt.flash * mix(0.45, 1.0, powder) * exp2(-2.957525 * d) / (1.0 + r * r);
 	}
 	return source;
 }

@@ -192,7 +192,7 @@ void NearVolumetricFog::dispatch(RenderDataRD *data, History &history, const Inp
 	LocalVector<RD::Uniform> uniforms;
 	uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_UNIFORM_BUFFER, 0, p.params));
 	uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_UNIFORM_BUFFER, 1, lights->get_directional_light_buffer()));
-	uniforms.push_back(sampled(2, p.nearest, sampled_texture(directional, Textures::DEFAULT_RD_TEXTURE_DEPTH)));
+	uniforms.push_back(sampled(2, dense ? p.shadow_linear : p.shadow_nearest, sampled_texture(directional, Textures::DEFAULT_RD_TEXTURE_DEPTH)));
 	uniforms.push_back(sampled(3, p.linear, plate));
 	uniforms.push_back(sampled(14, p.nearest, HemioctCloudCache::weather_probe(data->environment)));
 	const RID target = texture(rb.ptr(), active == 1);

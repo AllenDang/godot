@@ -75,7 +75,7 @@ void initialize() {
 	}
 	p.base_shape = make_texture(128, true, RD::DATA_FORMAT_R8G8B8A8_UNORM);
 	p.erosion = make_texture(32, true, RD::DATA_FORMAT_R8G8B8A8_UNORM);
-	p.erosion_curl = make_texture(32, true, RD::DATA_FORMAT_R16G16B16A16_SFLOAT);
+	p.erosion_curl = make_texture(32, true, RD::DATA_FORMAT_R8G8B8A8_UNORM);
 	p.probe.initialize(Vector<String>({ "" }));
 	p.probe_version = p.probe.version_create();
 	p.probe_pipeline = rd->compute_pipeline_create(p.probe.version_get_shader(p.probe_version, 0));

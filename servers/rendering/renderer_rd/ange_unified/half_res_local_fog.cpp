@@ -67,7 +67,7 @@ HalfResAirComposite HalfResLocalFog::compute(const RenderDataRD *data, HalfResAi
 		return UniformSetCacheRD::get_singleton()->get_cache(shader, 0,
 				RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 0, current),
 				RD::Uniform(RD::UNIFORM_TYPE_UNIFORM_BUFFER, 1, lights->get_directional_light_buffer()),
-				sampled(2, nearest, csm.is_valid() ? csm : empty), sampled(3, repeat, plate),
+				sampled(2, shadow_samp, csm.is_valid() ? csm : empty), sampled(3, repeat, plate),
 				sampled(4, linear, terrain), sampled(5, repeat, HemioctCloudCache::erosion_texture()),
 				sampled(6, nearest, depth), RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 7, grid), params,
 				RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 9, volumes), RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 10, meta),

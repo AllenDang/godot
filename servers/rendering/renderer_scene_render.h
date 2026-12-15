@@ -317,6 +317,11 @@ public:
 		RID light;
 		int pass = 0;
 		PagedArray<RenderGeometryInstance *> instances;
+		// When static_version != 0 and has_dynamic_casters is true, instances[0..static_instance_count)
+		// are view-independent static casters and instances[static_instance_count..size) are dynamic casters.
+		uint64_t static_version = 0;
+		uint32_t static_instance_count = UINT32_MAX;
+		bool has_dynamic_casters = false;
 	};
 
 	struct RenderSDFGIData {

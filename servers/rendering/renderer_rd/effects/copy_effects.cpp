@@ -146,6 +146,7 @@ CopyEffects::CopyEffects(BitField<RasterEffects> p_raster_effects) {
 		// Initialize copier
 		Vector<String> copy_modes;
 		copy_modes.push_back("\n");
+		copy_modes.push_back("\n#define MERGE_DEPTH\n");
 
 		cube_to_dp.shader.initialize(copy_modes);
 
@@ -156,6 +157,13 @@ CopyEffects::CopyEffects(BitField<RasterEffects> p_raster_effects) {
 		dss.depth_compare_operator = RD::COMPARE_OP_ALWAYS;
 		dss.enable_depth_write = true;
 		cube_to_dp.pipeline.setup(shader, RD::RENDER_PRIMITIVE_TRIANGLES, RD::PipelineRasterizationState(), RD::PipelineMultisampleState(), dss, RD::PipelineColorBlendState(), 0);
+
+		RID shader_merge = cube_to_dp.shader.version_get_shader(cube_to_dp.shader_version, 1);
+		RD::PipelineDepthStencilState dss_merge;
+		dss_merge.enable_depth_test = true;
+		dss_merge.depth_compare_operator = RD::COMPARE_OP_GREATER_OR_EQUAL;
+		dss_merge.enable_depth_write = true;
+		cube_to_dp.pipeline_merge.setup(shader_merge, RD::RENDER_PRIMITIVE_TRIANGLES, RD::PipelineRasterizationState(), RD::PipelineMultisampleState(), dss_merge, RD::PipelineColorBlendState(), 0);
 	}
 
 	{
@@ -1099,12 +1107,13 @@ void CopyEffects::copy_cubemap_to_dp(RID p_source_rd_texture, RID p_dst_framebuf
 	screen_rect.size.width = (int32_t)(Math::round(p_dst_size.width));
 	screen_rect.size.height = (int32_t)(Math::round(p_dst_size.height));
 
-	CopyToDPPushConstant push_constant;
+	CopyToDPPushConstant push_constant{};
 	push_constant.z_far = p_z_far;
 	push_constant.z_near = p_z_near;
 	push_constant.texel_size[0] = 1.0f / p_dst_size.width;
 	push_constant.texel_size[1] = 1.0f / p_dst_size.height;
 	push_constant.texel_size[0] *= p_dp_flip ? -1.0f : 1.0f; // Encode dp flip as x size sign
+	push_constant.face_mask = 0x3Fu;
 
 	// setup our uniforms
 	RID default_sampler = material_storage->sampler_rd_get_default(RSE::CANVAS_ITEM_TEXTURE_FILTER_LINEAR, RSE::CANVAS_ITEM_TEXTURE_REPEAT_DISABLED);
@@ -1122,6 +1131,75 @@ void CopyEffects::copy_cubemap_to_dp(RID p_source_rd_texture, RID p_dst_framebuf
 	RD::get_singleton()->draw_list_set_push_constant(draw_list, &push_constant, sizeof(CopyToDPPushConstant));
 	RD::get_singleton()->draw_list_draw(draw_list, true);
 	RD::get_singleton()->draw_list_end();
+}
+
+void CopyEffects::copy_cubemap_to_dp_pair(RID p_source_rd_texture, RID p_dst_framebuffer, const Rect2i &p_rect0, const Rect2i &p_rect1, float p_z_near, float p_z_far, bool p_merge_depth, uint32_t p_face_mask) {
+	UniformSetCacheRD *uniform_set_cache = UniformSetCacheRD::get_singleton();
+	ERR_FAIL_NULL(uniform_set_cache);
+	MaterialStorage *material_storage = MaterialStorage::get_singleton();
+	ERR_FAIL_NULL(material_storage);
+
+	const int variant = p_merge_depth ? 1 : 0;
+	RID shader = cube_to_dp.shader.version_get_shader(cube_to_dp.shader_version, variant);
+	ERR_FAIL_COND(shader.is_null());
+
+	// Merge overlay samples NEAREST so empty dynamic cubemap background (0.0) never bleeds into silhouettes.
+	RID sampler = material_storage->sampler_rd_get_default(
+			p_merge_depth ? RSE::CANVAS_ITEM_TEXTURE_FILTER_NEAREST : RSE::CANVAS_ITEM_TEXTURE_FILTER_LINEAR,
+			RSE::CANVAS_ITEM_TEXTURE_REPEAT_DISABLED);
+	RD::Uniform u_source_rd_texture(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 0, Vector<RID>({ sampler, p_source_rd_texture }));
+	RID uset = uniform_set_cache->get_cache(shader, 0, u_source_rd_texture);
+	RD::FramebufferFormatID fb_fmt = RD::get_singleton()->framebuffer_get_format(p_dst_framebuffer);
+	RID pipe = (p_merge_depth ? cube_to_dp.pipeline_merge : cube_to_dp.pipeline).get_render_pipeline(RD::INVALID_ID, fb_fmt);
+	RID quad_ia = material_storage->get_quad_index_array();
+
+	auto make_pc = [&](const Rect2i &r, bool flip) {
+		CopyToDPPushConstant pc{};
+		pc.z_far = p_z_far;
+		pc.z_near = p_z_near;
+		pc.texel_size[0] = (1.0f / float(MAX(1, r.size.width))) * (flip ? -1.0f : 1.0f);
+		pc.texel_size[1] = 1.0f / float(MAX(1, r.size.height));
+		pc.face_mask = p_face_mask;
+		return pc;
+	};
+
+	// Fuse both DP halves into a single TBDR RenderPass when they are adjacent (no extra tiles loaded/stored).
+	const Rect2i union_rect = p_rect0.merge(p_rect1);
+	const int64_t area0 = int64_t(p_rect0.size.width) * int64_t(p_rect0.size.height);
+	const int64_t area1 = int64_t(p_rect1.size.width) * int64_t(p_rect1.size.height);
+	const int64_t union_area = int64_t(union_rect.size.width) * int64_t(union_rect.size.height);
+	if (union_area <= area0 + area1) {
+		RD::DrawListID dl = RD::get_singleton()->draw_list_begin(p_dst_framebuffer, RD::DRAW_DEFAULT_ALL, Vector<Color>(), 1.0f, 0, union_rect);
+		RD::get_singleton()->draw_list_bind_render_pipeline(dl, pipe);
+		RD::get_singleton()->draw_list_bind_uniform_set(dl, uset, 0);
+		RD::get_singleton()->draw_list_bind_index_array(dl, quad_ia);
+
+		CopyToDPPushConstant pc0 = make_pc(p_rect0, false);
+		RD::get_singleton()->draw_list_set_viewport(dl, Rect2(p_rect0));
+		RD::get_singleton()->draw_list_enable_scissor(dl, Rect2(p_rect0));
+		RD::get_singleton()->draw_list_set_push_constant(dl, &pc0, sizeof(CopyToDPPushConstant));
+		RD::get_singleton()->draw_list_draw(dl, true);
+
+		CopyToDPPushConstant pc1 = make_pc(p_rect1, true);
+		RD::get_singleton()->draw_list_set_viewport(dl, Rect2(p_rect1));
+		RD::get_singleton()->draw_list_enable_scissor(dl, Rect2(p_rect1));
+		RD::get_singleton()->draw_list_set_push_constant(dl, &pc1, sizeof(CopyToDPPushConstant));
+		RD::get_singleton()->draw_list_draw(dl, true);
+
+		RD::get_singleton()->draw_list_end();
+	} else {
+		const Rect2i rects[2] = { p_rect0, p_rect1 };
+		for (int hi = 0; hi < 2; hi++) {
+			CopyToDPPushConstant pc = make_pc(rects[hi], hi == 1);
+			RD::DrawListID dl = RD::get_singleton()->draw_list_begin(p_dst_framebuffer, RD::DRAW_DEFAULT_ALL, Vector<Color>(), 1.0f, 0, rects[hi]);
+			RD::get_singleton()->draw_list_bind_render_pipeline(dl, pipe);
+			RD::get_singleton()->draw_list_bind_uniform_set(dl, uset, 0);
+			RD::get_singleton()->draw_list_bind_index_array(dl, quad_ia);
+			RD::get_singleton()->draw_list_set_push_constant(dl, &pc, sizeof(CopyToDPPushConstant));
+			RD::get_singleton()->draw_list_draw(dl, true);
+			RD::get_singleton()->draw_list_end();
+		}
+	}
 }
 
 void CopyEffects::copy_cubemap_to_octmap(RID p_source_rd_texture, RID p_dst_framebuffer, float p_border_size) {

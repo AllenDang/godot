@@ -23,11 +23,11 @@ void main() {
 		float end = slice_end(float(k + 1));
 		float step_tau = raw.a * (end - begin);
 		tau_froxel += step_tau;
-		float step_t = exp(-step_tau);
+		float step_t = exp2(-1.44269504 * step_tau);
 		radiance += t * (1.0 - step_t) * raw.rgb;
 		t *= step_t;
 		float tau = 0.0, log_tau;
-		if (v.fog.control.w > 0.0) {
+		if (v.fog.control.w > 0.0 && end > v.fog.density.w) {
 			height_fog_eval_tau(v.fog, origin, world_ray, end, false, tau, log_tau);
 		}
 		float tau_ratio = tau > 1e-6 ? clamp(tau_froxel / tau, 0.65 * v.volume.z, 1.35 * v.volume.z) : v.volume.z;

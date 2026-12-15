@@ -25,7 +25,7 @@ float scene_distance(vec2 uv, float z, vec3 eye) {
 	vec4 q = view.inv_projection * vec4(uv * 2.0 - 1.0, z, 1.0);
 	vec3 v = q.xyz / q.w;
 	if (view.drift.y <= 0.5) {
-		return min(80000.0, length(mat3(view.camera) * v));
+		return min(80000.0, length(v));
 	}
 	return min(80000.0, length(mat3(view.camera) * v + (view.camera[3].xyz - eye)));
 }

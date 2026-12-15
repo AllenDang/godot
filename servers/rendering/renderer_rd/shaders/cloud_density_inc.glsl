@@ -46,8 +46,8 @@ float shape(vec3 coord, float h, Deck deck) {
 }
 
 vec3 deck_coord(vec3 pos, out float h) {
-	float altitude = p.eye.y + pos.y + dot(pos.xz, pos.xz) / (2.0 * p.eye.w);
-	h = (altitude - p.shell.x) / p.shell.y;
+	float altitude = p.eye.y + pos.y + dot(pos.xz, pos.xz) * (0.5 / p.eye.w);
+	h = (altitude - p.shell.x) * (1.0 / p.shell.y);
 	pos.xz += p.eye.xz - p.wind.xy + h * p.wind.zw;
 	return vec3(pos.x, altitude, pos.z);
 }
@@ -100,15 +100,20 @@ float base_shape_only(vec3 pos, out Deck deck, out float h, out vec3 coord) {
 		deck.coverage = min(1.0, deck.coverage + sea * 0.22 * wave);
 	}
 #ifdef CLOUD_TERRAIN
-	vec2 world = (pos.xz + p.eye.xz) * 1000.0;
-	float ridge = ridge_height(world);
-	if (ridge > 0.0) {
-		float lift = smoothstep(-550.0, 250.0, ridge - 1000.0 * p.shell.x);
-		if (lift > 0.0) {
-			vec2 wind = p.wind.zw / max(length(p.wind.zw), 0.01);
-			float rise = ridge - ridge_height(world - wind * 320.0);
-			deck.bottom += lift * 0.14;
-			deck.coverage = min(1.0, deck.coverage + lift * (0.07 + 0.24 * smoothstep(0.0, 220.0, rise)));
+	float max_possible_ridge = max(
+			relief.rect.z > 0.0 ? (relief.heights.x + relief.heights.y) : 0.0,
+			relief.heights.w);
+	if (max_possible_ridge > 1000.0 * p.shell.x - 550.0) {
+		vec2 world = (pos.xz + p.eye.xz) * 1000.0;
+		float ridge = ridge_height(world);
+		if (ridge > 0.0) {
+			float lift = smoothstep(-550.0, 250.0, ridge - 1000.0 * p.shell.x);
+			if (lift > 0.0) {
+				vec2 wind = p.wind.zw / max(length(p.wind.zw), 0.01);
+				float rise = ridge - ridge_height(world - wind * 320.0);
+				deck.bottom += lift * 0.14;
+				deck.coverage = min(1.0, deck.coverage + lift * (0.07 + 0.24 * smoothstep(0.0, 220.0, rise)));
+			}
 		}
 	}
 #endif

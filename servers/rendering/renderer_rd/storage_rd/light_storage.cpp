@@ -259,9 +259,10 @@ void LightStorage::light_set_param(RID p_light, RSE::LightParam p_param, float p
 void LightStorage::light_set_shadow(RID p_light, bool p_enabled) {
 	Light *light = light_owner.get_or_null(p_light);
 	ERR_FAIL_NULL(light);
-	if (light->shadow != p_enabled) {
-		RendererUtilities::bump_gi_scene_mutation_epoch();
+	if (light->shadow == p_enabled) {
+		return;
 	}
+	RendererUtilities::bump_gi_scene_mutation_epoch();
 	light->shadow = p_enabled;
 
 	light->version++;
@@ -307,10 +308,10 @@ void LightStorage::light_set_negative(RID p_light, bool p_enable) {
 void LightStorage::light_set_cull_mask(RID p_light, uint32_t p_mask) {
 	Light *light = light_owner.get_or_null(p_light);
 	ERR_FAIL_NULL(light);
-
-	if (light->cull_mask != p_mask) {
-		RendererUtilities::bump_gi_scene_mutation_epoch();
+	if (light->cull_mask == p_mask) {
+		return;
 	}
+	RendererUtilities::bump_gi_scene_mutation_epoch();
 	light->cull_mask = p_mask;
 
 	light->version++;
@@ -330,6 +331,9 @@ void LightStorage::light_set_distance_fade(RID p_light, bool p_enabled, float p_
 void LightStorage::light_set_reverse_cull_face_mode(RID p_light, bool p_enabled) {
 	Light *light = light_owner.get_or_null(p_light);
 	ERR_FAIL_NULL(light);
+	if (light->reverse_cull == p_enabled) {
+		return;
+	}
 
 	light->reverse_cull = p_enabled;
 
@@ -340,6 +344,9 @@ void LightStorage::light_set_reverse_cull_face_mode(RID p_light, bool p_enabled)
 void LightStorage::light_set_shadow_caster_mask(RID p_light, uint32_t p_caster_mask) {
 	Light *light = light_owner.get_or_null(p_light);
 	ERR_FAIL_NULL(light);
+	if (light->shadow_caster_mask == p_caster_mask) {
+		return;
+	}
 
 	light->shadow_caster_mask = p_caster_mask;
 
@@ -357,10 +364,10 @@ uint32_t LightStorage::light_get_shadow_caster_mask(RID p_light) const {
 void LightStorage::light_set_bake_mode(RID p_light, RSE::LightBakeMode p_bake_mode) {
 	Light *light = light_owner.get_or_null(p_light);
 	ERR_FAIL_NULL(light);
-
-	if (light->bake_mode != p_bake_mode) {
-		RendererUtilities::bump_gi_scene_mutation_epoch();
+	if (light->bake_mode == p_bake_mode) {
+		return;
 	}
+	RendererUtilities::bump_gi_scene_mutation_epoch();
 	light->bake_mode = p_bake_mode;
 
 	light->version++;
@@ -370,6 +377,9 @@ void LightStorage::light_set_bake_mode(RID p_light, RSE::LightBakeMode p_bake_mo
 void LightStorage::light_set_max_sdfgi_cascade(RID p_light, uint32_t p_cascade) {
 	Light *light = light_owner.get_or_null(p_light);
 	ERR_FAIL_NULL(light);
+	if (light->max_sdfgi_cascade == p_cascade) {
+		return;
+	}
 
 	light->max_sdfgi_cascade = p_cascade;
 
@@ -380,6 +390,9 @@ void LightStorage::light_set_max_sdfgi_cascade(RID p_light, uint32_t p_cascade) 
 void LightStorage::light_omni_set_shadow_mode(RID p_light, RSE::LightOmniShadowMode p_mode) {
 	Light *light = light_owner.get_or_null(p_light);
 	ERR_FAIL_NULL(light);
+	if (light->omni_shadow_mode == p_mode) {
+		return;
+	}
 
 	light->omni_shadow_mode = p_mode;
 
@@ -403,6 +416,9 @@ RSE::LightOmniShadowMode LightStorage::light_omni_get_shadow_mode(RID p_light) {
 void LightStorage::light_directional_set_shadow_mode(RID p_light, RSE::LightDirectionalShadowMode p_mode) {
 	Light *light = light_owner.get_or_null(p_light);
 	ERR_FAIL_NULL(light);
+	if (light->directional_shadow_mode == p_mode) {
+		return;
+	}
 
 	light->directional_shadow_mode = p_mode;
 	light->version++;
@@ -412,6 +428,9 @@ void LightStorage::light_directional_set_shadow_mode(RID p_light, RSE::LightDire
 void LightStorage::light_directional_set_blend_splits(RID p_light, bool p_enable) {
 	Light *light = light_owner.get_or_null(p_light);
 	ERR_FAIL_NULL(light);
+	if (light->directional_blend_splits == p_enable) {
+		return;
+	}
 
 	light->directional_blend_splits = p_enable;
 	light->version++;
@@ -2416,13 +2435,56 @@ void LightStorage::_update_shadow_atlas(ShadowAtlas *shadow_atlas) {
 		tf.format = get_shadow_atlas_depth_format(shadow_atlas->use_16_bits);
 		tf.width = shadow_atlas->size;
 		tf.height = shadow_atlas->size;
-		tf.usage_bits = get_shadow_atlas_depth_usage_bits();
+		tf.usage_bits = get_shadow_atlas_depth_usage_bits() | RD::TEXTURE_USAGE_CAN_COPY_FROM_BIT | RD::TEXTURE_USAGE_CAN_COPY_TO_BIT;
 
 		shadow_atlas->depth = RD::get_singleton()->texture_create(tf, RD::TextureView());
 		Vector<RID> fb_tex;
 		fb_tex.push_back(shadow_atlas->depth);
 		shadow_atlas->fb = RD::get_singleton()->framebuffer_create(fb_tex);
 	}
+}
+
+RID LightStorage::shadow_atlas_ensure_static_depth(RID p_atlas) {
+	ShadowAtlas *shadow_atlas = shadow_atlas_owner.get_or_null(p_atlas);
+	ERR_FAIL_NULL_V(shadow_atlas, RID());
+	_update_shadow_atlas(shadow_atlas);
+	if (shadow_atlas->size > 0 && shadow_atlas->static_depth.is_null()) {
+		RD::TextureFormat tf;
+		tf.format = get_shadow_atlas_depth_format(shadow_atlas->use_16_bits);
+		tf.width = shadow_atlas->size;
+		tf.height = shadow_atlas->size;
+		tf.usage_bits = RD::TEXTURE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT | RD::TEXTURE_USAGE_CAN_COPY_FROM_BIT | RD::TEXTURE_USAGE_CAN_COPY_TO_BIT;
+		shadow_atlas->static_depth = RD::get_singleton()->texture_create(tf, RD::TextureView());
+	}
+	return shadow_atlas->static_depth;
+}
+
+bool LightStorage::shadow_atlas_static_cache_matches(RID p_atlas, RID p_light_instance, uint64_t p_static_version, float p_lod_mult) {
+	if (p_static_version == 0) {
+		return false;
+	}
+	ShadowAtlas *shadow_atlas = shadow_atlas_owner.get_or_null(p_atlas);
+	if (!shadow_atlas || shadow_atlas->static_depth.is_null() || !shadow_atlas->shadow_owners.has(p_light_instance)) {
+		return false;
+	}
+	uint32_t key = shadow_atlas->shadow_owners[p_light_instance];
+	uint32_t quadrant = (key >> QUADRANT_SHIFT) & 0x3;
+	uint32_t shadow = key & SHADOW_INDEX_MASK;
+	const ShadowAtlas::Quadrant::Shadow &sh = shadow_atlas->quadrants[quadrant].shadows[shadow];
+	return sh.static_version == p_static_version && Math::abs(sh.static_lod_mult - p_lod_mult) < 0.05f;
+}
+
+void LightStorage::shadow_atlas_static_cache_store(RID p_atlas, RID p_light_instance, uint64_t p_static_version, float p_lod_mult) {
+	ShadowAtlas *shadow_atlas = shadow_atlas_owner.get_or_null(p_atlas);
+	if (!shadow_atlas || !shadow_atlas->shadow_owners.has(p_light_instance)) {
+		return;
+	}
+	uint32_t key = shadow_atlas->shadow_owners[p_light_instance];
+	uint32_t quadrant = (key >> QUADRANT_SHIFT) & 0x3;
+	uint32_t shadow = key & SHADOW_INDEX_MASK;
+	ShadowAtlas::Quadrant::Shadow &sh = shadow_atlas->quadrants[quadrant].shadows.write[shadow];
+	sh.static_version = p_static_version;
+	sh.static_lod_mult = p_lod_mult;
 }
 
 void LightStorage::shadow_atlas_set_size(RID p_atlas, int p_size, bool p_16_bits) {
@@ -2439,6 +2501,10 @@ void LightStorage::shadow_atlas_set_size(RID p_atlas, int p_size, bool p_16_bits
 	if (shadow_atlas->depth.is_valid()) {
 		RD::get_singleton()->free_rid(shadow_atlas->depth);
 		shadow_atlas->depth = RID();
+	}
+	if (shadow_atlas->static_depth.is_valid()) {
+		RD::get_singleton()->free_rid(shadow_atlas->static_depth);
+		shadow_atlas->static_depth = RID();
 	}
 	for (int i = 0; i < 4; i++) {
 		//clear subdivisions
@@ -2733,10 +2799,12 @@ bool LightStorage::shadow_atlas_update_light(RID p_atlas, RID p_light_instance, 
 	if (found_shadow) {
 		if (old_quadrant != SHADOW_INVALID) {
 			shadow_atlas->quadrants[old_quadrant].shadows.write[old_shadow].version = 0;
+			shadow_atlas->quadrants[old_quadrant].shadows.write[old_shadow].static_version = 0;
 			shadow_atlas->quadrants[old_quadrant].shadows.write[old_shadow].owner = RID();
 
 			if (old_key & OMNI_LIGHT_FLAG) {
 				shadow_atlas->quadrants[old_quadrant].shadows.write[old_shadow + 1].version = 0;
+				shadow_atlas->quadrants[old_quadrant].shadows.write[old_shadow + 1].static_version = 0;
 				shadow_atlas->quadrants[old_quadrant].shadows.write[old_shadow + 1].owner = RID();
 			}
 		}
@@ -2750,6 +2818,7 @@ bool LightStorage::shadow_atlas_update_light(RID p_atlas, RID p_light_instance, 
 		sh->owner = p_light_instance;
 		sh->alloc_tick = tick;
 		sh->version = p_light_version;
+		sh->static_version = 0;
 
 		if (is_omni) {
 			new_key |= OMNI_LIGHT_FLAG;
@@ -2761,6 +2830,7 @@ bool LightStorage::shadow_atlas_update_light(RID p_atlas, RID p_light_instance, 
 			extra_sh->owner = p_light_instance;
 			extra_sh->alloc_tick = tick;
 			extra_sh->version = p_light_version;
+			extra_sh->static_version = 0;
 		}
 
 		li->shadow_atlases.insert(p_atlas);
@@ -2784,11 +2854,13 @@ void LightStorage::_shadow_atlas_invalidate_shadow(ShadowAtlas::Quadrant::Shadow
 			uint32_t omni_shadow_idx = p_shadow_idx + (s == (uint32_t)p_shadow_idx ? 1 : -1);
 			ShadowAtlas::Quadrant::Shadow *omni_shadow = &p_shadow_atlas->quadrants[p_quadrant].shadows.write[omni_shadow_idx];
 			omni_shadow->version = 0;
+			omni_shadow->static_version = 0;
 			omni_shadow->owner = RID();
 		}
 
 		p_shadow_atlas->shadow_owners.erase(p_shadow->owner);
 		p_shadow->version = 0;
+		p_shadow->static_version = 0;
 		p_shadow->owner = RID();
 		sli->shadow_atlases.erase(p_atlas);
 	}

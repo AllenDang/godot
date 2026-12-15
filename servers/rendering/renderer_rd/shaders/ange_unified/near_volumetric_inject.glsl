@@ -1,13 +1,14 @@
 #[compute]
 #version 450
 #VERSION_DEFINES
+#include "../half_inc.glsl"
 #include "../light_data_inc.glsl"
 #include "near_volumetric_view_inc.glsl"
 layout(set = 0, binding = 1, std140) uniform Sun {
 	DirectionalLightData light;
 }
 sun;
-layout(set = 0, binding = 2) uniform sampler2D csm;
+layout(set = 0, binding = 2) uniform sampler2DShadow csm;
 layout(set = 0, binding = 3) uniform sampler2D cloud_map;
 layout(set = 0, binding = 14) uniform sampler2D weather_probe;
 #define CLOUD_SAMPLE(uv) textureLod(cloud_map, uv, 0.0)
@@ -20,29 +21,30 @@ float sun_visibility(vec3 pos, vec3 world) {
 	if (v.screen.w < 1.0) {
 		return 1.0;
 	}
-	DirectionalLightData l = sun.light;
 	float visibility = 1.0;
 	float d = -pos.z;
-	if (l.shadow_opacity > 0.0 && d < l.shadow_split_offsets.w) {
-		mat4 matrix;
-		if (d < l.shadow_split_offsets.x) {
-			matrix = l.shadow_matrix1;
-		} else if (d < l.shadow_split_offsets.y) {
-			matrix = l.shadow_matrix2;
-		} else if (d < l.shadow_split_offsets.z) {
-			matrix = l.shadow_matrix3;
+	float sh_op = sun.light.shadow_opacity;
+	vec4 splits = sun.light.shadow_split_offsets;
+	if (sh_op > 0.0 && d < splits.w) {
+		vec4 p4 = vec4(pos, 1.0);
+		vec4 q;
+		if (d < splits.x) {
+			q = sun.light.shadow_matrix1 * p4;
+		} else if (d < splits.y) {
+			q = sun.light.shadow_matrix2 * p4;
+		} else if (d < splits.z) {
+			q = sun.light.shadow_matrix3 * p4;
 		} else {
-			matrix = l.shadow_matrix4;
+			q = sun.light.shadow_matrix4 * p4;
 		}
-		vec4 q = matrix * vec4(pos, 1);
 		vec3 uvz = q.xyz / q.w;
-		float angle = 6.2831853 * fract(dot(vec2(gl_GlobalInvocationID.xy), vec2(0.7548777, 0.5698403)) + v.wind_time.w * 0.618034);
-		vec2 delta = 0.65 * vec2(cos(angle), sin(angle)) / vec2(textureSize(csm, 0));
-		float a = step(textureLod(csm, uvz.xy - delta, 0.0).r, uvz.z + 0.0001);
-		float b = step(textureLod(csm, uvz.xy + delta, 0.0).r, uvz.z + 0.0001);
-		visibility = mix(1.0, 0.5 * (a + b), l.shadow_opacity);
+		float hw_pcf = textureLod(csm, vec3(uvz.xy, uvz.z + 0.0001), 0.0);
+		visibility = mix(1.0, hw_pcf, sh_op);
 	}
-	return visibility * unified_plate_transmittance(world, mat3(v.camera) * l.direction, v.cloud, v.cloud_origin);
+	if (visibility <= 0.001) {
+		return 0.0;
+	}
+	return visibility * unified_plate_transmittance(world, mat3(v.camera) * sun.light.direction, v.cloud, v.cloud_origin);
 }
 float ign(vec2 pixel) {
 	return fract(52.9829189 * fract(dot(pixel, vec2(0.06711056, 0.00583715))));
@@ -121,7 +123,7 @@ layout(set = 0, binding = 12, std430) readonly buffer Spots {
 spots;
 layout(set = 0, binding = 13) uniform sampler2DShadow local_shadows;
 layout(set = 0, binding = 15) uniform sampler2D blue_noise;
-shared vec4 neighborhood[128];
+shared hvec4 neighborhood[128];
 #define VOLUME_PCF (v.volume.y >= 64.0)
 #define LFV_OMNI_LIGHTS points.data
 #define LFV_SPOT_LIGHTS spots.data
@@ -163,18 +165,23 @@ vec3 local_lighting(uint tile, vec3 p, vec3 ray) {
 			if (r2 >= 1.0) {
 				continue;
 			}
-			float dist = max(sqrt(d2), 0.05);
+			float inv_dist = inversesqrt(max(d2, 0.0025));
+			float dist = d2 * inv_dist;
 			float fade = 1.0 - r2 * r2;
 			float latt = spot ? spots.data[id].attenuation : points.data[id].attenuation;
-			float attenuation = (fade * fade) * pow(dist, -latt);
-			vec3 dir = delta / dist;
+			float falloff = (latt == 2.0) ? (1.0 / max(d2, 0.0025)) : ((latt == 1.0) ? inv_dist : exp2(-latt * log2(dist)));
+			float attenuation = (fade * fade) * falloff;
+			vec3 dir = delta * inv_dist;
 			if (spot) {
 				float cone = dot(-dir, spots.data[id].direction);
 				float ca = spots.data[id].cone_angle;
 				if (cone <= ca) {
 					continue;
 				}
-				attenuation *= 1.0 - pow(max((1.0 - cone) / max(1.0 - ca, 1e-5), 0.0001), spots.data[id].cone_attenuation);
+				attenuation *= 1.0 - exp2(spots.data[id].cone_attenuation * log2(max((1.0 - cone) / max(1.0 - ca, 1e-5), 0.0001)));
+			}
+			if (attenuation <= 1e-4) {
+				continue;
 			}
 			vec3 lcol = spot ? spots.data[id].color : points.data[id].color;
 			result += lcol * (attenuation * vol_e * local_shadow_at(id, spot, p, inv_shadow_sz) * fog_dual_hg(dot(ray, dir), v.volume.w));
@@ -219,51 +226,57 @@ void main() {
 		}
 		density *= v.volume.z;
 	}
-	vec3 source = density > 0.0 ? v.fog.source.rgb : vec3(0.0);
-	uint tile = tile_index(uv);
-	if (v.screen.w > 0.0) {
-		source += sun.light.color * sun.light.energy * sun_visibility(p, world) * fog_dual_hg(dot(ray, sun.light.direction), v.volume.w);
-	}
-	if (v.settings.w > 0.0) {
-		for (int c = 0; c < 3; ++c) {
-			vec3 q = (world - v.cascade[c].xyz) * v.cascade[c].w;
-			if (v.cascade[c].w > 0.0 && all(greaterThanEqual(q, vec3(0.5))) && all(lessThan(q, vec3(31.5, 15.5, 31.5)))) {
-				float multiple_scatter = (1.0 + 0.35 * (1.0 - exp(-density * (b - a)))) / (4.0 * 3.14159265);
-				source += multiple_scatter * v.settings.w * textureLod(gi_l0, (q + vec3(0, 0, 32 * c)) / vec3(32, 16, 96), 0.0).rgb;
-				break;
+	vec3 source = vec3(0.0);
+	float noisy_density = 0.0;
+	if (density > 1e-6) {
+		source = v.fog.source.rgb;
+		uint tile = tile_index(uv);
+		if (v.screen.w > 0.0) {
+			source += sun.light.color * sun.light.energy * sun_visibility(p, world) * fog_dual_hg(dot(ray, sun.light.direction), v.volume.w);
+		}
+		if (v.settings.w > 0.0) {
+			for (int c = 0; c < 3; ++c) {
+				vec3 q = (world - v.cascade[c].xyz) * v.cascade[c].w;
+				if (v.cascade[c].w > 0.0 && all(greaterThanEqual(q, vec3(0.5))) && all(lessThan(q, vec3(31.5, 15.5, 31.5)))) {
+					float multiple_scatter = (1.0 + 0.35 * (1.0 - exp2(-1.44269504 * density * (b - a)))) / (4.0 * 3.14159265);
+					source += multiple_scatter * v.settings.w * textureLod(gi_l0, (q + vec3(0, 0, 32 * c)) / vec3(32, 16, 96), 0.0).rgb;
+					break;
+				}
 			}
 		}
-	}
-	source += local_lighting(tile, p, ray);
-	float noisy_density = 0.0;
-	if (density > 0.0) {
+		source += local_lighting(tile, p, ray);
 		vec3 wind = vec3(v.wind_time.x, 0, v.wind_time.y) * v.wind_time.z;
-		vec3 advected = (world - wind) / 24.0;
+		vec3 advected = (world - wind) * (1.0 / 24.0);
 		float noise = 0.7 * textureLod(erosion, advected, 0.0).r + 0.3 * textureLod(erosion, advected * 2.0, 0.0).r;
 		noisy_density = min(density * mix(0.65, 1.35, noise), 65000.0);
+		source += 0.006 * texelFetch(weather_probe, ivec2(0), 0).rgb;
 	}
-	source += 0.006 * texelFetch(weather_probe, ivec2(0), 0).rgb;
-	vec4 sample_value = vec4(min(source * v.settings.x, vec3(65000.0)), noisy_density);
+	hvec4 sample_value = hvec4(min(source * v.settings.x, vec3(65000.0)), noisy_density);
 	uint lane = gl_LocalInvocationIndex;
 	neighborhood[lane] = sample_value;
 	barrier();
 	if (any(greaterThanEqual(ivec3(gl_GlobalInvocationID), dim))) return;
-	if (v.settings.y < 1.0) {
+	if (v.settings.y < 1.0 && noisy_density > 0.0) {
 		vec4 clip = v.previous_vp * vec4(world, 1);
 		vec3 previous = (v.previous_view * vec4(world, 1)).xyz;
 		float depth = v.screen.z > 0.0 ? -previous.z : length(previous);
-		vec3 coord = vec3(clip.xy / clip.w * 0.5 + 0.5, clamp(log2(max(depth, 0.5) / 0.5) / log2(2.0 * v.volume.x), 0.0, 1.0));
+		vec3 coord = vec3(clip.xy / clip.w * 0.5 + 0.5, clamp(log2(max(depth, 0.5) * 2.0) / log2(2.0 * v.volume.x), 0.0, 1.0));
 		if (clip.w > 0.0 && previous.z < 0.0 && depth <= v.volume.x && all(greaterThanEqual(coord.xy, vec2(0))) && all(lessThanEqual(coord.xy, vec2(1)))) {
-			vec4 lo = sample_value, hi = sample_value;
+			hvec4 lo = sample_value, hi = sample_value;
 			for (uint j = 0u; j < 3u; ++j) {
 				uint bit = j == 0u ? 1u : (j == 1u ? 8u : 32u);
-				lo = min(lo, neighborhood[lane ^ bit]);
-				hi = max(hi, neighborhood[lane ^ bit]);
+				hvec4 nb = neighborhood[lane ^ bit];
+				if (nb.a > half(0.0)) {
+					lo = min(lo, nb);
+					hi = max(hi, nb);
+				} else {
+					lo.a = min(lo.a, nb.a);
+				}
 			}
-			vec4 old = textureLod(history_map, coord, 0);
-			sample_value = mix(clamp(old, lo, hi), sample_value, v.settings.y);
+			hvec4 old = hvec4(textureLod(history_map, coord, 0));
+			sample_value = mix(clamp(old, lo, hi), sample_value, half(v.settings.y));
 		}
 	}
-	imageStore(injection, id, sample_value);
+	imageStore(injection, id, vec4(sample_value));
 }
 #endif

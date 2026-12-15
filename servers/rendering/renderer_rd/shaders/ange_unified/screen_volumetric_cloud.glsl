@@ -118,7 +118,7 @@ void main() {
 		float mid = p.shell.x + p.shell.y * 0.5;
 		vec3 sun = incident(p.sun, mid) * solar;
 		vec3 moon = lunar_incident(mid, 1.0 - solar);
-		vec3 light = dot(sun,sun) >= dot(moon,moon) ? p.sun.xyz : p.moon.xyz;
+		vec3 light = dot(sun, sun) >= dot(moon, moon) ? p.sun.xyz : p.moon.xyz;
 		vec3 l_axis = normalize(cross(light, abs(light.y) > 0.95 ? vec3(1, 0, 0) : vec3(0, 1, 0)));
 		vec3 l_side = cross(light, l_axis);
 		vec3 ambient = cloud_ambient(ray);

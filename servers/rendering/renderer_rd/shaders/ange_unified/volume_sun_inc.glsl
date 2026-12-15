@@ -9,5 +9,9 @@ float lfv_sun_visibility(vec3 pos) {
 	else if (z < splits.z) q = LFV_SUN.shadow_matrix3 * p;
 	else q = LFV_SUN.shadow_matrix4 * p;
 	vec3 uvz = q.xyz / q.w;
+#ifdef LFV_SHADOW_COMPARE
+	return mix(1.0, LFV_SHADOW_COMPARE(uvz.xy, uvz.z + 0.0001), LFV_SUN.shadow_opacity);
+#else
 	return mix(1.0, step(LFV_SHADOW(uvz.xy), uvz.z + 0.0001), LFV_SUN.shadow_opacity);
+#endif
 }

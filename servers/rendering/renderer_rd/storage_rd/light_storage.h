@@ -410,6 +410,8 @@ private:
 				uint64_t version = 0;
 				uint64_t fog_version = 0; // used for fog
 				uint64_t alloc_tick = 0;
+				uint64_t static_version = 0;
+				float static_lod_mult = 0.0f;
 
 				Shadow() {}
 			};
@@ -426,6 +428,7 @@ private:
 		bool use_16_bits = true;
 
 		RID depth;
+		RID static_depth; // Lazily allocated static-caster depth cache for lights with animated casters.
 		RID fb; //for copying
 
 		HashMap<RID, uint32_t> shadow_owners;
@@ -1184,6 +1187,10 @@ public:
 		ERR_FAIL_NULL_V(atlas, RID());
 		return atlas->fb;
 	}
+
+	RID shadow_atlas_ensure_static_depth(RID p_atlas);
+	bool shadow_atlas_static_cache_matches(RID p_atlas, RID p_light_instance, uint64_t p_static_version, float p_lod_mult);
+	void shadow_atlas_static_cache_store(RID p_atlas, RID p_light_instance, uint64_t p_static_version, float p_lod_mult);
 
 	virtual void shadow_atlas_update(RID p_atlas) override;
 	static RD::DataFormat get_shadow_atlas_depth_format(bool p_16_bits);

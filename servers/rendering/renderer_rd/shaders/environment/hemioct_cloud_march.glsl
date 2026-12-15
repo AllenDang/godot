@@ -5,7 +5,7 @@
 
 #ifdef CLOUD_EROSION_CURL
 layout(local_size_x = 4, local_size_y = 4, local_size_z = 4) in;
-layout(rgba16f, set = 0, binding = 0) uniform writeonly image3D curl_out;
+layout(rgba8, set = 0, binding = 0) uniform writeonly image3D curl_out;
 layout(set = 0, binding = 1) uniform sampler3D erosion_src;
 void main() {
 	ivec3 id = ivec3(gl_GlobalInvocationID);
@@ -16,8 +16,9 @@ void main() {
 	vec3 dx = texelFetch(erosion_src, (id + ivec3(1, 0, 0)) & mask, 0).rgb - a;
 	vec3 dy = texelFetch(erosion_src, (id + ivec3(0, 1, 0)) & mask, 0).rgb - a;
 	vec3 dz = texelFetch(erosion_src, (id + ivec3(0, 0, 1)) & mask, 0).rgb - a;
+	// Finite-difference curl of [0,1] channels lies strictly in [-2, 2]; encode into [0, 1] RGBA8.
 	vec3 curl = vec3(dy.z - dz.y, dz.x - dx.z, dx.y - dy.x);
-	imageStore(curl_out, id, vec4(curl, a.r));
+	imageStore(curl_out, id, vec4(curl * 0.25 + 0.5, a.r));
 }
 #elif defined(CLOUD_NOISE) || defined(CLOUD_WEATHER)
 // Periods are powers of two. Wrap lattice indices, never the interpolation.
