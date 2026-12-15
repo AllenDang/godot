@@ -2166,6 +2166,39 @@ void RenderAngeUnified::_render_scene(RenderDataRD *p_render_data, const Color &
 	const bool forward_skip_ap_global = forward_ap_params.x <= 0.0f && forward_ap_params.y <= 0.0f && forward_ap_params.z <= 0.0f;
 	const bool forward_skip_hf_global = env_hf_data.options[1] <= 0.0f &&
 			(!env_hf_configured || env_hf_data.control[3] <= 0.0f || env_hf_data.control[0] <= 0.0f || env_hf_data.density[0] <= 0.0f);
+	bool sky_capture_simple = true;
+	if (is_environment(p_render_data->environment)) {
+		const RID sky_rid = environment_get_sky(p_render_data->environment);
+		float cap_data[4] = {};
+		float cap_fallback[4] = {};
+		if (sky.sky_get_capture_sampling(sky_rid, is_reflection_probe, cap_data, cap_fallback) && cap_data[0] != 0.0f) {
+			Basis old_corr, next_corr;
+			sky.sky_get_capture_orientation_corrections(sky_rid, environment_get_sky_orientation(p_render_data->environment), old_corr, next_corr);
+			const bool old_needs_xform = ((uint32_t(cap_data[3]) & 1u) != 0u) && !old_corr.is_equal_approx(Basis());
+			sky_capture_simple = (cap_data[1] == 0.0f) && (cap_data[2] > 0.0f) && !old_needs_xform;
+		}
+	}
+	{
+		// Pack 5 scene-global forward DCE flags into unused bits 1..5 of directional_soft_shadow_samples
+		// (pvsc_sample_inc only tests bit 0 == 0u; zero new constant_ids, zero per-instance PSO churn).
+		uint32_t dss_flags = (base_specialization.directional_soft_shadow_samples & 1u);
+		if (sky_capture_simple) {
+			dss_flags |= (1u << 1); // sc_sky_capture_simple()
+		}
+		if (!p_render_data->scene_data->cam_projection.is_orthogonal() && !is_reflection_probe && active_ubo_cpu.prev_camera_origin_ortho[3] <= 0.5f) {
+			dss_flags |= (1u << 2); // sc_camera_perspective()
+		}
+		if (uint32_t(active_ubo_cpu.gi_cascade_scroll_offset[0][2]) == 0u) {
+			dss_flags |= (1u << 3); // sc_no_gi_debug()
+		}
+		if (active_ubo_cpu.sdsm_active <= 0.5f) {
+			dss_flags |= (1u << 4); // sc_no_sdsm()
+		}
+		if (forward_ap_params.z <= 0.0f && env_hf_data.options[1] <= 0.0f) {
+			dss_flags |= (1u << 5); // sc_no_fog_debug()
+		}
+		base_specialization.directional_soft_shadow_samples = dss_flags;
+	}
 	const Vector3 forward_cam_pos = p_render_data->scene_data->cam_transform.origin;
 	const Vector3 forward_cam_scale = p_render_data->scene_data->cam_transform.basis.get_scale();
 	const bool forward_cam_metric_valid = !is_reflection_probe && !is_multiview &&
@@ -2539,13 +2572,10 @@ void RenderAngeUnified::_render_scene(RenderDataRD *p_render_data, const Color &
 			if (gi_disable_mask == 0u) {
 				tkey.view_features |= TILE_NO_DEBUG_DISABLED;
 			}
-			if (is_environment(p_render_data->environment)) {
-				float cap_data[4] = {};
-				float cap_fallback[4] = {};
-				if (sky.sky_get_capture_sampling(environment_get_sky(p_render_data->environment), false, cap_data, cap_fallback) && cap_data[0] != 0.0f) {
-					tkey.view_features |= TILE_SKY_CAPTURE_BLEND;
-				}
+			if (!sky_capture_simple) {
+				tkey.view_features |= TILE_SKY_CAPTURE_BLEND;
 			}
+			tile_spec.directional_soft_shadow_samples &= 1u;
 			tkey.spec_packed_0 = tile_spec.packed_0;
 			tkey.spec_packed_1 = tile_spec.packed_1;
 			tkey.spec_packed_2 = tile_spec.packed_2;
@@ -3927,7 +3957,7 @@ void RenderAngeUnified::_render_list_template(RenderingDevice::DrawListID p_draw
 						// the entire directional PSSM/PCSS shadow evaluation on instances beyond fade_to.
 						pipeline_specialization.tile_area_shadows = true;
 						pipeline_specialization.use_directional_soft_shadows = false;
-						pipeline_specialization.directional_soft_shadow_samples = 0;
+						pipeline_specialization.directional_soft_shadow_samples &= ~1u;
 						pipeline_specialization.directional_light_blend_splits = 0;
 						pipeline_specialization.at_most_two_shadow_cascades = false;
 					}
@@ -3974,7 +4004,16 @@ void RenderAngeUnified::_render_list_template(RenderingDevice::DrawListID p_draw
 		pipeline_key.framebuffer_format_id = p_framebuffer_format;
 		pipeline_key.wireframe = p_params->force_wireframe;
 		pipeline_key.render_pass = p_params->subpass;
-		pipeline_key.ubershader = 0;
+		// During brief sky-capture blend transitions (sc_sky_capture_simple == 0), COLOR_PASS_WORLD_REFLECTIONS
+		// keeps both sky-capture branches live alongside voxel raymarching, exceeding Adreno qglc's link cap on
+		// complex shaders; route those transient blend frames straight to the precompiled ubershader (zero link errors).
+		const bool world_refl_sky_blend = !disable_ubershaders &&
+				((pipeline_specialization.directional_soft_shadow_samples & (1u << 1)) == 0u) &&
+				(pipeline_key.version == SceneShaderAngeUnified::SHADER_VERSION_COLOR_PASS_WORLD_REFLECTIONS ||
+						pipeline_key.version == SceneShaderAngeUnified::SHADER_VERSION_LIGHTMAP_COLOR_PASS_WORLD_REFLECTIONS ||
+						pipeline_key.version == SceneShaderAngeUnified::SHADER_VERSION_COLOR_PASS_WORLD_REFLECTIONS_MULTIVIEW ||
+						pipeline_key.version == SceneShaderAngeUnified::SHADER_VERSION_LIGHTMAP_COLOR_PASS_WORLD_REFLECTIONS_MULTIVIEW);
+		pipeline_key.ubershader = world_refl_sky_blend ? 1 : 0;
 		if (p_pass_mode == PASS_MODE_DEPTH_PREPASS) {
 			pipeline_key.depth_prepass_mode = 1u;
 		} else if (p_pass_mode == PASS_MODE_COLOR) {
@@ -4953,7 +4992,7 @@ void RenderAngeUnified::_update_shader_quality_settings() {
 	SceneShaderAngeUnified::ShaderSpecialization specialization = {};
 	specialization.soft_shadow_samples = soft_shadow_samples_get();
 	specialization.penumbra_shadow_samples = penumbra_shadow_samples_get();
-	specialization.directional_soft_shadow_samples = directional_soft_shadow_samples_get();
+	specialization.directional_soft_shadow_samples = directional_soft_shadow_samples_get() > 0 ? 1u : 0u;
 	// Unused in ange_unified; bit 0 is repurposed per-draw for sc_skip_gi_cascade0().
 	specialization.directional_penumbra_shadow_samples = 0;
 	specialization.decal_use_mipmaps =

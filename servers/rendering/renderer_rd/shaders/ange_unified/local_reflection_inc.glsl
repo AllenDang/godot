@@ -70,12 +70,17 @@ vec3 ange_surface_radiance(ivec3 cell, int face, uvec2 material, vec3 hit, vec3 
 // Color and depth come from the same previous-camera footprint in the M1
 // pyramid. Use only matte world hits and retain current-frame radiance.
 vec3 ange_refine_surface_radiance(vec3 hit, vec3 normal, vec3 radiance) {
-	vec3 to_camera = ange_unified.prev_camera_origin_ortho.w > 0.5 ? -ange_unified.prev_view_depth_row.xyz : ange_unified.prev_camera_origin_ortho.xyz - hit;
+#ifdef ANGE_UNIFIED_FORWARD_SPEC_FLAGS
+	bool prev_ortho = !sc_camera_perspective() && ange_unified.prev_camera_origin_ortho.w > 0.5;
+#else
+	bool prev_ortho = ange_unified.prev_camera_origin_ortho.w > 0.5;
+#endif
+	vec3 to_camera = prev_ortho ? -ange_unified.prev_view_depth_row.xyz : ange_unified.prev_camera_origin_ortho.xyz - hit;
 	if (dot(normal, to_camera) <= 0.0) {
 		return radiance;
 	}
 	vec4 clip = ange_unified.prev_view_proj * vec4(hit, 1.0);
-	float z = (ange_unified.prev_camera_origin_ortho.w > 0.5) ? dot(ange_unified.prev_view_depth_row, vec4(hit, 1.0)) : clip.w;
+	float z = prev_ortho ? dot(ange_unified.prev_view_depth_row, vec4(hit, 1.0)) : clip.w;
 	if (clip.w <= 0.0 || clip.z <= 0.0 || clip.z >= clip.w || z <= 0.0) {
 		return radiance;
 	}

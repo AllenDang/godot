@@ -194,8 +194,38 @@ uint sc_penumbra_shadow_samples() {
 }
 
 uint sc_directional_soft_shadow_samples() {
-	return (sc_packed_1() >> 0) & 63U;
+	return sc_packed_1() & 1U;
 }
+
+#if !defined(ANGE_TILE_LIGHTING_PASS) && !defined(UBERSHADER)
+#define ANGE_UNIFIED_FORWARD_SPEC_FLAGS
+// Reuses unused bits 1..5 of directional_soft_shadow_samples (pvsc_sample_inc only tests bit 0)
+// for scene-global forward compile-time DCE flags (zero new constant_ids, UBERSHADER untouched):
+//   bit 1: sc_sky_capture_simple() — steady-state sky radiance (no dual-capture blend or xform)
+//   bit 2: sc_camera_perspective() — perspective camera (DCEs ortho inv_projection_matrix paths)
+//   bit 3: sc_no_gi_debug()        — gi_disable_mask == 0 (DCEs 7x ange_lighting_disabled checks)
+//   bit 4: sc_no_sdsm()            — sdsm_active == 0 (DCEs SDSM tile/tangent branch in PCSS)
+//   bit 5: sc_no_fog_debug()       — aerial/height fog debug overlays disabled
+bool sc_sky_capture_simple() {
+	return ((sc_packed_1() >> 1) & 1U) != 0;
+}
+
+bool sc_camera_perspective() {
+	return ((sc_packed_1() >> 2) & 1U) != 0;
+}
+
+bool sc_no_gi_debug() {
+	return ((sc_packed_1() >> 3) & 1U) != 0;
+}
+
+bool sc_no_sdsm() {
+	return ((sc_packed_1() >> 4) & 1U) != 0;
+}
+
+bool sc_no_fog_debug() {
+	return ((sc_packed_1() >> 5) & 1U) != 0;
+}
+#endif
 
 uint sc_directional_penumbra_shadow_samples() {
 	return (sc_packed_1() >> 6) & 63U;
@@ -613,11 +643,19 @@ bool ange_screen_gi_enabled() {
 }
 #else
 bool ange_lighting_disabled(uint mask) {
+#ifdef ANGE_UNIFIED_FORWARD_SPEC_FLAGS
+	return !sc_no_gi_debug() && ((uint(ange_unified.gi_cascade_scroll_offset[0].z) & mask) == mask);
+#else
 	return (uint(ange_unified.gi_cascade_scroll_offset[0].z) & mask) == mask;
+#endif
 }
 
 bool ange_sdsm_active() {
+#ifdef ANGE_UNIFIED_FORWARD_SPEC_FLAGS
+	return !sc_no_sdsm() && ange_unified.sdsm_active > 0.5;
+#else
 	return ange_unified.sdsm_active > 0.5;
+#endif
 }
 
 bool ange_world_gi_enabled() {

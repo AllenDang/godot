@@ -151,7 +151,11 @@ vec4 ange_sample_screen_gi_bilateral_clip(vec3 world_pos, vec4 clip, out vec4 be
 	if (!ange_screen_gi_enabled()) {
 		return neutral;
 	}
+#ifdef ANGE_UNIFIED_FORWARD_SPEC_FLAGS
+	float expected = (!sc_camera_perspective() && ange_unified.prev_camera_origin_ortho.w > 0.5) ? dot(ange_unified.prev_view_depth_row, vec4(world_pos, 1.0)) : clip.w;
+#else
 	float expected = (ange_unified.prev_camera_origin_ortho.w > 0.5) ? dot(ange_unified.prev_view_depth_row, vec4(world_pos, 1.0)) : clip.w;
+#endif
 	if (clip.w <= 0.0 || expected <= 0.0 || clip.z < 0.0 || clip.z > clip.w) {
 		return neutral;
 	}

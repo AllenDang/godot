@@ -239,15 +239,24 @@ void main() {
 			vec2 offset = axis_uv_pm * step_r;
 			int lod = clamp(int(floatBitsToUint(max(px_per_meter * step_r, 4.0)) >> 23u) - 129, 0, params.max_lod);
 			ivec4 msh = params.mip_size_hi[lod];
-			// Issue both independent depth reads unconditionally in one basic block so Adreno overlaps both TP requests.
+			// Issue both independent fetches unconditionally in one basic block so Adreno overlaps both TP requests.
+			// Under USE_DEPTH_GUIDE, surface_guide.xy already holds (packed_normal, floatBitsToUint(depth)) across
+			// every mip level, eliminating both the separate linear_depth pyramid working set and dependent normal fetches.
 			vec2 uv0 = uv + offset;
 			vec2 uv1 = uv - offset;
 			bool in0 = all(greaterThanEqual(uv0, vec2(0.0))) && all(lessThan(uv0, vec2(1.0)));
 			bool in1 = all(greaterThanEqual(uv1, vec2(0.0))) && all(lessThan(uv1, vec2(1.0)));
 			ivec2 q0 = clamp(ivec2(uv0 * vec2(msh.xy)), ivec2(0), msh.zw);
 			ivec2 q1 = clamp(ivec2(uv1 * vec2(msh.xy)), ivec2(0), msh.zw);
+#ifdef USE_DEPTH_GUIDE
+			uvec2 g0 = texelFetch(surface_guide, q0, lod).xy;
+			uvec2 g1 = texelFetch(surface_guide, q1, lod).xy;
+			float raw_z0 = uintBitsToFloat(g0.y);
+			float raw_z1 = uintBitsToFloat(g1.y);
+#else
 			float raw_z0 = texelFetch(linear_depth, q0, lod).r;
 			float raw_z1 = texelFetch(linear_depth, q1, lod).r;
+#endif
 			float z0 = in0 ? raw_z0 : SKY_DEPTH;
 			float z1 = in1 ? raw_z1 : SKY_DEPTH;
 			bool valid0 = z0 < SKY_DEPTH && abs(z0 - depth) < radius;
@@ -304,7 +313,7 @@ void main() {
 #ifndef AO_ONLY
 				if (new_bits != 0u && params.feedback_gain > 0.0) {
 #ifdef USE_DEPTH_GUIDE
-					hvec3 hit_n = unpack_guide_normal_h(texelFetch(surface_guide, q, lod).x);
+					hvec3 hit_n = unpack_guide_normal_h(side == 0 ? g0.x : g1.x);
 #else
 					hvec3 hit_n = hvec3(depth_normal(linear_depth, q, lod, hit));
 #endif

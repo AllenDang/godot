@@ -1672,17 +1672,34 @@ void main() {
 			native_height_fog = vec4(vec3(fog.rgb) * float(fog.a) / max(scene_data.emissive_exposure_normalization, 1e-8), 1.0 - float(fog.a));
 		}
 		native_height_fog = vec4(native_height_fog.rgb + native_height_fog.a * ap.rgb, native_height_fog.a * clamp(ap.a, 0.0, 1.0));
+#ifdef ANGE_UNIFIED_FORWARD_SPEC_FLAGS
+		if (!sc_no_fog_debug() && scene_data.aerial_perspective.z > 0.0) {
+#else
 		if (scene_data.aerial_perspective.z > 0.0) {
+#endif
 			native_height_fog = ap;
 		}
 		use_native_height_fog = true;
 	}
 #endif
 
+	uint decal_count = sc_decals(8);
+#ifdef ANGE_UNIFIED_FORWARD_SPEC_FLAGS
+	vec3 vertex_ddx = vec3(0.0);
+	vec3 vertex_ddy = vec3(0.0);
+#ifndef USE_VERTEX_LIGHTING
+	if (decal_count > 0u || sc_omni_lights(8) > 0u || sc_spot_lights(8) > 0u || sc_area_lights(8) > 0u) {
+#else
+	if (decal_count > 0u) {
+#endif
+		vertex_ddx = dFdx(vertex);
+		vertex_ddy = dFdy(vertex);
+	}
+#else
 	vec3 vertex_ddx = dFdx(vertex);
 	vec3 vertex_ddy = dFdy(vertex);
+#endif
 
-	uint decal_count = sc_decals(8);
 	if (decal_count > 0u) {
 		uvec2 decal_indices = instances.data[draw_call.instance_index].decals;
 		for (uint i = 0; i < decal_count; i++) {
@@ -2193,12 +2210,18 @@ void main() {
 #endif
 #endif
 #endif
-		float air_debug = scene_data.aerial_perspective.z > 0.0 ? scene_data.aerial_perspective.z : scene_data.height_fog.options.y;
-		if (air_debug == 1.0) {
-			out_color.rgb = hvec3(vec3(native_height_fog.a) / float(sc_luminance_multiplier()));
-		} else if (air_debug == 2.0) {
-			out_color.rgb = hvec3(native_height_fog.rgb / float(sc_luminance_multiplier()));
+#ifdef ANGE_UNIFIED_FORWARD_SPEC_FLAGS
+		if (!sc_no_fog_debug()) {
+#endif
+			float air_debug = scene_data.aerial_perspective.z > 0.0 ? scene_data.aerial_perspective.z : scene_data.height_fog.options.y;
+			if (air_debug == 1.0) {
+				out_color.rgb = hvec3(vec3(native_height_fog.a) / float(sc_luminance_multiplier()));
+			} else if (air_debug == 2.0) {
+				out_color.rgb = hvec3(native_height_fog.rgb / float(sc_luminance_multiplier()));
+			}
+#ifdef ANGE_UNIFIED_FORWARD_SPEC_FLAGS
 		}
+#endif
 	}
 #endif
 

@@ -11,6 +11,15 @@ vec4 sample_sky_radiance(vec3 direction, float layer, float lod) {
 		return textureLod(sampler2D(radiance_octmap, DEFAULT_SAMPLER_LINEAR_WITH_MIPMAPS_CLAMP), old_uv, lod);
 #endif
 	}
+#elif defined(ANGE_UNIFIED_FORWARD_SPEC_FLAGS)
+	if (sc_sky_capture_simple()) {
+		vec2 old_uv = vec3_to_oct_with_border(direction, border);
+#ifdef USE_RADIANCE_OCTMAP_ARRAY
+		return textureLod(sampler2DArray(radiance_octmap, DEFAULT_SAMPLER_LINEAR_WITH_MIPMAPS_CLAMP), vec3(old_uv, layer), lod);
+#else
+		return textureLod(sampler2D(radiance_octmap, DEFAULT_SAMPLER_LINEAR_WITH_MIPMAPS_CLAMP), old_uv, lod);
+#endif
+	}
 #endif
 	uint fogged_maps = uint(scene_data_block.data.sky_capture_data.w);
 	vec3 old_direction = (fogged_maps & 1u) != 0u ? scene_data_block.data.sky_capture_old_xform * direction : direction;
@@ -46,6 +55,16 @@ vec3 sample_sky_radiance_pair(vec3 direction, float layer_a, float layer_b, floa
 	bool need_b = blend > 0.0 && layer_b != layer_a;
 #ifdef ANGE_TILE_LIGHTING_PASS
 	if ((tile_view_features & TILE_SKY_CAPTURE_BLEND) == 0u) {
+		vec2 old_uv = vec3_to_oct_with_border(direction, border);
+		vec3 sa = textureLod(sampler2DArray(radiance_octmap, DEFAULT_SAMPLER_LINEAR_WITH_MIPMAPS_CLAMP), vec3(old_uv, layer_a), lod).rgb;
+		if (!need_b) {
+			return sa;
+		}
+		vec3 sb = textureLod(sampler2DArray(radiance_octmap, DEFAULT_SAMPLER_LINEAR_WITH_MIPMAPS_CLAMP), vec3(old_uv, layer_b), lod).rgb;
+		return mix(sa, sb, blend);
+	}
+#elif defined(ANGE_UNIFIED_FORWARD_SPEC_FLAGS)
+	if (sc_sky_capture_simple()) {
 		vec2 old_uv = vec3_to_oct_with_border(direction, border);
 		vec3 sa = textureLod(sampler2DArray(radiance_octmap, DEFAULT_SAMPLER_LINEAR_WITH_MIPMAPS_CLAMP), vec3(old_uv, layer_a), lod).rgb;
 		if (!need_b) {
@@ -116,7 +135,11 @@ vec4 native_ap_process(vec3 vertex) {
 	origin_view = scene_data.eye_offset[ViewIndex].xyz;
 #endif
 	vec2 uv = gl_FragCoord.xy * scene_data.screen_pixel_size;
+#ifdef ANGE_UNIFIED_FORWARD_SPEC_FLAGS
+	if (!sc_camera_perspective() && scene_data.height_fog_view.x > 0.0) {
+#else
 	if (scene_data.height_fog_view.x > 0.0) {
+#endif
 		vec2 ndc = uv * 2.0 - 1.0;
 		vec4 a = inv_projection_matrix * vec4(ndc, 1.0, 1.0);
 		vec4 b = inv_projection_matrix * vec4(ndc, 0.5, 1.0);
@@ -173,7 +196,11 @@ vec4 native_height_fog_process(vec3 vertex) {
 #ifdef USE_MULTIVIEW
 	origin_view = scene_data.eye_offset[ViewIndex].xyz;
 #endif
+#ifdef ANGE_UNIFIED_FORWARD_SPEC_FLAGS
+	if (!sc_camera_perspective() && scene_data.height_fog_view.x > 0.0) {
+#else
 	if (scene_data.height_fog_view.x > 0.0) {
+#endif
 		vec2 ndc = gl_FragCoord.xy * scene_data.screen_pixel_size * 2.0 - 1.0;
 		vec4 near_h = inv_projection_matrix * vec4(ndc, 1.0, 1.0);
 		vec4 far_h = inv_projection_matrix * vec4(ndc, 0.0, 1.0);
@@ -200,7 +227,11 @@ float native_height_fog_transmittance(vec3 vertex) {
 #ifdef USE_MULTIVIEW
 	origin_view = scene_data.eye_offset[ViewIndex].xyz;
 #endif
+#ifdef ANGE_UNIFIED_FORWARD_SPEC_FLAGS
+	if (!sc_camera_perspective() && scene_data.height_fog_view.x > 0.0) {
+#else
 	if (scene_data.height_fog_view.x > 0.0) {
+#endif
 		vec2 ndc = gl_FragCoord.xy * scene_data.screen_pixel_size * 2.0 - 1.0;
 		vec4 near_h = inv_projection_matrix * vec4(ndc, 1.0, 1.0);
 		vec4 far_h = inv_projection_matrix * vec4(ndc, 0.0, 1.0);
