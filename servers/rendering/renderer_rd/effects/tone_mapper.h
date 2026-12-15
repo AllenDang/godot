@@ -237,6 +237,8 @@ public:
 		float chromatic_aberration = 0, lens_distortion = 0;
 		float film_grain_intensity = 0, film_grain_size_px = 1.25f, film_grain_color_amount = 0.35f;
 		RID halation_tex, anamorphic_tex, lens_flare_tex;
+		bool anamorphic_premultiplied = false;
+		bool anamorphic_folded_into_flare = false;
 		RID dof_coc_tex;
 		bool force_opaque_alpha = false;
 		bool use_sep_trans = false;
@@ -247,7 +249,7 @@ public:
 		float sep_trans_far_z = 4000.0f;
 		RID sep_trans_color, sep_trans_modulate, sep_trans_depth;
 		bool needs_optical_textures() const {
-			return halation > 0 || anamorphic_ratio > 0 || lens_flare_intensity > 0;
+			return halation > 0 || anamorphic_ratio > 0 || lens_flare_intensity > 0 || anamorphic_premultiplied || anamorphic_folded_into_flare;
 		}
 		RID mean, narrow, wide, local_grid[2];
 		float local_highlight_contrast = 0.60f;

@@ -926,12 +926,15 @@ void CopyEffects::gaussian_glow_downsample_raster(RID p_source_rd_texture, RID p
 	ERR_FAIL_COND(shader.is_null());
 
 	// MODE_GLOW_GATHER integrates an arbitrary source extent into ceil(size / 4)
-	// cells. When both axes are exact multiples of 4 every cell is a whole 4x4
-	// block, so the shader can take a fast path that skips the per-texel partial
-	// coverage math entirely (bit-identical result, see blur_raster.glsl).
+	// cells. When both axes are multiples of 4 every cell is an exact 4x4 block;
+	// when only Y is a multiple of 4 (e.g. 3111x1944) every cell spans 4 exact rows.
 	uint32_t spec_constant = 0;
-	if (blur_mode != BLUR_MODE_GAUSSIAN_GLOW_DOWNSAMPLE && (p_size.x & 3) == 0 && (p_size.y & 3) == 0) {
-		spec_constant = 1; // constant_id 0: aligned_4x4.
+	if (blur_mode != BLUR_MODE_GAUSSIAN_GLOW_DOWNSAMPLE) {
+		if ((p_size.x & 3) == 0 && (p_size.y & 3) == 0) {
+			spec_constant = 1; // constant_id 0: aligned_4x4.
+		} else if ((p_size.y & 3) == 0 && p_size.x >= 16) {
+			spec_constant = 2; // constant_id 1: aligned_y_4.
+		}
 	}
 
 	RD::DrawListID draw_list = RD::get_singleton()->draw_list_begin(dest_framebuffer, RD::DRAW_IGNORE_COLOR_ALL);

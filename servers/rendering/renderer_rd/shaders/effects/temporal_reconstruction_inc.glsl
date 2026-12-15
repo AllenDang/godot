@@ -110,7 +110,7 @@ Geometry geometry_at(ivec2 p) {
 	g.roughness = 0.5;
 	g.guard = 1.0;
 #ifdef TSR
-	if (params.has_normals != 0u) {
+	if ((params.has_normals & 1u) != 0u) {
 		vec4 nr = texelFetch(normal_roughness, closest, 0);
 		if (nr.a > 0.0) {
 			vec2 f = nr.xy * 2.0 - 1.0;

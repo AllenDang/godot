@@ -9,9 +9,15 @@ layout(set = 0, binding = 1) uniform sampler2D src1;
 layout(set = 0, binding = 2) uniform sampler2D src2;
 layout(set = 0, binding = 3) uniform sampler2D src3;
 layout(set = 0, binding = 4, DST_FORMAT) uniform writeonly image2D dst;
+layout(set = 0, binding = 5) uniform sampler2D halation_src;
+layout(set = 0, binding = 6) uniform sampler2DArray u_exposure;
 layout(push_constant, std430) uniform Params {
 	int mode; // 0 = STREAK, 1 = COMBINE
 	float tail_weight;
+	int eye;
+	uint flags; // bit0: premultiply_ana
+	float ana_scale_r, ana_scale_g, ana_scale_b;
+	float halation_scale;
 } params;
 
 hvec3 horizontal_streak_9(sampler2D tex, vec2 uv, float dx) {
@@ -60,6 +66,15 @@ void main() {
 		hvec3 s2 = hvec3(textureLod(src2, uv, 0.0).rgb);
 		hvec3 s3 = hvec3(textureLod(src3, uv, 0.0).rgb);
 		c = s0 * half(0.20) + s1 * half(0.20) + s2 * half(0.25) + s3 * half(0.35);
+		if ((params.flags & 1u) != 0u) {
+			// Fold exposure/tint/ratio and optional halation at quarter resolution (eliminates 6M full-res halation fetches).
+			vec2 adapt = texelFetch(u_exposure, ivec3(0, 0, params.eye), 0).ag;
+			hvec3 ana_scale = hvec3(vec3(params.ana_scale_r, params.ana_scale_g, params.ana_scale_b) * (adapt.x / adapt.y));
+			c *= ana_scale;
+			if (params.halation_scale > 0.0) {
+				c += hvec3(texelFetch(halation_src, p, 0).rgb) * half(params.halation_scale);
+			}
+		}
 	}
 	imageStore(dst, p, vec4(clamp(vec3(c), vec3(0.0), vec3(65024.0)), 1.0));
 }

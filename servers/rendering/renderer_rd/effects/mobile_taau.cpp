@@ -148,11 +148,11 @@ public:
 	bool force_fragment;
 	TemporalKernels();
 	~TemporalKernels();
-	void draw(Pass mode, RID fb, RID set, const TemporalPush &push, Span<char> label, const Rect2i &p_region = Rect2i()) {
+	void draw(Pass mode, RID fb, RID set, const TemporalPush &push, Span<char> label, const Rect2i &p_region = Rect2i(), uint32_t p_spec = 0u) {
 		RD *rd = RD::get_singleton();
 		rd->draw_command_begin_label(label);
 		auto list = rd->draw_list_begin(fb, RD::DRAW_IGNORE_COLOR_ALL, Vector<Color>(), 1.0f, 0, p_region);
-		rd->draw_list_bind_render_pipeline(list, pipelines[mode].get_render_pipeline(RD::INVALID_ID, rd->framebuffer_get_format(fb)));
+		rd->draw_list_bind_render_pipeline(list, pipelines[mode].get_render_pipeline(RD::INVALID_ID, rd->framebuffer_get_format(fb), false, 0, p_spec));
 		rd->draw_list_bind_uniform_set(list, set, 0);
 		if (mode != TSR && mode != PUBLISH && mode != PUBLISH_DOF) {
 			rd->draw_list_set_push_constant(list, &push, sizeof(push));
@@ -266,7 +266,8 @@ public:
 				sample(5, f.normal_roughness.is_valid() ? f.normal_roughness : f.color),
 				sample(6, slice(depth_vel[write_index ^ 1])), sample(7, slice(history[write_index ^ 1]), true),
 				sample(8, f.previous_exposure));
-		kernels.draw(TemporalKernels::TSR, fb, set, {}, "TAAU v5 TSR FP16");
+		const uint32_t tsr_spec = (rb.get_effective_internal_size() == rb.get_target_size()) ? 1u : 0u;
+		kernels.draw(TemporalKernels::TSR, fb, set, {}, "TAAU v5 TSR FP16", Rect2i(), tsr_spec);
 		return history[write_index];
 	}
 };
@@ -538,10 +539,29 @@ void MobileTAAU::process(const Ref<RenderSceneBuffersRD> &rb, const RenderSceneD
 			}
 			f.reconstruction_uniforms = view->uniforms[eye];
 			ReconstructionUniforms u{};
+			const Projection inv_curr = f.projection.inverse();
+			const Projection inv_prev = f.previous_projection.inverse();
 			MaterialStorage::store_camera(reset ? Projection() : f.reprojection, u.reprojection);
-			MaterialStorage::store_camera(f.projection.inverse(), u.inverse_projection);
-			MaterialStorage::store_camera(f.previous_projection.inverse(), u.previous_inverse_projection);
+			MaterialStorage::store_camera(inv_curr, u.inverse_projection);
+			MaterialStorage::store_camera(inv_prev, u.previous_inverse_projection);
 			MaterialStorage::store_transform(scene.cam_transform, u.camera);
+			auto is_simple_persp = [](const Projection &m) {
+				return Math::abs(m.columns[0][1]) < 1e-7f && Math::abs(m.columns[0][2]) < 1e-7f && Math::abs(m.columns[0][3]) < 1e-7f &&
+						Math::abs(m.columns[1][0]) < 1e-7f && Math::abs(m.columns[1][2]) < 1e-7f && Math::abs(m.columns[1][3]) < 1e-7f &&
+						Math::abs(m.columns[2][0]) < 1e-7f && Math::abs(m.columns[2][1]) < 1e-7f;
+			};
+			auto proj_equal = [](const Projection &a, const Projection &b) {
+				for (int c = 0; c < 4; ++c) {
+					for (int r = 0; r < 4; ++r) {
+						if (a.columns[c][r] != b.columns[c][r]) {
+							return false;
+						}
+					}
+				}
+				return true;
+			};
+			const bool simple_persp = !f.orthogonal && is_simple_persp(inv_curr) && is_simple_persp(inv_prev);
+			const bool camera_stationary = !reset && scene.cam_transform == scene.prev_cam_transform && proj_equal(curr, prev);
 			for (int axis = 0; axis < 2; ++axis) {
 				u.target[axis] = dst[axis];
 				u.inverse_target[axis] = 1.0f / dst[axis];
@@ -552,7 +572,7 @@ void MobileTAAU::process(const Ref<RenderSceneBuffersRD> &rb, const RenderSceneD
 			u.reset = reset;
 			u.multiview = views > 1;
 			u.static_motion = f.static_motion;
-			u.has_normals = f.normal_roughness.is_valid();
+			u.has_normals = (f.normal_roughness.is_valid() ? 1u : 0u) | (simple_persp ? 2u : 0u) | (camera_stationary ? 4u : 0u);
 			u.sharpness = fx.sharpness;
 			u.orthogonal = f.orthogonal;
 			u.inv_internal_size[0] = 1.0f / float(MAX(max_src.x, 1));

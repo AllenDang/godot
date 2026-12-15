@@ -259,11 +259,15 @@ void ToneMapper::tonemapper_mobile(RID p_source_color, RID p_dst_framebuffer, co
 	tonemap_mobile.push_constant.threshold = p_settings.threshold;
 	tonemap_mobile.push_constant.knee = p_settings.knee;
 	tonemap_mobile.push_constant.cap = p_settings.cap;
+	const bool even_glow_x = (p_settings.texture_size.x & 3) == 0 && p_settings.texture_size.x == p_settings.dest_texture_size.x;
+	const bool even_glow_y = (p_settings.texture_size.y & 3) == 0 && p_settings.texture_size.y == p_settings.dest_texture_size.y;
 	tonemap_mobile.push_constant.optics = uint32_t(p_settings.mean.is_valid()) |
 			(uint32_t(p_settings.local_grid[0].is_valid()) << 1) | (uint32_t(p_settings.lens_dirt) << 2) |
 			(uint32_t(p_settings.working_acescg) << 3) | (uint32_t(p_settings.force_opaque_alpha) << 4) |
 			(uint32_t(p_settings.dof_coc_tex.is_valid()) << 5) | (uint32_t(p_settings.sep_trans_ortho) << 6) |
-			(uint32_t(p_settings.sep_trans_upscaled) << 7);
+			(uint32_t(p_settings.sep_trans_upscaled) << 7) | (uint32_t(even_glow_x) << 8) |
+			(uint32_t(even_glow_y) << 9) | (uint32_t(p_settings.anamorphic_premultiplied) << 10) |
+			(uint32_t(p_settings.anamorphic_folded_into_flare) << 11);
 	tonemap_mobile.push_constant.ray_scale[0] = p_settings.ray_scale.x;
 	tonemap_mobile.push_constant.ray_scale[1] = p_settings.ray_scale.y;
 	tonemap_mobile.push_constant.lut_interpolation = p_settings.get_lut_flags();

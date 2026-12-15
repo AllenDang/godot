@@ -116,16 +116,20 @@ void LensFlare::process(const Ref<RenderSceneBuffersRD> &rb, uint32_t eye, RID s
 		rd->compute_list_end();
 	};
 
+	const uint32_t views = rb->get_view_count();
 	const bool metering = settings.histogram_exposure.is_valid();
 	const bool use_analysis = analysis.is_valid();
 	const RID meter = metering ? settings.histogram_exposure : TextureStorage::get_singleton()->texture_rd_get_default(TextureStorage::DEFAULT_RD_TEXTURE_2D_ARRAY_WHITE);
+	const RID black = TextureStorage::get_singleton()->texture_rd_get_default(TextureStorage::DEFAULT_RD_TEXTURE_BLACK);
 	// The histogram stores RGBA32F. Linear filtering of that format is optional.
 	const RID nearest = MaterialStorage::get_singleton()->sampler_rd_get_default(RSE::CANVAS_ITEM_TEXTURE_FILTER_NEAREST, RSE::CANVAS_ITEM_TEXTURE_REPEAT_DISABLED);
 	auto sample_nearest = [&](int binding, RID tex) { return RD::Uniform(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, binding, { nearest, tex }); };
 	auto exposure = [&](int binding) { return RD::Uniform(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, binding, { nearest, meter }); };
 	const int layer = metering ? int(eye) : 0;
-	const float scale = settings.luminance_multiplier * (metering ? 1.0f : settings.exposure);
-	const float analysis_scale = metering ? 1.0f : settings.exposure;
+	const float base_exposure = metering ? 1.0f : settings.exposure;
+	const float scale = settings.luminance_multiplier * base_exposure;
+	const float analysis_scale = base_exposure;
+	bool halation_produced = false;
 	if (settings.halation > 0.0f) {
 		if (eye == 0) {
 			RENDER_TIMESTAMP("Optics: Halation");
@@ -145,7 +149,7 @@ void LensFlare::process(const Ref<RenderSceneBuffersRD> &rb, uint32_t eye, RID s
 			Params params{ mode, layer, (mode == EXTRACT && use_analysis) ? analysis_scale : scale, settings.halation_threshold, hflags, { 0u, 0u, 0u } };
 			dispatch(HALATION, dims, params, sample(0, src), sample(1, scatter.is_valid() ? scatter : src), exposure(2), image(3, dst));
 		};
-		// Unified 3-pass quarter/eighth halation pyramid (down from 8 passes & 5 half-res RGBA16F textures).
+		// Unified 3-pass quarter/eighth halation pyramid (compute avoids tiny-RT TBDR Tiler overhead).
 		RID core_q = texture(SNAME("halation_q"), quarter);
 		RID wide_e = texture(SNAME("halation_e"), eighth);
 		RID output = texture(SNAME("halation"), quarter);
@@ -153,8 +157,11 @@ void LensFlare::process(const Ref<RenderSceneBuffersRD> &rb, uint32_t eye, RID s
 		run(WIDE_H, eighth, core_q, wide_e);
 		run(COMBINE, quarter, core_q, output, wide_e);
 		settings.halation_tex = rb->get_texture(scope, SNAME("halation"));
+		halation_produced = true;
 	}
 
+	bool ana_premultiplied_this_frame = false;
+	bool halation_folded_into_ana = false;
 	if (settings.anamorphic_ratio > 0.0f && rb->has_texture(RB_SCOPE_GLOW, RB_TEX_GLOW_DOWN)) {
 		if (eye == 0) {
 			RENDER_TIMESTAMP("Optics: Anamorphic");
@@ -162,9 +169,13 @@ void LensFlare::process(const Ref<RenderSceneBuffersRD> &rb, uint32_t eye, RID s
 		struct Params {
 			int32_t mode; // 0 = STREAK, 1 = COMBINE
 			float tail_weight;
+			int32_t eye;
+			uint32_t flags; // bit0: premultiply_ana
+			float ana_scale_r, ana_scale_g, ana_scale_b;
+			float halation_scale;
 		};
-		static_assert(sizeof(Params) == 8);
-		// Reuse Glow Down mips 0..4 directly: 4 dispatches & 4 tiny R11G11B10F targets (down from 14 dispatches & 10 RGBA16F).
+		static_assert(sizeof(Params) == 32);
+		// Reuse Glow Down mips 0..4 directly: 4 compute dispatches & 4 tiny R11G11B10F targets.
 		const int glow_mips = MAX(1, int(rb->get_texture_format(RB_SCOPE_GLOW, RB_TEX_GLOW_DOWN).mipmaps));
 		auto glow_mip = [&](int m) {
 			return rb->get_texture_slice(RB_SCOPE_GLOW, RB_TEX_GLOW_DOWN, eye, MIN(m, glow_mips - 1));
@@ -181,18 +192,32 @@ void LensFlare::process(const Ref<RenderSceneBuffersRD> &rb, uint32_t eye, RID s
 		RID s2 = texture(SNAME("streak_2"), s2_dims);
 		RID s3 = texture(SNAME("streak_3"), s3_dims);
 		RID out = texture(SNAME("anamorphic"), quarter);
-		dispatch(ANAMORPHIC, s1_dims, Params{ 0, 0.0f }, sample(0, m1), sample(1, m1), sample(2, m1), sample(3, m1), image(4, s1));
-		dispatch(ANAMORPHIC, s2_dims, Params{ 0, 0.0f }, sample(0, m2), sample(1, m2), sample(2, m2), sample(3, m2), image(4, s2));
-		dispatch(ANAMORPHIC, s3_dims, Params{ 0, glow_mips >= 5 ? 0.5f : 0.0f }, sample(0, m3), sample(1, m4), sample(2, m3), sample(3, m3), image(4, s3));
-		dispatch(ANAMORPHIC, quarter, Params{ 1, 0.0f }, sample(0, m0), sample(1, s1), sample(2, s2), sample(3, s3), image(4, out));
+
+		const bool can_premul_ana = settings.use_glow && settings.mean.is_valid() && (settings.lens_dirt || settings.glow_map_strength <= 0.01f);
+		const bool want_fold_hal = can_premul_ana && halation_produced;
+		const bool want_fold_into_flare = can_premul_ana && !settings.lens_dirt && settings.lens_flare_intensity > 0.0f;
+		const bool premul_ana = want_fold_hal || want_fold_into_flare;
+		const float ana_mult = premul_ana ? (settings.anamorphic_ratio * settings.luminance_multiplier * base_exposure * settings.glow_intensity) : 0.0f;
+		RID hal_read = want_fold_hal ? rb->get_texture_slice(scope, SNAME("halation"), eye, 0) : black;
+
+		dispatch(ANAMORPHIC, s1_dims, Params{ 0, 0.0f, layer, 0u, 0.0f, 0.0f, 0.0f, 0.0f }, sample(0, m1), sample(1, m1), sample(2, m1), sample(3, m1), image(4, s1), sample_nearest(5, black), exposure(6));
+		dispatch(ANAMORPHIC, s2_dims, Params{ 0, 0.0f, layer, 0u, 0.0f, 0.0f, 0.0f, 0.0f }, sample(0, m2), sample(1, m2), sample(2, m2), sample(3, m2), image(4, s2), sample_nearest(5, black), exposure(6));
+		dispatch(ANAMORPHIC, s3_dims, Params{ 0, glow_mips >= 5 ? 0.5f : 0.0f, layer, 0u, 0.0f, 0.0f, 0.0f, 0.0f }, sample(0, m3), sample(1, m4), sample(2, m3), sample(3, m3), image(4, s3), sample_nearest(5, black), exposure(6));
+		dispatch(ANAMORPHIC, quarter, Params{ 1, 0.0f, layer, premul_ana ? 1u : 0u,
+				float(settings.anamorphic_tint.x) * ana_mult, float(settings.anamorphic_tint.y) * ana_mult, float(settings.anamorphic_tint.z) * ana_mult,
+				want_fold_hal ? settings.halation : 0.0f },
+				sample(0, m0), sample(1, s1), sample(2, s2), sample(3, s3), image(4, out), sample_nearest(5, hal_read), exposure(6));
 		settings.anamorphic_tex = rb->get_texture(scope, SNAME("anamorphic"));
+		ana_premultiplied_this_frame = premul_ana;
+		halation_folded_into_ana = want_fold_hal;
 	}
 
+	bool folded_into_flare = false;
+	bool folded_ana_into_flare = false;
 	if (settings.lens_flare_intensity > 0.0f) {
 		if (eye == 0) {
 			RENDER_TIMESTAMP("Optics: LensFlare");
 		}
-		const uint32_t views = rb->get_view_count();
 		if (!rb->has_custom_data(RB_SCOPE_FLARE_OCCLUSION)) {
 			Ref<FlareOcclusionView> data;
 			data.instantiate();
@@ -304,8 +329,11 @@ void LensFlare::process(const Ref<RenderSceneBuffersRD> &rb, uint32_t eye, RID s
 			dispatch(THRESHOLD, quarter, Extract{ layer, use_analysis ? analysis_scale : scale, settings.lens_flare_threshold, use_analysis ? 1u : 0u }, sample(0, use_analysis ? analysis : source), exposure(1), image(2, bright));
 		}
 		RID vis_read = settings.lens_flare_occlusion_enabled ? vis_curr : TextureStorage::get_singleton()->texture_rd_get_default(TextureStorage::DEFAULT_RD_TEXTURE_WHITE);
-		const bool fuse_halation = settings.halation > 0.0f && settings.lens_flare_intensity > 0.0f && !settings.lens_dirt && settings.halation_tex.is_valid();
-		RID halation_read = fuse_halation ? rb->get_texture_slice(scope, SNAME("halation"), eye, 0) : TextureStorage::get_singleton()->texture_rd_get_default(TextureStorage::DEFAULT_RD_TEXTURE_BLACK);
+		const bool fuse_ana_into_flare = !settings.lens_dirt && ana_premultiplied_this_frame;
+		const bool fuse_hal_into_flare = !settings.lens_dirt && !fuse_ana_into_flare && halation_produced;
+		RID add_read = fuse_ana_into_flare ? rb->get_texture_slice(scope, SNAME("anamorphic"), eye, 0) :
+											 (fuse_hal_into_flare ? rb->get_texture_slice(scope, SNAME("halation"), eye, 0) : black);
+		const float add_scale = fuse_ana_into_flare ? 1.0f : (fuse_hal_into_flare ? settings.halation : 0.0f);
 		RD::Uniform u_ghost_emitters(RD::UNIFORM_TYPE_UNIFORM_BUFFER, 2, view->uniforms[eye]);
 		auto run = [&](RID src, RID dst, int x, int y, float flare_scale = 1.0f, float halation_scale = 0.0f) {
 			Ghosts params{
@@ -314,16 +342,33 @@ void LensFlare::process(const Ref<RenderSceneBuffersRD> &rb, uint32_t eye, RID s
 				settings.aperture_blades, settings.lens_flare_occlusion_enabled ? 1u : 0u,
 				MAX(scale, 1e-4f), flare_scale, halation_scale, 0u, 0u, 0u
 			};
-			dispatch(GHOSTS, quarter, params, sample(0, src), image(1, dst), u_ghost_emitters, sample_nearest(3, vis_read), sample_nearest(4, halation_read));
+			dispatch(GHOSTS, quarter, params, sample(0, src), image(1, dst), u_ghost_emitters, sample_nearest(3, vis_read), sample_nearest(4, add_read));
 		};
 		run(bright, flare, 0, 0);
 		run(flare, bright, 1, 0);
-		run(bright, flare, 0, 1, fuse_halation ? settings.lens_flare_intensity : 1.0f, fuse_halation ? settings.halation : 0.0f);
+		run(bright, flare, 0, 1, (fuse_ana_into_flare || fuse_hal_into_flare) ? settings.lens_flare_intensity : 1.0f, add_scale);
 		settings.lens_flare_tex = rb->get_texture(scope, SNAME("flare"));
-		if (fuse_halation && eye + 1 == views) {
-			// Halation is already folded into lens_flare_tex with exact linear weights; skip full-res halation fetch in TonemapMobile.
-			settings.halation = 0.0f;
+		folded_into_flare = fuse_ana_into_flare || fuse_hal_into_flare;
+		folded_ana_into_flare = fuse_ana_into_flare;
+	}
+
+	if (eye + 1 == views) {
+		if (folded_into_flare) {
 			settings.lens_flare_intensity = 1.0f;
+			if (folded_ana_into_flare) {
+				settings.anamorphic_premultiplied = false;
+				settings.anamorphic_folded_into_flare = true;
+				if (halation_folded_into_ana) {
+					settings.halation = 0.0f;
+				}
+			} else {
+				settings.halation = 0.0f;
+			}
+		} else if (ana_premultiplied_this_frame) {
+			settings.anamorphic_premultiplied = true;
+			if (halation_folded_into_ana) {
+				settings.halation = 0.0f;
+			}
 		}
 	}
 }

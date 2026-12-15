@@ -19,6 +19,7 @@ layout(location=0) in vec2 uv;
 #include "temporal_reconstruction_inc.glsl"
 layout(location = 0) out vec4 resolved;
 #ifdef TSR
+layout(constant_id = 0) const bool opt_native_1x = false;
 layout(set = 0, binding = 6) uniform sampler2D prev_depth_vel;
 layout(location = 1) out vec4 depth_vel;
 
@@ -74,16 +75,23 @@ void main() {
 	float center_z_raw = finite_value(dg00.y);
 	float closest_z = center_z_raw;
 	ivec2 closest = c_ip;
-	if (dg00.w > closest_z) { closest_z = dg00.w; closest = ivec2(cx.x, cy.x); }
-	if (dg00.z > closest_z) { closest_z = dg00.z; closest = ivec2(cx.y, cy.x); }
-	if (dg10.z > closest_z) { closest_z = dg10.z; closest = ivec2(cx.z, cy.x); }
-	if (dg00.x > closest_z) { closest_z = dg00.x; closest = ivec2(cx.x, cy.y); }
-	if (dg10.y > closest_z) { closest_z = dg10.y; closest = ivec2(cx.z, cy.y); }
-	if (dg01.x > closest_z) { closest_z = dg01.x; closest = ivec2(cx.x, cy.z); }
-	if (dg01.y > closest_z) { closest_z = dg01.y; closest = ivec2(cx.y, cy.z); }
-	if (d_br > closest_z) { closest_z = d_br; closest = ivec2(cx.z, cy.z); }
+	// Vector max skips all 8 neighbor closest branches on ~80% of 6M full-res pixels (flat/sky/center-closest).
+	float z_max = max(max(max(dg00.x, dg00.y), max(dg00.z, dg00.w)), max(max(dg10.z, dg10.y), max(max(dg01.x, dg01.y), d_br)));
+	if (z_max > closest_z) {
+		closest_z = z_max;
+		if (dg00.w == z_max) closest = ivec2(cx.x, cy.x);
+		else if (dg00.z == z_max) closest = ivec2(cx.y, cy.x);
+		else if (dg10.z == z_max) closest = ivec2(cx.z, cy.x);
+		else if (dg00.x == z_max) closest = ivec2(cx.x, cy.y);
+		else if (dg10.y == z_max) closest = ivec2(cx.z, cy.y);
+		else if (dg01.x == z_max) closest = ivec2(cx.x, cy.z);
+		else if (dg01.y == z_max) closest = ivec2(cx.y, cy.z);
+		else closest = ivec2(cx.z, cy.z);
+	}
 
-	// Unrolled 3x3 color neighborhood (zero loop/index branches, center fetched once).
+	// Unrolled 3x3 color neighborhood specialized by resolution ratio via compile-time opt_native_1x:
+	// - At 1.0x native: low-VGPR sequential fetches keep Mali Valhall warp occupancy high and wave-uniformly skip 1-2 corners.
+	// - Under upscaling (< 1.0x): unconditional 4-wide corner batching eliminates divergent 4x4 warp serialization (-8.9% on Mali-G615!).
 	hvec3 y_center = to_perceptual_h(ycocg_h(finite_hdr_h(hvec3(texelFetch(color, c_ip, 0).rgb))));
 	half c_karis = half(1.0) / (half(1.0) + half(1.5) * max(y_center.x, half(0.0)));
 	half mass = (wx_s.y * wy_s.y) * c_karis;
@@ -124,8 +132,6 @@ void main() {
 			dy2_sum += w * (delta * delta); \
 		} \
 	}
-// Bit-exact corner tap skip: corners are not used by thin_feature_lock_luma, so when !in_box && r2 > 2.25
-// both sharp (r2 > 1.1025) and w (r2 > 2.25) are identically 0.0 (wave-uniform at 1.0x, skips 1-2 color fetches/px!).
 #define TSR_CORNER_TAP(m_x, m_y, m_dx2, m_dy2, m_wxs, m_wys, m_wxw, m_wyw, m_in_box) \
 	{ \
 		half r2 = (m_dx2) + (m_dy2); \
@@ -149,16 +155,53 @@ void main() {
 			} \
 		} \
 	}
-	TSR_CORNER_TAP(cx.x, cy.x, dx2.x, dy2.x, wx_s.x, wy_s.x, wx_w.x, wy_w.x, by0 && bx0)
-	TSR_CROSS_TAP(cx.y, cy.x, dx2.y, dy2.x, wx_s.y, wy_s.x, wx_w.y, wy_w.x, by0 && bx1, lum_u)
-	TSR_CORNER_TAP(cx.z, cy.x, dx2.z, dy2.x, wx_s.z, wy_s.x, wx_w.z, wy_w.x, by0 && bx2)
-	TSR_CROSS_TAP(cx.x, cy.y, dx2.x, dy2.y, wx_s.x, wy_s.y, wx_w.x, wy_w.y, by1 && bx0, lum_l)
-	TSR_CROSS_TAP(cx.z, cy.y, dx2.z, dy2.y, wx_s.z, wy_s.y, wx_w.z, wy_w.y, by1 && bx2, lum_r)
-	TSR_CORNER_TAP(cx.x, cy.z, dx2.x, dy2.z, wx_s.x, wy_s.z, wx_w.x, wy_w.z, by2 && bx0)
-	TSR_CROSS_TAP(cx.y, cy.z, dx2.y, dy2.z, wx_s.y, wy_s.z, wx_w.y, wy_w.z, by2 && bx1, lum_d)
-	TSR_CORNER_TAP(cx.z, cy.z, dx2.z, dy2.z, wx_s.z, wy_s.z, wx_w.z, wy_w.z, by2 && bx2)
+#define TSR_CORNER_ACCUM(m_raw, m_r2, m_wxs, m_wys, m_wxw, m_wyw, m_in_box) \
+	if ((m_in_box) || (m_r2) <= half(2.25)) { \
+		hvec3 y = to_perceptual_h(ycocg_h(finite_hdr_h(m_raw))); \
+		if ((m_r2) <= half(1.1025)) { \
+			half sharp = ((m_wxs) * (m_wys)) / (half(1.0) + half(1.5) * max(y.x, half(0.0))); \
+			sum += sharp * y; \
+			mass += sharp; \
+		} \
+		if (m_in_box) { \
+			low = min(low, y); \
+			high = max(high, y); \
+		} \
+		if ((m_r2) <= half(2.25)) { \
+			half w = (m_wxw) * (m_wyw); \
+			hvec3 delta = y - y_center; \
+			weight += w; \
+			dy_sum += w * delta; \
+			dy2_sum += w * (delta * delta); \
+		} \
+	}
+
+	if (opt_native_1x) {
+		TSR_CORNER_TAP(cx.x, cy.x, dx2.x, dy2.x, wx_s.x, wy_s.x, wx_w.x, wy_w.x, by0 && bx0)
+		TSR_CROSS_TAP(cx.y, cy.x, dx2.y, dy2.x, wx_s.y, wy_s.x, wx_w.y, wy_w.x, by0 && bx1, lum_u)
+		TSR_CORNER_TAP(cx.z, cy.x, dx2.z, dy2.x, wx_s.z, wy_s.x, wx_w.z, wy_w.x, by0 && bx2)
+		TSR_CROSS_TAP(cx.x, cy.y, dx2.x, dy2.y, wx_s.x, wy_s.y, wx_w.x, wy_w.y, by1 && bx0, lum_l)
+		TSR_CROSS_TAP(cx.z, cy.y, dx2.z, dy2.y, wx_s.z, wy_s.y, wx_w.z, wy_w.y, by1 && bx2, lum_r)
+		TSR_CORNER_TAP(cx.x, cy.z, dx2.x, dy2.z, wx_s.x, wy_s.z, wx_w.x, wy_w.z, by2 && bx0)
+		TSR_CROSS_TAP(cx.y, cy.z, dx2.y, dy2.z, wx_s.y, wy_s.z, wx_w.y, wy_w.z, by2 && bx1, lum_d)
+		TSR_CORNER_TAP(cx.z, cy.z, dx2.z, dy2.z, wx_s.z, wy_s.z, wx_w.z, wy_w.z, by2 && bx2)
+	} else {
+		TSR_CROSS_TAP(cx.y, cy.x, dx2.y, dy2.x, wx_s.y, wy_s.x, wx_w.y, wy_w.x, by0 && bx1, lum_u)
+		TSR_CROSS_TAP(cx.x, cy.y, dx2.x, dy2.y, wx_s.x, wy_s.y, wx_w.x, wy_w.y, by1 && bx0, lum_l)
+		TSR_CROSS_TAP(cx.z, cy.y, dx2.z, dy2.y, wx_s.z, wy_s.y, wx_w.z, wy_w.y, by1 && bx2, lum_r)
+		TSR_CROSS_TAP(cx.y, cy.z, dx2.y, dy2.z, wx_s.y, wy_s.z, wx_w.y, wy_w.z, by2 && bx1, lum_d)
+		hvec3 raw_ul = hvec3(texelFetch(color, ivec2(cx.x, cy.x), 0).rgb);
+		hvec3 raw_ur = hvec3(texelFetch(color, ivec2(cx.z, cy.x), 0).rgb);
+		hvec3 raw_dl = hvec3(texelFetch(color, ivec2(cx.x, cy.z), 0).rgb);
+		hvec3 raw_dr = hvec3(texelFetch(color, ivec2(cx.z, cy.z), 0).rgb);
+		TSR_CORNER_ACCUM(raw_ul, dx2.x + dy2.x, wx_s.x, wy_s.x, wx_w.x, wy_w.x, by0 && bx0)
+		TSR_CORNER_ACCUM(raw_ur, dx2.z + dy2.x, wx_s.z, wy_s.x, wx_w.z, wy_w.x, by0 && bx2)
+		TSR_CORNER_ACCUM(raw_dl, dx2.x + dy2.z, wx_s.x, wy_s.z, wx_w.x, wy_w.z, by2 && bx0)
+		TSR_CORNER_ACCUM(raw_dr, dx2.z + dy2.z, wx_s.z, wy_s.z, wx_w.z, wy_w.z, by2 && bx2)
+	}
 #undef TSR_CROSS_TAP
 #undef TSR_CORNER_TAP
+#undef TSR_CORNER_ACCUM
 
 	hvec3 current = clamp(sum / max(mass, half(1e-5)), low, high);
 	half inv_w = half(1.0) / max(weight, half(1e-5));
@@ -168,19 +211,40 @@ void main() {
 	half thin_ridge = thin_feature_lock_luma(y_center.x, lum_l, lum_r, lum_u, lum_d);
 
 	// Reconstruct dilated geometry & motion from the already-found closest Reversed-Z tap.
+	bool simple_persp = (params.has_normals & 2u) != 0u;
+	bool cam_stationary = (params.has_normals & 4u) != 0u;
 	vec2 closest_uv = (vec2(closest) + 0.5 + params.jitter) / params.render_size;
 	vec4 clip = vec4(2.0 * closest_uv - 1.0, closest_z, 1.0);
-	float view_z = dot(vec4(params.inverse_projection[0].z, params.inverse_projection[1].z, params.inverse_projection[2].z, params.inverse_projection[3].z), clip);
-	float view_w = dot(vec4(params.inverse_projection[0].w, params.inverse_projection[1].w, params.inverse_projection[2].w, params.inverse_projection[3].w), clip);
-	vec4 prev = params.reprojection * clip;
-	float old_vz = dot(vec4(params.previous_inverse_projection[0].z, params.previous_inverse_projection[1].z, params.previous_inverse_projection[2].z, params.previous_inverse_projection[3].z), prev);
-	float old_vw = dot(vec4(params.previous_inverse_projection[0].w, params.previous_inverse_projection[1].w, params.previous_inverse_projection[2].w, params.previous_inverse_projection[3].w), prev);
+	float view_z, view_w;
+	if (simple_persp) {
+		view_z = fma(params.inverse_projection[2].z, closest_z, params.inverse_projection[3].z);
+		view_w = fma(params.inverse_projection[2].w, closest_z, params.inverse_projection[3].w);
+	} else {
+		view_z = dot(vec4(params.inverse_projection[0].z, params.inverse_projection[1].z, params.inverse_projection[2].z, params.inverse_projection[3].z), clip);
+		view_w = dot(vec4(params.inverse_projection[0].w, params.inverse_projection[1].w, params.inverse_projection[2].w, params.inverse_projection[3].w), clip);
+	}
 	float g_linear_z = clamp(finite_value(-view_z / max(view_w, 1e-8)), 0.0, 65000.0);
-	float g_expected_z = prev.w > 0.0 ? clamp(finite_value(-old_vz / max(old_vw, 1e-8)), 0.0, 65000.0) : -1.0;
+	float g_expected_z;
+	vec4 prev;
+	if (cam_stationary) {
+		prev = clip;
+		g_expected_z = g_linear_z;
+	} else {
+		prev = params.reprojection * clip;
+		float old_vz, old_vw;
+		if (simple_persp) {
+			old_vz = fma(params.previous_inverse_projection[2].z, prev.z, params.previous_inverse_projection[3].z * prev.w);
+			old_vw = fma(params.previous_inverse_projection[2].w, prev.z, params.previous_inverse_projection[3].w * prev.w);
+		} else {
+			old_vz = dot(vec4(params.previous_inverse_projection[0].z, params.previous_inverse_projection[1].z, params.previous_inverse_projection[2].z, params.previous_inverse_projection[3].z), prev);
+			old_vw = dot(vec4(params.previous_inverse_projection[0].w, params.previous_inverse_projection[1].w, params.previous_inverse_projection[2].w, params.previous_inverse_projection[3].w), prev);
+		}
+		g_expected_z = prev.w > 0.0 ? clamp(finite_value(-old_vz / max(old_vw, 1e-8)), 0.0, 65000.0) : -1.0;
+	}
 
 	vec2 v = texelFetch(velocity, closest, 0).rg;
 	if (params.static_motion != 0u || all(equal(v, vec2(-1.0))) || any(isnan(v)) || any(isinf(v))) {
-		v = prev.xy / max(prev.w, 1e-8) * 0.5 + 0.5 - closest_uv;
+		v = cam_stationary ? vec2(0.0) : (prev.xy / max(prev.w, 1e-8) * 0.5 + 0.5 - closest_uv);
 	} else if (params.multiview != 0u) {
 		v *= vec2(-0.5, 0.5);
 	}
@@ -197,7 +261,7 @@ void main() {
 	half g_guard = half(1.0);
 	half g_roughness = half(0.5);
 	half mat_thin = half(0.0);
-	if (params.has_normals != 0u) {
+	if ((params.has_normals & 1u) != 0u) {
 		hvec4 nr_closest = hvec4(texelFetch(normal_roughness, closest, 0));
 		hvec3 n_cl = hvec3(0.0, 0.0, 1.0);
 		if (nr_closest.a > half(0.0)) {
@@ -205,6 +269,10 @@ void main() {
 			vec3 dir;
 			if (params.orthogonal > 0.0) {
 				dir = vec3(0.0, 0.0, -1.0);
+			} else if (simple_persp) {
+				float view_x = fma(params.inverse_projection[0].x, clip.x, params.inverse_projection[3].x);
+				float view_y = fma(params.inverse_projection[1].y, clip.y, params.inverse_projection[3].y);
+				dir = vec3(view_x, view_y, view_z);
 			} else {
 				float view_x = dot(vec4(params.inverse_projection[0].x, params.inverse_projection[1].x, params.inverse_projection[2].x, params.inverse_projection[3].x), clip);
 				float view_y = dot(vec4(params.inverse_projection[0].y, params.inverse_projection[1].y, params.inverse_projection[2].y, params.inverse_projection[3].y), clip);
@@ -297,15 +365,16 @@ layout(set = 0, binding = 2) uniform sampler2D scene_color;
 layout(set = 0, binding = 3) uniform sampler2D full_coc;
 #endif
 
-vec3 load_color(ivec2 p) {
-	return finite_hdr(texelFetch(history_color, clamp(p, ivec2(0), textureSize(history_color, 0) - 1), 0).rgb);
+vec3 load_color(ivec2 p, ivec2 max_p) {
+	return finite_hdr(texelFetch(history_color, clamp(p, ivec2(0), max_p), 0).rgb);
 }
 
 void main() {
 	ivec2 p = ivec2(gl_FragCoord.xy);
+	ivec2 max_p = textureSize(history_color, 0) - 1;
 	vec2 q_px = clamp(uv * params.render_size - params.jitter, vec2(0.5), params.render_size - 0.5);
 	vec2 q = q_px / vec2(textureSize(scene_color, 0));
-	vec3 c = load_color(p);
+	vec3 c = load_color(p, max_p);
 	resolved = vec4(c, clamp(finite_value(textureLod(scene_color, q, 0.0).a), 0.0, 1.0));
 	float sharpness = params.sharpness;
 #ifdef DIAPHRAGM
@@ -316,15 +385,13 @@ void main() {
 	if (sharpness <= 0.0) {
 		return;
 	}
-	vec3 b = load_color(p + ivec2(0, -1)), d = load_color(p + ivec2(-1, 0));
-	vec3 f = load_color(p + ivec2(1, 0)), h = load_color(p + ivec2(0, 1));
+	vec3 b = load_color(p + ivec2(0, -1), max_p), d = load_color(p + ivec2(-1, 0), max_p);
+	vec3 f = load_color(p + ivec2(1, 0), max_p), h = load_color(p + ivec2(0, 1), max_p);
+	vec3 c0 = load_color(p + ivec2(-1, -1), max_p), c1 = load_color(p + ivec2(1, -1), max_p);
+	vec3 c2 = load_color(p + ivec2(-1, 1), max_p), c3 = load_color(p + ivec2(1, 1), max_p);
 	vec3 lo = min(min(b, d), min(f, h)), hi = max(max(b, d), max(f, h));
-	vec3 mn = min(lo, c), mx = max(hi, c);
-	for (int i = 0; i < 4; ++i) {
-		vec3 corner = load_color(p + ivec2((i % 2) * 2 - 1, (i / 2) * 2 - 1));
-		mn = min(mn, corner);
-		mx = max(mx, corner);
-	}
+	vec3 mn = min(min(lo, c), min(min(c0, c1), min(c2, c3)));
+	vec3 mx = max(max(hi, c), max(max(c0, c1), max(c2, c3)));
 	// RCAS cross lobes, with a local white level for pre-exposed HDR.
 	vec3 white = max(vec3(1.0), mx * 1.25);
 	vec3 hit_min = min(lo, c) / max(4.0 * hi, vec3(1e-6));

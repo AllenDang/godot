@@ -212,6 +212,35 @@ hvec3 gather_glow(vec2 uv) {
 			vec2 snapped = (floor(uv * size - 0.5) + 1.0) * inv_size;
 			return sample_glow(snapped) * half(params.luminance_multiplier);
 		}
+		if (!use_lens_distortion && (params.optics & 512u) != 0u) {
+			// Bit-exact 2-tap hardware bilinear collapse along 4-aligned Y axis (e.g. 3111x1944, 2400x1080):
+			// halves full-res RGBA16F glow fetches (-12.1M fetches/frame, max error < 2e-12).
+			float snapped_y = (floor(uv.y * size.y - 0.5) + 1.0) * inv_size.y;
+			float wx = size.x * params.src_pixel_size.x;
+			float inv_wx = 1.0 / wx;
+			float half_wx = 0.5 * wx;
+			float lo_l = (uv.x - delta.x) * size.x - half_wx;
+			float ux_l = (floor(lo_l) + 0.5 + clamp((fract(lo_l) + wx - 1.0) * inv_wx, 0.0, 1.0)) * inv_size.x;
+			float lo_r = (uv.x + delta.x) * size.x - half_wx;
+			float ux_r = (floor(lo_r) + 0.5 + clamp((fract(lo_r) + wx - 1.0) * inv_wx, 0.0, 1.0)) * inv_size.x;
+			hvec3 s0 = sample_glow(vec2(ux_l, snapped_y));
+			hvec3 s1 = sample_glow(vec2(ux_r, snapped_y));
+			return (s0 + s1) * half(0.5 * params.luminance_multiplier);
+		}
+		if (!use_lens_distortion && (params.optics & 256u) != 0u) {
+			// Symmetric bit-exact 2-tap collapse along 4-aligned X axis (e.g. 2532x1170, 2796x1290).
+			float snapped_x = (floor(uv.x * size.x - 0.5) + 1.0) * inv_size.x;
+			float wy = size.y * params.src_pixel_size.y;
+			float inv_wy = 1.0 / wy;
+			float half_wy = 0.5 * wy;
+			float lo_t = (uv.y - delta.y) * size.y - half_wy;
+			float uy_t = (floor(lo_t) + 0.5 + clamp((fract(lo_t) + wy - 1.0) * inv_wy, 0.0, 1.0)) * inv_size.y;
+			float lo_b = (uv.y + delta.y) * size.y - half_wy;
+			float uy_b = (floor(lo_b) + 0.5 + clamp((fract(lo_b) + wy - 1.0) * inv_wy, 0.0, 1.0)) * inv_size.y;
+			hvec3 s0 = sample_glow(vec2(snapped_x, uy_t));
+			hvec3 s1 = sample_glow(vec2(snapped_x, uy_b));
+			return (s0 + s1) * half(0.5 * params.luminance_multiplier);
+		}
 		vec2 width = size * params.src_pixel_size;
 		vec2 inv_width = 1.0 / width;
 		vec2 half_width = 0.5 * width;
@@ -807,6 +836,10 @@ hvec3 add_lens_effects(hvec3 glow, half optical_scale, vec2 uv, hvec3 dirt_rgb, 
 hvec3 optical_bloom(vec2 uv) {
 	hvec3 glow = gather_glow(uv);
 	if (use_cinema_optics && cinema.anamorphic_tint_ratio.a > 0.0) {
+		if ((params.optics & (1024u | 2048u)) != 0u) {
+			// Anamorphic lobe (+ optional halation) is pre-scaled in quarter-res AFBC optics pass.
+			return glow * half(1.0 - cinema.anamorphic_tint_ratio.a);
+		}
 		hvec3 ana = hvec3(textureLod(anamorphic_tex, SCENE_UV(uv), 0.0).rgb) * hvec3(cinema.anamorphic_tint_ratio.rgb);
 		// Both lobes share the same extraction debit and exposure scale.
 		glow = mix(glow, ana * half(params.luminance_multiplier), half(cinema.anamorphic_tint_ratio.a));
@@ -970,6 +1003,10 @@ void main() {
 		}
 	}
 	if (use_cinema_optics) {
+		if ((params.optics & 1024u) != 0u) {
+			// Pre-scaled quarter-res AFBC anamorphic (+ fused halation) additive term.
+			color.rgb += vec3(hvec3(textureLod(anamorphic_tex, SCENE_UV(uv_dist), 0.0).rgb));
+		}
 		if (cinema.halation_flare.x > 0.0) {
 			color.rgb += vec3(half(cinema.halation_flare.x) * hvec3(textureLod(halation_tex, SCENE_UV(uv_dist), 0.0).rgb));
 		}

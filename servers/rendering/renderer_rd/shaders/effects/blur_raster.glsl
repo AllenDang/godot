@@ -175,6 +175,9 @@ hvec3 tent9(sampler2D tex, vec2 uv) {
 // Set when both source axes are exact multiples of 4, so every destination cell
 // covers a full 4x4 block of source texels.
 layout(constant_id = 0) const bool aligned_4x4 = false;
+// Set when source Y is an exact multiple of 4 and source X >= 16, so every cell spans
+// 4 exact integer rows (sy == 1) and 4 or 5 columns (nx in {4, 5}).
+layout(constant_id = 1) const bool aligned_y_4 = false;
 hvec3 scatter_source_fast_h(hvec3 c, half t, half t_minus_k, half two_k, half inv_4k, hvec3 cap) {
 	half peak = max(c.r, max(c.g, c.b));
 	if (t > half(0.0)) {
@@ -253,35 +256,38 @@ void main() {
 	vec2 extent;
 	if (aligned_4x4) {
 		// Both source axes are exact multiples of 4, so count == size / 4 and
-		// extent == 4 exactly: iterate the four 2x2 quadrants directly in FP16 with 4x fewer log2 SFU calls.
+		// extent == 4 exactly: batch each 2x2 quadrant's 4 fetches upfront for Valhall T-pipe ILP.
 		extent = vec2(4.0);
 		ivec2 base = cell * 4;
 		hvec3 g4 = hvec3(0.0);
 		hvec3 sel_h = hvec3(0.0);
 		for (int qy = 0; qy < 2; ++qy) {
 			for (int qx = 0; qx < 2; ++qx) {
-				hvec3 q_sum = hvec3(0.0);
-				// Product of 4 clamped luminances lies in [2^-96, ~1.8e19]: exact normal FP32 -> 4x fewer log2() SFU calls.
-				float q_luma_prod = 1.0;
-				for (int ly = 0; ly < 2; ++ly) {
-					int y = qy * 2 + ly;
-					for (int lx = 0; lx < 2; ++lx) {
-						int x = qx * 2 + lx;
-						vec3 c_f = texelFetch(source_color, base + ivec2(x, y), 0).rgb * scale;
-						q_luma_prod *= max(dot(c_f, luma_weights), exp2(-24.0));
-						hvec3 c = hvec3(clamp(c_f, vec3(0.0), vec3(65024.0)));
-						q_sum += c;
+				ivec2 qb = base + ivec2(qx * 2, qy * 2);
+				vec3 f00 = texelFetch(source_color, qb, 0).rgb * scale;
+				vec3 f10 = texelFetch(source_color, qb + ivec2(1, 0), 0).rgb * scale;
+				vec3 f01 = texelFetch(source_color, qb + ivec2(0, 1), 0).rgb * scale;
+				vec3 f11 = texelFetch(source_color, qb + ivec2(1, 1), 0).rgb * scale;
+				// Product of 4 clamped luminances lies in [2^-96, ~1e36]: exact normal FP32 -> 4x fewer log2() SFU calls.
+				float q_luma_prod = clamp(dot(f00, luma_weights), exp2(-24.0), 1e9) *
+						clamp(dot(f10, luma_weights), exp2(-24.0), 1e9) *
+						clamp(dot(f01, luma_weights), exp2(-24.0), 1e9) *
+						clamp(dot(f11, luma_weights), exp2(-24.0), 1e9);
+				log_sum += log2(q_luma_prod);
+				hvec3 c00 = hvec3(clamp(f00, vec3(0.0), vec3(65024.0)));
+				hvec3 c10 = hvec3(clamp(f10, vec3(0.0), vec3(65024.0)));
+				hvec3 c01 = hvec3(clamp(f01, vec3(0.0), vec3(65024.0)));
+				hvec3 c11 = hvec3(clamp(f11, vec3(0.0), vec3(65024.0)));
+				hvec3 q_sum = (c00 + c10) + (c01 + c11);
 #ifdef PHYSICAL
-						sel_h += scatter_source_fast_h(c, sc_t, sc_t_minus_k, sc_two_k, sc_inv_4k, sc_cap);
+				sel_h += scatter_source_fast_h(c00, sc_t, sc_t_minus_k, sc_two_k, sc_inv_4k, sc_cap) +
+						scatter_source_fast_h(c10, sc_t, sc_t_minus_k, sc_two_k, sc_inv_4k, sc_cap) +
+						scatter_source_fast_h(c01, sc_t, sc_t_minus_k, sc_two_k, sc_inv_4k, sc_cap) +
+						scatter_source_fast_h(c11, sc_t, sc_t_minus_k, sc_two_k, sc_inv_4k, sc_cap);
 #endif
 #ifndef METER_ONLY
-						if (lx != qx && ly != qy) {
-							g4 += c;
-						}
+				g4 += (qy == 0) ? ((qx == 0) ? c11 : c01) : ((qx == 0) ? c10 : c00);
 #endif
-					}
-				}
-				log_sum += log2(q_luma_prod);
 				vec3 q_sum_f = vec3(q_sum);
 				footprint += q_sum_f;
 #ifndef METER_ONLY
@@ -299,6 +305,119 @@ void main() {
 		selected = vec3(sel_h);
 #endif
 #ifndef METER_ONLY
+		groups[4] = vec3(g4);
+#endif
+	} else if (aligned_y_4) {
+		// Exact Y-4-aligned fast path (e.g. 3111x1944, 2400x1080): 4 integer rows (sy == 1, constant quadrant weights),
+		// 4-wide upfront row fetches for full cacheline T-pipe burst, and 4-5 column-product log2() calls (down from 12).
+		int size_x = textureSize(source_color, 0).x;
+		int count_x = (size_x + 3) / 4;
+		float ext_x = float(size_x) / float(count_x);
+		extent = vec2(ext_x, 4.0);
+		float lo_x = float(cell.x * size_x) / float(count_x);
+		float hi_x = float((cell.x + 1) * size_x) / float(count_x);
+		float mid_x = (hi_x + lo_x) * 0.5;
+		float cen_lo_x = mid_x - ext_x * 0.25;
+		float cen_hi_x = mid_x + ext_x * 0.25;
+		int x0 = int(lo_x);
+		int x1 = int(ceil(hi_x));
+		int nx = min(x1 - x0, 5);
+		int y0 = cell.y * 4;
+		float sx_arr[5];
+		half sx_h[5];
+#ifndef METER_ONLY
+		half lx_h[5], hx_h[5], cx_h[5];
+#endif
+		for (int ix = 0; ix < nx; ++ix) {
+			float xf = float(x0 + ix);
+			float ax = max(lo_x, xf);
+			float bx = min(hi_x, xf + 1.0);
+			float sx = bx - ax;
+			sx_arr[ix] = sx;
+			sx_h[ix] = half(sx);
+#ifndef METER_ONLY
+			float lx = clamp(mid_x - ax, 0.0, sx);
+			lx_h[ix] = half(lx);
+			hx_h[ix] = half(sx - lx);
+			cx_h[ix] = half(max(min(bx, cen_hi_x) - max(ax, cen_lo_x), 0.0));
+#endif
+		}
+		float prod0 = 1.0, prod1 = 1.0, prod2 = 1.0, prod3 = 1.0, prod4 = 1.0;
+		hvec3 foot_h = hvec3(0.0);
+#ifdef PHYSICAL
+		hvec3 sel_h = hvec3(0.0);
+#endif
+#ifndef METER_ONLY
+		hvec3 g0 = hvec3(0.0), g1 = hvec3(0.0), g2 = hvec3(0.0), g3 = hvec3(0.0), g4 = hvec3(0.0);
+#endif
+		for (int ry = 0; ry < 4; ++ry) {
+			int y = y0 + ry;
+			vec3 f0 = texelFetch(source_color, ivec2(x0, y), 0).rgb * scale;
+			vec3 f1 = texelFetch(source_color, ivec2(x0 + 1, y), 0).rgb * scale;
+			vec3 f2 = texelFetch(source_color, ivec2(x0 + 2, y), 0).rgb * scale;
+			vec3 f3 = texelFetch(source_color, ivec2(x0 + 3, y), 0).rgb * scale;
+			prod0 *= clamp(dot(f0, luma_weights), exp2(-24.0), 1e9);
+			prod1 *= clamp(dot(f1, luma_weights), exp2(-24.0), 1e9);
+			prod2 *= clamp(dot(f2, luma_weights), exp2(-24.0), 1e9);
+			prod3 *= clamp(dot(f3, luma_weights), exp2(-24.0), 1e9);
+			hvec3 c0 = hvec3(clamp(f0, vec3(0.0), vec3(65024.0)));
+			hvec3 c1 = hvec3(clamp(f1, vec3(0.0), vec3(65024.0)));
+			hvec3 c2 = hvec3(clamp(f2, vec3(0.0), vec3(65024.0)));
+			hvec3 c3 = hvec3(clamp(f3, vec3(0.0), vec3(65024.0)));
+			hvec3 row_foot = c0 * sx_h[0] + c1 * sx_h[1] + c2 * sx_h[2] + c3 * sx_h[3];
+#ifdef PHYSICAL
+			hvec3 row_sel = scatter_source_fast_h(c0, sc_t, sc_t_minus_k, sc_two_k, sc_inv_4k, sc_cap) * sx_h[0] +
+					scatter_source_fast_h(c1, sc_t, sc_t_minus_k, sc_two_k, sc_inv_4k, sc_cap) * sx_h[1] +
+					scatter_source_fast_h(c2, sc_t, sc_t_minus_k, sc_two_k, sc_inv_4k, sc_cap) * sx_h[2] +
+					scatter_source_fast_h(c3, sc_t, sc_t_minus_k, sc_two_k, sc_inv_4k, sc_cap) * sx_h[3];
+#endif
+#ifndef METER_ONLY
+			hvec3 row_lo = c0 * lx_h[0] + c1 * lx_h[1] + c2 * lx_h[2] + c3 * lx_h[3];
+			hvec3 row_hi = c0 * hx_h[0] + c1 * hx_h[1] + c2 * hx_h[2] + c3 * hx_h[3];
+			hvec3 row_cen = c0 * cx_h[0] + c1 * cx_h[1] + c2 * cx_h[2] + c3 * cx_h[3];
+#endif
+			if (nx == 5) {
+				vec3 f4 = texelFetch(source_color, ivec2(x0 + 4, y), 0).rgb * scale;
+				prod4 *= clamp(dot(f4, luma_weights), exp2(-24.0), 1e9);
+				hvec3 c4 = hvec3(clamp(f4, vec3(0.0), vec3(65024.0)));
+				row_foot += c4 * sx_h[4];
+#ifdef PHYSICAL
+				row_sel += scatter_source_fast_h(c4, sc_t, sc_t_minus_k, sc_two_k, sc_inv_4k, sc_cap) * sx_h[4];
+#endif
+#ifndef METER_ONLY
+				row_lo += c4 * lx_h[4];
+				row_hi += c4 * hx_h[4];
+				row_cen += c4 * cx_h[4];
+#endif
+			}
+			foot_h += row_foot;
+#ifdef PHYSICAL
+			sel_h += row_sel;
+#endif
+#ifndef METER_ONLY
+			if (ry < 2) {
+				g0 += row_lo;
+				g1 += row_hi;
+			} else {
+				g2 += row_lo;
+				g3 += row_hi;
+			}
+			if (ry == 1 || ry == 2) {
+				g4 += row_cen;
+			}
+#endif
+		}
+		log_sum = sx_arr[0] * log2(prod0) + sx_arr[1] * log2(prod1) + sx_arr[2] * log2(prod2) + sx_arr[3] * log2(prod3) +
+				(nx == 5 ? sx_arr[4] * log2(prod4) : 0.0);
+		footprint = vec3(foot_h);
+#ifdef PHYSICAL
+		selected = vec3(sel_h);
+#endif
+#ifndef METER_ONLY
+		groups[0] = vec3(g0);
+		groups[1] = vec3(g1);
+		groups[2] = vec3(g2);
+		groups[3] = vec3(g3);
 		groups[4] = vec3(g4);
 #endif
 	} else {
