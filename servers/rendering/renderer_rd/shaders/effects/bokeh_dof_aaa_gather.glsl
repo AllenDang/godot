@@ -21,6 +21,12 @@ float ign(vec2 p, float frame) {
 	return fract(52.9829189 * fract(dot(p + 5.588238 * frame, vec2(0.06711056, 0.00583715))));
 }
 
+// Constant-width (1.5 px) smoothstep avoids runtime 1/(edge1 - edge0) SFU reciprocal inside 37-tap loops.
+half smoothstep_w15(half x_minus_edge0) {
+	half t = clamp(x_minus_edge0 * half(1.0 / 1.5), half(0.0), half(1.0));
+	return t * t * (half(3.0) - half(2.0) * t);
+}
+
 void main() {
 	ivec2 p = ivec2(gl_FragCoord.xy);
 	ivec2 size = unpack_size(params.eff_half_packed);
@@ -44,8 +50,9 @@ void main() {
 	// Hoist polygon diaphragm, cat's-eye, spherical aberration, and LoCA constants out of the 37-tap loop.
 	float sector = TAU / max(params.blades, 3.0);
 	float inv_sector = 1.0 / sector;
-	float cos_half = cos(0.5 * sector);
-	float curvature = params.curvature;
+	half sector_h = half(sector);
+	half cos_half_h = half(cos(0.5 * sector));
+	half curvature_h = half(params.curvature);
 	float rotation = params.rotation;
 	hvec2 ce_shift = hvec2(field_position(gl_FragCoord.xy, vec2(size)) * params.cats_eye);
 	bool use_ce = params.cats_eye > 1e-4;
@@ -56,7 +63,6 @@ void main() {
 	half loca_base = half(params.chromatic_aberration);
 	bool use_loca = params.chromatic_aberration > 1e-4;
 	half depth_edge0 = center - half(1.75);
-	half depth_edge1 = center - half(0.25);
 
 	float base_ign = ign(gl_FragCoord.xy, frame);
 	float base_ign_yx = ign(gl_FragCoord.yx, frame);
@@ -71,8 +77,8 @@ void main() {
 		{
 			half cat = use_ce ? (half(1.0) - smoothstep(half(0.8464), half(1.0816), dot(ce_shift, ce_shift))) : half(1.0);
 			if (cat >= half(0.01)) {
-				half depth_ok = smoothstep(half(-0.25), half(0.75), center) * smoothstep(depth_edge0, depth_edge1, center);
-				half overlap = smoothstep(half(-0.75), half(0.75), center);
+				half depth_ok = smoothstep(half(-0.25), half(0.75), center) * smoothstep_w15(center - depth_edge0);
+				half overlap = smoothstep_w15(center + half(0.75));
 				half sph = use_sph ? max(half(1.0) - sph_k, half(0.15)) : half(1.0);
 				half w = cat * depth_ok * overlap * sph;
 				hvec3 tint = hvec3(1.0);
@@ -103,25 +109,29 @@ void main() {
 				rh = ring == 1 ? 0.43495884 : (ring == 2 ? 0.71660166 : 1.0);
 				radius = float(ring) * (1.0 / 3.0);
 			}
+			half r_base = half(mix(radius, rh, jitter_mix));
+			half r_span = half((rl - rh) * jitter_mix);
 			float theta = dtheta * fract(base_ign + 0.371 * float(ring));
 			vec2 dir = vec2(cos(theta), sin(theta));
+			float j_acc = fract(base_ign_yx + 0.61803399 * float(ring * 19));
+			float u_sec = (theta - rotation) * inv_sector + 0.5;
+			float du_sec = dtheta * inv_sector;
 			for (int i = 0; i < count; ++i) {
-				float j = fract(base_ign_yx + 0.61803399 * float(i + ring * 19));
-				float r = mix(radius, mix(rh, rl, j), jitter_mix);
-				float phi = (fract((theta - rotation) * inv_sector + 0.5) - 0.5) * sector;
-				float p2 = phi * phi;
-				float sc = mix(cos_half / max(1.0 + p2 * (-0.49983 + 0.04114 * p2), 0.15), 1.0, curvature);
-				float distance_fraction = r * sc;
-				vec2 aperture = dir * distance_fraction;
-				hvec2 cd = hvec2(aperture) - ce_shift;
+				half r = r_base + r_span * half(j_acc);
+				half phi = (half(fract(u_sec)) - half(0.5)) * sector_h;
+				half p2 = phi * phi;
+				half sc = mix(cos_half_h / max(half(1.0) + p2 * (half(-0.49983) + half(0.04114) * p2), half(0.15)), half(1.0), curvature_h);
+				half distance_fraction = r * sc;
+				hvec2 aperture_h = hvec2(dir) * distance_fraction;
+				hvec2 cd = aperture_h - ce_shift;
 				half cat = use_ce ? (half(1.0) - smoothstep(half(0.8464), half(1.0816), dot(cd, cd))) : half(1.0);
 				if (cat >= half(0.01)) {
-					ivec2 q = clamp(p + ivec2(round(aperture * far_r_f)), ivec2(0), max_p);
+					ivec2 q = clamp(p + ivec2(round(vec2(aperture_h) * far_r_f)), ivec2(0), max_p);
 					hvec4 s = hvec4(texelFetch(source, q, 0));
 					if (s.a > half(-0.25)) {
-						half depth_ok = smoothstep(half(-0.25), half(0.75), s.a) * smoothstep(depth_edge0, depth_edge1, s.a);
-						half dist = far_radius * half(distance_fraction);
-						half overlap = smoothstep(dist - half(0.75), dist + half(0.75), s.a);
+						half depth_ok = smoothstep(half(-0.25), half(0.75), s.a) * smoothstep_w15(s.a - depth_edge0);
+						half dist = far_radius * distance_fraction;
+						half overlap = smoothstep_w15(s.a - dist + half(0.75));
 						half w = cat * depth_ok * overlap;
 						if (w > half(0.0)) {
 							// Shared cubic radial basis for both spherical aberration and LoCA.
@@ -140,7 +150,8 @@ void main() {
 						}
 					}
 				}
-				theta += dtheta;
+				j_acc = fract(j_acc + 0.61803399);
+				u_sec += du_sec;
 				dir = vec2(dir.x * cs - dir.y * sn, dir.x * sn + dir.y * cs);
 			}
 		}
@@ -165,8 +176,8 @@ void main() {
 			hvec4 s = center_tap;
 			half sph0 = use_sph ? max(half(1.0) - sph_k, half(0.15)) : half(1.0);
 			if (do_far) {
-				half depth_ok = smoothstep(half(-0.25), half(0.75), s.a) * smoothstep(depth_edge0, depth_edge1, s.a);
-				half overlap = smoothstep(half(-0.75), half(0.75), s.a);
+				half depth_ok = smoothstep(half(-0.25), half(0.75), s.a) * smoothstep_w15(s.a - depth_edge0);
+				half overlap = smoothstep_w15(s.a + half(0.75));
 				half w = cat * depth_ok * overlap * sph0;
 				hvec3 tint = hvec3(1.0);
 				if (use_loca) {
@@ -178,7 +189,7 @@ void main() {
 			if (do_near) {
 				if (s.a < half(-0.25)) {
 					if (s.r >= half(0.0)) {
-						half overlap = smoothstep(half(-0.75), half(0.75), -s.a);
+						half overlap = smoothstep_w15(-s.a + half(0.75));
 						half w = cat * overlap * sph0;
 						hvec3 tint = hvec3(1.0);
 						if (use_loca) {
@@ -224,27 +235,31 @@ void main() {
 			rh = ring == 1 ? 0.43495884 : (ring == 2 ? 0.71660166 : 1.0);
 			radius = float(ring) * (1.0 / 3.0);
 		}
+		half r_base = half(mix(radius, rh, jitter_mix));
+		half r_span = half((rl - rh) * jitter_mix);
 		float theta = dtheta * fract(base_ign + 0.371 * float(ring));
 		vec2 dir = vec2(cos(theta), sin(theta));
+		float j_acc = fract(base_ign_yx + 0.61803399 * float(ring * 19));
+		float u_sec = (theta - rotation) * inv_sector + 0.5;
+		float du_sec = dtheta * inv_sector;
 		for (int i = 0; i < count; ++i) {
-			float j = fract(base_ign_yx + 0.61803399 * float(i + ring * 19));
-			float r = mix(radius, mix(rh, rl, j), jitter_mix);
-			float phi = (fract((theta - rotation) * inv_sector + 0.5) - 0.5) * sector;
-			float p2 = phi * phi;
-			float sc = mix(cos_half / max(1.0 + p2 * (-0.49983 + 0.04114 * p2), 0.15), 1.0, curvature);
-			float distance_fraction = r * sc;
-			vec2 aperture = dir * distance_fraction;
-			hvec2 cd = hvec2(aperture) - ce_shift;
+			half r = r_base + r_span * half(j_acc);
+			half phi = (half(fract(u_sec)) - half(0.5)) * sector_h;
+			half p2 = phi * phi;
+			half sc = mix(cos_half_h / max(half(1.0) + p2 * (half(-0.49983) + half(0.04114) * p2), half(0.15)), half(1.0), curvature_h);
+			half distance_fraction = r * sc;
+			hvec2 aperture_h = hvec2(dir) * distance_fraction;
+			hvec2 cd = aperture_h - ce_shift;
 			half cat = use_ce ? (half(1.0) - smoothstep(half(0.8464), half(1.0816), dot(cd, cd))) : half(1.0);
 			if (cat >= half(0.01)) {
 				valid += cat;
 				if (do_far) {
-					ivec2 q = clamp(p + ivec2(round(aperture * far_r_f)), ivec2(0), max_p);
+					ivec2 q = clamp(p + ivec2(round(vec2(aperture_h) * far_r_f)), ivec2(0), max_p);
 					hvec4 s = hvec4(texelFetch(source, q, 0));
 					if (s.a > half(-0.25)) {
-						half depth_ok = smoothstep(half(-0.25), half(0.75), s.a) * smoothstep(depth_edge0, depth_edge1, s.a);
-						half dist = far_radius * half(distance_fraction);
-						half overlap = smoothstep(dist - half(0.75), dist + half(0.75), s.a);
+						half depth_ok = smoothstep(half(-0.25), half(0.75), s.a) * smoothstep_w15(s.a - depth_edge0);
+						half dist = far_radius * distance_fraction;
+						half overlap = smoothstep_w15(s.a - dist + half(0.75));
 						half w = cat * depth_ok * overlap;
 						if (w > half(0.0)) {
 							half far_rho = clamp(dist / max(s.a, half(1e-4)), half(0.0), half(1.0));
@@ -262,12 +277,12 @@ void main() {
 					}
 				}
 				if (do_near) {
-					ivec2 q = clamp(p + ivec2(round(aperture * near_r_f)), ivec2(0), max_p);
+					ivec2 q = clamp(p + ivec2(round(vec2(aperture_h) * near_r_f)), ivec2(0), max_p);
 					hvec4 s = hvec4(texelFetch(source, q, 0));
 					if (s.a < half(-0.25)) {
 						if (s.r >= half(0.0)) {
-							half dist = near_radius * half(distance_fraction);
-							half overlap = smoothstep(dist - half(0.75), dist + half(0.75), -s.a);
+							half dist = near_radius * distance_fraction;
+							half overlap = smoothstep_w15(-s.a - dist + half(0.75));
 							half near_rho = clamp(dist / max(-s.a, half(1e-4)), half(0.0), half(1.0));
 							half basis = (use_sph || use_loca) ? (half(2.5) * near_rho * near_rho * near_rho - half(1.0)) : half(0.0);
 							half w = cat * overlap * (use_sph ? max(half(1.0) + sph_k * basis, half(0.15)) : half(1.0));
@@ -280,7 +295,7 @@ void main() {
 							fg_cov += cat * overlap;
 						}
 					} else if (reconstruct) {
-						half dist = near_radius * half(distance_fraction);
+						half dist = near_radius * distance_fraction;
 						bool defocused = s.a > half(0.25);
 						half far_rho = defocused ? clamp(dist / max(s.a, half(1e-4)), half(0.0), half(1.0)) : half(0.0);
 						half basis = (defocused && (use_sph || use_loca)) ? (half(2.5) * far_rho * far_rho * far_rho - half(1.0)) : half(0.0);
@@ -295,7 +310,8 @@ void main() {
 					}
 				}
 			}
-			theta += dtheta;
+			j_acc = fract(j_acc + 0.61803399);
+			u_sec += du_sec;
 			dir = vec2(dir.x * cs - dir.y * sn, dir.x * sn + dir.y * cs);
 		}
 	}

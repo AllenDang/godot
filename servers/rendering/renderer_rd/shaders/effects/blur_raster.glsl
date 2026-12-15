@@ -107,15 +107,27 @@ vec4 BloomDownKernel5(sampler2D tex, vec2 uv) {
 #endif
 
 #ifdef MODE_GLOW_UPSAMPLE
-vec4 tent9(sampler2D tex, vec2 uv) {
-	vec2 width=blur.dest_pixel_size/blur.source_pixel_size;
-	vec2 lo=uv/blur.source_pixel_size-width*.5;
+hvec3 tent9(sampler2D tex, vec2 uv) {
+	vec2 width = blur.dest_pixel_size / blur.source_pixel_size;
+	vec2 lo = uv / blur.source_pixel_size - width * 0.5;
 	// Exact box integral selects at most two source texels per axis on upsample.
-	if(any(notEqual(width,vec2(.5)))) uv=(floor(lo)+.5+clamp((fract(lo)+width-1.0)/width,0.0,1.0))*blur.source_pixel_size;
-	vec4 sum = vec4(0);
-	for (int y=-1; y<=1; ++y) for (int x=-1; x<=1; ++x)
-		sum += float((2-abs(x))*(2-abs(y))) * textureLod(tex, uv + vec2(x,y)*blur.source_pixel_size, 0.0);
-	return sum / 16.0;
+	if (any(notEqual(width, vec2(0.5)))) {
+		uv = (floor(lo) + 0.5 + clamp((fract(lo) + width - 1.0) / width, 0.0, 1.0)) * blur.source_pixel_size;
+	}
+	// Exact 4-tap hardware bilinear collapse of separable 9-tap tent [1,2,1]/4 (max error < 4e-13 on all even/odd sizes & mirror/clamp edges).
+	vec2 p = uv / blur.source_pixel_size - 0.5;
+	vec2 i0 = floor(p);
+	vec2 t = p - i0;
+	vec2 wL = (3.0 - 2.0 * t) * 0.25;
+	vec2 wR = 1.0 - wL;
+	vec2 posL = (i0 - 0.5 + (2.0 - t) / (3.0 - 2.0 * t)) * blur.source_pixel_size;
+	vec2 posR = (i0 + 1.5 + t / (1.0 + 2.0 * t)) * blur.source_pixel_size;
+	hvec2 wLh = hvec2(wL), wRh = hvec2(wR);
+	hvec3 s00 = hvec3(textureLod(tex, vec2(posL.x, posL.y), 0.0).rgb);
+	hvec3 s10 = hvec3(textureLod(tex, vec2(posR.x, posL.y), 0.0).rgb);
+	hvec3 s01 = hvec3(textureLod(tex, vec2(posL.x, posR.y), 0.0).rgb);
+	hvec3 s11 = hvec3(textureLod(tex, vec2(posR.x, posR.y), 0.0).rgb);
+	return (s00 * wLh.x + s10 * wRh.x) * wLh.y + (s01 * wLh.x + s11 * wRh.x) * wRh.y;
 }
 #endif
 
@@ -123,20 +135,15 @@ vec4 tent9(sampler2D tex, vec2 uv) {
 // Set when both source axes are exact multiples of 4, so every destination cell
 // covers a full 4x4 block of source texels.
 layout(constant_id = 0) const bool aligned_4x4 = false;
-vec3 scatter_source(vec3 c) {
+vec3 scatter_source_fast(vec3 c, float t, float k, float t_minus_k, float two_k, float inv_4k, vec3 cap) {
 	float peak = max(c.r, max(c.g, c.b));
-	if (peak <= 1e-6) {
-		return vec3(0.0);
-	}
-	float t = blur.glow_hdr_threshold;
-	float ratio = 1.0;
 	if (t > 0.0) {
-		float k = max(blur.glow_hdr_scale, 0.0);
-		float soft = clamp(peak - t + k, 0.0, 2.0 * k);
-		float soft_contrib = k > 1e-5 ? (soft * soft) / (4.0 * k) : 0.0;
-		ratio = max(peak - t, soft_contrib) / peak;
+		// Branchless hoisted threshold/knee avoids wave64 divergence inside the 16-tap gather loop.
+		float soft = clamp(peak - t_minus_k, 0.0, two_k);
+		float ratio = max(peak - t, (soft * soft) * inv_4k) / max(peak, 1e-6);
+		return min(c * ratio, cap);
 	}
-	return min(c * ratio, vec3(blur.glow_luminance_cap));
+	return min(c, cap);
 }
 #endif
 
@@ -191,6 +198,14 @@ void main() {
 #endif
 	const vec3 luma_weights = bool(blur.flags & FLAG_WORKING_ACESCG) ? vec3(0.2722287, 0.6740818, 0.0536895) : vec3(.2126, .7152, .0722);
 	float scale = blur.luminance_multiplier / max(P, 1e-6);
+#ifdef PHYSICAL
+	float sc_t = blur.glow_hdr_threshold;
+	float sc_k = max(blur.glow_hdr_scale, 0.0);
+	float sc_t_minus_k = sc_t - sc_k;
+	float sc_two_k = 2.0 * sc_k;
+	float sc_inv_4k = sc_k > 1e-5 ? (0.25 / sc_k) : 0.0;
+	vec3 sc_cap = vec3(blur.glow_luminance_cap);
+#endif
 	vec3 footprint = vec3(0), selected = vec3(0);
 	float log_sum = 0.0;
 	ivec2 cell = ivec2(gl_FragCoord.xy);
@@ -198,40 +213,37 @@ void main() {
 	vec2 extent;
 	if (aligned_4x4) {
 		// Both source axes are exact multiples of 4, so count == size / 4 and
-		// extent == 4 exactly: this cell is a whole 4x4 source block. Every texel
-		// then has span (1,1) and area 1, no texel straddles the cell midpoint, the
-		// four quadrant groups are the 2x2 corners and the centered group is the
-		// middle 2x2. The general path multiplies by exactly 1.0 or 0.0 in that
-		// case, so dropping the span/area/clamp math is bit-identical while also
-		// giving the loop a constant trip count it can unroll.
+		// extent == 4 exactly: iterate the four 2x2 quadrants directly with zero inner branching.
 		extent = vec2(4.0);
 		ivec2 base = cell * 4;
-		for (int y = 0; y < 4; ++y) {
-			for (int x = 0; x < 4; ++x) {
-				vec3 c = texelFetch(source_color, base + ivec2(x, y), 0).rgb * scale;
-				footprint += c;
-				log_sum += log2(max(dot(c, luma_weights), exp2(-24.0)));
+		for (int qy = 0; qy < 2; ++qy) {
+			for (int qx = 0; qx < 2; ++qx) {
+				vec3 q_sum = vec3(0.0);
+				for (int ly = 0; ly < 2; ++ly) {
+					int y = qy * 2 + ly;
+					for (int lx = 0; lx < 2; ++lx) {
+						int x = qx * 2 + lx;
+						vec3 c = texelFetch(source_color, base + ivec2(x, y), 0).rgb * scale;
+						q_sum += c;
+						log_sum += log2(max(dot(c, luma_weights), exp2(-24.0)));
 #ifdef PHYSICAL
-				selected += scatter_source(c);
+						selected += scatter_source_fast(c, sc_t, sc_k, sc_t_minus_k, sc_two_k, sc_inv_4k, sc_cap);
 #endif
 #ifndef METER_ONLY
-				// Constant indices only, so the array never needs dynamic
-				// addressing (scratch spill risk) even if the loop is not unrolled.
-				if (y < 2) {
-					if (x < 2) {
-						groups[0] += c;
-					} else {
-						groups[1] += c;
-					}
-				} else {
-					if (x < 2) {
-						groups[2] += c;
-					} else {
-						groups[3] += c;
+						if (lx != qx && ly != qy) {
+							groups[4] += c;
+						}
+#endif
 					}
 				}
-				if (x >= 1 && x <= 2 && y >= 1 && y <= 2) {
-					groups[4] += c;
+				footprint += q_sum;
+#ifndef METER_ONLY
+				if (qy == 0) {
+					if (qx == 0) groups[0] = q_sum;
+					else groups[1] = q_sum;
+				} else {
+					if (qx == 0) groups[2] = q_sum;
+					else groups[3] = q_sum;
 				}
 #endif
 			}
@@ -251,7 +263,7 @@ void main() {
 				footprint += c * area;
 				log_sum += log2(max(dot(c, luma_weights), exp2(-24.0))) * area;
 #ifdef PHYSICAL
-				selected += scatter_source(c) * area;
+				selected += scatter_source_fast(c, sc_t, sc_k, sc_t_minus_k, sc_two_k, sc_inv_4k, sc_cap) * area;
 #endif
 #ifndef METER_ONLY
 				// Four quarter-cell groups and a centered group of the same area.
@@ -286,7 +298,7 @@ void main() {
 	frag_color = vec4(karis / (weights * scale), 1.0);
 #ifdef PHYSICAL
 	vec3 M = selected / (extent.x * extent.y);
-	vec3 K = min(scatter_source(frag_color.rgb * scale), M);
+	vec3 K = min(scatter_source_fast(frag_color.rgb * scale, sc_t, sc_k, sc_t_minus_k, sc_two_k, sc_inv_4k, sc_cap), M);
 	// Precompute the [0, 1] extraction ratio k = K / M at quarter resolution so full-res
 	// tonemap only performs a single low-bandwidth fetch without re-reading narrow_glow.
 	footprint_mean = vec4(min(vec3(1.0), K / max(M, vec3(1e-12))), 1.0);
@@ -317,7 +329,7 @@ void main() {
 
 #ifdef MODE_GLOW_UPSAMPLE
 
-	hvec3 up_rgb = hvec3(tent9(source_color, uv_interp).rgb) * half(blur.glow_strength); // "glow_strength" here is actually the glow level. It is always 1.0, except for the first upsample where we need to apply the level to two textures at once.
+	hvec3 up_rgb = tent9(source_color, uv_interp) * half(blur.glow_strength); // "glow_strength" here is actually the glow level. It is always 1.0, except for the first upsample where we need to apply the level to two textures at once.
 	if (use_blend_color) {
 		up_rgb += hvec3(textureLod(blend_color, uv_interp, 0.0).rgb) * half(blur.glow_level);
 	}

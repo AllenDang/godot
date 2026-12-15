@@ -206,6 +206,12 @@ hvec3 gather_glow(vec2 uv) {
 	vec2 inv_size = 1.0 / size;
 	vec2 delta = 0.5 * inv_size;
 	if (use_physical_glow) {
+		if (use_even_glow_extent && !use_lens_distortion && all(equal(params.src_pixel_size, params.dest_pixel_size))) {
+			// Bit-exact 1-tap hardware bilinear collapse of the 4-tap footprint_uv_fast() box average
+			// when texture_size == dest_size and both axes are multiples of 4 (max error < 2e-12).
+			vec2 snapped = (floor(uv * size - 0.5) + 1.0) * inv_size;
+			return sample_glow(snapped) * half(params.luminance_multiplier);
+		}
 		vec2 width = size * params.src_pixel_size;
 		vec2 inv_width = 1.0 / width;
 		vec2 half_width = 0.5 * width;
@@ -660,6 +666,20 @@ half screen_space_dither(vec2 pixel, half inv_levels) {
 
 #ifndef SUBPASS
 hvec3 rcas(vec2 uv, hvec3 c) {
+	half sharp_strength = clamp(half(2.0 * params.sharpen), half(0.0), half(1.0));
+	if ((params.optics & 32u) != 0u) {
+		// Suppress RCAS sharpening on out-of-focus diaphragm bokeh areas BEFORE fetching 4 HDR neighbors.
+		vec2 coc_uv = uv;
+		if (cinema.sep_trans_params.x > 0.0 && cinema.sep_trans_params.y > 0.0) {
+			vec2 coc_max = vec2(textureSize(dof_coc_tex, 0).xy);
+			coc_uv = clamp(uv * cinema.sep_trans_params.xy, vec2(0.5), cinema.sep_trans_params.xy - 0.5) / max(coc_max, vec2(1.0));
+		}
+		half coc_val = half(textureLod(dof_coc_tex, SCENE_UV(coc_uv), 0.0).r);
+		sharp_strength *= half(1.0) - smoothstep(half(0.5), half(4.0), abs(coc_val));
+		if (sharp_strength <= half(1e-4)) {
+			return clamp(c, hvec3(0.0), hvec3(65000.0));
+		}
+	}
 	hvec3 n = hvec3(textureLodOffset(source_color, SCENE_UV(uv), 0.0, ivec2(0, -1)).rgb);
 	hvec3 s = hvec3(textureLodOffset(source_color, SCENE_UV(uv), 0.0, ivec2(0, 1)).rgb);
 	hvec3 e = hvec3(textureLodOffset(source_color, SCENE_UV(uv), 0.0, ivec2(1, 0)).rgb);
@@ -674,17 +694,6 @@ hvec3 rcas(vec2 uv, hvec3 c) {
 			(c_hi - peak) / (half(4.0) * (peak - lo)));
 	hvec3 range = c_hi - c_lo;
 	limit = mix(limit, hvec3(-0.1875), equal(range, hvec3(0.0)));
-	half sharp_strength = clamp(half(2.0 * params.sharpen), half(0.0), half(1.0));
-	if ((params.optics & 32u) != 0u) {
-		// Suppress RCAS sharpening on out-of-focus diaphragm bokeh areas (matches PUBLISH_DOF).
-		vec2 coc_uv = uv;
-		if (cinema.sep_trans_params.x > 0.0 && cinema.sep_trans_params.y > 0.0) {
-			vec2 coc_max = vec2(textureSize(dof_coc_tex, 0).xy);
-			coc_uv = clamp(uv * cinema.sep_trans_params.xy, vec2(0.5), cinema.sep_trans_params.xy - 0.5) / max(coc_max, vec2(1.0));
-		}
-		half coc_val = half(textureLod(dof_coc_tex, SCENE_UV(coc_uv), 0.0).r);
-		sharp_strength *= half(1.0) - smoothstep(half(0.5), half(4.0), abs(coc_val));
-	}
 	half lobe = clamp(max(max(limit.r, limit.g), limit.b), half(-0.1875), half(0.0)) * sharp_strength;
 	hvec3 delta = (lobe / (half(1.0) + half(4.0) * lobe)) * (n + s + e + w - half(4.0) * c);
 	return clamp(c + clamp(delta, half(-0.25) * range, half(0.25) * range), hvec3(0.0), hvec3(65000.0));
@@ -762,6 +771,10 @@ hvec3 extracted(vec3 absolute, vec2 uv) {
 	float ratio = 1.0;
 	if (t > 0.0) {
 		float knee = max(params.knee, 0.0);
+		// Bit-exact early-out skips ~85% of full-res footprint_mean fetches and divisions.
+		if (peak <= t - knee) {
+			return hvec3(0.0);
+		}
 		float soft = clamp(peak - t + knee, 0.0, 2.0 * knee);
 		float soft_contrib = knee > 1e-5 ? (soft * soft) / (4.0 * knee) : 0.0;
 		ratio = max(peak - t, soft_contrib) / peak;

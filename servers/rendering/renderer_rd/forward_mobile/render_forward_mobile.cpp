@@ -2729,7 +2729,7 @@ void RenderForwardMobile::_fill_render_list(RenderListType p_render_list, const 
 #endif
 				if (!force_alpha && (surf->flags & GeometryInstanceSurfaceDataCache::FLAG_PASS_OPAQUE)) {
 					rl->add_element(surf);
-					if ((inst->flags_cache & INSTANCE_DATA_FLAGS_DYNAMIC) || (surf->shader && (surf->shader->uses_camera_dependent_vertex() || surf->shader->uses_vertex_time))) {
+					if ((inst->flags_cache & INSTANCE_DATA_FLAGS_DYNAMIC) || (surf->shader && (surf->shader->uses_camera_dependent_vertex() || (surf->shader->uses_vertex_time && surf->shader->uses_vertex)))) {
 						scene_state.has_dynamic_opaque_motion = true;
 					}
 				}
@@ -2878,7 +2878,7 @@ void RenderForwardMobile::_render_list_template(RenderingDevice::DrawListID p_dr
 			continue;
 		}
 		if constexpr (p_pass_mode == PASS_MODE_MOTION_VECTORS) {
-			if (p_params->dynamic_motion_only && !(inst->flags_cache & INSTANCE_DATA_FLAGS_DYNAMIC) && !(surf->shader && (surf->shader->uses_camera_dependent_vertex() || surf->shader->uses_vertex_time))) {
+			if (p_params->dynamic_motion_only && !(inst->flags_cache & INSTANCE_DATA_FLAGS_DYNAMIC) && !(surf->shader && (surf->shader->uses_camera_dependent_vertex() || (surf->shader->uses_vertex_time && surf->shader->uses_vertex)))) {
 				continue;
 			}
 		}

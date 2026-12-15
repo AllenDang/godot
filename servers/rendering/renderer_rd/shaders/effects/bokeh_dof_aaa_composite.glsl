@@ -197,28 +197,21 @@ void main() {
 layout(set = 0, binding = 2) uniform sampler2D circles;
 
 void main() {
-	half coc = half(texelFetch(circles, ivec2(gl_FragCoord.xy), 0).r);
+	// Issue all three independent fetches upfront without branching so Adreno/Mali hide texture latency concurrently.
+	float coc = texelFetch(circles, ivec2(gl_FragCoord.xy), 0).r;
 	vec2 half_pos = clamp(gl_FragCoord.xy * 0.5, vec2(0.5), vec2(sz.eff_half) - 0.5);
 	vec2 uv = half_pos / vec2(textureSize(background, 0));
-	hvec4 fg = hvec4(textureLod(foreground, uv, 0.0));
-	half fg_a = clamp(fg.a, half(0.0), half(1.0));
-	// When |coc| <= 0.5, both far_blend and fg_defocus are identically 0.0 -> skip background fetch (bit-exact!).
-	if (abs(coc) <= half(0.5)) {
-		if (fg_a <= half(1e-4)) {
-			discard;
-		}
-		result = vec4(vec3(fg.rgb), float(fg_a));
-		return;
-	}
-	hvec4 bg = hvec4(textureLod(background, uv, 0.0));
-	half far_blend = smoothstep(half(0.5), half(2.0), coc);
-	half fg_defocus = smoothstep(half(0.5), half(2.0), -coc);
+	vec4 bg = textureLod(background, uv, 0.0);
+	vec4 fg = textureLod(foreground, uv, 0.0);
+	float far_blend = smoothstep(0.5, 2.0, coc);
+	float fg_defocus = smoothstep(0.5, 2.0, -coc);
 	// A wide occluder can hide every background tap. Extend its blurred
 	// color there instead of blending the sharp silhouette back into view.
-	hvec3 behind = bg.a >= half(1e-4) ? bg.rgb / bg.a : fg.rgb / max(fg.a, half(1e-4));
-	half behind_w = max(far_blend * step(half(1e-4), bg.a), fg_defocus * step(half(1e-4), max(bg.a, fg.a)));
+	vec3 behind = bg.a >= 1e-5 ? bg.rgb / bg.a : fg.rgb / max(fg.a, 1e-5);
+	float behind_w = max(far_blend * step(1e-5, bg.a), fg_defocus * step(1e-5, max(bg.a, fg.a)));
 	// Fully defocused receivers output alpha one. Source-over retains sharp
 	// scene color in focus and the attachment write mask preserves scene alpha.
-	result = vec4(vec3(fg.rgb) + float(half(1.0) - fg_a) * vec3(behind) * float(behind_w), float(fg_a + (half(1.0) - fg_a) * behind_w));
+	float fg_a = clamp(fg.a, 0.0, 1.0);
+	result = vec4(fg.rgb, fg_a) + (1.0 - fg_a) * vec4(behind, 1.0) * behind_w;
 }
 #endif

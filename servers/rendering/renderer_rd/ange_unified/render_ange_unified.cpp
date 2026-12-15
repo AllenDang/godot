@@ -3626,7 +3626,7 @@ void RenderAngeUnified::_fill_render_list(RenderListType p_render_list, const Re
 								gbuffer_model_mask |= surf->shader->gbuffer_model_mask;
 							}
 						}
-						if ((inst->flags_cache & INSTANCE_DATA_FLAGS_DYNAMIC) || (surf->shader && (surf->shader->uses_camera_dependent_vertex() || surf->shader->uses_vertex_time))) {
+						if ((inst->flags_cache & INSTANCE_DATA_FLAGS_DYNAMIC) || (surf->shader && (surf->shader->uses_camera_dependent_vertex() || (surf->shader->uses_vertex_time && surf->shader->uses_vertex)))) {
 							scene_state.has_dynamic_opaque_motion = true;
 						}
 						if (surf->material && surf->material->postfx_reactive > 0.0f) {
@@ -3797,7 +3797,7 @@ void RenderAngeUnified::_render_list_template(RenderingDevice::DrawListID p_draw
 				if (!surf->material || !surf->material->postfx_motion_vectors) {
 					continue;
 				}
-			} else if (p_params->dynamic_motion_only && !(inst->flags_cache & INSTANCE_DATA_FLAGS_DYNAMIC) && !(surf->shader && (surf->shader->uses_camera_dependent_vertex() || surf->shader->uses_vertex_time))) {
+			} else if (p_params->dynamic_motion_only && !(inst->flags_cache & INSTANCE_DATA_FLAGS_DYNAMIC) && !(surf->shader && (surf->shader->uses_camera_dependent_vertex() || (surf->shader->uses_vertex_time && surf->shader->uses_vertex)))) {
 				continue;
 			}
 		} else if constexpr (p_pass_mode == PASS_MODE_REACTIVE_OPAQUE) {

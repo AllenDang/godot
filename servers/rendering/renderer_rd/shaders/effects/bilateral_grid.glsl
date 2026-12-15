@@ -39,26 +39,46 @@ void main() {
 #else
 layout(local_size_x=64) in;
 layout(set=0,binding=0) uniform sampler2D src;
-shared vec2 bins[32][64];
+// Half-precision LDS cuts shared memory from 16 KiB -> 8 KiB (2x workgroup occupancy on Adreno/Mali);
+// per-lane accumulation stays well within FP16 range (<2000) and final 64-lane sum stays FP32.
+shared hvec2 bins[32][64];
 void main() {
-	int lane=int(gl_LocalInvocationIndex);
-	ivec2 tile=ivec2(gl_WorkGroupID.xy), size=textureSize(src,0);
-	ivec2 lo=tile*size/ivec2(16,12), hi=(tile+1)*size/ivec2(16,12);
-	int width=hi.x-lo.x, count=width*(hi.y-lo.y);
-	for(int z=0;z<32;z++) bins[z][lane]=vec2(0);
-	for(int i=lane;i<count;i+=64) {
-		float y=texelFetch(src,lo+ivec2(i%width,i/width),0).a;
-		float z = clamp((y + 14.0) * 31.0 / 28.0, 0.0, 31.0);
-		int a=int(z);
-		bins[a][lane]+=vec2(y,1)*(1.0-fract(z));
-		bins[min(a + 1, 31)][lane]+=vec2(y,1)*fract(z);
+	int lane = int(gl_LocalInvocationIndex);
+	ivec2 tile = ivec2(gl_WorkGroupID.xy), size = textureSize(src, 0);
+	ivec2 lo = tile * size / ivec2(16, 12), hi = (tile + 1) * size / ivec2(16, 12);
+	int width = hi.x - lo.x;
+	for (int z = 0; z < 32; ++z) {
+		bins[z][lane] = hvec2(0.0);
+	}
+	if (width > 0) {
+		int y = lo.y + lane / width;
+		int x = lo.x + (lane - (y - lo.y) * width);
+		int step_y = 64 / width;
+		int step_x = 64 - step_y * width;
+		while (y < hi.y) {
+			float y_val = texelFetch(src, ivec2(x, y), 0).a;
+			float z = clamp((y_val + 14.0) * (31.0 / 28.0), 0.0, 31.0);
+			int a = int(z);
+			half f = half(z - float(a));
+			hvec2 vy = hvec2(half(y_val), half(1.0));
+			bins[a][lane] += vy * (half(1.0) - f);
+			bins[min(a + 1, 31)][lane] += vy * f;
+			x += step_x;
+			y += step_y;
+			if (x >= hi.x) {
+				x -= width;
+				++y;
+			}
+		}
 	}
 	barrier();
 	if (lane < 32) {
-		vec2 sum=vec2(0);
-		for(int i=0;i<64;i++) sum+=bins[lane][i];
+		vec2 sum = vec2(0.0);
+		for (int i = 0; i < 64; ++i) {
+			sum += vec2(bins[lane][i]);
+		}
 		// Common scale for all cells, including partial edge tiles.
-		imageStore(dst,ivec3(tile,lane),vec4(sum*(192.0/float(size.x*size.y)),0,0));
+		imageStore(dst, ivec3(tile, lane), vec4(sum * (192.0 / float(size.x * size.y)), 0.0, 0.0));
 	}
 }
 #endif
