@@ -9,6 +9,7 @@ void main() {
 #[fragment]
 #version 450
 #VERSION_DEFINES
+#include "../half_inc.glsl"
 #include "bokeh_dof_aaa_inc.glsl"
 
 layout(set = 0, binding = 0) uniform sampler2D source;
@@ -46,12 +47,12 @@ layout(set = 0, binding = 1) uniform sampler2D circles;
 layout(location = 0) out vec4 half_color_coc;
 layout(location = 1) out vec4 highlights;
 
-vec3 finite_hdr(ivec2 q) {
-	vec3 c = texelFetch(source, q, 0).rgb;
-	return clamp(mix(c, vec3(0.0), isnan(c)), 0.0, 65000.0);
+hvec3 finite_hdr(ivec2 q) {
+	hvec3 c = hvec3(texelFetch(source, q, 0).rgb);
+	return clamp(mix(c, hvec3(0.0), isnan(c)), hvec3(0.0), hvec3(65000.0));
 }
 
-float peak(vec3 c) {
+half peak(hvec3 c) {
 	return max(c.r, max(c.g, c.b));
 }
 
@@ -96,45 +97,55 @@ float inverse_area(float radius, vec2 field) {
 void main() {
 	ivec2 p = ivec2(gl_FragCoord.xy) * 2;
 	ivec2 last = unpack_size(params.eff_full_packed) - 1;
-	float radii[4];
-	float nearest = 0.0, farthest = 0.0;
-	for (int i = 0; i < 4; ++i) {
-		ivec2 q = min(p + ivec2(i & 1, i >> 1), last);
-		radii[i] = texelFetch(circles, q, 0).r;
-		nearest = min(nearest, radii[i]);
-		farthest = max(farthest, radii[i]);
+	ivec2 q0 = min(p, last);
+	ivec2 q1 = min(p + ivec2(1, 0), last);
+	ivec2 q2 = min(p + ivec2(0, 1), last);
+	ivec2 q3 = min(p + ivec2(1, 1), last);
+	half r0 = half(texelFetch(circles, q0, 0).r);
+	half r1 = half(texelFetch(circles, q1, 0).r);
+	half r2 = half(texelFetch(circles, q2, 0).r);
+	half r3 = half(texelFetch(circles, q3, 0).r);
+	half nearest = min(half(0.0), min(min(r0, r1), min(r2, r3)));
+	half farthest = max(half(0.0), max(max(r0, r1), max(r2, r3)));
+	half layer = nearest < half(-0.5) ? nearest : farthest;
+	half abs_layer = abs(layer);
+	half sgn_layer = sign(layer);
+
+	half w0 = half(1.0) - smoothstep(half(0.5), half(2.0), abs(layer - r0));
+	half w1 = half(1.0) - smoothstep(half(0.5), half(2.0), abs(layer - r1));
+	half w2 = half(1.0) - smoothstep(half(0.5), half(2.0), abs(layer - r2));
+	half w3 = half(1.0) - smoothstep(half(0.5), half(2.0), abs(layer - r3));
+	if (abs_layer > half(0.5)) {
+		if (r0 * sgn_layer <= half(0.5)) w0 = half(0.0);
+		if (r1 * sgn_layer <= half(0.5)) w1 = half(0.0);
+		if (r2 * sgn_layer <= half(0.5)) w2 = half(0.0);
+		if (r3 * sgn_layer <= half(0.5)) w3 = half(0.0);
 	}
-	float layer = nearest < -0.5 ? nearest : farthest;
-	vec3 sum = vec3(0.0);
-	float weights = 0.0;
-	for (int i = 0; i < 4; ++i) {
-		ivec2 q = min(p + ivec2(i & 1, i >> 1), last);
-		float w = 1.0 - smoothstep(0.5, 2.0, abs(layer - radii[i]));
-		if (abs(layer) > 0.5 && radii[i] * sign(layer) <= 0.5) {
-			w = 0.0;
-		}
-		sum += finite_hdr(q) * w;
-		weights += w;
-	}
-	vec3 color = sum / weights;
-	float radius = layer * 0.5;
-	half_color_coc = vec4(color, radius);
+	hvec3 sum = finite_hdr(q0) * w0 + finite_hdr(q1) * w1 + finite_hdr(q2) * w2 + finite_hdr(q3) * w3;
+	half weights = w0 + w1 + w2 + w3;
+	hvec3 color = sum / max(weights, half(1e-4));
+	float radius = float(layer) * 0.5;
+	half_color_coc = vec4(vec3(color), radius);
 	highlights = vec4(0.0);
 	float abs_r = abs(radius);
-	if (abs_r >= 4.0 && peak(color) > 1.0) {
-		// Split only unresolved HDR peaks (both far and near). The gather and the additive
-		// footprint partition the same linear RGB, with sign(highlights.a) tagging far (+) vs near (-).
+	half c_peak = peak(color);
+	if (params.scatter_enabled != 0u && abs_r >= 4.0 && c_peak > half(1.0)) {
+		// Split only unresolved HDR peaks (both far and near). Pre-subtract/tag half_color_coc
+		// right here so GATHER never needs to sample highlights across its 37-tap loop:
+		//   - Far emitted:  half_color_coc.rgb = (0,0,0) (since gather uses s.rgb - residual == 0)
+		//   - Near emitted: half_color_coc.r   = -1.0    (sentinel since finite_hdr >= 0)
 		int stride = int(ceil(abs_r));
-		float surround = 0.0;
-		for (int i = 0; i < 4; ++i) {
-			ivec2 offset = ivec2(2 * (i & 1) - 1, 2 * (i >> 1) - 1);
-			surround = max(surround, peak(finite_hdr(clamp(p + offset * stride, ivec2(0), last))));
-		}
-		if (peak(color) > surround + 1.0) {
+		half surround = max(
+				max(peak(finite_hdr(clamp(p + ivec2(-stride, -stride), ivec2(0), last))),
+						peak(finite_hdr(clamp(p + ivec2(stride, -stride), ivec2(0), last)))),
+				max(peak(finite_hdr(clamp(p + ivec2(-stride, stride), ivec2(0), last))),
+						peak(finite_hdr(clamp(p + ivec2(stride, stride), ivec2(0), last)))));
+		if (c_peak > surround + half(1.0)) {
 			vec2 field = field_position(gl_FragCoord.xy, vec2((last + 2) / 2));
 			float normalization = inverse_area(abs_r, field);
 			if (normalization > 0.0) {
-				highlights = vec4(color, radius >= 0.0 ? normalization : -normalization);
+				highlights = vec4(vec3(color), radius >= 0.0 ? normalization : -normalization);
+				half_color_coc.rgb = radius >= 0.0 ? vec3(0.0) : vec3(-1.0, 0.0, 0.0);
 			}
 		}
 	}

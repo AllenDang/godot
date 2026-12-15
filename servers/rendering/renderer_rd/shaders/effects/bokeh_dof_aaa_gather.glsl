@@ -9,11 +9,11 @@ void main() {
 #[fragment]
 #version 450
 #VERSION_DEFINES
+#include "../half_inc.glsl"
 #include "bokeh_dof_aaa_inc.glsl"
 
 layout(set = 0, binding = 0) uniform sampler2D source;
 layout(set = 0, binding = 1) uniform sampler2D dilated_fg;
-layout(set = 0, binding = 2) uniform sampler2D highlights;
 layout(location = 0) out vec4 background;
 layout(location = 1) out vec4 foreground;
 
@@ -24,88 +24,189 @@ float ign(vec2 p, float frame) {
 void main() {
 	ivec2 p = ivec2(gl_FragCoord.xy);
 	ivec2 size = unpack_size(params.eff_half_packed);
-	vec2 field = field_position(gl_FragCoord.xy, vec2(size));
-	float center = texelFetch(source, p, 0).a;
-	bool reconstruct = center < -0.25;
-	float far_radius = max(center, 0.0);
-	float near_radius = -texelFetch(dilated_fg, p / 16, 0).r;
-	if (!reconstruct && far_radius <= 0.25 && near_radius <= 0.25) {
+	ivec2 max_p = size - 1;
+	hvec4 center_tap = hvec4(texelFetch(source, p, 0));
+	half center = center_tap.a;
+	bool reconstruct = center < half(-0.25);
+	half far_radius = max(center, half(0.0));
+	half near_radius = half(-texelFetch(dilated_fg, p / 16, 0).r);
+	bool do_far = far_radius > half(0.25);
+	bool do_near = near_radius > half(0.25);
+	if (!reconstruct && !do_far && !do_near) {
 		background = vec4(0.0);
 		foreground = vec4(0.0);
 		return;
 	}
-	vec4 bg = vec4(0.0), fg = vec4(0.0);
-	float background_coc = 0.0;
-	float valid = 0.0;
-	float fg_cov = 0.0;
+
 	float frame = max(params.frame, 0.0);
 	float jitter_mix = params.frame < 0.0 ? 0.5 : 1.0;
-	bool do_far = far_radius > 0.25;
-	bool do_near = near_radius > 0.25;
 
-	// Hoist polygon diaphragm and cat's-eye constants out of the 37-tap loop.
+	// Hoist polygon diaphragm, cat's-eye, spherical aberration, and LoCA constants out of the 37-tap loop.
 	float sector = TAU / max(params.blades, 3.0);
 	float inv_sector = 1.0 / sector;
 	float cos_half = cos(0.5 * sector);
-	vec2 ce_shift = field * params.cats_eye;
+	float curvature = params.curvature;
+	float rotation = params.rotation;
+	hvec2 ce_shift = hvec2(field_position(gl_FragCoord.xy, vec2(size)) * params.cats_eye);
 	bool use_ce = params.cats_eye > 1e-4;
+	half sph_k = abs(params.spherical_aberration) > 1e-4
+			? half(params.spherical_aberration >= 0.0 ? params.spherical_aberration * 0.85 : params.spherical_aberration * 0.55)
+			: half(0.0);
+	bool use_sph = abs(params.spherical_aberration) > 1e-4;
+	half loca_base = half(params.chromatic_aberration);
+	bool use_loca = params.chromatic_aberration > 1e-4;
+	half depth_edge0 = center - half(1.75);
+	half depth_edge1 = center - half(0.25);
 
-	// Center tap (ring 0).
-	{
-		float cat = use_ce ? (1.0 - smoothstep(0.8464, 1.0816, dot(ce_shift, ce_shift))) : 1.0;
-		if (cat >= 0.01) {
-			valid += cat;
-			vec4 s = texelFetch(source, p, 0);
-			if (do_far) {
-				float depth_ok = smoothstep(-0.25, 0.75, s.a) * smoothstep(center - 1.0, center + 0.5, s.a + 0.75);
-				float overlap = smoothstep(-0.75, 0.75, s.a);
-				vec3 residual = vec3(0.0);
-				if (s.a >= 4.0 && max(s.r, max(s.g, s.b)) > 1.0) {
-					vec4 h = texelFetch(highlights, p, 0);
-					residual = h.a > 0.0 ? h.rgb : vec3(0.0);
+	float base_ign = ign(gl_FragCoord.xy, frame);
+	float base_ign_yx = ign(gl_FragCoord.yx, frame);
+	int cap_rings = int(clamp(params.max_rings, 1u, 3u));
+
+	// Fast path for far-only out-of-focus pixels (~85-95% of blurred area):
+	// eliminates fg/reconstruct live VGPRs, branch checks inside the 37-tap loop, and foreground write math.
+	if (do_far && !do_near) {
+		hvec4 bg = hvec4(0.0);
+		float far_r_f = float(far_radius);
+		// Center tap (ring 0, already fetched as center_tap!).
+		{
+			half cat = use_ce ? (half(1.0) - smoothstep(half(0.8464), half(1.0816), dot(ce_shift, ce_shift))) : half(1.0);
+			if (cat >= half(0.01)) {
+				half depth_ok = smoothstep(half(-0.25), half(0.75), center) * smoothstep(depth_edge0, depth_edge1, center);
+				half overlap = smoothstep(half(-0.75), half(0.75), center);
+				half sph = use_sph ? max(half(1.0) - sph_k, half(0.15)) : half(1.0);
+				half w = cat * depth_ok * overlap * sph;
+				hvec3 tint = hvec3(1.0);
+				if (use_loca) {
+					half ls = loca_base * smoothstep(half(0.5), half(2.5), center);
+					tint = max(hvec3(1.0) - ls * hvec3(-0.32, 0.42, -0.10), hvec3(0.25));
 				}
-				float w = cat * depth_ok * overlap * bokeh_spherical_weight(0.0, params.spherical_aberration);
-				vec3 tint = bokeh_loca_tint(0.0, 1.0, params.chromatic_aberration * smoothstep(0.5, 2.5, s.a));
-				bg += vec4((s.rgb - residual) * tint, 1.0) * w;
+				bg += hvec4(center_tap.rgb * tint, half(1.0)) * w;
+			}
+		}
+
+		int tier_rings = far_r_f <= 1.75 ? 1 : (far_r_f <= 4.5 ? 2 : 3);
+		int num_rings = min(tier_rings, cap_rings);
+		for (int ring = 1; ring <= num_rings; ++ring) {
+			int count = 6 * ring;
+			float dtheta = ring == 1 ? 1.04719755 : (ring == 2 ? 0.52359878 : 0.34906585);
+			float cs = ring == 1 ? 0.5 : (ring == 2 ? 0.86602540 : 0.93969262);
+			float sn = ring == 1 ? 0.86602540 : (ring == 2 ? 0.5 : 0.34202014);
+			float rl, rh, radius;
+			if (num_rings == 1) {
+				rl = 0.37796447; rh = 1.0; radius = 1.0;
+			} else if (num_rings == 2) {
+				rl = ring == 1 ? 0.22941573 : 0.60697698;
+				rh = ring == 1 ? 0.60697698 : 1.0;
+				radius = float(ring) * 0.5;
+			} else {
+				rl = ring == 1 ? 0.16439899 : (ring == 2 ? 0.43495884 : 0.71660166);
+				rh = ring == 1 ? 0.43495884 : (ring == 2 ? 0.71660166 : 1.0);
+				radius = float(ring) * (1.0 / 3.0);
+			}
+			float theta = dtheta * fract(base_ign + 0.371 * float(ring));
+			vec2 dir = vec2(cos(theta), sin(theta));
+			for (int i = 0; i < count; ++i) {
+				float j = fract(base_ign_yx + 0.61803399 * float(i + ring * 19));
+				float r = mix(radius, mix(rh, rl, j), jitter_mix);
+				float phi = (fract((theta - rotation) * inv_sector + 0.5) - 0.5) * sector;
+				float p2 = phi * phi;
+				float sc = mix(cos_half / max(1.0 + p2 * (-0.49983 + 0.04114 * p2), 0.15), 1.0, curvature);
+				float distance_fraction = r * sc;
+				vec2 aperture = dir * distance_fraction;
+				hvec2 cd = hvec2(aperture) - ce_shift;
+				half cat = use_ce ? (half(1.0) - smoothstep(half(0.8464), half(1.0816), dot(cd, cd))) : half(1.0);
+				if (cat >= half(0.01)) {
+					ivec2 q = clamp(p + ivec2(round(aperture * far_r_f)), ivec2(0), max_p);
+					hvec4 s = hvec4(texelFetch(source, q, 0));
+					if (s.a > half(-0.25)) {
+						half depth_ok = smoothstep(half(-0.25), half(0.75), s.a) * smoothstep(depth_edge0, depth_edge1, s.a);
+						half dist = far_radius * half(distance_fraction);
+						half overlap = smoothstep(dist - half(0.75), dist + half(0.75), s.a);
+						half w = cat * depth_ok * overlap;
+						if (w > half(0.0)) {
+							// Shared cubic radial basis for both spherical aberration and LoCA.
+							half far_rho = clamp(dist / max(s.a, half(1e-4)), half(0.0), half(1.0));
+							half basis = (use_sph || use_loca) ? (half(2.5) * far_rho * far_rho * far_rho - half(1.0)) : half(0.0);
+							if (use_sph) {
+								w *= max(half(1.0) + sph_k * basis, half(0.15));
+							}
+							hvec3 tint = hvec3(1.0);
+							if (use_loca) {
+								half ls = loca_base * smoothstep(half(0.5), half(2.5), s.a);
+								tint = max(hvec3(1.0) + (ls * basis) * hvec3(-0.32, 0.42, -0.10), hvec3(0.25));
+							}
+							// Emitted far highlights are already pre-zeroed in PREFILTER (zero highlights fetches!).
+							bg += hvec4(s.rgb * tint, half(1.0)) * w;
+						}
+					}
+				}
+				theta += dtheta;
+				dir = vec2(dir.x * cs - dir.y * sn, dir.x * sn + dir.y * cs);
+			}
+		}
+		background = vec4(vec3(bg.rgb) / max(float(bg.a), 1e-5), bg.a > half(0.0) ? float(center) : 0.0);
+		foreground = vec4(0.0);
+		return;
+	}
+
+	// Near-field or mixed silhouette path.
+	hvec4 bg = hvec4(0.0), fg = hvec4(0.0);
+	half background_coc = half(0.0);
+	half valid = half(0.0);
+	half fg_cov = half(0.0);
+	float far_r_f = float(far_radius);
+	float near_r_f = float(near_radius);
+
+	// Center tap (ring 0, reusing center_tap).
+	{
+		half cat = use_ce ? (half(1.0) - smoothstep(half(0.8464), half(1.0816), dot(ce_shift, ce_shift))) : half(1.0);
+		if (cat >= half(0.01)) {
+			valid += cat;
+			hvec4 s = center_tap;
+			half sph0 = use_sph ? max(half(1.0) - sph_k, half(0.15)) : half(1.0);
+			if (do_far) {
+				half depth_ok = smoothstep(half(-0.25), half(0.75), s.a) * smoothstep(depth_edge0, depth_edge1, s.a);
+				half overlap = smoothstep(half(-0.75), half(0.75), s.a);
+				half w = cat * depth_ok * overlap * sph0;
+				hvec3 tint = hvec3(1.0);
+				if (use_loca) {
+					half ls = loca_base * smoothstep(half(0.5), half(2.5), s.a);
+					tint = max(hvec3(1.0) - ls * hvec3(-0.32, 0.42, -0.10), hvec3(0.25));
+				}
+				bg += hvec4(s.rgb * tint, half(1.0)) * w;
 			}
 			if (do_near) {
-				if (s.a < -0.25) {
-					float overlap = smoothstep(-0.75, 0.75, -s.a);
-					bool near_emitted = false;
-					if (s.a <= -4.0 && max(s.r, max(s.g, s.b)) > 1.0) {
-						near_emitted = texelFetch(highlights, p, 0).a < 0.0;
-					}
-					if (!near_emitted) {
-						float w = cat * overlap * bokeh_spherical_weight(0.0, params.spherical_aberration);
-						vec3 tint = bokeh_loca_tint(0.0, -1.0, params.chromatic_aberration * smoothstep(0.5, 2.5, -s.a));
-						fg += vec4(s.rgb * tint, 1.0) * w;
+				if (s.a < half(-0.25)) {
+					if (s.r >= half(0.0)) {
+						half overlap = smoothstep(half(-0.75), half(0.75), -s.a);
+						half w = cat * overlap * sph0;
+						hvec3 tint = hvec3(1.0);
+						if (use_loca) {
+							half ls = loca_base * smoothstep(half(0.5), half(2.5), -s.a);
+							tint = max(hvec3(1.0) - ls * hvec3(0.35, -0.45, 0.30), hvec3(0.25));
+						}
+						fg += hvec4(s.rgb * tint, half(1.0)) * w;
 						fg_cov += cat * overlap;
 					}
 				} else if (reconstruct) {
-					vec3 residual = vec3(0.0);
-					if (s.a >= 4.0 && max(s.r, max(s.g, s.b)) > 1.0) {
-						vec4 h = texelFetch(highlights, p, 0);
-						residual = h.a > 0.0 ? h.rgb : vec3(0.0);
+					bool defocused = s.a > half(0.25);
+					half w = cat * (defocused ? sph0 : half(1.0));
+					hvec3 tint = hvec3(1.0);
+					if (defocused && use_loca) {
+						half ls = loca_base * smoothstep(half(0.5), half(2.5), s.a);
+						tint = max(hvec3(1.0) - ls * hvec3(-0.32, 0.42, -0.10), hvec3(0.25));
 					}
-					float w = cat * (s.a > 0.25 ? bokeh_spherical_weight(0.0, params.spherical_aberration) : 1.0);
-					vec3 tint = s.a > 0.25 ? bokeh_loca_tint(0.0, 1.0, params.chromatic_aberration * smoothstep(0.5, 2.5, s.a)) : vec3(1.0);
-					bg += vec4((s.rgb - residual) * tint, 1.0) * w;
+					bg += hvec4(s.rgb * tint, half(1.0)) * w;
 					background_coc += s.a * w;
 				}
 			}
 		}
 	}
 
-	// CoC-adaptive stratified rings (7 / 19 / 37 taps) clamped by tier max_rings.
-	// Each ring count uses exact area-conserving annuli spanning [0, 1] with outer
-	// nominal radius = ring / num_rings so rim sampling and LoCA/SA radial profiles stay exact.
-	float max_r = max(far_radius, near_radius);
+	float max_r = max(far_r_f, near_r_f);
 	int tier_rings = max_r <= 1.75 ? 1 : (max_r <= 4.5 ? 2 : 3);
-	int cap_rings = int(clamp(params.max_rings, 1u, 3u));
 	int num_rings = min(tier_rings, cap_rings);
 
-	float base_ign = ign(gl_FragCoord.xy, frame);
-	float base_ign_yx = ign(gl_FragCoord.yx, frame);
 	for (int ring = 1; ring <= num_rings; ++ring) {
 		int count = 6 * ring;
 		float dtheta = ring == 1 ? 1.04719755 : (ring == 2 ? 0.52359878 : 0.34906585);
@@ -113,16 +214,14 @@ void main() {
 		float sn = ring == 1 ? 0.86602540 : (ring == 2 ? 0.5 : 0.34202014);
 		float rl, rh, radius;
 		if (num_rings == 1) {
-			rl = 0.37796447;
-			rh = 1.00000000;
-			radius = 1.00000000;
+			rl = 0.37796447; rh = 1.0; radius = 1.0;
 		} else if (num_rings == 2) {
 			rl = ring == 1 ? 0.22941573 : 0.60697698;
-			rh = ring == 1 ? 0.60697698 : 1.00000000;
+			rh = ring == 1 ? 0.60697698 : 1.0;
 			radius = float(ring) * 0.5;
 		} else {
 			rl = ring == 1 ? 0.16439899 : (ring == 2 ? 0.43495884 : 0.71660166);
-			rh = ring == 1 ? 0.43495884 : (ring == 2 ? 0.71660166 : 1.00000000);
+			rh = ring == 1 ? 0.43495884 : (ring == 2 ? 0.71660166 : 1.0);
 			radius = float(ring) * (1.0 / 3.0);
 		}
 		float theta = dtheta * fract(base_ign + 0.371 * float(ring));
@@ -130,66 +229,68 @@ void main() {
 		for (int i = 0; i < count; ++i) {
 			float j = fract(base_ign_yx + 0.61803399 * float(i + ring * 19));
 			float r = mix(radius, mix(rh, rl, j), jitter_mix);
-			float phi = (fract((theta - params.rotation) * inv_sector + 0.5) - 0.5) * sector;
+			float phi = (fract((theta - rotation) * inv_sector + 0.5) - 0.5) * sector;
 			float p2 = phi * phi;
-			float sc = mix(cos_half / max(1.0 + p2 * (-0.49983 + 0.04114 * p2), 0.15), 1.0, params.curvature);
+			float sc = mix(cos_half / max(1.0 + p2 * (-0.49983 + 0.04114 * p2), 0.15), 1.0, curvature);
 			float distance_fraction = r * sc;
 			vec2 aperture = dir * distance_fraction;
-			vec2 cd = aperture - ce_shift;
-			float cat = use_ce ? (1.0 - smoothstep(0.8464, 1.0816, dot(cd, cd))) : 1.0;
-			if (cat >= 0.01) {
+			hvec2 cd = hvec2(aperture) - ce_shift;
+			half cat = use_ce ? (half(1.0) - smoothstep(half(0.8464), half(1.0816), dot(cd, cd))) : half(1.0);
+			if (cat >= half(0.01)) {
 				valid += cat;
 				if (do_far) {
-					ivec2 q = clamp(p + ivec2(round(aperture * far_radius)), ivec2(0), size - 1);
-					vec4 s = texelFetch(source, q, 0);
-					float depth_ok = smoothstep(-0.25, 0.75, s.a) * smoothstep(center - 1.0, center + 0.5, s.a + 0.75);
-					float dist = far_radius * distance_fraction;
-					float overlap = smoothstep(dist - 0.75, dist + 0.75, s.a);
-					vec3 residual = vec3(0.0);
-					if (s.a >= 4.0 && max(s.r, max(s.g, s.b)) > 1.0) {
-						vec4 h = texelFetch(highlights, q, 0);
-						residual = h.a > 0.0 ? h.rgb : vec3(0.0);
+					ivec2 q = clamp(p + ivec2(round(aperture * far_r_f)), ivec2(0), max_p);
+					hvec4 s = hvec4(texelFetch(source, q, 0));
+					if (s.a > half(-0.25)) {
+						half depth_ok = smoothstep(half(-0.25), half(0.75), s.a) * smoothstep(depth_edge0, depth_edge1, s.a);
+						half dist = far_radius * half(distance_fraction);
+						half overlap = smoothstep(dist - half(0.75), dist + half(0.75), s.a);
+						half w = cat * depth_ok * overlap;
+						if (w > half(0.0)) {
+							half far_rho = clamp(dist / max(s.a, half(1e-4)), half(0.0), half(1.0));
+							half basis = (use_sph || use_loca) ? (half(2.5) * far_rho * far_rho * far_rho - half(1.0)) : half(0.0);
+							if (use_sph) {
+								w *= max(half(1.0) + sph_k * basis, half(0.15));
+							}
+							hvec3 tint = hvec3(1.0);
+							if (use_loca) {
+								half ls = loca_base * smoothstep(half(0.5), half(2.5), s.a);
+								tint = max(hvec3(1.0) + (ls * basis) * hvec3(-0.32, 0.42, -0.10), hvec3(0.25));
+							}
+							bg += hvec4(s.rgb * tint, half(1.0)) * w;
+						}
 					}
-					float far_rho = clamp(dist / max(s.a, 1e-4), 0.0, 1.0);
-					float far_sph = bokeh_spherical_weight(far_rho, params.spherical_aberration);
-					float w = cat * depth_ok * overlap * far_sph;
-					vec3 tint = bokeh_loca_tint(far_rho, 1.0, params.chromatic_aberration * smoothstep(0.5, 2.5, s.a));
-					bg += vec4((s.rgb - residual) * tint, 1.0) * w;
 				}
 				if (do_near) {
-					ivec2 q = clamp(p + ivec2(round(aperture * near_radius)), ivec2(0), size - 1);
-					vec4 s = texelFetch(source, q, 0);
-					if (s.a < -0.25) {
-						float dist = near_radius * distance_fraction;
-						float overlap = smoothstep(dist - 0.75, dist + 0.75, -s.a);
-						bool near_emitted = false;
-						if (s.a <= -4.0 && max(s.r, max(s.g, s.b)) > 1.0) {
-							near_emitted = texelFetch(highlights, q, 0).a < 0.0;
-						}
-						if (!near_emitted) {
-							// Evaluate radial optical weights in the sample's own bokeh disk radius (-s.a),
-							// not the dilated 16x16 tile max, so flat foreground surfaces stay neutral and tile-seam-free.
-							float near_rho = clamp(dist / max(-s.a, 1e-4), 0.0, 1.0);
-							float near_sph = bokeh_spherical_weight(near_rho, params.spherical_aberration);
-							float w = cat * overlap * near_sph;
-							vec3 tint = bokeh_loca_tint(near_rho, -1.0, params.chromatic_aberration * smoothstep(0.5, 2.5, -s.a));
-							fg += vec4(s.rgb * tint, 1.0) * w;
+					ivec2 q = clamp(p + ivec2(round(aperture * near_r_f)), ivec2(0), max_p);
+					hvec4 s = hvec4(texelFetch(source, q, 0));
+					if (s.a < half(-0.25)) {
+						if (s.r >= half(0.0)) {
+							half dist = near_radius * half(distance_fraction);
+							half overlap = smoothstep(dist - half(0.75), dist + half(0.75), -s.a);
+							half near_rho = clamp(dist / max(-s.a, half(1e-4)), half(0.0), half(1.0));
+							half basis = (use_sph || use_loca) ? (half(2.5) * near_rho * near_rho * near_rho - half(1.0)) : half(0.0);
+							half w = cat * overlap * (use_sph ? max(half(1.0) + sph_k * basis, half(0.15)) : half(1.0));
+							hvec3 tint = hvec3(1.0);
+							if (use_loca) {
+								half ls = loca_base * smoothstep(half(0.5), half(2.5), -s.a);
+								tint = max(hvec3(1.0) + (ls * basis) * hvec3(0.35, -0.45, 0.30), hvec3(0.25));
+							}
+							fg += hvec4(s.rgb * tint, half(1.0)) * w;
 							fg_cov += cat * overlap;
 						}
 					} else if (reconstruct) {
-						// Reuse the near aperture tap to see around the occluder.
-						// Include focused surfaces and leave HDR peaks to the sprite pass.
-						vec3 residual = vec3(0.0);
-						if (s.a >= 4.0 && max(s.r, max(s.g, s.b)) > 1.0) {
-							vec4 h = texelFetch(highlights, q, 0);
-							residual = h.a > 0.0 ? h.rgb : vec3(0.0);
+						half dist = near_radius * half(distance_fraction);
+						bool defocused = s.a > half(0.25);
+						half far_rho = defocused ? clamp(dist / max(s.a, half(1e-4)), half(0.0), half(1.0)) : half(0.0);
+						half basis = (defocused && (use_sph || use_loca)) ? (half(2.5) * far_rho * far_rho * far_rho - half(1.0)) : half(0.0);
+						half w = cat * ((defocused && use_sph) ? max(half(1.0) + sph_k * basis, half(0.15)) : half(1.0));
+						hvec3 tint = hvec3(1.0);
+						if (defocused && use_loca) {
+							half ls = loca_base * smoothstep(half(0.5), half(2.5), s.a);
+							tint = max(hvec3(1.0) + (ls * basis) * hvec3(-0.32, 0.42, -0.10), hvec3(0.25));
 						}
-						float dist = near_radius * distance_fraction;
-						float far_rho = s.a > 0.25 ? clamp(dist / max(s.a, 1e-4), 0.0, 1.0) : 0.0;
-						float far_sph = s.a > 0.25 ? bokeh_spherical_weight(far_rho, params.spherical_aberration) : 1.0;
-						float w = cat * far_sph;
-						vec3 tint = s.a > 0.25 ? bokeh_loca_tint(far_rho, 1.0, params.chromatic_aberration * smoothstep(0.5, 2.5, s.a)) : vec3(1.0);
-						bg += vec4((s.rgb - residual) * tint, 1.0) * w;
+						bg += hvec4(s.rgb * tint, half(1.0)) * w;
 						background_coc += s.a * w;
 					}
 				}
@@ -198,10 +299,8 @@ void main() {
 			dir = vec2(dir.x * cs - dir.y * sn, dir.x * sn + dir.y * cs);
 		}
 	}
-	// The tent recognizes CoC > 0.25 as valid, even for a reconstructed focal plane.
-	float bg_coc = reconstruct ? max(background_coc / max(bg.a, 1e-5), 0.5) : center;
-	background = vec4(bg.rgb / max(bg.a, 1e-5), bg.a > 0.0 ? bg_coc : 0.0);
-	float alpha = clamp(2.0 * fg_cov / max(valid, 1.0), 0.0, 1.0);
-	// Premultiply before the tent and bilinear reads to avoid dark fringes.
-	foreground = vec4(fg.rgb / max(fg.a, 1e-5) * alpha, alpha);
+	float bg_coc = reconstruct ? max(float(background_coc) / max(float(bg.a), 1e-5), 0.5) : float(center);
+	background = vec4(vec3(bg.rgb) / max(float(bg.a), 1e-5), bg.a > half(0.0) ? bg_coc : 0.0);
+	float alpha = clamp(2.0 * float(fg_cov) / max(float(valid), 1.0), 0.0, 1.0);
+	foreground = vec4(vec3(fg.rgb) / max(float(fg.a), 1e-5) * alpha, alpha);
 }

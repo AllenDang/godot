@@ -203,19 +203,21 @@ struct BokehDOF::Diaphragm {
 	RID emit_pipeline;
 
 	Diaphragm() {
-		coc.initialize({ "", "#define PREFILTER" });
+		RD *rd = RD::get_singleton();
+		const String fp16_def = rd->has_feature(RD::SUPPORTS_HALF_FLOAT) ? "#define EXPLICIT_FP16\n" : "";
+		coc.initialize({ fp16_def, fp16_def + "#define PREFILTER\n" });
 		dilate.initialize({ "", "#define DILATE" });
-		gather.initialize(Vector<String>{ "" });
+		gather.initialize(Vector<String>{ fp16_def });
 		highlights.initialize({ "", "#define NEAR_HIGHLIGHTS" });
-		composite.initialize({ "#define FLOOD_FILL", "#define FLOOD_FILL\n#define TEMPORAL_DOF", "" });
+		composite.initialize({ fp16_def + "#define FLOOD_FILL\n", fp16_def + "#define FLOOD_FILL\n#define TEMPORAL_DOF\n", fp16_def });
 		autofocus.initialize(Vector<String>{ "" });
 		autofocus_version = autofocus.version_create();
 		autofocus_shader = autofocus.version_get_shader(autofocus_version, 0);
-		autofocus_pipeline = RD::get_singleton()->compute_pipeline_create(autofocus_shader);
-		emit.initialize(Vector<String>{ "" });
+		autofocus_pipeline = rd->compute_pipeline_create(autofocus_shader);
+		emit.initialize(Vector<String>{ fp16_def });
 		emit_version = emit.version_create();
 		emit_shader = emit.version_get_shader(emit_version, 0);
-		emit_pipeline = RD::get_singleton()->compute_pipeline_create(emit_shader);
+		emit_pipeline = rd->compute_pipeline_create(emit_shader);
 		int pass = 0;
 		for (int i = 0; i < 5; ++i) {
 			ShaderRD *program = programs[i];
@@ -681,6 +683,7 @@ void BokehDOF::bokeh_dof_aaa(const RenderDataRD *p_data, bool p_back_depth, bool
 	push.eff_full_packed = pack_sz(eff_full);
 	push.eff_half_packed = pack_sz(eff_half);
 	push.eff_tiles_packed = pack_sz(eff_tiles);
+	push.pad1 = tier_budget.dof_max_scatter_sprites > 0 ? 1u : 0u;
 	const StringName scope = SNAME("bokeh_dof");
 	RD *rd = RD::get_singleton();
 	auto *sets = UniformSetCacheRD::get_singleton();
@@ -837,12 +840,13 @@ void BokehDOF::bokeh_dof_aaa(const RenderDataRD *p_data, bool p_back_depth, bool
 		push.far_z = p_data->scene_data->view_projection[eye].get_z_far();
 		const RID color = rb->get_internal_texture(eye);
 		const RID depth = p_back_depth ? rb->get_texture_slice(RB_SCOPE_BUFFERS, RB_TEX_BACK_DEPTH, eye, 0) : rb->get_depth_texture(eye);
-		auto target = [&](const StringName &name, Size2i size, RD::DataFormat format = RD::DATA_FORMAT_R16G16B16A16_SFLOAT, bool transient = true) {
+		auto target = [&](const StringName &name, Size2i size, RD::DataFormat format = RD::DATA_FORMAT_R16G16B16A16_SFLOAT, bool transient = true, uint32_t extra_usage = 0u) {
 			if (!rb->has_texture(scope, name)) {
+				const uint32_t usage = RD::TEXTURE_USAGE_SAMPLING_BIT | RD::TEXTURE_USAGE_COLOR_ATTACHMENT_BIT | extra_usage;
 				if (transient) {
-					rb->create_transient_texture(scope, name, RenderSceneBuffersRD::TRANSIENT_GROUP_DOF, format, RD::TEXTURE_USAGE_SAMPLING_BIT | RD::TEXTURE_USAGE_COLOR_ATTACHMENT_BIT, RD::TEXTURE_SAMPLES_1, size);
+					rb->create_transient_texture(scope, name, RenderSceneBuffersRD::TRANSIENT_GROUP_DOF, format, usage, RD::TEXTURE_SAMPLES_1, size);
 				} else {
-					rb->create_texture(scope, name, format, RD::TEXTURE_USAGE_SAMPLING_BIT | RD::TEXTURE_USAGE_COLOR_ATTACHMENT_BIT, RD::TEXTURE_SAMPLES_1, size);
+					rb->create_texture(scope, name, format, usage, RD::TEXTURE_SAMPLES_1, size);
 				}
 			}
 			return rb->get_texture_slice(scope, name, eye, 0);
@@ -852,7 +856,7 @@ void BokehDOF::bokeh_dof_aaa(const RenderDataRD *p_data, bool p_back_depth, bool
 		const RID coc = target(SNAME("full_coc"), max_full, RD::DATA_FORMAT_R16_SFLOAT, false);
 		const RID source = target(SNAME("prefilter"), max_half);
 		const RID highlights = target(SNAME("highlights"), max_half);
-		RID tile = target(SNAME("fg_tile_coc"), max_tiles, RD::DATA_FORMAT_R16_SFLOAT);
+		RID tile = target(SNAME("fg_tile_coc"), max_tiles, RD::DATA_FORMAT_R16_SFLOAT, true, RD::TEXTURE_USAGE_STORAGE_BIT);
 		RID dilated = target(SNAME("dilated_fg_coc"), max_tiles, RD::DATA_FORMAT_R16_SFLOAT);
 		const RID bg = target(SNAME("bg_gather"), max_half);
 		const RID fg = target(SNAME("fg_gather"), max_half);
@@ -916,30 +920,31 @@ void BokehDOF::bokeh_dof_aaa(const RenderDataRD *p_data, bool p_back_depth, bool
 		}
 		draw(Pass::PREFILTER, fbs->get_cache(source, highlights), sample(0, color), sample(1, coc));
 		const bool scatter_enabled = tier_budget.dof_max_scatter_sprites > 0;
+		if (eye == 0) {
+			RENDER_TIMESTAMP("DoF: Emit");
+		}
 		if (scatter_enabled) {
-			if (eye == 0) {
-				RENDER_TIMESTAMP("DoF: Emit");
-			}
 			const uint32_t init_args[8] = { 6u, 0u, 0u, 0u, 6u, 0u, 0u, 0u };
 			rd->buffer_update(indirect_buf, 0, sizeof(init_args), init_args);
-			RID emit_set = sets->get_cache(diaphragm->emit_shader, 0,
-					sample(0, source),
-					sample(1, highlights),
-					RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 2, indirect_buf),
-					RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 3, far_buf),
-					RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 4, near_buf));
-			const int32_t emit_push[4] = { eff_half.x, eff_half.y, tier_budget.dof_max_scatter_sprites, 0 };
-			RD::ComputeListID emit_cl = rd->compute_list_begin();
-			rd->compute_list_bind_compute_pipeline(emit_cl, diaphragm->emit_pipeline);
-			rd->compute_list_bind_uniform_set(emit_cl, emit_set, 0);
-			rd->compute_list_set_push_constant(emit_cl, emit_push, sizeof(emit_push));
-			rd->compute_list_dispatch(emit_cl, (eff_half.x + 7) / 8, (eff_half.y + 7) / 8, 1);
-			rd->compute_list_end();
 		}
+		// Fused 16x16 Emit + Foreground TileMin compute pass replaces serial 256-tap TILE_MIN fragment pass.
+		RID emit_set = sets->get_cache(diaphragm->emit_shader, 0,
+				sample(0, source),
+				sample(1, highlights),
+				RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 2, indirect_buf),
+				RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 3, far_buf),
+				RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 4, near_buf),
+				RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 5, tile));
+		const int32_t emit_push[4] = { eff_half.x, eff_half.y, scatter_enabled ? tier_budget.dof_max_scatter_sprites : 0, 0 };
+		RD::ComputeListID emit_cl = rd->compute_list_begin();
+		rd->compute_list_bind_compute_pipeline(emit_cl, diaphragm->emit_pipeline);
+		rd->compute_list_bind_uniform_set(emit_cl, emit_set, 0);
+		rd->compute_list_set_push_constant(emit_cl, emit_push, sizeof(emit_push));
+		rd->compute_list_dispatch(emit_cl, (eff_half.x + 15) / 16, (eff_half.y + 15) / 16, 1);
+		rd->compute_list_end();
 		if (eye == 0) {
 			RENDER_TIMESTAMP("DoF: Tile+Dilate");
 		}
-		draw(Pass::TILE_MIN, fbs->get_cache(tile), sample(0, source));
 		draw(Pass::DILATE, fbs->get_cache(dilated), sample(0, tile));
 		if (lens.max_coc_px > 32.0f) {
 			// A 24 half-pixel radius can reach a second tile.
@@ -949,7 +954,7 @@ void BokehDOF::bokeh_dof_aaa(const RenderDataRD *p_data, bool p_back_depth, bool
 		if (eye == 0) {
 			RENDER_TIMESTAMP("DoF: Gather");
 		}
-		draw(Pass::GATHER, fbs->get_cache(bg, fg), sample(0, source), sample(1, dilated), sample(2, highlights));
+		draw(Pass::GATHER, fbs->get_cache(bg, fg), sample(0, source), sample(1, dilated));
 		if (scatter_enabled) {
 			if (eye == 0) {
 				RENDER_TIMESTAMP("DoF: Scatter");
@@ -989,7 +994,7 @@ void BokehDOF::bokeh_dof_aaa(const RenderDataRD *p_data, bool p_back_depth, bool
 			RID fb = fbs->get_cache(bg_out, fg_out);
 			RID set = sets->get_cache(diaphragm->shaders[Pass::FLOOD_FILL_TEMPORAL], 0,
 					sample(0, bg), sample(1, fg), sample(2, bg_hist_read, true), sample(3, fg_hist_read, true),
-					sample(4, depth), sample(5, vel_tex), sample(6, prev_exp));
+					sample(4, depth), sample(5, vel_tex), sample(6, prev_exp), sample(7, dilated, true));
 			const Rect2i region = drs_active ? Rect2i(Point2i(), eff_half) : Rect2i();
 			auto list = rd->draw_list_begin(fb, RD::DRAW_IGNORE_COLOR_ALL, Vector<Color>(), 1.0f, 0, region);
 			rd->draw_list_bind_render_pipeline(list, diaphragm->pipelines[Pass::FLOOD_FILL_TEMPORAL].get_render_pipeline(RD::INVALID_ID, rd->framebuffer_get_format(fb)));
@@ -998,7 +1003,7 @@ void BokehDOF::bokeh_dof_aaa(const RenderDataRD *p_data, bool p_back_depth, bool
 			rd->draw_list_draw(list, false, 1, 3);
 			rd->draw_list_end();
 		} else {
-			draw(Pass::FLOOD_FILL, fbs->get_cache(bg_out, fg_out), sample(0, bg), sample(1, fg));
+			draw(Pass::FLOOD_FILL, fbs->get_cache(bg_out, fg_out), sample(0, bg), sample(1, fg), sample(2, dilated, true));
 		}
 		if (eye == 0) {
 			RENDER_TIMESTAMP("DoF: Composite");
