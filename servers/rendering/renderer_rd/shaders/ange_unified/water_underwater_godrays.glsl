@@ -89,11 +89,13 @@ void main() {
 			phase += 0.61803399;
 			float t = path * a*a + (float(i)+jitter)*stride;
 			float shadow = shaft_visibility(start + view_ray * t);
-			float column = max(0., -(d + ray.y*t)) / max(-incident.y,.1);
-			vec2 entry = origin.xz + ray.xz*t - incident.xz*column;
-			float focus = shaft_focus(entry * water.water_caustic_params.x, radius);
-			sum += exp(-water.water_extinction.rgb * (t + column)) *
-					(stride * shadow * (0.40 + 0.45 * focus) * smoothstep(.14,1.5,t));
+			if (shadow > 0.0) {
+				float column = max(0., -(d + ray.y*t)) / max(-incident.y,.1);
+				vec2 entry = origin.xz + ray.xz*t - incident.xz*column;
+				float focus = shaft_focus(entry * water.water_caustic_params.x, radius);
+				sum += exp(-water.water_extinction.rgb * (t + column)) *
+						(stride * shadow * (0.40 + 0.45 * focus) * smoothstep(.14,1.5,t));
+			}
 		}
 		imageStore(shafts, ivec3(p,layer), vec4(source*sum, path));
 	}

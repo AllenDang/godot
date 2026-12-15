@@ -390,7 +390,7 @@ void SceneShaderAngeUnified::ShaderData::_create_pipeline(PipelineKey p_pipeline
 	} else if (p_pipeline_key.version == SHADER_VERSION_WATER_UNDERSIDE || p_pipeline_key.version == SHADER_VERSION_WATER_UNDERSIDE_SUBPASS) {
 		blend_state = blend_state_blend;
 		depth_stencil_state.enable_depth_test = true;
-		depth_stencil_state.enable_depth_write = false;
+		depth_stencil_state.enable_depth_write = p_pipeline_key.water_depth_write;
 		depth_stencil_state.depth_compare_operator = RD::COMPARE_OP_GREATER_OR_EQUAL;
 	} else if (is_gbuffer_pass) {
 		// Subpass 0 writes 5 color targets: SceneColor + GBuf0 + GBuf1 + GBuf2 + GBufDepth

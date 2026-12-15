@@ -1345,10 +1345,14 @@ void main() {
 
 #ifdef MODE_WATER_UNDERSIDE
 #if defined(SINGLE_LAYER_WATER) && !defined(MODE_UNSHADED)
-	CameraWaterTransport path = camera_water_transport_for(vertex, false);
-	vec3 interface_rgb = water_underside(vertex, normal_highp);
-	vec3 lit = camera_water_color(interface_rgb, path) / float(sc_luminance_multiplier());
+	float wu_len2 = dot(vertex, vertex);
+	float wu_inv = inversesqrt(max(wu_len2, 1e-20));
+	vec3 wu_ray_dir = vertex * wu_inv;
+	CameraWaterTransport path = camera_water_transport_ray(vertex, wu_ray_dir, wu_len2 * wu_inv, false);
 	float coverage = premul_alpha_highp * path.coverage;
+	if (coverage <= 0.0) discard;
+	vec3 interface_rgb = water_underside_ray(vertex, wu_ray_dir, normal_highp);
+	vec3 lit = camera_water_color(interface_rgb, path) / float(sc_luminance_multiplier());
 	frag_color = vec4(clamp(camera_water_lens_with_d(lit, path.water_d), vec3(0.0), vec3(65000.0)) * coverage, coverage);
 #else
 	discard;

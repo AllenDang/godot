@@ -2556,8 +2556,16 @@ void RenderAngeUnified::_render_scene(RenderDataRD *p_render_data, const Color &
 				if (inline_water_timing && (measure_water || RSG::utilities->capturing_timestamps)) RD::get_singleton()->capture_draw_timestamp(SNAME("> Water surface"));
 				_render_list(p_list, p_format, &water_params, 0, water_count);
 				if (camera_in_water && !is_multiview) {
+					const float *wl = active_ubo_cpu.water_view.waterline;
+					const float wl_min = MIN(MIN(wl[0], wl[1]), MIN(wl[2], wl[3]));
+					const float wl_max = MAX(MAX(wl[0], wl[1]), MAX(wl[2], wl[3]));
+					const float wl_margin = MAX(0.05f, 0.25f * (wl_max - wl_min));
+					const float wl_wave_pad = active_ubo_cpu.water_profile.control[0] > 0.5f ? (Math::abs(active_ubo_cpu.water_profile.control[1]) + 0.05f) : 0.0f;
+					// When the entire near-plane is strictly submerged, underside water overwrites
+					// above-water background with coverage == 1.0, so writing depth matches top-side water
+					// and enables next-frame Hi-Z/ShadowReceiverMask culling behind the water surface.
 					water_params.water_underside = true;
-					water_params.water_depth_write = false;
+					water_params.water_depth_write = (wl_max + wl_wave_pad < -wl_margin);
 					water_params.reverse_cull = !water_params.reverse_cull;
 					water_params.fused_subpass = -1;
 					_render_list(p_list, p_format, &water_params, 0, water_count);

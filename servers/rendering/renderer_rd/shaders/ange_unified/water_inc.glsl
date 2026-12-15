@@ -108,8 +108,8 @@ vec3 water_window_sky(vec3 direction) {
 	return color * 2.8;
 }
 
-vec3 water_underside(vec3 vertex, vec3 wave_n) {
-	vec3 v = projection_matrix[3][3] > 0.5 ? vec3(0,0,1) : normalize(-vertex);
+vec3 water_underside_ray(vec3 vertex, vec3 ray_dir, vec3 wave_n) {
+	vec3 v = projection_matrix[3][3] > 0.5 ? vec3(0,0,1) : -ray_dir;
 	vec3 n = -normalize(wave_n);
 	float ci = clamp(dot(v, n), 0.0, 1.0);
 	const float eta = 1.333;
@@ -133,8 +133,12 @@ vec3 water_underside(vec3 vertex, vec3 wave_n) {
 		}
 		if (scene_data.directional_light_count > 0u) {
 			float sun = clamp(dot(through,directional_lights.data[0].direction),0.0,1.0);
-			window += directional_lights.data[0].color * directional_lights.data[0].energy *
-					(4.5*pow(sun,900.0)+.42*pow(sun,22.0));
+			float s2 = sun * sun;
+			float s4 = s2 * s2;
+			float s8 = s4 * s4;
+			float s22 = (s8 * s8) * s4 * s2;
+			float sun_disk = sun > 0.96 ? (4.5 * pow(sun, 900.0)) : 0.0;
+			window += directional_lights.data[0].color * directional_lights.data[0].energy * (sun_disk + 0.42 * s22);
 		}
 	}
 	vec3 up = scene_data.inv_view_matrix[1].xyz;
@@ -145,19 +149,26 @@ vec3 water_underside(vec3 vertex, vec3 wave_n) {
 		// Only accept reflected opaque receivers inside the water column.
 		// Probe a bounded segment, never project through the eye plane.
 		vec2 depth_size = vec2(textureSize(sampler2D(water_opaque_depth,SAMPLER_NEAREST_CLAMP),0));
+		// Hoist linear clip-space endpoints out of the 6-step loop (projection is affine along the ray).
+		vec4 clip_v = projection_matrix * vec4(vertex, 1.0);
+		vec4 clip_b = projection_matrix * vec4(bounce, 0.0);
+		vec2 inv_p_diag = vec2(inv_projection_matrix[0].x, inv_projection_matrix[1].y);
 		for (int i=1; i<=6; ++i) {
-			vec3 q = vertex + bounce * (0.17 * float(i*i));
-			if (q.z >= -0.01) break;
-			vec2 st = water_project(q);
+			float step_t = 0.17 * float(i * i);
+			float qz = vertex.z + bounce.z * step_t;
+			if (qz >= -0.01) break;
+			vec4 clip_q = clip_v + clip_b * step_t;
+			vec2 st = clip_q.xy / clip_q.w * 0.5 + 0.5;
 			vec2 edge = min(st,1.0-st);
 			if (min(edge.x,edge.y) <= .001) break;
 			ivec2 pixel = ivec2(st * depth_size);
 			float z = texelFetch(sampler2D(water_opaque_depth,SAMPLER_NEAREST_CLAMP),pixel,0).r;
 			if (z <= 0.0) continue;
-			vec4 p = inv_projection_matrix * vec4(st*2.0-1.0,z,1.0);
+			vec4 p = inv_projection_matrix[2] * z + inv_projection_matrix[3];
+			p.xy += inv_p_diag * (st * 2.0 - 1.0);
 			vec3 hit = p.xyz / p.w;
 			float below = dot(vertex-hit,up);
-			if (below < .025 || abs(hit.z-q.z) > .16+.17*float(i)) continue;
+			if (below < .025 || abs(hit.z-qz) > .16+.17*float(i)) continue;
 			vec3 scene = texelFetch(sampler2D(water_scene_color_full,SAMPLER_NEAREST_CLAMP),pixel,0).rgb * float(sc_luminance_multiplier());
 			float w = smoothstep(0.,.06,min(edge.x,edge.y))*smoothstep(.025,.16,below);
 			submerged = mix(submerged, scene, w);
@@ -166,6 +177,9 @@ vec3 water_underside(vec3 vertex, vec3 wave_n) {
 	}
 #endif
 	return mix(window,submerged,fresnel);
+}
+vec3 water_underside(vec3 vertex, vec3 wave_n) {
+	return water_underside_ray(vertex, normalize(vertex), wave_n);
 }
 #endif
 
