@@ -67,6 +67,7 @@ struct ScreenGIHistory {
 		bool screen_trace = false;
 		bool ao_only = false;
 		bool filter = false;
+		bool spatial_filter = false;
 		bool populated = false;
 
 		Size2i mip_extents[5];
@@ -78,12 +79,16 @@ struct ScreenGIHistory {
 		RID guide_mip[5];
 		RID raw_gi_tex;
 		RID raw_bent_tex;
+		RID mid_gi_tex;
+		RID mid_bent_tex;
+		RID mid_sigma_tex;
 		RID filtered_gi_tex[2];
 		RID filtered_bent_tex[2];
 
 		RID guide_uset[2][5];
 		RID screen_uset[2];
-		RID denoise_uset[2];
+		RID denoise_p1_uset[2];
+		RID denoise_p2_uset[2];
 		struct PyramidEntry {
 			RID src_z;
 			RID src_color;
@@ -145,15 +150,27 @@ private:
 		SCREEN_VARIANT_COUNT,
 	};
 
+	enum DenoiseVariant {
+		DENOISE_P1_DEPTH,
+		DENOISE_P1_GUIDE,
+		DENOISE_P2_DEPTH,
+		DENOISE_P2_GUIDE,
+		DENOISE_AO_ONLY,
+		DENOISE_VARIANT_COUNT,
+	};
+
 	GiScreenGuideShaderRD guide_shader;
 	RID guide_version;
-	RID guide_pipeline;
+	PipelineCacheRD guide_pipeline;
+	bool guide_supported = false;
+	bool use_packed_radiance = false;
+	bool use_packed_sigma = false;
 	GiHizPyramidShaderRD pyramid_shader;
 	RID pyramid_version;
-	RID pyramid_pipeline[5];
+	RID pyramid_pipeline[4];
 	GiScreenDenoiseShaderRD denoise_shader;
 	RID denoise_version;
-	RID denoise_pipeline[SCREEN_VARIANT_COUNT];
+	PipelineCacheRD denoise_pipeline[DENOISE_VARIANT_COUNT];
 
 	GiScreenProbesShaderRD screen_shader;
 	RID screen_shader_version;

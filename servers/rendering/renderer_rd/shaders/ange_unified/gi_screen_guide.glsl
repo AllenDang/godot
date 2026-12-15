@@ -1,4 +1,22 @@
-#[compute]
+#[vertex]
+
+#version 450
+
+#VERSION_DEFINES
+
+void main() {
+	vec2 pos;
+	if (gl_VertexIndex == 0) {
+		pos = vec2(-1.0, -1.0);
+	} else if (gl_VertexIndex == 1) {
+		pos = vec2(-1.0, 3.0);
+	} else {
+		pos = vec2(3.0, -1.0);
+	}
+	gl_Position = vec4(pos, 0.0, 1.0);
+}
+
+#[fragment]
 
 #version 450
 
@@ -6,54 +24,22 @@
 
 #include "gi_screen_common_inc.glsl"
 
-layout(local_size_x = 8, local_size_y = 8) in;
-layout(rg32ui, set = 0, binding = 0) uniform writeonly uimage2D guide;
+layout(location = 0) out uvec2 out_guide;
 layout(set = 0, binding = 1) uniform sampler2D depth_level;
 
-shared float s_d[100];
-
 void main() {
-	ivec2 wg0 = ivec2(gl_WorkGroupID.xy) * 8;
-	ivec2 local = ivec2(gl_LocalInvocationID.xy);
-	ivec2 p = wg0 + local;
-	ivec2 size = imageSize(guide);
+	ivec2 size = textureSize(depth_level, 0);
 	ivec2 hi = size - 1;
-	float z = texelFetch(depth_level, clamp(p, ivec2(0), hi), 0).r;
-	int ci = (local.y + 1) * 10 + (local.x + 1);
-	s_d[ci] = z;
-
-	uint lid = gl_LocalInvocationIndex;
-	if (lid < 36u) {
-		int hx, hy;
-		if (lid < 10u) {
-			hx = int(lid);
-			hy = 0;
-		} else if (lid < 20u) {
-			hx = int(lid - 10u);
-			hy = 9;
-		} else if (lid < 28u) {
-			hx = 0;
-			hy = int(lid - 19u);
-		} else {
-			hx = 9;
-			hy = int(lid - 27u);
-		}
-		ivec2 hp = clamp(wg0 + ivec2(hx - 1, hy - 1), ivec2(0), hi);
-		s_d[hy * 10 + hx] = texelFetch(depth_level, hp, 0).r;
-	}
-	barrier();
-
-	if (any(greaterThanEqual(p, size))) {
-		return;
-	}
+	ivec2 p = min(ivec2(gl_FragCoord.xy), hi);
+	float z = texelFetch(depth_level, p, 0).r;
 	if (z >= SKY_DEPTH) {
-		imageStore(guide, p, uvec4(0u, floatBitsToUint(z), 0u, 0u));
+		out_guide = uvec2(0u, floatBitsToUint(z));
 		return;
 	}
-	float dl = (p.x > 0) ? s_d[ci - 1] : z;
-	float dr = (p.x < hi.x) ? s_d[ci + 1] : z;
-	float du = (p.y > 0) ? s_d[ci - 10] : z;
-	float dd = (p.y < hi.y) ? s_d[ci + 10] : z;
+	float dl = (p.x > 0) ? texelFetch(depth_level, ivec2(p.x - 1, p.y), 0).r : z;
+	float dr = (p.x < hi.x) ? texelFetch(depth_level, ivec2(p.x + 1, p.y), 0).r : z;
+	float du = (p.y > 0) ? texelFetch(depth_level, ivec2(p.x, p.y - 1), 0).r : z;
+	float dd = (p.y < hi.y) ? texelFetch(depth_level, ivec2(p.x, p.y + 1), 0).r : z;
 
 	vec2 inv_size = 1.0 / vec2(size);
 	vec2 step_xy = params.uv_to_view_sb.xy * inv_size;
@@ -85,5 +71,5 @@ void main() {
 	} else {
 		res = p23 == 0.0 ? vec3(0.0, 0.0, 1.0) : normalize(-center);
 	}
-	imageStore(guide, p, uvec4(pack_guide_normal(res), floatBitsToUint(z), 0u, 0u));
+	out_guide = uvec2(pack_guide_normal(res), floatBitsToUint(z));
 }

@@ -237,10 +237,13 @@ void main() {
 		uint slice_mask = 0u;
 		vec2 axis_uv_pm = vec2(axis_h) * uv_per_meter;
 		float px_per_meter = length(axis_uv_pm * fsize);
+		float p23 = params.proj[2][3];
+		float p33 = params.proj[3][3];
+		float jitter_s = fract(noise.y + float(slice) * 0.618033989);
 
 		[[dont_unroll]] for (int s = 0; s < params.step_count; s++) {
-			float jitter = fract(noise.y + float(slice + 3 * s) * 0.618033989);
-			float t = (float(s) + jitter) * inv_step_count;
+			float t = (float(s) + jitter_s) * inv_step_count;
+			jitter_s = fract(jitter_s + 0.854101966);
 			float step_r = radius * t * t + footprint;
 			vec2 offset = axis_uv_pm * step_r;
 			int lod = clamp(int(floatBitsToUint(max(px_per_meter * step_r, 4.0)) >> 23u) - 129, 0, params.max_lod);
@@ -253,8 +256,8 @@ void main() {
 			ivec2 q0 = clamp(ivec2(uv0 * vec2(msh.xy)), ivec2(0), msh.zw);
 			ivec2 q1 = clamp(ivec2(uv1 * vec2(msh.xy)), ivec2(0), msh.zw);
 #ifdef USE_DEPTH_GUIDE
-			// Fetch 64-bit RG32UI surface_guide once per side (1 Mali Valhall T-pipe cycle, identical to R32F),
-			// delivering both exact FP32 depth and 10-10-10 hit normal with zero linear_depth L1 cache contention.
+			// Fetch 64-bit RG32UI AFBC surface_guide once per side (1 Mali Valhall T-pipe return),
+			// delivering both exact FP32 depth and 8-bit SNORM hit normal with zero linear_depth L1 contention.
 			uvec2 g0 = texelFetch(surface_guide, q0, lod).rg;
 			uvec2 g1 = texelFetch(surface_guide, q1, lod).rg;
 			float raw_z0 = uintBitsToFloat(g0.y);
@@ -271,54 +274,63 @@ void main() {
 				continue;
 			}
 			vec4 mip_sb_lod = params.mip_sb[lod];
-			for (int side = 0; side < 2; side++) {
-				if (side == 0 ? !valid0 : !valid1) {
-					continue;
-				}
-				ivec2 q = side == 0 ? q0 : q1;
-				float z = side == 0 ? z0 : z1;
-				float hit_cw = fma(-z, params.proj[2][3], params.proj[3][3]);
-				vec3 hit = vec3(fma(vec2(q), mip_sb_lod.xy, mip_sb_lod.zw) * hit_cw, -z);
-				vec3 delta = hit - center;
-				float dist2 = dot(delta, delta);
-				if (dist2 < 1e-10 || dist2 >= radius2) {
-					continue;
-				}
-				float inv_dist = inversesqrt(dist2);
-				float dv = dot(delta, view_f);
-				float h_front = dv * inv_dist;
-				float side_sign_f = side == 0 ? 1.0 : -1.0;
-				// Bit-exact tangent-plane early-out: h_back <= h_front always, so when h_front <= -side_sign*sn
-				// remap_cosine_fast clamps both endpoints identically, yielding an empty 0-bit sector mask.
-				if (h_front <= -side_sign_f * sn_f - 1e-5) {
-					continue;
-				}
-				float dist = dist2 * inv_dist;
-				float uw = clamp(dist * inv_half_radius - 1.0, 0.0, 1.0);
-				float w = 1.0 - uw * uw * (3.0 - 2.0 * uw);
-				float th = base_thickness * w;
-				float h_back = (dv - th) * inversesqrt(max(dist2 + th * (th - 2.0 * dv), 1e-10));
-				hvec2 horizons = side == 0 ? hvec2(half(h_front), half(h_back)) : hvec2(half(h_back), half(h_front));
-				hvec2 interval = remap_cosine_fast(horizons, half(side_sign_f), sn, u_pole, c_scale, s_scale);
-				uint sector_mask = pack_sector_mask(interval, dither);
-				uint new_bits = sector_mask & ~slice_mask;
-				slice_mask |= sector_mask;
-#ifndef AO_ONLY
-				if (new_bits != 0u && params.feedback_gain > 0.0) {
-#ifdef USE_DEPTH_GUIDE
-					hvec3 hit_n = unpack_guide_normal_h(side == 0 ? g0.x : g1.x);
+			// Unrolled two-side evaluation so side 0's (q0, z0, g0) registers die before side 1 and side_sign constant-folds.
+#ifdef AO_ONLY
+#define GI_BOUNCE_TAP(m_q, m_g_norm, m_hit, m_delta, m_inv_dist, m_new_bits, m_w)
 #else
-					hvec3 hit_n = hvec3(depth_normal(linear_depth, q, lod, hit));
+#ifdef USE_DEPTH_GUIDE
+#define GI_LOAD_HIT_N(m_q, m_g_norm, m_hit) unpack_guide_normal_h(m_g_norm)
+#else
+#define GI_LOAD_HIT_N(m_q, m_g_norm, m_hit) hvec3(depth_normal(linear_depth, m_q, lod, m_hit))
 #endif
-					hvec3 dir_h = hvec3(delta * inv_dist);
-					half facing = dot(hit_n, -dir_h);
-					if (facing > half(0.0)) {
-						bounce += hvec3(texelFetch(prev_color_mip_tex, q, lod).rgb) *
-								(half(bitCount(new_bits)) * slice_w_32 * facing * half(w));
-					}
-				}
+#define GI_BOUNCE_TAP(m_q, m_g_norm, m_hit, m_delta, m_inv_dist, m_new_bits, m_w) \
+	if ((m_new_bits) != 0u && params.feedback_gain > 0.0) { \
+		hvec3 hit_n = GI_LOAD_HIT_N(m_q, m_g_norm, m_hit); \
+		hvec3 dir_h = hvec3((m_delta) * (m_inv_dist)); \
+		half facing = dot(hit_n, -dir_h); \
+		if (facing > half(0.0)) { \
+			bounce += hvec3(texelFetch(prev_color_mip_tex, m_q, lod).rgb) * \
+					(half(bitCount(m_new_bits)) * slice_w_32 * facing * (m_w)); \
+		} \
+	}
 #endif
-			}
+#define GI_TRACE_SIDE(m_valid, m_q, m_z, m_g_norm, m_sign_f, m_sign_h, m_flip_h) \
+	if (m_valid) { \
+		float hit_cw = fma(-(m_z), p23, p33); \
+		vec3 hit = vec3(fma(vec2(m_q), mip_sb_lod.xy, mip_sb_lod.zw) * hit_cw, -(m_z)); \
+		vec3 delta = hit - center; \
+		float dist2 = dot(delta, delta); \
+		if (dist2 >= 1e-10 && dist2 < radius2) { \
+			float inv_dist = inversesqrt(dist2); \
+			float dv = dot(delta, view_f); \
+			float h_front = dv * inv_dist; \
+			if (h_front > -(m_sign_f) * sn_f - 1e-5) { \
+				float dist = dist2 * inv_dist; \
+				half uw = clamp(half(dist * inv_half_radius) - half(1.0), half(0.0), half(1.0)); \
+				half w_h = half(1.0) - uw * uw * (half(3.0) - half(2.0) * uw); \
+				float th = base_thickness * float(w_h); \
+				float h_back = (dv - th) * inversesqrt(max(dist2 + th * (th - 2.0 * dv), 1e-10)); \
+				hvec2 horizons = (m_flip_h) ? hvec2(half(h_back), half(h_front)) : hvec2(half(h_front), half(h_back)); \
+				hvec2 interval = remap_cosine_fast(horizons, m_sign_h, sn, u_pole, c_scale, s_scale); \
+				uint sector_mask = pack_sector_mask(interval, dither); \
+				uint new_bits = sector_mask & ~slice_mask; \
+				slice_mask |= sector_mask; \
+				GI_BOUNCE_TAP(m_q, m_g_norm, hit, delta, inv_dist, new_bits, w_h) \
+			} \
+		} \
+	}
+#ifdef USE_DEPTH_GUIDE
+			GI_TRACE_SIDE(valid0, q0, z0, g0.x, 1.0, half(1.0), false)
+			GI_TRACE_SIDE(valid1, q1, z1, g1.x, -1.0, half(-1.0), true)
+#else
+			GI_TRACE_SIDE(valid0, q0, z0, 0u, 1.0, half(1.0), false)
+			GI_TRACE_SIDE(valid1, q1, z1, 0u, -1.0, half(-1.0), true)
+#endif
+#undef GI_TRACE_SIDE
+#undef GI_BOUNCE_TAP
+#ifdef GI_LOAD_HIT_N
+#undef GI_LOAD_HIT_N
+#endif
 			if (slice_mask == 0xFFFFFFFFu) {
 				break;
 			}
