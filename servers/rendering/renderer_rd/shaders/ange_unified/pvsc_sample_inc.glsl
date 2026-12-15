@@ -203,21 +203,21 @@ float ange_eval_directional_pssm_shadow(const uint i, const vec3 vertex, const v
 	float shadow = 1.0;
 	for (uint j = 0u; j <= uint(blend); ++j) {
 		uint cascade = first + j;
-		vec4 v = vec4(vertex + (base_normal_bias * directional_lights.data[i].shadow_normal_bias[cascade] +
-				light_dir * directional_lights.data[i].shadow_bias[cascade]), 1.0);
+		vec3 vp = vertex + (base_normal_bias * directional_lights.data[i].shadow_normal_bias[cascade] +
+				light_dir * directional_lights.data[i].shadow_bias[cascade]);
 		vec3 coord;
 		vec2 scale;
 		if (cascade == 0u) {
-			coord = (directional_lights.data[i].shadow_matrix1 * v).xyz;
+			coord = mat3(directional_lights.data[i].shadow_matrix1) * vp + directional_lights.data[i].shadow_matrix1[3].xyz;
 			scale = directional_lights.data[i].uv_scale1;
 		} else if (cascade == 1u) {
-			coord = (directional_lights.data[i].shadow_matrix2 * v).xyz;
+			coord = mat3(directional_lights.data[i].shadow_matrix2) * vp + directional_lights.data[i].shadow_matrix2[3].xyz;
 			scale = directional_lights.data[i].uv_scale2;
 		} else if (cascade == 2u) {
-			coord = (directional_lights.data[i].shadow_matrix3 * v).xyz;
+			coord = mat3(directional_lights.data[i].shadow_matrix3) * vp + directional_lights.data[i].shadow_matrix3[3].xyz;
 			scale = directional_lights.data[i].uv_scale3;
 		} else {
-			coord = (directional_lights.data[i].shadow_matrix4 * v).xyz;
+			coord = mat3(directional_lights.data[i].shadow_matrix4) * vp + directional_lights.data[i].shadow_matrix4[3].xyz;
 			scale = directional_lights.data[i].uv_scale4;
 		}
 		float visibility = ange_sample_directional_pcss(directional_shadow_atlas, coord, scale,

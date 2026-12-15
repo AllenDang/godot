@@ -230,6 +230,62 @@ vec4 ange_sample_screen_gi_bilateral_clip(const vec3 world_pos, const vec4 clip,
 	return mix(neutral, gi_sum * inv_total, confidence);
 }
 
+// Scalar-only screen AO bilateral fetch for split direct-light passes (zero bent-normal / world-GI fetches).
+float ange_sample_screen_ao_only_clip(const vec3 world_pos, const vec4 clip) {
+	if (!ange_screen_gi_enabled()) {
+		return 1.0;
+	}
+	float expected = (ange_unified.prev_camera_origin_ortho.w > 0.5) ? dot(ange_unified.prev_view_depth_row, vec4(world_pos, 1.0)) : clip.w;
+	if (clip.w <= 0.0 || expected <= 0.0 || clip.z < 0.0 || clip.z > clip.w) {
+		return 1.0;
+	}
+	vec2 uv = clip.xy / clip.w * 0.5 + 0.5;
+	vec2 edge = min(uv, 1.0 - uv);
+	if (min(edge.x, edge.y) <= 0.0) {
+		return 1.0;
+	}
+	vec2 fsize = ange_unified.gi_cascade_scroll_offset[1].xy;
+	vec2 inv_fsize = vec2(ange_unified.gi_cascade_scroll_offset[1].z, ange_unified.gi_cascade_scroll_offset[2].x);
+	ivec2 size = ivec2(fsize);
+	vec2 pos = uv * fsize - 0.5;
+	ivec2 base = ivec2(floor(pos));
+	bool ao_only = ange_lighting_disabled(ANGE_NO_SCREEN_BOUNCE | ANGE_NO_SCREEN_BENT);
+	vec4 depths = textureGather(sampler2D(gi_screen_linear_depth, SAMPLER_NEAREST_CLAMP),
+			(vec2(base) + 1.0) * inv_fsize, 0)
+						  .wzxy;
+	vec4 dz_abs = abs(depths - expected);
+	float inv_exp = 1.0 / max(expected, 1e-5);
+	float edge_conf = smoothstep(0.0, 2.0, min(edge.x * fsize.x, edge.y * fsize.y));
+
+	float sr_a = 1.0;
+	if (all(lessThanEqual(dz_abs, vec4(0.01 * expected)))) {
+		vec4 sig = textureLod(sampler2D(gi_screen_short_range, SAMPLER_LINEAR_CLAMP), uv, 0.0);
+		sr_a = mix(1.0, ao_only ? sig.r : sig.a, edge_conf);
+	} else {
+		vec2 f = fract(pos);
+		vec4 weights = vec4(1.0 - f.x, f.x, 1.0 - f.x, f.x) * vec4(vec2(1.0 - f.y), vec2(f.y));
+		weights *= 1.0 - smoothstep(vec4(0.01), vec4(0.04), dz_abs * inv_exp);
+		float total = ((weights.x + weights.y) + weights.z) + weights.w;
+		if (total >= 1e-5) {
+			float ao_sum = 0.0;
+#ifdef GL_EXT_control_flow_attributes
+			[[unroll]]
+#endif
+			for (int tap = 0; tap < 4; tap++) {
+				float w = weights[tap];
+				if (w > 0.0) {
+					ivec2 q = clamp(base + ivec2(tap & 1, tap >> 1), ivec2(0), size - 1);
+					vec4 signal = texelFetch(sampler2D(gi_screen_short_range, SAMPLER_NEAREST_CLAMP), q, 0);
+					ao_sum += (ao_only ? signal.r : signal.a) * w;
+				}
+			}
+			float conf = smoothstep(0.0, 0.5, total) * edge_conf;
+			sr_a = mix(1.0, ao_sum / total, conf);
+		}
+	}
+	return clamp(1.0 - ange_unified.gi_params0.z * (1.0 - sr_a), 0.04, 1.0);
+}
+
 vec4 ange_sample_screen_gi_bilateral(const vec3 world_pos, out vec4 bent, out float confidence) {
 	if (!ange_screen_gi_enabled()) {
 		bent = vec4(0.0, 1.0, 0.0, 1.0);

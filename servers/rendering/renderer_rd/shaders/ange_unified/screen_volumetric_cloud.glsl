@@ -44,14 +44,12 @@ void virga(vec3 eye, vec3 ray, float scene, float seed, inout vec3 L, inout floa
 	for (int i = 0; i < 16 && rain_T >= 0.01; ++i) {
 		float t = start + ds * (float(i) + fract(seed + float(i) * 0.754878));
 		vec3 pos = eye + ray * t;
-		if (pos.y <= 0.0 || t <= 0.2) continue;
 		// Trace a falling column back to its generating cell at 12 m/s.
 		vec2 coord = pos.xz - p.wind.xy - wind_fall * (p.shell.x - pos.y);
 		vec4 cell = textureLod(weather_tex, coord * (1.0 / 64.0), 0.0);
 		float mask = p.ground.w > 0.0 ? smoothstep(0.5, 0.9, cell.r) : cell.b;
 		if (mask <= 0.0) continue;
 		float falloff = smoothstep(0.2, 0.9, t) * smoothstep(0.0, 0.38, pos.y / max(p.shell.x, 1e-4));
-		if (falloff <= 0.0) continue;
 		// A falling drop trails the moving cell. Two transverse scales
 		// separate broad shafts from the narrow, fast-falling streaks.
 		float fall = pos.y + p.rain_virga_params.z * 0.012;
@@ -203,7 +201,7 @@ void main() {
 		}
 	}
 #ifdef CLOUD_HAS_VIRGA
-	if (has_virga && (eye.y * 0.001 < p.shell.x || T >= 0.01)) {
+	if (has_virga && scene > 200.0 && (eye.y * 0.001 < p.shell.x || T >= 0.01)) {
 #ifdef CLOUD_HAS_STORM
 		virga(eye * 0.001, ray, scene * 0.001, seed, bolt, L, T, moment);
 #else

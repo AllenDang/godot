@@ -60,12 +60,11 @@ vec4 native_height_fog_interval(const HeightFogData fog, const vec3 origin_view,
 	if (fog.control.w == 0.0 || fog.control.x == 0.0 || distance_to_surface <= fog.density.w) {
 		return vec4(0.0, 0.0, 0.0, 1.0);
 	}
-	// Row-major 3x4 inv_view_matrix -> world_dir = (dot(row0, v), dot(row1, v), dot(row2, v)).
+	// Row-major 3x4 inv_view_matrix (orthonormal 3x3) -> world_dir is already unit length.
 	vec3 ray = vec3(
 			dot(scene_data.inv_view_matrix[0].xyz, view_ray),
 			dot(scene_data.inv_view_matrix[1].xyz, view_ray),
 			dot(scene_data.inv_view_matrix[2].xyz, view_ray));
-	ray = normalize(ray);
 	vec3 origin = vec3(
 			dot(scene_data.inv_view_matrix[0], vec4(origin_view, 1.0)),
 			dot(scene_data.inv_view_matrix[1], vec4(origin_view, 1.0)),
@@ -130,6 +129,21 @@ vec4 native_height_fog_process(const vec3 vertex) {
 	return native_height_fog_process_ray(origin_view, view_ray, distance_to_surface);
 }
 
+float native_height_fog_transmittance_ray(const vec3 origin_view, const vec3 view_ray, const float distance_to_surface) {
+	if (scene_data.height_fog.control.w == 0.0 || scene_data.height_fog.control.x == 0.0 || distance_to_surface <= scene_data.height_fog.density.w) {
+		return 1.0;
+	}
+	vec3 ray = vec3(
+			dot(scene_data.inv_view_matrix[0].xyz, view_ray),
+			dot(scene_data.inv_view_matrix[1].xyz, view_ray),
+			dot(scene_data.inv_view_matrix[2].xyz, view_ray));
+	vec3 origin = vec3(
+			dot(scene_data.inv_view_matrix[0], vec4(origin_view, 1.0)),
+			dot(scene_data.inv_view_matrix[1], vec4(origin_view, 1.0)),
+			dot(scene_data.inv_view_matrix[2], vec4(origin_view, 1.0)));
+	return height_fog_transmittance(scene_data.height_fog, origin, ray, distance_to_surface);
+}
+
 float native_height_fog_transmittance(const vec3 vertex) {
 	if (scene_data.height_fog.control.w == 0.0 || scene_data.height_fog.control.x == 0.0) {
 		return 1.0;
@@ -153,15 +167,6 @@ float native_height_fog_transmittance(const vec3 vertex) {
 	if (distance_to_surface <= scene_data.height_fog.density.w) {
 		return 1.0;
 	}
-	vec3 view_ray = segment * inv_dist;
-	vec3 ray = normalize(vec3(
-			dot(scene_data.inv_view_matrix[0].xyz, view_ray),
-			dot(scene_data.inv_view_matrix[1].xyz, view_ray),
-			dot(scene_data.inv_view_matrix[2].xyz, view_ray)));
-	vec3 origin = vec3(
-			dot(scene_data.inv_view_matrix[0], vec4(origin_view, 1.0)),
-			dot(scene_data.inv_view_matrix[1], vec4(origin_view, 1.0)),
-			dot(scene_data.inv_view_matrix[2], vec4(origin_view, 1.0)));
-	return height_fog_transmittance(scene_data.height_fog, origin, ray, distance_to_surface);
+	return native_height_fog_transmittance_ray(origin_view, segment * inv_dist, distance_to_surface);
 }
 #endif // SKY_RADIANCE_SAMPLE_ONLY

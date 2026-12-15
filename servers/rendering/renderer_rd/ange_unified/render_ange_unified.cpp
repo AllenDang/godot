@@ -459,9 +459,9 @@ RID RenderAngeUnified::RenderBufferDataAngeUnified::get_single_forward_fb(bool p
 	return FramebufferCacheRD::get_singleton()->get_cache_multipass(textures, passes, render_buffers->get_view_count());
 }
 
-RID RenderAngeUnified::RenderBufferDataAngeUnified::get_gbuffer_input_uniform_set(RID p_tile_shader_rd) {
+RID RenderAngeUnified::RenderBufferDataAngeUnified::get_gbuffer_input_uniform_set(RID p_tile_shader_rd, uint32_t p_pass_slot) {
 	const uint32_t ping = curr_depth_ping & 1u;
-	GBufferInputUsetEntry &ce = cached_gbuf_input_uset[ping];
+	GBufferInputUsetEntry &ce = cached_gbuf_input_uset[ping][p_pass_slot < 5u ? p_pass_slot : 0u];
 	const RID depth_rid = gbuf_depth[ping];
 	if (ce.uset.is_valid() && ce.shader_rd == p_tile_shader_rd && ce.gbuf0_rid == gbuf0 &&
 			ce.gbuf_depth_rid == depth_rid && RD::get_singleton()->uniform_set_is_valid(ce.uset)) {
@@ -551,7 +551,7 @@ RID RenderAngeUnified::_get_tile_lighting_pipeline(const TilePipelineKey &p_key,
 	RD::PipelineColorBlendState::Attachment att;
 	att.enable_blend = true;
 	att.src_color_blend_factor = RD::BLEND_FACTOR_ONE;
-	att.dst_color_blend_factor = RD::BLEND_FACTOR_ONE;
+	att.dst_color_blend_factor = (p_key.variant >= TILE_SHADER_PASS_FOG_BASE) ? RD::BLEND_FACTOR_SRC1_COLOR : RD::BLEND_FACTOR_ONE;
 	att.color_blend_op = RD::BLEND_OP_ADD;
 	att.src_alpha_blend_factor = RD::BLEND_FACTOR_ZERO;
 	att.dst_alpha_blend_factor = RD::BLEND_FACTOR_ONE;
@@ -2707,12 +2707,19 @@ void RenderAngeUnified::_render_scene(RenderDataRD *p_render_data, const Color &
 		return _resolve_cached_render_pass_uset(key, bucket, samplers);
 	};
 
+	const bool native_height_fog = is_environment(p_render_data->environment) &&
+			RendererEnvironmentStorage::get_singleton()->environment_get_height_fog_data(p_render_data->environment).options[2] > 0.0f;
 	auto draw_transparents = [&](RD::DrawListID p_list, RD::FramebufferFormatID p_format, uint32_t p_subpass, bool p_refresh_back_buffers = false) {
 		if (has_alpha) {
 			RID rp_set = p_refresh_back_buffers
 					? _setup_render_pass_uniform_set(RENDER_LIST_ALPHA, p_render_data, is_multiview, radiance_texture, samplers, true)
 					: resolve_main_rp_uset(scene_shader.default_shader_rd, RENDER_LIST_ALPHA, true);
-			RenderListParameters params(render_list[RENDER_LIST_ALPHA].elements.ptr(), render_list[RENDER_LIST_ALPHA].element_info.ptr(), render_list[RENDER_LIST_ALPHA].elements.size(), reverse_cull, PASS_MODE_COLOR_TRANSPARENT, rp_set, base_specialization, get_debug_draw_mode() == RSE::VIEWPORT_DEBUG_DRAW_WIREFRAME, Vector2(), p_render_data->scene_data->lod_distance_multiplier, p_render_data->scene_data->screen_mesh_lod_threshold, p_render_data->scene_data->view_count, 0, !is_reflection_probe);
+			SceneShaderAngeUnified::ShaderSpecialization transp_spec = base_specialization;
+			if (native_height_fog) {
+				// Native height fog overrides legacy fog in scene_ange_unified.glsl; dead-code eliminate legacy fog_process().
+				transp_spec.disable_fog = true;
+			}
+			RenderListParameters params(render_list[RENDER_LIST_ALPHA].elements.ptr(), render_list[RENDER_LIST_ALPHA].element_info.ptr(), render_list[RENDER_LIST_ALPHA].elements.size(), reverse_cull, PASS_MODE_COLOR_TRANSPARENT, rp_set, transp_spec, get_debug_draw_mode() == RSE::VIEWPORT_DEBUG_DRAW_WIREFRAME, Vector2(), p_render_data->scene_data->lod_distance_multiplier, p_render_data->scene_data->screen_mesh_lod_threshold, p_render_data->scene_data->view_count, 0, !is_reflection_probe);
 			params.allow_reflection_probes = quality.local_reflections && !is_reflection_probe;
 			params.framebuffer_format = p_format;
 			params.subpass = p_subpass;
@@ -2890,8 +2897,6 @@ void RenderAngeUnified::_render_scene(RenderDataRD *p_render_data, const Color &
 			}
 			const auto plate = RendererEnvironmentStorage::get_singleton()->environment_get_cloud_plate(p_render_data->environment);
 			if (plate.shape.w * plate.shape.z > 0 && ((plate.mode == 1 && plate.texture.is_valid()) || HemioctCloudCache::shadow(p_render_data->environment).is_valid())) tkey.view_features |= TILE_CLOUD_SHADOW;
-			const bool native_height_fog = is_environment(p_render_data->environment) &&
-					RendererEnvironmentStorage::get_singleton()->environment_get_height_fog_data(p_render_data->environment).options[2] > 0.0f;
 			const Vector4 &ap = p_render_data->scene_data->aerial_perspective_parameters;
 			if (NearVolumetricFog::mode(rb.ptr()) && !is_reflection_probe) tkey.view_features |= TILE_NEAR_VOLUMETRIC;
 			if (native_height_fog) {
@@ -2930,48 +2935,158 @@ void RenderAngeUnified::_render_scene(RenderDataRD *p_render_data, const Color &
 			if (is_environment(p_render_data->environment)) {
 				float cap_data[4] = {};
 				float cap_fallback[4] = {};
-				if (sky.sky_get_capture_sampling(environment_get_sky(p_render_data->environment), false, cap_data, cap_fallback) && cap_data[0] != 0.0f) {
-					tkey.view_features |= TILE_SKY_CAPTURE_BLEND;
+				RID env_sky = environment_get_sky(p_render_data->environment);
+				if (sky.sky_get_capture_sampling(env_sky, false, cap_data, cap_fallback) && cap_data[0] != 0.0f) {
+					bool need_capture_blend = (cap_data[1] > 0.0f) || (cap_data[2] <= 0.0f);
+					if (!need_capture_blend && (uint32_t(cap_data[3]) & 1u) != 0u) {
+						Basis old_corr, next_corr;
+						sky.sky_get_capture_orientation_corrections(env_sky, environment_get_sky_orientation(p_render_data->environment), old_corr, next_corr);
+						need_capture_blend = !old_corr.is_equal_approx(Basis());
+					}
+					if (need_capture_blend) {
+						tkey.view_features |= TILE_SKY_CAPTURE_BLEND;
+					}
 				}
 			}
-			tkey.spec_packed_0 = tile_spec.packed_0;
-			tkey.spec_packed_1 = tile_spec.packed_1;
-			tkey.spec_packed_2 = tile_spec.packed_2;
+			const bool air_debug_active = (ap.z > 0.0f) || (is_environment(p_render_data->environment) &&
+					RendererEnvironmentStorage::get_singleton()->environment_get_height_fog_data(p_render_data->environment).options[1] > 0.0f);
 
-			uint32_t tile_variant = 0u;
-			if (tile_spec.area_lights != SceneShaderAngeUnified::SHADER_COUNT_NONE) {
-				tile_variant |= TILE_SHADER_AREA_LIGHTS;
-			}
-			if ((tkey.view_features & (TILE_NATIVE_HEIGHT_FOG | TILE_AERIAL_PERSPECTIVE | TILE_NEAR_VOLUMETRIC)) != 0u) {
-				tile_variant |= TILE_SHADER_NATIVE_FOG;
-			}
-			if ((tkey.view_features & (TILE_NEAR_VOLUMETRIC)) != 0u) {
-				tile_variant |= TILE_SHADER_VOLUMETRIC_FOG;
-			}
-			if ((tkey.view_features & TILE_WORLD_REFLECTIONS) != 0u) {
-				tile_variant |= TILE_SHADER_WORLD_REFLECTIONS;
-			}
-			if ((tkey.view_features & (TILE_HAS_FOLIAGE | TILE_HAS_CLEARCOAT | TILE_HAS_CHARACTER)) != 0u) {
-				tile_variant |= TILE_SHADER_EXTENDED_SHADING;
-			}
-			if (is_multiview) {
-				tile_variant |= TILE_SHADER_MULTIVIEW;
-			}
-			tkey.variant = tile_variant;
+			auto dispatch_tile_pass = [&](uint32_t p_pass_bits, uint32_t p_pass_slot, uint32_t p_vf, const SceneShaderAngeUnified::ShaderSpecialization &p_spec, uint32_t p_var_mask, bool p_need_dir_shadow_atlas) {
+				TilePipelineKey pkey = tkey;
+				pkey.view_features = p_vf;
+				pkey.spec_packed_0 = p_spec.packed_0;
+				pkey.spec_packed_1 = p_spec.packed_1;
+				pkey.spec_packed_2 = p_spec.packed_2;
+				uint32_t pvar = p_pass_bits;
+				if ((p_var_mask & TILE_SHADER_AREA_LIGHTS) && p_spec.area_lights != SceneShaderAngeUnified::SHADER_COUNT_NONE) {
+					pvar |= TILE_SHADER_AREA_LIGHTS;
+				}
+				if ((p_vf & (TILE_NATIVE_HEIGHT_FOG | TILE_AERIAL_PERSPECTIVE | TILE_NEAR_VOLUMETRIC)) != 0u) {
+					pvar |= TILE_SHADER_NATIVE_FOG;
+				}
+				if ((p_vf & TILE_NEAR_VOLUMETRIC) != 0u) {
+					pvar |= TILE_SHADER_VOLUMETRIC_FOG;
+				}
+				if ((p_var_mask & TILE_SHADER_WORLD_REFLECTIONS) && (p_vf & TILE_WORLD_REFLECTIONS) != 0u) {
+					pvar |= TILE_SHADER_WORLD_REFLECTIONS;
+				}
+				if ((p_vf & (TILE_HAS_FOLIAGE | TILE_HAS_CLEARCOAT | TILE_HAS_CHARACTER)) != 0u) {
+					pvar |= TILE_SHADER_EXTENDED_SHADING;
+				}
+				if (is_multiview) {
+					pvar |= TILE_SHADER_MULTIVIEW;
+				}
+				pkey.variant = pvar;
 
-			RID tile_shader_rd = _get_tile_lighting_shader(tile_variant);
-			RID tile_pipe = _get_tile_lighting_pipeline(tkey, tile_shader_rd);
-			RID tile_base_set = _get_tile_base_uniform_set(tile_variant, tile_shader_rd);
-			RID tile_rp_set = resolve_main_rp_uset(tile_shader_rd, RENDER_LIST_OPAQUE, p_render_data->directional_light_count > 0);
-			RID tile_gbuf_set = rb_data->get_gbuffer_input_uniform_set(tile_shader_rd);
+				RID tile_shader_rd = _get_tile_lighting_shader(pvar);
+				RID tile_pipe = _get_tile_lighting_pipeline(pkey, tile_shader_rd);
+				RID tile_base_set = _get_tile_base_uniform_set(pvar, tile_shader_rd);
+				RID tile_rp_set = resolve_main_rp_uset(tile_shader_rd, RENDER_LIST_OPAQUE, p_need_dir_shadow_atlas);
+				RID tile_gbuf_set = rb_data->get_gbuffer_input_uniform_set(tile_shader_rd, p_pass_slot);
 
-			RD::get_singleton()->draw_list_bind_render_pipeline(draw_list, tile_pipe);
-			RD::get_singleton()->draw_list_bind_uniform_set(draw_list, tile_base_set, 0);
-			RD::get_singleton()->draw_list_bind_uniform_set(draw_list, tile_rp_set, 1);
-			RD::get_singleton()->draw_list_bind_uniform_set(draw_list, tile_gbuf_set, 2);
+				RD::get_singleton()->draw_list_bind_render_pipeline(draw_list, tile_pipe);
+				RD::get_singleton()->draw_list_bind_uniform_set(draw_list, tile_base_set, 0);
+				RD::get_singleton()->draw_list_bind_uniform_set(draw_list, tile_rp_set, 1);
+				RD::get_singleton()->draw_list_bind_uniform_set(draw_list, tile_gbuf_set, 2);
+				RD::get_singleton()->draw_list_set_push_constant(draw_list, &tile_lighting_constants, sizeof(tile_lighting_constants));
+				RD::get_singleton()->draw_list_draw(draw_list, false, 1u, 3u);
+			};
+
 			tile_lighting_constants.probe_count = probe_count;
-			RD::get_singleton()->draw_list_set_push_constant(draw_list, &tile_lighting_constants, sizeof(tile_lighting_constants));
-			RD::get_singleton()->draw_list_draw(draw_list, false, 1u, 3u);
+			if (!use_dual_src_tile_fog && air_debug_active) {
+				dispatch_tile_pass(TILE_SHADER_PASS_MONOLITHIC, 0u, tkey.view_features, tile_spec, TILE_SHADER_AREA_LIGHTS | TILE_SHADER_WORLD_REFLECTIONS, p_render_data->directional_light_count > 0);
+			} else {
+				const uint32_t fog_vf_mask = use_dual_src_tile_fog ? (TILE_NATIVE_HEIGHT_FOG | TILE_AERIAL_PERSPECTIVE | TILE_NEAR_VOLUMETRIC) : 0u;
+				// On-chip GMEM additive subpass split (0 extra subpasses, 0 DDR traffic):
+				// separates Indirect, Directional Sun, Z-Binned Local Lights, and (when dualSrcBlend
+				// is available) a single dual-source-blend Fog+AP pass so every draw stays well
+				// below mobile TBDR VGPR occupancy cliffs and fog runs ONCE per pixel.
+				// 1. Indirect GI + IBL + WorldReflections (+ Fog when !use_dual_src_tile_fog):
+				{
+					SceneShaderAngeUnified::ShaderSpecialization ind_spec = tile_spec;
+					ind_spec.directional_lights = SceneShaderAngeUnified::SHADER_COUNT_NONE;
+					ind_spec.omni_lights = SceneShaderAngeUnified::SHADER_COUNT_NONE;
+					ind_spec.spot_lights = SceneShaderAngeUnified::SHADER_COUNT_NONE;
+					ind_spec.area_lights = SceneShaderAngeUnified::SHADER_COUNT_NONE;
+					ind_spec.use_light_soft_shadows = false;
+					ind_spec.use_light_projector = false;
+					ind_spec.tile_area_shadows = false;
+					if (use_dual_src_tile_fog) {
+						ind_spec.disable_fog = true;
+					}
+					uint32_t ind_vf = tkey.view_features & ~(TILE_DIRECTIONAL_SHADOWS | TILE_CONTACT_SHADOWS | TILE_CLOUD_SHADOW | TILE_AREA_TEXTURE | TILE_SDSM_ACTIVE | fog_vf_mask);
+					dispatch_tile_pass(TILE_SHADER_PASS_INDIRECT, 1u, ind_vf, ind_spec, TILE_SHADER_WORLD_REFLECTIONS, false);
+				}
+				// 2. Directional Sun + PSSM/Contact/Cloud Shadows + Direct BRDF * direct_ao:
+				if (p_render_data->directional_light_count > 0 && tile_spec.directional_lights != SceneShaderAngeUnified::SHADER_COUNT_NONE) {
+					SceneShaderAngeUnified::ShaderSpecialization dir_spec = tile_spec;
+					dir_spec.omni_lights = SceneShaderAngeUnified::SHADER_COUNT_NONE;
+					dir_spec.spot_lights = SceneShaderAngeUnified::SHADER_COUNT_NONE;
+					dir_spec.area_lights = SceneShaderAngeUnified::SHADER_COUNT_NONE;
+					dir_spec.reflection_probes = SceneShaderAngeUnified::SHADER_COUNT_NONE;
+					dir_spec.use_light_projector = false;
+					dir_spec.tile_area_shadows = false;
+					if (use_dual_src_tile_fog) {
+						dir_spec.disable_fog = true;
+					}
+					uint32_t dir_vf = tkey.view_features & ~(TILE_WORLD_REFLECTIONS | TILE_WORLD_GI | TILE_VOXEL_LOBE_C0 | TILE_SKY_CAPTURE_BLEND | TILE_AREA_TEXTURE | fog_vf_mask);
+					dispatch_tile_pass(TILE_SHADER_PASS_DIR, 2u, dir_vf, dir_spec, 0u, true);
+				}
+				// 3. Z-Binned Local Lights (Omni/Spot/Area) * direct_ao (only when active!):
+				if (active_ubo_cpu.capsule_and_zbin_counts[3] > 0u && tile_lights.types != 0u) {
+					SceneShaderAngeUnified::ShaderSpecialization loc_spec = tile_spec;
+					loc_spec.directional_lights = SceneShaderAngeUnified::SHADER_COUNT_NONE;
+					loc_spec.reflection_probes = SceneShaderAngeUnified::SHADER_COUNT_NONE;
+					if (use_dual_src_tile_fog) {
+						loc_spec.disable_fog = true;
+					}
+					uint32_t loc_vf = tkey.view_features & ~(TILE_DIRECTIONAL_SHADOWS | TILE_CONTACT_SHADOWS | TILE_CLOUD_SHADOW | TILE_SDSM_ACTIVE | TILE_WORLD_REFLECTIONS | TILE_WORLD_GI | TILE_VOXEL_LOBE_C0 | TILE_SKY_CAPTURE_BLEND | fog_vf_mask);
+					dispatch_tile_pass(TILE_SHADER_PASS_LOCAL, 3u, loc_vf, loc_spec, TILE_SHADER_AREA_LIGHTS, false);
+				}
+				// 4. Dedicated On-Chip Dual-Source-Blend Fog + Aerial Perspective (ONE + SRC1_COLOR * dst):
+				if (use_dual_src_tile_fog) {
+					const bool has_legacy_fog = !tile_spec.disable_fog && is_environment(p_render_data->environment) && environment_get_fog_enabled(p_render_data->environment);
+					const bool has_any_fog = air_debug_active || ((tkey.view_features & (TILE_NATIVE_HEIGHT_FOG | TILE_AERIAL_PERSPECTIVE | TILE_NEAR_VOLUMETRIC)) != 0u) || has_legacy_fog;
+					if (has_any_fog) {
+						SceneShaderAngeUnified::ShaderSpecialization fog_spec = tile_spec;
+						fog_spec.omni_lights = SceneShaderAngeUnified::SHADER_COUNT_NONE;
+						fog_spec.spot_lights = SceneShaderAngeUnified::SHADER_COUNT_NONE;
+						fog_spec.area_lights = SceneShaderAngeUnified::SHADER_COUNT_NONE;
+						fog_spec.reflection_probes = SceneShaderAngeUnified::SHADER_COUNT_NONE;
+						fog_spec.use_light_soft_shadows = false;
+						fog_spec.use_light_projector = false;
+						fog_spec.tile_area_shadows = false;
+						uint32_t fog_vf = tkey.view_features & (TILE_NATIVE_HEIGHT_FOG | TILE_AERIAL_PERSPECTIVE | TILE_NEAR_VOLUMETRIC | TILE_EARLY_STENCIL | TILE_SKY_CAPTURE_BLEND | TILE_SKIP_EMPTY_BLEND);
+						uint32_t fog_var = TILE_SHADER_PASS_FOG_BASE;
+						if ((fog_vf & (TILE_NATIVE_HEIGHT_FOG | TILE_AERIAL_PERSPECTIVE | TILE_NEAR_VOLUMETRIC)) != 0u) {
+							fog_var |= TILE_SHADER_FOG_NATIVE;
+						}
+						if ((fog_vf & TILE_NEAR_VOLUMETRIC) != 0u) {
+							fog_var |= TILE_SHADER_FOG_VOLUMETRIC;
+						}
+						if (is_multiview) {
+							fog_var |= TILE_SHADER_FOG_MULTIVIEW;
+						}
+						TilePipelineKey fkey = tkey;
+						fkey.variant = fog_var;
+						fkey.view_features = fog_vf;
+						fkey.spec_packed_0 = fog_spec.packed_0;
+						fkey.spec_packed_1 = fog_spec.packed_1;
+						fkey.spec_packed_2 = fog_spec.packed_2;
+						RID fog_shader_rd = _get_tile_lighting_shader(fog_var);
+						RID fog_pipe = _get_tile_lighting_pipeline(fkey, fog_shader_rd);
+						RID fog_base_set = _get_tile_base_uniform_set(fog_var, fog_shader_rd);
+						RID fog_rp_set = resolve_main_rp_uset(fog_shader_rd, RENDER_LIST_OPAQUE, false);
+						RID fog_gbuf_set = rb_data->get_gbuffer_input_uniform_set(fog_shader_rd, 4u);
+						RD::get_singleton()->draw_list_bind_render_pipeline(draw_list, fog_pipe);
+						RD::get_singleton()->draw_list_bind_uniform_set(draw_list, fog_base_set, 0);
+						RD::get_singleton()->draw_list_bind_uniform_set(draw_list, fog_rp_set, 1);
+						RD::get_singleton()->draw_list_bind_uniform_set(draw_list, fog_gbuf_set, 2);
+						RD::get_singleton()->draw_list_set_push_constant(draw_list, &tile_lighting_constants, sizeof(tile_lighting_constants));
+						RD::get_singleton()->draw_list_draw(draw_list, false, 1u, 3u);
+					}
+				}
+			}
 		}
 
 		if (use_flora_tile_vis && flora_desktop_compute) {
@@ -5412,6 +5527,10 @@ RenderAngeUnified::RenderAngeUnified() {
 
 	disable_ubershaders = RD::get_singleton()->get_driver_workarounds().disable_ubershaders;
 	enable_taau = (OS::get_singleton()->get_environment("ANGE_UNIFIED_INTERNAL_TAA") == "1");
+	// Metal lowers Vulkan subpass input attachments to colorAttachments[1..N] in the same
+	// MTLRenderPassDescriptor, and Metal validation forbids dual-source blending with MRT.
+	use_dual_src_tile_fog = RD::get_singleton()->has_feature(RD::SUPPORTS_DUAL_SRC_BLEND) &&
+			RD::get_singleton()->get_device_api_name() != "Metal";
 
 	RendererRD::LightStorage::get_singleton()->directional_shadow_atlas_set_size(MAX(int(GLOBAL_GET("rendering/lights_and_shadows/directional_shadow/size")), 2048), false);
 
@@ -5466,6 +5585,9 @@ RenderAngeUnified::RenderAngeUnified() {
 	memset(ubo_zero.ptrw(), 0, ubo_zero.size());
 	unified_params_ubo = RD::get_singleton()->uniform_buffer_create(sizeof(AngeUnifiedParamsUBO), ubo_zero);
 
+	if (use_dual_src_tile_fog) {
+		defines += "\n#define ANGE_DUAL_SRC_TILE_FOG\n";
+	}
 	scene_shader.init(defines);
 
 	// Initialize Subpass 1 TileLightingPassShaderRD with lazy per-feature shader groups:
@@ -5474,24 +5596,51 @@ RenderAngeUnified::RenderAngeUnified() {
 		String fp16_def = scene_shader.use_fp16 ? "\n#define EXPLICIT_FP16\n" : "";
 		for (uint32_t v = 0; v < TILE_SHADER_VARIANT_MAX; v++) {
 			String vdef = fp16_def;
-			if (v & TILE_SHADER_AREA_LIGHTS) {
-				vdef += "\n#define TILE_AREA_LIGHTS\n";
-			}
-			// Volumetric variants call the native height-fog interval helpers.
-			if (v & (TILE_SHADER_NATIVE_FOG | TILE_SHADER_VOLUMETRIC_FOG)) {
-				vdef += "\n#define TILE_NATIVE_FOG\n";
-			}
-			if (v & TILE_SHADER_VOLUMETRIC_FOG) {
-				vdef += "\n#define TILE_VOLUMETRIC_FOG\n";
-			}
-			if (v & TILE_SHADER_WORLD_REFLECTIONS) {
-				vdef += "\n#define TILE_WORLD_REFLECTIONS_ENABLED\n";
-			}
-			if (v & TILE_SHADER_EXTENDED_SHADING) {
-				vdef += "\n#define TILE_EXTENDED_SHADING\n";
-			}
-			if (v & TILE_SHADER_MULTIVIEW) {
-				vdef += "\n#define USE_MULTIVIEW\n";
+			if (v >= TILE_SHADER_PASS_FOG_BASE) {
+				uint32_t fbits = v - TILE_SHADER_PASS_FOG_BASE;
+				vdef += "\n#define TILE_PASS_FOG\n";
+				if (fbits & (TILE_SHADER_FOG_NATIVE | TILE_SHADER_FOG_VOLUMETRIC)) {
+					vdef += "\n#define TILE_NATIVE_FOG\n";
+				}
+				if (fbits & TILE_SHADER_FOG_VOLUMETRIC) {
+					vdef += "\n#define TILE_VOLUMETRIC_FOG\n";
+				}
+				if (fbits & TILE_SHADER_FOG_MULTIVIEW) {
+					vdef += "\n#define USE_MULTIVIEW\n";
+				}
+			} else {
+				if (v & TILE_SHADER_AREA_LIGHTS) {
+					vdef += "\n#define TILE_AREA_LIGHTS\n";
+				}
+				// Volumetric variants call the native height-fog interval helpers.
+				if (v & (TILE_SHADER_NATIVE_FOG | TILE_SHADER_VOLUMETRIC_FOG)) {
+					vdef += "\n#define TILE_NATIVE_FOG\n";
+				}
+				if (v & TILE_SHADER_VOLUMETRIC_FOG) {
+					vdef += "\n#define TILE_VOLUMETRIC_FOG\n";
+				}
+				if (v & TILE_SHADER_WORLD_REFLECTIONS) {
+					vdef += "\n#define TILE_WORLD_REFLECTIONS_ENABLED\n";
+				}
+				if (v & TILE_SHADER_EXTENDED_SHADING) {
+					vdef += "\n#define TILE_EXTENDED_SHADING\n";
+				}
+				if (v & TILE_SHADER_MULTIVIEW) {
+					vdef += "\n#define USE_MULTIVIEW\n";
+				}
+				switch (v & TILE_SHADER_PASS_MASK) {
+					case TILE_SHADER_PASS_INDIRECT:
+						vdef += "\n#define TILE_PASS_INDIRECT\n";
+						break;
+					case TILE_SHADER_PASS_DIR:
+						vdef += "\n#define TILE_PASS_DIR\n";
+						break;
+					case TILE_SHADER_PASS_LOCAL:
+						vdef += "\n#define TILE_PASS_LOCAL\n";
+						break;
+					default:
+						break;
+				}
 			}
 			tile_variants.push_back(ShaderRD::VariantDefine(int(v), vdef, v == 0u));
 		}

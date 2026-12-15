@@ -34,7 +34,7 @@ vec3 near_volume_coord(const vec2 uv, const float d, const vec4 params) {
 	return vec3(uv, (clamp(w * params.w - 1.0, 0.0, params.w - 1.0) + 0.5) / params.w);
 }
 AirSegment near_reconstruct(const vec4 integrated, const float tau, const float max_opacity) {
-	float t = max(1.0 - max_opacity, exp(-tau * integrated.a));
+	float t = max(1.0 - max_opacity, exp2(-tau * integrated.a * 1.44269504089));
 	return AirSegment(integrated.rgb * (1.0 - t), vec3(t));
 }
 
@@ -42,11 +42,9 @@ vec3 ap_sample_coord(const vec2 uv, const float distance_m, const float start_m,
 	float last = float(ap_dim.z - 1);
 	vec2 edge = 0.5 / vec2(ap_dim.xy);
 	float span = 96000.0 - start_m;
-	float depth = clamp(distance_m - start_m, 0.0, span);
-	float slice = min(floor(sqrt(depth / span) * last), last - 1.0);
-	float d0 = span * (slice / last) * (slice / last);
-	float d1 = span * ((slice + 1.0) / last) * ((slice + 1.0) / last);
-	float w = clamp((depth - d0) / (d1 - d0), 0.0, 1.0);
+	float u = clamp(distance_m - start_m, 0.0, span) / span * (last * last);
+	float slice = min(floor(sqrt(u)), last - 1.0);
+	float w = clamp((u - slice * slice) / (2.0 * slice + 1.0), 0.0, 1.0);
 	return vec3(clamp(uv, edge, 1.0 - edge), (0.5 + slice + w) / float(ap_dim.z));
 }
 

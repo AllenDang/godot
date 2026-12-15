@@ -791,6 +791,10 @@ void main() {
 #define ANGE_SHADOW_DEPTH_ONLY
 #endif
 
+#if !defined(UBERSHADER) && !defined(MODE_DUAL_PARABOLOID) && !defined(ALPHA_SCISSOR_USED) && !defined(ALPHA_HASH_USED) && !defined(ALPHA_ANTIALIASING_EDGE_USED) && !defined(USE_OPAQUE_PREPASS) && !defined(USE_SHADOW_TO_OPACITY) && !defined(FRAGMENT_DISCARD_USED) && !defined(FRAGMENT_DEPTH_USED) && !defined(MODE_VOXEL_CAPTURE) && !defined(ANGE_SHADOW_DEPTH_ONLY)
+layout(early_fragment_tests) in;
+#endif
+
 #if defined(VIEW_USED) || defined(LIGHT_VERTEX_USED) || (!defined(MODE_RENDER_DEPTH) && !defined(MODE_GBUFFER) && !defined(MODE_RSM) && !defined(MODE_UNSHADED))
 #define ANGE_FRAG_NEEDS_VIEW
 #endif
@@ -994,7 +998,7 @@ layout(location = 1) out float fog_eligibility;
 #if !defined(MODE_RENDER_DEPTH) && !defined(MODE_RSM)
 
 #include "../environment/mobile_fog_transport_inc.glsl"
-#if !defined(MODE_GBUFFER) || defined(MODE_UNSHADED) || defined(EMISSION_USED)
+#if !defined(MODE_GBUFFER) || defined(MODE_UNSHADED) || (defined(EMISSION_USED) && !defined(ANGE_DUAL_SRC_TILE_FOG))
 #if defined(MODE_GBUFFER) && !defined(MODE_UNSHADED)
 #define NATIVE_NEAR_FOG_TRANSMITTANCE_ONLY
 #endif
@@ -1598,7 +1602,7 @@ void main() {
 #else
 	// Subpass 1 adds lighting and inscatter to the exposed emission stored here.
 	vec3 exposed_em = vec3(emission) * scene_data.emissive_exposure_normalization;
-#ifndef FOG_DISABLED
+#if !defined(FOG_DISABLED) && !defined(ANGE_DUAL_SRC_TILE_FOG)
 #ifdef EMISSION_USED
 	if (dot(exposed_em, exposed_em) > 1e-8) {
 		vec3 fog_T = vec3(1.0);
@@ -1680,38 +1684,12 @@ void main() {
 	/////////////////////// FORWARD / DEPTH / ESCAPE-HATCH PATH /////////////////////
 
 #ifndef MODE_RENDER_DEPTH
-#if !defined(FOG_DISABLED) && (!defined(WRITE_FOG_MASK) || defined(MATERIAL_INLINE_FOG))
-#ifndef CUSTOM_FOG_USED
-	if (scene_data.air.froxel_params.x > 0.0 && scene_data.height_fog.control.w > 0.0) {
-		use_native_height_fog = true;
-		native_height_fog = native_near_fog(vertex);
-		if (scene_data.height_fog.options.z == 0.0 && !sc_disable_fog() && bool(scene_data.flags & SCENE_DATA_FLAGS_USE_FOG)) {
-			fog = fog_process(vertex);
-			native_height_fog = air_compose(native_height_fog, air_from_fog(vec4(vec3(fog.rgb) * float(fog.a) /
-					max(scene_data.emissive_exposure_normalization, 1e-8), 1.0 - float(fog.a))));
-		}
-	} else if (scene_data.height_fog.options.z > 0.0) {
-		use_native_height_fog = true;
-		native_height_fog = air_from_fog(native_height_fog_process(vertex));
-	} else if (!sc_disable_fog() && bool(scene_data.flags & SCENE_DATA_FLAGS_USE_FOG)) {
-		fog = fog_process(vertex);
+	vec3 vertex_ddx = vec3(0.0);
+	vec3 vertex_ddy = vec3(0.0);
+	if (sc_decals(8) > 0u || sc_use_light_projector()) {
+		vertex_ddx = dFdx(vertex);
+		vertex_ddy = dFdy(vertex);
 	}
-#endif
-	if (native_ap_enabled()) {
-		AirSegment ap = native_ap_process(vertex);
-		if (!use_native_height_fog) {
-			native_height_fog = air_from_fog(vec4(vec3(fog.rgb) * float(fog.a) / max(scene_data.emissive_exposure_normalization, 1e-8), 1.0 - float(fog.a)));
-		}
-		native_height_fog = air_compose(native_height_fog, ap);
-		if (scene_data.aerial_perspective.z > 0.0) {
-			native_height_fog = ap;
-		}
-		use_native_height_fog = true;
-	}
-#endif
-
-	vec3 vertex_ddx = dFdx(vertex);
-	vec3 vertex_ddy = dFdy(vertex);
 
 	uint decal_count = sc_decals(8);
 	if (decal_count > 0u) {
@@ -1770,12 +1748,17 @@ void main() {
 	emission *= half(scene_data.emissive_exposure_normalization);
 #endif
 
+#if defined(ANGE_LINEAR_HIZ_USED) && defined(CUSTOM_RADIANCE_USED)
+#define WATER_SCREEN_REFLECTION
+#endif
 #if !defined(MODE_RENDER_DEPTH) && !defined(MODE_UNSHADED)
 	vec3 world_pos_fwd = (inv_view_matrix * vec4(vertex, 1.0)).xyz;
+#ifndef WATER_SCREEN_REFLECTION
 	vec3 world_n_fwd = normalize(mat3(inv_view_matrix) * vec3(normal));
 	vec4 rough_surface = vec4(0.0);
 	float material_ao_fwd = float(ao);
 	float capsule_ao_fwd = ange_eval_capsule_ambient_ao(world_pos_fwd, world_n_fwd);
+#endif
 
 #ifndef AMBIENT_LIGHT_DISABLED
 #ifdef BENT_NORMAL_MAP_USED
@@ -1784,37 +1767,43 @@ void main() {
 	hvec3 indirect_normal = normal;
 #endif
 
-	if (sc_scene_use_reflection_cubemap()) {
-		hvec3 ref_vec = reflect(-view, indirect_normal);
-		ref_vec = mix(ref_vec, indirect_normal, roughness * roughness);
-		half horizon = min(half(1.0) + dot(ref_vec, indirect_normal), half(1.0));
-		ref_vec = hvec3(scene_data.radiance_inverse_xform * vec3(ref_vec));
-#ifdef USE_RADIANCE_OCTMAP_ARRAY
-		float lod;
-		half blend = half(modf(float(sqrt(roughness)) * MAX_ROUGHNESS_LOD, lod));
-		float ref_lod = vec3_to_oct_lod(dFdx(vec3(ref_vec)), dFdy(vec3(ref_vec)), scene_data_block.data.radiance_pixel_size);
-		hvec3 indirect_sample_a = hvec3(sample_sky_radiance(vec3(ref_vec), float(lod), ref_lod).rgb);
-		hvec3 indirect_sample_b = hvec3(sample_sky_radiance(vec3(ref_vec), min(float(lod) + 1.0, MAX_ROUGHNESS_LOD), ref_lod).rgb);
-		indirect_specular_light = mix(indirect_sample_a, indirect_sample_b, blend);
-#else
-		float lod = float(sqrt(roughness)) * MAX_ROUGHNESS_LOD;
-		indirect_specular_light = hvec3(sample_sky_radiance(vec3(ref_vec), 0.0, lod).rgb);
+#if defined(CUSTOM_RADIANCE_USED)
+	if (custom_radiance.a >= half(0.999)) {
+		indirect_specular_light = custom_radiance.rgb;
+	} else
 #endif
-		if (scene_data.sky_capture_data.x == 0.0) {
-			indirect_specular_light *= REFLECTION_MULTIPLIER;
+	{
+		if (sc_scene_use_reflection_cubemap()) {
+			hvec3 ref_vec = reflect(-view, indirect_normal);
+			ref_vec = mix(ref_vec, indirect_normal, roughness * roughness);
+			half horizon = min(half(1.0) + dot(ref_vec, indirect_normal), half(1.0));
+			ref_vec = hvec3(scene_data.radiance_inverse_xform * vec3(ref_vec));
+#ifdef USE_RADIANCE_OCTMAP_ARRAY
+			float lod;
+			half blend = half(modf(float(sqrt(roughness)) * MAX_ROUGHNESS_LOD, lod));
+			hvec3 indirect_sample_a = hvec3(sample_sky_radiance(vec3(ref_vec), float(lod), 0.0).rgb);
+			if (blend > half(0.001)) {
+				hvec3 indirect_sample_b = hvec3(sample_sky_radiance(vec3(ref_vec), min(float(lod) + 1.0, MAX_ROUGHNESS_LOD), 0.0).rgb);
+				indirect_specular_light = mix(indirect_sample_a, indirect_sample_b, blend);
+			} else {
+				indirect_specular_light = indirect_sample_a;
+			}
+#else
+			float lod = float(sqrt(roughness)) * MAX_ROUGHNESS_LOD;
+			indirect_specular_light = hvec3(sample_sky_radiance(vec3(ref_vec), 0.0, lod).rgb);
+#endif
+			if (scene_data.sky_capture_data.x == 0.0) {
+				indirect_specular_light *= REFLECTION_MULTIPLIER;
+			}
+			indirect_specular_light *= half(scene_data.IBL_exposure_normalization) * horizon * horizon * half(scene_data.ambient_light_color_energy.a);
+		} else {
+			indirect_specular_light = hvec3(ange_unified.flat_reflection.rgb);
 		}
-		indirect_specular_light *= half(scene_data.IBL_exposure_normalization) * horizon * horizon * half(scene_data.ambient_light_color_energy.a);
-	} else {
-		indirect_specular_light = hvec3(ange_unified.flat_reflection.rgb);
+#if defined(CUSTOM_RADIANCE_USED)
+		indirect_specular_light = mix(indirect_specular_light, custom_radiance.rgb, custom_radiance.a);
+#endif
 	}
 
-#if defined(CUSTOM_RADIANCE_USED)
-	indirect_specular_light = mix(indirect_specular_light, custom_radiance.rgb, custom_radiance.a);
-#endif
-
-#if defined(ANGE_LINEAR_HIZ_USED) && defined(CUSTOM_RADIANCE_USED)
-#define WATER_SCREEN_REFLECTION
-#endif
 #ifndef USE_LIGHTMAP
 #ifndef WATER_SCREEN_REFLECTION
 	if (ange_unified.gi_sky_ambient_top.w > 0.5 || ange_lighting_disabled(ANGE_NO_WORLD_BOUNCE)) {
@@ -1860,11 +1849,10 @@ void main() {
 #endif
 	if (bool(scene_data.flags & SCENE_DATA_FLAGS_USE_AMBIENT_LIGHT)) {
 		ambient_light = hvec3(scene_data.ambient_light_color_energy.rgb);
-		if (sc_scene_use_ambient_cubemap()) {
+		if (sc_scene_use_ambient_cubemap() && scene_data.ambient_color_sky_mix > 1e-4) {
 			vec3 ambient_dir = scene_data.radiance_inverse_xform * vec3(indirect_normal);
 #ifdef USE_RADIANCE_OCTMAP_ARRAY
-			float ambient_lod = vec3_to_oct_lod(dFdx(ambient_dir), dFdy(ambient_dir), scene_data_block.data.radiance_pixel_size);
-			hvec3 octmap_ambient = hvec3(sample_sky_radiance(ambient_dir, MAX_ROUGHNESS_LOD, ambient_lod).rgb);
+			hvec3 octmap_ambient = hvec3(sample_sky_radiance(ambient_dir, MAX_ROUGHNESS_LOD, 0.0).rgb);
 #else
 			hvec3 octmap_ambient = hvec3(sample_sky_radiance(ambient_dir, 0.0, MAX_ROUGHNESS_LOD).rgb);
 #endif
@@ -2039,7 +2027,7 @@ void main() {
 #endif
 		float size_A = sc_use_light_soft_shadows() ? directional_lights.data[i].size : 0.0;
 		light_compute(normal, hvec3(directional_lights.data[i].direction), view, saturateHalf(size_A),
-				hvec3(directional_lights.data[i].color * directional_lights.data[i].energy * (i == 0u ? sample_unified_cloud_transmittance((inv_view_matrix * vec4(vertex, 1.0)).xyz, mat3(inv_view_matrix) * directional_lights.data[i].direction) : 1.0)),
+				hvec3(directional_lights.data[i].color * directional_lights.data[i].energy * (i == 0u && shadow > half(1e-5) && scene_data.air.cloud_shadow_params.x > 0.5 ? sample_unified_cloud_transmittance(world_pos_fwd, mat3(inv_view_matrix) * directional_lights.data[i].direction) : 1.0)),
 				true, shadow, f0, roughness, metallic, half(directional_lights.data[i].specular), albedo, alpha,
 				screen_uv, hvec3(1.0),
 #ifdef LIGHT_BACKLIGHT_USED
@@ -2188,6 +2176,35 @@ void main() {
 #endif
 
 #ifndef FOG_DISABLED
+#if !defined(WRITE_FOG_MASK) || defined(MATERIAL_INLINE_FOG)
+#ifndef CUSTOM_FOG_USED
+	if (scene_data.air.froxel_params.x > 0.0 && scene_data.height_fog.control.w > 0.0) {
+		use_native_height_fog = true;
+		native_height_fog = native_near_fog(vertex);
+		if (scene_data.height_fog.options.z == 0.0 && !sc_disable_fog() && bool(scene_data.flags & SCENE_DATA_FLAGS_USE_FOG)) {
+			fog = fog_process(vertex);
+			native_height_fog = air_compose(native_height_fog, air_from_fog(vec4(vec3(fog.rgb) * float(fog.a) /
+					max(scene_data.emissive_exposure_normalization, 1e-8), 1.0 - float(fog.a))));
+		}
+	} else if (scene_data.height_fog.options.z > 0.0) {
+		use_native_height_fog = true;
+		native_height_fog = air_from_fog(native_height_fog_process(vertex));
+	} else if (!sc_disable_fog() && bool(scene_data.flags & SCENE_DATA_FLAGS_USE_FOG)) {
+		fog = fog_process(vertex);
+	}
+#endif
+	if (native_ap_enabled()) {
+		AirSegment ap = native_ap_process(vertex);
+		if (!use_native_height_fog) {
+			native_height_fog = air_from_fog(vec4(vec3(fog.rgb) * float(fog.a) / max(scene_data.emissive_exposure_normalization, 1e-8), 1.0 - float(fog.a)));
+		}
+		native_height_fog = air_compose(native_height_fog, ap);
+		if (scene_data.aerial_perspective.z > 0.0) {
+			native_height_fog = ap;
+		}
+		use_native_height_fog = true;
+	}
+#endif
 	if (!use_native_height_fog) {
 		out_color.rgb = mix(out_color.rgb, fog.rgb, fog.a);
 	}

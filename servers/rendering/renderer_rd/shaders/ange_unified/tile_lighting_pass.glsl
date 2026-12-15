@@ -40,20 +40,52 @@ void main() {
 #define inv_projection_matrix scene_data.inv_projection_matrix
 #endif
 
-#ifdef TILE_AREA_LIGHTS
+#if defined(TILE_PASS_FOG)
+#define TILE_DO_FOG_FULL 1
+#elif defined(TILE_PASS_INDIRECT)
+#define TILE_DO_INDIRECT 1
+#ifndef ANGE_DUAL_SRC_TILE_FOG
+#define TILE_DO_FOG_FULL 1
+#endif
+#elif defined(TILE_PASS_DIR)
+#define TILE_DO_DIR 1
+#ifndef ANGE_DUAL_SRC_TILE_FOG
+#define TILE_DO_FOG_T_ONLY 1
+#endif
+#elif defined(TILE_PASS_LOCAL)
+#define TILE_DO_LOCAL 1
+#ifndef ANGE_DUAL_SRC_TILE_FOG
+#define TILE_DO_FOG_T_ONLY 1
+#endif
+#else
+#define TILE_DO_DIR 1
+#define TILE_DO_LOCAL 1
+#define TILE_DO_INDIRECT 1
+#define TILE_DO_FOG_FULL 1
+#endif
+
+#if defined(TILE_DO_LOCAL) && defined(TILE_AREA_LIGHTS)
 #include "../area_lights_inc.glsl"
 #endif
-#ifndef TILE_NATIVE_FOG
+#if !defined(TILE_NATIVE_FOG) || (!defined(TILE_DO_FOG_FULL) && !defined(TILE_DO_FOG_T_ONLY))
 #define SKY_RADIANCE_SAMPLE_ONLY
 #endif
 #include "../environment/mobile_fog_transport_inc.glsl"
 #undef SKY_RADIANCE_SAMPLE_ONLY
-#ifdef TILE_VOLUMETRIC_FOG
-#include "native_local_fog_inc.glsl"
+#if defined(TILE_VOLUMETRIC_FOG) && (defined(TILE_DO_FOG_FULL) || defined(TILE_DO_FOG_T_ONLY))
+#ifdef TILE_DO_FOG_T_ONLY
+#define NATIVE_NEAR_FOG_TRANSMITTANCE_ONLY
 #endif
+#include "native_local_fog_inc.glsl"
+#undef NATIVE_NEAR_FOG_TRANSMITTANCE_ONLY
+#endif
+#ifndef TILE_PASS_FOG
 #include "gi_sample_inc.glsl"
+#ifdef TILE_DO_INDIRECT
 #include "local_reflection_inc.glsl"
+#endif
 #include "pvsc_sample_inc.glsl"
+#endif
 
 layout(early_fragment_tests) in;
 
@@ -84,12 +116,19 @@ layout(push_constant, std430) uniform TileReflectionParams {
 }
 tile_lighting;
 
+#ifndef TILE_PASS_FOG
 layout(input_attachment_index = 0, set = 2, binding = 0) uniform subpassInput gbuf0_in;
 layout(input_attachment_index = 1, set = 2, binding = 1) uniform subpassInput gbuf1_in;
+#endif
 layout(input_attachment_index = 2, set = 2, binding = 2) uniform subpassInput gbuf2_in;
 layout(input_attachment_index = 3, set = 2, binding = 3) uniform subpassInput gbuf_depth_in;
 
+#ifdef TILE_PASS_FOG
+layout(location = 0, index = 0) out vec4 frag_lighting;
+layout(location = 0, index = 1) out vec4 frag_transmittance;
+#else
 layout(location = 0) out vec4 frag_lighting;
+#endif
 
 float ange_d_ggx(const float ndoth, const float alpha) {
 	float a = ndoth * alpha;
@@ -108,6 +147,7 @@ float ange_schlick5(const float u) {
 	return m2 * m2 * m;
 }
 
+#ifdef TILE_DO_LOCAL
 float ange_omni_attenuation_sq(const float dist_sq, const float dist, const float inv_range, const float decay) {
 	float nd2 = dist_sq * (inv_range * inv_range);
 	float nd = max(1.0 - nd2 * nd2, 0.0);
@@ -124,8 +164,12 @@ float ange_omni_attenuation(const float dist, const float inv_range, const float
 // geometric normal into the two transverse axes of the square spotlight frustum.
 vec2 ange_spot_depth_gradient(const uint idx, const vec3 normal, const vec3 receiver_from_light, const float distance_to_light, const float cone_cos) {
 	mat4 projection = spot_lights.data[idx].shadow_matrix;
-	vec4 projected_normal = projection * vec4(normal, 0.0);
-	float clip_z_at_light = (projection * vec4(spot_lights.data[idx].position, 1.0)).z + spot_lights.data[idx].shadow_bias;
+	vec3 pn_xyw = vec3(
+			projection[0].x * normal.x + projection[1].x * normal.y + projection[2].x * normal.z,
+			projection[0].y * normal.x + projection[1].y * normal.y + projection[2].y * normal.z,
+			projection[0].w * normal.x + projection[1].w * normal.y + projection[2].w * normal.z);
+	vec3 lpos = spot_lights.data[idx].position;
+	float clip_z_at_light = projection[0].z * lpos.x + projection[1].z * lpos.y + projection[2].z * lpos.z + projection[3].z + spot_lights.data[idx].shadow_bias;
 	float cos_sq = max(cone_cos * cone_cos, 1e-4);
 	float inv_focal_sq = 4.0 * (1.0 - cos_sq) / cos_sq;
 	float plane_distance = dot(normal, receiver_from_light);
@@ -133,7 +177,7 @@ vec2 ange_spot_depth_gradient(const uint idx, const vec3 normal, const vec3 rece
 	// floor bounds correction for thin silhouettes and light positions on a plane.
 	float min_distance = max(distance_to_light * 0.02, 1e-5);
 	float inv_distance = (plane_distance < 0.0 ? -1.0 : 1.0) / max(abs(plane_distance), min_distance);
-	return (projected_normal.xy - 0.5 * projected_normal.ww) * (clip_z_at_light * inv_focal_sq * inv_distance) / spot_lights.data[idx].atlas_rect.zw;
+	return (pn_xyw.xy - 0.5 * pn_xyw.zz) * (clip_z_at_light * inv_focal_sq * inv_distance) / spot_lights.data[idx].atlas_rect.zw;
 }
 
 float ange_sample_local_pcf(texture2D shadow_tex, const vec2 filter_scale, const vec3 coord, const vec2 depth_gradient, const vec4 rect, const float frame_cnt) {
@@ -188,7 +232,9 @@ float ange_sample_omni_dp_pcf(texture2D shadow_tex, const float blur_scale, cons
 }
 
 #include "local_light_sampling_inc.glsl"
+#endif
 
+#ifdef TILE_DO_DIR
 // 6-Step Micro-Range Screen-Space Contact Shadows (SSCS):
 // Seals <4.5cm shadow-map normal-bias Peter-Panning gaps at object bases without casting staircase bands!
 float ange_eval_screen_contact_shadow(const vec4 prev_clip_pos, const vec3 world_geo_n, const vec4 clip_dir, const float view_dist, const float frame_cnt, float facing) {
@@ -240,6 +286,9 @@ float ange_eval_screen_contact_shadow(const vec4 prev_clip_pos, const vec3 world
 	}
 	return 1.0 - clamp(hit_occ * dist_fade * 0.72, 0.0, 0.72);
 }
+#endif
+
+#if defined(TILE_DO_DIR) || defined(TILE_DO_LOCAL)
 
 void ange_eval_direct_brdf(
 		const vec3 N,
@@ -375,7 +424,9 @@ void ange_eval_direct_brdf(
 		r_specular += (spec_single + spec_multi) * ndotl_spec * light_radiance * attenuation * cc_atten * specular_amount;
 	}
 }
+#endif
 
+#ifdef TILE_DO_FOG_FULL
 vec4 ange_legacy_fog_process(const vec3 vertex) {
 	vec3 fog_color = scene_data.fog_light_color;
 	if (sc_use_fog_aerial_perspective()) {
@@ -417,17 +468,221 @@ vec4 ange_legacy_fog_process(const vec3 vertex) {
 	}
 	return vec4(fog_color, clamp(fog_amount, 0.0, 1.0));
 }
+#elif defined(TILE_DO_FOG_T_ONLY)
+float ange_legacy_fog_amount(const vec3 vertex) {
+	float fog_amount = 0.0;
+	float vlen = length(vertex);
+	if (sc_use_depth_fog()) {
+		float fz = smoothstep(scene_data.fog_depth_begin, scene_data.fog_depth_end, vlen);
+		fog_amount = pow(fz, scene_data.fog_depth_curve) * scene_data.fog_density;
+	} else {
+		fog_amount = 1.0 - exp(min(0.0, -vlen * scene_data.fog_density));
+	}
+	if (sc_use_fog_height_density()) {
+		float y = dot(scene_data.inv_view_matrix[1].xyz, vertex) + scene_data.inv_view_matrix[1].w;
+		float vfog = 1.0 - exp(min(0.0, (y - scene_data.fog_height) * scene_data.fog_height_density));
+		fog_amount = max(vfog, fog_amount);
+	}
+	return clamp(fog_amount, 0.0, 1.0);
+}
 
+vec3 tile_eval_fog_transmittance(const vec3 vertex, const vec3 view_origin, const vec3 view_ray_dir, const float view_ray_len, const uint flags) {
+	if ((flags & ANGE_GBUF_FLAG_FOG_DISABLED) != 0u) {
+		return vec3(1.0);
+	}
+	vec3 fog_T = vec3(1.0);
+#ifdef TILE_NATIVE_FOG
+	bool use_native_hfog = false;
+	float legacy_a = 0.0;
+#ifdef TILE_VOLUMETRIC_FOG
+	if ((tile_view_features & TILE_NEAR_VOLUMETRIC) != 0u && scene_data.height_fog.control.w > 0.0) {
+		use_native_hfog = true;
+		fog_T = scene_data.height_fog_view.x > 0.0
+				? native_near_fog_transmittance(vertex)
+				: native_near_fog_transmittance_ray(gl_FragCoord.xy * scene_data.screen_pixel_size, view_origin, view_ray_dir, view_ray_len);
+		if (scene_data.height_fog.options.z == 0.0 && !sc_disable_fog() && bool(scene_data.flags & SCENE_DATA_FLAGS_USE_FOG)) {
+			legacy_a = ange_legacy_fog_amount(vertex);
+			fog_T *= (1.0 - legacy_a);
+		}
+	} else
+#endif
+	if ((tile_view_features & TILE_NATIVE_HEIGHT_FOG) != 0u && scene_data.height_fog.options.z > 0.0) {
+		use_native_hfog = true;
+		fog_T = vec3(scene_data.height_fog_view.x > 0.0
+				? native_height_fog_transmittance(vertex)
+				: native_height_fog_transmittance_ray(view_origin, view_ray_dir, view_ray_len));
+	} else if (!sc_disable_fog() && bool(scene_data.flags & SCENE_DATA_FLAGS_USE_FOG)) {
+		legacy_a = ange_legacy_fog_amount(vertex);
+	}
+	if ((tile_view_features & TILE_AERIAL_PERSPECTIVE) != 0u && native_ap_enabled()) {
+		vec3 ap_T = (scene_data.height_fog_view.x > 0.0
+				? native_ap_process(vertex)
+				: native_ap_process_ray(gl_FragCoord.xy * scene_data.screen_pixel_size, view_ray_len)).transmittance;
+		if (!use_native_hfog) {
+			fog_T = vec3(1.0 - legacy_a);
+		}
+		fog_T *= ap_T;
+		use_native_hfog = true;
+	}
+	if (!use_native_hfog && legacy_a > 0.0) {
+		fog_T = vec3(1.0 - legacy_a);
+	}
+#else
+	if (!sc_disable_fog() && bool(scene_data.flags & SCENE_DATA_FLAGS_USE_FOG)) {
+		float legacy_a = ange_legacy_fog_amount(vertex);
+		if (legacy_a > 0.0) {
+			fog_T = vec3(1.0 - legacy_a);
+		}
+	}
+#endif
+	return fog_T;
+}
+#endif
+
+#ifdef TILE_PASS_FOG
 void main() {
 	vec4 g2 = subpassLoad(gbuf2_in);
 	uint flags = uint(floor(g2.a * 255.0 + 0.5));
+	if ((flags & (ANGE_GBUF_FLAG_VALID | ANGE_GBUF_FLAG_FOG_DISABLED)) != ANGE_GBUF_FLAG_VALID) {
+		frag_lighting = vec4(0.0);
+		frag_transmittance = vec4(1.0);
+		return;
+	}
 	float raw_depth = subpassLoad(gbuf_depth_in).r;
+	if (raw_depth <= 1e-7) {
+		frag_lighting = vec4(0.0);
+		frag_transmittance = vec4(1.0);
+		return;
+	}
+	vec2 ndc_xy = gl_FragCoord.xy * (2.0 * scene_data.screen_pixel_size) - 1.0;
+	vec4 p_view_h = inv_projection_matrix[2] * raw_depth + inv_projection_matrix[3];
+	p_view_h.xy += vec2(inv_projection_matrix[0].x, inv_projection_matrix[1].y) * ndc_xy;
+	vec3 vertex = p_view_h.xyz / max(p_view_h.w, 1e-6);
+#ifdef USE_MULTIVIEW
+	vec3 view_origin = scene_data.eye_offset[ViewIndex].xyz;
+#else
+	vec3 view_origin = vec3(0.0);
+#endif
+	vec3 view_seg = vertex - view_origin;
+	float view_ray_len2 = dot(view_seg, view_seg);
+	float view_ray_inv = inversesqrt(max(view_ray_len2, 1e-20));
+	float view_ray_len = view_ray_len2 * view_ray_inv;
+	vec3 view_ray_dir = view_seg * view_ray_inv;
+	float inv_lum = 1.0 / float(sc_luminance_multiplier());
+#ifdef TILE_NATIVE_FOG
+	AirSegment native_hfog = air_identity();
+	bool use_native_hfog = false;
+	vec4 legacy_fog = vec4(0.0);
+#ifdef TILE_VOLUMETRIC_FOG
+	if ((tile_view_features & TILE_NEAR_VOLUMETRIC) != 0u && scene_data.height_fog.control.w > 0.0) {
+		use_native_hfog = true;
+		native_hfog = scene_data.height_fog_view.x > 0.0
+				? native_near_fog(vertex)
+				: native_near_fog_ray(gl_FragCoord.xy * scene_data.screen_pixel_size, view_origin, view_ray_dir, view_ray_len, -vertex.z);
+		if (scene_data.height_fog.options.z == 0.0 && !sc_disable_fog() && bool(scene_data.flags & SCENE_DATA_FLAGS_USE_FOG)) {
+			legacy_fog = ange_legacy_fog_process(vertex);
+			native_hfog = air_compose(native_hfog, air_from_fog(vec4(legacy_fog.rgb * legacy_fog.a /
+					max(scene_data.emissive_exposure_normalization, 1e-8), 1.0 - legacy_fog.a)));
+		}
+	} else
+#endif
+	if ((tile_view_features & TILE_NATIVE_HEIGHT_FOG) != 0u && scene_data.height_fog.options.z > 0.0) {
+		use_native_hfog = true;
+		native_hfog = air_from_fog(scene_data.height_fog_view.x > 0.0
+				? native_height_fog_process(vertex)
+				: native_height_fog_process_ray(view_origin, view_ray_dir, view_ray_len));
+	} else if (!sc_disable_fog() && bool(scene_data.flags & SCENE_DATA_FLAGS_USE_FOG)) {
+		legacy_fog = ange_legacy_fog_process(vertex);
+	}
+	if ((tile_view_features & TILE_AERIAL_PERSPECTIVE) != 0u && native_ap_enabled()) {
+		AirSegment ap = scene_data.height_fog_view.x > 0.0
+				? native_ap_process(vertex)
+				: native_ap_process_ray(gl_FragCoord.xy * scene_data.screen_pixel_size, view_ray_len);
+		if (!use_native_hfog) {
+			native_hfog = air_from_fog(vec4(legacy_fog.rgb * legacy_fog.a / max(scene_data.emissive_exposure_normalization, 1e-8), 1.0 - legacy_fog.a));
+		}
+		native_hfog = air_compose(native_hfog, ap);
+		if (scene_data.aerial_perspective.z > 0.0) {
+			native_hfog = ap;
+		}
+		use_native_hfog = true;
+	}
+	if (use_native_hfog) {
+		float air_debug = scene_data.aerial_perspective.z > 0.0 ? scene_data.aerial_perspective.z : scene_data.height_fog.options.y;
+		if (air_debug == 1.0) {
+			frag_lighting = vec4(clamp(vec3(native_hfog.transmittance) * inv_lum, vec3(0.0), vec3(65000.0)), 0.0);
+			frag_transmittance = vec4(0.0);
+		} else if (air_debug == 2.0) {
+			frag_lighting = vec4(clamp(native_hfog.inscatter * inv_lum, vec3(0.0), vec3(65000.0)), 0.0);
+			frag_transmittance = vec4(0.0);
+		} else {
+			vec3 fog_L = native_hfog.inscatter * scene_data.emissive_exposure_normalization * inv_lum;
+			frag_lighting = vec4(clamp(fog_L, vec3(0.0), vec3(65000.0)), 0.0);
+			frag_transmittance = vec4(clamp(native_hfog.transmittance, vec3(0.0), vec3(1.0)), 1.0);
+		}
+		return;
+	} else if (legacy_fog.a > 0.0) {
+		frag_lighting = vec4(clamp(legacy_fog.rgb * legacy_fog.a * inv_lum, vec3(0.0), vec3(65000.0)), 0.0);
+		frag_transmittance = vec4(vec3(1.0 - legacy_fog.a), 1.0);
+		return;
+	}
+#else
+	if (!sc_disable_fog() && bool(scene_data.flags & SCENE_DATA_FLAGS_USE_FOG)) {
+		vec4 legacy_fog = ange_legacy_fog_process(vertex);
+		if (legacy_fog.a > 0.0) {
+			frag_lighting = vec4(clamp(legacy_fog.rgb * legacy_fog.a * inv_lum, vec3(0.0), vec3(65000.0)), 0.0);
+			frag_transmittance = vec4(vec3(1.0 - legacy_fog.a), 1.0);
+			return;
+		}
+	}
+#endif
+	frag_lighting = vec4(0.0);
+	frag_transmittance = vec4(1.0);
+}
+#else
+void main() {
+#ifdef TILE_PASS_LOCAL
+	// 16x16 light tiles are always 2x2-quad-uniform: skip empty tiles before any G-Buffer load or dFdx/dFdy!
+	uint zbin_count = ange_unified.capsule_and_zbin_counts.w;
+	if (zbin_count == 0u || (sc_omni_lights(1u) | sc_spot_lights(1u) | sc_area_lights(1u)) == 0u) {
+		frag_lighting = vec4(0.0);
+		return;
+	}
+	uint tile_cols = max(ange_unified.capsule_and_zbin_counts.y, 1u);
+	uint tile_rows = max(ange_unified.capsule_and_zbin_counts.z, 1u);
+	uvec2 tile_xy = min(uvec2(gl_FragCoord.xy * ange_unified.zbin_depth_params.z), uvec2(tile_cols - 1u, tile_rows - 1u));
+	uint tile_base = 256u + (tile_xy.y * tile_cols + tile_xy.x) * 4u;
+	bool single_word = zbin_count <= 32u;
+	uint tile_mask0 = single_word ? zbin_grid.data[tile_base] : 1u;
+	if (tile_mask0 == 0u) {
+		frag_lighting = vec4(0.0);
+		return;
+	}
+#endif
+
+	vec4 g2 = subpassLoad(gbuf2_in);
+	uint flags = uint(floor(g2.a * 255.0 + 0.5));
+	float raw_depth = subpassLoad(gbuf_depth_in).r;
+#if !defined(TILE_DO_DIR) && !defined(TILE_DO_LOCAL)
+	if ((flags & ANGE_GBUF_FLAG_VALID) == 0u) {
+		if ((tile_view_features & TILE_SKIP_EMPTY_BLEND) != 0u) {
+			discard;
+		}
+		frag_lighting = vec4(0.0);
+		return;
+	}
+	if (raw_depth <= 1e-7) {
+		frag_lighting = vec4(0.0);
+		return;
+	}
+#endif
 	// Columns 0 and 1 of inv_projection_matrix have only diagonal [0].x and [1].y non-zero
 	// (even with TAA jitter or asymmetric VR frusta), saving 10 FMAs vs full mat4 * vec4.
 	vec2 ndc_xy = gl_FragCoord.xy * (2.0 * scene_data.screen_pixel_size) - 1.0;
 	vec4 p_view_h = inv_projection_matrix[2] * raw_depth + inv_projection_matrix[3];
 	p_view_h.xy += vec2(inv_projection_matrix[0].x, inv_projection_matrix[1].y) * ndc_xy;
 	vec3 vertex = p_view_h.xyz / max(p_view_h.w, 1e-6);
+#if defined(TILE_DO_DIR) || defined(TILE_DO_LOCAL)
 	// Evaluate derivatives across the whole quad before covered Flora lanes return.
 	vec3 dv_dx = dFdx(vertex);
 	vec3 dv_dy = dFdy(vertex);
@@ -444,6 +699,32 @@ void main() {
 		frag_lighting = vec4(0.0);
 		return;
 	}
+#endif
+
+#ifdef TILE_PASS_LOCAL
+	float view_dist = max(-vertex.z, 0.05);
+	int z_slice = clamp(int(floor(log2(view_dist) * ange_unified.zbin_depth_params.x + ange_unified.zbin_depth_params.y)), 0, 63);
+	uint min_slot = zbin_grid.data[128u + uint(z_slice) * 2u + 0u];
+	uint max_slot = zbin_grid.data[128u + uint(z_slice) * 2u + 1u];
+	if (min_slot > max_slot || min_slot >= 128u) {
+		frag_lighting = vec4(0.0);
+		return;
+	}
+	uint w0 = min_slot >> 5u;
+	uint w1 = min(max_slot, 127u) >> 5u;
+	uint active_mask0 = 0u;
+	if (single_word) {
+		active_mask0 = tile_mask0 & (~0u << (min_slot & 31u));
+		uint top_bit = min(max_slot, 31u);
+		if (top_bit < 31u) {
+			active_mask0 &= ((1u << (top_bit + 1u)) - 1u);
+		}
+		if (active_mask0 == 0u) {
+			frag_lighting = vec4(0.0);
+			return;
+		}
+	}
+#endif
 
 	vec4 g0 = subpassLoad(gbuf0_in);
 	vec4 g1 = subpassLoad(gbuf1_in);
@@ -510,15 +791,27 @@ void main() {
 	float view_ray_len = view_ray_len2 * view_ray_inv;
 	vec3 view_ray_dir = view_seg * view_ray_inv;
 	vec3 V = projection_matrix[3][3] > 0.5 ? vec3(0, 0, 1) : -view_ray_dir;
+#ifndef TILE_PASS_LOCAL
 	float view_dist = max(-vertex.z, 0.05);
+#endif
 
+#if defined(TILE_DO_DIR) || defined(TILE_DO_LOCAL)
 	// Reconstruct unperturbed geometric triangle normal from R32_SFLOAT view-space position derivatives
 	// (falling back to N at silhouettes) for shadow normal-bias parity with Forward rendering.
 	// Skip cross/inversesqrt when shadows & contact shadows cannot execute on this pixel.
 	vec3 geo_N = N;
+#ifndef TILE_PASS_LOCAL
 	uint zbin_count = ange_unified.capsule_and_zbin_counts.w;
-	if ((flags & ANGE_GBUF_FLAG_SHADOWS_DISABLED) == 0u &&
-			((tile_view_features & (TILE_DIRECTIONAL_SHADOWS | TILE_CONTACT_SHADOWS)) != 0u || zbin_count > 0u)) {
+#endif
+	if ((flags & ANGE_GBUF_FLAG_SHADOWS_DISABLED) == 0u
+#ifdef TILE_DO_DIR
+			&& ((tile_view_features & (TILE_DIRECTIONAL_SHADOWS | TILE_CONTACT_SHADOWS)) != 0u
+#ifdef TILE_DO_LOCAL
+					|| zbin_count > 0u
+#endif
+			)
+#endif
+	) {
 		vec3 geo_raw = cross(dv_dx, dv_dy);
 		float geo_len2 = dot(geo_raw, geo_raw);
 		float max_deriv2 = max(dot(dv_dx, dv_dx), dot(dv_dy, dv_dy));
@@ -529,6 +822,7 @@ void main() {
 			}
 		}
 	}
+#endif
 
 	float dielectric_f0 = 0.16 * specular * specular;
 	vec3 f0 = mix(vec3(dielectric_f0), albedo, vec3(metallic));
@@ -539,14 +833,16 @@ void main() {
 	}
 #endif
 
-	vec3 diffuse_light = vec3(0.0);
-	vec3 direct_specular_light = vec3(0.0);
-	vec3 ambient_light = vec3(0.0);
-	vec3 indirect_specular_light = vec3(0.0);
-
 	// Hoist light-independent view BRDF terms once per pixel; compute Kulla-Conty lazily on first lit specular.
 	float ndotv_raw = dot(N, V);
 	float ndotv_px = clamp(ndotv_raw, 0.0, 1.0);
+	vec3 world_pos = vec3(0.0);
+	bool have_world_pos = false;
+	vec4 prev_clip_pos = vec4(0.0);
+	bool have_prev_clip = false;
+#if defined(TILE_DO_DIR) || defined(TILE_DO_LOCAL)
+	vec3 diffuse_light = vec3(0.0);
+	vec3 direct_specular_light = vec3(0.0);
 	float ndotv_brdf = max(ndotv_raw, 1e-4);
 	float fdv_s5_px = ange_schlick5(ndotv_brdf);
 	float r_clamped_px = max(roughness, 0.045);
@@ -556,14 +852,12 @@ void main() {
 	bool have_kc_ev = false;
 	vec3 kc_prefactor_px = vec3(0.0);
 	bool have_kc_prefactor = false;
-
-	// 1. Directional Lights + D32_SFLOAT 2048^2 PCSS Variable-Penumbra Shadows + Screen-Space Contact Shadows:
-	vec3 world_pos = vec3(0.0);
-	bool have_world_pos = false;
-	vec4 prev_clip_pos = vec4(0.0);
-	bool have_prev_clip = false;
-	uint dir_count = sc_directional_lights(scene_data.directional_light_count);
 	uint receiver_mask = tile_lighting.receiver_masks[flags >> 5u];
+#endif
+
+#ifdef TILE_DO_DIR
+	// 1. Directional Lights + D32_SFLOAT 2048^2 PCSS Variable-Penumbra Shadows + Screen-Space Contact Shadows:
+	uint dir_count = sc_directional_lights(scene_data.directional_light_count);
 	for (uint i = 0u; i < dir_count; i++) {
 		if ((directional_lights.data[i].mask & receiver_mask) == 0u) {
 			continue;
@@ -612,8 +906,28 @@ void main() {
 					diffuse_light, direct_specular_light);
 		}
 	}
+#endif
 
+#ifdef TILE_DO_LOCAL
 	// 2. Z-Binned Unlimited Local Lights (Omni, Spot, Area LTC):
+#ifdef TILE_PASS_LOCAL
+	{
+		{
+			{
+				[[dont_unroll]] for (uint w = w0; w <= w1; w++) {
+					uint mask = (single_word && w == 0u) ? active_mask0 : zbin_grid.data[tile_base + w];
+					if (!single_word) {
+						if (w == w0) {
+							mask &= (~0u << (min_slot & 31u));
+						}
+						if (w == w1) {
+							uint top_bit = max_slot & 31u;
+							if (top_bit < 31u) {
+								mask &= ((1u << (top_bit + 1u)) - 1u);
+							}
+						}
+					}
+#else
 	if (zbin_count > 0u && (sc_omni_lights(1u) | sc_spot_lights(1u) | sc_area_lights(1u)) != 0u) {
 		uint tile_cols = max(ange_unified.capsule_and_zbin_counts.y, 1u);
 		uint tile_rows = max(ange_unified.capsule_and_zbin_counts.z, 1u);
@@ -642,6 +956,7 @@ void main() {
 							mask &= ((1u << (top_bit + 1u)) - 1u);
 						}
 					}
+#endif
 					while (mask != 0u) {
 						int bit_idx = findLSB(mask);
 						mask &= (mask - 1u);
@@ -862,9 +1177,58 @@ void main() {
 			}
 		}
 	}
+#endif
 
-	// Fold direct diffuse & specular into one vector before GI to shrink live register footprint.
+#if defined(TILE_DO_DIR) || defined(TILE_DO_LOCAL)
+	// Fold direct diffuse & specular into one vector before GI/fog to shrink live register footprint.
 	vec3 direct_lit = diffuse_light * albedo * (1.0 - metallic) + direct_specular_light;
+#endif
+
+#if !defined(TILE_DO_INDIRECT)
+	// Split direct pass (TILE_PASS_DIR / TILE_PASS_LOCAL): zero-lit or shadowed pixels skip AO (& optional fog_T) completely.
+	if (all(lessThanEqual(direct_lit, vec3(0.0)))) {
+		frag_lighting = vec4(0.0);
+		return;
+	}
+	float direct_ao = 1.0;
+	if (ao_light_affect > 1e-4) {
+		float cap_ao = 1.0;
+		if ((tile_view_features & TILE_CAPSULE_AO) != 0u) {
+			if (!have_world_pos) {
+				world_pos = ange_inv_view_point(vertex);
+				have_world_pos = true;
+			}
+			cap_ao = ange_eval_capsule_ambient_ao(world_pos, ange_inv_view_dir(N));
+		}
+		float combined_ao = mat_ao * cap_ao;
+		if ((flags & ANGE_GBUF_FLAG_AMBIENT_DISABLED) == 0u) {
+			float screen_ao = 1.0;
+			if (ange_screen_gi_enabled()) {
+				if (!have_world_pos) {
+					world_pos = ange_inv_view_point(vertex);
+					have_world_pos = true;
+				}
+				if (!have_prev_clip) {
+					prev_clip_pos = ange_unified.prev_view_proj * vec4(world_pos, 1.0);
+					have_prev_clip = true;
+				}
+				screen_ao = ange_sample_screen_ao_only_clip(world_pos, prev_clip_pos);
+			}
+			combined_ao = clamp(mat_ao * screen_ao * cap_ao, 0.04, 1.0);
+		}
+		direct_ao = mix(1.0, combined_ao, ao_light_affect);
+	}
+#ifdef TILE_DO_FOG_T_ONLY
+	vec3 fog_T = tile_eval_fog_transmittance(vertex, view_origin, view_ray_dir, view_ray_len, flags);
+	vec3 out_rgb = (direct_lit * direct_ao / float(sc_luminance_multiplier())) * fog_T;
+#else
+	vec3 out_rgb = (direct_lit * direct_ao) / float(sc_luminance_multiplier());
+#endif
+	frag_lighting = vec4(clamp(out_rgb, vec3(0.0), vec3(65000.0)), 0.0);
+}
+#else
+	vec3 ambient_light = vec3(0.0);
+	vec3 indirect_specular_light = vec3(0.0);
 
 	// 3. Zero-Bake Real-Time Hybrid GI + Multi-Bounce Colored AO + Sky/Probe Specular IBL:
 	vec3 world_normal = vec3(0.0, 1.0, 0.0);
@@ -993,9 +1357,13 @@ void main() {
 			float a004 = min(r_env.x * r_env.x, exp2(-9.28 * ndotv)) * r_env.x + r_env.y;
 			vec2 env_ab = vec2(-1.04, 1.04) * a004 + r_env.zw;
 			vec3 single_ibl_brdf = env_ab.x * f0 + env_ab.y * clamp(50.0 * f0.g, metallic, 1.0);
+#if defined(TILE_DO_DIR) || defined(TILE_DO_LOCAL)
 			vec2 kc_ev = (roughness >= 0.045 && have_kc_ev)
 					? kc_ev_clamped
 					: textureLod(sampler2D(kulla_conty_lut, SAMPLER_LINEAR_CLAMP), vec2(clamp(ndotv, 0.01, 0.99), clamp(roughness, 0.01, 0.99)), 0.0).rg;
+#else
+			vec2 kc_ev = textureLod(sampler2D(kulla_conty_lut, SAMPLER_LINEAR_CLAMP), vec2(clamp(ndotv, 0.01, 0.99), clamp(roughness, 0.01, 0.99)), 0.0).rg;
+#endif
 			vec3 multi_ibl_boost = f0 * max(1.0 - kc_ev.r, 0.0) * 0.65;
 
 			if (use_specular_occlusion) {
@@ -1044,11 +1412,16 @@ void main() {
 	}
 
 	// Direct-light AO (preserves self-occlusion inside deep tree canopies & rock crevices!):
+#if defined(TILE_DO_DIR) || defined(TILE_DO_LOCAL)
 	float direct_ao = mix(1.0, combined_ao, ao_light_affect);
 	vec3 lit_radiance = ambient_light + direct_lit * direct_ao + indirect_specular_light;
+#else
+	vec3 lit_radiance = ambient_light + indirect_specular_light;
+#endif
 
 	// 4. Unified Single-Pass Height Fog & Aerial Perspective Transport:
 	vec3 out_rgb = lit_radiance / float(sc_luminance_multiplier());
+#ifdef TILE_DO_FOG_FULL
 	if ((flags & ANGE_GBUF_FLAG_FOG_DISABLED) == 0u) {
 #ifdef TILE_NATIVE_FOG
 		AirSegment native_hfog = air_identity();
@@ -1058,7 +1431,9 @@ void main() {
 #ifdef TILE_VOLUMETRIC_FOG
 		if ((tile_view_features & TILE_NEAR_VOLUMETRIC) != 0u && scene_data.height_fog.control.w > 0.0) {
 			use_native_hfog = true;
-			native_hfog = native_near_fog(vertex);
+			native_hfog = scene_data.height_fog_view.x > 0.0
+					? native_near_fog(vertex)
+					: native_near_fog_ray(gl_FragCoord.xy * scene_data.screen_pixel_size, view_origin, view_ray_dir, view_ray_len, -vertex.z);
 			if (scene_data.height_fog.options.z == 0.0 && !sc_disable_fog() && bool(scene_data.flags & SCENE_DATA_FLAGS_USE_FOG)) {
 				legacy_fog = ange_legacy_fog_process(vertex);
 				native_hfog = air_compose(native_hfog, air_from_fog(vec4(legacy_fog.rgb * legacy_fog.a /
@@ -1110,6 +1485,9 @@ void main() {
 		}
 #endif
 	}
+#endif
 
 	frag_lighting = vec4(clamp(out_rgb, vec3(0.0), vec3(65000.0)), 0.0);
 }
+#endif
+#endif

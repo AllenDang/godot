@@ -73,9 +73,11 @@ layout(set = 0, binding = 31) uniform sampler2D flora_cloud_plate;
 
 vec3 flora_air_radiance(FloraAirView f, vec3 hdr, vec3 vertex, mat4 inv_view, vec2 uv, vec2 pixel, bool additive) {
 	vec3 segment = f.view.x > 0.0 ? vec3(0.0, 0.0, vertex.z) : vertex;
-	float dist = length(segment);
-	vec3 view_ray = segment / max(dist, 1e-10);
-	vec3 ray = normalize(mat3(inv_view) * view_ray);
+	float dist2 = dot(segment, segment);
+	float inv_dist = inversesqrt(max(dist2, 1e-20));
+	float dist = dist2 * inv_dist;
+	vec3 view_ray = segment * inv_dist;
+	vec3 ray = mat3(inv_view) * view_ray;
 	vec3 origin = f.view.x > 0.0 ? (inv_view * vec4(vertex.xy, 0.0, 1.0)).xyz : inv_view[3].xyz;
 	AirSegment air = air_identity();
 	bool froxel=f.air.froxel_params.x==2.0;

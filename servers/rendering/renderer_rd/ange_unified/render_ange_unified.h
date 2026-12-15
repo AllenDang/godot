@@ -130,7 +130,19 @@ private:
 		TILE_SHADER_EXTENDED_SHADING = 1u << 3,
 		TILE_SHADER_MULTIVIEW = 1u << 4,
 		TILE_SHADER_VOLUMETRIC_FOG = 1u << 5,
-		TILE_SHADER_VARIANT_MAX = 1u << 6,
+		// 2-bit on-chip GMEM subpass split selector (keeps each additive draw well below Adreno/Apple VGPR cliffs).
+		TILE_SHADER_PASS_SHIFT = 6u,
+		TILE_SHADER_PASS_MASK = 3u << 6,
+		TILE_SHADER_PASS_MONOLITHIC = 0u << 6,
+		TILE_SHADER_PASS_INDIRECT = 1u << 6,
+		TILE_SHADER_PASS_DIR = 2u << 6,
+		TILE_SHADER_PASS_LOCAL = 3u << 6,
+		// Dedicated dual-source-blend Fog+AP pass variants [256..263] (bits: 0=NATIVE_FOG, 1=VOLUMETRIC_FOG, 2=MULTIVIEW).
+		TILE_SHADER_PASS_FOG_BASE = 1u << 8,
+		TILE_SHADER_FOG_NATIVE = 1u << 0,
+		TILE_SHADER_FOG_VOLUMETRIC = 1u << 1,
+		TILE_SHADER_FOG_MULTIVIEW = 1u << 2,
+		TILE_SHADER_VARIANT_MAX = TILE_SHADER_PASS_FOG_BASE + 8u,
 	};
 
 	struct TilePipelineKey {
@@ -199,6 +211,7 @@ private:
 
 	bool disable_ubershaders = false;
 	bool enable_taau = false;
+	bool use_dual_src_tile_fog = false;
 
 	class RenderBufferDataAngeUnified : public RenderBufferCustomDataRD {
 		GDCLASS(RenderBufferDataAngeUnified, RenderBufferCustomDataRD);
@@ -260,14 +273,16 @@ private:
 			RID gbuf_depth_rid;
 			RID uset;
 		};
-		GBufferInputUsetEntry cached_gbuf_input_uset[2];
+		GBufferInputUsetEntry cached_gbuf_input_uset[2][5];
 
 		void clear_cached_handles() {
 			for (int i = 0; i < 64; i++) {
 				cached_main_fb[i] = MainFBCacheEntry();
 			}
 			for (int i = 0; i < 2; i++) {
-				cached_gbuf_input_uset[i] = GBufferInputUsetEntry();
+				for (int j = 0; j < 5; j++) {
+					cached_gbuf_input_uset[i][j] = GBufferInputUsetEntry();
+				}
 			}
 		}
 
@@ -275,7 +290,7 @@ private:
 		RID ensure_raw_scene_color();
 		RID get_main_multipass_fb(bool p_use_raw_color, bool p_use_flora = false, bool p_flora_desktop_compute = false, bool p_flora_has_velocity = false);
 		RID get_single_forward_fb(bool p_use_raw_color, bool p_resolve_depth = false);
-		RID get_gbuffer_input_uniform_set(RID p_tile_shader_rd);
+		RID get_gbuffer_input_uniform_set(RID p_tile_shader_rd, uint32_t p_pass_slot = 0u);
 		RID get_motion_vectors_fb();
 
 		virtual void free_data() override;
