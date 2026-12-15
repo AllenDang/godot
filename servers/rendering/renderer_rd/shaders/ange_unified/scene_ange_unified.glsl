@@ -282,17 +282,19 @@ void vertex_shader(in vec3 vertex,
 	vec4 color_highp = color_attrib;
 #endif
 
+#if defined(USE_DOUBLE_PRECISION) || defined(INV_VIEW_MATRIX_USED) || !defined(ANGE_SHADOW_DEPTH_ONLY)
 	mat4 inv_view_matrix = transpose(mat4(in_inv_view_matrix[0],
 			in_inv_view_matrix[1],
 			in_inv_view_matrix[2],
 			vec4(0.0, 0.0, 0.0, 1.0)));
+#endif
 
 	mat4 model_matrix = transpose(mat4(in_model_matrix[0],
 			in_model_matrix[1],
 			in_model_matrix[2],
 			vec4(0.0, 0.0, 0.0, 1.0)));
 
-#if defined(NORMAL_USED) || defined(ANGE_TANGENT_FRAME_ACTIVE) || defined(MODEL_NORMAL_MATRIX_USED) || defined(MODELVIEW_NORMAL_MATRIX_USED)
+#if (!defined(ANGE_SHADOW_DEPTH_ONLY) && (defined(NORMAL_USED) || defined(ANGE_TANGENT_FRAME_ACTIVE))) || defined(MODEL_NORMAL_MATRIX_USED) || defined(MODELVIEW_NORMAL_MATRIX_USED) || (defined(VERTEX_WORLD_COORDS_USED) && defined(NORMAL_USED))
 	mat3 model_normal_matrix;
 	if (bool(instances.data[instance_index].flags & INSTANCE_FLAGS_NON_UNIFORM_SCALE)) {
 		model_normal_matrix = transpose(inverse(mat3(model_matrix)));
@@ -377,7 +379,7 @@ void vertex_shader(in vec3 vertex,
 		model_matrix = read_model_matrix;
 #endif
 #endif
-#if defined(NORMAL_USED) || defined(ANGE_TANGENT_FRAME_ACTIVE) || defined(MODEL_NORMAL_MATRIX_USED) || defined(MODELVIEW_NORMAL_MATRIX_USED)
+#if (!defined(ANGE_SHADOW_DEPTH_ONLY) && (defined(NORMAL_USED) || defined(ANGE_TANGENT_FRAME_ACTIVE))) || defined(MODEL_NORMAL_MATRIX_USED) || defined(MODELVIEW_NORMAL_MATRIX_USED) || (defined(VERTEX_WORLD_COORDS_USED) && defined(NORMAL_USED))
 		model_normal_matrix = model_normal_matrix * mat3(matrix);
 #endif
 	}
@@ -445,10 +447,10 @@ void vertex_shader(in vec3 vertex,
 	vec3 temp_precision;
 	modelview[3].xyz = double_add_vec3(model_origin, model_precision, inv_view_matrix[3].xyz, view_precision, temp_precision);
 	modelview[3].xyz = mat3(read_view_matrix) * modelview[3].xyz;
-#else
+#elif !defined(ANGE_SHADOW_DEPTH_ONLY) || defined(MODELVIEW_MATRIX_USED) || defined(SKIP_TRANSFORM_USED) || defined(VERTEX_WORLD_COORDS_USED)
 	mat4 modelview = read_view_matrix * model_matrix;
 #endif
-#if defined(NORMAL_USED) || defined(ANGE_TANGENT_FRAME_ACTIVE) || defined(MODEL_NORMAL_MATRIX_USED) || defined(MODELVIEW_NORMAL_MATRIX_USED)
+#if (!defined(ANGE_SHADOW_DEPTH_ONLY) && (defined(NORMAL_USED) || defined(ANGE_TANGENT_FRAME_ACTIVE))) || defined(MODEL_NORMAL_MATRIX_USED) || defined(MODELVIEW_NORMAL_MATRIX_USED) || (defined(VERTEX_WORLD_COORDS_USED) && defined(NORMAL_USED))
 	mat3 modelview_normal = mat3(read_view_matrix) * model_normal_matrix;
 #endif
 	vec2 read_viewport_size = scene_data.viewport_size;
@@ -468,7 +470,11 @@ void vertex_shader(in vec3 vertex,
 	half roughness = half(roughness_highp);
 
 #if !defined(SKIP_TRANSFORM_USED) && !defined(VERTEX_WORLD_COORDS_USED)
+#if defined(ANGE_SHADOW_DEPTH_ONLY) && !defined(MODELVIEW_MATRIX_USED) && !defined(USE_DOUBLE_PRECISION)
+	vertex = (read_view_matrix * vec4((model_matrix * vec4(vertex, 1.0)).xyz, 1.0)).xyz;
+#else
 	vertex = (modelview * vec4(vertex, 1.0)).xyz;
+#endif
 #ifndef ANGE_SHADOW_DEPTH_ONLY
 #ifdef NORMAL_USED
 	// For correct non-uniform scale handling, normal has to be transformed by normal matrix, but tangent vectors need to use model matrix as is
@@ -1069,8 +1075,8 @@ hvec4 fog_process(vec3 vertex) {
 #endif
 
 void main() {
-	scene_time = scene_data_block.data.time;
 #ifndef ANGE_SHADOW_DEPTH_ONLY
+	scene_time = scene_data_block.data.time;
 #ifdef UBERSHADER
 	bool front_facing = gl_FrontFacing;
 	if (uc_cull_mode() == POLYGON_CULL_BACK && !front_facing) {

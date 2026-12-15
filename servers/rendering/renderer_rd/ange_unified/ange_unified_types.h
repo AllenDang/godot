@@ -87,8 +87,9 @@ struct alignas(16) AngeUnifiedParamsUBO {
 	float sdsm_active;
 	float dir_soft_cone_radius[8]; // Precomputed PCSS emitter cone radius * soft_shadow_scale for directional lights 0..7.
 	float primary_sun_prev_clip_dir[4]; // Precomputed prev_view_proj * vec4(primary_sun_world_dir, 0.0) for SSCS.
+	float view_to_prev_clip[16]; // Precomputed prev_view_proj * current_inv_view for single-multiply SSCS & screen-GI reprojection.
 };
 
-static_assert(sizeof(AngeUnifiedParamsUBO) == 848, "AngeUnifiedParamsUBO must remain 848 bytes for std140 layout parity");
+static_assert(sizeof(AngeUnifiedParamsUBO) == 912, "AngeUnifiedParamsUBO must remain 912 bytes for std140 layout parity");
 
 } // namespace RendererSceneRenderImplementation

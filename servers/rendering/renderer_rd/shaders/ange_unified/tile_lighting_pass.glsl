@@ -4,14 +4,25 @@
 
 #VERSION_DEFINES
 
+#ifdef USE_MULTIVIEW
+#extension GL_EXT_multiview : enable
+#endif
+
 #define ANGE_TILE_LIGHTING_PASS
 
 #include "../half_inc.glsl"
 #include "scene_ange_unified_inc.glsl"
 
+layout(location = 0) flat out float v_pre_exposure;
+
 void main() {
 	vec2 pos = vec2((gl_VertexIndex << 1) & 2, gl_VertexIndex & 2);
 	gl_Position = vec4(pos * 2.0 - 1.0, 0.0, 1.0);
+#ifdef USE_MULTIVIEW
+	v_pre_exposure = view_pre_exposure(int(gl_ViewIndex));
+#else
+	v_pre_exposure = view_pre_exposure(0);
+#endif
 }
 
 #[fragment]
@@ -93,6 +104,7 @@ layout(input_attachment_index = 1, set = 2, binding = 1) uniform subpassInput gb
 layout(input_attachment_index = 2, set = 2, binding = 2) uniform subpassInput gbuf2_in;
 layout(input_attachment_index = 3, set = 2, binding = 3) uniform subpassInput gbuf_depth_in;
 
+layout(location = 0) flat in float v_pre_exposure;
 layout(location = 0) out vec4 frag_lighting;
 #ifdef EXPORT_NORMAL_ROUGHNESS
 layout(location = 1) out vec4 compact_normal;
@@ -198,7 +210,7 @@ float ange_sample_omni_dp_pcf(texture2D shadow_tex, float blur_scale, vec2 coord
 
 // 6-Step Micro-Range Screen-Space Contact Shadows (SSCS):
 // Seals <4.5cm shadow-map normal-bias Peter-Panning gaps at object bases without casting staircase bands!
-float ange_eval_screen_contact_shadow(vec4 prev_clip_pos, vec3 world_geo_n, vec4 clip_dir, float view_dist, float frame_cnt) {
+float ange_eval_screen_contact_shadow(vec4 prev_clip_pos, vec3 view_geo_n, vec4 clip_dir, float view_dist, float frame_cnt) {
 	if ((tile_view_features & TILE_CONTACT_SHADOWS) == 0u || ange_lighting_disabled(ANGE_NO_CONTACT_SHADOW) || ange_unified.gi_sky_ambient_ground.w <= 0.5 || view_dist >= 20.0 || abs(projection_matrix[2][3]) < 0.5) {
 		return 1.0;
 	}
@@ -208,41 +220,91 @@ float ange_eval_screen_contact_shadow(vec4 prev_clip_pos, vec3 world_geo_n, vec4
 	const float t_min = 0.008;
 	const float t_max = 0.046;
 	const float t_step = (t_max - t_min) * (1.0 / 6.0);
-	// Reuse shared prev_clip_pos and CPU-precomputed primary_sun_prev_clip_dir (1 mat4*vec4 instead of 2).
-	vec4 clip_origin = prev_clip_pos + (ange_unified.prev_view_proj * vec4(world_geo_n, 0.0)) * normal_bias;
+	// Direct view-space -> prev-clip via CPU-premultiplied view_to_prev_clip (eliminates view->world + world->prev_clip).
+	vec4 clip_origin = prev_clip_pos + (ange_unified.view_to_prev_clip * vec4(view_geo_n, 0.0)) * normal_bias;
 	vec4 pclip = clip_origin + clip_dir * (t_min + jitter * t_step);
 	vec4 dclip = clip_dir * t_step;
 	float proj32 = projection_matrix[3][2];
 	float proj22 = projection_matrix[2][2];
 	vec2 prev_depth_scale = ange_unified.gi_cascade_scroll_offset[2].yz;
 	vec2 depth_scale = prev_depth_scale.x > 0.0 ? prev_depth_scale : vec2(1.0);
+	vec2 half_ds = 0.5 * depth_scale;
+	vec4 p_uvw = vec4((pclip.xy + vec2(pclip.w)) * half_ds, pclip.z, pclip.w);
+	vec4 d_uvw = vec4((dclip.xy + vec2(dclip.w)) * half_ds, dclip.z, dclip.w);
+	vec2 uv_lo = 0.003 * depth_scale;
+	vec2 uv_hi = 0.997 * depth_scale;
+	vec4 p_end = p_uvw + d_uvw * 5.0;
 
+	// By perspective segment convexity, if both endpoints satisfy w > 0.05 and uv in [uv_lo, uv_hi],
+	// all 6 samples lie strictly inside bounds: issue two 3-tap parallel texture batches (3x T-pipe ILP).
 	float hit_occ = 0.0;
+	bool fast_interior = p_uvw.w > 0.05 && p_end.w > 0.05;
+	if (fast_interior) {
+		vec2 uv0 = p_uvw.xy / p_uvw.w;
+		vec2 uv5 = p_end.xy / p_end.w;
+		fast_interior = all(greaterThanEqual(uv0, uv_lo)) && all(lessThanEqual(uv0, uv_hi)) &&
+				all(greaterThanEqual(uv5, uv_lo)) && all(lessThanEqual(uv5, uv_hi));
+	}
+	const float max_thick = 0.042;
+	if (fast_interior) {
+		[[unroll]] for (int b = 0; b < 2; b++) {
+			float f0 = (float(b * 3) + jitter) * (1.0 / 6.0);
+			if (b == 1 && hit_occ >= 1.0 - f0 * 0.55) {
+				break;
+			}
+			vec4 pa = p_uvw + d_uvw * float(b * 3);
+			vec4 pb = pa + d_uvw;
+			vec4 pc = pb + d_uvw;
+			vec3 iw = vec3(1.0) / vec3(pa.w, pb.w, pc.w);
+			vec3 z3 = vec3(
+					textureLod(sampler2D(prev_depth_pyramid, SAMPLER_NEAREST_CLAMP), pa.xy * iw.x, 0.0).r,
+					textureLod(sampler2D(prev_depth_pyramid, SAMPLER_NEAREST_CLAMP), pb.xy * iw.y, 0.0).r,
+					textureLod(sampler2D(prev_depth_pyramid, SAMPLER_NEAREST_CLAMP), pc.xy * iw.z, 0.0).r);
+			vec3 rz3 = vec3(pa.z, pb.z, pc.z) * iw;
+			if (any(greaterThan(z3, max(rz3, vec3(1e-6))))) {
+				vec3 w3 = vec3(pa.w, pb.w, pc.w);
+				[[unroll]] for (int k = 0; k < 3; k++) {
+					float zk = z3[k];
+					if (zk > 1e-6 && zk > rz3[k]) {
+						float scene_lin_z = proj32 / max(zk + proj22, 1e-6);
+						float occ_thickness = w3[k] - scene_lin_z;
+						float min_thick = max(0.007, w3[k] * 0.0035);
+						if (occ_thickness > min_thick && occ_thickness < max_thick) {
+							float fk = f0 + float(k) * (1.0 / 6.0);
+							float atten = (1.0 - fk * 0.55) * (1.0 - smoothstep(max_thick * 0.55, max_thick, occ_thickness));
+							hit_occ = max(hit_occ, atten);
+						}
+					}
+				}
+			}
+		}
+		return 1.0 - clamp(hit_occ * dist_fade * 0.72, 0.0, 0.72);
+	}
+
 	for (int s = 0; s < 6; s++) {
 		float frac_t = (float(s) + jitter) * (1.0 / 6.0);
 		if (hit_occ >= 1.0 - frac_t * 0.55) {
 			break;
 		}
-		if (pclip.w <= 0.05) {
+		if (p_uvw.w <= 0.05) {
 			break;
 		}
-		float inv_w = 1.0 / pclip.w;
-		vec2 suv = (pclip.xy * inv_w) * 0.5 + 0.5;
-		if (any(lessThan(suv, vec2(0.003))) || any(greaterThan(suv, vec2(0.997)))) {
+		float inv_w = 1.0 / p_uvw.w;
+		vec2 suv = p_uvw.xy * inv_w;
+		if (any(lessThan(suv, uv_lo)) || any(greaterThan(suv, uv_hi))) {
 			break;
 		}
-		float scene_ndc_z = textureLod(sampler2D(prev_depth_pyramid, SAMPLER_NEAREST_CLAMP), suv * depth_scale, 0.0).r;
-		if (scene_ndc_z > 1e-6 && scene_ndc_z > pclip.z * inv_w) {
+		float scene_ndc_z = textureLod(sampler2D(prev_depth_pyramid, SAMPLER_NEAREST_CLAMP), suv, 0.0).r;
+		if (scene_ndc_z > 1e-6 && scene_ndc_z > p_uvw.z * inv_w) {
 			float scene_lin_z = proj32 / max(scene_ndc_z + proj22, 1e-6);
-			float occ_thickness = pclip.w - scene_lin_z;
-			float min_thick = max(0.007, pclip.w * 0.0035);
-			const float max_thick = 0.042;
+			float occ_thickness = p_uvw.w - scene_lin_z;
+			float min_thick = max(0.007, p_uvw.w * 0.0035);
 			if (occ_thickness > min_thick && occ_thickness < max_thick) {
 				float atten = (1.0 - frac_t * 0.55) * (1.0 - smoothstep(max_thick * 0.55, max_thick, occ_thickness));
 				hit_occ = max(hit_occ, atten);
 			}
 		}
-		pclip += dclip;
+		p_uvw += d_uvw;
 	}
 	return 1.0 - clamp(hit_occ * dist_fade * 0.72, 0.0, 0.72);
 }
@@ -446,9 +508,12 @@ void main() {
 	vec4 p_view_h = inv_projection_matrix[2] * raw_depth + inv_projection_matrix[3];
 	p_view_h.xy += vec2(inv_projection_matrix[0].x, inv_projection_matrix[1].y) * ndc_xy;
 	vec3 vertex = p_view_h.xyz / max(p_view_h.w, 1e-6);
-	// Evaluate derivatives across the whole quad before covered Flora lanes return.
+	// Evaluate derivatives across the whole quad before covered Flora lanes return,
+	// and immediately fold into (geo_raw, max_deriv2) so dv_dx/dv_dy die when projectors are off (-6 VGPRs).
 	vec3 dv_dx = dFdx(vertex);
 	vec3 dv_dy = dFdy(vertex);
+	vec3 geo_raw_early = cross(dv_dx, dv_dy);
+	float max_deriv2_early = max(dot(dv_dx, dv_dx), dot(dv_dy, dv_dy));
 	hvec4 g0 = hvec4(subpassLoad(gbuf0_in));
 	hvec4 g1 = hvec4(subpassLoad(gbuf1_in));
 
@@ -477,7 +542,7 @@ void main() {
 		return;
 	}
 
-	const bool working_acescg = bool(scene_data.flags & SCENE_DATA_FLAGS_WORKING_ACESCG);
+	const bool working_acescg = (tile_view_features & TILE_WORKING_ACESCG) != 0u;
 	hvec3 albedo = working_acescg ? max(hmat3(SCENE_REC709_TO_AP1) * g0.rgb, hvec3(0.0)) : g0.rgb;
 #ifdef TILE_EXTENDED_SHADING
 	const bool has_foliage = (tile_view_features & TILE_HAS_FOLIAGE) != 0u;
@@ -548,11 +613,9 @@ void main() {
 	uint zbin_count = ange_unified.capsule_and_zbin_counts.w;
 	if ((flags & ANGE_GBUF_FLAG_SHADOWS_DISABLED) == 0u &&
 			((tile_view_features & (TILE_DIRECTIONAL_SHADOWS | TILE_CONTACT_SHADOWS)) != 0u || zbin_count > 0u)) {
-		vec3 geo_raw = cross(dv_dx, dv_dy);
-		float geo_len2 = dot(geo_raw, geo_raw);
-		float max_deriv2 = max(dot(dv_dx, dv_dx), dot(dv_dy, dv_dy));
-		if (geo_len2 > 1e-12 && max_deriv2 < 0.025 * view_dist * view_dist) {
-			geo_N = geo_raw * inversesqrt(geo_len2);
+		float geo_len2 = dot(geo_raw_early, geo_raw_early);
+		if (geo_len2 > 1e-12 && max_deriv2_early < 0.025 * view_dist * view_dist) {
+			geo_N = geo_raw_early * inversesqrt(geo_len2);
 			if (dot(geo_N, N_f) < 0.0) {
 				geo_N = -geo_N;
 			}
@@ -610,18 +673,12 @@ void main() {
 		if ((tile_view_features & TILE_DIRECTIONAL_SHADOWS) != 0u && (flags & ANGE_GBUF_FLAG_SHADOWS_DISABLED) == 0u && directional_lights.data[i].shadow_opacity > 0.001) {
 			float s_pssm = ange_eval_directional_pssm_shadow(i, vertex, geo_N, scene_data.taa_frame_count);
 			if ((tile_view_features & TILE_CONTACT_SHADOWS) != 0u && view_dist < 20.0 && s_pssm > 0.02 && (!has_foliage || shading_model != ANGE_SHADING_TWO_SIDED_FOLIAGE) && dot(geo_N, L) > 0.02) {
-				if (!have_world_pos) {
-					world_pos = ange_inv_view_point(vertex);
-					have_world_pos = true;
-				}
 				if (!have_prev_clip) {
-					prev_clip_pos = ange_unified.prev_view_proj * vec4(world_pos, 1.0);
+					prev_clip_pos = ange_unified.view_to_prev_clip * vec4(vertex, 1.0);
 					have_prev_clip = true;
 				}
-				// inv_view_matrix 3x3 is orthonormalized in RendererSceneCull; inputs are unit vectors.
-				vec3 cs_world_geo_N = ange_inv_view_dir(geo_N);
-				vec4 cs_clip_dir = (i == 0u) ? ange_unified.primary_sun_prev_clip_dir : (ange_unified.prev_view_proj * vec4(ange_inv_view_dir(L), 0.0));
-				s_pssm *= ange_eval_screen_contact_shadow(prev_clip_pos, cs_world_geo_N, cs_clip_dir, view_dist, scene_data.taa_frame_count);
+				vec4 cs_clip_dir = (i == 0u) ? ange_unified.primary_sun_prev_clip_dir : (ange_unified.view_to_prev_clip * vec4(L, 0.0));
+				s_pssm *= ange_eval_screen_contact_shadow(prev_clip_pos, geo_N, cs_clip_dir, view_dist, scene_data.taa_frame_count);
 			}
 			shadow = mix(1.0, s_pssm, directional_lights.data[i].shadow_opacity);
 		}
@@ -905,10 +962,15 @@ void main() {
 
 	// 3. Zero-Bake Real-Time Hybrid GI + Multi-Bounce Colored AO + Sky/Probe Specular IBL:
 	hvec3 world_normal = hvec3(0.0, 1.0, 0.0);
+	const bool need_world_pos_features = (tile_view_features & (TILE_WORLD_GI | TILE_VOXEL_LOBE_C0 | TILE_SCREEN_GI | TILE_WORLD_REFLECTIONS | TILE_CAPSULE_AO)) != 0u;
 	bool need_world_space = (flags & ANGE_GBUF_FLAG_AMBIENT_DISABLED) == 0u || (tile_view_features & TILE_CAPSULE_AO) != 0u;
 	if (need_world_space) {
-		if (!have_world_pos) {
+		if (need_world_pos_features && !have_world_pos) {
 			world_pos = ange_inv_view_point(vertex);
+		}
+		if ((tile_view_features & TILE_SCREEN_GI) != 0u && !have_prev_clip) {
+			prev_clip_pos = ange_unified.view_to_prev_clip * vec4(vertex, 1.0);
+			have_prev_clip = true;
 		}
 #ifdef EXPORT_NORMAL_ROUGHNESS
 		world_normal = world_normal_cached;
@@ -1055,13 +1117,11 @@ void main() {
 				indirect_specular_light *= spec_occ;
 			}
 
+			hvec3 combined_spec_env = indirect_specular_light * (half(1.0) - local_reflection.a) + local_reflection.rgb * horizon2;
 			if (working_acescg) {
-				indirect_specular_light = max(hmat3(SCENE_REC709_TO_AP1) * indirect_specular_light, hvec3(0.0));
-				if (local_reflection.a > half(0.0)) {
-					local_reflection.rgb = max(hmat3(SCENE_REC709_TO_AP1) * local_reflection.rgb, hvec3(0.0));
-				}
+				combined_spec_env = max(hmat3(SCENE_REC709_TO_AP1) * combined_spec_env, hvec3(0.0));
 			}
-			indirect_specular_light = (indirect_specular_light * (half(1.0) - local_reflection.a) + local_reflection.rgb * horizon2) * (single_ibl_brdf + multi_ibl_boost);
+			indirect_specular_light = combined_spec_env * (single_ibl_brdf + multi_ibl_boost);
 		}
 
 #ifdef TILE_EXTENDED_SHADING
@@ -1168,5 +1228,5 @@ void main() {
 #endif
 	}
 
-	frag_lighting = vec4(clamp(out_rgb * view_pre_exposure(int(ViewIndex)), vec3(0.0), vec3(65000.0)), 0.0);
+	frag_lighting = vec4(clamp(out_rgb * v_pre_exposure, vec3(0.0), vec3(65000.0)), 0.0);
 }

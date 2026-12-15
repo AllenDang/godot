@@ -268,7 +268,7 @@ layout(constant_id = 3) const bool sc_emulate_point_size = false;
 #define ANGE_GBUF_FLAG_SPECULAR_OCCLUSION_DISABLED (1u << 4)
 #define ANGE_GBUF_FLAG_THIN_GEOMETRY (1u << 5)
 
-// Exact std140 UBO matching AngeUnifiedParamsUBO (848 bytes):
+// Exact std140 UBO matching AngeUnifiedParamsUBO (912 bytes):
 struct AngeUnifiedParams {
 	mat4 prev_view_proj;
 	vec4 prev_view_depth_row;
@@ -289,6 +289,7 @@ struct AngeUnifiedParams {
 	float sdsm_active;
 	vec4 dir_soft_cone_radius[2];
 	vec4 primary_sun_prev_clip_dir;
+	mat4 view_to_prev_clip;
 };
 
 /* Set 0: Base Pass */
@@ -523,6 +524,7 @@ const uint TILE_VOXEL_LOBE_C0 = 1u << 14;
 const uint TILE_SCREEN_GI = 1u << 15;
 const uint TILE_SKY_CAPTURE_BLEND = 1u << 16;
 const uint TILE_NO_DEBUG_DISABLED = 1u << 17;
+const uint TILE_WORKING_ACESCG = 1u << 18;
 layout(constant_id = 4) const uint tile_view_features = 0x1FE2Fu;
 
 bool ange_lighting_disabled(uint mask) {

@@ -103,6 +103,7 @@ private:
 		TILE_SCREEN_GI = 1u << 15,
 		TILE_SKY_CAPTURE_BLEND = 1u << 16,
 		TILE_NO_DEBUG_DISABLED = 1u << 17,
+		TILE_WORKING_ACESCG = 1u << 18,
 	};
 
 	struct TileLightFeatures {
@@ -567,6 +568,7 @@ private:
 		LocalVector<RenderElementInfo> element_info;
 
 		struct SortKeyEntry {
+			uint32_t bucket_key;
 			uint64_t sort_key2;
 			uint64_t sort_key1;
 			GeometryInstanceSurfaceDataCache *surf;
@@ -574,6 +576,9 @@ private:
 
 		struct SortKeyEntryComparator {
 			_FORCE_INLINE_ bool operator()(const SortKeyEntry &A, const SortKeyEntry &B) const {
+				if (A.bucket_key != B.bucket_key) {
+					return A.bucket_key < B.bucket_key;
+				}
 				return (A.sort_key2 == B.sort_key2) ? (A.sort_key1 < B.sort_key1) : (A.sort_key2 < B.sort_key2);
 			}
 		};
@@ -589,6 +594,9 @@ private:
 			sort_by_key_range(0u, elements.size());
 		}
 
+		void sort_gbuffer_solid_first();
+		void sort_shadow_range(uint32_t p_from, uint32_t p_size);
+
 		void sort_by_key_range(uint32_t p_from, uint32_t p_size) {
 			if (p_size <= 1u) {
 				return;
@@ -598,7 +606,7 @@ private:
 			SortKeyEntry *entries = sort_scratch.ptr();
 			for (uint32_t i = 0u; i < p_size; i++) {
 				GeometryInstanceSurfaceDataCache *s = elems[i];
-				entries[i] = { s->sort.sort_key2, s->sort.sort_key1, s };
+				entries[i] = { 0u, s->sort.sort_key2, s->sort.sort_key1, s };
 			}
 			SortArray<SortKeyEntry, SortKeyEntryComparator> sorter;
 			sorter.sort(entries, p_size);
@@ -706,6 +714,7 @@ protected:
 			FLAG_USES_DOUBLE_SIDED_SHADOWS = 32768,
 			FLAG_USES_PARTICLE_TRAILS = 65536,
 			FLAG_USES_STENCIL = 131072,
+			FLAG_USES_LATE_ZS = 262144,
 		};
 
 		union {

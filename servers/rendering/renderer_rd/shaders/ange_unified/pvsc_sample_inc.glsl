@@ -115,39 +115,45 @@ float ange_sample_directional_pcss(
 	vec2 search_uv = min(abs(uv_scale) * max(z_range, 0.0) * cone_radius, px_size * 7.4);
 	vec2 sr0 = rot[0] * search_uv;
 	vec2 sr1 = rot[1] * search_uv;
-	float blocker_sum = 0.0;
-	float blocker_cnt = 0.0;
 	float depth_eps = depth + 1e-5;
-#define ANGE_BLOCKER_TAP(m_uv)                                              \
-	{                                                                       \
-		float db = textureLod(sampler2D(shadow_tex, SAMPLER_NEAREST_CLAMP), \
-				clamp((m_uv), tile_min, tile_max), 0.0)                     \
-						   .r;                                              \
-		if (db > depth_eps) {                                               \
-			blocker_sum += db;                                              \
-			blocker_cnt += 1.0;                                             \
-		}                                                                   \
-	}
-	ANGE_BLOCKER_TAP(pos)
-	// 12-tap blocker disk is 6 antipodal pairs around pos: inner ring (+/-0.42*sr0, +/-0.42*sr1)
-	// and outer octagon (+/-sr0, +/-sr1, +/-0.707107*(sr0+sr1), +/-0.707107*(sr1-sr0)).
+	// 13-tap blocker search issued in 4-wide texture batches (center + 3x4) with branchless masking
+	// for 4x Texture-Pipe ILP on Mali Valhall / Adreno while remaining bit-exact to scalar comparisons.
 	vec2 b_in0 = sr0 * 0.42;
 	vec2 b_in1 = sr1 * 0.42;
 	vec2 b_diag0 = (sr0 + sr1) * 0.707107;
 	vec2 b_diag1 = (sr1 - sr0) * 0.707107;
-	ANGE_BLOCKER_TAP(pos + b_in0)
-	ANGE_BLOCKER_TAP(pos + b_in1)
-	ANGE_BLOCKER_TAP(pos - b_in0)
-	ANGE_BLOCKER_TAP(pos - b_in1)
-	ANGE_BLOCKER_TAP(pos + sr0)
-	ANGE_BLOCKER_TAP(pos + b_diag0)
-	ANGE_BLOCKER_TAP(pos + sr1)
-	ANGE_BLOCKER_TAP(pos + b_diag1)
-	ANGE_BLOCKER_TAP(pos - sr0)
-	ANGE_BLOCKER_TAP(pos - b_diag0)
-	ANGE_BLOCKER_TAP(pos - sr1)
-	ANGE_BLOCKER_TAP(pos - b_diag1)
-#undef ANGE_BLOCKER_TAP
+
+	float dc = textureLod(sampler2D(shadow_tex, SAMPLER_NEAREST_CLAMP), clamp(pos, tile_min, tile_max), 0.0).r;
+	float mc = float(dc > depth_eps);
+	float blocker_sum = dc * mc;
+	float blocker_cnt = mc;
+
+	vec4 d_in = vec4(
+			textureLod(sampler2D(shadow_tex, SAMPLER_NEAREST_CLAMP), clamp(pos + b_in0, tile_min, tile_max), 0.0).r,
+			textureLod(sampler2D(shadow_tex, SAMPLER_NEAREST_CLAMP), clamp(pos + b_in1, tile_min, tile_max), 0.0).r,
+			textureLod(sampler2D(shadow_tex, SAMPLER_NEAREST_CLAMP), clamp(pos - b_in0, tile_min, tile_max), 0.0).r,
+			textureLod(sampler2D(shadow_tex, SAMPLER_NEAREST_CLAMP), clamp(pos - b_in1, tile_min, tile_max), 0.0).r);
+	vec4 m_in = vec4(greaterThan(d_in, vec4(depth_eps)));
+	blocker_sum += dot(d_in, m_in);
+	blocker_cnt += dot(m_in, vec4(1.0));
+
+	vec4 d_out0 = vec4(
+			textureLod(sampler2D(shadow_tex, SAMPLER_NEAREST_CLAMP), clamp(pos + sr0, tile_min, tile_max), 0.0).r,
+			textureLod(sampler2D(shadow_tex, SAMPLER_NEAREST_CLAMP), clamp(pos + b_diag0, tile_min, tile_max), 0.0).r,
+			textureLod(sampler2D(shadow_tex, SAMPLER_NEAREST_CLAMP), clamp(pos + sr1, tile_min, tile_max), 0.0).r,
+			textureLod(sampler2D(shadow_tex, SAMPLER_NEAREST_CLAMP), clamp(pos + b_diag1, tile_min, tile_max), 0.0).r);
+	vec4 m_out0 = vec4(greaterThan(d_out0, vec4(depth_eps)));
+	blocker_sum += dot(d_out0, m_out0);
+	blocker_cnt += dot(m_out0, vec4(1.0));
+
+	vec4 d_out1 = vec4(
+			textureLod(sampler2D(shadow_tex, SAMPLER_NEAREST_CLAMP), clamp(pos - sr0, tile_min, tile_max), 0.0).r,
+			textureLod(sampler2D(shadow_tex, SAMPLER_NEAREST_CLAMP), clamp(pos - b_diag0, tile_min, tile_max), 0.0).r,
+			textureLod(sampler2D(shadow_tex, SAMPLER_NEAREST_CLAMP), clamp(pos - sr1, tile_min, tile_max), 0.0).r,
+			textureLod(sampler2D(shadow_tex, SAMPLER_NEAREST_CLAMP), clamp(pos - b_diag1, tile_min, tile_max), 0.0).r);
+	vec4 m_out1 = vec4(greaterThan(d_out1, vec4(depth_eps)));
+	blocker_sum += dot(d_out1, m_out1);
+	blocker_cnt += dot(m_out1, vec4(1.0));
 
 	// Fully lit samples skip the filter.
 	if (blocker_cnt <= 0.0) {
@@ -168,28 +174,25 @@ float ange_sample_directional_pcss(
 	}
 	mat2 pcf_rot = mat2(rot[0] * radius_uv, rot[1] * radius_uv);
 
-	float sum = 0.0;
-	// Full-umbra fast-path: when all 13 blocker taps (center + inner ring + outer octagon) are
-	// occluded, probe the 4 outermost Vogel perimeter taps first (16 bilinear HW compares).
-	// If all 4 perimeter taps are also 0.0, skip the remaining 12 taps; otherwise finish all 16 bit-exactly.
-	if (blocker_cnt >= 13.0) {
-		sum += texture(sampler2DShadow(shadow_tex, shadow_sampler), vec3(clamp(pos + pcf_rot * kAngeVogel16[12], tile_min, tile_max), depth));
-		sum += texture(sampler2DShadow(shadow_tex, shadow_sampler), vec3(clamp(pos + pcf_rot * kAngeVogel16[13], tile_min, tile_max), depth));
-		sum += texture(sampler2DShadow(shadow_tex, shadow_sampler), vec3(clamp(pos + pcf_rot * kAngeVogel16[14], tile_min, tile_max), depth));
-		sum += texture(sampler2DShadow(shadow_tex, shadow_sampler), vec3(clamp(pos + pcf_rot * kAngeVogel16[15], tile_min, tile_max), depth));
-		if (sum <= 0.0) {
-			return 0.0;
-		}
-		for (int k = 0; k < 12; k++) {
-			vec2 suv = clamp(pos + pcf_rot * kAngeVogel16[k], tile_min, tile_max);
-			sum += texture(sampler2DShadow(shadow_tex, shadow_sampler), vec3(suv, depth));
-		}
-		return sum * (1.0 / 16.0);
+#define ANGE_VOGEL_BATCH4(m_i0, m_i1, m_i2, m_i3)                                                                                \
+	dot(vec4(                                                                                                                    \
+				texture(sampler2DShadow(shadow_tex, shadow_sampler), vec3(clamp(pos + pcf_rot * kAngeVogel16[m_i0], tile_min, tile_max), depth)), \
+				texture(sampler2DShadow(shadow_tex, shadow_sampler), vec3(clamp(pos + pcf_rot * kAngeVogel16[m_i1], tile_min, tile_max), depth)), \
+				texture(sampler2DShadow(shadow_tex, shadow_sampler), vec3(clamp(pos + pcf_rot * kAngeVogel16[m_i2], tile_min, tile_max), depth)), \
+				texture(sampler2DShadow(shadow_tex, shadow_sampler), vec3(clamp(pos + pcf_rot * kAngeVogel16[m_i3], tile_min, tile_max), depth))), \
+			vec4(1.0))
+
+	// Probe the 4 outermost Vogel perimeter taps first (16 bilinear HW compares in 1 parallel 4-tap batch).
+	// When all 13 blocker taps AND all 4 perimeter taps are occluded, skip the remaining 12 taps;
+	// otherwise finish the remaining 12 taps in 3 parallel 4-tap batches (zero loop/index overhead).
+	float sum = ANGE_VOGEL_BATCH4(12, 13, 14, 15);
+	if (blocker_cnt >= 13.0 && sum <= 0.0) {
+		return 0.0;
 	}
-	for (int k = 0; k < 16; k++) {
-		vec2 suv = clamp(pos + pcf_rot * kAngeVogel16[k], tile_min, tile_max);
-		sum += texture(sampler2DShadow(shadow_tex, shadow_sampler), vec3(suv, depth));
-	}
+	sum += ANGE_VOGEL_BATCH4(0, 1, 2, 3);
+	sum += ANGE_VOGEL_BATCH4(4, 5, 6, 7);
+	sum += ANGE_VOGEL_BATCH4(8, 9, 10, 11);
+#undef ANGE_VOGEL_BATCH4
 	return sum * (1.0 / 16.0);
 }
 

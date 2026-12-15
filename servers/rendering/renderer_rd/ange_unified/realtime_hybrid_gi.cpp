@@ -403,6 +403,7 @@ void RealtimeHybridGI::update_world_and_screen_probes(
 		}
 	}
 	copy_proj(prev_view_proj, r_ubo.prev_view_proj);
+	copy_proj(prev_view_proj * Projection(p_cam_transform), r_ubo.view_to_prev_clip);
 
 	for (uint32_t c = 0; c < ANGE_GI_CASCADES; c++) {
 		const float step = spacings[c];

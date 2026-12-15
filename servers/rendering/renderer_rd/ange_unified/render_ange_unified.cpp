@@ -2080,7 +2080,7 @@ void RenderAngeUnified::_render_scene(RenderDataRD *p_render_data, const Color &
 
 	// Fill lists: RENDER_LIST_OPAQUE (Subpass 0 G-Buffer), RENDER_LIST_CUSTOM_FORWARD (Subpass 2), RENDER_LIST_ALPHA (Subpass 2)
 	_fill_render_list(RENDER_LIST_OPAQUE, p_render_data, is_reflection_probe || use_msaa ? PASS_MODE_COLOR : PASS_MODE_GBUFFER, false, prepare_deferred_fog);
-	render_list[RENDER_LIST_OPAQUE].sort_by_key();
+	render_list[RENDER_LIST_OPAQUE].sort_gbuffer_solid_first();
 	render_list[RENDER_LIST_CUSTOM_FORWARD].sort_by_key();
 	render_list[RENDER_LIST_ALPHA].sort_by_reverse_depth_and_priority();
 	render_list[RENDER_LIST_ALPHA_AFTER_DOF].sort_by_reverse_depth_and_priority();
@@ -2472,6 +2472,9 @@ void RenderAngeUnified::_render_scene(RenderDataRD *p_render_data, const Color &
 			}
 			if (gi_disable_mask == 0u) {
 				tkey.view_features |= TILE_NO_DEBUG_DISABLED;
+			}
+			if (bool(post_state.get("working_acescg", false))) {
+				tkey.view_features |= TILE_WORKING_ACESCG;
 			}
 			if (is_environment(p_render_data->environment)) {
 				float cap_data[4] = {};
@@ -3050,7 +3053,11 @@ void RenderAngeUnified::_render_shadow_append(RID p_framebuffer, const PagedArra
 	uint32_t from = render_list[RENDER_LIST_SECONDARY].elements.size();
 	_fill_render_list(RENDER_LIST_SECONDARY, &render_data, pass_mode, true);
 	uint32_t count = render_list[RENDER_LIST_SECONDARY].elements.size() - from;
-	render_list[RENDER_LIST_SECONDARY].sort_by_key_range(from, count);
+	if (pass_mode == PASS_MODE_SHADOW || pass_mode == PASS_MODE_SHADOW_DP) {
+		render_list[RENDER_LIST_SECONDARY].sort_shadow_range(from, count);
+	} else {
+		render_list[RENDER_LIST_SECONDARY].sort_by_key_range(from, count);
+	}
 	_fill_instance_data(RENDER_LIST_SECONDARY, from, count, false);
 
 	bool flip_cull = p_use_dp_flip;
@@ -3446,6 +3453,64 @@ _FORCE_INLINE_ static uint32_t _ange_indices_to_primitives(RSE::PrimitiveType p_
 	static const uint32_t divisor[RSE::PRIMITIVE_MAX] = { 1, 2, 1, 3, 1 };
 	static const uint32_t subtractor[RSE::PRIMITIVE_MAX] = { 0, 0, 1, 0, 2 };
 	return (p_indices - subtractor[p_primitive]) / divisor[p_primitive];
+}
+
+void RenderAngeUnified::RenderList::sort_gbuffer_solid_first() {
+	const uint32_t p_size = elements.size();
+	if (p_size <= 1u) {
+		return;
+	}
+	sort_scratch.resize(p_size);
+	GeometryInstanceSurfaceDataCache **elems = elements.ptr();
+	SortKeyEntry *entries = sort_scratch.ptr();
+	for (uint32_t i = 0u; i < p_size; i++) {
+		GeometryInstanceSurfaceDataCache *s = elems[i];
+		// Sort render_priority -> solid Early-ZS before Late-ZS cutouts -> full shader/material/geometry batching
+		// (avoids depth-bucketing cache thrash on TBDR GPUs that already perform hardware FPK).
+		const uint32_t late_zs = (s->flags & GeometryInstanceSurfaceDataCache::FLAG_USES_LATE_ZS) ? 1u : 0u;
+		const uint32_t bucket_key = (uint32_t(s->sort.priority) << 1u) | late_zs;
+		entries[i] = { bucket_key, s->sort.sort_key2, s->sort.sort_key1, s };
+	}
+	SortArray<SortKeyEntry, SortKeyEntryComparator> sorter;
+	sorter.sort(entries, p_size);
+	for (uint32_t i = 0u; i < p_size; i++) {
+		elems[i] = entries[i].surf;
+	}
+}
+
+void RenderAngeUnified::RenderList::sort_shadow_range(uint32_t p_from, uint32_t p_size) {
+	if (p_size <= 1u) {
+		return;
+	}
+	sort_scratch.resize(p_size);
+	GeometryInstanceSurfaceDataCache **elems = elements.ptr() + p_from;
+	SortKeyEntry *entries = sort_scratch.ptr();
+	for (uint32_t i = 0u; i < p_size; i++) {
+		GeometryInstanceSurfaceDataCache *s = elems[i];
+		// Solid depth-only casters first (Early-Z occluders), grouped by shared-shadow + cull variant + primitive/multimesh
+		// so PSO/material/vertex-array bindings stay hot; Late-ZS alpha cutouts last.
+		const uint32_t late_zs = (s->flags & GeometryInstanceSurfaceDataCache::FLAG_USES_LATE_ZS) ? 8u : 0u;
+		const bool shared = (s->flags & GeometryInstanceSurfaceDataCache::FLAG_USES_SHARED_SHADOW_MATERIAL) != 0;
+		const uint32_t shared_bit = shared ? 0u : 4u;
+		const uint32_t cull_bits = (s->flags & GeometryInstanceSurfaceDataCache::FLAG_USES_DOUBLE_SIDED_SHADOWS) ? 2u : (s->owner->mirror ? 1u : 0u);
+		const uint32_t bucket_key = late_zs | shared_bit | cull_bits;
+		uint64_t key2;
+		uint64_t key1;
+		if (shared) {
+			constexpr uint32_t kMultimeshMask = INSTANCE_DATA_FLAG_MULTIMESH | INSTANCE_DATA_FLAG_MULTIMESH_FORMAT_2D | INSTANCE_DATA_FLAG_MULTIMESH_HAS_COLOR | INSTANCE_DATA_FLAG_MULTIMESH_HAS_CUSTOM_DATA;
+			key2 = (uint64_t(s->primitive) << 4u) | uint64_t((s->owner->flags_cache & kMultimeshMask) >> 12u);
+			key1 = (uint64_t(s->sort.geometry_id) << 16u) | (uint64_t(s->sort.surface_index) << 8u) | uint64_t(s->sort.lod_index);
+		} else {
+			key2 = s->sort.sort_key2;
+			key1 = s->sort.sort_key1;
+		}
+		entries[i] = { bucket_key, key2, key1, s };
+	}
+	SortArray<SortKeyEntry, SortKeyEntryComparator> sorter;
+	sorter.sort(entries, p_size);
+	for (uint32_t i = 0u; i < p_size; i++) {
+		elems[i] = entries[i].surf;
+	}
 }
 
 void RenderAngeUnified::_fill_render_list(RenderListType p_render_list, const RenderDataRD *p_render_data, PassMode p_pass_mode, bool p_append, bool p_defer_fog) {
@@ -4312,8 +4377,14 @@ void RenderAngeUnified::_geometry_instance_add_surface_with_material(GeometryIns
 	if (p_material->shader_data->uses_normal_texture) {
 		flags |= GeometryInstanceSurfaceDataCache::FLAG_USES_NORMAL_TEXTURE;
 	}
-	if (ginstance->data->cast_double_sided_shadows) {
+	if (ginstance->data->cast_double_sided_shadows || p_material->shader_data->cull_mode == RSE::CULL_MODE_DISABLED) {
 		flags |= GeometryInstanceSurfaceDataCache::FLAG_USES_DOUBLE_SIDED_SHADOWS;
+	}
+	if (p_material->shader_data->uses_discard || p_material->shader_data->uses_alpha_clip ||
+			p_material->shader_data->uses_depth_prepass_alpha ||
+			p_material->shader_data->alpha_antialiasing_mode != SceneShaderAngeUnified::ShaderData::ALPHA_ANTIALIASING_OFF ||
+			p_material->shader_data->writes_depth) {
+		flags |= GeometryInstanceSurfaceDataCache::FLAG_USES_LATE_ZS;
 	}
 	if (p_material->shader_data->stencil_enabled) {
 		flags |= GeometryInstanceSurfaceDataCache::FLAG_USES_STENCIL;

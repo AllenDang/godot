@@ -859,6 +859,7 @@ void SceneShaderAngeUnified::init(const String p_defines) {
 
 		actions.usage_defines["MODEL_MATRIX"] = "#define MODEL_MATRIX_USED\n";
 		actions.usage_defines["MODEL_NORMAL_MATRIX"] = "#define MODEL_NORMAL_MATRIX_USED\n";
+		actions.usage_defines["MODELVIEW_MATRIX"] = "#define MODELVIEW_MATRIX_USED\n";
 		actions.usage_defines["MODELVIEW_NORMAL_MATRIX"] = "#define MODELVIEW_NORMAL_MATRIX_USED\n";
 		actions.usage_defines["VIEW_MATRIX"] = "#define VIEW_MATRIX_USED\n";
 		actions.usage_defines["INV_VIEW_MATRIX"] = "#define INV_VIEW_MATRIX_USED\n";
