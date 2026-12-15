@@ -169,6 +169,23 @@ float ange_sample_directional_pcss(
 	mat2 pcf_rot = mat2(rot[0] * radius_uv, rot[1] * radius_uv);
 
 	float sum = 0.0;
+	// Full-umbra fast-path: when all 13 blocker taps (center + inner ring + outer octagon) are
+	// occluded, probe the 4 outermost Vogel perimeter taps first (16 bilinear HW compares).
+	// If all 4 perimeter taps are also 0.0, skip the remaining 12 taps; otherwise finish all 16 bit-exactly.
+	if (blocker_cnt >= 13.0) {
+		sum += texture(sampler2DShadow(shadow_tex, shadow_sampler), vec3(clamp(pos + pcf_rot * kAngeVogel16[12], tile_min, tile_max), depth));
+		sum += texture(sampler2DShadow(shadow_tex, shadow_sampler), vec3(clamp(pos + pcf_rot * kAngeVogel16[13], tile_min, tile_max), depth));
+		sum += texture(sampler2DShadow(shadow_tex, shadow_sampler), vec3(clamp(pos + pcf_rot * kAngeVogel16[14], tile_min, tile_max), depth));
+		sum += texture(sampler2DShadow(shadow_tex, shadow_sampler), vec3(clamp(pos + pcf_rot * kAngeVogel16[15], tile_min, tile_max), depth));
+		if (sum <= 0.0) {
+			return 0.0;
+		}
+		for (int k = 0; k < 12; k++) {
+			vec2 suv = clamp(pos + pcf_rot * kAngeVogel16[k], tile_min, tile_max);
+			sum += texture(sampler2DShadow(shadow_tex, shadow_sampler), vec3(suv, depth));
+		}
+		return sum * (1.0 / 16.0);
+	}
 	for (int k = 0; k < 16; k++) {
 		vec2 suv = clamp(pos + pcf_rot * kAngeVogel16[k], tile_min, tile_max);
 		sum += texture(sampler2DShadow(shadow_tex, shadow_sampler), vec3(suv, depth));
@@ -257,42 +274,53 @@ float ange_eval_directional_pssm_shadow(uint i, vec3 vertex, vec3 bias_normal, f
 		}
 	}
 
-	float shadow = ange_sample_directional_pcss(
-			directional_shadow_atlas,
-			pssm_coord,
-			cascade_uv_scale,
-			cascade_z_range,
-			split_offsets,
-			cone_radius,
-			soft_scale,
-			pcss_cs, directional_lights.data[i].atlas_tile, cascade);
-
-	// Repeated split offsets mark the last physical map in one- and two-cascade atlases.
-	if (sc_directional_light_blend_split(i) && split_end < split_offsets.w && depth_z > 0.9 * split_end) {
-		vec4 v = vec4(vertex, 1.0);
-		vec3 next_coord;
-		vec2 next_uv_scale;
-		float next_z_range;
-		if (sc_at_most_two_shadow_cascades() || cascade == 0u) {
-			ANGE_PSSM_BIAS(v, 1)
-			next_coord = (directional_lights.data[i].shadow_matrix2 * v).xyz;
-			next_uv_scale = directional_lights.data[i].uv_scale2;
-			next_z_range = directional_lights.data[i].shadow_z_range.y;
-		} else if (cascade == 1u) {
-			ANGE_PSSM_BIAS(v, 2)
-			next_coord = (directional_lights.data[i].shadow_matrix3 * v).xyz;
-			next_uv_scale = directional_lights.data[i].uv_scale3;
-			next_z_range = directional_lights.data[i].shadow_z_range.z;
+	// Share a single inlined call site for primary and cascade-blend PCSS evaluation
+	// to halve shadow shader code size and Mali Valhall register allocation.
+	float shadow = 1.0;
+	vec3 cur_coord = pssm_coord;
+	vec2 cur_uv_scale = cascade_uv_scale;
+	float cur_z_range = cascade_z_range;
+	uint cur_cascade = cascade;
+	bool need_blend = sc_directional_light_blend_split(i) && split_end < split_offsets.w && depth_z > 0.9 * split_end;
+#ifdef GL_EXT_control_flow_attributes
+	[[dont_unroll]]
+#endif
+	for (int pass = 0; pass < 2; pass++) {
+		float s = ange_sample_directional_pcss(
+				directional_shadow_atlas,
+				cur_coord,
+				cur_uv_scale,
+				cur_z_range,
+				split_offsets,
+				cone_radius,
+				soft_scale,
+				pcss_cs, directional_lights.data[i].atlas_tile, cur_cascade);
+		if (pass == 0) {
+			shadow = s;
+			if (!need_blend) {
+				break;
+			}
+			vec4 v = vec4(vertex, 1.0);
+			if (sc_at_most_two_shadow_cascades() || cascade == 0u) {
+				ANGE_PSSM_BIAS(v, 1)
+				cur_coord = (directional_lights.data[i].shadow_matrix2 * v).xyz;
+				cur_uv_scale = directional_lights.data[i].uv_scale2;
+				cur_z_range = directional_lights.data[i].shadow_z_range.y;
+			} else if (cascade == 1u) {
+				ANGE_PSSM_BIAS(v, 2)
+				cur_coord = (directional_lights.data[i].shadow_matrix3 * v).xyz;
+				cur_uv_scale = directional_lights.data[i].uv_scale3;
+				cur_z_range = directional_lights.data[i].shadow_z_range.z;
+			} else {
+				ANGE_PSSM_BIAS(v, 3)
+				cur_coord = (directional_lights.data[i].shadow_matrix4 * v).xyz;
+				cur_uv_scale = directional_lights.data[i].uv_scale4;
+				cur_z_range = directional_lights.data[i].shadow_z_range.w;
+			}
+			cur_cascade = cascade + 1u;
 		} else {
-			ANGE_PSSM_BIAS(v, 3)
-			next_coord = (directional_lights.data[i].shadow_matrix4 * v).xyz;
-			next_uv_scale = directional_lights.data[i].uv_scale4;
-			next_z_range = directional_lights.data[i].shadow_z_range.w;
+			shadow = mix(shadow, s, smoothstep(0.9 * split_end, split_end, depth_z));
 		}
-		float next_shadow = ange_sample_directional_pcss(directional_shadow_atlas, next_coord, next_uv_scale, next_z_range,
-				split_offsets, cone_radius, soft_scale,
-				pcss_cs, directional_lights.data[i].atlas_tile, cascade + 1u);
-		shadow = mix(shadow, next_shadow, smoothstep(0.9 * split_end, split_end, depth_z));
 	}
 
 #undef ANGE_PSSM_BIAS

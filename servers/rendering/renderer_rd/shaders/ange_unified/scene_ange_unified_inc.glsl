@@ -379,8 +379,12 @@ global_shader_uniforms;
 layout(set = 0, binding = 14) uniform sampler DEFAULT_SAMPLER_LINEAR_WITH_MIPMAPS_CLAMP;
 layout(set = 1, binding = 43) uniform texture2DArray scene_pre_exposure;
 float view_pre_exposure(int eye) {
+#ifdef USE_MULTIVIEW
 	int layers = textureSize(sampler2DArray(scene_pre_exposure, DEFAULT_SAMPLER_LINEAR_WITH_MIPMAPS_CLAMP), 0).z;
 	return texelFetch(sampler2DArray(scene_pre_exposure, DEFAULT_SAMPLER_LINEAR_WITH_MIPMAPS_CLAMP), ivec3(0, 0, min(eye, layers - 1)), 0).r;
+#else
+	return texelFetch(sampler2DArray(scene_pre_exposure, DEFAULT_SAMPLER_LINEAR_WITH_MIPMAPS_CLAMP), ivec3(0, 0, 0), 0).r;
+#endif
 }
 
 layout(set = 0, binding = 15) uniform texture2D ltc_lut1;
@@ -608,9 +612,26 @@ vec3 ange_oct_unpack_normal(vec2 packed_oct) {
 	float t = max(-n.z, 0.0);
 	n.x += (n.x >= 0.0) ? -t : t;
 	n.y += (n.y >= 0.0) ? -t : t;
-	float len_n = length(n);
-	return (len_n > 1e-5) ? (n / len_n) : vec3(0.0, 0.0, 1.0);
+	return n * inversesqrt(dot(n, n));
 }
+
+#ifdef HALF_INC_H
+hvec2 ange_oct_pack_normal_h(hvec3 n) {
+	half l1 = abs(n.x) + abs(n.y) + abs(n.z);
+	hvec3 u = (l1 > half(1e-4)) ? (n / l1) : hvec3(0.0, 0.0, 1.0);
+	hvec2 oct = (u.z >= half(0.0)) ? u.xy : ((half(1.0) - abs(u.yx)) * hvec2(u.x >= half(0.0) ? half(1.0) : half(-1.0), u.y >= half(0.0) ? half(1.0) : half(-1.0)));
+	return clamp(oct * half(0.5) + half(0.5), hvec2(0.0), hvec2(1.0));
+}
+
+hvec3 ange_oct_unpack_normal_h(hvec2 packed_oct) {
+	hvec2 f = packed_oct * half(2.0) - half(1.0);
+	hvec3 n = hvec3(f.x, f.y, half(1.0) - abs(f.x) - abs(f.y));
+	half t = max(-n.z, half(0.0));
+	n.x += (n.x >= half(0.0)) ? -t : t;
+	n.y += (n.y >= half(0.0)) ? -t : t;
+	return n * inversesqrt(dot(n, n));
+}
+#endif
 
 vec4 normal_roughness_compatibility(vec4 packed_value) {
 	if (packed_value.a == 0.0) {

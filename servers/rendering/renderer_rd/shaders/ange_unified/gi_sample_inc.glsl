@@ -25,6 +25,22 @@ float ange_compute_specular_occlusion(float ndotv, float ao, float roughness, ve
 	return clamp(base_so * indoor_sky_gate, 0.05, 1.0);
 }
 
+#ifdef HALF_INC_H
+half ange_contact_specular_occlusion_h(half ndotv, half ao, half roughness) {
+	if (ao >= half(0.999)) {
+		return half(1.0);
+	}
+	return clamp(pow(ndotv + ao, exp2(half(-16.0) * roughness - half(1.0))) - half(1.0) + ao, half(0.0), half(1.0));
+}
+
+half ange_compute_specular_occlusion_h(half ndotv, half ao, half roughness, hvec3 world_reflect, hvec3 world_bent_normal, half sky_vis, half strength) {
+	half base_so = ange_contact_specular_occlusion_h(ndotv, ao, roughness);
+	half cone_align = clamp(dot(world_reflect, world_bent_normal) * half(0.5) + half(0.5), half(0.25), half(1.0));
+	half indoor_sky_gate = mix(half(1.0), mix(half(0.35), half(1.0), sky_vis) * cone_align, clamp(strength, half(0.0), half(1.0)));
+	return clamp(base_so * indoor_sky_gate, half(0.05), half(1.0));
+}
+#endif
+
 // Kulla-Conty Multi-Scattering GGX Energy Compensation Factor (with pre-fetched e_v):
 vec3 ange_kulla_conty_multiscatter_ev(texture2D kc_lut, sampler lin_clamp, vec2 e_v, float ndotl, float roughness, vec3 f0) {
 	float e_l = textureLod(sampler2D(kc_lut, lin_clamp), vec2(clamp(ndotl, 0.01, 0.99), clamp(roughness, 0.01, 0.99)), 0.0).r;
@@ -41,42 +57,43 @@ vec3 ange_kulla_conty_multiscatter(texture2D kc_lut, sampler lin_clamp, float nd
 }
 
 void ange_sample_voxel_lobes(vec3 world_pos, vec3 world_normal, vec4 origin, out vec4 incoming, out vec4 aperture) {
-	aperture = vec4(0.0);
 	vec3 q = clamp((world_pos + world_normal * 0.6 - origin.xyz) * origin.w, vec3(0.5), vec3(31.5, 15.5, 31.5));
-	incoming = vec4(0.0);
 	vec2 uv_xy = q.xy * vec2(1.0 / 64.0, 1.0 / 16.0);
-	vec3 n2 = world_normal * world_normal;
+	hvec3 wn_h = hvec3(world_normal);
+	hvec3 n2 = wn_h * wn_h;
+	hvec4 inc_h = hvec4(0.0);
+	hvec4 ape_h = hvec4(0.0);
 
 	// Axis 1 (Y) surf always sampled to recover probe interpolation confidence from surface.a;
 	// env_y 3D trilinear fetch is skipped on vertical walls where n2.y <= 1e-4.
 	int face_y = 2 + int(world_normal.y < 0.0);
 	vec3 uv_y = vec3(uv_xy, (q.z + float(face_y * 32)) * (1.0 / 192.0));
-	vec4 surf_y = textureLod(sampler3D(gi_world_lobes, SAMPLER_LINEAR_CLAMP), uv_y, 0.0);
-	float confidence = surf_y.a;
-	if (n2.y > 1e-4) {
-		vec4 env_y = textureLod(sampler3D(gi_world_lobes, SAMPLER_LINEAR_CLAMP), uv_y + vec3(0.5, 0.0, 0.0), 0.0);
-		surf_y.a = world_normal.y >= 0.0 ? env_y.a : 0.0;
-		incoming += surf_y * n2.y;
-		aperture += env_y * n2.y;
+	hvec4 surf_y = hvec4(textureLod(sampler3D(gi_world_lobes, SAMPLER_LINEAR_CLAMP), uv_y, 0.0));
+	half confidence = surf_y.a;
+	if (n2.y > half(1e-4)) {
+		hvec4 env_y = hvec4(textureLod(sampler3D(gi_world_lobes, SAMPLER_LINEAR_CLAMP), uv_y + vec3(0.5, 0.0, 0.0), 0.0));
+		surf_y.a = world_normal.y >= 0.0 ? env_y.a : half(0.0);
+		inc_h += surf_y * n2.y;
+		ape_h += env_y * n2.y;
 	}
 
 	// Skip X and Z lobe fetches on axis-aligned floors/walls where n^2 <= 1e-4.
-	if (n2.x > 1e-4) {
+	if (n2.x > half(1e-4)) {
 		int face_x = int(world_normal.x < 0.0);
 		vec3 uv_x = vec3(uv_xy, (q.z + float(face_x * 32)) * (1.0 / 192.0));
-		incoming += textureLod(sampler3D(gi_world_lobes, SAMPLER_LINEAR_CLAMP), uv_x, 0.0) * n2.x;
-		aperture += textureLod(sampler3D(gi_world_lobes, SAMPLER_LINEAR_CLAMP), uv_x + vec3(0.5, 0.0, 0.0), 0.0) * n2.x;
+		inc_h += hvec4(textureLod(sampler3D(gi_world_lobes, SAMPLER_LINEAR_CLAMP), uv_x, 0.0)) * n2.x;
+		ape_h += hvec4(textureLod(sampler3D(gi_world_lobes, SAMPLER_LINEAR_CLAMP), uv_x + vec3(0.5, 0.0, 0.0), 0.0)) * n2.x;
 	}
-	if (n2.z > 1e-4) {
+	if (n2.z > half(1e-4)) {
 		int face_z = 4 + int(world_normal.z < 0.0);
 		vec3 uv_z = vec3(uv_xy, (q.z + float(face_z * 32)) * (1.0 / 192.0));
-		incoming += textureLod(sampler3D(gi_world_lobes, SAMPLER_LINEAR_CLAMP), uv_z, 0.0) * n2.z;
-		aperture += textureLod(sampler3D(gi_world_lobes, SAMPLER_LINEAR_CLAMP), uv_z + vec3(0.5, 0.0, 0.0), 0.0) * n2.z;
+		inc_h += hvec4(textureLod(sampler3D(gi_world_lobes, SAMPLER_LINEAR_CLAMP), uv_z, 0.0)) * n2.z;
+		ape_h += hvec4(textureLod(sampler3D(gi_world_lobes, SAMPLER_LINEAR_CLAMP), uv_z + vec3(0.5, 0.0, 0.0), 0.0)) * n2.z;
 	}
 
-	float inv_weight = 1.0 / max(confidence, 1.0 / 64.0);
-	incoming *= inv_weight;
-	aperture *= inv_weight;
+	half inv_weight = half(1.0) / max(confidence, half(1.0 / 64.0));
+	incoming = vec4(inc_h * inv_weight);
+	aperture = vec4(ape_h * inv_weight);
 }
 
 bool ange_sample_gi_cascade(int cascade, vec3 world_pos, vec3 world_normal, bool need_bent, out vec3 r_irradiance, out vec3 r_bent_normal, out float r_sky_vis, out float r_edge_fade, out vec4 r_aperture) {

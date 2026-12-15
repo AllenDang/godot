@@ -212,6 +212,7 @@ void RenderAngeUnified::RenderBufferDataAngeUnified::ensure_allocated(RD::DataFo
 
 	render_buffers->clear_context(SNAME("compact_geometry"));
 	compact_normal = RID();
+	gbuf0_wide = false;
 
 	// Keep SAMPLING_BIT off GBuf0/1/2 so Metal promotes them to MTL::StorageModeMemoryless
 	// and fuses all 5 TBDR subpasses inside a single hardware RenderCommandEncoder!
@@ -258,23 +259,30 @@ void RenderAngeUnified::RenderBufferDataAngeUnified::ensure_allocated(RD::DataFo
 	clear_cached_handles();
 }
 
-void RenderAngeUnified::RenderBufferDataAngeUnified::set_normal_export(bool p_needed) {
-	if (compact_normal.is_valid() == p_needed) {
+void RenderAngeUnified::RenderBufferDataAngeUnified::set_normal_export(bool p_needed, bool p_wide_roughness) {
+	const bool want_wide = p_needed && p_wide_roughness;
+	if (compact_normal.is_valid() == p_needed && gbuf0_wide == want_wide) {
 		return;
 	}
 	RD *rd = RD::get_singleton();
-	// The default GBuffer has only eight roughness bits. Widen its transient
-	// payload for exporting views so the 10-bit output retains source precision.
-	auto tf = rd->texture_get_format(gbuf0);
-	rd->free_rid(gbuf0);
-	tf.format = p_needed ? RD::DATA_FORMAT_R16G16B16A16_SFLOAT : RD::DATA_FORMAT_R8G8B8A8_UNORM;
-	gbuf0 = rd->texture_create(tf, RD::TextureView());
-	if (p_needed) {
-		compact_normal = render_buffers->create_texture(SNAME("compact_geometry"), SNAME("normal_roughness"),
-				RD::DATA_FORMAT_A2B10G10R10_UNORM_PACK32, RD::TEXTURE_USAGE_COLOR_ATTACHMENT_BIT | RD::TEXTURE_USAGE_SAMPLING_BIT);
-	} else {
-		render_buffers->clear_context(SNAME("compact_geometry"));
-		compact_normal = RID();
+	// Only widen transient GBuf0 to RGBA16F when a shader/SSR explicitly requests full 10-bit
+	// NORMAL_ROUGHNESS_TEXTURE precision; TSR temporal disocclusion keeps GBuf0 at 32-bpp RGBA8
+	// to stay under Mali Valhall's 256-bpp on-chip tile buffer cliff.
+	if (gbuf0_wide != want_wide && gbuf0.is_valid()) {
+		auto tf = rd->texture_get_format(gbuf0);
+		rd->free_rid(gbuf0);
+		tf.format = want_wide ? RD::DATA_FORMAT_R16G16B16A16_SFLOAT : RD::DATA_FORMAT_R8G8B8A8_UNORM;
+		gbuf0 = rd->texture_create(tf, RD::TextureView());
+		gbuf0_wide = want_wide;
+	}
+	if (compact_normal.is_valid() != p_needed) {
+		if (p_needed) {
+			compact_normal = render_buffers->create_texture(SNAME("compact_geometry"), SNAME("normal_roughness"),
+					RD::DATA_FORMAT_A2B10G10R10_UNORM_PACK32, RD::TEXTURE_USAGE_COLOR_ATTACHMENT_BIT | RD::TEXTURE_USAGE_SAMPLING_BIT);
+		} else {
+			render_buffers->clear_context(SNAME("compact_geometry"));
+			compact_normal = RID();
+		}
 	}
 	clear_cached_handles();
 }
@@ -2158,7 +2166,7 @@ void RenderAngeUnified::_render_scene(RenderDataRD *p_render_data, const Color &
 	const bool compact_export = !is_reflection_probe && (scene_state.need_normal_roughness || temporal_normals);
 	if (!is_reflection_probe) {
 		rb->set_separate_translucency_active(false);
-		rb_data->set_normal_export(compact_export);
+		rb_data->set_normal_export(compact_export, scene_state.need_normal_roughness);
 		static const bool trace = OS::get_singleton()->get_environment("ANGE_POSTFX_TRACE") == "1";
 		if (trace) {
 			Array usage;

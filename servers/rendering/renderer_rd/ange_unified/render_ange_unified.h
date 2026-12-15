@@ -254,7 +254,8 @@ private:
 		void ensure_allocated(RD::DataFormat p_color_format);
 		RID tile_color;
 		RID compact_normal;
-		void set_normal_export(bool p_needed);
+		bool gbuf0_wide = false;
+		void set_normal_export(bool p_needed, bool p_wide_roughness = true);
 		RID get_main_multipass_fb(RID p_output, bool p_use_flora = false, bool p_flora_desktop_compute = false, bool p_flora_has_velocity = false);
 		RID get_single_forward_fb(bool p_resolve_depth = false);
 		RID get_gbuffer_input_uniform_set(RID p_tile_shader_rd);
