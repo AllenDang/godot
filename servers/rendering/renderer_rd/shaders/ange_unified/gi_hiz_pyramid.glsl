@@ -26,7 +26,8 @@ layout(set = 0, binding = 6, rgba16f) uniform writeonly image2D dst_color_1;
 #endif
 shared float s_z[17 * 17];
 #ifndef DEPTH_ONLY
-shared vec3 s_col[17 * 17];
+// Packed FP16 color in LDS halves shared memory (2.3 KB vs 4.6 KB) and matches rgba16f dst_color.
+shared uvec2 s_col[17 * 17];
 #endif
 #endif
 #ifdef FUSED_GUIDE
@@ -51,10 +52,14 @@ vec3 tone_compress_first(vec3 raw_rgb, out float out_w) {
 	vec3 color = clamp(raw_rgb, vec3(0.0), vec3(65000.0)) * params.luminance_multiplier;
 	float luma = dot(color, vec3(0.2126, 0.7152, 0.0722));
 	// Identity up to 8, continuous unit slope at the knee, asymptote 16.
-	float excess = max(luma - 8.0, 0.0);
-	float new_luma = min(luma, 8.0) + 8.0 * excess / (8.0 + excess);
-	color *= new_luma / max(luma, 1e-8);
-	out_w = 1.0 / (1.0 + new_luma);
+	// Skip both SFU divisions on the >99% of texels below the knee.
+	if (luma > 8.0) {
+		float excess = luma - 8.0;
+		float new_luma = 8.0 + 8.0 * excess / (8.0 + excess);
+		color *= new_luma / luma;
+		luma = new_luma;
+	}
+	out_w = 1.0 / (1.0 + luma);
 	return color;
 }
 
@@ -150,17 +155,27 @@ void reduce_mip0_pixel(ivec2 p, ivec2 size, ivec2 src_size, vec2 inv_src_size, b
 				c2 = textureLod(src_color, uv00 + vec2(0.0, inv_src_size.y), 0.0).rgb;
 				c3 = textureLod(src_color, uv00 + inv_src_size, 0.0).rgb;
 			}
-			float w0, w1, w2, w3;
-			c0 = tone_compress_first(c0, w0);
-			w0 *= float(depths.x > 1e-5 && depths.x >= ndc_limit);
-			c1 = tone_compress_first(c1, w1);
-			w1 *= float(depths.y > 1e-5 && depths.y >= ndc_limit);
-			c2 = tone_compress_first(c2, w2);
-			w2 *= float(depths.z > 1e-5 && depths.z >= ndc_limit);
-			c3 = tone_compress_first(c3, w3);
-			w3 *= float(depths.w > 1e-5 && depths.w >= ndc_limit);
-			sum = c0 * w0 + c1 * w1 + c2 * w2 + c3 * w3;
-			weight = w0 + w1 + w2 + w3;
+			float w0 = 0.0, w1 = 0.0, w2 = 0.0, w3 = 0.0;
+			if (depths.x > 1e-5 && depths.x >= ndc_limit) {
+				c0 = tone_compress_first(c0, w0);
+				sum += c0 * w0;
+				weight += w0;
+			}
+			if (depths.y > 1e-5 && depths.y >= ndc_limit) {
+				c1 = tone_compress_first(c1, w1);
+				sum += c1 * w1;
+				weight += w1;
+			}
+			if (depths.z > 1e-5 && depths.z >= ndc_limit) {
+				c2 = tone_compress_first(c2, w2);
+				sum += c2 * w2;
+				weight += w2;
+			}
+			if (depths.w > 1e-5 && depths.w >= ndc_limit) {
+				c3 = tone_compress_first(c3, w3);
+				sum += c3 * w3;
+				weight += w3;
+			}
 		} else {
 			vec3 c0 = texelFetch(src_color, lo + ivec2(0, 0), 0).rgb;
 			vec3 c1 = texelFetch(src_color, lo + ivec2(1, 0), 0).rgb;
@@ -339,7 +354,7 @@ void main() {
 	}
 	s_z[local.y * 17 + local.x] = z0;
 #ifndef DEPTH_ONLY
-	s_col[local.y * 17 + local.x] = c0;
+	s_col[local.y * 17 + local.x] = uvec2(packHalf2x16(c0.xy), packHalf2x16(vec2(c0.z, 0.0)));
 #endif
 	// Handle odd-sized mip 0 tail row/column when size1 is a multiple of 8.
 	bool extra_x = (wg0.x + 16 == size.x - 1);
@@ -350,7 +365,7 @@ void main() {
 		reduce_mip0_pixel(ivec2(wg0.x + 16, wg0.y + local.y), size, src_size, inv_src_size, first, zero_uv_off, zx, cx);
 		s_z[local.y * 17 + 16] = zx;
 #ifndef DEPTH_ONLY
-		s_col[local.y * 17 + 16] = cx;
+		s_col[local.y * 17 + 16] = uvec2(packHalf2x16(cx.xy), packHalf2x16(vec2(cx.z, 0.0)));
 #endif
 	}
 	if (extra_y && local.y == 0 && wg0.x + local.x < size.x) {
@@ -359,7 +374,7 @@ void main() {
 		reduce_mip0_pixel(ivec2(wg0.x + local.x, wg0.y + 16), size, src_size, inv_src_size, first, zero_uv_off, zy, cy);
 		s_z[16 * 17 + local.x] = zy;
 #ifndef DEPTH_ONLY
-		s_col[16 * 17 + local.x] = cy;
+		s_col[16 * 17 + local.x] = uvec2(packHalf2x16(cy.xy), packHalf2x16(vec2(cy.z, 0.0)));
 #endif
 	}
 	if (extra_x && extra_y && local.x == 0 && local.y == 0) {
@@ -368,7 +383,7 @@ void main() {
 		reduce_mip0_pixel(ivec2(wg0.x + 16, wg0.y + 16), size, src_size, inv_src_size, first, zero_uv_off, zxy, cxy);
 		s_z[16 * 17 + 16] = zxy;
 #ifndef DEPTH_ONLY
-		s_col[16 * 17 + 16] = cxy;
+		s_col[16 * 17 + 16] = uvec2(packHalf2x16(cxy.xy), packHalf2x16(vec2(cxy.z, 0.0)));
 #endif
 	}
 	barrier();
@@ -404,13 +419,11 @@ void main() {
 		for (int x = lo_l.x; x < hi_l.x; x++) {
 			int idx = y * 17 + x;
 			if (s_z[idx] <= depth_limit1) {
-				vec3 col = s_col[idx];
-				if (!any(equal(floatBitsToUint(col) & uvec3(0x7F800000u), uvec3(0x7F800000u)))) {
-					col = clamp(col, vec3(0.0), vec3(65000.0));
-					float w = 1.0 / (1.0 + dot(col, vec3(0.2126, 0.7152, 0.0722)));
-					sum1 += col * w;
-					weight1 += w;
-				}
+				uvec2 pc_c = s_col[idx];
+				vec3 col = vec3(unpackHalf2x16(pc_c.x), unpackHalf2x16(pc_c.y).x);
+				float w = 1.0 / (1.0 + dot(col, vec3(0.2126, 0.7152, 0.0722)));
+				sum1 += col * w;
+				weight1 += w;
 			}
 		}
 	}

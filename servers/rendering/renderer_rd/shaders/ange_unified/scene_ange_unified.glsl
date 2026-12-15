@@ -15,7 +15,7 @@
 #define SHADER_SPACE_FAR 0.0
 
 #ifdef SHADOW_PASS
-#define IN_SHADOW_PASS true
+#define IN_SHADOW_PASS bool(scene_data_block.data.flags & SCENE_DATA_FLAGS_IN_SHADOW_PASS)
 #else
 #define IN_SHADOW_PASS false
 #endif
@@ -772,7 +772,7 @@ void main() {
 #define SHADER_SPACE_FAR 0.0
 
 #ifdef SHADOW_PASS
-#define IN_SHADOW_PASS true
+#define IN_SHADOW_PASS bool(scene_data_block.data.flags & SCENE_DATA_FLAGS_IN_SHADOW_PASS)
 #else
 #define IN_SHADOW_PASS false
 #endif

@@ -453,6 +453,44 @@ void SceneShaderAngeUnified::ShaderData::_create_pipeline(PipelineKey p_pipeline
 		// maximum Reversed-Z depth, frag_z >= max_z is mathematically equivalent to equality
 		// while keeping Adreno 730 hardware LRZ enabled continuously within Subpass 0.
 		depth_stencil_state.depth_compare_operator = RD::COMPARE_OP_GREATER_OR_EQUAL;
+	} else if (p_pipeline_key.depth_prepass_mode == 3) {
+		// Non-prepass opaque (e.g. terrain heightfield) drawn AFTER Flora Vis in Subpass 1:
+		// Hardware Early-Z/LRZ rejects every pixel behind Flora before fragment launch; pixels
+		// strictly in front of Flora pass depth and clear Flora's stencil bit so Flora Resolve
+		// never overwrites foreground terrain.
+		if (!stencil_enabled) {
+			depth_stencil_state.enable_stencil = true;
+			RD::PipelineDepthStencilState::StencilOperationState op;
+			op.compare = RD::COMPARE_OP_ALWAYS;
+			op.pass = RD::STENCIL_OP_ZERO;
+			op.fail = RD::STENCIL_OP_KEEP;
+			op.depth_fail = RD::STENCIL_OP_KEEP;
+			op.compare_mask = 0x00;
+			op.write_mask = 0xFF;
+			op.reference = 0;
+			depth_stencil_state.front_op = op;
+			depth_stencil_state.back_op = op;
+		}
+	} else if (p_pipeline_key.depth_prepass_mode == 4) {
+		depth_stencil_state.enable_depth_test = true;
+		depth_stencil_state.enable_depth_write = false;
+		depth_stencil_state.depth_compare_operator = RD::COMPARE_OP_GREATER_OR_EQUAL;
+		// Prepass-eligible opaque drawn AFTER Flora Vis in Subpass 1:
+		// Early-Z rejects pixels behind Flora, and Early-Stencil ((S & 0x80) == 0) rejects
+		// exact depth ties with Flora so Flora Resolve wins cleanly without overdraw.
+		if (!stencil_enabled) {
+			depth_stencil_state.enable_stencil = true;
+			RD::PipelineDepthStencilState::StencilOperationState op;
+			op.compare = RD::COMPARE_OP_EQUAL;
+			op.pass = RD::STENCIL_OP_KEEP;
+			op.fail = RD::STENCIL_OP_KEEP;
+			op.depth_fail = RD::STENCIL_OP_KEEP;
+			op.compare_mask = 0x80;
+			op.write_mask = 0x00;
+			op.reference = 0;
+			depth_stencil_state.front_op = op;
+			depth_stencil_state.back_op = op;
+		}
 	}
 
 	Vector<RD::PipelineSpecializationConstant> specialization_constants;

@@ -466,31 +466,26 @@ RID RenderAngeUnified::RenderBufferDataAngeUnified::get_msaa_flora_forward_fb(bo
 
 	Vector<RD::FramebufferPass> passes;
 
-	// Subpass 0: Depth Prepass + Opaque + CustomForward + Sky onto on-chip MSAA color+depth.
+	// Subpass 0: Opaque Depth Prepass + Flora MSAA Visibility Buffer (R32_UINT VisID + Depth + Stencil 0x80|bucket).
+	// Running Flora Vis before main Opaque Color eliminates 1 TBDR subpass switch AND lets Early-Z/LRZ
+	// reject all terrain, rock, and sky fragments occluded behind trees, bushes, and grass blades.
 	RD::FramebufferPass pass0;
-	pass0.color_attachments.push_back(0);
+	pass0.color_attachments.push_back(2);
 	pass0.depth_attachment = 1;
-	pass0.preserve_attachments.push_back(2);
+	pass0.preserve_attachments.push_back(0);
 	passes.push_back(pass0);
 
-	// Subpass 1: Flora MSAA Visibility Buffer (R32_UINT VisID + Depth + Stencil 0x80|bucket).
-	RD::FramebufferPass pass1;
-	pass1.color_attachments.push_back(2);
-	pass1.depth_attachment = 1;
-	pass1.preserve_attachments.push_back(0);
-	passes.push_back(pass1);
-
-	// Subpass 2: On-chip Flora MSAA Resolve (subpassLoad + Early-Stencil) + Flora Translucent + Merged Transparents,
+	// Subpass 1: Zero-Overdraw Opaque + CustomForward + Sky + On-Chip Flora MSAA Resolve + Merged Transparents,
 	// resolving MSAA color -> 1x and MSAA depth -> 1x ONCE at the end of the RenderPass.
-	RD::FramebufferPass pass2;
-	pass2.input_attachments.push_back(2);
-	pass2.color_attachments.push_back(0);
-	pass2.resolve_attachments.push_back(3);
-	pass2.depth_attachment = 1;
+	RD::FramebufferPass pass1;
+	pass1.input_attachments.push_back(2);
+	pass1.color_attachments.push_back(0);
+	pass1.resolve_attachments.push_back(3);
+	pass1.depth_attachment = 1;
 	if (p_resolve_depth) {
-		pass2.depth_resolve_attachment = 4;
+		pass1.depth_resolve_attachment = 4;
 	}
-	passes.push_back(pass2);
+	passes.push_back(pass1);
 
 	return FramebufferCacheRD::get_singleton()->get_cache_multipass(textures, passes, render_buffers->get_view_count());
 }
@@ -2200,7 +2195,7 @@ void RenderAngeUnified::_render_scene(RenderDataRD *p_render_data, const Color &
 		if (use_msaa && !is_reflection_probe && !defer_fog && get_debug_draw_mode() != RSE::VIEWPORT_DEBUG_DRAW_OVERDRAW) {
 			for (uint32_t i = 0; i < render_list[RENDER_LIST_OPAQUE].elements.size(); i++) {
 				const GeometryInstanceSurfaceDataCache *surf = render_list[RENDER_LIST_OPAQUE].elements[i];
-				if (surf->owner->instance_count > 0 && surf->shader && surf->shader->can_depth_prepass()) {
+				if (surf->owner->instance_count > 0 && surf->shader && surf->shader->can_depth_prepass(use_msaa_flora_subpass)) {
 					do_msaa_depth_prepass = true;
 					break;
 				}
@@ -2208,7 +2203,7 @@ void RenderAngeUnified::_render_scene(RenderDataRD *p_render_data, const Color &
 			if (!do_msaa_depth_prepass) {
 				for (uint32_t i = 0; i < render_list[RENDER_LIST_CUSTOM_FORWARD].elements.size(); i++) {
 					const GeometryInstanceSurfaceDataCache *surf = render_list[RENDER_LIST_CUSTOM_FORWARD].elements[i];
-					if (surf->owner->instance_count > 0 && surf->shader && surf->shader->can_depth_prepass()) {
+					if (surf->owner->instance_count > 0 && surf->shader && surf->shader->can_depth_prepass(use_msaa_flora_subpass)) {
 						do_msaa_depth_prepass = true;
 						break;
 					}
@@ -2257,6 +2252,7 @@ void RenderAngeUnified::_render_scene(RenderDataRD *p_render_data, const Color &
 			if (render_list[RENDER_LIST_OPAQUE].elements.size() > 0) {
 				RID rp_prepass = resolve_main_rp_uset(scene_shader.default_shader_rd, RENDER_LIST_OPAQUE, false);
 				RenderListParameters prepass_params(render_list[RENDER_LIST_OPAQUE].elements.ptr(), render_list[RENDER_LIST_OPAQUE].element_info.ptr(), render_list[RENDER_LIST_OPAQUE].elements.size(), reverse_cull, PASS_MODE_DEPTH_PREPASS, rp_prepass, prepass_spec, get_debug_draw_mode() == RSE::VIEWPORT_DEBUG_DRAW_WIREFRAME, Vector2(), p_render_data->scene_data->lod_distance_multiplier, p_render_data->scene_data->screen_mesh_lod_threshold, p_render_data->scene_data->view_count, 0, false);
+				prepass_params.prepass_vertex_displaced = use_msaa_flora_subpass;
 				prepass_params.framebuffer_format = fb_fmt;
 				prepass_params.subpass = 0;
 				_render_list(dl, fb_fmt, &prepass_params, 0, prepass_params.element_count);
@@ -2264,12 +2260,24 @@ void RenderAngeUnified::_render_scene(RenderDataRD *p_render_data, const Color &
 			if (render_list[RENDER_LIST_CUSTOM_FORWARD].elements.size() > 0) {
 				RID rp_prepass = resolve_main_rp_uset(scene_shader.default_shader_rd, RENDER_LIST_CUSTOM_FORWARD, false);
 				RenderListParameters prepass_params(render_list[RENDER_LIST_CUSTOM_FORWARD].elements.ptr(), render_list[RENDER_LIST_CUSTOM_FORWARD].element_info.ptr(), render_list[RENDER_LIST_CUSTOM_FORWARD].elements.size(), reverse_cull, PASS_MODE_DEPTH_PREPASS, rp_prepass, prepass_spec, get_debug_draw_mode() == RSE::VIEWPORT_DEBUG_DRAW_WIREFRAME, Vector2(), p_render_data->scene_data->lod_distance_multiplier, p_render_data->scene_data->screen_mesh_lod_threshold, p_render_data->scene_data->view_count, 0, false);
+				prepass_params.prepass_vertex_displaced = use_msaa_flora_subpass;
 				prepass_params.framebuffer_format = fb_fmt;
 				prepass_params.subpass = 0;
 				_render_list(dl, fb_fmt, &prepass_params, 0, prepass_params.element_count);
 			}
 		}
 
+		if (use_msaa_flora_subpass) {
+			// Subpass 0: Opaque Depth Prepass followed immediately by Flora MSAA Vis into vis_msaa + depth/stencil.
+			RD::get_singleton()->draw_command_begin_label("Flora Subpass Vis (MSAA)");
+			rb->get_flora_subpass_vis_callback().call(int64_t(dl), int64_t(fb_fmt), int64_t(0), p_render_data);
+			RD::get_singleton()->draw_command_end_label();
+
+			// Single subpass switch: vis_msaa becomes on-chip input attachment for Subpass 1.
+			dl = RD::get_singleton()->draw_list_switch_to_next_pass();
+		}
+
+		const uint32_t color_subpass = use_msaa_flora_subpass ? 1u : 0u;
 		if (render_list[RENDER_LIST_OPAQUE].elements.size() > 0) {
 			RID rp_set = resolve_main_rp_uset(scene_shader.default_shader_rd, RENDER_LIST_OPAQUE, true);
 			RenderListParameters params(render_list[RENDER_LIST_OPAQUE].elements.ptr(), render_list[RENDER_LIST_OPAQUE].element_info.ptr(), render_list[RENDER_LIST_OPAQUE].elements.size(), reverse_cull, PASS_MODE_COLOR, rp_set, base_specialization, get_debug_draw_mode() == RSE::VIEWPORT_DEBUG_DRAW_WIREFRAME, Vector2(), p_render_data->scene_data->lod_distance_multiplier, p_render_data->scene_data->screen_mesh_lod_threshold, p_render_data->scene_data->view_count, 0, !is_reflection_probe);
@@ -2277,8 +2285,10 @@ void RenderAngeUnified::_render_scene(RenderDataRD *p_render_data, const Color &
 			params.defer_opaque_fog = defer_fog;
 			params.use_world_reflections = use_forward_world_reflections;
 			params.use_depth_prepass = do_msaa_depth_prepass;
+			params.prepass_vertex_displaced = use_msaa_flora_subpass;
+			params.clear_flora_stencil = use_msaa_flora_subpass;
 			params.framebuffer_format = fb_fmt;
-			params.subpass = 0;
+			params.subpass = color_subpass;
 			_render_list(dl, fb_fmt, &params, 0, params.element_count);
 		}
 		if (render_list[RENDER_LIST_CUSTOM_FORWARD].elements.size() > 0) {
@@ -2288,8 +2298,10 @@ void RenderAngeUnified::_render_scene(RenderDataRD *p_render_data, const Color &
 			params.defer_opaque_fog = defer_fog;
 			params.use_world_reflections = use_forward_world_reflections;
 			params.use_depth_prepass = do_msaa_depth_prepass;
+			params.prepass_vertex_displaced = use_msaa_flora_subpass;
+			params.clear_flora_stencil = use_msaa_flora_subpass;
 			params.framebuffer_format = fb_fmt;
-			params.subpass = 0;
+			params.subpass = color_subpass;
 			_render_list(dl, fb_fmt, &params, 0, params.element_count);
 		}
 		if (defer_fog) {
@@ -2299,18 +2311,12 @@ void RenderAngeUnified::_render_scene(RenderDataRD *p_render_data, const Color &
 			sky.draw_sky(dl, rb, p_render_data->environment, fb, time, inverse_luminance_multiplier, sky_brightness_multiplier);
 		}
 		if (use_msaa_flora_subpass) {
-			RD::get_singleton()->draw_command_begin_label("Flora Subpass Vis (MSAA)");
-			dl = RD::get_singleton()->draw_list_switch_to_next_pass();
-			rb->get_flora_subpass_vis_callback().call(int64_t(dl), int64_t(fb_fmt), int64_t(1), p_render_data);
-			RD::get_singleton()->draw_command_end_label();
-
 			RD::get_singleton()->draw_command_begin_label("Flora Subpass Resolve (MSAA)");
-			dl = RD::get_singleton()->draw_list_switch_to_next_pass();
-			rb->get_flora_subpass_resolve_callback().call(int64_t(dl), int64_t(fb_fmt), int64_t(2), p_render_data, false, false);
+			rb->get_flora_subpass_resolve_callback().call(int64_t(dl), int64_t(fb_fmt), int64_t(1), p_render_data, false, false);
 			RD::get_singleton()->draw_command_end_label();
 
 			if (!separate_transparents) {
-				draw_transparents(dl, fb_fmt, 2);
+				draw_transparents(dl, fb_fmt, 1);
 			}
 		} else if (!separate_transparents) {
 			draw_transparents(dl, fb_fmt, 0);
@@ -3650,7 +3656,7 @@ void RenderAngeUnified::_render_list_template(RenderingDevice::DrawListID p_draw
 			continue;
 		}
 		if constexpr (p_pass_mode == PASS_MODE_DEPTH_PREPASS) {
-			if (!surf->shader || !surf->shader->can_depth_prepass()) {
+			if (!surf->shader || !surf->shader->can_depth_prepass(p_params->prepass_vertex_displaced)) {
 				continue;
 			}
 		}
@@ -3821,7 +3827,14 @@ void RenderAngeUnified::_render_list_template(RenderingDevice::DrawListID p_draw
 		pipeline_key.wireframe = p_params->force_wireframe;
 		pipeline_key.render_pass = p_params->subpass;
 		pipeline_key.ubershader = 0;
-		pipeline_key.depth_prepass_mode = (p_pass_mode == PASS_MODE_DEPTH_PREPASS) ? 1u : (((p_pass_mode == PASS_MODE_COLOR) && p_params->use_depth_prepass && shader->can_depth_prepass()) ? 2u : 0u);
+		if (p_pass_mode == PASS_MODE_DEPTH_PREPASS) {
+			pipeline_key.depth_prepass_mode = 1u;
+		} else if (p_pass_mode == PASS_MODE_COLOR) {
+			const bool prepassed = p_params->use_depth_prepass && shader->can_depth_prepass(p_params->prepass_vertex_displaced);
+			pipeline_key.depth_prepass_mode = p_params->clear_flora_stencil ? (prepassed ? 4u : 3u) : (prepassed ? 2u : 0u);
+		} else {
+			pipeline_key.depth_prepass_mode = 0u;
+		}
 
 		const bool emulate_point_size = shader->uses_point_size && scene_shader.emulate_point_size;
 		const RD::PolygonCullMode cull_mode = shader->get_cull_mode_from_cull_variant(cull_variant);

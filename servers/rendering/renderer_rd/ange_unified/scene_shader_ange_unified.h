@@ -224,7 +224,7 @@ public:
 			uint32_t render_pass = 0;
 			uint32_t wireframe = false;
 			uint32_t ubershader = false;
-			uint32_t depth_prepass_mode = 0; // 0 = normal, 1 = same-subpass depth-only prepass, 2 = color after prepass
+			uint32_t depth_prepass_mode = 0; // 0 = normal, 1 = depth-only prepass, 2 = color after prepass, 3 = non-prepass color after Flora Vis, 4 = prepassed color after Flora Vis
 
 			_FORCE_INLINE_ bool operator==(const PipelineKey &p_other) const {
 				return vertex_format_id == p_other.vertex_format_id &&
@@ -376,15 +376,15 @@ public:
 			return !uses_particle_trails && !writes_modelview_or_projection && !uses_vertex && !uses_discard && !uses_depth_prepass_alpha && !uses_alpha_clip && !uses_alpha_antialiasing && !uses_point_size && !uses_world_coordinates && !wireframe && !stencil_enabled && backface_culling;
 		}
 
-		_FORCE_INLINE_ bool can_depth_prepass() const {
+		_FORCE_INLINE_ bool can_depth_prepass(bool p_include_vertex_displaced = false) const {
 			// Prepass solid opaque geometry that either has zero custom vertex displacement
-			// (cheap 8B/vert shared depth shader) or is double-sided (guaranteed ~2x intra-mesh
-			// self-overdraw). Single-sided vertex-displaced meshes (e.g. terrain heightfields)
-			// avoid paying double vertex/heightmap-fetch cost and draw once front-to-back.
-			return (!uses_vertex || cull_mode == RSE::CULL_MODE_DISABLED) &&
+			// (cheap 8B/vert shared depth shader), is double-sided (guaranteed ~2x intra-mesh
+			// self-overdraw), or participates in 2-subpass Flora-before-Opaque zero-overdraw
+			// (eliminating stencil writes and grazing terrain self-overdraw in Subpass 1).
+			return (p_include_vertex_displaced || !uses_vertex || cull_mode == RSE::CULL_MODE_DISABLED) &&
 					!uses_discard && !uses_alpha_clip && !uses_alpha && !uses_blend_alpha && !uses_alpha_antialiasing &&
 					alpha_antialiasing_mode == ALPHA_ANTIALIASING_OFF && !uses_depth_prepass_alpha && !writes_depth &&
-					!uses_z_clip_scale && !uses_point_size && !uses_in_shadow_pass && !wireframe &&
+					!uses_z_clip_scale && !uses_point_size && !wireframe &&
 					depth_draw != DEPTH_DRAW_DISABLED && depth_test == DEPTH_TEST_ENABLED && !stencil_enabled;
 		}
 
