@@ -2186,8 +2186,7 @@ static int32_t prewarm_compute_container_v1(const void *p_bytes, uint64_t p_size
 	Vector<uint8_t> bytes;
 	bytes.resize(int64_t(p_size));
 	memcpy(bytes.ptrw(), p_bytes, size_t(p_size));
-	rd->shader_prewarm_container_async(bytes, true);
-	return int32_t(OK);
+	return int32_t(rd->shader_prewarm_container_async(bytes, true));
 }
 
 void register_qualification_scene_depth_interfaces();

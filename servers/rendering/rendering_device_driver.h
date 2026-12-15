@@ -783,7 +783,7 @@ public:
 	// Immutable samplers can be embedded when creating the pipeline layout on the condition they remain valid and unchanged, so they don't need to be
 	// specified when creating uniform sets PSO resource for binding.
 	virtual ShaderID shader_create_from_container(const Ref<RenderingShaderContainer> &p_shader_container, const Vector<ImmutableSampler> &p_immutable_samplers) = 0;
-	virtual void shader_prewarm_container_async(const Ref<RenderingShaderContainer> &p_shader_container, bool p_wait_ready = false) {}
+	virtual Error shader_prewarm_container_async(const Ref<RenderingShaderContainer> &p_shader_container, bool p_wait_ready = false) { return ERR_UNAVAILABLE; }
 	virtual bool shader_prewarm_libraries_async(ShaderID p_shader) { return true; }
 	// Only meaningful if API_TRAIT_SHADER_CHANGE_INVALIDATION is SHADER_CHANGE_INVALIDATION_ALL_OR_NONE_ACCORDING_TO_LAYOUT_HASH.
 	virtual uint32_t shader_get_layout_hash(ShaderID p_shader) { return 0; }

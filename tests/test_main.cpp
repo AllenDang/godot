@@ -73,6 +73,7 @@
 
 #include "modules/modules_tests.gen.h" // IWYU pragma: keep // TODO: Migrate module tests to compilation files.
 #include "tests/core/extension/test_evidence_capsule.h"
+#include "tests/core/extension/test_production_frame_start_camera.h"
 #include "tests/core/object/device_exit_startup_fixture.h"
 #include "tests/servers/rendering/test_particle_mesh_subuv_light.h"
 #include "tests/servers/rendering/test_particle_ribbon_rd.h"

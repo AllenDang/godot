@@ -1682,23 +1682,93 @@ static void update_uniform_info(const RenderingShaderContainerMetal::UniformData
 	r_ui.isMultisampled = p_data.is_multisampled;
 }
 
-void RenderingDeviceDriverMetal::shader_prewarm_container_async(const Ref<RenderingShaderContainer> &p_shader_container, bool p_wait_ready) {
+static PackedByteArray metal_library_key(const RenderingShaderContainerMetal::StageData &shader_data,
+		const RenderingShaderContainerMetal::HeaderData &mtl_reflection_data, uint32_t stage, uint32_t p_flags,
+		bool effective_disable, const MetalDeviceProfile &device_profile, const MetalDeviceProperties *device_properties,
+		const Vector<uint8_t> &decompressed_code, ShaderCompilePolicy::LibraryKeyInput &key_input,
+		NS::SharedPtr<MTL::CompileOptions> &options) {
+	key_input.compile_path_version = shader_data.compile_path_version;
+	key_input.stage = stage;
+	key_input.requested_flags = static_cast<uint32_t>(p_flags);
+	key_input.effective_disable = effective_disable;
+	key_input.msl_version = mtl_reflection_data.msl_version;
+	key_input.position_invariance = shader_data.is_position_invariant;
+	key_input.enable_logging = mtl_reflection_data.needs_debug_logging();
+	key_input.compiled_platform = uint32_t(mtl_reflection_data.profile.platform);
+	key_input.compiled_gpu_family = uint32_t(mtl_reflection_data.profile.gpu);
+	key_input.profile_min_os_version = mtl_reflection_data.profile.min_os_version;
+	key_input.binary_os_min_version = shader_data.library_size ? uint32_t(mtl_reflection_data.os_min_version) : UINT32_MAX;
+	key_input.actual_platform = uint32_t(device_profile.platform);
+	key_input.actual_gpu_family = uint32_t(device_profile.gpu);
+	key_input.actual_os_version = device_properties->os_version;
+	key_input.origin = shader_data.library_size ? 1 : 0;
+	key_input.library_size = shader_data.library_size;
+	if (shader_data.library_size) {
+		SHA256Digest metallib_digest(reinterpret_cast<const char *>(decompressed_code.ptr() + shader_data.source_size), shader_data.library_size);
+		memcpy(key_input.metallib_sha256, metallib_digest.data, sizeof(key_input.metallib_sha256));
+	}
+	if (!shader_data.library_size) {
+		options = make_shader_compile_options(mtl_reflection_data.msl_version, mtl_reflection_data.needs_debug_logging(), shader_data.is_position_invariant, effective_disable);
+	}
+#if __MAC_OS_X_VERSION_MAX_ALLOWED >= 150000 || __IPHONE_OS_VERSION_MAX_ALLOWED >= 180000 || __TV_OS_VERSION_MAX_ALLOWED >= 180000 || defined(VISIONOS_ENABLED)
+	if (__builtin_available(macOS 15.0, iOS 18.0, tvOS 18.0, visionOS 2.0, *)) {
+		if (options) {
+			key_input.math_floating_point_functions = uint32_t(options->mathFloatingPointFunctions());
+		}
+	}
+#endif
+	return ShaderCompilePolicy::library_key_with_source(key_input, decompressed_code.ptr(), shader_data.source_size);
+}
+
+bool RenderingDeviceDriverMetal::_unspecialized_compute_key(const Ref<RenderingShaderContainerMetal> &p_container, const SHA256Digest &p_library_key, ComputePipelineCacheKey &r_key) {
+	const ShaderReflection refl = p_container->get_shader_reflection();
+	const uint32_t uniform_sets_count = p_container->get_metal_shader_reflection().uniform_sets.size();
+	const bool uses_arg_bufs = p_container->mtl_reflection_data.uses_argument_buffers();
+	if (!refl.specialization_constants.is_empty() || (uses_arg_bufs && uniform_sets_count > 64u) || uniform_sets_count > refl.uniform_sets.size()) {
+		return false;
+	}
+	r_key.library_key = p_library_key;
+	r_key.uses_argument_buffers = uses_arg_bufs;
+	if (uses_arg_bufs) {
+		r_key.argument_buffer_count = uniform_sets_count;
+		for (uint32_t si = 0; si < uniform_sets_count; ++si) {
+			const Vector<ShaderUniform> &refl_set = refl.uniform_sets.ptr()[si];
+			for (uint32_t ui = 0; ui < refl_set.size(); ++ui) {
+				const UniformType ut = refl_set.ptr()[ui].type;
+				if (ut == UNIFORM_TYPE_STORAGE_BUFFER_DYNAMIC || ut == UNIFORM_TYPE_UNIFORM_BUFFER_DYNAMIC) {
+					r_key.dynamic_buffer_mask |= (uint64_t(1) << si);
+					break;
+				}
+			}
+		}
+	}
+	uint32_t h = hash_murmur3_buffer(r_key.library_key.data, sizeof(r_key.library_key.data));
+	h = hash_murmur3_one_32(r_key.uses_argument_buffers ? 1u : 0u, h);
+	h = hash_murmur3_one_32(r_key.argument_buffer_count, h);
+	h = hash_murmur3_one_64(r_key.dynamic_buffer_mask, h);
+	r_key.cached_hash = hash_fmix32(h);
+	return true;
+}
+
+Error RenderingDeviceDriverMetal::shader_prewarm_container_async(const Ref<RenderingShaderContainer> &p_shader_container, bool p_wait_ready) {
 	if (archive_tearing_down.load(std::memory_order_acquire) || p_shader_container.is_null() || device == nullptr || device_properties == nullptr) {
-		return;
+		return ERR_UNAVAILABLE;
 	}
 	Ref<RenderingShaderContainerMetal> shader_container = p_shader_container;
 	if (shader_container.is_null() || shader_container->is_invalid()) {
-		return;
+		return ERR_INVALID_DATA;
 	}
 	using RSCM = RenderingShaderContainerMetal;
 	RSCM::HeaderData &mtl_reflection_data = shader_container->mtl_reflection_data;
 	Vector<RenderingShaderContainer::Shader> &shaders = shader_container->shaders;
 	Vector<RSCM::StageData> &mtl_shaders = shader_container->mtl_shaders;
 	if (!mtl_reflection_data.has_valid_profile() ||
+			(!device_properties->features.argument_buffers_supported() && mtl_reflection_data.uses_argument_buffers()) ||
+			device_properties->features.highestFamily < static_cast<MTL::GPUFamily>(mtl_reflection_data.profile.gpu) ||
 			device_properties->features.msl_max_version < mtl_reflection_data.msl_version ||
 			mtl_reflection_data.profile.platform != device_profile.platform ||
 			shaders.size() != mtl_shaders.size() || shaders.is_empty()) {
-		return;
+		return ERR_INVALID_DATA;
 	}
 	compute_archive_active_compiles.fetch_add(1, std::memory_order_acq_rel);
 	DEFER([this]() { compute_archive_active_compiles.fetch_sub(1, std::memory_order_release); });
@@ -1707,92 +1777,46 @@ void RenderingDeviceDriverMetal::shader_prewarm_container_async(const Ref<Render
 	for (uint32_t shader_index = 0; shader_index < shaders.size(); shader_index++) {
 		const RenderingShaderContainer::Shader &shader = shaders[shader_index];
 		const RSCM::StageData &shader_data = mtl_shaders[shader_index];
-		if (shader.shader_stage != RDD::ShaderStage::SHADER_STAGE_COMPUTE || shader_data.library_size > 0 || shader_data.source_size == 0) {
-			continue;
+		if (shader.shader_stage != RDD::ShaderStage::SHADER_STAGE_COMPUTE || shader_data.source_size == 0 || (shader_data.library_size && !p_wait_ready)) {
+			return ERR_INVALID_DATA;
 		}
 		if (shader_data.compile_path_version != 1 || shader_data.supports_fast_math > 1 || shader_data.is_position_invariant > 1) {
-			continue;
+			return ERR_INVALID_DATA;
 		}
 		const bool effective_disable = ShaderCompilePolicy::effective_disable(shader_container->get_compile_flags(), shader_data.supports_fast_math);
-		if (shader_data.effective_disable_fast_math != uint32_t(effective_disable)) {
-			continue;
+		const uint64_t payload_size = uint64_t(shader_data.source_size) + shader_data.library_size;
+		if (shader_data.effective_disable_fast_math != uint32_t(effective_disable) ||
+				payload_size != (shader.code_decompressed_size ? shader.code_decompressed_size : uint64_t(shader.code_compressed_bytes.size())) ||
+				(shader.code_compression_flags & ~uint32_t(RenderingShaderContainer::COMPRESSION_FLAG_ZSTD)) ||
+				(shader.code_compression_flags && !shader.code_decompressed_size) ||
+				(shader_data.library_size && (mtl_reflection_data.os_min_version.is_null() || mtl_reflection_data.os_min_version > device_properties->os_version))) {
+			return ERR_INVALID_DATA;
 		}
 		if (shader.code_decompressed_size > 0) {
 			decompressed_code.resize(shader.code_decompressed_size);
 			if (!shader_container->decompress_code(shader.code_compressed_bytes.ptr(), shader.code_compressed_bytes.size(), shader.code_compression_flags, decompressed_code.ptrw(), decompressed_code.size())) {
-				continue;
+				return ERR_INVALID_DATA;
 			}
 		} else {
 			decompressed_code = shader.code_compressed_bytes;
 		}
-		if (decompressed_code.size() < int64_t(shader_data.source_size)) {
-			continue;
-		}
 		SHA256Digest source_digest(reinterpret_cast<const char *>(decompressed_code.ptr()), shader_data.source_size);
 		if (memcmp(source_digest.data, shader_data.hash.data, sizeof(source_digest.data)) != 0) {
-			continue;
+			return ERR_INVALID_DATA;
 		}
 		ShaderCompilePolicy::LibraryKeyInput key_input;
-		key_input.compile_path_version = shader_data.compile_path_version;
-		key_input.stage = shader.shader_stage;
-		key_input.requested_flags = static_cast<uint32_t>(shader_container->get_compile_flags());
-		key_input.effective_disable = effective_disable;
-		key_input.msl_version = mtl_reflection_data.msl_version;
-		key_input.position_invariance = shader_data.is_position_invariant;
-		key_input.enable_logging = mtl_reflection_data.needs_debug_logging();
-		key_input.compiled_platform = uint32_t(mtl_reflection_data.profile.platform);
-		key_input.compiled_gpu_family = uint32_t(mtl_reflection_data.profile.gpu);
-		key_input.profile_min_os_version = mtl_reflection_data.profile.min_os_version;
-		key_input.binary_os_min_version = UINT32_MAX;
-		key_input.actual_platform = uint32_t(device_profile.platform);
-		key_input.actual_gpu_family = uint32_t(device_profile.gpu);
-		key_input.actual_os_version = device_properties->os_version;
-		key_input.origin = 0;
-		key_input.library_size = 0;
-		NS::SharedPtr<MTL::CompileOptions> options = make_shader_compile_options(
-				mtl_reflection_data.msl_version, mtl_reflection_data.needs_debug_logging(),
-				shader_data.is_position_invariant, effective_disable);
-#if __MAC_OS_X_VERSION_MAX_ALLOWED >= 150000 || __IPHONE_OS_VERSION_MAX_ALLOWED >= 180000 || __TV_OS_VERSION_MAX_ALLOWED >= 180000 || defined(VISIONOS_ENABLED)
-		if (__builtin_available(macOS 15.0, iOS 18.0, tvOS 18.0, visionOS 2.0, *)) {
-			if (options) {
-				key_input.math_floating_point_functions = uint32_t(options->mathFloatingPointFunctions());
-			}
-		}
-#endif
-		const PackedByteArray key_bytes = ShaderCompilePolicy::library_key_with_source(key_input, decompressed_code.ptr(), shader_data.source_size);
+		NS::SharedPtr<MTL::CompileOptions> options;
+		const PackedByteArray key_bytes = metal_library_key(shader_data, mtl_reflection_data, shader.shader_stage,
+				static_cast<uint32_t>(shader_container->get_compile_flags()), effective_disable, device_profile, device_properties, decompressed_code, key_input, options);
 		if (key_bytes.size() != 32) {
-			continue;
+			return ERR_INVALID_DATA;
 		}
 		const SHA256Digest library_key(reinterpret_cast<const char *>(key_bytes.ptr()));
-		if (p_wait_ready && _shader_load_strategy == ShaderLoadStrategy::LAZY) {
-			const ShaderReflection refl = shader_container->get_shader_reflection();
-			const RSCM::MetalShaderReflection mtl_refl = shader_container->get_metal_shader_reflection();
-			const bool uses_arg_bufs = mtl_reflection_data.uses_argument_buffers();
-			const uint32_t uniform_sets_count = mtl_refl.uniform_sets.size();
-			if (refl.specialization_constants.is_empty() && (!uses_arg_bufs || uniform_sets_count <= 64u) &&
-					uniform_sets_count <= refl.uniform_sets.size()) {
-				ComputePipelineCacheKey cache_key;
-				cache_key.library_key = library_key;
-				cache_key.uses_argument_buffers = uses_arg_bufs;
-				if (uses_arg_bufs) {
-					cache_key.argument_buffer_count = uniform_sets_count;
-					for (uint32_t si = 0; si < uniform_sets_count; ++si) {
-						const Vector<ShaderUniform> &refl_set = refl.uniform_sets.ptr()[si];
-						for (uint32_t ui = 0; ui < refl_set.size(); ++ui) {
-							const UniformType ut = refl_set.ptr()[ui].type;
-							if (ut == UNIFORM_TYPE_STORAGE_BUFFER_DYNAMIC || ut == UNIFORM_TYPE_UNIFORM_BUFFER_DYNAMIC) {
-								cache_key.dynamic_buffer_mask |= (uint64_t(1) << si);
-								break;
-							}
-						}
-					}
-				}
-				uint32_t h = hash_murmur3_buffer(cache_key.library_key.data, sizeof(cache_key.library_key.data));
-				h = hash_murmur3_one_32(cache_key.uses_argument_buffers ? 1u : 0u, h);
-				h = hash_murmur3_one_32(cache_key.argument_buffer_count, h);
-				h = hash_murmur3_one_64(cache_key.dynamic_buffer_mask, h);
-				cache_key.cached_hash = hash_fmix32(h);
-
+		if (p_wait_ready && (shader_data.library_size || _shader_load_strategy == ShaderLoadStrategy::LAZY)) {
+			ComputePipelineCacheKey cache_key;
+			if (_unspecialized_compute_key(shader_container, library_key, cache_key)) {
+				const bool uses_arg_bufs = cache_key.uses_argument_buffers;
+				const uint32_t uniform_sets_count = cache_key.argument_buffer_count;
 				bool already_cached = false;
 				{
 					MutexLock lock(pipeline_state_cache_mutex);
@@ -1807,9 +1831,19 @@ void RenderingDeviceDriverMetal::shader_prewarm_container_async(const Ref<Render
 
 				NS::SharedPtr<NS::AutoreleasePool> pso_pool = NS::TransferPtr(NS::AutoreleasePool::alloc()->init());
 				NS::Error *lib_err = nullptr;
-				NS::SharedPtr<NS::String> source_ns = NS::TransferPtr(
-						NS::String::alloc()->init((void *)decompressed_code.ptr(), shader_data.source_size, NS::UTF8StringEncoding));
-				NS::SharedPtr<MTL::Library> temp_lib = NS::TransferPtr(device->newLibrary(source_ns.get(), options.get(), &lib_err));
+				NS::SharedPtr<MTL::Library> temp_lib;
+				if (shader_data.library_size) {
+					dispatch_data_t binary = dispatch_data_create(decompressed_code.ptr() + shader_data.source_size, shader_data.library_size, dispatch_get_main_queue(), DISPATCH_DATA_DESTRUCTOR_DEFAULT);
+					temp_lib = NS::TransferPtr(device->newLibrary(binary, &lib_err));
+					dispatch_release(binary);
+					if (!temp_lib || lib_err) {
+						ERR_FAIL_V_MSG(ERR_CANT_CREATE, "Unable to load the Metal compute library during prewarm.");
+					}
+				} else {
+					NS::SharedPtr<NS::String> source_ns = NS::TransferPtr(
+							NS::String::alloc()->init((void *)decompressed_code.ptr(), shader_data.source_size, NS::UTF8StringEncoding));
+					temp_lib = NS::TransferPtr(device->newLibrary(source_ns.get(), options.get(), &lib_err));
+				}
 				if (temp_lib && lib_err == nullptr) {
 					NS::SharedPtr<MTL::Function> func = NS::TransferPtr(temp_lib->newFunction(MTLSTR("main0")));
 					if (func) {
@@ -1857,7 +1891,7 @@ void RenderingDeviceDriverMetal::shader_prewarm_container_async(const Ref<Render
 							desc->setBinaryArchives(archives.get());
 							{
 								std::shared_lock<std::shared_mutex> compute_read_lock(compute_archive_serialize_mutex);
-								if (compute_arc_loaded_from_disk) {
+								if (archive_fail_on_miss || compute_arc_loaded_from_disk) {
 									NS::Error *probe_err = nullptr;
 									state = NS::TransferPtr(device->newComputePipelineState(
 											desc.get(), MTL::PipelineOptionFailOnBinaryArchiveMiss, nullptr, &probe_err));
@@ -1871,7 +1905,7 @@ void RenderingDeviceDriverMetal::shader_prewarm_container_async(const Ref<Render
 											desc.get(), MTL::PipelineOptionNone, nullptr, &pso_err));
 								}
 							}
-							if (!state && pso_err == nullptr) {
+							if (!archive_fail_on_miss && !state && pso_err == nullptr) {
 								// Cold compile fallback runs unlocked so worker threads never form
 								// a reader-writer lock convoy against addComputePipelineFunctions.
 								desc->setBinaryArchives(nullptr);
@@ -1913,9 +1947,12 @@ void RenderingDeviceDriverMetal::shader_prewarm_container_async(const Ref<Render
 									}
 								}
 							}
-						} else {
+						} else if (!archive_fail_on_miss) {
 							state = NS::TransferPtr(device->newComputePipelineState(
 									desc.get(), MTL::PipelineOptionNone, nullptr, &pso_err));
+						}
+						if (archive_fail_on_miss && !state) {
+							ERR_FAIL_V_MSG(ERR_DOES_NOT_EXIST, "Metal compute prewarm failed to find a binary archive pipeline.");
 						}
 						if (pso_err == nullptr && state) {
 							MutexLock lock(pipeline_state_cache_mutex);
@@ -1964,12 +2001,16 @@ void RenderingDeviceDriverMetal::shader_prewarm_container_async(const Ref<Render
 				}
 			}
 		}
+		// A binary stage must never enter the compressed MSL compilation path.
+		if (shader_data.library_size) {
+			return ERR_UNAVAILABLE;
+		}
 		std::shared_ptr<MDLibrary> to_start;
 		LocalVector<std::shared_ptr<MDLibrary>> evicted;
 		{
 			MutexLock lock(_shader_cache_lock);
 			if (archive_tearing_down.load(std::memory_order_acquire)) {
-				return;
+				return ERR_UNAVAILABLE;
 			}
 			if (ShaderCacheEntry **p = _shader_cache.getptr(library_key); p != nullptr) {
 				if (std::shared_ptr<MDLibrary> existing = (*p)->library.lock()) {
@@ -2020,12 +2061,15 @@ void RenderingDeviceDriverMetal::shader_prewarm_container_async(const Ref<Render
 			if (p_wait_ready) {
 				// Running on a background worker thread: compile/wait here so
 				// Main/Render Thread compute_pipeline_create hits an already-loaded MTLLibrary.
-				(void)to_start->acquire_library();
+				if (!to_start->acquire_library()) {
+					return ERR_CANT_CREATE;
+				}
 			} else {
 				to_start->start_async_compile(_async_prewarm_group);
 			}
 		}
 	}
+	return OK;
 }
 
 bool RenderingDeviceDriverMetal::shader_prewarm_libraries_async(ShaderID p_shader) {
@@ -2105,6 +2149,8 @@ RDD::ShaderID RenderingDeviceDriverMetal::shader_create_from_container(const Ref
 
 	HashMap<RDD::ShaderStage, std::shared_ptr<MDLibrary>> libraries;
 
+	NS::SharedPtr<MTL::ComputePipelineState> prewarmed_state;
+	SHA256Digest prewarmed_key;
 	PipelineType pipeline_type = PIPELINE_TYPE_RASTERIZATION;
 	Vector<uint8_t> decompressed_code;
 	for (uint32_t shader_index = 0; shader_index < shaders.size(); shader_index++) {
@@ -2135,38 +2181,9 @@ RDD::ShaderID RenderingDeviceDriverMetal::shader_create_from_container(const Ref
 		SHA256Digest source_digest(reinterpret_cast<const char *>(decompressed_code.ptr()), shader_data.source_size);
 		ERR_FAIL_COND_V(memcmp(source_digest.data, shader_data.hash.data, sizeof(source_digest.data)) != 0, RDD::ShaderID());
 		ShaderCompilePolicy::LibraryKeyInput key_input;
-		key_input.compile_path_version = shader_data.compile_path_version;
-		key_input.stage = shader.shader_stage;
-		key_input.requested_flags = static_cast<uint32_t>(shader_container->get_compile_flags());
-		key_input.effective_disable = effective_disable;
-		key_input.msl_version = mtl_reflection_data.msl_version;
-		key_input.position_invariance = shader_data.is_position_invariant;
-		key_input.enable_logging = mtl_reflection_data.needs_debug_logging();
-		key_input.compiled_platform = uint32_t(mtl_reflection_data.profile.platform);
-		key_input.compiled_gpu_family = uint32_t(mtl_reflection_data.profile.gpu);
-		key_input.profile_min_os_version = mtl_reflection_data.profile.min_os_version;
-		key_input.binary_os_min_version = shader_data.library_size ? uint32_t(mtl_reflection_data.os_min_version) : UINT32_MAX;
-		key_input.actual_platform = uint32_t(device_profile.platform);
-		key_input.actual_gpu_family = uint32_t(device_profile.gpu);
-		key_input.actual_os_version = device_properties->os_version;
-		key_input.origin = shader_data.library_size ? 1 : 0;
-		key_input.library_size = shader_data.library_size;
-		if (shader_data.library_size) {
-			SHA256Digest metallib_digest(reinterpret_cast<const char *>(decompressed_code.ptr() + shader_data.source_size), shader_data.library_size);
-			memcpy(key_input.metallib_sha256, metallib_digest.data, sizeof(key_input.metallib_sha256));
-		}
 		NS::SharedPtr<MTL::CompileOptions> options;
-		if (!shader_data.library_size) {
-			options = make_shader_compile_options(mtl_reflection_data.msl_version, mtl_reflection_data.needs_debug_logging(), shader_data.is_position_invariant, effective_disable);
-		}
-#if __MAC_OS_X_VERSION_MAX_ALLOWED >= 150000 || __IPHONE_OS_VERSION_MAX_ALLOWED >= 180000 || __TV_OS_VERSION_MAX_ALLOWED >= 180000 || defined(VISIONOS_ENABLED)
-		if (__builtin_available(macOS 15.0, iOS 18.0, tvOS 18.0, visionOS 2.0, *)) {
-			if (options) {
-				key_input.math_floating_point_functions = uint32_t(options->mathFloatingPointFunctions());
-			}
-		}
-#endif
-		const PackedByteArray key_bytes = ShaderCompilePolicy::library_key_with_source(key_input, decompressed_code.ptr(), shader_data.source_size);
+		const PackedByteArray key_bytes = metal_library_key(shader_data, mtl_reflection_data, shader.shader_stage,
+				static_cast<uint32_t>(shader_container->get_compile_flags()), effective_disable, device_profile, device_properties, decompressed_code, key_input, options);
 		ERR_FAIL_COND_V(key_bytes.size() != 32, RDD::ShaderID());
 		const SHA256Digest library_key(reinterpret_cast<const char *>(key_bytes.ptr()));
 #ifdef TESTS_ENABLED
@@ -2187,6 +2204,18 @@ RDD::ShaderID RenderingDeviceDriverMetal::shader_create_from_container(const Ref
 			audit["container_size"] = shader_container->get_loaded_container_size();
 		}
 #endif
+		if (shader_data.library_size && shader.shader_stage == RDD::ShaderStage::SHADER_STAGE_COMPUTE) {
+			ComputePipelineCacheKey key;
+			if (_unspecialized_compute_key(shader_container, library_key, key)) {
+				MutexLock lock(pipeline_state_cache_mutex);
+				if (ComputePipelineCacheEntry *entry = compute_pso_cache.getptr(key)) {
+					entry->last_used_tick = ++compute_pso_cache_lru_clock;
+					prewarmed_state = entry->state;
+					prewarmed_key = library_key;
+					continue;
+				}
+			}
+		}
 		if (std::optional<std::shared_ptr<MDLibrary>> lib = shader_cache_get_library(library_key); lib) {
 #ifdef TESTS_ENABLED
 			audit["cache_hit"] = true;
@@ -2334,12 +2363,13 @@ RDD::ShaderID RenderingDeviceDriverMetal::shader_create_from_container(const Ref
 				shader_name,
 				uniform_sets,
 				mtl_reflection_data.uses_argument_buffers(),
-				libraries[RDD::ShaderStage::SHADER_STAGE_COMPUTE]);
+				prewarmed_state ? nullptr : libraries[RDD::ShaderStage::SHADER_STAGE_COMPUTE]);
 
 		cs->local = MTL::Size(refl.compute_local_size[0], refl.compute_local_size[1], refl.compute_local_size[2]);
 		cs->has_specialization_constants = !refl.specialization_constants.is_empty();
-		if (cs->kernel && cs->kernel->get_cache_key() != nullptr) {
-			cs->library_key = *cs->kernel->get_cache_key();
+		if (prewarmed_state || (cs->kernel && cs->kernel->get_cache_key() != nullptr)) {
+			cs->library_key = prewarmed_state ? prewarmed_key : *cs->kernel->get_cache_key();
+			cs->cached_unspecialized_pso = std::move(prewarmed_state);
 			cs->has_library_key = true;
 			MutexLock lock(pipeline_state_cache_mutex);
 			uint32_t &owners = compute_shader_owners_by_library[cs->library_key];
@@ -2954,21 +2984,7 @@ String RenderingDeviceDriverMetal::_pipeline_get_cache_path() const {
 			prune_da->list_dir_end();
 		}
 	}
-	String path = metal_dir.path_join(filename);
-	if (!FileAccess::exists(path)) {
-		String aot_dir = OS::get_singleton()->get_environment("ANGE_AOT_METAL_CACHE_DIR");
-		if (!aot_dir.is_empty()) {
-			String aot_path = aot_dir.path_join("metal").path_join(filename);
-			if (FileAccess::exists(aot_path)) {
-				Ref<DirAccess> da = DirAccess::create_for_path(metal_dir);
-				if (da.is_valid()) {
-					da->make_dir_recursive(metal_dir);
-					da->copy(aot_path, path);
-				}
-			}
-		}
-	}
-	return path;
+	return metal_dir.path_join(filename);
 }
 
 String RenderingDeviceDriverMetal::_pipeline_get_compute_cache_path() const {
@@ -2981,21 +2997,7 @@ String RenderingDeviceDriverMetal::_pipeline_get_compute_cache_path() const {
 	}
 	filename += ".cache";
 	String metal_dir = base_dir.path_join("metal");
-	String path = metal_dir.path_join(filename);
-	if (!FileAccess::exists(path)) {
-		String aot_dir = OS::get_singleton()->get_environment("ANGE_AOT_METAL_CACHE_DIR");
-		if (!aot_dir.is_empty()) {
-			String aot_path = aot_dir.path_join("metal").path_join(filename);
-			if (FileAccess::exists(aot_path)) {
-				Ref<DirAccess> da = DirAccess::create_for_path(metal_dir);
-				if (da.is_valid()) {
-					da->make_dir_recursive(metal_dir);
-					da->copy(aot_path, path);
-				}
-			}
-		}
-	}
-	return path;
+	return metal_dir.path_join(filename);
 }
 
 #if TARGET_OS_OSX
@@ -3253,6 +3255,50 @@ String metal_archive_layer_path(const String &p_base_path, uint32_t p_layer_inde
 
 } // namespace
 
+NS::SharedPtr<MTL::BinaryArchive> RenderingDeviceDriverMetal::_load_archive_layer(const String &p_user_path, const String &p_aot_dir, bool p_use_user_cache, uint64_t p_max_bytes) {
+	// Shipped layers use the same device/build fingerprint as user layers. Never
+	// copy them into a writable cache or purge them on an oversized entry.
+	const String shipped_path = p_aot_dir.is_empty() ? String() : p_aot_dir.path_join("metal").path_join(p_user_path.get_file());
+	const bool shipped = !shipped_path.is_empty() && FileAccess::exists(shipped_path);
+	if (!shipped && (!p_use_user_cache || !FileAccess::exists(p_user_path))) {
+		return nullptr;
+	}
+	const String &path = shipped ? shipped_path : p_user_path;
+	const int64_t size = FileAccess::get_size(path);
+	if (size >= 0 && static_cast<uint64_t>(size) > p_max_bytes) {
+		if (shipped) {
+			WARN_PRINT(vformat("Oversized shipped Metal binary archive '%s' (%s bytes).", path, size));
+			return nullptr;
+		}
+		WARN_PRINT(vformat("Purging oversized Metal binary archive '%s' (%s bytes).", path, size));
+		MutexLock global_disk_lock(get_global_archive_disk_flush_mutex());
+		MutexLock disk_flush_lock(archive_disk_flush_mutex);
+		DirAccess::remove_absolute(path);
+		const String instance_tmp_path = _make_archive_temp_path(path);
+		if (FileAccess::exists(instance_tmp_path)) {
+			DirAccess::remove_absolute(instance_tmp_path);
+		}
+		const String legacy_tmp_path = path + ".tmp";
+		if (FileAccess::exists(legacy_tmp_path)) {
+			DirAccess::remove_absolute(legacy_tmp_path);
+		}
+		return nullptr;
+	}
+	NS::SharedPtr<MTL::BinaryArchiveDescriptor> desc = NS::TransferPtr(MTL::BinaryArchiveDescriptor::alloc()->init());
+	desc->setUrl(NS::URL::fileURLWithPath(conv::to_nsstring(path)));
+	NS::Error *error = nullptr;
+	NS::SharedPtr<MTL::BinaryArchive> layer = NS::TransferPtr(device->newBinaryArchive(desc.get(), &error));
+	if (error || !layer) {
+		if (shipped) {
+			WARN_PRINT(vformat("Metal could not load shipped binary archive '%s'.", path));
+		} else {
+			print_verbose(vformat("Metal binary archive load missed (%s); ignoring stale cache.", path));
+		}
+		return nullptr;
+	}
+	return layer;
+}
+
 NS::SharedPtr<MTL::BinaryArchive> RenderingDeviceDriverMetal::_acquire_pipeline_archive() {
 	if (pipeline_cache_mode == PipelineCacheMode::DISABLED || archive_tearing_down.load(std::memory_order_acquire) || device == nullptr) {
 		return nullptr;
@@ -3290,46 +3336,15 @@ NS::SharedPtr<MTL::BinaryArchive> RenderingDeviceDriverMetal::_acquire_pipeline_
 	String cache_path = _pipeline_get_cache_path();
 	DirAccess::make_dir_recursive_absolute(cache_path.get_base_dir());
 
-	auto load_readonly_archive = [&](const String &p_path) -> NS::SharedPtr<MTL::BinaryArchive> {
-		if (!FileAccess::exists(p_path)) {
-			return nullptr;
-		}
-		const int64_t cache_size = FileAccess::get_size(p_path);
-		if (_is_archive_cap_enforced() && cache_size >= 0 && static_cast<uint64_t>(cache_size) > archive_max_bytes) {
-			WARN_PRINT(vformat("Metal binary archive '%s' is %.1f MiB (exceeds %s MiB cap); purging oversized cache.",
-					p_path, cache_size / (1024.0 * 1024.0), String::num_uint64(archive_max_bytes / (1024ull * 1024ull))));
-			MutexLock global_disk_lock(get_global_archive_disk_flush_mutex());
-			MutexLock disk_flush_lock(archive_disk_flush_mutex);
-			DirAccess::remove_absolute(p_path);
-			const String instance_tmp_path = _make_archive_temp_path(p_path);
-			if (FileAccess::exists(instance_tmp_path)) {
-				DirAccess::remove_absolute(instance_tmp_path);
-			}
-			const String legacy_tmp_path = p_path + ".tmp";
-			if (FileAccess::exists(legacy_tmp_path)) {
-				DirAccess::remove_absolute(legacy_tmp_path);
-			}
-			return nullptr;
-		}
-		NS::SharedPtr<MTL::BinaryArchiveDescriptor> d = NS::TransferPtr(MTL::BinaryArchiveDescriptor::alloc()->init());
-		CharString path_utf8 = p_path.utf8();
-		NS::String *ns_path = NS::String::string(path_utf8.get_data(), NS::UTF8StringEncoding);
-		d->setUrl(NS::URL::fileURLWithPath(ns_path));
-		NS::Error *err = nullptr;
-		NS::SharedPtr<MTL::BinaryArchive> res = NS::TransferPtr(device->newBinaryArchive(d.get(), &err));
-		if (res && err == nullptr) {
-			return res;
-		}
-		print_verbose(vformat("Metal binary archive load missed (%s); ignoring stale cache.", p_path));
-		return nullptr;
-	};
+	const String aot_dir = OS::get_singleton()->get_environment("ANGE_AOT_METAL_CACHE_DIR");
+	const uint64_t max_bytes = _is_archive_cap_enforced() ? archive_max_bytes : UINT64_MAX;
 
 	NS::SharedPtr<MTL::BinaryArchive> loaded_layers[MAX_READONLY_ARCHIVE_LAYERS];
 	uint32_t loaded_layer_count = 0;
 	uint32_t write_idx = MAX_READONLY_ARCHIVE_LAYERS - 1u;
 	bool found_free_slot = false;
 	for (uint32_t li = 0; li < MAX_READONLY_ARCHIVE_LAYERS; ++li) {
-		NS::SharedPtr<MTL::BinaryArchive> layer = load_readonly_archive(metal_archive_layer_path(cache_path, li));
+		NS::SharedPtr<MTL::BinaryArchive> layer = _load_archive_layer(metal_archive_layer_path(cache_path, li), aot_dir, true, max_bytes);
 		if (layer) {
 			loaded_layers[loaded_layer_count++] = std::move(layer);
 		} else if (!found_free_slot) {
@@ -3692,46 +3707,15 @@ NS::SharedPtr<MTL::BinaryArchive> RenderingDeviceDriverMetal::_ensure_compute_ar
 	uint32_t write_idx = 0;
 	bool loaded_from_disk = false;
 
-	if (use_disk && OS::get_singleton() != nullptr) {
-		String cache_path = _pipeline_get_compute_cache_path();
-		auto load_readonly_compute = [&](const String &p_path) -> NS::SharedPtr<MTL::BinaryArchive> {
-			if (!FileAccess::exists(p_path)) {
-				return nullptr;
-			}
-			Ref<FileAccess> existing = FileAccess::open(p_path, FileAccess::READ);
-			if (existing.is_valid() && static_cast<uint64_t>(existing->get_length()) > compute_archive_max_disk_bytes) {
-				WARN_PRINT(vformat("Metal compute binary archive '%s' is %.1f MiB (exceeds %s bytes cap); purging oversized cache.",
-						p_path, existing->get_length() / (1024.0 * 1024.0), String::num_uint64(compute_archive_max_disk_bytes)));
-				existing.unref();
-				MutexLock global_disk_lock(get_global_archive_disk_flush_mutex());
-				MutexLock disk_flush_lock(archive_disk_flush_mutex);
-				DirAccess::remove_absolute(p_path);
-				const String instance_tmp_path = _make_archive_temp_path(p_path);
-				if (FileAccess::exists(instance_tmp_path)) {
-					DirAccess::remove_absolute(instance_tmp_path);
-				}
-				const String legacy_tmp_path = p_path + ".tmp";
-				if (FileAccess::exists(legacy_tmp_path)) {
-					DirAccess::remove_absolute(legacy_tmp_path);
-				}
-				return nullptr;
-			}
-			existing.unref();
-			NS::SharedPtr<MTL::BinaryArchiveDescriptor> d = NS::TransferPtr(MTL::BinaryArchiveDescriptor::alloc()->init());
-			CharString path_utf8 = p_path.utf8();
-			NS::String *ns_path = NS::String::string(path_utf8.get_data(), NS::UTF8StringEncoding);
-			d->setUrl(NS::URL::fileURLWithPath(ns_path));
-			NS::Error *err = nullptr;
-			NS::SharedPtr<MTL::BinaryArchive> res = NS::TransferPtr(device->newBinaryArchive(d.get(), &err));
-			if (res && err == nullptr) {
-				return res;
-			}
-			return nullptr;
-		};
+	// Local RenderingDevices have no writable pipeline cache, but they consume
+	// the same offline compute pipelines as the main device.
+	const String aot_dir = OS::get_singleton() ? OS::get_singleton()->get_environment("ANGE_AOT_METAL_CACHE_DIR") : String();
+	if ((use_disk && OS::get_singleton()) || !aot_dir.is_empty()) {
+		const String cache_path = _pipeline_get_compute_cache_path();
 		write_idx = MAX_READONLY_ARCHIVE_LAYERS - 1u;
 		bool found_free_slot = false;
 		for (uint32_t li = 0; li < MAX_READONLY_ARCHIVE_LAYERS; ++li) {
-			NS::SharedPtr<MTL::BinaryArchive> layer = load_readonly_compute(metal_archive_layer_path(cache_path, li));
+			NS::SharedPtr<MTL::BinaryArchive> layer = _load_archive_layer(metal_archive_layer_path(cache_path, li), aot_dir, use_disk, compute_archive_max_disk_bytes);
 			if (layer) {
 				loaded_layers[loaded_layer_count++] = std::move(layer);
 			} else if (!found_free_slot) {
@@ -4181,46 +4165,15 @@ bool RenderingDeviceDriverMetal::pipeline_cache_create(const Vector<uint8_t> &p_
 	String cache_path = _pipeline_get_cache_path();
 	DirAccess::make_dir_recursive_absolute(cache_path.get_base_dir());
 
-	auto load_readonly_archive = [&](const String &p_path) -> NS::SharedPtr<MTL::BinaryArchive> {
-		if (!FileAccess::exists(p_path)) {
-			return nullptr;
-		}
-		const int64_t cache_size = FileAccess::get_size(p_path);
-		if (_is_archive_cap_enforced() && cache_size >= 0 && static_cast<uint64_t>(cache_size) > archive_max_bytes) {
-			WARN_PRINT(vformat("Metal binary archive '%s' is %.1f MiB (exceeds %s MiB cap); purging oversized cache.",
-					p_path, cache_size / (1024.0 * 1024.0), String::num_uint64(archive_max_bytes / (1024ull * 1024ull))));
-			MutexLock global_disk_lock(get_global_archive_disk_flush_mutex());
-			MutexLock disk_flush_lock(archive_disk_flush_mutex);
-			DirAccess::remove_absolute(p_path);
-			const String instance_tmp_path = _make_archive_temp_path(p_path);
-			if (FileAccess::exists(instance_tmp_path)) {
-				DirAccess::remove_absolute(instance_tmp_path);
-			}
-			const String legacy_tmp_path = p_path + ".tmp";
-			if (FileAccess::exists(legacy_tmp_path)) {
-				DirAccess::remove_absolute(legacy_tmp_path);
-			}
-			return nullptr;
-		}
-		NS::SharedPtr<MTL::BinaryArchiveDescriptor> d = NS::TransferPtr(MTL::BinaryArchiveDescriptor::alloc()->init());
-		CharString path_utf8 = p_path.utf8();
-		NS::String *ns_path = NS::String::string(path_utf8.get_data(), NS::UTF8StringEncoding);
-		d->setUrl(NS::URL::fileURLWithPath(ns_path));
-		NS::Error *err = nullptr;
-		NS::SharedPtr<MTL::BinaryArchive> res = NS::TransferPtr(device->newBinaryArchive(d.get(), &err));
-		if (res && err == nullptr) {
-			return res;
-		}
-		print_verbose(vformat("Metal binary archive load missed (%s); ignoring stale cache.", p_path));
-		return nullptr;
-	};
+	const String aot_dir = OS::get_singleton()->get_environment("ANGE_AOT_METAL_CACHE_DIR");
+	const uint64_t max_bytes = _is_archive_cap_enforced() ? archive_max_bytes : UINT64_MAX;
 
 	NS::SharedPtr<MTL::BinaryArchive> loaded_layers[MAX_READONLY_ARCHIVE_LAYERS];
 	uint32_t loaded_layer_count = 0;
 	uint32_t write_idx = MAX_READONLY_ARCHIVE_LAYERS - 1u;
 	bool found_free_slot = false;
 	for (uint32_t li = 0; li < MAX_READONLY_ARCHIVE_LAYERS; ++li) {
-		NS::SharedPtr<MTL::BinaryArchive> layer = load_readonly_archive(metal_archive_layer_path(cache_path, li));
+		NS::SharedPtr<MTL::BinaryArchive> layer = _load_archive_layer(metal_archive_layer_path(cache_path, li), aot_dir, true, max_bytes);
 		if (layer) {
 			loaded_layers[loaded_layer_count++] = std::move(layer);
 		} else if (!found_free_slot) {
@@ -5509,10 +5462,12 @@ RDD::PipelineID RenderingDeviceDriverMetal::render_pipeline_create(
 			}
 			if (!pipeline->state) {
 				pipeline->state = NS::TransferPtr(device->newRenderPipelineState(desc.get(), options, nullptr, &error));
+				arc_probed_hit = archive_fail_on_miss && error == nullptr && pipeline->state;
 			}
 		}
 		if (error == nullptr && pipeline->state && !arc_probed_hit &&
-				desc->fragmentFunction() != nullptr && desc->isRasterizationEnabled() && has_color_attachment &&
+				desc->fragmentFunction() != nullptr && desc->isRasterizationEnabled() &&
+				has_color_attachment &&
 				_can_add_to_pipeline_archive(arc, false)) {
 			std::unique_lock<std::shared_mutex> write_lock(archive_serialize_mutex);
 			if (_can_add_to_pipeline_archive(arc, false)) {
@@ -5529,6 +5484,9 @@ RDD::PipelineID RenderingDeviceDriverMetal::render_pipeline_create(
 			}
 		}
 	} else {
+		if (archive_fail_on_miss) {
+			ERR_FAIL_V_MSG(PipelineID(), "Missing Metal render pipeline archive.");
+		}
 		pipeline->state = NS::TransferPtr(device->newRenderPipelineState(desc.get(), options, nullptr, &error));
 	}
 	pipeline->shader = shader;
@@ -5822,6 +5780,7 @@ RDD::PipelineID RenderingDeviceDriverMetal::compute_pipeline_create(ShaderID p_s
 			}
 			if (!state) {
 				state = NS::TransferPtr(device->newComputePipelineState(desc.get(), options, nullptr, &error));
+				compute_arc_probed_hit = archive_fail_on_miss && error == nullptr && state;
 			}
 		}
 
@@ -5879,6 +5838,9 @@ RDD::PipelineID RenderingDeviceDriverMetal::compute_pipeline_create(ShaderID p_s
 			}
 		}
 	} else {
+		if (archive_fail_on_miss) {
+			ERR_FAIL_V_MSG(PipelineID(), "Missing Metal compute pipeline archive.");
+		}
 		state = NS::TransferPtr(device->newComputePipelineState(desc.get(), options, nullptr, &error));
 	}
 	ERR_FAIL_COND_V_MSG(error != nullptr, PipelineID(), String("error creating pipeline: ") + error->localizedDescription()->utf8String());
@@ -7019,7 +6981,9 @@ Error RenderingDeviceDriverMetal::_initialize(uint32_t p_device_index, uint32_t 
 	pixel_formats = memnew(PixelFormats(device, device_properties->features));
 	device_profile = device_profile_from_properties(device_properties);
 	resource_cache = std::make_unique<MDResourceCache>(device, *pixel_formats, device_properties->limits.maxPerStageBufferCount);
-	shader_container_format = memnew(RenderingShaderContainerFormatMetal(&device_profile));
+	// Only the offline cache producer invokes the export toolchain.
+	const bool bake = OS::get_singleton()->get_environment("ANGE_MTL_PIPELINE_CACHE") == "bake";
+	shader_container_format = memnew(RenderingShaderContainerFormatMetal(&device_profile, bake));
 
 	_check_capabilities();
 

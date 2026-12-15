@@ -29,6 +29,7 @@
 /**************************************************************************/
 
 #include "core/extension/gdextension.h"
+#include "core/extension/gdextension_camera_ready.h"
 #include "core/extension/gdextension_external_output_interface.h"
 #include "core/extension/gdextension_production_request.h"
 
@@ -876,6 +877,8 @@ void register_production_interfaces() {
 	GDExtension::register_interface_function("ange_poll_completed_production_frames_v1", reinterpret_cast<GDExtensionInterfaceFunctionPtr>(&ange_poll_completed_production_frames_v1));
 	GDExtension::register_interface_function("ange_flush_command_queue_v1", reinterpret_cast<GDExtensionInterfaceFunctionPtr>(&ange_flush_command_queue_v1));
 	GDExtension::register_interface_function("ange_pump_compute_frame_v1", reinterpret_cast<GDExtensionInterfaceFunctionPtr>(&ange_pump_compute_frame_v1));
+	static_assert(std::is_same_v<decltype(&ange_invoke_frame_start_camera_v1), int32_t (*)(uint64_t, uint64_t)>);
+	GDExtension::register_interface_function("ange_invoke_frame_start_camera_v1", reinterpret_cast<GDExtensionInterfaceFunctionPtr>(&ange_invoke_frame_start_camera_v1));
 	GDExtension::register_interface_function("ange_production_prepare_batch_v1", reinterpret_cast<GDExtensionInterfaceFunctionPtr>(&ange_production_prepare_batch_v1));
 	GDExtension::register_interface_function("ange_production_append_phase_separated_v1", reinterpret_cast<GDExtensionInterfaceFunctionPtr>(&ange_production_append_phase_separated_v1));
 	GDExtension::register_interface_function("ange_production_copy_readbacks_batch_v1", reinterpret_cast<GDExtensionInterfaceFunctionPtr>(&ange_production_copy_readbacks_batch_v1));

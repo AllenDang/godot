@@ -66,4 +66,7 @@ public:
 	Error get_last_error() const { return last_error; }
 	bool is_closed() const { return closed; }
 };
+
+// Track 3A-2: Optional C-ABI proc for Frame-Start Direct Camera Injection during frame_pre_draw.
+int32_t ange_invoke_frame_start_camera_v1(uint64_t p_viewport_rid, uint64_t p_camera_rid);
 } // namespace GDExtensionDeviceExit

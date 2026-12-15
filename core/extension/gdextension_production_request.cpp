@@ -3870,8 +3870,8 @@ Error Registry::production_poll_native_locked(ProductionRequest &r, RDD &driver,
 	return OK;
 }
 
-void Registry::production_observe_completed_frames_rt(RenderingDevice &p_rd, bool p_allow_pure_compute_wait, bool p_advance_idle_ttl) {
-	production_persistent_sets_reap_and_retire_rt(&p_rd, false, p_advance_idle_ttl && !p_allow_pure_compute_wait);
+void Registry::production_observe_completed_frames_rt(RenderingDevice &p_rd, ProductionObservation p_observation) {
+	production_persistent_sets_reap_and_retire_rt(&p_rd, false, p_observation == ProductionObservation::FRAME);
 	if (!p_rd.driver || p_rd.native_disposal_active || p_rd.frame_wait_draining || p_rd.render_thread_id != Thread::get_caller_id()) {
 		return;
 	}
@@ -3915,7 +3915,7 @@ void Registry::production_observe_completed_frames_rt(RenderingDevice &p_rd, boo
 			// Fast non-blocking pre-check: if this slot's GPU fence has not yet signaled
 			// (e.g. a pure-compute frame just submitted microseconds ago), skip the
 			// Registry lock + 500-readback scan + _stall_for_frame(f, true) roundtrip.
-			if (!p_allow_pure_compute_wait) {
+			if (p_observation != ProductionObservation::COMPUTE_PUMP) {
 				const uint64_t sub_serial = slot.chain_reports[slot.chain_reports.size() - 1].submission_serial;
 				const auto poll = p_rd.driver->fence_poll(slot.fence, sub_serial);
 				if (!poll.native_error && !poll.matches(sub_serial)) {
@@ -3998,7 +3998,7 @@ void Registry::production_observe_completed_frames_rt(RenderingDevice &p_rd, boo
 						}
 					}
 				}
-				if (stall_err == ERR_BUSY && p_allow_pure_compute_wait &&
+				if (stall_err == ERR_BUSY && p_observation == ProductionObservation::COMPUTE_PUMP &&
 						!slot_presented &&
 						!slot.download_buffer_get_data_requests.is_empty() && p_rd.frames.size() >= 3 &&
 						p_rd.has_presented_frame && slot.swap_chains_to_present.is_empty() &&

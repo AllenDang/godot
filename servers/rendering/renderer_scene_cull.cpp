@@ -37,9 +37,13 @@
 #include "core/object/worker_thread_pool.h"
 #include "servers/rendering/renderer_rd/storage_rd/particles_storage.h"
 #include "servers/rendering/renderer_viewport.h"
+#include "servers/rendering/rendering_device.h"
 #include "servers/rendering/rendering_light_culler.h"
 #include "servers/rendering/rendering_server.h"
 #include "servers/rendering/rendering_server_default.h"
+
+#include <cstdlib>
+#include <cstring>
 
 #ifndef XR_DISABLED
 #include "servers/xr/xr_interface.h"
@@ -283,6 +287,46 @@ bool RendererSceneCull::instance_particle_output_cull_window_matches(RID p_insta
 		}
 	}
 	return false;
+}
+
+Error RendererSceneCull::instance_rebind_frame_start_particle_output_cull(RID p_instance, RID p_particles, RID p_scenario, uint64_t p_generation,
+		uint64_t p_expected_version, const Transform3D &p_expected_host, const AABB &p_expected_local, const AABB &p_expected_world) {
+	auto *scope = native_output_cull_scope;
+	if (!scope || !scope->active || !scope->preparing || scope->capture.is_null() ||
+			!RenderingServer::get_singleton() || !RenderingServer::get_singleton()->is_on_render_thread()) {
+		return ERR_UNAUTHORIZED;
+	}
+	if (!p_generation || !p_expected_version || !p_scenario.is_valid() || !p_expected_host.is_finite()) {
+		return ERR_INVALID_PARAMETER;
+	}
+	NativeParticleSceneFacts actual;
+	const Error observed = instance_get_committed_particle_scene_facts(p_instance, p_particles, actual);
+	if (observed != OK) {
+		return observed;
+	}
+	if (actual.scenario != p_scenario || actual.version != p_expected_version ||
+			actual.transform != p_expected_host || actual.local_aabb != p_expected_local || actual.world_aabb != p_expected_world) {
+		return ERR_INVALID_DATA;
+	}
+	Instance *instance = instance_owner.get_or_null(p_instance);
+	if (!instance) {
+		return ERR_DOES_NOT_EXIST;
+	}
+	if (instance->native_output_cull_window) {
+		for (auto *ancestor = scope; ancestor; ancestor = ancestor->previous) {
+			if (ancestor == instance->native_output_cull_window &&
+					instance->native_output_cull_generation == p_generation &&
+					instance->native_output_cull_version == actual.version) {
+				return OK;
+			}
+		}
+		return ERR_BUSY;
+	}
+	instance->native_output_cull_window = scope;
+	instance->native_output_cull_generation = p_generation;
+	instance->native_output_cull_version = actual.version;
+	scope->instances.add(&instance->native_output_cull_item);
+	return OK;
 }
 
 Error RendererSceneCull::instance_commit_particle_output_cull(RID p_instance, RID p_particles, RID p_scenario, uint64_t p_generation,
@@ -3125,11 +3169,22 @@ bool RendererSceneCull::_light_instance_update_shadow(Instance *p_instance, cons
 	return animated_material_found;
 }
 
-void RendererSceneCull::render_camera(const Ref<RenderSceneBuffers> &p_render_buffers, RID p_camera, RID p_scenario, RID p_viewport, Size2 p_viewport_size, uint32_t p_jitter_phase_count, float p_screen_mesh_lod_threshold, RID p_shadow_atlas, Ref<XRInterface> &p_xr_interface, float p_window_output_max_value, RenderingServerTypes::RenderInfo *r_render_info) {
-#ifndef _3D_DISABLED
+static bool _is_frame_start_camera_disabled_by_env() {
+	const char *env = std::getenv("ANGE_DISABLE_FRAME_START_CAMERA");
+	return env != nullptr && env[0] != '\0' && std::strcmp(env, "0") != 0 &&
+			std::strcmp(env, "false") != 0 && std::strcmp(env, "FALSE") != 0;
+}
 
-	Camera *camera = camera_owner.get_or_null(p_camera);
-	ERR_FAIL_NULL(camera);
+bool RendererSceneCull::build_viewport_camera_data(const Ref<RenderSceneBuffers> &p_render_buffers, RID p_camera, Size2 p_viewport_size, uint32_t p_jitter_phase_count, RendererSceneRender::CameraData &r_camera_data, uint64_t p_frame_number) const {
+#ifndef _3D_DISABLED
+	const Camera *camera = camera_owner.get_or_null(p_camera);
+	if (!camera || p_viewport_size.width <= 0.0f || p_viewport_size.height <= 0.0f) {
+		return false;
+	}
+
+	const uint64_t frame_number = (p_frame_number == UINT64_MAX)
+			? (RSG::rasterizer ? RSG::rasterizer->get_frame_number() : 0)
+			: p_frame_number;
 
 	Vector2 jitter;
 	float taa_frame_count = 0.0f;
@@ -3145,53 +3200,141 @@ void RendererSceneCull::render_camera(const Ref<RenderSceneBuffers> &p_render_bu
 			}
 		}
 
-		jitter = camera_jitter_array[RSG::rasterizer->get_frame_number() % p_jitter_phase_count] / p_viewport_size;
-		taa_frame_count = float(RSG::rasterizer->get_frame_number() % p_jitter_phase_count);
+		jitter = camera_jitter_array[frame_number % p_jitter_phase_count] / p_viewport_size;
+		taa_frame_count = float(frame_number % p_jitter_phase_count);
 	}
+
+	Transform3D transform = camera->transform;
+	Projection projection;
+	bool vaspect = camera->vaspect;
+	bool is_orthogonal = false;
+
+	switch (camera->type) {
+		case Camera::ORTHOGONAL: {
+			projection.set_orthogonal(
+					camera->size,
+					p_viewport_size.width / (float)p_viewport_size.height,
+					camera->znear,
+					camera->zfar,
+					camera->vaspect);
+			is_orthogonal = true;
+		} break;
+		case Camera::PERSPECTIVE: {
+			projection.set_perspective(
+					camera->fov,
+					p_viewport_size.width / (float)p_viewport_size.height,
+					camera->znear,
+					camera->zfar,
+					camera->vaspect);
+		} break;
+		case Camera::FRUSTUM: {
+			projection.set_frustum(
+					camera->size,
+					p_viewport_size.width / (float)p_viewport_size.height,
+					camera->offset,
+					camera->znear,
+					camera->zfar,
+					camera->vaspect);
+		} break;
+	}
+
+	r_camera_data.set_camera(transform, projection, is_orthogonal, vaspect, jitter, taa_frame_count, camera->visible_layers);
+
+	if (p_render_buffers.is_null() || !transform.is_finite()) {
+		return false;
+	}
+	const Vector3 forward_col = transform.basis.get_column(2);
+	const real_t forward_len_sq = forward_col.length_squared();
+	if (!forward_col.is_finite() || !Math::is_finite(forward_len_sq) || forward_len_sq <= 0) {
+		return false;
+	}
+	for (int col = 0; col < 4; ++col) {
+		for (int row = 0; row < 4; ++row) {
+			if (!Math::is_finite(projection.columns[col][row])) {
+				return false;
+			}
+		}
+	}
+	return true;
+#else
+	return false;
+#endif
+}
+
+Error RendererSceneCull::publish_and_invoke_frame_start_camera(RID p_viewport, RID p_camera) {
+#ifndef _3D_DISABLED
+	if (_is_frame_start_camera_disabled_by_env()) {
+		return ERR_UNAVAILABLE;
+	}
+	RenderingDevice *rd = RenderingDevice::get_singleton();
+	if (!rd || !rd->native_immutable_is_render_thread() || !rd->native_renderer_recording_window_available(false)) {
+		return ERR_UNAVAILABLE;
+	}
+	if (native_output_cull_scope != nullptr || !RSG::viewport || !RSG::viewport->is_frame_pre_draw_active()) {
+		return ERR_UNAVAILABLE;
+	}
+	if (!p_viewport.is_valid() || !p_camera.is_valid() || !is_camera(p_camera)) {
+		return ERR_UNAVAILABLE;
+	}
+	Ref<RenderSceneBuffers> render_buffers;
+	Size2 internal_size;
+	uint32_t jitter_phase_count = 0;
+	if (!RSG::viewport->viewport_prepare_frame_start_camera_target(p_viewport, p_camera, render_buffers, internal_size, jitter_phase_count)) {
+		return ERR_UNAVAILABLE;
+	}
+	RendererSceneRender::CameraData camera_data;
+	const uint64_t next_frame_number = RSG::rasterizer ? (RSG::rasterizer->get_frame_number() + 1) : 0;
+	if (!build_viewport_camera_data(render_buffers, p_camera, internal_size, jitter_phase_count, camera_data, next_frame_number)) {
+		return ERR_UNAVAILABLE;
+	}
+	// Commit any newly-created or transform-updated particle instances and dirty
+	// resources so pre-cull observes up-to-date native scene facts on Frame 0.
+	update_dirty_instances();
+	Ref<RendererViewport::Viewport::CameraCapture> capture;
+	if (!RSG::viewport->viewport_ensure_frame_start_camera_capture(p_viewport, p_camera, camera_data, capture) || capture.is_null()) {
+		return ERR_UNAVAILABLE;
+	}
+	{
+		NativeOutputCullScope native_cull_window(*this, capture);
+		RSG::viewport->viewport_invoke_native_camera_subscribers(capture);
+	}
+	RSG::viewport->viewport_notify_camera_source_retained(p_viewport, capture);
+	RSG::viewport->drain_camera_source_observers();
+	return OK;
+#else
+	return ERR_UNAVAILABLE;
+#endif
+}
+
+void RendererSceneCull::render_camera(const Ref<RenderSceneBuffers> &p_render_buffers, RID p_camera, RID p_scenario, RID p_viewport, Size2 p_viewport_size, uint32_t p_jitter_phase_count, float p_screen_mesh_lod_threshold, RID p_shadow_atlas, Ref<XRInterface> &p_xr_interface, float p_window_output_max_value, RenderingServerTypes::RenderInfo *r_render_info) {
+#ifndef _3D_DISABLED
+
+	Camera *camera = camera_owner.get_or_null(p_camera);
+	ERR_FAIL_NULL(camera);
 
 	RendererSceneRender::CameraData camera_data;
 
 	// Setup Camera(s)
 	if (p_xr_interface.is_null()) {
 		// Normal camera
-		Transform3D transform = camera->transform;
-		Projection projection;
-		bool vaspect = camera->vaspect;
-		bool is_orthogonal = false;
-
-		switch (camera->type) {
-			case Camera::ORTHOGONAL: {
-				projection.set_orthogonal(
-						camera->size,
-						p_viewport_size.width / (float)p_viewport_size.height,
-						camera->znear,
-						camera->zfar,
-						camera->vaspect);
-				is_orthogonal = true;
-			} break;
-			case Camera::PERSPECTIVE: {
-				projection.set_perspective(
-						camera->fov,
-						p_viewport_size.width / (float)p_viewport_size.height,
-						camera->znear,
-						camera->zfar,
-						camera->vaspect);
-
-			} break;
-			case Camera::FRUSTUM: {
-				projection.set_frustum(
-						camera->size,
-						p_viewport_size.width / (float)p_viewport_size.height,
-						camera->offset,
-						camera->znear,
-						camera->zfar,
-						camera->vaspect);
-			} break;
-		}
-
-		camera_data.set_camera(transform, projection, is_orthogonal, vaspect, jitter, taa_frame_count, camera->visible_layers);
+		(void)build_viewport_camera_data(p_render_buffers, p_camera, p_viewport_size, p_jitter_phase_count, camera_data);
 #ifndef XR_DISABLED
 	} else {
+		Vector2 jitter;
+		if (p_jitter_phase_count > 0) {
+			uint32_t current_jitter_count = camera_jitter_array.size();
+			if (p_jitter_phase_count != current_jitter_count) {
+				// Resize the jitter array and fill it with the pre-computed Halton sequence.
+				camera_jitter_array.resize(p_jitter_phase_count);
+
+				for (uint32_t i = current_jitter_count; i < p_jitter_phase_count; i++) {
+					camera_jitter_array[i].x = get_halton_value(i, 2);
+					camera_jitter_array[i].y = get_halton_value(i, 3);
+				}
+			}
+
+			jitter = camera_jitter_array[RSG::rasterizer->get_frame_number() % p_jitter_phase_count] / p_viewport_size;
+		}
 		XRServer *xr_server = XRServer::get_singleton();
 
 		// Setup our camera for our XR interface.
@@ -3234,12 +3377,16 @@ void RendererSceneCull::render_camera(const Ref<RenderSceneBuffers> &p_render_bu
 	// Freeze the token only after CameraData is fully constructed. This keeps
 	// failed/unsupported camera setup from consuming a source ordinal.
 	if (p_viewport.is_valid() && RSG::viewport) {
-		camera_data.source_viewport = p_viewport;
-		const auto token = RSG::viewport->viewport_begin_camera_capture(p_viewport, camera_data, p_camera, p_render_buffers);
-		if (!token.is_valid()) {
-			camera_data.source_viewport = RID();
-		} else {
-			RSG::viewport->viewport_get_camera_capture_ref(p_viewport, token, native_cull_capture);
+		const bool reused = p_xr_interface.is_null() &&
+				RSG::viewport->viewport_try_reuse_frame_start_camera_capture(p_viewport, p_camera, p_render_buffers, camera_data, native_cull_capture);
+		if (!reused) {
+			camera_data.source_viewport = p_viewport;
+			const auto token = RSG::viewport->viewport_begin_camera_capture(p_viewport, camera_data, p_camera, p_render_buffers);
+			if (!token.is_valid()) {
+				camera_data.source_viewport = RID();
+			} else {
+				RSG::viewport->viewport_get_camera_capture_ref(p_viewport, token, native_cull_capture);
+			}
 		}
 	}
 

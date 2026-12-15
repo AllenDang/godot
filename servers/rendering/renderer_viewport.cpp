@@ -136,11 +136,16 @@ Vector<RID> RendererViewport::_sort_active_viewports() {
 	return result;
 }
 
-void RendererViewport::_configure_3d_render_buffers(Viewport *p_viewport) {
+void RendererViewport::_configure_3d_render_buffers(Viewport *p_viewport, bool p_preserve_initial_presentation_key) {
 	// Reconfiguration revokes future source borrowing, including in-place buffer
 	// attachment replacement. Already retained records remain immutable.
+	p_viewport->frame_start_camera_capture_valid = false;
+	p_viewport->frame_start_camera_capture_pass = 0;
+	const bool preserve_initial = p_preserve_initial_presentation_key &&
+			!p_viewport->captured_camera_data_valid &&
+			(p_viewport->presentation_view_id == 0 || p_viewport->native_presentation_issued);
 	Viewport::CameraSourceSubscriber *closed_observer = nullptr;
-	if (p_viewport->presentation_view_id != 0) {
+	if (!preserve_initial && p_viewport->presentation_view_id != 0) {
 		closed_observer = _detach_camera_source_observer(p_viewport);
 		viewport_invalidate_presentation_key(p_viewport->self, true);
 	}
@@ -1021,6 +1026,21 @@ void RendererViewport::draw_viewports(bool p_swap_buffers) {
 
 	RSG::scene->set_debug_draw_mode(RSE::VIEWPORT_DEBUG_DRAW_DISABLED);
 
+	// Track 3A-2 cleanup: ensure no undrawn viewport leaks a frame-start camera
+	// capture latch across frames.
+	for (int i = 0; i < frame_viewports.size(); i++) {
+		if (Viewport *vp = viewport_owner.get_or_null(frame_viewports[i])) {
+			vp->frame_start_camera_capture_valid = false;
+			vp->frame_start_camera_capture_pass = 0;
+		}
+	}
+	for (int i = 0; i < active_viewports.size(); i++) {
+		if (Viewport *vp = active_viewports[i]) {
+			vp->frame_start_camera_capture_valid = false;
+			vp->frame_start_camera_capture_pass = 0;
+		}
+	}
+
 	total_objects_drawn = objects_drawn;
 	total_vertices_drawn = vertices_drawn;
 	total_draw_calls_used = draw_calls_used;
@@ -1441,6 +1461,8 @@ RendererViewport::Viewport::CameraSourceToken RendererViewport::viewport_begin_c
 	viewport->captured_presentation_key = Viewport::ViewPresentationKey();
 	viewport->captured_invocation = Viewport::CameraInvocation();
 	viewport->captured_camera.unref();
+	viewport->frame_start_camera_capture_valid = false;
+	viewport->frame_start_camera_capture_pass = 0;
 	// A successful new invocation supersedes only the unadopted stage. Keep
 	// the previously adopted camera until this invocation actually adopts.
 	// Sequence exhaustion above must leave the existing stage untouched.
@@ -1846,6 +1868,8 @@ bool RendererViewport::viewport_register_presentation_key(RID p_viewport, const 
 	viewport->highest_presentation_epoch = p_key.view_epoch;
 	viewport->presentation_key = p_key;
 	viewport->presentation_registered = true;
+	viewport->frame_start_camera_capture_valid = false;
+	viewport->frame_start_camera_capture_pass = 0;
 	if (closed_observer != nullptr) {
 		_close_camera_source_observers(closed_observer);
 	}
@@ -1870,6 +1894,8 @@ void RendererViewport::viewport_invalidate_presentation_key(RID p_viewport, bool
 	viewport->captured_presentation_key = Viewport::ViewPresentationKey();
 	viewport->captured_invocation = Viewport::CameraInvocation();
 	viewport->captured_camera.unref();
+	viewport->frame_start_camera_capture_valid = false;
+	viewport->frame_start_camera_capture_pass = 0;
 	viewport->previous_camera_token = Viewport::CameraSourceToken();
 	viewport->current_camera_token = Viewport::CameraSourceToken();
 	// Keep the nonwrapping native ordinal for this viewport RID lifetime.
@@ -1913,6 +1939,8 @@ void RendererViewport::viewport_set_disable_3d(RID p_viewport, bool p_disable) {
 	ERR_FAIL_NULL(viewport);
 
 	viewport->disable_3d = p_disable;
+	viewport->frame_start_camera_capture_valid = false;
+	viewport->frame_start_camera_capture_pass = 0;
 }
 
 void RendererViewport::viewport_attach_camera(RID p_viewport, RID p_camera) {
@@ -1921,6 +1949,8 @@ void RendererViewport::viewport_attach_camera(RID p_viewport, RID p_camera) {
 
 	if (viewport->camera != p_camera) {
 		viewport->camera = p_camera;
+		viewport->frame_start_camera_capture_valid = false;
+		viewport->frame_start_camera_capture_pass = 0;
 		viewport_invalidate_presentation_key(p_viewport, true);
 	}
 }
@@ -2470,6 +2500,210 @@ void RendererViewport::viewport_prepare_native_output_cull(const Ref<Viewport::C
 		CameraInvocationScope invocation(*this, p_capture, true);
 		if (subscriber && subscriber->camera_source_has_native_executor() && invocation.select(subscriber) && invocation.is_current(subscriber, p_capture)) {
 			subscriber->camera_source_native_pre_cull(invocation);
+		}
+	};
+	deliver(viewport->camera_source_observer);
+	for (auto *subscriber = viewport->camera_source_subscribers; subscriber;) {
+		auto *next = subscriber->next_subscriber;
+		deliver(subscriber);
+		subscriber = next;
+	}
+}
+
+static bool _frame_start_camera_data_matches(const RendererSceneRender::CameraData &p_a, const RendererSceneRender::CameraData &p_b) {
+	if (p_a.view_count != p_b.view_count || p_a.view_count == 0 || p_a.view_count > RendererSceneRender::MAX_RENDER_VIEWS ||
+			p_a.main_transform != p_b.main_transform || p_a.main_projection != p_b.main_projection ||
+			p_a.is_orthogonal != p_b.is_orthogonal || p_a.vaspect != p_b.vaspect || p_a.visible_layers != p_b.visible_layers ||
+			p_a.taa_jitter != p_b.taa_jitter || p_a.taa_frame_count != p_b.taa_frame_count) {
+		return false;
+	}
+	for (uint32_t eye = 0; eye < p_a.view_count; ++eye) {
+		if (p_a.view_offset[eye] != p_b.view_offset[eye] || p_a.view_projection[eye] != p_b.view_projection[eye]) {
+			return false;
+		}
+	}
+	return true;
+}
+
+void RendererViewport::ensure_active_3d_viewport_render_buffers() {
+	if (!RSG::scene) {
+		return;
+	}
+	LocalVector<RID> candidates;
+	candidates.reserve(active_viewports.size());
+	for (int i = 0; i < active_viewports.size(); ++i) {
+		const Viewport *vp = active_viewports[i];
+		if (!vp || vp->disable_3d || vp->use_xr || vp->view_count != 1 || vp->render_buffers.is_valid()) {
+			continue;
+		}
+		if (vp->size.width <= 1 || vp->size.height <= 1 || !RSG::scene->is_camera(vp->camera)) {
+			continue;
+		}
+		candidates.push_back(vp->self);
+	}
+	for (uint32_t i = 0; i < candidates.size(); ++i) {
+		Viewport *vp = viewport_owner.get_or_null(candidates[i]);
+		if (!vp || vp->disable_3d || vp->use_xr || vp->view_count != 1 || vp->render_buffers.is_valid() ||
+				vp->size.width <= 1 || vp->size.height <= 1 || !RSG::scene->is_camera(vp->camera)) {
+			continue;
+		}
+		vp->render_buffers = RSG::scene->render_buffers_create();
+		_configure_3d_render_buffers(vp, true);
+	}
+}
+
+bool RendererViewport::viewport_prepare_frame_start_camera_target(RID p_viewport, RID p_camera,
+		Ref<RenderSceneBuffers> &r_render_buffers, Size2 &r_internal_size, uint32_t &r_jitter_phase_count) {
+	RenderingDevice *device = RenderingDevice::get_singleton();
+	if (!device || !device->native_immutable_is_render_thread() || camera_invocation_stack_depth != 0 || !RSG::scene) {
+		return false;
+	}
+	Viewport *viewport = viewport_owner.get_or_null(p_viewport);
+	if (!viewport || !viewport->presentation_registered || !viewport->native_presentation_issued ||
+			viewport->disable_3d || viewport->use_xr || viewport->view_count != 1 ||
+			!p_camera.is_valid() || viewport->camera != p_camera || !RSG::scene->is_camera(p_camera) ||
+			viewport->size.x <= 1 || viewport->size.y <= 1) {
+		return false;
+	}
+	if (!viewport->render_buffers.is_valid()) {
+		viewport->render_buffers = RSG::scene->render_buffers_create();
+		_configure_3d_render_buffers(viewport, true);
+		viewport = viewport_owner.get_or_null(p_viewport);
+		if (!viewport || !viewport->presentation_registered || !viewport->native_presentation_issued ||
+				!viewport->render_buffers.is_valid()) {
+			return false;
+		}
+	}
+	if (viewport->internal_size.x <= 0 || viewport->internal_size.y <= 0) {
+		return false;
+	}
+	r_render_buffers = viewport->render_buffers;
+	r_internal_size = viewport->internal_size;
+	r_jitter_phase_count = viewport->jitter_phase_count;
+	return true;
+}
+
+bool RendererViewport::viewport_ensure_frame_start_camera_capture(RID p_viewport, RID p_camera,
+		RendererSceneRender::CameraData &r_camera_data, Ref<Viewport::CameraCapture> &r_capture) {
+	RenderingDevice *device = RenderingDevice::get_singleton();
+	if (!device || !device->native_immutable_is_render_thread() || camera_invocation_stack_depth != 0 || !RSG::scene) {
+		return false;
+	}
+	Viewport *viewport = viewport_owner.get_or_null(p_viewport);
+	if (!viewport || !viewport->presentation_registered || !viewport->native_presentation_issued ||
+			viewport->disable_3d || viewport->use_xr || viewport->view_count != 1 ||
+			!p_camera.is_valid() || viewport->camera != p_camera || !RSG::scene->is_camera(p_camera) ||
+			viewport->size.x <= 1 || viewport->size.y <= 1 || r_camera_data.view_count != 1) {
+		return false;
+	}
+	if (!viewport->render_buffers.is_valid()) {
+		viewport->render_buffers = RSG::scene->render_buffers_create();
+		_configure_3d_render_buffers(viewport, true);
+		viewport = viewport_owner.get_or_null(p_viewport);
+		if (!viewport || !viewport->presentation_registered || !viewport->native_presentation_issued ||
+				!viewport->render_buffers.is_valid()) {
+			return false;
+		}
+	}
+	// Reuse an already-captured frame-start CameraCapture for the same viewport/camera
+	// within the same frame_pre_draw without advancing capture_ordinal or present_seq.
+	if (viewport->frame_start_camera_capture_valid && viewport->captured_camera_data_valid &&
+			viewport->captured_camera.is_valid() &&
+			viewport->frame_start_camera_capture_pass == draw_viewports_pass + 1 &&
+			viewport->captured_camera->get_viewport() == p_viewport &&
+			viewport->captured_camera->get_token() == viewport->current_camera_token &&
+			viewport->captured_invocation.camera == p_camera &&
+			viewport->captured_invocation.render_buffers == viewport->render_buffers &&
+			viewport->captured_invocation.render_target == viewport->render_target &&
+			viewport->captured_invocation.target_size == viewport->size &&
+			viewport->captured_invocation.internal_size == viewport->internal_size &&
+			viewport->captured_invocation.view_count == viewport->view_count &&
+			viewport->captured_invocation.use_xr == viewport->use_xr &&
+			_frame_start_camera_data_matches(viewport->captured_camera_data, r_camera_data)) {
+		r_camera_data.source_viewport = p_viewport;
+		r_camera_data.source_view_id = viewport->current_camera_token.view_id;
+		r_camera_data.source_view_epoch = viewport->current_camera_token.view_epoch;
+		r_camera_data.source_capture_ordinal = viewport->current_camera_token.capture_ordinal;
+		r_capture = viewport->captured_camera;
+		return true;
+	}
+	r_camera_data.source_viewport = p_viewport;
+	const Viewport::CameraSourceToken token = viewport_begin_camera_capture(p_viewport, r_camera_data, p_camera, viewport->render_buffers);
+	if (!token.is_valid()) {
+		r_camera_data.source_viewport = RID();
+		viewport->frame_start_camera_capture_valid = false;
+		viewport->frame_start_camera_capture_pass = 0;
+		return false;
+	}
+	Ref<Viewport::CameraCapture> capture;
+	if (!viewport_get_camera_capture_ref(p_viewport, token, capture) || capture.is_null()) {
+		r_camera_data.source_viewport = RID();
+		viewport->frame_start_camera_capture_valid = false;
+		viewport->frame_start_camera_capture_pass = 0;
+		return false;
+	}
+	viewport->frame_start_camera_capture_valid = true;
+	viewport->frame_start_camera_capture_pass = draw_viewports_pass + 1;
+	r_capture = capture;
+	return true;
+}
+
+bool RendererViewport::viewport_try_reuse_frame_start_camera_capture(RID p_viewport, RID p_camera,
+		const Ref<RenderSceneBuffers> &p_render_buffers, RendererSceneRender::CameraData &r_camera_data,
+		Ref<Viewport::CameraCapture> &r_capture) {
+	Viewport *viewport = viewport_owner.get_or_null(p_viewport);
+	if (!viewport || !viewport->frame_start_camera_capture_valid) {
+		return false;
+	}
+	const uint64_t expected_pass = viewport->frame_start_camera_capture_pass;
+	viewport->frame_start_camera_capture_valid = false;
+	viewport->frame_start_camera_capture_pass = 0;
+
+	if (!viewport->presentation_registered || !viewport->native_presentation_issued ||
+			!viewport->captured_camera_data_valid || viewport->captured_camera.is_null() ||
+			viewport->disable_3d || viewport->use_xr || viewport->view_count != 1 ||
+			r_camera_data.view_count != 1 || !p_camera.is_valid() || p_camera != viewport->camera ||
+			p_render_buffers.is_null() || p_render_buffers != viewport->render_buffers) {
+		return false;
+	}
+	if (draw_viewports_pass != expected_pass && draw_viewports_pass + 1 != expected_pass) {
+		return false;
+	}
+	const auto &capture = viewport->captured_camera;
+	const auto &key = capture->get_presentation_key();
+	const auto &invocation = capture->get_invocation();
+	if (capture->get_viewport() != p_viewport || capture->get_token() != viewport->current_camera_token ||
+			key.view_id != viewport->presentation_key.view_id ||
+			key.view_epoch != viewport->presentation_key.view_epoch ||
+			key.present_seq != viewport->presentation_key.present_seq ||
+			invocation.camera != p_camera || invocation.render_buffers != p_render_buffers ||
+			invocation.render_target != viewport->render_target ||
+			invocation.target_size != viewport->size || invocation.internal_size != viewport->internal_size ||
+			invocation.view_count != viewport->view_count || invocation.use_xr != viewport->use_xr ||
+			!_frame_start_camera_data_matches(viewport->captured_camera_data, r_camera_data)) {
+		return false;
+	}
+	r_camera_data.source_viewport = p_viewport;
+	r_camera_data.source_view_id = viewport->current_camera_token.view_id;
+	r_camera_data.source_view_epoch = viewport->current_camera_token.view_epoch;
+	r_camera_data.source_capture_ordinal = viewport->current_camera_token.capture_ordinal;
+	r_capture = capture;
+	return true;
+}
+
+void RendererViewport::viewport_invoke_native_camera_subscribers(const Ref<Viewport::CameraCapture> &p_capture) {
+	if (p_capture.is_null()) {
+		return;
+	}
+	CameraInvocationScope delivery_lifetime(*this, p_capture, false);
+	auto *viewport = viewport_owner.get_or_null(p_capture->get_viewport());
+	if (!viewport) {
+		return;
+	}
+	auto deliver = [&](Viewport::CameraSourceSubscriber *subscriber) {
+		CameraInvocationScope invocation(*this, p_capture, false);
+		if (subscriber && subscriber->camera_source_has_native_executor() && invocation.select(subscriber) && invocation.is_recordable(subscriber, p_capture)) {
+			subscriber->camera_source_native_invocation(invocation);
 		}
 	};
 	deliver(viewport->camera_source_observer);

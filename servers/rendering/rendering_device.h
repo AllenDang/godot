@@ -1780,7 +1780,7 @@ public:
 
 	RID shader_create_from_spirv(const Vector<ShaderStageSPIRVData> &p_spirv, const String &p_shader_name = "");
 	RID shader_create_from_bytecode(const Vector<uint8_t> &p_shader_binary, RID p_placeholder = RID());
-	void shader_prewarm_container_async(const Vector<uint8_t> &p_shader_binary, bool p_wait_ready = false);
+	Error shader_prewarm_container_async(const Vector<uint8_t> &p_shader_binary, bool p_wait_ready = false);
 	bool shader_prewarm_rid_async(RID p_shader);
 	RID shader_create_placeholder();
 	void shader_destroy_modules(RID p_shader);

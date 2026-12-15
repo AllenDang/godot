@@ -417,11 +417,15 @@ static bool compute_container_cache_key(const RenderingDevice *p_rd, const Vecto
 		return false;
 	}
 	for (int i = 0; i < p_spirv.size(); ++i) {
-		const uint32_t st_meta[2] = { uint32_t(p_spirv[i].shader_stage), uint32_t(p_spirv[i].spirv.size()) };
+		const uint32_t st_meta[3] = { uint32_t(p_spirv[i].shader_stage), uint32_t(p_spirv[i].spirv.size()), uint32_t(p_spirv[i].dynamic_buffers.size()) };
 		if (ctx.update(reinterpret_cast<const uint8_t *>(st_meta), sizeof(st_meta)) != OK) {
 			return false;
 		}
 		if (!p_spirv[i].spirv.is_empty() && ctx.update(p_spirv[i].spirv.ptr(), size_t(p_spirv[i].spirv.size())) != OK) {
+			return false;
+		}
+		const Vector<uint64_t> &dynamic_buffers = p_spirv[i].dynamic_buffers;
+		if (!dynamic_buffers.is_empty() && ctx.update(reinterpret_cast<const uint8_t *>(dynamic_buffers.ptr()), dynamic_buffers.size() * sizeof(uint64_t)) != OK) {
 			return false;
 		}
 	}
@@ -6013,15 +6017,15 @@ RID RenderingDevice::shader_create_from_bytecode(const Vector<uint8_t> &p_shader
 	return shader_create_from_bytecode_with_samplers(p_shader_binary, p_placeholder, immutable_samplers);
 }
 
-void RenderingDevice::shader_prewarm_container_async(const Vector<uint8_t> &p_shader_binary, bool p_wait_ready) {
+Error RenderingDevice::shader_prewarm_container_async(const Vector<uint8_t> &p_shader_binary, bool p_wait_ready) {
 	if (driver == nullptr || p_shader_binary.is_empty()) {
-		return;
+		return ERR_INVALID_PARAMETER;
 	}
 	Ref<RenderingShaderContainer> shader_container = driver->get_shader_container_format().create_container();
 	if (shader_container.is_null() || !shader_container->from_bytes(p_shader_binary)) {
-		return;
+		return ERR_INVALID_DATA;
 	}
-	driver->shader_prewarm_container_async(shader_container, p_wait_ready);
+	return driver->shader_prewarm_container_async(shader_container, p_wait_ready);
 }
 
 bool RenderingDevice::shader_prewarm_rid_async(RID p_shader) {
@@ -8087,6 +8091,9 @@ RenderingDevice::DrawAppendResult RenderingDevice::_draw_list_bind_render_pipeli
 	ERR_FAIL_COND_V(!draw_list.active, result.failure(ERR_INVALID_PARAMETER));
 
 	const RenderPipeline *pipeline = render_pipeline_owner.get_or_null(p_render_pipeline);
+	if (!pipeline && !p_capture) {
+		draw_list.state.pipeline = RID();
+	}
 	ERR_FAIL_NULL_V(pipeline, result.failure(ERR_INVALID_PARAMETER));
 	ERR_FAIL_COND_V(pipeline->qualification_return && ((!qualification_recording && !_production_output_raster_permitted(p_render_pipeline)) || pipeline->qualification_return->use_closed.load()), result.failure(ERR_UNAUTHORIZED));
 	if (p_capture) {
@@ -8591,10 +8598,11 @@ RenderingDevice::DrawAppendResult RenderingDevice::_draw_list_set_push_constant_
 	ERR_FAIL_COND_V_MSG(_recording_error() != OK, result.failure(_recording_error()), _recording_suspended_message(_recording_error()));
 
 	ERR_FAIL_COND_V(!draw_list.active, result.failure(ERR_INVALID_PARAMETER));
+	ERR_FAIL_COND_V(draw_list.state.pipeline.is_null(), result.failure(ERR_INVALID_PARAMETER));
 
 	if (p_capture) {
 		ERR_FAIL_COND_V(p_list != (int64_t(ID_TYPE_DRAW_LIST) << ID_BASE_SHIFT), result.failure(ERR_INVALID_PARAMETER));
-		ERR_FAIL_COND_V(!draw_list.state.pipeline.is_valid() || p_data_size != draw_list.state.pipeline_push_constant_size || (p_data_size && !p_data), result.failure(ERR_INVALID_PARAMETER));
+		ERR_FAIL_COND_V(p_data_size != draw_list.state.pipeline_push_constant_size || (p_data_size && !p_data), result.failure(ERR_INVALID_PARAMETER));
 	}
 #ifdef DEBUG_ENABLED
 	ERR_FAIL_COND_V_MSG(p_data_size != draw_list.validation.pipeline_push_constant_size, result.failure(ERR_INVALID_PARAMETER),
@@ -8635,6 +8643,7 @@ RenderingDevice::DrawAppendResult RenderingDevice::_draw_list_draw_recorded(Draw
 	ERR_FAIL_COND_V_MSG(_recording_error() != OK, result.failure(_recording_error()), _recording_suspended_message(_recording_error()));
 
 	ERR_FAIL_COND_V(!draw_list.active, result.failure(ERR_INVALID_PARAMETER));
+	ERR_FAIL_COND_V(draw_list.state.pipeline.is_null(), result.failure(ERR_INVALID_PARAMETER));
 
 	if (p_capture && p_profile == DrawCaptureProfile::ProceduralTriangle) {
 		ERR_FAIL_COND_V(p_list != (int64_t(ID_TYPE_DRAW_LIST) << ID_BASE_SHIFT), result.failure(ERR_INVALID_PARAMETER));
@@ -9072,6 +9081,7 @@ RenderingDevice::DrawAppendResult RenderingDevice::_draw_list_draw_indirect_reco
 	}
 
 	ERR_FAIL_COND_V(!draw_list.active, result.failure(ERR_INVALID_PARAMETER));
+	ERR_FAIL_COND_V(draw_list.state.pipeline.is_null(), result.failure(ERR_INVALID_PARAMETER));
 
 	Buffer *buffer = storage_buffer_owner.get_or_null(p_buffer);
 	ERR_FAIL_NULL_V(buffer, result.failure(ERR_INVALID_PARAMETER));
@@ -9743,6 +9753,9 @@ void RenderingDevice::compute_list_bind_compute_pipeline(ComputeListID p_list, R
 	ERR_FAIL_COND(!compute_list.active);
 
 	const ComputePipeline *pipeline = compute_pipeline_owner.get_or_null(p_compute_pipeline);
+	if (!pipeline) {
+		compute_list.state.pipeline = RID();
+	}
 	ERR_FAIL_NULL(pipeline);
 	ERR_FAIL_COND(pipeline->qualification_return && ((!qualification_recording && !_production_resource_permitted(p_compute_pipeline)) || pipeline->qualification_return->use_closed.load()));
 
@@ -9863,6 +9876,7 @@ void RenderingDevice::compute_list_set_push_constant(ComputeListID p_list, const
 
 	ERR_FAIL_COND(p_list != ID_TYPE_COMPUTE_LIST);
 	ERR_FAIL_COND(!compute_list.active);
+	ERR_FAIL_COND(compute_list.state.pipeline.is_null());
 	ERR_FAIL_COND_MSG(p_data_size > MAX_PUSH_CONSTANT_SIZE, "Push constants can't be bigger than 128 bytes to maintain compatibility.");
 
 #ifdef DEBUG_ENABLED
@@ -9922,6 +9936,7 @@ RDG::RecordHandle RenderingDevice::_compute_list_dispatch_recorded(ComputeListID
 
 	ERR_FAIL_COND_V(p_list != ID_TYPE_COMPUTE_LIST, RDG::RecordHandle());
 	ERR_FAIL_COND_V(!compute_list.active, RDG::RecordHandle());
+	ERR_FAIL_COND_V(compute_list.state.pipeline.is_null(), RDG::RecordHandle());
 
 #ifdef DEBUG_ENABLED
 	ERR_FAIL_COND_V_MSG(p_x_groups == 0, RDG::RecordHandle(), "Dispatch amount of X compute groups (" + itos(p_x_groups) + ") is zero.");
@@ -10091,6 +10106,7 @@ void RenderingDevice::compute_list_dispatch_threads(ComputeListID p_list, uint32
 
 	ERR_FAIL_COND(p_list != ID_TYPE_COMPUTE_LIST);
 	ERR_FAIL_COND(!compute_list.active);
+	ERR_FAIL_COND(compute_list.state.pipeline.is_null());
 
 #ifdef DEBUG_ENABLED
 	ERR_FAIL_COND_MSG(p_x_threads == 0, "Dispatch amount of X compute threads (" + itos(p_x_threads) + ") is zero.");
@@ -10123,6 +10139,7 @@ void RenderingDevice::compute_list_dispatch_indirect(ComputeListID p_list, RID p
 
 	ERR_FAIL_COND(p_list != ID_TYPE_COMPUTE_LIST);
 	ERR_FAIL_COND(!compute_list.active);
+	ERR_FAIL_COND(compute_list.state.pipeline.is_null());
 
 	Buffer *buffer = storage_buffer_owner.get_or_null(p_buffer);
 	ERR_FAIL_NULL(buffer);
@@ -14511,7 +14528,7 @@ void RenderingDevice::poll_completed_production_frames_nonblocking() {
 		return;
 	}
 	if (auto *registry = production_entity_registry.load(std::memory_order_acquire)) {
-		registry->production_observe_completed_frames_rt(*this, true);
+		registry->production_observe_completed_frames_rt(*this, GDExtensionDeviceExit::Registry::ProductionObservation::POLL);
 	}
 }
 
@@ -14558,10 +14575,10 @@ void RenderingDevice::pump_production_compute_frame_rt(uint64_t p_wait_budget_us
 			if (!pending_completed && frames[pending_slot].fence_signaled) {
 				// Still in flight at budget expiry: observe any other completed slots and return
 				// without blocking unboundedly or submitting an empty frame.
-				exit_reg.production_observe_completed_frames_rt(*this, true, false);
+				exit_reg.production_observe_completed_frames_rt(*this, GDExtensionDeviceExit::Registry::ProductionObservation::COMPUTE_PUMP);
 				return;
 			}
-			exit_reg.production_observe_completed_frames_rt(*this, true, false);
+			exit_reg.production_observe_completed_frames_rt(*this, GDExtensionDeviceExit::Registry::ProductionObservation::COMPUTE_PUMP);
 			if (qualification_frame_advance_pending) {
 				(void)_begin_frame(true, true);
 			}
@@ -14570,7 +14587,8 @@ void RenderingDevice::pump_production_compute_frame_rt(uint64_t p_wait_budget_us
 		}
 	}
 	if (native_disposal_active || has_pending_production_frame_maintenance()) {
-		exit_reg.production_observe_completed_frames_rt(*this, p_wait_budget_usec > 0, false);
+		exit_reg.production_observe_completed_frames_rt(*this,
+				p_wait_budget_usec > 0 ? GDExtensionDeviceExit::Registry::ProductionObservation::COMPUTE_PUMP : GDExtensionDeviceExit::Registry::ProductionObservation::POLL);
 		return;
 	}
 	if (!frames[frame].swap_chains_to_present.is_empty() || !frames[frame].download_texture_get_data_requests.is_empty()) {
@@ -14679,7 +14697,8 @@ void RenderingDevice::pump_production_compute_frame_rt(uint64_t p_wait_budget_us
 	// When p_wait_budget_usec == 0 (async kick) and _begin_frame already ran
 	// production_observe_completed_frames_rt(*this), skip the redundant second pass.
 	if (!observed_in_begin || p_wait_budget_usec > 0) {
-		exit_reg.production_observe_completed_frames_rt(*this, p_wait_budget_usec > 0, false);
+		exit_reg.production_observe_completed_frames_rt(*this,
+				p_wait_budget_usec > 0 ? GDExtensionDeviceExit::Registry::ProductionObservation::COMPUTE_PUMP : GDExtensionDeviceExit::Registry::ProductionObservation::POLL);
 	}
 }
 

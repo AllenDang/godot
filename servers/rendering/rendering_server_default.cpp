@@ -699,9 +699,21 @@ void RenderingServerDefault::draw(bool p_present, double frame_step) {
 				(void)rd->ensure_ordinary_draw_ready();
 			}
 		}
+		// Track 3A-2: Pre-create 3D render_buffers for active 3D viewports before
+		// frame_pre_draw so Frame-0 direct camera injection does not invalidate
+		// presentation_key mid-frame via _configure_3d_render_buffers().
+		if (RSG::viewport) {
+			command_queue.flush_all();
+			RSG::viewport->ensure_active_3d_viewport_render_buffers();
+		}
+	} else if (RSG::viewport) {
+		command_queue.push(RSG::viewport, &RendererViewport::ensure_active_3d_viewport_render_buffers);
 	}
 	// Needs to be done before changes is reset to 0, to not force the editor to redraw.
-	RS::get_singleton()->emit_signal(SNAME("frame_pre_draw"));
+	{
+		RendererViewport::FramePreDrawScope frame_pre_draw_scope(RSG::viewport);
+		RS::get_singleton()->emit_signal(SNAME("frame_pre_draw"));
+	}
 	changes = 0;
 	if (create_thread) {
 		command_queue.push(this, &RenderingServerDefault::_draw, p_present, frame_step);

@@ -349,6 +349,23 @@ const Vector<String> &Main::get_forwardable_cli_arguments(Main::CLIScope p_scope
 }
 #endif
 
+#ifdef METAL_ENABLED
+static PackedByteArray bake_metal_compute(const RenderingShaderContainerFormatMetal &p_format, const Vector<uint8_t> &p_spirv, const String &p_name, int64_t p_flags) {
+	Ref<RenderingShaderContainerMetal> container = p_format.create_container();
+	Vector<RenderingDeviceCommons::ShaderStageSPIRVData> stages;
+	RenderingDeviceCommons::ShaderStageSPIRVData stage;
+	stage.shader_stage = RenderingDeviceCommons::SHADER_STAGE_COMPUTE;
+	stage.spirv = p_spirv;
+	stages.push_back(stage);
+	// A default-math export may otherwise succeed with only runtime MSL source.
+	if (container.is_null() || !container->set_code_from_spirv(p_name, stages, p_flags) ||
+			container->is_invalid() || container->mtl_shaders.size() != 1 || container->mtl_shaders[0].library_size == 0) {
+		return {};
+	}
+	return container->to_bytes();
+}
+#endif
+
 static String unescape_cmdline(const String &p_str) {
 	return p_str.replace("%20", " ");
 }
@@ -2278,7 +2295,7 @@ Error Main::setup(const char *execpath, int argc, char *argv[], bool p_second_ph
 		const unsigned hw = std::thread::hardware_concurrency();
 		const uint32_t worker_count = MIN<uint32_t>(jobs.size(), MAX<uint32_t>(1u, MIN<uint32_t>(hw ? hw : 4u, 8u)));
 		auto worker_fn = [&]() {
-			RenderingShaderContainerFormatMetal format(profile, false);
+			RenderingShaderContainerFormatMetal format(profile, true);
 			for (;;) {
 				const uint32_t idx = next_idx.fetch_add(1u, std::memory_order_relaxed);
 				if (idx >= jobs.size()) {
@@ -2291,19 +2308,7 @@ Error Main::setup(const char *execpath, int argc, char *argv[], bool p_second_ph
 					failed_count.fetch_add(1u, std::memory_order_relaxed);
 					continue;
 				}
-				Ref<RenderingShaderContainerMetal> container = format.create_container();
-				Vector<RenderingDeviceCommons::ShaderStageSPIRVData> stages;
-				RenderingDeviceCommons::ShaderStageSPIRVData stage;
-				stage.shader_stage = RenderingDeviceCommons::SHADER_STAGE_COMPUTE;
-				stage.spirv = spv;
-				stages.push_back(stage);
-				if (container.is_null() ||
-						!container->set_code_from_spirv(job.name, stages, job.flags) ||
-						container->is_invalid()) {
-					failed_count.fetch_add(1u, std::memory_order_relaxed);
-					continue;
-				}
-				PackedByteArray out_bytes = container->to_bytes();
+				PackedByteArray out_bytes = bake_metal_compute(format, spv, job.name, job.flags);
 				if (out_bytes.is_empty()) {
 					failed_count.fetch_add(1u, std::memory_order_relaxed);
 					continue;
@@ -2408,7 +2413,7 @@ Error Main::setup(const char *execpath, int argc, char *argv[], bool p_second_ph
 		const unsigned hw = std::thread::hardware_concurrency();
 		const uint32_t worker_count = MIN<uint32_t>(jobs.size(), MAX<uint32_t>(1u, MIN<uint32_t>(hw ? hw : 4u, 4u)));
 		auto worker_fn = [&]() {
-			RenderingShaderContainerFormatMetal format(profile, false);
+			RenderingShaderContainerFormatMetal format(profile, true);
 			for (;;) {
 				const uint32_t idx = next_idx.fetch_add(1u, std::memory_order_relaxed);
 				if (idx >= jobs.size()) {
@@ -2461,19 +2466,7 @@ Error Main::setup(const char *execpath, int argc, char *argv[], bool p_second_ph
 					}
 				}
 				if (!job.out_path.is_empty()) {
-					Ref<RenderingShaderContainerMetal> container = format.create_container();
-					Vector<RenderingDeviceCommons::ShaderStageSPIRVData> stages;
-					RenderingDeviceCommons::ShaderStageSPIRVData stage;
-					stage.shader_stage = RenderingDeviceCommons::SHADER_STAGE_COMPUTE;
-					stage.spirv = spv;
-					stages.push_back(stage);
-					if (container.is_null() ||
-							!container->set_code_from_spirv(job.name, stages, job.flags) ||
-							container->is_invalid()) {
-						failed_count.fetch_add(1u, std::memory_order_relaxed);
-						continue;
-					}
-					PackedByteArray out_bytes = container->to_bytes();
+					PackedByteArray out_bytes = bake_metal_compute(format, spv, job.name, job.flags);
 					if (out_bytes.is_empty()) {
 						failed_count.fetch_add(1u, std::memory_order_relaxed);
 						continue;

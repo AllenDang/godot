@@ -38,6 +38,8 @@
 #include "servers/rendering/rendering_server_types.h"
 #include "servers/rendering/storage/render_scene_buffers.h"
 
+#include <atomic>
+
 class TestRendererInvocationAccess;
 class RendererSceneRenderRD;
 class RenderingDevice;
@@ -212,6 +214,10 @@ public:
 		ViewPresentationKey captured_presentation_key;
 		CameraInvocation captured_invocation;
 		mutable Ref<CameraCapture> captured_camera;
+		// Track 3A-2: One-shot Frame-Start Direct Camera Injection capture slot.
+		// Valid only between frame_pre_draw capture and the matching draw_viewports() pass.
+		bool frame_start_camera_capture_valid = false;
+		uint64_t frame_start_camera_capture_pass = 0;
 
 		// E15/E16 identity is owned by the registered viewport. These fields
 		// are updated only at the real camera invocation and color adoption
@@ -389,6 +395,7 @@ private:
 	uint64_t pending_camera_source_observer_count = 0;
 	bool draining_camera_source_observers = false;
 	uint32_t camera_invocation_stack_depth = 0;
+	std::atomic<uint32_t> frame_pre_draw_depth{ 0 };
 	Viewport::CameraSourceSubscriber *pending_camera_source_closes = nullptr;
 	friend class RendererSceneRenderRD;
 	friend class TestRendererInvocationAccess;
@@ -399,7 +406,7 @@ private:
 	void _viewport_set_size(Viewport *p_viewport, int p_width, int p_height, uint32_t p_view_count);
 	bool _viewport_requires_motion_vectors(Viewport *p_viewport);
 	void _viewport_set_force_motion_vectors(Viewport *p_viewport, bool p_force_motion_vectors);
-	void _configure_3d_render_buffers(Viewport *p_viewport);
+	void _configure_3d_render_buffers(Viewport *p_viewport, bool p_preserve_initial_presentation_key = false);
 	void _draw_3d(Viewport *p_viewport);
 	void _draw_viewport(Viewport *p_viewport);
 	DisplayServerEnums::WindowID _get_containing_window(Viewport *p_viewport);
@@ -455,6 +462,30 @@ public:
 	// an ordinal. One invocation retains all real eye projections in CameraData;
 	// this does not invent a selected-eye binding for an external mono profile.
 	Viewport::CameraSourceToken viewport_begin_camera_capture(RID p_viewport, RendererSceneRender::CameraData &r_camera_data, RID p_camera, const Ref<RenderSceneBuffers> &p_render_buffers);
+
+	// Track 3A-2: Frame-Start Direct Camera Injection helpers.
+	class FramePreDrawScope {
+		RendererViewport *owner = nullptr;
+
+	public:
+		explicit FramePreDrawScope(RendererViewport *p_owner) : owner(p_owner) {
+			if (owner) {
+				owner->frame_pre_draw_depth.fetch_add(1, std::memory_order_acq_rel);
+			}
+		}
+		~FramePreDrawScope() {
+			if (owner) {
+				owner->frame_pre_draw_depth.fetch_sub(1, std::memory_order_acq_rel);
+			}
+		}
+		FramePreDrawScope(const FramePreDrawScope &) = delete;
+		FramePreDrawScope &operator=(const FramePreDrawScope &) = delete;
+	};
+	bool is_frame_pre_draw_active() const { return frame_pre_draw_depth.load(std::memory_order_acquire) != 0; }
+	void ensure_active_3d_viewport_render_buffers();
+	bool viewport_prepare_frame_start_camera_target(RID p_viewport, RID p_camera, Ref<RenderSceneBuffers> &r_render_buffers, Size2 &r_internal_size, uint32_t &r_jitter_phase_count);
+	bool viewport_ensure_frame_start_camera_capture(RID p_viewport, RID p_camera, RendererSceneRender::CameraData &r_camera_data, Ref<Viewport::CameraCapture> &r_capture);
+	bool viewport_try_reuse_frame_start_camera_capture(RID p_viewport, RID p_camera, const Ref<RenderSceneBuffers> &p_render_buffers, RendererSceneRender::CameraData &r_camera_data, Ref<Viewport::CameraCapture> &r_capture);
 
 	// Only the current invocation is available. Failure leaves the output intact.
 	bool viewport_get_camera_capture(RID p_viewport, const Viewport::CameraSourceToken &p_token, RendererSceneRender::CameraData &r_camera_data) const;
@@ -545,6 +576,7 @@ public:
 	void handle_timestamp(String p_timestamp, uint64_t p_cpu_time, uint64_t p_gpu_time);
 
 	void viewport_prepare_native_output_cull(const Ref<Viewport::CameraCapture> &p_capture);
+	void viewport_invoke_native_camera_subscribers(const Ref<Viewport::CameraCapture> &p_capture);
 	bool is_camera_invocation_active() const { return camera_invocation_stack_depth != 0; }
 
 	void draw_viewports(bool p_swap_buffers);

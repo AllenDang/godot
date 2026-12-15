@@ -5,9 +5,15 @@
 #include "gdextension_camera_ready.h"
 
 #include "core/extension/gdextension_production_request.h"
+#include "core/object/callable_mp.h"
 #include "core/os/os.h"
+#include "servers/rendering/renderer_scene_cull.h"
 #include "servers/rendering/rendering_device.h"
+#include "servers/rendering/rendering_server.h"
 #include "servers/rendering/rendering_server_globals.h"
+
+#include <cstdlib>
+#include <cstring>
 
 namespace GDExtensionDeviceExit {
 void ProductionCameraReadyObserver::camera_source_retained(const Ref<RendererViewport::Viewport::CameraCapture> &p_capture) {
@@ -95,7 +101,44 @@ Error Registry::camera_ready_native_pre_cull(ProductionCameraReadySubscriber &ob
 	}
 	// Other subscribers and already recorded prefixes do not mutate this cull.
 	if (request->native_static_sealed) {
-		if (!request->native_prepared_executor || request->frozen) {
+		if (!request->native_prepared_executor) {
+			return OK;
+		}
+		if (request->frozen) {
+			// Track 3A-2: When a Frame-Start Direct Camera capture already pre-culled
+			// and sealed this request during frame_pre_draw, draw_viewports() reuses the
+			// exact same Ref<CameraCapture> and opens a fresh NativeOutputCullScope.
+			// Re-attach the unchanged committed cull envelope to the live scope so
+			// ExternalOutputOwner::validate_scene_cull() passes during rasterization.
+			auto &action = request->actions[observer.action_ordinal];
+			if (action.request == request && action.declaration.action_ordinal == observer.action_ordinal &&
+					action.declaration.action_kind == GDEXTENSION_PRODUCTION_NATIVE_OUTPUT_V1 &&
+					&action.camera_ready_subscriber == &observer &&
+					!request->cancelled && !request->release_started && !request->source_device_lost &&
+					action.output_state == ProductionActionCell::OutputState::BOUND &&
+					action.output_scene_prepared && action.preinput_host_prepared && !action.preinput_host_returned &&
+					action.scene_cull_prepared && action.scene_cull_error == OK &&
+					action.scene_cull_capture == capture && action.preinput_camera_source == capture &&
+					!action.preinput_camera_returned) {
+				if (auto *scene = static_cast<RendererSceneCull *>(RSG::scene)) {
+					Transform3D transform;
+					for (uint32_t row = 0; row < 3; ++row) {
+						for (uint32_t column = 0; column < 3; ++column) {
+							transform.basis[row][column] = action.preinput_host_transform.affine[row * 4 + column];
+						}
+						transform.origin[row] = action.preinput_host_transform.affine[row * 4 + 3];
+					}
+					(void)scene->instance_rebind_frame_start_particle_output_cull(
+							RID::from_uint64(action.output_scene.instance),
+							RID::from_uint64(action.output_scene.particles),
+							RID::from_uint64(action.output_scene.scenario),
+							action.output_scene.generation,
+							action.scene_cull_version,
+							transform,
+							action.scene_cull_local,
+							action.scene_cull_world);
+				}
+			}
 			return OK;
 		}
 		auto &action = request->actions[observer.action_ordinal];
@@ -130,6 +173,32 @@ Error Registry::camera_ready_native_pre_cull(ProductionCameraReadySubscriber &ob
 	}
 	// Ordinary Acquire-only subscribers, incomplete plans, subscribers retained on
 	// another capture, and already-recorded prefixes do not mutate this cull.
+	if (action.output_state == ProductionActionCell::OutputState::BOUND &&
+			!request->cancelled && !request->release_started && !request->source_device_lost &&
+			action.output_scene_prepared && action.preinput_host_prepared && !action.preinput_host_returned &&
+			action.scene_cull_prepared && action.scene_cull_error == OK &&
+			action.scene_cull_capture == capture && action.preinput_camera_source == capture &&
+			!action.preinput_camera_returned) {
+		if (auto *scene = static_cast<RendererSceneCull *>(RSG::scene)) {
+			Transform3D transform;
+			for (uint32_t row = 0; row < 3; ++row) {
+				for (uint32_t column = 0; column < 3; ++column) {
+					transform.basis[row][column] = action.preinput_host_transform.affine[row * 4 + column];
+				}
+				transform.origin[row] = action.preinput_host_transform.affine[row * 4 + 3];
+			}
+			(void)scene->instance_rebind_frame_start_particle_output_cull(
+					RID::from_uint64(action.output_scene.instance),
+					RID::from_uint64(action.output_scene.particles),
+					RID::from_uint64(action.output_scene.scenario),
+					action.output_scene.generation,
+					action.scene_cull_version,
+					transform,
+					action.scene_cull_local,
+					action.scene_cull_world);
+		}
+		return OK;
+	}
 	if (!action.output_source_prepared || !action.output_plan_prepared || !action.output_scene_prepared ||
 			action.output_roles_pending_v3 || action.output_camera_pending ||
 			action.preinput_camera_returned || action.preinput_camera_source != capture ||
@@ -693,5 +762,55 @@ void Registry::camera_ready_finish_delivery(ProductionCameraReadySubscriber &obs
 		}
 	}
 	CRASH_NOW_MSG("Original camera subscriber arena disappeared while delivery was pinned.");
+}
+
+namespace {
+bool is_frame_start_camera_disabled_by_env() {
+	const char *env = std::getenv("ANGE_DISABLE_FRAME_START_CAMERA");
+	return env != nullptr && env[0] != '\0' && std::strcmp(env, "0") != 0 &&
+			std::strcmp(env, "false") != 0 && std::strcmp(env, "FALSE") != 0;
+}
+
+struct FrameStartCameraSyncCall {
+	RID viewport;
+	RID camera;
+	Error result = ERR_UNAVAILABLE;
+};
+
+void ange_invoke_frame_start_camera_rt_trampoline(int64_t p_state_addr) {
+	auto *state = reinterpret_cast<FrameStartCameraSyncCall *>(static_cast<intptr_t>(p_state_addr));
+	if (!state || !RSG::scene) {
+		return;
+	}
+	state->result = static_cast<RendererSceneCull *>(RSG::scene)->publish_and_invoke_frame_start_camera(state->viewport, state->camera);
+}
+} // namespace
+
+int32_t ange_invoke_frame_start_camera_v1(uint64_t p_viewport_rid, uint64_t p_camera_rid) {
+	if (is_frame_start_camera_disabled_by_env()) {
+		return int32_t(ERR_UNAVAILABLE);
+	}
+	if (!p_viewport_rid || !p_camera_rid) {
+		return int32_t(ERR_INVALID_PARAMETER);
+	}
+	RenderingServer *rs = RenderingServer::get_singleton();
+	if (!rs || !RSG::viewport || !RSG::scene) {
+		return int32_t(ERR_UNAVAILABLE);
+	}
+	if (!RSG::viewport->is_frame_pre_draw_active()) {
+		return int32_t(ERR_UNAVAILABLE);
+	}
+	// Flush any just-queued RECORD / OBSERVE controls so RT receives
+	// viewport_receive_host_view + viewport_subscribe_camera_source first.
+	rs->flush_command_queue_only();
+	const RID viewport = RID::from_uint64(p_viewport_rid);
+	const RID camera = RID::from_uint64(p_camera_rid);
+	if (rs->is_on_render_thread()) {
+		return int32_t(static_cast<RendererSceneCull *>(RSG::scene)->publish_and_invoke_frame_start_camera(viewport, camera));
+	}
+	FrameStartCameraSyncCall state{ viewport, camera, ERR_UNAVAILABLE };
+	rs->call_on_render_thread(callable_mp_static(&ange_invoke_frame_start_camera_rt_trampoline).bind(static_cast<int64_t>(reinterpret_cast<intptr_t>(&state))));
+	rs->flush_command_queue_only();
+	return int32_t(state.result);
 }
 } // namespace GDExtensionDeviceExit

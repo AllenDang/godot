@@ -46,6 +46,7 @@
 #include <variant>
 
 class RenderingShaderContainerFormatMetal;
+class RenderingShaderContainerMetal;
 
 #ifdef DEBUG_ENABLED
 #ifndef _DEBUG
@@ -324,6 +325,8 @@ protected:
 		uint32_t hash() const { return cached_hash; }
 		bool operator==(const ComputePipelineCacheKey &p_rhs) const;
 	};
+
+	static bool _unspecialized_compute_key(const Ref<RenderingShaderContainerMetal> &p_container, const SHA256Digest &p_library_key, ComputePipelineCacheKey &r_key);
 
 	struct ComputePipelineCacheKeyHasher {
 		static _FORCE_INLINE_ uint32_t hash(const ComputePipelineCacheKey &p_key) {
@@ -677,7 +680,7 @@ private:
 
 public:
 	virtual ShaderID shader_create_from_container(const Ref<RenderingShaderContainer> &p_shader_container, const Vector<ImmutableSampler> &p_immutable_samplers) override final;
-	virtual void shader_prewarm_container_async(const Ref<RenderingShaderContainer> &p_shader_container, bool p_wait_ready = false) override final;
+	virtual Error shader_prewarm_container_async(const Ref<RenderingShaderContainer> &p_shader_container, bool p_wait_ready = false) override final;
 	virtual bool shader_prewarm_libraries_async(ShaderID p_shader) override final;
 	bool shader_retire_ready_nonblocking(ShaderID p_shader) const override;
 	virtual void shader_free(ShaderID p_shader) override final;
@@ -743,6 +746,7 @@ private:
 	void _rotate_cache_generation_file(const String &p_cache_path, uint64_t p_cap_bytes);
 	void _rebuild_fresh_render_archive_after_rotation(MTL::BinaryArchive *p_overflowed);
 	void _rebuild_fresh_compute_archive_after_rotation(MTL::BinaryArchive *p_overflowed);
+	NS::SharedPtr<MTL::BinaryArchive> _load_archive_layer(const String &p_user_path, const String &p_aot_dir, bool p_use_user_cache, uint64_t p_max_bytes);
 	NS::SharedPtr<MTL::BinaryArchive> _acquire_pipeline_archive();
 	NS::SharedPtr<MTL::BinaryArchive> _ensure_compute_archive(bool p_enable_disk);
 	bool _can_add_to_pipeline_archive(MTL::BinaryArchive *p_archive, bool p_is_compute);

@@ -715,7 +715,8 @@ private:
 #endif
 	void production_control_dispatch(uint64_t, uint64_t, uint64_t, uint64_t);
 	void production_persistent_sets_close_drain_rt(uint64_t, uint64_t);
-	void production_observe_completed_frames_rt(RenderingDevice &, bool p_allow_pure_compute_wait = false, bool p_advance_idle_ttl = true);
+	enum class ProductionObservation : uint8_t { FRAME, POLL, COMPUTE_PUMP };
+	void production_observe_completed_frames_rt(RenderingDevice &, ProductionObservation p_observation = ProductionObservation::FRAME);
 	static constexpr uint32_t RECORD_CAPACITY = MAX_LIVE_GENERATIONS;
 	static constexpr uint32_t VIEW_CAPACITY = 8192;
 	static constexpr uint32_t NORMAL_RELAY_CAPACITY = 4096;

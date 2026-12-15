@@ -97,6 +97,8 @@ public:
 	// retained source owners and original RECORD context remain separate gates.
 	Error instance_commit_particle_output_cull(RID p_instance, RID p_particles, RID p_scenario, uint64_t p_generation,
 			const Transform3D &p_host, const AABB &p_native_local, const AABB &p_required_world, NativeParticleSceneFacts &r_facts);
+	Error instance_rebind_frame_start_particle_output_cull(RID p_instance, RID p_particles, RID p_scenario, uint64_t p_generation,
+			uint64_t p_expected_version, const Transform3D &p_expected_host, const AABB &p_expected_local, const AABB &p_expected_world);
 	bool instance_particle_output_cull_window_matches(RID p_instance, RID p_viewport, uint64_t p_view_id,
 			uint64_t p_view_epoch, uint64_t p_capture_ordinal) const;
 
@@ -1149,7 +1151,7 @@ public:
 
 	uint32_t geometry_instance_pair_mask = 0; // used in traditional forward, unnecessary on clustered
 
-	LocalVector<Vector2> camera_jitter_array;
+	mutable LocalVector<Vector2> camera_jitter_array;
 	RenderingLightCuller *light_culler = nullptr;
 
 	virtual RID instance_allocate();
@@ -1291,6 +1293,8 @@ public:
 	void _render_scene(const RendererSceneRender::CameraData *p_camera_data, const Ref<RenderSceneBuffers> &p_render_buffers, RID p_environment, RID p_force_camera_attributes, RID p_compositor, uint32_t p_visible_layers, RID p_scenario, RID p_viewport, RID p_shadow_atlas, RID p_reflection_probe, int p_reflection_probe_pass, float p_screen_mesh_lod_threshold, float p_window_output_max_value, bool p_using_shadows = true, RenderingServerTypes::RenderInfo *r_render_info = nullptr);
 	void render_empty_scene(const Ref<RenderSceneBuffers> &p_render_buffers, RID p_scenario, RID p_shadow_atlas, float p_window_output_max_value);
 
+	bool build_viewport_camera_data(const Ref<RenderSceneBuffers> &p_render_buffers, RID p_camera, Size2 p_viewport_size, uint32_t p_jitter_phase_count, RendererSceneRender::CameraData &r_camera_data, uint64_t p_frame_number = UINT64_MAX) const;
+	Error publish_and_invoke_frame_start_camera(RID p_viewport, RID p_camera);
 	void render_camera(const Ref<RenderSceneBuffers> &p_render_buffers, RID p_camera, RID p_scenario, RID p_viewport, Size2 p_viewport_size, uint32_t p_jitter_phase_count, float p_screen_mesh_lod_threshold, RID p_shadow_atlas, Ref<XRInterface> &p_xr_interface, float p_window_output_max_value, RenderingServerTypes::RenderInfo *r_render_info = nullptr);
 	void update_dirty_instances() const;
 
