@@ -16,22 +16,23 @@ void main() {
 	if (any(greaterThanEqual(p, size))) {
 		return;
 	}
-	float z = texelFetch(depth_level, p, 0).r;
+	vec2 inv_size = 1.0 / vec2(size);
+	// Two textureGather taps (CLAMP_TO_EDGE nearest sampler) fetch all 5 cross depths bit-exactly:
+	// g0 at vec2(p)*inv_size -> .x=(p.x-1,p.y), .y=(p.x,p.y), .z=(p.x,p.y-1);
+	// g1 at vec2(p+1)*inv_size -> .x=(p.x,p.y+1), .z=(p.x+1,p.y). Sky exits before g1.
+	vec4 g0 = textureGather(depth_level, vec2(p) * inv_size, 0);
+	float z = g0.y;
 	if (z >= SKY_DEPTH) {
 		imageStore(guide, p, uvec4(0u, floatBitsToUint(z), 0u, 0u));
 		return;
 	}
-	ivec2 hi = size - 1;
-	ivec2 l = max(p - ivec2(1, 0), ivec2(0));
-	ivec2 r = min(p + ivec2(1, 0), hi);
-	ivec2 u_c = max(p - ivec2(0, 1), ivec2(0));
-	ivec2 d_c = min(p + ivec2(0, 1), hi);
-	float dl = texelFetch(depth_level, l, 0).r;
-	float dr = texelFetch(depth_level, r, 0).r;
-	float du = texelFetch(depth_level, u_c, 0).r;
-	float dd = texelFetch(depth_level, d_c, 0).r;
+	vec4 g1 = textureGather(depth_level, vec2(p + 1) * inv_size, 0);
+	float dl = g0.x;
+	float dr = g1.z;
+	float du = g0.z;
+	float dd = g1.x;
 
-	vec2 inv_size = 1.0 / vec2(size);
+	ivec2 hi = size - 1;
 	vec2 step_xy = params.uv_to_view_sb.xy * inv_size;
 	vec2 u = fma((vec2(p) + 0.5) * inv_size, params.uv_to_view_sb.xy, params.uv_to_view_sb.zw);
 	float p23 = params.proj[2][3];
@@ -39,17 +40,17 @@ void main() {
 	float cw = fma(-z, p23, p33);
 	vec3 center = vec3(u * cw, -z);
 
-	bool left = l.x != p.x && (r.x == p.x || abs(dl - z) < abs(dr - z));
-	bool up = u_c.y != p.y && (d_c.y == p.y || abs(du - z) < abs(dd - z));
+	bool left = p.x > 0 && (p.x == hi.x || abs(dl - z) < abs(dr - z));
+	bool up = p.y > 0 && (p.y == hi.y || abs(du - z) < abs(dd - z));
 
 	float zx = left ? dl : dr;
 	float cwx = fma(-zx, p23, p33);
-	float ux = u.x + (left ? -step_xy.x : (r.x != p.x ? step_xy.x : 0.0));
+	float ux = u.x + (left ? -step_xy.x : (p.x < hi.x ? step_xy.x : 0.0));
 	vec3 dx = vec3(ux * cwx, u.y * cwx, -zx) - center;
 
 	float zy = up ? du : dd;
 	float cwy = fma(-zy, p23, p33);
-	float uy = u.y + (up ? -step_xy.y : (d_c.y != p.y ? step_xy.y : 0.0));
+	float uy = u.y + (up ? -step_xy.y : (p.y < hi.y ? step_xy.y : 0.0));
 	vec3 dy = vec3(u.x * cwy, uy * cwy, -zy) - center;
 
 	vec3 n = cross(left ? -dx : dx, up ? dy : -dy);

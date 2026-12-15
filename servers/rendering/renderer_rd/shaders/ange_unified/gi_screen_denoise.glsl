@@ -45,9 +45,10 @@ hvec3 unpack_guide_normal_h(uint packed_n) {
 	return hvec3(uvec3(packed_n & 1023u, (packed_n >> 10u) & 1023u, (packed_n >> 20u) & 1023u)) * half(2.0 / 1022.0) - half(1.0);
 }
 
-float tap_weight_fast_u(hvec3 center_n, float center_z, float neg96_inv_z, uvec2 nb_g, float sw) {
+float tap_weight_fast_u(hvec3 center_n_sc, half center_n_bias, float center_z, float neg96_inv_z, uvec2 nb_g, float sw) {
 	float dz_term = abs(uintBitsToFloat(nb_g.y) - center_z) * neg96_inv_z;
-	half cosine = clamp(dot(center_n, unpack_guide_normal_h(nb_g.x)), half(0.0), half(1.0));
+	hvec3 nb_q = hvec3(uvec3(nb_g.x & 1023u, (nb_g.x >> 10u) & 1023u, (nb_g.x >> 20u) & 1023u));
+	half cosine = clamp(dot(center_n_sc, nb_q) + center_n_bias, half(0.0), half(1.0));
 	half c2 = cosine * cosine;
 	half c4 = c2 * c2;
 	return sw * exp2(dz_term) * float(c4 * c4 * c4);
@@ -143,10 +144,12 @@ vec4 sanitize_gi(vec4 v) {
 #define DO_TAP_P1(dx, dy, sw_val, do_sm)                                                                                       \
 	do {                                                                                                                       \
 		ivec2 tq = clamp(origin + cp + ivec2(dx, dy), ivec2(0), hi);                                                           \
-		float w = tap_weight_fast_u(center_n, center_z, neg96_inv_z, texelFetch(surface_guide, tq, 0).xy, sw_val);             \
+		uvec2 nb_g = texelFetch(surface_guide, tq, 0).xy;                                                                      \
 		vec4 val = texelFetch(raw_gi, tq, 0);                                                                                  \
+		hvec4 nb_b = hvec4(texelFetch(raw_bent, tq, 0));                                                                       \
+		float w = tap_weight_fast_u(center_n_sc, center_n_bias, center_z, neg96_inv_z, nb_g, sw_val);                          \
 		gi_sum += w * val;                                                                                                     \
-		bent_sum += half(w) * hvec4(texelFetch(raw_bent, tq, 0));                                                              \
+		bent_sum += half(w) * nb_b;                                                                                            \
 		if (do_sm) {                                                                                                           \
 			second_moment += w * val.rgb * val.rgb;                                                                            \
 		}                                                                                                                      \
@@ -156,7 +159,7 @@ vec4 sanitize_gi(vec4 v) {
 #define DO_TAP_P2(dx, dy, sw_val)                                                                                              \
 	do {                                                                                                                       \
 		ivec2 tq = clamp(origin + local + 2 * ivec2(dx, dy), ivec2(0), hi);                                                    \
-		float w = tap_weight_fast_u(center_n, center_z, neg96_inv_z, texelFetch(surface_guide, tq, 0).xy, sw_val);             \
+		float w = tap_weight_fast_u(center_n_sc, center_n_bias, center_z, neg96_inv_z, texelFetch(surface_guide, tq, 0).xy, sw_val); \
 		int tap = inner + 2 * ((dy) * INNER.x + (dx));                                                                         \
 		gi_sum += w * gi_first[tap];                                                                                           \
 		bent_sum += half(w) * bent_first[tap];                                                                                 \
@@ -198,7 +201,8 @@ void main() {
 	// Split center tile (part 0, computes variance) from halo (part 1, no variance)
 	// so second_moment is dead before halo work and both 8-tap filters stay unrolled.
 	// Save part-0 center guide in registers so pass 2 avoids a redundant global fetch.
-	hvec3 center_p0_n;
+	hvec3 center_p0_n_sc;
+	half center_p0_n_bias;
 	float center_p0_z;
 	{
 		ivec2 cp = local;
@@ -206,8 +210,11 @@ void main() {
 		ivec2 cq = clamp(origin + cp, ivec2(0), hi);
 		uvec2 cg = texelFetch(surface_guide, cq, 0).xy;
 		hvec3 center_n = unpack_guide_normal_h(cg.x);
+		hvec3 center_n_sc = center_n * half(2.0 / 1022.0);
+		half center_n_bias = -(center_n.x + center_n.y + center_n.z);
 		float center_z = uintBitsToFloat(cg.y);
-		center_p0_n = center_n;
+		center_p0_n_sc = center_n_sc;
+		center_p0_n_bias = center_n_bias;
 		center_p0_z = center_z;
 		vec4 gi = vec4(0.0, 0.0, 0.0, 1.0);
 		hvec4 bent = hvec4(0.0, 1.0, 0.0, 1.0);
@@ -254,6 +261,8 @@ void main() {
 		ivec2 cq = clamp(origin + cp, ivec2(0), hi);
 		uvec2 cg = texelFetch(surface_guide, cq, 0).xy;
 		hvec3 center_n = unpack_guide_normal_h(cg.x);
+		hvec3 center_n_sc = center_n * half(2.0 / 1022.0);
+		half center_n_bias = -(center_n.x + center_n.y + center_n.z);
 		float center_z = uintBitsToFloat(cg.y);
 		vec4 gi = vec4(0.0, 0.0, 0.0, 1.0);
 		hvec4 bent = hvec4(0.0, 1.0, 0.0, 1.0);
@@ -344,7 +353,8 @@ void main() {
 	}
 	int inner = (local.y + 2) * INNER.x + local.x + 2;
 #ifdef USE_DEPTH_GUIDE
-	hvec3 center_n = center_p0_n;
+	hvec3 center_n_sc = center_p0_n_sc;
+	half center_n_bias = center_p0_n_bias;
 	float center_z = center_p0_z;
 	vec4 gi = vec4(0.0, 0.0, 0.0, 1.0);
 	vec4 bent = vec4(0.0, 1.0, 0.0, 1.0);
@@ -463,7 +473,6 @@ void main() {
 		bent.xyz = blen2 > 1e-8 ? (bent.xyz * inversesqrt(blen2)) : load_bent(local).xyz;
 	}
 #endif
-	gi = sanitize_gi(gi);
 	imageStore(dst_gi, p, gi);
 	imageStore(dst_bent, p, bent);
 }

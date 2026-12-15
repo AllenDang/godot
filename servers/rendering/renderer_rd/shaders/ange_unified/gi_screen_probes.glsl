@@ -16,7 +16,9 @@ layout(r32f, set = 0, binding = 0) uniform writeonly image2D dst_gi;
 layout(rgba16f, set = 0, binding = 0) uniform writeonly image2D dst_gi;
 layout(set = 0, binding = 1) uniform sampler2D prev_color_mip_tex;
 #endif
+#ifndef USE_DEPTH_GUIDE
 layout(set = 0, binding = 2) uniform sampler2D linear_depth;
+#endif
 #ifndef AO_ONLY
 layout(rgba8_snorm, set = 0, binding = 3) uniform writeonly image2D dst_bent;
 #endif

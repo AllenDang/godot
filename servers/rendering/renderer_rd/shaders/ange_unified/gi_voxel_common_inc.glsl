@@ -78,7 +78,7 @@ int voxel_brick_index(ivec3 cell) {
 }
 
 bool inside_voxels(ivec3 p) {
-	return all(greaterThanEqual(p, ivec3(0))) && all(lessThan(p, VOXEL_SIZE));
+	return ((uint(p.x) | uint(p.z)) < 64u) && (uint(p.y) < 32u);
 }
 
 int voxel_axis(vec3 n) {
@@ -193,18 +193,18 @@ bool trace_voxels_mat(vec3 start, vec3 direction, float max_t, out ivec3 cell, o
 		uint coverage = voxels.words[idx];
 		uint mask = voxel_faces(coverage);
 #else
-		int brick = voxel_brick_index(cell);
-		uint bword = uint(brick >> 5);
-		uvec4 bw = voxel_params.bricks[bword >> 2u];
-		uint blane = bword & 3u;
-		uint bbits = (blane < 2u) ? ((blane == 0u) ? bw.x : bw.y) : ((blane == 2u) ? bw.z : bw.w);
-		if ((bbits & (1u << (brick & 31))) == 0u) {
+		uvec4 bw = voxel_params.bricks[cell.z >> 2];
+		int blane = cell.y >> 3;
+		uint bbits = (blane < 2) ? ((blane == 0) ? bw.x : bw.y) : ((blane == 2) ? bw.z : bw.w);
+		if ((bbits & (1u << (((cell.y & 4) << 2) | (cell.x >> 2)))) == 0u) {
 #ifdef ANGE_SAMPLE_WORLD_REFLECTION
 			in_receiver_shell = false;
 #endif
-			// Advance the same cell DDA to the first plane outside this empty brick.
-			ivec3 local = cell & 3;
-			ivec3 remaining = mix(local, 3 - local, pos_dir);
+			// Advance the same cell DDA to the first plane outside this empty brick, or
+			// leap across the entire 64x8x4 brick slab in one step when all 32 bits are 0.
+			ivec3 mask_lo = (bbits == 0u) ? ivec3(63, 7, 3) : ivec3(3);
+			ivec3 local = cell & mask_lo;
+			ivec3 remaining = mix(local, mask_lo - local, pos_dir);
 			vec3 far_planes = boundary + vec3(remaining) * inv;
 			float end = min(far_planes.x, min(far_planes.y, far_planes.z));
 			if (end >= max_t) {

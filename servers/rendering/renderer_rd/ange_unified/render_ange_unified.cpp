@@ -2168,14 +2168,34 @@ void RenderAngeUnified::_render_scene(RenderDataRD *p_render_data, const Color &
 			(!env_hf_configured || env_hf_data.control[3] <= 0.0f || env_hf_data.control[0] <= 0.0f || env_hf_data.density[0] <= 0.0f);
 	bool sky_capture_simple = true;
 	if (is_environment(p_render_data->environment)) {
+		const Basis sky_orient = environment_get_sky_orientation(p_render_data->environment);
 		const RID sky_rid = environment_get_sky(p_render_data->environment);
 		float cap_data[4] = {};
 		float cap_fallback[4] = {};
 		if (sky.sky_get_capture_sampling(sky_rid, is_reflection_probe, cap_data, cap_fallback) && cap_data[0] != 0.0f) {
 			Basis old_corr, next_corr;
-			sky.sky_get_capture_orientation_corrections(sky_rid, environment_get_sky_orientation(p_render_data->environment), old_corr, next_corr);
+			sky.sky_get_capture_orientation_corrections(sky_rid, sky_orient, old_corr, next_corr);
 			const bool old_needs_xform = ((uint32_t(cap_data[3]) & 1u) != 0u) && !old_corr.is_equal_approx(Basis());
 			sky_capture_simple = (cap_data[1] == 0.0f) && (cap_data[2] > 0.0f) && !old_needs_xform;
+		}
+		if (sky_capture_simple && !sky_orient.is_equal_approx(Basis())) {
+			sky_capture_simple = false;
+		}
+	}
+	if (sky_capture_simple) {
+		const Basis &cam_b = p_render_data->scene_data->cam_transform.basis;
+		const Vector3 c0 = cam_b.get_column(0);
+		const Vector3 c1 = cam_b.get_column(1);
+		const Vector3 c2 = cam_b.get_column(2);
+		const bool cam_orthonormal = !is_reflection_probe && !is_multiview &&
+				Math::is_equal_approx(c0.length_squared(), 1.0f, 1e-3f) &&
+				Math::is_equal_approx(c1.length_squared(), 1.0f, 1e-3f) &&
+				Math::is_equal_approx(c2.length_squared(), 1.0f, 1e-3f) &&
+				Math::abs(c0.dot(c1)) < 1e-3f &&
+				Math::abs(c0.dot(c2)) < 1e-3f &&
+				Math::abs(c1.dot(c2)) < 1e-3f;
+		if (!cam_orthonormal) {
+			sky_capture_simple = false;
 		}
 	}
 	{

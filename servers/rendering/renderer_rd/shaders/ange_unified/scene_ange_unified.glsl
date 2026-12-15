@@ -1657,7 +1657,7 @@ void main() {
 	/////////////////////// FORWARD / DEPTH / ESCAPE-HATCH PATH /////////////////////
 
 #ifndef MODE_RENDER_DEPTH
-#if !defined(FOG_DISABLED) && (!defined(WRITE_FOG_MASK) || defined(MATERIAL_INLINE_FOG))
+#if defined(USE_SHADOW_TO_OPACITY) && !defined(FOG_DISABLED) && (!defined(WRITE_FOG_MASK) || defined(MATERIAL_INLINE_FOG))
 #ifndef CUSTOM_FOG_USED
 	if (!sc_skip_native_height_fog() && scene_data.height_fog.options.z > 0.0) {
 		use_native_height_fog = true;
@@ -1770,6 +1770,7 @@ void main() {
 	hvec3 indirect_normal = normal;
 #endif
 
+#ifdef ANGE_FORWARD_WORLD_REFLECTIONS
 	if (sc_scene_use_reflection_cubemap()) {
 		hvec3 ref_vec = reflect(-view, indirect_normal);
 		ref_vec = mix(ref_vec, indirect_normal, roughness * roughness);
@@ -1791,9 +1792,16 @@ void main() {
 	} else {
 		indirect_specular_light = hvec3(ange_unified.flat_reflection.rgb);
 	}
-
 #if defined(CUSTOM_RADIANCE_USED)
 	indirect_specular_light = mix(indirect_specular_light, custom_radiance.rgb, custom_radiance.a);
+#endif
+#else
+	if (!sc_scene_use_reflection_cubemap()) {
+		indirect_specular_light = hvec3(ange_unified.flat_reflection.rgb);
+#if defined(CUSTOM_RADIANCE_USED)
+		indirect_specular_light = mix(indirect_specular_light, custom_radiance.rgb, custom_radiance.a);
+#endif
+	}
 #endif
 
 #ifndef USE_LIGHTMAP
@@ -1813,8 +1821,18 @@ void main() {
 		if (bool(scene_data.flags & SCENE_DATA_FLAGS_USE_AMBIENT_LIGHT) && sc_scene_use_ambient_cubemap()) {
 			float bent_hemi_fwd = clamp(gi_bn_fwd.y * 0.5 + 0.5, 0.0, 1.0);
 			vec3 flat_amb_fwd = scene_data.ambient_light_color_energy.rgb * mix(vec3(0.72, 0.65, 0.58), vec3(1.10, 1.12, 1.16), bent_hemi_fwd);
+#if defined(ANGE_UNIFIED_FORWARD_SPEC_FLAGS) && !defined(ANGE_FORWARD_WORLD_REFLECTIONS)
+			// When sky_orientation == Identity and camera basis is orthonormal,
+			// radiance_inverse_xform * mat3(read_view_matrix) == Identity and gi_bn_fwd is unit-length,
+			// killing read_view_matrix's 9-GPR live range across hybrid GI and saving 2 mat3*vec3 + normalize.
+			// Excluded from ANGE_FORWARD_WORLD_REFLECTIONS (ver=20) to stay within Adreno qglc's link cap.
+			vec3 ambient_dir_fwd = sc_sky_capture_simple()
+					? gi_bn_fwd
+					: (scene_data.radiance_inverse_xform * normalize(mat3(read_view_matrix) * gi_bn_fwd));
+#else
 			vec3 bent_v_fwd = normalize(mat3(read_view_matrix) * gi_bn_fwd);
 			vec3 ambient_dir_fwd = scene_data.radiance_inverse_xform * bent_v_fwd;
+#endif
 #ifdef USE_RADIANCE_OCTMAP_ARRAY
 			float ambient_lod_fwd = vec3_to_oct_lod(dFdx(ambient_dir_fwd), dFdy(ambient_dir_fwd), scene_data_block.data.radiance_pixel_size);
 			vec3 oct_amb_fwd = sample_sky_radiance(ambient_dir_fwd, MAX_ROUGHNESS_LOD, ambient_lod_fwd).rgb;
@@ -1921,6 +1939,7 @@ void main() {
 
 	// The per-instance list uses the same volume priority as the tile pass.
 	uint probe_count = sc_reflection_probes(8u);
+	vec4 local = vec4(0.0);
 #ifdef ANGE_FORWARD_WORLD_REFLECTIONS
 	{
 #else
@@ -1928,7 +1947,6 @@ void main() {
 #endif
 		uvec2 indices = instances.data[draw_call.instance_index].reflection_probes;
 		vec3 reflected = vec3(mix(reflect(-view, indirect_normal), indirect_normal, roughness * roughness));
-		vec4 local = vec4(0.0);
 #ifdef LIGHT_CLEARCOAT_USED
 		vec4 local_coat = vec4(0.0);
 		float coat_roughness = mix(0.001, 0.1, float(clearcoat_roughness));
@@ -1971,11 +1989,43 @@ void main() {
 		}
 #endif
 #endif
-		indirect_specular_light = hvec3(vec3(indirect_specular_light) * (1.0 - local.a) + local.rgb);
 #ifdef LIGHT_CLEARCOAT_USED
 		cc_specular_light = hvec3(vec3(cc_specular_light) * (1.0 - local_coat.a) + local_coat.rgb);
 #endif
 	}
+#ifndef ANGE_FORWARD_WORLD_REFLECTIONS
+	// Evaluate sky reflection IBL after hybrid GI so indirect_specular_light does not
+	// occupy live registers across screen/world GI evaluation.
+	if (sc_scene_use_reflection_cubemap()) {
+		hvec3 ref_vec = reflect(-view, indirect_normal);
+		ref_vec = mix(ref_vec, indirect_normal, roughness * roughness);
+		half horizon = min(half(1.0) + dot(ref_vec, indirect_normal), half(1.0));
+		ref_vec = hvec3(scene_data.radiance_inverse_xform * vec3(ref_vec));
+#ifdef USE_RADIANCE_OCTMAP_ARRAY
+		float lod;
+		float blend = modf(float(sqrt(roughness)) * MAX_ROUGHNESS_LOD, lod);
+		float ref_lod = vec3_to_oct_lod(dFdx(vec3(ref_vec)), dFdy(vec3(ref_vec)), scene_data_block.data.radiance_pixel_size);
+		indirect_specular_light = hvec3(sample_sky_radiance_pair(vec3(ref_vec), lod, min(lod + 1.0, MAX_ROUGHNESS_LOD), blend, ref_lod));
+#else
+		float lod = float(sqrt(roughness)) * MAX_ROUGHNESS_LOD;
+		indirect_specular_light = hvec3(sample_sky_radiance(vec3(ref_vec), 0.0, lod).rgb);
+#endif
+		if (scene_data.sky_capture_data.x == 0.0) {
+			indirect_specular_light *= REFLECTION_MULTIPLIER;
+		}
+		indirect_specular_light *= half(scene_data.IBL_exposure_normalization) * horizon * horizon * half(scene_data.ambient_light_color_energy.a);
+#if defined(CUSTOM_RADIANCE_USED)
+		indirect_specular_light = mix(indirect_specular_light, custom_radiance.rgb, custom_radiance.a);
+#endif
+	}
+#endif
+#ifdef ANGE_FORWARD_WORLD_REFLECTIONS
+	indirect_specular_light = hvec3(vec3(indirect_specular_light) * (1.0 - local.a) + local.rgb);
+#else
+	if (probe_count > 0u) {
+		indirect_specular_light = hvec3(vec3(indirect_specular_light) * (1.0 - local.a) + local.rgb);
+	}
+#endif
 	ambient_light *= albedo.rgb;
 #endif // !AMBIENT_LIGHT_DISABLED
 
@@ -2005,6 +2055,12 @@ void main() {
 #endif
 #endif
 	}
+#endif
+
+#ifndef USE_SHADOW_TO_OPACITY
+	// Collapse emission + ambient + indirect specular into ambient_light before direct
+	// shadow/lighting loops so emission and indirect_specular_light free live GPRs across PCSS.
+	ambient_light = emission + ambient_light * (half(1.0) - metallic) + indirect_specular_light;
 #endif
 
 #ifdef USE_VERTEX_LIGHTING
@@ -2176,12 +2232,44 @@ void main() {
 	diffuse_light *= ao;
 	direct_specular_light *= ao;
 	diffuse_light *= half(1.0) - metallic;
+#ifdef USE_SHADOW_TO_OPACITY
 	ambient_light *= half(1.0) - metallic;
+#endif
 
 #ifdef MODE_UNSHADED
 	hvec4 out_color = hvec4(albedo, alpha);
-#else
+#elif defined(USE_SHADOW_TO_OPACITY)
 	hvec4 out_color = hvec4(emission + ambient_light + diffuse_light + direct_specular_light + indirect_specular_light, alpha);
+#else
+	hvec4 out_color = hvec4(ambient_light + diffuse_light + direct_specular_light, alpha);
+#endif
+
+// Evaluate forward fog after lighting/GI/reflections/shadows so fog registers do not
+// inflate peak GPR pressure across the heavy shading loop.
+#if !defined(USE_SHADOW_TO_OPACITY) && !defined(FOG_DISABLED) && (!defined(WRITE_FOG_MASK) || defined(MATERIAL_INLINE_FOG))
+#ifndef CUSTOM_FOG_USED
+	if (!sc_skip_native_height_fog() && scene_data.height_fog.options.z > 0.0) {
+		use_native_height_fog = true;
+		native_height_fog = native_height_fog_process(vertex);
+	} else if (!sc_disable_fog() && bool(scene_data.flags & SCENE_DATA_FLAGS_USE_FOG)) {
+		fog = fog_process(vertex);
+	}
+#endif
+	if (!sc_skip_native_ap() && native_ap_enabled()) {
+		vec4 ap = native_ap_process(vertex);
+		if (!use_native_height_fog) {
+			native_height_fog = vec4(vec3(fog.rgb) * float(fog.a) / max(scene_data.emissive_exposure_normalization, 1e-8), 1.0 - float(fog.a));
+		}
+		native_height_fog = vec4(native_height_fog.rgb + native_height_fog.a * ap.rgb, native_height_fog.a * clamp(ap.a, 0.0, 1.0));
+#ifdef ANGE_UNIFIED_FORWARD_SPEC_FLAGS
+		if (!sc_no_fog_debug() && scene_data.aerial_perspective.z > 0.0) {
+#else
+		if (scene_data.aerial_perspective.z > 0.0) {
+#endif
+			native_height_fog = ap;
+		}
+		use_native_height_fog = true;
+	}
 #endif
 
 #ifndef FOG_DISABLED

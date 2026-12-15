@@ -889,7 +889,7 @@ void RealtimeHybridGI::update_world_and_screen_probes(
 					image(0, raw), sampled(2, nearest_sampler, depth), params);
 		} else if (use_guide) {
 			screen_set = uset_cache->get_cache(screen_shader.version_get_shader(screen_shader_version, SCREEN_WITH_GUIDE), 0,
-					image(0, raw), sampled(1, nearest_sampler, r_screen.radiance), sampled(2, nearest_sampler, depth), image(3, bent),
+					image(0, raw), sampled(1, nearest_sampler, r_screen.radiance), image(3, bent),
 					params, sampled(5, nearest_sampler, guide));
 		} else {
 			screen_set = uset_cache->get_cache(screen_shader.version_get_shader(screen_shader_version, SCREEN_FULL), 0,
