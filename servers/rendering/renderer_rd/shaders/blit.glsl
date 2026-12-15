@@ -109,15 +109,15 @@ vec3 linear_to_srgb(vec3 color) {
 }
 
 #include "display_color_inc.glsl"
-layout(binding = 1) uniform sampler2D stbn_atlas;
+layout(binding = 1) uniform sampler2DArray stbn_atlas;
 layout(binding = 2) uniform sampler2D ui_overlay_rt;
 #include "effects/animated_dither_inc.glsl"
 float dither_code(ivec2 p) {
 	if (data.dither_levels < 0) return animated_ign_tpdf(vec2(p), data.frame_index);
-	ivec2 row = ivec2(0, int(data.frame_index & 63u) * 64);
+	int slice = int(data.frame_index & 63u);
 	ivec2 q = ivec2(-p.y, p.x) + ivec2(23, 41);
-	float a = texelFetch(stbn_atlas, (p & 63) + row, 0).r;
-	float b = texelFetch(stbn_atlas, (q & 63) + row, 0).r;
+	float a = texelFetch(stbn_atlas, ivec3(p & 63, slice), 0).r;
+	float b = texelFetch(stbn_atlas, ivec3(q & 63, slice), 0).r;
 	return ((a + b) * 255.0 + 1.0) / 256.0 - 1.0;
 }
 

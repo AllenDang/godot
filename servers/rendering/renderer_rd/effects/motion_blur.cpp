@@ -74,9 +74,9 @@ MotionBlur::MotionBlur() {
 			pipelines[i] = gather_pipelines[0];
 			continue;
 		}
-		Vector<String> variants{ "" };
+		Vector<String> variants{ fp16_def };
 		if (i == FLATTEN && !rd->has_feature(RD::SUPPORTS_FRAMEBUFFER_DEPTH_RESOLVE)) {
-			variants.push_back("#define MSAA_INPUT");
+			variants.push_back(fp16_def + "#define MSAA_INPUT\n");
 		}
 		shaders[i]->initialize(variants);
 		versions[i] = shaders[i]->version_create();
@@ -193,7 +193,8 @@ RID MotionBlur::process(const Ref<RenderSceneBuffersRD> &rb, const RenderSceneDa
 	correction.set_depth_correction(scene.flip_y);
 	auto *sets = UniformSetCacheRD::get_singleton();
 	RID sampler = MaterialStorage::get_singleton()->sampler_rd_get_default(RSE::CANVAS_ITEM_TEXTURE_FILTER_NEAREST, RSE::CANVAS_ITEM_TEXTURE_REPEAT_DISABLED);
-	auto sample = [&](int binding, RID texture) { return RD::Uniform(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, binding, { sampler, texture }); };
+	RID linear_sampler = MaterialStorage::get_singleton()->sampler_rd_get_default(RSE::CANVAS_ITEM_TEXTURE_FILTER_LINEAR, RSE::CANVAS_ITEM_TEXTURE_REPEAT_DISABLED);
+	auto sample = [&](int binding, RID texture, bool linear = false) { return RD::Uniform(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, binding, { linear ? linear_sampler : sampler, texture }); };
 	auto image = [](int binding, RID texture) { return RD::Uniform(RD::UNIFORM_TYPE_IMAGE, binding, texture); };
 
 	const bool fuse_sep = p_fuse_sep_trans && rb->has_texture(SNAME("separate_translucency"), SNAME("color")) && rb->has_texture(SNAME("separate_translucency"), SNAME("modulate"));
@@ -235,9 +236,9 @@ RID MotionBlur::process(const Ref<RenderSceneBuffersRD> &rb, const RenderSceneDa
 		if (eye == 0) {
 			RENDER_TIMESTAMP("MB: Flatten+Tile");
 		}
+		// Fused 16x16 FLATTEN + TILE_MAX eliminates a full-res dispatch, barrier, and velocity_flat readback.
 		dispatch(FLATTEN, sets->get_cache(msaa ? msaa_kernel : kernels[FLATTEN], 0, params,
-								  sample(1, rb->get_velocity_buffer(msaa, eye)), sample(2, depth), image(3, flat)), flat_size, nullptr, msaa);
-		dispatch(TILE_MAX, sets->get_cache(kernels[TILE_MAX], 0, sample(0, flat), image(1, tile)), flat_size);
+								  sample(1, rb->get_velocity_buffer(msaa, eye)), sample(2, depth), image(3, flat), image(4, tile)), flat_size, nullptr, msaa);
 		dispatch(NEIGHBOR_MAX, sets->get_cache(kernels[NEIGHBOR_MAX], 0, sample(0, tile), image(1, neighbor)), tiles);
 		if (eye == 0) {
 			RENDER_TIMESTAMP("MB: Gather");
@@ -269,7 +270,7 @@ RID MotionBlur::process(const Ref<RenderSceneBuffersRD> &rb, const RenderSceneDa
 			RID sep_depth = (rb->get_msaa_3d() != RSE::VIEWPORT_MSAA_DISABLED && !rd->has_feature(RD::SUPPORTS_FRAMEBUFFER_DEPTH_RESOLVE))
 					? rb->get_texture_slice(RB_SCOPE_BUFFERS, RB_TEX_BACK_DEPTH, eye, 0)
 					: rb->get_depth_texture(eye);
-			dispatch(GATHER, sets->get_cache(gather_kernels[gather_variant], 0, sample(0, color), sample(1, flat), sample(2, neighbor), image(3, output_slice(rb, eye)), sample(4, prev_flat), sample(5, sep_col), sample(6, sep_mod), sample(7, sep_depth)), size, &gather_push, false, gather_variant);
+			dispatch(GATHER, sets->get_cache(gather_kernels[gather_variant], 0, sample(0, color), sample(1, flat), sample(2, neighbor), image(3, output_slice(rb, eye)), sample(4, prev_flat), sample(5, sep_col, true), sample(6, sep_mod, true), sample(7, sep_depth)), size, &gather_push, false, gather_variant);
 		} else {
 			dispatch(GATHER, sets->get_cache(gather_kernels[gather_variant], 0, sample(0, color), sample(1, flat), sample(2, neighbor), image(3, output_slice(rb, eye)), sample(4, prev_flat)), size, &gather_push, false, gather_variant);
 		}

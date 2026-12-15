@@ -107,7 +107,10 @@ private:
 		TONEMAP_MOBILE_FLAG_USE_EVEN_GLOW_EXTENT = (1 << 24),
 		TONEMAP_MOBILE_FLAG_USE_CINEMA_OPTICS = (1 << 25),
 		TONEMAP_MOBILE_FLAG_USE_SEP_TRANS = (1 << 26),
-		TONEMAP_MOBILE_ADRENO_BUG = (1 << 27), // Needs to be last so we force the pipeline cache to specify specializations for all variants.
+		TONEMAP_MOBILE_FLAG_USE_SEP_TRANS_UPSCALED = (1 << 27),
+		TONEMAP_MOBILE_FLAG_USE_FILM_GRAIN = (1 << 28),
+		TONEMAP_MOBILE_FLAG_USE_LENS_DISTORTION = (1 << 29),
+		TONEMAP_MOBILE_ADRENO_BUG = (1 << 30), // Needs to be last so we force the pipeline cache to specify specializations for all variants.
 	};
 
 	struct TonemapPushConstant {

@@ -54,7 +54,7 @@ layout(set = 3, binding = 0) uniform sampler2D source_color_correction;
 #else
 layout(set = 3, binding = 0) uniform sampler3D source_color_correction;
 #endif
-layout(set = 3, binding = 1) uniform sampler2D stbn_atlas;
+layout(set = 3, binding = 1) uniform sampler2DArray stbn_atlas;
 
 #define FLAG_USE_BCS (1 << 0)
 #define FLAG_USE_GLOW (1 << 1)
@@ -843,10 +843,10 @@ vec3 do_fxaa(vec3 color, float exposure, vec2 uv_interp) {
 // Unified 64-frame Spatio-Temporal Blue Noise (STBN) triangular-PDF dithering.
 vec3 screen_space_dither(vec2 frag_coord, float bit_alignment_diviser) {
 	ivec2 p = ivec2(frag_coord);
-	int row = int(params.frame_index & 63u) * 64;
+	int slice = int(params.frame_index & 63u);
 	ivec2 q = ivec2(-p.y, p.x) + ivec2(23, 41);
-	float n1 = texelFetch(stbn_atlas, (p & 63) + ivec2(0, row), 0).r;
-	float n2 = texelFetch(stbn_atlas, (q & 63) + ivec2(0, row), 0).r;
+	float n1 = texelFetch(stbn_atlas, ivec3(p & 63, slice), 0).r;
+	float n2 = texelFetch(stbn_atlas, ivec3(q & 63, slice), 0).r;
 	n1 = (n1 * 255.0 + 0.5) / 256.0;
 	n2 = (n2 * 255.0 + 0.5) / 256.0;
 	return vec3((n1 + n2 - 1.0) / bit_alignment_diviser);

@@ -234,15 +234,25 @@ uint64_t RendererCompositorRD::frame = 1;
 
 RID RendererCompositorRD::get_stbn_texture() {
 	if (blit.stbn_texture.is_null()) {
+		constexpr uint32_t SLICE_SIZE = 64;
+		constexpr uint32_t SLICE_BYTES = SLICE_SIZE * SLICE_SIZE;
+		const uint32_t layer_count = sizeof(stbn_atlas) / SLICE_BYTES;
 		RD::TextureFormat tf;
+		tf.texture_type = RD::TEXTURE_TYPE_2D_ARRAY;
 		tf.format = RD::DATA_FORMAT_R8_UNORM;
-		tf.width = 64;
-		tf.height = sizeof(stbn_atlas) / tf.width;
+		tf.width = SLICE_SIZE;
+		tf.height = SLICE_SIZE;
+		tf.array_layers = layer_count;
 		tf.usage_bits = RD::TEXTURE_USAGE_SAMPLING_BIT;
-		Vector<uint8_t> bytes;
-		bytes.resize(sizeof(stbn_atlas));
-		memcpy(bytes.ptrw(), stbn_atlas, sizeof(stbn_atlas));
-		blit.stbn_texture = RD::get_singleton()->texture_create(tf, RD::TextureView(), { bytes });
+		Vector<Vector<uint8_t>> layers;
+		layers.resize(layer_count);
+		for (uint32_t i = 0; i < layer_count; ++i) {
+			Vector<uint8_t> slice;
+			slice.resize(SLICE_BYTES);
+			memcpy(slice.ptrw(), stbn_atlas + i * SLICE_BYTES, SLICE_BYTES);
+			layers.write[i] = slice;
+		}
+		blit.stbn_texture = RD::get_singleton()->texture_create(tf, RD::TextureView(), layers);
 	}
 	return blit.stbn_texture;
 }
