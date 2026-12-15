@@ -56,10 +56,10 @@ CopyEffects::CopyEffects(BitField<RasterEffects> p_raster_effects) {
 		Vector<String> blur_modes;
 		blur_modes.push_back("\n#define MODE_MIPMAP\n"); // BLUR_MIPMAP
 		blur_modes.push_back("\n#define MODE_GAUSSIAN_BLUR\n"); // BLUR_MODE_GAUSSIAN_BLUR
-		blur_modes.push_back("\n#define MODE_GLOW_GATHER\n"); // BLUR_MODE_GAUSSIAN_GLOW_GATHER
-		blur_modes.push_back("\n#define MODE_GLOW_GATHER\n#define METER_MRT\n");
-		blur_modes.push_back("\n#define MODE_GLOW_GATHER\n#define METER_ONLY\n");
-		blur_modes.push_back("\n#define MODE_GLOW_GATHER\n#define METER_MRT\n#define PHYSICAL\n");
+		blur_modes.push_back(fp16_def + "\n#define MODE_GLOW_GATHER\n"); // BLUR_MODE_GAUSSIAN_GLOW_GATHER
+		blur_modes.push_back(fp16_def + "\n#define MODE_GLOW_GATHER\n#define METER_MRT\n");
+		blur_modes.push_back(fp16_def + "\n#define MODE_GLOW_GATHER\n#define METER_ONLY\n");
+		blur_modes.push_back(fp16_def + "\n#define MODE_GLOW_GATHER\n#define METER_MRT\n#define PHYSICAL\n");
 		blur_modes.push_back(fp16_def + "\n#define MODE_GLOW_DOWNSAMPLE\n"); // BLUR_MODE_GAUSSIAN_GLOW_DOWNSAMPLE
 		blur_modes.push_back(fp16_def + "\n#define MODE_GLOW_UPSAMPLE\n"); // BLUR_MODE_GAUSSIAN_GLOW_UPSAMPLE
 		blur_modes.push_back("\n#define MODE_COPY\n"); // BLUR_MODE_COPY

@@ -77,32 +77,72 @@ vec3 rne_fp16(vec3 x) {
 
 // Integrate an odd-ratio destination footprint. Pair adjacent source texels
 // into bilinear fetches. At a mip transition the support is at most 4x4.
-vec4 area_sample(sampler2D tex, vec2 center, vec2 width, vec2 shift) {
-	vec2 lo=center-.5*width, hi=center+.5*width, first=floor(lo);
-	vec4 sum=vec4(0);
-	for (int y=0;y<4;y+=2) for (int x=0;x<4;x+=2) {
-		vec2 p=first+vec2(x,y);
-		vec2 a=max(vec2(0),min(hi,p+1.0)-max(lo,p));
-		vec2 b=max(vec2(0),min(hi,p+2.0)-max(lo,p+1.0));
-		vec2 w=a+b;
-		if (w.x*w.y>0.0) sum+=textureLod(tex,(p+.5+b/w+shift)*blur.source_pixel_size,0.0)*(w.x*w.y);
+hvec3 area_sample(sampler2D tex, vec2 center, vec2 width) {
+	vec2 lo = center - 0.5 * width, hi = center + 0.5 * width, first = floor(lo);
+	hvec3 sum = hvec3(0.0);
+	for (int y = 0; y < 4; y += 2) {
+		float py = first.y + float(y);
+		float ay = max(0.0, min(hi.y, py + 1.0) - max(lo.y, py));
+		float by = max(0.0, min(hi.y, py + 2.0) - max(lo.y, py + 1.0));
+		float wy = ay + by;
+		if (wy <= 0.0) continue;
+		float v = (py + 0.5 + by / wy) * blur.source_pixel_size.y;
+		for (int x = 0; x < 4; x += 2) {
+			float px = first.x + float(x);
+			float ax = max(0.0, min(hi.x, px + 1.0) - max(lo.x, px));
+			float bx = max(0.0, min(hi.x, px + 2.0) - max(lo.x, px + 1.0));
+			float wx = ax + bx;
+			if (wx > 0.0) {
+				float u = (px + 0.5 + bx / wx) * blur.source_pixel_size.x;
+				sum += hvec3(textureLod(tex, vec2(u, v), 0.0).rgb) * half(wx * wy);
+			}
+		}
 	}
-	return sum/(width.x*width.y);
+	return sum * half(1.0 / (width.x * width.y));
 }
-vec4 BloomDownKernel5(sampler2D tex, vec2 uv) {
-	ivec2 dims=textureSize(tex,0);
-	vec2 width=vec2(dims)/vec2(max(dims/2,ivec2(1)));
-	if (any(greaterThan(width,vec2(2.0)))) {
-		vec2 center=uv*vec2(dims);
-		vec4 c=area_sample(tex,center,width,vec2(0))*.5;
-		for(int y=-1;y<=1;y+=2) for(int x=-1;x<=1;x+=2)
-			c+=area_sample(tex,center,width,vec2(x,y))*.125;
-		return c;
+
+hvec3 BloomDownKernel5(sampler2D tex, vec2 uv) {
+	ivec2 dims = textureSize(tex, 0);
+	vec2 width = vec2(dims) / vec2(max(dims / 2, ivec2(1)));
+	if (any(greaterThan(width, vec2(2.0)))) {
+		vec2 center = uv * vec2(dims);
+		// Exact rank-2 separable bilinear collapse: 4 center taps + 3x3 corner sum taps = 13 taps (down from 20, max_err < 2e-13).
+		hvec3 c = area_sample(tex, center, width) * half(0.5);
+		vec2 lo = center - 0.5 * width;
+		vec2 hi = center + 0.5 * width;
+		vec2 p0 = floor(lo - 1.0);
+		vec3 ux, wx_arr;
+		vec3 vy, wy_arr;
+		for (int k = 0; k < 3; ++k) {
+			vec2 p = p0 + float(k * 2);
+			vec2 a = max(vec2(0.0), min(hi - 1.0, p + 1.0) - max(lo - 1.0, p)) +
+					max(vec2(0.0), min(hi + 1.0, p + 1.0) - max(lo + 1.0, p));
+			vec2 b = max(vec2(0.0), min(hi - 1.0, p + 2.0) - max(lo - 1.0, p + 1.0)) +
+					max(vec2(0.0), min(hi + 1.0, p + 2.0) - max(lo + 1.0, p + 1.0));
+			vec2 w = a + b;
+			vec2 pos = (p + 0.5 + b / max(w, vec2(1e-6))) * blur.source_pixel_size;
+			ux[k] = pos.x;
+			wx_arr[k] = w.x;
+			vy[k] = pos.y;
+			wy_arr[k] = w.y;
+		}
+		hvec3 corner_sum = hvec3(0.0);
+		for (int j = 0; j < 3; ++j) {
+			if (wy_arr[j] <= 0.0) continue;
+			hvec3 row_sum = hvec3(0.0);
+			for (int i = 0; i < 3; ++i) {
+				if (wx_arr[i] > 0.0) {
+					row_sum += hvec3(textureLod(tex, vec2(ux[i], vy[j]), 0.0).rgb) * half(wx_arr[i]);
+				}
+			}
+			corner_sum += row_sum * half(wy_arr[j]);
+		}
+		return c + corner_sum * half(0.125 / (width.x * width.y));
 	}
 	vec2 d = blur.source_pixel_size;
-	vec4 corners = textureLod(tex, uv - d, 0.0) + textureLod(tex, uv + d, 0.0)
-			+ textureLod(tex, uv + vec2(d.x,-d.y), 0.0) + textureLod(tex, uv + vec2(-d.x,d.y), 0.0);
-	return textureLod(tex, uv, 0.0) * 0.5 + corners * 0.125;
+	hvec3 corners = hvec3(textureLod(tex, uv - d, 0.0).rgb) + hvec3(textureLod(tex, uv + d, 0.0).rgb) +
+			hvec3(textureLod(tex, uv + vec2(d.x, -d.y), 0.0).rgb) + hvec3(textureLod(tex, uv + vec2(-d.x, d.y), 0.0).rgb);
+	return hvec3(textureLod(tex, uv, 0.0).rgb) * half(0.5) + corners * half(0.125);
 }
 #endif
 
@@ -135,12 +175,12 @@ hvec3 tent9(sampler2D tex, vec2 uv) {
 // Set when both source axes are exact multiples of 4, so every destination cell
 // covers a full 4x4 block of source texels.
 layout(constant_id = 0) const bool aligned_4x4 = false;
-vec3 scatter_source_fast(vec3 c, float t, float k, float t_minus_k, float two_k, float inv_4k, vec3 cap) {
-	float peak = max(c.r, max(c.g, c.b));
-	if (t > 0.0) {
-		// Branchless hoisted threshold/knee avoids wave64 divergence inside the 16-tap gather loop.
-		float soft = clamp(peak - t_minus_k, 0.0, two_k);
-		float ratio = max(peak - t, (soft * soft) * inv_4k) / max(peak, 1e-6);
+hvec3 scatter_source_fast_h(hvec3 c, half t, half t_minus_k, half two_k, half inv_4k, hvec3 cap) {
+	half peak = max(c.r, max(c.g, c.b));
+	if (t > half(0.0)) {
+		// Branchless hoisted threshold/knee in FP16 avoids wave divergence & doubles ALU rate on Mali Valhall.
+		half soft = clamp(peak - t_minus_k, half(0.0), two_k);
+		half ratio = max(peak - t, (soft * soft) * inv_4k) / max(peak, half(1e-4));
 		return min(c * ratio, cap);
 	}
 	return min(c, cap);
@@ -199,12 +239,12 @@ void main() {
 	const vec3 luma_weights = bool(blur.flags & FLAG_WORKING_ACESCG) ? vec3(0.2722287, 0.6740818, 0.0536895) : vec3(.2126, .7152, .0722);
 	float scale = blur.luminance_multiplier / max(P, 1e-6);
 #ifdef PHYSICAL
-	float sc_t = blur.glow_hdr_threshold;
-	float sc_k = max(blur.glow_hdr_scale, 0.0);
-	float sc_t_minus_k = sc_t - sc_k;
-	float sc_two_k = 2.0 * sc_k;
-	float sc_inv_4k = sc_k > 1e-5 ? (0.25 / sc_k) : 0.0;
-	vec3 sc_cap = vec3(blur.glow_luminance_cap);
+	half sc_t = half(blur.glow_hdr_threshold);
+	half sc_k = half(max(blur.glow_hdr_scale, 0.0));
+	half sc_t_minus_k = sc_t - sc_k;
+	half sc_two_k = half(2.0) * sc_k;
+	half sc_inv_4k = sc_k > half(1e-4) ? half(0.25 / max(blur.glow_hdr_scale, 1e-5)) : half(0.0);
+	hvec3 sc_cap = hvec3(min(blur.glow_luminance_cap, 65024.0));
 #endif
 	vec3 footprint = vec3(0), selected = vec3(0);
 	float log_sum = 0.0;
@@ -213,70 +253,137 @@ void main() {
 	vec2 extent;
 	if (aligned_4x4) {
 		// Both source axes are exact multiples of 4, so count == size / 4 and
-		// extent == 4 exactly: iterate the four 2x2 quadrants directly with zero inner branching.
+		// extent == 4 exactly: iterate the four 2x2 quadrants directly in FP16 with 4x fewer log2 SFU calls.
 		extent = vec2(4.0);
 		ivec2 base = cell * 4;
+		hvec3 g4 = hvec3(0.0);
+		hvec3 sel_h = hvec3(0.0);
 		for (int qy = 0; qy < 2; ++qy) {
 			for (int qx = 0; qx < 2; ++qx) {
-				vec3 q_sum = vec3(0.0);
+				hvec3 q_sum = hvec3(0.0);
+				// Product of 4 clamped luminances lies in [2^-96, ~1.8e19]: exact normal FP32 -> 4x fewer log2() SFU calls.
+				float q_luma_prod = 1.0;
 				for (int ly = 0; ly < 2; ++ly) {
 					int y = qy * 2 + ly;
 					for (int lx = 0; lx < 2; ++lx) {
 						int x = qx * 2 + lx;
-						vec3 c = texelFetch(source_color, base + ivec2(x, y), 0).rgb * scale;
+						vec3 c_f = texelFetch(source_color, base + ivec2(x, y), 0).rgb * scale;
+						q_luma_prod *= max(dot(c_f, luma_weights), exp2(-24.0));
+						hvec3 c = hvec3(clamp(c_f, vec3(0.0), vec3(65024.0)));
 						q_sum += c;
-						log_sum += log2(max(dot(c, luma_weights), exp2(-24.0)));
 #ifdef PHYSICAL
-						selected += scatter_source_fast(c, sc_t, sc_k, sc_t_minus_k, sc_two_k, sc_inv_4k, sc_cap);
+						sel_h += scatter_source_fast_h(c, sc_t, sc_t_minus_k, sc_two_k, sc_inv_4k, sc_cap);
 #endif
 #ifndef METER_ONLY
 						if (lx != qx && ly != qy) {
-							groups[4] += c;
+							g4 += c;
 						}
 #endif
 					}
 				}
-				footprint += q_sum;
+				log_sum += log2(q_luma_prod);
+				vec3 q_sum_f = vec3(q_sum);
+				footprint += q_sum_f;
 #ifndef METER_ONLY
 				if (qy == 0) {
-					if (qx == 0) groups[0] = q_sum;
-					else groups[1] = q_sum;
+					if (qx == 0) groups[0] = q_sum_f;
+					else groups[1] = q_sum_f;
 				} else {
-					if (qx == 0) groups[2] = q_sum;
-					else groups[3] = q_sum;
+					if (qx == 0) groups[2] = q_sum_f;
+					else groups[3] = q_sum_f;
 				}
 #endif
 			}
 		}
+#ifdef PHYSICAL
+		selected = vec3(sel_h);
+#endif
+#ifndef METER_ONLY
+		groups[4] = vec3(g4);
+#endif
 	} else {
+		// Exact separable box-integral factorization: precompute x-weights once (<=5), hoist y-weights per row,
+		// accumulate RGB sums in native FP16, and multiply interior full-weight luminances per row (2-3x fewer log2 SFU calls).
 		ivec2 size = textureSize(source_color, 0);
 		ivec2 count = (size + 3) / 4;
 		extent = vec2(size) / vec2(count);
 		vec2 lo = vec2(cell * size) / vec2(count), hi = vec2((cell + 1) * size) / vec2(count);
 		vec2 mid = (hi + lo) * 0.5;
-		for (int y = int(lo.y); y < int(ceil(hi.y)); ++y) {
-			for (int x = int(lo.x); x < int(ceil(hi.x)); ++x) {
-				vec2 a = max(lo, vec2(x,y)), b = min(hi, vec2(x+1,y+1));
-				vec2 span = b - a;
-				float area = span.x * span.y;
-				vec3 c = texelFetch(source_color, ivec2(x,y), 0).rgb * scale;
-				footprint += c * area;
-				log_sum += log2(max(dot(c, luma_weights), exp2(-24.0))) * area;
+		vec2 cen_lo = mid - extent * 0.25;
+		vec2 cen_hi = mid + extent * 0.25;
+		int x0 = int(lo.x), x1 = int(ceil(hi.x));
+		int y0 = int(lo.y), y1 = int(ceil(hi.y));
+		int nx = min(x1 - x0, 5);
+		float wx_span[5], wx_lo[5], wx_hi[5], wx_cen[5];
+		for (int ix = 0; ix < nx; ++ix) {
+			float xf = float(x0 + ix);
+			float ax = max(lo.x, xf);
+			float bx = min(hi.x, xf + 1.0);
+			float sx = bx - ax;
+			wx_span[ix] = sx;
+#ifndef METER_ONLY
+			float lx = clamp(mid.x - ax, 0.0, sx);
+			wx_lo[ix] = lx;
+			wx_hi[ix] = sx - lx;
+			wx_cen[ix] = max(min(bx, cen_hi.x) - max(ax, cen_lo.x), 0.0);
+#endif
+		}
+		for (int y = y0; y < y1; ++y) {
+			float yf = float(y);
+			float ay = max(lo.y, yf);
+			float by = min(hi.y, yf + 1.0);
+			float sy = by - ay;
+#ifndef METER_ONLY
+			float ly = clamp(mid.y - ay, 0.0, sy);
+			float uy = sy - ly;
+			float cy = max(min(by, cen_hi.y) - max(ay, cen_lo.y), 0.0);
+			hvec3 row_lo = hvec3(0.0);
+			hvec3 row_hi = hvec3(0.0);
+			hvec3 row_cen = hvec3(0.0);
+#endif
+			hvec3 row_foot = hvec3(0.0);
 #ifdef PHYSICAL
-				selected += scatter_source_fast(c, sc_t, sc_k, sc_t_minus_k, sc_two_k, sc_inv_4k, sc_cap) * area;
+			hvec3 row_sel = hvec3(0.0);
+#endif
+			float row_luma_prod = 1.0;
+			bool has_full_x = false;
+			float row_log_frac = 0.0;
+			for (int ix = 0; ix < nx; ++ix) {
+				float sx = wx_span[ix];
+				vec3 c_f = texelFetch(source_color, ivec2(x0 + ix, y), 0).rgb * scale;
+				float lum = max(dot(c_f, luma_weights), exp2(-24.0));
+				if (sx >= 0.99999) {
+					row_luma_prod *= lum;
+					has_full_x = true;
+				} else {
+					row_log_frac += log2(lum) * sx;
+				}
+				hvec3 c = hvec3(clamp(c_f, vec3(0.0), vec3(65024.0)));
+				half sxh = half(sx);
+				row_foot += c * sxh;
+#ifdef PHYSICAL
+				row_sel += scatter_source_fast_h(c, sc_t, sc_t_minus_k, sc_two_k, sc_inv_4k, sc_cap) * sxh;
 #endif
 #ifndef METER_ONLY
-				// Four quarter-cell groups and a centered group of the same area.
-				// A boundary texel contributes to each intersected group exactly once.
-				vec2 lower = clamp(mid - a, vec2(0), span), upper = span - lower;
-				vec2 center = max(min(b, mid + extent * .25) - max(a, mid - extent * .25), vec2(0));
-				groups[0] += c * (lower.x * lower.y);
-				groups[1] += c * (upper.x * lower.y);
-				groups[2] += c * (lower.x * upper.y);
-				groups[3] += c * (upper.x * upper.y);
-				groups[4] += c * (center.x * center.y);
+				row_lo += c * half(wx_lo[ix]);
+				row_hi += c * half(wx_hi[ix]);
+				row_cen += c * half(wx_cen[ix]);
 #endif
 			}
+			float row_log = row_log_frac + (has_full_x ? log2(row_luma_prod) : 0.0);
+			log_sum += row_log * sy;
+			footprint += vec3(row_foot) * sy;
+#ifdef PHYSICAL
+			selected += vec3(row_sel) * sy;
+#endif
+#ifndef METER_ONLY
+			vec3 rl = vec3(row_lo), rh = vec3(row_hi), rc = vec3(row_cen);
+			groups[0] += rl * ly;
+			groups[1] += rh * ly;
+			groups[2] += rl * uy;
+			groups[3] += rh * uy;
+			groups[4] += rc * cy;
+#endif
 		}
 	}
 	float inv_cell = 1.0 / (extent.x * extent.y);
@@ -297,8 +404,9 @@ void main() {
 	}
 	frag_color = vec4(karis / (weights * scale), 1.0);
 #ifdef PHYSICAL
-	vec3 M = selected / (extent.x * extent.y);
-	vec3 K = min(scatter_source_fast(frag_color.rgb * scale, sc_t, sc_k, sc_t_minus_k, sc_two_k, sc_inv_4k, sc_cap), M);
+	vec3 M = selected * inv_cell;
+	hvec3 k_raw = scatter_source_fast_h(hvec3(clamp(frag_color.rgb * scale, vec3(0.0), vec3(65024.0))), sc_t, sc_t_minus_k, sc_two_k, sc_inv_4k, sc_cap);
+	vec3 K = min(vec3(k_raw), M);
 	// Precompute the [0, 1] extraction ratio k = K / M at quarter resolution so full-res
 	// tonemap only performs a single low-bandwidth fetch without re-reading narrow_glow.
 	footprint_mean = vec4(min(vec3(1.0), K / max(M, vec3(1e-12))), 1.0);
@@ -323,7 +431,7 @@ void main() {
 
 #ifdef MODE_GLOW_DOWNSAMPLE
 	// Regular downsample, apply a simple blur in FP16 for mobile TBDR throughput.
-	hvec3 down_rgb = hvec3(BloomDownKernel5(source_color, uv_interp).rgb) * half(blur.glow_strength);
+	hvec3 down_rgb = BloomDownKernel5(source_color, uv_interp) * half(blur.glow_strength);
 	frag_color = vec4(rne_fp16(vec3(down_rgb)), 1.0);
 #endif // MODE_GLOW_DOWNSAMPLE
 

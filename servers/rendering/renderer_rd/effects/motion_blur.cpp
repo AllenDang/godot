@@ -1,6 +1,7 @@
 #include "motion_blur.h"
 
 #include "servers/rendering/renderer_compositor.h"
+#include "servers/rendering/renderer_rd/framebuffer_cache_rd.h"
 #include "servers/rendering/renderer_rd/storage_rd/material_storage.h"
 #include "servers/rendering/renderer_rd/storage_rd/render_scene_data_rd.h"
 #include "servers/rendering/renderer_rd/storage_rd/texture_storage.h"
@@ -49,29 +50,22 @@ public:
 MotionBlur::MotionBlur() {
 	RD *rd = RD::get_singleton();
 	const String fp16_def = rd->has_feature(RD::SUPPORTS_HALF_FLOAT) ? "#define EXPLICIT_FP16\n" : "";
+	// Raster COLOR_ATTACHMENT_BIT (no STORAGE_BIT) enables 32-bpp B10G11R11 + AFBC/UBWC on Mali & Adreno.
 	supports_packed_output = rd->texture_is_format_supported_for_usage(RD::DATA_FORMAT_B10G11R11_UFLOAT_PACK32,
-			RD::TEXTURE_USAGE_STORAGE_BIT | RD::TEXTURE_USAGE_SAMPLING_BIT | RD::TEXTURE_USAGE_CAN_COPY_TO_BIT);
+			RD::TEXTURE_USAGE_COLOR_ATTACHMENT_BIT | RD::TEXTURE_USAGE_SAMPLING_BIT | RD::TEXTURE_USAGE_CAN_COPY_TO_BIT);
 	for (int i = 0; i < PASS_COUNT; ++i) {
 		if (i == GATHER) {
 			Vector<String> variants;
-			variants.push_back(fp16_def + "#define DST_FORMAT rgba16f\n");
-			variants.push_back(fp16_def + "#define DST_FORMAT r11f_g11f_b10f\n");
-			variants.push_back(fp16_def + "#define DST_FORMAT rgba16f\n#define FUSE_SEP_TRANS\n");
-			variants.push_back(fp16_def + "#define DST_FORMAT r11f_g11f_b10f\n#define FUSE_SEP_TRANS\n");
+			variants.push_back(fp16_def);
+			variants.push_back(fp16_def + "#define FUSE_SEP_TRANS\n");
 			gather.initialize(variants);
-			if (!supports_packed_output) {
-				gather.set_variant_enabled(1, false);
-				gather.set_variant_enabled(3, false);
-			}
 			versions[i] = gather.version_create();
-			for (int v = 0; v < 4; ++v) {
-				if (gather.is_variant_enabled(v)) {
-					gather_kernels[v] = gather.version_get_shader(versions[i], v);
-					gather_pipelines[v] = rd->compute_pipeline_create(gather_kernels[v]);
-				}
+			auto blend = RD::PipelineColorBlendState::create_disabled(1);
+			for (int v = 0; v < 2; ++v) {
+				gather_kernels[v] = gather.version_get_shader(versions[i], v);
+				gather_pipelines[v].setup(gather_kernels[v], RD::RENDER_PRIMITIVE_TRIANGLES, {}, {}, {}, blend, 0);
 			}
 			kernels[i] = gather_kernels[0];
-			pipelines[i] = gather_pipelines[0];
 			continue;
 		}
 		Vector<String> variants{ fp16_def };
@@ -93,10 +87,8 @@ MotionBlur::~MotionBlur() {
 	if (msaa_pipeline.is_valid()) {
 		RD::get_singleton()->free_rid(msaa_pipeline);
 	}
-	for (int v = 0; v < 4; ++v) {
-		if (gather_pipelines[v].is_valid()) {
-			RD::get_singleton()->free_rid(gather_pipelines[v]);
-		}
+	for (int v = 0; v < 2; ++v) {
+		gather_pipelines[v].clear();
 	}
 	for (int i = 0; i < PASS_COUNT; ++i) {
 		if (i != GATHER && pipelines[i].is_valid()) {
@@ -106,18 +98,25 @@ MotionBlur::~MotionBlur() {
 	}
 }
 
-void MotionBlur::dispatch(Pass pass, RID set, Size2i size, const GatherPush *gather_push, bool msaa, int gather_variant) {
+void MotionBlur::dispatch(Pass pass, RID set, Size2i size, bool msaa) {
 	// Individual lists expose the image write -> sampled read transitions to RD.
 	RD *rd = RD::get_singleton();
 	auto list = rd->compute_list_begin();
-	RID pipe = pass == GATHER ? gather_pipelines[gather_variant] : (msaa ? msaa_pipeline : pipelines[pass]);
+	RID pipe = msaa ? msaa_pipeline : pipelines[pass];
 	rd->compute_list_bind_compute_pipeline(list, pipe);
 	rd->compute_list_bind_uniform_set(list, set, 0);
-	if (pass == GATHER && gather_push) {
-		rd->compute_list_set_push_constant(list, gather_push, sizeof(GatherPush));
-	}
 	rd->compute_list_dispatch_threads(list, size.x, size.y, 1);
 	rd->compute_list_end();
+}
+
+void MotionBlur::draw_gather(RID fb, RID set, const GatherPush &gather_push, int gather_variant) {
+	RD *rd = RD::get_singleton();
+	auto list = rd->draw_list_begin(fb, RD::DRAW_IGNORE_COLOR_ALL);
+	rd->draw_list_bind_render_pipeline(list, gather_pipelines[gather_variant].get_render_pipeline(RD::INVALID_ID, rd->framebuffer_get_format(fb)));
+	rd->draw_list_bind_uniform_set(list, set, 0);
+	rd->draw_list_set_push_constant(list, &gather_push, sizeof(GatherPush));
+	rd->draw_list_draw(list, false, 1, 3);
+	rd->draw_list_end();
 }
 
 RID MotionBlur::output_slice(const Ref<RenderSceneBuffersRD> &rb, uint32_t eye) {
@@ -166,7 +165,8 @@ RID MotionBlur::process(const Ref<RenderSceneBuffersRD> &rb, const RenderSceneDa
 		}
 		allocate(SNAME("tile_max"), tiles, RD::DATA_FORMAT_R16G16B16A16_SFLOAT, true);
 		allocate(SNAME("neighbor_max"), tiles, RD::DATA_FORMAT_R16G16B16A16_SFLOAT, true);
-		allocate(SNAME("output"), size, output_format, true);
+		constexpr uint32_t mb_out_usage = RD::TEXTURE_USAGE_COLOR_ATTACHMENT_BIT | RD::TEXTURE_USAGE_SAMPLING_BIT | RD::TEXTURE_USAGE_CAN_COPY_TO_BIT;
+		rb->create_transient_texture(RB_SCOPE_MOTION_BLUR, SNAME("output"), RenderSceneBuffersRD::TRANSIENT_GROUP_POST_OPTICS, output_format, mb_out_usage, RD::TEXTURE_SAMPLES_1, size, views);
 		for (uint32_t eye = 0; eye < views; ++eye) {
 			view->uniforms.push_back(rd->uniform_buffer_create(sizeof(FlattenUniforms)));
 		}
@@ -198,7 +198,7 @@ RID MotionBlur::process(const Ref<RenderSceneBuffersRD> &rb, const RenderSceneDa
 	auto image = [](int binding, RID texture) { return RD::Uniform(RD::UNIFORM_TYPE_IMAGE, binding, texture); };
 
 	const bool fuse_sep = p_fuse_sep_trans && rb->has_texture(SNAME("separate_translucency"), SNAME("color")) && rb->has_texture(SNAME("separate_translucency"), SNAME("modulate"));
-	const int gather_variant = (use_packed_output ? 1 : 0) | (fuse_sep ? 2 : 0);
+	const int gather_variant = fuse_sep ? 1 : 0;
 
 	rd->draw_command_begin_label("Motion Blur");
 	for (uint32_t eye = 0; eye < views; ++eye) {
@@ -238,7 +238,7 @@ RID MotionBlur::process(const Ref<RenderSceneBuffersRD> &rb, const RenderSceneDa
 		}
 		// Fused 16x16 FLATTEN + TILE_MAX eliminates a full-res dispatch, barrier, and velocity_flat readback.
 		dispatch(FLATTEN, sets->get_cache(msaa ? msaa_kernel : kernels[FLATTEN], 0, params,
-								  sample(1, rb->get_velocity_buffer(msaa, eye)), sample(2, depth), image(3, flat), image(4, tile)), flat_size, nullptr, msaa);
+								  sample(1, rb->get_velocity_buffer(msaa, eye)), sample(2, depth), image(3, flat), image(4, tile)), flat_size, msaa);
 		dispatch(NEIGHBOR_MAX, sets->get_cache(kernels[NEIGHBOR_MAX], 0, sample(0, tile), image(1, neighbor)), tiles);
 		if (eye == 0) {
 			RENDER_TIMESTAMP("MB: Gather");
@@ -264,15 +264,16 @@ RID MotionBlur::process(const Ref<RenderSceneBuffersRD> &rb, const RenderSceneDa
 			u.far_z,
 			{ float(src.x), float(src.y), 0.0f }
 		};
+		RID out_fb = FramebufferCacheRD::get_singleton()->get_cache(output_slice(rb, eye));
 		if (fuse_sep) {
 			RID sep_col = rb->get_texture_slice(SNAME("separate_translucency"), SNAME("color"), eye, 0);
 			RID sep_mod = rb->get_texture_slice(SNAME("separate_translucency"), SNAME("modulate"), eye, 0);
 			RID sep_depth = (rb->get_msaa_3d() != RSE::VIEWPORT_MSAA_DISABLED && !rd->has_feature(RD::SUPPORTS_FRAMEBUFFER_DEPTH_RESOLVE))
 					? rb->get_texture_slice(RB_SCOPE_BUFFERS, RB_TEX_BACK_DEPTH, eye, 0)
 					: rb->get_depth_texture(eye);
-			dispatch(GATHER, sets->get_cache(gather_kernels[gather_variant], 0, sample(0, color), sample(1, flat), sample(2, neighbor), image(3, output_slice(rb, eye)), sample(4, prev_flat), sample(5, sep_col, true), sample(6, sep_mod, true), sample(7, sep_depth)), size, &gather_push, false, gather_variant);
+			draw_gather(out_fb, sets->get_cache(gather_kernels[gather_variant], 0, sample(0, color), sample(1, flat), sample(2, neighbor), sample(4, prev_flat), sample(5, sep_col, true), sample(6, sep_mod, true), sample(7, sep_depth)), gather_push, gather_variant);
 		} else {
-			dispatch(GATHER, sets->get_cache(gather_kernels[gather_variant], 0, sample(0, color), sample(1, flat), sample(2, neighbor), image(3, output_slice(rb, eye)), sample(4, prev_flat)), size, &gather_push, false, gather_variant);
+			draw_gather(out_fb, sets->get_cache(gather_kernels[gather_variant], 0, sample(0, color), sample(1, flat), sample(2, neighbor), sample(4, prev_flat)), gather_push, gather_variant);
 		}
 	}
 	if (p_curved) {

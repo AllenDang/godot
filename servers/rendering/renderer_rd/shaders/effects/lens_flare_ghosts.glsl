@@ -20,6 +20,7 @@ layout(set = 0, binding = 2, std140) uniform EmitterParams {
 	uint pad;
 } emitters;
 layout(set = 0, binding = 3) uniform sampler2D flare_vis;
+layout(set = 0, binding = 4) uniform sampler2D halation_src;
 
 layout(push_constant, std430) uniform Params {
 	float ghost_dispersion, halo_radius, aspect_ratio, cam_yaw;
@@ -29,7 +30,9 @@ layout(push_constant, std430) uniform Params {
 	int aperture_blades;
 	uint occlusion_enabled;
 	float exposure_scale;
-	uint pad;
+	float flare_scale;
+	float halation_scale;
+	uint pad0, pad1, pad2;
 } params;
 
 const float T_GHOST[8] = float[](0.38, 0.62, 0.90, 1.25, 1.65, 2.15, -0.48, -0.82);
@@ -166,6 +169,11 @@ void main() {
 				hvec3 e_col = hvec3(min(emitters.color_type[i].rgb * params.exposure_scale, vec3(6.0))) * vis;
 				c += eval_starburst((uv - e_uv) * aspect, params.aperture_blades, params.blade_rotation_rad, params.starburst_intensity, inv_res_y) * e_col;
 			}
+		}
+		if (params.halation_scale > 0.0) {
+			// Quarter-res linear fusion of halation + lens flare commutes exactly with bilinear upsample,
+			// eliminating 1 full-resolution texture fetch per pixel in TonemapMobile.
+			c = c * half(params.flare_scale) + hvec3(texelFetch(halation_src, p, 0).rgb) * half(params.halation_scale);
 		}
 	}
 	imageStore(dst, p, vec4(clamp(vec3(c), vec3(0.0), vec3(65024.0)), 1.0));

@@ -1717,9 +1717,11 @@ RenderAngeUnified::TileLightFeatures RenderAngeUnified::_build_unified_lighting_
 	}
 	active_ubo_cpu.capsule_and_zbin_counts[0] = capsule_count;
 
+	RENDER_TIMESTAMP("Unified: Shadow Maps");
 	_render_scene_shadows(p_render_data, quality.world_bounce ? primary_sun_instance : RID(), sun_dir_to_light);
 
 	if (p_render_data->render_sdfgi_region_count > 0) {
+		RENDER_TIMESTAMP("Unified: GI Voxel Capture");
 		uint32_t sun_mask = 0;
 		Color indirect_sun = sun_illuminance;
 		if (primary_sun_instance.is_valid()) {
@@ -1743,6 +1745,9 @@ RenderAngeUnified::TileLightFeatures RenderAngeUnified::_build_unified_lighting_
 		}
 		_render_shadow_process();
 		_render_shadow_end(Ref<RenderSceneBuffersRD>());
+	}
+	if (world_voxels.is_valid()) {
+		RENDER_TIMESTAMP("Unified: GI Voxel Integrate");
 	}
 	world_voxels.integrate(frame);
 

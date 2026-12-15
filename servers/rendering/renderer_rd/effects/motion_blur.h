@@ -1,5 +1,6 @@
 #pragma once
 
+#include "servers/rendering/renderer_rd/pipeline_cache_rd.h"
 #include "servers/rendering/renderer_rd/shaders/effects/motion_blur_flatten.glsl.gen.h"
 #include "servers/rendering/renderer_rd/shaders/effects/motion_blur_gather.glsl.gen.h"
 #include "servers/rendering/renderer_rd/shaders/effects/motion_blur_neighbor_max.glsl.gen.h"
@@ -19,7 +20,8 @@ class MotionBlur {
 	ShaderRD *shaders[PASS_COUNT] = { &flatten, &tile_max, &neighbor_max, &gather };
 	RID versions[PASS_COUNT], kernels[PASS_COUNT], pipelines[PASS_COUNT];
 	RID msaa_kernel, msaa_pipeline;
-	RID gather_kernels[4], gather_pipelines[4];
+	RID gather_kernels[2];
+	PipelineCacheRD gather_pipelines[2];
 	bool supports_packed_output = false;
 
 	struct GatherPush {
@@ -32,7 +34,8 @@ class MotionBlur {
 	};
 	static_assert(sizeof(GatherPush) == 32);
 
-	void dispatch(Pass pass, RID set, Size2i size, const GatherPush *gather_push = nullptr, bool msaa = false, int gather_variant = 0);
+	void dispatch(Pass pass, RID set, Size2i size, bool msaa = false);
+	void draw_gather(RID fb, RID set, const GatherPush &gather_push, int gather_variant);
 
 public:
 	MotionBlur();

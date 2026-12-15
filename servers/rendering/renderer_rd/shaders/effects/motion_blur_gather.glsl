@@ -1,9 +1,23 @@
-#[compute]
+#[vertex]
+#version 450
+#VERSION_DEFINES
+void main() {
+	vec2 pos;
+	if (gl_VertexIndex == 0) {
+		pos = vec2(-1.0, -1.0);
+	} else if (gl_VertexIndex == 1) {
+		pos = vec2(-1.0, 3.0);
+	} else {
+		pos = vec2(3.0, -1.0);
+	}
+	gl_Position = vec4(pos, 0.0, 1.0);
+}
+
+#[fragment]
 #version 450
 #VERSION_DEFINES
 #include "../half_inc.glsl"
 
-layout(local_size_x = 8, local_size_y = 8) in;
 layout(push_constant, std430) uniform Gather {
 	uint frame;
 	uint flags; // bit0: curved, bit1: force_opaque_alpha, bit2: sep_trans_ortho, bit3: sep_trans_upscaled
@@ -15,8 +29,8 @@ layout(push_constant, std430) uniform Gather {
 layout(set = 0, binding = 0) uniform sampler2D color;
 layout(set = 0, binding = 1) uniform sampler2D velocity_flat;
 layout(set = 0, binding = 2) uniform sampler2D neighbor_max;
-layout(set = 0, binding = 3, DST_FORMAT) uniform writeonly image2D dst;
 layout(set = 0, binding = 4) uniform sampler2D prev_velocity_flat;
+layout(location = 0) out vec4 frag_color;
 #ifdef FUSE_SEP_TRANS
 layout(set = 0, binding = 5) uniform sampler2D sep_trans_color;
 layout(set = 0, binding = 6) uniform sampler2D sep_trans_modulate;
@@ -113,11 +127,9 @@ half weight_h(vec2 x, vec2 y, half d, float inv_extent) {
 }
 
 void main() {
-	ivec2 p = ivec2(gl_GlobalInvocationID.xy);
+	ivec2 p = ivec2(gl_FragCoord.xy);
 	ivec2 size = textureSize(color, 0);
-	if (any(greaterThanEqual(p, size))) {
-		return;
-	}
+	p = min(p, size - 1);
 	hvec4 center = finite_hdr_h(hvec4(texelFetch(color, p, 0)));
 	if ((params.flags & 2u) != 0u) {
 		center.a = half(1.0);
@@ -132,7 +144,7 @@ void main() {
 #ifdef FUSE_SEP_TRANS
 		out_rgb = composite_sep_trans(p, size, out_rgb);
 #endif
-		imageStore(dst, p, vec4(vec3(out_rgb), float(center.a)));
+		frag_color = vec4(vec3(out_rgb), float(center.a));
 		return;
 	}
 
@@ -236,5 +248,5 @@ void main() {
 #ifdef FUSE_SEP_TRANS
 	out_rgb = composite_sep_trans(p, size, out_rgb);
 #endif
-	imageStore(dst, p, vec4(vec3(out_rgb), float(center.a)));
+	frag_color = vec4(vec3(out_rgb), float(center.a));
 }

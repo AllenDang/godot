@@ -1,4 +1,19 @@
-#[compute]
+#[vertex]
+#version 450
+#VERSION_DEFINES
+void main() {
+	vec2 pos;
+	if (gl_VertexIndex == 0) {
+		pos = vec2(-1.0, -1.0);
+	} else if (gl_VertexIndex == 1) {
+		pos = vec2(-1.0, 3.0);
+	} else {
+		pos = vec2(3.0, -1.0);
+	}
+	gl_Position = vec4(pos, 0.0, 1.0);
+}
+
+#[fragment]
 #version 450
 #VERSION_DEFINES
 #include "../half_inc.glsl"
@@ -6,24 +21,20 @@
 #define TEMPORAL_INPUT
 #include "temporal_reconstruction_inc.glsl"
 
-layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
-
 layout(set = 0, binding = 5) uniform sampler2D prev_luma_depth;
-layout(set = 0, binding = 6, rgba16f) uniform restrict writeonly image2D out_ycocg;
-layout(set = 0, binding = 7, rgba16f) uniform restrict writeonly image2D out_motion;
-layout(set = 0, binding = 8, rg16f) uniform restrict writeonly image2D out_luma_depth;
+layout(location = 0) out vec4 out_ycocg;
+layout(location = 1) out vec4 out_motion;
+layout(location = 2) out vec4 out_luma_depth;
 
 // Arm ASR Pass 1 (Prepare + Lock/Disocclusion):
-// Converts HDR color into Karis-perceptual YCoCg in FP16, dilates foreground motion vectors
-// using direct L1-cached texelFetch (zero LDS/barrier overhead on Adreno/Mali), and computes
-// combined depth + temporal-luma disocclusion confidence at render resolution.
+// AFBC/UBWC raster MRT fragment pass: converts HDR color into Karis-perceptual YCoCg in FP16,
+// dilates foreground motion vectors using direct L1-cached texelFetch (zero LDS/barrier overhead),
+// and computes combined depth + temporal-luma disocclusion confidence at render resolution.
 void main() {
 	ivec2 size = ivec2(params.render_size);
-	ivec2 p = ivec2(gl_GlobalInvocationID.xy);
-	if (any(greaterThanEqual(p, size))) {
-		return;
-	}
+	ivec2 p = ivec2(gl_FragCoord.xy);
 	ivec2 max_src = size - 1;
+	p = min(p, max_src);
 
 	hvec3 y = to_perceptual_h(ycocg_h(finite_hdr_h(hvec3(texelFetch(color, p, 0).rgb))));
 
@@ -87,7 +98,7 @@ void main() {
 		}
 	}
 
-	imageStore(out_ycocg, p, vec4(vec3(y), float(reactive_w)));
-	imageStore(out_motion, p, vec4(g_motion, float(confidence), float(reactive_w)));
-	imageStore(out_luma_depth, p, vec4(g_linear_z, float(y.x), 0.0, 0.0));
+	out_ycocg = vec4(vec3(y), float(reactive_w));
+	out_motion = vec4(g_motion, float(confidence), float(reactive_w));
+	out_luma_depth = vec4(g_linear_z, float(y.x), 0.0, 0.0);
 }

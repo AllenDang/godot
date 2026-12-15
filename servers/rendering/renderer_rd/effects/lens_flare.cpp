@@ -293,28 +293,37 @@ void LensFlare::process(const Ref<RenderSceneBuffersRD> &rb, uint32_t eye, RID s
 			int32_t aperture_blades;
 			uint32_t occlusion_enabled;
 			float exposure_scale;
-			uint32_t pad;
+			float flare_scale;
+			float halation_scale;
+			uint32_t pad0, pad1, pad2;
 		};
-		static_assert(sizeof(Extract) == 16 && sizeof(Ghosts) == 48);
+		static_assert(sizeof(Extract) == 16 && sizeof(Ghosts) == 64);
 		RID bright = texture(SNAME("bright"), quarter);
 		RID flare = texture(SNAME("flare"), quarter);
 		if (!settings.lens_flare_occlusion_enabled) {
 			dispatch(THRESHOLD, quarter, Extract{ layer, use_analysis ? analysis_scale : scale, settings.lens_flare_threshold, use_analysis ? 1u : 0u }, sample(0, use_analysis ? analysis : source), exposure(1), image(2, bright));
 		}
 		RID vis_read = settings.lens_flare_occlusion_enabled ? vis_curr : TextureStorage::get_singleton()->texture_rd_get_default(TextureStorage::DEFAULT_RD_TEXTURE_WHITE);
+		const bool fuse_halation = settings.halation > 0.0f && settings.lens_flare_intensity > 0.0f && !settings.lens_dirt && settings.halation_tex.is_valid();
+		RID halation_read = fuse_halation ? rb->get_texture_slice(scope, SNAME("halation"), eye, 0) : TextureStorage::get_singleton()->texture_rd_get_default(TextureStorage::DEFAULT_RD_TEXTURE_BLACK);
 		RD::Uniform u_ghost_emitters(RD::UNIFORM_TYPE_UNIFORM_BUFFER, 2, view->uniforms[eye]);
-		auto run = [&](RID src, RID dst, int x, int y) {
+		auto run = [&](RID src, RID dst, int x, int y, float flare_scale = 1.0f, float halation_scale = 0.0f) {
 			Ghosts params{
 				settings.ghost_dispersion, settings.halo_radius, aspect, yaw, x, y,
 				settings.lens_flare_starburst_intensity, settings.blade_rotation_rad,
 				settings.aperture_blades, settings.lens_flare_occlusion_enabled ? 1u : 0u,
-				MAX(scale, 1e-4f), 0u
+				MAX(scale, 1e-4f), flare_scale, halation_scale, 0u, 0u, 0u
 			};
-			dispatch(GHOSTS, quarter, params, sample(0, src), image(1, dst), u_ghost_emitters, sample_nearest(3, vis_read));
+			dispatch(GHOSTS, quarter, params, sample(0, src), image(1, dst), u_ghost_emitters, sample_nearest(3, vis_read), sample_nearest(4, halation_read));
 		};
 		run(bright, flare, 0, 0);
 		run(flare, bright, 1, 0);
-		run(bright, flare, 0, 1);
+		run(bright, flare, 0, 1, fuse_halation ? settings.lens_flare_intensity : 1.0f, fuse_halation ? settings.halation : 0.0f);
 		settings.lens_flare_tex = rb->get_texture(scope, SNAME("flare"));
+		if (fuse_halation && eye + 1 == views) {
+			// Halation is already folded into lens_flare_tex with exact linear weights; skip full-res halation fetch in TonemapMobile.
+			settings.halation = 0.0f;
+			settings.lens_flare_intensity = 1.0f;
+		}
 	}
 }

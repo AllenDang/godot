@@ -1,4 +1,19 @@
-#[compute]
+#[vertex]
+#version 450
+#VERSION_DEFINES
+void main() {
+	vec2 pos;
+	if (gl_VertexIndex == 0) {
+		pos = vec2(-1.0, -1.0);
+	} else if (gl_VertexIndex == 1) {
+		pos = vec2(-1.0, 3.0);
+	} else {
+		pos = vec2(3.0, -1.0);
+	}
+	gl_Position = vec4(pos, 0.0, 1.0);
+}
+
+#[fragment]
 #version 450
 #VERSION_DEFINES
 #include "../half_inc.glsl"
@@ -7,21 +22,15 @@
 #include "temporal_reconstruction_inc.glsl"
 #include "temporal_catmull_rom_inc.glsl"
 
-layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
-
 layout(set = 0, binding = 1) uniform sampler2D in_ycocg;
 layout(set = 0, binding = 2) uniform sampler2D in_motion;
-layout(set = 0, binding = 3, rgba16f) uniform restrict writeonly image2D out_history;
+layout(location = 0) out vec4 out_history;
 
 // Arm ASR Pass 2 (Sub-Pixel Lanczos Accumulation + Anti-Ringing Catmull-Rom History):
-// Direct L1-cached FP16 compute upscaler (zero LDS/barrier overhead), separable exp2 weights,
-// division-free shifted variance-guided YCoCg clipping, and 1-ULP-safe Catmull-Rom history lookup.
+// AFBC/UBWC raster fragment FP16 upscaler (zero STORAGE_BIT / zero LDS/barrier overhead),
+// separable exp2 weights, division-free shifted variance-guided YCoCg clipping, and 1-ULP-safe Catmull-Rom.
 void main() {
-	ivec2 target = ivec2(params.target_size);
-	ivec2 dst = ivec2(gl_GlobalInvocationID.xy);
-	if (any(greaterThanEqual(dst, target))) {
-		return;
-	}
+	ivec2 dst = ivec2(gl_FragCoord.xy);
 	ivec2 size = ivec2(params.render_size);
 	ivec2 max_src = size - 1;
 
@@ -111,6 +120,5 @@ void main() {
 	half proximity = mix(half(0.28), half(1.0), exp2(half(-3.5 * 1.44269504089) * d_min * d_min));
 	half alpha_min = mix(half(0.045), half(0.14), reactive_w);
 
-	vec4 resolved = accumulate_history_h(old_uv, current, mu, gamma * sigma, confidence, alpha_min, proximity);
-	imageStore(out_history, dst, resolved);
+	out_history = accumulate_history_h(old_uv, current, mu, gamma * sigma, confidence, alpha_min, proximity);
 }
