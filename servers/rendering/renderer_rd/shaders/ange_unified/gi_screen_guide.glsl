@@ -7,25 +7,53 @@
 #include "gi_screen_common_inc.glsl"
 
 layout(local_size_x = 8, local_size_y = 8) in;
-layout(rgba32f, set = 0, binding = 0) uniform writeonly image2D guide;
+layout(rg32ui, set = 0, binding = 0) uniform writeonly uimage2D guide;
 layout(set = 0, binding = 1) uniform sampler2D depth_level;
 
+shared float s_d[100];
+
 void main() {
-	ivec2 p = ivec2(gl_GlobalInvocationID.xy);
+	ivec2 wg0 = ivec2(gl_WorkGroupID.xy) * 8;
+	ivec2 local = ivec2(gl_LocalInvocationID.xy);
+	ivec2 p = wg0 + local;
 	ivec2 size = imageSize(guide);
+	ivec2 hi = size - 1;
+	float z = texelFetch(depth_level, clamp(p, ivec2(0), hi), 0).r;
+	int ci = (local.y + 1) * 10 + (local.x + 1);
+	s_d[ci] = z;
+
+	uint lid = gl_LocalInvocationIndex;
+	if (lid < 36u) {
+		int hx, hy;
+		if (lid < 10u) {
+			hx = int(lid);
+			hy = 0;
+		} else if (lid < 20u) {
+			hx = int(lid - 10u);
+			hy = 9;
+		} else if (lid < 28u) {
+			hx = 0;
+			hy = int(lid - 19u);
+		} else {
+			hx = 9;
+			hy = int(lid - 27u);
+		}
+		ivec2 hp = clamp(wg0 + ivec2(hx - 1, hy - 1), ivec2(0), hi);
+		s_d[hy * 10 + hx] = texelFetch(depth_level, hp, 0).r;
+	}
+	barrier();
+
 	if (any(greaterThanEqual(p, size))) {
 		return;
 	}
-	float z = texelFetch(depth_level, p, 0).r;
 	if (z >= SKY_DEPTH) {
-		imageStore(guide, p, vec4(0.0, 0.0, 0.0, z));
+		imageStore(guide, p, uvec4(0u, floatBitsToUint(z), 0u, 0u));
 		return;
 	}
-	ivec2 hi = size - 1;
-	ivec2 l = max(p - ivec2(1, 0), ivec2(0)), r = min(p + ivec2(1, 0), hi);
-	ivec2 u_c = max(p - ivec2(0, 1), ivec2(0)), d_c = min(p + ivec2(0, 1), hi);
-	float dl = texelFetch(depth_level, l, 0).r, dr = texelFetch(depth_level, r, 0).r;
-	float du = texelFetch(depth_level, u_c, 0).r, dd = texelFetch(depth_level, d_c, 0).r;
+	float dl = (p.x > 0) ? s_d[ci - 1] : z;
+	float dr = (p.x < hi.x) ? s_d[ci + 1] : z;
+	float du = (p.y > 0) ? s_d[ci - 10] : z;
+	float dd = (p.y < hi.y) ? s_d[ci + 10] : z;
 
 	vec2 inv_size = 1.0 / vec2(size);
 	vec2 step_xy = params.uv_to_view_sb.xy * inv_size;
@@ -35,17 +63,17 @@ void main() {
 	float cw = fma(-z, p23, p33);
 	vec3 center = vec3(u * cw, -z);
 
-	bool left = l.x != p.x && (r.x == p.x || abs(dl - z) < abs(dr - z));
-	bool up = u_c.y != p.y && (d_c.y == p.y || abs(du - z) < abs(dd - z));
+	bool left = p.x > 0 && (p.x == hi.x || abs(dl - z) < abs(dr - z));
+	bool up = p.y > 0 && (p.y == hi.y || abs(du - z) < abs(dd - z));
 
 	float zx = left ? dl : dr;
 	float cwx = fma(-zx, p23, p33);
-	float ux = u.x + (left ? -step_xy.x : (r.x != p.x ? step_xy.x : 0.0));
+	float ux = u.x + (left ? -step_xy.x : (p.x < hi.x ? step_xy.x : 0.0));
 	vec3 dx = vec3(ux * cwx, u.y * cwx, -zx) - center;
 
 	float zy = up ? du : dd;
 	float cwy = fma(-zy, p23, p33);
-	float uy = u.y + (up ? -step_xy.y : (d_c.y != p.y ? step_xy.y : 0.0));
+	float uy = u.y + (up ? -step_xy.y : (p.y < hi.y ? step_xy.y : 0.0));
 	vec3 dy = vec3(u.x * cwy, uy * cwy, -zy) - center;
 
 	vec3 n = cross(left ? -dx : dx, up ? dy : -dy);
@@ -57,5 +85,5 @@ void main() {
 	} else {
 		res = p23 == 0.0 ? vec3(0.0, 0.0, 1.0) : normalize(-center);
 	}
-	imageStore(guide, p, vec4(res, z));
+	imageStore(guide, p, uvec4(pack_guide_normal(res), floatBitsToUint(z), 0u, 0u));
 }

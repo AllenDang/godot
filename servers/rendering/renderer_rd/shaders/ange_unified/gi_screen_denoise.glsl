@@ -19,13 +19,13 @@ layout(local_size_x = 16, local_size_y = 8) in;
 layout(local_size_x = 12, local_size_y = 8) in;
 #endif
 layout(set = 0, binding = 0, rgba16f) uniform writeonly image2D dst_gi;
-layout(set = 0, binding = 1, rgba8_snorm) uniform writeonly image2D dst_bent;
+layout(set = 0, binding = 1, rgba8) uniform writeonly image2D dst_bent;
 layout(set = 0, binding = 3) uniform sampler2D raw_bent;
 layout(set = 0, binding = 7) uniform sampler2D history_bent;
 #endif
 layout(set = 0, binding = 2) uniform sampler2D raw_gi;
 #ifdef USE_DEPTH_GUIDE
-layout(set = 0, binding = 5) uniform sampler2D surface_guide;
+layout(set = 0, binding = 5) uniform usampler2D surface_guide;
 #else
 layout(set = 0, binding = 5) uniform sampler2D linear_depth;
 #endif
@@ -102,9 +102,10 @@ void main() {
 	imageStore(dst_gi, p, vec4(ao));
 }
 #else
-// Both A-Trous iterations share one output tile. Keep GI in float32 to
-// preserve FP16 subnormals from the input textures on mobile GPUs. Store
-// intermediate bent normals in FP16 to halve LDS traffic with exact SNORM8 parity.
+// Both A-Trous iterations share one output tile. When USE_DEPTH_GUIDE is active, read
+// 64-bpp RG32UI surface_guide (1-instruction unpackSnorm4x8 normal + exact FP32 depth)
+// and AFBC raw_gi/raw_bent directly via the L1 texture pipe with zero float<->half CVT
+// churn in the 16-tap loops, keeping GI in FP32 and intermediate bent in FP16.
 const ivec2 TILE = ivec2(gl_WorkGroupSize.xy);
 const ivec2 INNER = TILE + 4;
 const ivec2 SOURCE = TILE + 6;
@@ -125,27 +126,32 @@ vec4 sanitize_gi(vec4 v) {
 }
 
 #ifdef USE_DEPTH_GUIDE
-#define DO_TAP_P1(dx, dy, sw_val, do_sm)                                                          \
-	do {                                                                                          \
-		ivec2 tq = clamp(origin + cp + ivec2(dx, dy), ivec2(0), hi);                              \
-		float w = tap_weight_fast(center, neg96_inv_z, texelFetch(surface_guide, tq, 0), sw_val); \
-		vec4 val = sanitize_gi(texelFetch(raw_gi, tq, 0));                                        \
-		gi_sum += w * val;                                                                        \
-		bent_sum += w * texelFetch(raw_bent, tq, 0);                                              \
-		if (do_sm) {                                                                              \
-			second_moment += w * val.rgb * val.rgb;                                               \
-		}                                                                                         \
-		total += w;                                                                               \
+vec4 load_surface_guide(ivec2 q) {
+	uvec2 g = texelFetch(surface_guide, q, 0).rg;
+	return vec4(unpack_guide_normal(g.x), uintBitsToFloat(g.y));
+}
+
+#define DO_TAP_P1(dx, dy, sw_val, do_sm)                                                             \
+	do {                                                                                             \
+		ivec2 tq = clamp(origin + cp + ivec2(dx, dy), ivec2(0), hi);                                 \
+		float w = tap_weight_fast(center, neg96_inv_z, load_surface_guide(tq), sw_val);              \
+		vec4 val = sanitize_gi(texelFetch(raw_gi, tq, 0));                                           \
+		gi_sum += w * val;                                                                           \
+		bent_sum += w * texelFetch(raw_bent, tq, 0);                                                 \
+		if (do_sm) {                                                                                 \
+			second_moment += w * val.rgb * val.rgb;                                                  \
+		}                                                                                            \
+		total += w;                                                                                  \
 	} while (false)
 
-#define DO_TAP_P2(dx, dy, sw_val)                                                                 \
-	do {                                                                                          \
-		ivec2 tq = clamp(origin + local + 2 * ivec2(dx, dy), ivec2(0), hi);                       \
-		float w = tap_weight_fast(center, neg96_inv_z, texelFetch(surface_guide, tq, 0), sw_val); \
-		int tap = inner + 2 * ((dy) * INNER.x + (dx));                                            \
-		gi_sum += w * gi_first[tap];                                                              \
-		bent_sum += w * vec4(bent_first[tap]);                                                    \
-		total += w;                                                                               \
+#define DO_TAP_P2(dx, dy, sw_val)                                                                    \
+	do {                                                                                             \
+		ivec2 tq = clamp(origin + local + 2 * ivec2(dx, dy), ivec2(0), hi);                          \
+		float w = tap_weight_fast(center, neg96_inv_z, load_surface_guide(tq), sw_val);              \
+		int tap = inner + 2 * ((dy) * INNER.x + (dx));                                               \
+		gi_sum += w * gi_first[tap];                                                                 \
+		bent_sum += w * vec4(bent_first[tap]);                                                       \
+		total += w;                                                                                  \
 	} while (false)
 #else
 vec4 load_guide(ivec2 point) {
@@ -155,7 +161,7 @@ vec4 load_gi(ivec2 point) {
 	return gi_tile[(point.y + 3) * SOURCE.x + point.x + 3];
 }
 vec4 load_bent(ivec2 point) {
-	return unpackSnorm4x8(bent_tile[(point.y + 3) * SOURCE.x + point.x + 3]);
+	return unpackUnorm4x8(bent_tile[(point.y + 3) * SOURCE.x + point.x + 3]);
 }
 #endif
 
@@ -173,7 +179,7 @@ void main() {
 		vec3 pos = view_position_mip(q, 0, z);
 		guides[i] = vec4(z < SKY_DEPTH ? depth_normal(linear_depth, q, 0, pos) : vec3(0.0), z);
 		gi_tile[i] = sanitize_gi(texelFetch(raw_gi, q, 0));
-		bent_tile[i] = packSnorm4x8(texelFetch(raw_bent, q, 0));
+		bent_tile[i] = packUnorm4x8(texelFetch(raw_bent, q, 0));
 	}
 	barrier();
 #endif
@@ -188,10 +194,10 @@ void main() {
 		ivec2 cp = local;
 		int idx = (local.y + 2) * INNER.x + local.x + 2;
 		ivec2 cq = clamp(origin + cp, ivec2(0), hi);
-		vec4 center = texelFetch(surface_guide, cq, 0);
+		vec4 center = load_surface_guide(cq);
 		center_p0 = center;
 		vec4 gi = vec4(0.0, 0.0, 0.0, 1.0);
-		vec4 bent = vec4(0.0, 1.0, 0.0, 1.0);
+		vec4 bent = vec4(0.5, 1.0, 0.5, 1.0);
 		if (center.w < SKY_DEPTH) {
 			gi = sanitize_gi(texelFetch(raw_gi, cq, 0));
 			bent = texelFetch(raw_bent, cq, 0);
@@ -233,9 +239,9 @@ void main() {
 		ivec2 cp = point - 2;
 		int idx = point.y * INNER.x + point.x;
 		ivec2 cq = clamp(origin + cp, ivec2(0), hi);
-		vec4 center = texelFetch(surface_guide, cq, 0);
+		vec4 center = load_surface_guide(cq);
 		vec4 gi = vec4(0.0, 0.0, 0.0, 1.0);
-		vec4 bent = vec4(0.0, 1.0, 0.0, 1.0);
+		vec4 bent = vec4(0.5, 1.0, 0.5, 1.0);
 		if (center.w < SKY_DEPTH) {
 			gi = sanitize_gi(texelFetch(raw_gi, cq, 0));
 			bent = texelFetch(raw_bent, cq, 0);
@@ -325,7 +331,7 @@ void main() {
 #ifdef USE_DEPTH_GUIDE
 	vec4 center = center_p0;
 	vec4 gi = vec4(0.0, 0.0, 0.0, 1.0);
-	vec4 bent = vec4(0.0, 1.0, 0.0, 1.0);
+	vec4 bent = vec4(0.5, 1.0, 0.5, 1.0);
 #else
 	vec4 center = load_guide(local);
 	vec4 gi = gi_first[inner], bent = vec4(bent_first[inner]);
@@ -401,12 +407,14 @@ void main() {
 		}
 		float luma = dot(gi.rgb, vec3(0.2126, 0.7152, 0.0722));
 		gi.rgb *= min(1.0, params.feedback_gain * 16.0 * (1.0 - gi.a) / max(luma, 1e-6));
-		float blen2 = dot(bent.xyz, bent.xyz);
+		vec3 bdir = bent.xyz * 2.0 - 1.0;
+		float blen2 = dot(bdir, bdir);
 #ifdef USE_DEPTH_GUIDE
-		bent.xyz = blen2 > 1e-8 ? (bent.xyz * inversesqrt(blen2)) : texelFetch(raw_bent, p, 0).xyz;
+		bdir = blen2 > 1e-8 ? (bdir * inversesqrt(blen2)) : (texelFetch(raw_bent, p, 0).xyz * 2.0 - 1.0);
 #else
-		bent.xyz = blen2 > 1e-8 ? (bent.xyz * inversesqrt(blen2)) : load_bent(local).xyz;
+		bdir = blen2 > 1e-8 ? (bdir * inversesqrt(blen2)) : (load_bent(local).xyz * 2.0 - 1.0);
 #endif
+		bent.xyz = bdir * 0.5 + 0.5;
 	}
 	gi = sanitize_gi(gi);
 	imageStore(dst_gi, p, gi);

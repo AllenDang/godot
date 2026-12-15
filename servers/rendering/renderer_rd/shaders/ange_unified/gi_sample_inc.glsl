@@ -184,6 +184,7 @@ vec4 ange_sample_screen_gi_bilateral_clip(vec3 world_pos, vec4 clip, out vec4 be
 		vec4 gi_val = ao_only ? vec4(0.0, 0.0, 0.0, sig.r) : sig;
 		if (need_screen_bent) {
 			vec4 bn_val = textureLod(sampler2D(gi_screen_bent_normal, SAMPLER_LINEAR_CLAMP), uv, 0.0);
+			bn_val.xyz = bn_val.xyz * 2.0 - 1.0;
 			float blen2 = dot(bn_val.xyz, bn_val.xyz);
 			if (blen2 < 1e-10) {
 				return neutral;
@@ -218,14 +219,15 @@ vec4 ange_sample_screen_gi_bilateral_clip(vec3 world_pos, vec4 clip, out vec4 be
 			}
 		}
 	}
-	float blen2 = need_screen_bent ? dot(bent_sum.xyz, bent_sum.xyz) : 1.0;
+	vec3 bent_dir = bent_sum.xyz * 2.0 - vec3(total);
+	float blen2 = need_screen_bent ? dot(bent_dir, bent_dir) : 1.0;
 	if (need_screen_bent && blen2 < 1e-10) {
 		return neutral;
 	}
 	float inv_total = 1.0 / total;
 	confidence = smoothstep(0.0, 0.5, total) * edge_conf;
 	if (need_screen_bent) {
-		bent = vec4(bent_sum.xyz * inversesqrt(blen2), mix(1.0, bent_sum.w * inv_total, confidence));
+		bent = vec4(bent_dir * inversesqrt(blen2), mix(1.0, bent_sum.w * inv_total, confidence));
 	}
 	return mix(neutral, gi_sum * inv_total, confidence);
 }

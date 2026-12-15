@@ -33,6 +33,7 @@
 #include "core/math/projection.h"
 #include "core/math/transform_3d.h"
 #include "servers/rendering/renderer_rd/ange_unified/ange_unified_types.h"
+#include "servers/rendering/renderer_rd/pipeline_cache_rd.h"
 #include "servers/rendering/renderer_rd/shaders/ange_unified/gi_hiz_pyramid.glsl.gen.h"
 #include "servers/rendering/renderer_rd/shaders/ange_unified/gi_probe_update.glsl.gen.h"
 #include "servers/rendering/renderer_rd/shaders/ange_unified/gi_screen_denoise.glsl.gen.h"
@@ -156,7 +157,7 @@ private:
 
 	GiScreenProbesShaderRD screen_shader;
 	RID screen_shader_version;
-	RID screen_pipeline[SCREEN_VARIANT_COUNT];
+	PipelineCacheRD screen_pipeline[SCREEN_VARIANT_COUNT];
 	RID screen_params_ubo;
 
 	RID linear_sampler;
