@@ -33,10 +33,11 @@ vec3 random3(ivec3 cell, int period) {
 #ifdef CLOUD_NOISE
 #ifdef CLOUD_EROSION
 layout(local_size_x = 2, local_size_y = 2, local_size_z = 2) in;
+layout(rgba8, set = 0, binding = 0) uniform writeonly image3D noise_out;
 #else
 layout(local_size_x = 4, local_size_y = 4, local_size_z = 4) in;
+layout(rg8, set = 0, binding = 0) uniform writeonly image3D noise_out;
 #endif
-layout(rgba8, set = 0, binding = 0) uniform writeonly image3D noise_out;
 
 // A group lies inside a single cell even at the finest octave. Hash
 // wrapped indices cooperatively, but measure distance to unwrapped sites.
@@ -87,7 +88,10 @@ void main() {
 #else
 	float fbm = perlin(uv,0) + 0.5*perlin(uv,1) + 0.25*perlin(uv,2);
 	float pw = mix(a, 1.0, clamp(0.28 + fbm*1.35, 0.0, 1.0));
-	imageStore(noise_out, id, vec4(pw,b,c,worley(uv,3)));
+	// Precompute linear Worley FBM dot(vec3(b, c, d), vec3(0.625, 0.25, 0.125)) into RG8.g:
+	// commutes identically with hardware trilinear filtering at 50% 3D texture memory/bandwidth (4 MB vs 8 MB).
+	float worley_fbm = b * 0.625 + c * 0.25 + worley(uv,3) * 0.125;
+	imageStore(noise_out, id, vec4(pw, worley_fbm, 0.0, 0.0));
 #endif
 }
 #else
@@ -182,6 +186,8 @@ void main() {
 	vec3 direct = sun + moon;
 	// During the brief overlap use the body with the higher incident flux.
 	vec3 light = dot(sun, sun) >= dot(moon, moon) ? p.sun.xyz : p.moon.xyz;
+	vec3 l_axis = normalize(cross(light, abs(light.y) > 0.95 ? vec3(1, 0, 0) : vec3(0, 1, 0)));
+	vec3 l_side = cross(light, l_axis);
 	vec3 sky = sky_radiance(dir);
 	Discharge bolt = cloud_discharge();
 	vec3 ambient = cloud_ambient(dir);
@@ -215,13 +221,13 @@ void main() {
 				start += coarse;
 				continue;
 			}
-			float tau = shadow_depth(pos, light, high, deck);
+			float tau = shadow_depth_basis(pos, light, l_axis, l_side, high, deck);
 			float powder = beer_powder(rho, tau);
 			vec4 beer_octaves = cloud_orders(tau);
 			vec3 multi = (orders * beer_octaves) * powder;
 			vec3 source = (cloud_diffuse(ambient, bounce, h) + multi) * (1.0 - 0.42*deck.rain*(1.0-h));
 			source = storm_scatter(source, bolt, pos, powder, rho, h);
-			float beer = exp(-ds * rho * 3.8);
+			float beer = exp2(-5.482241 * ds * rho);
 			float w = T * (1.0 - beer);
 			L += w * source;
 			weighted_distance += w * (start + 0.5 * ds);
@@ -234,7 +240,7 @@ void main() {
 		float d = cloud_sphere(radial, dir, planet, 9.8).y;
 		if (d > 0.0 && p.eye.y < 9.8) {
 			float tau = cirrus(p.eye.xz + d * dir.xz, vec4(p.wind.xy,p.shell.zw)) * min(2.0, d * 0.075);
-			float w = T * (1.0 - exp(-tau));
+			float w = T * (1.0 - exp2(-1.44269504 * tau));
 			vec3 upper = incident(p.sun, 9.8) + (1.0 - solar) * incident(p.moon, 9.8);
 			L += w * (ambient + upper * (0.35 + 0.8 * hg(dot(dir, p.sun.xyz), 0.58) / (4.0 * PI)));
 			weighted_distance += w * d;
@@ -242,7 +248,7 @@ void main() {
 		}
 	}
 	float mean_dist = weighted_distance / max(1.0 - T, 1e-5);
-	vec3 air = exp(-mean_dist * p.extinction.rgb) * (1.0 - smoothstep(20.0, 100.0, mean_dist));
+	vec3 air = exp2((-1.44269504 * mean_dist) * p.extinction.rgb) * (1.0 - smoothstep(20.0, 100.0, mean_dist));
 	L = mix(sky * (1.0 - T), L, air);
 	vec4 current = vec4(min(L, vec3(64000.0)), T);
 	if (p.sweep.x > 1) {

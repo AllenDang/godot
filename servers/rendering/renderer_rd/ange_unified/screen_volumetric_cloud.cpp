@@ -8,10 +8,12 @@
 #include "servers/rendering/renderer_rd/shaders/ange_unified/screen_volumetric_cloud_reproject.glsl.gen.h"
 #include "servers/rendering/storage/environment_storage.h"
 
-struct ScreenVolumetricCloud::Programs : HalfRes::HalfResAir<ScreenVolumetricCloudShaderRD, ScreenVolumetricCloudReprojectShaderRD, true> {
+struct ScreenVolumetricCloud::Programs : HalfRes::HalfResAir<ScreenVolumetricCloudShaderRD, ScreenVolumetricCloudReprojectShaderRD, true, 2, 2> {
 	LightningRibbonShaderRD ribbon;
 	RID ribbon_version;
 	HashMap<RD::FramebufferFormatID, RID> additive;
+
+	Programs() : HalfResAir(Vector<String>({ "#define CLOUD_NO_WEATHER_FX\n", "" })) {}
 
 	~Programs() {
 		if (ribbon_version.is_valid()) ribbon.version_free(ribbon_version);
@@ -68,11 +70,25 @@ HalfResAirComposite ScreenVolumetricCloud::compute(const RenderDataRD *data, His
 	if (!programs) programs = memnew(Programs);
 	const auto &field = HemioctCloudCache::field(data->environment);
 	const auto cfg = RendererEnvironmentStorage::get_singleton()->environment_get_cloud_plate(data->environment);
+	const auto weather = RendererEnvironmentStorage::get_singleton()->environment_get_weather(data->environment);
+	const bool has_weather_fx = field.flashing || weather.effects.x > 0.0f || weather.effects.z > 0.0f;
+	const int march_variant = has_weather_fx ? 1 : 0;
 	auto *ap = RendererRD::AerialPerspective::get_singleton();
 	const Vector4 spectral = ap->get_extinction_and_start(data->environment);
 	const auto &maps = ap->get_height_maps();
 	auto bind = [&](RID shader, RID current, RID meta, const RD::Uniform &params, RID nearest) {
 		using HalfRes::sampled;
+		if (march_variant == 0) {
+			return UniformSetCacheRD::get_singleton()->get_cache(shader, 0,
+				RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 0, current),
+				sampled(1, field.repeat, field.base), sampled(2, field.repeat, field.erosion),
+				sampled(3, field.repeat, field.weather), sampled(4, field.clamp, field.sky),
+				sampled(5, field.clamp, field.transmittance), sampled(6, nearest, depth),
+				RD::Uniform(RD::UNIFORM_TYPE_UNIFORM_BUFFER, 7, field.params), params,
+				sampled(9, field.clamp, ap->get_texture(0)), RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 10, meta),
+				sampled(12, field.clamp, maps.terrain.is_valid() ? maps.terrain : field.weather),
+				sampled(13, field.clamp, maps.horizon.is_valid() ? maps.horizon : field.weather));
+		}
 		return UniformSetCacheRD::get_singleton()->get_cache(shader, 0,
 			RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 0, current),
 			sampled(1, field.repeat, field.base), sampled(2, field.repeat, field.erosion),
@@ -87,7 +103,7 @@ HalfResAirComposite ScreenVolumetricCloud::compute(const RenderDataRD *data, His
 	if (field.reset_history) history.environment = RID();
 	return programs->compute(data, history, depth, framebuffer, multiplier, frame, SNAME("screen_cloud"),
 			"ScreenVolumetricCloud/begin", "ScreenVolumetricCloud/end", Vector2(field.drift.x, field.drift.y),
-			spectral, ap->get_parameters().x, int(cfg.wind.w), &maps.relief, sizeof(maps.relief), bind);
+			spectral, ap->get_parameters().x, int(cfg.wind.w), &maps.relief, sizeof(maps.relief), bind, march_variant);
 }
 
 void ScreenVolumetricCloud::draw_bolt_into(RD::DrawListID draw, const RenderDataRD *data, RID depth, RID target, float gain, uint64_t frame) {

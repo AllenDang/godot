@@ -176,7 +176,7 @@ float ange_sample_omni_dp_pcf(texture2D shadow_tex, const float blur_scale, cons
 		float len2 = dot(sc, sc);
 		bool flip = len2 > 1.0;
 		if (flip) {
-			sc *= (2.0 / sqrt(len2) - 1.0);
+			sc *= (2.0 * inversesqrt(len2) - 1.0);
 		}
 		sc = uv_rect.xy + (sc * 0.5 + 0.5) * uv_rect.zw;
 		if (flip) {
@@ -202,20 +202,22 @@ float ange_eval_screen_contact_shadow(const vec4 prev_clip_pos, const vec3 world
 	float normal_bias = 0.12 * t_max + view_dist * 0.0025;
 	dist_fade *= smoothstep(0.05, 0.32, facing);
 	float t_span = t_max - t_min;
+	float t_step = t_span * (1.0 / 6.0);
 	// Reuse shared prev_clip_pos and CPU-precomputed primary_sun_prev_clip_dir (1 mat4*vec4 instead of 2).
 	vec4 clip_origin = prev_clip_pos + (ange_unified.prev_view_proj * vec4(world_geo_n, 0.0)) * normal_bias;
+	vec4 step_clip = clip_dir * t_step;
 	float proj32 = projection_matrix[3][2];
 	float proj22 = projection_matrix[2][2];
+	float min_thick_base = 0.105 * t_max;
+	float max_thick = t_max * 0.82;
+	float max_thick_lo = max_thick * 0.55;
 
 	float hit_occ = 0.0;
+	float frac_t = jitter * (1.0 / 6.0);
+	vec4 pclip = clip_origin + clip_dir * (t_min + t_span * frac_t);
 	for (int s = 0; s < 6; s++) {
-		float frac_t = (float(s) + jitter) * (1.0 / 6.0);
-		if (hit_occ >= 1.0 - frac_t * 0.55) {
-			break;
-		}
-		float t = t_min + t_span * frac_t;
-		vec4 pclip = clip_origin + clip_dir * t;
-		if (pclip.w <= 0.05) {
+		float max_atten = 1.0 - frac_t * 0.55;
+		if (hit_occ >= max_atten || pclip.w <= 0.05) {
 			break;
 		}
 		float inv_w = 1.0 / pclip.w;
@@ -224,17 +226,17 @@ float ange_eval_screen_contact_shadow(const vec4 prev_clip_pos, const vec3 world
 			break;
 		}
 		float scene_ndc_z = textureLod(sampler2D(prev_depth_pyramid, SAMPLER_NEAREST_CLAMP), suv, 0.0).r;
-		if (scene_ndc_z <= 1e-6 || scene_ndc_z <= pclip.z * inv_w) {
-			continue;
+		if (scene_ndc_z > 1e-6 && scene_ndc_z > pclip.z * inv_w) {
+			float scene_lin_z = proj32 / max(scene_ndc_z + proj22, 1e-6);
+			float occ_thickness = pclip.w - scene_lin_z;
+			float min_thick = min_thick_base + pclip.w * 0.0035;
+			if (occ_thickness > min_thick && occ_thickness < max_thick) {
+				float atten = max_atten * (1.0 - smoothstep(max_thick_lo, max_thick, occ_thickness));
+				hit_occ = max(hit_occ, atten * smoothstep(min_thick, min_thick * 1.5, occ_thickness));
+			}
 		}
-		float scene_lin_z = proj32 / max(scene_ndc_z + proj22, 1e-6);
-		float occ_thickness = pclip.w - scene_lin_z;
-		float min_thick = 0.105 * t_max + pclip.w * 0.0035;
-		float max_thick = t_max * 0.82;
-		if (occ_thickness > min_thick && occ_thickness < max_thick) {
-			float atten = (1.0 - frac_t * 0.55) * (1.0 - smoothstep(max_thick * 0.55, max_thick, occ_thickness));
-			hit_occ = max(hit_occ, atten * smoothstep(min_thick, min_thick * 1.5, occ_thickness));
-		}
+		frac_t += (1.0 / 6.0);
+		pclip += step_clip;
 	}
 	return 1.0 - clamp(hit_occ * dist_fade * 0.72, 0.0, 0.72);
 }
@@ -692,10 +694,13 @@ void main() {
 									uv_rect.xy += texel_sz;
 									uv_rect.zw -= texel_sz * 2.0;
 									vec2 flip_ofs = omni_lights.data[idx].direction.xy;
-									vec3 local_v = (omni_lights.data[idx].shadow_matrix * vec4(vertex, 1.0)).xyz;
-									float slen = max(length(local_v), 1e-5);
-									vec3 sdir = local_v / slen;
-									vec3 local_n = normalize(mat3(omni_lights.data[idx].shadow_matrix) * N);
+									mat3 shadow_rot = mat3(omni_lights.data[idx].shadow_matrix);
+									vec3 local_v = shadow_rot * (-rel);
+									float slen2 = dot(local_v, local_v);
+									float inv_slen = inversesqrt(max(slen2, 1e-10));
+									float slen = slen2 * inv_slen;
+									vec3 sdir = local_v * inv_slen;
+									vec3 local_n = shadow_rot * N;
 									vec3 nbias = local_n * omni_lights.data[idx].shadow_normal_bias * (1.0 - abs(dot(local_n, sdir)));
 									vec3 ssample = normalize(sdir + nbias);
 									if (ssample.z >= 0.0) {

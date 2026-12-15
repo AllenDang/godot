@@ -21,25 +21,35 @@ inline RD::Uniform sampled(int binding, RID sampler, RID texture) {
 
 // Clouds, shafts and local fog share depth reconstruction, independent histories and
 // the same attachment blend. Only the march resources and motion model differ.
-template <typename March, typename Temporal, bool Clouds = false, int Scale = 2>
+template <typename March, typename Temporal, bool Clouds = false, int Scale = 2, int MarchVariants = 1>
 struct HalfResAir {
 	March march;
 	Temporal temporal;
 	ScreenVolumetricCloudUpsampleShaderRD composite;
 	RID march_version, temporal_version, composite_version;
-	RID march_pipe, temporal_pipe, params, nearest;
+	RID march_pipes[MarchVariants], temporal_pipe, params, nearest;
 	HashMap<RD::FramebufferFormatID, RID> blend_pipes;
 
-	HalfResAir() {
+	explicit HalfResAir(const Vector<String> &p_extra_march_defines = Vector<String>()) {
 		RD *rd = RD::get_singleton();
 		const String fp16 = rd->has_feature(RD::SUPPORTS_HALF_FLOAT) ? "#define EXPLICIT_FP16\n" : "";
-		march.initialize(Vector<String>({ fp16 }));
+		Vector<String> march_modes;
+		for (int i = 0; i < MarchVariants; ++i) {
+			String mode = fp16;
+			if (i < p_extra_march_defines.size()) {
+				mode += p_extra_march_defines[i];
+			}
+			march_modes.push_back(mode);
+		}
+		march.initialize(march_modes);
 		temporal.initialize(Vector<String>({ fp16 + (Scale == 4 ? "#define WORLD_SHAFTS\n" : "") }));
 		composite.initialize(Vector<String>({ Clouds ? "#define NATIVE_CLOUD\n" : (Scale == 4 ? "#define WORLD_SHAFTS\n" : "") }));
 		march_version = march.version_create();
 		temporal_version = temporal.version_create();
 		composite_version = composite.version_create();
-		march_pipe = rd->compute_pipeline_create(march.version_get_shader(march_version, 0));
+		for (int i = 0; i < MarchVariants; ++i) {
+			march_pipes[i] = rd->compute_pipeline_create(march.version_get_shader(march_version, i));
+		}
 		temporal_pipe = rd->compute_pipeline_create(temporal.version_get_shader(temporal_version, 0));
 		params = rd->uniform_buffer_create(sizeof(AirView));
 		nearest = rd->sampler_create(RD::SamplerState());
@@ -72,7 +82,7 @@ struct HalfResAir {
 	template <typename Bind>
 	HalfResAirComposite compute(const RenderDataRD *data, HalfResAirHistory &history, RID depth, RID framebuffer,
 			float multiplier, uint64_t frame, StringName scope, const char *begin_label, const char *end_label,
-			Vector2 wind, Vector4 spectral, float ap_ready, int quality, const void *push, uint32_t push_bytes, Bind bind) {
+			Vector2 wind, Vector4 spectral, float ap_ready, int quality, const void *push, uint32_t push_bytes, Bind bind, int march_variant = 0) {
 		auto &p = *this;
 		RD *rd = RD::get_singleton();
 		auto *cache = UniformSetCacheRD::get_singleton();
@@ -119,8 +129,9 @@ struct HalfResAir {
 		view.settings[2] = quality;
 		view.settings[3] = frame % 256;
 		rd->buffer_update(p.params, 0, sizeof(view), &view);
+		const int mvar = CLAMP(march_variant, 0, MarchVariants - 1);
 		const RD::Uniform params(RD::UNIFORM_TYPE_UNIFORM_BUFFER, 8, p.params);
-		RID march_set = bind(p.march.version_get_shader(p.march_version, 0), current, samples, params, p.nearest);
+		RID march_set = bind(p.march.version_get_shader(p.march_version, mvar), current, samples, params, p.nearest);
 		auto reconstruct = [&](const auto &...extra) {
 			return cache->get_cache(p.temporal.version_get_shader(p.temporal_version, 0), 0,
 					RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 0, filtered[front]), sampled(1, p.nearest, current),
@@ -156,7 +167,7 @@ struct HalfResAir {
 		};
 		const String ts_tag = Clouds ? String("Unified Cloud") : (Scale == 4 ? String("Unified Shaft") : String("Unified LocalFog"));
 		RENDER_TIMESTAMP(ts_tag + " March");
-		dispatch(p.march_pipe, march_set, size, push, push_bytes);
+		dispatch(p.march_pipes[mvar], march_set, size, push, push_bytes);
 		RENDER_TIMESTAMP(ts_tag + " Reproject");
 		dispatch(p.temporal_pipe, temporal_set, history_size, nullptr, 0);
 		if (profile) rd->capture_timestamp(end_label);

@@ -73,7 +73,7 @@ void initialize() {
 	for (int i = 0; i < PROGRAM_COUNT; ++i) {
 		p.pipelines[i] = rd->compute_pipeline_create(p.shader.version_get_shader(p.version, i));
 	}
-	p.base_shape = make_texture(128, true, RD::DATA_FORMAT_R8G8B8A8_UNORM);
+	p.base_shape = make_texture(128, true, RD::DATA_FORMAT_R8G8_UNORM);
 	p.erosion = make_texture(32, true, RD::DATA_FORMAT_R8G8B8A8_UNORM);
 	p.erosion_curl = make_texture(32, true, RD::DATA_FORMAT_R8G8B8A8_UNORM);
 	p.probe.initialize(Vector<String>({ "" }));

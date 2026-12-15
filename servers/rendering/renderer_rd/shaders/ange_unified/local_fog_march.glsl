@@ -18,9 +18,11 @@ layout(set=0, binding=6) uniform sampler2D depth_tex;
 layout(set=0, binding=7, std430) readonly buffer Grid { uint data[]; } zbin_grid;
 layout(set=0, binding=9, std430) readonly buffer Volumes { LocalFogVolumeGPU volumes[]; } lfv;
 layout(rgba32f, set=0, binding=10) uniform writeonly image2D distances;
+#ifndef LFV_NO_LIGHTS
 layout(set=0, binding=11, std430) readonly buffer Omni { LightData data[]; } omni_lights;
 layout(set=0, binding=12, std430) readonly buffer Spot { LightData data[]; } spot_lights;
 layout(set=0, binding=13) uniform sampler2DShadow local_shadows;
+#endif
 layout(set=0, binding=14) uniform sampler2D weather_probe;
 layout(set=0, binding=15) uniform sampler3D curl_tex;
 layout(push_constant, std430) uniform Fog {
@@ -36,57 +38,69 @@ layout(push_constant, std430) uniform Fog {
 #define LFV_CURL(p) textureLod(curl_tex, p, 0.0)
 #define LFV_SHADOW_COMPARE(uv, ref_z) textureLod(csm, vec3(uv, ref_z), 0.0)
 #define LFV_TERRAIN(uv) textureLod(terrain_map, uv, 0.0).r
+#if !defined(LFV_NO_LIGHTS) && !defined(LFV_NO_OVERFLOW)
 #define LFV_OMNI_LIGHTS omni_lights.data
 #define LFV_SPOT_LIGHTS spot_lights.data
 #include "../environment/fog_light_shadow_inc.glsl"
+#endif
 #include "../environment/local_fog_density_inc.glsl"
 #include "volume_sun_inc.glsl"
+#if !defined(LFV_NO_LIGHTS) && !defined(LFV_NO_OVERFLOW)
 #include "../environment/local_fog_column_inc.glsl"
+#endif
 
+shared uvec2 s_fog_mask;
+
+#ifndef LFV_NO_LIGHTS
 // An 8x8 half-resolution workgroup covers exactly one 16x16 full-res Z-bin tile.
 // Cache the tile's active local lights ONCE cooperatively in on-chip LDS SRAM so
 // the 16-step raymarch loop has ZERO private-memory register spilling and ZERO SSBO traffic.
 struct SharedLight {
 	vec4 pos_inv_r;    // xyz = view-space position, w = inv_radius (0 if vol_e <= 0)
+	vec4 cull_sphere;  // xyz = minimal bounding sphere center (tight cone sphere for spot), w = inv_cull_r_sq
 	hvec4 color_att;   // rgb = color * volumetric_fog_energy, w = attenuation
 	hvec4 dir_size;    // xyz = spot dir (or omni dp_flip in xy), w = max(0.4, size)
 	hvec4 cone_shadow; // x = cone_angle, y = cone_attenuation, z = shadow_opacity, w = shadow_bias
 	vec4 atlas_rect;   // xyzw = shadow atlas rect
 	mat4 shadow_matrix;
 	float inv_r_sq;    // precomputed inv_radius * inv_radius
+	float inv_om_ca;   // precomputed 1.0 / max(1.0 - cone_angle, 1e-5)
 	uint flags;        // bit 0 = is_spot
 };
 
-shared uvec2 s_fog_mask;
 shared uint s_light_count;
+#ifndef LFV_NO_OVERFLOW
 shared uint s_overflow;
+#endif
 shared uint s_packed_ids[16];
 shared SharedLight s_lights[16];
 
-hvec3 eval_shared_light(uint li, vec3 pos, vec3 view_ray, float g, vec2 inv_shadow_sz) {
+hvec3 eval_shared_light(uint li, vec3 pos, vec3 view_ray, float one_p_g2, float two_g, float g_f_scale, vec2 inv_shadow_sz) {
 	vec4 pos_ir = s_lights[li].pos_inv_r;
 	vec3 delta = pos_ir.xyz - pos;
 	float d2 = dot(delta, delta);
 	float r2 = d2 * s_lights[li].inv_r_sq;
 	if (r2 >= 1.0) return hvec3(0.0);
 	float inv_d = inversesqrt(max(d2, 1e-6));
-	float d = d2 * inv_d;
 	vec3 dir = delta * inv_d;
-	hvec4 col_att = s_lights[li].color_att;
+	bool spot = (s_lights[li].flags & 1u) != 0u;
 	hvec4 dir_sz = s_lights[li].dir_size;
+	hvec4 cs = s_lights[li].cone_shadow;
+	float spot_mul = 1.0;
+	if (spot) {
+		// Reject outside spotlight cone BEFORE falloff/exp2/log2 work.
+		float cone = dot(-dir, vec3(dir_sz.xyz));
+		float ca = float(cs.x);
+		if (cone <= ca) return hvec3(0.0);
+		spot_mul = 1.0 - exp2(float(cs.y) * log2(max((1.0 - cone) * s_lights[li].inv_om_ca, 0.0001)));
+	}
+	float d = d2 * inv_d;
+	hvec4 col_att = s_lights[li].color_att;
 	float fade = 1.0 - r2 * r2;
 	float dm = max(d, float(dir_sz.w));
 	float att_exp = float(col_att.w);
 	float falloff = (att_exp == 2.0) ? (1.0 / (dm * dm)) : ((att_exp == 1.0) ? (1.0 / dm) : exp2(-att_exp * log2(dm)));
-	float att = (fade * fade) * falloff;
-	bool spot = (s_lights[li].flags & 1u) != 0u;
-	hvec4 cs = s_lights[li].cone_shadow;
-	if (spot) {
-		float cone = dot(-dir, vec3(dir_sz.xyz));
-		float ca = float(cs.x);
-		if (cone <= ca) return hvec3(0.0);
-		att *= 1.0 - exp2(float(cs.y) * log2(max((1.0 - cone) / max(1.0 - ca, 1e-5), 0.0001)));
-	}
+	float att = (fade * fade) * falloff * spot_mul;
 	if (att <= 1e-4) return hvec3(0.0);
 	float sh_op = float(cs.z);
 	if (sh_op > 0.0) {
@@ -112,8 +126,13 @@ hvec3 eval_shared_light(uint li, vec3 pos, vec3 view_ray, float g, vec2 inv_shad
 		float vis = textureLod(local_shadows, vec3(uv, uvz.z + 0.0001), 0.0);
 		att *= mix(1.0, vis, sh_op);
 	}
-	return col_att.rgb * half(att * fog_dual_hg(dot(view_ray, dir), g));
+	float c = clamp(dot(view_ray, dir), -1.0, 1.0);
+	float rf = inversesqrt(max(one_p_g2 - two_g * c, 1e-6));
+	float rb = inversesqrt(max(1.0625 + 0.5 * c, 1e-6));
+	float phase = g_f_scale * (rf * rf * rf) + (0.14 * 0.9375 / (4.0 * 3.141592653589793)) * (rb * rb * rb);
+	return col_att.rgb * half(att * phase);
 }
+#endif
 
 AirSegment integrate_volumes(uvec2 pixel, uint tile, uint prefix_offset, vec4 depth_params,
 		bool has_sun, vec4 cloud, vec4 cloud_origin, vec4 rect, vec4 heights,
@@ -138,7 +157,9 @@ AirSegment integrate_volumes(uvec2 pixel, uint tile, uint prefix_offset, vec4 de
 	bool eval_sun = has_sun && (LFV_SUN.energy > 1e-4);
 	vec3 sun_dir = eval_sun ? mat3(inv_view) * LFV_SUN.direction : vec3(0.0);
 	hvec3 probe_ambient = hvec3(0.006 * texelFetch(weather_probe, ivec2(0), 0).rgb);
+#ifndef LFV_NO_LIGHTS
 	vec2 inv_shadow_sz = s_light_count > 0u ? (1.0 / vec2(textureSize(local_shadows, 0))) : vec2(0.0);
+#endif
 
 	for (uint w = 0u; w < 2u; ++w) {
 		uint bits = (w == 0u) ? mask.x : mask.y;
@@ -175,18 +196,23 @@ AirSegment integrate_volumes(uvec2 pixel, uint tile, uint prefix_offset, vec4 de
 				sun = hvec3(LFV_SUN.color * (LFV_SUN.energy * scatter * vec3(1.16, 1.02, 0.84)));
 			}
 
-			// Pure-register 16-bit mask of LDS-cached lights intersecting this ray segment [hit.x, hit.y].
+#ifndef LFV_NO_LIGHTS
+			// Pure-register 16-bit mask of LDS-cached lights whose minimal bounding sphere intersects [hit.x, hit.y].
 			uint active_mask = 0u;
 			uint lcount = s_light_count;
 			for (uint li = 0u; li < lcount; ++li) {
-				vec4 pos_ir = s_lights[li].pos_inv_r;
-				if (pos_ir.w <= 0.0) continue;
-				float proj_t = clamp(dot(pos_ir.xyz - origin_view, view_ray), hit.x, hit.y);
-				vec3 closest = origin_view + view_ray * proj_t - pos_ir.xyz;
-				if (dot(closest, closest) * s_lights[li].inv_r_sq < 1.0) {
+				vec4 csph = s_lights[li].cull_sphere;
+				if (csph.w <= 0.0) continue;
+				float proj_t = clamp(dot(csph.xyz - origin_view, view_ray), hit.x, hit.y);
+				vec3 closest = origin_view + view_ray * proj_t - csph.xyz;
+				if (dot(closest, closest) * csph.w < 1.0) {
 					active_mask |= (1u << li);
 				}
 			}
+			float one_p_g2 = 1.0 + g * g;
+			float two_g = 2.0 * g;
+			float g_f_scale = (0.86 / (4.0 * 3.141592653589793)) * (1.0 - g * g);
+#endif
 
 			// Hoist step-invariant turbulence wind & scale once per volume.
 			float turb_strength = noise_phase.x;
@@ -196,15 +222,18 @@ AirSegment integrate_volumes(uvec2 pixel, uint tile, uint prefix_offset, vec4 de
 			vec3 turb_wind_phase = turb_wind * 0.012;
 
 			float ds = span / float(steps);
+#if !defined(LFV_NO_LIGHTS) && !defined(LFV_NO_OVERFLOW)
 			half tr_start = tr;
+#endif
 			for (int i = 0; i < steps && tr > half(0.002); ++i) {
 				float phase = fract(jitter + float(i) * 0.618034);
 				float t = hit.x + (float(i) + phase) * ds;
 				vec3 world = origin.xyz + ray * t;
 				float sigma = lfv_density(o + d * t, world, box, terrain, medium, softness, base, rect, heights.xy);
-				if (sigma <= 0.0) continue;
+				// Max turbulence multiplier is 2.15; skip 3D curl+noise+shadow fetches when optical depth <= 1e-5 (<0.1 LSB).
+				if (sigma * ds <= 4.65e-6) continue;
 				sigma *= lfv_turbulence_pre(world, turb_strength, turb_inv_scale, turb_wind, turb_wind_phase);
-				if (sigma <= 0.0) continue;
+				if (sigma * ds <= 1e-5) continue;
 				vec3 pos = origin_view + view_ray * t;
 				half step_tr = half(exp2(-1.44269504 * sigma * ds));
 				hvec3 direct = hvec3(0.0);
@@ -215,17 +244,19 @@ AirSegment integrate_volumes(uvec2 pixel, uint tile, uint prefix_offset, vec4 de
 						direct = sun * half(visibility);
 					}
 				}
+#ifndef LFV_NO_LIGHTS
 				uint lm = active_mask;
 				while (lm != 0u) {
 					uint li = uint(findLSB(lm));
 					lm &= lm - 1u;
-					direct += eval_shared_light(li, pos, view_ray, g, inv_shadow_sz);
+					direct += eval_shared_light(li, pos, view_ray, one_p_g2, two_g, g_f_scale, inv_shadow_sz);
 				}
+#endif
 				acc_rad += tr * (half(1.0) - step_tr) * (ambient + albedo * direct);
 				tr *= step_tr;
 			}
-			// Keep the rare >16 lights/tile overflow fallback outside the hot loop so qglc never
-			// inflates main-loop VGPR pressure with lfv_eval_light on normal tiles!
+#if !defined(LFV_NO_LIGHTS) && !defined(LFV_NO_OVERFLOW)
+			// Rare >16 lights/tile overflow fallback (compiled out in LFV_NO_OVERFLOW variant!).
 			if (s_overflow != 0u) {
 				half tr_ov = tr_start;
 				for (int i = 0; i < steps && tr_ov > half(0.002); ++i) {
@@ -233,9 +264,9 @@ AirSegment integrate_volumes(uvec2 pixel, uint tile, uint prefix_offset, vec4 de
 					float t = hit.x + (float(i) + phase) * ds;
 					vec3 world = origin.xyz + ray * t;
 					float sigma = lfv_density(o + d * t, world, box, terrain, medium, softness, base, rect, heights.xy);
-					if (sigma <= 0.0) continue;
+					if (sigma * ds <= 4.65e-6) continue;
 					sigma *= lfv_turbulence_pre(world, turb_strength, turb_inv_scale, turb_wind, turb_wind_phase);
-					if (sigma <= 0.0) continue;
+					if (sigma * ds <= 1e-5) continue;
 					vec3 pos = origin_view + view_ray * t;
 					half step_tr = half(exp2(-1.44269504 * sigma * ds));
 					uint p_slice = uint(clamp(floor(log2(max(0.05, -pos.z)) * depth_params.x + depth_params.y), 0.0, 63.0));
@@ -259,6 +290,7 @@ AirSegment integrate_volumes(uvec2 pixel, uint tile, uint prefix_offset, vec4 de
 					tr_ov *= step_tr;
 				}
 			}
+#endif
 		}
 	}
 	return AirSegment(vec3(acc_rad), vec3(tr));
@@ -276,8 +308,11 @@ void main() {
 	if (lane == 0u) {
 		uint faddr = prefix_offset + 64u + 2u * tile;
 		s_fog_mask = uvec2(zbin_grid.data[faddr], zbin_grid.data[faddr + 1u]);
+#ifndef LFV_NO_LIGHTS
 		s_light_count = 0u;
+#ifndef LFV_NO_OVERFLOW
 		s_overflow = 0u;
+#endif
 		if ((s_fog_mask.x | s_fog_mask.y) != 0u && fog.grid.w > 0u) {
 			uint count = 0u;
 			for (uint lw = 0u; lw < 4u; ++lw) {
@@ -290,13 +325,17 @@ void main() {
 					if (ltype > 1u) continue;
 					if (count < 16u) {
 						s_packed_ids[count++] = pid;
-					} else {
+					}
+#ifndef LFV_NO_OVERFLOW
+					else {
 						s_overflow = 1u;
 					}
+#endif
 				}
 			}
 			s_light_count = count;
 		}
+#endif
 	}
 	barrier();
 
@@ -309,6 +348,7 @@ void main() {
 		return;
 	}
 
+#ifndef LFV_NO_LIGHTS
 	// Lanes 0..s_light_count-1 load compact tile light records cooperatively into on-chip LDS.
 	if (lane < s_light_count) {
 		uint pid = s_packed_ids[lane];
@@ -318,30 +358,50 @@ void main() {
 		if (spot) {
 			float vol_e = spot_lights.data[lid].volumetric_fog_energy;
 			float inv_r = vol_e > 0.0 ? spot_lights.data[lid].inv_radius : 0.0;
-			sl.pos_inv_r = vec4(spot_lights.data[lid].position, inv_r);
+			vec3 lpos = spot_lights.data[lid].position;
+			vec3 ldir = spot_lights.data[lid].direction;
+			float ca = spot_lights.data[lid].cone_angle;
+			sl.pos_inv_r = vec4(lpos, inv_r);
+			sl.inv_r_sq = inv_r * inv_r;
+			if (inv_r <= 0.0) {
+				sl.cull_sphere = vec4(lpos, 0.0);
+			} else if (ca > 0.70710678) {
+				float d_c = 0.5 / (inv_r * ca);
+				sl.cull_sphere = vec4(lpos + ldir * d_c, 1.0 / (d_c * d_c));
+			} else if (ca > 0.0) {
+				float r = 1.0 / inv_r;
+				float sin2 = max(1.0 - ca * ca, 1e-4);
+				sl.cull_sphere = vec4(lpos + ldir * (r * ca), 1.0 / (r * r * sin2));
+			} else {
+				sl.cull_sphere = vec4(lpos, sl.inv_r_sq);
+			}
 			sl.color_att = hvec4(spot_lights.data[lid].color * vol_e, spot_lights.data[lid].attenuation);
-			sl.dir_size = hvec4(spot_lights.data[lid].direction, max(0.4, spot_lights.data[lid].size));
-			sl.cone_shadow = hvec4(spot_lights.data[lid].cone_angle, spot_lights.data[lid].cone_attenuation,
+			sl.dir_size = hvec4(ldir, max(0.4, spot_lights.data[lid].size));
+			sl.cone_shadow = hvec4(ca, spot_lights.data[lid].cone_attenuation,
 					spot_lights.data[lid].shadow_opacity, spot_lights.data[lid].shadow_bias);
 			sl.atlas_rect = spot_lights.data[lid].atlas_rect;
 			sl.shadow_matrix = spot_lights.data[lid].shadow_matrix;
-			sl.inv_r_sq = inv_r * inv_r;
+			sl.inv_om_ca = 1.0 / max(1.0 - ca, 1e-5);
 			sl.flags = 1u;
 		} else {
 			float vol_e = omni_lights.data[lid].volumetric_fog_energy;
 			float inv_r = vol_e > 0.0 ? omni_lights.data[lid].inv_radius : 0.0;
-			sl.pos_inv_r = vec4(omni_lights.data[lid].position, inv_r);
+			vec3 lpos = omni_lights.data[lid].position;
+			sl.pos_inv_r = vec4(lpos, inv_r);
+			sl.inv_r_sq = inv_r * inv_r;
+			sl.cull_sphere = vec4(lpos, sl.inv_r_sq);
 			sl.color_att = hvec4(omni_lights.data[lid].color * vol_e, omni_lights.data[lid].attenuation);
 			sl.dir_size = hvec4(omni_lights.data[lid].direction, max(0.4, omni_lights.data[lid].size));
 			sl.cone_shadow = hvec4(-2.0, 1.0, omni_lights.data[lid].shadow_opacity, omni_lights.data[lid].shadow_bias);
 			sl.atlas_rect = omni_lights.data[lid].atlas_rect;
 			sl.shadow_matrix = omni_lights.data[lid].shadow_matrix;
-			sl.inv_r_sq = inv_r * inv_r;
+			sl.inv_om_ca = 1.0;
 			sl.flags = 0u;
 		}
 		s_lights[lane] = sl;
 	}
 	barrier();
+#endif
 
 	if (any(greaterThanEqual(id, out_size))) return;
 	ivec2 size = textureSize(depth_tex, 0);

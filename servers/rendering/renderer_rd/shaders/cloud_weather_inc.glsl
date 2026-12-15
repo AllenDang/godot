@@ -2,27 +2,42 @@ layout(set = 0, binding = 11) uniform sampler2D weather_light;
 
 struct Discharge {
 	vec3 flash;
-	vec4 pos_radius;
-	vec3 knee, fork;
+	vec3 knee;
+	vec4 ab0_inv; // xyz = pos_radius.xyz - knee, w = 1 / max(1e-6, dot(ab0, ab0))
+	vec4 ab1_inv; // xyz = foot - knee, w = 1 / max(1e-6, dot(ab1, ab1))
+	vec4 ab2_inv; // xyz = fork - knee, w = 1 / max(1e-6, dot(ab2, ab2))
+	float inv_radius;
 };
 
 Discharge cloud_discharge() {
-	if (p.lightning_color_intensity.a <= 0.0) return Discharge(vec3(0), vec4(0), vec3(0), vec3(0));
-	return Discharge(texelFetch(weather_light, ivec2(0), 0).rgb, texelFetch(weather_light, ivec2(1,0), 0),
-			texelFetch(weather_light, ivec2(2,0), 0).xyz, texelFetch(weather_light, ivec2(3,0), 0).xyz);
+	if (p.lightning_color_intensity.a <= 0.0) {
+		return Discharge(vec3(0), vec3(0), vec4(0), vec4(0), vec4(0), 1.0);
+	}
+	vec3 flash = texelFetch(weather_light, ivec2(0), 0).rgb;
+	vec4 pos_radius = texelFetch(weather_light, ivec2(1, 0), 0);
+	vec3 knee = texelFetch(weather_light, ivec2(2, 0), 0).xyz;
+	vec3 fork = texelFetch(weather_light, ivec2(3, 0), 0).xyz;
+	vec3 ab0 = pos_radius.xyz - knee;
+	vec3 ab1 = vec3(0.14, -knee.y, -0.08);
+	vec3 ab2 = fork - knee;
+	return Discharge(
+			flash,
+			knee,
+			vec4(ab0, 1.0 / max(1e-6, dot(ab0, ab0))),
+			vec4(ab1, 1.0 / max(1e-6, dot(ab1, ab1))),
+			vec4(ab2, 1.0 / max(1e-6, dot(ab2, ab2))),
+			1.0 / max(pos_radius.w, 1e-6));
 }
 
-float capsule_squared(vec3 x, vec3 a, vec3 b) {
-	vec3 ab = b - a;
-	vec3 v = x - a;
-	vec3 d = v - ab * clamp(dot(v, ab) / max(1e-6, dot(ab, ab)), 0.0, 1.0);
+float capsule_squared_pre(vec3 v, vec4 ab_inv) {
+	vec3 d = v - ab_inv.xyz * clamp(dot(v, ab_inv.xyz) * ab_inv.w, 0.0, 1.0);
 	return dot(d, d);
 }
 
 float discharge_distance(Discharge bolt, vec3 world) {
-	vec3 foot = vec3(bolt.knee.x + 0.14, 0.0, bolt.knee.z - 0.08);
-	return sqrt(min(capsule_squared(world, bolt.knee, bolt.pos_radius.xyz),
-			min(capsule_squared(world, bolt.knee, foot), capsule_squared(world, bolt.knee, bolt.fork))));
+	vec3 v = world - bolt.knee;
+	return sqrt(min(capsule_squared_pre(v, bolt.ab0_inv),
+			min(capsule_squared_pre(v, bolt.ab1_inv), capsule_squared_pre(v, bolt.ab2_inv))));
 }
 
 // The Beer integration weight already accounts for local density and distance
@@ -36,7 +51,7 @@ vec3 storm_scatter(vec3 source, Discharge bolt, vec3 pos, float powder, float de
 	}
 	if (p.lightning_color_intensity.a > 0.0) {
 		float d = discharge_distance(bolt, pos + p.eye.xyz);
-		float r = d / bolt.pos_radius.w;
+		float r = d * bolt.inv_radius;
 		source += bolt.flash * mix(0.45, 1.0, powder) * exp2(-2.957525 * d) / (1.0 + r * r);
 	}
 	return source;

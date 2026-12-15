@@ -83,14 +83,14 @@ vec3 flora_air_radiance(FloraAirView f, vec3 hdr, vec3 vertex, mat4 inv_view, ve
 	HeightFogData fog=f.height_fog;
 	if (f.air.froxel_params.x==1.0) fog.color0.rgb*=near_shaft_visibility(uv,-vertex.z);
 	if (froxel) fog.density.w=max(fog.density.w,f.air.froxel_params.y);
-	if (f.height_fog.options.z > 0.0 && f.height_fog.control.w > 0.0) {
+	if (f.height_fog.options.z > 0.0 && f.height_fog.control.w > 0.0 && dist > fog.density.w) {
 		vec3 capture = vec3(0.0);
-		if (f.view.y > 0.0 && f.height_fog.source.w > 0.0 && dist > f.height_fog.density.w) {
-			float mip = height_fog_roughness(f.height_fog.options.x, f.height_fog.density.w, dist, false) * f.sampling.y;
+		if (f.view.y > 0.0 && f.height_fog.source.w > 0.0) {
+			float mip = height_fog_roughness(f.height_fog.options.x, fog.density.w, dist, false) * f.sampling.y;
 			capture = flora_capture(f, f.radiance_inverse_xform * view_ray, mip);
 		}
 		air = air_from_fog(height_fog_integrate(fog, origin, ray, dist, false, capture, f.view.y > 0.0));
-	} else if (f.sampling.w > 0.0) {
+	} else if ((f.height_fog.options.z <= 0.0 || f.height_fog.control.w <= 0.0) && f.sampling.w > 0.0) {
 		float opacity = clamp(pow(smoothstep(f.depth.y, f.depth.z, length(vertex)), f.depth.x) * f.depth.w, 0.0, 1.0);
 		vec3 source = f.depth_color.rgb;
 		if (f.depth_color.a > 0.0) {

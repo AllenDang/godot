@@ -32,17 +32,17 @@ vec3 incident(vec4 body, float altitude) {
 // rejects clear weather before accessing either 3D texture.
 struct Deck {
 	float bottom, inv_span, coverage, type, gain, rain;
+	float smooth_lo, smooth_hi, anvil_w, cov_bias;
 };
 
 float shape(vec3 coord, float h, Deck deck) {
-	float profile = smoothstep(0.0, mix(0.10, 0.055, deck.type), h) *
-			(1.0 - smoothstep(mix(0.43, 0.68, deck.type), 1.0, h));
-	float anvil = deck.type * deck.type * smoothstep(0.54, 0.82, h);
-	vec4 noise = textureLod(base_shape_tex, coord * (19.0 / 128.0), 0.0);
-	float worley_fbm = dot(noise.gba, OCTAVES);
-	// Nubis remap from [worley_fbm - 1, 1] into [0, 1].
-	float pw = 1.0 - (1.0 - noise.r) / (2.0 - worley_fbm);
-	return clamp((pw + deck.coverage * 0.64 + anvil * 0.16 - 0.99) * 3.15, 0.0, 1.0) * profile;
+	float profile = smoothstep(0.0, deck.smooth_lo, h) *
+			(1.0 - smoothstep(deck.smooth_hi, 1.0, h));
+	float anvil = deck.anvil_w * smoothstep(0.54, 0.82, h);
+	vec2 noise = textureLod(base_shape_tex, coord * (19.0 / 128.0), 0.0).rg;
+	// Nubis remap from [worley_fbm - 1, 1] into [0, 1]; noise.g stores precomputed dot(worley_gba, OCTAVES).
+	float pw = 1.0 - (1.0 - noise.r) / (2.0 - noise.g);
+	return clamp((pw + deck.cov_bias + anvil) * 3.15, 0.0, 1.0) * profile;
 }
 
 vec3 deck_coord(vec3 pos, out float h) {
@@ -99,6 +99,9 @@ float base_shape_only(vec3 pos, out Deck deck, out float h, out vec3 coord) {
 		deck.inv_span = mix(deck.inv_span, 1.0 / (0.30 + 0.52 * wave), sea);
 		deck.coverage = min(1.0, deck.coverage + sea * 0.22 * wave);
 	}
+	// CLOUD_TERRAIN only ever increases deck.bottom, so steps already below deck.bottom
+	// can skip both ridge_height texture fetches unconditionally.
+	if (h <= deck.bottom) return 0.0;
 #ifdef CLOUD_TERRAIN
 	float max_possible_ridge = max(
 			relief.rect.z > 0.0 ? (relief.heights.x + relief.heights.y) : 0.0,
@@ -109,7 +112,7 @@ float base_shape_only(vec3 pos, out Deck deck, out float h, out vec3 coord) {
 		if (ridge > 0.0) {
 			float lift = smoothstep(-550.0, 250.0, ridge - 1000.0 * p.shell.x);
 			if (lift > 0.0) {
-				vec2 wind = p.wind.zw / max(length(p.wind.zw), 0.01);
+				vec2 wind = p.wind.zw * inversesqrt(max(dot(p.wind.zw, p.wind.zw), 1e-4));
 				float rise = ridge - ridge_height(world - wind * 320.0);
 				deck.bottom += lift * 0.14;
 				deck.coverage = min(1.0, deck.coverage + lift * (0.07 + 0.24 * smoothstep(0.0, 220.0, rise)));
@@ -122,6 +125,10 @@ float base_shape_only(vec3 pos, out Deck deck, out float h, out vec3 coord) {
 	if (deck.coverage <= 0.0 || h <= 0.0 || h >= 1.0) return 0.0;
 	deck.type = weather.g;
 	deck.gain = (1.0 + 0.65 * weather.a) * p.shell.w;
+	deck.smooth_lo = mix(0.10, 0.055, deck.type);
+	deck.smooth_hi = mix(0.43, 0.68, deck.type);
+	deck.anvil_w = deck.type * deck.type * 0.16;
+	deck.cov_bias = deck.coverage * 0.64 - 0.99;
 	return shape(coord, h, deck);
 }
 

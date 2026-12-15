@@ -17,20 +17,70 @@ void main() {
 	vec3 origin = (v.camera * vec4(o, 1)).xyz, world_ray = mat3(v.camera) * ray;
 	float t = 1.0, begin = 0.0, tau_froxel = 0.0;
 	vec3 radiance = vec3(0);
+	float step_ratio = exp2(log2(2.0 * v.volume.x) / v.volume.y);
+	float end = 0.5;
+	float fog_active = v.fog.control.w;
+	float fog_start = v.fog.density.w;
+	float vol_z = v.volume.z;
+	float ratio_lo = 0.65 * vol_z;
+	float ratio_hi = 1.35 * vol_z;
+
+	// Hoist ray-invariant analytical height-fog constants across all 64 Z slices.
+	float start_y = origin.y + world_ray.y * fog_start;
+	float end_y_max = origin.y + world_ray.y * v.volume.x;
+	float beta0 = v.fog.density.x;
+	float fall0 = v.fog.density.y;
+	float base0 = v.fog.density.z;
+	float fr0 = fall0 * world_ray.y;
+	bool fast0 = (fog_active > 0.0 && beta0 > 0.0 && fall0 > 0.0 &&
+			abs(-fall0 * (min(start_y, end_y_max) - base0)) <= 38.0 &&
+			abs(-fall0 * (max(start_y, end_y_max) - base0)) <= 38.0);
+	float e_start0 = fast0 ? (beta0 * exp2(-1.44269504089 * fall0 * (start_y - base0))) : 0.0;
+	float log2_fr0 = -1.44269504089 * fr0;
+	float inv_fr0 = (abs(fr0) > 1e-6) ? (1.0 / fr0) : 0.0;
+
+	float beta1 = v.fog.secondary.x;
+	float fall1 = v.fog.secondary.y;
+	float base1 = v.fog.secondary.z;
+	float fr1 = fall1 * world_ray.y;
+	bool has_sec = (beta1 > 0.0);
+	bool fast1 = (fog_active > 0.0 && has_sec && fall1 > 0.0 &&
+			abs(-fall1 * (min(start_y, end_y_max) - base1)) <= 38.0 &&
+			abs(-fall1 * (max(start_y, end_y_max) - base1)) <= 38.0);
+	float e_start1 = fast1 ? (beta1 * exp2(-1.44269504089 * fall1 * (start_y - base1))) : 0.0;
+	float log2_fr1 = -1.44269504089 * fr1;
+	float inv_fr1 = (abs(fr1) > 1e-6) ? (1.0 / fr1) : 0.0;
+	bool fast_both = fast0 && (!has_sec || fast1);
+
 	for (int k = 0; k < dim.z; ++k) {
 		ivec3 at = ivec3(id, k);
 		vec4 raw = imageLoad(injected, at);
-		float end = slice_end(float(k + 1));
+		end *= step_ratio;
 		float step_tau = raw.a * (end - begin);
 		tau_froxel += step_tau;
 		float step_t = exp2(-1.44269504 * step_tau);
 		radiance += t * (1.0 - step_t) * raw.rgb;
 		t *= step_t;
-		float tau = 0.0, log_tau;
-		if (v.fog.control.w > 0.0 && end > v.fog.density.w) {
-			height_fog_eval_tau(v.fog, origin, world_ray, end, false, tau, log_tau);
+		float tau = 0.0;
+		if (fog_active > 0.0 && end > fog_start) {
+			if (fast_both) {
+				float rem = end - fog_start;
+				float x0 = fr0 * rem;
+				tau = (abs(x0) < 0.001)
+						? (e_start0 * rem * (1.0 - x0 * (0.5 - x0 * (1.0 / 6.0 - x0 * (1.0 / 24.0)))))
+						: (e_start0 * (1.0 - exp2(log2_fr0 * rem)) * inv_fr0);
+				if (has_sec) {
+					float x1 = fr1 * rem;
+					tau += (abs(x1) < 0.001)
+							? (e_start1 * rem * (1.0 - x1 * (0.5 - x1 * (1.0 / 6.0 - x1 * (1.0 / 24.0)))))
+							: (e_start1 * (1.0 - exp2(log2_fr1 * rem)) * inv_fr1);
+				}
+			} else {
+				float log_tau;
+				height_fog_eval_tau(v.fog, origin, world_ray, end, false, tau, log_tau);
+			}
 		}
-		float tau_ratio = tau > 1e-6 ? clamp(tau_froxel / tau, 0.65 * v.volume.z, 1.35 * v.volume.z) : v.volume.z;
+		float tau_ratio = tau > 1e-6 ? clamp(tau_froxel / tau, ratio_lo, ratio_hi) : vol_z;
 		imageStore(integrated, at, vec4(radiance / max(1.0 - t, 1e-5), tau_ratio));
 		begin = end;
 	}

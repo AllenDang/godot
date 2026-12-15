@@ -161,7 +161,7 @@ CopyEffects::CopyEffects(BitField<RasterEffects> p_raster_effects) {
 		RID shader_merge = cube_to_dp.shader.version_get_shader(cube_to_dp.shader_version, 1);
 		RD::PipelineDepthStencilState dss_merge;
 		dss_merge.enable_depth_test = true;
-		dss_merge.depth_compare_operator = RD::COMPARE_OP_GREATER_OR_EQUAL;
+		dss_merge.depth_compare_operator = RD::COMPARE_OP_ALWAYS;
 		dss_merge.enable_depth_write = true;
 		cube_to_dp.pipeline_merge.setup(shader_merge, RD::RENDER_PRIMITIVE_TRIANGLES, RD::PipelineRasterizationState(), RD::PipelineMultisampleState(), dss_merge, RD::PipelineColorBlendState(), 0);
 	}
@@ -1133,24 +1133,31 @@ void CopyEffects::copy_cubemap_to_dp(RID p_source_rd_texture, RID p_dst_framebuf
 	RD::get_singleton()->draw_list_end();
 }
 
-void CopyEffects::copy_cubemap_to_dp_pair(RID p_source_rd_texture, RID p_dst_framebuffer, const Rect2i &p_rect0, const Rect2i &p_rect1, float p_z_near, float p_z_far, bool p_merge_depth, uint32_t p_face_mask) {
+void CopyEffects::copy_cubemap_to_dp_pair(RID p_source_rd_texture, RID p_dst_framebuffer, const Rect2i &p_rect0, const Rect2i &p_rect1, float p_z_near, float p_z_far, bool p_merge_depth, uint32_t p_face_mask, RID p_static_depth_texture) {
 	UniformSetCacheRD *uniform_set_cache = UniformSetCacheRD::get_singleton();
 	ERR_FAIL_NULL(uniform_set_cache);
 	MaterialStorage *material_storage = MaterialStorage::get_singleton();
 	ERR_FAIL_NULL(material_storage);
 
-	const int variant = p_merge_depth ? 1 : 0;
+	const bool use_merge = p_merge_depth && p_static_depth_texture.is_valid();
+	const int variant = use_merge ? 1 : 0;
 	RID shader = cube_to_dp.shader.version_get_shader(cube_to_dp.shader_version, variant);
 	ERR_FAIL_COND(shader.is_null());
 
 	// Merge overlay samples NEAREST so empty dynamic cubemap background (0.0) never bleeds into silhouettes.
 	RID sampler = material_storage->sampler_rd_get_default(
-			p_merge_depth ? RSE::CANVAS_ITEM_TEXTURE_FILTER_NEAREST : RSE::CANVAS_ITEM_TEXTURE_FILTER_LINEAR,
+			use_merge ? RSE::CANVAS_ITEM_TEXTURE_FILTER_NEAREST : RSE::CANVAS_ITEM_TEXTURE_FILTER_LINEAR,
 			RSE::CANVAS_ITEM_TEXTURE_REPEAT_DISABLED);
 	RD::Uniform u_source_rd_texture(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 0, Vector<RID>({ sampler, p_source_rd_texture }));
-	RID uset = uniform_set_cache->get_cache(shader, 0, u_source_rd_texture);
+	RID uset;
+	if (use_merge) {
+		RD::Uniform u_static_depth(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 1, Vector<RID>({ sampler, p_static_depth_texture }));
+		uset = uniform_set_cache->get_cache(shader, 0, u_source_rd_texture, u_static_depth);
+	} else {
+		uset = uniform_set_cache->get_cache(shader, 0, u_source_rd_texture);
+	}
 	RD::FramebufferFormatID fb_fmt = RD::get_singleton()->framebuffer_get_format(p_dst_framebuffer);
-	RID pipe = (p_merge_depth ? cube_to_dp.pipeline_merge : cube_to_dp.pipeline).get_render_pipeline(RD::INVALID_ID, fb_fmt);
+	RID pipe = (use_merge ? cube_to_dp.pipeline_merge : cube_to_dp.pipeline).get_render_pipeline(RD::INVALID_ID, fb_fmt);
 	RID quad_ia = material_storage->get_quad_index_array();
 
 	auto make_pc = [&](const Rect2i &r, bool flip) {
@@ -1163,13 +1170,24 @@ void CopyEffects::copy_cubemap_to_dp_pair(RID p_source_rd_texture, RID p_dst_fra
 		return pc;
 	};
 
+	// Both variants write every pixel of the target rect unconditionally (COMPARE_OP_ALWAYS, 0 discard).
+	// On Vulkan, VK_ATTACHMENT_LOAD_OP_DONT_CARE is strictly scoped to renderArea, avoiding a wasted DRAM depth load;
+	// on Metal, MTL::LoadActionDontCare applies to the whole attachment so keep DRAW_DEFAULT_ALL.
+	const bool is_vulkan = RD::get_singleton()->get_device_api_name() == "Vulkan";
+	auto pick_draw_flags = [&](const Rect2i &r) -> BitField<RD::DrawFlags> {
+		if (is_vulkan && ((r.position.x | r.position.y | r.size.width | r.size.height) & 63) == 0) {
+			return RD::DRAW_IGNORE_DEPTH;
+		}
+		return RD::DRAW_DEFAULT_ALL;
+	};
+
 	// Fuse both DP halves into a single TBDR RenderPass when they are adjacent (no extra tiles loaded/stored).
 	const Rect2i union_rect = p_rect0.merge(p_rect1);
 	const int64_t area0 = int64_t(p_rect0.size.width) * int64_t(p_rect0.size.height);
 	const int64_t area1 = int64_t(p_rect1.size.width) * int64_t(p_rect1.size.height);
 	const int64_t union_area = int64_t(union_rect.size.width) * int64_t(union_rect.size.height);
 	if (union_area <= area0 + area1) {
-		RD::DrawListID dl = RD::get_singleton()->draw_list_begin(p_dst_framebuffer, RD::DRAW_DEFAULT_ALL, Vector<Color>(), 1.0f, 0, union_rect);
+		RD::DrawListID dl = RD::get_singleton()->draw_list_begin(p_dst_framebuffer, pick_draw_flags(union_rect), Vector<Color>(), 1.0f, 0, union_rect);
 		RD::get_singleton()->draw_list_bind_render_pipeline(dl, pipe);
 		RD::get_singleton()->draw_list_bind_uniform_set(dl, uset, 0);
 		RD::get_singleton()->draw_list_bind_index_array(dl, quad_ia);
@@ -1191,7 +1209,7 @@ void CopyEffects::copy_cubemap_to_dp_pair(RID p_source_rd_texture, RID p_dst_fra
 		const Rect2i rects[2] = { p_rect0, p_rect1 };
 		for (int hi = 0; hi < 2; hi++) {
 			CopyToDPPushConstant pc = make_pc(rects[hi], hi == 1);
-			RD::DrawListID dl = RD::get_singleton()->draw_list_begin(p_dst_framebuffer, RD::DRAW_DEFAULT_ALL, Vector<Color>(), 1.0f, 0, rects[hi]);
+			RD::DrawListID dl = RD::get_singleton()->draw_list_begin(p_dst_framebuffer, pick_draw_flags(rects[hi]), Vector<Color>(), 1.0f, 0, rects[hi]);
 			RD::get_singleton()->draw_list_bind_render_pipeline(dl, pipe);
 			RD::get_singleton()->draw_list_bind_uniform_set(dl, uset, 0);
 			RD::get_singleton()->draw_list_bind_index_array(dl, quad_ia);

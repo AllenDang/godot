@@ -17,7 +17,7 @@ layout(set = 0, binding = 14) uniform sampler2D weather_probe;
 #undef CLOUD_SIZE
 #undef CLOUD_SAMPLE
 
-float sun_visibility(vec3 pos, vec3 world) {
+float sun_visibility(vec3 pos, vec3 world, vec3 world_sun_dir) {
 	if (v.screen.w < 1.0) {
 		return 1.0;
 	}
@@ -27,24 +27,23 @@ float sun_visibility(vec3 pos, vec3 world) {
 	vec4 splits = sun.light.shadow_split_offsets;
 	if (sh_op > 0.0 && d < splits.w) {
 		vec4 p4 = vec4(pos, 1.0);
-		vec4 q;
+		vec3 uvz;
 		if (d < splits.x) {
-			q = sun.light.shadow_matrix1 * p4;
+			uvz = (sun.light.shadow_matrix1 * p4).xyz;
 		} else if (d < splits.y) {
-			q = sun.light.shadow_matrix2 * p4;
+			uvz = (sun.light.shadow_matrix2 * p4).xyz;
 		} else if (d < splits.z) {
-			q = sun.light.shadow_matrix3 * p4;
+			uvz = (sun.light.shadow_matrix3 * p4).xyz;
 		} else {
-			q = sun.light.shadow_matrix4 * p4;
+			uvz = (sun.light.shadow_matrix4 * p4).xyz;
 		}
-		vec3 uvz = q.xyz / q.w;
 		float hw_pcf = textureLod(csm, vec3(uvz.xy, uvz.z + 0.0001), 0.0);
 		visibility = mix(1.0, hw_pcf, sh_op);
 	}
 	if (visibility <= 0.001) {
 		return 0.0;
 	}
-	return visibility * unified_plate_transmittance(world, mat3(v.camera) * sun.light.direction, v.cloud, v.cloud_origin);
+	return visibility * unified_plate_transmittance(world, world_sun_dir, v.cloud, v.cloud_origin);
 }
 float ign(vec2 pixel) {
 	return fract(52.9829189 * fract(dot(pixel, vec2(0.06711056, 0.00583715))));
@@ -82,10 +81,11 @@ void main() {
 	view_ray(uv, o, ray);
 	float distance_m = min(max(z, 0.0) / max(-ray.z, 1e-4), 64.0);
 	float jitter = ign(vec2(id) + v.wind_time.w);
+	vec3 world_sun_dir = mat3(v.camera) * sun.light.direction;
 	float sum = 0.0;
 	for (int i = 0; i < 8; ++i) {
 		vec3 p = o + ray * (float(i) + jitter) * distance_m / 8.0;
-		sum += sun_visibility(p, (v.camera * vec4(p, 1)).xyz);
+		sum += sun_visibility(p, (v.camera * vec4(p, 1)).xyz, world_sun_dir);
 	}
 	float visibility = sum / 8.0;
 	if (v.settings.y < 1.0) {
@@ -109,6 +109,7 @@ layout(rgba16f, set = 0, binding = 4) uniform writeonly image3D injection;
 layout(set = 0, binding = 5) uniform sampler3D history_map;
 layout(set = 0, binding = 6) uniform sampler3D erosion;
 layout(set = 0, binding = 7) uniform sampler3D gi_l0;
+#ifndef NO_LOCAL_LIGHTS
 layout(set = 0, binding = 8, std430) readonly buffer Grid {
 	uint data[];
 }
@@ -122,36 +123,116 @@ layout(set = 0, binding = 12, std430) readonly buffer Spots {
 }
 spots;
 layout(set = 0, binding = 13) uniform sampler2DShadow local_shadows;
+#endif
 layout(set = 0, binding = 15) uniform sampler2D blue_noise;
 shared hvec4 neighborhood[128];
 #define VOLUME_PCF (v.volume.y >= 64.0)
+#ifndef NO_LOCAL_LIGHTS
+struct SharedFroxelLight {
+	vec4 pos_inv_r;    // xyz = view-space position, w = inv_radius (0 if vol_e <= 0)
+	hvec4 color_att;   // rgb = color * volumetric_fog_energy, w = attenuation
+	hvec4 dir_pad;     // xyz = spot dir (or omni dp_flip in xy)
+	hvec4 cone_shadow; // x = cone_angle, y = cone_attenuation, z = shadow_opacity, w = shadow_bias
+	vec4 atlas_rect;   // xyzw = shadow atlas rect
+	mat4 shadow_matrix;
+	float inv_r_sq;    // precomputed inv_radius * inv_radius
+	uint flags;        // bit 0 = is_spot
+};
+shared uint s_wg_bits[4];
+shared uint s_light_count;
+shared uint s_overflow;
+shared uint s_packed_ids[16];
+shared SharedFroxelLight s_lights[16];
 #define LFV_OMNI_LIGHTS points.data
 #define LFV_SPOT_LIGHTS spots.data
 #include "../environment/fog_light_shadow_inc.glsl"
-vec3 local_lighting(uint tile, vec3 p, vec3 ray) {
-	vec3 result = vec3(0);
-	if (v.grid.w == 0u) {
-		return result;
+
+hvec3 eval_shared_froxel_light(uint li, vec3 p, vec3 ray, vec2 inv_shadow_sz) {
+	vec4 pos_ir = s_lights[li].pos_inv_r;
+	if (pos_ir.w <= 0.0) {
+		return hvec3(0.0);
 	}
+	vec3 delta = pos_ir.xyz - p;
+	float d2 = dot(delta, delta);
+	float r2 = d2 * s_lights[li].inv_r_sq;
+	if (r2 >= 1.0) {
+		return hvec3(0.0);
+	}
+	float inv_dist = inversesqrt(max(d2, 0.0025));
+	float dist = d2 * inv_dist;
+	float fade = 1.0 - r2 * r2;
+	hvec4 col_att = s_lights[li].color_att;
+	float latt = float(col_att.w);
+	float falloff = (latt == 2.0) ? (1.0 / max(d2, 0.0025)) : ((latt == 1.0) ? inv_dist : exp2(-latt * log2(dist)));
+	float attenuation = (fade * fade) * falloff;
+	vec3 dir = delta * inv_dist;
+	bool spot = (s_lights[li].flags & 1u) != 0u;
+	hvec4 dir_p = s_lights[li].dir_pad;
+	hvec4 cs = s_lights[li].cone_shadow;
+	if (spot) {
+		float cone = dot(-dir, vec3(dir_p.xyz));
+		float ca = float(cs.x);
+		if (cone <= ca) {
+			return hvec3(0.0);
+		}
+		attenuation *= 1.0 - exp2(float(cs.y) * log2(max((1.0 - cone) / max(1.0 - ca, 1e-5), 0.0001)));
+	}
+	if (attenuation <= 1e-4) {
+		return hvec3(0.0);
+	}
+	float sh_op = float(cs.z);
+	if (sh_op > 0.0) {
+		vec4 rect = s_lights[li].atlas_rect;
+		vec3 uvz;
+		if (spot) {
+			vec4 local = s_lights[li].shadow_matrix * vec4(p, 1.0);
+			uvz = local.xyz / local.w;
+		} else {
+			vec3 local_xyz = mat3(s_lights[li].shadow_matrix) * (-delta);
+			float ldist2 = dot(local_xyz, local_xyz);
+			float inv_ldist = inversesqrt(max(ldist2, 1e-12));
+			float ldist = ldist2 * inv_ldist;
+			vec3 n = local_xyz * inv_ldist;
+			if (n.z >= 0.0) {
+				rect.xy += vec2(dir_p.xy);
+			}
+			uvz = vec3(0.5 + 0.5 * n.xy / (1.0 + abs(n.z)), 1.0 - (ldist - float(cs.w)) * pos_ir.w);
+		}
+		vec2 uv = clamp(rect.xy + uvz.xy * rect.zw, rect.xy + 0.5 * inv_shadow_sz, rect.xy + rect.zw - 0.5 * inv_shadow_sz);
+		float vis = textureLod(local_shadows, vec3(uv, uvz.z + 0.0001), 0.0);
+		attenuation *= mix(1.0, vis, sh_op);
+	}
+	return col_att.rgb * half(attenuation * fog_dual_hg(dot(ray, dir), v.volume.w));
+}
+
+vec3 local_lighting_overflow(vec2 uv, vec3 p, vec3 ray, vec2 inv_shadow_sz) {
+	vec3 result = vec3(0);
+	uint tile = tile_index(uv);
 	uint slice = uint(clamp(floor(log2(max(-p.z, 0.05)) * v.zbin.x + v.zbin.y), 0.0, 63.0));
-	uint first = zbin_grid.data[128u + 2u * slice], last = zbin_grid.data[129u + 2u * slice];
+	uint first = zbin_grid.data[128u + 2u * slice];
+	uint last = zbin_grid.data[129u + 2u * slice];
 	if (first > last) {
 		return result;
 	}
-	vec2 inv_shadow_sz = 1.0 / vec2(textureSize(local_shadows, 0));
-	for (uint word = first / 32u; word <= min(last / 32u, 3u); ++word) {
-		uint bits = zbin_grid.data[256u + 4u * tile + word];
+	uint seen = 0u;
+	for (uint word = 0u; word < 4u; ++word) {
+		uint bits = s_wg_bits[word];
+		uint tbits = zbin_grid.data[256u + 4u * tile + word];
 		while (bits != 0u) {
 			uint slot = 32u * word + uint(findLSB(bits));
 			bits &= bits - 1u;
-			if (slot < first || slot > last) {
-				continue;
-			}
-			uint id = zbin_grid.data[slot], type = id >> 30u;
-			id &= 0x3fffffffu;
+			uint pid = zbin_grid.data[slot];
+			uint type = pid >> 30u;
 			if (type > 1u) {
 				continue;
 			}
+			if (seen++ < 16u) {
+				continue;
+			}
+			if (slot < first || slot > last || (tbits & (1u << (slot & 31u))) == 0u) {
+				continue;
+			}
+			uint id = pid & 0x3fffffffu;
 			bool spot = type == 1u;
 			float vol_e = spot ? spots.data[id].volumetric_fog_energy : points.data[id].volumetric_fog_energy;
 			if (vol_e <= 0.0) {
@@ -189,6 +270,7 @@ vec3 local_lighting(uint tile, vec3 p, vec3 ray) {
 	}
 	return result;
 }
+#endif
 float halton(uint index, uint base) {
 	float value = 0.0, scale = 1.0;
 	while (index != 0u) {
@@ -199,11 +281,16 @@ float halton(uint index, uint base) {
 	return value;
 }
 void main() {
-	ivec3 id = ivec3(gl_GlobalInvocationID);
+	ivec3 raw_id = ivec3(gl_GlobalInvocationID);
 	// Pad the last workgroup with copies of the edge so every lane
-	// reaches the neighborhood barrier, including rows 90 and 91.
+	// reaches all workgroup barriers, including rows 90 and 91.
 	ivec3 dim = imageSize(injection);
-	id = min(id, dim - 1);
+	ivec3 id = min(raw_id, dim - 1);
+	uint lane = gl_LocalInvocationIndex;
+	float log_far2 = log2(2.0 * v.volume.x);
+	float inv_log_far2 = 1.0 / log_far2;
+	float slice_log_step = log_far2 / v.volume.y;
+
 	uint frame = uint(v.wind_time.w) % 64u + 1u;
 	vec3 jitter;
 	if (VOLUME_PCF) {
@@ -215,24 +302,120 @@ void main() {
 	vec2 uv = (vec2(id.xy) + jitter.xy) / vec2(dim.xy);
 	vec3 o, ray;
 	view_ray(uv, o, ray);
-	float a = id.z == 0 ? 0.0 : slice_end(float(id.z)), b = slice_end(float(id.z + 1));
+	float a = id.z == 0 ? 0.0 : (0.5 * exp2(float(id.z) * slice_log_step));
+	float b = 0.5 * exp2(float(id.z + 1) * slice_log_step);
 	float d = mix(a, b, jitter.z);
 	vec3 p = o + d * ray, world = (v.camera * vec4(p, 1)).xyz;
 	float density = 0.0;
 	if (v.fog.control.w > 0.0 && d >= v.fog.density.w) {
-		density = v.fog.density.x * exp(clamp(-v.fog.density.y * (world.y - v.fog.density.z), -60.0, 40.0));
+		density = v.fog.density.x * exp2(clamp(-1.44269504 * v.fog.density.y * (world.y - v.fog.density.z), -86.0, 57.0));
 		if (v.fog.secondary.x > 0.0) {
-			density += v.fog.secondary.x * exp(clamp(-v.fog.secondary.y * (world.y - v.fog.secondary.z), -60.0, 40.0));
+			density += v.fog.secondary.x * exp2(clamp(-1.44269504 * v.fog.secondary.y * (world.y - v.fog.secondary.z), -86.0, 57.0));
 		}
 		density *= v.volume.z;
 	}
+
+#ifndef NO_LOCAL_LIGHTS
+	// Cooperative 128-lane parallel LDS light discovery & cache for lit froxel workgroups.
+	if (v.grid.w > 0u) {
+		if (lane < 4u) {
+			s_wg_bits[lane] = 0u;
+		}
+		if (lane == 0u) {
+			s_light_count = 0u;
+			s_overflow = 0u;
+		}
+		barrier();
+		if (density > 1e-6) {
+			uint slice = uint(clamp(floor(log2(max(-p.z, 0.05)) * v.zbin.x + v.zbin.y), 0.0, 63.0));
+			uint first = zbin_grid.data[128u + 2u * slice];
+			uint last = zbin_grid.data[129u + 2u * slice];
+			if (first <= last) {
+				uint tile = tile_index(uv);
+				uint w0 = first >> 5u;
+				uint w1 = min(last, 127u) >> 5u;
+				for (uint word = w0; word <= w1; ++word) {
+					uint bits = zbin_grid.data[256u + 4u * tile + word];
+					if (word == w0) {
+						bits &= (~0u << (first & 31u));
+					}
+					if (word == w1) {
+						uint top_bit = min(last, 127u) & 31u;
+						if (top_bit < 31u) {
+							bits &= ((1u << (top_bit + 1u)) - 1u);
+						}
+					}
+					if (bits != 0u) {
+						atomicOr(s_wg_bits[word], bits);
+					}
+				}
+			}
+		}
+		barrier();
+		if ((s_wg_bits[0] | s_wg_bits[1] | s_wg_bits[2] | s_wg_bits[3]) != 0u) {
+			if (lane == 0u) {
+				uint count = 0u;
+				for (uint word = 0u; word < 4u; ++word) {
+					uint bits = s_wg_bits[word];
+					while (bits != 0u) {
+						uint slot = 32u * word + uint(findLSB(bits));
+						bits &= bits - 1u;
+						uint pid = zbin_grid.data[slot];
+						if ((pid >> 30u) > 1u) {
+							continue;
+						}
+						if (count < 16u) {
+							s_packed_ids[count++] = pid;
+						} else {
+							s_overflow = 1u;
+						}
+					}
+				}
+				s_light_count = count;
+			}
+			barrier();
+			if (lane < s_light_count) {
+				uint pid = s_packed_ids[lane];
+				bool spot = (pid >> 30u) == 1u;
+				uint lid = pid & 0x3fffffffu;
+				SharedFroxelLight sl;
+				if (spot) {
+					float vol_e = spots.data[lid].volumetric_fog_energy;
+					float inv_r = vol_e > 0.0 ? spots.data[lid].inv_radius : 0.0;
+					sl.pos_inv_r = vec4(spots.data[lid].position, inv_r);
+					sl.color_att = hvec4(spots.data[lid].color * vol_e, spots.data[lid].attenuation);
+					sl.dir_pad = hvec4(spots.data[lid].direction, 0.0);
+					sl.cone_shadow = hvec4(spots.data[lid].cone_angle, spots.data[lid].cone_attenuation, spots.data[lid].shadow_opacity, spots.data[lid].shadow_bias);
+					sl.atlas_rect = spots.data[lid].atlas_rect;
+					sl.shadow_matrix = spots.data[lid].shadow_matrix;
+					sl.inv_r_sq = inv_r * inv_r;
+					sl.flags = 1u;
+				} else {
+					float vol_e = points.data[lid].volumetric_fog_energy;
+					float inv_r = vol_e > 0.0 ? points.data[lid].inv_radius : 0.0;
+					sl.pos_inv_r = vec4(points.data[lid].position, inv_r);
+					sl.color_att = hvec4(points.data[lid].color * vol_e, points.data[lid].attenuation);
+					sl.dir_pad = hvec4(points.data[lid].direction, 0.0);
+					sl.cone_shadow = hvec4(-2.0, 1.0, points.data[lid].shadow_opacity, points.data[lid].shadow_bias);
+					sl.atlas_rect = points.data[lid].atlas_rect;
+					sl.shadow_matrix = points.data[lid].shadow_matrix;
+					sl.inv_r_sq = inv_r * inv_r;
+					sl.flags = 0u;
+				}
+				s_lights[lane] = sl;
+			}
+			barrier();
+		}
+	}
+#endif
+
 	vec3 source = vec3(0.0);
 	float noisy_density = 0.0;
 	if (density > 1e-6) {
 		source = v.fog.source.rgb;
-		uint tile = tile_index(uv);
 		if (v.screen.w > 0.0) {
-			source += sun.light.color * sun.light.energy * sun_visibility(p, world) * fog_dual_hg(dot(ray, sun.light.direction), v.volume.w);
+			vec3 world_sun_dir = mat3(v.camera) * sun.light.direction;
+			source += sun.light.color * sun.light.energy * sun_visibility(p, world, world_sun_dir) * fog_dual_hg(dot(ray, sun.light.direction), v.volume.w);
 		}
 		if (v.settings.w > 0.0) {
 			for (int c = 0; c < 3; ++c) {
@@ -244,7 +427,22 @@ void main() {
 				}
 			}
 		}
-		source += local_lighting(tile, p, ray);
+#ifndef NO_LOCAL_LIGHTS
+		if (v.grid.w > 0u) {
+			uint lcount = s_light_count;
+			if (lcount > 0u) {
+				vec2 inv_shadow_sz = 1.0 / vec2(textureSize(local_shadows, 0));
+				hvec3 loc = hvec3(0.0);
+				for (uint li = 0u; li < lcount; ++li) {
+					loc += eval_shared_froxel_light(li, p, ray, inv_shadow_sz);
+				}
+				source += vec3(loc);
+				if (s_overflow != 0u) {
+					source += local_lighting_overflow(uv, p, ray, inv_shadow_sz);
+				}
+			}
+		}
+#endif
 		vec3 wind = vec3(v.wind_time.x, 0, v.wind_time.y) * v.wind_time.z;
 		vec3 advected = (world - wind) * (1.0 / 24.0);
 		float noise = 0.7 * textureLod(erosion, advected, 0.0).r + 0.3 * textureLod(erosion, advected * 2.0, 0.0).r;
@@ -252,15 +450,14 @@ void main() {
 		source += 0.006 * texelFetch(weather_probe, ivec2(0), 0).rgb;
 	}
 	hvec4 sample_value = hvec4(min(source * v.settings.x, vec3(65000.0)), noisy_density);
-	uint lane = gl_LocalInvocationIndex;
 	neighborhood[lane] = sample_value;
 	barrier();
-	if (any(greaterThanEqual(ivec3(gl_GlobalInvocationID), dim))) return;
+	if (any(greaterThanEqual(raw_id, dim))) return;
 	if (v.settings.y < 1.0 && noisy_density > 0.0) {
 		vec4 clip = v.previous_vp * vec4(world, 1);
 		vec3 previous = (v.previous_view * vec4(world, 1)).xyz;
 		float depth = v.screen.z > 0.0 ? -previous.z : length(previous);
-		vec3 coord = vec3(clip.xy / clip.w * 0.5 + 0.5, clamp(log2(max(depth, 0.5) * 2.0) / log2(2.0 * v.volume.x), 0.0, 1.0));
+		vec3 coord = vec3(clip.xy / clip.w * 0.5 + 0.5, clamp(log2(max(depth, 0.5) * 2.0) * inv_log_far2, 0.0, 1.0));
 		if (clip.w > 0.0 && previous.z < 0.0 && depth <= v.volume.x && all(greaterThanEqual(coord.xy, vec2(0))) && all(lessThanEqual(coord.xy, vec2(1)))) {
 			hvec4 lo = sample_value, hi = sample_value;
 			for (uint j = 0u; j < 3u; ++j) {

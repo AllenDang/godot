@@ -1525,10 +1525,25 @@ void RenderAngeUnified::_render_scene_shadows(RenderDataRD *p_render_data, RID p
 			const Projection proj0 = light_storage->light_instance_get_shadow_camera(light_rid, 0);
 			const float znear = proj0.get_z_near();
 
+			// Determine which cubemap faces actually contain dynamic casters BEFORE deciding
+			// whether we need to copy static_depth -> atlas_depth.
+			uint32_t active_face_mask = 0u;
+			for (uint32_t k = ci; k < group_end; k++) {
+				const RendererSceneRender::RenderShadowData &sd = p_render_data->render_shadows[p_render_data->cube_shadows[k]];
+				if (sd.static_instance_count < sd.instances.size()) {
+					active_face_mask |= (1u << uint32_t(sd.pass));
+				}
+			}
+
 			const bool cache_hit = light_storage->shadow_atlas_static_cache_matches(p_render_data->shadow_atlas, light_rid, sd0.static_version, lod_distance_multiplier);
 			if (cache_hit) {
-				copy_atlas_rect(static_depth, atlas_depth, rect0);
-				copy_atlas_rect(static_depth, atlas_depth, rect1);
+				// Only copy static_depth -> atlas_depth when there are no dynamic casters to merge;
+				// when active_face_mask != 0, copy_cubemap_to_dp_pair(MERGE_DEPTH) reads static_depth directly
+				// and writes max(static_d, dynamic_d) into atlas_depth with zero vkCmdCopyImage.
+				if (active_face_mask == 0u) {
+					copy_atlas_rect(static_depth, atlas_depth, rect0);
+					copy_atlas_rect(static_depth, atlas_depth, rect1);
+				}
 			} else {
 				// Build static-only shadow map once and cache into static_depth.
 				_render_shadow_begin();
@@ -1553,13 +1568,6 @@ void RenderAngeUnified::_render_scene_shadows(RenderDataRD *p_render_data, RID p
 			}
 
 			// Overlay ONLY dynamic casters on the cubemap face(s) that actually contain dynamic casters.
-			uint32_t active_face_mask = 0u;
-			for (uint32_t k = ci; k < group_end; k++) {
-				const RendererSceneRender::RenderShadowData &sd = p_render_data->render_shadows[p_render_data->cube_shadows[k]];
-				if (sd.static_instance_count < sd.instances.size()) {
-					active_face_mask |= (1u << uint32_t(sd.pass));
-				}
-			}
 			if (active_face_mask != 0u) {
 				_render_shadow_begin();
 				for (uint32_t k = ci; k < group_end; k++) {
@@ -1578,7 +1586,7 @@ void RenderAngeUnified::_render_scene_shadows(RenderDataRD *p_render_data, RID p
 				}
 				_render_shadow_process();
 				_render_shadow_end(Ref<RenderSceneBuffersRD>(), true, false);
-				copy_effects->copy_cubemap_to_dp_pair(render_texture, atlas_fb, rect0, rect1, znear, zfar, true, active_face_mask);
+				copy_effects->copy_cubemap_to_dp_pair(render_texture, atlas_fb, rect0, rect1, znear, zfar, true, active_face_mask, static_depth);
 			}
 			light_storage->light_instance_set_shadow_transform(light_rid, Projection(), light_storage->light_instance_get_base_transform(light_rid), zfar, 0, 0, 0);
 			ci = group_end;
