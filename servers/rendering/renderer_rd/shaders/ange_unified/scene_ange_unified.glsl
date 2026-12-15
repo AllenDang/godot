@@ -1889,7 +1889,11 @@ void main() {
 
 	// The per-instance list uses the same volume priority as the tile pass.
 	uint probe_count = sc_reflection_probes(8u);
+#ifdef ANGE_FORWARD_WORLD_REFLECTIONS
 	{
+#else
+	if (probe_count > 0u) {
+#endif
 		uvec2 indices = instances.data[draw_call.instance_index].reflection_probes;
 		vec3 reflected = vec3(mix(reflect(-view, indirect_normal), indirect_normal, roughness * roughness));
 		vec4 local = vec4(0.0);
@@ -1922,6 +1926,7 @@ void main() {
 		}
 #endif
 #endif
+#ifdef ANGE_FORWARD_WORLD_REFLECTIONS
 		vec3 reflected_world = normalize(mat3(inv_view_matrix) * vec3(reflect(-view, indirect_normal)));
 		vec3 f0_local = vec3(F0(metallic, specular, albedo));
 #if defined(CUSTOM_RADIANCE_USED) || defined(USE_LIGHTMAP)
@@ -1932,6 +1937,7 @@ void main() {
 		if (clearcoat > half(0.0)) {
 			ange_reflect_world(world_pos_fwd, world_n_fwd, normalize(mat3(inv_view_matrix) * vec3(cc_ref_vec)), coat_roughness, 0.04 * float(clearcoat), material_visibility, vec4(0.0), local_coat);
 		}
+#endif
 #endif
 		indirect_specular_light = hvec3(vec3(indirect_specular_light) * (1.0 - local.a) + local.rgb);
 #ifdef LIGHT_CLEARCOAT_USED

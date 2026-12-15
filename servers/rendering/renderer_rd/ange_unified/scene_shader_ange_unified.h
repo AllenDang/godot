@@ -65,6 +65,10 @@ public:
 		SHADER_VERSION_GBUFFER_DEFER_FOG_MULTIVIEW,
 		SHADER_VERSION_COLOR_FOG_MASK_MULTIVIEW,
 		SHADER_VERSION_LIGHTMAP_FOG_MASK_MULTIVIEW,
+		SHADER_VERSION_COLOR_PASS_WORLD_REFLECTIONS,
+		SHADER_VERSION_LIGHTMAP_COLOR_PASS_WORLD_REFLECTIONS,
+		SHADER_VERSION_COLOR_PASS_WORLD_REFLECTIONS_MULTIVIEW,
+		SHADER_VERSION_LIGHTMAP_COLOR_PASS_WORLD_REFLECTIONS_MULTIVIEW,
 		SHADER_VERSION_MAX
 	};
 
@@ -93,6 +97,10 @@ public:
 		SHADER_GROUP_FOG_FP32_MULTIVIEW,
 		SHADER_GROUP_FOG_FP16,
 		SHADER_GROUP_FOG_FP16_MULTIVIEW,
+		SHADER_GROUP_WORLD_REFLECT_FP32,
+		SHADER_GROUP_WORLD_REFLECT_FP32_MULTIVIEW,
+		SHADER_GROUP_WORLD_REFLECT_FP16,
+		SHADER_GROUP_WORLD_REFLECT_FP16_MULTIVIEW,
 	};
 
 	struct ShaderSpecialization {
@@ -216,6 +224,7 @@ public:
 			uint32_t render_pass = 0;
 			uint32_t wireframe = false;
 			uint32_t ubershader = false;
+			uint32_t depth_prepass_mode = 0; // 0 = normal, 1 = same-subpass depth-only prepass, 2 = color after prepass
 
 			_FORCE_INLINE_ bool operator==(const PipelineKey &p_other) const {
 				return vertex_format_id == p_other.vertex_format_id &&
@@ -228,7 +237,8 @@ public:
 						version == p_other.version &&
 						render_pass == p_other.render_pass &&
 						wireframe == p_other.wireframe &&
-						ubershader == p_other.ubershader;
+						ubershader == p_other.ubershader &&
+						depth_prepass_mode == p_other.depth_prepass_mode;
 			}
 
 			uint32_t hash() const {
@@ -243,6 +253,7 @@ public:
 				h = hash_murmur3_one_32(render_pass, h);
 				h = hash_murmur3_one_32(wireframe, h);
 				h = hash_murmur3_one_32(ubershader, h);
+				h = hash_murmur3_one_32(depth_prepass_mode, h);
 				return hash_fmix32(h);
 			}
 		};
@@ -309,6 +320,7 @@ public:
 		bool uses_override_position = false;
 		bool uses_z_clip_scale = false;
 		bool uses_skip_vertex_transform = false;
+		bool uses_in_shadow_pass = false;
 		bool writes_depth = false;
 		bool writes_modelview_or_projection = false;
 		bool uses_world_coordinates = false;
@@ -362,6 +374,18 @@ public:
 		_FORCE_INLINE_ bool uses_shared_shadow_material() const {
 			bool backface_culling = cull_mode == RSE::CULL_MODE_BACK;
 			return !uses_particle_trails && !writes_modelview_or_projection && !uses_vertex && !uses_discard && !uses_depth_prepass_alpha && !uses_alpha_clip && !uses_alpha_antialiasing && !uses_point_size && !uses_world_coordinates && !wireframe && !stencil_enabled && backface_culling;
+		}
+
+		_FORCE_INLINE_ bool can_depth_prepass() const {
+			// Prepass solid opaque geometry that either has zero custom vertex displacement
+			// (cheap 8B/vert shared depth shader) or is double-sided (guaranteed ~2x intra-mesh
+			// self-overdraw). Single-sided vertex-displaced meshes (e.g. terrain heightfields)
+			// avoid paying double vertex/heightmap-fetch cost and draw once front-to-back.
+			return (!uses_vertex || cull_mode == RSE::CULL_MODE_DISABLED) &&
+					!uses_discard && !uses_alpha_clip && !uses_alpha && !uses_blend_alpha && !uses_alpha_antialiasing &&
+					alpha_antialiasing_mode == ALPHA_ANTIALIASING_OFF && !uses_depth_prepass_alpha && !writes_depth &&
+					!uses_z_clip_scale && !uses_point_size && !uses_in_shadow_pass && !wireframe &&
+					depth_draw != DEPTH_DRAW_DISABLED && depth_test == DEPTH_TEST_ENABLED && !stencil_enabled;
 		}
 
 		virtual void set_code(const String &p_Code);
@@ -444,6 +468,7 @@ public:
 	void set_default_specialization(const ShaderSpecialization &p_specialization);
 	uint32_t get_pipeline_compilations(RSE::PipelineSource p_source);
 	void enable_deferred_fog_shader_group(bool p_multiview);
+	void enable_world_reflections_shader_group(bool p_multiview);
 	void enable_fp32_shader_group();
 	void enable_fp16_shader_group();
 	void enable_multiview_shader_group();

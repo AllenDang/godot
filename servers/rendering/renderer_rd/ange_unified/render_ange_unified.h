@@ -255,6 +255,7 @@ private:
 		RID ensure_raw_scene_color();
 		RID get_main_multipass_fb(bool p_use_raw_color, bool p_use_flora = false, bool p_flora_desktop_compute = false, bool p_flora_has_velocity = false);
 		RID get_single_forward_fb(bool p_use_raw_color, bool p_resolve_depth = false);
+		RID get_msaa_flora_forward_fb(bool p_use_raw_color, bool p_resolve_depth = false);
 		RID get_gbuffer_input_uniform_set(RID p_tile_shader_rd);
 		RID get_motion_vectors_fb();
 
@@ -277,6 +278,7 @@ private:
 		PASS_MODE_GBUFFER,
 		PASS_MODE_COLOR,
 		PASS_MODE_COLOR_TRANSPARENT,
+		PASS_MODE_DEPTH_PREPASS,
 		PASS_MODE_SHADOW,
 		PASS_MODE_SHADOW_DP,
 		PASS_MODE_DEPTH_MATERIAL,
@@ -307,6 +309,8 @@ private:
 		bool dynamic_motion_only = false;
 		bool allow_reflection_probes = true;
 		bool defer_opaque_fog = false;
+		bool use_world_reflections = false;
+		bool use_depth_prepass = false;
 
 		RenderListParameters(GeometryInstanceSurfaceDataCache **p_elements, RenderElementInfo *p_element_info, int p_element_count, bool p_reverse_cull, PassMode p_pass_mode, RID p_render_pass_uniform_set, SceneShaderAngeUnified::ShaderSpecialization p_base_specialization, bool p_force_wireframe = false, const Vector2 &p_uv_offset = Vector2(), float p_lod_distance_multiplier = 0.0f, float p_screen_mesh_lod_threshold = 0.0f, uint32_t p_view_count = 1, uint32_t p_element_offset = 0, bool p_use_material_feedback = false) {
 			elements = p_elements;
@@ -591,6 +595,35 @@ private:
 			}
 		}
 
+		struct SortByFrontToBackAndState {
+			_FORCE_INLINE_ static uint32_t depth_band(float p_depth) {
+				const float d = p_depth > 1.0f ? p_depth : 1.0f;
+				uint32_t bits = 0u;
+				memcpy(&bits, &d, sizeof(bits));
+				// Monotonic 4-bands-per-octave front-to-back key (IEEE-754 exponent + top 2 mantissa bits).
+				return bits >> 21u;
+			}
+			_FORCE_INLINE_ bool operator()(const GeometryInstanceSurfaceDataCache *A, const GeometryInstanceSurfaceDataCache *B) const {
+				if (A->sort.priority != B->sort.priority) {
+					return A->sort.priority < B->sort.priority;
+				}
+				const uint32_t ba = depth_band(A->owner->depth);
+				const uint32_t bb = depth_band(B->owner->depth);
+				if (ba != bb) {
+					return ba < bb;
+				}
+				if (A->sort.sort_key2 != B->sort.sort_key2) {
+					return A->sort.sort_key2 < B->sort.sort_key2;
+				}
+				return A->owner->depth < B->owner->depth;
+			}
+		};
+
+		void sort_by_front_to_back() {
+			SortArray<GeometryInstanceSurfaceDataCache *, SortByFrontToBackAndState> sorter;
+			sorter.sort(elements.ptr(), elements.size());
+		}
+
 		struct SortByReverseDepthAndPriority {
 			_FORCE_INLINE_ bool operator()(const GeometryInstanceSurfaceDataCache *A, const GeometryInstanceSurfaceDataCache *B) const {
 				return (A->sort.priority == B->sort.priority) ? (A->owner->depth > B->owner->depth) : (A->sort.priority < B->sort.priority);
@@ -734,7 +767,7 @@ protected:
 			RID vertex_array_rd;
 			RD::VertexFormatID vertex_format = -1;
 		};
-		mutable VertexArrayCache va_cache[2]; // 0 = main surface, 1 = shadow surface
+		mutable VertexArrayCache va_cache[3]; // 0 = main surface, 1 = shadow surface, 2 = depth prepass
 
 		struct PsoCache {
 			uint32_t pipeline_version = 0;
@@ -743,7 +776,7 @@ protected:
 			RID pipeline;
 			bool valid = false;
 		};
-		mutable PsoCache pso_cache[2]; // 0 = main pass, 1 = shadow pass (specialized PSOs only)
+		mutable PsoCache pso_cache[3]; // 0 = main pass, 1 = shadow pass, 2 = depth prepass (specialized PSOs only)
 
 		GeometryInstanceSurfaceDataCache *next = nullptr;
 		GeometryInstanceAngeUnified *owner = nullptr;

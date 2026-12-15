@@ -39,8 +39,12 @@ layout(push_constant, std430) uniform PyramidPush {
 pc;
 
 #ifndef DEPTH_ONLY
+bool color_is_finite(vec3 c) {
+	return !any(equal(floatBitsToUint(c) & uvec3(0x7F800000u), uvec3(0x7F800000u)));
+}
+
 vec3 tone_compress_first(vec3 raw_rgb, out float out_w) {
-	if (any(isnan(raw_rgb)) || any(isinf(raw_rgb))) {
+	if (!color_is_finite(raw_rgb)) {
 		out_w = 0.0;
 		return vec3(0.0);
 	}
@@ -71,7 +75,7 @@ void accum_mip(ivec2 q, float z, float depth_limit, inout vec3 sum, inout float 
 		return;
 	}
 	vec3 color = texelFetch(src_color, q, 0).rgb;
-	if (any(isnan(color)) || any(isinf(color))) {
+	if (!color_is_finite(color)) {
 		return;
 	}
 	color = clamp(color, vec3(0.0), vec3(65000.0));
@@ -162,10 +166,10 @@ void reduce_mip0_pixel(ivec2 p, ivec2 size, ivec2 src_size, vec2 inv_src_size, b
 			vec3 c1 = texelFetch(src_color, lo + ivec2(1, 0), 0).rgb;
 			vec3 c2 = texelFetch(src_color, lo + ivec2(0, 1), 0).rgb;
 			vec3 c3 = texelFetch(src_color, lo + ivec2(1, 1), 0).rgb;
-			bool ok0 = !(any(isnan(c0)) || any(isinf(c0)));
-			bool ok1 = !(any(isnan(c1)) || any(isinf(c1)));
-			bool ok2 = !(any(isnan(c2)) || any(isinf(c2)));
-			bool ok3 = !(any(isnan(c3)) || any(isinf(c3)));
+			bool ok0 = color_is_finite(c0);
+			bool ok1 = color_is_finite(c1);
+			bool ok2 = color_is_finite(c2);
+			bool ok3 = color_is_finite(c3);
 			c0 = ok0 ? clamp(c0, vec3(0.0), vec3(65000.0)) : vec3(0.0);
 			c1 = ok1 ? clamp(c1, vec3(0.0), vec3(65000.0)) : vec3(0.0);
 			c2 = ok2 ? clamp(c2, vec3(0.0), vec3(65000.0)) : vec3(0.0);

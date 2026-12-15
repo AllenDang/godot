@@ -118,7 +118,7 @@ shared vec4 gi_first[INNER.x * INNER.y];
 shared hvec4 bent_first[INNER.x * INNER.y];
 
 vec4 sanitize_gi(vec4 v) {
-	if (any(isnan(v)) || any(isinf(v))) {
+	if (any(equal(floatBitsToUint(v) & uvec4(0x7F800000u), uvec4(0x7F800000u)))) {
 		return vec4(0.0, 0.0, 0.0, 1.0);
 	}
 	return vec4(clamp(v.rgb, vec3(0.0), vec3(65000.0)), clamp(v.a, 0.04, 1.0));

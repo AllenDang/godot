@@ -32,6 +32,7 @@
 
 #include "servers/rendering/renderer_rd/uniform_set_cache_rd.h"
 #include "servers/rendering/rendering_device.h"
+#include "servers/rendering/rendering_server_globals.h"
 
 #include <cstring>
 
@@ -532,6 +533,7 @@ void RealtimeHybridGI::update_world_and_screen_probes(
 		if (pending_probe_uset.is_null()) {
 			return;
 		}
+		RENDER_TIMESTAMP("Unified GI World Probes");
 		RD::ComputeListID cl = rd->compute_list_begin();
 		rd->compute_list_bind_compute_pipeline(cl, probe_pipeline);
 		rd->compute_list_bind_uniform_set(cl, pending_probe_uset, 0);
@@ -732,6 +734,7 @@ void RealtimeHybridGI::update_world_and_screen_probes(
 	int ready_depth = 0;
 	int guide_done = 0;
 	flush_world_probes();
+	RENDER_TIMESTAMP("Unified GI HiZ Pyramid");
 	// Fuse pairs of mip reductions in 16x16 (17x17 odd-tail-safe) LDS passes, interleave
 	// completed depth mips' surface-guide passes into the next wave's ComputeList, and
 	// fuse the final odd mip's guide generation directly into pyramid mode 4 (-1 GPU barrier).
@@ -895,6 +898,7 @@ void RealtimeHybridGI::update_world_and_screen_probes(
 		}
 		rc.screen_uset[dst] = screen_set;
 	}
+	RENDER_TIMESTAMP("Unified GI Screen Probes");
 	dispatch(screen_pipeline[screen_variant], screen_set);
 
 	if (!filter) {
@@ -923,6 +927,7 @@ void RealtimeHybridGI::update_world_and_screen_probes(
 		}
 		rc.denoise_uset[dst] = denoise_set;
 	}
+	RENDER_TIMESTAMP("Unified GI Screen Denoise");
 	dispatch(denoise_pipeline[screen_variant], denoise_set);
 	r_screen_history.filtered_projection = r_screen_history.projection;
 	r_screen_history.filtered_camera = r_screen_history.camera;

@@ -4954,7 +4954,19 @@ RID RenderingDevice::render_pipeline_create(RID p_shader, FramebufferFormatID p_
 				output_mask |= 1 << i;
 			}
 		}
-		ERR_FAIL_COND_V_MSG(shader->fragment_output_mask != output_mask, RID(),
+		bool depth_only_no_color_write = (shader->fragment_output_mask == 0 && output_mask != 0 && p_blend_state.attachments.size() >= pass.color_attachments.size());
+		if (depth_only_no_color_write) {
+			for (int i = 0; i < pass.color_attachments.size(); i++) {
+				if (pass.color_attachments[i] != ATTACHMENT_UNUSED) {
+					const PipelineColorBlendState::Attachment &att = p_blend_state.attachments[i];
+					if (att.write_r || att.write_g || att.write_b || att.write_a) {
+						depth_only_no_color_write = false;
+						break;
+					}
+				}
+			}
+		}
+		ERR_FAIL_COND_V_MSG(!depth_only_no_color_write && shader->fragment_output_mask != output_mask, RID(),
 				"Mismatch fragment shader output mask (" + itos(shader->fragment_output_mask) + ") and framebuffer color output mask (" + itos(output_mask) + ") when binding both in render pipeline.");
 	}
 

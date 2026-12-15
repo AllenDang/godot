@@ -803,8 +803,12 @@ void RenderSceneBuffersRD::set_flora_pass_callbacks(const Callable &p_shadow_cb,
 }
 
 RID RenderSceneBuffersRD::ensure_flora_vis_texture() {
+	const RD::TextureSamples target_samples = get_texture_samples();
 	if (has_texture(SNAME("flora_vis"), SNAME("vis_id"))) {
-		return get_texture(SNAME("flora_vis"), SNAME("vis_id"));
+		if (get_texture_format(SNAME("flora_vis"), SNAME("vis_id")).samples == target_samples) {
+			return get_texture(SNAME("flora_vis"), SNAME("vis_id"));
+		}
+		clear_context(SNAME("flora_vis"));
 	}
 	uint32_t usage_bits = RD::TEXTURE_USAGE_COLOR_ATTACHMENT_BIT | RD::TEXTURE_USAGE_INPUT_ATTACHMENT_BIT;
 	const String driver_name = OS::get_singleton() ? OS::get_singleton()->get_current_rendering_driver_name() : String();
@@ -818,7 +822,7 @@ RID RenderSceneBuffersRD::ensure_flora_vis_texture() {
 	} else {
 		usage_bits |= RD::TEXTURE_USAGE_SAMPLING_BIT;
 	}
-	return create_texture(SNAME("flora_vis"), SNAME("vis_id"), RD::DATA_FORMAT_R32_UINT, usage_bits, RD::TEXTURE_SAMPLES_1, Size2i(), 0, 1, true, !flora_desktop_tile_compute);
+	return create_texture(SNAME("flora_vis"), SNAME("vis_id"), RD::DATA_FORMAT_R32_UINT, usage_bits, target_samples, Size2i(), 0, 1, true, !flora_desktop_tile_compute);
 }
 
 RID RenderSceneBuffersRD::get_flora_vis_texture() const {
