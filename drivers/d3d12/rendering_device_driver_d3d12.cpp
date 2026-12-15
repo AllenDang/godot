@@ -914,8 +914,13 @@ RDD::BufferID RenderingDeviceDriverD3D12::buffer_create(uint64_t p_size, BitFiel
 			}
 		} break;
 		case MEMORY_ALLOCATION_TYPE_GPU_MAPPABLE: {
-			// This driver does not report SUPPORTS_GPU_MAPPABLE_BUFFER.
-			ERR_FAIL_V_MSG(BufferID(), "GPU mappable buffers are unsupported on this device.");
+			if (misc_features_support.gpu_upload_heap_supported) {
+				allocation_desc.HeapType = D3D12_HEAP_TYPE_GPU_UPLOAD;
+			} else if (misc_features_support.uma_supported) {
+				allocation_desc.CustomPool = uma_gpu_mappable_pool.Get();
+			} else {
+				ERR_FAIL_V_MSG(BufferID(), "GPU mappable buffers are unsupported on this device.");
+			}
 		} break;
 	}
 
@@ -1076,7 +1081,8 @@ static const D3D12_UAV_DIMENSION RD_TEXTURE_TYPE_TO_D3D12_VIEW_DIMENSION_FOR_UAV
 	D3D12_UAV_DIMENSION_TEXTURE2DARRAY,
 };
 
-uint32_t RenderingDeviceDriverD3D12::_find_max_common_supported_sample_count(VectorView<DXGI_FORMAT> p_formats) {
+// Bit n set means (1 << n) samples are supported, matching TextureSamples.
+uint32_t RenderingDeviceDriverD3D12::_find_common_supported_sample_counts_mask(VectorView<DXGI_FORMAT> p_formats) {
 	uint32_t common = UINT32_MAX;
 
 	MutexLock lock(format_sample_counts_mask_cache_mutex);
@@ -1100,11 +1106,14 @@ uint32_t RenderingDeviceDriverD3D12::_find_max_common_supported_sample_count(Vec
 			common &= mask;
 		}
 	}
-	if (common == UINT32_MAX) {
-		return 1;
-	} else {
-		return ((uint32_t)1 << Math::nearest_shift(common));
-	}
+	// No formats: 1x only.
+	return common == UINT32_MAX ? 1 : common;
+}
+
+uint32_t RenderingDeviceDriverD3D12::_find_max_common_supported_sample_count(VectorView<DXGI_FORMAT> p_formats) {
+	uint32_t mask = _find_common_supported_sample_counts_mask(p_formats);
+	// nearest_shift() returns the highest set bit index plus 1.
+	return mask ? ((uint32_t)1 << (Math::nearest_shift(mask) - 1)) : 1;
 }
 
 UINT RenderingDeviceDriverD3D12::_compute_component_mapping(const RDD::TextureView &p_view) {
@@ -1264,6 +1273,23 @@ bool RenderingDeviceDriverD3D12::_unordered_access_supported_by_format(DataForma
 	}
 }
 
+RDD::TextureSamples RenderingDeviceDriverD3D12::texture_get_nearest_supported_samples(const TextureFormat &p_format) {
+	bool depth_stencil = p_format.usage_bits & TEXTURE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT;
+	bool unordered_access = (p_format.usage_bits & TEXTURE_USAGE_STORAGE_BIT) || (!(p_format.usage_bits & TEXTURE_USAGE_COLOR_ATTACHMENT_BIT) && (p_format.usage_bits & TEXTURE_USAGE_CAN_COPY_TO_BIT) && _unordered_access_supported_by_format(p_format.format));
+	if (unordered_access) {
+		// No MSAA in D3D12 if storage. May have become possible recently where supported, though.
+		return TEXTURE_SAMPLES_1;
+	}
+	DXGI_FORMAT format_to_test = depth_stencil ? RD_TO_D3D12_FORMAT[p_format.format].dsv_format : RD_TO_D3D12_FORMAT[p_format.format].general_format;
+	uint32_t mask = _find_common_supported_sample_counts_mask(format_to_test);
+	for (int samples = p_format.samples; samples > TEXTURE_SAMPLES_1; samples--) {
+		if (mask & (1u << samples)) {
+			return TextureSamples(samples);
+		}
+	}
+	return TEXTURE_SAMPLES_1;
+}
+
 RDD::TextureID RenderingDeviceDriverD3D12::texture_create(const TextureFormat &p_format, const TextureView &p_view) {
 	// Using D3D12_RESOURCE_DESC1. Thanks to the layout, it's sliceable down to D3D12_RESOURCE_DESC if needed.
 	CD3DX12_RESOURCE_DESC1 resource_desc = {};
@@ -1348,16 +1374,9 @@ RDD::TextureID RenderingDeviceDriverD3D12::texture_create(const TextureFormat &p
 		resource_desc.Format = DXGI_FORMAT_R8_UINT;
 	}
 
+	ERR_FAIL_COND_V_MSG(texture_get_nearest_supported_samples(p_format) != p_format.samples, TextureID(), "Unsupported sample count.");
 	resource_desc.SampleDesc = {};
-	DXGI_FORMAT format_to_test = (resource_desc.Flags & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL) ? RD_TO_D3D12_FORMAT[p_format.format].dsv_format : RD_TO_D3D12_FORMAT[p_format.format].general_format;
-	if (!(resource_desc.Flags & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS)) {
-		resource_desc.SampleDesc.Count = MIN(
-				_find_max_common_supported_sample_count(format_to_test),
-				TEXTURE_SAMPLES_COUNT[p_format.samples]);
-	} else {
-		// No MSAA in D3D12 if storage. May have become possible recently where supported, though.
-		resource_desc.SampleDesc.Count = 1;
-	}
+	resource_desc.SampleDesc.Count = TEXTURE_SAMPLES_COUNT[p_format.samples];
 	resource_desc.SampleDesc.Quality = resource_desc.SampleDesc.Count == 1 ? 0 : DXGI_STANDARD_MULTISAMPLE_QUALITY_PATTERN;
 
 	// Create.
@@ -5898,6 +5917,8 @@ bool RenderingDeviceDriverD3D12::has_feature(Features p_feature) {
 			return false;
 		case SUPPORTS_HDR_OUTPUT:
 			return true;
+		case SUPPORTS_GPU_MAPPABLE_BUFFER:
+			return misc_features_support.uma_supported || misc_features_support.gpu_upload_heap_supported;
 		default:
 			return false;
 	}
@@ -6328,6 +6349,24 @@ Error RenderingDeviceDriverD3D12::_initialize_allocator() {
 		// Print it as a warning (instead of verbose) because in the rare chance this lesser-used code path
 		// causes bugs, we get an inkling of what's going on (i.e. in order to repro bugs locally).
 		print_verbose("D3D12: Device does NOT support GPU UPLOAD heap. ReBAR must be enabled for this feature. Regular UPLOAD heaps will be used as fallback.");
+	}
+
+	misc_features_support.uma_supported = allocator->IsUMA();
+	misc_features_support.gpu_upload_heap_supported = allocator->IsGPUUploadHeapSupported();
+
+	// If UMA is supported but GPU upload heap isn't, the same functionality can be achieved
+	// by creating resources from a pool with the same properties as an upload heap.
+	if (misc_features_support.uma_supported && !misc_features_support.gpu_upload_heap_supported) {
+		D3D12MA::POOL_DESC pool_desc = {};
+#if defined(_MSC_VER) || !defined(_WIN32)
+		pool_desc.HeapProperties = device->GetCustomHeapProperties(0, D3D12_HEAP_TYPE_UPLOAD);
+#else
+		device->GetCustomHeapProperties(&pool_desc.HeapProperties, 0, D3D12_HEAP_TYPE_UPLOAD);
+#endif
+		pool_desc.HeapFlags = D3D12MA_RECOMMENDED_HEAP_FLAGS | D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS;
+		res = allocator->CreatePool(&pool_desc, uma_gpu_mappable_pool.GetAddressOf());
+
+		ERR_FAIL_COND_V_MSG(!SUCCEEDED(res), ERR_CANT_CREATE, "D3D12MA::Allocator::CreatePool failed with error " + vformat("0x%08ux", (uint64_t)res) + ".");
 	}
 
 	return OK;
