@@ -3212,6 +3212,7 @@ void RenderAngeUnified::_render_shadow_pass(RID p_light, RID p_shadow_atlas, int
 	uint32_t shadow_atlas_size = 1;
 	RID atlas_fb;
 	float zfar = 0.0f;
+	float split_far = 0.0f;
 	bool using_dp = false;
 	bool using_dp_flip = false;
 	bool use_pancake = false;
@@ -3261,6 +3262,7 @@ void RenderAngeUnified::_render_shadow_pass(RID p_light, RID p_shadow_atlas, int
 		light_storage->light_instance_set_directional_shadow_atlas_rect(p_light, p_pass, atlas_rect_norm);
 
 		zfar = RSG::light_storage->light_get_param(base, RSE::LIGHT_PARAM_RANGE);
+		split_far = light_storage->light_instance_get_directional_shadow_split(p_light, p_pass);
 		render_fb = light_storage->direction_shadow_get_fb();
 		flip_y = true;
 	} else {
@@ -3341,7 +3343,7 @@ void RenderAngeUnified::_render_shadow_pass(RID p_light, RID p_shadow_atlas, int
 			light_storage->light_instance_set_shadow_transform(p_light, Projection(), light_storage->light_instance_get_base_transform(p_light), zfar, 0, 0, 0);
 		}
 	} else {
-		_render_shadow_append(render_fb, p_instances, light_projection, light_transform, zfar, 0, 0, using_dp, using_dp_flip, use_pancake, p_lod_distance_multiplier, p_screen_mesh_lod_threshold, atlas_rect, flip_y, p_clear_region, p_open_pass, p_close_pass, p_render_info, p_main_cam_transform, is_directional_light, p_pass);
+		_render_shadow_append(render_fb, p_instances, light_projection, light_transform, zfar, 0, 0, using_dp, using_dp_flip, use_pancake, p_lod_distance_multiplier, p_screen_mesh_lod_threshold, atlas_rect, flip_y, p_clear_region, p_open_pass, p_close_pass, p_render_info, p_main_cam_transform, is_directional_light, p_pass, PASS_MODE_SHADOW, split_far);
 	}
 }
 
@@ -3351,7 +3353,7 @@ void RenderAngeUnified::_render_shadow_begin() {
 	render_list[RENDER_LIST_SECONDARY].clear();
 }
 
-void RenderAngeUnified::_render_shadow_append(RID p_framebuffer, const PagedArray<RenderGeometryInstance *> &p_instances, const Projection &p_projection, const Transform3D &p_transform, float p_zfar, float p_bias, float p_normal_bias, bool p_use_dp, bool p_use_dp_flip, bool p_use_pancake, float p_lod_distance_multiplier, float p_screen_mesh_lod_threshold, const Rect2i &p_rect, bool p_flip_y, bool p_clear_region, bool p_begin, bool p_end, RenderingServerTypes::RenderInfo *p_render_info, const Transform3D &p_main_cam_transform, bool p_is_directional, int32_t p_cascade_index, PassMode p_override_mode) {
+void RenderAngeUnified::_render_shadow_append(RID p_framebuffer, const PagedArray<RenderGeometryInstance *> &p_instances, const Projection &p_projection, const Transform3D &p_transform, float p_zfar, float p_bias, float p_normal_bias, bool p_use_dp, bool p_use_dp_flip, bool p_use_pancake, float p_lod_distance_multiplier, float p_screen_mesh_lod_threshold, const Rect2i &p_rect, bool p_flip_y, bool p_clear_region, bool p_begin, bool p_end, RenderingServerTypes::RenderInfo *p_render_info, const Transform3D &p_main_cam_transform, bool p_is_directional, int32_t p_cascade_index, PassMode p_override_mode, float p_split_far) {
 	if (p_render_info) {
 		p_render_info->info[RSE::VIEWPORT_RENDER_INFO_TYPE_SHADOW][RSE::VIEWPORT_RENDER_INFO_DRAW_CALLS_IN_FRAME] += p_instances.size();
 		p_render_info->info[RSE::VIEWPORT_RENDER_INFO_TYPE_SHADOW][RSE::VIEWPORT_RENDER_INFO_OBJECTS_IN_FRAME] += p_instances.size();
@@ -3412,6 +3414,7 @@ void RenderAngeUnified::_render_shadow_append(RID p_framebuffer, const PagedArra
 	sp.projection = p_projection;
 	sp.transform = p_transform;
 	sp.zfar = p_zfar;
+	sp.split_far = p_split_far;
 	scene_state.shadow_passes.push_back(sp);
 }
 
@@ -3509,10 +3512,11 @@ void RenderAngeUnified::_render_shadow_end(Ref<RenderSceneBuffersRD> p_rb, bool 
 				}
 				if (has_flora_shadow) {
 					const Callable &callback = p_rb->get_flora_shadow_callback();
+					const float cb_zfar = csp.split_far > 0.0f ? csp.split_far : csp.zfar;
 					if (flora_shadow_accepts_cutout && csp.cascade_index > 0) {
-						callback.call(int64_t(dl), int64_t(fb_format), csp.cascade_index, csp.rect, csp.projection, csp.transform, csp.zfar, false);
+						callback.call(int64_t(dl), int64_t(fb_format), csp.cascade_index, csp.rect, csp.projection, csp.transform, cb_zfar, false);
 					} else {
-						callback.call(int64_t(dl), int64_t(fb_format), csp.cascade_index, csp.rect, csp.projection, csp.transform, csp.zfar);
+						callback.call(int64_t(dl), int64_t(fb_format), csp.cascade_index, csp.rect, csp.projection, csp.transform, cb_zfar);
 					}
 				}
 				pass_idx++;

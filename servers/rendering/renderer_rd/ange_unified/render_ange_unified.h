@@ -355,7 +355,7 @@ private:
 
 	void _render_shadow_pass(RID p_light, RID p_shadow_atlas, int p_pass, const PagedArray<RenderGeometryInstance *> &p_instances, float p_lod_distance_multiplier = 0.0f, float p_screen_mesh_lod_threshold = 0.0f, bool p_open_pass = true, bool p_close_pass = true, bool p_clear_region = true, RenderingServerTypes::RenderInfo *p_render_info = nullptr, const Transform3D &p_main_cam_transform = Transform3D());
 	void _render_shadow_begin();
-	void _render_shadow_append(RID p_framebuffer, const PagedArray<RenderGeometryInstance *> &p_instances, const Projection &p_projection, const Transform3D &p_transform, float p_zfar, float p_bias, float p_normal_bias, bool p_use_dp, bool p_use_dp_flip, bool p_use_pancake, float p_lod_distance_multiplier = 0.0f, float p_screen_mesh_lod_threshold = 0.0f, const Rect2i &p_rect = Rect2i(), bool p_flip_y = false, bool p_clear_region = true, bool p_begin = true, bool p_end = true, RenderingServerTypes::RenderInfo *p_render_info = nullptr, const Transform3D &p_main_cam_transform = Transform3D(), bool p_is_directional = false, int32_t p_cascade_index = 0, PassMode p_override_mode = PASS_MODE_SHADOW);
+	void _render_shadow_append(RID p_framebuffer, const PagedArray<RenderGeometryInstance *> &p_instances, const Projection &p_projection, const Transform3D &p_transform, float p_zfar, float p_bias, float p_normal_bias, bool p_use_dp, bool p_use_dp_flip, bool p_use_pancake, float p_lod_distance_multiplier = 0.0f, float p_screen_mesh_lod_threshold = 0.0f, const Rect2i &p_rect = Rect2i(), bool p_flip_y = false, bool p_clear_region = true, bool p_begin = true, bool p_end = true, RenderingServerTypes::RenderInfo *p_render_info = nullptr, const Transform3D &p_main_cam_transform = Transform3D(), bool p_is_directional = false, int32_t p_cascade_index = 0, PassMode p_override_mode = PASS_MODE_SHADOW, float p_split_far = 0.0f);
 	void _render_shadow_process();
 	void _render_shadow_end(Ref<RenderSceneBuffersRD> p_rb = Ref<RenderSceneBuffersRD>(), bool p_far_leaf_cutout = true);
 
@@ -568,6 +568,7 @@ private:
 			Projection projection;
 			Transform3D transform;
 			float zfar = 0.0f;
+			float split_far = 0.0f;
 		};
 
 		LocalVector<ShadowPass> shadow_passes;

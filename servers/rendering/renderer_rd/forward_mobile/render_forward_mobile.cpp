@@ -1868,6 +1868,7 @@ void RenderForwardMobile::_render_shadow_pass(RID p_light, RID p_shadow_atlas, i
 	RID render_fb;
 	RID render_texture;
 	float zfar;
+	float split_far = 0.0f;
 
 	bool use_pancake = false;
 	bool render_cubemap = false;
@@ -1920,6 +1921,7 @@ void RenderForwardMobile::_render_shadow_pass(RID p_light, RID p_shadow_atlas, i
 		light_storage->light_instance_set_directional_shadow_atlas_rect(p_light, p_pass, atlas_rect_norm);
 
 		zfar = RSG::light_storage->light_get_param(base, RSE::LIGHT_PARAM_RANGE);
+		split_far = light_storage->light_instance_get_directional_shadow_split(p_light, p_pass);
 
 		render_fb = light_storage->direction_shadow_get_fb();
 		render_texture = RID();
@@ -2036,7 +2038,7 @@ void RenderForwardMobile::_render_shadow_pass(RID p_light, RID p_shadow_atlas, i
 
 	} else {
 		//render shadow
-		_render_shadow_append(render_fb, p_instances, light_projection, light_transform, zfar, 0, 0, using_dual_paraboloid, using_dual_paraboloid_flip, use_pancake, p_lod_distance_multiplier, p_screen_mesh_lod_threshold, atlas_rect, flip_y, p_clear_region, p_open_pass, p_close_pass, p_render_info, p_main_cam_transform, is_directional_light, p_pass);
+		_render_shadow_append(render_fb, p_instances, light_projection, light_transform, zfar, 0, 0, using_dual_paraboloid, using_dual_paraboloid_flip, use_pancake, p_lod_distance_multiplier, p_screen_mesh_lod_threshold, atlas_rect, flip_y, p_clear_region, p_open_pass, p_close_pass, p_render_info, p_main_cam_transform, is_directional_light, p_pass, split_far);
 	}
 }
 
@@ -2048,7 +2050,7 @@ void RenderForwardMobile::_render_shadow_begin() {
 	render_list[RENDER_LIST_SECONDARY].clear();
 }
 
-void RenderForwardMobile::_render_shadow_append(RID p_framebuffer, const PagedArray<RenderGeometryInstance *> &p_instances, const Projection &p_projection, const Transform3D &p_transform, float p_zfar, float p_bias, float p_normal_bias, bool p_use_dp, bool p_use_dp_flip, bool p_use_pancake, float p_lod_distance_multiplier, float p_screen_mesh_lod_threshold, const Rect2i &p_rect, bool p_flip_y, bool p_clear_region, bool p_begin, bool p_end, RenderingServerTypes::RenderInfo *p_render_info, const Transform3D &p_main_cam_transform, bool p_is_directional, int32_t p_cascade_index) {
+void RenderForwardMobile::_render_shadow_append(RID p_framebuffer, const PagedArray<RenderGeometryInstance *> &p_instances, const Projection &p_projection, const Transform3D &p_transform, float p_zfar, float p_bias, float p_normal_bias, bool p_use_dp, bool p_use_dp_flip, bool p_use_pancake, float p_lod_distance_multiplier, float p_screen_mesh_lod_threshold, const Rect2i &p_rect, bool p_flip_y, bool p_clear_region, bool p_begin, bool p_end, RenderingServerTypes::RenderInfo *p_render_info, const Transform3D &p_main_cam_transform, bool p_is_directional, int32_t p_cascade_index, float p_split_far) {
 	SceneState::ShadowPass shadow_pass;
 
 	if (p_render_info) {
@@ -2120,6 +2122,7 @@ void RenderForwardMobile::_render_shadow_append(RID p_framebuffer, const PagedAr
 		shadow_pass.projection = p_projection;
 		shadow_pass.transform = p_transform;
 		shadow_pass.zfar = p_zfar;
+		shadow_pass.split_far = p_split_far;
 
 		scene_state.shadow_passes.push_back(shadow_pass);
 	}
@@ -2153,7 +2156,7 @@ void RenderForwardMobile::_render_shadow_end(Ref<RenderSceneBuffersRD> p_rb) {
 			render_list_parameters.framebuffer_format = fb_format;
 			RD::DrawListID draw_list = RD::get_singleton()->draw_list_begin(shadow_pass.framebuffer, shadow_pass.clear_depth ? RD::DRAW_CLEAR_DEPTH : RD::DRAW_DEFAULT_ALL, Vector<Color>(), 0.0f, 0, shadow_pass.rect);
 			_render_list(draw_list, fb_format, &render_list_parameters, 0, render_list_parameters.element_count);
-			p_rb->get_flora_shadow_callback().call(int64_t(draw_list), int64_t(fb_format), shadow_pass.cascade_index, shadow_pass.rect, shadow_pass.projection, shadow_pass.transform, shadow_pass.zfar);
+			p_rb->get_flora_shadow_callback().call(int64_t(draw_list), int64_t(fb_format), shadow_pass.cascade_index, shadow_pass.rect, shadow_pass.projection, shadow_pass.transform, shadow_pass.split_far > 0.0f ? shadow_pass.split_far : shadow_pass.zfar);
 			RD::get_singleton()->draw_list_end();
 		} else {
 			_render_list_with_draw_list(&render_list_parameters, shadow_pass.framebuffer, shadow_pass.clear_depth ? RD::DRAW_CLEAR_DEPTH : RD::DRAW_DEFAULT_ALL, Vector<Color>(), 0.0f, 0, shadow_pass.rect);
