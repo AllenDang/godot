@@ -857,42 +857,37 @@ RID RealtimeHybridGI::project_caustics(Ref<RenderSceneBuffersRD> rb, int size, R
 	// The render buffer owns the image and caches its single-level views.
 	// clear_context releases them together on resize, including dependent sets.
 	constexpr int levels = WaterRenderContract::caustic_levels;
+	static_assert(levels == 4, "Fused water_caustics mip downsample expects 4 mip levels (0->1,2,3).");
 	RID map = rb->create_texture(ctx, name, RD::DATA_FORMAT_R16_SFLOAT,
 			RD::TEXTURE_USAGE_STORAGE_BIT | RD::TEXTURE_USAGE_SAMPLING_BIT, RD::TEXTURE_SAMPLES_1, Size2i(size, size), 1, levels);
 	auto *rd = RD::get_singleton();
 	auto *cache = UniformSetCacheRD::get_singleton();
-	RID sets[levels];
-	RID prev = rb->get_texture_slice(ctx, name, 0, 0);
-	sets[0] = cache->get_cache(water_caustics_shader.version_get_shader(water_caustics_version, 0), 0,
+	RID mip0 = rb->get_texture_slice(ctx, name, 0, 0);
+	RID gen_set = cache->get_cache(water_caustics_shader.version_get_shader(water_caustics_version, 0), 0,
 			RD::Uniform(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 0, { water_repeat_sampler, detail }),
-			RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 1, prev),
+			RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 1, mip0),
 			RD::Uniform(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 2, { water_repeat_sampler, normals }));
-	const RID downsample = water_caustics_shader.version_get_shader(water_caustics_version, 1);
-	for (int i = 1; i < levels; ++i) {
-		const RID next = rb->get_texture_slice(ctx, name, 0, i);
-		sets[i] = cache->get_cache(downsample, 0,
-				RD::Uniform(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 0, { linear_sampler, prev }),
-				RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 1, next));
-		prev = next;
-	}
+	RID mip_set = cache->get_cache(water_caustics_shader.version_get_shader(water_caustics_version, 1), 0,
+			RD::Uniform(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 0, { linear_sampler, mip0 }),
+			RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 1, rb->get_texture_slice(ctx, name, 0, 1)),
+			RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 2, rb->get_texture_slice(ctx, name, 0, 2)),
+			RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 3, rb->get_texture_slice(ctx, name, 0, 3)));
 	const float pc[] = { float(sun.x), float(sun.y), float(sun.z), time, float(wind.x), float(wind.y), float(wind.z), float(wind.w),
 		float(sea_origin.x), float(sea_origin.y), float(center.x), float(center.y) };
 	RENDER_TIMESTAMP("Water Caustics Gen");
 	auto list = rd->compute_list_begin();
 	rd->compute_list_bind_compute_pipeline(list, water_caustics_pipeline);
-	rd->compute_list_bind_uniform_set(list, sets[0], 0);
+	rd->compute_list_bind_uniform_set(list, gen_set, 0);
 	rd->compute_list_set_push_constant(list, pc, sizeof(pc));
 	rd->compute_list_dispatch_threads(list, size, size, 1);
 	rd->compute_list_end();
-	// Separate lists expose each storage-to-sampled transition to the RD graph.
+	// Separate list exposes the mip0 storage-to-sampled transition, then builds mips 1..3 in 1 LDS dispatch.
 	RENDER_TIMESTAMP("Water Caustics Mips");
-	for (int i = 1; i < levels; ++i) {
-		auto mip_list = rd->compute_list_begin();
-		rd->compute_list_bind_compute_pipeline(mip_list, water_caustics_mip_pipeline);
-		rd->compute_list_bind_uniform_set(mip_list, sets[i], 0);
-		rd->compute_list_dispatch_threads(mip_list, size >> i, size >> i, 1);
-		rd->compute_list_end();
-	}
+	auto mip_list = rd->compute_list_begin();
+	rd->compute_list_bind_compute_pipeline(mip_list, water_caustics_mip_pipeline);
+	rd->compute_list_bind_uniform_set(mip_list, mip_set, 0);
+	rd->compute_list_dispatch_threads(mip_list, size >> 1, size >> 1, 1);
+	rd->compute_list_end();
 	return map;
 }
 

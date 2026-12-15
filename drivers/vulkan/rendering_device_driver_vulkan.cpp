@@ -747,15 +747,17 @@ void RenderingDeviceDriverVulkan::_check_driver_workarounds(const VkPhysicalDevi
 				strstr(p_driver_properties->driverInfo, "Compiler Version: EV031.32.02.") != nullptr;
 	}
 
-	// Workaround a shader compiler bug on Qualcomm Adreno 8xx GPUs (e.g. Adreno 830, QCC E031.47.18.50)
+	// Workaround a shader compiler bug on Qualcomm Adreno 7xx/8xx GPUs (e.g. Adreno 730 QCC, Adreno 830 QCC)
 	// where re-spirv's eager function inlining and synthetic OpLoopMerge wrappers inflate fragment
 	// shader CFGs (2100+ basic blocks, 116+ loops in ange_unified tile lighting and forward passes),
-	// causing QCC to drop hardware synchronization barriers (barrier/fence count -> 0), nearly double
-	// instruction count, and corrupt 8x4/8x8 fragment wavefronts. Passing raw SPIR-V with native
-	// VkSpecializationInfo avoids the bug, cuts instruction count by ~44%, and raises ALU occupancy.
+	// causing QCC to drop hardware synchronization barriers on Adreno 8xx (8x4/8x8 wavefront corruption)
+	// and suffer catastrophic DRAM register spilling + miscompilation on Adreno 7xx (100+ ms water pass).
+	// Passing raw SPIR-V with native VkSpecializationInfo avoids the bug, cuts instruction count by ~44%,
+	// and dramatically raises ALU occupancy across both Adreno 7xx and 8xx.
 	adreno_8xx_disable_respv_workaround =
 			p_device_properties.vendorID == RenderingContextDriver::Vendor::VENDOR_QUALCOMM &&
-			((p_device_properties.deviceID >= 0x44000000u && p_device_properties.deviceID < 0x45000000u) ||
+			((p_device_properties.deviceID >= 0x43000000u && p_device_properties.deviceID < 0x45000000u) ||
+					strstr(p_device_properties.deviceName, "Adreno (TM) 7") != nullptr ||
 					strstr(p_device_properties.deviceName, "Adreno (TM) 8") != nullptr) &&
 			strstr(p_device_properties.deviceName, "Turnip") == nullptr;
 }

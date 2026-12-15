@@ -306,8 +306,7 @@ void main() {
 	if (any(greaterThanEqual(p, size))) return;
 	float raw_z = texelFetch(water_pre_depth, p, 0).r;
 	if (raw_z == 0.0) {
-		imageStore(water_refl_raw, p, vec4(0.0));
-		imageStore(water_refl_hit_dist, p, vec4(0.0));
+		// water_reflect_denoise skips all raw_z == 0.0 pixels and neighbors, so avoid dead stores.
 		return;
 	}
 	bool is_lake = raw_z < 0.0;

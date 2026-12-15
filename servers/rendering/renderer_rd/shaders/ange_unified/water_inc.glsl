@@ -183,12 +183,11 @@ vec3 water_underside(vec3 vertex, vec3 wave_n) {
 }
 #endif
 
-vec4 water_sample_reflection(vec2 uv, vec3 vertex, vec3 macro_n, vec3 world_n) {
+vec4 water_sample_reflection(vec2 uv, vec3 view_dir, vec3 macro_n, vec3 world_n) {
 	ivec2 size = textureSize(sampler2D(water_reflection_resolved, SAMPLER_LINEAR_CLAMP), 0);
 	vec3 slope = ange_view_dir(world_n - macro_n);
-	vec3 v = normalize(-vertex);
 	vec2 edge = min(uv, 1.0 - uv);
-	float gain = smoothstep(0.0, 0.055, min(edge.x, edge.y)) * smoothstep(0.02, 0.30, dot(v, ange_view_dir(macro_n)));
+	float gain = smoothstep(0.0, 0.055, min(edge.x, edge.y)) * smoothstep(0.02, 0.30, dot(view_dir, ange_view_dir(macro_n)));
 	vec2 shift = (projection_matrix * vec4(slope, 0.0)).xy * 5.0;
 	shift *= gain * min(1.0, 1.5 / max(length(shift), 1e-5));
 	// water_reflection_resolved is already normal-guided denoised by water_reflect_denoise;

@@ -1,17 +1,50 @@
 #[compute]
 #version 450
 #VERSION_DEFINES
-layout(local_size_x = 8, local_size_y = 8) in;
-layout(set = 0, binding = 1, r16f) uniform writeonly image2D water_caustics_map;
 #ifdef CAUSTIC_DOWNSAMPLE
-layout(set = 0, binding = 0) uniform sampler2D previous_level;
+layout(local_size_x = 16, local_size_y = 16) in;
+layout(set = 0, binding = 0) uniform sampler2D mip0_tex;
+layout(set = 0, binding = 1, r16f) uniform writeonly image2D mip1_img;
+layout(set = 0, binding = 2, r16f) uniform writeonly image2D mip2_img;
+layout(set = 0, binding = 3, r16f) uniform writeonly image2D mip3_img;
+shared float s_m1[16][16];
+shared float s_m2[8][8];
 void main() {
-	ivec2 p = ivec2(gl_GlobalInvocationID.xy);
-	// A bilinear fetch exactly between the four source texel centers is a 2x2 box.
-	vec2 uv = (vec2(p) + 0.5) / vec2(imageSize(water_caustics_map));
-	imageStore(water_caustics_map, p, textureLod(previous_level, uv, 0.0));
+	ivec2 p1 = ivec2(gl_GlobalInvocationID.xy);
+	ivec2 lid = ivec2(gl_LocalInvocationID.xy);
+	ivec2 s1 = imageSize(mip1_img);
+	// A bilinear fetch at the center of each 2x2 mip0 block is an exact 2x2 box average.
+	vec2 uv = (vec2(p1) + 0.5) / vec2(s1);
+	float v1 = textureLod(mip0_tex, uv, 0.0).r;
+	s_m1[lid.y][lid.x] = v1;
+	if (all(lessThan(p1, s1))) {
+		imageStore(mip1_img, p1, vec4(v1));
+	}
+	barrier();
+	if (lid.x < 8 && lid.y < 8) {
+		int bx = lid.x * 2;
+		int by = lid.y * 2;
+		float v2 = 0.25 * (s_m1[by][bx] + s_m1[by][bx + 1] + s_m1[by + 1][bx] + s_m1[by + 1][bx + 1]);
+		s_m2[lid.y][lid.x] = v2;
+		ivec2 p2 = ivec2(gl_WorkGroupID.xy) * 8 + lid;
+		if (all(lessThan(p2, imageSize(mip2_img)))) {
+			imageStore(mip2_img, p2, vec4(v2));
+		}
+	}
+	barrier();
+	if (lid.x < 4 && lid.y < 4) {
+		int bx = lid.x * 2;
+		int by = lid.y * 2;
+		float v3 = 0.25 * (s_m2[by][bx] + s_m2[by][bx + 1] + s_m2[by + 1][bx] + s_m2[by + 1][bx + 1]);
+		ivec2 p3 = ivec2(gl_WorkGroupID.xy) * 4 + lid;
+		if (all(lessThan(p3, imageSize(mip3_img)))) {
+			imageStore(mip3_img, p3, vec4(v3));
+		}
+	}
 }
 #else
+layout(local_size_x = 8, local_size_y = 8) in;
+layout(set = 0, binding = 1, r16f) uniform writeonly image2D water_caustics_map;
 layout(set = 0, binding = 0) uniform sampler2D detail_atlas;
 layout(set = 0, binding = 2) uniform sampler2DArray ocean_normals;
 layout(push_constant, std430) uniform Caustics {

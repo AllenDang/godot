@@ -43,12 +43,10 @@ float shaft_phase(ivec2 pixel, int width) {
 }
 
 // A wider footprint for scattered light only. Keep the sharp receiver map.
-float shaft_focus(vec2 uv, vec2 radius) {
-	vec2 other = vec2(-radius.x, radius.y);
-	float mean = 0.25 * (textureLod(water_caustics_map, uv + radius, 0.0).r
-			+ textureLod(water_caustics_map, uv - radius, 0.0).r
-			+ textureLod(water_caustics_map, uv + other, 0.0).r
-			+ textureLod(water_caustics_map, uv - other, 0.0).r);
+// water_caustics_map already has hardware-filtered mipmaps via water_repeat_sampler,
+// so a single mip-1 tap matches the 4-tap +-0.8-texel blur at 1/4 the texture bandwidth.
+float shaft_focus(vec2 uv) {
+	float mean = textureLod(water_caustics_map, uv, 1.0).r;
 	return mean / (1.0 + 0.25 * mean);
 }
 
@@ -75,7 +73,8 @@ void main() {
 	float hg = (1.0 - g*g) / pow(max(1.0 + g*g + 2.0*g*dot(ray,incident), 0.08), 1.5);
 	vec3 source = sun.color * sun.energy * vec3(.55,.88,.96) * max(light.y,0.0)
 			* (.004 + .0035*hg) * water.water_ray_controls.x;
-	vec2 radius = vec2(0.8) / vec2(textureSize(water_caustics_map, 0));
+	float caustic_scale = water.water_caustic_params.x;
+	vec3 water_ext = water.water_extinction.rgb;
 	float phase = shaft_phase(p, size.x) + float(pc.frame) * (1.0 / 64.0);
 	vec3 sum = vec3(0);
 	int count = pc.steps / 4;
@@ -92,8 +91,8 @@ void main() {
 			if (shadow > 0.0) {
 				float column = max(0., -(d + ray.y*t)) / max(-incident.y,.1);
 				vec2 entry = origin.xz + ray.xz*t - incident.xz*column;
-				float focus = shaft_focus(entry * water.water_caustic_params.x, radius);
-				sum += exp(-water.water_extinction.rgb * (t + column)) *
+				float focus = shaft_focus(entry * caustic_scale);
+				sum += exp(-water_ext * (t + column)) *
 						(stride * shadow * (0.40 + 0.45 * focus) * smoothstep(.14,1.5,t));
 			}
 		}

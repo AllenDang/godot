@@ -1279,7 +1279,16 @@ void main() {
 		opaque_depth = textureLod(sampler2D(water_hiz, SAMPLER_NEAREST_CLAMP), water_project(vertex), 0.0).r;
 	}
 #elif defined(MODE_WATER_UNDERSIDE)
-#ifndef MODE_WATER_SUBPASS
+#ifdef MODE_WATER_SUBPASS
+	{
+		float sub_z = subpassLoad(water_depth_in).r;
+		float vis = (sub_z > gl_FragCoord.z) ? 0.0 : 1.0;
+		float row_vis = min(vis + abs(dFdxFine(vis)), 1.0);
+		if (row_vis + abs(dFdyFine(row_vis)) <= 0.0) {
+			discard;
+		}
+	}
+#else
 	if ((draw_call.uv_offset_or_receiver_slot & 3u) != 0u) {
 		// Quad-uniform Early-Z before #CODE : FRAGMENT skips water underside + terrain_water
 		// shader evaluation behind opaque underwater geometry (rocks, pier, seabed) with exact dFdx/dFdy.
@@ -1299,7 +1308,17 @@ void main() {
 	}
 #endif
 #elif defined(MODE_WATER_SUBPASS)
-	water_hit = water_opaque_hit(screen_uv);
+	{
+		// Quad-uniform Early-Z over tile-local subpass depth: discards fully occluded 2x2 quads
+		// before #CODE : FRAGMENT while preserving exact dFdx/dFdy for every partially visible quad.
+		float sub_z = subpassLoad(water_depth_in).r;
+		float vis = (sub_z > gl_FragCoord.z) ? 0.0 : 1.0;
+		float row_vis = min(vis + abs(dFdxFine(vis)), 1.0);
+		if (row_vis + abs(dFdyFine(row_vis)) <= 0.0) {
+			discard;
+		}
+		water_hit = water_opaque_hit_z(screen_uv, sub_z);
+	}
 #else
 	if ((draw_call.uv_offset_or_receiver_slot & 3u) != 0u) {
 		// Software quad-uniform Early-Z for SINGLE_LAYER_WATER (whose shoreline discard
@@ -1847,8 +1866,12 @@ void main() {
 	/////////////////////// FORWARD / DEPTH / ESCAPE-HATCH PATH /////////////////////
 
 #ifndef MODE_RENDER_DEPTH
-	vec3 vertex_ddx = dFdx(vertex);
-	vec3 vertex_ddy = dFdy(vertex);
+	vec3 vertex_ddx = vec3(0.0);
+	vec3 vertex_ddy = vec3(0.0);
+	if (sc_decals(8) > 0u || (sc_use_light_projector() && sc_projector_use_mipmaps() && (sc_omni_lights(8) | sc_spot_lights(8)) != 0u)) {
+		vertex_ddx = dFdx(vertex);
+		vertex_ddy = dFdy(vertex);
+	}
 
 	uint decal_count = sc_decals(8);
 	if (decal_count > 0u) {
@@ -2198,7 +2221,7 @@ void main() {
 				hit = vec4(lake.rgb * lake.a, lake.a);
 			}
 			if (hit.a < 0.995) {
-				vec4 refl = water_sample_reflection(screen_uv, vertex, ambient_n_fwd, world_n_fwd);
+				vec4 refl = water_sample_reflection(screen_uv, vec3(view), ambient_n_fwd, world_n_fwd);
 				hit += (1.0 - hit.a) * refl;
 			}
 			local = hit + (1.0 - hit.a) * local;
