@@ -650,7 +650,7 @@ void Registry::production_persistent_sets_evict_lru_locked(ProductionAttachment 
 	PersistentSetEntry *cursor = p_attachment.persistent_set_lru_tail;
 	while (p_attachment.persistent_set_lookup.size() > ProductionAttachment::PERSISTENT_SET_SOFT_MAX_LIVE && cursor != nullptr) {
 		PersistentSetEntry *prev = cursor->lru_prev;
-		if (!cursor->evicted && cursor->physical.production_uses == nullptr) {
+		if (!cursor->evicted && cursor->pin_count == 0u && cursor->physical.production_uses == nullptr) {
 			p_attachment.persistent_set_mark_evicted(cursor);
 		}
 		cursor = prev;
@@ -695,6 +695,7 @@ void Registry::production_persistent_sets_reap_and_retire_rt(RenderingDevice *p_
 				}
 				const bool is_closing = production_attachment_is_closing_locked(*attachment, p_rd);
 				if (is_closing) {
+					production_waves_close_attachment_locked(*attachment, p_rd);
 					// During natural close / ExitPrepare / production_close, engine_frame
 					// no longer advances; bulk-evict all cached sets once so dependent
 					// storage buffers and shaders unblock in a single frame cycle.
@@ -725,7 +726,7 @@ void Registry::production_persistent_sets_reap_and_retire_rt(RenderingDevice *p_
 								cur_frame >= cursor->last_used_frame &&
 								(cur_frame - cursor->last_used_frame) >= ProductionAttachment::PERSISTENT_SET_IDLE_TTL_FRAMES) {
 							PersistentSetEntry *prev = cursor->lru_prev;
-							if (!cursor->evicted && cursor->physical.production_uses == nullptr) {
+							if (!cursor->evicted && cursor->pin_count == 0u && cursor->physical.production_uses == nullptr) {
 								attachment->persistent_set_mark_evicted(cursor);
 							}
 							cursor = prev;
@@ -857,6 +858,7 @@ void Registry::production_persistent_sets_evict_for_dependency_rt(RenderingDevic
 	LocalVector<ProductionAttachment *> to_free_attachments;
 	LocalVector<PersistentSetEntry *> to_reap_entries;
 	LocalVector<ProductionAttachment *> to_reap_attachments;
+	bool evicted_pinned = false;
 	{
 		Lock lock(*this);
 		if (const LocalVector<uint32_t> *active_att = production_active_attachment_slots(*this)) {
@@ -874,6 +876,9 @@ void Registry::production_persistent_sets_evict_for_dependency_rt(RenderingDevic
 						return;
 					}
 					if (!entry->evicted) {
+						if (entry->pin_count > 0u) {
+							evicted_pinned = true;
+						}
 						attachment->persistent_set_mark_evicted(entry);
 					}
 					if (entry->physical.production_uses != nullptr) {
@@ -927,7 +932,7 @@ void Registry::production_persistent_sets_evict_for_dependency_rt(RenderingDevic
 			attachment->persistent_set_remove_owned(entry);
 			memdelete(entry);
 		}
-		if (!to_free.is_empty()) {
+		if (!to_free.is_empty() || evicted_pinned) {
 			bump_resource_permission_epoch();
 		}
 	}
@@ -982,6 +987,7 @@ bool Registry::production_persistent_sets_evict_for_external_rids_rt(RenderingDe
 	LocalVector<PersistentSetEntry *> to_free_entries;
 	LocalVector<ProductionAttachment *> to_free_attachments;
 	bool any_blocked = false;
+	bool evicted_pinned = false;
 	{
 		Lock lock(*this);
 		if (const LocalVector<uint32_t> *active_att = production_active_attachment_slots(*this)) {
@@ -1005,6 +1011,9 @@ bool Registry::production_persistent_sets_evict_for_external_rids_rt(RenderingDe
 							continue;
 						}
 						if (!entry->evicted) {
+							if (entry->pin_count > 0u) {
+								evicted_pinned = true;
+							}
 							attachment->persistent_set_mark_evicted(entry);
 						}
 						if (entry->physical.production_uses != nullptr) {
@@ -1026,7 +1035,7 @@ bool Registry::production_persistent_sets_evict_for_external_rids_rt(RenderingDe
 				}
 			}
 		}
-		if (!to_free.is_empty()) {
+		if (!to_free.is_empty() || evicted_pinned) {
 			bump_resource_permission_epoch();
 		}
 	}

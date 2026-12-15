@@ -7057,6 +7057,7 @@ GDExtensionDeviceSessionResultV1 Registry::production_close(GDExtensionProductio
 		}
 	}
 	a->closing = true;
+	production_waves_close_attachment_locked(*a, rd);
 	scene_owner_close_locked(*a); // Only an accepted close revokes Scene admission.
 	for (uint32_t i : a->active_request_slots) {
 		auto &request = a->requests[i];
@@ -7188,6 +7189,8 @@ GDExtensionDeviceSessionResultV1 Registry::production_close(GDExtensionProductio
 	CRASH_COND(!a->persistent_set_physicals.is_empty());
 	CRASH_COND(!a->persistent_sets_by_dep.is_empty());
 	CRASH_COND(!a->persistent_sets_by_external_rid.is_empty());
+	CRASH_COND(!a->persistent_sets_by_serial.is_empty());
+	CRASH_COND(a->resident_waves != nullptr);
 	destroy(a->requests, a->quote.capacity.requests);
 	destroy_dual(a->actions, a->actions_hwm, a->actions_top_lwm, a->quote.capacity.suboperations);
 	destroy_dual(a->resources, a->resources_hwm, a->resources_top_lwm, a->quote.capacity.resources);

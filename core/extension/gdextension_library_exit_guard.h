@@ -80,6 +80,12 @@ class Object;
 class ClassDB;
 struct AngeProductionSetCreateItemV1;
 struct AngeProductionStorageImportItemV1;
+struct AngeProductionWaveHandleV1;
+struct AngeProductionWaveCompileInputV1;
+struct AngeProductionWaveCompileResultV1;
+struct AngeProductionWaveExecuteInputV1;
+struct AngeProductionWaveExecuteResultV1;
+struct AngeProductionWavePollStatusResultV1;
 #ifdef TESTS_ENABLED
 namespace TestDeviceExitEntry {
 struct Access;
@@ -1186,6 +1192,7 @@ private:
 	void production_persistent_set_unindex_external_rids_locked(ProductionAttachment &, PersistentSetEntry &);
 	void production_persistent_sets_evict_lru_locked(ProductionAttachment &);
 	bool production_attachment_is_closing_locked(const ProductionAttachment &, const RenderingDevice *) const;
+	void production_waves_close_attachment_locked(ProductionAttachment &, RenderingDevice *);
 	void production_persistent_sets_evict_for_dependency_rt(RenderingDevice *, QualificationPhysicalReturn *);
 	void production_persistent_sets_reap_and_retire_rt(RenderingDevice *, bool p_unlock_rd_around_free, bool p_advance_idle_ttl = true);
 	GDExtensionDeviceSessionResultV1 production_set_create_try_fast_locked(ProductionRequest &, uint32_t, uint32_t, uint32_t, const GDExtensionProductionSetBindingV1 *, uint32_t, bool &r_handled, uint32_t *r_miss_kind = nullptr, ProductionBatchPrepCache *p_batch_cache = nullptr);
@@ -1361,6 +1368,10 @@ public:
 	GDExtensionDeviceSessionResultV1 production_prepare_upload_v2(GDExtensionProductionRequestRefV1 ref, const GDExtensionProductionUploadV2 *input, const void *data, uint64_t bytes, uint32_t expected_contract = 2, bool history_fallback = false);
 	GDExtensionDeviceSessionResultV1 production_prepare_readback_v2(GDExtensionProductionRequestRefV1 ref, uint64_t ordinal, uint32_t slot, uint32_t expected_contract = 2);
 	GDExtensionDeviceSessionResultV1 production_prepare_batch_v1(const AngeProductionPrepareBatchInputV1 *p_input, AngeProductionPrepareBatchResultV1 *r_result);
+	GDExtensionDeviceSessionResultV1 production_wave_compile_v1(const AngeProductionWaveCompileInputV1 *p_input, AngeProductionWaveCompileResultV1 *r_result);
+	GDExtensionDeviceSessionResultV1 production_wave_execute_v1(const AngeProductionWaveExecuteInputV1 *p_input, AngeProductionWaveExecuteResultV1 *r_result);
+	GDExtensionDeviceSessionResultV1 production_wave_poll_status_v1(const AngeProductionWaveHandleV1 &p_wave, AngeProductionWavePollStatusResultV1 *r_result);
+	GDExtensionDeviceSessionResultV1 production_wave_destroy_v1(const AngeProductionWaveHandleV1 &p_wave);
 	bool production_persistent_sets_evict_for_external_rids_rt(RenderingDevice *, const RID *, uint32_t);
 	GDExtensionDeviceSessionResultV1 production_read_revision(ProductionPhysicalContextRef, GDExtensionProductionRequestRefV1, uint64_t *);
 	GDExtensionDeviceSessionResultV1 production_append_v2(ProductionPhysicalContextRef context, GDExtensionProductionRequestRefV1 ref, uint64_t ordinal, uint64_t revision, GDExtensionProductionAppendV2 *out, uint32_t expected_contract = 2);

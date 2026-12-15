@@ -192,6 +192,7 @@ public:
 			TYPE_TEXTURE_UPDATE,
 			TYPE_CAPTURE_TIMESTAMP,
 			TYPE_DRIVER_CALLBACK,
+			TYPE_WAVE_STATUS_GATHER,
 			TYPE_MAX
 		};
 
@@ -351,6 +352,35 @@ public:
 		bool draw_list_found = false;
 	};
 
+	struct PrecompiledComputeListPatch {
+		uint32_t byte_offset = 0;
+		uint32_t byte_size = 0;
+		const void *data = nullptr;
+	};
+
+	struct PrecompiledComputeList {
+		LocalVector<uint8_t> instructions;
+		BitField<RDD::PipelineStageBits> stages = {};
+		LocalVector<ResourceTracker *> trackers;
+		LocalVector<ResourceUsage> usages;
+
+		void clear() {
+			instructions.clear();
+			stages.clear();
+			trackers.clear();
+			usages.clear();
+		}
+		void emit_bind_pipeline(RDD::PipelineID p_pipeline);
+		// Returns byte offset of the first RDD::UniformSetID inside instructions.
+		uint32_t emit_bind_uniform_sets_static(RDD::ShaderID p_shader, VectorView<RDD::UniformSetID> p_uniform_sets, uint32_t p_first_set_index, uint32_t p_set_count);
+		// Returns byte offset of the push constant payload inside instructions.
+		uint32_t emit_set_push_constant(RDD::ShaderID p_shader, const void *p_data, uint32_t p_data_size);
+		void emit_dispatch(uint32_t p_x_groups, uint32_t p_y_groups, uint32_t p_z_groups);
+		void emit_dispatch_indirect(RDD::BufferID p_buffer, uint32_t p_offset);
+		void emit_memory_barrier();
+		void add_usage(ResourceTracker *p_tracker, ResourceUsage p_usage);
+	};
+
 	enum AttachmentOperation {
 		// Loads or ignores if the attachment is discardable.
 		ATTACHMENT_OPERATION_DEFAULT,
@@ -495,6 +525,26 @@ private:
 	struct RecordedDriverCallbackCommand : RecordedCommand {
 		RDD::DriverCallback callback;
 		void *userdata = nullptr;
+	};
+
+	struct RecordedWaveStatusGatherCommand : RecordedCommand {
+		RDD::BufferID dst_buffer;
+		uint64_t dst_slot_byte_offset = 0;
+		uint64_t wave_exec_seq = 0;
+		uint32_t fault_count = 0;
+		uint32_t gate_count = 0;
+		uint32_t count_count = 0;
+		uint32_t gathers_count = 0;
+		RDD::WaveCompletionCallback completion_callback = nullptr;
+		void *completion_userdata = nullptr;
+
+		_FORCE_INLINE_ RDD::WaveStatusGatherDesc *gathers() {
+			return reinterpret_cast<RDD::WaveStatusGatherDesc *>(&this[1]);
+		}
+
+		_FORCE_INLINE_ const RDD::WaveStatusGatherDesc *gathers() const {
+			return reinterpret_cast<const RDD::WaveStatusGatherDesc *>(&this[1]);
+		}
 	};
 
 	struct RecordedRaytracingListCommand : RecordedCommand {
@@ -941,6 +991,8 @@ private:
 	// O(1) maps from closed list_index -> command_index (UINT32_MAX if not closed, BUG-196A).
 	LocalVector<uint32_t> compute_list_command_indices;
 	LocalVector<uint32_t> draw_list_command_indices;
+	LocalVector<uint32_t> pending_wave_status_commands;
+	void _cancel_pending_wave_status_commands();
 	LocalVector<bool> command_buffer_begun;
 	bool primary_command_buffer_begun = true;
 	bool command_buffer_begin_failed = false;
@@ -1034,6 +1086,7 @@ public:
 	RecordHandle add_buffer_update(RDD::BufferID p_dst, ResourceTracker *p_dst_tracker, VectorView<RecordedBufferCopy> p_buffer_copies);
 	RecordHandle add_buffer_get_data_batch(VectorView<RecordedBufferBatchCopy> p_copies, VectorView<ResourceTracker *> p_unique_src_trackers);
 	RecordHandle add_buffer_update_batch(VectorView<RecordedBufferBatchCopy> p_copies, VectorView<ResourceTracker *> p_unique_dst_trackers);
+	RecordHandle add_wave_status_gather(RDD::BufferID p_dst_buffer, uint64_t p_dst_slot_byte_offset, uint64_t p_wave_exec_seq, uint32_t p_fault_count, uint32_t p_gate_count, uint32_t p_count_count, VectorView<RDD::WaveStatusGatherDesc> p_gathers, VectorView<ResourceTracker *> p_unique_src_trackers, RDD::WaveCompletionCallback p_completion_callback, void *p_completion_userdata);
 	void add_driver_callback(RDD::DriverCallback p_callback, void *p_userdata, VectorView<ResourceTracker *> p_trackers, VectorView<ResourceUsage> p_usages);
 	void add_raytracing_list_begin();
 	void add_raytracing_list_bind_pipeline(RDD::RaytracingPipelineID p_pipeline);
@@ -1057,6 +1110,7 @@ public:
 	void add_compute_list_usage(ResourceTracker *p_tracker, ResourceUsage p_usage);
 	void add_compute_list_usages(VectorView<ResourceTracker *> p_trackers, VectorView<ResourceUsage> p_usages);
 	RecordHandle add_compute_list_end();
+	RecordHandle add_precompiled_compute_list(const PrecompiledComputeList &p_list, VectorView<PrecompiledComputeListPatch> p_patches = VectorView<PrecompiledComputeListPatch>(), VectorView<ResourceTracker *> p_extra_trackers = VectorView<ResourceTracker *>(), VectorView<ResourceUsage> p_extra_usages = VectorView<ResourceUsage>());
 	RecordHandle add_draw_list_begin(FramebufferCache *p_framebuffer_cache, Rect2i p_region, VectorView<AttachmentOperation> p_attachment_operations, VectorView<RDD::RenderPassClearValue> p_attachment_clear_values, BitField<RDD::PipelineStageBits> p_stages, uint32_t p_breadcrumb = 0, bool p_split_cmd_buffer = false);
 	RecordHandle add_draw_list_begin(RDD::RenderPassID p_render_pass, RDD::FramebufferID p_framebuffer, Rect2i p_region, VectorView<AttachmentOperation> p_attachment_operations, VectorView<RDD::RenderPassClearValue> p_attachment_clear_values, BitField<RDD::PipelineStageBits> p_stages, uint32_t p_breadcrumb = 0, bool p_split_cmd_buffer = false);
 	RecordHandle add_draw_list_bind_index_buffer(RDD::BufferID p_buffer, RDD::IndexBufferFormat p_format, uint32_t p_offset);

@@ -1590,6 +1590,7 @@ struct PersistentSetEntry {
 	bool evicted = false;
 	bool in_lru = false;
 	bool retire_enqueued = false;
+	uint32_t pin_count = 0;
 	uint64_t last_used_tick = 0;
 	uint64_t last_used_frame = 0;
 	QualificationPhysicalReturn physical;
@@ -1808,6 +1809,8 @@ struct PersistentSetTable {
 	}
 };
 
+struct ResidentWavePool;
+
 class ProductionAttachment {
 	friend class Registry;
 	friend class ::RenderingDevice;
@@ -1988,6 +1991,8 @@ class ProductionAttachment {
 	HashSet<const QualificationPhysicalReturn *> persistent_set_physicals;
 	HashMap<QualificationPhysicalReturn *, LocalVector<PersistentSetEntry *>> persistent_sets_by_dep;
 	HashMap<uint64_t, LocalVector<PersistentSetEntry *>> persistent_sets_by_external_rid;
+	HashMap<uint64_t, PersistentSetEntry *> persistent_sets_by_serial;
+	ResidentWavePool *resident_waves = nullptr;
 	uint64_t cached_curve_lut_zero_rid = 0;
 	uint64_t cached_ring_stats_rid = 0;
 	uint64_t cached_ring_payload_rid = 0;
@@ -2051,6 +2056,9 @@ class ProductionAttachment {
 		p_entry->list_index = persistent_sets.size();
 		persistent_sets.push_back(p_entry);
 		persistent_set_physicals.insert(&p_entry->physical);
+		if (p_entry->serial != 0ull) {
+			persistent_sets_by_serial.insert(p_entry->serial, p_entry);
+		}
 	}
 	void persistent_set_lookup_erase_if_match(PersistentSetEntry *p_entry) {
 		persistent_set_lookup.erase_if_match(p_entry);
@@ -2077,6 +2085,9 @@ class ProductionAttachment {
 		}
 		persistent_set_lru_unlink(p_entry);
 		persistent_set_physicals.erase(&p_entry->physical);
+		if (p_entry->serial != 0ull) {
+			persistent_sets_by_serial.erase(p_entry->serial);
+		}
 		if (p_entry->pending_reap_index < persistent_sets_pending_reap.size() && persistent_sets_pending_reap[p_entry->pending_reap_index] == p_entry) {
 			const uint32_t idx = p_entry->pending_reap_index;
 			persistent_sets_pending_reap.remove_at_unordered(idx);

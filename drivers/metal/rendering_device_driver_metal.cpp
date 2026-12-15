@@ -2750,6 +2750,30 @@ void RenderingDeviceDriverMetal::command_copy_buffer_batch(CommandBufferID p_cmd
 	cmd->copy_buffer_batch(p_copies);
 }
 
+bool RenderingDeviceDriverMetal::command_wave_status_gather(
+		CommandBufferID p_cmd_buffer,
+		BufferID p_dst_status_buffer,
+		uint64_t p_dst_slot_byte_offset,
+		uint64_t p_wave_exec_seq,
+		uint32_t p_fault_count,
+		uint32_t p_gate_count,
+		uint32_t p_count_count,
+		VectorView<WaveStatusGatherDesc> p_gathers,
+		WaveCompletionCallback p_completion_callback,
+		void *p_completion_userdata) {
+	MDCommandBufferBase *cmd = (MDCommandBufferBase *)(p_cmd_buffer.id);
+	return cmd->wave_status_gather(
+			p_dst_status_buffer,
+			p_dst_slot_byte_offset,
+			p_wave_exec_seq,
+			p_fault_count,
+			p_gate_count,
+			p_count_count,
+			p_gathers,
+			p_completion_callback,
+			p_completion_userdata);
+}
+
 void RenderingDeviceDriverMetal::command_copy_texture(CommandBufferID p_cmd_buffer, TextureID p_src_texture, TextureLayout p_src_texture_layout, TextureID p_dst_texture, TextureLayout p_dst_texture_layout, VectorView<TextureCopyRegion> p_regions) {
 	MDCommandBufferBase *cmd = (MDCommandBufferBase *)(p_cmd_buffer.id);
 	cmd->copy_texture(p_src_texture, p_dst_texture, p_regions);
@@ -5433,25 +5457,33 @@ RDD::PipelineID RenderingDeviceDriverMetal::render_pipeline_create(
 		}
 	}
 	if (arc) {
-		NS::Object *arc_objs[MAX_READONLY_ARCHIVE_LAYERS + 1];
-		NS::UInteger arc_count = 0;
-		for (uint32_t li = 0; li < local_archive_layer_count; ++li) {
-			if (local_archive_layers[li]) {
-				arc_objs[arc_count++] = local_archive_layers[li].get();
-			}
-		}
-		arc_objs[arc_count++] = arc;
-		NS::SharedPtr<NS::Array> archives = NS::TransferPtr(NS::Array::array(arc_objs, arc_count)->retain());
-		desc->setBinaryArchives(archives.get());
 		if (archive_fail_on_miss) {
 			options |= MTL::PipelineOptionFailOnBinaryArchiveMiss;
 		}
 		// Shared lock allows concurrent newRenderPipelineState reads across threads;
 		// exclusive lock guards addRenderPipelineFunctions & serializeToURL (BUG-189B).
-		// Strict lock order: archive_serialize_mutex -> archive_mutex.
+		// On interactive frames (!archive_fail_on_miss), use try_to_lock so the render
+		// thread never stalls 150-350ms behind a background serializeToURL() flush.
 		{
-			std::shared_lock<std::shared_mutex> read_lock(archive_serialize_mutex);
-			if (arc_loaded_from_disk && !archive_fail_on_miss) {
+			std::shared_lock<std::shared_mutex> read_lock(archive_serialize_mutex, std::defer_lock);
+			const bool locked_arc = archive_fail_on_miss
+					? (read_lock.lock(), true)
+					: read_lock.try_lock();
+			NS::Object *arc_objs[MAX_READONLY_ARCHIVE_LAYERS + 1];
+			NS::UInteger arc_count = 0;
+			for (uint32_t li = 0; li < local_archive_layer_count; ++li) {
+				if (local_archive_layers[li]) {
+					arc_objs[arc_count++] = local_archive_layers[li].get();
+				}
+			}
+			if (locked_arc) {
+				arc_objs[arc_count++] = arc;
+			}
+			if (arc_count > 0) {
+				NS::SharedPtr<NS::Array> archives = NS::TransferPtr(NS::Array::array(arc_objs, arc_count)->retain());
+				desc->setBinaryArchives(archives.get());
+			}
+			if (arc_count > 0 && arc_loaded_from_disk && !archive_fail_on_miss) {
 				NS::Error *probe_err = nullptr;
 				pipeline->state = NS::TransferPtr(device->newRenderPipelineState(desc.get(), MTL::PipelineOptionFailOnBinaryArchiveMiss, nullptr, &probe_err));
 				if (probe_err == nullptr && pipeline->state) {
@@ -5469,8 +5501,8 @@ RDD::PipelineID RenderingDeviceDriverMetal::render_pipeline_create(
 				desc->fragmentFunction() != nullptr && desc->isRasterizationEnabled() &&
 				has_color_attachment &&
 				_can_add_to_pipeline_archive(arc, false)) {
-			std::unique_lock<std::shared_mutex> write_lock(archive_serialize_mutex);
-			if (_can_add_to_pipeline_archive(arc, false)) {
+			std::unique_lock<std::shared_mutex> write_lock(archive_serialize_mutex, std::try_to_lock);
+			if (write_lock.owns_lock() && _can_add_to_pipeline_archive(arc, false)) {
 				NS::Error *arc_err = nullptr;
 				if (arc->addRenderPipelineFunctions(desc.get(), &arc_err)) {
 					_record_pipeline_archive_addition(arc, false);
@@ -5740,36 +5772,42 @@ RDD::PipelineID RenderingDeviceDriverMetal::compute_pipeline_create(ShaderID p_s
 	}
 
 	if (arc || compute_arc) {
-		NS::Object *arc_objs[MAX_READONLY_ARCHIVE_LAYERS + 2];
-		NS::UInteger arc_count = 0;
-		for (uint32_t li = 0; li < local_compute_layer_count; ++li) {
-			if (local_compute_layers[li]) {
-				arc_objs[arc_count++] = local_compute_layers[li].get();
-			}
-		}
-		if (compute_arc) {
-			arc_objs[arc_count++] = compute_arc;
-		}
-		if (arc) {
-			arc_objs[arc_count++] = arc;
-		}
-		NS::SharedPtr<NS::Array> archives = NS::TransferPtr(NS::Array::array(arc_objs, arc_count)->retain());
-		desc->setBinaryArchives(archives.get());
 		if (archive_fail_on_miss) {
 			options |= MTL::PipelineOptionFailOnBinaryArchiveMiss;
 		}
 		// Shared locks allow concurrent multi-threaded Metal PSO compilation;
 		// strict lock order: archive_serialize_mutex -> compute_archive_serialize_mutex -> *_mutex.
+		// On interactive frames (!archive_fail_on_miss), use try_to_lock so pipeline creation
+		// never stalls behind a background serializeToURL() flush.
 		{
 			std::shared_lock<std::shared_mutex> main_read_lock(archive_serialize_mutex, std::defer_lock);
 			std::shared_lock<std::shared_mutex> compute_read_lock(compute_archive_serialize_mutex, std::defer_lock);
-			if (arc) {
-				main_read_lock.lock();
+			bool locked_arc = false;
+			bool locked_compute = false;
+			if (arc && !compute_arc) {
+				locked_arc = archive_fail_on_miss ? (main_read_lock.lock(), true) : main_read_lock.try_lock();
 			}
 			if (compute_arc) {
-				compute_read_lock.lock();
+				locked_compute = archive_fail_on_miss ? (compute_read_lock.lock(), true) : compute_read_lock.try_lock();
 			}
-			if (compute_arc && !already_in_compute_archive && compute_arc_loaded_from_disk && !archive_fail_on_miss) {
+			NS::Object *arc_objs[MAX_READONLY_ARCHIVE_LAYERS + 2];
+			NS::UInteger arc_count = 0;
+			for (uint32_t li = 0; li < local_compute_layer_count; ++li) {
+				if (local_compute_layers[li]) {
+					arc_objs[arc_count++] = local_compute_layers[li].get();
+				}
+			}
+			if (compute_arc && locked_compute) {
+				arc_objs[arc_count++] = compute_arc;
+			}
+			if (arc && !compute_arc && locked_arc) {
+				arc_objs[arc_count++] = arc;
+			}
+			if (arc_count > 0) {
+				NS::SharedPtr<NS::Array> archives = NS::TransferPtr(NS::Array::array(arc_objs, arc_count)->retain());
+				desc->setBinaryArchives(archives.get());
+			}
+			if (arc_count > 0 && compute_arc && !already_in_compute_archive && compute_arc_loaded_from_disk && !archive_fail_on_miss) {
 				NS::Error *probe_err = nullptr;
 				state = NS::TransferPtr(device->newComputePipelineState(desc.get(), MTL::PipelineOptionFailOnBinaryArchiveMiss, nullptr, &probe_err));
 				if (probe_err == nullptr && state) {
@@ -5794,9 +5832,9 @@ RDD::PipelineID RenderingDeviceDriverMetal::compute_pipeline_create(ShaderID p_s
 					}
 				}
 			} else if (compute_arc && can_cache) {
-				std::unique_lock<std::shared_mutex> write_lock(compute_archive_serialize_mutex);
+				std::unique_lock<std::shared_mutex> write_lock(compute_archive_serialize_mutex, std::try_to_lock);
 				bool can_add_compute = false;
-				{
+				if (write_lock.owns_lock()) {
 					MutexLock lock(compute_archive_mutex);
 					can_add_compute = (compute_archive.get() == compute_arc) &&
 							!compute_archive_known_keys.has(cache_key) &&
@@ -5821,21 +5859,9 @@ RDD::PipelineID RenderingDeviceDriverMetal::compute_pipeline_create(ShaderID p_s
 					}
 				}
 			}
-			if (arc && !managed_by_compute_archive && _can_add_to_pipeline_archive(arc, true)) {
-				std::unique_lock<std::shared_mutex> write_lock(archive_serialize_mutex);
-				if (_can_add_to_pipeline_archive(arc, true)) {
-					NS::Error *arc_err = nullptr;
-					if (arc->addComputePipelineFunctions(desc.get(), &arc_err)) {
-						_record_pipeline_archive_addition(arc, true);
-						if (pipeline_cache_mode == PipelineCacheMode::RELEASE_AFTER_WARMUP) {
-							MutexLock lock(archive_mutex);
-							render_archive_reached_cap = (archive.get() == arc) && (archive_added_pipelines >= ARCHIVE_WARMUP_MAX_PIPELINES);
-						}
-					} else if (arc_err != nullptr) {
-						print_verbose(String("Metal binary archive addComputePipelineFunctions skipped: ") + arc_err->localizedDescription()->utf8String());
-					}
-				}
-			}
+			// Do NOT add compute pipelines into the render binary archive (`arc`):
+			// Metal 4.0 / Apple9 `MTLBinaryArchive::serializeToURL` rejects mixed
+			// render+compute archives with "expecting 'fragment' stage in pipeline".
 		}
 	} else {
 		if (archive_fail_on_miss) {
@@ -6738,6 +6764,8 @@ RenderingDeviceDriverMetal::~RenderingDeviceDriverMetal() {
 			compute_pso_cache.clear();
 			scatter_copy_pipeline_raw.store(nullptr, std::memory_order_release);
 			scatter_copy_pipeline.reset();
+			status_gather_reduce_pipeline_raw.store(nullptr, std::memory_order_release);
+			status_gather_reduce_pipeline.reset();
 		}
 		compute_pso_keys_by_library.clear();
 		compute_shader_owners_by_library.clear();
@@ -6894,6 +6922,129 @@ kernel void scatter_copy_batch(
 	return scatter_copy_pipeline.get();
 }
 
+MTL::ComputePipelineState *RenderingDeviceDriverMetal::get_status_gather_reduce_pipeline() {
+	MTL::ComputePipelineState *cached = status_gather_reduce_pipeline_raw.load(std::memory_order_acquire);
+	if (likely(cached != nullptr)) {
+		return cached;
+	}
+	if (status_gather_reduce_pipeline_attempted.load(std::memory_order_acquire)) {
+		return nullptr;
+	}
+	MutexLock lock(status_gather_reduce_pipeline_mutex);
+	cached = status_gather_reduce_pipeline_raw.load(std::memory_order_relaxed);
+	if (cached != nullptr || status_gather_reduce_pipeline_attempted.load(std::memory_order_relaxed)) {
+		return cached;
+	}
+	status_gather_reduce_pipeline_attempted.store(true, std::memory_order_release);
+	if (device == nullptr || device_properties == nullptr || !device_properties->features.supports_gpu_address) {
+		return nullptr;
+	}
+	NS::SharedPtr<NS::AutoreleasePool> pool = NS::TransferPtr(NS::AutoreleasePool::alloc()->init());
+	static constexpr const char *STATUS_GATHER_REDUCE_MSL = R"(
+#include <metal_stdlib>
+using namespace metal;
+
+struct StatusGatherDesc {
+	device const uchar *src;
+	uint dst_byte_offset;
+	uint byte_size;
+	uint flags;
+	uint pad0;
+};
+
+struct StatusGatherHeaderParams {
+	ulong wave_exec_seq;
+	uint desc_count;
+	uint fault_count;
+	uint gate_count;
+	uint count_count;
+};
+
+struct StatusHeaderOut {
+	uint magic;
+	uint reserved0;
+	ulong wave_exec_seq;
+	uint fault_or_accumulator;
+	uint fault_count;
+	uint gate_count;
+	uint count_count;
+};
+
+kernel void status_gather_reduce(
+		device const StatusGatherDesc *descs [[buffer(0)]],
+		device uchar *dst_slot [[buffer(1)]],
+		constant StatusGatherHeaderParams &params [[buffer(2)]],
+		uint tid [[thread_index_in_threadgroup]],
+		uint tpg [[threads_per_threadgroup]]) {
+	threadgroup uint tg_or[256];
+	uint local_or = 0u;
+	for (uint idx = tid; idx < params.desc_count; idx += tpg) {
+		const StatusGatherDesc d = descs[idx];
+		const uint n = d.byte_size;
+		const bool or_fault = (d.flags & 1u) != 0u;
+		const bool aligned4 = (d.flags & 2u) != 0u;
+		if (aligned4) {
+			device const uint *s4 = reinterpret_cast<device const uint *>(d.src);
+			device uint *d4 = reinterpret_cast<device uint *>(dst_slot + d.dst_byte_offset);
+			const uint words = n >> 2;
+			for (uint w = 0u; w < words; ++w) {
+				const uint v = s4[w];
+				d4[w] = v;
+				if (or_fault) {
+					local_or |= v;
+				}
+			}
+		} else {
+			device const uchar *sb = d.src;
+			device uchar *db = dst_slot + d.dst_byte_offset;
+			for (uint b = 0u; b < n; ++b) {
+				const uchar v = sb[b];
+				db[b] = v;
+				if (or_fault && v != 0u) {
+					local_or |= 1u;
+				}
+			}
+		}
+	}
+	tg_or[tid] = local_or;
+	threadgroup_barrier(mem_flags::mem_threadgroup);
+	for (uint stride = tpg >> 1; stride > 0u; stride >>= 1) {
+		if (tid < stride) {
+			tg_or[tid] |= tg_or[tid + stride];
+		}
+		threadgroup_barrier(mem_flags::mem_threadgroup);
+	}
+	if (tid == 0u) {
+		device StatusHeaderOut *hdr = reinterpret_cast<device StatusHeaderOut *>(dst_slot);
+		hdr->magic = 0x41575331u;
+		hdr->reserved0 = 0u;
+		hdr->wave_exec_seq = params.wave_exec_seq;
+		hdr->fault_or_accumulator = tg_or[0];
+		hdr->fault_count = params.fault_count;
+		hdr->gate_count = params.gate_count;
+		hdr->count_count = params.count_count;
+	}
+}
+)";
+	NS::Error *err = nullptr;
+	NS::SharedPtr<MTL::CompileOptions> options = NS::TransferPtr(MTL::CompileOptions::alloc()->init());
+	NS::SharedPtr<MTL::Library> lib = NS::TransferPtr(device->newLibrary(NS::String::string(STATUS_GATHER_REDUCE_MSL, NS::UTF8StringEncoding), options.get(), &err));
+	if (!lib || err != nullptr) {
+		return nullptr;
+	}
+	NS::SharedPtr<MTL::Function> fn = NS::TransferPtr(lib->newFunction(MTLSTR("status_gather_reduce")));
+	if (!fn) {
+		return nullptr;
+	}
+	NS::SharedPtr<MTL::ComputePipelineState> pso = NS::TransferPtr(device->newComputePipelineState(fn.get(), &err));
+	if (!pso || err != nullptr) {
+		return nullptr;
+	}
+	status_gather_reduce_pipeline = pso;
+	status_gather_reduce_pipeline_raw.store(status_gather_reduce_pipeline.get(), std::memory_order_release);
+	return status_gather_reduce_pipeline.get();
+}
+
 void RenderingDeviceDriverMetal::_check_capabilities() {
 	capabilities.device_family = DEVICE_METAL;
 	parse_msl_version(device_properties->features.msl_target_version, capabilities.version_major, capabilities.version_minor);
@@ -7028,9 +7179,10 @@ Error RenderingDeviceDriverMetal::_initialize(uint32_t p_device_index, uint32_t 
 	if (is_local_rendering_device()) {
 		_register_local_driver();
 	} else if (sync_mode == Barriers && device_properties && device_properties->features.supports_gpu_address) {
-		// Prewarm the scatter-copy compute pipeline at RD initialization so the
-		// first batched copy_buffer_batch() submission pays 0 ms MSL compile cost.
+		// Prewarm the scatter-copy and status-gather compute pipelines at RD initialization so the
+		// first batched copy_buffer_batch() / wave_status_gather() submission pays 0 ms MSL compile cost.
 		(void)get_scatter_copy_pipeline();
+		(void)get_status_gather_reduce_pipeline();
 	}
 
 	return OK;

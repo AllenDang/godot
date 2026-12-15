@@ -147,6 +147,45 @@ void RenderingDeviceDriver::command_copy_buffer_batch(CommandBufferID p_cmd_buff
 	}
 }
 
+bool RenderingDeviceDriver::command_wave_status_gather(
+		CommandBufferID p_cmd_buffer,
+		BufferID p_dst_status_buffer,
+		uint64_t p_dst_slot_byte_offset,
+		uint64_t p_wave_exec_seq,
+		uint32_t p_fault_count,
+		uint32_t p_gate_count,
+		uint32_t p_count_count,
+		VectorView<WaveStatusGatherDesc> p_gathers,
+		WaveCompletionCallback p_completion_callback,
+		void *p_completion_userdata) {
+	(void)p_wave_exec_seq;
+	(void)p_fault_count;
+	(void)p_gate_count;
+	(void)p_count_count;
+	(void)p_completion_callback;
+	(void)p_completion_userdata;
+	if (p_dst_status_buffer.id && p_gathers.size() > 0u) {
+		thread_local LocalVector<BufferBatchCopy> tls_copies;
+		tls_copies.clear();
+		tls_copies.reserve(p_gathers.size());
+		for (uint32_t i = 0; i < p_gathers.size(); ++i) {
+			const WaveStatusGatherDesc &g = p_gathers[i];
+			if (!g.source.id || g.byte_size == 0u) {
+				continue;
+			}
+			BufferBatchCopy c;
+			c.source = g.source;
+			c.destination = p_dst_status_buffer;
+			c.region = { g.src_byte_offset, p_dst_slot_byte_offset + uint64_t(g.dst_byte_offset), uint64_t(g.byte_size) };
+			tls_copies.push_back(c);
+		}
+		if (!tls_copies.is_empty()) {
+			command_copy_buffer_batch(p_cmd_buffer, VectorView(tls_copies.ptr(), tls_copies.size()));
+		}
+	}
+	return false;
+}
+
 RenderingDeviceDriver::FencePollResult RenderingDeviceDriver::fence_poll(FenceID p_fence, uint64_t p_expected_submission_serial) {
 	return FencePollResult();
 }

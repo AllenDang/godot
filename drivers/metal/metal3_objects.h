@@ -585,6 +585,15 @@ public:
 		}
 	} blit;
 
+	struct PendingWaveCompletion {
+		RDD::WaveCompletionCallback callback = nullptr;
+		void *userdata = nullptr;
+		uint64_t exec_seq = 0;
+		bool gpu_header_written = false;
+	};
+	LocalVector<PendingWaveCompletion> pending_wave_completions;
+	void _cancel_pending_wave_completions();
+
 	_FORCE_INLINE_ MTL::CommandBuffer *get_command_buffer() const {
 		return commandBuffer.get();
 	}
@@ -652,6 +661,16 @@ public:
 	void clear_buffer(RDD::BufferID p_buffer, uint64_t p_offset, uint64_t p_size) override;
 	void copy_buffer(RDD::BufferID p_src_buffer, RDD::BufferID p_dst_buffer, VectorView<RDD::BufferCopyRegion> p_regions) override;
 	void copy_buffer_batch(VectorView<RDD::BufferBatchCopy> p_copies) override;
+	bool wave_status_gather(
+			RDD::BufferID p_dst_status_buffer,
+			uint64_t p_dst_slot_byte_offset,
+			uint64_t p_wave_exec_seq,
+			uint32_t p_fault_count,
+			uint32_t p_gate_count,
+			uint32_t p_count_count,
+			VectorView<RDD::WaveStatusGatherDesc> p_gathers,
+			RDD::WaveCompletionCallback p_completion_callback,
+			void *p_completion_userdata) override;
 	void copy_texture(RDD::TextureID p_src_texture, RDD::TextureID p_dst_texture, VectorView<RDD::TextureCopyRegion> p_regions) override;
 	void copy_buffer_to_texture(RDD::BufferID p_src_buffer, RDD::TextureID p_dst_texture, VectorView<RDD::BufferTextureCopyRegion> p_regions) override;
 	void copy_texture_to_buffer(RDD::TextureID p_src_texture, RDD::BufferID p_dst_buffer, VectorView<RDD::BufferTextureCopyRegion> p_regions) override;
@@ -676,6 +695,7 @@ public:
 
 	MDCommandBuffer(MTL::CommandQueue *p_queue, ::RenderingDeviceDriverMetal *p_device_driver);
 	MDCommandBuffer() = default;
+	~MDCommandBuffer() override;
 };
 
 } // namespace MTL3

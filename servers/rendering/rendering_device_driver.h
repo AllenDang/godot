@@ -846,6 +846,16 @@ public:
 		BufferCopyRegion region;
 	};
 
+	struct WaveStatusGatherDesc {
+		BufferID source;
+		uint64_t src_byte_offset = 0;
+		uint32_t dst_byte_offset = 0;
+		uint32_t byte_size = 0;
+		uint32_t or_fault = 0;
+	};
+
+	typedef void (*WaveCompletionCallback)(void *p_userdata, uint64_t p_exec_seq, bool p_succeeded, bool p_gpu_header_written);
+
 	struct TextureCopyRegion {
 		TextureSubresourceLayers src_subresources;
 		Vector3i src_offset;
@@ -865,6 +875,21 @@ public:
 	virtual void command_clear_buffer(CommandBufferID p_cmd_buffer, BufferID p_buffer, uint64_t p_offset, uint64_t p_size) = 0;
 	virtual void command_copy_buffer(CommandBufferID p_cmd_buffer, BufferID p_src_buffer, BufferID p_dst_buffer, VectorView<BufferCopyRegion> p_regions) = 0;
 	virtual void command_copy_buffer_batch(CommandBufferID p_cmd_buffer, VectorView<BufferBatchCopy> p_copies);
+	// Coalesces wave status gathers into p_dst_status_buffer at p_dst_slot_byte_offset,
+	// optionally writing AngeWaveStatusHeaderV1 + fault_or_accumulator on GPU and
+	// attaching a non-blocking completion callback on p_cmd_buffer.
+	// Returns true iff the driver took ownership of invoking p_completion_callback.
+	virtual bool command_wave_status_gather(
+			CommandBufferID p_cmd_buffer,
+			BufferID p_dst_status_buffer,
+			uint64_t p_dst_slot_byte_offset,
+			uint64_t p_wave_exec_seq,
+			uint32_t p_fault_count,
+			uint32_t p_gate_count,
+			uint32_t p_count_count,
+			VectorView<WaveStatusGatherDesc> p_gathers,
+			WaveCompletionCallback p_completion_callback,
+			void *p_completion_userdata);
 
 	virtual void command_copy_texture(CommandBufferID p_cmd_buffer, TextureID p_src_texture, TextureLayout p_src_texture_layout, TextureID p_dst_texture, TextureLayout p_dst_texture_layout, VectorView<TextureCopyRegion> p_regions) = 0;
 	virtual void command_resolve_texture(CommandBufferID p_cmd_buffer, TextureID p_src_texture, TextureLayout p_src_texture_layout, uint32_t p_src_layer, uint32_t p_src_mipmap, TextureID p_dst_texture, TextureLayout p_dst_texture_layout, uint32_t p_dst_layer, uint32_t p_dst_mipmap) = 0;

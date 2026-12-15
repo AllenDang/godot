@@ -757,6 +757,27 @@ public:
 	virtual void clear_buffer(RDD::BufferID p_buffer, uint64_t p_offset, uint64_t p_size) = 0;
 	virtual void copy_buffer(RDD::BufferID p_src_buffer, RDD::BufferID p_dst_buffer, VectorView<RDD::BufferCopyRegion> p_regions) = 0;
 	virtual void copy_buffer_batch(VectorView<RDD::BufferBatchCopy> p_copies) = 0;
+	virtual bool wave_status_gather(
+			RDD::BufferID p_dst_status_buffer,
+			uint64_t p_dst_slot_byte_offset,
+			uint64_t p_wave_exec_seq,
+			uint32_t p_fault_count,
+			uint32_t p_gate_count,
+			uint32_t p_count_count,
+			VectorView<RDD::WaveStatusGatherDesc> p_gathers,
+			RDD::WaveCompletionCallback p_completion_callback,
+			void *p_completion_userdata) {
+		(void)p_dst_status_buffer;
+		(void)p_dst_slot_byte_offset;
+		(void)p_wave_exec_seq;
+		(void)p_fault_count;
+		(void)p_gate_count;
+		(void)p_count_count;
+		(void)p_gathers;
+		(void)p_completion_callback;
+		(void)p_completion_userdata;
+		return false;
+	}
 	virtual void copy_texture(RDD::TextureID p_src_texture, RDD::TextureID p_dst_texture, VectorView<RDD::TextureCopyRegion> p_regions) = 0;
 	virtual void copy_buffer_to_texture(RDD::BufferID p_src_buffer, RDD::TextureID p_dst_texture, VectorView<RDD::BufferTextureCopyRegion> p_regions) = 0;
 	virtual void copy_texture_to_buffer(RDD::TextureID p_src_texture, RDD::BufferID p_dst_buffer, VectorView<RDD::BufferTextureCopyRegion> p_regions) = 0;

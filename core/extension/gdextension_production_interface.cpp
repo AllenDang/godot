@@ -32,10 +32,39 @@
 #include "core/extension/gdextension_camera_ready.h"
 #include "core/extension/gdextension_external_output_interface.h"
 #include "core/extension/gdextension_production_request.h"
+#include "core/extension/gdextension_production_wave_abi.h"
 
 #include <cstddef>
 #include <cstring>
 #include <type_traits>
+
+GDExtensionDeviceSessionResultV1 ange_production_wave_compile_v1(
+		const AngeProductionWaveCompileInputV1 *p_input,
+		AngeProductionWaveCompileResultV1 *r_result) {
+	return GDExtensionDeviceExit::Registry::get_singleton().production_wave_compile_v1(p_input, r_result);
+}
+
+GDExtensionDeviceSessionResultV1 ange_production_wave_execute_v1(
+		const AngeProductionWaveExecuteInputV1 *p_input,
+		AngeProductionWaveExecuteResultV1 *r_result) {
+	return GDExtensionDeviceExit::Registry::get_singleton().production_wave_execute_v1(p_input, r_result);
+}
+
+GDExtensionDeviceSessionResultV1 ange_production_wave_poll_status_v1(
+		AngeProductionWaveHandleV1 p_wave,
+		AngeProductionWavePollStatusResultV1 *r_result) {
+	return GDExtensionDeviceExit::Registry::get_singleton().production_wave_poll_status_v1(p_wave, r_result);
+}
+
+GDExtensionDeviceSessionResultV1 ange_production_wave_destroy_v1(
+		AngeProductionWaveHandleV1 p_wave) {
+	return GDExtensionDeviceExit::Registry::get_singleton().production_wave_destroy_v1(p_wave);
+}
+
+static_assert(std::is_same_v<decltype(&::ange_production_wave_compile_v1), AngeProductionWaveCompileFnV1>);
+static_assert(std::is_same_v<decltype(&::ange_production_wave_execute_v1), AngeProductionWaveExecuteFnV1>);
+static_assert(std::is_same_v<decltype(&::ange_production_wave_poll_status_v1), AngeProductionWavePollStatusFnV1>);
+static_assert(std::is_same_v<decltype(&::ange_production_wave_destroy_v1), AngeProductionWaveDestroyFnV1>);
 
 namespace GDExtensionDeviceExit {
 namespace {
@@ -882,5 +911,9 @@ void register_production_interfaces() {
 	GDExtension::register_interface_function("ange_production_prepare_batch_v1", reinterpret_cast<GDExtensionInterfaceFunctionPtr>(&ange_production_prepare_batch_v1));
 	GDExtension::register_interface_function("ange_production_append_phase_separated_v1", reinterpret_cast<GDExtensionInterfaceFunctionPtr>(&ange_production_append_phase_separated_v1));
 	GDExtension::register_interface_function("ange_production_copy_readbacks_batch_v1", reinterpret_cast<GDExtensionInterfaceFunctionPtr>(&ange_production_copy_readbacks_batch_v1));
+	GDExtension::register_interface_function("ange_production_wave_compile_v1", reinterpret_cast<GDExtensionInterfaceFunctionPtr>(&::ange_production_wave_compile_v1));
+	GDExtension::register_interface_function("ange_production_wave_execute_v1", reinterpret_cast<GDExtensionInterfaceFunctionPtr>(&::ange_production_wave_execute_v1));
+	GDExtension::register_interface_function("ange_production_wave_poll_status_v1", reinterpret_cast<GDExtensionInterfaceFunctionPtr>(&::ange_production_wave_poll_status_v1));
+	GDExtension::register_interface_function("ange_production_wave_destroy_v1", reinterpret_cast<GDExtensionInterfaceFunctionPtr>(&::ange_production_wave_destroy_v1));
 }
 } // namespace GDExtensionDeviceExit

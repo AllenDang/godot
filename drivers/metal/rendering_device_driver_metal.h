@@ -469,12 +469,17 @@ public:
 	void encode_imported_resources(MTL::RenderCommandEncoder *p_enc);
 	void encode_imported_resources(MTL::ComputeCommandEncoder *p_enc);
 	MTL::ComputePipelineState *get_scatter_copy_pipeline();
+	MTL::ComputePipelineState *get_status_gather_reduce_pipeline();
 
 private:
 	Mutex scatter_copy_pipeline_mutex;
 	NS::SharedPtr<MTL::ComputePipelineState> scatter_copy_pipeline;
 	std::atomic<MTL::ComputePipelineState *> scatter_copy_pipeline_raw{ nullptr };
 	std::atomic<bool> scatter_copy_pipeline_attempted{ false };
+	Mutex status_gather_reduce_pipeline_mutex;
+	NS::SharedPtr<MTL::ComputePipelineState> status_gather_reduce_pipeline;
+	std::atomic<MTL::ComputePipelineState *> status_gather_reduce_pipeline_raw{ nullptr };
+	std::atomic<bool> status_gather_reduce_pipeline_attempted{ false };
 
 protected:
 	virtual Error _create_device();
@@ -704,6 +709,17 @@ public:
 	virtual void command_clear_buffer(CommandBufferID p_cmd_buffer, BufferID p_buffer, uint64_t p_offset, uint64_t p_size) override final;
 	virtual void command_copy_buffer(CommandBufferID p_cmd_buffer, BufferID p_src_buffer, BufferID p_dst_buffer, VectorView<BufferCopyRegion> p_regions) override final;
 	virtual void command_copy_buffer_batch(CommandBufferID p_cmd_buffer, VectorView<BufferBatchCopy> p_copies) override final;
+	virtual bool command_wave_status_gather(
+			CommandBufferID p_cmd_buffer,
+			BufferID p_dst_status_buffer,
+			uint64_t p_dst_slot_byte_offset,
+			uint64_t p_wave_exec_seq,
+			uint32_t p_fault_count,
+			uint32_t p_gate_count,
+			uint32_t p_count_count,
+			VectorView<WaveStatusGatherDesc> p_gathers,
+			WaveCompletionCallback p_completion_callback,
+			void *p_completion_userdata) override final;
 
 	virtual void command_copy_texture(CommandBufferID p_cmd_buffer, TextureID p_src_texture, TextureLayout p_src_texture_layout, TextureID p_dst_texture, TextureLayout p_dst_texture_layout, VectorView<TextureCopyRegion> p_regions) override final;
 	virtual void command_resolve_texture(CommandBufferID p_cmd_buffer, TextureID p_src_texture, TextureLayout p_src_texture_layout, uint32_t p_src_layer, uint32_t p_src_mipmap, TextureID p_dst_texture, TextureLayout p_dst_texture_layout, uint32_t p_dst_layer, uint32_t p_dst_mipmap) override final;
