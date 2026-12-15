@@ -1,4 +1,5 @@
 #include "water_fft.h"
+#include "servers/rendering/rendering_server_globals.h"
 
 #include "servers/rendering/renderer_rd/environment/aerial_perspective.h"
 #include "servers/rendering/renderer_rd/environment/hemioct_cloud_cache.h"
@@ -68,6 +69,7 @@ WaterFFT::Textures WaterFFT::render(const RenderDataRD *data, const AABB &bounds
 		if (bytes) rd->compute_list_set_push_constant(list, push, bytes);
 		rd->compute_list_dispatch(list, x, y, 1);
 	};
+	RENDER_TIMESTAMP("Unified WaterFFT");
 	dispatch(p.init.pipeline, cache->get_cache(p.init.code, 0, image(0, a)), 32, 32, forcing, sizeof(forcing));
 	for (uint32_t axis = 0; axis < 2; ++axis) {
 		rd->compute_list_add_barrier(list);
@@ -76,7 +78,10 @@ WaterFFT::Textures WaterFFT::render(const RenderDataRD *data, const AABB &bounds
 	}
 	rd->compute_list_add_barrier(list);
 	dispatch(p.pack.pipeline, cache->get_cache(p.pack.code, 0, image(0, a), image(1, out.displacement), image(2, out.normal)), 32, 32, nullptr, 0);
+	rd->compute_list_end();
 	if (mirror) {
+		RENDER_TIMESTAMP("Unified PlanarReflection");
+		list = rd->compute_list_begin();
 		const auto &maps = RendererRD::AerialPerspective::get_singleton()->get_height_maps();
 		const auto &field = HemioctCloudCache::field(data->environment);
 		const Projection inv = data->scene_data->get_cam_projection().inverse();
@@ -109,8 +114,8 @@ WaterFFT::Textures WaterFFT::render(const RenderDataRD *data, const AABB &bounds
 				sampled(1, maps.terrain.is_valid() ? maps.terrain : field.sky),
 				sampled(2, maps.horizon.is_valid() ? maps.horizon : field.sky), sampled(3, clouds), sampled(4, field.sky),
 				RD::Uniform(RD::UNIFORM_TYPE_UNIFORM_BUFFER, 7, field.params)), (half.x + 7) / 8, (half.y + 7) / 8, &push, sizeof(push));
+		rd->compute_list_end();
 	}
-	rd->compute_list_end();
 	rd->draw_command_end_label();
 	return out;
 }

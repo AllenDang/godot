@@ -1,33 +1,29 @@
-vec3 lfv_point_source(uint tile, vec2 depth, vec3 pos, vec3 ray, float g) {
-	uint slice = uint(clamp(floor(log2(max(0.05, -pos.z)) * depth.x + depth.y), 0.0, 63.0));
-	uint first = zbin_grid.data[128u + 2u * slice], last = zbin_grid.data[129u + 2u * slice];
-	vec3 lit = vec3(0.0);
-	for (uint w = first / 32u; w <= min(last / 32u, 3u); ++w) {
-		uint bits = zbin_grid.data[256u + tile * 4u + w];
-		while (bits != 0u) {
-			uint slot = w * 32u + uint(findLSB(bits));
-			bits &= bits - 1u;
-			if (slot < first || slot > last) continue;
-			uint id = zbin_grid.data[slot], type = id >> 30u;
-			if (type > 1u) continue;
-			id &= 0x3fffffffu;
-			LightData l;
-			if (type == 1u) l = spot_lights.data[id];
-			else l = omni_lights.data[id];
-			vec3 delta = l.position - pos;
-			float d = max(length(delta), 0.001);
-			float r = d * l.inv_radius;
-			if (r >= 1.0) continue;
-			vec3 dir = delta / d;
-			float att = pow(1.0 - r*r*r*r, 2.0) * pow(max(d, max(0.4, l.size)), -l.attenuation);
-			if (type == 1u) {
-				float cone = dot(-dir, l.direction);
-				if (cone <= l.cone_angle) continue;
-				att *= 1.0 - pow(max((1.0 - cone) / max(1.0 - l.cone_angle, 1e-5), 0.0001), l.cone_attenuation);
-			}
-			att *= local_shadow(l, type == 1u, pos);
-			lit += l.color * (l.volumetric_fog_energy * att * fog_dual_hg(dot(ray, dir), g));
-		}
+// Evaluate a single packed local light directly from SSBO (overflow fallback when tile has >16 lights).
+vec3 lfv_eval_light(uint packed_id, vec3 pos, vec3 ray, float g, vec2 texel) {
+	uint type = packed_id >> 30u;
+	uint id = packed_id & 0x3fffffffu;
+	bool spot = (type == 1u);
+	vec3 lpos = spot ? spot_lights.data[id].position : omni_lights.data[id].position;
+	float linv_r = spot ? spot_lights.data[id].inv_radius : omni_lights.data[id].inv_radius;
+	vec3 delta = lpos - pos;
+	float d2 = dot(delta, delta);
+	float r2 = d2 * linv_r * linv_r;
+	if (r2 >= 1.0) return vec3(0.0);
+	float d = max(sqrt(d2), 0.001);
+	vec3 dir = delta / d;
+	float lsize = spot ? spot_lights.data[id].size : omni_lights.data[id].size;
+	float latt = spot ? spot_lights.data[id].attenuation : omni_lights.data[id].attenuation;
+	float fade = 1.0 - r2 * r2;
+	float att = (fade * fade) * pow(max(d, max(0.4, lsize)), -latt);
+	if (spot) {
+		float cone = dot(-dir, spot_lights.data[id].direction);
+		float ca = spot_lights.data[id].cone_angle;
+		if (cone <= ca) return vec3(0.0);
+		att *= 1.0 - pow(max((1.0 - cone) / max(1.0 - ca, 1e-5), 0.0001), spot_lights.data[id].cone_attenuation);
 	}
-	return lit;
+	float vol_e = spot ? spot_lights.data[id].volumetric_fog_energy : omni_lights.data[id].volumetric_fog_energy;
+	if (vol_e <= 0.0) return vec3(0.0);
+	att *= local_shadow_at(id, spot, pos, texel);
+	vec3 col = spot ? spot_lights.data[id].color : omni_lights.data[id].color;
+	return col * (vol_e * att * fog_dual_hg(dot(ray, dir), g));
 }

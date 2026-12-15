@@ -10,18 +10,35 @@ layout(rg32f, set = 0, binding = 6) uniform writeonly image2D history_depth;
 // Fetch each input pair once, including on odd-sized boundary groups.
 shared vec4 colors[36];
 shared vec4 samples[36];
+shared uint s_has_cloud;
 
 void main() {
 	int lane = int(gl_LocalInvocationIndex);
+	if (lane == 0) {
+		s_has_cloud = 0u;
+	}
+	barrier();
 	if (lane < 36) {
 		ivec2 source = ivec2(gl_WorkGroupID.xy) * 4 + ivec2(lane % 6, lane / 6) - 1;
 		source = clamp(source, ivec2(0), textureSize(current, 0) - 1);
-		colors[lane] = texelFetch(current, source, 0);
-		samples[lane] = texelFetch(distances, source, 0);
+		vec4 c = texelFetch(current, source, 0);
+		vec4 s = texelFetch(distances, source, 0);
+		colors[lane] = c;
+		samples[lane] = s;
+		if (s.y > 0.0 || c.a < 0.9999 || any(greaterThan(c.rgb, vec3(0.0)))) {
+			atomicOr(s_has_cloud, 1u);
+		}
 	}
 	barrier();
 	ivec2 pixel = ivec2(gl_GlobalInvocationID.xy), size = imageSize(filtered);
 	if (any(greaterThanEqual(pixel, size))) return;
+	// If no march sample in the 6x6 tile halo hit any cloud or virga, every pixel
+	// in this 8x8 tile evaluates to (0,0,0,1) with mean_t=0; skip depth & 9-tap loop.
+	if (s_has_cloud == 0u) {
+		imageStore(filtered, pixel, vec4(0.0, 0.0, 0.0, 1.0));
+		imageStore(history_depth, pixel, vec4(0.0));
+		return;
+	}
 	ivec2 quad = ivec2(gl_LocalInvocationID.xy) / 2 + 1;
 	int centre = quad.y * 6 + quad.x;
 	vec4 local = samples[centre];

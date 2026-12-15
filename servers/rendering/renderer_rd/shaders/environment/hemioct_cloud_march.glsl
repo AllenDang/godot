@@ -3,7 +3,23 @@
 #version 450
 #VERSION_DEFINES
 
-#if defined(CLOUD_NOISE) || defined(CLOUD_WEATHER)
+#ifdef CLOUD_EROSION_CURL
+layout(local_size_x = 4, local_size_y = 4, local_size_z = 4) in;
+layout(rgba16f, set = 0, binding = 0) uniform writeonly image3D curl_out;
+layout(set = 0, binding = 1) uniform sampler3D erosion_src;
+void main() {
+	ivec3 id = ivec3(gl_GlobalInvocationID);
+	ivec3 sz = imageSize(curl_out);
+	if (any(greaterThanEqual(id, sz))) return;
+	ivec3 mask = sz - ivec3(1);
+	vec3 a = texelFetch(erosion_src, id, 0).rgb;
+	vec3 dx = texelFetch(erosion_src, (id + ivec3(1, 0, 0)) & mask, 0).rgb - a;
+	vec3 dy = texelFetch(erosion_src, (id + ivec3(0, 1, 0)) & mask, 0).rgb - a;
+	vec3 dz = texelFetch(erosion_src, (id + ivec3(0, 0, 1)) & mask, 0).rgb - a;
+	vec3 curl = vec3(dy.z - dz.y, dz.x - dx.z, dx.y - dy.x);
+	imageStore(curl_out, id, vec4(curl, a.r));
+}
+#elif defined(CLOUD_NOISE) || defined(CLOUD_WEATHER)
 // Periods are powers of two. Wrap lattice indices, never the interpolation.
 vec3 random3(ivec3 cell, int period) {
 	uvec3 p = (uvec3(cell) & uint(period - 1)) * uvec3(1597334677u, 3812015801u, 2798796415u);

@@ -3,8 +3,8 @@
 #VERSION_DEFINES
 #include "near_volumetric_view_inc.glsl"
 layout(local_size_x = 8, local_size_y = 8) in;
-layout(rgba16f, set = 0, binding = 1) uniform image3D integrated;
-layout(rgba16f, set = 0, binding = 2) uniform writeonly image3D history;
+layout(rgba16f, set = 0, binding = 1) uniform writeonly image3D integrated;
+layout(rgba16f, set = 0, binding = 2) uniform readonly image3D injected;
 void main() {
 	ivec2 id = ivec2(gl_GlobalInvocationID.xy);
 	ivec3 dim = imageSize(integrated);
@@ -19,8 +19,7 @@ void main() {
 	vec3 radiance = vec3(0);
 	for (int k = 0; k < dim.z; ++k) {
 		ivec3 at = ivec3(id, k);
-		vec4 raw = imageLoad(integrated, at);
-		imageStore(history, at, raw);
+		vec4 raw = imageLoad(injected, at);
 		float end = slice_end(float(k + 1));
 		float step_tau = raw.a * (end - begin);
 		tau_froxel += step_tau;

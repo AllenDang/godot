@@ -58,7 +58,7 @@ WorldVolumetricShafts::~WorldVolumetricShafts() {
 	if (programs) memdelete(programs);
 }
 
-void WorldVolumetricShafts::render(const RenderDataRD *data, HalfResAirHistory &history, RID depth, RID framebuffer, float multiplier, uint64_t frame) {
+HalfResAirComposite WorldVolumetricShafts::compute(const RenderDataRD *data, HalfResAirHistory &history, RID depth, RID framebuffer, float multiplier, uint64_t frame) {
 	if (!programs) programs = memnew(Programs);
 	auto *lights = RendererRD::LightStorage::get_singleton();
 	auto *materials = RendererRD::MaterialStorage::get_singleton();
@@ -88,6 +88,6 @@ void WorldVolumetricShafts::render(const RenderDataRD *data, HalfResAirHistory &
 				sampled(5, mip, maps.horizon.is_valid() ? maps.horizon : empty), sampled(6, nearest, depth),
 				sampled(7, nearest, programs->blue_noise), params, RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 10, meta));
 	};
-	programs->render(data, history, depth, framebuffer, multiplier, frame, SNAME("world_shafts"),
+	return programs->compute(data, history, depth, framebuffer, multiplier, frame, SNAME("world_shafts"),
 			"WorldVolumetricShafts/begin", "WorldVolumetricShafts/end", Vector2(), Vector4(), 0, settings.quality, &push, sizeof(push), bind);
 }

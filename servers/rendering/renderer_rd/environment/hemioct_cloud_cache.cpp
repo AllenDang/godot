@@ -40,6 +40,7 @@ enum Program {
 	MARCH,
 	EROSION,
 	CARRY,
+	EROSION_CURL,
 	PROGRAM_COUNT
 };
 struct Programs {
@@ -48,7 +49,7 @@ struct Programs {
 	CloudWeatherProbeShaderRD probe;
 	RID probe_version, probe_pipeline;
 	RID shadow_version, shadow_pipeline;
-	RID version, pipelines[PROGRAM_COUNT], base_shape, erosion, repeat, clamp;
+	RID version, pipelines[PROGRAM_COUNT], base_shape, erosion, erosion_curl, repeat, clamp;
 };
 Programs *programs = nullptr;
 RID spectrum;
@@ -67,13 +68,14 @@ void initialize() {
 	programs = memnew(Programs);
 	auto &p = *programs;
 	RD *rd = RD::get_singleton();
-	p.shader.initialize(Vector<String>({ "#define CLOUD_NOISE\n", "#define CLOUD_WEATHER\n", "", "#define CLOUD_NOISE\n#define CLOUD_EROSION\n", "#define CLOUD_CARRY\n" }));
+	p.shader.initialize(Vector<String>({ "#define CLOUD_NOISE\n", "#define CLOUD_WEATHER\n", "", "#define CLOUD_NOISE\n#define CLOUD_EROSION\n", "#define CLOUD_CARRY\n", "#define CLOUD_EROSION_CURL\n" }));
 	p.version = p.shader.version_create();
 	for (int i = 0; i < PROGRAM_COUNT; ++i) {
 		p.pipelines[i] = rd->compute_pipeline_create(p.shader.version_get_shader(p.version, i));
 	}
 	p.base_shape = make_texture(128, true, RD::DATA_FORMAT_R8G8B8A8_UNORM);
 	p.erosion = make_texture(32, true, RD::DATA_FORMAT_R8G8B8A8_UNORM);
+	p.erosion_curl = make_texture(32, true, RD::DATA_FORMAT_R16G16B16A16_SFLOAT);
 	p.probe.initialize(Vector<String>({ "" }));
 	p.probe_version = p.probe.version_create();
 	p.probe_pipeline = rd->compute_pipeline_create(p.probe.version_get_shader(p.probe_version, 0));
@@ -93,6 +95,9 @@ void initialize() {
 	};
 	const RID shape_set = output_set(BASE_SHAPE, p.base_shape);
 	const RID erosion_set = output_set(EROSION, p.erosion);
+	const RID curl_set = UniformSetCacheRD::get_singleton()->get_cache(p.shader.version_get_shader(p.version, EROSION_CURL), 0,
+			RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 0, p.erosion_curl),
+			RD::Uniform(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 1, Vector<RID>({ p.repeat, p.erosion })));
 	const bool profile = OS::get_singleton()->get_environment("ANGE_GPU_PASS_PROFILE") == "1";
 	if (profile) {
 		rd->capture_timestamp("CloudNoise/begin");
@@ -105,6 +110,8 @@ void initialize() {
 	};
 	fill(BASE_SHAPE, shape_set, 128);
 	fill(EROSION, erosion_set, 32);
+	rd->compute_list_add_barrier(cl);
+	fill(EROSION_CURL, curl_set, 32);
 	rd->compute_list_end();
 	if (profile) {
 		rd->capture_timestamp("CloudNoise/end");
@@ -439,6 +446,12 @@ RID erosion_texture() {
 	}
 	return programs->erosion;
 }
+RID erosion_curl_texture() {
+	if (!programs) {
+		initialize();
+	}
+	return programs->erosion_curl;
+}
 Vector3 origin(RID env) {
 	const Cache *c = caches.getptr(env);
 	return c ? c->eye : Vector3();
@@ -477,7 +490,7 @@ void shutdown() {
 	p.shader.version_free(p.version);
 	p.probe.version_free(p.probe_version);
 	p.shadow.version_free(p.shadow_version);
-	for (RID id : { p.clamp, p.repeat, p.base_shape, p.erosion }) {
+	for (RID id : { p.clamp, p.repeat, p.base_shape, p.erosion, p.erosion_curl }) {
 		if (id.is_valid()) {
 			rd->free_rid(id);
 		}

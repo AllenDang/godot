@@ -8,14 +8,30 @@
 #include "servers/rendering/renderer_rd/storage_rd/light_storage.h"
 #include "servers/rendering/renderer_rd/storage_rd/texture_storage.h"
 
-struct HalfResLocalFog::Programs : HalfRes::HalfResAir<LocalFogMarchShaderRD, LocalFogUpsampleShaderRD> {};
+struct HalfResLocalFog::Programs : HalfRes::HalfResAir<LocalFogMarchShaderRD, LocalFogUpsampleShaderRD> {
+	RID shadow_linear, shadow_nearest;
+	Programs() {
+		RD *rd = RD::get_singleton();
+		RD::SamplerState sh;
+		sh.enable_compare = true;
+		sh.compare_op = RD::COMPARE_OP_GREATER;
+		shadow_nearest = rd->sampler_create(sh);
+		sh.min_filter = sh.mag_filter = RD::SAMPLER_FILTER_LINEAR;
+		shadow_linear = rd->sampler_create(sh);
+	}
+	~Programs() {
+		RD *rd = RD::get_singleton();
+		rd->free_rid(shadow_linear);
+		rd->free_rid(shadow_nearest);
+	}
+};
 
 HalfResLocalFog::~HalfResLocalFog() {
 	if (programs) memdelete(programs);
 }
 
-void HalfResLocalFog::render(const RenderDataRD *data, HalfResAirHistory &history, RID depth, RID framebuffer, float multiplier,
-		uint64_t frame, RID grid, RID volumes, RID terrain, const RendererSceneRenderImplementation::AngeUnifiedParamsUBO &lighting) {
+HalfResAirComposite HalfResLocalFog::compute(const RenderDataRD *data, HalfResAirHistory &history, RID depth, RID framebuffer, float multiplier,
+		uint64_t frame, RID grid, RID volumes, RID terrain, const RendererSceneRenderImplementation::AngeUnifiedParamsUBO &lighting, const Rect2i &scissor) {
 	if (!programs) programs = memnew(Programs);
 	struct {
 		uint32_t counts[4];
@@ -35,6 +51,7 @@ void HalfResLocalFog::render(const RenderDataRD *data, HalfResAirHistory &histor
 	}
 	const int quality = int(fog.heights[2]);
 	fog.heights[2] = quality >= 2 ? 16 : (quality == 1 ? 8 : 2);
+	const int vol_quality = RendererEnvironmentStorage::get_singleton()->environment_get_volumetric_light(data->environment).quality;
 	const RID plate = RenderSceneDataRD::cloud_plate_resources(data->environment, fog.cloud, fog.origin);
 	auto *lights = RendererRD::LightStorage::get_singleton();
 	auto *materials = RendererRD::MaterialStorage::get_singleton();
@@ -44,6 +61,7 @@ void HalfResLocalFog::render(const RenderDataRD *data, HalfResAirHistory &histor
 	const RID empty = Textures::get_singleton()->texture_rd_get_default(Textures::DEFAULT_RD_TEXTURE_DEPTH);
 	const RID csm = data->directional_light_count ? lights->directional_shadow_get_texture() : RID();
 	const RID atlas = data->shadow_atlas.is_valid() ? lights->shadow_atlas_get_texture(data->shadow_atlas) : RID();
+	const RID shadow_samp = vol_quality >= 3 ? programs->shadow_linear : programs->shadow_nearest;
 	auto bind = [&](RID shader, RID current, RID meta, const RD::Uniform &params, RID nearest) {
 		using HalfRes::sampled;
 		return UniformSetCacheRD::get_singleton()->get_cache(shader, 0,
@@ -55,9 +73,12 @@ void HalfResLocalFog::render(const RenderDataRD *data, HalfResAirHistory &histor
 				RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 9, volumes), RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 10, meta),
 				RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 11, lights->get_omni_light_buffer()),
 				RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 12, lights->get_spot_light_buffer()),
-				sampled(13, nearest, atlas.is_valid() ? atlas : empty),
-				sampled(14, nearest, HemioctCloudCache::weather_probe(data->environment)));
+				sampled(13, shadow_samp, atlas.is_valid() ? atlas : empty),
+				sampled(14, nearest, HemioctCloudCache::weather_probe(data->environment)),
+				sampled(15, repeat, HemioctCloudCache::erosion_curl_texture()));
 	};
-	programs->render(data, history, depth, framebuffer, multiplier, frame, SNAME("half_res_local_fog"),
-			"HalfResLocalFog/begin", "HalfResLocalFog/end", Vector2(), Vector4(), 0, RendererEnvironmentStorage::get_singleton()->environment_get_volumetric_light(data->environment).quality, &fog, sizeof(fog), bind);
+	HalfResAirComposite out = programs->compute(data, history, depth, framebuffer, multiplier, frame, SNAME("half_res_local_fog"),
+			"HalfResLocalFog/begin", "HalfResLocalFog/end", Vector2(), Vector4(), 0, vol_quality, &fog, sizeof(fog), bind);
+	out.scissor = scissor;
+	return out;
 }

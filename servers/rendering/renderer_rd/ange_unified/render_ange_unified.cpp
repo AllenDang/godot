@@ -1715,8 +1715,10 @@ RenderAngeUnified::TileLightFeatures RenderAngeUnified::_build_unified_lighting_
 	}
 	active_ubo_cpu.capsule_and_zbin_counts[0] = capsule_count;
 
+	RENDER_TIMESTAMP("Unified Shadows");
 	_render_scene_shadows(p_render_data, quality.world_bounce ? primary_sun_instance : RID(), sun_dir_to_light);
 
+	RENDER_TIMESTAMP("Unified WorldVoxels");
 	if (p_render_data->render_sdfgi_region_count > 0) {
 		uint32_t sun_mask = 0;
 		Color indirect_sun = sun_illuminance;
@@ -1771,6 +1773,7 @@ RenderAngeUnified::TileLightFeatures RenderAngeUnified::_build_unified_lighting_
 		}
 	}
 
+	RENDER_TIMESTAMP("Unified HybridGI");
 	hybrid_gi.update_world_and_screen_probes(
 			rb, p_render_data->environment,
 			cam_xform,
@@ -2050,6 +2053,7 @@ void RenderAngeUnified::_render_scene(RenderDataRD *p_render_data, const Color &
 		}
 
 		if (draw_sky || draw_sky_fog_only || RendererEnvironmentStorage::get_singleton()->environment_get_height_fog_data(p_render_data->environment).source[3] > 0.0f || (reflection_source == RSE::ENV_REFLECTION_SOURCE_BG && bg_mode == RSE::ENV_BG_SKY) || reflection_source == RSE::ENV_REFLECTION_SOURCE_SKY || ambient_source == RSE::ENV_AMBIENT_SOURCE_SKY) {
+			RENDER_TIMESTAMP("Unified Sky & CloudCache");
 			sky.setup_sky(p_render_data, screen_size, screen_clouds);
 			sky_brightness_multiplier *= bg_energy_multiplier;
 			RID sky_rid = environment_get_sky(p_render_data->environment);
@@ -2074,7 +2078,9 @@ void RenderAngeUnified::_render_scene(RenderDataRD *p_render_data, const Color &
 		}
 	}
 
+	RENDER_TIMESTAMP("Unified PreOpaque");
 	_process_compositor_effects(RSE::COMPOSITOR_EFFECT_CALLBACK_TYPE_PRE_OPAQUE, p_render_data);
+	RENDER_TIMESTAMP("Unified AerialPerspective");
 	aerial_perspective.prepare(p_render_data);
 	p_render_data->scene_data->aerial_perspective_parameters = aerial_perspective.get_parameters();
 	const bool ce_has_pre_transparent = _has_compositor_effect(RSE::COMPOSITOR_EFFECT_CALLBACK_TYPE_PRE_TRANSPARENT, p_render_data);
@@ -2111,6 +2117,7 @@ void RenderAngeUnified::_render_scene(RenderDataRD *p_render_data, const Color &
 	}
 	const TileLightFeatures tile_lights = _build_unified_lighting_and_shadows(p_render_data, rb_data, is_reflection_probe, p_default_bg_color, quality.sky_reflections ? flat_reflection : Color());
 
+	RENDER_TIMESTAMP("Unified NearVolumetricFog");
 	if (!is_reflection_probe && rb_data.is_valid() && NearVolumetricFog::mode(rb.ptr())) {
 		NearVolumetricFog::Inputs inputs{zbin_light_grid.get_buffer(), zbin_light_grid.get_fog_ubo(),
 			fog_terrain_texture(rb.ptr()), hybrid_gi.get_irradiance_l0_texture(), current_screen_gi.quarter_depth, current_prev_depth_tex};
@@ -2277,6 +2284,7 @@ void RenderAngeUnified::_render_scene(RenderDataRD *p_render_data, const Color &
 	} else {
 		// Primary Unified On-Chip Multi-Subpass Pipeline (with native 5-subpass FloraTileVis fusion when active):
 
+		RENDER_TIMESTAMP(use_flora_tile_vis && !flora_desktop_compute ? "Unified Main5" : "Unified Main");
 		static const bool profile = OS::get_singleton()->get_environment("ANGE_GPU_PASS_PROFILE") == "1";
 		const char *pass_profile = use_flora_tile_vis && !flora_desktop_compute ? "UnifiedMain5" : "UnifiedMain";
 		if (profile) RD::get_singleton()->capture_timestamp(String(pass_profile) + "/begin");
@@ -2579,25 +2587,55 @@ void RenderAngeUnified::_render_scene(RenderDataRD *p_render_data, const Color &
 		} else {
 			target = FramebufferCacheRD::get_singleton()->get_cache(rb->get_internal_texture());
 		}
+		HalfResAirComposite cloud_comp, shaft_comp, fog_comp;
+		const float cloud_gain = inverse_luminance_multiplier * sky_brightness_multiplier;
 		if (screen_clouds) {
-			screen_cloud.render(p_render_data, rb_data->cloud_history, depth, target,
-					inverse_luminance_multiplier * sky_brightness_multiplier, frame);
+			cloud_comp = screen_cloud.compute(p_render_data, rb_data->cloud_history, depth, target, cloud_gain, frame);
 		}
 		if (shafts || local_volumes) {
 			const RID attributes = p_render_data->camera_attributes;
 			const float exposure = attributes.is_valid() ? RSG::camera_attributes->camera_attributes_get_exposure_normalization_factor(attributes) : 1.f;
 			const float gain = inverse_luminance_multiplier * exposure;
 			if (shafts) {
-				world_shafts.render(p_render_data, rb_data->shaft_history, depth, target, gain, frame);
+				shaft_comp = world_shafts.compute(p_render_data, rb_data->shaft_history, depth, target, gain, frame);
 			}
-			if (local_volumes) {
-				local_fog.render(p_render_data, rb_data->local_history, depth, target, gain,
-						frame, zbin_light_grid.get_buffer(), zbin_light_grid.get_fog_ubo(), fog_terrain_texture(rb.ptr()), active_ubo_cpu);
+			const Rect2i fog_rect = zbin_light_grid.get_fog_pixel_rect();
+			if (local_volumes && fog_rect.has_area()) {
+				fog_comp = local_fog.compute(p_render_data, rb_data->local_history, depth, target, gain,
+						frame, zbin_light_grid.get_buffer(), zbin_light_grid.get_fog_ubo(), fog_terrain_texture(rb.ptr()), active_ubo_cpu, fog_rect);
 			}
+		}
+		// Fuse Clouds + Lightning + Shafts + LocalFog composites into ONE TBDR render pass
+		// so the full-resolution RGBA16F scene buffer stays on-chip in GMEM across all blends.
+		if (cloud_comp.valid() || shaft_comp.valid() || fog_comp.valid()) {
+			RENDER_TIMESTAMP("Unified Air FusedComposite");
+			RD *rd = RD::get_singleton();
+			RD::DrawListID draw = rd->draw_list_begin(target, RD::DRAW_DEFAULT_ALL, {}, 1.f, 0, p_render_data->render_region);
+			if (cloud_comp.valid()) {
+				rd->draw_list_bind_render_pipeline(draw, cloud_comp.pipeline);
+				rd->draw_list_bind_uniform_set(draw, cloud_comp.uniform_set, 0);
+				rd->draw_list_draw(draw, false, 1, 3);
+				screen_cloud.draw_bolt_into(draw, p_render_data, depth, target, cloud_gain, frame);
+			}
+			if (shaft_comp.valid()) {
+				rd->draw_list_bind_render_pipeline(draw, shaft_comp.pipeline);
+				rd->draw_list_bind_uniform_set(draw, shaft_comp.uniform_set, 0);
+				rd->draw_list_draw(draw, false, 1, 3);
+			}
+			if (fog_comp.valid()) {
+				if (fog_comp.scissor.has_area() && p_render_data->render_region == Rect2i()) {
+					rd->draw_list_enable_scissor(draw, fog_comp.scissor);
+				}
+				rd->draw_list_bind_render_pipeline(draw, fog_comp.pipeline);
+				rd->draw_list_bind_uniform_set(draw, fog_comp.uniform_set, 0);
+				rd->draw_list_draw(draw, false, 1, 3);
+			}
+			rd->draw_list_end();
 		}
 	}
 
 	// At this point opaque color (including its MSAA resolve) is available to effects and refractive materials.
+	RENDER_TIMESTAMP("Unified PreTransparent & Copies");
 	if (separate_transparents) {
 		if (ce_has_pre_transparent) {
 			_process_compositor_effects(RSE::COMPOSITOR_EFFECT_CALLBACK_TYPE_PRE_TRANSPARENT, p_render_data);
@@ -2624,15 +2662,18 @@ void RenderAngeUnified::_render_scene(RenderDataRD *p_render_data, const Color &
 	transparent_hiz = RID();
 	water_maps = {};
 	if (ultra && separate_transparents && has_alpha && scene_state.used_lake && !is_multiview) {
+		RENDER_TIMESTAMP("Unified WaterFFT & Planar");
 		water_maps = water_fft.render(p_render_data, scene_state.lake_bounds, time);
 	} else if (rb->has_texture(SNAME("ultra_water"), SNAME("spectrum"))) {
 		rb->clear_context(SNAME("ultra_water"));
 	}
 	if (separate_transparents && has_alpha && scene_state.used_linear_hiz && !is_multiview) {
+		RENDER_TIMESTAMP("Unified TransparentHiZ");
 		transparent_hiz = hybrid_gi.prepare_transparent_depth(rb, rb_data->screen_history,
 				rb->get_texture_slice(RB_SCOPE_BUFFERS, RB_TEX_BACK_DEPTH, 0, 0), p_render_data->scene_data->get_cam_projection());
 	}
 	if (separate_transparents) {
+		RENDER_TIMESTAMP("Unified Transparents");
 		if (has_alpha) {
 			RID fb = rb_data->get_single_forward_fb(false, resolve_depth);
 			RD::DrawListID dl = RD::get_singleton()->draw_list_begin(fb, RD::DRAW_DEFAULT_ALL, Vector<Color>(), 1.0f, 0, p_render_data->render_region);
@@ -2643,6 +2684,7 @@ void RenderAngeUnified::_render_scene(RenderDataRD *p_render_data, const Color &
 		}
 	}
 
+	RENDER_TIMESTAMP("Unified MotionVectors & History");
 	if (!is_reflection_probe && (!use_msaa || msaa_gi)) {
 		if (run_taau && !use_raw_color) {
 			copy_effects->copy_to_fb_rect(rb->get_internal_texture(), FramebufferCacheRD::get_singleton()->get_cache(rb_data->ensure_raw_scene_color()), Rect2i(Point2i(), screen_size));
@@ -2751,6 +2793,7 @@ void RenderAngeUnified::_render_scene(RenderDataRD *p_render_data, const Color &
 			_process_compositor_effects(RSE::COMPOSITOR_EFFECT_CALLBACK_TYPE_POST_TRANSPARENT, p_render_data);
 		}
 		if (using_engine_taau && mobile_taau) {
+			RENDER_TIMESTAMP("Unified MobileTAAU");
 			RD::get_singleton()->draw_command_begin_label("Mobile TAAU");
 			mobile_taau->process(rb,
 					p_render_data->scene_data->cam_projection, p_render_data->scene_data->cam_transform,

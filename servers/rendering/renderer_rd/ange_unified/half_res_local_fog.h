@@ -8,7 +8,7 @@ class HalfResLocalFog {
 	Programs *programs = nullptr;
 
 public:
-	void render(const RenderDataRD *data, HalfResAirHistory &history, RID depth, RID framebuffer, float multiplier,
-			uint64_t frame, RID grid, RID volumes, RID terrain, const RendererSceneRenderImplementation::AngeUnifiedParamsUBO &lighting);
+	HalfResAirComposite compute(const RenderDataRD *data, HalfResAirHistory &history, RID depth, RID framebuffer, float multiplier,
+			uint64_t frame, RID grid, RID volumes, RID terrain, const RendererSceneRenderImplementation::AngeUnifiedParamsUBO &lighting, const Rect2i &scissor = Rect2i());
 	~HalfResLocalFog();
 };

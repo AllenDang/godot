@@ -119,10 +119,12 @@ layout(set = 0, binding = 12, std430) readonly buffer Spots {
 	LightData data[];
 }
 spots;
-layout(set = 0, binding = 13) uniform sampler2D local_shadows;
+layout(set = 0, binding = 13) uniform sampler2DShadow local_shadows;
 layout(set = 0, binding = 15) uniform sampler2D blue_noise;
 shared vec4 neighborhood[128];
 #define VOLUME_PCF (v.volume.y >= 64.0)
+#define LFV_OMNI_LIGHTS points.data
+#define LFV_SPOT_LIGHTS spots.data
 #include "../environment/fog_light_shadow_inc.glsl"
 vec3 local_lighting(uint tile, vec3 p, vec3 ray) {
 	vec3 result = vec3(0);
@@ -131,7 +133,11 @@ vec3 local_lighting(uint tile, vec3 p, vec3 ray) {
 	}
 	uint slice = uint(clamp(floor(log2(max(-p.z, 0.05)) * v.zbin.x + v.zbin.y), 0.0, 63.0));
 	uint first = zbin_grid.data[128u + 2u * slice], last = zbin_grid.data[129u + 2u * slice];
-	for (uint word = 0u; word < 4u; ++word) {
+	if (first > last) {
+		return result;
+	}
+	vec2 inv_shadow_sz = 1.0 / vec2(textureSize(local_shadows, 0));
+	for (uint word = first / 32u; word <= min(last / 32u, 3u); ++word) {
 		uint bits = zbin_grid.data[256u + 4u * tile + word];
 		while (bits != 0u) {
 			uint slot = 32u * word + uint(findLSB(bits));
@@ -145,27 +151,33 @@ vec3 local_lighting(uint tile, vec3 p, vec3 ray) {
 				continue;
 			}
 			bool spot = type == 1u;
-			LightData l;
-			if (spot) {
-				l = spots.data[id];
-			} else {
-				l = points.data[id];
-			}
-			vec3 delta = l.position - p;
-			float dist = max(length(delta), 0.05), r = dist * l.inv_radius;
-			if (r >= 1.0) {
+			float vol_e = spot ? spots.data[id].volumetric_fog_energy : points.data[id].volumetric_fog_energy;
+			if (vol_e <= 0.0) {
 				continue;
 			}
-			float attenuation = pow(max(0.0, 1.0 - r * r * r * r), 2.0) * pow(dist, -l.attenuation);
+			vec3 lpos = spot ? spots.data[id].position : points.data[id].position;
+			float linv_r = spot ? spots.data[id].inv_radius : points.data[id].inv_radius;
+			vec3 delta = lpos - p;
+			float d2 = dot(delta, delta);
+			float r2 = d2 * linv_r * linv_r;
+			if (r2 >= 1.0) {
+				continue;
+			}
+			float dist = max(sqrt(d2), 0.05);
+			float fade = 1.0 - r2 * r2;
+			float latt = spot ? spots.data[id].attenuation : points.data[id].attenuation;
+			float attenuation = (fade * fade) * pow(dist, -latt);
 			vec3 dir = delta / dist;
 			if (spot) {
-				float cone = dot(-dir, l.direction);
-				if (cone <= l.cone_angle) {
+				float cone = dot(-dir, spots.data[id].direction);
+				float ca = spots.data[id].cone_angle;
+				if (cone <= ca) {
 					continue;
 				}
-				attenuation *= 1.0 - pow(max((1.0 - cone) / max(1.0 - l.cone_angle, 1e-5), 0.0001), l.cone_attenuation);
+				attenuation *= 1.0 - pow(max((1.0 - cone) / max(1.0 - ca, 1e-5), 0.0001), spots.data[id].cone_attenuation);
 			}
-			result += l.color * (attenuation * l.volumetric_fog_energy * local_shadow(l, spot, p) * fog_dual_hg(dot(ray, dir), v.volume.w));
+			vec3 lcol = spot ? spots.data[id].color : points.data[id].color;
+			result += lcol * (attenuation * vol_e * local_shadow_at(id, spot, p, inv_shadow_sz) * fog_dual_hg(dot(ray, dir), v.volume.w));
 		}
 	}
 	return result;
@@ -223,11 +235,15 @@ void main() {
 		}
 	}
 	source += local_lighting(tile, p, ray);
-	vec3 wind = vec3(v.wind_time.x, 0, v.wind_time.y) * v.wind_time.z;
-	vec3 advected = (world - wind) / 24.0;
-	float noise = 0.7 * textureLod(erosion, advected, 0.0).r + 0.3 * textureLod(erosion, advected * 2.0, 0.0).r;
+	float noisy_density = 0.0;
+	if (density > 0.0) {
+		vec3 wind = vec3(v.wind_time.x, 0, v.wind_time.y) * v.wind_time.z;
+		vec3 advected = (world - wind) / 24.0;
+		float noise = 0.7 * textureLod(erosion, advected, 0.0).r + 0.3 * textureLod(erosion, advected * 2.0, 0.0).r;
+		noisy_density = min(density * mix(0.65, 1.35, noise), 65000.0);
+	}
 	source += 0.006 * texelFetch(weather_probe, ivec2(0), 0).rgb;
-	vec4 sample_value = vec4(min(source * v.settings.x, vec3(65000.0)), min(density * mix(0.65, 1.35, noise), 65000.0));
+	vec4 sample_value = vec4(min(source * v.settings.x, vec3(65000.0)), noisy_density);
 	uint lane = gl_LocalInvocationIndex;
 	neighborhood[lane] = sample_value;
 	barrier();

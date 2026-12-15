@@ -73,6 +73,9 @@ float ridge_height(vec2 world) {
 // An upper bound before subtractive erosion. Empty steps skip all curl taps.
 float base_shape_only(vec3 pos, out Deck deck, out float h, out vec3 coord) {
 	coord = deck_coord(pos, h);
+	// deck.bottom >= 0 and deck.inv_span >= 1/(1-deck.bottom), so h outside (0,1)
+	// can never map into (0,1); reject before weather_tex & terrain fetches.
+	if (p.shell.z <= 0.0 || h <= 0.0 || h >= 1.0) return 0.0;
 	vec4 weather = textureLod(weather_tex, coord.xz / 64.0, 0.0);
 	if (p.ground.w > 0.0) {
 		// Existing authored maps use the original envelope encoding.
@@ -100,16 +103,18 @@ float base_shape_only(vec3 pos, out Deck deck, out float h, out vec3 coord) {
 	vec2 world = (pos.xz + p.eye.xz) * 1000.0;
 	float ridge = ridge_height(world);
 	if (ridge > 0.0) {
-		vec2 wind = p.wind.zw / max(length(p.wind.zw), 0.01);
-		float rise = ridge - ridge_height(world - wind * 320.0);
 		float lift = smoothstep(-550.0, 250.0, ridge - 1000.0 * p.shell.x);
-		deck.bottom += lift * 0.14;
-		deck.coverage = min(1.0, deck.coverage + lift * (0.07 + 0.24 * smoothstep(0.0, 220.0, rise)));
+		if (lift > 0.0) {
+			vec2 wind = p.wind.zw / max(length(p.wind.zw), 0.01);
+			float rise = ridge - ridge_height(world - wind * 320.0);
+			deck.bottom += lift * 0.14;
+			deck.coverage = min(1.0, deck.coverage + lift * (0.07 + 0.24 * smoothstep(0.0, 220.0, rise)));
+		}
 	}
 #endif
 	deck.inv_span = max(deck.inv_span, 1.0 / (1.0 - deck.bottom));
 	h = (h - deck.bottom) * deck.inv_span;
-	if (p.shell.z <= 0.0 || deck.coverage <= 0.0 || h <= 0.0 || h >= 1.0) return 0.0;
+	if (deck.coverage <= 0.0 || h <= 0.0 || h >= 1.0) return 0.0;
 	deck.type = weather.g;
 	deck.gain = (1.0 + 0.65 * weather.a) * p.shell.w;
 	return shape(coord, h, deck);
@@ -143,13 +148,11 @@ float shadow_density(vec3 pos, vec3 offset, Deck deck) {
 	return shape(coord, h, deck);
 }
 
-float shadow_depth(vec3 pos, vec3 light, bool high, Deck deck) {
-	vec3 axis = normalize(cross(light, abs(light.y) > 0.95 ? vec3(1, 0, 0) : vec3(0, 1, 0)));
-	vec3 side = cross(light, axis);
+float shadow_depth_basis(vec3 pos, vec3 light, vec3 basis_axis, vec3 basis_side, bool high, Deck deck) {
 	float stride = p.shell.y * (high ? 0.032 : 0.12);
 	vec3 d = light * stride;
-	axis *= 0.18 * stride;
-	side *= 0.18 * stride;
+	vec3 axis = basis_axis * (0.18 * stride);
+	vec3 side = basis_side * (0.18 * stride);
 	// Midpoints of consecutive intervals with lengths 1, 2, 4, 8, 16.
 	float tau = shadow_density(pos, d * 0.5, deck);
 	tau += 2.0 * shadow_density(pos, (d - axis * 0.74 + side * 0.68) * 2.0, deck);
@@ -162,19 +165,25 @@ float shadow_depth(vec3 pos, vec3 light, bool high, Deck deck) {
 	return tau * (stride * 3.8 * deck.gain);
 }
 
+float shadow_depth(vec3 pos, vec3 light, bool high, Deck deck) {
+	vec3 axis = normalize(cross(light, abs(light.y) > 0.95 ? vec3(1, 0, 0) : vec3(0, 1, 0)));
+	vec3 side = cross(light, axis);
+	return shadow_depth_basis(pos, light, axis, side, high, deck);
+}
+
 float hg(float mu, float g) {
 	float d = 1.0 + g * g - 2.0 * g * mu;
-	return (1.0 - g * g) / (d * sqrt(d));
+	return (1.0 - g * g) * inversesqrt(d) / d;
 }
 
 // Higher orders redistribute some light into the optically thick interior.
 vec4 cloud_orders(float tau) {
-	return exp(-tau * vec4(1.0, 0.45, 0.2025, 0.091125));
+	return exp2(-tau * vec4(1.44269504, 0.64921277, 0.29214575, 0.13146559));
 }
 
 float beer_powder(float rho, float tau) {
 	// Bounded escape factor: preserve exposed rims, deepen recessed edges.
-	return 1.0 - 0.68 * exp(-2.5 * rho) * (1.0 - exp(-tau));
+	return 1.0 - 0.68 * exp2(-3.6067376 * rho) * (1.0 - exp2(-1.44269504 * tau));
 }
 
 vec3 lunar_incident(float altitude, float night) {

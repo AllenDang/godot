@@ -9,16 +9,23 @@ layout(std140, set = 0, binding = 8) uniform CloudView {
 } view;
 
 void camera_ray(vec2 uv, out vec3 eye, out vec3 ray) {
-	vec4 a = view.inv_projection * vec4(uv * 2.0 - 1.0, 1, 1);
-	vec4 b = view.inv_projection * vec4(uv * 2.0 - 1.0, 0.5, 1);
+	vec4 a = view.inv_projection * vec4(uv * 2.0 - 1.0, 1.0, 1.0);
 	vec3 near_point = a.xyz / a.w;
-	vec3 d = normalize(b.xyz / b.w - near_point);
-	eye = view.camera[3].xyz + mat3(view.camera) * (near_point - d * (near_point.z / d.z));
-	ray = mat3(view.camera) * d;
+	if (view.drift.y > 0.5) {
+		eye = view.camera[3].xyz + mat3(view.camera) * vec3(near_point.xy, 0.0);
+		ray = -view.camera[2].xyz;
+	} else {
+		eye = view.camera[3].xyz;
+		ray = mat3(view.camera) * normalize(near_point);
+	}
 }
 
 float scene_distance(vec2 uv, float z, vec3 eye) {
 	if (z <= 0.0) return 80000.0;
 	vec4 q = view.inv_projection * vec4(uv * 2.0 - 1.0, z, 1.0);
-	return min(80000.0, length(mat3(view.camera) * (q.xyz / q.w) + (view.camera[3].xyz - eye)));
+	vec3 v = q.xyz / q.w;
+	if (view.drift.y <= 0.5) {
+		return min(80000.0, length(mat3(view.camera) * v));
+	}
+	return min(80000.0, length(mat3(view.camera) * v + (view.camera[3].xyz - eye)));
 }

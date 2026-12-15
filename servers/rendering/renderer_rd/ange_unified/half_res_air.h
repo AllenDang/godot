@@ -2,6 +2,13 @@
 
 #include "servers/rendering/renderer_rd/storage_rd/render_data_rd.h"
 
+struct HalfResAirComposite {
+	RID pipeline;
+	RID uniform_set;
+	Rect2i scissor;
+	bool valid() const { return pipeline.is_valid() && uniform_set.is_valid(); }
+};
+
 struct HalfResAirHistory {
 	Projection view_projection;
 	Vector3 eye;

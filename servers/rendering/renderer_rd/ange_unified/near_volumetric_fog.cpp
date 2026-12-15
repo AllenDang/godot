@@ -37,11 +37,12 @@ struct NearVolumetricFog::Programs {
 	NearVolumetricInjectShaderRD inject;
 	NearVolumetricAccumShaderRD accum;
 	RID noise;
-	RID inject_version, accum_version, pipeline[3], params, linear, repeat, nearest;
+	RID inject_version, accum_version, pipeline[3], params, linear, repeat, nearest, shadow_linear, shadow_nearest;
 	Programs() {
 		RD *rd = RD::get_singleton();
-		inject.initialize(Vector<String>({ "", "#define QUARTER_SHAFT\n" }));
-		accum.initialize(Vector<String>({ "" }));
+		const String fp16 = rd->has_feature(RD::SUPPORTS_HALF_FLOAT) ? "#define EXPLICIT_FP16\n" : "";
+		inject.initialize(Vector<String>({ fp16, fp16 + "#define QUARTER_SHAFT\n" }));
+		accum.initialize(Vector<String>({ fp16 }));
 		inject_version = inject.version_create();
 		accum_version = accum.version_create();
 		pipeline[0] = rd->compute_pipeline_create(inject.version_get_shader(inject_version, 0));
@@ -54,12 +55,18 @@ struct NearVolumetricFog::Programs {
 		linear = rd->sampler_create(s);
 		s.repeat_u = s.repeat_v = s.repeat_w = RD::SAMPLER_REPEAT_MODE_REPEAT;
 		repeat = rd->sampler_create(s);
+		RD::SamplerState sh;
+		sh.enable_compare = true;
+		sh.compare_op = RD::COMPARE_OP_GREATER;
+		shadow_nearest = rd->sampler_create(sh);
+		sh.min_filter = sh.mag_filter = RD::SAMPLER_FILTER_LINEAR;
+		shadow_linear = rd->sampler_create(sh);
 	}
 	~Programs() {
 		if (noise.is_valid()) RD::get_singleton()->free_rid(noise);
 		inject.version_free(inject_version);
 		accum.version_free(accum_version);
-		for (RID rid : { params, linear, repeat, nearest }) {
+		for (RID rid : { params, linear, repeat, nearest, shadow_linear, shadow_nearest }) {
 			RD::get_singleton()->free_rid(rid);
 		}
 	}
@@ -107,7 +114,8 @@ void NearVolumetricFog::configure(RenderSceneBuffersRD *rb, int requested, bool 
 		f.depth = dense ? ULTRA_DEPTH : DEPTH;
 		f.texture_type = RD::TEXTURE_TYPE_3D;
 		f.format = RD::DATA_FORMAT_R16G16B16A16_SFLOAT;
-		rb->create_texture_from_format(SNAME("near_volumetric"), SNAME("history"), f);
+		rb->create_texture_from_format(SNAME("near_volumetric"), SNAME("history_even"), f);
+		rb->create_texture_from_format(SNAME("near_volumetric"), SNAME("history_odd"), f);
 		rb->create_texture_from_format(SNAME("near_volumetric"), SNAME("integrated"), f);
 	} else {
 		const Size2i size = rb->get_internal_size();
@@ -188,22 +196,24 @@ void NearVolumetricFog::dispatch(RenderDataRD *data, History &history, const Inp
 	uniforms.push_back(sampled(3, p.linear, plate));
 	uniforms.push_back(sampled(14, p.nearest, HemioctCloudCache::weather_probe(data->environment)));
 	const RID target = texture(rb.ptr(), active == 1);
-	uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 4, target));
-	RID history_tex;
+	RID history_prev, history_curr;
 	if (active == 1) {
-		history_tex = rb->get_texture(SNAME("near_volumetric"), shaft_target(frame ^ 1));
-		uniforms.push_back(sampled(6, p.linear, history_tex));
+		uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 4, target));
+		history_prev = rb->get_texture(SNAME("near_volumetric"), shaft_target(frame ^ 1));
+		uniforms.push_back(sampled(6, p.linear, history_prev));
 		uniforms.push_back(sampled(5, p.nearest, sampled_texture(input.quarter_depth.is_valid() ? input.quarter_depth : input.previous_depth, Textures::DEFAULT_RD_TEXTURE_BLACK)));
 	} else {
-		history_tex = rb->get_texture(SNAME("near_volumetric"), SNAME("history"));
-		uniforms.push_back(sampled(5, p.linear, history_tex));
+		history_curr = rb->get_texture(SNAME("near_volumetric"), (frame & 1) ? SNAME("history_odd") : SNAME("history_even"));
+		history_prev = rb->get_texture(SNAME("near_volumetric"), (frame & 1) ? SNAME("history_even") : SNAME("history_odd"));
+		uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 4, history_curr));
+		uniforms.push_back(sampled(5, p.linear, history_prev));
 		uniforms.push_back(sampled(6, p.repeat, HemioctCloudCache::erosion_texture()));
 		uniforms.push_back(sampled(7, p.linear, sampled_texture(input.irradiance, Textures::DEFAULT_RD_TEXTURE_3D_BLACK)));
 		uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 8, input.grid));
 		uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 11, lights->get_omni_light_buffer()));
 		uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 12, lights->get_spot_light_buffer()));
 		RID atlas = data->shadow_atlas.is_valid() ? lights->shadow_atlas_get_texture(data->shadow_atlas) : RID();
-		uniforms.push_back(sampled(13, p.nearest, sampled_texture(atlas, Textures::DEFAULT_RD_TEXTURE_DEPTH)));
+		uniforms.push_back(sampled(13, dense ? p.shadow_linear : p.shadow_nearest, sampled_texture(atlas, Textures::DEFAULT_RD_TEXTURE_DEPTH)));
 		if (dense && !p.noise.is_valid()) p.noise = WorldVolumetricShafts::create_blue_noise();
 		uniforms.push_back(sampled(15, p.nearest, sampled_texture(p.noise, Textures::DEFAULT_RD_TEXTURE_BLACK)));
 	}
@@ -228,7 +238,7 @@ void NearVolumetricFog::dispatch(RenderDataRD *data, History &history, const Inp
 		}
 		RID accum_set = cache->get_cache(p.accum.version_get_shader(p.accum_version, 0), 0,
 				RD::Uniform(RD::UNIFORM_TYPE_UNIFORM_BUFFER, 0, p.params),
-				RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 1, target), RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 2, history_tex));
+				RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 1, target), RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 2, history_curr));
 		list = rd->compute_list_begin();
 		rd->compute_list_bind_compute_pipeline(list, p.pipeline[2]);
 		rd->compute_list_bind_uniform_set(list, accum_set, 0);

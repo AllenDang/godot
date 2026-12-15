@@ -1,34 +1,29 @@
-float local_shadow(LightData l, bool spot, vec3 p) {
-	if (l.shadow_opacity <= 0.0) {
+// Direct SSBO field loads with explicit spot/omni branches avoid copying the 224-byte
+// LightData struct or materializing a 16-float mat4 ternary temporary on mobile GPUs.
+float local_shadow_at(uint id, bool spot, vec3 p, vec2 texel) {
+	float opacity = spot ? LFV_SPOT_LIGHTS[id].shadow_opacity : LFV_OMNI_LIGHTS[id].shadow_opacity;
+	if (opacity <= 0.0) {
 		return 1.0;
 	}
-	vec4 local = l.shadow_matrix * vec4(p, 1);
-	vec4 rect = l.atlas_rect;
+	vec4 rect;
 	vec3 uvz;
 	if (spot) {
+		vec4 local = LFV_SPOT_LIGHTS[id].shadow_matrix * vec4(p, 1.0);
+		rect = LFV_SPOT_LIGHTS[id].atlas_rect;
 		uvz = local.xyz / local.w;
 	} else {
+		vec4 local = LFV_OMNI_LIGHTS[id].shadow_matrix * vec4(p, 1.0);
+		rect = LFV_OMNI_LIGHTS[id].atlas_rect;
 		float dist = length(local.xyz);
 		vec3 n = local.xyz / max(dist, 1e-6);
 		if (n.z >= 0.0) {
-			rect.xy += l.direction.xy;
+			rect.xy += LFV_OMNI_LIGHTS[id].direction.xy;
 		}
-		uvz = vec3(0.5 + 0.5 * n.xy / (1.0 + abs(n.z)), 1.0 - (dist - l.shadow_bias) * l.inv_radius);
+		float bias = LFV_OMNI_LIGHTS[id].shadow_bias;
+		float inv_r = LFV_OMNI_LIGHTS[id].inv_radius;
+		uvz = vec3(0.5 + 0.5 * n.xy / (1.0 + abs(n.z)), 1.0 - (dist - bias) * inv_r);
 	}
-	vec2 uv = rect.xy + uvz.xy * rect.zw;
-#ifdef VOLUME_PCF
-	if (VOLUME_PCF) {
-		// Keep taps inside this light's spot or dual-paraboloid face.
-		vec2 texel = 1.0 / vec2(textureSize(local_shadows, 0));
-		float visible = 0.0;
-		for (int i = 0; i < 4; ++i) {
-			vec2 tap = uv + (vec2(i & 1, i >> 1) - 0.5) * texel;
-			tap = clamp(tap, rect.xy + 0.5 * texel, rect.xy + rect.zw - 0.5 * texel);
-			visible += 0.25 * step(textureLod(local_shadows, tap, 0.0).r, uvz.z + 0.0001);
-		}
-		return mix(1.0, visible, l.shadow_opacity);
-	}
-#endif
-	float depth = textureLod(local_shadows, uv, 0.0).r;
-	return mix(1.0, step(depth, uvz.z + 0.0001), l.shadow_opacity);
+	vec2 uv = clamp(rect.xy + uvz.xy * rect.zw, rect.xy + 0.5 * texel, rect.xy + rect.zw - 0.5 * texel);
+	float visible = textureLod(local_shadows, vec3(uv, uvz.z + 0.0001), 0.0);
+	return mix(1.0, visible, opacity);
 }

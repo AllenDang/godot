@@ -52,6 +52,12 @@ float mountain_light(vec3 world, vec3 sun, float jitter) {
 void main() {
 	ivec2 id = ivec2(gl_GlobalInvocationID.xy);
 	if (any(greaterThanEqual(id, imageSize(radiance)))) return;
+	vec3 sun = mat3(view.camera) * LFV_SUN.direction;
+	if (LFV_SUN.energy <= 0.001 || shaft.medium.x <= 0.001 || sun.y <= -0.04) {
+		imageStore(radiance, id, vec4(0.0, 0.0, 0.0, 1.0));
+		imageStore(distances, id, vec4(0.0));
+		return;
+	}
 	ivec2 size = textureSize(depth_tex,0);
 	ivec2 px = min(4*id + 1, size-1);
 	float depth = texelFetch(depth_tex,px,0).r;
@@ -69,7 +75,6 @@ void main() {
 	vec3 eye, ray;
 	camera_ray(uv, eye, ray);
 	float scene = scene_distance(uv, depth, eye);
-	vec3 sun = mat3(view.camera) * LFV_SUN.direction;
 	float mu = dot(ray, sun);
 	float phase = 0.7 * fog_dual_hg(mu, 0.81) + 0.3 * fog_dual_hg(mu, -0.48);
 	// Keep the forward lobe finite at the sun disk. The sky and AP

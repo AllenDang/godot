@@ -4,6 +4,7 @@
 #VERSION_DEFINES
 
 #define CLOUD_TERRAIN
+#include "../half_inc.glsl"
 #include "../cloud_density_inc.glsl"
 #include "../cloud_weather_inc.glsl"
 #include "../environment/unified_air_transport_inc.glsl"
@@ -101,18 +102,28 @@ void main() {
 	if (ground.x > 0.0 && ground.y >= ground.x) stop = min(stop, ground.x);
 	float start = max(0.0005, outer.x);
 	if (inner.x <= start && inner.y > start) start = inner.y;
+	bool has_clouds = (stop > start && p.shell.z * p.shell.w > 0.0);
+	bool has_virga = (p.rain_virga_params.x > 0.0 && p.shell.z * p.shell.w > 0.0);
+	if (!has_clouds && !has_virga) {
+		imageStore(radiance, id, vec4(0.0, 0.0, 0.0, 1.0));
+		imageStore(distances, id, vec4(scene, 0.0, uv));
+		return;
+	}
 	vec3 L = vec3(0);
 	float T = 1.0, moment = 0.0;
 	Discharge bolt = cloud_discharge();
 	float seed = fract(52.982 * fract(dot(vec2(id) + 5.588238 * view.settings.w, vec2(0.06711056,0.00583715))));
-	if (stop > start && p.shell.z * p.shell.w > 0.0) {
+	if (has_clouds) {
 		float solar = smoothstep(-0.065, -0.026, p.sun.y);
 		float mid = p.shell.x + p.shell.y * 0.5;
 		vec3 sun = incident(p.sun, mid) * solar;
 		vec3 moon = lunar_incident(mid, 1.0 - solar);
 		vec3 light = dot(sun,sun) >= dot(moon,moon) ? p.sun.xyz : p.moon.xyz;
+		vec3 l_axis = normalize(cross(light, abs(light.y) > 0.95 ? vec3(1, 0, 0) : vec3(0, 1, 0)));
+		vec3 l_side = cross(light, l_axis);
 		vec3 ambient = cloud_ambient(ray);
-		vec4 phase_s = scattering(dot(ray,p.sun.xyz)), phase_m = scattering(dot(ray,p.moon.xyz));
+		hvec4 phase_s = hvec4(scattering(dot(ray,p.sun.xyz))), phase_m = hvec4(scattering(dot(ray,p.moon.xyz)));
+		hvec3 h_sun = hvec3(sun), h_moon = hvec3(moon);
 		vec3 bounce = p.ground.rgb * (ambient + (sun + moon) * max(0.0, light.y) / PI) * 0.48;
 		bool high = view.settings.z >= 2.0;
 		bool ultra = view.settings.z >= 3.0;
@@ -148,15 +159,15 @@ void main() {
 					if (start - boundary >= 0.30) boundary = -1.0;
 					continue;
 				}
-				float tau = shadow_depth(pos, light, ultra || (high && start - boundary < 0.14), deck);
-				vec4 beer = cloud_orders(tau);
-				float powder = beer_powder(rho, tau);
-				vec3 multi = (sun * dot(phase_s, beer) + moon * dot(phase_m, beer)) * powder;
-				vec3 source = cloud_diffuse(ambient, bounce, h) + multi;
+				float tau = shadow_depth_basis(pos, light, l_axis, l_side, ultra || (high && start - boundary < 0.14), deck);
+				hvec4 beer = hvec4(cloud_orders(tau));
+				half powder = half(beer_powder(rho, tau));
+				hvec3 multi = (h_sun * dot(phase_s, beer) + h_moon * dot(phase_m, beer)) * powder;
+				vec3 source = cloud_diffuse(ambient, bounce, h) + vec3(multi);
 				source *= 1.0 - 0.42 * deck.rain * (1.0-h);
-				source = storm_scatter(source, bolt, pos, powder, rho, h);
+				source = storm_scatter(source, bolt, pos, float(powder), rho, h);
 				float fade = smoothstep(0.0,ds,scene*0.001-t);
-				float w = T * (1.0 - exp(-3.8*rho*ds*fade));
+				float w = T * (1.0 - exp2(-5.482241 * rho * ds * fade));
 				L += w * source;
 				moment += w*t;
 				T -= w;
@@ -166,7 +177,7 @@ void main() {
 			start = inner.y;
 		}
 	}
-	if (p.rain_virga_params.x > 0.0 && p.shell.z * p.shell.w > 0.0) {
+	if (has_virga) {
 		virga(eye * 0.001, ray, scene * 0.001, seed, bolt, L, T, moment);
 	}
 	float mean_m = 1000.0 * moment / max(1.0-T,1e-6);

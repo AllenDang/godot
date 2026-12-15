@@ -17,7 +17,7 @@ struct ScreenVolumetricCloud::Programs : HalfRes::HalfResAir<ScreenVolumetricClo
 		if (ribbon_version.is_valid()) ribbon.version_free(ribbon_version);
 	}
 
-	void draw_bolt(const RenderDataRD *data, RID depth, RID target, float gain, uint64_t frame, RID probe) {
+	void draw_bolt_into(RD::DrawListID draw, const RenderDataRD *data, RID depth, RID target, float gain, uint64_t frame, RID probe) {
 		if (ribbon_version.is_null()) {
 			ribbon.initialize(Vector<String>({ "" }));
 			ribbon_version = ribbon.version_create();
@@ -53,12 +53,10 @@ struct ScreenVolumetricCloud::Programs : HalfRes::HalfResAir<ScreenVolumetricClo
 		RendererRD::MaterialStorage::store_camera(data->scene_data->get_cam_projection() * Projection(camera.affine_inverse()), push.view_projection);
 		for (int i = 0; i < 3; ++i) push.eye_gain[i] = camera.origin[i];
 		push.eye_gain[3] = gain;
-		auto draw = rd->draw_list_begin(target, RD::DRAW_DEFAULT_ALL, {}, 1.f, 0, data->render_region);
 		rd->draw_list_bind_render_pipeline(draw, pipeline);
 		rd->draw_list_bind_uniform_set(draw, set, 0);
 		rd->draw_list_set_push_constant(draw, &push, sizeof(push));
 		rd->draw_list_draw(draw, false, 1, 128 * 6);
-		rd->draw_list_end();
 	}
 };
 
@@ -66,7 +64,7 @@ ScreenVolumetricCloud::~ScreenVolumetricCloud() {
 	if (programs) memdelete(programs);
 }
 
-void ScreenVolumetricCloud::render(const RenderDataRD *data, History &history, RID depth, RID framebuffer, float multiplier, uint64_t frame) {
+HalfResAirComposite ScreenVolumetricCloud::compute(const RenderDataRD *data, History &history, RID depth, RID framebuffer, float multiplier, uint64_t frame) {
 	if (!programs) programs = memnew(Programs);
 	const auto &field = HemioctCloudCache::field(data->environment);
 	const auto cfg = RendererEnvironmentStorage::get_singleton()->environment_get_cloud_plate(data->environment);
@@ -87,8 +85,14 @@ void ScreenVolumetricCloud::render(const RenderDataRD *data, History &history, R
 			sampled(13, field.clamp, maps.horizon.is_valid() ? maps.horizon : field.weather));
 	};
 	if (field.reset_history) history.environment = RID();
-	programs->render(data, history, depth, framebuffer, multiplier, frame, SNAME("screen_cloud"),
+	return programs->compute(data, history, depth, framebuffer, multiplier, frame, SNAME("screen_cloud"),
 			"ScreenVolumetricCloud/begin", "ScreenVolumetricCloud/end", Vector2(field.drift.x, field.drift.y),
 			spectral, ap->get_parameters().x, int(cfg.wind.w), &maps.relief, sizeof(maps.relief), bind);
-	if (field.flashing) programs->draw_bolt(data, depth, framebuffer, multiplier, frame, field.probe);
+}
+
+void ScreenVolumetricCloud::draw_bolt_into(RD::DrawListID draw, const RenderDataRD *data, RID depth, RID target, float gain, uint64_t frame) {
+	const auto &field = HemioctCloudCache::field(data->environment);
+	if (field.flashing && programs) {
+		programs->draw_bolt_into(draw, data, depth, target, gain, frame, field.probe);
+	}
 }

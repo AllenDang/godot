@@ -69,6 +69,7 @@ private:
 	LocalVector<Rect2i> last_fog_tiles;
 	uint32_t last_fog_prefix[64] = {};
 	uint32_t fog_cols = 0, fog_rows = 0;
+	Rect2i fog_pixel_rect;
 	LocalVector<uint32_t> fog_masks;
 	RID fog_ubo;
 	RID storage_buffer;
@@ -102,6 +103,7 @@ public:
 
 	RID get_fog_ubo() const { return fog_ubo; }
 	uint32_t get_fog_count() const { return fog_entries.size(); }
+	Rect2i get_fog_pixel_rect() const { return fog_pixel_rect; }
 	_FORCE_INLINE_ RID get_buffer() const { return storage_buffer; }
 };
 

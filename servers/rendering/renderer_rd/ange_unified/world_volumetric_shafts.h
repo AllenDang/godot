@@ -8,6 +8,6 @@ class WorldVolumetricShafts {
 
 public:
 	static RID create_blue_noise();
-	void render(const RenderDataRD *data, HalfResAirHistory &history, RID depth, RID framebuffer, float multiplier, uint64_t frame);
+	HalfResAirComposite compute(const RenderDataRD *data, HalfResAirHistory &history, RID depth, RID framebuffer, float multiplier, uint64_t frame);
 	~WorldVolumetricShafts();
 };

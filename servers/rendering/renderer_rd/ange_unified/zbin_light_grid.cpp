@@ -160,6 +160,23 @@ void ZBinLightGrid::build_fog(const PagedArray<RID> &p_visible, const Projection
 		rd->buffer_update(storage_buffer, prefix_offset, sizeof(prefix), prefix);
 		memcpy(last_fog_prefix, prefix, sizeof(prefix));
 	}
+	fog_pixel_rect = Rect2i();
+	if (!fog_entries.is_empty()) {
+		int min_x = p_cols, min_y = p_rows, max_x = 0, max_y = 0;
+		for (const FogEntry &entry : fog_entries) {
+			min_x = MIN(min_x, entry.tiles.position.x);
+			min_y = MIN(min_y, entry.tiles.position.y);
+			max_x = MAX(max_x, entry.tiles.get_end().x);
+			max_y = MAX(max_y, entry.tiles.get_end().y);
+		}
+		if (max_x > min_x && max_y > min_y) {
+			int px0 = CLAMP(min_x * int(ANGE_ZBIN_TILE_SIZE) - 4, 0, p_size.x);
+			int py0 = CLAMP(min_y * int(ANGE_ZBIN_TILE_SIZE) - 4, 0, p_size.y);
+			int px1 = CLAMP(max_x * int(ANGE_ZBIN_TILE_SIZE) + 4, 0, p_size.x);
+			int py1 = CLAMP(max_y * int(ANGE_ZBIN_TILE_SIZE) + 4, 0, p_size.y);
+			fog_pixel_rect = Rect2i(px0, py0, MAX(0, px1 - px0), MAX(0, py1 - py0));
+		}
+	}
 	if (!changed) return;
 	const uint32_t stride = p_cols * 2;
 	uint32_t first_row = p_rows, end_row = 0;

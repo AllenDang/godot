@@ -8,6 +8,7 @@
 #include "servers/rendering/renderer_rd/storage_rd/render_scene_buffers_rd.h"
 #include "servers/rendering/renderer_rd/storage_rd/render_scene_data_rd.h"
 #include "servers/rendering/renderer_rd/uniform_set_cache_rd.h"
+#include "servers/rendering/rendering_server_globals.h"
 
 namespace HalfRes {
 struct AirView {
@@ -31,8 +32,9 @@ struct HalfResAir {
 
 	HalfResAir() {
 		RD *rd = RD::get_singleton();
-		march.initialize(Vector<String>({ "" }));
-		temporal.initialize(Vector<String>({ Scale == 4 ? "#define WORLD_SHAFTS\n" : "" }));
+		const String fp16 = rd->has_feature(RD::SUPPORTS_HALF_FLOAT) ? "#define EXPLICIT_FP16\n" : "";
+		march.initialize(Vector<String>({ fp16 }));
+		temporal.initialize(Vector<String>({ fp16 + (Scale == 4 ? "#define WORLD_SHAFTS\n" : "") }));
 		composite.initialize(Vector<String>({ Clouds ? "#define NATIVE_CLOUD\n" : (Scale == 4 ? "#define WORLD_SHAFTS\n" : "") }));
 		march_version = march.version_create();
 		temporal_version = temporal.version_create();
@@ -68,7 +70,7 @@ struct HalfResAir {
 	}
 
 	template <typename Bind>
-	void render(const RenderDataRD *data, HalfResAirHistory &history, RID depth, RID framebuffer,
+	HalfResAirComposite compute(const RenderDataRD *data, HalfResAirHistory &history, RID depth, RID framebuffer,
 			float multiplier, uint64_t frame, StringName scope, const char *begin_label, const char *end_label,
 			Vector2 wind, Vector4 spectral, float ap_ready, int quality, const void *push, uint32_t push_bytes, Bind bind) {
 		auto &p = *this;
@@ -102,6 +104,7 @@ struct HalfResAir {
 			float delta = wind[i] - history.wind[i];
 			view.drift[i * 2] = (delta - 128.f * Math::round(delta / 128.f)) * 1000.f;
 		}
+		view.drift[1] = projection.is_orthogonal() ? 1.0f : 0.0f;
 		view.drift[3] = history.environment == data->environment && history.frame + 1 == frame;
 		if (Clouds) {
 			const Vector3 forward = -camera.basis.get_column(2);
@@ -151,15 +154,14 @@ struct HalfResAir {
 			rd->compute_list_dispatch_threads(list, extent.x, extent.y, 1);
 			rd->compute_list_end();
 		};
+		const String ts_tag = Clouds ? String("Unified Cloud") : (Scale == 4 ? String("Unified Shaft") : String("Unified LocalFog"));
+		RENDER_TIMESTAMP(ts_tag + " March");
 		dispatch(p.march_pipe, march_set, size, push, push_bytes);
+		RENDER_TIMESTAMP(ts_tag + " Reproject");
 		dispatch(p.temporal_pipe, temporal_set, history_size, nullptr, 0);
-		auto draw = rd->draw_list_begin(framebuffer, RD::DRAW_DEFAULT_ALL, {}, 1.f, 0, data->render_region);
-		rd->draw_list_bind_render_pipeline(draw, pipe);
-		rd->draw_list_bind_uniform_set(draw, composite_set, 0);
-		rd->draw_list_draw(draw, false, 1, 3);
-		rd->draw_list_end();
 		if (profile) rd->capture_timestamp(end_label);
 		history = { projection * Projection(camera.affine_inverse()), camera.origin, wind, data->environment, frame, MIN(4, int(view.previous_eye[3]) + 1) };
+		return { pipe, composite_set, Rect2i() };
 	}
 };
 } // namespace HalfRes
