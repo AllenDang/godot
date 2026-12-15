@@ -586,7 +586,7 @@ void RealtimeHybridGI::update_world_and_screen_probes(
 				p_rb->create_texture(ctx, p_name, p_format, usage, RD::TEXTURE_SAMPLES_1, half, 1, p_levels);
 			};
 			if (use_guide) {
-				allocate(surface_guide, RD::DATA_FORMAT_R32G32B32A32_SFLOAT, levels);
+				allocate(surface_guide, RD::DATA_FORMAT_R32G32_UINT, levels);
 			}
 			if (radiance) {
 				allocate(colors, RD::DATA_FORMAT_R16G16B16A16_SFLOAT, levels);

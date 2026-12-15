@@ -104,9 +104,11 @@ protected:
 		RID index_buffer;
 		RID array;
 		RID sampler;
+		RID sampler_linear;
 	} blit;
 
 	HashMap<RID, RID> render_target_descriptors;
+	HashMap<RID, RID> render_target_linear_descriptors;
 
 	double time = 0.0;
 	double delta = 0.0;

@@ -31,7 +31,7 @@ shared uvec2 s_col[17 * 17];
 #endif
 #endif
 #ifdef FUSED_GUIDE
-layout(set = 0, binding = 7, rgba32f) uniform writeonly image2D dst_guide;
+layout(set = 0, binding = 7, rg32ui) uniform writeonly uimage2D dst_guide;
 shared float s_d4[100];
 #endif
 layout(push_constant, std430) uniform PyramidPush {
@@ -294,7 +294,7 @@ void main() {
 		return;
 	}
 	if (z0 >= SKY_DEPTH) {
-		imageStore(dst_guide, p, vec4(0.0, 0.0, 0.0, z0));
+		imageStore(dst_guide, p, uvec4(0u, floatBitsToUint(z0), 0u, 0u));
 		return;
 	}
 	ivec2 hi = size - 1;
@@ -333,7 +333,7 @@ void main() {
 	} else {
 		res = p23 == 0.0 ? vec3(0.0, 0.0, 1.0) : normalize(-center);
 	}
-	imageStore(dst_guide, p, vec4(res, z0));
+	imageStore(dst_guide, p, uvec4(pack_surface_guide(res, z0), 0u, 0u));
 #elif !defined(FUSED_2MIP)
 	ivec2 p = ivec2(gl_GlobalInvocationID.xy);
 	if (any(greaterThanEqual(p, size))) {

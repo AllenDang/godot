@@ -635,7 +635,12 @@ void main() {
 #else
 	{
 #endif
-		color *= texture(sampler2D(color_texture, texture_sampler), uv);
+		vec4 tex_color = texture(sampler2D(color_texture, texture_sampler), uv);
+		if (bool(params.batch_flags & BATCH_FLAGS_CONVERT_LINEAR_TO_SRGB)) {
+			vec3 c = max(tex_color.rgb, vec3(0.0));
+			tex_color.rgb = mix(c * 12.92, 1.055 * pow(c, vec3(1.0 / 2.4)) - 0.055, step(vec3(0.0031308), c));
+		}
+		color *= tex_color;
 	}
 
 	uint light_count = read_draw_data_flags & 15u; //max 15 lights

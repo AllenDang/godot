@@ -53,6 +53,8 @@ struct alignas(16) VoxelLight {
 	float shape[4];
 };
 static_assert(sizeof(VoxelParams) == 64 && sizeof(VoxelLight) == 80);
+constexpr uint32_t VOXEL_BRICKS_BYTES = 64 * sizeof(uint32_t);
+constexpr uint32_t VOXEL_PARAMS_TOTAL_BYTES = sizeof(VoxelParams) + VOXEL_BRICKS_BYTES;
 } // namespace
 
 void WorldVoxelGI::allocate_volume(Volume &r_volume) {
@@ -60,7 +62,8 @@ void WorldVoxelGI::allocate_volume(Volume &r_volume) {
 	r_volume.geometry = rd->storage_buffer_create(GEOMETRY_BYTES);
 	rd->buffer_clear(r_volume.geometry, 0, GEOMETRY_BYTES);
 	r_volume.geometry_dirty = false;
-	r_volume.params = rd->uniform_buffer_create(sizeof(VoxelParams));
+	r_volume.params = rd->uniform_buffer_create(VOXEL_PARAMS_TOTAL_BYTES);
+	rd->buffer_clear(r_volume.params, 0, VOXEL_PARAMS_TOTAL_BYTES);
 	RD::TextureFormat tf;
 	tf.texture_type = RD::TEXTURE_TYPE_3D;
 	tf.format = RD::DATA_FORMAT_R16G16B16A16_SFLOAT;
@@ -414,6 +417,9 @@ void WorldVoxelGI::integrate(uint64_t p_frame) {
 	};
 	RID light_set;
 	if (next_group_z == 0) {
+		// Mirror the 256-byte occupied-brick bitmask into the VoxelParams UBO once per capture
+		// so fragment world-reflection raymarching reads brick occupancy from constant RAM.
+		rd->buffer_copy(volume.geometry, volume.params, CELL_COUNT * sizeof(uint32_t), sizeof(VoxelParams), VOXEL_BRICKS_BYTES);
 		if (volume.light_set.is_null() || !rd->uniform_set_is_valid(volume.light_set)) {
 			volume.light_set = cache->get_cache(light_shader.version_get_shader(light_version, 0), 0, cells, grid,
 					RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 2, lights), RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 3, lit_faces));

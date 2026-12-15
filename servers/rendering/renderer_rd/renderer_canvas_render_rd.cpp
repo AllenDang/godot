@@ -3344,6 +3344,10 @@ void RendererCanvasRenderRD::_prepare_batch_texture_info(RID p_texture, TextureS
 		p_info->flags |= BATCH_FLAGS_DEFAULT_NORMAL_MAP_USED;
 	}
 
+	if (!p_state.linear_colors() && RendererRD::TextureStorage::get_singleton()->texture_is_hdr_render_target(p_texture)) {
+		p_info->flags |= BATCH_FLAGS_CONVERT_LINEAR_TO_SRGB;
+	}
+
 	uint8_t a = uint8_t(CLAMP(info.specular_color.a * 255.0, 0.0, 255.0));
 	uint8_t b = uint8_t(CLAMP(info.specular_color.b * 255.0, 0.0, 255.0));
 	uint8_t g = uint8_t(CLAMP(info.specular_color.g * 255.0, 0.0, 255.0));

@@ -7,7 +7,7 @@
 #include "gi_screen_common_inc.glsl"
 
 layout(local_size_x = 16, local_size_y = 8) in;
-layout(rgba32f, set = 0, binding = 0) uniform writeonly image2D guide;
+layout(rg32ui, set = 0, binding = 0) uniform writeonly uimage2D guide;
 layout(set = 0, binding = 1) uniform sampler2D depth_level;
 
 void main() {
@@ -18,7 +18,7 @@ void main() {
 	}
 	float z = texelFetch(depth_level, p, 0).r;
 	if (z >= SKY_DEPTH) {
-		imageStore(guide, p, vec4(0.0, 0.0, 0.0, z));
+		imageStore(guide, p, uvec4(0u, floatBitsToUint(z), 0u, 0u));
 		return;
 	}
 	ivec2 hi = size - 1;
@@ -61,5 +61,5 @@ void main() {
 	} else {
 		res = p23 == 0.0 ? vec3(0.0, 0.0, 1.0) : normalize(-center);
 	}
-	imageStore(guide, p, vec4(res, z));
+	imageStore(guide, p, uvec4(pack_surface_guide(res, z), 0u, 0u));
 }

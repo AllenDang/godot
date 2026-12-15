@@ -46,6 +46,7 @@ layout(set = 0, binding = 1, std140) uniform VoxelParams {
 	vec4 sun_direction;
 	vec4 sun_power; // rgb directional irradiance, w camera emission exposure
 	uvec4 counts; // local light count, primary sun cull mask
+	uvec4 bricks[16]; // 2048-brick occupancy bitmask mirrored from VOXEL_BRICKS into constant RAM
 }
 voxel_params;
 #endif
@@ -101,7 +102,7 @@ ivec3 voxel_face_texel(ivec3 cell, int face) {
 	return cell + ivec3((face % 3) * VOXEL_SIZE.x, (face / 3) * VOXEL_SIZE.y, 0);
 }
 
-#ifndef MODE_VOXEL_CAPTURE
+#if !defined(MODE_VOXEL_CAPTURE) && !defined(ANGE_VOXEL_CLEAR)
 vec3 decode_normal_raw(uint packed, int face) {
 	vec3 n = vec3((face & 1) == 0 ? 1.0 : -1.0, (float((packed >> 16u) & 15u) - 7.0) * (1.0 / 7.0), (float((packed >> 20u) & 15u) - 7.0) * (1.0 / 7.0));
 	return face < 2 ? n : (face < 4 ? n.zxy : n.yzx);
@@ -140,7 +141,7 @@ bool trace_voxels_mat(vec3 start, vec3 direction, float max_t, out ivec3 cell, o
 	hit_denom = 0.0;
 	hit_mat = uvec2(0u);
 	hit_coverage = 0u;
-#ifndef ANGE_LDS_BRICKS
+#if !defined(ANGE_LDS_BRICKS) && defined(ANGE_PROBE_BRICK_FIRST)
 	int cached_bword = -1;
 	uint cached_bits = 0u;
 #endif
@@ -193,12 +194,11 @@ bool trace_voxels_mat(vec3 start, vec3 direction, float max_t, out ivec3 cell, o
 		uint mask = voxel_faces(coverage);
 #else
 		int brick = voxel_brick_index(cell);
-		int bword = brick >> 5;
-		if (bword != cached_bword) {
-			cached_bword = bword;
-			cached_bits = voxels.words[VOXEL_BRICKS + bword];
-		}
-		if ((cached_bits & (1u << (brick & 31))) == 0u) {
+		uint bword = uint(brick >> 5);
+		uvec4 bw = voxel_params.bricks[bword >> 2u];
+		uint blane = bword & 3u;
+		uint bbits = (blane < 2u) ? ((blane == 0u) ? bw.x : bw.y) : ((blane == 2u) ? bw.z : bw.w);
+		if ((bbits & (1u << (brick & 31))) == 0u) {
 #ifdef ANGE_SAMPLE_WORLD_REFLECTION
 			in_receiver_shell = false;
 #endif

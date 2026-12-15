@@ -22,7 +22,11 @@ layout(rgba8_snorm, set = 0, binding = 3) uniform writeonly image2D dst_bent;
 #endif
 
 #ifdef USE_DEPTH_GUIDE
-layout(set = 0, binding = 5) uniform sampler2D surface_guide;
+layout(set = 0, binding = 5) uniform usampler2D surface_guide;
+
+hvec3 unpack_guide_normal_h(uint packed_n) {
+	return hvec3(uvec3(packed_n & 1023u, (packed_n >> 10u) & 1023u, (packed_n >> 20u) & 1023u)) * half(2.0 / 1022.0) - half(1.0);
+}
 #endif
 
 const float PI = 3.14159265359;
@@ -146,8 +150,8 @@ void main() {
 		return;
 	}
 #ifdef USE_DEPTH_GUIDE
-	vec4 guide = texelFetch(surface_guide, p, 0);
-	float depth = guide.w;
+	uvec2 guide = texelFetch(surface_guide, p, 0).xy;
+	float depth = uintBitsToFloat(guide.y);
 #else
 	float depth = texelFetch(linear_depth, p, 0).r;
 #endif
@@ -163,7 +167,7 @@ void main() {
 	vec2 uv = (vec2(p) + 0.5) / vec2(size);
 	vec3 center = view_position_mip(p, 0, depth);
 #ifdef USE_DEPTH_GUIDE
-	hvec3 normal = hvec3(guide.xyz);
+	hvec3 normal = unpack_guide_normal_h(guide.x);
 #else
 	hvec3 normal = hvec3(depth_normal(linear_depth, p, 0, center));
 #endif
@@ -300,7 +304,7 @@ void main() {
 #ifndef AO_ONLY
 				if (new_bits != 0u && params.feedback_gain > 0.0) {
 #ifdef USE_DEPTH_GUIDE
-					hvec3 hit_n = hvec3(texelFetch(surface_guide, q, lod).xyz);
+					hvec3 hit_n = unpack_guide_normal_h(texelFetch(surface_guide, q, lod).x);
 #else
 					hvec3 hit_n = hvec3(depth_normal(linear_depth, q, lod, hit));
 #endif

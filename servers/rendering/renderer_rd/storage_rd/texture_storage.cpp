@@ -1895,6 +1895,41 @@ Ref<Image> TextureStorage::texture_2d_get(RID p_texture) const {
 	Texture *tex = texture_owner.get_or_null(p_texture);
 	ERR_FAIL_NULL_V(tex, Ref<Image>());
 
+	if (tex->is_render_target && tex->render_target != nullptr && tex->render_target->passthrough_rt.is_valid()) {
+		RenderTarget *src_rt = render_target_owner.get_or_null(tex->render_target->passthrough_rt);
+		if (src_rt && src_rt->texture.is_valid() && src_rt->texture != p_texture) {
+			Ref<Image> img = texture_2d_get(src_rt->texture);
+			if (img.is_valid()) {
+				if (tex->width > 0 && tex->height > 0 &&
+						(img->get_width() != tex->width || img->get_height() != tex->height)) {
+					img->resize(tex->width, tex->height, Image::INTERPOLATE_BILINEAR);
+				}
+				if (src_rt->use_hdr && !tex->render_target->use_hdr) {
+					const int w = img->get_width();
+					const int h = img->get_height();
+					Ref<Image> srgb_img = Image::create_empty(w, h, false, tex->format);
+					auto to_srgb = [](float v) -> float {
+						if (!(v > 0.0f)) {
+							return 0.0f;
+						}
+						if (v >= 1.0f) {
+							return 1.0f;
+						}
+						return v <= 0.0031308f ? v * 12.92f : 1.055f * Math::pow(v, 1.0f / 2.4f) - 0.055f;
+					};
+					for (int y = 0; y < h; y++) {
+						for (int x = 0; x < w; x++) {
+							Color c = img->get_pixel(x, y);
+							srgb_img->set_pixel(x, y, Color(to_srgb(c.r), to_srgb(c.g), to_srgb(c.b), 1.0f));
+						}
+					}
+					return srgb_img;
+				}
+			}
+			return img;
+		}
+	}
+
 #ifdef TOOLS_ENABLED
 	if (tex->image_cache_2d.is_valid() && !tex->is_render_target) {
 		return tex->image_cache_2d;
@@ -4326,6 +4361,7 @@ void TextureStorage::_clear_render_target(RenderTarget *rt) {
 
 	rt->color = RID();
 	rt->color_multisample = RID();
+	rt->passthrough_rt = RID();
 	if (rt->texture.is_valid()) {
 		Texture *tex = get_texture(rt->texture);
 		tex->render_target = nullptr;
@@ -4696,6 +4732,42 @@ void TextureStorage::render_target_set_as_unused(RID p_render_target) {
 	RenderTarget *rt = render_target_owner.get_or_null(p_render_target);
 	ERR_FAIL_NULL(rt);
 	rt->was_used = false;
+	rt->passthrough_rt = RID();
+}
+
+void TextureStorage::render_target_mark_used(RID p_render_target) {
+	RenderTarget *rt = render_target_owner.get_or_null(p_render_target);
+	ERR_FAIL_NULL(rt);
+	rt->was_used = true;
+}
+
+void TextureStorage::render_target_set_passthrough(RID p_render_target, RID p_source_render_target) {
+	RenderTarget *rt = render_target_owner.get_or_null(p_render_target);
+	ERR_FAIL_NULL(rt);
+	rt->passthrough_rt = p_source_render_target;
+}
+
+RID TextureStorage::texture_get_render_target_texture(RID p_texture) const {
+	Texture *tex = texture_owner.get_or_null(p_texture);
+	int guard = 0;
+	while (tex && tex->proxy_to.is_valid() && guard++ < 8) {
+		p_texture = tex->proxy_to;
+		tex = texture_owner.get_or_null(p_texture);
+	}
+	if (tex && tex->is_render_target && tex->render_target != nullptr) {
+		return p_texture;
+	}
+	return RID();
+}
+
+bool TextureStorage::texture_is_hdr_render_target(RID p_texture) const {
+	Texture *tex = texture_owner.get_or_null(p_texture);
+	int guard = 0;
+	while (tex && tex->proxy_to.is_valid() && guard++ < 8) {
+		p_texture = tex->proxy_to;
+		tex = texture_owner.get_or_null(p_texture);
+	}
+	return tex && tex->is_render_target && tex->render_target != nullptr && tex->render_target->use_hdr;
 }
 
 void TextureStorage::render_target_set_msaa(RID p_render_target, RSE::ViewportMSAA p_msaa) {

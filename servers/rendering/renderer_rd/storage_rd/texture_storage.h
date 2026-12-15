@@ -486,6 +486,7 @@ private:
 
 		//texture generated for this owner (nor RD).
 		RID texture;
+		RID passthrough_rt;
 		bool was_used;
 
 		//clear request
@@ -860,6 +861,10 @@ public:
 	virtual bool render_target_get_direct_to_screen(RID p_render_target) const override;
 	virtual bool render_target_was_used(RID p_render_target) const override;
 	virtual void render_target_set_as_unused(RID p_render_target) override;
+	virtual void render_target_mark_used(RID p_render_target) override;
+	virtual void render_target_set_passthrough(RID p_render_target, RID p_source_render_target) override;
+	virtual RID texture_get_render_target_texture(RID p_texture) const override;
+	bool texture_is_hdr_render_target(RID p_texture) const;
 	virtual void render_target_set_msaa(RID p_render_target, RSE::ViewportMSAA p_msaa) override;
 	virtual RSE::ViewportMSAA render_target_get_msaa(RID p_render_target) const override;
 	virtual void render_target_set_msaa_needs_resolve(RID p_render_target, bool p_needs_resolve) override;

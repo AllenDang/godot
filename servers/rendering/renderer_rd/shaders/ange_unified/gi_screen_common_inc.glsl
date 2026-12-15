@@ -24,6 +24,13 @@ params;
 
 const float SKY_DEPTH = 1e6;
 
+// Pack a unit normal (10-10-10 symmetric: -1/0/+1 exact, <= 0.056 deg error) + bit-exact FP32 depth
+// into RG32_UINT (8 B/texel vs 16 B/texel RGBA32F -> -50% VRAM & bandwidth across Screen GI passes).
+uvec2 pack_surface_guide(vec3 n, float z) {
+	uvec3 q = uvec3(round(clamp(n * 0.5 + 0.5, vec3(0.0), vec3(1.0)) * 1022.0));
+	return uvec2(q.x | (q.y << 10u) | (q.z << 20u), floatBitsToUint(z));
+}
+
 vec3 view_position(vec2 uv, float depth) {
 	// Affine unprojection exact for perspective, asymmetric frustum, and orthogonal projections.
 	float clip_w = fma(-depth, params.proj[2][3], params.proj[3][3]);

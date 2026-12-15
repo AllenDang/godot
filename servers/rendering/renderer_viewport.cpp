@@ -764,6 +764,223 @@ void RendererViewport::_draw_viewport(Viewport *p_viewport) {
 	}
 }
 
+RendererViewport::Viewport *RendererViewport::_find_direct_present_source(Viewport *p_viewport, int p_viewport_index, bool p_was_sampled, bool &r_use_linear) {
+	r_use_linear = false;
+	if (p_was_sampled ||
+			p_viewport->viewport_to_screen == DisplayServerEnums::INVALID_WINDOW_ID ||
+			RSG::rasterizer->is_opengl() ||
+			(p_viewport->viewport_render_direct_to_screen && RSG::rasterizer->is_low_end()) ||
+			p_viewport->use_xr ||
+			p_viewport->disable_2d ||
+			p_viewport->view_count != 1 ||
+			p_viewport->transparent_bg ||
+			p_viewport->sdf_active ||
+			p_viewport->msaa_2d != RSE::VIEWPORT_MSAA_DISABLED ||
+			p_viewport->clear_mode != RSE::VIEWPORT_CLEAR_ALWAYS ||
+			p_viewport->debug_draw != RSE::VIEWPORT_DEBUG_DRAW_DISABLED ||
+			p_viewport->canvas_map.is_empty()) {
+		return nullptr;
+	}
+
+	if (RSG::scene->is_camera(p_viewport->camera) && !p_viewport->disable_3d) {
+		return nullptr;
+	}
+
+	if (RSG::scene->is_scenario(p_viewport->scenario)) {
+		RID environment = RSG::scene->scenario_get_environment(p_viewport->scenario);
+		if (RSG::scene->is_environment(environment) &&
+				RSG::scene->environment_get_background(environment) == RSE::ENV_BG_CANVAS) {
+			return nullptr;
+		}
+	}
+
+	const Vector2 vp_size(p_viewport->size.x, p_viewport->size.y);
+	if (vp_size.x <= 1.0f || vp_size.y <= 1.0f) {
+		return nullptr;
+	}
+
+	struct DirectRectScan {
+		RID texture;
+		int count = 0;
+		bool aborted = false;
+		bool use_linear = true;
+		uint32_t cull_mask = 0xffffffff;
+		bool snap_xform = false;
+		bool interp_enabled = false;
+		RSE::CanvasItemTextureFilter default_filter = RSE::CANVAS_ITEM_TEXTURE_FILTER_LINEAR;
+		Vector2 vp_size;
+
+		static bool is_unit_color(const Color &c) {
+			return Math::is_equal_approx(c.r, 1.0f) &&
+					Math::is_equal_approx(c.g, 1.0f) &&
+					Math::is_equal_approx(c.b, 1.0f) &&
+					Math::is_equal_approx(c.a, 1.0f);
+		}
+
+		void walk(RendererCanvasCull::Item *p_ci, const Transform2D &p_parent_xform, const Color &p_modulate, RendererCanvasCull::Item *p_material_owner, bool p_clipped) {
+			if (aborted || !p_ci || !p_ci->visible) {
+				return;
+			}
+			if (!(p_ci->visibility_layer & cull_mask)) {
+				return;
+			}
+			if (p_ci->visibility_notifier || p_ci->vp_render || p_ci->copy_back_buffer ||
+					p_ci->use_canvas_group || p_ci->repeat_source || p_ci->update_when_visible ||
+					p_ci->sort_y || p_ci->use_identity_transform) {
+				aborted = true;
+				return;
+			}
+			if (interp_enabled && p_ci->interpolated && p_ci->on_interpolate_transform_list) {
+				aborted = true;
+				return;
+			}
+
+			Color mod = p_ci->modulate * p_modulate;
+			if (mod.a < 0.007f) {
+				return;
+			}
+
+			RendererCanvasCull::Item *mat_owner = (p_ci->use_parent_material && p_material_owner) ? p_material_owner : p_ci;
+			RID effective_material = (p_ci->use_parent_material && p_material_owner) ? p_material_owner->material : p_ci->material;
+
+			Transform2D self_xform = p_ci->xform_curr;
+			Transform2D parent_xform = p_parent_xform;
+			if (snap_xform) {
+				self_xform.columns[2] = (self_xform.columns[2] + Point2(0.5, 0.5)).floor();
+				parent_xform.columns[2] = (parent_xform.columns[2] + Point2(0.5, 0.5)).floor();
+			}
+			Transform2D final_xform = parent_xform * self_xform;
+			bool child_clipped = p_clipped || p_ci->clip;
+
+			if (p_ci->commands != nullptr) {
+				if (count > 0 || p_clipped || p_ci->clip || effective_material.is_valid()) {
+					aborted = true;
+					return;
+				}
+				Color final_mod = mod * p_ci->self_modulate;
+				if (!is_unit_color(final_mod)) {
+					aborted = true;
+					return;
+				}
+				if (p_ci->commands->next != nullptr ||
+						p_ci->commands->type != RendererCanvasRender::Item::Command::TYPE_RECT) {
+					aborted = true;
+					return;
+				}
+				const RendererCanvasRender::Item::CommandRect *rc = static_cast<const RendererCanvasRender::Item::CommandRect *>(p_ci->commands);
+				const uint16_t forbidden_flags = RendererCanvasRender::CANVAS_RECT_REGION |
+						RendererCanvasRender::CANVAS_RECT_TILE |
+						RendererCanvasRender::CANVAS_RECT_FLIP_H |
+						RendererCanvasRender::CANVAS_RECT_FLIP_V |
+						RendererCanvasRender::CANVAS_RECT_TRANSPOSE |
+						RendererCanvasRender::CANVAS_RECT_IS_GROUP |
+						RendererCanvasRender::CANVAS_RECT_MSDF |
+						RendererCanvasRender::CANVAS_RECT_LCD;
+				if (!rc->texture.is_valid() || (rc->flags & forbidden_flags) != 0 || !is_unit_color(rc->modulate)) {
+					aborted = true;
+					return;
+				}
+				if (!Math::is_zero_approx(final_xform.columns[0].y) ||
+						!Math::is_zero_approx(final_xform.columns[1].x) ||
+						final_xform.columns[0].x <= 0.0f ||
+						final_xform.columns[1].y <= 0.0f) {
+					aborted = true;
+					return;
+				}
+				Vector2 p0 = final_xform.xform(rc->rect.position);
+				Vector2 p1 = final_xform.xform(rc->rect.position + rc->rect.size);
+				if (Math::abs(p0.x) > 0.01f || Math::abs(p0.y) > 0.01f ||
+						Math::abs(p1.x - vp_size.x) > 0.01f || Math::abs(p1.y - vp_size.y) > 0.01f) {
+					aborted = true;
+					return;
+				}
+				texture = rc->texture;
+				RSE::CanvasItemTextureFilter eff_filter = p_ci->texture_filter == RSE::CANVAS_ITEM_TEXTURE_FILTER_DEFAULT ? default_filter : p_ci->texture_filter;
+				use_linear = (eff_filter == RSE::CANVAS_ITEM_TEXTURE_FILTER_LINEAR ||
+						eff_filter == RSE::CANVAS_ITEM_TEXTURE_FILTER_LINEAR_WITH_MIPMAPS ||
+						eff_filter == RSE::CANVAS_ITEM_TEXTURE_FILTER_LINEAR_WITH_MIPMAPS_ANISOTROPIC);
+				count = 1;
+			}
+
+			int child_count = p_ci->child_items.size();
+			RendererCanvasCull::Item *const *children = p_ci->child_items.ptr();
+			for (int i = 0; i < child_count; i++) {
+				walk(children[i], final_xform, mod, mat_owner, child_clipped);
+				if (aborted) {
+					return;
+				}
+			}
+		}
+	};
+
+	DirectRectScan scan;
+	scan.cull_mask = p_viewport->canvas_cull_mask;
+	scan.snap_xform = p_viewport->snap_2d_transforms_to_pixel;
+	scan.interp_enabled = RSG::canvas->_interpolation_data.interpolation_enabled;
+	scan.default_filter = p_viewport->texture_filter;
+	scan.vp_size = vp_size;
+
+	for (KeyValue<RID, Viewport::CanvasData> &E : p_viewport->canvas_map) {
+		RendererCanvasCull::Canvas *canvas = static_cast<RendererCanvasCull::Canvas *>(E.value.canvas);
+		if (!canvas) {
+			continue;
+		}
+		if (!DirectRectScan::is_unit_color(canvas->modulate)) {
+			return nullptr;
+		}
+		for (RendererCanvasRender::Light *L : canvas->lights) {
+			if (L && L->enabled && L->texture.is_valid()) {
+				return nullptr;
+			}
+		}
+		for (RendererCanvasRender::Light *L : canvas->directional_lights) {
+			if (L && L->enabled) {
+				return nullptr;
+			}
+		}
+		Transform2D canvas_xform = _canvas_get_transform(p_viewport, canvas, &E.value, vp_size);
+		int child_count = canvas->child_items.size();
+		const RendererCanvasCull::Canvas::ChildItem *children = canvas->child_items.ptr();
+		for (int i = 0; i < child_count; i++) {
+			scan.walk(children[i].item, canvas_xform, Color(1, 1, 1, 1), nullptr, false);
+			if (scan.aborted) {
+				return nullptr;
+			}
+		}
+	}
+
+	if (scan.aborted || scan.count != 1 || !scan.texture.is_valid()) {
+		return nullptr;
+	}
+
+	RID src_rt_tex = RSG::texture_storage->texture_get_render_target_texture(scan.texture);
+	if (src_rt_tex.is_null()) {
+		return nullptr;
+	}
+
+	for (int i = 0; i < p_viewport_index; i++) {
+		Viewport *cand = sorted_active_viewports[i];
+		if (!cand || cand == p_viewport || cand->last_pass != draw_viewports_pass || !cand->render_target.is_valid()) {
+			continue;
+		}
+		if (RSG::texture_storage->render_target_get_texture(cand->render_target) != src_rt_tex) {
+			continue;
+		}
+		const bool hdr_compatible = (cand->use_hdr_2d == p_viewport->use_hdr_2d) || (cand->use_hdr_2d && !p_viewport->use_hdr_2d);
+		if (cand->size.x <= 0 || cand->size.y <= 0 ||
+				cand->view_count != 1 ||
+				cand->transparent_bg ||
+				!hdr_compatible ||
+				(p_viewport->use_hdr_2d && cand->use_debanding != p_viewport->use_debanding)) {
+			return nullptr;
+		}
+		r_use_linear = scan.use_linear && (cand->size != p_viewport->size);
+		return cand;
+	}
+
+	return nullptr;
+}
+
 DisplayServerEnums::WindowID RendererViewport::_get_containing_window(Viewport *p_viewport) {
 	if (p_viewport->viewport_to_screen != DisplayServerEnums::INVALID_WINDOW_ID) {
 		return p_viewport->viewport_to_screen;
@@ -871,6 +1088,7 @@ void RendererViewport::draw_viewports(bool p_swap_buffers) {
 
 		RENDER_TIMESTAMP("> Render Viewport " + itos(i));
 
+		const bool vp_was_sampled = RSG::texture_storage->render_target_was_used(vp->render_target);
 		RSG::texture_storage->render_target_set_as_unused(vp->render_target);
 #ifndef XR_DISABLED
 		if (vp->use_xr && xr_interface.is_valid()) {
@@ -925,29 +1143,64 @@ void RendererViewport::draw_viewports(bool p_swap_buffers) {
 		{
 			RSG::scene->set_debug_draw_mode(vp->debug_draw);
 
-			// render standard mono camera
-			_draw_viewport(vp);
+			bool direct_use_linear = false;
+			Viewport *direct_src = _find_direct_present_source(vp, i, vp_was_sampled, direct_use_linear);
+			if (direct_src != nullptr) {
+				for (int r = 0; r < RSE::VIEWPORT_RENDER_INFO_TYPE_MAX; r++) {
+					for (int k = 0; k < RSE::VIEWPORT_RENDER_INFO_MAX; k++) {
+						vp->render_info.info[r][k] = 0;
+					}
+				}
+				if (vp->measure_render_time) {
+					String rt_begin = "vp_begin_" + itos(vp->self.get_id());
+					RSG::utilities->capture_timestamp(rt_begin);
+					timestamp_vp_map[rt_begin] = vp->self;
+					String rt_end = "vp_end_" + itos(vp->self.get_id());
+					RSG::utilities->capture_timestamp(rt_end);
+					timestamp_vp_map[rt_end] = vp->self;
+				}
+				RSG::texture_storage->render_target_set_passthrough(vp->render_target, direct_src->render_target);
+				RSG::texture_storage->render_target_mark_used(direct_src->render_target);
 
-			if (vp->viewport_to_screen != DisplayServerEnums::INVALID_WINDOW_ID && (!vp->viewport_render_direct_to_screen || !RSG::rasterizer->is_low_end())) {
-				//copy to screen if set as such
 				RenderingServerTypes::BlitToScreen blit;
-				blit.render_target = vp->render_target;
+				blit.render_target = direct_src->render_target;
+				blit.use_linear_filter = direct_use_linear;
 				if (vp->viewport_to_screen_rect != Rect2()) {
 					blit.dst_rect = vp->viewport_to_screen_rect;
 				} else {
 					blit.dst_rect.position = Vector2();
 					blit.dst_rect.size = vp->size;
 				}
+				Vector<RenderingServerTypes::BlitToScreen> *blits = blit_to_screen_list.getptr(vp->viewport_to_screen);
+				if (blits == nullptr) {
+					blits = &blit_to_screen_list.insert(vp->viewport_to_screen, Vector<RenderingServerTypes::BlitToScreen>())->value;
+				}
+				blits->push_back(blit);
+			} else {
+				// render standard mono camera
+				_draw_viewport(vp);
 
-				if (RSG::rasterizer->is_opengl()) {
-					RSG::rasterizer->blit_render_targets_to_screen(vp->viewport_to_screen, &blit, 1);
-					RSG::rasterizer->gl_end_frame(p_swap_buffers);
-				} else {
-					Vector<RenderingServerTypes::BlitToScreen> *blits = blit_to_screen_list.getptr(vp->viewport_to_screen);
-					if (blits == nullptr) {
-						blits = &blit_to_screen_list.insert(vp->viewport_to_screen, Vector<RenderingServerTypes::BlitToScreen>())->value;
+				if (vp->viewport_to_screen != DisplayServerEnums::INVALID_WINDOW_ID && (!vp->viewport_render_direct_to_screen || !RSG::rasterizer->is_low_end())) {
+					//copy to screen if set as such
+					RenderingServerTypes::BlitToScreen blit;
+					blit.render_target = vp->render_target;
+					if (vp->viewport_to_screen_rect != Rect2()) {
+						blit.dst_rect = vp->viewport_to_screen_rect;
+					} else {
+						blit.dst_rect.position = Vector2();
+						blit.dst_rect.size = vp->size;
 					}
-					blits->push_back(blit);
+
+					if (RSG::rasterizer->is_opengl()) {
+						RSG::rasterizer->blit_render_targets_to_screen(vp->viewport_to_screen, &blit, 1);
+						RSG::rasterizer->gl_end_frame(p_swap_buffers);
+					} else {
+						Vector<RenderingServerTypes::BlitToScreen> *blits = blit_to_screen_list.getptr(vp->viewport_to_screen);
+						if (blits == nullptr) {
+							blits = &blit_to_screen_list.insert(vp->viewport_to_screen, Vector<RenderingServerTypes::BlitToScreen>())->value;
+						}
+						blits->push_back(blit);
+					}
 				}
 			}
 		}

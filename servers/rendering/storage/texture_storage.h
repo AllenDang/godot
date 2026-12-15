@@ -162,6 +162,9 @@ public:
 	virtual bool render_target_get_direct_to_screen(RID p_render_target) const = 0;
 	virtual bool render_target_was_used(RID p_render_target) const = 0;
 	virtual void render_target_set_as_unused(RID p_render_target) = 0;
+	virtual void render_target_mark_used(RID p_render_target) {}
+	virtual void render_target_set_passthrough(RID p_render_target, RID p_source_render_target) {}
+	virtual RID texture_get_render_target_texture(RID p_texture) const { return RID(); }
 	virtual void render_target_set_msaa(RID p_render_target, RSE::ViewportMSAA p_msaa) = 0;
 	virtual RSE::ViewportMSAA render_target_get_msaa(RID p_render_target) const = 0;
 	virtual void render_target_set_msaa_needs_resolve(RID p_render_target, bool p_needs_resolve) = 0;

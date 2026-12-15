@@ -81,18 +81,20 @@ void RendererCompositorRD::blit_render_targets_to_screen(DisplayServerEnums::Win
 		RID rd_texture = texture_storage->render_target_get_rd_texture(p_render_targets[i].render_target);
 		ERR_CONTINUE(rd_texture.is_null());
 
-		HashMap<RID, RID>::Iterator it = render_target_descriptors.find(rd_texture);
-		if (it == render_target_descriptors.end() || !RD::get_singleton()->uniform_set_is_valid(it->value)) {
+		HashMap<RID, RID> &descriptors = p_render_targets[i].use_linear_filter ? render_target_linear_descriptors : render_target_descriptors;
+		RID active_sampler = p_render_targets[i].use_linear_filter ? blit.sampler_linear : blit.sampler;
+		HashMap<RID, RID>::Iterator it = descriptors.find(rd_texture);
+		if (it == descriptors.end() || !RD::get_singleton()->uniform_set_is_valid(it->value)) {
 			Vector<RD::Uniform> uniforms;
 			RD::Uniform u;
 			u.uniform_type = RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE;
 			u.binding = 0;
-			u.append_id(blit.sampler);
+			u.append_id(active_sampler);
 			u.append_id(rd_texture);
 			uniforms.push_back(u);
 			RID uniform_set = RD::get_singleton()->uniform_set_create(uniforms, blit.shader.version_get_shader(blit.shader_version, BLIT_MODE_NORMAL), 0);
 
-			it = render_target_descriptors.insert(rd_texture, uniform_set);
+			it = descriptors.insert(rd_texture, uniform_set);
 		}
 
 		Size2 screen_size(RD::get_singleton()->screen_get_width(p_screen), RD::get_singleton()->screen_get_height(p_screen));
@@ -185,6 +187,10 @@ void RendererCompositorRD::initialize() {
 		blit.array = RD::get_singleton()->index_array_create(blit.index_buffer, 0, 6);
 
 		blit.sampler = RD::get_singleton()->sampler_create(RD::SamplerState());
+		RD::SamplerState linear_state;
+		linear_state.min_filter = RD::SAMPLER_FILTER_LINEAR;
+		linear_state.mag_filter = RD::SAMPLER_FILTER_LINEAR;
+		blit.sampler_linear = RD::get_singleton()->sampler_create(linear_state);
 	}
 }
 
@@ -206,6 +212,7 @@ void RendererCompositorRD::finalize() {
 	blit.shader.version_free(blit.shader_version);
 	RD::get_singleton()->free_rid(blit.index_buffer);
 	RD::get_singleton()->free_rid(blit.sampler);
+	RD::get_singleton()->free_rid(blit.sampler_linear);
 }
 
 RendererCompositorRD::BlitPipelines RendererCompositorRD::_get_blit_pipelines_for_format(RenderingDevice::FramebufferFormatID format) {
