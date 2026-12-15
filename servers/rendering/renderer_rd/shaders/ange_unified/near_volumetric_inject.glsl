@@ -26,16 +26,15 @@ float sun_visibility(vec3 pos, vec3 world, vec3 world_sun_dir) {
 	float sh_op = sun.light.shadow_opacity;
 	vec4 splits = sun.light.shadow_split_offsets;
 	if (sh_op > 0.0 && d < splits.w) {
-		vec4 p4 = vec4(pos, 1.0);
 		vec3 uvz;
 		if (d < splits.x) {
-			uvz = (sun.light.shadow_matrix1 * p4).xyz;
+			uvz = mat3(sun.light.shadow_matrix1) * pos + sun.light.shadow_matrix1[3].xyz;
 		} else if (d < splits.y) {
-			uvz = (sun.light.shadow_matrix2 * p4).xyz;
+			uvz = mat3(sun.light.shadow_matrix2) * pos + sun.light.shadow_matrix2[3].xyz;
 		} else if (d < splits.z) {
-			uvz = (sun.light.shadow_matrix3 * p4).xyz;
+			uvz = mat3(sun.light.shadow_matrix3) * pos + sun.light.shadow_matrix3[3].xyz;
 		} else {
-			uvz = (sun.light.shadow_matrix4 * p4).xyz;
+			uvz = mat3(sun.light.shadow_matrix4) * pos + sun.light.shadow_matrix4[3].xyz;
 		}
 		float hw_pcf = textureLod(csm, vec3(uvz.xy, uvz.z + 0.0001), 0.0);
 		visibility = mix(1.0, hw_pcf, sh_op);
@@ -134,22 +133,28 @@ struct SharedFroxelLight {
 	vec4 dir_pad;     // xyz = spot dir (or omni dp_flip in xy)
 	vec4 cone_shadow; // x = cone_angle, y = cone_attenuation, z = shadow_opacity, w = shadow_bias
 	vec4 atlas_rect;  // xyzw = shadow atlas rect
-	// Stored as 4 vec4 columns (no mat4/fp16 in shared struct: avoids Adreno 730 QGLC colSize assertion).
+	// Stored as vec4 columns (no mat4/fp16 in shared struct: avoids Adreno 730 QGLC colSize assertion).
 	vec4 sm0;
 	vec4 sm1;
 	vec4 sm2;
+#ifndef FROXEL_OMNI_ONLY
 	vec4 sm3;
-	float inv_r_sq;   // precomputed inv_radius * inv_radius
 	uint flags;       // bit 0 = is_spot
+#endif
+	float inv_r_sq;   // precomputed inv_radius * inv_radius
 };
 shared uint s_wg_bits[4];
 shared uint s_light_count;
+#ifndef FROXEL_NO_OVERFLOW
 shared uint s_overflow;
+#endif
 shared uint s_packed_ids[16];
 shared SharedFroxelLight s_lights[16];
+#ifndef FROXEL_NO_OVERFLOW
 #define LFV_OMNI_LIGHTS points.data
 #define LFV_SPOT_LIGHTS spots.data
 #include "../environment/fog_light_shadow_inc.glsl"
+#endif
 
 hvec3 eval_shared_froxel_light(uint li, vec3 p, vec3 ray, vec2 inv_shadow_sz) {
 	vec4 pos_ir = s_lights[li].pos_inv_r;
@@ -170,9 +175,10 @@ hvec3 eval_shared_froxel_light(uint li, vec3 p, vec3 ray, vec2 inv_shadow_sz) {
 	float falloff = (latt == 2.0) ? (1.0 / max(d2, 0.0025)) : ((latt == 1.0) ? inv_dist : exp2(-latt * log2(dist)));
 	float attenuation = (fade * fade) * falloff;
 	vec3 dir = delta * inv_dist;
-	bool spot = (s_lights[li].flags & 1u) != 0u;
 	vec4 dir_p = s_lights[li].dir_pad;
 	vec4 cs = s_lights[li].cone_shadow;
+#ifndef FROXEL_OMNI_ONLY
+	bool spot = (s_lights[li].flags & 1u) != 0u;
 	if (spot) {
 		float cone = dot(-dir, dir_p.xyz);
 		float ca = cs.x;
@@ -181,6 +187,7 @@ hvec3 eval_shared_froxel_light(uint li, vec3 p, vec3 ray, vec2 inv_shadow_sz) {
 		}
 		attenuation *= 1.0 - exp2(cs.y * log2(max((1.0 - cone) / max(1.0 - ca, 1e-5), 0.0001)));
 	}
+#endif
 	if (attenuation <= 1e-4) {
 		return hvec3(0.0);
 	}
@@ -188,10 +195,13 @@ hvec3 eval_shared_froxel_light(uint li, vec3 p, vec3 ray, vec2 inv_shadow_sz) {
 	if (sh_op > 0.0) {
 		vec4 rect = s_lights[li].atlas_rect;
 		vec3 uvz;
+#ifndef FROXEL_OMNI_ONLY
 		if (spot) {
 			vec4 local = s_lights[li].sm0 * p.x + s_lights[li].sm1 * p.y + s_lights[li].sm2 * p.z + s_lights[li].sm3;
 			uvz = local.xyz / local.w;
-		} else {
+		} else
+#endif
+		{
 			vec3 local_xyz = s_lights[li].sm0.xyz * (-delta.x) + s_lights[li].sm1.xyz * (-delta.y) + s_lights[li].sm2.xyz * (-delta.z);
 			float ldist2 = dot(local_xyz, local_xyz);
 			float inv_ldist = inversesqrt(max(ldist2, 1e-12));
@@ -209,6 +219,7 @@ hvec3 eval_shared_froxel_light(uint li, vec3 p, vec3 ray, vec2 inv_shadow_sz) {
 	return hvec3(col_att.rgb * (attenuation * fog_dual_hg(dot(ray, dir), v.volume.w)));
 }
 
+#ifndef FROXEL_NO_OVERFLOW
 vec3 local_lighting_overflow(vec2 uv, vec3 p, vec3 ray, vec2 inv_shadow_sz) {
 	vec3 result = vec3(0);
 	uint tile = tile_index(uv);
@@ -275,6 +286,7 @@ vec3 local_lighting_overflow(vec2 uv, vec3 p, vec3 ray, vec2 inv_shadow_sz) {
 	return result;
 }
 #endif
+#endif
 float halton(uint index, uint base) {
 	float value = 0.0, scale = 1.0;
 	while (index != 0u) {
@@ -285,7 +297,20 @@ float halton(uint index, uint base) {
 	return value;
 }
 void main() {
+#ifdef NO_LOCAL_LIGHTS
+	if (v.terrain_rect.w >= 0.0) {
+		uvec3 wg = gl_WorkGroupID;
+		uvec3 bmin = uvec3(v.terrain_rect.xyz);
+		uvec3 bmax = uvec3(uint(v.terrain_rect.w), uint(v.terrain_heights.x), uint(v.terrain_heights.y));
+		if (all(greaterThanEqual(wg, bmin)) && all(lessThanEqual(wg, bmax))) {
+			return;
+		}
+	}
 	ivec3 raw_id = ivec3(gl_GlobalInvocationID);
+#else
+	ivec3 wg_ofs = (v.terrain_rect.w >= 0.0) ? (ivec3(v.terrain_rect.xyz) * ivec3(8, 4, 4)) : ivec3(0);
+	ivec3 raw_id = ivec3(gl_GlobalInvocationID) + wg_ofs;
+#endif
 	// Pad the last workgroup with copies of the edge so every lane
 	// reaches all workgroup barriers, including rows 90 and 91.
 	ivec3 dim = imageSize(injection);
@@ -309,7 +334,8 @@ void main() {
 	float a = id.z == 0 ? 0.0 : (0.5 * exp2(float(id.z) * slice_log_step));
 	float b = 0.5 * exp2(float(id.z + 1) * slice_log_step);
 	float d = mix(a, b, jitter.z);
-	vec3 p = o + d * ray, world = (v.camera * vec4(p, 1)).xyz;
+	vec3 p = o + d * ray;
+	vec3 world = mat3(v.camera) * p + v.camera[3].xyz;
 	float density = 0.0;
 	if (v.fog.control.w > 0.0 && d >= v.fog.density.w) {
 		density = v.fog.density.x * exp2(clamp(-1.44269504 * v.fog.density.y * (world.y - v.fog.density.z), -86.0, 57.0));
@@ -327,7 +353,9 @@ void main() {
 		}
 		if (lane == 0u) {
 			s_light_count = 0u;
+#ifndef FROXEL_NO_OVERFLOW
 			s_overflow = 0u;
+#endif
 		}
 		barrier();
 		if (density > 1e-6) {
@@ -365,14 +393,23 @@ void main() {
 						uint slot = 32u * word + uint(findLSB(bits));
 						bits &= bits - 1u;
 						uint pid = zbin_grid.data[slot];
+#ifdef FROXEL_OMNI_ONLY
+						if ((pid >> 30u) != 0u) {
+							continue;
+						}
+#else
 						if ((pid >> 30u) > 1u) {
 							continue;
 						}
+#endif
 						if (count < 16u) {
 							s_packed_ids[count++] = pid;
-						} else {
+						}
+#ifndef FROXEL_NO_OVERFLOW
+						else {
 							s_overflow = 1u;
 						}
+#endif
 					}
 				}
 				s_light_count = count;
@@ -380,9 +417,10 @@ void main() {
 			barrier();
 			if (lane < s_light_count) {
 				uint pid = s_packed_ids[lane];
-				bool spot = (pid >> 30u) == 1u;
 				uint lid = pid & 0x3fffffffu;
 				SharedFroxelLight sl;
+#ifndef FROXEL_OMNI_ONLY
+				bool spot = (pid >> 30u) == 1u;
 				if (spot) {
 					float vol_e = spots.data[lid].volumetric_fog_energy;
 					float inv_r = vol_e > 0.0 ? spots.data[lid].inv_radius : 0.0;
@@ -398,7 +436,9 @@ void main() {
 					sl.sm3 = sm[3];
 					sl.inv_r_sq = inv_r * inv_r;
 					sl.flags = 1u;
-				} else {
+				} else
+#endif
+				{
 					float vol_e = points.data[lid].volumetric_fog_energy;
 					float inv_r = vol_e > 0.0 ? points.data[lid].inv_radius : 0.0;
 					sl.pos_inv_r = vec4(points.data[lid].position, inv_r);
@@ -410,9 +450,11 @@ void main() {
 					sl.sm0 = sm[0];
 					sl.sm1 = sm[1];
 					sl.sm2 = sm[2];
+#ifndef FROXEL_OMNI_ONLY
 					sl.sm3 = sm[3];
-					sl.inv_r_sq = inv_r * inv_r;
 					sl.flags = 0u;
+#endif
+					sl.inv_r_sq = inv_r * inv_r;
 				}
 				s_lights[lane] = sl;
 			}
@@ -443,15 +485,17 @@ void main() {
 		if (v.grid.w > 0u) {
 			uint lcount = s_light_count;
 			if (lcount > 0u) {
-				vec2 inv_shadow_sz = 1.0 / vec2(textureSize(local_shadows, 0));
+				vec2 inv_shadow_sz = v.terrain_heights.zw;
 				hvec3 loc = hvec3(0.0);
 				for (uint li = 0u; li < lcount; ++li) {
 					loc += eval_shared_froxel_light(li, p, ray, inv_shadow_sz);
 				}
 				source += vec3(loc);
+#ifndef FROXEL_NO_OVERFLOW
 				if (s_overflow != 0u) {
 					source += local_lighting_overflow(uv, p, ray, inv_shadow_sz);
 				}
+#endif
 			}
 		}
 #endif
@@ -467,7 +511,7 @@ void main() {
 	if (any(greaterThanEqual(raw_id, dim))) return;
 	if (v.settings.y < 1.0 && noisy_density > 0.0) {
 		vec4 clip = v.previous_vp * vec4(world, 1);
-		vec3 previous = (v.previous_view * vec4(world, 1)).xyz;
+		vec3 previous = mat3(v.previous_view) * world + v.previous_view[3].xyz;
 		float depth = v.screen.z > 0.0 ? -previous.z : length(previous);
 		vec3 coord = vec3(clip.xy / clip.w * 0.5 + 0.5, clamp(log2(max(depth, 0.5) * 2.0) * inv_log_far2, 0.0, 1.0));
 		if (clip.w > 0.0 && previous.z < 0.0 && depth <= v.volume.x && all(greaterThanEqual(coord.xy, vec2(0))) && all(lessThanEqual(coord.xy, vec2(1)))) {

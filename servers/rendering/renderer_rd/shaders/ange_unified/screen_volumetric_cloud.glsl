@@ -39,6 +39,12 @@ void virga(vec3 eye, vec3 ray, float scene, float seed, inout vec3 L, inout floa
 #endif
 	vec3 sun_streak = sun * (0.018 * hg(mu_sun, 0.85));
 	vec2 wind_fall = p.wind.zw * (1.0 / 0.72);
+	float inv_shell_x = 1.0 / max(p.shell.x, 1e-4);
+	float fall_bias = p.rain_virga_params.z * 0.012;
+	float neg_ds_log2 = -1.44269504 * ds;
+#ifdef CLOUD_HAS_STORM
+	bool has_bolt = p.lightning_color_intensity.a > 0.0;
+#endif
 	vec3 rain_L = vec3(0);
 	float rain_T = 1.0, rain_moment = 0.0;
 	for (int i = 0; i < 16 && rain_T >= 0.01; ++i) {
@@ -49,19 +55,19 @@ void virga(vec3 eye, vec3 ray, float scene, float seed, inout vec3 L, inout floa
 		vec4 cell = textureLod(weather_tex, coord * (1.0 / 64.0), 0.0);
 		float mask = p.ground.w > 0.0 ? smoothstep(0.5, 0.9, cell.r) : cell.b;
 		if (mask <= 0.0) continue;
-		float falloff = smoothstep(0.2, 0.9, t) * smoothstep(0.0, 0.38, pos.y / max(p.shell.x, 1e-4));
+		float falloff = smoothstep(0.2, 0.9, t) * smoothstep(0.0, 0.38, pos.y * inv_shell_x);
 		// A falling drop trails the moving cell. Two transverse scales
 		// separate broad shafts from the narrow, fast-falling streaks.
-		float fall = pos.y + p.rain_virga_params.z * 0.012;
+		float fall = pos.y + fall_bias;
 		float curtain = textureLod(erosion_tex, vec3(coord * 1.4, fall * 0.45), 0.0).r;
 		float streak = textureLod(erosion_tex, vec3(coord * 6.0, fall * 1.8), 0.0).g;
 		float sigma = p.rain_virga_params.x * mask * falloff * (0.10 + curtain * (0.34 + 1.2 * smoothstep(0.36, 0.72, streak)));
-		float w = rain_T * (1.0 - exp(-sigma * ds));
+		float w = rain_T * (1.0 - exp2(sigma * neg_ds_log2));
 		vec3 lit = source + sun_streak * streak;
 #ifdef CLOUD_HAS_STORM
-		if (p.lightning_color_intensity.a > 0.0) {
-			float d = discharge_distance(bolt, pos);
-			lit += 0.20 * bolt.flash * exp2(-2.308312 * d) / (1.0 + d * d);
+		if (has_bolt) {
+			float d2 = discharge_distance_sq(bolt, pos);
+			lit += 0.20 * bolt.flash * exp2(-2.308312 * sqrt(d2)) / (1.0 + d2);
 		}
 #endif
 		rain_L += w * lit;
@@ -143,7 +149,10 @@ void main() {
 		vec3 l_axis = normalize(cross(light, abs(light.y) > 0.95 ? vec3(1, 0, 0) : vec3(0, 1, 0)));
 		vec3 l_side = cross(light, l_axis);
 		vec3 ambient = cloud_ambient(ray);
-		hvec4 phase_s = hvec4(scattering(dot(ray, p.sun.xyz))), phase_m = hvec4(scattering(dot(ray, p.moon.xyz)));
+		// Avoid FP16 ternary (triggers Adreno 730 QGLC slow-path miscompile on hvec4).
+		vec4 ps = (dot(sun, sun) > 1e-12) ? scattering(dot(ray, p.sun.xyz)) : vec4(0.0);
+		vec4 pm = (dot(moon, moon) > 1e-12) ? scattering(dot(ray, p.moon.xyz)) : vec4(0.0);
+		hvec4 phase_s = hvec4(ps), phase_m = hvec4(pm);
 		hvec3 h_sun = hvec3(sun), h_moon = hvec3(moon);
 		vec3 bounce = p.ground.rgb * (ambient + (sun + moon) * max(0.0, light.y) / PI) * 0.48;
 		bool high = view.settings.z >= 2.0;
@@ -182,7 +191,7 @@ void main() {
 				}
 				float tau = shadow_depth_basis(pos, light, l_axis, l_side, ultra || (high && start - boundary < 0.14), deck);
 				hvec4 beer = hvec4(cloud_orders(tau));
-				half powder = half(beer_powder(rho, tau));
+				half powder = half(beer_powder_pre(rho, float(beer.x)));
 				hvec3 multi = (h_sun * dot(phase_s, beer) + h_moon * dot(phase_m, beer)) * powder;
 				vec3 source = cloud_diffuse(ambient, bounce, h) + vec3(multi);
 				source *= 1.0 - 0.42 * deck.rain * (1.0-h);

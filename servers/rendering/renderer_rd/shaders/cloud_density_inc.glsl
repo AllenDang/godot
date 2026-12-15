@@ -72,10 +72,16 @@ float ridge_height(vec2 world) {
 
 // An upper bound before subtractive erosion. Empty steps skip all curl taps.
 float base_shape_only(vec3 pos, out Deck deck, out float h, out vec3 coord) {
-	coord = deck_coord(pos, h);
+	float altitude = p.eye.y + pos.y + dot(pos.xz, pos.xz) * (0.5 / p.eye.w);
+	h = (altitude - p.shell.x) * (1.0 / p.shell.y);
 	// deck.bottom >= 0 and deck.inv_span >= 1/(1-deck.bottom), so h outside (0,1)
-	// can never map into (0,1); reject before weather_tex & terrain fetches.
-	if (p.shell.z <= 0.0 || h <= 0.0 || h >= 1.0) return 0.0;
+	// can never map into (0,1); reject before coord.xz, weather_tex & terrain fetches.
+	if (p.shell.z <= 0.0 || h <= 0.0 || h >= 1.0) {
+		coord = vec3(0.0);
+		return 0.0;
+	}
+	vec2 cxz = pos.xz + p.eye.xz - p.wind.xy + h * p.wind.zw;
+	coord = vec3(cxz.x, altitude, cxz.y);
 	vec4 weather = textureLod(weather_tex, coord.xz / 64.0, 0.0);
 	if (p.ground.w > 0.0) {
 		// Existing authored maps use the original envelope encoding.
@@ -155,27 +161,32 @@ float density_at(vec3 pos, out Deck deck, out float h) {
 // Cone distances are in shell thicknesses. Compute the sheared sample
 // coordinate from the common origin and the light offset. Only the base
 // shape is fetched. Spelling out the taps lets texture reads overlap.
-float shadow_density(vec3 pos, vec3 offset, Deck deck) {
-	float h;
-	vec3 coord = deck_coord(pos + offset, h);
-	h = (h - deck.bottom) * deck.inv_span;
+float shadow_density_fast(vec3 pos, vec3 offset, Deck deck, float half_inv_R, float inv_shell_y, vec2 eye_minus_wind) {
+	vec3 sp = pos + offset;
+	float altitude = p.eye.y + sp.y + dot(sp.xz, sp.xz) * half_inv_R;
+	float h_raw = (altitude - p.shell.x) * inv_shell_y;
+	float h = (h_raw - deck.bottom) * deck.inv_span;
 	if (h <= 0.0 || h >= 1.0) return 0.0;
-	return shape(coord, h, deck);
+	vec2 cxz = sp.xz + eye_minus_wind + h_raw * p.wind.zw;
+	return shape(vec3(cxz.x, altitude, cxz.y), h, deck);
 }
 
 float shadow_depth_basis(vec3 pos, vec3 light, vec3 basis_axis, vec3 basis_side, bool high, Deck deck) {
 	float stride = p.shell.y * (high ? 0.032 : 0.12);
+	float half_inv_R = 0.5 / p.eye.w;
+	float inv_shell_y = 1.0 / p.shell.y;
+	vec2 eye_minus_wind = p.eye.xz - p.wind.xy;
 	vec3 d = light * stride;
 	vec3 axis = basis_axis * (0.18 * stride);
 	vec3 side = basis_side * (0.18 * stride);
 	// Midpoints of consecutive intervals with lengths 1, 2, 4, 8, 16.
-	float tau = shadow_density(pos, d * 0.5, deck);
-	tau += 2.0 * shadow_density(pos, (d - axis * 0.74 + side * 0.68) * 2.0, deck);
-	tau += 4.0 * shadow_density(pos, (d + axis * 0.09 - side) * 5.0, deck);
+	float tau = shadow_density_fast(pos, d * 0.5, deck, half_inv_R, inv_shell_y, eye_minus_wind);
+	tau += 2.0 * shadow_density_fast(pos, (d - axis * 0.74 + side * 0.68) * 2.0, deck, half_inv_R, inv_shell_y, eye_minus_wind);
+	tau += 4.0 * shadow_density_fast(pos, (d + axis * 0.09 - side) * 5.0, deck, half_inv_R, inv_shell_y, eye_minus_wind);
 	if (high) {
-		tau += 8.0 * shadow_density(pos, (d + axis * 0.61 + side * 0.79) * 11.0, deck);
-		tau += 16.0 * shadow_density(pos, (d - axis * 0.98 - side * 0.17) * 23.0, deck);
-		tau += 31.25 * shadow_density(pos, light * (2.5 * p.shell.y), deck);
+		tau += 8.0 * shadow_density_fast(pos, (d + axis * 0.61 + side * 0.79) * 11.0, deck, half_inv_R, inv_shell_y, eye_minus_wind);
+		tau += 16.0 * shadow_density_fast(pos, (d - axis * 0.98 - side * 0.17) * 23.0, deck, half_inv_R, inv_shell_y, eye_minus_wind);
+		tau += 31.25 * shadow_density_fast(pos, light * (2.5 * p.shell.y), deck, half_inv_R, inv_shell_y, eye_minus_wind);
 	}
 	return tau * (stride * 3.8 * deck.gain);
 }
@@ -196,9 +207,13 @@ vec4 cloud_orders(float tau) {
 	return exp2(-tau * vec4(1.44269504, 0.64921277, 0.29214575, 0.13146559));
 }
 
+float beer_powder_pre(float rho, float beer_x) {
+	// Bounded escape factor reusing beer.x = exp2(-1.44269504 * tau) from cloud_orders(tau).
+	return 1.0 - 0.68 * exp2(-3.6067376 * rho) * (1.0 - beer_x);
+}
+
 float beer_powder(float rho, float tau) {
-	// Bounded escape factor: preserve exposed rims, deepen recessed edges.
-	return 1.0 - 0.68 * exp2(-3.6067376 * rho) * (1.0 - exp2(-1.44269504 * tau));
+	return beer_powder_pre(rho, exp2(-1.44269504 * tau));
 }
 
 vec3 lunar_incident(float altitude, float night) {

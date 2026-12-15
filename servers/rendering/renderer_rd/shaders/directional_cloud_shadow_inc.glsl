@@ -14,7 +14,7 @@ float unified_plate_transmittance(const vec3 world_pos, const vec3 sun_dir, cons
 		vec2 optical = CLOUD_SAMPLE(clamp(uv, edge, 1.0-edge)).rg;
 		// Reversed smoothstep edges are undefined in GLSL.
 		float below = 1.0 - smoothstep(optical.y - 120.0, optical.y + 180.0, world_pos.y);
-		return exp(-optical.x * control.z * below);
+		return exp2(-1.44269504 * optical.x * control.z * below);
 	}
 	if (sun_dir.y <= 0.02) return 1.0;
 	vec3 relative = world_pos - origin.xyz;

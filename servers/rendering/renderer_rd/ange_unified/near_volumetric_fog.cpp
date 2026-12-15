@@ -37,18 +37,26 @@ struct NearVolumetricFog::Programs {
 	NearVolumetricInjectShaderRD inject;
 	NearVolumetricAccumShaderRD accum;
 	RID noise;
-	RID inject_version, accum_version, pipeline[4], params, linear, repeat, nearest, shadow_linear, shadow_nearest;
+	RID inject_version, accum_version, pipeline[6], params, linear, repeat, nearest, shadow_linear, shadow_nearest;
 	Programs() {
 		RD *rd = RD::get_singleton();
 		const String fp16 = rd->has_feature(RD::SUPPORTS_HALF_FLOAT) ? "#define EXPLICIT_FP16\n" : "";
-		inject.initialize(Vector<String>({ fp16 + "#define NO_LOCAL_LIGHTS\n", fp16 + "#define QUARTER_SHAFT\n", fp16 }));
+		inject.initialize(Vector<String>({
+				fp16 + "#define NO_LOCAL_LIGHTS\n",
+				fp16 + "#define QUARTER_SHAFT\n",
+				fp16 + "#define FROXEL_NO_OVERFLOW\n#define FROXEL_OMNI_ONLY\n",
+				fp16 + "#define FROXEL_NO_OVERFLOW\n",
+				fp16,
+		}));
 		accum.initialize(Vector<String>({ fp16 }));
 		inject_version = inject.version_create();
 		accum_version = accum.version_create();
 		pipeline[0] = rd->compute_pipeline_create(inject.version_get_shader(inject_version, 0));
 		pipeline[1] = rd->compute_pipeline_create(inject.version_get_shader(inject_version, 1));
 		pipeline[2] = rd->compute_pipeline_create(inject.version_get_shader(inject_version, 2));
-		pipeline[3] = rd->compute_pipeline_create(accum.version_get_shader(accum_version, 0));
+		pipeline[3] = rd->compute_pipeline_create(inject.version_get_shader(inject_version, 3));
+		pipeline[4] = rd->compute_pipeline_create(inject.version_get_shader(inject_version, 4));
+		pipeline[5] = rd->compute_pipeline_create(accum.version_get_shader(accum_version, 0));
 		params = rd->uniform_buffer_create(sizeof(ViewParams));
 		RD::SamplerState s;
 		nearest = rd->sampler_create(s);
@@ -186,11 +194,18 @@ void NearVolumetricFog::dispatch(RenderDataRD *data, History &history, const Inp
 	u.settings[1] = history.environment == data->environment && history.frame + 1 == frame ? (dense ? 0.25f : settings.temporal_weight) : 1.0f;
 	u.settings[2] = input.quarter_depth.is_valid() ? 1.0f : (input.previous_depth.is_valid() ? 2.0f : 0.0f);
 	u.settings[3] = input.irradiance.is_valid() ? lighting.gi_params0[0] : 0.0f;
-	rd->buffer_update(p.params, 0, sizeof(u), &u);
-	bool has_froxel_local_lights = false;
+	const int depth = dense ? ULTRA_DEPTH : DEPTH;
+	const int wg_cnt_x = (width + 7) / 8;
+	const int wg_cnt_y = (height + 3) / 4;
+	const int wg_cnt_z = (depth + 3) / 4;
+	uint32_t vol_light_count = 0u;
+	uint32_t vol_spot_count = 0u;
+	int lit_min_x = wg_cnt_x, lit_min_y = wg_cnt_y, lit_min_z = wg_cnt_z;
+	int lit_max_x = -1, lit_max_y = -1, lit_max_z = -1;
 	if (active == 2 && u.grid[3] > 0u && u.fog.control[3] > 0.0f && data->lights) {
 		const Transform3D inv_cam = camera.affine_inverse();
 		const float froxel_far = u.volume[0];
+		const float slice_log_step = Math::log2(2.0f * froxel_far) / float(depth);
 		const bool ortho = data->scene_data->cam_orthogonal;
 		const float p00 = Math::abs(proj.columns[0][0]);
 		const float p11 = Math::abs(proj.columns[1][1]);
@@ -221,73 +236,155 @@ void NearVolumetricFog::dispatch(RenderDataRD *data, History &history, const Inp
 			}
 			const float reach = froxel_far + range;
 			if (ortho) {
-				if (neg_z <= reach) {
-					has_froxel_local_lights = true;
-					break;
+				if (neg_z > reach) {
+					continue;
 				}
-				continue;
+			} else {
+				if (vp.length_squared() > reach * reach) {
+					continue;
+				}
+				// Exact conservative 4-plane view-space frustum sphere test.
+				const float r_pad = range * 1.02f;
+				if (p00 * vp.x + (1.0f + p20) * neg_z < -r_pad * len_l ||
+						-p00 * vp.x + (1.0f - p20) * neg_z < -r_pad * len_r ||
+						p11 * vp.y + (1.0f + p21) * neg_z < -r_pad * len_b ||
+						-p11 * vp.y + (1.0f - p21) * neg_z < -r_pad * len_t) {
+					continue;
+				}
 			}
-			if (vp.length_squared() > reach * reach) {
-				continue;
+			++vol_light_count;
+			if (ltype == RSE::LIGHT_SPOT) {
+				++vol_spot_count;
 			}
-			// Exact conservative 4-plane view-space frustum sphere test (avoids enabling 3.2 KB LDS variant for off-screen lights).
-			const float r_pad = range * 1.02f;
-			if (p00 * vp.x + (1.0f + p20) * neg_z < -r_pad * len_l ||
-					-p00 * vp.x + (1.0f - p20) * neg_z < -r_pad * len_r ||
-					p11 * vp.y + (1.0f + p21) * neg_z < -r_pad * len_b ||
-					-p11 * vp.y + (1.0f - p21) * neg_z < -r_pad * len_t) {
-				continue;
+			// Compute exact conservative 3D froxel workgroup AABB for this light sphere.
+			const float dist_c = ortho ? neg_z : vp.length();
+			const float d_min = MAX(0.0f, dist_c - range);
+			const float d_max = MIN(froxel_far, dist_c + range);
+			const int k0 = (d_min <= 0.5f) ? 0 : MAX(0, int(Math::floor(Math::log2(d_min * 2.0f) / slice_log_step)) - 1);
+			const int k1 = MIN(depth - 1, int(Math::ceil(Math::log2(MAX(d_max, 0.5f) * 2.0f) / slice_log_step)) + 1);
+			int lx0 = 0, lx1 = wg_cnt_x - 1, ly0 = 0, ly1 = wg_cnt_y - 1;
+			const float r_box = range * 1.03f;
+			if (ortho || neg_z > r_box + 0.05f) {
+				float min_u = 1.0f, max_u = 0.0f, min_v = 1.0f, max_v = 0.0f;
+				for (int c = 0; c < 8; ++c) {
+					const float cx = vp.x + ((c & 1) ? r_box : -r_box);
+					const float cy = vp.y + ((c & 2) ? r_box : -r_box);
+					const float cz = vp.z + ((c & 4) ? r_box : -r_box);
+					const Vector4 clip = proj.xform(Vector4(cx, cy, cz, 1.0f));
+					if (clip.w <= 1e-5f) {
+						min_u = 0.0f;
+						max_u = 1.0f;
+						min_v = 0.0f;
+						max_v = 1.0f;
+						break;
+					}
+					const float inv_w = 0.5f / clip.w;
+					const float cu = clip.x * inv_w + 0.5f;
+					const float cv = clip.y * inv_w + 0.5f;
+					min_u = MIN(min_u, cu);
+					max_u = MAX(max_u, cu);
+					min_v = MIN(min_v, cv);
+					max_v = MAX(max_v, cv);
+				}
+				const int fx0 = CLAMP(int(Math::floor(min_u * float(width))) - 1, 0, width - 1);
+				const int fx1 = CLAMP(int(Math::ceil(max_u * float(width))) + 1, 0, width - 1);
+				const int fy0 = CLAMP(int(Math::floor(min_v * float(height))) - 1, 0, height - 1);
+				const int fy1 = CLAMP(int(Math::ceil(max_v * float(height))) + 1, 0, height - 1);
+				lx0 = fx0 / 8;
+				lx1 = fx1 / 8;
+				ly0 = fy0 / 4;
+				ly1 = fy1 / 4;
 			}
-			has_froxel_local_lights = true;
-			break;
+			lit_min_x = MIN(lit_min_x, lx0);
+			lit_min_y = MIN(lit_min_y, ly0);
+			lit_min_z = MIN(lit_min_z, k0 / 4);
+			lit_max_x = MAX(lit_max_x, lx1);
+			lit_max_y = MAX(lit_max_y, ly1);
+			lit_max_z = MAX(lit_max_z, k1 / 4);
 		}
 	}
-	const int variant = active == 1 ? 1 : (has_froxel_local_lights ? 2 : 0);
-	const RID shader = p.inject.version_get_shader(p.inject_version, variant);
+	const bool has_froxel_local_lights = (vol_light_count > 0u);
+	const bool split_lit_box = has_froxel_local_lights &&
+			(lit_min_x > 0 || lit_min_y > 0 || lit_min_z > 0 ||
+					lit_max_x < wg_cnt_x - 1 || lit_max_y < wg_cnt_y - 1 || lit_max_z < wg_cnt_z - 1);
+	u.terrain_rect[0] = float(split_lit_box ? lit_min_x : 0);
+	u.terrain_rect[1] = float(split_lit_box ? lit_min_y : 0);
+	u.terrain_rect[2] = float(split_lit_box ? lit_min_z : 0);
+	u.terrain_rect[3] = split_lit_box ? float(lit_max_x) : -1.0f;
+	u.terrain_heights[0] = float(split_lit_box ? lit_max_y : 0);
+	u.terrain_heights[1] = float(split_lit_box ? lit_max_z : 0);
+	RID atlas_tex = (active == 2 && has_froxel_local_lights && data->shadow_atlas.is_valid()) ? lights->shadow_atlas_get_texture(data->shadow_atlas) : RID();
+	if (atlas_tex.is_valid()) {
+		const RD::TextureFormat af = rd->texture_get_format(atlas_tex);
+		u.terrain_heights[2] = 1.0f / float(MAX(af.width, 1u));
+		u.terrain_heights[3] = 1.0f / float(MAX(af.height, 1u));
+	} else {
+		u.terrain_heights[2] = 0.0f;
+		u.terrain_heights[3] = 0.0f;
+	}
+	rd->buffer_update(p.params, 0, sizeof(u), &u);
+
+	const int lit_variant = (vol_light_count <= 16u) ? (vol_spot_count == 0u ? 2 : 3) : 4;
+	const int variant = active == 1 ? 1 : (has_froxel_local_lights ? lit_variant : 0);
 	const RID directional = data->directional_light_count ? lights->directional_shadow_get_texture() : RID();
-	LocalVector<RD::Uniform> uniforms;
-	uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_UNIFORM_BUFFER, 0, p.params));
-	uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_UNIFORM_BUFFER, 1, lights->get_directional_light_buffer()));
-	uniforms.push_back(sampled(2, dense ? p.shadow_linear : p.shadow_nearest, sampled_texture(directional, Textures::DEFAULT_RD_TEXTURE_DEPTH)));
-	uniforms.push_back(sampled(3, p.linear, plate));
-	uniforms.push_back(sampled(14, p.nearest, HemioctCloudCache::weather_probe(data->environment)));
 	const RID target = texture(rb.ptr(), active == 1);
 	RID history_prev, history_curr;
-	if (active == 1) {
-		uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 4, target));
-		history_prev = rb->get_texture(SNAME("near_volumetric"), shaft_target(frame ^ 1));
-		uniforms.push_back(sampled(6, p.linear, history_prev));
-		uniforms.push_back(sampled(5, p.nearest, sampled_texture(input.quarter_depth.is_valid() ? input.quarter_depth : input.previous_depth, Textures::DEFAULT_RD_TEXTURE_BLACK)));
-	} else {
-		history_curr = rb->get_texture(SNAME("near_volumetric"), (frame & 1) ? SNAME("history_odd") : SNAME("history_even"));
-		history_prev = rb->get_texture(SNAME("near_volumetric"), (frame & 1) ? SNAME("history_even") : SNAME("history_odd"));
-		uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 4, history_curr));
-		uniforms.push_back(sampled(5, p.linear, history_prev));
-		uniforms.push_back(sampled(6, p.repeat, HemioctCloudCache::erosion_texture()));
-		uniforms.push_back(sampled(7, p.linear, sampled_texture(input.irradiance, Textures::DEFAULT_RD_TEXTURE_3D_BLACK)));
-		if (has_froxel_local_lights) {
-			uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 8, input.grid));
-			uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 11, lights->get_omni_light_buffer()));
-			uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 12, lights->get_spot_light_buffer()));
-			RID atlas = data->shadow_atlas.is_valid() ? lights->shadow_atlas_get_texture(data->shadow_atlas) : RID();
-			uniforms.push_back(sampled(13, dense ? p.shadow_linear : p.shadow_nearest, sampled_texture(atlas, Textures::DEFAULT_RD_TEXTURE_DEPTH)));
+	auto build_inject_set = [&](int p_var, bool p_with_lights) -> RID {
+		const RID sh = p.inject.version_get_shader(p.inject_version, p_var);
+		LocalVector<RD::Uniform> uniforms;
+		uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_UNIFORM_BUFFER, 0, p.params));
+		uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_UNIFORM_BUFFER, 1, lights->get_directional_light_buffer()));
+		uniforms.push_back(sampled(2, dense ? p.shadow_linear : p.shadow_nearest, sampled_texture(directional, Textures::DEFAULT_RD_TEXTURE_DEPTH)));
+		uniforms.push_back(sampled(3, p.linear, plate));
+		uniforms.push_back(sampled(14, p.nearest, HemioctCloudCache::weather_probe(data->environment)));
+		if (active == 1) {
+			uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 4, target));
+			history_prev = rb->get_texture(SNAME("near_volumetric"), shaft_target(frame ^ 1));
+			uniforms.push_back(sampled(6, p.linear, history_prev));
+			uniforms.push_back(sampled(5, p.nearest, sampled_texture(input.quarter_depth.is_valid() ? input.quarter_depth : input.previous_depth, Textures::DEFAULT_RD_TEXTURE_BLACK)));
+		} else {
+			history_curr = rb->get_texture(SNAME("near_volumetric"), (frame & 1) ? SNAME("history_odd") : SNAME("history_even"));
+			history_prev = rb->get_texture(SNAME("near_volumetric"), (frame & 1) ? SNAME("history_even") : SNAME("history_odd"));
+			uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 4, history_curr));
+			uniforms.push_back(sampled(5, p.linear, history_prev));
+			uniforms.push_back(sampled(6, p.repeat, HemioctCloudCache::erosion_texture()));
+			uniforms.push_back(sampled(7, p.linear, sampled_texture(input.irradiance, Textures::DEFAULT_RD_TEXTURE_3D_BLACK)));
+			if (p_with_lights) {
+				uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 8, input.grid));
+				uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 11, lights->get_omni_light_buffer()));
+				uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 12, lights->get_spot_light_buffer()));
+				uniforms.push_back(sampled(13, dense ? p.shadow_linear : p.shadow_nearest, sampled_texture(atlas_tex, Textures::DEFAULT_RD_TEXTURE_DEPTH)));
+			}
+			if (dense && !p.noise.is_valid()) p.noise = WorldVolumetricShafts::create_blue_noise();
+			uniforms.push_back(sampled(15, p.nearest, sampled_texture(p.noise, Textures::DEFAULT_RD_TEXTURE_BLACK)));
 		}
-		if (dense && !p.noise.is_valid()) p.noise = WorldVolumetricShafts::create_blue_noise();
-		uniforms.push_back(sampled(15, p.nearest, sampled_texture(p.noise, Textures::DEFAULT_RD_TEXTURE_BLACK)));
-	}
-	const RID set = cache->get_cache_vec(shader, 0, uniforms);
+		return cache->get_cache_vec(sh, 0, uniforms);
+	};
+	const RID set_main = build_inject_set(split_lit_box ? 0 : variant, !split_lit_box && has_froxel_local_lights);
+	const RID set_lit = split_lit_box ? build_inject_set(lit_variant, true) : RID();
 	const char *label = dense ? "NearVolumetric/Ultra/" : active == 2 ? "NearVolumetric/High/" : "NearVolumetric/Balanced/";
 	static const bool profile = OS::get_singleton()->get_environment("ANGE_GPU_PASS_PROFILE") == "1";
 	if (profile) {
 		rd->capture_timestamp(String(label) + "begin");
 	}
 	auto list = rd->compute_list_begin();
-	rd->compute_list_bind_compute_pipeline(list, p.pipeline[variant]);
-	rd->compute_list_bind_uniform_set(list, set, 0);
 	if (active == 1) {
+		rd->compute_list_bind_compute_pipeline(list, p.pipeline[1]);
+		rd->compute_list_bind_uniform_set(list, set_main, 0);
 		rd->compute_list_dispatch(list, (size.x + 31) / 32, (size.y + 31) / 32, 1);
+	} else if (split_lit_box) {
+		// Disjoint 3D workgroup split in one compute list (0 barriers, 0 overlap):
+		// unlit froxels run at full occupancy (NO_LOCAL_LIGHTS), lit AABB runs lean OMNI/NO_OVERFLOW.
+		rd->compute_list_bind_compute_pipeline(list, p.pipeline[0]);
+		rd->compute_list_bind_uniform_set(list, set_main, 0);
+		rd->compute_list_dispatch(list, wg_cnt_x, wg_cnt_y, wg_cnt_z);
+		rd->compute_list_bind_compute_pipeline(list, p.pipeline[lit_variant]);
+		rd->compute_list_bind_uniform_set(list, set_lit, 0);
+		rd->compute_list_dispatch(list, uint32_t(lit_max_x - lit_min_x + 1), uint32_t(lit_max_y - lit_min_y + 1), uint32_t(lit_max_z - lit_min_z + 1));
 	} else {
-		rd->compute_list_dispatch_threads(list, width, height, dense ? ULTRA_DEPTH : DEPTH);
+		rd->compute_list_bind_compute_pipeline(list, p.pipeline[variant]);
+		rd->compute_list_bind_uniform_set(list, set_main, 0);
+		rd->compute_list_dispatch(list, wg_cnt_x, wg_cnt_y, wg_cnt_z);
 	}
 	rd->compute_list_end();
 	if (active == 2) {
@@ -298,7 +395,7 @@ void NearVolumetricFog::dispatch(RenderDataRD *data, History &history, const Inp
 				RD::Uniform(RD::UNIFORM_TYPE_UNIFORM_BUFFER, 0, p.params),
 				RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 1, target), RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 2, history_curr));
 		list = rd->compute_list_begin();
-		rd->compute_list_bind_compute_pipeline(list, p.pipeline[3]);
+		rd->compute_list_bind_compute_pipeline(list, p.pipeline[5]);
 		rd->compute_list_bind_uniform_set(list, accum_set, 0);
 		rd->compute_list_dispatch_threads(list, width, height, 1);
 		rd->compute_list_end();
