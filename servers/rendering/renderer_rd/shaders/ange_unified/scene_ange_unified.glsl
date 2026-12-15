@@ -15,7 +15,11 @@
 #define SHADER_SPACE_FAR 0.0
 
 #ifdef SHADOW_PASS
+#ifdef UBERSHADER
 #define IN_SHADOW_PASS bool(scene_data_block.data.flags & SCENE_DATA_FLAGS_IN_SHADOW_PASS)
+#else
+#define IN_SHADOW_PASS sc_in_shadow_pass()
+#endif
 #else
 #define IN_SHADOW_PASS false
 #endif
@@ -772,7 +776,11 @@ void main() {
 #define SHADER_SPACE_FAR 0.0
 
 #ifdef SHADOW_PASS
+#ifdef UBERSHADER
 #define IN_SHADOW_PASS bool(scene_data_block.data.flags & SCENE_DATA_FLAGS_IN_SHADOW_PASS)
+#else
+#define IN_SHADOW_PASS sc_in_shadow_pass()
+#endif
 #else
 #define IN_SHADOW_PASS false
 #endif
@@ -1651,14 +1659,14 @@ void main() {
 #ifndef MODE_RENDER_DEPTH
 #if !defined(FOG_DISABLED) && (!defined(WRITE_FOG_MASK) || defined(MATERIAL_INLINE_FOG))
 #ifndef CUSTOM_FOG_USED
-	if (scene_data.height_fog.options.z > 0.0) {
+	if (!sc_skip_native_height_fog() && scene_data.height_fog.options.z > 0.0) {
 		use_native_height_fog = true;
 		native_height_fog = native_height_fog_process(vertex);
 	} else if (!sc_disable_fog() && bool(scene_data.flags & SCENE_DATA_FLAGS_USE_FOG)) {
 		fog = fog_process(vertex);
 	}
 #endif
-	if (native_ap_enabled()) {
+	if (!sc_skip_native_ap() && native_ap_enabled()) {
 		vec4 ap = native_ap_process(vertex);
 		if (!use_native_height_fog) {
 			native_height_fog = vec4(vec3(fog.rgb) * float(fog.a) / max(scene_data.emissive_exposure_normalization, 1e-8), 1.0 - float(fog.a));
@@ -1736,7 +1744,7 @@ void main() {
 	vec3 world_n_fwd = normalize(mat3(inv_view_matrix) * vec3(normal));
 	vec4 rough_surface = vec4(0.0);
 	float material_ao_fwd = float(ao);
-	float capsule_ao_fwd = ange_eval_capsule_ambient_ao(world_pos_fwd, world_n_fwd);
+	float capsule_ao_fwd = sc_has_capsule_ao() ? ange_eval_capsule_ambient_ao(world_pos_fwd, world_n_fwd) : 1.0;
 
 #ifndef AMBIENT_LIGHT_DISABLED
 #ifdef BENT_NORMAL_MAP_USED
@@ -1772,7 +1780,11 @@ void main() {
 #endif
 
 #ifndef USE_LIGHTMAP
-	if (ange_unified.gi_sky_ambient_top.w > 0.5 || ange_lighting_disabled(ANGE_NO_WORLD_BOUNCE)) {
+#ifdef ANGE_FORWARD_WORLD_REFLECTIONS
+	{
+#else
+	if (sc_main_camera_world_gi() || ange_unified.gi_sky_ambient_top.w > 0.5 || ange_lighting_disabled(ANGE_NO_WORLD_BOUNCE)) {
+#endif
 		vec3 gi_irr_fwd;
 		vec3 gi_bn_fwd;
 		float gi_sky_vis_fwd;
@@ -1810,6 +1822,9 @@ void main() {
 			indirect_specular_light *= half(ange_compute_specular_occlusion(ndv_fwd, gi_scalar_ao_fwd, float(roughness), wref_fwd, gi_bn_fwd, gi_sky_vis_fwd, ange_unified.gi_params0.w));
 		}
 #endif
+#ifdef ANGE_FORWARD_WORLD_REFLECTIONS
+	}
+#else
 	} else {
 		if (bool(scene_data.flags & SCENE_DATA_FLAGS_USE_AMBIENT_LIGHT)) {
 			ambient_light = hvec3(scene_data.ambient_light_color_energy.rgb);
@@ -1847,6 +1862,7 @@ void main() {
 			}
 		}
 	}
+#endif
 #endif
 
 #if defined(CUSTOM_IRRADIANCE_USED)
@@ -1997,7 +2013,7 @@ void main() {
 #endif
 		half shadow = half(1.0);
 #ifndef SHADOWS_DISABLED
-		if (directional_lights.data[i].shadow_opacity > 0.001) {
+		if (!sc_skip_directional_shadows() && directional_lights.data[i].shadow_opacity > 0.001) {
 			float s_pssm = ange_eval_directional_pssm_shadow(i, vertex, vec3(geo_normal), scene_data.taa_frame_count);
 			shadow = mix(half(1.0), half(s_pssm), half(directional_lights.data[i].shadow_opacity));
 		}

@@ -106,7 +106,7 @@ bool ange_sample_gi_cascade(int cascade, vec3 world_pos, vec3 world_normal, bool
 	}
 	r_edge_fade = 1.0 - smoothstep(0.72, 0.94, max_axis);
 
-	if (cascade == 0 && ange_voxel_lobe_c0_enabled()) {
+	if (!sc_skip_gi_cascade0() && cascade == 0 && ange_voxel_lobe_c0_enabled()) {
 		// Six cosine-integrated irradiance/sky lobes. Sample inside the receiver's
 		// hemisphere so probes across a one-cell wall do not dominate the gather.
 		vec4 incoming;
@@ -282,9 +282,9 @@ void ange_evaluate_hybrid_gi_clip(
 		screen_bent.w = 1.0;
 	}
 	float screen_sky = mix(1.0, screen_bent.w, 0.72);
-	if (!ange_world_gi_enabled()) {
+	if (!sc_main_camera_world_gi() && !ange_world_gi_enabled()) {
 		r_diffuse_gi_irradiance = screen_bounce;
-		if (ange_voxel_lobe_c0_enabled()) {
+		if (!sc_skip_gi_cascade0() && ange_voxel_lobe_c0_enabled()) {
 			vec3 origin = ange_unified.gi_cascade_origin_inv_step[0].xyz;
 			vec3 cell = world_pos - origin;
 			if (all(greaterThanEqual(cell, vec3(1.0))) && all(lessThan(cell, vec3(31.0, 15.0, 31.0)))) {
@@ -321,52 +321,54 @@ void ange_evaluate_hybrid_gi_clip(
 	// texture fetch and normalize on Cascade 0 voxel-lobe pixels.
 	bool need_bent = confidence < 1.0;
 
+	if (!sc_skip_gi_all_cascades()) {
 #ifdef GL_EXT_control_flow_attributes
-	[[dont_unroll]]
+		[[dont_unroll]]
 #endif
-	for (int c = 0; c < 3; c++) {
-		vec3 c_irr;
-		vec3 c_bn;
-		float c_vis;
-		float c_fade;
-		vec4 aperture;
-		if (!ange_sample_gi_cascade(c, world_pos, world_normal, need_bent, c_irr, c_bn, c_vis, c_fade, aperture)) {
-			if (hit) {
-				break;
-			}
-			continue;
-		}
-		if (!hit) {
-			if (c == 0 && ange_voxel_lobe_c0_enabled()) {
-				// The local cosine integral includes radiance only on hit directions.
-				// Keep escaped directions available to the material's reflection source.
-				r_rough_surface = vec4(c_irr, clamp(1.0 - aperture.a, 0.0, 1.0)) * c_fade;
-				if (!sc_scene_use_ambient_cubemap()) {
-					// The flat ambient boundary also includes rays below the horizon.
-					c_irr += aperture.rgb;
+		for (int c = sc_skip_gi_cascade0() ? 1 : 0; c < 3; c++) {
+			vec3 c_irr;
+			vec3 c_bn;
+			float c_vis;
+			float c_fade;
+			vec4 aperture;
+			if (!ange_sample_gi_cascade(c, world_pos, world_normal, need_bent, c_irr, c_bn, c_vis, c_fade, aperture)) {
+				if (hit) {
+					break;
 				}
-				r_aperture = vec4(aperture.rgb * min(1.0, screen_sky / max(aperture.a, 1e-5)), 1.0);
+				continue;
 			}
-			if (ange_lighting_disabled(ANGE_NO_VOXEL_VISIBILITY)) {
-				r_aperture = vec4(0.0);
-				c_vis = 1.0;
-			}
-			world_irr = c_irr;
-			bent_n = c_bn;
-			sky_vis = c_vis;
-			first_fade = c_fade;
-			hit = true;
-			if (c_fade >= 0.99) {
+			if (!hit) {
+				if (!sc_skip_gi_cascade0() && c == 0 && ange_voxel_lobe_c0_enabled()) {
+					// The local cosine integral includes radiance only on hit directions.
+					// Keep escaped directions available to the material's reflection source.
+					r_rough_surface = vec4(c_irr, clamp(1.0 - aperture.a, 0.0, 1.0)) * c_fade;
+					if (!sc_scene_use_ambient_cubemap()) {
+						// The flat ambient boundary also includes rays below the horizon.
+						c_irr += aperture.rgb;
+					}
+					r_aperture = vec4(aperture.rgb * min(1.0, screen_sky / max(aperture.a, 1e-5)), 1.0);
+				}
+				if (ange_lighting_disabled(ANGE_NO_VOXEL_VISIBILITY)) {
+					r_aperture = vec4(0.0);
+					c_vis = 1.0;
+				}
+				world_irr = c_irr;
+				bent_n = c_bn;
+				sky_vis = c_vis;
+				first_fade = c_fade;
+				hit = true;
+				if (c_fade >= 0.99) {
+					break;
+				}
+			} else {
+				r_aperture.a *= first_fade;
+				world_irr = mix(c_irr, world_irr, first_fade);
+				if (need_bent) {
+					bent_n = normalize(mix(c_bn, bent_n, first_fade));
+				}
+				sky_vis = mix(c_vis, sky_vis, first_fade);
 				break;
 			}
-		} else {
-			r_aperture.a *= first_fade;
-			world_irr = mix(c_irr, world_irr, first_fade);
-			if (need_bent) {
-				bent_n = normalize(mix(c_bn, bent_n, first_fade));
-			}
-			sky_vis = mix(c_vis, sky_vis, first_fade);
-			break;
 		}
 	}
 

@@ -320,6 +320,7 @@ public:
 		bool uses_override_position = false;
 		bool uses_z_clip_scale = false;
 		bool uses_skip_vertex_transform = false;
+		bool uses_light_vertex = false;
 		bool uses_in_shadow_pass = false;
 		bool writes_depth = false;
 		bool writes_modelview_or_projection = false;

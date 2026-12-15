@@ -85,7 +85,27 @@ bool sc_tile_area_shadows() {
 	return ((sc_packed_0() >> 19) & 1U) != 0;
 }
 
+#ifndef ANGE_TILE_LIGHTING_PASS
+// Reuses bit 19 in forward PASS_MODE_COLOR (where tile_area_shadows is unused) to
+// dead-code-eliminate directional PSSM/PCSS shadow evaluation on instances beyond fade_to.
+// Compile-time false in ANGE_FORWARD_WORLD_REFLECTIONS (only bound inside the near voxel box)
+// so the heavy reflection shader pays zero extra SPIR-V/link budget on Adreno qglc.
+bool sc_skip_directional_shadows() {
+#if defined(ANGE_FORWARD_WORLD_REFLECTIONS) || defined(UBERSHADER)
+	return false;
+#else
+	return ((sc_packed_0() >> 19) & 1U) != 0;
+#endif
+}
+#endif
+
 bool sc_use_light_projector() {
+	return ((sc_packed_0() >> 0) & 1U) != 0;
+}
+
+// Reuses bit 0 in SHADOW_PASS / MODE_RENDER_DEPTH (where light projectors are unused)
+// so IN_SHADOW_PASS folds at PSO compile time for both shadow maps (true) and depth prepass (false).
+bool sc_in_shadow_pass() {
 	return ((sc_packed_0() >> 0) & 1U) != 0;
 }
 
@@ -179,6 +199,66 @@ uint sc_directional_soft_shadow_samples() {
 
 uint sc_directional_penumbra_shadow_samples() {
 	return (sc_packed_1() >> 6) & 63U;
+}
+
+// Reuses bits 6..11 of sc_packed_1 (unused directional_penumbra_shadow_samples in ange_unified)
+// for compile-time forward specialization flags (zero new constant_ids, zero ABI impact).
+// Under UBERSHADER, packed constants are runtime push constants so these fold to their
+// unconditional runtime-checked defaults, keeping ubershader CFG lean on Metal/Vulkan compilers.
+//   bit  6: sc_skip_gi_cascade0()       — outside Cascade 0 32x16x32 probe volume
+//   bit  7: sc_skip_gi_all_cascades()   — outside all 3 world GI cascades
+//   bit  8: sc_main_camera_world_gi()   — main camera with world GI active (DCEs probe-capture & no-GI paths)
+//   bit  9: sc_skip_native_ap()         — aerial perspective off or instance within 100m start distance
+//   bit 10: sc_skip_native_height_fog() — native height fog off or instance within excluded start distance
+//   bit 11: sc_has_capsule_ao()         — scene has at least one active character AO capsule
+bool sc_skip_gi_cascade0() {
+#if defined(ANGE_TILE_LIGHTING_PASS) || defined(ANGE_FORWARD_WORLD_REFLECTIONS) || defined(UBERSHADER)
+	return false;
+#else
+	return ((sc_packed_1() >> 6) & 1U) != 0;
+#endif
+}
+
+bool sc_skip_gi_all_cascades() {
+#if defined(ANGE_TILE_LIGHTING_PASS) || defined(ANGE_FORWARD_WORLD_REFLECTIONS) || defined(UBERSHADER)
+	return false;
+#else
+	return ((sc_packed_1() >> 7) & 1U) != 0;
+#endif
+}
+
+bool sc_main_camera_world_gi() {
+#if defined(ANGE_TILE_LIGHTING_PASS) || defined(UBERSHADER)
+	return false;
+#else
+	return ((sc_packed_1() >> 8) & 1U) != 0;
+#endif
+}
+
+bool sc_skip_native_ap() {
+#if defined(ANGE_TILE_LIGHTING_PASS) || defined(CUSTOM_FOG_USED) || defined(UBERSHADER)
+	return false;
+#else
+	return ((sc_packed_1() >> 9) & 1U) != 0;
+#endif
+}
+
+bool sc_skip_native_height_fog() {
+#if defined(ANGE_TILE_LIGHTING_PASS) || defined(CUSTOM_FOG_USED) || defined(UBERSHADER)
+	return false;
+#else
+	return ((sc_packed_1() >> 10) & 1U) != 0;
+#endif
+}
+
+bool sc_has_capsule_ao() {
+#ifdef ANGE_TILE_LIGHTING_PASS
+	return false;
+#elif defined(UBERSHADER)
+	return true;
+#else
+	return ((sc_packed_1() >> 11) & 1U) != 0;
+#endif
 }
 
 #define SHADER_COUNT_NONE 0

@@ -873,6 +873,16 @@ public:
 			r_out[i] = 0.0f;
 		}
 	}
+	float get_directional_max_shadow_distance(uint32_t p_directional_light_count) const {
+		const uint32_t count = MIN(p_directional_light_count, max_directional_lights);
+		float max_dist = 0.0f;
+		for (uint32_t i = 0; i < count; i++) {
+			if (directional_lights[i].shadow_opacity > 0.001f) {
+				max_dist = MAX(max_dist, -directional_lights[i].fade_to);
+			}
+		}
+		return max_dist;
+	}
 	void update_light_buffers(RenderDataRD *p_render_data, const PagedArray<RID> &p_lights, const Transform3D &p_camera_transform, RID p_shadow_atlas, bool p_using_shadows, uint32_t &r_directional_light_count, uint32_t &r_positional_light_count, bool &r_directional_light_soft_shadows, uint32_t p_shadow_light_types = UINT32_MAX);
 
 	/* REFLECTION PROBE */

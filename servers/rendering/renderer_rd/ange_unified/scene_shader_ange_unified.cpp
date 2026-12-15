@@ -80,6 +80,7 @@ void SceneShaderAngeUnified::ShaderData::set_code(const String &p_code) {
 	uses_override_position = false;
 	uses_z_clip_scale = false;
 	uses_skip_vertex_transform = false;
+	uses_light_vertex = false;
 	uses_in_shadow_pass = false;
 	writes_depth = false;
 	writes_modelview_or_projection = false;
@@ -234,6 +235,7 @@ void SceneShaderAngeUnified::ShaderData::set_code(const String &p_code) {
 	uses_vertex_view_or_projection = gen_code.uses_vertex_view_or_projection;
 	uses_z_clip_scale = gen_code.defines.has("#define Z_CLIP_SCALE_USED\n");
 	uses_skip_vertex_transform = gen_code.defines.has("#define SKIP_TRANSFORM_USED\n");
+	uses_light_vertex = gen_code.defines.has("#define LIGHT_VERTEX_USED\n");
 	uses_in_shadow_pass = p_code.contains("IN_SHADOW_PASS");
 	uses_inline_fog |= writes_depth || uses_override_position;
 	uses_screen_texture_mipmaps = gen_code.uses_screen_texture_mipmaps;
@@ -269,7 +271,42 @@ void SceneShaderAngeUnified::ShaderData::set_code(const String &p_code) {
 		gen_code.defines.push_back("\n#define FRAGMENT_DEPTH_USED\n");
 	}
 
-	SceneShaderAngeUnified::singleton->shader.version_set_code(version, gen_code.code, gen_code.uniforms, gen_code.stage_globals[ShaderCompiler::STAGE_VERTEX], gen_code.stage_globals[ShaderCompiler::STAGE_FRAGMENT], gen_code.defines);
+	auto wrap_depth_only_varyings = [](const String &p_globals, bool p_is_vertex) -> String {
+		if (!p_globals.contains("layout(location=")) {
+			return p_globals;
+		}
+		const String qualifier = p_is_vertex ? " out " : " in ";
+		Vector<String> lines = p_globals.split("\n");
+		String out;
+		for (int i = 0; i < lines.size(); i++) {
+			const String &line = lines[i];
+			if (line.begins_with("layout(location=")) {
+				const int qpos = line.find(qualifier);
+				if (qpos >= 0) {
+					// In empty-fragment depth-only passes (ANGE_SHADOW_DEPTH_ONLY), demote user
+					// varyings to plain globals so SPIR-V DCE eliminates VPC outputs and any
+					// normal/varying-only vertex work (e.g. terrain normal computation in depth prepass).
+					out += "#ifdef ANGE_SHADOW_DEPTH_ONLY\n";
+					out += line.substr(qpos + qualifier.length()) + "\n";
+					out += "#else\n";
+					out += line + "\n";
+					out += "#endif";
+				} else {
+					out += line;
+				}
+			} else {
+				out += line;
+			}
+			if (i + 1 < lines.size()) {
+				out += "\n";
+			}
+		}
+		return out;
+	};
+	String vertex_globals = wrap_depth_only_varyings(gen_code.stage_globals[ShaderCompiler::STAGE_VERTEX], true);
+	String fragment_globals = wrap_depth_only_varyings(gen_code.stage_globals[ShaderCompiler::STAGE_FRAGMENT], false);
+
+	SceneShaderAngeUnified::singleton->shader.version_set_code(version, gen_code.code, gen_code.uniforms, vertex_globals, fragment_globals, gen_code.defines);
 
 	ubo_size = gen_code.uniform_total_size;
 	ubo_offsets = gen_code.uniform_offsets;
