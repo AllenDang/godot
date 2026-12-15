@@ -111,19 +111,28 @@ float ign(vec2 pixel, uint frame) {
 	return fract(52.9829189 * fract(dot(pixel, vec2(0.06711056, 0.00583715))));
 }
 
-half cylinder_h(half speed, half d) {
-	// smoothstep has undefined results for equal edges.
-	return speed > half(0.0) ? half(1.0) - smoothstep(half(0.95) * speed, half(1.05) * speed, d) : half(0.0);
+half smoothstep_unit_h(half t) {
+	t = clamp(t, half(0.0), half(1.0));
+	return t * t * (half(3.0) - half(2.0) * t);
 }
 
-half weight_h(vec2 x, vec2 y, half d, float inv_extent) {
-	half fg = clamp(half(1.0 - (y.x - x.x) * inv_extent), half(0.0), half(1.0));
-	half bg = clamp(half(1.0 - (x.x - y.x) * inv_extent), half(0.0), half(1.0));
-	half xy = half(x.y);
+half weight_fast_h(float xz, half inv_xy, half cyl_x_lo, half inv_cyl_x, vec2 y, half d, float inv_extent) {
+	half fg = clamp(half(1.0 - (y.x - xz) * inv_extent), half(0.0), half(1.0));
+	half bg = clamp(half(1.0 - (xz - y.x) * inv_extent), half(0.0), half(1.0));
 	half yy = half(y.y);
-	half cone_y = max(half(1.0) - d / max(yy, half(0.5)), half(0.0));
-	half cone_x = max(half(1.0) - d / max(xy, half(0.5)), half(0.0));
-	return fg * cone_y + bg * cone_x + half(2.0) * cylinder_h(xy, d) * cylinder_h(yy, d);
+	half inv_yy = half(1.0) / max(yy, half(0.5));
+	half cone_y = max(half(1.0) - d * inv_yy, half(0.0));
+	half cone_x = max(half(1.0) - d * inv_xy, half(0.0));
+	half cyl = half(0.0);
+	if (inv_cyl_x > half(0.0) && yy > half(0.0)) {
+		half cx = half(1.0) - smoothstep_unit_h((d - cyl_x_lo) * inv_cyl_x);
+		if (cx > half(0.0)) {
+			half inv_cy = yy >= half(0.5) ? (half(10.0) * inv_yy) : (half(10.0) / yy);
+			half cy = half(1.0) - smoothstep_unit_h((d - half(0.95) * yy) * inv_cy);
+			cyl = half(2.0) * cx * cy;
+		}
+	}
+	return fg * cone_y + bg * cone_x + cyl;
 }
 
 void main() {
@@ -197,52 +206,115 @@ void main() {
 		}
 	}
 
-	half total = half(1.0 / max(v.w, 0.5));
+	half inv_vw = half(1.0 / max(v.w, 0.5));
+	half cyl_x_lo = half(0.95 * v.w);
+	half inv_cyl_x = v.w > 0.0 ? half(10.0 / v.w) : half(0.0);
+	half total = inv_vw;
 	hvec3 sum = center.rgb * total;
-	for (int k = 1; k <= 9; ++k) {
-		float t = (float(k) + 0.75 * jitter) / 9.5;
-		vec2 delta0;
-		vec2 delta1;
-		float d0;
-		float d1;
-		if (use_curve_c) {
-			float scale_k = ((k & 1) == 0 && v.w > 1.0) ? clamp(nb.w / max(length(v0_c), 0.5), 1.0, 1.35) : 1.0;
-			float s = t * scale_k;
+	float z_tol = 0.08 * v.z;
+	float z_lo = v.z - z_tol;
+	bool can_mirror = v.w > 1.0;
+	vec2 uv_min = inv_size * 0.5;
+	vec2 uv_max = 1.0 - uv_min;
+	ivec2 max_p = size - 1;
+
+	if (!use_curve_c) {
+		// Straight-line fast path: 2-pair (4-wide) batched velocity_flat & branchless color fetches
+		// saturate Mali Valhall's 4-wide texture pipeline and eliminate per-tap curve/sqrt/branch overhead.
+		float t_step = 1.0 / 9.5;
+		vec2 dir_odd = dir_c * nb.w;
+		vec2 dir_even = dir_n * nb.w;
+		float d_scale = nb.w;
+		for (int k = 1; k <= 7; k += 2) {
+			float ta = (float(k) + 0.75 * jitter) * t_step;
+			float tb = (float(k + 1) + 0.75 * jitter) * t_step;
+			vec2 da = dir_odd * ta;
+			vec2 db = dir_even * tb;
+			half d_a = half(ta * d_scale);
+			half d_b = half(tb * d_scale);
+			ivec2 p0a = clamp(p + ivec2(round(da)), ivec2(0), max_p);
+			ivec2 p1a = clamp(p + ivec2(round(-da)), ivec2(0), max_p);
+			ivec2 p0b = clamp(p + ivec2(round(db)), ivec2(0), max_p);
+			ivec2 p1b = clamp(p + ivec2(round(-db)), ivec2(0), max_p);
+			vec2 y0a = texelFetch(velocity_flat, to_flat(p0a, flat_scale, flat_max), 0).zw;
+			vec2 y1a = texelFetch(velocity_flat, to_flat(p1a, flat_scale, flat_max), 0).zw;
+			vec2 y0b = texelFetch(velocity_flat, to_flat(p0b, flat_scale, flat_max), 0).zw;
+			vec2 y1b = texelFetch(velocity_flat, to_flat(p1b, flat_scale, flat_max), 0).zw;
+
+			vec2 uv0a = abs(y0a.x - v.z) < z_tol ? clamp(uv_center + da * inv_size, uv_min, uv_max) : (vec2(p0a) + 0.5) * inv_size;
+			vec2 uv1a = abs(y1a.x - v.z) < z_tol ? clamp(uv_center - da * inv_size, uv_min, uv_max) : (vec2(p1a) + 0.5) * inv_size;
+			vec2 uv0b = abs(y0b.x - v.z) < z_tol ? clamp(uv_center + db * inv_size, uv_min, uv_max) : (vec2(p0b) + 0.5) * inv_size;
+			vec2 uv1b = abs(y1b.x - v.z) < z_tol ? clamp(uv_center - db * inv_size, uv_min, uv_max) : (vec2(p1b) + 0.5) * inv_size;
+
+			hvec3 c0a = finite_hdr_h(hvec4(textureLod(color, uv0a, 0.0))).rgb;
+			hvec3 c1a = finite_hdr_h(hvec4(textureLod(color, uv1a, 0.0))).rgb;
+			hvec3 c0b = finite_hdr_h(hvec4(textureLod(color, uv0b, 0.0))).rgb;
+			hvec3 c1b = finite_hdr_h(hvec4(textureLod(color, uv1b, 0.0))).rgb;
+
+			half w0a = weight_fast_h(v.z, inv_vw, cyl_x_lo, inv_cyl_x, y0a, d_a, inv_extent);
+			half w1a = weight_fast_h(v.z, inv_vw, cyl_x_lo, inv_cyl_x, y1a, d_a, inv_extent);
+			half w0b = weight_fast_h(v.z, inv_vw, cyl_x_lo, inv_cyl_x, y0b, d_b, inv_extent);
+			half w1b = weight_fast_h(v.z, inv_vw, cyl_x_lo, inv_cyl_x, y1b, d_b, inv_extent);
+
+			if (can_mirror) {
+				if (y0a.x < z_lo && y0a.y < 0.5) { c0a = c1a; w0a = max(w0a, w1a * half(0.5)); }
+				else if (y1a.x < z_lo && y1a.y < 0.5) { c1a = c0a; w1a = max(w1a, w0a * half(0.5)); }
+				if (y0b.x < z_lo && y0b.y < 0.5) { c0b = c1b; w0b = max(w0b, w1b * half(0.5)); }
+				else if (y1b.x < z_lo && y1b.y < 0.5) { c1b = c0b; w1b = max(w1b, w0b * half(0.5)); }
+			}
+			sum += (c0a * w0a + c1a * w1a) + (c0b * w0b + c1b * w1b);
+			total += (w0a + w1a) + (w0b + w1b);
+		}
+		// Final odd pair k = 9.
+		{
+			float t9 = (9.0 + 0.75 * jitter) * t_step;
+			vec2 d9 = dir_odd * t9;
+			half dh9 = half(t9 * d_scale);
+			ivec2 p0 = clamp(p + ivec2(round(d9)), ivec2(0), max_p);
+			ivec2 p1 = clamp(p + ivec2(round(-d9)), ivec2(0), max_p);
+			vec2 y0 = texelFetch(velocity_flat, to_flat(p0, flat_scale, flat_max), 0).zw;
+			vec2 y1 = texelFetch(velocity_flat, to_flat(p1, flat_scale, flat_max), 0).zw;
+			vec2 uv0 = abs(y0.x - v.z) < z_tol ? clamp(uv_center + d9 * inv_size, uv_min, uv_max) : (vec2(p0) + 0.5) * inv_size;
+			vec2 uv1 = abs(y1.x - v.z) < z_tol ? clamp(uv_center - d9 * inv_size, uv_min, uv_max) : (vec2(p1) + 0.5) * inv_size;
+			hvec3 c0 = finite_hdr_h(hvec4(textureLod(color, uv0, 0.0))).rgb;
+			hvec3 c1 = finite_hdr_h(hvec4(textureLod(color, uv1, 0.0))).rgb;
+			half w0 = weight_fast_h(v.z, inv_vw, cyl_x_lo, inv_cyl_x, y0, dh9, inv_extent);
+			half w1 = weight_fast_h(v.z, inv_vw, cyl_x_lo, inv_cyl_x, y1, dh9, inv_extent);
+			if (can_mirror) {
+				if (y0.x < z_lo && y0.y < 0.5) { c0 = c1; w0 = max(w0, w1 * half(0.5)); }
+				else if (y1.x < z_lo && y1.y < 0.5) { c1 = c0; w1 = max(w1, w0 * half(0.5)); }
+			}
+			sum += c0 * w0 + c1 * w1;
+			total += w0 + w1;
+		}
+	} else {
+		float even_scale = can_mirror ? clamp(nb.w / max(length(v0_c), 0.5), 1.0, 1.35) : 1.0;
+		for (int k = 1; k <= 9; ++k) {
+			float t = (float(k) + 0.75 * jitter) / 9.5;
+			float s = ((k & 1) == 0) ? (t * even_scale) : t;
 			vec2 lin = v0_c * s;
 			vec2 quad = 0.5 * acc_c * (s * s);
-			delta0 = lin + quad;
-			delta1 = -lin + quad;
-			d0 = length(delta0);
-			d1 = length(delta1);
-		} else {
-			float d = t * nb.w;
-			delta0 = ((k & 1) != 0 ? dir_c : dir_n) * d;
-			delta1 = -delta0;
-			d0 = d;
-			d1 = d;
+			vec2 delta0 = lin + quad;
+			vec2 delta1 = -lin + quad;
+			float d0 = length(delta0);
+			float d1 = length(delta1);
+			ivec2 p0 = clamp(p + ivec2(round(delta0)), ivec2(0), max_p);
+			ivec2 p1 = clamp(p + ivec2(round(delta1)), ivec2(0), max_p);
+			vec2 y0 = texelFetch(velocity_flat, to_flat(p0, flat_scale, flat_max), 0).zw;
+			vec2 y1 = texelFetch(velocity_flat, to_flat(p1, flat_scale, flat_max), 0).zw;
+			half w0 = weight_fast_h(v.z, inv_vw, cyl_x_lo, inv_cyl_x, y0, half(d0), inv_extent);
+			half w1 = weight_fast_h(v.z, inv_vw, cyl_x_lo, inv_cyl_x, y1, half(d1), inv_extent);
+			vec2 uv0 = abs(y0.x - v.z) < z_tol ? clamp(uv_center + delta0 * inv_size, uv_min, uv_max) : (vec2(p0) + 0.5) * inv_size;
+			vec2 uv1 = abs(y1.x - v.z) < z_tol ? clamp(uv_center + delta1 * inv_size, uv_min, uv_max) : (vec2(p1) + 0.5) * inv_size;
+			hvec3 c0 = finite_hdr_h(hvec4(textureLod(color, uv0, 0.0))).rgb;
+			hvec3 c1 = finite_hdr_h(hvec4(textureLod(color, uv1, 0.0))).rgb;
+			if (can_mirror) {
+				if (y0.x < z_lo && y0.y < 0.5) { c0 = c1; w0 = max(w0, w1 * half(0.5)); }
+				else if (y1.x < z_lo && y1.y < 0.5) { c1 = c0; w1 = max(w1, w0 * half(0.5)); }
+			}
+			sum += c0 * w0 + c1 * w1;
+			total += w0 + w1;
 		}
-		ivec2 p0 = clamp(p + ivec2(round(delta0)), ivec2(0), size - 1);
-		ivec2 p1 = clamp(p + ivec2(round(delta1)), ivec2(0), size - 1);
-		// Match each radiance tap to its own depth and speed, without filtering across edges.
-		vec2 y0 = texelFetch(velocity_flat, to_flat(p0, flat_scale, flat_max), 0).zw;
-		vec2 y1 = texelFetch(velocity_flat, to_flat(p1, flat_scale, flat_max), 0).zw;
-		half w0 = weight_h(v.zw, y0, half(d0), inv_extent);
-		half w1 = weight_h(v.zw, y1, half(d1), inv_extent);
-		// Use subpixel bilinear color on continuous-depth moving surfaces; keep crisp texelFetch across depth discontinuities.
-		bool cont0 = abs(y0.x - v.z) < 0.08 * v.z;
-		bool cont1 = abs(y1.x - v.z) < 0.08 * v.z;
-		hvec3 c0 = finite_hdr_h(hvec4(cont0 ? textureLod(color, clamp(uv_center + delta0 * inv_size, inv_size * 0.5, 1.0 - inv_size * 0.5), 0.0) : texelFetch(color, p0, 0))).rgb;
-		hvec3 c1 = finite_hdr_h(hvec4(cont1 ? textureLod(color, clamp(uv_center + delta1 * inv_size, inv_size * 0.5, 1.0 - inv_size * 0.5), 0.0) : texelFetch(color, p1, 0))).rgb;
-		// Mirror the opposite unoccluded sample when a static foreground occludes one side.
-		if (y0.x < v.z - 0.08 * v.z && y0.y < 0.5 && v.w > 1.0) {
-			c0 = c1;
-			w0 = max(w0, w1 * half(0.5));
-		} else if (y1.x < v.z - 0.08 * v.z && y1.y < 0.5 && v.w > 1.0) {
-			c1 = c0;
-			w1 = max(w1, w0 * half(0.5));
-		}
-		sum += c0 * w0 + c1 * w1;
-		total += w0 + w1;
 	}
 	hvec3 out_rgb = clamp(sum / max(total, half(1e-4)), hvec3(0.0), hvec3(65504.0));
 #ifdef FUSE_SEP_TRANS

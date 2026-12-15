@@ -213,6 +213,20 @@ RID MotionBlur::process(const Ref<RenderSceneBuffersRD> &rb, const RenderSceneDa
 		MaterialStorage::store_camera(inv, u.inverse_projection);
 		const Projection previous = correction * scene.prev_view_projection[eye];
 		MaterialStorage::store_camera(reset ? Projection() : previous * scene.prev_cam_transform.affine_inverse() * scene.cam_transform * inv, u.reprojection);
+		auto proj_equal = [](const Projection &a, const Projection &b) {
+			for (int c = 0; c < 4; ++c) {
+				for (int r = 0; r < 4; ++r) {
+					if (a.columns[c][r] != b.columns[c][r]) {
+						return false;
+					}
+				}
+			}
+			return true;
+		};
+		const bool camera_stationary = !reset && scene.cam_transform == scene.prev_cam_transform && proj_equal(scene.view_projection[eye], scene.prev_view_projection[eye]);
+		const bool simple_persp = !scene.cam_orthogonal &&
+				Math::abs(inv.columns[0][2]) < 1e-7f && Math::abs(inv.columns[1][2]) < 1e-7f &&
+				Math::abs(inv.columns[0][3]) < 1e-7f && Math::abs(inv.columns[1][3]) < 1e-7f;
 		for (int axis = 0; axis < 2; ++axis) {
 			u.target_size[axis] = size[axis];
 			u.internal_size[axis] = src[axis];
@@ -226,6 +240,7 @@ RID MotionBlur::process(const Ref<RenderSceneBuffersRD> &rb, const RenderSceneDa
 		u.orthogonal = scene.cam_orthogonal;
 		u.multiview = views > 1;
 		u.static_motion = reset;
+		u.pad = (camera_stationary ? 1u : 0u) | (simple_persp ? 2u : 0u);
 		u.inv_depth_size[0] = 1.0f / float(MAX(max_src.x, 1));
 		u.inv_depth_size[1] = 1.0f / float(MAX(max_src.y, 1));
 		rd->buffer_update(view->uniforms[eye], 0, sizeof(u), &u);

@@ -85,38 +85,57 @@ void main() {
 	vec4 dg01 = textureGather(depth, vec2(center.x, y2) * inv_d, 0);
 	float d_br = texelFetch(depth, ivec2(x2, y2), 0).r;
 	float z = dg00.y;
-	if (dg00.w > z) { z = dg00.w; closest = ivec2(x0, y0); }
-	if (dg00.z > z) { z = dg00.z; closest = ivec2(center.x, y0); }
-	if (dg10.z > z) { z = dg10.z; closest = ivec2(x2, y0); }
-	if (dg00.x > z) { z = dg00.x; closest = ivec2(x0, center.y); }
-	if (dg10.y > z) { z = dg10.y; closest = ivec2(x2, center.y); }
-	if (dg01.x > z) { z = dg01.x; closest = ivec2(x0, y2); }
-	if (dg01.y > z) { z = dg01.y; closest = ivec2(center.x, y2); }
-	if (d_br > z) { z = d_br; closest = ivec2(x2, y2); }
+	// Vector max skips all 8 neighbor closest branches on flat/sky/center-closest pixels (~80% of frame).
+	float z_max = max(max(max(dg00.x, dg00.y), max(dg00.z, dg00.w)), max(max(dg10.z, dg10.y), max(max(dg01.x, dg01.y), d_br)));
+	if (z_max > z) {
+		z = z_max;
+		if (dg00.w == z_max) closest = ivec2(x0, y0);
+		else if (dg00.z == z_max) closest = ivec2(center.x, y0);
+		else if (dg10.z == z_max) closest = ivec2(x2, y0);
+		else if (dg00.x == z_max) closest = ivec2(x0, center.y);
+		else if (dg10.y == z_max) closest = ivec2(x2, center.y);
+		else if (dg01.x == z_max) closest = ivec2(x0, y2);
+		else if (dg01.y == z_max) closest = ivec2(center.x, y2);
+		else closest = ivec2(x2, y2);
+	}
 #endif
-	vec2 uv = (vec2(closest) + 0.5 + params.jitter_px) / params.internal_size;
-	vec4 clip = vec4(uv * 2.0 - 1.0, z, 1.0);
 	float linear_z;
+	vec2 v_px = vec2(0.0);
+	float speed = 0.0;
+	bool simple_persp = (params.pad & 2u) != 0u;
+	bool cam_stationary = (params.pad & 1u) != 0u;
 	if (params.orthogonal != 0u) {
 		linear_z = mix(params.far_z, params.near_z, z);
+	} else if (simple_persp) {
+		float vz = fma(params.inverse_projection[2].z, z, params.inverse_projection[3].z);
+		float vw = fma(params.inverse_projection[2].w, z, params.inverse_projection[3].w);
+		linear_z = -vz / max(vw, 1e-8);
 	} else {
-		float vz = dot(vec4(params.inverse_projection[0].z, params.inverse_projection[1].z, params.inverse_projection[2].z, params.inverse_projection[3].z), clip);
-		float vw = dot(vec4(params.inverse_projection[0].w, params.inverse_projection[1].w, params.inverse_projection[2].w, params.inverse_projection[3].w), clip);
+		vec2 uv_z = (vec2(closest) + 0.5 + params.jitter_px) / params.internal_size;
+		vec4 clip_z = vec4(uv_z * 2.0 - 1.0, z, 1.0);
+		float vz = dot(vec4(params.inverse_projection[0].z, params.inverse_projection[1].z, params.inverse_projection[2].z, params.inverse_projection[3].z), clip_z);
+		float vw = dot(vec4(params.inverse_projection[0].w, params.inverse_projection[1].w, params.inverse_projection[2].w, params.inverse_projection[3].w), clip_z);
 		linear_z = -vz / max(vw, 1e-8);
 	}
 
-	vec2 v_px = vec2(0.0);
-	float speed = 0.0;
 	if (params.shutter_scale != 0.0) {
 		vec2 v = texelFetch(velocity, closest, closest_sample).rg;
-		if (params.static_motion != 0u || all(equal(v, vec2(-1.0))) || any(isnan(v)) || any(isinf(v))) {
-			vec4 prev = params.reprojection * clip;
-			v = prev.xy / max(prev.w, 1e-8) * 0.5 + 0.5 - uv;
-		} else if (params.multiview != 0u) {
-			v *= vec2(-0.5, 0.5);
+		bool use_static = params.static_motion != 0u || all(equal(v, vec2(-1.0))) || any(isnan(v)) || any(isinf(v));
+		if (use_static) {
+			if (!cam_stationary) {
+				vec2 uv = (vec2(closest) + 0.5 + params.jitter_px) / params.internal_size;
+				vec4 prev = params.reprojection * vec4(uv * 2.0 - 1.0, z, 1.0);
+				v = prev.xy / max(prev.w, 1e-8) * 0.5 + 0.5 - uv;
+				v_px = v * (params.target_size * params.shutter_scale);
+				speed = length(v_px);
+			}
+		} else {
+			if (params.multiview != 0u) {
+				v *= vec2(-0.5, 0.5);
+			}
+			v_px = v * (params.target_size * params.shutter_scale);
+			speed = length(v_px);
 		}
-		v_px = v * (params.target_size * params.shutter_scale);
-		speed = length(v_px);
 		if (speed > params.max_radius_px) {
 			v_px *= params.max_radius_px / speed;
 			speed = params.max_radius_px;
@@ -129,10 +148,16 @@ void main() {
 	// Fused 16x16 TILE_MAX reduction directly in-workgroup (1-barrier subgroup reduction vs 8-barrier LDS tree).
 #ifdef USE_SUBGROUP_REDUCE
 	float sg_max = subgroupMax(speed);
-	float sg_min = subgroupMin(speed);
-	uint win_lane = subgroupBallotFindLSB(subgroupBallot(speed == sg_max));
-	if (gl_SubgroupInvocationID == win_lane) {
-		tile_red[gl_SubgroupID] = vec4(v_px, sg_min, sg_max);
+	if (sg_max == 0.0) {
+		if (gl_SubgroupInvocationID == 0u) {
+			tile_red[gl_SubgroupID] = vec4(0.0);
+		}
+	} else {
+		float sg_min = subgroupMin(speed);
+		uint win_lane = subgroupBallotFindLSB(subgroupBallot(speed == sg_max));
+		if (gl_SubgroupInvocationID == win_lane) {
+			tile_red[gl_SubgroupID] = vec4(v_px, sg_min, sg_max);
+		}
 	}
 	barrier();
 	if (gl_SubgroupID == 0u) {
@@ -148,10 +173,16 @@ void main() {
 			best_min = min(best_min, e.z);
 		}
 		float w_max = subgroupMax(best_max);
-		float w_min = subgroupMin(best_min);
-		uint w_lane = subgroupBallotFindLSB(subgroupBallot(best_max == w_max));
-		if (gl_SubgroupInvocationID == w_lane) {
-			imageStore(dst_tile, ivec2(gl_WorkGroupID.xy), vec4(best_v, w_min, length(best_v)));
+		if (w_max <= 0.0) {
+			if (gl_SubgroupInvocationID == 0u) {
+				imageStore(dst_tile, ivec2(gl_WorkGroupID.xy), vec4(0.0));
+			}
+		} else {
+			float w_min = subgroupMin(best_min);
+			uint w_lane = subgroupBallotFindLSB(subgroupBallot(best_max == w_max));
+			if (gl_SubgroupInvocationID == w_lane) {
+				imageStore(dst_tile, ivec2(gl_WorkGroupID.xy), vec4(best_v, w_min, length(best_v)));
+			}
 		}
 	}
 #else

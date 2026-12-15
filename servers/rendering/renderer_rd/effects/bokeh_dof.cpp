@@ -183,7 +183,7 @@ public:
 } // namespace RendererRD
 
 struct BokehDOF::Diaphragm {
-	enum Pass { COC, PREFILTER, TILE_MIN, DILATE, GATHER, HIGHLIGHTS, HIGHLIGHTS_NEAR, FLOOD_FILL, FLOOD_FILL_TEMPORAL, COMPOSITE, PASS_COUNT };
+	enum Pass { COC, PREFILTER, PREFILTER_NO_SCATTER, TILE_MIN, DILATE, GATHER, HIGHLIGHTS, HIGHLIGHTS_NEAR, FLOOD_FILL, FLOOD_FILL_TEMPORAL, COMPOSITE, PASS_COUNT };
 	BokehDofAaaCocShaderRD coc;
 	BokehDofAaaDilateShaderRD dilate;
 	BokehDofAaaGatherShaderRD gather;
@@ -209,7 +209,7 @@ struct BokehDOF::Diaphragm {
 				(rd->limit_get(RD::LIMIT_SUBGROUP_OPERATIONS) & (RD::SUBGROUP_BASIC_BIT | RD::SUBGROUP_ARITHMETIC_BIT)) ==
 						(RD::SUBGROUP_BASIC_BIT | RD::SUBGROUP_ARITHMETIC_BIT);
 		const String sg_def = use_subgroups ? "#define USE_SUBGROUP_REDUCE\n" : "";
-		coc.initialize({ fp16_def, fp16_def + "#define PREFILTER\n" });
+		coc.initialize({ fp16_def, fp16_def + "#define PREFILTER\n", fp16_def + "#define PREFILTER\n#define NO_SCATTER\n" });
 		dilate.initialize({ "", "#define DILATE" });
 		gather.initialize(Vector<String>{ fp16_def });
 		highlights.initialize({ "", "#define NEAR_HIGHLIGHTS" });
@@ -226,7 +226,7 @@ struct BokehDOF::Diaphragm {
 		for (int i = 0; i < 5; ++i) {
 			ShaderRD *program = programs[i];
 			versions[i] = program->version_create();
-			const int count = (program == &gather) ? 1 : ((program == &composite) ? 3 : 2);
+			const int count = (program == &gather) ? 1 : ((program == &composite || program == &coc) ? 3 : 2);
 			for (int variant = 0; variant < count; ++variant, ++pass) {
 				shaders[pass] = program->version_get_shader(versions[i], variant);
 				const bool mrt = pass == PREFILTER || pass == GATHER || pass == FLOOD_FILL || pass == FLOOD_FILL_TEMPORAL;
@@ -649,6 +649,7 @@ void BokehDOF::bokeh_dof_aaa(const RenderDataRD *p_data, bool p_back_depth, bool
 		float chromatic_aberration, spherical_aberration;
 		uint32_t max_rings;
 		uint32_t eff_full_packed, eff_half_packed, eff_tiles_packed, pad1;
+		float sector, inv_sector, cos_half, sph_k;
 	} push{};
 	static_assert(sizeof(push) <= 128);
 	const bool af_active = lens.dof_physical_mode && lens.autofocus_enabled;
@@ -688,6 +689,12 @@ void BokehDOF::bokeh_dof_aaa(const RenderDataRD *p_data, bool p_back_depth, bool
 	push.eff_half_packed = pack_sz(eff_half);
 	push.eff_tiles_packed = pack_sz(eff_tiles);
 	push.pad1 = tier_budget.dof_max_scatter_sprites > 0 ? 1u : 0u;
+	push.sector = float(Math::TAU) / MAX(float(lens.aperture_blades), 3.0f);
+	push.inv_sector = 1.0f / push.sector;
+	push.cos_half = std::cos(0.5f * push.sector);
+	push.sph_k = Math::abs(lens.spherical_aberration) > 1e-4f
+			? (lens.spherical_aberration >= 0.0f ? lens.spherical_aberration * 0.85f : lens.spherical_aberration * 0.55f)
+			: 0.0f;
 	const StringName scope = SNAME("bokeh_dof");
 	RD *rd = RD::get_singleton();
 	auto *sets = UniformSetCacheRD::get_singleton();
@@ -894,15 +901,20 @@ void BokehDOF::bokeh_dof_aaa(const RenderDataRD *p_data, bool p_back_depth, bool
 			}
 			return eff_half;
 		};
+		const uint32_t gather_spec = (lens.blade_curvature >= 0.999f ? 1u : 0u) |
+				(lens.cats_eye_vignetting > 1e-4f ? 2u : 0u) |
+				(Math::abs(lens.spherical_aberration) > 1e-4f ? 4u : 0u) |
+				(lens.chromatic_aberration > 1e-4f ? 8u : 0u);
 		auto draw = [&](Pass pass, RID fb, const auto &...inputs) {
 			const bool scatter = pass == Pass::HIGHLIGHTS || pass == Pass::HIGHLIGHTS_NEAR;
 			const bool load = scatter || pass == Pass::COMPOSITE;
 			RID set = sets->get_cache(diaphragm->shaders[pass], 0, inputs...);
 			const Rect2i region = drs_active ? Rect2i(Point2i(), pass_extent(pass)) : Rect2i();
 			auto list = rd->draw_list_begin(fb, load ? RD::DRAW_DEFAULT_ALL : RD::DRAW_IGNORE_COLOR_ALL, Vector<Color>(), 1.0f, 0, region);
-			rd->draw_list_bind_render_pipeline(list, diaphragm->pipelines[pass].get_render_pipeline(RD::INVALID_ID, rd->framebuffer_get_format(fb)));
+			const uint32_t spec = (pass == Pass::GATHER) ? gather_spec : 0u;
+			rd->draw_list_bind_render_pipeline(list, diaphragm->pipelines[pass].get_render_pipeline(RD::INVALID_ID, rd->framebuffer_get_format(fb), false, 0, spec));
 			rd->draw_list_bind_uniform_set(list, set, 0);
-			if (pass == Pass::COC || pass == Pass::PREFILTER || pass == Pass::GATHER || scatter) {
+			if (pass == Pass::COC || pass == Pass::PREFILTER || pass == Pass::PREFILTER_NO_SCATTER || pass == Pass::GATHER || scatter) {
 				rd->draw_list_set_push_constant(list, &push, sizeof(push));
 			} else if (pass == Pass::TILE_MIN || pass == Pass::DILATE || pass == Pass::FLOOD_FILL || pass == Pass::COMPOSITE) {
 				const int32_t sz_push[4] = { eff_half.x, eff_half.y, eff_tiles.x, eff_tiles.y };
@@ -919,11 +931,15 @@ void BokehDOF::bokeh_dof_aaa(const RenderDataRD *p_data, bool p_back_depth, bool
 			RENDER_TIMESTAMP("DoF: CoC");
 		}
 		draw(Pass::COC, fbs->get_cache(coc), sample(0, depth), sample(1, autofocus_tex));
+		const bool scatter_enabled = tier_budget.dof_max_scatter_sprites > 0;
 		if (eye == 0) {
 			RENDER_TIMESTAMP("DoF: Prefilter");
 		}
-		draw(Pass::PREFILTER, fbs->get_cache(source, highlights), sample(0, color), sample(1, coc));
-		const bool scatter_enabled = tier_budget.dof_max_scatter_sprites > 0;
+		if (scatter_enabled) {
+			draw(Pass::PREFILTER, fbs->get_cache(source, highlights), sample(0, color), sample(1, coc));
+		} else {
+			draw(Pass::PREFILTER_NO_SCATTER, fbs->get_cache(source), sample(0, color), sample(1, coc));
+		}
 		if (eye == 0) {
 			RENDER_TIMESTAMP("DoF: Emit");
 		}

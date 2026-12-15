@@ -45,7 +45,9 @@ void main() {
 #else
 layout(set = 0, binding = 1) uniform sampler2D circles;
 layout(location = 0) out vec4 half_color_coc;
+#ifndef NO_SCATTER
 layout(location = 1) out vec4 highlights;
+#endif
 
 vec3 finite_hdr(ivec2 q) {
 	vec3 c = texelFetch(source, q, 0).rgb;
@@ -56,9 +58,8 @@ float peak(vec3 c) {
 	return max(c.r, max(c.g, c.b));
 }
 
+#ifndef NO_SCATTER
 // Constant-time polar quadrature of the diaphragm footprint (12 angles x 4 interior + 3 rim).
-// Replaces O(r^2) 2D grid summation (~961 atan/cos calls at max_coc) while staying accurate across
-// blades, curvature, cat's-eye vignetting, and spherical aberration.
 float inverse_area(float radius, vec2 field) {
 	const int NA = 12;
 	const float dtheta = TAU / float(NA);
@@ -93,47 +94,49 @@ float inverse_area(float radius, vec2 field) {
 	area *= dtheta;
 	return area >= 0.01 ? 1.0 / area : 0.0;
 }
+#endif
 
 void main() {
 	ivec2 p = ivec2(gl_FragCoord.xy) * 2;
 	ivec2 last = unpack_size(params.eff_full_packed) - 1;
-	float radii[4];
-	float nearest = 0.0, farthest = 0.0;
-	for (int i = 0; i < 4; ++i) {
-		ivec2 q = min(p + ivec2(i & 1, i >> 1), last);
-		radii[i] = texelFetch(circles, q, 0).r;
-		nearest = min(nearest, radii[i]);
-		farthest = max(farthest, radii[i]);
-	}
+	ivec2 q0 = min(p, last);
+	ivec2 q1 = min(p + ivec2(1, 0), last);
+	ivec2 q2 = min(p + ivec2(0, 1), last);
+	ivec2 q3 = min(p + ivec2(1, 1), last);
+	float r0 = texelFetch(circles, q0, 0).r;
+	float r1 = texelFetch(circles, q1, 0).r;
+	float r2 = texelFetch(circles, q2, 0).r;
+	float r3 = texelFetch(circles, q3, 0).r;
+	vec3 c0 = finite_hdr(q0);
+	vec3 c1 = finite_hdr(q1);
+	vec3 c2 = finite_hdr(q2);
+	vec3 c3 = finite_hdr(q3);
+
+	float nearest = min(0.0, min(min(r0, r1), min(r2, r3)));
+	float farthest = max(0.0, max(max(r0, r1), max(r2, r3)));
 	float layer = nearest < -0.5 ? nearest : farthest;
-	vec3 sum = vec3(0.0);
-	float weights = 0.0;
-	for (int i = 0; i < 4; ++i) {
-		ivec2 q = min(p + ivec2(i & 1, i >> 1), last);
-		float w = 1.0 - smoothstep(0.5, 2.0, abs(layer - radii[i]));
-		if (abs(layer) > 0.5 && radii[i] * sign(layer) <= 0.5) {
-			w = 0.0;
-		}
-		sum += finite_hdr(q) * w;
-		weights += w;
+	vec4 r4 = vec4(r0, r1, r2, r3);
+	vec4 w4 = 1.0 - smoothstep(vec4(0.5), vec4(2.0), abs(vec4(layer) - r4));
+	if (abs(layer) > 0.5) {
+		float s_layer = sign(layer);
+		w4 *= vec4(greaterThan(r4 * s_layer, vec4(0.5)));
 	}
+	vec3 sum = c0 * w4.x + c1 * w4.y + c2 * w4.z + c3 * w4.w;
+	float weights = (w4.x + w4.y) + (w4.z + w4.w);
 	vec3 color = sum / max(weights, 1e-4);
 	float radius = layer * 0.5;
 	half_color_coc = vec4(color, radius);
+#ifndef NO_SCATTER
 	highlights = vec4(0.0);
 	float abs_r = abs(radius);
 	float c_peak = peak(color);
 	if (params.scatter_enabled != 0u && abs_r >= 4.0 && c_peak > 1.0) {
-		// Split only unresolved HDR peaks (both far and near). Pre-subtract/tag half_color_coc
-		// right here so GATHER never needs to sample highlights across its 37-tap loop:
-		//   - Far emitted:  half_color_coc.rgb = (0,0,0) (since gather uses s.rgb - residual == 0)
-		//   - Near emitted: half_color_coc.r   = -1.0    (sentinel since finite_hdr >= 0)
 		int stride = int(ceil(abs_r));
-		float surround = 0.0;
-		for (int i = 0; i < 4; ++i) {
-			ivec2 offset = ivec2(2 * (i & 1) - 1, 2 * (i >> 1) - 1);
-			surround = max(surround, peak(finite_hdr(clamp(p + offset * stride, ivec2(0), last))));
-		}
+		float surround = max(
+				max(peak(finite_hdr(clamp(p + ivec2(-stride, -stride), ivec2(0), last))),
+						peak(finite_hdr(clamp(p + ivec2(stride, -stride), ivec2(0), last)))),
+				max(peak(finite_hdr(clamp(p + ivec2(-stride, stride), ivec2(0), last))),
+						peak(finite_hdr(clamp(p + ivec2(stride, stride), ivec2(0), last)))));
 		if (c_peak > surround + 1.0) {
 			vec2 field = field_position(gl_FragCoord.xy, vec2((last + 2) / 2));
 			float normalization = inverse_area(abs_r, field);
@@ -143,5 +146,6 @@ void main() {
 			}
 		}
 	}
+#endif
 }
 #endif
