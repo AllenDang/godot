@@ -129,7 +129,7 @@ vec4 sanitize_gi(vec4 v) {
 	do {                                                                                          \
 		ivec2 tq = clamp(origin + cp + ivec2(dx, dy), ivec2(0), hi);                              \
 		float w = tap_weight_fast(center, neg96_inv_z, texelFetch(surface_guide, tq, 0), sw_val); \
-		vec4 val = sanitize_gi(texelFetch(raw_gi, tq, 0));                                        \
+		vec4 val = texelFetch(raw_gi, tq, 0);                                                     \
 		gi_sum += w * val;                                                                        \
 		bent_sum += w * texelFetch(raw_bent, tq, 0);                                              \
 		if (do_sm) {                                                                              \
@@ -192,8 +192,8 @@ void main() {
 		center_p0 = center;
 		vec4 gi = vec4(0.0, 0.0, 0.0, 1.0);
 		vec4 bent = vec4(0.0, 1.0, 0.0, 1.0);
-		if (center.w < SKY_DEPTH) {
-			gi = sanitize_gi(texelFetch(raw_gi, cq, 0));
+		if (center.w < SKY_DEPTH && params.use_spatial_filter != 0) {
+			gi = texelFetch(raw_gi, cq, 0);
 			bent = texelFetch(raw_bent, cq, 0);
 			float neg96_inv_z = -96.0 / max(center.w, 1e-5);
 			vec4 gi_sum = gi * 4.0;
@@ -237,7 +237,7 @@ void main() {
 		vec4 gi = vec4(0.0, 0.0, 0.0, 1.0);
 		vec4 bent = vec4(0.0, 1.0, 0.0, 1.0);
 		if (center.w < SKY_DEPTH) {
-			gi = sanitize_gi(texelFetch(raw_gi, cq, 0));
+			gi = texelFetch(raw_gi, cq, 0);
 			bent = texelFetch(raw_bent, cq, 0);
 			float neg96_inv_z = -96.0 / max(center.w, 1e-5);
 			vec4 gi_sum = gi * 4.0;

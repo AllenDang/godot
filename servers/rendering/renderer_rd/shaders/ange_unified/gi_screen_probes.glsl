@@ -318,7 +318,9 @@ void main() {
 	} else {
 		bent = normalize(mat3(params.camera_to_world) * vec3(normal));
 	}
-	imageStore(dst_gi, p, vec4(vec3(bounce) * (gain / max(float(measure), 1e-5)), ao));
+	vec3 raw_bounce = vec3(bounce) * (gain / max(float(measure), 1e-5));
+	raw_bounce = (any(isnan(raw_bounce)) || any(isinf(raw_bounce))) ? vec3(0.0) : clamp(raw_bounce, vec3(0.0), vec3(65000.0));
+	imageStore(dst_gi, p, vec4(raw_bounce, ao));
 	float sky_open = (params.use_bent == 0 || !any_blocked) ? 1.0 : (sky.y > half(0.0) ? float(sky.x) / float(sky.y) : visibility);
 	imageStore(dst_bent, p, vec4(bent, sky_open));
 #endif

@@ -14,9 +14,10 @@ float lfv_density(vec3 local, vec3 world, bool box, bool terrain, vec2 medium,
 	return medium.x * profile * exp2((-1.44269504 * medium.y) * max(0.0, world.y - base));
 }
 
-float lfv_turbulence_pre(vec3 world, float strength, float inv_scale, vec3 wind, vec3 wind_phase) {
+float lfv_turbulence_pre(vec3 world, float strength, float inv_scale, vec3 wind) {
 	if (strength <= 0.0) return 1.0;
 	vec3 uvw = (world - wind) * inv_scale;
+	vec3 wind_phase = wind * 0.012;
 #ifdef LFV_CURL
 	// Precomputed static 32^3 RGBA8 curl (encoded in [-2,2] -> [0,1]) + base channel a.r in one 3D fetch.
 	// 0.19 * (ca.xyz * 4.0 - 2.0) == ca.xyz * 0.76 - 0.38.
@@ -42,5 +43,5 @@ float lfv_turbulence(vec3 world, vec3 controls, float time_s, vec4 drift) {
 	if (controls.x <= 0.0) return 1.0;
 	vec3 wind = vec3(0.83, 0.055, 0.43) * (time_s * controls.z);
 	if (drift.w > 0.0) wind.xz = drift.xy * controls.z * 0.22;
-	return lfv_turbulence_pre(world, controls.x, controls.y * (1.0 / 24.0), wind, wind * 0.012);
+	return lfv_turbulence_pre(world, controls.x, controls.y * (1.0 / 24.0), wind);
 }
