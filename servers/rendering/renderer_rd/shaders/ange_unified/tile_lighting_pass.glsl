@@ -599,7 +599,7 @@ void main() {
 					world_pos = ange_inv_view_point(vertex);
 					have_world_pos = true;
 				}
-				float wy = water_receiver_surface_y(world_pos.xz);
+				float wy = water_receiver_surface_y_above(world_pos);
 				if (wy > -1e4 && wy - world_pos.y > 0.08) {
 					l_rad *= water_receiver_sun(world_pos, wy, ange_inv_view_dir(L));
 				}
@@ -1101,7 +1101,7 @@ void main() {
 
 	if ((tile_view_features & TILE_CAMERA_WATER) != 0u) {
 		if (ange_unified.water_extinction.w != 0.) {
-			CameraWaterTransport w = camera_water_transport_for(vertex, (flags & ANGE_GBUF_FLAG_FOG_DISABLED) == 0u);
+			CameraWaterTransport w = camera_water_transport_ray(vertex, view_ray_dir, view_ray_len, (flags & ANGE_GBUF_FLAG_FOG_DISABLED) == 0u);
 			vec3 wet_rgb = camera_water_color(lit_radiance, w) / float(sc_luminance_multiplier());
 			out_rgb = full_underwater ? wet_rgb : mix(out_rgb, wet_rgb, w.coverage);
 			out_rgb = camera_water_lens_with_d(out_rgb, w.water_d);

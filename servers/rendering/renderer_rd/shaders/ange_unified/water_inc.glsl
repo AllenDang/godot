@@ -6,7 +6,10 @@ vec2 water_project(vec3 position) {
 
 vec4 water_opaque_hit_z(vec2 uv, float z) {
 	if (z <= 0.0 || z > gl_FragCoord.z) return vec4(0.0);
-	vec4 hit = inv_projection_matrix * vec4(uv * 2.0 - 1.0, z, 1.0);
+	// Columns 0 and 1 of inv_projection_matrix have only diagonal [0].x and [1].y non-zero.
+	vec2 ndc_xy = uv * 2.0 - 1.0;
+	vec4 hit = inv_projection_matrix[2] * z + inv_projection_matrix[3];
+	hit.xy += vec2(inv_projection_matrix[0].x, inv_projection_matrix[1].y) * ndc_xy;
 	return vec4(hit.xyz / hit.w, 1.0);
 }
 
@@ -56,8 +59,8 @@ vec3 water_refracted(vec2 screen_uv, vec3 surface, vec3 geo_n, vec3 n, vec3 view
 	if (any(lessThanEqual(z, vec4(0.0)))) return water_scene_rgb(screen_uv);
 	vec4 plane_v = vec4(-geo_n, dot(surface, geo_n));
 	vec4 plane = vec4(
-			dot(inv_projection_matrix[0], plane_v),
-			dot(inv_projection_matrix[1], plane_v),
+			inv_projection_matrix[0].x * plane_v.x,
+			inv_projection_matrix[1].y * plane_v.y,
 			dot(inv_projection_matrix[2], plane_v),
 			dot(inv_projection_matrix[3], plane_v));
 	vec2 corner = (vec2(base) + 0.5) * pixel * 2.0 - 1.0;

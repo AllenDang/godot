@@ -7,14 +7,14 @@ struct CameraWaterTransport {
 	float water_d;
 };
 
-CameraWaterTransport camera_water_transport_for(vec3 vertex, bool receive_air_fog) {
+CameraWaterTransport camera_water_transport_ray(vec3 vertex, vec3 ray_dir, float ray_len, bool receive_air_fog) {
 	vec2 uv = gl_FragCoord.xy * scene_data.screen_pixel_size;
 	float time = ange_unified.water_ray_controls.y > .5 ? 0. : scene_data.time;
 	float d = wave_water_distance(ange_unified.waterline, uv, time, ange_unified.water_near_profile, ange_unified.water_profile_control.x);
 	bool ortho = projection_matrix[3][3] > 0.5;
-	vec3 ray = ortho ? vec3(0.0, 0.0, -1.0) : normalize(vertex);
+	vec3 ray = ortho ? vec3(0.0, 0.0, -1.0) : ray_dir;
 	float near_distance = scene_data.z_near / max(-ray.z, 1e-5);
-	float distance_m = max((ortho ? -vertex.z : length(vertex)) - near_distance, 0.0);
+	float distance_m = max((ortho ? -vertex.z : ray_len) - near_distance, 0.0);
 	float up = dot(scene_data.inv_view_matrix[1].xyz, ray);
 #ifdef MODE_WATER_UNDERSIDE
 	// This fragment is the actual displaced exit point of the camera ray.
@@ -51,6 +51,12 @@ CameraWaterTransport camera_water_transport_for(vec3 vertex, bool receive_air_fo
 			: camera_water_coverage(d);
 	medium.water_d = d;
 	return medium;
+}
+
+CameraWaterTransport camera_water_transport_for(vec3 vertex, bool receive_air_fog) {
+	float vlen2 = dot(vertex, vertex);
+	float vinv = inversesqrt(max(vlen2, 1e-20));
+	return camera_water_transport_ray(vertex, vertex * vinv, vlen2 * vinv, receive_air_fog);
 }
 vec3 camera_water_color(vec3 lit, CameraWaterTransport medium) {
 	return lit * medium.transmittance + medium.inscatter;

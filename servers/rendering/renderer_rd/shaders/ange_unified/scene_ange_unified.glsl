@@ -1253,7 +1253,31 @@ void main() {
 	vec3 water_scattering_highp = vec3(0.0);
 #if !defined(MODE_GBUFFER) && !defined(MODE_RSM) && !defined(MODE_RENDER_DEPTH) && !defined(MODE_UNSHADED)
 #ifdef MODE_WATER_PREPASS
-	float opaque_depth = textureLod(sampler2D(water_hiz, SAMPLER_NEAREST_CLAMP), water_project(vertex), 0.0).r;
+	float opaque_depth;
+	ivec2 wp_hiz_sz = textureSize(sampler2D(water_hiz, SAMPLER_NEAREST_CLAMP), 0);
+	if (abs(ange_unified.water_tier_flags.z - 0.5) < 0.001 && wp_hiz_sz * 2 == ivec2(scene_data.viewport_size + 0.5)) {
+		// Exact 1:1 texel match between water prepass and water_hiz mip 0: one quad-uniform
+		// textureGather provides both Early-Z discard before #CODE : FRAGMENT and per-pixel opaque_depth.
+		ivec2 wp_px = ivec2(gl_FragCoord.xy);
+		vec2 wp_quad_uv = (vec2(wp_px & ~1) + vec2(1.0)) / vec2(wp_hiz_sz);
+		vec4 wp_qz = textureGather(sampler2D(water_hiz, SAMPLER_NEAREST_CLAMP), wp_quad_uv, 0);
+		float wp_vz = -vertex.z;
+		float wp_dz_dx = dFdx(wp_vz);
+		float wp_dz_dy = dFdy(wp_vz);
+		vec2 wp_qpos = vec2(wp_px & 1) - 0.5;
+		float wp_z_center = wp_vz
+				- wp_qpos.x * wp_dz_dx * sign(dFdx(gl_FragCoord.x))
+				- wp_qpos.y * wp_dz_dy * sign(dFdy(gl_FragCoord.y));
+		float wp_quad_min_z = wp_z_center - 0.5 * (abs(wp_dz_dx) + abs(wp_dz_dy)) - 1e-3;
+		if (max(max(wp_qz.x, wp_qz.y), max(wp_qz.z, wp_qz.w)) <= wp_quad_min_z) {
+			discard;
+		}
+		// textureGather order: w=(0,0), z=(1,0), x=(0,1), y=(1,1)
+		vec2 wp_row = (wp_px.y & 1) == 0 ? wp_qz.wz : wp_qz.xy;
+		opaque_depth = (wp_px.x & 1) == 0 ? wp_row.x : wp_row.y;
+	} else {
+		opaque_depth = textureLod(sampler2D(water_hiz, SAMPLER_NEAREST_CLAMP), water_project(vertex), 0.0).r;
+	}
 #elif defined(MODE_WATER_UNDERSIDE)
 #ifndef MODE_WATER_SUBPASS
 	if ((draw_call.uv_offset_or_receiver_slot & 3u) != 0u) {
@@ -1778,7 +1802,7 @@ void main() {
 
 	if (ange_fwd_feature(FWD_WATER_WET) && ange_unified.water_tier_flags.w > 0.5) {
 		vec3 wp_wet = ange_inv_view_point(vertex);
-		vec2 wy = water_receiver_heights(wp_wet.xz);
+		vec2 wy = water_receiver_heights_at(wp_wet);
 		if (wy.x > -1e4 && wy.y > wy.x && wp_wet.y > wy.x - 0.15 && wp_wet.y < wy.y + 0.28) {
 			vec3 wet_base = vec3(albedo);
 			float wet_rough = float(roughness);
@@ -2279,7 +2303,7 @@ void main() {
 #ifndef SINGLE_LAYER_WATER
 		// Bit 4 distinguishes the opaque custom-forward list from translucency.
 		if (ange_fwd_feature(FWD_WATER_RECEIVER) && i == 0u && shadow > half(0.01) && ange_unified.water_caustic_params.x > 0.0 && (draw_call.uv_offset_or_receiver_slot & 16u) != 0u) {
-			float wy_fwd = water_receiver_surface_y(world_pos_fwd.xz);
+			float wy_fwd = water_receiver_surface_y_above(world_pos_fwd);
 			if (wy_fwd > -1e4 && wy_fwd - world_pos_fwd.y > 0.08) {
 				sun_color *= water_receiver_sun(world_pos_fwd, wy_fwd, ange_inv_view_dir(directional_lights.data[i].direction));
 			}

@@ -1,10 +1,35 @@
 // Fast single-gather water surface elevation for caustic receivers (channel 0 only).
+float water_receiver_surface_y_above(vec3 wp) {
+	vec4 bounds = ange_unified.water_height_grid_bounds;
+	vec2 uv = (wp.xz - bounds.xy) * bounds.z;
+	if (bounds.w > 0.5 && all(greaterThanEqual(uv, vec2(0.0))) && all(lessThan(uv, vec2(1.0)))) {
+		vec4 y = textureGather(sampler2D(water_height_grid, SAMPLER_LINEAR_CLAMP), uv, 0);
+		// Any convex combination of y is <= max(y), so dry/above-water receivers early-out before textureSize & weighting.
+		float ymax = max(max(y.x, y.y), max(y.z, y.w));
+		if (ymax <= -1e4 || ymax <= wp.y + 0.08) return -65504.0;
+		float ymin = min(min(y.x, y.y), min(y.z, y.w));
+		// Flat open water surface (99% of ocean/lake/lagoon seabed): all 4 valid corners share one elevation.
+		if (ymin > -1e4 && ymax - ymin <= 1e-4) return y.x;
+		hvec2 f = hvec2(fract(uv * vec2(textureSize(sampler2D(water_height_grid, SAMPLER_LINEAR_CLAMP), 0)) - 0.5));
+		hvec4 weights = hvec4(half(1.0) - f.x, f.x, f.x, half(1.0) - f.x) * hvec4(f.y, f.y, half(1.0) - f.y, half(1.0) - f.y);
+		weights *= hvec4(greaterThan(y, vec4(-1e4)));
+		half total = dot(weights, hvec4(1.0));
+		if (total > half(0.0)) return dot(vec4(weights), y) / float(total);
+	} else if (ange_unified.water_extinction.w != 0.0) {
+		return ange_unified.water_scatter.w;
+	}
+	return -65504.0;
+}
+
 float water_receiver_surface_y(vec2 xz) {
 	vec4 bounds = ange_unified.water_height_grid_bounds;
 	vec2 uv = (xz - bounds.xy) * bounds.z;
 	if (bounds.w > 0.5 && all(greaterThanEqual(uv, vec2(0.0))) && all(lessThan(uv, vec2(1.0)))) {
 		vec4 y = textureGather(sampler2D(water_height_grid, SAMPLER_LINEAR_CLAMP), uv, 0);
-		if (all(lessThanEqual(y, vec4(-1e4)))) return -65504.0;
+		float ymax = max(max(y.x, y.y), max(y.z, y.w));
+		if (ymax <= -1e4) return -65504.0;
+		float ymin = min(min(y.x, y.y), min(y.z, y.w));
+		if (ymin > -1e4 && ymax - ymin <= 1e-4) return y.x;
 		hvec2 f = hvec2(fract(uv * vec2(textureSize(sampler2D(water_height_grid, SAMPLER_LINEAR_CLAMP), 0)) - 0.5));
 		hvec4 weights = hvec4(half(1.0) - f.x, f.x, f.x, half(1.0) - f.x) * hvec4(f.y, f.y, half(1.0) - f.y, half(1.0) - f.y);
 		weights *= hvec4(greaterThan(y, vec4(-1e4)));
@@ -18,6 +43,29 @@ float water_receiver_surface_y(vec2 xz) {
 
 // Grid texels store surface elevation and top of wet band. Filter valid
 // pairs together; the dry half-float sentinel must never enter a weighted sum.
+// Early-out whenever wp.y lies strictly outside the conservative [min(y)-0.15, max(top)+0.28] wet band.
+vec2 water_receiver_heights_at(vec3 wp) {
+	vec4 bounds = ange_unified.water_height_grid_bounds;
+	vec2 uv = (wp.xz - bounds.xy) * bounds.z;
+	if (bounds.w > 0.5 && all(greaterThanEqual(uv, vec2(0.0))) && all(lessThan(uv, vec2(1.0)))) {
+		vec4 y = textureGather(sampler2D(water_height_grid, SAMPLER_LINEAR_CLAMP), uv, 0);
+		if (all(lessThanEqual(y, vec4(-1e4)))) return vec2(-65504.0);
+		// Deeply submerged receiver (wp.y <= min_valid(y) - 0.15): wet band cannot trigger -> skip gather(1) & weighting.
+		if (all(greaterThan(y, vec4(wp.y + 0.15)))) return vec2(-65504.0);
+		vec4 top = textureGather(sampler2D(water_height_grid, SAMPLER_LINEAR_CLAMP), uv, 1);
+		// Strictly above max(top) + 0.28 or zero wet band everywhere in 2x2 footprint -> skip textureSize & weighting.
+		if (all(lessThanEqual(top, vec4(wp.y - 0.28))) || all(lessThanEqual(top, y))) return vec2(-65504.0);
+		hvec2 f = hvec2(fract(uv * vec2(textureSize(sampler2D(water_height_grid, SAMPLER_LINEAR_CLAMP), 0)) - 0.5));
+		hvec4 weights = hvec4(half(1.0) - f.x, f.x, f.x, half(1.0) - f.x) * hvec4(f.y, f.y, half(1.0) - f.y, half(1.0) - f.y);
+		weights *= hvec4(greaterThan(y, vec4(-1e4)));
+		half total = dot(weights, hvec4(1.0));
+		if (total > half(0.0)) return vec2(dot(vec4(weights), y), dot(vec4(weights), top)) / float(total);
+	} else if (ange_unified.water_extinction.w != 0.0) {
+		return vec2(ange_unified.water_scatter.w);
+	}
+	return vec2(-65504.0);
+}
+
 vec2 water_receiver_heights(vec2 xz) {
 	vec4 bounds = ange_unified.water_height_grid_bounds;
 	vec2 uv = (xz - bounds.xy) * bounds.z;
