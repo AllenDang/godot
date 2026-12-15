@@ -56,16 +56,20 @@ shared uvec2 s_fog_mask;
 // Cache the tile's active local lights ONCE cooperatively in on-chip LDS SRAM so
 // the 16-step raymarch loop has ZERO private-memory register spilling and ZERO SSBO traffic.
 struct SharedLight {
-	vec4 pos_inv_r;    // xyz = view-space position, w = inv_radius (0 if vol_e <= 0)
-	hvec4 color_att;   // rgb = color * volumetric_fog_energy, w = attenuation
-	hvec4 dir_size;    // xyz = spot dir (or omni dp_flip in xy), w = max(0.4, size)
-	hvec4 cone_shadow; // x = cone_angle, y = cone_attenuation, z = shadow_opacity, w = shadow_bias
-	vec4 atlas_rect;   // xyzw = shadow atlas rect
-	mat4 shadow_matrix;
-	float r_sq;        // precomputed radius^2 (0 if vol_e <= 0)
-	float inv_r_sq;    // precomputed inv_radius * inv_radius
-	float inv_om_ca;   // precomputed 1.0 / max(1.0 - cone_angle, 1e-5)
-	uint flags;        // bit 0 = is_spot
+	vec4 pos_inv_r;   // xyz = view-space position, w = inv_radius (0 if vol_e <= 0)
+	vec4 color_att;   // rgb = color * volumetric_fog_energy, w = attenuation
+	vec4 dir_size;    // xyz = spot dir (or omni dp_flip in xy), w = max(0.4, size)
+	vec4 cone_shadow; // x = cone_angle, y = cone_attenuation, z = shadow_opacity, w = shadow_bias
+	vec4 atlas_rect;  // xyzw = shadow atlas rect
+	// Stored as 4 vec4 columns (no mat4/fp16 in shared struct: avoids Adreno 730 QGLC colSize assertion).
+	vec4 sm0;
+	vec4 sm1;
+	vec4 sm2;
+	vec4 sm3;
+	float r_sq;       // precomputed radius^2 (0 if vol_e <= 0)
+	float inv_r_sq;   // precomputed inv_radius * inv_radius
+	float inv_om_ca;  // precomputed 1.0 / max(1.0 - cone_angle, 1e-5)
+	uint flags;       // bit 0 = is_spot
 };
 
 shared uint s_light_count;
@@ -84,43 +88,43 @@ hvec3 eval_shared_light(uint li, vec3 pos, vec3 view_ray, float one_p_g2, float 
 	float inv_d = inversesqrt(max(d2, 1e-6));
 	vec3 dir = delta * inv_d;
 	bool spot = (s_lights[li].flags & 1u) != 0u;
-	hvec4 dir_sz = s_lights[li].dir_size;
-	hvec4 cs = s_lights[li].cone_shadow;
+	vec4 dir_sz = s_lights[li].dir_size;
+	vec4 cs = s_lights[li].cone_shadow;
 	float spot_mul = 1.0;
 	if (spot) {
 		// Reject outside spotlight cone BEFORE falloff/exp2/log2 work.
-		float cone = dot(-dir, vec3(dir_sz.xyz));
-		float ca = float(cs.x);
+		float cone = dot(-dir, dir_sz.xyz);
+		float ca = cs.x;
 		if (cone <= ca) return hvec3(0.0);
-		spot_mul = 1.0 - exp2(float(cs.y) * log2(max((1.0 - cone) * s_lights[li].inv_om_ca, 0.0001)));
+		spot_mul = 1.0 - exp2(cs.y * log2(max((1.0 - cone) * s_lights[li].inv_om_ca, 0.0001)));
 	}
 	float d = d2 * inv_d;
-	hvec4 col_att = s_lights[li].color_att;
+	vec4 col_att = s_lights[li].color_att;
 	float fade = 1.0 - r2 * r2;
-	float dm = max(d, float(dir_sz.w));
-	float att_exp = float(col_att.w);
+	float dm = max(d, dir_sz.w);
+	float att_exp = col_att.w;
 	float falloff = (att_exp == 2.0) ? (1.0 / (dm * dm)) : ((att_exp == 1.0) ? (1.0 / dm) : exp2(-att_exp * log2(dm)));
 	float att = (fade * fade) * falloff * spot_mul;
 	if (att <= 1e-4) return hvec3(0.0);
-	float sh_op = float(cs.z);
+	float sh_op = cs.z;
 	if (sh_op > 0.0) {
 		vec4 rect = s_lights[li].atlas_rect;
 		vec3 uvz;
 		if (spot) {
-			vec4 local = s_lights[li].shadow_matrix * vec4(pos, 1.0);
+			vec4 local = s_lights[li].sm0 * pos.x + s_lights[li].sm1 * pos.y + s_lights[li].sm2 * pos.z + s_lights[li].sm3;
 			uvz = local.xyz / local.w;
 		} else {
 			// LightStorage builds omni shadow_matrix = (inv_view * light_xform)^-1, so
 			// M * [pos, 1] === mat3(M) * (pos - lpos) === mat3(M) * (-delta) (9 FMAs vs 16).
-			vec3 local_xyz = mat3(s_lights[li].shadow_matrix) * (-delta);
+			vec3 local_xyz = s_lights[li].sm0.xyz * (-delta.x) + s_lights[li].sm1.xyz * (-delta.y) + s_lights[li].sm2.xyz * (-delta.z);
 			float ldist2 = dot(local_xyz, local_xyz);
 			float inv_ldist = inversesqrt(max(ldist2, 1e-12));
 			float ldist = ldist2 * inv_ldist;
 			vec3 n = local_xyz * inv_ldist;
 			if (n.z >= 0.0) {
-				rect.xy += vec2(dir_sz.xy);
+				rect.xy += dir_sz.xy;
 			}
-			uvz = vec3(0.5 + 0.5 * n.xy / (1.0 + abs(n.z)), 1.0 - (ldist - float(cs.w)) * pos_ir.w);
+			uvz = vec3(0.5 + 0.5 * n.xy / (1.0 + abs(n.z)), 1.0 - (ldist - cs.w) * pos_ir.w);
 		}
 		vec2 uv = clamp(rect.xy + uvz.xy * rect.zw, rect.xy + 0.5 * inv_shadow_sz, rect.xy + rect.zw - 0.5 * inv_shadow_sz);
 		float vis = textureLod(local_shadows, vec3(uv, uvz.z + 0.0001), 0.0);
@@ -131,7 +135,7 @@ hvec3 eval_shared_light(uint li, vec3 pos, vec3 view_ray, float one_p_g2, float 
 	float rf = inversesqrt(max(one_p_g2 - two_g * c, 1e-6));
 	float rb = inversesqrt(max(1.0625 + 0.5 * c, 1e-6));
 	float phase = g_f_scale * (rf * rf * rf) + (0.14 * 0.9375 / (4.0 * 3.141592653589793)) * (rb * rb * rb);
-	return col_att.rgb * half(att * phase);
+	return hvec3(col_att.rgb * (att * phase));
 }
 #endif
 
@@ -446,12 +450,16 @@ void main() {
 			sl.pos_inv_r = vec4(lpos, inv_r);
 			sl.inv_r_sq = inv_r * inv_r;
 			sl.r_sq = (inv_r > 0.0) ? (1.0 / sl.inv_r_sq) : 0.0;
-			sl.color_att = hvec4(spot_lights.data[lid].color * vol_e, spot_lights.data[lid].attenuation);
-			sl.dir_size = hvec4(ldir, max(0.4, spot_lights.data[lid].size));
-			sl.cone_shadow = hvec4(ca, spot_lights.data[lid].cone_attenuation,
+			sl.color_att = vec4(spot_lights.data[lid].color * vol_e, spot_lights.data[lid].attenuation);
+			sl.dir_size = vec4(ldir, max(0.4, spot_lights.data[lid].size));
+			sl.cone_shadow = vec4(ca, spot_lights.data[lid].cone_attenuation,
 					spot_lights.data[lid].shadow_opacity, spot_lights.data[lid].shadow_bias);
 			sl.atlas_rect = spot_lights.data[lid].atlas_rect;
-			sl.shadow_matrix = spot_lights.data[lid].shadow_matrix;
+			mat4 sm = spot_lights.data[lid].shadow_matrix;
+			sl.sm0 = sm[0];
+			sl.sm1 = sm[1];
+			sl.sm2 = sm[2];
+			sl.sm3 = sm[3];
 			sl.inv_om_ca = 1.0 / max(1.0 - ca, 1e-5);
 			sl.flags = 1u;
 		} else {
@@ -461,11 +469,15 @@ void main() {
 			sl.pos_inv_r = vec4(lpos, inv_r);
 			sl.inv_r_sq = inv_r * inv_r;
 			sl.r_sq = (inv_r > 0.0) ? (1.0 / sl.inv_r_sq) : 0.0;
-			sl.color_att = hvec4(omni_lights.data[lid].color * vol_e, omni_lights.data[lid].attenuation);
-			sl.dir_size = hvec4(omni_lights.data[lid].direction, max(0.4, omni_lights.data[lid].size));
-			sl.cone_shadow = hvec4(-2.0, 1.0, omni_lights.data[lid].shadow_opacity, omni_lights.data[lid].shadow_bias);
+			sl.color_att = vec4(omni_lights.data[lid].color * vol_e, omni_lights.data[lid].attenuation);
+			sl.dir_size = vec4(omni_lights.data[lid].direction, max(0.4, omni_lights.data[lid].size));
+			sl.cone_shadow = vec4(-2.0, 1.0, omni_lights.data[lid].shadow_opacity, omni_lights.data[lid].shadow_bias);
 			sl.atlas_rect = omni_lights.data[lid].atlas_rect;
-			sl.shadow_matrix = omni_lights.data[lid].shadow_matrix;
+			mat4 sm = omni_lights.data[lid].shadow_matrix;
+			sl.sm0 = sm[0];
+			sl.sm1 = sm[1];
+			sl.sm2 = sm[2];
+			sl.sm3 = sm[3];
 			sl.inv_om_ca = 1.0;
 			sl.flags = 0u;
 		}

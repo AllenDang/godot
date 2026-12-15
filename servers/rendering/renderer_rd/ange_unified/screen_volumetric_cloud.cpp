@@ -8,12 +8,17 @@
 #include "servers/rendering/renderer_rd/shaders/ange_unified/screen_volumetric_cloud_reproject.glsl.gen.h"
 #include "servers/rendering/storage/environment_storage.h"
 
-struct ScreenVolumetricCloud::Programs : HalfRes::HalfResAir<ScreenVolumetricCloudShaderRD, ScreenVolumetricCloudReprojectShaderRD, true, 2, 2> {
+struct ScreenVolumetricCloud::Programs : HalfRes::HalfResAir<ScreenVolumetricCloudShaderRD, ScreenVolumetricCloudReprojectShaderRD, true, 2, 4> {
 	LightningRibbonShaderRD ribbon;
 	RID ribbon_version;
 	HashMap<RD::FramebufferFormatID, RID> additive;
 
-	Programs() : HalfResAir(Vector<String>({ "#define CLOUD_NO_WEATHER_FX\n", "" })) {}
+	Programs() : HalfResAir(Vector<String>({
+			"",
+			"#define CLOUD_HAS_STORM\n",
+			"#define CLOUD_HAS_VIRGA\n",
+			"#define CLOUD_HAS_STORM\n#define CLOUD_HAS_VIRGA\n",
+	})) {}
 
 	~Programs() {
 		if (ribbon_version.is_valid()) ribbon.version_free(ribbon_version);
@@ -71,14 +76,15 @@ HalfResAirComposite ScreenVolumetricCloud::compute(const RenderDataRD *data, His
 	const auto &field = HemioctCloudCache::field(data->environment);
 	const auto cfg = RendererEnvironmentStorage::get_singleton()->environment_get_cloud_plate(data->environment);
 	const auto weather = RendererEnvironmentStorage::get_singleton()->environment_get_weather(data->environment);
-	const bool has_weather_fx = field.flashing || weather.effects.x > 0.0f || weather.effects.z > 0.0f;
-	const int march_variant = has_weather_fx ? 1 : 0;
+	const bool has_storm = field.flashing || weather.effects.x > 0.0f;
+	const bool has_virga = weather.effects.z > 0.0f;
+	const int march_variant = (has_storm ? 1 : 0) | (has_virga ? 2 : 0);
 	auto *ap = RendererRD::AerialPerspective::get_singleton();
 	const Vector4 spectral = ap->get_extinction_and_start(data->environment);
 	const auto &maps = ap->get_height_maps();
 	auto bind = [&](RID shader, RID current, RID meta, const RD::Uniform &params, RID nearest) {
 		using HalfRes::sampled;
-		if (march_variant == 0) {
+		if (!has_storm) {
 			return UniformSetCacheRD::get_singleton()->get_cache(shader, 0,
 				RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 0, current),
 				sampled(1, field.repeat, field.base), sampled(2, field.repeat, field.erosion),

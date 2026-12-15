@@ -542,6 +542,9 @@ void SceneShaderAngeUnified::MaterialData::set_next_pass(RID p_pass) {
 }
 
 bool SceneShaderAngeUnified::MaterialData::update_parameters(const HashMap<StringName, Variant> &p_parameters, bool p_uniform_dirty, bool p_textures_dirty) {
+	if (p_uniform_dirty || p_textures_dirty) {
+		param_version++;
+	}
 	if (shader_data->version.is_valid()) {
 		RID base_shader = SceneShaderAngeUnified::singleton->shader.version_get_shader(shader_data->version, (SceneShaderAngeUnified::singleton->use_fp16 ? SHADER_VERSION_MAX * 2 : 0));
 		MutexLock lock(SceneShaderAngeUnified::singleton_mutex);

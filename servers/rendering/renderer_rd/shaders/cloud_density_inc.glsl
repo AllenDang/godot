@@ -136,6 +136,11 @@ float density_at(vec3 pos, out Deck deck, out float h) {
 	vec3 coord;
 	float cloud = base_shape_only(pos, deck, h, coord);
 	if (cloud <= 0.0) return 0.0;
+	// Carve the silhouette more strongly than the dense core.
+	// Since wisps is strictly in [0, 1], whenever (cloud - bite * (1 - cloud)) * 1.16 >= 1.0,
+	// the clamped density is guaranteed to equal deck.gain regardless of both 3D erosion fetches.
+	float bite = mix(0.35, 0.79, smoothstep(0.12, 0.64, h));
+	if ((cloud - bite * (1.0 - cloud)) * 1.16 >= 1.0) return deck.gain;
 	float storm = p.rain_virga_params.y;
 	vec3 q = coord*0.5;
 	q.y += 0.035 * storm * p.rain_virga_params.z;
@@ -144,8 +149,6 @@ float density_at(vec3 pos, out Deck deck, out float h) {
 	coord.xz += curl * (0.11 + 0.32 * h * h) * (1.0 + 0.9 * storm);
 	float fbm = dot(textureLod(erosion_tex, coord * 2.0, 0.0).rgb, OCTAVES);
 	float wisps = mix(fbm, 1.0 - fbm, smoothstep(0.05, 0.55, h));
-	// Carve the silhouette more strongly than the dense core.
-	float bite = mix(0.35, 0.79, smoothstep(0.12, 0.64, h));
 	return clamp((cloud - bite * wisps * (1.0 - cloud)) * 1.16, 0.0, 1.0) * deck.gain;
 }
 

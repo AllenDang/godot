@@ -129,14 +129,18 @@ shared hvec4 neighborhood[128];
 #define VOLUME_PCF (v.volume.y >= 64.0)
 #ifndef NO_LOCAL_LIGHTS
 struct SharedFroxelLight {
-	vec4 pos_inv_r;    // xyz = view-space position, w = inv_radius (0 if vol_e <= 0)
-	hvec4 color_att;   // rgb = color * volumetric_fog_energy, w = attenuation
-	hvec4 dir_pad;     // xyz = spot dir (or omni dp_flip in xy)
-	hvec4 cone_shadow; // x = cone_angle, y = cone_attenuation, z = shadow_opacity, w = shadow_bias
-	vec4 atlas_rect;   // xyzw = shadow atlas rect
-	mat4 shadow_matrix;
-	float inv_r_sq;    // precomputed inv_radius * inv_radius
-	uint flags;        // bit 0 = is_spot
+	vec4 pos_inv_r;   // xyz = view-space position, w = inv_radius (0 if vol_e <= 0)
+	vec4 color_att;   // rgb = color * volumetric_fog_energy, w = attenuation
+	vec4 dir_pad;     // xyz = spot dir (or omni dp_flip in xy)
+	vec4 cone_shadow; // x = cone_angle, y = cone_attenuation, z = shadow_opacity, w = shadow_bias
+	vec4 atlas_rect;  // xyzw = shadow atlas rect
+	// Stored as 4 vec4 columns (no mat4/fp16 in shared struct: avoids Adreno 730 QGLC colSize assertion).
+	vec4 sm0;
+	vec4 sm1;
+	vec4 sm2;
+	vec4 sm3;
+	float inv_r_sq;   // precomputed inv_radius * inv_radius
+	uint flags;       // bit 0 = is_spot
 };
 shared uint s_wg_bits[4];
 shared uint s_light_count;
@@ -161,48 +165,48 @@ hvec3 eval_shared_froxel_light(uint li, vec3 p, vec3 ray, vec2 inv_shadow_sz) {
 	float inv_dist = inversesqrt(max(d2, 0.0025));
 	float dist = d2 * inv_dist;
 	float fade = 1.0 - r2 * r2;
-	hvec4 col_att = s_lights[li].color_att;
-	float latt = float(col_att.w);
+	vec4 col_att = s_lights[li].color_att;
+	float latt = col_att.w;
 	float falloff = (latt == 2.0) ? (1.0 / max(d2, 0.0025)) : ((latt == 1.0) ? inv_dist : exp2(-latt * log2(dist)));
 	float attenuation = (fade * fade) * falloff;
 	vec3 dir = delta * inv_dist;
 	bool spot = (s_lights[li].flags & 1u) != 0u;
-	hvec4 dir_p = s_lights[li].dir_pad;
-	hvec4 cs = s_lights[li].cone_shadow;
+	vec4 dir_p = s_lights[li].dir_pad;
+	vec4 cs = s_lights[li].cone_shadow;
 	if (spot) {
-		float cone = dot(-dir, vec3(dir_p.xyz));
-		float ca = float(cs.x);
+		float cone = dot(-dir, dir_p.xyz);
+		float ca = cs.x;
 		if (cone <= ca) {
 			return hvec3(0.0);
 		}
-		attenuation *= 1.0 - exp2(float(cs.y) * log2(max((1.0 - cone) / max(1.0 - ca, 1e-5), 0.0001)));
+		attenuation *= 1.0 - exp2(cs.y * log2(max((1.0 - cone) / max(1.0 - ca, 1e-5), 0.0001)));
 	}
 	if (attenuation <= 1e-4) {
 		return hvec3(0.0);
 	}
-	float sh_op = float(cs.z);
+	float sh_op = cs.z;
 	if (sh_op > 0.0) {
 		vec4 rect = s_lights[li].atlas_rect;
 		vec3 uvz;
 		if (spot) {
-			vec4 local = s_lights[li].shadow_matrix * vec4(p, 1.0);
+			vec4 local = s_lights[li].sm0 * p.x + s_lights[li].sm1 * p.y + s_lights[li].sm2 * p.z + s_lights[li].sm3;
 			uvz = local.xyz / local.w;
 		} else {
-			vec3 local_xyz = mat3(s_lights[li].shadow_matrix) * (-delta);
+			vec3 local_xyz = s_lights[li].sm0.xyz * (-delta.x) + s_lights[li].sm1.xyz * (-delta.y) + s_lights[li].sm2.xyz * (-delta.z);
 			float ldist2 = dot(local_xyz, local_xyz);
 			float inv_ldist = inversesqrt(max(ldist2, 1e-12));
 			float ldist = ldist2 * inv_ldist;
 			vec3 n = local_xyz * inv_ldist;
 			if (n.z >= 0.0) {
-				rect.xy += vec2(dir_p.xy);
+				rect.xy += dir_p.xy;
 			}
-			uvz = vec3(0.5 + 0.5 * n.xy / (1.0 + abs(n.z)), 1.0 - (ldist - float(cs.w)) * pos_ir.w);
+			uvz = vec3(0.5 + 0.5 * n.xy / (1.0 + abs(n.z)), 1.0 - (ldist - cs.w) * pos_ir.w);
 		}
 		vec2 uv = clamp(rect.xy + uvz.xy * rect.zw, rect.xy + 0.5 * inv_shadow_sz, rect.xy + rect.zw - 0.5 * inv_shadow_sz);
 		float vis = textureLod(local_shadows, vec3(uv, uvz.z + 0.0001), 0.0);
 		attenuation *= mix(1.0, vis, sh_op);
 	}
-	return col_att.rgb * half(attenuation * fog_dual_hg(dot(ray, dir), v.volume.w));
+	return hvec3(col_att.rgb * (attenuation * fog_dual_hg(dot(ray, dir), v.volume.w)));
 }
 
 vec3 local_lighting_overflow(vec2 uv, vec3 p, vec3 ray, vec2 inv_shadow_sz) {
@@ -383,22 +387,30 @@ void main() {
 					float vol_e = spots.data[lid].volumetric_fog_energy;
 					float inv_r = vol_e > 0.0 ? spots.data[lid].inv_radius : 0.0;
 					sl.pos_inv_r = vec4(spots.data[lid].position, inv_r);
-					sl.color_att = hvec4(spots.data[lid].color * vol_e, spots.data[lid].attenuation);
-					sl.dir_pad = hvec4(spots.data[lid].direction, 0.0);
-					sl.cone_shadow = hvec4(spots.data[lid].cone_angle, spots.data[lid].cone_attenuation, spots.data[lid].shadow_opacity, spots.data[lid].shadow_bias);
+					sl.color_att = vec4(spots.data[lid].color * vol_e, spots.data[lid].attenuation);
+					sl.dir_pad = vec4(spots.data[lid].direction, 0.0);
+					sl.cone_shadow = vec4(spots.data[lid].cone_angle, spots.data[lid].cone_attenuation, spots.data[lid].shadow_opacity, spots.data[lid].shadow_bias);
 					sl.atlas_rect = spots.data[lid].atlas_rect;
-					sl.shadow_matrix = spots.data[lid].shadow_matrix;
+					mat4 sm = spots.data[lid].shadow_matrix;
+					sl.sm0 = sm[0];
+					sl.sm1 = sm[1];
+					sl.sm2 = sm[2];
+					sl.sm3 = sm[3];
 					sl.inv_r_sq = inv_r * inv_r;
 					sl.flags = 1u;
 				} else {
 					float vol_e = points.data[lid].volumetric_fog_energy;
 					float inv_r = vol_e > 0.0 ? points.data[lid].inv_radius : 0.0;
 					sl.pos_inv_r = vec4(points.data[lid].position, inv_r);
-					sl.color_att = hvec4(points.data[lid].color * vol_e, points.data[lid].attenuation);
-					sl.dir_pad = hvec4(points.data[lid].direction, 0.0);
-					sl.cone_shadow = hvec4(-2.0, 1.0, points.data[lid].shadow_opacity, points.data[lid].shadow_bias);
+					sl.color_att = vec4(points.data[lid].color * vol_e, points.data[lid].attenuation);
+					sl.dir_pad = vec4(points.data[lid].direction, 0.0);
+					sl.cone_shadow = vec4(-2.0, 1.0, points.data[lid].shadow_opacity, points.data[lid].shadow_bias);
 					sl.atlas_rect = points.data[lid].atlas_rect;
-					sl.shadow_matrix = points.data[lid].shadow_matrix;
+					mat4 sm = points.data[lid].shadow_matrix;
+					sl.sm0 = sm[0];
+					sl.sm1 = sm[1];
+					sl.sm2 = sm[2];
+					sl.sm3 = sm[3];
 					sl.inv_r_sq = inv_r * inv_r;
 					sl.flags = 0u;
 				}

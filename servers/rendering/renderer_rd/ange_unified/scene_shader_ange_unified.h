@@ -392,6 +392,7 @@ public:
 		ShaderData *shader_data = nullptr;
 		RID uniform_set;
 		uint64_t last_pass = 0;
+		uint64_t param_version = 1;
 		uint32_t index = 0;
 		RID next_pass;
 		uint8_t priority = 0;

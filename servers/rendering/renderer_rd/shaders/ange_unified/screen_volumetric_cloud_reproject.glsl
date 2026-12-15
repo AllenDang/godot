@@ -23,7 +23,8 @@ void main() {
 		source = clamp(source, ivec2(0), textureSize(current, 0) - 1);
 		vec4 c = texelFetch(current, source, 0);
 		vec4 s = texelFetch(distances, source, 0);
-		colors[lane] = c;
+		// Store pre-converted linear YCoCg once per halo texel (36 vs 64*9 = 576 conversions!).
+		colors[lane] = ycocg(c);
 		samples[lane] = s;
 		if (s.y > 0.0 || c.a < 0.9999 || any(greaterThan(c.rgb, vec3(0.0)))) {
 			atomicOr(s_has_cloud, 1u);
@@ -46,7 +47,7 @@ void main() {
 	bool measured = all(equal(pixel, ivec2(local.zw * vec2(size))));
 	float acquired = view.previous_eye.w * 0.25;
 	if (measured && acquired >= 1.0) {
-		imageStore(filtered, pixel, colors[centre]);
+		imageStore(filtered, pixel, clamp(rgb(colors[centre]), vec4(0), vec4(64000,64000,64000,1)));
 		imageStore(history_depth, pixel, local);
 		return;
 	}
@@ -65,8 +66,7 @@ void main() {
 		// a thin disocclusion has no same-surface samples in this tile.
 		float dz = abs(m.x - scene) / max(0.25, 0.03 * scene);
 		if (m.y > scene || (dz > 1.0 && (m.y == 0.0 || m.y > 0.85 * min(scene, m.x)))) continue;
-		vec4 c = colors[tap];
-		vec4 v = ycocg(c);
+		vec4 v = colors[tap];
 		sum += v;
 		square += v * v;
 		count += 1.0;
@@ -83,7 +83,7 @@ void main() {
 		float edge = smoothstep(0.70, 1.0, m.y / max(0.01, min(scene, m.x)));
 		float w = exp2(-0.56 * score) / (1.0 + 6.0 * edge * dz * dz);
 		weight += w;
-		sample_now += w * c;
+		sample_now += w * v;
 		mean_t += w * m.y;
 	}
 	vec4 previous;
@@ -92,7 +92,7 @@ void main() {
 		sample_now /= weight;
 		mean_t /= weight;
 	} else {
-		sample_now.a = 1.0;
+		sample_now = vec4(0.0, 0.0, 0.0, 1.0);
 	}
 	if (measured) {
 		sample_now = mix(sample_now, colors[centre], acquired);
@@ -102,9 +102,9 @@ void main() {
 		vec4 mean = sum / count;
 		vec4 sigma = 1.75 * sqrt(max(square / count - mean * mean, vec4(0)));
 		float keep = acquired * smoothstep(0.05, 0.65, confidence);
-		sample_now = mix(sample_now, rgb(clamp(ycocg(previous), mean - sigma, mean + sigma)), keep);
+		sample_now = mix(sample_now, clamp(ycocg(previous), mean - sigma, mean + sigma), keep);
 		mean_t = mix(mean_t, optical, keep);
 	}
-	imageStore(filtered, pixel, clamp(sample_now, vec4(0), vec4(64000,64000,64000,1)));
+	imageStore(filtered, pixel, clamp(rgb(sample_now), vec4(0), vec4(64000,64000,64000,1)));
 	imageStore(history_depth, pixel, vec4(scene, mean_t, 0, 0));
 }

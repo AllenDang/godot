@@ -85,6 +85,10 @@ LightStorage::~LightStorage() {
 	for (const KeyValue<int, ShadowCubemap> &E : shadow_cubemaps) {
 		RD::get_singleton()->free_rid(E.value.cubemap);
 	}
+	if (directional_shadow.static_depth.is_valid()) {
+		RD::get_singleton()->free_rid(directional_shadow.static_depth);
+		directional_shadow.static_depth = RID();
+	}
 
 	singleton = nullptr;
 }
@@ -2889,14 +2893,71 @@ void LightStorage::update_directional_shadow_atlas() {
 		tf.format = get_shadow_atlas_depth_format(directional_shadow.use_16_bits);
 		tf.width = directional_shadow.size;
 		tf.height = directional_shadow.size;
-		tf.usage_bits = get_shadow_atlas_depth_usage_bits();
+		tf.usage_bits = get_shadow_atlas_depth_usage_bits() | RD::TEXTURE_USAGE_CAN_COPY_FROM_BIT | RD::TEXTURE_USAGE_CAN_COPY_TO_BIT;
 
 		directional_shadow.depth = RD::get_singleton()->texture_create(tf, RD::TextureView());
 		Vector<RID> fb_tex;
 		fb_tex.push_back(directional_shadow.depth);
 		directional_shadow.fb = RD::get_singleton()->framebuffer_create(fb_tex);
+		directional_shadow_invalidate_static_cache();
 	}
 }
+
+RID LightStorage::directional_shadow_ensure_static_depth() {
+	update_directional_shadow_atlas();
+	if (directional_shadow.static_depth.is_null() && directional_shadow.size > 0) {
+		RD::TextureFormat tf;
+		tf.format = get_shadow_atlas_depth_format(directional_shadow.use_16_bits);
+		tf.width = directional_shadow.size;
+		tf.height = directional_shadow.size;
+		tf.usage_bits = get_shadow_atlas_depth_usage_bits() | RD::TEXTURE_USAGE_CAN_COPY_FROM_BIT | RD::TEXTURE_USAGE_CAN_COPY_TO_BIT;
+		directional_shadow.static_depth = RD::get_singleton()->texture_create(tf, RD::TextureView());
+		directional_shadow_invalidate_static_cache();
+	}
+	return directional_shadow.static_depth;
+}
+
+void LightStorage::directional_shadow_invalidate_static_cache() {
+	directional_shadow.atlas_matches_static = false;
+	for (int i = 0; i < DirectionalShadow::MAX_STATIC_CASCADES; i++) {
+		directional_shadow.static_cascades[i].valid = false;
+	}
+}
+
+bool LightStorage::directional_shadow_static_cache_matches(int p_slot, RID p_light_instance, int p_cascade_index, const Rect2i &p_rect, const Projection &p_projection, const Transform3D &p_transform, float p_zfar, float p_lod_distance_multiplier, float p_screen_mesh_lod_threshold, uint64_t p_static_hash, uint32_t p_static_count) const {
+	if (p_slot < 0 || p_slot >= DirectionalShadow::MAX_STATIC_CASCADES || directional_shadow.static_depth.is_null()) {
+		return false;
+	}
+	const DirectionalShadow::StaticCascadeCache &c = directional_shadow.static_cascades[p_slot];
+	if (!c.valid || c.light_instance != p_light_instance || c.cascade_index != p_cascade_index || c.rect != p_rect || c.static_hash != p_static_hash || c.static_count != p_static_count) {
+		return false;
+	}
+	if (c.zfar != p_zfar || Math::abs(c.lod_distance_multiplier - p_lod_distance_multiplier) > 1e-4f || Math::abs(c.screen_mesh_lod_threshold - p_screen_mesh_lod_threshold) > 1e-5f) {
+		return false;
+	}
+	return memcmp(c.projection.columns, p_projection.columns, sizeof(p_projection.columns)) == 0 &&
+			memcmp(&c.transform.basis, &p_transform.basis, sizeof(p_transform.basis)) == 0 &&
+			memcmp(&c.transform.origin, &p_transform.origin, sizeof(p_transform.origin)) == 0;
+}
+
+void LightStorage::directional_shadow_static_cache_store(int p_slot, RID p_light_instance, int p_cascade_index, const Rect2i &p_rect, const Projection &p_projection, const Transform3D &p_transform, float p_zfar, float p_lod_distance_multiplier, float p_screen_mesh_lod_threshold, uint64_t p_static_hash, uint32_t p_static_count) {
+	if (p_slot < 0 || p_slot >= DirectionalShadow::MAX_STATIC_CASCADES) {
+		return;
+	}
+	DirectionalShadow::StaticCascadeCache &c = directional_shadow.static_cascades[p_slot];
+	c.light_instance = p_light_instance;
+	c.cascade_index = p_cascade_index;
+	c.rect = p_rect;
+	c.projection = p_projection;
+	c.transform = p_transform;
+	c.zfar = p_zfar;
+	c.lod_distance_multiplier = p_lod_distance_multiplier;
+	c.screen_mesh_lod_threshold = p_screen_mesh_lod_threshold;
+	c.static_hash = p_static_hash;
+	c.static_count = p_static_count;
+	c.valid = true;
+}
+
 void LightStorage::directional_shadow_atlas_set_size(int p_size, bool p_16_bits) {
 	if (p_size > 0) {
 		p_size = Math::nearest_power_of_2_templated(p_size);
@@ -2918,6 +2979,11 @@ void LightStorage::directional_shadow_atlas_set_size(int p_size, bool p_16_bits)
 		directional_shadow.depth = RID();
 		RendererSceneRenderRD::get_singleton()->base_uniforms_changed();
 	}
+	if (directional_shadow.static_depth.is_valid()) {
+		RD::get_singleton()->free_rid(directional_shadow.static_depth);
+		directional_shadow.static_depth = RID();
+	}
+	directional_shadow_invalidate_static_cache();
 }
 
 void LightStorage::set_directional_shadow_count(int p_count) {

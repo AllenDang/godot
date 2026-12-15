@@ -1690,11 +1690,267 @@ void RenderAngeUnified::_render_scene_shadows(RenderDataRD *p_render_data, RID p
 			}
 		}
 
+		// Directional Per-Cascade Static Shadow Cache:
+		// Partition directional shadow casters into static vs dynamic (skinned, animated shader,
+		// multimesh/particles, camera-dependent vertex) and cache static depth per cascade in
+		// directional_shadow.static_depth keyed on exact (light, cascade, rect, proj, xform, zfar,
+		// LOD params, order-independent static caster + transform + material-version hash).
+		// On cache hits, restore static depth via GPU DMA copy and overlay ONLY dynamic casters +
+		// live animated ANGE Flora via Reverse-Z depth test (no clear), skipping 100% of static
+		// terrain/architecture rasterization with zero visual loss.
+		struct CachedDirCascadeInfo {
+			int didx = -1;
+			Rect2i rect;
+			Projection proj;
+			Transform3D xform;
+			float zfar = 0.0f;
+			uint64_t static_hash = 0;
+			uint32_t static_count = 0;
+			bool cache_hit = false;
+			LocalVector<RenderGeometryInstance *> static_casters;
+			LocalVector<RenderGeometryInstance *> dynamic_casters;
+		};
+		LocalVector<CachedDirCascadeInfo> dir_cache_info;
+		bool can_use_dir_cache = !p_render_data->directional_shadows.is_empty() &&
+				p_render_data->reflection_probe.is_null() &&
+				p_render_data->directional_shadows.size() <= uint32_t(RendererRD::LightStorage::MAX_DIRECTIONAL_STATIC_CASCADES);
+		const bool has_flora_shadow_cb = p_render_data->render_buffers.is_valid() &&
+				p_render_data->render_buffers->is_flora_tile_vis_active() &&
+				p_render_data->render_buffers->get_flora_shadow_callback().is_valid();
+		bool dir_timestamp_stamped = false;
+		bool skip_dir_overlay = false;
+
+		if (can_use_dir_cache) {
+			const uint32_t dcount = p_render_data->directional_shadows.size();
+			const float lod_thresh = p_render_data->scene_data->screen_mesh_lod_threshold;
+			const uint64_t mesh_epoch = RendererUtilities::get_mesh_mutation_epoch();
+			dir_cache_info.resize(dcount);
+			uint32_t hit_count = 0;
+			uint32_t total_static_casters = 0;
+			bool any_dir_dynamic = false;
+
+			auto splitmix64 = [](uint64_t x) -> uint64_t {
+				x += 0x9E3779B97F4A7C15ULL;
+				x = (x ^ (x >> 30)) * 0xBF58476D1CE4E5B9ULL;
+				x = (x ^ (x >> 27)) * 0x94D049BB133111EBULL;
+				return x ^ (x >> 31);
+			};
+
+			auto is_static_dir_caster = [&](GeometryInstanceAngeUnified *p_inst, uint64_t &r_hash) -> bool {
+				if (!p_inst || !p_inst->data) {
+					return false;
+				}
+				if (p_inst->mesh_instance.is_valid() || p_inst->data->base_type == RSE::INSTANCE_PARTICLES || p_inst->data->base_type == RSE::INSTANCE_MULTIMESH) {
+					return false;
+				}
+				uint64_t h = splitmix64(uint64_t(uintptr_t(p_inst)));
+				h = splitmix64(h ^ p_inst->data->base.get_id());
+				uint32_t lod_bits[2];
+				memcpy(&lod_bits[0], &p_inst->lod_bias, 4);
+				memcpy(&lod_bits[1], &p_inst->lod_model_scale, 4);
+				h = splitmix64(h ^ (uint64_t(p_inst->layer_mask) | (uint64_t(p_inst->data->cast_double_sided_shadows ? 1u : 0u) << 32)));
+				h = splitmix64(h ^ (uint64_t(lod_bits[0]) | (uint64_t(lod_bits[1]) << 32)));
+				uint64_t xf_words[6];
+				static_assert(sizeof(p_inst->transform.basis) == 36 && sizeof(p_inst->transform.origin) == 12);
+				uint32_t raw_xf[12];
+				memcpy(raw_xf, &p_inst->transform.basis, 36);
+				memcpy(raw_xf + 9, &p_inst->transform.origin, 12);
+				memcpy(xf_words, raw_xf, sizeof(xf_words));
+				for (int wi = 0; wi < 6; wi++) {
+					h = splitmix64(h ^ xf_words[wi]);
+				}
+				uint64_t aabb_words[3];
+				uint32_t raw_aabb[6];
+				memcpy(raw_aabb, &p_inst->transformed_aabb.position, 12);
+				memcpy(raw_aabb + 3, &p_inst->transformed_aabb.size, 12);
+				memcpy(aabb_words, raw_aabb, sizeof(aabb_words));
+				for (int wi = 0; wi < 3; wi++) {
+					h = splitmix64(h ^ aabb_words[wi]);
+				}
+				for (GeometryInstanceSurfaceDataCache *surf = p_inst->surface_caches; surf; surf = surf->next) {
+					if (!(surf->flags & GeometryInstanceSurfaceDataCache::FLAG_PASS_SHADOW)) {
+						continue;
+					}
+					SceneShaderAngeUnified::ShaderData *sd = surf->shader_shadow ? surf->shader_shadow : surf->shader;
+					if (sd) {
+						if (sd->uses_vertex_time || sd->uses_camera_dependent_vertex() ||
+								(sd->uses_fragment_time && (sd->uses_discard || sd->uses_alpha_clip || sd->uses_depth_prepass_alpha || sd->writes_depth))) {
+							return false;
+						}
+					}
+					h = splitmix64(h ^ uint64_t(uintptr_t(surf->surface_shadow ? surf->surface_shadow : surf->surface)));
+					h = splitmix64(h ^ uint64_t(uintptr_t(sd)));
+					h = splitmix64(h ^ surf->material_uniform_set_shadow.get_id());
+					if (surf->material && sd && !sd->uses_shared_shadow_material() &&
+							(sd->uses_vertex || sd->uses_discard || sd->uses_alpha_clip || sd->uses_depth_prepass_alpha || sd->writes_depth)) {
+						h = splitmix64(h ^ surf->material->param_version);
+					}
+				}
+				r_hash = h;
+				return true;
+			};
+
+			for (uint32_t i = 0; i < dcount; i++) {
+				const int didx = p_render_data->directional_shadows[i];
+				const RendererSceneRender::RenderShadowData &sd = p_render_data->render_shadows[didx];
+				CachedDirCascadeInfo &info = dir_cache_info[i];
+				info.didx = didx;
+				const RID base = light_storage->light_instance_get_base_light(sd.light);
+				if (light_storage->light_instance_get_shadow_pass(sd.light) != get_scene_pass()) {
+					light_storage->light_instance_set_directional_rect(sd.light, light_storage->get_directional_shadow_rect());
+					light_storage->directional_shadow_increase_current_light();
+					light_storage->light_instance_set_shadow_pass(sd.light, get_scene_pass());
+				}
+				Rect2i rect = light_storage->light_instance_get_directional_rect(sd.light);
+				if (light_storage->light_directional_get_shadow_mode(base) == RSE::LIGHT_DIRECTIONAL_SHADOW_PARALLEL_4_SPLITS) {
+					rect.size.width /= 2;
+					rect.size.height /= 2;
+					if (sd.pass == 1) {
+						rect.position.x += rect.size.width;
+					} else if (sd.pass == 2) {
+						rect.position.y += rect.size.height;
+					} else if (sd.pass == 3) {
+						rect.position += rect.size;
+					}
+				} else if (light_storage->light_directional_get_shadow_mode(base) == RSE::LIGHT_DIRECTIONAL_SHADOW_PARALLEL_2_SPLITS) {
+					rect.size.height /= 2;
+					if (sd.pass != 0) {
+						rect.position.y += rect.size.height;
+					}
+				}
+				const float dir_size = MAX(1.0f, float(light_storage->directional_shadow_get_size()));
+				Rect2 rect_norm = rect;
+				rect_norm.position /= dir_size;
+				rect_norm.size /= dir_size;
+				light_storage->light_instance_set_directional_shadow_atlas_rect(sd.light, sd.pass, rect_norm);
+
+				info.rect = rect;
+				info.proj = light_storage->light_instance_get_shadow_camera(sd.light, sd.pass);
+				info.xform = light_storage->light_instance_get_shadow_transform(sd.light, sd.pass);
+				info.zfar = light_storage->light_get_param(base, RSE::LIGHT_PARAM_RANGE);
+
+				uint64_t h_xor = splitmix64(mesh_epoch);
+				uint64_t h_sum = 0;
+				const uint32_t total_insts = uint32_t(sd.instances.size());
+				info.static_casters.reserve(total_insts);
+				for (uint32_t j = 0; j < total_insts; j++) {
+					GeometryInstanceAngeUnified *ginst = static_cast<GeometryInstanceAngeUnified *>(sd.instances[j]);
+					uint64_t ih = 0;
+					if (is_static_dir_caster(ginst, ih)) {
+						info.static_casters.push_back(ginst);
+						h_xor ^= ih;
+						h_sum += ih;
+					} else {
+						info.dynamic_casters.push_back(ginst);
+						any_dir_dynamic = true;
+					}
+				}
+				info.static_count = info.static_casters.size();
+				total_static_casters += info.static_count;
+				info.static_hash = splitmix64(h_xor ^ (h_sum * 0x9E3779B97F4A7C15ULL));
+				info.cache_hit = light_storage->directional_shadow_static_cache_matches(int(i), sd.light, sd.pass, info.rect, info.proj, info.xform, info.zfar, lod_distance_multiplier, lod_thresh, info.static_hash, info.static_count);
+				if (info.cache_hit) {
+					hit_count++;
+				}
+			}
+			const bool need_overlay = any_dir_dynamic || has_flora_shadow_cb;
+			if (total_static_casters < 32) {
+				// Too few static Godot casters to amortize 16MB atlas copy + LOAD_OP_LOAD overhead.
+				can_use_dir_cache = false;
+				light_storage->set_directional_shadow_atlas_matches_static(false);
+			} else if (hit_count == dcount && !need_overlay && light_storage->directional_shadow_atlas_matches_static()) {
+				// All cascades cached, zero dynamic casters & zero Flora, atlas already matches static_depth!
+				skip_dir_overlay = true;
+			} else {
+				RENDER_TIMESTAMP("Unified DirShadows");
+				dir_timestamp_stamped = true;
+				const RID dir_atlas = light_storage->directional_shadow_get_texture();
+				const RID dir_static = light_storage->directional_shadow_ensure_static_depth();
+				const bool any_miss = (hit_count < dcount);
+				if (any_miss) {
+					// Render ONLY missed cascades' static casters into dir_fb (1 clear pass), then cache to dir_static.
+					PagedArray<RenderGeometryInstance *> static_slice;
+					static_slice.set_page_pool(&scratch_page_pool);
+					_render_shadow_begin();
+					for (uint32_t i = 0; i < dcount; i++) {
+						const CachedDirCascadeInfo &info = dir_cache_info[i];
+						if (info.cache_hit) {
+							continue;
+						}
+						const RendererSceneRender::RenderShadowData &sd = p_render_data->render_shadows[info.didx];
+						static_slice.clear();
+						for (uint32_t j = 0; j < info.static_casters.size(); j++) {
+							static_slice.push_back(info.static_casters[j]);
+						}
+						_render_shadow_pass(sd.light, p_render_data->shadow_atlas, sd.pass, static_slice, lod_distance_multiplier, lod_thresh, true, false, true, p_render_data->render_info, cam_xform);
+					}
+					_render_shadow_process();
+					_render_shadow_end(Ref<RenderSceneBuffersRD>(), true, false, false);
+					static_slice.reset();
+
+					if (hit_count == 0) {
+						const int atlas_sz = light_storage->directional_shadow_get_size();
+						copy_atlas_rect(dir_atlas, dir_static, Rect2i(0, 0, atlas_sz, atlas_sz));
+					} else {
+						for (uint32_t i = 0; i < dcount; i++) {
+							if (!dir_cache_info[i].cache_hit) {
+								copy_atlas_rect(dir_atlas, dir_static, dir_cache_info[i].rect);
+							}
+						}
+					}
+					for (uint32_t i = 0; i < dcount; i++) {
+						const CachedDirCascadeInfo &info = dir_cache_info[i];
+						if (!info.cache_hit) {
+							const RendererSceneRender::RenderShadowData &sd = p_render_data->render_shadows[info.didx];
+							light_storage->directional_shadow_static_cache_store(int(i), sd.light, sd.pass, info.rect, info.proj, info.xform, info.zfar, lod_distance_multiplier, lod_thresh, info.static_hash, info.static_count);
+						}
+					}
+				}
+				// Restore cached static depth for hit cascades (misses already reside in dir_atlas).
+				if (hit_count == dcount) {
+					const int atlas_sz = light_storage->directional_shadow_get_size();
+					copy_atlas_rect(dir_static, dir_atlas, Rect2i(0, 0, atlas_sz, atlas_sz));
+				} else if (hit_count > 0) {
+					for (uint32_t i = 0; i < dcount; i++) {
+						if (dir_cache_info[i].cache_hit) {
+							copy_atlas_rect(dir_static, dir_atlas, dir_cache_info[i].rect);
+						}
+					}
+				}
+				if (!need_overlay) {
+					light_storage->set_directional_shadow_atlas_matches_static(true);
+					skip_dir_overlay = true;
+				} else {
+					light_storage->set_directional_shadow_atlas_matches_static(false);
+				}
+			}
+		} else if (!p_render_data->directional_shadows.is_empty()) {
+			light_storage->set_directional_shadow_atlas_matches_static(false);
+		}
+
 		_render_shadow_begin();
 
-		for (uint32_t i = 0; i < p_render_data->directional_shadows.size(); i++) {
-			int didx = p_render_data->directional_shadows[i];
-			_render_shadow_pass(p_render_data->render_shadows[didx].light, p_render_data->shadow_atlas, p_render_data->render_shadows[didx].pass, p_render_data->render_shadows[didx].instances, lod_distance_multiplier, p_render_data->scene_data->screen_mesh_lod_threshold, false, i == p_render_data->directional_shadows.size() - 1, false, p_render_data->render_info, cam_xform);
+		if (can_use_dir_cache) {
+			if (!skip_dir_overlay) {
+				PagedArray<RenderGeometryInstance *> dir_dyn_slice;
+				dir_dyn_slice.set_page_pool(&scratch_page_pool);
+				for (uint32_t i = 0; i < dir_cache_info.size(); i++) {
+					const CachedDirCascadeInfo &info = dir_cache_info[i];
+					const RendererSceneRender::RenderShadowData &sd = p_render_data->render_shadows[info.didx];
+					dir_dyn_slice.clear();
+					for (uint32_t j = 0; j < info.dynamic_casters.size(); j++) {
+						dir_dyn_slice.push_back(info.dynamic_casters[j]);
+					}
+					// Clear disabled: Reverse-Z depth test merges dynamic casters + ANGE Flora directly onto static depth!
+					_render_shadow_pass(sd.light, p_render_data->shadow_atlas, sd.pass, dir_dyn_slice, lod_distance_multiplier, p_render_data->scene_data->screen_mesh_lod_threshold, false, i == dir_cache_info.size() - 1, false, p_render_data->render_info, cam_xform);
+				}
+				dir_dyn_slice.reset();
+			}
+		} else {
+			for (uint32_t i = 0; i < p_render_data->directional_shadows.size(); i++) {
+				int didx = p_render_data->directional_shadows[i];
+				_render_shadow_pass(p_render_data->render_shadows[didx].light, p_render_data->shadow_atlas, p_render_data->render_shadows[didx].pass, p_render_data->render_shadows[didx].instances, lod_distance_multiplier, p_render_data->scene_data->screen_mesh_lod_threshold, true, i == p_render_data->directional_shadows.size() - 1, true, p_render_data->render_info, cam_xform);
+			}
 		}
 
 		PagedArray<RenderGeometryInstance *> dyn_slice;
@@ -1763,7 +2019,7 @@ void RenderAngeUnified::_render_scene_shadows(RenderDataRD *p_render_data, RID p
 			page_instances.reset();
 		}
 		_render_shadow_process();
-		_render_shadow_end(p_render_data->render_buffers, RendererEnvironmentStorage::get_singleton()->environment_get_unified_lighting(p_render_data->environment).far_leaf_cutout);
+		_render_shadow_end(p_render_data->render_buffers, RendererEnvironmentStorage::get_singleton()->environment_get_unified_lighting(p_render_data->environment).far_leaf_cutout, true, !dir_timestamp_stamped);
 
 		if (want_rsm) {
 			hybrid_gi.mark_rsm_rendered(cam_xform.origin, p_sun_direction, rsm_proj, rsm_xform);
@@ -3195,7 +3451,8 @@ void RenderAngeUnified::_render_shadow_pass(RID p_light, RID p_shadow_atlas, int
 			light_storage->light_instance_set_shadow_transform(p_light, Projection(), light_storage->light_instance_get_base_transform(p_light), zfar, 0, 0, 0);
 		}
 	} else {
-		_render_shadow_append(render_fb, p_instances, light_projection, light_transform, zfar, 0, 0, using_dp, using_dp_flip, use_pancake, p_lod_distance_multiplier, p_screen_mesh_lod_threshold, atlas_rect, flip_y, p_clear_region, p_open_pass, p_close_pass, p_render_info, p_main_cam_transform, is_directional_light, p_pass);
+		const float dir_split = is_directional_light ? light_storage->light_instance_get_directional_shadow_split(p_light, p_pass) : 0.0f;
+		_render_shadow_append(render_fb, p_instances, light_projection, light_transform, zfar, 0, 0, using_dp, using_dp_flip, use_pancake, p_lod_distance_multiplier, p_screen_mesh_lod_threshold, atlas_rect, flip_y, p_clear_region, p_open_pass, p_close_pass, p_render_info, p_main_cam_transform, is_directional_light, p_pass, PASS_MODE_SHADOW, dir_split);
 	}
 }
 
@@ -3205,7 +3462,7 @@ void RenderAngeUnified::_render_shadow_begin() {
 	render_list[RENDER_LIST_SECONDARY].clear();
 }
 
-void RenderAngeUnified::_render_shadow_append(RID p_framebuffer, const PagedArray<RenderGeometryInstance *> &p_instances, const Projection &p_projection, const Transform3D &p_transform, float p_zfar, float p_bias, float p_normal_bias, bool p_use_dp, bool p_use_dp_flip, bool p_use_pancake, float p_lod_distance_multiplier, float p_screen_mesh_lod_threshold, const Rect2i &p_rect, bool p_flip_y, bool p_clear_region, bool p_begin, bool p_end, RenderingServerTypes::RenderInfo *p_render_info, const Transform3D &p_main_cam_transform, bool p_is_directional, int32_t p_cascade_index, PassMode p_override_mode) {
+void RenderAngeUnified::_render_shadow_append(RID p_framebuffer, const PagedArray<RenderGeometryInstance *> &p_instances, const Projection &p_projection, const Transform3D &p_transform, float p_zfar, float p_bias, float p_normal_bias, bool p_use_dp, bool p_use_dp_flip, bool p_use_pancake, float p_lod_distance_multiplier, float p_screen_mesh_lod_threshold, const Rect2i &p_rect, bool p_flip_y, bool p_clear_region, bool p_begin, bool p_end, RenderingServerTypes::RenderInfo *p_render_info, const Transform3D &p_main_cam_transform, bool p_is_directional, int32_t p_cascade_index, PassMode p_override_mode, float p_cascade_split) {
 	if (p_render_info) {
 		p_render_info->info[RSE::VIEWPORT_RENDER_INFO_TYPE_SHADOW][RSE::VIEWPORT_RENDER_INFO_DRAW_CALLS_IN_FRAME] += p_instances.size();
 		p_render_info->info[RSE::VIEWPORT_RENDER_INFO_TYPE_SHADOW][RSE::VIEWPORT_RENDER_INFO_OBJECTS_IN_FRAME] += p_instances.size();
@@ -3267,6 +3524,7 @@ void RenderAngeUnified::_render_shadow_append(RID p_framebuffer, const PagedArra
 	sp.projection = p_projection;
 	sp.transform = p_transform;
 	sp.zfar = p_zfar;
+	sp.cascade_split = p_cascade_split;
 	scene_state.shadow_passes.push_back(sp);
 }
 
@@ -3317,7 +3575,7 @@ void RenderAngeUnified::_render_shadow_process() {
 	}
 }
 
-void RenderAngeUnified::_render_shadow_end(Ref<RenderSceneBuffersRD> p_rb, bool p_far_leaf_cutout, bool p_stamp_timestamps) {
+void RenderAngeUnified::_render_shadow_end(Ref<RenderSceneBuffersRD> p_rb, bool p_far_leaf_cutout, bool p_stamp_timestamps, bool p_stamp_dir_timestamp) {
 	RD *rd = RD::get_singleton();
 	const bool has_flora_shadow = p_rb.is_valid() && p_rb->is_flora_tile_vis_active() && p_rb->get_flora_shadow_callback().is_valid();
 	bool flora_shadow_accepts_cutout = false;
@@ -3345,16 +3603,17 @@ void RenderAngeUnified::_render_shadow_end(Ref<RenderSceneBuffersRD> p_rb, bool 
 	for (uint32_t pass_idx = 0; pass_idx < scene_state.shadow_passes.size();) {
 		SceneState::ShadowPass &sp = scene_state.shadow_passes[pass_idx];
 		if (sp.is_directional && sp.pass_mode == PASS_MODE_SHADOW) {
-			if (p_stamp_timestamps) {
+			if (p_stamp_timestamps && p_stamp_dir_timestamp) {
 				RENDER_TIMESTAMP("Unified DirShadows");
 			}
 			// Consolidate all directional cascades sharing the directional shadow atlas
-			// into a single DRAW_CLEAR_DEPTH render pass with dynamic viewport+scissor
-			// per cascade (1 clear + 1 store instead of 1 empty clear + 4 load/store passes).
+			// into a single render pass (DRAW_CLEAR_DEPTH on static build/miss, DRAW_DEFAULT_ALL
+			// on cached static-depth dynamic/Flora overlay) with per-cascade viewport+scissor.
 			const RID dir_fb = sp.framebuffer;
 			const RD::FramebufferFormatID fb_format = rd->framebuffer_get_format(dir_fb);
 			const Size2i fb_size = rd->framebuffer_get_size(dir_fb);
-			const RD::DrawListID dl = rd->draw_list_begin(dir_fb, RD::DRAW_CLEAR_DEPTH, Vector<Color>(), 0.0f);
+			const RD::DrawFlags dir_draw_flags = sp.clear_depth ? RD::DRAW_CLEAR_DEPTH : RD::DRAW_DEFAULT_ALL;
+			const RD::DrawListID dl = rd->draw_list_begin(dir_fb, dir_draw_flags, Vector<Color>(), 0.0f);
 			while (pass_idx < scene_state.shadow_passes.size()) {
 				SceneState::ShadowPass &csp = scene_state.shadow_passes[pass_idx];
 				if (!csp.is_directional || csp.pass_mode != PASS_MODE_SHADOW || csp.framebuffer != dir_fb) {
@@ -3362,7 +3621,7 @@ void RenderAngeUnified::_render_shadow_end(Ref<RenderSceneBuffersRD> p_rb, bool 
 				}
 				const Rect2 cascade_rect = (csp.rect.size == Size2i()) ? Rect2(Vector2(), fb_size) : Rect2(csp.rect);
 				rd->draw_list_set_viewport(dl, cascade_rect);
-				rd->draw_list_disable_scissor(dl);
+				rd->draw_list_enable_scissor(dl, cascade_rect);
 				if (csp.element_count > 0) {
 					RenderListParameters params(render_list[RENDER_LIST_SECONDARY].elements.ptr() + csp.element_from, render_list[RENDER_LIST_SECONDARY].element_info.ptr() + csp.element_from, csp.element_count, csp.flip_cull, csp.pass_mode, csp.rp_uniform_set, scene_shader.default_specialization, false, Vector2(), csp.lod_distance_multiplier, csp.screen_mesh_lod_threshold, 1, csp.element_from);
 					params.framebuffer_format = fb_format;
@@ -3370,10 +3629,11 @@ void RenderAngeUnified::_render_shadow_end(Ref<RenderSceneBuffersRD> p_rb, bool 
 				}
 				if (has_flora_shadow) {
 					const Callable &callback = p_rb->get_flora_shadow_callback();
+					const double split_arg = (csp.cascade_split > 0.0f) ? double(csp.cascade_split) : double(csp.zfar);
 					if (flora_shadow_accepts_cutout && csp.cascade_index > 0) {
-						callback.call(int64_t(dl), int64_t(fb_format), csp.cascade_index, csp.rect, csp.projection, csp.transform, csp.zfar, false);
+						callback.call(int64_t(dl), int64_t(fb_format), csp.cascade_index, csp.rect, csp.projection, csp.transform, split_arg, false);
 					} else {
-						callback.call(int64_t(dl), int64_t(fb_format), csp.cascade_index, csp.rect, csp.projection, csp.transform, csp.zfar);
+						callback.call(int64_t(dl), int64_t(fb_format), csp.cascade_index, csp.rect, csp.projection, csp.transform, split_arg);
 					}
 				}
 				pass_idx++;

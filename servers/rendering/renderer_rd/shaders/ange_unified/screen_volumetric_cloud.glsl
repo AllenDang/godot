@@ -6,7 +6,7 @@
 #define CLOUD_TERRAIN
 #include "../half_inc.glsl"
 #include "../cloud_density_inc.glsl"
-#ifndef CLOUD_NO_WEATHER_FX
+#ifdef CLOUD_HAS_STORM
 #include "../cloud_weather_inc.glsl"
 #endif
 #include "../environment/unified_air_transport_inc.glsl"
@@ -17,10 +17,14 @@ layout(set = 0, binding = 6) uniform sampler2D depth_tex;
 layout(set = 0, binding = 9) uniform sampler3D ap_volume;
 layout(rgba32f, set = 0, binding = 10) uniform writeonly image2D distances;
 
-#ifndef CLOUD_NO_WEATHER_FX
+#ifdef CLOUD_HAS_VIRGA
 // Integrate the rain layer separately so rays from above and below the deck
 // compose in the correct order, including pixels where no cloud was hit.
+#ifdef CLOUD_HAS_STORM
 void virga(vec3 eye, vec3 ray, float scene, float seed, Discharge bolt, inout vec3 L, inout float T, inout float moment) {
+#else
+void virga(vec3 eye, vec3 ray, float scene, float seed, inout vec3 L, inout float T, inout float moment) {
+#endif
 	float dy = abs(ray.y) < 1e-6 ? 1e-6 : ray.y;
 	vec2 bounds = (vec2(0.0, p.shell.x) - eye.y) / dy;
 	float start = max(0.2, min(bounds.x, bounds.y));
@@ -30,36 +34,38 @@ void virga(vec3 eye, vec3 ray, float scene, float seed, Discharge bolt, inout ve
 	float mu_sun = dot(ray, p.sun.xyz);
 	vec3 sun = incident(p.sun, p.shell.x * 0.5) * smoothstep(-0.04, 0.02, p.sun.y);
 	vec3 source = cloud_ambient(ray) * 0.55 + sun * (hg(mu_sun, 0.75) * (1.0 / (4.0 * PI)));
+#ifdef CLOUD_HAS_STORM
 	source *= mix(vec3(1), vec3(0.21, 0.29, 0.42), p.rain_virga_params.y);
+#endif
 	vec3 sun_streak = sun * (0.018 * hg(mu_sun, 0.85));
 	vec2 wind_fall = p.wind.zw * (1.0 / 0.72);
-	float inv_shell_x = 1.0 / max(p.shell.x, 1e-4);
-	float fall_bias = p.rain_virga_params.z * 0.012;
-	float neg_ds_log2 = -1.44269504 * ds;
-	bool has_bolt = p.lightning_color_intensity.a > 0.0;
 	vec3 rain_L = vec3(0);
 	float rain_T = 1.0, rain_moment = 0.0;
 	for (int i = 0; i < 16 && rain_T >= 0.01; ++i) {
 		float t = start + ds * (float(i) + fract(seed + float(i) * 0.754878));
 		vec3 pos = eye + ray * t;
+		if (pos.y <= 0.0 || t <= 0.2) continue;
 		// Trace a falling column back to its generating cell at 12 m/s.
 		vec2 coord = pos.xz - p.wind.xy - wind_fall * (p.shell.x - pos.y);
 		vec4 cell = textureLod(weather_tex, coord * (1.0 / 64.0), 0.0);
 		float mask = p.ground.w > 0.0 ? smoothstep(0.5, 0.9, cell.r) : cell.b;
 		if (mask <= 0.0) continue;
+		float falloff = smoothstep(0.2, 0.9, t) * smoothstep(0.0, 0.38, pos.y / max(p.shell.x, 1e-4));
+		if (falloff <= 0.0) continue;
 		// A falling drop trails the moving cell. Two transverse scales
 		// separate broad shafts from the narrow, fast-falling streaks.
-		float fall = pos.y + fall_bias;
+		float fall = pos.y + p.rain_virga_params.z * 0.012;
 		float curtain = textureLod(erosion_tex, vec3(coord * 1.4, fall * 0.45), 0.0).r;
 		float streak = textureLod(erosion_tex, vec3(coord * 6.0, fall * 1.8), 0.0).g;
-		float falloff = smoothstep(0.2, 0.9, t) * smoothstep(0.0, 0.38, pos.y * inv_shell_x);
 		float sigma = p.rain_virga_params.x * mask * falloff * (0.10 + curtain * (0.34 + 1.2 * smoothstep(0.36, 0.72, streak)));
-		float w = rain_T * (1.0 - exp2(sigma * neg_ds_log2));
+		float w = rain_T * (1.0 - exp(-sigma * ds));
 		vec3 lit = source + sun_streak * streak;
-		if (has_bolt) {
+#ifdef CLOUD_HAS_STORM
+		if (p.lightning_color_intensity.a > 0.0) {
 			float d = discharge_distance(bolt, pos);
 			lit += 0.20 * bolt.flash * exp2(-2.308312 * d) / (1.0 + d * d);
 		}
+#endif
 		rain_L += w * lit;
 		rain_moment += w * t;
 		rain_T -= w;
@@ -114,10 +120,10 @@ void main() {
 	float start = max(0.0005, outer.x);
 	if (inner.x <= start && inner.y > start) start = inner.y;
 	bool has_clouds = (stop > start && p.shell.z * p.shell.w > 0.0);
-#ifdef CLOUD_NO_WEATHER_FX
-	const bool has_virga = false;
+#ifdef CLOUD_HAS_VIRGA
+	bool has_virga = (scene > 200.0 && p.rain_virga_params.x > 0.0 && p.shell.z * p.shell.w > 0.0);
 #else
-	bool has_virga = (p.rain_virga_params.x > 0.0 && p.shell.z * p.shell.w > 0.0);
+	const bool has_virga = false;
 #endif
 	if (!has_clouds && !has_virga) {
 		imageStore(radiance, id, vec4(0.0, 0.0, 0.0, 1.0));
@@ -126,7 +132,7 @@ void main() {
 	}
 	vec3 L = vec3(0);
 	float T = 1.0, moment = 0.0;
-#ifndef CLOUD_NO_WEATHER_FX
+#ifdef CLOUD_HAS_STORM
 	Discharge bolt = cloud_discharge();
 #endif
 	float seed = fract(52.982 * fract(dot(vec2(id) + 5.588238 * view.settings.w, vec2(0.06711056,0.00583715))));
@@ -139,7 +145,7 @@ void main() {
 		vec3 l_axis = normalize(cross(light, abs(light.y) > 0.95 ? vec3(1, 0, 0) : vec3(0, 1, 0)));
 		vec3 l_side = cross(light, l_axis);
 		vec3 ambient = cloud_ambient(ray);
-		hvec4 phase_s = hvec4(scattering(dot(ray,p.sun.xyz))), phase_m = hvec4(scattering(dot(ray,p.moon.xyz)));
+		hvec4 phase_s = hvec4(scattering(dot(ray, p.sun.xyz))), phase_m = hvec4(scattering(dot(ray, p.moon.xyz)));
 		hvec3 h_sun = hvec3(sun), h_moon = hvec3(moon);
 		vec3 bounce = p.ground.rgb * (ambient + (sun + moon) * max(0.0, light.y) / PI) * 0.48;
 		bool high = view.settings.z >= 2.0;
@@ -182,7 +188,7 @@ void main() {
 				hvec3 multi = (h_sun * dot(phase_s, beer) + h_moon * dot(phase_m, beer)) * powder;
 				vec3 source = cloud_diffuse(ambient, bounce, h) + vec3(multi);
 				source *= 1.0 - 0.42 * deck.rain * (1.0-h);
-#ifndef CLOUD_NO_WEATHER_FX
+#ifdef CLOUD_HAS_STORM
 				source = storm_scatter(source, bolt, pos, float(powder), rho, h);
 #endif
 				float fade = smoothstep(0.0,ds,scene*0.001-t);
@@ -196,9 +202,13 @@ void main() {
 			start = inner.y;
 		}
 	}
-#ifndef CLOUD_NO_WEATHER_FX
+#ifdef CLOUD_HAS_VIRGA
 	if (has_virga && (eye.y * 0.001 < p.shell.x || T >= 0.01)) {
+#ifdef CLOUD_HAS_STORM
 		virga(eye * 0.001, ray, scene * 0.001, seed, bolt, L, T, moment);
+#else
+		virga(eye * 0.001, ray, scene * 0.001, seed, L, T, moment);
+#endif
 	}
 #endif
 	float mean_m = 1000.0 * moment / max(1.0-T,1e-6);

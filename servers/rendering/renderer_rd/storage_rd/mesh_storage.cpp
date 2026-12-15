@@ -266,6 +266,7 @@ void MeshStorage::mesh_add_surface(RID p_mesh, const RenderingServerTypes::Surfa
 
 	ERR_FAIL_COND(mesh->surface_count == RSE::MAX_MESH_SURFACES);
 	RendererUtilities::bump_gi_scene_mutation_epoch();
+	RendererUtilities::bump_mesh_mutation_epoch();
 
 #ifdef DEBUG_ENABLED
 	//do a validation, to catch errors first
@@ -583,6 +584,7 @@ void MeshStorage::mesh_surface_update_vertex_region(RID p_mesh, int p_surface, i
 
 	RD::get_singleton()->buffer_update(mesh->surfaces[p_surface]->vertex_buffer, p_offset, data_size, r);
 	RendererUtilities::bump_gi_scene_mutation_epoch();
+	RendererUtilities::bump_mesh_mutation_epoch();
 }
 
 void MeshStorage::mesh_surface_update_attribute_region(RID p_mesh, int p_surface, int p_offset, const Vector<uint8_t> &p_data) {
@@ -597,6 +599,7 @@ void MeshStorage::mesh_surface_update_attribute_region(RID p_mesh, int p_surface
 
 	RD::get_singleton()->buffer_update(mesh->surfaces[p_surface]->attribute_buffer, p_offset, data_size, r);
 	RendererUtilities::bump_gi_scene_mutation_epoch();
+	RendererUtilities::bump_mesh_mutation_epoch();
 }
 
 void MeshStorage::mesh_surface_update_skin_region(RID p_mesh, int p_surface, int p_offset, const Vector<uint8_t> &p_data) {
@@ -611,6 +614,7 @@ void MeshStorage::mesh_surface_update_skin_region(RID p_mesh, int p_surface, int
 
 	RD::get_singleton()->buffer_update(mesh->surfaces[p_surface]->skin_buffer, p_offset, data_size, r);
 	RendererUtilities::bump_gi_scene_mutation_epoch();
+	RendererUtilities::bump_mesh_mutation_epoch();
 }
 
 void RendererRD::MeshStorage::mesh_surface_update_index_region(RID p_mesh, int p_surface, int p_offset, const Vector<uint8_t> &p_data) {
@@ -660,6 +664,7 @@ void MeshStorage::mesh_surface_set_material(RID p_mesh, int p_surface, RID p_mat
 	ERR_FAIL_UNSIGNED_INDEX((uint32_t)p_surface, mesh->surface_count);
 	if (mesh->surfaces[p_surface]->material != p_material) {
 		RendererUtilities::bump_gi_scene_mutation_epoch();
+		RendererUtilities::bump_mesh_mutation_epoch();
 	}
 	mesh->surfaces[p_surface]->material = p_material;
 
@@ -912,6 +917,7 @@ void MeshStorage::mesh_clear(RID p_mesh) {
 	}
 	if (mesh->surface_count > 0) {
 		RendererUtilities::bump_gi_scene_mutation_epoch();
+		RendererUtilities::bump_mesh_mutation_epoch();
 	}
 	if (mesh->surfaces) {
 		memfree(mesh->surfaces);

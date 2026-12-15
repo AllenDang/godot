@@ -207,4 +207,13 @@ public:
 	_FORCE_INLINE_ static void bump_gi_scene_mutation_epoch() {
 		gi_scene_mutation_epoch.fetch_add(1u, std::memory_order_relaxed);
 	}
+
+	/* MESH GEOMETRY MUTATION EPOCH (bumped only on mesh surface/vertex/buffer mutations) */
+	static inline std::atomic<uint64_t> mesh_mutation_epoch{ 1u };
+	_FORCE_INLINE_ static uint64_t get_mesh_mutation_epoch() {
+		return mesh_mutation_epoch.load(std::memory_order_relaxed);
+	}
+	_FORCE_INLINE_ static void bump_mesh_mutation_epoch() {
+		mesh_mutation_epoch.fetch_add(1u, std::memory_order_relaxed);
+	}
 };
