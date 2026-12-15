@@ -3,7 +3,7 @@ layout(set = 0, binding = 0, std140) uniform ReconstructionUniforms {
 	vec2 target_size, inv_target_size, jitter, previous_jitter;
 	uint reset, multiview, static_motion, has_normals;
 	float sharpness, orthogonal;
-	vec2 padding;
+	vec2 inv_internal_size;
 	vec2 render_size, prev_render_size;
 } params;
 
@@ -131,6 +131,9 @@ Geometry geometry_at(ivec2 p) {
 layout(set = 0, binding = 7) uniform sampler2D u_history;
 vec4 sample_history_catmull_rom_5_rgba(highp vec2 uv);
 vec3 sample_history_catmull_rom_5(highp vec2 uv);
+#ifdef HALF_INC_H
+hvec4 sample_history_catmull_rom_5_rgba_h(highp vec2 uv);
+#endif
 layout(set = 0, binding = 8) uniform sampler2D pre_exposure;
 
 // Filter and clip in a bounded domain. Persistent history stays linear HDR.
@@ -170,10 +173,11 @@ vec4 accumulate_history_h(highp vec2 uv, hvec3 current, hvec3 mu, hvec3 extent, 
 		return vec4(finite_hdr(rgb(from_perceptual(vec3(current)))), 1.0);
 	}
 	vec2 exposure = texelFetch(pre_exposure, ivec2(0), 0).rg;
-	vec4 history_rgba = sample_history_catmull_rom_5_rgba(uv);
-	hvec3 linear_history = hvec3(finite_hdr(history_rgba.rgb * (exposure.x / max(exposure.y, 1e-6))));
+	half exp_ratio = half(clamp(exposure.x / max(exposure.y, 1e-6), 0.0, 65000.0));
+	hvec4 history_rgba = sample_history_catmull_rom_5_rgba_h(uv);
+	hvec3 linear_history = finite_hdr_h(history_rgba.rgb * exp_ratio);
 	hvec3 history = to_perceptual_h(ycocg_h(linear_history));
-	half prev_n = clamp(half(finite_value(history_rgba.a)), half(0.0), half(24.0));
+	half prev_n = clamp(isnan(history_rgba.a) ? half(0.0) : history_rgba.a, half(0.0), half(24.0));
 	half clip_amount;
 	hvec3 clipped = clip_aabb_ycocg_h(mu, extent, history, clip_amount);
 	half valid = prev_n * confidence * exp2(half(-2.0 * 1.44269504089) * clip_amount);

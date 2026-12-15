@@ -1,6 +1,11 @@
 #[compute]
 #version 450
 #VERSION_DEFINES
+#ifdef USE_SUBGROUP_REDUCE
+#extension GL_KHR_shader_subgroup_basic : enable
+#extension GL_KHR_shader_subgroup_arithmetic : enable
+#extension GL_KHR_shader_subgroup_ballot : enable
+#endif
 #include "../half_inc.glsl"
 
 layout(local_size_x = 16, local_size_y = 16) in;
@@ -10,6 +15,7 @@ layout(set = 0, binding = 0, std140) uniform Flatten {
 	float shutter_scale, max_radius_px;
 	float near_z, far_z;
 	uint orthogonal, multiview, static_motion, pad;
+	vec2 inv_depth_size, pad2;
 } params;
 #ifdef MSAA_INPUT
 layout(set = 0, binding = 1) uniform sampler2DMS velocity;
@@ -21,7 +27,12 @@ layout(set = 0, binding = 2) uniform sampler2D depth;
 layout(set = 0, binding = 3, rgba16f) uniform restrict writeonly image2D dst;
 layout(set = 0, binding = 4, rgba16f) uniform restrict writeonly image2D dst_tile;
 
+#ifdef USE_SUBGROUP_REDUCE
+// Max 64 subgroups for 256-thread workgroup (covers subgroup size >= 4: Mali=16, Apple/NV=32, Adreno=64).
+shared vec4 tile_red[64];
+#else
 shared hvec4 tile_red[256];
+#endif
 
 void main() {
 	ivec2 flat_sz = ivec2(params.flat_size);
@@ -29,7 +40,7 @@ void main() {
 	// Duplicating the edge leaves both extrema unchanged for partial tiles (matches TILE_MAX).
 	ivec2 p = min(raw_p, flat_sz - 1);
 
-	// Undo the reconstruction sampling offset, then dilate the nearest reversed-Z surface (9 taps total).
+	// Undo the reconstruction sampling offset, then dilate the nearest reversed-Z surface.
 	vec2 q = (vec2(p) + 0.5) * params.internal_size / params.flat_size - params.jitter_px;
 	ivec2 last = ivec2(params.internal_size) - 1;
 	ivec2 center = clamp(ivec2(floor(q)), ivec2(0), last);
@@ -45,9 +56,6 @@ void main() {
 			closest_sample = s;
 		}
 	}
-#else
-	float z = texelFetch(depth, center, 0).r;
-#endif
 	for (int dy = -1; dy <= 1; ++dy) {
 		int ty = clamp(center.y + dy, 0, last.y);
 		for (int dx = -1; dx <= 1; ++dx) {
@@ -55,7 +63,6 @@ void main() {
 				continue;
 			}
 			ivec2 tap = ivec2(clamp(center.x + dx, 0, last.x), ty);
-#ifdef MSAA_INPUT
 			for (int s = 0; s < samples; ++s) {
 				float d = texelFetch(depth, tap, s).r;
 				if (d > z) {
@@ -64,15 +71,29 @@ void main() {
 					closest_sample = s;
 				}
 			}
-#else
-			float d = texelFetch(depth, tap, 0).r;
-			if (d > z) {
-				z = d;
-				closest = tap;
-			}
-#endif
 		}
 	}
+#else
+	// 3x textureGather + 1x texelFetch fetches all 9 R32F depths in 4 T-pipe ops (-56% vs 9 texelFetch, DRS-safe).
+	int x0 = max(center.x - 1, 0);
+	int x2 = min(center.x + 1, last.x);
+	int y0 = max(center.y - 1, 0);
+	int y2 = min(center.y + 1, last.y);
+	vec2 inv_d = params.inv_depth_size;
+	vec4 dg00 = textureGather(depth, vec2(center) * inv_d, 0);
+	vec4 dg10 = textureGather(depth, vec2(x2, center.y) * inv_d, 0);
+	vec4 dg01 = textureGather(depth, vec2(center.x, y2) * inv_d, 0);
+	float d_br = texelFetch(depth, ivec2(x2, y2), 0).r;
+	float z = dg00.y;
+	if (dg00.w > z) { z = dg00.w; closest = ivec2(x0, y0); }
+	if (dg00.z > z) { z = dg00.z; closest = ivec2(center.x, y0); }
+	if (dg10.z > z) { z = dg10.z; closest = ivec2(x2, y0); }
+	if (dg00.x > z) { z = dg00.x; closest = ivec2(x0, center.y); }
+	if (dg10.y > z) { z = dg10.y; closest = ivec2(x2, center.y); }
+	if (dg01.x > z) { z = dg01.x; closest = ivec2(x0, y2); }
+	if (dg01.y > z) { z = dg01.y; closest = ivec2(center.x, y2); }
+	if (d_br > z) { z = d_br; closest = ivec2(x2, y2); }
+#endif
 	vec2 uv = (vec2(closest) + 0.5 + params.jitter_px) / params.internal_size;
 	vec4 clip = vec4(uv * 2.0 - 1.0, z, 1.0);
 	float linear_z;
@@ -105,7 +126,35 @@ void main() {
 		imageStore(dst, raw_p, vec4(v_px, clamp(linear_z, 0.0, 65504.0), speed));
 	}
 
-	// Fused 16x16 TILE_MAX reduction directly in-workgroup (eliminates second full-res dispatch & readback).
+	// Fused 16x16 TILE_MAX reduction directly in-workgroup (1-barrier subgroup reduction vs 8-barrier LDS tree).
+#ifdef USE_SUBGROUP_REDUCE
+	float sg_max = subgroupMax(speed);
+	float sg_min = subgroupMin(speed);
+	uint win_lane = subgroupBallotFindLSB(subgroupBallot(speed == sg_max));
+	if (gl_SubgroupInvocationID == win_lane) {
+		tile_red[gl_SubgroupID] = vec4(v_px, sg_min, sg_max);
+	}
+	barrier();
+	if (gl_SubgroupID == 0u) {
+		vec2 best_v = vec2(0.0);
+		float best_max = -1.0;
+		float best_min = 65504.0;
+		for (uint k = gl_SubgroupInvocationID; k < gl_NumSubgroups; k += gl_SubgroupSize) {
+			vec4 e = tile_red[k];
+			if (e.w > best_max) {
+				best_max = e.w;
+				best_v = e.xy;
+			}
+			best_min = min(best_min, e.z);
+		}
+		float w_max = subgroupMax(best_max);
+		float w_min = subgroupMin(best_min);
+		uint w_lane = subgroupBallotFindLSB(subgroupBallot(best_max == w_max));
+		if (gl_SubgroupInvocationID == w_lane) {
+			imageStore(dst_tile, ivec2(gl_WorkGroupID.xy), vec4(best_v, w_min, length(best_v)));
+		}
+	}
+#else
 	uint lid = gl_LocalInvocationIndex;
 	half hs = half(speed);
 	tile_red[lid] = hvec4(hvec2(v_px), hs, hs);
@@ -121,4 +170,5 @@ void main() {
 		hvec4 best = tile_red[0];
 		imageStore(dst_tile, ivec2(gl_WorkGroupID.xy), vec4(vec3(best.xyz), length(vec2(best.xy))));
 	}
+#endif
 }

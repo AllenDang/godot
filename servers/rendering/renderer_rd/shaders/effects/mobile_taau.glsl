@@ -41,7 +41,7 @@ hvec3 unpack_oct_normal_h(hvec2 f) {
 	f = f * half(2.0) - half(1.0);
 	hvec3 n = hvec3(f, half(1.0) - abs(f.x) - abs(f.y));
 	n.xy -= sign(n.xy) * max(-n.z, half(0.0));
-	return normalize(n);
+	return n * inversesqrt(dot(n, n));
 }
 
 void main() {
@@ -52,26 +52,39 @@ void main() {
 	ivec2 base = ivec2(floor(q - 0.5));
 	ivec2 c_ip = clamp(center, ivec2(0), max_src);
 
-	// Separable Gaussian weights in vector registers (12 scalar exp2 instead of 18 exp).
+	// Separable Gaussian weights directly in native FP16 (6 FP16 exp2 instead of 12 FP32 exp2 + CVT).
 	ivec3 cx = clamp(ivec3(center.x - 1, center.x, center.x + 1), ivec3(0), ivec3(max_src.x));
 	ivec3 cy = clamp(ivec3(center.y - 1, center.y, center.y + 1), ivec3(0), ivec3(max_src.y));
-	vec3 ddx = vec3(center.x - 1, center.x, center.x + 1) + 0.5 - q.x;
-	vec3 ddy = vec3(center.y - 1, center.y, center.y + 1) + 0.5 - q.y;
-	vec3 ddx2_f = ddx * ddx;
-	vec3 ddy2_f = ddy * ddy;
-	hvec3 dx2 = hvec3(ddx2_f);
-	hvec3 dy2 = hvec3(ddy2_f);
-	hvec3 wx_s = hvec3(exp2((-4.5 * 1.44269504089) * ddx2_f));
-	hvec3 wy_s = hvec3(exp2((-4.5 * 1.44269504089) * ddy2_f));
-	hvec3 wx_w = hvec3(exp2((-2.29 * 1.44269504089) * ddx2_f));
-	hvec3 wy_w = hvec3(exp2((-2.29 * 1.44269504089) * ddy2_f));
+	hvec2 c_delta = hvec2(vec2(center) + 0.5 - q);
+	hvec3 ddx = hvec3(c_delta.x - half(1.0), c_delta.x, c_delta.x + half(1.0));
+	hvec3 ddy = hvec3(c_delta.y - half(1.0), c_delta.y, c_delta.y + half(1.0));
+	hvec3 dx2 = ddx * ddx;
+	hvec3 dy2 = ddy * ddy;
+	hvec3 wx_s = exp2(half(-4.5 * 1.44269504089) * dx2);
+	hvec3 wy_s = exp2(half(-4.5 * 1.44269504089) * dy2);
+	hvec3 wx_w = exp2(half(-2.29 * 1.44269504089) * dx2);
+	hvec3 wy_w = exp2(half(-2.29 * 1.44269504089) * dy2);
 
-	// Fetch center once (fused color + depth, 9 taps total, zero duplicate center fetch, zero delta at center).
-	hvec3 y_center = to_perceptual_h(ycocg_h(finite_hdr_h(hvec3(texelFetch(color, c_ip, 0).rgb))));
-	float center_z_raw = finite_value(texelFetch(depth, c_ip, 0).r);
+	// 3x textureGather + 1x texelFetch fetches all 9 R32F depths in 4 T-pipe ops (-56% vs 9 texelFetch, DRS-safe).
+	vec2 inv_tex = params.inv_internal_size;
+	vec4 dg00 = textureGather(depth, vec2(c_ip) * inv_tex, 0);
+	vec4 dg10 = textureGather(depth, vec2(cx.z, c_ip.y) * inv_tex, 0);
+	vec4 dg01 = textureGather(depth, vec2(c_ip.x, cy.z) * inv_tex, 0);
+	float d_br = texelFetch(depth, ivec2(cx.z, cy.z), 0).r;
+	float center_z_raw = finite_value(dg00.y);
 	float closest_z = center_z_raw;
 	ivec2 closest = c_ip;
+	if (dg00.w > closest_z) { closest_z = dg00.w; closest = ivec2(cx.x, cy.x); }
+	if (dg00.z > closest_z) { closest_z = dg00.z; closest = ivec2(cx.y, cy.x); }
+	if (dg10.z > closest_z) { closest_z = dg10.z; closest = ivec2(cx.z, cy.x); }
+	if (dg00.x > closest_z) { closest_z = dg00.x; closest = ivec2(cx.x, cy.y); }
+	if (dg10.y > closest_z) { closest_z = dg10.y; closest = ivec2(cx.z, cy.y); }
+	if (dg01.x > closest_z) { closest_z = dg01.x; closest = ivec2(cx.x, cy.z); }
+	if (dg01.y > closest_z) { closest_z = dg01.y; closest = ivec2(cx.y, cy.z); }
+	if (d_br > closest_z) { closest_z = d_br; closest = ivec2(cx.z, cy.z); }
 
+	// Unrolled 3x3 color neighborhood (zero loop/index branches, center fetched once).
+	hvec3 y_center = to_perceptual_h(ycocg_h(finite_hdr_h(hvec3(texelFetch(color, c_ip, 0).rgb))));
 	half c_karis = half(1.0) / (half(1.0) + half(1.5) * max(y_center.x, half(0.0)));
 	half mass = (wx_s.y * wy_s.y) * c_karis;
 	hvec3 sum = mass * y_center;
@@ -80,54 +93,72 @@ void main() {
 	half weight = wx_w.y * wy_w.y;
 	hvec3 dy_sum = hvec3(0.0);
 	hvec3 dy2_sum = hvec3(0.0);
-	half lum_l = y_center.x, lum_r = y_center.x, lum_u = y_center.x, lum_d = y_center.x;
+	half lum_l, lum_r, lum_u, lum_d;
 
-	for (int j = 0; j < 3; ++j) {
-		int ty = center.y + j - 1;
-		bool central_y = (ty >= base.y) && (ty <= base.y + 1);
-		int cy_j = (j == 0) ? cy.x : ((j == 1) ? cy.y : cy.z);
-		half dy2_j = (j == 0) ? dy2.x : ((j == 1) ? dy2.y : dy2.z);
-		half wys_j = (j == 0) ? wy_s.x : ((j == 1) ? wy_s.y : wy_s.z);
-		half wyw_j = (j == 0) ? wy_w.x : ((j == 1) ? wy_w.y : wy_w.z);
-		for (int i = 0; i < 3; ++i) {
-			if (i == 1 && j == 1) {
-				continue;
-			}
-			int tx = center.x + i - 1;
-			int cx_i = (i == 0) ? cx.x : ((i == 1) ? cx.y : cx.z);
-			ivec2 gtap = ivec2(cx_i, cy_j);
+	bool bx0 = (center.x - 1 >= base.x) && (center.x - 1 <= base.x + 1);
+	bool bx1 = (center.x >= base.x) && (center.x <= base.x + 1);
+	bool bx2 = (center.x + 1 >= base.x) && (center.x + 1 <= base.x + 1);
+	bool by0 = (center.y - 1 >= base.y) && (center.y - 1 <= base.y + 1);
+	bool by1 = (center.y >= base.y) && (center.y <= base.y + 1);
+	bool by2 = (center.y + 1 >= base.y) && (center.y + 1 <= base.y + 1);
 
-			hvec3 y = to_perceptual_h(ycocg_h(finite_hdr_h(hvec3(texelFetch(color, gtap, 0).rgb))));
-			float d_raw = texelFetch(depth, gtap, 0).r;
-			if (d_raw > closest_z) {
-				closest_z = d_raw;
-				closest = gtap;
-			}
-			if (j == 1 && i == 0) lum_l = y.x;
-			else if (j == 1 && i == 2) lum_r = y.x;
-			else if (j == 0 && i == 1) lum_u = y.x;
-			else if (j == 2 && i == 1) lum_d = y.x;
-
-			half dx2_i = (i == 0) ? dx2.x : ((i == 1) ? dx2.y : dx2.z);
-			half wxs_i = (i == 0) ? wx_s.x : ((i == 1) ? wx_s.y : wx_s.z);
-			half wxw_i = (i == 0) ? wx_w.x : ((i == 1) ? wx_w.y : wx_w.z);
-
-			half karis = half(1.0) / (half(1.0) + half(1.5) * max(y.x, half(0.0)));
-			half r2 = dx2_i + dy2_j;
-			half sharp = (r2 <= half(1.1025)) ? (wxs_i * wys_j * karis) : half(0.0);
-			sum += sharp * y;
-			mass += sharp;
-			if (central_y && tx >= base.x && tx <= base.x + 1) {
-				low = min(low, y);
-				high = max(high, y);
-			}
-			half w = (r2 <= half(2.25)) ? (wxw_i * wyw_j) : half(0.0);
-			hvec3 delta = y - y_center;
-			weight += w;
-			dy_sum += w * delta;
-			dy2_sum += w * (delta * delta);
-		}
+#define TSR_CROSS_TAP(m_x, m_y, m_dx2, m_dy2, m_wxs, m_wys, m_wxw, m_wyw, m_in_box, m_out_lum) \
+	{ \
+		hvec3 y = to_perceptual_h(ycocg_h(finite_hdr_h(hvec3(texelFetch(color, ivec2(m_x, m_y), 0).rgb)))); \
+		m_out_lum = y.x; \
+		half r2 = (m_dx2) + (m_dy2); \
+		if (r2 <= half(1.1025)) { \
+			half sharp = ((m_wxs) * (m_wys)) / (half(1.0) + half(1.5) * max(y.x, half(0.0))); \
+			sum += sharp * y; \
+			mass += sharp; \
+		} \
+		if (m_in_box) { \
+			low = min(low, y); \
+			high = max(high, y); \
+		} \
+		if (r2 <= half(2.25)) { \
+			half w = (m_wxw) * (m_wyw); \
+			hvec3 delta = y - y_center; \
+			weight += w; \
+			dy_sum += w * delta; \
+			dy2_sum += w * (delta * delta); \
+		} \
 	}
+// Bit-exact corner tap skip: corners are not used by thin_feature_lock_luma, so when !in_box && r2 > 2.25
+// both sharp (r2 > 1.1025) and w (r2 > 2.25) are identically 0.0 (wave-uniform at 1.0x, skips 1-2 color fetches/px!).
+#define TSR_CORNER_TAP(m_x, m_y, m_dx2, m_dy2, m_wxs, m_wys, m_wxw, m_wyw, m_in_box) \
+	{ \
+		half r2 = (m_dx2) + (m_dy2); \
+		if ((m_in_box) || r2 <= half(2.25)) { \
+			hvec3 y = to_perceptual_h(ycocg_h(finite_hdr_h(hvec3(texelFetch(color, ivec2(m_x, m_y), 0).rgb)))); \
+			if (r2 <= half(1.1025)) { \
+				half sharp = ((m_wxs) * (m_wys)) / (half(1.0) + half(1.5) * max(y.x, half(0.0))); \
+				sum += sharp * y; \
+				mass += sharp; \
+			} \
+			if (m_in_box) { \
+				low = min(low, y); \
+				high = max(high, y); \
+			} \
+			if (r2 <= half(2.25)) { \
+				half w = (m_wxw) * (m_wyw); \
+				hvec3 delta = y - y_center; \
+				weight += w; \
+				dy_sum += w * delta; \
+				dy2_sum += w * (delta * delta); \
+			} \
+		} \
+	}
+	TSR_CORNER_TAP(cx.x, cy.x, dx2.x, dy2.x, wx_s.x, wy_s.x, wx_w.x, wy_w.x, by0 && bx0)
+	TSR_CROSS_TAP(cx.y, cy.x, dx2.y, dy2.x, wx_s.y, wy_s.x, wx_w.y, wy_w.x, by0 && bx1, lum_u)
+	TSR_CORNER_TAP(cx.z, cy.x, dx2.z, dy2.x, wx_s.z, wy_s.x, wx_w.z, wy_w.x, by0 && bx2)
+	TSR_CROSS_TAP(cx.x, cy.y, dx2.x, dy2.y, wx_s.x, wy_s.y, wx_w.x, wy_w.y, by1 && bx0, lum_l)
+	TSR_CROSS_TAP(cx.z, cy.y, dx2.z, dy2.y, wx_s.z, wy_s.y, wx_w.z, wy_w.y, by1 && bx2, lum_r)
+	TSR_CORNER_TAP(cx.x, cy.z, dx2.x, dy2.z, wx_s.x, wy_s.z, wx_w.x, wy_w.z, by2 && bx0)
+	TSR_CROSS_TAP(cx.y, cy.z, dx2.y, dy2.z, wx_s.y, wy_s.z, wx_w.y, wy_w.z, by2 && bx1, lum_d)
+	TSR_CORNER_TAP(cx.z, cy.z, dx2.z, dy2.z, wx_s.z, wy_s.z, wx_w.z, wy_w.z, by2 && bx2)
+#undef TSR_CROSS_TAP
+#undef TSR_CORNER_TAP
 
 	hvec3 current = clamp(sum / max(mass, half(1e-5)), low, high);
 	half inv_w = half(1.0) / max(weight, half(1e-5));
@@ -139,11 +170,12 @@ void main() {
 	// Reconstruct dilated geometry & motion from the already-found closest Reversed-Z tap.
 	vec2 closest_uv = (vec2(closest) + 0.5 + params.jitter) / params.render_size;
 	vec4 clip = vec4(2.0 * closest_uv - 1.0, closest_z, 1.0);
-	vec4 view = params.inverse_projection * clip;
+	float view_z = dot(vec4(params.inverse_projection[0].z, params.inverse_projection[1].z, params.inverse_projection[2].z, params.inverse_projection[3].z), clip);
+	float view_w = dot(vec4(params.inverse_projection[0].w, params.inverse_projection[1].w, params.inverse_projection[2].w, params.inverse_projection[3].w), clip);
 	vec4 prev = params.reprojection * clip;
 	float old_vz = dot(vec4(params.previous_inverse_projection[0].z, params.previous_inverse_projection[1].z, params.previous_inverse_projection[2].z, params.previous_inverse_projection[3].z), prev);
 	float old_vw = dot(vec4(params.previous_inverse_projection[0].w, params.previous_inverse_projection[1].w, params.previous_inverse_projection[2].w, params.previous_inverse_projection[3].w), prev);
-	float g_linear_z = clamp(finite_value(-view.z / max(view.w, 1e-8)), 0.0, 65000.0);
+	float g_linear_z = clamp(finite_value(-view_z / max(view_w, 1e-8)), 0.0, 65000.0);
 	float g_expected_z = prev.w > 0.0 ? clamp(finite_value(-old_vz / max(old_vw, 1e-8)), 0.0, 65000.0) : -1.0;
 
 	vec2 v = texelFetch(velocity, closest, 0).rg;
@@ -156,30 +188,40 @@ void main() {
 	depth_vel = vec4(g_linear_z, g_motion, float(mu.x));
 
 	highp vec2 old_uv = uv + g_motion;
-	vec2 reactive_uv = clamp(q, vec2(0.5), params.render_size - 0.5) / vec2(textureSize(reactive, 0));
+	// reactive is R8G8_UNORM (always finite in [0, 1]) and allocated at internal_size.
+	vec2 reactive_uv = clamp(q, vec2(0.5), params.render_size - 0.5) * inv_tex;
 	hvec2 rm_raw = hvec2(textureLod(reactive, reactive_uv, 0.0).rg);
-	half coverage = clamp(half(finite_value(float(rm_raw.r))), half(0.0), half(1.0));
-	half shading_change = clamp(half(finite_value(float(rm_raw.g))), half(0.0), half(1.0));
+	half coverage = rm_raw.r;
+	half shading_change = rm_raw.g;
 
 	half g_guard = half(1.0);
 	half g_roughness = half(0.5);
 	half mat_thin = half(0.0);
 	if (params.has_normals != 0u) {
 		hvec4 nr_closest = hvec4(texelFetch(normal_roughness, closest, 0));
+		hvec3 n_cl = hvec3(0.0, 0.0, 1.0);
 		if (nr_closest.a > half(0.0)) {
-			hvec3 n_cl = unpack_oct_normal_h(nr_closest.xy);
-			vec3 dir = params.orthogonal > 0.0 ? vec3(0.0, 0.0, -1.0) : view.xyz;
+			n_cl = unpack_oct_normal_h(nr_closest.xy);
+			vec3 dir;
+			if (params.orthogonal > 0.0) {
+				dir = vec3(0.0, 0.0, -1.0);
+			} else {
+				float view_x = dot(vec4(params.inverse_projection[0].x, params.inverse_projection[1].x, params.inverse_projection[2].x, params.inverse_projection[3].x), clip);
+				float view_y = dot(vec4(params.inverse_projection[0].y, params.inverse_projection[1].y, params.inverse_projection[2].y, params.inverse_projection[3].y), clip);
+				dir = vec3(view_x, view_y, view_z);
+			}
 			dir = mat3(params.camera) * dir;
 			g_guard = half(clamp(abs(dot(vec3(n_cl), dir * inversesqrt(max(dot(dir, dir), 1e-14)))), 0.0, 1.0));
 			g_roughness = nr_closest.b;
 		}
-		hvec4 nr_c = (closest == c_ip) ? nr_closest : hvec4(texelFetch(normal_roughness, c_ip, 0));
+		bool same_tap = (closest == c_ip);
+		hvec4 nr_c = same_tap ? nr_closest : hvec4(texelFetch(normal_roughness, c_ip, 0));
 		if (nr_c.a > half(0.0)) {
 			mat_thin = (nr_c.a > half(0.25) && nr_c.a < half(0.75)) ? half(1.0) : half(0.0);
 			half gloss = half(1.0) - clamp(nr_c.b, half(0.0), half(1.0));
-			// Skip 2 neighbor normal fetches + 3 octahedral unpacks on matte pixels (gloss^2 <= 0.0025).
+			// Skip 2 neighbor normal fetches + octahedral unpacks on matte pixels (gloss^2 <= 0.0025).
 			if (gloss > half(0.05)) {
-				hvec3 n_c = unpack_oct_normal_h(nr_c.xy);
+				hvec3 n_c = same_tap ? n_cl : unpack_oct_normal_h(nr_c.xy);
 				hvec4 nr_r = hvec4(texelFetch(normal_roughness, ivec2(min(c_ip.x + 1, max_src.x), c_ip.y), 0));
 				hvec4 nr_d = hvec4(texelFetch(normal_roughness, ivec2(c_ip.x, min(c_ip.y + 1, max_src.y)), 0));
 				half curv = half(0.0);
@@ -242,8 +284,8 @@ void main() {
 			half(0.45) * one_minus_r * one_minus_r * step(h_speed, half(0.5)) +
 			half(0.35) * thin_lock * (half(1.0) - coverage) * step(h_speed, half(1.25));
 	gamma *= mix(half(1.0), half(0.72), shading_change);
-	half d_min = half(clamp(length(floor(q) + 0.5 - q), 0.0, 0.75));
-	half proximity = mix(half(0.25), half(1.0), exp2(half(-3.5 * 1.44269504089) * d_min * d_min));
+	half d_min2 = min(dx2.y + dy2.y, half(0.5625));
+	half proximity = mix(half(0.25), half(1.0), exp2(half(-3.5 * 1.44269504089) * d_min2));
 	half alpha_min = mix(half(0.04), half(0.02), thin_lock * (half(1.0) - coverage) * step(h_speed, half(0.75)));
 
 	resolved = accumulate_history_h(old_uv, current, mu, gamma * sigma, confidence, alpha_min, proximity);

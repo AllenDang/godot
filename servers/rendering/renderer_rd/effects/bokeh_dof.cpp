@@ -205,6 +205,10 @@ struct BokehDOF::Diaphragm {
 	Diaphragm() {
 		RD *rd = RD::get_singleton();
 		const String fp16_def = rd->has_feature(RD::SUPPORTS_HALF_FLOAT) ? "#define EXPLICIT_FP16\n" : "";
+		const bool use_subgroups = (rd->limit_get(RD::LIMIT_SUBGROUP_IN_SHADERS) & RD::SHADER_STAGE_COMPUTE_BIT) != 0 &&
+				(rd->limit_get(RD::LIMIT_SUBGROUP_OPERATIONS) & (RD::SUBGROUP_BASIC_BIT | RD::SUBGROUP_ARITHMETIC_BIT)) ==
+						(RD::SUBGROUP_BASIC_BIT | RD::SUBGROUP_ARITHMETIC_BIT);
+		const String sg_def = use_subgroups ? "#define USE_SUBGROUP_REDUCE\n" : "";
 		coc.initialize({ fp16_def, fp16_def + "#define PREFILTER\n" });
 		dilate.initialize({ "", "#define DILATE" });
 		gather.initialize(Vector<String>{ fp16_def });
@@ -214,7 +218,7 @@ struct BokehDOF::Diaphragm {
 		autofocus_version = autofocus.version_create();
 		autofocus_shader = autofocus.version_get_shader(autofocus_version, 0);
 		autofocus_pipeline = rd->compute_pipeline_create(autofocus_shader);
-		emit.initialize(Vector<String>{ fp16_def });
+		emit.initialize(Vector<String>{ fp16_def + sg_def });
 		emit_version = emit.version_create();
 		emit_shader = emit.version_get_shader(emit_version, 0);
 		emit_pipeline = rd->compute_pipeline_create(emit_shader);

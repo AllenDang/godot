@@ -120,7 +120,7 @@ struct ReconstructionUniforms {
 	float reprojection[16], inverse_projection[16], previous_inverse_projection[16], camera[16];
 	float target[2], inverse_target[2], jitter[2], previous_jitter[2];
 	uint32_t reset, multiview, static_motion, has_normals;
-	float sharpness, orthogonal, padding[2];
+	float sharpness, orthogonal, inv_internal_size[2];
 	float render_size[2], prev_render_size[2];
 };
 static_assert(sizeof(ReconstructionUniforms) == 336);
@@ -555,6 +555,8 @@ void MobileTAAU::process(const Ref<RenderSceneBuffersRD> &rb, const RenderSceneD
 			u.has_normals = f.normal_roughness.is_valid();
 			u.sharpness = fx.sharpness;
 			u.orthogonal = f.orthogonal;
+			u.inv_internal_size[0] = 1.0f / float(MAX(max_src.x, 1));
+			u.inv_internal_size[1] = 1.0f / float(MAX(max_src.y, 1));
 			u.render_size[0] = float(src.x);
 			u.render_size[1] = float(src.y);
 			u.prev_render_size[0] = float(prev_src.x);

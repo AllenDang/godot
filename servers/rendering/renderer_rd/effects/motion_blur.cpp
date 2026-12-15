@@ -18,6 +18,7 @@ struct alignas(16) FlattenUniforms {
 	float target_size[2], internal_size[2], flat_size[2], jitter_px[2];
 	float shutter_scale, max_radius_px, near_z, far_z;
 	uint32_t orthogonal, multiview, static_motion, pad;
+	float inv_depth_size[2], pad2[2];
 };
 
 class BlurView : public RenderBufferCustomDataRD {
@@ -50,6 +51,10 @@ public:
 MotionBlur::MotionBlur() {
 	RD *rd = RD::get_singleton();
 	const String fp16_def = rd->has_feature(RD::SUPPORTS_HALF_FLOAT) ? "#define EXPLICIT_FP16\n" : "";
+	const bool use_subgroups = (rd->limit_get(RD::LIMIT_SUBGROUP_IN_SHADERS) & RD::SHADER_STAGE_COMPUTE_BIT) != 0 &&
+			(rd->limit_get(RD::LIMIT_SUBGROUP_OPERATIONS) & (RD::SUBGROUP_BASIC_BIT | RD::SUBGROUP_ARITHMETIC_BIT | RD::SUBGROUP_BALLOT_BIT)) ==
+					(RD::SUBGROUP_BASIC_BIT | RD::SUBGROUP_ARITHMETIC_BIT | RD::SUBGROUP_BALLOT_BIT);
+	const String sg_def = use_subgroups ? "#define USE_SUBGROUP_REDUCE\n" : "";
 	// Raster COLOR_ATTACHMENT_BIT (no STORAGE_BIT) enables 32-bpp B10G11R11 + AFBC/UBWC on Mali & Adreno.
 	supports_packed_output = rd->texture_is_format_supported_for_usage(RD::DATA_FORMAT_B10G11R11_UFLOAT_PACK32,
 			RD::TEXTURE_USAGE_COLOR_ATTACHMENT_BIT | RD::TEXTURE_USAGE_SAMPLING_BIT | RD::TEXTURE_USAGE_CAN_COPY_TO_BIT);
@@ -68,9 +73,10 @@ MotionBlur::MotionBlur() {
 			kernels[i] = gather_kernels[0];
 			continue;
 		}
-		Vector<String> variants{ fp16_def };
+		const String base_def = (i == FLATTEN) ? (fp16_def + sg_def) : fp16_def;
+		Vector<String> variants{ base_def };
 		if (i == FLATTEN && !rd->has_feature(RD::SUPPORTS_FRAMEBUFFER_DEPTH_RESOLVE)) {
-			variants.push_back(fp16_def + "#define MSAA_INPUT\n");
+			variants.push_back(base_def + "#define MSAA_INPUT\n");
 		}
 		shaders[i]->initialize(variants);
 		versions[i] = shaders[i]->version_create();
@@ -220,6 +226,8 @@ RID MotionBlur::process(const Ref<RenderSceneBuffersRD> &rb, const RenderSceneDa
 		u.orthogonal = scene.cam_orthogonal;
 		u.multiview = views > 1;
 		u.static_motion = reset;
+		u.inv_depth_size[0] = 1.0f / float(MAX(max_src.x, 1));
+		u.inv_depth_size[1] = 1.0f / float(MAX(max_src.y, 1));
 		rd->buffer_update(view->uniforms[eye], 0, sizeof(u), &u);
 
 		auto slice = [&](const StringName &name) { return rb->get_texture_slice(RB_SCOPE_MOTION_BLUR, name, eye, 0); };
