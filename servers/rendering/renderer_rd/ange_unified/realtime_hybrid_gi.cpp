@@ -30,6 +30,7 @@
 
 #include "realtime_hybrid_gi.h"
 
+#include "core/object/callable_mp.h"
 #include "servers/rendering/renderer_rd/framebuffer_cache_rd.h"
 #include "servers/rendering/renderer_rd/uniform_set_cache_rd.h"
 #include "servers/rendering/rendering_device.h"
@@ -65,6 +66,7 @@ struct alignas(16) ScreenGiParamsCPU {
 	float camera_to_world[16];
 	float view_to_history_clip[16];
 	float history_depth_row[4];
+	float history_uv[4];
 	float radius;
 	float feedback_gain;
 	float luminance_multiplier;
@@ -81,7 +83,7 @@ struct alignas(16) ScreenGiParamsCPU {
 	int32_t mip_size_hi[5][4];
 };
 
-static_assert(sizeof(ScreenGiParamsCPU) == 496);
+static_assert(sizeof(ScreenGiParamsCPU) == 512);
 
 static void copy_depth_row(const Projection &p_view, float *r_dst) {
 	for (int i = 0; i < 4; i++) {
@@ -98,6 +100,14 @@ static void copy_proj(const Projection &p_src, float *r_dst) {
 }
 
 } // namespace
+
+void RealtimeHybridGI::ProbeComparison::receive(const PackedByteArray &p_bytes, const Ref<ProbeComparison> &p_result) {
+	if (p_result.is_valid() && p_bytes.size() == sizeof(uint32_t)) {
+		uint32_t changed;
+		memcpy(&changed, p_bytes.ptr(), sizeof(changed));
+		p_result->equal = changed == 0;
+	}
+}
 
 void RealtimeHybridGI::initialize() {
 	if (initialized) {
@@ -205,9 +215,11 @@ void RealtimeHybridGI::initialize() {
 	{
 		Vector<String> variants;
 		variants.push_back("");
-		probe_shader.initialize(variants);
+		probe_shader.initialize({ "", "#define CHECK_CONVERGENCE\n" });
 		probe_shader_version = probe_shader.version_create();
 		probe_pipeline = rd->compute_pipeline_create(probe_shader.version_get_shader(probe_shader_version, 0));
+		convergence_pipeline = rd->compute_pipeline_create(probe_shader.version_get_shader(probe_shader_version, 1));
+		convergence_buffer = rd->storage_buffer_create(sizeof(uint32_t));
 		probe_params_ubo = rd->uniform_buffer_create(sizeof(GiUpdateParamsCPU));
 
 		const String fp16_def = rd->has_feature(RD::SUPPORTS_HALF_FLOAT) ? "#define EXPLICIT_FP16\n" : "";
@@ -278,7 +290,7 @@ void RealtimeHybridGI::free() {
 		denoise_pipeline[i].clear();
 	}
 	guide_pipeline.clear();
-	for (RID id : { irradiance_l0_ping[0], irradiance_l0_ping[1], direction_l1_tex, rsm_flux_tex, rsm_normal_tex, rsm_depth_tex, fallback_white_2d, fallback_exposure_2d, fallback_bent, pyramid_pipeline[0], pyramid_pipeline[1], pyramid_pipeline[2], pyramid_pipeline[3], probe_pipeline, probe_params_ubo, screen_params_ubo, linear_sampler, nearest_sampler }) {
+	for (RID id : { irradiance_l0_ping[0], irradiance_l0_ping[1], direction_l1_tex, rsm_flux_tex, rsm_normal_tex, rsm_depth_tex, fallback_white_2d, fallback_exposure_2d, fallback_bent, pyramid_pipeline[0], pyramid_pipeline[1], pyramid_pipeline[2], pyramid_pipeline[3], probe_pipeline, convergence_pipeline, convergence_buffer, probe_params_ubo, screen_params_ubo, linear_sampler, nearest_sampler }) {
 		if (id.is_valid()) {
 			rd->free_rid(id);
 		}
@@ -315,6 +327,8 @@ void RealtimeHybridGI::free() {
 			probe_uset_cache[d][w] = ProbeUsetEntry();
 		}
 	}
+	comparison.unref();
+	steady_frames = 0;
 	history_valid = false;
 	rsm_valid = false;
 	initialized = false;
@@ -331,7 +345,7 @@ bool RealtimeHybridGI::should_refresh_rsm(const Vector3 &p_cam_origin, const Vec
 		return true;
 	}
 	// Low-cost periodic refresh only when scene/lighting/material state changed.
-	return last_rsm_gi_epoch != RendererUtilities::get_gi_scene_mutation_epoch() && (p_frame & 7u) == 0u;
+	return last_rsm_epoch != RendererUtilities::get_rsm_mutation_epoch() && (p_frame & 7u) == 0u;
 }
 
 void RealtimeHybridGI::prepare_rsm_view(const Vector3 &p_cam_origin, const Vector3 &p_sun_dir, Projection &r_proj, Transform3D &r_xform) {
@@ -367,7 +381,8 @@ void RealtimeHybridGI::mark_rsm_rendered(const Vector3 &p_cam_origin, const Vect
 	last_rsm_uv_to_world = (depth_corr_clip * p_proj * inv_xform).inverse();
 	last_rsm_center = p_cam_origin;
 	last_rsm_sun_dir = p_sun_dir.normalized();
-	last_rsm_gi_epoch = RendererUtilities::get_gi_scene_mutation_epoch();
+	last_rsm_epoch = RendererUtilities::get_rsm_mutation_epoch();
+	rsm_generation++;
 	rsm_valid = true;
 }
 
@@ -428,6 +443,7 @@ void RealtimeHybridGI::update_world_and_screen_probes(
 	copy_proj(prev_view_proj, r_ubo.prev_view_proj);
 	copy_proj(prev_view_proj * Projection(p_cam_transform), r_ubo.view_to_prev_clip);
 
+	bool origins_unchanged = history_valid;
 	for (uint32_t c = 0; c < ANGE_GI_CASCADES; c++) {
 		const float step = spacings[c];
 		const Vector3 extent(float(ANGE_GI_DIM_X) * step, float(ANGE_GI_DIM_Y) * step, float(ANGE_GI_DIM_Z) * step);
@@ -462,6 +478,7 @@ void RealtimeHybridGI::update_world_and_screen_probes(
 		r_ubo.gi_cascade_scroll_offset[c][2] = 0.0f;
 		r_ubo.gi_cascade_scroll_offset[c][3] = step;
 
+		origins_unchanged = origins_unchanged && prev_cascade_origins[c] == min_corner;
 		prev_cascade_origins[c] = min_corner;
 	}
 	// Default screen GI dimensions matching fallback_white_2d (2x2); overwritten below when active.
@@ -499,6 +516,7 @@ void RealtimeHybridGI::update_world_and_screen_probes(
 	r_ubo.gi_sky_ambient_ground[3] = depth_valid ? 1.0f : 0.0f;
 
 	RID pending_probe_uset;
+	bool check_convergence = false;
 	if (p_enable_gi) {
 		const uint32_t prev_idx = current_ping;
 		const uint32_t dst_idx = 1u - current_ping;
@@ -526,9 +544,36 @@ void RealtimeHybridGI::update_world_and_screen_probes(
 		gp.sky_ground[1] = p_sky_ground.g;
 		gp.sky_ground[2] = p_sky_ground.b;
 
-		// Full 96-slice update (32x16x96 = 49,152 probes = 768 workgroups, <0.25ms on mobile/M-series!)
+		// Only cascade 0 samples the previous frame, its exposure and jittered
+		// matrices. Always update it, even if the same input RIDs are reused.
+		const uint64_t gi_epoch = RendererUtilities::get_gi_scene_mutation_epoch();
+		const bool steady = !sun_jumped && origins_unchanged && probe_rsm_generation == rsm_generation &&
+				probe_rsm_valid == rsm_valid && probe_gi_epoch == gi_epoch && probe_sun_dir == p_sun_dir &&
+				probe_sun_color == p_sun_illuminance && probe_sky_top == p_sky_zenith && probe_sky_ground == p_sky_ground &&
+				probe_rays == p_quality.world_rays && probe_reflections == p_world_reflections;
+		if (!steady) {
+			// A pending readback owns its own reference and cannot re-enable
+			// skipping after any input changes or after destruction.
+			comparison.unref();
+			steady_frames = 0;
+			probe_rsm_generation = rsm_generation;
+			probe_rsm_valid = rsm_valid;
+			probe_gi_epoch = gi_epoch;
+			probe_sun_dir = p_sun_dir;
+			probe_sun_color = p_sun_illuminance;
+			probe_sky_top = p_sky_zenith;
+			probe_sky_ground = p_sky_ground;
+			probe_rays = p_quality.world_rays;
+			probe_reflections = p_world_reflections;
+		} else if (comparison.is_null() || !comparison->equal) {
+			steady_frames++;
+			check_convergence = steady_frames % 64u == 0u;
+		}
+		// Identical L0 pings are a fixed point for this deterministic update.
+		// L1 is derived from L0 and has no feedback or separate ping.
+		const bool converged = comparison.is_valid() && comparison->equal;
 		gp.slice_update_range[0] = 0;
-		gp.slice_update_range[1] = int32_t(ANGE_GI_TOTAL_Z);
+		gp.slice_update_range[1] = converged ? ANGE_GI_DIM_Z : ANGE_GI_TOTAL_Z;
 		gp.slice_update_range[2] = sun_jumped ? 1 : 0;
 		const Projection &sp_proj = r_screen_history.projection;
 		const float sv_z_len2 = source_view.columns[0][2] * source_view.columns[0][2] +
@@ -587,9 +632,24 @@ void RealtimeHybridGI::update_world_and_screen_probes(
 		RD::ComputeListID cl = rd->compute_list_begin();
 		rd->compute_list_bind_compute_pipeline(cl, probe_pipeline);
 		rd->compute_list_bind_uniform_set(cl, pending_probe_uset, 0);
-		rd->compute_list_dispatch_threads(cl, ANGE_GI_DIM_X, ANGE_GI_DIM_Y, ANGE_GI_TOTAL_Z);
+		rd->compute_list_dispatch_threads(cl, ANGE_GI_DIM_X, ANGE_GI_DIM_Y, gp.slice_update_range[1]);
 		rd->compute_list_end();
 		pending_probe_uset = RID();
+		if (check_convergence) {
+			RID set = uset_cache->get_cache(probe_shader.version_get_shader(probe_shader_version, 1), 0,
+					sampled(0, nearest_sampler, irradiance_l0_ping[0]), sampled(1, nearest_sampler, irradiance_l0_ping[1]),
+					RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 2, convergence_buffer));
+			rd->buffer_clear(convergence_buffer, 0, sizeof(uint32_t));
+			cl = rd->compute_list_begin();
+			rd->compute_list_bind_compute_pipeline(cl, convergence_pipeline);
+			rd->compute_list_bind_uniform_set(cl, set, 0);
+			rd->compute_list_dispatch_threads(cl, ANGE_GI_DIM_X, ANGE_GI_DIM_Y, ANGE_GI_TOTAL_Z - ANGE_GI_DIM_Z);
+			rd->compute_list_end();
+			comparison.instantiate();
+			if (rd->buffer_get_data_async(convergence_buffer, callable_mp_static(&ProbeComparison::receive).bind(comparison)) != OK) {
+				comparison.unref();
+			}
+		}
 	};
 
 	if (!p_enable_gi) {
@@ -649,7 +709,7 @@ void RealtimeHybridGI::update_world_and_screen_probes(
 				allocate(surface_guide, RD::DATA_FORMAT_R32G32_UINT, levels, raster_usage);
 			}
 			if (radiance) {
-				// Radiance is tone-compressed strictly to [0, 16] with unused alpha: 32-bpp B10G11R11 halves HiZ/Probe bandwidth.
+				// Tone compression caps luminance at 16. Saturated blue can reach 16 / 0.0722.
 				allocate(colors, use_packed_radiance ? RD::DATA_FORMAT_B10G11R11_UFLOAT_PACK32 : RD::DATA_FORMAT_R16G16B16A16_SFLOAT, levels);
 			}
 			if (screen_trace) {
@@ -733,13 +793,24 @@ void RealtimeHybridGI::update_world_and_screen_probes(
 	copy_proj(inv_proj, sp.inv_proj);
 	copy_proj(Projection(r_screen_history.camera), sp.camera_to_world);
 	// get_cam_projection() includes the depth correction and the exact TAA jitter.
-	const bool camera_stationary = r_screen_history.camera == r_screen_history.filtered_camera &&
-			r_screen_history.projection == r_screen_history.filtered_projection;
+	const bool same_camera = r_screen_history.camera == r_screen_history.filtered_camera;
+	const bool camera_stationary = same_camera && r_screen_history.projection == r_screen_history.filtered_projection;
+	bool jitter_only = false;
 	sp.padding = camera_stationary;
 	if (!camera_stationary) {
 		const Projection view_to_history(r_screen_history.filtered_camera.affine_inverse() * r_screen_history.camera);
 		copy_proj(r_screen_history.filtered_projection * view_to_history, sp.view_to_history_clip);
 		copy_depth_row(view_to_history, sp.history_depth_row);
+		// A rigid inverse times the original transform can still have rounding
+		// residue. Only substitute cz when the history transform is exactly identity.
+		if (same_camera && view_to_history == Projection() && sp.proj[11] == -1.0f && sp.proj[15] == 0.0f &&
+				sp.proj[1] == 0.0f && sp.proj[3] == 0.0f && sp.proj[4] == 0.0f && sp.proj[7] == 0.0f &&
+				sp.proj[12] == 0.0f && sp.proj[13] == 0.0f) {
+			Projection history = r_screen_history.filtered_projection;
+			history.columns[2][0] = r_screen_history.projection.columns[2][0];
+			history.columns[2][1] = r_screen_history.projection.columns[2][1];
+			jitter_only = history == r_screen_history.projection;
+		}
 	}
 	// Precompute affine UV -> view-space XY scale/bias for every mip level (valid for perspective, frustum, and ortho).
 	const float uv_sx = 2.0f * inv_proj.columns[0][0];
@@ -764,6 +835,24 @@ void RealtimeHybridGI::update_world_and_screen_probes(
 		sp.mip_size_hi[l][1] = ey;
 		sp.mip_size_hi[l][2] = ex - 1;
 		sp.mip_size_hi[l][3] = ey - 1;
+	}
+	// With clip.w = cz, the history projection subtracts its column 2
+	// offset from the current one. Keep the full path near texel boundaries.
+	for (int axis = 0; jitter_only && axis < 2; axis++) {
+		const float extent = float(sp.mip_size_hi[0][axis]);
+		const float scale = sp.proj[axis * 5];
+		const float offset = sp.proj[8 + axis];
+		const float delta = 0.5f * (offset - sp.view_to_history_clip[8 + axis]);
+		sp.history_uv[axis] = 1.0f / extent;
+		sp.history_uv[2 + axis] = delta;
+		// Bound the affine error across the row/column by its two endpoints.
+		// Reserve 1/16 texel for float arithmetic and reciprocal rounding.
+		jitter_only = extent <= 16384.0f && Math::abs(offset) <= 1.0f && Math::abs(scale) >= 1e-4f &&
+				Math::abs(scale) <= 1e4f && Math::abs(delta * extent) <= 0.375f;
+		for (float pixel : { 0.0f, extent - 1.0f }) {
+			const double ndc = (double(pixel) * sp.mip_sb[0][axis] + sp.mip_sb[0][2 + axis]) * scale - offset;
+			jitter_only = jitter_only && Math::abs((ndc * 0.5 + 0.5) * extent - (pixel + 0.5)) < 0.0625;
+		}
 	}
 	sp.radius = CLAMP(p_ssao_radius * 1.6f, 0.4f, 4.0f);
 	sp.feedback_gain = p_quality.screen_bounce ? 0.65f : 0.0f;
@@ -951,7 +1040,8 @@ void RealtimeHybridGI::update_world_and_screen_probes(
 		if ((sp.slice_count == 2 || sp.slice_count == 3) && (sp.step_count == 2 || sp.step_count == 4 || sp.step_count == 6)) {
 			probe_spec = 1u | (uint32_t(sp.slice_count == 3) << 1) | (uint32_t(sp.step_count == 4) << 2) |
 					(uint32_t(sp.step_count == 6) << 3) | (uint32_t(sp.proj[2 * 4 + 3] == 0.0f) << 4) |
-					(uint32_t(sp.use_bent != 0) << 5) | (uint32_t(sp.feedback_gain > 0.0f) << 6);
+					(uint32_t(sp.use_bent != 0) << 5) | (uint32_t(sp.feedback_gain > 0.0f) << 6) |
+					(uint32_t(sp.proj[11] == -1.0f && sp.proj[15] == 0.0f) << 7);
 		}
 		rd->draw_list_bind_render_pipeline(dl, screen_pipeline[screen_variant].get_render_pipeline(RD::INVALID_ID, rd->framebuffer_get_format(raw_fb), false, 0, probe_spec));
 		rd->draw_list_bind_uniform_set(dl, screen_set, 0);
@@ -972,7 +1062,8 @@ void RealtimeHybridGI::update_world_and_screen_probes(
 	RENDER_TIMESTAMP("Unified: GI Screen Denoise");
 	// PASS1 is always spatial and has no history. Only specialize the temporal variants.
 	const uint32_t denoise_spec = 1u | (uint32_t(sp.use_spatial_filter != 0) << 1) |
-			(uint32_t(sp.history_valid != 0) << 2) | (uint32_t(sp.history_valid && camera_stationary) << 3);
+			(uint32_t(sp.history_valid != 0) << 2) | (uint32_t(sp.history_valid && camera_stationary) << 3) |
+			(uint32_t(sp.history_valid && jitter_only) << 4);
 	if (ao_only) {
 		RID p2_set = rc.denoise_p2_uset[dst];
 		if (p2_set.is_null() || !rd->uniform_set_is_valid(p2_set)) {

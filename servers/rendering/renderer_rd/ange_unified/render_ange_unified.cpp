@@ -2005,9 +2005,6 @@ RenderAngeUnified::TileLightFeatures RenderAngeUnified::_build_unified_lighting_
 		_render_shadow_process();
 		_render_shadow_end(Ref<RenderSceneBuffersRD>());
 	}
-	if (world_voxels.is_valid()) {
-		RENDER_TIMESTAMP("Unified: GI Voxel Integrate");
-	}
 	world_voxels.integrate(frame);
 
 	// 4. Update Zero-Bake Real-Time Hybrid GI (3-Cascade World Probes + Quarter-Res Screen Probes & Contact AO):
@@ -4786,6 +4783,19 @@ void RenderAngeUnified::GeometryInstanceAngeUnified::pair_decal_instances(const 
 void RenderAngeUnified::GeometryInstanceAngeUnified::set_softshadow_projector_pairing(bool p_softshadow, bool p_projector) {
 	use_projector = p_projector;
 	use_soft_shadow = p_softshadow;
+}
+
+bool RenderAngeUnified::GeometryInstanceAngeUnified::may_contribute_to_rsm() const {
+	// A pending surface rebuild can introduce a new opaque, shaded pass.
+	if (dirty_list_element.in_list()) {
+		return true;
+	}
+	for (const GeometryInstanceSurfaceDataCache *surf = surface_caches; surf; surf = surf->next) {
+		if ((surf->flags & GeometryInstanceSurfaceDataCache::FLAG_PASS_OPAQUE) && !surf->shader->unshaded) {
+			return true;
+		}
+	}
+	return false;
 }
 
 void RenderAngeUnified::GeometryInstanceAngeUnified::_mark_dirty() {

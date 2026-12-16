@@ -5,6 +5,7 @@ layout(set = 0, binding = 4, std140) uniform ScreenGiParams {
 	mat4 camera_to_world;
 	mat4 view_to_history_clip;
 	vec4 history_depth_row;
+	vec4 history_uv; // inv_size.xy, delta_jitter_uv.xy
 	float radius;
 	float feedback_gain;
 	float luminance_multiplier;

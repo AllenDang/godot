@@ -43,9 +43,10 @@ void main() {
 	// contiguous hit block written by gi_voxel_trace.glsl.
 	uvec3 group = gl_WorkGroupID;
 	group.z += pc.z_offset / gl_WorkGroupSize.z;
-	uint group_index = (group.z * gl_NumWorkGroups.y + group.y) * gl_NumWorkGroups.x + group.x;
+	uint group_index = (group.z * 4u + group.y) * uint(ANGE_WORLD_PROBE_RAYS) * 8u + group.x;
 	const uint group_size = gl_WorkGroupSize.x * gl_WorkGroupSize.y * gl_WorkGroupSize.z;
-	uint base = group_index * (group_size * uint(ANGE_WORLD_PROBE_RAYS)) + gl_LocalInvocationIndex;
+	const uint ray_stride = 8u * group_size;
+	uint base = group_index * group_size + gl_LocalInvocationIndex;
 	vec4 sum[6];
 	vec4 environment[6];
 	vec3 normalization = vec3(0.0);
@@ -64,8 +65,8 @@ void main() {
 			vec3 a_abs = abs(axis);
 			normalization += a_abs;
 
-			uint h0 = hits.texels[base + uint(i * 2) * group_size];
-			uint h1 = hits.texels[base + uint(i * 2 + 1) * group_size];
+			uint h0 = hits.texels[base + uint(i * 2) * ray_stride];
+			uint h1 = hits.texels[base + uint(i * 2 + 1) * ray_stride];
 			backfaces += uint(h0 == BACKFACE) + uint(h1 == BACKFACE);
 
 			vec4 inc0 = vec4(0.0);
@@ -101,8 +102,8 @@ void main() {
 			vec3 a_abs = abs(axis);
 			normalization += a_abs;
 
-			uint h0 = hits.texels[base + uint(i * 2) * group_size];
-			uint h1 = hits.texels[base + uint(i * 2 + 1) * group_size];
+			uint h0 = hits.texels[base + uint(i * 2) * ray_stride];
+			uint h1 = hits.texels[base + uint(i * 2 + 1) * ray_stride];
 			backfaces += uint(h0 == BACKFACE) + uint(h1 == BACKFACE);
 
 			if (h0 < BACKFACE || h1 < BACKFACE) {

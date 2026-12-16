@@ -33,6 +33,7 @@
 #include "core/config/project_settings.h"
 #include "servers/rendering/renderer_rd/storage_rd/light_storage.h"
 #include "servers/rendering/renderer_rd/uniform_set_cache_rd.h"
+#include "servers/rendering/rendering_server_globals.h"
 #include "servers/rendering/storage/camera_attributes_storage.h"
 #include "servers/rendering/storage/utilities.h"
 
@@ -396,6 +397,7 @@ void WorldVoxelGI::integrate(uint64_t p_frame) {
 		capture_defer_pending = false;
 		return;
 	}
+	RENDER_TIMESTAMP("Unified: GI Voxel Integrate");
 	Volume &volume = volumes[building];
 	RD *rd = RD::get_singleton();
 	auto *cache = UniformSetCacheRD::get_singleton();
@@ -469,8 +471,6 @@ void WorldVoxelGI::integrate(uint64_t p_frame) {
 		if (defer_scatter && !share_scatter_frame) {
 			return;
 		}
-	} else if (next_group_z == 0) {
-		dispatch(light_pipeline, light_set, 64);
 	}
 	if (volume.reflect_set.is_null() || !rd->uniform_set_is_valid(volume.reflect_set)) {
 		volume.reflect_set = cache->get_cache(bounce_shader.version_get_shader(bounce_version, 0), 0, cells, grid,

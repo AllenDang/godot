@@ -105,8 +105,8 @@ void main() {
 	uint gx = uint(px) >> 2u;
 	uint gy = uint(py) >> 2u;
 	uint gz = uint(pz) >> 2u;
-	uint group_idx = (gz * 4u + gy) * 8u + gx;
+	uint group_idx = ((gz * 4u + gy) * uint(ANGE_WORLD_PROBE_RAYS) + ray) * 8u + gx;
 	uint local_idx = ((uint(pz) & 3u) << 4u) | ((uint(py) & 3u) << 2u) | (uint(px) & 3u);
-	uint dst_idx = (group_idx * uint(ANGE_WORLD_PROBE_RAYS) + ray) * 64u + local_idx;
+	uint dst_idx = group_idx * 64u + local_idx;
 	hits.texels[dst_idx] = hit;
 }

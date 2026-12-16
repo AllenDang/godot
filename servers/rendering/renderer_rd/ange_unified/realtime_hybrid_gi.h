@@ -133,7 +133,8 @@ private:
 	Vector3 last_rsm_center;
 	Vector3 last_rsm_sun_dir;
 	Vector3 prev_probe_sun_dir;
-	uint64_t last_rsm_gi_epoch = 0;
+	uint64_t last_rsm_epoch = 0;
+	uint64_t rsm_generation = 0;
 	bool rsm_valid = false;
 
 	Vector3 prev_cascade_origins[ANGE_GI_CASCADES];
@@ -142,6 +143,27 @@ private:
 	RID probe_shader_version;
 	RID probe_pipeline;
 	RID probe_params_ubo;
+	RID convergence_pipeline;
+	RID convergence_buffer;
+
+	class ProbeComparison : public RefCounted {
+		GDSOFTCLASS(ProbeComparison, RefCounted);
+
+	public:
+		bool equal = false;
+		static void receive(const PackedByteArray &p_bytes, const Ref<ProbeComparison> &p_result);
+	};
+	Ref<ProbeComparison> comparison;
+	uint32_t steady_frames = 0;
+	uint64_t probe_rsm_generation = 0;
+	uint64_t probe_gi_epoch = 0;
+	Vector3 probe_sun_dir;
+	Color probe_sun_color;
+	Color probe_sky_top;
+	Color probe_sky_ground;
+	int probe_rays = 0;
+	bool probe_reflections = false;
+	bool probe_rsm_valid = false;
 
 	enum ScreenVariant {
 		SCREEN_FULL,

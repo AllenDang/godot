@@ -602,13 +602,34 @@ void RendererSceneCull::_instance_update_mesh_instance(Instance *p_instance) con
 	}
 }
 
+static void invalidate_instance_gi(const RendererSceneCull::Instance *p_instance, bool p_surface_change, bool p_visibility_change = false) {
+	if (!p_instance->visible && !p_visibility_change) {
+		return;
+	}
+	const bool geometry = (1u << p_instance->base_type) & RSE::INSTANCE_GEOMETRY_MASK;
+	bool affects_rsm = !geometry || (p_instance->skeleton.is_null() && p_instance->cast_shadows != RSE::SHADOW_CASTING_SETTING_OFF);
+	if (geometry && affects_rsm && !p_surface_change && p_instance->base_data) {
+		const auto *geom = static_cast<const RendererSceneCull::InstanceGeometryData *>(p_instance->base_data);
+		affects_rsm = geom->geometry_instance && geom->geometry_instance->may_contribute_to_rsm();
+	}
+	// The voxel cull excludes shadow-only geometry. The directional caster
+	// list that feeds the RSM still contains it.
+	if (geometry && p_instance->cast_shadows == RSE::SHADOW_CASTING_SETTING_SHADOWS_ONLY) {
+		if (affects_rsm) {
+			RendererUtilities::bump_rsm_mutation_epoch();
+		}
+		return;
+	}
+	RendererUtilities::bump_gi_scene_mutation_epoch(affects_rsm);
+}
+
 void RendererSceneCull::instance_set_base(RID p_instance, RID p_base) {
 	Instance *instance = instance_owner.get_or_null(p_instance);
 	ERR_FAIL_NULL(instance);
 
 	Scenario *scenario = instance->scenario;
 	if (scenario != nullptr && instance->base != p_base) {
-		RendererUtilities::bump_gi_scene_mutation_epoch();
+		invalidate_instance_gi(instance, true);
 		if (instance->cast_shadows != RSE::SHADOW_CASTING_SETTING_OFF) {
 			RendererUtilities::bump_shadow_mutation_epoch();
 		}
@@ -857,7 +878,7 @@ void RendererSceneCull::instance_set_scenario(RID p_instance, RID p_scenario) {
 
 	if ((instance->scenario != nullptr || p_scenario.is_valid()) &&
 			((1u << instance->base_type) & (RSE::INSTANCE_GEOMETRY_MASK | (1u << RSE::INSTANCE_LIGHT)))) {
-		RendererUtilities::bump_gi_scene_mutation_epoch();
+		invalidate_instance_gi(instance, false);
 		instance->invalidate_shadow_caster();
 	}
 
@@ -973,7 +994,7 @@ void RendererSceneCull::instance_set_layer_mask(RID p_instance, uint32_t p_mask)
 
 	instance->layer_mask = p_mask;
 	if (instance->scenario != nullptr && ((1u << instance->base_type) & (RSE::INSTANCE_GEOMETRY_MASK | (1u << RSE::INSTANCE_LIGHT)))) {
-		RendererUtilities::bump_gi_scene_mutation_epoch();
+		invalidate_instance_gi(instance, false);
 		instance->invalidate_shadow_caster();
 	}
 	if (instance->scenario && instance->array_index >= 0) {
@@ -1048,7 +1069,7 @@ void RendererSceneCull::instance_set_transform(RID p_instance, const Transform3D
 #endif
 	instance->transform = p_transform;
 	if (instance->scenario != nullptr && ((1u << instance->base_type) & (RSE::INSTANCE_GEOMETRY_MASK | (1u << RSE::INSTANCE_LIGHT)))) {
-		RendererUtilities::bump_gi_scene_mutation_epoch();
+		invalidate_instance_gi(instance, false);
 		if (instance->visible) {
 			instance->invalidate_shadow_caster();
 		}
@@ -1090,7 +1111,7 @@ void RendererSceneCull::instance_set_surface_override_material(RID p_instance, i
 	ERR_FAIL_INDEX(p_surface, instance->materials.size());
 
 	if (instance->materials[p_surface] != p_material) {
-		RendererUtilities::bump_gi_scene_mutation_epoch();
+		invalidate_instance_gi(instance, true);
 		instance->invalidate_shadow_caster();
 	}
 	instance->materials.write[p_surface] = p_material;
@@ -1108,7 +1129,7 @@ void RendererSceneCull::instance_set_visible(RID p_instance, bool p_visible) {
 
 	instance->visible = p_visible;
 	if (instance->scenario != nullptr && ((1u << instance->base_type) & (RSE::INSTANCE_GEOMETRY_MASK | (1u << RSE::INSTANCE_LIGHT)))) {
-		RendererUtilities::bump_gi_scene_mutation_epoch();
+		invalidate_instance_gi(instance, false, true);
 		instance->invalidate_shadow_caster();
 	}
 
@@ -1429,7 +1450,7 @@ void RendererSceneCull::instance_geometry_set_material_override(RID p_instance, 
 	ERR_FAIL_NULL(instance);
 
 	if (instance->material_override != p_material) {
-		RendererUtilities::bump_gi_scene_mutation_epoch();
+		invalidate_instance_gi(instance, true);
 		instance->invalidate_shadow_caster();
 	}
 	instance->material_override = p_material;
@@ -1659,7 +1680,7 @@ void RendererSceneCull::instance_geometry_set_shader_parameter(RID p_instance, c
 	ERR_FAIL_NULL(instance);
 
 	if (instance->instance_uniforms.get(p_parameter) != p_value) {
-		RendererUtilities::bump_gi_scene_mutation_epoch();
+		invalidate_instance_gi(instance, false);
 		instance->invalidate_shadow_caster();
 	}
 	instance->instance_uniforms.set(instance->self, p_parameter, p_value);

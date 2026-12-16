@@ -52,6 +52,7 @@ layout(constant_id = 4) const bool opt_is_ortho = false;
 layout(constant_id = 5) const bool opt_use_bent = false;
 layout(constant_id = 6) const bool opt_has_feedback = false;
 #endif
+layout(constant_id = 7) const bool opt_std_persp = false;
 const int opt_slice_count = opt_specialized ? (opt_three_slices ? 3 : 2) : 0;
 const int opt_step_count = opt_specialized ? (opt_six_steps ? 6 : (opt_four_steps ? 4 : 2)) : 0;
 
@@ -317,8 +318,8 @@ void main() {
 #ifdef AO_ONLY
 #define GI_BOUNCE_WEIGHT(m_q, m_g_norm, m_hit, m_delta, m_inv_dist, m_new_bits, m_w, m_weight)
 #else
-			half weight0 = half(-1.0);
-			half weight1 = half(-1.0);
+			half weight0 = half(0.0);
+			half weight1 = half(0.0);
 #ifdef USE_DEPTH_GUIDE
 #define GI_LOAD_HIT_N(m_q, m_g_norm, m_hit) unpack_guide_normal_h(m_g_norm)
 #else
@@ -334,30 +335,30 @@ void main() {
 		} \
 	}
 #endif
-#define GI_TRACE_SIDE(m_valid, m_q, m_z, m_g_norm, m_sign_f, m_sign_h, m_flip_h, m_weight) \
-	if (m_valid) { \
-		float hit_cw = fma(-(m_z), p23, p33); \
-		vec3 hit = vec3(fma(vec2(m_q), mip_sb_lod.xy, mip_sb_lod.zw) * hit_cw, -(m_z)); \
-		vec3 delta = hit - center; \
-		float dist2 = dot(delta, delta); \
-		if (dist2 >= 1e-10 && dist2 < radius2) { \
-			float inv_dist = inversesqrt(dist2); \
-			float dv = dot(delta, view_f); \
-			float h_front = dv * inv_dist; \
-			if (h_front > -(m_sign_f) * sn_f - 1e-5) { \
-				float dist = dist2 * inv_dist; \
-				half uw = clamp(half(dist * inv_half_radius) - half(1.0), half(0.0), half(1.0)); \
-				half w_h = half(1.0) - uw * uw * (half(3.0) - half(2.0) * uw); \
-				float th = base_thickness * float(w_h); \
-				float h_back = (dv - th) * inversesqrt(max(dist2 + th * (th - 2.0 * dv), 1e-10)); \
+#define GI_TRACE_SIDE(m_valid, m_q, m_z, m_g_norm, m_sign_f, m_sign_h, m_flip_h, m_weight)                             \
+	if (m_valid) {                                                                                                     \
+		float hit_cw = opt_std_persp ? (m_z) : fma(-(m_z), p23, p33);                                                  \
+		vec3 hit = vec3(fma(vec2(m_q), mip_sb_lod.xy, mip_sb_lod.zw) * hit_cw, -(m_z));                                \
+		vec3 delta = hit - center;                                                                                     \
+		float dist2 = dot(delta, delta);                                                                               \
+		if (dist2 >= 1e-10 && dist2 < radius2) {                                                                       \
+			float inv_dist = inversesqrt(dist2);                                                                       \
+			float dv = dot(delta, view_f);                                                                             \
+			float h_front = dv * inv_dist;                                                                             \
+			if (h_front > -(m_sign_f) * sn_f - 1e-5) {                                                                 \
+				float dist = dist2 * inv_dist;                                                                         \
+				half uw = clamp(half(dist * inv_half_radius) - half(1.0), half(0.0), half(1.0));                       \
+				half w_h = half(1.0) - uw * uw * (half(3.0) - half(2.0) * uw);                                         \
+				float th = base_thickness * float(w_h);                                                                \
+				float h_back = (dv - th) * inversesqrt(max(dist2 + th * (th - 2.0 * dv), 1e-10));                      \
 				hvec2 horizons = (m_flip_h) ? hvec2(half(h_back), half(h_front)) : hvec2(half(h_front), half(h_back)); \
-				hvec2 interval = remap_cosine_fast(horizons, m_sign_h, sn, u_pole, c_scale, s_scale); \
-				uint sector_mask = pack_sector_mask(interval, dither); \
-				uint new_bits = sector_mask & ~slice_mask; \
-				slice_mask |= sector_mask; \
-				GI_BOUNCE_WEIGHT(m_q, m_g_norm, hit, delta, inv_dist, new_bits, w_h, m_weight) \
-			} \
-		} \
+				hvec2 interval = remap_cosine_fast(horizons, m_sign_h, sn, u_pole, c_scale, s_scale);                  \
+				uint sector_mask = pack_sector_mask(interval, dither);                                                 \
+				uint new_bits = sector_mask & ~slice_mask;                                                             \
+				slice_mask |= sector_mask;                                                                             \
+				GI_BOUNCE_WEIGHT(m_q, m_g_norm, hit, delta, inv_dist, new_bits, w_h, m_weight)                         \
+			}                                                                                                          \
+		}                                                                                                              \
 	}
 #ifdef USE_DEPTH_GUIDE
 			GI_TRACE_SIDE(valid0, q0, z0, g0.x, 1.0, half(1.0), false, weight0)
@@ -373,8 +374,8 @@ void main() {
 #endif
 #ifndef AO_ONLY
 			if (has_feedback) {
-				bool need0 = weight0 >= half(0.0);
-				bool need1 = weight1 >= half(0.0);
+				bool need0 = weight0 > half(0.0);
+				bool need1 = weight1 > half(0.0);
 				if (need0 && need1) {
 					hvec3 rad0 = hvec3(texelFetch(prev_color_mip_tex, q0, lod).rgb);
 					hvec3 rad1 = hvec3(texelFetch(prev_color_mip_tex, q1, lod).rgb);

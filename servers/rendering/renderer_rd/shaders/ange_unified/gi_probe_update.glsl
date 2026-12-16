@@ -6,6 +6,25 @@
 
 layout(local_size_x = 4, local_size_y = 4, local_size_z = 4) in;
 
+#ifdef CHECK_CONVERGENCE
+// Compare stored FP16 values after format conversion. A decay estimate alone
+// cannot prove convergence, especially with multi-bounce feedback.
+layout(set = 0, binding = 0) uniform sampler3D ping_a;
+layout(set = 0, binding = 1) uniform sampler3D ping_b;
+layout(set = 0, binding = 2, std430) restrict buffer ProbeChanges {
+	uint changed;
+}
+changes;
+
+void main() {
+	ivec3 p = ivec3(gl_GlobalInvocationID) + ivec3(0, 0, 32);
+	vec4 a = texelFetch(ping_a, p, 0);
+	vec4 b = texelFetch(ping_b, p, 0);
+	if (any(notEqual(floatBitsToUint(a), floatBitsToUint(b))) || any(isnan(a)) || any(isinf(a))) {
+		atomicOr(changes.changed, 1u);
+	}
+}
+#else
 layout(rgba16f, set = 0, binding = 0) uniform restrict writeonly image3D dst_irradiance_l0;
 layout(rgba8_snorm, set = 0, binding = 1) uniform restrict writeonly image3D dst_direction_l1;
 
@@ -259,3 +278,4 @@ void main() {
 	imageStore(dst_irradiance_l0, gid, vec4(max(total_l0, vec3(0.0)), clamp(sky_visibility, 0.0, 1.0)));
 	imageStore(dst_direction_l1, gid, vec4(norm_dir, aniso));
 }
+#endif

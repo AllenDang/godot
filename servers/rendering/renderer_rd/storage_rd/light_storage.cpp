@@ -228,8 +228,15 @@ void LightStorage::light_set_param(RID p_light, RSE::LightParam p_param, float p
 	if (light->param[p_param] == p_value) {
 		return;
 	}
-	RendererUtilities::bump_gi_scene_mutation_epoch();
-	if (light->type == RSE::LIGHT_DIRECTIONAL && (p_param == RSE::LIGHT_PARAM_RANGE || p_param == RSE::LIGHT_PARAM_SIZE || (p_param >= RSE::LIGHT_PARAM_SHADOW_MAX_DISTANCE && p_param <= RSE::LIGHT_PARAM_SHADOW_BLUR))) {
+	const bool shadow_param = p_param >= RSE::LIGHT_PARAM_SHADOW_MAX_DISTANCE && p_param <= RSE::LIGHT_PARAM_SHADOW_BLUR;
+	if (!shadow_param && p_param != RSE::LIGHT_PARAM_SPECULAR && p_param != RSE::LIGHT_PARAM_VOLUMETRIC_FOG_ENERGY) {
+		RendererUtilities::bump_gi_scene_mutation_epoch();
+	} else if (shadow_param && light->type == RSE::LIGHT_DIRECTIONAL &&
+			(p_param <= RSE::LIGHT_PARAM_SHADOW_SPLIT_3_OFFSET || p_param == RSE::LIGHT_PARAM_SHADOW_PANCAKE_SIZE)) {
+		// Directional splits determine the caster lists used for RSM capture.
+		RendererUtilities::bump_rsm_mutation_epoch();
+	}
+	if (light->type == RSE::LIGHT_DIRECTIONAL && (p_param == RSE::LIGHT_PARAM_RANGE || p_param == RSE::LIGHT_PARAM_SIZE || shadow_param)) {
 		RendererUtilities::bump_shadow_mutation_epoch();
 	}
 
@@ -651,7 +658,7 @@ void LightStorage::light_instance_set_transform(RID p_light_instance, const Tran
 
 	if (light_instance->transform != p_transform) {
 		light_instance->transform = p_transform;
-		RendererUtilities::bump_gi_scene_mutation_epoch();
+		// RendererSceneCull already invalidates GI for visible light transforms.
 		if (light_instance->light_type == RSE::LIGHT_DIRECTIONAL) {
 			RendererUtilities::bump_shadow_mutation_epoch();
 		}

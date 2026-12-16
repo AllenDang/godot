@@ -877,6 +877,7 @@ protected:
 				dirty_list_element(this) {}
 
 		virtual void _mark_dirty() override;
+		virtual bool may_contribute_to_rsm() const override;
 
 		virtual void set_transform(const Transform3D &p_transform, const AABB &p_aabb, const AABB &p_transformed_aabb) override;
 		virtual void set_use_lightmap(RID p_lightmap_instance, const Rect2 &p_lightmap_uv_scale, int p_lightmap_slice_index) override;

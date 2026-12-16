@@ -66,6 +66,7 @@ layout(constant_id = 0) const bool opt_specialized = false;
 layout(constant_id = 1) const bool opt_use_spatial_filter = false;
 layout(constant_id = 2) const bool opt_history_valid = false;
 layout(constant_id = 3) const bool opt_cam_stationary = false;
+layout(constant_id = 4) const bool opt_jitter_only = false;
 
 bool spatial_enabled() {
 	return opt_specialized ? opt_use_spatial_filter : params.use_spatial_filter != 0;
@@ -80,6 +81,13 @@ bool history_coord(ivec2 p, ivec2 size, float cz, out ivec2 q, out float expecte
 		q = p;
 		expected = cz;
 		return cz > 0.0;
+	}
+	// Below the homogeneous divide floor the simple UV translation is invalid.
+	if (opt_jitter_only && cz >= 1e-6) {
+		vec2 uv = (vec2(p) + 0.5) * params.history_uv.xy + params.history_uv.zw;
+		q = ivec2(uv * vec2(size));
+		expected = cz;
+		return all(greaterThanEqual(uv, vec2(0.0))) && all(lessThan(uv, vec2(1.0)));
 	}
 	vec4 pos = vec4(view_position_mip(p, 0, cz), 1.0);
 	vec4 clip = params.view_to_history_clip * pos;
@@ -193,18 +201,14 @@ struct FilterTap {
 	float w;
 };
 
-void load_four(ivec2 q0, ivec2 q1, ivec2 q2, ivec2 q3, hvec3 cn, float cz, float neg96_inv_z, half sw,
+void load_four(ivec2 q0, ivec2 q1, ivec2 q2, ivec2 q3, hvec3 cn, float cz, float neg96_inv_z, hvec4 sw,
 		out FilterTap a, out FilterTap b, out FilterTap c, out FilterTap d) {
-	hvec3 n0, n1, n2, n3;
-	float z0, z1, z2, z3;
-	load_guide(q0, n0, z0);
-	load_guide(q1, n1, z1);
-	load_guide(q2, n2, z2);
-	load_guide(q3, n3, z3);
-	a.w = tap_weight_fast_h(cn, cz, neg96_inv_z, n0, z0, sw);
-	b.w = tap_weight_fast_h(cn, cz, neg96_inv_z, n1, z1, sw);
-	c.w = tap_weight_fast_h(cn, cz, neg96_inv_z, n2, z2, sw);
-	d.w = tap_weight_fast_h(cn, cz, neg96_inv_z, n3, z3, sw);
+#ifdef USE_DEPTH_GUIDE
+	uvec2 g0 = texelFetch(surface_guide, q0, 0).rg;
+	uvec2 g1 = texelFetch(surface_guide, q1, 0).rg;
+	uvec2 g2 = texelFetch(surface_guide, q2, 0).rg;
+	uvec2 g3 = texelFetch(surface_guide, q3, 0).rg;
+#endif
 	a.gi = hvec4(texelFetch(GI_SOURCE, q0, 0));
 	b.gi = hvec4(texelFetch(GI_SOURCE, q1, 0));
 	c.gi = hvec4(texelFetch(GI_SOURCE, q2, 0));
@@ -213,19 +217,33 @@ void load_four(ivec2 q0, ivec2 q1, ivec2 q2, ivec2 q3, hvec3 cn, float cz, float
 	b.bent = texelFetch(BENT_SOURCE, q1, 0);
 	c.bent = texelFetch(BENT_SOURCE, q2, 0);
 	d.bent = texelFetch(BENT_SOURCE, q3, 0);
+#ifdef USE_DEPTH_GUIDE
+	hvec3 n0 = unpack_guide_normal_h(g0.x);
+	hvec3 n1 = unpack_guide_normal_h(g1.x);
+	hvec3 n2 = unpack_guide_normal_h(g2.x);
+	hvec3 n3 = unpack_guide_normal_h(g3.x);
+	float z0 = uintBitsToFloat(g0.y);
+	float z1 = uintBitsToFloat(g1.y);
+	float z2 = uintBitsToFloat(g2.y);
+	float z3 = uintBitsToFloat(g3.y);
+#else
+	hvec3 n0, n1, n2, n3;
+	float z0, z1, z2, z3;
+	load_guide(q0, n0, z0);
+	load_guide(q1, n1, z1);
+	load_guide(q2, n2, z2);
+	load_guide(q3, n3, z3);
+#endif
+	a.w = tap_weight_fast_h(cn, cz, neg96_inv_z, n0, z0, sw.x);
+	b.w = tap_weight_fast_h(cn, cz, neg96_inv_z, n1, z1, sw.y);
+	c.w = tap_weight_fast_h(cn, cz, neg96_inv_z, n2, z2, sw.z);
+	d.w = tap_weight_fast_h(cn, cz, neg96_inv_z, n3, z3, sw.w);
 }
 
 void filter_neighbors(ivec2 p, ivec2 hi, hvec3 cn, float cz, inout vec4 gi, inout vec4 bent, out vec3 sigma) {
 	float neg96_inv_z = -96.0 / max(cz, 1e-5);
 	ivec2 lo_q = max(p - stride_px, ivec2(0));
 	ivec2 hi_q = min(p + stride_px, hi);
-	FilterTap west, east, north, south;
-	load_four(ivec2(lo_q.x, p.y), ivec2(hi_q.x, p.y), ivec2(p.x, lo_q.y), ivec2(p.x, hi_q.y),
-			cn, cz, neg96_inv_z, half(2.0), west, east, north, south);
-	FilterTap nw, ne, sw, se;
-	load_four(lo_q, ivec2(hi_q.x, lo_q.y), ivec2(lo_q.x, hi_q.y), hi_q,
-			cn, cz, neg96_inv_z, half(1.0), nw, ne, sw, se);
-
 	// Preserve row-major accumulation, especially for E[x^2] - E[x]^2.
 	vec4 gi_sum = gi * 4.0;
 	vec4 bent_sum = bent * 4.0;
@@ -241,10 +259,16 @@ void filter_neighbors(ivec2 p, ivec2 hi, hvec3 cn, float cz, inout vec4 gi, inou
 	bent_sum += t.w * t.bent; \
 	GI_MOMENT(t) \
 	total += t.w
+	FilterTap nw, north, ne, west;
+	load_four(lo_q, ivec2(p.x, lo_q.y), ivec2(hi_q.x, lo_q.y), ivec2(lo_q.x, p.y),
+			cn, cz, neg96_inv_z, hvec4(1.0, 2.0, 1.0, 2.0), nw, north, ne, west);
 	GI_ADD(nw);
 	GI_ADD(north);
 	GI_ADD(ne);
 	GI_ADD(west);
+	FilterTap east, sw, south, se;
+	load_four(ivec2(hi_q.x, p.y), ivec2(lo_q.x, hi_q.y), ivec2(p.x, hi_q.y), hi_q,
+			cn, cz, neg96_inv_z, hvec4(2.0, 1.0, 2.0, 1.0), east, sw, south, se);
 	GI_ADD(east);
 	GI_ADD(sw);
 	GI_ADD(south);
@@ -257,7 +281,7 @@ void filter_neighbors(ivec2 p, ivec2 hi, hvec3 cn, float cz, inout vec4 gi, inou
 #ifdef PASS1
 	sigma = sqrt(max(second_moment * inv_total - gi.rgb * gi.rgb, vec3(0.0)));
 #else
-	sigma = texelFetch(sigma_mid, p, 0).rgb;
+	sigma = history_enabled() ? texelFetch(sigma_mid, p, 0).rgb : vec3(0.0);
 #endif
 }
 
@@ -299,33 +323,27 @@ void main() {
 	}
 	vec4 gi = texelFetch(gi_mid, p, 0);
 	vec4 c_bent = texelFetch(bent_mid, p, 0);
+	ivec2 q;
+	float expected;
+	bool reproject = history_enabled() && history_coord(p, size, cz, q, expected);
+	float z = reproject ? texelFetch(history_depth, q, 0).r : SKY_DEPTH;
 	vec4 bent = c_bent;
 	vec3 sigma = vec3(0.0);
 	if (spatial_enabled()) {
 		filter_neighbors(p, hi, cn, cz, gi, bent, sigma);
 	}
 	gi = sanitize_gi(gi);
-	if (any(isnan(sigma)) || any(isinf(sigma))) {
-		sigma = vec3(0.0);
-	}
-	if (history_enabled()) {
-		ivec2 q;
-		float expected;
-		if (history_coord(p, size, cz, q, expected)) {
-			float z = texelFetch(history_depth, q, 0).r;
-			if (z < SKY_DEPTH && abs(z - expected) < 0.04 * expected) {
-				vec4 hist = texelFetch(history_gi, q, 0);
-				if (!(any(isnan(hist)) || any(isinf(hist)))) {
-					hist = vec4(clamp(hist.rgb, vec3(0.0), vec3(65000.0)), clamp(hist.a, 0.04, 1.0));
-					hist.rgb = clamp(hist.rgb, gi.rgb - 1.5 * sigma, gi.rgb + 1.5 * sigma);
-					float blend = 0.55 * exp2(-8.0 * abs(hist.a - gi.a));
-					gi = mix(gi, hist, blend);
-					vec4 hbent = texelFetch(history_bent, q, 0);
-					if (!(any(isnan(hbent)) || any(isinf(hbent)))) {
-						bent = mix(bent, hbent, blend);
-					}
-				}
+	if (reproject && z < SKY_DEPTH && abs(z - expected) < 0.04 * expected) {
+		vec4 hist = texelFetch(history_gi, q, 0);
+		if (!(any(isnan(hist)) || any(isinf(hist)))) {
+			if (any(isnan(sigma)) || any(isinf(sigma))) {
+				sigma = vec3(0.0);
 			}
+			hist = vec4(clamp(hist.rgb, vec3(0.0), vec3(65000.0)), clamp(hist.a, 0.04, 1.0));
+			hist.rgb = clamp(hist.rgb, gi.rgb - 1.5 * sigma, gi.rgb + 1.5 * sigma);
+			float blend = 0.55 * exp2(-8.0 * abs(hist.a - gi.a));
+			gi = mix(gi, hist, blend);
+			bent = mix(bent, texelFetch(history_bent, q, 0), blend);
 		}
 	}
 	float luma = dot(gi.rgb, vec3(0.2126, 0.7152, 0.0722));

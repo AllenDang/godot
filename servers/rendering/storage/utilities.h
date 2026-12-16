@@ -209,12 +209,24 @@ public:
 		shadow_mutation_epoch.fetch_add(1u, std::memory_order_relaxed);
 	}
 
+	static inline std::atomic<uint64_t> rsm_mutation_epoch{ 1u };
+	_FORCE_INLINE_ static uint64_t get_rsm_mutation_epoch() {
+		return rsm_mutation_epoch.load(std::memory_order_relaxed);
+	}
+	_FORCE_INLINE_ static void bump_rsm_mutation_epoch() {
+		rsm_mutation_epoch.fetch_add(1u, std::memory_order_relaxed);
+	}
+
 	/* GI SCENE MUTATION EPOCH */
 	static inline std::atomic<uint64_t> gi_scene_mutation_epoch{ 1u };
 	_FORCE_INLINE_ static uint64_t get_gi_scene_mutation_epoch() {
 		return gi_scene_mutation_epoch.load(std::memory_order_relaxed);
 	}
-	_FORCE_INLINE_ static void bump_gi_scene_mutation_epoch() {
+	_FORCE_INLINE_ static void bump_gi_scene_mutation_epoch(bool p_affects_rsm = true) {
+		// Shared mesh, material and texture mutations invalidate both captures.
+		if (p_affects_rsm) {
+			bump_rsm_mutation_epoch();
+		}
 		gi_scene_mutation_epoch.fetch_add(1u, std::memory_order_relaxed);
 	}
 };
