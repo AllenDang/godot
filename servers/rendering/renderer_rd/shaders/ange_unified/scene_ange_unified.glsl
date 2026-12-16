@@ -1770,39 +1770,12 @@ void main() {
 	hvec3 indirect_normal = normal;
 #endif
 
-#ifdef ANGE_FORWARD_WORLD_REFLECTIONS
-	if (sc_scene_use_reflection_cubemap()) {
-		hvec3 ref_vec = reflect(-view, indirect_normal);
-		ref_vec = mix(ref_vec, indirect_normal, roughness * roughness);
-		half horizon = min(half(1.0) + dot(ref_vec, indirect_normal), half(1.0));
-		ref_vec = hvec3(scene_data.radiance_inverse_xform * vec3(ref_vec));
-#ifdef USE_RADIANCE_OCTMAP_ARRAY
-		float lod;
-		float blend = modf(float(sqrt(roughness)) * MAX_ROUGHNESS_LOD, lod);
-		float ref_lod = vec3_to_oct_lod(dFdx(vec3(ref_vec)), dFdy(vec3(ref_vec)), scene_data_block.data.radiance_pixel_size);
-		indirect_specular_light = hvec3(sample_sky_radiance_pair(vec3(ref_vec), lod, min(lod + 1.0, MAX_ROUGHNESS_LOD), blend, ref_lod));
-#else
-		float lod = float(sqrt(roughness)) * MAX_ROUGHNESS_LOD;
-		indirect_specular_light = hvec3(sample_sky_radiance(vec3(ref_vec), 0.0, lod).rgb);
-#endif
-		if (scene_data.sky_capture_data.x == 0.0) {
-			indirect_specular_light *= REFLECTION_MULTIPLIER;
-		}
-		indirect_specular_light *= half(scene_data.IBL_exposure_normalization) * horizon * horizon * half(scene_data.ambient_light_color_energy.a);
-	} else {
-		indirect_specular_light = hvec3(ange_unified.flat_reflection.rgb);
-	}
-#if defined(CUSTOM_RADIANCE_USED)
-	indirect_specular_light = mix(indirect_specular_light, custom_radiance.rgb, custom_radiance.a);
-#endif
-#else
 	if (!sc_scene_use_reflection_cubemap()) {
 		indirect_specular_light = hvec3(ange_unified.flat_reflection.rgb);
 #if defined(CUSTOM_RADIANCE_USED)
 		indirect_specular_light = mix(indirect_specular_light, custom_radiance.rgb, custom_radiance.a);
 #endif
 	}
-#endif
 
 #ifndef USE_LIGHTMAP
 #ifdef ANGE_FORWARD_WORLD_REFLECTIONS
@@ -1993,9 +1966,8 @@ void main() {
 		cc_specular_light = hvec3(vec3(cc_specular_light) * (1.0 - local_coat.a) + local_coat.rgb);
 #endif
 	}
-#ifndef ANGE_FORWARD_WORLD_REFLECTIONS
-	// Evaluate sky reflection IBL after hybrid GI so indirect_specular_light does not
-	// occupy live registers across screen/world GI evaluation.
+	// Evaluate sky reflection IBL after hybrid GI and world reflections so
+	// indirect_specular_light does not occupy live GPRs across screen/world GI or voxel DDA.
 	if (sc_scene_use_reflection_cubemap()) {
 		hvec3 ref_vec = reflect(-view, indirect_normal);
 		ref_vec = mix(ref_vec, indirect_normal, roughness * roughness);
@@ -2018,7 +1990,6 @@ void main() {
 		indirect_specular_light = mix(indirect_specular_light, custom_radiance.rgb, custom_radiance.a);
 #endif
 	}
-#endif
 #ifdef ANGE_FORWARD_WORLD_REFLECTIONS
 	indirect_specular_light = hvec3(vec3(indirect_specular_light) * (1.0 - local.a) + local.rgb);
 #else

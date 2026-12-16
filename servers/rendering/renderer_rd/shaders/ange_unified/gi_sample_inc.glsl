@@ -45,12 +45,12 @@ void ange_sample_voxel_lobes(vec3 world_pos, vec3 world_normal, vec4 origin, out
 	vec3 q = clamp((world_pos + world_normal * 0.6 - origin.xyz) * origin.w, vec3(0.5), vec3(31.5, 15.5, 31.5));
 	incoming = vec4(0.0);
 	vec2 uv_xy = q.xy * vec2(1.0 / 64.0, 1.0 / 16.0);
+	float qz_s = q.z * (1.0 / 192.0);
 	vec3 n2 = world_normal * world_normal;
 
 	// Axis 1 (Y) surf always sampled to recover probe interpolation confidence from surface.a;
 	// env_y 3D trilinear fetch is skipped on vertical walls where n2.y <= 1e-4.
-	int face_y = 2 + int(world_normal.y < 0.0);
-	vec3 uv_y = vec3(uv_xy, (q.z + float(face_y * 32)) * (1.0 / 192.0));
+	vec3 uv_y = vec3(uv_xy, qz_s + (world_normal.y < 0.0 ? (96.0 / 192.0) : (64.0 / 192.0)));
 	vec4 surf_y = textureLod(sampler3D(gi_world_lobes, SAMPLER_LINEAR_CLAMP), uv_y, 0.0);
 	float confidence = surf_y.a;
 	if (n2.y > 1e-4) {
@@ -62,14 +62,12 @@ void ange_sample_voxel_lobes(vec3 world_pos, vec3 world_normal, vec4 origin, out
 
 	// Skip X and Z lobe fetches on axis-aligned floors/walls where n^2 <= 1e-4.
 	if (n2.x > 1e-4) {
-		int face_x = int(world_normal.x < 0.0);
-		vec3 uv_x = vec3(uv_xy, (q.z + float(face_x * 32)) * (1.0 / 192.0));
+		vec3 uv_x = vec3(uv_xy, qz_s + (world_normal.x < 0.0 ? (32.0 / 192.0) : 0.0));
 		incoming += textureLod(sampler3D(gi_world_lobes, SAMPLER_LINEAR_CLAMP), uv_x, 0.0) * n2.x;
 		aperture += textureLod(sampler3D(gi_world_lobes, SAMPLER_LINEAR_CLAMP), uv_x + vec3(0.5, 0.0, 0.0), 0.0) * n2.x;
 	}
 	if (n2.z > 1e-4) {
-		int face_z = 4 + int(world_normal.z < 0.0);
-		vec3 uv_z = vec3(uv_xy, (q.z + float(face_z * 32)) * (1.0 / 192.0));
+		vec3 uv_z = vec3(uv_xy, qz_s + (world_normal.z < 0.0 ? (160.0 / 192.0) : (128.0 / 192.0)));
 		incoming += textureLod(sampler3D(gi_world_lobes, SAMPLER_LINEAR_CLAMP), uv_z, 0.0) * n2.z;
 		aperture += textureLod(sampler3D(gi_world_lobes, SAMPLER_LINEAR_CLAMP), uv_z + vec3(0.5, 0.0, 0.0), 0.0) * n2.z;
 	}
@@ -79,6 +77,7 @@ void ange_sample_voxel_lobes(vec3 world_pos, vec3 world_normal, vec4 origin, out
 	aperture *= inv_weight;
 }
 
+#if defined(ANGE_FORWARD_WORLD_REFLECTIONS) || defined(UBERSHADER)
 bool ange_sample_gi_cascade(int cascade, vec3 world_pos, vec3 world_normal, bool need_bent, out vec3 r_irradiance, out vec3 r_bent_normal, out float r_sky_vis, out float r_edge_fade, out vec4 r_aperture) {
 	r_aperture = vec4(0.0);
 	vec4 orig_inv = ange_unified.gi_cascade_origin_inv_step[cascade];
@@ -114,7 +113,7 @@ bool ange_sample_gi_cascade(int cascade, vec3 world_pos, vec3 world_normal, bool
 		r_sky_vis = incoming.a;
 		r_irradiance = incoming.rgb;
 		if (need_bent) {
-			vec3 uvw = vec3(grid_coord.x * (1.0 / 32.0), grid_coord.y * (1.0 / 16.0), (grid_coord.z + float(cascade) * 32.0) * (1.0 / 96.0));
+			vec3 uvw = vec3(grid_coord.x * (1.0 / 32.0), grid_coord.y * (1.0 / 16.0), grid_coord.z * (1.0 / 96.0));
 			vec4 l1_aniso = textureLod(sampler3D(gi_direction_l1, SAMPLER_LINEAR_CLAMP), uvw, 0.0);
 			vec3 dom_dir = l1_aniso.xyz;
 			float len2_d = dot(dom_dir, dom_dir);
@@ -141,6 +140,96 @@ bool ange_sample_gi_cascade(int cascade, vec3 world_pos, vec3 world_normal, bool
 	}
 	return true;
 }
+#else
+bool ange_sample_gi_cascade_c0_lobes(vec3 world_pos, vec3 world_normal, bool need_bent, out vec3 r_irradiance, out vec3 r_bent_normal, out float r_sky_vis, out float r_edge_fade, out vec4 r_aperture) {
+	r_aperture = vec4(0.0);
+	vec4 orig_inv = ange_unified.gi_cascade_origin_inv_step[0];
+	float spacing = ange_unified.gi_cascade_scroll_offset[0].w;
+	vec3 biased_pos = world_pos + world_normal * (spacing * 0.42);
+	vec3 grid_coord = (biased_pos - orig_inv.xyz) * orig_inv.w;
+
+	if (any(lessThan(grid_coord, vec3(1.0))) || any(greaterThan(grid_coord, vec3(31.0, 15.0, 31.0)))) {
+		r_irradiance = vec3(0.0);
+		r_bent_normal = world_normal;
+		r_sky_vis = 1.0;
+		r_edge_fade = 0.0;
+		return false;
+	}
+
+	vec3 norm_dist = abs(grid_coord * vec3(1.0 / 32.0, 1.0 / 16.0, 1.0 / 32.0) - vec3(0.5)) * 2.0;
+	float max_axis = max(max(norm_dist.x, norm_dist.y), norm_dist.z);
+	if (max_axis >= 0.94) {
+		r_irradiance = vec3(0.0);
+		r_bent_normal = world_normal;
+		r_sky_vis = 1.0;
+		r_edge_fade = 0.0;
+		return false;
+	}
+	r_edge_fade = 1.0 - smoothstep(0.72, 0.94, max_axis);
+
+	// Six cosine-integrated irradiance/sky lobes. Sample inside the receiver's
+	// hemisphere so probes across a one-cell wall do not dominate the gather.
+	vec4 incoming;
+	ange_sample_voxel_lobes(world_pos, world_normal, orig_inv, incoming, r_aperture);
+	r_sky_vis = incoming.a;
+	r_irradiance = incoming.rgb;
+	if (need_bent) {
+		vec3 uvw = vec3(grid_coord.x * (1.0 / 32.0), grid_coord.y * (1.0 / 16.0), grid_coord.z * (1.0 / 96.0));
+		vec4 l1_aniso = textureLod(sampler3D(gi_direction_l1, SAMPLER_LINEAR_CLAMP), uvw, 0.0);
+		vec3 dom_dir = l1_aniso.xyz;
+		float len2_d = dot(dom_dir, dom_dir);
+		dom_dir = (len2_d > 1e-8) ? (dom_dir * inversesqrt(len2_d)) : vec3(0.0, 1.0, 0.0);
+		float aniso = clamp(l1_aniso.w, 0.0, 1.0);
+		r_bent_normal = normalize(mix(world_normal, dom_dir, aniso * 0.52));
+	} else {
+		r_bent_normal = world_normal;
+	}
+	return true;
+}
+
+bool ange_sample_gi_cascade_l01(int cascade, vec3 world_pos, vec3 world_normal, bool need_bent, out vec3 r_irradiance, out vec3 r_bent_normal, out float r_sky_vis, out float r_edge_fade) {
+	vec4 orig_inv = ange_unified.gi_cascade_origin_inv_step[cascade];
+	float spacing = ange_unified.gi_cascade_scroll_offset[cascade].w;
+	vec3 biased_pos = world_pos + world_normal * (spacing * 0.42);
+	vec3 grid_coord = (biased_pos - orig_inv.xyz) * orig_inv.w;
+
+	if (any(lessThan(grid_coord, vec3(1.0))) || any(greaterThan(grid_coord, vec3(31.0, 15.0, 31.0)))) {
+		r_irradiance = vec3(0.0);
+		r_bent_normal = world_normal;
+		r_sky_vis = 1.0;
+		r_edge_fade = 0.0;
+		return false;
+	}
+
+	vec3 norm_dist = abs(grid_coord * vec3(1.0 / 32.0, 1.0 / 16.0, 1.0 / 32.0) - vec3(0.5)) * 2.0;
+	float max_axis = max(max(norm_dist.x, norm_dist.y), norm_dist.z);
+	if (cascade < 2 && max_axis >= 0.94) {
+		// Edge fade is identically 0.0 and the next outer cascade strictly covers this band.
+		r_irradiance = vec3(0.0);
+		r_bent_normal = world_normal;
+		r_sky_vis = 1.0;
+		r_edge_fade = 0.0;
+		return false;
+	}
+	r_edge_fade = 1.0 - smoothstep(0.72, 0.94, max_axis);
+
+	// Issue both 3D trilinear fetches back-to-back so Adreno TP overlaps L1 & L0 latency.
+	vec3 uvw = vec3(grid_coord.x * (1.0 / 32.0), grid_coord.y * (1.0 / 16.0), (grid_coord.z + float(cascade) * 32.0) * (1.0 / 96.0));
+	vec4 l1_aniso = textureLod(sampler3D(gi_direction_l1, SAMPLER_LINEAR_CLAMP), uvw, 0.0);
+	vec4 l0_vis = textureLod(sampler3D(gi_irradiance_l0, SAMPLER_LINEAR_CLAMP), uvw, 0.0);
+
+	vec3 dom_dir = l1_aniso.xyz;
+	float len2_d = dot(dom_dir, dom_dir);
+	dom_dir = (len2_d > 1e-8) ? (dom_dir * inversesqrt(len2_d)) : vec3(0.0, 1.0, 0.0);
+	float aniso = clamp(l1_aniso.w, 0.0, 1.0);
+
+	r_bent_normal = need_bent ? normalize(mix(world_normal, dom_dir, aniso * 0.52)) : world_normal;
+	float dir_response = mix(1.0, 0.22 + 1.08 * clamp(dot(world_normal, dom_dir) * 0.5 + 0.5, 0.0, 1.0), aniso);
+	r_irradiance = l0_vis.rgb * dir_response;
+	r_sky_vis = l0_vis.a;
+	return true;
+}
+#endif
 
 // Reproject into the source raster. All channels use the same bilinear/depth
 // weights, with confidence falling continuously at disocclusions and screen edges.
@@ -166,7 +255,6 @@ vec4 ange_sample_screen_gi_bilateral_clip(vec3 world_pos, vec4 clip, out vec4 be
 	}
 	vec2 fsize = ange_unified.gi_cascade_scroll_offset[1].xy;
 	vec2 inv_fsize = vec2(ange_unified.gi_cascade_scroll_offset[1].z, ange_unified.gi_cascade_scroll_offset[2].x);
-	ivec2 size = ivec2(fsize);
 	vec2 pos = uv * fsize - 0.5;
 	ivec2 base = ivec2(floor(pos));
 	bool ao_only = ange_lighting_disabled(ANGE_NO_SCREEN_BOUNCE | ANGE_NO_SCREEN_BENT);
@@ -177,7 +265,6 @@ vec4 ange_sample_screen_gi_bilateral_clip(vec3 world_pos, vec4 clip, out vec4 be
 			(vec2(base) + 1.0) * inv_fsize, 0)
 						  .wzxy;
 	vec4 dz_abs = abs(depths - expected);
-	float inv_exp = 1.0 / max(expected, 1e-5);
 	float edge_conf = smoothstep(0.0, 2.0, min(edge.x * fsize.x, edge.y * fsize.y));
 
 	// Fast path: when all 4 depth taps are within the 1% flat tolerance, all depth weights
@@ -200,6 +287,8 @@ vec4 ange_sample_screen_gi_bilateral_clip(vec3 world_pos, vec4 clip, out vec4 be
 		return mix(neutral, gi_val, confidence);
 	}
 
+	ivec2 size = ivec2(fsize);
+	float inv_exp = 1.0 / max(expected, 1e-5);
 	vec2 f = fract(pos);
 	vec4 weights = vec4(1.0 - f.x, f.x, 1.0 - f.x, f.x) * vec4(vec2(1.0 - f.y), vec2(f.y));
 	weights *= 1.0 - smoothstep(vec4(0.01), vec4(0.04), dz_abs * inv_exp);
@@ -326,6 +415,7 @@ void ange_evaluate_hybrid_gi_clip(
 	bool need_bent = confidence < 1.0;
 
 	if (!sc_skip_gi_all_cascades()) {
+#if defined(ANGE_FORWARD_WORLD_REFLECTIONS) || defined(UBERSHADER)
 #ifdef GL_EXT_control_flow_attributes
 		[[dont_unroll]]
 #endif
@@ -374,6 +464,79 @@ void ange_evaluate_hybrid_gi_clip(
 				break;
 			}
 		}
+#else
+		int c_start = sc_skip_gi_cascade0() ? 1 : 0;
+		// Peel Cascade 0 voxel lobes outside the C1/C2 L0+L1 loop on non-world-reflection
+		// variants (excluded from ANGE_FORWARD_WORLD_REFLECTIONS / UBERSHADER to stay inside
+		// Adreno qglc's SPIR-V link cap): removes voxel-lobe/aperture/rough_surface state from
+		// the loop body and skips the C1/C2 loop completely on Cascade 0 interior pixels.
+		if (!sc_skip_gi_cascade0() && ange_voxel_lobe_c0_enabled()) {
+			c_start = 1;
+			vec3 c_irr;
+			vec3 c_bn;
+			float c_vis;
+			float c_fade;
+			vec4 aperture;
+			if (ange_sample_gi_cascade_c0_lobes(world_pos, world_normal, need_bent, c_irr, c_bn, c_vis, c_fade, aperture)) {
+				// The local cosine integral includes radiance only on hit directions.
+				// Keep escaped directions available to the material's reflection source.
+				r_rough_surface = vec4(c_irr, clamp(1.0 - aperture.a, 0.0, 1.0)) * c_fade;
+				if (!sc_scene_use_ambient_cubemap()) {
+					// The flat ambient boundary also includes rays below the horizon.
+					c_irr += aperture.rgb;
+				}
+				r_aperture = vec4(aperture.rgb * min(1.0, screen_sky / max(aperture.a, 1e-5)), 1.0);
+				if (ange_lighting_disabled(ANGE_NO_VOXEL_VISIBILITY)) {
+					r_aperture = vec4(0.0);
+					c_vis = 1.0;
+				}
+				world_irr = c_irr;
+				bent_n = c_bn;
+				sky_vis = c_vis;
+				first_fade = c_fade;
+				hit = true;
+				if (c_fade >= 0.99) {
+					c_start = 3;
+				}
+			}
+		}
+#ifdef GL_EXT_control_flow_attributes
+		[[dont_unroll]]
+#endif
+		for (int c = c_start; c < 3; c++) {
+			vec3 c_irr;
+			vec3 c_bn;
+			float c_vis;
+			float c_fade;
+			if (!ange_sample_gi_cascade_l01(c, world_pos, world_normal, need_bent, c_irr, c_bn, c_vis, c_fade)) {
+				if (hit) {
+					break;
+				}
+				continue;
+			}
+			if (!hit) {
+				if (ange_lighting_disabled(ANGE_NO_VOXEL_VISIBILITY)) {
+					c_vis = 1.0;
+				}
+				world_irr = c_irr;
+				bent_n = c_bn;
+				sky_vis = c_vis;
+				first_fade = c_fade;
+				hit = true;
+				if (c_fade >= 0.99) {
+					break;
+				}
+			} else {
+				r_aperture.a *= first_fade;
+				world_irr = mix(c_irr, world_irr, first_fade);
+				if (need_bent) {
+					bent_n = normalize(mix(c_bn, bent_n, first_fade));
+				}
+				sky_vis = mix(c_vis, sky_vis, first_fade);
+				break;
+			}
+		}
+#endif
 	}
 
 	if (!hit) {

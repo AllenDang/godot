@@ -148,9 +148,13 @@ bool trace_voxels_mat(vec3 start, vec3 direction, float max_t, out ivec3 cell, o
 	for (int i = 0; i < 160 && inside_voxels(cell); i++) {
 #ifdef ANGE_LDS_BRICKS
 		int brick = voxel_brick_index(cell);
-		if ((s_bricks[brick >> 5] & (1u << (brick & 31))) == 0u) {
-			ivec3 local = cell & 3;
-			ivec3 remaining = mix(local, 3 - local, pos_dir);
+		uint bbits = s_bricks[brick >> 5];
+		if ((bbits & (1u << (brick & 31))) == 0u) {
+			// Leap an empty 64x8x4 brick slab (all 32 bits 0) or empty 64x4x4 X-row (16-bit half 0).
+			uint row_bits = (bbits >> (brick & 16)) & 0xFFFFu;
+			ivec3 mask_lo = (bbits == 0u) ? ivec3(63, 7, 3) : ((row_bits == 0u) ? ivec3(63, 3, 3) : ivec3(3));
+			ivec3 local = cell & mask_lo;
+			ivec3 remaining = mix(local, mask_lo - local, pos_dir);
 			vec3 far_planes = boundary + vec3(remaining) * inv;
 			float end = min(far_planes.x, min(far_planes.y, far_planes.z));
 			if (end >= max_t) {
@@ -201,8 +205,9 @@ bool trace_voxels_mat(vec3 start, vec3 direction, float max_t, out ivec3 cell, o
 			in_receiver_shell = false;
 #endif
 			// Advance the same cell DDA to the first plane outside this empty brick, or
-			// leap across the entire 64x8x4 brick slab in one step when all 32 bits are 0.
-			ivec3 mask_lo = (bbits == 0u) ? ivec3(63, 7, 3) : ivec3(3);
+			// leap across an empty 64x8x4 brick slab (bbits == 0u) or empty 64x4x4 X-row (row_bits == 0u).
+			uint row_bits = (bbits >> ((cell.y & 4) << 2)) & 0xFFFFu;
+			ivec3 mask_lo = (bbits == 0u) ? ivec3(63, 7, 3) : ((row_bits == 0u) ? ivec3(63, 3, 3) : ivec3(3));
 			ivec3 local = cell & mask_lo;
 			ivec3 remaining = mix(local, mask_lo - local, pos_dir);
 			vec3 far_planes = boundary + vec3(remaining) * inv;

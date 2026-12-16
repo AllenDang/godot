@@ -81,17 +81,28 @@ void main() {
 		// Directional RSM projection is strictly orthographic (w == 1.0).
 		vec2 probe_rsm_uv = (params.rsm_world_to_uv * vec4(probe_pos, 1.0)).xy;
 
-		// Multi-point overhead roof/tower/cliff sky enclosure check:
+		// Multi-point overhead roof/tower/cliff sky enclosure check (batch all 5 RSM depth reads for TP overlap):
 		if (all(greaterThan(probe_rsm_uv, vec2(0.02))) && all(lessThan(probe_rsm_uv, vec2(0.98)))) {
 			const vec2 kOccOfs[5] = vec2[5](vec2(0.0), vec2(0.015, 0.0), vec2(-0.015, 0.0), vec2(0.0, 0.015), vec2(0.0, -0.015));
+			vec2 ouv0 = clamp(probe_rsm_uv + kOccOfs[0], vec2(0.01), vec2(0.99));
+			vec2 ouv1 = clamp(probe_rsm_uv + kOccOfs[1], vec2(0.01), vec2(0.99));
+			vec2 ouv2 = clamp(probe_rsm_uv + kOccOfs[2], vec2(0.01), vec2(0.99));
+			vec2 ouv3 = clamp(probe_rsm_uv + kOccOfs[3], vec2(0.01), vec2(0.99));
+			vec2 ouv4 = clamp(probe_rsm_uv + kOccOfs[4], vec2(0.01), vec2(0.99));
+			float cd[5];
+			cd[0] = textureLod(rsm_depth_tex, ouv0, 0.0).r;
+			cd[1] = textureLod(rsm_depth_tex, ouv1, 0.0).r;
+			cd[2] = textureLod(rsm_depth_tex, ouv2, 0.0).r;
+			cd[3] = textureLod(rsm_depth_tex, ouv3, 0.0).r;
+			cd[4] = textureLod(rsm_depth_tex, ouv4, 0.0).r;
+			vec2 ouvs[5] = vec2[5](ouv0, ouv1, ouv2, ouv3, ouv4);
 			vec4 rsm_y_row = vec4(params.rsm_uv_to_world[0][1], params.rsm_uv_to_world[1][1], params.rsm_uv_to_world[2][1], params.rsm_uv_to_world[3][1]);
 			float occ_acc = 0.0;
 			float height_thresh = spacing * 0.45;
 			for (int k = 0; k < 5; k++) {
-				vec2 ouv = clamp(probe_rsm_uv + kOccOfs[k], vec2(0.01), vec2(0.99));
-				float caster_d = textureLod(rsm_depth_tex, ouv, 0.0).r;
+				float caster_d = cd[k];
 				if (caster_d > 1e-5) {
-					vec4 clip_c = vec4(ouv * 2.0 - 1.0, caster_d, 1.0);
+					vec4 clip_c = vec4(ouvs[k] * 2.0 - 1.0, caster_d, 1.0);
 					float caster_y = dot(rsm_y_row, clip_c);
 					float height_above = caster_y - probe_pos.y;
 					if (height_above > height_thresh) {
@@ -187,21 +198,40 @@ void main() {
 				vec4 inv_m3 = params.prev_inv_view_proj[3];
 				vec2 scr_rx = vec2(rc, rs) * 0.34;
 				vec2 scr_ry = vec2(-rs, rc) * 0.34;
+				// Precompute exact perspective depth-slab [sd_lo, sd_hi] once per probe:
+				// when use_view_z_precheck is active, inv_m0.w == inv_m1.w == 0 so wh_w = inv_m2.w*sd + inv_m3.w
+				// depends solely on sd, turning per-tap view-Z slab math into one scalar range check.
+				float sd_lo = 1e-5;
+				float sd_hi = 1e30;
+				if (use_view_z_precheck) {
+					float w_lo = max(1.0 / (pclip.w + max_r_slab), 1e-6);
+					bool has_w_hi = pclip.w > max_r_slab;
+					float inv_w2 = 1.0 / inv_m2.w;
+					float s_lo_b = (w_lo - inv_m3.w) * inv_w2;
+					if (inv_m2.w > 0.0) {
+						sd_lo = max(1e-5, s_lo_b);
+						if (has_w_hi) {
+							sd_hi = ((1.0 / (pclip.w - max_r_slab)) - inv_m3.w) * inv_w2;
+						}
+					} else {
+						sd_hi = s_lo_b;
+						if (has_w_hi) {
+							sd_lo = max(1e-5, ((1.0 / (pclip.w - max_r_slab)) - inv_m3.w) * inv_w2);
+						}
+					}
+				}
 				vec3 screen_bounce = vec3(0.0);
 				for (uint k = 0u; k < 12u; k++) {
 					float ur = sqrt(fract(float(k) * (1.0 / 12.0) + rot_scr));
 					vec2 bdir = kVdcDir16[k];
 					vec2 suv = clamp(center_uv + (scr_rx * bdir.x + scr_ry * bdir.y) * ur, vec2(0.01), vec2(0.99));
 					float sd = textureLod(prev_scene_depth_tex, suv, 0.0).r;
-					if (sd <= 1e-5) {
+					if (sd <= sd_lo || sd >= sd_hi) {
 						continue;
 					}
-					// For rigid perspective cameras, 1/wh.w == sample view-Z and pclip.w == probe view-Z;
-					// reject surfels outside the view-Z slab without a full 3D unproject or division.
-					float wh_w = max(inv_m0.w * suv.x + inv_m1.w * suv.y + inv_m2.w * sd + inv_m3.w, 1e-6);
-					if (use_view_z_precheck && abs(1.0 - pclip.w * wh_w) >= max_r_slab * wh_w) {
-						continue;
-					}
+					float wh_w = use_view_z_precheck
+							? (inv_m2.w * sd + inv_m3.w)
+							: max(inv_m0.w * suv.x + inv_m1.w * suv.y + inv_m2.w * sd + inv_m3.w, 1e-6);
 					vec3 wh_xyz = inv_m0.xyz * suv.x + inv_m1.xyz * suv.y + inv_m2.xyz * sd + inv_m3.xyz;
 					vec3 spos = wh_xyz / wh_w;
 					vec3 diff = spos - probe_pos;
@@ -238,12 +268,21 @@ void main() {
 	// 4. Temporal Hysteresis Reprojection:
 	float hysteresis = params.sun_color_and_hysteresis.w;
 	if (hysteresis > 0.01 && params.slice_update_range.z == 0) {
-		vec3 rel = (probe_pos - params.prev_cascade_origin_inv_step[cascade].xyz) * params.prev_cascade_origin_inv_step[cascade].w;
-		if (all(greaterThan(rel, vec3(0.5))) && all(lessThan(rel, vec3(31.5, 15.5, 31.5)))) {
-			vec3 prev_uvw = vec3(rel.x * (1.0 / 32.0), rel.y * (1.0 / 16.0), (rel.z + float(cascade) * 32.0) * (1.0 / 96.0));
-			vec4 prev_val = textureLod(prev_irradiance_l0, prev_uvw, 0.0);
-			total_l0 = mix(total_l0, prev_val.rgb, hysteresis);
-			sky_visibility = mix(sky_visibility, prev_val.a, hysteresis);
+		if (all(equal(orig_step.xyz, params.prev_cascade_origin_inv_step[cascade].xyz))) {
+			// Exact texel-center match when cascade origin did not snap: 1 texelFetch vs 8-texel 3D trilinear.
+			if (gid.x >= 1 && gid.x <= 30 && gid.y >= 1 && gid.y <= 14 && local_z >= 1 && local_z <= 30) {
+				vec4 prev_val = texelFetch(prev_irradiance_l0, gid, 0);
+				total_l0 = mix(total_l0, prev_val.rgb, hysteresis);
+				sky_visibility = mix(sky_visibility, prev_val.a, hysteresis);
+			}
+		} else {
+			vec3 rel = (probe_pos - params.prev_cascade_origin_inv_step[cascade].xyz) * params.prev_cascade_origin_inv_step[cascade].w;
+			if (all(greaterThan(rel, vec3(0.5))) && all(lessThan(rel, vec3(31.5, 15.5, 31.5)))) {
+				vec3 prev_uvw = vec3(rel.x * (1.0 / 32.0), rel.y * (1.0 / 16.0), (rel.z + float(cascade) * 32.0) * (1.0 / 96.0));
+				vec4 prev_val = textureLod(prev_irradiance_l0, prev_uvw, 0.0);
+				total_l0 = mix(total_l0, prev_val.rgb, hysteresis);
+				sky_visibility = mix(sky_visibility, prev_val.a, hysteresis);
+			}
 		}
 	}
 

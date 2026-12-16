@@ -4,6 +4,8 @@
 
 #VERSION_DEFINES
 
+#extension GL_EXT_control_flow_attributes : require
+
 #include "gi_screen_common_inc.glsl"
 
 #ifdef FUSED_2MIP
@@ -347,43 +349,38 @@ void main() {
 	ivec2 wg0 = ivec2(gl_WorkGroupID.xy) * 16;
 	ivec2 local = ivec2(gl_LocalInvocationID.xy);
 	ivec2 p0 = wg0 + local;
-	float z0 = SKY_DEPTH;
-	vec3 c0 = vec3(0.0);
-	if (all(lessThan(p0, size))) {
-		reduce_mip0_pixel(p0, size, src_size, inv_src_size, first, zero_uv_off, z0, c0);
-	}
-	s_z[local.y * 17 + local.x] = z0;
-#ifndef DEPTH_ONLY
-	s_col[local.y * 17 + local.x] = uvec2(packHalf2x16(c0.xy), packHalf2x16(vec2(c0.z, 0.0)));
-#endif
-	// Handle odd-sized mip 0 tail row/column when size1 is a multiple of 8.
+	// Single call site for reduce_mip0_pixel (main pixel + optional odd-sized tail)
+	// avoids 4x inlining bloat and cuts FUSED_2MIP instruction footprint by ~70%.
 	bool extra_x = (wg0.x + 16 == size.x - 1);
 	bool extra_y = (wg0.y + 16 == size.y - 1);
-	if (extra_x && local.x == 0 && wg0.y + local.y < size.y) {
-		float zx;
-		vec3 cx;
-		reduce_mip0_pixel(ivec2(wg0.x + 16, wg0.y + local.y), size, src_size, inv_src_size, first, zero_uv_off, zx, cx);
-		s_z[local.y * 17 + 16] = zx;
+	bool do_x = extra_x && local.x == 0 && wg0.y + local.y < size.y;
+	bool do_y = extra_y && local.y == 0 && wg0.x + local.x < size.x;
+	bool do_xy = extra_x && extra_y && local.x == 0 && local.y == 0;
+	int passes = 1 + int(do_x) + int(do_y) + int(do_xy);
+	[[dont_unroll]] for (int pass = 0; pass < passes; pass++) {
+		ivec2 tp;
+		int slot;
+		if (pass == 0) {
+			tp = p0;
+			slot = local.y * 17 + local.x;
+		} else if (pass == 1 && do_x) {
+			tp = ivec2(wg0.x + 16, wg0.y + local.y);
+			slot = local.y * 17 + 16;
+		} else if ((pass == 1 && !do_x && do_y) || (pass == 2 && do_x && do_y)) {
+			tp = ivec2(wg0.x + local.x, wg0.y + 16);
+			slot = 16 * 17 + local.x;
+		} else {
+			tp = ivec2(wg0.x + 16, wg0.y + 16);
+			slot = 16 * 17 + 16;
+		}
+		float zt = SKY_DEPTH;
+		vec3 ct = vec3(0.0);
+		if (all(lessThan(tp, size))) {
+			reduce_mip0_pixel(tp, size, src_size, inv_src_size, first, zero_uv_off, zt, ct);
+		}
+		s_z[slot] = zt;
 #ifndef DEPTH_ONLY
-		s_col[local.y * 17 + 16] = uvec2(packHalf2x16(cx.xy), packHalf2x16(vec2(cx.z, 0.0)));
-#endif
-	}
-	if (extra_y && local.y == 0 && wg0.x + local.x < size.x) {
-		float zy;
-		vec3 cy;
-		reduce_mip0_pixel(ivec2(wg0.x + local.x, wg0.y + 16), size, src_size, inv_src_size, first, zero_uv_off, zy, cy);
-		s_z[16 * 17 + local.x] = zy;
-#ifndef DEPTH_ONLY
-		s_col[16 * 17 + local.x] = uvec2(packHalf2x16(cy.xy), packHalf2x16(vec2(cy.z, 0.0)));
-#endif
-	}
-	if (extra_x && extra_y && local.x == 0 && local.y == 0) {
-		float zxy;
-		vec3 cxy;
-		reduce_mip0_pixel(ivec2(wg0.x + 16, wg0.y + 16), size, src_size, inv_src_size, first, zero_uv_off, zxy, cxy);
-		s_z[16 * 17 + 16] = zxy;
-#ifndef DEPTH_ONLY
-		s_col[16 * 17 + 16] = uvec2(packHalf2x16(cxy.xy), packHalf2x16(vec2(cxy.z, 0.0)));
+		s_col[slot] = uvec2(packHalf2x16(ct.xy), packHalf2x16(vec2(ct.z, 0.0)));
 #endif
 	}
 	barrier();

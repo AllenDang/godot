@@ -116,10 +116,9 @@ vec4 native_ap_process_ray(vec2 uv, float distance) {
 	// actual path distance inside it, not sqrt(distance): the latter biases
 	// near-field radiance even when both cumulative slice integrals are exact.
 	float depth = clamp(distance, 100.0, 96000.0);
-	float slice = min(floor(sqrt((depth - 100.0) / 95900.0) * 15.0), 14.0);
-	float d0 = 100.0 + 95900.0 * (slice / 15.0) * (slice / 15.0);
-	float d1 = 100.0 + 95900.0 * ((slice + 1.0) / 15.0) * ((slice + 1.0) / 15.0);
-	float weight = clamp((depth - d0) / (d1 - d0), 0.0, 1.0);
+	float u = (depth - 100.0) * (225.0 / 95900.0);
+	float slice = min(floor(sqrt(u)), 14.0);
+	float weight = clamp((u - slice * slice) / (2.0 * slice + 1.0), 0.0, 1.0);
 	vec3 coord = vec3(clamp(uv, vec2(0.5 / 32.0), vec2(31.5 / 32.0)), (0.5 + slice + weight) / 16.0);
 #ifdef USE_MULTIVIEW
 	if (ViewIndex == 1) {
@@ -159,7 +158,13 @@ vec4 native_height_fog_process_ray(vec3 origin_view, vec3 view_ray, float distan
 			dot(scene_data.inv_view_matrix[0].xyz, view_ray),
 			dot(scene_data.inv_view_matrix[1].xyz, view_ray),
 			dot(scene_data.inv_view_matrix[2].xyz, view_ray));
+#if defined(ANGE_UNIFIED_FORWARD_SPEC_FLAGS) && !defined(ANGE_FORWARD_WORLD_REFLECTIONS) && !defined(UBERSHADER)
+	if (!sc_sky_capture_simple()) {
+		ray = normalize(ray);
+	}
+#else
 	ray = normalize(ray);
+#endif
 	vec3 origin = vec3(
 			dot(scene_data.inv_view_matrix[0], vec4(origin_view, 1.0)),
 			dot(scene_data.inv_view_matrix[1], vec4(origin_view, 1.0)),
@@ -175,7 +180,11 @@ vec4 native_height_fog_process_ray(vec3 origin_view, vec3 view_ray, float distan
 	bool capture_ready = scene_data.height_fog_view.y == 0.0 && scene_data.height_fog_view.z > 0.0;
 	vec3 capture_color = vec3(0.0);
 	if (capture_ready && scene_data.height_fog.source.w > 0.0 && transmittance < 1.0 - 1e-6) {
+#if defined(ANGE_UNIFIED_FORWARD_SPEC_FLAGS) && !defined(ANGE_FORWARD_WORLD_REFLECTIONS) && !defined(UBERSHADER)
+		vec3 radiance_ray = sc_sky_capture_simple() ? ray : (scene_data.radiance_inverse_xform * view_ray);
+#else
 		vec3 radiance_ray = scene_data.radiance_inverse_xform * view_ray;
+#endif
 		float roughness_layer = scene_data.height_fog.options.x * MAX_ROUGHNESS_LOD;
 #ifdef USE_RADIANCE_OCTMAP_ARRAY
 		float low_layer = floor(roughness_layer);

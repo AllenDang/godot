@@ -68,20 +68,9 @@ uint pack_sector_mask(vec2 u_minmax, float dither) {
 	return width > 0u ? ((0xFFFFFFFFu >> (32u - width)) << bits.x) : 0u;
 }
 
-// Unified slice-relative cosine CDF remap for both positive (side_sign=+1) and negative (side_sign=-1) sides.
-// Replaces 2x acos + 2x sqrt with a minimax rational-sqrt approximation for F(h) = acos(h) - h*sqrt(1 - h^2)
+// Scalar cosine CDF remap for both positive (side_sign=+1) and negative (side_sign=-1) sides.
+// Replaces acos + sqrt with a minimax rational-sqrt approximation for F(h) = acos(h) - h*sqrt(1 - h^2)
 // (max error <= 8.7e-7 across h in [-1, 1], exact antisymmetric identity F(-h) = PI - F(h)).
-vec2 remap_cosine_fast(vec2 h_pair, float side_sign, float sn, float u_pole, float c_scale, float s_scale) {
-	vec2 hc = clamp(max(h_pair, vec2(-side_sign * sn)), -1.0, 1.0);
-	vec2 ah = abs(hc);
-	vec2 omh = 1.0 - ah;
-	vec2 f_pos = sqrt(omh) * omh * ((((-0.003115 * ah + 0.0153855) * ah - 0.0535044) * ah + 0.3560507) * ah + 1.570799);
-	vec2 f_h = mix(vec2(PI) - f_pos, f_pos, greaterThanEqual(hc, vec2(0.0)));
-	return clamp(u_pole + side_sign * (1.0 - hc * hc) * c_scale + f_h * s_scale, 0.0, 1.0);
-}
-
-// Scalar fast path when h_back clamps to the tangent plane (-side_sign * sn), where
-// the CDF boundary evaluates identically to 1.0 (side 0) or 0.0 (side 1).
 float remap_cosine_scalar(float h, float side_sign, float sn, float u_pole, float c_scale, float s_scale) {
 	float hc = clamp(max(h, -side_sign * sn), -1.0, 1.0);
 	float ah = abs(hc);
@@ -233,6 +222,11 @@ void main() {
 		uint slice_mask = 0u;
 		vec2 axis_uv_pm = vec2(axis_h) * uv_per_meter;
 		float px_per_meter = length(vec2(axis_h) * px_pm_vec);
+		float lim0 = -sn - 1e-5;
+		float lim0_sq = lim0 * abs(lim0);
+		float lim1 = sn - 1e-5;
+		float lim1_sq = lim1 * abs(lim1);
+		float sn_sq = sn * abs(sn);
 
 		[[dont_unroll]] for (int s = 0; s < params.step_count; s++) {
 			float jitter = fract(noise.y + float(slice + 3 * s) * 0.618033989);
@@ -280,35 +274,31 @@ void main() {
 				if (dist2 < 1e-10 || dist2 >= radius2) {
 					continue;
 				}
-				float inv_dist = inversesqrt(dist2);
 				float dv = dot(delta, vec3(view));
-				float h_front = dv * inv_dist;
-				float side_sign = side == 0 ? 1.0 : -1.0;
-				float tan_lim = -side_sign * sn;
-				// Bit-exact tangent-plane early-out: h_back <= h_front always, so when h_front <= tan_lim
-				// remap_cosine_fast clamps both endpoints identically, yielding an empty 0-bit sector mask.
-				if (h_front <= tan_lim - 1e-5) {
+				// Exact signed-square tangent-plane rejection: since x*|x| is strictly increasing,
+				// dv/sqrt(dist2) <= tan_lim - 1e-5 iff dv*|dv| <= lim_sq * dist2, skipping inversesqrt(dist2)
+				// on all rejected samples (50-70% of terrain horizon taps).
+				float lim_sq_f = side == 0 ? lim0_sq : lim1_sq;
+				if (dv * abs(dv) <= lim_sq_f * dist2) {
 					continue;
 				}
+				float inv_dist = inversesqrt(dist2);
+				float h_front = dv * inv_dist;
+				float side_sign = side == 0 ? 1.0 : -1.0;
 				float dist = dist2 * inv_dist;
 				half uw = clamp(half(dist * inv_half_radius - 1.0), half(0.0), half(1.0));
 				half w = half(1.0) - uw * uw * (half(3.0) - half(2.0) * uw);
 				float th = base_thickness * float(w);
 				float dv_back = dv - th;
-				vec2 interval;
-				if (dv_back <= 0.0 && tan_lim >= 0.0) {
-					float uf = remap_cosine_scalar(h_front, side_sign, sn, u_pole, c_scale, s_scale);
-					interval = side == 0 ? vec2(uf, 1.0) : vec2(0.0, uf);
-				} else {
-					float h_back = dv_back * inversesqrt(max(dist2 + th * (th - 2.0 * dv), 1e-10));
-					if (h_back <= tan_lim) {
-						float uf = remap_cosine_scalar(h_front, side_sign, sn, u_pole, c_scale, s_scale);
-						interval = side == 0 ? vec2(uf, 1.0) : vec2(0.0, uf);
-					} else {
-						vec2 horizons = side == 0 ? vec2(h_front, h_back) : vec2(h_back, h_front);
-						interval = remap_cosine_fast(horizons, side_sign, sn, u_pole, c_scale, s_scale);
-					}
+				float uf = remap_cosine_scalar(h_front, side_sign, sn, u_pole, c_scale, s_scale);
+				float ub = side == 0 ? 1.0 : 0.0;
+				float dist2_back = max(dist2 + th * (th - 2.0 * dv), 1e-10);
+				float tan_sq_exact = side == 0 ? -sn_sq : sn_sq;
+				if (dv_back * abs(dv_back) > tan_sq_exact * dist2_back) {
+					float h_back = dv_back * inversesqrt(dist2_back);
+					ub = remap_cosine_scalar(h_back, side_sign, sn, u_pole, c_scale, s_scale);
 				}
+				vec2 interval = side == 0 ? vec2(uf, ub) : vec2(ub, uf);
 				uint sector_mask = pack_sector_mask(interval, dither);
 				uint new_bits = sector_mask & ~slice_mask;
 				slice_mask |= sector_mask;

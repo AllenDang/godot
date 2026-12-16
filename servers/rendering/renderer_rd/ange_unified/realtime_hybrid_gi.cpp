@@ -490,7 +490,9 @@ void RealtimeHybridGI::update_world_and_screen_probes(
 				source_view.columns[1][2] * source_view.columns[1][2] +
 				source_view.columns[2][2] * source_view.columns[2][2];
 		const bool persp_view_z_ok = sp_proj.columns[0][3] == 0.0f && sp_proj.columns[1][3] == 0.0f &&
-				sp_proj.columns[2][3] == -1.0f && sp_proj.columns[3][3] == 0.0f && sv_z_len2 <= 1.0002f;
+				sp_proj.columns[2][3] == -1.0f && sp_proj.columns[3][3] == 0.0f && sv_z_len2 <= 1.0002f &&
+				Math::abs(gp.prev_inv_view_proj[3]) < 1e-7f && Math::abs(gp.prev_inv_view_proj[7]) < 1e-7f &&
+				Math::abs(gp.prev_inv_view_proj[11]) > 1e-9f;
 		gp.slice_update_range[3] = persp_view_z_ok ? 1 : 0;
 
 		rd->buffer_update(probe_params_ubo, 0, sizeof(GiUpdateParamsCPU), &gp);
