@@ -222,6 +222,7 @@ private:
 		uint32_t last_valid_depth_ping = 0;
 		bool prev_frame_valid = false;
 		bool velocity_static_cleared = false;
+		RID cleared_reactive_mask;
 
 		struct MainFBCacheEntry {
 			RID fb;

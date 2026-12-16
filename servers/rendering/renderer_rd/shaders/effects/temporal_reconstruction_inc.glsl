@@ -174,7 +174,14 @@ vec4 accumulate_history_h(highp vec2 uv, hvec3 current, hvec3 mu, hvec3 extent, 
 	}
 	vec2 exposure = texelFetch(pre_exposure, ivec2(0), 0).rg;
 	half exp_ratio = half(clamp(exposure.x / max(exposure.y, 1e-6), 0.0, 65000.0));
+#ifdef TSR_ZERO_MOTION
+	// History is always target-sized, even across DRS changes. At a texel center
+	// Catmull-Rom has unit center weight and zero side weights. Keep alpha intact.
+	hvec4 history_rgba = hvec4(texelFetch(u_history, ivec2(gl_FragCoord.xy), 0));
+	history_rgba.rgb = max(history_rgba.rgb, hvec3(0.0));
+#else
 	hvec4 history_rgba = sample_history_catmull_rom_5_rgba_h(uv);
+#endif
 	hvec3 linear_history = finite_hdr_h(history_rgba.rgb * exp_ratio);
 	hvec3 history = to_perceptual_h(ycocg_h(linear_history));
 	half prev_n = clamp(isnan(history_rgba.a) ? half(0.0) : history_rgba.a, half(0.0), half(24.0));

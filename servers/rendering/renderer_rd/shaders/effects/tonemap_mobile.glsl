@@ -4,15 +4,8 @@
 
 #VERSION_DEFINES
 
-layout(location = 0) out vec2 uv_interp;
-
 void main() {
-	// old code, ARM driver bug on Mali-GXXx GPUs and Vulkan API 1.3.xxx
-	// https://github.com/godotengine/godot/pull/92817#issuecomment-2168625982
-	//vec2 base_arr[3] = vec2[](vec2(-1.0, -1.0), vec2(-1.0, 3.0), vec2(3.0, -1.0));
-	//gl_Position = vec4(base_arr[gl_VertexIndex], 0.0, 1.0);
-	//uv_interp = clamp(gl_Position.xy, vec2(0.0, 0.0), vec2(1.0, 1.0)) * 2.0; // saturate(x) * 2.0
-
+	// Keep the explicit triangle selection for Mali (GH-92817).
 	vec2 vertex_base;
 	if (gl_VertexIndex == 0) {
 		vertex_base = vec2(-1.0, -1.0);
@@ -22,7 +15,6 @@ void main() {
 		vertex_base = vec2(3.0, -1.0);
 	}
 	gl_Position = vec4(vertex_base, 0.0, 1.0);
-	uv_interp = clamp(vertex_base, vec2(0.0, 0.0), vec2(1.0, 1.0)) * 2.0; // saturate(x) * 2.0
 }
 
 #[fragment]
@@ -36,8 +28,6 @@ void main() {
 #extension GL_EXT_multiview : enable
 #define ViewIndex gl_ViewIndex
 #endif //USE_MULTIVIEW
-
-layout(location = 0) in vec2 uv_interp;
 
 #ifdef USE_MULTIVIEW
 #define SAMPLER_FORMAT sampler2DArray
@@ -98,16 +88,16 @@ layout(constant_id = 4) const bool use_fxaa = false;
 layout(constant_id = 5) const bool deband_8_bit = false;
 layout(constant_id = 6) const bool deband_10_bit = false;
 layout(constant_id = 7) const bool convert_to_srgb = false;
-layout(constant_id = 8) const bool tonemapper_linear = false;
-layout(constant_id = 9) const bool tonemapper_reinhard = false;
-layout(constant_id = 10) const bool tonemapper_filmic = false;
-layout(constant_id = 11) const bool tonemapper_aces = false;
-layout(constant_id = 12) const bool tonemapper_agx = false;
-layout(constant_id = 13) const bool glow_mode_add = false;
-layout(constant_id = 14) const bool glow_mode_screen = false;
-layout(constant_id = 15) const bool glow_mode_softlight = false;
-layout(constant_id = 16) const bool glow_mode_replace = false;
-layout(constant_id = 17) const bool glow_mode_mix = false;
+layout(constant_id = 8) const bool tone_bit0 = false;
+layout(constant_id = 9) const bool tone_bit1 = false;
+layout(constant_id = 10) const bool tone_bit2 = false;
+layout(constant_id = 11) const bool glow_bit0 = false;
+layout(constant_id = 12) const bool glow_bit1 = false;
+layout(constant_id = 13) const bool glow_bit2 = false;
+layout(constant_id = 14) const bool use_spectral_ca = false;
+layout(constant_id = 15) const bool use_anamorphic = false;
+layout(constant_id = 16) const bool use_halation = false;
+layout(constant_id = 17) const bool use_lens_flare = false;
 layout(constant_id = 18) const bool use_combined_lut = false;
 layout(constant_id = 19) const bool use_tetrahedral_lut = false;
 layout(constant_id = 20) const bool use_rcas = false;
@@ -115,11 +105,23 @@ layout(constant_id = 21) const bool use_physical_glow = false;
 layout(constant_id = 22) const bool use_local_exposure = false;
 layout(constant_id = 23) const bool use_lens_effects = false;
 layout(constant_id = 24) const bool use_even_glow_extent = false;
-layout(constant_id = 25) const bool use_cinema_optics = false;
+layout(constant_id = 25) const bool use_phys_vignette = false;
 layout(constant_id = 26) const bool use_sep_trans = false;
 layout(constant_id = 27) const bool use_sep_trans_upscaled = false;
 layout(constant_id = 28) const bool use_film_grain = false;
 layout(constant_id = 29) const bool use_lens_distortion = false;
+layout(constant_id = 30) const bool adreno_bug = false; // Forces all lower specialization IDs to be supplied.
+
+const uint tone_mode = uint(tone_bit0) | (uint(tone_bit1) << 1) | (uint(tone_bit2) << 2);
+const uint glow_mode = uint(glow_bit0) | (uint(glow_bit1) << 1) | (uint(glow_bit2) << 2);
+const bool tonemapper_linear = tone_mode == 0u;
+const bool tonemapper_reinhard = tone_mode == 1u;
+const bool tonemapper_filmic = tone_mode == 2u;
+const bool tonemapper_aces = tone_mode == 3u;
+const bool glow_mode_add = glow_mode == 0u;
+const bool glow_mode_screen = glow_mode == 1u;
+const bool glow_mode_softlight = glow_mode == 2u;
+const bool glow_mode_mix = glow_mode == 4u;
 
 layout(push_constant, std430) uniform Params {
 	vec3 bcs;
@@ -140,9 +142,9 @@ layout(push_constant, std430) uniform Params {
 	float vignette;
 	uint lut_interpolation;
 	vec2 ray_scale;
-	float sharpen, padding, threshold, knee, cap;
+	float sharpen, viewport_origin_x, threshold, knee, cap;
 	uint optics;
-	float local_highlight_contrast, local_shadow_contrast, local_detail_strength, local_pad;
+	float local_highlight_contrast, local_shadow_contrast, local_detail_strength, viewport_origin_y;
 }
 params;
 
@@ -694,25 +696,40 @@ half screen_space_dither(vec2 pixel, half inv_levels) {
 }
 
 #ifndef SUBPASS
-hvec3 rcas(vec2 uv, hvec3 c) {
+hvec3 rcas(vec2 uv, hvec3 c, bool native_source) {
 	half sharp_strength = clamp(half(2.0 * params.sharpen), half(0.0), half(1.0));
 	if ((params.optics & 32u) != 0u) {
 		// Suppress RCAS sharpening on out-of-focus diaphragm bokeh areas BEFORE fetching 4 HDR neighbors.
-		vec2 coc_uv = uv;
-		if (cinema.sep_trans_params.x > 0.0 && cinema.sep_trans_params.y > 0.0) {
-			vec2 coc_max = vec2(textureSize(dof_coc_tex, 0).xy);
-			coc_uv = clamp(uv * cinema.sep_trans_params.xy, vec2(0.5), cinema.sep_trans_params.xy - 0.5) / max(coc_max, vec2(1.0));
+		half coc_val;
+		if (native_source && (params.optics & 8192u) != 0u) {
+			coc_val = half(texelFetch(dof_coc_tex, SCENE_TEXEL(ivec2(gl_FragCoord.xy)), 0).r);
+		} else {
+			vec2 coc_uv = uv;
+			if (cinema.sep_trans_params.x > 0.0 && cinema.sep_trans_params.y > 0.0) {
+				vec2 coc_max = vec2(textureSize(dof_coc_tex, 0).xy);
+				coc_uv = clamp(uv * cinema.sep_trans_params.xy, vec2(0.5), cinema.sep_trans_params.xy - 0.5) / max(coc_max, vec2(1.0));
+			}
+			coc_val = half(textureLod(dof_coc_tex, SCENE_UV(coc_uv), 0.0).r);
 		}
-		half coc_val = half(textureLod(dof_coc_tex, SCENE_UV(coc_uv), 0.0).r);
 		sharp_strength *= half(1.0) - smoothstep(half(0.5), half(4.0), abs(coc_val));
 		if (sharp_strength <= half(1e-4)) {
 			return clamp(c, hvec3(0.0), hvec3(65000.0));
 		}
 	}
-	hvec3 n = hvec3(textureLodOffset(source_color, SCENE_UV(uv), 0.0, ivec2(0, -1)).rgb);
-	hvec3 s = hvec3(textureLodOffset(source_color, SCENE_UV(uv), 0.0, ivec2(0, 1)).rgb);
-	hvec3 e = hvec3(textureLodOffset(source_color, SCENE_UV(uv), 0.0, ivec2(1, 0)).rgb);
-	hvec3 w = hvec3(textureLodOffset(source_color, SCENE_UV(uv), 0.0, ivec2(-1, 0)).rgb);
+	hvec3 n, s, e, w;
+	if (native_source) {
+		ivec2 p = ivec2(gl_FragCoord.xy);
+		ivec2 last = textureSize(source_color, 0).xy - 1;
+		n = hvec3(texelFetch(source_color, SCENE_TEXEL(ivec2(p.x, max(p.y - 1, 0))), 0).rgb);
+		s = hvec3(texelFetch(source_color, SCENE_TEXEL(ivec2(p.x, min(p.y + 1, last.y))), 0).rgb);
+		e = hvec3(texelFetch(source_color, SCENE_TEXEL(ivec2(min(p.x + 1, last.x), p.y)), 0).rgb);
+		w = hvec3(texelFetch(source_color, SCENE_TEXEL(ivec2(max(p.x - 1, 0), p.y)), 0).rgb);
+	} else {
+		n = hvec3(textureLodOffset(source_color, SCENE_UV(uv), 0.0, ivec2(0, -1)).rgb);
+		s = hvec3(textureLodOffset(source_color, SCENE_UV(uv), 0.0, ivec2(0, 1)).rgb);
+		e = hvec3(textureLodOffset(source_color, SCENE_UV(uv), 0.0, ivec2(1, 0)).rgb);
+		w = hvec3(textureLodOffset(source_color, SCENE_UV(uv), 0.0, ivec2(-1, 0)).rgb);
+	}
 	hvec3 lo = min(min(n, s), min(e, w)), hi = max(max(n, s), max(e, w));
 	// Evaluate both RCAS clipping limits after mapping [0, peak] into
 	// [0, 1). The linear map cancels in the final weighted sum.
@@ -835,7 +852,7 @@ hvec3 add_lens_effects(hvec3 glow, half optical_scale, vec2 uv, hvec3 dirt_rgb, 
 
 hvec3 optical_bloom(vec2 uv) {
 	hvec3 glow = gather_glow(uv);
-	if (use_cinema_optics && cinema.anamorphic_tint_ratio.a > 0.0) {
+	if (use_anamorphic && cinema.anamorphic_tint_ratio.a > 0.0) {
 		if ((params.optics & (1024u | 2048u)) != 0u) {
 			// Anamorphic lobe (+ optional halation) is pre-scaled in quarter-res AFBC optics pass.
 			return glow * half(1.0 - cinema.anamorphic_tint_ratio.a);
@@ -906,6 +923,11 @@ vec3 apply_film_grain(vec3 color) {
 }
 
 void main() {
+#ifdef SUBPASS
+	vec2 uv_interp = (gl_FragCoord.xy - vec2(params.viewport_origin_x, params.viewport_origin_y)) * params.dest_pixel_size;
+#else
+	vec2 uv_interp = gl_FragCoord.xy * params.dest_pixel_size;
+#endif
 	vec2 uv_dist = uv_interp;
 #ifndef SUBPASS
 	if (use_lens_distortion) {
@@ -923,7 +945,9 @@ void main() {
 #endif
 	vec4 color = subpassLoad(input_color);
 #else
-	vec4 color = textureLod(source_color, SCENE_UV(uv_dist), 0.0f);
+	// Bit 12 includes the actual backing texture size check, not just the effective DRS size.
+	bool native_source = !use_lens_distortion && !use_fxaa && (params.optics & 4096u) != 0u;
+	vec4 color = native_source ? texelFetch(source_color, SCENE_TEXEL(ivec2(gl_FragCoord.xy)), 0) : textureLod(source_color, SCENE_UV(uv_dist), 0.0);
 	if ((params.optics & 16u) != 0u) {
 		color.a = 1.0;
 	}
@@ -976,14 +1000,18 @@ void main() {
 		center = hvec3(textureLod(source_color, SCENE_UV(sample_uv), 0.0).rgb);
 	}
 	half raw_center_g = center.g;
-	if (use_rcas) center = rcas(sample_uv, center);
+	if (use_rcas) {
+		center = rcas(sample_uv, center, native_source);
+	}
 	if (use_sep_trans) center = composite_sep_trans(sample_uv, center);
-	if (use_cinema_optics && cinema.lens_optics.x > 0.0) center = spectral_ca(sample_uv, center, raw_center_g);
+	if (use_spectral_ca) {
+		center = spectral_ca(sample_uv, center, raw_center_g);
+	}
 	color.rgb = vec3(center) * (exposure * params.luminance_multiplier);
 
 	// Cache lens dirt map once when shared by wide_glow dirt and lens_flare.
 	bool has_dirt = (params.optics & 4u) != 0u;
-	hvec3 dirt_rgb = (has_dirt && (use_lens_effects || (use_cinema_optics && cinema.halation_flare.z > 0.0)))
+	hvec3 dirt_rgb = (has_dirt && ((use_glow && use_lens_effects) || use_lens_flare))
 			? hvec3(textureLod(glow_map, uv_dist, 0.0).rgb)
 			: hvec3(0.0);
 
@@ -1002,26 +1030,26 @@ void main() {
 			color.rgb = apply_glow(color.rgb, vec3(glow), params.white);
 		}
 	}
-	if (use_cinema_optics) {
-		if ((params.optics & 1024u) != 0u) {
-			// Pre-scaled quarter-res AFBC anamorphic (+ fused halation) additive term.
-			color.rgb += vec3(hvec3(textureLod(anamorphic_tex, SCENE_UV(uv_dist), 0.0).rgb));
+	if (use_anamorphic && (params.optics & 1024u) != 0u) {
+		// Pre-scaled quarter-res AFBC anamorphic (+ fused halation) additive term.
+		color.rgb += vec3(hvec3(textureLod(anamorphic_tex, SCENE_UV(uv_dist), 0.0).rgb));
+	}
+	if (use_halation) {
+		color.rgb += vec3(half(cinema.halation_flare.x) * hvec3(textureLod(halation_tex, SCENE_UV(uv_dist), 0.0).rgb));
+	}
+	if (use_lens_flare) {
+		hvec3 flare = hvec3(textureLod(lens_flare_tex, SCENE_UV(uv_dist), 0.0).rgb);
+		if (has_dirt) {
+			flare *= hvec3(1.0) + half(2.5) * dirt_rgb;
 		}
-		if (cinema.halation_flare.x > 0.0) {
-			color.rgb += vec3(half(cinema.halation_flare.x) * hvec3(textureLod(halation_tex, SCENE_UV(uv_dist), 0.0).rgb));
-		}
-		if (cinema.halation_flare.z > 0.0) {
-			hvec3 flare = hvec3(textureLod(lens_flare_tex, SCENE_UV(uv_dist), 0.0).rgb);
-			if (has_dirt) flare *= hvec3(1.0) + half(2.5) * dirt_rgb;
-			color.rgb += vec3(flare * half(cinema.halation_flare.z));
-		}
+		color.rgb += vec3(flare * half(cinema.halation_flare.z));
 	}
 #endif
 
 	// Tonemap to lower dynamic range.
 
 #ifndef SUBPASS
-	if (use_cinema_optics && cinema.lens_optics.w > 0.0) {
+	if (use_phys_vignette) {
 		half inv_aspect = half(1.0 / max(cinema.halation_flare.w, 1e-4));
 		hvec2 p_sensor = hvec2(2.0 * uv_dist - 1.0) * hvec2(half(1.0), inv_aspect);
 		hvec2 tan_ray = p_sensor * half(cinema.lens_optics.w);

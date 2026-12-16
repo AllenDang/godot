@@ -63,6 +63,7 @@ public:
 	uint64_t cut = 0, last_frame = 0;
 	TemporalUpscaler *adapter = nullptr;
 	Vector<RID> uniforms;
+	bool previous_zero_motion[RendererSceneRender::MAX_RENDER_VIEWS] = {};
 	bool reconstruct = false;
 	bool native = false;
 	ViewportPostFX::Upscaler active_upscaler = ViewportPostFX::AUTO;
@@ -138,7 +139,16 @@ static_assert(sizeof(TemporalPush) <= 128);
 namespace RendererRD {
 class TemporalKernels {
 public:
-	enum Pass { CONVERT, CONVERT_SAVE_DEPTH, NATIVE_CONVERT, RESTORE_EXPOSURE, UPSCALE, TSR, PUBLISH, PUBLISH_DOF, PASS_COUNT };
+	enum Pass { CONVERT,
+		CONVERT_SAVE_DEPTH,
+		NATIVE_CONVERT,
+		RESTORE_EXPOSURE,
+		UPSCALE,
+		TSR,
+		TSR_ZERO_MOTION,
+		PUBLISH,
+		PUBLISH_DOF,
+		PASS_COUNT };
 	MobileTaauShaderRD shader;
 	RID version;
 	PipelineCacheRD pipelines[PASS_COUNT];
@@ -154,7 +164,7 @@ public:
 		auto list = rd->draw_list_begin(fb, RD::DRAW_IGNORE_COLOR_ALL, Vector<Color>(), 1.0f, 0, p_region);
 		rd->draw_list_bind_render_pipeline(list, pipelines[mode].get_render_pipeline(RD::INVALID_ID, rd->framebuffer_get_format(fb), false, 0, p_spec));
 		rd->draw_list_bind_uniform_set(list, set, 0);
-		if (mode != TSR && mode != PUBLISH && mode != PUBLISH_DOF) {
+		if (mode < TSR) {
 			rd->draw_list_set_push_constant(list, &push, sizeof(push));
 		}
 		rd->draw_list_draw(list, false, 1, 3);
@@ -167,9 +177,10 @@ TemporalKernels::TemporalKernels() {
 	force_fragment = OS::get_singleton()->get_environment("ANGE_POSTFX_FORCE_FS") == "1";
 	RD *rd = RD::get_singleton();
 	const String fp16_def = rd->has_feature(RD::SUPPORTS_HALF_FLOAT) ? "#define EXPLICIT_FP16\n" : "";
-	shader.initialize({ "#define CONVERT", "#define CONVERT\n#define SAVE_DEPTH", "#define CONVERT\n#define NATIVE_CONVERT", "#define RESTORE_EXPOSURE", fp16_def, fp16_def + "#define TSR", "#define PUBLISH", "#define PUBLISH\n#define DIAPHRAGM" });
+	shader.initialize({ "#define CONVERT", "#define CONVERT\n#define SAVE_DEPTH", "#define CONVERT\n#define NATIVE_CONVERT", "#define RESTORE_EXPOSURE", fp16_def, fp16_def + "#define TSR", fp16_def + "#define TSR\n#define TSR_ZERO_MOTION", "#define PUBLISH", "#define PUBLISH\n#define DIAPHRAGM" });
 	version = shader.version_create();
-	const int attachments[] = { 3, 4, 3, 1, 1, 2, 1, 1 };
+	constexpr int attachments[] = { 3, 4, 3, 1, 1, 3, 2, 1, 1 };
+	static_assert(std::size(attachments) == PASS_COUNT);
 	for (int i = 0; i < PASS_COUNT; ++i) {
 		pipelines[i].setup(shader.version_get_shader(version, i), RD::RENDER_PRIMITIVE_TRIANGLES, {}, {}, {}, RD::PipelineColorBlendState::create_disabled(attachments[i]), 0);
 	}
@@ -239,17 +250,17 @@ class TSRTemporalAdapter final : public TemporalUpscaler {
 	TemporalKernels &kernels;
 	uint32_t write_index = 0;
 	const StringName history[2] = { SNAME("history_0"), SNAME("history_1") };
-	const StringName depth_vel[2] = { SNAME("prev_depth_vel_0"), SNAME("prev_depth_vel_1") };
+	const StringName motion[2] = { SNAME("prev_motion_0"), SNAME("prev_motion_1") };
+	const StringName depth[2] = { SNAME("prev_depth_0"), SNAME("prev_depth_1") };
 
 public:
 	explicit TSRTemporalAdapter(TemporalKernels &p_kernels) : kernels(p_kernels) {}
 	bool configure(RenderSceneBuffersRD &rb, const Configuration &cfg) override {
-		// Store geometry alongside history at the same unjittered sample locations.
-		// Keep COLOR_ATTACHMENT_BIT + SAMPLING_BIT (no STORAGE_BIT) so mobile TBDR GPUs (Adreno UBWC /
-		// Mali AFBC / Apple lossless) keep hardware framebuffer compression active for both RGBA16F outputs.
+		// Preserve all three FP16 components. Quantizing either depth or motion can
+		// flip the disocclusion test. Separate motion so static frames only store depth.
 		for (int i = 0; i < 2; ++i) {
 			attachment(&rb, history[i], RD::DATA_FORMAT_R16G16B16A16_SFLOAT, cfg.target_size);
-			attachment(&rb, depth_vel[i], RD::DATA_FORMAT_R16G16B16A16_SFLOAT, cfg.target_size);
+			attachment(&rb, depth[i], RD::DATA_FORMAT_R16_SFLOAT, cfg.target_size);
 		}
 		return true;
 	}
@@ -258,16 +269,35 @@ public:
 			write_index ^= 1;
 		}
 		auto slice = [&](const StringName &name) { return rb.get_texture_slice(RB_SCOPE_TEMPORAL, name, f.eye, 0); };
-		RID shader = kernels.shader.version_get_shader(kernels.version, TemporalKernels::TSR);
-		RID fb = FramebufferCacheRD::get_singleton()->get_cache(slice(history[write_index]), slice(depth_vel[write_index]));
+		const bool static_velocity = rb.is_velocity_static_cleared() || f.static_motion;
+		const bool zero_motion = f.camera_stationary && static_velocity;
+		const auto pass = zero_motion ? TemporalKernels::TSR_ZERO_MOTION : TemporalKernels::TSR;
+		RID shader = kernels.shader.version_get_shader(kernels.version, pass);
+		auto *fbs = FramebufferCacheRD::get_singleton();
+		RID fb;
+		if (zero_motion) {
+			fb = fbs->get_cache(slice(history[write_index]), slice(depth[write_index]));
+		} else {
+			// Allocate a motion plane only on its first write. A stationary view
+			// can leave the second plane unallocated after the initial reset.
+			attachment(&rb, motion[write_index], RD::DATA_FORMAT_R32_UINT, rb.get_target_size());
+			fb = fbs->get_cache(slice(history[write_index]), slice(depth[write_index]), slice(motion[write_index]));
+		}
+		// Reset and implicit-zero histories never fetch the placeholder.
+		const StringName &prev_motion = motion[write_index ^ 1];
+		RID motion_input = rb.has_texture(RB_SCOPE_TEMPORAL, prev_motion) ? slice(prev_motion) : TextureStorage::get_singleton()->texture_rd_get_default(TextureStorage::DEFAULT_RD_TEXTURE_2D_UINT);
 		RID set = UniformSetCacheRD::get_singleton()->get_cache(shader, 0,
 				RD::Uniform(RD::UNIFORM_TYPE_UNIFORM_BUFFER, 0, f.reconstruction_uniforms),
 				sample(1, f.color), sample(2, f.depth), sample(3, f.velocity), sample(4, f.reactive, true),
 				sample(5, f.normal_roughness.is_valid() ? f.normal_roughness : f.color),
-				sample(6, slice(depth_vel[write_index ^ 1])), sample(7, slice(history[write_index ^ 1]), true),
-				sample(8, f.previous_exposure));
-		const uint32_t tsr_spec = (rb.get_effective_internal_size() == rb.get_target_size()) ? 1u : 0u;
-		kernels.draw(TemporalKernels::TSR, fb, set, {}, "TAAU v5 TSR FP16", Rect2i(), tsr_spec);
+				sample(6, motion_input), sample(7, slice(history[write_index ^ 1]), true),
+				sample(8, f.previous_exposure), sample(9, slice(depth[write_index ^ 1])));
+		// Bit 6 forces PipelineCacheRD to supply all lower bools, including false values.
+		const uint32_t tsr_spec = uint32_t(rb.get_effective_internal_size() == rb.get_target_size()) |
+				(uint32_t(static_velocity) << 1) | (uint32_t(rb.is_reactive_mask_empty()) << 2) |
+				(uint32_t(f.camera_stationary) << 3) | (uint32_t(f.normal_roughness.is_valid()) << 4) |
+				(uint32_t(f.simple_persp) << 5) | (1u << 6);
+		kernels.draw(pass, fb, set, {}, "TAAU v5 TSR FP16", Rect2i(), tsr_spec);
 		return history[write_index];
 	}
 };
@@ -437,7 +467,8 @@ void MobileTAAU::process(const Ref<RenderSceneBuffersRD> &rb, const RenderSceneD
 		// Free adapter-owned temporal textures so switching between raster TSR/FS and
 		// compute SGSR2/FSR2/ASR at the same resolution recreates textures with matching usage/format.
 		// Preserve reactive, coverage_msaa, and unity which are shared with main pass / histogram.
-		for (const StringName &name : { SNAME("history_0"), SNAME("history_1"), SNAME("prev_depth_vel_0"), SNAME("prev_depth_vel_1"),
+		for (const StringName &name : { SNAME("history_0"), SNAME("history_1"), SNAME("prev_motion_0"), SNAME("prev_motion_1"),
+					 SNAME("prev_depth_0"), SNAME("prev_depth_1"),
 					 SNAME("motion"), SNAME("motion_depth_0"), SNAME("motion_depth_1"), SNAME("mean"), SNAME("sigma"),
 					 SNAME("depth_0"), SNAME("depth_1"), SNAME("resolved"), SNAME("ycocg"), SNAME("activation"),
 					 SNAME("asr_ycocg"), SNAME("asr_motion"), SNAME("luma_depth_0"), SNAME("luma_depth_1"),
@@ -560,8 +591,8 @@ void MobileTAAU::process(const Ref<RenderSceneBuffersRD> &rb, const RenderSceneD
 				}
 				return true;
 			};
-			const bool simple_persp = !f.orthogonal && is_simple_persp(inv_curr) && is_simple_persp(inv_prev);
-			const bool camera_stationary = !reset && scene.cam_transform == scene.prev_cam_transform && proj_equal(curr, prev);
+			f.simple_persp = !f.orthogonal && is_simple_persp(inv_curr) && is_simple_persp(inv_prev);
+			f.camera_stationary = !reset && scene.cam_transform == scene.prev_cam_transform && proj_equal(curr, prev);
 			for (int axis = 0; axis < 2; ++axis) {
 				u.target[axis] = dst[axis];
 				u.inverse_target[axis] = 1.0f / dst[axis];
@@ -572,7 +603,10 @@ void MobileTAAU::process(const Ref<RenderSceneBuffersRD> &rb, const RenderSceneD
 			u.reset = reset;
 			u.multiview = views > 1;
 			u.static_motion = f.static_motion;
-			u.has_normals = (f.normal_roughness.is_valid() ? 1u : 0u) | (simple_persp ? 2u : 0u) | (camera_stationary ? 4u : 0u);
+			u.has_normals = (f.normal_roughness.is_valid() ? 1u : 0u) | (f.simple_persp ? 2u : 0u) |
+					(f.camera_stationary ? 4u : 0u) | (!reset && view->previous_zero_motion[eye] ? 8u : 0u);
+			// A moving frame can follow an implicit-zero history, or vice versa.
+			view->previous_zero_motion[eye] = f.camera_stationary && (f.static_motion || rb->is_velocity_static_cleared());
 			u.sharpness = fx.sharpness;
 			u.orthogonal = f.orthogonal;
 			u.inv_internal_size[0] = 1.0f / float(MAX(max_src.x, 1));

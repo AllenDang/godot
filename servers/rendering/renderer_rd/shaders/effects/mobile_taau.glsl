@@ -1,16 +1,14 @@
 #[vertex]
 #version 450
 #VERSION_DEFINES
-layout(location=0) out vec2 uv;
 void main() {
-	uv=vec2((gl_VertexIndex<<1)&2,gl_VertexIndex&2);
-	gl_Position=vec4(2.0*uv-1.0,0,1);
+	vec2 uv = vec2((gl_VertexIndex << 1) & 2, gl_VertexIndex & 2);
+	gl_Position = vec4(2.0 * uv - 1.0, 0, 1);
 }
 #[fragment]
 #version 450
 #VERSION_DEFINES
 #include "../half_inc.glsl"
-layout(location=0) in vec2 uv;
 #if defined(TSR) || defined(PUBLISH)
 #ifdef TSR
 #define TEMPORAL_INPUT
@@ -20,8 +18,18 @@ layout(location=0) in vec2 uv;
 layout(location = 0) out vec4 resolved;
 #ifdef TSR
 layout(constant_id = 0) const bool opt_native_1x = false;
-layout(set = 0, binding = 6) uniform sampler2D prev_depth_vel;
-layout(location = 1) out vec4 depth_vel;
+layout(constant_id = 1) const bool opt_static_velocity = false;
+layout(constant_id = 2) const bool opt_empty_reactive = false;
+layout(constant_id = 3) const bool opt_cam_stationary = false;
+layout(constant_id = 4) const bool opt_has_normals = false;
+layout(constant_id = 5) const bool opt_simple_persp = false;
+layout(constant_id = 6) const bool opt_specialized = false;
+layout(set = 0, binding = 6) uniform usampler2D prev_motion;
+layout(set = 0, binding = 9) uniform sampler2D prev_depth;
+layout(location = 1) out float history_depth;
+#ifndef TSR_ZERO_MOTION
+layout(location = 2) out uint history_motion;
+#endif
 
 // Sub-pixel thin-feature ridge detector using only 5 scalar luminances (eliminates 27-VGPR y_taps[9] spill).
 half thin_feature_lock_luma(half lm, half ll, half lr, half lu, half ld) {
@@ -46,6 +54,7 @@ hvec3 unpack_oct_normal_h(hvec2 f) {
 }
 
 void main() {
+	vec2 uv = gl_FragCoord.xy * params.inv_target_size;
 	ivec2 size = ivec2(params.render_size);
 	ivec2 max_src = size - 1;
 	highp vec2 q = uv * params.render_size - params.jitter;
@@ -211,8 +220,8 @@ void main() {
 	half thin_ridge = thin_feature_lock_luma(y_center.x, lum_l, lum_r, lum_u, lum_d);
 
 	// Reconstruct dilated geometry & motion from the already-found closest Reversed-Z tap.
-	bool simple_persp = (params.has_normals & 2u) != 0u;
-	bool cam_stationary = (params.has_normals & 4u) != 0u;
+	bool simple_persp = opt_specialized ? opt_simple_persp : (params.has_normals & 2u) != 0u;
+	bool cam_stationary = opt_specialized ? opt_cam_stationary : (params.has_normals & 4u) != 0u;
 	vec2 closest_uv = (vec2(closest) + 0.5 + params.jitter) / params.render_size;
 	vec4 clip = vec4(2.0 * closest_uv - 1.0, closest_z, 1.0);
 	float view_z, view_w;
@@ -242,26 +251,34 @@ void main() {
 		g_expected_z = prev.w > 0.0 ? clamp(finite_value(-old_vz / max(old_vw, 1e-8)), 0.0, 65000.0) : -1.0;
 	}
 
-	vec2 v = texelFetch(velocity, closest, 0).rg;
-	if (params.static_motion != 0u || all(equal(v, vec2(-1.0))) || any(isnan(v)) || any(isinf(v))) {
+	bool static_velocity = opt_specialized ? opt_static_velocity : params.static_motion != 0u;
+	vec2 v = static_velocity ? vec2(-1.0) : texelFetch(velocity, closest, 0).rg;
+	if (static_velocity || all(equal(v, vec2(-1.0))) || any(isnan(v)) || any(isinf(v))) {
 		v = cam_stationary ? vec2(0.0) : (prev.xy / max(prev.w, 1e-8) * 0.5 + 0.5 - closest_uv);
 	} else if (params.multiview != 0u) {
 		v *= vec2(-0.5, 0.5);
 	}
 	vec2 g_motion = clamp(vec2(finite_value(v.x), finite_value(v.y)), vec2(-2.0), vec2(2.0));
-	depth_vel = vec4(g_linear_z, g_motion, float(mu.x));
+	history_depth = g_linear_z;
+#ifndef TSR_ZERO_MOTION
+	history_motion = packHalf2x16(g_motion);
+#endif
 
 	highp vec2 old_uv = uv + g_motion;
-	// reactive is R8G8_UNORM (always finite in [0, 1]) and allocated at internal_size.
-	vec2 reactive_uv = clamp(q, vec2(0.5), params.render_size - 0.5) * inv_tex;
-	hvec2 rm_raw = hvec2(textureLod(reactive, reactive_uv, 0.0).rg);
-	half coverage = rm_raw.r;
-	half shading_change = rm_raw.g;
+	half coverage = half(0.0);
+	half shading_change = half(0.0);
+	if (!opt_empty_reactive) {
+		// The effective image may only occupy the top-left of the reactive mask.
+		vec2 reactive_uv = clamp(q, vec2(0.5), params.render_size - 0.5) * inv_tex;
+		hvec2 rm_raw = hvec2(textureLod(reactive, reactive_uv, 0.0).rg);
+		coverage = rm_raw.r;
+		shading_change = rm_raw.g;
+	}
 
 	half g_guard = half(1.0);
 	half g_roughness = half(0.5);
 	half mat_thin = half(0.0);
-	if ((params.has_normals & 1u) != 0u) {
+	if (opt_specialized ? opt_has_normals : (params.has_normals & 1u) != 0u) {
 		hvec4 nr_closest = hvec4(texelFetch(normal_roughness, closest, 0));
 		hvec3 n_cl = hvec3(0.0, 0.0, 1.0);
 		if (nr_closest.a > half(0.0)) {
@@ -310,9 +327,18 @@ void main() {
 
 	half confidence = half(0.0);
 	if (params.reset == 0u && inside(old_uv) && g_expected_z >= 0.0 && coverage <= half(0.85)) {
-		vec3 old = textureLod(prev_depth_vel, old_uv, 0.0).xyz;
-		float error = abs(g_expected_z - old.x) / max(g_expected_z, 0.01);
-		float divergence = length((g_motion - old.yz) * params.target_size);
+#ifdef TSR_ZERO_MOTION
+		ivec2 old_ip = ivec2(gl_FragCoord.xy);
+#else
+		ivec2 old_ip = clamp(ivec2(floor(old_uv * params.target_size)), ivec2(0), ivec2(params.target_size) - 1);
+#endif
+		float old_z = texelFetch(prev_depth, old_ip, 0).r;
+		vec2 old_motion = vec2(0.0);
+		if ((params.has_normals & 8u) == 0u) {
+			old_motion = unpackHalf2x16(texelFetch(prev_motion, old_ip, 0).r);
+		}
+		float error = abs(g_expected_z - old_z) / max(g_expected_z, 0.01);
+		float divergence = length((g_motion - old_motion) * params.target_size);
 		if (error <= 0.035 + 0.08 * (1.0 - float(g_guard)) + 0.04 * float(mat_thin) && divergence <= 2.5) {
 			confidence = (half(1.0) - half(0.85) * coverage) * (half(1.0) - half(0.55) * shading_change);
 		}
@@ -370,6 +396,7 @@ vec3 load_color(ivec2 p, ivec2 max_p) {
 }
 
 void main() {
+	vec2 uv = gl_FragCoord.xy * params.inv_target_size;
 	ivec2 p = ivec2(gl_FragCoord.xy);
 	ivec2 max_p = textureSize(history_color, 0) - 1;
 	vec2 q_px = clamp(uv * params.render_size - params.jitter, vec2(0.5), params.render_size - 0.5);
@@ -421,7 +448,7 @@ layout(set=0,binding=0) uniform sampler2D radiance;
 layout(set=0,binding=3) uniform sampler2D shading_exposure;
 layout(location=0) out vec4 resolved;
 void main() {
-	resolved = texelFetch(radiance, ivec2(uv * params.target_size), 0);
+	resolved = texelFetch(radiance, ivec2(gl_FragCoord.xy), 0);
 	resolved.rgb = finite_hdr(resolved.rgb * texelFetch(shading_exposure, ivec2(0), 0).r);
 }
 #elif defined(CONVERT)
@@ -508,6 +535,7 @@ layout(location=0) out vec4 resolved;
 #include "temporal_catmull_rom_inc.glsl"
 #ifndef TSR
 void main() {
+	vec2 uv = gl_FragCoord.xy * params.inv_target_size;
 	vec2 rsize=vec2(params.render_size_packed & 0xffffu, params.render_size_packed >> 16u);
 	vec2 coord=clamp(uv*rsize+params.jitter,vec2(0.5),rsize-0.5)/vec2(textureSize(color,0));
 	resolved=textureLod(color,coord,0.0);

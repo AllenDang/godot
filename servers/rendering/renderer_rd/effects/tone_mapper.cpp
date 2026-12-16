@@ -229,6 +229,24 @@ void ToneMapper::tonemapper(RID p_source_color, RID p_dst_framebuffer, const Ton
 	RD::get_singleton()->draw_list_end();
 }
 
+uint32_t ToneMapper::_mobile_specialization(const TonemapSettings &p_settings) {
+	// Mobile curves after ACES share the AgX fallback when no combined LUT is bound.
+	static_assert(RSE::ENV_TONE_MAPPER_LINEAR == 0 && RSE::ENV_TONE_MAPPER_REINHARD == 1 && RSE::ENV_TONE_MAPPER_FILMIC == 2 && RSE::ENV_TONE_MAPPER_ACES == 3 && RSE::ENV_TONE_MAPPER_AGX == 4);
+	static_assert(RSE::ENV_GLOW_BLEND_MODE_ADDITIVE == 0 && RSE::ENV_GLOW_BLEND_MODE_SCREEN == 1 && RSE::ENV_GLOW_BLEND_MODE_SOFTLIGHT == 2 && RSE::ENV_GLOW_BLEND_MODE_REPLACE == 3 && RSE::ENV_GLOW_BLEND_MODE_MIX == 4);
+	const uint32_t tone_mode = MIN(uint32_t(p_settings.tonemap_mode), uint32_t(RSE::ENV_TONE_MAPPER_AGX));
+	const uint32_t glow_mode = p_settings.use_glow ? uint32_t(p_settings.glow_mode) : 0u;
+	uint32_t spec_constant = TONEMAP_MOBILE_ADRENO_BUG | (tone_mode << 8) | (glow_mode << 11);
+	spec_constant |= p_settings.use_bcs ? TONEMAP_MOBILE_FLAG_USE_BCS : 0;
+	spec_constant |= p_settings.use_color_correction ? TONEMAP_MOBILE_FLAG_USE_COLOR_CORRECTION : 0;
+	spec_constant |= p_settings.debanding_mode == TonemapSettings::DEBANDING_MODE_8_BIT ? TONEMAP_MOBILE_FLAG_USE_8_BIT_DEBANDING : 0;
+	spec_constant |= p_settings.debanding_mode == TonemapSettings::DEBANDING_MODE_10_BIT ? TONEMAP_MOBILE_FLAG_USE_10_BIT_DEBANDING : 0;
+	spec_constant |= p_settings.convert_to_srgb ? TONEMAP_MOBILE_FLAG_CONVERT_TO_SRGB : 0;
+	const uint32_t lut_interp = p_settings.get_lut_flags() & 3u;
+	spec_constant |= lut_interp != 0u ? TONEMAP_MOBILE_FLAG_USE_COMBINED_LUT : 0;
+	spec_constant |= lut_interp == 2u ? TONEMAP_MOBILE_FLAG_USE_TETRAHEDRAL_LUT : 0;
+	return spec_constant;
+}
+
 void ToneMapper::tonemapper_mobile(RID p_source_color, RID p_dst_framebuffer, const TonemapSettings &p_settings) {
 	ERR_FAIL_COND_MSG(!using_mobile_version, "Can't use the mobile version of the tonemapper with the clustered renderer.");
 	UniformSetCacheRD *uniform_set_cache = UniformSetCacheRD::get_singleton();
@@ -281,52 +299,46 @@ void ToneMapper::tonemapper_mobile(RID p_source_color, RID p_dst_framebuffer, co
 	tonemap_mobile.push_constant.tonemapper_params[2] = p_settings.tonemapper_params[2];
 	tonemap_mobile.push_constant.tonemapper_params[3] = p_settings.tonemapper_params[3];
 
-	uint32_t spec_constant = TONEMAP_MOBILE_ADRENO_BUG;
-	spec_constant |= p_settings.use_bcs ? TONEMAP_MOBILE_FLAG_USE_BCS : 0;
+	uint32_t spec_constant = _mobile_specialization(p_settings);
 	spec_constant |= p_settings.use_glow ? TONEMAP_MOBILE_FLAG_USE_GLOW : 0;
 	spec_constant |= p_settings.glow_map_strength > 0.01 ? TONEMAP_MOBILE_FLAG_USE_GLOW_MAP : 0;
-	spec_constant |= p_settings.use_color_correction ? TONEMAP_MOBILE_FLAG_USE_COLOR_CORRECTION : 0;
 	spec_constant |= p_settings.use_fxaa ? TONEMAP_MOBILE_FLAG_USE_FXAA : 0;
-	spec_constant |= p_settings.debanding_mode == TonemapSettings::DEBANDING_MODE_8_BIT ? TONEMAP_MOBILE_FLAG_USE_8_BIT_DEBANDING : 0;
-	spec_constant |= p_settings.debanding_mode == TonemapSettings::DEBANDING_MODE_10_BIT ? TONEMAP_MOBILE_FLAG_USE_10_BIT_DEBANDING : 0;
-	spec_constant |= p_settings.convert_to_srgb ? TONEMAP_MOBILE_FLAG_CONVERT_TO_SRGB : 0;
-	spec_constant |= p_settings.tonemap_mode == RSE::ENV_TONE_MAPPER_LINEAR ? TONEMAP_MOBILE_FLAG_TONEMAPPER_LINEAR : 0;
-	spec_constant |= p_settings.tonemap_mode == RSE::ENV_TONE_MAPPER_REINHARD ? TONEMAP_MOBILE_FLAG_TONEMAPPER_REINHARD : 0;
-	spec_constant |= p_settings.tonemap_mode == RSE::ENV_TONE_MAPPER_FILMIC ? TONEMAP_MOBILE_FLAG_TONEMAPPER_FILMIC : 0;
-	spec_constant |= p_settings.tonemap_mode == RSE::ENV_TONE_MAPPER_ACES ? TONEMAP_MOBILE_FLAG_TONEMAPPER_ACES : 0;
-	spec_constant |= p_settings.tonemap_mode == RSE::ENV_TONE_MAPPER_AGX ? TONEMAP_MOBILE_FLAG_TONEMAPPER_AGX : 0;
-	const uint32_t subpass_lut_interp = tonemap_mobile.push_constant.lut_interpolation & 3u;
-	spec_constant |= subpass_lut_interp != 0u ? TONEMAP_MOBILE_FLAG_USE_COMBINED_LUT : 0;
-	spec_constant |= subpass_lut_interp == 2u ? TONEMAP_MOBILE_FLAG_USE_TETRAHEDRAL_LUT : 0;
-	spec_constant |= p_settings.glow_mode == RSE::ENV_GLOW_BLEND_MODE_ADDITIVE ? TONEMAP_MOBILE_FLAG_GLOW_MODE_ADD : 0;
-	spec_constant |= p_settings.glow_mode == RSE::ENV_GLOW_BLEND_MODE_SCREEN ? TONEMAP_MOBILE_FLAG_GLOW_MODE_SCREEN : 0;
-	spec_constant |= p_settings.glow_mode == RSE::ENV_GLOW_BLEND_MODE_SOFTLIGHT ? TONEMAP_MOBILE_FLAG_GLOW_MODE_SOFTLIGHT : 0;
-	spec_constant |= p_settings.glow_mode == RSE::ENV_GLOW_BLEND_MODE_REPLACE ? TONEMAP_MOBILE_FLAG_GLOW_MODE_REPLACE : 0;
-	spec_constant |= p_settings.glow_mode == RSE::ENV_GLOW_BLEND_MODE_MIX ? TONEMAP_MOBILE_FLAG_GLOW_MODE_MIX : 0;
 	spec_constant |= p_settings.sharpen > 0.0f ? TONEMAP_MOBILE_FLAG_USE_RCAS : 0;
 	spec_constant |= p_settings.mean.is_valid() ? TONEMAP_MOBILE_FLAG_USE_PHYSICAL_GLOW : 0;
 	spec_constant |= p_settings.local_grid[0].is_valid() ? TONEMAP_MOBILE_FLAG_USE_LOCAL_EXPOSURE : 0;
 	spec_constant |= p_settings.lens_dirt ? TONEMAP_MOBILE_FLAG_USE_LENS_EFFECTS : 0;
 	spec_constant |= ((p_settings.texture_size.x & 3) == 0 && (p_settings.texture_size.y & 3) == 0) ? TONEMAP_MOBILE_FLAG_USE_EVEN_GLOW_EXTENT : 0;
 
-	const bool use_cinema = p_settings.needs_optical_textures() || p_settings.chromatic_aberration > 0 || Math::abs(p_settings.lens_distortion) > 1e-6f || p_settings.film_grain_intensity > 0 || p_settings.vignette_physical;
+	const bool use_anamorphic = p_settings.anamorphic_ratio > 0.0f || p_settings.anamorphic_premultiplied || p_settings.anamorphic_folded_into_flare;
+	const bool use_phys_vignette = p_settings.vignette_physical && p_settings.vignette_tan_half_fov > 0.0f;
+	const bool use_distortion = Math::abs(p_settings.lens_distortion) > 1e-6f;
+	const uint32_t cinema_flags = (p_settings.chromatic_aberration > 0.0f ? TONEMAP_MOBILE_FLAG_USE_SPECTRAL_CA : 0) |
+			(use_anamorphic ? TONEMAP_MOBILE_FLAG_USE_ANAMORPHIC : 0) |
+			(p_settings.halation > 0.0f ? TONEMAP_MOBILE_FLAG_USE_HALATION : 0) |
+			(p_settings.lens_flare_intensity > 0.0f ? TONEMAP_MOBILE_FLAG_USE_LENS_FLARE : 0) |
+			(use_phys_vignette ? TONEMAP_MOBILE_FLAG_USE_PHYS_VIGNETTE : 0) |
+			(p_settings.film_grain_intensity > 0.0f ? TONEMAP_MOBILE_FLAG_USE_FILM_GRAIN : 0) |
+			(use_distortion ? TONEMAP_MOBILE_FLAG_USE_LENS_DISTORTION : 0);
+	spec_constant |= cinema_flags;
+
+	// DRS can leave the source or CoC in a larger allocation. Check the actual
+	// sampled extent once per draw before replacing normalized, filtered reads.
+	const bool use_coc = p_settings.sharpen > 0.0f && p_settings.dof_coc_tex.is_valid();
+	const bool native_source = !p_settings.use_fxaa && !use_distortion && p_settings.texture_size == p_settings.dest_texture_size &&
+			RD::get_singleton()->texture_size(p_source_color) == p_settings.dest_texture_size;
+	const bool native_coc = native_source && use_coc &&
+			(p_settings.sep_trans_internal_size == Size2i() || p_settings.sep_trans_internal_size == p_settings.dest_texture_size) &&
+			RD::get_singleton()->texture_size(p_settings.dof_coc_tex) == p_settings.dest_texture_size;
+	tonemap_mobile.push_constant.optics |= (uint32_t(native_source) << 12) | (uint32_t(native_coc) << 13);
+
 	const bool use_sep_trans = p_settings.use_sep_trans && p_settings.sep_trans_color.is_valid() && p_settings.sep_trans_modulate.is_valid() && p_settings.sep_trans_depth.is_valid();
-	if (use_cinema) {
-		spec_constant |= TONEMAP_MOBILE_FLAG_USE_CINEMA_OPTICS;
-		if (p_settings.film_grain_intensity > 0.0f) {
-			spec_constant |= TONEMAP_MOBILE_FLAG_USE_FILM_GRAIN;
-		}
-		if (Math::abs(p_settings.lens_distortion) > 1e-6f) {
-			spec_constant |= TONEMAP_MOBILE_FLAG_USE_LENS_DISTORTION;
-		}
-	}
 	if (use_sep_trans) {
 		spec_constant |= TONEMAP_MOBILE_FLAG_USE_SEP_TRANS;
 		if (p_settings.sep_trans_upscaled) {
 			spec_constant |= TONEMAP_MOBILE_FLAG_USE_SEP_TRANS_UPSCALED;
 		}
 	}
-	if (use_cinema || use_sep_trans) {
+	if (cinema_flags != 0 || use_sep_trans || (use_coc && !native_coc)) {
 		const float aspect = float(p_settings.texture_size.x) / MAX(float(p_settings.texture_size.y), 1.0f);
 		const float r2_corner = 0.25f * (aspect * aspect + 1.0f);
 		const float k1 = p_settings.lens_distortion;
@@ -426,6 +438,11 @@ void ToneMapper::tonemapper_subpass(RD::DrawListID p_subpass_draw_list, RID p_so
 
 	tonemap_mobile.push_constant.src_pixel_size[0] = 1.0 / p_settings.texture_size.x;
 	tonemap_mobile.push_constant.src_pixel_size[1] = 1.0 / p_settings.texture_size.y;
+	const Size2i dest_size = p_settings.dest_texture_size.x > 0 && p_settings.dest_texture_size.y > 0 ? p_settings.dest_texture_size : p_settings.texture_size;
+	tonemap_mobile.push_constant.dest_pixel_size[0] = 1.0 / dest_size.x;
+	tonemap_mobile.push_constant.dest_pixel_size[1] = 1.0 / dest_size.y;
+	tonemap_mobile.push_constant.viewport_origin_x = p_settings.viewport_origin.x;
+	tonemap_mobile.push_constant.viewport_origin_y = p_settings.viewport_origin.y;
 	tonemap_mobile.push_constant.glow_intensity = p_settings.glow_intensity;
 	tonemap_mobile.push_constant.glow_map_strength = p_settings.glow_map_strength;
 
@@ -445,28 +462,7 @@ void ToneMapper::tonemapper_subpass(RD::DrawListID p_subpass_draw_list, RID p_so
 	tonemap_mobile.push_constant.tonemapper_params[2] = p_settings.tonemapper_params[2];
 	tonemap_mobile.push_constant.tonemapper_params[3] = p_settings.tonemapper_params[3];
 
-	uint32_t spec_constant = TONEMAP_MOBILE_ADRENO_BUG;
-	spec_constant |= p_settings.use_bcs ? TONEMAP_MOBILE_FLAG_USE_BCS : 0;
-	//spec_constant |= p_settings.use_glow ? TONEMAP_MOBILE_FLAG_USE_GLOW : 0;
-	//spec_constant |= p_settings.glow_map_strength > 0.01 ? TONEMAP_MOBILE_FLAG_USE_GLOW_MAP : 0;
-	spec_constant |= p_settings.use_color_correction ? TONEMAP_MOBILE_FLAG_USE_COLOR_CORRECTION : 0;
-	//spec_constant |= p_settings.use_fxaa ? TONEMAP_MOBILE_FLAG_USE_FXAA : 0;
-	spec_constant |= p_settings.debanding_mode == TonemapSettings::DEBANDING_MODE_8_BIT ? TONEMAP_MOBILE_FLAG_USE_8_BIT_DEBANDING : 0;
-	spec_constant |= p_settings.debanding_mode == TonemapSettings::DEBANDING_MODE_10_BIT ? TONEMAP_MOBILE_FLAG_USE_10_BIT_DEBANDING : 0;
-	spec_constant |= p_settings.convert_to_srgb ? TONEMAP_MOBILE_FLAG_CONVERT_TO_SRGB : 0;
-	spec_constant |= p_settings.tonemap_mode == RSE::ENV_TONE_MAPPER_LINEAR ? TONEMAP_MOBILE_FLAG_TONEMAPPER_LINEAR : 0;
-	spec_constant |= p_settings.tonemap_mode == RSE::ENV_TONE_MAPPER_REINHARD ? TONEMAP_MOBILE_FLAG_TONEMAPPER_REINHARD : 0;
-	spec_constant |= p_settings.tonemap_mode == RSE::ENV_TONE_MAPPER_FILMIC ? TONEMAP_MOBILE_FLAG_TONEMAPPER_FILMIC : 0;
-	spec_constant |= p_settings.tonemap_mode == RSE::ENV_TONE_MAPPER_ACES ? TONEMAP_MOBILE_FLAG_TONEMAPPER_ACES : 0;
-	spec_constant |= p_settings.tonemap_mode == RSE::ENV_TONE_MAPPER_AGX ? TONEMAP_MOBILE_FLAG_TONEMAPPER_AGX : 0;
-	const uint32_t subpass_lut_interp = tonemap_mobile.push_constant.lut_interpolation & 3u;
-	spec_constant |= subpass_lut_interp != 0u ? TONEMAP_MOBILE_FLAG_USE_COMBINED_LUT : 0;
-	spec_constant |= subpass_lut_interp == 2u ? TONEMAP_MOBILE_FLAG_USE_TETRAHEDRAL_LUT : 0;
-	//spec_constant |= p_settings.glow_mode == RSE::ENV_GLOW_BLEND_MODE_ADDITIVE ? TONEMAP_MOBILE_FLAG_GLOW_MODE_ADD : 0;
-	//spec_constant |= p_settings.glow_mode == RSE::ENV_GLOW_BLEND_MODE_SCREEN ? TONEMAP_MOBILE_FLAG_GLOW_MODE_SCREEN : 0;
-	//spec_constant |= p_settings.glow_mode == RSE::ENV_GLOW_BLEND_MODE_SOFTLIGHT ? TONEMAP_MOBILE_FLAG_GLOW_MODE_SOFTLIGHT : 0;
-	//spec_constant |= p_settings.glow_mode == RSE::ENV_GLOW_BLEND_MODE_REPLACE ? TONEMAP_MOBILE_FLAG_GLOW_MODE_REPLACE : 0;
-	//spec_constant |= p_settings.glow_mode == RSE::ENV_GLOW_BLEND_MODE_MIX ? TONEMAP_MOBILE_FLAG_GLOW_MODE_MIX : 0;
+	const uint32_t spec_constant = _mobile_specialization(p_settings);
 
 	int mode = p_settings.use_1d_color_correction ? TONEMAP_MOBILE_MODE_SUBPASS_1D_LUT : TONEMAP_MOBILE_MODE_SUBPASS;
 	if (p_settings.view_count > 1) {

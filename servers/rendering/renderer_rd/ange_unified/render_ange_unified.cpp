@@ -173,6 +173,7 @@ void RenderAngeUnified::RenderBufferDataAngeUnified::free_data() {
 	allocated_views = 0;
 	prev_frame_valid = false;
 	velocity_static_cleared = false;
+	cleared_reactive_mask = RID();
 	if (sdsm.buffer.is_valid()) {
 		rd->free_rid(sdsm.buffer);
 	}
@@ -256,6 +257,7 @@ void RenderAngeUnified::RenderBufferDataAngeUnified::ensure_allocated(RD::DataFo
 	last_valid_depth_ping = 0;
 	prev_frame_valid = false;
 	velocity_static_cleared = false;
+	cleared_reactive_mask = RID();
 	clear_cached_handles();
 }
 
@@ -1904,7 +1906,12 @@ void RenderAngeUnified::_render_scene(RenderDataRD *p_render_data, const Color &
 		rb_data = rb->get_custom_data(RB_SCOPE_ANGE_UNIFIED);
 	}
 
+	rb->set_velocity_static_cleared(false);
+	rb->set_reactive_mask_empty(false);
 	const bool is_reflection_probe = p_render_data->reflection_probe.is_valid();
+	// DRS can cover the effective image without clearing the entire backing texture.
+	const bool full_region = p_render_data->render_region == Rect2i() || p_render_data->render_region == Rect2i(Point2i(), rb->get_internal_size());
+	const bool cache_clears = full_region && p_render_data->compositor.is_null();
 	const bool is_multiview = rb->get_view_count() > 1;
 	const uint64_t frame = RSG::rasterizer->get_frame_number();
 
@@ -2021,7 +2028,7 @@ void RenderAngeUnified::_render_scene(RenderDataRD *p_render_data, const Color &
 	}
 
 	if (rb_data.is_valid() && motion_vectors_required && !has_override_velocity) {
-		if (!rb->has_velocity_buffer(false)) {
+		if (!cache_clears || !rb->has_velocity_buffer(false)) {
 			rb_data->velocity_static_cleared = false;
 		}
 		rb->ensure_velocity();
@@ -2308,6 +2315,9 @@ void RenderAngeUnified::_render_scene(RenderDataRD *p_render_data, const Color &
 		return _resolve_cached_render_pass_uset(key, bucket, samplers);
 	};
 
+	auto has_translucent_flora = [&]() {
+		return (use_flora_tile_vis || (using_engine_taau && use_msaa && rb->get_flora_subpass_resolve_callback().is_valid())) && rb->has_flora_translucent();
+	};
 	auto draw_transparents = [&](RD::DrawListID p_list, RD::FramebufferFormatID p_format, uint32_t p_subpass, bool p_refresh_back_buffers = false) {
 		if (has_alpha) {
 			RID rp_set = p_refresh_back_buffers
@@ -2320,7 +2330,7 @@ void RenderAngeUnified::_render_scene(RenderDataRD *p_render_data, const Color &
 			params.subpass = p_subpass;
 			_render_list(p_list, p_format, &params, 0, params.element_count);
 		}
-		if ((use_flora_tile_vis || (using_engine_taau && use_msaa && rb->get_flora_subpass_resolve_callback().is_valid())) && rb->has_flora_translucent()) {
+		if (has_translucent_flora()) {
 			// Flora encodes transparent draws as -2 - subpass. A zero list lets the
 			// extension open a pass only if it actually has translucent clusters.
 			if (p_list == 0) {
@@ -2728,7 +2738,13 @@ void RenderAngeUnified::_render_scene(RenderDataRD *p_render_data, const Color &
 		}
 	}
 	if (separate_transparents) {
-		if (using_engine_taau || has_alpha) {
+		// MSAA also resolves scene color and possibly depth here. Never elide that pass.
+		// Key the clear by RID because the temporal context can be recreated independently.
+		const bool empty_reactive = using_engine_taau && !use_msaa && cache_clears &&
+				!has_alpha && !scene_state.has_reactive_opaque && !has_translucent_flora();
+		RID empty_mask = empty_reactive ? RendererRD::MobileTAAU::reactive_mask(rb) : RID();
+		const bool reuse_clear = empty_mask.is_valid() && empty_mask == rb_data->cleared_reactive_mask;
+		if (!reuse_clear && (using_engine_taau || has_alpha)) {
 			RENDER_TIMESTAMP("Unified: Transparents+Reactive");
 			RID fb = using_engine_taau ? RendererRD::MobileTAAU::reactive_framebuffer(rb, resolve_depth) : rb_data->get_single_forward_fb(resolve_depth);
 			RD::DrawListID dl = RD::get_singleton()->draw_list_begin(fb, using_engine_taau ? RD::DRAW_CLEAR_COLOR_1 : RD::DRAW_DEFAULT_ALL, using_engine_taau ? Vector<Color>({ Color(), Color(0, 0, 0, 0) }) : Vector<Color>(), 1.0f, 0, p_render_data->render_region);
@@ -2748,9 +2764,16 @@ void RenderAngeUnified::_render_scene(RenderDataRD *p_render_data, const Color &
 			}
 			draw_transparents(dl, fb_fmt, 0, true);
 			RD::get_singleton()->draw_list_end();
+			if (dl == RD::INVALID_ID) {
+				empty_mask = RID();
+			}
 		} else if (use_flora_tile_vis && rb->has_flora_translucent()) {
 			draw_transparents(0, 0, 0, true);
 		}
+		rb_data->cleared_reactive_mask = empty_mask;
+		rb->set_reactive_mask_empty(empty_mask.is_valid());
+	} else if (!is_reflection_probe) {
+		rb_data->cleared_reactive_mask = RID();
 	}
 
 	if (has_after_dof_alpha) {
@@ -2791,6 +2814,7 @@ void RenderAngeUnified::_render_scene(RenderDataRD *p_render_data, const Color &
 				const bool need_draw = scene_state.has_dynamic_opaque_motion || scene_state.has_dynamic_alpha_motion;
 				const bool need_clear = !flora_populated && (need_draw || !rb_data->velocity_static_cleared);
 				if (need_clear || need_draw) {
+					rb_data->velocity_static_cleared = false;
 					RID mv_fb = rb_data->get_motion_vectors_fb();
 					if (mv_fb.is_valid()) {
 						RENDER_TIMESTAMP("Unified: Motion Vectors");
@@ -2823,12 +2847,10 @@ void RenderAngeUnified::_render_scene(RenderDataRD *p_render_data, const Color &
 								draw_motion(RENDER_LIST_ALPHA_AFTER_DOF, true);
 							}
 							RD::get_singleton()->draw_list_end();
-							rb_data->velocity_static_cleared = false;
 						} else {
-							RD::get_singleton()->draw_list_begin(mv_fb, mv_flags, mv_clear, 0.0f, 0u, p_render_data->render_region);
+							const auto list = RD::get_singleton()->draw_list_begin(mv_fb, mv_flags, mv_clear, 0.0f, 0u, p_render_data->render_region);
 							RD::get_singleton()->draw_list_end();
-							const bool full_region = (p_render_data->render_region == Rect2i()) || (p_render_data->render_region == Rect2i(Point2i(), screen_size));
-							rb_data->velocity_static_cleared = full_region;
+							rb_data->velocity_static_cleared = list != RD::INVALID_ID && cache_clears && !rb->uses_multisample_motion();
 						}
 						RD::get_singleton()->draw_command_end_label();
 					}
@@ -2840,6 +2862,8 @@ void RenderAngeUnified::_render_scene(RenderDataRD *p_render_data, const Color &
 		} else if (rb_data.is_valid()) {
 			rb_data->velocity_static_cleared = false;
 		}
+
+		rb->set_velocity_static_cleared(rb_data->velocity_static_cleared);
 
 		rb_data->last_resolved_color = rb->get_internal_texture();
 		rb_data->screen_history.projection = p_render_data->scene_data->get_cam_projection();

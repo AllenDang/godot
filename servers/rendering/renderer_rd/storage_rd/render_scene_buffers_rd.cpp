@@ -198,6 +198,9 @@ void RenderSceneBuffersRD::set_taau_output(const StringName &p_name) {
 }
 
 void RenderSceneBuffersRD::cleanup() {
+	velocity_static_cleared = false;
+	reactive_mask_empty = false;
+
 	// Free our data buffers (but don't destroy them)
 	for (KeyValue<StringName, Ref<RenderBufferCustomDataRD>> &E : data_buffers) {
 		E.value->free_data();

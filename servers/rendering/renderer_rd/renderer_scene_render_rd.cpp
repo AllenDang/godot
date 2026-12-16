@@ -1371,6 +1371,8 @@ void RendererSceneRenderRD::_post_process_subpass(RID p_source_texture, RID p_fr
 
 	if (combine_lut && can_use_effects) bind_combined_look(rb, p_render_data->environment, p_render_data->scene_data->cam_projection, tonemap);
 	tonemap.texture_size = Vector2i(target_size.x, target_size.y);
+	tonemap.dest_texture_size = p_render_data->render_region.size;
+	tonemap.viewport_origin = p_render_data->render_region.position;
 
 	tonemap.luminance_multiplier = rb->get_luminance_multiplier();
 	tonemap.view_count = rb->get_view_count();

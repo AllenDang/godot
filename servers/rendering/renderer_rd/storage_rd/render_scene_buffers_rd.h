@@ -77,6 +77,8 @@ private:
 	bool back_color_used = false;
 	bool separate_translucency_active = false;
 	bool taau_history_direct = false;
+	bool velocity_static_cleared = false;
+	bool reactive_mask_empty = false;
 
 public:
 	enum TransientGroup {
@@ -439,6 +441,12 @@ public:
 	RID get_directional_shadow_texture() const;
 
 	// Velocity, currently only used by TAA (Clustered) but we'll be using this in other places soon too.
+
+	// Whole-attachment guarantees for this frame. Renderers must opt in after all writers.
+	void set_velocity_static_cleared(bool p_cleared) { velocity_static_cleared = p_cleared; }
+	bool is_velocity_static_cleared() const { return velocity_static_cleared; }
+	void set_reactive_mask_empty(bool p_empty) { reactive_mask_empty = p_empty; }
+	bool is_reactive_mask_empty() const { return reactive_mask_empty; }
 
 	void ensure_velocity();
 	bool uses_multisample_motion() const;

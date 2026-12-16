@@ -28,6 +28,8 @@ public:
 		float near_z, far_z;
 		float fovy = 0.0f, delta_time = 1.0f / 60.0f, sharpness = 0.0f;
 		bool reset, orthogonal, static_motion;
+		bool camera_stationary = false;
+		bool simple_persp = false;
 	};
 	// The adapter owns the target HDR image until reconfigure/release. The
 	// router publishes the returned texture name only after all eyes have resolved.

@@ -87,17 +87,11 @@ private:
 		TONEMAP_MOBILE_FLAG_USE_10_BIT_DEBANDING = (1 << 6),
 		TONEMAP_MOBILE_FLAG_CONVERT_TO_SRGB = (1 << 7),
 
-		TONEMAP_MOBILE_FLAG_TONEMAPPER_LINEAR = (1 << 8),
-		TONEMAP_MOBILE_FLAG_TONEMAPPER_REINHARD = (1 << 9),
-		TONEMAP_MOBILE_FLAG_TONEMAPPER_FILMIC = (1 << 10),
-		TONEMAP_MOBILE_FLAG_TONEMAPPER_ACES = (1 << 11),
-		TONEMAP_MOBILE_FLAG_TONEMAPPER_AGX = (1 << 12),
-
-		TONEMAP_MOBILE_FLAG_GLOW_MODE_ADD = (1 << 13),
-		TONEMAP_MOBILE_FLAG_GLOW_MODE_SCREEN = (1 << 14),
-		TONEMAP_MOBILE_FLAG_GLOW_MODE_SOFTLIGHT = (1 << 15),
-		TONEMAP_MOBILE_FLAG_GLOW_MODE_REPLACE = (1 << 16),
-		TONEMAP_MOBILE_FLAG_GLOW_MODE_MIX = (1 << 17),
+		// Bits 8..10 and 11..13 encode the tone mapper and glow mode.
+		TONEMAP_MOBILE_FLAG_USE_SPECTRAL_CA = (1 << 14),
+		TONEMAP_MOBILE_FLAG_USE_ANAMORPHIC = (1 << 15),
+		TONEMAP_MOBILE_FLAG_USE_HALATION = (1 << 16),
+		TONEMAP_MOBILE_FLAG_USE_LENS_FLARE = (1 << 17),
 		TONEMAP_MOBILE_FLAG_USE_COMBINED_LUT = (1 << 18),
 		TONEMAP_MOBILE_FLAG_USE_TETRAHEDRAL_LUT = (1 << 19),
 		TONEMAP_MOBILE_FLAG_USE_RCAS = (1 << 20),
@@ -105,7 +99,7 @@ private:
 		TONEMAP_MOBILE_FLAG_USE_LOCAL_EXPOSURE = (1 << 22),
 		TONEMAP_MOBILE_FLAG_USE_LENS_EFFECTS = (1 << 23),
 		TONEMAP_MOBILE_FLAG_USE_EVEN_GLOW_EXTENT = (1 << 24),
-		TONEMAP_MOBILE_FLAG_USE_CINEMA_OPTICS = (1 << 25),
+		TONEMAP_MOBILE_FLAG_USE_PHYS_VIGNETTE = (1 << 25),
 		TONEMAP_MOBILE_FLAG_USE_SEP_TRANS = (1 << 26),
 		TONEMAP_MOBILE_FLAG_USE_SEP_TRANS_UPSCALED = (1 << 27),
 		TONEMAP_MOBILE_FLAG_USE_FILM_GRAIN = (1 << 28),
@@ -156,9 +150,9 @@ private:
 		float vignette;
 		uint32_t lut_interpolation;
 		float ray_scale[2];
-		float sharpen, padding, threshold, knee, cap;
+		float sharpen, viewport_origin_x, threshold, knee, cap;
 		uint32_t optics; // 112
-		float local_highlight_contrast, local_shadow_contrast, local_detail_strength, local_pad; // 128
+		float local_highlight_contrast, local_shadow_contrast, local_detail_strength, viewport_origin_y; // 128
 	};
 
 	/* tonemap actually writes to a framebuffer, which is
@@ -282,6 +276,7 @@ public:
 		DebandingMode debanding_mode = DEBANDING_MODE_DISABLED;
 		Vector2i texture_size;
 		Vector2i dest_texture_size;
+		Vector2i viewport_origin; // Subpasses inherit the scene render region.
 		uint32_t view_count = 1;
 		bool bilinear_filtering = true;
 
@@ -292,6 +287,9 @@ public:
 	void tonemapper(RID p_source_color, RID p_dst_framebuffer, const TonemapSettings &p_settings);
 	void tonemapper_mobile(RID p_source_color, RID p_dst_framebuffer, const TonemapSettings &p_settings);
 	void tonemapper_subpass(RD::DrawListID p_subpass_draw_list, RID p_source_color, RD::FramebufferFormatID p_dst_format_id, const TonemapSettings &p_settings);
+
+private:
+	static uint32_t _mobile_specialization(const TonemapSettings &p_settings);
 };
 
 } // namespace RendererRD
