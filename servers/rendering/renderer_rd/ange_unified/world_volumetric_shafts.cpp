@@ -42,10 +42,25 @@ RID WorldVolumetricShafts::create_blue_noise() {
 	return RD::get_singleton()->texture_create(format, RD::TextureView(), Vector<Vector<uint8_t>>({ ranks }));
 }
 
-struct WorldVolumetricShafts::Programs : HalfRes::HalfResAir<WorldVolumetricShaftsShaderRD, LocalFogUpsampleShaderRD, false, 4> {
+namespace {
+constexpr int CLOUD_MODES = 3;
+
+Vector<String> shaft_modes() {
+	Vector<String> modes;
+	for (int cascade = 0; cascade < 2; ++cascade) {
+		const String prefix = cascade ? "#define LFV_C0_ONLY\n" : "";
+		modes.push_back(prefix + "#define LFV_NO_CLOUD\n");
+		modes.push_back(prefix + "#define LFV_CLOUD_MODE_1\n");
+		modes.push_back(prefix + "#define LFV_CLOUD_MODE_2\n");
+	}
+	return modes;
+}
+} // namespace
+
+struct WorldVolumetricShafts::Programs : HalfRes::HalfResAir<WorldVolumetricShaftsShaderRD, LocalFogUpsampleShaderRD, false, 4, 2 * CLOUD_MODES> {
 	RID blue_noise;
 
-	Programs() {
+	Programs() : HalfResAir(shaft_modes()) {
 		blue_noise = create_blue_noise();
 	}
 
@@ -68,10 +83,22 @@ HalfResAirComposite WorldVolumetricShafts::compute(const RenderDataRD *data, Hal
 		decltype(maps.relief) relief;
 		float cloud[4], origin[4], medium[4];
 	} push{};
+	static_assert(sizeof(push) == 96 && offsetof(decltype(push), medium) == 80);
 	push.relief = maps.relief;
 	push.medium[0] = settings.intensity;
 	push.medium[1] = settings.extinction_scale;
 	const RID plate = RenderSceneDataRD::cloud_plate_resources(data->environment, push.cloud, push.origin);
+	const int cloud_mode = push.cloud[2] > 0.0f ? int(push.cloud[0]) : 0;
+	if (cloud_mode == 2) {
+		const RD::TextureFormat format = RD::get_singleton()->texture_get_format(plate);
+		push.medium[2] = 1.0f / float(format.width);
+		push.medium[3] = 1.0f / float(format.height);
+	}
+	// A perspective ray starts at the eye and marches at most 7200 m.
+	// Leave headroom for rounding in the repeated logarithmic step.
+	const bool first_split = data->directional_light_count && !data->scene_data->get_cam_projection().is_orthogonal() &&
+			lights->get_first_directional_split() > 7201.0f;
+	const int variant = cloud_mode + (first_split ? CLOUD_MODES : 0);
 	const RID csm = lights->directional_shadow_get_texture();
 	using Textures = RendererRD::TextureStorage;
 	auto *textures = Textures::get_singleton();
@@ -80,14 +107,17 @@ HalfResAirComposite WorldVolumetricShafts::compute(const RenderDataRD *data, Hal
 	const RID linear = materials->sampler_rd_get_default(RSE::CANVAS_ITEM_TEXTURE_FILTER_LINEAR, RSE::CANVAS_ITEM_TEXTURE_REPEAT_ENABLED);
 	auto bind = [&](RID shader, RID current, RID meta, const RD::Uniform &params, RID nearest) {
 		using HalfRes::sampled;
-		return UniformSetCacheRD::get_singleton()->get_cache(shader, 0,
-				RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 0, current),
-				RD::Uniform(RD::UNIFORM_TYPE_UNIFORM_BUFFER, 1, lights->get_directional_light_buffer()),
-				sampled(2, nearest, csm.is_valid() ? csm : textures->texture_rd_get_default(Textures::DEFAULT_RD_TEXTURE_DEPTH)),
-				sampled(3, linear, plate), sampled(4, mip, maps.terrain.is_valid() ? maps.terrain : empty),
-				sampled(5, mip, maps.horizon.is_valid() ? maps.horizon : empty), sampled(6, nearest, depth),
-				sampled(7, nearest, programs->blue_noise), params, RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 10, meta));
+		auto make_set = [&](const auto &...cloud_binding) {
+			return UniformSetCacheRD::get_singleton()->get_cache(shader, 0,
+					RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 0, current),
+					RD::Uniform(RD::UNIFORM_TYPE_UNIFORM_BUFFER, 1, lights->get_directional_light_buffer()),
+					sampled(2, nearest, csm.is_valid() ? csm : textures->texture_rd_get_default(Textures::DEFAULT_RD_TEXTURE_DEPTH)),
+					cloud_binding..., sampled(4, mip, maps.terrain.is_valid() ? maps.terrain : empty),
+					sampled(5, mip, maps.horizon.is_valid() ? maps.horizon : empty), sampled(6, nearest, depth),
+					sampled(7, nearest, programs->blue_noise), params, RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 10, meta));
+		};
+		return cloud_mode ? make_set(sampled(3, linear, plate)) : make_set();
 	};
 	return programs->compute(data, history, depth, framebuffer, multiplier, frame, SNAME("world_shafts"),
-			"WorldVolumetricShafts/begin", "WorldVolumetricShafts/end", Vector2(), Vector4(), 0, settings.quality, &push, sizeof(push), bind);
+			"WorldVolumetricShafts/begin", "WorldVolumetricShafts/end", Vector2(), Vector4(), 0, settings.quality, &push, sizeof(push), bind, variant);
 }
