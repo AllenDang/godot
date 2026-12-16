@@ -5461,7 +5461,11 @@ void RenderAngeUnified::_update_shader_quality_settings() {
 RenderAngeUnified::RenderAngeUnified() {
 	singleton = this;
 
-	disable_ubershaders = RD::get_singleton()->get_driver_workarounds().disable_ubershaders;
+	// Adreno 740 QCC rejects large unified color and water ubershaders with
+	// VK_ERROR_UNKNOWN. Skip their preloads and wait for specialized PSOs on first use.
+	RD *rd = RD::get_singleton();
+	disable_ubershaders = rd->get_driver_workarounds().disable_ubershaders ||
+			(rd->get_device_api_name() == "Vulkan" && rd->get_device_vendor_name() == "Qualcomm" && rd->get_device_name() == "Adreno (TM) 740");
 	enable_taau = (OS::get_singleton()->get_environment("ANGE_UNIFIED_INTERNAL_TAA") == "1");
 
 	RendererRD::LightStorage::get_singleton()->directional_shadow_atlas_set_size(MAX(int(GLOBAL_GET("rendering/lights_and_shadows/directional_shadow/size")), 2048), false);

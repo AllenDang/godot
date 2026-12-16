@@ -796,8 +796,10 @@ RID RealtimeHybridGI::project_water_shafts(Ref<RenderSceneBuffersRD> rb, RID uni
 	// stays tile-local until lighting, where we truncate the ray at that depth.
 	constexpr int layers = 4;
 	auto volume = [&](const StringName &name) {
-		return rb->create_texture(SNAME("ange_water_volume"), name, RD::DATA_FORMAT_R16G16B16A16_SFLOAT,
+		const RID texture = rb->create_texture(SNAME("ange_water_volume"), name, RD::DATA_FORMAT_R16G16B16A16_SFLOAT,
 				RD::TEXTURE_USAGE_STORAGE_BIT | RD::TEXTURE_USAGE_SAMPLING_BIT, RD::TEXTURE_SAMPLES_1, half, layers);
+		DEV_ASSERT(rb->get_texture_format(SNAME("ange_water_volume"), name).array_layers == 4);
+		return texture;
 	};
 	const RID result = volume(SNAME("shaft_integrals"));
 	const RID scratch = volume(SNAME("shaft_integrals_h"));
@@ -843,7 +845,7 @@ RID RealtimeHybridGI::project_water_shafts(Ref<RenderSceneBuffersRD> rb, RID uni
 		rd->compute_list_bind_compute_pipeline(pass, water_shafts_denoise_pipeline);
 		rd->compute_list_bind_uniform_set(pass, filter_set, 0);
 		rd->compute_list_set_push_constant(pass, axis, sizeof(axis));
-		rd->compute_list_dispatch_threads(pass, half.x, half.y, layers);
+		rd->compute_list_dispatch_threads(pass, half.x, half.y, 1);
 		rd->compute_list_end();
 	};
 	filter(result, scratch, 1, 0);
