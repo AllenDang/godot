@@ -194,9 +194,9 @@ void RealtimeHybridGI::initialize() {
 		probe_pipeline = rd->compute_pipeline_create(probe_shader.version_get_shader(probe_shader_version, 0));
 		probe_params_ubo = rd->uniform_buffer_create(sizeof(GiUpdateParamsCPU));
 
-		pyramid_shader.initialize({ "", "#define DEPTH_ONLY\n", "#define FUSED_2MIP\n", "#define DEPTH_ONLY\n#define FUSED_2MIP\n", "#define FUSED_GUIDE\n" });
+		pyramid_shader.initialize({ "", "#define DEPTH_ONLY\n", "#define FUSED_2MIP\n", "#define DEPTH_ONLY\n#define FUSED_2MIP\n", "#define FUSED_GUIDE\n", "#define FUSED_2MIP\n#define FIRST_MIP\n" });
 		pyramid_version = pyramid_shader.version_create();
-		for (int i = 0; i < 5; i++) {
+		for (int i = 0; i < 6; i++) {
 			pyramid_pipeline[i] = rd->compute_pipeline_create(pyramid_shader.version_get_shader(pyramid_version, i));
 		}
 		if (rd->texture_is_format_supported_for_usage(RD::DATA_FORMAT_R32G32B32A32_SFLOAT, RD::TEXTURE_USAGE_STORAGE_BIT | RD::TEXTURE_USAGE_SAMPLING_BIT)) {
@@ -239,7 +239,7 @@ void RealtimeHybridGI::free() {
 		return;
 	}
 	RD *rd = RD::get_singleton();
-	for (RID id : { irradiance_l0_ping[0], irradiance_l0_ping[1], direction_l1_tex, rsm_flux_tex, rsm_normal_tex, rsm_depth_tex, fallback_white_2d, fallback_bent, pyramid_pipeline[0], pyramid_pipeline[1], pyramid_pipeline[2], pyramid_pipeline[3], pyramid_pipeline[4], denoise_pipeline[SCREEN_FULL], denoise_pipeline[SCREEN_AO_ONLY], denoise_pipeline[SCREEN_WITH_GUIDE], probe_pipeline, probe_params_ubo, screen_pipeline[SCREEN_FULL], screen_pipeline[SCREEN_AO_ONLY], screen_pipeline[SCREEN_WITH_GUIDE], screen_params_ubo, guide_pipeline, linear_sampler, nearest_sampler }) {
+	for (RID id : { irradiance_l0_ping[0], irradiance_l0_ping[1], direction_l1_tex, rsm_flux_tex, rsm_normal_tex, rsm_depth_tex, fallback_white_2d, fallback_bent, pyramid_pipeline[0], pyramid_pipeline[1], pyramid_pipeline[2], pyramid_pipeline[3], pyramid_pipeline[4], pyramid_pipeline[5], denoise_pipeline[SCREEN_FULL], denoise_pipeline[SCREEN_AO_ONLY], denoise_pipeline[SCREEN_WITH_GUIDE], probe_pipeline, probe_params_ubo, screen_pipeline[SCREEN_FULL], screen_pipeline[SCREEN_AO_ONLY], screen_pipeline[SCREEN_WITH_GUIDE], screen_params_ubo, guide_pipeline, linear_sampler, nearest_sampler }) {
 		if (id.is_valid()) {
 			rd->free_rid(id);
 		}
@@ -756,6 +756,7 @@ void RealtimeHybridGI::update_world_and_screen_probes(
 	const int pyramid_mode = radiance ? 0 : 1;
 	const int pyramid_fused_mode = pyramid_mode + 2;
 	constexpr int PYRAMID_FUSED_GUIDE_MODE = 4;
+	constexpr int PYRAMID_FUSED_FIRST_MODE = 5;
 	RID src_z = p_prev_depth_tex;
 	RID src_color = p_prev_color_tex;
 	RID guide_sh;
@@ -797,6 +798,7 @@ void RealtimeHybridGI::update_world_and_screen_probes(
 			can_fuse = (extent_next.x == MAX(1, extent.x / 2) && extent_next.y == MAX(1, extent.y / 2));
 		}
 		if (can_fuse) {
+			const int active_fused_mode = (radiance && level == 0) ? PYRAMID_FUSED_FIRST_MODE : pyramid_fused_mode;
 			const RID z1 = rc.depth_mip[dst][level + 1];
 			RID set;
 			if (level == 0) {
@@ -811,7 +813,7 @@ void RealtimeHybridGI::update_world_and_screen_probes(
 				set = rc.pyramid_uset[dst][level];
 			}
 			if (set.is_null()) {
-				const RID pyramid_fused = pyramid_shader.version_get_shader(pyramid_version, pyramid_fused_mode);
+				const RID pyramid_fused = pyramid_shader.version_get_shader(pyramid_version, active_fused_mode);
 				const RD::Uniform params(RD::UNIFORM_TYPE_UNIFORM_BUFFER, 4, screen_params_ubo);
 				if (radiance) {
 					set = uset_cache->get_cache(pyramid_fused, 0, image(0, z), image(1, rc.radiance_mip[level]),
@@ -832,7 +834,7 @@ void RealtimeHybridGI::update_world_and_screen_probes(
 				src_color = rc.radiance_mip[level + 1];
 			}
 			RD::ComputeListID cl = rd->compute_list_begin();
-			rd->compute_list_bind_compute_pipeline(cl, pyramid_pipeline[pyramid_fused_mode]);
+			rd->compute_list_bind_compute_pipeline(cl, pyramid_pipeline[active_fused_mode]);
 			rd->compute_list_bind_uniform_set(cl, set, 0);
 			const int32_t push[4] = { level, 0, 0, 0 };
 			rd->compute_list_set_push_constant(cl, push, sizeof(push));

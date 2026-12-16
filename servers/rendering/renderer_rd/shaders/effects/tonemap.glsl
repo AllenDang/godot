@@ -63,6 +63,25 @@ layout(set = 3, binding = 0) uniform sampler3D source_color_correction;
 #define FLAG_USE_8_BIT_DEBANDING (1 << 5)
 #define FLAG_CONVERT_TO_SRGB (1 << 6)
 
+layout(constant_id = 0) const bool sc_use_bcs = false;
+layout(constant_id = 1) const bool sc_use_glow = false;
+layout(constant_id = 2) const bool sc_use_auto_exposure = false;
+layout(constant_id = 3) const bool sc_use_color_correction = false;
+layout(constant_id = 4) const bool sc_use_fxaa = false;
+layout(constant_id = 5) const bool sc_use_8_bit_debanding = false;
+layout(constant_id = 6) const bool sc_convert_to_srgb = false;
+layout(constant_id = 7) const bool sc_use_glow_map = false;
+layout(constant_id = 8) const bool sc_tonemapper_linear = false;
+layout(constant_id = 9) const bool sc_tonemapper_reinhard = false;
+layout(constant_id = 10) const bool sc_tonemapper_filmic = false;
+layout(constant_id = 11) const bool sc_tonemapper_aces = false;
+layout(constant_id = 12) const bool sc_tonemapper_agx = false;
+layout(constant_id = 13) const bool sc_glow_mode_add = false;
+layout(constant_id = 14) const bool sc_glow_mode_screen = false;
+layout(constant_id = 15) const bool sc_glow_mode_softlight = false;
+layout(constant_id = 16) const bool sc_glow_mode_replace = false;
+layout(constant_id = 17) const bool sc_glow_mode_mix = false;
+
 layout(push_constant, std430) uniform Params {
 	vec3 bcs;
 	uint flags;
@@ -244,7 +263,7 @@ vec3 srgb_to_linear(vec3 color) {
 #define TONEMAPPER_AGX 4
 
 vec3 apply_tonemapping(vec3 color) { // inputs are LINEAR
-	if (params.tonemapper == TONEMAPPER_LINEAR) {
+	if (sc_tonemapper_linear) {
 		return color;
 	}
 
@@ -252,11 +271,11 @@ vec3 apply_tonemapping(vec3 color) { // inputs are LINEAR
 	// They can be negative in the case of negative lights, which leads to undesired behavior.
 	color = max(vec3(0.0), color);
 
-	if (params.tonemapper == TONEMAPPER_REINHARD) {
+	if (sc_tonemapper_reinhard) {
 		return tonemap_reinhard(color);
-	} else if (params.tonemapper == TONEMAPPER_FILMIC) {
+	} else if (sc_tonemapper_filmic) {
 		return tonemap_filmic(color);
-	} else if (params.tonemapper == TONEMAPPER_ACES) {
+	} else if (sc_tonemapper_aces) {
 		return tonemap_aces(color);
 	} else { // TONEMAPPER_AGX
 		return tonemap_agx(color);
@@ -413,9 +432,9 @@ vec3 gather_glow(SAMPLER_FORMAT tex, vec2 uv) { // sample all selected glow leve
 
 // Applies glow using the selected blending mode. Does not handle the mix blend mode.
 vec3 apply_glow(vec3 color, vec3 glow, float white) {
-	if (params.glow_mode == GLOW_MODE_ADD) {
+	if (sc_glow_mode_add) {
 		return color + glow;
-	} else if (params.glow_mode == GLOW_MODE_SCREEN) {
+	} else if (sc_glow_mode_screen) {
 		// Glow cannot be above 1.0 after normalizing and should be non-negative
 		// to produce expected results. It is possible that glow can be negative
 		// if negative lights were used in the scene.
@@ -434,7 +453,7 @@ vec3 apply_glow(vec3 color, vec3 glow, float white) {
 		color.rgb = color.rgb + glow.rgb - (color.rgb * glow.rgb / white);
 
 		return color;
-	} else if (params.glow_mode == GLOW_MODE_SOFTLIGHT) {
+	} else if (sc_glow_mode_softlight) {
 		// Glow cannot be above 1.0 should be non-negative to produce
 		// expected results. It is possible that glow can be negative
 		// if negative lights were used in the scene.
@@ -863,25 +882,25 @@ void main() {
 
 	float exposure = params.exposure;
 
-	if (bool(params.flags & FLAG_USE_AUTO_EXPOSURE)) {
+	if (sc_use_auto_exposure) {
 		exposure *= 1.0 / (texelFetch(source_auto_exposure, ivec2(0, 0), 0).r * params.luminance_multiplier / params.auto_exposure_scale);
 	}
 
 	color.rgb *= exposure;
 
 	// Single-pass FXAA and pre-tonemap glow.
-	if (bool(params.flags & FLAG_USE_FXAA)) {
+	if (sc_use_fxaa) {
 		// FXAA must be performed before glow to preserve the "bleed" effect of glow.
 		color.rgb = do_fxaa(color.rgb, exposure, uv_interp);
 	}
 
-	if (bool(params.flags & FLAG_USE_GLOW) && params.glow_mode != GLOW_MODE_SOFTLIGHT) {
+	if (sc_use_glow && !sc_glow_mode_softlight) {
 		vec3 glow = gather_glow(source_glow, uv_interp) * params.glow_intensity;
-		if (params.glow_map_strength > 0.001) {
+		if (sc_use_glow_map) {
 			glow = mix(glow, texture(glow_map, uv_interp).rgb * glow, params.glow_map_strength);
 		}
 
-		if (params.glow_mode == GLOW_MODE_MIX) {
+		if (sc_glow_mode_mix) {
 			color.rgb = color.rgb * (1.0 - params.glow_intensity) + glow;
 		} else {
 			color.rgb = apply_glow(color.rgb, glow, params.white);
@@ -894,12 +913,12 @@ void main() {
 
 	// Post-tonemap glow.
 
-	if (bool(params.flags & FLAG_USE_GLOW) && params.glow_mode == GLOW_MODE_SOFTLIGHT) {
+	if (sc_use_glow && sc_glow_mode_softlight) {
 		// Apply soft light after tonemapping to mitigate the issue of discontinuity
 		// at 1.0 and higher. This makes the issue only appear with HDR output that
 		// can exceed a 1.0 output value.
 		vec3 glow = gather_glow(source_glow, uv_interp) * params.glow_intensity;
-		if (params.glow_map_strength > 0.001) {
+		if (sc_use_glow_map) {
 			glow = mix(glow, texture(glow_map, uv_interp).rgb * glow, params.glow_map_strength);
 		}
 		glow = apply_tonemapping(glow);
@@ -908,7 +927,7 @@ void main() {
 
 	// Additional effects.
 
-	if (bool(params.flags & FLAG_USE_BCS)) {
+	if (sc_use_bcs) {
 		// Apply brightness:
 		// Apply to relative luminance. This ensures that the hue and saturation of
 		// colors is not affected by the adjustment, but requires the multiplication
@@ -930,23 +949,23 @@ void main() {
 		// maintains compatibility with existing projects.
 		color.rgb = mix(vec3(dot(vec3(1.0), color.rgb) * (1.0 / 3.0)), color.rgb, params.bcs.z);
 
-		if (bool(params.flags & FLAG_USE_COLOR_CORRECTION)) {
+		if (sc_use_color_correction) {
 			color.rgb = clamp(color.rgb, vec3(0.0), vec3(1.0));
 			color.rgb = apply_color_correction(color.rgb);
 			// When using color correction and  FLAG_CONVERT_TO_SRGB is false, there
 			// is no need to convert back to linear because the color correction
 			// texture sampling does this for us.
-		} else if (!bool(params.flags & FLAG_CONVERT_TO_SRGB)) {
+		} else if (!sc_convert_to_srgb) {
 			color.rgb = srgb_to_linear(color.rgb);
 		}
-	} else if (bool(params.flags & FLAG_CONVERT_TO_SRGB)) {
+	} else if (sc_convert_to_srgb) {
 		color.rgb = linear_to_srgb(color.rgb);
 	}
 
 	// Debanding should be done at the end of tonemapping, but before writing to the LDR buffer.
 	// Otherwise, we're adding noise to an already-quantized image.
 
-	if (bool(params.flags & FLAG_USE_8_BIT_DEBANDING)) {
+	if (sc_use_8_bit_debanding) {
 		// Divide by 255 to align to 8-bit quantization.
 		color.rgb += screen_space_dither(gl_FragCoord.xy, 255.0);
 	}

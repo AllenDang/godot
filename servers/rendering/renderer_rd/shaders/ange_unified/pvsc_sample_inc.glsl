@@ -65,8 +65,15 @@ float ange_sample_directional_pcss(
 	tile_min += px_size * 0.75;
 	tile_max -= px_size * 0.75;
 
-	// The view specialization removes the blocker search from hard-shadow pipelines.
-	if (!sc_use_directional_soft_shadows() || cone_radius <= 0.0) {
+	// The view specialization removes the blocker search from hard-shadow pipelines,
+	// and when a single directional light uses soft shadows, render_ange_unified guarantees
+	// cone_radius > 0.0 so the hard/SDSM fallback is compile-time dead code.
+#if !defined(ANGE_TILE_LIGHTING_PASS) && !defined(UBERSHADER)
+	const bool single_soft_dir = sc_use_directional_soft_shadows() && (((sc_packed_1() >> 20) & 3U) == 1U);
+#else
+	const bool single_soft_dir = false;
+#endif
+	if (!sc_use_directional_soft_shadows() || (!single_soft_dir && cone_radius <= 0.0)) {
 		vec2 uv = clamp(pos, tile_min, tile_max);
 		if (sc_directional_soft_shadow_samples() == 0u || filter_scale <= 1e-4) {
 			return texture(sampler2DShadow(shadow_tex, shadow_sampler), vec3(uv, depth));
@@ -247,8 +254,15 @@ float ange_eval_directional_pssm_shadow(uint i, vec3 vertex, vec3 bias_normal, f
 	float soft_scale = directional_lights.data[i].soft_shadow_scale;
 	float cone_radius = 0.0;
 	vec2 pcss_cs = vec2(1.0, 0.0);
+#if !defined(ANGE_TILE_LIGHTING_PASS) && !defined(UBERSHADER)
+	const bool single_soft_dir = sc_use_directional_soft_shadows() && (((sc_packed_1() >> 20) & 3U) == 1U);
+#else
+	const bool single_soft_dir = false;
+#endif
 	if (sc_use_directional_soft_shadows()) {
-		if (i < 8u) {
+		if (single_soft_dir) {
+			cone_radius = ange_unified.dir_soft_cone_radius[0].x;
+		} else if (i < 8u) {
 			cone_radius = ange_unified.dir_soft_cone_radius[i >> 2u][i & 3u];
 		} else {
 			float diameter = abs(directional_lights.data[i].softshadow_angle);
@@ -256,7 +270,7 @@ float ange_eval_directional_pssm_shadow(uint i, vec3 vertex, vec3 bias_normal, f
 				cone_radius = diameter / (1.0 + sqrt(1.0 + diameter * diameter)) * soft_scale;
 			}
 		}
-		if (cone_radius > 0.0) {
+		if (single_soft_dir || cone_radius > 0.0) {
 			float ang = (ange_shadow_ign(gl_FragCoord.xy, taa_frame_count) - 0.5) * 0.5235988;
 			// ang in [-pi/12, +pi/12]: degree-4/5 Taylor matches cos/sin to <4.5e-7 / <1.7e-8 without SFU trig.
 			float a2 = ang * ang;

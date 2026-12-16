@@ -2084,7 +2084,10 @@ void RenderAngeUnified::_render_scene(RenderDataRD *p_render_data, const Color &
 
 	SceneShaderAngeUnified::ShaderSpecialization base_specialization = scene_shader.default_specialization;
 	{
-		base_specialization.use_directional_soft_shadows = p_render_data->directional_light_count > 0 ? p_render_data->directional_light_soft_shadows : false;
+		const bool single_dir_soft = p_render_data->directional_light_count == 1 && p_render_data->directional_light_soft_shadows && active_ubo_cpu.dir_soft_cone_radius[0] > 0.0f;
+		base_specialization.use_directional_soft_shadows = p_render_data->directional_light_count > 1
+				? p_render_data->directional_light_soft_shadows
+				: single_dir_soft;
 		base_specialization.directional_lights = SceneShaderAngeUnified::shader_count_for(p_render_data->directional_light_count);
 		base_specialization.at_most_two_shadow_cascades = light_storage->directional_shadows_use_at_most_two_cascades(p_render_data->directional_light_count);
 		base_specialization.directional_light_blend_splits = light_storage->get_directional_light_blend_splits(p_render_data->directional_light_count);

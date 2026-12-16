@@ -157,23 +157,24 @@ void reduce_mip0_pixel(ivec2 p, ivec2 size, ivec2 src_size, vec2 inv_src_size, b
 				c2 = textureLod(src_color, uv00 + vec2(0.0, inv_src_size.y), 0.0).rgb;
 				c3 = textureLod(src_color, uv00 + inv_src_size, 0.0).rgb;
 			}
+			float d_min = max(ndc_limit, 1e-5);
 			float w0 = 0.0, w1 = 0.0, w2 = 0.0, w3 = 0.0;
-			if (depths.x > 1e-5 && depths.x >= ndc_limit) {
+			if (depths.x >= d_min) {
 				c0 = tone_compress_first(c0, w0);
 				sum += c0 * w0;
 				weight += w0;
 			}
-			if (depths.y > 1e-5 && depths.y >= ndc_limit) {
+			if (depths.y >= d_min) {
 				c1 = tone_compress_first(c1, w1);
 				sum += c1 * w1;
 				weight += w1;
 			}
-			if (depths.z > 1e-5 && depths.z >= ndc_limit) {
+			if (depths.z >= d_min) {
 				c2 = tone_compress_first(c2, w2);
 				sum += c2 * w2;
 				weight += w2;
 			}
-			if (depths.w > 1e-5 && depths.w >= ndc_limit) {
+			if (depths.w >= d_min) {
 				c3 = tone_compress_first(c3, w3);
 				sum += c3 * w3;
 				weight += w3;
@@ -255,7 +256,11 @@ void main() {
 	ivec2 size = imageSize(dst_depth);
 	ivec2 src_size = textureSize(src_depth, 0);
 	vec2 inv_src_size = 1.0 / vec2(src_size);
+#ifdef FIRST_MIP
+	const bool first = true;
+#else
 	bool first = pc.level.x == 0;
+#endif
 	bool zero_uv_off = all(equal(params.resolved_uv_offset, vec2(0.0)));
 
 #if defined(FUSED_GUIDE)
@@ -385,14 +390,18 @@ void main() {
 	}
 	barrier();
 
-	if (local.x >= 8 || local.y >= 8) {
+	// Compact 8x8 Mip-1 reduction into Wave 0 (lanes 0..63) for 100% lane utilization
+	// instead of 32/64 active lanes across Waves 0 and 1.
+	uint tid = gl_LocalInvocationIndex;
+	if (tid >= 64u) {
 		return;
 	}
-	ivec2 p1 = ivec2(gl_WorkGroupID.xy) * 8 + local;
+	ivec2 m1 = ivec2(tid & 7u, tid >> 3u);
+	ivec2 p1 = ivec2(gl_WorkGroupID.xy) * 8 + m1;
 	if (any(greaterThanEqual(p1, size1))) {
 		return;
 	}
-	ivec2 lo_l = 2 * local;
+	ivec2 lo_l = 2 * m1;
 	ivec2 hi_l = mix(lo_l + 2, size - wg0, equal(p1 + 1, size1));
 	float closest1 = SKY_DEPTH;
 	for (int y = lo_l.y; y < hi_l.y; y++) {

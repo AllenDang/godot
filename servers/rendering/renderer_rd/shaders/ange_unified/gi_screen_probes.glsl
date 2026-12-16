@@ -241,7 +241,11 @@ void main() {
 			float step_r = radius * t * t + footprint;
 			vec2 offset = axis_uv_pm * step_r;
 			int lod = clamp(int(floatBitsToUint(max(px_per_meter * step_r, 4.0)) >> 23u) - 129, 0, params.max_lod);
-			ivec4 msh = params.mip_size_hi[lod];
+			// Standard floor-halving mip sizes match Vulkan/Metal mip extents bit-exactly and avoid
+			// per-lane divergent UBO indirect indexing (LDC.U serialization on Adreno).
+			ivec2 msz = max(size >> lod, ivec2(1));
+			ivec2 mhi = msz - 1;
+			vec2 fmsz = vec2(msz);
 			// Issue both independent fetches unconditionally in one basic block so Adreno overlaps both TP requests.
 			// Under USE_DEPTH_GUIDE, surface_guide.xy already holds (packed_normal, floatBitsToUint(depth)) across
 			// every mip level, eliminating both the separate linear_depth pyramid working set and dependent normal fetches.
@@ -249,8 +253,8 @@ void main() {
 			vec2 uv1 = uv - offset;
 			bool in0 = all(greaterThanEqual(uv0, vec2(0.0))) && all(lessThan(uv0, vec2(1.0)));
 			bool in1 = all(greaterThanEqual(uv1, vec2(0.0))) && all(lessThan(uv1, vec2(1.0)));
-			ivec2 q0 = clamp(ivec2(uv0 * vec2(msh.xy)), ivec2(0), msh.zw);
-			ivec2 q1 = clamp(ivec2(uv1 * vec2(msh.xy)), ivec2(0), msh.zw);
+			ivec2 q0 = clamp(ivec2(uv0 * fmsz), ivec2(0), mhi);
+			ivec2 q1 = clamp(ivec2(uv1 * fmsz), ivec2(0), mhi);
 #ifdef USE_DEPTH_GUIDE
 			uvec2 g0 = texelFetch(surface_guide, q0, lod).xy;
 			uvec2 g1 = texelFetch(surface_guide, q1, lod).xy;
@@ -267,7 +271,8 @@ void main() {
 			if (!valid0 && !valid1) {
 				continue;
 			}
-			vec4 mip_sb_lod = params.mip_sb[lod];
+			vec2 m_scale = params.uv_to_view_sb.xy / fmsz;
+			vec2 m_bias = fma(m_scale, vec2(0.5), params.uv_to_view_sb.zw);
 			// Unroll both horizon sides explicitly to eliminate 9 runtime ternary muxes per side
 			// and let side-0 live values (q0, z0, g0) expire before side 1 begins.
 #ifdef AO_ONLY
@@ -298,7 +303,7 @@ void main() {
 #define TRACE_HORIZON_SIDE(valid_s, q_s, z_s, g_x_s, lim_sq_s, side_sign_s, ub_init_s, tan_sq_s, is_pos_side)          \
 	if (valid_s) {                                                                                                     \
 		float hit_cw = fma(-(z_s), p23, p33);                                                                          \
-		vec3 hit = vec3(fma(vec2(q_s), mip_sb_lod.xy, mip_sb_lod.zw) * hit_cw, -(z_s));                                \
+		vec3 hit = vec3(fma(vec2(q_s), m_scale, m_bias) * hit_cw, -(z_s));                                             \
 		vec3 delta = vec3(hit.xy - center.xy, depth - (z_s));                                                          \
 		float dist2 = dot(delta, delta);                                                                               \
 		if (dist2 >= 1e-10 && dist2 < radius2) {                                                                       \

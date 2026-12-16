@@ -14,7 +14,9 @@ layout(local_size_x = 8, local_size_y = 8) in;
 layout(set = 0, binding = 0, r32f) uniform writeonly image2D dst_gi;
 #else
 #ifdef USE_DEPTH_GUIDE
-layout(local_size_x = 16, local_size_y = 8) in;
+// 16x12 (192 threads = 3 full 64-lane Adreno waves, 20x16=320 INNER -> 128 halo = 2 exact full waves,
+// 7.5 KiB LDS fits 4 WGs = 12 waves/SP vs 10 waves/SP for 16x8, and cuts Pass-1 halo work by 11.1%).
+layout(local_size_x = 16, local_size_y = 12) in;
 #else
 layout(local_size_x = 12, local_size_y = 8) in;
 #endif
