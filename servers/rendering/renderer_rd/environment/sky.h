@@ -136,7 +136,7 @@ private:
 		virtual ~SkyShaderData();
 	};
 
-	void _render_sky(RD::DrawListID p_list, float p_time, RID p_fb, PipelineCacheRD *p_pipeline, RID p_uniform_set, RID p_texture_set, const Projection &p_projection, const Basis &p_orientation, const Vector3 &p_position, float p_luminance_multiplier, float p_brightness_modifier, float p_border_size = 0.0, RID p_scene_uniform_set = RID());
+	void _render_sky(RD::DrawListID p_list, float p_time, RID p_fb, PipelineCacheRD *p_pipeline, RID p_uniform_set, RID p_texture_set, const Projection &p_projection, const Basis &p_orientation, const Vector3 &p_position, float p_luminance_multiplier, float p_brightness_modifier, float p_border_size = 0.0, uint32_t p_water_features = 0, RID p_scene_uniform_set = RID());
 
 public:
 	PhysicalSkyView physical_sky_view;
@@ -174,11 +174,12 @@ public:
 			WaterViewMedium water_view;
 			float height_fog_capture[4]; // managed, shared blend, old complete, roughness layers
 			float height_fog_fallback[4];
-			float height_fog_radiance[4]; // border, reserved
+			float height_fog_radiance[4]; // border, reserved, viewport width/height
 			float physical_sky_view[4]; // active, ready, capture altitude km, reserved
 		};
 
 		UBO ubo;
+		uint32_t water_features(bool p_background) const;
 		RID physical_sky_view_texture;
 
 		uint32_t view_count = 1;

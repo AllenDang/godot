@@ -52,7 +52,7 @@ vec3 water_refracted(vec2 screen_uv, vec3 surface, vec3 geo_n, vec3 n, vec3 view
 	ivec2 size = ivec2(size_f);
 	ivec2 base = ivec2(floor(uv * size_f - 0.5));
 	if (any(lessThan(base, ivec2(0))) || any(greaterThanEqual(base + 1, size))) return water_scene_rgb(screen_uv);
-	vec2 pixel = 1.0 / size_f;
+	vec2 pixel = scene_data.screen_pixel_size;
 	// Gather order is (01,11,10,00). Project the plane once into clip
 	// space and evaluate its signed distance for all four opaque taps.
 	vec4 z = textureGather(sampler2D(water_opaque_depth, SAMPLER_NEAREST_CLAMP), uv, 0);
@@ -83,7 +83,12 @@ vec3 water_refracted(vec2 screen_uv, vec3 surface, vec3 geo_n, vec3 n, vec3 view
 	// Broaden the bilinear kernel slightly with optical path length.
 	uv = mix(uv, (lo + hi) * 0.5, 0.24 * smoothstep(0.6, 6.0, distance_m));
 	vec3 color = water_scene_rgb(uv);
-	if (ange_fwd_feature(FWD_WATER_REFRACTION_CHROMA) && (uint(ange_unified.water_tier_flags.y) & 1u) != 0u) {
+#ifdef UBERSHADER
+	bool chroma = (uint(ange_unified.water_tier_flags.y) & 1u) != 0u;
+#else
+	bool chroma = ange_fwd_feature(FWD_WATER_REFRACTION_CHROMA);
+#endif
+	if (chroma) {
 		vec2 offset = uv - screen_uv;
 		vec2 prism = offset / max(length(offset), 0.0022) * (0.0022 * clamp(distance_m * 0.45, 0.0, 1.0));
 		vec2 prism_px = prism * size_f;

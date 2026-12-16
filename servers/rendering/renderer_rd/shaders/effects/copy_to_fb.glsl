@@ -103,6 +103,10 @@ layout(set = 1, binding = 0) uniform sampler2D source_color2;
 #endif /* USE_MULTIVIEW */
 #endif /* !SET_COLOR */
 
+#ifdef MODE_DEPTH_PAIR
+layout(set = 0, binding = 1) uniform sampler2D nearest_depth;
+layout(location = 1) out float opaque_depth;
+#endif
 layout(location = 0) out vec4 frag_color;
 
 vec3 linear_to_srgb(vec3 color) {
@@ -117,6 +121,9 @@ vec3 srgb_to_linear(vec3 color) {
 void main() {
 #ifdef MODE_SET_COLOR
 	frag_color = params.color;
+#elif defined(MODE_DEPTH_PAIR)
+	frag_color = textureLod(source_color, uv_interp, 0.0);
+	opaque_depth = textureLod(nearest_depth, uv_interp, 0.0).r;
 #else
 
 #ifdef USE_MULTIVIEW

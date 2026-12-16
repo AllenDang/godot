@@ -34,9 +34,11 @@ layout(set = 0, binding = 7, rgba32f) uniform writeonly image2D dst_guide;
 shared float s_d4[100];
 #endif
 layout(push_constant, std430) uniform PyramidPush {
-	ivec4 level;
+	ivec2 dst_size;
+	ivec2 src_size;
 }
 pc;
+layout(constant_id = 0) const bool FIRST_MIP = false;
 
 #ifndef DEPTH_ONLY
 vec3 tone_compress_first(vec3 raw_rgb, out float out_w) {
@@ -67,10 +69,6 @@ void accum_mip(ivec2 q, float z, float depth_limit, inout vec3 sum, inout float 
 		return;
 	}
 	vec3 color = texelFetch(src_color, q, 0).rgb;
-	if (any(isnan(color)) || any(isinf(color))) {
-		return;
-	}
-	color = clamp(color, vec3(0.0), vec3(65000.0));
 	float w = 1.0 / (1.0 + dot(color, vec3(0.2126, 0.7152, 0.0722)));
 	sum += color * w;
 	weight += w;
@@ -158,18 +156,12 @@ void reduce_mip0_pixel(ivec2 p, ivec2 size, ivec2 src_size, vec2 inv_src_size, b
 			vec3 c1 = texelFetch(src_color, lo + ivec2(1, 0), 0).rgb;
 			vec3 c2 = texelFetch(src_color, lo + ivec2(0, 1), 0).rgb;
 			vec3 c3 = texelFetch(src_color, lo + ivec2(1, 1), 0).rgb;
-			bool ok0 = !(any(isnan(c0)) || any(isinf(c0)));
-			bool ok1 = !(any(isnan(c1)) || any(isinf(c1)));
-			bool ok2 = !(any(isnan(c2)) || any(isinf(c2)));
-			bool ok3 = !(any(isnan(c3)) || any(isinf(c3)));
-			c0 = ok0 ? clamp(c0, vec3(0.0), vec3(65000.0)) : vec3(0.0);
-			c1 = ok1 ? clamp(c1, vec3(0.0), vec3(65000.0)) : vec3(0.0);
-			c2 = ok2 ? clamp(c2, vec3(0.0), vec3(65000.0)) : vec3(0.0);
-			c3 = ok3 ? clamp(c3, vec3(0.0), vec3(65000.0)) : vec3(0.0);
-			float w0 = float(ok0 && depths.x <= depth_limit) / (1.0 + dot(c0, vec3(0.2126, 0.7152, 0.0722)));
-			float w1 = float(ok1 && depths.y <= depth_limit) / (1.0 + dot(c1, vec3(0.2126, 0.7152, 0.0722)));
-			float w2 = float(ok2 && depths.z <= depth_limit) / (1.0 + dot(c2, vec3(0.2126, 0.7152, 0.0722)));
-			float w3 = float(ok3 && depths.w <= depth_limit) / (1.0 + dot(c3, vec3(0.2126, 0.7152, 0.0722)));
+			// Mip 0 rejects non-finite input. Its bounded, nonnegative weighted
+			// averages round to at most 64992 in RGBA16F, as do subsequent mips.
+			float w0 = float(depths.x <= depth_limit) / (1.0 + dot(c0, vec3(0.2126, 0.7152, 0.0722)));
+			float w1 = float(depths.y <= depth_limit) / (1.0 + dot(c1, vec3(0.2126, 0.7152, 0.0722)));
+			float w2 = float(depths.z <= depth_limit) / (1.0 + dot(c2, vec3(0.2126, 0.7152, 0.0722)));
+			float w3 = float(depths.w <= depth_limit) / (1.0 + dot(c3, vec3(0.2126, 0.7152, 0.0722)));
 			sum = c0 * w0 + c1 * w1 + c2 * w2 + c3 * w3;
 			weight = w0 + w1 + w2 + w3;
 		}
@@ -227,10 +219,10 @@ float reduce_mip0_depth_only(ivec2 p, ivec2 size, ivec2 src_size, vec2 inv_src_s
 #endif
 
 void main() {
-	ivec2 size = imageSize(dst_depth);
-	ivec2 src_size = textureSize(src_depth, 0);
+	ivec2 size = pc.dst_size;
+	ivec2 src_size = pc.src_size;
 	vec2 inv_src_size = 1.0 / vec2(src_size);
-	bool first = pc.level.x == 0;
+	bool first = FIRST_MIP;
 	bool zero_uv_off = all(equal(params.resolved_uv_offset, vec2(0.0)));
 
 #if defined(FUSED_GUIDE)
@@ -320,7 +312,7 @@ void main() {
 	vec3 c0;
 	reduce_mip0_pixel(p, size, src_size, inv_src_size, first, zero_uv_off, z0, c0);
 #else
-	ivec2 size1 = imageSize(dst_depth_1);
+	ivec2 size1 = size / 2;
 	ivec2 wg0 = ivec2(gl_WorkGroupID.xy) * 16;
 	ivec2 local = ivec2(gl_LocalInvocationID.xy);
 	ivec2 p0 = wg0 + local;
@@ -397,12 +389,11 @@ void main() {
 			int idx = y * 17 + x;
 			if (s_z[idx] <= depth_limit1) {
 				vec3 col = s_col[idx];
-				if (!(any(isnan(col)) || any(isinf(col)))) {
-					col = clamp(col, vec3(0.0), vec3(65000.0));
-					float w = 1.0 / (1.0 + dot(col, vec3(0.2126, 0.7152, 0.0722)));
-					sum1 += col * w;
-					weight1 += w;
-				}
+				// The first pair shares unquantized values, including FP32 rounding at 65000.
+				if (first) col = min(col, vec3(65000.0));
+				float w = 1.0 / (1.0 + dot(col, vec3(0.2126, 0.7152, 0.0722)));
+				sum1 += col * w;
+				weight1 += w;
 			}
 		}
 	}

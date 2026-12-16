@@ -13,7 +13,24 @@ struct WaterViewOptics {
 };
 struct WaterNearProfile {
   float samples[32]{}; // Signed residual relative to the four-corner plane.
-  float control[4]{}; // Valid, amplitude, wavelength, near-column depth.
+  float control[4]{}; // Valid, amplitude/wavelength (then distance bounds), near-column depth.
+
+  // Match water_view_distance_bounds for views drawn before or without GPU projection.
+  void set_distance_bounds(const float *corners) {
+    float lo = MIN(MIN(corners[0], corners[1]), MIN(corners[2], corners[3]));
+    float hi = MAX(MAX(corners[0], corners[1]), MAX(corners[2], corners[3]));
+    if (control[0] >= 0.5f) {
+      float p_min = samples[0], p_max = samples[0];
+      for (float sample : samples) {
+        p_min = MIN(p_min, sample);
+        p_max = MAX(p_max, sample);
+      }
+      lo = lo + p_min - 0.005f;
+      hi = hi + p_max + 0.005f;
+    }
+    control[1] = lo;
+    control[2] = hi;
+  }
 };
 struct WaterViewMedium {
   WaterViewOptics optics;

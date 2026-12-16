@@ -75,6 +75,7 @@ void SceneShaderAngeUnified::ShaderData::set_code(const String &p_code) {
 	water_bounded_lights = false;
 	can_cull_water_lights = false;
 	water_early_z = false;
+	uses_water_linear_depth = false;
 	unshaded = false;
 	uses_vertex = false;
 	uses_sss = false;
@@ -145,6 +146,7 @@ void SceneShaderAngeUnified::ShaderData::set_code(const String &p_code) {
 	actions.render_mode_flags["debug_shadow_splits"] = &uses_toon_or_vertex_shading;
 	actions.render_mode_flags["shadow_to_opacity"] = &uses_shadow_to_opacity;
 
+	actions.usage_flag_pointers["WATER_LINEAR_DEPTH"] = &uses_water_linear_depth;
 	actions.usage_flag_pointers["ALPHA"] = &uses_alpha;
 	actions.usage_flag_pointers["ALPHA_SCISSOR_THRESHOLD"] = &uses_alpha_clip;
 	actions.usage_flag_pointers["ALPHA_HASH_SCALE"] = &uses_alpha_clip;
@@ -406,7 +408,7 @@ void SceneShaderAngeUnified::ShaderData::_create_pipeline(PipelineKey p_pipeline
 			p_pipeline_key.version == SHADER_VERSION_WATER_EARLY_Z || p_pipeline_key.version == SHADER_VERSION_LIGHTMAP_WATER_EARLY_Z ||
 			p_pipeline_key.version == SHADER_VERSION_WATER_SUBPASS_EARLY_Z || p_pipeline_key.version == SHADER_VERSION_LIGHTMAP_WATER_SUBPASS_EARLY_Z;
 
-	if (p_pipeline_key.version == SHADER_VERSION_WATER_PREPASS) {
+	if (p_pipeline_key.version == SHADER_VERSION_WATER_PREPASS || p_pipeline_key.version == SHADER_VERSION_WATER_PREPASS_INDIRECT) {
 		blend_state = RD::PipelineColorBlendState::create_disabled(2);
 		depth_stencil_state.enable_depth_test = true;
 		depth_stencil_state.enable_depth_write = true;
@@ -631,6 +633,16 @@ void SceneShaderAngeUnified::init(const String p_defines) {
 	}
 
 	{
+		auto *rd = RD::get_singleton();
+		const String prepass = "\n#define MODE_WATER_PREPASS\n";
+		String indirect_prepass = prepass;
+		if (rd->get_device_capabilities().fragment_stores_and_atomics) {
+			indirect_prepass += "#define WATER_INDIRECT\n";
+			if ((rd->limit_get(RD::LIMIT_SUBGROUP_IN_SHADERS) & RD::SHADER_STAGE_FRAGMENT_BIT) &&
+					(rd->limit_get(RD::LIMIT_SUBGROUP_OPERATIONS) & RD::SUBGROUP_BASIC_BIT)) {
+				indirect_prepass += "#define WATER_SUBGROUP_ELECT\n";
+			}
+		}
 		Vector<ShaderRD::VariantDefine> shader_versions;
 		for (uint32_t fp16 = 0; fp16 < 2; fp16++) {
 			for (uint32_t ubershader = 0; ubershader < 2; ubershader++) {
@@ -666,7 +678,8 @@ void SceneShaderAngeUnified::init(const String p_defines) {
 				const int water_group = fp16 ? SHADER_GROUP_WATER_FP16 : SHADER_GROUP_WATER_FP32;
 				shader_versions.push_back(ShaderRD::VariantDefine(water_group, base_define + "\n#define MODE_WATER_SUBPASS\n", false));
 				shader_versions.push_back(ShaderRD::VariantDefine(water_group, base_define + "\n#define MODE_WATER_SUBPASS\n#define USE_LIGHTMAP\n", false));
-				shader_versions.push_back(ShaderRD::VariantDefine(water_group, base_define + "\n#define MODE_WATER_PREPASS\n", false));
+				shader_versions.push_back(ShaderRD::VariantDefine(water_group, base_define + prepass, false));
+				shader_versions.push_back(ShaderRD::VariantDefine(water_group, base_define + indirect_prepass, false));
 				shader_versions.push_back(ShaderRD::VariantDefine(water_group, base_define + "\n#define MODE_WATER_UNDERSIDE\n", false));
 				shader_versions.push_back(ShaderRD::VariantDefine(water_group, base_define + "\n#define MODE_WATER_UNDERSIDE\n#define MODE_WATER_SUBPASS\n", false));
 				const int early_group = fp16 ? SHADER_GROUP_WATER_EARLY_Z_FP16 : SHADER_GROUP_WATER_EARLY_Z_FP32;

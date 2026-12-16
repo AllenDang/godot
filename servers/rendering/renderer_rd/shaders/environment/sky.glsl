@@ -269,6 +269,11 @@ float atan2_approx(float y, float x) {
 }
 
 #include "water_view_inc.glsl"
+
+layout(constant_id = 0) const bool SKY_CAMERA_WATER = false;
+layout(constant_id = 1) const bool SKY_WATER_SHAFTS_PRECOMPUTED = false;
+layout(constant_id = 2) const bool SKY_WATER_LENS_FADE = false;
+
 void main() {
 	vec2 uv = uv_interp * 0.5 + 0.5;
 	vec3 cube_normal;
@@ -299,7 +304,7 @@ void main() {
 #endif
 	// Physical fog follows the camera projection, independently of the artwork's
 	// custom sky FOV above. Two finite depths also support infinite far planes.
-	if (sky_scene_data.height_fog.options.z > 0.0 || sky_scene_data.water_extinction.w!=0.) {
+	if (sky_scene_data.height_fog.options.z > 0.0 || SKY_CAMERA_WATER) {
 #ifdef USE_MULTIVIEW
 		mat4 fog_inverse_projection = sky_scene_data.view_inv_projections[ViewIndex];
 		vec4 fog_near_h = fog_inverse_projection * vec4(uv_interp, 1.0, 1.0);
@@ -327,9 +332,9 @@ void main() {
 	}
 	cube_normal = mat3(params.orientation) * cube_normal;
 	cube_normal = normalize(cube_normal);
-	if (sky_scene_data.water_extinction.w != 0.0) {
+	if (SKY_CAMERA_WATER) {
 		water_d = wave_water_distance(sky_scene_data.waterline, uv, wave_time, sky_scene_data.water_near_profile, sky_scene_data.water_profile_control.x);
-		water_coverage = water_view_fully_submerged(sky_scene_data.waterline, sky_scene_data.water_near_profile, sky_scene_data.water_profile_control.x)
+		water_coverage = water_view_fully_submerged_bounds(sky_scene_data.water_profile_control.yz)
 				? 1.0
 				: camera_water_coverage(water_d);
 #ifdef SKY_ALLOW_WATER_DISCARD
@@ -338,7 +343,6 @@ void main() {
 		if (water_coverage > 0.0 || water_d < 0.0) {
 			vec3 ray = height_fog_world_ray;
 			const float eta = 1.333;
-			ivec3 shaft_size = textureSize(sampler2DArray(shaft_integrals, SAMPLER_LINEAR_CLAMP), 0);
 			window = 0.0;
 			water_path = ray.y > 0.0 ? max(-water_d, 0.0) / max(ray.y, 0.0001) : sky_scene_data.z_far;
 			vec2 entry = height_fog_origin.xz + ray.xz * min(water_path,50.);
@@ -351,8 +355,9 @@ void main() {
 			vec3 bounced = reflect(ray,N_wave);
 			float shimmer = textureLod(sampler2D(underwater_caustics,SAMPLER_LINEAR_REPEAT),(entry+3.*bounced.xz)/15.48,0.).r;
 			tir_tint = vec3(.58,1.14,1.25)*(.79-.41*bounced.y+.085*shimmer);
-			if (shaft_size.z == 4 && water_d < 0.) {
-				water_shafts = water_path_light(shaft_integrals, shaft_size.xy, uv, water_path, min(18., water_path))*sky_scene_data.height_fog_view.w;
+			if (SKY_WATER_SHAFTS_PRECOMPUTED && water_d < 0.) {
+				ivec2 shaft_size = (ivec2(sky_scene_data.height_fog_radiance.zw) + 1) / 2;
+				water_shafts = water_path_light(shaft_integrals, shaft_size, uv, water_path, min(18., water_path))*sky_scene_data.height_fog_view.w;
 			} else if (water_d < 0.0 && sky_scene_data.directional_light_count > 0u) {
 				water_shafts = water_sun_shafts(height_fog_origin, ray, water_d, water_path,
 						directional_lights.data[0].direction_energy.xyz,
@@ -498,10 +503,10 @@ void main() {
 	}
 
 #ifndef USE_CUBEMAP_PASS
-	float lens_fade = sky_scene_data.water_extinction.w == 0. ? sky_scene_data.water_scatter.w : 0.;
-	if (lens_fade > 0. || sky_scene_data.water_extinction.w != 0.) {
-		if (water_lens_needed(sky_scene_data.waterline, sky_scene_data.water_near_profile, sky_scene_data.water_profile_control.x, lens_fade)) {
-			float ld = (sky_scene_data.water_extinction.w != 0.) ? water_d
+	float lens_fade = SKY_WATER_LENS_FADE ? sky_scene_data.water_scatter.w : 0.;
+	if (SKY_WATER_LENS_FADE || SKY_CAMERA_WATER) {
+		if (water_lens_needed_bounds(sky_scene_data.water_profile_control.yz, lens_fade)) {
+			float ld = SKY_CAMERA_WATER ? water_d
 					: wave_water_distance(sky_scene_data.waterline, uv, wave_time, sky_scene_data.water_near_profile, sky_scene_data.water_profile_control.x);
 			frag_color.rgb = water_lens(frag_color.rgb, uv, ld, lens_fade);
 		} else {

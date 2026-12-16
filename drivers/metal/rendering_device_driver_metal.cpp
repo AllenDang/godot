@@ -3477,6 +3477,7 @@ void RenderingDeviceDriverMetal::encode_imported_resources(MTL::ComputeCommandEn
 
 void RenderingDeviceDriverMetal::_check_capabilities() {
 	capabilities.device_family = DEVICE_METAL;
+	capabilities.fragment_stores_and_atomics = true;
 	parse_msl_version(device_properties->features.msl_target_version, capabilities.version_major, capabilities.version_minor);
 }
 

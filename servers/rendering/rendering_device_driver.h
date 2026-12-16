@@ -946,6 +946,7 @@ public:
 	struct Capabilities {
 		DeviceFamily device_family = DEVICE_UNKNOWN;
 		bool draw_timestamps = false;
+		bool fragment_stores_and_atomics = false;
 		uint32_t version_major = 1;
 		uint32_t version_minor = 0;
 	};

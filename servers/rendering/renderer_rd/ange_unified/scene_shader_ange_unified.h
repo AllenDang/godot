@@ -68,6 +68,7 @@ public:
 		SHADER_VERSION_WATER_SUBPASS,
 		SHADER_VERSION_LIGHTMAP_WATER_SUBPASS,
 		SHADER_VERSION_WATER_PREPASS,
+		SHADER_VERSION_WATER_PREPASS_INDIRECT,
 		SHADER_VERSION_WATER_UNDERSIDE,
 		SHADER_VERSION_WATER_UNDERSIDE_SUBPASS,
 		SHADER_VERSION_WATER_EARLY_Z,
@@ -311,6 +312,7 @@ public:
 		bool water_bounded_lights = false;
 		bool can_cull_water_lights = false;
 		bool water_early_z = false;
+		bool uses_water_linear_depth = false;
 		DepthDraw depth_draw = DEPTH_DRAW_OPAQUE;
 		DepthTest depth_test = DEPTH_TEST_ENABLED;
 

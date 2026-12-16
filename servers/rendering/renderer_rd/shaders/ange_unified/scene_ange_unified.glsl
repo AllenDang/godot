@@ -766,6 +766,10 @@ void main() {
 
 #VERSION_DEFINES
 
+#ifdef WATER_SUBGROUP_ELECT
+#extension GL_KHR_shader_subgroup_basic : require
+#endif
+
 #define SHADER_IS_SRGB false
 #define SHADER_SPACE_FAR 0.0
 
@@ -964,6 +968,11 @@ layout(location = 1) out vec4 rsm_normal_out;
 #elif defined(MODE_WATER_PREPASS)
 layout(location = 0) out float water_pre_depth;
 layout(location = 1) out vec4 water_pre_normal_rough;
+#ifdef WATER_INDIRECT
+layout(set = 1, binding = 54, std430) restrict buffer ReflectionDispatch {
+	uint x, y, z, groups_x;
+} reflection_dispatch;
+#endif
 #elif defined(MODE_GBUFFER)
 
 layout(location = 0) out vec4 frag_color;
@@ -1394,6 +1403,15 @@ void main() {
 	if (-vertex.z >= opaque_depth || premul_alpha_highp <= 0.0) discard;
 	// Encode per-draw lake-PPR eligibility in the sign of R32F water_pre_depth so
 	// water_reflect_trace / water_reflect_denoise can skip redundant SSR/RT on PPR-covered interiors.
+#ifdef WATER_INDIRECT
+	// Late depth rejection can only cause extra work. Any stored sample enables both passes.
+#ifdef WATER_SUBGROUP_ELECT
+	if (!gl_HelperInvocation && subgroupElect())
+#endif
+	{
+		atomicOr(reflection_dispatch.x, reflection_dispatch.groups_x);
+	}
+#endif
 	float wp_z = max(gl_FragCoord.z, 1e-7);
 	water_pre_depth = (draw_call.uv_offset_or_receiver_slot & 8u) != 0u ? -wp_z : wp_z;
 	// Half-resolution reflection rays trace along a macro-stabilized water normal so high-frequency

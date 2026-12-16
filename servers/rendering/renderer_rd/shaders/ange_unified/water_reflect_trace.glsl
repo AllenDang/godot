@@ -12,6 +12,13 @@
 #include "unified_params_inc.glsl"
 
 layout(local_size_x = 8, local_size_y = 8) in;
+layout(push_constant, std430) uniform TracePush {
+	ivec2 size;
+	ivec2 hiz_size;
+	int max_lod;
+	int sky_max_lod;
+	ivec2 shadow_size;
+} pc;
 layout(set = 0, binding = 2, std140) uniform Unified {
 	AngeUnifiedParams data;
 } unified;
@@ -73,14 +80,13 @@ vec3 water_hit_color(vec2 uv, float roughness) {
 	vec3 crisp = vec3(0.0);
 	if (blend < 1.0) crisp = textureLod(water_scene_color_full, uv, 0.0).rgb * params.luminance_multiplier;
 	if (blend == 0.0) return crisp;
-	float lod = roughness * float(textureQueryLevels(water_radiance) - 1);
+	float lod = roughness * float(pc.max_lod);
 	return mix(crisp, textureLod(water_radiance, uv, lod).rgb, blend);
 }
 
 vec4 water_trace(vec3 surface, vec3 bias, vec3 direction, float roughness, int steps, inout float hit_dist) {
 	vec3 origin = surface + bias;
-	ivec2 size = textureSize(water_hiz, 0);
-	int levels = textureQueryLevels(water_hiz);
+	ivec2 size = pc.hiz_size;
 	// Project a finite water_dir; march in screen coordinates with perspective-correct
 	// depth. Advance to a cell boundary on a miss; on coarse-mip overlap advance analytically
 	// to the conservative min-depth plane before descending so sloped surfaces never stall.
@@ -100,7 +106,7 @@ vec4 water_trace(vec3 surface, vec3 bias, vec3 direction, float roughness, int s
 	float inv_dz = inv_ez - inv_oz;
 	float rcp_dz = abs(inv_dz) > 1e-12 ? (1.0 / inv_dz) : 0.0;
 	float t = inv_pixels;
-	int max_mip = min(levels - 1, 5);
+	int max_mip = min(pc.max_lod, 5);
 	int mip = min(1, max_mip);
 	int climb_hold = 0;
 	for (int i = 0; i < steps && t < 1.0; ++i) {
@@ -174,7 +180,7 @@ float water_sun_visibility(vec3 view, vec3 normal) {
 	vec2 origin = vec2(sun.atlas_tile.x & 65535u, sun.atlas_tile.x >> 16u);
 	vec2 extent = vec2(sun.atlas_tile.y & 65535u, sun.atlas_tile.y >> 16u);
 	origin += (splits.y == splits.w ? vec2(0, c) : vec2(c & 1, c >> 1)) * extent;
-	vec2 texel = coord.xy * vec2(textureSize(pssm, 0)) - origin;
+	vec2 texel = coord.xy * vec2(pc.shadow_size) - origin;
 	if (coord.z <= 0.0 || coord.z >= 1.0 || any(lessThan(texel, vec2(0.5))) || any(greaterThan(texel, extent - 0.5))) return 1.0;
 	float fade = smoothstep(-sun.fade_from, -sun.fade_to, z);
 	return mix(1.0, textureLod(pssm, coord, 0.0), sun.shadow_opacity * (1.0 - fade));
@@ -183,10 +189,10 @@ float water_sun_visibility(vec3 view, vec3 normal) {
 vec3 water_sky(vec3 water_dir, float roughness) {
 	vec3 dir = scene_data_block.data.radiance_inverse_xform * (transpose(mat3(params.camera_to_world)) * water_dir);
 #ifdef USE_RADIANCE_OCTMAP_ARRAY
-	float layer = roughness * float(textureSize(sampler2DArray(radiance_octmap, sky_sampler), 0).z - 1);
+	float layer = roughness * float(pc.sky_max_lod);
 	vec3 color = sample_sky_radiance(dir, floor(layer + 0.5), 0.0).rgb;
 #else
-	vec3 color = sample_sky_radiance(dir, 0.0, roughness * float(textureQueryLevels(sampler2D(radiance_octmap, sky_sampler)) - 1)).rgb;
+	vec3 color = sample_sky_radiance(dir, 0.0, roughness * float(pc.sky_max_lod)).rgb;
 #endif
 	return color * scene_data_block.data.IBL_exposure_normalization * scene_data_block.data.ambient_light_color_energy.a;
 }
@@ -302,7 +308,7 @@ vec3 water_hardware_hit(vec3 origin, vec3 water_dir, float roughness, out float 
 
 void main() {
 	ivec2 p = ivec2(gl_GlobalInvocationID.xy);
-	ivec2 size = imageSize(water_refl_raw);
+	ivec2 size = pc.size;
 	if (any(greaterThanEqual(p, size))) return;
 	float raw_z = texelFetch(water_pre_depth, p, 0).r;
 	if (raw_z == 0.0) {

@@ -57,7 +57,7 @@ struct WaterReflectionBuffers {
 	int tier = 0;
 	uint64_t frame = 0;
 	uint32_t ping = 0;
-	RID water_pre_depth, water_pre_normal_rough, framebuffer;
+	RID water_pre_depth, water_pre_normal_rough, framebuffer, dispatch;
 	RID water_refl_raw, water_refl_hit_dist, water_refl_history[2];
 
 	void prepare(Ref<RenderSceneBuffersRD> p_rb, Size2i p_size, int p_tier);
@@ -202,7 +202,7 @@ private:
 	uint32_t ppr_bounds_capacity = 0;
 	GiHizPyramidShaderRD pyramid_shader;
 	RID pyramid_version;
-	RID pyramid_pipeline[5];
+	RID pyramid_pipeline[2][5];
 	GiScreenDenoiseShaderRD denoise_shader;
 	RID denoise_version;
 	RID denoise_pipeline[SCREEN_VARIANT_COUNT];
@@ -226,19 +226,19 @@ private:
 	bool initialized = false;
 
 	void prepare_pyramid(Ref<RenderSceneBuffersRD> p_rb, ScreenGIHistory &r_history, const RendererEnvironmentStorage::UnifiedLighting &p_quality, bool p_radiance, bool p_water);
-	void reduce_pyramid(ScreenGIHistory::CachedResources &rc, uint32_t dst, RID src_z, RID src_color, bool water);
+	void reduce_pyramid(ScreenGIHistory::CachedResources &rc, uint32_t dst, RID src_z, RID src_color, bool water, bool full_water_hiz);
 public:
 	RID project_lake(Ref<RenderSceneBuffersRD> rb, ScreenGIHistory &history, const Vector4 &plane, const LocalVector<float> &layer_bounds);
 	struct WaterRayInputs {
 		RID tlas, materials, scene, sky, next_sky, lights, shadow, shadow_sampler, probes;
 	};
 	bool supports_water_rt() const { return rt_supported; }
-	RID reflect_water(WaterReflectionBuffers &r, const ScreenGIHistory::CachedResources &cache, RID scene_color_full, RID lake_reflection, RID unified, RID geometry, RID voxel_params, const ScreenGITextures &screen, const WaterRayInputs &rt);
+	RID reflect_water(WaterReflectionBuffers &r, const ScreenGIHistory::CachedResources &cache, RID scene_color_full, RID lake_reflection, RID unified, RID geometry, RID voxel_params, const ScreenGITextures &screen, const WaterRayInputs &rt, RID indirect_dispatch);
 	RID project_caustics(Ref<RenderSceneBuffersRD> rb, WaterCausticsCache &previous, int size, RID detail, const Vector3 &sun, float time, Vector4 wind, RID normals, Vector2 sea_origin, Vector2 center);
 	RID project_water_profile(RID unified, const WaterNearSource &source, Vector2 eye, float time);
 	RID project_water_shafts(Ref<RenderSceneBuffersRD> rb, RID unified, RID lights, RID atlas,
 		RID shadow_sampler, RID caustics, const Projection &projection, const Transform3D &camera, float time, int frame, int tier);
-	void produce_water_pyramid(Ref<RenderSceneBuffersRD> p_rb, ScreenGIHistory &r_history, const RendererEnvironmentStorage::UnifiedLighting &p_quality, const Projection &p_projection, const Transform3D &p_camera, RID p_saved_depth, uint64_t p_frame, bool p_m1_valid);
+	void produce_water_pyramid(Ref<RenderSceneBuffersRD> p_rb, ScreenGIHistory &r_history, const RendererEnvironmentStorage::UnifiedLighting &p_quality, const Projection &p_projection, const Transform3D &p_camera, RID p_saved_depth, uint64_t p_frame, bool p_full_water_hiz, bool p_m1_valid);
 	void initialize();
 	void free();
 

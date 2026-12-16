@@ -362,7 +362,7 @@ private:
 		bool water_input = false;
 		bool water_early_z = false;
 		bool water_subpass_early_z = false;
-		bool water_prepass = false;
+		SceneShaderAngeUnified::ShaderVersion water_prepass_version = SceneShaderAngeUnified::SHADER_VERSION_MAX;
 		bool water_underside = false;
 		bool water_depth_write = false;
 		const TileLightFeatures *water_zbin = nullptr;
@@ -435,7 +435,7 @@ private:
 		RID voxel_geom;
 		RID voxel_params;
 		RID screen_rad;
-		RID water_depth, water_hiz, water_radiance, water_input, lake_reflection;
+		RID water_depth, water_hiz, water_radiance, water_input, lake_reflection, water_dispatch;
 		RID water_reflection_resolved, water_caustics_map, water_height_grid, water_shafts, water_scene_color_full, water_wave_field, water_reflection_guide;
 	};
 	static constexpr uint32_t RP_USET_MEMO_BUCKETS = 32;

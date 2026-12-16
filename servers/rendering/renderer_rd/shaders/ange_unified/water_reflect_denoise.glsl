@@ -25,10 +25,7 @@ void main() {
 	ivec2 size = imageSize(resolved);
 	if (any(greaterThanEqual(p, size))) return;
 	float raw_z = texelFetch(water_pre_depth, p, 0).r;
-	if (raw_z == 0.0) {
-		imageStore(resolved, p, vec4(0.0));
-		return;
-	}
+	if (raw_z == 0.0) return; // Destination is cleared even on zero-coverage frames.
 	float raw_dist = texelFetch(water_refl_hit_dist, p, 0).r;
 	if (raw_dist < 0.0) {
 		imageStore(resolved, p, texelFetch(water_refl_raw, p, 0));
