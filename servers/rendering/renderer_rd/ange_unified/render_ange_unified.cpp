@@ -3110,7 +3110,7 @@ void RenderAngeUnified::_render_scene(RenderDataRD *p_render_data, const Color &
 				const bool flora_populated = flora_has_velocity || velocity_cleared_by_flora_subpass;
 				bool need_draw = scene_state.has_dynamic_opaque_motion || scene_state.has_moving_alpha_motion;
 				if (!need_draw && scene_state.has_static_alpha_motion) {
-					// Only TSR, DoF and motion blur have an explicit stationary sentinel path.
+					// Only TSR, ASR, DoF and motion blur have an explicit stationary sentinel path.
 					// Native converters and the fragment upscaler reproject through depth.
 					const auto &scene = *p_render_data->scene_data;
 					bool stationary = rb_data->prev_frame_valid && scene.cam_transform == scene.prev_cam_transform &&
@@ -3120,7 +3120,7 @@ void RenderAngeUnified::_render_scene(RenderDataRD *p_render_data, const Color &
 					}
 					// Single-view motion subtracts jitter. Multiview writes the raw NDC delta.
 					const bool auto_metal = fx.upscaler == ViewportPostFX::AUTO && RD::get_singleton()->has_feature(RD::SUPPORTS_METALFX_TEMPORAL);
-					const bool implicit_zero = !using_engine_taau || (eff_upscaler == ViewportPostFX::TSR && !auto_metal);
+					const bool implicit_zero = !using_engine_taau || (!auto_metal && (eff_upscaler == ViewportPostFX::TSR || eff_upscaler == ViewportPostFX::ASR));
 					need_draw = !stationary || !implicit_zero || (is_multiview && scene.taa_jitter != scene.prev_taa_jitter) ||
 							flora_populated || using_debug_mvs || ce_needs_mvs || !cache_clears || rb->uses_multisample_motion() ||
 							rb->get_effective_internal_size() != rb->get_prev_effective_internal_size();

@@ -173,8 +173,11 @@ private:
 		float film_grain[4];
 		float sep_trans_params[4]; // xy = internal_size, z = near_z, w = far_z
 		int32_t sep_trans_rect[4];
+		float glow_size_inv[4];
 	};
-	static_assert(sizeof(CinemaOpticsUBOData) == 96);
+	static_assert(sizeof(CinemaOpticsUBOData) == 112);
+	CinemaOpticsUBOData cached_cinema_ubo{};
+	bool cinema_ubo_valid = false;
 	RID cinema_ubo;
 
 	struct TonemapMobile {
@@ -254,6 +257,8 @@ public:
 		float local_detail_strength = 1.00f;
 		Vector2 ray_scale;
 		RID combined_lut;
+		uint32_t lut_size = 0;
+		bool lut_all_graded = false;
 		uint32_t display_space = RD::COLOR_SPACE_REC709_NONLINEAR_SRGB;
 		bool intermediate = false;
 		bool encoded_lut = false;
@@ -262,6 +267,7 @@ public:
 			uint32_t flags = (display_space << 3) | (intermediate ? 0x100u : 0u);
 			if (combined_lut.is_valid()) {
 				flags |= (tetrahedral ? 2u : 1u) | (encoded_lut ? 4u : 0u);
+				flags |= (lut_all_graded ? 0x200u : 0u) | ((lut_size & 0xffu) << 10);
 			}
 			return flags;
 		}

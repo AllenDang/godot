@@ -49,10 +49,10 @@ bool ASRTemporalUpscaler::configure(RenderSceneBuffersRD &rb, const Configuratio
 	return true;
 }
 
-void ASRTemporalUpscaler::draw(Pass pass, RID fb, RID set, const Rect2i &region) {
+void ASRTemporalUpscaler::draw(Pass pass, RID fb, RID set, const Rect2i &region, uint32_t spec) {
 	RD *rd = RD::get_singleton();
 	auto list = rd->draw_list_begin(fb, RD::DRAW_IGNORE_COLOR_ALL, Vector<Color>(), 1.0f, 0, region);
-	rd->draw_list_bind_render_pipeline(list, pipelines[pass].get_render_pipeline(RD::INVALID_ID, rd->framebuffer_get_format(fb)));
+	rd->draw_list_bind_render_pipeline(list, pipelines[pass].get_render_pipeline(RD::INVALID_ID, rd->framebuffer_get_format(fb), false, 0, spec));
 	rd->draw_list_bind_uniform_set(list, set, 0);
 	rd->draw_list_draw(list, false, 1, 3);
 	rd->draw_list_end();
@@ -81,11 +81,15 @@ StringName ASRTemporalUpscaler::resolve(RenderSceneBuffersRD &rb, const Frame &f
 		RENDER_TIMESTAMP("ASR: Prepare");
 	}
 	RID prep_fb = fbs->get_cache(ycocg, motion, curr_ld);
+	// The high bit makes PipelineCacheRD supply all four booleans, including false.
+	const uint32_t prepare_spec = uint32_t(f.static_motion || rb.is_velocity_static_cleared()) |
+			(uint32_t(f.camera_stationary) << 1) | (uint32_t(rb.is_reactive_mask_empty()) << 2) |
+			(uint32_t(f.simple_persp) << 3) | (1u << 4);
 	draw(PREPARE, prep_fb,
 			sets->get_cache(kernels[PREPARE], 0, params,
 					sample(1, f.color), sample(2, f.depth), sample(3, f.velocity), sample(4, f.reactive),
 					sample(5, prev_ld, true), sample(8, f.previous_exposure)),
-			prep_region);
+			prep_region, prepare_spec);
 	if (f.eye == 0) {
 		RENDER_TIMESTAMP("ASR: Accumulate");
 	}

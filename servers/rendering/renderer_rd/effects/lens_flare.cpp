@@ -36,6 +36,7 @@ public:
 	uint64_t cut = 0;
 	uint64_t last_frame = 0;
 	double last_time = -1.0;
+	bool any_occluded_emitter = false;
 	uint32_t parity = 0;
 	uint32_t views = 0;
 	Size2i size;
@@ -129,6 +130,8 @@ void LensFlare::process(const Ref<RenderSceneBuffersRD> &rb, uint32_t eye, RID s
 	const float base_exposure = metering ? 1.0f : settings.exposure;
 	const float scale = settings.luminance_multiplier * base_exposure;
 	const float analysis_scale = base_exposure;
+	const bool has_ana = settings.anamorphic_ratio > 0.0f && rb->has_texture(RB_SCOPE_GLOW, RB_TEX_GLOW_DOWN);
+	const bool can_premul_ana = has_ana && settings.use_glow && settings.mean.is_valid() && (settings.lens_dirt || settings.glow_map_strength <= 0.01f);
 	bool halation_produced = false;
 	if (settings.halation > 0.0f) {
 		if (eye == 0) {
@@ -136,7 +139,8 @@ void LensFlare::process(const Ref<RenderSceneBuffersRD> &rb, uint32_t eye, RID s
 		}
 		enum Mode { EXTRACT = 0,
 			WIDE_H = 1,
-			COMBINE = 2 };
+			COMBINE = 2,
+			SCALE = 3 };
 		struct Params {
 			int32_t mode, eye;
 			float scale, threshold;
@@ -157,12 +161,21 @@ void LensFlare::process(const Ref<RenderSceneBuffersRD> &rb, uint32_t eye, RID s
 		run(WIDE_H, eighth, core_q, wide_e);
 		run(COMBINE, quarter, core_q, output, wide_e);
 		settings.halation_tex = rb->get_texture(scope, SNAME("halation"));
+		// If the final ghosts pass would have scaled halation alone, keep its
+		// texture-format rounding *before* bilinear upsampling. Reuse the spent core.
+		if (views == 1 && settings.lens_flare_intensity > 0.0f && settings.lens_flare_occlusion_enabled &&
+				emitters.is_empty() && !settings.lens_dirt && !can_premul_ana && settings.halation != 1.0f) {
+			Params params{ SCALE, layer, settings.halation, 0.0f, 0u, {} };
+			dispatch(HALATION, quarter, params, sample_nearest(0, output), sample(1, output), exposure(2), image(3, core_q));
+			settings.halation_tex = rb->get_texture(scope, SNAME("halation_q"));
+			settings.halation = 1.0f;
+		}
 		halation_produced = true;
 	}
 
 	bool ana_premultiplied_this_frame = false;
 	bool halation_folded_into_ana = false;
-	if (settings.anamorphic_ratio > 0.0f && rb->has_texture(RB_SCOPE_GLOW, RB_TEX_GLOW_DOWN)) {
+	if (has_ana) {
 		if (eye == 0) {
 			RENDER_TIMESTAMP("Optics: Anamorphic");
 		}
@@ -193,7 +206,6 @@ void LensFlare::process(const Ref<RenderSceneBuffersRD> &rb, uint32_t eye, RID s
 		RID s3 = texture(SNAME("streak_3"), s3_dims);
 		RID out = texture(SNAME("anamorphic"), quarter);
 
-		const bool can_premul_ana = settings.use_glow && settings.mean.is_valid() && (settings.lens_dirt || settings.glow_map_strength <= 0.01f);
 		const bool want_fold_hal = can_premul_ana && halation_produced;
 		const bool want_fold_into_flare = can_premul_ana && !settings.lens_dirt && settings.lens_flare_intensity > 0.0f;
 		const bool premul_ana = want_fold_hal || want_fold_into_flare;
@@ -227,6 +239,7 @@ void LensFlare::process(const Ref<RenderSceneBuffersRD> &rb, uint32_t eye, RID s
 		const uint64_t frame = RSG::rasterizer->get_frame_number();
 		bool reset = false;
 		if (eye == 0) {
+			view->any_occluded_emitter = false;
 			reset = view->size != size || view->views != views || view->camera != scene.camera ||
 					view->cut != scene.cut_revision || view->last_frame + 1 != frame;
 			if (view->size != size || view->views != views) {
@@ -270,6 +283,7 @@ void LensFlare::process(const Ref<RenderSceneBuffersRD> &rb, uint32_t eye, RID s
 			u.color_type[i][3] = emitters[i].color_type.w;
 		}
 		u.count = emitter_count;
+		view->any_occluded_emitter |= emitter_count != 0;
 		// Track elapsed scene time so 12 Hz occlusion EMA remains frame-rate independent;
 		// zero-dt synchronous redraws (force_draw / paused capture) resolve current depth occlusion directly.
 		double elapsed = dt;
@@ -296,6 +310,7 @@ void LensFlare::process(const Ref<RenderSceneBuffersRD> &rb, uint32_t eye, RID s
 		RID vis_prev = rb->get_texture_slice(RB_SCOPE_FLARE_OCCLUSION, view->parity ? SNAME("vis_0") : SNAME("vis_1"), eye, 0);
 		RID vis_curr = rb->get_texture_slice(RB_SCOPE_FLARE_OCCLUSION, view->parity ? SNAME("vis_1") : SNAME("vis_0"), eye, 0);
 		RD::Uniform u_emitters(RD::UNIFORM_TYPE_UNIFORM_BUFFER, 0, view->uniforms[eye]);
+		// Even count == 0 writes zero to all EMA slots for the following frame.
 		if (settings.lens_flare_occlusion_enabled && depth.is_valid()) {
 			RID occ_set = sets->get_cache(kernels[OCCLUSION], 0, u_emitters, sample_nearest(1, depth), sample_nearest(2, vis_prev), image(3, vis_curr));
 			auto list = rd->compute_list_begin();
@@ -305,52 +320,66 @@ void LensFlare::process(const Ref<RenderSceneBuffersRD> &rb, uint32_t eye, RID s
 			rd->compute_list_end();
 		}
 
-		struct Extract {
-			int32_t eye;
-			float scale, threshold;
-			uint32_t use_analysis;
-		};
-		struct Ghosts {
-			float dispersion, radius, aspect, yaw;
-			int32_t x, y;
-			float starburst_intensity;
-			float blade_rotation_rad;
-			int32_t aperture_blades;
-			uint32_t occlusion_enabled;
-			float exposure_scale;
-			float flare_scale;
-			float halation_scale;
-			int32_t eye;
-			uint32_t pad1, pad2;
-		};
-		static_assert(sizeof(Extract) == 16 && sizeof(Ghosts) == 64);
-		RID bright = texture(SNAME("bright"), quarter);
-		RID flare = texture(SNAME("flare"), quarter);
-		if (!settings.lens_flare_occlusion_enabled) {
-			dispatch(THRESHOLD, quarter, Extract{ layer, use_analysis ? analysis_scale : scale, settings.lens_flare_threshold, use_analysis ? 1u : 0u }, sample(0, use_analysis ? analysis : source), exposure(1), image(2, bright));
-		}
-		RID vis_read = settings.lens_flare_occlusion_enabled ? vis_curr : TextureStorage::get_singleton()->texture_rd_get_default(TextureStorage::DEFAULT_RD_TEXTURE_WHITE);
-		const bool fuse_ana_into_flare = !settings.lens_dirt && ana_premultiplied_this_frame;
-		const bool fuse_hal_into_flare = !settings.lens_dirt && !fuse_ana_into_flare && halation_produced;
-		RID add_read = fuse_ana_into_flare ? rb->get_texture_slice(scope, SNAME("anamorphic"), eye, 0) :
-											 (fuse_hal_into_flare ? rb->get_texture_slice(scope, SNAME("halation"), eye, 0) : black);
-		const float add_scale = fuse_ana_into_flare ? 1.0f : (fuse_hal_into_flare ? settings.halation : 0.0f);
-		RD::Uniform u_ghost_emitters(RD::UNIFORM_TYPE_UNIFORM_BUFFER, 2, view->uniforms[eye]);
-		auto run = [&](RID src, RID dst, int x, int y, float flare_scale = 1.0f, float halation_scale = 0.0f) {
-			Ghosts params{
-				settings.ghost_dispersion, settings.halo_radius, aspect, yaw, x, y,
-				settings.lens_flare_starburst_intensity, settings.blade_rotation_rad,
-				settings.aperture_blades, settings.lens_flare_occlusion_enabled ? 1u : 0u,
-				MAX(scale, 1e-4f), flare_scale, halation_scale, layer, 0u, 0u
+		// Multiview shares a single set of tonemap flags. Populate every
+		// slice there, including the additive term on an empty eye.
+		if (!settings.lens_flare_occlusion_enabled || emitter_count != 0 || views > 1) {
+			struct Extract {
+				int32_t eye;
+				float scale, threshold;
+				uint32_t use_analysis;
 			};
-			dispatch(GHOSTS, quarter, params, sample(0, src), image(1, dst), u_ghost_emitters, sample_nearest(3, vis_read), sample_nearest(4, add_read), exposure(5));
-		};
-		run(settings.lens_flare_occlusion_enabled ? black : bright, flare, 0, 0);
-		run(flare, bright, 1, 0);
-		run(bright, flare, 0, 1, (fuse_ana_into_flare || fuse_hal_into_flare) ? settings.lens_flare_intensity : 1.0f, add_scale);
-		settings.lens_flare_tex = rb->get_texture(scope, SNAME("flare"));
-		folded_into_flare = fuse_ana_into_flare || fuse_hal_into_flare;
-		folded_ana_into_flare = fuse_ana_into_flare;
+			struct Ghosts {
+				float dispersion, radius, aspect, yaw;
+				int32_t x, y;
+				float starburst_intensity;
+				float blade_rotation_rad;
+				int32_t aperture_blades;
+				uint32_t occlusion_enabled;
+				float exposure_scale;
+				float flare_scale;
+				float halation_scale;
+				int32_t eye;
+				uint32_t pad1, pad2;
+			};
+			static_assert(sizeof(Extract) == 16 && sizeof(Ghosts) == 64);
+			RID bright = texture(SNAME("bright"), quarter);
+			RID flare = texture(SNAME("flare"), quarter);
+			if (!settings.lens_flare_occlusion_enabled) {
+				dispatch(THRESHOLD, quarter, Extract{ layer, use_analysis ? analysis_scale : scale, settings.lens_flare_threshold, use_analysis ? 1u : 0u }, sample(0, use_analysis ? analysis : source), exposure(1), image(2, bright));
+			}
+			RID vis_read = settings.lens_flare_occlusion_enabled ? vis_curr : TextureStorage::get_singleton()->texture_rd_get_default(TextureStorage::DEFAULT_RD_TEXTURE_WHITE);
+			const bool fuse_ana_into_flare = !settings.lens_dirt && ana_premultiplied_this_frame;
+			const bool fuse_hal_into_flare = !settings.lens_dirt && !fuse_ana_into_flare && halation_produced;
+			RID add_read = fuse_ana_into_flare ? rb->get_texture_slice(scope, SNAME("anamorphic"), eye, 0) :
+												 (fuse_hal_into_flare ? rb->get_texture_slice(scope, SNAME("halation"), eye, 0) : black);
+			const float add_scale = fuse_ana_into_flare ? 1.0f : (fuse_hal_into_flare ? settings.halation : 0.0f);
+			RD::Uniform u_ghost_emitters(RD::UNIFORM_TYPE_UNIFORM_BUFFER, 2, view->uniforms[eye]);
+			auto run = [&](RID src, RID dst, int x, int y, float flare_scale = 1.0f, float halation_scale = 0.0f) {
+				Ghosts params{
+					settings.ghost_dispersion, settings.halo_radius, aspect, yaw, x, y,
+					settings.lens_flare_starburst_intensity, settings.blade_rotation_rad,
+					settings.aperture_blades, settings.lens_flare_occlusion_enabled ? 1u : 0u,
+					MAX(scale, 1e-4f), flare_scale, halation_scale, layer, 0u, 0u
+				};
+				dispatch(GHOSTS, quarter, params, sample(0, src), image(1, dst), u_ghost_emitters, sample_nearest(3, vis_read), sample_nearest(4, add_read), exposure(5));
+			};
+			run(settings.lens_flare_occlusion_enabled ? black : bright, flare, 0, 0);
+			run(flare, bright, 1, 0);
+			run(bright, flare, 0, 1, (fuse_ana_into_flare || fuse_hal_into_flare) ? settings.lens_flare_intensity : 1.0f, add_scale);
+			settings.lens_flare_tex = rb->get_texture(scope, SNAME("flare"));
+			folded_into_flare = fuse_ana_into_flare || fuse_hal_into_flare;
+			folded_ana_into_flare = fuse_ana_into_flare;
+		}
+		if (eye + 1 == views && settings.lens_flare_occlusion_enabled && !view->any_occluded_emitter) {
+			if (folded_into_flare && !folded_ana_into_flare) {
+				// In multiview this is just the pre-scaled halation array.
+				settings.halation_tex = settings.lens_flare_tex;
+				settings.halation = 1.0f;
+			}
+			folded_into_flare = false;
+			settings.lens_flare_intensity = 0.0f;
+			settings.lens_flare_tex = views == 1 ? black : RID();
+		}
 	}
 
 	if (eye + 1 == views) {

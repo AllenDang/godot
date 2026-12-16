@@ -338,7 +338,7 @@ void ToneMapper::tonemapper_mobile(RID p_source_color, RID p_dst_framebuffer, co
 			spec_constant |= TONEMAP_MOBILE_FLAG_USE_SEP_TRANS_UPSCALED;
 		}
 	}
-	if (cinema_flags != 0 || use_sep_trans || (use_coc && !native_coc)) {
+	if (p_settings.use_glow || cinema_flags != 0 || use_sep_trans || (use_coc && !native_coc)) {
 		const float aspect = float(p_settings.texture_size.x) / MAX(float(p_settings.texture_size.y), 1.0f);
 		const float r2_corner = 0.25f * (aspect * aspect + 1.0f);
 		const float k1 = p_settings.lens_distortion;
@@ -351,9 +351,24 @@ void ToneMapper::tonemapper_mobile(RID p_source_color, RID p_dst_framebuffer, co
 			{ p_settings.chromatic_aberration, k1, zoom, p_settings.vignette_physical ? p_settings.vignette_tan_half_fov : 0.0f },
 			{ p_settings.film_grain_intensity, p_settings.film_grain_size_px, p_settings.film_grain_color_amount, p_settings.vignette_physical ? p_settings.vignette_cats_eye : 0.0f },
 			{ float(p_settings.sep_trans_internal_size.x), float(p_settings.sep_trans_internal_size.y), p_settings.sep_trans_near_z, p_settings.sep_trans_far_z },
-			{ rect.position.x, rect.position.y, rect.get_end().x, rect.get_end().y }
+			{ rect.position.x, rect.position.y, rect.get_end().x, rect.get_end().y },
+			{}
 		};
-		RD::get_singleton()->buffer_update(cinema_ubo, 0, sizeof(data), &data);
+		RD *rd = RD::get_singleton();
+		if (p_settings.use_glow && p_settings.glow_texture.is_valid()) {
+			const Size2i size = rd->texture_size(p_settings.glow_texture);
+			if (size.x > 0 && size.y > 0) {
+				data.glow_size_inv[0] = float(size.x);
+				data.glow_size_inv[1] = float(size.y);
+				data.glow_size_inv[2] = 1.0f / float(size.x);
+				data.glow_size_inv[3] = 1.0f / float(size.y);
+			}
+		}
+		if (!cinema_ubo_valid || memcmp(&cached_cinema_ubo, &data, sizeof(data)) != 0) {
+			rd->buffer_update(cinema_ubo, 0, sizeof(data), &data);
+			cached_cinema_ubo = data;
+			cinema_ubo_valid = true;
+		}
 	}
 
 	int mode = p_settings.use_1d_color_correction ? TONEMAP_MOBILE_MODE_1D_LUT : TONEMAP_MOBILE_MODE_NORMAL;

@@ -70,6 +70,43 @@ layout(set = 0, binding = 4) uniform sampler2D reactive;
 layout(set = 0, binding = 5) uniform sampler2D normal_roughness;
 #endif
 
+#ifdef ASR_PREPARE
+// Row-major neighborhood. At an integer gather coordinate, w,z are the
+// preceding row and x,y the current row. Clamp to the active DRS extent.
+struct DepthRows {
+	vec3 top;
+	vec3 mid;
+	vec3 bottom;
+};
+
+DepthRows gather_depth_rows(ivec2 p, ivec2 next) {
+	vec2 inv_tex = params.inv_internal_size;
+	vec4 a = textureGather(depth, vec2(p) * inv_tex, 0);
+	vec4 b = textureGather(depth, vec2(next.x, p.y) * inv_tex, 0);
+	vec4 c = textureGather(depth, vec2(p.x, next.y) * inv_tex, 0);
+	return DepthRows(vec3(a.wz, b.z), vec3(a.xy, b.y), vec3(c.xy, texelFetch(depth, next, 0).r));
+}
+
+void closest_depth(DepthRows d, ivec3 cx, ivec3 cy, out ivec2 closest, out float z) {
+	z = finite_value(d.mid.y);
+	closest = ivec2(cx.y, cy.y);
+	vec3 peaks = max(max(d.top, d.bottom), d.mid);
+	float z_max = max(max(peaks.x, peaks.y), peaks.z);
+	// Center wins equal depths, then the first maximum in raster order.
+	if (z_max > z) {
+		z = z_max;
+		if (d.top.x == z) closest = ivec2(cx.x, cy.x);
+		else if (d.top.y == z) closest = ivec2(cx.y, cy.x);
+		else if (d.top.z == z) closest = ivec2(cx.z, cy.x);
+		else if (d.mid.x == z) closest = ivec2(cx.x, cy.y);
+		else if (d.mid.z == z) closest = ivec2(cx.z, cy.y);
+		else if (d.bottom.x == z) closest = ivec2(cx.x, cy.z);
+		else if (d.bottom.y == z) closest = ivec2(cx.y, cy.z);
+		else closest = ivec2(cx.z, cy.z);
+	}
+}
+#endif
+
 struct Geometry {
 	vec2 motion;
 	float linear_z;

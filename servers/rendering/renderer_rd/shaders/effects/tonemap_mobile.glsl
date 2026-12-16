@@ -67,6 +67,7 @@ layout(set = 0, binding = 12, std140) uniform CinemaOpticsUBO {
 	vec4 film_grain;
 	vec4 sep_trans_params; // xy = internal_size, z = near_z, w = far_z
 	ivec4 sep_trans_rect;
+	vec4 glow_size_inv;
 } cinema;
 
 layout(set = 0, binding = 4) uniform sampler2DArray stbn_atlas;
@@ -164,22 +165,24 @@ vec3 apply_tonemapping(vec3 color, out bool out_already_srgb, out bool out_ap1) 
 	bool working_acescg = (params.optics & 8u) != 0u;
 	out_ap1 = working_acescg;
 	if (use_combined_lut) {
-		vec4 lut = sample_combined_lut(combined_lut, color, use_tetrahedral_lut);
 		uint space = (params.lut_interpolation >> 3) & 7u;
 		bool use_rec709 = use_bcs || (params.lut_interpolation & 0x100u) != 0u;
-		// A graded LUT stores display primaries. Identity cells bypass it in the working space.
-		out_ap1 = working_acescg && lut.a == 0.0 && use_rec709;
-		if (lut.a == 0.0) {
+		// Alpha is uniform across the lattice. Identity still uses the combined display transform.
+		bool all_graded = (params.lut_interpolation & 0x200u) != 0u;
+		out_ap1 = working_acescg && !all_graded && use_rec709;
+		if (!all_graded) {
 			return use_rec709 ? color : to_display_primaries(color, working_acescg, space);
 		}
+		int n = int((params.lut_interpolation >> 10) & 0xffu);
+		vec3 lut = sample_combined_lut_rgb(combined_lut, color, use_tetrahedral_lut, n);
 		// Fast path: LUT already stores sRGB-encoded display values and no linear post-tonemap work
 		// (BCS, softlight glow, or Rec.709 override) follows — skip srgb_to_linear + linear_to_srgb (6 pows!).
 		const bool can_keep_srgb = !use_bcs && convert_to_srgb && !(use_glow && glow_mode_softlight && !use_physical_glow);
 		if (can_keep_srgb && !use_rec709 && (params.lut_interpolation & 4u) != 0u) {
 			out_already_srgb = true;
-			return lut.rgb;
+			return lut;
 		}
-		vec3 value = (params.lut_interpolation & 4u) != 0u ? srgb_to_linear(lut.rgb) : lut.rgb;
+		vec3 value = (params.lut_interpolation & 4u) != 0u ? srgb_to_linear(lut) : lut;
 		if (use_rec709) value = display_to_rec709(value, space);
 		return value;
 	}
@@ -215,8 +218,12 @@ vec2 footprint_uv_fast(vec2 uv, vec2 size, vec2 inv_size, vec2 width, vec2 inv_w
 	return (floor(lo) + 0.5 + clamp((fract(lo) + width - 1.0) * inv_width, 0.0, 1.0)) * inv_size;
 }
 hvec3 gather_glow(vec2 uv) {
-	vec2 size = vec2(textureSize(source_glow, 0).xy);
-	vec2 inv_size = 1.0 / size;
+	vec2 size = cinema.glow_size_inv.xy;
+	vec2 inv_size = cinema.glow_size_inv.zw;
+	if (size.x <= 0.5) {
+		size = vec2(textureSize(source_glow, 0).xy);
+		inv_size = 1.0 / size;
+	}
 	vec2 delta = 0.5 * inv_size;
 	if (use_physical_glow) {
 		if (use_even_glow_extent && !use_lens_distortion && all(equal(params.src_pixel_size, params.dest_pixel_size))) {
@@ -1009,7 +1016,11 @@ void main() {
 #else
 	int eye = 0;
 #endif
+#ifdef USE_MULTIVIEW
 	vec2 adaptation = texelFetch(u_exposure, ivec3(0, 0, min(eye, textureSize(u_exposure, 0).z - 1)), 0).ag;
+#else
+	vec2 adaptation = texelFetch(u_exposure, ivec3(0), 0).ag;
+#endif
 	exposure *= adaptation.x / adaptation.y;
 	global_exposure = exposure;
 	float P = adaptation.y;

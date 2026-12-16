@@ -21,7 +21,7 @@ class ASRTemporalUpscaler final : public TemporalUpscaler {
 	const StringName history[2] = { SNAME("history_0"), SNAME("history_1") };
 	const StringName luma_depth[2] = { SNAME("luma_depth_0"), SNAME("luma_depth_1") };
 
-	void draw(Pass pass, RID fb, RID set, const Rect2i &region);
+	void draw(Pass pass, RID fb, RID set, const Rect2i &region, uint32_t spec = 0);
 
 public:
 	~ASRTemporalUpscaler() override;

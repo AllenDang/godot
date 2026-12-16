@@ -19,7 +19,14 @@ void main() {
 #include "../half_inc.glsl"
 
 #define TEMPORAL_INPUT
+#define ASR_PREPARE
 #include "temporal_reconstruction_inc.glsl"
+
+layout(constant_id = 0) const bool opt_static_velocity = false;
+layout(constant_id = 1) const bool opt_cam_stationary = false;
+layout(constant_id = 2) const bool opt_empty_reactive = false;
+layout(constant_id = 3) const bool opt_simple_persp = false;
+layout(constant_id = 4) const bool opt_specialized = false;
 
 layout(set = 0, binding = 5) uniform sampler2D prev_luma_depth;
 layout(set = 0, binding = 8) uniform sampler2D pre_exposure;
@@ -29,7 +36,7 @@ layout(location = 2) out vec4 out_luma_depth;
 
 // Arm ASR Pass 1 (Prepare + Lock/Disocclusion):
 // AFBC/UBWC raster MRT fragment pass: converts HDR color into Karis-perceptual YCoCg in FP16,
-// dilates foreground motion vectors using direct L1-cached texelFetch (zero LDS/barrier overhead),
+// dilates foreground motion vectors using three depth gathers and one scalar fetch,
 // and computes combined depth + temporal-luma disocclusion confidence at render resolution.
 void main() {
 	ivec2 size = ivec2(params.render_size);
@@ -39,37 +46,47 @@ void main() {
 
 	hvec3 y = to_perceptual_h(ycocg_h(finite_hdr_h(hvec3(texelFetch(color, p, 0).rgb))));
 
-	// Center first, then 8 neighbors. IEEE-754 (NaN > z) is false, so only center needs finite_value.
-	float z = finite_value(texelFetch(depth, p, 0).r);
-	ivec2 closest = p;
-	for (int dy = -1; dy <= 1; ++dy) {
-		int ty = clamp(p.y + dy, 0, max_src.y);
-		for (int dx = -1; dx <= 1; ++dx) {
-			if (dx == 0 && dy == 0) {
-				continue;
-			}
-			ivec2 tap = ivec2(clamp(p.x + dx, 0, max_src.x), ty);
-			float d = texelFetch(depth, tap, 0).r;
-			if (d > z) {
-				z = d;
-				closest = tap;
-			}
+	ivec3 cx = clamp(p.x + ivec3(-1, 0, 1), ivec3(0), ivec3(max_src.x));
+	ivec3 cy = clamp(p.y + ivec3(-1, 0, 1), ivec3(0), ivec3(max_src.y));
+	ivec2 closest;
+	float closest_z;
+	closest_depth(gather_depth_rows(p, ivec2(cx.z, cy.z)), cx, cy, closest, closest_z);
+
+	bool simple_persp = opt_specialized ? opt_simple_persp : (params.has_normals & 2u) != 0u;
+	bool cam_stationary = opt_specialized ? opt_cam_stationary : (params.has_normals & 4u) != 0u;
+	vec2 closest_uv = (vec2(closest) + 0.5 + params.jitter) / params.render_size;
+	vec4 clip = vec4(2.0 * closest_uv - 1.0, closest_z, 1.0);
+	float view_z, view_w;
+	if (simple_persp) {
+		view_z = fma(params.inverse_projection[2].z, closest_z, params.inverse_projection[3].z);
+		view_w = fma(params.inverse_projection[2].w, closest_z, params.inverse_projection[3].w);
+	} else {
+		view_z = dot(vec4(params.inverse_projection[0].z, params.inverse_projection[1].z, params.inverse_projection[2].z, params.inverse_projection[3].z), clip);
+		view_w = dot(vec4(params.inverse_projection[0].w, params.inverse_projection[1].w, params.inverse_projection[2].w, params.inverse_projection[3].w), clip);
+	}
+	float g_linear_z = clamp(finite_value(-view_z / max(view_w, 1e-8)), 0.0, 65000.0);
+	float g_expected_z;
+	vec4 prev;
+	if (cam_stationary) {
+		prev = clip;
+		g_expected_z = g_linear_z;
+	} else {
+		prev = params.reprojection * clip;
+		float old_vz, old_vw;
+		if (simple_persp) {
+			old_vz = fma(params.previous_inverse_projection[2].z, prev.z, params.previous_inverse_projection[3].z * prev.w);
+			old_vw = fma(params.previous_inverse_projection[2].w, prev.z, params.previous_inverse_projection[3].w * prev.w);
+		} else {
+			old_vz = dot(vec4(params.previous_inverse_projection[0].z, params.previous_inverse_projection[1].z, params.previous_inverse_projection[2].z, params.previous_inverse_projection[3].z), prev);
+			old_vw = dot(vec4(params.previous_inverse_projection[0].w, params.previous_inverse_projection[1].w, params.previous_inverse_projection[2].w, params.previous_inverse_projection[3].w), prev);
 		}
+		g_expected_z = prev.w > 0.0 ? clamp(finite_value(-old_vz / max(old_vw, 1e-8)), 0.0, 65000.0) : -1.0;
 	}
 
-	vec2 closest_uv = (vec2(closest) + 0.5 + params.jitter) / params.render_size;
-	vec4 clip = vec4(2.0 * closest_uv - 1.0, z, 1.0);
-	float vz = dot(vec4(params.inverse_projection[0].z, params.inverse_projection[1].z, params.inverse_projection[2].z, params.inverse_projection[3].z), clip);
-	float vw = dot(vec4(params.inverse_projection[0].w, params.inverse_projection[1].w, params.inverse_projection[2].w, params.inverse_projection[3].w), clip);
-	vec4 prev = params.reprojection * clip;
-	float old_vz = dot(vec4(params.previous_inverse_projection[0].z, params.previous_inverse_projection[1].z, params.previous_inverse_projection[2].z, params.previous_inverse_projection[3].z), prev);
-	float old_vw = dot(vec4(params.previous_inverse_projection[0].w, params.previous_inverse_projection[1].w, params.previous_inverse_projection[2].w, params.previous_inverse_projection[3].w), prev);
-	float g_linear_z = clamp(finite_value(-vz / max(vw, 1e-8)), 0.0, 65000.0);
-	float g_expected_z = prev.w > 0.0 ? clamp(finite_value(-old_vz / max(old_vw, 1e-8)), 0.0, 65000.0) : -1.0;
-
-	vec2 v = texelFetch(velocity, closest, 0).rg;
-	if (params.static_motion != 0u || all(equal(v, vec2(-1.0))) || any(isnan(v)) || any(isinf(v))) {
-		v = prev.xy / max(prev.w, 1e-8) * 0.5 + 0.5 - closest_uv;
+	bool static_velocity = opt_specialized ? opt_static_velocity : params.static_motion != 0u;
+	vec2 v = static_velocity ? vec2(-1.0) : texelFetch(velocity, closest, 0).rg;
+	if (static_velocity || all(equal(v, vec2(-1.0))) || any(isnan(v)) || any(isinf(v))) {
+		v = cam_stationary ? vec2(0.0) : (prev.xy / max(prev.w, 1e-8) * 0.5 + 0.5 - closest_uv);
 	} else if (params.multiview != 0u) {
 		v *= vec2(-0.5, 0.5);
 	}
@@ -78,7 +95,7 @@ void main() {
 	vec2 uv = (vec2(p) + 0.5) / params.render_size;
 	vec2 old_uv = uv + g_motion;
 
-	hvec2 rm_raw = hvec2(texelFetch(reactive, p, 0).rg);
+	hvec2 rm_raw = opt_empty_reactive ? hvec2(0.0) : hvec2(texelFetch(reactive, p, 0).rg);
 	half coverage = clamp(half(finite_value(float(rm_raw.r))), half(0.0), half(1.0));
 	half shading_change = clamp(half(finite_value(float(rm_raw.g))), half(0.0), half(1.0));
 	half reactive_w = max(coverage, half(0.7) * shading_change);

@@ -18,6 +18,7 @@ public:
 	float black_floor_nits = 0, custom_peak_nits = 0;
 	RD::ColorSpace color_space = RD::COLOR_SPACE_MAX;
 	bool hdr = false;
+	bool all_graded = false;
 	bool working_acescg = false;
 	int mode = -1;
 	uint32_t lut_size = 0, agx_look = 0;
@@ -96,11 +97,16 @@ CombineLUT::~CombineLUT() {
 	shader.version_free(version);
 }
 
-RID CombineLUT::get(const Ref<RenderSceneBuffersRD> &rb) {
+RID CombineLUT::get(const Ref<RenderSceneBuffersRD> &rb, uint32_t &r_size, bool &r_all_graded) {
+	r_size = 0;
+	r_all_graded = false;
 	if (!rb->has_custom_data(SNAME("combined_lut"))) {
 		return RID();
 	}
-	return static_cast<LutData *>(rb->get_custom_data(SNAME("combined_lut")).ptr())->lut;
+	const auto *data = static_cast<LutData *>(rb->get_custom_data(SNAME("combined_lut")).ptr());
+	r_size = data->lut_size;
+	r_all_graded = data->all_graded;
+	return data->lut;
 }
 
 void CombineLUT::prepare(const Ref<RenderSceneBuffersRD> &rb, RID env, const Vector3 &camera, bool hdr, float output_max_value) {
@@ -218,6 +224,7 @@ void CombineLUT::prepare(const Ref<RenderSceneBuffersRD> &rb, RID env, const Vec
 	auto *textures = TextureStorage::get_singleton();
 	RID sampler = MaterialStorage::get_singleton()->sampler_rd_get_default(RSE::CANVAS_ITEM_TEXTURE_FILTER_LINEAR, RSE::CANVAS_ITEM_TEXTURE_REPEAT_DISABLED);
 	rd->draw_command_begin_label("CombineLUT");
+	bool all_graded = false;
 	for (int i = 0; i < looks.size(); i++) {
 		Dictionary look = looks[i];
 		LookUniform u = {};
@@ -304,6 +311,8 @@ void CombineLUT::prepare(const Ref<RenderSceneBuffersRD> &rb, RID env, const Vec
 			uint32_t(scene_grading), float(weights[i]), uint32_t(display.color_space), 100.f / display.paper_white, uint32_t(identity),
 			lut_size, agx_look
 		};
+		// combine_lut.glsl takes the same max of binary alpha across looks at every cell.
+		all_graded |= !identity && cmd.weight > 0.0f;
 		static_assert(sizeof(Command) <= 128);
 		rd->compute_list_set_push_constant(list, &cmd, sizeof(cmd));
 		rd->compute_list_dispatch(list, lut_size / 4, lut_size / 4, lut_size / 4);
@@ -337,5 +346,6 @@ void CombineLUT::prepare(const Ref<RenderSceneBuffersRD> &rb, RID env, const Vec
 	data->working_acescg = working_acescg;
 	data->mode = mode;
 	data->lut_size = lut_size;
+	data->all_graded = all_graded;
 	data->agx_look = agx_look;
 }

@@ -602,7 +602,7 @@ void MobileTAAU::process(const Ref<RenderSceneBuffersRD> &rb, const RenderSceneD
 			}
 			u.reset = reset;
 			u.multiview = views > 1;
-			u.static_motion = f.static_motion;
+			u.static_motion = f.static_motion || (asr && rb->is_velocity_static_cleared());
 			u.has_normals = (f.normal_roughness.is_valid() ? 1u : 0u) | (f.simple_persp ? 2u : 0u) |
 					(f.camera_stationary ? 4u : 0u) | (!reset && view->previous_zero_motion[eye] ? 8u : 0u);
 			// A moving frame can follow an implicit-zero history, or vice versa.

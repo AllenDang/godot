@@ -15,7 +15,7 @@ layout(push_constant, std430) uniform Params {
 	uint pad0, pad1, pad2;
 } params;
 
-const int EXTRACT = 0, WIDE_H = 1, COMBINE = 2;
+const int EXTRACT = 0, WIDE_H = 1, COMBINE = 2, SCALE = 3;
 
 void main() {
 	ivec2 p = ivec2(gl_GlobalInvocationID.xy);
@@ -43,6 +43,8 @@ void main() {
 		vec3 extracted = max(raw - params.threshold, vec3(0.0)) * smoothstep(0.2, 2.0, Y);
 		// Apply linear film-base crimson scatter tint once during extract.
 		c = hvec3(min(extracted * vec3(1.0, 0.21, 0.025), vec3(65024.0)));
+	} else if (params.mode == SCALE) {
+		c = hvec3(texelFetch(src, p, 0).rgb) * half(params.scale);
 	} else if (params.mode == WIDE_H) {
 		// 5 hardware bilinear taps = exact 9-tap sigma=2.25 horizontal Gaussian at eighth resolution.
 		float dx = 1.0 / float(size.x);

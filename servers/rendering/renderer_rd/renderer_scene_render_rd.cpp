@@ -482,7 +482,7 @@ void RendererSceneRenderRD::resolve_flora_tiles(const Ref<RenderSceneBuffersRD> 
 
 static void bind_combined_look(const Ref<RenderSceneBuffersRD> &rb, RID env, const Projection &projection, RendererRD::ToneMapper::TonemapSettings &settings) {
 	const Dictionary &state = RendererEnvironmentStorage::get_singleton()->environment_get_postfx_state(env);
-	settings.combined_lut = RendererRD::CombineLUT::get(rb);
+	settings.combined_lut = RendererRD::CombineLUT::get(rb, settings.lut_size, settings.lut_all_graded);
 	auto *textures = RendererRD::TextureStorage::get_singleton();
 	const auto display = textures->render_target_get_output(rb->get_render_target());
 	settings.display_space = display.color_space;
@@ -585,7 +585,7 @@ void RendererSceneRenderRD::_render_buffers_post_process_and_tonemap(const Rende
 
 	// Preserve the post-gather input to exposure, glow and neighborhood filters when
 	// bypassing. Only defer translucency to mobile tonemap if no earlier reader needs it.
-	const bool sep_trans_active = rb->has_separate_translucency();
+	const bool sep_trans_active = rb->has_separate_translucency() && rb->get_sep_trans_rect().has_area();
 	// Temporal reconstruction already sanitizes HDR. For raw scene color,
 	// tonemap can take over gather's finite clamp only on a direct pixel read.
 	const bool raw_color = !use_taau_output;
