@@ -177,7 +177,11 @@ vec4 native_height_fog_process_ray(vec3 origin_view, vec3 view_ray, float distan
 	if (raw_transmittance >= 1.0 - 1e-6) {
 		return vec4(0.0, 0.0, 0.0, 1.0);
 	}
+#if defined(ANGE_UNIFIED_FORWARD_SPEC_FLAGS) && !defined(UBERSHADER) && !defined(ANGE_FORWARD_WORLD_REFLECTIONS)
+	bool capture_ready = sc_hf_has_capture() && scene_data.height_fog_view.y == 0.0 && scene_data.height_fog_view.z > 0.0;
+#else
 	bool capture_ready = scene_data.height_fog_view.y == 0.0 && scene_data.height_fog_view.z > 0.0;
+#endif
 	vec3 capture_color = vec3(0.0);
 	if (capture_ready && scene_data.height_fog.source.w > 0.0 && transmittance < 1.0 - 1e-6) {
 #if defined(ANGE_UNIFIED_FORWARD_SPEC_FLAGS) && !defined(UBERSHADER)
@@ -194,7 +198,39 @@ vec4 native_height_fog_process_ray(vec3 origin_view, vec3 view_ray, float distan
 		capture_color = sample_sky_radiance(radiance_ray, 0.0, roughness_layer).rgb;
 #endif
 	}
+#if defined(ANGE_UNIFIED_FORWARD_SPEC_FLAGS) && !defined(UBERSHADER) && !defined(ANGE_FORWARD_WORLD_REFLECTIONS)
+	float hf_strength = (sc_hf_has_capture() && capture_ready) ? scene_data.height_fog.source.w : 0.0;
+	vec3 hf_src = sc_hf_has_capture() ? mix(scene_data.height_fog.source.rgb, capture_color, hf_strength) : scene_data.height_fog.source.rgb;
+	vec3 hf_scat = hf_src * (1.0 - transmittance);
+	if ((sc_hf_has_dir0() || sc_hf_has_dir1()) && hf_strength < 1.0) {
+		float dir_op = 0.0;
+		if (!sc_hf_has_dir_start() || scene_data.height_fog.control.y == 0.0) {
+			dir_op = (1.0 - raw_transmittance) * (1.0 - hf_strength);
+		} else {
+			float rem = max(distance_to_surface - scene_data.height_fog.density.w, 0.0);
+			float df = rem > 0.0 ? max(1.0 - scene_data.height_fog.control.y / rem, 0.0) : 0.0;
+			if (df > 0.0) {
+				float dt = (direct_tau || log_tau < 69.0) ? (tau * df) : exp(clamp(log_tau + log(df), -80.0, 69.0));
+				dir_op = (1.0 - exp2(-dt * 1.44269504089)) * (1.0 - hf_strength);
+			}
+		}
+		if (dir_op > 0.0) {
+			vec3 dcol = vec3(0.0);
+			if (sc_hf_has_dir0()) {
+				float d0 = dot(ray, scene_data.height_fog.direction0.xyz);
+				dcol += d0 > 0.0 ? scene_data.height_fog.color0.rgb * pow(d0, scene_data.height_fog.control.z) : (scene_data.height_fog.control.z <= 0.0 ? scene_data.height_fog.color0.rgb : vec3(0.0));
+			}
+			if (sc_hf_has_dir1()) {
+				float d1 = dot(ray, scene_data.height_fog.direction1.xyz);
+				dcol += d1 > 0.0 ? scene_data.height_fog.color1.rgb * pow(d1, scene_data.height_fog.control.z) : (scene_data.height_fog.control.z <= 0.0 ? scene_data.height_fog.color1.rgb : vec3(0.0));
+			}
+			hf_scat += dcol * dir_op * (1.0 / (4.0 * 3.141592653589793));
+		}
+	}
+	return vec4(hf_scat, transmittance);
+#else
 	return height_fog_integrate_from_tau(scene_data.height_fog, ray, distance_to_surface, false, capture_color, capture_ready, tau, log_tau, direct_tau, raw_transmittance, transmittance);
+#endif
 }
 
 vec4 native_height_fog_process(vec3 vertex) {

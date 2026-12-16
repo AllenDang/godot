@@ -30,6 +30,7 @@ const int VOXEL_SURFACES = VOXEL_PAYLOAD + 6 * VOXEL_COUNT;
 // Zero-initialized 6-word global occupied brick AABB (8 words reserved):
 // [0..2] = {16 - bmin_x, 8 - bmin_y, 16 - bmin_z}, [3..5] = {bmax_x + 1, bmax_y + 1, bmax_z + 1}.
 const int VOXEL_BRICK_AABB = VOXEL_SURFACES + 12 * VOXEL_COUNT;
+const int VOXEL_SDF = VOXEL_BRICK_AABB + 8;
 
 uvec2 voxel_surface(int slot) {
 	int word = VOXEL_SURFACES + 2 * slot;
@@ -198,37 +199,27 @@ bool trace_voxels_mat(vec3 start, vec3 direction, float max_t, out ivec3 cell, o
 		uint coverage = voxels.words[idx];
 		uint mask = voxel_faces(coverage);
 #else
-		uvec4 bw = voxel_params.bricks[cell.z >> 2];
-		int blane = cell.y >> 3;
-		uint bbits = (blane < 2) ? ((blane == 0) ? bw.x : bw.y) : ((blane == 2) ? bw.z : bw.w);
-		if ((bbits & (1u << (((cell.y & 4) << 2) | (cell.x >> 2)))) == 0u) {
+		int idx = voxel_index(cell);
+		uint d = (voxels.words[VOXEL_SDF + (idx >> 2)] >> ((idx & 3) * 8)) & 255u;
+		if (d != 0u) {
 #ifdef ANGE_SAMPLE_WORLD_REFLECTION
 			in_receiver_shell = false;
 #endif
-			// Advance the same cell DDA to the first plane outside this empty brick, or
-			// leap across an empty 64x8x4 brick slab (bbits == 0u) or empty 64x4x4 X-row (row_bits == 0u).
-			uint row_bits = (bbits >> ((cell.y & 4) << 2)) & 0xFFFFu;
-			ivec3 mask_lo = (bbits == 0u) ? ivec3(63, 7, 3) : ((row_bits == 0u) ? ivec3(63, 3, 3) : ivec3(3));
-			ivec3 local = cell & mask_lo;
-			ivec3 remaining = mix(local, mask_lo - local, pos_dir);
-			vec3 far_planes = boundary + vec3(remaining) * inv;
+			float r = float(d - 1u);
+			vec3 far_planes = boundary + r * inv;
 			float end = min(far_planes.x, min(far_planes.y, far_planes.z));
 			if (end >= max_t) {
 				break;
 			}
-			ivec3 crossed = ivec3(clamp(floor((vec3(end) - boundary) * abs_dir) + 1.0, vec3(0.0), vec3(remaining)));
-			crossed = mix(crossed, remaining + 1, lessThanEqual(far_planes, vec3(end)));
+			ivec3 crossed = ivec3(clamp(floor((vec3(end) - boundary) * abs_dir) + 1.0, vec3(0.0), vec3(r)));
+			crossed = mix(crossed, ivec3(int(d)), lessThanEqual(far_planes, vec3(end)));
 			cell += crossed * step_dir;
 			boundary += vec3(crossed) * inv;
 			entry = end;
 			continue;
 		}
-		int idx = voxel_index(cell);
 		uint coverage = voxels.words[idx];
 		uint mask = voxel_faces(coverage);
-#ifdef ANGE_SAMPLE_WORLD_REFLECTION
-		in_receiver_shell = in_receiver_shell && mask != 0u;
-#endif
 #endif
 		float exit_t = min(boundary.x, min(boundary.y, boundary.z));
 		if (mask != 0u) {

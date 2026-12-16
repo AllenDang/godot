@@ -2242,16 +2242,34 @@ void main() {
 // Evaluate forward fog after lighting/GI/reflections/shadows so fog registers do not
 // inflate peak GPR pressure across the heavy shading loop.
 #if !defined(USE_SHADOW_TO_OPACITY) && !defined(FOG_DISABLED) && (!defined(WRITE_FOG_MASK) || defined(MATERIAL_INLINE_FOG))
+#if defined(ANGE_UNIFIED_FORWARD_SPEC_FLAGS) && !defined(USE_MULTIVIEW)
+	float shared_fog_dist = -1.0;
+#endif
 #ifndef CUSTOM_FOG_USED
 	if (!sc_skip_native_height_fog() && scene_data.height_fog.options.z > 0.0) {
 		use_native_height_fog = true;
+#if defined(ANGE_UNIFIED_FORWARD_SPEC_FLAGS) && !defined(USE_MULTIVIEW)
+		if (sc_camera_perspective()) {
+			float d2 = dot(vertex, vertex);
+			float inv_d = inversesqrt(max(d2, 1e-20));
+			shared_fog_dist = d2 * inv_d;
+			native_height_fog = native_height_fog_process_ray(vec3(0.0), vertex * inv_d, shared_fog_dist);
+		} else {
+			native_height_fog = native_height_fog_process(vertex);
+		}
+#else
 		native_height_fog = native_height_fog_process(vertex);
+#endif
 	} else if (!sc_disable_fog() && bool(scene_data.flags & SCENE_DATA_FLAGS_USE_FOG)) {
 		fog = fog_process(vertex);
 	}
 #endif
 	if (!sc_skip_native_ap() && native_ap_enabled()) {
+#if defined(ANGE_UNIFIED_FORWARD_SPEC_FLAGS) && !defined(USE_MULTIVIEW)
+		vec4 ap = (sc_camera_perspective() && shared_fog_dist >= 0.0) ? native_ap_process_ray(gl_FragCoord.xy * scene_data.screen_pixel_size, shared_fog_dist) : native_ap_process(vertex);
+#else
 		vec4 ap = native_ap_process(vertex);
+#endif
 		if (!use_native_height_fog) {
 			native_height_fog = vec4(vec3(fog.rgb) * float(fog.a) / max(scene_data.emissive_exposure_normalization, 1e-8), 1.0 - float(fog.a));
 		}

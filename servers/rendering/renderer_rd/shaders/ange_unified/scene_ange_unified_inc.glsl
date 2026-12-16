@@ -225,6 +225,18 @@ bool sc_no_sdsm() {
 bool sc_no_fog_debug() {
 	return ((sc_packed_1() >> 5) & 1U) != 0;
 }
+bool sc_hf_has_capture() {
+	return !sc_disable_fog() || sc_use_fog_aerial_perspective();
+}
+bool sc_hf_has_dir0() {
+	return !sc_disable_fog() || sc_use_fog_sun_scatter();
+}
+bool sc_hf_has_dir1() {
+	return !sc_disable_fog() || sc_use_fog_height_density();
+}
+bool sc_hf_has_dir_start() {
+	return !sc_disable_fog() || sc_use_depth_fog();
+}
 #endif
 
 uint sc_directional_penumbra_shadow_samples() {

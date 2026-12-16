@@ -120,9 +120,13 @@ void WorldVoxelGI::initialize(bool p_array_sky) {
 #endif
 	boundary_shader.initialize(ray_variants, boundary_defines, {}, { ShaderRD::DynamicBuffer::encode(0, 0) });
 	boundary_version = boundary_shader.version_create();
-	clear_shader.initialize(variants);
+	const Vector<String> clear_variants = { "", "#define ANGE_VOXEL_SDF_X\n", "#define ANGE_VOXEL_SDF_Y\n", "#define ANGE_VOXEL_SDF_Z\n" };
+	clear_shader.initialize(clear_variants);
 	clear_version = clear_shader.version_create();
 	clear_pipeline = rd->compute_pipeline_create(clear_shader.version_get_shader(clear_version, 0));
+	for (int k = 0; k < 3; k++) {
+		sdf_pipelines[k] = rd->compute_pipeline_create(clear_shader.version_get_shader(clear_version, k + 1));
+	}
 	light_shader.initialize(variants);
 	light_version = light_shader.version_create();
 	light_pipeline = rd->compute_pipeline_create(light_shader.version_get_shader(light_version, 0));
@@ -183,7 +187,7 @@ void WorldVoxelGI::free() {
 		}
 	}
 	boundary_uset_cache = BoundaryUsetCache();
-	for (RID id : { framebuffer, raster_target, lights, lit_faces, incident, ray_hits, boundary_radiance, boundary_pipeline, clear_pipeline, sampler, light_pipeline, bounce_pipeline, trace_pipeline, probe_pipeline, cached_gather_pipeline }) {
+	for (RID id : { framebuffer, raster_target, lights, lit_faces, incident, ray_hits, boundary_radiance, boundary_pipeline, clear_pipeline, sdf_pipelines[0], sdf_pipelines[1], sdf_pipelines[2], sampler, light_pipeline, bounce_pipeline, trace_pipeline, probe_pipeline, cached_gather_pipeline }) {
 		if (id.is_valid()) {
 			rd->free_rid(id);
 		}
@@ -447,20 +451,36 @@ void WorldVoxelGI::integrate(uint64_t p_frame) {
 					RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 5, ray_hits));
 		}
 		RID trace_set = volume.trace_set;
+		if (next_group_z == 0 && (volume.clear_set.is_null() || !rd->uniform_set_is_valid(volume.clear_set))) {
+			volume.clear_set = cache->get_cache(clear_shader.version_get_shader(clear_version, 0), 0, cells);
+		}
 		{
-			// light_pipeline writes lit_faces (and surface radiance), while trace_pipeline writes
-			// boundary_radiance/ray_hits from cell occupancy only; fuse independent dispatches into 1 ComputeList.
+			// Overlap the 3-pass separable L_inf Chebyshev SDF (writes disjoint VOXEL_SDF) with
+			// light_pipeline and trace_pipeline inside the same ComputeList on capture frame 0.
 			RD::ComputeListID cl = rd->compute_list_begin();
 			if (next_group_z == 0) {
+				rd->compute_list_bind_compute_pipeline(cl, sdf_pipelines[0]);
+				rd->compute_list_bind_uniform_set(cl, volume.clear_set, 0);
+				rd->compute_list_dispatch(cl, 1, 32, 64);
 				rd->compute_list_bind_compute_pipeline(cl, light_pipeline);
 				rd->compute_list_bind_uniform_set(cl, light_set, 0);
 				rd->compute_list_dispatch_threads(cl, 64, 32, 64);
+				rd->compute_list_add_barrier(cl);
+				rd->compute_list_bind_compute_pipeline(cl, sdf_pipelines[1]);
+				rd->compute_list_bind_uniform_set(cl, volume.clear_set, 0);
+				rd->compute_list_dispatch(cl, 16, 1, 64);
 			}
 			rd->compute_list_bind_compute_pipeline(cl, trace_pipeline);
 			rd->compute_list_bind_uniform_set(cl, trace_set, 0);
 			const int32_t push[4] = { 1, 0, next_group_z * 4, 0 };
 			rd->compute_list_set_push_constant(cl, push, sizeof(push));
 			rd->compute_list_dispatch(cl, 8u * active_rays, 4u, uint32_t(groups));
+			if (next_group_z == 0) {
+				rd->compute_list_add_barrier(cl);
+				rd->compute_list_bind_compute_pipeline(cl, sdf_pipelines[2]);
+				rd->compute_list_bind_uniform_set(cl, volume.clear_set, 0);
+				rd->compute_list_dispatch(cl, 16, 32, 1);
+			}
 			rd->compute_list_end();
 		}
 		dispatch(probe_pipeline, gather, 32, true, false, next_group_z * 4, groups * 4);

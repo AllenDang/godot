@@ -2098,10 +2098,11 @@ void RenderAngeUnified::_render_scene(RenderDataRD *p_render_data, const Color &
 		// setting disable_fog dead-code-eliminates legacy fog_process and enables safe near-distance fog DCE.
 		if (!is_environment(p_render_data->environment) || !environment_get_fog_enabled(p_render_data->environment) || env_hf_configured) {
 			base_specialization.disable_fog = true;
-			base_specialization.use_fog_aerial_perspective = false;
-			base_specialization.use_fog_sun_scatter = false;
-			base_specialization.use_fog_height_density = false;
-			base_specialization.use_depth_fog = false;
+			// Reuse the 4 dead legacy-fog spec bits for compile-time native height fog DCE on non-world-reflection shaders.
+			base_specialization.use_fog_aerial_perspective = env_hf_configured && env_hf_data.source[3] > 0.0f;
+			base_specialization.use_fog_sun_scatter = env_hf_configured && (env_hf_data.color0[0] > 0.0f || env_hf_data.color0[1] > 0.0f || env_hf_data.color0[2] > 0.0f);
+			base_specialization.use_fog_height_density = env_hf_configured && (env_hf_data.color1[0] > 0.0f || env_hf_data.color1[1] > 0.0f || env_hf_data.color1[2] > 0.0f);
+			base_specialization.use_depth_fog = env_hf_configured && env_hf_data.control[1] != 0.0f;
 		} else {
 			base_specialization.disable_fog = false;
 			base_specialization.use_fog_aerial_perspective = environment_get_fog_aerial_perspective(p_render_data->environment) > 0.0;
@@ -3968,6 +3969,13 @@ void RenderAngeUnified::_render_list_template(RenderingDevice::DrawListID p_draw
 					forward_flags |= (1u << 4); // sc_skip_native_height_fog()
 				}
 				pipeline_specialization.directional_penumbra_shadow_samples = forward_flags;
+				// Keep world-reflection (ver=20) packed_0 identical to baseline; it does not consume these 4 bits.
+				if (inst_world_reflections && pipeline_specialization.disable_fog) {
+					pipeline_specialization.use_fog_aerial_perspective = false;
+					pipeline_specialization.use_fog_sun_scatter = false;
+					pipeline_specialization.use_fog_height_density = false;
+					pipeline_specialization.use_depth_fog = false;
+				}
 				if (!inst_world_reflections && p_params->has_dir_shadow_cutoff && aabb_valid) {
 					bool beyond_shadow = p_params->dir_shadow_max_dist <= 0.0f;
 					if (!beyond_shadow) {
