@@ -77,7 +77,7 @@ void ange_sample_voxel_lobes(vec3 world_pos, vec3 world_normal, vec4 origin, out
 	aperture *= inv_weight;
 }
 
-#if defined(ANGE_FORWARD_WORLD_REFLECTIONS) || defined(UBERSHADER)
+#ifdef UBERSHADER
 bool ange_sample_gi_cascade(int cascade, vec3 world_pos, vec3 world_normal, bool need_bent, out vec3 r_irradiance, out vec3 r_bent_normal, out float r_sky_vis, out float r_edge_fade, out vec4 r_aperture) {
 	r_aperture = vec4(0.0);
 	vec4 orig_inv = ange_unified.gi_cascade_origin_inv_step[cascade];
@@ -229,6 +229,78 @@ bool ange_sample_gi_cascade_l01(int cascade, vec3 world_pos, vec3 world_normal, 
 	r_sky_vis = l0_vis.a;
 	return true;
 }
+
+#ifndef ANGE_FORWARD_WORLD_REFLECTIONS
+bool ange_sample_gi_cascade_c1(vec3 world_pos, vec3 world_normal, bool need_bent, out vec3 r_irradiance, out vec3 r_bent_normal, out float r_sky_vis, out float r_edge_fade) {
+	vec4 orig_inv = ange_unified.gi_cascade_origin_inv_step[1];
+	float spacing = ange_unified.gi_cascade_scroll_offset[1].w;
+	vec3 biased_pos = world_pos + world_normal * (spacing * 0.42);
+	vec3 grid_coord = (biased_pos - orig_inv.xyz) * orig_inv.w;
+
+	if (any(lessThan(grid_coord, vec3(1.0))) || any(greaterThan(grid_coord, vec3(31.0, 15.0, 31.0)))) {
+		r_irradiance = vec3(0.0);
+		r_bent_normal = world_normal;
+		r_sky_vis = 1.0;
+		r_edge_fade = 0.0;
+		return false;
+	}
+
+	vec3 norm_dist = abs(grid_coord * vec3(1.0 / 32.0, 1.0 / 16.0, 1.0 / 32.0) - vec3(0.5)) * 2.0;
+	float max_axis = max(max(norm_dist.x, norm_dist.y), norm_dist.z);
+	if (max_axis >= 0.94) {
+		r_irradiance = vec3(0.0);
+		r_bent_normal = world_normal;
+		r_sky_vis = 1.0;
+		r_edge_fade = 0.0;
+		return false;
+	}
+	r_edge_fade = 1.0 - smoothstep(0.72, 0.94, max_axis);
+
+	vec3 uvw = vec3(grid_coord.x * (1.0 / 32.0), grid_coord.y * (1.0 / 16.0), (grid_coord.z + 32.0) * (1.0 / 96.0));
+	vec4 l1_aniso = textureLod(sampler3D(gi_direction_l1, SAMPLER_LINEAR_CLAMP), uvw, 0.0);
+	vec4 l0_vis = textureLod(sampler3D(gi_irradiance_l0, SAMPLER_LINEAR_CLAMP), uvw, 0.0);
+
+	vec3 dom_dir = l1_aniso.xyz;
+	float len2_d = dot(dom_dir, dom_dir);
+	dom_dir = (len2_d > 1e-8) ? (dom_dir * inversesqrt(len2_d)) : vec3(0.0, 1.0, 0.0);
+	float aniso = clamp(l1_aniso.w, 0.0, 1.0);
+
+	r_bent_normal = need_bent ? normalize(mix(world_normal, dom_dir, aniso * 0.52)) : world_normal;
+	float dir_response = mix(1.0, 0.22 + 1.08 * clamp(dot(world_normal, dom_dir) * 0.5 + 0.5, 0.0, 1.0), aniso);
+	r_irradiance = l0_vis.rgb * dir_response;
+	r_sky_vis = l0_vis.a;
+	return true;
+}
+
+bool ange_sample_gi_cascade_c2(vec3 world_pos, vec3 world_normal, bool need_bent, out vec3 r_irradiance, out vec3 r_bent_normal, out float r_sky_vis) {
+	vec4 orig_inv = ange_unified.gi_cascade_origin_inv_step[2];
+	float spacing = ange_unified.gi_cascade_scroll_offset[2].w;
+	vec3 biased_pos = world_pos + world_normal * (spacing * 0.42);
+	vec3 grid_coord = (biased_pos - orig_inv.xyz) * orig_inv.w;
+
+	if (any(lessThan(grid_coord, vec3(1.0))) || any(greaterThan(grid_coord, vec3(31.0, 15.0, 31.0)))) {
+		r_irradiance = vec3(0.0);
+		r_bent_normal = world_normal;
+		r_sky_vis = 1.0;
+		return false;
+	}
+
+	vec3 uvw = vec3(grid_coord.x * (1.0 / 32.0), grid_coord.y * (1.0 / 16.0), (grid_coord.z + 64.0) * (1.0 / 96.0));
+	vec4 l1_aniso = textureLod(sampler3D(gi_direction_l1, SAMPLER_LINEAR_CLAMP), uvw, 0.0);
+	vec4 l0_vis = textureLod(sampler3D(gi_irradiance_l0, SAMPLER_LINEAR_CLAMP), uvw, 0.0);
+
+	vec3 dom_dir = l1_aniso.xyz;
+	float len2_d = dot(dom_dir, dom_dir);
+	dom_dir = (len2_d > 1e-8) ? (dom_dir * inversesqrt(len2_d)) : vec3(0.0, 1.0, 0.0);
+	float aniso = clamp(l1_aniso.w, 0.0, 1.0);
+
+	r_bent_normal = need_bent ? normalize(mix(world_normal, dom_dir, aniso * 0.52)) : world_normal;
+	float dir_response = mix(1.0, 0.22 + 1.08 * clamp(dot(world_normal, dom_dir) * 0.5 + 0.5, 0.0, 1.0), aniso);
+	r_irradiance = l0_vis.rgb * dir_response;
+	r_sky_vis = l0_vis.a;
+	return true;
+}
+#endif
 #endif
 
 // Reproject into the source raster. All channels use the same bilinear/depth
@@ -415,7 +487,7 @@ void ange_evaluate_hybrid_gi_clip(
 	bool need_bent = confidence < 1.0;
 
 	if (!sc_skip_gi_all_cascades()) {
-#if defined(ANGE_FORWARD_WORLD_REFLECTIONS) || defined(UBERSHADER)
+#ifdef UBERSHADER
 #ifdef GL_EXT_control_flow_attributes
 		[[dont_unroll]]
 #endif
@@ -465,75 +537,118 @@ void ange_evaluate_hybrid_gi_clip(
 			}
 		}
 #else
-		int c_start = sc_skip_gi_cascade0() ? 1 : 0;
-		// Peel Cascade 0 voxel lobes outside the C1/C2 L0+L1 loop on non-world-reflection
-		// variants (excluded from ANGE_FORWARD_WORLD_REFLECTIONS / UBERSHADER to stay inside
-		// Adreno qglc's SPIR-V link cap): removes voxel-lobe/aperture/rough_surface state from
-		// the loop body and skips the C1/C2 loop completely on Cascade 0 interior pixels.
-		if (!sc_skip_gi_cascade0() && ange_voxel_lobe_c0_enabled()) {
-			c_start = 1;
-			vec3 c_irr;
-			vec3 c_bn;
-			float c_vis;
-			float c_fade;
-			vec4 aperture;
-			if (ange_sample_gi_cascade_c0_lobes(world_pos, world_normal, need_bent, c_irr, c_bn, c_vis, c_fade, aperture)) {
-				// The local cosine integral includes radiance only on hit directions.
-				// Keep escaped directions available to the material's reflection source.
-				r_rough_surface = vec4(c_irr, clamp(1.0 - aperture.a, 0.0, 1.0)) * c_fade;
-				if (!sc_scene_use_ambient_cubemap()) {
-					// The flat ambient boundary also includes rays below the horizon.
-					c_irr += aperture.rgb;
-				}
-				r_aperture = vec4(aperture.rgb * min(1.0, screen_sky / max(aperture.a, 1e-5)), 1.0);
+#ifndef ANGE_FORWARD_WORLD_REFLECTIONS
+		if (sc_skip_gi_cascade0()) {
+			// Mid/far chunks outside Cascade 0: literal C1 then C2 removes the runtime loop
+			// back-edge, eliminates LDC.U indirect UBO loads, and omits dead C2 edge fade.
+			vec3 c1_irr;
+			vec3 c1_bn;
+			float c1_vis;
+			float c1_fade;
+			if (ange_sample_gi_cascade_c1(world_pos, world_normal, need_bent, c1_irr, c1_bn, c1_vis, c1_fade)) {
 				if (ange_lighting_disabled(ANGE_NO_VOXEL_VISIBILITY)) {
-					r_aperture = vec4(0.0);
-					c_vis = 1.0;
+					c1_vis = 1.0;
 				}
-				world_irr = c_irr;
-				bent_n = c_bn;
-				sky_vis = c_vis;
-				first_fade = c_fade;
+				world_irr = c1_irr;
+				bent_n = c1_bn;
+				sky_vis = c1_vis;
+				first_fade = c1_fade;
 				hit = true;
-				if (c_fade >= 0.99) {
-					c_start = 3;
+			}
+			if (!hit || first_fade < 0.99) {
+				vec3 c2_irr;
+				vec3 c2_bn;
+				float c2_vis;
+				if (ange_sample_gi_cascade_c2(world_pos, world_normal, need_bent, c2_irr, c2_bn, c2_vis)) {
+					if (!hit) {
+						if (ange_lighting_disabled(ANGE_NO_VOXEL_VISIBILITY)) {
+							c2_vis = 1.0;
+						}
+						world_irr = c2_irr;
+						bent_n = c2_bn;
+						sky_vis = c2_vis;
+						hit = true;
+					} else {
+						world_irr = mix(c2_irr, world_irr, first_fade);
+						if (need_bent) {
+							bent_n = normalize(mix(c2_bn, bent_n, first_fade));
+						}
+						sky_vis = mix(c2_vis, sky_vis, first_fade);
+					}
 				}
 			}
-		}
-#ifdef GL_EXT_control_flow_attributes
-		[[dont_unroll]]
+		} else
 #endif
-		for (int c = c_start; c < 3; c++) {
-			vec3 c_irr;
-			vec3 c_bn;
-			float c_vis;
-			float c_fade;
-			if (!ange_sample_gi_cascade_l01(c, world_pos, world_normal, need_bent, c_irr, c_bn, c_vis, c_fade)) {
-				if (hit) {
-					break;
+		{
+			int c_start = sc_skip_gi_cascade0() ? 1 : 0;
+			// Peel Cascade 0 voxel lobes outside the C1/C2 L0+L1 loop (excluded only from
+			// UBERSHADER): removes voxel-lobe/aperture/rough_surface state from the loop body
+			// and skips the C1/C2 loop completely on Cascade 0 interior pixels.
+			if (!sc_skip_gi_cascade0() && ange_voxel_lobe_c0_enabled()) {
+				c_start = 1;
+				vec3 c_irr;
+				vec3 c_bn;
+				float c_vis;
+				float c_fade;
+				vec4 aperture;
+				if (ange_sample_gi_cascade_c0_lobes(world_pos, world_normal, need_bent, c_irr, c_bn, c_vis, c_fade, aperture)) {
+					// The local cosine integral includes radiance only on hit directions.
+					// Keep escaped directions available to the material's reflection source.
+					r_rough_surface = vec4(c_irr, clamp(1.0 - aperture.a, 0.0, 1.0)) * c_fade;
+					if (!sc_scene_use_ambient_cubemap()) {
+						// The flat ambient boundary also includes rays below the horizon.
+						c_irr += aperture.rgb;
+					}
+					r_aperture = vec4(aperture.rgb * min(1.0, screen_sky / max(aperture.a, 1e-5)), 1.0);
+					if (ange_lighting_disabled(ANGE_NO_VOXEL_VISIBILITY)) {
+						r_aperture = vec4(0.0);
+						c_vis = 1.0;
+					}
+					world_irr = c_irr;
+					bent_n = c_bn;
+					sky_vis = c_vis;
+					first_fade = c_fade;
+					hit = true;
+					if (c_fade >= 0.99) {
+						c_start = 3;
+					}
 				}
-				continue;
 			}
-			if (!hit) {
-				if (ange_lighting_disabled(ANGE_NO_VOXEL_VISIBILITY)) {
-					c_vis = 1.0;
+#ifdef GL_EXT_control_flow_attributes
+			[[dont_unroll]]
+#endif
+			for (int c = c_start; c < 3; c++) {
+				vec3 c_irr;
+				vec3 c_bn;
+				float c_vis;
+				float c_fade;
+				if (!ange_sample_gi_cascade_l01(c, world_pos, world_normal, need_bent, c_irr, c_bn, c_vis, c_fade)) {
+					if (hit) {
+						break;
+					}
+					continue;
 				}
-				world_irr = c_irr;
-				bent_n = c_bn;
-				sky_vis = c_vis;
-				first_fade = c_fade;
-				hit = true;
-				if (c_fade >= 0.99) {
+				if (!hit) {
+					if (ange_lighting_disabled(ANGE_NO_VOXEL_VISIBILITY)) {
+						c_vis = 1.0;
+					}
+					world_irr = c_irr;
+					bent_n = c_bn;
+					sky_vis = c_vis;
+					first_fade = c_fade;
+					hit = true;
+					if (c_fade >= 0.99) {
+						break;
+					}
+				} else {
+					r_aperture.a *= first_fade;
+					world_irr = mix(c_irr, world_irr, first_fade);
+					if (need_bent) {
+						bent_n = normalize(mix(c_bn, bent_n, first_fade));
+					}
+					sky_vis = mix(c_vis, sky_vis, first_fade);
 					break;
 				}
-			} else {
-				r_aperture.a *= first_fade;
-				world_irr = mix(c_irr, world_irr, first_fade);
-				if (need_bent) {
-					bent_n = normalize(mix(c_bn, bent_n, first_fade));
-				}
-				sky_vis = mix(c_vis, sky_vis, first_fade);
-				break;
 			}
 		}
 #endif

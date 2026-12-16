@@ -311,23 +311,32 @@ void main() {
 			if (dv * abs(dv) > (lim_sq_s) * dist2) {                                                                   \
 				float inv_dist = inversesqrt(dist2);                                                                   \
 				float h_front = dv * inv_dist;                                                                         \
-				float dist = dist2 * inv_dist;                                                                         \
-				half uw = clamp(half(dist * inv_half_radius - 1.0), half(0.0), half(1.0));                             \
-				half w = half(1.0) - uw * uw * (half(3.0) - half(2.0) * uw);                                           \
-				float th = base_thickness * float(w);                                                                  \
-				float dv_back = dv - th;                                                                               \
 				float uf = remap_cosine_scalar(h_front, (side_sign_s), sn, u_pole, c_scale, s_scale);                  \
-				float ub = (ub_init_s);                                                                                \
-				float dist2_back = max(dist2 + th * (th - 2.0 * dv), 1e-10);                                           \
-				if (dv_back * abs(dv_back) > (tan_sq_s) * dist2_back) {                                                \
-					float h_back = dv_back * inversesqrt(dist2_back);                                                  \
-					ub = remap_cosine_scalar(h_back, (side_sign_s), sn, u_pole, c_scale, s_scale);                     \
+				uint bf = clamp(uint(floor(uf * 32.0 + dither)), 0u, 32u);                                             \
+				bool can_add = (is_pos_side)                                                                           \
+						? (bf < 32u && ((~slice_mask) >> bf) != 0u)                                                    \
+						: (bf > 0u && ((~slice_mask) << (32u - bf)) != 0u);                                            \
+				if (can_add) {                                                                                         \
+					float dist = dist2 * inv_dist;                                                                     \
+					half uw = clamp(half(dist * inv_half_radius - 1.0), half(0.0), half(1.0));                         \
+					half w = half(1.0) - uw * uw * (half(3.0) - half(2.0) * uw);                                       \
+					float th = base_thickness * float(w);                                                              \
+					float dv_back = dv - th;                                                                           \
+					uint bb = (is_pos_side) ? 32u : 0u;                                                                \
+					float dist2_back = max(dist2 + th * (th - 2.0 * dv), 1e-10);                                       \
+					if (dv_back * abs(dv_back) > (tan_sq_s) * dist2_back) {                                            \
+						float h_back = dv_back * inversesqrt(dist2_back);                                              \
+						float ub = remap_cosine_scalar(h_back, (side_sign_s), sn, u_pole, c_scale, s_scale);           \
+						bb = clamp(uint(floor(ub * 32.0 + dither)), 0u, 32u);                                          \
+					}                                                                                                  \
+					uint b0 = (is_pos_side) ? bf : bb;                                                                 \
+					uint b1 = (is_pos_side) ? bb : bf;                                                                 \
+					uint width = b1 > b0 ? (b1 - b0) : 0u;                                                             \
+					uint sector_mask = width > 0u ? ((0xFFFFFFFFu >> (32u - width)) << b0) : 0u;                       \
+					uint new_bits = sector_mask & ~slice_mask;                                                         \
+					slice_mask |= sector_mask;                                                                         \
+					TRACE_HORIZON_BOUNCE(q_s, g_x_s, hit, delta, inv_dist, w);                                         \
 				}                                                                                                      \
-				vec2 interval = (is_pos_side) ? vec2(uf, ub) : vec2(ub, uf);                                           \
-				uint sector_mask = pack_sector_mask(interval, dither);                                                 \
-				uint new_bits = sector_mask & ~slice_mask;                                                             \
-				slice_mask |= sector_mask;                                                                             \
-				TRACE_HORIZON_BOUNCE(q_s, g_x_s, hit, delta, inv_dist, w);                                             \
 			}                                                                                                          \
 		}                                                                                                              \
 	}
