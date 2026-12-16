@@ -189,6 +189,8 @@ protected:
 	std::atomic<uint64_t> compute_archive_rotations{ 0 };
 	uint32_t archive_open_frames = 0;
 	std::atomic<uint64_t> archive_serialize_calls{ 0 };
+	std::atomic<bool> archive_serialize_failure_warned{ false };
+	std::atomic<bool> compute_archive_serialize_failure_warned{ false };
 	PipelineCacheMode pipeline_cache_mode = PipelineCacheMode::RELEASE_AFTER_WARMUP;
 	Mutex archive_task_mutex;
 	LocalVector<WorkerThreadPool::TaskID> pending_archive_release_tasks;
@@ -752,6 +754,7 @@ private:
 #if TARGET_OS_OSX
 	static constexpr uint32_t RENDER_AIR_CACHE_MIN_SOURCE_BYTES = 0u;
 	static constexpr uint64_t RENDER_AIR_CACHE_MAX_DIR_BYTES = 128ull * 1024ull * 1024ull;
+	bool render_air_cache_enabled = false;
 	dispatch_group_t _air_compile_group = nullptr;
 	Mutex air_compile_mutex;
 	HashSet<String> air_compile_dispatched;
@@ -762,6 +765,8 @@ private:
 	void _rotate_cache_generation_file(const String &p_cache_path, uint64_t p_cap_bytes);
 	void _rebuild_fresh_render_archive_after_rotation(MTL::BinaryArchive *p_overflowed);
 	void _rebuild_fresh_compute_archive_after_rotation(MTL::BinaryArchive *p_overflowed);
+	void _reset_poisoned_render_archive(MTL::BinaryArchive *p_poisoned);
+	void _reset_poisoned_compute_archive(MTL::BinaryArchive *p_poisoned);
 	NS::SharedPtr<MTL::BinaryArchive> _load_archive_layer(const String &p_user_path, const String &p_aot_dir, bool p_use_user_cache, uint64_t p_max_bytes);
 	NS::SharedPtr<MTL::BinaryArchive> _acquire_pipeline_archive();
 	NS::SharedPtr<MTL::BinaryArchive> _ensure_compute_archive(bool p_enable_disk);

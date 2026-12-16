@@ -1035,6 +1035,7 @@ class API_AVAILABLE(macos(11.0), ios(14.0), tvos(14.0), visionos(2.0)) MDRenderS
 public:
 	bool needs_view_mask_buffer = false;
 	bool modules_destroyed = false;
+	uint32_t fragment_output_mask = 0;
 	std::atomic<bool> has_cached_pso{ false };
 
 	std::shared_ptr<MDLibrary> vert;

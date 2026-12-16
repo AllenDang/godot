@@ -2267,7 +2267,13 @@ RDD::ShaderID RenderingDeviceDriverMetal::shader_create_from_container(const Ref
 			const uint32_t decomp_size = shader.code_decompressed_size ? shader.code_decompressed_size : uint32_t(shader.code_compressed_bytes.size());
 			library = MDLibrary::create_lazy_compressed(cd, device, shader.code_compressed_bytes, decomp_size, shader_data.source_size, shader.code_compression_flags, options.get());
 #if TARGET_OS_OSX
+			// BUG-M1: Do not attach offline xcrun -O3 .metallib AirCacheSpec by default when
+			// MTLBinaryArchive persistence is active. Switching a render shader from runtime
+			// MSL (Run 1) to xcrun -O3 .metallib (Run 2) changes its MTL::Function hash and
+			// causes 100% MTLBinaryArchive misses across runs. Pre-baked AOT .metallib units
+			// from .pck use the shader_data.library_size > 0 branch above and are unaffected.
 			if (library &&
+					render_air_cache_enabled &&
 					pipeline_cache_mode == PipelineCacheMode::PERSIST &&
 					!mtl_reflection_data.needs_debug_logging() &&
 					(shader.shader_stage == RDD::SHADER_STAGE_VERTEX ||
@@ -2384,6 +2390,7 @@ RDD::ShaderID RenderingDeviceDriverMetal::shader_create_from_container(const Ref
 				mtl_reflection_data.uses_argument_buffers(),
 				libraries[RDD::ShaderStage::SHADER_STAGE_VERTEX],
 				libraries[RDD::ShaderStage::SHADER_STAGE_FRAGMENT]);
+		rs->fragment_output_mask = refl.fragment_output_mask;
 		shader = rs;
 	}
 
@@ -3187,7 +3194,8 @@ static void _run_air_compile_job(void *p_ctx) {
 } // namespace
 
 void RenderingDeviceDriverMetal::_maybe_enqueue_render_air_cache_compile(const std::shared_ptr<MDLibrary> &p_library) {
-	if (pipeline_cache_mode != PipelineCacheMode::PERSIST ||
+	if (!render_air_cache_enabled ||
+			pipeline_cache_mode != PipelineCacheMode::PERSIST ||
 			archive_tearing_down.load(std::memory_order_acquire) ||
 			_air_compile_group == nullptr ||
 			!p_library ||
@@ -3441,6 +3449,110 @@ void RenderingDeviceDriverMetal::_record_pipeline_archive_addition(MTL::BinaryAr
 	}
 }
 
+void RenderingDeviceDriverMetal::_reset_poisoned_render_archive(MTL::BinaryArchive *p_poisoned) {
+	if (device == nullptr || archive_tearing_down.load(std::memory_order_acquire)) {
+		return;
+	}
+	uint32_t current_write_idx = 0;
+	{
+		MutexLock lock(archive_mutex);
+		if (archive.get() != p_poisoned) {
+			return;
+		}
+		current_write_idx = archive_write_layer_index;
+	}
+	// If the current write layer already has a persisted file on disk from an earlier
+	// clean flush in this session, advance to the next delta slot so subsequent flushes
+	// of the fresh archive never overwrite the previously committed layer.
+	uint32_t next_write_idx = current_write_idx;
+	const String base_path = _pipeline_get_cache_path();
+	if (next_write_idx + 1u < MAX_READONLY_ARCHIVE_LAYERS &&
+			FileAccess::exists(metal_archive_layer_path(base_path, next_write_idx))) {
+		++next_write_idx;
+	}
+	NS::SharedPtr<MTL::BinaryArchive> fresh;
+	{
+		NS::SharedPtr<NS::AutoreleasePool> pool = NS::TransferPtr(NS::AutoreleasePool::alloc()->init());
+		NS::SharedPtr<MTL::BinaryArchiveDescriptor> empty_desc = NS::TransferPtr(MTL::BinaryArchiveDescriptor::alloc()->init());
+		NS::Error *err = nullptr;
+		fresh = NS::TransferPtr(device->newBinaryArchive(empty_desc.get(), &err));
+	}
+	NS::SharedPtr<MTL::BinaryArchive> replaced;
+	{
+		MutexLock lock(archive_mutex);
+		if (archive.get() == p_poisoned) {
+			replaced = std::move(archive);
+			archive = std::move(fresh);
+			archive_write_layer_index = next_write_idx;
+			archive_count = archive ? 1u : 0u;
+			archive_added_pipelines = 0;
+			archive_added_compute_pipelines = 0;
+			archive_dirty = false;
+			archive_dirty_flag.store(false, std::memory_order_release);
+			archive_loaded_from_disk = (archive_readonly_count > 0u);
+			archive_activity_this_frame = false;
+			archive_idle_frames = 0;
+			archive_open_frames = 0;
+			archive_active.store(static_cast<bool>(archive), std::memory_order_release);
+		}
+	}
+	if (replaced || fresh) {
+		NS::SharedPtr<NS::AutoreleasePool> pool = NS::TransferPtr(NS::AutoreleasePool::alloc()->init());
+		replaced.reset();
+		fresh.reset();
+	}
+}
+
+void RenderingDeviceDriverMetal::_reset_poisoned_compute_archive(MTL::BinaryArchive *p_poisoned) {
+	if (device == nullptr || archive_tearing_down.load(std::memory_order_acquire)) {
+		return;
+	}
+	uint32_t current_write_idx = 0;
+	{
+		MutexLock lock(compute_archive_mutex);
+		if (compute_archive.get() != p_poisoned) {
+			return;
+		}
+		current_write_idx = compute_archive_write_layer_index;
+	}
+	uint32_t next_write_idx = current_write_idx;
+	const String base_path = _pipeline_get_compute_cache_path();
+	if (next_write_idx + 1u < MAX_READONLY_ARCHIVE_LAYERS &&
+			FileAccess::exists(metal_archive_layer_path(base_path, next_write_idx))) {
+		++next_write_idx;
+	}
+	NS::SharedPtr<MTL::BinaryArchive> fresh;
+	{
+		NS::SharedPtr<NS::AutoreleasePool> pool = NS::TransferPtr(NS::AutoreleasePool::alloc()->init());
+		NS::SharedPtr<MTL::BinaryArchiveDescriptor> empty_desc = NS::TransferPtr(MTL::BinaryArchiveDescriptor::alloc()->init());
+		NS::Error *err = nullptr;
+		fresh = NS::TransferPtr(device->newBinaryArchive(empty_desc.get(), &err));
+	}
+	NS::SharedPtr<MTL::BinaryArchive> replaced;
+	{
+		MutexLock lock(compute_archive_mutex);
+		if (compute_archive.get() == p_poisoned) {
+			replaced = std::move(compute_archive);
+			compute_archive = std::move(fresh);
+			compute_archive_write_layer_index = next_write_idx;
+			compute_archive_known_keys.clear();
+			compute_archive_added_pipelines = 0;
+			compute_archive_idle_frames = 0;
+			compute_archive_open_frames = 0;
+			compute_archive_activity_this_frame = false;
+			compute_archive_dirty = false;
+			compute_archive_loaded_from_disk = (compute_archive_readonly_count > 0u);
+			compute_archive_disk_backed = static_cast<bool>(compute_archive);
+			compute_archive_active.store(static_cast<bool>(compute_archive), std::memory_order_release);
+		}
+	}
+	if (replaced || fresh) {
+		NS::SharedPtr<NS::AutoreleasePool> pool = NS::TransferPtr(NS::AutoreleasePool::alloc()->init());
+		replaced.reset();
+		fresh.reset();
+	}
+}
+
 void RenderingDeviceDriverMetal::_serialize_archive_to_path(MTL::BinaryArchive *p_archive, const String &p_cache_path, uint32_t p_archive_count) {
 	if (!p_archive || p_cache_path.is_empty() || archive_disk_write_disabled.load(std::memory_order_acquire)) {
 		return;
@@ -3491,9 +3603,15 @@ void RenderingDeviceDriverMetal::_serialize_archive_to_path(MTL::BinaryArchive *
 			}
 		} else {
 			if (error != nullptr) {
-				WARN_PRINT(String("Metal binary archive serialize skipped: ") + error->localizedDescription()->utf8String());
+				String msg = String("Metal binary archive serialize skipped: ") + error->localizedDescription()->utf8String() + " (resetting in-memory render archive)";
+				if (!archive_serialize_failure_warned.exchange(true, std::memory_order_acq_rel)) {
+					WARN_PRINT(msg);
+				} else {
+					print_verbose(msg);
+				}
 			}
 			DirAccess::remove_absolute(tmp_path);
+			_reset_poisoned_render_archive(p_archive);
 		}
 	}
 }
@@ -3564,9 +3682,16 @@ void RenderingDeviceDriverMetal::_serialize_compute_archive_to_path(MTL::BinaryA
 			}
 		} else {
 			if (error != nullptr) {
-				WARN_PRINT(String("Metal compute binary archive serialize skipped: ") + error->localizedDescription()->utf8String());
+				String msg = String("Metal compute binary archive serialize skipped: ") + error->localizedDescription()->utf8String() + " (resetting in-memory compute archive)";
+				if (!compute_archive_serialize_failure_warned.exchange(true, std::memory_order_acq_rel)) {
+					WARN_PRINT(msg);
+				} else {
+					print_verbose(msg);
+				}
 			}
 			DirAccess::remove_absolute(tmp_path);
+			_reset_poisoned_compute_archive(p_archive);
+			published = true;
 		}
 	}
 }
@@ -3938,6 +4063,12 @@ void RenderingDeviceDriverMetal::_release_archive_task_func(void *p_userdata) {
 		if (job->archive) {
 			if (did_serialize) {
 				driver->_serialize_archive_to_path(job->archive.get(), job->cache_path, job->archive_count);
+			} else if (job->serialize) {
+				MutexLock lock(driver->archive_mutex);
+				if (driver->archive.get() == job->archive.get()) {
+					driver->archive_dirty = true;
+					driver->archive_dirty_flag.store(true, std::memory_order_release);
+				}
 			}
 			job->archive.reset();
 		}
@@ -4181,9 +4312,11 @@ bool RenderingDeviceDriverMetal::pipeline_cache_create(const Vector<uint8_t> &p_
 	archive_disk_enabled.store(true, std::memory_order_release);
 	archive_disk_write_disabled.store(false, std::memory_order_release);
 	archive_released_after_warmup.store(false, std::memory_order_release);
+	archive_serialize_failure_warned.store(false, std::memory_order_release);
 	compute_archive_disk_enabled.store(true, std::memory_order_release);
 	compute_archive_disk_write_disabled.store(false, std::memory_order_release);
 	compute_archive_released_after_warmup.store(false, std::memory_order_release);
+	compute_archive_serialize_failure_warned.store(false, std::memory_order_release);
 
 	NS::SharedPtr<NS::AutoreleasePool> pool = NS::TransferPtr(NS::AutoreleasePool::alloc()->init());
 	String cache_path = _pipeline_get_cache_path();
@@ -4235,7 +4368,7 @@ bool RenderingDeviceDriverMetal::pipeline_cache_create(const Vector<uint8_t> &p_
 }
 
 void RenderingDeviceDriverMetal::pipeline_cache_free() {
-	const bool finish_compute_archive = archive_disk_enabled.exchange(false, std::memory_order_acq_rel) &&
+	const bool finish_persist_archives = archive_disk_enabled.exchange(false, std::memory_order_acq_rel) &&
 			pipeline_cache_mode == PipelineCacheMode::PERSIST;
 	compute_archive_disk_enabled.store(false, std::memory_order_release);
 	archive_tearing_down.store(true, std::memory_order_release);
@@ -4245,11 +4378,20 @@ void RenderingDeviceDriverMetal::pipeline_cache_free() {
 	NS::SharedPtr<MTL::BinaryArchive> layers_to_release[MAX_READONLY_ARCHIVE_LAYERS];
 	NS::SharedPtr<MTL::BinaryArchive> compute_to_release;
 	NS::SharedPtr<MTL::BinaryArchive> compute_layers_to_release[MAX_READONLY_ARCHIVE_LAYERS];
+	bool persist_render_archive = false;
+	uint32_t render_write_idx = 0;
+	uint32_t render_archive_count = 0;
 	bool persist_compute_archive = false;
 	uint32_t compute_write_idx = 0;
 	bool any_release = false;
 	{
 		MutexLock lock(archive_mutex);
+		// With layered archives, the writable archive is always a fresh delta layer
+		// targeting archive_write_layer_index (never overwriting read-only layer 0).
+		// Flush here as a safety net if pipeline_cache_serialize() did not already flush it.
+		persist_render_archive = finish_persist_archives && archive_dirty;
+		render_write_idx = archive_write_layer_index;
+		render_archive_count = archive_count;
 		to_release = std::move(archive);
 		for (uint32_t li = 0; li < MAX_READONLY_ARCHIVE_LAYERS; ++li) {
 			if (archive_readonly_layers[li]) {
@@ -4272,8 +4414,10 @@ void RenderingDeviceDriverMetal::pipeline_cache_free() {
 	}
 	{
 		MutexLock lock(compute_archive_mutex);
-		persist_compute_archive = finish_compute_archive && compute_archive_disk_backed &&
-				compute_archive_dirty && !compute_archive_loaded_from_disk;
+		// BUG-M3: Do not suppress exit flush when read-only layers were loaded from disk;
+		// compute_archive is a fresh writable delta layer targeting compute_write_idx.
+		persist_compute_archive = finish_persist_archives && compute_archive_disk_backed &&
+				compute_archive_dirty;
 		compute_write_idx = compute_archive_write_layer_index;
 		compute_to_release = std::move(compute_archive);
 		for (uint32_t li = 0; li < MAX_READONLY_ARCHIVE_LAYERS; ++li) {
@@ -4294,6 +4438,9 @@ void RenderingDeviceDriverMetal::pipeline_cache_free() {
 		compute_archive_disk_backed = false;
 		compute_archive_released_after_warmup.store(false, std::memory_order_release);
 		compute_archive_active.store(false, std::memory_order_release);
+	}
+	if (persist_render_archive && to_release) {
+		_serialize_archive_to_path(to_release.get(), metal_archive_layer_path(_pipeline_get_cache_path(), render_write_idx), render_archive_count);
 	}
 	if (persist_compute_archive && compute_to_release) {
 		_serialize_compute_archive_to_path(compute_to_release.get(), metal_archive_layer_path(_pipeline_get_compute_cache_path(), compute_write_idx));
@@ -4339,7 +4486,9 @@ Vector<uint8_t> RenderingDeviceDriverMetal::pipeline_cache_serialize() {
 	uint32_t render_write_idx = 0;
 	{
 		MutexLock lock(archive_mutex);
-		was_dirty = archive_dirty && !archive_loaded_from_disk;
+		// BUG-M3: With layered archives, the writable archive is always a fresh delta layer
+		// targeting archive_write_layer_index (.delta/.delta2/.delta3 when layer 0 was loaded).
+		was_dirty = archive && archive_dirty;
 		if (was_dirty) {
 			local_archive = archive;
 			local_archive_count = archive_count;
@@ -5343,6 +5492,7 @@ RDD::PipelineID RenderingDeviceDriverMetal::render_pipeline_create(
 
 	// Blend state.
 	bool has_color_attachment = false;
+	uint32_t writable_color_attachment_mask = 0;
 	{
 		for (uint32_t i = 0; i < p_color_attachments.size(); i++) {
 			if (p_color_attachments[i] == ATTACHMENT_UNUSED) {
@@ -5377,6 +5527,9 @@ RDD::PipelineID RenderingDeviceDriverMetal::render_pipeline_create(
 			}
 			if (writeMask != MTL::ColorWriteMaskNone && ca_desc->pixelFormat() != MTL::PixelFormatInvalid) {
 				has_color_attachment = true;
+				if (i < 32) {
+					writable_color_attachment_mask |= (1u << i);
+				}
 			}
 			ca_desc->setWriteMask(writeMask);
 		}
@@ -5497,9 +5650,17 @@ RDD::PipelineID RenderingDeviceDriverMetal::render_pipeline_create(
 				arc_probed_hit = archive_fail_on_miss && error == nullptr && pipeline->state;
 			}
 		}
-		if (error == nullptr && pipeline->state && !arc_probed_hit &&
-				desc->fragmentFunction() != nullptr && desc->isRasterizationEnabled() &&
+		const bool can_archive_render_pipeline =
+				desc->vertexFunction() != nullptr &&
+				desc->vertexFunction()->functionType() == MTL::FunctionTypeVertex &&
+				desc->fragmentFunction() != nullptr &&
+				desc->fragmentFunction()->functionType() == MTL::FunctionTypeFragment &&
+				desc->isRasterizationEnabled() &&
 				has_color_attachment &&
+				shader->fragment_output_mask != 0 &&
+				(shader->fragment_output_mask & writable_color_attachment_mask) != 0;
+		if (error == nullptr && pipeline->state && !arc_probed_hit &&
+				can_archive_render_pipeline &&
 				_can_add_to_pipeline_archive(arc, false)) {
 			std::unique_lock<std::shared_mutex> write_lock(archive_serialize_mutex, std::try_to_lock);
 			if (write_lock.owns_lock() && _can_add_to_pipeline_archive(arc, false)) {
@@ -6716,6 +6877,10 @@ RenderingDeviceDriverMetal::RenderingDeviceDriverMetal(RenderingContextDriverMet
 #endif
 	_async_prewarm_group = dispatch_group_create();
 #if TARGET_OS_OSX
+	// Default OFF: offline xcrun -O3 render AIR cache produces different MTL::Function
+	// hashes than Run 1's runtime MSL libraries, causing 100% MTLBinaryArchive misses on Run 2.
+	// Explicit opt-in only via ANGE_MTL_RENDER_AIR_CACHE=1.
+	render_air_cache_enabled = (OS::get_singleton()->get_environment("ANGE_MTL_RENDER_AIR_CACHE") == "1");
 	_air_compile_group = dispatch_group_create();
 #endif
 }
