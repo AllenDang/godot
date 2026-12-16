@@ -852,6 +852,25 @@ public:
 
 	void free_light_data();
 	void set_max_lights(const uint32_t p_max_lights);
+
+	// Use the exact RGB uploaded by update_light_buffers, including physical units,
+	// distance fade, exposure and area normalization. Negative lights still emit.
+	bool is_local_light_zero_emission(RSE::LightType p_type, uint32_t p_index) const {
+		const LightData *data;
+		if (p_type == RSE::LIGHT_OMNI) {
+			ERR_FAIL_UNSIGNED_INDEX_V(p_index, omni_light_count, true);
+			data = &omni_lights[p_index];
+		} else if (p_type == RSE::LIGHT_SPOT) {
+			ERR_FAIL_UNSIGNED_INDEX_V(p_index, spot_light_count, true);
+			data = &spot_lights[p_index];
+		} else {
+			ERR_FAIL_COND_V(p_type != RSE::LIGHT_AREA, true);
+			ERR_FAIL_UNSIGNED_INDEX_V(p_index, area_light_count, true);
+			data = &area_lights[p_index];
+		}
+		return data->color[0] == 0.0f && data->color[1] == 0.0f && data->color[2] == 0.0f;
+	}
+
 	RID get_omni_light_buffer() { return omni_light_buffer; }
 	RID get_spot_light_buffer() { return spot_light_buffer; }
 	RID get_area_light_buffer() { return area_light_buffer; }

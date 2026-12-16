@@ -22,6 +22,7 @@ struct ViewParams {
 	uint32_t grid[4];
 	float zbin[4], terrain_rect[4], terrain_heights[4];
 };
+
 StringName shaft_target(uint64_t frame) {
 	return (frame & 1) ? SNAME("shaft_odd") : SNAME("shaft_even");
 }
@@ -200,10 +201,10 @@ void NearVolumetricFog::dispatch(RenderDataRD *data, History &history, const Inp
 	const int wg_cnt_z = (depth + 3) / 4;
 	uint32_t vol_light_count = 0u;
 	uint32_t vol_spot_count = 0u;
+	uint32_t grid_omnis = 0u, grid_spots = 0u;
 	int lit_min_x = wg_cnt_x, lit_min_y = wg_cnt_y, lit_min_z = wg_cnt_z;
 	int lit_max_x = -1, lit_max_y = -1, lit_max_z = -1;
-	if (active == 2 && u.grid[3] > 0u && u.fog.control[3] > 0.0f && data->lights) {
-		const Transform3D inv_cam = camera.affine_inverse();
+	if (active == 2 && u.grid[3] > 0u && u.fog.control[3] > 0.0f) {
 		const float froxel_far = u.volume[0];
 		const float slice_log_step = Math::log2(2.0f * froxel_far) / float(depth);
 		const bool ortho = data->scene_data->cam_orthogonal;
@@ -215,21 +216,15 @@ void NearVolumetricFog::dispatch(RenderDataRD *data, History &history, const Inp
 		const float len_r = Math::sqrt(p00 * p00 + (1.0f - p20) * (1.0f - p20));
 		const float len_b = Math::sqrt(p11 * p11 + (1.0f + p21) * (1.0f + p21));
 		const float len_t = Math::sqrt(p11 * p11 + (1.0f - p21) * (1.0f - p21));
-		for (uint32_t i = 0; i < data->lights->size(); ++i) {
-			const RID li = (*data->lights)[i];
-			const RID base = lights->light_instance_get_base_light(li);
-			const RSE::LightType ltype = lights->light_get_type(base);
-			if (ltype != RSE::LIGHT_OMNI && ltype != RSE::LIGHT_SPOT) {
+		for (const auto &light : input.grid.get_lights()) {
+			const uint32_t type = light.packed_type_and_index >> 30u;
+			grid_omnis += type == 0u;
+			grid_spots += type == 1u;
+			if (!light.volumetric) {
 				continue;
 			}
-			if (lights->light_get_param(base, RSE::LIGHT_PARAM_VOLUMETRIC_FOG_ENERGY) <= 0.0f) {
-				continue;
-			}
-			const float range = lights->light_get_param(base, RSE::LIGHT_PARAM_RANGE);
-			if (range <= 0.0f) {
-				continue;
-			}
-			const Vector3 vp = inv_cam.xform(lights->light_instance_get_base_transform(li).origin);
+			const float range = light.radius;
+			const Vector3 &vp = light.view_pos;
 			const float neg_z = -vp.z;
 			if (neg_z + range < 0.0f) {
 				continue;
@@ -253,7 +248,7 @@ void NearVolumetricFog::dispatch(RenderDataRD *data, History &history, const Inp
 				}
 			}
 			++vol_light_count;
-			if (ltype == RSE::LIGHT_SPOT) {
+			if (type == 1u) {
 				++vol_spot_count;
 			}
 			// Compute exact conservative 3D froxel workgroup AABB for this light sphere.
@@ -324,7 +319,10 @@ void NearVolumetricFog::dispatch(RenderDataRD *data, History &history, const Inp
 	}
 	rd->buffer_update(p.params, 0, sizeof(u), &u);
 
-	const int lit_variant = (vol_light_count <= 16u) ? (vol_spot_count == 0u ? 2 : 3) : 4;
+	// Injection reserves slots before checking volumetric energy or range.
+	// Bound all possible packed IDs so inactive lights cannot crowd out a live one.
+	const uint32_t packed_count = grid_omnis + (vol_spot_count > 0u ? grid_spots : 0u);
+	const int lit_variant = packed_count <= 16u ? (vol_spot_count == 0u ? 2 : 3) : 4;
 	const int variant = active == 1 ? 1 : (has_froxel_local_lights ? lit_variant : 0);
 	const RID directional = data->directional_light_count ? lights->directional_shadow_get_texture() : RID();
 	const RID target = texture(rb.ptr(), active == 1);
@@ -350,7 +348,7 @@ void NearVolumetricFog::dispatch(RenderDataRD *data, History &history, const Inp
 			uniforms.push_back(sampled(6, p.repeat, HemioctCloudCache::erosion_texture()));
 			uniforms.push_back(sampled(7, p.linear, sampled_texture(input.irradiance, Textures::DEFAULT_RD_TEXTURE_3D_BLACK)));
 			if (p_with_lights) {
-				uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 8, input.grid));
+				uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 8, input.grid.get_buffer()));
 				uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 11, lights->get_omni_light_buffer()));
 				uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 12, lights->get_spot_light_buffer()));
 				uniforms.push_back(sampled(13, dense ? p.shadow_linear : p.shadow_nearest, sampled_texture(atlas_tex, Textures::DEFAULT_RD_TEXTURE_DEPTH)));

@@ -42,7 +42,10 @@ float sun_visibility(vec3 pos, vec3 world, vec3 world_sun_dir) {
 	if (visibility <= 0.001) {
 		return 0.0;
 	}
-	return visibility * unified_plate_transmittance(world, world_sun_dir, v.cloud, v.cloud_origin);
+	if (v.cloud.x >= 0.5) {
+		visibility *= unified_plate_transmittance(world, world_sun_dir, v.cloud, v.cloud_origin);
+	}
+	return visibility;
 }
 float ign(vec2 pixel) {
 	return fract(52.9829189 * fract(dot(pixel, vec2(0.06711056, 0.00583715))));

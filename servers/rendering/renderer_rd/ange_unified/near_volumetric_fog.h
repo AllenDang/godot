@@ -1,6 +1,6 @@
 #pragma once
 
-#include "ange_unified_types.h"
+#include "zbin_light_grid.h"
 
 #include "servers/rendering/renderer_rd/storage_rd/render_data_rd.h"
 #include "servers/rendering/renderer_rd/storage_rd/render_scene_buffers_rd.h"
@@ -20,7 +20,8 @@ public:
 		uint64_t frame = UINT64_MAX;
 	};
 	struct Inputs {
-		RID grid, volumes, terrain, irradiance, quarter_depth, previous_depth;
+		const RendererSceneRenderImplementation::ZBinLightGrid &grid;
+		RID irradiance, quarter_depth, previous_depth;
 	};
 	static constexpr float ULTRA_DISTANCE = 180.0f;
 	static constexpr int ULTRA_WIDTH = 160, ULTRA_HEIGHT = 90, ULTRA_DEPTH = 64;

@@ -36,7 +36,7 @@ HalfResLocalFog::~HalfResLocalFog() {
 }
 
 HalfResAirComposite HalfResLocalFog::compute(const RenderDataRD *data, HalfResAirHistory &history, RID depth, RID framebuffer, float multiplier,
-		uint64_t frame, RID grid, RID volumes, RID terrain, const RendererSceneRenderImplementation::AngeUnifiedParamsUBO &lighting, const Rect2i &scissor) {
+		uint64_t frame, const RendererSceneRenderImplementation::ZBinLightGrid &grid, RID terrain, const RendererSceneRenderImplementation::AngeUnifiedParamsUBO &lighting, const Rect2i &scissor) {
 	if (!programs) programs = memnew(Programs);
 	struct {
 		uint32_t counts[4];
@@ -70,24 +70,17 @@ HalfResAirComposite HalfResLocalFog::compute(const RenderDataRD *data, HalfResAi
 	// Count active volumetric local lights so scenes with 0 lights skip LDS completely and
 	// scenes with <=16 lights drop the dead >16-light overflow march loop for lower VGPR pressure.
 	uint32_t vol_omni_count = 0, vol_spot_count = 0;
-	if (fog.counts[3] > 0u && data->lights) {
-		for (uint32_t i = 0; i < data->lights->size(); ++i) {
-			const RID li = (*data->lights)[i];
-			const RID base = lights->light_instance_get_base_light(li);
-			const RSE::LightType ltype = lights->light_get_type(base);
-			if ((ltype != RSE::LIGHT_OMNI && ltype != RSE::LIGHT_SPOT) ||
-					lights->light_get_param(base, RSE::LIGHT_PARAM_VOLUMETRIC_FOG_ENERGY) <= 0.0f) {
-				continue;
-			}
-			// LightStorage clamps even a zero range to a positive radius.
-			if (ltype == RSE::LIGHT_OMNI) {
-				++vol_omni_count;
-			} else {
-				++vol_spot_count;
-			}
-			if (vol_omni_count + vol_spot_count > 16u) {
-				break;
-			}
+	for (const auto &light : grid.get_lights()) {
+		if (!light.overlaps_fog) {
+			continue;
+		}
+		if ((light.packed_type_and_index >> 30u) == 0u) {
+			++vol_omni_count;
+		} else {
+			++vol_spot_count;
+		}
+		if (vol_omni_count + vol_spot_count > 16u) {
+			break;
 		}
 	}
 	const uint32_t count = vol_omni_count + vol_spot_count;
@@ -100,8 +93,8 @@ HalfResAirComposite HalfResLocalFog::compute(const RenderDataRD *data, HalfResAi
 					RD::Uniform(RD::UNIFORM_TYPE_UNIFORM_BUFFER, 1, lights->get_directional_light_buffer()),
 					sampled(2, shadow_samp, csm.is_valid() ? csm : empty), sampled(3, repeat, plate),
 					sampled(4, linear, terrain), sampled(5, repeat, HemioctCloudCache::erosion_texture()),
-					sampled(6, nearest, depth), RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 7, grid), params,
-					RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 9, volumes), RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 10, meta),
+					sampled(6, nearest, depth), RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 7, grid.get_buffer()), params,
+					RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 9, grid.get_fog_ubo()), RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 10, meta),
 					local_lights...,
 					sampled(14, nearest, HemioctCloudCache::weather_probe(data->environment)),
 					sampled(15, repeat, HemioctCloudCache::erosion_curl_texture()));

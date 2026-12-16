@@ -706,6 +706,7 @@ void RealtimeHybridGI::update_world_and_screen_probes(
 	sp.resolved_uv_offset[0] = r_screen_history.color_uv_offset.x;
 	sp.resolved_uv_offset[1] = r_screen_history.color_uv_offset.y;
 	sp.slice_count = p_quality.screen_quality == 0 ? 2 : 3;
+	DEV_ASSERT(sp.slice_count <= 4); // Scalar masks in gi_screen_probes.glsl.
 	sp.step_count = 2 + p_quality.screen_quality * 2;
 	sp.use_bent = p_quality.screen_bent_normal;
 	sp.use_spatial_filter = p_quality.spatial_filter;

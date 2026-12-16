@@ -52,6 +52,8 @@ public:
 		float radius;
 		float min_view_z;
 		float max_view_z;
+		bool volumetric = false;
+		bool overlaps_fog = false;
 
 		bool operator<(const LightEntry &p_other) const {
 			return (min_view_z + max_view_z) < (p_other.min_view_z + p_other.max_view_z);
@@ -102,6 +104,7 @@ public:
 			const PagedArray<RID> &p_fog_volumes,
 			AngeUnifiedParamsUBO &r_ubo);
 
+	const LocalVector<LightEntry> &get_lights() const { return scratch_lights; }
 	RID get_fog_ubo() const { return fog_ubo; }
 	uint32_t get_fog_count() const { return fog_entries.size(); }
 	Rect2i get_fog_pixel_rect() const { return fog_pixel_rect; }

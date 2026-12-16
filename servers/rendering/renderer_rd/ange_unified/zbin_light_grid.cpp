@@ -264,6 +264,7 @@ void ZBinLightGrid::build(
 	if (profile) RD::get_singleton()->capture_timestamp("LocalFogGrid/end");
 	r_ubo.zbin_depth_params[3] = float(fog_entries.size());
 
+	scratch_lights.resize(active_count);
 	if (active_count == 0) {
 		if (!last_empty) {
 			if (cpu_staging.size() < ZBIN_HEADER_UINTS) {
@@ -316,7 +317,6 @@ void ZBinLightGrid::build(
 		buf[128 + b * 2 + 1] = 0u;
 	}
 
-	scratch_lights.resize(active_count);
 	for (uint32_t i = 0; i < active_count; i++) {
 		scratch_lights[i] = p_lights[i];
 	}
@@ -332,7 +332,7 @@ void ZBinLightGrid::build(
 	uint32_t min_tx = tile_cols;
 	uint32_t max_tx = 0;
 	for (uint32_t slot = 0; slot < active_count; slot++) {
-		const LightEntry &le = scratch_lights[slot];
+		LightEntry &le = scratch_lights[slot];
 		buf[slot] = le.packed_type_and_index;
 
 		const float min_z = MAX(le.min_view_z, z_near);
@@ -378,6 +378,18 @@ void ZBinLightGrid::build(
 			tx1 = CLAMP(int(Math::floor(px_max / float(ANGE_ZBIN_TILE_SIZE))), 0, int(tile_cols) - 1);
 			ty0 = CLAMP(int(Math::floor(py_min / float(ANGE_ZBIN_TILE_SIZE))), 0, int(tile_rows) - 1);
 			ty1 = CLAMP(int(Math::floor(py_max / float(ANGE_ZBIN_TILE_SIZE))), 0, int(tile_rows) - 1);
+		}
+
+		// The half-res march reads exactly one light mask and fog mask per tile.
+		// Count only lights sharing a stamped tile with at least one uploaded volume.
+		if (le.volumetric && !fog_entries.is_empty()) {
+			const Rect2i tiles(tx0, ty0, tx1 - tx0 + 1, ty1 - ty0 + 1);
+			for (const FogEntry &fog : fog_entries) {
+				if (tiles.intersects(fog.tiles)) {
+					le.overlaps_fog = true;
+					break;
+				}
+			}
 		}
 
 		const uint32_t word = slot >> 5u;

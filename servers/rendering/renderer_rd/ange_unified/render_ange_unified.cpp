@@ -2130,6 +2130,9 @@ RenderAngeUnified::TileLightFeatures RenderAngeUnified::_build_unified_lighting_
 			continue;
 		}
 		uint32_t buf_idx = alloc.map[fid];
+		if (light_storage->is_local_light_zero_emission(ltype, buf_idx)) {
+			continue;
+		}
 		Transform3D lxform = light_storage->light_instance_get_base_transform(li);
 		Vector3 vpos = view_inv_xform.xform(lxform.origin);
 		float rad = MAX(0.05f, light_storage->light_get_param(base, RSE::LIGHT_PARAM_RANGE) + extra_rad);
@@ -2144,6 +2147,7 @@ RenderAngeUnified::TileLightFeatures RenderAngeUnified::_build_unified_lighting_
 		entry.radius = rad;
 		entry.min_view_z = MAX(0.01f, vz - rad);
 		entry.max_view_z = vz + rad;
+		entry.volumetric = ltype != RSE::LIGHT_AREA && light_storage->light_get_param(base, RSE::LIGHT_PARAM_VOLUMETRIC_FOG_ENERGY) > 0.0f;
 		scratch_zbin_entries.push_back(entry);
 		lights.types |= 1u << type_code;
 		if (light_storage->light_get_param(base, RSE::LIGHT_PARAM_SIZE) > 0.0f) {
@@ -2614,8 +2618,7 @@ void RenderAngeUnified::_render_scene(RenderDataRD *p_render_data, const Color &
 
 	RENDER_TIMESTAMP("Unified NearVolumetricFog");
 	if (!is_reflection_probe && rb_data.is_valid() && NearVolumetricFog::mode(rb.ptr())) {
-		NearVolumetricFog::Inputs inputs{zbin_light_grid.get_buffer(), zbin_light_grid.get_fog_ubo(),
-			fog_terrain_texture(rb.ptr()), hybrid_gi.get_irradiance_l0_texture(), current_screen_gi.quarter_depth, current_prev_depth_tex};
+		NearVolumetricFog::Inputs inputs{ zbin_light_grid, hybrid_gi.get_irradiance_l0_texture(), current_screen_gi.quarter_depth, current_prev_depth_tex };
 		near_fog.dispatch(p_render_data, rb_data->fog_history, inputs, active_ubo_cpu, time, frame);
 	}
 	SceneShaderAngeUnified::ShaderSpecialization base_specialization = scene_shader.default_specialization;
@@ -3226,7 +3229,7 @@ void RenderAngeUnified::_render_scene(RenderDataRD *p_render_data, const Color &
 			const Rect2i fog_rect = zbin_light_grid.get_fog_pixel_rect();
 			if (local_volumes && fog_rect.has_area()) {
 				fog_comp = local_fog.compute(p_render_data, rb_data->local_history, depth, target, gain,
-						frame, zbin_light_grid.get_buffer(), zbin_light_grid.get_fog_ubo(), fog_terrain_texture(rb.ptr()), active_ubo_cpu, fog_rect);
+						frame, zbin_light_grid, fog_terrain_texture(rb.ptr()), active_ubo_cpu, fog_rect);
 			}
 		}
 		// Fuse Clouds + Lightning + Shafts + LocalFog composites into ONE TBDR render pass
