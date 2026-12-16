@@ -235,6 +235,7 @@ public:
 		bool anamorphic_folded_into_flare = false;
 		RID dof_coc_tex;
 		bool force_opaque_alpha = false;
+		bool sanitize_source = false;
 		bool use_sep_trans = false;
 		bool sep_trans_ortho = false;
 		bool sep_trans_upscaled = false;

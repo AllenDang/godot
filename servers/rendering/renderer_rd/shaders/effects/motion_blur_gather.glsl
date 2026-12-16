@@ -27,9 +27,11 @@ layout(push_constant, std430) uniform Gather {
 	float sep_internal_w, sep_internal_h, pad2;
 } params;
 layout(set = 0, binding = 0) uniform sampler2D color;
+#ifndef RESOLVE_ONLY
 layout(set = 0, binding = 1) uniform sampler2D velocity_flat;
 layout(set = 0, binding = 2) uniform sampler2D neighbor_max;
 layout(set = 0, binding = 4) uniform sampler2D prev_velocity_flat;
+#endif
 layout(location = 0) out vec4 frag_color;
 #ifdef FUSE_SEP_TRANS
 layout(set = 0, binding = 5) uniform sampler2D sep_trans_color;
@@ -143,12 +145,15 @@ void main() {
 	if ((params.flags & 2u) != 0u) {
 		center.a = half(1.0);
 	}
+#ifndef RESOLVE_ONLY
 	ivec2 flat_size = textureSize(velocity_flat, 0);
 	ivec2 flat_max = flat_size - 1;
 	vec2 flat_scale = vec2(flat_size) / vec2(size);
 	ivec2 p_flat = to_flat(p, flat_scale, flat_max);
 	vec4 nb = texelFetch(neighbor_max, p_flat / 16, 0);
-	if (nb.w < 0.5) {
+	if (nb.w < 0.5)
+#endif
+	{
 		hvec3 out_rgb = center.rgb;
 #ifdef FUSE_SEP_TRANS
 		out_rgb = composite_sep_trans(p, size, out_rgb);
@@ -157,6 +162,7 @@ void main() {
 		return;
 	}
 
+#ifndef RESOLVE_ONLY
 	vec4 v = texelFetch(velocity_flat, p_flat, 0);
 	vec2 dir_n = nb.xy / max(nb.w, 1e-5);
 	vec2 dir_c = v.w > 0.5 ? v.xy / v.w : dir_n;
@@ -321,4 +327,5 @@ void main() {
 	out_rgb = composite_sep_trans(p, size, out_rgb);
 #endif
 	frag_color = vec4(vec3(out_rgb), float(center.a));
+#endif
 }

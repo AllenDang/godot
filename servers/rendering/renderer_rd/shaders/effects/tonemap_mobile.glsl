@@ -948,6 +948,10 @@ void main() {
 	// Bit 12 includes the actual backing texture size check, not just the effective DRS size.
 	bool native_source = !use_lens_distortion && !use_fxaa && (params.optics & 4096u) != 0u;
 	vec4 color = native_source ? texelFetch(source_color, SCENE_TEXEL(ivec2(gl_FragCoord.xy)), 0) : textureLod(source_color, SCENE_UV(uv_dist), 0.0);
+	// Raw HDR on zero-motion frames still needs gather's finite center clamp.
+	if ((params.optics & 16384u) != 0u) {
+		color.rgb = clamp(mix(color.rgb, vec3(0.0), isnan(color.rgb)), vec3(0.0), vec3(65504.0));
+	}
 	if ((params.optics & 16u) != 0u) {
 		color.a = 1.0;
 	}

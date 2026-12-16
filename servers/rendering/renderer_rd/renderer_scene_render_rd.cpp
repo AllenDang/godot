@@ -562,13 +562,40 @@ void RendererSceneRenderRD::_render_buffers_post_process_and_tonemap(const Rende
 	// before MotionBlur, Glow, and Cinema Optics write into aliased transient memory.
 	rb->begin_transient_group(RenderSceneBuffersRD::TRANSIENT_GROUP_POST_OPTICS);
 
-	// Both mobile paths have finished temporal reconstruction.
-	// Zero-copy SeparateTranslucency fusion: avoid full-res composited RT & pass by fusing
-	// directly into MotionBlur::GATHER (when MB is active) or TonemapMobile (mobile/unified path).
-	const bool sep_trans_active = rb->has_separate_translucency();
-	const bool fuse_sep_trans_mb = sep_trans_active && p_motion_blur;
-	const bool fuse_sep_trans_tonemap = sep_trans_active && !p_motion_blur && !can_use_storage;
+	const bool metering = exposure_histogram && RendererRD::ExposureHistogram::display_texture(rb).is_valid();
+	const bool optical_effects = can_use_effects || (!can_use_storage && _debug_draw_can_use_effects(debug_draw));
+	const bool bloom = optical_effects && p_render_data->environment.is_valid() && environment_get_glow_enabled(p_render_data->environment);
+	const auto &optics = RendererEnvironmentStorage::get_singleton()->environment_get_postfx_state(p_render_data->environment);
+	const bool local = optical_effects && bilateral_grid && bool(optics.get("local", false));
 	const bool taau_history_direct = use_taau_output && rb->is_taau_history_direct();
+	RendererEnvironmentStorage::MotionBlurSettings mb_settings;
+	bool zero_motion = false;
+	if (p_motion_blur) {
+		if (!motion_blur) {
+			motion_blur = memnew(RendererRD::MotionBlur);
+		}
+		mb_settings = RendererEnvironmentStorage::get_singleton()->environment_get_motion_blur_settings(p_render_data->environment);
+		const auto tier_budget = RendererRD::PostFXTier::budget_for(rb->get_postfx().tier);
+		zero_motion = motion_blur->prepare_zero_motion(rb, *p_render_data->scene_data, mb_settings, color_size, tier_budget.mb_half_res_velocity);
+	}
+	const bool force_opaque_alpha = taau_history_direct || (p_motion_blur && !p_render_data->transparent_bg);
+
+	// Preserve the post-gather input to exposure, glow and neighborhood filters when
+	// bypassing. Only defer translucency to mobile tonemap if no earlier reader needs it.
+	const bool sep_trans_active = rb->has_separate_translucency();
+	// Temporal reconstruction already sanitizes HDR. For raw scene color,
+	// tonemap can take over gather's finite clamp only on a direct pixel read.
+	const bool raw_color = !use_taau_output;
+	const bool needs_color_resolve = zero_motion && (raw_color || sep_trans_active) && !can_use_storage &&
+			(metering || local || bloom || (can_use_effects && RSG::camera_attributes->camera_attributes_uses_auto_exposure(p_render_data->camera_attributes)) ||
+					use_fxaa || color_size != target_size || (raw_color && (rb->is_dynamic_resolution_active() || use_upscaled_texture)) ||
+					(taau_history_direct && rb->get_postfx().sharpness > 0.0f) || float(optics.get("sharpen_strength", 0)) > 0.0f ||
+					float(optics.get("halation", 0)) > 0.0f || float(optics.get("lens_flare_intensity", 0)) > 0.0f ||
+					float(optics.get("lens_distortion", 0)) != 0.0f || float(optics.get("lens_chromatic_aberration", 0)) != 0.0f);
+	const bool bypass_motion_blur = zero_motion && !needs_color_resolve;
+	const bool run_motion_blur = p_motion_blur && !bypass_motion_blur;
+	const bool fuse_sep_trans_mb = sep_trans_active && run_motion_blur;
+	const bool fuse_sep_trans_tonemap = sep_trans_active && !run_motion_blur && !can_use_storage;
 	bool composited_sep_trans = false;
 	if (sep_trans_active && !fuse_sep_trans_mb && !fuse_sep_trans_tonemap) {
 		if (!separate_translucency) {
@@ -584,23 +611,19 @@ void RendererSceneRenderRD::_render_buffers_post_process_and_tonemap(const Rende
 		rb->clear_texture(SNAME("separate_translucency"), SNAME("composited"));
 	}
 
-	if (p_motion_blur) {
-		RENDER_TIMESTAMP("PostFX: Motion Blur");
-		if (!motion_blur) {
-			motion_blur = memnew(RendererRD::MotionBlur);
+	if (run_motion_blur) {
+		if (!zero_motion) {
+			RENDER_TIMESTAMP("PostFX: Motion Blur");
 		}
-		const auto settings = RendererEnvironmentStorage::get_singleton()->environment_get_motion_blur_settings(p_render_data->environment);
-		const Dictionary &mb_state = RendererEnvironmentStorage::get_singleton()->environment_get_postfx_state(p_render_data->environment);
-		const bool curved_mb = bool(mb_state.get("motion_blur_curved", false));
-		const RendererRD::PostFXTierBudget tier_budget = RendererRD::PostFXTier::budget_for(rb->get_postfx().tier);
-		color_texture = motion_blur->process(rb, *p_render_data->scene_data, settings, color_size, time_step, composited_sep_trans ? color_texture : RID(), curved_mb, fuse_sep_trans_mb, taau_history_direct, tier_budget.mb_half_res_velocity);
+		const bool curved_mb = bool(optics.get("motion_blur_curved", false));
+		color_texture = motion_blur->process(rb, *p_render_data->scene_data, mb_settings, time_step, curved_mb, fuse_sep_trans_mb, force_opaque_alpha, zero_motion);
 	}
 
 	auto get_color_slice = [&](uint32_t p_view) {
 		if (rb->get_view_count() == 1) {
 			return color_texture;
 		}
-		if (p_motion_blur) {
+		if (run_motion_blur) {
 			return RendererRD::MotionBlur::output_slice(rb, p_view);
 		}
 		if (composited_sep_trans) {
@@ -653,11 +676,6 @@ void RendererSceneRenderRD::_render_buffers_post_process_and_tonemap(const Rende
 		RD::get_singleton()->draw_command_end_label();
 	}
 
-	bool metering = exposure_histogram && RendererRD::ExposureHistogram::display_texture(rb).is_valid();
-	const bool optical_effects = can_use_effects || (!can_use_storage && _debug_draw_can_use_effects(debug_draw));
-	bool bloom = optical_effects && p_render_data->environment.is_valid() && environment_get_glow_enabled(p_render_data->environment);
-	const auto &optics = RendererEnvironmentStorage::get_singleton()->environment_get_postfx_state(p_render_data->environment);
-	const bool local = optical_effects && bilateral_grid && bool(optics.get("local", false));
 	const bool physical = bloom && !can_use_storage && bool(optics.get("physical", false));
 	RID grids[2];
 	const Size2i analysis_size((color_size.x+3)/4,(color_size.y+3)/4);
@@ -668,6 +686,7 @@ void RendererSceneRenderRD::_render_buffers_post_process_and_tonemap(const Rende
 
 		RD::get_singleton()->draw_command_begin_label("Auto Exposure");
 
+		// Keep the same reconstruction and metering extent across motion transitions.
 		const Size2i meter_size = p_motion_blur ? color_size : rb->get_effective_internal_size();
 		Ref<RendererRD::Luminance::LuminanceBuffers> luminance_buffers = luminance->get_luminance_buffers(rb);
 
@@ -678,7 +697,9 @@ void RendererSceneRenderRD::_render_buffers_post_process_and_tonemap(const Rende
 		double step = RSG::camera_attributes->camera_attributes_get_auto_exposure_adjust_speed(p_render_data->camera_attributes) * time_step;
 		float auto_exposure_min_sensitivity = RSG::camera_attributes->camera_attributes_get_auto_exposure_min_sensitivity(p_render_data->camera_attributes);
 		float auto_exposure_max_sensitivity = RSG::camera_attributes->camera_attributes_get_auto_exposure_max_sensitivity(p_render_data->camera_attributes);
-		luminance->luminance_reduction(p_motion_blur ? color_texture : rb->get_internal_texture(), meter_size, luminance_buffers, auto_exposure_min_sensitivity, auto_exposure_max_sensitivity, step, set_immediate);
+		// The shared meter samples a sampler2D, including on stereo targets.
+		const RID meter_color = p_motion_blur ? get_color_slice(0) : rb->get_internal_texture(0);
+		luminance->luminance_reduction(meter_color, meter_size, luminance_buffers, auto_exposure_min_sensitivity, auto_exposure_max_sensitivity, step, set_immediate);
 
 		// Swap final reduce with prev luminance.
 
@@ -777,9 +798,8 @@ void RendererSceneRenderRD::_render_buffers_post_process_and_tonemap(const Rende
 				const bool working_acescg = bool(optics.get("working_acescg", false));
 				float glow_shutter_mult = 1.0f;
 				if (p_motion_blur && bool(optics.get("motion_blur_shutter_exposure_link", false))) {
-					const auto mb_s = RendererEnvironmentStorage::get_singleton()->environment_get_motion_blur_settings(p_render_data->environment);
-					if (mb_s.enabled) {
-						glow_shutter_mult = MAX(mb_s.shutter_angle, 1.0f) / 180.0f;
+					if (mb_settings.enabled) {
+						glow_shutter_mult = MAX(mb_settings.shutter_angle, 1.0f) / 180.0f;
 					}
 				}
 				copy_effects->gaussian_glow_downsample_raster(source, dest, luminance_multiplier, source_size, environment_get_glow_strength(p_render_data->environment), true, environment_get_glow_hdr_luminance_cap(p_render_data->environment), metering ? 1.0f : (environment_get_exposure(p_render_data->environment) * glow_shutter_mult), environment_get_glow_bloom(p_render_data->environment), environment_get_glow_hdr_bleed_threshold(p_render_data->environment), environment_get_glow_hdr_bleed_scale(p_render_data->environment), RendererRD::ExposureHistogram::analysis(rb, analysis_size, l), RendererRD::ExposureHistogram::previous_eye(rb, l), mean, working_acescg);
@@ -956,9 +976,8 @@ void RendererSceneRenderRD::_render_buffers_post_process_and_tonemap(const Rende
 			tonemap.white = environment_get_white(p_render_data->environment, limit_agx_white, max_value);
 			tonemap.exposure = environment_get_exposure(p_render_data->environment);
 			if (p_motion_blur && bool(optics.get("motion_blur_shutter_exposure_link", false))) {
-				const auto mb_s = RendererEnvironmentStorage::get_singleton()->environment_get_motion_blur_settings(p_render_data->environment);
-				if (mb_s.enabled) {
-					tonemap.exposure *= MAX(mb_s.shutter_angle, 1.0f) / 180.0f;
+				if (mb_settings.enabled) {
+					tonemap.exposure *= MAX(mb_settings.shutter_angle, 1.0f) / 180.0f;
 				}
 			}
 			tonemap.max_value = max_value;
@@ -1018,7 +1037,6 @@ void RendererSceneRenderRD::_render_buffers_post_process_and_tonemap(const Rende
 					tonemap.sharpen = MAX(tonemap.sharpen, 0.5f * taau_sharp);
 				}
 				tonemap.dof_coc_tex = rb->get_dof_coc_texture();
-				tonemap.force_opaque_alpha = !p_motion_blur;
 			}
 			tonemap.halation = optics.get("halation", 0);
 			if (tonemap.halation > 0) {
@@ -1160,8 +1178,9 @@ void RendererSceneRenderRD::_render_buffers_post_process_and_tonemap(const Rende
 				tonemap.sharpen = MAX(tonemap.sharpen, 0.5f * taau_sharp);
 			}
 			tonemap.dof_coc_tex = rb->get_dof_coc_texture();
-			tonemap.force_opaque_alpha = !p_motion_blur;
 		}
+		tonemap.force_opaque_alpha = force_opaque_alpha && !run_motion_blur;
+		tonemap.sanitize_source = bypass_motion_blur && raw_color;
 		tonemap.sep_trans_internal_size = rb->get_effective_internal_size();
 		if (fuse_sep_trans_tonemap) {
 			tonemap.use_sep_trans = true;

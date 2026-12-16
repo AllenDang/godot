@@ -14,7 +14,7 @@ layout(set = 0, binding = 0, std140) uniform Flatten {
 	vec2 target_size, internal_size, flat_size, jitter_px;
 	float shutter_scale, max_radius_px;
 	float near_z, far_z;
-	uint orthogonal, multiview, static_motion, pad;
+	uint orthogonal, multiview, static_velocity, flags;
 	vec2 inv_depth_size, pad2;
 } params;
 #ifdef MSAA_INPUT
@@ -102,8 +102,8 @@ void main() {
 	float linear_z;
 	vec2 v_px = vec2(0.0);
 	float speed = 0.0;
-	bool simple_persp = (params.pad & 2u) != 0u;
-	bool cam_stationary = (params.pad & 1u) != 0u;
+	bool simple_persp = (params.flags & 2u) != 0u;
+	bool cam_stationary = (params.flags & 1u) != 0u;
 	if (params.orthogonal != 0u) {
 		linear_z = mix(params.far_z, params.near_z, z);
 	} else if (simple_persp) {
@@ -119,8 +119,11 @@ void main() {
 	}
 
 	if (params.shutter_scale != 0.0) {
-		vec2 v = texelFetch(velocity, closest, closest_sample).rg;
-		bool use_static = params.static_motion != 0u || all(equal(v, vec2(-1.0))) || any(isnan(v)) || any(isinf(v));
+		vec2 v = vec2(-1.0);
+		if (params.static_velocity == 0u) {
+			v = texelFetch(velocity, closest, closest_sample).rg;
+		}
+		bool use_static = all(equal(v, vec2(-1.0))) || any(isnan(v)) || any(isinf(v));
 		if (use_static) {
 			if (!cam_stationary) {
 				vec2 uv = (vec2(closest) + 0.5 + params.jitter_px) / params.internal_size;

@@ -721,6 +721,12 @@ void BokehDOF::bokeh_dof_aaa(const RenderDataRD *p_data, bool p_back_depth, bool
 	const Size2i eff_half = (eff_full + Size2i(1, 1)) / 2;
 	const Size2i eff_tiles = (eff_half + Size2i(15, 15)) / 16;
 	const int32_t sz_push[4] = { eff_half.x, eff_half.y, eff_tiles.x, eff_tiles.y };
+	// DRS crops the viewport, but the filtered textures keep their full allocation.
+	const struct CompositePush {
+		int32_t eff_half[2];
+		float inv_bg_size[2];
+	} composite_push = { { eff_half.x, eff_half.y }, { 1.0f / max_half.x, 1.0f / max_half.y } };
+	static_assert(sizeof(CompositePush) == 16);
 	const bool drs_active = rb->is_dynamic_resolution_active();
 	const bool scatter_enabled = tier_budget.dof_max_scatter_sprites > 0;
 	auto pack_sz = [](const Size2i &s) -> uint32_t { return (uint32_t(s.y) << 16u) | (uint32_t(s.x) & 0xffffu); };
@@ -909,12 +915,12 @@ void BokehDOF::bokeh_dof_aaa(const RenderDataRD *p_data, bool p_back_depth, bool
 			return rb->get_texture_slice(scope, name, eye, 0);
 		};
 		// full_coc is read later by TonemapMobile RCAS suppression so it stays persistent;
-		// all half-res & tile DoF intermediates alias cleanly in TRANSIENT_GROUP_DOF at fixed max sizes.
+		// only scratch targets alias in TRANSIENT_GROUP_DOF, never temporal history.
 		const RID coc = target(SNAME("full_coc"), max_full, RD::DATA_FORMAT_R16_SFLOAT, false);
 		const RID source = target(SNAME("prefilter"), max_half);
 		const RID highlights = target(SNAME("highlights"), max_half);
 		RID tile = target(SNAME("fg_tile_coc"), max_tiles, RD::DATA_FORMAT_R16G16B16A16_SFLOAT, true, RD::TEXTURE_USAGE_STORAGE_BIT);
-		RID dilated = target(SNAME("dilated_fg_coc"), max_tiles, RD::DATA_FORMAT_R16G16B16A16_SFLOAT, true, RD::TEXTURE_USAGE_STORAGE_BIT);
+		RID dilated, prev_dilated;
 		const RID bg = target(SNAME("bg_gather"), max_half);
 		const RID fg = target(SNAME("fg_gather"), max_half);
 		RID bg_out, fg_out, bg_hist_read, fg_hist_read;
@@ -923,11 +929,20 @@ void BokehDOF::bokeh_dof_aaa(const RenderDataRD *p_data, bool p_back_depth, bool
 			const StringName fg_names[2] = { SNAME("fg_hist_0"), SNAME("fg_hist_1") };
 			const uint32_t wi = tdof->write_index;
 			const uint32_t ri = wi ^ 1u;
+			// Retain the final tile bounds alongside each history. Wide dilation
+			// writes back to the first image, so put the persistent target there.
+			const StringName tile_names[2] = { SNAME("fg_tile_hist_0"), SNAME("fg_tile_hist_1") };
+			dilated = target(tile_names[wi], max_tiles, RD::DATA_FORMAT_R16G16B16A16_SFLOAT, false, RD::TEXTURE_USAGE_STORAGE_BIT);
+			prev_dilated = target(tile_names[ri], max_tiles, RD::DATA_FORMAT_R16G16B16A16_SFLOAT, false, RD::TEXTURE_USAGE_STORAGE_BIT);
+			if (wide_dilate) {
+				SWAP(tile, dilated);
+			}
 			bg_out = target(bg_names[wi], max_half, RD::DATA_FORMAT_R16G16B16A16_SFLOAT, false);
 			fg_out = target(fg_names[wi], max_half, RD::DATA_FORMAT_R16G16B16A16_SFLOAT, false);
 			bg_hist_read = target(bg_names[ri], max_half, RD::DATA_FORMAT_R16G16B16A16_SFLOAT, false);
 			fg_hist_read = target(fg_names[ri], max_half, RD::DATA_FORMAT_R16G16B16A16_SFLOAT, false);
 		} else {
+			dilated = target(SNAME("dilated_fg_coc"), max_tiles, RD::DATA_FORMAT_R16G16B16A16_SFLOAT, true, RD::TEXTURE_USAGE_STORAGE_BIT);
 			bg_out = target(SNAME("bg_fill"), max_half);
 			fg_out = target(SNAME("fg_fill"), max_half);
 		}
@@ -948,7 +963,9 @@ void BokehDOF::bokeh_dof_aaa(const RenderDataRD *p_data, bool p_back_depth, bool
 			const uint32_t spec = (pass == Pass::GATHER) ? gather_spec : 0u;
 			rd->draw_list_bind_render_pipeline(list, diaphragm->pipelines[pass].get_render_pipeline(RD::INVALID_ID, rd->framebuffer_get_format(fb), false, 0, spec));
 			rd->draw_list_bind_uniform_set(list, set, 0);
-			if (pass == Pass::FLOOD_FILL || pass == Pass::COMPOSITE) {
+			if (pass == Pass::COMPOSITE) {
+				rd->draw_list_set_push_constant(list, &composite_push, sizeof(composite_push));
+			} else if (pass == Pass::FLOOD_FILL) {
 				rd->draw_list_set_push_constant(list, sz_push, sizeof(sz_push));
 			} else {
 				rd->draw_list_set_push_constant(list, &push, sizeof(push));
@@ -1039,25 +1056,33 @@ void BokehDOF::bokeh_dof_aaa(const RenderDataRD *p_data, bool p_back_depth, bool
 			} tpush{};
 			static_assert(sizeof(TemporalDofPush) == 96);
 			const auto &scene = *p_data->scene_data;
-			const Projection prev_proj = tdof_correction * scene.prev_view_projection[eye];
-			const Projection curr_proj = tdof_correction * scene.view_projection[eye];
-			const Projection reproj = prev_proj * scene.prev_cam_transform.affine_inverse() * scene.cam_transform * curr_proj.inverse();
-			MaterialStorage::store_camera(reproj, tpush.reprojection);
+			// DoF reprojects with the unjittered view matrices. Equal cameras map
+			// p to the same texel only if the active history grid also matches.
+			const bool camera_stationary = !tdof_reset && eff_half == tdof_prev_eff_half &&
+					scene.cam_transform == scene.prev_cam_transform && scene.view_projection[eye] == scene.prev_view_projection[eye];
+			const bool static_velocity = rb->is_velocity_static_cleared();
+			if (!tdof_reset && !(camera_stationary && static_velocity)) {
+				const Projection prev_proj = tdof_correction * scene.prev_view_projection[eye];
+				const Projection curr_proj = tdof_correction * scene.view_projection[eye];
+				const Projection reproj = prev_proj * scene.prev_cam_transform.affine_inverse() * scene.cam_transform * curr_proj.inverse();
+				MaterialStorage::store_camera(reproj, tpush.reprojection);
+			}
 			tpush.eff_half[0] = eff_half.x;
 			tpush.eff_half[1] = eff_half.y;
 			tpush.prev_eff_half[0] = tdof_prev_eff_half.x;
 			tpush.prev_eff_half[1] = tdof_prev_eff_half.y;
 			tpush.eff_full[0] = eff_full.x;
 			tpush.eff_full[1] = eff_full.y;
-			const bool has_vel = rb->has_velocity_buffer(false);
+			const bool msaa_fallback = rb->get_msaa_3d() != RSE::VIEWPORT_MSAA_DISABLED && !rd->has_feature(RD::SUPPORTS_FRAMEBUFFER_DEPTH_RESOLVE);
+			const bool has_vel = !static_velocity && !msaa_fallback && rb->has_velocity_buffer(false);
 			const RID vel_tex = has_vel ? rb->get_velocity_buffer(false, eye) : TextureStorage::get_singleton()->texture_rd_get_default(TextureStorage::DEFAULT_RD_TEXTURE_BLACK);
 			const RID prev_exp = ExposureHistogram::previous_eye(rb, eye);
-			const bool static_motion = rb->get_msaa_3d() != RSE::VIEWPORT_MSAA_DISABLED && !rd->has_feature(RD::SUPPORTS_FRAMEBUFFER_DEPTH_RESOLVE);
-			tpush.flags = (tdof_reset ? 1u : 0u) | ((has_vel && !static_motion) ? 2u : 0u) | (rb->get_view_count() > 1 ? 4u : 0u);
+			tpush.flags = (tdof_reset ? 1u : 0u) | (has_vel ? 2u : 0u) | (rb->get_view_count() > 1 ? 4u : 0u) |
+					(camera_stationary ? 8u : 0u) | (static_velocity ? 16u : 0u);
 			RID fb = fbs->get_cache(bg_out, fg_out);
 			RID set = sets->get_cache(diaphragm->shaders[Pass::FLOOD_FILL_TEMPORAL], 0,
 					sample(0, bg), sample(1, fg), sample(2, bg_hist_read, true), sample(3, fg_hist_read, true),
-					sample(4, depth), sample(5, vel_tex), sample(6, prev_exp), sample(7, dilated, true));
+					sample(4, depth), sample(5, vel_tex), sample(6, prev_exp), sample(7, dilated, true), sample(8, prev_dilated, true));
 			const Rect2i region = drs_active ? Rect2i(Point2i(), eff_half) : Rect2i();
 			auto list = rd->draw_list_begin(fb, RD::DRAW_IGNORE_COLOR_ALL, Vector<Color>(), 1.0f, 0, region);
 			rd->draw_list_bind_render_pipeline(list, diaphragm->pipelines[Pass::FLOOD_FILL_TEMPORAL].get_render_pipeline(RD::INVALID_ID, rd->framebuffer_get_format(fb)));

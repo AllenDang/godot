@@ -329,7 +329,7 @@ void ToneMapper::tonemapper_mobile(RID p_source_color, RID p_dst_framebuffer, co
 	const bool native_coc = native_source && use_coc &&
 			(p_settings.sep_trans_internal_size == Size2i() || p_settings.sep_trans_internal_size == p_settings.dest_texture_size) &&
 			RD::get_singleton()->texture_size(p_settings.dof_coc_tex) == p_settings.dest_texture_size;
-	tonemap_mobile.push_constant.optics |= (uint32_t(native_source) << 12) | (uint32_t(native_coc) << 13);
+	tonemap_mobile.push_constant.optics |= (uint32_t(native_source) << 12) | (uint32_t(native_coc) << 13) | (uint32_t(p_settings.sanitize_source) << 14);
 
 	const bool use_sep_trans = p_settings.use_sep_trans && p_settings.sep_trans_color.is_valid() && p_settings.sep_trans_modulate.is_valid() && p_settings.sep_trans_depth.is_valid();
 	if (use_sep_trans) {

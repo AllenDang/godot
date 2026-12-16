@@ -20,8 +20,15 @@ class MotionBlur {
 	ShaderRD *shaders[PASS_COUNT] = { &flatten, &tile_max, &neighbor_max, &gather };
 	RID versions[PASS_COUNT], kernels[PASS_COUNT], pipelines[PASS_COUNT];
 	RID msaa_kernel, msaa_pipeline;
-	RID gather_kernels[2];
-	PipelineCacheRD gather_pipelines[2];
+	enum GatherVariant {
+		BLUR,
+		BLUR_SEP_TRANS,
+		RESOLVE,
+		RESOLVE_SEP_TRANS,
+		GATHER_VARIANT_COUNT,
+	};
+	RID gather_kernels[GATHER_VARIANT_COUNT];
+	PipelineCacheRD gather_pipelines[GATHER_VARIANT_COUNT];
 	bool supports_packed_output = false;
 
 	struct GatherPush {
@@ -40,7 +47,9 @@ class MotionBlur {
 public:
 	MotionBlur();
 	~MotionBlur();
-	RID process(const Ref<RenderSceneBuffersRD> &rb, const RenderSceneDataRD &scene, const RendererEnvironmentStorage::MotionBlurSettings &settings, Size2i size, double dt, RID p_color_override = RID(), bool p_curved = false, bool p_fuse_sep_trans = false, bool p_force_opaque_alpha = false, bool p_half_res_velocity = false);
+	// Prepare once per enabled frame, before choosing the separate translucency pass.
+	bool prepare_zero_motion(const Ref<RenderSceneBuffersRD> &rb, const RenderSceneDataRD &scene, const RendererEnvironmentStorage::MotionBlurSettings &settings, Size2i size, bool p_half_res_velocity);
+	RID process(const Ref<RenderSceneBuffersRD> &rb, const RenderSceneDataRD &scene, const RendererEnvironmentStorage::MotionBlurSettings &settings, double dt, bool p_curved, bool p_fuse_sep_trans, bool p_force_opaque_alpha, bool p_resolve_only);
 	static RID output_slice(const Ref<RenderSceneBuffersRD> &rb, uint32_t eye);
 };
 } //namespace RendererRD
