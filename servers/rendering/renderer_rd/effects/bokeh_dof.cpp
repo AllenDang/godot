@@ -218,6 +218,9 @@ struct BokehDOF::Diaphragm {
 	RID emit_version;
 	RID emit_shader;
 	RID emit_pipeline;
+	RID prepare_shaders[2];
+	RID prepare_pipelines[2];
+	bool fuse_prepare = false;
 	RID dilate_version;
 	RID dilate_shaders[DILATE_PASS_COUNT];
 	RID dilate_pipelines[DILATE_PASS_COUNT];
@@ -239,10 +242,22 @@ struct BokehDOF::Diaphragm {
 		autofocus_version = autofocus.version_create();
 		autofocus_shader = autofocus.version_get_shader(autofocus_version, 0);
 		autofocus_pipeline = rd->compute_pipeline_create(autofocus_shader);
-		emit.initialize(Vector<String>{ fp16_def + sg_def });
+		const uint32_t prep_usage = RD::TEXTURE_USAGE_SAMPLING_BIT | RD::TEXTURE_USAGE_COLOR_ATTACHMENT_BIT | RD::TEXTURE_USAGE_STORAGE_BIT;
+		fuse_prepare = rd->texture_is_format_supported_for_usage(RD::DATA_FORMAT_R16_SFLOAT, prep_usage) &&
+				rd->texture_is_format_supported_for_usage(RD::DATA_FORMAT_R16G16B16A16_SFLOAT, prep_usage);
+		emit.initialize({ fp16_def + sg_def,
+				fp16_def + sg_def + "#define FUSE_PREPARE\n",
+				fp16_def + sg_def + "#define FUSE_PREPARE\n#define NO_SCATTER\n" });
 		emit_version = emit.version_create();
-		emit_shader = emit.version_get_shader(emit_version, 0);
-		emit_pipeline = rd->compute_pipeline_create(emit_shader);
+		if (fuse_prepare) {
+			for (int i = 0; i < 2; ++i) {
+				prepare_shaders[i] = emit.version_get_shader(emit_version, i + 1);
+				prepare_pipelines[i] = rd->compute_pipeline_create(prepare_shaders[i]);
+			}
+		} else {
+			emit_shader = emit.version_get_shader(emit_version, 0);
+			emit_pipeline = rd->compute_pipeline_create(emit_shader);
+		}
 		dilate.initialize({ "", "#define DILATE_WIDE\n" });
 		dilate_version = dilate.version_create();
 		for (int i = 0; i < DILATE_PASS_COUNT; ++i) {
@@ -291,6 +306,11 @@ struct BokehDOF::Diaphragm {
 		}
 		if (dilate_version.is_valid()) {
 			dilate.version_free(dilate_version);
+		}
+		for (RID pipe : prepare_pipelines) {
+			if (pipe.is_valid()) {
+				RD::get_singleton()->free_rid(pipe);
+			}
 		}
 		if (emit_pipeline.is_valid()) {
 			RD::get_singleton()->free_rid(emit_pipeline);
@@ -733,7 +753,7 @@ void BokehDOF::bokeh_dof_aaa(const RenderDataRD *p_data, bool p_back_depth, bool
 	push.eff_full_packed = pack_sz(eff_full);
 	push.eff_half_packed = pack_sz(eff_half);
 	push.eff_tiles_packed = pack_sz(eff_tiles);
-	push.scatter_enabled = scatter_enabled ? 1u : 0u;
+	push.scatter_enabled = scatter_enabled ? uint32_t(tier_budget.dof_max_scatter_sprites) : 0u;
 	push.sector = float(Math::TAU) / MAX(float(lens.aperture_blades), 3.0f);
 	push.inv_sector = 1.0f / push.sector;
 	push.cos_half = std::cos(0.5f * push.sector);
@@ -916,9 +936,10 @@ void BokehDOF::bokeh_dof_aaa(const RenderDataRD *p_data, bool p_back_depth, bool
 		};
 		// full_coc is read later by TonemapMobile RCAS suppression so it stays persistent;
 		// only scratch targets alias in TRANSIENT_GROUP_DOF, never temporal history.
-		const RID coc = target(SNAME("full_coc"), max_full, RD::DATA_FORMAT_R16_SFLOAT, false);
-		const RID source = target(SNAME("prefilter"), max_half);
-		const RID highlights = target(SNAME("highlights"), max_half);
+		const uint32_t prep_extra = diaphragm->fuse_prepare ? uint32_t(RD::TEXTURE_USAGE_STORAGE_BIT) : 0u;
+		const RID coc = target(SNAME("full_coc"), max_full, RD::DATA_FORMAT_R16_SFLOAT, false, prep_extra);
+		const RID source = target(SNAME("prefilter"), max_half, RD::DATA_FORMAT_R16G16B16A16_SFLOAT, true, prep_extra);
+		const RID highlights = diaphragm->fuse_prepare ? RID() : target(SNAME("highlights"), max_half);
 		RID tile = target(SNAME("fg_tile_coc"), max_tiles, RD::DATA_FORMAT_R16G16B16A16_SFLOAT, true, RD::TEXTURE_USAGE_STORAGE_BIT);
 		RID dilated, prev_dilated;
 		const RID bg = target(SNAME("bg_gather"), max_half);
@@ -977,45 +998,40 @@ void BokehDOF::bokeh_dof_aaa(const RenderDataRD *p_data, bool p_back_depth, bool
 			}
 			rd->draw_list_end();
 		};
-		if (eye == 0) {
-			RENDER_TIMESTAMP("DoF: CoC");
-		}
-		draw(Pass::COC, fbs->get_cache(coc), sample(0, depth), sample(1, autofocus_tex));
-		if (eye == 0) {
-			RENDER_TIMESTAMP("DoF: Prefilter");
-		}
-		if (scatter_enabled) {
-			draw(Pass::PREFILTER, fbs->get_cache(source, highlights), sample(0, color), sample(1, coc));
-		} else {
-			draw(Pass::PREFILTER_NO_SCATTER, fbs->get_cache(source), sample(0, color), sample(1, coc));
-		}
-		if (eye == 0) {
-			RENDER_TIMESTAMP("DoF: Emit");
-		}
-		if (scatter_enabled) {
-			const uint32_t init_args[8] = { 6u, 0u, 0u, 0u, 6u, 0u, 0u, 0u };
-			rd->buffer_update(indirect_buf, 0, sizeof(init_args), init_args);
-		}
-		RID emit_set = sets->get_cache(diaphragm->emit_shader, 0,
-				sample(0, source),
-				sample(1, highlights),
-				RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 2, indirect_buf),
-				RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 3, far_buf),
-				RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 4, near_buf),
-				RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 5, tile));
-		const int32_t emit_push[4] = { eff_half.x, eff_half.y, scatter_enabled ? tier_budget.dof_max_scatter_sprites : 0, 0 };
-		RD::ComputeListID emit_cl = rd->compute_list_begin();
-		rd->compute_list_bind_compute_pipeline(emit_cl, diaphragm->emit_pipeline);
-		rd->compute_list_bind_uniform_set(emit_cl, emit_set, 0);
-		rd->compute_list_set_push_constant(emit_cl, emit_push, sizeof(emit_push));
-		rd->compute_list_dispatch(emit_cl, eff_tiles.x, eff_tiles.y, 1);
-		rd->compute_list_end();
-		if (eye == 0) {
-			RENDER_TIMESTAMP("DoF: Tile+Dilate");
-		}
-		{
+		if (diaphragm->fuse_prepare) {
+			if (eye == 0) {
+				RENDER_TIMESTAMP("DoF: Prepare");
+			}
+			if (scatter_enabled) {
+				const uint32_t init_args[8] = { 6u, 0u, 0u, 0u, 6u, 0u, 0u, 0u };
+				rd->buffer_update(indirect_buf, 0, sizeof(init_args), init_args);
+			}
+			const int pv = scatter_enabled ? 0 : 1;
+			RID prep_set = scatter_enabled
+					? sets->get_cache(diaphragm->prepare_shaders[pv], 0,
+							  sample(0, depth),
+							  sample(1, color),
+							  RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 2, indirect_buf),
+							  RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 3, far_buf),
+							  RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 4, near_buf),
+							  RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 5, tile),
+							  sample(6, autofocus_tex),
+							  RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 7, coc),
+							  RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 8, source))
+					: sets->get_cache(diaphragm->prepare_shaders[pv], 0,
+							  sample(0, depth),
+							  sample(1, color),
+							  RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 5, tile),
+							  sample(6, autofocus_tex),
+							  RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 7, coc),
+							  RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 8, source));
 			RD::ComputeListID cl = rd->compute_list_begin();
+			rd->compute_list_bind_compute_pipeline(cl, diaphragm->prepare_pipelines[pv]);
+			rd->compute_list_bind_uniform_set(cl, prep_set, 0);
+			rd->compute_list_set_push_constant(cl, &push, sizeof(push));
+			rd->compute_list_dispatch(cl, eff_tiles.x, eff_tiles.y, 1);
 			auto dispatch_dilate = [&](DilatePass pass) {
+				rd->compute_list_add_barrier(cl);
 				RID set = sets->get_cache(diaphragm->dilate_shaders[pass], 0,
 						sample(0, tile), RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 1, dilated));
 				rd->compute_list_bind_compute_pipeline(cl, diaphragm->dilate_pipelines[pass]);
@@ -1025,11 +1041,65 @@ void BokehDOF::bokeh_dof_aaa(const RenderDataRD *p_data, bool p_back_depth, bool
 			};
 			dispatch_dilate(DilatePass::DILATE_ONLY);
 			if (wide_dilate) {
-				rd->compute_list_add_barrier(cl);
 				SWAP(tile, dilated);
 				dispatch_dilate(DilatePass::DILATE_WIDE);
 			}
 			rd->compute_list_end();
+		} else {
+			if (eye == 0) {
+				RENDER_TIMESTAMP("DoF: CoC");
+			}
+			draw(Pass::COC, fbs->get_cache(coc), sample(0, depth), sample(1, autofocus_tex));
+			if (eye == 0) {
+				RENDER_TIMESTAMP("DoF: Prefilter");
+			}
+			if (scatter_enabled) {
+				draw(Pass::PREFILTER, fbs->get_cache(source, highlights), sample(0, color), sample(1, coc));
+			} else {
+				draw(Pass::PREFILTER_NO_SCATTER, fbs->get_cache(source), sample(0, color), sample(1, coc));
+			}
+			if (eye == 0) {
+				RENDER_TIMESTAMP("DoF: Emit");
+			}
+			if (scatter_enabled) {
+				const uint32_t init_args[8] = { 6u, 0u, 0u, 0u, 6u, 0u, 0u, 0u };
+				rd->buffer_update(indirect_buf, 0, sizeof(init_args), init_args);
+			}
+			RID emit_set = sets->get_cache(diaphragm->emit_shader, 0,
+					sample(0, source),
+					sample(1, highlights),
+					RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 2, indirect_buf),
+					RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 3, far_buf),
+					RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 4, near_buf),
+					RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 5, tile));
+			const int32_t emit_push[4] = { eff_half.x, eff_half.y, scatter_enabled ? tier_budget.dof_max_scatter_sprites : 0, 0 };
+			RD::ComputeListID emit_cl = rd->compute_list_begin();
+			rd->compute_list_bind_compute_pipeline(emit_cl, diaphragm->emit_pipeline);
+			rd->compute_list_bind_uniform_set(emit_cl, emit_set, 0);
+			rd->compute_list_set_push_constant(emit_cl, emit_push, sizeof(emit_push));
+			rd->compute_list_dispatch(emit_cl, eff_tiles.x, eff_tiles.y, 1);
+			rd->compute_list_end();
+			if (eye == 0) {
+				RENDER_TIMESTAMP("DoF: Tile+Dilate");
+			}
+			{
+				RD::ComputeListID cl = rd->compute_list_begin();
+				auto dispatch_dilate = [&](DilatePass pass) {
+					RID set = sets->get_cache(diaphragm->dilate_shaders[pass], 0,
+							sample(0, tile), RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 1, dilated));
+					rd->compute_list_bind_compute_pipeline(cl, diaphragm->dilate_pipelines[pass]);
+					rd->compute_list_bind_uniform_set(cl, set, 0);
+					rd->compute_list_set_push_constant(cl, sz_push, sizeof(sz_push));
+					rd->compute_list_dispatch(cl, (eff_tiles.x + 7) / 8, (eff_tiles.y + 7) / 8, 1);
+				};
+				dispatch_dilate(DilatePass::DILATE_ONLY);
+				if (wide_dilate) {
+					rd->compute_list_add_barrier(cl);
+					SWAP(tile, dilated);
+					dispatch_dilate(DilatePass::DILATE_WIDE);
+				}
+				rd->compute_list_end();
+			}
 		}
 		if (eye == 0) {
 			RENDER_TIMESTAMP("DoF: Gather");
