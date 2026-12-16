@@ -105,11 +105,30 @@ void reduce_mip0_pixel(ivec2 p, ivec2 size, ivec2 src_size, vec2 inv_src_size, b
 	float closest = first ? 0.0 : SKY_DEPTH;
 	bool quad = all(equal(hi - lo, ivec2(2)));
 	vec4 depths = vec4(0.0);
+#ifndef DEPTH_ONLY
+	vec3 c0 = vec3(0.0), c1 = vec3(0.0), c2 = vec3(0.0), c3 = vec3(0.0);
+#endif
 	if (quad) {
 		// Gather returns offsets (0,1), (1,1), (1,0), (0,0).
 		// Store row-major to reuse the exact source depths in the radiance loop.
 		vec2 uv = vec2(lo + 1) * inv_src_size;
 		depths = textureGather(src_depth, uv).wzxy;
+#ifndef DEPTH_ONLY
+		// Hoist all 4 src_color fetches alongside src_depth textureGather so opaque
+		// quads pay one TP round-trip instead of stalling across the sky early-return.
+		if (!first || zero_uv_off) {
+			c0 = texelFetch(src_color, lo + ivec2(0, 0), 0).rgb;
+			c1 = texelFetch(src_color, lo + ivec2(1, 0), 0).rgb;
+			c2 = texelFetch(src_color, lo + ivec2(0, 1), 0).rgb;
+			c3 = texelFetch(src_color, lo + ivec2(1, 1), 0).rgb;
+		} else {
+			vec2 uv00 = (vec2(lo) + 0.5) * inv_src_size + params.resolved_uv_offset;
+			c0 = textureLod(src_color, uv00, 0.0).rgb;
+			c1 = textureLod(src_color, uv00 + vec2(inv_src_size.x, 0.0), 0.0).rgb;
+			c2 = textureLod(src_color, uv00 + vec2(0.0, inv_src_size.y), 0.0).rgb;
+			c3 = textureLod(src_color, uv00 + inv_src_size, 0.0).rgb;
+		}
+#endif
 		closest = first ? max(max(depths.x, depths.y), max(depths.z, depths.w)) : min(min(depths.x, depths.y), min(depths.z, depths.w));
 	} else {
 		for (int y = lo.y; y < hi.y; y++) {
@@ -140,23 +159,9 @@ void reduce_mip0_pixel(ivec2 p, ivec2 size, ivec2 src_size, vec2 inv_src_size, b
 	vec3 sum = vec3(0.0);
 	float weight = 0.0;
 	if (quad) {
-		// Issue all 4 src_color fetches unconditionally in one basic block so Adreno pipelines TP requests.
 		if (first) {
 			float ndc_limit = (params.proj[3][2] - depth_limit * params.proj[2][2]) /
 					(params.proj[3][3] - depth_limit * params.proj[2][3]);
-			vec3 c0, c1, c2, c3;
-			if (zero_uv_off) {
-				c0 = texelFetch(src_color, lo + ivec2(0, 0), 0).rgb;
-				c1 = texelFetch(src_color, lo + ivec2(1, 0), 0).rgb;
-				c2 = texelFetch(src_color, lo + ivec2(0, 1), 0).rgb;
-				c3 = texelFetch(src_color, lo + ivec2(1, 1), 0).rgb;
-			} else {
-				vec2 uv00 = (vec2(lo) + 0.5) * inv_src_size + params.resolved_uv_offset;
-				c0 = textureLod(src_color, uv00, 0.0).rgb;
-				c1 = textureLod(src_color, uv00 + vec2(inv_src_size.x, 0.0), 0.0).rgb;
-				c2 = textureLod(src_color, uv00 + vec2(0.0, inv_src_size.y), 0.0).rgb;
-				c3 = textureLod(src_color, uv00 + inv_src_size, 0.0).rgb;
-			}
 			float d_min = max(ndc_limit, 1e-5);
 			float w0 = 0.0, w1 = 0.0, w2 = 0.0, w3 = 0.0;
 			if (depths.x >= d_min) {
@@ -180,10 +185,6 @@ void reduce_mip0_pixel(ivec2 p, ivec2 size, ivec2 src_size, vec2 inv_src_size, b
 				weight += w3;
 			}
 		} else {
-			vec3 c0 = texelFetch(src_color, lo + ivec2(0, 0), 0).rgb;
-			vec3 c1 = texelFetch(src_color, lo + ivec2(1, 0), 0).rgb;
-			vec3 c2 = texelFetch(src_color, lo + ivec2(0, 1), 0).rgb;
-			vec3 c3 = texelFetch(src_color, lo + ivec2(1, 1), 0).rgb;
 			bool ok0 = color_is_finite(c0);
 			bool ok1 = color_is_finite(c1);
 			bool ok2 = color_is_finite(c2);

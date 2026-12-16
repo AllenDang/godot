@@ -197,7 +197,7 @@ void main() {
 	barrier();
 #endif
 
-	vec3 sigma = vec3(0.0);
+	hvec3 sigma = hvec3(0.0);
 #ifdef USE_DEPTH_GUIDE
 	// Split center tile (part 0, computes variance) from halo (part 1, no variance)
 	// so second_moment is dead before halo work and both 8-tap filters stay unrolled.
@@ -238,7 +238,7 @@ void main() {
 			float inv_total = 1.0 / total;
 			gi = gi_sum * inv_total;
 			bent = bent_sum * half(inv_total);
-			sigma = sqrt(max(second_moment * inv_total - gi.rgb * gi.rgb, vec3(0.0)));
+			sigma = hvec3(sqrt(max(second_moment * inv_total - gi.rgb * gi.rgb, vec3(0.0))));
 		}
 		gi_first[idx] = gi;
 		bent_first[idx] = bent;
@@ -342,7 +342,7 @@ void main() {
 		gi_first[i] = gi;
 		bent_first[i] = hvec4(bent);
 		if (part == 0) {
-			sigma = sqrt(variance);
+			sigma = hvec3(sqrt(variance));
 		}
 	}
 #endif
@@ -390,10 +390,8 @@ void main() {
 			gi = texelFetch(raw_gi, p, 0);
 			bent = texelFetch(raw_bent, p, 0);
 		}
-		gi = sanitize_gi(gi);
-		if (any(equal(floatBitsToUint(sigma) & uvec3(0x7F800000u), uvec3(0x7F800000u)))) {
-			sigma = vec3(0.0);
-		}
+		// raw_gi is sanitized once on write by gi_screen_probes.glsl and all A-Trous
+		// weights are finite non-negative with total >= 4.0, so gi and sigma are finite.
 		if (params.history_valid != 0) {
 			vec4 pos = vec4(view_position_mip(p, 0, center_z), 1.0);
 			vec4 clip = params.view_to_history_clip * pos;
@@ -407,7 +405,7 @@ void main() {
 					vec4 hbent = texelFetch(history_bent, q, 0);
 					if (!any(equal(floatBitsToUint(hist) & uvec4(0x7F800000u), uvec4(0x7F800000u)))) {
 						hist = vec4(clamp(hist.rgb, vec3(0.0), vec3(65000.0)), clamp(hist.a, 0.04, 1.0));
-						hist.rgb = clamp(hist.rgb, gi.rgb - 1.5 * sigma, gi.rgb + 1.5 * sigma);
+						hist.rgb = clamp(hist.rgb, gi.rgb - 1.5 * vec3(sigma), gi.rgb + 1.5 * vec3(sigma));
 						float blend = 0.55 * exp2(-8.0 * abs(hist.a - gi.a));
 						gi = mix(gi, hist, blend);
 						if (!any(equal(floatBitsToUint(hbent) & uvec4(0x7F800000u), uvec4(0x7F800000u)))) {
@@ -451,10 +449,8 @@ void main() {
 			gi = load_gi(local);
 			bent = load_bent(local);
 		}
-		gi = sanitize_gi(gi);
-		if (any(equal(floatBitsToUint(sigma) & uvec3(0x7F800000u), uvec3(0x7F800000u)))) {
-			sigma = vec3(0.0);
-		}
+		// raw_gi is sanitized once on write by gi_screen_probes.glsl and all A-Trous
+		// weights are finite non-negative with total >= 4.0, so gi and sigma are finite.
 		if (params.history_valid != 0) {
 			vec4 pos = vec4(view_position_mip(p, 0, center.w), 1.0);
 			vec4 clip = params.view_to_history_clip * pos;
@@ -468,7 +464,7 @@ void main() {
 					vec4 hbent = texelFetch(history_bent, q, 0);
 					if (!any(equal(floatBitsToUint(hist) & uvec4(0x7F800000u), uvec4(0x7F800000u)))) {
 						hist = vec4(clamp(hist.rgb, vec3(0.0), vec3(65000.0)), clamp(hist.a, 0.04, 1.0));
-						hist.rgb = clamp(hist.rgb, gi.rgb - 1.5 * sigma, gi.rgb + 1.5 * sigma);
+						hist.rgb = clamp(hist.rgb, gi.rgb - 1.5 * vec3(sigma), gi.rgb + 1.5 * vec3(sigma));
 						float blend = 0.55 * exp2(-8.0 * abs(hist.a - gi.a));
 						gi = mix(gi, hist, blend);
 						if (!any(equal(floatBitsToUint(hbent) & uvec4(0x7F800000u), uvec4(0x7F800000u)))) {

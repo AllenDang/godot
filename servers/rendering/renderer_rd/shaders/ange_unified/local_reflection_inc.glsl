@@ -42,6 +42,11 @@ vec3 ange_surface_radiance(ivec3 cell, int face, uvec2 material, vec3 hit, vec3 
 	vec2 f = abs(delta);
 	float total = (1.0 - f.x) * (1.0 - f.y);
 	vec3 sum = total * decode_surface_radiance(voxels.words[VOXEL_PAYLOAD + voxel_index(cell) * 6 + face]);
+	// Cold path (voxel reflection hits only): keep the 3-neighbor gather rolled to
+	// avoid tripling 12+ CFG basic blocks inside ver=20's tight qglc link budget.
+#ifdef GL_EXT_control_flow_attributes
+	[[dont_unroll]]
+#endif
 	for (int i = 1; i < 4; i++) {
 		ivec3 q = cell;
 		q[u] += (i & 1) * int(sign(delta.x));
