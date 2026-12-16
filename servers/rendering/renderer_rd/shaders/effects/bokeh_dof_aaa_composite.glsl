@@ -141,7 +141,6 @@ void main() {
 	vec2 hist_pos = gl_FragCoord.xy;
 	half alpha = half(0.25);
 	if (!same_texel) {
-		vec2 uv = (vec2(p) + 0.5) / vec2(max(eff_half, ivec2(1)));
 		ivec2 full_p = clamp(p * 2, ivec2(0), max(tparams.eff_full - 1, ivec2(0)));
 		vec2 motion = vec2(0.0);
 		bool valid_motion = false;
@@ -155,26 +154,32 @@ void main() {
 				valid_motion = true;
 			}
 		}
-		vec2 old_uv;
-		bool prev_valid = true;
-		if (valid_motion) {
-			old_uv = uv + motion;
-		} else {
-			float z = texelFetch(depth_tex, full_p, 0).r;
-			vec4 prev_clip = tparams.reprojection * vec4(2.0 * uv - 1.0, z, 1.0);
-			prev_valid = prev_clip.w > 1e-6;
-			old_uv = prev_valid ? (prev_clip.xy / max(prev_clip.w, 1e-6) * 0.5 + 0.5) : vec2(-1.0);
+		// A stationary camera also maps individual invalid motion vectors
+		// to the same history texel in a frame with moving objects.
+		same_texel = !valid_motion && (tparams.flags & 8u) != 0u;
+		if (!same_texel) {
+			vec2 uv = (vec2(p) + 0.5) / vec2(max(eff_half, ivec2(1)));
+			vec2 old_uv;
+			bool prev_valid = true;
+			if (valid_motion) {
+				old_uv = uv + motion;
+			} else {
+				float z = texelFetch(depth_tex, full_p, 0).r;
+				vec4 prev_clip = tparams.reprojection * vec4(2.0 * uv - 1.0, z, 1.0);
+				prev_valid = prev_clip.w > 1e-6;
+				old_uv = prev_valid ? (prev_clip.xy / max(prev_clip.w, 1e-6) * 0.5 + 0.5) : vec2(-1.0);
+			}
+			if (!prev_valid || any(lessThan(old_uv, vec2(0.0))) || any(greaterThan(old_uv, vec2(1.0)))) {
+				result = vec4(cur_bg);
+				near_result = vec4(cur_fg);
+				return;
+			}
+			vec2 prev_half_f = vec2(max(tparams.prev_eff_half, ivec2(1)));
+			hist_pos = clamp(old_uv * prev_half_f, vec2(0.5), prev_half_f - 0.5);
+			hist_uv = hist_pos / vec2(textureSize(bg_history, 0));
+			half motion_px = half(min(length((old_uv - uv) * vec2(eff_half)), 100.0));
+			alpha = mix(half(0.25), half(0.70), smoothstep(half(0.0), half(2.0), motion_px));
 		}
-		if (!prev_valid || any(lessThan(old_uv, vec2(0.0))) || any(greaterThan(old_uv, vec2(1.0)))) {
-			result = vec4(cur_bg);
-			near_result = vec4(cur_fg);
-			return;
-		}
-		vec2 prev_half_f = vec2(max(tparams.prev_eff_half, ivec2(1)));
-		hist_pos = clamp(old_uv * prev_half_f, vec2(0.5), prev_half_f - 0.5);
-		hist_uv = hist_pos / vec2(textureSize(bg_history, 0));
-		half motion_px = half(min(length((old_uv - uv) * vec2(eff_half)), 100.0));
-		alpha = mix(half(0.25), half(0.70), smoothstep(half(0.0), half(2.0), motion_px));
 	}
 	vec2 exp_rg = texelFetch(pre_exposure_tex, ivec2(0), 0).rg;
 	half exp_ratio = half(clamp(exp_rg.x / max(exp_rg.y, 1e-6), 0.125, 8.0));

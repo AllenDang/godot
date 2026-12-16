@@ -1061,7 +1061,7 @@ void BokehDOF::bokeh_dof_aaa(const RenderDataRD *p_data, bool p_back_depth, bool
 			const bool camera_stationary = !tdof_reset && eff_half == tdof_prev_eff_half &&
 					scene.cam_transform == scene.prev_cam_transform && scene.view_projection[eye] == scene.prev_view_projection[eye];
 			const bool static_velocity = rb->is_velocity_static_cleared();
-			if (!tdof_reset && !(camera_stationary && static_velocity)) {
+			if (!tdof_reset && !camera_stationary) {
 				const Projection prev_proj = tdof_correction * scene.prev_view_projection[eye];
 				const Projection curr_proj = tdof_correction * scene.view_projection[eye];
 				const Projection reproj = prev_proj * scene.prev_cam_transform.affine_inverse() * scene.cam_transform * curr_proj.inverse();

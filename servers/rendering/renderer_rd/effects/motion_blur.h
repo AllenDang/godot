@@ -20,7 +20,7 @@ class MotionBlur {
 	ShaderRD *shaders[PASS_COUNT] = { &flatten, &tile_max, &neighbor_max, &gather };
 	RID versions[PASS_COUNT], kernels[PASS_COUNT], pipelines[PASS_COUNT];
 	RID msaa_kernel, msaa_pipeline;
-	RID scan_kernel, scan_pipeline, sparse_kernel, sparse_pipeline;
+	RID scan_kernel, scan_pipeline, need_kernel, need_pipeline, sparse_kernel, sparse_pipeline;
 	enum GatherVariant {
 		BLUR,
 		BLUR_SEP_TRANS,

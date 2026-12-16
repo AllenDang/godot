@@ -12,7 +12,11 @@
 #endif
 #include "../half_inc.glsl"
 
+#if defined(TILE_SCAN) || defined(TILE_NEED)
+layout(local_size_x = 8, local_size_y = 8) in;
+#else
 layout(local_size_x = 16, local_size_y = 16) in;
+#endif
 layout(set = 0, binding = 0, std140) uniform Flatten {
 	mat4 reprojection, inverse_projection;
 	vec2 target_size, internal_size, flat_size, jitter_px;
@@ -22,42 +26,92 @@ layout(set = 0, binding = 0, std140) uniform Flatten {
 	vec2 inv_depth_size;
 	uint scan_radius, pad;
 } params;
-#if defined(TILE_SCAN) || defined(USE_ACTIVE_TILE)
+#ifdef TILE_SCAN
+layout(set = 0, binding = 1) uniform sampler2D velocity;
+layout(set = 0, binding = 2, r8ui) uniform restrict writeonly uimage2D active_tile;
 shared uint wg_active;
 
 bool any_active(bool hit) {
+#ifdef USE_SUBGROUP_VOTE
+	hit = subgroupAny(hit);
+	if (gl_NumSubgroups == 1u) {
+		return hit;
+	}
+	hit = hit && subgroupElect();
+#endif
 	if (gl_LocalInvocationIndex == 0u) {
 		wg_active = 0u;
 	}
 	barrier();
-#ifdef USE_SUBGROUP_VOTE
-	hit = subgroupAny(hit) && subgroupElect();
-#endif
 	if (hit) {
 		atomicOr(wg_active, 1u);
 	}
 	barrier();
 	return wg_active != 0u;
 }
-#endif
 
-#ifdef TILE_SCAN
-layout(set = 0, binding = 1) uniform sampler2D velocity;
-layout(set = 0, binding = 2, r8ui) uniform restrict writeonly uimage2D active_tile;
+bool moving(vec2 v) {
+	return !all(equal(v, vec2(-1.0))) && !all(equal(v, vec2(0.0))) && !any(isnan(v)) && !any(isinf(v));
+}
 
 void main() {
-	ivec2 p = min(ivec2(gl_GlobalInvocationID.xy), ivec2(params.internal_size) - 1);
-	vec2 v = texelFetch(velocity, p, 0).rg;
-	bool moving = !all(equal(v, vec2(-1.0))) && !all(equal(v, vec2(0.0))) && !any(isnan(v)) && !any(isinf(v));
-	bool hit = any_active(moving);
+	ivec2 p0 = ivec2(gl_WorkGroupID.xy) * 16 + ivec2(gl_LocalInvocationID.xy) * 2;
+	ivec2 last = ivec2(params.internal_size) - 1;
+	vec2 uv = vec2(min(p0 + 1, last)) / vec2(textureSize(velocity, 0));
+	vec4 vx = textureGather(velocity, uv, 0);
+	vec4 vy = textureGather(velocity, uv, 1);
+	// Replicate the last column/row even when the last tile is one texel wide.
+	if (p0.x >= last.x) {
+		vx = vx.yyzz;
+		vy = vy.yyzz;
+	}
+	if (p0.y >= last.y) {
+		vx = vx.xyyx;
+		vy = vy.xyyx;
+	}
+	bool hit = any_active(moving(vec2(vx.x, vy.x)) || moving(vec2(vx.y, vy.y)) ||
+			moving(vec2(vx.z, vy.z)) || moving(vec2(vx.w, vy.w)));
 	if (gl_LocalInvocationIndex == 0u) {
 		imageStore(active_tile, ivec2(gl_WorkGroupID.xy), uvec4(uint(hit)));
 	}
 }
+#elif defined(TILE_NEED)
+layout(set = 0, binding = 1) uniform usampler2D active_tile;
+layout(set = 0, binding = 2, r8ui) uniform restrict writeonly uimage2D need_tile;
+layout(set = 0, binding = 3, rgba16f) uniform restrict writeonly image2D dst_tile;
+layout(set = 0, binding = 4, std430) buffer DispatchArgs {
+	uint x, y, z;
+} sparse_indirect;
+layout(set = 0, binding = 5, std430) writeonly buffer TileList {
+	uint sparse_tiles[];
+};
+
+void main() {
+	ivec2 tile = ivec2(gl_GlobalInvocationID.xy);
+	ivec2 size = textureSize(active_tile, 0);
+	if (any(greaterThanEqual(tile, size))) {
+		return;
+	}
+	ivec2 lo = max(tile - int(params.scan_radius), ivec2(0));
+	ivec2 hi = min(tile + int(params.scan_radius), size - 1);
+	for (int y = lo.y; y <= hi.y; ++y) {
+		for (int x = lo.x; x <= hi.x; ++x) {
+			if (texelFetch(active_tile, ivec2(x, y), 0).r != 0u) {
+				imageStore(need_tile, tile, uvec4(1u));
+				uint idx = atomicAdd(sparse_indirect.x, 1u);
+				sparse_tiles[idx] = uint(tile.x) | (uint(tile.y) << 16u);
+				return;
+			}
+		}
+	}
+	imageStore(need_tile, tile, uvec4(0u));
+	imageStore(dst_tile, tile, vec4(0.0));
+}
 #else
 #ifdef USE_ACTIVE_TILE
-layout(set = 0, binding = 5) uniform usampler2D active_tile;
-layout(set = 0, binding = 6, r8ui) uniform restrict writeonly uimage2D need_tile;
+layout(set = 0, binding = 5, std430) readonly buffer TileList {
+	uint sparse_tiles[];
+};
 #endif
 #ifdef MSAA_INPUT
 layout(set = 0, binding = 1) uniform sampler2DMS velocity;
@@ -78,28 +132,14 @@ shared hvec4 tile_red[256];
 
 void main() {
 #ifdef USE_ACTIVE_TILE
-	// One lane per candidate, at most 15x15. All lanes take the same exit.
-	uint lane = gl_LocalInvocationIndex;
-	uint width = 2u * params.scan_radius + 1u;
+	uint packed = sparse_tiles[gl_WorkGroupID.x];
+	ivec2 tile = ivec2(packed & 65535u, packed >> 16u);
+	ivec2 raw_p = tile * 16 + ivec2(gl_LocalInvocationID.xy);
+#else
 	ivec2 tile = ivec2(gl_WorkGroupID.xy);
-	bool hit = false;
-	if (lane < width * width) {
-		ivec2 t = tile + ivec2(lane % width, lane / width) - int(params.scan_radius);
-		hit = texelFetch(active_tile, clamp(t, ivec2(0), ivec2(gl_NumWorkGroups.xy) - 1), 0).r != 0u;
-	}
-	bool needed = any_active(hit);
-	if (lane == 0u) {
-		imageStore(need_tile, tile, uvec4(uint(needed)));
-		if (!needed) {
-			imageStore(dst_tile, tile, vec4(0.0));
-		}
-	}
-	if (!needed) {
-		return;
-	}
+	ivec2 raw_p = ivec2(gl_GlobalInvocationID.xy);
 #endif
 	ivec2 flat_sz = ivec2(params.flat_size);
-	ivec2 raw_p = ivec2(gl_GlobalInvocationID.xy);
 	// Duplicating the edge leaves both extrema unchanged for partial tiles (matches TILE_MAX).
 	ivec2 p = min(raw_p, flat_sz - 1);
 
@@ -241,13 +281,13 @@ void main() {
 		float w_max = subgroupMax(best_max);
 		if (w_max <= 0.0) {
 			if (gl_SubgroupInvocationID == 0u) {
-				imageStore(dst_tile, ivec2(gl_WorkGroupID.xy), vec4(0.0));
+				imageStore(dst_tile, tile, vec4(0.0));
 			}
 		} else {
 			float w_min = subgroupMin(best_min);
 			uint w_lane = subgroupBallotFindLSB(subgroupBallot(best_max == w_max));
 			if (gl_SubgroupInvocationID == w_lane) {
-				imageStore(dst_tile, ivec2(gl_WorkGroupID.xy), vec4(best_v, w_min, length(best_v)));
+				imageStore(dst_tile, tile, vec4(best_v, w_min, length(best_v)));
 			}
 		}
 	}
@@ -265,7 +305,7 @@ void main() {
 	}
 	if (lid == 0u) {
 		hvec4 best = tile_red[0];
-		imageStore(dst_tile, ivec2(gl_WorkGroupID.xy), vec4(vec3(best.xyz), length(vec2(best.xy))));
+		imageStore(dst_tile, tile, vec4(vec3(best.xyz), length(vec2(best.xy))));
 	}
 #endif
 }

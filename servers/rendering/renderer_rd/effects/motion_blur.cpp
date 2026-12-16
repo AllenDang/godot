@@ -24,6 +24,10 @@ struct alignas(16) FlattenUniforms {
 
 class BlurView : public RenderBufferCustomDataRD {
 public:
+	struct SparseBuffers {
+		RID sparse_indirect, sparse_tiles;
+	};
+	Vector<SparseBuffers> sparse_buffers;
 	Vector<RID> uniforms;
 	RID camera;
 	uint64_t cut = 0, last_frame = 0;
@@ -40,6 +44,12 @@ public:
 			RD::get_singleton()->free_rid(buffer);
 		}
 		uniforms.clear();
+		for (const SparseBuffers &b : sparse_buffers) {
+			for (RID id : { b.sparse_indirect, b.sparse_tiles }) {
+				RD::get_singleton()->free_rid(id);
+			}
+		}
+		sparse_buffers.clear();
 		size = Size2i();
 		flat_size = Size2i();
 		output_format = RD::DATA_FORMAT_MAX;
@@ -87,7 +97,8 @@ MotionBlur::MotionBlur() {
 		if (i == FLATTEN && rd->texture_is_format_supported_for_usage(RD::DATA_FORMAT_R8_UINT, RD::TEXTURE_USAGE_STORAGE_BIT | RD::TEXTURE_USAGE_SAMPLING_BIT)) {
 			const String vote = use_subgroups && (rd->limit_get(RD::LIMIT_SUBGROUP_OPERATIONS) & RD::SUBGROUP_VOTE_BIT) ? "#define USE_SUBGROUP_VOTE\n" : "";
 			variants.push_back(vote + "#define TILE_SCAN\n");
-			variants.push_back(base_def + vote + "#define USE_ACTIVE_TILE\n");
+			variants.push_back("#define TILE_NEED\n");
+			variants.push_back(base_def + "#define USE_ACTIVE_TILE\n");
 		}
 		shaders[i]->initialize(variants);
 		versions[i] = shaders[i]->version_create();
@@ -95,7 +106,9 @@ MotionBlur::MotionBlur() {
 		pipelines[i] = rd->compute_pipeline_create(kernels[i]);
 		if (variants.size() > scan_variant) {
 			scan_kernel = flatten.version_get_shader(versions[i], scan_variant);
-			sparse_kernel = flatten.version_get_shader(versions[i], scan_variant + 1);
+			need_kernel = flatten.version_get_shader(versions[i], scan_variant + 1);
+			sparse_kernel = flatten.version_get_shader(versions[i], scan_variant + 2);
+			need_pipeline = rd->compute_pipeline_create(need_kernel);
 			scan_pipeline = rd->compute_pipeline_create(scan_kernel);
 			sparse_pipeline = rd->compute_pipeline_create(sparse_kernel);
 		}
@@ -107,7 +120,7 @@ MotionBlur::MotionBlur() {
 }
 
 MotionBlur::~MotionBlur() {
-	for (RID pipeline : { scan_pipeline, sparse_pipeline }) {
+	for (RID pipeline : { scan_pipeline, need_pipeline, sparse_pipeline }) {
 		if (pipeline.is_valid()) {
 			RD::get_singleton()->free_rid(pipeline);
 		}
@@ -320,7 +333,8 @@ RID MotionBlur::process(const Ref<RenderSceneBuffersRD> &rb, const RenderSceneDa
 	const float shutter = settings.shutter_angle / 360.0f * ratio;
 	const float reach = settings.max_radius_px * (prev_flat_valid ? 1.9f : 1.0f);
 	const uint32_t radius = 2u + (uint32_t(Math::ceil(reach)) + 15u) / 16u;
-	const bool can_scan = scan_pipeline.is_valid() && sparse_pipeline.is_valid() && radius <= 7 &&
+	const bool can_scan = scan_pipeline.is_valid() && need_pipeline.is_valid() && sparse_pipeline.is_valid() &&
+			uint32_t(tiles.x * tiles.y) <= rd->limit_get(RD::LIMIT_MAX_COMPUTE_WORKGROUP_COUNT_X) && radius <= 7 &&
 			!msaa && rb->get_msaa_3d() == RSE::VIEWPORT_MSAA_DISABLED && flat_size == src &&
 			flat_size.x <= color_size.x && flat_size.y <= color_size.y &&
 			!rb->is_velocity_static_cleared() && shutter != 0.0f;
@@ -371,6 +385,17 @@ RID MotionBlur::process(const Ref<RenderSceneBuffersRD> &rb, const RenderSceneDa
 		// Fused 16x16 FLATTEN + TILE_MAX eliminates a full-res dispatch, barrier, and velocity_flat readback.
 		const RID velocity = rb->get_velocity_buffer(msaa, eye);
 		if (can_scan && camera_stationary && Math::abs(u.jitter_px[0]) <= 1.0f && Math::abs(u.jitter_px[1]) <= 1.0f) {
+			if (view->sparse_buffers.is_empty()) {
+				const uint32_t list_bytes = tiles.x * tiles.y * sizeof(uint32_t);
+				for (uint32_t i = 0; i < views; ++i) {
+					view->sparse_buffers.push_back({
+							rd->storage_buffer_create(12, {}, RD::STORAGE_BUFFER_USAGE_DISPATCH_INDIRECT), rd->storage_buffer_create(list_bytes) });
+				}
+			}
+			const auto &b = view->sparse_buffers[eye];
+			auto storage = [](int binding, RID buffer) { return RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, binding, buffer); };
+			const uint32_t dispatch_args[] = { 0u, 1u, 1u };
+			rd->buffer_update(b.sparse_indirect, 0, sizeof(dispatch_args), dispatch_args);
 			const StringName need_name = write_slot ? SNAME("need_tile_1") : SNAME("need_tile_0");
 			for (const StringName &name : { SNAME("active_tile"), need_name }) {
 				if (!rb->has_texture(RB_SCOPE_MOTION_BLUR, name)) {
@@ -378,8 +403,16 @@ RID MotionBlur::process(const Ref<RenderSceneBuffersRD> &rb, const RenderSceneDa
 				}
 			}
 			const RID active = slice(SNAME("active_tile"));
-			dispatch(scan_pipeline, sets->get_cache(scan_kernel, 0, params, sample(1, velocity), image(2, active)), flat_size);
-			dispatch(sparse_pipeline, sets->get_cache(sparse_kernel, 0, params, sample(1, velocity), sample(2, depth), image(3, flat), image(4, tile), sample(5, active), image(6, slice(need_name))), flat_size);
+			dispatch(scan_pipeline, sets->get_cache(scan_kernel, 0, params, sample(1, velocity), image(2, active)), tiles * 8);
+			dispatch(need_pipeline, sets->get_cache(need_kernel, 0, params, sample(1, active), image(2, slice(need_name)),
+					image(3, tile), storage(4, b.sparse_indirect), storage(5, b.sparse_tiles)), tiles);
+
+			auto cl = rd->compute_list_begin();
+			rd->compute_list_bind_compute_pipeline(cl, sparse_pipeline);
+			rd->compute_list_bind_uniform_set(cl, sets->get_cache(sparse_kernel, 0, params, sample(1, velocity), sample(2, depth),
+					image(3, flat), image(4, tile), storage(5, b.sparse_tiles)), 0);
+			rd->compute_list_dispatch_indirect(cl, b.sparse_indirect, 0);
+			rd->compute_list_end();
 			sparse_views |= 1u << eye;
 		} else {
 			dispatch(msaa ? msaa_pipeline : pipelines[FLATTEN], sets->get_cache(msaa ? msaa_kernel : kernels[FLATTEN], 0, params, sample(1, velocity), sample(2, depth), image(3, flat), image(4, tile)), flat_size);
