@@ -503,6 +503,10 @@ const uint TILE_WATER_RECEIVER = 1u << 19;
 const uint TILE_WATER_WAVE_FIELD = 1u << 20;
 const uint TILE_WATER_CAUSTIC_CHROMA = 1u << 21;
 const uint TILE_PUNCTUAL_SHADOWS = 1u << 22;
+const uint TILE_WATER_SHAFTS_PRECOMPUTED = 1u << 23;
+const uint TILE_CAMERA_WATER_SUBMERGED = 1u << 24;
+const uint TILE_ORTHO_CAMERA = 1u << 25;
+const uint TILE_FOG_DEBUG = 1u << 26;
 layout(constant_id = 4) const uint tile_view_features = 0x7FFE2Fu;
 
 bool ange_lighting_disabled(uint mask) {
@@ -561,6 +565,7 @@ const uint FWD_WATER_REFRACTION_CHROMA = 1u << 18;
 const uint FWD_WATER_HIGH_TIER = 1u << 19;
 const uint FWD_WATER_WET = 1u << 20;
 const uint FWD_PUNCTUAL_SHADOWS = 1u << 21;
+const uint FWD_WATER_SHAFTS_PRECOMPUTED = 1u << 22;
 #ifndef UBERSHADER
 layout(constant_id = 4) const uint forward_view_features = 0x3FFF7Fu;
 #else

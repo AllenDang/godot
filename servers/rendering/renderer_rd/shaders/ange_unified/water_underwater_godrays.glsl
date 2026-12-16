@@ -19,19 +19,10 @@ layout(push_constant, std430) uniform Camera {
 	int frame, steps, ortho;
 } pc;
 
-float shaft_visibility(vec3 pos) {
-	if (sun.shadow_opacity <= 0.0 || -pos.z >= sun.shadow_split_offsets.w) return 1.0;
-	vec4 v = vec4(pos,1.0);
-	vec3 uvz;
-	float z = -pos.z;
-	if (z < sun.shadow_split_offsets.x) uvz = (sun.shadow_matrix1 * v).xyz;
-	else if (z < sun.shadow_split_offsets.y) uvz = (sun.shadow_matrix2 * v).xyz;
-	else if (z < sun.shadow_split_offsets.z) uvz = (sun.shadow_matrix3 * v).xyz;
-	else uvz = (sun.shadow_matrix4 * v).xyz;
-	// The atlas and comparison sampler use reversed Z, as in surface PSSM.
-	float visible = textureLod(pssm, uvz, 0.0);
-	float fade = smoothstep(-sun.fade_from, -sun.fade_to, z);
-	return mix(1.0, visible, sun.shadow_opacity * (1.0 - fade));
+// Hoist only the UV projection. Reassociating the depth as z0 + dz*t can
+// flip the reversed-Z comparison at an occluder, even at full precision.
+vec4 shaft_uv_ray(mat4 m, vec3 start, vec3 view_ray) {
+	return vec4((m * vec4(start, 1.0)).xy, (mat3(m) * view_ray).xy);
 }
 
 // A per-ray PCG permutation avoids an affine screen-space lattice. Rotate
@@ -74,8 +65,25 @@ void main() {
 	vec3 source = sun.color * sun.energy * vec3(.55,.88,.96) * max(light.y,0.0)
 			* (.004 + .0035*hg) * water.water_ray_controls.x;
 	float caustic_scale = water.water_caustic_params.x;
-	vec3 water_ext = water.water_extinction.rgb;
+	float inv_neg_inc_y = 1.0 / max(-incident.y, 0.1);
+	vec2 incident_xz = incident.xz * inv_neg_inc_y;
+	vec2 entry_o = (origin.xz + incident_xz * d) * caustic_scale;
+	vec2 entry_d = (ray.xz + incident_xz * ray.y) * caustic_scale;
+	vec3 neg_ext_log2 = -1.44269504089 * water.water_extinction.rgb;
+	float z_o = -start.z;
+	float z_d = -view_ray.z;
+	float z_end = z_o + z_d * path;
+	vec4 splits = sun.shadow_split_offsets;
+	bool shadowed = sun.shadow_opacity > 0.0 && z_o < splits.w;
+	vec4 uv0, uv1, uv2, uv3;
+	if (shadowed) {
+		if (z_o < splits.x) uv0 = shaft_uv_ray(sun.shadow_matrix1, start, view_ray);
+		if (z_o < splits.y && z_end >= splits.x) uv1 = shaft_uv_ray(sun.shadow_matrix2, start, view_ray);
+		if (z_o < splits.z && z_end >= splits.y) uv2 = shaft_uv_ray(sun.shadow_matrix3, start, view_ray);
+		if (z_end >= splits.z) uv3 = shaft_uv_ray(sun.shadow_matrix4, start, view_ray);
+	}
 	float phase = shaft_phase(p, size.x) + float(pc.frame) * (1.0 / 64.0);
+	// Keep the HDR source and accumulation in FP32 until each integral is stored.
 	vec3 sum = vec3(0);
 	int count = pc.steps / 4;
 	for (int layer = 0; layer < 4; ++layer) {
@@ -87,12 +95,36 @@ void main() {
 			float jitter = 0.1 + 0.8 * abs(2.0 * fract(phase) - 1.0);
 			phase += 0.61803399;
 			float t = path * a*a + (float(i)+jitter)*stride;
-			float shadow = shaft_visibility(start + view_ray * t);
+			float shadow = 1.0;
+			float z = z_o + z_d * t;
+			if (shadowed && z < splits.w) {
+				vec4 v = vec4(start + view_ray * t, 1.0);
+				vec4 uv_ray;
+				float depth;
+				if (z < splits.x) {
+					uv_ray = uv0;
+					depth = (sun.shadow_matrix1 * v).z;
+				} else if (z < splits.y) {
+					uv_ray = uv1;
+					depth = (sun.shadow_matrix2 * v).z;
+				} else if (z < splits.z) {
+					uv_ray = uv2;
+					depth = (sun.shadow_matrix3 * v).z;
+				} else {
+					uv_ray = uv3;
+					depth = (sun.shadow_matrix4 * v).z;
+				}
+				vec3 uvz = vec3(uv_ray.xy + uv_ray.zw * t, depth);
+				float visible = textureLod(pssm, uvz, 0.0);
+				float fade = smoothstep(-sun.fade_from, -sun.fade_to, z);
+				shadow = mix(1.0, visible, sun.shadow_opacity * (1.0 - fade));
+			}
 			if (shadow > 0.0) {
-				float column = max(0., -(d + ray.y*t)) / max(-incident.y,.1);
-				vec2 entry = origin.xz + ray.xz*t - incident.xz*column;
-				float focus = shaft_focus(entry * caustic_scale);
-				sum += exp(-water_ext * (t + column)) *
+				float height = d + ray.y * t;
+				float column = max(0.0, -height) * inv_neg_inc_y;
+				vec2 entry_uv = height < 0.0 ? entry_o + entry_d * t : (origin.xz + ray.xz * t) * caustic_scale;
+				float focus = shaft_focus(entry_uv);
+				sum += exp2(neg_ext_log2 * (t + column)) *
 						(stride * shadow * (0.40 + 0.45 * focus) * smoothstep(.14,1.5,t));
 			}
 		}

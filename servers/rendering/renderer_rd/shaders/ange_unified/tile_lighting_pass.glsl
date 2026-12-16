@@ -1035,11 +1035,11 @@ void main() {
 	vec3 lit_radiance = vec3(min(ambient_light + direct_lit * direct_ao + indirect_specular_light, hvec3(65000.0)));
 
 	// 4. Unified Single-Pass Height Fog & Aerial Perspective Transport:
-	// Compute draw-call uniform waterline bounds once (replaces 3x redundant 32-sample UBO scans per pixel).
-	vec2 wl_bounds = vec2(1.0);
-	bool full_underwater = false;
-	if ((tile_view_features & TILE_CAMERA_WATER) != 0u && ange_unified.water_extinction.w != 0.0) {
-		wl_bounds = water_view_distance_bounds(ange_unified.waterline, ange_unified.water_near_profile, ange_unified.water_profile_control.x);
+	// A proven submerged view has no outer air path. Upward exits still integrate air in the medium.
+	vec2 wl_bounds = vec2(0.0);
+	bool full_underwater = (tile_view_features & TILE_CAMERA_WATER_SUBMERGED) != 0u;
+	if (!full_underwater && (tile_view_features & TILE_CAMERA_WATER) != 0u && ange_unified.water_extinction.w != 0.0) {
+		wl_bounds = camera_water_bounds();
 		full_underwater = water_view_fully_submerged_bounds(wl_bounds);
 	}
 	vec3 out_rgb = lit_radiance / float(sc_luminance_multiplier());
@@ -1051,7 +1051,7 @@ void main() {
 
 		if ((tile_view_features & TILE_NATIVE_HEIGHT_FOG) != 0u && scene_data.height_fog.options.z > 0.0) {
 			use_native_hfog = true;
-			native_hfog = scene_data.height_fog_view.x > 0.0
+			native_hfog = (tile_view_features & TILE_ORTHO_CAMERA) != 0u
 					? native_height_fog_process(vertex)
 					: native_height_fog_process_ray(view_origin, view_ray_dir, view_ray_len);
 		} else if (!sc_disable_fog() && bool(scene_data.flags & SCENE_DATA_FLAGS_USE_FOG)) {
@@ -1059,14 +1059,14 @@ void main() {
 		}
 
 		if ((tile_view_features & TILE_AERIAL_PERSPECTIVE) != 0u && native_ap_enabled()) {
-			vec4 ap = scene_data.height_fog_view.x > 0.0
+			vec4 ap = (tile_view_features & TILE_ORTHO_CAMERA) != 0u
 					? native_ap_process(vertex)
 					: native_ap_process_ray(gl_FragCoord.xy * scene_data.screen_pixel_size, view_ray_len);
 			if (!use_native_hfog) {
 				native_hfog = vec4(legacy_fog.rgb * legacy_fog.a / max(scene_data.emissive_exposure_normalization, 1e-8), 1.0 - legacy_fog.a);
 			}
 			native_hfog = vec4(native_hfog.rgb + native_hfog.a * ap.rgb, native_hfog.a * clamp(ap.a, 0.0, 1.0));
-			if (scene_data.aerial_perspective.z > 0.0) {
+			if ((tile_view_features & TILE_FOG_DEBUG) != 0u && scene_data.aerial_perspective.z > 0.0) {
 				native_hfog = ap;
 			}
 			use_native_hfog = true;
@@ -1075,11 +1075,13 @@ void main() {
 		if (use_native_hfog) {
 			vec3 fog_L = native_hfog.rgb * scene_data.emissive_exposure_normalization / float(sc_luminance_multiplier());
 			out_rgb = out_rgb * native_hfog.a + fog_L;
-			float air_debug = scene_data.aerial_perspective.z > 0.0 ? scene_data.aerial_perspective.z : scene_data.height_fog.options.y;
-			if (air_debug == 1.0) {
-				out_rgb = vec3(native_hfog.a) / float(sc_luminance_multiplier());
-			} else if (air_debug == 2.0) {
-				out_rgb = native_hfog.rgb / float(sc_luminance_multiplier());
+			if ((tile_view_features & TILE_FOG_DEBUG) != 0u) {
+				float air_debug = scene_data.aerial_perspective.z > 0.0 ? scene_data.aerial_perspective.z : scene_data.height_fog.options.y;
+				if (air_debug == 1.0) {
+					out_rgb = vec3(native_hfog.a) / float(sc_luminance_multiplier());
+				} else if (air_debug == 2.0) {
+					out_rgb = native_hfog.rgb / float(sc_luminance_multiplier());
+				}
 			}
 		} else if (legacy_fog.a > 0.0) {
 			out_rgb = (lit_radiance * (1.0 - legacy_fog.a) + legacy_fog.rgb * legacy_fog.a) / float(sc_luminance_multiplier());
@@ -1103,7 +1105,9 @@ void main() {
 				vec3 wet_rgb = camera_water_color(lit_radiance, w) / float(sc_luminance_multiplier());
 				out_rgb = mix(out_rgb, wet_rgb, w.coverage);
 			}
-			out_rgb = camera_water_lens_with_d_bounds(out_rgb, w.water_d, wl_bounds);
+			if (!full_underwater || ange_unified.water_reflection_params.w > 0.0) {
+				out_rgb = camera_water_lens_with_d_bounds(out_rgb, w.water_d, wl_bounds);
+			}
 		} else {
 			out_rgb = camera_water_lens(out_rgb);
 		}

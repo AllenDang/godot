@@ -11,7 +11,7 @@ struct AngeUnifiedParams {
 	vec4 zbin_depth_params;
 
 	vec4 gi_cascade_origin_inv_step[3];
-	vec4 gi_cascade_scroll_offset[3];
+	vec4 gi_cascade_scroll_offset[3]; // [2].yz = water height grid rows, caustic map side.
 	vec4 gi_params0;
 	vec4 gi_sky_ambient_top;
 	vec4 gi_sky_ambient_ground;
@@ -24,10 +24,10 @@ struct AngeUnifiedParams {
 	vec4 water_scatter;
 	vec4 water_ray_controls;
 	vec4 water_budget;
-	vec4 water_height_grid_bounds;
+	vec4 water_height_grid_bounds; // Origin XZ, inverse span, width (zero disables).
 	vec4 water_caustic_params;
 	vec4 water_reflection_params;
 	vec4 water_tier_flags;
 	vec4 water_near_profile[8];
-	vec4 water_profile_control;
+	vec4 water_profile_control; // yz: amplitude/wavelength before projection, distance bounds after.
 };

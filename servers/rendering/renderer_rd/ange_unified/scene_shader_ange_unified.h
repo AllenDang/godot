@@ -131,6 +131,7 @@ public:
 		FWD_WATER_HIGH_TIER = 1u << 19,
 		FWD_WATER_WET = 1u << 20,
 		FWD_PUNCTUAL_SHADOWS = 1u << 21,
+		FWD_WATER_SHAFTS_PRECOMPUTED = 1u << 22,
 	};
 
 	struct ShaderSpecialization {

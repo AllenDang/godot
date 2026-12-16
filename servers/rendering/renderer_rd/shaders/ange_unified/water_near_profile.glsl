@@ -2,6 +2,8 @@
 #version 450
 #VERSION_DEFINES
 #include "unified_params_inc.glsl"
+#define WATER_RAY_COMPUTE
+#include "../environment/water_view_inc.glsl"
 
 // One group per immersed view. Intersect the same two triangles per 0.5 m
 // clipmap cell, including horizontal FFT displacement, instead of evaluating
@@ -11,7 +13,7 @@ layout(set=0,binding=0,std140) uniform View { AngeUnifiedParams water; };
 layout(set=0,binding=1) uniform sampler2DArray fft;
 layout(set=0,binding=2) uniform sampler2D bed;
 layout(set=0,binding=3) uniform sampler2D wake;
-layout(set=0,binding=4,std430) writeonly buffer OutputProfile { float result[32]; };
+layout(set=0,binding=4,std430) writeonly buffer OutputProfile { float result[32]; vec4 control; };
 layout(push_constant,std430) uniform Push {
 	vec4 endpoints;
 	vec4 domain;
@@ -63,6 +65,7 @@ vec3 ocean_vertex(vec2 p) {
 	return vec3(p.x,0.,p.y)+delta;
 }
 shared vec3 patch_points[81];
+shared float residuals[32];
 float area2(vec2 a,vec2 b) { return a.x*b.y-a.y*b.x; }
 void main() {
 	int lane = int(gl_LocalInvocationIndex);
@@ -95,5 +98,19 @@ void main() {
 		height = smoothstep(0.,1.5,water.water_profile_control.w) *
 				(gerstner(p,vec4(.6,-.8,.43,.15),3.1).y + wake_height(p));
 	}
-	result[lane] = water.water_near_profile[lane>>2][lane&3] - height;
+	float residual = water.water_near_profile[lane>>2][lane&3] - height;
+	result[lane] = residual;
+	residuals[lane] = residual;
+	barrier();
+	// After projection, amplitude and wavelength are dead. Publish the exact
+	// displaced bounds once for the tile and forward passes, without readback.
+	if (lane == 0) {
+		vec4 profile[8];
+		for (int i = 0; i < 8; ++i) {
+			int j = i * 4;
+			profile[i] = vec4(residuals[j], residuals[j + 1], residuals[j + 2], residuals[j + 3]);
+		}
+		vec2 bounds = water_view_distance_bounds(water.waterline, profile, 1.0);
+		control = vec4(water.water_profile_control.x, bounds, water.water_profile_control.w);
+	}
 }

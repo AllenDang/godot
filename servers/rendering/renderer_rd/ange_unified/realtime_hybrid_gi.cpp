@@ -749,7 +749,7 @@ RID RealtimeHybridGI::project_water_profile(RID unified, const WaterNearSource &
 	if (near_version.is_null()) {
 		near_version = near_shader.version_create();
 		near_pipeline = rd->compute_pipeline_create(near_shader.version_get_shader(near_version, 0));
-		near_buffer = rd->storage_buffer_create(sizeof(WaterNearProfile::samples));
+		near_buffer = rd->storage_buffer_create(sizeof(WaterNearProfile));
 	}
 	auto *textures = RendererRD::TextureStorage::get_singleton();
 	auto resolve = [&](RID id) -> RID {
@@ -840,11 +840,11 @@ RID RealtimeHybridGI::project_water_shafts(Ref<RenderSceneBuffersRD> rb, RID uni
 		const RID filter_set = UniformSetCacheRD::get_singleton()->get_cache(filter_shader, 0,
 				RD::Uniform(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 0, { nearest_sampler, src }),
 				RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 1, dst));
-		const int32_t axis[2] = { dx, dy };
+		const int32_t filter_params[4] = { dx, dy, half.x, half.y };
 		auto pass = rd->compute_list_begin();
 		rd->compute_list_bind_compute_pipeline(pass, water_shafts_denoise_pipeline);
 		rd->compute_list_bind_uniform_set(pass, filter_set, 0);
-		rd->compute_list_set_push_constant(pass, axis, sizeof(axis));
+		rd->compute_list_set_push_constant(pass, filter_params, sizeof(filter_params));
 		rd->compute_list_dispatch_threads(pass, half.x, half.y, 1);
 		rd->compute_list_end();
 	};

@@ -4,13 +4,13 @@ float water_receiver_surface_y_above(vec3 wp) {
 	vec2 uv = (wp.xz - bounds.xy) * bounds.z;
 	if (bounds.w > 0.5 && all(greaterThanEqual(uv, vec2(0.0))) && all(lessThan(uv, vec2(1.0)))) {
 		vec4 y = textureGather(sampler2D(water_height_grid, SAMPLER_LINEAR_CLAMP), uv, 0);
-		// Any convex combination of y is <= max(y), so dry/above-water receivers early-out before textureSize & weighting.
+		// Any convex combination of y is <= max(y), so dry/above-water receivers early-out before weighting.
 		float ymax = max(max(y.x, y.y), max(y.z, y.w));
 		if (ymax <= -1e4 || ymax <= wp.y + 0.08) return -65504.0;
 		float ymin = min(min(y.x, y.y), min(y.z, y.w));
 		// Flat open water surface (99% of ocean/lake/lagoon seabed): all 4 valid corners share one elevation.
 		if (ymin > -1e4 && ymax - ymin <= 1e-4) return y.x;
-		hvec2 f = hvec2(fract(uv * vec2(textureSize(sampler2D(water_height_grid, SAMPLER_LINEAR_CLAMP), 0)) - 0.5));
+		hvec2 f = hvec2(fract(uv * vec2(bounds.w, ange_unified.gi_cascade_scroll_offset[2].y) - 0.5));
 		hvec4 weights = hvec4(half(1.0) - f.x, f.x, f.x, half(1.0) - f.x) * hvec4(f.y, f.y, half(1.0) - f.y, half(1.0) - f.y);
 		weights *= hvec4(greaterThan(y, vec4(-1e4)));
 		half total = dot(weights, hvec4(1.0));
@@ -30,7 +30,7 @@ float water_receiver_surface_y(vec2 xz) {
 		if (ymax <= -1e4) return -65504.0;
 		float ymin = min(min(y.x, y.y), min(y.z, y.w));
 		if (ymin > -1e4 && ymax - ymin <= 1e-4) return y.x;
-		hvec2 f = hvec2(fract(uv * vec2(textureSize(sampler2D(water_height_grid, SAMPLER_LINEAR_CLAMP), 0)) - 0.5));
+		hvec2 f = hvec2(fract(uv * vec2(bounds.w, ange_unified.gi_cascade_scroll_offset[2].y) - 0.5));
 		hvec4 weights = hvec4(half(1.0) - f.x, f.x, f.x, half(1.0) - f.x) * hvec4(f.y, f.y, half(1.0) - f.y, half(1.0) - f.y);
 		weights *= hvec4(greaterThan(y, vec4(-1e4)));
 		half total = dot(weights, hvec4(1.0));
@@ -53,9 +53,9 @@ vec2 water_receiver_heights_at(vec3 wp) {
 		// Deeply submerged receiver (wp.y <= min_valid(y) - 0.15): wet band cannot trigger -> skip gather(1) & weighting.
 		if (all(greaterThan(y, vec4(wp.y + 0.15)))) return vec2(-65504.0);
 		vec4 top = textureGather(sampler2D(water_height_grid, SAMPLER_LINEAR_CLAMP), uv, 1);
-		// Strictly above max(top) + 0.28 or zero wet band everywhere in 2x2 footprint -> skip textureSize & weighting.
+		// Strictly above max(top) + 0.28 or zero wet band everywhere in 2x2 footprint -> skip weighting.
 		if (all(lessThanEqual(top, vec4(wp.y - 0.28))) || all(lessThanEqual(top, y))) return vec2(-65504.0);
-		hvec2 f = hvec2(fract(uv * vec2(textureSize(sampler2D(water_height_grid, SAMPLER_LINEAR_CLAMP), 0)) - 0.5));
+		hvec2 f = hvec2(fract(uv * vec2(bounds.w, ange_unified.gi_cascade_scroll_offset[2].y) - 0.5));
 		hvec4 weights = hvec4(half(1.0) - f.x, f.x, f.x, half(1.0) - f.x) * hvec4(f.y, f.y, half(1.0) - f.y, half(1.0) - f.y);
 		weights *= hvec4(greaterThan(y, vec4(-1e4)));
 		half total = dot(weights, hvec4(1.0));
@@ -73,7 +73,7 @@ vec2 water_receiver_heights(vec2 xz) {
 		vec4 y = textureGather(sampler2D(water_height_grid, SAMPLER_LINEAR_CLAMP), uv, 0);
 		if (all(lessThanEqual(y, vec4(-1e4)))) return vec2(-65504.0);
 		vec4 top = textureGather(sampler2D(water_height_grid, SAMPLER_LINEAR_CLAMP), uv, 1);
-		hvec2 f = hvec2(fract(uv * vec2(textureSize(sampler2D(water_height_grid, SAMPLER_LINEAR_CLAMP), 0)) - 0.5));
+		hvec2 f = hvec2(fract(uv * vec2(bounds.w, ange_unified.gi_cascade_scroll_offset[2].y) - 0.5));
 		hvec4 weights = hvec4(half(1.0) - f.x, f.x, f.x, half(1.0) - f.x) * hvec4(f.y, f.y, half(1.0) - f.y, half(1.0) - f.y);
 		weights *= hvec4(greaterThan(y, vec4(-1e4)));
 		half total = dot(weights, hvec4(1.0));
@@ -153,7 +153,7 @@ vec3 water_receiver_sun(vec3 world, float surface, vec3 sun) {
 	}
 	hvec3 caustic = hvec3(half(textureLod(sampler2D(water_caustics_map, SAMPLER_LINEAR_WITH_MIPMAPS_REPEAT), uv, lod).r));
 	if (ange_water_caustic_chroma_enabled() && cp.y > 0.0) {
-		vec2 delta = (sun.xz * inversesqrt(max(dot(sun.xz, sun.xz), 1e-4))) * (cp.y * clamp(depth, 0.15, 2.2)) / vec2(textureSize(sampler2D(water_caustics_map, SAMPLER_LINEAR_WITH_MIPMAPS_REPEAT), 0));
+		vec2 delta = (sun.xz * inversesqrt(max(dot(sun.xz, sun.xz), 1e-4))) * (cp.y * clamp(depth, 0.15, 2.2)) / ange_unified.gi_cascade_scroll_offset[2].z;
 		caustic.r = half(textureLod(sampler2D(water_caustics_map, SAMPLER_LINEAR_WITH_MIPMAPS_REPEAT), uv + delta, lod).r);
 		caustic.b = half(textureLod(sampler2D(water_caustics_map, SAMPLER_LINEAR_WITH_MIPMAPS_REPEAT), uv - delta, lod).r);
 	}

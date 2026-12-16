@@ -2386,7 +2386,8 @@ void main() {
 #ifndef USE_VERTEX_LIGHTING
 #ifdef SINGLE_LAYER_WATER
 	uint omni_count = sc_omni_lights(8u), spot_count = sc_spot_lights(8u), area_count = sc_area_lights(8u);
-	if ((omni_count | spot_count | area_count) != 0u) {
+	// A bounded draw between overlapping lit surfaces can reuse their pipeline.
+	if ((omni_count | spot_count | area_count) != 0u && (draw_call.uv_offset_or_receiver_slot & 32u) == 0u) {
 		uint water_grid = draw_call.uv_offset_or_receiver_slot & 4u;
 		uint zbin_light_count = ange_unified.capsule_and_zbin_counts.w;
 		uvec2 tiles = max(ange_unified.capsule_and_zbin_counts.yz, uvec2(1u));

@@ -7,11 +7,12 @@ layout(set = 0, binding = 0) uniform sampler2DArray integrals;
 layout(set = 0, binding = 1, rgba16f) uniform writeonly image2DArray filtered;
 layout(push_constant, std430) uniform Filter {
 	ivec2 axis;
+	ivec2 size;
 } pc;
 
 void main() {
 	ivec2 p = ivec2(gl_GlobalInvocationID.xy);
-	ivec2 size = imageSize(filtered).xy;
+	ivec2 size = pc.size;
 	if (any(greaterThanEqual(p, size))) return;
 
 	// Trace writes the same exit distance to all four layers. Both filter
@@ -38,6 +39,7 @@ void main() {
 		if (tap.a <= 0.0) continue;
 		float delta = abs(tap.a - center.a) * inv_range;
 		float range_weight = max(0.0, 1.0 - delta * delta);
+		if (range_weight == 0.0) continue;
 		float weight = kernel[abs(i)] * range_weight * range_weight;
 		sum0 += tap.rgb * weight;
 		sum1 += texelFetch(integrals, ivec3(q, 1), 0).rgb * weight;

@@ -46,7 +46,7 @@ shared vec4 ao_guides[100];
 shared float ao_values[100];
 
 void main() {
-	ivec2 size = imageSize(dst_gi);
+	ivec2 size = params.mip_size_hi[0].xy;
 	ivec2 origin = ivec2(gl_WorkGroupID.xy) * 8;
 	for (int i = int(gl_LocalInvocationIndex); i < 100; i += 64) {
 		ivec2 q = clamp(origin + ivec2(i % 10, i / 10) - 1, ivec2(0), size - 1);
@@ -63,8 +63,12 @@ void main() {
 	}
 	int center = int(gl_LocalInvocationID.y + 1u) * 10 + int(gl_LocalInvocationID.x + 1u);
 	vec4 guide = ao_guides[center];
+	if (guide.w >= SKY_DEPTH) {
+		imageStore(dst_gi, p, vec4(1.0));
+		return;
+	}
 	float ao = ao_values[center];
-	if (guide.w < SKY_DEPTH && params.use_spatial_filter != 0) {
+	if (params.use_spatial_filter != 0) {
 		float neg96_inv_z = -96.0 / max(guide.w, 1e-5);
 		float sum = ao * 4.0;
 		float total = 4.0;
@@ -82,7 +86,7 @@ void main() {
 		}
 		ao = sum / total;
 	}
-	if (guide.w < SKY_DEPTH && params.history_valid != 0) {
+	if (params.history_valid != 0) {
 		vec4 pos = vec4(view_position_mip(p, 0, guide.w), 1.0);
 		vec4 clip = params.view_to_history_clip * pos;
 		vec2 uv = clip.xy / max(clip.w, 1e-6) * 0.5 + 0.5;
@@ -160,7 +164,7 @@ vec4 load_bent(ivec2 point) {
 #endif
 
 void main() {
-	ivec2 size = imageSize(dst_gi);
+	ivec2 size = params.mip_size_hi[0].xy;
 	ivec2 hi = size - 1;
 	ivec2 origin = ivec2(gl_WorkGroupID.xy) * TILE;
 	int lane = int(gl_LocalInvocationIndex);
@@ -330,7 +334,13 @@ void main() {
 	vec4 center = load_guide(local);
 	vec4 gi = gi_first[inner], bent = vec4(bent_first[inner]);
 #endif
-	if (center.w < SKY_DEPTH) {
+	// All lanes must populate the halo and reach the workgroup barrier first.
+	if (center.w >= SKY_DEPTH) {
+		imageStore(dst_gi, p, vec4(0.0, 0.0, 0.0, 1.0));
+		imageStore(dst_bent, p, vec4(0.0, 1.0, 0.0, 1.0));
+		return;
+	}
+	{
 		if (params.use_spatial_filter != 0) {
 			float neg96_inv_z = -96.0 / max(center.w, 1e-5);
 			vec4 gi_sum = gi_first[inner] * 4.0;

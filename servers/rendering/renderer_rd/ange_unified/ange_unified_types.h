@@ -82,7 +82,7 @@ struct alignas(16) AngeUnifiedParamsUBO {
 	float zbin_depth_params[4]; // x=log_scale, y=log_bias, z=inv_tile_px, w=omni_count_packed
 
 	float gi_cascade_origin_inv_step[ANGE_GI_CASCADES][4];
-	float gi_cascade_scroll_offset[ANGE_GI_CASCADES][4]; // [0].xyz = voxel_valid/world_refl/disable_mask, [1].xyz = screen_gi_w/h/inv_w, [2].x = inv_h, .w = probe spacing
+	float gi_cascade_scroll_offset[ANGE_GI_CASCADES][4]; // [0].xyz = voxel_valid/world_refl/disable_mask, [1].xyz = screen_gi_w/h/inv_w, [2].xyz = inv_h/water grid height/caustic side, .w = probe spacing
 	float gi_params0[4]; // x=gi_intensity, y=multi_bounce_ao, z=screen_ao_intensity, w=spec_occ_strength
 	float gi_sky_ambient_top[4]; // rgb=zenith_irradiance, w=gi_enabled
 	float gi_sky_ambient_ground[4]; // rgb=ground_irradiance, w=prev_depth_valid
@@ -92,7 +92,7 @@ struct alignas(16) AngeUnifiedParamsUBO {
 	float primary_sun_prev_clip_dir[4]; // Precomputed prev_view_proj * vec4(primary_sun_world_dir, 0.0) for SSCS.
 	WaterViewOptics water_view;
 	float water_budget[4]; // SSR steps, budget level (-1 for static low quality), caustic strength, fine-wave period scale.
-	float water_height_grid_bounds[4];
+	float water_height_grid_bounds[4]; // Origin XZ, inverse span, grid width (0 disables).
 	float water_caustic_params[4];
 	float water_reflection_params[4]; // Active, history valid, shaft integral ready, lens droplet fade.
 	float water_tier_flags[4]; // Tier, flags, scale, unified water receivers active.

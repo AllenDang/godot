@@ -128,9 +128,35 @@ void integrate_open_directions_2d(uint mask, hvec3 up_v, hvec3 view_v, hvec3 tan
 }
 #endif
 
+// Rebuild this small frame in the bent pass so only masks survive the trace.
+bool slice_frame(hvec2 axis_h, hvec3 view, hvec3 normal, uint h, int slice,
+		out hvec3 tangent, out float n, out float cn, out float sn,
+		out float u_pole, out float c_scale, out float s_scale, out float dither, out float slice_weight) {
+	hvec3 axis = hvec3(axis_h.x, axis_h.y, half(0.0));
+	tangent = normalize(axis - view * dot(axis, view));
+	hvec3 plane_n = cross(tangent, view);
+	hvec3 projected = normal - plane_n * dot(normal, plane_n);
+	float normal_length = float(length(projected));
+	if (normal_length < 1e-4) {
+		return false;
+	}
+	float inv_nl = 1.0 / normal_length;
+	cn = clamp(float(dot(projected, view)) * inv_nl, 0.0, 1.0);
+	sn = clamp(float(dot(tangent, projected)) * inv_nl, -1.0, 1.0);
+	n = (sn < 0.0 ? -1.0 : 1.0) * acos_fast_pos(cn);
+	float slice_norm = max(cn + n * sn, 1e-4);
+	float inv_norm = 0.25 / slice_norm;
+	u_pole = (2.0 * cn + (2.0 * n - PI) * sn) * inv_norm;
+	c_scale = 2.0 * cn * inv_norm;
+	s_scale = 2.0 * sn * inv_norm;
+	dither = fract(0.5 + 0.618033989 * float(h + uint(slice) * 19u));
+	slice_weight = slice_norm * normal_length;
+	return true;
+}
+
 void main() {
 	ivec2 p = ivec2(gl_GlobalInvocationID.xy);
-	ivec2 size = imageSize(dst_gi);
+	ivec2 size = params.mip_size_hi[0].xy;
 	if (any(greaterThanEqual(p, size))) {
 		return;
 	}
@@ -175,43 +201,27 @@ void main() {
 	half measure = half(0.0);
 #ifndef AO_ONLY
 	hvec3 bounce = hvec3(0.0);
-	hvec3 moment_v = hvec3(0.0);
-	hvec2 sky = hvec2(0.0);
-	bool any_blocked = false;
+	// Four scalar masks, no dynamically indexed local array on mobile.
+	uvec4 slice_masks = uvec4(0u);
 #endif
 
-	float step_phi = PI / float(params.slice_count);
+	// ScreenGiParamsCPU sends two or three slices.
+	int slice_count = min(params.slice_count, 4);
+	float step_phi = PI / float(slice_count);
 	float inv_step_count = 1.0 / float(params.step_count);
 	float phi0 = noise.x * step_phi;
-	hvec2 rot_dir = hvec2(cos(phi0), sin(phi0));
+	hvec2 rot_start = hvec2(cos(phi0), sin(phi0));
+	hvec2 rot_dir = rot_start;
 	hvec2 rot_step = hvec2(cos(step_phi), sin(step_phi));
-#ifndef AO_ONLY
-	hvec3 up_v = hvec3(params.camera_to_world[0][1], params.camera_to_world[1][1], params.camera_to_world[2][1]);
-#endif
-
-	for (int slice = 0; slice < params.slice_count; slice++) {
+	for (int slice = 0; slice < slice_count; slice++) {
 		hvec2 axis_h = rot_dir;
 		rot_dir = hvec2(rot_dir.x * rot_step.x - rot_dir.y * rot_step.y, rot_dir.x * rot_step.y + rot_dir.y * rot_step.x);
 
-		hvec3 axis = hvec3(axis_h.x, axis_h.y, half(0.0));
-		hvec3 tangent = normalize(axis - view * dot(axis, view));
-		hvec3 plane_n = cross(tangent, view);
-		hvec3 projected = normal - plane_n * dot(normal, plane_n);
-		float normal_length = float(length(projected));
-		if (normal_length < 1e-4) {
+		hvec3 tangent;
+		float n, cn, sn, u_pole, c_scale, s_scale, dither, slice_weight;
+		if (!slice_frame(axis_h, view, normal, h, slice, tangent, n, cn, sn, u_pole, c_scale, s_scale, dither, slice_weight)) {
 			continue;
 		}
-		float inv_nl = 1.0 / normal_length;
-		float cn = clamp(float(dot(projected, view)) * inv_nl, 0.0, 1.0);
-		float sn = clamp(float(dot(tangent, projected)) * inv_nl, -1.0, 1.0);
-		float n = (sn < 0.0 ? -1.0 : 1.0) * acos_fast_pos(cn);
-		float slice_norm = max(cn + n * sn, 1e-4);
-		float inv_norm = 0.25 / slice_norm;
-		float u_pole = (2.0 * cn + (2.0 * n - PI) * sn) * inv_norm;
-		float c_scale = 2.0 * cn * inv_norm;
-		float s_scale = 2.0 * sn * inv_norm;
-		float dither = fract(0.5 + 0.618033989 * float(h + uint(slice) * 19u));
-		float slice_weight = slice_norm * normal_length;
 		measure += half(slice_weight);
 		uint slice_mask = 0u;
 		vec2 axis_uv_pm = vec2(axis_h) * uv_per_meter;
@@ -296,12 +306,10 @@ void main() {
 		}
 		open_sum += half((1.0 - float(bitCount(slice_mask)) * 0.03125) * slice_weight);
 #ifndef AO_ONLY
-		if (slice_mask != 0u) {
-			any_blocked = true;
-		}
-		if (params.use_bent != 0 && (any_blocked || slice + 1 < params.slice_count)) {
-			integrate_open_directions_2d(slice_mask, up_v, view, tangent, n, cn, sn, u_pole, c_scale, s_scale, dither, slice_weight, moment_v, sky);
-		}
+		if (slice == 0) slice_masks.x = slice_mask;
+		else if (slice == 1) slice_masks.y = slice_mask;
+		else if (slice == 2) slice_masks.z = slice_mask;
+		else slice_masks.w = slice_mask;
 #endif
 	}
 	float visibility = float(open_sum) / max(float(measure), 1e-5);
@@ -311,6 +319,28 @@ void main() {
 #else
 	// Limit near-field response to the blocked measure after applying the AO floor.
 	float gain = params.feedback_gain * min(1.0, (1.0 - ao) / max(1.0 - visibility, 1e-5));
+	bool any_blocked = any(notEqual(slice_masks, uvec4(0u)));
+	hvec3 moment_v = hvec3(0.0);
+	hvec2 sky = hvec2(0.0);
+	// Half precision can round visibility to 1 even for a blocked slice.
+	// In that case sky_open still needs the original, ordered integration.
+	if (params.use_bent != 0 && any_blocked) {
+		hvec3 up_v = hvec3(params.camera_to_world[0][1], params.camera_to_world[1][1], params.camera_to_world[2][1]);
+		rot_dir = rot_start;
+		for (int slice = 0; slice < slice_count; slice++) {
+			uint mask = slice_masks.x;
+			slice_masks = slice_masks.yzwx;
+			hvec2 axis_h = rot_dir;
+			rot_dir = hvec2(rot_dir.x * rot_step.x - rot_dir.y * rot_step.y, rot_dir.x * rot_step.y + rot_dir.y * rot_step.x);
+
+			hvec3 tangent;
+			float n, cn, sn, u_pole, c_scale, s_scale, dither, slice_weight;
+			if (!slice_frame(axis_h, view, normal, h, slice, tangent, n, cn, sn, u_pole, c_scale, s_scale, dither, slice_weight)) {
+				continue;
+			}
+			integrate_open_directions_2d(mask, up_v, view, tangent, n, cn, sn, u_pole, c_scale, s_scale, dither, slice_weight, moment_v, sky);
+		}
+	}
 	vec3 bent;
 	if (params.use_bent != 0 && any_blocked && visibility < 1.0) {
 		vec3 world_moment = mat3(params.camera_to_world) * vec3(moment_v);

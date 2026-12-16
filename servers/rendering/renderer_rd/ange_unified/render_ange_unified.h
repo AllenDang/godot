@@ -113,6 +113,10 @@ private:
 		TILE_WATER_WAVE_FIELD = 1u << 20,
 		TILE_WATER_CAUSTIC_CHROMA = 1u << 21,
 		TILE_PUNCTUAL_SHADOWS = 1u << 22,
+		TILE_WATER_SHAFTS_PRECOMPUTED = 1u << 23,
+		TILE_CAMERA_WATER_SUBMERGED = 1u << 24,
+		TILE_ORTHO_CAMERA = 1u << 25,
+		TILE_FOG_DEBUG = 1u << 26,
 	};
 
 	struct TileLightFeatures {
@@ -326,6 +330,13 @@ private:
 
 	struct RenderElementInfo;
 
+	struct WaterDraw {
+		uint32_t index;
+		Rect2 projected;
+		bool has_local_lights;
+		bool skip_grid;
+	};
+
 	struct RenderListParameters {
 		GeometryInstanceSurfaceDataCache **elements = nullptr;
 		RenderElementInfo *element_info = nullptr;
@@ -355,6 +366,7 @@ private:
 		bool water_underside = false;
 		bool water_depth_write = false;
 		const TileLightFeatures *water_zbin = nullptr;
+		const WaterDraw *water_draws = nullptr;
 		bool lake_ppr = false;
 		RD::FramebufferFormatID fused_format = 0;
 		int fused_subpass = -1;
@@ -712,6 +724,8 @@ private:
 	uint64_t caster_visit_counter = 1;
 	LocalVector<ZBinLightGrid::LightEntry> scratch_zbin_entries;
 	Transform3D zbin_view;
+	real_t _max_opaque_distance(const Vector3 &p_eye, real_t p_limit) const;
+	void _group_water_draws(LocalVector<WaterDraw> &r_draws, const RenderListParameters &p_params, Size2i p_size) const;
 	bool _water_has_local_lights(const GeometryInstanceSurfaceDataCache *p_surface, const RenderListParameters *p_params) const;
 	PagedArrayPool<RenderGeometryInstance *> scratch_page_pool;
 

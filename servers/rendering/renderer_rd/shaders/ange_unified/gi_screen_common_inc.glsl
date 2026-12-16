@@ -37,8 +37,8 @@ vec3 view_position_mip(ivec2 texel, int lod, float depth) {
 }
 
 vec3 depth_normal(sampler2D depths, ivec2 p, int lod, vec3 center) {
-	ivec2 size = textureSize(depths, lod);
-	ivec2 hi = size - 1;
+	ivec2 size = params.mip_size_hi[lod].xy;
+	ivec2 hi = params.mip_size_hi[lod].zw;
 	ivec2 l = max(p - ivec2(1, 0), ivec2(0)), r = min(p + ivec2(1, 0), hi);
 	ivec2 u_c = max(p - ivec2(0, 1), ivec2(0)), d_c = min(p + ivec2(0, 1), hi);
 	float dl = texelFetch(depths, l, lod).r, dr = texelFetch(depths, r, lod).r;

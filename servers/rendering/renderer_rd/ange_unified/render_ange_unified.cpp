@@ -1630,6 +1630,21 @@ RenderAngeUnified::TileLightFeatures RenderAngeUnified::_build_unified_lighting_
 		const auto view = get_viewport_water_medium(p_render_data->render_buffers->get_render_target(), &near_source);
 		active_ubo_cpu.water_view = view.optics;
 		active_ubo_cpu.water_profile = view.profile;
+		// The profile projection publishes final viewport bounds in control.yz.
+		// Supply the same values for views that do not dispatch that compute pass.
+		auto &profile = active_ubo_cpu.water_profile;
+		if (view.optics.extinction[3] != 0.0f && (profile.control[0] <= 0.5f || p_rb_data.is_null())) {
+			const float *wl = view.optics.waterline;
+			float lo = MIN(MIN(wl[0], wl[1]), MIN(wl[2], wl[3]));
+			float hi = MAX(MAX(wl[0], wl[1]), MAX(wl[2], wl[3]));
+			if (profile.control[0] >= 0.5f) {
+				const auto range = std::minmax_element(std::begin(profile.samples), std::end(profile.samples));
+				lo = lo + *range.first - 0.005f;
+				hi = hi + *range.second + 0.005f;
+			}
+			profile.control[1] = lo;
+			profile.control[2] = hi;
+		}
 	}
 	const WaterBudgetGovernor budget = !p_is_reflection_probe && p_rb_data.is_valid() ? p_rb_data->draw_budget : WaterBudgetGovernor();
 	const int tier = quality.resolved_water_tier();
@@ -1954,7 +1969,11 @@ RenderAngeUnified::TileLightFeatures RenderAngeUnified::_build_unified_lighting_
 			bounds[0] = grid.origin.x;
 			bounds[1] = grid.origin.y;
 			bounds[2] = grid.inv_span;
-			bounds[3] = current_water_height.is_valid();
+			if (current_water_height.is_valid()) {
+				const auto format = RD::get_singleton()->texture_get_format(current_water_height);
+				bounds[3] = float(format.width);
+				active_ubo_cpu.gi_cascade_scroll_offset[2][1] = float(format.height);
+			}
 		}
 		const int extent = WaterRenderContract::caustic_extent(tier, shafts ? 0 : budget.budget_level);
 		if (primary_sun_instance.is_valid() && sun_dir_to_light.y > 0.0f && extent > 0) {
@@ -1981,6 +2000,7 @@ RenderAngeUnified::TileLightFeatures RenderAngeUnified::_build_unified_lighting_
 			cp[1] = tier == 3 ? 1.35f : (tier == 2 ? 0.72f : 0.0f);
 			cp[2] = 0.18f;
 			cp[3] = 1.9f;
+			active_ubo_cpu.gi_cascade_scroll_offset[2][2] = float(extent);
 			active_ubo_cpu.water_view.ray_controls[2] = sun_dir_to_light.x;
 			active_ubo_cpu.water_view.ray_controls[3] = sun_dir_to_light.z;
 		}
@@ -2001,7 +2021,7 @@ RenderAngeUnified::TileLightFeatures RenderAngeUnified::_build_unified_lighting_
 		RID profile = hybrid_gi.project_water_profile(unified_params_ubo, near_source, Vector2(cam_xform.origin.x, cam_xform.origin.z),
 				medium.ray_controls[1] > 0 ? 0 : time);
 		auto *rd = RD::get_singleton();
-		rd->buffer_copy(profile, unified_params_ubo, 0, WaterRenderContract::profile_offset, sizeof(WaterNearProfile::samples));
+		rd->buffer_copy(profile, unified_params_ubo, 0, WaterRenderContract::profile_offset, sizeof(WaterNearProfile));
 		auto &sky_state = sky.sky_scene_state;
 		if (sky_state.uniform_buffer.is_valid() && sky_state.ubo.water_view.profile.control[0] > 0.5f) {
 			constexpr uint32_t offset = offsetof(decltype(sky_state.ubo), water_view) + offsetof(WaterViewMedium, profile);
@@ -2026,8 +2046,34 @@ RenderAngeUnified::TileLightFeatures RenderAngeUnified::_build_unified_lighting_
 
 /* Main Scene Render */
 
+// A distance bound is only useful if it can exclude an entire fog path.
+real_t RenderAngeUnified::_max_opaque_distance(const Vector3 &p_eye, real_t p_limit) const {
+	constexpr real_t margin = 8.0;
+	if (!(p_limit > margin) || !p_eye.is_finite()) {
+		return Math::INF;
+	}
+	const real_t limit_sq = (p_limit - margin) * (p_limit - margin);
+	real_t max_dist_sq = 0;
+	for (const auto *surface : render_list[RENDER_LIST_OPAQUE].elements) {
+		const auto *shader = surface->shader;
+		const AABB &box = surface->owner->transformed_aabb;
+		// uses_camera_dependent_vertex includes skip_vertex_transform and POSITION.
+		// Arbitrary vertex displacement can also escape the source bounds.
+		if (shader->uses_camera_dependent_vertex() || shader->uses_vertex || shader->writes_depth || !box.is_finite()) {
+			return Math::INF;
+		}
+		const Vector3 farthest = (box.position - p_eye).abs().max((box.get_end() - p_eye).abs());
+		const real_t dist_sq = farthest.length_squared();
+		if (!(dist_sq <= limit_sq)) {
+			return Math::INF;
+		}
+		max_dist_sq = MAX(max_dist_sq, dist_sq);
+	}
+	return Math::sqrt(max_dist_sq) + margin;
+}
+
 // Clip the box edges against the near plane before perspective division.
-static void add_water_bounds(WaterProjectedArea &area, const AABB &bounds, const Transform3D &view, const Projection &projection) {
+static Rect2 add_water_bounds(WaterProjectedArea &area, const AABB &bounds, const Transform3D &view, const Projection &projection) {
 	Vector2 lo(1, 1), hi(-1, -1);
 	const real_t near_z = -projection.get_z_near();
 	for (int edge = 0; edge < 12; ++edge) {
@@ -2048,6 +2094,7 @@ static void add_water_bounds(WaterProjectedArea &area, const AABB &bounds, const
 		}
 	}
 	area.add(lo.x, lo.y, hi.x, hi.y);
+	return Rect2(lo, hi - lo);
 }
 
 // Marker names are shared strings. The viewport marker scopes attribution
@@ -2363,6 +2410,7 @@ void RenderAngeUnified::_render_scene(RenderDataRD *p_render_data, const Color &
 	render_list[RENDER_LIST_ALPHA].sort_by_reverse_depth_and_priority();
 	auto &alpha_elements = render_list[RENDER_LIST_ALPHA].elements;
 	uint32_t water_count = 0;
+	LocalVector<WaterDraw> water_draws;
 	bool has_early_water = false;
 	bool has_shaded_water = false;
 	bool water_pyramid = false;
@@ -2390,7 +2438,9 @@ void RenderAngeUnified::_render_scene(RenderDataRD *p_render_data, const Color &
 				lake_found = true;
 				lake_y = y;
 			}
-			add_water_bounds(water_area, surface->owner->transformed_aabb, view, p_render_data->scene_data->cam_projection);
+			const Rect2 projected = add_water_bounds(water_area, surface->owner->transformed_aabb, view, p_render_data->scene_data->cam_projection);
+			// The stable partition below retains these indices within the water prefix.
+			water_draws.push_back({ water_draws.size(), projected, false, false });
 		}
 		if (has_water) {
 			auto *begin = alpha_elements.ptr();
@@ -2502,6 +2552,9 @@ void RenderAngeUnified::_render_scene(RenderDataRD *p_render_data, const Color &
 		const uint32_t gi_disable_mask_fwd = uint32_t(active_ubo_cpu.gi_cascade_scroll_offset[0][2]);
 		if (active_ubo_cpu.water_view.extinction[3] != 0.0f || active_ubo_cpu.water_reflection_params[3] > 0.0f) {
 			base_forward_features |= SceneShaderAngeUnified::FWD_CAMERA_WATER;
+			if (active_ubo_cpu.water_reflection_params[2] > 0.5f) {
+				base_forward_features |= SceneShaderAngeUnified::FWD_WATER_SHAFTS_PRECOMPUTED;
+			}
 		}
 		if (active_ubo_cpu.capsule_and_zbin_counts[0] > 0u) {
 			base_forward_features |= SceneShaderAngeUnified::FWD_CAPSULE_AO;
@@ -2554,8 +2607,10 @@ void RenderAngeUnified::_render_scene(RenderDataRD *p_render_data, const Color &
 	_update_render_base_uniform_set();
 
 	_setup_environment(p_render_data, is_reflection_probe, screen_size, screen_size, p_default_bg_color, rb.is_valid());
+	RendererEnvironmentStorage::HeightFogData fog;
 	if (is_environment(p_render_data->environment)) {
-		if (RendererEnvironmentStorage::get_singleton()->environment_get_height_fog_data(p_render_data->environment).options[2] > 0.0f) {
+		fog = RendererEnvironmentStorage::get_singleton()->environment_get_height_fog_data(p_render_data->environment);
+		if (fog.options[2] > 0.0f) {
 			base_forward_features |= SceneShaderAngeUnified::FWD_NATIVE_HEIGHT_FOG;
 		}
 		float cap_data[4] = {};
@@ -2656,7 +2711,7 @@ void RenderAngeUnified::_render_scene(RenderDataRD *p_render_data, const Color &
 	RD::FramebufferFormatID fused_format = 0;
 	int fused_subpass = -1;
 	bool strictly_submerged = false;
-	if (camera_in_water && water_count && !is_multiview) {
+	if (camera_in_water && !is_multiview) {
 		const float *wl = active_ubo_cpu.water_view.waterline;
 		const float wl_min = MIN(MIN(wl[0], wl[1]), MIN(wl[2], wl[3]));
 		const float wl_max = MAX(MAX(wl[0], wl[1]), MAX(wl[2], wl[3]));
@@ -2716,10 +2771,15 @@ void RenderAngeUnified::_render_scene(RenderDataRD *p_render_data, const Color &
 					// Soft waterfall particles can reuse the populated linear depth pyramid.
 					if (water_pyramid) params.render_pass_uniform_set = water_params.render_pass_uniform_set;
 				}
+				if (water_count > 1 && water_params.water_zbin && water_params.water_zbin->visible_types) {
+					_group_water_draws(water_draws, water_params, screen_size);
+					water_params.water_draws = water_draws.ptr();
+				}
 				if (inline_water_timing && (measure_water || RSG::utilities->capturing_timestamps)) RD::get_singleton()->capture_draw_timestamp(SNAME("> Water surface"));
 				_render_list(p_list, p_format, &water_params, 0, water_count);
 				if (camera_in_water && !is_multiview) {
 					// Preserve underside depth for next-frame Hi-Z and shadow receiver culling.
+					water_params.water_draws = nullptr;
 					water_params.water_underside = true;
 					water_params.water_depth_write = strictly_submerged;
 					wrote_underside_depth = strictly_submerged;
@@ -2905,15 +2965,33 @@ void RenderAngeUnified::_render_scene(RenderDataRD *p_render_data, const Color &
 			if (active_ubo_cpu.gi_cascade_scroll_offset[0][1] >= 0.5f) {
 				tkey.view_features |= TILE_WORLD_REFLECTIONS;
 			}
-			const bool native_height_fog = is_environment(p_render_data->environment) &&
-					RendererEnvironmentStorage::get_singleton()->environment_get_height_fog_data(p_render_data->environment).options[2] > 0.0f;
-			const Vector4 &ap = p_render_data->scene_data->aerial_perspective_parameters;
+			const auto *scene = p_render_data->scene_data;
+			const bool ortho = scene->cam_projection.is_orthogonal();
+			if (ortho) {
+				tkey.view_features |= TILE_ORTHO_CAMERA;
+			}
+			const bool native_height_fog = fog.options[2] > 0.0f;
+			const Vector4 &ap = scene->aerial_perspective_parameters;
+			const bool aerial = ap.x > 0.0f || ap.y > 0.0f;
+			const bool air_debug = ap.z > 0.0f || fog.options[1] > 0.0f;
+			if (air_debug) {
+				tkey.view_features |= TILE_FOG_DEBUG;
+			}
+			// Native fog overrides legacy fog even when the native transport is identity.
 			if (native_height_fog) {
-				tkey.view_features |= TILE_NATIVE_HEIGHT_FOG;
-				// Native height fog overrides legacy fog in tile_lighting_pass; dead-code eliminate legacy fog.
 				tile_spec.disable_fog = true;
 			}
-			if (ap.x > 0.0f || ap.y > 0.0f) {
+			constexpr float ap_start = 100.0f; // native_ap_process_ray
+			const float fog_start = native_height_fog ? fog.density[3] : 0.0f;
+			const float limit = aerial ? MAX(fog_start, ap_start) : fog_start;
+			const real_t max_opaque_dist = !air_debug && !ortho && !is_multiview ? _max_opaque_distance(scene->cam_transform.origin, limit) : Math::INF;
+			const bool before_fog = fog_start > 0.0f && max_opaque_dist <= fog_start;
+			if (native_height_fog && !before_fog) {
+				tkey.view_features |= TILE_NATIVE_HEIGHT_FOG;
+			}
+			// AP-only composition also converts legacy fog to native transport.
+			const bool legacy_fog = aerial && !tile_spec.disable_fog && is_environment(p_render_data->environment) && environment_get_fog_enabled(p_render_data->environment);
+			if (aerial && (max_opaque_dist > ap_start || legacy_fog)) {
 				tkey.view_features |= TILE_AERIAL_PERSPECTIVE;
 			}
 			if (quality.contact_shadows && active_ubo_cpu.gi_sky_ambient_ground[3] > 0.5f) {
@@ -2950,6 +3028,14 @@ void RenderAngeUnified::_render_scene(RenderDataRD *p_render_data, const Color &
 			}
 			if (active_ubo_cpu.water_view.extinction[3] != 0.0f || active_ubo_cpu.water_reflection_params[3] > 0.0f) {
 				tkey.view_features |= TILE_CAMERA_WATER;
+				if (active_ubo_cpu.water_reflection_params[2] > 0.5f) {
+					tkey.view_features |= TILE_WATER_SHAFTS_PRECOMPUTED;
+				}
+				// A live profile is overwritten by the GPU after upload. Its FFT and wake
+				// displacements are not bounded by the CPU's Gerstner amplitude.
+				if (strictly_submerged && active_ubo_cpu.water_profile.control[0] < 0.5f) {
+					tkey.view_features |= TILE_CAMERA_WATER_SUBMERGED;
+				}
 			}
 			if (active_ubo_cpu.water_caustic_params[0] > 0.0f) {
 				tkey.view_features |= TILE_WATER_RECEIVER;
@@ -3226,7 +3312,7 @@ void RenderAngeUnified::_render_scene(RenderDataRD *p_render_data, const Color &
 					water_area.clear();
 					const Transform3D view = p_render_data->scene_data->cam_transform.affine_inverse();
 					for (uint32_t i = water_count; i < alpha_elements.size(); ++i) {
-						add_water_bounds(water_area, alpha_elements[i]->owner->transformed_aabb, view, p_render_data->scene_data->cam_projection);
+						(void)add_water_bounds(water_area, alpha_elements[i]->owner->transformed_aabb, view, p_render_data->scene_data->cam_projection);
 					}
 					const double area = rb_data->draw_budget.coverage;
 					const double other = water_area.fraction() + (flora ? area / water_count : 0.0);
@@ -4329,9 +4415,74 @@ void RenderAngeUnified::_render_list_with_draw_list(RenderListParameters *p_para
 	RD::get_singleton()->draw_list_end();
 }
 
+void RenderAngeUnified::_group_water_draws(LocalVector<WaterDraw> &r_draws, const RenderListParameters &p_params, Size2i p_size) const {
+	// The instance buffer and element_info are in alpha order. Permute only
+	// indices into those arrays, leaving the prepass and underside untouched.
+	for (WaterDraw &draw : r_draws) {
+		draw.has_local_lights = _water_has_local_lights(p_params.elements[draw.index], &p_params);
+	}
+	const float pad = 4.0f / MAX(1, MIN(p_size.x, p_size.y));
+	const bool can_share = !p_params.water_zbin->projector && p_params.water_zbin->directional_size == p_params.water_zbin->has_light_size;
+	uint32_t end = 0;
+	while (end < r_draws.size()) {
+		const uint32_t first = end++;
+		const auto *head = p_params.elements[first];
+		const auto *shader = head->shader;
+		if (!shader->water_bounded_lights || shader->blend_mode != SceneShaderAngeUnified::ShaderData::BLEND_MODE_PREMULTIPLIED_ALPHA) {
+			continue;
+		}
+		while (end < r_draws.size() && p_params.elements[end]->material == head->material && p_params.elements[end]->shader == shader) {
+			++end;
+		}
+		// Disjoint water geometry can still overlap on screen. Do not move an
+		// unlit surface ahead of a lit one if that could change premultiplied blending.
+		Rect2 lit_bounds;
+		bool have_lit = false;
+		bool reorder = false;
+		bool safe = true;
+		for (uint32_t i = first; i < end; ++i) {
+			const WaterDraw &draw = r_draws[i];
+			const auto *instance = p_params.elements[draw.index]->owner;
+			if (!draw.projected.is_finite() || !draw.projected.has_area() || !instance->transformed_aabb.is_finite() ||
+					instance->mesh_instance.is_valid() || (instance->flags_cache & INSTANCE_DATA_FLAG_MULTIMESH)) {
+				safe = false;
+				break;
+			}
+			if (draw.has_local_lights) {
+				lit_bounds = have_lit ? lit_bounds.merge(draw.projected) : draw.projected;
+				have_lit = true;
+			} else if (have_lit) {
+				if (lit_bounds.grow(pad).intersects(draw.projected, true)) {
+					safe = false;
+					break;
+				}
+				reorder = true;
+			}
+		}
+		if (safe && reorder) {
+			std::stable_partition(r_draws.ptr() + first, r_draws.ptr() + end,
+					[](const WaterDraw &draw) { return !draw.has_local_lights; });
+		} else if (!safe && can_share) {
+			// Preserve order across overlaps. Bridge gaps between lit draws using
+			// the same pipeline, but skip the entire grid loop via a draw-uniform bit.
+			uint32_t begin_lit = first;
+			uint32_t end_lit = end;
+			while (begin_lit < end_lit && !r_draws[begin_lit].has_local_lights) {
+				++begin_lit;
+			}
+			while (end_lit > begin_lit && !r_draws[end_lit - 1].has_local_lights) {
+				--end_lit;
+			}
+			for (uint32_t i = begin_lit; i < end_lit; ++i) {
+				r_draws[i].skip_grid = !r_draws[i].has_local_lights;
+			}
+		}
+	}
+}
+
 bool RenderAngeUnified::_water_has_local_lights(const GeometryInstanceSurfaceDataCache *p_surface, const RenderListParameters *p_params) const {
 	// The paired forward list is capped and can exclude lights that the grid includes.
-	if (!p_surface->shader->can_cull_water_lights || p_params->water_underside || p_params->view_count > 1) {
+	if (!p_surface->shader->can_cull_water_lights || p_params->view_count > 1) {
 		return true;
 	}
 	if (!p_params->water_zbin->visible_types) {
@@ -4388,8 +4539,10 @@ void RenderAngeUnified::_render_list_template(RenderingDevice::DrawListID p_draw
 	const bool shadow_pass = (p_pass_mode == PASS_MODE_SHADOW) || (p_pass_mode == PASS_MODE_SHADOW_DP);
 
 	for (uint32_t i = p_from_element; i < p_to_element; i++) {
-		const GeometryInstanceSurfaceDataCache *surf = p_params->elements[i];
-		const RenderElementInfo &element_info = p_params->element_info[i];
+		const WaterDraw *water_draw = p_pass_mode == PASS_MODE_COLOR_TRANSPARENT && p_params->water_draws ? &p_params->water_draws[i] : nullptr;
+		const uint32_t index = water_draw ? water_draw->index : i;
+		const GeometryInstanceSurfaceDataCache *surf = p_params->elements[index];
+		const RenderElementInfo &element_info = p_params->element_info[index];
 		const GeometryInstanceAngeUnified *inst = surf->owner;
 		if (inst->instance_count == 0) {
 			continue;
@@ -4408,7 +4561,7 @@ void RenderAngeUnified::_render_list_template(RenderingDevice::DrawListID p_draw
 
 		const bool water_zbin = p_params->water_zbin && surf->shader->single_layer_water;
 		SceneState::PushConstant push_constant;
-		push_constant.base_index = i + p_params->element_offset;
+		push_constant.base_index = index + p_params->element_offset;
 		if constexpr (p_pass_mode == PASS_MODE_GBUFFER) {
 			push_constant.uv_offset_or_receiver_slot = surf->owner->receiver_mask_slot;
 		} else if constexpr (p_pass_mode == PASS_MODE_DEPTH_MATERIAL) {
@@ -4428,8 +4581,15 @@ void RenderAngeUnified::_render_list_template(RenderingDevice::DrawListID p_draw
 		} else {
 			// Both color passes shade forward lights and reflection probes.
 			if constexpr (p_pass_mode == PASS_MODE_COLOR || p_pass_mode == PASS_MODE_COLOR_TRANSPARENT) {
-				const bool has_local_lights = water_zbin ? _water_has_local_lights(surf, p_params) : element_info.has_local_lights;
-				if (!has_local_lights) {
+				bool has_local_lights = element_info.has_local_lights;
+				if (water_draw) {
+					has_local_lights = water_draw->has_local_lights;
+				} else if (water_zbin) {
+					has_local_lights = p_params->water_underside || _water_has_local_lights(surf, p_params);
+				}
+				if (water_draw && water_draw->skip_grid) {
+					push_constant.uv_offset_or_receiver_slot |= 32u; // SINGLE_LAYER_WATER skips the local-light loop.
+				} else if (!has_local_lights) {
 					pipeline_specialization.use_light_projector = false;
 					pipeline_specialization.use_light_soft_shadows = water_zbin ? p_params->water_zbin->directional_size : inst->use_soft_shadow;
 					pipeline_specialization.omni_lights = 0;
@@ -4553,6 +4713,10 @@ void RenderAngeUnified::_render_list_template(RenderingDevice::DrawListID p_draw
 					draw_forward_features |= p_params->forward_features & SceneShaderAngeUnified::FWD_PUNCTUAL_SHADOWS;
 				}
 			}
+		}
+		// The underside also calls camera_water_transport_ray, independently of FWD_CAMERA_WATER.
+		if (p_params->water_underside || (draw_forward_features & SceneShaderAngeUnified::FWD_CAMERA_WATER)) {
+			draw_forward_features |= p_params->forward_features & SceneShaderAngeUnified::FWD_WATER_SHAFTS_PRECOMPUTED;
 		}
 		RID xforms_uniform_set = surf->owner->transforms_uniform_set;
 
