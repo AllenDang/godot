@@ -315,6 +315,7 @@ public:
 
 	struct RenderShadowData {
 		RID light;
+		RID scenario; // Directional atlas ownership.
 		int pass = 0;
 		PagedArray<RenderGeometryInstance *> instances;
 	};

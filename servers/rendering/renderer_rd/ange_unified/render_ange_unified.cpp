@@ -516,8 +516,12 @@ RID RenderAngeUnified::RenderBufferDataAngeUnified::get_gbuffer_input_uniform_se
 	return uset;
 }
 
-RID RenderAngeUnified::RenderBufferDataAngeUnified::get_motion_vectors_fb() {
+RID RenderAngeUnified::RenderBufferDataAngeUnified::get_motion_vectors_fb(bool p_depth) {
 	ERR_FAIL_NULL_V(render_buffers, RID());
+	if (!p_depth) {
+		const RID velocity = render_buffers->get_velocity_buffer(render_buffers->uses_multisample_motion());
+		return velocity.is_valid() ? FramebufferCacheRD::get_singleton()->get_cache_multiview(render_buffers->get_view_count(), velocity) : RID();
+	}
 	if (render_buffers->uses_multisample_motion()) {
 		return FramebufferCacheRD::get_singleton()->get_cache_multiview(render_buffers->get_view_count(), render_buffers->get_velocity_buffer(true), render_buffers->get_depth_msaa());
 	}
@@ -1435,6 +1439,141 @@ AABB RenderAngeUnified::get_world_probe_region(const Ref<RenderSceneBuffers> &p_
 			RSG::rasterizer->get_frame_number(), quality.world_rays, quality.world_refresh_frames, reflections);
 }
 
+uint32_t RenderAngeUnified::_prepare_directional_shadow_cache(const RenderDataRD *p_render_data, bool p_far_leaf_cutout) {
+	auto &cache = directional_cache;
+	const auto &passes = p_render_data->directional_shadows;
+	const auto &rb = p_render_data->render_buffers;
+	const auto &scene = *p_render_data->scene_data;
+	auto *lights = RendererRD::LightStorage::get_singleton();
+	const RID atlas = lights->directional_shadow_get_texture();
+	if (passes.is_empty() || passes.size() > 4 || p_render_data->reflection_probe.is_valid() ||
+			p_render_data->directional_light_count != 1 || scene.view_count != 1 || atlas.is_null() ||
+			lights->directional_shadow_is_exposed() || RD::get_singleton()->texture_is_discardable(atlas) ||
+			(rb->is_flora_tile_vis_active() && rb->get_flora_shadow_callback().is_valid())) {
+		cache.invalidate();
+		return 0;
+	}
+
+	const auto &first = p_render_data->render_shadows[passes[0]];
+	const RID base = lights->light_instance_get_base_light(first.light);
+	const auto mode = lights->light_directional_get_shadow_mode(base);
+	const uint32_t count = mode == RSE::LIGHT_DIRECTIONAL_SHADOW_PARALLEL_4_SPLITS ? 4u : (mode == RSE::LIGHT_DIRECTIONAL_SHADOW_PARALLEL_2_SPLITS ? 2u : 1u);
+	const int size = lights->directional_shadow_get_size();
+	if (passes.size() != count || lights->light_instance_get_directional_rect(first.light) != Rect2(0, 0, size, size)) {
+		cache.invalidate();
+		return 0;
+	}
+	// These exact power-of-two rectangles were assigned before update_light_buffers.
+	Rect2i rects[4];
+	for (uint32_t i = 0; i < count; ++i) {
+		const auto &pass = p_render_data->render_shadows[passes[i]];
+		if (pass.light != first.light || pass.pass != int(i)) {
+			cache.invalidate();
+			return 0;
+		}
+		const Rect2 normalized = lights->light_instance_get_directional_shadow_atlas_rect(pass.light, i);
+		const Rect2i rect(normalized.position * size, normalized.size * size);
+		if (!rect.has_area() || ((rect.position.x | rect.position.y | rect.size.x | rect.size.y) & 15)) {
+			cache.invalidate();
+			return 0;
+		}
+		rects[i] = rect;
+	}
+
+	const uint64_t epoch = RendererUtilities::get_shadow_mutation_epoch();
+	const uint64_t light_version = lights->light_get_version(base);
+	const float threshold = get_debug_draw_mode() == RSE::VIEWPORT_DEBUG_DRAW_DISABLE_LOD ? 0.0f : scene.screen_mesh_lod_threshold;
+	if (cache.atlas != atlas || cache.light != first.light || cache.scenario != first.scenario ||
+			cache.environment != p_render_data->environment || cache.buffers != rb->get_instance_id() ||
+			cache.camera != scene.camera || cache.camera_transform != scene.cam_transform || cache.camera_projection != scene.cam_projection ||
+			cache.layers != scene.camera_visible_layers || cache.count != count || cache.epoch != epoch || cache.light_version != light_version ||
+			cache.lod_threshold != threshold || cache.far_leaf_cutout != p_far_leaf_cutout) {
+		cache.invalidate();
+		cache.atlas = atlas;
+		cache.light = first.light;
+		cache.scenario = first.scenario;
+		cache.environment = p_render_data->environment;
+		cache.buffers = rb->get_instance_id();
+		cache.camera = scene.camera;
+		cache.camera_transform = scene.cam_transform;
+		cache.camera_projection = scene.cam_projection;
+		cache.layers = scene.camera_visible_layers;
+		cache.count = count;
+		cache.epoch = epoch;
+		cache.light_version = light_version;
+		cache.lod_threshold = threshold;
+		cache.far_leaf_cutout = p_far_leaf_cutout;
+	}
+
+	_update_dirty_geometry_instances();
+	const uint64_t frame = RSG::rasterizer->get_frame_number();
+	auto *meshes = RendererRD::MeshStorage::get_singleton();
+	uint32_t hits = 0;
+	for (uint32_t i = 0; i < count; ++i) {
+		auto &entry = cache.cascades[i];
+		const auto &instances = p_render_data->render_shadows[passes[i]].instances;
+		const Projection projection = lights->light_instance_get_shadow_camera(first.light, i);
+		const Transform3D transform = lights->light_instance_get_shadow_transform(first.light, i);
+		bool same = entry.valid && entry.rect == rects[i] && entry.projection == projection && entry.transform == transform && entry.casters.size() == instances.size();
+		entry.rect = rects[i];
+		entry.projection = projection;
+		entry.transform = transform;
+		entry.casters.resize(instances.size());
+		entry.valid = true;
+		// Compare the actual culled sequence instead of trusting a hash. Revisions
+		// cover surface rebuilds, transformed bounds and transforms. Together with
+		// camera, threshold and mesh epoch this includes every shadow LOD input.
+		for (uint32_t j = 0; j < instances.size(); ++j) {
+			const auto *inst = static_cast<const GeometryInstanceAngeUnified *>(instances[j]);
+			RID mesh = inst->data->base;
+			if (inst->prev_transform_dirty || frame == inst->prev_transform_change_frame || inst->data->skeleton.is_valid() ||
+					inst->mesh_instance.is_valid() || (inst->base_flags & INSTANCE_DATA_FLAG_PARTICLES)) {
+				entry.valid = false;
+				break;
+			}
+			if (inst->data->base_type == RSE::INSTANCE_MULTIMESH && !meshes->multimesh_has_dynamic_shadow_data(mesh)) {
+				mesh = meshes->_multimesh_get_mesh(mesh);
+			} else if (inst->data->base_type != RSE::INSTANCE_MESH) {
+				entry.valid = false;
+				break;
+			}
+			if (mesh.is_null() || meshes->mesh_get_blend_shape_count(mesh) != 0) {
+				entry.valid = false;
+				break;
+			}
+			for (const auto *surf = inst->surface_caches; surf; surf = surf->next) {
+				if (!(surf->flags & GeometryInstanceSurfaceDataCache::FLAG_PASS_SHADOW)) {
+					continue;
+				}
+				const auto *shader = surf->shader;
+				// A non-shared shader can read a viewport, streamed texture or
+				// externally updated RD image without a TextureStorage mutation.
+				if (!shader || !surf->shader_shadow || shader->is_animated() || shader->uses_time || shader->uses_vertex_time ||
+						shader->uses_camera_dependent_vertex() || shader->stencil_enabled ||
+						shader->uses_screen_texture || shader->uses_depth_texture || shader->uses_normal_texture ||
+						(surf->material_uniform_set_shadow.is_valid() && !RD::get_singleton()->uniform_set_is_valid(surf->material_uniform_set_shadow)) ||
+						(!surf->shader_shadow->texture_uniforms.is_empty() && (!surf->material || !surf->material->has_only_immutable_textures())) ||
+						!surf->surface || !surf->surface_shadow || meshes->mesh_surface_is_dynamic(surf->surface) || meshes->mesh_surface_is_dynamic(surf->surface_shadow)) {
+					entry.valid = false;
+					break;
+				}
+			}
+			if (!entry.valid) {
+				break;
+			}
+			auto &caster = entry.casters[j];
+			if (!same || caster.instance != inst || caster.revision != inst->shadow_revision || caster.lod_bias != inst->lod_bias) {
+				same = false;
+				caster = { inst, inst->shadow_revision, inst->lod_bias };
+			}
+		}
+		if (same && entry.valid) {
+			hits |= 1u << i;
+		}
+	}
+	return hits;
+}
+
 void RenderAngeUnified::_render_scene_shadows(RenderDataRD *p_render_data, RID p_primary_sun, const Vector3 &p_sun_direction) {
 	auto *light_storage = RendererRD::LightStorage::get_singleton();
 	const Transform3D &cam_xform = p_render_data->scene_data->cam_transform;
@@ -1444,7 +1583,9 @@ void RenderAngeUnified::_render_scene_shadows(RenderDataRD *p_render_data, RID p
 	p_render_data->directional_shadows.clear();
 
 	LocalVector<RenderGeometryInstance *> dir_casters_static;
-	const uint64_t visit_tag = ++caster_visit_counter;
+	const bool refresh_rsm = p_primary_sun.is_valid() && hybrid_gi.should_refresh_rsm(cam_xform.origin, p_sun_direction, RSG::rasterizer->get_frame_number());
+	const uint64_t visit_tag = refresh_rsm ? ++caster_visit_counter : 0;
+	bool sun_casts_rsm = false;
 
 	for (int i = 0; i < p_render_data->render_shadow_count; i++) {
 		RID li = p_render_data->render_shadows[i].light;
@@ -1453,15 +1594,24 @@ void RenderAngeUnified::_render_scene_shadows(RenderDataRD *p_render_data, RID p
 
 		if (ltype == RSE::LIGHT_DIRECTIONAL) {
 			p_render_data->directional_shadows.push_back(i);
-			if (li == p_primary_sun) {
+			if (li == p_primary_sun && (refresh_rsm || !sun_casts_rsm)) {
 				const auto &src_arr = p_render_data->render_shadows[i].instances;
 				for (uint32_t j = 0; j < src_arr.size(); j++) {
 					GeometryInstanceAngeUnified *inst = static_cast<GeometryInstanceAngeUnified *>(src_arr[j]);
+					if (!refresh_rsm) {
+						// Preserve immediate invalidation when the final static caster disappears.
+						if (inst->data->skeleton.is_null()) {
+							sun_casts_rsm = true;
+							break;
+						}
+						continue;
+					}
 					if (inst->pvsc_visit_tag == visit_tag) {
 						continue;
 					}
 					inst->pvsc_visit_tag = visit_tag;
 					if (!inst->data->skeleton.is_valid()) {
+						sun_casts_rsm = true;
 						dir_casters_static.push_back(inst);
 					}
 				}
@@ -1483,23 +1633,29 @@ void RenderAngeUnified::_render_scene_shadows(RenderDataRD *p_render_data, RID p
 		light_storage->update_directional_shadow_atlas();
 	}
 
-	const bool sun_casts_rsm = p_primary_sun.is_valid() && !dir_casters_static.is_empty();
+	const bool far_leaf_cutout = RendererEnvironmentStorage::get_singleton()->environment_get_unified_lighting(p_render_data->environment).far_leaf_cutout;
+	const uint32_t hits = _prepare_directional_shadow_cache(p_render_data, far_leaf_cutout);
+	const bool all_cached = hits != 0 && hits == (1u << directional_cache.count) - 1u;
+	const bool draw_directional = !p_render_data->directional_shadows.is_empty() && !all_cached;
 	if (!sun_casts_rsm && p_render_data->reflection_probe.is_null()) {
 		hybrid_gi.invalidate_rsm();
 	}
-	const bool want_rsm = sun_casts_rsm && hybrid_gi.should_refresh_rsm(cam_xform.origin, p_sun_direction, RSG::rasterizer->get_frame_number());
+	const bool want_rsm = refresh_rsm && sun_casts_rsm;
 
-	if (!p_render_data->directional_shadows.is_empty() || !p_render_data->shadows.is_empty() || want_rsm) {
+	if (draw_directional || !p_render_data->shadows.is_empty() || want_rsm) {
 		_render_shadow_begin();
 
 		for (uint32_t i = 0; i < p_render_data->directional_shadows.size(); i++) {
+			if (i < directional_cache.count && (hits & (1u << i))) {
+				continue;
+			}
 			int didx = p_render_data->directional_shadows[i];
 			_render_shadow_pass(p_render_data->render_shadows[didx].light, p_render_data->shadow_atlas, p_render_data->render_shadows[didx].pass, p_render_data->render_shadows[didx].instances, lod_distance_multiplier, p_render_data->scene_data->screen_mesh_lod_threshold, false, i == p_render_data->directional_shadows.size() - 1, false, p_render_data->render_info, cam_xform);
 		}
 
 		for (uint32_t i = 0; i < p_render_data->shadows.size(); i++) {
 			int sidx = p_render_data->shadows[i];
-			_render_shadow_pass(p_render_data->render_shadows[sidx].light, p_render_data->shadow_atlas, p_render_data->render_shadows[sidx].pass, p_render_data->render_shadows[sidx].instances, lod_distance_multiplier, p_render_data->scene_data->screen_mesh_lod_threshold, i == 0 && p_render_data->directional_shadows.is_empty(), i == p_render_data->shadows.size() - 1 && !want_rsm, true, p_render_data->render_info, cam_xform);
+			_render_shadow_pass(p_render_data->render_shadows[sidx].light, p_render_data->shadow_atlas, p_render_data->render_shadows[sidx].pass, p_render_data->render_shadows[sidx].instances, lod_distance_multiplier, p_render_data->scene_data->screen_mesh_lod_threshold, i == 0 && !draw_directional, i == p_render_data->shadows.size() - 1 && !want_rsm, true, p_render_data->render_info, cam_xform);
 		}
 
 		Projection rsm_proj;
@@ -1545,7 +1701,7 @@ void RenderAngeUnified::_render_scene_shadows(RenderDataRD *p_render_data, RID p
 			page_instances.reset();
 		}
 		_render_shadow_process();
-		_render_shadow_end(p_render_data->render_buffers, RendererEnvironmentStorage::get_singleton()->environment_get_unified_lighting(p_render_data->environment).far_leaf_cutout);
+		_render_shadow_end(p_render_data->render_buffers, far_leaf_cutout, hits != 0);
 
 		if (want_rsm) {
 			hybrid_gi.mark_rsm_rendered(cam_xform.origin, p_sun_direction, rsm_proj, rsm_xform);
@@ -1786,6 +1942,7 @@ RenderAngeUnified::TileLightFeatures RenderAngeUnified::_build_unified_lighting_
 
 	RENDER_TIMESTAMP("Unified: Shadow Maps");
 	_render_scene_shadows(p_render_data, quality.world_bounce ? primary_sun_instance : RID(), sun_dir_to_light);
+	RENDER_TIMESTAMP("Unified: GI Setup");
 
 	if (p_render_data->render_sdfgi_region_count > 0) {
 		RENDER_TIMESTAMP("Unified: GI Voxel Capture");
@@ -1955,6 +2112,9 @@ void RenderAngeUnified::_render_scene(RenderDataRD *p_render_data, const Color &
 	rb->set_velocity_static_cleared(false);
 	rb->set_reactive_mask_empty(false);
 	const bool is_reflection_probe = p_render_data->reflection_probe.is_valid();
+	if (is_reflection_probe) {
+		directional_cache.invalidate();
+	}
 	// DRS can cover the effective image without clearing the entire backing texture.
 	const bool full_region = p_render_data->render_region == Rect2i() || p_render_data->render_region == Rect2i(Point2i(), rb->get_internal_size());
 	const bool cache_clears = full_region && p_render_data->compositor.is_null();
@@ -2330,6 +2490,14 @@ void RenderAngeUnified::_render_scene(RenderDataRD *p_render_data, const Color &
 			!RSG::camera_attributes->camera_attributes_uses_auto_exposure(p_render_data->camera_attributes) &&
 			!post_neighborhood && RendererRD::ExposureHistogram::display_texture(rb).is_null() &&
 			(!p_render_data->environment.is_valid() || !environment_get_glow_enabled(p_render_data->environment));
+	// No stencil producer exists before the pre-transparent callback unless
+	// a surface or Flora uses it. Callbacks may pass stencil to one another.
+	const bool uses_stencil = use_flora_tile_vis || (using_engine_taau && use_msaa && rb->has_flora_translucent()) ||
+			scene_state.used_opaque_stencil || scene_state.has_alpha_stencil || scene_state.has_sep_trans_stencil ||
+			override_depth || (ce_has_pre_transparent && ce_has_post_transparent);
+	const uint32_t stencil_flags = uses_stencil ? 0u : uint32_t(RD::DRAW_IGNORE_STENCIL);
+	const bool late_depth_writes = scene_state.has_depth_writing_alpha || scene_state.has_depth_writing_custom_forward ||
+			use_flora_tile_vis || (compact_export && !render_list[RENDER_LIST_CUSTOM_FORWARD].elements.is_empty());
 	const RID tile_target = tile_output ? texture_storage->render_target_get_rd_texture(render_target) : RID();
 	if (tile_output && rb_data->sdsm.requested) {
 		// Sample the previous frame's GBufDepth before the fused pass. Reading it after
@@ -2340,6 +2508,17 @@ void RenderAngeUnified::_render_scene(RenderDataRD *p_render_data, const Color &
 			_sample_shadow_depths(rb_data, p_render_data->scene_data->get_cam_projection(), frame);
 		}
 	}
+	// Tile output invalidates SSCS/GI history. The next frame starts on ping 0,
+	// so keep ping 1 for a possible temporal transition. Tile SDSM samples the
+	// preceding ping only when frame > next_sample_frame (a reset skips it).
+	const bool discard_tile_depth = tile_output && !using_engine_taau && rb_data->curr_depth_ping == 0 &&
+			(rb_data->sdsm.last_view_frame != frame || frame < rb_data->sdsm.next_sample_frame);
+	// SDSM observes the opaque G-buffer, which can differ from final hardware Z.
+	// Keep the original observation on sample frames to preserve cascade fitting.
+	const bool sample_opaque_depth = !is_reflection_probe && !use_msaa && rb_data->sdsm.requested &&
+			rb_data->sdsm.last_view_frame == frame && !rb_data->sdsm.pending && frame >= rb_data->sdsm.next_sample_frame && !is_multiview;
+	const bool discard_replaced_depth = using_engine_taau && !use_msaa && late_depth_writes && full_region &&
+			screen_size == rb->get_internal_size() && !sample_opaque_depth;
 	bool velocity_cleared_by_flora_subpass = false;
 	const bool has_alpha = !render_list[RENDER_LIST_ALPHA].elements.is_empty();
 
@@ -2468,10 +2647,19 @@ void RenderAngeUnified::_render_scene(RenderDataRD *p_render_data, const Color &
 		}
 
 		if (compact_export) {
+			DEV_ASSERT(clears.size() < 8);
 			clear_flags |= uint32_t(RD::DRAW_CLEAR_COLOR_0) << clears.size();
 			clears.push_back(Color(0, 0, 0, 0));
 		}
-		if (tile_output) clears.push_back(Color());
+		if (tile_output) {
+			DEV_ASSERT(clears.size() < 8);
+			clear_flags |= uint32_t(RD::DRAW_IGNORE_COLOR_0) << clears.size();
+			clears.push_back(Color());
+		}
+		const RID depth_ping = rb_data->gbuf_depth[rb_data->curr_depth_ping];
+		if (discard_tile_depth || discard_replaced_depth) {
+			RD::get_singleton()->texture_set_discardable(depth_ping, true);
+		}
 		RD::DrawListID draw_list = RD::get_singleton()->draw_list_begin(main_fb, clear_flags, clears, 0.0f, 0, p_render_data->render_region, RDD::BreadcrumbMarker::OPAQUE_PASS);
 
 		if (copy_canvas && !is_multiview) {
@@ -2644,7 +2832,7 @@ void RenderAngeUnified::_render_scene(RenderDataRD *p_render_data, const Color &
 			RD::get_singleton()->draw_list_end();
 
 			if (flora_has_velocity) {
-				RID mv_fb = rb_data->get_motion_vectors_fb();
+				RID mv_fb = rb_data->get_motion_vectors_fb(false);
 				if (mv_fb.is_valid()) {
 					Vector<Color> mv_clear = { Color(-1.0f, -1.0f, 0.0f, 0.0f) };
 					RD::get_singleton()->draw_list_begin(mv_fb, RD::DRAW_CLEAR_COLOR_0, mv_clear);
@@ -2707,6 +2895,11 @@ void RenderAngeUnified::_render_scene(RenderDataRD *p_render_data, const Color &
 			}
 			RD::get_singleton()->draw_list_end();
 		}
+		// The graph has recorded the main store op. Restore persistence before
+		// the full-frame hardware-Z copy (DRAW_IGNORE_COLOR_ALL) or any reuse.
+		if (discard_tile_depth || discard_replaced_depth) {
+			RD::get_singleton()->texture_set_discardable(depth_ping, false);
+		}
 	}
 
 	// In the fused pass all G-buffer and Flora pixels are eligible. Only forward
@@ -2720,7 +2913,7 @@ void RenderAngeUnified::_render_scene(RenderDataRD *p_render_data, const Color &
 		} else {
 			RID fb = FramebufferCacheRD::get_singleton()->get_cache_multiview(rb->get_view_count(), rb->get_internal_texture(), rb->get_depth_texture(), mask);
 			RD::FramebufferFormatID fmt = RD::get_singleton()->framebuffer_get_format(fb);
-			RD::DrawListID dl = RD::get_singleton()->draw_list_begin(fb, RD::DRAW_CLEAR_COLOR_1, Vector<Color>({ Color(), Color(1.0f, 0.0f, 0.0f, 1.0f) }), 0, 0, p_render_data->render_region);
+			RD::DrawListID dl = RD::get_singleton()->draw_list_begin(fb, RD::DRAW_CLEAR_COLOR_1 | stencil_flags, Vector<Color>({ Color(), Color(1.0f, 0.0f, 0.0f, 1.0f) }), 0, 0, p_render_data->render_region);
 			RID set = resolve_main_rp_uset(scene_shader.default_shader_rd, RENDER_LIST_CUSTOM_FORWARD, true);
 			RenderListParameters params(render_list[RENDER_LIST_CUSTOM_FORWARD].elements.ptr(), render_list[RENDER_LIST_CUSTOM_FORWARD].element_info.ptr(), render_list[RENDER_LIST_CUSTOM_FORWARD].elements.size(), reverse_cull, PASS_MODE_COLOR, set, base_specialization, get_debug_draw_mode() == RSE::VIEWPORT_DEBUG_DRAW_WIREFRAME, Vector2(), p_render_data->scene_data->lod_distance_multiplier, p_render_data->scene_data->screen_mesh_lod_threshold, p_render_data->scene_data->view_count, 0, true);
 			params.defer_opaque_fog = true;
@@ -2747,7 +2940,7 @@ void RenderAngeUnified::_render_scene(RenderDataRD *p_render_data, const Color &
 		}
 		auto *rd = RD::get_singleton();
 		RID fb = FramebufferCacheRD::get_singleton()->get_cache_multiview(rb->get_view_count(), rb_data->compact_normal, depth);
-		auto list = rd->draw_list_begin(fb, use_msaa ? RD::DRAW_CLEAR_ALL : RD::DRAW_DEFAULT_ALL, use_msaa ? Vector<Color>({ Color(0, 0, 0, 0) }) : Vector<Color>(), 0.f, 0, p_render_data->render_region);
+		auto list = rd->draw_list_begin(fb, use_msaa ? uint32_t(RD::DRAW_CLEAR_ALL) : stencil_flags, use_msaa ? Vector<Color>({ Color(0, 0, 0, 0) }) : Vector<Color>(), 0.f, 0, p_render_data->render_region);
 		auto fmt = rd->framebuffer_get_format(fb);
 		for (auto list_type : { RENDER_LIST_OPAQUE, RENDER_LIST_CUSTOM_FORWARD }) {
 			auto &items = render_list[list_type];
@@ -2795,7 +2988,7 @@ void RenderAngeUnified::_render_scene(RenderDataRD *p_render_data, const Color &
 		if (!reuse_clear && (using_engine_taau || has_alpha)) {
 			RENDER_TIMESTAMP("Unified: Transparents+Reactive");
 			RID fb = using_engine_taau ? RendererRD::MobileTAAU::reactive_framebuffer(rb, resolve_depth) : rb_data->get_single_forward_fb(resolve_depth);
-			RD::DrawListID dl = RD::get_singleton()->draw_list_begin(fb, using_engine_taau ? RD::DRAW_CLEAR_COLOR_1 : RD::DRAW_DEFAULT_ALL, using_engine_taau ? Vector<Color>({ Color(), Color(0, 0, 0, 0) }) : Vector<Color>(), 1.0f, 0, p_render_data->render_region);
+			RD::DrawListID dl = RD::get_singleton()->draw_list_begin(fb, (using_engine_taau ? RD::DRAW_CLEAR_COLOR_1 : RD::DRAW_DEFAULT_ALL) | stencil_flags, using_engine_taau ? Vector<Color>({ Color(), Color(0, 0, 0, 0) }) : Vector<Color>(), 1.0f, 0, p_render_data->render_region);
 			RD::FramebufferFormatID fb_fmt = RD::get_singleton()->framebuffer_get_format(fb);
 			if (using_engine_taau && scene_state.has_reactive_opaque) {
 				auto draw_reactive_opaque = [&](RenderListType p_list) {
@@ -2834,7 +3027,7 @@ void RenderAngeUnified::_render_scene(RenderDataRD *p_render_data, const Color &
 		RID sep_fb = RendererRD::SeparateTranslucency::framebuffer(rb, use_msaa, resolve_depth);
 		RD::FramebufferFormatID sep_fmt = RD::get_singleton()->framebuffer_get_format(sep_fb);
 		Vector<Color> sep_clears = { Color(0.0f, 0.0f, 0.0f, 0.0f), Color(1.0f, 1.0f, 1.0f, 1.0f) };
-		RD::DrawListID sep_dl = RD::get_singleton()->draw_list_begin(sep_fb, RD::DRAW_CLEAR_COLOR_0 | RD::DRAW_CLEAR_COLOR_1, sep_clears, 0.0f, 0, p_render_data->render_region);
+		RD::DrawListID sep_dl = RD::get_singleton()->draw_list_begin(sep_fb, RD::DRAW_CLEAR_COLOR_0 | RD::DRAW_CLEAR_COLOR_1 | stencil_flags, sep_clears, 0.0f, 0, p_render_data->render_region);
 		RID rp_set = _setup_render_pass_uniform_set(RENDER_LIST_ALPHA_AFTER_DOF, p_render_data, is_multiview, radiance_texture, samplers, true);
 		RenderListParameters params(render_list[RENDER_LIST_ALPHA_AFTER_DOF].elements.ptr(), render_list[RENDER_LIST_ALPHA_AFTER_DOF].element_info.ptr(), render_list[RENDER_LIST_ALPHA_AFTER_DOF].elements.size(), reverse_cull, PASS_MODE_SEPARATE_TRANSLUCENCY, rp_set, base_specialization, get_debug_draw_mode() == RSE::VIEWPORT_DEBUG_DRAW_WIREFRAME, Vector2(), p_render_data->scene_data->lod_distance_multiplier, p_render_data->scene_data->screen_mesh_lod_threshold, p_render_data->scene_data->view_count, 0, true);
 		params.allow_reflection_probes = quality.local_reflections;
@@ -2883,13 +3076,16 @@ void RenderAngeUnified::_render_scene(RenderDataRD *p_render_data, const Color &
 				const bool need_clear = !flora_populated && (need_draw || !rb_data->velocity_static_cleared);
 				if (need_clear || need_draw) {
 					rb_data->velocity_static_cleared = false;
-					RID mv_fb = rb_data->get_motion_vectors_fb();
+					RID mv_fb = rb_data->get_motion_vectors_fb(need_draw);
 					if (mv_fb.is_valid()) {
 						RENDER_TIMESTAMP("Unified: Motion Vectors");
 						RD::get_singleton()->draw_command_begin_label("Render Dynamic Motion Vectors");
 						Vector<Color> mv_clear = need_clear ? Vector<Color>({ Color(-1.0f, -1.0f, 0.0f, 0.0f) }) : Vector<Color>();
 						BitField<RD::DrawFlags> mv_flags = need_clear ? BitField<RD::DrawFlags>(RD::DRAW_CLEAR_COLOR_0) : BitField<RD::DrawFlags>(RD::DRAW_DEFAULT_ALL);
 						if (need_draw) {
+							if (!uses_stencil) {
+								mv_flags.set_flag(RD::DRAW_IGNORE_STENCIL);
+							}
 							auto fmt = RD::get_singleton()->framebuffer_get_format(mv_fb);
 							auto list = RD::get_singleton()->draw_list_begin(mv_fb, mv_flags, mv_clear, 0.0f, 0u, p_render_data->render_region);
 							auto draw_motion = [&](RenderListType p_list, bool p_alpha_only = false) {
@@ -2959,7 +3155,7 @@ void RenderAngeUnified::_render_scene(RenderDataRD *p_render_data, const Color &
 		rb_data->prev_frame_valid = true;
 		if (!use_msaa && rb_data->sdsm.requested) {
 			rb_data->sdsm.requested = false;
-			if (rb_data->sdsm.last_view_frame == frame) {
+			if (sample_opaque_depth) {
 				_sample_shadow_depths(rb_data, rb_data->screen_history.projection, frame);
 			}
 		}
@@ -2990,8 +3186,6 @@ void RenderAngeUnified::_render_scene(RenderDataRD *p_render_data, const Color &
 			}
 		}
 		// Flora visibility and the compact custom-forward replay also write hardware Z.
-		const bool late_depth_writes = scene_state.has_depth_writing_alpha || scene_state.has_depth_writing_custom_forward ||
-				use_flora_tile_vis || (compact_export && !render_list[RENDER_LIST_CUSTOM_FORWARD].elements.is_empty());
 		if (using_engine_taau && !use_msaa && late_depth_writes) {
 			// Refresh this ping from final hardware Z. Both temporal backends
 			// see R32F every frame, and FS can read this exact ping next frame.
@@ -3033,6 +3227,7 @@ void RenderAngeUnified::_render_shadow_pass(RID p_light, RID p_shadow_atlas, int
 	bool render_cubemap = false;
 	bool finalize_cubemap = false;
 	Vector2i dp_offset;
+	Rect2i dp_render_area;
 	RID render_fb;
 	RID render_texture;
 	Projection light_projection;
@@ -3117,8 +3312,9 @@ void RenderAngeUnified::_render_shadow_pass(RID p_light, RID p_shadow_atlas, int
 				}
 			} else {
 				atlas_rect.position += p_pass * atlas_rect.size * dp_offset;
-				atlas_rect.position += Vector2i(1, 1);
-				atlas_rect.size -= Vector2i(2, 2);
+				// Clear the entire tile. Only rasterization excludes the one-pixel gutter.
+				dp_render_area = atlas_rect;
+				atlas_rect = atlas_rect.grow(-1);
 				light_projection = light_storage->light_instance_get_shadow_camera(p_light, 0);
 				light_transform = light_storage->light_instance_get_shadow_transform(p_light, 0);
 				using_dp = true;
@@ -3157,6 +3353,9 @@ void RenderAngeUnified::_render_shadow_pass(RID p_light, RID p_shadow_atlas, int
 		}
 	} else {
 		_render_shadow_append(render_fb, p_instances, light_projection, light_transform, zfar, 0, 0, using_dp, using_dp_flip, use_pancake, p_lod_distance_multiplier, p_screen_mesh_lod_threshold, atlas_rect, flip_y, p_clear_region, p_open_pass, p_close_pass, p_render_info, p_main_cam_transform, is_directional_light, p_pass);
+		if (dp_render_area.has_area()) {
+			scene_state.shadow_passes[scene_state.shadow_passes.size() - 1].dp_render_area = dp_render_area;
+		}
 	}
 }
 
@@ -3279,7 +3478,7 @@ void RenderAngeUnified::_render_shadow_process() {
 	}
 }
 
-void RenderAngeUnified::_render_shadow_end(Ref<RenderSceneBuffersRD> p_rb, bool p_far_leaf_cutout) {
+void RenderAngeUnified::_render_shadow_end(Ref<RenderSceneBuffersRD> p_rb, bool p_far_leaf_cutout, bool p_partial_directional) {
 	RD *rd = RD::get_singleton();
 	const bool has_flora_shadow = p_rb.is_valid() && p_rb->is_flora_tile_vis_active() && p_rb->get_flora_shadow_callback().is_valid();
 	bool flora_shadow_accepts_cutout = false;
@@ -3306,13 +3505,17 @@ void RenderAngeUnified::_render_shadow_end(Ref<RenderSceneBuffersRD> p_rb, bool 
 	for (uint32_t pass_idx = 0; pass_idx < scene_state.shadow_passes.size();) {
 		SceneState::ShadowPass &sp = scene_state.shadow_passes[pass_idx];
 		if (sp.is_directional && sp.pass_mode == PASS_MODE_SHADOW) {
-			// Consolidate all directional cascades sharing the directional shadow atlas
-			// into a single DRAW_CLEAR_DEPTH render pass with dynamic viewport+scissor
-			// per cascade (1 clear + 1 store instead of 1 empty clear + 4 load/store passes).
+			// Full rebuilds share one clear/store. On a partial hit each dirty
+			// cascade gets its own aligned render area so the others survive.
 			const RID dir_fb = sp.framebuffer;
 			const RD::FramebufferFormatID fb_format = rd->framebuffer_get_format(dir_fb);
 			const Size2i fb_size = rd->framebuffer_get_size(dir_fb);
-			const RD::DrawListID dl = rd->draw_list_begin(dir_fb, RD::DRAW_CLEAR_DEPTH, Vector<Color>(), 0.0f);
+			const RD::DrawListID dl = rd->draw_list_begin(dir_fb, RD::DRAW_CLEAR_DEPTH, Vector<Color>(), 0.0f, 0, p_partial_directional ? sp.rect : Rect2i());
+			if (dl == RD::INVALID_ID) {
+				directional_cache.invalidate();
+				pass_idx++;
+				continue;
+			}
 			while (pass_idx < scene_state.shadow_passes.size()) {
 				SceneState::ShadowPass &csp = scene_state.shadow_passes[pass_idx];
 				if (!csp.is_directional || csp.pass_mode != PASS_MODE_SHADOW || csp.framebuffer != dir_fb) {
@@ -3325,6 +3528,9 @@ void RenderAngeUnified::_render_shadow_end(Ref<RenderSceneBuffersRD> p_rb, bool 
 					RenderListParameters params(render_list[RENDER_LIST_SECONDARY].elements.ptr() + csp.element_from, render_list[RENDER_LIST_SECONDARY].element_info.ptr() + csp.element_from, csp.element_count, csp.flip_cull, csp.pass_mode, csp.rp_uniform_set, scene_shader.default_specialization, false, Vector2(), csp.lod_distance_multiplier, csp.screen_mesh_lod_threshold, 1, csp.element_from);
 					params.framebuffer_format = fb_format;
 					_render_list(dl, fb_format, &params, 0, params.element_count);
+					if (params.incomplete_shadow) {
+						directional_cache.invalidate();
+					}
 				}
 				if (has_flora_shadow) {
 					const Callable &callback = p_rb->get_flora_shadow_callback();
@@ -3335,6 +3541,9 @@ void RenderAngeUnified::_render_shadow_end(Ref<RenderSceneBuffersRD> p_rb, bool 
 					}
 				}
 				pass_idx++;
+				if (p_partial_directional) {
+					break;
+				}
 			}
 			rd->draw_list_end();
 			continue;
@@ -3381,6 +3590,13 @@ void RenderAngeUnified::_render_shadow_end(Ref<RenderSceneBuffersRD> p_rb, bool 
 		if (sp.pass_mode == PASS_MODE_RSM) {
 			Vector<Color> rsm_clear = { Color(0, 0, 0, 0), Color(0.5f, 0.5f, 0.5f, 0) };
 			_render_list_with_draw_list(&params, sp.framebuffer, RD::DRAW_CLEAR_ALL, rsm_clear, 0.0f, 0, sp.rect);
+		} else if (sp.dp_render_area.has_area()) {
+			params.framebuffer_format = rd->framebuffer_get_format(sp.framebuffer);
+			const RD::DrawListID dl = rd->draw_list_begin(sp.framebuffer, RD::DRAW_CLEAR_DEPTH, Vector<Color>(), 0.0f, 0, sp.dp_render_area);
+			rd->draw_list_set_viewport(dl, sp.rect);
+			rd->draw_list_disable_scissor(dl);
+			_render_list(dl, params.framebuffer_format, &params, 0, params.element_count);
+			rd->draw_list_end();
 		} else {
 			_render_list_with_draw_list(&params, sp.framebuffer, sp.clear_depth ? RD::DRAW_CLEAR_DEPTH : RD::DRAW_DEFAULT_ALL, Vector<Color>(), 0.0f, 0, sp.rect);
 		}
@@ -3649,7 +3865,7 @@ void RenderAngeUnified::RenderList::sort_shadow_range(uint32_t p_from, uint32_t 
 		if (shared) {
 			constexpr uint32_t kMultimeshMask = INSTANCE_DATA_FLAG_MULTIMESH | INSTANCE_DATA_FLAG_MULTIMESH_FORMAT_2D | INSTANCE_DATA_FLAG_MULTIMESH_HAS_COLOR | INSTANCE_DATA_FLAG_MULTIMESH_HAS_CUSTOM_DATA;
 			key2 = (uint64_t(s->primitive) << 4u) | uint64_t((s->owner->flags_cache & kMultimeshMask) >> 12u);
-			key1 = (uint64_t(s->sort.geometry_id) << 16u) | (uint64_t(s->sort.surface_index) << 8u) | uint64_t(s->sort.lod_index);
+			key1 = (uint64_t(s->sort.depth_layer) << 48u) | (uint64_t(s->sort.geometry_id) << 16u) | (uint64_t(s->sort.surface_index) << 8u) | uint64_t(s->sort.lod_index);
 		} else {
 			key2 = s->sort.sort_key2;
 			key1 = s->sort.sort_key1;
@@ -3680,6 +3896,8 @@ void RenderAngeUnified::_fill_render_list(RenderListType p_render_list, const Re
 		scene_state.need_normal_roughness = false;
 		scene_state.used_lightmap = false;
 		scene_state.used_opaque_stencil = false;
+		scene_state.has_alpha_stencil = false;
+		scene_state.has_sep_trans_stencil = false;
 		scene_state.has_dynamic_opaque_motion = false;
 		scene_state.has_moving_alpha_motion = false;
 		scene_state.has_static_alpha_motion = false;
@@ -3823,6 +4041,7 @@ void RenderAngeUnified::_fill_render_list(RenderListType p_render_list, const Re
 #else
 				bool force_alpha = false;
 #endif
+				const bool uses_stencil = surf->flags & GeometryInstanceSurfaceDataCache::FLAG_USES_STENCIL;
 				const uint8_t postfx_stage = surf->material ? surf->material->postfx_translucency_stage : 0;
 				const bool explicit_after_dof = !force_alpha && p_render_data->reflection_probe.is_null() &&
 						postfx_stage == 2 &&
@@ -3838,9 +4057,11 @@ void RenderAngeUnified::_fill_render_list(RenderListType p_render_list, const Re
 					}
 				}
 				if (explicit_after_dof) {
+					scene_state.has_sep_trans_stencil |= uses_stencil;
 					render_list[RENDER_LIST_ALPHA_AFTER_DOF].add_element(surf);
 				} else {
 					if (!force_alpha && (surf->flags & GeometryInstanceSurfaceDataCache::FLAG_PASS_OPAQUE)) {
+						scene_state.used_opaque_stencil |= uses_stencil;
 						// Geometry with custom depth/position or per-material fog writes its eligibility in Forward.
 						bool use_forward = (surf->flags & GeometryInstanceSurfaceDataCache::FLAG_PASS_CUSTOM_FORWARD) || uses_lightmap || (p_defer_fog && surf->shader->uses_inline_fog);
 						if (p_pass_mode == PASS_MODE_GBUFFER && !use_forward) {
@@ -3884,8 +4105,10 @@ void RenderAngeUnified::_fill_render_list(RenderListType p_render_list, const Re
 						const bool after_dof = !force_alpha && p_render_data->reflection_probe.is_null() && can_after_dof &&
 								(postfx_stage == 0 && is_aaa && is_particle);
 						if (after_dof) {
+							scene_state.has_sep_trans_stencil |= uses_stencil;
 							render_list[RENDER_LIST_ALPHA_AFTER_DOF].add_element(surf);
 						} else {
+							scene_state.has_alpha_stencil |= uses_stencil;
 							render_list[RENDER_LIST_ALPHA].add_element(surf);
 							scene_state.has_depth_writing_alpha |= surf->shader->writes_color_depth();
 						}
@@ -4291,6 +4514,12 @@ void RenderAngeUnified::_render_list_template(RenderingDevice::DrawListID p_draw
 			}
 		}
 
+		if constexpr (p_pass_mode == PASS_MODE_SHADOW) {
+			// Never retain an incomplete draw or an interim ubershader result.
+			if (!pipeline_valid || pipeline_key.ubershader) {
+				p_params->incomplete_shadow = true;
+			}
+		}
 		if (pipeline_valid) {
 			index_array_rd = emulate_point_size ? RID() : mesh_storage->mesh_surface_get_index_array(mesh_surface, element_info.lod_index);
 			if (prev_vertex_array_rd != vertex_array_rd) {
@@ -4377,6 +4606,10 @@ RenderGeometryInstance *RenderAngeUnified::geometry_instance_create(RID p_base) 
 
 void RenderAngeUnified::GeometryInstanceAngeUnified::set_transform(const Transform3D &p_transform, const AABB &p_aabb, const AABB &p_transformed_aabb) {
 	uint64_t frame = RSG::rasterizer->get_frame_number();
+	// Bounds participate in LOD selection even with an unchanged transform.
+	if (transform != p_transform || transformed_aabb != p_transformed_aabb) {
+		shadow_revision++;
+	}
 	// Culling can refresh bounds without changing the world transform.
 	if (frame != prev_transform_change_frame && transform != p_transform) {
 		prev_transform = transform;
@@ -4490,6 +4723,7 @@ void RenderAngeUnified::GeometryInstanceAngeUnified::set_softshadow_projector_pa
 }
 
 void RenderAngeUnified::GeometryInstanceAngeUnified::_mark_dirty() {
+	shadow_revision++;
 	if (dirty_list_element.in_list()) {
 		return;
 	}

@@ -256,6 +256,9 @@ void MeshStorage::mesh_set_blend_shape_count(RID p_mesh, int p_blend_shape_count
 
 	ERR_FAIL_COND(mesh->surface_count > 0); //surfaces already exist
 
+	if (mesh->blend_shape_count != p_blend_shape_count) {
+		RendererUtilities::bump_shadow_mutation_epoch();
+	}
 	mesh->blend_shape_count = p_blend_shape_count;
 }
 
@@ -266,6 +269,7 @@ void MeshStorage::mesh_add_surface(RID p_mesh, const RenderingServerTypes::Surfa
 
 	ERR_FAIL_COND(mesh->surface_count == RSE::MAX_MESH_SURFACES);
 	RendererUtilities::bump_gi_scene_mutation_epoch();
+	RendererUtilities::bump_shadow_mutation_epoch();
 
 #ifdef DEBUG_ENABLED
 	//do a validation, to catch errors first
@@ -562,6 +566,9 @@ void MeshStorage::mesh_set_blend_shape_mode(RID p_mesh, RSE::BlendShapeMode p_mo
 	ERR_FAIL_NULL(mesh);
 	ERR_FAIL_INDEX((int)p_mode, 2);
 
+	if (mesh->blend_shape_mode != p_mode) {
+		RendererUtilities::bump_shadow_mutation_epoch();
+	}
 	mesh->blend_shape_mode = p_mode;
 }
 
@@ -583,6 +590,7 @@ void MeshStorage::mesh_surface_update_vertex_region(RID p_mesh, int p_surface, i
 
 	RD::get_singleton()->buffer_update(mesh->surfaces[p_surface]->vertex_buffer, p_offset, data_size, r);
 	RendererUtilities::bump_gi_scene_mutation_epoch();
+	RendererUtilities::bump_shadow_mutation_epoch();
 }
 
 void MeshStorage::mesh_surface_update_attribute_region(RID p_mesh, int p_surface, int p_offset, const Vector<uint8_t> &p_data) {
@@ -597,6 +605,7 @@ void MeshStorage::mesh_surface_update_attribute_region(RID p_mesh, int p_surface
 
 	RD::get_singleton()->buffer_update(mesh->surfaces[p_surface]->attribute_buffer, p_offset, data_size, r);
 	RendererUtilities::bump_gi_scene_mutation_epoch();
+	RendererUtilities::bump_shadow_mutation_epoch();
 }
 
 void MeshStorage::mesh_surface_update_skin_region(RID p_mesh, int p_surface, int p_offset, const Vector<uint8_t> &p_data) {
@@ -611,6 +620,7 @@ void MeshStorage::mesh_surface_update_skin_region(RID p_mesh, int p_surface, int
 
 	RD::get_singleton()->buffer_update(mesh->surfaces[p_surface]->skin_buffer, p_offset, data_size, r);
 	RendererUtilities::bump_gi_scene_mutation_epoch();
+	RendererUtilities::bump_shadow_mutation_epoch();
 }
 
 void RendererRD::MeshStorage::mesh_surface_update_index_region(RID p_mesh, int p_surface, int p_offset, const Vector<uint8_t> &p_data) {
@@ -623,6 +633,7 @@ void RendererRD::MeshStorage::mesh_surface_update_index_region(RID p_mesh, int p
 	uint64_t data_size = p_data.size();
 	const uint8_t *r = p_data.ptr();
 
+	RendererUtilities::bump_shadow_mutation_epoch();
 	RD::get_singleton()->buffer_update(mesh->surfaces[p_surface]->index_buffer, p_offset, data_size, r);
 }
 
@@ -630,6 +641,7 @@ RID MeshStorage::mesh_surface_get_vertex_buffer_rd_rid(RID p_mesh, int p_surface
 	Mesh *mesh = mesh_owner.get_or_null(p_mesh);
 	ERR_FAIL_NULL_V(mesh, RID());
 	ERR_FAIL_UNSIGNED_INDEX_V((uint32_t)p_surface, mesh->surface_count, RID());
+	mesh->surfaces[p_surface]->buffer_exposed = true;
 	return mesh->surfaces[p_surface]->vertex_buffer;
 }
 
@@ -637,6 +649,7 @@ RID MeshStorage::mesh_surface_get_attribute_buffer_rd_rid(RID p_mesh, int p_surf
 	Mesh *mesh = mesh_owner.get_or_null(p_mesh);
 	ERR_FAIL_NULL_V(mesh, RID());
 	ERR_FAIL_UNSIGNED_INDEX_V((uint32_t)p_surface, mesh->surface_count, RID());
+	mesh->surfaces[p_surface]->buffer_exposed = true;
 	return mesh->surfaces[p_surface]->attribute_buffer;
 }
 
@@ -644,6 +657,7 @@ RID MeshStorage::mesh_surface_get_skin_buffer_rd_rid(RID p_mesh, int p_surface) 
 	Mesh *mesh = mesh_owner.get_or_null(p_mesh);
 	ERR_FAIL_NULL_V(mesh, RID());
 	ERR_FAIL_UNSIGNED_INDEX_V((uint32_t)p_surface, mesh->surface_count, RID());
+	mesh->surfaces[p_surface]->buffer_exposed = true;
 	return mesh->surfaces[p_surface]->skin_buffer;
 }
 
@@ -651,6 +665,7 @@ RID MeshStorage::mesh_surface_get_index_buffer_rd_rid(RID p_mesh, int p_surface)
 	Mesh *mesh = mesh_owner.get_or_null(p_mesh);
 	ERR_FAIL_NULL_V(mesh, RID());
 	ERR_FAIL_UNSIGNED_INDEX_V((uint32_t)p_surface, mesh->surface_count, RID());
+	mesh->surfaces[p_surface]->buffer_exposed = true;
 	return mesh->surfaces[p_surface]->index_buffer;
 }
 
@@ -660,6 +675,7 @@ void MeshStorage::mesh_surface_set_material(RID p_mesh, int p_surface, RID p_mat
 	ERR_FAIL_UNSIGNED_INDEX((uint32_t)p_surface, mesh->surface_count);
 	if (mesh->surfaces[p_surface]->material != p_material) {
 		RendererUtilities::bump_gi_scene_mutation_epoch();
+		RendererUtilities::bump_shadow_mutation_epoch();
 	}
 	mesh->surfaces[p_surface]->material = p_material;
 
@@ -732,6 +748,9 @@ int MeshStorage::mesh_get_surface_count(RID p_mesh) const {
 void MeshStorage::mesh_set_custom_aabb(RID p_mesh, const AABB &p_aabb) {
 	Mesh *mesh = mesh_owner.get_or_null(p_mesh);
 	ERR_FAIL_NULL(mesh);
+	if (mesh->custom_aabb != p_aabb) {
+		RendererUtilities::bump_shadow_mutation_epoch();
+	}
 	mesh->custom_aabb = p_aabb;
 
 	mesh->dependency.changed_notify(Dependency::DEPENDENCY_CHANGED_AABB);
@@ -887,6 +906,9 @@ void MeshStorage::mesh_set_shadow_mesh(RID p_mesh, RID p_shadow_mesh) {
 	if (shadow_mesh) {
 		shadow_mesh->shadow_owners.erase(mesh);
 	}
+	if (mesh->shadow_mesh != p_shadow_mesh) {
+		RendererUtilities::bump_shadow_mutation_epoch();
+	}
 	mesh->shadow_mesh = p_shadow_mesh;
 
 	shadow_mesh = mesh_owner.get_or_null(mesh->shadow_mesh);
@@ -912,6 +934,7 @@ void MeshStorage::mesh_clear(RID p_mesh) {
 	}
 	if (mesh->surface_count > 0) {
 		RendererUtilities::bump_gi_scene_mutation_epoch();
+		RendererUtilities::bump_shadow_mutation_epoch();
 	}
 	if (mesh->surfaces) {
 		memfree(mesh->surfaces);
@@ -941,6 +964,7 @@ void MeshStorage::mesh_surface_remove(RID p_mesh, int p_surface) {
 		_mesh_instance_remove_surface(mi, p_surface);
 	}
 
+	RendererUtilities::bump_shadow_mutation_epoch();
 	_mesh_surface_clear(mesh, p_surface);
 
 	if ((uint32_t)p_surface < mesh->surface_count - 1) {
@@ -1060,6 +1084,7 @@ void MeshStorage::mesh_instance_set_skeleton(RID p_mesh_instance, RID p_skeleton
 	if (mi->skeleton == p_skeleton) {
 		return;
 	}
+	RendererUtilities::bump_shadow_mutation_epoch();
 	mi->skeleton = p_skeleton;
 	mi->skeleton_version = 0;
 	mi->dirty = true;
@@ -1069,6 +1094,9 @@ void MeshStorage::mesh_instance_set_blend_shape_weight(RID p_mesh_instance, int 
 	MeshInstance *mi = mesh_instance_owner.get_or_null(p_mesh_instance);
 	ERR_FAIL_NULL(mi);
 	ERR_FAIL_INDEX(p_shape, (int)mi->blend_weights.size());
+	if (mi->blend_weights[p_shape] != p_weight) {
+		RendererUtilities::bump_shadow_mutation_epoch();
+	}
 	mi->blend_weights[p_shape] = p_weight;
 	mi->weights_dirty = true;
 	//will be eventually updated
@@ -1593,6 +1621,7 @@ void MeshStorage::_multimesh_allocate_data(RID p_multimesh, int p_instances, RSE
 	}
 	if (p_transform_format == RSE::MULTIMESH_TRANSFORM_3D || multimesh->xform_format == RSE::MULTIMESH_TRANSFORM_3D) {
 		RendererUtilities::bump_gi_scene_mutation_epoch();
+		RendererUtilities::bump_shadow_mutation_epoch();
 	}
 
 	if (multimesh->buffer.is_valid()) {
@@ -1719,6 +1748,9 @@ void MeshStorage::_multimesh_set_mesh(RID p_multimesh, RID p_mesh) {
 	ERR_FAIL_NULL(multimesh);
 	if (multimesh->mesh == p_mesh) {
 		return;
+	}
+	if (multimesh->xform_format == RSE::MULTIMESH_TRANSFORM_3D) {
+		RendererUtilities::bump_shadow_mutation_epoch();
 	}
 	multimesh->mesh = p_mesh;
 
@@ -1949,6 +1981,7 @@ void MeshStorage::_multimesh_instance_set_transform(RID p_multimesh, int p_index
 
 	if (multimesh->xform_format == RSE::MULTIMESH_TRANSFORM_3D) {
 		RendererUtilities::bump_gi_scene_mutation_epoch();
+		RendererUtilities::bump_shadow_mutation_epoch();
 	}
 	_multimesh_make_local(multimesh);
 
@@ -2031,6 +2064,7 @@ void MeshStorage::_multimesh_instance_set_color(RID p_multimesh, int p_index, co
 	_multimesh_mark_dirty(multimesh, p_index, false);
 	if (multimesh->xform_format == RSE::MULTIMESH_TRANSFORM_3D) {
 		RendererUtilities::bump_gi_scene_mutation_epoch();
+		RendererUtilities::bump_shadow_mutation_epoch();
 	}
 }
 
@@ -2055,6 +2089,9 @@ void MeshStorage::_multimesh_instance_set_custom_data(RID p_multimesh, int p_ind
 	}
 
 	_multimesh_mark_dirty(multimesh, p_index, false);
+	if (multimesh->xform_format == RSE::MULTIMESH_TRANSFORM_3D) {
+		RendererUtilities::bump_shadow_mutation_epoch();
+	}
 }
 
 RID MeshStorage::_multimesh_get_mesh(RID p_multimesh) const {
@@ -2179,6 +2216,7 @@ void MeshStorage::_multimesh_set_buffer(RID p_multimesh, const Vector<float> &p_
 	ERR_FAIL_COND(p_buffer.size() != (multimesh->instances * (int)multimesh->stride_cache));
 	if (multimesh->xform_format == RSE::MULTIMESH_TRANSFORM_3D) {
 		RendererUtilities::bump_gi_scene_mutation_epoch();
+		RendererUtilities::bump_shadow_mutation_epoch();
 	}
 
 	bool used_motion_vectors = multimesh->motion_vectors_enabled;
@@ -2232,6 +2270,7 @@ RID MeshStorage::_multimesh_get_command_buffer_rd_rid(RID p_multimesh) const {
 RID MeshStorage::_multimesh_get_buffer_rd_rid(RID p_multimesh) const {
 	MultiMesh *multimesh = multimesh_owner.get_or_null(p_multimesh);
 	ERR_FAIL_NULL_V(multimesh, RID());
+	multimesh->buffer_exposed = true;
 	return multimesh->buffer;
 }
 
@@ -2274,6 +2313,9 @@ void MeshStorage::_multimesh_set_visible_instances(RID p_multimesh, int p_visibl
 		}
 	}
 
+	if (multimesh->xform_format == RSE::MULTIMESH_TRANSFORM_3D) {
+		RendererUtilities::bump_shadow_mutation_epoch();
+	}
 	multimesh->visible_instances = p_visible;
 
 	if (multimesh->indirect) { //we have to update the command buffer for the instance counts, in each stride this will be the second integer.
@@ -2297,6 +2339,9 @@ int MeshStorage::_multimesh_get_visible_instances(RID p_multimesh) const {
 void MeshStorage::_multimesh_set_custom_aabb(RID p_multimesh, const AABB &p_aabb) {
 	MultiMesh *multimesh = multimesh_owner.get_or_null(p_multimesh);
 	ERR_FAIL_NULL(multimesh);
+	if (multimesh->custom_aabb != p_aabb) {
+		RendererUtilities::bump_shadow_mutation_epoch();
+	}
 	multimesh->custom_aabb = p_aabb;
 	multimesh->dependency.changed_notify(Dependency::DEPENDENCY_CHANGED_AABB);
 }
@@ -2403,6 +2448,9 @@ void MeshStorage::skeleton_free(RID p_rid) {
 
 void MeshStorage::_skeleton_make_dirty(Skeleton *skeleton) {
 	if (!skeleton->dirty) {
+		if (!skeleton->use_2d) {
+			RendererUtilities::bump_shadow_mutation_epoch();
+		}
 		skeleton->dirty = true;
 		skeleton->dirty_list = skeleton_dirty_list;
 		skeleton_dirty_list = skeleton;
@@ -2418,6 +2466,9 @@ void MeshStorage::skeleton_allocate_data(RID p_skeleton, int p_bones, bool p_2d_
 		return;
 	}
 
+	if (!skeleton->use_2d || !p_2d_skeleton) {
+		RendererUtilities::bump_shadow_mutation_epoch();
+	}
 	skeleton->size = p_bones;
 	skeleton->use_2d = p_2d_skeleton;
 	skeleton->uniform_set_3d = RID();

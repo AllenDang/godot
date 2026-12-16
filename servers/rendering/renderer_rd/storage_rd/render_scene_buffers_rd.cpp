@@ -217,6 +217,7 @@ void RenderSceneBuffersRD::cleanup() {
 		transient_group_allocs[g].clear();
 	}
 	active_transient_group = -1;
+	transient_barrier_pending = false;
 	if (transient_alias_pool.is_valid()) {
 		RD::get_singleton()->free_rid(transient_alias_pool);
 		transient_alias_pool = RID();
@@ -497,6 +498,11 @@ RID RenderSceneBuffersRD::create_transient_texture(const StringName &p_context, 
 					update_sizes(named_texture);
 					transient_group_allocs[p_group].push_back({ tex, candidate, req_size });
 					transient_group_textures[p_group].push_back(tex);
+					// A group can allocate its first alias after begin_transient_group().
+					if (active_transient_group == int(p_group) && transient_barrier_pending) {
+						rd->texture_discard_aliased(transient_group_textures[p_group]);
+						transient_barrier_pending = false;
+					}
 					return tex;
 				}
 			}
@@ -513,8 +519,10 @@ void RenderSceneBuffersRD::begin_transient_group(TransientGroup p_group) {
 	if (active_transient_group == int(p_group)) {
 		return;
 	}
-	if (active_transient_group >= 0) {
+	transient_barrier_pending = active_transient_group >= 0 && transient_alias_pool.is_valid();
+	if (transient_barrier_pending && !transient_group_textures[p_group].is_empty()) {
 		RD::get_singleton()->texture_discard_aliased(transient_group_textures[p_group]);
+		transient_barrier_pending = false;
 	}
 	active_transient_group = int(p_group);
 }
@@ -1011,7 +1019,7 @@ RID RenderSceneBuffersRD::get_flora_vis_layer(uint32_t p_layer) {
 
 RID RenderSceneBuffersRD::get_directional_shadow_texture() const {
 	RendererRD::LightStorage *light_storage = RendererRD::LightStorage::get_singleton();
-	return light_storage ? light_storage->directional_shadow_get_texture() : RID();
+	return light_storage ? light_storage->directional_shadow_export_texture() : RID();
 }
 
 // Velocity texture.

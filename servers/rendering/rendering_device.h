@@ -372,6 +372,7 @@ public:
 		bool is_discardable = false;
 		bool is_subsampled = false;
 		bool has_initial_data = false;
+		bool native_handle_exposed = false;
 		bool pending_clear = false;
 
 		BitField<RDD::TextureAspectBits> read_aspect_flags = {};
@@ -481,6 +482,7 @@ public:
 
 	bool texture_is_format_supported_for_usage(DataFormat p_format, BitField<TextureUsageBits> p_usage) const;
 	bool texture_is_shared(RID p_texture);
+	bool texture_is_immutable(RID p_texture);
 	bool texture_is_valid(RID p_texture);
 	TextureFormat texture_get_format(RID p_texture);
 	TextureSamples texture_get_nearest_supported_samples(const TextureFormat &p_format);
@@ -1715,6 +1717,8 @@ private:
 	void _compute_list_flush_barrier_restore(ComputeListID p_list, bool p_flush_pc);
 
 public:
+	bool is_recording_list() const { return draw_list.active || compute_list.active || raytracing_list.active; }
+
 	ComputeListID compute_list_begin();
 	void compute_list_bind_compute_pipeline(ComputeListID p_list, RID p_compute_pipeline);
 	void compute_list_bind_uniform_set(ComputeListID p_list, RID p_uniform_set, uint32_t p_index);

@@ -261,7 +261,7 @@ private:
 		RID get_main_multipass_fb(RID p_output, bool p_use_flora = false, bool p_flora_desktop_compute = false, bool p_flora_has_velocity = false);
 		RID get_single_forward_fb(bool p_resolve_depth = false);
 		RID get_gbuffer_input_uniform_set(RID p_tile_shader_rd);
-		RID get_motion_vectors_fb();
+		RID get_motion_vectors_fb(bool p_depth = true);
 
 		virtual void free_data() override;
 		virtual void configure(RenderSceneBuffersRD *p_render_buffers) override;
@@ -317,6 +317,7 @@ private:
 		bool allow_reflection_probes = true;
 		bool defer_opaque_fog = false;
 		bool write_reactive = false;
+		bool incomplete_shadow = false;
 
 		RenderListParameters(GeometryInstanceSurfaceDataCache **p_elements, RenderElementInfo *p_element_info, int p_element_count, bool p_reverse_cull, PassMode p_pass_mode, RID p_render_pass_uniform_set, SceneShaderAngeUnified::ShaderSpecialization p_base_specialization, bool p_force_wireframe = false, const Vector2 &p_uv_offset = Vector2(), float p_lod_distance_multiplier = 0.0f, float p_screen_mesh_lod_threshold = 0.0f, uint32_t p_view_count = 1, uint32_t p_element_offset = 0, bool p_use_material_feedback = false) {
 			elements = p_elements;
@@ -340,8 +341,47 @@ private:
 	void _render_shadow_begin();
 	void _render_shadow_append(RID p_framebuffer, const PagedArray<RenderGeometryInstance *> &p_instances, const Projection &p_projection, const Transform3D &p_transform, float p_zfar, float p_bias, float p_normal_bias, bool p_use_dp, bool p_use_dp_flip, bool p_use_pancake, float p_lod_distance_multiplier = 0.0f, float p_screen_mesh_lod_threshold = 0.0f, const Rect2i &p_rect = Rect2i(), bool p_flip_y = false, bool p_clear_region = true, bool p_begin = true, bool p_end = true, RenderingServerTypes::RenderInfo *p_render_info = nullptr, const Transform3D &p_main_cam_transform = Transform3D(), bool p_is_directional = false, int32_t p_cascade_index = 0, PassMode p_override_mode = PASS_MODE_SHADOW);
 	void _render_shadow_process();
-	void _render_shadow_end(Ref<RenderSceneBuffersRD> p_rb = Ref<RenderSceneBuffersRD>(), bool p_far_leaf_cutout = true);
+	void _render_shadow_end(Ref<RenderSceneBuffersRD> p_rb = Ref<RenderSceneBuffersRD>(), bool p_far_leaf_cutout = true, bool p_partial_directional = false);
 
+	// The directional texture is shared by all views. Only retain one complete
+	// single-light layout. Other writers invalidate it before drawing.
+	struct DirectionalShadowCache {
+		struct Caster {
+			const RenderGeometryInstance *instance = nullptr;
+			uint64_t revision = 0;
+			float lod_bias = 0;
+		};
+		struct Cascade {
+			bool valid = false;
+			Rect2i rect;
+			Projection projection;
+			Transform3D transform;
+			LocalVector<Caster> casters;
+		} cascades[4];
+
+		RID atlas;
+		RID light;
+		RID scenario;
+		RID environment;
+		ObjectID buffers;
+		RID camera;
+		Transform3D camera_transform;
+		Projection camera_projection;
+		uint32_t layers = 0;
+		uint32_t count = 0;
+		uint64_t epoch = 0;
+		uint64_t light_version = 0;
+		float lod_threshold = 0;
+		bool far_leaf_cutout = false;
+
+		void invalidate() {
+			for (Cascade &cascade : cascades) {
+				cascade.valid = false;
+			}
+		}
+	} directional_cache;
+
+	uint32_t _prepare_directional_shadow_cache(const RenderDataRD *p_render_data, bool p_far_leaf_cutout);
 	void _render_scene_shadows(RenderDataRD *p_render_data, RID p_primary_sun, const Vector3 &p_sun_direction);
 	TileLightFeatures _build_unified_lighting_and_shadows(RenderDataRD *p_render_data, Ref<RenderBufferDataAngeUnified> p_rb_data, bool p_is_reflection_probe, const Color &p_default_bg_color, const Color &p_flat_reflection);
 	RID _get_tile_lighting_shader(uint32_t p_variant);
@@ -534,6 +574,8 @@ private:
 		bool need_normal_roughness = false;
 		bool used_lightmap = false;
 		bool used_opaque_stencil = false;
+		bool has_alpha_stencil = false;
+		bool has_sep_trans_stencil = false;
 		bool has_dynamic_opaque_motion = false;
 		bool has_moving_alpha_motion = false;
 		bool has_static_alpha_motion = false;
@@ -554,6 +596,7 @@ private:
 
 			RID framebuffer;
 			Rect2i rect;
+			Rect2i dp_render_area;
 			bool clear_depth = true;
 			bool is_directional = false;
 			int32_t cascade_index = 0;
@@ -794,6 +837,7 @@ protected:
 		uint32_t instance_count = 0;
 		uint32_t trail_steps = 1;
 
+		uint64_t shadow_revision = 0;
 		uint64_t prev_transform_change_frame = UINT_MAX;
 		bool prev_transform_dirty = false;
 		Transform3D prev_transform;

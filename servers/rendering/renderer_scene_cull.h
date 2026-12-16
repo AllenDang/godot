@@ -468,6 +468,12 @@ public:
 
 		RSE::ShadowCastingSetting cast_shadows;
 
+		void invalidate_shadow_caster() const {
+			if (cast_shadows != RSE::SHADOW_CASTING_SETTING_OFF && ((1u << base_type) & RSE::INSTANCE_GEOMETRY_MASK)) {
+				RendererUtilities::bump_shadow_mutation_epoch();
+			}
+		}
+
 		uint32_t layer_mask;
 		// Fit in 32 bits.
 		bool mirror : 1;

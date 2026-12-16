@@ -473,6 +473,9 @@ void RendererSceneCull::scenario_initialize(RID p_rid) {
 void RendererSceneCull::scenario_set_environment(RID p_scenario, RID p_environment) {
 	Scenario *scenario = scenario_owner.get_or_null(p_scenario);
 	ERR_FAIL_NULL(scenario);
+	if (scenario->environment != p_environment) {
+		RendererUtilities::bump_shadow_mutation_epoch();
+	}
 	scenario->environment = p_environment;
 }
 
@@ -491,6 +494,9 @@ void RendererSceneCull::scenario_set_compositor(RID p_scenario, RID p_compositor
 void RendererSceneCull::scenario_set_fallback_environment(RID p_scenario, RID p_environment) {
 	Scenario *scenario = scenario_owner.get_or_null(p_scenario);
 	ERR_FAIL_NULL(scenario);
+	if (scenario->fallback_environment != p_environment) {
+		RendererUtilities::bump_shadow_mutation_epoch();
+	}
 	scenario->fallback_environment = p_environment;
 }
 
@@ -603,6 +609,9 @@ void RendererSceneCull::instance_set_base(RID p_instance, RID p_base) {
 	Scenario *scenario = instance->scenario;
 	if (scenario != nullptr && instance->base != p_base) {
 		RendererUtilities::bump_gi_scene_mutation_epoch();
+		if (instance->cast_shadows != RSE::SHADOW_CASTING_SETTING_OFF) {
+			RendererUtilities::bump_shadow_mutation_epoch();
+		}
 	}
 
 	if (instance->base_type != RSE::INSTANCE_NONE) {
@@ -849,6 +858,7 @@ void RendererSceneCull::instance_set_scenario(RID p_instance, RID p_scenario) {
 	if ((instance->scenario != nullptr || p_scenario.is_valid()) &&
 			((1u << instance->base_type) & (RSE::INSTANCE_GEOMETRY_MASK | (1u << RSE::INSTANCE_LIGHT)))) {
 		RendererUtilities::bump_gi_scene_mutation_epoch();
+		instance->invalidate_shadow_caster();
 	}
 
 	if (instance->scenario) {
@@ -964,6 +974,7 @@ void RendererSceneCull::instance_set_layer_mask(RID p_instance, uint32_t p_mask)
 	instance->layer_mask = p_mask;
 	if (instance->scenario != nullptr && ((1u << instance->base_type) & (RSE::INSTANCE_GEOMETRY_MASK | (1u << RSE::INSTANCE_LIGHT)))) {
 		RendererUtilities::bump_gi_scene_mutation_epoch();
+		instance->invalidate_shadow_caster();
 	}
 	if (instance->scenario && instance->array_index >= 0) {
 		instance->scenario->instance_data[instance->array_index].layer_mask = p_mask;
@@ -987,6 +998,9 @@ void RendererSceneCull::instance_set_pivot_data(RID p_instance, float p_sorting_
 	Instance *instance = instance_owner.get_or_null(p_instance);
 	ERR_FAIL_NULL(instance);
 
+	if (instance->sorting_offset != p_sorting_offset || instance->use_aabb_center != p_use_aabb_center) {
+		instance->invalidate_shadow_caster();
+	}
 	instance->sorting_offset = p_sorting_offset;
 	instance->use_aabb_center = p_use_aabb_center;
 
@@ -1004,6 +1018,9 @@ void RendererSceneCull::instance_geometry_set_transparency(RID p_instance, float
 	Instance *instance = instance_owner.get_or_null(p_instance);
 	ERR_FAIL_NULL(instance);
 
+	if (instance->transparency != p_transparency) {
+		instance->invalidate_shadow_caster();
+	}
 	instance->transparency = p_transparency;
 
 	if ((1 << instance->base_type) & RSE::INSTANCE_GEOMETRY_MASK && instance->base_data) {
@@ -1032,6 +1049,9 @@ void RendererSceneCull::instance_set_transform(RID p_instance, const Transform3D
 	instance->transform = p_transform;
 	if (instance->scenario != nullptr && ((1u << instance->base_type) & (RSE::INSTANCE_GEOMETRY_MASK | (1u << RSE::INSTANCE_LIGHT)))) {
 		RendererUtilities::bump_gi_scene_mutation_epoch();
+		if (instance->visible) {
+			instance->invalidate_shadow_caster();
+		}
 	}
 	_instance_queue_update(instance, true);
 }
@@ -1071,6 +1091,7 @@ void RendererSceneCull::instance_set_surface_override_material(RID p_instance, i
 
 	if (instance->materials[p_surface] != p_material) {
 		RendererUtilities::bump_gi_scene_mutation_epoch();
+		instance->invalidate_shadow_caster();
 	}
 	instance->materials.write[p_surface] = p_material;
 
@@ -1088,6 +1109,7 @@ void RendererSceneCull::instance_set_visible(RID p_instance, bool p_visible) {
 	instance->visible = p_visible;
 	if (instance->scenario != nullptr && ((1u << instance->base_type) & (RSE::INSTANCE_GEOMETRY_MASK | (1u << RSE::INSTANCE_LIGHT)))) {
 		RendererUtilities::bump_gi_scene_mutation_epoch();
+		instance->invalidate_shadow_caster();
 	}
 
 	if (p_visible) {
@@ -1136,6 +1158,9 @@ void RendererSceneCull::instance_set_custom_aabb(RID p_instance, AABB p_aabb) {
 	Instance *instance = instance_owner.get_or_null(p_instance);
 	ERR_FAIL_NULL(instance);
 
+	if ((instance->custom_aabb ? *instance->custom_aabb : AABB()) != p_aabb) {
+		instance->invalidate_shadow_caster();
+	}
 	if (p_aabb != AABB()) {
 		// Set custom AABB
 		if (instance->custom_aabb == nullptr) {
@@ -1164,6 +1189,7 @@ void RendererSceneCull::instance_attach_skeleton(RID p_instance, RID p_skeleton)
 		return;
 	}
 
+	instance->invalidate_shadow_caster();
 	instance->skeleton = p_skeleton;
 
 	if (p_skeleton.is_valid()) {
@@ -1186,6 +1212,9 @@ void RendererSceneCull::instance_set_extra_visibility_margin(RID p_instance, rea
 	Instance *instance = instance_owner.get_or_null(p_instance);
 	ERR_FAIL_NULL(instance);
 
+	if (instance->extra_margin != p_margin) {
+		instance->invalidate_shadow_caster();
+	}
 	instance->extra_margin = p_margin;
 	_instance_queue_update(instance, true, false);
 }
@@ -1193,6 +1222,9 @@ void RendererSceneCull::instance_set_extra_visibility_margin(RID p_instance, rea
 void RendererSceneCull::instance_set_ignore_culling(RID p_instance, bool p_enabled) {
 	Instance *instance = instance_owner.get_or_null(p_instance);
 	ERR_FAIL_NULL(instance);
+	if (instance->ignore_all_culling != p_enabled) {
+		instance->invalidate_shadow_caster();
+	}
 	instance->ignore_all_culling = p_enabled;
 
 	if (instance->scenario && instance->array_index >= 0) {
@@ -1338,6 +1370,9 @@ void RendererSceneCull::instance_geometry_set_flag(RID p_instance, RSE::Instance
 
 		} break;
 		case RSE::INSTANCE_FLAG_IGNORE_OCCLUSION_CULLING: {
+			if (instance->ignore_occlusion_culling != p_enabled) {
+				instance->invalidate_shadow_caster();
+			}
 			instance->ignore_occlusion_culling = p_enabled;
 
 			if (instance->scenario && instance->array_index >= 0) {
@@ -1358,6 +1393,9 @@ void RendererSceneCull::instance_geometry_set_cast_shadows_setting(RID p_instanc
 	Instance *instance = instance_owner.get_or_null(p_instance);
 	ERR_FAIL_NULL(instance);
 
+	if (instance->cast_shadows != p_shadow_casting_setting) {
+		RendererUtilities::bump_shadow_mutation_epoch();
+	}
 	instance->cast_shadows = p_shadow_casting_setting;
 
 	if (instance->scenario && instance->array_index >= 0) {
@@ -1392,6 +1430,7 @@ void RendererSceneCull::instance_geometry_set_material_override(RID p_instance, 
 
 	if (instance->material_override != p_material) {
 		RendererUtilities::bump_gi_scene_mutation_epoch();
+		instance->invalidate_shadow_caster();
 	}
 	instance->material_override = p_material;
 	_instance_queue_update(instance, false, true);
@@ -1407,6 +1446,9 @@ void RendererSceneCull::instance_geometry_set_material_overlay(RID p_instance, R
 	Instance *instance = instance_owner.get_or_null(p_instance);
 	ERR_FAIL_NULL(instance);
 
+	if (instance->material_overlay != p_material) {
+		instance->invalidate_shadow_caster();
+	}
 	instance->material_overlay = p_material;
 	_instance_queue_update(instance, false, true);
 
@@ -1421,6 +1463,9 @@ void RendererSceneCull::instance_geometry_set_visibility_range(RID p_instance, f
 	Instance *instance = instance_owner.get_or_null(p_instance);
 	ERR_FAIL_NULL(instance);
 
+	if (instance->visibility_range_begin != p_min || instance->visibility_range_end != p_max || instance->visibility_range_begin_margin != p_min_margin || instance->visibility_range_end_margin != p_max_margin || instance->visibility_range_fade_mode != p_fade_mode) {
+		instance->invalidate_shadow_caster();
+	}
 	instance->visibility_range_begin = p_min;
 	instance->visibility_range_end = p_max;
 	instance->visibility_range_begin_margin = p_min_margin;
@@ -1443,6 +1488,9 @@ void RendererSceneCull::instance_set_visibility_parent(RID p_instance, RID p_par
 	Instance *instance = instance_owner.get_or_null(p_instance);
 	ERR_FAIL_NULL(instance);
 
+	if ((instance->visibility_parent ? instance->visibility_parent->self : RID()) != p_parent_instance) {
+		instance->invalidate_shadow_caster();
+	}
 	Instance *old_parent = instance->visibility_parent;
 	if (old_parent) {
 		old_parent->visibility_dependencies.erase(instance);
@@ -1594,6 +1642,9 @@ void RendererSceneCull::instance_geometry_set_lod_bias(RID p_instance, float p_l
 	Instance *instance = instance_owner.get_or_null(p_instance);
 	ERR_FAIL_NULL(instance);
 
+	if (instance->lod_bias != p_lod_bias) {
+		instance->invalidate_shadow_caster();
+	}
 	instance->lod_bias = p_lod_bias;
 
 	if ((1 << instance->base_type) & RSE::INSTANCE_GEOMETRY_MASK && instance->base_data) {
@@ -1609,6 +1660,7 @@ void RendererSceneCull::instance_geometry_set_shader_parameter(RID p_instance, c
 
 	if (instance->instance_uniforms.get(p_parameter) != p_value) {
 		RendererUtilities::bump_gi_scene_mutation_epoch();
+		instance->invalidate_shadow_caster();
 	}
 	instance->instance_uniforms.set(instance->self, p_parameter, p_value);
 }
@@ -3681,6 +3733,7 @@ void RendererSceneCull::_render_scene(const RendererSceneRender::CameraData *p_c
 					continue;
 				}
 				render_shadow_data[max_shadows_used].light = cull.shadows[i].light_instance;
+				render_shadow_data[max_shadows_used].scenario = p_scenario;
 				render_shadow_data[max_shadows_used].pass = j;
 				render_shadow_data[max_shadows_used].instances.merge_unordered(scene_cull_result.directional_shadows[i].cascade_geometry_instances[j]);
 				max_shadows_used++;
@@ -4623,6 +4676,7 @@ bool RendererSceneCull::free(RID p_rid) {
 		Instance *instance = instance_owner.get_or_null(p_rid);
 
 		instance_geometry_set_lightmap(p_rid, RID(), Rect2(), 0);
+		// Detaching from the scenario also invalidates any cached caster.
 		instance_set_scenario(p_rid, RID());
 		instance_set_base(p_rid, RID());
 		instance_geometry_set_material_override(p_rid, RID());

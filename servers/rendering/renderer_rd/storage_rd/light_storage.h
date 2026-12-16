@@ -449,6 +449,7 @@ private:
 		int size = 0;
 		bool use_16_bits = true;
 		int current_light = 0;
+		bool exposed = false;
 	} directional_shadow;
 
 	/* SHADOW CUBEMAPS */
@@ -1201,6 +1202,16 @@ public:
 
 	_FORCE_INLINE_ RID directional_shadow_get_texture() {
 		return directional_shadow.depth;
+	}
+
+	_FORCE_INLINE_ RID directional_shadow_export_texture() {
+		// Plugins can retain this RID and attach it to a framebuffer in later frames.
+		directional_shadow.exposed = directional_shadow.depth.is_valid();
+		return directional_shadow.depth;
+	}
+
+	_FORCE_INLINE_ bool directional_shadow_is_exposed() const {
+		return directional_shadow.exposed;
 	}
 
 	_FORCE_INLINE_ int directional_shadow_get_size() {

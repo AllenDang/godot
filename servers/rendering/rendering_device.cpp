@@ -1903,6 +1903,9 @@ RID RenderingDevice::texture_create_aliased(const TextureFormat &p_format, const
 
 void RenderingDevice::texture_discard_aliased(Span<RID> p_textures) {
 	ERR_RENDER_THREAD_GUARD();
+	if (p_textures.is_empty()) {
+		return;
+	}
 	draw_graph.add_synchronization();
 	for (uint32_t i = 0; i < p_textures.size(); ++i) {
 		Texture *tex = texture_owner.get_or_null(p_textures[i]);
@@ -3052,6 +3055,16 @@ bool RenderingDevice::texture_is_shared(RID p_texture) {
 	Texture *tex = texture_owner.get_or_null(p_texture);
 	ERR_FAIL_NULL_V(tex, false);
 	return tex->owner.is_valid();
+}
+
+bool RenderingDevice::texture_is_immutable(RID p_texture) {
+	ERR_RENDER_THREAD_GUARD_V(false);
+	const Texture *tex = texture_owner.get_or_null(p_texture);
+	if (tex && tex->owner.is_valid()) {
+		tex = texture_owner.get_or_null(tex->owner);
+	}
+	// A writable usage or the first subsequent transfer creates a tracker.
+	return tex && tex->has_initial_data && !tex->draw_tracker && !tex->native_handle_exposed;
 }
 
 bool RenderingDevice::texture_is_valid(RID p_texture) {
@@ -9255,6 +9268,12 @@ uint64_t RenderingDevice::get_driver_resource(DriverResource p_resource, RID p_r
 			Texture *tex = texture_owner.get_or_null(p_rid);
 			ERR_FAIL_NULL_V(tex, 0);
 
+			if (p_resource != DRIVER_RESOURCE_TEXTURE_DATA_FORMAT) {
+				// Native writes bypass RD's resource trackers.
+				Texture *owner = tex->owner.is_valid() ? texture_owner.get_or_null(tex->owner) : tex;
+				ERR_FAIL_NULL_V(owner, 0);
+				owner->native_handle_exposed = true;
+			}
 			driver_id = tex->driver_id.id;
 		} break;
 		case DRIVER_RESOURCE_SAMPLER: {

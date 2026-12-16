@@ -558,6 +558,9 @@ void RendererSceneRenderRD::_render_buffers_post_process_and_tonemap(const Rende
 	RID color_texture = use_taau_output ? rb->get_taau_output_texture() : (use_upscaled_texture ? rb->get_upscaled_texture() : rb->get_internal_texture());
 	Size2i color_size = (use_taau_output || use_upscaled_texture) ? target_size : rb->get_effective_internal_size();
 
+	if (use_taau_output) {
+		RENDER_TIMESTAMP("PostFX: Post Optics");
+	}
 	// Switch to TRANSIENT_GROUP_POST_OPTICS (disjoint from DoF & TAAU scratch groups)
 	// before MotionBlur, Glow, and Cinema Optics write into aliased transient memory.
 	rb->begin_transient_group(RenderSceneBuffersRD::TRANSIENT_GROUP_POST_OPTICS);
@@ -941,7 +944,7 @@ void RendererSceneRenderRD::_render_buffers_post_process_and_tonemap(const Rende
 			}
 			if (environment_get_glow_map(p_render_data->environment).is_valid()) {
 				tonemap.glow_map_strength = environment_get_glow_map_strength(p_render_data->environment);
-				tonemap.glow_map = texture_storage->texture_get_rd_texture(environment_get_glow_map(p_render_data->environment));
+				tonemap.glow_map = texture_storage->texture_get_rd_texture_for_sampling(environment_get_glow_map(p_render_data->environment));
 			} else {
 				tonemap.glow_map_strength = 0.0f;
 				tonemap.glow_map = texture_storage->texture_rd_get_default(RendererRD::TextureStorage::DEFAULT_RD_TEXTURE_WHITE);
@@ -996,7 +999,7 @@ void RendererSceneRenderRD::_render_buffers_post_process_and_tonemap(const Rende
 			if (environment_get_adjustments_enabled(p_render_data->environment) && environment_get_color_correction(p_render_data->environment).is_valid()) {
 				tonemap.use_color_correction = true;
 				tonemap.use_1d_color_correction = environment_get_use_1d_color_correction(p_render_data->environment);
-				tonemap.color_correction_texture = texture_storage->texture_get_rd_texture(environment_get_color_correction(p_render_data->environment), !tonemap.convert_to_srgb);
+				tonemap.color_correction_texture = texture_storage->texture_get_rd_texture_for_sampling(environment_get_color_correction(p_render_data->environment), !tonemap.convert_to_srgb);
 			}
 		}
 
@@ -1077,7 +1080,7 @@ void RendererSceneRenderRD::_render_buffers_post_process_and_tonemap(const Rende
 					lens_flare = memnew(RendererRD::LensFlare);
 				}
 				if (!bloom && tonemap.lens_dirt && tonemap.lens_flare_intensity > 0 && environment_get_glow_map(p_render_data->environment).is_valid()) {
-					tonemap.glow_map = texture_storage->texture_get_rd_texture(environment_get_glow_map(p_render_data->environment));
+					tonemap.glow_map = texture_storage->texture_get_rd_texture_for_sampling(environment_get_glow_map(p_render_data->environment));
 				}
 				const Vector3 fwd = p_render_data->scene_data->cam_transform.basis.get_column(2);
 				const float yaw = Math::atan2(fwd.x, fwd.z);
@@ -1270,6 +1273,11 @@ void RendererSceneRenderRD::_render_buffers_post_process_and_tonemap(const Rende
 		RD::get_singleton()->draw_command_begin_label(spatial_upscaler ? spatial_upscaler->get_label() : "3D Viewport Scaling");
 
 		if (spatial_upscaler) {
+			// Direct spatial output is the only storage writer of the target slices.
+			if (!dither_spatial_output && !texture_storage->render_target_ensure_storage(render_target)) {
+				RD::get_singleton()->draw_command_end_label();
+				ERR_FAIL_MSG("Spatial upscaling requires a storage-capable render target.");
+			}
 			// Native scalers cannot add noise at the integer store. Preserve their
 			// output precision until the final quantizing draw when requested.
 			if (dither_spatial_output) {
@@ -1385,7 +1393,7 @@ void RendererSceneRenderRD::_post_process_subpass(RID p_source_texture, RID p_fr
 		if (environment_get_adjustments_enabled(p_render_data->environment) && environment_get_color_correction(p_render_data->environment).is_valid()) {
 			tonemap.use_color_correction = true;
 			tonemap.use_1d_color_correction = environment_get_use_1d_color_correction(p_render_data->environment);
-			tonemap.color_correction_texture = texture_storage->texture_get_rd_texture(environment_get_color_correction(p_render_data->environment), !tonemap.convert_to_srgb);
+			tonemap.color_correction_texture = texture_storage->texture_get_rd_texture_for_sampling(environment_get_color_correction(p_render_data->environment), !tonemap.convert_to_srgb);
 		}
 	}
 
@@ -1557,7 +1565,7 @@ void RendererSceneRenderRD::_render_buffers_debug_draw(const RenderDataRD *p_ren
 	if (debug_draw == RSE::VIEWPORT_DEBUG_DRAW_OCCLUDERS) {
 		if (p_render_data->occluder_debug_tex.is_valid()) {
 			Size2i rtsize = texture_storage->render_target_get_size(render_target);
-			copy_effects->copy_to_fb_rect(texture_storage->texture_get_rd_texture(p_render_data->occluder_debug_tex), texture_storage->render_target_get_rd_framebuffer(render_target), Rect2i(Vector2(), rtsize), true, false);
+			copy_effects->copy_to_fb_rect(texture_storage->texture_get_rd_texture_for_sampling(p_render_data->occluder_debug_tex), texture_storage->render_target_get_rd_framebuffer(render_target), Rect2i(Vector2(), rtsize), true, false);
 		}
 	}
 
@@ -2170,7 +2178,7 @@ PackedByteArray RendererSceneRenderRD::bake_render_area_light_atlas(const TypedA
 			Vector2i mip_size = p_size / pow(2, i);
 			Vector2i mip_tex_size = uv_rect.size * mip_size;
 			Rect2i uv_recti = Rect2i(uv_rect.position * mip_size, uv_rect.size * mip_size);
-			RID rd_texture = RendererRD::TextureStorage::get_singleton()->texture_get_rd_texture(texture);
+			RID rd_texture = RendererRD::TextureStorage::get_singleton()->texture_get_rd_texture_for_sampling(texture);
 
 			RD::TextureFormat tf_blur;
 			tf_blur.format = RD::DATA_FORMAT_R8G8B8A8_UNORM;

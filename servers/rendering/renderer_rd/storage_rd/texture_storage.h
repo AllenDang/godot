@@ -181,6 +181,7 @@ private:
 
 		RenderTarget *render_target = nullptr;
 		bool is_render_target;
+		bool used_by_3d_material = false;
 		bool is_proxy;
 
 		Ref<Image> image_cache_2d;
@@ -403,6 +404,7 @@ private:
 		uint32_t view_count;
 		RID color;
 		Vector<RID> color_slices;
+		bool color_storage_required = false;
 		RID color_multisample; // Needed when 2D MSAA is enabled.
 		RID ui_overlay; // Lazy RGBA8_UNORM premul sRGB 2D UI layer for HDR10/EDR root viewports.
 		bool ui_overlay_used = false;
@@ -513,6 +515,8 @@ private:
 
 	void _clear_render_target(RenderTarget *rt);
 	void _update_render_target(RenderTarget *rt);
+	void _update_render_target_views(RenderTarget *rt);
+	bool _ensure_color_storage(RenderTarget *rt);
 	void _create_render_target_backbuffer(RenderTarget *rt);
 	void _render_target_allocate_sdf(RenderTarget *rt);
 	void _render_target_clear_sdf(RenderTarget *rt);
@@ -654,6 +658,7 @@ public:
 
 	virtual void texture_rd_initialize(RID p_texture, const RID &p_rd_texture, const RSE::TextureLayeredType p_layer_type = RSE::TEXTURE_LAYERED_2D_ARRAY) override;
 	virtual RID texture_get_rd_texture(RID p_texture, bool p_srgb = false) const override;
+	RID texture_get_rd_texture_for_sampling(RID p_texture, bool p_srgb = false) const;
 	virtual uint64_t texture_get_native_handle(RID p_texture, bool p_srgb = false) const override;
 
 	//internal usage
@@ -953,6 +958,7 @@ public:
 	virtual Size2i render_target_get_velocity_target_size(RID p_render_target) const override { return Size2i(0, 0); }
 
 	RID render_target_get_rd_framebuffer(RID p_render_target);
+	bool render_target_ensure_storage(RID p_render_target);
 	RID render_target_get_rd_texture(RID p_render_target);
 	RID render_target_get_rd_texture_slice(RID p_render_target, uint32_t p_layer);
 	RID render_target_get_rd_texture_msaa(RID p_render_target);

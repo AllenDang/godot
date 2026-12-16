@@ -102,6 +102,7 @@ private:
 	Vector<TransientAlloc> transient_group_allocs[TRANSIENT_GROUP_COUNT];
 	Vector<RID> transient_group_textures[TRANSIENT_GROUP_COUNT];
 	int active_transient_group = -1;
+	bool transient_barrier_pending = false;
 	void free_buffer(const StringName &p_name);
 	ViewportPostFX postfx;
 	bool force_hdr = false;

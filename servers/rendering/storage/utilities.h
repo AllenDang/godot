@@ -199,6 +199,16 @@ public:
 	virtual uint32_t get_maximum_shader_varyings() const = 0;
 	virtual uint64_t get_maximum_uniform_buffer_size() const = 0;
 
+	// Shadow depth has a different lifetime from GI. In particular, moving
+	// non-casters and changing light radiance do not alter the depth atlas.
+	static inline std::atomic<uint64_t> shadow_mutation_epoch{ 1u };
+	_FORCE_INLINE_ static uint64_t get_shadow_mutation_epoch() {
+		return shadow_mutation_epoch.load(std::memory_order_relaxed);
+	}
+	_FORCE_INLINE_ static void bump_shadow_mutation_epoch() {
+		shadow_mutation_epoch.fetch_add(1u, std::memory_order_relaxed);
+	}
+
 	/* GI SCENE MUTATION EPOCH */
 	static inline std::atomic<uint64_t> gi_scene_mutation_epoch{ 1u };
 	_FORCE_INLINE_ static uint64_t get_gi_scene_mutation_epoch() {
