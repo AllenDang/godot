@@ -30,6 +30,7 @@ float ange_sample_directional_pcss(
 		vec2 uv_scale,
 		float z_range,
 		vec4 split_offsets,
+		float max_split,
 		float cone_radius,
 		float filter_scale,
 		vec2 pcss_cs,
@@ -38,23 +39,26 @@ float ange_sample_directional_pcss(
 	float depth = coord.z;
 	vec2 px_size = scene_data_block.data.directional_shadow_pixel_size;
 
-	// Exact cascade tile UV clamp to prevent blocker/PCF taps from bleeding into neighboring splits:
+	// Exact cascade tile UV clamp to prevent blocker/PCF taps from bleeding into neighboring splits.
+	// Use max_split (-fade_to == shadow_split_offsets[limit]) rather than split_offsets.w,
+	// because unused cascade slots are zeroed for 1- and 2-split directional lights.
 	vec2 tile_min = vec2(0.0);
 	vec2 tile_max = vec2(1.0);
-	bool sdsm = !sc_at_most_two_shadow_cascades() && ange_sdsm_active() && split_offsets.y < split_offsets.w - 1e-3;
+	bool four_cascades = !sc_at_most_two_shadow_cascades() && split_offsets.y > split_offsets.x + 1e-3 && split_offsets.y < max_split - 1e-3;
+	bool sdsm = four_cascades && ange_sdsm_active();
 	if (sdsm) {
 		// Packed pixel rectangles stay exact when multiple suns share one atlas.
 		vec2 origin = vec2(atlas_tile.x & 65535u, atlas_tile.x >> 16u);
 		vec2 size = vec2(atlas_tile.y & 65535u, atlas_tile.y >> 16u);
 		tile_min = (origin + vec2(cascade & 1u, cascade >> 1u) * size) * px_size;
 		tile_max = tile_min + size * px_size;
-	} else if (split_offsets.x < split_offsets.w - 1e-3) {
+	} else if (split_offsets.x < max_split - 1e-3) {
 		if (pos.y < 0.5) {
 			tile_max.y = 0.5;
 		} else {
 			tile_min.y = 0.5;
 		}
-		if (!sc_at_most_two_shadow_cascades() && split_offsets.y < split_offsets.w - 1e-3) {
+		if (four_cascades) {
 			if (pos.x < 0.5) {
 				tile_max.x = 0.5;
 			} else {
@@ -178,7 +182,8 @@ float ange_sample_directional_pcss(
 
 float ange_eval_directional_pssm_shadow(uint i, vec3 vertex, vec3 bias_normal, float taa_frame_count) {
 	float depth_z = -vertex.z;
-	if (depth_z >= -directional_lights.data[i].fade_to) {
+	float max_split = -directional_lights.data[i].fade_to;
+	if (depth_z >= max_split) {
 		return 1.0;
 	}
 
@@ -263,12 +268,13 @@ float ange_eval_directional_pssm_shadow(uint i, vec3 vertex, vec3 bias_normal, f
 			cascade_uv_scale,
 			cascade_z_range,
 			split_offsets,
+			max_split,
 			cone_radius,
 			soft_scale,
 			pcss_cs, directional_lights.data[i].atlas_tile, cascade);
 
-	// Repeated split offsets mark the last physical map in one- and two-cascade atlases.
-	if (sc_directional_light_blend_split(i) && split_end < split_offsets.w && depth_z > 0.9 * split_end) {
+	// max_split (-fade_to == shadow_split_offsets[limit]) marks the last physical map across 1-, 2-, and 4-cascade atlases.
+	if (sc_directional_light_blend_split(i) && split_end < max_split && depth_z > 0.9 * split_end) {
 		vec4 v = vec4(vertex, 1.0);
 		vec3 next_coord;
 		vec2 next_uv_scale;
@@ -290,7 +296,7 @@ float ange_eval_directional_pssm_shadow(uint i, vec3 vertex, vec3 bias_normal, f
 			next_z_range = directional_lights.data[i].shadow_z_range.w;
 		}
 		float next_shadow = ange_sample_directional_pcss(directional_shadow_atlas, next_coord, next_uv_scale, next_z_range,
-				split_offsets, cone_radius, soft_scale,
+				split_offsets, max_split, cone_radius, soft_scale,
 				pcss_cs, directional_lights.data[i].atlas_tile, cascade + 1u);
 		shadow = mix(shadow, next_shadow, smoothstep(0.9 * split_end, split_end, depth_z));
 	}
