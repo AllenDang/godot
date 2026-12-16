@@ -642,22 +642,24 @@ RID RenderAngeUnified::_get_tile_lighting_pipeline(const TilePipelineKey &p_key,
 	RID shader_rid = p_shader_rid.is_valid() ? p_shader_rid : _get_tile_lighting_shader(p_key.variant);
 	ERR_FAIL_COND_V(shader_rid.is_null(), RID());
 
-	const bool split = p_key.variant >= TILE_SHADER_BASE_FIRST;
-	const bool local = p_key.variant >= TILE_SHADER_LOCAL_FIRST;
+	const bool base = p_key.variant >= TILE_SHADER_BASE_FIRST && p_key.variant < TILE_SHADER_LOCAL_FIRST;
+	const bool local = p_key.variant >= TILE_SHADER_LOCAL_FIRST && p_key.variant < TILE_SHADER_SHARP_FIRST;
+	const bool sharp = p_key.variant >= TILE_SHADER_SHARP_FIRST;
+	const bool overwrite_alpha = (base && !p_key.preserve_alpha) || local;
 	RD::PipelineColorBlendState::Attachment att;
 	att.enable_blend = true;
 	att.src_color_blend_factor = local ? RD::BLEND_FACTOR_DST_ALPHA : RD::BLEND_FACTOR_ONE;
 	att.dst_color_blend_factor = RD::BLEND_FACTOR_ONE;
 	att.color_blend_op = RD::BLEND_OP_ADD;
-	att.src_alpha_blend_factor = split ? RD::BLEND_FACTOR_ONE : RD::BLEND_FACTOR_ZERO;
-	att.dst_alpha_blend_factor = split ? RD::BLEND_FACTOR_ZERO : RD::BLEND_FACTOR_ONE;
+	att.src_alpha_blend_factor = overwrite_alpha ? RD::BLEND_FACTOR_ONE : RD::BLEND_FACTOR_ZERO;
+	att.dst_alpha_blend_factor = overwrite_alpha ? RD::BLEND_FACTOR_ZERO : RD::BLEND_FACTOR_ONE;
 	att.alpha_blend_op = RD::BLEND_OP_ADD;
 
 	RD::PipelineColorBlendState blend;
 	blend.attachments.push_back(att);
 	if (p_key.has_compact_attachment) {
 		RD::PipelineColorBlendState::Attachment normal;
-		if (local) {
+		if (local || sharp) {
 			normal.write_r = normal.write_g = normal.write_b = normal.write_a = false;
 		}
 		blend.attachments.push_back(normal);
@@ -3063,46 +3065,75 @@ void RenderAngeUnified::_render_scene(RenderDataRD *p_render_data, const Color &
 				rd->draw_list_draw(draw_list, false, 1u, 3u);
 			};
 
-			// SceneColor alpha carries direct AO * fog transmittance only between these two draws.
-			// World reflections pin the base draw at the same register ceiling (O=23, Occ=12% on Adreno 830)
-			// even without local lights, so only split when world reflections are absent.
 			const bool has_local_lights = tile_spec.omni_lights != SceneShaderAngeUnified::SHADER_COUNT_NONE ||
 					tile_spec.spot_lights != SceneShaderAngeUnified::SHADER_COUNT_NONE ||
 					tile_spec.area_lights != SceneShaderAngeUnified::SHADER_COUNT_NONE;
-			const bool split_tile_lighting = active_ubo_cpu.capsule_and_zbin_counts[3] > 0u && has_local_lights &&
-					!(tile_variant & TILE_SHADER_WORLD_REFLECTIONS) &&
-					!is_reflection_probe && !use_msaa && !is_multiview && !p_render_data->transparent_bg &&
-					!gbuffer_has_fractional_alpha && !tile_lights.has_negative_light &&
+			const bool split_common = !is_reflection_probe && !use_msaa && !is_multiview &&
+					!p_render_data->transparent_bg && !gbuffer_has_fractional_alpha &&
+					!tile_lights.has_negative_light &&
 					rb->get_base_data_format() == RD::DATA_FORMAT_R16G16B16A16_SFLOAT;
-			if (split_tile_lighting) {
+			// Clearcoat attenuates the base lobe and traces a second reflection.
+			// ARM Mali Valhall stays on the same occupancy tier with GI active, so extra
+			// fullscreen draws outweigh the smaller shader (+1.54 ms on Mali-G615 MC6).
+			const bool split_sharp_refl = split_common &&
+					(tile_variant & TILE_SHADER_WORLD_REFLECTIONS) != 0u &&
+					(tkey.view_features & TILE_HAS_CLEARCOAT) == 0u &&
+					RD::get_singleton()->get_device_vendor_name() != "ARM";
+			const bool split_local = split_common &&
+					active_ubo_cpu.capsule_and_zbin_counts[3] > 0u && has_local_lights &&
+					((tile_variant & TILE_SHADER_WORLD_REFLECTIONS) == 0u || split_sharp_refl);
+			if (split_sharp_refl || split_local) {
 				// 1A: Keep directional shadows, GI, fog and optional normal export.
+				// SceneColor alpha carries direct AO * fog transmittance only when Local follows.
 				constexpr uint32_t local_features = TILE_OMNI_SHADOWS | TILE_SPOT_SHADOWS | TILE_AREA_TEXTURE;
-				TilePipelineKey tkey_local = tkey;
-				tkey.variant = _tile_base_variant(tile_variant);
-				tkey.view_features &= ~local_features;
+				TilePipelineKey tkey_base = tkey;
+				tkey_base.variant = _tile_base_variant(tile_variant);
+				tkey_base.view_features &= ~local_features;
+				tkey_base.preserve_alpha = !split_local;
 				SceneShaderAngeUnified::ShaderSpecialization base_spec = tile_spec;
 				base_spec.omni_lights = base_spec.spot_lights = base_spec.area_lights = SceneShaderAngeUnified::SHADER_COUNT_NONE;
 				base_spec.use_light_projector = false;
 				base_spec.use_light_soft_shadows = false;
 				base_spec.tile_area_shadows = false;
-				draw_tile(tkey, base_spec);
+				draw_tile(tkey_base, base_spec);
 
-				// 1B: Only local lights and shared material features affect this pipeline.
-				tkey_local.variant = _tile_local_variant(tile_variant, compact_export);
-				tkey_local.view_features &= local_features | TILE_HAS_FOLIAGE | TILE_HAS_CLEARCOAT | TILE_HAS_CHARACTER |
-						TILE_CHECK_RECEIVER_MASK | TILE_WORKING_ACESCG | TILE_EARLY_STENCIL;
-				SceneShaderAngeUnified::ShaderSpecialization local_spec = {};
-				local_spec.omni_lights = tile_spec.omni_lights;
-				local_spec.spot_lights = tile_spec.spot_lights;
-				local_spec.area_lights = tile_spec.area_lights;
-				local_spec.use_light_projector = tile_spec.use_light_projector;
-				local_spec.projector_use_mipmaps = tile_spec.projector_use_mipmaps;
-				local_spec.use_light_soft_shadows = tile_spec.use_light_soft_shadows;
-				local_spec.tile_area_shadows = tile_spec.tile_area_shadows;
-				local_spec.soft_shadow_samples = tile_spec.soft_shadow_samples;
-				local_spec.penumbra_shadow_samples = tile_spec.penumbra_shadow_samples;
-				local_spec.luminance_multiplier = tile_spec.luminance_multiplier;
-				draw_tile(tkey_local, local_spec);
+				if (split_sharp_refl) {
+					// 1B: Add the complete glossy IBL lobe with its own fog transmittance.
+					TilePipelineKey tkey_sharp = tkey;
+					tkey_sharp.variant = _tile_sharp_variant(tile_variant, compact_export);
+					tkey_sharp.preserve_alpha = false;
+					tkey_sharp.view_features &= TILE_WORLD_REFLECTIONS | TILE_HAS_FOLIAGE | TILE_HAS_CHARACTER |
+							TILE_WORLD_GI | TILE_VOXEL_LOBE_C0 | TILE_SCREEN_GI | TILE_CAPSULE_AO | TILE_NO_DEBUG_DISABLED |
+							TILE_SKY_CAPTURE_BLEND | TILE_NATIVE_HEIGHT_FOG | TILE_AERIAL_PERSPECTIVE | TILE_WORKING_ACESCG | TILE_EARLY_STENCIL;
+					SceneShaderAngeUnified::ShaderSpecialization sharp_spec = {};
+					sharp_spec.reflection_probes = tile_spec.reflection_probes;
+					sharp_spec.scene_use_reflection_cubemap = tile_spec.scene_use_reflection_cubemap;
+					sharp_spec.disable_fog = tile_spec.disable_fog;
+					sharp_spec.use_depth_fog = tile_spec.use_depth_fog;
+					sharp_spec.use_fog_height_density = tile_spec.use_fog_height_density;
+					sharp_spec.luminance_multiplier = tile_spec.luminance_multiplier;
+					draw_tile(tkey_sharp, sharp_spec);
+				}
+
+				if (split_local) {
+					// 1C: Only local lights and shared material features affect this pipeline.
+					TilePipelineKey tkey_local = tkey;
+					tkey_local.variant = _tile_local_variant(tile_variant, compact_export);
+					tkey_local.view_features &= local_features | TILE_HAS_FOLIAGE | TILE_HAS_CLEARCOAT | TILE_HAS_CHARACTER |
+							TILE_CHECK_RECEIVER_MASK | TILE_WORKING_ACESCG | TILE_EARLY_STENCIL;
+					SceneShaderAngeUnified::ShaderSpecialization local_spec = {};
+					local_spec.omni_lights = tile_spec.omni_lights;
+					local_spec.spot_lights = tile_spec.spot_lights;
+					local_spec.area_lights = tile_spec.area_lights;
+					local_spec.use_light_projector = tile_spec.use_light_projector;
+					local_spec.projector_use_mipmaps = tile_spec.projector_use_mipmaps;
+					local_spec.use_light_soft_shadows = tile_spec.use_light_soft_shadows;
+					local_spec.tile_area_shadows = tile_spec.tile_area_shadows;
+					local_spec.soft_shadow_samples = tile_spec.soft_shadow_samples;
+					local_spec.penumbra_shadow_samples = tile_spec.penumbra_shadow_samples;
+					local_spec.luminance_multiplier = tile_spec.luminance_multiplier;
+					draw_tile(tkey_local, local_spec);
+				}
 			} else {
 				tkey.variant = tile_variant;
 				draw_tile(tkey, tile_spec);
@@ -5868,7 +5899,18 @@ RenderAngeUnified::RenderAngeUnified() {
 			tile_variants.write[v] = ShaderRD::VariantDefine(int(v), vdef, v == 0u);
 			if ((v & (TILE_SHADER_MULTIVIEW | TILE_SHADER_AREA_LIGHTS)) == 0) {
 				const uint32_t base = _tile_base_variant(v);
-				tile_variants.write[base] = ShaderRD::VariantDefine(int(base), vdef + "\n#define TILE_PASS_BASE\n", false);
+				String base_def = vdef + "\n#define TILE_PASS_BASE\n";
+				if (v & TILE_SHADER_WORLD_REFLECTIONS) {
+					base_def += "#define TILE_DEFER_SHARP_WORLD_REFL\n";
+				}
+				tile_variants.write[base] = ShaderRD::VariantDefine(int(base), base_def, false);
+			}
+			if ((v & ~(TILE_SHADER_NATIVE_FOG | TILE_SHADER_EXTENDED_SHADING)) == 0) {
+				const uint32_t sharp = _tile_sharp_variant(v, false);
+				const uint32_t sharp_mrt = _tile_sharp_variant(v, true);
+				const String sharp_def = vdef + "\n#define TILE_WORLD_REFLECTIONS_ENABLED\n#define TILE_PASS_SHARP_REFL\n";
+				tile_variants.write[sharp] = ShaderRD::VariantDefine(int(sharp), sharp_def, false);
+				tile_variants.write[sharp_mrt] = ShaderRD::VariantDefine(int(sharp_mrt), sharp_def + "#define TILE_LOCAL_MRT\n", false);
 			}
 			if ((v & ~(TILE_SHADER_AREA_LIGHTS | TILE_SHADER_EXTENDED_SHADING)) == 0) {
 				// RD validates the shader output mask before applying the attachment write masks.

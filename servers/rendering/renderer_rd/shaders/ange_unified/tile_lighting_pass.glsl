@@ -42,7 +42,7 @@ void main() {
 #define inv_projection_matrix scene_data.inv_projection_matrix
 #endif
 
-#if defined(TILE_AREA_LIGHTS) && !defined(TILE_PASS_BASE)
+#if defined(TILE_AREA_LIGHTS) && !defined(TILE_PASS_BASE) && !defined(TILE_PASS_SHARP_REFL)
 #include "../area_lights_inc.glsl"
 #endif
 #ifndef TILE_PASS_LOCAL
@@ -54,7 +54,7 @@ void main() {
 #include "gi_sample_inc.glsl"
 #include "local_reflection_inc.glsl"
 #endif
-// Both directional and local shadow filters use ange_shadow_ign.
+// Shadow filters use ange_shadow_ign. Both GI draws need capsule AO.
 #include "pvsc_sample_inc.glsl"
 
 layout(early_fragment_tests) in;
@@ -103,12 +103,12 @@ layout(input_attachment_index = 3, set = 2, binding = 3) uniform subpassInput gb
 layout(location = 0) out vec4 frag_lighting;
 #ifdef TILE_PASS_LOCAL
 const vec4 empty_lighting = vec4(0.0, 0.0, 0.0, 1.0);
+#else
+const vec4 empty_lighting = vec4(0.0);
+#endif
 #ifdef TILE_LOCAL_MRT
 // RenderingDevice requires the full subpass output mask even with writes disabled.
 layout(location = 1) out vec4 unused_normal;
-#endif
-#else
-const vec4 empty_lighting = vec4(0.0);
 #endif
 
 #ifdef EXPORT_NORMAL_ROUGHNESS
@@ -121,6 +121,13 @@ vec4 ange_compact_normal(hvec3 world_normal, half roughness, uint flags) {
 }
 #endif
 
+half ange_schlick5_h(half u) {
+	half m = clamp(half(1.0) - u, half(0.0), half(1.0));
+	half m2 = m * m;
+	return m2 * m2 * m;
+}
+
+#ifndef TILE_PASS_SHARP_REFL
 float ange_d_ggx_sin2(half sin2_x4096, half ndoth, half alpha) {
 	float a = float(ndoth) * float(alpha);
 	float denom = max(float(sin2_x4096) * (1.0 / 4096.0) + a * a, 1e-6);
@@ -130,12 +137,6 @@ float ange_d_ggx_sin2(half sin2_x4096, half ndoth, half alpha) {
 
 half ange_v_ggx_hammon_h(half ndotl, half ndotv, half alpha) {
 	return clamp(half(0.5) / max(mix(half(2.0) * ndotl * ndotv, ndotl + ndotv, alpha), half(1e-4)), half(0.0), half(65000.0));
-}
-
-half ange_schlick5_h(half u) {
-	half m = clamp(half(1.0) - u, half(0.0), half(1.0));
-	half m2 = m * m;
-	return m2 * m2 * m;
 }
 
 #ifndef TILE_PASS_BASE
@@ -521,6 +522,7 @@ void ange_eval_direct_brdf(
 		r_specular += (dg_scaled * F + spec_multi * spec_scale) * light_radiance;
 	}
 }
+#endif // !TILE_PASS_SHARP_REFL
 
 #ifndef TILE_PASS_LOCAL
 #ifdef USE_RADIANCE_OCTMAP_ARRAY
@@ -541,6 +543,9 @@ void ange_sky_layers(vec3 direction, float layer, bool fetch_next, out vec3 low,
 #endif
 
 vec4 ange_legacy_fog_process(vec3 vertex) {
+#ifdef TILE_PASS_SHARP_REFL
+	const vec3 fog_color = vec3(0.0);
+#else
 	vec3 fog_color = scene_data.fog_light_color;
 	if (sc_use_fog_aerial_perspective()) {
 		vec3 cube_view = scene_data.radiance_inverse_xform * vertex;
@@ -566,6 +571,7 @@ vec4 ange_legacy_fog_process(vec3 vertex) {
 			fog_color += lcol * (sd4 * sd4) * scene_data.fog_sun_scatter;
 		}
 	}
+#endif
 	float fog_amount = 0.0;
 	float vlen = length(vertex);
 	if (sc_use_depth_fog()) {
@@ -583,11 +589,24 @@ vec4 ange_legacy_fog_process(vec3 vertex) {
 }
 #endif
 
+vec3 ange_tile_vertex(float raw_depth) {
+	vec2 ndc_xy = gl_FragCoord.xy * (2.0 * scene_data.screen_pixel_size) - 1.0;
+#ifdef USE_MULTIVIEW
+	// The eye transform can rotate the first two inverse projection columns.
+	vec4 p_view_h = inv_projection_matrix * vec4(ndc_xy, raw_depth, 1.0);
+#else
+	// Single-view jitter and asymmetric frusta leave these columns diagonal.
+	vec4 p_view_h = inv_projection_matrix[2] * raw_depth + inv_projection_matrix[3];
+	p_view_h.xy += vec2(inv_projection_matrix[0].x, inv_projection_matrix[1].y) * ndc_xy;
+#endif
+	return p_view_h.xyz / max(p_view_h.w, 1e-6);
+}
+
 void main() {
-#ifdef TILE_PASS_LOCAL
 #ifdef TILE_LOCAL_MRT
 	unused_normal = vec4(0.0);
 #endif
+#ifdef TILE_PASS_LOCAL
 	// The CPU only issues this draw for nonempty grids. A 16x16 tile covers
 	// whole derivative quads, so empty tiles can skip even the depth load.
 	// These lanes contribute neither a slot range nor bits to the subgroup below.
@@ -600,17 +619,9 @@ void main() {
 		return;
 	}
 #endif
+#ifndef TILE_PASS_SHARP_REFL
 	float raw_depth = subpassLoad(gbuf_depth_in).r;
-	vec2 ndc_xy = gl_FragCoord.xy * (2.0 * scene_data.screen_pixel_size) - 1.0;
-#ifdef USE_MULTIVIEW
-	// The eye transform can rotate the first two inverse projection columns.
-	vec4 p_view_h = inv_projection_matrix * vec4(ndc_xy, raw_depth, 1.0);
-#else
-	// Single-view jitter and asymmetric frusta leave these columns diagonal.
-	vec4 p_view_h = inv_projection_matrix[2] * raw_depth + inv_projection_matrix[3];
-	p_view_h.xy += vec2(inv_projection_matrix[0].x, inv_projection_matrix[1].y) * ndc_xy;
-#endif
-	vec3 vertex = p_view_h.xyz / max(p_view_h.w, 1e-6);
+	vec3 vertex = ange_tile_vertex(raw_depth);
 	// Compute derivatives before any per-pixel exits. The split pipeline keys
 	// retain directional/contact shadows in base and spot/area shadows and projectors in local.
 	const bool need_geo_normal = (tile_view_features & (TILE_DIRECTIONAL_SHADOWS | TILE_CONTACT_SHADOWS | TILE_SPOT_SHADOWS)) != 0u || sc_tile_area_shadows();
@@ -638,10 +649,16 @@ void main() {
 		frag_lighting = empty_lighting;
 		return;
 	}
+#endif
 
 	hvec4 g2 = hvec4(subpassLoad(gbuf2_in));
 	uint flags = uint(g2.a * half(255.0) + half(0.5));
-#ifndef EXPORT_NORMAL_ROUGHNESS
+#ifdef TILE_PASS_SHARP_REFL
+	if ((flags & (ANGE_GBUF_FLAG_VALID | ANGE_GBUF_FLAG_AMBIENT_DISABLED)) != ANGE_GBUF_FLAG_VALID) {
+		frag_lighting = empty_lighting;
+		return;
+	}
+#elif !defined(EXPORT_NORMAL_ROUGHNESS)
 	if ((flags & ANGE_GBUF_FLAG_VALID) == 0u) {
 		frag_lighting = empty_lighting;
 		return;
@@ -649,10 +666,18 @@ void main() {
 #endif
 
 	hvec4 g0 = hvec4(subpassLoad(gbuf0_in));
-	hvec4 g1 = hvec4(subpassLoad(gbuf1_in));
-
 	half roughness = clamp(g0.a, half(0.0), half(1.0));
+#ifdef TILE_PASS_SHARP_REFL
+	// The upper end of the reflection fade never exceeds 0.85.
+	if (float(roughness) >= 0.85) {
+		frag_lighting = empty_lighting;
+		return;
+	}
+#endif
+	hvec4 g1 = hvec4(subpassLoad(gbuf1_in));
+#ifndef TILE_PASS_SHARP_REFL
 	hvec3 N = ange_oct_unpack_normal_h(g1.rg);
+#endif
 #ifdef EXPORT_NORMAL_ROUGHNESS
 	if ((flags & ANGE_GBUF_FLAG_VALID) == 0u) {
 		compact_normal = ange_compact_normal(ange_inv_view_dir_h(N), roughness, flags);
@@ -665,7 +690,11 @@ void main() {
 	hvec3 albedo = working_acescg ? max(hmat3(SCENE_REC709_TO_AP1) * g0.rgb, hvec3(0.0)) : g0.rgb;
 #ifdef TILE_EXTENDED_SHADING
 	const bool has_foliage = (tile_view_features & TILE_HAS_FOLIAGE) != 0u;
+#ifdef TILE_PASS_SHARP_REFL
+	const bool has_clearcoat = false;
+#else
 	const bool has_clearcoat = (tile_view_features & TILE_HAS_CLEARCOAT) != 0u;
+#endif
 	const bool has_character = (tile_view_features & TILE_HAS_CHARACTER) != 0u;
 	const bool has_any_extended = has_foliage || has_clearcoat || has_character;
 	uint shading_model = has_any_extended ? uint(g1.a * half(3.0) + half(0.5)) : ANGE_SHADING_STANDARD_PBR;
@@ -711,6 +740,47 @@ void main() {
 	half ao_light_affect = g2.b;
 #endif
 
+	half dielectric_f0 = half(0.16) * specular * specular;
+	hvec3 f0 = mix(hvec3(dielectric_f0), albedo, hvec3(metallic));
+#ifdef TILE_EXTENDED_SHADING
+	if (has_clearcoat && shading_model == ANGE_SHADING_CLEARCOAT && g1.b > half(0.001)) {
+		hvec3 f0_cc = clamp(f0 * (f0 * (half(0.941892) - half(0.263008) * f0) + half(0.346479)) - half(0.0285998), hvec3(0.0), hvec3(1.0));
+		f0 = mix(f0, f0_cc, g1.b);
+	}
+#endif
+
+#ifndef TILE_PASS_LOCAL
+	bool has_base_spec = (specular > half(0.0) || metallic > half(0.0));
+	bool defer_base_spec = false;
+#if defined(TILE_WORLD_REFLECTIONS_ENABLED) && (defined(TILE_DEFER_SHARP_WORLD_REFL) || defined(TILE_PASS_SHARP_REFL))
+	// Partition the entire base lobe, including probe coverage and the sky remainder.
+	if ((tile_view_features & TILE_WORLD_REFLECTIONS) != 0u && ange_unified.gi_cascade_scroll_offset[0].y >= 0.5 && has_base_spec) {
+		defer_base_spec = ange_needs_sharp_world_reflection(float(roughness), float(max(f0.r, max(f0.g, f0.b))));
+	}
+#endif
+#ifdef TILE_PASS_SHARP_REFL
+	if (!defer_base_spec) {
+		frag_lighting = empty_lighting;
+		return;
+	}
+	float raw_depth = subpassLoad(gbuf_depth_in).r;
+	if (raw_depth <= 1e-7) {
+		frag_lighting = empty_lighting;
+		return;
+	}
+	vec3 vertex = ange_tile_vertex(raw_depth);
+	hvec3 N = ange_oct_unpack_normal_h(g1.rg);
+	const bool eval_base_spec = true;
+#else
+	bool eval_base_spec = has_base_spec && !defer_base_spec;
+#endif
+
+	vec3 world_pos = vec3(0.0);
+	bool have_world_pos = false;
+	vec4 prev_clip_pos = vec4(0.0);
+	bool have_prev_clip = false;
+#endif
+
 #ifdef USE_MULTIVIEW
 	vec3 view_origin = scene_data.eye_offset[ViewIndex].xyz;
 #else
@@ -718,6 +788,12 @@ void main() {
 #endif
 	vec3 view_seg = vertex - view_origin;
 	hvec3 V = current_projection_matrix[3][3] > 0.5 ? hvec3(0.0, 0.0, 1.0) : hvec3(-view_seg * inversesqrt(max(dot(view_seg, view_seg), 1e-20)));
+	half ndotv_raw = dot(N, V);
+	half ndotv_px = clamp(ndotv_raw, half(0.0), half(1.0));
+	hvec2 kc_ev_clamped = hvec2(1.0);
+	bool have_kc_ev = false;
+
+#ifndef TILE_PASS_SHARP_REFL
 	float shadow_view_dist = max(view_dist, 0.05);
 
 	// Reconstruct unperturbed geometric triangle normal from R32_SFLOAT view-space position derivatives
@@ -735,28 +811,15 @@ void main() {
 		}
 	}
 
-	half dielectric_f0 = half(0.16) * specular * specular;
-	hvec3 f0 = mix(hvec3(dielectric_f0), albedo, hvec3(metallic));
-#ifdef TILE_EXTENDED_SHADING
-	if (has_clearcoat && shading_model == ANGE_SHADING_CLEARCOAT && g1.b > half(0.001)) {
-		hvec3 f0_cc = clamp(f0 * (f0 * (half(0.941892) - half(0.263008) * f0) + half(0.346479)) - half(0.0285998), hvec3(0.0), hvec3(1.0));
-		f0 = mix(f0, f0_cc, g1.b);
-	}
-#endif
-
 	hvec3 diffuse_light = hvec3(0.0);
 	hvec3 direct_specular_light = hvec3(0.0);
 
 	// Hoist light-independent view BRDF terms once per pixel; compute Kulla-Conty lazily on first lit specular.
-	half ndotv_raw = dot(N, V);
-	half ndotv_px = clamp(ndotv_raw, half(0.0), half(1.0));
 	half ndotv_brdf = max(ndotv_raw, half(1e-4));
 	half fdv_s5_px = ange_schlick5_h(ndotv_brdf);
 	half r_clamped_px = max(roughness, half(0.045));
 	half alpha_px = r_clamped_px * r_clamped_px;
 	half f90_px = clamp(dot(f0, hvec3(50.0 * 0.33)), metallic, half(1.0));
-	hvec2 kc_ev_clamped = hvec2(1.0);
-	bool have_kc_ev = false;
 	hvec3 kc_prefactor_px = hvec3(0.0);
 	bool have_kc_prefactor = false;
 
@@ -766,10 +829,6 @@ void main() {
 
 #ifndef TILE_PASS_LOCAL
 	// 1. Directional Lights + D32_SFLOAT 2048^2 PCSS Variable-Penumbra Shadows + Screen-Space Contact Shadows:
-	vec3 world_pos = vec3(0.0);
-	bool have_world_pos = false;
-	vec4 prev_clip_pos = vec4(0.0);
-	bool have_prev_clip = false;
 	uint dir_count = sc_directional_lights(scene_data.directional_light_count);
 	for (uint i = 0u; i < dir_count; i++) {
 		if ((check_receiver_mask && (directional_lights.data[i].mask & receiver_mask) == 0u) || directional_lights.data[i].energy == 0.0) {
@@ -1102,6 +1161,7 @@ void main() {
 
 	// Fold direct diffuse & specular into one vector before GI to shrink live register footprint.
 	hvec3 direct_lit = diffuse_light * albedo * (half(1.0) - metallic) + direct_specular_light;
+#endif // !TILE_PASS_SHARP_REFL
 
 #ifdef TILE_PASS_LOCAL
 	// DST_ALPHA supplies direct AO and fog transmittance from the base draw.
@@ -1109,7 +1169,9 @@ void main() {
 	frag_lighting = vec4(clamp(local_out, vec3(0.0), vec3(65000.0)), 1.0);
 #else
 	// 3. Zero-Bake Real-Time Hybrid GI + Multi-Bounce Colored AO + Sky/Probe Specular IBL:
+#ifndef TILE_PASS_SHARP_REFL
 	hvec3 ambient_light = hvec3(0.0);
+#endif
 	hvec3 indirect_specular_light = hvec3(0.0);
 	hvec3 world_normal = hvec3(0.0, 1.0, 0.0);
 	const bool need_world_pos_features = (tile_view_features & (TILE_WORLD_GI | TILE_VOXEL_LOBE_C0 | TILE_SCREEN_GI | TILE_WORLD_REFLECTIONS | TILE_CAPSULE_AO)) != 0u;
@@ -1151,10 +1213,11 @@ void main() {
 				sky_vis_f,
 				combined_ao_f,
 				aperture, rough_surface, colored_ao_f);
-		hvec3 gi_diffuse_irr = hvec3(gi_diffuse_irr_f);
 		hvec3 world_bent_n = hvec3(world_bent_n_f);
 		half sky_vis = half(sky_vis_f);
 		combined_ao = half(combined_ao_f);
+#ifndef TILE_PASS_SHARP_REFL
+		hvec3 gi_diffuse_irr = hvec3(gi_diffuse_irr_f);
 		hvec3 colored_ao = hvec3(colored_ao_f);
 
 		// Combine ANGE's sky octmap + sculptural hemisphere shaping along GI bent-normal with real-time multi-bounce GI:
@@ -1189,10 +1252,10 @@ void main() {
 			gi_diffuse_irr = max(hmat3(SCENE_REC709_TO_AP1) * gi_diffuse_irr, hvec3(0.0));
 		}
 		ambient_light = gi_diffuse_irr * albedo * (half(1.0) - metallic);
+#endif
 
 		// Resolve local coverage before fetching sky radiance.
-		bool has_base_spec = (specular > half(0.0) || metallic > half(0.0));
-#ifdef TILE_EXTENDED_SHADING
+#if defined(TILE_EXTENDED_SHADING) && !defined(TILE_PASS_SHARP_REFL)
 		bool has_coat_spec = (has_clearcoat && shading_model == ANGE_SHADING_CLEARCOAT && g1.b > half(0.001));
 #else
 		const bool has_coat_spec = false;
@@ -1203,7 +1266,7 @@ void main() {
 		uint count = 0u;
 		half ndotv = ndotv_px;
 		half material_visibility = use_specular_occlusion ? mat_ao : half(1.0);
-		if (has_base_spec || has_coat_spec) {
+		if (eval_base_spec || has_coat_spec) {
 			raw_ref_vec = reflect(-V, N);
 			if ((tile_view_features & TILE_WORLD_REFLECTIONS) != 0u || use_specular_occlusion) {
 				world_ref_vec = ange_inv_view_dir_h(raw_ref_vec);
@@ -1211,7 +1274,7 @@ void main() {
 			count = sc_reflection_probes(min(tile_lighting.probe_count, 8u));
 		}
 
-		if (has_base_spec) {
+		if (eval_base_spec) {
 			hvec3 ref_vec = normalize(mix(raw_ref_vec, N, roughness * roughness));
 			half horizon = min(half(1.0) + dot(ref_vec, N), half(1.0));
 			half horizon2 = horizon * horizon;
@@ -1272,7 +1335,7 @@ void main() {
 			indirect_specular_light = combined_spec_env * (single_ibl_brdf + multi_ibl_boost);
 		}
 
-#ifdef TILE_EXTENDED_SHADING
+#if defined(TILE_EXTENDED_SHADING) && !defined(TILE_PASS_SHARP_REFL)
 		// Clearcoat IBL top layer:
 		if (has_clearcoat && shading_model == ANGE_SHADING_CLEARCOAT && g1.b > half(0.001)) {
 			half cc_f = mix(half(0.04), half(1.0), ange_schlick5_h(ndotv)) * g1.b;
@@ -1316,14 +1379,18 @@ void main() {
 #endif
 	}
 
+#ifndef TILE_PASS_SHARP_REFL
 	// Direct-light AO (preserves self-occlusion inside deep tree canopies & rock crevices!):
 	half direct_ao = mix(half(1.0), combined_ao, ao_light_affect);
 	vec3 lit_radiance = vec3(ambient_light + direct_lit * direct_ao + indirect_specular_light);
+	vec3 out_rgb = lit_radiance / float(sc_luminance_multiplier());
+#endif
 
 	// 4. Unified Single-Pass Height Fog & Aerial Perspective Transport:
-	vec3 out_rgb = lit_radiance / float(sc_luminance_multiplier());
 	float fog_alpha = 1.0;
 	if ((flags & ANGE_GBUF_FLAG_FOG_DISABLED) == 0u) {
+		vec4 legacy_fog = vec4(0.0);
+		bool use_native_hfog = false;
 #ifdef TILE_NATIVE_FOG
 		// Keep only the half-precision V live across lighting.
 		vec3 fog_seg = vertex - view_origin;
@@ -1332,14 +1399,17 @@ void main() {
 		float view_ray_len = view_ray_len2 * view_ray_inv;
 		vec3 view_ray_dir = fog_seg * view_ray_inv;
 		vec4 native_hfog = vec4(0.0, 0.0, 0.0, 1.0);
-		bool use_native_hfog = false;
-		vec4 legacy_fog = vec4(0.0);
 
 		if ((tile_view_features & TILE_NATIVE_HEIGHT_FOG) != 0u && scene_data.height_fog.options.z > 0.0) {
 			use_native_hfog = true;
+#ifdef TILE_PASS_SHARP_REFL
+			// Match the near-unity cutoff in the full fog integration for both projections.
+			native_hfog.a = native_height_fog_process(vertex).a;
+#else
 			native_hfog = scene_data.height_fog_view.x > 0.0
 					? native_height_fog_process(vertex)
 					: native_height_fog_process_ray(view_origin, view_ray_dir, view_ray_len);
+#endif
 		} else if (!sc_disable_fog() && bool(scene_data.flags & SCENE_DATA_FLAGS_USE_FOG)) {
 			legacy_fog = ange_legacy_fog_process(vertex);
 		}
@@ -1359,35 +1429,36 @@ void main() {
 		}
 
 		if (use_native_hfog) {
+			float air_debug = scene_data.aerial_perspective.z > 0.0 ? scene_data.aerial_perspective.z : scene_data.height_fog.options.y;
+			fog_alpha = (air_debug == 1.0 || air_debug == 2.0) ? 0.0 : native_hfog.a;
+#ifndef TILE_PASS_SHARP_REFL
 			vec3 fog_rgb = working_acescg ? max(SCENE_REC709_TO_AP1 * native_hfog.rgb, vec3(0.0)) : native_hfog.rgb;
 			vec3 fog_L = fog_rgb * scene_data.emissive_exposure_normalization / float(sc_luminance_multiplier());
-			fog_alpha = native_hfog.a;
 			out_rgb = out_rgb * fog_alpha + fog_L;
-			float air_debug = scene_data.aerial_perspective.z > 0.0 ? scene_data.aerial_perspective.z : scene_data.height_fog.options.y;
 			if (air_debug == 1.0) {
-				fog_alpha = 0.0;
 				out_rgb = vec3(native_hfog.a) / float(sc_luminance_multiplier());
 			} else if (air_debug == 2.0) {
-				fog_alpha = 0.0;
 				out_rgb = fog_rgb / float(sc_luminance_multiplier());
 			}
-		} else if (legacy_fog.a > 0.0) {
-			fog_alpha = 1.0 - legacy_fog.a;
-			vec3 fog_rgb = working_acescg ? max(SCENE_REC709_TO_AP1 * legacy_fog.rgb, vec3(0.0)) : legacy_fog.rgb;
-			out_rgb = (lit_radiance * fog_alpha + fog_rgb * legacy_fog.a) / float(sc_luminance_multiplier());
+#endif
 		}
 #else
 		if (!sc_disable_fog() && bool(scene_data.flags & SCENE_DATA_FLAGS_USE_FOG)) {
-			vec4 legacy_fog = ange_legacy_fog_process(vertex);
-			if (legacy_fog.a > 0.0) {
-				fog_alpha = 1.0 - legacy_fog.a;
-				vec3 fog_rgb = working_acescg ? max(SCENE_REC709_TO_AP1 * legacy_fog.rgb, vec3(0.0)) : legacy_fog.rgb;
-				out_rgb = (lit_radiance * fog_alpha + fog_rgb * legacy_fog.a) / float(sc_luminance_multiplier());
-			}
+			legacy_fog = ange_legacy_fog_process(vertex);
 		}
 #endif
+		if (!use_native_hfog && legacy_fog.a > 0.0) {
+			fog_alpha = 1.0 - legacy_fog.a;
+#ifndef TILE_PASS_SHARP_REFL
+			vec3 fog_rgb = working_acescg ? max(SCENE_REC709_TO_AP1 * legacy_fog.rgb, vec3(0.0)) : legacy_fog.rgb;
+			out_rgb = (lit_radiance * fog_alpha + fog_rgb * legacy_fog.a) / float(sc_luminance_multiplier());
+#endif
+		}
 	}
 
+#ifdef TILE_PASS_SHARP_REFL
+	vec3 out_rgb = (vec3(indirect_specular_light) / float(sc_luminance_multiplier())) * fog_alpha;
+#endif
 #ifdef EXPORT_NORMAL_ROUGHNESS
 	compact_normal = ange_compact_normal(world_normal, roughness, flags);
 #endif

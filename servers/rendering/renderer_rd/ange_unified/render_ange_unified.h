@@ -138,7 +138,9 @@ private:
 		TILE_SHADER_BASE_FIRST = 1u << 6,
 		TILE_SHADER_LOCAL_FIRST = TILE_SHADER_BASE_FIRST + 16,
 		TILE_SHADER_LOCAL_MRT_FIRST = TILE_SHADER_LOCAL_FIRST + 4,
-		TILE_SHADER_VARIANT_MAX = TILE_SHADER_LOCAL_MRT_FIRST + 4,
+		TILE_SHADER_SHARP_FIRST = TILE_SHADER_LOCAL_MRT_FIRST + 4,
+		TILE_SHADER_SHARP_MRT_FIRST = TILE_SHADER_SHARP_FIRST + 4,
+		TILE_SHADER_VARIANT_MAX = TILE_SHADER_SHARP_MRT_FIRST + 4,
 	};
 
 	// Pack only the features compiled into each single-view draw.
@@ -152,6 +154,11 @@ private:
 		return first + (p_features & TILE_SHADER_AREA_LIGHTS) + ((p_features & TILE_SHADER_EXTENDED_SHADING) ? 2u : 0u);
 	}
 
+	static uint32_t _tile_sharp_variant(uint32_t p_features, bool p_has_compact_attachment) {
+		const uint32_t first = p_has_compact_attachment ? TILE_SHADER_SHARP_MRT_FIRST : TILE_SHADER_SHARP_FIRST;
+		return first + ((p_features & TILE_SHADER_NATIVE_FOG) ? 1u : 0u) + ((p_features & TILE_SHADER_EXTENDED_SHADING) ? 2u : 0u);
+	}
+
 	struct TilePipelineKey {
 		RD::FramebufferFormatID fb_format = 0;
 		uint32_t subpass = 1;
@@ -161,12 +168,13 @@ private:
 		uint32_t spec_packed_1 = 0;
 		float spec_packed_2 = 1.0f;
 		bool has_compact_attachment = false;
+		bool preserve_alpha = false;
 
 		bool operator==(const TilePipelineKey &p_other) const {
 			return fb_format == p_other.fb_format && subpass == p_other.subpass && variant == p_other.variant &&
 					view_features == p_other.view_features && spec_packed_0 == p_other.spec_packed_0 &&
 					spec_packed_1 == p_other.spec_packed_1 && spec_packed_2 == p_other.spec_packed_2 &&
-					has_compact_attachment == p_other.has_compact_attachment;
+					has_compact_attachment == p_other.has_compact_attachment && preserve_alpha == p_other.preserve_alpha;
 		}
 
 		static uint32_t hash(const TilePipelineKey &p_key) {
@@ -178,6 +186,7 @@ private:
 			h = hash_murmur3_one_32(p_key.spec_packed_1, h);
 			h = hash_murmur3_one_float(p_key.spec_packed_2, h);
 			h = hash_murmur3_one_32(p_key.has_compact_attachment, h);
+			h = hash_murmur3_one_32(p_key.preserve_alpha, h);
 			return hash_fmix32(h);
 		}
 	};
