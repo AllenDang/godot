@@ -72,6 +72,7 @@ void SceneShaderAngeUnified::ShaderData::set_code(const String &p_code) {
 	wireframe = false;
 
 	single_layer_water = false;
+	can_cull_water_lights = false;
 	water_early_z = false;
 	unshaded = false;
 	uses_vertex = false;
@@ -239,6 +240,10 @@ void SceneShaderAngeUnified::ShaderData::set_code(const String &p_code) {
 	uses_depth_texture = gen_code.uses_depth_texture;
 	uses_normal_texture = gen_code.uses_normal_roughness_texture;
 	uses_custom_light = gen_code.code.has("light") && !gen_code.code["light"].is_empty();
+	// Custom light() can ignore attenuation. LIGHT_VERTEX and vertex lighting
+	// also bypass the fragment's ordinary world-space light bounds.
+	can_cull_water_lights = single_layer_water && !uses_custom_light && !uses_toon_or_vertex_shading && !uses_shadow_to_opacity &&
+			!uses_camera_dependent_vertex() && !uses_point_size && !gen_code.defines.has("#define LIGHT_VERTEX_USED\n");
 
 	uses_normal |= uses_normal_map | uses_bent_normal_map | uses_anisotropy;
 	uses_tangent |= uses_normal_map | uses_bent_normal_map | uses_anisotropy;
@@ -294,6 +299,9 @@ bool SceneShaderAngeUnified::ShaderData::is_animated() const {
 }
 
 bool SceneShaderAngeUnified::ShaderData::casts_shadows() const {
+	if (version.is_null()) {
+		return true; // Failed shaders use the default opaque surface.
+	}
 	bool has_read_screen_alpha = uses_screen_texture || uses_depth_texture || uses_normal_texture;
 	bool has_base_alpha = (uses_alpha && !is_cutout_or_a2c()) || has_read_screen_alpha;
 	bool has_alpha = has_base_alpha || uses_blend_alpha;

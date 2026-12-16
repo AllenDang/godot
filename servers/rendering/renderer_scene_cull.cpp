@@ -995,6 +995,52 @@ void RendererSceneCull::instance_geometry_set_transparency(RID p_instance, float
 	}
 }
 
+static bool _instance_affects_gi(const RendererSceneCull::Instance *p_instance) {
+	if (!p_instance->scenario || !p_instance->visible) {
+		return false;
+	}
+	const RSE::InstanceType type = p_instance->base_type;
+	if (!((1u << type) & RSE::INSTANCE_GEOMETRY_MASK)) {
+		return type == RSE::INSTANCE_LIGHT || type == RSE::INSTANCE_REFLECTION_PROBE || type == RSE::INSTANCE_VOXEL_GI;
+	}
+
+	if (p_instance->material_overlay.is_valid() && RSG::material_storage->material_affects_gi(p_instance->material_overlay)) {
+		return true;
+	}
+	if (p_instance->material_override.is_valid()) {
+		return RSG::material_storage->material_affects_gi(p_instance->material_override);
+	}
+
+	// Match the surface selection in _geometry_instance_update, including opaque particle draw passes.
+	auto mesh_affects_gi = [&](RID p_mesh) {
+		if (p_mesh.is_null()) {
+			return true;
+		}
+		const int count = RSG::mesh_storage->mesh_get_surface_count(p_mesh);
+		for (int i = 0; i < count; i++) {
+			RID material = type == RSE::INSTANCE_MESH && i < p_instance->materials.size() ? p_instance->materials[i] : RID();
+			if (material.is_null()) {
+				material = RSG::mesh_storage->mesh_surface_get_material(p_mesh, i);
+			}
+			if (material.is_null() || RSG::material_storage->material_affects_gi(material)) {
+				return true;
+			}
+		}
+		return count <= 0;
+	};
+	if (type == RSE::INSTANCE_PARTICLES) {
+		const int passes = RSG::particles_storage->particles_get_draw_passes(p_instance->base);
+		for (int i = 0; i < passes; i++) {
+			RID mesh = RSG::particles_storage->particles_get_draw_pass_mesh(p_instance->base, i);
+			if (mesh.is_valid() && mesh_affects_gi(mesh)) {
+				return true;
+			}
+		}
+		return false;
+	}
+	return mesh_affects_gi(type == RSE::INSTANCE_MULTIMESH ? RSG::mesh_storage->multimesh_get_mesh(p_instance->base) : p_instance->base);
+}
+
 void RendererSceneCull::instance_set_transform(RID p_instance, const Transform3D &p_transform) {
 	Instance *instance = instance_owner.get_or_null(p_instance);
 	ERR_FAIL_NULL(instance);
@@ -1012,7 +1058,7 @@ void RendererSceneCull::instance_set_transform(RID p_instance, const Transform3D
 
 #endif
 	instance->transform = p_transform;
-	if (instance->scenario != nullptr && ((1u << instance->base_type) & (RSE::INSTANCE_GEOMETRY_MASK | (1u << RSE::INSTANCE_LIGHT)))) {
+	if (_instance_affects_gi(instance)) {
 		RendererUtilities::bump_gi_scene_mutation_epoch();
 	}
 	_instance_queue_update(instance, true);
@@ -1403,6 +1449,11 @@ void RendererSceneCull::instance_geometry_set_material_overlay(RID p_instance, R
 	Instance *instance = instance_owner.get_or_null(p_instance);
 	ERR_FAIL_NULL(instance);
 
+	if (instance->scenario && instance->visible && instance->material_overlay != p_material &&
+			((instance->material_overlay.is_valid() && RSG::material_storage->material_affects_gi(instance->material_overlay)) ||
+					(p_material.is_valid() && RSG::material_storage->material_affects_gi(p_material)))) {
+		RendererUtilities::bump_gi_scene_mutation_epoch();
+	}
 	instance->material_overlay = p_material;
 	_instance_queue_update(instance, false, true);
 
@@ -1603,7 +1654,7 @@ void RendererSceneCull::instance_geometry_set_shader_parameter(RID p_instance, c
 	Instance *instance = instance_owner.get_or_null(p_instance);
 	ERR_FAIL_NULL(instance);
 
-	if (instance->instance_uniforms.get(p_parameter) != p_value) {
+	if (instance->instance_uniforms.get(p_parameter) != p_value && _instance_affects_gi(instance)) {
 		RendererUtilities::bump_gi_scene_mutation_epoch();
 	}
 	instance->instance_uniforms.set(instance->self, p_parameter, p_value);

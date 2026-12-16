@@ -682,7 +682,7 @@ void main() {
 									}
 								}
 								float shadow = 1.0;
-								if ((flags & ANGE_GBUF_FLAG_SHADOWS_DISABLED) == 0u && omni_lights.data[idx].shadow_opacity > 0.001) {
+								if ((tile_view_features & TILE_PUNCTUAL_SHADOWS) != 0u && (flags & ANGE_GBUF_FLAG_SHADOWS_DISABLED) == 0u && omni_lights.data[idx].shadow_opacity > 0.001) {
 									vec2 texel_sz = scene_data.shadow_atlas_pixel_size;
 									vec4 uv_rect = omni_lights.data[idx].atlas_rect;
 									uv_rect.xy += texel_sz;
@@ -754,7 +754,7 @@ void main() {
 							att *= 1.0 - pow(srim, spot_lights.data[idx].cone_attenuation);
 							if (att > 1e-4) {
 								float shadow = 1.0;
-								if ((flags & ANGE_GBUF_FLAG_SHADOWS_DISABLED) == 0u && spot_lights.data[idx].shadow_opacity > 0.001) {
+								if ((tile_view_features & TILE_PUNCTUAL_SHADOWS) != 0u && (flags & ANGE_GBUF_FLAG_SHADOWS_DISABLED) == 0u && spot_lights.data[idx].shadow_opacity > 0.001) {
 									vec3 nbias = geo_N * dist * spot_lights.data[idx].shadow_normal_bias * (1.0 - abs(dot(geo_N, ldir)));
 									vec4 splane = spot_lights.data[idx].shadow_matrix * vec4(vertex + nbias, 1.0);
 									splane.z += spot_lights.data[idx].shadow_bias;

@@ -311,6 +311,8 @@ private:
 	MaterialDataRequestFunction material_data_request_func[SHADER_TYPE_MAX];
 	mutable RID_Owner<Material, true> material_owner;
 	Material *get_material(RID p_rid) { return material_owner.get_or_null(p_rid); }
+	static bool _shader_affects_gi(const Shader *p_shader);
+	bool _material_affects_gi(const Material *p_material) const;
 
 	SelfList<Material>::List material_update_list;
 	Mutex material_update_list_mutex;
@@ -503,6 +505,7 @@ public:
 
 	virtual bool material_is_animated(RID p_material) override;
 	virtual bool material_casts_shadows(RID p_material) override;
+	virtual bool material_affects_gi(RID p_material) const override;
 	virtual RSE::CullMode material_get_cull_mode(RID p_material) const override;
 
 	virtual void material_get_instance_shader_parameters(RID p_material, List<InstanceShaderParam> *r_parameters) override;

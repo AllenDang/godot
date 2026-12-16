@@ -502,7 +502,8 @@ const uint TILE_CAMERA_WATER = 1u << 18;
 const uint TILE_WATER_RECEIVER = 1u << 19;
 const uint TILE_WATER_WAVE_FIELD = 1u << 20;
 const uint TILE_WATER_CAUSTIC_CHROMA = 1u << 21;
-layout(constant_id = 4) const uint tile_view_features = 0x3FFE2Fu;
+const uint TILE_PUNCTUAL_SHADOWS = 1u << 22;
+layout(constant_id = 4) const uint tile_view_features = 0x7FFE2Fu;
 
 bool ange_lighting_disabled(uint mask) {
 	return ((tile_view_features & TILE_NO_DEBUG_DISABLED) == 0u) && ((uint(ange_unified.gi_cascade_scroll_offset[0].z) & mask) == mask);
@@ -559,10 +560,11 @@ const uint FWD_WATER_CAUSTIC_CHROMA = 1u << 17;
 const uint FWD_WATER_REFRACTION_CHROMA = 1u << 18;
 const uint FWD_WATER_HIGH_TIER = 1u << 19;
 const uint FWD_WATER_WET = 1u << 20;
+const uint FWD_PUNCTUAL_SHADOWS = 1u << 21;
 #ifndef UBERSHADER
-layout(constant_id = 4) const uint forward_view_features = 0x1FFF7Fu;
+layout(constant_id = 4) const uint forward_view_features = 0x3FFF7Fu;
 #else
-const uint forward_view_features = 0x1FFF7Fu;
+const uint forward_view_features = 0x3FFF7Fu;
 #endif
 
 bool ange_fwd_feature(uint bit) {

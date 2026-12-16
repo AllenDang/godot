@@ -2211,6 +2211,8 @@ void MaterialStorage::shader_set_code(RID p_shader, const String &p_code) {
 
 	MutexLock lock(*shader->mutex);
 
+	const bool was_spatial = shader->type == SHADER_TYPE_3D;
+	const bool affected_gi = !shader->owners.is_empty() && _shader_affects_gi(shader);
 	shader->code = p_code;
 	String mode_string = ShaderLanguage::get_shader_type(p_code);
 
@@ -2279,6 +2281,10 @@ void MaterialStorage::shader_set_code(RID p_shader, const String &p_code) {
 		shader->data->set_code(p_code);
 	}
 
+	// Recompiling in place can move existing surfaces into or out of the opaque pass.
+	if (!shader->owners.is_empty() && (affected_gi || _shader_affects_gi(shader) || was_spatial != (shader->type == SHADER_TYPE_3D))) {
+		RendererUtilities::bump_gi_scene_mutation_epoch();
+	}
 	for (Material *E : shader->owners) {
 		Material *material = E;
 		material->dependency.changed_notify(Dependency::DEPENDENCY_CHANGED_MATERIAL);
@@ -2478,14 +2484,42 @@ void MaterialStorage::material_free(RID p_rid) {
 	material_owner.free(p_rid);
 }
 
+bool MaterialStorage::_shader_affects_gi(const Shader *p_shader) {
+	// The opaque capture passes include cutouts and unshaded emitters. The shader's
+	// shadow predicate also conservatively includes alpha depth prepasses.
+	return !p_shader || p_shader->type == SHADER_TYPE_SKY || p_shader->type == SHADER_TYPE_MAX ||
+			(p_shader->type == SHADER_TYPE_3D && (!p_shader->data || p_shader->data->casts_shadows()));
+}
+
+bool MaterialStorage::_material_affects_gi(const Material *p_material) const {
+	for (int depth = 0; depth < 8; depth++) {
+		if (!p_material || _shader_affects_gi(p_material->shader)) {
+			return true;
+		}
+		if (p_material->next_pass.is_null()) {
+			return false;
+		}
+		p_material = material_owner.get_or_null(p_material->next_pass);
+	}
+	return true; // Cyclic or unusually long pass chain.
+}
+
+bool MaterialStorage::material_affects_gi(RID p_material) const {
+	const Material *material = material_owner.get_or_null(p_material);
+	// A missing or incompatible surface material falls back to the default opaque material.
+	return !material || material->shader_type != SHADER_TYPE_3D || !material->data || _material_affects_gi(material);
+}
+
 void MaterialStorage::material_set_shader(RID p_material, RID p_shader) {
 	Material *material = material_owner.get_or_null(p_material);
 	ERR_FAIL_NULL(material);
 
 	Shader *next_shader = p_shader.is_valid() ? shader_owner.get_or_null(p_shader) : nullptr;
+	// Switching between spatial and missing/incompatible shaders changes the opaque fallback.
+	const bool was_spatial = material->shader_type == SHADER_TYPE_3D;
+	const bool is_spatial = next_shader && next_shader->type == SHADER_TYPE_3D;
 	if (material->shader != next_shader &&
-			((material->shader && (material->shader->type == SHADER_TYPE_3D || material->shader->type == SHADER_TYPE_SKY)) ||
-					(next_shader && (next_shader->type == SHADER_TYPE_3D || next_shader->type == SHADER_TYPE_SKY)))) {
+			(was_spatial != is_spatial || (material->shader && _shader_affects_gi(material->shader)) || (next_shader && _shader_affects_gi(next_shader)))) {
 		RendererUtilities::bump_gi_scene_mutation_epoch();
 	}
 
@@ -2557,7 +2591,7 @@ void MaterialStorage::material_set_param(RID p_material, const StringName &p_par
 		changed = (existing == nullptr) || (*existing != p_value);
 		material->params[p_param] = p_value;
 	}
-	if (changed && (!material->shader || material->shader->type == SHADER_TYPE_3D || material->shader->type == SHADER_TYPE_SKY)) {
+	if (changed && _material_affects_gi(material)) {
 		RendererUtilities::bump_gi_scene_mutation_epoch();
 	}
 
@@ -2587,10 +2621,11 @@ void MaterialStorage::material_set_next_pass(RID p_material, RID p_next_material
 		return;
 	}
 
-	material->next_pass = p_next_material;
-	if (!material->shader || material->shader->type == SHADER_TYPE_3D || material->shader->type == SHADER_TYPE_SKY) {
+	if ((material->next_pass.is_valid() && _material_affects_gi(get_material(material->next_pass))) ||
+			(p_next_material.is_valid() && _material_affects_gi(get_material(p_next_material)))) {
 		RendererUtilities::bump_gi_scene_mutation_epoch();
 	}
+	material->next_pass = p_next_material;
 	if (material->data) {
 		material->data->set_next_pass(p_next_material);
 	}
@@ -2601,7 +2636,7 @@ void MaterialStorage::material_set_next_pass(RID p_material, RID p_next_material
 void MaterialStorage::material_set_render_priority(RID p_material, int priority) {
 	Material *material = material_owner.get_or_null(p_material);
 	ERR_FAIL_NULL(material);
-	if (material->priority != priority && (!material->shader || material->shader->type == SHADER_TYPE_3D || material->shader->type == SHADER_TYPE_SKY)) {
+	if (material->priority != priority && _material_affects_gi(material)) {
 		RendererUtilities::bump_gi_scene_mutation_epoch();
 	}
 	material->priority = priority;

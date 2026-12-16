@@ -130,6 +130,7 @@ public:
 		FWD_WATER_REFRACTION_CHROMA = 1u << 18,
 		FWD_WATER_HIGH_TIER = 1u << 19,
 		FWD_WATER_WET = 1u << 20,
+		FWD_PUNCTUAL_SHADOWS = 1u << 21,
 	};
 
 	struct ShaderSpecialization {
@@ -306,6 +307,7 @@ public:
 		String code;
 
 		bool single_layer_water = false;
+		bool can_cull_water_lights = false;
 		bool water_early_z = false;
 		DepthDraw depth_draw = DEPTH_DRAW_OPAQUE;
 		DepthTest depth_test = DEPTH_TEST_ENABLED;

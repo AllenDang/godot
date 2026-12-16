@@ -86,12 +86,12 @@ void RenderAngeUnified::ForwardIDStorageUnified::map_forward_id(RendererRD::Forw
 	forward_id_allocators[p_type].last_pass[p_id] = p_last_pass;
 }
 
-void RenderAngeUnified::fill_push_constant_instance_indices(SceneState::InstanceData *p_instance_data, const GeometryInstanceAngeUnified *p_instance, uint64_t p_current_frame, bool p_gbuffer_only) {
+bool RenderAngeUnified::fill_push_constant_instance_indices(SceneState::InstanceData *p_instance_data, const GeometryInstanceAngeUnified *p_instance, uint64_t p_current_frame, bool p_gbuffer_only) {
 	auto pack_ids = [&](RendererRD::ForwardIDType p_type, const RendererRD::ForwardID *p_ids, uint32_t p_count, uint32_t *r_out) {
 		if (p_count == 0) {
 			r_out[0] = 0xFFFFFFFFu;
 			r_out[1] = 0xFFFFFFFFu;
-			return;
+			return false;
 		}
 		uint32_t packed[2] = { 0xFFFFFFFFu, 0xFFFFFFFFu };
 		uint32_t idx = 0;
@@ -110,6 +110,7 @@ void RenderAngeUnified::fill_push_constant_instance_indices(SceneState::Instance
 		}
 		r_out[0] = packed[0];
 		r_out[1] = packed[1];
+		return idx != 0;
 	};
 
 	pack_ids(RendererRD::FORWARD_ID_TYPE_DECAL, p_instance->decals, p_instance->decals_count, p_instance_data->decals);
@@ -123,12 +124,12 @@ void RenderAngeUnified::fill_push_constant_instance_indices(SceneState::Instance
 		p_instance_data->area_lights[1] = 0xFFFFFFFFu;
 		p_instance_data->reflection_probes[0] = 0xFFFFFFFFu;
 		p_instance_data->reflection_probes[1] = 0xFFFFFFFFu;
-		return;
+		return false;
 	}
 
-	pack_ids(RendererRD::FORWARD_ID_TYPE_OMNI_LIGHT, p_instance->omni_lights, p_instance->omni_light_count, p_instance_data->omni_lights);
-	pack_ids(RendererRD::FORWARD_ID_TYPE_SPOT_LIGHT, p_instance->spot_lights, p_instance->spot_light_count, p_instance_data->spot_lights);
-	pack_ids(RendererRD::FORWARD_ID_TYPE_AREA_LIGHT, p_instance->area_lights, p_instance->area_light_count, p_instance_data->area_lights);
+	bool has_local_lights = pack_ids(RendererRD::FORWARD_ID_TYPE_OMNI_LIGHT, p_instance->omni_lights, p_instance->omni_light_count, p_instance_data->omni_lights);
+	has_local_lights |= pack_ids(RendererRD::FORWARD_ID_TYPE_SPOT_LIGHT, p_instance->spot_lights, p_instance->spot_light_count, p_instance_data->spot_lights);
+	has_local_lights |= pack_ids(RendererRD::FORWARD_ID_TYPE_AREA_LIGHT, p_instance->area_lights, p_instance->area_light_count, p_instance_data->area_lights);
 
 	uint32_t rprobes[2] = { 0xFFFFFFFFu, 0xFFFFFFFFu };
 	if (p_instance->reflection_probe_count > 0) {
@@ -152,6 +153,7 @@ void RenderAngeUnified::fill_push_constant_instance_indices(SceneState::Instance
 	}
 	p_instance_data->reflection_probes[0] = rprobes[0];
 	p_instance_data->reflection_probes[1] = rprobes[1];
+	return has_local_lights;
 }
 
 /* RenderBufferDataAngeUnified */
@@ -1694,7 +1696,10 @@ RenderAngeUnified::TileLightFeatures RenderAngeUnified::_build_unified_lighting_
 	Color sun_illuminance(0, 0, 0, 1);
 
 	TileLightFeatures lights;
+	zbin_view = view_inv_xform;
 	scratch_zbin_entries.clear();
+	Plane sides[4];
+	bool have_sides = false;
 	for (uint32_t i = 0; i < p_render_data->lights->size(); i++) {
 		RID li = (*p_render_data->lights)[i];
 		RID base = light_storage->light_instance_get_base_light(li);
@@ -1703,6 +1708,7 @@ RenderAngeUnified::TileLightFeatures RenderAngeUnified::_build_unified_lighting_
 		if (ltype == RSE::LIGHT_DIRECTIONAL) {
 			if (light_storage->light_directional_get_sky_mode(base) != RSE::LIGHT_DIRECTIONAL_SKY_MODE_SKY_ONLY) {
 				if (light_storage->light_get_param(base, RSE::LIGHT_PARAM_SIZE) > 0.0f) {
+					lights.directional_size = true;
 					lights.has_light_size = true;
 				}
 				if (primary_sun_instance.is_null()) {
@@ -1747,6 +1753,12 @@ RenderAngeUnified::TileLightFeatures RenderAngeUnified::_build_unified_lighting_
 		if ((uint32_t)fid >= alloc.last_pass.size() || alloc.last_pass[fid] != frame) {
 			continue;
 		}
+		// Forward draws also use paired lights outside the grid. Atlas availability
+		// and distance fade can only reduce the uploaded shadow opacity.
+		if (!lights.punctual_shadows && quality.local_shadows && ltype != RSE::LIGHT_AREA &&
+				light_storage->light_has_shadow(base) && light_storage->light_get_param(base, RSE::LIGHT_PARAM_SHADOW_OPACITY) > 0.001f) {
+			lights.punctual_shadows = true;
+		}
 		uint32_t buf_idx = alloc.map[fid];
 		Transform3D lxform = light_storage->light_instance_get_base_transform(li);
 		Vector3 vpos = view_inv_xform.xform(lxform.origin);
@@ -1758,12 +1770,32 @@ RenderAngeUnified::TileLightFeatures RenderAngeUnified::_build_unified_lighting_
 
 		ZBinLightGrid::LightEntry entry;
 		entry.packed_type_and_index = (type_code << 30u) | (buf_idx & 0x3FFFFFFFu);
+		entry.cull_mask = light_storage->light_instance_get_cull_mask(li);
 		entry.view_pos = vpos;
 		entry.radius = rad;
 		entry.min_view_z = MAX(0.01f, vz - rad);
 		entry.max_view_z = vz + rad;
 		scratch_zbin_entries.push_back(entry);
 		lights.types |= 1u << type_code;
+		// Scene culling tests AABBs and allows ignore_all_culling. Refine the tile
+		// specialization with the jittered frustum, retaining grid order and the
+		// original 128-light selection for custom water shaders.
+		if (ltype == RSE::LIGHT_AREA || p_render_data->scene_data->view_count > 1) {
+			lights.visible_types |= 1u << type_code;
+		} else if (!(lights.visible_types & (1u << type_code))) {
+			if (!have_sides) {
+				const Projection projection = p_render_data->scene_data->get_cam_projection();
+				for (int j = 0; j < 4; j++) {
+					sides[j] = projection.get_projection_plane(Projection::Planes(Projection::PLANE_LEFT + j));
+				}
+				have_sides = true;
+			}
+			const real_t padded_radius = rad + CMP_EPSILON * MAX(real_t(1), vpos.length());
+			if (sides[0].distance_to(vpos) <= padded_radius && sides[1].distance_to(vpos) <= padded_radius &&
+					sides[2].distance_to(vpos) <= padded_radius && sides[3].distance_to(vpos) <= padded_radius) {
+				lights.visible_types |= 1u << type_code;
+			}
+		}
 		if (light_storage->light_get_param(base, RSE::LIGHT_PARAM_SIZE) > 0.0f) {
 			lights.has_light_size = true;
 		}
@@ -2332,6 +2364,7 @@ void RenderAngeUnified::_render_scene(RenderDataRD *p_render_data, const Color &
 	auto &alpha_elements = render_list[RENDER_LIST_ALPHA].elements;
 	uint32_t water_count = 0;
 	bool has_early_water = false;
+	bool has_shaded_water = false;
 	bool water_pyramid = false;
 	bool lake_found = false, lake_conflict = false;
 	float lake_y = 0.0f;
@@ -2346,6 +2379,7 @@ void RenderAngeUnified::_render_scene(RenderDataRD *p_render_data, const Color &
 			if (!surface->shader->single_layer_water) continue;
 			has_water = true;
 			has_early_water |= surface->shader->water_early_z;
+			has_shaded_water |= surface->owner->instance_count != 0 && !surface->shader->unshaded;
 			if (surface->material->lake_ppr) {
 				const AABB local = RendererRD::MeshStorage::get_singleton()->mesh_surface_get_aabb(surface->surface);
 				const AABB bounds = surface->owner->transform.xform(local);
@@ -2461,6 +2495,10 @@ void RenderAngeUnified::_render_scene(RenderDataRD *p_render_data, const Color &
 
 	uint32_t base_forward_features = 0u;
 	{
+		// Probe captures bypass the grid builder, but can still render paired shadows.
+		if (tile_lights.punctual_shadows || (using_shadows && quality.local_shadows && (is_reflection_probe || rb_data.is_null()))) {
+			base_forward_features |= SceneShaderAngeUnified::FWD_PUNCTUAL_SHADOWS;
+		}
 		const uint32_t gi_disable_mask_fwd = uint32_t(active_ubo_cpu.gi_cascade_scroll_offset[0][2]);
 		if (active_ubo_cpu.water_view.extinction[3] != 0.0f || active_ubo_cpu.water_reflection_params[3] > 0.0f) {
 			base_forward_features |= SceneShaderAngeUnified::FWD_CAMERA_WATER;
@@ -2617,6 +2655,15 @@ void RenderAngeUnified::_render_scene(RenderDataRD *p_render_data, const Color &
 	};
 	RD::FramebufferFormatID fused_format = 0;
 	int fused_subpass = -1;
+	bool strictly_submerged = false;
+	if (camera_in_water && water_count && !is_multiview) {
+		const float *wl = active_ubo_cpu.water_view.waterline;
+		const float wl_min = MIN(MIN(wl[0], wl[1]), MIN(wl[2], wl[3]));
+		const float wl_max = MAX(MAX(wl[0], wl[1]), MAX(wl[2], wl[3]));
+		const float wl_margin = MAX(0.05f, 0.25f * (wl_max - wl_min));
+		const float wl_wave_pad = active_ubo_cpu.water_profile.control[0] > 0.5f ? (Math::abs(active_ubo_cpu.water_profile.control[1]) + 0.05f) : 0.0f;
+		strictly_submerged = wl_max + wl_wave_pad < -wl_margin;
+	}
 	bool wrote_underside_depth = false;
 	auto draw_transparents = [&](RD::DrawListID p_list, RD::FramebufferFormatID p_format, uint32_t p_subpass, bool p_refresh_back_buffers = false) {
 		if (has_alpha) {
@@ -2627,7 +2674,7 @@ void RenderAngeUnified::_render_scene(RenderDataRD *p_render_data, const Color &
 			params.allow_reflection_probes = quality.local_reflections && !is_reflection_probe;
 			params.framebuffer_format = p_format;
 			params.subpass = p_subpass;
-			params.water_zbin = !is_reflection_probe;
+			params.water_zbin = is_reflection_probe ? nullptr : &tile_lights;
 			params.fused_format = fused_format;
 			params.fused_subpass = fused_subpass;
 			params.forward_features = base_forward_features;
@@ -2659,8 +2706,10 @@ void RenderAngeUnified::_render_scene(RenderDataRD *p_render_data, const Color &
 						key.water_depth = cache.produced_depth;
 						key.water_hiz = cache.depth_tex[cache.produced_slot];
 						key.water_radiance = cache.radiance_tex[cache.produced_slot];
-						key.water_reflection_resolved = water_reflection_resolved;
-						key.water_reflection_guide = water_reflection_guide;
+						if (water_reflection_resolved.is_valid()) {
+							key.water_reflection_resolved = water_reflection_resolved;
+							key.water_reflection_guide = water_reflection_guide;
+						}
 						key.water_scene_color_full = water_scene_color_full;
 					}
 					water_params.render_pass_uniform_set = _resolve_cached_render_pass_uset(key, RP_USET_MEMO_BUCKETS - 1, samplers);
@@ -2670,19 +2719,10 @@ void RenderAngeUnified::_render_scene(RenderDataRD *p_render_data, const Color &
 				if (inline_water_timing && (measure_water || RSG::utilities->capturing_timestamps)) RD::get_singleton()->capture_draw_timestamp(SNAME("> Water surface"));
 				_render_list(p_list, p_format, &water_params, 0, water_count);
 				if (camera_in_water && !is_multiview) {
-					const float *wl = active_ubo_cpu.water_view.waterline;
-					const float wl_min = MIN(MIN(wl[0], wl[1]), MIN(wl[2], wl[3]));
-					const float wl_max = MAX(MAX(wl[0], wl[1]), MAX(wl[2], wl[3]));
-					const float wl_margin = MAX(0.05f, 0.25f * (wl_max - wl_min));
-					const float wl_wave_pad = active_ubo_cpu.water_profile.control[0] > 0.5f ? (Math::abs(active_ubo_cpu.water_profile.control[1]) + 0.05f) : 0.0f;
-					// When the entire near-plane is strictly submerged, underside water overwrites
-					// above-water background with coverage == 1.0, so writing depth matches top-side water
-					// and enables next-frame Hi-Z/ShadowReceiverMask culling behind the water surface.
+					// Preserve underside depth for next-frame Hi-Z and shadow receiver culling.
 					water_params.water_underside = true;
-					water_params.water_depth_write = (wl_max + wl_wave_pad < -wl_margin);
-					if (water_params.water_depth_write) {
-						wrote_underside_depth = true;
-					}
+					water_params.water_depth_write = strictly_submerged;
+					wrote_underside_depth = strictly_submerged;
 					water_params.reverse_cull = !water_params.reverse_cull;
 					water_params.fused_subpass = -1;
 					_render_list(p_list, p_format, &water_params, 0, water_count);
@@ -2829,9 +2869,9 @@ void RenderAngeUnified::_render_scene(RenderDataRD *p_render_data, const Color &
 			tile_spec.use_light_projector = tile_lights.projector;
 			tile_spec.tile_area_shadows = tile_lights.area_shadows;
 			// One tile shader covers every light in the grid. Only the presence of each type matters.
-			tile_spec.omni_lights = SceneShaderAngeUnified::shader_count_for(tile_lights.types & 1u);
-			tile_spec.spot_lights = SceneShaderAngeUnified::shader_count_for((tile_lights.types >> 1) & 1u);
-			tile_spec.area_lights = SceneShaderAngeUnified::shader_count_for((tile_lights.types >> 2) & 1u);
+			tile_spec.omni_lights = SceneShaderAngeUnified::shader_count_for(tile_lights.visible_types & 1u);
+			tile_spec.spot_lights = SceneShaderAngeUnified::shader_count_for((tile_lights.visible_types >> 1) & 1u);
+			tile_spec.area_lights = SceneShaderAngeUnified::shader_count_for((tile_lights.visible_types >> 2) & 1u);
 
 			TilePipelineKey tkey;
 			tkey.fb_format = main_fb_fmt;
@@ -2855,6 +2895,9 @@ void RenderAngeUnified::_render_scene(RenderDataRD *p_render_data, const Color &
 			}
 			if (light_storage->has_directional_shadows(p_render_data->directional_light_count)) {
 				tkey.view_features |= TILE_DIRECTIONAL_SHADOWS;
+			}
+			if (tile_lights.punctual_shadows && (tile_spec.omni_lights || tile_spec.spot_lights)) {
+				tkey.view_features |= TILE_PUNCTUAL_SHADOWS;
 			}
 			if (tile_lights.area_texture) {
 				tkey.view_features |= TILE_AREA_TEXTURE;
@@ -3104,6 +3147,11 @@ void RenderAngeUnified::_render_scene(RenderDataRD *p_render_data, const Color &
 		RENDER_TIMESTAMP("Water HiZ Pyramid");
 		hybrid_gi.produce_water_pyramid(rb, rb_data->screen_history, quality, p_render_data->scene_data->get_cam_projection(),
 				p_render_data->scene_data->cam_transform, saved_depth, frame, current_screen_gi.linear_depth.is_valid() && current_screen_gi.radiance.is_valid());
+	}
+	// Submersion alone cannot exclude front faces of displaced or overlapping water.
+	// Only an empty or unshaded list guarantees zero prepass coverage and zero history.
+	if (water_pyramid && (!strictly_submerged || has_shaded_water)) {
+		auto *rd = RD::get_singleton();
 		if (lake_found && lake_layers && !lake_conflict && WaterRenderContract::lake_ppr(rb_data->draw_budget.pyramid.active, quality.resolved_water_tier(), rb_data->draw_budget.budget_level)) {
 			const Transform3D &camera = p_render_data->scene_data->cam_transform;
 			Vector3 up = camera.basis[1];
@@ -3161,8 +3209,10 @@ void RenderAngeUnified::_render_scene(RenderDataRD *p_render_data, const Color &
 		water_reflection_resolved = hybrid_gi.reflect_water(refl, cache, water_scene_color_full, lake_for_trace, unified_params_ubo,
 				key.voxel_geom, key.voxel_params, current_screen_gi, rt);
 		if (rt_count) rb_data->water_budget.traced_water(rt_count);
+	}
+	if (water_pyramid) {
 		water_timestamp(SNAME("< Water opaque pyramid"));
-		rd->draw_command_end_label();
+		RD::get_singleton()->draw_command_end_label();
 	}
 	if (separate_transparents) {
 		if (has_alpha) {
@@ -3892,8 +3942,10 @@ void RenderAngeUnified::_fill_instance_data(RenderListType p_render_list, uint32
 		instance_data.instance_uniforms_ofs = uint32_t(inst->shader_uniforms_offset);
 		instance_data.set_lightmap_uv_scale(inst->lightmap_uv_scale);
 
+		RenderElementInfo &info = rl->element_info[p_offset + i];
+		info.value = uint32_t(surface->sort.sort_key1 & 0x1FF);
 		if (p_render_list != RENDER_LIST_SECONDARY) {
-			fill_push_constant_instance_indices(&instance_data, inst, frame, p_gbuffer_only);
+			info.has_local_lights = fill_push_constant_instance_indices(&instance_data, inst, frame, p_gbuffer_only);
 		} else {
 			// Shadow / depth-only / RSM secondary passes never sample local lights, decals, or reflection probes.
 			instance_data.omni_lights[0] = 0xFFFFFFFFu;
@@ -3917,8 +3969,6 @@ void RenderAngeUnified::_fill_instance_data(RenderListType p_render_list, uint32
 		instance_data.set_compressed_aabb(surface->compressed_aabb);
 		instance_data.material_feedback_index = material_feedback_index;
 		instance_data.set_uv_scale(surface->compressed_uv_scale);
-
-		rl->element_info[p_offset + i].value = uint32_t(surface->sort.sort_key1 & 0x1FF);
 	}
 
 	if (p_update_buffer && element_total > 0u) {
@@ -4205,6 +4255,40 @@ void RenderAngeUnified::_render_list_with_draw_list(RenderListParameters *p_para
 	RD::get_singleton()->draw_list_end();
 }
 
+bool RenderAngeUnified::_water_has_local_lights(const GeometryInstanceSurfaceDataCache *p_surface, const RenderListParameters *p_params) const {
+	// The paired forward list is capped and can exclude lights that the grid includes.
+	if (!p_surface->shader->can_cull_water_lights || p_params->water_underside || p_params->view_count > 1) {
+		return true;
+	}
+	if (!p_params->water_zbin->visible_types) {
+		return false;
+	}
+	// Vertex displacement, skinning and GPU instances can exceed the source mesh bounds.
+	const GeometryInstanceAngeUnified *inst = p_surface->owner;
+	const AABB &bounds = inst->transformed_aabb;
+	const bool test_bounds = !p_surface->shader->uses_vertex && inst->mesh_instance.is_null() &&
+			!(inst->flags_cache & INSTANCE_DATA_FLAG_MULTIMESH) && bounds.is_finite() && bounds.has_surface();
+	const AABB box = test_bounds ? zbin_view.xform(bounds) : AABB();
+	const Vector3 end = box.get_end();
+	const uint32_t count = MIN(scratch_zbin_entries.size(), ANGE_ZBIN_MAX_LIGHTS);
+	for (uint32_t i = 0; i < count; i++) {
+		const ZBinLightGrid::LightEntry &entry = scratch_zbin_entries[i];
+		if (!(entry.cull_mask & inst->layer_mask)) {
+			continue;
+		}
+		// Area lights use a half-precision closest point on the emitter.
+		if (!test_bounds || (entry.packed_type_and_index >> 30) == 2u) {
+			return true;
+		}
+		const Vector3 closest = entry.view_pos.clamp(box.position, end);
+		const real_t radius = entry.radius + CMP_EPSILON * MAX(real_t(1), entry.view_pos.length());
+		if (closest.distance_squared_to(entry.view_pos) <= radius * radius) {
+			return true;
+		}
+	}
+	return false;
+}
+
 template <RenderAngeUnified::PassMode p_pass_mode>
 void RenderAngeUnified::_render_list_template(RenderingDevice::DrawListID p_draw_list, RenderingDevice::FramebufferFormatID p_framebuffer_format, RenderListParameters *p_params, uint32_t p_from_element, uint32_t p_to_element) {
 	RD *rd = RD::get_singleton();
@@ -4270,11 +4354,20 @@ void RenderAngeUnified::_render_list_template(RenderingDevice::DrawListID p_draw
 		} else {
 			// Both color passes shade forward lights and reflection probes.
 			if constexpr (p_pass_mode == PASS_MODE_COLOR || p_pass_mode == PASS_MODE_COLOR_TRANSPARENT) {
-				pipeline_specialization.use_light_projector = water_zbin ? p_params->base_specialization.use_light_projector : inst->use_projector;
-				pipeline_specialization.use_light_soft_shadows = water_zbin ? p_params->base_specialization.use_light_soft_shadows : inst->use_soft_shadow;
-				pipeline_specialization.omni_lights = water_zbin ? p_params->base_specialization.omni_lights : SceneShaderAngeUnified::shader_count_for(inst->omni_light_count);
-				pipeline_specialization.spot_lights = water_zbin ? p_params->base_specialization.spot_lights : SceneShaderAngeUnified::shader_count_for(inst->spot_light_count);
-				pipeline_specialization.area_lights = water_zbin ? p_params->base_specialization.area_lights : SceneShaderAngeUnified::shader_count_for(inst->area_light_count);
+				const bool has_local_lights = water_zbin ? _water_has_local_lights(surf, p_params) : element_info.has_local_lights;
+				if (!has_local_lights) {
+					pipeline_specialization.use_light_projector = false;
+					pipeline_specialization.use_light_soft_shadows = water_zbin ? p_params->water_zbin->directional_size : inst->use_soft_shadow;
+					pipeline_specialization.omni_lights = 0;
+					pipeline_specialization.spot_lights = 0;
+					pipeline_specialization.area_lights = 0;
+				} else if (!water_zbin) {
+					pipeline_specialization.use_light_projector = inst->use_projector;
+					pipeline_specialization.use_light_soft_shadows = inst->use_soft_shadow;
+					pipeline_specialization.omni_lights = SceneShaderAngeUnified::shader_count_for(inst->omni_light_count);
+					pipeline_specialization.spot_lights = SceneShaderAngeUnified::shader_count_for(inst->spot_light_count);
+					pipeline_specialization.area_lights = SceneShaderAngeUnified::shader_count_for(inst->area_light_count);
+				}
 				pipeline_specialization.reflection_probes = SceneShaderAngeUnified::shader_count_for(p_params->allow_reflection_probes ? inst->reflection_probe_count : 0);
 				pipeline_specialization.decals = inst->decals_count > 0;
 			} else if constexpr (p_pass_mode == PASS_MODE_GBUFFER) {
@@ -4381,6 +4474,9 @@ void RenderAngeUnified::_render_list_template(RenderingDevice::DrawListID p_draw
 							SceneShaderAngeUnified::FWD_SKY_CAPTURE_BLEND |
 							(p_pass_mode == PASS_MODE_COLOR ? (SceneShaderAngeUnified::FWD_WATER_RECEIVER | SceneShaderAngeUnified::FWD_WATER_WAVE_FIELD | SceneShaderAngeUnified::FWD_WATER_CAUSTIC_CHROMA) : 0u);
 					draw_forward_features = p_params->forward_features & kNonWaterMask;
+				}
+				if (pipeline_specialization.omni_lights || pipeline_specialization.spot_lights) {
+					draw_forward_features |= p_params->forward_features & SceneShaderAngeUnified::FWD_PUNCTUAL_SHADOWS;
 				}
 			}
 		}

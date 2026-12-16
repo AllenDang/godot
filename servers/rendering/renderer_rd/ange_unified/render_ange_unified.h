@@ -112,10 +112,14 @@ private:
 		TILE_WATER_RECEIVER = 1u << 19,
 		TILE_WATER_WAVE_FIELD = 1u << 20,
 		TILE_WATER_CAUSTIC_CHROMA = 1u << 21,
+		TILE_PUNCTUAL_SHADOWS = 1u << 22,
 	};
 
 	struct TileLightFeatures {
 		uint32_t types = 0;
+		uint32_t visible_types = 0;
+		bool punctual_shadows = false;
+		bool directional_size = false;
 		bool projector = false;
 		bool area_shadows = false;
 		bool area_texture = false;
@@ -349,7 +353,7 @@ private:
 		bool water_prepass = false;
 		bool water_underside = false;
 		bool water_depth_write = false;
-		bool water_zbin = false;
+		const TileLightFeatures *water_zbin = nullptr;
 		bool lake_ppr = false;
 		RD::FramebufferFormatID fused_format = 0;
 		int fused_subpass = -1;
@@ -664,7 +668,8 @@ private:
 			struct {
 				uint32_t lod_index : 8;
 				uint32_t uses_lightmap : 1;
-				uint32_t reserved : 23;
+				uint32_t has_local_lights : 1;
+				uint32_t reserved : 22;
 			};
 			uint32_t value;
 		};
@@ -682,6 +687,8 @@ private:
 
 	uint64_t caster_visit_counter = 1;
 	LocalVector<ZBinLightGrid::LightEntry> scratch_zbin_entries;
+	Transform3D zbin_view;
+	bool _water_has_local_lights(const GeometryInstanceSurfaceDataCache *p_surface, const RenderListParameters *p_params) const;
 	PagedArrayPool<RenderGeometryInstance *> scratch_page_pool;
 
 protected:
@@ -890,7 +897,7 @@ protected:
 
 	ForwardIDStorageUnified *forward_id_storage_unified = nullptr;
 
-	void fill_push_constant_instance_indices(SceneState::InstanceData *p_instance_data, const GeometryInstanceAngeUnified *p_instance, uint64_t p_current_frame, bool p_gbuffer_only = false);
+	bool fill_push_constant_instance_indices(SceneState::InstanceData *p_instance_data, const GeometryInstanceAngeUnified *p_instance, uint64_t p_current_frame, bool p_gbuffer_only = false);
 
 	virtual RendererRD::ForwardIDStorage *create_forward_id_storage() override {
 		forward_id_storage_unified = memnew(ForwardIDStorageUnified);
