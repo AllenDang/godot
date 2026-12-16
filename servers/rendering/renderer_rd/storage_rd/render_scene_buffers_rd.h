@@ -76,6 +76,7 @@ private:
 	bool dof_used = false;
 	bool back_color_used = false;
 	bool separate_translucency_active = false;
+	Rect2i sep_trans_rect;
 	bool taau_history_direct = false;
 	bool velocity_static_cleared = false;
 	bool reactive_mask_empty = false;
@@ -311,7 +312,14 @@ public:
 	void mark_back_color_used() { back_color_used = true; }
 	void release_unused_raster_buffers();
 	void mark_dof_used() { dof_used = true; }
-	void set_separate_translucency_active(bool p_active) { separate_translucency_active = p_active; }
+	void set_separate_translucency_active(bool p_active) {
+		separate_translucency_active = p_active;
+		if (!p_active) {
+			sep_trans_rect = Rect2i(Point2i(), internal_size);
+		}
+	}
+	void set_sep_trans_rect(const Rect2i &p_rect) { sep_trans_rect = p_rect; }
+	const Rect2i &get_sep_trans_rect() const { return sep_trans_rect; }
 	bool has_separate_translucency() const { return separate_translucency_active; }
 	RID get_dof_coc(uint32_t p_eye) {
 		if (dof_used && has_texture(SNAME("bokeh_dof"), SNAME("full_coc"))) {

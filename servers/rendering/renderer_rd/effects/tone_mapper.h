@@ -172,8 +172,9 @@ private:
 		float lens_optics[4];
 		float film_grain[4];
 		float sep_trans_params[4]; // xy = internal_size, z = near_z, w = far_z
+		int32_t sep_trans_rect[4];
 	};
-	static_assert(sizeof(CinemaOpticsUBOData) == 80);
+	static_assert(sizeof(CinemaOpticsUBOData) == 96);
 	RID cinema_ubo;
 
 	struct TonemapMobile {
@@ -240,6 +241,7 @@ public:
 		bool sep_trans_ortho = false;
 		bool sep_trans_upscaled = false;
 		Vector2i sep_trans_internal_size;
+		Rect2i sep_trans_rect;
 		float sep_trans_near_z = 0.05f;
 		float sep_trans_far_z = 4000.0f;
 		RID sep_trans_color, sep_trans_modulate, sep_trans_depth;

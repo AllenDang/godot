@@ -66,6 +66,7 @@ layout(set = 0, binding = 12, std140) uniform CinemaOpticsUBO {
 	vec4 lens_optics;
 	vec4 film_grain;
 	vec4 sep_trans_params; // xy = internal_size, z = near_z, w = far_z
+	ivec4 sep_trans_rect;
 } cinema;
 
 layout(set = 0, binding = 4) uniform sampler2DArray stbn_atlas;
@@ -758,19 +759,31 @@ hvec3 composite_sep_trans(vec2 uv, hvec3 base_rgb) {
 	ivec2 isize = (cinema.sep_trans_params.x > 0.5 && cinema.sep_trans_params.y > 0.5)
 			? ivec2(cinema.sep_trans_params.xy)
 			: textureSize(sep_trans_color, 0).xy;
+	ivec4 rect = cinema.sep_trans_rect;
 	hvec3 trans_premul = hvec3(0.0);
 	half trans_mod = half(1.0);
 	if (!use_sep_trans_upscaled) {
 		ivec2 ip = (!use_lens_distortion && !use_fxaa)
 				? clamp(ivec2(gl_FragCoord.xy), ivec2(0), isize - 1)
 				: clamp(ivec2(floor(uv * vec2(isize))), ivec2(0), isize - 1);
+		if (any(lessThan(ip, rect.xy)) || any(greaterThanEqual(ip, rect.zw))) {
+			// Preserve the original composite clamp even for cleared HDR pixels.
+			return clamp(base_rgb, hvec3(0.0), hvec3(65000.0));
+		}
 		trans_premul = hvec3(texelFetch(sep_trans_color, SCENE_TEXEL(ip), 0).rgb);
 		trans_mod = clamp(half(texelFetch(sep_trans_modulate, SCENE_TEXEL(ip), 0).r), half(0.0), half(1.0));
 	} else {
 		vec2 fpos = uv * vec2(isize) - 0.5;
 		ivec2 p0 = ivec2(floor(fpos));
+		ivec2 last = isize - 1;
+		bool outside = any(greaterThanEqual(rect.xy, rect.zw)) ||
+				any(lessThan(clamp(p0 + 1, ivec2(0), last), rect.xy)) ||
+				any(greaterThanEqual(clamp(p0, ivec2(0), last), rect.zw));
 		// Bit-exact 2-tap bilinear early-out on untouched pixels (modulate == 1.0 && premul == 0.0 across 2x2 footprint).
 		if (p0.x >= 0 && p0.y >= 0 && p0.x < isize.x - 1 && p0.y < isize.y - 1) {
+			if (outside) {
+				return base_rgb;
+			}
 			vec2 mid_uv = (vec2(p0) + 1.0) / vec2(textureSize(sep_trans_modulate, 0).xy);
 			if (textureLod(sep_trans_modulate, SCENE_UV(mid_uv), 0.0).r >= 0.9999) {
 				vec3 col_avg = textureLod(sep_trans_color, SCENE_UV(mid_uv), 0.0).rgb;
@@ -795,6 +808,11 @@ hvec3 composite_sep_trans(vec2 uv, hvec3 base_rgb) {
 		half w11 = max(half(f.x * f.y * exp2(abs(linearize_sep_depth(texelFetch(sep_trans_depth, SCENE_TEXEL(t11), 0).r) - z_center) * inv_z_tol)), half(1e-4));
 
 		half inv_w_sum = half(1.0) / (w00 + w10 + w01 + w11);
+		if (outside) {
+			// At clamped borders the original FP16 normalization can round below 1.
+			half mod_clear = clamp((w00 + w10 + w01 + w11) * inv_w_sum, half(0.0), half(1.0));
+			return clamp(base_rgb * mod_clear, hvec3(0.0), hvec3(65000.0));
+		}
 		hvec3 acc_rgb = hvec3(texelFetch(sep_trans_color, SCENE_TEXEL(t00), 0).rgb) * w00 +
 				hvec3(texelFetch(sep_trans_color, SCENE_TEXEL(t10), 0).rgb) * w10 +
 				hvec3(texelFetch(sep_trans_color, SCENE_TEXEL(t01), 0).rgb) * w01 +

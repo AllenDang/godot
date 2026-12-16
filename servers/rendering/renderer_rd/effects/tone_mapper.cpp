@@ -344,12 +344,14 @@ void ToneMapper::tonemapper_mobile(RID p_source_color, RID p_dst_framebuffer, co
 		const float k1 = p_settings.lens_distortion;
 		const float zoom = k1 > 0 ? 1.0f + k1 * r2_corner : 1.0f;
 		const Vector3 &tint = p_settings.anamorphic_tint;
+		const Rect2i &rect = p_settings.sep_trans_rect;
 		CinemaOpticsUBOData data{
 			{ float(tint.x), float(tint.y), float(tint.z), p_settings.anamorphic_ratio },
 			{ p_settings.halation, p_settings.halation_threshold, p_settings.lens_flare_intensity, aspect },
 			{ p_settings.chromatic_aberration, k1, zoom, p_settings.vignette_physical ? p_settings.vignette_tan_half_fov : 0.0f },
 			{ p_settings.film_grain_intensity, p_settings.film_grain_size_px, p_settings.film_grain_color_amount, p_settings.vignette_physical ? p_settings.vignette_cats_eye : 0.0f },
-			{ float(p_settings.sep_trans_internal_size.x), float(p_settings.sep_trans_internal_size.y), p_settings.sep_trans_near_z, p_settings.sep_trans_far_z }
+			{ float(p_settings.sep_trans_internal_size.x), float(p_settings.sep_trans_internal_size.y), p_settings.sep_trans_near_z, p_settings.sep_trans_far_z },
+			{ rect.position.x, rect.position.y, rect.get_end().x, rect.get_end().y }
 		};
 		RD::get_singleton()->buffer_update(cinema_ubo, 0, sizeof(data), &data);
 	}

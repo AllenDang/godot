@@ -6,6 +6,10 @@
 #extension GL_KHR_shader_subgroup_arithmetic : enable
 #extension GL_KHR_shader_subgroup_ballot : enable
 #endif
+#ifdef USE_SUBGROUP_VOTE
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_vote : require
+#endif
 #include "../half_inc.glsl"
 
 layout(local_size_x = 16, local_size_y = 16) in;
@@ -15,8 +19,46 @@ layout(set = 0, binding = 0, std140) uniform Flatten {
 	float shutter_scale, max_radius_px;
 	float near_z, far_z;
 	uint orthogonal, multiview, static_velocity, flags;
-	vec2 inv_depth_size, pad2;
+	vec2 inv_depth_size;
+	uint scan_radius, pad;
 } params;
+#if defined(TILE_SCAN) || defined(USE_ACTIVE_TILE)
+shared uint wg_active;
+
+bool any_active(bool hit) {
+	if (gl_LocalInvocationIndex == 0u) {
+		wg_active = 0u;
+	}
+	barrier();
+#ifdef USE_SUBGROUP_VOTE
+	hit = subgroupAny(hit) && subgroupElect();
+#endif
+	if (hit) {
+		atomicOr(wg_active, 1u);
+	}
+	barrier();
+	return wg_active != 0u;
+}
+#endif
+
+#ifdef TILE_SCAN
+layout(set = 0, binding = 1) uniform sampler2D velocity;
+layout(set = 0, binding = 2, r8ui) uniform restrict writeonly uimage2D active_tile;
+
+void main() {
+	ivec2 p = min(ivec2(gl_GlobalInvocationID.xy), ivec2(params.internal_size) - 1);
+	vec2 v = texelFetch(velocity, p, 0).rg;
+	bool moving = !all(equal(v, vec2(-1.0))) && !all(equal(v, vec2(0.0))) && !any(isnan(v)) && !any(isinf(v));
+	bool hit = any_active(moving);
+	if (gl_LocalInvocationIndex == 0u) {
+		imageStore(active_tile, ivec2(gl_WorkGroupID.xy), uvec4(uint(hit)));
+	}
+}
+#else
+#ifdef USE_ACTIVE_TILE
+layout(set = 0, binding = 5) uniform usampler2D active_tile;
+layout(set = 0, binding = 6, r8ui) uniform restrict writeonly uimage2D need_tile;
+#endif
 #ifdef MSAA_INPUT
 layout(set = 0, binding = 1) uniform sampler2DMS velocity;
 layout(set = 0, binding = 2) uniform sampler2DMS depth;
@@ -35,6 +77,27 @@ shared hvec4 tile_red[256];
 #endif
 
 void main() {
+#ifdef USE_ACTIVE_TILE
+	// One lane per candidate, at most 15x15. All lanes take the same exit.
+	uint lane = gl_LocalInvocationIndex;
+	uint width = 2u * params.scan_radius + 1u;
+	ivec2 tile = ivec2(gl_WorkGroupID.xy);
+	bool hit = false;
+	if (lane < width * width) {
+		ivec2 t = tile + ivec2(lane % width, lane / width) - int(params.scan_radius);
+		hit = texelFetch(active_tile, clamp(t, ivec2(0), ivec2(gl_NumWorkGroups.xy) - 1), 0).r != 0u;
+	}
+	bool needed = any_active(hit);
+	if (lane == 0u) {
+		imageStore(need_tile, tile, uvec4(uint(needed)));
+		if (!needed) {
+			imageStore(dst_tile, tile, vec4(0.0));
+		}
+	}
+	if (!needed) {
+		return;
+	}
+#endif
 	ivec2 flat_sz = ivec2(params.flat_size);
 	ivec2 raw_p = ivec2(gl_GlobalInvocationID.xy);
 	// Duplicating the edge leaves both extrema unchanged for partial tiles (matches TILE_MAX).
@@ -206,3 +269,4 @@ void main() {
 	}
 #endif
 }
+#endif // TILE_SCAN

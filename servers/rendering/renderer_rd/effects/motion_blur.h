@@ -20,6 +20,7 @@ class MotionBlur {
 	ShaderRD *shaders[PASS_COUNT] = { &flatten, &tile_max, &neighbor_max, &gather };
 	RID versions[PASS_COUNT], kernels[PASS_COUNT], pipelines[PASS_COUNT];
 	RID msaa_kernel, msaa_pipeline;
+	RID scan_kernel, scan_pipeline, sparse_kernel, sparse_pipeline;
 	enum GatherVariant {
 		BLUR,
 		BLUR_SEP_TRANS,
@@ -33,15 +34,17 @@ class MotionBlur {
 
 	struct GatherPush {
 		uint32_t frame;
-		uint32_t flags; // bit0: curved, bit1: force_opaque_alpha, bit2: sep_trans_ortho, bit3: sep_trans_upscaled
+		uint32_t flags; // bit0: curved, bit1: force_opaque_alpha, bit2: sep_trans_ortho, bit3: sep_trans_upscaled, bit4: sparse history
 		float inv_shutter_scale;
 		float near_z;
 		float far_z;
-		float pad[3];
+		uint32_t internal_size, color_size, flat_size;
+		uint32_t sep_begin, sep_end;
+		float flat_scale[2];
 	};
-	static_assert(sizeof(GatherPush) == 32);
+	static_assert(sizeof(GatherPush) == 48);
 
-	void dispatch(Pass pass, RID set, Size2i size, bool msaa = false);
+	void dispatch(RID pipeline, RID set, Size2i size);
 	void draw_gather(RID fb, RID set, const GatherPush &gather_push, int gather_variant);
 
 public:

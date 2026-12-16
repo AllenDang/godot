@@ -1184,6 +1184,7 @@ void RendererSceneRenderRD::_render_buffers_post_process_and_tonemap(const Rende
 		tonemap.sep_trans_internal_size = rb->get_effective_internal_size();
 		if (fuse_sep_trans_tonemap) {
 			tonemap.use_sep_trans = true;
+			tonemap.sep_trans_rect = rb->get_sep_trans_rect();
 			tonemap.sep_trans_color = rb->get_texture(SNAME("separate_translucency"), SNAME("color"));
 			tonemap.sep_trans_modulate = rb->get_texture(SNAME("separate_translucency"), SNAME("modulate"));
 			tonemap.sep_trans_depth = (p_use_msaa && !RD::get_singleton()->has_feature(RD::SUPPORTS_FRAMEBUFFER_DEPTH_RESOLVE))

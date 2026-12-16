@@ -20,19 +20,27 @@ void main() {
 
 layout(push_constant, std430) uniform Gather {
 	uint frame;
-	uint flags; // bit0: curved, bit1: force_opaque_alpha, bit2: sep_trans_ortho, bit3: sep_trans_upscaled
+	uint flags; // bit0: curved, bit1: force_opaque_alpha, bit2: sep_trans_ortho, bit3: sep_trans_upscaled, bit4: sparse history
 	float inv_shutter_scale;
 	float near_z;
 	float far_z;
-	float sep_internal_w, sep_internal_h, pad2;
+	uint internal_size, color_size, flat_size;
+	uint sep_begin, sep_end;
+	vec2 flat_scale;
 } params;
 layout(set = 0, binding = 0) uniform sampler2D color;
 #ifndef RESOLVE_ONLY
 layout(set = 0, binding = 1) uniform sampler2D velocity_flat;
 layout(set = 0, binding = 2) uniform sampler2D neighbor_max;
+layout(set = 0, binding = 3) uniform usampler2D prev_need_tile;
 layout(set = 0, binding = 4) uniform sampler2D prev_velocity_flat;
 #endif
 layout(location = 0) out vec4 frag_color;
+
+ivec2 unpack_coord(uint packed_coord) {
+	return ivec2(packed_coord & 65535u, packed_coord >> 16u);
+}
+
 #ifdef FUSE_SEP_TRANS
 layout(set = 0, binding = 5) uniform sampler2D sep_trans_color;
 layout(set = 0, binding = 6) uniform sampler2D sep_trans_modulate;
@@ -48,19 +56,31 @@ float linearize_sep_depth(float z) {
 }
 
 hvec3 composite_sep_trans(ivec2 p, ivec2 size, hvec3 base_rgb) {
-	ivec2 isize = (params.sep_internal_w > 0.0 && params.sep_internal_h > 0.0) ? ivec2(params.sep_internal_w, params.sep_internal_h) : textureSize(sep_trans_color, 0);
+	ivec2 isize = unpack_coord(params.internal_size);
+	ivec4 rect = ivec4(unpack_coord(params.sep_begin), unpack_coord(params.sep_end));
 	hvec3 trans_premul = hvec3(0.0);
 	half trans_mod = half(1.0);
 	if ((params.flags & 8u) == 0u) {
 		ivec2 ip = clamp(p, ivec2(0), isize - 1);
+		if (any(lessThan(ip, rect.xy)) || any(greaterThanEqual(ip, rect.zw))) {
+			// Preserve the original composite clamp even for cleared HDR pixels.
+			return clamp(base_rgb, hvec3(0.0), hvec3(65000.0));
+		}
 		trans_premul = hvec3(texelFetch(sep_trans_color, ip, 0).rgb);
 		trans_mod = clamp(half(texelFetch(sep_trans_modulate, ip, 0).r), half(0.0), half(1.0));
 	} else {
 		vec2 uv = (vec2(p) + 0.5) / vec2(size);
 		vec2 fpos = uv * vec2(isize) - 0.5;
 		ivec2 p0 = ivec2(floor(fpos));
+		ivec2 last = isize - 1;
+		bool outside = any(greaterThanEqual(rect.xy, rect.zw)) ||
+				any(lessThan(clamp(p0 + 1, ivec2(0), last), rect.xy)) ||
+				any(greaterThanEqual(clamp(p0, ivec2(0), last), rect.zw));
 		// Bit-exact 2-tap bilinear early-out on untouched pixels (modulate == 1.0 && premul == 0.0 across 2x2 footprint).
 		if (p0.x >= 0 && p0.y >= 0 && p0.x < isize.x - 1 && p0.y < isize.y - 1) {
+			if (outside) {
+				return base_rgb;
+			}
 			vec2 mid_uv = (vec2(p0) + 1.0) / vec2(textureSize(sep_trans_modulate, 0));
 			if (textureLod(sep_trans_modulate, mid_uv, 0.0).r >= 0.9999) {
 				vec3 col_avg = textureLod(sep_trans_color, mid_uv, 0.0).rgb;
@@ -85,6 +105,11 @@ hvec3 composite_sep_trans(ivec2 p, ivec2 size, hvec3 base_rgb) {
 		half w11 = max(half(f.x * f.y * exp2(abs(linearize_sep_depth(texelFetch(sep_trans_depth, t11, 0).r) - z_center) * inv_z_tol)), half(1e-4));
 
 		half inv_w_sum = half(1.0) / (w00 + w10 + w01 + w11);
+		if (outside) {
+			// At clamped borders the original FP16 normalization can round below 1.
+			half mod_clear = clamp((w00 + w10 + w01 + w11) * inv_w_sum, half(0.0), half(1.0));
+			return clamp(base_rgb * mod_clear, hvec3(0.0), hvec3(65000.0));
+		}
 		hvec3 acc_rgb = hvec3(texelFetch(sep_trans_color, t00, 0).rgb) * w00 +
 				hvec3(texelFetch(sep_trans_color, t10, 0).rgb) * w10 +
 				hvec3(texelFetch(sep_trans_color, t01, 0).rgb) * w01 +
@@ -139,16 +164,16 @@ half weight_fast_h(float xz, half inv_xy, half cyl_x_lo, half inv_cyl_x, vec2 y,
 
 void main() {
 	ivec2 p = ivec2(gl_FragCoord.xy);
-	ivec2 size = textureSize(color, 0);
+	ivec2 size = unpack_coord(params.color_size);
 	p = min(p, size - 1);
 	hvec4 center = finite_hdr_h(hvec4(texelFetch(color, p, 0)));
 	if ((params.flags & 2u) != 0u) {
 		center.a = half(1.0);
 	}
 #ifndef RESOLVE_ONLY
-	ivec2 flat_size = textureSize(velocity_flat, 0);
+	ivec2 flat_size = unpack_coord(params.flat_size);
 	ivec2 flat_max = flat_size - 1;
-	vec2 flat_scale = vec2(flat_size) / vec2(size);
+	vec2 flat_scale = params.flat_scale;
 	ivec2 p_flat = to_flat(p, flat_scale, flat_max);
 	vec4 nb = texelFetch(neighbor_max, p_flat / 16, 0);
 	if (nb.w < 0.5)
@@ -192,7 +217,12 @@ void main() {
 		}
 		if (v_seed.w > 1.0) {
 			ivec2 p_prev = clamp(p_seed + ivec2(round(v_seed.xy * params.inv_shutter_scale)), ivec2(0), size - 1);
-			vec4 vp = texelFetch(prev_velocity_flat, to_flat(p_prev, flat_scale, flat_max), 0);
+			ivec2 prev_flat = to_flat(p_prev, flat_scale, flat_max);
+			// Skipped tiles had zero speed. Their depth is irrelevant to the confidence test.
+			vec4 vp = vec4(0.0);
+			if ((params.flags & 16u) == 0u || texelFetch(prev_need_tile, prev_flat / 16, 0).r != 0u) {
+				vp = texelFetch(prev_velocity_flat, prev_flat, 0);
+			}
 			if (vp.w > 0.5) {
 				float z_diff = abs(vp.z - v_seed.z) / max(v_seed.z, 0.5);
 				float speed_ratio = min(v_seed.w, vp.w) / max(v_seed.w, vp.w);

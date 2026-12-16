@@ -198,6 +198,7 @@ void RenderSceneBuffersRD::set_taau_output(const StringName &p_name) {
 }
 
 void RenderSceneBuffersRD::cleanup() {
+	set_separate_translucency_active(false);
 	velocity_static_cleared = false;
 	reactive_mask_empty = false;
 
