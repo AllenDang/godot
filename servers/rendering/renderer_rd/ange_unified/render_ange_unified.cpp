@@ -1760,7 +1760,20 @@ RenderAngeUnified::TileLightFeatures RenderAngeUnified::_build_unified_lighting_
 	sun_dir_to_light.normalize();
 	Color sun_illuminance(0, 0, 0, 1);
 
-	TileLightFeatures lights;
+	uint32_t all_gbuf_receivers_or = 0;
+	for (uint32_t i = 0; i < receiver_mask_count; i++) {
+		all_gbuf_receivers_or |= tile_lighting_constants.receiver_masks[i];
+	}
+	// Inspect the same faded radiance, atlas availability and layer masks as the GPU.
+	const auto local_light = [light_storage](uint32_t p_type, uint32_t p_index) -> const auto & {
+		if (p_type == 0u) {
+			return light_storage->get_omni_light_data()[p_index];
+		}
+		if (p_type == 1u) {
+			return light_storage->get_spot_light_data()[p_index];
+		}
+		return light_storage->get_area_light_data()[p_index];
+	};
 	scratch_zbin_entries.clear();
 	for (uint32_t i = 0; i < p_render_data->lights->size(); i++) {
 		RID li = (*p_render_data->lights)[i];
@@ -1769,9 +1782,6 @@ RenderAngeUnified::TileLightFeatures RenderAngeUnified::_build_unified_lighting_
 
 		if (ltype == RSE::LIGHT_DIRECTIONAL) {
 			if (light_storage->light_directional_get_sky_mode(base) != RSE::LIGHT_DIRECTIONAL_SKY_MODE_SKY_ONLY) {
-				if (light_storage->light_get_param(base, RSE::LIGHT_PARAM_SIZE) > 0.0f) {
-					lights.has_light_size = true;
-				}
 				if (primary_sun_instance.is_null()) {
 					primary_sun_instance = li;
 					Transform3D lxform = light_storage->light_instance_get_base_transform(li);
@@ -1873,20 +1883,9 @@ RenderAngeUnified::TileLightFeatures RenderAngeUnified::_build_unified_lighting_
 		if (entry.max_view_z < z_near || entry.min_view_z > z_far) {
 			continue;
 		}
+		const auto &data = local_light(type_code, buf_idx);
+		entry.contributes = (data.mask & all_gbuf_receivers_or) != 0u && (data.color[0] != 0.0f || data.color[1] != 0.0f || data.color[2] != 0.0f);
 		scratch_zbin_entries.push_back(entry);
-		lights.types |= 1u << type_code;
-		if (light_storage->light_get_param(base, RSE::LIGHT_PARAM_SIZE) > 0.0f) {
-			lights.has_light_size = true;
-		}
-		if (ltype == RSE::LIGHT_AREA && light_storage->light_area_get_texture(base).is_valid()) {
-			lights.area_texture = true;
-		}
-		if (ltype != RSE::LIGHT_AREA && light_storage->light_get_projector(base).is_valid()) {
-			lights.projector = true;
-		} else if (ltype == RSE::LIGHT_AREA && light_storage->light_has_shadow(base)) {
-			lights.area_shadows = true;
-			lights.has_light_size = true;
-		}
 	}
 
 	// Match RenderSceneDataRD's framebuffer Y flip and clip-space TAA jitter.
@@ -1911,6 +1910,42 @@ RenderAngeUnified::TileLightFeatures RenderAngeUnified::_build_unified_lighting_
 			scratch_zbin_entries.ptr(),
 			scratch_zbin_entries.size(),
 			active_ubo_cpu);
+
+	TileLightFeatures lights;
+	lights.check_receiver_mask = receiver_mask_count != 1;
+	for (uint32_t i = 0; i < p_render_data->directional_light_count; i++) {
+		const auto &data = light_storage->get_directional_light_data()[i];
+		if (data.energy == 0.0f) {
+			continue;
+		}
+		// Directionals also feed fog and cannot be compacted like grid entries.
+		if ((data.mask & all_gbuf_receivers_or) == 0u) {
+			lights.check_receiver_mask = true;
+			continue;
+		}
+		lights.has_light_size |= data.size > 0.0f;
+		lights.has_directional_shadows |= data.shadow_opacity > 0.001f;
+	}
+	// Every remaining local light overlaps at least one receiver. A single
+	// receiver mask therefore needs no per-fragment test for local lights.
+	for (uint32_t slot = 0; slot < active_ubo_cpu.capsule_and_zbin_counts[3]; slot++) {
+		const uint32_t packed = zbin_light_grid.get_packed_light(slot);
+		const uint32_t type = packed >> 30u;
+		const auto &data = local_light(type, packed & 0x3fffffffu);
+		const bool shadow = data.shadow_opacity > 0.001f;
+		const bool textured = data.projector_rect[0] != 0.0f || data.projector_rect[1] != 0.0f ||
+				data.projector_rect[2] != 0.0f || data.projector_rect[3] != 0.0f;
+		lights.types |= 1u << type;
+		if (type == 2u) {
+			lights.area_texture |= textured;
+			lights.area_shadows |= shadow;
+		} else {
+			lights.projector |= textured;
+			lights.has_local_light_size |= data.size > 0.0f;
+			lights.has_omni_shadows |= type == 0u && shadow;
+			lights.has_spot_shadows |= type == 1u && shadow;
+		}
+	}
 
 	// 2. Collect Skinned Character Capsules (<= 16) for Grounded Shoe/Foot Ambient AO:
 	uint32_t capsule_count = 0;
@@ -2032,6 +2067,13 @@ RenderAngeUnified::TileLightFeatures RenderAngeUnified::_build_unified_lighting_
 		active_ubo_cpu.gi_cascade_scroll_offset[2][1] = float(MAX(prev_eff.x, 1)) / float(MAX(max_in.x, 1));
 		active_ubo_cpu.gi_cascade_scroll_offset[2][2] = float(MAX(prev_eff.y, 1)) / float(MAX(max_in.y, 1));
 	}
+	// With a stationary perspective camera, bias (<= 5 cm) plus the 4.6 cm
+	// ray cannot reach a previous depth below 12 m from 12.1 m or farther.
+	const auto &scene = *p_render_data->scene_data;
+	const bool stationary = cam_xform == scene.prev_cam_transform && cam_proj == scene.prev_cam_projection &&
+			cam_xform == p_rb_data->screen_history.camera && !p_rb_data->screen_history.projection.is_orthogonal() &&
+			Math::abs(active_ubo_cpu.view_to_prev_clip[15]) < 0.003f; // Guard cancellation at large world coordinates.
+	active_ubo_cpu.zbin_depth_params[2] = stationary ? 12.1f : 20.0f;
 	world_probe_gain = quality.world_bounce ? active_ubo_cpu.gi_params0[0] : 0.0f;
 
 	if (primary_sun_instance.is_valid()) {
@@ -2410,7 +2452,8 @@ void RenderAngeUnified::_render_scene(RenderDataRD *p_render_data, const Color &
 	_update_render_base_uniform_set();
 
 	// SSCS needs the previous projection in the camera UBO even without a velocity pass.
-	const bool use_contact_shadows = quality.contact_shadows && active_ubo_cpu.gi_sky_ambient_ground[3] > 0.5f;
+	const bool use_contact_shadows = quality.contact_shadows && active_ubo_cpu.gi_sky_ambient_ground[3] > 0.5f &&
+			!p_render_data->scene_data->cam_projection.is_orthogonal() && !p_render_data->scene_data->prev_cam_projection.is_orthogonal();
 	p_render_data->scene_data->calculate_motion_vectors = motion_vectors_required || use_contact_shadows;
 	_setup_environment(p_render_data, is_reflection_probe, screen_size, screen_size, p_default_bg_color, rb.is_valid());
 
@@ -2703,7 +2746,7 @@ void RenderAngeUnified::_render_scene(RenderDataRD *p_render_data, const Color &
 			SceneShaderAngeUnified::ShaderSpecialization tile_spec = base_specialization;
 			const uint32_t probe_count = quality.local_reflections ? light_storage->get_reflection_probe_count() : 0;
 			tile_spec.reflection_probes = SceneShaderAngeUnified::shader_count_for(probe_count);
-			tile_spec.use_light_soft_shadows = tile_lights.has_light_size;
+			tile_spec.use_light_soft_shadows = tile_lights.has_local_light_size;
 			tile_spec.use_light_projector = tile_lights.projector;
 			tile_spec.tile_area_shadows = tile_lights.area_shadows;
 			// One tile shader covers every light in the grid. Only the presence of each type matters.
@@ -2731,8 +2774,20 @@ void RenderAngeUnified::_render_scene(RenderDataRD *p_render_data, const Color &
 					tkey.view_features |= TILE_HAS_CHARACTER;
 				}
 			}
-			if (light_storage->has_directional_shadows(p_render_data->directional_light_count)) {
+			if (tile_lights.has_directional_shadows) {
 				tkey.view_features |= TILE_DIRECTIONAL_SHADOWS;
+			}
+			if (tile_lights.has_light_size) {
+				tkey.view_features |= TILE_DIRECTIONAL_LIGHT_SIZE;
+			}
+			if (tile_lights.has_omni_shadows) {
+				tkey.view_features |= TILE_OMNI_SHADOWS;
+			}
+			if (tile_lights.has_spot_shadows) {
+				tkey.view_features |= TILE_SPOT_SHADOWS;
+			}
+			if (tile_lights.check_receiver_mask) {
+				tkey.view_features |= TILE_CHECK_RECEIVER_MASK;
 			}
 			if (tile_lights.area_texture) {
 				tkey.view_features |= TILE_AREA_TEXTURE;
@@ -2751,7 +2806,7 @@ void RenderAngeUnified::_render_scene(RenderDataRD *p_render_data, const Color &
 			if (ap.x > 0.0f || ap.y > 0.0f) {
 				tkey.view_features |= TILE_AERIAL_PERSPECTIVE;
 			}
-			if (use_contact_shadows) {
+			if (use_contact_shadows && tile_lights.has_directional_shadows) {
 				tkey.view_features |= TILE_CONTACT_SHADOWS;
 			}
 			if (active_ubo_cpu.capsule_and_zbin_counts[0] > 0u) {
@@ -4303,12 +4358,20 @@ void RenderAngeUnified::_render_list_template(RenderingDevice::DrawListID p_draw
 				pipeline_specialization.reflection_probes = SceneShaderAngeUnified::shader_count_for(p_params->allow_reflection_probes ? inst->reflection_probe_count : 0);
 				pipeline_specialization.decals = inst->decals_count > 0;
 			} else if constexpr (p_pass_mode == PASS_MODE_GBUFFER) {
+				// G-buffer shading reads only decal, roughness, fog, luminance and
+				// instance settings. Emission (including decals) needs fog alpha
+				// only. Unshaded surfaces also consume the sun-scattered RGB.
 				pipeline_specialization.use_light_projector = false;
 				pipeline_specialization.use_light_soft_shadows = false;
-				pipeline_specialization.omni_lights = 0;
-				pipeline_specialization.spot_lights = 0;
-				pipeline_specialization.area_lights = 0;
-				pipeline_specialization.reflection_probes = 0;
+				pipeline_specialization.use_directional_soft_shadows = false;
+				pipeline_specialization.projector_use_mipmaps = false;
+				pipeline_specialization.use_lightmap_bicubic_filter = false;
+				pipeline_specialization.use_material_debanding = false;
+				pipeline_specialization.scene_use_ambient_cubemap = false;
+				pipeline_specialization.scene_use_reflection_cubemap = false;
+				pipeline_specialization.soft_shadow_samples = 0;
+				pipeline_specialization.penumbra_shadow_samples = 0;
+				pipeline_specialization.packed_1 = 0;
 				pipeline_specialization.decals = inst->decals_count > 0;
 			} else {
 				pipeline_specialization.use_light_projector = false;
@@ -4361,6 +4424,9 @@ void RenderAngeUnified::_render_list_template(RenderingDevice::DrawListID p_draw
 
 		switch (p_pass_mode) {
 			case PASS_MODE_GBUFFER: {
+				if (shader->unshaded && !p_params->defer_opaque_fog && pipeline_specialization.use_fog_sun_scatter) {
+					pipeline_specialization.directional_lights = p_params->base_specialization.directional_lights;
+				}
 				if (p_params->defer_opaque_fog) {
 					pipeline_key.version = p_params->view_count > 1 ? SceneShaderAngeUnified::SHADER_VERSION_GBUFFER_DEFER_FOG_MULTIVIEW : SceneShaderAngeUnified::SHADER_VERSION_GBUFFER_DEFER_FOG;
 				} else {
@@ -5489,6 +5555,12 @@ RenderAngeUnified::RenderAngeUnified() {
 
 	// Initialize Subpass 1 TileLightingPassShaderRD with lazy per-feature shader groups:
 	{
+		RD *rd = RD::get_singleton();
+		constexpr uint32_t subgroup_ops = RD::SUBGROUP_BASIC_BIT | RD::SUBGROUP_ARITHMETIC_BIT | RD::SUBGROUP_BALLOT_BIT;
+		if ((rd->limit_get(RD::LIMIT_SUBGROUP_IN_SHADERS) & RD::SHADER_STAGE_FRAGMENT_BIT) != 0 &&
+				(rd->limit_get(RD::LIMIT_SUBGROUP_OPERATIONS) & subgroup_ops) == subgroup_ops) {
+			defines += "\n#define USE_SUBGROUP_OPS\n";
+		}
 		Vector<ShaderRD::VariantDefine> tile_variants;
 		String fp16_def = scene_shader.use_fp16 ? "\n#define EXPLICIT_FP16\n" : "";
 		for (uint32_t v = 0; v < TILE_SHADER_VARIANT_MAX; v++) {

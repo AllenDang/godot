@@ -55,6 +55,7 @@ public:
 		float cone_range = 0.0f;
 		float cone_cos = -1.0f;
 		float cone_tan = 0.0f;
+		bool contributes = true;
 
 		bool operator<(const LightEntry &p_other) const {
 			return (min_view_z + max_view_z) < (p_other.min_view_z + p_other.max_view_z);
@@ -85,6 +86,7 @@ public:
 			uint32_t p_light_count,
 			AngeUnifiedParamsUBO &r_ubo);
 
+	_FORCE_INLINE_ uint32_t get_packed_light(uint32_t p_slot) const { return cpu_staging[p_slot]; }
 	_FORCE_INLINE_ RID get_buffer() const { return storage_buffer; }
 };
 

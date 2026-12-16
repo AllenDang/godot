@@ -69,7 +69,7 @@ float ange_sample_directional_pcss(
 	if (!sc_use_directional_soft_shadows() || cone_radius <= 0.0) {
 		vec2 uv = clamp(pos, tile_min, tile_max);
 		if (sc_directional_soft_shadow_samples() == 0u || filter_scale <= 1e-4) {
-			return texture(sampler2DShadow(shadow_tex, shadow_sampler), vec3(uv, depth));
+			return textureLod(sampler2DShadow(shadow_tex, shadow_sampler), vec3(uv, depth), 0.0);
 		}
 
 		// Integrate [wing, 1, wing] along each atlas axis. Group adjacent weights
@@ -82,10 +82,10 @@ float ange_sample_directional_pcss(
 		vec2 lo = clamp(origin - wing * (1.0 - phase) / (wing + (1.0 - phase)) * px_size, tile_min, tile_max);
 		vec2 hi = clamp(origin + (1.0 + wing * phase / right_weight) * px_size, tile_min, tile_max);
 		right_weight /= 1.0 + 2.0 * wing;
-		vec4 taps = vec4(texture(sampler2DShadow(shadow_tex, shadow_sampler), vec3(lo, depth)),
-				texture(sampler2DShadow(shadow_tex, shadow_sampler), vec3(hi.x, lo.y, depth)),
-				texture(sampler2DShadow(shadow_tex, shadow_sampler), vec3(lo.x, hi.y, depth)),
-				texture(sampler2DShadow(shadow_tex, shadow_sampler), vec3(hi, depth)));
+		vec4 taps = vec4(textureLod(sampler2DShadow(shadow_tex, shadow_sampler), vec3(lo, depth), 0.0),
+				textureLod(sampler2DShadow(shadow_tex, shadow_sampler), vec3(hi.x, lo.y, depth), 0.0),
+				textureLod(sampler2DShadow(shadow_tex, shadow_sampler), vec3(lo.x, hi.y, depth), 0.0),
+				textureLod(sampler2DShadow(shadow_tex, shadow_sampler), vec3(hi, depth), 0.0));
 		float coverage = mix(mix(taps.x, taps.y, right_weight.x), mix(taps.z, taps.w, right_weight.x), right_weight.y);
 		if (sdsm) {
 			// Fit the tangent from the four integrated quadrant comparisons. Extra
@@ -96,8 +96,8 @@ float ange_sample_directional_pcss(
 			if (gradient_sq > 0.12 && coverage > 0.08 && coverage < 0.92) {
 				vec2 tangent = vec2(-gradient.y, gradient.x) * inversesqrt(gradient_sq);
 				vec2 offset = 2.0 * tangent * px_size;
-				float a = texture(sampler2DShadow(shadow_tex, shadow_sampler), vec3(clamp(uv - offset, tile_min, tile_max), depth));
-				float b = texture(sampler2DShadow(shadow_tex, shadow_sampler), vec3(clamp(uv + offset, tile_min, tile_max), depth));
+				float a = textureLod(sampler2DShadow(shadow_tex, shadow_sampler), vec3(clamp(uv - offset, tile_min, tile_max), depth), 0.0);
+				float b = textureLod(sampler2DShadow(shadow_tex, shadow_sampler), vec3(clamp(uv + offset, tile_min, tile_max), depth), 0.0);
 				float strength = 0.35 * smoothstep(0.12, 0.35, gradient_sq) * smoothstep(0.08, 0.22, min(coverage, 1.0 - coverage));
 				coverage = mix(coverage, 0.5 * (a + b), strength);
 			}
@@ -169,17 +169,17 @@ float ange_sample_directional_pcss(
 		vec2 lo_cell = floor((pos - radius_uv) * inv_px - 0.5);
 		vec2 hi_cell = floor((pos + radius_uv) * inv_px - 0.5);
 		if (lo_cell == hi_cell) {
-			return texture(sampler2DShadow(shadow_tex, shadow_sampler), vec3(clamp(pos, tile_min, tile_max), depth));
+			return textureLod(sampler2DShadow(shadow_tex, shadow_sampler), vec3(clamp(pos, tile_min, tile_max), depth), 0.0);
 		}
 	}
 	mat2 pcf_rot = mat2(rot[0] * radius_uv, rot[1] * radius_uv);
 
-#define ANGE_VOGEL_BATCH4(m_i0, m_i1, m_i2, m_i3)                                                                                \
-	dot(vec4(                                                                                                                    \
-				texture(sampler2DShadow(shadow_tex, shadow_sampler), vec3(clamp(pos + pcf_rot * kAngeVogel16[m_i0], tile_min, tile_max), depth)), \
-				texture(sampler2DShadow(shadow_tex, shadow_sampler), vec3(clamp(pos + pcf_rot * kAngeVogel16[m_i1], tile_min, tile_max), depth)), \
-				texture(sampler2DShadow(shadow_tex, shadow_sampler), vec3(clamp(pos + pcf_rot * kAngeVogel16[m_i2], tile_min, tile_max), depth)), \
-				texture(sampler2DShadow(shadow_tex, shadow_sampler), vec3(clamp(pos + pcf_rot * kAngeVogel16[m_i3], tile_min, tile_max), depth))), \
+#define ANGE_VOGEL_BATCH4(m_i0, m_i1, m_i2, m_i3) \
+	dot(vec4( \
+				textureLod(sampler2DShadow(shadow_tex, shadow_sampler), vec3(clamp(pos + pcf_rot * kAngeVogel16[m_i0], tile_min, tile_max), depth), 0.0), \
+				textureLod(sampler2DShadow(shadow_tex, shadow_sampler), vec3(clamp(pos + pcf_rot * kAngeVogel16[m_i1], tile_min, tile_max), depth), 0.0), \
+				textureLod(sampler2DShadow(shadow_tex, shadow_sampler), vec3(clamp(pos + pcf_rot * kAngeVogel16[m_i2], tile_min, tile_max), depth), 0.0), \
+				textureLod(sampler2DShadow(shadow_tex, shadow_sampler), vec3(clamp(pos + pcf_rot * kAngeVogel16[m_i3], tile_min, tile_max), depth), 0.0)), \
 			vec4(1.0))
 
 	// Probe the 4 outermost Vogel perimeter taps first (16 bilinear HW compares in 1 parallel 4-tap batch).

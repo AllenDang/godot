@@ -510,7 +510,7 @@ const uint TILE_DIRECTIONAL_SHADOWS = 1u << 0;
 const uint TILE_AREA_TEXTURE = 1u << 1;
 const uint TILE_WORLD_REFLECTIONS = 1u << 2;
 const uint TILE_NATIVE_HEIGHT_FOG = 1u << 3;
-const uint TILE_SKIP_EMPTY_BLEND = 1u << 4;
+const uint TILE_DIRECTIONAL_LIGHT_SIZE = 1u << 4;
 const uint TILE_HAS_FOLIAGE = 1u << 5;
 const uint TILE_CONTACT_SHADOWS = 1u << 6;
 const uint TILE_CAPSULE_AO = 1u << 7;
@@ -525,6 +525,9 @@ const uint TILE_SCREEN_GI = 1u << 15;
 const uint TILE_SKY_CAPTURE_BLEND = 1u << 16;
 const uint TILE_NO_DEBUG_DISABLED = 1u << 17;
 const uint TILE_WORKING_ACESCG = 1u << 18;
+const uint TILE_OMNI_SHADOWS = 1u << 19;
+const uint TILE_SPOT_SHADOWS = 1u << 20;
+const uint TILE_CHECK_RECEIVER_MASK = 1u << 21;
 layout(constant_id = 4) const uint tile_view_features = 0x1FE2Fu;
 
 bool ange_lighting_disabled(uint mask) {

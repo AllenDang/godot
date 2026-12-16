@@ -89,7 +89,7 @@ private:
 		TILE_AREA_TEXTURE = 1u << 1,
 		TILE_WORLD_REFLECTIONS = 1u << 2,
 		TILE_NATIVE_HEIGHT_FOG = 1u << 3,
-		TILE_SKIP_EMPTY_BLEND = 1u << 4,
+		TILE_DIRECTIONAL_LIGHT_SIZE = 1u << 4,
 		TILE_HAS_FOLIAGE = 1u << 5,
 		TILE_CONTACT_SHADOWS = 1u << 6,
 		TILE_CAPSULE_AO = 1u << 7,
@@ -104,6 +104,9 @@ private:
 		TILE_SKY_CAPTURE_BLEND = 1u << 16,
 		TILE_NO_DEBUG_DISABLED = 1u << 17,
 		TILE_WORKING_ACESCG = 1u << 18,
+		TILE_OMNI_SHADOWS = 1u << 19,
+		TILE_SPOT_SHADOWS = 1u << 20,
+		TILE_CHECK_RECEIVER_MASK = 1u << 21,
 	};
 
 	struct TileLightFeatures {
@@ -112,6 +115,11 @@ private:
 		bool area_shadows = false;
 		bool area_texture = false;
 		bool has_light_size = false;
+		bool has_directional_shadows = false;
+		bool has_local_light_size = false;
+		bool has_omni_shadows = false;
+		bool has_spot_shadows = false;
+		bool check_receiver_mask = false;
 	};
 
 	// Compile-time ShaderRD variant bits for tile_lighting_pass.glsl.

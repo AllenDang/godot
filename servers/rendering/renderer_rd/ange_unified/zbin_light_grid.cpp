@@ -41,9 +41,10 @@ namespace RendererSceneRenderImplementation {
 
 // Buffer layout (all uint32_t, std430):
 //   [0 .. 127]               : sorted_lights[128] (packed [31:30]=type, [29:0]=buffer_idx)
-//   [128 .. 255]             : z_bins[64] * 2 uint32 (min_slot, max_slot inclusive; min > max means empty)
-//   [256 .. 256 + tiles*4-1] : tile_masks[tile_idx * 4 + word]
-static constexpr uint32_t ZBIN_HEADER_UINTS = 256;
+//   [128 .. 191]             : z_bins[64] (min_slot | max_slot << 16, inclusive)
+//   [192 .. 192 + tiles*4-1] : tile_masks[tile_idx * 4 + word]
+static constexpr uint32_t ZBIN_HEADER_UINTS = ANGE_ZBIN_MAX_LIGHTS + ANGE_ZBIN_SLICE_COUNT;
+static_assert(ZBIN_HEADER_UINTS == 192 && ANGE_ZBIN_TILE_SIZE == 16, "Keep tile_lighting_pass.glsl in sync.");
 
 namespace {
 
@@ -235,7 +236,7 @@ void ZBinLightGrid::initialize() {
 	if (storage_buffer.is_valid()) {
 		return;
 	}
-	// Pre-allocate enough for 2560x1440 (160x90 tiles = 14,400 tiles * 16B + 1KB = ~232 KB).
+	// Pre-allocate enough for 2560x1440 (160x90 tiles = 14,400 tiles * 16B + 768B).
 	allocated_bytes = (ZBIN_HEADER_UINTS + 16384 * ANGE_ZBIN_WORDS_PER_TILE) * sizeof(uint32_t);
 	storage_buffer = RD::get_singleton()->storage_buffer_create(allocated_bytes);
 	Vector<uint8_t> zero;
@@ -282,7 +283,6 @@ void ZBinLightGrid::build(
 
 	r_ubo.capsule_and_zbin_counts[1] = tile_cols;
 	r_ubo.capsule_and_zbin_counts[2] = tile_rows;
-	r_ubo.zbin_depth_params[2] = 1.0f / float(ANGE_ZBIN_TILE_SIZE);
 
 	GridView views[RendererSceneRender::MAX_RENDER_VIEWS];
 	for (uint32_t v = 0; v < p_view_count; v++) {
@@ -291,6 +291,7 @@ void ZBinLightGrid::build(
 
 	VisibleLight visible[ANGE_ZBIN_MAX_LIGHTS];
 	uint32_t active_count = 0;
+	uint32_t contributing_count = 0;
 	float min_visible_z = p_z_far;
 	float max_visible_z = p_z_near;
 	for (uint32_t i = 0; i < p_light_count && active_count < ANGE_ZBIN_MAX_LIGHTS; i++) {
@@ -309,11 +310,12 @@ void ZBinLightGrid::build(
 		}
 		item.light = &light;
 		active_count++;
+		contributing_count += light.contributes;
 		min_visible_z = MIN(min_visible_z, light.min_view_z);
 		max_visible_z = MAX(max_visible_z, light.max_view_z);
 	}
-	r_ubo.capsule_and_zbin_counts[3] = active_count;
-	if (active_count == 0) {
+	r_ubo.capsule_and_zbin_counts[3] = contributing_count;
+	if (contributing_count == 0) {
 		// The shader gates all grid reads on the count. Preserve the dirty rows
 		// so the next nonempty frame clears the last uploaded tile masks.
 		r_ubo.zbin_depth_params[0] = 0.0f;
@@ -358,7 +360,7 @@ void ZBinLightGrid::build(
 		gpu_full_upload_needed = true;
 	} else {
 		// Clear only light slot table [0..127] and previously dirty tile rows.
-		memset(buf, 0, 128 * sizeof(uint32_t));
+		memset(buf, 0, ANGE_ZBIN_MAX_LIGHTS * sizeof(uint32_t));
 		if (dirty_row_min <= dirty_row_max && dirty_row_max < tile_rows) {
 			prev_dirty_min = dirty_row_min;
 			prev_dirty_max = dirty_row_max;
@@ -372,14 +374,20 @@ void ZBinLightGrid::build(
 
 	// Empty Z-bins have min_slot = 128, max_slot = 0 so loop `s <= max_slot` immediately exits.
 	for (uint32_t b = 0; b < ANGE_ZBIN_SLICE_COUNT; b++) {
-		buf[128 + b * 2 + 0] = ANGE_ZBIN_MAX_LIGHTS;
-		buf[128 + b * 2 + 1] = 0u;
+		buf[ANGE_ZBIN_MAX_LIGHTS + b] = ANGE_ZBIN_MAX_LIGHTS;
 	}
 
+	// Compact after the visibility cap and sort to preserve selection and
+	// FP16 accumulation order, including lights at identical depths.
 	SortArray<VisibleLight> sorter;
 	sorter.sort(visible, active_count);
-	for (uint32_t slot = 0; slot < active_count; slot++) {
-		const LightEntry &le = *visible[slot].light;
+	uint32_t next_slot = 0;
+	for (uint32_t i = 0; i < active_count; i++) {
+		const LightEntry &le = *visible[i].light;
+		if (!le.contributes) {
+			continue;
+		}
+		const uint32_t slot = next_slot++;
 		buf[slot] = le.packed_type_and_index;
 
 		const float min_z = MAX(le.min_view_z, zbin_near);
@@ -387,15 +395,9 @@ void ZBinLightGrid::build(
 		const int b0 = CLAMP(int(Math::floor(Math::log2(min_z) * log_scale + log_bias - guard)), 0, int(ANGE_ZBIN_SLICE_COUNT - 1));
 		const int b1 = CLAMP(int(Math::floor(Math::log2(max_z) * log_scale + log_bias + guard)), 0, int(ANGE_ZBIN_SLICE_COUNT - 1));
 		for (int b = b0; b <= b1; b++) {
-			uint32_t &cur_min = buf[128 + b * 2 + 0];
-			uint32_t &cur_max = buf[128 + b * 2 + 1];
-			if (cur_min == ANGE_ZBIN_MAX_LIGHTS) {
-				cur_min = slot;
-				cur_max = slot;
-			} else {
-				cur_min = MIN(cur_min, slot);
-				cur_max = MAX(cur_max, slot);
-			}
+			// Slots arrive in ascending order, so the current slot is always the maximum.
+			uint32_t &range = buf[ANGE_ZBIN_MAX_LIGHTS + b];
+			range = MIN(range & 0xffffu, slot) | (slot << 16u);
 		}
 
 		const uint32_t word = slot >> 5u;
@@ -404,7 +406,7 @@ void ZBinLightGrid::build(
 		// Both eyes share one SSBO. OR the independently culled tile sets.
 		for (uint32_t v = 0; v < p_view_count; v++) {
 			const GridView &view = views[v];
-			const Rect2i &tiles = visible[slot].tiles[v];
+			const Rect2i &tiles = visible[i].tiles[v];
 			if (!tiles.has_area()) {
 				continue;
 			}
