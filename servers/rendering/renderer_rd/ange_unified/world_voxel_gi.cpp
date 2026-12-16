@@ -455,7 +455,7 @@ void WorldVoxelGI::integrate(uint64_t p_frame) {
 			volume.clear_set = cache->get_cache(clear_shader.version_get_shader(clear_version, 0), 0, cells);
 		}
 		{
-			// Overlap the 3-pass separable L_inf Chebyshev SDF (writes disjoint VOXEL_SDF) with
+			// Overlap the 3-pass separable 8-octant directional L_inf Chebyshev SDF (writes disjoint VOXEL_SDF) with
 			// light_pipeline and trace_pipeline inside the same ComputeList on capture frame 0.
 			RD::ComputeListID cl = rd->compute_list_begin();
 			if (next_group_z == 0) {
@@ -468,7 +468,7 @@ void WorldVoxelGI::integrate(uint64_t p_frame) {
 				rd->compute_list_add_barrier(cl);
 				rd->compute_list_bind_compute_pipeline(cl, sdf_pipelines[1]);
 				rd->compute_list_bind_uniform_set(cl, volume.clear_set, 0);
-				rd->compute_list_dispatch(cl, 16, 1, 64);
+				rd->compute_list_dispatch(cl, 16, 2, 64);
 			}
 			rd->compute_list_bind_compute_pipeline(cl, trace_pipeline);
 			rd->compute_list_bind_uniform_set(cl, trace_set, 0);
@@ -479,7 +479,7 @@ void WorldVoxelGI::integrate(uint64_t p_frame) {
 				rd->compute_list_add_barrier(cl);
 				rd->compute_list_bind_compute_pipeline(cl, sdf_pipelines[2]);
 				rd->compute_list_bind_uniform_set(cl, volume.clear_set, 0);
-				rd->compute_list_dispatch(cl, 16, 32, 1);
+				rd->compute_list_dispatch(cl, 16, 32, 4);
 			}
 			rd->compute_list_end();
 		}

@@ -31,6 +31,7 @@ const int VOXEL_SURFACES = VOXEL_PAYLOAD + 6 * VOXEL_COUNT;
 // [0..2] = {16 - bmin_x, 8 - bmin_y, 16 - bmin_z}, [3..5] = {bmax_x + 1, bmax_y + 1, bmax_z + 1}.
 const int VOXEL_BRICK_AABB = VOXEL_SURFACES + 12 * VOXEL_COUNT;
 const int VOXEL_SDF = VOXEL_BRICK_AABB + 8;
+const int VOXEL_SDF_STRIDE = VOXEL_COUNT / 4;
 
 uvec2 voxel_surface(int slot) {
 	int word = VOXEL_SURFACES + 2 * slot;
@@ -146,6 +147,8 @@ bool trace_voxels_mat(vec3 start, vec3 direction, float max_t, out ivec3 cell, o
 #if !defined(ANGE_LDS_BRICKS) && defined(ANGE_PROBE_BRICK_FIRST)
 	int cached_bword = -1;
 	uint cached_bits = 0u;
+#elif !defined(ANGE_LDS_BRICKS)
+	int sdf_base = VOXEL_SDF + (((int(pos_dir.x) << 2) | (int(pos_dir.y) << 1) | int(pos_dir.z)) * VOXEL_SDF_STRIDE);
 #endif
 	for (int i = 0; i < 160 && inside_voxels(cell); i++) {
 #ifdef ANGE_LDS_BRICKS
@@ -200,7 +203,7 @@ bool trace_voxels_mat(vec3 start, vec3 direction, float max_t, out ivec3 cell, o
 		uint mask = voxel_faces(coverage);
 #else
 		int idx = voxel_index(cell);
-		uint d = (voxels.words[VOXEL_SDF + (idx >> 2)] >> ((idx & 3) * 8)) & 255u;
+		uint d = (voxels.words[sdf_base + (idx >> 2)] >> ((idx & 3) * 8)) & 255u;
 		if (d != 0u) {
 #ifdef ANGE_SAMPLE_WORLD_REFLECTION
 			in_receiver_shell = false;

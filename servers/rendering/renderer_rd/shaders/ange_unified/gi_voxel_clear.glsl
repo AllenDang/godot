@@ -15,7 +15,8 @@
 #if defined(ANGE_VOXEL_SDF_X)
 layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
 shared uint s_occ[2];
-shared uint s_sdf_out[64];
+shared uint s_sdf_dl[64];
+shared uint s_sdf_dr[64];
 void main() {
 	int x = int(gl_LocalInvocationID.x);
 	int y = int(gl_WorkGroupID.y);
@@ -27,7 +28,9 @@ void main() {
 	uint row_bits = (voxels.words[VOXEL_BRICKS + brick_row_word] >> ((y & 4) << 2)) & 0xFFFFu;
 	if (row_bits == 0u) {
 		if (x < 16) {
-			voxels.words[VOXEL_SDF + (z * 32 + y) * 16 + x] = 0x40404040u;
+			int w = (z * 32 + y) * 16 + x;
+			voxels.words[VOXEL_SDF + w] = 0x40404040u;
+			voxels.words[VOXEL_SDF + 4 * VOXEL_SDF_STRIDE + w] = 0x40404040u;
 		}
 		return;
 	}
@@ -40,7 +43,9 @@ void main() {
 	uint hi = s_occ[1];
 	if ((lo | hi) == 0u) {
 		if (x < 16) {
-			voxels.words[VOXEL_SDF + (z * 32 + y) * 16 + x] = 0x40404040u;
+			int w = (z * 32 + y) * 16 + x;
+			voxels.words[VOXEL_SDF + w] = 0x40404040u;
+			voxels.words[VOXEL_SDF + 4 * VOXEL_SDF_STRIDE + w] = 0x40404040u;
 		}
 		return;
 	}
@@ -70,11 +75,13 @@ void main() {
 			dr = uint(findLSB(rmask));
 		}
 	}
-	s_sdf_out[x] = min(dl, dr);
+	s_sdf_dl[x] = dl;
+	s_sdf_dr[x] = dr;
 	barrier();
 	if (x < 16) {
 		int w = (z * 32 + y) * 16 + x;
-		voxels.words[VOXEL_SDF + w] = s_sdf_out[4 * x] | (s_sdf_out[4 * x + 1] << 8u) | (s_sdf_out[4 * x + 2] << 16u) | (s_sdf_out[4 * x + 3] << 24u);
+		voxels.words[VOXEL_SDF + w] = s_sdf_dl[4 * x] | (s_sdf_dl[4 * x + 1] << 8u) | (s_sdf_dl[4 * x + 2] << 16u) | (s_sdf_dl[4 * x + 3] << 24u);
+		voxels.words[VOXEL_SDF + 4 * VOXEL_SDF_STRIDE + w] = s_sdf_dr[4 * x] | (s_sdf_dr[4 * x + 1] << 8u) | (s_sdf_dr[4 * x + 2] << 16u) | (s_sdf_dr[4 * x + 3] << 24u);
 	}
 }
 #elif defined(ANGE_VOXEL_SDF_Y)
@@ -84,30 +91,38 @@ shared uint s_any;
 void main() {
 	int y = int(gl_LocalInvocationID.x);
 	int x4 = int(gl_WorkGroupID.x);
+	int base = VOXEL_SDF + (int(gl_WorkGroupID.y) << 2) * VOXEL_SDF_STRIDE;
 	int z = int(gl_WorkGroupID.z);
 	if (y == 0) {
 		s_any = 0u;
 	}
 	int w = (z * 32 + y) * 16 + x4;
-	uint p = voxels.words[VOXEL_SDF + w];
+	uint p = voxels.words[base + w];
 	barrier();
 	if (p != 0x40404040u) {
 		atomicOr(s_any, 1u);
 	}
 	barrier();
 	if (s_any == 0u) {
+		voxels.words[base + 2 * VOXEL_SDF_STRIDE + w] = 0x40404040u;
 		return;
 	}
 	s_sdf_col[y] = uvec4(p, p >> 8u, p >> 16u, p >> 24u) & 255u;
 	barrier();
-	uvec4 best = s_sdf_col[y];
-	int lim = min(32, int(max(max(best.x, best.y), max(best.z, best.w))));
+	uvec4 best_dn = s_sdf_col[y];
+	uvec4 best_up = best_dn;
+	int lim = min(32, int(max(max(best_dn.x, best_dn.y), max(best_dn.z, best_dn.w))));
 	for (int r = 1; r < lim; r++) {
-		uvec4 a = (y >= r) ? s_sdf_col[y - r] : uvec4(64u);
-		uvec4 b = (y + r < 32) ? s_sdf_col[y + r] : uvec4(64u);
-		best = min(best, max(uvec4(uint(r)), min(a, b)));
+		uvec4 rv = uvec4(uint(r));
+		if (y >= r) {
+			best_dn = min(best_dn, max(rv, s_sdf_col[y - r]));
+		}
+		if (y + r < 32) {
+			best_up = min(best_up, max(rv, s_sdf_col[y + r]));
+		}
 	}
-	voxels.words[VOXEL_SDF + w] = best.x | (best.y << 8u) | (best.z << 16u) | (best.w << 24u);
+	voxels.words[base + w] = best_dn.x | (best_dn.y << 8u) | (best_dn.z << 16u) | (best_dn.w << 24u);
+	voxels.words[base + 2 * VOXEL_SDF_STRIDE + w] = best_up.x | (best_up.y << 8u) | (best_up.z << 16u) | (best_up.w << 24u);
 }
 #elif defined(ANGE_VOXEL_SDF_Z)
 layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
@@ -117,29 +132,37 @@ void main() {
 	int z = int(gl_LocalInvocationID.x);
 	int x4 = int(gl_WorkGroupID.x);
 	int y = int(gl_WorkGroupID.y);
+	int base = VOXEL_SDF + (int(gl_WorkGroupID.z) << 1) * VOXEL_SDF_STRIDE;
 	if (z == 0) {
 		s_any = 0u;
 	}
 	int w = (z * 32 + y) * 16 + x4;
-	uint p = voxels.words[VOXEL_SDF + w];
+	uint p = voxels.words[base + w];
 	barrier();
 	if (p != 0x40404040u) {
 		atomicOr(s_any, 1u);
 	}
 	barrier();
 	if (s_any == 0u) {
+		voxels.words[base + VOXEL_SDF_STRIDE + w] = 0x40404040u;
 		return;
 	}
 	s_sdf_col[z] = uvec4(p, p >> 8u, p >> 16u, p >> 24u) & 255u;
 	barrier();
-	uvec4 best = s_sdf_col[z];
-	int lim = min(64, int(max(max(best.x, best.y), max(best.z, best.w))));
+	uvec4 best_zn = s_sdf_col[z];
+	uvec4 best_zp = best_zn;
+	int lim = min(64, int(max(max(best_zn.x, best_zn.y), max(best_zn.z, best_zn.w))));
 	for (int r = 1; r < lim; r++) {
-		uvec4 a = (z >= r) ? s_sdf_col[z - r] : uvec4(64u);
-		uvec4 b = (z + r < 64) ? s_sdf_col[z + r] : uvec4(64u);
-		best = min(best, max(uvec4(uint(r)), min(a, b)));
+		uvec4 rv = uvec4(uint(r));
+		if (z >= r) {
+			best_zn = min(best_zn, max(rv, s_sdf_col[z - r]));
+		}
+		if (z + r < 64) {
+			best_zp = min(best_zp, max(rv, s_sdf_col[z + r]));
+		}
 	}
-	voxels.words[VOXEL_SDF + w] = best.x | (best.y << 8u) | (best.z << 16u) | (best.w << 24u);
+	voxels.words[base + w] = best_zn.x | (best_zn.y << 8u) | (best_zn.z << 16u) | (best_zn.w << 24u);
+	voxels.words[base + VOXEL_SDF_STRIDE + w] = best_zp.x | (best_zp.y << 8u) | (best_zp.z << 16u) | (best_zp.w << 24u);
 }
 #else
 layout(local_size_x = 4, local_size_y = 4, local_size_z = 4) in;

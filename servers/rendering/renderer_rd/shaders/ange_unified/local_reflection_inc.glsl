@@ -133,6 +133,68 @@ vec3 ange_refine_surface_radiance(vec3 hit, vec3 normal, vec3 radiance) {
 }
 #endif
 
+#if !defined(MODE_VOXEL_CAPTURE) && defined(ANGE_FORWARD_WORLD_REFLECTIONS) && !defined(WRITE_FOG_MASK) && !defined(UBERSHADER)
+float ange_reflect_world_broad(float roughness, float reflectance, float material_visibility, vec4 broad_surface, inout vec4 local) {
+	if (local.a >= 1.0) {
+		return 0.0;
+	}
+	float available = 1.0 - local.a;
+#if defined(CUSTOM_RADIANCE_USED) || defined(USE_LIGHTMAP)
+	float broad = smoothstep(0.18, 0.35, roughness);
+#else
+	float alpha = roughness * roughness;
+	float a2 = alpha * alpha;
+	const float cone_slope2 = 0.171572875;
+	float tail = a2 * (1.0 + cone_slope2) / (a2 + cone_slope2);
+	float importance = smoothstep(0.04, 0.25, reflectance);
+	vec2 fade_range = mix(vec2(0.18, 0.35), vec2(0.65, 0.85), importance);
+	float broad = mix(tail, 1.0, smoothstep(fade_range.x, fade_range.y, roughness));
+#endif
+	local += vec4(broad_surface.rgb * material_visibility, broad_surface.a) * (available * broad);
+	if (broad >= 1.0 || reflectance <= 0.01) {
+		return 0.0;
+	}
+	return (1.0 - broad) * smoothstep(0.01, 0.04, reflectance) * available;
+}
+
+bool ange_reflect_world_sharp(vec3 origin_base, vec3 dir_view, float sharp_scale, out float out_weight, out vec3 out_radiance) {
+	vec3 direction = normalize(vec3(
+			dot(scene_data.inv_view_matrix[0].xyz, dir_view),
+			dot(scene_data.inv_view_matrix[1].xyz, dir_view),
+			dot(scene_data.inv_view_matrix[2].xyz, dir_view)));
+	vec3 origin = origin_base + 0.04 * direction;
+	if (!inside_voxels(ivec3(floor(origin)))) {
+		out_weight = 0.0;
+		out_radiance = vec3(0.0);
+		return false;
+	}
+	ivec3 cell;
+	int face;
+	float t;
+	float hit_denom;
+	uvec2 material;
+	uint cell_coverage;
+	if (!trace_voxels_mat(origin, direction, 32.0, cell, face, t, hit_denom, material, cell_coverage)) {
+		out_weight = 0.0;
+		out_radiance = vec3(0.0);
+		return false;
+	}
+	float distance_weight = 1.0 - smoothstep(24.0, 32.0, t);
+	vec3 border = min(origin, vec3(VOXEL_SIZE) - origin);
+	out_weight = smoothstep(0.0, 2.0, min(border.x, min(border.y, border.z))) * distance_weight * sharp_scale;
+	out_radiance = vec3(0.0);
+	if (hit_denom < 0.0) {
+		vec3 hit_normal = decode_normal(material.x, face);
+		vec3 hit = origin + direction * t;
+		out_radiance = ange_surface_radiance(cell, face, material, hit, hit_normal);
+		if (ange_unified.gi_sky_ambient_ground.w > 0.5 && (cell_coverage & (1u << (24 + face))) == 0u) {
+			out_radiance = ange_refine_surface_radiance(voxel_params.origin_scale.xyz + hit / voxel_params.origin_scale.w, hit_normal, out_radiance);
+		}
+	}
+	return true;
+}
+#endif
+
 // Fill the uncovered part of a glossy reflection with the first world-space
 // surface it sees. The light cache contains emission, direct and bounced light.
 // An escaped ray retains the normal environment lookup.

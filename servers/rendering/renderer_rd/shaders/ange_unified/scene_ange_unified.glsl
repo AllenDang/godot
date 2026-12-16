@@ -1931,6 +1931,13 @@ void main() {
 	}
 #endif
 
+#if defined(ANGE_FORWARD_WORLD_REFLECTIONS) && !defined(WRITE_FOG_MASK) && !defined(UBERSHADER) && !defined(AMBIENT_LIGHT_DISABLED) && !defined(LIGHT_CLEARCOAT_USED) && !defined(DIFFUSE_TOON) && !defined(SPECULAR_TOON) && !defined(USE_SHADOW_TO_OPACITY) && !defined(MODE_RENDER_DEPTH) && !defined(MODE_GBUFFER) && !defined(MODE_RSM) && !defined(MODE_UNSHADED)
+	vec3 defer_refl_origin = vec3(0.0);
+	hvec3 defer_refl_dir_v = hvec3(0.0);
+	float defer_refl_scale = 0.0;
+	hvec3 defer_sky_ibl = hvec3(0.0);
+	hvec3 defer_env_brdf = hvec3(0.0);
+#endif
 	// The per-instance list uses the same volume priority as the tile pass.
 	uint probe_count = sc_reflection_probes(8u);
 	vec4 local = vec4(0.0);
@@ -1979,7 +1986,15 @@ void main() {
 #if defined(CUSTOM_RADIANCE_USED) || defined(USE_LIGHTMAP)
 		rough_surface = vec4(0.0);
 #endif
+#if defined(ANGE_FORWARD_WORLD_REFLECTIONS) && !defined(WRITE_FOG_MASK) && !defined(UBERSHADER) && !defined(AMBIENT_LIGHT_DISABLED) && !defined(LIGHT_CLEARCOAT_USED) && !defined(DIFFUSE_TOON) && !defined(SPECULAR_TOON) && !defined(USE_SHADOW_TO_OPACITY) && !defined(MODE_RENDER_DEPTH) && !defined(MODE_GBUFFER) && !defined(MODE_RSM) && !defined(MODE_UNSHADED)
+		defer_refl_scale = ange_reflect_world_broad(float(roughness), max(f0_local.r, max(f0_local.g, f0_local.b)), material_visibility, rough_surface, local);
+		if (defer_refl_scale > 0.0) {
+			defer_refl_origin = (world_pos_fwd - voxel_params.origin_scale.xyz) * voxel_params.origin_scale.w + 0.12 * world_n_fwd;
+			defer_refl_dir_v = reflect(-view, indirect_normal);
+		}
+#else
 		ange_reflect_world(world_pos_fwd, world_n_fwd, vec3(reflect(-view, indirect_normal)), float(roughness), max(f0_local.r, max(f0_local.g, f0_local.b)), material_visibility, rough_surface, local);
+#endif
 #ifdef LIGHT_CLEARCOAT_USED
 		if (clearcoat > half(0.0)) {
 			ange_reflect_world(world_pos_fwd, world_n_fwd, vec3(cc_ref_vec), coat_roughness, 0.04 * float(clearcoat), material_visibility, vec4(0.0), local_coat);
@@ -2015,6 +2030,9 @@ void main() {
 #endif
 	}
 #ifdef ANGE_FORWARD_WORLD_REFLECTIONS
+#if defined(ANGE_FORWARD_WORLD_REFLECTIONS) && !defined(WRITE_FOG_MASK) && !defined(UBERSHADER) && !defined(AMBIENT_LIGHT_DISABLED) && !defined(LIGHT_CLEARCOAT_USED) && !defined(DIFFUSE_TOON) && !defined(SPECULAR_TOON) && !defined(USE_SHADOW_TO_OPACITY) && !defined(MODE_RENDER_DEPTH) && !defined(MODE_GBUFFER) && !defined(MODE_RSM) && !defined(MODE_UNSHADED)
+	defer_sky_ibl = indirect_specular_light;
+#endif
 	indirect_specular_light = hvec3(vec3(indirect_specular_light) * (1.0 - local.a) + local.rgb);
 #else
 	if (probe_count > 0u) {
@@ -2041,7 +2059,11 @@ void main() {
 		half ndotv = clamp(dot(normal, view), half(0.0), half(1.0));
 		half a004 = min(r.x * r.x, exp2(half(-9.28) * ndotv)) * r.x + r.y;
 		hvec2 env = hvec2(-1.04, 1.04) * a004 + r.zw;
-		indirect_specular_light *= env.x * f0 + env.y * clamp(half(50.0) * f0.g, metallic, half(1.0));
+		hvec3 env_brdf_term = env.x * f0 + env.y * clamp(half(50.0) * f0.g, metallic, half(1.0));
+#if defined(ANGE_FORWARD_WORLD_REFLECTIONS) && !defined(WRITE_FOG_MASK) && !defined(UBERSHADER) && !defined(AMBIENT_LIGHT_DISABLED) && !defined(LIGHT_CLEARCOAT_USED) && !defined(DIFFUSE_TOON) && !defined(SPECULAR_TOON) && !defined(USE_SHADOW_TO_OPACITY) && !defined(MODE_RENDER_DEPTH) && !defined(MODE_GBUFFER) && !defined(MODE_RSM) && !defined(MODE_UNSHADED)
+		defer_env_brdf = env_brdf_term;
+#endif
+		indirect_specular_light *= env_brdf_term;
 #ifdef LIGHT_CLEARCOAT_USED
 		half geo_NdotV = max(dot(geo_normal, view), half(0.0001));
 		half F_cc = mix(half(0.04), half(1.0), SchlickFresnel(geo_NdotV)) * clearcoat;
@@ -2237,6 +2259,21 @@ void main() {
 	hvec4 out_color = hvec4(emission + ambient_light + diffuse_light + direct_specular_light + indirect_specular_light, alpha);
 #else
 	hvec4 out_color = hvec4(ambient_light + diffuse_light + direct_specular_light, alpha);
+#endif
+#if defined(ANGE_FORWARD_WORLD_REFLECTIONS) && !defined(WRITE_FOG_MASK) && !defined(UBERSHADER) && !defined(AMBIENT_LIGHT_DISABLED) && !defined(LIGHT_CLEARCOAT_USED) && !defined(DIFFUSE_TOON) && !defined(SPECULAR_TOON) && !defined(USE_SHADOW_TO_OPACITY) && !defined(MODE_RENDER_DEPTH) && !defined(MODE_GBUFFER) && !defined(MODE_RSM) && !defined(MODE_UNSHADED)
+	// Run sharp voxel reflection DDA only after all direct lighting and BRDFs have died,
+	// cutting ~25 live GPRs across trace_voxels_mat (algebraically identical to inline apply).
+	if (defer_refl_scale > 0.0) {
+		float rw;
+		vec3 rrad;
+		if (ange_reflect_world_sharp(defer_refl_origin, vec3(defer_refl_dir_v), defer_refl_scale, rw, rrad)) {
+			float mvis = 1.0;
+#ifndef SPECULAR_OCCLUSION_DISABLED
+			mvis = float(material_ao_fwd);
+#endif
+			out_color.rgb += hvec3((mvis * rrad - vec3(defer_sky_ibl)) * rw) * defer_env_brdf;
+		}
+	}
 #endif
 
 // Evaluate forward fog after lighting/GI/reflections/shadows so fog registers do not
