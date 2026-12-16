@@ -171,6 +171,7 @@ void RenderAngeUnified::RenderBufferDataAngeUnified::free_data() {
 	clear_cached_handles();
 	allocated_size = Size2i();
 	allocated_views = 0;
+	depth_ping_index = 0;
 	prev_frame_valid = false;
 	velocity_static_cleared = false;
 	cleared_reactive_mask = RID();
@@ -193,6 +194,7 @@ void RenderAngeUnified::RenderBufferDataAngeUnified::configure(RenderSceneBuffer
 		free_data();
 	}
 	render_buffers = p_render_buffers;
+	depth_ping_index = 0;
 }
 
 void RenderAngeUnified::RenderBufferDataAngeUnified::ensure_allocated(RD::DataFormat p_color_format) {
@@ -239,15 +241,29 @@ void RenderAngeUnified::RenderBufferDataAngeUnified::ensure_allocated(RD::DataFo
 	gbuf0 = make_tex(RD::DATA_FORMAT_R8G8B8A8_UNORM, gbuf_transient_usage);
 	gbuf1 = make_tex(RD::DATA_FORMAT_A2B10G10R10_UNORM_PACK32, gbuf_transient_usage);
 	gbuf2 = make_tex(RD::DATA_FORMAT_R8G8B8A8_UNORM, gbuf_transient_usage);
-	gbuf_depth[0] = make_tex(RD::DATA_FORMAT_R32_SFLOAT, gbuf_depth_usage);
-	gbuf_depth[1] = make_tex(RD::DATA_FORMAT_R32_SFLOAT, gbuf_depth_usage);
-
-	// Clear both ping-pong depth targets once so prev_depth_pyramid is valid immediately.
-	for (int p = 0; p < 2; p++) {
-		RID clear_fb = FramebufferCacheRD::get_singleton()->get_cache(gbuf_depth[p]);
-		Vector<Color> zero_col = { Color(0, 0, 0, 0) };
-		rd->draw_list_begin(clear_fb, RD::DRAW_CLEAR_COLOR_0, zero_col);
-		rd->draw_list_end();
+	depth_ping_index = 0;
+	if (SceneShaderAngeUnified::use_hw_depth_input()) {
+		if (render_buffers->get_msaa_3d() == RSE::VIEWPORT_MSAA_DISABLED && render_buffers->has_texture(RB_SCOPE_BUFFERS, RB_TEX_DEPTH)) {
+			const RID depth = render_buffers->get_depth_texture();
+			RD::TextureFormat format = rd->texture_get_format(depth);
+			format.is_discardable = true;
+			const RID alt = render_buffers->create_texture_from_format(RB_SCOPE_ANGE_UNIFIED, SNAME("depth_ping_alt"), format);
+			// Store the initial far depth even if the first history sample is in a later frame.
+			for (RID target : { depth, alt }) {
+				RID clear_fb = FramebufferCacheRD::get_singleton()->get_cache_multiview(views, target);
+				rd->texture_set_discardable(target, false);
+				rd->draw_list_begin(clear_fb, RD::DRAW_CLEAR_DEPTH, Vector<Color>(), 0.0f);
+				rd->draw_list_end();
+				rd->texture_set_discardable(target, true);
+			}
+		}
+	} else {
+		for (RID &target : gbuf_depth) {
+			target = make_tex(RD::DATA_FORMAT_R32_SFLOAT, gbuf_depth_usage);
+			RID clear_fb = FramebufferCacheRD::get_singleton()->get_cache(target);
+			rd->draw_list_begin(clear_fb, RD::DRAW_CLEAR_COLOR_0, { Color(0, 0, 0, 0) });
+			rd->draw_list_end();
+		}
 	}
 
 	allocated_size = sz;
@@ -259,6 +275,23 @@ void RenderAngeUnified::RenderBufferDataAngeUnified::ensure_allocated(RD::DataFo
 	velocity_static_cleared = false;
 	cleared_reactive_mask = RID();
 	clear_cached_handles();
+}
+
+void RenderAngeUnified::RenderBufferDataAngeUnified::sync_depth_ping(uint32_t p_ping) {
+	if (depth_ping_index != (p_ping & 1u) && render_buffers->has_texture(RB_SCOPE_ANGE_UNIFIED, SNAME("depth_ping_alt"))) {
+		render_buffers->swap_named_textures(RB_SCOPE_BUFFERS, RB_TEX_DEPTH, RB_SCOPE_ANGE_UNIFIED, SNAME("depth_ping_alt"));
+		depth_ping_index = p_ping & 1u;
+	}
+}
+
+RID RenderAngeUnified::RenderBufferDataAngeUnified::get_depth_ping(uint32_t p_ping) const {
+	if (!SceneShaderAngeUnified::use_hw_depth_input()) {
+		return gbuf_depth[p_ping & 1u];
+	}
+	if (!render_buffers->has_texture(RB_SCOPE_ANGE_UNIFIED, SNAME("depth_ping_alt"))) {
+		return RID();
+	}
+	return (p_ping & 1u) == depth_ping_index ? render_buffers->get_depth_texture() : render_buffers->get_texture(RB_SCOPE_ANGE_UNIFIED, SNAME("depth_ping_alt"));
 }
 
 void RenderAngeUnified::RenderBufferDataAngeUnified::set_normal_export(bool p_needed, bool p_wide_roughness) {
@@ -339,8 +372,12 @@ RID RenderAngeUnified::RenderBufferDataAngeUnified::get_main_multipass_fb(RID p_
 	textures.push_back(gbuf0); // 1: GBuf0
 	textures.push_back(gbuf1); // 2: GBuf1
 	textures.push_back(gbuf2); // 3: GBuf2
-	textures.push_back(gbuf_depth[curr_depth_ping]); // 4: GBufDepth
-	textures.push_back(depth_tex); // 5: HardwareDepth
+	const bool hw_depth_input = SceneShaderAngeUnified::use_hw_depth_input();
+	if (!hw_depth_input) {
+		textures.push_back(gbuf_depth[curr_depth_ping]); // 4: GBufDepth
+	}
+	const int depth_att = textures.size();
+	textures.push_back(depth_tex);
 
 	int vis_att = -1;
 	int vel_att = -1;
@@ -360,8 +397,10 @@ RID RenderAngeUnified::RenderBufferDataAngeUnified::get_main_multipass_fb(RID p_
 	pass0.color_attachments.push_back(1);
 	pass0.color_attachments.push_back(2);
 	pass0.color_attachments.push_back(3);
-	pass0.color_attachments.push_back(4);
-	pass0.depth_attachment = 5;
+	if (!hw_depth_input) {
+		pass0.color_attachments.push_back(4);
+	}
+	pass0.depth_attachment = depth_att;
 	if (vis_att >= 0) {
 		pass0.preserve_attachments.push_back(vis_att);
 	}
@@ -383,7 +422,7 @@ RID RenderAngeUnified::RenderBufferDataAngeUnified::get_main_multipass_fb(RID p_
 		pass1.color_attachments.push_back(textures.size());
 		textures.push_back(compact_normal);
 	}
-	pass1.depth_attachment = 5;
+	pass1.depth_attachment = depth_att;
 	if (vis_att >= 0 && !coverage_resolve) {
 		pass1.preserve_attachments.push_back(vis_att);
 	}
@@ -398,14 +437,16 @@ RID RenderAngeUnified::RenderBufferDataAngeUnified::get_main_multipass_fb(RID p_
 		// Flora visibility buffer (R32_UINT VisID + HardwareDepth + Stencil 0x80)
 		RD::FramebufferPass pass2;
 		pass2.color_attachments.push_back(vis_att);
-		pass2.depth_attachment = 5;
+		pass2.depth_attachment = depth_att;
 		pass2.preserve_attachments.push_back(0);
 		if (vel_att >= 0) {
 			pass2.preserve_attachments.push_back(vel_att);
 		}
 		if (coverage_resolve) {
 			for (int attachment : pass1.input_attachments) {
-				pass2.preserve_attachments.push_back(attachment);
+				if (attachment != depth_att) {
+					pass2.preserve_attachments.push_back(attachment);
+				}
 			}
 		}
 		passes.push_back(pass2);
@@ -418,12 +459,14 @@ RID RenderAngeUnified::RenderBufferDataAngeUnified::get_main_multipass_fb(RID p_
 			if (vel_att >= 0) {
 				pass3.color_attachments.push_back(vel_att);
 			}
-			pass3.depth_attachment = 5;
+			pass3.depth_attachment = depth_att;
 			if (coverage_resolve) {
 				// Hardware Early-Stencil ((S & 0x80) == 0) in Tile Lighting culls covered Flora quads
 				// before FS launch, so preserve all G-buffer inputs without a dead 3rd MRT write to gbuf2.
 				for (int attachment : pass1.input_attachments) {
-					pass3.preserve_attachments.push_back(attachment);
+					if (attachment != depth_att) {
+						pass3.preserve_attachments.push_back(attachment);
+					}
 				}
 			}
 			passes.push_back(pass3);
@@ -434,7 +477,7 @@ RID RenderAngeUnified::RenderBufferDataAngeUnified::get_main_multipass_fb(RID p_
 			// Subpass 4: Sky + Custom-Light Escape Hatch + Sorted Transparents
 			RD::FramebufferPass pass4;
 			pass4.color_attachments.push_back(0);
-			pass4.depth_attachment = 5;
+			pass4.depth_attachment = depth_att;
 			if (vel_att >= 0) {
 				pass4.preserve_attachments.push_back(vel_att);
 			}
@@ -444,7 +487,7 @@ RID RenderAngeUnified::RenderBufferDataAngeUnified::get_main_multipass_fb(RID p_
 		// Subpass 2: Sky + Custom-Light Escape Hatch + Sorted Transparents
 		RD::FramebufferPass pass2;
 		pass2.color_attachments.push_back(0);
-		pass2.depth_attachment = 5;
+		pass2.depth_attachment = depth_att;
 		passes.push_back(pass2);
 	}
 
@@ -502,7 +545,7 @@ RID RenderAngeUnified::RenderBufferDataAngeUnified::get_single_forward_fb(bool p
 RID RenderAngeUnified::RenderBufferDataAngeUnified::get_gbuffer_input_uniform_set(RID p_tile_shader_rd) {
 	const uint32_t ping = curr_depth_ping & 1u;
 	GBufferInputUsetEntry &ce = cached_gbuf_input_uset[ping];
-	const RID depth_rid = gbuf_depth[ping];
+	const RID depth_rid = get_depth_ping(ping);
 	if (ce.uset.is_valid() && ce.shader_rd == p_tile_shader_rd && ce.gbuf0_rid == gbuf0 &&
 			ce.gbuf_depth_rid == depth_rid && RD::get_singleton()->uniform_set_is_valid(ce.uset)) {
 		return ce.uset;
@@ -1408,7 +1451,7 @@ void RenderAngeUnified::_sample_shadow_depths(const Ref<RenderBufferDataAngeUnif
 		state.buffer = rd->storage_buffer_create(32 * sizeof(float));
 	}
 	const RID sampler = RendererRD::MaterialStorage::get_singleton()->sampler_rd_get_default(RSE::CANVAS_ITEM_TEXTURE_FILTER_NEAREST, RSE::CANVAS_ITEM_TEXTURE_REPEAT_DISABLED);
-	const RID depth = p_data->gbuf_depth[p_data->last_valid_depth_ping];
+	const RID depth = p_data->get_depth_ping(p_data->last_valid_depth_ping);
 	const RID set = UniformSetCacheRD::get_singleton()->get_cache(sdsm_shader.version_get_shader(sdsm_version, 0), 0,
 			RD::Uniform(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 0, Vector<RID>({ sampler, depth })),
 			RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 1, state.buffer));
@@ -2183,6 +2226,7 @@ void RenderAngeUnified::_render_scene(RenderDataRD *p_render_data, const Color &
 	RendererRD::MaterialStorage::Samplers samplers;
 	const RSE::ViewportMSAA msaa = rb->get_msaa_3d();
 	const bool use_msaa = msaa != RSE::VIEWPORT_MSAA_DISABLED;
+	const bool hw_depth_input = SceneShaderAngeUnified::use_hw_depth_input() && !use_msaa && !is_reflection_probe;
 
 	const auto quality = RendererEnvironmentStorage::get_singleton()->environment_get_unified_lighting(p_render_data->environment);
 	const uint32_t shadow_types = (uint32_t(quality.directional_shadows) << RSE::LIGHT_DIRECTIONAL) |
@@ -2260,6 +2304,9 @@ void RenderAngeUnified::_render_scene(RenderDataRD *p_render_data, const Color &
 		screen_size = rb->get_effective_internal_size();
 		rb_data->ensure_allocated(rb->get_base_data_format());
 		rb_data->curr_depth_ping = rb_data->prev_frame_valid ? (1u - rb_data->last_valid_depth_ping) : 0u;
+		if (hw_depth_input) {
+			rb_data->sync_depth_ping(rb_data->curr_depth_ping);
+		}
 		samplers = rb->get_samplers();
 	} else {
 		ERR_FAIL();
@@ -2553,12 +2600,15 @@ void RenderAngeUnified::_render_scene(RenderDataRD *p_render_data, const Color &
 	// preceding ping only when frame > next_sample_frame (a reset skips it).
 	const bool discard_tile_depth = tile_output && !using_engine_taau && rb_data->curr_depth_ping == 0 &&
 			(rb_data->sdsm.last_view_frame != frame || frame < rb_data->sdsm.next_sample_frame);
-	// SDSM observes the opaque G-buffer, which can differ from final hardware Z.
-	// Keep the original observation on sample frames to preserve cascade fitting.
+	// Sample the current ping before the legacy temporal path refreshes it from final hardware Z.
 	const bool sample_opaque_depth = !is_reflection_probe && !use_msaa && rb_data->sdsm.requested &&
 			rb_data->sdsm.last_view_frame == frame && !rb_data->sdsm.pending && frame >= rb_data->sdsm.next_sample_frame && !is_multiview;
 	const bool discard_replaced_depth = using_engine_taau && !use_msaa && late_depth_writes && full_region &&
 			screen_size == rb->get_internal_size() && !sample_opaque_depth;
+	// With no later depth consumer RDG has no same-frame dependency to keep history alive.
+	const bool preserve_main_depth = hw_depth_input && !discard_tile_depth && !sample_opaque_depth && !motion_vectors_required &&
+			!separate_transparents && !has_after_dof_alpha && !flora_desktop_compute && !global_surface_data.depth_texture_used &&
+			!p_render_data->compositor.is_valid() && !RSG::camera_attributes->camera_attributes_uses_dof(p_render_data->camera_attributes);
 	bool velocity_cleared_by_flora_subpass = false;
 	const bool has_alpha = !render_list[RENDER_LIST_ALPHA].elements.is_empty();
 
@@ -2667,6 +2717,17 @@ void RenderAngeUnified::_render_scene(RenderDataRD *p_render_data, const Color &
 		RID main_fb = rb_data->get_main_multipass_fb(tile_target, use_flora_tile_vis, flora_desktop_compute, flora_has_velocity);
 		RD::FramebufferFormatID main_fb_fmt = RD::get_singleton()->framebuffer_get_format(main_fb);
 
+		if (hw_depth_input && copy_canvas && !is_multiview) {
+			// The canvas copy shader has one output and cannot bind the G-buffer pipeline format.
+			const RID canvas_fb = FramebufferCacheRD::get_singleton()->get_cache(rb->get_internal_texture());
+			const RID canvas_tex = texture_storage->render_target_get_rd_texture(render_target);
+			const bool hdr_rt = texture_storage->render_target_is_using_hdr(render_target);
+			RD::DrawListID canvas_list = RD::get_singleton()->draw_list_begin(canvas_fb, RD::DRAW_IGNORE_COLOR_0, Vector<Color>(), 0.0f, 0, p_render_data->render_region);
+			copy_effects->copy_to_drawlist(canvas_list, RD::get_singleton()->framebuffer_get_format(canvas_fb), canvas_tex, !hdr_rt, rb->get_luminance_multiplier());
+			RD::get_singleton()->draw_list_end();
+			load_color = true;
+		}
+
 		Color cc = clear_color * inverse_luminance_multiplier;
 		cc.a = 0.0f;
 		Vector<Color> clears = {
@@ -2674,15 +2735,18 @@ void RenderAngeUnified::_render_scene(RenderDataRD *p_render_data, const Color &
 			Color(0, 0, 0, 0), // Color 1: GBuf0
 			Color(0.5f, 0.5f, 0, 0), // Color 2: GBuf1
 			Color(1, 0, 0, 0), // Color 3: GBuf2 (a=0 -> invalid/sky flag!)
-			Color(0, 0, 0, 0), // Color 4: GBufDepth (0.0 Reversed-Z far)
 		};
-		uint32_t clear_flags = (load_color ? 0u : uint32_t(RD::DRAW_CLEAR_COLOR_0)) | RD::DRAW_IGNORE_COLOR_1 | RD::DRAW_IGNORE_COLOR_2 | RD::DRAW_IGNORE_COLOR_3 | RD::DRAW_CLEAR_COLOR_4 | RD::DRAW_CLEAR_DEPTH;
+		uint32_t clear_flags = (load_color ? 0u : uint32_t(RD::DRAW_CLEAR_COLOR_0)) | RD::DRAW_IGNORE_COLOR_1 | RD::DRAW_IGNORE_COLOR_2 | RD::DRAW_IGNORE_COLOR_3 | RD::DRAW_CLEAR_DEPTH;
+		if (!hw_depth_input) {
+			clear_flags |= RD::DRAW_CLEAR_COLOR_4;
+			clears.push_back(Color(0, 0, 0, 0)); // GBufDepth (Reversed-Z far)
+		}
 		if (use_flora_tile_vis) {
-			clear_flags |= RD::DRAW_CLEAR_STENCIL | (flora_desktop_compute ? uint32_t(RD::DRAW_CLEAR_COLOR_5) : uint32_t(RD::DRAW_IGNORE_COLOR_5));
-			clears.push_back(Color(0, 0, 0, 0)); // Color 5: FloraVisID (R32_UINT -> 0u when desktop compute reads full screen)
+			clear_flags |= RD::DRAW_CLEAR_STENCIL | (uint32_t(flora_desktop_compute ? RD::DRAW_CLEAR_COLOR_0 : RD::DRAW_IGNORE_COLOR_0) << clears.size());
+			clears.push_back(Color(0, 0, 0, 0)); // FloraVisID
 			if (flora_has_velocity && !flora_desktop_compute) {
-				clear_flags |= RD::DRAW_CLEAR_COLOR_6;
-				clears.push_back(Color(-1.0f, -1.0f, 0.0f, 0.0f)); // Color 6: Velocity static-camera sentinel
+				clear_flags |= uint32_t(RD::DRAW_CLEAR_COLOR_0) << clears.size();
+				clears.push_back(Color(-1.0f, -1.0f, 0.0f, 0.0f)); // Velocity static-camera sentinel
 			}
 		}
 
@@ -2696,13 +2760,16 @@ void RenderAngeUnified::_render_scene(RenderDataRD *p_render_data, const Color &
 			clear_flags |= uint32_t(RD::DRAW_IGNORE_COLOR_0) << clears.size();
 			clears.push_back(Color());
 		}
-		const RID depth_ping = rb_data->gbuf_depth[rb_data->curr_depth_ping];
-		if (discard_tile_depth || discard_replaced_depth) {
+		const RID depth_ping = rb_data->get_depth_ping(rb_data->curr_depth_ping);
+		const bool discard_gbuf_depth = !hw_depth_input && (discard_tile_depth || discard_replaced_depth);
+		if (preserve_main_depth) {
+			RD::get_singleton()->texture_set_discardable(depth_ping, false);
+		} else if (discard_gbuf_depth) {
 			RD::get_singleton()->texture_set_discardable(depth_ping, true);
 		}
 		RD::DrawListID draw_list = RD::get_singleton()->draw_list_begin(main_fb, clear_flags, clears, 0.0f, 0, p_render_data->render_region, RDD::BreadcrumbMarker::OPAQUE_PASS);
 
-		if (copy_canvas && !is_multiview) {
+		if (!hw_depth_input && copy_canvas && !is_multiview) {
 			RID canvas_tex = texture_storage->render_target_get_rd_texture(rb->get_render_target());
 			bool hdr_rt = texture_storage->render_target_is_using_hdr(rb->get_render_target());
 			copy_effects->copy_to_drawlist(draw_list, main_fb_fmt, canvas_tex, !hdr_rt, rb->get_luminance_multiplier());
@@ -2947,9 +3014,9 @@ void RenderAngeUnified::_render_scene(RenderDataRD *p_render_data, const Color &
 			}
 			RD::get_singleton()->draw_list_end();
 		}
-		// The graph has recorded the main store op. Restore persistence before
-		// the full-frame hardware-Z copy (DRAW_IGNORE_COLOR_ALL) or any reuse.
-		if (discard_tile_depth || discard_replaced_depth) {
+		if (preserve_main_depth) {
+			RD::get_singleton()->texture_set_discardable(depth_ping, true);
+		} else if (discard_gbuf_depth) {
 			RD::get_singleton()->texture_set_discardable(depth_ping, false);
 		}
 	}
@@ -3200,9 +3267,10 @@ void RenderAngeUnified::_render_scene(RenderDataRD *p_render_data, const Color &
 					Vector3(), Vector3(), Vector3(1, 1, 1), 0, 0, 0, 0);
 		}
 		rb_data->last_valid_depth_ping = rb_data->curr_depth_ping;
-		rb_data->last_resolved_depth = rb_data->gbuf_depth[rb_data->curr_depth_ping];
 		if (use_msaa) {
 			rb_data->last_resolved_depth = copy_depth ? rb->get_texture_slice(RB_SCOPE_BUFFERS, RB_TEX_BACK_DEPTH, 0, 0) : rb->get_depth_texture(0);
+		} else {
+			rb_data->last_resolved_depth = rb_data->get_depth_ping(rb_data->curr_depth_ping);
 		}
 		rb_data->prev_frame_valid = true;
 		if (!use_msaa && rb_data->sdsm.requested) {
@@ -3232,15 +3300,14 @@ void RenderAngeUnified::_render_scene(RenderDataRD *p_render_data, const Color &
 				}
 				_render_buffers_copy_depth_texture(p_render_data, true, true);
 			}
-			scene_depth = use_msaa ? (resolve_depth ? rb->get_depth_texture() : rb->get_texture(RB_SCOPE_BUFFERS, RB_TEX_BACK_DEPTH)) : rb_data->gbuf_depth[rb_data->curr_depth_ping];
+			scene_depth = use_msaa ? (resolve_depth ? rb->get_depth_texture() : rb->get_texture(RB_SCOPE_BUFFERS, RB_TEX_BACK_DEPTH)) : rb_data->get_depth_ping(rb_data->curr_depth_ping);
 			if (_debug_draw_can_use_effects(get_debug_draw_mode())) {
 				bokeh_dof->process_pre_temporal(p_render_data, use_msaa && !resolve_depth, using_engine_taau);
 			}
 		}
 		// Flora visibility and the compact custom-forward replay also write hardware Z.
-		if (using_engine_taau && !use_msaa && late_depth_writes) {
-			// Refresh this ping from final hardware Z. Both temporal backends
-			// see R32F every frame, and FS can read this exact ping next frame.
+		if (!hw_depth_input && using_engine_taau && !use_msaa && late_depth_writes) {
+			// Only the separate R32F history needs a refresh from final hardware Z.
 			RID fb = FramebufferCacheRD::get_singleton()->get_cache_multiview(rb->get_view_count(), scene_depth);
 			copy_effects->copy_to_fb_rect(rb->get_depth_texture(), fb, Rect2i(Point2i(), screen_size),
 					false, false, false, false, RID(), is_multiview, false, false, false, Rect2(), 1.0f, false);
@@ -3248,7 +3315,7 @@ void RenderAngeUnified::_render_scene(RenderDataRD *p_render_data, const Color &
 		if (using_engine_taau && mobile_taau) {
 			RENDER_TIMESTAMP("PostFX: Temporal Upscale");
 			mobile_taau->process(rb, *p_render_data->scene_data, scene_depth,
-					use_msaa ? RID() : rb_data->gbuf_depth[rb_data->curr_depth_ping ^ 1], compact_export, time_step);
+					use_msaa ? RID() : rb_data->get_depth_ping(rb_data->curr_depth_ping ^ 1u), compact_export, time_step);
 			if (rb_data->prev_frame_valid) {
 				rb_data->last_resolved_color = rb->get_taau_output_texture();
 				rb_data->screen_history.color_uv_offset = -p_render_data->scene_data->taa_jitter * 0.5f;
@@ -3259,6 +3326,10 @@ void RenderAngeUnified::_render_scene(RenderDataRD *p_render_data, const Color &
 		_disable_clear_request(p_render_data);
 	}
 
+	if (hw_depth_input && !discard_tile_depth && !preserve_main_depth && !using_engine_taau && !sample_opaque_depth) {
+		// A late attachment can supersede an earlier sample. Zero-motion blur can also skip sampling entirely.
+		RD::get_singleton()->texture_preserve_depth(rb->get_depth_texture());
+	}
 	_render_buffers_debug_draw(p_render_data);
 }
 
@@ -5131,29 +5202,36 @@ static RD::FramebufferFormatID _get_ange_main_multipass_fb_format_for_pipeline(R
 	att.usage_flags = gbuf_transient_usage;
 	attachments.push_back(att); // 3
 
-	att.format = RD::DATA_FORMAT_R32_SFLOAT;
-	att.usage_flags = gbuf_depth_usage;
-	attachments.push_back(att); // 4
+	const bool hw_depth_input = SceneShaderAngeUnified::use_hw_depth_input();
+	if (!hw_depth_input) {
+		att.format = RD::DATA_FORMAT_R32_SFLOAT;
+		att.usage_flags = gbuf_depth_usage;
+		attachments.push_back(att); // 4
+	}
 
+	const int depth_att = attachments.size();
 	att.format = RenderSceneBuffersRD::get_depth_format(false, false, false);
 	att.usage_flags = RenderSceneBuffersRD::get_depth_usage_bits(false, false, false);
-	attachments.push_back(att); // 5
+	attachments.push_back(att);
 
 	Vector<RD::FramebufferPass> passes;
 	RD::FramebufferPass p0;
-	p0.color_attachments = { 0, 1, 2, 3, 4 };
-	p0.depth_attachment = 5;
+	p0.color_attachments = { 0, 1, 2, 3 };
+	if (!hw_depth_input) {
+		p0.color_attachments.push_back(4);
+	}
+	p0.depth_attachment = depth_att;
 	passes.push_back(p0);
 
 	RD::FramebufferPass p1;
 	p1.input_attachments = { 1, 2, 3, 4 };
 	p1.color_attachments = { 0 };
-	p1.depth_attachment = 5;
+	p1.depth_attachment = depth_att;
 	passes.push_back(p1);
 
 	RD::FramebufferPass p2;
 	p2.color_attachments = { 0 };
-	p2.depth_attachment = 5;
+	p2.depth_attachment = depth_att;
 	passes.push_back(p2);
 
 	return RD::get_singleton()->framebuffer_format_create_multipass(attachments, passes, p_view_count);

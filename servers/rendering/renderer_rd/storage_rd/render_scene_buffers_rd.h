@@ -304,6 +304,7 @@ public:
 	RID get_texture_slice_view(const StringName &p_context, const StringName &p_texture_name, const uint32_t p_layer, const uint32_t p_mipmap, const uint32_t p_layers = 1, const uint32_t p_mipmaps = 1, RD::TextureView p_view = RD::TextureView());
 	Size2i get_texture_slice_size(const StringName &p_context, const StringName &p_texture_name, const uint32_t p_mipmap);
 
+	void swap_named_textures(const StringName &p_context_a, const StringName &p_name_a, const StringName &p_context_b, const StringName &p_name_b);
 	void clear_context(const StringName &p_context);
 	void clear_texture(const StringName &p_context, const StringName &p_texture_name);
 

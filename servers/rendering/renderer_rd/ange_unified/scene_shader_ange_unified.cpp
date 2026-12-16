@@ -386,8 +386,7 @@ void SceneShaderAngeUnified::ShaderData::_create_pipeline(PipelineKey p_pipeline
 	const bool is_sep_trans_pass = (p_pipeline_key.version >= SHADER_VERSION_SEPARATE_TRANSLUCENCY && p_pipeline_key.version <= SHADER_VERSION_SEPARATE_TRANSLUCENCY_LIGHTMAP_MULTIVIEW);
 
 	if (is_gbuffer_pass) {
-		// Subpass 0 writes 5 color targets: SceneColor + GBuf0 + GBuf1 + GBuf2 + GBufDepth
-		blend_state = RD::PipelineColorBlendState::create_disabled(5);
+		blend_state = RD::PipelineColorBlendState::create_disabled(SceneShaderAngeUnified::use_hw_depth_input() ? 4 : 5);
 	} else if (p_pipeline_key.version == SHADER_VERSION_COLOR_FOG_MASK || p_pipeline_key.version == SHADER_VERSION_LIGHTMAP_FOG_MASK || p_pipeline_key.version == SHADER_VERSION_COLOR_FOG_MASK_MULTIVIEW || p_pipeline_key.version == SHADER_VERSION_LIGHTMAP_FOG_MASK_MULTIVIEW) {
 		blend_state = RD::PipelineColorBlendState::create_disabled(2);
 		multisample_state.enable_alpha_to_coverage = alpha_antialiasing_mode != ALPHA_ANTIALIASING_OFF && multisample_state.sample_count != RD::TEXTURE_SAMPLES_1;
@@ -626,6 +625,9 @@ SceneShaderAngeUnified::SceneShaderAngeUnified() {
 void SceneShaderAngeUnified::init(const String p_defines) {
 	RendererRD::MaterialStorage *material_storage = RendererRD::MaterialStorage::get_singleton();
 
+	// XR may supply an external depth image without input attachment usage.
+	hw_depth_input = RD::get_singleton()->has_feature(RD::SUPPORTS_DEPTH_INPUT_ATTACHMENT) && !RendererCompositorRD::get_singleton()->is_xr_enabled() &&
+			RD::get_singleton()->texture_is_format_supported_for_usage(RD::DATA_FORMAT_D32_SFLOAT_S8_UINT, RenderSceneBuffersRD::get_depth_usage_bits(false, false, false));
 	use_fp16 = RD::get_singleton()->has_feature(RD::SUPPORTS_HALF_FLOAT);
 	emulate_point_size = !RD::get_singleton()->has_feature(RD::SUPPORTS_POINT_SIZE);
 
@@ -649,8 +651,13 @@ void SceneShaderAngeUnified::init(const String p_defines) {
 				int shader_group_multiview = fp16 ? SHADER_GROUP_FP16_MULTIVIEW : SHADER_GROUP_FP32_MULTIVIEW;
 				base_define += ubershader ? "\n#define UBERSHADER\n" : "";
 
+				String gbuf_define = base_define + "\n#define MODE_GBUFFER\n";
+				if (!use_hw_depth_input()) {
+					gbuf_define += "#define HAS_GBUF_DEPTH_OUT\n";
+				}
+
 				bool default_enabled = (uint32_t(use_fp16) == fp16);
-				shader_versions.push_back(ShaderRD::VariantDefine(shader_group, base_define + "\n#define MODE_GBUFFER\n", default_enabled)); // SHADER_VERSION_GBUFFER_PASS
+				shader_versions.push_back(ShaderRD::VariantDefine(shader_group, gbuf_define, default_enabled)); // SHADER_VERSION_GBUFFER_PASS
 				shader_versions.push_back(ShaderRD::VariantDefine(shader_group, base_define + "", default_enabled)); // SHADER_VERSION_COLOR_PASS
 				shader_versions.push_back(ShaderRD::VariantDefine(shader_group, base_define + "\n#define USE_LIGHTMAP\n", default_enabled)); // SHADER_VERSION_LIGHTMAP_COLOR_PASS
 				shader_versions.push_back(ShaderRD::VariantDefine(shader_group, base_define + "\n#define MODE_RENDER_DEPTH\n#define SHADOW_PASS\n", default_enabled)); // SHADER_VERSION_SHADOW_PASS
@@ -660,15 +667,15 @@ void SceneShaderAngeUnified::init(const String p_defines) {
 				shader_versions.push_back(ShaderRD::VariantDefine(shader_group, base_define + "\n#define MODE_RSM\n#define MODE_VOXEL_CAPTURE\n", default_enabled));
 				shader_versions.push_back(ShaderRD::VariantDefine(shader_group, base_define + "\n#define MODE_RENDER_MOTION_VECTORS\n", default_enabled)); // SHADER_VERSION_MOTION_VECTORS
 
-				shader_versions.push_back(ShaderRD::VariantDefine(shader_group_multiview, base_define + "\n#define USE_MULTIVIEW\n#define MODE_GBUFFER\n", false)); // SHADER_VERSION_GBUFFER_PASS_MULTIVIEW
+				shader_versions.push_back(ShaderRD::VariantDefine(shader_group_multiview, gbuf_define + "\n#define USE_MULTIVIEW\n", false)); // SHADER_VERSION_GBUFFER_PASS_MULTIVIEW
 				shader_versions.push_back(ShaderRD::VariantDefine(shader_group_multiview, base_define + "\n#define USE_MULTIVIEW\n", false)); // SHADER_VERSION_COLOR_PASS_MULTIVIEW
 				shader_versions.push_back(ShaderRD::VariantDefine(shader_group_multiview, base_define + "\n#define USE_MULTIVIEW\n#define USE_LIGHTMAP\n", false)); // SHADER_VERSION_LIGHTMAP_COLOR_PASS_MULTIVIEW
 				shader_versions.push_back(ShaderRD::VariantDefine(shader_group_multiview, base_define + "\n#define USE_MULTIVIEW\n#define MODE_RENDER_DEPTH\n#define SHADOW_PASS\n", false)); // SHADER_VERSION_SHADOW_PASS_MULTIVIEW
 				shader_versions.push_back(ShaderRD::VariantDefine(shader_group_multiview, base_define + "\n#define USE_MULTIVIEW\n#define MODE_RENDER_MOTION_VECTORS\n", false)); // SHADER_VERSION_MOTION_VECTORS_MULTIVIEW
-				shader_versions.push_back(ShaderRD::VariantDefine(fog_group, base_define + "\n#define MODE_GBUFFER\n#define DEFER_GBUFFER_FOG\n", false));
+				shader_versions.push_back(ShaderRD::VariantDefine(fog_group, gbuf_define + "\n#define DEFER_GBUFFER_FOG\n", false));
 				shader_versions.push_back(ShaderRD::VariantDefine(fog_group, base_define + "\n#define WRITE_FOG_MASK\n", false));
 				shader_versions.push_back(ShaderRD::VariantDefine(fog_group, base_define + "\n#define USE_LIGHTMAP\n#define WRITE_FOG_MASK\n", false));
-				shader_versions.push_back(ShaderRD::VariantDefine(fog_group_multiview, base_define + "\n#define MODE_GBUFFER\n#define DEFER_GBUFFER_FOG\n#define USE_MULTIVIEW\n", false));
+				shader_versions.push_back(ShaderRD::VariantDefine(fog_group_multiview, gbuf_define + "\n#define DEFER_GBUFFER_FOG\n#define USE_MULTIVIEW\n", false));
 				shader_versions.push_back(ShaderRD::VariantDefine(fog_group_multiview, base_define + "\n#define WRITE_FOG_MASK\n#define USE_MULTIVIEW\n", false));
 				shader_versions.push_back(ShaderRD::VariantDefine(fog_group_multiview, base_define + "\n#define USE_LIGHTMAP\n#define WRITE_FOG_MASK\n#define USE_MULTIVIEW\n", false));
 				shader_versions.push_back(ShaderRD::VariantDefine(shader_group, base_define + "\n#define MODE_RSM\n#define MODE_COMPACT\n", default_enabled));

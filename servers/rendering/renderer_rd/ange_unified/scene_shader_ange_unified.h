@@ -41,6 +41,7 @@ class SceneShaderAngeUnified {
 private:
 	static SceneShaderAngeUnified *singleton;
 	static Mutex singleton_mutex;
+	bool hw_depth_input = false;
 
 public:
 	enum ShaderVersion {
@@ -429,6 +430,7 @@ public:
 
 	SceneAngeUnifiedShaderRD shader;
 	ShaderCompiler compiler;
+	static bool use_hw_depth_input() { return singleton->hw_depth_input; }
 	bool use_fp16 = false;
 	bool emulate_point_size = false;
 

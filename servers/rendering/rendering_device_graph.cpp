@@ -407,8 +407,27 @@ void RenderingDeviceGraph::_check_discardable_attachment_dependency(ResourceTrac
 		return;
 	}
 
+	_store_attachment(p_resource_tracker, p_previous_command_index, needs_depth_or_color_store, needs_stencil_store);
+}
+
+// Next-frame samples cannot create graph dependencies. Preserve depth from the
+// last draw (or partial draws) without forcing a stencil store or changing loads.
+void RenderingDeviceGraph::preserve_depth_attachment(ResourceTracker *p_tracker) {
+	if (!p_tracker->is_discardable || p_tracker->command_frame != tracking_frame || p_tracker->write_command_or_list_index < 0) {
+		return;
+	}
+	if (p_tracker->write_command_list_enabled) {
+		for (int32_t i = p_tracker->write_command_or_list_index; i >= 0; i = write_slice_list_nodes[i].next_list_index) {
+			_store_attachment(p_tracker, write_slice_list_nodes[i].command_index, true, false);
+		}
+	} else {
+		_store_attachment(p_tracker, p_tracker->write_command_or_list_index, true, false);
+	}
+}
+
+void RenderingDeviceGraph::_store_attachment(ResourceTracker *p_resource_tracker, int32_t p_command_index, bool p_store_color_or_depth, bool p_store_stencil) {
 	// Check if the previous command is a draw list.
-	uint32_t previous_command_offset = command_data_offsets[p_previous_command_index];
+	uint32_t previous_command_offset = command_data_offsets[p_command_index];
 	RecordedDrawListCommand *previous_draw_list_command = reinterpret_cast<RecordedDrawListCommand *>(&command_data[previous_command_offset]);
 	if (previous_draw_list_command->type != RecordedCommand::TYPE_DRAW_LIST) {
 		return;
@@ -418,10 +437,10 @@ void RenderingDeviceGraph::_check_discardable_attachment_dependency(ResourceTrac
 	ResourceTracker **trackers = previous_draw_list_command->trackers();
 	for (uint32_t i = 0; i < previous_draw_list_command->trackers_count; i++) {
 		if (trackers[i] == p_resource_tracker) {
-			if (needs_depth_or_color_store) {
+			if (p_store_color_or_depth) {
 				previous_draw_list_command->store_ops()[i] = RDD::ATTACHMENT_STORE_OP_STORE;
 			}
-			if (needs_stencil_store) {
+			if (p_store_stencil) {
 				previous_draw_list_command->stencil_store_ops()[i] = RDD::ATTACHMENT_STORE_OP_STORE;
 			}
 			return;

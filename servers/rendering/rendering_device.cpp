@@ -3268,6 +3268,15 @@ void RenderingDevice::texture_set_discardable(RID p_texture, bool p_discardable)
 	}
 }
 
+void RenderingDevice::texture_preserve_depth(RID p_texture) {
+	ERR_RENDER_THREAD_GUARD();
+	Texture *texture = texture_owner.get_or_null(p_texture);
+	ERR_FAIL_NULL(texture);
+	ERR_FAIL_COND(!(texture->usage_flags & TEXTURE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT) || texture->owner.is_valid());
+	ERR_FAIL_NULL(texture->draw_tracker);
+	draw_graph.preserve_depth_attachment(texture->draw_tracker);
+}
+
 bool RenderingDevice::texture_is_discardable(RID p_texture) {
 	ERR_RENDER_THREAD_GUARD_V(false);
 
@@ -3437,9 +3446,11 @@ RDD::RenderPassID RenderingDevice::_render_pass_create(RenderingDeviceDriver *p_
 			subpass.color_references.push_back(reference);
 		}
 
+		bool used_as_depth_input = false;
 		for (int j = 0; j < pass->input_attachments.size(); j++) {
 			int32_t attachment = pass->input_attachments[j];
 			RDD::AttachmentReference reference;
+			reference.aspect = RDD::TEXTURE_ASPECT_COLOR_BIT;
 			if (attachment == ATTACHMENT_UNUSED) {
 				reference.attachment = RDD::AttachmentReference::UNUSED;
 				reference.layout = RDD::TEXTURE_LAYOUT_UNDEFINED;
@@ -3448,10 +3459,19 @@ RDD::RenderPassID RenderingDevice::_render_pass_create(RenderingDeviceDriver *p_
 				ERR_FAIL_COND_V_MSG(!(p_attachments[attachment].usage_flags & TEXTURE_USAGE_INPUT_ATTACHMENT_BIT), RDD::RenderPassID(), "Invalid framebuffer format attachment(" + itos(attachment) + "), in pass (" + itos(i) + "), it isn't marked as an input texture.");
 				ERR_FAIL_COND_V_MSG(attachment_last_pass[attachment] == i, RDD::RenderPassID(), "Invalid framebuffer format attachment(" + itos(attachment) + "), in pass (" + itos(i) + "), it already was used for something else before in this pass.");
 				reference.attachment = attachment_remap[attachment];
-				reference.layout = RDD::TEXTURE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+				const bool is_depth_stencil = (p_attachments[attachment].usage_flags & TEXTURE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT) != 0;
+				if (is_depth_stencil) {
+					ERR_FAIL_COND_V_MSG(!p_driver->has_feature(SUPPORTS_DEPTH_INPUT_ATTACHMENT), RDD::RenderPassID(), "The driver does not support depth input attachments.");
+					reference.layout = RDD::TEXTURE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL;
+					reference.aspect = RDD::TEXTURE_ASPECT_DEPTH_BIT;
+					if (attachment == pass->depth_attachment) {
+						used_as_depth_input = true;
+					}
+				} else {
+					reference.layout = RDD::TEXTURE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+				}
 				attachment_last_pass[attachment] = i;
 			}
-			reference.aspect = RDD::TEXTURE_ASPECT_COLOR_BIT;
 			subpass.input_references.push_back(reference);
 		}
 
@@ -3486,9 +3506,11 @@ RDD::RenderPassID RenderingDevice::_render_pass_create(RenderingDeviceDriver *p_
 			int32_t attachment = pass->depth_attachment;
 			ERR_FAIL_INDEX_V_MSG(attachment, p_attachments.size(), RDD::RenderPassID(), "Invalid framebuffer depth format attachment(" + itos(attachment) + "), in pass (" + itos(i) + "), depth attachment.");
 			ERR_FAIL_COND_V_MSG(!(p_attachments[attachment].usage_flags & TEXTURE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT), RDD::RenderPassID(), "Invalid framebuffer depth format attachment(" + itos(attachment) + "), in pass (" + itos(i) + "), it's marked as depth, but it's not a depth attachment.");
-			ERR_FAIL_COND_V_MSG(attachment_last_pass[attachment] == i, RDD::RenderPassID(), "Invalid framebuffer depth format attachment(" + itos(attachment) + "), in pass (" + itos(i) + "), it already was used for something else before in this pass.");
+			// The input and resolve loops already reject conflicts with color or resolve attachments.
+			ERR_FAIL_COND_V_MSG(used_as_depth_input && pass->depth_resolve_attachment != ATTACHMENT_UNUSED, RDD::RenderPassID(), "A read-only depth input attachment cannot be resolved.");
+			ERR_FAIL_COND_V_MSG(attachment_last_pass[attachment] == i && !used_as_depth_input, RDD::RenderPassID(), "Invalid framebuffer depth format attachment(" + itos(attachment) + "), in pass (" + itos(i) + "), it already was used for something else before in this pass.");
 			subpass.depth_stencil_reference.attachment = attachment_remap[attachment];
-			subpass.depth_stencil_reference.layout = RDD::TEXTURE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
+			subpass.depth_stencil_reference.layout = used_as_depth_input ? RDD::TEXTURE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL : RDD::TEXTURE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
 			attachment_last_pass[attachment] = i;
 
 			if (is_multisample_first) {
@@ -3563,6 +3585,14 @@ RDD::RenderPassID RenderingDevice::_render_pass_create(RenderingDeviceDriver *p_
 				dependency.dst_stages = (RDD::PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT | RDD::PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT | RDD::PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT | RDD::PIPELINE_STAGE_FRAGMENT_SHADER_BIT);
 				dependency.src_access = (RDD::BARRIER_ACCESS_COLOR_ATTACHMENT_WRITE_BIT | RDD::BARRIER_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT);
 				dependency.dst_access = (RDD::BARRIER_ACCESS_COLOR_ATTACHMENT_READ_BIT | RDD::BARRIER_ACCESS_COLOR_ATTACHMENT_WRITE_BIT | RDD::BARRIER_ACCESS_DEPTH_STENCIL_ATTACHMENT_READ_BIT | RDD::BARRIER_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT | RDD::BARRIER_ACCESS_INPUT_ATTACHMENT_READ_BIT);
+				// Finish input reads before a subsequent subpass restores the writable depth layout.
+				for (const RDD::AttachmentReference &input : subpasses[p_src].input_references) {
+					if (input.layout == RDD::TEXTURE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL) {
+						dependency.src_stages.set_flag(RDD::PIPELINE_STAGE_FRAGMENT_SHADER_BIT);
+						dependency.src_access.set_flag(RDD::BARRIER_ACCESS_INPUT_ATTACHMENT_READ_BIT);
+						break;
+					}
+				}
 				dependency.is_by_region = true;
 				subpass_dependencies.push_back(dependency);
 			};
@@ -3581,6 +3611,11 @@ RDD::RenderPassID RenderingDevice::_render_pass_create(RenderingDeviceDriver *p_
 						if (prev_sp.depth_stencil_reference.attachment == p_remapped_att ||
 								prev_sp.depth_resolve_reference.attachment == p_remapped_att) {
 							return true;
+						}
+						for (const RDD::AttachmentReference &r : prev_sp.input_references) {
+							if (r.attachment == p_remapped_att && r.layout == RDD::TEXTURE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL) {
+								return true;
+							}
 						}
 						for (const RDD::AttachmentReference &r : prev_sp.color_references) {
 							if (r.attachment == p_remapped_att) {

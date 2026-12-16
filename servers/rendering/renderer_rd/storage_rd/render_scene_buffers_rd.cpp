@@ -710,6 +710,13 @@ Size2i RenderSceneBuffersRD::get_texture_slice_size(const StringName &p_context,
 	return named_texture.sizes[p_mipmap];
 }
 
+void RenderSceneBuffersRD::swap_named_textures(const StringName &p_context_a, const StringName &p_name_a, const StringName &p_context_b, const StringName &p_name_b) {
+	NamedTexture *a = named_textures.getptr(NTKey(p_context_a, p_name_a));
+	NamedTexture *b = named_textures.getptr(NTKey(p_context_b, p_name_b));
+	ERR_FAIL_COND(!a || !b);
+	SWAP(*a, *b);
+}
+
 void RenderSceneBuffersRD::clear_context(const StringName &p_context) {
 	Vector<NTKey> to_free; // free these
 
@@ -1117,12 +1124,15 @@ RD::DataFormat RenderSceneBuffersRD::get_depth_format(bool p_resolve, bool p_msa
 		// Use R32 for resolve on Forward+ (p_storage == true), or if we don't support depth resolve.
 		return RD::DATA_FORMAT_R32_SFLOAT;
 	} else {
+		const uint32_t usage = get_depth_usage_bits(p_resolve, p_msaa, p_storage);
+		// Match the R32F G-buffer history in both render buffers and precompiled framebuffer formats.
+		const bool prefer_float = p_storage || (usage & RD::TEXTURE_USAGE_INPUT_ATTACHMENT_BIT);
 		const RenderingDeviceCommons::DataFormat preferred_formats[2] = {
-			p_storage ? RD::DATA_FORMAT_D32_SFLOAT_S8_UINT : RD::DATA_FORMAT_D24_UNORM_S8_UINT,
-			p_storage ? RD::DATA_FORMAT_D24_UNORM_S8_UINT : RD::DATA_FORMAT_D32_SFLOAT_S8_UINT
+			prefer_float ? RD::DATA_FORMAT_D32_SFLOAT_S8_UINT : RD::DATA_FORMAT_D24_UNORM_S8_UINT,
+			prefer_float ? RD::DATA_FORMAT_D24_UNORM_S8_UINT : RD::DATA_FORMAT_D32_SFLOAT_S8_UINT
 		};
 
-		return RD::get_singleton()->texture_is_format_supported_for_usage(preferred_formats[0], get_depth_usage_bits(p_resolve, p_msaa, p_storage)) ? preferred_formats[0] : preferred_formats[1];
+		return RD::get_singleton()->texture_is_format_supported_for_usage(preferred_formats[0], usage) ? preferred_formats[0] : preferred_formats[1];
 	}
 }
 
@@ -1162,6 +1172,9 @@ uint32_t RenderSceneBuffersRD::get_depth_usage_bits(bool p_resolve, bool p_msaa,
 		}
 	} else {
 		usage_bits |= RD::TEXTURE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT;
+		if (!p_storage && RD::get_singleton()->has_feature(RD::SUPPORTS_DEPTH_INPUT_ATTACHMENT)) {
+			usage_bits |= RD::TEXTURE_USAGE_INPUT_ATTACHMENT_BIT;
+		}
 	}
 
 	return usage_bits;

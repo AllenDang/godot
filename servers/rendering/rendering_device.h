@@ -497,6 +497,7 @@ public:
 
 	void texture_set_discardable(RID p_texture, bool p_discardable);
 	bool texture_is_discardable(RID p_texture);
+	void texture_preserve_depth(RID p_texture);
 
 public:
 	/*************/

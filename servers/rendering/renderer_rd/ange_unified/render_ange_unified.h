@@ -204,7 +204,7 @@ private:
 		RID gbuf0; // RGBA8_UNORM: Albedo.rgb + Roughness
 		RID gbuf1; // RGB10A2_UNORM: OctNormal(10+10) + ParamB(10) + ShadingModel(2)
 		RID gbuf2; // RGBA8_UNORM: AO + ParamG + ParamB2 + Flags
-		RID gbuf_depth[2]; // Ping-pong R32_SFLOAT Reversed-Z depth (zero-copy prev_depth!)
+		RID gbuf_depth[2]; // R32F history when hardware depth cannot be an input attachment.
 
 		RID last_resolved_color;
 		RID last_resolved_depth;
@@ -226,6 +226,7 @@ private:
 			bool requested = false;
 		} sdsm;
 
+		uint32_t depth_ping_index = 0;
 		uint32_t curr_depth_ping = 0;
 		uint32_t last_valid_depth_ping = 0;
 		bool prev_frame_valid = false;
@@ -262,6 +263,8 @@ private:
 		}
 
 		void ensure_allocated(RD::DataFormat p_color_format);
+		void sync_depth_ping(uint32_t p_ping);
+		RID get_depth_ping(uint32_t p_ping) const;
 		RID tile_color;
 		RID compact_normal;
 		bool gbuf0_wide = false;

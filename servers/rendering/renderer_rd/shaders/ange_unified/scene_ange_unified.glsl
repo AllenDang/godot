@@ -983,7 +983,9 @@ layout(location = 1) out vec2 reactive_coverage;
 layout(location = 1) out vec4 gbuf0_out;
 layout(location = 2) out vec4 gbuf1_out;
 layout(location = 3) out vec4 gbuf2_out;
+#ifdef HAS_GBUF_DEPTH_OUT
 layout(location = 4) out float gbuf_depth_out;
+#endif
 
 #else
 
@@ -1609,7 +1611,9 @@ void main() {
 	gbuf0_out = vec4(0.0, 0.0, 0.0, float(roughness));
 	gbuf1_out = vec4(ange_oct_pack_normal(normalize(vec3(normal))), 0.0, 0.0);
 	gbuf2_out = vec4(0.0); // Unshaded color is already complete.
+#ifdef HAS_GBUF_DEPTH_OUT
 	gbuf_depth_out = gl_FragCoord.z;
+#endif
 	return;
 #else
 	// Shaded surface: SceneColor stores exposed EMISSION (attenuated by fog transmittance if any),
@@ -1689,7 +1693,9 @@ void main() {
 	gbuf0_out = vec4(clamp(vec3(albedo), vec3(0.0), vec3(1.0)), clamp(float(roughness), 0.0, 1.0));
 	gbuf1_out = vec4(oct_n.x, oct_n.y, g1_b, float(shading_model) / 3.0);
 	gbuf2_out = vec4(clamp(float(ao), 0.0, 1.0), g2_g, g2_b, float(gbuf_flags) / 255.0);
+#ifdef HAS_GBUF_DEPTH_OUT
 	gbuf_depth_out = gl_FragCoord.z;
+#endif
 	return;
 #endif
 #endif // MODE_GBUFFER
