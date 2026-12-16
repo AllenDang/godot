@@ -180,7 +180,7 @@ TemporalKernels::TemporalKernels() {
 	shader.initialize({ "#define CONVERT", "#define CONVERT\n#define SAVE_DEPTH", "#define CONVERT\n#define NATIVE_CONVERT", "#define RESTORE_EXPOSURE", fp16_def, fp16_def + "#define TSR", fp16_def + "#define TSR\n#define TSR_ZERO_MOTION", "#define PUBLISH", "#define PUBLISH\n#define DIAPHRAGM" });
 	version = shader.version_create();
 	constexpr int attachments[] = { 3, 4, 3, 1, 1, 3, 2, 1, 1 };
-	static_assert(std::size(attachments) == PASS_COUNT);
+	static_assert(sizeof(attachments) / sizeof(attachments[0]) == PASS_COUNT);
 	for (int i = 0; i < PASS_COUNT; ++i) {
 		pipelines[i].setup(shader.version_get_shader(version, i), RD::RENDER_PRIMITIVE_TRIANGLES, {}, {}, {}, RD::PipelineColorBlendState::create_disabled(attachments[i]), 0);
 	}
