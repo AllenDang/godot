@@ -820,6 +820,18 @@ bool RenderingShaderContainerMetal::_set_code_from_spirv(const ReflectShader &p_
 			}
 		}
 
+		if (stage == RDC::SHADER_STAGE_FRAGMENT) {
+			bool has_active_color_output = false;
+			for (const Resource &res : resources.stage_outputs) {
+				if (active.count(res.id) && !compiler.has_decoration(res.id, spv::DecorationBuiltIn)) {
+					has_active_color_output = true;
+					break;
+				}
+			}
+			const bool has_msl_color_attr = source.find("[[color(") != std::string::npos;
+			mtl_reflection_data.set_has_msl_fragment_color_output(has_active_color_output && has_msl_color_attr);
+		}
+
 		stage_data.is_position_invariant = compiler.is_position_invariant();
 		stage_data.supports_fast_math = !entry_point.flags.get(spv::ExecutionModeSignedZeroInfNanPreserve);
 		stage_data.effective_disable_fast_math = ShaderCompilePolicy::effective_disable(get_compile_flags(), stage_data.supports_fast_math);
@@ -919,7 +931,7 @@ bool RenderingShaderContainerMetal::HeaderData::has_valid_profile() const {
 	if (!known_msl || uint32_t(profile.gpu) < 1001 || uint32_t(profile.gpu) > 1009 ||
 			!valid_profile_os_version(profile.platform, profile.min_os_version) ||
 			(!os_min_version.is_null() && !valid_profile_os_version(profile.platform, os_min_version)) ||
-			(flags & ~(NEEDS_VIEW_MASK_BUFFER | USES_ARGUMENT_BUFFERS | NEEDS_DEBUG_LOGGING))) {
+			(flags & ~(NEEDS_VIEW_MASK_BUFFER | USES_ARGUMENT_BUFFERS | NEEDS_DEBUG_LOGGING | HAS_MSL_FRAGMENT_COLOR_OUTPUT))) {
 		return false;
 	}
 	if (profile.platform == MetalDeviceProfile::Platform::visionOS && profile.gpu < MetalDeviceProfile::GPU::Apple8) {

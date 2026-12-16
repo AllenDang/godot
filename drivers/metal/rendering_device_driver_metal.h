@@ -787,7 +787,7 @@ private:
 	bool _can_add_to_pipeline_archive(MTL::BinaryArchive *p_archive, bool p_is_compute, uint64_t p_pipeline_key_hash = 0, bool p_check_unarchivable = false);
 	void _record_pipeline_archive_addition(MTL::BinaryArchive *p_archive, bool p_is_compute, uint64_t p_pipeline_key_hash = 0, NS::SharedPtr<MTL::RenderPipelineDescriptor> p_desc = nullptr, const CharString &p_shader_name = CharString());
 	void _clear_recorded_render_archive_entries_for(MTL::BinaryArchive *p_owner);
-	bool _try_self_heal_render_archive(MTL::BinaryArchive *p_archive, const String &p_cache_path, const String &p_tmp_path, const String &p_initial_error, bool p_enforce_cap);
+	bool _try_self_heal_render_archive(MTL::BinaryArchive *p_archive, const String &p_cache_path, const String &p_tmp_path, const String &p_initial_error, bool p_enforce_cap, String *r_diag_reason = nullptr);
 	void _serialize_archive_to_path(MTL::BinaryArchive *p_archive, const String &p_cache_path, uint32_t p_archive_count);
 	bool _compute_archive_has_active_compiles() const;
 	bool _claim_idle_compute_archive_flush(MTL::BinaryArchive *p_archive, uint64_t p_idle_epoch);

@@ -1036,6 +1036,7 @@ public:
 	bool needs_view_mask_buffer = false;
 	bool modules_destroyed = false;
 	uint32_t fragment_output_mask = 0;
+	bool has_msl_fragment_color_output = false;
 	std::atomic<bool> has_cached_pso{ false };
 
 	std::shared_ptr<MDLibrary> vert;

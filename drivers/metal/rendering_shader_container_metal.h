@@ -51,6 +51,7 @@ public:
 			NEEDS_VIEW_MASK_BUFFER = 1 << 0,
 			USES_ARGUMENT_BUFFERS = 1 << 1,
 			NEEDS_DEBUG_LOGGING = 1 << 2,
+			HAS_MSL_FRAGMENT_COLOR_OUTPUT = 1 << 3,
 
 			/// A special value indicating that the shader failed to compile, so the compiled library data is invalid and should be ignored.
 			INVALID_SHADER = 0xFFFFFFFF,
@@ -108,6 +109,19 @@ public:
 				flags |= NEEDS_DEBUG_LOGGING;
 			} else {
 				flags &= ~NEEDS_DEBUG_LOGGING;
+			}
+		}
+
+		/// Returns `true` if the compiled MSL fragment stage declares at least one active color output.
+		bool has_msl_fragment_color_output() const {
+			return flags & HAS_MSL_FRAGMENT_COLOR_OUTPUT;
+		}
+
+		void set_has_msl_fragment_color_output(bool p_value) {
+			if (p_value) {
+				flags |= HAS_MSL_FRAGMENT_COLOR_OUTPUT;
+			} else {
+				flags &= ~HAS_MSL_FRAGMENT_COLOR_OUTPUT;
 			}
 		}
 
@@ -203,7 +217,9 @@ private:
 public:
 	// Version4 fixes the argument-buffer size-table ABI for every storage set,
 	// including sets created with shaders which do not themselves use length().
-	static constexpr uint32_t FORMAT_VERSION = 4;
+	// Version5 records HAS_MSL_FRAGMENT_COLOR_OUTPUT from compiled MSL fragment output analysis.
+	// Version6 invalidates pre-f0a1233a4 caches that stored stale fragment_output_mask under version 5.
+	static constexpr uint32_t FORMAT_VERSION = 6;
 	static void append_compile_policy_arguments(List<String> &r_args, const StageData &p_stage);
 #ifdef TESTS_ENABLED
 	struct OfflineCompileTestResult {

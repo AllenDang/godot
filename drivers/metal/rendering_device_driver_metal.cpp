@@ -2391,6 +2391,7 @@ RDD::ShaderID RenderingDeviceDriverMetal::shader_create_from_container(const Ref
 				libraries[RDD::ShaderStage::SHADER_STAGE_VERTEX],
 				libraries[RDD::ShaderStage::SHADER_STAGE_FRAGMENT]);
 		rs->fragment_output_mask = refl.fragment_output_mask;
+		rs->has_msl_fragment_color_output = mtl_reflection_data.has_msl_fragment_color_output();
 		shader = rs;
 	}
 
@@ -3490,14 +3491,23 @@ void RenderingDeviceDriverMetal::_record_pipeline_archive_addition(MTL::BinaryAr
 					archive_committed_path = String();
 					archive_recorded_overflowed = false;
 				}
-				if (archive_recorded_entries.size() < MAX_RECORDED_RENDER_ARCHIVE_ENTRIES) {
-					RecordedRenderArchiveEntry entry;
-					entry.pipeline_key_hash = p_pipeline_key_hash;
-					entry.descriptor = std::move(p_desc);
-					entry.shader_name = p_shader_name;
-					archive_recorded_entries.push_back(std::move(entry));
-				} else {
-					archive_recorded_overflowed = true;
+				bool duplicate = false;
+				for (uint32_t i = 0; i < archive_recorded_entries.size(); ++i) {
+					if (archive_recorded_entries[i].pipeline_key_hash == p_pipeline_key_hash) {
+						duplicate = true;
+						break;
+					}
+				}
+				if (!duplicate) {
+					if (archive_recorded_entries.size() < MAX_RECORDED_RENDER_ARCHIVE_ENTRIES) {
+						RecordedRenderArchiveEntry entry;
+						entry.pipeline_key_hash = p_pipeline_key_hash;
+						entry.descriptor = std::move(p_desc);
+						entry.shader_name = p_shader_name;
+						archive_recorded_entries.push_back(std::move(entry));
+					} else {
+						archive_recorded_overflowed = true;
+					}
 				}
 			}
 		}
@@ -3665,50 +3675,95 @@ static bool _parse_metal_archive_pipeline_index(const String &p_error, int64_t &
 	return r_index >= 0;
 }
 
-bool RenderingDeviceDriverMetal::_try_self_heal_render_archive(MTL::BinaryArchive *p_archive, const String &p_cache_path, const String &p_tmp_path, const String &p_initial_error, bool p_enforce_cap) {
+bool RenderingDeviceDriverMetal::_try_self_heal_render_archive(MTL::BinaryArchive *p_archive, const String &p_cache_path, const String &p_tmp_path, const String &p_initial_error, bool p_enforce_cap, String *r_diag_reason) {
+	auto set_diag = [&](const String &p_reason) {
+		if (r_diag_reason != nullptr) {
+			*r_diag_reason = p_reason;
+		}
+	};
+
 	if (device == nullptr || p_archive == nullptr) {
+		set_diag("missing device or archive");
+		print_verbose("Metal binary archive self-heal skipped: missing device or archive.");
 		return false;
 	}
 
-	LocalVector<RecordedRenderArchiveEntry> recorded;
-	uint32_t committed_count = 0;
-	String committed_path;
-	HashSet<uint64_t> already_quarantined;
-	{
-		MutexLock lock(archive_mutex);
-		if (archive_recorded_owner != p_archive || archive_recorded_entries.is_empty()) {
-			return false;
-		}
-		recorded = std::move(archive_recorded_entries);
-		archive_recorded_entries.clear();
-		committed_count = archive_committed_entry_count;
-		committed_path = archive_committed_path;
-		archive_recorded_overflowed = false;
-		already_quarantined = unarchivable_render_pipeline_keys;
-	}
-
+	// Verify probe writeability before moving/clearing archive_recorded_entries so a
+	// transient directory/permission error does not discard recorded entries.
 	const String probe_tmp_path = p_tmp_path + ".heal";
 	{
 		Ref<FileAccess> probe_check = FileAccess::open(probe_tmp_path, FileAccess::WRITE);
 		if (probe_check.is_null()) {
+			set_diag(vformat("cannot write probe file '%s'", probe_tmp_path));
+			print_verbose(vformat("Metal binary archive self-heal skipped: cannot write probe file '%s'.", probe_tmp_path));
 			return false;
 		}
 		probe_check.unref();
 		DirAccess::remove_absolute(probe_tmp_path);
 	}
 
+	LocalVector<RecordedRenderArchiveEntry> recorded;
+	uint32_t committed_count = 0;
+	String committed_path;
+	uint32_t current_write_idx = 0;
+	HashSet<uint64_t> already_quarantined;
+	bool has_recorded = false;
+	bool owner_mismatch = false;
+	{
+		MutexLock lock(archive_mutex);
+		current_write_idx = archive_write_layer_index;
+		if (archive_recorded_owner == p_archive && !archive_recorded_entries.is_empty()) {
+			recorded = std::move(archive_recorded_entries);
+			archive_recorded_entries.clear();
+			committed_count = archive_committed_entry_count;
+			committed_path = archive_committed_path;
+			archive_recorded_overflowed = false;
+			already_quarantined = unarchivable_render_pipeline_keys;
+			has_recorded = true;
+		} else {
+			owner_mismatch = (archive_recorded_owner != p_archive);
+		}
+	}
+	if (!has_recorded) {
+		set_diag(owner_mismatch ? "archive_recorded_owner mismatch" : "no recorded render pipeline entries");
+		print_verbose("Metal binary archive self-heal skipped: no recorded render pipeline entries for active archive.");
+		return false;
+	}
+
+	// Never load committed_path via bdesc->setUrl() to mutate and re-serialize: Metal
+	// rejects re-serializing mutated disk-backed archives. When a committed layer already
+	// exists on disk, salvage recorded entries into a fresh .delta layer and keep
+	// committed_path untouched on disk (promoted to read-only layers when advancing).
+	const bool preserve_committed_layer = !committed_path.is_empty() && FileAccess::exists(committed_path);
+	const uint32_t next_write_idx = (preserve_committed_layer && (current_write_idx + 1u < MAX_READONLY_ARCHIVE_LAYERS))
+			? (current_write_idx + 1u)
+			: current_write_idx;
+	const bool advancing_layer = (next_write_idx != current_write_idx);
+	const String target_path = preserve_committed_layer
+			? metal_archive_layer_path(_pipeline_get_cache_path(), next_write_idx)
+			: p_cache_path;
+	const String target_tmp_path = (target_path == p_cache_path)
+			? p_tmp_path
+			: _make_archive_temp_path(target_path);
+
 	LocalVector<uint32_t> remaining;
 	remaining.reserve(recorded.size());
-	for (uint32_t i = 0; i < recorded.size(); ++i) {
-		if (recorded[i].descriptor && !already_quarantined.has(recorded[i].pipeline_key_hash)) {
-			remaining.push_back(i);
+	{
+		HashSet<uint64_t> seen_keys;
+		for (uint32_t i = 0; i < recorded.size(); ++i) {
+			if (recorded[i].descriptor &&
+					!already_quarantined.has(recorded[i].pipeline_key_hash) &&
+					!seen_keys.has(recorded[i].pipeline_key_hash)) {
+				seen_keys.insert(recorded[i].pipeline_key_hash);
+				remaining.push_back(i);
+			}
 		}
 	}
 
 	HashSet<uint64_t> newly_quarantined_keys;
 	LocalVector<String> quarantined_names;
 
-	auto quarantine_entry = [&](uint32_t p_idx) {
+	auto record_quarantine = [&](uint32_t p_idx) {
 		const uint64_t key_hash = recorded[p_idx].pipeline_key_hash;
 		if (!newly_quarantined_keys.has(key_hash)) {
 			newly_quarantined_keys.insert(key_hash);
@@ -3716,6 +3771,11 @@ bool RenderingDeviceDriverMetal::_try_self_heal_render_archive(MTL::BinaryArchiv
 			String sname = (name_cstr != nullptr && name_cstr[0] != '\0') ? String::utf8(name_cstr) : String("<unnamed>");
 			quarantined_names.push_back(sname);
 		}
+	};
+
+	auto quarantine_from_remaining = [&](uint32_t p_idx) {
+		const uint64_t key_hash = recorded[p_idx].pipeline_key_hash;
+		record_quarantine(p_idx);
 		LocalVector<uint32_t> filtered;
 		filtered.reserve(remaining.size());
 		for (uint32_t i = 0; i < remaining.size(); ++i) {
@@ -3726,19 +3786,32 @@ bool RenderingDeviceDriverMetal::_try_self_heal_render_archive(MTL::BinaryArchiv
 		remaining = std::move(filtered);
 	};
 
-	auto build_and_serialize = [&](const LocalVector<uint32_t> &p_indices, const String &p_base_path, const String &p_out_path, NS::SharedPtr<MTL::BinaryArchive> *r_archive, String *r_err, LocalVector<uint32_t> *r_add_failed) -> bool {
+	auto commit_newly_quarantined_keys = [&]() {
+		if (newly_quarantined_keys.is_empty()) {
+			return;
+		}
+		MutexLock lock(archive_mutex);
+		for (const uint64_t &kh : newly_quarantined_keys) {
+			if (unarchivable_render_pipeline_keys.size() < MAX_UNARCHIVABLE_RENDER_PIPELINE_KEYS) {
+				unarchivable_render_pipeline_keys.insert(kh);
+			}
+		}
+	};
+
+	// Always build from a fresh empty MTL::BinaryArchive (never bdesc->setUrl()).
+	auto build_and_serialize = [&](const LocalVector<uint32_t> &p_indices, const String &p_out_path, NS::SharedPtr<MTL::BinaryArchive> *r_archive, String *r_err, LocalVector<uint32_t> *r_add_failed) -> bool {
 		NS::SharedPtr<NS::AutoreleasePool> step_pool = NS::TransferPtr(NS::AutoreleasePool::alloc()->init());
 		NS::SharedPtr<MTL::BinaryArchiveDescriptor> bdesc = NS::TransferPtr(MTL::BinaryArchiveDescriptor::alloc()->init());
-		if (!p_base_path.is_empty()) {
-			if (!FileAccess::exists(p_base_path)) {
-				return false;
-			}
-			CharString base_utf8 = p_base_path.utf8();
-			bdesc->setUrl(NS::URL::fileURLWithPath(NS::String::string(base_utf8.get_data(), NS::UTF8StringEncoding)));
-		}
 		NS::Error *create_err = nullptr;
 		NS::SharedPtr<MTL::BinaryArchive> candidate = NS::TransferPtr(device->newBinaryArchive(bdesc.get(), &create_err));
 		if (!candidate || create_err != nullptr) {
+			if (r_err != nullptr) {
+				if (create_err != nullptr && create_err->localizedDescription() != nullptr && create_err->localizedDescription()->utf8String() != nullptr) {
+					*r_err = String("newBinaryArchive failed: ") + String::utf8(create_err->localizedDescription()->utf8String());
+				} else {
+					*r_err = String("newBinaryArchive returned null");
+				}
+			}
 			return false;
 		}
 		HashSet<uint64_t> seen_keys;
@@ -3762,6 +3835,7 @@ bool RenderingDeviceDriverMetal::_try_self_heal_render_archive(MTL::BinaryArchiv
 		if (FileAccess::exists(p_out_path)) {
 			DirAccess::remove_absolute(p_out_path);
 		}
+		DirAccess::make_dir_recursive_absolute(p_out_path.get_base_dir());
 		CharString out_utf8 = p_out_path.utf8();
 		NS::URL *out_url = NS::URL::fileURLWithPath(NS::String::string(out_utf8.get_data(), NS::UTF8StringEncoding));
 		NS::Error *ser_err = nullptr;
@@ -3789,148 +3863,199 @@ bool RenderingDeviceDriverMetal::_try_self_heal_render_archive(MTL::BinaryArchiv
 		LocalVector<uint32_t> one;
 		one.push_back(p_idx);
 		LocalVector<uint32_t> add_failed;
-		const bool ok = build_and_serialize(one, String(), probe_tmp_path, nullptr, nullptr, &add_failed);
+		const bool ok = build_and_serialize(one, probe_tmp_path, nullptr, nullptr, &add_failed);
 		if (FileAccess::exists(probe_tmp_path)) {
 			DirAccess::remove_absolute(probe_tmp_path);
 		}
 		return !ok || !add_failed.is_empty();
 	};
 
-	static constexpr uint32_t MAX_QUARANTINE_PROBES = 32;
-	static constexpr uint32_t MAX_QUARANTINED_PER_FLUSH = 16;
+	static constexpr uint32_t MAX_QUARANTINE_PROBES = 128;
+	static constexpr uint32_t MAX_QUARANTINED_PER_FLUSH = 64;
 	uint32_t probes = 0;
 	String cur_error = p_initial_error;
+	uint32_t error_base_offset = committed_count;
 	NS::SharedPtr<MTL::BinaryArchive> clean_archive;
+	LocalVector<uint32_t> clean_indices;
 	bool healed_with_file = false;
 	bool healed_empty_delta = false;
 
-	auto try_finish_remaining = [&](bool p_allow_empty) -> bool {
-		if (remaining.is_empty()) {
-			if (!p_allow_empty) {
-				return false;
-			}
-			NS::SharedPtr<NS::AutoreleasePool> step_pool = NS::TransferPtr(NS::AutoreleasePool::alloc()->init());
-			NS::SharedPtr<MTL::BinaryArchiveDescriptor> bdesc = NS::TransferPtr(MTL::BinaryArchiveDescriptor::alloc()->init());
-			if (!committed_path.is_empty() && FileAccess::exists(committed_path)) {
-				CharString base_utf8 = committed_path.utf8();
-				bdesc->setUrl(NS::URL::fileURLWithPath(NS::String::string(base_utf8.get_data(), NS::UTF8StringEncoding)));
-			}
-			NS::Error *create_err = nullptr;
-			clean_archive = NS::TransferPtr(device->newBinaryArchive(bdesc.get(), &create_err));
-			if (!clean_archive || create_err != nullptr) {
-				clean_archive.reset();
-				return false;
-			}
-			healed_empty_delta = true;
-			return true;
+	auto create_empty_delta_archive = [&]() -> bool {
+		NS::SharedPtr<NS::AutoreleasePool> step_pool = NS::TransferPtr(NS::AutoreleasePool::alloc()->init());
+		NS::SharedPtr<MTL::BinaryArchiveDescriptor> bdesc = NS::TransferPtr(MTL::BinaryArchiveDescriptor::alloc()->init());
+		NS::Error *create_err = nullptr;
+		clean_archive = NS::TransferPtr(device->newBinaryArchive(bdesc.get(), &create_err));
+		if (!clean_archive || create_err != nullptr) {
+			clean_archive.reset();
+			return false;
+		}
+		healed_empty_delta = true;
+		return true;
+	};
+
+	auto try_finish_indices = [&](const LocalVector<uint32_t> &p_indices, bool p_allow_empty, bool p_filter_remaining) -> bool {
+		if (p_indices.is_empty()) {
+			return p_allow_empty && create_empty_delta_archive();
 		}
 		LocalVector<uint32_t> add_failed;
 		String next_err;
 		++probes;
-		if (build_and_serialize(remaining, committed_path, p_tmp_path, &clean_archive, &next_err, &add_failed)) {
+		if (build_and_serialize(p_indices, target_tmp_path, &clean_archive, &next_err, &add_failed)) {
 			for (uint32_t fi = 0; fi < add_failed.size(); ++fi) {
-				quarantine_entry(add_failed[fi]);
+				if (p_filter_remaining) {
+					quarantine_from_remaining(add_failed[fi]);
+				} else {
+					record_quarantine(add_failed[fi]);
+				}
 			}
-			healed_with_file = true;
+			if (&clean_indices != &p_indices) {
+				clean_indices.clear();
+				clean_indices.reserve(p_indices.size());
+				for (uint32_t ci = 0; ci < p_indices.size(); ++ci) {
+					clean_indices.push_back(p_indices[ci]);
+				}
+			}
+			if (FileAccess::exists(target_tmp_path)) {
+				healed_with_file = true;
+			} else {
+				clean_indices.clear();
+				healed_empty_delta = true;
+			}
 			return true;
 		}
 		for (uint32_t fi = 0; fi < add_failed.size(); ++fi) {
-			quarantine_entry(add_failed[fi]);
+			if (p_filter_remaining) {
+				quarantine_from_remaining(add_failed[fi]);
+			} else {
+				record_quarantine(add_failed[fi]);
+			}
 		}
 		cur_error = next_err;
+		error_base_offset = 0;
 		return false;
 	};
 
-	if (remaining.size() < recorded.size() && try_finish_remaining(true)) {
-		// Healed directly by excluding already-quarantined pipeline keys.
-	} else {
-		bool hint_uses_original_order = (remaining.size() == recorded.size());
-		while (probes < MAX_QUARANTINE_PROBES &&
-				newly_quarantined_keys.size() < MAX_QUARANTINED_PER_FLUSH &&
-				!remaining.is_empty()) {
-			bool found_bad = false;
+	// 0. If already-quarantined keys excluded entries or we are switching off a previously
+	// committed layer onto a fresh empty delta base, test remaining directly.
+	bool healed = ((remaining.size() < recorded.size()) || preserve_committed_layer) && try_finish_indices(remaining, true, true);
 
-			// 1. Fast path: parse `pipeline no. 'N'` and confirm with a single-entry probe.
-			int64_t parsed_no = -1;
-			if (_parse_metal_archive_pipeline_index(cur_error, parsed_no)) {
-				const int64_t rel_candidates[2] = {
-					parsed_no - int64_t(committed_count),
-					parsed_no - int64_t(committed_count) - 1,
-				};
-				for (int ci = 0; ci < 2 && !found_bad && probes < MAX_QUARANTINE_PROBES; ++ci) {
-					const int64_t rel = rel_candidates[ci];
-					uint32_t candidate_rec_idx = UINT32_MAX;
-					if (hint_uses_original_order) {
-						if (rel >= 0 && uint64_t(rel) < recorded.size()) {
-							for (uint32_t ri = 0; ri < remaining.size(); ++ri) {
-								if (remaining[ri] == uint32_t(rel)) {
-									candidate_rec_idx = uint32_t(rel);
-									break;
-								}
+	// 1. Fast path for 1 bad pipeline: parse `pipeline no. 'N'` and confirm with a single probe.
+	if (!healed && !remaining.is_empty() && probes < MAX_QUARANTINE_PROBES && newly_quarantined_keys.size() < MAX_QUARANTINED_PER_FLUSH) {
+		int64_t parsed_no = -1;
+		if (_parse_metal_archive_pipeline_index(cur_error, parsed_no)) {
+			const bool hint_uses_original_order = (remaining.size() == recorded.size());
+			const int64_t rel_candidates[2] = {
+				parsed_no - int64_t(error_base_offset),
+				parsed_no - int64_t(error_base_offset) - 1,
+			};
+			bool found_hint = false;
+			for (int ci = 0; ci < 2 && !found_hint && probes < MAX_QUARANTINE_PROBES; ++ci) {
+				const int64_t rel = rel_candidates[ci];
+				uint32_t candidate_rec_idx = UINT32_MAX;
+				if (hint_uses_original_order) {
+					if (rel >= 0 && uint64_t(rel) < recorded.size()) {
+						for (uint32_t ri = 0; ri < remaining.size(); ++ri) {
+							if (remaining[ri] == uint32_t(rel)) {
+								candidate_rec_idx = uint32_t(rel);
+								break;
 							}
 						}
-					} else {
-						if (rel >= 0 && uint64_t(rel) < remaining.size()) {
-							candidate_rec_idx = remaining[uint32_t(rel)];
-						}
 					}
-					if (candidate_rec_idx != UINT32_MAX) {
-						++probes;
-						if (probe_single(candidate_rec_idx)) {
-							quarantine_entry(candidate_rec_idx);
-							found_bad = true;
-						}
+				} else {
+					if (rel >= 0 && uint64_t(rel) < remaining.size()) {
+						candidate_rec_idx = remaining[uint32_t(rel)];
 					}
 				}
-			}
-
-			// 2. Fallback: bounded bisect over `remaining` if pipeline index hint did not match.
-			if (!found_bad) {
-				uint32_t lo = 0;
-				uint32_t hi = remaining.size();
-				while (hi - lo > 1u && probes < MAX_QUARANTINE_PROBES) {
-					const uint32_t mid = lo + (hi - lo) / 2u;
-					LocalVector<uint32_t> left_slice;
-					left_slice.reserve(mid - lo);
-					for (uint32_t k = lo; k < mid; ++k) {
-						left_slice.push_back(remaining[k]);
-					}
-					LocalVector<uint32_t> slice_add_failed;
-					++probes;
-					const bool left_ok = build_and_serialize(left_slice, String(), probe_tmp_path, nullptr, nullptr, &slice_add_failed);
-					if (FileAccess::exists(probe_tmp_path)) {
-						DirAccess::remove_absolute(probe_tmp_path);
-					}
-					if (!slice_add_failed.is_empty()) {
-						for (uint32_t fi = 0; fi < slice_add_failed.size(); ++fi) {
-							quarantine_entry(slice_add_failed[fi]);
-						}
-						found_bad = true;
-						break;
-					}
-					if (!left_ok) {
-						hi = mid;
-					} else {
-						lo = mid;
-					}
-				}
-				if (!found_bad && hi - lo == 1u && probes < MAX_QUARANTINE_PROBES) {
-					const uint32_t candidate_rec_idx = remaining[lo];
+				if (candidate_rec_idx != UINT32_MAX) {
 					++probes;
 					if (probe_single(candidate_rec_idx)) {
-						quarantine_entry(candidate_rec_idx);
-						found_bad = true;
+						quarantine_from_remaining(candidate_rec_idx);
+						found_hint = true;
+					}
+				}
+			}
+			if (found_hint) {
+				healed = try_finish_indices(remaining, true, true);
+			}
+		}
+	}
+
+	// 2. Worklist divide-and-conquer batch pruner for any remaining failures.
+	if (!healed) {
+		if (remaining.is_empty()) {
+			create_empty_delta_archive();
+		} else {
+			struct Range {
+				uint32_t l = 0;
+				uint32_t r = 0;
+			};
+			clean_indices.clear();
+			clean_indices.reserve(remaining.size());
+			LocalVector<Range> worklist;
+			worklist.push_back(Range{ 0u, remaining.size() });
+
+			while (!worklist.is_empty() &&
+					probes < MAX_QUARANTINE_PROBES &&
+					newly_quarantined_keys.size() < MAX_QUARANTINED_PER_FLUSH) {
+				const Range range = worklist[worklist.size() - 1u];
+				worklist.resize(worklist.size() - 1u);
+				if (range.l >= range.r) {
+					continue;
+				}
+				LocalVector<uint32_t> slice;
+				slice.reserve(range.r - range.l);
+				for (uint32_t k = range.l; k < range.r; ++k) {
+					const uint32_t rec_idx = remaining[k];
+					if (!newly_quarantined_keys.has(recorded[rec_idx].pipeline_key_hash)) {
+						slice.push_back(rec_idx);
+					}
+				}
+				if (slice.is_empty()) {
+					continue;
+				}
+				LocalVector<uint32_t> slice_add_failed;
+				String slice_err;
+				++probes;
+				const bool range_ok = build_and_serialize(slice, probe_tmp_path, nullptr, &slice_err, &slice_add_failed);
+				if (FileAccess::exists(probe_tmp_path)) {
+					DirAccess::remove_absolute(probe_tmp_path);
+				}
+				for (uint32_t fi = 0; fi < slice_add_failed.size(); ++fi) {
+					record_quarantine(slice_add_failed[fi]);
+				}
+				if (range_ok) {
+					for (uint32_t si = 0; si < slice.size(); ++si) {
+						const uint32_t rec_idx = slice[si];
+						if (!newly_quarantined_keys.has(recorded[rec_idx].pipeline_key_hash)) {
+							clean_indices.push_back(rec_idx);
+						}
+					}
+				} else {
+					if (!slice_err.is_empty()) {
+						cur_error = slice_err;
+						error_base_offset = 0;
+					}
+					if (slice.size() == 1u) {
+						record_quarantine(slice[0]);
+					} else {
+						const uint32_t mid = range.l + (range.r - range.l) / 2u;
+						worklist.push_back(Range{ mid, range.r });
+						worklist.push_back(Range{ range.l, mid });
 					}
 				}
 			}
 
-			if (!found_bad) {
-				break;
-			}
-
-			hint_uses_original_order = false;
-			if (try_finish_remaining(true)) {
-				break;
+			// Always salvage discovered clean_indices via one final build_and_serialize,
+			// or commit an empty delta if the entire worklist resolved to quarantined entries.
+			if (!clean_indices.is_empty()) {
+				LocalVector<uint32_t> salvaged;
+				salvaged.reserve(clean_indices.size());
+				for (uint32_t idx : clean_indices) {
+					salvaged.push_back(idx);
+				}
+				try_finish_indices(salvaged, false, false);
+			} else if (worklist.is_empty()) {
+				create_empty_delta_archive();
 			}
 		}
 	}
@@ -3939,11 +4064,21 @@ bool RenderingDeviceDriverMetal::_try_self_heal_render_archive(MTL::BinaryArchiv
 		DirAccess::remove_absolute(probe_tmp_path);
 	}
 
+	// Always commit discovered unarchivable keys so quarantined pipelines never re-enter on subsequent runs.
+	commit_newly_quarantined_keys();
+
 	if (!healed_with_file && !healed_empty_delta) {
-		if (FileAccess::exists(p_tmp_path)) {
+		if (FileAccess::exists(target_tmp_path)) {
+			DirAccess::remove_absolute(target_tmp_path);
+		}
+		if (target_tmp_path != p_tmp_path && FileAccess::exists(p_tmp_path)) {
 			DirAccess::remove_absolute(p_tmp_path);
 		}
 		clean_archive.reset();
+		const String diag = vformat("failed after %d probe(s) (recorded=%d, quarantined=%d, clean=%d, err='%s')",
+				probes, recorded.size(), newly_quarantined_keys.size(), clean_indices.size(), cur_error);
+		set_diag(diag);
+		print_verbose(String("Metal binary archive self-heal ") + diag);
 		return false;
 	}
 
@@ -3958,42 +4093,66 @@ bool RenderingDeviceDriverMetal::_try_self_heal_render_archive(MTL::BinaryArchiv
 	uint32_t surviving_count = 0;
 	{
 		HashSet<uint64_t> unique_surviving;
-		for (uint32_t i = 0; i < remaining.size(); ++i) {
-			unique_surviving.insert(recorded[remaining[i]].pipeline_key_hash);
+		for (uint32_t i = 0; i < clean_indices.size(); ++i) {
+			const uint64_t kh = recorded[clean_indices[i]].pipeline_key_hash;
+			if (!newly_quarantined_keys.has(kh)) {
+				unique_surviving.insert(kh);
+			}
 		}
 		surviving_count = unique_surviving.size();
 	}
 
 	if (healed_with_file) {
-		if (!FileAccess::exists(p_tmp_path)) {
+		if (!FileAccess::exists(target_tmp_path)) {
 			clean_archive.reset();
+			set_diag(vformat("serialized temp file '%s' missing", target_tmp_path));
+			print_verbose(vformat("Metal binary archive self-heal failed: serialized temp file '%s' missing.", target_tmp_path));
 			return false;
 		}
 		if (p_enforce_cap) {
-			const int64_t serialized_size = FileAccess::get_size(p_tmp_path);
+			const int64_t serialized_size = FileAccess::get_size(target_tmp_path);
 			if (serialized_size >= 0 && static_cast<uint64_t>(serialized_size) > archive_max_bytes) {
-				{
-					MutexLock lock(archive_mutex);
-					for (const uint64_t &kh : newly_quarantined_keys) {
-						if (unarchivable_render_pipeline_keys.size() < MAX_UNARCHIVABLE_RENDER_PIPELINE_KEYS) {
-							unarchivable_render_pipeline_keys.insert(kh);
-						}
-					}
-				}
 				print_verbose(vformat("Metal binary archive self-healed (quarantined %d: [%s]) and hit cap ('%s' %.1f MiB > %s bytes); rotating to .gen1.",
-						quarantined_names.size(), names_joined, p_cache_path, serialized_size / (1024.0 * 1024.0), String::num_uint64(archive_max_bytes)));
-				DirAccess::remove_absolute(p_tmp_path);
-				_rotate_cache_generation_file(p_cache_path, archive_max_bytes);
+						quarantined_names.size(), names_joined, target_path, serialized_size / (1024.0 * 1024.0), String::num_uint64(archive_max_bytes)));
+				DirAccess::remove_absolute(target_tmp_path);
+				_rotate_cache_generation_file(target_path, archive_max_bytes);
 				archive_rotations.fetch_add(1u, std::memory_order_relaxed);
 				clean_archive.reset();
 				_rebuild_fresh_render_archive_after_rotation(p_archive);
 				return true;
 			}
 		}
-		if (DirAccess::rename_absolute(p_tmp_path, p_cache_path) != OK) {
-			DirAccess::remove_absolute(p_tmp_path);
+		DirAccess::make_dir_recursive_absolute(target_path.get_base_dir());
+		if (DirAccess::rename_absolute(target_tmp_path, target_path) != OK) {
+			DirAccess::remove_absolute(target_tmp_path);
 			clean_archive.reset();
+			set_diag(vformat("rename failed '%s' -> '%s'", target_tmp_path, target_path));
+			print_verbose(vformat("Metal binary archive self-heal failed: could not rename '%s' to '%s'.", target_tmp_path, target_path));
 			return false;
+		}
+	}
+
+	NS::SharedPtr<MTL::BinaryArchive> committed_readonly_layer;
+	if (preserve_committed_layer && advancing_layer && !archive_tearing_down.load(std::memory_order_acquire)) {
+		NS::SharedPtr<NS::AutoreleasePool> load_pool = NS::TransferPtr(NS::AutoreleasePool::alloc()->init());
+		NS::SharedPtr<MTL::BinaryArchiveDescriptor> ro_desc = NS::TransferPtr(MTL::BinaryArchiveDescriptor::alloc()->init());
+		CharString committed_utf8 = committed_path.utf8();
+		ro_desc->setUrl(NS::URL::fileURLWithPath(NS::String::string(committed_utf8.get_data(), NS::UTF8StringEncoding)));
+		NS::Error *ro_err = nullptr;
+		committed_readonly_layer = NS::TransferPtr(device->newBinaryArchive(ro_desc.get(), &ro_err));
+		if (ro_err != nullptr) {
+			committed_readonly_layer.reset();
+		}
+	}
+
+	NS::SharedPtr<MTL::BinaryArchive> post_heal_fresh;
+	if (healed_with_file && (next_write_idx + 1u < MAX_READONLY_ARCHIVE_LAYERS) && !archive_tearing_down.load(std::memory_order_acquire)) {
+		NS::SharedPtr<NS::AutoreleasePool> fresh_pool = NS::TransferPtr(NS::AutoreleasePool::alloc()->init());
+		NS::SharedPtr<MTL::BinaryArchiveDescriptor> empty_desc = NS::TransferPtr(MTL::BinaryArchiveDescriptor::alloc()->init());
+		NS::Error *fresh_err = nullptr;
+		post_heal_fresh = NS::TransferPtr(device->newBinaryArchive(empty_desc.get(), &fresh_err));
+		if (fresh_err != nullptr) {
+			post_heal_fresh.reset();
 		}
 	}
 
@@ -4001,11 +4160,20 @@ bool RenderingDeviceDriverMetal::_try_self_heal_render_archive(MTL::BinaryArchiv
 	LocalVector<RecordedRenderArchiveEntry> dropped_entries;
 	{
 		MutexLock lock(archive_mutex);
-		for (const uint64_t &kh : newly_quarantined_keys) {
-			if (unarchivable_render_pipeline_keys.size() < MAX_UNARCHIVABLE_RENDER_PIPELINE_KEYS) {
-				unarchivable_render_pipeline_keys.insert(kh);
+		auto push_readonly_layer = [&](NS::SharedPtr<MTL::BinaryArchive> &p_layer) {
+			if (!p_layer) {
+				return;
 			}
-		}
+			for (uint32_t li = 0; li < archive_readonly_count; ++li) {
+				if (archive_readonly_layers[li].get() == p_layer.get()) {
+					return;
+				}
+			}
+			if (archive_readonly_count < MAX_READONLY_ARCHIVE_LAYERS) {
+				archive_readonly_layers[archive_readonly_count++] = std::move(p_layer);
+			}
+		};
+
 		if (archive_recorded_owner == p_archive) {
 			dropped_entries = std::move(archive_recorded_entries);
 			archive_recorded_entries.clear();
@@ -4013,14 +4181,33 @@ bool RenderingDeviceDriverMetal::_try_self_heal_render_archive(MTL::BinaryArchiv
 		}
 		if (archive.get() == p_archive && !archive_tearing_down.load(std::memory_order_acquire)) {
 			replaced = std::move(archive);
-			archive = std::move(clean_archive);
-			archive_recorded_owner = archive.get();
-			archive_committed_entry_count = committed_count + surviving_count;
-			archive_committed_path = healed_with_file ? p_cache_path : committed_path;
-			archive_count = archive ? (1u + archive_committed_entry_count) : 0u;
-			archive_added_pipelines = archive_committed_entry_count;
+			if (preserve_committed_layer && advancing_layer) {
+				push_readonly_layer(committed_readonly_layer);
+			}
+			if (healed_with_file && post_heal_fresh && (next_write_idx + 1u < MAX_READONLY_ARCHIVE_LAYERS)) {
+				push_readonly_layer(clean_archive);
+				archive = std::move(post_heal_fresh);
+				archive_write_layer_index = next_write_idx + 1u;
+				archive_recorded_owner = archive.get();
+				archive_committed_entry_count = 0;
+				archive_committed_path = String();
+				archive_count = archive ? 1u : 0u;
+				archive_added_pipelines = 0;
+				archive_added_compute_pipelines = 0;
+			} else {
+				archive = std::move(clean_archive);
+				archive_write_layer_index = next_write_idx;
+				archive_recorded_owner = archive.get();
+				archive_committed_entry_count = healed_with_file ? surviving_count : 0u;
+				archive_committed_path = healed_with_file ? target_path : String();
+				archive_count = archive ? (1u + archive_committed_entry_count) : 0u;
+				archive_added_pipelines = archive_committed_entry_count;
+				archive_added_compute_pipelines = 0;
+			}
 			archive_dirty = false;
 			archive_dirty_flag.store(false, std::memory_order_release);
+			archive_loaded_from_disk = (archive_readonly_count > 0u);
+			archive_idle_frames = 0;
 			archive_active.store(static_cast<bool>(archive), std::memory_order_release);
 		} else if (archive_recorded_owner == p_archive) {
 			archive_recorded_owner = nullptr;
@@ -4028,12 +4215,17 @@ bool RenderingDeviceDriverMetal::_try_self_heal_render_archive(MTL::BinaryArchiv
 			archive_committed_path = String();
 		}
 	}
-	replaced.reset();
-	clean_archive.reset();
-	dropped_entries.clear();
+	{
+		NS::SharedPtr<NS::AutoreleasePool> release_pool = NS::TransferPtr(NS::AutoreleasePool::alloc()->init());
+		replaced.reset();
+		clean_archive.reset();
+		committed_readonly_layer.reset();
+		post_heal_fresh.reset();
+		dropped_entries.clear();
+	}
 
-	print_verbose(vformat("Metal binary archive self-healed: quarantined %d unarchivable render pipeline(s) [%s], preserved %d pipeline(s) to '%s'.",
-			quarantined_names.size(), names_joined, committed_count + surviving_count, p_cache_path));
+	print_verbose(vformat("Metal binary archive self-healed: quarantined %d unarchivable render pipeline(s) [%s], preserved %d delta pipeline(s) to '%s'.",
+			quarantined_names.size(), names_joined, surviving_count, target_path));
 	return true;
 }
 
@@ -4084,6 +4276,28 @@ void RenderingDeviceDriverMetal::_serialize_archive_to_path(MTL::BinaryArchive *
 				}
 			}
 			if (DirAccess::rename_absolute(tmp_path, p_cache_path) == OK) {
+				// Preventive multi-flush layer promotion: once a writable archive has been
+				// serialized to disk, promote it to read-only layers and open a fresh empty
+				// archive targeting the next .delta layer so subsequent flushes never mutate
+				// and re-serialize a previously serialized archive.
+				bool should_promote = false;
+				{
+					MutexLock lock(archive_mutex);
+					should_promote = (archive.get() == p_archive) &&
+							(archive_write_layer_index + 1u < MAX_READONLY_ARCHIVE_LAYERS) &&
+							(device != nullptr) &&
+							!archive_tearing_down.load(std::memory_order_acquire);
+				}
+				NS::SharedPtr<MTL::BinaryArchive> fresh;
+				if (should_promote) {
+					NS::SharedPtr<MTL::BinaryArchiveDescriptor> empty_desc = NS::TransferPtr(MTL::BinaryArchiveDescriptor::alloc()->init());
+					NS::Error *fresh_err = nullptr;
+					fresh = NS::TransferPtr(device->newBinaryArchive(empty_desc.get(), &fresh_err));
+					if (fresh_err != nullptr) {
+						fresh.reset();
+					}
+				}
+				NS::SharedPtr<MTL::BinaryArchive> dropped_archive;
 				LocalVector<RecordedRenderArchiveEntry> dropped_entries;
 				{
 					MutexLock lock(archive_mutex);
@@ -4091,6 +4305,37 @@ void RenderingDeviceDriverMetal::_serialize_archive_to_path(MTL::BinaryArchive *
 						dropped_entries = std::move(archive_recorded_entries);
 						archive_recorded_entries.clear();
 						archive_recorded_overflowed = false;
+					}
+					if (archive.get() == p_archive && fresh &&
+							(archive_write_layer_index + 1u < MAX_READONLY_ARCHIVE_LAYERS) &&
+							!archive_tearing_down.load(std::memory_order_acquire)) {
+						bool already_in_readonly = false;
+						for (uint32_t li = 0; li < archive_readonly_count; ++li) {
+							if (archive_readonly_layers[li].get() == p_archive) {
+								already_in_readonly = true;
+								break;
+							}
+						}
+						NS::SharedPtr<MTL::BinaryArchive> promoted = std::move(archive);
+						if (!already_in_readonly && archive_readonly_count < MAX_READONLY_ARCHIVE_LAYERS && promoted) {
+							archive_readonly_layers[archive_readonly_count++] = std::move(promoted);
+						} else {
+							dropped_archive = std::move(promoted);
+						}
+						archive = std::move(fresh);
+						archive_write_layer_index += 1u;
+						archive_recorded_owner = archive.get();
+						archive_committed_entry_count = 0;
+						archive_committed_path = String();
+						archive_count = 1u;
+						archive_added_pipelines = 0;
+						archive_added_compute_pipelines = 0;
+						archive_dirty = false;
+						archive_dirty_flag.store(false, std::memory_order_release);
+						archive_loaded_from_disk = (archive_readonly_count > 0u);
+						archive_idle_frames = 0;
+						archive_active.store(true, std::memory_order_release);
+					} else if (archive_recorded_owner == p_archive) {
 						if (archive.get() == p_archive) {
 							archive_committed_entry_count += dropped_entries.size();
 							archive_committed_path = p_cache_path;
@@ -4101,6 +4346,8 @@ void RenderingDeviceDriverMetal::_serialize_archive_to_path(MTL::BinaryArchive *
 						}
 					}
 				}
+				dropped_archive.reset();
+				fresh.reset();
 				dropped_entries.clear();
 			} else {
 				DirAccess::remove_absolute(tmp_path);
@@ -4113,9 +4360,13 @@ void RenderingDeviceDriverMetal::_serialize_archive_to_path(MTL::BinaryArchive *
 			if (FileAccess::exists(tmp_path)) {
 				DirAccess::remove_absolute(tmp_path);
 			}
-			if (!_try_self_heal_render_archive(p_archive, p_cache_path, tmp_path, err_desc, enforce_cap)) {
-				if (!err_desc.is_empty()) {
+			String heal_diag;
+			if (!_try_self_heal_render_archive(p_archive, p_cache_path, tmp_path, err_desc, enforce_cap, &heal_diag)) {
+				if (!err_desc.is_empty() || !heal_diag.is_empty()) {
 					String msg = String("Metal binary archive serialize skipped: ") + err_desc + " (resetting in-memory render archive)";
+					if (!heal_diag.is_empty()) {
+						msg += " [self-heal: " + heal_diag + "]";
+					}
 					if (!archive_serialize_failure_warned.exchange(true, std::memory_order_acq_rel)) {
 						WARN_PRINT(msg);
 					} else {
@@ -5911,6 +6162,8 @@ RDD::PipelineID RenderingDeviceDriverMetal::render_pipeline_create(
 			if (attachment != AttachmentReference::UNUSED) {
 				const MDAttachment &a = pass->attachments[attachment];
 				desc->colorAttachments()->object(i)->setPixelFormat(a.format);
+			} else if (i < MAX_COLOR_ATTACHMENT_COUNT) {
+				desc->colorAttachments()->object(i)->setWriteMask(MTL::ColorWriteMaskNone);
 			}
 		}
 
@@ -6082,7 +6335,13 @@ RDD::PipelineID RenderingDeviceDriverMetal::render_pipeline_create(
 	}
 
 	// Blend state.
+	uint32_t enabled_color_attachment_slots = 0;
 	{
+		for (uint32_t i = 0; i < p_color_attachments.size(); i++) {
+			if (p_color_attachments[i] == ATTACHMENT_UNUSED && i < MAX_COLOR_ATTACHMENT_COUNT) {
+				desc->colorAttachments()->object(i)->setWriteMask(MTL::ColorWriteMaskNone);
+			}
+		}
 		for (uint32_t i = 0; i < p_color_attachments.size(); i++) {
 			if (p_color_attachments[i] == ATTACHMENT_UNUSED) {
 				continue;
@@ -6115,6 +6374,9 @@ RDD::PipelineID RenderingDeviceDriverMetal::render_pipeline_create(
 				writeMask |= MTL::ColorWriteMaskAlpha;
 			}
 			ca_desc->setWriteMask(writeMask);
+			if (p_color_attachments[i] >= 0 && static_cast<uint32_t>(p_color_attachments[i]) < MAX_COLOR_ATTACHMENT_COUNT) {
+				enabled_color_attachment_slots |= (1u << static_cast<uint32_t>(p_color_attachments[i]));
+			}
 		}
 
 		pipeline->raster_state.blend.r = p_blend_state.blend_constant.r;
@@ -6129,6 +6391,9 @@ RDD::PipelineID RenderingDeviceDriverMetal::render_pipeline_create(
 	bool has_color_attachment = false;
 	uint32_t writable_color_attachment_mask = 0;
 	for (uint32_t slot = 0; slot < MAX_COLOR_ATTACHMENT_COUNT; ++slot) {
+		if ((enabled_color_attachment_slots & (1u << slot)) == 0) {
+			continue;
+		}
 		MTL::RenderPipelineColorAttachmentDescriptor *ca_desc = desc->colorAttachments()->object(slot);
 		if (ca_desc != nullptr &&
 				ca_desc->pixelFormat() != MTL::PixelFormatInvalid &&
@@ -6255,6 +6520,7 @@ RDD::PipelineID RenderingDeviceDriverMetal::render_pipeline_create(
 				desc->fragmentFunction()->functionType() == MTL::FunctionTypeFragment &&
 				desc->isRasterizationEnabled() &&
 				has_color_attachment &&
+				shader->has_msl_fragment_color_output &&
 				shader->fragment_output_mask != 0 &&
 				(shader->fragment_output_mask & writable_color_attachment_mask) == shader->fragment_output_mask;
 		if (error == nullptr && pipeline->state && !arc_probed_hit && can_archive_render_pipeline) {
