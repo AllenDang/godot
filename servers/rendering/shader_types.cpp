@@ -260,6 +260,7 @@ ShaderTypes::ShaderTypes() {
 	{
 		shader_modes[RSE::SHADER_SPATIAL].modes.push_back({ PNAME("blend"), "mix", "add", "sub", "mul", "premul_alpha" });
 		shader_modes[RSE::SHADER_SPATIAL].modes.push_back({ PNAME("single_layer_water") });
+		shader_modes[RSE::SHADER_SPATIAL].modes.push_back({ PNAME("water_bounded_lights") });
 		shader_modes[RSE::SHADER_SPATIAL].modes.push_back({ PNAME("depth_draw"), "opaque", "always", "never" });
 		shader_modes[RSE::SHADER_SPATIAL].modes.push_back({ PNAME("depth_prepass_alpha") });
 		shader_modes[RSE::SHADER_SPATIAL].modes.push_back({ PNAME("depth_test"), { "default", "disabled", "inverted" } });

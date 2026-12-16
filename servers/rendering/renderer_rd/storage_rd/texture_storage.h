@@ -182,6 +182,7 @@ private:
 		RenderTarget *render_target = nullptr;
 		bool is_render_target;
 		bool is_proxy;
+		bool was_material_texture = false;
 
 		Ref<Image> image_cache_2d;
 		String path;

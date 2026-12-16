@@ -307,6 +307,7 @@ public:
 		String code;
 
 		bool single_layer_water = false;
+		bool water_bounded_lights = false;
 		bool can_cull_water_lights = false;
 		bool water_early_z = false;
 		DepthDraw depth_draw = DEPTH_DRAW_OPAQUE;

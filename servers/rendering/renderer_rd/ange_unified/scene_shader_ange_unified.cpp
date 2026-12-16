@@ -72,6 +72,7 @@ void SceneShaderAngeUnified::ShaderData::set_code(const String &p_code) {
 	wireframe = false;
 
 	single_layer_water = false;
+	water_bounded_lights = false;
 	can_cull_water_lights = false;
 	water_early_z = false;
 	unshaded = false;
@@ -133,6 +134,7 @@ void SceneShaderAngeUnified::ShaderData::set_code(const String &p_code) {
 	actions.write_flag_pointers["DEPTH"] = &writes_depth;
 	actions.write_flag_pointers["POSITION"] = &uses_override_position;
 	actions.render_mode_flags["single_layer_water"] = &single_layer_water;
+	actions.render_mode_flags["water_bounded_lights"] = &water_bounded_lights;
 	actions.render_mode_flags["unshaded"] = &unshaded;
 	actions.render_mode_flags["wireframe"] = &wireframe;
 	actions.render_mode_flags["particle_trails"] = &uses_particle_trails;
@@ -240,10 +242,11 @@ void SceneShaderAngeUnified::ShaderData::set_code(const String &p_code) {
 	uses_depth_texture = gen_code.uses_depth_texture;
 	uses_normal_texture = gen_code.uses_normal_roughness_texture;
 	uses_custom_light = gen_code.code.has("light") && !gen_code.code["light"].is_empty();
-	// Custom light() can ignore attenuation. LIGHT_VERTEX and vertex lighting
-	// also bypass the fragment's ordinary world-space light bounds.
-	can_cull_water_lights = single_layer_water && !uses_custom_light && !uses_toon_or_vertex_shading && !uses_shadow_to_opacity &&
-			!uses_camera_dependent_vertex() && !uses_point_size && !gen_code.defines.has("#define LIGHT_VERTEX_USED\n");
+	// Custom light() can ignore attenuation and camera-dependent vertex shaders
+	// can move past source bounds unless the shader explicitly opts in with
+	// water_bounded_lights (ATTENUATION-bounded light() + conservative instance AABB).
+	can_cull_water_lights = single_layer_water && (water_bounded_lights || !uses_custom_light) && !uses_toon_or_vertex_shading && !uses_shadow_to_opacity &&
+			(water_bounded_lights || !uses_camera_dependent_vertex()) && !uses_point_size && !gen_code.defines.has("#define LIGHT_VERTEX_USED\n");
 
 	uses_normal |= uses_normal_map | uses_bent_normal_map | uses_anisotropy;
 	uses_tangent |= uses_normal_map | uses_bent_normal_map | uses_anisotropy;

@@ -345,6 +345,7 @@ private:
 		uint32_t subpass = 0;
 		bool use_material_feedback = false;
 		bool dynamic_motion_only = false;
+		bool shadow_pipelines_ready = true;
 		bool allow_reflection_probes = true;
 		uint32_t water_quality = 0;
 		bool water_input = false;
@@ -590,6 +591,9 @@ private:
 			Rect2i rect;
 			bool clear_depth = true;
 			bool is_directional = false;
+			RID light;
+			uint64_t light_version = 0;
+			bool pancake = false;
 			int32_t cascade_index = 0;
 			Projection projection;
 			Transform3D transform;
@@ -601,6 +605,26 @@ private:
 
 		void grow_instance_buffer(RenderListType p_render_list, uint32_t p_req_element_count, bool p_append);
 	} scene_state;
+
+	// The directional atlas is shared across views. Only its last complete
+	// contents can be reused, and only for the identical ordered draw list.
+	struct DirectionalShadowCache {
+		struct Caster {
+			RID vertices;
+			RID shadow_vertices;
+			Transform3D transform;
+			uint32_t lod;
+			bool double_sided;
+		};
+		LocalVector<SceneState::ShadowPass> cascades;
+		LocalVector<Caster> casters;
+		Size2i size;
+		uint64_t epoch = 0;
+		uint64_t frame = 0;
+		bool far_leaf_cutout = false;
+		bool valid = false;
+	} directional_shadow_cache;
+	bool _reuse_directional_shadow_atlas(uint32_t p_begin, uint32_t p_end, Size2i p_size, bool p_far_leaf_cutout);
 
 	struct RenderList {
 		LocalVector<GeometryInstanceSurfaceDataCache *> elements;

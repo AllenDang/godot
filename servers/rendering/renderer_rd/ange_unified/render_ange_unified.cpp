@@ -3538,6 +3538,12 @@ void RenderAngeUnified::_render_shadow_pass(RID p_light, RID p_shadow_atlas, int
 		}
 	} else {
 		_render_shadow_append(render_fb, p_instances, light_projection, light_transform, zfar, 0, 0, using_dp, using_dp_flip, use_pancake, p_lod_distance_multiplier, p_screen_mesh_lod_threshold, atlas_rect, flip_y, p_clear_region, p_open_pass, p_close_pass, p_render_info, p_main_cam_transform, is_directional_light, p_pass, PASS_MODE_SHADOW, split_far);
+		if (is_directional_light) {
+			auto &pass = scene_state.shadow_passes[scene_state.shadow_passes.size() - 1];
+			pass.light = p_light;
+			pass.light_version = light_storage->light_get_version(base);
+			pass.pancake = use_pancake;
+		}
 	}
 }
 
@@ -3657,6 +3663,62 @@ void RenderAngeUnified::_render_shadow_process() {
 	}
 }
 
+bool RenderAngeUnified::_reuse_directional_shadow_atlas(uint32_t p_begin, uint32_t p_end, Size2i p_size, bool p_far_leaf_cutout) {
+	auto &cache = directional_shadow_cache;
+	const uint64_t frame = RSG::rasterizer->get_frame_number();
+	const uint64_t epoch = RendererUtilities::get_gi_scene_mutation_epoch();
+	bool match = cache.valid && frame == cache.frame + 1 && cache.epoch == epoch && cache.size == p_size &&
+			cache.far_leaf_cutout == p_far_leaf_cutout && cache.cascades.size() == p_end - p_begin;
+	cache.valid = false;
+	cache.cascades.resize(p_end - p_begin);
+	const auto &list = render_list[RENDER_LIST_SECONDARY];
+	const auto *meshes = RendererRD::MeshStorage::get_singleton();
+	uint32_t caster = 0;
+	for (uint32_t i = p_begin; i < p_end; ++i) {
+		const auto &pass = scene_state.shadow_passes[i];
+		auto &prev = cache.cascades[i - p_begin];
+		match = match && prev.framebuffer == pass.framebuffer && prev.light == pass.light && prev.light_version == pass.light_version &&
+				prev.cascade_index == pass.cascade_index && prev.rect == pass.rect && prev.projection == pass.projection &&
+				prev.transform == pass.transform && prev.zfar == pass.zfar && prev.split_far == pass.split_far &&
+				prev.lod_distance_multiplier == pass.lod_distance_multiplier && prev.screen_mesh_lod_threshold == pass.screen_mesh_lod_threshold &&
+				prev.flip_cull == pass.flip_cull && prev.flip_y == pass.flip_y && prev.pancake == pass.pancake && prev.element_count == pass.element_count;
+		prev = pass;
+
+		for (uint32_t j = pass.element_from; j < pass.element_from + pass.element_count; ++j) {
+			const auto *surface = list.elements[j];
+			const auto *owner = surface->owner;
+			// Only the shared depth shader is independent of TIME, user uniforms,
+			// animated textures and camera-dependent vertex or discard code.
+			if (!(surface->flags & GeometryInstanceSurfaceDataCache::FLAG_USES_SHARED_SHADOW_MATERIAL) ||
+					owner->data->base_type != RSE::INSTANCE_MESH || owner->data->skeleton.is_valid() || owner->mesh_instance.is_valid() ||
+					owner->instance_count != 1 || !surface->surface_shadow || owner->prev_transform_dirty) {
+				return false;
+			}
+			const DirectionalShadowCache::Caster current = {
+				meshes->mesh_surface_get_vertex_buffer(surface->surface), meshes->mesh_surface_get_vertex_buffer(surface->surface_shadow),
+				owner->transform, list.element_info[j].lod_index, bool(surface->flags & GeometryInstanceSurfaceDataCache::FLAG_USES_DOUBLE_SIDED_SHADOWS)
+			};
+			if (caster < cache.casters.size()) {
+				auto &old = cache.casters[caster];
+				match = match && old.vertices == current.vertices && old.shadow_vertices == current.shadow_vertices &&
+						old.transform == current.transform && old.lod == current.lod && old.double_sided == current.double_sided;
+				old = current;
+			} else {
+				cache.casters.push_back(current);
+				match = false;
+			}
+			++caster;
+		}
+	}
+	cache.casters.resize(caster);
+	cache.size = p_size;
+	cache.epoch = epoch;
+	cache.frame = frame;
+	cache.far_leaf_cutout = p_far_leaf_cutout;
+	cache.valid = true;
+	return match;
+}
+
 void RenderAngeUnified::_render_shadow_end(Ref<RenderSceneBuffersRD> p_rb, bool p_far_leaf_cutout) {
 	RD *rd = RD::get_singleton();
 	const bool has_flora_shadow = p_rb.is_valid() && p_rb->is_flora_tile_vis_active() && p_rb->get_flora_shadow_callback().is_valid();
@@ -3690,12 +3752,23 @@ void RenderAngeUnified::_render_shadow_end(Ref<RenderSceneBuffersRD> p_rb, bool 
 			const RID dir_fb = sp.framebuffer;
 			const RD::FramebufferFormatID fb_format = rd->framebuffer_get_format(dir_fb);
 			const Size2i fb_size = rd->framebuffer_get_size(dir_fb);
-			const RD::DrawListID dl = rd->draw_list_begin(dir_fb, RD::DRAW_CLEAR_DEPTH, Vector<Color>(), 0.0f);
-			while (pass_idx < scene_state.shadow_passes.size()) {
-				SceneState::ShadowPass &csp = scene_state.shadow_passes[pass_idx];
-				if (!csp.is_directional || csp.pass_mode != PASS_MODE_SHADOW || csp.framebuffer != dir_fb) {
+			uint32_t end = pass_idx + 1;
+			while (end < scene_state.shadow_passes.size()) {
+				const auto &next = scene_state.shadow_passes[end];
+				if (!next.is_directional || next.pass_mode != PASS_MODE_SHADOW || next.framebuffer != dir_fb) {
 					break;
 				}
+				++end;
+			}
+			if (has_flora_shadow) {
+				directional_shadow_cache.valid = false;
+			} else if (_reuse_directional_shadow_atlas(pass_idx, end, fb_size, p_far_leaf_cutout)) {
+				pass_idx = end;
+				continue;
+			}
+			const RD::DrawListID dl = rd->draw_list_begin(dir_fb, RD::DRAW_CLEAR_DEPTH, Vector<Color>(), 0.0f);
+			while (pass_idx < end) {
+				SceneState::ShadowPass &csp = scene_state.shadow_passes[pass_idx];
 				const Rect2 cascade_rect = (csp.rect.size == Size2i()) ? Rect2(Vector2(), fb_size) : Rect2(csp.rect);
 				rd->draw_list_set_viewport(dl, cascade_rect);
 				rd->draw_list_disable_scissor(dl);
@@ -3703,6 +3776,7 @@ void RenderAngeUnified::_render_shadow_end(Ref<RenderSceneBuffersRD> p_rb, bool 
 					RenderListParameters params(render_list[RENDER_LIST_SECONDARY].elements.ptr() + csp.element_from, render_list[RENDER_LIST_SECONDARY].element_info.ptr() + csp.element_from, csp.element_count, csp.flip_cull, csp.pass_mode, csp.rp_uniform_set, scene_shader.default_specialization, false, Vector2(), csp.lod_distance_multiplier, csp.screen_mesh_lod_threshold, 1, csp.element_from);
 					params.framebuffer_format = fb_format;
 					_render_list(dl, fb_format, &params, 0, params.element_count);
+					directional_shadow_cache.valid &= params.shadow_pipelines_ready;
 				}
 				if (has_flora_shadow) {
 					const Callable &callback = p_rb->get_flora_shadow_callback();
@@ -4266,7 +4340,7 @@ bool RenderAngeUnified::_water_has_local_lights(const GeometryInstanceSurfaceDat
 	// Vertex displacement, skinning and GPU instances can exceed the source mesh bounds.
 	const GeometryInstanceAngeUnified *inst = p_surface->owner;
 	const AABB &bounds = inst->transformed_aabb;
-	const bool test_bounds = !p_surface->shader->uses_vertex && inst->mesh_instance.is_null() &&
+	const bool test_bounds = (!p_surface->shader->uses_vertex || p_surface->shader->water_bounded_lights) && inst->mesh_instance.is_null() &&
 			!(inst->flags_cache & INSTANCE_DATA_FLAG_MULTIMESH) && bounds.is_finite() && bounds.has_surface();
 	const AABB box = test_bounds ? zbin_view.xform(bounds) : AABB();
 	const Vector3 end = box.get_end();
@@ -4656,6 +4730,9 @@ void RenderAngeUnified::_render_list_template(RenderingDevice::DrawListID p_draw
 			}
 		}
 
+		if constexpr (p_pass_mode == PASS_MODE_SHADOW) {
+			p_params->shadow_pipelines_ready &= pipeline_valid && !pipeline_key.ubershader;
+		}
 		if (pipeline_valid) {
 			index_array_rd = emulate_point_size ? RID() : mesh_storage->mesh_surface_get_index_array(mesh_surface, element_info.lod_index);
 			if (prev_vertex_array_rd != vertex_array_rd) {

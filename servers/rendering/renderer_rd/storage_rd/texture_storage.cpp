@@ -38,6 +38,7 @@
 #include "servers/rendering/renderer_rd/uniform_set_cache_rd.h"
 #include "servers/rendering/rendering_server_globals.h"
 #include "servers/rendering/storage/utilities.h"
+#include "servers/rendering/storage/water_view_medium.h"
 
 using namespace RendererRD;
 
@@ -1639,6 +1640,12 @@ void TextureStorage::_texture_2d_update(RID p_texture, const Ref<Image> &p_image
 void TextureStorage::texture_2d_update(RID p_texture, const Ref<Image> &p_image, int p_layer) {
 	_texture_2d_update(p_texture, p_image, p_layer, false);
 	if (Texture *tex = texture_owner.get_or_null(p_texture); tex && !tex->is_render_target && tex->canvas_texture == nullptr) {
+		// The view's wetness grid isn't sampled during voxel capture. Only exempt
+		// dedicated grids. A shared RID stays conservative across material changes.
+		if (!tex->was_material_texture && tex->proxies.is_empty() && !tex->is_proxy && tex->lightmap_users.is_empty() &&
+				!decal_atlas.textures.has(p_texture) && !area_light_atlas.textures.has(p_texture) && is_viewport_water_height_grid(p_texture)) {
+			return;
+		}
 		RendererUtilities::bump_gi_scene_mutation_epoch();
 	}
 }
@@ -2048,7 +2055,9 @@ void TextureStorage::texture_replace(RID p_texture, RID p_by_texture) {
 	Vector<RID> proxies_to_update = tex->proxies;
 	Vector<RID> proxies_to_redirect = by_tex->proxies;
 
+	const bool was_material_texture = tex->was_material_texture;
 	*tex = *by_tex;
+	tex->was_material_texture |= was_material_texture;
 
 	tex->proxies = proxies_to_update; //restore proxies, so they can be updated
 

@@ -44,3 +44,4 @@ struct WaterHeightGrid {
 void set_viewport_water_height_grid(RID target, RID camera, RID texture, Vector2 origin, float inv_span, Vector4 wind,
                                     RID ocean_normals, Vector2 sea_origin, RID wave_texture);
 WaterHeightGrid get_viewport_water_height_grid(RID target);
+bool is_viewport_water_height_grid(RID texture);

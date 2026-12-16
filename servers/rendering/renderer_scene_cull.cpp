@@ -995,8 +995,8 @@ void RendererSceneCull::instance_geometry_set_transparency(RID p_instance, float
 	}
 }
 
-static bool _instance_affects_gi(const RendererSceneCull::Instance *p_instance) {
-	if (!p_instance->scenario || !p_instance->visible) {
+static bool _instance_affects_gi(const RendererSceneCull::Instance *p_instance, bool p_visibility_change = false) {
+	if (!p_instance->scenario || (!p_instance->visible && !p_visibility_change)) {
 		return false;
 	}
 	const RSE::InstanceType type = p_instance->base_type;
@@ -1114,7 +1114,8 @@ void RendererSceneCull::instance_set_visible(RID p_instance, bool p_visible) {
 	}
 
 	instance->visible = p_visible;
-	if (instance->scenario != nullptr && ((1u << instance->base_type) & (RSE::INSTANCE_GEOMETRY_MASK | (1u << RSE::INSTANCE_LIGHT)))) {
+	// Both hiding and revealing a contributor invalidate the captured scene.
+	if (_instance_affects_gi(instance, true)) {
 		RendererUtilities::bump_gi_scene_mutation_epoch();
 	}
 

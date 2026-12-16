@@ -55,6 +55,14 @@ void set_viewport_water_height_grid(RID target, RID camera, RID texture, Vector2
   grids[target] = {camera, {texture, origin, inv_span, wind, ocean_normals, sea_origin, wave_texture}};
 }
 
+bool is_viewport_water_height_grid(RID texture) {
+  MutexLock lock(medium_mutex);
+  for (const auto &entry : grids) {
+    if (entry.value.grid.texture == texture) return true;
+  }
+  return false;
+}
+
 WaterHeightGrid get_viewport_water_height_grid(RID target) {
   MutexLock lock(medium_mutex);
   const auto *entry = grids.getptr(target);
