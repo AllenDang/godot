@@ -779,6 +779,7 @@ protected:
 		SceneShaderAngeUnified::ShaderData *shader_shadow = nullptr;
 
 		AABB compressed_aabb = AABB(Vector3(0, 0, 0), Vector3(1, 1, 1));
+		AABB local_aabb;
 		Vector4 compressed_uv_scale;
 		struct VertexArrayCache {
 			uint64_t input_mask = 0;
@@ -814,6 +815,11 @@ protected:
 		bool use_projector = false;
 		bool use_soft_shadow = false;
 		bool store_transform_cache = true;
+		bool surface_union_valid = false;
+		bool use_surface_aabb = false;
+		AABB surface_union_aabb;
+		Vector3 surface_aabb_pad_lo;
+		Vector3 surface_aabb_pad_hi;
 		uint32_t instance_count = 0;
 		uint32_t trail_steps = 1;
 
@@ -848,6 +854,20 @@ protected:
 				dirty_list_element(this) {}
 
 		virtual void _mark_dirty() override;
+		void _update_surface_aabb_pad() {
+			use_surface_aabb = false;
+			if (!surface_union_valid || !data || data->base_type != RSE::INSTANCE_MESH || instance_count != 1 ||
+					data->skeleton.is_valid() || mesh_instance.is_valid() || !data->aabb.has_surface()) {
+				return;
+			}
+			constexpr float kEps = 1e-4f;
+			if (!data->aabb.grow(kEps).encloses(surface_union_aabb)) {
+				return;
+			}
+			surface_aabb_pad_lo = (surface_union_aabb.position - data->aabb.position).max(Vector3());
+			surface_aabb_pad_hi = (data->aabb.get_end() - surface_union_aabb.get_end()).max(Vector3());
+			use_surface_aabb = true;
+		}
 
 		virtual void set_transform(const Transform3D &p_transform, const AABB &p_aabb, const AABB &p_transformed_aabb) override;
 		virtual void set_use_lightmap(RID p_lightmap_instance, const Rect2 &p_lightmap_uv_scale, int p_lightmap_slice_index) override;

@@ -94,47 +94,55 @@ void integrate_open_directions_2d(uint mask, hvec3 up_v, hvec3 view_v, hvec3 tan
 	hvec3 perp_v = half(cn) * tangent_v - half(sn) * view_v;
 	half proj_y = dot(up_v, proj_v);
 	half perp_y = dot(up_v, perp_v);
-	float lower = 0.0;
-	uint start_bit = 0u;
 	const hvec2 mids[8] = hvec2[](
 			hvec2(0.195090, -0.980785), hvec2(0.555570, -0.831470),
 			hvec2(0.831470, -0.555570), hvec2(0.980785, -0.195090),
 			hvec2(0.980785, 0.195090), hvec2(0.831470, 0.555570),
 			hvec2(0.555570, 0.831470), hvec2(0.195090, 0.980785));
-	const vec2 edges[8] = vec2[](
+	const vec2 edges[7] = vec2[](
 			vec2(-0.707107, -0.707107), vec2(0.0, -1.0),
 			vec2(0.707107, -0.707107), vec2(1.0, 0.0),
 			vec2(0.707107, 0.707107), vec2(0.0, 1.0),
-			vec2(-0.707107, 0.707107), vec2(-1.0, 0.0));
+			vec2(-0.707107, 0.707107));
 	hvec2 slice_mom = hvec2(0.0);
 	hvec2 slice_sky = hvec2(0.0);
 	uint inv_mask = ~mask;
-	float half_c = 0.5 * c_scale;
-	vec2 half_cs = vec2(half_c, -0.5 * s_scale);
-	[[unroll]] for (int i = 0; i < 8; i++) {
-		uint end_bit = 32u;
-		if (i < 7) {
-			float theta = n - PI * 0.5 + float(i + 1) * (PI / 8.0);
-			float term = half_c + theta * s_scale - dot(half_cs, edges[i]);
-			float upper = clamp(u_pole + sign(theta) * term, lower, 1.0);
-			end_bit = min(uint(floor(upper * 32.0 + dither)), 32u);
-			lower = upper;
-		}
-		uint width = end_bit - start_bit;
-		half open_cnt = half(0.0);
-		if (inv_mask != 0u && width > 0u) {
-			open_cnt = (mask == 0u) ? half(width) : half(bitCount(((0xFFFFFFFFu >> (32u - width)) << start_bit) & inv_mask));
-			slice_mom += mids[i] * open_cnt;
-		}
-		if (mids[i].x * proj_y + mids[i].y * perp_y > half(0.0)) {
-			slice_sky += hvec2(open_cnt, half(width));
-		}
-		start_bit = end_bit;
+	float lower = 0.0;
+	float u32 = u_pole * 32.0;
+	float hc32 = c_scale * 16.0;
+	float s32 = s_scale * 32.0;
+	vec2 hcs32 = vec2(hc32, s_scale * -16.0);
+	uint e[8];
+	[[unroll]] for (int i = 0; i < 7; i++) {
+		float theta = n + (-PI * 0.5 + float(i + 1) * (PI / 8.0));
+		float term = hc32 + theta * s32 - dot(hcs32, edges[i]);
+		float upper = clamp(u32 + sign(theta) * term, lower, 32.0);
+		e[i] = uint(min(upper + dither, 32.0));
+		lower = upper;
 	}
-	if (inv_mask != 0u) {
-		moment_v += (slice_mom.x * proj_v + slice_mom.y * perp_v) * half(weight);
+	e[7] = 32u;
+	uint sb = 0u;
+	if (mask == 0u) {
+		[[unroll]] for (int i = 0; i < 8; i++) {
+			half wh = half(e[i] - sb);
+			slice_mom += mids[i] * wh;
+			half above = half(mids[i].x * proj_y + mids[i].y * perp_y > half(0.0));
+			slice_sky += hvec2(wh, wh) * above;
+			sb = e[i];
+		}
+	} else {
+		[[unroll]] for (int i = 0; i < 8; i++) {
+			uint w = e[i] - sb;
+			half oc = half(bitCount(bitfieldExtract(inv_mask, int(sb & 31u), int(w))));
+			slice_mom += mids[i] * oc;
+			half above = half(mids[i].x * proj_y + mids[i].y * perp_y > half(0.0));
+			slice_sky += hvec2(oc, half(w)) * above;
+			sb = e[i];
+		}
 	}
-	sky += slice_sky * half(weight);
+	half wh_w = half(weight);
+	moment_v += (slice_mom.x * proj_v + slice_mom.y * perp_v) * wh_w;
+	sky += slice_sky * wh_w;
 }
 #endif
 

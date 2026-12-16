@@ -3501,6 +3501,10 @@ void RenderAngeUnified::_fill_render_list(RenderListType p_render_list, const Re
 	}
 	uint32_t lightmap_captures_used = 0;
 
+	const bool can_cull_surf = p_render_data->scene_data->view_count == 1 &&
+			(p_pass_mode == PASS_MODE_GBUFFER || p_pass_mode == PASS_MODE_COLOR || p_pass_mode == PASS_MODE_COLOR_TRANSPARENT);
+	Vector<Plane> frustum_planes;
+	bool frustum_ready = false;
 	Plane near_plane(-p_render_data->scene_data->cam_transform.basis.get_column(Vector3::AXIS_Z), p_render_data->scene_data->cam_transform.origin);
 	near_plane.d += p_render_data->scene_data->cam_projection.get_z_near();
 	float z_max = MAX(1.0f, p_render_data->scene_data->cam_projection.get_z_far() - p_render_data->scene_data->cam_projection.get_z_near());
@@ -3597,6 +3601,34 @@ void RenderAngeUnified::_fill_render_list(RenderListType p_render_list, const Re
 		bool receiver_slot_assigned = false;
 		GeometryInstanceSurfaceDataCache *surf = inst->surface_caches;
 		while (surf) {
+			if (can_cull_surf && inst->use_surface_aabb && surf->shader &&
+					!surf->shader->uses_override_position && !surf->shader->uses_skip_vertex_transform &&
+					!surf->shader->uses_light_vertex) {
+				if (!frustum_ready) {
+					frustum_planes = p_render_data->scene_data->cam_projection.get_projection_planes(p_render_data->scene_data->cam_transform);
+					frustum_ready = true;
+				}
+				const AABB sa = inst->transform.xform(AABB(surf->local_aabb.position - inst->surface_aabb_pad_lo, surf->local_aabb.size + inst->surface_aabb_pad_lo + inst->surface_aabb_pad_hi));
+				bool outside = false;
+				for (int pi = 0; pi < frustum_planes.size(); ++pi) {
+					const Plane &pl = frustum_planes[pi];
+					if (pl.normal == Vector3()) {
+						continue;
+					}
+					const Vector3 n_pt(
+							pl.normal.x > 0.0f ? sa.position.x : (sa.position.x + sa.size.x),
+							pl.normal.y > 0.0f ? sa.position.y : (sa.position.y + sa.size.y),
+							pl.normal.z > 0.0f ? sa.position.z : (sa.position.z + sa.size.z));
+					if (pl.is_point_over(n_pt)) {
+						outside = true;
+						break;
+					}
+				}
+				if (outside) {
+					surf = surf->next;
+					continue;
+				}
+			}
 			surf->sort.uses_lightmap = 0;
 
 			if (p_render_data->scene_data->screen_mesh_lod_threshold > 0.0f && mesh_storage->mesh_surface_has_lod(surf->surface)) {
@@ -3925,9 +3957,15 @@ void RenderAngeUnified::_render_list_template(RenderingDevice::DrawListID p_draw
 			case PASS_MODE_COLOR_TRANSPARENT: {
 				const bool aabb_valid = !shader->uses_override_position && !shader->uses_skip_vertex_transform &&
 						!shader->uses_light_vertex && inst->transformed_aabb.has_surface();
+				AABB surf_world_aabb;
+				const AABB *eval_aabb = &inst->transformed_aabb;
+				if (aabb_valid && inst->use_surface_aabb) {
+					surf_world_aabb = inst->transform.xform(AABB(surf->local_aabb.position - inst->surface_aabb_pad_lo, surf->local_aabb.size + inst->surface_aabb_pad_lo + inst->surface_aabb_pad_hi));
+					eval_aabb = &surf_world_aabb;
+				}
 				bool inst_world_reflections = p_params->use_world_reflections;
 				if (inst_world_reflections && p_params->has_world_reflection_bounds && aabb_valid) {
-					inst_world_reflections = inst->transformed_aabb.intersects_inclusive(p_params->world_reflection_bounds);
+					inst_world_reflections = eval_aabb->intersects_inclusive(p_params->world_reflection_bounds);
 				}
 				uint32_t forward_flags = 0u;
 				if (p_params->forward_main_camera_world_gi) {
@@ -3937,10 +3975,10 @@ void RenderAngeUnified::_render_list_template(RenderingDevice::DrawListID p_draw
 					forward_flags |= (1u << 5); // sc_has_capsule_ao()
 				}
 				if (aabb_valid) {
-					if (p_params->has_gi_all_bounds && !inst->transformed_aabb.intersects_inclusive(p_params->gi_all_bounds)) {
+					if (p_params->has_gi_all_bounds && !eval_aabb->intersects_inclusive(p_params->gi_all_bounds)) {
 						// Outside all 3 world GI cascades: DCE Cascade 0 lobes and the 3-cascade loop.
 						forward_flags |= (1u << 0) | (1u << 1);
-					} else if (p_params->has_gi_c0_bounds && !inst->transformed_aabb.intersects_inclusive(p_params->gi_c0_bounds)) {
+					} else if (p_params->has_gi_c0_bounds && !eval_aabb->intersects_inclusive(p_params->gi_c0_bounds)) {
 						// Outside Cascade 0 box: DCE 6-tap 3D voxel-lobe sampling (including on ver=20 world-reflection chunks).
 						forward_flags |= (1u << 0);
 					}
@@ -3948,8 +3986,8 @@ void RenderAngeUnified::_render_list_template(RenderingDevice::DrawListID p_draw
 				bool skip_ap = p_params->forward_skip_ap_global;
 				bool skip_hf = p_params->forward_skip_hf_global;
 				if (aabb_valid && ((!skip_ap && p_params->forward_ap_near_dist_sq > 0.0f) || (!skip_hf && p_params->forward_hf_near_dist_sq > 0.0f))) {
-					const Vector3 &bp = inst->transformed_aabb.position;
-					const Vector3 &bs = inst->transformed_aabb.size;
+					const Vector3 &bp = eval_aabb->position;
+					const Vector3 &bs = eval_aabb->size;
 					const Vector3 &cp = p_params->forward_cam_pos;
 					const float dx = MAX(Math::abs(bp.x - cp.x), Math::abs(bp.x + bs.x - cp.x));
 					const float dy = MAX(Math::abs(bp.y - cp.y), Math::abs(bp.y + bs.y - cp.y));
@@ -3979,8 +4017,8 @@ void RenderAngeUnified::_render_list_template(RenderingDevice::DrawListID p_draw
 				if (!inst_world_reflections && p_params->has_dir_shadow_cutoff && aabb_valid) {
 					bool beyond_shadow = p_params->dir_shadow_max_dist <= 0.0f;
 					if (!beyond_shadow) {
-						const Vector3 &bp = inst->transformed_aabb.position;
-						const Vector3 &bs = inst->transformed_aabb.size;
+						const Vector3 &bp = eval_aabb->position;
+						const Vector3 &bs = eval_aabb->size;
 						const Vector3 &ax = p_params->neg_view_z_axis;
 						const float min_depth_z =
 								ax.x * (ax.x >= 0.0f ? bp.x : (bp.x + bs.x)) +
@@ -4251,6 +4289,7 @@ void RenderAngeUnified::GeometryInstanceAngeUnified::set_transform(const Transfo
 	}
 	RenderGeometryInstanceBase::set_transform(p_transform, p_aabb, p_transformed_aabb);
 	RendererRD::MaterialStorage::store_transform_transposed_3x4(transform, transform_3x4);
+	_update_surface_aabb_pad();
 }
 
 void RenderAngeUnified::GeometryInstanceAngeUnified::set_use_lightmap(RID p_lightmap_instance, const Rect2 &p_lightmap_uv_scale, int p_lightmap_slice_index) {
@@ -4451,6 +4490,7 @@ void RenderAngeUnified::_geometry_instance_add_surface_with_material(GeometryIns
 	sdcache->primitive = mesh_storage->mesh_surface_get_primitive(sdcache->surface);
 	sdcache->surface_index = p_surface;
 	{
+		sdcache->local_aabb = mesh_storage->mesh_surface_get_aabb(sdcache->surface);
 		const uint64_t surf_format = mesh_storage->mesh_surface_get_format(sdcache->surface);
 		if (surf_format & RSE::ARRAY_FLAG_COMPRESS_ATTRIBUTES) {
 			sdcache->compressed_aabb = mesh_storage->mesh_surface_get_aabb(sdcache->surface);
@@ -4648,6 +4688,27 @@ void RenderAngeUnified::_geometry_instance_update(RenderGeometryInstance *p_geom
 		}
 	}
 
+	ginstance->surface_union_valid = false;
+	if (ginstance->data->base_type == RSE::INSTANCE_MESH && ginstance->instance_count == 1 &&
+			!ginstance->data->skeleton.is_valid() && !ginstance->mesh_instance.is_valid() &&
+			ginstance->surface_caches && ginstance->surface_caches->next) {
+		AABB u;
+		bool first = true;
+		bool all_ok = true;
+		for (GeometryInstanceSurfaceDataCache *sc = ginstance->surface_caches; sc; sc = sc->next) {
+			if (!sc->local_aabb.has_surface()) {
+				all_ok = false;
+				break;
+			}
+			u = first ? sc->local_aabb : u.merge(sc->local_aabb);
+			first = false;
+		}
+		if (all_ok && !first) {
+			ginstance->surface_union_aabb = u;
+			ginstance->surface_union_valid = true;
+		}
+	}
+	ginstance->_update_surface_aabb_pad();
 	ginstance->store_transform_cache = store_transform;
 	if (ginstance->data->dirty_dependencies) {
 		ginstance->data->dependency_tracker.update_end();
