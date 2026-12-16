@@ -1,3 +1,8 @@
+struct ShadowTaps {
+	vec4 shadow_tap_hi[6];
+	vec4 shadow_tap_lo[3];
+};
+
 layout(std140, set = 0, binding = 7) uniform Params {
 	vec4 eye; // world km, planet radius
 	vec4 shell; // base, depth, coverage, opacity
@@ -16,4 +21,6 @@ layout(std140, set = 0, binding = 7) uniform Params {
 	vec4 lightning_pos_radius;
 	vec4 lightning_color_intensity;
 	vec4 rain_virga_params; // precipitation, storm, seconds, rainbow moisture times intensity
+	ShadowTaps shadow_taps[2]; // sun and moon, selected by incident flux
+	vec4 shadow_meta; // half inverse radius, inverse depth, eye.xz - wind.xy
 } p;

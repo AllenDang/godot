@@ -100,6 +100,8 @@ layout(set = 0, binding = 2, std140) uniform SkySceneData {
 	vec4 solar_direction;
 	vec4 solar_corona;
 	float aurora_strength;
+	float rainbow_sun_scale;
+	float cloud_base_m;
 }
 sky_scene_data;
 
@@ -430,15 +432,6 @@ void main() {
 	// Evaluate before both cloud paths so the disk and corona receive the
 	// same transmittance, exactly once, including the camera's foreground deck.
 	if (sky_scene_data.solar_direction.w > 0.0) {
-		// The screen cloud pass evaluates sky and surface rays together.
-		if (sky_scene_data.solar_corona.w > 0.0 && sky_scene_data.dynamic_clouds != 2u) {
-			vec3 sun = sky_scene_data.solar_direction.xyz;
-			float visibility = sky_scene_data.dynamic_clouds != 0u ? weather_light.a : exp(-0.12 / max(0.01, sun.y));
-			// Match the hardware-depth composite even when the sky uses a custom FOV.
-			vec3 ray = sky_scene_data.dynamic_clouds != 0u ? height_fog_world_ray : cube_normal;
-			vec4 bow = solar_bows(ray, sun, sky_scene_data.solar_corona.w * visibility);
-			color = color * bow.a + bow.rgb;
-		}
 		const float g = 0.98;
 		float mu = min(dot(cube_normal, sky_scene_data.solar_direction.xyz), 1.0);
 		float d = (1.0 - g) * (1.0 - g) + 2.0 * g * (1.0 - mu);
@@ -468,9 +461,30 @@ void main() {
 		}
 	} else
 #endif
-	if (sky_scene_data.dynamic_clouds != 0u && height_fog_world_ray.y > -.087155743) {
-		vec4 cloud = textureLod(sampler2D(cloud_cache_octmap, SAMPLER_LINEAR_CLAMP), cloud_hemi_encode(height_fog_world_ray), 0.0);
-		color = color * clamp(cloud.a, 0.0, 1.0) + cloud.rgb;
+	{
+		bool has_deck = sky_scene_data.dynamic_clouds != 0u && height_fog_world_ray.y > -.087155743;
+		vec4 cloud;
+		if (has_deck) {
+			cloud = textureLod(sampler2D(cloud_cache_octmap, SAMPLER_LINEAR_CLAMP), cloud_hemi_encode(height_fog_world_ray), 0.0);
+			cloud.a = clamp(cloud.a, 0.0, 1.0);
+		}
+#ifndef USE_CUBEMAP_PASS
+		// Screen clouds handle sky and surface rays together in the depth composite.
+		if (sky_scene_data.solar_corona.w > 0.0 && sky_scene_data.solar_direction.w > 0.0) {
+			vec3 sun = sky_scene_data.solar_direction.xyz;
+			bool cached = sky_scene_data.dynamic_clouds != 0u;
+			float visibility = cached ? weather_light.a : exp(-0.12 / max(0.01, sun.y));
+			vec4 bow = solar_bows(cached ? height_fog_world_ray : cube_normal, sun, sky_scene_data.solar_corona.w * visibility);
+			vec3 bow_rad = bow.rgb * sky_scene_data.rainbow_sun_scale;
+			if (has_deck && height_fog_origin.y < sky_scene_data.cloud_base_m) {
+				cloud.rgb = cloud.rgb * bow.a + bow_rad;
+				cloud.a *= bow.a;
+			} else {
+				color = color * bow.a + bow_rad;
+			}
+		}
+#endif
+		if (has_deck) color = color * cloud.a + cloud.rgb;
 	}
 	frag_color.rgb = color;
 	frag_color.a = alpha;

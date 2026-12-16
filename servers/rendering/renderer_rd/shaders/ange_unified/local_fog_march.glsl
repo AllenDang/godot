@@ -20,7 +20,9 @@ layout(set=0, binding=9, std430) readonly buffer Volumes { LocalFogVolumeGPU vol
 layout(rgba32f, set=0, binding=10) uniform writeonly image2D distances;
 #ifndef LFV_NO_LIGHTS
 layout(set=0, binding=11, std430) readonly buffer Omni { LightData data[]; } omni_lights;
+#ifndef LFV_OMNI_ONLY
 layout(set=0, binding=12, std430) readonly buffer Spot { LightData data[]; } spot_lights;
+#endif
 layout(set=0, binding=13) uniform sampler2DShadow local_shadows;
 #endif
 layout(set=0, binding=14) uniform sampler2D weather_probe;
@@ -58,6 +60,13 @@ shared uvec2 s_fog_mask;
 struct SharedLight {
 	vec4 pos_inv_r;   // xyz = view-space position, w = inv_radius (0 if vol_e <= 0)
 	vec4 color_att;   // rgb = color * volumetric_fog_energy, w = attenuation
+#ifdef LFV_OMNI_ONLY
+	vec4 dp_flip_size_sh; // xy = atlas flip, z = size, w = shadow opacity
+	vec4 atlas_rect;
+	vec4 sm0; // xyz = rotation column, w = radius squared
+	vec4 sm1; // xyz = rotation column, w = inverse radius squared
+	vec4 sm2; // xyz = rotation column, w = shadow bias
+#else
 	vec4 dir_size;    // xyz = spot dir (or omni dp_flip in xy), w = max(0.4, size)
 	vec4 cone_shadow; // x = cone_angle, y = cone_attenuation, z = shadow_opacity, w = shadow_bias
 	vec4 atlas_rect;  // xyzw = shadow atlas rect
@@ -70,6 +79,7 @@ struct SharedLight {
 	float inv_r_sq;   // precomputed inv_radius * inv_radius
 	float inv_om_ca;  // precomputed 1.0 / max(1.0 - cone_angle, 1e-5)
 	uint flags;       // bit 0 = is_spot
+#endif
 };
 
 shared uint s_light_count;
@@ -83,10 +93,18 @@ hvec3 eval_shared_light(uint li, vec3 pos, vec3 view_ray, float one_p_g2, float 
 	vec4 pos_ir = s_lights[li].pos_inv_r;
 	vec3 delta = pos_ir.xyz - pos;
 	float d2 = dot(delta, delta);
+#ifdef LFV_OMNI_ONLY
+	float r2 = d2 * s_lights[li].sm1.w;
+#else
 	float r2 = d2 * s_lights[li].inv_r_sq;
+#endif
 	if (r2 >= 1.0) return hvec3(0.0);
 	float inv_d = inversesqrt(max(d2, 1e-6));
 	vec3 dir = delta * inv_d;
+#ifdef LFV_OMNI_ONLY
+	vec4 dir_sz = s_lights[li].dp_flip_size_sh;
+	const float spot_mul = 1.0;
+#else
 	bool spot = (s_lights[li].flags & 1u) != 0u;
 	vec4 dir_sz = s_lights[li].dir_size;
 	vec4 cs = s_lights[li].cone_shadow;
@@ -98,22 +116,34 @@ hvec3 eval_shared_light(uint li, vec3 pos, vec3 view_ray, float one_p_g2, float 
 		if (cone <= ca) return hvec3(0.0);
 		spot_mul = 1.0 - exp2(cs.y * log2(max((1.0 - cone) * s_lights[li].inv_om_ca, 0.0001)));
 	}
+#endif
 	float d = d2 * inv_d;
 	vec4 col_att = s_lights[li].color_att;
 	float fade = 1.0 - r2 * r2;
+#ifdef LFV_OMNI_ONLY
+	float dm = max(d, dir_sz.z);
+#else
 	float dm = max(d, dir_sz.w);
+#endif
 	float att_exp = col_att.w;
 	float falloff = (att_exp == 2.0) ? (1.0 / (dm * dm)) : ((att_exp == 1.0) ? (1.0 / dm) : exp2(-att_exp * log2(dm)));
 	float att = (fade * fade) * falloff * spot_mul;
 	if (att <= 1e-4) return hvec3(0.0);
+#ifdef LFV_OMNI_ONLY
+	float sh_op = dir_sz.w;
+#else
 	float sh_op = cs.z;
+#endif
 	if (sh_op > 0.0) {
 		vec4 rect = s_lights[li].atlas_rect;
 		vec3 uvz;
+#ifndef LFV_OMNI_ONLY
 		if (spot) {
 			vec4 local = s_lights[li].sm0 * pos.x + s_lights[li].sm1 * pos.y + s_lights[li].sm2 * pos.z + s_lights[li].sm3;
 			uvz = local.xyz / local.w;
-		} else {
+		} else
+#endif
+		{
 			// LightStorage builds omni shadow_matrix = (inv_view * light_xform)^-1, so
 			// M * [pos, 1] === mat3(M) * (pos - lpos) === mat3(M) * (-delta) (9 FMAs vs 16).
 			vec3 local_xyz = s_lights[li].sm0.xyz * (-delta.x) + s_lights[li].sm1.xyz * (-delta.y) + s_lights[li].sm2.xyz * (-delta.z);
@@ -124,7 +154,11 @@ hvec3 eval_shared_light(uint li, vec3 pos, vec3 view_ray, float one_p_g2, float 
 			if (n.z >= 0.0) {
 				rect.xy += dir_sz.xy;
 			}
+#ifdef LFV_OMNI_ONLY
+			uvz = vec3(0.5 + 0.5 * n.xy / (1.0 + abs(n.z)), 1.0 - (ldist - s_lights[li].sm2.w) * pos_ir.w);
+#else
 			uvz = vec3(0.5 + 0.5 * n.xy / (1.0 + abs(n.z)), 1.0 - (ldist - cs.w) * pos_ir.w);
+#endif
 		}
 		vec2 uv = clamp(rect.xy + uvz.xy * rect.zw, rect.xy + 0.5 * inv_shadow_sz, rect.xy + rect.zw - 0.5 * inv_shadow_sz);
 		float vis = textureLod(local_shadows, vec3(uv, uvz.z + 0.0001), 0.0);
@@ -222,7 +256,11 @@ AirSegment integrate_volumes(uvec2 pixel, uint tile, uint prefix_offset, vec4 de
 			uvec2 active_q = uvec2(0u);
 			uint lcount = s_light_count;
 			for (uint li = 0u; li < lcount; ++li) {
+#ifdef LFV_OMNI_ONLY
+				float r_sq = s_lights[li].sm0.w;
+#else
 				float r_sq = s_lights[li].r_sq;
+#endif
 				if (r_sq <= 0.0) continue;
 				vec3 oc = origin_view - s_lights[li].pos_inv_r.xyz;
 				float oc2 = dot(oc, oc);
@@ -233,6 +271,7 @@ AirSegment integrate_volumes(uvec2 pixel, uint tile, uint prefix_offset, vec4 de
 				float t0 = max(hit.x, -b - s);
 				float t1 = min(hit.y, -b + s);
 				if (t0 >= t1) continue;
+#ifndef LFV_OMNI_ONLY
 				if ((s_lights[li].flags & 1u) != 0u) {
 					float ca = float(s_lights[li].cone_shadow.x);
 					if (ca > 0.0) {
@@ -277,6 +316,7 @@ AirSegment integrate_volumes(uvec2 pixel, uint tile, uint prefix_offset, vec4 de
 						if (t0 >= t1) continue;
 					}
 				}
+#endif
 				int q0 = clamp(int(floor((t0 - hit.x - 1e-3) * inv_q_dt)), 0, 3);
 				int q1 = clamp(int(floor((t1 - hit.x + 1e-3) * inv_q_dt)), 0, 3);
 				uint bit = 1u << li;
@@ -322,7 +362,9 @@ AirSegment integrate_volumes(uvec2 pixel, uint tile, uint prefix_offset, vec4 de
 						}
 					}
 					if (visibility > 0.001) {
-						visibility *= unified_plate_transmittance(world, sun_dir, cloud, cloud_origin);
+						if (cloud.x >= 0.5) {
+							visibility *= unified_plate_transmittance(world, sun_dir, cloud, cloud_origin);
+						}
 						direct = sun * half(visibility);
 					}
 				}
@@ -405,9 +447,14 @@ void main() {
 					lbits &= lbits - 1u;
 					uint pid = zbin_grid.data[slot];
 					uint ltype = pid >> 30u;
+#ifdef LFV_OMNI_ONLY
+					if (ltype != 0u) continue;
+					float ve = omni_lights.data[pid].volumetric_fog_energy;
+#else
 					if (ltype > 1u) continue;
 					uint lid = pid & 0x3fffffffu;
 					float ve = (ltype == 1u) ? spot_lights.data[lid].volumetric_fog_energy : omni_lights.data[lid].volumetric_fog_energy;
+#endif
 					if (ve <= 0.0) continue;
 					if (count < 16u) {
 						s_packed_ids[count++] = pid;
@@ -438,6 +485,20 @@ void main() {
 	// Lanes 0..s_light_count-1 load compact tile light records cooperatively into on-chip LDS.
 	if (lane < s_light_count) {
 		uint pid = s_packed_ids[lane];
+#ifdef LFV_OMNI_ONLY
+		// The tile scan kept only type-zero IDs, so pid is the omni index.
+		float vol_e = omni_lights.data[pid].volumetric_fog_energy;
+		float inv_r = omni_lights.data[pid].inv_radius;
+		mat4 sm = omni_lights.data[pid].shadow_matrix;
+		SharedLight sl;
+		sl.pos_inv_r = vec4(omni_lights.data[pid].position, inv_r);
+		sl.color_att = vec4(omni_lights.data[pid].color * vol_e, omni_lights.data[pid].attenuation);
+		sl.dp_flip_size_sh = vec4(omni_lights.data[pid].direction.xy, max(0.4, omni_lights.data[pid].size), omni_lights.data[pid].shadow_opacity);
+		sl.atlas_rect = omni_lights.data[pid].atlas_rect;
+		sl.sm0 = vec4(sm[0].xyz, inv_r > 0.0 ? 1.0 / (inv_r * inv_r) : 0.0);
+		sl.sm1 = vec4(sm[1].xyz, inv_r * inv_r);
+		sl.sm2 = vec4(sm[2].xyz, omni_lights.data[pid].shadow_bias);
+#else
 		bool spot = (pid >> 30u) == 1u;
 		uint lid = pid & 0x3fffffffu;
 		SharedLight sl;
@@ -481,6 +542,7 @@ void main() {
 			sl.inv_om_ca = 1.0;
 			sl.flags = 0u;
 		}
+#endif
 		s_lights[lane] = sl;
 	}
 	barrier();

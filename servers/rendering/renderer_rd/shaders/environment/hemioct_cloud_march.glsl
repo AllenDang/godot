@@ -3,7 +3,33 @@
 #version 450
 #VERSION_DEFINES
 
-#ifdef CLOUD_EROSION_CURL
+#ifdef WEATHER_MAX
+layout(local_size_x = 8, local_size_y = 8) in;
+layout(rg8, set = 0, binding = 0) uniform writeonly image2D weather_max_out;
+layout(set = 0, binding = 1) uniform sampler2D weather_src;
+shared vec2 blocks[100];
+
+void main() {
+	// Reduce each 8x8 block once per group, including the one-block halo.
+	// The final 3x3 reduction covers 24x24 original UNORM texels.
+	for (int i = int(gl_LocalInvocationIndex); i < 100; i += 64) {
+		ivec2 block = ivec2(gl_WorkGroupID.xy) * 8 + ivec2(i % 10, i / 10) - 1;
+		ivec2 origin = (block & ivec2(63)) * 8;
+		vec2 peak = vec2(0.0);
+		for (int y = 0; y < 8; ++y) for (int x = 0; x < 8; ++x) {
+			peak = max(peak, texelFetch(weather_src, origin + ivec2(x, y), 0).rb);
+		}
+		blocks[i] = peak;
+	}
+	barrier();
+	int first = int(gl_LocalInvocationID.y) * 10 + int(gl_LocalInvocationID.x);
+	vec2 peak = vec2(0.0);
+	for (int y = 0; y < 3; ++y) for (int x = 0; x < 3; ++x) {
+		peak = max(peak, blocks[first + y * 10 + x]);
+	}
+	imageStore(weather_max_out, ivec2(gl_GlobalInvocationID.xy), vec4(peak, 0, 0));
+}
+#elif defined(CLOUD_EROSION_CURL)
 layout(local_size_x = 4, local_size_y = 4, local_size_z = 4) in;
 layout(rgba8, set = 0, binding = 0) uniform writeonly image3D curl_out;
 layout(set = 0, binding = 1) uniform sampler3D erosion_src;
@@ -185,9 +211,8 @@ void main() {
 	vec3 moon = lunar_incident(p.shell.x + p.shell.y * 0.5, 1.0 - solar);
 	vec3 direct = sun + moon;
 	// During the brief overlap use the body with the higher incident flux.
-	vec3 light = dot(sun, sun) >= dot(moon, moon) ? p.sun.xyz : p.moon.xyz;
-	vec3 l_axis = normalize(cross(light, abs(light.y) > 0.95 ? vec3(1, 0, 0) : vec3(0, 1, 0)));
-	vec3 l_side = cross(light, l_axis);
+	int body = dot(sun, sun) >= dot(moon, moon) ? 0 : 1;
+	vec3 light = body == 0 ? p.sun.xyz : p.moon.xyz;
 	vec3 sky = sky_radiance(dir);
 	Discharge bolt = cloud_discharge();
 	vec3 ambient = cloud_ambient(dir);
@@ -221,7 +246,7 @@ void main() {
 				start += coarse;
 				continue;
 			}
-			float tau = shadow_depth_basis(pos, light, l_axis, l_side, high, deck);
+			float tau = shadow_depth(pos, body, high, deck);
 			float powder = beer_powder(rho, tau);
 			vec4 beer_octaves = cloud_orders(tau);
 			vec3 multi = (orders * beer_octaves) * powder;

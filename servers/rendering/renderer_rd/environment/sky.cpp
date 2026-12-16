@@ -1416,6 +1416,12 @@ void SkyRD::setup_sky(const RenderDataRD *p_render_data, const Size2i p_screen_s
 	const Vector4 weather = RendererEnvironmentStorage::get_singleton()->environment_get_weather(p_render_data->environment).effects;
 	physical_view.w = weather.x;
 	corona.w = weather.w;
+	if (weather.w > 0.0f) {
+		// Match the screen pass without binding cloud resources for a static sky.
+		const float irradiance = lighting.sun.w * lighting.gain.dot(Vector3(0.2126f, 0.7152f, 0.0722f));
+		sky_scene_state.ubo.rainbow_sun_scale = CLAMP(irradiance, 0.7f, 3.6f);
+		sky_scene_state.ubo.cloud_base_m = RendererEnvironmentStorage::get_singleton()->environment_get_cloud_plate(p_render_data->environment).shape.x;
+	}
 	if (lighting.sun.w > 0 && lighting.mie_scattering > 0) {
 		const float air_mass = 1.0f / MAX(float(lighting.sun.y) + 0.035f, 0.08f);
 		const Vector3 extinction = physical_sky_view.cloud_air_extinction(sky_rid, lighting.altitude);

@@ -8,17 +8,32 @@
 #include "servers/rendering/renderer_rd/shaders/ange_unified/screen_volumetric_cloud_reproject.glsl.gen.h"
 #include "servers/rendering/storage/environment_storage.h"
 
-struct ScreenVolumetricCloud::Programs : HalfRes::HalfResAir<ScreenVolumetricCloudShaderRD, ScreenVolumetricCloudReprojectShaderRD, true, 2, 4> {
+struct ScreenVolumetricCloud::Programs : HalfRes::HalfResAir<ScreenVolumetricCloudShaderRD, ScreenVolumetricCloudReprojectShaderRD, true, 2, 16> {
 	LightningRibbonShaderRD ribbon;
 	RID ribbon_version;
 	HashMap<RD::FramebufferFormatID, RID> additive;
 
-	Programs() : HalfResAir(Vector<String>({
-			"",
-			"#define CLOUD_HAS_STORM\n",
-			"#define CLOUD_HAS_VIRGA\n",
-			"#define CLOUD_HAS_STORM\n#define CLOUD_HAS_VIRGA\n",
-	})) {}
+	enum MarchFlags {
+		STORM = 1,
+		VIRGA = 2,
+		PROC_DEEP = 4,
+		NO_TERRAIN = 8,
+	};
+
+	static Vector<String> march_defines() {
+		Vector<String> modes;
+		for (int i = 0; i < 16; ++i) {
+			String mode;
+			if (i & STORM) mode += "#define CLOUD_HAS_STORM\n";
+			if (i & VIRGA) mode += "#define CLOUD_HAS_VIRGA\n";
+			if (i & PROC_DEEP) mode += "#define CLOUD_PROC_DEEP\n";
+			if (i & NO_TERRAIN) mode += "#define CLOUD_NO_TERRAIN\n";
+			modes.push_back(mode);
+		}
+		return modes;
+	}
+
+	Programs() : HalfResAir(march_defines()) {}
 
 	~Programs() {
 		if (ribbon_version.is_valid()) ribbon.version_free(ribbon_version);
@@ -78,38 +93,41 @@ HalfResAirComposite ScreenVolumetricCloud::compute(const RenderDataRD *data, His
 	const auto weather = RendererEnvironmentStorage::get_singleton()->environment_get_weather(data->environment);
 	const bool has_storm = field.flashing || weather.effects.x > 0.0f;
 	const bool has_virga = weather.effects.z > 0.0f;
-	const int march_variant = (has_storm ? 1 : 0) | (has_virga ? 2 : 0);
 	auto *ap = RendererRD::AerialPerspective::get_singleton();
 	const Vector4 spectral = ap->get_extinction_and_start(data->environment);
 	const auto &maps = ap->get_height_maps();
+	const auto &relief = maps.relief;
+	const float max_possible_ridge = MAX(relief.rect[2] > 0.0f ? relief.heights[0] + relief.heights[1] : 0.0f, relief.heights[3]);
+	const bool no_terrain = max_possible_ridge <= 1000.0f * field.shell_km.x - 550.0f;
+	const bool proc_deep = cfg.texture.is_null() && field.shell_km.y >= 0.75f;
+	const int march_variant = (has_storm ? Programs::STORM : 0) | (has_virga ? Programs::VIRGA : 0) |
+			(proc_deep ? Programs::PROC_DEEP : 0) | (no_terrain ? Programs::NO_TERRAIN : 0);
 	auto bind = [&](RID shader, RID current, RID meta, const RD::Uniform &params, RID nearest) {
 		using HalfRes::sampled;
-		if (!has_storm) {
-			return UniformSetCacheRD::get_singleton()->get_cache(shader, 0,
-				RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 0, current),
-				sampled(1, field.repeat, field.base), sampled(2, field.repeat, field.erosion),
-				sampled(3, field.repeat, field.weather), sampled(4, field.clamp, field.sky),
-				sampled(5, field.clamp, field.transmittance), sampled(6, nearest, depth),
-				RD::Uniform(RD::UNIFORM_TYPE_UNIFORM_BUFFER, 7, field.params), params,
-				sampled(9, field.clamp, ap->get_texture(0)), RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 10, meta),
-				sampled(12, field.clamp, maps.terrain.is_valid() ? maps.terrain : field.weather),
-				sampled(13, field.clamp, maps.horizon.is_valid() ? maps.horizon : field.weather));
-		}
-		return UniformSetCacheRD::get_singleton()->get_cache(shader, 0,
+		LocalVector<RD::Uniform> uniforms = {
 			RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 0, current),
 			sampled(1, field.repeat, field.base), sampled(2, field.repeat, field.erosion),
 			sampled(3, field.repeat, field.weather), sampled(4, field.clamp, field.sky),
 			sampled(5, field.clamp, field.transmittance), sampled(6, nearest, depth),
 			RD::Uniform(RD::UNIFORM_TYPE_UNIFORM_BUFFER, 7, field.params), params,
 			sampled(9, field.clamp, ap->get_texture(0)), RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 10, meta),
-			sampled(11, nearest, field.probe),
-			sampled(12, field.clamp, maps.terrain.is_valid() ? maps.terrain : field.weather),
-			sampled(13, field.clamp, maps.horizon.is_valid() ? maps.horizon : field.weather));
+		};
+		if (has_storm) {
+			uniforms.push_back(sampled(11, nearest, field.probe));
+		}
+		if (!no_terrain) {
+			uniforms.push_back(sampled(12, field.clamp, maps.terrain.is_valid() ? maps.terrain : field.weather));
+			uniforms.push_back(sampled(13, field.clamp, maps.horizon.is_valid() ? maps.horizon : field.weather));
+		}
+		if (proc_deep && !has_virga) {
+			uniforms.push_back(sampled(14, field.nearest_repeat, field.weather_max));
+		}
+		return UniformSetCacheRD::get_singleton()->get_cache_vec(shader, 0, uniforms);
 	};
 	if (field.reset_history) history.environment = RID();
 	return programs->compute(data, history, depth, framebuffer, multiplier, frame, SNAME("screen_cloud"),
 			"ScreenVolumetricCloud/begin", "ScreenVolumetricCloud/end", Vector2(field.drift.x, field.drift.y),
-			spectral, ap->get_parameters().x, int(cfg.wind.w), &maps.relief, sizeof(maps.relief), bind, march_variant);
+			spectral, ap->get_parameters().x, int(cfg.wind.w), no_terrain ? nullptr : &relief, no_terrain ? 0 : sizeof(relief), bind, march_variant);
 }
 
 void ScreenVolumetricCloud::draw_bolt_into(RD::DrawListID draw, const RenderDataRD *data, RID depth, RID target, float gain, uint64_t frame) {

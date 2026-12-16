@@ -95,6 +95,8 @@ void main() {
 		// Residual moisture follows broken fronts even after rainfall stops.
 		float mask = p.rain_virga_params.x > 0.0 ? cell.b : max(cell.b, cell.r * cell.g);
 		float rain = smoothstep(0.035, 0.58, p.ground.w > 0.0 ? cell.r : mask);
+		// Suspended drops persist in the gaps between shower curtains.
+		float curtain = mix(0.65, 1.0, rain);
 		float sunlight = weather.a;
 		if (dot(p.shadow_t.xyz,p.shadow_t.xyz) > 0.0) {
 			vec2 q = vec2(dot(drop,p.shadow_t.xyz) - p.shadow_t.w, dot(drop,p.shadow_b.xyz) - p.shadow_b.w) * 0.1 + 0.5;
@@ -102,12 +104,20 @@ void main() {
 				vec2 shadow = textureLod(cloud_shadow_map,q,0.0).rg;
 				// Shadow the drops, not the camera. A shaded observer can
 				// still see a bright arc across a sunlit rain curtain.
-				sunlight = texelFetch(weather_probe, ivec2(3,0), 0).w * exp(-shadow.x * (1.0 - smoothstep(shadow.y - 120.0, shadow.y + 180.0, drop.y * 1000.0)));
+				sunlight = texelFetch(weather_probe, ivec2(3,0), 0).w * exp(-0.55 * shadow.x * (1.0 - smoothstep(shadow.y - 120.0, shadow.y + 180.0, drop.y * 1000.0)));
 			}
 		}
-		float moisture = p.rain_virga_params.w * sunlight * rain * smoothstep(400.0, 1900.0, scene);
+		float moisture = p.rain_virga_params.w * sunlight * curtain * smoothstep(400.0, 1900.0, scene);
 		vec4 bow = solar_bows(ray, p.sun.xyz, moisture);
-		cloud.rgb += cloud.a * bow.rgb * view.settings.x;
+		float sun_scale = clamp(p.sun.w * dot(p.gain.rgb, vec3(0.2126, 0.7152, 0.0722)), 0.7, 3.6);
+		vec3 bow_rad = bow.rgb * (sun_scale * view.settings.x);
+		// Match virga's depth order. Below the deck the band attenuates
+		// both the cloud radiance and the scene behind the drops.
+		if (eye.y < p.shell.x * 1000.0) {
+			cloud.rgb = cloud.rgb * bow.a + bow_rad;
+		} else {
+			cloud.rgb += cloud.a * bow_rad;
+		}
 		cloud.a *= bow.a;
 	}
 #endif

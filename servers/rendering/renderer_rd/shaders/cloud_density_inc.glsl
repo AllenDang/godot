@@ -59,6 +59,19 @@ layout(push_constant, std430) uniform Relief {
 	vec4 rect, horizon_rect, heights;
 } relief;
 
+// Reject only if the entire world-space segment lies beyond the same
+// edge of each map. Two outside endpoints can straddle a narrow ridge.
+bool outside_rect(vec2 a, vec2 b, vec4 rect) {
+	vec2 u = (a - rect.xy) * rect.zw;
+	vec2 v = (b - rect.xy) * rect.zw;
+	return any(lessThan(max(u, v), vec2(-0.00001))) || any(greaterThan(min(u, v), vec2(1.00001)));
+}
+
+bool outside_relief(vec2 a, vec2 b) {
+	return (relief.rect.z <= 0.0 || outside_rect(a, b, relief.rect)) &&
+			(relief.heights.w <= 0.0 || outside_rect(a, b, relief.horizon_rect));
+}
+
 float ridge_height(vec2 world) {
 	vec2 uv = (world - relief.rect.xy) * relief.rect.zw;
 	if (relief.rect.z > 0.0 && all(lessThanEqual(abs(uv - 0.5), vec2(0.5))))
@@ -83,6 +96,7 @@ float base_shape_only(vec3 pos, out Deck deck, out float h, out vec3 coord) {
 	vec2 cxz = pos.xz + p.eye.xz - p.wind.xy + h * p.wind.zw;
 	coord = vec3(cxz.x, altitude, cxz.y);
 	vec4 weather = textureLod(weather_tex, coord.xz / 64.0, 0.0);
+#ifndef CLOUD_PROC_DEEP
 	if (p.ground.w > 0.0) {
 		// Existing authored maps use the original envelope encoding.
 		deck.coverage = clamp((weather.r + p.shell.z - 1.0)*1.85 + 0.30, 0.0, 1.0);
@@ -90,12 +104,15 @@ float base_shape_only(vec3 pos, out Deck deck, out float h, out vec3 coord) {
 		deck.inv_span = 1.0 / (0.30 + 0.57 * weather.g + 0.13 * weather.b - deck.bottom);
 		deck.rain = 0.0;
 		weather.g = clamp(weather.g + (p.ground.w - 1.0), 0.0, 1.0);
-	} else {
+	} else
+#endif
+	{
 		deck.coverage = weather.r;
 		deck.bottom = 0.0;
 		deck.inv_span = 1.0 / (0.44 + 0.34*weather.g + 0.22*weather.a);
 		deck.rain = weather.b;
 	}
+#ifndef CLOUD_PROC_DEEP
 	// Shallow decks roll with the advected field. Keep the floor inside
 	// the spherical interval and vary the crest height independently.
 	float sea = 1.0 - smoothstep(0.28, 0.75, p.shell.y);
@@ -108,21 +125,18 @@ float base_shape_only(vec3 pos, out Deck deck, out float h, out vec3 coord) {
 	// CLOUD_TERRAIN only ever increases deck.bottom, so steps already below deck.bottom
 	// can skip both ridge_height texture fetches unconditionally.
 	if (h <= deck.bottom) return 0.0;
+#endif
 #ifdef CLOUD_TERRAIN
-	float max_possible_ridge = max(
-			relief.rect.z > 0.0 ? (relief.heights.x + relief.heights.y) : 0.0,
-			relief.heights.w);
-	if (max_possible_ridge > 1000.0 * p.shell.x - 550.0) {
-		vec2 world = (pos.xz + p.eye.xz) * 1000.0;
-		float ridge = ridge_height(world);
-		if (ridge > 0.0) {
-			float lift = smoothstep(-550.0, 250.0, ridge - 1000.0 * p.shell.x);
-			if (lift > 0.0) {
-				vec2 wind = p.wind.zw * inversesqrt(max(dot(p.wind.zw, p.wind.zw), 1e-4));
-				float rise = ridge - ridge_height(world - wind * 320.0);
-				deck.bottom += lift * 0.14;
-				deck.coverage = min(1.0, deck.coverage + lift * (0.07 + 0.24 * smoothstep(0.0, 220.0, rise)));
-			}
+	vec2 world = (pos.xz + p.eye.xz) * 1000.0;
+	if (deck.coverage <= 0.0 && outside_relief(world, world)) return 0.0;
+	float ridge = ridge_height(world);
+	if (ridge > 0.0) {
+		float lift = smoothstep(-550.0, 250.0, ridge - 1000.0 * p.shell.x);
+		if (lift > 0.0) {
+			vec2 wind = p.wind.zw * inversesqrt(max(dot(p.wind.zw, p.wind.zw), 1e-4));
+			float rise = ridge - ridge_height(world - wind * 320.0);
+			deck.bottom += lift * 0.14;
+			deck.coverage = min(1.0, deck.coverage + lift * (0.07 + 0.24 * smoothstep(0.0, 220.0, rise)));
 		}
 	}
 #endif
@@ -158,43 +172,33 @@ float density_at(vec3 pos, out Deck deck, out float h) {
 	return clamp((cloud - bite * wisps * (1.0 - cloud)) * 1.16, 0.0, 1.0) * deck.gain;
 }
 
-// Cone distances are in shell thicknesses. Compute the sheared sample
-// coordinate from the common origin and the light offset. Only the base
-// shape is fetched. Spelling out the taps lets texture reads overlap.
-float shadow_density_fast(vec3 pos, vec3 offset, Deck deck, float half_inv_R, float inv_shell_y, vec2 eye_minus_wind) {
+// Offsets are in world km. Only the base shape is fetched for cone taps.
+float shadow_density_fast(vec3 pos, vec3 offset, Deck deck) {
 	vec3 sp = pos + offset;
-	float altitude = p.eye.y + sp.y + dot(sp.xz, sp.xz) * half_inv_R;
-	float h_raw = (altitude - p.shell.x) * inv_shell_y;
+	float altitude = p.eye.y + sp.y + dot(sp.xz, sp.xz) * p.shadow_meta.x;
+	float h_raw = (altitude - p.shell.x) * p.shadow_meta.y;
 	float h = (h_raw - deck.bottom) * deck.inv_span;
 	if (h <= 0.0 || h >= 1.0) return 0.0;
-	vec2 cxz = sp.xz + eye_minus_wind + h_raw * p.wind.zw;
+	vec2 cxz = sp.xz + p.shadow_meta.zw + h_raw * p.wind.zw;
 	return shape(vec3(cxz.x, altitude, cxz.y), h, deck);
 }
 
-float shadow_depth_basis(vec3 pos, vec3 light, vec3 basis_axis, vec3 basis_side, bool high, Deck deck) {
-	float stride = p.shell.y * (high ? 0.032 : 0.12);
-	float half_inv_R = 0.5 / p.eye.w;
-	float inv_shell_y = 1.0 / p.shell.y;
-	vec2 eye_minus_wind = p.eye.xz - p.wind.xy;
-	vec3 d = light * stride;
-	vec3 axis = basis_axis * (0.18 * stride);
-	vec3 side = basis_side * (0.18 * stride);
-	// Midpoints of consecutive intervals with lengths 1, 2, 4, 8, 16.
-	float tau = shadow_density_fast(pos, d * 0.5, deck, half_inv_R, inv_shell_y, eye_minus_wind);
-	tau += 2.0 * shadow_density_fast(pos, (d - axis * 0.74 + side * 0.68) * 2.0, deck, half_inv_R, inv_shell_y, eye_minus_wind);
-	tau += 4.0 * shadow_density_fast(pos, (d + axis * 0.09 - side) * 5.0, deck, half_inv_R, inv_shell_y, eye_minus_wind);
+float shadow_depth(vec3 pos, int body, bool high, Deck deck) {
+	float tau;
 	if (high) {
-		tau += 8.0 * shadow_density_fast(pos, (d + axis * 0.61 + side * 0.79) * 11.0, deck, half_inv_R, inv_shell_y, eye_minus_wind);
-		tau += 16.0 * shadow_density_fast(pos, (d - axis * 0.98 - side * 0.17) * 23.0, deck, half_inv_R, inv_shell_y, eye_minus_wind);
-		tau += 31.25 * shadow_density_fast(pos, light * (2.5 * p.shell.y), deck, half_inv_R, inv_shell_y, eye_minus_wind);
+		tau = shadow_density_fast(pos, p.shadow_taps[body].shadow_tap_hi[0].xyz, deck);
+		tau += 2.0 * shadow_density_fast(pos, p.shadow_taps[body].shadow_tap_hi[1].xyz, deck);
+		tau += 4.0 * shadow_density_fast(pos, p.shadow_taps[body].shadow_tap_hi[2].xyz, deck);
+		tau += 8.0 * shadow_density_fast(pos, p.shadow_taps[body].shadow_tap_hi[3].xyz, deck);
+		tau += 16.0 * shadow_density_fast(pos, p.shadow_taps[body].shadow_tap_hi[4].xyz, deck);
+		tau += 31.25 * shadow_density_fast(pos, p.shadow_taps[body].shadow_tap_hi[5].xyz, deck);
+	} else {
+		tau = shadow_density_fast(pos, p.shadow_taps[body].shadow_tap_lo[0].xyz, deck);
+		tau += 2.0 * shadow_density_fast(pos, p.shadow_taps[body].shadow_tap_lo[1].xyz, deck);
+		tau += 4.0 * shadow_density_fast(pos, p.shadow_taps[body].shadow_tap_lo[2].xyz, deck);
 	}
+	float stride = p.shell.y * (high ? 0.032 : 0.12);
 	return tau * (stride * 3.8 * deck.gain);
-}
-
-float shadow_depth(vec3 pos, vec3 light, bool high, Deck deck) {
-	vec3 axis = normalize(cross(light, abs(light.y) > 0.95 ? vec3(1, 0, 0) : vec3(0, 1, 0)));
-	vec3 side = cross(light, axis);
-	return shadow_depth_basis(pos, light, axis, side, high, deck);
 }
 
 float hg(float mu, float g) {

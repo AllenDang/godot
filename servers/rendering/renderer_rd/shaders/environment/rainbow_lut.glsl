@@ -46,9 +46,9 @@ void main() {
 		vec2 x = (theta - peaks) * vec2(1,-1) / width - 1.01879;
 		vec3 k = (lambda - vec3(0.626,0.538,0.449)) / vec3(0.037,0.030,0.026);
 		vec3 response = exp(-0.5*k*k);
-		light += response * (airy_power(x.x) + 0.31 * airy_power(x.y));
+		light += response * (airy_power(x.x) + 0.42 * airy_power(x.y));
 		norm += response;
 	}
 	float band = smoothstep(42.55,43.25,theta) * (1.0 - smoothstep(49.6,50.45,theta));
-	imageStore(spectrum, ivec2(index,0), vec4(3.8 * light / norm, 0.16 * band));
+	imageStore(spectrum, ivec2(index,0), vec4(3.8 * light / norm, 0.24 * band));
 }

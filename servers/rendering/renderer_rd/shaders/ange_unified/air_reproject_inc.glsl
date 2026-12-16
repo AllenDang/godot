@@ -52,10 +52,39 @@ bool previous_air(ivec2 id, ivec2 size, vec4 meta, out vec4 result, out float co
 }
 
 #ifdef LOCAL_FOG_SURFACE
+#ifndef WORLD_SHAFTS
+shared vec4 fog_samples[100];
+shared uint s_has_fog;
+#endif
+
 void main() {
 	ivec2 id = ivec2(gl_GlobalInvocationID.xy), size = imageSize(filtered);
+#ifndef WORLD_SHAFTS
+	uint lane = gl_LocalInvocationIndex;
+	if (lane == 0u) s_has_fog = 0u;
+	barrier();
+	// An 8x8 half-resolution tile and its one-texel halo cover every
+	// possible depth-accepted 3x3 neighborhood, including clamped edges.
+	for (int i = int(lane); i < 100; i += 64) {
+		ivec2 tap = ivec2(gl_WorkGroupID.xy) * 8 + ivec2(i % 10, i / 10) - 1;
+		vec4 c = texelFetch(current, clamp(tap, ivec2(0), size - 1), 0);
+		fog_samples[i] = c;
+		if (c != vec4(0, 0, 0, 1)) atomicOr(s_has_fog, 1u);
+	}
+	barrier();
+	if (any(greaterThanEqual(id,size))) return;
+	int centre = int(gl_LocalInvocationID.y) * 10 + int(gl_LocalInvocationID.x) + 11;
+	vec4 sample_now = fog_samples[centre];
+	// With identity everywhere, sigma is exactly zero. Even nonempty
+	// reprojected history clips to identity, so overwrite it this frame.
+	if (s_has_fog == 0u) {
+		imageStore(filtered, id, sample_now);
+		return;
+	}
+#else
 	if (any(greaterThanEqual(id,size))) return;
 	vec4 sample_now = texelFetch(current,id,0);
+#endif
 	vec4 meta = texelFetch(distances,id,0);
 	vec4 previous;
 	float weight, mean_t;
@@ -65,7 +94,11 @@ void main() {
 		for (int y = -1; y <= 1; ++y) for (int x = -1; x <= 1; ++x) {
 			ivec2 tap = clamp(id + ivec2(x, y), ivec2(0), size - 1);
 			if (abs(texelFetch(distances, tap, 0).x - meta.x) > 0.03 * meta.x) continue;
+#ifndef WORLD_SHAFTS
+			vec4 v = ycocg(fog_samples[centre + y * 10 + x]);
+#else
 			vec4 v = ycocg(texelFetch(current, tap, 0));
+#endif
 			mean += v;
 			square += v * v;
 			count += 1.0;

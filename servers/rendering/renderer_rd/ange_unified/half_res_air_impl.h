@@ -33,23 +33,21 @@ struct HalfResAir {
 	explicit HalfResAir(const Vector<String> &p_extra_march_defines = Vector<String>()) {
 		RD *rd = RD::get_singleton();
 		const String fp16 = rd->has_feature(RD::SUPPORTS_HALF_FLOAT) ? "#define EXPLICIT_FP16\n" : "";
-		Vector<String> march_modes;
+		// ShaderRD compiles every enabled group on the first version lookup.
+		// Isolate the variants so unused combinations also skip shader compilation.
+		Vector<ShaderRD::VariantDefine> march_modes;
 		for (int i = 0; i < MarchVariants; ++i) {
 			String mode = fp16;
 			if (i < p_extra_march_defines.size()) {
 				mode += p_extra_march_defines[i];
 			}
-			march_modes.push_back(mode);
+			march_modes.push_back(ShaderRD::VariantDefine(i, mode, false));
 		}
 		march.initialize(march_modes);
 		temporal.initialize(Vector<String>({ fp16 + (Scale == 4 ? "#define WORLD_SHAFTS\n" : "") }));
 		composite.initialize(Vector<String>({ Clouds ? "#define NATIVE_CLOUD\n" : (Scale == 4 ? "#define WORLD_SHAFTS\n" : "") }));
-		march_version = march.version_create();
 		temporal_version = temporal.version_create();
 		composite_version = composite.version_create();
-		for (int i = 0; i < MarchVariants; ++i) {
-			march_pipes[i] = rd->compute_pipeline_create(march.version_get_shader(march_version, i));
-		}
 		temporal_pipe = rd->compute_pipeline_create(temporal.version_get_shader(temporal_version, 0));
 		params = rd->uniform_buffer_create(sizeof(AirView));
 		nearest = rd->sampler_create(RD::SamplerState());
@@ -72,7 +70,7 @@ struct HalfResAir {
 		return pipe;
 	}
 	~HalfResAir() {
-		march.version_free(march_version);
+		if (march_version.is_valid()) march.version_free(march_version);
 		temporal.version_free(temporal_version);
 		composite.version_free(composite_version);
 		RD::get_singleton()->free_rid(params);
@@ -130,6 +128,14 @@ struct HalfResAir {
 		view.settings[3] = frame % 256;
 		rd->buffer_update(p.params, 0, sizeof(view), &view);
 		const int mvar = CLAMP(march_variant, 0, MarchVariants - 1);
+		if (p.march_pipes[mvar].is_null()) {
+			// Enable the first group before creating its (still dirty) version.
+			p.march.enable_group(mvar);
+			if (p.march_version.is_null()) {
+				p.march_version = p.march.version_create();
+			}
+			p.march_pipes[mvar] = rd->compute_pipeline_create(p.march.version_get_shader(p.march_version, mvar));
+		}
 		const RD::Uniform params(RD::UNIFORM_TYPE_UNIFORM_BUFFER, 8, p.params);
 		RID march_set = bind(p.march.version_get_shader(p.march_version, mvar), current, samples, params, p.nearest);
 		auto reconstruct = [&](const auto &...extra) {

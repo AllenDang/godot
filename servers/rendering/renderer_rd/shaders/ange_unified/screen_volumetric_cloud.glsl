@@ -3,7 +3,9 @@
 #version 450
 #VERSION_DEFINES
 
+#ifndef CLOUD_NO_TERRAIN
 #define CLOUD_TERRAIN
+#endif
 #include "../half_inc.glsl"
 #include "../cloud_density_inc.glsl"
 #ifdef CLOUD_HAS_STORM
@@ -16,6 +18,11 @@ layout(rgba16f, set = 0, binding = 0) uniform writeonly image2D radiance;
 layout(set = 0, binding = 6) uniform sampler2D depth_tex;
 layout(set = 0, binding = 9) uniform sampler3D ap_volume;
 layout(rgba32f, set = 0, binding = 10) uniform writeonly image2D distances;
+#if defined(CLOUD_PROC_DEEP) && !defined(CLOUD_HAS_VIRGA)
+layout(set = 0, binding = 14) uniform sampler2D weather_max;
+// Keep FP32 coordinate rounding well inside the 37.5 m filter margin.
+const float WEATHER_COORD_LIMIT = 32768.0;
+#endif
 
 #ifdef CLOUD_HAS_VIRGA
 // Integrate the rain layer separately so rays from above and below the deck
@@ -145,9 +152,8 @@ void main() {
 		float mid = p.shell.x + p.shell.y * 0.5;
 		vec3 sun = incident(p.sun, mid) * solar;
 		vec3 moon = lunar_incident(mid, 1.0 - solar);
-		vec3 light = dot(sun, sun) >= dot(moon, moon) ? p.sun.xyz : p.moon.xyz;
-		vec3 l_axis = normalize(cross(light, abs(light.y) > 0.95 ? vec3(1, 0, 0) : vec3(0, 1, 0)));
-		vec3 l_side = cross(light, l_axis);
+		int body = dot(sun, sun) >= dot(moon, moon) ? 0 : 1;
+		vec3 light = body == 0 ? p.sun.xyz : p.moon.xyz;
 		vec3 ambient = cloud_ambient(ray);
 		// Avoid FP16 ternary (triggers Adreno 730 QGLC slow-path miscompile on hvec4).
 		vec4 ps = (dot(sun, sun) > 1e-12) ? scattering(dot(ray, p.sun.xyz)) : vec4(0.0);
@@ -157,6 +163,9 @@ void main() {
 		vec3 bounce = p.ground.rgb * (ambient + (sun + moon) * max(0.0, light.y) / PI) * 0.48;
 		bool high = view.settings.z >= 2.0;
 		bool ultra = view.settings.z >= 3.0;
+#if defined(CLOUD_PROC_DEEP) && !defined(CLOUD_HAS_VIRGA)
+		bool can_skip = dot(p.wind.zw, p.wind.zw) <= 0.45 * 0.45 && all(lessThan(abs(eye.xz * 0.001), vec2(WEATHER_COORD_LIMIT)));
+#endif
 		// A grazing ray can leave the shell through its inner wall and
 		// enter again. March only the occupied intervals, in front-to-back order.
 		for (int segment = 0; segment < 2; ++segment) {
@@ -171,8 +180,34 @@ void main() {
 				if (boundary < 0.0) {
 					vec3 coord;
 					float probe = min(end, start + 0.5 * coarse);
+#if defined(CLOUD_PROC_DEEP) && !defined(CLOUD_HAS_VIRGA)
+					if (can_skip) {
+						float limit = min(end, start + max(coarse, min(1.0, 0.5 * (end - start))));
+						// For a long stride only the original midpoint is tested.
+						// Otherwise every skipped probe is within 0.5 km of mid.
+						float mid = coarse > 1.0 ? probe : 0.5 * (start + limit);
+						vec2 centre = (offset.xz + ray.xz * mid) + p.eye.xz - p.wind.xy + 0.5 * p.wind.zw;
+#ifdef CLOUD_TERRAIN
+						bool clear_of_relief = outside_relief((offset.xz + ray.xz * start + p.eye.xz) * 1000.0,
+								(offset.xz + ray.xz * limit + p.eye.xz) * 1000.0);
+#else
+						const bool clear_of_relief = true;
+#endif
+						// With 0 < h < 1, shear adds at most 0.225 km.
+						if (clear_of_relief && textureLod(weather_max, centre / 64.0, 0.0).r == 0.0) {
+							// Preserve the original stride additions, jitter index and
+							// remaining step budget when advancing through clear air.
+							start = min(end, start + coarse);
+							while (i + 1 < budget && start < end && start + coarse <= limit) {
+								start += coarse;
+								++i;
+							}
+							continue;
+						}
+					}
+#endif
 					if (base_shape_only(offset + ray * probe, deck, h, coord) <= 0.0) {
-						start += coarse;
+						start = min(end, start + coarse);
 						continue;
 					}
 					// Back up half a coarse stride from the occupied midpoint.
@@ -189,7 +224,7 @@ void main() {
 					if (start - boundary >= 0.30) boundary = -1.0;
 					continue;
 				}
-				float tau = shadow_depth_basis(pos, light, l_axis, l_side, ultra || (high && start - boundary < 0.14), deck);
+				float tau = shadow_depth(pos, body, ultra || (high && start - boundary < 0.14), deck);
 				hvec4 beer = hvec4(cloud_orders(tau));
 				half powder = half(beer_powder_pre(rho, float(beer.x)));
 				hvec3 multi = (h_sun * dot(phase_s, beer) + h_moon * dot(phase_m, beer)) * powder;

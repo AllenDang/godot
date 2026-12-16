@@ -177,7 +177,9 @@ public:
 			float solar_direction[4];
 			float solar_corona[4];
 			float aurora_strength;
-			float padding[3];
+			float rainbow_sun_scale;
+			float cloud_base_m;
+			float padding;
 		};
 
 		UBO ubo;

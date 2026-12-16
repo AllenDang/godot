@@ -3,6 +3,7 @@
 #include "core/math/transform_3d.h"
 
 #include "core/math/color.h"
+#include "core/math/vector2.h"
 #include "core/math/vector3.h"
 #include "core/math/vector4.h"
 #include "core/templates/rid.h"
@@ -15,6 +16,8 @@ struct Field {
 	RID probe;
 	bool reset_history = false;
 	bool flashing = false;
+	RID weather_max, nearest_repeat;
+	Vector2 shell_km;
 };
 const Field &field(RID env);
 void init_rainbow();

@@ -8,9 +8,14 @@
 #include "servers/rendering/renderer_rd/storage_rd/light_storage.h"
 #include "servers/rendering/renderer_rd/storage_rd/texture_storage.h"
 
-struct HalfResLocalFog::Programs : HalfRes::HalfResAir<LocalFogMarchShaderRD, LocalFogUpsampleShaderRD, false, 2, 3> {
+struct HalfResLocalFog::Programs : HalfRes::HalfResAir<LocalFogMarchShaderRD, LocalFogUpsampleShaderRD, false, 2, 4> {
 	RID shadow_linear, shadow_nearest;
-	Programs() : HalfResAir(Vector<String>({ "#define LFV_NO_LIGHTS\n", "#define LFV_NO_OVERFLOW\n", "" })) {
+	Programs() : HalfResAir(Vector<String>({
+			"#define LFV_NO_LIGHTS\n",
+			"#define LFV_NO_OVERFLOW\n#define LFV_OMNI_ONLY\n",
+			"#define LFV_NO_OVERFLOW\n",
+			"",
+	})) {
 		RD *rd = RD::get_singleton();
 		RD::SamplerState sh;
 		sh.enable_compare = true;
@@ -64,26 +69,32 @@ HalfResAirComposite HalfResLocalFog::compute(const RenderDataRD *data, HalfResAi
 	const RID shadow_samp = vol_quality >= 3 ? programs->shadow_linear : programs->shadow_nearest;
 	// Count active volumetric local lights so scenes with 0 lights skip LDS completely and
 	// scenes with <=16 lights drop the dead >16-light overflow march loop for lower VGPR pressure.
-	uint32_t vol_light_count = 0u;
+	uint32_t vol_omni_count = 0, vol_spot_count = 0;
 	if (fog.counts[3] > 0u && data->lights) {
 		for (uint32_t i = 0; i < data->lights->size(); ++i) {
 			const RID li = (*data->lights)[i];
 			const RID base = lights->light_instance_get_base_light(li);
 			const RSE::LightType ltype = lights->light_get_type(base);
-			if ((ltype == RSE::LIGHT_OMNI || ltype == RSE::LIGHT_SPOT) &&
-					lights->light_get_param(base, RSE::LIGHT_PARAM_VOLUMETRIC_FOG_ENERGY) > 0.0f &&
-					lights->light_get_param(base, RSE::LIGHT_PARAM_RANGE) > 0.0f) {
-				++vol_light_count;
-				if (vol_light_count > 16u) {
-					break;
-				}
+			if ((ltype != RSE::LIGHT_OMNI && ltype != RSE::LIGHT_SPOT) ||
+					lights->light_get_param(base, RSE::LIGHT_PARAM_VOLUMETRIC_FOG_ENERGY) <= 0.0f) {
+				continue;
+			}
+			// LightStorage clamps even a zero range to a positive radius.
+			if (ltype == RSE::LIGHT_OMNI) {
+				++vol_omni_count;
+			} else {
+				++vol_spot_count;
+			}
+			if (vol_omni_count + vol_spot_count > 16u) {
+				break;
 			}
 		}
 	}
-	const int march_variant = (vol_light_count == 0u) ? 0 : (vol_light_count <= 16u ? 1 : 2);
+	const uint32_t count = vol_omni_count + vol_spot_count;
+	const int march_variant = count == 0 ? 0 : (count > 16 ? 3 : (vol_spot_count == 0 ? 1 : 2));
 	auto bind = [&](RID shader, RID current, RID meta, const RD::Uniform &params, RID nearest) {
 		using HalfRes::sampled;
-		if (march_variant == 0) {
+		auto make_set = [&](const auto &...local_lights) {
 			return UniformSetCacheRD::get_singleton()->get_cache(shader, 0,
 					RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 0, current),
 					RD::Uniform(RD::UNIFORM_TYPE_UNIFORM_BUFFER, 1, lights->get_directional_light_buffer()),
@@ -91,21 +102,19 @@ HalfResAirComposite HalfResLocalFog::compute(const RenderDataRD *data, HalfResAi
 					sampled(4, linear, terrain), sampled(5, repeat, HemioctCloudCache::erosion_texture()),
 					sampled(6, nearest, depth), RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 7, grid), params,
 					RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 9, volumes), RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 10, meta),
+					local_lights...,
 					sampled(14, nearest, HemioctCloudCache::weather_probe(data->environment)),
 					sampled(15, repeat, HemioctCloudCache::erosion_curl_texture()));
+		};
+		if (march_variant == 0) {
+			return make_set();
 		}
-		return UniformSetCacheRD::get_singleton()->get_cache(shader, 0,
-				RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 0, current),
-				RD::Uniform(RD::UNIFORM_TYPE_UNIFORM_BUFFER, 1, lights->get_directional_light_buffer()),
-				sampled(2, shadow_samp, csm.is_valid() ? csm : empty), sampled(3, repeat, plate),
-				sampled(4, linear, terrain), sampled(5, repeat, HemioctCloudCache::erosion_texture()),
-				sampled(6, nearest, depth), RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 7, grid), params,
-				RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 9, volumes), RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 10, meta),
-				RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 11, lights->get_omni_light_buffer()),
-				RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 12, lights->get_spot_light_buffer()),
-				sampled(13, shadow_samp, atlas.is_valid() ? atlas : empty),
-				sampled(14, nearest, HemioctCloudCache::weather_probe(data->environment)),
-				sampled(15, repeat, HemioctCloudCache::erosion_curl_texture()));
+		const RD::Uniform omni(RD::UNIFORM_TYPE_STORAGE_BUFFER, 11, lights->get_omni_light_buffer());
+		const RD::Uniform shadows = sampled(13, shadow_samp, atlas.is_valid() ? atlas : empty);
+		if (march_variant == 1) {
+			return make_set(omni, shadows);
+		}
+		return make_set(omni, RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 12, lights->get_spot_light_buffer()), shadows);
 	};
 	HalfResAirComposite out = programs->compute(data, history, depth, framebuffer, multiplier, frame, SNAME("half_res_local_fog"),
 			"HalfResLocalFog/begin", "HalfResLocalFog/end", Vector2(), Vector4(), 0, vol_quality, &fog, sizeof(fog), bind, march_variant);

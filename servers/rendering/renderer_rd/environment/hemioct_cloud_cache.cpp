@@ -14,7 +14,7 @@
 namespace HemioctCloudCache {
 namespace {
 struct Cache {
-	RID octmap[2], params, weather, generated, shadow, probe;
+	RID octmap[2], params, weather, generated, weather_max, shadow, probe;
 	Vector3 strike;
 	float pulse = 0.0f;
 	Vector2 weather_controls;
@@ -41,6 +41,7 @@ enum Program {
 	EROSION,
 	CARRY,
 	EROSION_CURL,
+	WEATHER_MAX,
 	PROGRAM_COUNT
 };
 struct Programs {
@@ -49,7 +50,7 @@ struct Programs {
 	CloudWeatherProbeShaderRD probe;
 	RID probe_version, probe_pipeline;
 	RID shadow_version, shadow_pipeline;
-	RID version, pipelines[PROGRAM_COUNT], base_shape, erosion, erosion_curl, repeat, clamp;
+	RID version, pipelines[PROGRAM_COUNT], base_shape, erosion, erosion_curl, repeat, clamp, nearest_repeat;
 };
 Programs *programs = nullptr;
 RID spectrum;
@@ -68,7 +69,15 @@ void initialize() {
 	programs = memnew(Programs);
 	auto &p = *programs;
 	RD *rd = RD::get_singleton();
-	p.shader.initialize(Vector<String>({ "#define CLOUD_NOISE\n", "#define CLOUD_WEATHER\n", "", "#define CLOUD_NOISE\n#define CLOUD_EROSION\n", "#define CLOUD_CARRY\n", "#define CLOUD_EROSION_CURL\n" }));
+	p.shader.initialize(Vector<String>({
+			"#define CLOUD_NOISE\n",
+			"#define CLOUD_WEATHER\n",
+			"",
+			"#define CLOUD_NOISE\n#define CLOUD_EROSION\n",
+			"#define CLOUD_CARRY\n",
+			"#define CLOUD_EROSION_CURL\n",
+			"#define WEATHER_MAX\n",
+	}));
 	p.version = p.shader.version_create();
 	for (int i = 0; i < PROGRAM_COUNT; ++i) {
 		p.pipelines[i] = rd->compute_pipeline_create(p.shader.version_get_shader(p.version, i));
@@ -87,6 +96,8 @@ void initialize() {
 	p.clamp = rd->sampler_create(s);
 	s.repeat_u = s.repeat_v = s.repeat_w = RD::SAMPLER_REPEAT_MODE_REPEAT;
 	p.repeat = rd->sampler_create(s);
+	s.mag_filter = s.min_filter = RD::SAMPLER_FILTER_NEAREST;
+	p.nearest_repeat = rd->sampler_create(s);
 	// The two outputs are independent. Build all sets before recording a
 	// single list, without barriers between the initialization dispatches.
 	auto output_set = [&](Program program, RID texture) {
@@ -119,11 +130,41 @@ void initialize() {
 }
 
 void free_cache(const Cache &c) {
-	for (RID id : { c.octmap[0], c.octmap[1], c.params, c.shadow, c.generated, c.probe }) {
+	for (RID id : { c.octmap[0], c.octmap[1], c.params, c.shadow, c.generated, c.weather_max, c.probe }) {
 		if (id.is_valid()) {
 			RD::get_singleton()->free_rid(id);
 		}
 	}
+}
+
+struct alignas(16) ShadowTaps {
+	float hi[6][4], lo[3][4];
+};
+
+void build_shadow_taps(ShadowTaps &taps, const float *body, float depth) {
+	const Vector3 light(body[0], body[1], body[2]);
+	const Vector3 axis = light.cross(Math::abs(light.y) > 0.95f ? Vector3(1, 0, 0) : Vector3(0, 1, 0)).normalized();
+	const Vector3 side = light.cross(axis);
+	auto store = [](float *dst, const Vector3 &v) {
+		for (int i = 0; i < 3; ++i) {
+			dst[i] = v[i];
+		}
+	};
+	auto cone = [&](float (*offset)[4], float stride, bool high) {
+		const Vector3 d = light * stride;
+		const Vector3 a = axis * (0.18f * stride);
+		const Vector3 b = side * (0.18f * stride);
+		store(offset[0], d * 0.5f);
+		store(offset[1], (d - a * 0.74f + b * 0.68f) * 2.0f);
+		store(offset[2], (d + a * 0.09f - b) * 5.0f);
+		if (high) {
+			store(offset[3], (d + a * 0.61f + b * 0.79f) * 11.0f);
+			store(offset[4], (d - a * 0.98f - b * 0.17f) * 23.0f);
+			store(offset[5], light * (2.5f * depth));
+		}
+	};
+	cone(taps.hi, depth * 0.032f, true);
+	cone(taps.lo, depth * 0.12f, false);
 }
 } // namespace
 
@@ -192,7 +233,7 @@ void update(RID env, const Transform3D &camera, const Vector3 &sun, const Color 
 		pulse = fx.x * MAX(Math::exp(-phase * 24.f), .62f * Math::exp(-Math::abs(phase - .12f) * 40.f));
 		if (pulse < .01f) pulse = 0;
 	}
-	const bool flash_changed = c.pulse != pulse;
+	const bool flash_changed = ((c.pulse == 0.0f) != (pulse == 0.0f)) || Math::abs(pulse - c.pulse) > 0.5f;
 	const bool warm = flash_changed || c.size != size || c.deck != cfg.deck || c.eye.distance_squared_to(eye) > 10000 || c.sun.dot(sun) < .985 ||
 			(c.shape - cfg.shape).length_squared() > 0.04 || c.weather != cfg.texture || c.atmospheric != atmospheric || dt < 0 || dt > 1;
 	struct alignas(16) Params {
@@ -201,7 +242,10 @@ void update(RID env, const Transform3D &camera, const Vector3 &sun, const Color 
 		int32_t sweep[4];
 		float ground[4], shadow_t[4], shadow_b[4];
 		float lightning_pos_radius[4], lightning_color_intensity[4], rain_virga_params[4];
+		ShadowTaps shadow_taps[2];
+		float shadow_meta[4];
 	} pc{};
+	static_assert(sizeof(Params) == 37 * 16);
 	if (c.size != size) {
 		free_cache(c);
 		for (RID &map : c.octmap) {
@@ -257,6 +301,8 @@ void update(RID env, const Transform3D &camera, const Vector3 &sun, const Color 
 		pc.lightning_color_intensity[2] = 1.f;
 		pc.lightning_color_intensity[3] = 16.f * pulse;
 	}
+	// Preserve the screen pass's per-pulse history rejection during decay.
+	const bool reset_history = warm || c.pulse != pulse;
 	c.pulse = pulse;
 	c.weather_controls = controls;
 	pc.rain_virga_params[0] = fx.z;
@@ -273,6 +319,13 @@ void update(RID env, const Transform3D &camera, const Vector3 &sun, const Color 
 		pc.wind[2 + i] = velocity * .06f;
 		pc.history[2 * i] -= shift;
 	}
+	// The atmospheric LUT decides which body wins at twilight on the GPU.
+	build_shadow_taps(pc.shadow_taps[0], pc.sun, pc.shell[1]);
+	build_shadow_taps(pc.shadow_taps[1], pc.moon, pc.shell[1]);
+	pc.shadow_meta[0] = 0.5f / pc.eye[3];
+	pc.shadow_meta[1] = 1.0f / pc.shell[1];
+	pc.shadow_meta[2] = pc.eye[0] - pc.wind[0];
+	pc.shadow_meta[3] = pc.eye[2] - pc.wind[1];
 	pc.history[3] = 1.0 - Math::exp(-MAX(dt, .001) * period * period * 4.0);
 	pc.sweep[0] = warm ? 1 : period;
 	pc.sweep[1] = warm ? 0 : index % period;
@@ -317,14 +370,22 @@ void update(RID env, const Transform3D &camera, const Vector3 &sun, const Color 
 	rd->buffer_update(c.params, 0, sizeof(pc), &pc);
 	if (update_weather) {
 		if (c.generated.is_null()) c.generated = make_texture(512, false, RD::DATA_FORMAT_R8G8B8A8_UNORM);
+		if (c.weather_max.is_null()) c.weather_max = make_texture(64, false, RD::DATA_FORMAT_R8G8_UNORM);
 		const RID output = UniformSetCacheRD::get_singleton()->get_cache(p.shader.version_get_shader(p.version, WEATHER), 0,
 				RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 0, c.generated));
+		const RID maxima = UniformSetCacheRD::get_singleton()->get_cache(p.shader.version_get_shader(p.version, WEATHER_MAX), 0,
+				RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 0, c.weather_max),
+				RD::Uniform(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 1, Vector<RID>({ p.nearest_repeat, c.generated })));
 		const float controls[4] = { cfg.shape.y, cfg.deck.y, fx.x, fx.z };
 		auto list = rd->compute_list_begin();
 		rd->compute_list_bind_compute_pipeline(list, p.pipelines[WEATHER]);
 		rd->compute_list_bind_uniform_set(list, output, 0);
 		rd->compute_list_set_push_constant(list, controls, sizeof(controls));
 		rd->compute_list_dispatch(list, 64, 64, 1);
+		rd->compute_list_add_barrier(list);
+		rd->compute_list_bind_compute_pipeline(list, p.pipelines[WEATHER_MAX]);
+		rd->compute_list_bind_uniform_set(list, maxima, 0);
+		rd->compute_list_dispatch(list, 8, 8, 1);
 		rd->compute_list_end();
 	}
 	auto *textures = RendererRD::TextureStorage::get_singleton();
@@ -356,7 +417,9 @@ void update(RID env, const Transform3D &camera, const Vector3 &sun, const Color 
 		rd->compute_list_dispatch(list, 1, 1, 1);
 		rd->compute_list_end();
 	}
-	c.field = { c.params, p.base_shape, p.erosion, envelope, sky_view, trans, p.repeat, p.clamp, Vector4(c.wind.x, c.wind.y, cfg.shape.y, cfg.shape.z), probe, warm, pulse > 0 };
+	const RID maxima = cfg.texture.is_valid() ? textures->texture_rd_get_default(RendererRD::TextureStorage::DEFAULT_RD_TEXTURE_WHITE) : c.weather_max;
+	c.field = { c.params, p.base_shape, p.erosion, envelope, sky_view, trans, p.repeat, p.clamp,
+		Vector4(c.wind.x, c.wind.y, cfg.shape.y, cfg.shape.z), probe, reset_history, pulse > 0, maxima, p.nearest_repeat, Vector2(pc.shell[0], pc.shell[1]) };
 	static const bool profile = OS::get_singleton()->get_environment("ANGE_GPU_PASS_PROFILE") == "1";
 	if (shadow_size && refresh_shadow) {
 		c.shadow_frame = frame;
@@ -490,7 +553,7 @@ void shutdown() {
 	p.shader.version_free(p.version);
 	p.probe.version_free(p.probe_version);
 	p.shadow.version_free(p.shadow_version);
-	for (RID id : { p.clamp, p.repeat, p.base_shape, p.erosion, p.erosion_curl }) {
+	for (RID id : { p.clamp, p.repeat, p.nearest_repeat, p.base_shape, p.erosion, p.erosion_curl }) {
 		if (id.is_valid()) {
 			rd->free_rid(id);
 		}
