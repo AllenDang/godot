@@ -214,7 +214,11 @@ vec4 accumulate_history_h(highp vec2 uv, hvec3 current, hvec3 mu, hvec3 extent, 
 #ifdef TSR_ZERO_MOTION
 	// History is always target-sized, even across DRS changes. At a texel center
 	// Catmull-Rom has unit center weight and zero side weights. Keep alpha intact.
+#ifdef TSR_COMPUTE
+	hvec4 history_rgba = hvec4(texelFetch(u_history, ivec2(gl_GlobalInvocationID.xy), 0));
+#else
 	hvec4 history_rgba = hvec4(texelFetch(u_history, ivec2(gl_FragCoord.xy), 0));
+#endif
 	history_rgba.rgb = max(history_rgba.rgb, hvec3(0.0));
 #else
 	hvec4 history_rgba = sample_history_catmull_rom_5_rgba_h(uv);

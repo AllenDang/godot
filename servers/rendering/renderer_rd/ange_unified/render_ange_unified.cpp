@@ -3267,7 +3267,7 @@ void RenderAngeUnified::_render_scene(RenderDataRD *p_render_data, const Color &
 		RD::get_singleton()->draw_list_end();
 		// Keep the full clear for standalone composition and other attachment readers.
 		rb->set_separate_translucency_active(true);
-		if (!is_multiview && !use_msaa && cache_clears && !rb->has_flora_translucent() && screen_size == rb->get_internal_size()) {
+		if (!is_multiview && !use_msaa && cache_clears && !has_translucent_flora() && screen_size == rb->get_internal_size()) {
 			rb->set_sep_trans_rect(_separate_translucency_rect(*p_render_data->scene_data, screen_size));
 		}
 		RD::get_singleton()->draw_command_end_label();
@@ -3405,6 +3405,7 @@ void RenderAngeUnified::_render_scene(RenderDataRD *p_render_data, const Color &
 			_process_compositor_effects(RSE::COMPOSITOR_EFFECT_CALLBACK_TYPE_POST_TRANSPARENT, p_render_data);
 		}
 		RID scene_depth;
+		bool dof_deferred = false;
 		if ((motion_blur_active && has_override_velocity && use_msaa && !resolve_depth) || using_engine_taau || RSG::camera_attributes->camera_attributes_uses_dof(p_render_data->camera_attributes)) {
 			if (use_msaa && !resolve_depth) {
 				if (motion_blur_active && !copy_depth) {
@@ -3414,7 +3415,13 @@ void RenderAngeUnified::_render_scene(RenderDataRD *p_render_data, const Color &
 			}
 			scene_depth = use_msaa ? (resolve_depth ? rb->get_depth_texture() : rb->get_texture(RB_SCOPE_BUFFERS, RB_TEX_BACK_DEPTH)) : rb_data->get_depth_ping(rb_data->curr_depth_ping);
 			if (_debug_draw_can_use_effects(get_debug_draw_mode())) {
-				bokeh_dof->process_pre_temporal(p_render_data, use_msaa && !resolve_depth, using_engine_taau);
+				// Compute TSR eliminates raster GMEM drain into Glow on direct-to-Glow frames (-0.15..-0.25 ms on Adreno 830);
+				// when active motion blur runs after TSR, raster TSR + DoF composite remains ~0.11 ms faster.
+				const bool tsr_cam_static = p_render_data->scene_data->cam_transform == p_render_data->scene_data->prev_cam_transform &&
+						p_render_data->scene_data->view_projection[0] == p_render_data->scene_data->prev_view_projection[0];
+				const bool mb_will_run = motion_blur_active && (!tsr_cam_static || !rb->is_velocity_static_cleared());
+				const bool want_defer_dof = using_engine_taau && !mb_will_run && mobile_taau && mobile_taau->will_fuse_dof_composite(rb, *p_render_data->scene_data, scene_depth);
+				dof_deferred = bokeh_dof->process_pre_temporal(p_render_data, use_msaa && !resolve_depth, using_engine_taau, want_defer_dof);
 			}
 		}
 		// Flora visibility and the compact custom-forward replay also write hardware Z.
@@ -3427,7 +3434,7 @@ void RenderAngeUnified::_render_scene(RenderDataRD *p_render_data, const Color &
 		if (using_engine_taau && mobile_taau) {
 			RENDER_TIMESTAMP("PostFX: Temporal Upscale");
 			mobile_taau->process(rb, *p_render_data->scene_data, scene_depth,
-					use_msaa ? RID() : rb_data->get_depth_ping(rb_data->curr_depth_ping ^ 1u), compact_export, time_step);
+					use_msaa ? RID() : rb_data->get_depth_ping(rb_data->curr_depth_ping ^ 1u), compact_export, time_step, dof_deferred ? bokeh_dof : nullptr);
 			if (rb_data->prev_frame_valid) {
 				rb_data->last_resolved_color = rb->get_taau_output_texture();
 				rb_data->screen_history.color_uv_offset = -p_render_data->scene_data->taa_jitter * 0.5f;

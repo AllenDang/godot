@@ -44,7 +44,7 @@ class BokehDOF {
 private:
 	struct Diaphragm;
 	Diaphragm *diaphragm = nullptr;
-	void bokeh_dof_aaa(const RenderDataRD *p_data, bool p_back_depth, bool p_temporal);
+	bool bokeh_dof_aaa(const RenderDataRD *p_data, bool p_back_depth, bool p_temporal, bool p_defer_composite);
 
 	bool prefer_raster_effects;
 
@@ -100,6 +100,12 @@ private:
 	} bokeh;
 
 public:
+	struct DeferredComposite {
+		RID background, foreground, coc;
+		Size2i eff_half;
+		Vector2 inv_bg_size;
+	};
+
 	struct BokehBuffers {
 		// bokeh buffers
 
@@ -117,7 +123,8 @@ public:
 	~BokehDOF();
 
 	void bokeh_dof_compute(const BokehBuffers &p_buffers, RID p_camera_attributes, float p_cam_znear, float p_cam_zfar, bool p_cam_orthogonal);
-	void process_pre_temporal(const RenderDataRD *p_data, bool p_back_depth, bool p_temporal);
+	bool process_pre_temporal(const RenderDataRD *p_data, bool p_back_depth, bool p_temporal, bool p_defer_composite = false);
+	bool get_deferred_composite(uint32_t p_eye, DeferredComposite &r_out) const;
 };
 
 } // namespace RendererRD

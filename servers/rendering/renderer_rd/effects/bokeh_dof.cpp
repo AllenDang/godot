@@ -183,6 +183,8 @@ public:
 } // namespace RendererRD
 
 struct BokehDOF::Diaphragm {
+	DeferredComposite deferred[RendererSceneRender::MAX_RENDER_VIEWS];
+
 	enum Pass {
 		COC,
 		PREFILTER,
@@ -592,12 +594,25 @@ void BokehDOF::bokeh_dof_compute(const BokehBuffers &p_buffers, RID p_camera_att
 	RD::get_singleton()->compute_list_end();
 }
 
-void BokehDOF::process_pre_temporal(const RenderDataRD *p_data, bool p_back_depth, bool p_temporal) {
+bool BokehDOF::get_deferred_composite(uint32_t p_eye, DeferredComposite &r_out) const {
+	if (!diaphragm || p_eye >= RendererSceneRender::MAX_RENDER_VIEWS || diaphragm->deferred[p_eye].background.is_null()) {
+		return false;
+	}
+	r_out = diaphragm->deferred[p_eye];
+	return true;
+}
+
+bool BokehDOF::process_pre_temporal(const RenderDataRD *p_data, bool p_back_depth, bool p_temporal, bool p_defer_composite) {
+	if (diaphragm) {
+		for (DeferredComposite &composite : diaphragm->deferred) {
+			composite = {};
+		}
+	}
 	auto rb = p_data->render_buffers;
 	const RID camera = p_data->camera_attributes;
 	auto *attrs = RSG::camera_attributes;
 	if (p_data->transparent_bg || !attrs->camera_attributes_uses_dof(camera)) {
-		return;
+		return false;
 	}
 	rb->mark_dof_used();
 	const bool aaa = rb->get_postfx().profile == ViewportPostFX::AAA || attrs->get_camera_attributes(camera)->diaphragm.dof_physical_mode;
@@ -606,8 +621,7 @@ void BokehDOF::process_pre_temporal(const RenderDataRD *p_data, bool p_back_dept
 		rb->set_meta(SNAME("_ange_dof_taps"), aaa ? 37 : (p_temporal ? 9 : 13));
 	}
 	if (aaa) {
-		bokeh_dof_aaa(p_data, p_back_depth, p_temporal);
-		return;
+		return bokeh_dof_aaa(p_data, p_back_depth, p_temporal, p_defer_composite);
 	}
 	const Size2i max_full = rb->get_internal_size();
 	const Size2i max_half = (max_full + Size2i(1, 1)) / 2;
@@ -687,9 +701,10 @@ void BokehDOF::process_pre_temporal(const RenderDataRD *p_data, bool p_back_dept
 		}
 	}
 	rd->draw_command_end_label();
+	return false;
 }
 
-void BokehDOF::bokeh_dof_aaa(const RenderDataRD *p_data, bool p_back_depth, bool p_temporal) {
+bool BokehDOF::bokeh_dof_aaa(const RenderDataRD *p_data, bool p_back_depth, bool p_temporal, bool p_defer_composite) {
 	if (!diaphragm) {
 		diaphragm = memnew(Diaphragm);
 	}
@@ -870,6 +885,8 @@ void BokehDOF::bokeh_dof_aaa(const RenderDataRD *p_data, bool p_back_depth, bool
 	scatter_view->ensure_views(rb->get_view_count());
 
 	const bool temporal_dof = p_temporal && lens.dof_temporal;
+	// Only the temporal layers and full CoC survive the switch to the TAAU transient group.
+	const bool defer_composite = p_defer_composite && temporal_dof;
 	Ref<BokehDofTemporalView> tdof;
 	bool tdof_reset = true;
 	Size2i tdof_prev_eff_half = eff_half;
@@ -1163,10 +1180,15 @@ void BokehDOF::bokeh_dof_aaa(const RenderDataRD *p_data, bool p_back_depth, bool
 		} else {
 			draw(Pass::FLOOD_FILL, fbs->get_cache(bg_out, fg_out), sample(0, bg), sample(1, fg), sample(2, dilated, true));
 		}
-		if (eye == 0) {
-			RENDER_TIMESTAMP("DoF: Composite");
+		if (defer_composite) {
+			diaphragm->deferred[eye] = { bg_out, fg_out, coc, eff_half, Vector2(composite_push.inv_bg_size[0], composite_push.inv_bg_size[1]) };
+		} else {
+			if (eye == 0) {
+				RENDER_TIMESTAMP("DoF: Composite");
+			}
+			draw(Pass::COMPOSITE, fbs->get_cache(color), sample(0, bg_out, true), sample(1, fg_out, true), sample(2, coc));
 		}
-		draw(Pass::COMPOSITE, fbs->get_cache(color), sample(0, bg_out, true), sample(1, fg_out, true), sample(2, coc));
 	}
 	rd->draw_command_end_label();
+	return defer_composite;
 }

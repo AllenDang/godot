@@ -37,6 +37,7 @@ class RenderSceneBuffersRD;
 class RenderSceneDataRD;
 
 namespace RendererRD {
+class BokehDOF;
 class TemporalKernels;
 
 class MobileTAAU {
@@ -48,6 +49,7 @@ public:
 	static RID reactive_mask(const Ref<RenderSceneBuffersRD> &rb);
 	static void convert_native_inputs(TemporalKernels &p_kernels, RenderSceneBuffersRD &rb, const TemporalUpscaler::Frame &f, RID p_motion, RID p_radiance, RID p_reactive_r8);
 	static void restore_native_exposure(TemporalKernels &p_kernels, RenderSceneBuffersRD &rb, const TemporalUpscaler::Frame &f, RID p_src, RID p_dst);
-	void process(const Ref<RenderSceneBuffersRD> &rb, const RenderSceneDataRD &scene, RID current_depth = RID(), RID previous_depth = RID(), bool has_normal_roughness = false, double delta_time = 1.0 / 60.0);
+	bool will_fuse_dof_composite(const Ref<RenderSceneBuffersRD> &rb, const RenderSceneDataRD &scene, RID current_depth = RID()) const;
+	void process(const Ref<RenderSceneBuffersRD> &rb, const RenderSceneDataRD &scene, RID current_depth = RID(), RID previous_depth = RID(), bool has_normal_roughness = false, double delta_time = 1.0 / 60.0, const BokehDOF *p_deferred_dof = nullptr);
 };
 } //namespace RendererRD
