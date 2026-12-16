@@ -1269,6 +1269,7 @@ Error Main::setup(const char *execpath, int argc, char *argv[], bool p_second_ph
 	Error exit_err = ERR_INVALID_PARAMETER;
 #ifdef METAL_ENABLED
 	String ange_compile_spirv_metal_manifest;
+	String ange_metal_aot_platform = "macos";
 #ifdef MODULE_GLSLANG_ENABLED
 	String ange_compile_glsl_metal_manifest;
 #endif
@@ -2187,6 +2188,14 @@ Error Main::setup(const char *execpath, int argc, char *argv[], bool p_second_ph
 			// parsing; they are not game arguments or substitutes for a main scene.
 #endif
 #ifdef METAL_ENABLED
+		} else if (arg == "--ange-metal-platform") {
+			if (N) {
+				ange_metal_aot_platform = N->get().to_lower();
+				N = N->next();
+			} else {
+				OS::get_singleton()->print("Missing platform after --ange-metal-platform, aborting.\n");
+				goto error;
+			}
 		} else if (arg == "--ange-compile-spirv-metal") {
 			if (N) {
 				ange_compile_spirv_metal_manifest = N->get();
@@ -2281,10 +2290,11 @@ Error Main::setup(const char *execpath, int argc, char *argv[], bool p_second_ph
 			exit_err = ERR_HELP;
 			goto error;
 		}
+		const bool aot_ios = (ange_metal_aot_platform == "ios");
 		const MetalDeviceProfile *profile = MetalDeviceProfile::get_profile(
-				MetalDeviceProfile::Platform::macOS,
+				aot_ios ? MetalDeviceProfile::Platform::iOS : MetalDeviceProfile::Platform::macOS,
 				MetalDeviceProfile::GPU::Apple7,
-				MinOsVersion(14, 0, 0));
+				aot_ios ? MinOsVersion(16, 0, 0) : MinOsVersion(14, 0, 0));
 		if (profile == nullptr) {
 			OS::get_singleton()->printerr("Failed to resolve MetalDeviceProfile for AOT compilation\n");
 			goto error;
@@ -2292,8 +2302,6 @@ Error Main::setup(const char *execpath, int argc, char *argv[], bool p_second_ph
 		std::atomic<uint32_t> next_idx{ 0 };
 		std::atomic<uint32_t> failed_count{ 0 };
 		std::atomic<uint32_t> compiled_count{ 0 };
-		const unsigned hw = std::thread::hardware_concurrency();
-		const uint32_t worker_count = MIN<uint32_t>(jobs.size(), MAX<uint32_t>(1u, MIN<uint32_t>(hw ? hw : 4u, 8u)));
 		auto worker_fn = [&]() {
 			RenderingShaderContainerFormatMetal format(profile, true);
 			for (;;) {
@@ -2333,14 +2341,10 @@ Error Main::setup(const char *execpath, int argc, char *argv[], bool p_second_ph
 				compiled_count.fetch_add(1u, std::memory_order_relaxed);
 			}
 		};
-		std::vector<std::thread> workers;
-		workers.reserve(worker_count);
-		for (uint32_t w = 0; w < worker_count; ++w) {
-			workers.emplace_back(worker_fn);
-		}
-		for (auto &w : workers) {
-			w.join();
-		}
+		// Run single-threaded on the main thread: bake_metal_compute invokes
+		// OS_Unix::execute (fork/popen) and Godot Object/FileAccess APIs, which
+		// are unsafe to mix with concurrent heap allocations on worker threads.
+		worker_fn();
 		const uint32_t compiled = compiled_count.load(std::memory_order_relaxed);
 		const uint32_t failed = failed_count.load(std::memory_order_relaxed);
 		OS::get_singleton()->print("[ANGE_METAL_AOT_BATCH] compiled=%u failed=%u\n", compiled, failed);
@@ -2393,10 +2397,11 @@ Error Main::setup(const char *execpath, int argc, char *argv[], bool p_second_ph
 			exit_err = ERR_HELP;
 			goto error;
 		}
+		const bool aot_ios = (ange_metal_aot_platform == "ios");
 		const MetalDeviceProfile *profile = MetalDeviceProfile::get_profile(
-				MetalDeviceProfile::Platform::macOS,
+				aot_ios ? MetalDeviceProfile::Platform::iOS : MetalDeviceProfile::Platform::macOS,
 				MetalDeviceProfile::GPU::Apple7,
-				MinOsVersion(14, 0, 0));
+				aot_ios ? MinOsVersion(16, 0, 0) : MinOsVersion(14, 0, 0));
 		if (profile == nullptr) {
 			OS::get_singleton()->printerr("Failed to resolve MetalDeviceProfile for AOT compilation\n");
 			goto error;
@@ -2410,8 +2415,6 @@ Error Main::setup(const char *execpath, int argc, char *argv[], bool p_second_ph
 		std::atomic<uint32_t> compiled_count{ 0 };
 		std::mutex glslang_mutex;
 		std::mutex log_mutex;
-		const unsigned hw = std::thread::hardware_concurrency();
-		const uint32_t worker_count = MIN<uint32_t>(jobs.size(), MAX<uint32_t>(1u, MIN<uint32_t>(hw ? hw : 4u, 4u)));
 		auto worker_fn = [&]() {
 			RenderingShaderContainerFormatMetal format(profile, true);
 			for (;;) {
@@ -2492,14 +2495,10 @@ Error Main::setup(const char *execpath, int argc, char *argv[], bool p_second_ph
 				compiled_count.fetch_add(1u, std::memory_order_relaxed);
 			}
 		};
-		std::vector<std::thread> workers;
-		workers.reserve(worker_count);
-		for (uint32_t w = 0; w < worker_count; ++w) {
-			workers.emplace_back(worker_fn);
-		}
-		for (auto &w : workers) {
-			w.join();
-		}
+		// Run single-threaded on the main thread: bake_metal_compute invokes
+		// OS_Unix::execute (fork/popen) and Godot Object/FileAccess APIs, which
+		// are unsafe to mix with concurrent heap allocations on worker threads.
+		worker_fn();
 		const uint32_t compiled = compiled_count.load(std::memory_order_relaxed);
 		const uint32_t failed = failed_count.load(std::memory_order_relaxed);
 		OS::get_singleton()->print("[ANGE_GLSL_METAL_AOT_BATCH] compiled=%u failed=%u\n", compiled, failed);

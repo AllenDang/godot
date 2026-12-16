@@ -30,7 +30,9 @@
 
 #pragma once
 
+#include "core/object/worker_thread_pool.h"
 #include "core/templates/hash_map.h"
+#include "core/templates/hash_set.h"
 #include "core/templates/paged_allocator.h"
 #include "core/templates/rb_map.h"
 #include "drivers/vulkan/rendering_context_driver_vulkan.h"
@@ -269,6 +271,7 @@ public:
 		// If dynamic buffer, then its range is [0; RenderingDeviceDriverVulkan::frame_count)
 		// else it's UINT32_MAX.
 		uint32_t frame_idx = UINT32_MAX;
+		uint32_t map_count = 0;
 
 		bool is_dynamic() const { return frame_idx != UINT32_MAX; }
 	};
@@ -368,18 +371,27 @@ public:
 	/****************/
 
 private:
+	struct PendingWaveCompletion {
+		WaveCompletionCallback cb = nullptr;
+		void *userdata = nullptr;
+		uint64_t exec_seq = 0;
+	};
 	struct NativeCall {
 		VkFence fence = VK_NULL_HANDLE;
 		uint64_t serial = 0, registry = 0, epoch = 0;
 		uint32_t queue = 0, observers = 0, waiters = 0;
 		bool submitting = true, fence_owned = false, owns_fence = false, source_returned = false;
-		VkResult submit_result = VK_NOT_READY;
+		std::atomic<int32_t> submit_result{ int32_t(VK_NOT_READY) };
 		std::atomic<bool> completed{ false };
+		LocalVector<PendingWaveCompletion> wave_completions;
 	};
 	BinaryMutex native_call_mutex;
 	ConditionVariable native_call_returned;
 	LocalVector<NativeCall *> native_calls;
+	LocalVector<VkFence> free_native_fences;
 	std::atomic<uint64_t> next_native_call_serial{ 1 };
+	void _dispatch_wave_completions(LocalVector<PendingWaveCompletion> &p_list, bool p_succeeded);
+	void _poll_pending_wave_completions();
 	struct Fence {
 		NativeCall *native_call = nullptr;
 		VkFence vk_fence = VK_NULL_HANDLE;
@@ -485,6 +497,7 @@ private:
 		VkCommandBuffer vk_command_buffer = VK_NULL_HANDLE;
 		Framebuffer *active_framebuffer = nullptr;
 		RenderPassInfo *active_render_pass = nullptr;
+		LocalVector<PendingWaveCompletion> pending_wave_completions;
 	};
 
 public:
@@ -570,8 +583,21 @@ private:
 		VkPipelineLayout vk_pipeline_layout = VK_NULL_HANDLE;
 	};
 
+	struct PrewarmTaskData {
+		RenderingDeviceDriverVulkan *driver = nullptr;
+		Ref<RenderingShaderContainer> container;
+	};
+	Mutex prewarm_mutex;
+	HashSet<uint64_t> prewarmed_container_hashes;
+	LocalVector<WorkerThreadPool::TaskID> prewarm_tasks;
+	std::atomic<bool> prewarm_tearing_down{ false };
+	static void _prewarm_compute_task(void *p_userdata);
+	void _prewarm_compute_container_sync(const Ref<RenderingShaderContainer> &p_shader_container);
+	void _join_prewarm_tasks();
+
 public:
 	virtual ShaderID shader_create_from_container(const Ref<RenderingShaderContainer> &p_shader_container, const Vector<ImmutableSampler> &p_immutable_samplers) override final;
+	virtual Error shader_prewarm_container_async(const Ref<RenderingShaderContainer> &p_shader_container, bool p_wait_ready = false) override final;
 	bool shader_retire_ready_nonblocking(ShaderID p_shader) const override { return bool(p_shader); }
 	virtual void shader_free(ShaderID p_shader) override final;
 
@@ -651,6 +677,18 @@ public:
 
 	virtual void command_clear_buffer(CommandBufferID p_cmd_buffer, BufferID p_buffer, uint64_t p_offset, uint64_t p_size) override final;
 	virtual void command_copy_buffer(CommandBufferID p_cmd_buffer, BufferID p_src_buffer, BufferID p_dst_buffer, VectorView<BufferCopyRegion> p_regions) override final;
+	virtual bool command_wave_status_gather(
+			CommandBufferID p_cmd_buffer,
+			BufferID p_dst_status_buffer,
+			uint64_t p_dst_slot_byte_offset,
+			uint64_t p_wave_exec_seq,
+			uint32_t p_fault_count,
+			uint32_t p_gate_count,
+			uint32_t p_count_count,
+			VectorView<WaveStatusGatherDesc> p_gathers,
+			WaveCompletionCallback p_completion_callback,
+			void *p_completion_userdata) override final;
+	virtual void poll_wave_completions() override final;
 
 	virtual void command_copy_texture(CommandBufferID p_cmd_buffer, TextureID p_src_texture, TextureLayout p_src_texture_layout, TextureID p_dst_texture, TextureLayout p_dst_texture_layout, VectorView<TextureCopyRegion> p_regions) override final;
 	virtual void command_resolve_texture(CommandBufferID p_cmd_buffer, TextureID p_src_texture, TextureLayout p_src_texture_layout, uint32_t p_src_layer, uint32_t p_src_mipmap, TextureID p_dst_texture, TextureLayout p_dst_texture_layout, uint32_t p_dst_layer, uint32_t p_dst_mipmap) override final;
@@ -683,6 +721,7 @@ private:
 	};
 
 	static int caching_instance_count;
+	Mutex pipeline_cache_mutex;
 	PipelineCache pipelines_cache;
 	String pipeline_cache_id;
 	HashMap<uint64_t, bool> has_comp_alpha;

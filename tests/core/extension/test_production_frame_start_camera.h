@@ -33,6 +33,7 @@
 #include "core/extension/gdextension.h"
 #include "core/extension/gdextension_camera_ready.h"
 #include "core/os/os.h"
+#include "servers/rendering/renderer_compositor.h"
 #include "servers/rendering/renderer_scene_cull.h"
 #include "servers/rendering/renderer_viewport.h"
 #include "servers/rendering/rendering_device.h"

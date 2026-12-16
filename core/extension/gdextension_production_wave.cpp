@@ -1971,6 +1971,7 @@ GDExtensionDeviceSessionResultV1 Registry::production_wave_poll_status_v1(
 	}
 
 	Lock lock(*this);
+	ProductionAttachment *owner_attachment = nullptr;
 	CompiledProductionWave *wave = nullptr;
 	for (uint32_t i = 0; i < RECORD_CAPACITY; ++i) {
 		ProductionAttachment *cand = production_attachments[i];
@@ -1978,6 +1979,7 @@ GDExtensionDeviceSessionResultV1 Registry::production_wave_poll_status_v1(
 			continue;
 		}
 		if (CompiledProductionWave **found = cand->resident_waves->waves.getptr(p_wave.wave_serial)) {
+			owner_attachment = cand;
 			wave = *found;
 			break;
 		}
@@ -1990,6 +1992,15 @@ GDExtensionDeviceSessionResultV1 Registry::production_wave_poll_status_v1(
 		r_result->ready = 0u;
 		r_result->status = wave_result(OK);
 		return r_result->status;
+	}
+
+	if (owner_attachment) {
+		ProductionAttachment *live_att = nullptr;
+		RenderingDevice *rd = nullptr;
+		if (production_attachment_locked({ instance, owner_attachment->serial }, true, live_att, rd) == OK &&
+				rd && rd->driver && !production_attachment_is_closing_locked(*owner_attachment, rd)) {
+			rd->driver->poll_wave_completions();
+		}
 	}
 
 	const WaveStatusSharedState &st = *wave->shared_state;

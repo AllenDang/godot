@@ -1742,10 +1742,20 @@ bool RenderingDeviceGraph::_can_coalesce_next_compute_level(const RecordedComman
 	if (!_level_is_all_compute_lists(p_sorted_commands, p_sorted_commands_count)) {
 		return false;
 	}
+	constexpr uint64_t kComputeCoalesceAllowedPrevStages =
+			uint64_t(RDD::PIPELINE_STAGE_COMPUTE_SHADER_BIT) |
+			uint64_t(RDD::PIPELINE_STAGE_TOP_OF_PIPE_BIT) |
+			uint64_t(RDD::PIPELINE_STAGE_DRAW_INDIRECT_BIT);
 	for (uint32_t i = 0; i < p_sorted_commands_count; i++) {
 		const uint32_t command_index = p_sorted_commands[i].index;
 		const RecordedCommand *command = reinterpret_cast<const RecordedCommand *>(&command_data[command_data_offsets[command_index]]);
 		if (command->normalization_barrier_count > 0 || command->transition_barrier_count > 0 || command->acceleration_structure_barrier_count > 0) {
+			return false;
+		}
+		// Vulkan has no encoder boundary synchronizing prior copy/graphics passes; if any command
+		// in the next level depends on non-compute stages (e.g. TRANSFER/COPY or GRAPHICS), do not
+		// drop the full pipeline barrier in favor of a compute-only memory barrier.
+		if ((int64_t(command->previous_stages) & ~int64_t(kComputeCoalesceAllowedPrevStages)) != 0) {
 			return false;
 		}
 	}

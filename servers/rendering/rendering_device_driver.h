@@ -890,6 +890,8 @@ public:
 			VectorView<WaveStatusGatherDesc> p_gathers,
 			WaveCompletionCallback p_completion_callback,
 			void *p_completion_userdata);
+	// Non-blocking poll for drivers whose wave completion callbacks are fence-backed (e.g. Vulkan).
+	virtual void poll_wave_completions() {}
 
 	virtual void command_copy_texture(CommandBufferID p_cmd_buffer, TextureID p_src_texture, TextureLayout p_src_texture_layout, TextureID p_dst_texture, TextureLayout p_dst_texture_layout, VectorView<TextureCopyRegion> p_regions) = 0;
 	virtual void command_resolve_texture(CommandBufferID p_cmd_buffer, TextureID p_src_texture, TextureLayout p_src_texture_layout, uint32_t p_src_layer, uint32_t p_src_mipmap, TextureID p_dst_texture, TextureLayout p_dst_texture_layout, uint32_t p_dst_layer, uint32_t p_dst_mipmap) = 0;

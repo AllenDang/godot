@@ -17580,9 +17580,23 @@ Error RenderingDevice::initialize(RenderingContextDriver *p_context, DisplayServ
 	bool project_pipeline_cache_enable = GLOBAL_GET("rendering/rendering_device/pipeline_cache/enable");
 	if (is_main_instance && project_pipeline_cache_enable) {
 		// Only the instance that is not a local device and is also the singleton is allowed to manage a pipeline cache.
-		pipeline_cache_file_path = vformat("user://vulkan/pipelines.%s.%s",
+		String cache_base_dir = "user://vulkan";
+		if (OS::get_singleton()->has_environment("ANGE_SHADER_CACHE_DIR")) {
+			String env_dir = OS::get_singleton()->get_environment("ANGE_SHADER_CACHE_DIR").strip_edges();
+			if (!env_dir.is_empty()) {
+				cache_base_dir = env_dir.path_join("vulkan");
+			}
+		}
+		String uuid_suffix;
+		const String cache_uuid = driver->get_pipeline_cache_uuid();
+		if (!cache_uuid.is_empty()) {
+			uuid_suffix = "." + String::num_uint64(cache_uuid.hash64(), 16);
+		}
+		pipeline_cache_file_path = vformat("%s/pipelines.%s.%s%s",
+				cache_base_dir,
 				OS::get_singleton()->get_current_rendering_method(),
-				device.name.validate_filename().replace_char(' ', '_').to_lower());
+				device.name.validate_filename().replace_char(' ', '_').to_lower(),
+				uuid_suffix);
 		if (Engine::get_singleton()->is_editor_hint()) {
 			pipeline_cache_file_path += ".editor";
 		}
@@ -17614,16 +17628,21 @@ Vector<uint8_t> RenderingDevice::_load_pipeline_cache() {
 	}
 }
 
-void RenderingDevice::update_pipeline_cache(bool p_closing) {
+void RenderingDevice::update_pipeline_cache(bool p_closing, bool p_force_sync_flush) {
 	MutexLock lock(_thread_safe_);
+	if (!pipeline_cache_enabled) {
+		return;
+	}
 	if (!p_closing && production_finalization_started.load(std::memory_order_acquire)) {
 		return;
 	}
 
+	const bool sync_save = p_closing || p_force_sync_flush;
+
 	if (pipeline_cache_save_task != WorkerThreadPool::INVALID_TASK_ID) {
 		WorkerThreadPool *pool = WorkerThreadPool::get_singleton();
 		const bool still_saving = !pool->is_task_completed(pipeline_cache_save_task);
-		if (still_saving && !p_closing) {
+		if (still_saving && !sync_save) {
 			return;
 		}
 		// Finalization has closed admission. Let the admitted save acquire the
@@ -17647,7 +17666,7 @@ void RenderingDevice::update_pipeline_cache(bool p_closing) {
 
 		bool must_save = false;
 
-		if (p_closing) {
+		if (sync_save) {
 			must_save = difference > 0;
 		} else {
 			float save_interval = GLOBAL_GET("rendering/rendering_device/pipeline_cache/save_chunk_size_mb");
@@ -17661,8 +17680,10 @@ void RenderingDevice::update_pipeline_cache(bool p_closing) {
 		}
 	}
 
-	if (p_closing) {
+	if (sync_save) {
+		lock.temp_unlock();
 		_save_pipeline_cache(this);
+		lock.temp_relock();
 	} else {
 		pipeline_cache_save_task = WorkerThreadPool::get_singleton()->add_native_task(&_save_pipeline_cache, this, false, "PipelineCacheSave");
 	}
@@ -17680,9 +17701,26 @@ void RenderingDevice::_save_pipeline_cache(void *p_data) {
 	}
 	print_verbose(vformat("Updated PSO cache (%.1f MiB)", cache_blob.size() / (1024.0f * 1024.0f)));
 
-	Ref<FileAccess> f = FileAccess::open(self->pipeline_cache_file_path, FileAccess::WRITE, nullptr);
-	if (f.is_valid()) {
-		f->store_buffer(cache_blob);
+	DirAccess::make_dir_recursive_absolute(self->pipeline_cache_file_path.get_base_dir());
+	const String tmp_path = vformat("%s.tmp.%d.%x",
+			self->pipeline_cache_file_path,
+			int64_t(OS::get_singleton()->get_process_id()),
+			int64_t(Thread::get_caller_id()));
+	bool wrote_ok = false;
+	{
+		Ref<FileAccess> f = FileAccess::open(tmp_path, FileAccess::WRITE, nullptr);
+		if (f.is_valid()) {
+			f->store_buffer(cache_blob);
+			f->flush();
+			wrote_ok = (f->get_error() == OK);
+		}
+	}
+	if (wrote_ok) {
+		if (DirAccess::rename_absolute(tmp_path, self->pipeline_cache_file_path) != OK) {
+			DirAccess::remove_absolute(tmp_path);
+		}
+	} else {
+		DirAccess::remove_absolute(tmp_path);
 	}
 }
 

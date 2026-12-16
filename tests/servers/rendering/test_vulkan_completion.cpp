@@ -66,7 +66,7 @@ public:
 				// metadata; this is outside the Unknown-retention oracle.
 				const auto result = vkWaitForFences(driver.vk_device, 1, &call->fence, VK_TRUE, 5000000000ULL);
 				CRASH_COND_MSG(result != VK_SUCCESS, "Injected-submit fixture failed to settle its actual source.");
-				call->submit_result = VK_SUCCESS;
+				call->submit_result.store(int32_t(VK_SUCCESS), std::memory_order_release);
 				return;
 			}
 		}

@@ -662,6 +662,7 @@ struct Registry::QualificationBridge {
 			return uint32_t(p_key);
 		}
 		_FORCE_INLINE_ bool is_empty() const { return count == 0; }
+		_FORCE_INLINE_ uint32_t size() const { return count; }
 		_FORCE_INLINE_ const uint32_t *getptr(uint64_t p_key) const {
 			if (!p_key || count == 0) {
 				return nullptr;
