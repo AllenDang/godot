@@ -167,6 +167,19 @@ protected:
 	uint32_t archive_readonly_count = 0;
 	uint32_t archive_write_layer_index = 0;
 	NS::SharedPtr<MTL::BinaryArchive> archive;
+	struct RecordedRenderArchiveEntry {
+		uint64_t pipeline_key_hash = 0;
+		NS::SharedPtr<MTL::RenderPipelineDescriptor> descriptor;
+		CharString shader_name;
+	};
+	static constexpr uint32_t MAX_RECORDED_RENDER_ARCHIVE_ENTRIES = 1024;
+	static constexpr uint32_t MAX_UNARCHIVABLE_RENDER_PIPELINE_KEYS = 4096;
+	MTL::BinaryArchive *archive_recorded_owner = nullptr;
+	LocalVector<RecordedRenderArchiveEntry> archive_recorded_entries;
+	uint32_t archive_committed_entry_count = 0;
+	String archive_committed_path;
+	bool archive_recorded_overflowed = false;
+	HashSet<uint64_t> unarchivable_render_pipeline_keys;
 	std::atomic<bool> archive_active{ false };
 	std::atomic<bool> archive_disk_enabled{ false };
 	std::atomic<bool> archive_disk_write_disabled{ false };
@@ -299,6 +312,7 @@ protected:
 		uint32_t cached_hash = 0;
 
 		uint32_t hash() const { return cached_hash; }
+		uint64_t hash64() const;
 		bool operator==(const RenderPipelineCacheKey &p_rhs) const;
 	};
 
@@ -770,8 +784,10 @@ private:
 	NS::SharedPtr<MTL::BinaryArchive> _load_archive_layer(const String &p_user_path, const String &p_aot_dir, bool p_use_user_cache, uint64_t p_max_bytes);
 	NS::SharedPtr<MTL::BinaryArchive> _acquire_pipeline_archive();
 	NS::SharedPtr<MTL::BinaryArchive> _ensure_compute_archive(bool p_enable_disk);
-	bool _can_add_to_pipeline_archive(MTL::BinaryArchive *p_archive, bool p_is_compute);
-	void _record_pipeline_archive_addition(MTL::BinaryArchive *p_archive, bool p_is_compute);
+	bool _can_add_to_pipeline_archive(MTL::BinaryArchive *p_archive, bool p_is_compute, uint64_t p_pipeline_key_hash = 0, bool p_check_unarchivable = false);
+	void _record_pipeline_archive_addition(MTL::BinaryArchive *p_archive, bool p_is_compute, uint64_t p_pipeline_key_hash = 0, NS::SharedPtr<MTL::RenderPipelineDescriptor> p_desc = nullptr, const CharString &p_shader_name = CharString());
+	void _clear_recorded_render_archive_entries_for(MTL::BinaryArchive *p_owner);
+	bool _try_self_heal_render_archive(MTL::BinaryArchive *p_archive, const String &p_cache_path, const String &p_tmp_path, const String &p_initial_error, bool p_enforce_cap);
 	void _serialize_archive_to_path(MTL::BinaryArchive *p_archive, const String &p_cache_path, uint32_t p_archive_count);
 	bool _compute_archive_has_active_compiles() const;
 	bool _claim_idle_compute_archive_flush(MTL::BinaryArchive *p_archive, uint64_t p_idle_epoch);
