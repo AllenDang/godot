@@ -851,7 +851,7 @@ RID RealtimeHybridGI::project_water_shafts(Ref<RenderSceneBuffersRD> rb, RID uni
 	return result;
 }
 
-RID RealtimeHybridGI::project_caustics(Ref<RenderSceneBuffersRD> rb, int size, RID detail, const Vector3 &sun, float time, Vector4 wind, RID normals, Vector2 sea_origin, Vector2 center) {
+RID RealtimeHybridGI::project_caustics(Ref<RenderSceneBuffersRD> rb, WaterCausticsCache &previous, int size, RID detail, const Vector3 &sun, float time, Vector4 wind, RID normals, Vector2 sea_origin, Vector2 center) {
 	const StringName ctx = SNAME("ange_water_caustics");
 	const StringName name = SNAME("water_caustics_map");
 	if (rb->has_texture(ctx, name) && rb->get_texture_slice_size(ctx, name, 0).x != size) rb->clear_context(ctx);
@@ -862,6 +862,7 @@ RID RealtimeHybridGI::project_caustics(Ref<RenderSceneBuffersRD> rb, int size, R
 	RID map = rb->create_texture(ctx, name, RD::DATA_FORMAT_R16_SFLOAT,
 			RD::TEXTURE_USAGE_STORAGE_BIT | RD::TEXTURE_USAGE_SAMPLING_BIT, RD::TEXTURE_SAMPLES_1, Size2i(size, size), 1, levels);
 	auto *rd = RD::get_singleton();
+	ERR_FAIL_COND_V(!rd->texture_is_valid(map), RID());
 	auto *cache = UniformSetCacheRD::get_singleton();
 	RID mip0 = rb->get_texture_slice(ctx, name, 0, 0);
 	RID gen_set = cache->get_cache(water_caustics_shader.version_get_shader(water_caustics_version, 0), 0,
@@ -873,8 +874,16 @@ RID RealtimeHybridGI::project_caustics(Ref<RenderSceneBuffersRD> rb, int size, R
 			RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 1, rb->get_texture_slice(ctx, name, 0, 1)),
 			RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 2, rb->get_texture_slice(ctx, name, 0, 2)),
 			RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 3, rb->get_texture_slice(ctx, name, 0, 3)));
+	ERR_FAIL_COND_V(gen_set.is_null() || mip_set.is_null(), RID());
 	const float pc[] = { float(sun.x), float(sun.y), float(sun.z), time, float(wind.x), float(wind.y), float(wind.z), float(wind.w),
 		float(sea_origin.x), float(sea_origin.y), float(center.x), float(center.y) };
+	static_assert(sizeof(pc) == sizeof(previous.push_constants));
+	// The sets identify both shaders, samplers, input textures and every output mip.
+	// Active ocean normals can change in place without a new RID or a new wave time.
+	if (wind.w <= 0.0f && previous.gen_set == gen_set && previous.mip_set == mip_set &&
+			std::memcmp(previous.push_constants, pc, sizeof(pc)) == 0) {
+		return map;
+	}
 	RENDER_TIMESTAMP("Water Caustics Gen");
 	auto list = rd->compute_list_begin();
 	rd->compute_list_bind_compute_pipeline(list, water_caustics_pipeline);
@@ -889,6 +898,9 @@ RID RealtimeHybridGI::project_caustics(Ref<RenderSceneBuffersRD> rb, int size, R
 	rd->compute_list_bind_uniform_set(mip_list, mip_set, 0);
 	rd->compute_list_dispatch_threads(mip_list, size >> 1, size >> 1, 1);
 	rd->compute_list_end();
+	previous.gen_set = gen_set;
+	previous.mip_set = mip_set;
+	std::memcpy(previous.push_constants, pc, sizeof(pc));
 	return map;
 }
 

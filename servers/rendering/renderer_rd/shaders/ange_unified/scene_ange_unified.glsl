@@ -784,6 +784,11 @@ void main() {
 #include "../half_inc.glsl"
 #include "scene_ange_unified_inc.glsl"
 
+#if defined(MODE_WATER_EARLY_Z) && defined(WATER_EARLY_Z_ELIGIBLE) && !defined(UBERSHADER)
+#define WATER_EARLY_Z
+layout(early_fragment_tests) in;
+#endif
+
 #if defined(SHADOW_PASS) && !defined(MODE_DUAL_PARABOLOID) && !defined(MODE_RENDER_MATERIAL) && !defined(UBERSHADER) && !defined(ALPHA_SCISSOR_USED) && !defined(ALPHA_HASH_USED) && !defined(ALPHA_ANTIALIASING_EDGE_USED) && !defined(USE_OPAQUE_PREPASS) && !defined(FRAGMENT_DISCARD_USED) && !defined(FRAGMENT_DEPTH_USED)
 #define ANGE_SHADOW_DEPTH_ONLY
 #endif
@@ -1308,6 +1313,9 @@ void main() {
 	}
 #endif
 #elif defined(MODE_WATER_SUBPASS)
+#ifdef WATER_EARLY_Z
+	water_hit = water_opaque_hit_z(screen_uv, subpassLoad(water_depth_in).r);
+#else
 	{
 		// Quad-uniform Early-Z over tile-local subpass depth: discards fully occluded 2x2 quads
 		// before #CODE : FRAGMENT while preserving exact dFdx/dFdy for every partially visible quad.
@@ -1319,8 +1327,12 @@ void main() {
 		}
 		water_hit = water_opaque_hit_z(screen_uv, sub_z);
 	}
+#endif
 #else
 	if ((draw_call.uv_offset_or_receiver_slot & 3u) != 0u) {
+#ifdef WATER_EARLY_Z
+		water_opaque_z = texelFetch(sampler2D(water_opaque_depth, SAMPLER_NEAREST_CLAMP), ivec2(gl_FragCoord.xy), 0).r;
+#else
 		// Software quad-uniform Early-Z for SINGLE_LAYER_WATER (whose shoreline discard
 		// disables hardware Early-Z/LRZ on mobile TBDR GPUs). Gathering all four opaque depths
 		// of the 2x2 quad and testing against the quad-uniform maximum fragment depth guarantees
@@ -1341,6 +1353,7 @@ void main() {
 		// textureGather order: w=(0,0), z=(1,0), x=(0,1), y=(1,1)
 		vec2 wd_row = (wd_px.y & 1) == 0 ? wd_qz.wz : wd_qz.xy;
 		water_opaque_z = (wd_px.x & 1) == 0 ? wd_row.x : wd_row.y;
+#endif
 		water_hit = water_opaque_hit_z(screen_uv, water_opaque_z);
 	}
 #endif
@@ -2638,8 +2651,10 @@ void main() {
 	}
 	frag_color = vec4(final_rgb, float(out_color.a));
 #if defined(SINGLE_LAYER_WATER) && !defined(MODE_UNSHADED)
+#ifdef PREMUL_ALPHA_USED
 	// A dry edge must not occlude particles or become TAA history.
 	if (premul_alpha_highp <= 0.0) discard;
+#endif
 #ifndef MODE_WATER_SUBPASS
 	if (ange_fwd_feature(FWD_WATER_REFLECTION) && (draw_call.uv_offset_or_receiver_slot & 3u) != 0u && ange_unified.water_reflection_params.x > 0.5) {
 		// The snapshot and frag_color already share attachment exposure. Alpha

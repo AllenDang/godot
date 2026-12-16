@@ -63,6 +63,11 @@ struct WaterReflectionBuffers {
 	void prepare(Ref<RenderSceneBuffersRD> p_rb, Size2i p_size, int p_tier);
 };
 
+struct WaterCausticsCache {
+	RID gen_set, mip_set;
+	float push_constants[12] = {};
+};
+
 struct ScreenGIHistory {
 	uint64_t input_frame = 0;
 	Projection projection;
@@ -229,7 +234,7 @@ public:
 	};
 	bool supports_water_rt() const { return rt_supported; }
 	RID reflect_water(WaterReflectionBuffers &r, const ScreenGIHistory::CachedResources &cache, RID scene_color_full, RID lake_reflection, RID unified, RID geometry, RID voxel_params, const ScreenGITextures &screen, const WaterRayInputs &rt);
-	RID project_caustics(Ref<RenderSceneBuffersRD> rb, int size, RID detail, const Vector3 &sun, float time, Vector4 wind, RID normals, Vector2 sea_origin, Vector2 center);
+	RID project_caustics(Ref<RenderSceneBuffersRD> rb, WaterCausticsCache &previous, int size, RID detail, const Vector3 &sun, float time, Vector4 wind, RID normals, Vector2 sea_origin, Vector2 center);
 	RID project_water_profile(RID unified, const WaterNearSource &source, Vector2 eye, float time);
 	RID project_water_shafts(Ref<RenderSceneBuffersRD> rb, RID unified, RID lights, RID atlas,
 		RID shadow_sampler, RID caustics, const Projection &projection, const Transform3D &camera, float time, int frame, int tier);

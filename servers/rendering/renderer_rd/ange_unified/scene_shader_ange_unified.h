@@ -70,6 +70,10 @@ public:
 		SHADER_VERSION_WATER_PREPASS,
 		SHADER_VERSION_WATER_UNDERSIDE,
 		SHADER_VERSION_WATER_UNDERSIDE_SUBPASS,
+		SHADER_VERSION_WATER_EARLY_Z,
+		SHADER_VERSION_LIGHTMAP_WATER_EARLY_Z,
+		SHADER_VERSION_WATER_SUBPASS_EARLY_Z,
+		SHADER_VERSION_LIGHTMAP_WATER_SUBPASS_EARLY_Z,
 		SHADER_VERSION_MAX
 	};
 
@@ -100,6 +104,8 @@ public:
 		SHADER_GROUP_FOG_FP16_MULTIVIEW,
 		SHADER_GROUP_WATER_FP32,
 		SHADER_GROUP_WATER_FP16,
+		SHADER_GROUP_WATER_EARLY_Z_FP32,
+		SHADER_GROUP_WATER_EARLY_Z_FP16,
 	};
 
 	enum ForwardViewFeature : uint32_t {
@@ -300,6 +306,7 @@ public:
 		String code;
 
 		bool single_layer_water = false;
+		bool water_early_z = false;
 		DepthDraw depth_draw = DEPTH_DRAW_OPAQUE;
 		DepthTest depth_test = DEPTH_TEST_ENABLED;
 
@@ -370,6 +377,13 @@ public:
 
 		_FORCE_INLINE_ bool is_cutout_or_a2c() const {
 			return uses_alpha_clip || alpha_antialiasing_mode != ALPHA_ANTIALIASING_OFF;
+		}
+
+		_FORCE_INLINE_ ShaderVersion water_subpass_version(bool p_lightmap, bool p_early_z) const {
+			if (p_early_z && water_early_z) {
+				return p_lightmap ? SHADER_VERSION_LIGHTMAP_WATER_SUBPASS_EARLY_Z : SHADER_VERSION_WATER_SUBPASS_EARLY_Z;
+			}
+			return p_lightmap ? SHADER_VERSION_LIGHTMAP_WATER_SUBPASS : SHADER_VERSION_WATER_SUBPASS;
 		}
 
 		// Fix legacy ForwardMobile trap: alpha-clipped / alpha-to-coverage foliage cards

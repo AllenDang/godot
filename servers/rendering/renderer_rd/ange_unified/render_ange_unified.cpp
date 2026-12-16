@@ -171,6 +171,7 @@ void RenderAngeUnified::RenderBufferDataAngeUnified::free_data() {
 	last_resolved_depth = RID();
 	screen_history = ScreenGIHistory();
 	water_reflections = WaterReflectionBuffers();
+	water_caustics = WaterCausticsCache();
 	clear_cached_handles();
 	allocated_size = Size2i();
 	allocated_views = 0;
@@ -1940,7 +1941,7 @@ RenderAngeUnified::TileLightFeatures RenderAngeUnified::_build_unified_lighting_
 			const bool ocean = normals.is_valid();
 			if (!ocean) normals = textures->texture_rd_get_default(RendererRD::TextureStorage::DEFAULT_RD_TEXTURE_2D_ARRAY_NORMAL);
 			const Vector2 center(cam_xform.origin.x, cam_xform.origin.z);
-			current_water_caustics = hybrid_gi.project_caustics(rb, extent, water_textures.detail_atlas,
+			current_water_caustics = hybrid_gi.project_caustics(rb, p_rb_data->water_caustics, extent, water_textures.detail_atlas,
 					sun_dir_to_light, wave_time, ocean ? grid.wind : Vector4(), normals, grid.sea_origin, center);
 			if (p_time_water) RD::get_singleton()->capture_timestamp(SNAME("< Water caustics"));
 			auto &cp = active_ubo_cpu.water_caustic_params;
@@ -2330,6 +2331,7 @@ void RenderAngeUnified::_render_scene(RenderDataRD *p_render_data, const Color &
 	render_list[RENDER_LIST_ALPHA].sort_by_reverse_depth_and_priority();
 	auto &alpha_elements = render_list[RENDER_LIST_ALPHA].elements;
 	uint32_t water_count = 0;
+	bool has_early_water = false;
 	bool water_pyramid = false;
 	bool lake_found = false, lake_conflict = false;
 	float lake_y = 0.0f;
@@ -2343,6 +2345,7 @@ void RenderAngeUnified::_render_scene(RenderDataRD *p_render_data, const Color &
 		for (const auto *surface : alpha_elements) {
 			if (!surface->shader->single_layer_water) continue;
 			has_water = true;
+			has_early_water |= surface->shader->water_early_z;
 			if (surface->material->lake_ppr) {
 				const AABB local = RendererRD::MeshStorage::get_singleton()->mesh_surface_get_aabb(surface->surface);
 				const AABB bounds = surface->owner->transform.xform(local);
@@ -2549,6 +2552,22 @@ void RenderAngeUnified::_render_scene(RenderDataRD *p_render_data, const Color &
 	// HardwareDepth; sample their complete depth on the split pyramid path.
 	const bool fused_water_layout = water_count && !other_split && !flora_desktop_compute;
 	const bool water_input = fused_water_layout && !water_pyramid;
+	const bool copy_water_depth = water_pyramid && (use_flora_tile_vis || !render_list[RENDER_LIST_CUSTOM_FORWARD].elements.is_empty());
+	// GBufDepth stores gl_FragCoord.z, even if an opaque shader overrides DEPTH.
+	// The split pass has a 1e-5 margin, but the exact subpass comparison can
+	// reject two distinct R32F depths that tie in a D24 hardware depth test.
+	bool water_early_z = false;
+	bool water_subpass_early_z = false;
+	if (has_early_water && (water_input || water_pyramid)) {
+		const RD::DataFormat format = RD::get_singleton()->texture_get_format(rb->get_depth_texture()).format;
+		const bool float_depth = format == RD::DATA_FORMAT_D32_SFLOAT_S8_UINT || format == RD::DATA_FORMAT_D32_SFLOAT;
+		water_subpass_early_z = fused_water_layout && float_depth && !scene_state.has_custom_gbuffer_depth;
+		water_early_z = water_pyramid && (float_depth || format == RD::DATA_FORMAT_D24_UNORM_S8_UINT) &&
+				(copy_water_depth || (!scene_state.has_custom_gbuffer_depth && !ce_has_pre_transparent));
+		if (water_early_z || water_subpass_early_z) {
+			scene_shader.shader.enable_group(scene_shader.use_fp16 ? SceneShaderAngeUnified::SHADER_GROUP_WATER_EARLY_Z_FP16 : SceneShaderAngeUnified::SHADER_GROUP_WATER_EARLY_Z_FP32);
+		}
+	}
 	if (fused_water_layout || water_pyramid || (camera_in_water && water_count && !is_multiview)) {
 		scene_shader.shader.enable_group(scene_shader.use_fp16 ? SceneShaderAngeUnified::SHADER_GROUP_WATER_FP16 : SceneShaderAngeUnified::SHADER_GROUP_WATER_FP32);
 	}
@@ -2614,10 +2633,13 @@ void RenderAngeUnified::_render_scene(RenderDataRD *p_render_data, const Color &
 			if (water_count) {
 				auto water_params = params;
 				water_params.water_input = water_input;
+				water_params.water_early_z = water_early_z;
+				water_params.water_subpass_early_z = water_subpass_early_z;
 				water_params.water_quality = water_pyramid ? quality.resolved_water_tier() : 0;
 				water_params.water_depth_write = true;
 				if (water_pyramid || water_input) {
-					const RID shader = water_input ? alpha_elements[0]->shader->get_shader_variant(SceneShaderAngeUnified::SHADER_VERSION_WATER_SUBPASS, false) : scene_shader.default_shader_rd;
+					const auto *first = alpha_elements[0]->shader;
+					const RID shader = water_input ? first->get_shader_variant(first->water_subpass_version(false, water_subpass_early_z), false) : scene_shader.default_shader_rd;
 					RenderPassUsetKey key;
 					_build_base_render_pass_uset_key(key, shader, RENDER_LIST_ALPHA, p_render_data, false, radiance_texture, samplers, true, 0, false);
 					if (water_input) {
@@ -3069,7 +3091,7 @@ void RenderAngeUnified::_render_scene(RenderDataRD *p_render_data, const Color &
 		rd->texture_copy(rb->get_internal_texture(), water_scene_color_full, Vector3(), Vector3(),
 				Vector3(screen_size.x, screen_size.y, 1), 0, 0, 0, 0);
 		const RID saved_depth = rb_data->gbuf_depth[rb_data->curr_depth_ping];
-		if (use_flora_tile_vis || !render_list[RENDER_LIST_CUSTOM_FORWARD].elements.is_empty()) {
+		if (copy_water_depth) {
 			copy_effects->copy_to_fb_rect(rb->get_depth_texture(), FramebufferCacheRD::get_singleton()->get_cache(saved_depth),
 					Rect2i(Point2i(), screen_size), false, false, false, false, RID(), false, false, false, false, Rect2(), 1.f, false);
 		}
@@ -3915,6 +3937,7 @@ void RenderAngeUnified::_fill_render_list(RenderListType p_render_list, const Re
 		scene_state.used_opaque_stencil = false;
 		scene_state.has_dynamic_opaque_motion = false;
 		scene_state.has_depth_writing_alpha = false;
+		scene_state.has_custom_gbuffer_depth = false;
 	}
 	uint32_t lightmap_captures_used = 0;
 
@@ -4073,8 +4096,11 @@ void RenderAngeUnified::_fill_render_list(RenderListType p_render_list, const Re
 						render_list[RENDER_LIST_CUSTOM_FORWARD].add_element(surf);
 					} else {
 						rl->add_element(surf);
-						if (p_pass_mode == PASS_MODE_GBUFFER && !surf->shader->unshaded) {
-							gbuffer_model_mask |= surf->shader->gbuffer_model_mask;
+						if (p_pass_mode == PASS_MODE_GBUFFER) {
+							scene_state.has_custom_gbuffer_depth |= surf->shader->writes_depth;
+							if (!surf->shader->unshaded) {
+								gbuffer_model_mask |= surf->shader->gbuffer_model_mask;
+							}
 						}
 					}
 					if ((inst->flags_cache & INSTANCE_DATA_FLAGS_DYNAMIC) || (surf->shader && surf->shader->uses_camera_dependent_vertex())) {
@@ -4369,7 +4395,9 @@ void RenderAngeUnified::_render_list_template(RenderingDevice::DrawListID p_draw
 				} else if (p_params->water_prepass) {
 					pipeline_key.version = SceneShaderAngeUnified::SHADER_VERSION_WATER_PREPASS;
 				} else if (p_params->water_input) {
-					pipeline_key.version = element_info.uses_lightmap ? SceneShaderAngeUnified::SHADER_VERSION_LIGHTMAP_WATER_SUBPASS : SceneShaderAngeUnified::SHADER_VERSION_WATER_SUBPASS;
+					pipeline_key.version = shader->water_subpass_version(element_info.uses_lightmap, p_params->water_subpass_early_z);
+				} else if (p_params->water_early_z && shader->water_early_z) {
+					pipeline_key.version = element_info.uses_lightmap ? SceneShaderAngeUnified::SHADER_VERSION_LIGHTMAP_WATER_EARLY_Z : SceneShaderAngeUnified::SHADER_VERSION_WATER_EARLY_Z;
 				} else if (p_params->defer_opaque_fog) {
 					if (element_info.uses_lightmap) {
 						pipeline_key.version = p_params->view_count > 1 ? SceneShaderAngeUnified::SHADER_VERSION_LIGHTMAP_FOG_MASK_MULTIVIEW : SceneShaderAngeUnified::SHADER_VERSION_LIGHTMAP_FOG_MASK;
@@ -4454,7 +4482,7 @@ void RenderAngeUnified::_render_list_template(RenderingDevice::DrawListID p_draw
 				fused.framebuffer_format_id = p_params->fused_format;
 				fused.render_pass = p_params->fused_subpass;
 				if (p_params->water_depth_write) {
-					fused.version = element_info.uses_lightmap ? SceneShaderAngeUnified::SHADER_VERSION_LIGHTMAP_WATER_SUBPASS : SceneShaderAngeUnified::SHADER_VERSION_WATER_SUBPASS;
+					fused.version = shader->water_subpass_version(element_info.uses_lightmap, p_params->water_subpass_early_z);
 					fused.forward_features &= ~(SceneShaderAngeUnified::FWD_WATER_REFLECTION | SceneShaderAngeUnified::FWD_WATER_LAKE_PPR | SceneShaderAngeUnified::FWD_WATER_HIGH_REFL | SceneShaderAngeUnified::FWD_WATER_REFRACTION_CHROMA);
 				}
 				const uint32_t hash = fused.hash();

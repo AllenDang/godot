@@ -233,6 +233,7 @@ private:
 		RID last_resolved_depth;
 		ScreenGIHistory screen_history;
 		WaterReflectionBuffers water_reflections;
+		WaterCausticsCache water_caustics;
 		WaterBudgetView water_budget;
 		WaterBudgetGovernor draw_budget;
 
@@ -343,6 +344,8 @@ private:
 		bool allow_reflection_probes = true;
 		uint32_t water_quality = 0;
 		bool water_input = false;
+		bool water_early_z = false;
+		bool water_subpass_early_z = false;
 		bool water_prepass = false;
 		bool water_underside = false;
 		bool water_depth_write = false;
@@ -566,6 +569,7 @@ private:
 		bool used_opaque_stencil = false;
 		bool has_dynamic_opaque_motion = false;
 		bool has_depth_writing_alpha = false;
+		bool has_custom_gbuffer_depth = false;
 
 		struct ShadowPass {
 			uint32_t element_from = 0;
