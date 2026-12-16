@@ -76,7 +76,7 @@ struct alignas(16) AngeUnifiedParamsUBO {
 	float capsule_p1_strength[ANGE_MAX_CAPSULE_SHADOWS][4];
 	uint32_t capsule_and_zbin_counts[4]; // x=capsule_count, y=tile_cols, z=tile_rows, w=zbin_light_count
 
-	float zbin_depth_params[4]; // x=log_scale, y=log_bias, z=inv_tile_px, w=omni_count_packed
+	float zbin_depth_params[4]; // x=log_scale, y=log_bias, z=inv_tile_px, w=zbin_max_view_z
 
 	float gi_cascade_origin_inv_step[ANGE_GI_CASCADES][4];
 	float gi_cascade_scroll_offset[ANGE_GI_CASCADES][4]; // [0].xyz = voxel_valid/world_refl/disable_mask, [1].xyz = screen_gi_w/h/inv_w, [2].x = inv_h, .w = probe spacing

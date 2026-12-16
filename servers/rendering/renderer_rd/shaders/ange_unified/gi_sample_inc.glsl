@@ -162,20 +162,20 @@ bool ange_sample_gi_cascade(int cascade, vec3 world_pos, vec3 world_normal, bool
 // Reproject into the source raster. All channels use the same bilinear/depth
 // weights, with confidence falling continuously at disocclusions and screen edges.
 vec4 ange_sample_screen_gi_bilateral_clip(vec3 world_pos, vec4 clip, out vec4 bent, out float confidence) {
-	vec4 neutral = vec4(0.0, 0.0, 0.0, 1.0);
+	hvec4 neutral = hvec4(0.0, 0.0, 0.0, 1.0);
 	bent = vec4(0.0, 1.0, 0.0, 1.0);
 	confidence = 0.0;
 	if (!ange_screen_gi_enabled()) {
-		return neutral;
+		return vec4(neutral);
 	}
 	float expected = (ange_unified.prev_camera_origin_ortho.w > 0.5) ? dot(ange_unified.prev_view_depth_row, vec4(world_pos, 1.0)) : clip.w;
 	if (clip.w <= 0.0 || expected <= 0.0 || clip.z < 0.0 || clip.z > clip.w) {
-		return neutral;
+		return vec4(neutral);
 	}
 	vec2 uv = clip.xy / clip.w * 0.5 + 0.5;
 	vec2 edge = min(uv, 1.0 - uv);
 	if (min(edge.x, edge.y) <= 0.0) {
-		return neutral;
+		return vec4(neutral);
 	}
 	vec2 fsize = ange_unified.gi_cascade_scroll_offset[1].xy;
 	vec2 inv_fsize = vec2(ange_unified.gi_cascade_scroll_offset[1].z, ange_unified.gi_cascade_scroll_offset[2].x);
@@ -197,56 +197,57 @@ vec4 ange_sample_screen_gi_bilateral_clip(vec3 world_pos, vec4 clip, out vec4 be
 	// equal 1.0 and total == 1.0, so hardware bilinear filtering is mathematically exact
 	// (2 textureLod fetches instead of 8 texelFetch + manual weighted sum).
 	if (all(lessThanEqual(dz_abs, vec4(0.01 * expected)))) {
-		vec4 sig = textureLod(sampler2D(gi_screen_short_range, SAMPLER_LINEAR_CLAMP), uv, 0.0);
-		vec4 gi_val = ao_only ? vec4(0.0, 0.0, 0.0, sig.r) : sig;
+		hvec4 sig = hvec4(textureLod(sampler2D(gi_screen_short_range, SAMPLER_LINEAR_CLAMP), uv, 0.0));
+		hvec4 gi_val = ao_only ? hvec4(0.0, 0.0, 0.0, sig.r) : sig;
 		if (need_screen_bent) {
-			vec4 bn_val = textureLod(sampler2D(gi_screen_bent_normal, SAMPLER_LINEAR_CLAMP), uv, 0.0);
-			bn_val.xyz = bn_val.xyz * 2.0 - 1.0;
-			float blen2 = dot(bn_val.xyz, bn_val.xyz);
+			hvec4 bn_val = hvec4(textureLod(sampler2D(gi_screen_bent_normal, SAMPLER_LINEAR_CLAMP), uv, 0.0));
+			bn_val.xyz = bn_val.xyz * half(2.0) - half(1.0);
+			float blen2 = dot(vec3(bn_val.xyz), vec3(bn_val.xyz));
 			if (blen2 < 1e-10) {
-				return neutral;
+				return vec4(neutral);
 			}
 			confidence = edge_conf;
-			bent = vec4(bn_val.xyz * inversesqrt(blen2), mix(1.0, bn_val.w, confidence));
+			bent = vec4(vec3(bn_val.xyz) * inversesqrt(blen2), mix(1.0, float(bn_val.w), confidence));
 		} else {
 			confidence = edge_conf;
 		}
-		return mix(neutral, gi_val, confidence);
+		return vec4(mix(neutral, gi_val, half(confidence)));
 	}
 
 	vec2 f = fract(pos);
-	vec4 weights = vec4(1.0 - f.x, f.x, 1.0 - f.x, f.x) * vec4(vec2(1.0 - f.y), vec2(f.y));
-	weights *= 1.0 - smoothstep(vec4(0.01), vec4(0.04), dz_abs * inv_exp);
-	float total = ((weights.x + weights.y) + weights.z) + weights.w;
-	if (total < 1e-5) {
-		return neutral;
+	hvec4 weights = hvec4(1.0 - f.x, f.x, 1.0 - f.x, f.x) * hvec4(vec2(1.0 - f.y), vec2(f.y));
+	weights *= hvec4(1.0 - smoothstep(vec4(0.01), vec4(0.04), dz_abs * inv_exp));
+	half total = ((weights.x + weights.y) + weights.z) + weights.w;
+	if (float(total) < 1e-5) {
+		return vec4(neutral);
 	}
-	vec4 gi_sum = vec4(0.0), bent_sum = vec4(0.0);
+	hvec4 gi_sum = hvec4(0.0), bent_sum = hvec4(0.0);
 #ifdef GL_EXT_control_flow_attributes
 	[[unroll]]
 #endif
 	for (int tap = 0; tap < 4; tap++) {
-		float w = weights[tap];
-		if (w > 0.0) {
+		half w = weights[tap];
+		if (w > half(0.0)) {
 			ivec2 q = clamp(base + ivec2(tap & 1, tap >> 1), ivec2(0), size - 1);
-			vec4 signal = texelFetch(sampler2D(gi_screen_short_range, SAMPLER_NEAREST_CLAMP), q, 0);
-			gi_sum += (ao_only ? vec4(0.0, 0.0, 0.0, signal.r) : signal) * w;
+			hvec4 signal = hvec4(texelFetch(sampler2D(gi_screen_short_range, SAMPLER_NEAREST_CLAMP), q, 0));
+			gi_sum += (ao_only ? hvec4(0.0, 0.0, 0.0, signal.r) : signal) * w;
 			if (need_screen_bent) {
-				bent_sum += texelFetch(sampler2D(gi_screen_bent_normal, SAMPLER_NEAREST_CLAMP), q, 0) * w;
+				bent_sum += hvec4(texelFetch(sampler2D(gi_screen_bent_normal, SAMPLER_NEAREST_CLAMP), q, 0)) * w;
 			}
 		}
 	}
-	vec3 bent_dir = bent_sum.xyz * 2.0 - vec3(total);
-	float blen2 = need_screen_bent ? dot(bent_dir, bent_dir) : 1.0;
+	hvec3 bent_dir = bent_sum.xyz * half(2.0) - hvec3(total);
+	// Keep normalization in FP32: 1e-10 underflows in half and 1 / total can exceed 65504.
+	float blen2 = need_screen_bent ? dot(vec3(bent_dir), vec3(bent_dir)) : 1.0;
 	if (need_screen_bent && blen2 < 1e-10) {
-		return neutral;
+		return vec4(neutral);
 	}
-	float inv_total = 1.0 / total;
-	confidence = smoothstep(0.0, 0.5, total) * edge_conf;
+	float inv_total = 1.0 / float(total);
+	confidence = smoothstep(0.0, 0.5, float(total)) * edge_conf;
 	if (need_screen_bent) {
-		bent = vec4(bent_dir * inversesqrt(blen2), mix(1.0, bent_sum.w * inv_total, confidence));
+		bent = vec4(vec3(bent_dir) * inversesqrt(blen2), mix(1.0, float(bent_sum.w) * inv_total, confidence));
 	}
-	return mix(neutral, gi_sum * inv_total, confidence);
+	return mix(vec4(neutral), vec4(gi_sum) * inv_total, confidence);
 }
 
 vec4 ange_sample_screen_gi_bilateral(vec3 world_pos, out vec4 bent, out float confidence) {

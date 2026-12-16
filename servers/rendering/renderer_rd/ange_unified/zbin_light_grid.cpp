@@ -31,8 +31,10 @@
 #include "zbin_light_grid.h"
 
 #include "core/templates/sort_array.h"
+#include "servers/rendering/renderer_scene_render.h"
 #include "servers/rendering/rendering_device.h"
 
+#include <cfloat>
 #include <cstring>
 
 namespace RendererSceneRenderImplementation {
@@ -42,6 +44,192 @@ namespace RendererSceneRenderImplementation {
 //   [128 .. 255]             : z_bins[64] * 2 uint32 (min_slot, max_slot inclusive; min > max means empty)
 //   [256 .. 256 + tiles*4-1] : tile_masks[tile_idx * 4 + word]
 static constexpr uint32_t ZBIN_HEADER_UINTS = 256;
+
+namespace {
+
+// Mara & McGuire, JCGT 2013. In the (axis, positive depth) section, each
+// extremum is either a tangent point or an end of the near-plane chord.
+// Use doubles for the nearly cancelling products when a tangent grazes the eye.
+static void project_clipped_sphere_axis(float p_c, float p_vz, float p_r, float p_z_near, float p_proj_scale, float &r_ndc_min, float &r_ndc_max) {
+	const double c = p_c;
+	const double z = p_vz;
+	const double r = p_r;
+	const double d2 = c * c + z * z;
+	const double tangent = Math::sqrt(MAX(0.0, d2 - r * r));
+	const double dz = z - p_z_near;
+	const double chord = Math::sqrt(MAX(0.0, r * r - dz * dz));
+	auto project_limit = [&](double p_sign) {
+		const double ray_z = z * tangent - p_sign * c * r;
+		if (tangent * ray_z > p_z_near * d2) {
+			return float(p_proj_scale * (c * tangent + p_sign * z * r) / ray_z);
+		}
+		return float(p_proj_scale * (c + p_sign * chord) / p_z_near);
+	};
+	r_ndc_min = project_limit(-1.0);
+	r_ndc_max = project_limit(1.0);
+}
+
+struct GridView {
+	Transform3D to_eye;
+	Vector2 scale;
+	Vector2 offset;
+	Vector2 half_size;
+	Vector2 ray_origin;
+	Vector2 ray_step;
+	float z_near;
+	bool is_ortho;
+
+	void setup(const Projection &p_proj, const Size2i &p_size, float p_near, bool p_multiview) {
+		half_size = Vector2(p_size) * 0.5f;
+		is_ortho = p_proj.is_orthogonal();
+		z_near = p_near;
+		// Factor the corrected projection into eye-space axes and NDC scale/offset.
+		// For a single view, w = -z, offset = -column[2].xy and the Y axis
+		// already points down. Stereo projections also contain the eye transform.
+		const Vector3 forward(p_proj[0][3], p_proj[1][3], p_proj[2][3]);
+		if (!is_ortho) {
+			to_eye.basis.rows[2] = -forward;
+			to_eye.origin.z = -p_proj[3][3];
+			if (p_multiview) {
+				// Reversed-Z near plane is at clip z = w, in the individual eye.
+				const Projection inv = p_proj.inverse();
+				z_near = 1.0f / (inv[2].w + inv[3].w);
+			}
+		}
+		for (int i = 0; i < 2; i++) {
+			const Vector3 row(p_proj[0][i], p_proj[1][i], p_proj[2][i]);
+			offset[i] = is_ortho ? p_proj[3][i] : row.dot(forward);
+			const Vector3 axis = row - forward * offset[i];
+			scale[i] = axis.length();
+			to_eye.basis.rows[i] = axis / scale[i];
+			to_eye.origin[i] = is_ortho ? 0.0f : (p_proj[3][i] - offset[i] * p_proj[3][3]) / scale[i];
+		}
+		ray_origin = (Vector2(-1, -1) - offset) / scale;
+		ray_step = Vector2(ANGE_ZBIN_TILE_SIZE, ANGE_ZBIN_TILE_SIZE) / (half_size * scale);
+	}
+
+	bool clip_cone(const ZBinLightGrid::LightEntry &p_light, Vector2 &r_min, Vector2 &r_max) const {
+		const Vector3 apex = to_eye.xform(p_light.cone_apex);
+		const Vector3 dir = to_eye.basis.xform(p_light.cone_dir);
+		const Vector3 u = dir.get_any_perpendicular();
+		const Vector3 v = dir.cross(u);
+		const Vector3 base = apex + dir * p_light.cone_range;
+		const float rim = p_light.cone_range * p_light.cone_tan * 1.0823922f; // sec(pi / 8)
+		constexpr float h = 0.70710678f;
+		static constexpr Vector2 octagon[8] = {
+			{ 1, 0 }, { h, h }, { 0, 1 }, { -h, h }, { -1, 0 }, { -h, -h }, { 0, -1 }, { h, -h }
+		};
+		Vector3 points[9];
+		points[0] = apex;
+		for (int i = 0; i < 8; i++) {
+			points[i + 1] = base + (u * octagon[i].x + v * octagon[i].y) * rim;
+		}
+
+		Vector2 lo(FLT_MAX, FLT_MAX);
+		Vector2 hi(-FLT_MAX, -FLT_MAX);
+		auto include = [&](const Vector3 &p_point) {
+			const Vector2 ndc = Vector2(p_point.x, p_point.y) * scale / (is_ortho ? 1.0f : -p_point.z) + offset;
+			lo = lo.min(ndc);
+			hi = hi.max(ndc);
+		};
+		auto clip_edge = [&](const Vector3 &p_a, const Vector3 &p_b) {
+			if ((-p_a.z >= z_near) != (-p_b.z >= z_near)) {
+				Vector3 crossing = p_a.lerp(p_b, (p_a.z + z_near) / (p_a.z - p_b.z));
+				crossing.z = -z_near;
+				include(crossing);
+			}
+		};
+		for (const Vector3 &point : points) {
+			if (-point.z >= z_near) {
+				include(point);
+			}
+		}
+		for (int i = 1; i <= 8; i++) {
+			clip_edge(apex, points[i]);
+			clip_edge(points[i], points[i % 8 + 1]);
+		}
+		if (lo.x > hi.x) {
+			return false;
+		}
+		const Vector2 guard(1e-3f, 1e-3f);
+		r_min = r_min.max(lo - guard);
+		r_max = r_max.min(hi + guard);
+		return true;
+	}
+
+	Rect2i get_tiles(const ZBinLightGrid::LightEntry &p_light) const {
+		const Vector3 center = to_eye.xform(p_light.view_pos);
+		const float vz = -center.z;
+		const float radius = p_light.radius;
+		if (vz + radius < z_near) {
+			return Rect2i();
+		}
+		Vector2 lo(-1, -1);
+		Vector2 hi(1, 1);
+		if (is_ortho) {
+			const float dz = MAX(0.0f, z_near - vz);
+			const float extent = Math::sqrt(MAX(0.0f, radius * radius - dz * dz));
+			const Vector2 xy(center.x, center.y);
+			lo = (xy - Vector2(extent, extent)) * scale + offset;
+			hi = (xy + Vector2(extent, extent)) * scale + offset;
+		} else if (center.length_squared() > radius * radius) {
+			for (int i = 0; i < 2; i++) {
+				float axis_min, axis_max;
+				project_clipped_sphere_axis(center[i], vz, radius, z_near, scale[i], axis_min, axis_max);
+				lo[i] = axis_min + offset[i];
+				hi[i] = axis_max + offset[i];
+			}
+		}
+		if (p_light.cone_range > 0.0f && p_light.cone_cos > 0.21f && !clip_cone(p_light, lo, hi)) {
+			return Rect2i();
+		}
+		const Vector2 guard(1e-5f, 1e-5f);
+		const Vector2 px_min = (lo - guard) * half_size + half_size;
+		const Vector2 px_max = (hi + guard) * half_size + half_size;
+		const Vector2 size = half_size * 2.0f;
+		if (lo.x > hi.x || lo.y > hi.y || px_max.x < 0 || px_min.x >= size.x || px_max.y < 0 || px_min.y >= size.y) {
+			return Rect2i();
+		}
+		// Clamp before integer conversion, even for very large near-plane chords.
+		const Vector2i first = Vector2i(px_min.max(Vector2())) / int(ANGE_ZBIN_TILE_SIZE);
+		const Vector2i last = Vector2i(px_max.min(size - Vector2(1, 1))) / int(ANGE_ZBIN_TILE_SIZE);
+		return Rect2i(first, last - first + Vector2i(1, 1));
+	}
+};
+
+// Work with the unnormalized corner ray (rx, ry, -1). A center outside both
+// slabs can still be closest to a face. Reject only if the residual at the
+// closest ray point points outward across BOTH incident faces, so its plane
+// separates the sphere from the entire tile, including for centers behind us.
+static _FORCE_INLINE_ bool misses_corner(const Vector3 &p_center, double p_dist2_minus_r2, float p_rx0, float p_rx1, float p_ry0, float p_ry1) {
+	const float z = MAX(0.0f, float(-p_center.z));
+	const bool left = p_center.x < p_rx0 * z;
+	const bool top = p_center.y < p_ry0 * z;
+	if ((!left && p_center.x <= p_rx1 * z) || (!top && p_center.y <= p_ry1 * z)) {
+		return false;
+	}
+	const double rx = left ? p_rx0 : p_rx1;
+	const double ry = top ? p_ry0 : p_ry1;
+	const double ray2 = rx * rx + ry * ry + 1.0;
+	const double dot = MAX(0.0, p_center.x * rx + p_center.y * ry - p_center.z);
+	if (p_dist2_minus_r2 * ray2 <= dot * dot) {
+		return false;
+	}
+	const double dx = p_center.x * ray2 - rx * dot;
+	const double dy = p_center.y * ray2 - ry * dot;
+	return (left ? dx <= 0.0 : dx >= 0.0) && (top ? dy <= 0.0 : dy >= 0.0);
+}
+
+struct VisibleLight {
+	const ZBinLightGrid::LightEntry *light;
+	Rect2i tiles[RendererSceneRender::MAX_RENDER_VIEWS];
+
+	bool operator<(const VisibleLight &p_other) const {
+		return *light < *p_other.light;
+	}
+};
+
+} // namespace
 
 void ZBinLightGrid::initialize() {
 	if (storage_buffer.is_valid()) {
@@ -54,7 +242,6 @@ void ZBinLightGrid::initialize() {
 	zero.resize(ZBIN_HEADER_UINTS * sizeof(uint32_t));
 	memset(zero.ptrw(), 0, zero.size());
 	RD::get_singleton()->buffer_update(storage_buffer, 0, zero.size(), zero.ptr());
-	last_empty = false;
 	gpu_full_upload_needed = true;
 }
 
@@ -63,7 +250,6 @@ void ZBinLightGrid::free() {
 		RD::get_singleton()->free_rid(storage_buffer);
 		storage_buffer = RID();
 		allocated_bytes = 0;
-		last_empty = false;
 		gpu_full_upload_needed = true;
 		prev_tile_cols = 0;
 		prev_tile_rows = 0;
@@ -74,8 +260,8 @@ void ZBinLightGrid::free() {
 
 void ZBinLightGrid::build(
 		const Size2i &p_internal_size,
-		const Projection &p_projection,
-		const Transform3D &p_view_transform,
+		const Projection *p_projections,
+		uint32_t p_view_count,
 		float p_z_near,
 		float p_z_far,
 		const LightEntry *p_lights,
@@ -94,47 +280,67 @@ void ZBinLightGrid::build(
 	const uint32_t required_uints = ZBIN_HEADER_UINTS + total_tiles * ANGE_ZBIN_WORDS_PER_TILE;
 	const uint32_t required_bytes = required_uints * sizeof(uint32_t);
 
+	r_ubo.capsule_and_zbin_counts[1] = tile_cols;
+	r_ubo.capsule_and_zbin_counts[2] = tile_rows;
+	r_ubo.zbin_depth_params[2] = 1.0f / float(ANGE_ZBIN_TILE_SIZE);
+
+	GridView views[RendererSceneRender::MAX_RENDER_VIEWS];
+	for (uint32_t v = 0; v < p_view_count; v++) {
+		views[v].setup(p_projections[v], Size2i(width, height), p_z_near, p_view_count > 1);
+	}
+
+	VisibleLight visible[ANGE_ZBIN_MAX_LIGHTS];
+	uint32_t active_count = 0;
+	float min_visible_z = p_z_far;
+	float max_visible_z = p_z_near;
+	for (uint32_t i = 0; i < p_light_count && active_count < ANGE_ZBIN_MAX_LIGHTS; i++) {
+		const LightEntry &light = p_lights[i];
+		if (light.max_view_z < p_z_near || light.min_view_z > p_z_far) {
+			continue;
+		}
+		VisibleLight &item = visible[active_count];
+		bool on_screen = false;
+		for (uint32_t v = 0; v < p_view_count; v++) {
+			item.tiles[v] = views[v].get_tiles(light);
+			on_screen |= item.tiles[v].has_area();
+		}
+		if (!on_screen) {
+			continue;
+		}
+		item.light = &light;
+		active_count++;
+		min_visible_z = MIN(min_visible_z, light.min_view_z);
+		max_visible_z = MAX(max_visible_z, light.max_view_z);
+	}
+	r_ubo.capsule_and_zbin_counts[3] = active_count;
+	if (active_count == 0) {
+		// The shader gates all grid reads on the count. Preserve the dirty rows
+		// so the next nonempty frame clears the last uploaded tile masks.
+		r_ubo.zbin_depth_params[0] = 0.0f;
+		r_ubo.zbin_depth_params[1] = 0.0f;
+		r_ubo.zbin_depth_params[3] = 0.0f;
+		return;
+	}
+
+	const float zbin_near = MAX(MAX(p_z_near, 1e-6f), min_visible_z * 0.99f);
+	const float zbin_far = MAX(zbin_near + 0.5f, MIN(p_z_far, max_visible_z * 1.01f + 0.05f));
+	// Inset both endpoints by a fraction of a slice. CPU and GPU log2/FMA
+	// rounding must not turn a camera-clipped endpoint into slice -1 or 64.
+	const float log_near = Math::log2(zbin_near);
+	const float log_range = MAX(Math::log2(zbin_far / zbin_near), 1e-4f);
+	const float guard = 8.0f * FLT_EPSILON * (1.0f + Math::abs(log_near)) * ANGE_ZBIN_SLICE_COUNT / log_range;
+	const float log_scale = (float(ANGE_ZBIN_SLICE_COUNT) - 2.0f * guard) / log_range;
+	const float log_bias = guard - log_near * log_scale;
+	r_ubo.zbin_depth_params[0] = log_scale;
+	r_ubo.zbin_depth_params[1] = log_bias;
+	r_ubo.zbin_depth_params[3] = zbin_far;
+
 	if (required_bytes > allocated_bytes) {
 		RD::get_singleton()->free_rid(storage_buffer);
 		allocated_bytes = Math::next_power_of_2(required_bytes);
 		storage_buffer = RD::get_singleton()->storage_buffer_create(allocated_bytes);
-		last_empty = false;
 		gpu_full_upload_needed = true;
 	}
-
-	const float z_near = MAX(p_z_near, 0.05f);
-	const float z_far = MAX(p_z_far, z_near + 1.0f);
-	const float log_ratio = Math::log2(z_far / z_near);
-	const float log_scale = float(ANGE_ZBIN_SLICE_COUNT) / MAX(log_ratio, 1e-4f);
-	const float log_bias = -Math::log2(z_near) * log_scale;
-
-	r_ubo.capsule_and_zbin_counts[1] = tile_cols;
-	r_ubo.capsule_and_zbin_counts[2] = tile_rows;
-	r_ubo.zbin_depth_params[0] = log_scale;
-	r_ubo.zbin_depth_params[1] = log_bias;
-	r_ubo.zbin_depth_params[2] = 1.0f / float(ANGE_ZBIN_TILE_SIZE);
-
-	const uint32_t active_count = MIN(p_light_count, ANGE_ZBIN_MAX_LIGHTS);
-	r_ubo.capsule_and_zbin_counts[3] = active_count;
-	r_ubo.zbin_depth_params[3] = float(active_count);
-
-	if (active_count == 0) {
-		if (!last_empty) {
-			if (cpu_staging.size() < ZBIN_HEADER_UINTS) {
-				cpu_staging.resize(ZBIN_HEADER_UINTS);
-			}
-			uint32_t *hdr = cpu_staging.ptr();
-			memset(hdr, 0, ZBIN_HEADER_UINTS * sizeof(uint32_t));
-			for (uint32_t b = 0; b < ANGE_ZBIN_SLICE_COUNT; b++) {
-				hdr[128 + b * 2 + 0] = ANGE_ZBIN_MAX_LIGHTS;
-				hdr[128 + b * 2 + 1] = 0u;
-			}
-			RD::get_singleton()->buffer_update(storage_buffer, 0, ZBIN_HEADER_UINTS * sizeof(uint32_t), hdr);
-			last_empty = true;
-		}
-		return;
-	}
-	last_empty = false;
 
 	const bool layout_changed = (cpu_staging.size() < required_uints) || (tile_cols != prev_tile_cols) || (tile_rows != prev_tile_rows);
 	if (cpu_staging.size() < required_uints) {
@@ -170,31 +376,16 @@ void ZBinLightGrid::build(
 		buf[128 + b * 2 + 1] = 0u;
 	}
 
-	scratch_lights.resize(active_count);
-	for (uint32_t i = 0; i < active_count; i++) {
-		scratch_lights[i] = p_lights[i];
-	}
-	SortArray<LightEntry> sorter;
-	sorter.sort(scratch_lights.ptr(), active_count);
-
-	const bool is_ortho = p_projection.is_orthogonal();
-	const float proj_x = std::abs(p_projection.columns[0][0]);
-	const float proj_y = std::abs(p_projection.columns[1][1]);
-	const float half_w = 0.5f * float(width);
-	const float half_h = 0.5f * float(height);
-
+	SortArray<VisibleLight> sorter;
+	sorter.sort(visible, active_count);
 	for (uint32_t slot = 0; slot < active_count; slot++) {
-		const LightEntry &le = scratch_lights[slot];
+		const LightEntry &le = *visible[slot].light;
 		buf[slot] = le.packed_type_and_index;
 
-		const float min_z = MAX(le.min_view_z, z_near);
-		const float max_z = MIN(le.max_view_z, z_far);
-		if (max_z < z_near || min_z > z_far) {
-			continue;
-		}
-
-		const int b0 = CLAMP(int(Math::floor(Math::log2(min_z) * log_scale + log_bias)), 0, int(ANGE_ZBIN_SLICE_COUNT - 1));
-		const int b1 = CLAMP(int(Math::floor(Math::log2(MAX(max_z, z_near)) * log_scale + log_bias)), 0, int(ANGE_ZBIN_SLICE_COUNT - 1));
+		const float min_z = MAX(le.min_view_z, zbin_near);
+		const float max_z = MAX(min_z, MIN(le.max_view_z, zbin_far));
+		const int b0 = CLAMP(int(Math::floor(Math::log2(min_z) * log_scale + log_bias - guard)), 0, int(ANGE_ZBIN_SLICE_COUNT - 1));
+		const int b1 = CLAMP(int(Math::floor(Math::log2(max_z) * log_scale + log_bias + guard)), 0, int(ANGE_ZBIN_SLICE_COUNT - 1));
 		for (int b = b0; b <= b1; b++) {
 			uint32_t &cur_min = buf[128 + b * 2 + 0];
 			uint32_t &cur_max = buf[128 + b * 2 + 1];
@@ -207,41 +398,32 @@ void ZBinLightGrid::build(
 			}
 		}
 
-		// Project bounding sphere to conservative 2D screen tile rect.
-		int tx0 = 0;
-		int ty0 = 0;
-		int tx1 = int(tile_cols) - 1;
-		int ty1 = int(tile_rows) - 1;
-
-		const float vz = -le.view_pos.z; // View space looks along -Z.
-		if (!is_ortho && vz > le.radius + z_near) {
-			const float inv_d = 1.0f / Math::sqrt(MAX(vz * vz - le.radius * le.radius, 1e-4f));
-			const float rad_ndc_x = le.radius * proj_x * inv_d;
-			const float rad_ndc_y = le.radius * proj_y * inv_d;
-			const float cx_ndc = (le.view_pos.x * proj_x) / vz;
-			const float cy_ndc = -(le.view_pos.y * proj_y) / vz; // Y-down in framebuffer pixels
-
-			const float px_min = (cx_ndc - rad_ndc_x) * half_w + half_w;
-			const float px_max = (cx_ndc + rad_ndc_x) * half_w + half_w;
-			const float py_min = (cy_ndc - rad_ndc_y) * half_h + half_h;
-			const float py_max = (cy_ndc + rad_ndc_y) * half_h + half_h;
-
-			tx0 = CLAMP(int(Math::floor(px_min / float(ANGE_ZBIN_TILE_SIZE))), 0, int(tile_cols) - 1);
-			tx1 = CLAMP(int(Math::floor(px_max / float(ANGE_ZBIN_TILE_SIZE))), 0, int(tile_cols) - 1);
-			ty0 = CLAMP(int(Math::floor(py_min / float(ANGE_ZBIN_TILE_SIZE))), 0, int(tile_rows) - 1);
-			ty1 = CLAMP(int(Math::floor(py_max / float(ANGE_ZBIN_TILE_SIZE))), 0, int(tile_rows) - 1);
-		}
-
 		const uint32_t word = slot >> 5u;
 		const uint32_t bit = 1u << (slot & 31u);
-		if (ty0 <= ty1 && tx0 <= tx1) {
-			dirty_row_min = MIN(dirty_row_min, uint32_t(ty0));
-			dirty_row_max = MAX(dirty_row_max, uint32_t(ty1));
-		}
-		for (int ty = ty0; ty <= ty1; ty++) {
-			uint32_t *row_ptr = buf + ZBIN_HEADER_UINTS + uint32_t(ty) * tile_cols * ANGE_ZBIN_WORDS_PER_TILE;
-			for (int tx = tx0; tx <= tx1; tx++) {
-				row_ptr[uint32_t(tx) * ANGE_ZBIN_WORDS_PER_TILE + word] |= bit;
+		const double safe_radius = le.radius * 1.005 + 1e-3;
+		// Both eyes share one SSBO. OR the independently culled tile sets.
+		for (uint32_t v = 0; v < p_view_count; v++) {
+			const GridView &view = views[v];
+			const Rect2i &tiles = visible[slot].tiles[v];
+			if (!tiles.has_area()) {
+				continue;
+			}
+			const Vector2i end = tiles.get_end();
+			dirty_row_min = MIN(dirty_row_min, uint32_t(tiles.position.y));
+			dirty_row_max = MAX(dirty_row_max, uint32_t(end.y - 1));
+			const Vector3 center = view.to_eye.xform(le.view_pos);
+			const double dist2_minus_r2 = double(center.x) * center.x + double(center.y) * center.y + double(center.z) * center.z - safe_radius * safe_radius;
+			const bool test_corners = !view.is_ortho && dist2_minus_r2 > 0.0;
+			for (int ty = tiles.position.y; ty < end.y; ty++) {
+				uint32_t *row = buf + ZBIN_HEADER_UINTS + uint32_t(ty) * tile_cols * ANGE_ZBIN_WORDS_PER_TILE;
+				const float ry = view.ray_origin.y + ty * view.ray_step.y;
+				for (int tx = tiles.position.x; tx < end.x; tx++) {
+					const float rx = view.ray_origin.x + tx * view.ray_step.x;
+					if (test_corners && misses_corner(center, dist2_minus_r2, rx, rx + view.ray_step.x, ry, ry + view.ray_step.y)) {
+						continue;
+					}
+					row[uint32_t(tx) * ANGE_ZBIN_WORDS_PER_TILE + word] |= bit;
+				}
 			}
 		}
 	}

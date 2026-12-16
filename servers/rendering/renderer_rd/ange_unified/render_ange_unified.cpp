@@ -1660,17 +1660,61 @@ RenderAngeUnified::TileLightFeatures RenderAngeUnified::_build_unified_lighting_
 		Transform3D lxform = light_storage->light_instance_get_base_transform(li);
 		Vector3 vpos = view_inv_xform.xform(lxform.origin);
 		float rad = MAX(0.05f, light_storage->light_get_param(base, RSE::LIGHT_PARAM_RANGE) + extra_rad);
-		float vz = -vpos.z;
-		if (vz + rad < p_render_data->scene_data->z_near || vz - rad > p_render_data->scene_data->z_far) {
-			continue;
-		}
+		const float vz = -vpos.z;
+		const float z_near = p_render_data->scene_data->z_near;
+		const float z_far = p_render_data->scene_data->z_far;
+		const float min_depth = MIN(0.01f, z_near);
 
 		ZBinLightGrid::LightEntry entry;
 		entry.packed_type_and_index = (type_code << 30u) | (buf_idx & 0x3FFFFFFFu);
 		entry.view_pos = vpos;
 		entry.radius = rad;
-		entry.min_view_z = MAX(0.01f, vz - rad);
+		entry.min_view_z = MAX(min_depth, vz - rad);
 		entry.max_view_z = vz + rad;
+		if (ltype == RSE::LIGHT_SPOT) {
+			const Vector3 dir = view_inv_xform.basis.xform(lxform.basis.xform(Vector3(0, 0, -1))).normalized();
+			const float angle = light_storage->light_get_param(base, RSE::LIGHT_PARAM_SPOT_ANGLE);
+			const float spot_deg = CLAMP(angle, 0.0f, 89.5f);
+			const float theta = Math::deg_to_rad(spot_deg);
+			const float cos_t = Math::cos(theta);
+			const float sin_t = Math::sin(theta);
+			entry.cone_apex = vpos;
+			entry.cone_dir = dir;
+			entry.cone_range = rad;
+			// At large view coordinates, rounding the shifted sphere center alone
+			// can exceed a millimeter. Keep at least a few ULPs of headroom.
+			const float margin = MAX(1e-3f, 4.0f * std::numeric_limits<float>::epsilon() * (float(vpos.length()) + rad));
+
+			// LightStorage passes angles up to 180 degrees through to the shader.
+			// Keep the range sphere for sectors wider than the supported cone.
+			if (angle == spot_deg && !dir.is_zero_approx()) {
+				entry.cone_cos = cos_t;
+				entry.cone_tan = sin_t / MAX(cos_t, 1e-4f);
+				const bool wide = cos_t < 0.70710678f;
+				const float d = wide ? rad * cos_t : rad / (2.0f * cos_t);
+				const Vector3 sphere_center = vpos + dir * d;
+				const float sphere_r = wide ? rad * sin_t : d;
+
+				// Support of the finite spherical sector along both view-depth axes.
+				const float cos_a = CLAMP(float(-dir.z), -1.0f, 1.0f);
+				const float alpha = Math::acos(cos_a);
+				const float beta = float(Math::PI) - alpha;
+				const float cone_max_vz = vz + (alpha <= theta ? rad : MAX(0.0f, rad * Math::cos(alpha - theta)));
+				const float cone_min_vz = vz - (beta <= theta ? rad : MAX(0.0f, rad * Math::cos(beta - theta)));
+				const float sphere_vz = -sphere_center.z;
+				entry.min_view_z = MAX(min_depth, MAX(cone_min_vz, sphere_vz - sphere_r) - margin);
+				entry.max_view_z = MIN(cone_max_vz, sphere_vz + sphere_r) + margin;
+				entry.view_pos = sphere_center;
+				entry.radius = sphere_r + margin;
+			} else {
+				entry.radius += margin;
+				entry.min_view_z = MAX(min_depth, vz - entry.radius);
+				entry.max_view_z = vz + entry.radius;
+			}
+		}
+		if (entry.max_view_z < z_near || entry.min_view_z > z_far) {
+			continue;
+		}
 		scratch_zbin_entries.push_back(entry);
 		lights.types |= 1u << type_code;
 		if (light_storage->light_get_param(base, RSE::LIGHT_PARAM_SIZE) > 0.0f) {
@@ -1687,10 +1731,23 @@ RenderAngeUnified::TileLightFeatures RenderAngeUnified::_build_unified_lighting_
 		}
 	}
 
+	// Match RenderSceneDataRD's framebuffer Y flip and clip-space TAA jitter.
+	const uint32_t grid_views = p_render_data->scene_data->view_count;
+	Projection grid_projections[RendererSceneRender::MAX_RENDER_VIEWS];
+	if (grid_views == 1) {
+		Projection correction;
+		correction.set_depth_correction(p_render_data->scene_data->flip_y);
+		correction.add_jitter_offset(p_render_data->scene_data->taa_jitter);
+		grid_projections[0] = correction * cam_proj;
+	} else {
+		for (uint32_t v = 0; v < grid_views; v++) {
+			grid_projections[v] = p_render_data->scene_data->get_view_projection(v);
+		}
+	}
 	zbin_light_grid.build(
 			rb->get_effective_internal_size(),
-			cam_proj,
-			view_inv_xform,
+			grid_projections,
+			grid_views,
 			p_render_data->scene_data->z_near,
 			p_render_data->scene_data->z_far,
 			scratch_zbin_entries.ptr(),
