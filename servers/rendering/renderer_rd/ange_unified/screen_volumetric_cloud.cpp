@@ -10,7 +10,7 @@
 #include "servers/rendering/renderer_rd/shaders/ange_unified/screen_volumetric_cloud_virga.glsl.gen.h"
 #include "servers/rendering/storage/environment_storage.h"
 
-struct ScreenVolumetricCloud::Programs : HalfRes::HalfResAir<ScreenVolumetricCloudShaderRD, ScreenVolumetricCloudReprojectShaderRD, true, 2, 32> {
+struct ScreenVolumetricCloud::Programs : HalfRes::HalfResAir<ScreenVolumetricCloudShaderRD, ScreenVolumetricCloudReprojectShaderRD, true, 2, 64> {
 	ScreenVolumetricCloudClassifyShaderRD classify;
 	ScreenVolumetricCloudVirgaShaderRD virga;
 	RID classify_version, classify_pipes[2];
@@ -28,14 +28,16 @@ struct ScreenVolumetricCloud::Programs : HalfRes::HalfResAir<ScreenVolumetricClo
 		PROC_DEEP = 4,
 		NO_TERRAIN = 8,
 		INDIRECT = 16,
+		INLINE_VIRGA = 32,
 	};
 
 	static Vector<String> march_defines() {
 		Vector<String> modes;
-		for (int i = 0; i < 32; ++i) {
+		for (int i = 0; i < 64; ++i) {
 			String mode;
 			if (i & STORM) mode += "#define CLOUD_HAS_STORM\n";
 			if (i & DEFER_POST) mode += "#define CLOUD_DEFER_POST\n";
+			else if (i & INLINE_VIRGA) mode += "#define CLOUD_HAS_VIRGA\n";
 			if (i & PROC_DEEP) mode += "#define CLOUD_PROC_DEEP\n";
 			if (i & NO_TERRAIN) mode += "#define CLOUD_NO_TERRAIN\n";
 			if (i & INDIRECT) mode += "#define CLOUD_INDIRECT\n";
@@ -147,10 +149,17 @@ HalfResAirJob ScreenVolumetricCloud::prepare(const RenderDataRD *data, History &
 	const float max_possible_ridge = MAX(relief.rect[2] > 0.0f ? relief.heights[0] + relief.heights[1] : 0.0f, relief.heights[3]);
 	const bool no_terrain = max_possible_ridge <= 1000.0f * field.shell_km.x - 550.0f;
 	const bool proc_deep = cfg.texture.is_null() && field.shell_km.y >= 0.75f;
+	// Dense storm decks with virga fill almost every tile and regress on the
+	// deferred 2-pass + indirect + weather_max path; run inline 2D dispatch.
+	const bool dense_storm = has_storm && has_virga;
+	const bool defer_virga = has_virga && !dense_storm;
+	const bool inline_virga = dense_storm;
+	const bool use_weather_skip = proc_deep && !dense_storm;
 	const Size2i size = (data->render_buffers->get_internal_size() + Size2i(1, 1)) / 2;
 	const uint32_t tile_count = ((size.x + 7) / 8) * ((size.y + 7) / 8);
-	const bool indirect = programs->prepare_tiles(tile_count);
-	const int march_variant = (has_storm ? Programs::STORM : 0) | (has_virga ? Programs::DEFER_POST : 0) |
+	const bool indirect = !dense_storm && programs->prepare_tiles(tile_count);
+	const int march_variant = (has_storm ? Programs::STORM : 0) | (defer_virga ? Programs::DEFER_POST : 0) |
+			(inline_virga ? Programs::INLINE_VIRGA : 0) |
 			(proc_deep ? Programs::PROC_DEEP : 0) | (no_terrain ? Programs::NO_TERRAIN : 0) | (indirect ? Programs::INDIRECT : 0);
 	HalfResAirJob::Dispatch<4> pre, post;
 	auto bind = [&](RID shader, RID current, RID meta, const RD::Uniform &params, RID nearest) {
@@ -168,19 +177,19 @@ HalfResAirJob ScreenVolumetricCloud::prepare(const RenderDataRD *data, History &
 		if (has_storm) {
 			uniforms.push_back(sampled(11, nearest, field.probe));
 		}
-		if (proc_deep) {
+		if (use_weather_skip) {
 			uniforms.push_back(sampled(14, field.nearest_repeat, field.weather_max));
 		}
 		if (indirect) {
 			const RD::Uniform tiles(RD::UNIFORM_TYPE_STORAGE_BUFFER, 15, programs->tile_list_buf);
 			const RID classify_shader = HalfRes::compute_variant(programs->classify, programs->classify_version,
-					has_virga, programs->classify_pipes[has_virga]);
-			pre.pipeline = programs->classify_pipes[has_virga];
+					defer_virga, programs->classify_pipes[defer_virga]);
+			pre.pipeline = programs->classify_pipes[defer_virga];
 			pre.uniform_set = cache->get_cache(classify_shader, 0, radiance, scene_depth, field_params, params, distances,
 					RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 14, programs->indirect_buf), tiles);
 			pre.extent = size;
 			uniforms.push_back(tiles);
-			if (has_virga) {
+			if (defer_virga) {
 				pre.push[0] = post.push[0] = tile_count;
 				pre.push_bytes = post.push_bytes = sizeof(uint32_t);
 				post.indirect_buf = programs->indirect_buf;
@@ -188,7 +197,7 @@ HalfResAirJob ScreenVolumetricCloud::prepare(const RenderDataRD *data, History &
 			}
 		}
 		const RD::Uniform air = sampled(9, field.clamp, ap->get_texture(0));
-		if (has_virga) {
+		if (defer_virga) {
 			// Keep L and T in FP32 until Virga applies the original AP, gain and final FP16 conversion.
 			const RID cloud = data->render_buffers->create_texture(SNAME("screen_cloud"), SNAME("deferred"),
 					RD::DATA_FORMAT_R32G32B32A32_SFLOAT, RD::TEXTURE_USAGE_STORAGE_BIT | RD::TEXTURE_USAGE_SAMPLING_BIT, RD::TEXTURE_SAMPLES_1, size);
@@ -216,7 +225,7 @@ HalfResAirJob ScreenVolumetricCloud::prepare(const RenderDataRD *data, History &
 			spectral, ap->get_parameters().x, int(cfg.wind.w), no_terrain ? nullptr : &relief, no_terrain ? 0 : sizeof(relief), bind, march_variant);
 	// Never consume an unclassified list or reproject a deferred sample if pipeline setup failed.
 	if ((indirect && (pre.pipeline.is_null() || pre.uniform_set.is_null())) ||
-			(has_virga && (post.pipeline.is_null() || post.uniform_set.is_null())) || job.march.uniform_set.is_null()) {
+			(defer_virga && (post.pipeline.is_null() || post.uniform_set.is_null())) || job.march.uniform_set.is_null()) {
 		history.environment = RID();
 		return HalfResAirJob();
 	}

@@ -4015,7 +4015,7 @@ void RenderAngeUnified::_render_shadow_end(Ref<RenderSceneBuffersRD> p_rb, bool 
 					}
 					const Rect2 tile_rect = (lsp.rect.size == Size2i()) ? Rect2(Vector2(), fb_size) : Rect2(lsp.rect);
 					rd->draw_list_set_viewport(dl, tile_rect);
-					rd->draw_list_enable_scissor(dl, tile_rect);
+					rd->draw_list_enable_scissor(dl, Rect2(Vector2(), tile_rect.size));
 					RenderListParameters params(render_list[RENDER_LIST_SECONDARY].elements.ptr() + lsp.element_from, render_list[RENDER_LIST_SECONDARY].element_info.ptr() + lsp.element_from, lsp.element_count, lsp.flip_cull, lsp.pass_mode, lsp.rp_uniform_set, scene_shader.default_specialization, false, Vector2(), lsp.lod_distance_multiplier, lsp.screen_mesh_lod_threshold, 1, lsp.element_from);
 					params.framebuffer_format = fb_format;
 					_render_list(dl, fb_format, &params, 0, params.element_count);

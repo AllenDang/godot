@@ -25,7 +25,7 @@ layout(rgba32f, set = 0, binding = 16) uniform writeonly image2D cloud_radiance;
 #include "screen_cloud_pass_inc.glsl"
 #include "screen_cloud_ray_inc.glsl"
 
-#ifdef CLOUD_PROC_DEEP
+#if defined(CLOUD_PROC_DEEP) && !defined(CLOUD_HAS_VIRGA)
 layout(set = 0, binding = 14) uniform sampler2D weather_max;
 // Each mip has a full one-cell halo. Reserve 0.0625 km for bilinear
 // filtering and 0.1875 km for rounding at each end, then subtract shear.
@@ -74,24 +74,42 @@ bool skip_empty_probes(vec2 offset, vec2 ray, float span, float end, float coars
 }
 #endif
 
+#ifdef CLOUD_HAS_VIRGA
+#include "screen_cloud_virga_inc.glsl"
+#endif
+
 void main() {
 	ivec2 id = cloud_pixel(0u);
 	if (any(greaterThanEqual(id, imageSize(radiance)))) return;
 	vec2 uv, inner;
 	vec3 ray, offset;
 	float scene, start, stop;
+#ifdef CLOUD_HAS_VIRGA
+	bool has_clouds = cloud_interval(id, uv, scene, ray, offset, inner, start, stop);
+	bool px_virga = scene > 200.0 && p.rain_virga_params.x > 0.0 && p.shell.z * p.shell.w > 0.0;
+	if (!has_clouds && !px_virga) {
+		imageStore(radiance, id, vec4(0.0, 0.0, 0.0, 1.0));
+		imageStore(distances, id, vec4(scene, 0.0, uv));
+		return;
+	}
+#else
 	if (!cloud_interval(id, uv, scene, ray, offset, inner, start, stop)) {
 		imageStore(radiance, id, vec4(0.0, 0.0, 0.0, 1.0));
 		imageStore(distances, id, vec4(scene, 0.0, uv));
 		return;
 	}
+#endif
 	vec3 L = vec3(0);
 	float T = 1.0, moment = 0.0;
 #ifdef CLOUD_HAS_STORM
 	Discharge bolt = cloud_discharge();
 #endif
 	float seed = cloud_seed(id);
+#ifdef CLOUD_HAS_VIRGA
+	if (has_clouds) {
+#else
 	{
+#endif
 		float solar = smoothstep(-0.065, -0.026, p.sun.y);
 		float mid = p.shell.x + p.shell.y * 0.5;
 		vec3 sun = incident(p.sun, mid) * solar;
@@ -107,7 +125,7 @@ void main() {
 		vec3 bounce = p.ground.rgb * (ambient + (sun + moon) * max(0.0, light.y) / PI) * 0.48;
 		bool high = view.settings.z >= 2.0;
 		bool ultra = view.settings.z >= 3.0;
-#ifdef CLOUD_PROC_DEEP
+#if defined(CLOUD_PROC_DEEP) && !defined(CLOUD_HAS_VIRGA)
 		// For 0 < h < 1, centring shear at h = 0.5 costs half its
 		// extent on each axis. Shorten the interval in stronger winds.
 		float span = WEATHER_SPAN - max(abs(p.wind.z), abs(p.wind.w));
@@ -130,7 +148,7 @@ void main() {
 				if (boundary < 0.0) {
 					vec3 coord;
 					float probe = min(end, start + 0.5 * coarse);
-#ifdef CLOUD_PROC_DEEP
+#if defined(CLOUD_PROC_DEEP) && !defined(CLOUD_HAS_VIRGA)
 					if (can_skip && skip_empty_probes(offset.xz, ray.xz, span, end, coarse, budget, start, i, probe)) continue;
 #endif
 					if (base_shape_only(offset + ray * probe, deck, h, coord) <= 0.0) {
@@ -181,6 +199,18 @@ void main() {
 	}
 	imageStore(distances, id, vec4(scene, moment, uv));
 #else
+#ifdef CLOUD_HAS_VIRGA
+	if (px_virga) {
+		vec3 eye_km = offset + p.eye.xyz;
+		if (eye_km.y < p.shell.x || T >= 0.01) {
+#ifdef CLOUD_HAS_STORM
+			virga(eye_km, ray, scene * 0.001, seed, bolt, L, T, moment);
+#else
+			virga(eye_km, ray, scene * 0.001, seed, L, T, moment);
+#endif
+		}
+	}
+#endif
 	store_cloud_sample(id, scene, uv, L, T, moment);
 #endif
 }

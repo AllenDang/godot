@@ -1194,13 +1194,13 @@ void CopyEffects::copy_cubemap_to_dp_pair(RID p_source_rd_texture, RID p_dst_fra
 
 		CopyToDPPushConstant pc0 = make_pc(p_rect0, false);
 		RD::get_singleton()->draw_list_set_viewport(dl, Rect2(p_rect0));
-		RD::get_singleton()->draw_list_enable_scissor(dl, Rect2(p_rect0));
+		RD::get_singleton()->draw_list_enable_scissor(dl, Rect2(Vector2(), p_rect0.size));
 		RD::get_singleton()->draw_list_set_push_constant(dl, &pc0, sizeof(CopyToDPPushConstant));
 		RD::get_singleton()->draw_list_draw(dl, true);
 
 		CopyToDPPushConstant pc1 = make_pc(p_rect1, true);
 		RD::get_singleton()->draw_list_set_viewport(dl, Rect2(p_rect1));
-		RD::get_singleton()->draw_list_enable_scissor(dl, Rect2(p_rect1));
+		RD::get_singleton()->draw_list_enable_scissor(dl, Rect2(Vector2(), p_rect1.size));
 		RD::get_singleton()->draw_list_set_push_constant(dl, &pc1, sizeof(CopyToDPPushConstant));
 		RD::get_singleton()->draw_list_draw(dl, true);
 
