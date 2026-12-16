@@ -448,7 +448,7 @@ RID RenderAngeUnified::RenderBufferDataAngeUnified::get_single_forward_fb(bool p
 	return FramebufferCacheRD::get_singleton()->get_cache_multipass(textures, passes, render_buffers->get_view_count());
 }
 
-RID RenderAngeUnified::RenderBufferDataAngeUnified::get_msaa_flora_forward_fb(bool p_use_raw_color, bool p_resolve_depth) {
+RID RenderAngeUnified::RenderBufferDataAngeUnified::get_msaa_flora_forward_fb(bool p_use_raw_color, bool p_resolve_depth, bool p_preserve_color) {
 	ERR_FAIL_NULL_V(render_buffers, RID());
 	ensure_allocated(render_buffers->get_base_data_format());
 
@@ -472,7 +472,9 @@ RID RenderAngeUnified::RenderBufferDataAngeUnified::get_msaa_flora_forward_fb(bo
 	RD::FramebufferPass pass0;
 	pass0.color_attachments.push_back(2);
 	pass0.depth_attachment = 1;
-	pass0.preserve_attachments.push_back(0);
+	if (p_preserve_color) {
+		pass0.preserve_attachments.push_back(0);
+	}
 	passes.push_back(pass0);
 
 	// Subpass 1: Zero-Overdraw Opaque + CustomForward + Sky + On-Chip Flora MSAA Resolve + Merged Transparents,
@@ -2341,10 +2343,11 @@ void RenderAngeUnified::_render_scene(RenderDataRD *p_render_data, const Color &
 				}
 			}
 		}
+		const bool preserve_msaa_color = load_color || !draw_sky || draw_sky_fog_only || get_debug_draw_mode() == RSE::VIEWPORT_DEBUG_DRAW_WIREFRAME || p_render_data->transparent_bg;
 		RID fb = is_reflection_probe
 				? reflection_fb
 				: (use_msaa_flora_subpass
-								? rb_data->get_msaa_flora_forward_fb(false, resolve_depth)
+								? rb_data->get_msaa_flora_forward_fb(false, resolve_depth, preserve_msaa_color)
 								: (defer_fog ? mobile_fog.get_framebuffer(rb, resolve_depth) : rb_data->get_single_forward_fb(false, resolve_depth)));
 		Vector<Color> clears;
 		uint32_t clear_flags = load_color ? RD::DRAW_CLEAR_DEPTH : (RD::DRAW_CLEAR_COLOR_0 | RD::DRAW_CLEAR_DEPTH);
@@ -2354,7 +2357,10 @@ void RenderAngeUnified::_render_scene(RenderDataRD *p_render_data, const Color &
 			clears.push_back(cc); // Color 0: color_msaa
 			clears.push_back(Color(0, 0, 0, 0)); // Color 1: vis_msaa (R32_UINT -> 0u)
 			clears.push_back(cc); // Color 2: color_1x (ignored)
-			clear_flags = (load_color ? 0u : uint32_t(RD::DRAW_CLEAR_COLOR_0)) | RD::DRAW_CLEAR_COLOR_1 | RD::DRAW_IGNORE_COLOR_2 | RD::DRAW_CLEAR_DEPTH | RD::DRAW_CLEAR_STENCIL;
+			// Flora MSAA subpass unconditionally sets use_stencil=true in vis+resolve, so unread vis_msaa texels never need clearing.
+			// When opaque sky covers all remaining pixels (non-wireframe, non-transparent), color_msaa also needs no clear or pass0 preserve.
+			const uint32_t c0_flag = load_color ? 0u : (preserve_msaa_color ? uint32_t(RD::DRAW_CLEAR_COLOR_0) : uint32_t(RD::DRAW_IGNORE_COLOR_0));
+			clear_flags = c0_flag | RD::DRAW_IGNORE_COLOR_1 | RD::DRAW_IGNORE_COLOR_2 | RD::DRAW_CLEAR_DEPTH | RD::DRAW_CLEAR_STENCIL;
 		} else {
 			if (!load_color) {
 				Color cc = clear_color * inverse_luminance_multiplier;

@@ -1077,12 +1077,20 @@ void main() {
 #ifdef USE_MULTIVIEW
 	vec3 eye_offset = scene_data.eye_offset[ViewIndex].xyz;
 #ifdef ANGE_FRAG_NEEDS_VIEW
+#ifdef ANGE_UNIFIED_FORWARD_SPEC_FLAGS
+	vec3 view_highp = (!sc_camera_perspective() && projection_matrix[3][3] > 0.5) ? vec3(0, 0, 1) : -normalize(vertex_interp - eye_offset);
+#else
 	vec3 view_highp = projection_matrix[3][3] > 0.5 ? vec3(0, 0, 1) : -normalize(vertex_interp - eye_offset);
+#endif
 #endif
 #else
 	vec3 eye_offset = vec3(0.0, 0.0, 0.0);
 #ifdef ANGE_FRAG_NEEDS_VIEW
+#ifdef ANGE_UNIFIED_FORWARD_SPEC_FLAGS
+	vec3 view_highp = (!sc_camera_perspective() && projection_matrix[3][3] > 0.5) ? vec3(0, 0, 1) : -normalize(vertex_interp);
+#else
 	vec3 view_highp = projection_matrix[3][3] > 0.5 ? vec3(0, 0, 1) : -normalize(vertex_interp);
+#endif
 #endif
 #endif
 	vec3 albedo_highp = vec3(1.0);

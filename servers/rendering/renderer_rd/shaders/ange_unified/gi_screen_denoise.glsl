@@ -358,7 +358,7 @@ void main() {
 	half center_n_bias = center_p0_n_bias;
 	float center_z = center_p0_z;
 	vec4 gi = vec4(0.0, 0.0, 0.0, 1.0);
-	vec4 bent = vec4(0.0, 1.0, 0.0, 1.0);
+	hvec4 bent = hvec4(0.0, 1.0, 0.0, 1.0);
 	if (center_z < SKY_DEPTH) {
 		if (params.use_spatial_filter != 0) {
 			float neg96_inv_z = -96.0 / max(center_z, 1e-5);
@@ -385,10 +385,10 @@ void main() {
 			ACCUM_P2(1, 1, g7, 1.0);
 			float inv_total = 1.0 / total;
 			gi = gi_sum * inv_total;
-			bent = vec4(bent_sum * half(inv_total));
+			bent = bent_sum * half(inv_total);
 		} else {
 			gi = texelFetch(raw_gi, p, 0);
-			bent = texelFetch(raw_bent, p, 0);
+			bent = hvec4(texelFetch(raw_bent, p, 0));
 		}
 		// raw_gi is sanitized once on write by gi_screen_probes.glsl and all A-Trous
 		// weights are finite non-negative with total >= 4.0, so gi and sigma are finite.
@@ -402,24 +402,24 @@ void main() {
 				float z = texelFetch(history_depth, q, 0).r;
 				if (z < SKY_DEPTH && abs(z - expected) < 0.04 * expected) {
 					vec4 hist = texelFetch(history_gi, q, 0);
-					vec4 hbent = texelFetch(history_bent, q, 0);
-					if (!any(equal(floatBitsToUint(hist) & uvec4(0x7F800000u), uvec4(0x7F800000u)))) {
-						hist = vec4(clamp(hist.rgb, vec3(0.0), vec3(65000.0)), clamp(hist.a, 0.04, 1.0));
-						hist.rgb = clamp(hist.rgb, gi.rgb - 1.5 * vec3(sigma), gi.rgb + 1.5 * vec3(sigma));
-						float blend = 0.55 * exp2(-8.0 * abs(hist.a - gi.a));
-						gi = mix(gi, hist, blend);
-						if (!any(equal(floatBitsToUint(hbent) & uvec4(0x7F800000u), uvec4(0x7F800000u)))) {
-							bent = mix(bent, hbent, blend);
-						}
-					}
+					hvec4 hbent = hvec4(texelFetch(history_bent, q, 0));
+					hist.a = clamp(hist.a, 0.04, 1.0);
+					hist.rgb = clamp(hist.rgb, gi.rgb - 1.5 * vec3(sigma), gi.rgb + 1.5 * vec3(sigma));
+					float blend = 0.55 * exp2(-8.0 * abs(hist.a - gi.a));
+					gi = mix(gi, hist, blend);
+					bent = mix(bent, hbent, half(blend));
 				}
 			}
 		}
 		float luma = dot(gi.rgb, vec3(0.2126, 0.7152, 0.0722));
 		gi.rgb *= min(1.0, params.feedback_gain * 16.0 * (1.0 - gi.a) / max(luma, 1e-6));
-		float blen2 = dot(bent.xyz, bent.xyz);
-		bent.xyz = blen2 > 1e-8 ? (bent.xyz * inversesqrt(blen2)) : texelFetch(raw_bent, p, 0).xyz;
+		vec3 b3 = vec3(bent.xyz);
+		float blen2 = dot(b3, b3);
+		bent.xyz = blen2 > 1e-8 ? hvec3(b3 * inversesqrt(blen2)) : hvec3(texelFetch(raw_bent, p, 0).xyz);
 	}
+	imageStore(dst_gi, p, gi);
+	imageStore(dst_bent, p, vec4(bent));
+	return;
 #else
 	vec4 center = load_guide(local);
 	vec4 gi = gi_first[inner], bent = vec4(bent_first[inner]);
