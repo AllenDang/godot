@@ -3,10 +3,25 @@
 #version 450
 #VERSION_DEFINES
 
-#ifdef WEATHER_MAX
+#if defined(WEATHER_MAX) || defined(WEATHER_MAX_MIP)
 layout(local_size_x = 8, local_size_y = 8) in;
 layout(rg8, set = 0, binding = 0) uniform writeonly image2D weather_max_out;
 layout(set = 0, binding = 1) uniform sampler2D weather_src;
+#ifdef WEATHER_MAX_MIP
+void main() {
+	ivec2 id = ivec2(gl_GlobalInvocationID.xy);
+	if (any(greaterThanEqual(id, imageSize(weather_max_out)))) return;
+	// Each child already includes a one-cell halo. Centres 2k-1 and
+	// 2k+2 cover [2k-2, 2k] and [2k+1, 2k+3] exactly on each axis.
+	ivec2 mask = textureSize(weather_src, 0) - 1;
+	ivec2 lo = (2 * id - 1) & mask;
+	ivec2 hi = (2 * id + 2) & mask;
+	vec2 peak = max(texelFetch(weather_src, lo, 0).rg, texelFetch(weather_src, hi, 0).rg);
+	peak = max(peak, texelFetch(weather_src, ivec2(lo.x, hi.y), 0).rg);
+	peak = max(peak, texelFetch(weather_src, ivec2(hi.x, lo.y), 0).rg);
+	imageStore(weather_max_out, id, vec4(peak, 0, 0));
+}
+#else
 shared vec2 blocks[100];
 
 void main() {
@@ -29,6 +44,7 @@ void main() {
 	}
 	imageStore(weather_max_out, ivec2(gl_GlobalInvocationID.xy), vec4(peak, 0, 0));
 }
+#endif
 #elif defined(CLOUD_EROSION_CURL)
 layout(local_size_x = 4, local_size_y = 4, local_size_z = 4) in;
 layout(rgba8, set = 0, binding = 0) uniform writeonly image3D curl_out;

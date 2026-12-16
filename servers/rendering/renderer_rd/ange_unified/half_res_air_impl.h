@@ -17,6 +17,18 @@ inline RD::Uniform sampled(int binding, RID sampler, RID texture) {
 	return RD::Uniform(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, binding, Vector<RID>({ sampler, texture }));
 }
 
+inline RID compute_variant(ShaderRD &shader, RID &version, int variant, RID &pipeline) {
+	if (pipeline.is_null()) {
+		// Enable the first group before creating its (still dirty) version.
+		shader.enable_group(variant);
+		if (version.is_null()) {
+			version = shader.version_create();
+		}
+		pipeline = RD::get_singleton()->compute_pipeline_create(shader.version_get_shader(version, variant));
+	}
+	return shader.version_get_shader(version, variant);
+}
+
 // Clouds, shafts and local fog share depth reconstruction, independent histories and
 // the same attachment blend. Only the march resources and motion model differ.
 template <typename March, typename Temporal, bool Clouds = false, int Scale = 2, int MarchVariants = 1>
@@ -80,10 +92,10 @@ struct HalfResAir {
 			float multiplier, uint64_t frame, StringName scope, const char *begin_label, const char *end_label,
 			Vector2 wind, Vector4 spectral, float ap_ready, int quality, const void *push, uint32_t push_bytes, Bind bind, int march_variant = 0, Rect2i fog_rect = Rect2i()) {
 		HalfResAirJob job;
-		ERR_FAIL_COND_V(push_bytes > sizeof(job.push), job);
+		ERR_FAIL_COND_V(push_bytes > sizeof(job.march.push), job);
 		if (push_bytes) {
-			memcpy(job.push, push, push_bytes);
-			job.push_bytes = push_bytes;
+			memcpy(job.march.push, push, push_bytes);
+			job.march.push_bytes = push_bytes;
 		}
 		auto &p = *this;
 		RD *rd = RD::get_singleton();
@@ -151,16 +163,9 @@ struct HalfResAir {
 		view.settings[3] = frame % 256;
 		rd->buffer_update(p.params, 0, sizeof(view), &view);
 		const int mvar = CLAMP(march_variant, 0, MarchVariants - 1);
-		if (p.march_pipes[mvar].is_null()) {
-			// Enable the first group before creating its (still dirty) version.
-			p.march.enable_group(mvar);
-			if (p.march_version.is_null()) {
-				p.march_version = p.march.version_create();
-			}
-			p.march_pipes[mvar] = rd->compute_pipeline_create(p.march.version_get_shader(p.march_version, mvar));
-		}
+		const RID march_shader = compute_variant(p.march, p.march_version, mvar, p.march_pipes[mvar]);
 		const RD::Uniform params(RD::UNIFORM_TYPE_UNIFORM_BUFFER, 8, p.params);
-		RID march_set = bind(p.march.version_get_shader(p.march_version, mvar), current, samples, params, p.nearest);
+		RID march_set = bind(march_shader, current, samples, params, p.nearest);
 		auto reconstruct = [&](const auto &...extra) {
 			return cache->get_cache(p.temporal.version_get_shader(p.temporal_version, 0), 0,
 					RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 0, filtered[front]), sampled(1, p.nearest, current),
@@ -183,9 +188,9 @@ struct HalfResAir {
 			temporal_set = reconstruct();
 			composite_set = compose(sampled(1, p.nearest, distances[front]));
 		}
-		job.march_pipeline = p.march_pipes[mvar];
-		job.march_set = march_set;
-		job.march_extent = dispatch_rect.size;
+		job.march.pipeline = p.march_pipes[mvar];
+		job.march.uniform_set = march_set;
+		job.march.extent = dispatch_rect.size;
 		job.temporal_pipeline = p.temporal_pipe;
 		job.temporal_set = temporal_set;
 		job.temporal_extent = local_fog ? dispatch_rect.size : history_size;

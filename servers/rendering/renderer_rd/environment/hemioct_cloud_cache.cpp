@@ -13,8 +13,10 @@
 
 namespace HemioctCloudCache {
 namespace {
+constexpr uint32_t WEATHER_LEVELS = 5;
 struct Cache {
 	RID octmap[2], params, weather, generated, weather_max, shadow, probe;
+	RID weather_levels[WEATHER_LEVELS];
 	Vector3 strike;
 	float pulse = 0.0f;
 	Vector2 weather_controls;
@@ -42,6 +44,7 @@ enum Program {
 	CARRY,
 	EROSION_CURL,
 	WEATHER_MAX,
+	WEATHER_MAX_MIP,
 	MARCH_DEEP,
 	PROGRAM_COUNT
 };
@@ -56,9 +59,10 @@ struct Programs {
 Programs *programs = nullptr;
 RID spectrum;
 
-RID make_texture(uint32_t size, bool volume, RD::DataFormat format) {
+RID make_texture(uint32_t size, bool volume, RD::DataFormat format, uint32_t mipmaps = 1) {
 	RD::TextureFormat f;
 	f.width = f.height = size;
+	f.mipmaps = mipmaps;
 	f.depth = volume ? size : 1;
 	f.texture_type = volume ? RD::TEXTURE_TYPE_3D : RD::TEXTURE_TYPE_2D;
 	f.format = format;
@@ -78,6 +82,7 @@ void initialize() {
 			"#define CLOUD_CARRY\n",
 			"#define CLOUD_EROSION_CURL\n",
 			"#define WEATHER_MAX\n",
+			"#define WEATHER_MAX_MIP\n",
 			"#define CLOUD_PROC_DEEP\n",
 	}));
 	p.version = p.shader.version_create();
@@ -102,6 +107,8 @@ void initialize() {
 	s.repeat_u = s.repeat_v = s.repeat_w = RD::SAMPLER_REPEAT_MODE_REPEAT;
 	p.repeat = rd->sampler_create(s);
 	s.mag_filter = s.min_filter = RD::SAMPLER_FILTER_NEAREST;
+	s.mip_filter = RD::SAMPLER_FILTER_NEAREST;
+	s.max_lod = 1000.0f;
 	p.nearest_repeat = rd->sampler_create(s);
 	// The two outputs are independent. Build all sets before recording a
 	// single list, without barriers between the initialization dispatches.
@@ -377,22 +384,35 @@ void update(RID env, const Transform3D &camera, const Vector3 &sun, const Color 
 	rd->buffer_update(c.params, 0, sizeof(pc), &pc);
 	if (update_weather) {
 		if (c.generated.is_null()) c.generated = make_texture(512, false, RD::DATA_FORMAT_R8G8B8A8_UNORM);
-		if (c.weather_max.is_null()) c.weather_max = make_texture(64, false, RD::DATA_FORMAT_R8G8_UNORM);
+		if (c.weather_max.is_null()) {
+			c.weather_max = make_texture(64, false, RD::DATA_FORMAT_R8G8_UNORM, WEATHER_LEVELS);
+			// RD releases these views with their parent in free_cache().
+			for (uint32_t i = 0; i < WEATHER_LEVELS; ++i) {
+				c.weather_levels[i] = rd->texture_create_shared_from_slice(RD::TextureView(), c.weather_max, 0, i);
+			}
+		}
 		const RID output = UniformSetCacheRD::get_singleton()->get_cache(p.shader.version_get_shader(p.version, WEATHER), 0,
 				RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 0, c.generated));
-		const RID maxima = UniformSetCacheRD::get_singleton()->get_cache(p.shader.version_get_shader(p.version, WEATHER_MAX), 0,
-				RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 0, c.weather_max),
-				RD::Uniform(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 1, Vector<RID>({ p.nearest_repeat, c.generated })));
+		RID maxima[WEATHER_LEVELS];
+		for (uint32_t i = 0; i < WEATHER_LEVELS; ++i) {
+			const RID src = i == 0 ? c.generated : c.weather_levels[i - 1];
+			const RID shader = p.shader.version_get_shader(p.version, i == 0 ? WEATHER_MAX : WEATHER_MAX_MIP);
+			maxima[i] = UniformSetCacheRD::get_singleton()->get_cache(shader, 0,
+					RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 0, c.weather_levels[i]),
+					RD::Uniform(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 1, Vector<RID>({ p.nearest_repeat, src })));
+		}
 		const float controls[4] = { cfg.shape.y, cfg.deck.y, fx.x, fx.z };
 		auto list = rd->compute_list_begin();
 		rd->compute_list_bind_compute_pipeline(list, p.pipelines[WEATHER]);
 		rd->compute_list_bind_uniform_set(list, output, 0);
 		rd->compute_list_set_push_constant(list, controls, sizeof(controls));
 		rd->compute_list_dispatch(list, 64, 64, 1);
-		rd->compute_list_add_barrier(list);
-		rd->compute_list_bind_compute_pipeline(list, p.pipelines[WEATHER_MAX]);
-		rd->compute_list_bind_uniform_set(list, maxima, 0);
-		rd->compute_list_dispatch(list, 8, 8, 1);
+		for (uint32_t i = 0; i < WEATHER_LEVELS; ++i) {
+			rd->compute_list_add_barrier(list);
+			rd->compute_list_bind_compute_pipeline(list, p.pipelines[i == 0 ? WEATHER_MAX : WEATHER_MAX_MIP]);
+			rd->compute_list_bind_uniform_set(list, maxima[i], 0);
+			rd->compute_list_dispatch_threads(list, 64u >> i, 64u >> i, 1);
+		}
 		rd->compute_list_end();
 	}
 	auto *textures = RendererRD::TextureStorage::get_singleton();

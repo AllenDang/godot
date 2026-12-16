@@ -10,10 +10,18 @@ struct HalfResAirComposite {
 };
 
 struct HalfResAirJob {
-	RID march_pipeline, march_set;
-	Size2i march_extent;
-	uint8_t push[128] = {};
-	uint32_t push_bytes = 0;
+	template <uint32_t PushWords>
+	struct Dispatch {
+		RID pipeline, uniform_set;
+		Size2i extent;
+		RID indirect_buf;
+		uint32_t indirect_offset = 0;
+		uint32_t push[PushWords] = {};
+		uint32_t push_bytes = 0;
+	};
+
+	Dispatch<4> pre, post;
+	Dispatch<32> march;
 	RID temporal_pipeline, temporal_set;
 	Size2i temporal_extent;
 	const char *begin_label = nullptr;
@@ -21,7 +29,7 @@ struct HalfResAirJob {
 	const char *ts_tag = nullptr;
 	HalfResAirComposite composite;
 
-	bool valid() const { return march_pipeline.is_valid() && temporal_pipeline.is_valid(); }
+	bool valid() const { return march.pipeline.is_valid() && temporal_pipeline.is_valid(); }
 };
 
 struct HalfResAirHistory {

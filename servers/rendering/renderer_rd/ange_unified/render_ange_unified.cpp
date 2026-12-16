@@ -2395,13 +2395,17 @@ RenderAngeUnified::TileLightFeatures RenderAngeUnified::_build_unified_lighting_
 
 static void dispatch_air_jobs(const HalfResAirJob (&jobs)[3]) {
 	RD *rd = RD::get_singleton();
-	auto march = [&](RD::ComputeListID list, const HalfResAirJob &job) {
-		rd->compute_list_bind_compute_pipeline(list, job.march_pipeline);
-		rd->compute_list_bind_uniform_set(list, job.march_set, 0);
-		if (job.push_bytes) {
-			rd->compute_list_set_push_constant(list, job.push, job.push_bytes);
+	auto dispatch = [&](RD::ComputeListID list, const auto &pass) {
+		rd->compute_list_bind_compute_pipeline(list, pass.pipeline);
+		rd->compute_list_bind_uniform_set(list, pass.uniform_set, 0);
+		if (pass.push_bytes) {
+			rd->compute_list_set_push_constant(list, pass.push, pass.push_bytes);
 		}
-		rd->compute_list_dispatch_threads(list, job.march_extent.x, job.march_extent.y, 1);
+		if (pass.indirect_buf.is_valid()) {
+			rd->compute_list_dispatch_indirect(list, pass.indirect_buf, pass.indirect_offset);
+		} else {
+			rd->compute_list_dispatch_threads(list, pass.extent.x, pass.extent.y, 1);
+		}
 	};
 	auto reproject = [&](RD::ComputeListID list, const HalfResAirJob &job) {
 		rd->compute_list_bind_compute_pipeline(list, job.temporal_pipeline);
@@ -2416,9 +2420,20 @@ static void dispatch_air_jobs(const HalfResAirJob (&jobs)[3]) {
 				continue;
 			}
 			rd->capture_timestamp(job.begin_label);
+			// Separate lists give each pass a timestamp and the same RDG dependencies as a barrier.
+			if (job.pre.pipeline.is_valid()) {
+				RENDER_TIMESTAMP(String(job.ts_tag) + " Classify");
+				dispatch(rd->compute_list_begin(), job.pre);
+				rd->compute_list_end();
+			}
 			RENDER_TIMESTAMP(String(job.ts_tag) + " March");
-			march(rd->compute_list_begin(), job);
+			dispatch(rd->compute_list_begin(), job.march);
 			rd->compute_list_end();
+			if (job.post.pipeline.is_valid()) {
+				RENDER_TIMESTAMP(String(job.ts_tag) + " Virga");
+				dispatch(rd->compute_list_begin(), job.post);
+				rd->compute_list_end();
+			}
 			RENDER_TIMESTAMP(String(job.ts_tag) + " Reproject");
 			reproject(rd->compute_list_begin(), job);
 			rd->compute_list_end();
@@ -2427,13 +2442,32 @@ static void dispatch_air_jobs(const HalfResAirJob (&jobs)[3]) {
 		return;
 	}
 
-	// Each effect owns its UBO and history textures. Only the march-to-reprojection
-	// dependency needs a list boundary. All effects sample the same read-only depth.
+	// Run tiny tile-classification passes first (e.g. Cloud Classify) so all heavy
+	// marches (Cloud, Shaft, LocalFog) overlap in the same wave without stalling
+	// Cloud behind LocalFog on the pre-pass barrier.
 	RENDER_TIMESTAMP("Unified Air March");
 	RD::ComputeListID list = rd->compute_list_begin();
+	bool has_pre = false, has_post = false;
+	for (const HalfResAirJob &job : jobs) {
+		if (!job.valid()) continue;
+		if (job.pre.pipeline.is_valid()) {
+			dispatch(list, job.pre);
+			has_pre = true;
+		}
+		has_post |= job.post.pipeline.is_valid();
+	}
+	if (has_pre) {
+		rd->compute_list_add_barrier(list);
+	}
 	for (const HalfResAirJob &job : jobs) {
 		if (job.valid()) {
-			march(list, job);
+			dispatch(list, job.march);
+		}
+	}
+	if (has_post) {
+		rd->compute_list_add_barrier(list);
+		for (const HalfResAirJob &job : jobs) {
+			if (job.valid() && job.post.pipeline.is_valid()) dispatch(list, job.post);
 		}
 	}
 	rd->compute_list_end();
