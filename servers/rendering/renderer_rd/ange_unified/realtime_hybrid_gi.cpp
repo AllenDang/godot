@@ -783,7 +783,6 @@ void RealtimeHybridGI::update_world_and_screen_probes(
 	};
 	int ready_depth = 0;
 	int guide_done = 0;
-	flush_world_probes();
 	RENDER_TIMESTAMP("Unified GI HiZ Pyramid");
 	// Fuse pairs of mip reductions in 16x16 (17x17 odd-tail-safe) LDS passes, interleave
 	// completed depth mips' surface-guide passes into the next wave's ComputeList, and
@@ -908,6 +907,7 @@ void RealtimeHybridGI::update_world_and_screen_probes(
 	r_screen.linear_depth = rc.depth_mip[dst][0];
 	r_screen.radiance = radiance ? rc.radiance_tex : RID();
 	if (!screen_trace) {
+		flush_world_probes();
 		r_screen_history.valid = false;
 		return;
 	}
@@ -953,6 +953,7 @@ void RealtimeHybridGI::update_world_and_screen_probes(
 	dispatch(screen_pipeline[screen_variant], screen_set);
 
 	if (!filter) {
+		flush_world_probes();
 		r_screen.short_range = raw;
 		r_screen.bent_normal = bent;
 		r_screen_history.valid = false;
@@ -979,7 +980,22 @@ void RealtimeHybridGI::update_world_and_screen_probes(
 		rc.denoise_uset[dst] = denoise_set;
 	}
 	RENDER_TIMESTAMP("Unified GI Screen Denoise");
-	dispatch(denoise_pipeline[screen_variant], denoise_set);
+	{
+		// Fuse 0-LDS World Probes into the LDS-limited Screen Denoise ComputeList (disjoint
+		// read/write sets) to eliminate the standalone compute barrier and co-schedule probe waves
+		// into spare SP warp slots before Main Forward.
+		RD::ComputeListID cl = rd->compute_list_begin();
+		rd->compute_list_bind_compute_pipeline(cl, denoise_pipeline[screen_variant]);
+		rd->compute_list_bind_uniform_set(cl, denoise_set, 0);
+		rd->compute_list_dispatch_threads(cl, half.x, half.y, 1);
+		if (pending_probe_uset.is_valid()) {
+			rd->compute_list_bind_compute_pipeline(cl, probe_pipeline);
+			rd->compute_list_bind_uniform_set(cl, pending_probe_uset, 0);
+			rd->compute_list_dispatch_threads(cl, ANGE_GI_DIM_X, ANGE_GI_DIM_Y, pending_probe_z_count);
+			pending_probe_uset = RID();
+		}
+		rd->compute_list_end();
+	}
 	r_screen_history.filtered_projection = r_screen_history.projection;
 	r_screen_history.filtered_camera = r_screen_history.camera;
 	r_screen_history.ping = dst;

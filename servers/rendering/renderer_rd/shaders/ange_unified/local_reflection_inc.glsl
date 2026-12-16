@@ -133,7 +133,11 @@ vec3 ange_refine_surface_radiance(vec3 hit, vec3 normal, vec3 radiance) {
 // An escaped ray retains the normal environment lookup.
 void ange_reflect_world(vec3 world_pos, vec3 normal, vec3 direction, float roughness, float reflectance, float material_visibility, vec4 broad_surface, inout vec4 local) {
 #if !defined(MODE_VOXEL_CAPTURE) && (defined(TILE_WORLD_REFLECTIONS_ENABLED) || defined(ANGE_FORWARD_WORLD_REFLECTIONS))
+#if defined(ANGE_FORWARD_WORLD_REFLECTIONS) && !defined(WRITE_FOG_MASK) && !defined(UBERSHADER)
+	if (local.a >= 1.0) {
+#else
 	if (local.a >= 1.0 || ange_unified.gi_cascade_scroll_offset[0].y < 0.5) {
+#endif
 		return;
 	}
 	float available = 1.0 - local.a;

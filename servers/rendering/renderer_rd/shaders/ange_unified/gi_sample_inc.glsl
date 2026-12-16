@@ -41,36 +41,32 @@ vec3 ange_kulla_conty_multiscatter(texture2D kc_lut, sampler lin_clamp, float nd
 }
 
 void ange_sample_voxel_lobes(vec3 world_pos, vec3 world_normal, vec4 origin, out vec4 incoming, out vec4 aperture) {
-	aperture = vec4(0.0);
 	vec3 q = clamp((world_pos + world_normal * 0.6 - origin.xyz) * origin.w, vec3(0.5), vec3(31.5, 15.5, 31.5));
-	incoming = vec4(0.0);
 	vec2 uv_xy = q.xy * vec2(1.0 / 64.0, 1.0 / 16.0);
 	float qz_s = q.z * (1.0 / 192.0);
 	vec3 n2 = world_normal * world_normal;
 
-	// Axis 1 (Y) surf always sampled to recover probe interpolation confidence from surface.a;
-	// env_y 3D trilinear fetch is skipped on vertical walls where n2.y <= 1e-4.
+	// Issue all three (surf, env) 3D trilinear lobe pairs branchlessly in one basic block so
+	// Adreno TP pipelines fetches without branch barriers and trims 2 BBs from ver=20.
 	vec3 uv_y = vec3(uv_xy, qz_s + (world_normal.y < 0.0 ? (96.0 / 192.0) : (64.0 / 192.0)));
 	vec4 surf_y = textureLod(sampler3D(gi_world_lobes, SAMPLER_LINEAR_CLAMP), uv_y, 0.0);
+	vec4 env_y = textureLod(sampler3D(gi_world_lobes, SAMPLER_LINEAR_CLAMP), uv_y + vec3(0.5, 0.0, 0.0), 0.0);
 	float confidence = surf_y.a;
-	if (n2.y > 1e-4) {
-		vec4 env_y = textureLod(sampler3D(gi_world_lobes, SAMPLER_LINEAR_CLAMP), uv_y + vec3(0.5, 0.0, 0.0), 0.0);
-		surf_y.a = world_normal.y >= 0.0 ? env_y.a : 0.0;
-		incoming += surf_y * n2.y;
-		aperture += env_y * n2.y;
-	}
+	surf_y.a = world_normal.y >= 0.0 ? env_y.a : 0.0;
+	incoming = surf_y * n2.y;
+	aperture = env_y * n2.y;
 
-	// Skip X and Z lobe fetches on axis-aligned floors/walls where n^2 <= 1e-4.
-	if (n2.x > 1e-4) {
-		vec3 uv_x = vec3(uv_xy, qz_s + (world_normal.x < 0.0 ? (32.0 / 192.0) : 0.0));
-		incoming += textureLod(sampler3D(gi_world_lobes, SAMPLER_LINEAR_CLAMP), uv_x, 0.0) * n2.x;
-		aperture += textureLod(sampler3D(gi_world_lobes, SAMPLER_LINEAR_CLAMP), uv_x + vec3(0.5, 0.0, 0.0), 0.0) * n2.x;
-	}
-	if (n2.z > 1e-4) {
-		vec3 uv_z = vec3(uv_xy, qz_s + (world_normal.z < 0.0 ? (160.0 / 192.0) : (128.0 / 192.0)));
-		incoming += textureLod(sampler3D(gi_world_lobes, SAMPLER_LINEAR_CLAMP), uv_z, 0.0) * n2.z;
-		aperture += textureLod(sampler3D(gi_world_lobes, SAMPLER_LINEAR_CLAMP), uv_z + vec3(0.5, 0.0, 0.0), 0.0) * n2.z;
-	}
+	vec3 uv_x = vec3(uv_xy, qz_s + (world_normal.x < 0.0 ? (32.0 / 192.0) : 0.0));
+	vec4 surf_x = textureLod(sampler3D(gi_world_lobes, SAMPLER_LINEAR_CLAMP), uv_x, 0.0);
+	vec4 env_x = textureLod(sampler3D(gi_world_lobes, SAMPLER_LINEAR_CLAMP), uv_x + vec3(0.5, 0.0, 0.0), 0.0);
+	incoming += surf_x * n2.x;
+	aperture += env_x * n2.x;
+
+	vec3 uv_z = vec3(uv_xy, qz_s + (world_normal.z < 0.0 ? (160.0 / 192.0) : (128.0 / 192.0)));
+	vec4 surf_z = textureLod(sampler3D(gi_world_lobes, SAMPLER_LINEAR_CLAMP), uv_z, 0.0);
+	vec4 env_z = textureLod(sampler3D(gi_world_lobes, SAMPLER_LINEAR_CLAMP), uv_z + vec3(0.5, 0.0, 0.0), 0.0);
+	incoming += surf_z * n2.z;
+	aperture += env_z * n2.z;
 
 	float inv_weight = 1.0 / max(confidence, 1.0 / 64.0);
 	incoming *= inv_weight;
@@ -93,16 +89,8 @@ bool ange_sample_gi_cascade(int cascade, vec3 world_pos, vec3 world_normal, bool
 		return false;
 	}
 
-	vec3 norm_dist = abs(grid_coord * vec3(1.0 / 32.0, 1.0 / 16.0, 1.0 / 32.0) - vec3(0.5)) * 2.0;
+	vec3 norm_dist = abs(fma(grid_coord, vec3(1.0 / 16.0, 1.0 / 8.0, 1.0 / 16.0), vec3(-1.0)));
 	float max_axis = max(max(norm_dist.x, norm_dist.y), norm_dist.z);
-	if (cascade < 2 && max_axis >= 0.94) {
-		// Edge fade is identically 0.0 and the next outer cascade strictly covers this band.
-		r_irradiance = vec3(0.0);
-		r_bent_normal = world_normal;
-		r_sky_vis = 1.0;
-		r_edge_fade = 0.0;
-		return false;
-	}
 	r_edge_fade = 1.0 - smoothstep(0.72, 0.94, max_axis);
 
 	if (!sc_skip_gi_cascade0() && cascade == 0 && ange_voxel_lobe_c0_enabled()) {
@@ -156,15 +144,9 @@ bool ange_sample_gi_cascade_c0_lobes(vec3 world_pos, vec3 world_normal, bool nee
 		return false;
 	}
 
-	vec3 norm_dist = abs(grid_coord * vec3(1.0 / 32.0, 1.0 / 16.0, 1.0 / 32.0) - vec3(0.5)) * 2.0;
+	// grid_coord in [1, 31]x[1, 15]x[1, 31] guarantees max_axis <= 15/16 = 0.9375 < 0.94.
+	vec3 norm_dist = abs(fma(grid_coord, vec3(1.0 / 16.0, 1.0 / 8.0, 1.0 / 16.0), vec3(-1.0)));
 	float max_axis = max(max(norm_dist.x, norm_dist.y), norm_dist.z);
-	if (max_axis >= 0.94) {
-		r_irradiance = vec3(0.0);
-		r_bent_normal = world_normal;
-		r_sky_vis = 1.0;
-		r_edge_fade = 0.0;
-		return false;
-	}
 	r_edge_fade = 1.0 - smoothstep(0.72, 0.94, max_axis);
 
 	// Six cosine-integrated irradiance/sky lobes. Sample inside the receiver's
@@ -201,16 +183,8 @@ bool ange_sample_gi_cascade_l01(int cascade, vec3 world_pos, vec3 world_normal, 
 		return false;
 	}
 
-	vec3 norm_dist = abs(grid_coord * vec3(1.0 / 32.0, 1.0 / 16.0, 1.0 / 32.0) - vec3(0.5)) * 2.0;
+	vec3 norm_dist = abs(fma(grid_coord, vec3(1.0 / 16.0, 1.0 / 8.0, 1.0 / 16.0), vec3(-1.0)));
 	float max_axis = max(max(norm_dist.x, norm_dist.y), norm_dist.z);
-	if (cascade < 2 && max_axis >= 0.94) {
-		// Edge fade is identically 0.0 and the next outer cascade strictly covers this band.
-		r_irradiance = vec3(0.0);
-		r_bent_normal = world_normal;
-		r_sky_vis = 1.0;
-		r_edge_fade = 0.0;
-		return false;
-	}
 	r_edge_fade = 1.0 - smoothstep(0.72, 0.94, max_axis);
 
 	// Issue both 3D trilinear fetches back-to-back so Adreno TP overlaps L1 & L0 latency.

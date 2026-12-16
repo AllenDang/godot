@@ -242,7 +242,7 @@ uint sc_directional_penumbra_shadow_samples() {
 //   bit 10: sc_skip_native_height_fog() — native height fog off or instance within excluded start distance
 //   bit 11: sc_has_capsule_ao()         — scene has at least one active character AO capsule
 bool sc_skip_gi_cascade0() {
-#if defined(ANGE_TILE_LIGHTING_PASS) || defined(UBERSHADER)
+#if defined(ANGE_TILE_LIGHTING_PASS) || defined(UBERSHADER) || (defined(ANGE_FORWARD_WORLD_REFLECTIONS) && !defined(WRITE_FOG_MASK))
 	return false;
 #else
 	return ((sc_packed_1() >> 6) & 1U) != 0;
@@ -663,7 +663,11 @@ bool ange_world_gi_enabled() {
 }
 
 bool ange_voxel_lobe_c0_enabled() {
+#if defined(ANGE_FORWARD_WORLD_REFLECTIONS) && !defined(WRITE_FOG_MASK) && !defined(UBERSHADER)
+	return true;
+#else
 	return ange_unified.gi_cascade_scroll_offset[0].x > 0.5;
+#endif
 }
 
 bool ange_screen_gi_enabled() {
