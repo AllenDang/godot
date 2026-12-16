@@ -97,6 +97,14 @@ bool sc_skip_directional_shadows() {
 	return ((sc_packed_0() >> 19) & 1U) != 0;
 #endif
 }
+
+bool sc_skip_sharp_world_reflection() {
+#if defined(ANGE_FORWARD_WORLD_REFLECTIONS) && !defined(WRITE_FOG_MASK) && !defined(UBERSHADER)
+	return ((sc_packed_0() >> 19) & 1U) != 0;
+#else
+	return false;
+#endif
+}
 #endif
 
 bool sc_use_light_projector() {

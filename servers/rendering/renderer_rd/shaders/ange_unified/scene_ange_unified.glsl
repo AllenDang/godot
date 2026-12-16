@@ -1988,7 +1988,10 @@ void main() {
 #endif
 #if defined(ANGE_FORWARD_WORLD_REFLECTIONS) && !defined(WRITE_FOG_MASK) && !defined(UBERSHADER) && !defined(AMBIENT_LIGHT_DISABLED) && !defined(LIGHT_CLEARCOAT_USED) && !defined(DIFFUSE_TOON) && !defined(SPECULAR_TOON) && !defined(USE_SHADOW_TO_OPACITY) && !defined(MODE_RENDER_DEPTH) && !defined(MODE_GBUFFER) && !defined(MODE_RSM) && !defined(MODE_UNSHADED)
 		defer_refl_scale = ange_reflect_world_broad(float(roughness), max(f0_local.r, max(f0_local.g, f0_local.b)), material_visibility, rough_surface, local);
-		if (defer_refl_scale > 0.0) {
+		if (sc_skip_sharp_world_reflection()) {
+			defer_refl_scale = 0.0;
+		}
+		if (!sc_skip_sharp_world_reflection() && defer_refl_scale > 0.0) {
 			defer_refl_origin = (world_pos_fwd - voxel_params.origin_scale.xyz) * voxel_params.origin_scale.w + 0.12 * world_n_fwd;
 			defer_refl_dir_v = reflect(-view, indirect_normal);
 		}
@@ -2263,7 +2266,7 @@ void main() {
 #if defined(ANGE_FORWARD_WORLD_REFLECTIONS) && !defined(WRITE_FOG_MASK) && !defined(UBERSHADER) && !defined(AMBIENT_LIGHT_DISABLED) && !defined(LIGHT_CLEARCOAT_USED) && !defined(DIFFUSE_TOON) && !defined(SPECULAR_TOON) && !defined(USE_SHADOW_TO_OPACITY) && !defined(MODE_RENDER_DEPTH) && !defined(MODE_GBUFFER) && !defined(MODE_RSM) && !defined(MODE_UNSHADED)
 	// Run sharp voxel reflection DDA only after all direct lighting and BRDFs have died,
 	// cutting ~25 live GPRs across trace_voxels_mat (algebraically identical to inline apply).
-	if (defer_refl_scale > 0.0) {
+	if (!sc_skip_sharp_world_reflection() && defer_refl_scale > 0.0) {
 		float rw;
 		vec3 rrad;
 		if (ange_reflect_world_sharp(defer_refl_origin, vec3(defer_refl_dir_v), defer_refl_scale, rw, rrad)) {

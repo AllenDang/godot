@@ -72,6 +72,7 @@ void SceneShaderAngeUnified::ShaderData::set_code(const String &p_code) {
 	wireframe = false;
 
 	unshaded = false;
+	disables_sharp_world_reflections = false;
 	uses_vertex = false;
 	uses_sss = false;
 	uses_transmittance = false;
@@ -132,6 +133,7 @@ void SceneShaderAngeUnified::ShaderData::set_code(const String &p_code) {
 	actions.write_flag_pointers["DEPTH"] = &writes_depth;
 	actions.write_flag_pointers["POSITION"] = &uses_override_position;
 	actions.render_mode_flags["unshaded"] = &unshaded;
+	actions.render_mode_flags["sharp_world_reflections_disabled"] = &disables_sharp_world_reflections;
 	actions.render_mode_flags["wireframe"] = &wireframe;
 	actions.render_mode_flags["particle_trails"] = &uses_particle_trails;
 	actions.render_mode_flags["world_vertex_coords"] = &uses_world_coordinates;

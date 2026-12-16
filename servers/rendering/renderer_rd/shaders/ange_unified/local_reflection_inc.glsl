@@ -226,7 +226,11 @@ void ange_reflect_world(vec3 world_pos, vec3 normal, vec3 direction, float rough
 	float broad = mix(tail, 1.0, smoothstep(fade_range.x, fade_range.y, roughness));
 #endif
 	local += vec4(broad_surface.rgb * material_visibility, broad_surface.a) * (available * broad);
+#ifdef ANGE_FORWARD_WORLD_REFLECTIONS
+	if (sc_skip_sharp_world_reflection() || broad >= 1.0 || reflectance <= 0.01) {
+#else
 	if (broad >= 1.0 || reflectance <= 0.01) {
+#endif
 		return;
 	}
 #ifdef ANGE_FORWARD_WORLD_REFLECTIONS

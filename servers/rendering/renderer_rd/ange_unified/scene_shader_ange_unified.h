@@ -306,6 +306,7 @@ public:
 		bool wireframe = false;
 
 		bool unshaded = false;
+		bool disables_sharp_world_reflections = false;
 		bool uses_vertex = false;
 		bool uses_sss = false;
 		bool uses_transmittance = false;

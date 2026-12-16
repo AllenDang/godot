@@ -4008,6 +4008,9 @@ void RenderAngeUnified::_render_list_template(RenderingDevice::DrawListID p_draw
 				}
 				pipeline_specialization.directional_penumbra_shadow_samples = forward_flags;
 				// Keep world-reflection (ver=20) packed_0 identical to baseline; it does not consume these 4 bits.
+				if (inst_world_reflections && !p_params->defer_opaque_fog) {
+					pipeline_specialization.tile_area_shadows = shader->disables_sharp_world_reflections;
+				}
 				if (inst_world_reflections && pipeline_specialization.disable_fog) {
 					pipeline_specialization.use_fog_aerial_perspective = false;
 					pipeline_specialization.use_fog_sun_scatter = false;

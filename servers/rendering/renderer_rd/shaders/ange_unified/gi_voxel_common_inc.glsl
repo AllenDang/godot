@@ -215,10 +215,10 @@ bool trace_voxels_mat(vec3 start, vec3 direction, float max_t, out ivec3 cell, o
 			if (end >= max_t) {
 				break;
 			}
-			ivec3 crossed = ivec3(clamp(floor((vec3(end) - boundary) * abs_dir) + 1.0, vec3(0.0), vec3(r)));
-			crossed = mix(crossed, ivec3(int(d)), lessThanEqual(far_planes, vec3(end)));
-			cell += crossed * step_dir;
-			boundary += vec3(crossed) * inv;
+			vec3 crossed_f = clamp(floor((vec3(end) - boundary) * abs_dir) + 1.0, vec3(0.0), vec3(r));
+			crossed_f = mix(crossed_f, vec3(float(d)), lessThanEqual(far_planes, vec3(end)));
+			cell += ivec3(crossed_f) * step_dir;
+			boundary += crossed_f * inv;
 			entry = end;
 			continue;
 		}
@@ -226,7 +226,12 @@ bool trace_voxels_mat(vec3 start, vec3 direction, float max_t, out ivec3 cell, o
 		uint mask = voxel_faces(coverage);
 #endif
 		float exit_t = min(boundary.x, min(boundary.y, boundary.z));
+#if defined(ANGE_SAMPLE_WORLD_REFLECTION) && !defined(ANGE_LDS_BRICKS) && !defined(ANGE_PROBE_BRICK_FIRST)
+		// d == 0 in VOXEL_SDF implies mask != 0 (and when mask == 0, while/hit_face are no-ops).
+		{
+#else
 		if (mask != 0u) {
+#endif
 			float nearest = min(max_t, exit_t + 0.02);
 			float min_t = max(entry - 0.02, 0.002);
 			while (mask != 0u) {
