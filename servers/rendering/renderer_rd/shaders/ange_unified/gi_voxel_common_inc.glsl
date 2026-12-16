@@ -27,6 +27,8 @@ voxels;
 const int VOXEL_BRICKS = VOXEL_COUNT;
 const int VOXEL_PAYLOAD = VOXEL_BRICKS + VOXEL_COUNT / (64 * 32);
 const int VOXEL_SURFACES = VOXEL_PAYLOAD + 6 * VOXEL_COUNT;
+const int VOXEL_SURFACES_X = VOXEL_SURFACES;
+const int VOXEL_SURFACES_Y = VOXEL_SURFACES + 6 * VOXEL_COUNT;
 // Zero-initialized 6-word global occupied brick AABB (8 words reserved):
 // [0..2] = {16 - bmin_x, 8 - bmin_y, 16 - bmin_z}, [3..5] = {bmax_x + 1, bmax_y + 1, bmax_z + 1}.
 const int VOXEL_BRICK_AABB = VOXEL_SURFACES + 12 * VOXEL_COUNT;
@@ -34,8 +36,7 @@ const int VOXEL_SDF = VOXEL_BRICK_AABB + 8;
 const int VOXEL_SDF_STRIDE = VOXEL_COUNT / 4;
 
 uvec2 voxel_surface(int slot) {
-	int word = VOXEL_SURFACES + 2 * slot;
-	return uvec2(voxels.words[word], voxels.words[word + 1]);
+	return uvec2(voxels.words[VOXEL_SURFACES_X + slot], voxels.words[VOXEL_SURFACES_Y + slot]);
 }
 
 #ifndef ANGE_VOXEL_CLEAR
@@ -232,7 +233,7 @@ bool trace_voxels_mat(vec3 start, vec3 direction, float max_t, out ivec3 cell, o
 				int f = findLSB(mask);
 				mask &= mask - 1u;
 				// Both words are written via atomicMax((depth << 24u) | low24), so their depth byte is identical.
-				uint mat_x = voxels.words[VOXEL_SURFACES + 2 * (idx * 6 + f)];
+				uint mat_x = voxels.words[VOXEL_SURFACES_X + idx * 6 + f];
 				vec3 n_raw = decode_normal_raw(mat_x, f);
 				float denom = dot(direction, n_raw);
 				if (denom * denom > 1e-10 * dot(n_raw, n_raw)) {
@@ -259,7 +260,7 @@ bool trace_voxels_mat(vec3 start, vec3 direction, float max_t, out ivec3 cell, o
 				}
 			}
 			if (hit_face >= 0) {
-				hit_mat.y = voxels.words[VOXEL_SURFACES + 2 * (idx * 6 + hit_face) + 1];
+				hit_mat.y = voxels.words[VOXEL_SURFACES_Y + idx * 6 + hit_face];
 				hit_t = nearest;
 				hit_coverage = coverage;
 				return true;

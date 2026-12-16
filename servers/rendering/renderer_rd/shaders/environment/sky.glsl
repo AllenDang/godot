@@ -5,6 +5,9 @@
 #VERSION_DEFINES
 
 layout(location = 0) out vec2 uv_interp;
+#if !defined(USE_CUBEMAP_PASS) && !defined(USE_MULTIVIEW)
+layout(location = 1) out vec3 world_ray_interp;
+#endif
 
 layout(push_constant, std430) uniform Params {
 	mat3 orientation;
@@ -20,6 +23,9 @@ params;
 void main() {
 	vec2 base_arr[3] = vec2[](vec2(-1.0, -3.0), vec2(-1.0, 1.0), vec2(3.0, 1.0));
 	uv_interp = base_arr[gl_VertexIndex];
+#if !defined(USE_CUBEMAP_PASS) && !defined(USE_MULTIVIEW)
+	world_ray_interp = mat3(params.orientation) * vec3(fma(uv_interp.x, params.projection.y, params.projection.x), fma(uv_interp.y, params.projection.w, params.projection.z), -1.0);
+#endif
 	gl_Position = vec4(uv_interp, 0.0, 1.0);
 }
 
@@ -32,6 +38,14 @@ void main() {
 #include "../oct_inc.glsl"
 #include "height_fog_inc.glsl"
 
+layout(constant_id = 0) const bool sc_sky_skip_volumetric = false;
+layout(constant_id = 1) const bool sc_sky_has_native_hf = false;
+layout(constant_id = 2) const bool sc_sky_hf_no_capture = false;
+layout(constant_id = 3) const bool sc_sky_hf_no_dir0 = false;
+layout(constant_id = 4) const bool sc_sky_hf_no_dir1 = false;
+layout(constant_id = 5) const bool sc_sky_hf_no_debug = false;
+layout(constant_id = 6) const bool sc_sky_reuse_ray = false;
+
 #ifdef USE_MULTIVIEW
 #extension GL_EXT_multiview : enable
 #define ViewIndex gl_ViewIndex
@@ -40,6 +54,9 @@ void main() {
 #define M_PI 3.14159265359
 
 layout(location = 0) in vec2 uv_interp;
+#if !defined(USE_CUBEMAP_PASS) && !defined(USE_MULTIVIEW)
+layout(location = 1) in vec3 world_ray_interp;
+#endif
 
 layout(push_constant, std430) uniform Params {
 	mat3 orientation;
@@ -276,13 +293,21 @@ void main() {
 	// Unproject will give us the position between the eyes, need to re-offset
 	cube_normal += sky_scene_data.view_eye_offsets[ViewIndex].xyz;
 #else
-	cube_normal.z = -1.0;
-	cube_normal.x = fma(uv_interp.x, params.projection.y, params.projection.x);
-	cube_normal.y = fma(uv_interp.y, params.projection.w, params.projection.z);
+	cube_normal = world_ray_interp;
 #endif
+#ifdef USE_MULTIVIEW
+	cube_normal = mat3(params.orientation) * cube_normal;
+#endif
+	cube_normal = normalize(cube_normal);
 	// Physical fog follows the camera projection, independently of the artwork's
 	// custom sky FOV above. Two finite depths also support infinite far planes.
 	if (sky_scene_data.height_fog.options.z > 0.0) {
+#ifndef USE_MULTIVIEW
+		if (sc_sky_reuse_ray || sky_scene_data.height_fog_view.x < 0.0) {
+			height_fog_world_ray = cube_normal;
+		} else
+#endif
+		{
 #ifdef USE_MULTIVIEW
 		mat4 fog_inverse_projection = sky_scene_data.view_inv_projections[ViewIndex];
 		vec4 fog_near_h = fog_inverse_projection * vec4(uv_interp, 1.0, 1.0);
@@ -313,9 +338,8 @@ void main() {
 		}
 #endif
 		height_fog_world_ray = normalize(mat3(sky_scene_data.height_fog_world_from_view) * height_fog_view_ray);
+		}
 	}
-	cube_normal = mat3(params.orientation) * cube_normal;
-	cube_normal = normalize(cube_normal);
 #endif
 
 #ifdef SKY_COORDS_USED
@@ -376,22 +400,52 @@ void main() {
 #if !defined(DISABLE_FOG) && !defined(USE_CUBEMAP_PASS)
 
 	// Draw "fixed" fog before volumetric fog to ensure volumetric fog can appear in front of the sky.
-	if (sky_scene_data.height_fog.options.z > 0.0) {
+	if (sc_sky_has_native_hf || sky_scene_data.height_fog.options.z > 0.0) {
 #if !defined(USE_HALF_RES_PASS) && !defined(USE_QUARTER_RES_PASS)
-		bool capture_ready = sky_scene_data.height_fog_view.y == 0.0 && sky_scene_data.height_fog_view.z > 0.0;
+		bool capture_ready = !sc_sky_hf_no_capture && sky_scene_data.height_fog_view.y == 0.0 && sky_scene_data.height_fog_view.z > 0.0;
 #ifdef USE_CUBEMAP_PASS
 		capture_ready = false;
 #endif
-		vec3 capture_color = capture_ready && sky_scene_data.height_fog.source.w > 0.0 ? height_fog_capture_sample(cube_normal) : vec3(0.0);
-		vec4 native_fog = height_fog_integrate(sky_scene_data.height_fog, height_fog_origin, height_fog_world_ray, 0.0, true, capture_color, capture_ready);
+		vec3 capture_color = (!sc_sky_hf_no_capture && capture_ready && sky_scene_data.height_fog.source.w > 0.0) ? height_fog_capture_sample(cube_normal) : vec3(0.0);
+		vec4 native_fog = vec4(0.0, 0.0, 0.0, 1.0);
+		HeightFogData hf = sky_scene_data.height_fog;
+		if (hf.control.w != 0.0 && hf.control.x != 0.0) {
+			float tau;
+			float log_tau;
+			height_fog_eval_tau(hf, height_fog_origin, height_fog_world_ray, 0.0, true, tau, log_tau);
+			float raw_t = exp2(-tau * 1.44269504089);
+			float trans = max(raw_t, 1.0 - hf.control.x);
+			float strength = (!sc_sky_hf_no_capture && capture_ready) ? hf.source.w : 0.0;
+			vec3 src = sc_sky_hf_no_capture ? hf.source.rgb : mix(hf.source.rgb, capture_color, strength);
+			vec3 scat = src * (1.0 - trans);
+			if ((!sc_sky_hf_no_dir0 || !sc_sky_hf_no_dir1) && strength < 1.0) {
+				float dop = (1.0 - raw_t) * (1.0 - strength);
+				if (dop > 0.0) {
+					vec3 dcol = vec3(0.0);
+					float zp = hf.control.z;
+					if (!sc_sky_hf_no_dir0 && any(greaterThan(hf.color0.rgb, vec3(0.0)))) {
+						float d0 = dot(height_fog_world_ray, hf.direction0.xyz);
+						dcol += d0 > 0.0 ? hf.color0.rgb * exp2(log2(d0) * zp) : (zp <= 0.0 ? hf.color0.rgb : vec3(0.0));
+					}
+					if (!sc_sky_hf_no_dir1 && any(greaterThan(hf.color1.rgb, vec3(0.0)))) {
+						float d1 = dot(height_fog_world_ray, hf.direction1.xyz);
+						dcol += d1 > 0.0 ? hf.color1.rgb * exp2(log2(d1) * zp) : (zp <= 0.0 ? hf.color1.rgb : vec3(0.0));
+					}
+					scat += dcol * dop * (1.0 / (4.0 * 3.141592653589793));
+				}
+			}
+			native_fog = vec4(scat, trans);
+		}
 		frag_color.rgb = frag_color.rgb * native_fog.a + native_fog.rgb * sky_scene_data.height_fog_view.w;
-		if (sky_scene_data.height_fog.options.y == 1.0) {
-			frag_color.rgb = vec3(native_fog.a);
-		} else if (sky_scene_data.height_fog.options.y == 2.0) {
-			frag_color.rgb = native_fog.rgb;
+		if (!sc_sky_hf_no_debug) {
+			if (sky_scene_data.height_fog.options.y == 1.0) {
+				frag_color.rgb = vec3(native_fog.a);
+			} else if (sky_scene_data.height_fog.options.y == 2.0) {
+				frag_color.rgb = native_fog.rgb;
+			}
 		}
 #endif
-	} else if (sky_scene_data.fog_enabled && sky_scene_data.fog_sky_affect > 1e-4) {
+	} else if (!sc_sky_has_native_hf && sky_scene_data.fog_enabled && sky_scene_data.fog_sky_affect > 1e-4) {
 		vec4 fog = fog_process(cube_normal, frag_color.rgb);
 		if (abs(sky_scene_data.fog_sky_affect - 1.0) < 1e-4) {
 			frag_color.rgb = fog.rgb;
@@ -400,7 +454,7 @@ void main() {
 		}
 	}
 
-	if (sky_scene_data.volumetric_fog_enabled) {
+	if (!sc_sky_skip_volumetric && sky_scene_data.volumetric_fog_enabled) {
 		vec4 fog = volumetric_fog_process(uv);
 		if (sky_scene_data.fog_use_legacy_blending) {
 			frag_color.rgb = mix(frag_color.rgb, fog.rgb, (1.0 - fog.a) * sky_scene_data.volumetric_fog_sky_affect);

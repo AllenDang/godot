@@ -1449,8 +1449,8 @@ void main() {
 			uint face_bit = 1u << f;
 			atomicOr(voxels.words[idx], voxel_quadrant_bit(f, point - vec3(cell)) | (glossy_source ? face_bit << 24u : 0u));
 			atomicOr(voxels.words[VOXEL_PAYLOAD + slot], instances.data[draw_call.instance_index].layer_mask);
-			atomicMax(voxels.words[VOXEL_SURFACES + 2 * slot], (depth << 24u) | material);
-			atomicMax(voxels.words[VOXEL_SURFACES + 2 * slot + 1], (depth << 24u) | flux);
+			atomicMax(voxels.words[VOXEL_SURFACES_X + slot], (depth << 24u) | material);
+			atomicMax(voxels.words[VOXEL_SURFACES_Y + slot], (depth << 24u) | flux);
 		}
 	}
 	voxel_dummy = 0.0;

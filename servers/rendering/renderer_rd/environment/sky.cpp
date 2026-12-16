@@ -272,7 +272,32 @@ void SkyRD::_render_sky(RD::DrawListID p_list, float p_time, RID p_fb, PipelineC
 
 	RD::DrawListID draw_list = p_list;
 
-	RD::get_singleton()->draw_list_bind_render_pipeline(draw_list, p_pipeline->get_render_pipeline(RD::INVALID_ID, fb_format, false, RD::get_singleton()->draw_list_get_current_pass()));
+	uint32_t sky_bool_spec = 0u;
+	if (!p_scene_uniform_set.is_valid()) {
+		const auto &u = sky_scene_state.ubo;
+		if (u.volumetric_fog_enabled == 0u) {
+			sky_bool_spec |= (1u << 0);
+		}
+		if (u.height_fog.options[2] > 0.0f) {
+			sky_bool_spec |= (1u << 1);
+		}
+		if (u.height_fog.source[3] <= 0.0f || u.height_fog_view[1] != 0.0f || u.height_fog_view[2] <= 0.0f) {
+			sky_bool_spec |= (1u << 2);
+		}
+		if (u.height_fog.color0[0] <= 0.0f && u.height_fog.color0[1] <= 0.0f && u.height_fog.color0[2] <= 0.0f) {
+			sky_bool_spec |= (1u << 3);
+		}
+		if (u.height_fog.color1[0] <= 0.0f && u.height_fog.color1[1] <= 0.0f && u.height_fog.color1[2] <= 0.0f) {
+			sky_bool_spec |= (1u << 4);
+		}
+		if (u.height_fog.options[1] == 0.0f) {
+			sky_bool_spec |= (1u << 5);
+		}
+		if (u.height_fog_view[0] < 0.0f) {
+			sky_bool_spec |= (1u << 6);
+		}
+	}
+	RD::get_singleton()->draw_list_bind_render_pipeline(draw_list, p_pipeline->get_render_pipeline(RD::INVALID_ID, fb_format, false, RD::get_singleton()->draw_list_get_current_pass(), sky_bool_spec));
 
 	// Update uniform sets.
 	{
@@ -1382,7 +1407,13 @@ void SkyRD::setup_sky(const RenderDataRD *p_render_data, const Size2i p_screen_s
 	RendererRD::MaterialStorage::store_transform(p_render_data->scene_data->cam_transform, sky_scene_state.ubo.height_fog_world_from_view);
 	RendererRD::MaterialStorage::store_transform(Transform3D(RendererSceneRenderRD::get_singleton()->environment_get_sky_orientation(p_render_data->environment)), sky_scene_state.ubo.height_fog_sky_orientation);
 	RendererRD::MaterialStorage::store_camera((correction * p_render_data->scene_data->cam_projection).inverse(), sky_scene_state.ubo.height_fog_inv_projection);
-	sky_scene_state.ubo.height_fog_view[0] = p_render_data->scene_data->cam_orthogonal ? 1.0f : 0.0f;
+	const Projection &cp = sky_scene_state.cam_projection;
+	const bool std_persp = cp.columns[0][0] != 0.0f && cp.columns[1][1] != 0.0f &&
+			cp.columns[0][1] == 0.0f && cp.columns[1][0] == 0.0f && cp.columns[3][0] == 0.0f && cp.columns[3][1] == 0.0f &&
+			cp.columns[0][3] == 0.0f && cp.columns[1][3] == 0.0f && cp.columns[2][3] == -1.0f && cp.columns[3][3] == 0.0f;
+	const bool fog_reuse_sky_ray = std_persp && !p_render_data->scene_data->cam_orthogonal && custom_fov == 0.0f && sky_scene_state.view_count == 1 &&
+			RendererSceneRenderRD::get_singleton()->environment_get_sky_orientation(p_render_data->environment).is_equal_approx(Basis());
+	sky_scene_state.ubo.height_fog_view[0] = p_render_data->scene_data->cam_orthogonal ? 1.0f : (fog_reuse_sky_ray ? -1.0f : 0.0f);
 	sky_scene_state.ubo.height_fog_view[1] = p_render_data->reflection_probe.is_valid() ? 1.0f : 0.0f;
 	sky_scene_state.ubo.height_fog_view[2] = sky && sky->managed_capture && sky->published_complete ? 1.0f : 0.0f;
 	sky_scene_state.ubo.height_fog_view[3] = p_render_data->camera_attributes.is_valid() ? RSG::camera_attributes->camera_attributes_get_exposure_normalization_factor(p_render_data->camera_attributes) : 1.0f;

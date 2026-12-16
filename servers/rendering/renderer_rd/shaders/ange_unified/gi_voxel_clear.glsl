@@ -197,8 +197,8 @@ void main() {
 			mask &= mask - 1u;
 			int slot = idx * 6 + face;
 			voxels.words[VOXEL_PAYLOAD + slot] = 0u;
-			voxels.words[VOXEL_SURFACES + 2 * slot] = 0u;
-			voxels.words[VOXEL_SURFACES + 2 * slot + 1] = 0u;
+			voxels.words[VOXEL_SURFACES_X + slot] = 0u;
+			voxels.words[VOXEL_SURFACES_Y + slot] = 0u;
 		}
 	}
 }
