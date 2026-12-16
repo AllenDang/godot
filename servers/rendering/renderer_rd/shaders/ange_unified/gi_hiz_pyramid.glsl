@@ -87,7 +87,8 @@ void reduce_mip0_pixel(ivec2 p, ivec2 size, ivec2 src_size, vec2 inv_src_size, v
 	ivec2 hi = mix(lo + 2, src_size, equal(p + 1, size));
 	if (any(notEqual(size, max(src_size / 2, ivec2(1))))) {
 		lo = p * src_size / size;
-		hi = (p + 1) * src_size / size;
+		// Below half resolution, adjacent output pixels can share a source texel.
+		hi = min(src_size, max((p + 1) * src_size / size, lo + 1));
 	}
 	float closest = first ? 0.0 : SKY_DEPTH;
 	bool quad = all(equal(hi - lo, ivec2(2)));
@@ -207,7 +208,7 @@ void main() {
 	bool zero_uv_off = all(equal(params.resolved_uv_offset, vec2(0.0)));
 	float inv_exp = 1.0;
 #ifndef DEPTH_ONLY
-	zero_uv_off = zero_uv_off && all(equal(textureSize(src_color, 0), tex_src_size));
+	zero_uv_off = zero_uv_off && all(equal(src_size, tex_src_size)) && all(equal(textureSize(src_color, 0), tex_src_size));
 	if (first) {
 		inv_exp = params.luminance_multiplier / max(texelFetch(history_exposure, ivec2(0), 0).r, 1e-6);
 	}

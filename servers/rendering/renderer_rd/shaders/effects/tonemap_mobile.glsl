@@ -155,13 +155,23 @@ layout(location = 0) out vec4 frag_color;
 
 #include "../display_color_inc.glsl"
 #include "combine_lut_sampling_inc.glsl"
-vec3 apply_tonemapping(vec3 color, out bool out_already_srgb) {
+vec3 to_display_primaries(vec3 color, bool from_ap1, uint space) {
+	return from_ap1 ? max(display_primaries_from_ap1(color, space), vec3(0.0)) : display_primaries(color, space);
+}
+
+vec3 apply_tonemapping(vec3 color, out bool out_already_srgb, out bool out_ap1) {
 	out_already_srgb = false;
+	bool working_acescg = (params.optics & 8u) != 0u;
+	out_ap1 = working_acescg;
 	if (use_combined_lut) {
 		vec4 lut = sample_combined_lut(combined_lut, color, use_tetrahedral_lut);
 		uint space = (params.lut_interpolation >> 3) & 7u;
 		bool use_rec709 = use_bcs || (params.lut_interpolation & 0x100u) != 0u;
-		if (lut.a == 0.0) return use_rec709 ? color : display_primaries(color, space);
+		// A graded LUT stores display primaries. Identity cells bypass it in the working space.
+		out_ap1 = working_acescg && lut.a == 0.0 && use_rec709;
+		if (lut.a == 0.0) {
+			return use_rec709 ? color : to_display_primaries(color, working_acescg, space);
+		}
 		// Fast path: LUT already stores sRGB-encoded display values and no linear post-tonemap work
 		// (BCS, softlight glow, or Rec.709 override) follows — skip srgb_to_linear + linear_to_srgb (6 pows!).
 		const bool can_keep_srgb = !use_bcs && convert_to_srgb && !(use_glow && glow_mode_softlight && !use_physical_glow);
@@ -697,6 +707,14 @@ half screen_space_dither(vec2 pixel, half inv_levels) {
 }
 
 #ifndef SUBPASS
+vec3 sanitize_source_center(vec3 c) {
+	// Raw HDR on zero-motion frames still needs gather's finite center clamp.
+	if ((params.optics & 16384u) != 0u) {
+		return clamp(mix(c, vec3(0.0), isnan(c)), vec3(0.0), vec3(65504.0));
+	}
+	return c;
+}
+
 hvec3 rcas(vec2 uv, hvec3 c, bool native_source) {
 	half sharp_strength = clamp(half(2.0 * params.sharpen), half(0.0), half(1.0));
 	if ((params.optics & 32u) != 0u) {
@@ -755,7 +773,7 @@ float linearize_sep_depth(float z) {
 	return n * f / max(n + z * (f - n), 1e-6);
 }
 
-hvec3 composite_sep_trans(vec2 uv, hvec3 base_rgb) {
+hvec3 composite_sep_trans(vec2 uv, hvec3 base_rgb, bool native_source) {
 	ivec2 isize = (cinema.sep_trans_params.x > 0.5 && cinema.sep_trans_params.y > 0.5)
 			? ivec2(cinema.sep_trans_params.xy)
 			: textureSize(sep_trans_color, 0).xy;
@@ -763,7 +781,7 @@ hvec3 composite_sep_trans(vec2 uv, hvec3 base_rgb) {
 	hvec3 trans_premul = hvec3(0.0);
 	half trans_mod = half(1.0);
 	if (!use_sep_trans_upscaled) {
-		ivec2 ip = (!use_lens_distortion && !use_fxaa)
+		ivec2 ip = native_source
 				? clamp(ivec2(gl_FragCoord.xy), ivec2(0), isize - 1)
 				: clamp(ivec2(floor(uv * vec2(isize))), ivec2(0), isize - 1);
 		if (any(lessThan(ip, rect.xy)) || any(greaterThanEqual(ip, rect.zw))) {
@@ -882,7 +900,7 @@ hvec3 optical_bloom(vec2 uv) {
 	return glow;
 }
 
-hvec3 spectral_ca(vec2 uv, hvec3 center, half raw_center_g) {
+hvec3 spectral_ca(vec2 uv, hvec3 center, hvec3 raw_center) {
 	vec2 radial = uv - 0.5;
 	float r2 = dot(radial, radial);
 	float span = cinema.lens_optics.x * 0.035 * r2;
@@ -896,9 +914,16 @@ hvec3 spectral_ca(vec2 uv, hvec3 center, half raw_center_g) {
 	hvec3 t4 = hvec3(textureLod(source_color, SCENE_UV(clamp(uv + step_uv, vec2(0.0), vec2(1.0))), 0.0).rgb);
 	hvec3 sum = hvec3(
 			t0.r * half(1.0 / 1.5) + t1.r * half(0.5 / 1.5),
-			t1.g * half(0.25) + raw_center_g * half(0.5) + t3.g * half(0.25),
+			t1.g * half(0.25) + raw_center.g * half(0.5) + t3.g * half(0.25),
 			t3.b * half(0.5 / 1.5) + t4.b * half(1.0 / 1.5));
-	return mix(center, sum, half(smoothstep(0.15, 0.35, pixels)));
+	half w = half(smoothstep(0.15, 0.35, pixels));
+	if (!use_rcas) {
+		// Avoid losing faint fringes to FP16 cancellation against a bright center.
+		return mix(raw_center, sum, w);
+	}
+	// Shift the source spectrum without replacing the RCAS correction.
+	hvec3 ca_delta = sum - raw_center;
+	return max(center + ca_delta * w, hvec3(0.0));
 }
 #endif
 
@@ -966,10 +991,7 @@ void main() {
 	// Bit 12 includes the actual backing texture size check, not just the effective DRS size.
 	bool native_source = !use_lens_distortion && !use_fxaa && (params.optics & 4096u) != 0u;
 	vec4 color = native_source ? texelFetch(source_color, SCENE_TEXEL(ivec2(gl_FragCoord.xy)), 0) : textureLod(source_color, SCENE_UV(uv_dist), 0.0);
-	// Raw HDR on zero-motion frames still needs gather's finite center clamp.
-	if ((params.optics & 16384u) != 0u) {
-		color.rgb = clamp(mix(color.rgb, vec3(0.0), isnan(color.rgb)), vec3(0.0), vec3(65504.0));
-	}
+	color.rgb = sanitize_source_center(color.rgb);
 	if ((params.optics & 16u) != 0u) {
 		color.a = 1.0;
 	}
@@ -1019,15 +1041,17 @@ void main() {
 	hvec3 center = hvec3(unfiltered);
 	if (use_fxaa) {
 		sample_uv = fxaa_uv(color.rgb, exposure, uv_dist);
-		center = hvec3(textureLod(source_color, SCENE_UV(sample_uv), 0.0).rgb);
+		center = hvec3(sanitize_source_center(textureLod(source_color, SCENE_UV(sample_uv), 0.0).rgb));
 	}
-	half raw_center_g = center.g;
+	hvec3 raw_center = center;
 	if (use_rcas) {
 		center = rcas(sample_uv, center, native_source);
 	}
-	if (use_sep_trans) center = composite_sep_trans(sample_uv, center);
 	if (use_spectral_ca) {
-		center = spectral_ca(sample_uv, center, raw_center_g);
+		center = spectral_ca(sample_uv, center, raw_center);
+	}
+	if (use_sep_trans) {
+		center = composite_sep_trans(sample_uv, center, native_source);
 	}
 	color.rgb = vec3(center) * (exposure * params.luminance_multiplier);
 
@@ -1086,7 +1110,8 @@ void main() {
 		color.rgb *= float(mix(half(1.0), cos2 * cos2, half(params.vignette)));
 	}
 	bool already_srgb = false;
-	color.rgb = apply_tonemapping(color.rgb, already_srgb);
+	bool tonemapped_ap1;
+	color.rgb = apply_tonemapping(color.rgb, already_srgb, tonemapped_ap1);
 
 #ifndef SUBPASS
 	// Post-tonemap glow.
@@ -1098,12 +1123,19 @@ void main() {
 		float optical_scale = params.glow_intensity * global_exposure / max(params.exposure, 1e-8);
 		hvec3 glow = add_lens_effects(optical_bloom(uv_dist) * half(optical_scale), half(params.luminance_multiplier * optical_scale), uv_dist, dirt_rgb, has_dirt);
 		bool unused_srgb = false;
-		vec3 glow_tm = apply_tonemapping(vec3(glow), unused_srgb);
+		bool unused_ap1;
+		vec3 glow_tm = apply_tonemapping(vec3(glow), unused_srgb, unused_ap1);
 		color.rgb = apply_glow(color.rgb, glow_tm, params.white);
 	}
 #endif
 
-	// Additional effects.
+	// Intermediate targets use Rec.709. Apply the primaries matrix only to linear values.
+	bool intermediate = (params.lut_interpolation & 0x100u) != 0u;
+	uint out_space = intermediate ? 0u : ((params.lut_interpolation >> 3) & 7u);
+	bool map_primaries = tonemapped_ap1 || (!intermediate && (use_bcs || !use_combined_lut));
+	if (convert_to_srgb && !already_srgb && map_primaries) {
+		color.rgb = to_display_primaries(color.rgb, tonemapped_ap1, out_space);
+	}
 
 	if (use_bcs) {
 		// Apply brightness:
@@ -1140,9 +1172,8 @@ void main() {
 		color.rgb = linear_to_srgb(color.rgb); // Regular linear -> SRGB conversion.
 	}
 
-	if ((params.lut_interpolation & 0x100u) == 0u && (use_bcs || (params.lut_interpolation & 3u) == 0u)) {
-		uint out_space = params.lut_interpolation >> 3;
-		color.rgb = (params.optics & 8u) != 0u ? max(display_primaries_from_ap1(color.rgb, out_space), vec3(0.0)) : display_primaries(color.rgb, out_space);
+	if (!convert_to_srgb && map_primaries) {
+		color.rgb = to_display_primaries(color.rgb, tonemapped_ap1, out_space);
 	}
 	if (use_film_grain) {
 		color.rgb = apply_film_grain(color.rgb);

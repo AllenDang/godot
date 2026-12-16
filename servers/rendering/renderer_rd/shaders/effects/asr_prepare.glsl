@@ -22,6 +22,7 @@ void main() {
 #include "temporal_reconstruction_inc.glsl"
 
 layout(set = 0, binding = 5) uniform sampler2D prev_luma_depth;
+layout(set = 0, binding = 8) uniform sampler2D pre_exposure;
 layout(location = 0) out vec4 out_ycocg;
 layout(location = 1) out vec4 out_motion;
 layout(location = 2) out vec4 out_luma_depth;
@@ -88,7 +89,12 @@ void main() {
 		vec2 prev_uv = clamp(old_uv * prev_rsize, vec2(0.5), prev_rsize - 0.5) / vec2(textureSize(prev_luma_depth, 0));
 		vec2 prev_ld = textureLod(prev_luma_depth, prev_uv, 0.0).rg;
 		float prev_z = finite_value(prev_ld.r);
-		half prev_luma = half(finite_value(prev_ld.g));
+		// History stores p = Y / (1 + Y). Rescale linear Y before comparing in perceptual space.
+		vec2 exposure = texelFetch(pre_exposure, ivec2(0), 0).rg;
+		float ratio = exposure.x / max(exposure.y, 1e-6);
+		float p_prev = clamp(finite_value(prev_ld.g), 0.0, 1.0);
+		float scaled = p_prev * ratio;
+		half prev_luma = half(scaled / max((1.0 - p_prev) + scaled, 1e-6));
 		float z_err = abs(g_expected_z - prev_z) / max(g_expected_z, 0.01);
 		half luma_diff = abs(y.x - prev_luma);
 		if (z_err <= 0.055) {

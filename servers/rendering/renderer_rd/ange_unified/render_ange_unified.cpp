@@ -2249,6 +2249,9 @@ void RenderAngeUnified::_render_scene(RenderDataRD *p_render_data, const Color &
 	p_render_data->scene_data->directional_light_count = p_render_data->directional_light_count;
 	_update_render_base_uniform_set();
 
+	// SSCS needs the previous projection in the camera UBO even without a velocity pass.
+	const bool use_contact_shadows = quality.contact_shadows && active_ubo_cpu.gi_sky_ambient_ground[3] > 0.5f;
+	p_render_data->scene_data->calculate_motion_vectors = motion_vectors_required || use_contact_shadows;
 	_setup_environment(p_render_data, is_reflection_probe, screen_size, screen_size, p_default_bg_color, rb.is_valid());
 
 	// Shadow and voxel passes can advance the scene UBO ring. Bind the final camera UBO for compositing.
@@ -2560,7 +2563,7 @@ void RenderAngeUnified::_render_scene(RenderDataRD *p_render_data, const Color &
 			if (ap.x > 0.0f || ap.y > 0.0f) {
 				tkey.view_features |= TILE_AERIAL_PERSPECTIVE;
 			}
-			if (quality.contact_shadows && active_ubo_cpu.gi_sky_ambient_ground[3] > 0.5f) {
+			if (use_contact_shadows) {
 				tkey.view_features |= TILE_CONTACT_SHADOWS;
 			}
 			if (active_ubo_cpu.capsule_and_zbin_counts[0] > 0u) {
@@ -2933,7 +2936,7 @@ void RenderAngeUnified::_render_scene(RenderDataRD *p_render_data, const Color &
 		rb_data->last_resolved_color = rb->get_internal_texture();
 		rb_data->screen_history.projection = p_render_data->scene_data->get_cam_projection();
 		rb_data->screen_history.camera = p_render_data->scene_data->cam_transform;
-		rb_data->screen_history.color_uv_offset = using_engine_taau ? -p_render_data->scene_data->taa_jitter * 0.5f : Vector2();
+		rb_data->screen_history.color_uv_offset = Vector2();
 		rb_data->screen_history.luminance_multiplier = rb->get_luminance_multiplier();
 		// Screen GI consumes eye zero only. Retain the producing exposure across
 		// the next begin_frame(), which can reseed or release the meter ring.
@@ -3002,6 +3005,7 @@ void RenderAngeUnified::_render_scene(RenderDataRD *p_render_data, const Color &
 					use_msaa ? RID() : rb_data->gbuf_depth[rb_data->curr_depth_ping ^ 1], compact_export, time_step);
 			if (rb_data->prev_frame_valid) {
 				rb_data->last_resolved_color = rb->get_taau_output_texture();
+				rb_data->screen_history.color_uv_offset = -p_render_data->scene_data->taa_jitter * 0.5f;
 			}
 		}
 		if (!tile_output) _render_buffers_post_process_and_tonemap(p_render_data, use_msaa, motion_blur_active);
@@ -3112,9 +3116,9 @@ void RenderAngeUnified::_render_shadow_pass(RID p_light, RID p_shadow_atlas, int
 					_render_shadow_begin();
 				}
 			} else {
+				atlas_rect.position += p_pass * atlas_rect.size * dp_offset;
 				atlas_rect.position += Vector2i(1, 1);
 				atlas_rect.size -= Vector2i(2, 2);
-				atlas_rect.position += p_pass * atlas_rect.size * dp_offset;
 				light_projection = light_storage->light_instance_get_shadow_camera(p_light, 0);
 				light_transform = light_storage->light_instance_get_shadow_transform(p_light, 0);
 				using_dp = true;
@@ -3670,6 +3674,7 @@ void RenderAngeUnified::_fill_render_list(RenderListType p_render_list, const Re
 
 	if (p_render_list == RENDER_LIST_OPAQUE) {
 		receiver_mask_count = 0;
+		memset(tile_lighting_constants.receiver_masks, 0, sizeof(tile_lighting_constants.receiver_masks));
 		scene_state.used_screen_texture = false;
 		scene_state.used_depth_texture = false;
 		scene_state.need_normal_roughness = false;
@@ -3840,7 +3845,7 @@ void RenderAngeUnified::_fill_render_list(RenderListType p_render_list, const Re
 						bool use_forward = (surf->flags & GeometryInstanceSurfaceDataCache::FLAG_PASS_CUSTOM_FORWARD) || uses_lightmap || (p_defer_fog && surf->shader->uses_inline_fog);
 						if (p_pass_mode == PASS_MODE_GBUFFER && !use_forward) {
 							if (!receiver_slot_assigned) {
-								// Three flag bits select the complete mask. Forward-only surfaces need no slot.
+								// Two flag bits select the complete mask. Forward-only surfaces need no slot.
 								uint32_t slot = 0;
 								while (slot < receiver_mask_count && tile_lighting_constants.receiver_masks[slot] != inst->layer_mask) {
 									++slot;

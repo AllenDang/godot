@@ -172,7 +172,7 @@ private:
 	RID current_prev_depth_tex;
 	AngeUnifiedParamsUBO active_ubo_cpu = {};
 
-	static constexpr uint32_t MAX_TILE_RECEIVER_MASKS = 8;
+	static constexpr uint32_t MAX_TILE_RECEIVER_MASKS = 4;
 	struct TileLightingPushConstant {
 		uint32_t probe_count = 0;
 		uint32_t receiver_masks[MAX_TILE_RECEIVER_MASKS] = {};

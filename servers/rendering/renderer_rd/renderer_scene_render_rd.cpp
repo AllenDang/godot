@@ -1076,7 +1076,7 @@ void RendererSceneRenderRD::_render_buffers_post_process_and_tonemap(const Rende
 				if (!lens_flare) {
 					lens_flare = memnew(RendererRD::LensFlare);
 				}
-				if (!bloom && tonemap.lens_dirt && tonemap.lens_flare_intensity > 0) {
+				if (!bloom && tonemap.lens_dirt && tonemap.lens_flare_intensity > 0 && environment_get_glow_map(p_render_data->environment).is_valid()) {
 					tonemap.glow_map = texture_storage->texture_get_rd_texture(environment_get_glow_map(p_render_data->environment));
 				}
 				const Vector3 fwd = p_render_data->scene_data->cam_transform.basis.get_column(2);

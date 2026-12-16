@@ -53,7 +53,11 @@ struct alignas(16) GiUpdateParamsCPU {
 	float sky_top_and_prev_valid[4];
 	float sky_ground[4];
 	int32_t slice_update_range[4];
+	float prev_depth_uv_scale[2];
+	float color_uv_offset[2];
 };
+
+static_assert(sizeof(GiUpdateParamsCPU) == 448);
 
 struct alignas(16) ScreenGiParamsCPU {
 	float proj[16];
@@ -534,6 +538,12 @@ void RealtimeHybridGI::update_world_and_screen_probes(
 				sp_proj.columns[2][3] == -1.0f && sp_proj.columns[3][3] == 0.0f && sv_z_len2 <= 1.0002f;
 		gp.slice_update_range[3] = persp_view_z_ok ? 1 : 0;
 
+		const Vector2 depth_scale = p_rb.is_valid() ? p_rb->get_prev_dynamic_uv_scale() : Vector2(1, 1);
+		gp.prev_depth_uv_scale[0] = depth_scale.x;
+		gp.prev_depth_uv_scale[1] = depth_scale.y;
+		gp.color_uv_offset[0] = r_screen_history.color_uv_offset.x;
+		gp.color_uv_offset[1] = r_screen_history.color_uv_offset.y;
+
 		rd->buffer_update(probe_params_ubo, 0, sizeof(GiUpdateParamsCPU), &gp);
 
 		RID safe_prev_col = prev_tex_ok ? p_prev_color_tex : fallback_white_2d;
@@ -889,6 +899,7 @@ void RealtimeHybridGI::update_world_and_screen_probes(
 	// Render AFBC-compressed RG32UI surface_guide across all mip levels via lightweight fullscreen raster passes.
 	RID guide;
 	if (use_guide) {
+		RENDER_TIMESTAMP("Unified: GI Screen Guide");
 		guide = rc.guide_tex;
 		const RID guide_sh = guide_shader.version_get_shader(guide_version, 0);
 		for (int g = 0; g < levels; g++) {

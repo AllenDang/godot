@@ -84,7 +84,7 @@ StringName ASRTemporalUpscaler::resolve(RenderSceneBuffersRD &rb, const Frame &f
 	draw(PREPARE, prep_fb,
 			sets->get_cache(kernels[PREPARE], 0, params,
 					sample(1, f.color), sample(2, f.depth), sample(3, f.velocity), sample(4, f.reactive),
-					sample(5, prev_ld, true)),
+					sample(5, prev_ld, true), sample(8, f.previous_exposure)),
 			prep_region);
 	if (f.eye == 0) {
 		RENDER_TIMESTAMP("ASR: Accumulate");

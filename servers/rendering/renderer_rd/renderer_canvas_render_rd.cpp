@@ -729,7 +729,9 @@ void RendererCanvasRenderRD::canvas_render_items(RID p_to_render_target, Item *p
 		state_buffer.shadow_pixel_size = 1.0f / (float)(state.shadow_texture_size);
 
 		state_buffer.flags = use_linear_colors ? CANVAS_FLAGS_CONVERT_ATTRIBUTES_TO_LINEAR : 0;
-		state_buffer.flags |= uint32_t(texture_storage->render_target_get_composition_space(p_to_render_target)) << 8;
+		// Blit converts the sRGB UI overlay to the display primaries after decoding.
+		const RD::ColorSpace canvas_space = use_hdr_ui_overlay ? RD::COLOR_SPACE_REC709_NONLINEAR_SRGB : texture_storage->render_target_get_composition_space(p_to_render_target);
+		state_buffer.flags |= uint32_t(canvas_space) << 8;
 
 		RD::get_singleton()->buffer_update(state.canvas_state_buffer, 0, sizeof(State::Buffer), &state_buffer);
 	}

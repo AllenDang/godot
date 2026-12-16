@@ -307,7 +307,7 @@ void ToneMapper::tonemapper_mobile(RID p_source_color, RID p_dst_framebuffer, co
 	spec_constant |= p_settings.mean.is_valid() ? TONEMAP_MOBILE_FLAG_USE_PHYSICAL_GLOW : 0;
 	spec_constant |= p_settings.local_grid[0].is_valid() ? TONEMAP_MOBILE_FLAG_USE_LOCAL_EXPOSURE : 0;
 	spec_constant |= p_settings.lens_dirt ? TONEMAP_MOBILE_FLAG_USE_LENS_EFFECTS : 0;
-	spec_constant |= ((p_settings.texture_size.x & 3) == 0 && (p_settings.texture_size.y & 3) == 0) ? TONEMAP_MOBILE_FLAG_USE_EVEN_GLOW_EXTENT : 0;
+	spec_constant |= (even_glow_x && even_glow_y) ? TONEMAP_MOBILE_FLAG_USE_EVEN_GLOW_EXTENT : 0;
 
 	const bool use_anamorphic = p_settings.anamorphic_ratio > 0.0f || p_settings.anamorphic_premultiplied || p_settings.anamorphic_folded_into_flare;
 	const bool use_phys_vignette = p_settings.vignette_physical && p_settings.vignette_tan_half_fov > 0.0f;

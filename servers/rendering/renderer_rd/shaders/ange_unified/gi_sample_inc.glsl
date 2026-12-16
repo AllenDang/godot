@@ -305,11 +305,11 @@ void ange_evaluate_hybrid_gi_clip(
 	if (!ange_world_gi_enabled()) {
 		r_diffuse_gi_irradiance = screen_bounce;
 		if (ange_voxel_lobe_c0_enabled()) {
-			vec3 origin = ange_unified.gi_cascade_origin_inv_step[0].xyz;
-			vec3 cell = world_pos - origin;
+			vec4 origin_inv = ange_unified.gi_cascade_origin_inv_step[0];
+			vec3 cell = (world_pos - origin_inv.xyz) * origin_inv.w;
 			if (all(greaterThanEqual(cell, vec3(1.0))) && all(lessThan(cell, vec3(31.0, 15.0, 31.0)))) {
 				vec4 incoming, aperture;
-				ange_sample_voxel_lobes(world_pos, world_normal, ange_unified.gi_cascade_origin_inv_step[0], incoming, aperture);
+				ange_sample_voxel_lobes(world_pos, world_normal, origin_inv, incoming, aperture);
 				r_rough_surface = vec4(incoming.rgb, 1.0 - aperture.a);
 				if (!ange_lighting_disabled(ANGE_NO_VOXEL_VISIBILITY)) {
 					r_aperture = vec4(aperture.rgb, 1.0);

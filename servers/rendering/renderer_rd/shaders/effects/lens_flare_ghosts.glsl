@@ -21,6 +21,7 @@ layout(set = 0, binding = 2, std140) uniform EmitterParams {
 } emitters;
 layout(set = 0, binding = 3) uniform sampler2D flare_vis;
 layout(set = 0, binding = 4) uniform sampler2D halation_src;
+layout(set = 0, binding = 5) uniform sampler2DArray u_exposure;
 
 layout(push_constant, std430) uniform Params {
 	float ghost_dispersion, halo_radius, aspect_ratio, cam_yaw;
@@ -32,7 +33,8 @@ layout(push_constant, std430) uniform Params {
 	float exposure_scale;
 	float flare_scale;
 	float halation_scale;
-	uint pad0, pad1, pad2;
+	int eye;
+	uint pad1, pad2;
 } params;
 
 const float T_GHOST[8] = float[](0.38, 0.62, 0.90, 1.25, 1.65, 2.15, -0.48, -0.82);
@@ -74,7 +76,13 @@ hvec3 reflections(vec2 uv) {
 	return ghosts * star + halo * (half(0.55) * star);
 }
 
+float emitter_exposure() {
+	// Analytic emitters are scene-linear. The unmetered fallback is white at layer zero.
+	return params.exposure_scale * texelFetch(u_exposure, ivec3(0, 0, params.eye), 0).a;
+}
+
 hvec3 occluded_emitter_ghosts(vec2 uv) {
+	float exposure = emitter_exposure();
 	vec2 aspect = vec2(params.aspect_ratio, 1.0);
 	float scale = mix(0.65, 1.35, clamp(params.ghost_dispersion * 0.5, 0.0, 1.0));
 	hvec3 out_col = hvec3(0.0);
@@ -85,7 +93,7 @@ hvec3 occluded_emitter_ghosts(vec2 uv) {
 		half vis = half(texelFetch(flare_vis, ivec2(int(i), 0), 0).r);
 		if (vis <= half(1e-4)) continue;
 		vec2 e_uv = emitters.pos_uv_z_radius[i].xy;
-		hvec3 e_col = hvec3(min(emitters.color_type[i].rgb * params.exposure_scale, vec3(8.0))) * vis;
+		hvec3 e_col = hvec3(min(emitters.color_type[i].rgb * exposure, vec3(8.0))) * vis;
 		vec2 axis_dir = normalize((e_uv - 0.5) * aspect + vec2(1e-6));
 		vec2 disp_vec = axis_dir * disp;
 		hvec3 ghosts = hvec3(0.0);
@@ -162,11 +170,12 @@ void main() {
 			uint n = min(emitters.count, 16u);
 			vec2 aspect = vec2(params.aspect_ratio, 1.0);
 			float inv_res_y = inv_size.y;
+			float exposure = emitter_exposure();
 			for (uint i = 0u; i < n; ++i) {
 				half vis = (params.occlusion_enabled != 0u) ? half(texelFetch(flare_vis, ivec2(int(i), 0), 0).r) : half(1.0);
 				if (vis <= half(1e-4)) continue;
 				vec2 e_uv = emitters.pos_uv_z_radius[i].xy;
-				hvec3 e_col = hvec3(min(emitters.color_type[i].rgb * params.exposure_scale, vec3(6.0))) * vis;
+				hvec3 e_col = hvec3(min(emitters.color_type[i].rgb * exposure, vec3(6.0))) * vis;
 				c += eval_starburst((uv - e_uv) * aspect, params.aperture_blades, params.blade_rotation_rad, params.starburst_intensity, inv_res_y) * e_col;
 			}
 		}

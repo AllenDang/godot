@@ -178,7 +178,13 @@ void main() {
 			ui_lin *= data.ui_paper_white_scale;
 			// Soft-knee HDR background scrim protection behind translucent/opaque UI over bright 3D highlights.
 			if (data.hdr_ui_scrim_scale > 0.0) {
-				float bg_luma = max(dot(color.rgb, vec3(0.2126, 0.7152, 0.0722)), 1e-5);
+				vec3 luma = vec3(0.2126, 0.7152, 0.0722);
+				if (data.target_color_space == DISPLAY_REC2020_PQ) {
+					luma = vec3(0.2627, 0.6780, 0.0593);
+				} else if (data.target_color_space == DISPLAY_P3_LINEAR || data.target_color_space == DISPLAY_P3_SRGB) {
+					luma = vec3(0.22897, 0.69174, 0.07929);
+				}
+				float bg_luma = max(dot(color.rgb, luma), 1e-5);
 				float scrim_cap = data.hdr_ui_scrim_scale;
 				float target_luma = bg_luma > scrim_cap ? (scrim_cap + (bg_luma - scrim_cap) * 0.15) : bg_luma;
 				float scrim_gain = mix(1.0, target_luma / bg_luma, smoothstep(0.05, 0.45, ui_a));

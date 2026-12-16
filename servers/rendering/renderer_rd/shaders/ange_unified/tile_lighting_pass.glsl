@@ -27,11 +27,13 @@ void main() {
 #ifdef USE_MULTIVIEW
 #extension GL_EXT_multiview : enable
 #define ViewIndex gl_ViewIndex
-#define projection_matrix scene_data.projection_matrix_view[ViewIndex]
+#define current_projection_matrix scene_data.projection_matrix_view[ViewIndex]
+#define prev_projection_matrix scene_data_block.prev_data.projection_matrix_view[ViewIndex]
 #define inv_projection_matrix scene_data.inv_projection_matrix_view[ViewIndex]
 #else
 #define ViewIndex 0
-#define projection_matrix scene_data.projection_matrix
+#define current_projection_matrix scene_data.projection_matrix
+#define prev_projection_matrix scene_data_block.prev_data.projection_matrix
 #define inv_projection_matrix scene_data.inv_projection_matrix
 #endif
 
@@ -79,7 +81,7 @@ hvec3 ange_view_dir_h(hvec3 d) {
 
 layout(push_constant, std430) uniform TileReflectionParams {
 	uint probe_count;
-	uint receiver_masks[8];
+	uint receiver_masks[4];
 }
 tile_lighting;
 
@@ -195,7 +197,9 @@ float ange_sample_omni_dp_pcf(texture2D shadow_tex, float blur_scale, vec2 coord
 // 6-Step Micro-Range Screen-Space Contact Shadows (SSCS):
 // Seals <4.5cm shadow-map normal-bias Peter-Panning gaps at object bases without casting staircase bands!
 float ange_eval_screen_contact_shadow(vec4 prev_clip_pos, vec3 view_geo_n, vec4 clip_dir, float view_dist, float frame_cnt) {
-	if ((tile_view_features & TILE_CONTACT_SHADOWS) == 0u || ange_lighting_disabled(ANGE_NO_CONTACT_SHADOW) || ange_unified.gi_sky_ambient_ground.w <= 0.5 || view_dist >= 20.0 || abs(projection_matrix[2][3]) < 0.5) {
+	if ((tile_view_features & TILE_CONTACT_SHADOWS) == 0u || ange_lighting_disabled(ANGE_NO_CONTACT_SHADOW) ||
+			ange_unified.gi_sky_ambient_ground.w <= 0.5 || view_dist >= 20.0 ||
+			abs(current_projection_matrix[2][3]) < 0.5 || abs(prev_projection_matrix[2][3]) < 0.5) {
 		return 1.0;
 	}
 	float dist_fade = 1.0 - smoothstep(12.0, 20.0, view_dist);
@@ -208,8 +212,8 @@ float ange_eval_screen_contact_shadow(vec4 prev_clip_pos, vec3 view_geo_n, vec4 
 	vec4 clip_origin = prev_clip_pos + (ange_unified.view_to_prev_clip * vec4(view_geo_n, 0.0)) * normal_bias;
 	vec4 pclip = clip_origin + clip_dir * (t_min + jitter * t_step);
 	vec4 dclip = clip_dir * t_step;
-	float proj32 = projection_matrix[3][2];
-	float proj22 = projection_matrix[2][2];
+	float proj32 = prev_projection_matrix[3][2];
+	float proj22 = prev_projection_matrix[2][2];
 	vec2 prev_depth_scale = ange_unified.gi_cascade_scroll_offset[2].yz;
 	vec2 depth_scale = prev_depth_scale.x > 0.0 ? prev_depth_scale : vec2(1.0);
 	vec2 half_ds = 0.5 * depth_scale;
@@ -597,7 +601,7 @@ void main() {
 	float view_ray_inv = inversesqrt(max(view_ray_len2, 1e-20));
 	float view_ray_len = view_ray_len2 * view_ray_inv;
 	vec3 view_ray_dir = view_seg * view_ray_inv;
-	hvec3 V = projection_matrix[3][3] > 0.5 ? hvec3(0.0, 0.0, 1.0) : hvec3(-view_ray_dir);
+	hvec3 V = current_projection_matrix[3][3] > 0.5 ? hvec3(0.0, 0.0, 1.0) : hvec3(-view_ray_dir);
 	float view_dist = max(-vertex.z, 1e-6);
 	float shadow_view_dist = max(view_dist, 0.05);
 
@@ -651,7 +655,7 @@ void main() {
 	vec4 prev_clip_pos = vec4(0.0);
 	bool have_prev_clip = false;
 	uint dir_count = sc_directional_lights(scene_data.directional_light_count);
-	uint receiver_mask = tile_lighting.receiver_masks[flags >> 5u];
+	uint receiver_mask = tile_lighting.receiver_masks[flags >> 6u];
 	bool one_sided = !(has_foliage || has_character) || shading_model == ANGE_SHADING_STANDARD_PBR || shading_model == ANGE_SHADING_CLEARCOAT;
 	for (uint i = 0u; i < dir_count; i++) {
 		if ((directional_lights.data[i].mask & receiver_mask) == 0u) {
@@ -1143,7 +1147,7 @@ void main() {
 					cc_ibl = max(hmat3(SCENE_REC709_TO_AP1) * cc_ibl, hvec3(0.0));
 				}
 				indirect_specular_light += cc_ibl * half(scene_data.IBL_exposure_normalization * scene_data.ambient_light_color_energy.a) * (cc_f * (half(1.0) - local_coat.a));
-			} else if (!sc_scene_use_reflection_cubemap()) {
+			} else if (!sc_scene_use_reflection_cubemap() && local_coat.a < half(1.0)) {
 				hvec3 flat_cc = working_acescg ? max(hmat3(SCENE_REC709_TO_AP1) * hvec3(ange_unified.flat_reflection.rgb), hvec3(0.0)) : hvec3(ange_unified.flat_reflection.rgb);
 				indirect_specular_light += flat_cc * (cc_f * (half(1.0) - local_coat.a));
 			}

@@ -320,7 +320,8 @@ void LensFlare::process(const Ref<RenderSceneBuffersRD> &rb, uint32_t eye, RID s
 			float exposure_scale;
 			float flare_scale;
 			float halation_scale;
-			uint32_t pad0, pad1, pad2;
+			int32_t eye;
+			uint32_t pad1, pad2;
 		};
 		static_assert(sizeof(Extract) == 16 && sizeof(Ghosts) == 64);
 		RID bright = texture(SNAME("bright"), quarter);
@@ -340,11 +341,11 @@ void LensFlare::process(const Ref<RenderSceneBuffersRD> &rb, uint32_t eye, RID s
 				settings.ghost_dispersion, settings.halo_radius, aspect, yaw, x, y,
 				settings.lens_flare_starburst_intensity, settings.blade_rotation_rad,
 				settings.aperture_blades, settings.lens_flare_occlusion_enabled ? 1u : 0u,
-				MAX(scale, 1e-4f), flare_scale, halation_scale, 0u, 0u, 0u
+				MAX(scale, 1e-4f), flare_scale, halation_scale, layer, 0u, 0u
 			};
-			dispatch(GHOSTS, quarter, params, sample(0, src), image(1, dst), u_ghost_emitters, sample_nearest(3, vis_read), sample_nearest(4, add_read));
+			dispatch(GHOSTS, quarter, params, sample(0, src), image(1, dst), u_ghost_emitters, sample_nearest(3, vis_read), sample_nearest(4, add_read), exposure(5));
 		};
-		run(bright, flare, 0, 0);
+		run(settings.lens_flare_occlusion_enabled ? black : bright, flare, 0, 0);
 		run(flare, bright, 1, 0);
 		run(bright, flare, 0, 1, (fuse_ana_into_flare || fuse_hal_into_flare) ? settings.lens_flare_intensity : 1.0f, add_scale);
 		settings.lens_flare_tex = rb->get_texture(scope, SNAME("flare"));

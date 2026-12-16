@@ -29,6 +29,8 @@ layout(set = 0, binding = 8, std140) uniform GiUpdateParams {
 	vec4 sky_top_and_prev_valid; // rgb = sky zenith irradiance, w = prev_screen_valid (1/0)
 	vec4 sky_ground; // rgb = ground bounce base
 	ivec4 slice_update_range; // x = z_slice_begin, y = z_slice_end, z = full_refresh, w = perspective_view_z_check
+	vec2 prev_depth_uv_scale;
+	vec2 color_uv_offset;
 }
 params;
 
@@ -193,7 +195,7 @@ void main() {
 					float ur = sqrt(fract(float(k) * (1.0 / 12.0) + rot_scr));
 					vec2 bdir = kVdcDir16[k];
 					vec2 suv = clamp(center_uv + (scr_rx * bdir.x + scr_ry * bdir.y) * ur, vec2(0.01), vec2(0.99));
-					float sd = textureLod(prev_scene_depth_tex, suv, 0.0).r;
+					float sd = textureLod(prev_scene_depth_tex, suv * params.prev_depth_uv_scale, 0.0).r;
 					if (sd <= 1e-5) {
 						continue;
 					}
@@ -208,7 +210,11 @@ void main() {
 					vec3 diff = spos - probe_pos;
 					float d2 = dot(diff, diff);
 					if (d2 < max_r2 && d2 > 0.04) {
-						vec3 raw_scol = min(textureLod(prev_scene_color_tex, suv, 0.0).rgb * lum_mult, vec3(6.0));
+						vec3 raw = textureLod(prev_scene_color_tex, suv + params.color_uv_offset, 0.0).rgb * lum_mult;
+						if (any(isnan(raw)) || any(isinf(raw))) {
+							continue;
+						}
+						vec3 raw_scol = min(raw, vec3(6.0));
 						float max_c = max(max(raw_scol.r, raw_scol.g), raw_scol.b);
 						float min_c = min(min(raw_scol.r, raw_scol.g), raw_scol.b);
 						float rel_sat = (max_c - min_c) / max(max_c, 1e-3);
@@ -243,8 +249,10 @@ void main() {
 		if (all(greaterThan(rel, vec3(0.5))) && all(lessThan(rel, vec3(31.5, 15.5, 31.5)))) {
 			vec3 prev_uvw = vec3(rel.x * (1.0 / 32.0), rel.y * (1.0 / 16.0), (rel.z + float(cascade) * 32.0) * (1.0 / 96.0));
 			vec4 prev_val = textureLod(prev_irradiance_l0, prev_uvw, 0.0);
-			total_l0 = mix(total_l0, prev_val.rgb, hysteresis);
-			sky_visibility = mix(sky_visibility, prev_val.a, hysteresis);
+			if (!any(isnan(prev_val)) && !any(isinf(prev_val))) {
+				total_l0 = mix(total_l0, prev_val.rgb, hysteresis);
+				sky_visibility = mix(sky_visibility, prev_val.a, hysteresis);
+			}
 		}
 	}
 

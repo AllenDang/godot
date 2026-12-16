@@ -1555,8 +1555,8 @@ void main() {
 #if defined(DEFER_GBUFFER_FOG) && !defined(FOG_DISABLED)
 #define FOG_DISABLED
 #endif
-	// The upper three bits select a full receiver layer mask for tile lighting.
-	uint gbuf_flags = ANGE_GBUF_FLAG_VALID | (draw_call.uv_offset_or_receiver_slot << 5u);
+	// Bits 6..7 select a receiver layer mask. Bit 5 marks thin geometry.
+	uint gbuf_flags = ANGE_GBUF_FLAG_VALID | (draw_call.uv_offset_or_receiver_slot << 6u);
 #ifdef SHADOWS_DISABLED
 	gbuf_flags |= ANGE_GBUF_FLAG_SHADOWS_DISABLED;
 #endif
