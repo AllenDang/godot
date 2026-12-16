@@ -237,11 +237,12 @@ bool trace_voxels_mat(vec3 start, vec3 direction, float max_t, out ivec3 cell, o
 			while (mask != 0u) {
 				int f = findLSB(mask);
 				mask &= mask - 1u;
-				uvec2 mat = voxel_surface(idx * 6 + f);
-				vec3 n_raw = decode_normal_raw(mat.x, f);
+				// Both words are written via atomicMax((depth << 24u) | low24), so their depth byte is identical.
+				uint mat_x = voxels.words[VOXEL_SURFACES + 2 * (idx * 6 + f)];
+				vec3 n_raw = decode_normal_raw(mat_x, f);
 				float denom = dot(direction, n_raw);
 				if (denom * denom > 1e-10 * dot(n_raw, n_raw)) {
-					float t = dot(voxel_face_center(cell, f, mat.y) - start, n_raw) / denom;
+					float t = dot(voxel_face_center(cell, f, mat_x) - start, n_raw) / denom;
 #ifdef ANGE_SAMPLE_WORLD_REFLECTION
 					// The reconstructed receiver can extend into adjacent occupied
 					// cells by one voxel diagonal. Skip only its outgoing crossings.
@@ -259,11 +260,12 @@ bool trace_voxels_mat(vec3 start, vec3 direction, float max_t, out ivec3 cell, o
 						nearest = t;
 						hit_face = f;
 						hit_denom = denom;
-						hit_mat = mat;
+						hit_mat.x = mat_x;
 					}
 				}
 			}
 			if (hit_face >= 0) {
+				hit_mat.y = voxels.words[VOXEL_SURFACES + 2 * (idx * 6 + hit_face) + 1];
 				hit_t = nearest;
 				hit_coverage = coverage;
 				return true;

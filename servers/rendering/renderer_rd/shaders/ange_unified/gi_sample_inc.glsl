@@ -329,7 +329,6 @@ vec4 ange_sample_screen_gi_bilateral_clip(vec3 world_pos, vec4 clip, out vec4 be
 		return mix(neutral, gi_val, confidence);
 	}
 
-	ivec2 size = ivec2(fsize);
 	float inv_exp = 1.0 / max(expected, 1e-5);
 	vec2 f = fract(pos);
 	vec4 weights = vec4(1.0 - f.x, f.x, 1.0 - f.x, f.x) * vec4(vec2(1.0 - f.y), vec2(f.y));
@@ -338,21 +337,47 @@ vec4 ange_sample_screen_gi_bilateral_clip(vec3 world_pos, vec4 clip, out vec4 be
 	if (total < 1e-5) {
 		return neutral;
 	}
+#if !defined(ANGE_FORWARD_WORLD_REFLECTIONS) && !defined(UBERSHADER)
+	// Exact 2-row hardware bilinear collapse: halves 8 texelFetch (4 BBs) to 4 overlapped
+	// textureLod (0 BBs). CLAMP_TO_EDGE matches clamp(q, 0, size-1) and sources are finite.
+	float wy0 = weights.x + weights.y;
+	float wy1 = weights.z + weights.w;
+	vec2 fbase = vec2(base) + vec2(0.5);
+	vec2 uv0 = (fbase + vec2(wy0 > 0.0 ? weights.y / wy0 : 0.0, 0.0)) * inv_fsize;
+	vec2 uv1 = (fbase + vec2(wy1 > 0.0 ? weights.w / wy1 : 0.0, 1.0)) * inv_fsize;
+	vec4 s0 = textureLod(sampler2D(gi_screen_short_range, SAMPLER_LINEAR_CLAMP), uv0, 0.0);
+	vec4 s1 = textureLod(sampler2D(gi_screen_short_range, SAMPLER_LINEAR_CLAMP), uv1, 0.0);
+	vec4 b0 = need_screen_bent ? textureLod(sampler2D(gi_screen_bent_normal, SAMPLER_LINEAR_CLAMP), uv0, 0.0) : vec4(0.0);
+	vec4 b1 = need_screen_bent ? textureLod(sampler2D(gi_screen_bent_normal, SAMPLER_LINEAR_CLAMP), uv1, 0.0) : vec4(0.0);
+	vec4 gi_sum = s0 * wy0 + s1 * wy1;
+	vec4 bent_sum = b0 * wy0 + b1 * wy1;
+	if (ao_only) {
+		gi_sum = vec4(0.0, 0.0, 0.0, gi_sum.r);
+	}
+#else
+	// Guarded 2-row bilinear collapse: keeps only 1 row live at a time and skips empty rows.
+	float wy0 = weights.x + weights.y;
+	float wy1 = weights.z + weights.w;
+	vec2 fbase = vec2(base) + vec2(0.5);
 	vec4 gi_sum = vec4(0.0), bent_sum = vec4(0.0);
-#ifdef GL_EXT_control_flow_attributes
-	[[unroll]]
-#endif
-	for (int tap = 0; tap < 4; tap++) {
-		float w = weights[tap];
-		if (w > 0.0) {
-			ivec2 q = clamp(base + ivec2(tap & 1, tap >> 1), ivec2(0), size - 1);
-			vec4 signal = texelFetch(sampler2D(gi_screen_short_range, SAMPLER_NEAREST_CLAMP), q, 0);
-			gi_sum += (ao_only ? vec4(0.0, 0.0, 0.0, signal.r) : signal) * w;
-			if (need_screen_bent) {
-				bent_sum += texelFetch(sampler2D(gi_screen_bent_normal, SAMPLER_NEAREST_CLAMP), q, 0) * w;
-			}
+	if (wy0 > 0.0) {
+		vec2 uv0 = (fbase + vec2(weights.y / wy0, 0.0)) * inv_fsize;
+		gi_sum = textureLod(sampler2D(gi_screen_short_range, SAMPLER_LINEAR_CLAMP), uv0, 0.0) * wy0;
+		if (need_screen_bent) {
+			bent_sum = textureLod(sampler2D(gi_screen_bent_normal, SAMPLER_LINEAR_CLAMP), uv0, 0.0) * wy0;
 		}
 	}
+	if (wy1 > 0.0) {
+		vec2 uv1 = (fbase + vec2(weights.w / wy1, 1.0)) * inv_fsize;
+		gi_sum += textureLod(sampler2D(gi_screen_short_range, SAMPLER_LINEAR_CLAMP), uv1, 0.0) * wy1;
+		if (need_screen_bent) {
+			bent_sum += textureLod(sampler2D(gi_screen_bent_normal, SAMPLER_LINEAR_CLAMP), uv1, 0.0) * wy1;
+		}
+	}
+	if (ao_only) {
+		gi_sum = vec4(0.0, 0.0, 0.0, gi_sum.r);
+	}
+#endif
 	float blen2 = need_screen_bent ? dot(bent_sum.xyz, bent_sum.xyz) : 1.0;
 	if (need_screen_bent && blen2 < 1e-10) {
 		return neutral;
