@@ -21,11 +21,44 @@ layout(local_size_x = 8, local_size_y = 8) in;
 layout(rgba16f, set = 0, binding = 0) uniform writeonly image2D radiance;
 layout(set = 0, binding = 6) uniform sampler2D depth_tex;
 layout(set = 0, binding = 9) uniform sampler3D ap_volume;
+// Half-resolution samples. Reprojection needs the selected UV in zw before writing RG32F history.
 layout(rgba32f, set = 0, binding = 10) uniform writeonly image2D distances;
 #if defined(CLOUD_PROC_DEEP) && !defined(CLOUD_HAS_VIRGA)
 layout(set = 0, binding = 14) uniform sampler2D weather_max;
-// Keep FP32 coordinate rounding well inside the 37.5 m filter margin.
+// Nearest cell k covers weather texels 8k-8 through 8k+15 (repeat).
+// Bilinear filtering costs half a texel, leaving 0.9375 km from either
+// cell edge. Budget 0.75 km per axis plus 0.1875 km for rounding.
 const float WEATHER_COORD_LIMIT = 32768.0;
+const float WEATHER_SPAN = 1.5;
+
+// A lifted probe must resume normal sampling at exactly its original
+// distance and step index. Return true only after consuming a clear run.
+bool skip_empty_probes(vec2 offset, vec2 ray, float span, float end, float coarse, int budget,
+		inout float start, inout int i, inout float probe) {
+	float limit = min(end, start + max(coarse, span));
+	// Long strides test just the original probe.
+	float mid = coarse > span ? probe : 0.5 * (start + limit);
+	vec2 centre = (offset + ray * mid) + p.eye.xz - p.wind.xy + 0.5 * p.wind.zw;
+	if (textureLod(weather_max, centre / 64.0, 0.0).r != 0.0) return false;
+
+#ifdef CLOUD_TERRAIN
+	bool check_ridges = !outside_relief((offset + ray * start + p.eye.xz) * 1000.0,
+			(offset + ray * limit + p.eye.xz) * 1000.0);
+#endif
+	for (;;) {
+#ifdef CLOUD_TERRAIN
+		// Relief is the only remaining source of coverage. Test each
+		// actual probe since a narrow ridge can lie between the endpoints.
+		if (check_ridges && ridge_lift(ridge_height((offset + ray * probe + p.eye.xz) * 1000.0)) > 0.0) return false;
+#endif
+		start = min(end, start + coarse);
+		float next = start + coarse;
+		if (i + 1 >= budget || start >= end || next > limit) break;
+		++i;
+		probe = min(end, start + 0.5 * coarse);
+	}
+	return true;
+}
 #endif
 
 #ifdef CLOUD_HAS_VIRGA
@@ -59,12 +92,17 @@ void virga(vec3 eye, vec3 ray, float scene, float seed, inout vec3 L, inout floa
 	vec3 rain_L = vec3(0);
 	float rain_T = 1.0, rain_moment = 0.0;
 	for (int i = 0; i < 16 && rain_T >= 0.01; ++i) {
-		float t = start + ds * (float(i) + fract(seed + float(i) * 0.754878));
+		float jitter = fract(seed + float(i) * 0.754878);
+		float t = start + ds * (float(i) + jitter);
 		vec3 pos = eye + ray * t;
 		// Trace a falling column back to its generating cell at 12 m/s.
 		vec2 coord = pos.xz - p.wind.xy - wind_fall * (p.shell.x - pos.y);
+#ifdef CLOUD_PROC_DEEP
+		float mask = textureLod(weather_tex, coord * (1.0 / 64.0), 0.0).b;
+#else
 		vec4 cell = textureLod(weather_tex, coord * (1.0 / 64.0), 0.0);
 		float mask = p.ground.w > 0.0 ? smoothstep(0.5, 0.9, cell.r) : cell.b;
+#endif
 		if (mask <= 0.0) continue;
 		float falloff = smoothstep(0.2, 0.9, t) * smoothstep(0.0, 0.38, pos.y * inv_shell_x);
 		// A falling drop trails the moving cell. Two transverse scales
@@ -106,25 +144,25 @@ void main() {
 	if (any(greaterThanEqual(id, imageSize(radiance)))) return;
 	ivec2 size = textureSize(depth_tex, 0);
 	int frame = int(view.settings.w);
-	ivec2 full_px = min(id * 2 + bayer_offset(frame), size - 1);
-	float z = texelFetch(depth_tex, full_px, 0).r;
-	// Alternate foreground and background only on discontinuities. Start
-	// with the Bayer centre so ties still cycle through the actual pixels.
-	float nearest = z, farthest = z;
-	ivec2 near_px = full_px, far_px = full_px;
-	for (int i = 1; i < 4; ++i) {
-		ivec2 px = min(id * 2 + bayer_offset(frame + i), size - 1);
-		float depth = texelFetch(depth_tex, px, 0).r;
-		if (depth < farthest) { farthest = depth; far_px = px; }
-		if (depth > nearest) { nearest = depth; near_px = px; }
-	}
+	// Clamp-to-edge repeats the last row/column for odd extents. Rotate
+	// row-major depths into frame, frame+1, frame+2, frame+3 Bayer order.
+	vec4 row = textureGather(depth_tex, vec2(id * 2 + 1) / vec2(size)).wzxy;
+	vec4 depths = row.xwyz;
+	if ((frame & 2) != 0) depths = depths.zwxy;
+	if ((frame & 1) != 0) depths = depths.yzwx;
+	float nearest = max(max(depths.x, depths.y), max(depths.z, depths.w));
+	float farthest = min(min(depths.x, depths.y), min(depths.z, depths.w));
+	float z = depths.x;
+	int phase = frame;
 	if (nearest - farthest > 0.03 * nearest) {
 		// Always cover an isolated sky opening. Nearer surfaces can
 		// reject a layer behind them, but cannot reconstruct a missing sky.
 		bool foreground = farthest > 0.0 && ((id.x + id.y + frame) & 1) == 0;
-		full_px = foreground ? near_px : far_px;
 		z = foreground ? nearest : farthest;
+		// A tie belongs to the first matching Bayer phase.
+		phase += z == depths.x ? 0 : (z == depths.y ? 1 : (z == depths.z ? 2 : 3));
 	}
+	ivec2 full_px = min(id * 2 + bayer_offset(phase), size - 1);
 	vec2 uv = (vec2(full_px) + 0.5) / vec2(size);
 	vec3 eye, ray;
 	camera_ray(uv, eye, ray);
@@ -172,7 +210,13 @@ void main() {
 		bool high = view.settings.z >= 2.0;
 		bool ultra = view.settings.z >= 3.0;
 #if defined(CLOUD_PROC_DEEP) && !defined(CLOUD_HAS_VIRGA)
-		bool can_skip = dot(p.wind.zw, p.wind.zw) <= 0.45 * 0.45 && all(lessThan(abs(eye.xz * 0.001), vec2(WEATHER_COORD_LIMIT)));
+		// For 0 < h < 1, centring shear at h = 0.5 costs half its
+		// extent on each axis. Shorten the interval in stronger winds.
+		float span = WEATHER_SPAN - max(abs(p.wind.z), abs(p.wind.w));
+		// At coverage >= 0.84 even the minimum generated cover is
+		// (0.84 - 1) * 1.85 + 0.30 = 0.004, above one UNORM8 step.
+		bool can_skip = p.shell.z < 0.84 && span > 0.0 && all(lessThanEqual(abs(ray.xz), vec2(1.0))) &&
+				all(lessThan(max(abs(offset.xz), abs(p.eye.xz)), vec2(WEATHER_COORD_LIMIT)));
 #endif
 		// A grazing ray can leave the shell through its inner wall and
 		// enter again. March only the occupied intervals, in front-to-back order.
@@ -189,30 +233,7 @@ void main() {
 					vec3 coord;
 					float probe = min(end, start + 0.5 * coarse);
 #if defined(CLOUD_PROC_DEEP) && !defined(CLOUD_HAS_VIRGA)
-					if (can_skip) {
-						float limit = min(end, start + max(coarse, min(1.0, 0.5 * (end - start))));
-						// For a long stride only the original midpoint is tested.
-						// Otherwise every skipped probe is within 0.5 km of mid.
-						float mid = coarse > 1.0 ? probe : 0.5 * (start + limit);
-						vec2 centre = (offset.xz + ray.xz * mid) + p.eye.xz - p.wind.xy + 0.5 * p.wind.zw;
-#ifdef CLOUD_TERRAIN
-						bool clear_of_relief = outside_relief((offset.xz + ray.xz * start + p.eye.xz) * 1000.0,
-								(offset.xz + ray.xz * limit + p.eye.xz) * 1000.0);
-#else
-						const bool clear_of_relief = true;
-#endif
-						// With 0 < h < 1, shear adds at most 0.225 km.
-						if (clear_of_relief && textureLod(weather_max, centre / 64.0, 0.0).r == 0.0) {
-							// Preserve the original stride additions, jitter index and
-							// remaining step budget when advancing through clear air.
-							start = min(end, start + coarse);
-							while (i + 1 < budget && start < end && start + coarse <= limit) {
-								start += coarse;
-								++i;
-							}
-							continue;
-						}
-					}
+					if (can_skip && skip_empty_probes(offset.xz, ray.xz, span, end, coarse, budget, start, i, probe)) continue;
 #endif
 					if (base_shape_only(offset + ray * probe, deck, h, coord) <= 0.0) {
 						start = min(end, start + coarse);

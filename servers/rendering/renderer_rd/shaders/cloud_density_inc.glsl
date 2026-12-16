@@ -81,6 +81,11 @@ float ridge_height(vec2 world) {
 		return textureLod(horizon_max_height, uv, 1.0).r * relief.heights.w;
 	return 0.0;
 }
+
+float ridge_lift(float ridge) {
+	if (ridge <= 0.0) return 0.0;
+	return smoothstep(-550.0, 250.0, ridge - 1000.0 * p.shell.x);
+}
 #endif
 
 // An upper bound before subtractive erosion. Empty steps skip all curl taps.
@@ -133,14 +138,12 @@ float base_shape_only(vec3 pos, out Deck deck, out float h, out vec3 coord) {
 #ifdef CLOUD_TERRAIN
 	if (deck.coverage <= 0.0 && outside_relief(world, world)) return 0.0;
 	float ridge = ridge_height(world);
-	if (ridge > 0.0) {
-		float lift = smoothstep(-550.0, 250.0, ridge - 1000.0 * p.shell.x);
-		if (lift > 0.0) {
-			vec2 wind = p.wind.zw * inversesqrt(max(dot(p.wind.zw, p.wind.zw), 1e-4));
-			float rise = ridge - ridge_height(world - wind * 320.0);
-			deck.bottom += lift * 0.14;
-			deck.coverage = min(1.0, deck.coverage + lift * (0.07 + 0.24 * smoothstep(0.0, 220.0, rise)));
-		}
+	float lift = ridge_lift(ridge);
+	if (lift > 0.0) {
+		vec2 wind = p.wind.zw * inversesqrt(max(dot(p.wind.zw, p.wind.zw), 1e-4));
+		float rise = ridge - ridge_height(world - wind * 320.0);
+		deck.bottom += lift * 0.14;
+		deck.coverage = min(1.0, deck.coverage + lift * (0.07 + 0.24 * smoothstep(0.0, 220.0, rise)));
 	}
 #endif
 	// Sea and terrain can add coverage. Reject only after both contributions.
