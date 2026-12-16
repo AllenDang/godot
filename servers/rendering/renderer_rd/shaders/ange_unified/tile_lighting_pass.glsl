@@ -533,8 +533,7 @@ void main() {
 		}
 	}
 
-	vec3 world_pos = vec3(0.0);
-	bool have_world_pos = false;
+	vec3 world_pos = ange_inv_view_point(vertex);
 	half dielectric_f0 = half(0.16) * specular * specular;
 	hvec3 f0 = mix(hvec3(dielectric_f0), albedo, hvec3(metallic));
 #ifdef TILE_EXTENDED_SHADING
@@ -567,55 +566,44 @@ void main() {
 	bool have_prev_clip = false;
 	uint dir_count = sc_directional_lights(scene_data.directional_light_count);
 	uint receiver_mask = tile_lighting.receiver_masks[flags >> 5u];
+	// Characters and two-sided materials also receive wrapped or transmitted light.
+	bool front_only = !(has_foliage || has_character) || shading_model == ANGE_SHADING_STANDARD_PBR || shading_model == ANGE_SHADING_CLEARCOAT;
 	for (uint i = 0u; i < dir_count; i++) {
-		if ((directional_lights.data[i].mask & receiver_mask) == 0u) {
-			continue;
-		}
 		// DirectionalLightData.direction is pre-normalized in LightStorage::update_light_buffers.
 		vec3 L = directional_lights.data[i].direction;
 		float size_A = sc_use_light_soft_shadows() ? clamp(directional_lights.data[i].size, 0.0, 1.0) : 0.0;
-		// These two BRDFs have zero response outside the finite light's hemisphere.
-		// Characters and two-sided materials also receive wrapped or transmitted light.
-		if ((!(has_foliage || has_character) || shading_model == ANGE_SHADING_STANDARD_PBR || shading_model == ANGE_SHADING_CLEARCOAT) && dot(N, L) + size_A <= 0.0) {
-			continue;
-		}
-		float shadow = 1.0;
-		if ((tile_view_features & TILE_DIRECTIONAL_SHADOWS) != 0u && (flags & ANGE_GBUF_FLAG_SHADOWS_DISABLED) == 0u && directional_lights.data[i].shadow_opacity > 0.001) {
-			float s_pssm = ange_eval_directional_pssm_shadow(i, vertex, geo_N, scene_data.taa_frame_count);
-			if ((tile_view_features & TILE_CONTACT_SHADOWS) != 0u && view_dist < 20.0 && s_pssm > 0.02 && (!has_foliage || shading_model != ANGE_SHADING_TWO_SIDED_FOLIAGE) && dot(geo_N, L) > 0.02) {
-				if (!have_world_pos) {
-					world_pos = ange_inv_view_point(vertex);
-					have_world_pos = true;
+		bool active_dir_light = (directional_lights.data[i].mask & receiver_mask) != 0u && (!front_only || dot(N, L) + size_A > 0.0);
+		if (active_dir_light) {
+			float shadow = 1.0;
+			if ((tile_view_features & TILE_DIRECTIONAL_SHADOWS) != 0u && (flags & ANGE_GBUF_FLAG_SHADOWS_DISABLED) == 0u && directional_lights.data[i].shadow_opacity > 0.001) {
+				float s_pssm = ange_eval_directional_pssm_shadow(i, vertex, geo_N, scene_data.taa_frame_count);
+				if ((tile_view_features & TILE_CONTACT_SHADOWS) != 0u && view_dist < 20.0 && s_pssm > 0.02 && (!has_foliage || shading_model != ANGE_SHADING_TWO_SIDED_FOLIAGE) && dot(geo_N, L) > 0.02) {
+					if (!have_prev_clip) {
+						prev_clip_pos = ange_unified.prev_view_proj * vec4(world_pos, 1.0);
+						have_prev_clip = true;
+					}
+					// inv_view_matrix 3x3 is orthonormalized in RendererSceneCull; inputs are unit vectors.
+					vec3 cs_world_geo_N = ange_inv_view_dir(geo_N);
+					vec4 cs_clip_dir = (i == 0u) ? ange_unified.primary_sun_prev_clip_dir : (ange_unified.prev_view_proj * vec4(ange_inv_view_dir(L), 0.0));
+					s_pssm *= ange_eval_screen_contact_shadow(prev_clip_pos, cs_world_geo_N, cs_clip_dir, view_dist, scene_data.taa_frame_count);
 				}
-				if (!have_prev_clip) {
-					prev_clip_pos = ange_unified.prev_view_proj * vec4(world_pos, 1.0);
-					have_prev_clip = true;
-				}
-				// inv_view_matrix 3x3 is orthonormalized in RendererSceneCull; inputs are unit vectors.
-				vec3 cs_world_geo_N = ange_inv_view_dir(geo_N);
-				vec4 cs_clip_dir = (i == 0u) ? ange_unified.primary_sun_prev_clip_dir : (ange_unified.prev_view_proj * vec4(ange_inv_view_dir(L), 0.0));
-				s_pssm *= ange_eval_screen_contact_shadow(prev_clip_pos, cs_world_geo_N, cs_clip_dir, view_dist, scene_data.taa_frame_count);
+				shadow = mix(1.0, s_pssm, directional_lights.data[i].shadow_opacity);
 			}
-			shadow = mix(1.0, s_pssm, directional_lights.data[i].shadow_opacity);
-		}
 
-		if (shadow > 1e-5) {
-			vec3 l_rad = directional_lights.data[i].color * directional_lights.data[i].energy;
-			if ((tile_view_features & TILE_WATER_RECEIVER) != 0u && i == 0u && ange_unified.water_caustic_params.x > 0.0) {
-				if (!have_world_pos) {
-					world_pos = ange_inv_view_point(vertex);
-					have_world_pos = true;
+			if (shadow > 1e-5) {
+				vec3 l_rad = directional_lights.data[i].color * directional_lights.data[i].energy;
+				if ((tile_view_features & TILE_WATER_RECEIVER) != 0u && i == 0u && ange_unified.water_caustic_params.x > 0.0) {
+					float wy = water_receiver_surface_y_above(world_pos);
+					if (wy > -1e4 && wy - world_pos.y > 0.08) {
+						l_rad *= water_receiver_sun(world_pos, wy, ange_inv_view_dir(L));
+					}
 				}
-				float wy = water_receiver_surface_y_above(world_pos);
-				if (wy > -1e4 && wy - world_pos.y > 0.08) {
-					l_rad *= water_receiver_sun(world_pos, wy, ange_inv_view_dir(L));
-				}
+				ange_eval_direct_brdf(
+						N, V, L, size_A, hvec3(min(l_rad, vec3(65000.0))), half(shadow), half(directional_lights.data[i].specular),
+						shading_model, albedo, roughness, r_clamped_px, alpha_px, metallic, f0, f90_px,
+						ndotv_brdf, fdv_s5_px, kc_ev_clamped, have_kc_ev, kc_prefactor_px, have_kc_prefactor, g1.b, g2_h.g, g2_h.b,
+						diffuse_light, direct_specular_light);
 			}
-			ange_eval_direct_brdf(
-					N, V, L, size_A, hvec3(min(l_rad, vec3(65000.0))), half(shadow), half(directional_lights.data[i].specular),
-					shading_model, albedo, roughness, r_clamped_px, alpha_px, metallic, f0, f90_px,
-					ndotv_brdf, fdv_s5_px, kc_ev_clamped, have_kc_ev, kc_prefactor_px, have_kc_prefactor, g1.b, g2_h.g, g2_h.b,
-					diffuse_light, direct_specular_light);
 		}
 	}
 
@@ -873,9 +861,6 @@ void main() {
 	vec3 world_normal = vec3(0.0, 1.0, 0.0);
 	bool need_world_space = (flags & ANGE_GBUF_FLAG_AMBIENT_DISABLED) == 0u || (tile_view_features & TILE_CAPSULE_AO) != 0u;
 	if (need_world_space) {
-		if (!have_world_pos) {
-			world_pos = ange_inv_view_point(vertex);
-		}
 		world_normal = ange_inv_view_dir(N);
 	}
 	half capsule_ambient_ao = (tile_view_features & TILE_CAPSULE_AO) != 0u ? half(ange_eval_capsule_ambient_ao(world_pos, world_normal)) : half(1.0);

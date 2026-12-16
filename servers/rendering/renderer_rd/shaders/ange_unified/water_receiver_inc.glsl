@@ -114,7 +114,7 @@ void water_wet_material(vec3 p, float abs_world_ny, vec2 heights, inout vec3 bas
 			* (1.0 - smoothstep(top - mix(0.28, 0.19, wall), top, p.y));
 	float luma = dot(base, vec3(0.2126, 0.7152, 0.0722));
 	vec3 saturated = max(vec3(0.0), base + (base - luma) * 0.16);
-	base = mix(base, saturated * (0.56 - 0.09 * trails), wet);
+	base = mix(base, saturated * (0.64 - 0.09 * trails), wet);
 	float film = smoothstep(0.24, 0.52, band);
 	rough = mix(rough, mix(mix(0.14, 0.12, film), 0.06, max(grain, trails)), wet);
 }

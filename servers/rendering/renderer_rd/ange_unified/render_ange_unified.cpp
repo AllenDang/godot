@@ -846,6 +846,7 @@ void RenderAngeUnified::_populate_render_pass_uniforms(LocalVector<RD::Uniform> 
 				? light_storage->directional_shadow_get_texture()
 				: texture_storage->texture_rd_get_default(RendererRD::TextureStorage::DEFAULT_RD_TEXTURE_DEPTH);
 		r_uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_TEXTURE, 5, dsh_tex));
+		r_uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_TEXTURE, 30, shadow_tiles.texture_for(dsh_tex)));
 	}
 
 	{
@@ -1030,6 +1031,7 @@ void RenderAngeUnified::_build_base_render_pass_uset_key(RenderPassUsetKey &r_ke
 	r_key.dsh_tex = (p_use_directional_shadow_atlas && light_storage->directional_shadow_get_texture().is_valid())
 			? light_storage->directional_shadow_get_texture()
 			: def_depth;
+	r_key.dsh_minmax = shadow_tiles.texture_for(r_key.dsh_tex);
 
 	const RID def_lm = texture_storage->texture_rd_get_default(RendererRD::TextureStorage::DEFAULT_RD_TEXTURE_2D_ARRAY_WHITE);
 	const uint32_t lm_count = p_render_data ? (uint32_t)p_render_data->lightmaps->size() : 0u;
@@ -1171,6 +1173,7 @@ RID RenderAngeUnified::_resolve_cached_render_pass_uset(const RenderPassUsetKey 
 		rp_uniform_template.push_back(RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 25, p_key.fb_buf));
 #endif
 		rp_uniform_template.push_back(RD::Uniform(RD::UNIFORM_TYPE_UNIFORM_BUFFER, 29, p_key.unified_ubo));
+		rp_uniform_template.push_back(RD::Uniform(RD::UNIFORM_TYPE_TEXTURE, 30, p_key.dsh_minmax));
 		rp_uniform_template.push_back(RD::Uniform(RD::UNIFORM_TYPE_TEXTURE, 32, p_key.gi_l0));
 		rp_uniform_template.push_back(RD::Uniform(RD::UNIFORM_TYPE_TEXTURE, 33, p_key.gi_l1));
 		rp_uniform_template.push_back(RD::Uniform(RD::UNIFORM_TYPE_TEXTURE, 34, p_key.short_range));
@@ -1231,6 +1234,7 @@ RID RenderAngeUnified::_resolve_cached_render_pass_uset(const RenderPassUsetKey 
 		rp_uniform_template[idx++] = RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 25, p_key.fb_buf);
 #endif
 		rp_uniform_template[idx++] = RD::Uniform(RD::UNIFORM_TYPE_UNIFORM_BUFFER, 29, p_key.unified_ubo);
+		rp_uniform_template[idx++] = RD::Uniform(RD::UNIFORM_TYPE_TEXTURE, 30, p_key.dsh_minmax);
 		rp_uniform_template[idx++] = RD::Uniform(RD::UNIFORM_TYPE_TEXTURE, 32, p_key.gi_l0);
 		rp_uniform_template[idx++] = RD::Uniform(RD::UNIFORM_TYPE_TEXTURE, 33, p_key.gi_l1);
 		rp_uniform_template[idx++] = RD::Uniform(RD::UNIFORM_TYPE_TEXTURE, 34, p_key.short_range);
@@ -1421,6 +1425,73 @@ AABB RenderAngeUnified::get_world_probe_region(const Ref<RenderSceneBuffers> &p_
 			RSG::rasterizer->get_frame_number(), quality.world_rays, quality.world_refresh_frames, reflections);
 }
 
+void RenderAngeUnified::_update_directional_shadow_tiles(RID p_atlas) {
+	RD *rd = RD::get_singleton();
+	const uint32_t usage = RD::TEXTURE_USAGE_STORAGE_BIT | RD::TEXTURE_USAGE_SAMPLING_BIT;
+	if (p_atlas.is_null()) {
+		return;
+	}
+	if (shadow_tiles.version.is_null()) {
+		if (!rd->texture_is_format_supported_for_usage(RD::DATA_FORMAT_R32G32_SFLOAT, usage)) {
+			return;
+		}
+		shadow_tiles.shader.initialize({ "", "#define DILATE\n" });
+		shadow_tiles.version = shadow_tiles.shader.version_create();
+		for (int i = 0; i < 2; i++) {
+			RID shader = shadow_tiles.shader.version_get_shader(shadow_tiles.version, i);
+			if (shader.is_valid()) {
+				shadow_tiles.pipelines[i] = rd->compute_pipeline_create(shader);
+			}
+		}
+	}
+	if (shadow_tiles.pipelines[0].is_null() || shadow_tiles.pipelines[1].is_null()) {
+		return;
+	}
+
+	const Size2i atlas_size = rd->texture_size(p_atlas);
+	const Size2i size((atlas_size.x + 15) / 16, (atlas_size.y + 15) / 16);
+	if (shadow_tiles.size != size) {
+		for (RID rid : { shadow_tiles.raw, shadow_tiles.dilated }) {
+			if (rid.is_valid()) {
+				rd->free_rid(rid);
+			}
+		}
+		RD::TextureFormat format;
+		format.format = RD::DATA_FORMAT_R32G32_SFLOAT;
+		format.usage_bits = usage;
+		format.width = size.x;
+		format.height = size.y;
+		shadow_tiles.raw = rd->texture_create(format, RD::TextureView());
+		shadow_tiles.dilated = rd->texture_create(format, RD::TextureView());
+		shadow_tiles.size = size;
+	}
+	if (shadow_tiles.raw.is_null() || shadow_tiles.dilated.is_null()) {
+		return;
+	}
+
+	const RID sampler = RendererRD::MaterialStorage::get_singleton()->sampler_rd_get_default(RSE::CANVAS_ITEM_TEXTURE_FILTER_NEAREST, RSE::CANVAS_ITEM_TEXTURE_REPEAT_DISABLED);
+	RID sets[2];
+	for (int i = 0; i < 2; i++) {
+		sets[i] = UniformSetCacheRD::get_singleton()->get_cache(shadow_tiles.shader.version_get_shader(shadow_tiles.version, i), 0,
+				RD::Uniform(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 0, { sampler, i == 0 ? p_atlas : shadow_tiles.raw }),
+				RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 1, i == 0 ? shadow_tiles.raw : shadow_tiles.dilated));
+		if (sets[i].is_null()) {
+			return;
+		}
+	}
+
+	RD::ComputeListID cl = rd->compute_list_begin();
+	rd->compute_list_bind_compute_pipeline(cl, shadow_tiles.pipelines[0]);
+	rd->compute_list_bind_uniform_set(cl, sets[0], 0);
+	rd->compute_list_dispatch(cl, size.x, size.y, 1);
+	rd->compute_list_add_barrier(cl);
+	rd->compute_list_bind_compute_pipeline(cl, shadow_tiles.pipelines[1]);
+	rd->compute_list_bind_uniform_set(cl, sets[1], 0);
+	rd->compute_list_dispatch_threads(cl, size.x, size.y, 1);
+	rd->compute_list_end();
+	shadow_tiles.source_atlas = p_atlas;
+}
+
 void RenderAngeUnified::_render_scene_shadows(RenderDataRD *p_render_data, RID p_primary_sun, const Vector3 &p_sun_direction) {
 	auto *light_storage = RendererRD::LightStorage::get_singleton();
 	const Transform3D &cam_xform = p_render_data->scene_data->cam_transform;
@@ -1533,6 +1604,11 @@ void RenderAngeUnified::_render_scene_shadows(RenderDataRD *p_render_data, RID p
 		_render_shadow_process();
 		_render_shadow_end(p_render_data->render_buffers, RendererEnvironmentStorage::get_singleton()->environment_get_unified_lighting(p_render_data->environment).far_leaf_cutout);
 
+		if (!p_render_data->directional_shadows.is_empty() && p_render_data->directional_light_soft_shadows &&
+				light_storage->has_directional_shadows(p_render_data->directional_light_count)) {
+			_update_directional_shadow_tiles(light_storage->directional_shadow_get_texture());
+		}
+
 		if (want_rsm) {
 			hybrid_gi.mark_rsm_rendered(cam_xform.origin, p_sun_direction, rsm_proj, rsm_xform);
 		}
@@ -1577,6 +1653,7 @@ RenderAngeUnified::TileLightFeatures RenderAngeUnified::_build_unified_lighting_
 	active_ubo_cpu.sdsm_active = !p_is_reflection_probe && p_rb_data.is_valid() && p_rb_data->sdsm.requested && p_rb_data->sdsm.depths.x > 0.0;
 	current_screen_gi = {};
 	current_prev_depth_tex = RID();
+	shadow_tiles.source_atlas = RID();
 
 	if (p_is_reflection_probe || p_rb_data.is_null()) {
 		if (p_is_reflection_probe && p_render_data->render_shadow_count > 0) {
@@ -5394,6 +5471,12 @@ RenderAngeUnified::RenderAngeUnified() {
 
 	// Initialize unified lighting & GI GPU subsystems:
 	kulla_conty_lut.initialize();
+	// The full depth interval forces the original PCSS path until the map is ready.
+	RD::TextureFormat neutral_bounds;
+	neutral_bounds.format = RD::DATA_FORMAT_R8G8_UNORM;
+	neutral_bounds.usage_bits = RD::TEXTURE_USAGE_SAMPLING_BIT;
+	shadow_tiles.fallback = RD::get_singleton()->texture_create(neutral_bounds, RD::TextureView(), { Vector<uint8_t>{ 0, 255 } });
+
 	// Encode the fourth root so even the last transmission sample is a normal half.
 	Vector<uint8_t> water_bytes;
 	water_bytes.resize(WaterAbsorption::width * 2 * sizeof(uint16_t));
@@ -5479,6 +5562,15 @@ RenderAngeUnified::~RenderAngeUnified() {
 		}
 	}
 	tile_lighting_pipelines.clear();
+
+	for (RID rid : { shadow_tiles.raw, shadow_tiles.dilated, shadow_tiles.fallback, shadow_tiles.pipelines[0], shadow_tiles.pipelines[1] }) {
+		if (rid.is_valid()) {
+			rd->free_rid(rid);
+		}
+	}
+	if (shadow_tiles.version.is_valid()) {
+		shadow_tiles.shader.version_free(shadow_tiles.version);
+	}
 
 	if (sdsm_version.is_valid()) {
 		rd->free_rid(sdsm_pipeline);

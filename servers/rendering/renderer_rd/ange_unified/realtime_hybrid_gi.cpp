@@ -683,7 +683,8 @@ void WaterReflectionBuffers::prepare(Ref<RenderSceneBuffersRD> rb, Size2i extent
 	const uint32_t compute = RD::TEXTURE_USAGE_STORAGE_BIT | RD::TEXTURE_USAGE_SAMPLING_BIT;
 	water_pre_depth = rb->create_texture(ctx, SNAME("water_pre_depth"), RD::DATA_FORMAT_R32_SFLOAT, raster, RD::TEXTURE_SAMPLES_1, size, 1);
 	water_pre_normal_rough = rb->create_texture(ctx, SNAME("water_pre_normal_rough"), RD::DATA_FORMAT_R16G16B16A16_SFLOAT, raster, RD::TEXTURE_SAMPLES_1, size, 1);
-	RID depth = rb->create_texture(ctx, SNAME("water_depth_test"), RD::DATA_FORMAT_D16_UNORM, RD::TEXTURE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT, RD::TEXTURE_SAMPLES_1, size, 1, 1, true, true);
+	RID depth = rb->create_texture(ctx, SNAME("water_depth_test"), RD::DATA_FORMAT_D16_UNORM,
+			RD::TEXTURE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT | RD::TEXTURE_USAGE_TRANSIENT_BIT, RD::TEXTURE_SAMPLES_1, size, 1, 1, true, true);
 	framebuffer = FramebufferCacheRD::get_singleton()->get_cache(water_pre_depth, water_pre_normal_rough, depth);
 	water_refl_raw = rb->create_texture(ctx, SNAME("water_refl_raw"), RD::DATA_FORMAT_R16G16B16A16_SFLOAT, compute, RD::TEXTURE_SAMPLES_1, size, 1);
 	water_refl_hit_dist = rb->create_texture(ctx, SNAME("water_refl_hit_dist"), RD::DATA_FORMAT_R16_SFLOAT, compute, RD::TEXTURE_SAMPLES_1, size, 1);
@@ -967,7 +968,7 @@ void RealtimeHybridGI::produce_water_pyramid(Ref<RenderSceneBuffersRD> rb, Scree
 	sp.linear_radiance = 1;
 	sp.history_valid = m1_valid;
 	RD::get_singleton()->buffer_update(screen_params_ubo, 0, sizeof(sp), &sp);
-	reduce_pyramid(rc, slot, rb->get_depth_texture(), rb->get_internal_texture(), true);
+	reduce_pyramid(rc, slot, saved_depth.is_valid() ? saved_depth : rb->get_depth_texture(), rb->get_internal_texture(), true);
 	rc.produced_frame = frame;
 	rc.produced_slot = slot;
 	rc.produced_projection = projection;

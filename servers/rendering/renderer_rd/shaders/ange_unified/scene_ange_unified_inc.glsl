@@ -467,6 +467,8 @@ layout(set = 1, binding = 29, std140) uniform AngeUnifiedParamsBlock {
 ange_unified_block;
 #define ange_unified ange_unified_block.data
 
+layout(set = 1, binding = 30) uniform texture2D directional_shadow_minmax;
+
 // Disabled features in a reserved component of the clipmap parameters.
 // Zero preserves the default path, including reflection-probe capture.
 const uint ANGE_NO_SCREEN_AO = 1u;

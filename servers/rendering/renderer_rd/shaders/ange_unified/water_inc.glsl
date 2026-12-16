@@ -34,7 +34,7 @@ vec3 water_refracted(vec2 screen_uv, vec3 surface, vec3 geo_n, vec3 n, vec3 view
 	float distance_m = length(hit.xyz - surface);
 	float blend = smoothstep(0.015, 0.18, distance_m);
 	if (ange_unified.water_budget.y >= 3.0) blend *= 1.0 - smoothstep(18.0, 32.0, length(surface));
-	if (blend <= 0.0) return water_scene_rgb(screen_uv);
+	if (blend <= 0.001) return water_scene_rgb(screen_uv);
 
 	// Anchor the bend at the opaque hit. Only the wave perturbation gets
 	// the longer lever arm, even when a refracted ray is parallel to the screen.
@@ -77,7 +77,7 @@ vec3 water_refracted(vec2 screen_uv, vec3 surface, vec3 geo_n, vec3 n, vec3 view
 	blend *= 1.0 - smoothstep(0.28, 0.70, jump) * shallow;
 	vec2 edge = min(uv, 1.0 - uv) * size_f;
 	blend *= smoothstep(1.0, 3.0, min(edge.x, edge.y));
-	if (blend <= 0.0) return water_scene_rgb(screen_uv);
+	if (blend <= 0.001) return water_scene_rgb(screen_uv);
 	vec2 lo = (vec2(base) + 0.5) * pixel;
 	vec2 hi = lo + pixel;
 	// Broaden the bilinear kernel slightly with optical path length.
@@ -85,14 +85,14 @@ vec3 water_refracted(vec2 screen_uv, vec3 surface, vec3 geo_n, vec3 n, vec3 view
 	vec3 color = water_scene_rgb(uv);
 	if (ange_fwd_feature(FWD_WATER_REFRACTION_CHROMA) && (uint(ange_unified.water_tier_flags.y) & 1u) != 0u) {
 		vec2 offset = uv - screen_uv;
-		float offset_len2 = dot(offset, offset);
-		if (offset_len2 > 1e-10) {
-			vec2 prism = offset / max(sqrt(offset_len2), 0.0022) * (0.0022 * clamp(distance_m * 0.45, 0.0, 1.0));
+		vec2 prism = offset / max(length(offset), 0.0022) * (0.0022 * clamp(distance_m * 0.45, 0.0, 1.0));
+		vec2 prism_px = prism * size_f;
+		if (dot(prism_px, prism_px) >= 0.25 * 0.25) {
 			color.r = textureLod(sampler2D(water_scene_color_full, SAMPLER_LINEAR_CLAMP), clamp(uv + prism, lo, hi), 0.0).r;
 			color.b = textureLod(sampler2D(water_scene_color_full, SAMPLER_LINEAR_CLAMP), clamp(uv - prism, lo, hi), 0.0).b;
 		}
 	}
-	if (blend < 1.0) color = mix(water_scene_rgb(screen_uv), color, blend);
+	if (blend < 0.999) color = mix(water_scene_rgb(screen_uv), color, blend);
 	return color;
 }
 #endif

@@ -45,6 +45,7 @@
 #include "servers/rendering/renderer_rd/environment/aerial_perspective.h"
 #include "servers/rendering/renderer_rd/environment/mobile_fog.h"
 #include "servers/rendering/renderer_rd/renderer_scene_render_rd.h"
+#include "servers/rendering/renderer_rd/shaders/ange_unified/directional_shadow_minmax.glsl.gen.h"
 #include "servers/rendering/renderer_rd/shaders/ange_unified/sdsm_reduce.glsl.gen.h"
 #include "servers/rendering/renderer_rd/shaders/ange_unified/tile_lighting_pass.glsl.gen.h"
 #include "servers/rendering/storage/water_budget_view.h"
@@ -174,6 +175,22 @@ private:
 	AngeTemporalUpscaler temporal_upscaler;
 	RendererRD::AerialPerspective aerial_perspective;
 	RendererRD::MobileFog mobile_fog;
+
+	struct DirectionalShadowTiles {
+		DirectionalShadowMinmaxShaderRD shader;
+		RID version;
+		RID pipelines[2];
+		RID raw;
+		RID dilated;
+		RID fallback;
+		RID source_atlas;
+		Size2i size;
+
+		RID texture_for(RID p_atlas) const {
+			return source_atlas.is_valid() && source_atlas == p_atlas ? dilated : fallback;
+		}
+	} shadow_tiles;
+	void _update_directional_shadow_tiles(RID p_atlas);
 
 	SdsmReduceShaderRD sdsm_shader;
 	RID sdsm_version;
@@ -378,6 +395,7 @@ private:
 		RID ref_tex;
 		RID sh_tex;
 		RID dsh_tex;
+		RID dsh_minmax;
 		RID lightmaps[MAX_LIGHTMAPS * 2];
 		RID dtex;
 		RID ctex;
