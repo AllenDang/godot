@@ -194,7 +194,8 @@ void RealtimeHybridGI::initialize() {
 		probe_pipeline = rd->compute_pipeline_create(probe_shader.version_get_shader(probe_shader_version, 0));
 		probe_params_ubo = rd->uniform_buffer_create(sizeof(GiUpdateParamsCPU));
 
-		pyramid_shader.initialize({ "", "#define DEPTH_ONLY\n", "#define FUSED_2MIP\n", "#define DEPTH_ONLY\n#define FUSED_2MIP\n", "#define FUSED_GUIDE\n", "#define FUSED_2MIP\n#define FIRST_MIP\n" });
+		radiance_r11g11b10f = rd->texture_is_format_supported_for_usage(RD::DATA_FORMAT_B10G11R11_UFLOAT_PACK32, RD::TEXTURE_USAGE_SAMPLING_BIT | RD::TEXTURE_USAGE_STORAGE_BIT);
+		pyramid_shader.initialize({ "", "#define DEPTH_ONLY\n", "#define FUSED_2MIP\n", "#define DEPTH_ONLY\n#define FUSED_2MIP\n", "#define FUSED_GUIDE\n", "#define FUSED_2MIP\n#define FIRST_MIP\n" }, radiance_r11g11b10f ? "#define RADIANCE_R11G11B10F\n" : "");
 		pyramid_version = pyramid_shader.version_create();
 		for (int i = 0; i < 6; i++) {
 			pyramid_pipeline[i] = rd->compute_pipeline_create(pyramid_shader.version_get_shader(pyramid_version, i));
@@ -638,7 +639,7 @@ void RealtimeHybridGI::update_world_and_screen_probes(
 				allocate(surface_guide, RD::DATA_FORMAT_R32G32_UINT, levels);
 			}
 			if (radiance) {
-				allocate(colors, RD::DATA_FORMAT_R16G16B16A16_SFLOAT, levels);
+				allocate(colors, radiance_r11g11b10f ? RD::DATA_FORMAT_B10G11R11_UFLOAT_PACK32 : RD::DATA_FORMAT_R16G16B16A16_SFLOAT, levels);
 			}
 			if (screen_trace) {
 				allocate(raw_gi, ao_only ? RD::DATA_FORMAT_R32_SFLOAT : RD::DATA_FORMAT_R16G16B16A16_SFLOAT);

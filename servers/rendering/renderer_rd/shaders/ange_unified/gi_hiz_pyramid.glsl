@@ -15,7 +15,11 @@ layout(local_size_x = 8, local_size_y = 8) in;
 #endif
 layout(set = 0, binding = 0, r32f) uniform writeonly image2D dst_depth;
 #ifndef DEPTH_ONLY
+#ifdef RADIANCE_R11G11B10F
+layout(set = 0, binding = 1, r11f_g11f_b10f) uniform writeonly image2D dst_color;
+#else
 layout(set = 0, binding = 1, rgba16f) uniform writeonly image2D dst_color;
+#endif
 #endif
 layout(set = 0, binding = 2) uniform sampler2D src_depth;
 #ifndef DEPTH_ONLY
@@ -24,7 +28,11 @@ layout(set = 0, binding = 3) uniform sampler2D src_color;
 #ifdef FUSED_2MIP
 layout(set = 0, binding = 5, r32f) uniform writeonly image2D dst_depth_1;
 #ifndef DEPTH_ONLY
+#ifdef RADIANCE_R11G11B10F
+layout(set = 0, binding = 6, r11f_g11f_b10f) uniform writeonly image2D dst_color_1;
+#else
 layout(set = 0, binding = 6, rgba16f) uniform writeonly image2D dst_color_1;
+#endif
 #endif
 shared float s_z[17 * 17];
 #ifndef DEPTH_ONLY

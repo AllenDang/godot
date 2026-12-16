@@ -421,9 +421,6 @@ void WorldVoxelGI::integrate(uint64_t p_frame) {
 	};
 	RID light_set;
 	if (next_group_z == 0) {
-		// Mirror the 256-byte occupied-brick bitmask into the VoxelParams UBO once per capture
-		// so fragment world-reflection raymarching reads brick occupancy from constant RAM.
-		rd->buffer_copy(volume.geometry, volume.params, CELL_COUNT * sizeof(uint32_t), sizeof(VoxelParams), VOXEL_BRICKS_BYTES);
 		if (volume.light_set.is_null() || !rd->uniform_set_is_valid(volume.light_set)) {
 			volume.light_set = cache->get_cache(light_shader.version_get_shader(light_version, 0), 0, cells, grid,
 					RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 2, lights), RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 3, lit_faces));

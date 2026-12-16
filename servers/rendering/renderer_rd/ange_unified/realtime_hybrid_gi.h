@@ -181,6 +181,7 @@ private:
 	};
 	ProbeUsetEntry probe_uset_cache[2][2];
 	uint8_t probe_uset_next[2] = {};
+	bool radiance_r11g11b10f = false;
 	bool initialized = false;
 
 public:
