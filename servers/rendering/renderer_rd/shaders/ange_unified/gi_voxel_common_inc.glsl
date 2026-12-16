@@ -93,8 +93,9 @@ uint voxel_faces(uint coverage) {
 }
 
 uint voxel_quadrant_bit(int face, vec3 cell_position) {
-	int axis = face / 2;
-	int quadrant = int(cell_position[(axis + 1) % 3] >= 0.5) + 2 * int(cell_position[(axis + 2) % 3] >= 0.5);
+	int axis = face >> 1;
+	vec2 uv = (axis == 0) ? cell_position.yz : ((axis == 1) ? cell_position.zx : cell_position.xy);
+	int quadrant = int(uv.x >= 0.5) | (int(uv.y >= 0.5) << 1);
 	return 1u << uint(6 * quadrant + face);
 }
 

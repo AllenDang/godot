@@ -77,9 +77,8 @@ void ange_sample_voxel_lobes(vec3 world_pos, vec3 world_normal, vec4 origin, out
 bool ange_sample_gi_cascade(int cascade, vec3 world_pos, vec3 world_normal, bool need_bent, out vec3 r_irradiance, out vec3 r_bent_normal, out float r_sky_vis, out float r_edge_fade, out vec4 r_aperture) {
 	r_aperture = vec4(0.0);
 	vec4 orig_inv = ange_unified.gi_cascade_origin_inv_step[cascade];
-	float spacing = ange_unified.gi_cascade_scroll_offset[cascade].w;
-	vec3 biased_pos = world_pos + world_normal * (spacing * 0.42);
-	vec3 grid_coord = (biased_pos - orig_inv.xyz) * orig_inv.w;
+	// orig_inv.w == 1.0 / spacing, so spacing cancels algebraically (drops UBO load + mul).
+	vec3 grid_coord = fma(world_pos - orig_inv.xyz, vec3(orig_inv.w), world_normal * 0.42);
 
 	if (any(lessThan(grid_coord, vec3(1.0))) || any(greaterThan(grid_coord, vec3(31.0, 15.0, 31.0)))) {
 		r_irradiance = vec3(0.0);
@@ -132,9 +131,8 @@ bool ange_sample_gi_cascade(int cascade, vec3 world_pos, vec3 world_normal, bool
 bool ange_sample_gi_cascade_c0_lobes(vec3 world_pos, vec3 world_normal, bool need_bent, out vec3 r_irradiance, out vec3 r_bent_normal, out float r_sky_vis, out float r_edge_fade, out vec4 r_aperture) {
 	r_aperture = vec4(0.0);
 	vec4 orig_inv = ange_unified.gi_cascade_origin_inv_step[0];
-	float spacing = ange_unified.gi_cascade_scroll_offset[0].w;
-	vec3 biased_pos = world_pos + world_normal * (spacing * 0.42);
-	vec3 grid_coord = (biased_pos - orig_inv.xyz) * orig_inv.w;
+	// orig_inv.w == 1.0 / spacing, so spacing cancels algebraically (drops UBO load + mul).
+	vec3 grid_coord = fma(world_pos - orig_inv.xyz, vec3(orig_inv.w), world_normal * 0.42);
 
 	if (any(lessThan(grid_coord, vec3(1.0))) || any(greaterThan(grid_coord, vec3(31.0, 15.0, 31.0)))) {
 		r_irradiance = vec3(0.0);
@@ -171,9 +169,8 @@ bool ange_sample_gi_cascade_c0_lobes(vec3 world_pos, vec3 world_normal, bool nee
 
 bool ange_sample_gi_cascade_l01(int cascade, vec3 world_pos, vec3 world_normal, bool need_bent, out vec3 r_irradiance, out vec3 r_bent_normal, out float r_sky_vis, out float r_edge_fade) {
 	vec4 orig_inv = ange_unified.gi_cascade_origin_inv_step[cascade];
-	float spacing = ange_unified.gi_cascade_scroll_offset[cascade].w;
-	vec3 biased_pos = world_pos + world_normal * (spacing * 0.42);
-	vec3 grid_coord = (biased_pos - orig_inv.xyz) * orig_inv.w;
+	// orig_inv.w == 1.0 / spacing, so spacing cancels algebraically (drops UBO load + mul).
+	vec3 grid_coord = fma(world_pos - orig_inv.xyz, vec3(orig_inv.w), world_normal * 0.42);
 
 	if (any(lessThan(grid_coord, vec3(1.0))) || any(greaterThan(grid_coord, vec3(31.0, 15.0, 31.0)))) {
 		r_irradiance = vec3(0.0);
@@ -207,9 +204,7 @@ bool ange_sample_gi_cascade_l01(int cascade, vec3 world_pos, vec3 world_normal, 
 #ifndef ANGE_FORWARD_WORLD_REFLECTIONS
 bool ange_sample_gi_cascade_c1(vec3 world_pos, vec3 world_normal, bool need_bent, out vec3 r_irradiance, out vec3 r_bent_normal, out float r_sky_vis, out float r_edge_fade) {
 	vec4 orig_inv = ange_unified.gi_cascade_origin_inv_step[1];
-	float spacing = ange_unified.gi_cascade_scroll_offset[1].w;
-	vec3 biased_pos = world_pos + world_normal * (spacing * 0.42);
-	vec3 grid_coord = (biased_pos - orig_inv.xyz) * orig_inv.w;
+	vec3 grid_coord = fma(world_pos - orig_inv.xyz, vec3(orig_inv.w), world_normal * 0.42);
 
 	if (any(lessThan(grid_coord, vec3(1.0))) || any(greaterThan(grid_coord, vec3(31.0, 15.0, 31.0)))) {
 		r_irradiance = vec3(0.0);
@@ -248,9 +243,7 @@ bool ange_sample_gi_cascade_c1(vec3 world_pos, vec3 world_normal, bool need_bent
 
 bool ange_sample_gi_cascade_c2(vec3 world_pos, vec3 world_normal, bool need_bent, out vec3 r_irradiance, out vec3 r_bent_normal, out float r_sky_vis) {
 	vec4 orig_inv = ange_unified.gi_cascade_origin_inv_step[2];
-	float spacing = ange_unified.gi_cascade_scroll_offset[2].w;
-	vec3 biased_pos = world_pos + world_normal * (spacing * 0.42);
-	vec3 grid_coord = (biased_pos - orig_inv.xyz) * orig_inv.w;
+	vec3 grid_coord = fma(world_pos - orig_inv.xyz, vec3(orig_inv.w), world_normal * 0.42);
 
 	if (any(lessThan(grid_coord, vec3(1.0))) || any(greaterThan(grid_coord, vec3(31.0, 15.0, 31.0)))) {
 		r_irradiance = vec3(0.0);
@@ -310,6 +303,11 @@ vec4 ange_sample_screen_gi_bilateral_clip(vec3 world_pos, vec4 clip, out vec4 be
 	vec4 depths = textureGather(sampler2D(gi_screen_linear_depth, SAMPLER_NEAREST_CLAMP),
 			(vec2(base) + 1.0) * inv_fsize, 0)
 						  .wzxy;
+	// Issue the fast-path bilinear half-res fetches alongside the depth gather so
+	// flat-depth pixels (>95%) pay one TP round-trip instead of two; on the rare
+	// bilateral slow path the same 2x2 texels stay warm in L1.
+	vec4 sig_fast = textureLod(sampler2D(gi_screen_short_range, SAMPLER_LINEAR_CLAMP), uv, 0.0);
+	vec4 bn_fast = need_screen_bent ? textureLod(sampler2D(gi_screen_bent_normal, SAMPLER_LINEAR_CLAMP), uv, 0.0) : vec4(0.0);
 	vec4 dz_abs = abs(depths - expected);
 	float edge_conf = smoothstep(0.0, 2.0, min(edge.x * fsize.x, edge.y * fsize.y));
 
@@ -317,16 +315,14 @@ vec4 ange_sample_screen_gi_bilateral_clip(vec3 world_pos, vec4 clip, out vec4 be
 	// equal 1.0 and total == 1.0, so hardware bilinear filtering is mathematically exact
 	// (2 textureLod fetches instead of 8 texelFetch + manual weighted sum).
 	if (all(lessThanEqual(dz_abs, vec4(0.01 * expected)))) {
-		vec4 sig = textureLod(sampler2D(gi_screen_short_range, SAMPLER_LINEAR_CLAMP), uv, 0.0);
-		vec4 gi_val = ao_only ? vec4(0.0, 0.0, 0.0, sig.r) : sig;
+		vec4 gi_val = ao_only ? vec4(0.0, 0.0, 0.0, sig_fast.r) : sig_fast;
 		if (need_screen_bent) {
-			vec4 bn_val = textureLod(sampler2D(gi_screen_bent_normal, SAMPLER_LINEAR_CLAMP), uv, 0.0);
-			float blen2 = dot(bn_val.xyz, bn_val.xyz);
+			float blen2 = dot(bn_fast.xyz, bn_fast.xyz);
 			if (blen2 < 1e-10) {
 				return neutral;
 			}
 			confidence = edge_conf;
-			bent = vec4(bn_val.xyz * inversesqrt(blen2), mix(1.0, bn_val.w, confidence));
+			bent = vec4(bn_fast.xyz * inversesqrt(blen2), mix(1.0, bn_fast.w, confidence));
 		} else {
 			confidence = edge_conf;
 		}
