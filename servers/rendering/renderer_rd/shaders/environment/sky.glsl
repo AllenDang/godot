@@ -37,6 +37,10 @@ void main() {
 #define ViewIndex gl_ViewIndex
 #endif
 
+#ifndef SKY_ALLOW_WATER_DISCARD
+layout(early_fragment_tests) in;
+#endif
+
 #define M_PI 3.14159265359
 
 layout(location = 0) in vec2 uv_interp;
@@ -334,7 +338,9 @@ void main() {
 		water_coverage = water_view_fully_submerged(sky_scene_data.waterline, sky_scene_data.water_near_profile, sky_scene_data.water_profile_control.x)
 				? 1.0
 				: camera_water_coverage(water_d);
+#ifdef SKY_ALLOW_WATER_DISCARD
 		if (sky_scene_data.water_scatter.w > 0.0 && water_coverage == 0.0) discard;
+#endif
 		if (water_coverage > 0.0 || water_d < 0.0) {
 			vec3 ray = height_fog_world_ray;
 			const float eta = 1.333;

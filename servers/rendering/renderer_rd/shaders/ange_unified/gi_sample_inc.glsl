@@ -321,28 +321,18 @@ void ange_evaluate_hybrid_gi_clip(
 	// texture fetch and normalize on Cascade 0 voxel-lobe pixels.
 	bool need_bent = confidence < 1.0;
 
-#ifdef GL_EXT_control_flow_attributes
-	[[dont_unroll]]
-#endif
-	for (int c = 0; c < 3; c++) {
+	// Hoist Cascade 0 (voxel lobes) out of the C1/C2 probe loop so distant C1/C2 pixels
+	// avoid carrying the 6-face voxel-lobe register footprint inside the loop body.
+	{
 		vec3 c_irr;
 		vec3 c_bn;
 		float c_vis;
 		float c_fade;
 		vec4 aperture;
-		if (!ange_sample_gi_cascade(c, world_pos, world_normal, need_bent, c_irr, c_bn, c_vis, c_fade, aperture)) {
-			if (hit) {
-				break;
-			}
-			continue;
-		}
-		if (!hit) {
-			if (c == 0 && ange_voxel_lobe_c0_enabled()) {
-				// The local cosine integral includes radiance only on hit directions.
-				// Keep escaped directions available to the material's reflection source.
+		if (ange_sample_gi_cascade(0, world_pos, world_normal, need_bent, c_irr, c_bn, c_vis, c_fade, aperture)) {
+			if (ange_voxel_lobe_c0_enabled()) {
 				r_rough_surface = vec4(c_irr, clamp(1.0 - aperture.a, 0.0, 1.0)) * c_fade;
 				if (!sc_scene_use_ambient_cubemap()) {
-					// The flat ambient boundary also includes rays below the horizon.
 					c_irr += aperture.rgb;
 				}
 				r_aperture = vec4(aperture.rgb * min(1.0, screen_sky / max(aperture.a, 1e-5)), 1.0);
@@ -356,17 +346,47 @@ void ange_evaluate_hybrid_gi_clip(
 			sky_vis = c_vis;
 			first_fade = c_fade;
 			hit = true;
-			if (c_fade >= 0.99) {
+		}
+	}
+
+	if (!hit || first_fade < 0.99) {
+#ifdef GL_EXT_control_flow_attributes
+		[[dont_unroll]]
+#endif
+		for (int c = 1; c < 3; c++) {
+			vec3 c_irr;
+			vec3 c_bn;
+			float c_vis;
+			float c_fade;
+			vec4 aperture;
+			if (!ange_sample_gi_cascade(c, world_pos, world_normal, need_bent, c_irr, c_bn, c_vis, c_fade, aperture)) {
+				if (hit) {
+					break;
+				}
+				continue;
+			}
+			if (!hit) {
+				if (ange_lighting_disabled(ANGE_NO_VOXEL_VISIBILITY)) {
+					r_aperture = vec4(0.0);
+					c_vis = 1.0;
+				}
+				world_irr = c_irr;
+				bent_n = c_bn;
+				sky_vis = c_vis;
+				first_fade = c_fade;
+				hit = true;
+				if (c_fade >= 0.99) {
+					break;
+				}
+			} else {
+				r_aperture.a *= first_fade;
+				world_irr = mix(c_irr, world_irr, first_fade);
+				if (need_bent) {
+					bent_n = normalize(mix(c_bn, bent_n, first_fade));
+				}
+				sky_vis = mix(c_vis, sky_vis, first_fade);
 				break;
 			}
-		} else {
-			r_aperture.a *= first_fade;
-			world_irr = mix(c_irr, world_irr, first_fade);
-			if (need_bent) {
-				bent_n = normalize(mix(c_bn, bent_n, first_fade));
-			}
-			sky_vis = mix(c_vis, sky_vis, first_fade);
-			break;
 		}
 	}
 

@@ -8140,6 +8140,16 @@ void RenderingDevice::draw_command_end_label() {
 	draw_graph.end_label();
 }
 
+void RenderingDevice::preserve_attachment_depth(RID p_texture) {
+	ERR_RENDER_THREAD_GUARD();
+
+	Texture *tex = texture_owner.get_or_null(p_texture);
+	if (!tex || !tex->draw_tracker) {
+		return;
+	}
+	draw_graph.preserve_attachment_depth(tex->draw_tracker);
+}
+
 String RenderingDevice::get_device_vendor_name() const {
 	return _get_device_vendor_name(device);
 }

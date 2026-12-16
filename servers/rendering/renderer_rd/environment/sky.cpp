@@ -159,6 +159,9 @@ void SkyRD::SkyShaderData::set_code(const String &p_code) {
 	print_line("\n**fragment_globals:\n" + gen_code.stage_globals[ShaderCompiler::STAGE_FRAGMENT]);
 #endif
 
+	if (scene_singleton->sky.compiling_clear_color_sky) {
+		gen_code.defines.push_back("\n#define SKY_ALLOW_WATER_DISCARD\n");
+	}
 	scene_singleton->sky.sky_shader.shader.version_set_code(version, gen_code.code, gen_code.uniforms, gen_code.stage_globals[ShaderCompiler::STAGE_VERTEX], gen_code.stage_globals[ShaderCompiler::STAGE_FRAGMENT], gen_code.defines);
 	ERR_FAIL_COND(!scene_singleton->sky.sky_shader.shader.version_is_valid(version));
 
@@ -980,6 +983,7 @@ void sky() {
 		sky_scene_state.fog_shader = material_storage->shader_allocate();
 		material_storage->shader_initialize(sky_scene_state.fog_shader);
 
+		compiling_clear_color_sky = true;
 		material_storage->shader_set_code(sky_scene_state.fog_shader, R"(
 // Default clear color sky shader.
 
@@ -991,6 +995,7 @@ void sky() {
 	COLOR = clear_color.rgb;
 }
 )");
+		compiling_clear_color_sky = false;
 		sky_scene_state.fog_material = material_storage->material_allocate();
 		material_storage->material_initialize(sky_scene_state.fog_material);
 

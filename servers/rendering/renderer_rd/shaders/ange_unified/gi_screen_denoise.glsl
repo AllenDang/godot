@@ -192,7 +192,7 @@ void main() {
 		center_p0 = center;
 		vec4 gi = vec4(0.0, 0.0, 0.0, 1.0);
 		vec4 bent = vec4(0.0, 1.0, 0.0, 1.0);
-		if (center.w < SKY_DEPTH) {
+		if (params.use_spatial_filter != 0 && center.w < SKY_DEPTH) {
 			gi = sanitize_gi(texelFetch(raw_gi, cq, 0));
 			bent = texelFetch(raw_bent, cq, 0);
 			float neg96_inv_z = -96.0 / max(center.w, 1e-5);

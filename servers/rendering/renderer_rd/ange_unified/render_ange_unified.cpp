@@ -159,12 +159,14 @@ void RenderAngeUnified::fill_push_constant_instance_indices(SceneState::Instance
 void RenderAngeUnified::RenderBufferDataAngeUnified::free_data() {
 	water_budget.detach();
 	RD *rd = RD::get_singleton();
-	for (RID *id : { &gbuf0, &gbuf1, &gbuf2, &gbuf_depth[0], &gbuf_depth[1], &raw_scene_color }) {
+	for (RID *id : { &gbuf0, &gbuf1, &gbuf2, &raw_scene_color }) {
 		if (id->is_valid()) {
 			rd->free_rid(*id);
 			*id = RID();
 		}
 	}
+	gbuf_depth[0] = RID();
+	gbuf_depth[1] = RID();
 	last_resolved_color = RID();
 	last_resolved_depth = RID();
 	screen_history = ScreenGIHistory();
@@ -184,6 +186,7 @@ void RenderAngeUnified::RenderBufferDataAngeUnified::free_data() {
 		render_buffers->clear_context(RB_SCOPE_ANGE_UNIFIED);
 		render_buffers->clear_context(SNAME("ange_taau"));
 		render_buffers->clear_context(SNAME("ange_unified_gi"));
+		render_buffers->clear_context(SNAME("ange_unified_gbuf"));
 		render_buffers->clear_context(SNAME("ange_water_refraction"));
 	}
 }
@@ -204,14 +207,17 @@ void RenderAngeUnified::RenderBufferDataAngeUnified::ensure_allocated(RD::DataFo
 	}
 
 	RD *rd = RD::get_singleton();
-	for (RID *id : { &gbuf0, &gbuf1, &gbuf2, &gbuf_depth[0], &gbuf_depth[1], &raw_scene_color }) {
+	for (RID *id : { &gbuf0, &gbuf1, &gbuf2, &raw_scene_color }) {
 		if (id->is_valid()) {
 			rd->free_rid(*id);
 			*id = RID();
 		}
 	}
+	gbuf_depth[0] = RID();
+	gbuf_depth[1] = RID();
 
 	// A storage-capable flora pass can change the native attachment format.
+	render_buffers->clear_context(SNAME("ange_unified_gbuf"));
 	render_buffers->clear_context(SNAME("ange_water_refraction"));
 
 	// Keep SAMPLING_BIT off GBuf0/1/2 so Metal promotes them to MTL::StorageModeMemoryless
@@ -238,8 +244,10 @@ void RenderAngeUnified::RenderBufferDataAngeUnified::ensure_allocated(RD::DataFo
 	gbuf0 = make_tex(RD::DATA_FORMAT_R8G8B8A8_UNORM, gbuf_transient_usage);
 	gbuf1 = make_tex(RD::DATA_FORMAT_A2B10G10R10_UNORM_PACK32, gbuf_transient_usage);
 	gbuf2 = make_tex(RD::DATA_FORMAT_R8G8B8A8_UNORM, gbuf_transient_usage);
-	gbuf_depth[0] = make_tex(RD::DATA_FORMAT_R32_SFLOAT, gbuf_depth_usage);
-	gbuf_depth[1] = make_tex(RD::DATA_FORMAT_R32_SFLOAT, gbuf_depth_usage);
+	// Register ping-pong gbuf_depth in RenderSceneBuffersRD so Pre-Opaque consumers (FloraPreHiz)
+	// can bind pre-underside opaque depth directly with zero copy and zero CAN_COPY_FROM_BIT.
+	gbuf_depth[0] = render_buffers->create_texture(SNAME("ange_unified_gbuf"), SNAME("depth_0"), RD::DATA_FORMAT_R32_SFLOAT, gbuf_depth_usage);
+	gbuf_depth[1] = render_buffers->create_texture(SNAME("ange_unified_gbuf"), SNAME("depth_1"), RD::DATA_FORMAT_R32_SFLOAT, gbuf_depth_usage);
 
 	// Clear both ping-pong depth targets once so prev_depth_pyramid is valid immediately.
 	for (int p = 0; p < 2; p++) {
@@ -2507,6 +2515,7 @@ void RenderAngeUnified::_render_scene(RenderDataRD *p_render_data, const Color &
 	};
 	RD::FramebufferFormatID fused_format = 0;
 	int fused_subpass = -1;
+	bool wrote_underside_depth = false;
 	auto draw_transparents = [&](RD::DrawListID p_list, RD::FramebufferFormatID p_format, uint32_t p_subpass, bool p_refresh_back_buffers = false) {
 		if (has_alpha) {
 			RID rp_set = p_refresh_back_buffers
@@ -2566,6 +2575,9 @@ void RenderAngeUnified::_render_scene(RenderDataRD *p_render_data, const Color &
 					// and enables next-frame Hi-Z/ShadowReceiverMask culling behind the water surface.
 					water_params.water_underside = true;
 					water_params.water_depth_write = (wl_max + wl_wave_pad < -wl_margin);
+					if (water_params.water_depth_write) {
+						wrote_underside_depth = true;
+					}
 					water_params.reverse_cull = !water_params.reverse_cull;
 					water_params.fused_subpass = -1;
 					_render_list(p_list, p_format, &water_params, 0, water_count);
@@ -3074,6 +3086,31 @@ void RenderAngeUnified::_render_scene(RenderDataRD *p_render_data, const Color &
 			if (time_alpha_pass) water_timestamp(SNAME("< Water surface"));
 		} else if (use_flora_tile_vis && rb->has_flora_translucent()) {
 			draw_transparents(0, 0, 0, true);
+		}
+	}
+
+	// Flora Pre-Hi-Z reads previous-frame depth. On above-water water_pyramid frames, gbuf_depth[curr_depth_ping]
+	// already holds full Opaque+Flora depth (non-discardable R32_SFLOAT) so Transparent & Water Surface keeps
+	// depth store_op = DONT_CARE (saves +1.3..2.5 ms TBDR depth flush on Adreno 730 while preventing UB on Adreno 830).
+	// Only preserve hardware RB_TEX_DEPTH when water_underside wrote depth or water_pyramid did not run.
+	const bool saved_opaque_valid = water_pyramid && !is_multiview && rb_data->gbuf_depth[rb_data->curr_depth_ping].is_valid();
+	if (!is_reflection_probe && !use_msaa && use_flora_tile_vis && rb->has_depth_texture() &&
+			(wrote_underside_depth || !saved_opaque_valid)) {
+		RD::get_singleton()->preserve_attachment_depth(rb->get_depth_texture());
+	}
+
+	// Publish zero-copy depth source mode for next frame's FloraPreHiz:
+	//   0|1: above-water water_pyramid -> sample non-discardable gbuf_depth[0|1] directly as u_prev_depth
+	//   2|3: underwater water_underside -> sample preserved RB_TEX_DEPTH + gbuf_depth[0|1] for shadow exclusion
+	//    -1: no water_pyramid -> sample preserved RB_TEX_DEPTH directly
+	if (!is_reflection_probe && !is_multiview) {
+		const StringName kFloraDepthModeMeta = SNAME("ange_flora_depth_mode");
+		int mode = -1;
+		if (saved_opaque_valid) {
+			mode = (wrote_underside_depth ? 2 : 0) + int(rb_data->curr_depth_ping & 1u);
+		}
+		if (!rb->has_meta(kFloraDepthModeMeta) || int(rb->get_meta(kFloraDepthModeMeta)) != mode) {
+			rb->set_meta(kFloraDepthModeMeta, mode);
 		}
 	}
 

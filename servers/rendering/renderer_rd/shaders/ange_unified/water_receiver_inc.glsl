@@ -147,8 +147,10 @@ vec3 water_receiver_sun(vec3 world, float surface, vec3 sun) {
 	}
 	vec2 uv = entry * cp.x;
 	half focus = half(smoothstep(0.08, 0.38, depth));
-	float lod = 0.5 * (1.0 - float(focus)) + smoothstep(1.8, 2.4, depth)
-			* clamp(log2(max(depth, 0.5) / 0.9), 0.0, 3.0);
+	float lod = 0.5 * (1.0 - float(focus));
+	if (depth > 1.8) {
+		lod += smoothstep(1.8, 2.4, depth) * clamp(log2(depth * (1.0 / 0.9)), 0.0, 3.0);
+	}
 	hvec3 caustic = hvec3(half(textureLod(sampler2D(water_caustics_map, SAMPLER_LINEAR_WITH_MIPMAPS_REPEAT), uv, lod).r));
 	if (ange_water_caustic_chroma_enabled() && cp.y > 0.0) {
 		vec2 delta = (sun.xz * inversesqrt(max(dot(sun.xz, sun.xz), 1e-4))) * (cp.y * clamp(depth, 0.15, 2.2)) / vec2(textureSize(sampler2D(water_caustics_map, SAMPLER_LINEAR_WITH_MIPMAPS_REPEAT), 0));
@@ -156,5 +158,5 @@ vec3 water_receiver_sun(vec3 world, float surface, vec3 sun) {
 		caustic.b = half(textureLod(sampler2D(water_caustics_map, SAMPLER_LINEAR_WITH_MIPMAPS_REPEAT), uv - delta, lod).r);
 	}
 	half gain = min(half(cp.z * cp.w), mix(half(0.28), half(0.36), focus));
-	return vec3(hvec3(1.0) + caustic * (gain * focus * half(exp(-0.22 * depth))));
+	return vec3(hvec3(1.0) + caustic * (gain * focus * half(exp2(-0.317393 * depth))));
 }

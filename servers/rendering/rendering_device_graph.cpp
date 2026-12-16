@@ -429,6 +429,43 @@ void RenderingDeviceGraph::_check_discardable_attachment_dependency(ResourceTrac
 	}
 }
 
+void RenderingDeviceGraph::preserve_attachment_depth(ResourceTracker *p_resource_tracker) {
+	if (!p_resource_tracker || !p_resource_tracker->is_discardable) {
+		return;
+	}
+	ResourceTracker *search_tracker = p_resource_tracker->parent != nullptr ? p_resource_tracker->parent : p_resource_tracker;
+	search_tracker->reset_if_outdated(tracking_frame);
+	if (search_tracker->write_command_or_list_index < 0) {
+		return;
+	}
+	auto promote_cmd = [&](int32_t p_cmd_idx) {
+		uint32_t offset = command_data_offsets[p_cmd_idx];
+		RecordedCommand *cmd = reinterpret_cast<RecordedCommand *>(&command_data[offset]);
+		if (cmd->type != RecordedCommand::TYPE_DRAW_LIST) {
+			return;
+		}
+		RecordedDrawListCommand *draw_cmd = static_cast<RecordedDrawListCommand *>(cmd);
+		ResourceTracker **trackers = draw_cmd->trackers();
+		for (uint32_t i = 0; i < draw_cmd->trackers_count; i++) {
+			if (trackers[i] == p_resource_tracker || trackers[i] == search_tracker) {
+				draw_cmd->store_ops()[i] = RDD::ATTACHMENT_STORE_OP_STORE;
+				// Intentionally keep stencil_store_ops[i] = ATTACHMENT_STORE_OP_DONT_CARE.
+				return;
+			}
+		}
+	};
+	if (search_tracker->write_command_list_enabled) {
+		int32_t write_list_index = search_tracker->write_command_or_list_index;
+		while (write_list_index >= 0) {
+			const RecordedSliceListNode &node = write_slice_list_nodes[write_list_index];
+			promote_cmd(node.command_index);
+			write_list_index = node.next_list_index;
+		}
+	} else {
+		promote_cmd(search_tracker->write_command_or_list_index);
+	}
+}
+
 RenderingDeviceGraph::RaytracingListInstruction *RenderingDeviceGraph::_allocate_raytracing_list_instruction(uint32_t p_instruction_size) {
 	uint32_t raytracing_list_data_offset = raytracing_instruction_list.data.size();
 	raytracing_instruction_list.data.resize(raytracing_list_data_offset + p_instruction_size);

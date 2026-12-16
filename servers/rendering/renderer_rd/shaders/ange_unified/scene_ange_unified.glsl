@@ -1691,7 +1691,7 @@ void main() {
 		}
 	}
 
-#if defined(NORMAL_USED) && !defined(MODE_RENDER_DEPTH)
+#if defined(NORMAL_USED) && !defined(MODE_RENDER_DEPTH) && !defined(SINGLE_LAYER_WATER)
 	if (sc_scene_roughness_limiter_enabled()) {
 		vec3 dn = vec3(normal);
 		vec3 dndu = dFdx(dn), dndv = dFdy(dn);
@@ -1910,7 +1910,7 @@ void main() {
 	}
 #endif
 
-#if defined(NORMAL_USED) && !defined(MODE_RENDER_DEPTH)
+#if defined(NORMAL_USED) && !defined(MODE_RENDER_DEPTH) && !defined(SINGLE_LAYER_WATER)
 	if (sc_scene_roughness_limiter_enabled()) {
 		vec3 dn = vec3(normal);
 		vec3 dndu = dFdx(dn), dndv = dFdy(dn);
@@ -2236,9 +2236,7 @@ void main() {
 #ifdef USE_RADIANCE_OCTMAP_ARRAY
 				float lod;
 				half blend = half(modf(float(sqrt(roughness)) * MAX_ROUGHNESS_LOD, lod));
-				hvec3 indirect_sample_a = hvec3(sample_sky_radiance(sky_ref_vec, float(lod), ref_lod).rgb);
-				hvec3 indirect_sample_b = hvec3(sample_sky_radiance(sky_ref_vec, min(float(lod) + 1.0, MAX_ROUGHNESS_LOD), ref_lod).rgb);
-				indirect_specular_light = mix(indirect_sample_a, indirect_sample_b, blend);
+				indirect_specular_light = hvec3(sample_sky_radiance_pair(sky_ref_vec, float(lod), min(float(lod) + 1.0, MAX_ROUGHNESS_LOD), float(blend), ref_lod));
 #else
 				float lod = float(sqrt(roughness)) * MAX_ROUGHNESS_LOD;
 				indirect_specular_light = hvec3(sample_sky_radiance(sky_ref_vec, 0.0, lod).rgb);
@@ -2377,12 +2375,15 @@ void main() {
 	uint omni_count = sc_omni_lights(8u), spot_count = sc_spot_lights(8u), area_count = sc_area_lights(8u);
 	if ((omni_count | spot_count | area_count) != 0u) {
 		uint water_grid = draw_call.uv_offset_or_receiver_slot & 4u;
+		uint zbin_light_count = ange_unified.capsule_and_zbin_counts.w;
 		uvec2 tiles = max(ange_unified.capsule_and_zbin_counts.yz, uvec2(1u));
 		uvec2 tile = min(uvec2(gl_FragCoord.xy * ange_unified.zbin_depth_params.z), tiles - 1u);
 		uint tile_base = 256u + 4u * (tile.y * tiles.x + tile.x);
+		bool tile_empty = (water_grid != 0u) && (zbin_light_count == 0u || (zbin_light_count <= 32u && zbin_grid.data[tile_base] == 0u));
+		if (!tile_empty) {
 		int slice = clamp(int(floor(log2(max(-vertex.z, 0.001)) * ange_unified.zbin_depth_params.x + ange_unified.zbin_depth_params.y)), 0, 63);
 		uvec2 slots = uvec2(128u, 0u);
-		if (water_grid != 0u && ange_unified.capsule_and_zbin_counts.w != 0u) {
+		if (water_grid != 0u && zbin_light_count != 0u) {
 			slots = uvec2(zbin_grid.data[128u + uint(slice) * 2u], min(127u, zbin_grid.data[129u + uint(slice) * 2u]));
 		}
 		uint word = slots.x >> 5u;
@@ -2512,6 +2513,7 @@ void main() {
 				diffuse_light, direct_specular_light);
 	}
 #ifdef SINGLE_LAYER_WATER
+		}
 		}
 	}
 #endif

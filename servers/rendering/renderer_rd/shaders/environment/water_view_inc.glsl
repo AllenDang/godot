@@ -27,17 +27,24 @@ vec2 water_view_distance_bounds(vec4 corners, vec4 profile[8], float valid) {
 	return vec2(c_min + p_min - 0.005, c_max + p_max + 0.005);
 }
 
-bool water_lens_needed(vec4 corners, vec4 profile[8], float valid, float fade) {
+bool water_lens_needed_bounds(vec2 b, float fade) {
 	if (fade > 0.0) return true;
-	vec2 b = water_view_distance_bounds(corners, profile, valid);
 	float margin = max(0.05, 0.25 * (b.y - b.x));
 	return b.y >= -margin && b.x <= margin;
 }
 
-bool water_view_fully_submerged(vec4 corners, vec4 profile[8], float valid) {
-	vec2 b = water_view_distance_bounds(corners, profile, valid);
+bool water_lens_needed(vec4 corners, vec4 profile[8], float valid, float fade) {
+	if (fade > 0.0) return true;
+	return water_lens_needed_bounds(water_view_distance_bounds(corners, profile, valid), fade);
+}
+
+bool water_view_fully_submerged_bounds(vec2 b) {
 	float margin = max(0.05, 0.25 * (b.y - b.x));
 	return b.y < -margin;
+}
+
+bool water_view_fully_submerged(vec4 corners, vec4 profile[8], float valid) {
+	return water_view_fully_submerged_bounds(water_view_distance_bounds(corners, profile, valid));
 }
 
 #ifndef WATER_RAY_COMPUTE
