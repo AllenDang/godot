@@ -9,6 +9,21 @@ struct HalfResAirComposite {
 	bool valid() const { return pipeline.is_valid() && uniform_set.is_valid(); }
 };
 
+struct HalfResAirJob {
+	RID march_pipeline, march_set;
+	Size2i march_extent;
+	uint8_t push[128] = {};
+	uint32_t push_bytes = 0;
+	RID temporal_pipeline, temporal_set;
+	Size2i temporal_extent;
+	const char *begin_label = nullptr;
+	const char *end_label = nullptr;
+	const char *ts_tag = nullptr;
+	HalfResAirComposite composite;
+
+	bool valid() const { return march_pipeline.is_valid() && temporal_pipeline.is_valid(); }
+};
+
 struct HalfResAirHistory {
 	Projection view_projection;
 	Vector3 eye;

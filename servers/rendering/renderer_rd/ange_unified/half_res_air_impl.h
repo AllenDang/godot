@@ -2,13 +2,11 @@
 
 #include "half_res_air.h"
 #include "servers/rendering/renderer_rd/environment/hemioct_cloud_cache.h"
-#include "core/os/os.h"
 #include "servers/rendering/renderer_rd/shaders/ange_unified/screen_volumetric_cloud_upsample.glsl.gen.h"
 #include "servers/rendering/renderer_rd/storage_rd/material_storage.h"
 #include "servers/rendering/renderer_rd/storage_rd/render_scene_buffers_rd.h"
 #include "servers/rendering/renderer_rd/storage_rd/render_scene_data_rd.h"
 #include "servers/rendering/renderer_rd/uniform_set_cache_rd.h"
-#include "servers/rendering/rendering_server_globals.h"
 
 namespace HalfRes {
 struct AirView {
@@ -78,9 +76,15 @@ struct HalfResAir {
 	}
 
 	template <typename Bind>
-	HalfResAirComposite compute(const RenderDataRD *data, HalfResAirHistory &history, RID depth, RID framebuffer,
+	HalfResAirJob prepare(const RenderDataRD *data, HalfResAirHistory &history, RID depth, RID framebuffer,
 			float multiplier, uint64_t frame, StringName scope, const char *begin_label, const char *end_label,
 			Vector2 wind, Vector4 spectral, float ap_ready, int quality, const void *push, uint32_t push_bytes, Bind bind, int march_variant = 0, Rect2i fog_rect = Rect2i()) {
+		HalfResAirJob job;
+		ERR_FAIL_COND_V(push_bytes > sizeof(job.push), job);
+		if (push_bytes) {
+			memcpy(job.push, push, push_bytes);
+			job.push_bytes = push_bytes;
+		}
 		auto &p = *this;
 		RD *rd = RD::get_singleton();
 		auto *cache = UniformSetCacheRD::get_singleton();
@@ -179,23 +183,19 @@ struct HalfResAir {
 			temporal_set = reconstruct();
 			composite_set = compose(sampled(1, p.nearest, distances[front]));
 		}
-		RID pipe = p.blend_pipeline(rd->framebuffer_get_format(framebuffer));
-		static const bool profile = OS::get_singleton()->get_environment("ANGE_GPU_PASS_PROFILE") == "1";
-		if (profile) rd->capture_timestamp(begin_label);
-		auto dispatch = [&](RID pipeline, RID set, Size2i extent, const void *constants, uint32_t bytes) {
-			auto list = rd->compute_list_begin();
-			rd->compute_list_bind_compute_pipeline(list, pipeline);
-			rd->compute_list_bind_uniform_set(list, set, 0);
-			if (bytes) rd->compute_list_set_push_constant(list, constants, bytes);
-			rd->compute_list_dispatch_threads(list, extent.x, extent.y, 1);
-			rd->compute_list_end();
-		};
-		const String ts_tag = Clouds ? String("Unified Cloud") : (Scale == 4 ? String("Unified Shaft") : String("Unified LocalFog"));
-		RENDER_TIMESTAMP(ts_tag + " March");
-		dispatch(p.march_pipes[mvar], march_set, dispatch_rect.size, push, push_bytes);
-		RENDER_TIMESTAMP(ts_tag + " Reproject");
-		dispatch(p.temporal_pipe, temporal_set, local_fog ? dispatch_rect.size : history_size, nullptr, 0);
-		if (profile) rd->capture_timestamp(end_label);
+		job.march_pipeline = p.march_pipes[mvar];
+		job.march_set = march_set;
+		job.march_extent = dispatch_rect.size;
+		job.temporal_pipeline = p.temporal_pipe;
+		job.temporal_set = temporal_set;
+		job.temporal_extent = local_fog ? dispatch_rect.size : history_size;
+		job.begin_label = begin_label;
+		job.end_label = end_label;
+		job.ts_tag = Clouds ? "Unified Cloud" : (Scale == 4 ? "Unified Shaft" : "Unified LocalFog");
+		if (!job.valid()) {
+			return job;
+		}
+		job.composite = { p.blend_pipeline(rd->framebuffer_get_format(framebuffer)), composite_set, Rect2i() };
 		if constexpr (local_fog) {
 			history.older_fog_rect = view.drift[3] ? history.fog_rect : Rect2i();
 			history.fog_rect = fog_rect;
@@ -212,7 +212,7 @@ struct HalfResAir {
 		history.environment = data->environment;
 		history.frame = frame;
 		history.phases = MIN(4, int(view.previous_eye[3]) + 1);
-		return { pipe, composite_set, Rect2i() };
+		return job;
 	}
 };
 } // namespace HalfRes

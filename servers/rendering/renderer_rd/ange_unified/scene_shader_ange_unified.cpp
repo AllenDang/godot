@@ -151,6 +151,9 @@ void SceneShaderAngeUnified::ShaderData::set_code(const String &p_code) {
 	actions.usage_flag_pointers["SSS_TRANSMITTANCE_DEPTH"] = &uses_transmittance;
 
 	actions.usage_flag_pointers["DISCARD"] = &uses_discard;
+	bool samples_lake_maps = false;
+	actions.usage_flag_pointers["ange_lake_normal"] = &samples_lake_maps;
+	actions.usage_flag_pointers["ange_lake_planar"] = &samples_lake_maps;
 	bool external_input = false;
 	actions.usage_flag_pointers["MAIN_CAM_INV_VIEW_MATRIX"] = &external_input;
 	actions.usage_flag_pointers["EXPOSURE"] = &external_input;
@@ -253,6 +256,14 @@ void SceneShaderAngeUnified::ShaderData::set_code(const String &p_code) {
 	stencil_flags = stencil_readi | stencil_writei | stencil_write_depth_faili;
 	stencil_compare = StencilCompare(stencil_comparei);
 	stencil_reference = stencil_referencei;
+
+	// Only depth-reading displacement users contribute bounds. Other consumers,
+	// custom clip/depth and inverted depth writes invalidate the occlusion proof.
+	requires_unculled_lake = (samples_lake_maps && !uses_lake) ||
+			(depth_test == DEPTH_TEST_ENABLED_INVERTED && depth_draw != DEPTH_DRAW_DISABLED) ||
+			(uses_lake && (!uses_depth_texture || depth_test != DEPTH_TEST_ENABLED || writes_depth ||
+					uses_override_position || writes_modelview_or_projection || uses_z_clip_scale ||
+					uses_skip_vertex_transform || uses_point_size || (stencil_flags & STENCIL_FLAG_WRITE_DEPTH_FAIL)));
 
 	if (blend_mode == BLEND_MODE_ADD || blend_mode == BLEND_MODE_SUB) {
 		gen_code.defines.push_back("\n#define HEIGHT_FOG_BLEND_ADD_SUB\n");

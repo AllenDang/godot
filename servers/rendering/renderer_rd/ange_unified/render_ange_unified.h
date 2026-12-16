@@ -374,7 +374,7 @@ private:
 	void _render_shadow_begin();
 	void _render_shadow_append(RID p_framebuffer, const PagedArray<RenderGeometryInstance *> &p_instances, const Projection &p_projection, const Transform3D &p_transform, float p_zfar, float p_bias, float p_normal_bias, bool p_use_dp, bool p_use_dp_flip, bool p_use_pancake, float p_lod_distance_multiplier = 0.0f, float p_screen_mesh_lod_threshold = 0.0f, const Rect2i &p_rect = Rect2i(), bool p_flip_y = false, bool p_clear_region = true, bool p_begin = true, bool p_end = true, RenderingServerTypes::RenderInfo *p_render_info = nullptr, const Transform3D &p_main_cam_transform = Transform3D(), bool p_is_directional = false, int32_t p_cascade_index = 0, PassMode p_override_mode = PASS_MODE_SHADOW, float p_cascade_split = 0.0f);
 	void _render_shadow_process();
-	void _render_shadow_end(Ref<RenderSceneBuffersRD> p_rb = Ref<RenderSceneBuffersRD>(), bool p_far_leaf_cutout = true, bool p_stamp_timestamps = true, bool p_stamp_dir_timestamp = true);
+	void _render_shadow_end(Ref<RenderSceneBuffersRD> p_rb = Ref<RenderSceneBuffersRD>(), bool p_far_leaf_cutout = true, bool p_stamp_timestamps = true, bool p_stamp_dir_timestamp = true, bool p_clear_dir_rects = false);
 
 	void _render_scene_shadows(RenderDataRD *p_render_data, RID p_primary_sun, const Vector3 &p_sun_direction);
 	TileLightFeatures _build_unified_lighting_and_shadows(RenderDataRD *p_render_data, Ref<RenderBufferDataAngeUnified> p_rb_data, bool p_is_reflection_probe, const Color &p_default_bg_color, const Color &p_flat_reflection);
@@ -564,6 +564,8 @@ private:
 		bool used_linear_hiz = false;
 		bool used_lake = false;
 		AABB lake_bounds;
+		AABB lake_cull_aabb;
+		bool lake_cull_safe = true;
 		bool used_lightmap = false;
 		bool used_opaque_stencil = false;
 		bool has_dynamic_opaque_motion = false;

@@ -62,7 +62,7 @@ HalfResLocalFog::~HalfResLocalFog() {
 	if (programs) memdelete(programs);
 }
 
-HalfResAirComposite HalfResLocalFog::compute(const RenderDataRD *data, HalfResAirHistory &history, RID depth, RID framebuffer, float multiplier,
+HalfResAirJob HalfResLocalFog::prepare(const RenderDataRD *data, HalfResAirHistory &history, RID depth, RID framebuffer, float multiplier,
 		uint64_t frame, const RendererSceneRenderImplementation::ZBinLightGrid &grid, RID terrain, const RendererSceneRenderImplementation::AngeUnifiedParamsUBO &lighting, const Rect2i &scissor) {
 	if (!programs) programs = memnew(Programs);
 	struct {
@@ -143,8 +143,8 @@ HalfResAirComposite HalfResLocalFog::compute(const RenderDataRD *data, HalfResAi
 		}
 		return make_set(omni, RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 12, lights->get_spot_light_buffer()), shadows);
 	};
-	HalfResAirComposite out = programs->compute(data, history, depth, framebuffer, multiplier, frame, SNAME("half_res_local_fog"),
+	HalfResAirJob out = programs->prepare(data, history, depth, framebuffer, multiplier, frame, SNAME("half_res_local_fog"),
 			"HalfResLocalFog/begin", "HalfResLocalFog/end", Vector2(), Vector4(), 0, vol_quality, &fog, sizeof(fog), bind, march_variant, grid.get_fog_pixel_rect());
-	out.scissor = scissor;
+	out.composite.scissor = scissor;
 	return out;
 }

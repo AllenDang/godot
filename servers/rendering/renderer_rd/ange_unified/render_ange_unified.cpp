@@ -1699,7 +1699,7 @@ void RenderAngeUnified::_render_scene_shadows(RenderDataRD *p_render_data, RID p
 
 		// Directional Per-Cascade Static Shadow Cache:
 		// Partition directional shadow casters into static vs dynamic (skinned, animated shader,
-		// multimesh/particles, camera-dependent vertex) and cache static depth per cascade in
+		// GPU-driven instances, particles, camera-dependent vertex) and cache static depth per cascade in
 		// directional_shadow.static_depth keyed on exact (light, cascade, rect, proj, xform, zfar,
 		// LOD params, order-independent static caster + transform + material-version hash).
 		// On cache hits, restore static depth via GPU DMA copy and overlay ONLY dynamic casters +
@@ -1714,6 +1714,8 @@ void RenderAngeUnified::_render_scene_shadows(RenderDataRD *p_render_data, RID p
 			uint64_t static_hash = 0;
 			uint32_t static_count = 0;
 			bool cache_hit = false;
+			bool needs_overlay = false;
+			bool needs_copy = false;
 			LocalVector<RenderGeometryInstance *> static_casters;
 			LocalVector<RenderGeometryInstance *> dynamic_casters;
 		};
@@ -1725,7 +1727,8 @@ void RenderAngeUnified::_render_scene_shadows(RenderDataRD *p_render_data, RID p
 				p_render_data->render_buffers->is_flora_tile_vis_active() &&
 				p_render_data->render_buffers->get_flora_shadow_callback().is_valid();
 		bool dir_timestamp_stamped = false;
-		bool skip_dir_overlay = false;
+		uint32_t last_overlay = UINT32_MAX;
+		uint32_t next_atlas_mask = 0;
 
 		if (can_use_dir_cache) {
 			const uint32_t dcount = p_render_data->directional_shadows.size();
@@ -1734,7 +1737,9 @@ void RenderAngeUnified::_render_scene_shadows(RenderDataRD *p_render_data, RID p
 			dir_cache_info.resize(dcount);
 			uint32_t hit_count = 0;
 			uint32_t total_static_casters = 0;
-			bool any_dir_dynamic = false;
+			const uint32_t atlas_mask = light_storage->directional_shadow_atlas_matches_static_mask();
+			uint32_t copy_count = 0;
+			auto *mesh_storage = RendererRD::MeshStorage::get_singleton();
 
 			auto splitmix64 = [](uint64_t x) -> uint64_t {
 				x += 0x9E3779B97F4A7C15ULL;
@@ -1747,11 +1752,22 @@ void RenderAngeUnified::_render_scene_shadows(RenderDataRD *p_render_data, RID p
 				if (!p_inst || !p_inst->data) {
 					return false;
 				}
-				if (p_inst->mesh_instance.is_valid() || p_inst->data->base_type == RSE::INSTANCE_PARTICLES || p_inst->data->base_type == RSE::INSTANCE_MULTIMESH) {
+				if (p_inst->mesh_instance.is_valid() || p_inst->data->base_type == RSE::INSTANCE_PARTICLES) {
 					return false;
 				}
 				uint64_t h = splitmix64(uint64_t(uintptr_t(p_inst)));
 				h = splitmix64(h ^ p_inst->data->base.get_id());
+				if (p_inst->data->base_type == RSE::INSTANCE_MULTIMESH) {
+					const RID multimesh = p_inst->data->base;
+					if (!mesh_storage->multimesh_is_shadow_cacheable(multimesh)) {
+						return false;
+					}
+					h = splitmix64(h ^ mesh_storage->multimesh_get_data_version(multimesh));
+					h = splitmix64(h ^ mesh_storage->multimesh_get_mesh(multimesh).get_id());
+					const uint32_t instances = mesh_storage->multimesh_get_instance_count(multimesh);
+					const uint32_t visible = uint32_t(mesh_storage->multimesh_get_visible_instances(multimesh));
+					h = splitmix64(h ^ (uint64_t(visible) << 32) ^ instances);
+				}
 				uint32_t lod_bits[2];
 				memcpy(&lod_bits[0], &p_inst->lod_bias, 4);
 				memcpy(&lod_bits[1], &p_inst->lod_model_scale, 4);
@@ -1846,33 +1862,36 @@ void RenderAngeUnified::_render_scene_shadows(RenderDataRD *p_render_data, RID p
 						h_sum += ih;
 					} else {
 						info.dynamic_casters.push_back(ginst);
-						any_dir_dynamic = true;
 					}
 				}
 				info.static_count = info.static_casters.size();
 				total_static_casters += info.static_count;
 				info.static_hash = splitmix64(h_xor ^ (h_sum * 0x9E3779B97F4A7C15ULL));
 				info.cache_hit = light_storage->directional_shadow_static_cache_matches(int(i), sd.light, sd.pass, info.rect, info.proj, info.xform, info.zfar, lod_distance_multiplier, lod_thresh, info.static_hash, info.static_count);
-				if (info.cache_hit) {
-					hit_count++;
+				const uint32_t bit = 1u << i;
+				info.needs_overlay = !info.dynamic_casters.is_empty() || has_flora_shadow_cb;
+				if (info.needs_overlay) {
+					last_overlay = i;
+				} else {
+					next_atlas_mask |= bit;
 				}
+				info.needs_copy = info.cache_hit && (info.needs_overlay || (atlas_mask & bit) == 0u);
+				hit_count += info.cache_hit;
+				copy_count += info.needs_copy;
 			}
-			const bool need_overlay = any_dir_dynamic || has_flora_shadow_cb;
 			if (total_static_casters < 32) {
-				// Too few static Godot casters to amortize 16MB atlas copy + LOAD_OP_LOAD overhead.
+				// Too few static Godot casters to amortize the cache overhead.
 				can_use_dir_cache = false;
-				light_storage->set_directional_shadow_atlas_matches_static(false);
-			} else if (hit_count == dcount && !need_overlay && light_storage->directional_shadow_atlas_matches_static()) {
-				// All cascades cached, zero dynamic casters & zero Flora, atlas already matches static_depth!
-				skip_dir_overlay = true;
-			} else {
+			} else if (hit_count < dcount || copy_count > 0) {
 				RENDER_TIMESTAMP("Unified DirShadows");
 				dir_timestamp_stamped = true;
 				const RID dir_atlas = light_storage->directional_shadow_get_texture();
 				const RID dir_static = light_storage->directional_shadow_ensure_static_depth();
 				const bool any_miss = (hit_count < dcount);
 				if (any_miss) {
-					// Render ONLY missed cascades' static casters into dir_fb (1 clear pass), then cache to dir_static.
+					// Preserve clean hits in place. A full-atlas clear is safe only
+					// when every hit will be restored from the static texture.
+					const bool preserve_hits = copy_count < hit_count;
 					PagedArray<RenderGeometryInstance *> static_slice;
 					static_slice.set_page_pool(&scratch_page_pool);
 					_render_shadow_begin();
@@ -1889,9 +1908,11 @@ void RenderAngeUnified::_render_scene_shadows(RenderDataRD *p_render_data, RID p
 						_render_shadow_pass(sd.light, p_render_data->shadow_atlas, sd.pass, static_slice, lod_distance_multiplier, lod_thresh, true, false, true, p_render_data->render_info, cam_xform);
 					}
 					_render_shadow_process();
-					_render_shadow_end(Ref<RenderSceneBuffersRD>(), true, false, false);
+					_render_shadow_end(Ref<RenderSceneBuffersRD>(), true, false, false, preserve_hits);
 					static_slice.reset();
 
+					// An atlas layout change can overwrite inactive slots from a larger layout.
+					light_storage->directional_shadow_invalidate_static_cache(dcount);
 					if (hit_count == 0) {
 						const int atlas_sz = light_storage->directional_shadow_get_size();
 						copy_atlas_rect(dir_atlas, dir_static, Rect2i(0, 0, atlas_sz, atlas_sz));
@@ -1910,43 +1931,37 @@ void RenderAngeUnified::_render_scene_shadows(RenderDataRD *p_render_data, RID p
 						}
 					}
 				}
-				// Restore cached static depth for hit cascades (misses already reside in dir_atlas).
-				if (hit_count == dcount) {
+				if (copy_count == dcount) {
 					const int atlas_sz = light_storage->directional_shadow_get_size();
 					copy_atlas_rect(dir_static, dir_atlas, Rect2i(0, 0, atlas_sz, atlas_sz));
-				} else if (hit_count > 0) {
-					for (uint32_t i = 0; i < dcount; i++) {
-						if (dir_cache_info[i].cache_hit) {
-							copy_atlas_rect(dir_static, dir_atlas, dir_cache_info[i].rect);
+				} else if (copy_count > 0) {
+					for (const CachedDirCascadeInfo &info : dir_cache_info) {
+						if (info.needs_copy) {
+							copy_atlas_rect(dir_static, dir_atlas, info.rect);
 						}
 					}
 				}
-				if (!need_overlay) {
-					light_storage->set_directional_shadow_atlas_matches_static(true);
-					skip_dir_overlay = true;
-				} else {
-					light_storage->set_directional_shadow_atlas_matches_static(false);
-				}
 			}
-		} else if (!p_render_data->directional_shadows.is_empty()) {
-			light_storage->set_directional_shadow_atlas_matches_static(false);
 		}
 
 		_render_shadow_begin();
 
 		if (can_use_dir_cache) {
-			if (!skip_dir_overlay) {
+			if (last_overlay != UINT32_MAX) {
 				PagedArray<RenderGeometryInstance *> dir_dyn_slice;
 				dir_dyn_slice.set_page_pool(&scratch_page_pool);
-				for (uint32_t i = 0; i < dir_cache_info.size(); i++) {
+				for (uint32_t i = 0; i <= last_overlay; i++) {
 					const CachedDirCascadeInfo &info = dir_cache_info[i];
+					if (!info.needs_overlay) {
+						continue;
+					}
 					const RendererSceneRender::RenderShadowData &sd = p_render_data->render_shadows[info.didx];
 					dir_dyn_slice.clear();
 					for (uint32_t j = 0; j < info.dynamic_casters.size(); j++) {
 						dir_dyn_slice.push_back(info.dynamic_casters[j]);
 					}
 					// Clear disabled: Reverse-Z depth test merges dynamic casters + ANGE Flora directly onto static depth!
-					_render_shadow_pass(sd.light, p_render_data->shadow_atlas, sd.pass, dir_dyn_slice, lod_distance_multiplier, p_render_data->scene_data->screen_mesh_lod_threshold, false, i == dir_cache_info.size() - 1, false, p_render_data->render_info, cam_xform);
+					_render_shadow_pass(sd.light, p_render_data->shadow_atlas, sd.pass, dir_dyn_slice, lod_distance_multiplier, p_render_data->scene_data->screen_mesh_lod_threshold, false, i == last_overlay, false, p_render_data->render_info, cam_xform);
 				}
 				dir_dyn_slice.reset();
 			}
@@ -2024,10 +2039,13 @@ void RenderAngeUnified::_render_scene_shadows(RenderDataRD *p_render_data, RID p
 		}
 		_render_shadow_process();
 		_render_shadow_end(p_render_data->render_buffers, RendererEnvironmentStorage::get_singleton()->environment_get_unified_lighting(p_render_data->environment).far_leaf_cutout, true, !dir_timestamp_stamped);
+		light_storage->set_directional_shadow_atlas_matches_static_mask(can_use_dir_cache ? next_atlas_mask : 0u);
 
 		if (want_rsm) {
 			hybrid_gi.mark_rsm_rendered(cam_xform.origin, p_sun_direction, rsm_proj, rsm_xform);
 		}
+	} else {
+		light_storage->set_directional_shadow_atlas_matches_static_mask(0);
 	}
 }
 
@@ -2374,6 +2392,60 @@ RenderAngeUnified::TileLightFeatures RenderAngeUnified::_build_unified_lighting_
 }
 
 /* Main Scene Render */
+
+static void dispatch_air_jobs(const HalfResAirJob (&jobs)[3]) {
+	RD *rd = RD::get_singleton();
+	auto march = [&](RD::ComputeListID list, const HalfResAirJob &job) {
+		rd->compute_list_bind_compute_pipeline(list, job.march_pipeline);
+		rd->compute_list_bind_uniform_set(list, job.march_set, 0);
+		if (job.push_bytes) {
+			rd->compute_list_set_push_constant(list, job.push, job.push_bytes);
+		}
+		rd->compute_list_dispatch_threads(list, job.march_extent.x, job.march_extent.y, 1);
+	};
+	auto reproject = [&](RD::ComputeListID list, const HalfResAirJob &job) {
+		rd->compute_list_bind_compute_pipeline(list, job.temporal_pipeline);
+		rd->compute_list_bind_uniform_set(list, job.temporal_set, 0);
+		rd->compute_list_dispatch_threads(list, job.temporal_extent.x, job.temporal_extent.y, 1);
+	};
+
+	static const bool profile = OS::get_singleton()->get_environment("ANGE_GPU_PASS_PROFILE") == "1";
+	if (profile) {
+		for (const HalfResAirJob &job : jobs) {
+			if (!job.valid()) {
+				continue;
+			}
+			rd->capture_timestamp(job.begin_label);
+			RENDER_TIMESTAMP(String(job.ts_tag) + " March");
+			march(rd->compute_list_begin(), job);
+			rd->compute_list_end();
+			RENDER_TIMESTAMP(String(job.ts_tag) + " Reproject");
+			reproject(rd->compute_list_begin(), job);
+			rd->compute_list_end();
+			rd->capture_timestamp(job.end_label);
+		}
+		return;
+	}
+
+	// Each effect owns its UBO and history textures. Only the march-to-reprojection
+	// dependency needs a list boundary. All effects sample the same read-only depth.
+	RENDER_TIMESTAMP("Unified Air March");
+	RD::ComputeListID list = rd->compute_list_begin();
+	for (const HalfResAirJob &job : jobs) {
+		if (job.valid()) {
+			march(list, job);
+		}
+	}
+	rd->compute_list_end();
+	RENDER_TIMESTAMP("Unified Air Reproject");
+	list = rd->compute_list_begin();
+	for (const HalfResAirJob &job : jobs) {
+		if (job.valid()) {
+			reproject(list, job);
+		}
+	}
+	rd->compute_list_end();
+}
 
 void RenderAngeUnified::_render_scene(RenderDataRD *p_render_data, const Color &p_default_bg_color) {
 	RendererRD::LightStorage *light_storage = RendererRD::LightStorage::get_singleton();
@@ -3261,27 +3333,31 @@ void RenderAngeUnified::_render_scene(RenderDataRD *p_render_data, const Color &
 		} else {
 			target = FramebufferCacheRD::get_singleton()->get_cache(rb->get_internal_texture());
 		}
-		HalfResAirComposite cloud_comp, shaft_comp, fog_comp;
+		HalfResAirJob jobs[3];
 		const float cloud_gain = inverse_luminance_multiplier * sky_brightness_multiplier;
 		if (screen_clouds) {
-			cloud_comp = screen_cloud.compute(p_render_data, rb_data->cloud_history, depth, target, cloud_gain, frame);
+			jobs[0] = screen_cloud.prepare(p_render_data, rb_data->cloud_history, depth, target, cloud_gain, frame);
 		}
 		if (shafts || local_volumes) {
 			const RID attributes = p_render_data->camera_attributes;
 			const float exposure = attributes.is_valid() ? RSG::camera_attributes->camera_attributes_get_exposure_normalization_factor(attributes) : 1.f;
 			const float gain = inverse_luminance_multiplier * exposure;
 			if (shafts) {
-				shaft_comp = world_shafts.compute(p_render_data, rb_data->shaft_history, depth, target, gain, frame);
+				jobs[1] = world_shafts.prepare(p_render_data, rb_data->shaft_history, depth, target, gain, frame);
 			}
 			const Rect2i fog_rect = zbin_light_grid.get_fog_pixel_rect();
 			if (local_volumes && fog_rect.has_area()) {
-				fog_comp = local_fog.compute(p_render_data, rb_data->local_history, depth, target, gain,
+				jobs[2] = local_fog.prepare(p_render_data, rb_data->local_history, depth, target, gain,
 						frame, zbin_light_grid, fog_terrain_texture(rb.ptr()), active_ubo_cpu, fog_rect);
 			}
 		}
+		const HalfResAirComposite &cloud_comp = jobs[0].composite;
+		const HalfResAirComposite &shaft_comp = jobs[1].composite;
+		const HalfResAirComposite &fog_comp = jobs[2].composite;
 		// Fuse Clouds + Lightning + Shafts + LocalFog composites into ONE TBDR render pass
 		// so the full-resolution RGBA16F scene buffer stays on-chip in GMEM across all blends.
-		if (cloud_comp.valid() || shaft_comp.valid() || fog_comp.valid()) {
+		if (jobs[0].valid() || jobs[1].valid() || jobs[2].valid()) {
+			dispatch_air_jobs(jobs);
 			RENDER_TIMESTAMP("Unified Air FusedComposite");
 			RD *rd = RD::get_singleton();
 			RD::DrawListID draw = rd->draw_list_begin(target, RD::DRAW_DEFAULT_ALL, {}, 1.f, 0, p_render_data->render_region);
@@ -3337,7 +3413,8 @@ void RenderAngeUnified::_render_scene(RenderDataRD *p_render_data, const Color &
 	water_maps = {};
 	if (ultra && separate_transparents && has_alpha && scene_state.used_lake && !is_multiview) {
 		RENDER_TIMESTAMP("Unified WaterFFT & Planar");
-		water_maps = water_fft.render(p_render_data, scene_state.lake_bounds, time);
+		const RID opaque_depth = use_msaa || !scene_state.lake_cull_safe ? RID() : rb->get_depth_texture(0);
+		water_maps = water_fft.render(p_render_data, scene_state.lake_bounds, scene_state.lake_cull_aabb, opaque_depth, time);
 	} else if (rb->has_texture(SNAME("ultra_water"), SNAME("spectrum"))) {
 		rb->clear_context(SNAME("ultra_water"));
 	}
@@ -3751,7 +3828,7 @@ void RenderAngeUnified::_render_shadow_process() {
 	}
 }
 
-void RenderAngeUnified::_render_shadow_end(Ref<RenderSceneBuffersRD> p_rb, bool p_far_leaf_cutout, bool p_stamp_timestamps, bool p_stamp_dir_timestamp) {
+void RenderAngeUnified::_render_shadow_end(Ref<RenderSceneBuffersRD> p_rb, bool p_far_leaf_cutout, bool p_stamp_timestamps, bool p_stamp_dir_timestamp, bool p_clear_dir_rects) {
 	RD *rd = RD::get_singleton();
 	const bool has_flora_shadow = p_rb.is_valid() && p_rb->is_flora_tile_vis_active() && p_rb->get_flora_shadow_callback().is_valid();
 	bool flora_shadow_accepts_cutout = false;
@@ -3789,7 +3866,8 @@ void RenderAngeUnified::_render_shadow_end(Ref<RenderSceneBuffersRD> p_rb, bool 
 			const RD::FramebufferFormatID fb_format = rd->framebuffer_get_format(dir_fb);
 			const Size2i fb_size = rd->framebuffer_get_size(dir_fb);
 			const RD::DrawFlags dir_draw_flags = sp.clear_depth ? RD::DRAW_CLEAR_DEPTH : RD::DRAW_DEFAULT_ALL;
-			const RD::DrawListID dl = rd->draw_list_begin(dir_fb, dir_draw_flags, Vector<Color>(), 0.0f);
+			// A viewport/scissor alone does not restrict the render-pass depth clear.
+			const RD::DrawListID dl = rd->draw_list_begin(dir_fb, dir_draw_flags, Vector<Color>(), 0.0f, 0, p_clear_dir_rects ? sp.rect : Rect2i());
 			while (pass_idx < scene_state.shadow_passes.size()) {
 				SceneState::ShadowPass &csp = scene_state.shadow_passes[pass_idx];
 				if (!csp.is_directional || csp.pass_mode != PASS_MODE_SHADOW || csp.framebuffer != dir_fb) {
@@ -3797,7 +3875,7 @@ void RenderAngeUnified::_render_shadow_end(Ref<RenderSceneBuffersRD> p_rb, bool 
 				}
 				const Rect2 cascade_rect = (csp.rect.size == Size2i()) ? Rect2(Vector2(), fb_size) : Rect2(csp.rect);
 				rd->draw_list_set_viewport(dl, cascade_rect);
-				rd->draw_list_enable_scissor(dl, cascade_rect);
+				rd->draw_list_enable_scissor(dl, Rect2(Vector2(), cascade_rect.size)); // Relative to the current viewport.
 				if (csp.element_count > 0) {
 					RenderListParameters params(render_list[RENDER_LIST_SECONDARY].elements.ptr() + csp.element_from, render_list[RENDER_LIST_SECONDARY].element_info.ptr() + csp.element_from, csp.element_count, csp.flip_cull, csp.pass_mode, csp.rp_uniform_set, scene_shader.default_specialization, false, Vector2(), csp.lod_distance_multiplier, csp.screen_mesh_lod_threshold, 1, csp.element_from);
 					params.framebuffer_format = fb_format;
@@ -3813,6 +3891,9 @@ void RenderAngeUnified::_render_shadow_end(Ref<RenderSceneBuffersRD> p_rb, bool 
 					}
 				}
 				pass_idx++;
+				if (p_clear_dir_rects) {
+					break;
+				}
 			}
 			rd->draw_list_end();
 			continue;
@@ -4142,6 +4223,8 @@ void RenderAngeUnified::_fill_render_list(RenderListType p_render_list, const Re
 		scene_state.used_depth_texture = false;
 		scene_state.used_linear_hiz = false;
 		scene_state.used_lake = false;
+		scene_state.lake_cull_aabb = AABB();
+		scene_state.lake_cull_safe = true;
 		scene_state.used_lightmap = false;
 		scene_state.used_opaque_stencil = false;
 		scene_state.has_dynamic_opaque_motion = false;
@@ -4315,6 +4398,9 @@ void RenderAngeUnified::_fill_render_list(RenderListType p_render_list, const Re
 				if (force_alpha || (surf->flags & GeometryInstanceSurfaceDataCache::FLAG_PASS_ALPHA)) {
 					render_list[RENDER_LIST_ALPHA].add_element(surf);
 					scene_state.has_depth_writing_alpha |= surf->shader->depth_draw == SceneShaderAngeUnified::ShaderData::DEPTH_DRAW_ALWAYS;
+					if (surf->shader->requires_unculled_lake || (surf->shader->uses_lake && inst->data->base_type != RSE::INSTANCE_MESH)) {
+						scene_state.lake_cull_safe = false;
+					}
 				}
 
 				if (uses_lightmap) {
@@ -4328,6 +4414,11 @@ void RenderAngeUnified::_fill_render_list(RenderListType p_render_list, const Re
 					scene_state.used_depth_texture = true;
 					scene_state.used_linear_hiz |= (surf->flags & GeometryInstanceSurfaceDataCache::FLAG_USES_LINEAR_HIZ) != 0;
 					if (surf->shader->uses_lake && inst->data->base_type == RSE::INSTANCE_MESH) {
+						if (scene_state.used_lake) {
+							scene_state.lake_cull_aabb.merge_with(inst->transformed_aabb);
+						} else {
+							scene_state.lake_cull_aabb = inst->transformed_aabb;
+						}
 						// The generated mesh bakes the water elevation into its vertices.
 						// Use the raw bounds before the symmetric wave culling margin.
 						scene_state.used_lake = true;

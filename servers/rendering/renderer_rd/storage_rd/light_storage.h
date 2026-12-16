@@ -470,7 +470,7 @@ private:
 		int size = 0;
 		bool use_16_bits = true;
 		int current_light = 0;
-		bool atlas_matches_static = false;
+		uint32_t atlas_matches_static_mask = 0;
 		StaticCascadeCache static_cascades[MAX_STATIC_CASCADES];
 	} directional_shadow;
 
@@ -1242,7 +1242,8 @@ public:
 
 	/* DIRECTIONAL SHADOW */
 
-	static constexpr int MAX_DIRECTIONAL_STATIC_CASCADES = 8;
+	static constexpr int MAX_DIRECTIONAL_STATIC_CASCADES = DirectionalShadow::MAX_STATIC_CASCADES;
+	static_assert(MAX_DIRECTIONAL_STATIC_CASCADES <= 32);
 
 	virtual void directional_shadow_atlas_set_size(int p_size, bool p_16_bits = true) override;
 	virtual int get_directional_light_shadow_size(RID p_light_instance) override;
@@ -1252,16 +1253,16 @@ public:
 	Rect2i get_directional_shadow_rect();
 	void update_directional_shadow_atlas();
 	RID directional_shadow_ensure_static_depth();
-	void directional_shadow_invalidate_static_cache();
+	void directional_shadow_invalidate_static_cache(uint32_t p_first_slot = 0);
 	bool directional_shadow_static_cache_matches(int p_slot, RID p_light_instance, int p_cascade_index, const Rect2i &p_rect, const Projection &p_projection, const Transform3D &p_transform, float p_zfar, float p_lod_distance_multiplier, float p_screen_mesh_lod_threshold, uint64_t p_static_hash, uint32_t p_static_count) const;
 	void directional_shadow_static_cache_store(int p_slot, RID p_light_instance, int p_cascade_index, const Rect2i &p_rect, const Projection &p_projection, const Transform3D &p_transform, float p_zfar, float p_lod_distance_multiplier, float p_screen_mesh_lod_threshold, uint64_t p_static_hash, uint32_t p_static_count);
 
-	_FORCE_INLINE_ bool directional_shadow_atlas_matches_static() const {
-		return directional_shadow.atlas_matches_static;
+	_FORCE_INLINE_ uint32_t directional_shadow_atlas_matches_static_mask() const {
+		return directional_shadow.atlas_matches_static_mask;
 	}
 
-	_FORCE_INLINE_ void set_directional_shadow_atlas_matches_static(bool p_matches) {
-		directional_shadow.atlas_matches_static = p_matches;
+	_FORCE_INLINE_ void set_directional_shadow_atlas_matches_static_mask(uint32_t p_mask) {
+		directional_shadow.atlas_matches_static_mask = p_mask;
 	}
 
 	_FORCE_INLINE_ RID directional_shadow_get_texture() {

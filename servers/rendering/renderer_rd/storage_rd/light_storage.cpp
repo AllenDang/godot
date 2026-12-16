@@ -2943,9 +2943,9 @@ RID LightStorage::directional_shadow_ensure_static_depth() {
 	return directional_shadow.static_depth;
 }
 
-void LightStorage::directional_shadow_invalidate_static_cache() {
-	directional_shadow.atlas_matches_static = false;
-	for (int i = 0; i < DirectionalShadow::MAX_STATIC_CASCADES; i++) {
+void LightStorage::directional_shadow_invalidate_static_cache(uint32_t p_first_slot) {
+	directional_shadow.atlas_matches_static_mask = 0;
+	for (uint32_t i = p_first_slot; i < DirectionalShadow::MAX_STATIC_CASCADES; i++) {
 		directional_shadow.static_cascades[i].valid = false;
 	}
 }

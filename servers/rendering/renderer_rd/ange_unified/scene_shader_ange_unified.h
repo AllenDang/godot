@@ -302,6 +302,7 @@ public:
 		bool uses_depth_texture = false;
 		bool uses_linear_hiz = false;
 		bool uses_lake = false;
+		bool requires_unculled_lake = false;
 		bool uses_normal_texture = false;
 		bool uses_screen_texture_mipmaps = false;
 		bool uses_time = false;

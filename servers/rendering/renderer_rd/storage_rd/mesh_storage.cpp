@@ -1597,6 +1597,7 @@ void MeshStorage::_multimesh_allocate_data(RID p_multimesh, int p_instances, RSE
 	if (multimesh->instances == p_instances && multimesh->xform_format == p_transform_format && multimesh->uses_colors == p_use_colors && multimesh->uses_custom_data == p_use_custom_data && multimesh->indirect == p_use_indirect) {
 		return;
 	}
+	multimesh->data_version++;
 	if (p_transform_format == RSE::MULTIMESH_TRANSFORM_3D || multimesh->xform_format == RSE::MULTIMESH_TRANSFORM_3D) {
 		RendererUtilities::bump_gi_scene_mutation_epoch();
 	}
@@ -1726,6 +1727,7 @@ void MeshStorage::_multimesh_set_mesh(RID p_multimesh, RID p_mesh) {
 	if (multimesh->mesh == p_mesh) {
 		return;
 	}
+	multimesh->data_version++;
 	multimesh->mesh = p_mesh;
 
 	if (multimesh->indirect) {
@@ -1956,6 +1958,7 @@ void MeshStorage::_multimesh_instance_set_transform(RID p_multimesh, int p_index
 	if (multimesh->xform_format == RSE::MULTIMESH_TRANSFORM_3D) {
 		RendererUtilities::bump_gi_scene_mutation_epoch();
 	}
+	multimesh->data_version++;
 	_multimesh_make_local(multimesh);
 
 	bool uses_motion_vectors = (RSG::viewport->get_num_viewports_with_motion_vectors() > 0) || (RendererCompositorStorage::get_singleton()->get_num_compositor_effects_with_motion_vectors() > 0);
@@ -1993,6 +1996,7 @@ void MeshStorage::_multimesh_instance_set_transform_2d(RID p_multimesh, int p_in
 	ERR_FAIL_INDEX(p_index, multimesh->instances);
 	ERR_FAIL_COND(multimesh->xform_format != RSE::MULTIMESH_TRANSFORM_2D);
 
+	multimesh->data_version++;
 	_multimesh_make_local(multimesh);
 	_multimesh_update_motion_vectors_data_cache(multimesh);
 
@@ -2020,6 +2024,7 @@ void MeshStorage::_multimesh_instance_set_color(RID p_multimesh, int p_index, co
 	ERR_FAIL_INDEX(p_index, multimesh->instances);
 	ERR_FAIL_COND(!multimesh->uses_colors);
 
+	multimesh->data_version++;
 	_multimesh_make_local(multimesh);
 	_multimesh_update_motion_vectors_data_cache(multimesh);
 
@@ -2046,6 +2051,7 @@ void MeshStorage::_multimesh_instance_set_custom_data(RID p_multimesh, int p_ind
 	ERR_FAIL_INDEX(p_index, multimesh->instances);
 	ERR_FAIL_COND(!multimesh->uses_custom_data);
 
+	multimesh->data_version++;
 	_multimesh_make_local(multimesh);
 	_multimesh_update_motion_vectors_data_cache(multimesh);
 
@@ -2183,6 +2189,7 @@ void MeshStorage::_multimesh_set_buffer(RID p_multimesh, const Vector<float> &p_
 	MultiMesh *multimesh = multimesh_owner.get_or_null(p_multimesh);
 	ERR_FAIL_NULL(multimesh);
 	ERR_FAIL_COND(p_buffer.size() != (multimesh->instances * (int)multimesh->stride_cache));
+	multimesh->data_version++;
 	if (multimesh->xform_format == RSE::MULTIMESH_TRANSFORM_3D) {
 		RendererUtilities::bump_gi_scene_mutation_epoch();
 	}
@@ -2229,6 +2236,28 @@ void MeshStorage::_multimesh_set_buffer(RID p_multimesh, const Vector<float> &p_
 	}
 }
 
+uint64_t MeshStorage::multimesh_get_data_version(RID p_multimesh) const {
+	const MultiMesh *multimesh = multimesh_owner.get_or_null(p_multimesh);
+	ERR_FAIL_NULL_V(multimesh, 0);
+	return multimesh->data_version;
+}
+
+bool MeshStorage::multimesh_is_shadow_cacheable(RID p_multimesh) const {
+	const MultiMesh *multimesh = multimesh_owner.get_or_null(p_multimesh);
+	ERR_FAIL_NULL_V(multimesh, false);
+	return !multimesh->external_buffer_exposed && !multimesh->interpolator.interpolated &&
+			multimesh->xform_format == RSE::MULTIMESH_TRANSFORM_3D && multimesh->instances > 0;
+}
+
+// Public access allows GPU writes to the instance count. Renderer draws use
+// the internal _multimesh_get_command_buffer_rd_rid() read-only path below.
+RID MeshStorage::multimesh_get_command_buffer_rd_rid(RID p_multimesh) const {
+	MultiMesh *multimesh = multimesh_owner.get_or_null(p_multimesh);
+	ERR_FAIL_NULL_V(multimesh, RID());
+	multimesh->external_buffer_exposed = true;
+	return multimesh->command_buffer;
+}
+
 RID MeshStorage::_multimesh_get_command_buffer_rd_rid(RID p_multimesh) const {
 	MultiMesh *multimesh = multimesh_owner.get_or_null(p_multimesh);
 	ERR_FAIL_NULL_V(multimesh, RID());
@@ -2238,6 +2267,7 @@ RID MeshStorage::_multimesh_get_command_buffer_rd_rid(RID p_multimesh) const {
 RID MeshStorage::_multimesh_get_buffer_rd_rid(RID p_multimesh) const {
 	MultiMesh *multimesh = multimesh_owner.get_or_null(p_multimesh);
 	ERR_FAIL_NULL_V(multimesh, RID());
+	multimesh->external_buffer_exposed = true;
 	return multimesh->buffer;
 }
 
@@ -2271,6 +2301,7 @@ void MeshStorage::_multimesh_set_visible_instances(RID p_multimesh, int p_visibl
 		return;
 	}
 
+	multimesh->data_version++;
 	if (multimesh->data_cache.size()) {
 		// There is a data cache, but we may need to update some sections.
 		_multimesh_mark_all_dirty(multimesh, false, true);
@@ -2303,6 +2334,7 @@ int MeshStorage::_multimesh_get_visible_instances(RID p_multimesh) const {
 void MeshStorage::_multimesh_set_custom_aabb(RID p_multimesh, const AABB &p_aabb) {
 	MultiMesh *multimesh = multimesh_owner.get_or_null(p_multimesh);
 	ERR_FAIL_NULL(multimesh);
+	multimesh->data_version++;
 	multimesh->custom_aabb = p_aabb;
 	multimesh->dependency.changed_notify(Dependency::DEPENDENCY_CHANGED_AABB);
 }
@@ -2330,6 +2362,9 @@ MeshStorage::MultiMeshInterpolator *MeshStorage::_multimesh_get_interpolator(RID
 	MultiMesh *multimesh = multimesh_owner.get_or_null(p_multimesh);
 	ERR_FAIL_NULL_V_MSG(multimesh, nullptr, "Multimesh not found: " + itos(p_multimesh.get_id()));
 
+	// RendererMeshStorage takes this mutable pointer for interpolation setters,
+	// resets and ticks. Those can bypass the RD setters until the next upload.
+	multimesh->data_version++;
 	return &multimesh->interpolator;
 }
 
@@ -2345,6 +2380,7 @@ void MeshStorage::_update_dirty_multimeshes() {
 
 			uint32_t total_dirty_regions = multimesh->data_cache_dirty_region_count + multimesh->previous_data_cache_dirty_region_count;
 			if (total_dirty_regions != 0) {
+				multimesh->data_version++;
 				uint32_t data_cache_dirty_region_count = Math::division_round_up(multimesh->instances, (int)MULTIMESH_DIRTY_REGION_SIZE);
 				uint32_t visible_region_count = visible_instances == 0 ? 0 : Math::division_round_up(visible_instances, (uint32_t)MULTIMESH_DIRTY_REGION_SIZE);
 

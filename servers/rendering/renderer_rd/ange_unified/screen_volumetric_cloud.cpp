@@ -86,7 +86,7 @@ ScreenVolumetricCloud::~ScreenVolumetricCloud() {
 	if (programs) memdelete(programs);
 }
 
-HalfResAirComposite ScreenVolumetricCloud::compute(const RenderDataRD *data, History &history, RID depth, RID framebuffer, float multiplier, uint64_t frame) {
+HalfResAirJob ScreenVolumetricCloud::prepare(const RenderDataRD *data, History &history, RID depth, RID framebuffer, float multiplier, uint64_t frame) {
 	if (!programs) programs = memnew(Programs);
 	const auto &field = HemioctCloudCache::field(data->environment);
 	const auto cfg = RendererEnvironmentStorage::get_singleton()->environment_get_cloud_plate(data->environment);
@@ -125,7 +125,7 @@ HalfResAirComposite ScreenVolumetricCloud::compute(const RenderDataRD *data, His
 		return UniformSetCacheRD::get_singleton()->get_cache_vec(shader, 0, uniforms);
 	};
 	if (field.reset_history) history.environment = RID();
-	return programs->compute(data, history, depth, framebuffer, multiplier, frame, SNAME("screen_cloud"),
+	return programs->prepare(data, history, depth, framebuffer, multiplier, frame, SNAME("screen_cloud"),
 			"ScreenVolumetricCloud/begin", "ScreenVolumetricCloud/end", Vector2(field.drift.x, field.drift.y),
 			spectral, ap->get_parameters().x, int(cfg.wind.w), no_terrain ? nullptr : &relief, no_terrain ? 0 : sizeof(relief), bind, march_variant);
 }

@@ -13,6 +13,6 @@ public:
 	struct Textures {
 		RID displacement, normal, planar;
 	};
-	Textures render(const RenderDataRD *data, const AABB &bounds, double time);
+	Textures render(const RenderDataRD *data, const AABB &bounds, const AABB &lake_cull_aabb, RID opaque_depth, double time);
 	~WaterFFT();
 };
