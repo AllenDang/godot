@@ -220,6 +220,7 @@ void ZBinLightGrid::build(
 		uint32_t p_light_count,
 		const PagedArray<RID> &p_fog_volumes,
 		AngeUnifiedParamsUBO &r_ubo) {
+	light_pixel_rect = Rect2i();
 	if (storage_buffer.is_null()) {
 		initialize();
 	}
@@ -328,6 +329,8 @@ void ZBinLightGrid::build(
 	const float half_w = 0.5f * float(width);
 	const float half_h = 0.5f * float(height);
 
+	uint32_t min_tx = tile_cols;
+	uint32_t max_tx = 0;
 	for (uint32_t slot = 0; slot < active_count; slot++) {
 		const LightEntry &le = scratch_lights[slot];
 		buf[slot] = le.packed_type_and_index;
@@ -380,6 +383,8 @@ void ZBinLightGrid::build(
 		const uint32_t word = slot >> 5u;
 		const uint32_t bit = 1u << (slot & 31u);
 		if (ty0 <= ty1 && tx0 <= tx1) {
+			min_tx = MIN(min_tx, uint32_t(tx0));
+			max_tx = MAX(max_tx, uint32_t(tx1));
 			dirty_row_min = MIN(dirty_row_min, uint32_t(ty0));
 			dirty_row_max = MAX(dirty_row_max, uint32_t(ty1));
 		}
@@ -389,6 +394,16 @@ void ZBinLightGrid::build(
 				row_ptr[uint32_t(tx) * ANGE_ZBIN_WORDS_PER_TILE + word] |= bit;
 			}
 		}
+	}
+
+	// Dirty rows already bound this frame's stamped tiles. Align before clipping to
+	// preserve derivative quads and exclude padding tiles beyond an odd-sized viewport.
+	if (min_tx <= max_tx && dirty_row_min <= dirty_row_max) {
+		const int px0 = MIN(int(min_tx * ANGE_ZBIN_TILE_SIZE) & ~1, int(width));
+		const int py0 = MIN(int(dirty_row_min * ANGE_ZBIN_TILE_SIZE) & ~1, int(height));
+		const int px1 = MIN((int((max_tx + 1u) * ANGE_ZBIN_TILE_SIZE) + 1) & ~1, int(width));
+		const int py1 = MIN((int((dirty_row_max + 1u) * ANGE_ZBIN_TILE_SIZE) + 1) & ~1, int(height));
+		light_pixel_rect = Rect2i(px0, py0, px1 - px0, py1 - py0);
 	}
 
 	RD *rd = RD::get_singleton();

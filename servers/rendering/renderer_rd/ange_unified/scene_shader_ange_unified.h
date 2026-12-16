@@ -361,6 +361,13 @@ public:
 			return writes_modelview_or_projection || uses_override_position || uses_z_clip_scale || uses_skip_vertex_transform || (uses_vertex && uses_vertex_view_or_projection);
 		}
 
+		_FORCE_INLINE_ bool uses_shadow_time() const {
+			// Animated varyings (such as scrolling UVs) can feed fragment coverage or depth.
+			const bool shadow_frag = uses_discard || uses_alpha_clip || uses_alpha_antialiasing || uses_depth_prepass_alpha || writes_depth;
+			const bool shadow_vert = uses_vertex || uses_camera_dependent_vertex() || uses_point_size || uses_particle_trails;
+			return (uses_vertex_time && (shadow_vert || shadow_frag)) || (uses_fragment_time && shadow_frag);
+		}
+
 		_FORCE_INLINE_ bool uses_shared_shadow_material() const {
 			bool backface_culling = cull_mode == RSE::CULL_MODE_BACK;
 			return !uses_particle_trails && !writes_modelview_or_projection && !uses_vertex && !uses_discard && !uses_depth_prepass_alpha && !uses_alpha_clip && !uses_alpha_antialiasing && !uses_point_size && !uses_world_coordinates && !wireframe && !stencil_enabled && backface_culling;

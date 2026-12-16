@@ -180,7 +180,16 @@ vec2 ange_spot_depth_gradient(const uint idx, const vec3 normal, const vec3 rece
 	return (pn_xyw.xy - 0.5 * pn_xyw.zz) * (clip_z_at_light * inv_focal_sq * inv_distance) / spot_lights.data[idx].atlas_rect.zw;
 }
 
-float ange_sample_local_pcf(texture2D shadow_tex, const vec2 filter_scale, const vec3 coord, const vec2 depth_gradient, const vec4 rect, const float frame_cnt) {
+void ange_ensure_local_ign(const uint samples, inout bool have_local_ign, inout float sr, inout float cr) {
+	if (samples != 0u && !have_local_ign) {
+		float angle = ange_shadow_ign(gl_FragCoord.xy, scene_data.taa_frame_count) * (2.0 * M_PI);
+		sr = sin(angle);
+		cr = cos(angle);
+		have_local_ign = true;
+	}
+}
+
+float ange_sample_local_pcf(texture2D shadow_tex, const vec2 filter_scale, const vec3 coord, const vec2 depth_gradient, const vec4 rect, const float sr, const float cr) {
 	vec2 texel = scene_data.shadow_atlas_pixel_size;
 	vec2 lower = rect.xy + 0.5 * texel;
 	vec2 upper = rect.xy + rect.zw - 0.5 * texel;
@@ -191,9 +200,6 @@ float ange_sample_local_pcf(texture2D shadow_tex, const vec2 filter_scale, const
 		vec2 uv = clamp(coord.xy, lower, upper);
 		return texture(sampler2DShadow(shadow_tex, shadow_sampler), vec3(uv, depth + dot(uv - coord.xy, depth_gradient)));
 	}
-	float r = ange_shadow_ign(gl_FragCoord.xy, frame_cnt) * (2.0 * M_PI);
-	float sr = sin(r);
-	float cr = cos(r);
 	mat2 rot_scaled = mat2(vec2(cr, -sr) * filter_scale, vec2(sr, cr) * filter_scale);
 	float sum = 0.0;
 	for (uint i = 0u; i < samples; i++) {
@@ -203,15 +209,12 @@ float ange_sample_local_pcf(texture2D shadow_tex, const vec2 filter_scale, const
 	return sum / float(samples);
 }
 
-float ange_sample_omni_dp_pcf(texture2D shadow_tex, const float blur_scale, const vec2 coord, const vec4 uv_rect, const vec2 flip_offset, const float depth, const float frame_cnt) {
+float ange_sample_omni_dp_pcf(texture2D shadow_tex, const float blur_scale, const vec2 coord, const vec4 uv_rect, const vec2 flip_offset, const float depth, const float sr, const float cr) {
 	uint samples = sc_soft_shadow_samples();
 	if (samples == 0u) {
 		vec2 pos = uv_rect.xy + (coord * 0.5 + 0.5) * uv_rect.zw;
 		return texture(sampler2DShadow(shadow_tex, shadow_sampler), vec3(pos, depth));
 	}
-	float r = fract(52.9829189 * fract(dot(gl_FragCoord.xy + vec2(frame_cnt * 5.588238), vec2(0.06711056, 0.00583715)))) * (2.0 * M_PI);
-	float sr = sin(r);
-	float cr = cos(r);
 	vec2 ofs_scale = blur_scale * 2.0 * scene_data.shadow_atlas_pixel_size / max(uv_rect.zw, vec2(1e-5));
 	mat2 rot_scaled = mat2(vec2(cr, -sr) * ofs_scale, vec2(sr, cr) * ofs_scale);
 	float sum = 0.0;
@@ -683,9 +686,18 @@ void main() {
 	p_view_h.xy += vec2(inv_projection_matrix[0].x, inv_projection_matrix[1].y) * ndc_xy;
 	vec3 vertex = p_view_h.xyz / max(p_view_h.w, 1e-6);
 #if defined(TILE_DO_DIR) || defined(TILE_DO_LOCAL)
-	// Evaluate derivatives across the whole quad before covered Flora lanes return.
-	vec3 dv_dx = dFdx(vertex);
-	vec3 dv_dy = dFdy(vertex);
+#ifdef TILE_PASS_LOCAL
+	bool need_derivatives = (sc_spot_lights(1u) | sc_area_lights(1u) | uint(sc_use_light_projector())) != 0u;
+#else
+	const bool need_derivatives = true;
+#endif
+	// Only view specialization and quad-uniform tile rejection precede derivatives.
+	vec3 dv_dx = vec3(0.0);
+	vec3 dv_dy = vec3(0.0);
+	if (need_derivatives) {
+		dv_dx = dFdx(vertex);
+		dv_dy = dFdy(vertex);
+	}
 	if ((flags & ANGE_GBUF_FLAG_VALID) == 0u) {
 		// A receiver with no lighting contribution preserves the HDR destination.
 		if ((tile_view_features & TILE_SKIP_EMPTY_BLEND) != 0u) {
@@ -803,7 +815,7 @@ void main() {
 #ifndef TILE_PASS_LOCAL
 	uint zbin_count = ange_unified.capsule_and_zbin_counts.w;
 #endif
-	if ((flags & ANGE_GBUF_FLAG_SHADOWS_DISABLED) == 0u
+	if (need_derivatives && (flags & ANGE_GBUF_FLAG_SHADOWS_DISABLED) == 0u
 #ifdef TILE_DO_DIR
 			&& ((tile_view_features & (TILE_DIRECTIONAL_SHADOWS | TILE_CONTACT_SHADOWS)) != 0u
 #ifdef TILE_DO_LOCAL
@@ -910,6 +922,9 @@ void main() {
 
 #ifdef TILE_DO_LOCAL
 	// 2. Z-Binned Unlimited Local Lights (Omni, Spot, Area LTC):
+	bool have_local_ign = false;
+	float local_ign_sr = 0.0;
+	float local_ign_cr = 1.0;
 #ifdef TILE_PASS_LOCAL
 	{
 		{
@@ -1025,7 +1040,8 @@ void main() {
 									ssample.z = 1.0 + abs(ssample.z);
 									vec2 pos = ssample.xy / ssample.z;
 									float sdepth = 1.0 - (slen - omni_lights.data[idx].shadow_bias) * omni_lights.data[idx].inv_radius;
-									shadow = mix(1.0, ange_sample_omni_dp_pcf(shadow_atlas, omni_lights.data[idx].soft_shadow_scale / ssample.z, pos, uv_rect, flip_ofs, sdepth, scene_data.taa_frame_count), omni_lights.data[idx].shadow_opacity);
+									ange_ensure_local_ign(sc_soft_shadow_samples(), have_local_ign, local_ign_sr, local_ign_cr);
+									shadow = mix(1.0, ange_sample_omni_dp_pcf(shadow_atlas, omni_lights.data[idx].soft_shadow_scale / ssample.z, pos, uv_rect, flip_ofs, sdepth, local_ign_sr, local_ign_cr), omni_lights.data[idx].shadow_opacity);
 								}
 								float att_shadow = att * shadow;
 								if (att_shadow > 1e-5) {
@@ -1085,7 +1101,8 @@ void main() {
 									splane /= max(splane.w, 1e-6);
 									vec3 suv = vec3(splane.xy * spot_lights.data[idx].atlas_rect.zw + spot_lights.data[idx].atlas_rect.xy, splane.z);
 									vec2 depth_gradient = ange_spot_depth_gradient(idx, geo_N, nbias - rel, dist, cone_angle);
-									shadow = mix(1.0, ange_sample_local_pcf(shadow_atlas, spot_lights.data[idx].soft_shadow_scale * scene_data.shadow_atlas_pixel_size, suv, depth_gradient, spot_lights.data[idx].atlas_rect, scene_data.taa_frame_count), spot_lights.data[idx].shadow_opacity);
+									ange_ensure_local_ign(sc_soft_shadow_samples(), have_local_ign, local_ign_sr, local_ign_cr);
+									shadow = mix(1.0, ange_sample_local_pcf(shadow_atlas, spot_lights.data[idx].soft_shadow_scale * scene_data.shadow_atlas_pixel_size, suv, depth_gradient, spot_lights.data[idx].atlas_rect, local_ign_sr, local_ign_cr), spot_lights.data[idx].shadow_opacity);
 								}
 								float att_shadow = att * shadow;
 								if (att_shadow > 1e-5) {
@@ -1120,7 +1137,8 @@ void main() {
 								float att_ltc = att_raw * adist * adist;
 								if (att_raw > 1e-4) {
 									if (sc_tile_area_shadows() && (flags & ANGE_GBUF_FLAG_SHADOWS_DISABLED) == 0u && area_lights.data[idx].shadow_opacity > 0.001) {
-										att_ltc *= ange_area_shadow(idx, vertex, geo_N);
+										ange_ensure_local_ign(sc_soft_shadow_samples() | sc_penumbra_shadow_samples(), have_local_ign, local_ign_sr, local_ign_cr);
+										att_ltc *= ange_area_shadow(idx, vertex, geo_N, local_ign_sr, local_ign_cr);
 									}
 									vec3 pts[4];
 									vec3 hw = aw * 0.5;

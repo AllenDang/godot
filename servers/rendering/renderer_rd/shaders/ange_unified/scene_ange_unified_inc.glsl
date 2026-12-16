@@ -625,6 +625,6 @@ vec3 ange_oct_unpack_normal(vec2 packed_oct) {
 	float t = max(-n.z, 0.0);
 	n.x += (n.x >= 0.0) ? -t : t;
 	n.y += (n.y >= 0.0) ? -t : t;
-	float len_n = length(n);
-	return (len_n > 1e-5) ? (n / len_n) : vec3(0.0, 0.0, 1.0);
+	// The unfolded octahedron has L1 norm 1, so dot(n, n) is at least 1/3.
+	return n * inversesqrt(dot(n, n));
 }

@@ -1772,11 +1772,8 @@ void RenderAngeUnified::_render_scene_shadows(RenderDataRD *p_render_data, RID p
 						continue;
 					}
 					SceneShaderAngeUnified::ShaderData *sd = surf->shader_shadow ? surf->shader_shadow : surf->shader;
-					if (sd) {
-						if (sd->uses_vertex_time || sd->uses_camera_dependent_vertex() ||
-								(sd->uses_fragment_time && (sd->uses_discard || sd->uses_alpha_clip || sd->uses_depth_prepass_alpha || sd->writes_depth))) {
-							return false;
-						}
+					if (sd && (sd->uses_shadow_time() || sd->uses_camera_dependent_vertex())) {
+						return false;
 					}
 					h = splitmix64(h ^ uint64_t(uintptr_t(surf->surface_shadow ? surf->surface_shadow : surf->surface)));
 					h = splitmix64(h ^ uint64_t(uintptr_t(sd)));
@@ -3033,7 +3030,12 @@ void RenderAngeUnified::_render_scene(RenderDataRD *p_render_data, const Color &
 					dispatch_tile_pass(TILE_SHADER_PASS_DIR, 2u, dir_vf, dir_spec, 0u, true);
 				}
 				// 3. Z-Binned Local Lights (Omni/Spot/Area) * direct_ao (only when active!):
-				if (active_ubo_cpu.capsule_and_zbin_counts[3] > 0u && tile_lights.types != 0u) {
+				const Rect2i viewport = p_render_data->render_region.has_area() ? p_render_data->render_region : Rect2i(Point2i(), screen_size);
+				Rect2i local_rect = zbin_light_grid.get_light_pixel_rect();
+				if (!is_multiview) {
+					local_rect = local_rect.intersection(viewport);
+				}
+				if (local_rect.has_area() && active_ubo_cpu.capsule_and_zbin_counts[3] > 0u && tile_lights.types != 0u) {
 					SceneShaderAngeUnified::ShaderSpecialization loc_spec = tile_spec;
 					loc_spec.directional_lights = SceneShaderAngeUnified::SHADER_COUNT_NONE;
 					loc_spec.reflection_probes = SceneShaderAngeUnified::SHADER_COUNT_NONE;
@@ -3041,7 +3043,16 @@ void RenderAngeUnified::_render_scene(RenderDataRD *p_render_data, const Color &
 						loc_spec.disable_fog = true;
 					}
 					uint32_t loc_vf = tkey.view_features & ~(TILE_DIRECTIONAL_SHADOWS | TILE_CONTACT_SHADOWS | TILE_CLOUD_SHADOW | TILE_SDSM_ACTIVE | TILE_WORLD_REFLECTIONS | TILE_WORLD_GI | TILE_VOXEL_LOBE_C0 | TILE_SKY_CAPTURE_BLEND | fog_vf_mask);
+					const bool scissor = !is_multiview && local_rect != viewport;
+					if (scissor) {
+						// RD adds the draw list's viewport origin (including any render region).
+						local_rect.position -= viewport.position;
+						RD::get_singleton()->draw_list_enable_scissor(draw_list, Rect2(local_rect));
+					}
 					dispatch_tile_pass(TILE_SHADER_PASS_LOCAL, 3u, loc_vf, loc_spec, TILE_SHADER_AREA_LIGHTS, false);
+					if (scissor) {
+						RD::get_singleton()->draw_list_disable_scissor(draw_list); // Restores the full draw-list viewport.
+					}
 				}
 				// 4. Dedicated On-Chip Dual-Source-Blend Fog + Aerial Perspective (ONE + SRC1_COLOR * dst):
 				if (use_dual_src_tile_fog) {
