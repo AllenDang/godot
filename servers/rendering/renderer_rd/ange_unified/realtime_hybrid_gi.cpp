@@ -277,6 +277,9 @@ void RealtimeHybridGI::free() {
 	}
 	history_valid = false;
 	rsm_valid = false;
+	outer_settle_remaining[0] = 0u;
+	outer_settle_remaining[1] = 0u;
+	outer_last_rsm_gen = UINT64_MAX;
 	initialized = false;
 }
 
@@ -328,6 +331,7 @@ void RealtimeHybridGI::mark_rsm_rendered(const Vector3 &p_cam_origin, const Vect
 	last_rsm_center = p_cam_origin;
 	last_rsm_sun_dir = p_sun_dir.normalized();
 	last_rsm_gi_epoch = RendererUtilities::get_gi_scene_mutation_epoch();
+	rsm_generation++;
 	rsm_valid = true;
 }
 
@@ -454,6 +458,7 @@ void RealtimeHybridGI::update_world_and_screen_probes(
 	r_ubo.gi_sky_ambient_ground[3] = depth_valid ? 1.0f : 0.0f;
 
 	RID pending_probe_uset;
+	uint32_t pending_probe_z_count = ANGE_GI_TOTAL_Z;
 	if (p_enable_gi) {
 		const uint32_t prev_idx = current_ping;
 		const uint32_t dst_idx = 1u - current_ping;
@@ -461,6 +466,49 @@ void RealtimeHybridGI::update_world_and_screen_probes(
 		const Vector3 norm_sun = p_sun_dir.normalized();
 		const bool sun_jumped = !history_valid || norm_sun.dot(prev_probe_sun_dir) < 0.985f;
 		prev_probe_sun_dir = norm_sun;
+
+		// Cascades 1 & 2 (z=32..95) depend exclusively on RSM, their snapped cascade origins,
+		// sun direction/illuminance, and sky zenith/ground (never on prev_scene_color/depth or TIME).
+		// After 42 identical frames (40 EMA steps -> 0.86^40 < FP16 ULP + 2 frames to populate both
+		// ping-pong volumes identically), skip updating settled outer cascades with 0.0 dB error.
+		constexpr uint32_t OUTER_SETTLE_FRAMES = 42u;
+		const bool global_outer_dirty = !history_valid || sun_jumped ||
+				outer_last_rsm_gen != rsm_generation ||
+				outer_last_rsm_valid != rsm_valid ||
+				outer_last_sun_dir != p_sun_dir ||
+				outer_last_sun_color != p_sun_illuminance ||
+				outer_last_sky_top != p_sky_zenith ||
+				outer_last_sky_ground != p_sky_ground;
+		if (global_outer_dirty) {
+			outer_last_rsm_gen = rsm_generation;
+			outer_last_rsm_valid = rsm_valid;
+			outer_last_sun_dir = p_sun_dir;
+			outer_last_sun_color = p_sun_illuminance;
+			outer_last_sky_top = p_sky_zenith;
+			outer_last_sky_ground = p_sky_ground;
+			outer_settle_remaining[0] = OUTER_SETTLE_FRAMES;
+			outer_settle_remaining[1] = OUTER_SETTLE_FRAMES;
+		}
+		for (int oc = 0; oc < 2; oc++) {
+			const Vector3 cur_orig = prev_cascade_origins[oc + 1];
+			if (global_outer_dirty || outer_last_origin[oc] != cur_orig) {
+				outer_last_origin[oc] = cur_orig;
+				outer_settle_remaining[oc] = OUTER_SETTLE_FRAMES;
+			}
+		}
+		if (outer_settle_remaining[1] > 0u) {
+			pending_probe_z_count = ANGE_GI_TOTAL_Z;
+		} else if (outer_settle_remaining[0] > 0u) {
+			pending_probe_z_count = ANGE_GI_DIM_Z * 2u;
+		} else {
+			pending_probe_z_count = ANGE_GI_DIM_Z;
+		}
+		if (outer_settle_remaining[0] > 0u) {
+			outer_settle_remaining[0]--;
+		}
+		if (outer_settle_remaining[1] > 0u) {
+			outer_settle_remaining[1]--;
+		}
 
 		gp.sun_dir_and_rsm_valid[0] = p_sun_dir.x;
 		gp.sun_dir_and_rsm_valid[1] = p_sun_dir.y;
@@ -481,9 +529,8 @@ void RealtimeHybridGI::update_world_and_screen_probes(
 		gp.sky_ground[1] = p_sky_ground.g;
 		gp.sky_ground[2] = p_sky_ground.b;
 
-		// Full 96-slice update (32x16x96 = 49,152 probes = 768 workgroups, <0.25ms on mobile/M-series!)
 		gp.slice_update_range[0] = 0;
-		gp.slice_update_range[1] = int32_t(ANGE_GI_TOTAL_Z);
+		gp.slice_update_range[1] = int32_t(pending_probe_z_count);
 		gp.slice_update_range[2] = sun_jumped ? 1 : 0;
 		const Projection &sp_proj = r_screen_history.projection;
 		const float sv_z_len2 = source_view.columns[0][2] * source_view.columns[0][2] +
@@ -539,7 +586,7 @@ void RealtimeHybridGI::update_world_and_screen_probes(
 		RD::ComputeListID cl = rd->compute_list_begin();
 		rd->compute_list_bind_compute_pipeline(cl, probe_pipeline);
 		rd->compute_list_bind_uniform_set(cl, pending_probe_uset, 0);
-		rd->compute_list_dispatch_threads(cl, ANGE_GI_DIM_X, ANGE_GI_DIM_Y, ANGE_GI_TOTAL_Z);
+		rd->compute_list_dispatch_threads(cl, ANGE_GI_DIM_X, ANGE_GI_DIM_Y, pending_probe_z_count);
 		rd->compute_list_end();
 		pending_probe_uset = RID();
 	};

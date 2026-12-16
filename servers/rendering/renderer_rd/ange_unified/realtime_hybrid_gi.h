@@ -126,9 +126,22 @@ private:
 	Vector3 last_rsm_sun_dir;
 	Vector3 prev_probe_sun_dir;
 	uint64_t last_rsm_gi_epoch = 0;
+	uint64_t rsm_generation = 0;
 	bool rsm_valid = false;
 
 	Vector3 prev_cascade_origins[ANGE_GI_CASCADES];
+
+	// Fixed-point settle tracking for Cascades 1 & 2 (z=32..95), which have zero screen-buffer
+	// dependence: once RSM, cascade origin, sun, and sky are unchanged for 42 frames (0.86^40 < FP16 ULP
+	// plus 2 frames to synchronize both ping-pong volumes), skip redundant C1/C2 dispatches losslessly.
+	uint64_t outer_last_rsm_gen = UINT64_MAX;
+	bool outer_last_rsm_valid = false;
+	Vector3 outer_last_sun_dir;
+	Color outer_last_sun_color;
+	Color outer_last_sky_top;
+	Color outer_last_sky_ground;
+	Vector3 outer_last_origin[2];
+	uint32_t outer_settle_remaining[2] = { 0u, 0u };
 
 	GiProbeUpdateShaderRD probe_shader;
 	RID probe_shader_version;
@@ -177,7 +190,10 @@ public:
 	bool should_refresh_rsm(const Vector3 &p_cam_origin, const Vector3 &p_sun_dir, uint64_t p_frame) const;
 	void prepare_rsm_view(const Vector3 &p_cam_origin, const Vector3 &p_sun_dir, Projection &r_proj, Transform3D &r_xform);
 	void mark_rsm_rendered(const Vector3 &p_cam_origin, const Vector3 &p_sun_dir, const Projection &p_proj, const Transform3D &p_xform);
-	_FORCE_INLINE_ void invalidate_rsm() { rsm_valid = false; }
+	_FORCE_INLINE_ void invalidate_rsm() {
+		rsm_valid = false;
+		rsm_generation++;
+	}
 
 	void update_world_and_screen_probes(
 			Ref<RenderSceneBuffersRD> p_rb,

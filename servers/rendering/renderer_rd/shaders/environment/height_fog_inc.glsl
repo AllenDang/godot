@@ -93,6 +93,17 @@ bool height_fog_eval_tau(HeightFogData fog, vec3 origin, vec3 ray, float distanc
 				}
 			}
 		}
+	} else if (falloff > 0.0 && ray.y > 0.0) {
+		float start_height = origin.y + ray.y * start;
+		float neg_exp = -falloff * (start_height - fog.density.z);
+		if (abs(neg_exp) <= 40.0) {
+			float tau = beta * exp2(neg_exp * 1.44269504089) / (falloff * ray.y);
+			if (tau < 1e20) {
+				out_tau = tau;
+				out_log_tau = 0.0;
+				return true;
+			}
+		}
 	}
 	out_log_tau = height_fog_log_tau(fog, origin, ray, distance_to_surface, infinite_ray);
 	out_tau = exp(clamp(out_log_tau, -80.0, 69.0));

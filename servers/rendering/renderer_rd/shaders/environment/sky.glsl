@@ -298,18 +298,18 @@ void main() {
 #else
 		mat4 fog_inverse_projection = sky_scene_data.height_fog_inv_projection;
 		vec4 fog_middle_h = fog_inverse_projection * vec4(uv_interp, 0.5, 1.0);
-		vec3 fog_middle_point = fog_middle_h.xyz / fog_middle_h.w;
 		vec3 height_fog_view_ray;
 		if (sky_scene_data.height_fog_view.x > 0.0) {
+			vec3 fog_middle_point = fog_middle_h.xyz / fog_middle_h.w;
 			vec4 fog_near_h = fog_inverse_projection * vec4(uv_interp, 1.0, 1.0);
 			vec3 fog_near_point = fog_near_h.xyz / fog_near_h.w;
 			vec3 fog_ray = fog_middle_point - fog_near_point;
-			height_fog_view_ray = normalize(fog_ray);
+			height_fog_view_ray = fog_ray;
 			vec3 height_fog_origin_view = fog_near_point - fog_ray * fog_near_point.z / fog_ray.z;
 			height_fog_origin += mat3(sky_scene_data.height_fog_world_from_view) * height_fog_origin_view;
 		} else {
-			// Perspective camera centered at view origin: near and middle points are collinear from (0,0,0).
-			height_fog_view_ray = normalize(fog_middle_point);
+			// Perspective camera centered at view origin: avoid redundant /w and pre-rotation normalize.
+			height_fog_view_ray = fog_middle_h.w < 0.0 ? -fog_middle_h.xyz : fog_middle_h.xyz;
 		}
 #endif
 		height_fog_world_ray = normalize(mat3(sky_scene_data.height_fog_world_from_view) * height_fog_view_ray);

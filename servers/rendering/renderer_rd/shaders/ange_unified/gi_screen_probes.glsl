@@ -42,12 +42,14 @@ const uint kHilbert8x8Packed[16] = uint[16](
 		0x1FDE5110u, 0x2FEE6120u, 0x9CDD5293u, 0xACED62A3u,
 		0xDB58D754u, 0xEB68E764u, 0x1A191615u, 0x2A292625u);
 
-uint hilbert_index(uvec2 pixel) {
-	uvec2 hi = pixel >> 3u;
+// Workgroup is 8x8, so upper 6 Hilbert bits (gl_WorkGroupID.xy & 7u) and rotation
+// state are workgroup-uniform (zero intra-wave divergence on state flips/swaps).
+uint hilbert_index_wg() {
+	uvec2 hi = gl_WorkGroupID.xy & 7u;
 	uint hidx = (hi.y << 3u) | hi.x;
 	uint hb = (kHilbert8x8Packed[hidx >> 2u] >> ((hidx & 3u) << 3u)) & 0xFFu;
 	uint state = hb >> 6u;
-	uvec2 lo = pixel & 7u;
+	uvec2 lo = gl_LocalInvocationID.xy;
 	if ((state & 2u) != 0u) {
 		lo = uvec2(7u) - lo;
 	}
@@ -176,7 +178,7 @@ void main() {
 	float footprint = 1.0 / (abs(uv_per_meter.x) * float(size.x));
 	vec2 px_pm_vec = uv_per_meter * vec2(size);
 	float base_thickness = min(max(0.30 * radius, 1.5 * footprint), 0.75 * radius);
-	uint h = hilbert_index(uvec2(p) & 63u);
+	uint h = hilbert_index_wg();
 	vec2 noise = fract(0.5 + vec2(0.7548776865, 0.5698403120) * float(h));
 
 	half open_sum = half(0.0);
@@ -266,63 +268,73 @@ void main() {
 				continue;
 			}
 			vec4 mip_sb_lod = params.mip_sb[lod];
-			for (int side = 0; side < 2; side++) {
-				if (side == 0 ? !valid0 : !valid1) {
-					continue;
-				}
-				ivec2 q = side == 0 ? q0 : q1;
-				float z = side == 0 ? z0 : z1;
-				float hit_cw = fma(-z, p23, p33);
-				vec3 hit = vec3(fma(vec2(q), mip_sb_lod.xy, mip_sb_lod.zw) * hit_cw, -z);
-				vec3 delta = hit - center;
-				float dist2 = dot(delta, delta);
-				if (dist2 < 1e-10 || dist2 >= radius2) {
-					continue;
-				}
-				float dv = dot(delta, vec3(view));
-				// Exact signed-square tangent-plane rejection: since x*|x| is strictly increasing,
-				// dv/sqrt(dist2) <= tan_lim - 1e-5 iff dv*|dv| <= lim_sq * dist2, skipping inversesqrt(dist2)
-				// on all rejected samples (50-70% of terrain horizon taps).
-				float lim_sq_f = side == 0 ? lim0_sq : lim1_sq;
-				if (dv * abs(dv) <= lim_sq_f * dist2) {
-					continue;
-				}
-				float inv_dist = inversesqrt(dist2);
-				float h_front = dv * inv_dist;
-				float side_sign = side == 0 ? 1.0 : -1.0;
-				float dist = dist2 * inv_dist;
-				half uw = clamp(half(dist * inv_half_radius - 1.0), half(0.0), half(1.0));
-				half w = half(1.0) - uw * uw * (half(3.0) - half(2.0) * uw);
-				float th = base_thickness * float(w);
-				float dv_back = dv - th;
-				float uf = remap_cosine_scalar(h_front, side_sign, sn, u_pole, c_scale, s_scale);
-				float ub = side == 0 ? 1.0 : 0.0;
-				float dist2_back = max(dist2 + th * (th - 2.0 * dv), 1e-10);
-				float tan_sq_exact = side == 0 ? -sn_sq : sn_sq;
-				if (dv_back * abs(dv_back) > tan_sq_exact * dist2_back) {
-					float h_back = dv_back * inversesqrt(dist2_back);
-					ub = remap_cosine_scalar(h_back, side_sign, sn, u_pole, c_scale, s_scale);
-				}
-				vec2 interval = side == 0 ? vec2(uf, ub) : vec2(ub, uf);
-				uint sector_mask = pack_sector_mask(interval, dither);
-				uint new_bits = sector_mask & ~slice_mask;
-				slice_mask |= sector_mask;
-#ifndef AO_ONLY
-				if (new_bits != 0u && params.feedback_gain > 0.0) {
-#ifdef USE_DEPTH_GUIDE
-					hvec3 hit_n = unpack_guide_normal_h(side == 0 ? g0.x : g1.x);
+			// Unroll both horizon sides explicitly to eliminate 9 runtime ternary muxes per side
+			// and let side-0 live values (q0, z0, g0) expire before side 1 begins.
+#ifdef AO_ONLY
+#define TRACE_HORIZON_BOUNCE(q_s, g_x_s, hit_s, delta_s, inv_dist_s, w_s)
+#elif defined(USE_DEPTH_GUIDE)
+#define TRACE_HORIZON_BOUNCE(q_s, g_x_s, hit_s, delta_s, inv_dist_s, w_s)                                              \
+	if (new_bits != 0u && params.feedback_gain > 0.0) {                                                                \
+		hvec3 hit_n = unpack_guide_normal_h(g_x_s);                                                                    \
+		hvec3 dir_h = hvec3((delta_s) * (inv_dist_s));                                                                 \
+		half facing = -dot(hit_n, dir_h);                                                                              \
+		if (facing > half(0.0)) {                                                                                      \
+			bounce += hvec3(texelFetch(prev_color_mip_tex, (q_s), lod).rgb) *                                          \
+					half(float(bitCount(new_bits)) * 0.03125 * slice_weight * float(facing) * float(w_s));             \
+		}                                                                                                              \
+	}
 #else
-					hvec3 hit_n = hvec3(depth_normal(linear_depth, q, lod, hit));
+#define TRACE_HORIZON_BOUNCE(q_s, g_x_s, hit_s, delta_s, inv_dist_s, w_s)                                              \
+	if (new_bits != 0u && params.feedback_gain > 0.0) {                                                                \
+		hvec3 hit_n = hvec3(depth_normal(linear_depth, (q_s), lod, (hit_s)));                                          \
+		hvec3 dir_h = hvec3((delta_s) * (inv_dist_s));                                                                 \
+		half facing = -dot(hit_n, dir_h);                                                                              \
+		if (facing > half(0.0)) {                                                                                      \
+			bounce += hvec3(texelFetch(prev_color_mip_tex, (q_s), lod).rgb) *                                          \
+					half(float(bitCount(new_bits)) * 0.03125 * slice_weight * float(facing) * float(w_s));             \
+		}                                                                                                              \
+	}
 #endif
-					hvec3 dir_h = hvec3(delta * inv_dist);
-					half facing = -dot(hit_n, dir_h);
-					if (facing > half(0.0)) {
-						bounce += hvec3(texelFetch(prev_color_mip_tex, q, lod).rgb) *
-								half(float(bitCount(new_bits)) * 0.03125 * slice_weight * float(facing) * float(w));
-					}
-				}
+#define TRACE_HORIZON_SIDE(valid_s, q_s, z_s, g_x_s, lim_sq_s, side_sign_s, ub_init_s, tan_sq_s, is_pos_side)          \
+	if (valid_s) {                                                                                                     \
+		float hit_cw = fma(-(z_s), p23, p33);                                                                          \
+		vec3 hit = vec3(fma(vec2(q_s), mip_sb_lod.xy, mip_sb_lod.zw) * hit_cw, -(z_s));                                \
+		vec3 delta = vec3(hit.xy - center.xy, depth - (z_s));                                                          \
+		float dist2 = dot(delta, delta);                                                                               \
+		if (dist2 >= 1e-10 && dist2 < radius2) {                                                                       \
+			float dv = dot(delta, vec3(view));                                                                         \
+			if (dv * abs(dv) > (lim_sq_s) * dist2) {                                                                   \
+				float inv_dist = inversesqrt(dist2);                                                                   \
+				float h_front = dv * inv_dist;                                                                         \
+				float dist = dist2 * inv_dist;                                                                         \
+				half uw = clamp(half(dist * inv_half_radius - 1.0), half(0.0), half(1.0));                             \
+				half w = half(1.0) - uw * uw * (half(3.0) - half(2.0) * uw);                                           \
+				float th = base_thickness * float(w);                                                                  \
+				float dv_back = dv - th;                                                                               \
+				float uf = remap_cosine_scalar(h_front, (side_sign_s), sn, u_pole, c_scale, s_scale);                  \
+				float ub = (ub_init_s);                                                                                \
+				float dist2_back = max(dist2 + th * (th - 2.0 * dv), 1e-10);                                           \
+				if (dv_back * abs(dv_back) > (tan_sq_s) * dist2_back) {                                                \
+					float h_back = dv_back * inversesqrt(dist2_back);                                                  \
+					ub = remap_cosine_scalar(h_back, (side_sign_s), sn, u_pole, c_scale, s_scale);                     \
+				}                                                                                                      \
+				vec2 interval = (is_pos_side) ? vec2(uf, ub) : vec2(ub, uf);                                           \
+				uint sector_mask = pack_sector_mask(interval, dither);                                                 \
+				uint new_bits = sector_mask & ~slice_mask;                                                             \
+				slice_mask |= sector_mask;                                                                             \
+				TRACE_HORIZON_BOUNCE(q_s, g_x_s, hit, delta, inv_dist, w);                                             \
+			}                                                                                                          \
+		}                                                                                                              \
+	}
+#ifdef USE_DEPTH_GUIDE
+			TRACE_HORIZON_SIDE(valid0, q0, z0, g0.x, lim0_sq, 1.0, 1.0, -sn_sq, true)
+			TRACE_HORIZON_SIDE(valid1, q1, z1, g1.x, lim1_sq, -1.0, 0.0, sn_sq, false)
+#else
+			TRACE_HORIZON_SIDE(valid0, q0, z0, 0u, lim0_sq, 1.0, 1.0, -sn_sq, true)
+			TRACE_HORIZON_SIDE(valid1, q1, z1, 0u, lim1_sq, -1.0, 0.0, sn_sq, false)
 #endif
-			}
+#undef TRACE_HORIZON_SIDE
+#undef TRACE_HORIZON_BOUNCE
 			if (slice_mask == 0xFFFFFFFFu) {
 				break;
 			}
