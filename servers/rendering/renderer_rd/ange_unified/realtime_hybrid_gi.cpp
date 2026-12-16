@@ -722,9 +722,15 @@ void RealtimeHybridGI::update_world_and_screen_probes(
 	copy_proj(r_screen_history.projection, sp.proj);
 	copy_proj(inv_proj, sp.inv_proj);
 	copy_proj(Projection(r_screen_history.camera), sp.camera_to_world);
-	const Projection view_to_history(r_screen_history.filtered_camera.affine_inverse() * r_screen_history.camera);
-	copy_proj(r_screen_history.filtered_projection * view_to_history, sp.view_to_history_clip);
-	copy_depth_row(view_to_history, sp.history_depth_row);
+	// get_cam_projection() includes the depth correction and the exact TAA jitter.
+	const bool camera_stationary = r_screen_history.camera == r_screen_history.filtered_camera &&
+			r_screen_history.projection == r_screen_history.filtered_projection;
+	sp.padding = camera_stationary;
+	if (!camera_stationary) {
+		const Projection view_to_history(r_screen_history.filtered_camera.affine_inverse() * r_screen_history.camera);
+		copy_proj(r_screen_history.filtered_projection * view_to_history, sp.view_to_history_clip);
+		copy_depth_row(view_to_history, sp.history_depth_row);
+	}
 	// Precompute affine UV -> view-space XY scale/bias for every mip level (valid for perspective, frustum, and ortho).
 	const float uv_sx = 2.0f * inv_proj.columns[0][0];
 	const float uv_sy = 2.0f * inv_proj.columns[1][1];
@@ -896,6 +902,10 @@ void RealtimeHybridGI::update_world_and_screen_probes(
 			RD::DrawListID dl = rd->draw_list_begin(g_fb, RD::DRAW_IGNORE_COLOR_ALL);
 			rd->draw_list_bind_render_pipeline(dl, guide_pipeline.get_render_pipeline(RD::INVALID_ID, rd->framebuffer_get_format(g_fb)));
 			rd->draw_list_bind_uniform_set(dl, gset, 0);
+			const float inv_size[2] = { 1.0f / float(sp.mip_size_hi[g][0]), 1.0f / float(sp.mip_size_hi[g][1]) };
+			int32_t push[4] = { g, 0, 0, 0 };
+			memcpy(&push[1], inv_size, sizeof(inv_size));
+			rd->draw_list_set_push_constant(dl, push, sizeof(push));
 			rd->draw_list_draw(dl, false, 1, 3);
 			rd->draw_list_end();
 		}
@@ -924,7 +934,15 @@ void RealtimeHybridGI::update_world_and_screen_probes(
 	{
 		RID raw_fb = ao_only ? fb_cache->get_cache(raw) : fb_cache->get_cache(raw, bent);
 		RD::DrawListID dl = rd->draw_list_begin(raw_fb, RD::DRAW_IGNORE_COLOR_ALL);
-		rd->draw_list_bind_render_pipeline(dl, screen_pipeline[screen_variant].get_render_pipeline(RD::INVALID_ID, rd->framebuffer_get_format(raw_fb)));
+		// PipelineCacheRD expands each bit to a bool specialization constant of the same ID.
+		// Zero selects the UBO fallback for any future sample counts.
+		uint32_t probe_spec = 0;
+		if ((sp.slice_count == 2 || sp.slice_count == 3) && (sp.step_count == 2 || sp.step_count == 4 || sp.step_count == 6)) {
+			probe_spec = 1u | (uint32_t(sp.slice_count == 3) << 1) | (uint32_t(sp.step_count == 4) << 2) |
+					(uint32_t(sp.step_count == 6) << 3) | (uint32_t(sp.proj[2 * 4 + 3] == 0.0f) << 4) |
+					(uint32_t(sp.use_bent != 0) << 5) | (uint32_t(sp.feedback_gain > 0.0f) << 6);
+		}
+		rd->draw_list_bind_render_pipeline(dl, screen_pipeline[screen_variant].get_render_pipeline(RD::INVALID_ID, rd->framebuffer_get_format(raw_fb), false, 0, probe_spec));
 		rd->draw_list_bind_uniform_set(dl, screen_set, 0);
 		rd->draw_list_draw(dl, false, 1, 3);
 		rd->draw_list_end();
@@ -941,6 +959,9 @@ void RealtimeHybridGI::update_world_and_screen_probes(
 		r_screen.bent_normal = rc.filtered_bent_tex[dst];
 	}
 	RENDER_TIMESTAMP("Unified: GI Screen Denoise");
+	// PASS1 is always spatial and has no history. Only specialize the temporal variants.
+	const uint32_t denoise_spec = 1u | (uint32_t(sp.use_spatial_filter != 0) << 1) |
+			(uint32_t(sp.history_valid != 0) << 2) | (uint32_t(sp.history_valid && camera_stationary) << 3);
 	if (ao_only) {
 		RID p2_set = rc.denoise_p2_uset[dst];
 		if (p2_set.is_null() || !rd->uniform_set_is_valid(p2_set)) {
@@ -952,7 +973,7 @@ void RealtimeHybridGI::update_world_and_screen_probes(
 		}
 		RID dst_fb = fb_cache->get_cache(r_screen.short_range);
 		RD::DrawListID dl = rd->draw_list_begin(dst_fb, RD::DRAW_IGNORE_COLOR_ALL);
-		rd->draw_list_bind_render_pipeline(dl, denoise_pipeline[DENOISE_AO_ONLY].get_render_pipeline(RD::INVALID_ID, rd->framebuffer_get_format(dst_fb)));
+		rd->draw_list_bind_render_pipeline(dl, denoise_pipeline[DENOISE_AO_ONLY].get_render_pipeline(RD::INVALID_ID, rd->framebuffer_get_format(dst_fb), false, 0, denoise_spec));
 		rd->draw_list_bind_uniform_set(dl, p2_set, 0);
 		rd->draw_list_draw(dl, false, 1, 3);
 		rd->draw_list_end();
@@ -991,7 +1012,7 @@ void RealtimeHybridGI::update_world_and_screen_probes(
 		}
 		RID dst_fb = fb_cache->get_cache(r_screen.short_range, r_screen.bent_normal);
 		RD::DrawListID dl2 = rd->draw_list_begin(dst_fb, RD::DRAW_IGNORE_COLOR_ALL);
-		rd->draw_list_bind_render_pipeline(dl2, denoise_pipeline[p2_var].get_render_pipeline(RD::INVALID_ID, rd->framebuffer_get_format(dst_fb)));
+		rd->draw_list_bind_render_pipeline(dl2, denoise_pipeline[p2_var].get_render_pipeline(RD::INVALID_ID, rd->framebuffer_get_format(dst_fb), false, 0, denoise_spec));
 		rd->draw_list_bind_uniform_set(dl2, p2_set, 0);
 		rd->draw_list_draw(dl2, false, 1, 3);
 		rd->draw_list_end();

@@ -27,21 +27,27 @@ void main() {
 layout(location = 0) out uvec2 out_guide;
 layout(set = 0, binding = 1) uniform sampler2D depth_level;
 
+layout(push_constant, std430) uniform GuidePush {
+	ivec4 pc_level;
+}
+pc;
+
 void main() {
-	ivec2 size = textureSize(depth_level, 0);
-	ivec2 hi = size - 1;
+	ivec2 hi = params.mip_size_hi[pc.pc_level.x].zw;
 	ivec2 p = min(ivec2(gl_FragCoord.xy), hi);
 	float z = texelFetch(depth_level, p, 0).r;
 	if (z >= SKY_DEPTH) {
 		out_guide = uvec2(0u, floatBitsToUint(z));
 		return;
 	}
-	float dl = (p.x > 0) ? texelFetch(depth_level, ivec2(p.x - 1, p.y), 0).r : z;
-	float dr = (p.x < hi.x) ? texelFetch(depth_level, ivec2(p.x + 1, p.y), 0).r : z;
-	float du = (p.y > 0) ? texelFetch(depth_level, ivec2(p.x, p.y - 1), 0).r : z;
-	float dd = (p.y < hi.y) ? texelFetch(depth_level, ivec2(p.x, p.y + 1), 0).r : z;
+	float dl = texelFetch(depth_level, ivec2(max(p.x - 1, 0), p.y), 0).r;
+	float dr = texelFetch(depth_level, ivec2(min(p.x + 1, hi.x), p.y), 0).r;
+	float du = texelFetch(depth_level, ivec2(p.x, max(p.y - 1, 0)), 0).r;
+	float dd = texelFetch(depth_level, ivec2(p.x, min(p.y + 1, hi.y)), 0).r;
 
-	vec2 inv_size = 1.0 / vec2(size);
+	// Preserve the original UV rounding before the FMA. Reassociating with mip_sb
+	// can move a reconstructed normal across a packSnorm4x8 quantization boundary.
+	vec2 inv_size = intBitsToFloat(pc.pc_level.yz);
 	vec2 step_xy = params.uv_to_view_sb.xy * inv_size;
 	vec2 u = fma((vec2(p) + 0.5) * inv_size, params.uv_to_view_sb.xy, params.uv_to_view_sb.zw);
 	float p23 = params.proj[2][3];
