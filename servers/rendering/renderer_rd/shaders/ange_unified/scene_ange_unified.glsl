@@ -1259,7 +1259,7 @@ void main() {
 #if !defined(MODE_GBUFFER) && !defined(MODE_RSM) && !defined(MODE_RENDER_DEPTH) && !defined(MODE_UNSHADED)
 #ifdef MODE_WATER_PREPASS
 	float opaque_depth;
-	ivec2 wp_hiz_sz = textureSize(sampler2D(water_hiz, SAMPLER_NEAREST_CLAMP), 0);
+	ivec2 wp_hiz_sz = max(ivec2(scene_data.viewport_size) / 2, ivec2(1));
 	if (abs(ange_unified.water_tier_flags.z - 0.5) < 0.001 && wp_hiz_sz * 2 == ivec2(scene_data.viewport_size + 0.5)) {
 		// Exact 1:1 texel match between water prepass and water_hiz mip 0: one quad-uniform
 		// textureGather provides both Early-Z discard before #CODE : FRAGMENT and per-pixel opaque_depth.
@@ -1298,7 +1298,7 @@ void main() {
 		// Quad-uniform Early-Z before #CODE : FRAGMENT skips water underside + terrain_water
 		// shader evaluation behind opaque underwater geometry (rocks, pier, seabed) with exact dFdx/dFdy.
 		ivec2 wd_px = ivec2(gl_FragCoord.xy);
-		vec2 wd_quad_uv = (vec2(wd_px & ~1) + vec2(1.0)) / vec2(textureSize(sampler2D(water_opaque_depth, SAMPLER_NEAREST_CLAMP), 0));
+		vec2 wd_quad_uv = (vec2(wd_px & ~1) + vec2(1.0)) / scene_data.viewport_size;
 		vec4 wd_qz = textureGather(sampler2D(water_opaque_depth, SAMPLER_NEAREST_CLAMP), wd_quad_uv, 0);
 		float wd_ddx = dFdx(gl_FragCoord.z);
 		float wd_ddy = dFdy(gl_FragCoord.z);
@@ -1338,7 +1338,7 @@ void main() {
 		// of the 2x2 quad and testing against the quad-uniform maximum fragment depth guarantees
 		// all 4 lanes take discard identically, preserving exact dFdx/dFdy on every visible pixel.
 		ivec2 wd_px = ivec2(gl_FragCoord.xy);
-		vec2 wd_quad_uv = (vec2(wd_px & ~1) + vec2(1.0)) / vec2(textureSize(sampler2D(water_opaque_depth, SAMPLER_NEAREST_CLAMP), 0));
+		vec2 wd_quad_uv = (vec2(wd_px & ~1) + vec2(1.0)) / scene_data.viewport_size;
 		vec4 wd_qz = textureGather(sampler2D(water_opaque_depth, SAMPLER_NEAREST_CLAMP), wd_quad_uv, 0);
 		float wd_ddx = dFdx(gl_FragCoord.z);
 		float wd_ddy = dFdy(gl_FragCoord.z);

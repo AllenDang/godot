@@ -1,4 +1,4 @@
-// Exact std140 UBO matching AngeUnifiedParamsUBO (1136 bytes):
+// Exact std140 UBO matching AngeUnifiedParamsUBO (1152 bytes):
 struct AngeUnifiedParams {
 	mat4 prev_view_proj;
 	vec4 prev_view_depth_row;
@@ -30,4 +30,5 @@ struct AngeUnifiedParams {
 	vec4 water_tier_flags;
 	vec4 water_near_profile[8];
 	vec4 water_profile_control; // yz: amplitude/wavelength before projection, distance bounds after.
+	vec4 shadow_dimensions; // Atlas size, last minmax tile.
 };

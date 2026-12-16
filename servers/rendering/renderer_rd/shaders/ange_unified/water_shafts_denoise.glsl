@@ -39,7 +39,6 @@ void main() {
 		if (tap.a <= 0.0) continue;
 		float delta = abs(tap.a - center.a) * inv_range;
 		float range_weight = max(0.0, 1.0 - delta * delta);
-		if (range_weight == 0.0) continue;
 		float weight = kernel[abs(i)] * range_weight * range_weight;
 		sum0 += tap.rgb * weight;
 		sum1 += texelFetch(integrals, ivec3(q, 1), 0).rgb * weight;

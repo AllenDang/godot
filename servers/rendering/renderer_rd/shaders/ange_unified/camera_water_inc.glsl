@@ -63,7 +63,8 @@ CameraWaterTransport camera_water_transport_ray_submerged(vec3 vertex, vec3 ray_
 #endif
 	if (precomputed) {
 		float exit_depth = up > 0. ? min(18.,-d/up) : 18.;
-		medium.inscatter += water_path_light(water_shafts,uv,wet_length,exit_depth) * scene_data.emissive_exposure_normalization;
+		ivec2 shaft_size = (ivec2(scene_data.viewport_size) + 1) / 2;
+		medium.inscatter += water_path_light(water_shafts, shaft_size, uv, wet_length, exit_depth) * scene_data.emissive_exposure_normalization;
 	} else if (scene_data.directional_light_count > 0u && ange_unified.water_ray_controls.x > 0.0) {
 		mat4 world = transpose(mat4(scene_data.inv_view_matrix[0], scene_data.inv_view_matrix[1],
 				scene_data.inv_view_matrix[2], vec4(0.0, 0.0, 0.0, 1.0)));

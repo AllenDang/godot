@@ -48,8 +48,8 @@ vec3 water_refracted(vec2 screen_uv, vec3 surface, vec3 geo_n, vec3 n, vec3 view
 	vec2 delta = raw_uv - screen_uv;
 	delta /= 1.0 + length(delta) / 0.045;
 	vec2 uv = screen_uv + delta;
-	ivec2 size = textureSize(sampler2D(water_scene_color_full, SAMPLER_LINEAR_CLAMP), 0);
-	vec2 size_f = vec2(size);
+	vec2 size_f = scene_data.viewport_size;
+	ivec2 size = ivec2(size_f);
 	ivec2 base = ivec2(floor(uv * size_f - 0.5));
 	if (any(lessThan(base, ivec2(0))) || any(greaterThanEqual(base + 1, size))) return water_scene_rgb(screen_uv);
 	vec2 pixel = 1.0 / size_f;
@@ -149,7 +149,7 @@ vec3 water_underside_ray(vec3 vertex, vec3 ray_dir, vec3 wave_n) {
 	if ((draw_call.uv_offset_or_receiver_slot & 3u) != 0u && bounce_y < 0.0) {
 		// Only accept reflected opaque receivers inside the water column.
 		// Probe a bounded segment, never project through the eye plane.
-		vec2 depth_size = vec2(textureSize(sampler2D(water_opaque_depth,SAMPLER_NEAREST_CLAMP),0));
+		vec2 depth_size = scene_data.viewport_size;
 		// Hoist linear clip-space endpoints out of the 6-step loop (projection is affine along the ray).
 		vec4 clip_v = projection_matrix * vec4(vertex, 1.0);
 		vec4 clip_b = projection_matrix * vec4(bounce, 0.0);
@@ -185,7 +185,8 @@ vec3 water_underside(vec3 vertex, vec3 wave_n) {
 #endif
 
 vec4 water_sample_reflection(vec2 uv, vec3 view_dir, vec3 macro_n, vec3 world_n) {
-	ivec2 size = textureSize(sampler2D(water_reflection_resolved, SAMPLER_LINEAR_CLAMP), 0);
+	// Match WaterReflectionBuffers::prepare, including fractional scales and odd sizes.
+	vec2 size = ceil(scene_data.viewport_size * ange_unified.water_tier_flags.z);
 	vec3 slope = ange_view_dir(world_n - macro_n);
 	vec2 edge = min(uv, 1.0 - uv);
 	float gain = smoothstep(0.0, 0.055, min(edge.x, edge.y)) * smoothstep(0.02, 0.30, dot(view_dir, ange_view_dir(macro_n)));
@@ -193,7 +194,7 @@ vec4 water_sample_reflection(vec2 uv, vec3 view_dir, vec3 macro_n, vec3 world_n)
 	shift *= gain * min(1.0, 1.5 / max(length(shift), 1e-5));
 	// water_reflection_resolved is already normal-guided denoised by water_reflect_denoise;
 	// hardware bilinear lookup preserves smooth slope parallax while cutting 8x texelFetch + register spill.
-	vec2 sample_uv = clamp(uv + shift / vec2(size), vec2(0.0), vec2(1.0));
+	vec2 sample_uv = clamp(uv + shift / size, vec2(0.0), vec2(1.0));
 	return textureLod(sampler2D(water_reflection_resolved, SAMPLER_LINEAR_CLAMP), sample_uv, 0.0);
 }
 

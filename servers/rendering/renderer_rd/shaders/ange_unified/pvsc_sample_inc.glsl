@@ -32,7 +32,7 @@ float ange_sample_directional_pcss(
 		vec4 split_offsets,
 		float cone_radius,
 		float filter_scale,
-		vec2 pcss_cs,
+		float taa_frame_count, inout vec2 pcss_cs, inout bool have_pcss_cs,
 		uvec2 atlas_tile, uint cascade) {
 	vec2 pos = coord.xy;
 	float depth = coord.z;
@@ -65,13 +65,33 @@ float ange_sample_directional_pcss(
 	tile_min += px_size * 0.75;
 	tile_max -= px_size * 0.75;
 
-	// The view specialization removes the blocker search from hard-shadow pipelines.
-	if (!sc_use_directional_soft_shadows() || cone_radius <= 0.0) {
-		vec2 uv = clamp(pos, tile_min, tile_max);
-		if (sc_directional_soft_shadow_samples() == 0u || filter_scale <= 1e-4) {
-			return texture(sampler2DShadow(shadow_tex, shadow_sampler), vec3(uv, depth));
-		}
+	vec2 uv = clamp(pos, tile_min, tile_max);
+	bool hard = !sc_use_directional_soft_shadows() || cone_radius <= 0.0;
+	if (hard && (sc_directional_soft_shadow_samples() == 0u || filter_scale <= 1e-4)) {
+		return texture(sampler2DShadow(shadow_tex, shadow_sampler), vec3(uv, depth));
+	}
 
+	const float search_limit_px = 7.4;
+	const float filter_limit_px = 5.4;
+	float depth_eps = depth + 1e-5;
+	// Clamping both endpoints cannot increase a tap's distance from uv.
+	// The adjacent 8x8 tiles cover nearest blockers (7.4 px), bilinear PCSS
+	// (5.4 + 0.5 px) and PCF (1 px, or 2 along the SDSM tangent, plus 0.5).
+	// Mixed views can reuse PCSS bounds for hard lights. Hard-only views skip both passes.
+	if (sc_use_directional_soft_shadows() && depth >= 0.0 && depth <= 1.0 && z_range >= 0.0) {
+		ivec2 tile = ivec2(uv * ange_unified.shadow_dimensions.xy) >> 3;
+		ivec2 last = ivec2(ange_unified.shadow_dimensions.zw);
+		vec2 bounds = texelFetch(sampler2D(directional_shadow_minmax, SAMPLER_NEAREST_CLAMP), clamp(tile, ivec2(0), last), 0).rg;
+		// Reversed Z: uniform GREATER results also survive PCF mixing and smoothstep.
+		if (depth > bounds.y + 1e-5) {
+			return 1.0;
+		}
+		if (bounds.x > depth_eps) {
+			return 0.0;
+		}
+	}
+
+	if (hard) {
 		// Integrate [wing, 1, wing] along each atlas axis. Group adjacent weights
 		// into bilinear comparisons so both sides of an edge get the same filter.
 		float wing = sdsm ? 1.0 : min(0.125 * filter_scale, 0.5);
@@ -108,26 +128,15 @@ float ange_sample_directional_pcss(
 		return coverage;
 	}
 
-	const float search_limit_px = 7.4;
-	const float filter_limit_px = 5.4;
-	float max_kernel_px = max(search_limit_px, filter_limit_px);
-	float depth_eps = depth + 1e-5;
-	// Dilation covers 16 texels on every side, including the bilinear footprint.
-	// Use the clamped center since every sample is clamped to the same cascade.
-	if (max_kernel_px <= 15.0 && depth >= 0.0 && depth <= 1.0 && z_range >= 0.0) {
-		vec2 center = clamp(pos, tile_min, tile_max);
-		ivec2 tile = ivec2(center * vec2(textureSize(sampler2D(shadow_tex, SAMPLER_NEAREST_CLAMP), 0))) >> 4;
-		ivec2 last = textureSize(sampler2D(directional_shadow_minmax, SAMPLER_NEAREST_CLAMP), 0) - 1;
-		vec2 bounds = texelFetch(sampler2D(directional_shadow_minmax, SAMPLER_NEAREST_CLAMP), clamp(tile, ivec2(0), last), 0).rg;
-		// Reversed Z: all taps are clear of blockers, or all block and fail GREATER.
-		if (depth > bounds.y + 1e-5) {
-			return 1.0;
-		}
-		if (bounds.x > depth_eps) {
-			return 0.0;
-		}
+	if (!have_pcss_cs) {
+		float ang = (ange_shadow_ign(gl_FragCoord.xy, taa_frame_count) - 0.5) * 0.5235988;
+		// ang in [-pi/12, +pi/12]: degree-4/5 Taylor matches cos/sin to <4.5e-7 / <1.7e-8 without SFU trig.
+		float a2 = ang * ang;
+		pcss_cs = vec2(
+				fma(a2, fma(a2, 1.0 / 24.0, -0.5), 1.0),
+				ang * fma(a2, fma(a2, 1.0 / 120.0, -1.0 / 6.0), 1.0));
+		have_pcss_cs = true;
 	}
-
 	float ca = pcss_cs.x;
 	float sa = pcss_cs.y;
 	mat2 rot = mat2(vec2(ca, -sa), vec2(sa, ca));
@@ -258,6 +267,7 @@ float ange_eval_directional_pssm_shadow(uint i, vec3 vertex, vec3 bias_normal, f
 	float soft_scale = directional_lights.data[i].soft_shadow_scale;
 	float cone_radius = 0.0;
 	vec2 pcss_cs = vec2(1.0, 0.0);
+	bool have_pcss_cs = false;
 	if (sc_use_directional_soft_shadows()) {
 		if (i < 8u) {
 			cone_radius = ange_unified.dir_soft_cone_radius[i >> 2u][i & 3u];
@@ -266,14 +276,6 @@ float ange_eval_directional_pssm_shadow(uint i, vec3 vertex, vec3 bias_normal, f
 			if (diameter > 0.0) {
 				cone_radius = diameter / (1.0 + sqrt(1.0 + diameter * diameter)) * soft_scale;
 			}
-		}
-		if (cone_radius > 0.0) {
-			float ang = (ange_shadow_ign(gl_FragCoord.xy, taa_frame_count) - 0.5) * 0.5235988;
-			// ang in [-pi/12, +pi/12]: degree-4/5 Taylor matches cos/sin to <4.5e-7 / <1.7e-8 without SFU trig.
-			float a2 = ang * ang;
-			pcss_cs = vec2(
-					fma(a2, fma(a2, 1.0 / 24.0, -0.5), 1.0),
-					ang * fma(a2, fma(a2, 1.0 / 120.0, -1.0 / 6.0), 1.0));
 		}
 	}
 
@@ -285,7 +287,7 @@ float ange_eval_directional_pssm_shadow(uint i, vec3 vertex, vec3 bias_normal, f
 			split_offsets,
 			cone_radius,
 			soft_scale,
-			pcss_cs, directional_lights.data[i].atlas_tile, cascade);
+			taa_frame_count, pcss_cs, have_pcss_cs, directional_lights.data[i].atlas_tile, cascade);
 
 	// Repeated split offsets mark the last physical map in one- and two-cascade atlases.
 	bool do_blend = sc_directional_light_blend_split(i) && split_end < split_offsets.w && depth_z > 0.9 * split_end;
@@ -312,7 +314,7 @@ float ange_eval_directional_pssm_shadow(uint i, vec3 vertex, vec3 bias_normal, f
 		}
 		float next_shadow = ange_sample_directional_pcss(directional_shadow_atlas, next_coord, next_uv_scale, next_z_range,
 				split_offsets, cone_radius, soft_scale,
-				pcss_cs, directional_lights.data[i].atlas_tile, cascade + 1u);
+				taa_frame_count, pcss_cs, have_pcss_cs, directional_lights.data[i].atlas_tile, cascade + 1u);
 		shadow = mix(shadow, next_shadow, smoothstep(0.9 * split_end, split_end, depth_z));
 	}
 

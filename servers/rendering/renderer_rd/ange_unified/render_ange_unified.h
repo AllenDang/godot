@@ -198,7 +198,7 @@ private:
 			return source_atlas.is_valid() && source_atlas == p_atlas ? dilated : fallback;
 		}
 	} shadow_tiles;
-	void _update_directional_shadow_tiles(RID p_atlas);
+	void _update_directional_shadow_tiles(const RenderDataRD *p_render_data);
 
 	SdsmReduceShaderRD sdsm_shader;
 	RID sdsm_version;

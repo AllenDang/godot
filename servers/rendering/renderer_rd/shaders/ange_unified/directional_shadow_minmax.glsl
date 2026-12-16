@@ -8,6 +8,12 @@ layout(local_size_x = 8, local_size_y = 8) in;
 layout(set = 0, binding = 0) uniform sampler2D source;
 layout(set = 0, binding = 1, rg32f) uniform writeonly image2D target;
 
+layout(push_constant, std430) uniform Params {
+	ivec2 atlas_last;
+	ivec2 tile_size;
+	ivec2 quadrant_tiles;
+} pc;
+
 vec2 merge_bounds(vec2 a, vec2 b) {
 	return vec2(min(a.x, b.x), max(a.y, b.y));
 }
@@ -15,14 +21,15 @@ vec2 merge_bounds(vec2 a, vec2 b) {
 #ifdef DILATE
 void main() {
 	ivec2 tile = ivec2(gl_GlobalInvocationID.xy);
-	ivec2 size = textureSize(source, 0);
-	if (any(greaterThanEqual(tile, size))) {
+	if (any(greaterThanEqual(tile, pc.tile_size))) {
 		return;
 	}
+	ivec2 first = (tile / pc.quadrant_tiles) * pc.quadrant_tiles;
+	ivec2 last = first + pc.quadrant_tiles - 1;
 	vec2 bounds = vec2(1.0, 0.0);
 	for (int y = -1; y <= 1; y++) {
 		for (int x = -1; x <= 1; x++) {
-			ivec2 neighbor = clamp(tile + ivec2(x, y), ivec2(0), size - 1);
+			ivec2 neighbor = clamp(tile + ivec2(x, y), first, last);
 			bounds = merge_bounds(bounds, texelFetch(source, neighbor, 0).rg);
 		}
 	}
@@ -32,15 +39,10 @@ void main() {
 shared vec2 ranges[64];
 
 void main() {
-	// One group per 16x16 tile. Use exact texel loads even on compressed depth attachments.
-	ivec2 last = textureSize(source, 0) - 1;
-	ivec2 p = ivec2(gl_GlobalInvocationID.xy) * 2;
-	float a = texelFetch(source, min(p, last), 0).r;
-	float b = texelFetch(source, min(p + ivec2(1, 0), last), 0).r;
-	float c = texelFetch(source, min(p + ivec2(0, 1), last), 0).r;
-	float d = texelFetch(source, min(p + ivec2(1, 1), last), 0).r;
+	// One group per 8x8 tile. Replicate edge texels in partial tiles.
+	ivec2 p = min(ivec2(gl_GlobalInvocationID.xy), pc.atlas_last);
 	uint lane = gl_LocalInvocationIndex;
-	ranges[lane] = vec2(min(min(a, b), min(c, d)), max(max(a, b), max(c, d)));
+	ranges[lane] = vec2(texelFetch(source, p, 0).r);
 	for (uint stride = 16u; stride > 0u; stride >>= 2u) {
 		barrier();
 		if (lane < stride) {

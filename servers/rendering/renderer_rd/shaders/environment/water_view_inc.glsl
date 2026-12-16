@@ -50,7 +50,7 @@ bool water_view_fully_submerged(vec4 corners, vec4 profile[8], float valid) {
 #ifndef WATER_RAY_COMPUTE
 // Bilateral reconstruction in screen XY and distance to the water/air interface.
 // Interpolate the cumulative integral in metres, truncated by this fragment's depth.
-vec3 water_path_light(texture2DArray volume, vec2 uv, float path, float exit_depth) {
+vec3 water_path_light(texture2DArray volume, ivec2 size, vec2 uv, float path, float exit_depth) {
 	float q = sqrt(clamp(path / max(exit_depth,.001),0.,1.))*4.;
 	int k = min(int(q),3);
 	// Smooth underwater interior fast path: when all 4 quarter-res taps are wet and agree
@@ -64,7 +64,6 @@ vec3 water_path_light(texture2DArray volume, vec2 uv, float path, float exit_dep
 		float fraction = (16.0 * path / max(exit_depth, 0.001) - float(k * k)) / float(2 * k + 1);
 		return mix(lo_rgb, hi_rgb, clamp(fraction, 0.0, 1.0));
 	}
-	ivec2 size = textureSize(sampler2DArray(volume,SAMPLER_LINEAR_CLAMP), 0).xy;
 	vec2 pixel = uv * vec2(size) - .5;
 	vec2 f = fract(pixel);
 	vec3 sum = vec3(0);

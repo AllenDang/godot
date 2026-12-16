@@ -1428,10 +1428,12 @@ AABB RenderAngeUnified::get_world_probe_region(const Ref<RenderSceneBuffers> &p_
 			RSG::rasterizer->get_frame_number(), quality.world_rays, quality.world_refresh_frames, reflections);
 }
 
-void RenderAngeUnified::_update_directional_shadow_tiles(RID p_atlas) {
+void RenderAngeUnified::_update_directional_shadow_tiles(const RenderDataRD *p_render_data) {
+	auto *light_storage = RendererRD::LightStorage::get_singleton();
+	const RID atlas = light_storage->directional_shadow_get_texture();
 	RD *rd = RD::get_singleton();
 	const uint32_t usage = RD::TEXTURE_USAGE_STORAGE_BIT | RD::TEXTURE_USAGE_SAMPLING_BIT;
-	if (p_atlas.is_null()) {
+	if (atlas.is_null()) {
 		return;
 	}
 	if (shadow_tiles.version.is_null()) {
@@ -1451,8 +1453,8 @@ void RenderAngeUnified::_update_directional_shadow_tiles(RID p_atlas) {
 		return;
 	}
 
-	const Size2i atlas_size = rd->texture_size(p_atlas);
-	const Size2i size((atlas_size.x + 15) / 16, (atlas_size.y + 15) / 16);
+	const Size2i atlas_size = rd->texture_size(atlas);
+	const Size2i size((atlas_size.x + 7) / 8, (atlas_size.y + 7) / 8);
 	if (shadow_tiles.size != size) {
 		for (RID rid : { shadow_tiles.raw, shadow_tiles.dilated }) {
 			if (rid.is_valid()) {
@@ -1476,23 +1478,52 @@ void RenderAngeUnified::_update_directional_shadow_tiles(RID p_atlas) {
 	RID sets[2];
 	for (int i = 0; i < 2; i++) {
 		sets[i] = UniformSetCacheRD::get_singleton()->get_cache(shadow_tiles.shader.version_get_shader(shadow_tiles.version, i), 0,
-				RD::Uniform(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 0, { sampler, i == 0 ? p_atlas : shadow_tiles.raw }),
+				RD::Uniform(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 0, { sampler, i == 0 ? atlas : shadow_tiles.raw }),
 				RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 1, i == 0 ? shadow_tiles.raw : shadow_tiles.dilated));
 		if (sets[i].is_null()) {
 			return;
 		}
 	}
 
+	struct {
+		Size2i atlas_last;
+		Size2i tile_size;
+		Size2i quadrant_tiles;
+	} pc = { atlas_size - Size2i(1, 1), size, size };
+	static_assert(sizeof(pc) == 24);
+
+	// Only isolate exact tile-aligned halves when the sampler also clamps to them.
+	// Match its split epsilon even for nearly coincident cascade distances.
+	if (p_render_data->directional_light_count == 1 && !active_ubo_cpu.sdsm_active) {
+		const RID light = p_render_data->render_shadows[p_render_data->directional_shadows[0]].light;
+		const auto mode = light_storage->light_directional_get_shadow_mode(light_storage->light_instance_get_base_light(light));
+		if (mode != RSE::LIGHT_DIRECTIONAL_SHADOW_ORTHOGONAL && light_storage->light_instance_get_directional_rect(light) == Rect2(Vector2(), atlas_size)) {
+			const bool four = mode == RSE::LIGHT_DIRECTIONAL_SHADOW_PARALLEL_4_SPLITS;
+			const float end = light_storage->light_instance_get_directional_shadow_split(light, four ? 3 : 1) - 1e-3f;
+			if (atlas_size.y % 16 == 0 && light_storage->light_instance_get_directional_shadow_split(light, 0) < end &&
+					(!four || (atlas_size.x % 16 == 0 && light_storage->light_instance_get_directional_shadow_split(light, 1) < end))) {
+				pc.quadrant_tiles = Size2i(four ? size.x / 2 : size.x, size.y / 2);
+			}
+		}
+	}
+
 	RD::ComputeListID cl = rd->compute_list_begin();
 	rd->compute_list_bind_compute_pipeline(cl, shadow_tiles.pipelines[0]);
+	rd->compute_list_set_push_constant(cl, &pc, sizeof(pc));
 	rd->compute_list_bind_uniform_set(cl, sets[0], 0);
 	rd->compute_list_dispatch(cl, size.x, size.y, 1);
 	rd->compute_list_add_barrier(cl);
 	rd->compute_list_bind_compute_pipeline(cl, shadow_tiles.pipelines[1]);
+	rd->compute_list_set_push_constant(cl, &pc, sizeof(pc));
 	rd->compute_list_bind_uniform_set(cl, sets[1], 0);
 	rd->compute_list_dispatch_threads(cl, size.x, size.y, 1);
 	rd->compute_list_end();
-	shadow_tiles.source_atlas = p_atlas;
+	shadow_tiles.source_atlas = atlas;
+	// The per-view zero initialization leaves the fallback indexed at (0, 0).
+	active_ubo_cpu.shadow_dimensions[0] = atlas_size.x;
+	active_ubo_cpu.shadow_dimensions[1] = atlas_size.y;
+	active_ubo_cpu.shadow_dimensions[2] = size.x - 1;
+	active_ubo_cpu.shadow_dimensions[3] = size.y - 1;
 }
 
 void RenderAngeUnified::_render_scene_shadows(RenderDataRD *p_render_data, RID p_primary_sun, const Vector3 &p_sun_direction) {
@@ -1609,7 +1640,7 @@ void RenderAngeUnified::_render_scene_shadows(RenderDataRD *p_render_data, RID p
 
 		if (!p_render_data->directional_shadows.is_empty() && p_render_data->directional_light_soft_shadows &&
 				light_storage->has_directional_shadows(p_render_data->directional_light_count)) {
-			_update_directional_shadow_tiles(light_storage->directional_shadow_get_texture());
+			_update_directional_shadow_tiles(p_render_data);
 		}
 
 		if (want_rsm) {

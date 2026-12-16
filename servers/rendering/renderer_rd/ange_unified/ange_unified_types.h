@@ -69,7 +69,7 @@ enum AngeGBufferFlags : uint32_t {
 	ANGE_GBUF_FLAG_SPECULAR_OCCLUSION_DISABLED = (1u << 4),
 };
 
-// Exact std140 UBO shared by Subpass 0/1/2 and GI shaders (62 std140 vec4 slots).
+// Exact std140 UBO shared by Subpass 0/1/2 and GI shaders.
 struct alignas(16) AngeUnifiedParamsUBO {
 	float prev_view_proj[16];
 	float prev_view_depth_row[4];
@@ -97,9 +97,12 @@ struct alignas(16) AngeUnifiedParamsUBO {
 	float water_reflection_params[4]; // Active, history valid, shaft integral ready, lens droplet fade.
 	float water_tier_flags[4]; // Tier, flags, scale, unified water receivers active.
 	WaterNearProfile water_profile;
+	float shadow_dimensions[4]; // xy = atlas size, zw = last minmax tile (zero for the 1x1 fallback).
 };
 
-static_assert(sizeof(AngeUnifiedParamsUBO) == WaterRenderContract::ubo_bytes, "AngeUnifiedParamsUBO must remain 1136 bytes for std140 layout parity");
+// Keep the shared water contract as an unchanged prefix.
+static_assert(offsetof(AngeUnifiedParamsUBO, shadow_dimensions) == WaterRenderContract::ubo_bytes);
+static_assert(sizeof(AngeUnifiedParamsUBO) == WaterRenderContract::ubo_bytes + 16);
 static_assert(offsetof(AngeUnifiedParamsUBO, water_height_grid_bounds) == WaterRenderContract::bounds_offset);
 static_assert(offsetof(AngeUnifiedParamsUBO, water_caustic_params) == WaterRenderContract::caustic_offset);
 static_assert(offsetof(AngeUnifiedParamsUBO, water_reflection_params) == WaterRenderContract::reflection_offset);

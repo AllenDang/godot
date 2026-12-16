@@ -338,7 +338,7 @@ void main() {
 		if (water_coverage > 0.0 || water_d < 0.0) {
 			vec3 ray = height_fog_world_ray;
 			const float eta = 1.333;
-			bool volume = textureSize(sampler2DArray(shaft_integrals,SAMPLER_LINEAR_CLAMP),0).z == 4;
+			ivec3 shaft_size = textureSize(sampler2DArray(shaft_integrals, SAMPLER_LINEAR_CLAMP), 0);
 			window = 0.0;
 			water_path = ray.y > 0.0 ? max(-water_d, 0.0) / max(ray.y, 0.0001) : sky_scene_data.z_far;
 			vec2 entry = height_fog_origin.xz + ray.xz * min(water_path,50.);
@@ -351,8 +351,8 @@ void main() {
 			vec3 bounced = reflect(ray,N_wave);
 			float shimmer = textureLod(sampler2D(underwater_caustics,SAMPLER_LINEAR_REPEAT),(entry+3.*bounced.xz)/15.48,0.).r;
 			tir_tint = vec3(.58,1.14,1.25)*(.79-.41*bounced.y+.085*shimmer);
-			if (volume && water_d < 0.) {
-				water_shafts = water_path_light(shaft_integrals,uv,water_path,min(18.,water_path))*sky_scene_data.height_fog_view.w;
+			if (shaft_size.z == 4 && water_d < 0.) {
+				water_shafts = water_path_light(shaft_integrals, shaft_size.xy, uv, water_path, min(18., water_path))*sky_scene_data.height_fog_view.w;
 			} else if (water_d < 0.0 && sky_scene_data.directional_light_count > 0u) {
 				water_shafts = water_sun_shafts(height_fog_origin, ray, water_d, water_path,
 						directional_lights.data[0].direction_energy.xyz,
