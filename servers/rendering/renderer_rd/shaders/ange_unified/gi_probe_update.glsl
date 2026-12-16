@@ -68,9 +68,10 @@ void main() {
 	int local_z = gid.z & 31;
 	vec4 orig_step = params.cascade_origin_step[cascade];
 	float spacing = orig_step.w;
+	float inv_spacing = 1.0 / spacing;
 	vec3 probe_pos = orig_step.xyz + (vec3(float(gid.x), float(gid.y), float(local_z)) + vec3(0.5)) * spacing;
 
-	float rot = gi_hash13(floor(probe_pos / spacing) + float(cascade));
+	float rot = gi_hash13(floor(probe_pos * inv_spacing) + float(cascade));
 
 	float sky_visibility = 1.0;
 	vec3 accum_irradiance = vec3(0.0);
@@ -134,41 +135,64 @@ void main() {
 			vec3 rsm_cz = params.rsm_uv_to_world[2].xyz;
 			vec3 base_to_probe = probe_pos - (params.rsm_uv_to_world * vec4(probe_rsm_uv * 2.0 - 1.0, 0.0, 1.0)).xyz;
 			vec3 rsm_bounce = vec3(0.0);
-			for (uint s = 0u; s < 16u; s++) {
-				float unit_r = sqrt(fract(float(s) * (1.0 / 16.0) + rot));
-				vec2 b_scaled = kVdcDir16[s] * unit_r;
-				vec2 suv = probe_rsm_uv + rsm_rx * b_scaled.x + rsm_ry * b_scaled.y;
-				if (any(lessThan(suv, vec2(0.01))) || any(greaterThan(suv, vec2(0.99)))) {
+			// Batch 16 RSM depth reads in 4 branchless groups of 4 to guarantee TP overlap on Adreno.
+			for (uint s_base = 0u; s_base < 16u; s_base += 4u) {
+				vec2 b0 = kVdcDir16[s_base] * sqrt(fract(float(s_base) * (1.0 / 16.0) + rot));
+				vec2 b1 = kVdcDir16[s_base + 1u] * sqrt(fract(float(s_base + 1u) * (1.0 / 16.0) + rot));
+				vec2 b2 = kVdcDir16[s_base + 2u] * sqrt(fract(float(s_base + 2u) * (1.0 / 16.0) + rot));
+				vec2 b3 = kVdcDir16[s_base + 3u] * sqrt(fract(float(s_base + 3u) * (1.0 / 16.0) + rot));
+				vec2 suv0 = probe_rsm_uv + rsm_rx * b0.x + rsm_ry * b0.y;
+				vec2 suv1 = probe_rsm_uv + rsm_rx * b1.x + rsm_ry * b1.y;
+				vec2 suv2 = probe_rsm_uv + rsm_rx * b2.x + rsm_ry * b2.y;
+				vec2 suv3 = probe_rsm_uv + rsm_rx * b3.x + rsm_ry * b3.y;
+				vec4 sd4 = vec4(
+						textureLod(rsm_depth_tex, suv0, 0.0).r,
+						textureLod(rsm_depth_tex, suv1, 0.0).r,
+						textureLod(rsm_depth_tex, suv2, 0.0).r,
+						textureLod(rsm_depth_tex, suv3, 0.0).r);
+				bvec4 ok4 = bvec4(
+						sd4.x > 1e-5 && all(greaterThan(suv0, vec2(0.01))) && all(lessThan(suv0, vec2(0.99))),
+						sd4.y > 1e-5 && all(greaterThan(suv1, vec2(0.01))) && all(lessThan(suv1, vec2(0.99))),
+						sd4.z > 1e-5 && all(greaterThan(suv2, vec2(0.01))) && all(lessThan(suv2, vec2(0.99))),
+						sd4.w > 1e-5 && all(greaterThan(suv3, vec2(0.01))) && all(lessThan(suv3, vec2(0.99))));
+				if (!any(ok4)) {
 					continue;
 				}
-				float sd = textureLod(rsm_depth_tex, suv, 0.0).r;
-				if (sd <= 1e-5) {
-					continue;
-				}
-				vec3 to_probe = base_to_probe - rot_u * b_scaled.x - rot_v * b_scaled.y - rsm_cz * sd;
-				vec3 raw_n = textureLod(rsm_normal_tex, suv, 0.0).xyz * 2.0 - 1.0;
-				float raw_emit_unnorm = dot(raw_n, to_probe);
-				if (raw_emit_unnorm > 0.0) {
-					float nlen2 = max(dot(raw_n, raw_n), 1e-10);
-					float dist2 = dot(to_probe, to_probe) + sp2_045;
-					if (raw_emit_unnorm * raw_emit_unnorm > 0.0004 * nlen2 * max(dist2, 1e-8)) {
-						vec3 surfel_normal = raw_n * inversesqrt(nlen2);
-						float inv_dist = inversesqrt(max(dist2, 1e-8));
-						vec3 dir_from_surfel = to_probe * inv_dist;
-						float cos_emit = dot(surfel_normal, dir_from_surfel);
-						vec3 surfel_pos = probe_pos - to_probe;
-						vec3 surfel_albedo = textureLod(rsm_flux_tex, suv, 0.0).rgb;
-						float ndotl = max(dot(surfel_normal, params.sun_dir_and_rsm_valid.xyz), 0.0);
-						vec3 multi_bounce = sample_prev_world_gi(surfel_pos + surfel_normal * (spacing * 0.5), cascade);
-						float albedo_sat = max(max(surfel_albedo.r, surfel_albedo.g), surfel_albedo.b) - min(min(surfel_albedo.r, surfel_albedo.g), surfel_albedo.b);
-						float color_gain = mix(0.38, 1.45, clamp(albedo_sat * 1.45, 0.0, 1.0));
-						vec3 surfel_radiance = surfel_albedo * color_gain * (params.sun_color_and_hysteresis.rgb * ndotl + multi_bounce * 0.18) * (1.0 / 3.14159265);
-						// Strictly energy-conserving hemispherical form factor (16 * 0.022 = 0.352 <= 0.36):
-						float form_factor = min((cos_emit * ff_scale) / max(dist2, sp2_085), 0.022);
-						vec3 contrib = surfel_radiance * form_factor;
-						rsm_bounce += contrib;
-						// Incident light arrives FROM surfel (-dir_from_surfel points toward bright surfel):
-						accum_dir += (-dir_from_surfel) * dot(contrib, vec3(0.2126, 0.7152, 0.0722));
+				vec2 bs[4] = vec2[4](b0, b1, b2, b3);
+				vec2 suvs[4] = vec2[4](suv0, suv1, suv2, suv3);
+				for (uint j = 0u; j < 4u; j++) {
+					if (!ok4[j]) {
+						continue;
+					}
+					float sd = sd4[j];
+					vec2 b_scaled = bs[j];
+					vec2 suv = suvs[j];
+					vec3 to_probe = base_to_probe - rot_u * b_scaled.x - rot_v * b_scaled.y - rsm_cz * sd;
+					vec3 raw_n = textureLod(rsm_normal_tex, suv, 0.0).xyz * 2.0 - 1.0;
+					float raw_emit_unnorm = dot(raw_n, to_probe);
+					if (raw_emit_unnorm > 0.0) {
+						float nlen2 = max(dot(raw_n, raw_n), 1e-10);
+						float dist2 = dot(to_probe, to_probe) + sp2_045;
+						if (raw_emit_unnorm * raw_emit_unnorm > 0.0004 * nlen2 * max(dist2, 1e-8)) {
+							vec3 surfel_normal = raw_n * inversesqrt(nlen2);
+							float inv_dist = inversesqrt(max(dist2, 1e-8));
+							vec3 dir_from_surfel = to_probe * inv_dist;
+							float cos_emit = dot(surfel_normal, dir_from_surfel);
+							vec3 surfel_pos = probe_pos - to_probe;
+							// Issue rsm_flux_tex and prev_irradiance_l0 back-to-back for TP overlap.
+							vec3 surfel_albedo = textureLod(rsm_flux_tex, suv, 0.0).rgb;
+							vec3 multi_bounce = sample_prev_world_gi(surfel_pos + surfel_normal * (spacing * 0.5), cascade);
+							float ndotl = max(dot(surfel_normal, params.sun_dir_and_rsm_valid.xyz), 0.0);
+							float albedo_sat = max(max(surfel_albedo.r, surfel_albedo.g), surfel_albedo.b) - min(min(surfel_albedo.r, surfel_albedo.g), surfel_albedo.b);
+							float color_gain = mix(0.38, 1.45, clamp(albedo_sat * 1.45, 0.0, 1.0));
+							vec3 surfel_radiance = surfel_albedo * color_gain * (params.sun_color_and_hysteresis.rgb * ndotl + multi_bounce * 0.18) * (1.0 / 3.14159265);
+							// Strictly energy-conserving hemispherical form factor (16 * 0.022 = 0.352 <= 0.36):
+							float form_factor = min((cos_emit * ff_scale) / max(dist2, sp2_085), 0.022);
+							vec3 contrib = surfel_radiance * form_factor;
+							rsm_bounce += contrib;
+							// Incident light arrives FROM surfel (-dir_from_surfel points toward bright surfel):
+							accum_dir += (-dir_from_surfel) * dot(contrib, vec3(0.2126, 0.7152, 0.0722));
+						}
 					}
 				}
 			}
@@ -221,33 +245,52 @@ void main() {
 					}
 				}
 				vec3 screen_bounce = vec3(0.0);
-				for (uint k = 0u; k < 12u; k++) {
-					float ur = sqrt(fract(float(k) * (1.0 / 12.0) + rot_scr));
-					vec2 bdir = kVdcDir16[k];
-					vec2 suv = clamp(center_uv + (scr_rx * bdir.x + scr_ry * bdir.y) * ur, vec2(0.01), vec2(0.99));
-					float sd = textureLod(prev_scene_depth_tex, suv, 0.0).r;
-					if (sd <= sd_lo || sd >= sd_hi) {
+				// Batch 12 screen depth reads in 3 groups of 4 to overlap TP latency and fast-skip empty slabs.
+				for (uint k_base = 0u; k_base < 12u; k_base += 4u) {
+					vec2 suv0 = clamp(center_uv + (scr_rx * kVdcDir16[k_base].x + scr_ry * kVdcDir16[k_base].y) * sqrt(fract(float(k_base) * (1.0 / 12.0) + rot_scr)), vec2(0.01), vec2(0.99));
+					vec2 suv1 = clamp(center_uv + (scr_rx * kVdcDir16[k_base + 1u].x + scr_ry * kVdcDir16[k_base + 1u].y) * sqrt(fract(float(k_base + 1u) * (1.0 / 12.0) + rot_scr)), vec2(0.01), vec2(0.99));
+					vec2 suv2 = clamp(center_uv + (scr_rx * kVdcDir16[k_base + 2u].x + scr_ry * kVdcDir16[k_base + 2u].y) * sqrt(fract(float(k_base + 2u) * (1.0 / 12.0) + rot_scr)), vec2(0.01), vec2(0.99));
+					vec2 suv3 = clamp(center_uv + (scr_rx * kVdcDir16[k_base + 3u].x + scr_ry * kVdcDir16[k_base + 3u].y) * sqrt(fract(float(k_base + 3u) * (1.0 / 12.0) + rot_scr)), vec2(0.01), vec2(0.99));
+					vec4 sd4 = vec4(
+							textureLod(prev_scene_depth_tex, suv0, 0.0).r,
+							textureLod(prev_scene_depth_tex, suv1, 0.0).r,
+							textureLod(prev_scene_depth_tex, suv2, 0.0).r,
+							textureLod(prev_scene_depth_tex, suv3, 0.0).r);
+					bvec4 in_slab = bvec4(
+							sd4.x > sd_lo && sd4.x < sd_hi,
+							sd4.y > sd_lo && sd4.y < sd_hi,
+							sd4.z > sd_lo && sd4.z < sd_hi,
+							sd4.w > sd_lo && sd4.w < sd_hi);
+					if (!any(in_slab)) {
 						continue;
 					}
-					float wh_w = use_view_z_precheck
-							? (inv_m2.w * sd + inv_m3.w)
-							: max(inv_m0.w * suv.x + inv_m1.w * suv.y + inv_m2.w * sd + inv_m3.w, 1e-6);
-					vec3 wh_xyz = inv_m0.xyz * suv.x + inv_m1.xyz * suv.y + inv_m2.xyz * sd + inv_m3.xyz;
-					vec3 spos = wh_xyz / wh_w;
-					vec3 diff = spos - probe_pos;
-					float d2 = dot(diff, diff);
-					if (d2 < max_r2 && d2 > 0.04) {
-						vec3 raw_scol = min(textureLod(prev_scene_color_tex, suv, 0.0).rgb * lum_mult, vec3(6.0));
-						float max_c = max(max(raw_scol.r, raw_scol.g), raw_scol.b);
-						float min_c = min(min(raw_scol.r, raw_scol.g), raw_scol.b);
-						float rel_sat = (max_c - min_c) / max(max_c, 1e-3);
-						// Pure chrominance color-bleed + high-intensity local-light bounce (zero neutral sky feedback!):
-						vec3 chroma_col = (raw_scol - vec3(min_c * 0.85)) * clamp(rel_sat * 1.45, 0.0, 1.15);
-						vec3 bright_col = max(raw_scol - vec3(1.35), vec3(0.0)) * 0.22;
-						float atten = (0.92 / 12.0) / (1.0 + d2 * inv_2sp2);
-						vec3 c = (chroma_col + bright_col) * atten;
-						screen_bounce += c;
-						accum_dir += (diff * inversesqrt(d2)) * (dot(c, vec3(0.2126, 0.7152, 0.0722)) * 1.6);
+					vec2 suvs[4] = vec2[4](suv0, suv1, suv2, suv3);
+					for (uint j = 0u; j < 4u; j++) {
+						if (!in_slab[j]) {
+							continue;
+						}
+						vec2 suv = suvs[j];
+						float sd = sd4[j];
+						float wh_w = use_view_z_precheck
+								? (inv_m2.w * sd + inv_m3.w)
+								: max(inv_m0.w * suv.x + inv_m1.w * suv.y + inv_m2.w * sd + inv_m3.w, 1e-6);
+						vec3 wh_xyz = inv_m0.xyz * suv.x + inv_m1.xyz * suv.y + inv_m2.xyz * sd + inv_m3.xyz;
+						vec3 spos = wh_xyz / wh_w;
+						vec3 diff = spos - probe_pos;
+						float d2 = dot(diff, diff);
+						if (d2 < max_r2 && d2 > 0.04) {
+							vec3 raw_scol = min(textureLod(prev_scene_color_tex, suv, 0.0).rgb * lum_mult, vec3(6.0));
+							float max_c = max(max(raw_scol.r, raw_scol.g), raw_scol.b);
+							float min_c = min(min(raw_scol.r, raw_scol.g), raw_scol.b);
+							float rel_sat = (max_c - min_c) / max(max_c, 1e-3);
+							// Pure chrominance color-bleed + high-intensity local-light bounce (zero neutral sky feedback!):
+							vec3 chroma_col = (raw_scol - vec3(min_c * 0.85)) * clamp(rel_sat * 1.45, 0.0, 1.15);
+							vec3 bright_col = max(raw_scol - vec3(1.35), vec3(0.0)) * 0.22;
+							float atten = (0.92 / 12.0) / (1.0 + d2 * inv_2sp2);
+							vec3 c = (chroma_col + bright_col) * atten;
+							screen_bounce += c;
+							accum_dir += (diff * inversesqrt(d2)) * (dot(c, vec3(0.2126, 0.7152, 0.0722)) * 1.6);
+						}
 					}
 				}
 				accum_irradiance += min(screen_bounce, vec3(1.25));

@@ -156,14 +156,13 @@ vec4 sanitize_gi(vec4 v) {
 		total += w;                                                                                                            \
 	} while (false)
 
-#define DO_TAP_P2(dx, dy, sw_val)                                                                                              \
-	do {                                                                                                                       \
-		ivec2 tq = clamp(origin + local + 2 * ivec2(dx, dy), ivec2(0), hi);                                                    \
-		float w = tap_weight_fast_u(center_n_sc, center_n_bias, center_z, neg96_inv_z, texelFetch(surface_guide, tq, 0).xy, sw_val); \
-		int tap = inner + 2 * ((dy) * INNER.x + (dx));                                                                         \
-		gi_sum += w * gi_first[tap];                                                                                           \
-		bent_sum += half(w) * bent_first[tap];                                                                                 \
-		total += w;                                                                                                            \
+#define ACCUM_P2(dx, dy, nb_g, sw_val)                                                                 \
+	do {                                                                                               \
+		float w = tap_weight_fast_u(center_n_sc, center_n_bias, center_z, neg96_inv_z, (nb_g), sw_val); \
+		int tap = inner + 2 * ((dy) * INNER.x + (dx));                                                 \
+		gi_sum += w * gi_first[tap];                                                                   \
+		bent_sum += half(w) * bent_first[tap];                                                         \
+		total += w;                                                                                    \
 	} while (false)
 #else
 vec4 load_guide(ivec2 point) {
@@ -364,14 +363,24 @@ void main() {
 			vec4 gi_sum = gi_first[inner] * 4.0;
 			hvec4 bent_sum = bent_first[inner] * half(4.0);
 			float total = 4.0;
-			DO_TAP_P2(-1, -1, 1.0);
-			DO_TAP_P2(0, -1, 2.0);
-			DO_TAP_P2(1, -1, 1.0);
-			DO_TAP_P2(-1, 0, 2.0);
-			DO_TAP_P2(1, 0, 2.0);
-			DO_TAP_P2(-1, 1, 1.0);
-			DO_TAP_P2(0, 1, 2.0);
-			DO_TAP_P2(1, 1, 1.0);
+			// Issue Pass-2 surface_guide reads in two 4-tap batches so Adreno TP overlaps 4 fetches per stall.
+			ivec2 base2 = origin + local;
+			uvec2 g0 = texelFetch(surface_guide, clamp(base2 + ivec2(-2, -2), ivec2(0), hi), 0).xy;
+			uvec2 g1 = texelFetch(surface_guide, clamp(base2 + ivec2(0, -2), ivec2(0), hi), 0).xy;
+			uvec2 g2 = texelFetch(surface_guide, clamp(base2 + ivec2(2, -2), ivec2(0), hi), 0).xy;
+			uvec2 g3 = texelFetch(surface_guide, clamp(base2 + ivec2(-2, 0), ivec2(0), hi), 0).xy;
+			ACCUM_P2(-1, -1, g0, 1.0);
+			ACCUM_P2(0, -1, g1, 2.0);
+			ACCUM_P2(1, -1, g2, 1.0);
+			ACCUM_P2(-1, 0, g3, 2.0);
+			uvec2 g4 = texelFetch(surface_guide, clamp(base2 + ivec2(2, 0), ivec2(0), hi), 0).xy;
+			uvec2 g5 = texelFetch(surface_guide, clamp(base2 + ivec2(-2, 2), ivec2(0), hi), 0).xy;
+			uvec2 g6 = texelFetch(surface_guide, clamp(base2 + ivec2(0, 2), ivec2(0), hi), 0).xy;
+			uvec2 g7 = texelFetch(surface_guide, clamp(base2 + ivec2(2, 2), ivec2(0), hi), 0).xy;
+			ACCUM_P2(1, 0, g4, 2.0);
+			ACCUM_P2(-1, 1, g5, 1.0);
+			ACCUM_P2(0, 1, g6, 2.0);
+			ACCUM_P2(1, 1, g7, 1.0);
 			float inv_total = 1.0 / total;
 			gi = gi_sum * inv_total;
 			bent = vec4(bent_sum * half(inv_total));
@@ -393,12 +402,12 @@ void main() {
 				float z = texelFetch(history_depth, q, 0).r;
 				if (z < SKY_DEPTH && abs(z - expected) < 0.04 * expected) {
 					vec4 hist = texelFetch(history_gi, q, 0);
+					vec4 hbent = texelFetch(history_bent, q, 0);
 					if (!any(equal(floatBitsToUint(hist) & uvec4(0x7F800000u), uvec4(0x7F800000u)))) {
 						hist = vec4(clamp(hist.rgb, vec3(0.0), vec3(65000.0)), clamp(hist.a, 0.04, 1.0));
 						hist.rgb = clamp(hist.rgb, gi.rgb - 1.5 * sigma, gi.rgb + 1.5 * sigma);
 						float blend = 0.55 * exp2(-8.0 * abs(hist.a - gi.a));
 						gi = mix(gi, hist, blend);
-						vec4 hbent = texelFetch(history_bent, q, 0);
 						if (!any(equal(floatBitsToUint(hbent) & uvec4(0x7F800000u), uvec4(0x7F800000u)))) {
 							bent = mix(bent, hbent, blend);
 						}
@@ -454,12 +463,12 @@ void main() {
 				float z = texelFetch(history_depth, q, 0).r;
 				if (z < SKY_DEPTH && abs(z - expected) < 0.04 * expected) {
 					vec4 hist = texelFetch(history_gi, q, 0);
+					vec4 hbent = texelFetch(history_bent, q, 0);
 					if (!any(equal(floatBitsToUint(hist) & uvec4(0x7F800000u), uvec4(0x7F800000u)))) {
 						hist = vec4(clamp(hist.rgb, vec3(0.0), vec3(65000.0)), clamp(hist.a, 0.04, 1.0));
 						hist.rgb = clamp(hist.rgb, gi.rgb - 1.5 * sigma, gi.rgb + 1.5 * sigma);
 						float blend = 0.55 * exp2(-8.0 * abs(hist.a - gi.a));
 						gi = mix(gi, hist, blend);
-						vec4 hbent = texelFetch(history_bent, q, 0);
 						if (!any(equal(floatBitsToUint(hbent) & uvec4(0x7F800000u), uvec4(0x7F800000u)))) {
 							bent = mix(bent, hbent, blend);
 						}

@@ -126,6 +126,7 @@ bool ange_sample_gi_cascade(int cascade, vec3 world_pos, vec3 world_normal, bool
 	} else {
 		vec3 uvw = vec3(grid_coord.x * (1.0 / 32.0), grid_coord.y * (1.0 / 16.0), (grid_coord.z + float(cascade) * 32.0) * (1.0 / 96.0));
 		vec4 l1_aniso = textureLod(sampler3D(gi_direction_l1, SAMPLER_LINEAR_CLAMP), uvw, 0.0);
+		vec4 l0_vis = textureLod(sampler3D(gi_irradiance_l0, SAMPLER_LINEAR_CLAMP), uvw, 0.0);
 
 		vec3 dom_dir = l1_aniso.xyz;
 		float len2_d = dot(dom_dir, dom_dir);
@@ -133,7 +134,6 @@ bool ange_sample_gi_cascade(int cascade, vec3 world_pos, vec3 world_normal, bool
 		float aniso = clamp(l1_aniso.w, 0.0, 1.0);
 
 		r_bent_normal = need_bent ? normalize(mix(world_normal, dom_dir, aniso * 0.52)) : world_normal;
-		vec4 l0_vis = textureLod(sampler3D(gi_irradiance_l0, SAMPLER_LINEAR_CLAMP), uvw, 0.0);
 		float dir_response = mix(1.0, 0.22 + 1.08 * clamp(dot(world_normal, dom_dir) * 0.5 + 0.5, 0.0, 1.0), aniso);
 		r_irradiance = l0_vis.rgb * dir_response;
 		r_sky_vis = l0_vis.a;

@@ -9,7 +9,9 @@
 
 #include "gi_screen_common_inc.glsl"
 
-layout(local_size_x = 16, local_size_y = 8) in;
+// 8x8 square wave (64 lanes = 1 Adreno wave) maximizes 2D isotropic L1 texture-cache locality
+// for radial horizon marching (perimeter 32 vs 40 for 16x4) and lets sky tiles retire cleanly.
+layout(local_size_x = 8, local_size_y = 8) in;
 #ifdef AO_ONLY
 layout(r32f, set = 0, binding = 0) uniform writeonly image2D dst_gi;
 #else
@@ -203,11 +205,12 @@ void main() {
 		hvec3 tangent = normalize(axis - view * dot(axis, view));
 		hvec3 plane_n = cross(tangent, view);
 		hvec3 projected = normal - plane_n * dot(normal, plane_n);
-		float normal_length = float(length(projected));
-		if (normal_length < 1e-4) {
+		float nl2 = float(dot(projected, projected));
+		if (nl2 < 1e-8) {
 			continue;
 		}
-		float inv_nl = 1.0 / normal_length;
+		float inv_nl = inversesqrt(nl2);
+		float normal_length = nl2 * inv_nl;
 		float cn = clamp(float(dot(projected, view)) * inv_nl, 0.0, 1.0);
 		float sn = clamp(float(dot(tangent, projected)) * inv_nl, -1.0, 1.0);
 		float n = (sn < 0.0 ? -1.0 : 1.0) * acos_fast_pos(cn);
@@ -227,9 +230,11 @@ void main() {
 		float lim1 = sn - 1e-5;
 		float lim1_sq = lim1 * abs(lim1);
 		float sn_sq = sn * abs(sn);
+		float jitter_acc = noise.y + float(slice) * 0.618033989;
 
 		[[dont_unroll]] for (int s = 0; s < params.step_count; s++) {
-			float jitter = fract(noise.y + float(slice + 3 * s) * 0.618033989);
+			float jitter = fract(jitter_acc);
+			jitter_acc += 1.854101966; // 3.0 * 0.618033989
 			float t = (float(s) + jitter) * inv_step_count;
 			float step_r = radius * t * t + footprint;
 			vec2 offset = axis_uv_pm * step_r;
@@ -310,7 +315,7 @@ void main() {
 					hvec3 hit_n = hvec3(depth_normal(linear_depth, q, lod, hit));
 #endif
 					hvec3 dir_h = hvec3(delta * inv_dist);
-					half facing = dot(hit_n, -dir_h);
+					half facing = -dot(hit_n, dir_h);
 					if (facing > half(0.0)) {
 						bounce += hvec3(texelFetch(prev_color_mip_tex, q, lod).rgb) *
 								half(float(bitCount(new_bits)) * 0.03125 * slice_weight * float(facing) * float(w));

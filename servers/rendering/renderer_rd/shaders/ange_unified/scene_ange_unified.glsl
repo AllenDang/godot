@@ -1757,10 +1757,18 @@ void main() {
 #endif
 
 #if !defined(MODE_RENDER_DEPTH) && !defined(MODE_UNSHADED)
-	vec3 world_pos_fwd = (inv_view_matrix * vec4(vertex, 1.0)).xyz;
-	vec3 world_n_fwd = normalize(mat3(inv_view_matrix) * vec3(normal));
+	// Read scene_data.inv_view_matrix rows directly from constant RAM so the local
+	// transposed mat4 inv_view_matrix does not stay live across #CODE : FRAGMENT.
+	vec3 world_pos_fwd = vec3(
+			dot(scene_data.inv_view_matrix[0], vec4(vertex, 1.0)),
+			dot(scene_data.inv_view_matrix[1], vec4(vertex, 1.0)),
+			dot(scene_data.inv_view_matrix[2], vec4(vertex, 1.0)));
+	vec3 world_n_fwd = normalize(vec3(
+			dot(scene_data.inv_view_matrix[0].xyz, vec3(normal)),
+			dot(scene_data.inv_view_matrix[1].xyz, vec3(normal)),
+			dot(scene_data.inv_view_matrix[2].xyz, vec3(normal))));
 	vec4 rough_surface = vec4(0.0);
-	float material_ao_fwd = float(ao);
+	half material_ao_fwd = ao;
 	float capsule_ao_fwd = sc_has_capsule_ao() ? ange_eval_capsule_ambient_ao(world_pos_fwd, world_n_fwd) : 1.0;
 
 #ifndef AMBIENT_LIGHT_DISABLED
@@ -1794,16 +1802,21 @@ void main() {
 		if (bool(scene_data.flags & SCENE_DATA_FLAGS_USE_AMBIENT_LIGHT) && sc_scene_use_ambient_cubemap()) {
 			float bent_hemi_fwd = clamp(gi_bn_fwd.y * 0.5 + 0.5, 0.0, 1.0);
 			vec3 flat_amb_fwd = scene_data.ambient_light_color_energy.rgb * mix(vec3(0.72, 0.65, 0.58), vec3(1.10, 1.12, 1.16), bent_hemi_fwd);
-#if defined(ANGE_UNIFIED_FORWARD_SPEC_FLAGS) && !defined(ANGE_FORWARD_WORLD_REFLECTIONS)
+#if defined(ANGE_UNIFIED_FORWARD_SPEC_FLAGS) && !defined(UBERSHADER)
 			// When sky_orientation == Identity and camera basis is orthonormal,
-			// radiance_inverse_xform * mat3(read_view_matrix) == Identity and gi_bn_fwd is unit-length,
+			// radiance_inverse_xform * mat3(view_matrix) == Identity and gi_bn_fwd is unit-length,
 			// killing read_view_matrix's 9-GPR live range across hybrid GI and saving 2 mat3*vec3 + normalize.
-			// Excluded from ANGE_FORWARD_WORLD_REFLECTIONS (ver=20) to stay within Adreno qglc's link cap.
 			vec3 ambient_dir_fwd = sc_sky_capture_simple()
 					? gi_bn_fwd
-					: (scene_data.radiance_inverse_xform * normalize(mat3(read_view_matrix) * gi_bn_fwd));
+					: (scene_data.radiance_inverse_xform * normalize(vec3(
+							dot(scene_data.view_matrix[0].xyz, gi_bn_fwd),
+							dot(scene_data.view_matrix[1].xyz, gi_bn_fwd),
+							dot(scene_data.view_matrix[2].xyz, gi_bn_fwd))));
 #else
-			vec3 bent_v_fwd = normalize(mat3(read_view_matrix) * gi_bn_fwd);
+			vec3 bent_v_fwd = normalize(vec3(
+					dot(scene_data.view_matrix[0].xyz, gi_bn_fwd),
+					dot(scene_data.view_matrix[1].xyz, gi_bn_fwd),
+					dot(scene_data.view_matrix[2].xyz, gi_bn_fwd)));
 			vec3 ambient_dir_fwd = scene_data.radiance_inverse_xform * bent_v_fwd;
 #endif
 #ifdef USE_RADIANCE_OCTMAP_ARRAY
@@ -1938,27 +1951,30 @@ void main() {
 		}
 		float material_visibility = 1.0;
 #ifndef SPECULAR_OCCLUSION_DISABLED
-		material_visibility = material_ao_fwd;
-		float ndv = clamp(float(dot(normal, view)), 0.0, 1.0);
-		if (local.a > 0.0) {
-			local.rgb *= ange_contact_specular_occlusion(ndv, float(ao), float(roughness));
-		}
+		material_visibility = float(material_ao_fwd);
+		if (probe_count > 0u) {
+			float ndv = clamp(float(dot(normal, view)), 0.0, 1.0);
+			if (local.a > 0.0) {
+				local.rgb *= ange_contact_specular_occlusion(ndv, float(ao), float(roughness));
+			}
 #ifdef LIGHT_CLEARCOAT_USED
-		if (local_coat.a > 0.0) {
-			local_coat.rgb *= ange_contact_specular_occlusion(ndv, float(ao), coat_roughness);
-		}
+			if (local_coat.a > 0.0) {
+				local_coat.rgb *= ange_contact_specular_occlusion(ndv, float(ao), coat_roughness);
+			}
 #endif
+		}
 #endif
 #ifdef ANGE_FORWARD_WORLD_REFLECTIONS
-		vec3 reflected_world = normalize(mat3(inv_view_matrix) * vec3(reflect(-view, indirect_normal)));
+		// Pass view-space reflection vector so ange_reflect_world transforms to world space
+		// only after the broad/reflectance early-out (kills inv_view_matrix live range across GI).
 		vec3 f0_local = vec3(F0(metallic, specular, albedo));
 #if defined(CUSTOM_RADIANCE_USED) || defined(USE_LIGHTMAP)
 		rough_surface = vec4(0.0);
 #endif
-		ange_reflect_world(world_pos_fwd, world_n_fwd, reflected_world, float(roughness), max(f0_local.r, max(f0_local.g, f0_local.b)), material_visibility, rough_surface, local);
+		ange_reflect_world(world_pos_fwd, world_n_fwd, vec3(reflect(-view, indirect_normal)), float(roughness), max(f0_local.r, max(f0_local.g, f0_local.b)), material_visibility, rough_surface, local);
 #ifdef LIGHT_CLEARCOAT_USED
 		if (clearcoat > half(0.0)) {
-			ange_reflect_world(world_pos_fwd, world_n_fwd, normalize(mat3(inv_view_matrix) * vec3(cc_ref_vec)), coat_roughness, 0.04 * float(clearcoat), material_visibility, vec4(0.0), local_coat);
+			ange_reflect_world(world_pos_fwd, world_n_fwd, vec3(cc_ref_vec), coat_roughness, 0.04 * float(clearcoat), material_visibility, vec4(0.0), local_coat);
 		}
 #endif
 #endif

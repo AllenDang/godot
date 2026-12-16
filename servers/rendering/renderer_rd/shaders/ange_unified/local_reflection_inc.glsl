@@ -158,6 +158,14 @@ void ange_reflect_world(vec3 world_pos, vec3 normal, vec3 direction, float rough
 	if (broad >= 1.0 || reflectance <= 0.01) {
 		return;
 	}
+#ifdef ANGE_FORWARD_WORLD_REFLECTIONS
+	// Forward callers pass the view-space reflection vector so matte/rough pixels skip
+	// mat3(inv_view_matrix) * dir + normalize and drop inv_view_matrix's live range across GI.
+	direction = normalize(vec3(
+			dot(scene_data.inv_view_matrix[0].xyz, direction),
+			dot(scene_data.inv_view_matrix[1].xyz, direction),
+			dot(scene_data.inv_view_matrix[2].xyz, direction)));
+#endif
 	vec3 origin = (world_pos - voxel_params.origin_scale.xyz) * voxel_params.origin_scale.w;
 	// Offset by a fraction of a cell to avoid the receiver's quantized plane.
 	origin += 0.12 * normal + 0.04 * direction;

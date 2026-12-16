@@ -3926,12 +3926,12 @@ void RenderAngeUnified::_render_list_template(RenderingDevice::DrawListID p_draw
 				if (p_params->forward_has_capsule_ao) {
 					forward_flags |= (1u << 5); // sc_has_capsule_ao()
 				}
-				if (!inst_world_reflections && aabb_valid) {
+				if (aabb_valid) {
 					if (p_params->has_gi_all_bounds && !inst->transformed_aabb.intersects_inclusive(p_params->gi_all_bounds)) {
 						// Outside all 3 world GI cascades: DCE Cascade 0 lobes and the 3-cascade loop.
 						forward_flags |= (1u << 0) | (1u << 1);
 					} else if (p_params->has_gi_c0_bounds && !inst->transformed_aabb.intersects_inclusive(p_params->gi_c0_bounds)) {
-						// Outside Cascade 0 box: DCE 6-tap 3D voxel-lobe sampling.
+						// Outside Cascade 0 box: DCE 6-tap 3D voxel-lobe sampling (including on ver=20 world-reflection chunks).
 						forward_flags |= (1u << 0);
 					}
 				}

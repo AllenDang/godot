@@ -158,7 +158,7 @@ vec4 native_height_fog_process_ray(vec3 origin_view, vec3 view_ray, float distan
 			dot(scene_data.inv_view_matrix[0].xyz, view_ray),
 			dot(scene_data.inv_view_matrix[1].xyz, view_ray),
 			dot(scene_data.inv_view_matrix[2].xyz, view_ray));
-#if defined(ANGE_UNIFIED_FORWARD_SPEC_FLAGS) && !defined(ANGE_FORWARD_WORLD_REFLECTIONS) && !defined(UBERSHADER)
+#if defined(ANGE_UNIFIED_FORWARD_SPEC_FLAGS) && !defined(UBERSHADER)
 	if (!sc_sky_capture_simple()) {
 		ray = normalize(ray);
 	}
@@ -180,7 +180,7 @@ vec4 native_height_fog_process_ray(vec3 origin_view, vec3 view_ray, float distan
 	bool capture_ready = scene_data.height_fog_view.y == 0.0 && scene_data.height_fog_view.z > 0.0;
 	vec3 capture_color = vec3(0.0);
 	if (capture_ready && scene_data.height_fog.source.w > 0.0 && transmittance < 1.0 - 1e-6) {
-#if defined(ANGE_UNIFIED_FORWARD_SPEC_FLAGS) && !defined(ANGE_FORWARD_WORLD_REFLECTIONS) && !defined(UBERSHADER)
+#if defined(ANGE_UNIFIED_FORWARD_SPEC_FLAGS) && !defined(UBERSHADER)
 		vec3 radiance_ray = sc_sky_capture_simple() ? ray : (scene_data.radiance_inverse_xform * view_ray);
 #else
 		vec3 radiance_ray = scene_data.radiance_inverse_xform * view_ray;
