@@ -47,6 +47,7 @@
 #include "servers/rendering/rendering_server_default.h"
 #include "servers/rendering/storage/environment_storage.h"
 #include "servers/rendering/storage/ltc_lut.gen.h"
+#include "servers/rendering/storage/utilities.h"
 
 #include "modules/modules_enabled.gen.h" // IWYU pragma: keep
 #ifdef MODULE_TEXTURE_STREAMING_ENABLED
@@ -2099,8 +2100,46 @@ RenderAngeUnified::TileLightFeatures RenderAngeUnified::_build_unified_lighting_
 			sun_mask = light_storage->light_get_cull_mask(base);
 			indirect_sun *= light_storage->light_get_param(base, RSE::LIGHT_PARAM_INDIRECT_ENERGY) * (light_storage->light_is_negative(base) ? -1.0f : 1.0f);
 		}
-		world_voxels.begin_capture(p_render_data, sun_dir_to_light, indirect_sun, sun_mask, is_using_physical_light_units());
 		const auto &region = p_render_data->render_sdfgi_regions[0].instances;
+		// Track time/vertex/skin-animated instances into a bounded dirty box rather than
+		// disqualifying the entire volume; only unbounded or non-mesh instances force full reuse loss.
+		_update_dirty_geometry_instances();
+		auto *meshes = RendererRD::MeshStorage::get_singleton();
+		bool reusable = true;
+		bool has_dynamic_aabb = false;
+		AABB dynamic_aabb;
+		for (uint32_t i = 0; reusable && i < region.size(); i++) {
+			const auto *inst = static_cast<const GeometryInstanceAngeUnified *>(region[i]);
+			for (const auto *surf = inst->surface_caches; surf; surf = surf->next) {
+				if (!(surf->flags & GeometryInstanceSurfaceDataCache::FLAG_PASS_OPAQUE)) {
+					continue;
+				}
+				const auto *shader = surf->shader;
+				if (inst->data->base_type != RSE::INSTANCE_MESH || !inst->transformed_aabb.is_finite() ||
+						shader->uses_camera_dependent_vertex() || shader->uses_point_size ||
+						!inst->store_transform_cache || !inst->data->aabb.encloses(meshes->mesh_surface_get_aabb(surf->surface))) {
+					reusable = false;
+					break;
+				}
+				if (inst->mesh_instance.is_valid() || inst->data->skeleton.is_valid() ||
+						shader->uses_time || shader->uses_vertex || meshes->mesh_surface_is_dynamic(surf->surface)) {
+					dynamic_aabb = has_dynamic_aabb ? dynamic_aabb.merge(inst->transformed_aabb) : inst->transformed_aabb;
+					has_dynamic_aabb = true;
+				}
+			}
+		}
+		world_voxels.begin_capture(p_render_data, sun_dir_to_light, indirect_sun, sun_mask, is_using_physical_light_units(), reusable, has_dynamic_aabb, dynamic_aabb);
+		PagedArray<RenderGeometryInstance *> filtered;
+		if (world_voxels.is_incremental_capture()) {
+			filtered.set_page_pool(&scratch_page_pool);
+			const AABB dirty = world_voxels.get_dirty_aabb().grow(RendererUtilities::VOXEL_CAPTURE_MARGIN);
+			for (uint32_t i = 0; i < region.size(); i++) {
+				if (dirty.intersects_inclusive(static_cast<GeometryInstanceAngeUnified *>(region[i])->transformed_aabb)) {
+					filtered.push_back(region[i]);
+				}
+			}
+		}
+		const auto &capture_instances = world_voxels.is_incremental_capture() ? filtered : region;
 		const Vector3 center = world_voxels.get_bounds(true).get_center();
 		Projection projection;
 		projection.set_orthogonal(-16, 16, -16, 16, 0.05, 33.0);
@@ -2110,7 +2149,7 @@ RenderAngeUnified::TileLightFeatures RenderAngeUnified::_build_unified_lighting_
 			z[axis] = 1.0;
 			Vector3 up = axis == 1 ? Vector3(0, 0, 1) : Vector3(0, 1, 0);
 			Transform3D capture(Basis::looking_at(-z, up), center + 16.5 * z);
-			_render_shadow_append(world_voxels.get_framebuffer(), region, projection, capture, 33.0f, 0, 0, false, false, false,
+			_render_shadow_append(world_voxels.get_framebuffer(), capture_instances, projection, capture, 33.0f, 0, 0, false, false, false,
 					1.0f, 0.0f, Rect2i(), true, true, true, true, nullptr, cam_xform, false, axis, PASS_MODE_VOXEL);
 		}
 		_render_shadow_process();

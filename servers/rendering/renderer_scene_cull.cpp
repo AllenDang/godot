@@ -602,39 +602,58 @@ void RendererSceneCull::_instance_update_mesh_instance(Instance *p_instance) con
 	}
 }
 
-static void invalidate_instance_gi(const RendererSceneCull::Instance *p_instance, bool p_surface_change, bool p_visibility_change = false, RID p_new_scenario = RID()) {
-	if (!p_instance->visible && !p_visibility_change) {
+enum class InstanceGIChange {
+	SURFACE,
+	VISIBILITY,
+	SCENARIO,
+	TRANSFORM,
+	PARAMETERS,
+};
+
+// Changes to culling or surface membership can affect clean bricks even if
+// the OR of all layer masks in the region stays the same.
+static void invalidate_voxel_region(const RendererSceneCull::Instance *p_instance) {
+	if (p_instance->scenario && p_instance->scenario->self == RendererUtilities::voxel_scenario) {
+		RendererUtilities::bump_voxel_mutation_epoch();
+	}
+}
+
+static void invalidate_instance_gi(const RendererSceneCull::Instance *p_instance, InstanceGIChange p_change, RID p_new_scenario = RID()) {
+	if (!p_instance->visible && p_change != InstanceGIChange::VISIBILITY) {
 		return;
 	}
 	const bool geometry = (1u << p_instance->base_type) & RSE::INSTANCE_GEOMETRY_MASK;
 	bool affects_rsm = !geometry || (p_instance->skeleton.is_null() && p_instance->cast_shadows != RSE::SHADOW_CASTING_SETTING_OFF);
 	bool affects_voxel = true;
-	if (geometry && !p_surface_change && p_instance->base_data) {
+	if (geometry && p_change != InstanceGIChange::SURFACE && p_instance->base_data) {
 		const auto *geom = static_cast<const RendererSceneCull::InstanceGeometryData *>(p_instance->base_data);
 		affects_rsm = affects_rsm && geom->geometry_instance && geom->geometry_instance->may_contribute_to_rsm();
 		affects_voxel = p_instance->cast_shadows != RSE::SHADOW_CASTING_SETTING_SHADOWS_ONLY && geom->geometry_instance && geom->geometry_instance->may_contribute_to_voxel();
 
 		const RID scenario = RendererUtilities::voxel_scenario;
 		const AABB &bounds = RendererUtilities::voxel_bounds;
+		const AABB &old = p_instance->transformed_aabb;
 		if (affects_voxel && scenario.is_valid() && bounds.has_volume() && bounds.is_finite() &&
-				!p_instance->update_aabb && p_instance->aabb.has_surface() && p_instance->transformed_aabb.has_surface()) {
+				!p_instance->update_aabb && p_instance->aabb.has_surface() && old.has_surface() && old.is_finite()) {
 			// Scenario changes can remove a contributor or add it to the active grid.
 			affects_voxel = (p_instance->scenario && p_instance->scenario->self == scenario) || p_new_scenario == scenario;
-			if (affects_voxel && !bounds.intersects_inclusive(p_instance->transformed_aabb)) {
-				// instance_set_transform has assigned the new transform, but the
-				// cull AABB still describes the last update. Check both endpoints.
+			if (affects_voxel) {
+				// The setter has assigned the new transform, but culling still holds the last flushed AABB.
 				const AABB next = p_instance->transform.xform(p_instance->aabb);
-				affects_voxel = !next.is_finite() || bounds.intersects_inclusive(next);
+				affects_voxel = !next.is_finite() || bounds.intersects_inclusive(old) || bounds.intersects_inclusive(next);
+				if (affects_voxel && p_change == InstanceGIChange::TRANSFORM && next.is_finite() && next.has_surface() &&
+						bounds.size == Vector3(32, 16, 32) && p_instance->visibility_dependencies.is_empty() &&
+						!RendererUtilities::voxel_all_dirty.load(std::memory_order_acquire)) {
+					// A merged in-flight grid has a different extent and must invalidate the whole capture.
+					RendererUtilities::bump_voxel_dirty_aabb(old, next);
+					affects_voxel = false;
+				}
 			}
 		}
 	}
-	if (!affects_rsm && !affects_voxel) {
-		return;
-	}
-	// Shadow-only movement reaches the hybrid probes through the RSM generation.
-	if (!affects_voxel && p_instance->cast_shadows == RSE::SHADOW_CASTING_SETTING_SHADOWS_ONLY) {
-		RendererUtilities::bump_rsm_mutation_epoch();
-		return;
+	// A visibility parent can hide children even when it is outside the volume.
+	if (!affects_voxel && !p_instance->visibility_dependencies.is_empty()) {
+		invalidate_voxel_region(p_instance);
 	}
 	RendererUtilities::bump_gi_scene_mutation_epoch(affects_rsm, affects_voxel);
 }
@@ -645,7 +664,7 @@ void RendererSceneCull::instance_set_base(RID p_instance, RID p_base) {
 
 	Scenario *scenario = instance->scenario;
 	if (scenario != nullptr && instance->base != p_base) {
-		invalidate_instance_gi(instance, true);
+		invalidate_instance_gi(instance, InstanceGIChange::SURFACE);
 		if (instance->cast_shadows != RSE::SHADOW_CASTING_SETTING_OFF) {
 			RendererUtilities::bump_shadow_mutation_epoch();
 		}
@@ -894,7 +913,7 @@ void RendererSceneCull::instance_set_scenario(RID p_instance, RID p_scenario) {
 
 	if ((instance->scenario != nullptr || p_scenario.is_valid()) &&
 			((1u << instance->base_type) & (RSE::INSTANCE_GEOMETRY_MASK | (1u << RSE::INSTANCE_LIGHT)))) {
-		invalidate_instance_gi(instance, false, false, p_scenario);
+		invalidate_instance_gi(instance, InstanceGIChange::SCENARIO, p_scenario);
 		instance->invalidate_shadow_caster();
 	}
 
@@ -1010,7 +1029,7 @@ void RendererSceneCull::instance_set_layer_mask(RID p_instance, uint32_t p_mask)
 
 	instance->layer_mask = p_mask;
 	if (instance->scenario != nullptr && ((1u << instance->base_type) & (RSE::INSTANCE_GEOMETRY_MASK | (1u << RSE::INSTANCE_LIGHT)))) {
-		invalidate_instance_gi(instance, false);
+		invalidate_instance_gi(instance, InstanceGIChange::PARAMETERS);
 		instance->invalidate_shadow_caster();
 	}
 	if (instance->scenario && instance->array_index >= 0) {
@@ -1085,7 +1104,7 @@ void RendererSceneCull::instance_set_transform(RID p_instance, const Transform3D
 #endif
 	instance->transform = p_transform;
 	if (instance->scenario != nullptr && ((1u << instance->base_type) & (RSE::INSTANCE_GEOMETRY_MASK | (1u << RSE::INSTANCE_LIGHT)))) {
-		invalidate_instance_gi(instance, false);
+		invalidate_instance_gi(instance, InstanceGIChange::TRANSFORM);
 		if (instance->visible) {
 			instance->invalidate_shadow_caster();
 		}
@@ -1127,7 +1146,7 @@ void RendererSceneCull::instance_set_surface_override_material(RID p_instance, i
 	ERR_FAIL_INDEX(p_surface, instance->materials.size());
 
 	if (instance->materials[p_surface] != p_material) {
-		invalidate_instance_gi(instance, true);
+		invalidate_instance_gi(instance, InstanceGIChange::SURFACE);
 		instance->invalidate_shadow_caster();
 	}
 	instance->materials.write[p_surface] = p_material;
@@ -1145,7 +1164,7 @@ void RendererSceneCull::instance_set_visible(RID p_instance, bool p_visible) {
 
 	instance->visible = p_visible;
 	if (instance->scenario != nullptr && ((1u << instance->base_type) & (RSE::INSTANCE_GEOMETRY_MASK | (1u << RSE::INSTANCE_LIGHT)))) {
-		invalidate_instance_gi(instance, false, true);
+		invalidate_instance_gi(instance, InstanceGIChange::VISIBILITY);
 		instance->invalidate_shadow_caster();
 	}
 
@@ -1196,6 +1215,7 @@ void RendererSceneCull::instance_set_custom_aabb(RID p_instance, AABB p_aabb) {
 	ERR_FAIL_NULL(instance);
 
 	if ((instance->custom_aabb ? *instance->custom_aabb : AABB()) != p_aabb) {
+		invalidate_voxel_region(instance);
 		instance->invalidate_shadow_caster();
 	}
 	if (p_aabb != AABB()) {
@@ -1226,6 +1246,7 @@ void RendererSceneCull::instance_attach_skeleton(RID p_instance, RID p_skeleton)
 		return;
 	}
 
+	invalidate_voxel_region(instance);
 	instance->invalidate_shadow_caster();
 	instance->skeleton = p_skeleton;
 
@@ -1250,6 +1271,7 @@ void RendererSceneCull::instance_set_extra_visibility_margin(RID p_instance, rea
 	ERR_FAIL_NULL(instance);
 
 	if (instance->extra_margin != p_margin) {
+		invalidate_voxel_region(instance);
 		instance->invalidate_shadow_caster();
 	}
 	instance->extra_margin = p_margin;
@@ -1431,6 +1453,9 @@ void RendererSceneCull::instance_geometry_set_cast_shadows_setting(RID p_instanc
 	ERR_FAIL_NULL(instance);
 
 	if (instance->cast_shadows != p_shadow_casting_setting) {
+		if (instance->cast_shadows == RSE::SHADOW_CASTING_SETTING_SHADOWS_ONLY || p_shadow_casting_setting == RSE::SHADOW_CASTING_SETTING_SHADOWS_ONLY) {
+			invalidate_voxel_region(instance);
+		}
 		RendererUtilities::bump_shadow_mutation_epoch();
 	}
 	instance->cast_shadows = p_shadow_casting_setting;
@@ -1466,7 +1491,7 @@ void RendererSceneCull::instance_geometry_set_material_override(RID p_instance, 
 	ERR_FAIL_NULL(instance);
 
 	if (instance->material_override != p_material) {
-		invalidate_instance_gi(instance, true);
+		invalidate_instance_gi(instance, InstanceGIChange::SURFACE);
 		instance->invalidate_shadow_caster();
 	}
 	instance->material_override = p_material;
@@ -1484,6 +1509,7 @@ void RendererSceneCull::instance_geometry_set_material_overlay(RID p_instance, R
 	ERR_FAIL_NULL(instance);
 
 	if (instance->material_overlay != p_material) {
+		invalidate_voxel_region(instance);
 		instance->invalidate_shadow_caster();
 	}
 	instance->material_overlay = p_material;
@@ -1501,6 +1527,7 @@ void RendererSceneCull::instance_geometry_set_visibility_range(RID p_instance, f
 	ERR_FAIL_NULL(instance);
 
 	if (instance->visibility_range_begin != p_min || instance->visibility_range_end != p_max || instance->visibility_range_begin_margin != p_min_margin || instance->visibility_range_end_margin != p_max_margin || instance->visibility_range_fade_mode != p_fade_mode) {
+		invalidate_voxel_region(instance);
 		instance->invalidate_shadow_caster();
 	}
 	instance->visibility_range_begin = p_min;
@@ -1526,6 +1553,7 @@ void RendererSceneCull::instance_set_visibility_parent(RID p_instance, RID p_par
 	ERR_FAIL_NULL(instance);
 
 	if ((instance->visibility_parent ? instance->visibility_parent->self : RID()) != p_parent_instance) {
+		invalidate_voxel_region(instance);
 		instance->invalidate_shadow_caster();
 	}
 	Instance *old_parent = instance->visibility_parent;
@@ -1696,7 +1724,7 @@ void RendererSceneCull::instance_geometry_set_shader_parameter(RID p_instance, c
 	ERR_FAIL_NULL(instance);
 
 	if (instance->instance_uniforms.get(p_parameter) != p_value) {
-		invalidate_instance_gi(instance, false);
+		invalidate_instance_gi(instance, InstanceGIChange::PARAMETERS);
 		instance->invalidate_shadow_caster();
 	}
 	instance->instance_uniforms.set(instance->self, p_parameter, p_value);

@@ -1418,7 +1418,7 @@ void main() {
 		vec3 point = (world_pos - voxel_params.origin_scale.xyz) * voxel_params.origin_scale.w;
 		// Put a surface on a cell boundary on the solid side of that boundary.
 		ivec3 cell = ivec3(floor(point - n * 0.02));
-		if (inside_voxels(cell)) {
+		if (inside_voxels(cell) && (voxel_params.dirty_bmin.w == 0u || voxel_dirty_brick(uvec3(cell >> 2)))) {
 			int f = 2 * axis + int(n[axis] < 0.0);
 			vec3 diffuse = vec3(albedo) * (1.0 - float(metallic));
 			vec3 source = vec3(emission);
@@ -1449,7 +1449,7 @@ void main() {
 #endif
 			int brick = voxel_brick_index(cell);
 			uint bbit = 1u << (brick & 31);
-			if ((atomicOr(voxels.words[VOXEL_BRICKS + (brick >> 5)], bbit) & bbit) == 0u) {
+			if ((atomicOr(voxels.words[VOXEL_BRICKS + (brick >> 5)], bbit) & bbit) == 0u && voxel_params.dirty_bmin.w == 0u) {
 				uvec3 bc = uvec3(cell >> 2);
 				atomicMax(voxels.words[VOXEL_BRICK_AABB + 0], 16u - bc.x);
 				atomicMax(voxels.words[VOXEL_BRICK_AABB + 1], 8u - bc.y);
@@ -1460,7 +1460,7 @@ void main() {
 			}
 			uint face_bit = 1u << f;
 			atomicOr(voxels.words[idx], voxel_quadrant_bit(f, point - vec3(cell)) | (glossy_source ? face_bit << 24u : 0u));
-			atomicOr(voxels.words[VOXEL_PAYLOAD + slot], instances.data[draw_call.instance_index].layer_mask);
+			atomicOr(voxels.words[VOXEL_LAYERS + slot], instances.data[draw_call.instance_index].layer_mask);
 			atomicMax(voxels.words[VOXEL_SURFACES + 2 * slot], (depth << 24u) | material);
 			atomicMax(voxels.words[VOXEL_SURFACES + 2 * slot + 1], (depth << 24u) | flux);
 		}

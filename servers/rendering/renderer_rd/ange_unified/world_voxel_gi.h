@@ -31,7 +31,10 @@
 #pragma once
 
 #include "core/math/aabb.h"
+#include "core/math/transform_3d.h"
+#include "core/math/vector3i.h"
 #include "core/object/object_id.h"
+#include "core/templates/local_vector.h"
 #include "servers/rendering/renderer_rd/shaders/ange_unified/gi_voxel_bounce.glsl.gen.h"
 #include "servers/rendering/renderer_rd/shaders/ange_unified/gi_voxel_boundary.glsl.gen.h"
 #include "servers/rendering/renderer_rd/shaders/ange_unified/gi_voxel_clear.glsl.gen.h"
@@ -46,7 +49,35 @@ namespace RendererSceneRenderImplementation {
 // Capture the material shells at twice that resolution, independently of the eye.
 class WorldVoxelGI {
 	static constexpr uint32_t CELL_COUNT = 64 * 32 * 64;
-	static constexpr uint32_t GEOMETRY_BYTES = (CELL_COUNT * (1 + 6 * 3) + CELL_COUNT / (64 * 32) + 8) * sizeof(uint32_t);
+	static constexpr uint32_t GEOMETRY_BYTES = (CELL_COUNT * (1 + 6 * 4) + CELL_COUNT / (64 * 32) + 8) * sizeof(uint32_t);
+
+	struct alignas(16) VoxelParams {
+		float origin_scale[4];
+		float sun_direction[4];
+		float sun_power[4];
+		uint32_t counts[4];
+		uint32_t dirty_bmin[4];
+		uint32_t dirty_bmax[4];
+	};
+	struct alignas(16) VoxelLight {
+		float position_range[4];
+		float direction_cosine[4];
+		float power_attenuation[4];
+		uint32_t mask[4];
+		float shape[4];
+	};
+	// Direct lighting and primary hits are shared scratch, reusable only for the last completed grid.
+	VoxelParams previous_params = {};
+	LocalVector<VoxelLight> previous_lights;
+	Transform3D previous_camera;
+	bool hits_valid = false;
+	bool capture_reusable = false;
+	bool incremental_pending = false;
+	bool incremental_capture = false;
+	Vector3i dirty_bmin, dirty_bmax;
+	AABB dirty_aabb;
+	bool has_prev_dynamic_aabb = false;
+	AABB prev_dynamic_aabb;
 
 	GiVoxelBoundaryShaderRD boundary_shader;
 	RID boundary_version, boundary_pipeline, boundary_radiance;
@@ -61,7 +92,7 @@ class WorldVoxelGI {
 	// Geometry, its transform, and all four diffuse path lengths are published together.
 	struct Volume {
 		RID geometry, params, probes;
-		RID clear_set, light_set, trace_set, gather_set, reflect_set;
+		RID clear_set, light_set, trace_set, gather_set, bounce_gather_set, reflect_set;
 		AABB bounds;
 		RID reflection_atlas;
 		uint32_t region_layers = 0;
@@ -83,7 +114,7 @@ class WorldVoxelGI {
 	int pending_bounce = 0;
 	uint64_t last_step_frame = UINT64_MAX;
 	void allocate_volume(Volume &r_volume);
-	RID lights, lit_faces, incident, ray_hits, sampler, framebuffer, raster_target;
+	RID lights, lit_faces, bounce_faces, direct_radiance, incident, ray_hits, sampler, framebuffer, raster_target;
 	uint32_t light_capacity = 0;
 	ObjectID owner;
 	RID scenario, environment;
@@ -106,7 +137,9 @@ public:
 	void update_boundary(RID p_camera, RID p_sky, RID p_next_sky);
 	void free();
 	AABB request_region(ObjectID p_owner, RID p_scenario, RID p_environment, uint32_t p_layers, const Vector3 &p_camera, uint64_t p_frame, int p_rays, uint32_t p_refresh_frames, bool p_reflections);
-	void begin_capture(const RenderDataRD *p_data, const Vector3 &p_sun_direction, const Color &p_sun_power, uint32_t p_sun_mask, bool p_physical_units);
+	void begin_capture(const RenderDataRD *p_data, const Vector3 &p_sun_direction, const Color &p_sun_power, uint32_t p_sun_mask, bool p_physical_units, bool p_reusable, bool p_has_dynamic_aabb = false, const AABB &p_dynamic_aabb = AABB());
+	bool is_incremental_capture() const { return incremental_capture; }
+	const AABB &get_dirty_aabb() const { return dirty_aabb; }
 	void integrate(uint64_t p_frame);
 	RID get_framebuffer() const { return framebuffer; }
 	RID get_geometry(bool p_capture = false) const { return volumes[p_capture ? building : published].geometry; }

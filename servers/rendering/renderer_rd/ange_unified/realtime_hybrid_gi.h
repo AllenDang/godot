@@ -156,13 +156,10 @@ private:
 	Ref<ProbeComparison> comparison;
 	uint32_t steady_frames = 0;
 	uint64_t probe_rsm_generation = 0;
-	uint64_t probe_gi_epoch = 0;
 	Vector3 probe_sun_dir;
 	Color probe_sun_color;
 	Color probe_sky_top;
 	Color probe_sky_ground;
-	int probe_rays = 0;
-	bool probe_reflections = false;
 	bool probe_rsm_valid = false;
 
 	enum ScreenVariant {

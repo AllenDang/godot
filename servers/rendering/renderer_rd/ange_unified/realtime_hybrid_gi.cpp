@@ -478,7 +478,7 @@ void RealtimeHybridGI::update_world_and_screen_probes(
 		r_ubo.gi_cascade_scroll_offset[c][2] = 0.0f;
 		r_ubo.gi_cascade_scroll_offset[c][3] = step;
 
-		origins_unchanged = origins_unchanged && prev_cascade_origins[c] == min_corner;
+		origins_unchanged = origins_unchanged && (c == 0 || prev_cascade_origins[c] == min_corner);
 		prev_cascade_origins[c] = min_corner;
 	}
 	// Default screen GI dimensions matching fallback_white_2d (2x2); overwritten below when active.
@@ -546,11 +546,10 @@ void RealtimeHybridGI::update_world_and_screen_probes(
 
 		// Only cascade 0 samples the previous frame, its exposure and jittered
 		// matrices. Always update it, even if the same input RIDs are reused.
-		const uint64_t gi_epoch = RendererUtilities::get_gi_scene_mutation_epoch();
+		// Far cascades feed back only their own L0. RSM generation covers both matrices and textures.
 		const bool steady = !sun_jumped && origins_unchanged && probe_rsm_generation == rsm_generation &&
-				probe_rsm_valid == rsm_valid && probe_gi_epoch == gi_epoch && probe_sun_dir == p_sun_dir &&
-				probe_sun_color == p_sun_illuminance && probe_sky_top == p_sky_zenith && probe_sky_ground == p_sky_ground &&
-				probe_rays == p_quality.world_rays && probe_reflections == p_world_reflections;
+				probe_rsm_valid == rsm_valid && probe_sun_dir == p_sun_dir &&
+				probe_sun_color == p_sun_illuminance && probe_sky_top == p_sky_zenith && probe_sky_ground == p_sky_ground;
 		if (!steady) {
 			// A pending readback owns its own reference and cannot re-enable
 			// skipping after any input changes or after destruction.
@@ -558,16 +557,13 @@ void RealtimeHybridGI::update_world_and_screen_probes(
 			steady_frames = 0;
 			probe_rsm_generation = rsm_generation;
 			probe_rsm_valid = rsm_valid;
-			probe_gi_epoch = gi_epoch;
 			probe_sun_dir = p_sun_dir;
 			probe_sun_color = p_sun_illuminance;
 			probe_sky_top = p_sky_zenith;
 			probe_sky_ground = p_sky_ground;
-			probe_rays = p_quality.world_rays;
-			probe_reflections = p_world_reflections;
 		} else if (comparison.is_null() || !comparison->equal) {
 			steady_frames++;
-			check_convergence = steady_frames % 64u == 0u;
+			check_convergence = steady_frames >= 16u && steady_frames % 16u == 0u;
 		}
 		// Identical L0 pings are a fixed point for this deterministic update.
 		// L1 is derived from L0 and has no feedback or separate ping.
@@ -880,7 +876,12 @@ void RealtimeHybridGI::update_world_and_screen_probes(
 	flush_world_probes();
 	RENDER_TIMESTAMP("Unified: GI HiZ Pyramid");
 	// Fuse pairs of mip reductions in 16x16 (17x17 odd-tail-safe) LDS passes.
+	RD::ComputeListID pyramid_list = rd->compute_list_begin();
 	for (int32_t level = 0; level < levels;) {
+		if (level > 0) {
+			// RD starts a new graph command for the image-to-sampler transition.
+			rd->compute_list_add_barrier(pyramid_list);
+		}
 		const RID z = rc.depth_mip[dst][level];
 		const Size2i extent = rc.mip_extents[level];
 		bool can_fuse = false;
@@ -924,14 +925,12 @@ void RealtimeHybridGI::update_world_and_screen_probes(
 			if (radiance) {
 				src_color = rc.radiance_mip[level + 1];
 			}
-			RD::ComputeListID cl = rd->compute_list_begin();
-			rd->compute_list_bind_compute_pipeline(cl, pyramid_pipeline[pyramid_fused_mode]);
-			rd->compute_list_bind_uniform_set(cl, set, 0);
+			rd->compute_list_bind_compute_pipeline(pyramid_list, pyramid_pipeline[pyramid_fused_mode]);
+			rd->compute_list_bind_uniform_set(pyramid_list, set, 0);
 			const Size2i prev_src_sz = (level == 0) ? p_rb->get_prev_effective_internal_size() : Size2i();
 			const int32_t push[4] = { level, prev_src_sz.x, prev_src_sz.y, 0 };
-			rd->compute_list_set_push_constant(cl, push, sizeof(push));
-			rd->compute_list_dispatch(cl, uint32_t((extent_next.x + 7) / 8), uint32_t((extent_next.y + 7) / 8), 1u);
-			rd->compute_list_end();
+			rd->compute_list_set_push_constant(pyramid_list, push, sizeof(push));
+			rd->compute_list_dispatch(pyramid_list, uint32_t((extent_next.x + 7) / 8), uint32_t((extent_next.y + 7) / 8), 1u);
 			src_z = z1;
 			level += 2;
 		} else {
@@ -967,18 +966,17 @@ void RealtimeHybridGI::update_world_and_screen_probes(
 			if (radiance) {
 				src_color = rc.radiance_mip[level];
 			}
-			RD::ComputeListID cl = rd->compute_list_begin();
-			rd->compute_list_bind_compute_pipeline(cl, pyramid_pipeline[pyramid_mode]);
-			rd->compute_list_bind_uniform_set(cl, set, 0);
+			rd->compute_list_bind_compute_pipeline(pyramid_list, pyramid_pipeline[pyramid_mode]);
+			rd->compute_list_bind_uniform_set(pyramid_list, set, 0);
 			const Size2i prev_src_sz = (level == 0) ? p_rb->get_prev_effective_internal_size() : Size2i();
 			const int32_t push[4] = { level, prev_src_sz.x, prev_src_sz.y, 0 };
-			rd->compute_list_set_push_constant(cl, push, sizeof(push));
-			rd->compute_list_dispatch_threads(cl, extent.x, extent.y, 1);
-			rd->compute_list_end();
+			rd->compute_list_set_push_constant(pyramid_list, push, sizeof(push));
+			rd->compute_list_dispatch_threads(pyramid_list, extent.x, extent.y, 1);
 			src_z = z;
 			level += 1;
 		}
 	}
+	rd->compute_list_end();
 	r_screen.linear_depth = rc.depth_mip[dst][0];
 	r_screen.radiance = radiance ? rc.radiance_tex : RID();
 	if (!screen_trace) {

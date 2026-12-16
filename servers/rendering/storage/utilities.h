@@ -32,6 +32,7 @@
 
 #include "core/math/aabb.h"
 #include "core/math/vector2i.h"
+#include "core/math/vector3i.h"
 #include "core/string/ustring.h"
 #include "core/templates/hash_map.h"
 #include "core/templates/hash_set.h"
@@ -222,18 +223,39 @@ public:
 	static inline RID voxel_scenario;
 	static inline AABB voxel_bounds;
 
+	static inline std::atomic<bool> voxel_all_dirty{ true };
+	static inline std::atomic<uint32_t> voxel_dirty_bricks[64]{};
 	static inline std::atomic<uint64_t> voxel_mutation_epoch{ 1u };
 	_FORCE_INLINE_ static uint64_t get_voxel_mutation_epoch() {
-		return voxel_mutation_epoch.load(std::memory_order_relaxed);
+		return voxel_mutation_epoch.load(std::memory_order_acquire);
 	}
 	_FORCE_INLINE_ static void bump_voxel_mutation_epoch() {
-		voxel_mutation_epoch.fetch_add(1u, std::memory_order_relaxed);
+		voxel_all_dirty.store(true, std::memory_order_release);
+		voxel_mutation_epoch.fetch_add(1u, std::memory_order_release);
 	}
 
-	static inline std::atomic<uint64_t> gi_scene_mutation_epoch{ 1u };
-	_FORCE_INLINE_ static uint64_t get_gi_scene_mutation_epoch() {
-		return gi_scene_mutation_epoch.load(std::memory_order_relaxed);
+	// Two metres per 4^3 brick, x fastest. Allow one voxel for rasterization
+	// and the solid-side offset applied by MODE_VOXEL_CAPTURE.
+	static constexpr real_t VOXEL_CAPTURE_MARGIN = 0.5;
+	static void bump_voxel_dirty_aabb(const AABB &p_old, const AABB &p_next) {
+		for (const AABB &box : { p_old, p_next }) {
+			const AABB padded = box.grow(VOXEL_CAPTURE_MARGIN);
+			if (!voxel_bounds.intersects_inclusive(padded)) {
+				continue;
+			}
+			const Vector3 limit(15, 7, 15);
+			const Vector3i lo = ((padded.position - voxel_bounds.position) * 0.5).clamp(Vector3(), limit).floor();
+			const Vector3i hi = ((padded.get_end() - voxel_bounds.position) * 0.5).clamp(Vector3(), limit).floor();
+			const uint32_t row = ((1u << (hi.x - lo.x + 1)) - 1u) << lo.x;
+			for (int z = lo.z; z <= hi.z; z++) {
+				for (int y = lo.y; y <= hi.y; y++) {
+					voxel_dirty_bricks[z * 4 + y / 2].fetch_or(row << ((y & 1) * 16), std::memory_order_relaxed);
+				}
+			}
+		}
+		voxel_mutation_epoch.fetch_add(1u, std::memory_order_release);
 	}
+
 	_FORCE_INLINE_ static void bump_gi_scene_mutation_epoch(bool p_affects_rsm = true, bool p_affects_voxel = true) {
 		// Shared mesh, material and texture mutations invalidate both captures.
 		if (p_affects_rsm) {
@@ -242,6 +264,5 @@ public:
 		if (p_affects_voxel) {
 			bump_voxel_mutation_epoch();
 		}
-		gi_scene_mutation_epoch.fetch_add(1u, std::memory_order_relaxed);
 	}
 };

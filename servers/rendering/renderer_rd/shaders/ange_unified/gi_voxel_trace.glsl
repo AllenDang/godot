@@ -31,12 +31,12 @@ pc;
 const uint ESCAPE = 0xffffffffu;
 const uint BACKFACE = 0xfffffffeu;
 
-shared uint s_aabb[6];
+shared uint s_aabb[7];
 
 void main() {
 	uint lid = gl_LocalInvocationIndex;
 	s_bricks[lid] = voxels.words[VOXEL_BRICKS + lid];
-	if (lid < 6u) {
+	if (lid < 7u) {
 		s_aabb[lid] = voxels.words[VOXEL_BRICK_AABB + lid];
 	}
 	barrier();
@@ -61,6 +61,11 @@ void main() {
 
 	vec3 ray_start = origin + 0.001 * dir;
 	float max_t = 160.0;
+	// Changing the occupied AABB can change the rounded start of the DDA
+	// even for a ray that misses the edited bricks. Retrace all rays then.
+	if (voxel_params.dirty_bmin.w != 0u && s_aabb[6] == 0u && !voxel_ray_hits_dirty(ray_start, dir, max_t, 0.1)) {
+		return;
+	}
 	uint hit = ESCAPE;
 	bool do_trace = s_aabb[3] != 0u;
 
