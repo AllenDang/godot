@@ -929,6 +929,8 @@ void RenderAngeUnified::_populate_render_pass_uniforms(LocalVector<RD::Uniform> 
 				? light_storage->directional_shadow_get_texture()
 				: texture_storage->texture_rd_get_default(RendererRD::TextureStorage::DEFAULT_RD_TEXTURE_DEPTH);
 		r_uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_TEXTURE, 5, dsh_tex));
+		const RID minmax = p_use_directional_shadow_atlas && shadow_minmax.valid ? shadow_minmax.texture : texture_storage->texture_rd_get_default(RendererRD::TextureStorage::DEFAULT_RD_TEXTURE_BLACK);
+		r_uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_TEXTURE, 45, minmax));
 	}
 
 	{
@@ -1111,6 +1113,7 @@ void RenderAngeUnified::_build_base_render_pass_uset_key(RenderPassUsetKey &r_ke
 	r_key.dsh_tex = (p_use_directional_shadow_atlas && light_storage->directional_shadow_get_texture().is_valid())
 			? light_storage->directional_shadow_get_texture()
 			: def_depth;
+	r_key.dsh_minmax = p_use_directional_shadow_atlas && shadow_minmax.valid ? shadow_minmax.texture : def_2d_black;
 
 	const RID def_lm = texture_storage->texture_rd_get_default(RendererRD::TextureStorage::DEFAULT_RD_TEXTURE_2D_ARRAY_WHITE);
 	const uint32_t lm_count = p_render_data ? (uint32_t)p_render_data->lightmaps->size() : 0u;
@@ -1263,6 +1266,7 @@ RID RenderAngeUnified::_resolve_cached_render_pass_uset(const RenderPassUsetKey 
 		rp_uniform_template.push_back(RD::Uniform(RD::UNIFORM_TYPE_TEXTURE, 42, p_key.screen_rad));
 		rp_uniform_template.push_back(RD::Uniform(RD::UNIFORM_TYPE_TEXTURE, 43, p_key.pre_exposure));
 		rp_uniform_template.push_back(RD::Uniform(RD::UNIFORM_TYPE_TEXTURE, 44, p_key.normal_roughness));
+		rp_uniform_template.push_back(RD::Uniform(RD::UNIFORM_TYPE_TEXTURE, 45, p_key.dsh_minmax));
 		rp_uniform_template_initialized = true;
 	} else {
 		uint32_t idx = 0;
@@ -1314,6 +1318,7 @@ RID RenderAngeUnified::_resolve_cached_render_pass_uset(const RenderPassUsetKey 
 		rp_uniform_template[idx++] = RD::Uniform(RD::UNIFORM_TYPE_TEXTURE, 42, p_key.screen_rad);
 		rp_uniform_template[idx++] = RD::Uniform(RD::UNIFORM_TYPE_TEXTURE, 43, p_key.pre_exposure);
 		rp_uniform_template[idx++] = RD::Uniform(RD::UNIFORM_TYPE_TEXTURE, 44, p_key.normal_roughness);
+		rp_uniform_template[idx++] = RD::Uniform(RD::UNIFORM_TYPE_TEXTURE, 45, p_key.dsh_minmax);
 	}
 
 	RID uset = UniformSetCacheRD::get_singleton()->get_cache_vec(p_key.shader_rd, RENDER_PASS_UNIFORM_SET, rp_uniform_template);
@@ -1617,7 +1622,68 @@ uint32_t RenderAngeUnified::_prepare_directional_shadow_cache(const RenderDataRD
 	return hits;
 }
 
-void RenderAngeUnified::_render_scene_shadows(RenderDataRD *p_render_data, RID p_primary_sun, const Vector3 &p_sun_direction) {
+void RenderAngeUnified::_update_shadow_minmax(bool p_needed, bool p_draw_directional) {
+	auto *lights = RendererRD::LightStorage::get_singleton();
+	RD *rd = RD::get_singleton();
+	const RID atlas = lights->directional_shadow_get_texture();
+	const int size = lights->directional_shadow_get_size();
+	auto &mm = shadow_minmax;
+	if (mm.atlas != atlas || mm.size != size) {
+		if (mm.texture.is_valid()) {
+			// Freeing the parent also releases its four views and their uniform set.
+			rd->free_rid(mm.texture);
+			mm.texture = RID();
+		}
+		mm.atlas = atlas;
+		mm.size = size;
+		mm.valid = false;
+	}
+	// An exported atlas can have writers outside the directional shadow passes.
+	const bool exposed = lights->directional_shadow_is_exposed();
+	if (p_draw_directional || exposed) {
+		mm.valid = false;
+	}
+	if (!p_needed || mm.valid || exposed || atlas.is_null() || size < 64 || size % 32 != 0) {
+		return;
+	}
+
+	if (mm.texture.is_null()) {
+		RD::TextureFormat format;
+		format.format = RD::DATA_FORMAT_R32G32_SFLOAT;
+		format.width = format.height = size / 4;
+		format.mipmaps = 4;
+		format.usage_bits = RD::TEXTURE_USAGE_SAMPLING_BIT | RD::TEXTURE_USAGE_STORAGE_BIT;
+		format.is_discardable = false;
+		if (!rd->texture_is_format_supported_for_usage(format.format, format.usage_bits)) {
+			return;
+		}
+		if (mm.version.is_null()) {
+			mm.shader.initialize(Vector<String>{ "" });
+			mm.version = mm.shader.version_create();
+			mm.pipeline = rd->compute_pipeline_create(mm.shader.version_get_shader(mm.version, 0));
+		}
+		ERR_FAIL_COND(mm.pipeline.is_null());
+		mm.texture = rd->texture_create(format, RD::TextureView());
+		ERR_FAIL_COND(mm.texture.is_null());
+		const RID sampler = RendererRD::MaterialStorage::get_singleton()->sampler_rd_get_default(RSE::CANVAS_ITEM_TEXTURE_FILTER_NEAREST, RSE::CANVAS_ITEM_TEXTURE_REPEAT_DISABLED);
+		Vector<RD::Uniform> uniforms;
+		uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 0, Vector<RID>({ sampler, atlas })));
+		for (uint32_t mip = 0; mip < format.mipmaps; mip++) {
+			const RID view = rd->texture_create_shared_from_slice(RD::TextureView(), mm.texture, 0, mip);
+			uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_IMAGE, mip + 1, view));
+		}
+		mm.uniform_set = rd->uniform_set_create(uniforms, mm.shader.version_get_shader(mm.version, 0), 0);
+	}
+	ERR_FAIL_COND(!rd->uniform_set_is_valid(mm.uniform_set));
+	RD::ComputeListID cl = rd->compute_list_begin();
+	rd->compute_list_bind_compute_pipeline(cl, mm.pipeline);
+	rd->compute_list_bind_uniform_set(cl, mm.uniform_set, 0);
+	rd->compute_list_dispatch(cl, size / 32, size / 32, 1);
+	rd->compute_list_end();
+	mm.valid = true;
+}
+
+void RenderAngeUnified::_render_scene_shadows(RenderDataRD *p_render_data, RID p_primary_sun, const Vector3 &p_sun_direction, bool p_tile_pcss) {
 	auto *light_storage = RendererRD::LightStorage::get_singleton();
 	const Transform3D &cam_xform = p_render_data->scene_data->cam_transform;
 	// 3. Partition & Render Frustum-Fitted D32_SFLOAT Directional PSSM Cascades + Local Shadows + 128x128 RSM:
@@ -1750,6 +1816,7 @@ void RenderAngeUnified::_render_scene_shadows(RenderDataRD *p_render_data, RID p
 			hybrid_gi.mark_rsm_rendered(cam_xform.origin, p_sun_direction, rsm_proj, rsm_xform);
 		}
 	}
+	_update_shadow_minmax(p_tile_pcss && !p_render_data->directional_shadows.is_empty(), draw_directional);
 }
 
 RenderAngeUnified::TileLightFeatures RenderAngeUnified::_build_unified_lighting_and_shadows(RenderDataRD *p_render_data, Ref<RenderBufferDataAngeUnified> p_rb_data, bool p_is_reflection_probe, const Color &p_default_bg_color, const Color &p_flat_reflection) {
@@ -2019,7 +2086,8 @@ RenderAngeUnified::TileLightFeatures RenderAngeUnified::_build_unified_lighting_
 	active_ubo_cpu.capsule_and_zbin_counts[0] = capsule_count;
 
 	RENDER_TIMESTAMP("Unified: Shadow Maps");
-	_render_scene_shadows(p_render_data, quality.world_bounce ? primary_sun_instance : RID(), sun_dir_to_light);
+	const bool tile_pcss = lights.has_directional_shadows && p_render_data->directional_light_soft_shadows && rb->get_msaa_3d() == RSE::VIEWPORT_MSAA_DISABLED;
+	_render_scene_shadows(p_render_data, quality.world_bounce ? primary_sun_instance : RID(), sun_dir_to_light, tile_pcss);
 	RENDER_TIMESTAMP("Unified: GI Setup");
 
 	if (p_render_data->render_sdfgi_region_count > 0) {
@@ -2625,6 +2693,9 @@ void RenderAngeUnified::_render_scene(RenderDataRD *p_render_data, const Color &
 		key.shader_rd = p_shader_rd;
 		key.inst_buf = scene_state.instance_buffer[p_list]._get(0u);
 		key.dsh_tex = p_use_dir_shadow ? main_rp_dsh_tex : main_rp_def_depth;
+		if (!p_use_dir_shadow) {
+			key.dsh_minmax = texture_storage->texture_rd_get_default(RendererRD::TextureStorage::DEFAULT_RD_TEXTURE_BLACK);
+		}
 		uint32_t bh = hash_murmur3_one_64(p_shader_rd.get_id());
 		bh = hash_murmur3_one_32((uint32_t(p_list) << 8) | (p_use_dir_shadow ? 0x80u : 0u), bh);
 		bh = hash_murmur3_one_64(key.scene_ubo.get_id(), bh);
@@ -2762,9 +2833,7 @@ void RenderAngeUnified::_render_scene(RenderDataRD *p_render_data, const Color &
 		}
 		const RID depth_ping = rb_data->get_depth_ping(rb_data->curr_depth_ping);
 		const bool discard_gbuf_depth = !hw_depth_input && (discard_tile_depth || discard_replaced_depth);
-		if (preserve_main_depth) {
-			RD::get_singleton()->texture_set_discardable(depth_ping, false);
-		} else if (discard_gbuf_depth) {
+		if (discard_gbuf_depth) {
 			RD::get_singleton()->texture_set_discardable(depth_ping, true);
 		}
 		RD::DrawListID draw_list = RD::get_singleton()->draw_list_begin(main_fb, clear_flags, clears, 0.0f, 0, p_render_data->render_region, RDD::BreadcrumbMarker::OPAQUE_PASS);
@@ -2840,6 +2909,9 @@ void RenderAngeUnified::_render_scene(RenderDataRD *p_render_data, const Color &
 			}
 			if (tile_lights.has_directional_shadows) {
 				tkey.view_features |= TILE_DIRECTIONAL_SHADOWS;
+				if (tile_spec.use_directional_soft_shadows && shadow_minmax.valid) {
+					tkey.view_features |= TILE_DIR_SHADOW_MINMAX;
+				}
 			}
 			if (tile_lights.has_light_size) {
 				tkey.view_features |= TILE_DIRECTIONAL_LIGHT_SIZE;
@@ -3015,7 +3087,8 @@ void RenderAngeUnified::_render_scene(RenderDataRD *p_render_data, const Color &
 			RD::get_singleton()->draw_list_end();
 		}
 		if (preserve_main_depth) {
-			RD::get_singleton()->texture_set_discardable(depth_ping, true);
+			// History samples depth only. RDG still promotes stencil for later attachment loads.
+			RD::get_singleton()->texture_preserve_depth(depth_ping);
 		} else if (discard_gbuf_depth) {
 			RD::get_singleton()->texture_set_discardable(depth_ping, false);
 		}
@@ -4869,6 +4942,19 @@ bool RenderAngeUnified::GeometryInstanceAngeUnified::may_contribute_to_rsm() con
 	return false;
 }
 
+bool RenderAngeUnified::GeometryInstanceAngeUnified::may_contribute_to_voxel() const {
+	if (dirty_list_element.in_list()) {
+		return true;
+	}
+	// PASS_MODE_VOXEL also captures unshaded opaque surfaces.
+	for (const GeometryInstanceSurfaceDataCache *surf = surface_caches; surf; surf = surf->next) {
+		if (surf->flags & GeometryInstanceSurfaceDataCache::FLAG_PASS_OPAQUE) {
+			return true;
+		}
+	}
+	return false;
+}
+
 void RenderAngeUnified::GeometryInstanceAngeUnified::_mark_dirty() {
 	shadow_revision++;
 	if (dirty_list_element.in_list()) {
@@ -5706,6 +5792,16 @@ RenderAngeUnified::~RenderAngeUnified() {
 		}
 	}
 	tile_lighting_pipelines.clear();
+
+	if (shadow_minmax.texture.is_valid()) {
+		rd->free_rid(shadow_minmax.texture);
+	}
+	if (shadow_minmax.version.is_valid()) {
+		if (shadow_minmax.pipeline.is_valid()) {
+			rd->free_rid(shadow_minmax.pipeline);
+		}
+		shadow_minmax.shader.version_free(shadow_minmax.version);
+	}
 
 	if (sdsm_version.is_valid()) {
 		rd->free_rid(sdsm_pipeline);

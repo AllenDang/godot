@@ -102,14 +102,7 @@ class WorldVoxelGI {
 public:
 	void initialize(bool p_array_sky);
 	bool wants_reflections(int p_requested) const { return p_requested < 0 ? default_reflections : p_requested != 0; }
-	void invalidate_for(ObjectID p_owner) {
-		if (owner == p_owner) {
-			valid = false;
-			next_group_z = -1;
-			pending_bounce = 0;
-			capture_defer_pending = false;
-		}
-	}
+	void invalidate_for(ObjectID p_owner);
 	void update_boundary(RID p_camera, RID p_sky, RID p_next_sky);
 	void free();
 	AABB request_region(ObjectID p_owner, RID p_scenario, RID p_environment, uint32_t p_layers, const Vector3 &p_camera, uint64_t p_frame, int p_rays, uint32_t p_refresh_frames, bool p_reflections);

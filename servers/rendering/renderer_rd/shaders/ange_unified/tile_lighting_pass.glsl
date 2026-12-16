@@ -978,6 +978,12 @@ void main() {
 							}
 							if (sc_tile_area_shadows() && (flags & ANGE_GBUF_FLAG_SHADOWS_DISABLED) == 0u && area_lights.data[idx].shadow_opacity > 0.001) {
 								att_ltc *= ange_area_shadow(idx, vertex, geo_N);
+								// Even tiny positive weights can contribute with HDR radiance.
+								if (att_ltc == 0.0) {
+									// Preserve the LTC accumulator clamp on earlier lights.
+									direct_specular_light = min(direct_specular_light, hvec3(65000.0));
+									continue;
+								}
 							}
 							vec3 pts[4];
 							vec3 hw = aw * 0.5;

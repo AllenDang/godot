@@ -1654,6 +1654,8 @@ void TextureStorage::_texture_2d_update(RID p_texture, const Ref<Image> &p_image
 
 void TextureStorage::texture_2d_update(RID p_texture, const Ref<Image> &p_image, int p_layer) {
 	_texture_2d_update(p_texture, p_image, p_layer, false);
+	// used_by_3d_material misses direct atlas inputs (decals, projectors and
+	// area lights) and their proxies. Keep GI conservative on updates and replacements.
 	if (Texture *tex = texture_owner.get_or_null(p_texture); tex && !tex->is_render_target && tex->canvas_texture == nullptr) {
 		RendererUtilities::bump_gi_scene_mutation_epoch();
 	}
@@ -2104,6 +2106,7 @@ void TextureStorage::texture_replace(RID p_texture, RID p_by_texture) {
 
 	decal_atlas_mark_dirty_on_texture(p_texture);
 	area_light_atlas_mark_dirty_on_texture(p_texture);
+	// As in texture_2d_update, atlas users can bypass material texture binding.
 	if (tex->canvas_texture == nullptr) {
 		RendererUtilities::bump_gi_scene_mutation_epoch();
 	}

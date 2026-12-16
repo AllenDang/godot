@@ -43,6 +43,7 @@ public:
 
 	virtual void _mark_dirty() = 0;
 	virtual bool may_contribute_to_rsm() const { return true; }
+	virtual bool may_contribute_to_voxel() const { return true; }
 
 	virtual void set_skeleton(RID p_skeleton) = 0;
 	virtual void set_material_override(RID p_override) = 0;

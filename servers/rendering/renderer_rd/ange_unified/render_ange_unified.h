@@ -42,6 +42,7 @@
 #include "servers/rendering/renderer_rd/environment/mobile_fog.h"
 #include "servers/rendering/renderer_rd/renderer_scene_render_rd.h"
 #include "servers/rendering/renderer_rd/shaders/ange_unified/sdsm_reduce.glsl.gen.h"
+#include "servers/rendering/renderer_rd/shaders/ange_unified/shadow_minmax.glsl.gen.h"
 #include "servers/rendering/renderer_rd/shaders/ange_unified/tile_lighting_pass.glsl.gen.h"
 
 #define RB_SCOPE_ANGE_UNIFIED SNAME("ange_unified")
@@ -107,6 +108,7 @@ private:
 		TILE_OMNI_SHADOWS = 1u << 19,
 		TILE_SPOT_SHADOWS = 1u << 20,
 		TILE_CHECK_RECEIVER_MASK = 1u << 21,
+		TILE_DIR_SHADOW_MINMAX = 1u << 22,
 	};
 
 	struct TileLightFeatures {
@@ -392,8 +394,20 @@ private:
 		}
 	} directional_cache;
 
+	struct ShadowMinmax {
+		ShadowMinmaxShaderRD shader;
+		RID version;
+		RID pipeline;
+		RID atlas;
+		int size = 0;
+		RID texture;
+		RID uniform_set;
+		bool valid = false;
+	} shadow_minmax;
+
+	void _update_shadow_minmax(bool p_needed, bool p_draw_directional);
 	uint32_t _prepare_directional_shadow_cache(const RenderDataRD *p_render_data, bool p_far_leaf_cutout);
-	void _render_scene_shadows(RenderDataRD *p_render_data, RID p_primary_sun, const Vector3 &p_sun_direction);
+	void _render_scene_shadows(RenderDataRD *p_render_data, RID p_primary_sun, const Vector3 &p_sun_direction, bool p_tile_pcss = false);
 	TileLightFeatures _build_unified_lighting_and_shadows(RenderDataRD *p_render_data, Ref<RenderBufferDataAngeUnified> p_rb_data, bool p_is_reflection_probe, const Color &p_default_bg_color, const Color &p_flat_reflection);
 	RID _get_tile_lighting_shader(uint32_t p_variant);
 	RID _get_tile_lighting_pipeline(const TilePipelineKey &p_key, RID p_shader_rid);
@@ -412,6 +426,7 @@ private:
 		RID ref_tex;
 		RID sh_tex;
 		RID dsh_tex;
+		RID dsh_minmax;
 		RID lightmaps[MAX_LIGHTMAPS * 2];
 		RID dtex;
 		RID normal_roughness;
@@ -881,6 +896,7 @@ protected:
 
 		virtual void _mark_dirty() override;
 		virtual bool may_contribute_to_rsm() const override;
+		virtual bool may_contribute_to_voxel() const override;
 
 		virtual void set_transform(const Transform3D &p_transform, const AABB &p_aabb, const AABB &p_transformed_aabb) override;
 		virtual void set_use_lightmap(RID p_lightmap_instance, const Rect2 &p_lightmap_uv_scale, int p_lightmap_slice_index) override;

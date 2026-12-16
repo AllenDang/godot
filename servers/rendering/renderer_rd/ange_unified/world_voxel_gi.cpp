@@ -166,7 +166,19 @@ void WorldVoxelGI::set_probe_rays(uint32_t p_rays) {
 	valid = false;
 }
 
+void WorldVoxelGI::invalidate_for(ObjectID p_owner) {
+	if (owner == p_owner) {
+		valid = false;
+		next_group_z = -1;
+		pending_bounce = 0;
+		capture_defer_pending = false;
+		RendererUtilities::voxel_scenario = RID();
+		RendererUtilities::voxel_bounds = AABB();
+	}
+}
+
 void WorldVoxelGI::free() {
+	invalidate_for(owner);
 	RD *rd = RD::get_singleton();
 	for (Volume &volume : volumes) {
 		volume.clear_set = RID();
@@ -211,7 +223,7 @@ AABB WorldVoxelGI::request_region(ObjectID p_owner, RID p_scenario, RID p_enviro
 	// When p_refresh_frames >= 6, amortize across the full double-buffered window:
 	// Frame 0 = voxel capture + sky boundary only; middle frames = light + Z-slab trace/probe;
 	// final 3 frames = 1 bounce per frame (publishing on bounce 3). Immediate builds stay 1-frame.
-	const uint64_t gi_epoch = RendererUtilities::get_gi_scene_mutation_epoch();
+	const uint64_t gi_epoch = RendererUtilities::get_voxel_mutation_epoch();
 	const bool in_flight = next_group_z >= 0 || pending_bounce > 0;
 	if (!immediate && p_refresh_frames > 1 && in_flight) {
 		return AABB();
@@ -241,6 +253,9 @@ AABB WorldVoxelGI::request_region(ObjectID p_owner, RID p_scenario, RID p_enviro
 		valid = false;
 	}
 	volumes[building].bounds = next;
+	// Keep both grids covered while an amortized capture is in flight.
+	RendererUtilities::voxel_scenario = p_scenario;
+	RendererUtilities::voxel_bounds = valid ? next.merge(volumes[published].bounds) : next;
 	next_group_z = -1;
 	pending_bounce = 0;
 	capture_defer_pending = false;
@@ -493,6 +508,7 @@ void WorldVoxelGI::integrate(uint64_t p_frame) {
 		}
 	}
 	published = building;
+	RendererUtilities::voxel_bounds = volumes[published].bounds;
 	published_gi_epoch = building_gi_epoch;
 	valid = true;
 	next_group_z = -1;

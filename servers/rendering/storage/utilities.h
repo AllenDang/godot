@@ -217,15 +217,30 @@ public:
 		rsm_mutation_epoch.fetch_add(1u, std::memory_order_relaxed);
 	}
 
-	/* GI SCENE MUTATION EPOCH */
+	// Only scene instance setters and world-probe capture access these on the
+	// rendering server thread. Asynchronous resource updates use the epochs only.
+	static inline RID voxel_scenario;
+	static inline AABB voxel_bounds;
+
+	static inline std::atomic<uint64_t> voxel_mutation_epoch{ 1u };
+	_FORCE_INLINE_ static uint64_t get_voxel_mutation_epoch() {
+		return voxel_mutation_epoch.load(std::memory_order_relaxed);
+	}
+	_FORCE_INLINE_ static void bump_voxel_mutation_epoch() {
+		voxel_mutation_epoch.fetch_add(1u, std::memory_order_relaxed);
+	}
+
 	static inline std::atomic<uint64_t> gi_scene_mutation_epoch{ 1u };
 	_FORCE_INLINE_ static uint64_t get_gi_scene_mutation_epoch() {
 		return gi_scene_mutation_epoch.load(std::memory_order_relaxed);
 	}
-	_FORCE_INLINE_ static void bump_gi_scene_mutation_epoch(bool p_affects_rsm = true) {
+	_FORCE_INLINE_ static void bump_gi_scene_mutation_epoch(bool p_affects_rsm = true, bool p_affects_voxel = true) {
 		// Shared mesh, material and texture mutations invalidate both captures.
 		if (p_affects_rsm) {
 			bump_rsm_mutation_epoch();
+		}
+		if (p_affects_voxel) {
+			bump_voxel_mutation_epoch();
 		}
 		gi_scene_mutation_epoch.fetch_add(1u, std::memory_order_relaxed);
 	}

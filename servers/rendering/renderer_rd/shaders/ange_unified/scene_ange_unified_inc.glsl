@@ -441,6 +441,7 @@ layout(set = 1, binding = 2) uniform texture2D radiance_octmap;
 layout(set = 1, binding = 3) uniform texture2DArray reflection_atlas;
 layout(set = 1, binding = 4) uniform texture2D shadow_atlas;
 layout(set = 1, binding = 5) uniform texture2D directional_shadow_atlas;
+layout(set = 1, binding = 45) uniform texture2D directional_shadow_minmax;
 layout(set = 1, binding = 6) uniform texture2DArray lightmap_textures[MAX_LIGHTMAP_TEXTURES * 2];
 
 #ifdef USE_MULTIVIEW
@@ -528,6 +529,7 @@ const uint TILE_WORKING_ACESCG = 1u << 18;
 const uint TILE_OMNI_SHADOWS = 1u << 19;
 const uint TILE_SPOT_SHADOWS = 1u << 20;
 const uint TILE_CHECK_RECEIVER_MASK = 1u << 21;
+const uint TILE_DIR_SHADOW_MINMAX = 1u << 22;
 layout(constant_id = 4) const uint tile_view_features = 0x1FE2Fu;
 
 bool ange_lighting_disabled(uint mask) {

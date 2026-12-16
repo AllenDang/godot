@@ -116,6 +116,46 @@ float ange_sample_directional_pcss(
 	vec2 sr0 = rot[0] * search_uv;
 	vec2 sr1 = rot[1] * search_uv;
 	float depth_eps = depth + 1e-5;
+#ifdef ANGE_TILE_LIGHTING_PASS
+	if ((tile_view_features & TILE_DIR_SHADOW_MINMAX) != 0u) {
+		// Bound all blocker taps and the largest possible rotated PCF disk.
+		// Every absolute Vogel component is <= 0.946233 and blocker depth is <= 1.
+		vec2 blk_half = max(max(abs(sr0), abs(sr1)), (abs(sr0) + abs(sr1)) * 0.707107) + px_size * 0.01;
+		vec2 max_pcf_uv = min(abs(uv_scale) * (max(1.0 - depth, 0.0) * max(z_range, 0.0) * cone_radius), px_size * 5.4);
+		vec2 pcf_half = (abs(rot[0] * max_pcf_uv) + abs(rot[1] * max_pcf_uv)) * 0.96 + px_size;
+		vec2 ext = max(blk_half, pcf_half);
+		vec2 lo_uv = clamp(pos - ext, tile_min, tile_max);
+		vec2 hi_uv = clamp(pos + ext, tile_min, tile_max);
+		// The sampler selects bilinear neighbors *after* the cascade clamp.
+		ivec2 atlas_sz = textureSize(sampler2D(directional_shadow_minmax, SAMPLER_NEAREST_CLAMP), 0) * 4;
+		ivec2 lo_tx = clamp(ivec2(floor(lo_uv * vec2(atlas_sz))) - 1, ivec2(0), atlas_sz - 1);
+		ivec2 hi_tx = clamp(ivec2(floor(hi_uv * vec2(atlas_sz))) + 1, ivec2(0), atlas_sz - 1);
+		int mip = 0;
+		ivec2 lo_c = lo_tx >> 2;
+		ivec2 hi_c = hi_tx >> 2;
+		while (mip < 3 && any(greaterThan(hi_c - lo_c, ivec2(1)))) {
+			lo_c >>= 1;
+			hi_c >>= 1;
+			mip++;
+		}
+		if (all(lessThanEqual(hi_c - lo_c, ivec2(1)))) {
+			vec2 mm00 = texelFetch(sampler2D(directional_shadow_minmax, SAMPLER_NEAREST_CLAMP), lo_c, mip).rg;
+			vec2 mm10 = texelFetch(sampler2D(directional_shadow_minmax, SAMPLER_NEAREST_CLAMP), ivec2(hi_c.x, lo_c.y), mip).rg;
+			vec2 mm01 = texelFetch(sampler2D(directional_shadow_minmax, SAMPLER_NEAREST_CLAMP), ivec2(lo_c.x, hi_c.y), mip).rg;
+			vec2 mm11 = texelFetch(sampler2D(directional_shadow_minmax, SAMPLER_NEAREST_CLAMP), hi_c, mip).rg;
+			float win_min = min(min(mm00.x, mm10.x), min(mm01.x, mm11.x));
+			float win_max = max(max(mm00.y, mm10.y), max(mm01.y, mm11.y));
+			if (win_max <= depth_eps) {
+				return 1.0;
+			}
+			// All 13 taps block and every GREATER comparison fails.
+			if (win_min > depth_eps) {
+				return 0.0;
+			}
+		}
+	}
+#endif
+
 	// 13-tap blocker search issued in 4-wide texture batches (center + 3x4) with branchless masking
 	// for 4x Texture-Pipe ILP on Mali Valhall / Adreno while remaining bit-exact to scalar comparisons.
 	vec2 b_in0 = sr0 * 0.42;

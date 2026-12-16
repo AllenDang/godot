@@ -602,25 +602,41 @@ void RendererSceneCull::_instance_update_mesh_instance(Instance *p_instance) con
 	}
 }
 
-static void invalidate_instance_gi(const RendererSceneCull::Instance *p_instance, bool p_surface_change, bool p_visibility_change = false) {
+static void invalidate_instance_gi(const RendererSceneCull::Instance *p_instance, bool p_surface_change, bool p_visibility_change = false, RID p_new_scenario = RID()) {
 	if (!p_instance->visible && !p_visibility_change) {
 		return;
 	}
 	const bool geometry = (1u << p_instance->base_type) & RSE::INSTANCE_GEOMETRY_MASK;
 	bool affects_rsm = !geometry || (p_instance->skeleton.is_null() && p_instance->cast_shadows != RSE::SHADOW_CASTING_SETTING_OFF);
-	if (geometry && affects_rsm && !p_surface_change && p_instance->base_data) {
+	bool affects_voxel = true;
+	if (geometry && !p_surface_change && p_instance->base_data) {
 		const auto *geom = static_cast<const RendererSceneCull::InstanceGeometryData *>(p_instance->base_data);
-		affects_rsm = geom->geometry_instance && geom->geometry_instance->may_contribute_to_rsm();
-	}
-	// The voxel cull excludes shadow-only geometry. The directional caster
-	// list that feeds the RSM still contains it.
-	if (geometry && p_instance->cast_shadows == RSE::SHADOW_CASTING_SETTING_SHADOWS_ONLY) {
-		if (affects_rsm) {
-			RendererUtilities::bump_rsm_mutation_epoch();
+		affects_rsm = affects_rsm && geom->geometry_instance && geom->geometry_instance->may_contribute_to_rsm();
+		affects_voxel = p_instance->cast_shadows != RSE::SHADOW_CASTING_SETTING_SHADOWS_ONLY && geom->geometry_instance && geom->geometry_instance->may_contribute_to_voxel();
+
+		const RID scenario = RendererUtilities::voxel_scenario;
+		const AABB &bounds = RendererUtilities::voxel_bounds;
+		if (affects_voxel && scenario.is_valid() && bounds.has_volume() && bounds.is_finite() &&
+				!p_instance->update_aabb && p_instance->aabb.has_surface() && p_instance->transformed_aabb.has_surface()) {
+			// Scenario changes can remove a contributor or add it to the active grid.
+			affects_voxel = (p_instance->scenario && p_instance->scenario->self == scenario) || p_new_scenario == scenario;
+			if (affects_voxel && !bounds.intersects_inclusive(p_instance->transformed_aabb)) {
+				// instance_set_transform has assigned the new transform, but the
+				// cull AABB still describes the last update. Check both endpoints.
+				const AABB next = p_instance->transform.xform(p_instance->aabb);
+				affects_voxel = !next.is_finite() || bounds.intersects_inclusive(next);
+			}
 		}
+	}
+	if (!affects_rsm && !affects_voxel) {
 		return;
 	}
-	RendererUtilities::bump_gi_scene_mutation_epoch(affects_rsm);
+	// Shadow-only movement reaches the hybrid probes through the RSM generation.
+	if (!affects_voxel && p_instance->cast_shadows == RSE::SHADOW_CASTING_SETTING_SHADOWS_ONLY) {
+		RendererUtilities::bump_rsm_mutation_epoch();
+		return;
+	}
+	RendererUtilities::bump_gi_scene_mutation_epoch(affects_rsm, affects_voxel);
 }
 
 void RendererSceneCull::instance_set_base(RID p_instance, RID p_base) {
@@ -878,7 +894,7 @@ void RendererSceneCull::instance_set_scenario(RID p_instance, RID p_scenario) {
 
 	if ((instance->scenario != nullptr || p_scenario.is_valid()) &&
 			((1u << instance->base_type) & (RSE::INSTANCE_GEOMETRY_MASK | (1u << RSE::INSTANCE_LIGHT)))) {
-		invalidate_instance_gi(instance, false);
+		invalidate_instance_gi(instance, false, false, p_scenario);
 		instance->invalidate_shadow_caster();
 	}
 
