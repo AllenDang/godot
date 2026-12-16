@@ -16,4 +16,7 @@ struct HalfResAirHistory {
 	RID environment;
 	uint64_t frame = UINT64_MAX;
 	int phases = 0;
+	Rect2i fog_rect, older_fog_rect;
+	Size2i full_size;
+	RID current, even, odd, depth_even, depth_odd;
 };

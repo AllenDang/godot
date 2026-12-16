@@ -1222,6 +1222,7 @@ void LightStorage::update_light_buffers(RenderDataRD *p_render_data, const Paged
 			light_data.cos_spot_angle = MIN(Math::floor(Math::log2(MAX(MIN(texture_size.x, texture_size.y), 1.0f))), texture_storage->area_light_atlas_get_mipmaps()) - 1.0f; // max mipmaps
 		}
 
+		light_data.shadow_orthonormal = 0;
 		const bool needs_shadow =
 				p_using_shadows && (p_shadow_light_types & (1u << light->type)) &&
 				owns_shadow_atlas(p_shadow_atlas) &&
@@ -1266,6 +1267,15 @@ void LightStorage::update_light_buffers(RenderDataRD *p_render_data, const Paged
 				Transform3D proj = (inverse_transform * light_transform).inverse();
 
 				RendererRD::MaterialStorage::store_transform(proj, light_data.shadow_matrix);
+				// Test the actual shadow basis once per omni, before sharing it with
+				// the fog and surface passes. Scaled/sheared lights need the full transform.
+				const Vector3 x = proj.basis.get_column(0);
+				const Vector3 y = proj.basis.get_column(1);
+				const Vector3 z = proj.basis.get_column(2);
+				constexpr float tolerance = 1e-6f;
+				light_data.shadow_orthonormal = Math::abs(x.length_squared() - 1) <= tolerance &&
+						Math::abs(y.length_squared() - 1) <= tolerance && Math::abs(z.length_squared() - 1) <= tolerance &&
+						Math::abs(x.dot(y)) <= tolerance && Math::abs(x.dot(z)) <= tolerance && Math::abs(y.dot(z)) <= tolerance;
 
 				if (size > 0.0 && light_data.soft_shadow_scale > 0.0) {
 					// Only enable PCSS-like soft shadows if blurring is enabled.

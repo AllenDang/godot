@@ -155,7 +155,8 @@ private:
 		float specular_amount;
 		float shadow_opacity;
 
-		float pad[2];
+		uint32_t shadow_orthonormal;
+		float pad;
 		float atlas_rect[4]; // in omni, used for atlas uv, in spot, used for projector uv
 		float shadow_matrix[16];
 		float shadow_bias;
@@ -168,6 +169,7 @@ private:
 		uint32_t bake_mode;
 		float projector_rect[4];
 	};
+	static_assert(sizeof(LightData) == 224);
 
 	struct LightInstanceDepthSort {
 		float depth;
@@ -875,6 +877,10 @@ public:
 	RID get_omni_light_buffer() { return omni_light_buffer; }
 	RID get_spot_light_buffer() { return spot_light_buffer; }
 	RID get_area_light_buffer() { return area_light_buffer; }
+	float get_first_directional_split() const {
+		const DirectionalLightData &sun = directional_lights[0];
+		return sun.shadow_opacity > 0.0f ? MIN(sun.shadow_split_offsets[0], sun.shadow_split_offsets[3]) : 0.0f;
+	}
 	RID get_directional_light_buffer() { return directional_light_buffer; }
 	uint32_t get_max_directional_lights() { return max_directional_lights; }
 	uint32_t get_directional_light_blend_splits(uint32_t p_directional_light_count) const {

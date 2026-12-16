@@ -73,8 +73,9 @@ struct alignas(16) LocalFogVolumeGPU {
 	uint32_t packed_lit_inscatter_rgb;
 	uint32_t packed_albedo;
 	float noise_phase[4];
+	float world_min[4], world_max[4];
 };
-static_assert(sizeof(LocalFogVolumeGPU) == 80);
+static_assert(sizeof(LocalFogVolumeGPU) == 112);
 
 static constexpr uint32_t ANGE_MAX_LOCAL_FOG = 64;
 

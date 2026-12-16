@@ -80,7 +80,7 @@ struct HalfResAir {
 	template <typename Bind>
 	HalfResAirComposite compute(const RenderDataRD *data, HalfResAirHistory &history, RID depth, RID framebuffer,
 			float multiplier, uint64_t frame, StringName scope, const char *begin_label, const char *end_label,
-			Vector2 wind, Vector4 spectral, float ap_ready, int quality, const void *push, uint32_t push_bytes, Bind bind, int march_variant = 0) {
+			Vector2 wind, Vector4 spectral, float ap_ready, int quality, const void *push, uint32_t push_bytes, Bind bind, int march_variant = 0, Rect2i fog_rect = Rect2i()) {
 		auto &p = *this;
 		RD *rd = RD::get_singleton();
 		auto *cache = UniformSetCacheRD::get_singleton();
@@ -91,9 +91,9 @@ struct HalfResAir {
 			return rb->create_texture(scope, name, format, RD::TEXTURE_USAGE_STORAGE_BIT | RD::TEXTURE_USAGE_SAMPLING_BIT, RD::TEXTURE_SAMPLES_1, extent);
 		};
 		const auto color = RD::DATA_FORMAT_R16G16B16A16_SFLOAT;
-		// Fog keeps its half-size sample UVs. Native cloud history only needs
-		// scene and optical distances, since the pixel centre is implicit.
-		const auto meta = Clouds ? RD::DATA_FORMAT_R32G32_SFLOAT : RD::DATA_FORMAT_R32G32B32A32_SFLOAT;
+		// Only shafts need both an independent optical distance and an explicit UV.
+		constexpr bool local_fog = !Clouds && Scale == 2;
+		const auto meta = Scale == 4 ? RD::DATA_FORMAT_R32G32B32A32_SFLOAT : RD::DATA_FORMAT_R32G32_SFLOAT;
 		const RID current = target(SNAME("current"), color, size);
 		const RID filtered[] = { target(SNAME("even"), color, history_size), target(SNAME("odd"), color, history_size) };
 		const RID distances[] = { target(SNAME("depth_even"), meta, history_size), target(SNAME("depth_odd"), meta, history_size) };
@@ -114,6 +114,25 @@ struct HalfResAir {
 		}
 		view.drift[1] = projection.is_orthogonal() ? 1.0f : 0.0f;
 		view.drift[3] = history.environment == data->environment && history.frame + 1 == frame;
+		Rect2i dispatch_rect(Vector2i(), size);
+		if constexpr (local_fog) {
+			const Size2i full = rb->get_internal_size();
+			if (history.full_size != full || history.current != current || history.even != filtered[0] ||
+					history.odd != filtered[1] || history.depth_even != distances[0] || history.depth_odd != distances[1]) {
+				view.drift[3] = 0.0f;
+			}
+			// Current is shared, but front contains frame N-2. Initialize each parity
+			// with a full dispatch before narrowing either one. Keep whole Z-bin tiles.
+			if (view.drift[3] && history.older_fog_rect.has_area()) {
+				const Rect2i dirty = fog_rect.merge(history.fog_rect).merge(history.older_fog_rect).grow(2).intersection(Rect2i(Vector2i(), full));
+				const Vector2i start = (dirty.position / 16) * 8;
+				dispatch_rect = Rect2i(start, (dirty.get_end() + Vector2i(1, 1)) / 2 - start);
+			}
+			view.spectral[0] = full.x;
+			view.spectral[1] = full.y;
+			view.spectral[2] = dispatch_rect.position.x;
+			view.spectral[3] = dispatch_rect.position.y;
+		}
 		if (Clouds) {
 			const Vector3 forward = -camera.basis.get_column(2);
 			const Vector4 prev = history.view_projection.xform(Vector4(forward.x, forward.y, forward.z, 0));
@@ -173,11 +192,26 @@ struct HalfResAir {
 		};
 		const String ts_tag = Clouds ? String("Unified Cloud") : (Scale == 4 ? String("Unified Shaft") : String("Unified LocalFog"));
 		RENDER_TIMESTAMP(ts_tag + " March");
-		dispatch(p.march_pipes[mvar], march_set, size, push, push_bytes);
+		dispatch(p.march_pipes[mvar], march_set, dispatch_rect.size, push, push_bytes);
 		RENDER_TIMESTAMP(ts_tag + " Reproject");
-		dispatch(p.temporal_pipe, temporal_set, history_size, nullptr, 0);
+		dispatch(p.temporal_pipe, temporal_set, local_fog ? dispatch_rect.size : history_size, nullptr, 0);
 		if (profile) rd->capture_timestamp(end_label);
-		history = { projection * Projection(camera.affine_inverse()), camera.origin, wind, data->environment, frame, MIN(4, int(view.previous_eye[3]) + 1) };
+		if constexpr (local_fog) {
+			history.older_fog_rect = view.drift[3] ? history.fog_rect : Rect2i();
+			history.fog_rect = fog_rect;
+			history.full_size = rb->get_internal_size();
+			history.current = current;
+			history.even = filtered[0];
+			history.odd = filtered[1];
+			history.depth_even = distances[0];
+			history.depth_odd = distances[1];
+		}
+		history.view_projection = projection * Projection(camera.affine_inverse());
+		history.eye = camera.origin;
+		history.wind = wind;
+		history.environment = data->environment;
+		history.frame = frame;
+		history.phases = MIN(4, int(view.previous_eye[3]) + 1);
 		return { pipe, composite_set, Rect2i() };
 	}
 };

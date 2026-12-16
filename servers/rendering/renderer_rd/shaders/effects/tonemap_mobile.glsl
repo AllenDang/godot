@@ -15,7 +15,8 @@ layout(set = 0, binding = 0) uniform sampler2D source_color;
 #endif
 #endif
 layout(location = 1) flat out float v_effective_exposure;
-layout(location = 2) flat out float v_adapted_luma;
+layout(location = 2) flat out float v_night;
+layout(location = 4) flat out vec4 v_tonemap_inv;
 layout(set = 0, binding = 4) uniform sampler2D source_auto_exposure;
 layout(constant_id = 18) const bool use_auto_exposure = false;
 
@@ -26,12 +27,17 @@ void main() {
 	//gl_Position = vec4(base_arr[gl_VertexIndex], 0.0, 1.0);
 	//uv_interp = clamp(gl_Position.xy, vec2(0.0, 0.0), vec2(1.0, 1.0)) * 2.0; // saturate(x) * 2.0
 
-	v_effective_exposure = params.exposure;
-	v_adapted_luma = 1.0;
+	v_effective_exposure = params.exposure * params.luminance_multiplier;
+	float adapted_luma = 1.0;
 	if (use_auto_exposure) {
-		v_adapted_luma = max(texelFetch(source_auto_exposure, ivec2(0), 0).r, 1e-6);
-		v_effective_exposure *= params.auto_exposure_scale / v_adapted_luma;
+		adapted_luma = max(texelFetch(source_auto_exposure, ivec2(0), 0).r, 1e-6);
+		v_effective_exposure *= params.auto_exposure_scale / adapted_luma;
 	}
+	v_night = 0.32 * (1.0 - smoothstep(0.008, 0.08, adapted_luma));
+	// Unused tonemapper coefficients can be zero in other specializations.
+	v_tonemap_inv = vec4(params.tonemapper_params.x != 0.0 ? 1.0 / params.tonemapper_params.x : 0.0,
+			1.0 / params.output_max_value, params.tonemapper_params.w != 0.0 ? 1.0 / params.tonemapper_params.w : 0.0,
+			1.0 / (params.output_max_value - 0.18));
 	// Three fullscreen vertices share the visibility test across all pixels.
 	v_solar = 0.0;
 #if !defined(SUBPASS) && !defined(USE_MULTIVIEW)
@@ -119,7 +125,8 @@ layout(constant_id = 17) const bool glow_mode_mix = false;
 
 #include "tonemap_mobile_params_inc.glsl"
 layout(location = 1) flat in float v_effective_exposure;
-layout(location = 2) flat in float v_adapted_luma;
+layout(location = 2) flat in float v_night;
+layout(location = 4) flat in vec4 v_tonemap_inv;
 layout(location = 3) flat in float v_solar;
 
 vec3 lens_ghosts(vec2 uv) {
@@ -142,9 +149,8 @@ layout(location = 0) out vec4 frag_color;
 
 // Based on Reinhard's extended formula, see equation 4 in https://doi.org/cjbgrt
 vec3 tonemap_reinhard(vec3 color) {
-	float white_squared = params.tonemapper_params.x;
 	// Updated version of the Reinhard tonemapper supporting HDR rendering.
-	return color * (1.0f + color / white_squared) / (1.0f + color / params.output_max_value);
+	return color * (1.0f + color * v_tonemap_inv.x) / (1.0f + color * v_tonemap_inv.y);
 }
 
 vec3 tonemap_filmic(vec3 color) {
@@ -162,7 +168,7 @@ vec3 tonemap_filmic(vec3 color) {
 
 	vec3 color_tonemapped = ((color * (A * color + C * B) + D * E) / (color * (A * color + B) + D * F)) - E / F;
 
-	return color_tonemapped / params.tonemapper_params.x;
+	return color_tonemapped * v_tonemap_inv.x;
 }
 
 // Adapted from https://github.com/TheRealMJP/BakingLab/blob/master/BakingLab/ACES.hlsl
@@ -191,7 +197,7 @@ vec3 tonemap_aces(vec3 color) {
 	vec3 color_tonemapped = (color * (color + A) - B) / (color * (C * color + D) + E);
 	color_tonemapped *= odt_to_rgb;
 
-	return color_tonemapped / params.tonemapper_params.x;
+	return color_tonemapped * v_tonemap_inv.x;
 }
 
 // allenwp tonemapping curve; developed for use in the Godot game engine.
@@ -210,17 +216,11 @@ float allenwp_channel(float x, float awp_contrast, float awp_toe_a, float awp_sl
 
 vec3 allenwp_curve(vec3 x) {
 	// These constants must match the those in the C++ code that calculates the parameters.
-	// 18% "middle gray" is perceptually 50% of the brightness of reference white.
-	const float awp_crossover_point = 0.18;
-	// When output_max_value and/or awp_crossover_point are no longer constant,
-	// awp_shoulder_max can be calculated on the CPU and passed in as params.tonemap_e.
-	const float awp_shoulder_max = params.output_max_value - awp_crossover_point;
-
 	float awp_contrast = params.tonemapper_params.x;
 	float awp_toe_a = params.tonemapper_params.y;
 	float awp_slope = params.tonemapper_params.z;
-	float inv_w = 1.0 / params.tonemapper_params.w;
-	float inv_shoulder_max = 1.0 / awp_shoulder_max;
+	float inv_w = v_tonemap_inv.z;
+	float inv_shoulder_max = v_tonemap_inv.w;
 
 	return vec3(
 			allenwp_channel(x.r, awp_contrast, awp_toe_a, awp_slope, inv_w, inv_shoulder_max),
@@ -275,7 +275,7 @@ vec3 tonemap_agx(vec3 color) {
 	color = allenwp_curve(color);
 	float grey = dot(color, vec3(0.2627, 0.6780, 0.0593));
 	color = mix(vec3(grey), color, 1.0 + 0.075 * smoothstep(0.12, 0.45, grey) *
-			(1.0 - smoothstep(0.68, 1.0, grey / params.output_max_value)));
+			(1.0 - smoothstep(0.68, 1.0, grey * v_tonemap_inv.y)));
 
 	// Clipping to output_max_value is required to address a cyan colour that occurs
 	// with very bright inputs.
@@ -457,184 +457,50 @@ float QUALITY(float q) {
 	return (q < 5 ? 1.0 : (q > 5 ? (q < 10 ? 2.0 : (q < 11 ? 4.0 : 8.0)) : 1.5));
 }
 
-float rgb2luma(vec3 rgb) {
-	return sqrt(dot(rgb, vec3(0.299, 0.587, 0.114)));
-}
+#ifdef USE_MULTIVIEW
+#define FXAA_UV(uv) vec3(uv, ViewIndex)
+#else
+#define FXAA_UV(uv) uv
+#endif
 
-vec3 do_fxaa(vec3 color, float exposure, vec2 uv_interp) {
+vec3 do_fxaa(vec3 color, float exp_lum, vec2 uv_interp) {
 	const float EDGE_THRESHOLD_MIN = 0.0312;
 	const float EDGE_THRESHOLD_MAX = 0.125;
 	const int ITERATIONS = 12;
 	const float SUBPIXEL_QUALITY = 0.75;
+	const vec3 luma = vec3(0.299, 0.587, 0.114);
+	vec3 luma_w = luma * exp_lum;
 
-	float exp_lum = exposure * params.luminance_multiplier;
-	vec3 luma_w = vec3(0.299, 0.587, 0.114) * exp_lum;
-
-#ifdef USE_MULTIVIEW
-	float lumaUp = sqrt(dot(textureLodOffset(source_color, vec3(uv_interp, ViewIndex), 0.0, ivec2(0, 1)).xyz, luma_w));
-	float lumaDown = sqrt(dot(textureLodOffset(source_color, vec3(uv_interp, ViewIndex), 0.0, ivec2(0, -1)).xyz, luma_w));
-	float lumaLeft = sqrt(dot(textureLodOffset(source_color, vec3(uv_interp, ViewIndex), 0.0, ivec2(-1, 0)).xyz, luma_w));
-	float lumaRight = sqrt(dot(textureLodOffset(source_color, vec3(uv_interp, ViewIndex), 0.0, ivec2(1, 0)).xyz, luma_w));
-
-	float lumaCenter = rgb2luma(color);
-
-	float lumaMin = min(lumaCenter, min(min(lumaUp, lumaDown), min(lumaLeft, lumaRight)));
-	float lumaMax = max(lumaCenter, max(max(lumaUp, lumaDown), max(lumaLeft, lumaRight)));
-
-	float lumaRange = lumaMax - lumaMin;
-
-	if (lumaRange < max(EDGE_THRESHOLD_MIN, lumaMax * EDGE_THRESHOLD_MAX)) {
+	// Center color already includes exposure. Compare squared luma first,
+	// retaining the strict edge test at both threshold boundaries.
+	float c2 = max(0.0, dot(color, luma));
+	vec4 l2 = max(vec4(0.0), vec4(
+			dot(textureLodOffset(source_color, FXAA_UV(uv_interp), 0.0, ivec2(0, 1)).xyz, luma_w),
+			dot(textureLodOffset(source_color, FXAA_UV(uv_interp), 0.0, ivec2(0, -1)).xyz, luma_w),
+			dot(textureLodOffset(source_color, FXAA_UV(uv_interp), 0.0, ivec2(-1, 0)).xyz, luma_w),
+			dot(textureLodOffset(source_color, FXAA_UV(uv_interp), 0.0, ivec2(1, 0)).xyz, luma_w)));
+	float l2Min = min(c2, min(min(l2.x, l2.y), min(l2.z, l2.w)));
+	float l2Max = max(c2, max(max(l2.x, l2.y), max(l2.z, l2.w)));
+	const float crossover = EDGE_THRESHOLD_MIN / EDGE_THRESHOLD_MAX;
+	const float relative = 1.0 - EDGE_THRESHOLD_MAX;
+	if (l2Max < EDGE_THRESHOLD_MIN * EDGE_THRESHOLD_MIN) return color;
+	if (l2Max >= crossover * crossover) {
+		if (l2Min > relative * relative * l2Max) return color;
+	} else if (sqrt(l2Max) - sqrt(l2Min) < EDGE_THRESHOLD_MIN) {
 		return color;
 	}
 
-	float lumaDownLeft = sqrt(dot(textureLodOffset(source_color, vec3(uv_interp, ViewIndex), 0.0, ivec2(-1, -1)).xyz, luma_w));
-	float lumaUpRight = sqrt(dot(textureLodOffset(source_color, vec3(uv_interp, ViewIndex), 0.0, ivec2(1, 1)).xyz, luma_w));
-	float lumaUpLeft = sqrt(dot(textureLodOffset(source_color, vec3(uv_interp, ViewIndex), 0.0, ivec2(-1, 1)).xyz, luma_w));
-	float lumaDownRight = sqrt(dot(textureLodOffset(source_color, vec3(uv_interp, ViewIndex), 0.0, ivec2(1, -1)).xyz, luma_w));
-
-	float lumaDownUp = lumaDown + lumaUp;
-	float lumaLeftRight = lumaLeft + lumaRight;
-
-	float lumaLeftCorners = lumaDownLeft + lumaUpLeft;
-	float lumaDownCorners = lumaDownLeft + lumaDownRight;
-	float lumaRightCorners = lumaDownRight + lumaUpRight;
-	float lumaUpCorners = lumaUpRight + lumaUpLeft;
-
-	float edgeHorizontal = abs(-2.0 * lumaLeft + lumaLeftCorners) + abs(-2.0 * lumaCenter + lumaDownUp) * 2.0 + abs(-2.0 * lumaRight + lumaRightCorners);
-	float edgeVertical = abs(-2.0 * lumaUp + lumaUpCorners) + abs(-2.0 * lumaCenter + lumaLeftRight) * 2.0 + abs(-2.0 * lumaDown + lumaDownCorners);
-
-	bool isHorizontal = (edgeHorizontal >= edgeVertical);
-
-	float stepLength = isHorizontal ? params.src_pixel_size.y : params.src_pixel_size.x;
-
-	float luma1 = isHorizontal ? lumaDown : lumaLeft;
-	float luma2 = isHorizontal ? lumaUp : lumaRight;
-	float gradient1 = luma1 - lumaCenter;
-	float gradient2 = luma2 - lumaCenter;
-
-	bool is1Steepest = abs(gradient1) >= abs(gradient2);
-
-	float gradientScaled = 0.25 * max(abs(gradient1), abs(gradient2));
-
-	float lumaLocalAverage = 0.0;
-	if (is1Steepest) {
-		stepLength = -stepLength;
-		lumaLocalAverage = 0.5 * (luma1 + lumaCenter);
-	} else {
-		lumaLocalAverage = 0.5 * (luma2 + lumaCenter);
-	}
-
-	vec2 currentUv = uv_interp;
-	if (isHorizontal) {
-		currentUv.y += stepLength * 0.5;
-	} else {
-		currentUv.x += stepLength * 0.5;
-	}
-
-	vec2 offset = isHorizontal ? vec2(params.src_pixel_size.x, 0.0) : vec2(0.0, params.src_pixel_size.y);
-	vec3 uv1 = vec3(currentUv - offset * QUALITY(0), ViewIndex);
-	vec3 uv2 = vec3(currentUv + offset * QUALITY(0), ViewIndex);
-
-	float lumaEnd1 = sqrt(dot(textureLod(source_color, uv1, 0.0).xyz, luma_w));
-	float lumaEnd2 = sqrt(dot(textureLod(source_color, uv2, 0.0).xyz, luma_w));
-	lumaEnd1 -= lumaLocalAverage;
-	lumaEnd2 -= lumaLocalAverage;
-
-	bool reached1 = abs(lumaEnd1) >= gradientScaled;
-	bool reached2 = abs(lumaEnd2) >= gradientScaled;
-	bool reachedBoth = reached1 && reached2;
-
-	if (!reached1) {
-		uv1 -= vec3(offset * QUALITY(1), 0.0);
-	}
-	if (!reached2) {
-		uv2 += vec3(offset * QUALITY(1), 0.0);
-	}
-
-	if (!reachedBoth) {
-		for (int i = 2; i < ITERATIONS; i++) {
-			if (!reached1) {
-				lumaEnd1 = sqrt(dot(textureLod(source_color, uv1, 0.0).xyz, luma_w));
-				lumaEnd1 = lumaEnd1 - lumaLocalAverage;
-			}
-			if (!reached2) {
-				lumaEnd2 = sqrt(dot(textureLod(source_color, uv2, 0.0).xyz, luma_w));
-				lumaEnd2 = lumaEnd2 - lumaLocalAverage;
-			}
-			reached1 = abs(lumaEnd1) >= gradientScaled;
-			reached2 = abs(lumaEnd2) >= gradientScaled;
-			reachedBoth = reached1 && reached2;
-			if (!reached1) {
-				uv1 -= vec3(offset * QUALITY(i), 0.0);
-			}
-			if (!reached2) {
-				uv2 += vec3(offset * QUALITY(i), 0.0);
-			}
-			if (reachedBoth) {
-				break;
-			}
-		}
-	}
-
-	float distance1 = isHorizontal ? (uv_interp.x - uv1.x) : (uv_interp.y - uv1.y);
-	float distance2 = isHorizontal ? (uv2.x - uv_interp.x) : (uv2.y - uv_interp.y);
-
-	bool isDirection1 = distance1 < distance2;
-	float distanceFinal = min(distance1, distance2);
-
-	float edgeThickness = (distance1 + distance2);
-
-	bool isLumaCenterSmaller = lumaCenter < lumaLocalAverage;
-
-	bool correctVariation1 = (lumaEnd1 < 0.0) != isLumaCenterSmaller;
-	bool correctVariation2 = (lumaEnd2 < 0.0) != isLumaCenterSmaller;
-
-	bool correctVariation = isDirection1 ? correctVariation1 : correctVariation2;
-
-	float pixelOffset = -distanceFinal / edgeThickness + 0.5;
-
-	float finalOffset = correctVariation ? pixelOffset : 0.0;
-
-	float lumaAverage = (1.0 / 12.0) * (2.0 * (lumaDownUp + lumaLeftRight) + lumaLeftCorners + lumaRightCorners);
-
-	float subPixelOffset1 = clamp(abs(lumaAverage - lumaCenter) / lumaRange, 0.0, 1.0);
-	float subPixelOffset2 = (-2.0 * subPixelOffset1 + 3.0) * subPixelOffset1 * subPixelOffset1;
-
-	float subPixelOffsetFinal = subPixelOffset2 * subPixelOffset2 * SUBPIXEL_QUALITY;
-
-	finalOffset = max(finalOffset, subPixelOffsetFinal);
-
-	vec3 finalUv = vec3(uv_interp, ViewIndex);
-	if (isHorizontal) {
-		finalUv.y += finalOffset * stepLength;
-	} else {
-		finalUv.x += finalOffset * stepLength;
-	}
-
-	vec3 finalColor = textureLod(source_color, finalUv, 0.0).xyz * exp_lum;
-	return finalColor;
-
-#else
-	float lumaUp = sqrt(dot(textureLodOffset(source_color, uv_interp, 0.0, ivec2(0, 1)).xyz, luma_w));
-	float lumaDown = sqrt(dot(textureLodOffset(source_color, uv_interp, 0.0, ivec2(0, -1)).xyz, luma_w));
-	float lumaLeft = sqrt(dot(textureLodOffset(source_color, uv_interp, 0.0, ivec2(-1, 0)).xyz, luma_w));
-	float lumaRight = sqrt(dot(textureLodOffset(source_color, uv_interp, 0.0, ivec2(1, 0)).xyz, luma_w));
-
-	float lumaCenter = rgb2luma(color);
-
+	vec4 taps = sqrt(l2);
+	float lumaCenter = sqrt(c2);
+	float lumaUp = taps.x, lumaDown = taps.y, lumaLeft = taps.z, lumaRight = taps.w;
 	float lumaMin = min(lumaCenter, min(min(lumaUp, lumaDown), min(lumaLeft, lumaRight)));
 	float lumaMax = max(lumaCenter, max(max(lumaUp, lumaDown), max(lumaLeft, lumaRight)));
-
 	float lumaRange = lumaMax - lumaMin;
 
-	if (lumaRange < max(EDGE_THRESHOLD_MIN, lumaMax * EDGE_THRESHOLD_MAX)) {
-		return color;
-	}
-
-	float lumaDownLeft = sqrt(dot(textureLodOffset(source_color, uv_interp, 0.0, ivec2(-1, -1)).xyz, luma_w));
-	float lumaUpRight = sqrt(dot(textureLodOffset(source_color, uv_interp, 0.0, ivec2(1, 1)).xyz, luma_w));
-	float lumaUpLeft = sqrt(dot(textureLodOffset(source_color, uv_interp, 0.0, ivec2(-1, 1)).xyz, luma_w));
-	float lumaDownRight = sqrt(dot(textureLodOffset(source_color, uv_interp, 0.0, ivec2(1, -1)).xyz, luma_w));
+	float lumaDownLeft = sqrt(dot(textureLodOffset(source_color, FXAA_UV(uv_interp), 0.0, ivec2(-1, -1)).xyz, luma_w));
+	float lumaUpRight = sqrt(dot(textureLodOffset(source_color, FXAA_UV(uv_interp), 0.0, ivec2(1, 1)).xyz, luma_w));
+	float lumaUpLeft = sqrt(dot(textureLodOffset(source_color, FXAA_UV(uv_interp), 0.0, ivec2(-1, 1)).xyz, luma_w));
+	float lumaDownRight = sqrt(dot(textureLodOffset(source_color, FXAA_UV(uv_interp), 0.0, ivec2(1, -1)).xyz, luma_w));
 
 	float lumaDownUp = lumaDown + lumaUp;
 	float lumaLeftRight = lumaLeft + lumaRight;
@@ -679,8 +545,8 @@ vec3 do_fxaa(vec3 color, float exposure, vec2 uv_interp) {
 	vec2 uv1 = currentUv - offset * QUALITY(0);
 	vec2 uv2 = currentUv + offset * QUALITY(0);
 
-	float lumaEnd1 = sqrt(dot(textureLod(source_color, uv1, 0.0).xyz, luma_w));
-	float lumaEnd2 = sqrt(dot(textureLod(source_color, uv2, 0.0).xyz, luma_w));
+	float lumaEnd1 = sqrt(dot(textureLod(source_color, FXAA_UV(uv1), 0.0).xyz, luma_w));
+	float lumaEnd2 = sqrt(dot(textureLod(source_color, FXAA_UV(uv2), 0.0).xyz, luma_w));
 	lumaEnd1 -= lumaLocalAverage;
 	lumaEnd2 -= lumaLocalAverage;
 
@@ -698,11 +564,11 @@ vec3 do_fxaa(vec3 color, float exposure, vec2 uv_interp) {
 	if (!reachedBoth) {
 		for (int i = 2; i < ITERATIONS; i++) {
 			if (!reached1) {
-				lumaEnd1 = sqrt(dot(textureLod(source_color, uv1, 0.0).xyz, luma_w));
+				lumaEnd1 = sqrt(dot(textureLod(source_color, FXAA_UV(uv1), 0.0).xyz, luma_w));
 				lumaEnd1 = lumaEnd1 - lumaLocalAverage;
 			}
 			if (!reached2) {
-				lumaEnd2 = sqrt(dot(textureLod(source_color, uv2, 0.0).xyz, luma_w));
+				lumaEnd2 = sqrt(dot(textureLod(source_color, FXAA_UV(uv2), 0.0).xyz, luma_w));
 				lumaEnd2 = lumaEnd2 - lumaLocalAverage;
 			}
 			reached1 = abs(lumaEnd1) >= gradientScaled;
@@ -755,11 +621,10 @@ vec3 do_fxaa(vec3 color, float exposure, vec2 uv_interp) {
 		finalUv.x += finalOffset * stepLength;
 	}
 
-	vec3 finalColor = textureLod(source_color, finalUv, 0.0).xyz * exp_lum;
+	vec3 finalColor = textureLod(source_color, FXAA_UV(finalUv), 0.0).xyz * exp_lum;
 	return finalColor;
-
-#endif
 }
+#undef FXAA_UV
 #endif // !SUBPASS
 
 // From https://alex.vlachos.com/graphics/Alex_Vlachos_Advanced_VR_Rendering_GDC2015.pdf
@@ -792,10 +657,6 @@ void main() {
 #else
 	vec4 color = textureLod(source_color, uv_interp, 0.0f);
 #endif
-	color.rgb *= params.luminance_multiplier;
-
-	// Exposure
-
 	color.rgb *= v_effective_exposure;
 
 #ifndef SUBPASS
@@ -824,11 +685,12 @@ void main() {
 #endif
 
 	// Rod vision contributes only to low adapted luminance and dim pixels.
-	float night = 1.0 - smoothstep(0.008, 0.08, v_adapted_luma);
-	float luma = dot(color.rgb, vec3(0.2126, 0.7152, 0.0722));
-	float rods = dot(color.rgb, vec3(0.062, 0.608, 0.330));
-	float dark = 1.0 - smoothstep(0.04, 0.32, max(color.r, max(color.g, color.b)));
-	color.rgb = mix(color.rgb, vec3(0.76, 1.02, 1.27) * mix(luma, rods, 0.65), 0.32 * night * dark);
+	if (v_night > 0.0) {
+		float luma = dot(color.rgb, vec3(0.2126, 0.7152, 0.0722));
+		float rods = dot(color.rgb, vec3(0.062, 0.608, 0.330));
+		float dark = 1.0 - smoothstep(0.04, 0.32, max(color.r, max(color.g, color.b)));
+		color.rgb = mix(color.rgb, vec3(0.76, 1.02, 1.27) * mix(luma, rods, 0.65), v_night * dark);
+	}
 
 	// Tonemap to lower dynamic range.
 

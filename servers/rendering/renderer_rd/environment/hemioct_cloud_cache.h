@@ -30,6 +30,7 @@ void release(RID env);
 void shutdown();
 RID texture(RID env);
 RID erosion_texture();
+RID fog_noise_texture();
 RID erosion_curl_texture();
 Vector3 origin(RID env);
 uint64_t generation(RID env);

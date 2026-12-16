@@ -96,12 +96,16 @@ float base_shape_only(vec3 pos, out Deck deck, out float h, out vec3 coord) {
 	vec2 cxz = pos.xz + p.eye.xz - p.wind.xy + h * p.wind.zw;
 	coord = vec3(cxz.x, altitude, cxz.y);
 	vec4 weather = textureLod(weather_tex, coord.xz / 64.0, 0.0);
+#ifdef CLOUD_TERRAIN
+	vec2 world = (pos.xz + p.eye.xz) * 1000.0;
+#endif
+	float span;
 #ifndef CLOUD_PROC_DEEP
 	if (p.ground.w > 0.0) {
 		// Existing authored maps use the original envelope encoding.
 		deck.coverage = clamp((weather.r + p.shell.z - 1.0)*1.85 + 0.30, 0.0, 1.0);
 		deck.bottom = 0.035 + 0.12 * weather.b;
-		deck.inv_span = 1.0 / (0.30 + 0.57 * weather.g + 0.13 * weather.b - deck.bottom);
+		span = 0.30 + 0.57 * weather.g + 0.13 * weather.b - deck.bottom;
 		deck.rain = 0.0;
 		weather.g = clamp(weather.g + (p.ground.w - 1.0), 0.0, 1.0);
 	} else
@@ -109,17 +113,17 @@ float base_shape_only(vec3 pos, out Deck deck, out float h, out vec3 coord) {
 	{
 		deck.coverage = weather.r;
 		deck.bottom = 0.0;
-		deck.inv_span = 1.0 / (0.44 + 0.34*weather.g + 0.22*weather.a);
+		span = 0.44 + 0.34 * weather.g + 0.22 * weather.a;
 		deck.rain = weather.b;
 	}
 #ifndef CLOUD_PROC_DEEP
 	// Shallow decks roll with the advected field. Keep the floor inside
 	// the spherical interval and vary the crest height independently.
 	float sea = 1.0 - smoothstep(0.28, 0.75, p.shell.y);
+	float wave = 0.0;
 	if (sea > 0.0) {
-		float wave = textureLod(base_shape_tex, vec3(coord.xz * vec2(0.22, 0.46), 0.3), 0.0).r;
+		wave = textureLod(base_shape_tex, vec3(coord.xz * vec2(0.22, 0.46), 0.3), 0.0).r;
 		deck.bottom += sea * (0.18 * wave);
-		deck.inv_span = mix(deck.inv_span, 1.0 / (0.30 + 0.52 * wave), sea);
 		deck.coverage = min(1.0, deck.coverage + sea * 0.22 * wave);
 	}
 	// CLOUD_TERRAIN only ever increases deck.bottom, so steps already below deck.bottom
@@ -127,7 +131,6 @@ float base_shape_only(vec3 pos, out Deck deck, out float h, out vec3 coord) {
 	if (h <= deck.bottom) return 0.0;
 #endif
 #ifdef CLOUD_TERRAIN
-	vec2 world = (pos.xz + p.eye.xz) * 1000.0;
 	if (deck.coverage <= 0.0 && outside_relief(world, world)) return 0.0;
 	float ridge = ridge_height(world);
 	if (ridge > 0.0) {
@@ -140,9 +143,15 @@ float base_shape_only(vec3 pos, out Deck deck, out float h, out vec3 coord) {
 		}
 	}
 #endif
+	// Sea and terrain can add coverage. Reject only after both contributions.
+	if (deck.coverage <= 0.0) return 0.0;
+	deck.inv_span = 1.0 / span;
+#ifndef CLOUD_PROC_DEEP
+	if (sea > 0.0) deck.inv_span = mix(deck.inv_span, 1.0 / (0.30 + 0.52 * wave), sea);
+#endif
 	deck.inv_span = max(deck.inv_span, 1.0 / (1.0 - deck.bottom));
 	h = (h - deck.bottom) * deck.inv_span;
-	if (deck.coverage <= 0.0 || h <= 0.0 || h >= 1.0) return 0.0;
+	if (h <= 0.0 || h >= 1.0) return 0.0;
 	deck.type = weather.g;
 	deck.gain = (1.0 + 0.65 * weather.a) * p.shell.w;
 	deck.smooth_lo = mix(0.10, 0.055, deck.type);

@@ -64,7 +64,7 @@ private:
 	struct FogEntry {
 		LocalFogVolumeGPU volume;
 		Rect2i tiles;
-		float min_z;
+		float min_z, max_z;
 		bool operator<(const FogEntry &p_other) const;
 	};
 	LocalVector<FogEntry> fog_entries;
@@ -72,6 +72,9 @@ private:
 	uint32_t last_fog_prefix[64] = {};
 	uint32_t fog_cols = 0, fog_rows = 0;
 	Rect2i fog_pixel_rect;
+	bool fog_boxes_only = true;
+	bool fog_has_terrain = false;
+	float fog_far_z = 0.0f;
 	Rect2i light_pixel_rect;
 	LocalVector<uint32_t> fog_masks;
 	RID fog_ubo;
@@ -107,6 +110,9 @@ public:
 	const LocalVector<LightEntry> &get_lights() const { return scratch_lights; }
 	RID get_fog_ubo() const { return fog_ubo; }
 	uint32_t get_fog_count() const { return fog_entries.size(); }
+	bool has_only_fog_boxes() const { return fog_boxes_only; }
+	bool has_fog_terrain() const { return fog_has_terrain; }
+	float get_fog_far_z() const { return fog_far_z; }
 	Rect2i get_fog_pixel_rect() const { return fog_pixel_rect; }
 	Rect2i get_light_pixel_rect() const { return light_pixel_rect; }
 	_FORCE_INLINE_ RID get_buffer() const { return storage_buffer; }

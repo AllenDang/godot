@@ -34,35 +34,45 @@ void main() {
 #endif
 	vec2 size = vec2(textureSize(depth_tex,0));
 	vec2 uv = gl_FragCoord.xy / size;
+#ifdef NATIVE_CLOUD
 	vec3 eye, ray;
-	camera_ray(uv,eye,ray);
+	camera_ray(uv, eye, ray);
+#else
+	vec3 eye = view.camera[3].xyz;
+	if (view.drift.y > 0.5) {
+		vec4 a = view.inv_projection * vec4(uv * 2.0 - 1.0, 1.0, 1.0);
+		eye += mat3(view.camera) * vec3(a.xy / a.w, 0.0);
+	}
+#endif
 	float z = texelFetch(depth_tex,pixel,0).r;
 	float scene = scene_distance(uv,z,eye);
 #ifndef NATIVE_CLOUD
 #ifdef WORLD_SHAFTS
-	const int scale = 4;
 	ivec2 first = ivec2(floor(gl_FragCoord.xy / 4.0 - 0.5));
 	const int taps = 2;
 #else
-	const int scale = 2;
 	ivec2 first = pixel/2 - 1;
 	const int taps = 3;
+#endif
+	ivec2 extent = textureSize(filtered, 0);
+	float inv_tol = 1.0 / max(0.25, 0.025 * scene);
+#ifdef WORLD_SHAFTS
+	inv_tol *= mix(1.0, 0.32, smoothstep(60.0, 240.0, scene));
 #endif
 	vec4 sum = vec4(0);
 	float weights = 0.0;
 	for (int y=0; y<taps; ++y) for (int x=0; x<taps; ++x) {
 		ivec2 id = first+ivec2(x,y);
-		if (any(lessThan(id,ivec2(0))) || any(greaterThanEqual(id,textureSize(filtered,0)))) continue;
+		if (any(lessThan(id,ivec2(0))) || any(greaterThanEqual(id,extent))) continue;
 		vec4 meta = texelFetch(distances,id,0);
-		float delta = (meta.x-scene)/max(0.25,0.025*scene);
+		float delta = (meta.x - scene) * inv_tol;
 #ifdef WORLD_SHAFTS
 		// A continuous depth kernel keeps the sparse samples on steep
 		// slopes from dropping to black as the four weights underflow.
 		vec2 wxy = 1.0 - abs(gl_FragCoord.xy * 0.25 - 0.5 - vec2(id));
-		delta *= mix(1.0, 0.32, smoothstep(60.0, 240.0, scene));
 		float w = wxy.x * wxy.y / (1.0 + delta * delta);
 #else
-		vec2 d = (meta.zw-uv)*size * (2.0 / float(scale));
+		vec2 d = (fog_sample_uv(id, size, meta.xy) - uv) * size;
 		float w = exp2(-0.45*dot(d,d)-delta*delta);
 #endif
 		sum += w * texelFetch(filtered,id,0);

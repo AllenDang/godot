@@ -33,6 +33,7 @@ void main() {
 layout(local_size_x = 4, local_size_y = 4, local_size_z = 4) in;
 layout(rgba8, set = 0, binding = 0) uniform writeonly image3D curl_out;
 layout(set = 0, binding = 1) uniform sampler3D erosion_src;
+layout(rg8, set = 0, binding = 2) uniform writeonly image3D fog_noise_out;
 void main() {
 	ivec3 id = ivec3(gl_GlobalInvocationID);
 	ivec3 sz = imageSize(curl_out);
@@ -44,6 +45,7 @@ void main() {
 	vec3 dz = texelFetch(erosion_src, (id + ivec3(0, 0, 1)) & mask, 0).rgb - a;
 	// Finite-difference curl of [0,1] channels lies strictly in [-2, 2]; encode into [0, 1] RGBA8.
 	vec3 curl = vec3(dy.z - dz.y, dz.x - dx.z, dx.y - dy.x);
+	imageStore(fog_noise_out, id, vec4(a.rg, 0.0, 0.0));
 	imageStore(curl_out, id, vec4(curl * 0.25 + 0.5, a.r));
 }
 #elif defined(CLOUD_NOISE) || defined(CLOUD_WEATHER)
@@ -172,7 +174,7 @@ void main() {
 	ivec2 dim = imageSize(cache_out);
 #ifdef CLOUD_CARRY
 	ivec2 pixel = ivec2(gl_GlobalInvocationID.xy);
-	if (all(equal(pixel % p.sweep.x, p.sweep.yz))) return;
+	if (all(equal(pixel & (p.sweep.x - 1), p.sweep.yz))) return;
 #else
 	ivec2 pixel = ivec2(gl_GlobalInvocationID.xy) * p.sweep.x + p.sweep.yz;
 #endif
@@ -180,11 +182,21 @@ void main() {
 	vec3 dir = cloud_hemi_decode(uv);
 	float planet = p.eye.w;
 	vec3 radial = vec3(0.0, p.eye.y, 0.0);
-	vec2 ground = cloud_sphere(radial, dir, planet, 0.0);
-	if (p.shell.z <= 0.0 || p.shell.w <= 0.0 || (dir.y < 0.0 && ((ground.x >= 0.0 && ground.y >= ground.x) || p.eye.y <= 0.0))) {
+	bool occluded = false;
+	if (dir.y < 0.0) {
+		vec2 ground = cloud_sphere(radial, dir, planet, 0.0);
+		occluded = (ground.x >= 0.0 && ground.y >= ground.x) || p.eye.y <= 0.0;
+	}
+	if (p.shell.z <= 0.0 || p.shell.w <= 0.0 || occluded) {
 		imageStore(cache_out, pixel, vec4(0, 0, 0, 1));
 		return;
 	}
+#ifdef CLOUD_CARRY
+	if (p.history.xyz == vec3(0.0)) {
+		imageStore(cache_out, pixel, texelFetch(octmap_prev, pixel, 0));
+		return;
+	}
+#endif
 	vec2 inner = cloud_sphere(radial, dir, planet, p.shell.x);
 	vec2 outer = cloud_sphere(radial, dir, planet, p.shell.x + p.shell.y);
 	float begin = max(0.0, outer.x), end = outer.y;
@@ -247,8 +259,8 @@ void main() {
 				continue;
 			}
 			float tau = shadow_depth(pos, body, high, deck);
-			float powder = beer_powder(rho, tau);
 			vec4 beer_octaves = cloud_orders(tau);
+			float powder = beer_powder_pre(rho, beer_octaves.x);
 			vec3 multi = (orders * beer_octaves) * powder;
 			vec3 source = (cloud_diffuse(ambient, bounce, h) + multi) * (1.0 - 0.42*deck.rain*(1.0-h));
 			source = storm_scatter(source, bolt, pos, powder, rho, h);

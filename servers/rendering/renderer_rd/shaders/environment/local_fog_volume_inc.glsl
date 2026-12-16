@@ -2,6 +2,7 @@ struct LocalFogVolumeGPU {
 	vec4 row0, row1, row2;
 	uvec4 packed;
 	vec4 noise_phase;
+	vec4 world_min, world_max;
 };
 
 // R11G11B10F has the same exponent bias as fp16.

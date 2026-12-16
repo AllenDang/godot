@@ -35,6 +35,9 @@ bool previous_air_ray(ivec2 id, ivec2 size, vec4 meta, vec3 eye, vec3 ray, out v
 		ivec2 tap = base + ivec2(i & 1, i >> 1);
 		if (any(lessThan(tap, ivec2(0))) || any(greaterThanEqual(tap, size))) continue;
 		vec2 old = texelFetch(old_distances, tap, 0).xy;
+#if defined(LOCAL_FOG_SURFACE) && !defined(WORLD_SHAFTS)
+		old.y = old.x;
+#endif
 		if (old.y <= 0.0 || abs(old.x - surface) > 0.03 * surface ||
 				abs(old.y - expected) > max(20.0, 0.20 * expected)) continue;
 		vec2 w = 1.0 - abs(vec2(tap) - pos);
@@ -65,13 +68,14 @@ shared uint s_has_fog;
 void main() {
 	ivec2 id = ivec2(gl_GlobalInvocationID.xy), size = imageSize(filtered);
 #ifndef WORLD_SHAFTS
+	id += ivec2(view.spectral.zw);
 	uint lane = gl_LocalInvocationIndex;
 	if (lane == 0u) s_has_fog = 0u;
 	barrier();
 	// An 8x8 half-resolution tile and its one-texel halo cover every
 	// possible depth-accepted 3x3 neighborhood, including clamped edges.
 	for (int i = int(lane); i < 100; i += 64) {
-		ivec2 tap = ivec2(gl_WorkGroupID.xy) * 8 + ivec2(i % 10, i / 10) - 1;
+		ivec2 tap = ivec2(view.spectral.zw) + ivec2(gl_WorkGroupID.xy) * 8 + ivec2(i % 10, i / 10) - 1;
 		vec4 c = texelFetch(current, clamp(tap, ivec2(0), size - 1), 0);
 		fog_samples[i] = c;
 		if (c != vec4(0, 0, 0, 1)) atomicOr(s_has_fog, 1u);
@@ -91,6 +95,9 @@ void main() {
 	vec4 sample_now = texelFetch(current,id,0);
 #endif
 	vec4 meta = texelFetch(distances,id,0);
+#ifndef WORLD_SHAFTS
+	meta = vec4(meta.xx, fog_sample_uv(id, view.spectral.xy, meta.xy));
+#endif
 	vec4 previous;
 	float weight, mean_t;
 	if (previous_air(id, size, meta, previous, weight, mean_t)) {

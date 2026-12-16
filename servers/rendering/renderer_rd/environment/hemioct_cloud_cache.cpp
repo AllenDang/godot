@@ -42,6 +42,7 @@ enum Program {
 	CARRY,
 	EROSION_CURL,
 	WEATHER_MAX,
+	MARCH_DEEP,
 	PROGRAM_COUNT
 };
 struct Programs {
@@ -49,8 +50,8 @@ struct Programs {
 	CloudShadowMapShaderRD shadow;
 	CloudWeatherProbeShaderRD probe;
 	RID probe_version, probe_pipeline;
-	RID shadow_version, shadow_pipeline;
-	RID version, pipelines[PROGRAM_COUNT], base_shape, erosion, erosion_curl, repeat, clamp, nearest_repeat;
+	RID shadow_version, shadow_pipelines[2];
+	RID version, pipelines[PROGRAM_COUNT], base_shape, erosion, fog_noise, erosion_curl, repeat, clamp, nearest_repeat;
 };
 Programs *programs = nullptr;
 RID spectrum;
@@ -77,6 +78,7 @@ void initialize() {
 			"#define CLOUD_CARRY\n",
 			"#define CLOUD_EROSION_CURL\n",
 			"#define WEATHER_MAX\n",
+			"#define CLOUD_PROC_DEEP\n",
 	}));
 	p.version = p.shader.version_create();
 	for (int i = 0; i < PROGRAM_COUNT; ++i) {
@@ -84,13 +86,16 @@ void initialize() {
 	}
 	p.base_shape = make_texture(128, true, RD::DATA_FORMAT_R8G8_UNORM);
 	p.erosion = make_texture(32, true, RD::DATA_FORMAT_R8G8B8A8_UNORM);
+	p.fog_noise = make_texture(32, true, RD::DATA_FORMAT_R8G8_UNORM);
 	p.erosion_curl = make_texture(32, true, RD::DATA_FORMAT_R8G8B8A8_UNORM);
 	p.probe.initialize(Vector<String>({ "" }));
 	p.probe_version = p.probe.version_create();
 	p.probe_pipeline = rd->compute_pipeline_create(p.probe.version_get_shader(p.probe_version, 0));
-	p.shadow.initialize(Vector<String>({ "" }));
+	p.shadow.initialize(Vector<String>({ "", "#define CLOUD_PROC_DEEP\n" }));
 	p.shadow_version = p.shadow.version_create();
-	p.shadow_pipeline = rd->compute_pipeline_create(p.shadow.version_get_shader(p.shadow_version, 0));
+	for (int i = 0; i < 2; ++i) {
+		p.shadow_pipelines[i] = rd->compute_pipeline_create(p.shadow.version_get_shader(p.shadow_version, i));
+	}
 	RD::SamplerState s;
 	s.mag_filter = s.min_filter = RD::SAMPLER_FILTER_LINEAR;
 	p.clamp = rd->sampler_create(s);
@@ -108,7 +113,8 @@ void initialize() {
 	const RID erosion_set = output_set(EROSION, p.erosion);
 	const RID curl_set = UniformSetCacheRD::get_singleton()->get_cache(p.shader.version_get_shader(p.version, EROSION_CURL), 0,
 			RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 0, p.erosion_curl),
-			RD::Uniform(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 1, Vector<RID>({ p.repeat, p.erosion })));
+			RD::Uniform(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 1, Vector<RID>({ p.repeat, p.erosion })),
+			RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 2, p.fog_noise));
 	const bool profile = OS::get_singleton()->get_environment("ANGE_GPU_PASS_PROFILE") == "1";
 	if (profile) {
 		rd->capture_timestamp("CloudNoise/begin");
@@ -255,6 +261,7 @@ void update(RID env, const Transform3D &camera, const Vector3 &sun, const Color 
 		c.size = size;
 	}
 	constexpr int period = 8;
+	static_assert((period & (period - 1)) == 0 && size % (8 * period) == 0);
 	static const uint8_t bayer4[16] = { 0, 10, 2, 8, 5, 15, 7, 13, 1, 11, 3, 9, 4, 14, 6, 12 };
 	// Interleave the four subpixels of the 8x8 sweep for each 4x4 phase.
 	static const uint8_t quadrant[] = { 0, 1, 9, 8 };
@@ -421,23 +428,20 @@ void update(RID env, const Transform3D &camera, const Vector3 &sun, const Color 
 	c.field = { c.params, p.base_shape, p.erosion, envelope, sky_view, trans, p.repeat, p.clamp,
 		Vector4(c.wind.x, c.wind.y, cfg.shape.y, cfg.shape.z), probe, reset_history, pulse > 0, maxima, p.nearest_repeat, Vector2(pc.shell[0], pc.shell[1]) };
 	static const bool profile = OS::get_singleton()->get_environment("ANGE_GPU_PASS_PROFILE") == "1";
+	// Keep the probe in its own list: binding 11 below consumes its writes.
+	const bool deep = pc.ground[3] <= 0.0f && pc.shell[1] >= 0.75f;
+	const Program march = deep ? MARCH_DEEP : MARCH;
+	RID shadow_set;
 	if (shadow_size && refresh_shadow) {
 		c.shadow_frame = frame;
 		c.shadow_wind = c.wind;
-		RID output = UniformSetCacheRD::get_singleton()->get_cache(p.shadow.version_get_shader(p.shadow_version, 0), 0,
+		shadow_set = UniformSetCacheRD::get_singleton()->get_cache(p.shadow.version_get_shader(p.shadow_version, deep), 0,
 				RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 0, c.shadow),
 				sampled(1, p.repeat, p.base_shape), sampled(2, p.repeat, p.erosion), sampled(3, p.repeat, envelope),
 				sampled(4, p.clamp, sky_view), sampled(5, p.clamp, trans),
 				RD::Uniform(RD::UNIFORM_TYPE_UNIFORM_BUFFER, 7, c.params));
-		if (profile) rd->capture_timestamp("CloudShadowMap/begin");
-		auto list = rd->compute_list_begin();
-		rd->compute_list_bind_compute_pipeline(list, p.shadow_pipeline);
-		rd->compute_list_bind_uniform_set(list, output, 0);
-		rd->compute_list_dispatch(list, shadow_size/8, shadow_size/8, 1);
-		rd->compute_list_end();
-		if (profile) rd->capture_timestamp("CloudShadowMap/end");
 	}
-	RID set = UniformSetCacheRD::get_singleton()->get_cache(p.shader.version_get_shader(p.version, MARCH), 0,
+	RID set = UniformSetCacheRD::get_singleton()->get_cache(p.shader.version_get_shader(p.version, march), 0,
 			RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 0, c.octmap[c.front]),
 			sampled(1, p.repeat, p.base_shape), sampled(2, p.repeat, p.erosion), sampled(3, p.repeat, envelope),
 			sampled(4, p.clamp, sky_view), sampled(5, p.clamp, trans), sampled(6, p.clamp, c.octmap[c.front ^ 1]),
@@ -446,20 +450,21 @@ void update(RID env, const Transform3D &camera, const Vector3 &sun, const Color 
 	if (profile) {
 		rd->capture_timestamp("HemioctCloud/begin");
 	}
-	// Keep carry-over threads out of the ray marcher. The two kernels
-	// own disjoint texels, and both read only the previous octmap.
-	if (!warm) {
-		auto reproject = rd->compute_list_begin();
-		rd->compute_list_bind_compute_pipeline(reproject, p.pipelines[CARRY]);
-		rd->compute_list_bind_uniform_set(reproject, set, 0);
-		rd->compute_list_dispatch(reproject, size / 8, size / 8, 1);
-		rd->compute_list_end();
-		if (profile) {
-			rd->capture_timestamp("HemioctCloud/reprojected");
-		}
-	}
+	// Shadow writes a separate image. CARRY skips exactly the lattice owned by
+	// MARCH and both sample only the opposite parity. RDG tracks storage usage
+	// for the entire list, with no intervening layout transition or dependency.
 	auto cl = rd->compute_list_begin();
-	rd->compute_list_bind_compute_pipeline(cl, p.pipelines[MARCH]);
+	if (shadow_set.is_valid()) {
+		rd->compute_list_bind_compute_pipeline(cl, p.shadow_pipelines[deep]);
+		rd->compute_list_bind_uniform_set(cl, shadow_set, 0);
+		rd->compute_list_dispatch(cl, shadow_size / 8, shadow_size / 8, 1);
+	}
+	if (!warm) {
+		rd->compute_list_bind_compute_pipeline(cl, p.pipelines[CARRY]);
+		rd->compute_list_bind_uniform_set(cl, set, 0);
+		rd->compute_list_dispatch(cl, size / 8, size / 8, 1);
+	}
+	rd->compute_list_bind_compute_pipeline(cl, p.pipelines[march]);
 	rd->compute_list_bind_uniform_set(cl, set, 0);
 	const uint32_t groups = size / (8 * pc.sweep[0]);
 	rd->compute_list_dispatch(cl, groups, groups, 1);
@@ -509,6 +514,11 @@ RID erosion_texture() {
 	}
 	return programs->erosion;
 }
+RID fog_noise_texture() {
+	if (!programs) initialize();
+	return programs->fog_noise;
+}
+
 RID erosion_curl_texture() {
 	if (!programs) {
 		initialize();
@@ -553,7 +563,7 @@ void shutdown() {
 	p.shader.version_free(p.version);
 	p.probe.version_free(p.probe_version);
 	p.shadow.version_free(p.shadow_version);
-	for (RID id : { p.clamp, p.repeat, p.nearest_repeat, p.base_shape, p.erosion, p.erosion_curl }) {
+	for (RID id : { p.clamp, p.repeat, p.nearest_repeat, p.base_shape, p.erosion, p.fog_noise, p.erosion_curl }) {
 		if (id.is_valid()) {
 			rd->free_rid(id);
 		}

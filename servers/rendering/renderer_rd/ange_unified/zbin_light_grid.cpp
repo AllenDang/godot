@@ -90,6 +90,10 @@ void ZBinLightGrid::build_fog(const PagedArray<RID> &p_visible, const Projection
 		const Transform3D &p_view, const Size2i &p_size, uint32_t p_cols, uint32_t p_rows,
 		float p_near, float p_log_scale, float p_log_bias, bool p_reallocated) {
 	fog_entries.clear();
+	fog_pixel_rect = Rect2i();
+	fog_boxes_only = true;
+	fog_has_terrain = false;
+	fog_far_z = 0.0f;
 	if (p_reallocated) fog_cols = 0;
 	for (uint32_t i = 0; i < p_visible.size(); ++i) {
 		RendererRD::Fog::LocalFogParameters params;
@@ -116,6 +120,13 @@ void ZBinLightGrid::build_fog(const PagedArray<RID> &p_visible, const Projection
 		if (first.x >= end.x || first.y >= end.y) continue;
 		FogEntry entry{};
 		entry.min_z = -bounds.get_end().z;
+		entry.max_z = far_z;
+		const AABB world = transform.xform(AABB(Vector3(-1, -1, -1), Vector3(2, 2, 2)));
+		for (int axis = 0; axis < 3; ++axis) {
+			const float pad = CMP_EPSILON * MAX(1.0f, Math::abs(world.position[axis]) + world.size[axis]);
+			entry.volume.world_min[axis] = world.position[axis] - pad;
+			entry.volume.world_max[axis] = world.get_end()[axis] + pad;
+		}
 		entry.tiles = Rect2i(first, end - first);
 		const Transform3D inv = transform.affine_inverse();
 		for (int row = 0; row < 3; ++row) {
@@ -136,7 +147,14 @@ void ZBinLightGrid::build_fog(const PagedArray<RID> &p_visible, const Projection
 		}
 		fog_entries.push_back(entry);
 	}
-	if (fog_entries.is_empty()) return;
+	if (fog_entries.is_empty()) {
+		// The light grid can grow into the old fog region while fog is absent.
+		// Re-upload the prefix and masks on reactivation after a layout change.
+		if (fog_cols != p_cols || fog_rows != p_rows) {
+			fog_cols = 0;
+		}
+		return;
+	}
 
 	fog_entries.sort();
 	if (fog_entries.size() > ANGE_MAX_LOCAL_FOG) fog_entries.resize(ANGE_MAX_LOCAL_FOG);
@@ -145,6 +163,9 @@ void ZBinLightGrid::build_fog(const PagedArray<RID> &p_visible, const Projection
 	bool changed = layout_changed || last_fog_tiles.size() != fog_entries.size();
 	for (uint32_t i = 0; i < fog_entries.size(); ++i) {
 		gpu[i] = fog_entries[i].volume;
+		fog_boxes_only &= (gpu[i].packed_height_soft_flags & (1u << 24)) != 0;
+		fog_has_terrain |= (gpu[i].packed_height_soft_flags & (1u << 25)) != 0;
+		fog_far_z = MAX(fog_far_z, fog_entries[i].max_z);
 		changed = changed || last_fog_tiles[i] != fog_entries[i].tiles;
 	}
 	RD *rd = RD::get_singleton();
@@ -160,7 +181,6 @@ void ZBinLightGrid::build_fog(const PagedArray<RID> &p_visible, const Projection
 		rd->buffer_update(storage_buffer, prefix_offset, sizeof(prefix), prefix);
 		memcpy(last_fog_prefix, prefix, sizeof(prefix));
 	}
-	fog_pixel_rect = Rect2i();
 	if (!fog_entries.is_empty()) {
 		int min_x = p_cols, min_y = p_rows, max_x = 0, max_y = 0;
 		for (const FogEntry &entry : fog_entries) {
@@ -385,7 +405,10 @@ void ZBinLightGrid::build(
 		if (le.volumetric && !fog_entries.is_empty()) {
 			const Rect2i tiles(tx0, ty0, tx1 - tx0 + 1, ty1 - ty0 + 1);
 			for (const FogEntry &fog : fog_entries) {
-				if (tiles.intersects(fog.tiles)) {
+				// Both intervals are positive forward depth (-view.z). Keep grazing
+				// contacts, including lights intersecting fog before the near plane.
+				const float pad = CMP_EPSILON * MAX(1.0f, MAX(le.max_view_z, fog.max_z));
+				if (le.max_view_z + pad >= fog.min_z && vz - le.radius <= fog.max_z + pad && tiles.intersects(fog.tiles)) {
 					le.overlaps_fog = true;
 					break;
 				}
