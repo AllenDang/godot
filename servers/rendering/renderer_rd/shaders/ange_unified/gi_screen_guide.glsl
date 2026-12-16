@@ -16,18 +16,20 @@ void main() {
 	if (any(greaterThanEqual(p, size))) {
 		return;
 	}
-	float z = texelFetch(depth_level, p, 0).r;
+	// The depth view exposes one mip with clamp-to-edge sampling. Gather at
+	// opposite texel corners to cover the five-point stencil without filtering.
+	vec2 inv_size = 1.0 / vec2(size);
+	vec4 upper_left = textureGather(depth_level, vec2(p) * inv_size);
+	float z = upper_left.y;
 	if (z >= SKY_DEPTH) {
 		imageStore(guide, p, vec4(0.0, 0.0, 0.0, z));
 		return;
 	}
 	ivec2 hi = size - 1;
-	ivec2 l = max(p - ivec2(1, 0), ivec2(0)), r = min(p + ivec2(1, 0), hi);
-	ivec2 u_c = max(p - ivec2(0, 1), ivec2(0)), d_c = min(p + ivec2(0, 1), hi);
-	float dl = texelFetch(depth_level, l, 0).r, dr = texelFetch(depth_level, r, 0).r;
-	float du = texelFetch(depth_level, u_c, 0).r, dd = texelFetch(depth_level, d_c, 0).r;
+	vec4 lower_right = textureGather(depth_level, vec2(p + 1) * inv_size);
+	float dl = upper_left.x, dr = lower_right.z;
+	float du = upper_left.z, dd = lower_right.x;
 
-	vec2 inv_size = 1.0 / vec2(size);
 	vec2 step_xy = params.uv_to_view_sb.xy * inv_size;
 	vec2 u = fma((vec2(p) + 0.5) * inv_size, params.uv_to_view_sb.xy, params.uv_to_view_sb.zw);
 	float p23 = params.proj[2][3];
@@ -35,17 +37,17 @@ void main() {
 	float cw = fma(-z, p23, p33);
 	vec3 center = vec3(u * cw, -z);
 
-	bool left = l.x != p.x && (r.x == p.x || abs(dl - z) < abs(dr - z));
-	bool up = u_c.y != p.y && (d_c.y == p.y || abs(du - z) < abs(dd - z));
+	bool left = p.x > 0 && (p.x == hi.x || abs(dl - z) < abs(dr - z));
+	bool up = p.y > 0 && (p.y == hi.y || abs(du - z) < abs(dd - z));
 
 	float zx = left ? dl : dr;
 	float cwx = fma(-zx, p23, p33);
-	float ux = u.x + (left ? -step_xy.x : (r.x != p.x ? step_xy.x : 0.0));
+	float ux = u.x + (left ? -step_xy.x : (p.x < hi.x ? step_xy.x : 0.0));
 	vec3 dx = vec3(ux * cwx, u.y * cwx, -zx) - center;
 
 	float zy = up ? du : dd;
 	float cwy = fma(-zy, p23, p33);
-	float uy = u.y + (up ? -step_xy.y : (d_c.y != p.y ? step_xy.y : 0.0));
+	float uy = u.y + (up ? -step_xy.y : (p.y < hi.y ? step_xy.y : 0.0));
 	vec3 dy = vec3(u.x * cwy, uy * cwy, -zy) - center;
 
 	vec3 n = cross(left ? -dx : dx, up ? dy : -dy);

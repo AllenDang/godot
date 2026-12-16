@@ -113,12 +113,11 @@ vec3 water_underside_ray(vec3 vertex, vec3 ray_dir, vec3 wave_n) {
 	vec3 n = -normalize(wave_n);
 	float ci = clamp(dot(v, n), 0.0, 1.0);
 	const float eta = 1.333;
-	vec3 through = refract(-v, n, eta);
-	vec3 bounce = reflect(-v, n);
 	float ct = sqrt(max(0.0, 1.0 - eta*eta*(1.0-ci*ci)));
 	float fresnel = 1.0;
 	vec3 window = vec3(0.0);
 	if (ct > 0.0) {
+		vec3 through = refract(-v, n, eta);
 		float rs = (eta*ci-ct)/(eta*ci+ct);
 		float rp = (ci-eta*ct)/(ci+eta*ct);
 		fresnel = 0.5 * (rs*rs + rp*rp);
@@ -142,10 +141,12 @@ vec3 water_underside_ray(vec3 vertex, vec3 ray_dir, vec3 wave_n) {
 		}
 	}
 	vec3 up = scene_data.inv_view_matrix[1].xyz;
+	vec3 bounce = reflect(-v, n);
+	float bounce_y = dot(up, bounce);
 	vec3 scatter = ange_unified.water_scatter.rgb * scene_data.emissive_exposure_normalization;
-	vec3 submerged = scatter * (.75 + .45 * (1.0 - abs(dot(up,bounce))));
+	vec3 submerged = scatter * (.75 + .45 * (1.0 - abs(bounce_y)));
 #ifndef MODE_WATER_SUBPASS
-	if ((draw_call.uv_offset_or_receiver_slot & 3u) != 0u && dot(up,bounce) < 0.0) {
+	if ((draw_call.uv_offset_or_receiver_slot & 3u) != 0u && bounce_y < 0.0) {
 		// Only accept reflected opaque receivers inside the water column.
 		// Probe a bounded segment, never project through the eye plane.
 		vec2 depth_size = vec2(textureSize(sampler2D(water_opaque_depth,SAMPLER_NEAREST_CLAMP),0));

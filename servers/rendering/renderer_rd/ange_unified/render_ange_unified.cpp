@@ -2375,10 +2375,16 @@ void RenderAngeUnified::_render_scene(RenderDataRD *p_render_data, const Color &
 		const bool eligible = water_count && !use_msaa && !is_multiview;
 		const auto &caps = RD::get_singleton()->get_device_capabilities();
 		const bool timestamp_capable = caps.device_family != RDD::DEVICE_VULKAN || caps.draw_timestamps;
-		const bool timed = timestamp_capable && eligible && quality.resolved_water_tier() >= 1 && pixels >= 256;
+		const bool cut = !rb_data->prev_frame_valid;
+		const bool timed = timestamp_capable && eligible && !cut && quality.resolved_water_tier() >= 1 && pixels >= 256;
 		const bool completed = timed && read_water_times(view, frame_ms, water_ms, upper_ms);
 		rb_data->draw_budget = view.update(render_target, pixels, size, eligible, quality.resolved_water_tier(),
-				!rb_data->prev_frame_valid, quality.water_budget_frame_ms, quality.water_budget_target_ms, frame_ms, water_ms, upper_ms, completed);
+				cut, quality.water_budget_frame_ms, quality.water_budget_target_ms, frame_ms, water_ms, upper_ms, completed);
+		if (cut && view.last_readback != UINT64_MAX) {
+			// Results for this viewport can still be in flight from the previous
+			// camera. Only time steady frames tagged with the current view.
+			view.marker = "Water viewport " + itos(render_target.get_id()) + "/" + itos(frame);
+		}
 		water_pyramid = WaterRenderContract::reflect(rb_data->draw_budget.pyramid.active, quality.resolved_water_tier(), water_count);
 		if (!water_pyramid && rb->has_texture(SNAME("ange_water_refraction"), SNAME("scene_color_full"))) {
 			rb->clear_context(SNAME("ange_water_refraction"));

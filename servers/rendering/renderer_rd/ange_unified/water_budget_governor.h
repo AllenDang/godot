@@ -44,6 +44,11 @@ struct WaterBudgetGovernor {
 
 	void route(double projected_pixels, double viewport_pixels, bool eligible, int quality) {
 		bool first = !initialized || quality != screen_quality;
+		// A camera cut invalidates the old view's cost just as it invalidates
+		// coverage. In particular a fused pass may never isolate water for recovery.
+		if (!initialized && screen_quality >= 0) {
+			reset_timing();
+		}
 		screen_quality = quality;
 		coverage = std::clamp(projected_pixels / viewport_pixels, 0.0, 1.0);
 		if (!eligible || quality < 1 || projected_pixels < 256.0) {
