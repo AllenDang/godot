@@ -297,6 +297,10 @@ public:
 		PipelineHashMapRD<PipelineKey, ShaderData, void (ShaderData::*)(PipelineKey)> pipeline_hash_map;
 
 		RID version;
+		uint64_t code_revision = 0;
+		bool static_shadow = false;
+		LocalVector<uint32_t> shadow_texture_indices;
+		bool collect_static_shadow_inputs(const ShaderCompiler::GeneratedCode &p_code);
 
 		static const uint32_t VERTEX_INPUT_MASKS_SIZE = SHADER_VERSION_MAX * 2;
 		std::atomic<uint64_t> vertex_input_masks[VERTEX_INPUT_MASKS_SIZE] = {};
@@ -449,6 +453,10 @@ public:
 		bool lake_ppr = false;
 		uint32_t lake_layers = UINT32_MAX;
 		RID uniform_set;
+		uint64_t param_revision = 1;
+		uint64_t shadow_texture_code_revision = 0;
+		LocalVector<RID> shadow_textures;
+		bool has_static_shadow_inputs() const;
 		uint64_t last_pass = 0;
 		uint32_t index = 0;
 		RID next_pass;

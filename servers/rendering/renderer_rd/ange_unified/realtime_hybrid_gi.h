@@ -209,7 +209,7 @@ private:
 
 	GiScreenProbesShaderRD screen_shader;
 	RID screen_shader_version;
-	RID screen_pipeline[SCREEN_VARIANT_COUNT];
+	RID screen_pipeline[2][SCREEN_VARIANT_COUNT]; // [linear radiance][variant], AO only uses row 0.
 	RID screen_params_ubo;
 
 	RID linear_sampler;

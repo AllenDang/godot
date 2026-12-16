@@ -38,8 +38,79 @@
 
 using namespace RendererSceneRenderImplementation;
 
+bool SceneShaderAngeUnified::ShaderData::collect_static_shadow_inputs(const ShaderCompiler::GeneratedCode &p_code) {
+	if (uses_shared_shadow_material() || uses_camera_dependent_vertex() || uses_vertex_time || uses_point_size ||
+			uses_particle_trails || uses_screen_texture || uses_depth_texture || uses_normal_texture || single_layer_water ||
+			uses_water_linear_depth || uses_custom_light || uses_shadow_to_opacity || stencil_enabled || writes_depth ||
+			uses_alpha_clip || uses_alpha_antialiasing || uses_depth_prepass_alpha || wireframe || p_code.uses_global_textures) {
+		return false;
+	}
+	for (const auto &uniform : uniforms) {
+		if (uniform.value.scope != ShaderLanguage::ShaderNode::Uniform::SCOPE_LOCAL) {
+			return false;
+		}
+	}
+
+	// Whole-material flags include the color pass. Inspect the compiler's comment-free
+	// output, keeping every helper and both sides of any unrecognized condition.
+	// Only an exact braced negative shadow test is dead in SHADOW_PASS.
+	const String guard = "if (!IN_SHADOW_PASS)\n";
+	String body = p_code.stage_globals[ShaderCompiler::STAGE_VERTEX] + p_code.stage_globals[ShaderCompiler::STAGE_FRAGMENT];
+	for (const auto &stage : p_code.code) {
+		const String &src = stage.value;
+		int start = 0;
+		for (int pos = src.find(guard); pos >= 0; pos = src.find(guard, start)) {
+			body += src.substr(start, pos - start);
+			start = pos + guard.length();
+			while (start < src.length() && src[start] == '\t') {
+				++start;
+			}
+			if (start == src.length() || src[start] != '{') {
+				return false;
+			}
+			int depth = 1;
+			++start;
+			while (start < src.length() && depth != 0) {
+				depth += (src[start] == '{') - (src[start] == '}');
+				++start;
+			}
+			if (depth != 0) {
+				return false;
+			}
+		}
+		body += src.substr(start);
+	}
+	// These are the spatial builtin expansions registered in init(), including
+	// TIME and EXPOSURE (scene_data_block), camera, screen and engine samplers.
+	for (const char *input : { "scene_data", "view_matrix", "projection_matrix", "modelview", "read_viewport_size",
+				 "view_highp", "eye_offset", "ViewIndex", "OUTPUT_IS_MULTIVIEW", "gl_Frag", "gl_FrontFacing", "screen_uv", "INSTANCE_INDEX",
+				 "VERTEX_INDEX", "instance_custom", "water_", "ange_unified", "global_shader_uniforms" }) {
+		if (body.contains(input)) {
+			return false;
+		}
+	}
+	for (int i = 0; i < texture_uniforms.size(); ++i) {
+		const auto &texture = texture_uniforms[i];
+		// The compiler emits one declaration per stage. Check the emitted name
+		// before excluding any color-only binding, including sampler arguments.
+		const String name = "m_" + String(texture.name);
+		const String declaration = " " + name + ";";
+		if (texture.array_size || name.contains("__") || !p_code.stage_globals[ShaderCompiler::STAGE_VERTEX].contains(declaration) ||
+				!p_code.stage_globals[ShaderCompiler::STAGE_FRAGMENT].contains(declaration)) {
+			return false;
+		}
+		if (body.count(name) > 2) {
+			shadow_texture_indices.push_back(i);
+		}
+	}
+	return true;
+}
+
 void SceneShaderAngeUnified::ShaderData::set_code(const String &p_code) {
 	code = p_code;
+	++code_revision; // version_set_code can retain the same version RID.
+	static_shadow = false;
+	shadow_texture_indices.clear();
 	ubo_size = 0;
 	uniforms.clear();
 	_clear_vertex_input_mask_cache();
@@ -297,6 +368,7 @@ void SceneShaderAngeUnified::ShaderData::set_code(const String &p_code) {
 	}
 
 	uses_blend_alpha = blend_mode_uses_blend_alpha(BlendMode(blend_mode));
+	static_shadow = collect_static_shadow_inputs(gen_code);
 }
 
 bool SceneShaderAngeUnified::ShaderData::is_animated() const {
@@ -585,7 +657,52 @@ void SceneShaderAngeUnified::MaterialData::set_next_pass(RID p_pass) {
 	next_pass = p_pass;
 }
 
+bool SceneShaderAngeUnified::MaterialData::has_static_shadow_inputs() const {
+	if (!shader_data->static_shadow || shadow_textures.size() != shader_data->shadow_texture_indices.size() ||
+			(!shadow_textures.is_empty() && shadow_texture_code_revision != shader_data->code_revision)) {
+		return false;
+	}
+	RD *rd = RD::get_singleton();
+	if ((shader_data->ubo_size || !shader_data->texture_uniforms.is_empty()) && !rd->uniform_set_is_valid(uniform_set)) {
+		return false;
+	}
+	// RD starts image uploads without a tracker and permanently installs one
+	// before the first write (even an in-place update through a shared view).
+	// Recheck on every candidate, since such writes need not dirty a material.
+	for (RID id : shadow_textures) {
+		const RD::Texture *tex = rd->texture_owner.get_or_null(id);
+		if (!tex || !tex->has_initial_data || tex->owner.is_valid() || tex->draw_tracker) {
+			return false;
+		}
+	}
+	return true;
+}
+
 bool SceneShaderAngeUnified::MaterialData::update_parameters(const HashMap<StringName, Variant> &p_parameters, bool p_uniform_dirty, bool p_textures_dirty) {
+	if (p_uniform_dirty || p_textures_dirty) {
+		++param_revision;
+	}
+	// Mirror only the scalar local bindings that update_textures will resolve.
+	// A uniform-only edit does not rebind textures, even after a proxy changes.
+	if (p_textures_dirty) {
+		shadow_texture_code_revision = shader_data->code_revision;
+		shadow_textures.clear();
+		if (shader_data->static_shadow) {
+			for (uint32_t index : shader_data->shadow_texture_indices) {
+				const auto &texture = shader_data->texture_uniforms[index];
+				const Variant *value = p_parameters.getptr(texture.name);
+				if ((value && value->get_type() != Variant::RID) || (!value && shader_data->default_texture_params.has(texture.name))) {
+					break;
+				}
+				const RID id = value ? RID(*value) : RID();
+				if (id.is_valid()) {
+					shadow_textures.push_back(RendererRD::TextureStorage::get_singleton()->texture_get_rd_texture(id, texture.use_color));
+				} else {
+					shadow_textures.push_back(get_default_texture_id(texture.type, texture.hint));
+				}
+			}
+		}
+	}
 	const Variant *lake = p_parameters.getptr(SNAME("lake_ppr_enabled"));
 	lake_ppr = shader_data->single_layer_water && (lake ? bool(*lake) : bool(shader_data->get_default_parameter(SNAME("lake_ppr_enabled"))));
 	if (lake_ppr) {

@@ -13,6 +13,7 @@ layout(local_size_x = 8, local_size_y = 8) in;
 #ifdef AO_ONLY
 layout(r32f, set = 0, binding = 0) uniform writeonly image2D dst_gi;
 #else
+layout(constant_id = 0) const bool linear_radiance = false;
 layout(rgba16f, set = 0, binding = 0) uniform writeonly image2D dst_gi;
 layout(set = 0, binding = 1) uniform sampler2D prev_color_mip_tex;
 #endif
@@ -130,7 +131,7 @@ void integrate_open_directions_2d(uint mask, hvec3 up_v, hvec3 view_v, hvec3 tan
 
 void main() {
 	ivec2 p = ivec2(gl_GlobalInvocationID.xy);
-	ivec2 size = imageSize(dst_gi);
+	ivec2 size = params.mip_size_hi[0].xy;
 	if (any(greaterThanEqual(p, size))) {
 		return;
 	}
@@ -165,8 +166,8 @@ void main() {
 	float inv_half_radius = 2.0 / max(radius, 1e-5);
 	float p23 = params.proj[2][3];
 	float p33 = params.proj[3][3];
-	float footprint = 1.0 / (abs(uv_per_meter.x) * float(size.x));
 	vec2 px_pm_vec = uv_per_meter * vec2(size);
+	float footprint = 1.0 / abs(px_pm_vec.x);
 	float base_thickness = min(max(0.30 * radius, 1.5 * footprint), 0.75 * radius);
 	uint h = hilbert_index(uvec2(p) & 63u);
 	vec2 noise = fract(0.5 + vec2(0.7548776865, 0.5698403120) * float(h));
@@ -284,7 +285,7 @@ void main() {
 					half facing = dot(hit_n, -dir_h);
 					if (facing > half(0.0)) {
 						vec3 sample_rgb = texelFetch(prev_color_mip_tex, q, lod).rgb;
-						bounce += hvec3(params.linear_radiance != 0 ? gi_compress_highlights(sample_rgb) : sample_rgb) *
+						bounce += hvec3(linear_radiance ? gi_compress_highlights(sample_rgb) : sample_rgb) *
 								half(float(bitCount(new_bits)) * 0.03125 * slice_weight * float(facing) * w);
 					}
 				}

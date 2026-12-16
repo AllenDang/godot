@@ -263,8 +263,16 @@ void RealtimeHybridGI::initialize() {
 
 		screen_shader.initialize(screen_variants, fp16_def);
 		screen_shader_version = screen_shader.version_create();
+		RD::PipelineSpecializationConstant linear;
+		linear.type = RD::PIPELINE_SPECIALIZATION_CONSTANT_TYPE_BOOL;
+		linear.constant_id = 0;
+		linear.bool_value = true;
 		for (int i = 0; i < SCREEN_VARIANT_COUNT; i++) {
-			screen_pipeline[i] = rd->compute_pipeline_create(screen_shader.version_get_shader(screen_shader_version, i));
+			const RID shader = screen_shader.version_get_shader(screen_shader_version, i);
+			screen_pipeline[0][i] = rd->compute_pipeline_create(shader);
+			if (i != SCREEN_AO_ONLY) {
+				screen_pipeline[1][i] = rd->compute_pipeline_create(shader, { linear });
+			}
 		}
 		screen_params_ubo = rd->uniform_buffer_create(sizeof(ScreenGiParamsCPU));
 
@@ -291,9 +299,17 @@ void RealtimeHybridGI::free() {
 		return;
 	}
 	RD *rd = RD::get_singleton();
-	for (RID id : { irradiance_l0_ping[0], irradiance_l0_ping[1], direction_l1_tex, rsm_flux_tex, rsm_normal_tex, rsm_depth_tex, fallback_white_2d, fallback_bent, denoise_pipeline[SCREEN_FULL], denoise_pipeline[SCREEN_AO_ONLY], denoise_pipeline[SCREEN_WITH_GUIDE], probe_pipeline, probe_params_ubo, screen_pipeline[SCREEN_FULL], screen_pipeline[SCREEN_AO_ONLY], screen_pipeline[SCREEN_WITH_GUIDE], screen_params_ubo, guide_pipeline, linear_sampler, nearest_sampler, water_mip_sampler, water_repeat_sampler }) {
+	for (RID id : { irradiance_l0_ping[0], irradiance_l0_ping[1], direction_l1_tex, rsm_flux_tex, rsm_normal_tex, rsm_depth_tex, fallback_white_2d, fallback_bent, denoise_pipeline[SCREEN_FULL], denoise_pipeline[SCREEN_AO_ONLY], denoise_pipeline[SCREEN_WITH_GUIDE], probe_pipeline, probe_params_ubo, screen_params_ubo, guide_pipeline, linear_sampler, nearest_sampler, water_mip_sampler, water_repeat_sampler }) {
 		if (id.is_valid()) {
 			rd->free_rid(id);
+		}
+	}
+	for (auto &pipelines : screen_pipeline) {
+		for (RID &pipeline : pipelines) {
+			if (pipeline.is_valid()) {
+				rd->free_rid(pipeline);
+				pipeline = RID();
+			}
 		}
 	}
 	probe_params_ubo = RID();
@@ -1367,7 +1383,7 @@ void RealtimeHybridGI::update_world_and_screen_probes(
 		rc.screen_uset[dst] = screen_set;
 	}
 	RENDER_TIMESTAMP("GI Screen Probes");
-	dispatch(screen_pipeline[screen_variant], screen_set);
+	dispatch(screen_pipeline[!ao_only && rc.water_layout][screen_variant], screen_set);
 
 	if (!filter) {
 		r_screen.short_range = raw;

@@ -193,12 +193,14 @@ private:
 		RID fallback;
 		RID source_atlas;
 		Size2i size;
+		Size2i quadrant_tiles;
+		bool active = false;
 
 		RID texture_for(RID p_atlas) const {
-			return source_atlas.is_valid() && source_atlas == p_atlas ? dilated : fallback;
+			return active && source_atlas.is_valid() && source_atlas == p_atlas ? dilated : fallback;
 		}
 	} shadow_tiles;
-	void _update_directional_shadow_tiles(const RenderDataRD *p_render_data);
+	void _update_directional_shadow_tiles(const RenderDataRD *p_render_data, bool p_directional_reused);
 
 	SdsmReduceShaderRD sdsm_shader;
 	RID sdsm_version;
@@ -394,7 +396,7 @@ private:
 	void _render_shadow_begin();
 	void _render_shadow_append(RID p_framebuffer, const PagedArray<RenderGeometryInstance *> &p_instances, const Projection &p_projection, const Transform3D &p_transform, float p_zfar, float p_bias, float p_normal_bias, bool p_use_dp, bool p_use_dp_flip, bool p_use_pancake, float p_lod_distance_multiplier = 0.0f, float p_screen_mesh_lod_threshold = 0.0f, const Rect2i &p_rect = Rect2i(), bool p_flip_y = false, bool p_clear_region = true, bool p_begin = true, bool p_end = true, RenderingServerTypes::RenderInfo *p_render_info = nullptr, const Transform3D &p_main_cam_transform = Transform3D(), bool p_is_directional = false, int32_t p_cascade_index = 0, PassMode p_override_mode = PASS_MODE_SHADOW, float p_split_far = 0.0f);
 	void _render_shadow_process();
-	void _render_shadow_end(Ref<RenderSceneBuffersRD> p_rb = Ref<RenderSceneBuffersRD>(), bool p_far_leaf_cutout = true);
+	bool _render_shadow_end(Ref<RenderSceneBuffersRD> p_rb = Ref<RenderSceneBuffersRD>(), bool p_far_leaf_cutout = true, uint32_t p_directional_count = 0);
 
 	void _render_scene_shadows(RenderDataRD *p_render_data, RID p_primary_sun, const Vector3 &p_sun_direction);
 	TileLightFeatures _build_unified_lighting_and_shadows(RenderDataRD *p_render_data, Ref<RenderBufferDataAngeUnified> p_rb_data, bool p_is_reflection_probe, const Color &p_default_bg_color, const Color &p_flat_reflection, bool p_water, bool p_has_water, bool p_time_water);
@@ -621,22 +623,54 @@ private:
 	// The directional atlas is shared across views. Only its last complete
 	// contents can be reused, and only for the identical ordered draw list.
 	struct DirectionalShadowCache {
+		struct Flora {
+			uint64_t shadow_key = 0;
+			uint64_t rb_id = 0;
+			ObjectID callback_id;
+			StringName method;
+			bool has_shadow = false;
+			bool accepts_cutout = false;
+
+			bool operator==(const Flora &p_other) const {
+				return has_shadow == p_other.has_shadow && shadow_key == p_other.shadow_key && rb_id == p_other.rb_id &&
+						callback_id == p_other.callback_id && method == p_other.method && accepts_cutout == p_other.accepts_cutout;
+			}
+		} flora;
 		struct Caster {
 			RID vertices;
 			RID shadow_vertices;
+			const void *surface;
+			RID shader_version;
+			RID material;
+			RID material_uniform_set;
+			uint64_t code_revision;
+			uint64_t param_revision;
 			Transform3D transform;
 			uint32_t lod;
 			bool double_sided;
+			bool mirror;
+			bool non_uniform_scale;
+			bool shared;
+
+			bool operator==(const Caster &p_other) const {
+				return vertices == p_other.vertices && shadow_vertices == p_other.shadow_vertices && surface == p_other.surface &&
+						shader_version == p_other.shader_version && code_revision == p_other.code_revision && shared == p_other.shared &&
+						material == p_other.material && material_uniform_set == p_other.material_uniform_set && param_revision == p_other.param_revision &&
+						transform == p_other.transform && lod == p_other.lod && double_sided == p_other.double_sided &&
+						mirror == p_other.mirror && non_uniform_scale == p_other.non_uniform_scale;
+			}
 		};
 		LocalVector<SceneState::ShadowPass> cascades;
 		LocalVector<Caster> casters;
+		RendererRD::MaterialStorage::Samplers samplers;
+		RID atlas;
 		Size2i size;
 		uint64_t epoch = 0;
 		uint64_t frame = 0;
 		bool far_leaf_cutout = false;
 		bool valid = false;
 	} directional_shadow_cache;
-	bool _reuse_directional_shadow_atlas(uint32_t p_begin, uint32_t p_end, Size2i p_size, bool p_far_leaf_cutout);
+	bool _reuse_directional_shadow_atlas(uint32_t p_end, RID p_atlas, Size2i p_size, bool p_far_leaf_cutout, const DirectionalShadowCache::Flora &p_flora);
 
 	struct RenderList {
 		LocalVector<GeometryInstanceSurfaceDataCache *> elements;
