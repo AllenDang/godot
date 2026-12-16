@@ -40,6 +40,7 @@ using namespace RendererSceneRenderImplementation;
 
 void SceneShaderAngeUnified::ShaderData::set_code(const String &p_code) {
 	code = p_code;
+	uses_dynamic_voxel_inputs = true;
 	ubo_size = 0;
 	uniforms.clear();
 	_clear_vertex_input_mask_cache();
@@ -150,6 +151,9 @@ void SceneShaderAngeUnified::ShaderData::set_code(const String &p_code) {
 	actions.usage_flag_pointers["SSS_TRANSMITTANCE_DEPTH"] = &uses_transmittance;
 
 	actions.usage_flag_pointers["DISCARD"] = &uses_discard;
+	bool external_input = false;
+	actions.usage_flag_pointers["MAIN_CAM_INV_VIEW_MATRIX"] = &external_input;
+	actions.usage_flag_pointers["EXPOSURE"] = &external_input;
 	actions.usage_flag_pointers["TIME"] = &uses_time;
 	actions.usage_flag_pointers["ROUGHNESS"] = &uses_roughness;
 	actions.usage_flag_pointers["NORMAL"] = &uses_normal;
@@ -274,6 +278,17 @@ void SceneShaderAngeUnified::ShaderData::set_code(const String &p_code) {
 	ubo_size = gen_code.uniform_total_size;
 	ubo_offsets = gen_code.uniform_offsets;
 	texture_uniforms = gen_code.texture_uniforms;
+
+	// Render targets, streaming textures, global/instance uniforms and time
+	// can change between captures without a mesh or material mutation.
+	uses_dynamic_voxel_inputs = external_input || uses_time || uses_vertex_time || uses_fragment_time ||
+			!texture_uniforms.is_empty() || uses_screen_texture || uses_depth_texture || uses_normal_texture;
+	for (const auto &uniform : uniforms) {
+		if (uniform.value.scope != ShaderLanguage::ShaderNode::Uniform::SCOPE_LOCAL) {
+			uses_dynamic_voxel_inputs = true;
+			break;
+		}
+	}
 
 	pipeline_hash_map.clear_pipelines();
 

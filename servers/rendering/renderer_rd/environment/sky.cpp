@@ -1588,7 +1588,7 @@ void SkyRD::update_radiance_buffers(Ref<RenderSceneBuffersRD> p_render_buffers, 
 		sky->baked_exposure = p_luminance_multiplier;
 		sky->reflection.dirty = false;
 		sky->radiance_revision++;
-		RendererUtilities::bump_gi_scene_mutation_epoch();
+		RendererUtilities::bump_gi_lighting_mutation_epoch();
 
 	} else {
 		if (sky_mode == RSE::SKY_MODE_INCREMENTAL && sky->processing_layer < max_processing_layer) {
@@ -1600,7 +1600,7 @@ void SkyRD::update_radiance_buffers(Ref<RenderSceneBuffersRD> p_render_buffers, 
 
 			sky->processing_layer++;
 			sky->radiance_revision++;
-			RendererUtilities::bump_gi_scene_mutation_epoch();
+			RendererUtilities::bump_gi_lighting_mutation_epoch();
 		}
 	}
 }
@@ -1717,7 +1717,7 @@ void SkyRD::invalidate_sky(Sky *p_sky) {
 		p_sky->dirty_list = dirty_sky_list;
 		dirty_sky_list = p_sky;
 		p_sky->radiance_revision++;
-		RendererUtilities::bump_gi_scene_mutation_epoch();
+		RendererUtilities::bump_gi_lighting_mutation_epoch();
 	}
 }
 
@@ -2247,7 +2247,7 @@ void SkyRD::process_captures() {
 		}
 		sky->blend_weight = CLAMP((now - sky->blend_started) / 0.2, 0.0, 1.0);
 		sky->radiance_revision++;
-		RendererUtilities::bump_gi_scene_mutation_epoch();
+		RendererUtilities::bump_gi_lighting_mutation_epoch();
 		if (sky->blend_weight < 1.0) {
 			RenderingServerDefault::redraw_request();
 			continue;

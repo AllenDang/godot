@@ -81,24 +81,30 @@ void RenderAngeUnified::ForwardIDStorageUnified::free_forward_id(RendererRD::For
 
 void RenderAngeUnified::ForwardIDStorageUnified::map_forward_id(RendererRD::ForwardIDType p_type, RendererRD::ForwardID p_id, uint32_t p_index, uint64_t p_last_pass) {
 	forward_id_allocators[p_type].map[p_id] = p_index;
-	forward_id_allocators[p_type].last_pass[p_id] = p_last_pass;
+	// A second camera in the same frame can replace the entire light buffer.
+	const bool local = p_type == RendererRD::FORWARD_ID_TYPE_OMNI_LIGHT || p_type == RendererRD::FORWARD_ID_TYPE_SPOT_LIGHT || p_type == RendererRD::FORWARD_ID_TYPE_AREA_LIGHT;
+	forward_id_allocators[p_type].last_pass[p_id] = local ? light_pass : p_last_pass;
 }
 
-void RenderAngeUnified::fill_push_constant_instance_indices(SceneState::InstanceData *p_instance_data, const GeometryInstanceAngeUnified *p_instance, uint64_t p_current_frame, bool p_gbuffer_only) {
-	auto pack_ids = [&](RendererRD::ForwardIDType p_type, const RendererRD::ForwardID *p_ids, uint32_t p_count, uint32_t *r_out) {
+void RenderAngeUnified::fill_push_constant_instance_indices(SceneState::InstanceData *p_instance_data, const GeometryInstanceSurfaceDataCache *p_surface, RenderElementInfo &r_info, uint64_t p_current_frame, bool p_gbuffer_only) {
+	const GeometryInstanceAngeUnified *p_instance = p_surface->owner;
+	const bool filter_lights = !p_surface->shader->uses_custom_light && !p_surface->shader->uses_shadow_to_opacity;
+	auto pack_ids = [&](RendererRD::ForwardIDType p_type, const RendererRD::ForwardID *p_ids, uint32_t p_count, uint32_t *r_out, RSE::LightType p_light_type = RSE::LIGHT_DIRECTIONAL) {
 		if (p_count == 0) {
 			r_out[0] = 0xFFFFFFFFu;
 			r_out[1] = 0xFFFFFFFFu;
-			return;
+			return SceneShaderAngeUnified::SHADER_COUNT_NONE;
 		}
 		uint32_t packed[2] = { 0xFFFFFFFFu, 0xFFFFFFFFu };
 		uint32_t idx = 0;
+		const bool local = p_type != RendererRD::FORWARD_ID_TYPE_DECAL;
+		const uint64_t pass = local ? forward_id_storage_unified->light_pass : p_current_frame;
 		const ForwardIDStorageUnified::ForwardIDAllocator &alloc = forward_id_storage_unified->forward_id_allocators[p_type];
 		for (uint32_t i = 0; i < p_count && idx < 8; i++) {
 			RendererRD::ForwardID fid = p_ids[i];
-			if (alloc.last_pass[fid] == p_current_frame) {
+			if (alloc.last_pass[fid] == pass) {
 				uint32_t mapped = alloc.map[fid];
-				if (mapped < 0xFFu) {
+				if (mapped < 0xFFu && !(local && filter_lights && RendererRD::LightStorage::get_singleton()->is_local_light_zero_emission(p_light_type, mapped))) {
 					uint32_t ofs = idx < 4 ? 0 : 1;
 					uint32_t shift = (idx & 0x3) << 3;
 					packed[ofs] = (packed[ofs] & ~(0xFFu << shift)) | (mapped << shift);
@@ -108,11 +114,12 @@ void RenderAngeUnified::fill_push_constant_instance_indices(SceneState::Instance
 		}
 		r_out[0] = packed[0];
 		r_out[1] = packed[1];
+		return SceneShaderAngeUnified::shader_count_for(idx);
 	};
 
 	pack_ids(RendererRD::FORWARD_ID_TYPE_DECAL, p_instance->decals, p_instance->decals_count, p_instance_data->decals);
 	if (p_gbuffer_only || (p_instance->omni_light_count | p_instance->spot_light_count | p_instance->area_light_count | p_instance->reflection_probe_count) == 0u) {
-		// G-buffer pass (Subpass 0) only evaluates decals; forward/alpha passes with zero paired lights/probes fill directly.
+		// G-buffer only evaluates decals. Forward draws with no pairs also fill directly.
 		p_instance_data->omni_lights[0] = 0xFFFFFFFFu;
 		p_instance_data->omni_lights[1] = 0xFFFFFFFFu;
 		p_instance_data->spot_lights[0] = 0xFFFFFFFFu;
@@ -124,9 +131,9 @@ void RenderAngeUnified::fill_push_constant_instance_indices(SceneState::Instance
 		return;
 	}
 
-	pack_ids(RendererRD::FORWARD_ID_TYPE_OMNI_LIGHT, p_instance->omni_lights, p_instance->omni_light_count, p_instance_data->omni_lights);
-	pack_ids(RendererRD::FORWARD_ID_TYPE_SPOT_LIGHT, p_instance->spot_lights, p_instance->spot_light_count, p_instance_data->spot_lights);
-	pack_ids(RendererRD::FORWARD_ID_TYPE_AREA_LIGHT, p_instance->area_lights, p_instance->area_light_count, p_instance_data->area_lights);
+	r_info.omni_lights = pack_ids(RendererRD::FORWARD_ID_TYPE_OMNI_LIGHT, p_instance->omni_lights, p_instance->omni_light_count, p_instance_data->omni_lights, RSE::LIGHT_OMNI);
+	r_info.spot_lights = pack_ids(RendererRD::FORWARD_ID_TYPE_SPOT_LIGHT, p_instance->spot_lights, p_instance->spot_light_count, p_instance_data->spot_lights, RSE::LIGHT_SPOT);
+	r_info.area_lights = pack_ids(RendererRD::FORWARD_ID_TYPE_AREA_LIGHT, p_instance->area_lights, p_instance->area_light_count, p_instance_data->area_lights, RSE::LIGHT_AREA);
 
 	uint32_t rprobes[2] = { 0xFFFFFFFFu, 0xFFFFFFFFu };
 	if (p_instance->reflection_probe_count > 0) {
@@ -2024,6 +2031,44 @@ void RenderAngeUnified::_render_scene_shadows(RenderDataRD *p_render_data, RID p
 	}
 }
 
+bool RenderAngeUnified::_update_voxel_surfaces(const PagedArray<RenderGeometryInstance *> &p_region) {
+	// Match exactly the opaque surfaces submitted by PASS_MODE_VOXEL. Visibility
+	// ranges can change membership within a single snapped probe region.
+	bool same = voxel_surfaces_valid;
+	voxel_surfaces_valid = false;
+	if (world_voxels.uses_reflections() || get_debug_draw_mode() != RSE::VIEWPORT_DEBUG_DRAW_DISABLED) {
+		return false;
+	}
+	uint32_t count = 0;
+	for (uint32_t i = 0; i < p_region.size(); ++i) {
+		const auto *inst = static_cast<const GeometryInstanceAngeUnified *>(p_region[i]);
+		for (const auto *surf = inst->surface_caches; surf; surf = surf->next) {
+			if (!(surf->flags & GeometryInstanceSurfaceDataCache::FLAG_PASS_OPAQUE)) {
+				continue;
+			}
+			if (inst->data->base_type != RSE::INSTANCE_MESH || inst->mesh_instance.is_valid() || inst->data->skeleton.is_valid() ||
+					surf->shader->uses_dynamic_voxel_inputs || surf->shader->unshaded) {
+				return false;
+			}
+			const VoxelSurface current{ inst->voxel_revision, surf->material->param_version, surf->shader->pipeline_hash_map.get_clear_generation() };
+			if (count == voxel_surfaces.size()) {
+				same = false;
+				voxel_surfaces.push_back(current);
+			} else {
+				VoxelSurface &old = voxel_surfaces[count];
+				same = same && old.instance_revision == current.instance_revision &&
+						old.material_version == current.material_version && old.shader_generation == current.shader_generation;
+				old = current;
+			}
+			++count;
+		}
+	}
+	same = same && count == voxel_surfaces.size();
+	voxel_surfaces.resize(count);
+	voxel_surfaces_valid = true;
+	return same;
+}
+
 RenderAngeUnified::TileLightFeatures RenderAngeUnified::_build_unified_lighting_and_shadows(RenderDataRD *p_render_data, Ref<RenderBufferDataAngeUnified> p_rb_data, bool p_is_reflection_probe, const Color &p_default_bg_color, const Color &p_flat_reflection) {
 	RendererRD::LightStorage *light_storage = RendererRD::LightStorage::get_singleton();
 	const uint64_t frame = RSG::rasterizer->get_frame_number();
@@ -2126,7 +2171,7 @@ RenderAngeUnified::TileLightFeatures RenderAngeUnified::_build_unified_lighting_
 
 		RendererRD::ForwardID fid = light_storage->light_instance_get_forward_id(li);
 		const auto &alloc = forward_id_storage_unified->forward_id_allocators[fid_type];
-		if ((uint32_t)fid >= alloc.last_pass.size() || alloc.last_pass[fid] != frame) {
+		if ((uint32_t)fid >= alloc.last_pass.size() || alloc.last_pass[fid] != forward_id_storage_unified->light_pass) {
 			continue;
 		}
 		uint32_t buf_idx = alloc.map[fid];
@@ -2226,22 +2271,23 @@ RenderAngeUnified::TileLightFeatures RenderAngeUnified::_build_unified_lighting_
 			sun_mask = light_storage->light_get_cull_mask(base);
 			indirect_sun *= light_storage->light_get_param(base, RSE::LIGHT_PARAM_INDIRECT_ENERGY) * (light_storage->light_is_negative(base) ? -1.0f : 1.0f);
 		}
-		world_voxels.begin_capture(p_render_data, sun_dir_to_light, indirect_sun, sun_mask, is_using_physical_light_units());
 		const auto &region = p_render_data->render_sdfgi_regions[0].instances;
-		const Vector3 center = world_voxels.get_bounds(true).get_center();
-		Projection projection;
-		projection.set_orthogonal(-16, 16, -16, 16, 0.05, 33.0);
-		_render_shadow_begin();
-		for (int axis = 0; axis < 3; axis++) {
-			Vector3 z;
-			z[axis] = 1.0;
-			Vector3 up = axis == 1 ? Vector3(0, 0, 1) : Vector3(0, 1, 0);
-			Transform3D capture(Basis::looking_at(-z, up), center + 16.5 * z);
-			_render_shadow_append(world_voxels.get_framebuffer(), region, projection, capture, 33.0f, 0, 0, false, false, false,
-					1.0f, 0.0f, Rect2i(), true, true, true, true, nullptr, cam_xform, false, axis, PASS_MODE_VOXEL);
+		if (world_voxels.begin_capture(p_render_data, sun_dir_to_light, indirect_sun, sun_mask, is_using_physical_light_units(), _update_voxel_surfaces(region))) {
+			const Vector3 center = world_voxels.get_bounds(true).get_center();
+			Projection projection;
+			projection.set_orthogonal(-16, 16, -16, 16, 0.05, 33.0);
+			_render_shadow_begin();
+			for (int axis = 0; axis < 3; axis++) {
+				Vector3 z;
+				z[axis] = 1.0;
+				Vector3 up = axis == 1 ? Vector3(0, 0, 1) : Vector3(0, 1, 0);
+				Transform3D capture(Basis::looking_at(-z, up), center + 16.5 * z);
+				_render_shadow_append(world_voxels.get_framebuffer(), region, projection, capture, 33.0f, 0, 0, false, false, false,
+						1.0f, 0.0f, Rect2i(), true, true, true, true, nullptr, cam_xform, false, axis, PASS_MODE_VOXEL);
+			}
+			_render_shadow_process();
+			_render_shadow_end(Ref<RenderSceneBuffersRD>());
 		}
-		_render_shadow_process();
-		_render_shadow_end(Ref<RenderSceneBuffersRD>());
 	}
 	world_voxels.integrate(frame);
 
@@ -2428,6 +2474,7 @@ void RenderAngeUnified::_render_scene(RenderDataRD *p_render_data, const Color &
 
 	uint32_t directional_light_count = 0;
 	uint32_t positional_light_count = 0;
+	forward_id_storage_unified->light_pass++;
 	light_storage->update_light_buffers(p_render_data, *p_render_data->lights, p_render_data->scene_data->cam_transform, p_render_data->shadow_atlas, using_shadows, directional_light_count, positional_light_count, p_render_data->directional_light_soft_shadows, shadow_types);
 	texture_storage->update_decal_buffer(*p_render_data->decals, p_render_data->scene_data->cam_transform);
 	p_render_data->directional_light_count = directional_light_count;
@@ -4045,10 +4092,13 @@ void RenderAngeUnified::_fill_instance_data(RenderListType p_render_list, uint32
 		instance_data.instance_uniforms_ofs = uint32_t(inst->shader_uniforms_offset);
 		instance_data.set_lightmap_uv_scale(inst->lightmap_uv_scale);
 
-		if (p_render_list != RENDER_LIST_SECONDARY) {
-			fill_push_constant_instance_indices(&instance_data, inst, frame, p_gbuffer_only);
+		RenderElementInfo &info = rl->element_info[p_offset + i];
+		info.value = uint32_t(surface->sort.sort_key1 & 0x1FF);
+		if (p_render_list != RENDER_LIST_SECONDARY && p_render_list != RENDER_LIST_ALPHA) {
+			fill_push_constant_instance_indices(&instance_data, surface, info, frame, p_gbuffer_only);
 		} else {
-			// Shadow / depth-only / RSM secondary passes never sample local lights, decals, or reflection probes.
+			// PASS_MODE_COLOR_TRANSPARENT, like secondary passes, specializes
+			// all three local light counts, decals and reflection probes to zero.
 			instance_data.omni_lights[0] = 0xFFFFFFFFu;
 			instance_data.omni_lights[1] = 0xFFFFFFFFu;
 			instance_data.spot_lights[0] = 0xFFFFFFFFu;
@@ -4070,8 +4120,6 @@ void RenderAngeUnified::_fill_instance_data(RenderListType p_render_list, uint32
 		instance_data.set_compressed_aabb(surface->compressed_aabb);
 		instance_data.material_feedback_index = material_feedback_index;
 		instance_data.set_uv_scale(surface->compressed_uv_scale);
-
-		rl->element_info[p_offset + i].value = uint32_t(surface->sort.sort_key1 & 0x1FF);
 	}
 
 	if (p_update_buffer && element_total > 0u) {
@@ -4430,9 +4478,9 @@ void RenderAngeUnified::_render_list_template(RenderingDevice::DrawListID p_draw
 			if constexpr (p_pass_mode == PASS_MODE_COLOR) {
 				pipeline_specialization.use_light_projector = inst->use_projector;
 				pipeline_specialization.use_light_soft_shadows = inst->use_soft_shadow;
-				pipeline_specialization.omni_lights = SceneShaderAngeUnified::shader_count_for(inst->omni_light_count);
-				pipeline_specialization.spot_lights = SceneShaderAngeUnified::shader_count_for(inst->spot_light_count);
-				pipeline_specialization.area_lights = SceneShaderAngeUnified::shader_count_for(inst->area_light_count);
+				pipeline_specialization.omni_lights = element_info.omni_lights;
+				pipeline_specialization.spot_lights = element_info.spot_lights;
+				pipeline_specialization.area_lights = element_info.area_lights;
 				pipeline_specialization.reflection_probes = SceneShaderAngeUnified::shader_count_for(p_params->allow_reflection_probes ? inst->reflection_probe_count : 0);
 				pipeline_specialization.decals = inst->decals_count > 0;
 			} else if constexpr (p_pass_mode == PASS_MODE_GBUFFER) {
@@ -4727,6 +4775,9 @@ void RenderAngeUnified::GeometryInstanceAngeUnified::set_transform(const Transfo
 		prev_transform_change_frame = frame;
 		prev_transform_dirty = true;
 	}
+	if (transform != p_transform) {
+		voxel_revision = ++RenderAngeUnified::get_singleton()->voxel_revision;
+	}
 	RenderGeometryInstanceBase::set_transform(p_transform, p_aabb, p_transformed_aabb);
 	RendererRD::MaterialStorage::store_transform_transposed_3x4(transform, transform_3x4);
 }
@@ -4777,6 +4828,18 @@ uint32_t RenderAngeUnified::get_max_lights_total() {
 
 uint32_t RenderAngeUnified::get_max_lights_per_mesh() {
 	return ANGE_ZBIN_MAX_LIGHTS;
+}
+
+bool RenderAngeUnified::GeometryInstanceAngeUnified::can_ignore_zero_emission_lights() const {
+	if (dirty_list_element.in_list()) {
+		return false; // Surface caches have yet to be rebuilt.
+	}
+	for (const GeometryInstanceSurfaceDataCache *surface = surface_caches; surface; surface = surface->next) {
+		if (surface->shader->uses_custom_light || surface->shader->uses_shadow_to_opacity) {
+			return false;
+		}
+	}
+	return true;
 }
 
 void RenderAngeUnified::GeometryInstanceAngeUnified::clear_light_instances() {
@@ -5033,6 +5096,7 @@ void RenderAngeUnified::_geometry_instance_update(RenderGeometryInstance *p_geom
 	RendererRD::ParticlesStorage *particles_storage = RendererRD::ParticlesStorage::get_singleton();
 	GeometryInstanceAngeUnified *ginstance = static_cast<GeometryInstanceAngeUnified *>(p_geometry_instance);
 
+	ginstance->voxel_revision = ++voxel_revision;
 	if (ginstance->data->dirty_dependencies) {
 		ginstance->data->dependency_tracker.update_begin();
 	}

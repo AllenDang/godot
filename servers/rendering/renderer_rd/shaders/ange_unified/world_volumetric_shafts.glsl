@@ -28,12 +28,12 @@ layout(push_constant, std430) uniform Shafts {
 
 // Logarithmic probes along the light ray. Stagger them between integration
 // samples, sharing the max-height pyramid already built for aerial perspective.
-float mountain_light(vec3 world, vec3 sun, float jitter) {
+float mountain_light(vec3 world, vec3 sun, float jitter, float max_h) {
 	float visibility = 1.0;
 	float distance_m = 65.0 * exp2(1.5 * jitter);
 	for (int j = 0; j < 3; ++j) {
 		vec3 q = world + sun * distance_m;
-		if (q.y > max(shaft.heights.x + shaft.heights.y, shaft.heights.w)) break;
+		if (q.y > max_h) break;
 		vec2 uv = (q.xz - shaft.rect.xy) * shaft.rect.zw;
 		float height = -10000.0;
 		if (shaft.rect.z > 0.0 && all(lessThanEqual(abs(uv-0.5), vec2(0.5)))) {
@@ -44,6 +44,7 @@ float mountain_light(vec3 world, vec3 sun, float jitter) {
 				height = shaft.heights.w * textureLod(horizon_max_height, uv, float(j)).r;
 		}
 		visibility = min(visibility, smoothstep(-0.035, 0.035, (q.y - height) / distance_m));
+		if (visibility == 0.0) break;
 		distance_m *= 4.6;
 	}
 	return visibility;
@@ -87,6 +88,17 @@ void main() {
 	float start = 0.0, T = 1.0, lit = 0.0, moment = 0.0;
 	mat3 to_view = transpose(mat3(view.camera));
 	vec3 o = to_view * (eye - view.camera[3].xyz), d = to_view * ray;
+	float max_h = max(shaft.heights.x + shaft.heights.y, shaft.heights.w);
+	if (shaft.rect.z <= 0.0 && shaft.heights.w <= 0.0) {
+		// Without maps the old taps still test a -10000 m sentinel. Above
+		// this bound even the longest third tap has saturated to one.
+		max_h = min(max_h, -10000.0 + 0.035 * (65.0 * 3.0 * 4.6 * 4.6));
+	}
+	bool has_cloud = shaft.cloud.x >= 0.5 && shaft.cloud.z > 0.0;
+	bool sun_above = sun.y > 0.0;
+	// The first tap is at least 65 m away. Round the bound down to a
+	// power of two so the product is exact even if the tap uses an FMA.
+	float min_rise = sun.y * 64.0;
 	for (int i = 0; i < count && T > 0.015; ++i) {
 		float end = (start + 9.0) * ratio - 9.0;
 		float t = mix(start, end, fract(seed + float(i)*0.75487767));
@@ -97,9 +109,12 @@ void main() {
 		float gain = mix(1.0, 0.24, smoothstep(36.0, 120.0, t));
 		float scatter = T * (1.0 - exp(-density * min(3.0, shaft.medium.y) * (end - start)));
 		float visibility = lfv_sun_visibility(o + d*t);
-		visibility *= unified_plate_transmittance(world, sun, shaft.cloud, shaft.origin);
-		if (visibility > 0.001 && sun.y > 0.0)
-			visibility *= mountain_light(world, sun, fract(seed + float(i)*0.381966));
+		if (has_cloud && visibility != 0.0) {
+			visibility *= unified_plate_transmittance(world, sun, shaft.cloud, shaft.origin);
+		}
+		if (visibility > 0.001 && sun_above && world.y + min_rise <= max_h) {
+			visibility *= mountain_light(world, sun, fract(seed + float(i)*0.381966), max_h);
+		}
 		float source = scatter * visibility * gain;
 		lit += source;
 		moment += source * t;

@@ -13,6 +13,7 @@ layout(set = 0, binding = 4) uniform sampler2D sky_view;
 layout(push_constant, std430) uniform Mirror {
 	vec4 rect, horizon_rect, heights;
 	vec4 eye_level, origin, du, dv;
+	ivec4 dispatch_rect;
 } camera;
 const float PI = 3.14159265;
 #include "../cloud_sky_view_inc.glsl"
@@ -32,9 +33,9 @@ float elevation(vec2 xz) {
 }
 
 void main() {
-	ivec2 id = ivec2(gl_GlobalInvocationID.xy);
+	ivec2 id = ivec2(gl_GlobalInvocationID.xy) + camera.dispatch_rect.xy;
 	ivec2 size = imageSize(reflection);
-	if (any(greaterThanEqual(id, size))) return;
+	if (any(greaterThanEqual(id, camera.dispatch_rect.xy + camera.dispatch_rect.zw))) return;
 	vec2 uv = (vec2(id) + 0.5) / vec2(size);
 	vec3 ray = normalize(camera.origin.xyz + uv.x * camera.du.xyz + uv.y * camera.dv.xyz);
 	if (ray.y <= 0.0001) {

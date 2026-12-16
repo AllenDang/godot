@@ -769,9 +769,8 @@ public:
 				static_shadow_version = 1;
 			}
 		}
-		// Animated-only casters keep static geometry valid; force a full-volume update (count = 1)
-		// so the static shadow cache stays view-independent across camera rotations.
-		void make_animated_shadow_dirty() { shadow_dirty_count = 1; }
+		// Force one full-volume update without invalidating unchanged static casters.
+		void request_full_shadow_update() { shadow_dirty_count = 1; }
 		uint64_t get_static_shadow_version() const { return static_shadow_version; }
 		void detect_light_intersects_multiple_cameras(uint32_t p_frame_id) {
 			// We need to detect the case where shadow updates are occurring

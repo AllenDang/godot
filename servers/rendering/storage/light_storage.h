@@ -84,6 +84,7 @@ public:
 	virtual void light_area_set_texture(RID p_light, RID p_texture) = 0;
 	virtual RID light_area_get_texture(RID p_light) const = 0;
 
+	virtual bool light_has_zero_emission(RID p_light) const { return false; }
 	virtual bool light_has_shadow(RID p_light) const = 0;
 
 	virtual bool light_has_projector(RID p_light) const = 0;

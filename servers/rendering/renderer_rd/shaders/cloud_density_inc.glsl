@@ -184,21 +184,30 @@ float shadow_density_fast(vec3 pos, vec3 offset, Deck deck) {
 }
 
 float shadow_depth(vec3 pos, int body, bool high, Deck deck) {
+	float scale = p.shell.y * (high ? 0.032 : 0.12) * 3.8 * deck.gain;
+	if (scale <= 0.0) return 0.0;
 	float tau;
 	if (high) {
 		tau = shadow_density_fast(pos, p.shadow_taps[body].shadow_tap_hi[0].xyz, deck);
 		tau += 2.0 * shadow_density_fast(pos, p.shadow_taps[body].shadow_tap_hi[1].xyz, deck);
 		tau += 4.0 * shadow_density_fast(pos, p.shadow_taps[body].shadow_tap_hi[2].xyz, deck);
 		tau += 8.0 * shadow_density_fast(pos, p.shadow_taps[body].shadow_tap_hi[3].xyz, deck);
+#ifdef CLOUD_HALF_ORDERS
+		// All taps are nonnegative. Even the slowest order is below 2^-26
+		// at depth 200, safely below half the smallest binary16 subnormal.
+		if (tau * scale >= 200.0) return tau * scale;
+#endif
 		tau += 16.0 * shadow_density_fast(pos, p.shadow_taps[body].shadow_tap_hi[4].xyz, deck);
+#ifdef CLOUD_HALF_ORDERS
+		if (tau * scale >= 200.0) return tau * scale;
+#endif
 		tau += 31.25 * shadow_density_fast(pos, p.shadow_taps[body].shadow_tap_hi[5].xyz, deck);
 	} else {
 		tau = shadow_density_fast(pos, p.shadow_taps[body].shadow_tap_lo[0].xyz, deck);
 		tau += 2.0 * shadow_density_fast(pos, p.shadow_taps[body].shadow_tap_lo[1].xyz, deck);
 		tau += 4.0 * shadow_density_fast(pos, p.shadow_taps[body].shadow_tap_lo[2].xyz, deck);
 	}
-	float stride = p.shell.y * (high ? 0.032 : 0.12);
-	return tau * (stride * 3.8 * deck.gain);
+	return tau * scale;
 }
 
 float hg(float mu, float g) {
@@ -243,7 +252,11 @@ vec4 scattering(float mu) {
 	vec4 phase;
 	float a = 1.0, c = 1.0;
 	for (int i = 0; i < 4; ++i) {
-		phase[i] = a * mix(hg(mu, -0.35 * c), hg(mu, 0.82 * c), 0.79) / (4.0 * PI);
+		float order = a * mix(hg(mu, -0.35 * c), hg(mu, 0.82 * c), 0.79) / (4.0 * PI);
+		if (i == 0) phase.x = order;
+		else if (i == 1) phase.y = order;
+		else if (i == 2) phase.z = order;
+		else phase.w = order;
 		a *= 0.52;
 		c *= 0.55;
 	}

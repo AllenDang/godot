@@ -201,11 +201,19 @@ public:
 
 	/* GI SCENE MUTATION EPOCH */
 	static inline std::atomic<uint64_t> gi_scene_mutation_epoch{ 1u };
+	static inline std::atomic<uint64_t> gi_geometry_mutation_epoch{ 1u };
+	_FORCE_INLINE_ static uint64_t get_gi_geometry_mutation_epoch() {
+		return gi_geometry_mutation_epoch.load(std::memory_order_relaxed);
+	}
 	_FORCE_INLINE_ static uint64_t get_gi_scene_mutation_epoch() {
 		return gi_scene_mutation_epoch.load(std::memory_order_relaxed);
 	}
-	_FORCE_INLINE_ static void bump_gi_scene_mutation_epoch() {
+	_FORCE_INLINE_ static void bump_gi_lighting_mutation_epoch() {
 		gi_scene_mutation_epoch.fetch_add(1u, std::memory_order_relaxed);
+	}
+	_FORCE_INLINE_ static void bump_gi_scene_mutation_epoch() {
+		gi_geometry_mutation_epoch.fetch_add(1u, std::memory_order_relaxed);
+		bump_gi_lighting_mutation_epoch();
 	}
 
 	/* MESH GEOMETRY MUTATION EPOCH (bumped only on mesh surface/vertex/buffer mutations) */

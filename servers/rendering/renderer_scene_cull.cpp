@@ -3702,6 +3702,23 @@ void RendererSceneCull::_render_scene(const RendererSceneRender::CameraData *p_c
 				continue;
 			}
 
+			// Only use camera-independent zeros here. Keep the pairings and leave a
+			// full update pending even if the atlas still owns a clean shadow.
+			if (unified_lighting && RSG::light_storage->light_has_zero_emission(ins->base)) {
+				bool skip = true;
+				for (const Instance *receiver : light->geometries) {
+					const InstanceGeometryData *geom = static_cast<const InstanceGeometryData *>(receiver->base_data);
+					if (!geom->geometry_instance->can_ignore_zero_emission_lights()) {
+						skip = false;
+						break;
+					}
+				}
+				if (skip) {
+					light->request_full_shadow_update();
+					continue;
+				}
+			}
+
 			float coverage = 0.f;
 
 			{ //compute coverage
@@ -3831,7 +3848,7 @@ void RendererSceneCull::_render_scene(const RendererSceneRender::CameraData *p_c
 				bool animated_only = false;
 				if (_light_instance_update_shadow(ins, p_camera_data->main_transform, p_camera_data->main_projection, p_camera_data->is_orthogonal, p_camera_data->vaspect, p_shadow_atlas, scenario, p_screen_mesh_lod_threshold, p_visible_layers, &animated_only)) {
 					if (animated_only) {
-						light->make_animated_shadow_dirty();
+						light->request_full_shadow_update();
 					} else {
 						light->make_shadow_dirty();
 					}

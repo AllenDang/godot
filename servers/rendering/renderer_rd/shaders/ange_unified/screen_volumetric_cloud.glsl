@@ -7,6 +7,10 @@
 #define CLOUD_TERRAIN
 #endif
 #include "../half_inc.glsl"
+#ifdef EXPLICIT_FP16
+// This pass rounds all four orders to half before using them (including powder).
+#define CLOUD_HALF_ORDERS
+#endif
 #include "../cloud_density_inc.glsl"
 #ifdef CLOUD_HAS_STORM
 #include "../cloud_weather_inc.glsl"
@@ -92,20 +96,24 @@ void virga(vec3 eye, vec3 ray, float scene, float seed, inout vec3 L, inout floa
 }
 #endif
 
+// (0,0), (1,1), (1,0), (0,1), without a dynamically indexed local array.
+ivec2 bayer_offset(int phase) {
+	return ivec2((phase ^ (phase >> 1)) & 1, phase & 1);
+}
+
 void main() {
 	ivec2 id = ivec2(gl_GlobalInvocationID.xy);
 	if (any(greaterThanEqual(id, imageSize(radiance)))) return;
 	ivec2 size = textureSize(depth_tex, 0);
 	int frame = int(view.settings.w);
-	const ivec2 bayer[4] = ivec2[4](ivec2(0), ivec2(1), ivec2(1, 0), ivec2(0, 1));
-	ivec2 full_px = min(id * 2 + bayer[frame & 3], size - 1);
+	ivec2 full_px = min(id * 2 + bayer_offset(frame), size - 1);
 	float z = texelFetch(depth_tex, full_px, 0).r;
 	// Alternate foreground and background only on discontinuities. Start
 	// with the Bayer centre so ties still cycle through the actual pixels.
 	float nearest = z, farthest = z;
 	ivec2 near_px = full_px, far_px = full_px;
 	for (int i = 1; i < 4; ++i) {
-		ivec2 px = min(id * 2 + bayer[(frame + i) & 3], size - 1);
+		ivec2 px = min(id * 2 + bayer_offset(frame + i), size - 1);
 		float depth = texelFetch(depth_tex, px, 0).r;
 		if (depth < farthest) { farthest = depth; far_px = px; }
 		if (depth > nearest) { nearest = depth; near_px = px; }

@@ -183,6 +183,15 @@ private:
 	HalfResLocalFog local_fog;
 	WorldVolumetricShafts world_shafts;
 	WorldVoxelGI world_voxels;
+	struct VoxelSurface {
+		uint64_t instance_revision;
+		uint64_t material_version;
+		uint32_t shader_generation;
+	};
+	LocalVector<VoxelSurface> voxel_surfaces;
+	uint64_t voxel_revision = 0;
+	bool voxel_surfaces_valid = false;
+	bool _update_voxel_surfaces(const PagedArray<RenderGeometryInstance *> &p_region);
 	float world_probe_gain = 0.0f;
 	AngeTemporalUpscaler temporal_upscaler;
 	RendererRD::AerialPerspective aerial_perspective;
@@ -653,7 +662,10 @@ private:
 			struct {
 				uint32_t lod_index : 8;
 				uint32_t uses_lightmap : 1;
-				uint32_t reserved : 23;
+				uint32_t omni_lights : 2;
+				uint32_t spot_lights : 2;
+				uint32_t area_lights : 2;
+				uint32_t reserved : 17;
 			};
 			uint32_t value;
 		};
@@ -813,6 +825,7 @@ protected:
 		float transform_3x4[12] = { 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0 };
 		float prev_transform_3x4[12] = { 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0 };
 		uint64_t pvsc_visit_tag = 0;
+		uint64_t voxel_revision = 0;
 
 		uint32_t gi_offset_cache = 0;
 		RID lightmap_instance;
@@ -843,6 +856,7 @@ protected:
 		virtual void set_use_lightmap(RID p_lightmap_instance, const Rect2 &p_lightmap_uv_scale, int p_lightmap_slice_index) override;
 		virtual void set_lightmap_capture(const Color *p_sh9) override;
 
+		virtual bool can_ignore_zero_emission_lights() const override;
 		virtual void clear_light_instances() override;
 		virtual void pair_light_instance(const RID p_light_instance, RSE::LightType light_type, uint32_t placement_idx) override;
 		virtual void pair_reflection_probe_instances(const RID *p_reflection_probe_instances, uint32_t p_reflection_probe_instance_count) override;
@@ -869,6 +883,7 @@ protected:
 			LocalVector<uint64_t> last_pass;
 		};
 
+		uint64_t light_pass = 0;
 		ForwardIDAllocator forward_id_allocators[RendererRD::FORWARD_ID_MAX];
 
 		virtual RendererRD::ForwardID allocate_forward_id(RendererRD::ForwardIDType p_type) override;
@@ -879,7 +894,7 @@ protected:
 
 	ForwardIDStorageUnified *forward_id_storage_unified = nullptr;
 
-	void fill_push_constant_instance_indices(SceneState::InstanceData *p_instance_data, const GeometryInstanceAngeUnified *p_instance, uint64_t p_current_frame, bool p_gbuffer_only = false);
+	void fill_push_constant_instance_indices(SceneState::InstanceData *p_instance_data, const GeometryInstanceSurfaceDataCache *p_surface, RenderElementInfo &r_info, uint64_t p_current_frame, bool p_gbuffer_only = false);
 
 	virtual RendererRD::ForwardIDStorage *create_forward_id_storage() override {
 		forward_id_storage_unified = memnew(ForwardIDStorageUnified);

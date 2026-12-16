@@ -80,7 +80,7 @@ void RendererEnvironmentStorage::environment_set_background(RID p_env, RSE::Envi
 	ERR_FAIL_NULL(env);
 	if (env->background != p_bg) {
 		env->background = p_bg;
-		RendererUtilities::bump_gi_scene_mutation_epoch();
+		RendererUtilities::bump_gi_lighting_mutation_epoch();
 	}
 }
 
@@ -89,7 +89,7 @@ void RendererEnvironmentStorage::environment_set_sky(RID p_env, RID p_sky) {
 	ERR_FAIL_NULL(env);
 	if (env->sky != p_sky) {
 		env->sky = p_sky;
-		RendererUtilities::bump_gi_scene_mutation_epoch();
+		RendererUtilities::bump_gi_lighting_mutation_epoch();
 	}
 }
 
@@ -104,7 +104,7 @@ void RendererEnvironmentStorage::environment_set_sky_orientation(RID p_env, cons
 	ERR_FAIL_NULL(env);
 	if (env->sky_orientation != p_orientation) {
 		env->sky_orientation = p_orientation;
-		RendererUtilities::bump_gi_scene_mutation_epoch();
+		RendererUtilities::bump_gi_lighting_mutation_epoch();
 	}
 }
 
@@ -113,7 +113,7 @@ void RendererEnvironmentStorage::environment_set_bg_color(RID p_env, const Color
 	ERR_FAIL_NULL(env);
 	if (env->bg_color != p_color) {
 		env->bg_color = p_color;
-		RendererUtilities::bump_gi_scene_mutation_epoch();
+		RendererUtilities::bump_gi_lighting_mutation_epoch();
 	}
 }
 
@@ -123,7 +123,7 @@ void RendererEnvironmentStorage::environment_set_bg_energy(RID p_env, float p_mu
 	if (env->bg_energy_multiplier != p_multiplier || env->bg_intensity != p_intensity) {
 		env->bg_energy_multiplier = p_multiplier;
 		env->bg_intensity = p_intensity;
-		RendererUtilities::bump_gi_scene_mutation_epoch();
+		RendererUtilities::bump_gi_lighting_mutation_epoch();
 	}
 }
 
@@ -142,7 +142,7 @@ void RendererEnvironmentStorage::environment_set_ambient_light(RID p_env, const 
 		env->ambient_light_energy = p_energy;
 		env->ambient_sky_contribution = p_sky_contribution;
 		env->reflection_source = p_reflection_source;
-		RendererUtilities::bump_gi_scene_mutation_epoch();
+		RendererUtilities::bump_gi_lighting_mutation_epoch();
 	}
 }
 

@@ -44,17 +44,19 @@ void main() {
 	int centre = quad.y * 6 + quad.x;
 	vec4 local = samples[centre];
 	// The march records the actual centre, including its silhouette override.
-	bool measured = all(equal(pixel, ivec2(local.zw * vec2(size))));
+	vec2 size_f = vec2(size);
+	bool measured = all(equal(pixel, ivec2(local.zw * size_f)));
 	float acquired = view.previous_eye.w * 0.25;
 	if (measured && acquired >= 1.0) {
 		imageStore(filtered, pixel, clamp(rgb(colors[centre]), vec4(0), vec4(64000,64000,64000,1)));
 		imageStore(history_depth, pixel, local);
 		return;
 	}
-	vec2 uv = (vec2(pixel) + 0.5) / vec2(size);
+	vec2 uv = (vec2(pixel) + 0.5) / size_f;
 	vec3 eye, ray;
 	camera_ray(uv, eye, ray);
 	float scene = scene_distance(uv, texelFetch(scene_depth, pixel, 0).r, eye);
+	float depth_scale = max(0.25, 0.03 * scene);
 	float weight = 0.0, count = 0.0, mean_t = 0.0;
 	float anchor = 0.0, anchor_score = 1e6;
 	vec4 sample_now = vec4(0);
@@ -64,13 +66,13 @@ void main() {
 		vec4 m = samples[tap];
 		// A layer entirely in front of both surfaces remains usable when
 		// a thin disocclusion has no same-surface samples in this tile.
-		float dz = abs(m.x - scene) / max(0.25, 0.03 * scene);
+		float dz = abs(m.x - scene) / depth_scale;
 		if (m.y > scene || (dz > 1.0 && (m.y == 0.0 || m.y > 0.85 * min(scene, m.x)))) continue;
 		vec4 v = colors[tap];
 		sum += v;
 		square += v * v;
 		count += 1.0;
-		vec2 d = (m.zw - uv) * vec2(size);
+		vec2 d = (m.zw - uv) * size_f;
 		float score = dot(d, d);
 		// A clear nearest ray may sit alongside a thin cloud. Keep an
 		// independent hit estimate for reprojection across that boundary.
@@ -97,7 +99,8 @@ void main() {
 	if (measured) {
 		sample_now = mix(sample_now, colors[centre], acquired);
 		mean_t = mix(mean_t, local.y, acquired);
-	} else if (count > 0.0 && previous_air(pixel, size, vec4(scene, anchor, uv), previous, confidence, optical) &&
+	} else if (count > 0.0 && view.drift.w != 0.0 && anchor > 0.0 &&
+			previous_air_ray(pixel, size, vec4(scene, anchor, uv), eye, ray, previous, confidence, optical) &&
 			confidence >= 0.05 && optical > 0.0 && optical <= scene) {
 		vec4 mean = sum / count;
 		vec4 sigma = 1.75 * sqrt(max(square / count - mean * mean, vec4(0)));

@@ -305,6 +305,7 @@ public:
 		bool uses_normal_texture = false;
 		bool uses_screen_texture_mipmaps = false;
 		bool uses_time = false;
+		bool uses_dynamic_voxel_inputs = true;
 		bool uses_vertex_time = false;
 		bool uses_fragment_time = false;
 		bool uses_vertex_view_or_projection = false;

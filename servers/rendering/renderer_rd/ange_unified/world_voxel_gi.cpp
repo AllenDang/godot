@@ -162,6 +162,7 @@ void WorldVoxelGI::set_probe_rays(uint32_t p_rays) {
 		v.gather_set = RID();
 	}
 	boundary_uset_cache = BoundaryUsetCache();
+	ray_hits_valid = false;
 	valid = false;
 }
 
@@ -219,6 +220,16 @@ AABB WorldVoxelGI::request_region(ObjectID p_owner, RID p_scenario, RID p_enviro
 			(published_gi_epoch == gi_epoch || p_frame - last_refresh < p_refresh_frames)) {
 		return AABB();
 	}
+	// Request the same region even for relighting: culling supplies fresh
+	// positional lights, including off-screen emitters, and surface membership.
+	building_geometry_epoch = RendererUtilities::get_gi_geometry_mutation_epoch();
+	// With reflections, light/bounce overwrite the per-face layer masks with
+	// packed radiance. They cannot be used as input to another light pass.
+	relight = !immediate && !in_flight && !reflections_enabled && ray_hits_valid &&
+			next == volumes[published].bounds && published_geometry_epoch == building_geometry_epoch &&
+			published_gi_epoch != 0 && published_gi_epoch != gi_epoch;
+	// Only a completed publication owns all slabs of the shared hit buffer.
+	ray_hits_valid = false;
 	const bool full_amortize = !immediate && p_refresh_frames >= 6u;
 	uint32_t frames = 1u;
 	if (full_amortize) {
@@ -254,7 +265,7 @@ AABB WorldVoxelGI::request_region(ObjectID p_owner, RID p_scenario, RID p_enviro
 	return next;
 }
 
-void WorldVoxelGI::begin_capture(const RenderDataRD *p_data, const Vector3 &p_sun_direction, const Color &p_sun_power, uint32_t p_sun_mask, bool p_physical_units) {
+bool WorldVoxelGI::begin_capture(const RenderDataRD *p_data, const Vector3 &p_sun_direction, const Color &p_sun_power, uint32_t p_sun_mask, bool p_physical_units, bool p_same_surfaces) {
 	RD *rd = RD::get_singleton();
 	Volume &volume = volumes[building];
 	if (volume.geometry.is_null()) {
@@ -266,7 +277,17 @@ void WorldVoxelGI::begin_capture(const RenderDataRD *p_data, const Vector3 &p_su
 	last_step_frame = UINT64_MAX;
 	volume.reflection_atlas = p_data->reflection_atlas;
 	volume.region_layers = p_data->render_sdfgi_regions[0].world_region_layers;
-	if (volume.geometry_dirty) {
+	relight = relight && p_same_surfaces && building_geometry_epoch == RendererUtilities::get_gi_geometry_mutation_epoch();
+	if (relight && building != published && !geometry_buffers_match) {
+		// Synchronize once after rasterization. With reflections disabled all
+		// subsequent lighting passes leave both geometry buffers untouched.
+		geometry_buffers_match = rd->buffer_copy(volumes[published].geometry, volume.geometry, 0, 0, GEOMETRY_BYTES) == OK;
+		relight = geometry_buffers_match;
+	}
+	if (!relight) {
+		geometry_buffers_match = false;
+	}
+	if (!relight && volume.geometry_dirty) {
 		if (volume.clear_set.is_null() || !rd->uniform_set_is_valid(volume.clear_set)) {
 			volume.clear_set = UniformSetCacheRD::get_singleton()->get_cache(clear_shader.version_get_shader(clear_version, 0), 0,
 					RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 0, volume.geometry));
@@ -365,6 +386,7 @@ void WorldVoxelGI::begin_capture(const RenderDataRD *p_data, const Vector3 &p_su
 		rd->buffer_update(lights, 0, local.size() * sizeof(VoxelLight), local.ptr());
 	}
 	rd->buffer_update(volume.params, 0, sizeof(gpu), &gpu);
+	return !relight;
 }
 
 void WorldVoxelGI::update_boundary(RID p_camera, RID p_sky, RID p_next_sky) {
@@ -435,15 +457,17 @@ void WorldVoxelGI::integrate(uint64_t p_frame) {
 		const bool share_scatter_frame = defer_scatter && groups_per_frame > 1;
 		const int budget = share_scatter_frame && next_group_z == 0 ? groups_per_frame / 2 : groups_per_frame;
 		const int groups = MIN(budget, PROBE_GROUPS_Z - next_group_z);
-		if (volume.trace_set.is_null() || !rd->uniform_set_is_valid(volume.trace_set)) {
-			volume.trace_set = cache->get_cache(trace_shader.version_get_shader(trace_version, ray_variant), 0, cells, grid,
-					RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 4, boundary_radiance),
-					RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 5, ray_hits));
-		}
-		RID trace_set = volume.trace_set;
-		{
-			// light_pipeline writes lit_faces (and surface radiance), while trace_pipeline writes
-			// boundary_radiance/ray_hits from cell occupancy only; fuse independent dispatches into 1 ComputeList.
+		if (relight) {
+			if (next_group_z == 0) {
+				dispatch(light_pipeline, light_set, 64);
+			}
+		} else {
+			if (volume.trace_set.is_null() || !rd->uniform_set_is_valid(volume.trace_set)) {
+				volume.trace_set = cache->get_cache(trace_shader.version_get_shader(trace_version, ray_variant), 0, cells, grid,
+						RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 4, boundary_radiance),
+						RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 5, ray_hits));
+			}
+			// Independent writes to lit_faces and ray_hits share one compute list.
 			RD::ComputeListID cl = rd->compute_list_begin();
 			if (next_group_z == 0) {
 				rd->compute_list_bind_compute_pipeline(cl, light_pipeline);
@@ -451,12 +475,14 @@ void WorldVoxelGI::integrate(uint64_t p_frame) {
 				rd->compute_list_dispatch_threads(cl, 64, 32, 64);
 			}
 			rd->compute_list_bind_compute_pipeline(cl, trace_pipeline);
-			rd->compute_list_bind_uniform_set(cl, trace_set, 0);
+			rd->compute_list_bind_uniform_set(cl, volume.trace_set, 0);
 			const int32_t push[4] = { 1, 0, next_group_z * 4, 0 };
 			rd->compute_list_set_push_constant(cl, push, sizeof(push));
 			rd->compute_list_dispatch(cl, 8u * active_rays, 4u, uint32_t(groups));
 			rd->compute_list_end();
 		}
+		// Primary gather reads cached hits too. It must initialize aperture,
+		// incident and probe lobes; spec=false always accumulates a bounce.
 		dispatch(probe_pipeline, gather, 32, true, false, next_group_z * 4, groups * 4);
 		next_group_z += groups;
 		if (next_group_z < PROBE_GROUPS_Z) {
@@ -469,8 +495,6 @@ void WorldVoxelGI::integrate(uint64_t p_frame) {
 		if (defer_scatter && !share_scatter_frame) {
 			return;
 		}
-	} else if (next_group_z == 0) {
-		dispatch(light_pipeline, light_set, 64);
 	}
 	if (volume.reflect_set.is_null() || !rd->uniform_set_is_valid(volume.reflect_set)) {
 		volume.reflect_set = cache->get_cache(bounce_shader.version_get_shader(bounce_version, 0), 0, cells, grid,
@@ -494,6 +518,8 @@ void WorldVoxelGI::integrate(uint64_t p_frame) {
 	}
 	published = building;
 	published_gi_epoch = building_gi_epoch;
+	published_geometry_epoch = building_geometry_epoch;
+	ray_hits_valid = true;
 	valid = true;
 	next_group_z = -1;
 	pending_bounce = 0;

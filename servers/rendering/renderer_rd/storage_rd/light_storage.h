@@ -602,6 +602,7 @@ public:
 		return light->distance_fade_length;
 	}
 
+	virtual bool light_has_zero_emission(RID p_light) const override;
 	virtual bool light_has_shadow(RID p_light) const override {
 		const Light *light = light_owner.get_or_null(p_light);
 		ERR_FAIL_NULL_V(light, RSE::LIGHT_DIRECTIONAL);

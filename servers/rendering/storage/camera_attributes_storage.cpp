@@ -135,6 +135,7 @@ void RendererCameraAttributes::camera_attributes_set_exposure(RID p_camera_attri
 	if (cam_attributes->exposure_multiplier != p_multiplier || cam_attributes->exposure_normalization != p_exposure_normalization) {
 		cam_attributes->exposure_multiplier = p_multiplier;
 		cam_attributes->exposure_normalization = p_exposure_normalization;
+		// Unshaded voxel capture divides albedo by exposure before quantizing emission.
 		RendererUtilities::bump_gi_scene_mutation_epoch();
 	}
 }

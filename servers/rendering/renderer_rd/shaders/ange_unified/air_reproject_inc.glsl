@@ -13,10 +13,7 @@ vec4 rgb(vec4 c) {
 	return vec4(c.x+c.y-c.z,c.x+c.z,c.x-c.y-c.z,c.w);
 }
 // Test each tap before interpolation to prevent silhouette leaks.
-bool previous_air(ivec2 id, ivec2 size, vec4 meta, out vec4 result, out float confidence, out float mean_t) {
-	if (view.drift.w == 0.0 || meta.y <= 0.0) return false;
-	vec3 eye, ray;
-	camera_ray(meta.zw, eye, ray);
+bool previous_air_ray(ivec2 id, ivec2 size, vec4 meta, vec3 eye, vec3 ray, out vec4 result, out float confidence, out float mean_t) {
 	vec3 world = eye + ray * meta.y - view.drift.xyz;
 	vec4 clip = view.prev_view_proj * vec4(world, 1.0);
 #if defined(LOCAL_FOG_SURFACE) && !defined(WORLD_SHAFTS)
@@ -33,8 +30,9 @@ bool previous_air(ivec2 id, ivec2 size, vec4 meta, out vec4 result, out float co
 #endif
 	vec4 previous = vec4(0);
 	float weight = 0.0, moment = 0.0;
+	ivec2 base = ivec2(floor(pos));
 	for (int i = 0; i < 4; ++i) {
-		ivec2 tap = ivec2(floor(pos)) + ivec2(i & 1, i >> 1);
+		ivec2 tap = base + ivec2(i & 1, i >> 1);
 		if (any(lessThan(tap, ivec2(0))) || any(greaterThanEqual(tap, size))) continue;
 		vec2 old = texelFetch(old_distances, tap, 0).xy;
 		if (old.y <= 0.0 || abs(old.x - surface) > 0.03 * surface ||
@@ -49,6 +47,13 @@ bool previous_air(ivec2 id, ivec2 size, vec4 meta, out vec4 result, out float co
 	confidence = weight;
 	mean_t = meta.y + moment / weight - expected;
 	return true;
+}
+
+bool previous_air(ivec2 id, ivec2 size, vec4 meta, out vec4 result, out float confidence, out float mean_t) {
+	if (view.drift.w == 0.0 || meta.y <= 0.0) return false;
+	vec3 eye, ray;
+	camera_ray(meta.zw, eye, ray);
+	return previous_air_ray(id, size, meta, eye, ray, result, confidence, mean_t);
 }
 
 #ifdef LOCAL_FOG_SURFACE

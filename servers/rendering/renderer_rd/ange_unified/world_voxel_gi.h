@@ -91,6 +91,11 @@ class WorldVoxelGI {
 	uint64_t last_refresh = 0;
 	uint64_t building_gi_epoch = 0;
 	uint64_t published_gi_epoch = 0;
+	uint64_t building_geometry_epoch = 0;
+	uint64_t published_geometry_epoch = 0;
+	bool ray_hits_valid = false;
+	bool geometry_buffers_match = false;
+	bool relight = false;
 	bool valid = false;
 	bool default_reflections = false;
 	uint32_t default_rays = 32;
@@ -105,6 +110,7 @@ public:
 	void invalidate_for(ObjectID p_owner) {
 		if (owner == p_owner) {
 			valid = false;
+			ray_hits_valid = false;
 			next_group_z = -1;
 			pending_bounce = 0;
 			capture_defer_pending = false;
@@ -113,7 +119,8 @@ public:
 	void update_boundary(RID p_camera, RID p_sky, RID p_next_sky);
 	void free();
 	AABB request_region(ObjectID p_owner, RID p_scenario, RID p_environment, uint32_t p_layers, const Vector3 &p_camera, uint64_t p_frame, int p_rays, uint32_t p_refresh_frames, bool p_reflections);
-	void begin_capture(const RenderDataRD *p_data, const Vector3 &p_sun_direction, const Color &p_sun_power, uint32_t p_sun_mask, bool p_physical_units);
+	// Returns true when the caller must rasterize the three capture axes.
+	bool begin_capture(const RenderDataRD *p_data, const Vector3 &p_sun_direction, const Color &p_sun_power, uint32_t p_sun_mask, bool p_physical_units, bool p_same_surfaces);
 	void integrate(uint64_t p_frame);
 	RID get_framebuffer() const { return framebuffer; }
 	RID get_geometry(bool p_capture = false) const { return volumes[p_capture ? building : published].geometry; }
