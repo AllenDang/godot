@@ -410,7 +410,7 @@ RID RenderAngeUnified::RenderBufferDataAngeUnified::get_main_multipass_fb(RID p_
 	}
 	passes.push_back(pass0);
 
-	// Single-pass on-chip deferred tile lighting (ONE + ONE onto SceneColor)
+	// Both lighting draws share the same input attachments and SceneColor.
 	// Attach HardwareDepth read-only for Early-Depth (0.0 < depth culls 100% Sky)
 	// and Early-Stencil ((S & 0x80) == 0 culls covered Flora quads in coverage_resolve).
 	RD::FramebufferPass pass1;
@@ -642,19 +642,25 @@ RID RenderAngeUnified::_get_tile_lighting_pipeline(const TilePipelineKey &p_key,
 	RID shader_rid = p_shader_rid.is_valid() ? p_shader_rid : _get_tile_lighting_shader(p_key.variant);
 	ERR_FAIL_COND_V(shader_rid.is_null(), RID());
 
+	const bool split = p_key.variant >= TILE_SHADER_BASE_FIRST;
+	const bool local = p_key.variant >= TILE_SHADER_LOCAL_FIRST;
 	RD::PipelineColorBlendState::Attachment att;
 	att.enable_blend = true;
-	att.src_color_blend_factor = RD::BLEND_FACTOR_ONE;
+	att.src_color_blend_factor = local ? RD::BLEND_FACTOR_DST_ALPHA : RD::BLEND_FACTOR_ONE;
 	att.dst_color_blend_factor = RD::BLEND_FACTOR_ONE;
 	att.color_blend_op = RD::BLEND_OP_ADD;
-	att.src_alpha_blend_factor = RD::BLEND_FACTOR_ZERO;
-	att.dst_alpha_blend_factor = RD::BLEND_FACTOR_ONE;
+	att.src_alpha_blend_factor = split ? RD::BLEND_FACTOR_ONE : RD::BLEND_FACTOR_ZERO;
+	att.dst_alpha_blend_factor = split ? RD::BLEND_FACTOR_ZERO : RD::BLEND_FACTOR_ONE;
 	att.alpha_blend_op = RD::BLEND_OP_ADD;
 
 	RD::PipelineColorBlendState blend;
 	blend.attachments.push_back(att);
-	if (p_key.variant & TILE_SHADER_COMPACT_NORMAL) {
-		blend.attachments.push_back(RD::PipelineColorBlendState::Attachment());
+	if (p_key.has_compact_attachment) {
+		RD::PipelineColorBlendState::Attachment normal;
+		if (local) {
+			normal.write_r = normal.write_g = normal.write_b = normal.write_a = false;
+		}
+		blend.attachments.push_back(normal);
 	}
 
 	Vector<RD::PipelineSpecializationConstant> specs;
@@ -2029,6 +2035,8 @@ RenderAngeUnified::TileLightFeatures RenderAngeUnified::_build_unified_lighting_
 		if (data.energy == 0.0f) {
 			continue;
 		}
+		// Separate RGB clamps would lose cancellation between signed light contributions.
+		lights.has_negative_light |= data.energy < 0.0f || data.color[0] < 0.0f || data.color[1] < 0.0f || data.color[2] < 0.0f;
 		// Directionals also feed fog and cannot be compacted like grid entries.
 		if ((data.mask & all_gbuf_receivers_or) == 0u) {
 			lights.check_receiver_mask = true;
@@ -2043,6 +2051,7 @@ RenderAngeUnified::TileLightFeatures RenderAngeUnified::_build_unified_lighting_
 		const uint32_t packed = zbin_light_grid.get_packed_light(slot);
 		const uint32_t type = packed >> 30u;
 		const auto &data = local_light(type, packed & 0x3fffffffu);
+		lights.has_negative_light |= data.color[0] < 0.0f || data.color[1] < 0.0f || data.color[2] < 0.0f;
 		const bool shadow = data.shadow_opacity > 0.001f;
 		const bool textured = data.projector_rect[0] != 0.0f || data.projector_rect[1] != 0.0f ||
 				data.projector_rect[2] != 0.0f || data.projector_rect[3] != 0.0f;
@@ -2912,7 +2921,7 @@ void RenderAngeUnified::_render_scene(RenderDataRD *p_render_data, const Color &
 			draw_flora(rb->get_flora_coverage_resolve_callback());
 		}
 
-		// Single-pass on-chip deferred tile lighting
+		// On-chip deferred lighting. Both split draws use this same subpass, including after Flora.
 		draw_list = RD::get_singleton()->draw_list_switch_to_next_pass();
 		if (render_list[RENDER_LIST_OPAQUE].elements.size() > 0) {
 			SceneShaderAngeUnified::ShaderSpecialization tile_spec = base_specialization;
@@ -2929,6 +2938,7 @@ void RenderAngeUnified::_render_scene(RenderDataRD *p_render_data, const Color &
 			TilePipelineKey tkey;
 			tkey.fb_format = main_fb_fmt;
 			tkey.subpass = RD::get_singleton()->draw_list_get_current_pass();
+			tkey.has_compact_attachment = compact_export;
 			// These predicates are uniform across the view. Specializing them keeps unused
 			// shadow, atlas and ray-tracing code out of the mobile fragment register allocation.
 			// Hardware Early-Stencil (TILE_EARLY_STENCIL) culls covered Flora quads without
@@ -3016,10 +3026,6 @@ void RenderAngeUnified::_render_scene(RenderDataRD *p_render_data, const Color &
 					tkey.view_features |= TILE_SKY_CAPTURE_BLEND;
 				}
 			}
-			tkey.spec_packed_0 = tile_spec.packed_0;
-			tkey.spec_packed_1 = tile_spec.packed_1;
-			tkey.spec_packed_2 = tile_spec.packed_2;
-
 			uint32_t tile_variant = compact_export ? TILE_SHADER_COMPACT_NORMAL : 0u;
 			if (tile_spec.area_lights != SceneShaderAngeUnified::SHADER_COUNT_NONE) {
 				tile_variant |= TILE_SHADER_AREA_LIGHTS;
@@ -3036,21 +3042,71 @@ void RenderAngeUnified::_render_scene(RenderDataRD *p_render_data, const Color &
 			if (is_multiview) {
 				tile_variant |= TILE_SHADER_MULTIVIEW;
 			}
-			tkey.variant = tile_variant;
 
-			RID tile_shader_rd = _get_tile_lighting_shader(tile_variant);
-			RID tile_pipe = _get_tile_lighting_pipeline(tkey, tile_shader_rd);
-			RID tile_base_set = _get_tile_base_uniform_set(tile_variant, tile_shader_rd);
-			RID tile_rp_set = resolve_main_rp_uset(tile_shader_rd, RENDER_LIST_OPAQUE, p_render_data->directional_light_count > 0);
-			RID tile_gbuf_set = rb_data->get_gbuffer_input_uniform_set(tile_shader_rd);
-
-			RD::get_singleton()->draw_list_bind_render_pipeline(draw_list, tile_pipe);
-			RD::get_singleton()->draw_list_bind_uniform_set(draw_list, tile_base_set, 0);
-			RD::get_singleton()->draw_list_bind_uniform_set(draw_list, tile_rp_set, 1);
-			RD::get_singleton()->draw_list_bind_uniform_set(draw_list, tile_gbuf_set, 2);
 			tile_lighting_constants.probe_count = probe_count;
-			RD::get_singleton()->draw_list_set_push_constant(draw_list, &tile_lighting_constants, sizeof(tile_lighting_constants));
-			RD::get_singleton()->draw_list_draw(draw_list, false, 1u, 3u);
+			auto draw_tile = [&](TilePipelineKey p_key, const SceneShaderAngeUnified::ShaderSpecialization &p_spec) {
+				p_key.spec_packed_0 = p_spec.packed_0;
+				p_key.spec_packed_1 = p_spec.packed_1;
+				p_key.spec_packed_2 = p_spec.packed_2;
+				const RID shader = _get_tile_lighting_shader(p_key.variant);
+				const RID pipeline = _get_tile_lighting_pipeline(p_key, shader);
+				const RID base_set = _get_tile_base_uniform_set(p_key.variant, shader);
+				const RID rp_set = resolve_main_rp_uset(shader, RENDER_LIST_OPAQUE, p_key.variant < TILE_SHADER_LOCAL_FIRST && p_render_data->directional_light_count > 0);
+				const RID gbuf_set = rb_data->get_gbuffer_input_uniform_set(shader);
+
+				RD *rd = RD::get_singleton();
+				rd->draw_list_bind_render_pipeline(draw_list, pipeline);
+				rd->draw_list_bind_uniform_set(draw_list, base_set, 0);
+				rd->draw_list_bind_uniform_set(draw_list, rp_set, 1);
+				rd->draw_list_bind_uniform_set(draw_list, gbuf_set, 2);
+				rd->draw_list_set_push_constant(draw_list, &tile_lighting_constants, sizeof(tile_lighting_constants));
+				rd->draw_list_draw(draw_list, false, 1u, 3u);
+			};
+
+			// SceneColor alpha carries direct AO * fog transmittance only between these two draws.
+			// World reflections pin the base draw at the same register ceiling (O=23, Occ=12% on Adreno 830)
+			// even without local lights, so only split when world reflections are absent.
+			const bool has_local_lights = tile_spec.omni_lights != SceneShaderAngeUnified::SHADER_COUNT_NONE ||
+					tile_spec.spot_lights != SceneShaderAngeUnified::SHADER_COUNT_NONE ||
+					tile_spec.area_lights != SceneShaderAngeUnified::SHADER_COUNT_NONE;
+			const bool split_tile_lighting = active_ubo_cpu.capsule_and_zbin_counts[3] > 0u && has_local_lights &&
+					!(tile_variant & TILE_SHADER_WORLD_REFLECTIONS) &&
+					!is_reflection_probe && !use_msaa && !is_multiview && !p_render_data->transparent_bg &&
+					!gbuffer_has_fractional_alpha && !tile_lights.has_negative_light &&
+					rb->get_base_data_format() == RD::DATA_FORMAT_R16G16B16A16_SFLOAT;
+			if (split_tile_lighting) {
+				// 1A: Keep directional shadows, GI, fog and optional normal export.
+				constexpr uint32_t local_features = TILE_OMNI_SHADOWS | TILE_SPOT_SHADOWS | TILE_AREA_TEXTURE;
+				TilePipelineKey tkey_local = tkey;
+				tkey.variant = _tile_base_variant(tile_variant);
+				tkey.view_features &= ~local_features;
+				SceneShaderAngeUnified::ShaderSpecialization base_spec = tile_spec;
+				base_spec.omni_lights = base_spec.spot_lights = base_spec.area_lights = SceneShaderAngeUnified::SHADER_COUNT_NONE;
+				base_spec.use_light_projector = false;
+				base_spec.use_light_soft_shadows = false;
+				base_spec.tile_area_shadows = false;
+				draw_tile(tkey, base_spec);
+
+				// 1B: Only local lights and shared material features affect this pipeline.
+				tkey_local.variant = _tile_local_variant(tile_variant, compact_export);
+				tkey_local.view_features &= local_features | TILE_HAS_FOLIAGE | TILE_HAS_CLEARCOAT | TILE_HAS_CHARACTER |
+						TILE_CHECK_RECEIVER_MASK | TILE_WORKING_ACESCG | TILE_EARLY_STENCIL;
+				SceneShaderAngeUnified::ShaderSpecialization local_spec = {};
+				local_spec.omni_lights = tile_spec.omni_lights;
+				local_spec.spot_lights = tile_spec.spot_lights;
+				local_spec.area_lights = tile_spec.area_lights;
+				local_spec.use_light_projector = tile_spec.use_light_projector;
+				local_spec.projector_use_mipmaps = tile_spec.projector_use_mipmaps;
+				local_spec.use_light_soft_shadows = tile_spec.use_light_soft_shadows;
+				local_spec.tile_area_shadows = tile_spec.tile_area_shadows;
+				local_spec.soft_shadow_samples = tile_spec.soft_shadow_samples;
+				local_spec.penumbra_shadow_samples = tile_spec.penumbra_shadow_samples;
+				local_spec.luminance_multiplier = tile_spec.luminance_multiplier;
+				draw_tile(tkey_local, local_spec);
+			} else {
+				tkey.variant = tile_variant;
+				draw_tile(tkey, tile_spec);
+			}
 		}
 
 		if (use_flora_tile_vis && flora_desktop_compute) {
@@ -4155,6 +4211,7 @@ void RenderAngeUnified::_fill_render_list(RenderListType p_render_list, const Re
 
 	if (p_pass_mode == PASS_MODE_GBUFFER && !p_append) {
 		gbuffer_model_mask = 0;
+		gbuffer_has_fractional_alpha = false;
 	}
 	RenderList *rl = &render_list[p_render_list];
 	_update_dirty_geometry_instances();
@@ -4326,8 +4383,12 @@ void RenderAngeUnified::_fill_render_list(RenderListType p_render_list, const Re
 							scene_state.has_depth_writing_custom_forward |= surf->shader->writes_color_depth();
 						} else {
 							rl->add_element(surf);
-							if (p_pass_mode == PASS_MODE_GBUFFER && !surf->shader->unshaded) {
-								gbuffer_model_mask |= surf->shader->gbuffer_model_mask;
+							if (p_pass_mode == PASS_MODE_GBUFFER) {
+								// Alpha-to-coverage without clipping or an AA edge can store material alpha.
+								gbuffer_has_fractional_alpha |= surf->shader->uses_alpha && !surf->shader->uses_alpha_clip && !surf->shader->uses_alpha_antialiasing;
+								if (!surf->shader->unshaded) {
+									gbuffer_model_mask |= surf->shader->gbuffer_model_mask;
+								}
 							}
 						}
 						if (_is_moving_instance(surf)) {
@@ -5782,8 +5843,9 @@ RenderAngeUnified::RenderAngeUnified() {
 			defines += "\n#define USE_SUBGROUP_OPS\n";
 		}
 		Vector<ShaderRD::VariantDefine> tile_variants;
+		tile_variants.resize(TILE_SHADER_VARIANT_MAX);
 		String fp16_def = scene_shader.use_fp16 ? "\n#define EXPLICIT_FP16\n" : "";
-		for (uint32_t v = 0; v < TILE_SHADER_VARIANT_MAX; v++) {
+		for (uint32_t v = 0; v < TILE_SHADER_BASE_FIRST; v++) {
 			String vdef = fp16_def;
 			if (v & TILE_SHADER_COMPACT_NORMAL) {
 				vdef += "\n#define EXPORT_NORMAL_ROUGHNESS\n";
@@ -5803,7 +5865,20 @@ RenderAngeUnified::RenderAngeUnified() {
 			if (v & TILE_SHADER_MULTIVIEW) {
 				vdef += "\n#define USE_MULTIVIEW\n";
 			}
-			tile_variants.push_back(ShaderRD::VariantDefine(int(v), vdef, v == 0u));
+			tile_variants.write[v] = ShaderRD::VariantDefine(int(v), vdef, v == 0u);
+			if ((v & (TILE_SHADER_MULTIVIEW | TILE_SHADER_AREA_LIGHTS)) == 0) {
+				const uint32_t base = _tile_base_variant(v);
+				tile_variants.write[base] = ShaderRD::VariantDefine(int(base), vdef + "\n#define TILE_PASS_BASE\n", false);
+			}
+			if ((v & ~(TILE_SHADER_AREA_LIGHTS | TILE_SHADER_EXTENDED_SHADING)) == 0) {
+				// RD validates the shader output mask before applying the attachment write masks.
+				// Keep the four local permutations lazy for each framebuffer layout.
+				const uint32_t local = _tile_local_variant(v, false);
+				const uint32_t local_mrt = _tile_local_variant(v, true);
+				vdef += "\n#define TILE_PASS_LOCAL\n";
+				tile_variants.write[local] = ShaderRD::VariantDefine(int(local), vdef, false);
+				tile_variants.write[local_mrt] = ShaderRD::VariantDefine(int(local_mrt), vdef + "\n#define TILE_LOCAL_MRT\n", false);
+			}
 		}
 
 		Vector<RD::PipelineImmutableSampler> imm;

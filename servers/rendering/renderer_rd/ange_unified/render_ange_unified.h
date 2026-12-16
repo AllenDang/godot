@@ -113,6 +113,7 @@ private:
 
 	struct TileLightFeatures {
 		uint32_t types = 0;
+		bool has_negative_light = false;
 		bool projector = false;
 		bool area_shadows = false;
 		bool area_texture = false;
@@ -134,8 +135,22 @@ private:
 		TILE_SHADER_EXTENDED_SHADING = 1u << 3,
 		TILE_SHADER_MULTIVIEW = 1u << 4,
 		TILE_SHADER_COMPACT_NORMAL = 1u << 5,
-		TILE_SHADER_VARIANT_MAX = 1u << 6,
+		TILE_SHADER_BASE_FIRST = 1u << 6,
+		TILE_SHADER_LOCAL_FIRST = TILE_SHADER_BASE_FIRST + 16,
+		TILE_SHADER_LOCAL_MRT_FIRST = TILE_SHADER_LOCAL_FIRST + 4,
+		TILE_SHADER_VARIANT_MAX = TILE_SHADER_LOCAL_MRT_FIRST + 4,
 	};
+
+	// Pack only the features compiled into each single-view draw.
+	static uint32_t _tile_base_variant(uint32_t p_features) {
+		const uint32_t bits = p_features & (TILE_SHADER_NATIVE_FOG | TILE_SHADER_WORLD_REFLECTIONS | TILE_SHADER_EXTENDED_SHADING);
+		return TILE_SHADER_BASE_FIRST + (bits >> 1) + ((p_features & TILE_SHADER_COMPACT_NORMAL) ? 8u : 0u);
+	}
+
+	static uint32_t _tile_local_variant(uint32_t p_features, bool p_has_compact_attachment) {
+		const uint32_t first = p_has_compact_attachment ? TILE_SHADER_LOCAL_MRT_FIRST : TILE_SHADER_LOCAL_FIRST;
+		return first + (p_features & TILE_SHADER_AREA_LIGHTS) + ((p_features & TILE_SHADER_EXTENDED_SHADING) ? 2u : 0u);
+	}
 
 	struct TilePipelineKey {
 		RD::FramebufferFormatID fb_format = 0;
@@ -145,11 +160,13 @@ private:
 		uint32_t spec_packed_0 = 0;
 		uint32_t spec_packed_1 = 0;
 		float spec_packed_2 = 1.0f;
+		bool has_compact_attachment = false;
 
 		bool operator==(const TilePipelineKey &p_other) const {
 			return fb_format == p_other.fb_format && subpass == p_other.subpass && variant == p_other.variant &&
 					view_features == p_other.view_features && spec_packed_0 == p_other.spec_packed_0 &&
-					spec_packed_1 == p_other.spec_packed_1 && spec_packed_2 == p_other.spec_packed_2;
+					spec_packed_1 == p_other.spec_packed_1 && spec_packed_2 == p_other.spec_packed_2 &&
+					has_compact_attachment == p_other.has_compact_attachment;
 		}
 
 		static uint32_t hash(const TilePipelineKey &p_key) {
@@ -160,6 +177,7 @@ private:
 			h = hash_murmur3_one_32(p_key.spec_packed_0, h);
 			h = hash_murmur3_one_32(p_key.spec_packed_1, h);
 			h = hash_murmur3_one_float(p_key.spec_packed_2, h);
+			h = hash_murmur3_one_32(p_key.has_compact_attachment, h);
 			return hash_fmix32(h);
 		}
 	};
@@ -188,6 +206,7 @@ private:
 		uint32_t receiver_masks[MAX_TILE_RECEIVER_MASKS] = {};
 	} tile_lighting_constants;
 	uint32_t receiver_mask_count = 0;
+	bool gbuffer_has_fractional_alpha = false;
 	uint8_t gbuffer_model_mask = SceneShaderAngeUnified::ShaderData::GBUF_MODEL_FOLIAGE |
 			SceneShaderAngeUnified::ShaderData::GBUF_MODEL_CLEARCOAT |
 			SceneShaderAngeUnified::ShaderData::GBUF_MODEL_CHARACTER;
