@@ -245,6 +245,16 @@ bool sc_hf_has_dir1() {
 bool sc_hf_has_dir_start() {
 	return !sc_disable_fog() || sc_use_depth_fog();
 }
+// Reuses unused bits 24..25 of sc_packed_1 (directional_light_blend_splits[1..2])
+// strictly when directional_lights <= 1 and disable_fog is set (scene-global, zero PSO splits):
+//   bit 24: sc_hf_direct() — CPU-proven direct-range native height fog (no log-domain fallback, no sky capture, no dir1)
+//   bit 25: sc_hf_exp4()   — native height fog directional exponent == 4.0 (replaces pow() with 2 squarings)
+bool sc_hf_direct() {
+	return (((sc_packed_1() >> 20) & 3U) <= 1U) && sc_disable_fog() && (((sc_packed_1() >> 24) & 1U) != 0U);
+}
+bool sc_hf_exp4() {
+	return (((sc_packed_1() >> 20) & 3U) <= 1U) && sc_disable_fog() && (((sc_packed_1() >> 25) & 1U) != 0U);
+}
 #endif
 
 uint sc_directional_penumbra_shadow_samples() {

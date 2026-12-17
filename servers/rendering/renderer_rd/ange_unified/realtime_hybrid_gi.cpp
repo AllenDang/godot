@@ -200,10 +200,28 @@ void RealtimeHybridGI::initialize() {
 		for (int i = 0; i < 6; i++) {
 			pyramid_pipeline[i] = rd->compute_pipeline_create(pyramid_shader.version_get_shader(pyramid_version, i));
 		}
+		{
+			RD::PipelineSpecializationConstant sc;
+			sc.type = RD::PIPELINE_SPECIALIZATION_CONSTANT_TYPE_INT;
+			sc.constant_id = 0;
+			sc.int_value = 1;
+			Vector<RD::PipelineSpecializationConstant> scv;
+			scv.push_back(sc);
+			pyramid_first_fast_pipeline = rd->compute_pipeline_create(pyramid_shader.version_get_shader(pyramid_version, 5), scv);
+		}
 		if (rd->texture_is_format_supported_for_usage(RD::DATA_FORMAT_R32G32B32A32_SFLOAT, RD::TEXTURE_USAGE_STORAGE_BIT | RD::TEXTURE_USAGE_SAMPLING_BIT)) {
 			guide_shader.initialize(variants);
 			guide_version = guide_shader.version_create();
 			guide_pipeline = rd->compute_pipeline_create(guide_shader.version_get_shader(guide_version, 0));
+			{
+				RD::PipelineSpecializationConstant sc;
+				sc.type = RD::PIPELINE_SPECIALIZATION_CONSTANT_TYPE_INT;
+				sc.constant_id = 0;
+				sc.int_value = 1;
+				Vector<RD::PipelineSpecializationConstant> scv;
+				scv.push_back(sc);
+				guide_persp_pipeline = rd->compute_pipeline_create(guide_shader.version_get_shader(guide_version, 0), scv);
+			}
 		}
 
 		const String fp16_def = rd->has_feature(RD::SUPPORTS_HALF_FLOAT) ? "#define EXPLICIT_FP16\n" : "";
@@ -240,11 +258,13 @@ void RealtimeHybridGI::free() {
 		return;
 	}
 	RD *rd = RD::get_singleton();
-	for (RID id : { irradiance_l0_ping[0], irradiance_l0_ping[1], direction_l1_tex, rsm_flux_tex, rsm_normal_tex, rsm_depth_tex, fallback_white_2d, fallback_bent, pyramid_pipeline[0], pyramid_pipeline[1], pyramid_pipeline[2], pyramid_pipeline[3], pyramid_pipeline[4], pyramid_pipeline[5], denoise_pipeline[SCREEN_FULL], denoise_pipeline[SCREEN_AO_ONLY], denoise_pipeline[SCREEN_WITH_GUIDE], probe_pipeline, probe_params_ubo, screen_pipeline[SCREEN_FULL], screen_pipeline[SCREEN_AO_ONLY], screen_pipeline[SCREEN_WITH_GUIDE], screen_params_ubo, guide_pipeline, linear_sampler, nearest_sampler }) {
+	for (RID id : { irradiance_l0_ping[0], irradiance_l0_ping[1], direction_l1_tex, rsm_flux_tex, rsm_normal_tex, rsm_depth_tex, fallback_white_2d, fallback_bent, pyramid_pipeline[0], pyramid_pipeline[1], pyramid_pipeline[2], pyramid_pipeline[3], pyramid_pipeline[4], pyramid_pipeline[5], pyramid_first_fast_pipeline, denoise_pipeline[SCREEN_FULL], denoise_pipeline[SCREEN_AO_ONLY], denoise_pipeline[SCREEN_WITH_GUIDE], probe_pipeline, probe_params_ubo, screen_pipeline[SCREEN_FULL], screen_pipeline[SCREEN_AO_ONLY], screen_pipeline[SCREEN_WITH_GUIDE], screen_params_ubo, guide_pipeline, guide_persp_pipeline, linear_sampler, nearest_sampler }) {
 		if (id.is_valid()) {
 			rd->free_rid(id);
 		}
 	}
+	pyramid_first_fast_pipeline = RID();
+	guide_persp_pipeline = RID();
 	probe_params_ubo = RID();
 	screen_params_ubo = RID();
 	if (guide_version.is_valid()) {
@@ -253,11 +273,19 @@ void RealtimeHybridGI::free() {
 		guide_pipeline = RID();
 	}
 	pyramid_shader.version_free(pyramid_version);
+	for (const KeyValue<uint64_t, RID> &E : denoise_spec_pipelines) {
+		rd->free_rid(E.value);
+	}
+	denoise_spec_pipelines.clear();
 	denoise_shader.version_free(denoise_version);
 	if (probe_shader_version.is_valid()) {
 		probe_shader.version_free(probe_shader_version);
 		probe_shader_version = RID();
 	}
+	for (const KeyValue<uint64_t, RID> &E : screen_spec_pipelines) {
+		rd->free_rid(E.value);
+	}
+	screen_spec_pipelines.clear();
 	if (screen_shader_version.is_valid()) {
 		screen_shader.version_free(screen_shader_version);
 		screen_shader_version = RID();
@@ -765,7 +793,8 @@ void RealtimeHybridGI::update_world_and_screen_probes(
 		if (p_begin >= p_end) {
 			return;
 		}
-		rd->compute_list_bind_compute_pipeline(p_cl, guide_pipeline);
+		const bool g_persp = guide_persp_pipeline.is_valid() && sp.proj[2 * 4 + 3] == -1.0f && sp.proj[3 * 4 + 3] == 0.0f;
+		rd->compute_list_bind_compute_pipeline(p_cl, g_persp ? guide_persp_pipeline : guide_pipeline);
 		for (int g = p_begin; g < p_end; g++) {
 			RID gset = rc.guide_uset[dst][g];
 			if (gset.is_null() || !rd->uniform_set_is_valid(gset)) {
@@ -834,7 +863,16 @@ void RealtimeHybridGI::update_world_and_screen_probes(
 				src_color = rc.radiance_mip[level + 1];
 			}
 			RD::ComputeListID cl = rd->compute_list_begin();
-			rd->compute_list_bind_compute_pipeline(cl, pyramid_pipeline[active_fused_mode]);
+			RID active_pyr_pipe = pyramid_pipeline[active_fused_mode];
+			if (active_fused_mode == PYRAMID_FUSED_FIRST_MODE && pyramid_first_fast_pipeline.is_valid() &&
+					extent * 2 == size && extent_next * 2 == extent &&
+					sp.luminance_multiplier == 1.0f &&
+					sp.resolved_uv_offset[0] == 0.0f && sp.resolved_uv_offset[1] == 0.0f &&
+					sp.proj[2 * 4 + 3] == -1.0f && sp.proj[3 * 4 + 3] == 0.0f &&
+					sp.inv_proj[2 * 4 + 2] == 0.0f && sp.inv_proj[3 * 4 + 2] == -1.0f) {
+				active_pyr_pipe = pyramid_first_fast_pipeline;
+			}
+			rd->compute_list_bind_compute_pipeline(cl, active_pyr_pipe);
 			rd->compute_list_bind_uniform_set(cl, set, 0);
 			const int32_t push[4] = { level, 0, 0, 0 };
 			rd->compute_list_set_push_constant(cl, push, sizeof(push));
@@ -951,7 +989,30 @@ void RealtimeHybridGI::update_world_and_screen_probes(
 		rc.screen_uset[dst] = screen_set;
 	}
 	RENDER_TIMESTAMP("Unified GI Screen Probes");
-	dispatch(screen_pipeline[screen_variant], screen_set);
+	RID active_screen_pipe = screen_pipeline[screen_variant];
+	if (screen_variant == SCREEN_WITH_GUIDE && sp.slice_count <= 7 && sp.step_count <= 15) {
+		const bool persp_std = (sp.proj[2 * 4 + 3] == -1.0f && sp.proj[3 * 4 + 3] == 0.0f);
+		const uint32_t sflags = 1u | (persp_std ? 2u : 0u) | (sp.use_bent ? 4u : 0u) | (sp.feedback_gain > 0.0f ? 8u : 0u) |
+				(uint32_t(sp.slice_count) << 4u) | (uint32_t(sp.step_count) << 7u);
+		const uint64_t skey = (uint64_t(screen_variant) << 32u) | uint64_t(sflags);
+		RID *found = screen_spec_pipelines.getptr(skey);
+		if (!found) {
+			RD::PipelineSpecializationConstant sc;
+			sc.type = RD::PIPELINE_SPECIALIZATION_CONSTANT_TYPE_INT;
+			sc.constant_id = 0;
+			sc.int_value = sflags;
+			Vector<RD::PipelineSpecializationConstant> scv;
+			scv.push_back(sc);
+			RID np = rd->compute_pipeline_create(screen_shader.version_get_shader(screen_shader_version, screen_variant), scv);
+			if (np.is_valid()) {
+				screen_spec_pipelines[skey] = np;
+				active_screen_pipe = np;
+			}
+		} else {
+			active_screen_pipe = *found;
+		}
+	}
+	dispatch(active_screen_pipe, screen_set);
 
 	if (!filter) {
 		flush_world_probes();
@@ -986,7 +1047,30 @@ void RealtimeHybridGI::update_world_and_screen_probes(
 		// read/write sets) to eliminate the standalone compute barrier and co-schedule probe waves
 		// into spare SP warp slots before Main Forward.
 		RD::ComputeListID cl = rd->compute_list_begin();
-		rd->compute_list_bind_compute_pipeline(cl, denoise_pipeline[screen_variant]);
+		RID active_denoise_pipe = denoise_pipeline[screen_variant];
+		if (screen_variant == SCREEN_WITH_GUIDE) {
+			const bool static_cam = sp.history_valid && r_screen_history.camera == r_screen_history.filtered_camera &&
+					memcmp(r_screen_history.projection.columns, r_screen_history.filtered_projection.columns, sizeof(r_screen_history.projection.columns)) == 0 &&
+					sp.proj[2 * 4 + 3] == -1.0f && sp.proj[3 * 4 + 3] == 0.0f;
+			const uint32_t dflags = 1u | (sp.use_spatial_filter ? 2u : 0u) | (sp.history_valid ? 4u : 0u) | (static_cam ? 8u : 0u);
+			RID *found = denoise_spec_pipelines.getptr(dflags);
+			if (!found) {
+				RD::PipelineSpecializationConstant sc;
+				sc.type = RD::PIPELINE_SPECIALIZATION_CONSTANT_TYPE_INT;
+				sc.constant_id = 0;
+				sc.int_value = dflags;
+				Vector<RD::PipelineSpecializationConstant> scv;
+				scv.push_back(sc);
+				RID np = rd->compute_pipeline_create(denoise_shader.version_get_shader(denoise_version, screen_variant), scv);
+				if (np.is_valid()) {
+					denoise_spec_pipelines[dflags] = np;
+					active_denoise_pipe = np;
+				}
+			} else {
+				active_denoise_pipe = *found;
+			}
+		}
+		rd->compute_list_bind_compute_pipeline(cl, active_denoise_pipe);
 		rd->compute_list_bind_uniform_set(cl, denoise_set, 0);
 		rd->compute_list_dispatch_threads(cl, half.x, half.y, 1);
 		if (pending_probe_uset.is_valid()) {

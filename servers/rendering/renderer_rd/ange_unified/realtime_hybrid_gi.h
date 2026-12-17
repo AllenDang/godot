@@ -158,16 +158,20 @@ private:
 	GiScreenGuideShaderRD guide_shader;
 	RID guide_version;
 	RID guide_pipeline;
+	RID guide_persp_pipeline;
 	GiHizPyramidShaderRD pyramid_shader;
 	RID pyramid_version;
 	RID pyramid_pipeline[6];
+	RID pyramid_first_fast_pipeline;
 	GiScreenDenoiseShaderRD denoise_shader;
 	RID denoise_version;
 	RID denoise_pipeline[SCREEN_VARIANT_COUNT];
+	HashMap<uint64_t, RID> denoise_spec_pipelines;
 
 	GiScreenProbesShaderRD screen_shader;
 	RID screen_shader_version;
 	RID screen_pipeline[SCREEN_VARIANT_COUNT];
+	HashMap<uint64_t, RID> screen_spec_pipelines;
 	RID screen_params_ubo;
 
 	RID linear_sampler;

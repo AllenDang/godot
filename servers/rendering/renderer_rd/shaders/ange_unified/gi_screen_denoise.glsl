@@ -8,6 +8,11 @@
 #include "../half_inc.glsl"
 
 #include "gi_screen_common_inc.glsl"
+layout(constant_id = 0) const uint sc_denoise_flags = 0u;
+const bool SC_D_ACTIVE = (sc_denoise_flags & 1u) != 0u;
+const bool SC_D_SPATIAL = (sc_denoise_flags & 2u) != 0u;
+const bool SC_D_HISTORY = (sc_denoise_flags & 4u) != 0u;
+const bool SC_D_STATIC_CAM = (sc_denoise_flags & 8u) != 0u;
 
 #ifdef AO_ONLY
 layout(local_size_x = 8, local_size_y = 8) in;
@@ -243,7 +248,8 @@ void main() {
 		gi_first[idx] = gi;
 		bent_first[idx] = bent;
 	}
-	if (params.use_spatial_filter != 0 && lane < INNER.x * INNER.y - LANES) {
+	const bool use_spatial = SC_D_ACTIVE ? SC_D_SPATIAL : (params.use_spatial_filter != 0);
+	if (use_spatial && lane < INNER.x * INNER.y - LANES) {
 		ivec2 point;
 		if (lane < 4 * INNER.x) {
 			point = ivec2(lane % INNER.x, lane / INNER.x);
@@ -360,7 +366,7 @@ void main() {
 	vec4 gi = vec4(0.0, 0.0, 0.0, 1.0);
 	hvec4 bent = hvec4(0.0, 1.0, 0.0, 1.0);
 	if (center_z < SKY_DEPTH) {
-		if (params.use_spatial_filter != 0) {
+		if (use_spatial) {
 			float neg96_inv_z = -96.0 / max(center_z, 1e-5);
 			vec4 gi_sum = gi_first[inner] * 4.0;
 			hvec4 bent_sum = bent_first[inner] * half(4.0);
@@ -392,13 +398,22 @@ void main() {
 		}
 		// raw_gi is sanitized once on write by gi_screen_probes.glsl and all A-Trous
 		// weights are finite non-negative with total >= 4.0, so gi and sigma are finite.
-		if (params.history_valid != 0) {
-			vec4 pos = vec4(view_position_mip(p, 0, center_z), 1.0);
-			vec4 clip = params.view_to_history_clip * pos;
-			vec2 uv = clip.xy / max(clip.w, 1e-6) * 0.5 + 0.5;
-			float expected = dot(params.history_depth_row, pos);
-			if (clip.w > 0.0 && expected > 0.0 && all(greaterThanEqual(uv, vec2(0.0))) && all(lessThan(uv, vec2(1.0)))) {
-				ivec2 q = ivec2(uv * vec2(size));
+		bool hist_on = SC_D_ACTIVE ? SC_D_HISTORY : (params.history_valid != 0);
+		if (hist_on) {
+			bool ok_h = false;
+			ivec2 q = p;
+			float expected = center_z;
+			if (SC_D_ACTIVE && SC_D_STATIC_CAM) {
+				ok_h = center_z > 0.0;
+			} else {
+				vec4 pos = vec4(view_position_mip(p, 0, center_z), 1.0);
+				vec4 clip = params.view_to_history_clip * pos;
+				vec2 uv = clip.xy / max(clip.w, 1e-6) * 0.5 + 0.5;
+				expected = dot(params.history_depth_row, pos);
+				ok_h = clip.w > 0.0 && expected > 0.0 && all(greaterThanEqual(uv, vec2(0.0))) && all(lessThan(uv, vec2(1.0)));
+				q = ivec2(uv * vec2(size));
+			}
+			if (ok_h) {
 				float z = texelFetch(history_depth, q, 0).r;
 				if (z < SKY_DEPTH && abs(z - expected) < 0.04 * expected) {
 					vec4 hist = texelFetch(history_gi, q, 0);

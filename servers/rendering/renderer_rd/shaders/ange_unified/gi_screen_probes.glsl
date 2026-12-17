@@ -12,6 +12,13 @@
 // 8x8 square wave (64 lanes = 1 Adreno wave) maximizes 2D isotropic L1 texture-cache locality
 // for radial horizon marching (perimeter 32 vs 40 for 16x4) and lets sky tiles retire cleanly.
 layout(local_size_x = 8, local_size_y = 8) in;
+layout(constant_id = 0) const uint sc_screen_flags = 0u;
+const bool SC_ACTIVE = (sc_screen_flags & 1u) != 0u;
+const bool SC_PERSP_STD = (sc_screen_flags & 2u) != 0u;
+const bool SC_USE_BENT = (sc_screen_flags & 4u) != 0u;
+const bool SC_HAS_BOUNCE = (sc_screen_flags & 8u) != 0u;
+const int SC_SLICE_COUNT = int((sc_screen_flags >> 4u) & 7u);
+const int SC_STEP_COUNT = int((sc_screen_flags >> 7u) & 15u);
 #ifdef AO_ONLY
 layout(r32f, set = 0, binding = 0) uniform writeonly image2D dst_gi;
 #else
@@ -174,7 +181,11 @@ void main() {
 #else
 	hvec3 normal = hvec3(depth_normal(linear_depth, p, 0, center));
 #endif
-	bool ortho = params.proj[2][3] == 0.0;
+	bool ortho = SC_PERSP_STD ? false : (params.proj[2][3] == 0.0);
+	int slice_count = SC_ACTIVE ? SC_SLICE_COUNT : params.slice_count;
+	int step_count = SC_ACTIVE ? SC_STEP_COUNT : params.step_count;
+	bool use_bent = SC_ACTIVE ? SC_USE_BENT : (params.use_bent != 0);
+	bool has_bounce = SC_ACTIVE ? SC_HAS_BOUNCE : (params.feedback_gain > 0.0);
 	hvec3 view = ortho ? hvec3(0.0, 0.0, 1.0) : hvec3(normalize(-center));
 	// Signed UV per view-space meter, including Vulkan's Y flip.
 	vec2 uv_per_meter = 0.5 * vec2(params.proj[0][0], params.proj[1][1]) / (ortho ? 1.0 : depth);
@@ -198,8 +209,8 @@ void main() {
 	bool any_blocked = false;
 #endif
 
-	float step_phi = PI / float(params.slice_count);
-	float inv_step_count = 1.0 / float(params.step_count);
+	float step_phi = PI / float(slice_count);
+	float inv_step_count = 1.0 / float(step_count);
 	float phi0 = noise.x * step_phi;
 	hvec2 rot_dir = hvec2(cos(phi0), sin(phi0));
 	hvec2 rot_step = hvec2(cos(step_phi), sin(step_phi));
@@ -207,7 +218,7 @@ void main() {
 	hvec3 up_v = hvec3(params.camera_to_world[0][1], params.camera_to_world[1][1], params.camera_to_world[2][1]);
 #endif
 
-	for (int slice = 0; slice < params.slice_count; slice++) {
+	for (int slice = 0; slice < slice_count; slice++) {
 		hvec2 axis_h = rot_dir;
 		rot_dir = hvec2(rot_dir.x * rot_step.x - rot_dir.y * rot_step.y, rot_dir.x * rot_step.y + rot_dir.y * rot_step.x);
 
@@ -242,7 +253,7 @@ void main() {
 		float sn_sq = sn * abs(sn);
 		float jitter_acc = noise.y + float(slice) * 0.618033989;
 
-		[[dont_unroll]] for (int s = 0; s < params.step_count; s++) {
+		[[dont_unroll]] for (int s = 0; s < step_count; s++) {
 			float jitter = fract(jitter_acc);
 			jitter_acc += 1.854101966; // 3.0 * 0.618033989
 			float t = (float(s) + jitter) * inv_step_count;
@@ -287,13 +298,12 @@ void main() {
 #define TRACE_HORIZON_BOUNCE(q_s, g_x_s, hit_s, delta_s, inv_dist_s, w_s)
 #elif defined(USE_DEPTH_GUIDE)
 #define TRACE_HORIZON_BOUNCE(q_s, g_x_s, hit_s, delta_s, inv_dist_s, w_s)                                              \
-	if (new_bits != 0u && params.feedback_gain > 0.0) {                                                                \
+	if (has_bounce && new_bits != 0u) {                                                                \
 		hvec3 hit_n = unpack_guide_normal_h(g_x_s);                                                                    \
-		hvec3 dir_h = hvec3((delta_s) * (inv_dist_s));                                                                 \
-		half facing = -dot(hit_n, dir_h);                                                                              \
-		if (facing > half(0.0)) {                                                                                      \
+		half facing_raw = -dot(hit_n, hvec3(delta_s));                                                                 \
+		if (facing_raw > half(0.0)) {                                                                                  \
 			bounce += hvec3(texelFetch(prev_color_mip_tex, (q_s), lod).rgb) *                                          \
-					half(float(bitCount(new_bits)) * 0.03125 * slice_weight * float(facing) * float(w_s));             \
+					half(float(bitCount(new_bits)) * 0.03125 * slice_weight * float(facing_raw) * (inv_dist_s) * float(w_s)); \
 		}                                                                                                              \
 	}
 #else
@@ -310,7 +320,7 @@ void main() {
 #endif
 #define TRACE_HORIZON_SIDE(valid_s, q_s, z_s, g_x_s, lim_sq_s, side_sign_s, ub_init_s, tan_sq_s, is_pos_side)          \
 	if (valid_s) {                                                                                                     \
-		float hit_cw = fma(-(z_s), p23, p33);                                                                          \
+		float hit_cw = SC_PERSP_STD ? (z_s) : fma(-(z_s), p23, p33);                                                                          \
 		vec3 hit = vec3(fma(vec2(q_s), m_scale, m_bias) * hit_cw, -(z_s));                                             \
 		vec3 delta = vec3(hit.xy - center.xy, depth - (z_s));                                                          \
 		float dist2 = dot(delta, delta);                                                                               \
@@ -366,7 +376,7 @@ void main() {
 		if (slice_mask != 0u) {
 			any_blocked = true;
 		}
-		if (params.use_bent != 0 && (any_blocked || slice + 1 < params.slice_count)) {
+		if (use_bent && (any_blocked || slice + 1 < slice_count)) {
 			integrate_open_directions_2d(slice_mask, up_v, view, tangent, n, cn, sn, u_pole, c_scale, s_scale, dither, slice_weight, moment_v, sky);
 		}
 #endif
@@ -379,7 +389,7 @@ void main() {
 	// Limit near-field response to the blocked measure after applying the AO floor.
 	float gain = params.feedback_gain * min(1.0, (1.0 - ao) / max(1.0 - visibility, 1e-5));
 	vec3 bent;
-	if (params.use_bent != 0 && any_blocked && visibility < 1.0) {
+	if (use_bent && any_blocked && visibility < 1.0) {
 		vec3 world_moment = mat3(params.camera_to_world) * vec3(moment_v);
 		float wm2 = dot(world_moment, world_moment);
 		bent = wm2 > 1e-8 ? (world_moment * inversesqrt(wm2)) : normalize(mat3(params.camera_to_world) * vec3(normal));
@@ -391,7 +401,7 @@ void main() {
 		out_bounce = vec3(0.0);
 	}
 	imageStore(dst_gi, p, vec4(clamp(out_bounce, vec3(0.0), vec3(65000.0)), ao));
-	float sky_open = (params.use_bent == 0 || !any_blocked) ? 1.0 : (sky.y > half(0.0) ? float(sky.x) / float(sky.y) : visibility);
+	float sky_open = (!use_bent || !any_blocked) ? 1.0 : (sky.y > half(0.0) ? float(sky.x) / float(sky.y) : visibility);
 	imageStore(dst_bent, p, vec4(bent, sky_open));
 #endif
 }

@@ -7,6 +7,8 @@
 #include "gi_screen_common_inc.glsl"
 
 layout(local_size_x = 16, local_size_y = 8) in;
+layout(constant_id = 0) const uint sc_guide_flags = 0u;
+const bool SC_G_PERSP_STD = (sc_guide_flags & 1u) != 0u;
 layout(rg32ui, set = 0, binding = 0) uniform writeonly uimage2D guide;
 layout(set = 0, binding = 1) uniform sampler2D depth_level;
 
@@ -37,19 +39,19 @@ void main() {
 	vec2 u = fma((vec2(p) + 0.5) * inv_size, params.uv_to_view_sb.xy, params.uv_to_view_sb.zw);
 	float p23 = params.proj[2][3];
 	float p33 = params.proj[3][3];
-	float cw = fma(-z, p23, p33);
+	float cw = SC_G_PERSP_STD ? z : fma(-z, p23, p33);
 	vec3 center = vec3(u * cw, -z);
 
 	bool left = p.x > 0 && (p.x == hi.x || abs(dl - z) < abs(dr - z));
 	bool up = p.y > 0 && (p.y == hi.y || abs(du - z) < abs(dd - z));
 
 	float zx = left ? dl : dr;
-	float cwx = fma(-zx, p23, p33);
+	float cwx = SC_G_PERSP_STD ? zx : fma(-zx, p23, p33);
 	float ux = u.x + (left ? -step_xy.x : (p.x < hi.x ? step_xy.x : 0.0));
 	vec3 dx = vec3(ux * cwx, u.y * cwx, -zx) - center;
 
 	float zy = up ? du : dd;
-	float cwy = fma(-zy, p23, p33);
+	float cwy = SC_G_PERSP_STD ? zy : fma(-zy, p23, p33);
 	float uy = u.y + (up ? -step_xy.y : (p.y < hi.y ? step_xy.y : 0.0));
 	vec3 dy = vec3(u.x * cwy, uy * cwy, -zy) - center;
 
@@ -57,10 +59,10 @@ void main() {
 	float len2 = dot(n, n);
 	vec3 res;
 	if (len2 > 1e-16) {
-		float facing = p23 == 0.0 ? n.z : -dot(n, center);
+		float facing = (!SC_G_PERSP_STD && p23 == 0.0) ? n.z : -dot(n, center);
 		res = n * ((facing < 0.0 ? -1.0 : 1.0) * inversesqrt(len2));
 	} else {
-		res = p23 == 0.0 ? vec3(0.0, 0.0, 1.0) : normalize(-center);
+		res = (!SC_G_PERSP_STD && p23 == 0.0) ? vec3(0.0, 0.0, 1.0) : normalize(-center);
 	}
 	imageStore(guide, p, uvec4(pack_surface_guide(res, z), 0u, 0u));
 }

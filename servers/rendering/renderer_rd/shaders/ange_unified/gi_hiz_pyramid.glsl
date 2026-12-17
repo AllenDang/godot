@@ -44,6 +44,8 @@ shared uvec2 s_col[17 * 17];
 layout(set = 0, binding = 7, rg32ui) uniform writeonly uimage2D dst_guide;
 shared float s_d4[100];
 #endif
+layout(constant_id = 0) const uint sc_hiz_flags = 0u;
+const bool SC_FIRST_FAST = (sc_hiz_flags & 1u) != 0u;
 layout(push_constant, std430) uniform PyramidPush {
 	ivec4 level;
 }
@@ -59,7 +61,7 @@ vec3 tone_compress_first(vec3 raw_rgb, out float out_w) {
 		out_w = 0.0;
 		return vec3(0.0);
 	}
-	vec3 color = clamp(raw_rgb, vec3(0.0), vec3(65000.0)) * params.luminance_multiplier;
+	vec3 color = SC_FIRST_FAST ? clamp(raw_rgb, vec3(0.0), vec3(65000.0)) : (clamp(raw_rgb, vec3(0.0), vec3(65000.0)) * params.luminance_multiplier);
 	float luma = dot(color, vec3(0.2126, 0.7152, 0.0722));
 	// Identity up to 8, continuous unit slope at the knee, asymptote 16.
 	// Skip both SFU divisions on the >99% of texels below the knee.
@@ -105,13 +107,9 @@ void reduce_mip0_pixel(ivec2 p, ivec2 size, ivec2 src_size, vec2 inv_src_size, b
 	out_col = vec3(0.0);
 	// Partition the full extent, including the final row/column on odd mips.
 	ivec2 lo = 2 * p;
-	ivec2 hi = mix(lo + 2, src_size, equal(p + 1, size));
-	if (any(notEqual(size, max(src_size / 2, ivec2(1))))) {
-		lo = p * src_size / size;
-		hi = (p + 1) * src_size / size;
-	}
+	ivec2 hi = SC_FIRST_FAST ? (lo + 2) : mix(lo + 2, src_size, equal(p + 1, size));
 	float closest = first ? 0.0 : SKY_DEPTH;
-	bool quad = all(equal(hi - lo, ivec2(2)));
+	bool quad = SC_FIRST_FAST ? true : all(equal(hi - lo, ivec2(2)));
 	vec4 depths = vec4(0.0);
 #ifndef DEPTH_ONLY
 	vec3 c0 = vec3(0.0), c1 = vec3(0.0), c2 = vec3(0.0), c3 = vec3(0.0);
@@ -155,8 +153,10 @@ void reduce_mip0_pixel(ivec2 p, ivec2 size, ivec2 src_size, vec2 inv_src_size, b
 	}
 	float nearest_depth = closest;
 	if (first) {
-		nearest_depth = -(params.inv_proj[2][2] * closest + params.inv_proj[3][2]) /
-				(params.inv_proj[2][3] * closest + params.inv_proj[3][3]);
+		nearest_depth = SC_FIRST_FAST
+				? (1.0 / fma(params.inv_proj[2][3], closest, params.inv_proj[3][3]))
+				: (-(params.inv_proj[2][2] * closest + params.inv_proj[3][2]) /
+						(params.inv_proj[2][3] * closest + params.inv_proj[3][3]));
 	}
 	out_z = nearest_depth;
 	imageStore(dst_depth, p, vec4(nearest_depth));
@@ -168,8 +168,10 @@ void reduce_mip0_pixel(ivec2 p, ivec2 size, ivec2 src_size, vec2 inv_src_size, b
 	float weight = 0.0;
 	if (quad) {
 		if (first) {
-			float ndc_limit = (params.proj[3][2] - depth_limit * params.proj[2][2]) /
-					(params.proj[3][3] - depth_limit * params.proj[2][3]);
+			float ndc_limit = SC_FIRST_FAST
+					? fma(closest, 1.0 / 1.04, -params.proj[2][2] * (0.04 / 1.04))
+					: ((params.proj[3][2] - depth_limit * params.proj[2][2]) /
+							(params.proj[3][3] - depth_limit * params.proj[2][3]));
 			float d_min = max(ndc_limit, 1e-5);
 			float w0 = 0.0, w1 = 0.0, w2 = 0.0, w3 = 0.0;
 			if (depths.x >= d_min) {
@@ -193,18 +195,11 @@ void reduce_mip0_pixel(ivec2 p, ivec2 size, ivec2 src_size, vec2 inv_src_size, b
 				weight += w3;
 			}
 		} else {
-			bool ok0 = color_is_finite(c0);
-			bool ok1 = color_is_finite(c1);
-			bool ok2 = color_is_finite(c2);
-			bool ok3 = color_is_finite(c3);
-			c0 = ok0 ? clamp(c0, vec3(0.0), vec3(65000.0)) : vec3(0.0);
-			c1 = ok1 ? clamp(c1, vec3(0.0), vec3(65000.0)) : vec3(0.0);
-			c2 = ok2 ? clamp(c2, vec3(0.0), vec3(65000.0)) : vec3(0.0);
-			c3 = ok3 ? clamp(c3, vec3(0.0), vec3(65000.0)) : vec3(0.0);
-			float w0 = float(ok0 && depths.x <= depth_limit) / (1.0 + dot(c0, vec3(0.2126, 0.7152, 0.0722)));
-			float w1 = float(ok1 && depths.y <= depth_limit) / (1.0 + dot(c1, vec3(0.2126, 0.7152, 0.0722)));
-			float w2 = float(ok2 && depths.z <= depth_limit) / (1.0 + dot(c2, vec3(0.2126, 0.7152, 0.0722)));
-			float w3 = float(ok3 && depths.w <= depth_limit) / (1.0 + dot(c3, vec3(0.2126, 0.7152, 0.0722)));
+			// Mip 0 (tone_compress_first) already outputs finite non-negative radiance in [0, 16].
+			float w0 = float(depths.x <= depth_limit) / (1.0 + dot(c0, vec3(0.2126, 0.7152, 0.0722)));
+			float w1 = float(depths.y <= depth_limit) / (1.0 + dot(c1, vec3(0.2126, 0.7152, 0.0722)));
+			float w2 = float(depths.z <= depth_limit) / (1.0 + dot(c2, vec3(0.2126, 0.7152, 0.0722)));
+			float w3 = float(depths.w <= depth_limit) / (1.0 + dot(c3, vec3(0.2126, 0.7152, 0.0722)));
 			sum = c0 * w0 + c1 * w1 + c2 * w2 + c3 * w3;
 			weight = w0 + w1 + w2 + w3;
 		}
@@ -233,10 +228,6 @@ void reduce_mip0_pixel(ivec2 p, ivec2 size, ivec2 src_size, vec2 inv_src_size, b
 float reduce_mip0_depth_only(ivec2 p, ivec2 size, ivec2 src_size, vec2 inv_src_size, bool first) {
 	ivec2 lo = 2 * p;
 	ivec2 hi = mix(lo + 2, src_size, equal(p + 1, size));
-	if (any(notEqual(size, max(src_size / 2, ivec2(1))))) {
-		lo = p * src_size / size;
-		hi = (p + 1) * src_size / size;
-	}
 	float closest = first ? 0.0 : SKY_DEPTH;
 	if (all(equal(hi - lo, ivec2(2)))) {
 		vec2 uv = vec2(lo + 1) * inv_src_size;
@@ -270,7 +261,7 @@ void main() {
 #else
 	bool first = pc.level.x == 0;
 #endif
-	bool zero_uv_off = all(equal(params.resolved_uv_offset, vec2(0.0)));
+	bool zero_uv_off = SC_FIRST_FAST ? true : all(equal(params.resolved_uv_offset, vec2(0.0)));
 
 #if defined(FUSED_GUIDE)
 	ivec2 wg0 = ivec2(gl_WorkGroupID.xy) * 8;
@@ -365,37 +356,50 @@ void main() {
 	ivec2 p0 = wg0 + local;
 	// Single call site for reduce_mip0_pixel (main pixel + optional odd-sized tail)
 	// avoids 4x inlining bloat and cuts FUSED_2MIP instruction footprint by ~70%.
-	bool extra_x = (wg0.x + 16 == size.x - 1);
-	bool extra_y = (wg0.y + 16 == size.y - 1);
-	bool do_x = extra_x && local.x == 0 && wg0.y + local.y < size.y;
-	bool do_y = extra_y && local.y == 0 && wg0.x + local.x < size.x;
-	bool do_xy = extra_x && extra_y && local.x == 0 && local.y == 0;
-	int passes = 1 + int(do_x) + int(do_y) + int(do_xy);
-	[[dont_unroll]] for (int pass = 0; pass < passes; pass++) {
-		ivec2 tp;
-		int slot;
-		if (pass == 0) {
-			tp = p0;
-			slot = local.y * 17 + local.x;
-		} else if (pass == 1 && do_x) {
-			tp = ivec2(wg0.x + 16, wg0.y + local.y);
-			slot = local.y * 17 + 16;
-		} else if ((pass == 1 && !do_x && do_y) || (pass == 2 && do_x && do_y)) {
-			tp = ivec2(wg0.x + local.x, wg0.y + 16);
-			slot = 16 * 17 + local.x;
-		} else {
-			tp = ivec2(wg0.x + 16, wg0.y + 16);
-			slot = 16 * 17 + 16;
-		}
+	if (SC_FIRST_FAST) {
 		float zt = SKY_DEPTH;
 		vec3 ct = vec3(0.0);
-		if (all(lessThan(tp, size))) {
-			reduce_mip0_pixel(tp, size, src_size, inv_src_size, first, zero_uv_off, zt, ct);
+		if (all(lessThan(p0, size))) {
+			reduce_mip0_pixel(p0, size, src_size, inv_src_size, first, zero_uv_off, zt, ct);
 		}
+		int slot = local.y * 17 + local.x;
 		s_z[slot] = zt;
 #ifndef DEPTH_ONLY
 		s_col[slot] = uvec2(packHalf2x16(ct.xy), packHalf2x16(vec2(ct.z, 0.0)));
 #endif
+	} else {
+		bool extra_x = (wg0.x + 16 == size.x - 1);
+		bool extra_y = (wg0.y + 16 == size.y - 1);
+		bool do_x = extra_x && local.x == 0 && wg0.y + local.y < size.y;
+		bool do_y = extra_y && local.y == 0 && wg0.x + local.x < size.x;
+		bool do_xy = extra_x && extra_y && local.x == 0 && local.y == 0;
+		int passes = 1 + int(do_x) + int(do_y) + int(do_xy);
+		[[dont_unroll]] for (int pass = 0; pass < passes; pass++) {
+			ivec2 tp;
+			int slot;
+			if (pass == 0) {
+				tp = p0;
+				slot = local.y * 17 + local.x;
+			} else if (pass == 1 && do_x) {
+				tp = ivec2(wg0.x + 16, wg0.y + local.y);
+				slot = local.y * 17 + 16;
+			} else if ((pass == 1 && !do_x && do_y) || (pass == 2 && do_x && do_y)) {
+				tp = ivec2(wg0.x + local.x, wg0.y + 16);
+				slot = 16 * 17 + local.x;
+			} else {
+				tp = ivec2(wg0.x + 16, wg0.y + 16);
+				slot = 16 * 17 + 16;
+			}
+			float zt = SKY_DEPTH;
+			vec3 ct = vec3(0.0);
+			if (all(lessThan(tp, size))) {
+				reduce_mip0_pixel(tp, size, src_size, inv_src_size, first, zero_uv_off, zt, ct);
+			}
+			s_z[slot] = zt;
+#ifndef DEPTH_ONLY
+			s_col[slot] = uvec2(packHalf2x16(ct.xy), packHalf2x16(vec2(ct.z, 0.0)));
+#endif
+		}
 	}
 	barrier();
 
@@ -411,7 +415,7 @@ void main() {
 		return;
 	}
 	ivec2 lo_l = 2 * m1;
-	ivec2 hi_l = mix(lo_l + 2, size - wg0, equal(p1 + 1, size1));
+	ivec2 hi_l = SC_FIRST_FAST ? (lo_l + 2) : mix(lo_l + 2, size - wg0, equal(p1 + 1, size1));
 	float closest1 = SKY_DEPTH;
 	for (int y = lo_l.y; y < hi_l.y; y++) {
 		for (int x = lo_l.x; x < hi_l.x; x++) {

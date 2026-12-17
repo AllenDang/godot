@@ -2232,6 +2232,67 @@ void RenderAngeUnified::_render_scene(RenderDataRD *p_render_data, const Color &
 			Math::is_equal_approx(forward_cam_scale.x, 1.0f, 1e-3f) &&
 			Math::is_equal_approx(forward_cam_scale.y, 1.0f, 1e-3f) &&
 			Math::is_equal_approx(forward_cam_scale.z, 1.0f, 1e-3f);
+	if (p_render_data->directional_light_count <= 1) {
+		base_specialization.directional_light_blend_splits &= 1u;
+		const bool sky_simple = (base_specialization.directional_soft_shadow_samples & (1u << 1)) != 0u;
+		const float hf_beta = env_hf_data.density[0];
+		const float hf_falloff = env_hf_data.density[1];
+		const float hf_base_y = env_hf_data.density[2];
+		bool can_hf_direct = forward_cam_metric_valid && sky_simple && base_specialization.disable_fog &&
+				env_hf_configured && !forward_skip_hf_global &&
+				env_hf_data.control[3] != 0.0f && env_hf_data.control[0] > 0.0f &&
+				env_hf_data.control[1] >= 0.0f && env_hf_data.density[3] >= 0.0f &&
+				hf_beta > 0.0f && hf_falloff > 0.0f && env_hf_data.source[3] <= 0.0f &&
+				env_hf_data.color1[0] <= 0.0f && env_hf_data.color1[1] <= 0.0f && env_hf_data.color1[2] <= 0.0f;
+		if (can_hf_direct) {
+			float min_y = forward_cam_pos.y;
+			float max_y = forward_cam_pos.y;
+			float max_dist_sq = 0.0f;
+			const int lists[3] = { RENDER_LIST_OPAQUE, RENDER_LIST_CUSTOM_FORWARD, RENDER_LIST_ALPHA };
+			for (int li = 0; li < 3 && can_hf_direct; li++) {
+				const auto &rl = render_list[lists[li]];
+				for (uint32_t ei = 0; ei < rl.elements.size(); ei++) {
+					const GeometryInstanceSurfaceDataCache *surf = rl.elements[ei];
+					const auto *inst = surf->owner;
+					if (!inst || inst->instance_count == 0) {
+						continue;
+					}
+					const SceneShaderAngeUnified::ShaderData *sh = surf->shader;
+					if (!sh || sh->uses_override_position || sh->uses_skip_vertex_transform ||
+							sh->uses_light_vertex || !inst->transformed_aabb.has_surface()) {
+						can_hf_direct = false;
+						break;
+					}
+					AABB bb = inst->transformed_aabb;
+					if (inst->use_surface_aabb) {
+						bb = inst->transform.xform(AABB(surf->local_aabb.position - inst->surface_aabb_pad_lo,
+								surf->local_aabb.size + inst->surface_aabb_pad_lo + inst->surface_aabb_pad_hi));
+					}
+					min_y = MIN(min_y, bb.position.y);
+					max_y = MAX(max_y, bb.position.y + bb.size.y);
+					const float dx = MAX(Math::abs(bb.position.x - forward_cam_pos.x), Math::abs(bb.position.x + bb.size.x - forward_cam_pos.x));
+					const float dy = MAX(Math::abs(bb.position.y - forward_cam_pos.y), Math::abs(bb.position.y + bb.size.y - forward_cam_pos.y));
+					const float dz = MAX(Math::abs(bb.position.z - forward_cam_pos.z), Math::abs(bb.position.z + bb.size.z - forward_cam_pos.z));
+					max_dist_sq = MAX(max_dist_sq, dx * dx + dy * dy + dz * dz);
+				}
+			}
+			if (can_hf_direct) {
+				const float neg_lo = -hf_falloff * (min_y - hf_base_y);
+				const float neg_hi = -hf_falloff * (max_y - hf_base_y);
+				const float max_neg = MAX(neg_lo, neg_hi);
+				const float max_dist = Math::sqrt(max_dist_sq) + 4.0f;
+				can_hf_direct = Math::abs(neg_lo) <= 38.0f && Math::abs(neg_hi) <= 38.0f &&
+						hf_falloff * (max_y - min_y) <= 48.0f &&
+						double(hf_beta) * Math::exp(double(max_neg)) * double(max_dist) < 1e18;
+			}
+		}
+		if (can_hf_direct) {
+			base_specialization.directional_light_blend_splits |= 2u; // sc_hf_direct()
+			if (env_hf_data.control[2] == 4.0f) {
+				base_specialization.directional_light_blend_splits |= 4u; // sc_hf_exp4()
+			}
+		}
+	}
 	// Aerial perspective returns identity for distance <= 100.0m; height fog returns identity for distance <= density[3].
 	const float forward_ap_near_dist_sq = (forward_cam_metric_valid && base_specialization.disable_fog && !forward_skip_ap_global && forward_ap_params.z <= 0.0f)
 			? (98.0f * 98.0f)
@@ -2527,6 +2588,9 @@ void RenderAngeUnified::_render_scene(RenderDataRD *p_render_data, const Color &
 		draw_list = RD::get_singleton()->draw_list_switch_to_next_pass();
 		if (render_list[RENDER_LIST_OPAQUE].elements.size() > 0) {
 			SceneShaderAngeUnified::ShaderSpecialization tile_spec = base_specialization;
+			if (tile_spec.directional_lights <= 1) {
+				tile_spec.directional_light_blend_splits &= 1u;
+			}
 			const uint32_t probe_count = quality.local_reflections ? light_storage->get_reflection_probe_count() : 0;
 			tile_spec.reflection_probes = SceneShaderAngeUnified::shader_count_for(probe_count);
 			tile_spec.use_light_soft_shadows = tile_lights.has_light_size;
@@ -4036,7 +4100,7 @@ void RenderAngeUnified::_render_list_template(RenderingDevice::DrawListID p_draw
 						pipeline_specialization.tile_area_shadows = true;
 						pipeline_specialization.use_directional_soft_shadows = false;
 						pipeline_specialization.directional_soft_shadow_samples &= ~1u;
-						pipeline_specialization.directional_light_blend_splits = 0;
+						pipeline_specialization.directional_light_blend_splits &= (pipeline_specialization.directional_lights <= 1) ? ~1u : 0u;
 						pipeline_specialization.at_most_two_shadow_cascades = false;
 					}
 				}

@@ -150,6 +150,56 @@ vec4 native_ap_process(vec3 vertex) {
 }
 
 vec4 native_height_fog_process_ray(vec3 origin_view, vec3 view_ray, float distance_to_surface) {
+#if defined(ANGE_UNIFIED_FORWARD_SPEC_FLAGS) && !defined(UBERSHADER) && !defined(USE_MULTIVIEW)
+	if (sc_hf_direct() && sc_camera_perspective()) {
+		float hf_start = scene_data.height_fog.density.w;
+		if (distance_to_surface <= hf_start) {
+			return vec4(0.0, 0.0, 0.0, 1.0);
+		}
+		float hf_rem = distance_to_surface - hf_start;
+		float hf_ry = dot(scene_data.inv_view_matrix[1].xyz, view_ray);
+		float hf_oy = scene_data.inv_view_matrix[1].w;
+		float hf_falloff = scene_data.height_fog.density.y;
+		float hf_sy = hf_oy + hf_ry * hf_start;
+		float hf_ey = hf_oy + hf_ry * distance_to_surface;
+		float hf_neg = -hf_falloff * (min(hf_sy, hf_ey) - scene_data.height_fog.density.z);
+		float hf_x = hf_falloff * abs(hf_ry) * hf_rem;
+		float hf_phi = (hf_x < 0.001)
+				? (1.0 - hf_x * (0.5 - hf_x * (1.0 / 6.0 - hf_x * (1.0 / 24.0))))
+				: ((1.0 - exp2(-hf_x * 1.44269504089)) / hf_x);
+		float hf_tau = scene_data.height_fog.density.x * exp2(hf_neg * 1.44269504089) * hf_rem * hf_phi;
+		float hf_trans = max(exp2(-hf_tau * 1.44269504089), 1.0 - scene_data.height_fog.control.x);
+		vec3 hf_scat = scene_data.height_fog.source.rgb * (1.0 - hf_trans);
+#ifdef ANGE_FORWARD_WORLD_REFLECTIONS
+		if (any(greaterThan(scene_data.height_fog.color0.rgb, vec3(0.0)))) {
+#else
+		if (sc_hf_has_dir0()) {
+#endif
+			float hf_ds = scene_data.height_fog.control.y;
+			if (hf_rem > hf_ds) {
+				vec3 hf_ray = vec3(dot(scene_data.inv_view_matrix[0].xyz, view_ray), hf_ry, dot(scene_data.inv_view_matrix[2].xyz, view_ray));
+				float hf_d0 = dot(hf_ray, scene_data.height_fog.direction0.xyz);
+				if (hf_d0 > 0.0) {
+					float hf_df = 1.0 - hf_ds / hf_rem;
+					float hf_dir_op = 1.0 - exp2(-hf_tau * hf_df * 1.44269504089);
+					float hf_lobe;
+					if (sc_hf_exp4()) {
+						float hf_d02 = hf_d0 * hf_d0;
+						hf_lobe = hf_d02 * hf_d02;
+					} else {
+						hf_lobe = pow(hf_d0, scene_data.height_fog.control.z);
+					}
+					hf_scat += scene_data.height_fog.color0.rgb * (hf_lobe * hf_dir_op * (1.0 / (4.0 * 3.141592653589793)));
+				} else if (!sc_hf_exp4() && scene_data.height_fog.control.z <= 0.0) {
+					float hf_df = 1.0 - hf_ds / hf_rem;
+					float hf_dir_op = 1.0 - exp2(-hf_tau * hf_df * 1.44269504089);
+					hf_scat += scene_data.height_fog.color0.rgb * (hf_dir_op * (1.0 / (4.0 * 3.141592653589793)));
+				}
+			}
+		}
+		return vec4(hf_scat, hf_trans);
+	}
+#endif
 	if (scene_data.height_fog.control.w == 0.0 || scene_data.height_fog.control.x == 0.0 || scene_data.height_fog.density.x <= 0.0 || distance_to_surface <= scene_data.height_fog.density.w) {
 		return vec4(0.0, 0.0, 0.0, 1.0);
 	}
