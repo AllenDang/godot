@@ -207,6 +207,9 @@ bool trace_voxels_mat(vec3 start, vec3 direction, float max_t, out ivec3 cell, o
 		uint d = (voxels.words[sdf_base + (idx >> 2)] >> ((idx & 3) * 8)) & 255u;
 		if (d != 0u) {
 #ifdef ANGE_SAMPLE_WORLD_REFLECTION
+			if (d >= uint(ceil(max_t)) + 2u) {
+				break;
+			}
 			in_receiver_shell = false;
 #endif
 			float r = float(d - 1u);

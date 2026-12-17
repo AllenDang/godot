@@ -121,12 +121,13 @@ void integrate_open_directions_2d(uint mask, half up_dot_view, half up_dot_tan, 
 	float s32 = s_scale * 32.0;
 	vec2 hcs32 = vec2(hc32, s_scale * -16.0);
 	uint e[8];
+	float theta = n + (-PI * 0.5 + PI / 8.0);
 	[[unroll]] for (int i = 0; i < 7; i++) {
-		float theta = n + (-PI * 0.5 + float(i + 1) * (PI / 8.0));
-		float term = hc32 + theta * s32 - dot(hcs32, edges[i]);
-		float upper = clamp(u32 + sign(theta) * term, lower, 32.0);
+		float term = fma(theta, s32, hc32) - dot(hcs32, edges[i]);
+		float upper = clamp(fma(sign(theta), term, u32), lower, 32.0);
 		e[i] = uint(min(upper + dither, 32.0));
 		lower = upper;
+		theta += PI / 8.0;
 	}
 	e[7] = 32u;
 	uint sb = 0u;
@@ -216,6 +217,7 @@ void main() {
 
 	float step_phi = PI / float(slice_count);
 	float inv_step_count = 1.0 / float(step_count);
+	float radius_inv2 = radius * (inv_step_count * inv_step_count);
 	float phi0 = noise.x * step_phi;
 	hvec2 rot_dir = hvec2(cos(phi0), sin(phi0));
 	hvec2 rot_step = hvec2(cos(step_phi), sin(step_phi));
@@ -242,10 +244,10 @@ void main() {
 		float sn = clamp(float(dot(tangent, projected)) * inv_nl, -1.0, 1.0);
 		float n = (sn < 0.0 ? -1.0 : 1.0) * acos_fast_pos(cn);
 		float slice_norm = max(cn + n * sn, 1e-4);
-		float inv_norm = 0.25 / slice_norm;
-		float u_pole = (2.0 * cn + (2.0 * n - PI) * sn) * inv_norm;
-		float c_scale = 2.0 * cn * inv_norm;
-		float s_scale = 2.0 * sn * inv_norm;
+		float inv_norm = 0.5 / slice_norm;
+		float c_scale = cn * inv_norm;
+		float s_scale = sn * inv_norm;
+		float u_pole = fma(n - 0.5 * PI, s_scale, c_scale);
 		float dither = fract(0.5 + 0.618033989 * float(h + uint(slice) * 19u));
 		float slice_weight = slice_norm * normal_length;
 		measure += half(slice_weight);
@@ -262,8 +264,8 @@ void main() {
 		[[dont_unroll]] for (int s = 0; s < step_count; s++) {
 			float jitter = fract(jitter_acc);
 			jitter_acc += 1.854101966; // 3.0 * 0.618033989
-			float t = (float(s) + jitter) * inv_step_count;
-			float step_r = radius * t * t + footprint;
+			float si = float(s) + jitter;
+			float step_r = fma(radius_inv2, si * si, footprint);
 			vec2 offset = axis_uv_pm * step_r;
 			int lod = min(int(floatBitsToUint(max(px_per_meter * step_r, 4.0)) >> 23u) - 129, params.max_lod);
 			// Standard floor-halving mip sizes match Vulkan/Metal mip extents bit-exactly and avoid
