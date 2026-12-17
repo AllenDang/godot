@@ -371,9 +371,13 @@ public:
 		bool uses_transmittance = false;
 		bool uses_screen_texture = false;
 		bool uses_depth_texture = false;
+		bool uses_linear_hiz = false;
+		bool uses_lake = false;
+		bool requires_unculled_lake = false;
 		bool uses_normal_texture = false;
 		bool uses_screen_texture_mipmaps = false;
 		bool uses_time = false;
+		bool uses_dynamic_voxel_inputs = true;
 		bool uses_vertex_time = false;
 		bool uses_fragment_time = false;
 		bool uses_vertex_view_or_projection = false;
@@ -444,6 +448,13 @@ public:
 			return writes_modelview_or_projection || uses_override_position || uses_z_clip_scale || uses_skip_vertex_transform || (uses_vertex && uses_vertex_view_or_projection);
 		}
 
+		_FORCE_INLINE_ bool uses_shadow_time() const {
+			// Animated varyings (such as scrolling UVs) can feed fragment coverage or depth.
+			const bool shadow_frag = uses_discard || uses_alpha_clip || uses_alpha_antialiasing || uses_depth_prepass_alpha || writes_depth;
+			const bool shadow_vert = uses_vertex || uses_camera_dependent_vertex() || uses_point_size || uses_particle_trails;
+			return (uses_vertex_time && (shadow_vert || shadow_frag)) || (uses_fragment_time && shadow_frag);
+		}
+
 		_FORCE_INLINE_ bool uses_shared_shadow_material() const {
 			// Double-sided opaque casters share the depth-only shadow shader and position-only
 			// shadow mesh by selecting CULL_VARIANT_DOUBLE_SIDED at pipeline creation time.
@@ -483,6 +494,7 @@ public:
 		LocalVector<RID> shadow_textures;
 		bool has_static_shadow_inputs() const;
 		uint64_t last_pass = 0;
+		uint64_t param_version = 1;
 		uint32_t index = 0;
 		RID next_pass;
 		uint8_t priority = 0;

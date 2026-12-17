@@ -30,6 +30,9 @@
 
 #pragma once
 
+#include "physical_atmosphere_lut.h"
+#include "servers/rendering/renderer_rd/shaders/environment/terrain_max_height.glsl.gen.h"
+
 #include "core/templates/hash_map.h"
 #include "core/templates/hash_set.h"
 #include "core/variant/dictionary.h"
@@ -42,11 +45,22 @@ namespace RendererRD {
 // and deferred destruction; no CPU readback or host fence is used as readiness.
 class AerialPerspective {
 public:
+	struct HeightMaps {
+		RID terrain, horizon;
+		struct {
+			float rect[4] = {}, horizon_rect[4] = {}, heights[4] = {};
+		} relief;
+	};
+	const HeightMaps &get_height_maps() const;
+
 	class View : public RenderBufferCustomDataRD {
 		GDCLASS(View, RenderBufferCustomDataRD);
 
 	public:
+		int width = 32;
 		RID volumes[2];
+		HeightMaps height_maps;
+		RID terrain_source, terrain_mips, horizon_source, horizon_mips;
 		RID uniform_buffers[6];
 		int uniform_cursor = 0;
 		RID environment;
@@ -70,22 +84,22 @@ public:
 	};
 
 private:
-	struct Source : public RefCounted {
-		RID textures[2];
-		RID originals[2];
-		int64_t generation = 0;
-		uint64_t bytes = 0;
-		~Source();
-	};
+
 	struct Environment {
+		int64_t source_generation = 0;
 		Dictionary accepted;
+		uint64_t last_meter = 0;
+		float adapted_ev = 0;
+		bool measure = false;
 		float medium[32] = {};
+		Vector4 extinction_and_start = Vector4(1, 1, 1, 32);
 		Vector3 scale = Vector3(1, 1, 1);
-		Ref<Source> source;
+		Ref<PhysicalAtmosphereLut> source;
 		RID medium_buffer;
 		uint64_t medium_buffer_revision = 0;
 		uint64_t revision = 0;
 		int64_t generation = 0;
+		int width = 32;
 		bool enabled = false;
 		int debug = 0;
 		String state = "DISABLED";
@@ -98,11 +112,15 @@ private:
 	Ref<View> current[2];
 	RID shader;
 	RID pipeline;
+	RID terrain_pipeline;
+	TerrainMaxHeightShaderRD max_program;
+	RID max_pipeline, max_shader, max_version;
+	void update_height_mips(RID &source, RID &mips, RID terrain);
+	static void receive_meter(PackedByteArray data, RID environment, float scale);
 	RID sampler;
 	String shader_error;
 	uint64_t serial = 0;
 	uint64_t total_dispatches = 0;
-	uint64_t total_source_copies = 0;
 	uint64_t scene_depth_copies = 0;
 	uint64_t scene_depth_copy_resolves = 0;
 	bool initialize();
@@ -114,6 +132,7 @@ public:
 	static AerialPerspective *get_singleton() { return singleton; }
 	void set_state(RID p_environment, const Dictionary &p_state);
 	Dictionary get_state(RID p_environment) const;
+	void measure_exposure(RID environment, RID meter, float scale);
 	Dictionary get_status(RID p_environment) const;
 	static Dictionary get_capabilities();
 	// Renderer-wide actual Mobile copy calls, including AP-disabled frames.
@@ -125,6 +144,7 @@ public:
 	void prepare(const RenderDataRD *p_data);
 	RID get_texture(int p_eye) const;
 	Vector4 get_parameters() const;
+	Vector4 get_extinction_and_start(RID p_environment) const;
 	AerialPerspective();
 	~AerialPerspective();
 };

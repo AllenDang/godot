@@ -72,6 +72,10 @@ class WorldVoxelGI {
 	Transform3D previous_camera;
 	bool hits_valid = false;
 	bool capture_reusable = false;
+	uint64_t building_lighting_epoch = 0;
+	uint64_t published_lighting_epoch = 0;
+	bool relight_pending = false;
+	bool relight_only = false;
 	bool incremental_pending = false;
 	bool incremental_capture = false;
 	Vector3i dirty_bmin, dirty_bmax;
@@ -137,7 +141,8 @@ public:
 	void update_boundary(RID p_camera, RID p_sky, RID p_next_sky);
 	void free();
 	AABB request_region(ObjectID p_owner, RID p_scenario, RID p_environment, uint32_t p_layers, const Vector3 &p_camera, uint64_t p_frame, int p_rays, uint32_t p_refresh_frames, bool p_reflections);
-	void begin_capture(const RenderDataRD *p_data, const Vector3 &p_sun_direction, const Color &p_sun_power, uint32_t p_sun_mask, bool p_physical_units, bool p_reusable, bool p_has_dynamic_aabb = false, const AABB &p_dynamic_aabb = AABB());
+	void begin_capture(const RenderDataRD *p_data, const Vector3 &p_sun_direction, const Color &p_sun_power, uint32_t p_sun_mask, bool p_physical_units, bool p_reusable, bool p_same_surfaces, bool p_has_dynamic_aabb = false, const AABB &p_dynamic_aabb = AABB());
+	bool needs_geometry_capture() const { return !relight_only; }
 	bool is_incremental_capture() const { return incremental_capture; }
 	const AABB &get_dirty_aabb() const { return dirty_aabb; }
 	void integrate(uint64_t p_frame);

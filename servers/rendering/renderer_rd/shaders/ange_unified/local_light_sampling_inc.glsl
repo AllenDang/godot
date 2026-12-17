@@ -1,10 +1,10 @@
 // Projector RGB is stored in the sRGB decal atlas. Alpha modulates emitted radiance.
-vec2 omni_projector_uv(vec3 local_dir) {
+vec2 omni_projector_uv(const vec3 local_dir) {
 	vec3 dir = normalize(local_dir);
 	return dir.xy / (1.0 + abs(dir.z)) * 0.5 + 0.5;
 }
 
-vec3 sample_omni_projector(uint idx, vec3 vertex, vec3 vertex_ddx, vec3 vertex_ddy) {
+vec3 sample_omni_projector(const uint idx, const vec3 vertex, const vec3 vertex_ddx, const vec3 vertex_ddy) {
 	mat4 transform = omni_lights.data[idx].shadow_matrix;
 	vec3 local = (transform * vec4(vertex, 1.0)).xyz;
 	vec4 rect = omni_lights.data[idx].projector_rect;
@@ -24,7 +24,7 @@ vec3 sample_omni_projector(uint idx, vec3 vertex, vec3 vertex_ddx, vec3 vertex_d
 	return color.rgb * color.a;
 }
 
-vec3 sample_spot_projector(uint idx, vec3 vertex, vec3 vertex_ddx, vec3 vertex_ddy) {
+vec3 sample_spot_projector(const uint idx, const vec3 vertex, const vec3 vertex_ddx, const vec3 vertex_ddy) {
 	mat4 transform = spot_lights.data[idx].shadow_matrix;
 	vec4 clip = transform * vec4(vertex, 1.0);
 	vec4 rect = spot_lights.data[idx].projector_rect;
@@ -43,11 +43,11 @@ vec3 sample_spot_projector(uint idx, vec3 vertex, vec3 vertex_ddx, vec3 vertex_d
 
 #if !defined(ANGE_TILE_LIGHTING_PASS) || defined(TILE_AREA_LIGHTS)
 // Area shadow maps use one paraboloid and a range measured from the emitter center.
-vec2 ange_area_shadow_uv(vec3 dir, vec4 rect) {
+vec2 ange_area_shadow_uv(const vec3 dir, const vec4 rect) {
 	return rect.xy + (dir.xy / (1.0 + abs(dir.z)) * 0.5 + 0.5) * rect.zw;
 }
 
-float ange_area_shadow(uint idx, vec3 vertex, vec3 normal) {
+float ange_area_shadow(const uint idx, const vec3 vertex, const vec3 normal, const float sr, const float cr) {
 	vec2 texel = scene_data.shadow_atlas_pixel_size;
 	vec4 rect = area_lights.data[idx].atlas_rect + vec4(texel, -2.0 * texel);
 	mat4 transform = area_lights.data[idx].shadow_matrix;
@@ -72,8 +72,7 @@ float ange_area_shadow(uint idx, vec3 vertex, vec3 normal) {
 		vec3 up = abs(dir.z) < 0.999 ? vec3(0.0, 0.0, 1.0) : vec3(0.0, 1.0, 0.0);
 		vec3 tangent = normalize(cross(up, dir));
 		mat2x3 basis = mat2x3(tangent, cross(tangent, dir)) * (emitter_size * blur);
-		float angle = ange_shadow_ign(gl_FragCoord.xy, scene_data.taa_frame_count) * (2.0 * M_PI);
-		mat2 disk = mat2(vec2(cos(angle), -sin(angle)), vec2(sin(angle), cos(angle)));
+		mat2 disk = mat2(vec2(cr, -sr), vec2(sr, cr));
 		float sum = 0.0;
 		float count = 0.0;
 		[[dont_unroll]] for (uint i = 0u; i < samples; i++) {
@@ -101,7 +100,7 @@ float ange_area_shadow(uint idx, vec3 vertex, vec3 normal) {
 	} else {
 		vec3 ray = normalize(dir + bias);
 		float scale = 1.0 / (1.0 + abs(ray.z));
-		visibility = ange_sample_omni_dp_pcf(shadow_atlas, blur * scale, ray.xy * scale, rect, vec2(0.0), compare_depth, scene_data.taa_frame_count);
+		visibility = ange_sample_omni_dp_pcf(shadow_atlas, blur * scale, ray.xy * scale, rect, vec2(0.0), compare_depth, sr, cr);
 	}
 	return mix(1.0, visibility, area_lights.data[idx].shadow_opacity);
 }

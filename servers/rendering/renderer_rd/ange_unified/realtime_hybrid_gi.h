@@ -46,6 +46,7 @@
 #include "servers/rendering/renderer_rd/shaders/ange_unified/water_near_profile.glsl.gen.h"
 #include "servers/rendering/renderer_rd/shaders/ange_unified/water_underwater_godrays.glsl.gen.h"
 #include "servers/rendering/renderer_rd/shaders/ange_unified/water_shafts_denoise.glsl.gen.h"
+#include "servers/rendering/renderer_rd/shaders/ange_unified/local_fog_lighting.glsl.gen.h"
 #include "servers/rendering/renderer_rd/storage_rd/render_scene_buffers_rd.h"
 #include "servers/rendering/storage/environment_storage.h"
 
@@ -148,7 +149,7 @@ struct ScreenGIHistory {
 struct ScreenGITextures {
 	RID short_range;
 	RID bent_normal;
-	RID linear_depth;
+	RID linear_depth, quarter_depth;
 	RID radiance;
 };
 
@@ -158,6 +159,8 @@ struct ScreenGITextures {
 //   Layer 2: Half-resolution GT-SSILVB, bent normals and depth-guided reconstruction.
 class RealtimeHybridGI {
 private:
+	LocalFogLightingShaderRD fog_shader;
+	RID fog_version, fog_pipeline;
 	RID irradiance_l0_ping[2]; // 32 x 16 x 96 RGBA16F
 	RID direction_l1_tex; // 32 x 16 x 96 RGBA8_SNORM
 	uint32_t current_ping = 0;
@@ -264,6 +267,7 @@ private:
 		RID prev_col;
 		RID prev_dep;
 		RID exposure;
+		RID plate;
 		RID uset;
 	};
 	ProbeUsetEntry probe_uset_cache[2][2];
@@ -285,6 +289,7 @@ public:
 		RID shadow_sampler, RID caustics, const Projection &projection, const Transform3D &camera, float time, int frame, int tier);
 	void produce_water_pyramid(Ref<RenderSceneBuffersRD> p_rb, ScreenGIHistory &r_history, const RendererEnvironmentStorage::UnifiedLighting &p_quality, const Projection &p_projection, const Transform3D &p_camera, RID p_saved_depth, uint64_t p_frame, bool p_full_water_hiz, bool p_m1_valid);
 	void initialize();
+	RID prepare_transparent_depth(Ref<RenderSceneBuffersRD> p_rb, RID p_depth, const Projection &p_projection);
 	void free();
 
 	bool should_refresh_rsm(const Vector3 &p_cam_origin, const Vector3 &p_sun_dir, uint64_t p_frame) const;
@@ -293,7 +298,7 @@ public:
 	_FORCE_INLINE_ void invalidate_rsm() { rsm_valid = false; }
 
 	void update_world_and_screen_probes(
-			Ref<RenderSceneBuffersRD> p_rb,
+			Ref<RenderSceneBuffersRD> p_rb, RID p_environment,
 			const Transform3D &p_cam_transform,
 			const AABB &p_voxel_bounds,
 			ScreenGIHistory &r_screen_history,
@@ -313,6 +318,8 @@ public:
 			ScreenGITextures &r_screen);
 
 	_FORCE_INLINE_ RID get_rsm_framebuffer() const { return rsm_framebuffer; }
+	void light_local_fog(RID p_volumes, uint32_t p_count, const AngeUnifiedParamsUBO &p_view,
+			const Color &p_ambient, RID p_distant_sky, bool p_has_probes);
 	_FORCE_INLINE_ RID get_irradiance_l0_texture() const { return irradiance_l0_ping[current_ping]; }
 	_FORCE_INLINE_ RID get_direction_l1_texture() const { return direction_l1_tex; }
 	_FORCE_INLINE_ RID get_fallback_screen_gi_texture() const { return fallback_white_2d; }

@@ -1,4 +1,4 @@
-// Exact std140 UBO matching AngeUnifiedParamsUBO (1232 bytes):
+// Exact std140 UBO matching AngeUnifiedParamsUBO (1264 bytes):
 struct AngeUnifiedParams {
 	mat4 prev_view_proj;
 	vec4 prev_view_depth_row;
@@ -33,4 +33,6 @@ struct AngeUnifiedParams {
 	vec4 shadow_dimensions; // Atlas size, last minmax tile.
 	mat4 view_to_prev_clip;
 	vec4 prev_depth_scale;
+	vec4 fog_terrain_rect;
+	vec4 fog_terrain_heights;
 };

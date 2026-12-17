@@ -29,6 +29,8 @@
 /**************************************************************************/
 
 #include "renderer_scene_render_rd.h"
+#include "environment/hemioct_cloud_cache.h"
+#include "environment/aerial_perspective.h"
 
 #include "effects/bilateral_grid.h"
 #include "effects/combine_lut.h"
@@ -464,7 +466,7 @@ void RendererSceneRenderRD::_render_buffers_copy_depth_texture(const RenderDataR
 
 				resolve_effects->resolve_depth_raster(rb->get_depth_msaa(v), depth_back_fb, texture_multisamples[rb->get_msaa_3d()], p_nearest_surface);
 			} else {
-				copy_effects->copy_to_fb_rect(depth_texture, depth_back_fb, Rect2i(0, 0, size.x, size.y));
+				copy_effects->copy_to_fb_rect(depth_texture, depth_back_fb, Rect2i(0, 0, size.x, size.y), false, false, false, false, RID(), false, false, false, false, Rect2(), 1.0, false);
 			}
 		}
 	}
@@ -912,6 +914,9 @@ void RendererSceneRenderRD::_render_buffers_post_process_and_tonemap(const Rende
 		if (can_use_effects && RSG::camera_attributes->camera_attributes_uses_auto_exposure(p_render_data->camera_attributes) && tonemap.exposure_texture.is_valid()) {
 			tonemap.use_auto_exposure = true;
 			tonemap.auto_exposure_scale = auto_exposure_scale;
+			if (auto *ap = RendererRD::AerialPerspective::get_singleton()) {
+				ap->measure_exposure(p_render_data->environment, tonemap.exposure_texture, auto_exposure_scale);
+			}
 		} else {
 			tonemap.exposure_texture = texture_storage->texture_rd_get_default(RendererRD::TextureStorage::DEFAULT_RD_TEXTURE_WHITE);
 		}
@@ -1791,6 +1796,22 @@ void RendererSceneRenderRD::render_scene(const Ref<RenderSceneBuffers> &p_render
 	Ref<RenderSceneBuffersRD> rb = p_render_buffers;
 	ERR_FAIL_COND(rb.is_null());
 
+	if (p_reflection_probe.is_null() && RendererEnvironmentStorage::get_singleton()->environment_get_cloud_plate(p_environment).mode == 2) {
+		Vector3 direction(0,1,0);
+		Color color(1,1,1);
+		float energy=0;
+		for (uint32_t i=0;i<p_lights.size();++i) {
+			const RID instance=p_lights[i], base=light_storage->light_instance_get_base_light(instance);
+			if (light_storage->light_get_type(base)!=RSE::LIGHT_DIRECTIONAL) continue;
+			const float intensity=light_storage->light_get_param(base,RSE::LIGHT_PARAM_ENERGY);
+			if (intensity <= energy) continue;
+			energy=intensity;
+			color=light_storage->light_get_color(base).srgb_to_linear();
+			direction=light_storage->light_instance_get_base_transform(instance).basis.get_column(2).normalized();
+		}
+		HemioctCloudCache::update(p_environment, p_camera_data->main_transform, direction, color, energy, time, RSG::rasterizer->get_frame_number());
+	}
+
 	// setup scene data
 	RenderSceneDataRD scene_data;
 	{
@@ -2361,6 +2382,7 @@ void RendererSceneRenderRD::init() {
 }
 
 RendererSceneRenderRD::~RendererSceneRenderRD() {
+	HemioctCloudCache::shutdown();
 	if (forward_id_storage) {
 		memdelete(forward_id_storage);
 	}

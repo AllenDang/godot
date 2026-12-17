@@ -111,6 +111,7 @@ void SceneShaderAngeUnified::ShaderData::set_code(const String &p_code) {
 	++code_revision; // version_set_code can retain the same version RID.
 	static_shadow = false;
 	shadow_texture_indices.clear();
+	uses_dynamic_voxel_inputs = true;
 	ubo_size = 0;
 	uniforms.clear();
 	_clear_vertex_input_mask_cache();
@@ -229,6 +230,12 @@ void SceneShaderAngeUnified::ShaderData::set_code(const String &p_code) {
 	actions.usage_flag_pointers["SSS_TRANSMITTANCE_DEPTH"] = &uses_transmittance;
 
 	actions.usage_flag_pointers["DISCARD"] = &uses_discard;
+	bool samples_lake_maps = false;
+	actions.usage_flag_pointers["ange_lake_normal"] = &samples_lake_maps;
+	actions.usage_flag_pointers["ange_lake_planar"] = &samples_lake_maps;
+	bool external_input = false;
+	actions.usage_flag_pointers["MAIN_CAM_INV_VIEW_MATRIX"] = &external_input;
+	actions.usage_flag_pointers["EXPOSURE"] = &external_input;
 	actions.usage_flag_pointers["TIME"] = &uses_time;
 	actions.usage_flag_pointers["ROUGHNESS"] = &uses_roughness;
 	actions.usage_flag_pointers["NORMAL"] = &uses_normal;
@@ -315,7 +322,9 @@ void SceneShaderAngeUnified::ShaderData::set_code(const String &p_code) {
 	uses_inline_fog |= writes_depth || uses_override_position;
 	uses_screen_texture_mipmaps = gen_code.uses_screen_texture_mipmaps;
 	uses_screen_texture = gen_code.uses_screen_texture;
-	uses_depth_texture = gen_code.uses_depth_texture;
+	uses_lake = gen_code.defines.has("#define ANGE_LAKE_USED\n");
+	uses_linear_hiz = gen_code.defines.has("#define ANGE_LINEAR_HIZ_USED\n");
+	uses_depth_texture = gen_code.uses_depth_texture || uses_linear_hiz;
 	uses_normal_texture = gen_code.uses_normal_roughness_texture;
 	uses_custom_light = gen_code.code.has("light") && !gen_code.code["light"].is_empty();
 	// Custom light() can ignore attenuation and camera-dependent vertex shaders
@@ -331,6 +340,14 @@ void SceneShaderAngeUnified::ShaderData::set_code(const String &p_code) {
 	stencil_flags = stencil_readi | stencil_writei | stencil_write_depth_faili;
 	stencil_compare = StencilCompare(stencil_comparei);
 	stencil_reference = stencil_referencei;
+
+	// Only depth-reading displacement users contribute bounds. Other consumers,
+	// custom clip/depth and inverted depth writes invalidate the occlusion proof.
+	requires_unculled_lake = (samples_lake_maps && !uses_lake) ||
+			(depth_test == DEPTH_TEST_ENABLED_INVERTED && depth_draw != DEPTH_DRAW_DISABLED) ||
+			(uses_lake && (!uses_depth_texture || depth_test != DEPTH_TEST_ENABLED || writes_depth ||
+					uses_override_position || writes_modelview_or_projection || uses_z_clip_scale ||
+					uses_skip_vertex_transform || uses_point_size || (stencil_flags & STENCIL_FLAG_WRITE_DEPTH_FAIL)));
 
 	if (blend_mode == BLEND_MODE_ADD || blend_mode == BLEND_MODE_SUB) {
 		gen_code.defines.push_back("\n#define HEIGHT_FOG_BLEND_ADD_SUB\n");
@@ -363,6 +380,17 @@ void SceneShaderAngeUnified::ShaderData::set_code(const String &p_code) {
 	ubo_size = gen_code.uniform_total_size;
 	ubo_offsets = gen_code.uniform_offsets;
 	texture_uniforms = gen_code.texture_uniforms;
+
+	// Render targets, streaming textures, global/instance uniforms and time
+	// can change between captures without a mesh or material mutation.
+	uses_dynamic_voxel_inputs = external_input || uses_time || uses_vertex_time || uses_fragment_time ||
+			!texture_uniforms.is_empty() || uses_screen_texture || uses_depth_texture || uses_normal_texture;
+	for (const auto &uniform : uniforms) {
+		if (uniform.value.scope != ShaderLanguage::ShaderNode::Uniform::SCOPE_LOCAL) {
+			uses_dynamic_voxel_inputs = true;
+			break;
+		}
+	}
 
 	pipeline_hash_map.clear_pipelines();
 
@@ -767,6 +795,9 @@ bool SceneShaderAngeUnified::MaterialData::update_parameters(const HashMap<Strin
 		const Variant *layers = p_parameters.getptr(SNAME("lake_ppr_layers"));
 		lake_layers = layers ? uint32_t(int64_t(*layers)) : UINT32_MAX;
 	}
+	if (p_uniform_dirty || p_textures_dirty) {
+		param_version++;
+	}
 	if (shader_data->version.is_valid()) {
 		RID base_shader = SceneShaderAngeUnified::singleton->shader.version_get_shader(shader_data->version, (SceneShaderAngeUnified::singleton->use_fp16 ? SHADER_VERSION_MAX * 2 : 0));
 		MutexLock lock(SceneShaderAngeUnified::singleton_mutex);
@@ -1000,6 +1031,18 @@ void SceneShaderAngeUnified::init(const String p_defines) {
 		actions.renames["INSTANCE_CUSTOM"] = "instance_custom";
 		actions.renames["SCREEN_UV"] = "screen_uv";
 		actions.renames["DEPTH"] = "gl_FragDepth";
+		// Opt-in hint_depth_texture alias for transparent materials. Set 1:36
+		// is only read by the contact pass during opaque lighting.
+		actions.usage_defines["ange_lake_displacement"] = "#define ANGE_LAKE_USED\n";
+		actions.renames["ange_lake_displacement"] = "lake_displacement";
+		actions.renames["ange_lake_normal"] = "lake_normal";
+		actions.renames["ange_lake_planar"] = "lake_planar";
+		actions.custom_samplers["ange_lake_displacement"] = "SAMPLER_LINEAR_REPEAT";
+		actions.custom_samplers["ange_lake_normal"] = "SAMPLER_LINEAR_REPEAT";
+		actions.custom_samplers["ange_lake_planar"] = "SAMPLER_LINEAR_CLAMP";
+		actions.renames["ange_linear_hiz"] = "prev_depth_pyramid";
+		actions.custom_samplers["ange_linear_hiz"] = "SAMPLER_NEAREST_WITH_MIPMAPS_CLAMP";
+		actions.usage_defines["ange_linear_hiz"] = "#define ANGE_LINEAR_HIZ_USED\n";
 		actions.renames["FOG"] = "fog_highp";
 		actions.renames["RADIANCE"] = "custom_radiance_highp";
 		actions.renames["IRRADIANCE"] = "custom_irradiance_highp";

@@ -176,12 +176,20 @@ public:
 			WaterViewMedium water_view;
 			float height_fog_capture[4]; // managed, shared blend, old complete, roughness layers
 			float height_fog_fallback[4];
-			float height_fog_radiance[4]; // border, reserved, viewport width/height
-			float physical_sky_view[4]; // active, ready, capture altitude km, reserved
+			float height_fog_radiance[4]; // border, near fog mode, far distance, slice count
+			float cirrus_drift[4];
+			float physical_sky_view[4]; // active, ready, capture altitude km, storm intensity
+			float solar_direction[4];
+			float solar_corona[4];
+			float aurora_strength;
+			float rainbow_sun_scale;
+			float cloud_base_m;
+			uint32_t dynamic_clouds;
 		};
 
 		static_assert(offsetof(UBO, height_fog) == 352);
-		static_assert(sizeof(UBO) == 1056);
+		static_assert(offsetof(UBO, dynamic_clouds) == 1132);
+		static_assert(sizeof(UBO) == 1136);
 		UBO ubo;
 		uint32_t water_features(bool p_background) const;
 		RID physical_sky_view_texture;
@@ -277,6 +285,7 @@ private:
 
 public:
 	struct CaptureInput {
+		uint64_t cloud_generation = 0;
 		RID material;
 		int64_t generation = 0;
 		Vector3 origin;
@@ -288,6 +297,8 @@ public:
 		SkySceneState::UBO scene_ubo = {};
 	};
 	struct Sky {
+		RID cloud_environment;
+		uint64_t cloud_generation = 0;
 		static inline const int REAL_TIME_SIZE = 256;
 		static inline const int REAL_TIME_ROUGHNESS_LAYERS = 7;
 
@@ -301,6 +312,7 @@ public:
 		RID capture_scene_set;
 		int capture_phase = 0;
 		int capture_filter = 1;
+		uint64_t published_cloud_generation = 0;
 		int64_t published_generation = 0;
 		Vector3 published_origin;
 		Basis published_fog_orientation;
@@ -396,7 +408,7 @@ public:
 	LocalVector<RID> capture_queue;
 	uint32_t capture_cursor = 0;
 	uint64_t last_capture_frame = UINT64_MAX;
-	void setup_sky(const RenderDataRD *p_render_data, const Size2i p_screen_size);
+	void setup_sky(const RenderDataRD *p_render_data, const Size2i p_screen_size, bool p_screen_clouds = false);
 	void update_radiance_buffers(Ref<RenderSceneBuffersRD> p_render_buffers, RID p_env, const Vector3 &p_global_pos, double p_time, float p_luminance_multiplier = 1.0, float p_brightness_multiplier = 1.0);
 	void update_res_buffers(Ref<RenderSceneBuffersRD> p_render_buffers, RID p_env, double p_time, float p_luminance_multiplier = 1.0, float p_brightness_multiplier = 1.0);
 	void draw_sky(RD::DrawListID p_draw_list, Ref<RenderSceneBuffersRD> p_render_buffers, RID p_env, RID p_fb, double p_time, float p_luminance_multiplier = 1.0, float p_brightness_multiplier = 1.0, const Color *p_flat_background = nullptr);

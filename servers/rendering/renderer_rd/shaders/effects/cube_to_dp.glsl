@@ -8,6 +8,10 @@ layout(push_constant, std430) uniform Params {
 	float z_far;
 	float z_near;
 	vec2 texel_size;
+	uint face_mask;
+	uint pad0;
+	uint pad1;
+	uint pad2;
 }
 params;
 
@@ -28,11 +32,18 @@ void main() {
 layout(location = 0) in vec2 uv_interp;
 
 layout(set = 0, binding = 0) uniform samplerCube source_cube;
+#ifdef MERGE_DEPTH
+layout(set = 0, binding = 1) uniform sampler2D static_depth;
+#endif
 
 layout(push_constant, std430) uniform Params {
 	float z_far;
 	float z_near;
 	vec2 texel_size;
+	uint face_mask;
+	uint pad0;
+	uint pad1;
+	uint pad2;
 }
 params;
 
@@ -51,25 +62,47 @@ void main() {
 		normal.z = -normal.z;
 	}
 
-	float depth = texture(source_cube, normal).r;
-
 	// absolute values for direction cosines, bigger value equals closer to basis axis
 	vec3 unorm = abs(normal);
+	uint face_idx = 0u;
 
 	if ((unorm.x >= unorm.y) && (unorm.x >= unorm.z)) {
 		// x code
-		unorm = normal.x > 0.0 ? vec3(1.0, 0.0, 0.0) : vec3(-1.0, 0.0, 0.0);
+		bool pos = normal.x > 0.0;
+		unorm = pos ? vec3(1.0, 0.0, 0.0) : vec3(-1.0, 0.0, 0.0);
+		face_idx = pos ? 0u : 1u;
 	} else if ((unorm.y > unorm.x) && (unorm.y >= unorm.z)) {
 		// y code
-		unorm = normal.y > 0.0 ? vec3(0.0, 1.0, 0.0) : vec3(0.0, -1.0, 0.0);
+		bool pos = normal.y > 0.0;
+		unorm = pos ? vec3(0.0, 1.0, 0.0) : vec3(0.0, -1.0, 0.0);
+		face_idx = pos ? 2u : 3u;
 	} else if ((unorm.z > unorm.x) && (unorm.z > unorm.y)) {
 		// z code
-		unorm = normal.z > 0.0 ? vec3(0.0, 0.0, 1.0) : vec3(0.0, 0.0, -1.0);
+		bool pos = normal.z > 0.0;
+		unorm = pos ? vec3(0.0, 0.0, 1.0) : vec3(0.0, 0.0, -1.0);
+		face_idx = pos ? 4u : 5u;
 	} else {
 		// oh-no we messed up code
 		// has to be
 		unorm = vec3(1.0, 0.0, 0.0);
+		face_idx = 0u;
 	}
+
+#ifdef MERGE_DEPTH
+	float static_d = texelFetch(static_depth, ivec2(gl_FragCoord.xy), 0).r;
+	if ((params.face_mask & (1u << face_idx)) == 0u) {
+		gl_FragDepth = static_d;
+		return;
+	}
+#endif
+
+	float depth = texture(source_cube, normal).r;
+#ifdef MERGE_DEPTH
+	if (depth <= 0.0) {
+		gl_FragDepth = static_d;
+		return;
+	}
+#endif
 
 	float depth_fix = 1.0 / dot(normal, unorm);
 
@@ -77,5 +110,9 @@ void main() {
 	float linear_depth = 2.0 * params.z_near * params.z_far / (params.z_far + params.z_near + depth * (params.z_far - params.z_near));
 	// linear_depth equal to view space depth
 	depth = (params.z_far - linear_depth * depth_fix) / params.z_far;
+#ifdef MERGE_DEPTH
+	gl_FragDepth = max(static_d, depth);
+#else
 	gl_FragDepth = depth;
+#endif
 }

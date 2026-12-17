@@ -32,6 +32,8 @@
 #include "render_scene_buffers_rd.compat.inc"
 
 #include "core/object/class_db.h"
+#include "servers/rendering/renderer_rd/renderer_scene_render_rd.h"
+#include "servers/rendering/renderer_rd/shaders/environment/flora_air_transport_inc.glsl.gen.h"
 #include "core/os/os.h"
 #include "servers/rendering/renderer_rd/storage_rd/light_storage.h"
 #include "servers/rendering/renderer_rd/storage_rd/texture_storage.h"
@@ -56,7 +58,18 @@ bool RenderSceneBuffersRD::composite_mobile_ao(RID p_ao, RID p_guide, int p_algo
 	}
 	return get_custom_data(SNAME("mobile_fog"))->composite_mobile_ao(p_ao, p_guide, p_algorithm, p_view, p_radius, p_intensity, p_max_distance);
 }
+String RenderSceneBuffersRD::get_flora_air_shader_source() {
+	String defines;
+	if (RendererSceneRenderRD::get_singleton()->is_using_radiance_octmap_array()) {
+		defines = "#define USE_RADIANCE_OCTMAP_ARRAY\n";
+	}
+	return defines + flora_air_transport_inc_shader_glsl;
+}
+
 void RenderSceneBuffersRD::_bind_methods() {
+	ClassDB::bind_static_method("RenderSceneBuffersRD", D_METHOD("get_flora_air_shader_source"), &RenderSceneBuffersRD::get_flora_air_shader_source);
+	ClassDB::bind_method(D_METHOD("set_flora_air_callback", "callback"), &RenderSceneBuffersRD::set_flora_air_callback);
+	ClassDB::bind_method(D_METHOD("set_atmosphere_terrain", "texture", "rect", "heights"), &RenderSceneBuffersRD::set_atmosphere_terrain);
 	ClassDB::bind_method(D_METHOD("composite_mobile_ao", "ao", "guide", "algorithm", "view", "radius", "intensity", "max_distance"), &RenderSceneBuffersRD::composite_mobile_ao);
 	ClassDB::bind_method(D_METHOD("set_flora_tile_vis_active", "active", "desktop_tile_compute"), &RenderSceneBuffersRD::set_flora_tile_vis_active, DEFVAL(false));
 	ClassDB::bind_method(D_METHOD("is_flora_tile_vis_active"), &RenderSceneBuffersRD::is_flora_tile_vis_active);

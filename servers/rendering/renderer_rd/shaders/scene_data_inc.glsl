@@ -14,6 +14,7 @@
 #define SCENE_DATA_FLAGS_USE_PANCAKE_SHADOWS (1 << 6)
 #define SCENE_DATA_FLAGS_IN_SHADOW_PASS (1 << 7)
 #define SCENE_DATA_FLAGS_IN_REFLECTION_PROBE (1 << 8)
+#define SCENE_DATA_FLAGS_DUAL_SOURCE_FOG (1 << 10)
 #define SCENE_DATA_FLAGS_WORKING_ACESCG (1 << 9)
 
 const mat3 SCENE_REC709_TO_AP1 = mat3(
@@ -101,4 +102,5 @@ struct SceneData {
 	HeightFogData height_fog;
 	vec4 height_fog_view;
 	vec4 aerial_perspective;
+	UnifiedAirTransportGPU air;
 };

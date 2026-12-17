@@ -513,6 +513,7 @@ public:
 
 	virtual void fog_volume_set_shape(RID p_fog_volume, RSE::FogVolumeShape p_shape) = 0;
 	virtual void fog_volume_set_size(RID p_fog_volume, const Vector3 &p_size) = 0;
+	virtual void fog_volume_set_local_fog(RID p_volume, float p_density, float p_falloff, const Color &p_color, float p_softness, bool p_follow_terrain, Vector4 p_noise_phase) = 0;
 	virtual void fog_volume_set_material(RID p_fog_volume, RID p_material) = 0;
 
 	/* VISIBILITY NOTIFIER API */
@@ -719,6 +720,10 @@ public:
 
 	virtual void environment_set_sdfgi_frames_to_update_light(RSE::EnvironmentSDFGIFramesToUpdateLight p_update) = 0;
 
+	virtual void environment_set_sky_artistic_grading(RID p_env, Vector3 p_zenith_tint, Vector3 p_horizon_tint, Vector3 p_sun_azimuth_tint, float p_horizon_power) = 0;
+	virtual void environment_set_weather(RID p_env, Vector4 p_weather, Vector4 p_wind) = 0;
+	virtual void environment_set_dynamic_clouds(RID p_env, int p_mode, RID p_weather_or_plate_tex, Vector4 p_shape_params, Vector4 p_wind_and_shadow_params, Vector2 p_deck, Vector3 p_ground_albedo) = 0;
+	virtual void environment_set_volumetric_light_mode(RID p_env, int p_mode, float p_intensity, float p_temporal_weight, Vector3 p_extinction_phase_quality) = 0;
 	virtual void environment_set_height_fog_state(RID p_env, const Dictionary &p_state) = 0;
 	virtual Dictionary environment_get_height_fog_state(RID p_env) const = 0;
 	virtual Dictionary environment_get_height_fog_status(RID p_env) const = 0;

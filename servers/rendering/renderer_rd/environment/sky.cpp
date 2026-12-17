@@ -30,6 +30,8 @@
 
 #include "servers/rendering/renderer_rd/effects/exposure_histogram.h"
 #include "sky.h"
+#include "servers/rendering/renderer_rd/ange_unified/render_ange_unified.h"
+#include "hemioct_cloud_cache.h"
 
 #include "core/config/project_settings.h"
 #include "core/math/math_defs.h"
@@ -38,7 +40,9 @@
 #include "servers/rendering/renderer_rd/framebuffer_cache_rd.h"
 #include "servers/rendering/renderer_rd/renderer_compositor_rd.h"
 #include "servers/rendering/renderer_rd/renderer_scene_render_rd.h"
+#include "servers/rendering/renderer_rd/storage_rd/light_storage.h"
 #include "servers/rendering/renderer_rd/storage_rd/material_storage.h"
+#include "servers/rendering/renderer_rd/storage_rd/render_scene_data_rd.h"
 #include "servers/rendering/renderer_rd/storage_rd/render_data_rd.h"
 #include "servers/rendering/renderer_rd/storage_rd/render_scene_buffers_rd.h"
 #include "servers/rendering/renderer_rd/storage_rd/texture_storage.h"
@@ -49,6 +53,10 @@
 using namespace RendererRD;
 
 namespace {
+void sky_near_uniforms(LocalVector<RD::Uniform> &uniforms, RenderSceneBuffersRD *view) {
+	uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_TEXTURE, 10, NearVolumetricFog::texture(view, false)));
+	uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_TEXTURE, 11, NearVolumetricFog::texture(view, true)));
+}
 bool sky_height_fog_is_active(const RendererEnvironmentStorage::HeightFogData &p_fog) {
 	// options[2] selects the new path and masks legacy fog even for identity.
 	// Only control[3] indicates actual scattering/extinction in that path.
@@ -701,6 +709,14 @@ RID SkyRD::Sky::get_textures(SkyTextureSetVersion p_version, RID p_default_shade
 	uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_TEXTURE, 7, volume ? state.water_caustics : texture_storage->texture_rd_get_default(RendererRD::TextureStorage::DEFAULT_RD_TEXTURE_BLACK)));
 	uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_TEXTURE, 8, ExposureHistogram::shading_texture(
 			p_version == SKY_TEXTURE_SET_BACKGROUND ? p_render_buffers : Ref<RenderSceneBuffersRD>())));
+	RenderSceneBuffersRD *near_view = p_version == SKY_TEXTURE_SET_BACKGROUND ? p_render_buffers.ptr() : nullptr;
+	sky_near_uniforms(uniforms, near_view);
+	const RID cache = HemioctCloudCache::texture(cloud_environment);
+	uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_TEXTURE, 19, HemioctCloudCache::rainbow_lut()));
+	uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_TEXTURE, 9, HemioctCloudCache::weather_probe(cloud_environment)));
+	const RID empty = texture_storage->texture_rd_get_default(RendererRD::TextureStorage::DEFAULT_RD_TEXTURE_BLACK);
+	uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_TEXTURE, 17, cache.is_valid() ? cache : empty));
+	uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_TEXTURE, 18, cache.is_valid() ? HemioctCloudCache::field(cloud_environment).weather : empty));
 	return UniformSetCacheRD::get_singleton()->get_cache_vec(p_default_shader_rd, SKY_SET_TEXTURES, uniforms);
 }
 
@@ -816,6 +832,8 @@ SkyRD::SkyRD() {
 }
 
 void SkyRD::init() {
+	sky_scene_state.ubo.aurora_strength = GLOBAL_DEF("rendering/environment/sky/aurora_strength", 0.32);
+	HemioctCloudCache::init_rainbow();
 	RendererRD::TextureStorage *texture_storage = RendererRD::TextureStorage::get_singleton();
 	RendererRD::MaterialStorage *material_storage = RendererRD::MaterialStorage::get_singleton();
 
@@ -1060,6 +1078,8 @@ RID SkyRD::SkySceneState::get_fog_only_texture_uniform_set(RID p_default_shader_
 			u.append_id(texture_storage->texture_rd_get_default(RendererRD::TextureStorage::DEFAULT_RD_TEXTURE_BLACK));
 			uniforms.push_back(u);
 		}
+		for (int binding : { 9, 17, 18, 19 }) uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_TEXTURE, binding, texture_storage->texture_rd_get_default(RendererRD::TextureStorage::DEFAULT_RD_TEXTURE_BLACK)));
+		sky_near_uniforms(uniforms, rb.ptr());
 		uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_TEXTURE, 6, water_shafts.is_valid() ? water_shafts : texture_storage->texture_rd_get_default(RendererRD::TextureStorage::DEFAULT_RD_TEXTURE_2D_ARRAY_BLACK)));
 		uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_TEXTURE, 7, water_caustics.is_valid() ? water_caustics : texture_storage->texture_rd_get_default(RendererRD::TextureStorage::DEFAULT_RD_TEXTURE_BLACK)));
 		uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_TEXTURE, 8, ExposureHistogram::shading_texture(rb)));
@@ -1098,7 +1118,7 @@ SkyRD::~SkyRD() {
 
 }
 
-void SkyRD::setup_sky(const RenderDataRD *p_render_data, const Size2i p_screen_size) {
+void SkyRD::setup_sky(const RenderDataRD *p_render_data, const Size2i p_screen_size, bool p_screen_clouds) {
 	RendererRD::LightStorage *light_storage = RendererRD::LightStorage::get_singleton();
 	ERR_FAIL_COND(p_render_data->environment.is_null());
 
@@ -1117,7 +1137,19 @@ void SkyRD::setup_sky(const RenderDataRD *p_render_data, const Size2i p_screen_s
 	material_data->set_as_used();
 
 	Sky *sky = get_sky(RendererSceneRenderRD::get_singleton()->environment_get_sky(p_render_data->environment));
+	sky_scene_state.ubo.dynamic_clouds = HemioctCloudCache::texture(p_render_data->environment).is_valid();
+	if (p_screen_clouds) {
+		sky_scene_state.ubo.dynamic_clouds = 2;
+		const Vector4 drift = HemioctCloudCache::field(p_render_data->environment).drift;
+		for (int i = 0; i < 4; ++i) sky_scene_state.ubo.cirrus_drift[i] = drift[i];
+	}
 	if (sky) {
+		sky->cloud_environment=p_render_data->environment;
+		uint64_t gen=HemioctCloudCache::generation(p_render_data->environment);
+		if(sky->cloud_generation!=gen) {
+			sky->cloud_generation=gen;
+			sky->reflection.dirty=true;
+		}
 		// Save our screen size; our buffers will already have been cleared.
 		sky->screen_size.x = p_screen_size.x < 4 ? 4 : p_screen_size.x;
 		sky->screen_size.y = p_screen_size.y < 4 ? 4 : p_screen_size.y;
@@ -1396,8 +1428,33 @@ void SkyRD::setup_sky(const RenderDataRD *p_render_data, const Size2i p_screen_s
 
 	sky_scene_state.ubo.z_far = p_render_data->scene_data->view_projection[0].get_z_far(); // Should be the same for all projection.
 	Vector4 physical_view = physical_sky_view.get_parameters(p_render_data->reflection_probe);
+	const RID sky_rid = RendererSceneRenderRD::get_singleton()->environment_get_sky(p_render_data->environment);
+	const auto lighting = physical_sky_view.cloud_lighting(sky_rid);
+	// Approximate slant path in km, bounded at the horizon. The SkyView LUT
+	// already contains broad Mie scatter, so only add the narrow forward lobe.
+	Vector4 corona;
+	const Vector4 weather = RendererEnvironmentStorage::get_singleton()->environment_get_weather(p_render_data->environment).effects;
+	physical_view.w = weather.x;
+	corona.w = weather.w;
+	if (weather.w > 0.0f) {
+		// Match the screen pass without binding cloud resources for a static sky.
+		const float irradiance = lighting.sun.w * lighting.gain.dot(Vector3(0.2126f, 0.7152f, 0.0722f));
+		sky_scene_state.ubo.rainbow_sun_scale = CLAMP(irradiance, 0.7f, 3.6f);
+		sky_scene_state.ubo.cloud_base_m = RendererEnvironmentStorage::get_singleton()->environment_get_cloud_plate(p_render_data->environment).shape.x;
+	}
+	if (lighting.sun.w > 0 && lighting.mie_scattering > 0) {
+		const float air_mass = 1.0f / MAX(float(lighting.sun.y) + 0.035f, 0.08f);
+		const Vector3 extinction = physical_sky_view.cloud_air_extinction(sky_rid, lighting.altitude);
+		const float scattered = 1.0f - Math::exp(-1.2f * air_mass * lighting.mie_scattering);
+		const float energy = (1.f - .96f * weather.x) * lighting.sun.w * scattered * Math::smoothstep(-.04f, .025f, float(lighting.sun.y));
+		for (int c = 0; c < 3; c++) {
+			corona[c] = lighting.gain[c] * energy * Math::exp(-extinction[c] * 7.5f * air_mass);
+		}
+	}
 	for (int i = 0; i < 4; i++) {
 		sky_scene_state.ubo.physical_sky_view[i] = physical_view[i];
+		sky_scene_state.ubo.solar_direction[i] = lighting.sun[i];
+		sky_scene_state.ubo.solar_corona[i] = corona[i];
 	}
 	sky_scene_state.physical_sky_view_texture = physical_sky_view.get_texture(p_render_data->reflection_probe);
 	sky_scene_state.ubo.height_fog = RendererEnvironmentStorage::get_singleton()->environment_get_height_fog_data(p_render_data->environment);
@@ -1419,9 +1476,12 @@ void SkyRD::setup_sky(const RenderDataRD *p_render_data, const Size2i p_screen_s
 	RendererRD::MaterialStorage::store_transform_3x3(old_capture_correction, sky_scene_state.ubo.height_fog_capture_old_xform);
 	RendererRD::MaterialStorage::store_transform_3x3(next_capture_correction, sky_scene_state.ubo.height_fog_capture_next_xform);
 	sky_scene_state.ubo.height_fog_capture[3] = roughness_layers - 1;
+	sky_scene_state.ubo.height_fog_radiance[1] = p_render_data->reflection_probe.is_valid() ? 0 : NearVolumetricFog::mode(p_render_data->render_buffers.ptr());
+	auto &ubo = sky_scene_state.ubo;
+	const bool dense_fog = NearVolumetricFog::ultra(p_render_data->render_buffers.ptr());
+	ubo.height_fog_radiance[2] = dense_fog ? NearVolumetricFog::ULTRA_DISTANCE : NearVolumetricFog::MAX_DISTANCE;
+	ubo.height_fog_radiance[3] = dense_fog ? NearVolumetricFog::ULTRA_DEPTH : NearVolumetricFog::DEPTH;
 	sky_scene_state.ubo.height_fog_radiance[0] = sky ? sky->uv_border_size : 0.0f;
-	sky_scene_state.ubo.height_fog_radiance[2] = p_screen_size.x;
-	sky_scene_state.ubo.height_fog_radiance[3] = p_screen_size.y;
 	sky_scene_state.ubo.fog_enabled = RendererSceneRenderRD::get_singleton()->environment_get_fog_enabled(p_render_data->environment);
 	if (sky_scene_state.ubo.water_view.optics.extinction[3] != 0.0f) {
 		auto &view = sky_scene_state.ubo.water_view;
@@ -1561,7 +1621,7 @@ void SkyRD::update_radiance_buffers(Ref<RenderSceneBuffersRD> p_render_buffers, 
 		sky->baked_exposure = p_luminance_multiplier;
 		sky->reflection.dirty = false;
 		sky->radiance_revision++;
-		RendererUtilities::bump_gi_scene_mutation_epoch();
+		RendererUtilities::bump_gi_lighting_mutation_epoch();
 
 	} else {
 		if (sky_mode == RSE::SKY_MODE_INCREMENTAL && sky->processing_layer < max_processing_layer) {
@@ -1573,7 +1633,7 @@ void SkyRD::update_radiance_buffers(Ref<RenderSceneBuffersRD> p_render_buffers, 
 
 			sky->processing_layer++;
 			sky->radiance_revision++;
-			RendererUtilities::bump_gi_scene_mutation_epoch();
+			RendererUtilities::bump_gi_lighting_mutation_epoch();
 		}
 	}
 }
@@ -1690,7 +1750,7 @@ void SkyRD::invalidate_sky(Sky *p_sky) {
 		p_sky->dirty_list = dirty_sky_list;
 		dirty_sky_list = p_sky;
 		p_sky->radiance_revision++;
-		RendererUtilities::bump_gi_scene_mutation_epoch();
+		RendererUtilities::bump_gi_lighting_mutation_epoch();
 	}
 }
 
@@ -1952,8 +2012,11 @@ void SkyRD::sky_request_capture(RID p_sky, RID p_material, int64_t p_generation,
 	// Radiance remains in artwork space, matching the existing inverse sky
 	// orientation lookup. Only captured physical air follows the world ray O*q.
 	// Without active height fog rotation stays a lookup-only, zero-work change.
-	input.fog_orientation = sky_height_fog_is_active(input.scene_ubo.height_fog) ? renderer->environment_get_sky_orientation(p_environment) : Basis();
+	input.fog_orientation = (HemioctCloudCache::texture(sky->cloud_environment).is_valid() || sky_height_fog_is_active(input.scene_ubo.height_fog)) ? renderer->environment_get_sky_orientation(p_environment) : Basis();
 	RendererRD::MaterialStorage::store_transform(Transform3D(input.fog_orientation), input.scene_ubo.height_fog_sky_orientation);
+	input.cloud_generation = HemioctCloudCache::generation(sky->cloud_environment);
+	input.scene_ubo.height_fog_radiance[1] = 0;
+	input.scene_ubo.dynamic_clouds = input.cloud_generation != 0;
 	input.scene_ubo.height_fog_view[1] = 1.0f;
 	input.scene_ubo.height_fog_view[3] = 1.0f;
 	input.scene_ubo.fog_enabled = renderer->environment_get_fog_enabled(p_environment);
@@ -1972,17 +2035,17 @@ void SkyRD::sky_request_capture(RID p_sky, RID p_material, int64_t p_generation,
 		sky->capture_error = "unsupported_directional_fog_snapshot";
 		return;
 	}
-	if (sky->active_input.generation == p_generation && sky->active_input.origin == p_origin && sky->active_input.fog_orientation == input.fog_orientation) {
+	if (sky->active_input.generation == p_generation && sky->active_input.cloud_generation == input.cloud_generation && sky->active_input.origin == p_origin && sky->active_input.fog_orientation == input.fog_orientation) {
 		sky->pending_input = CaptureInput();
 		sky->capture_error = String();
 		return;
 	}
-	if (!sky->active_input.generation && sky->published_complete && p_generation == sky->published_generation && p_origin == sky->published_origin && sky->published_fog_orientation == input.fog_orientation) {
+	if (!sky->active_input.generation && sky->published_complete && p_generation == sky->published_generation && input.cloud_generation == sky->published_cloud_generation && p_origin == sky->published_origin && sky->published_fog_orientation == input.fog_orientation) {
 		sky->pending_input = CaptureInput();
 		sky->capture_error = String();
 		return;
 	}
-	if (sky->pending_input.generation == p_generation && sky->pending_input.origin == p_origin && sky->pending_input.fog_orientation == input.fog_orientation) {
+	if (sky->pending_input.generation == p_generation && sky->pending_input.cloud_generation == input.cloud_generation && sky->pending_input.origin == p_origin && sky->pending_input.fog_orientation == input.fog_orientation) {
 		sky->capture_error = String();
 		return;
 	}
@@ -2162,6 +2225,7 @@ bool SkyRD::_capture_step(Sky *sky) {
 			sky->capture_error = "capture_pipeline_creation_failed";
 			return false;
 		}
+		work->cloud_environment = sky->cloud_environment;
 		RID texture_set = work->get_textures(textures, sky_shader.default_shader_rd, false, Ref<RenderSceneBuffersRD>());
 		if (!RD::get_singleton()->uniform_set_is_valid(texture_set) || !RD::get_singleton()->uniform_set_is_valid(sky->capture_scene_set)) {
 			sky->capture_error = "capture_bindings_invalid";
@@ -2216,7 +2280,7 @@ void SkyRD::process_captures() {
 		}
 		sky->blend_weight = CLAMP((now - sky->blend_started) / 0.2, 0.0, 1.0);
 		sky->radiance_revision++;
-		RendererUtilities::bump_gi_scene_mutation_epoch();
+		RendererUtilities::bump_gi_lighting_mutation_epoch();
 		if (sky->blend_weight < 1.0) {
 			RenderingServerDefault::redraw_request();
 			continue;
@@ -2227,6 +2291,7 @@ void SkyRD::process_captures() {
 		SWAP(sky->reflection, work->reflection);
 		SWAP(sky->uv_border_size, work->uv_border_size);
 		sky->published_generation = sky->active_input.generation;
+		sky->published_cloud_generation = sky->active_input.cloud_generation;
 		sky->published_origin = sky->active_input.origin;
 		sky->published_fog_orientation = sky->active_input.fog_orientation;
 		sky->published_has_height_fog = sky_height_fog_is_active(sky->active_input.scene_ubo.height_fog);

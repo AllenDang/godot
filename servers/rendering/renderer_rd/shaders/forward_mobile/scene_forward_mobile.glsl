@@ -579,7 +579,7 @@ void vertex_shader(in vec3 vertex,
 			}
 			if (i == 0) {
 				light_compute_vertex(normal, hvec3(directional_lights.data[0].direction), view,
-						hvec3(directional_lights.data[0].color * directional_lights.data[0].energy),
+						hvec3(directional_lights.data[0].color * directional_lights.data[0].energy * sample_unified_cloud_transmittance((inv_view_matrix * vec4(vertex, 1.0)).xyz, mat3(inv_view_matrix) * directional_lights.data[0].direction)),
 						true, roughness,
 						directional_diffuse,
 						directional_specular);
@@ -1311,7 +1311,7 @@ void main() {
 #endif
 	hvec4 fog = hvec4(fog_highp);
 #ifndef MODE_RENDER_DEPTH
-	vec4 native_height_fog = vec4(0.0, 0.0, 0.0, 1.0);
+	AirSegment native_height_fog = air_identity();
 	bool use_native_height_fog = false;
 #endif
 #ifdef CUSTOM_RADIANCE_USED
@@ -1489,7 +1489,7 @@ void main() {
 
 	if (scene_data.height_fog.options.z > 0.0) {
 		use_native_height_fog = true;
-		native_height_fog = native_height_fog_process(vertex);
+		native_height_fog = air_from_fog(native_height_fog_process(vertex));
 	} else if (!sc_disable_fog() && bool(scene_data.flags & SCENE_DATA_FLAGS_USE_FOG)) {
 		fog = fog_process(vertex);
 	}
@@ -1497,13 +1497,13 @@ void main() {
 #endif //!CUSTOM_FOG_USED
 
 	if (native_ap_enabled()) {
-		vec4 ap = native_ap_process(vertex);
+		AirSegment ap = native_ap_process(vertex);
 		if (!use_native_height_fog) {
 			// Preserve the native depth/custom fog layer, when present. Its source
 			// is already exposed; the shared tail expects canonical scene radiance.
-			native_height_fog = vec4(vec3(fog.rgb) * float(fog.a) / max(scene_data.emissive_exposure_normalization, 1e-8), 1.0 - float(fog.a));
+			native_height_fog = air_from_fog(vec4(vec3(fog.rgb) * float(fog.a) / max(scene_data.emissive_exposure_normalization, 1e-8), 1.0 - float(fog.a)));
 		}
-		native_height_fog = vec4(native_height_fog.rgb + native_height_fog.a * ap.rgb, native_height_fog.a * clamp(ap.a, 0.0, 1.0));
+		native_height_fog = air_compose(native_height_fog, ap);
 		if (scene_data.aerial_perspective.z > 0.0) {
 			native_height_fog = ap;
 		}
@@ -2196,7 +2196,7 @@ void main() {
 			float size_A = sc_use_light_soft_shadows() ? directional_lights.data[i].size : 0.0;
 
 			light_compute(normal, hvec3(directional_lights.data[i].direction), view, saturateHalf(size_A),
-					hvec3(scene_rec709_to_working(directional_lights.data[i].color * directional_lights.data[i].energy * tint, scene_data.flags)),
+					hvec3(scene_rec709_to_working(directional_lights.data[i].color * directional_lights.data[i].energy * (i == 0u ? sample_unified_cloud_transmittance((inv_view_matrix * vec4(vertex, 1.0)).xyz, mat3(inv_view_matrix) * directional_lights.data[i].direction) : 1.0) * tint, scene_data.flags)),
 					true, shadow, f0, roughness, metallic, half(directional_lights.data[i].specular), albedo, alpha,
 					screen_uv, hvec3(1.0),
 #ifdef LIGHT_BACKLIGHT_USED
@@ -2396,8 +2396,8 @@ void main() {
 
 #ifndef FOG_DISABLED
 	if (use_native_height_fog) {
-		diffuse_buffer.rgb = diffuse_buffer.rgb * native_height_fog.a + scene_rec709_to_working(native_height_fog.rgb, scene_data.flags) * scene_data.emissive_exposure_normalization;
-		specular_buffer.rgb *= native_height_fog.a;
+		diffuse_buffer.rgb = diffuse_buffer.rgb * native_height_fog.transmittance + scene_rec709_to_working(native_height_fog.inscatter, scene_data.flags) * scene_data.emissive_exposure_normalization;
+		specular_buffer.rgb *= native_height_fog.transmittance;
 	} else {
 		diffuse_buffer.rgb = mix(diffuse_buffer.rgb, scene_rec709_to_working(fog.rgb, scene_data.flags), fog.a);
 		specular_buffer.rgb = mix(specular_buffer.rgb, vec3(0.0), fog.a);
@@ -2428,11 +2428,11 @@ void main() {
 
 #ifndef FOG_DISABLED
 	if (use_native_height_fog) {
-		vec3 fog_L = scene_rec709_to_working(native_height_fog.rgb, scene_data.flags) * scene_data.emissive_exposure_normalization / sc_luminance_multiplier();
+		vec3 fog_L = scene_rec709_to_working(native_height_fog.inscatter, scene_data.flags) * scene_data.emissive_exposure_normalization / sc_luminance_multiplier();
 #ifdef HEIGHT_FOG_BLEND_MUL
-		out_color.rgb = hvec3(mix(vec3(1.0), vec3(out_color.rgb), native_height_fog.a));
+		out_color.rgb = hvec3(mix(vec3(1.0), vec3(out_color.rgb), native_height_fog.transmittance));
 #else
-		out_color.rgb *= half(native_height_fog.a);
+		out_color.rgb *= hvec3(native_height_fog.transmittance);
 #if !defined(HEIGHT_FOG_BLEND_ADD_SUB)
 #ifdef HEIGHT_FOG_BLEND_PREMULTIPLIED
 		out_color.rgb += hvec3(fog_L * float(alpha));
@@ -2443,9 +2443,9 @@ void main() {
 #endif
 		float air_debug = scene_data.aerial_perspective.z > 0.0 ? scene_data.aerial_perspective.z : scene_data.height_fog.options.y;
 		if (air_debug == 1.0) {
-			out_color.rgb = hvec3(vec3(native_height_fog.a) / sc_luminance_multiplier());
+			out_color.rgb = hvec3(vec3(native_height_fog.transmittance) / sc_luminance_multiplier());
 		} else if (air_debug == 2.0) {
-			out_color.rgb = hvec3(native_height_fog.rgb / sc_luminance_multiplier());
+			out_color.rgb = hvec3(native_height_fog.inscatter / sc_luminance_multiplier());
 		}
 	}
 #endif

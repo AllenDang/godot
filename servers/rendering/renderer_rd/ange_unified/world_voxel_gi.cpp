@@ -224,12 +224,14 @@ AABB WorldVoxelGI::request_region(ObjectID p_owner, RID p_scenario, RID p_enviro
 	// Frame 0 = voxel capture + sky boundary only; middle frames = light + Z-slab trace/probe;
 	// final 3 frames = 1 bounce per frame (publishing on bounce 3). Immediate builds stay 1-frame.
 	const uint64_t gi_epoch = RendererUtilities::get_voxel_mutation_epoch();
+	const uint64_t lighting_epoch = RendererUtilities::get_gi_lighting_mutation_epoch();
+	const bool relight = lighting_epoch != published_lighting_epoch;
 	const bool in_flight = next_group_z >= 0 || pending_bounce > 0;
 	if (!immediate && p_refresh_frames > 1 && in_flight) {
 		return AABB();
 	}
 	if (!immediate && !in_flight && next == volumes[published].bounds &&
-			(published_gi_epoch == gi_epoch || p_frame - last_refresh < p_refresh_frames)) {
+			((published_gi_epoch == gi_epoch && !relight) || p_frame - last_refresh < p_refresh_frames)) {
 		return AABB();
 	}
 	// Consume only on a scheduled refresh. A mutation after this snapshot must
@@ -251,17 +253,18 @@ AABB WorldVoxelGI::request_region(ObjectID p_owner, RID p_scenario, RID p_enviro
 			}
 		}
 	}
-	if (reuse && dirty_count == 0) {
+	relight_pending = reuse && dirty_count == 0 && relight;
+	if (reuse && dirty_count == 0 && !relight) {
 		published_gi_epoch = gi_epoch;
 		return AABB();
 	}
 	const Vector3i span = dirty_bmax - dirty_bmin + Vector3i(1, 1, 1);
-	incremental_pending = reuse && dirty_count <= 32 && span.x * span.y * span.z <= 64;
+	incremental_pending = reuse && dirty_count > 0 && dirty_count <= 32 && span.x * span.y * span.z <= 64;
 	if (incremental_pending) {
 		dirty_aabb = AABB(next.position + Vector3(dirty_bmin) * 2, Vector3(span) * 2);
 	}
 	hits_valid = false;
-	const bool single_frame = immediate || incremental_pending;
+	const bool single_frame = immediate || incremental_pending || relight_pending;
 	const bool full_amortize = !single_frame && p_refresh_frames >= 6u;
 	uint32_t frames = 1u;
 	if (full_amortize) {
@@ -297,10 +300,11 @@ AABB WorldVoxelGI::request_region(ObjectID p_owner, RID p_scenario, RID p_enviro
 	// Allow one amortized settle refresh after an immediate scene-mount/camera-cut capture
 	// (when sky/async textures/lights may still settle on frame 0), then gate steady-state to 0 ms.
 	building_gi_epoch = immediate ? 0u : gi_epoch;
+	building_lighting_epoch = lighting_epoch;
 	return next;
 }
 
-void WorldVoxelGI::begin_capture(const RenderDataRD *p_data, const Vector3 &p_sun_direction, const Color &p_sun_power, uint32_t p_sun_mask, bool p_physical_units, bool p_reusable, bool p_has_dynamic_aabb, const AABB &p_dynamic_aabb) {
+void WorldVoxelGI::begin_capture(const RenderDataRD *p_data, const Vector3 &p_sun_direction, const Color &p_sun_power, uint32_t p_sun_mask, bool p_physical_units, bool p_reusable, bool p_same_surfaces, bool p_has_dynamic_aabb, const AABB &p_dynamic_aabb) {
 	static_assert(sizeof(VoxelParams) == 96);
 	static_assert(sizeof(VoxelLight) == 80);
 	RD *rd = RD::get_singleton();
@@ -419,6 +423,8 @@ void WorldVoxelGI::begin_capture(const RenderDataRD *p_data, const Vector3 &p_su
 	const bool params_ok = memcmp(&gpu, &previous_params, sizeof(gpu)) == 0;
 	const bool lights_ok = local.size() == previous_lights.size() &&
 			(local.is_empty() || memcmp(local.ptr(), previous_lights.ptr(), local.size() * sizeof(VoxelLight)) == 0);
+	relight_only = relight_pending && p_same_surfaces && !p_has_dynamic_aabb && capture_reusable && layers_ok && bounds_ok;
+	relight_pending = false;
 	incremental_capture = incremental_pending && dyn_fits && capture_reusable && cam_ok && layers_ok && bounds_ok && params_ok && lights_ok;
 	incremental_pending = false;
 	previous_params = gpu;
@@ -432,7 +438,7 @@ void WorldVoxelGI::begin_capture(const RenderDataRD *p_data, const Vector3 &p_su
 	}
 	volume.reflection_atlas = p_data->reflection_atlas;
 	volume.region_layers = p_data->render_sdfgi_regions[0].world_region_layers;
-	if (volume.geometry_dirty) {
+	if (volume.geometry_dirty && !relight_only) {
 		if (volume.clear_set.is_null() || !rd->uniform_set_is_valid(volume.clear_set)) {
 			volume.clear_set = UniformSetCacheRD::get_singleton()->get_cache(clear_shader.version_get_shader(clear_version, 0), 0,
 					RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 0, volume.geometry));
@@ -564,11 +570,13 @@ void WorldVoxelGI::integrate(uint64_t p_frame) {
 			rd->compute_list_bind_uniform_set(cl, volume.light_set, 0);
 			rd->compute_list_dispatch_threads(cl, 64, 32, 64);
 		}
-		rd->compute_list_bind_compute_pipeline(cl, trace_pipeline);
-		rd->compute_list_bind_uniform_set(cl, volume.trace_set, 0);
-		const int32_t push[4] = { 1, 0, next_group_z * 4, 0 };
-		rd->compute_list_set_push_constant(cl, push, sizeof(push));
-		rd->compute_list_dispatch(cl, 8u * active_rays, 4u, uint32_t(groups));
+		if (!relight_only) {
+			rd->compute_list_bind_compute_pipeline(cl, trace_pipeline);
+			rd->compute_list_bind_uniform_set(cl, volume.trace_set, 0);
+			const int32_t push[4] = { 1, 0, next_group_z * 4, 0 };
+			rd->compute_list_set_push_constant(cl, push, sizeof(push));
+			rd->compute_list_dispatch(cl, 8u * active_rays, 4u, uint32_t(groups));
+		}
 		dispatched = true;
 		dispatch(probe_pipeline, gather_set(volume.gather_set, lit_faces), 32, true, false, next_group_z * 4, groups * 4);
 		next_group_z += groups;
@@ -599,6 +607,7 @@ void WorldVoxelGI::integrate(uint64_t p_frame) {
 	published = building;
 	RendererUtilities::voxel_bounds = volumes[published].bounds;
 	published_gi_epoch = building_gi_epoch;
+	published_lighting_epoch = building_lighting_epoch;
 	hits_valid = capture_reusable;
 	incremental_capture = false;
 	valid = true;

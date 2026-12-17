@@ -1382,6 +1382,7 @@ Vector<ObjectID> RendererSceneCull::instances_cull_aabb(const AABB &p_aabb, RID 
 	CullAABB cull_aabb;
 	scenario->indexers[Scenario::INDEXER_GEOMETRY].aabb_query(p_aabb, cull_aabb);
 	scenario->indexers[Scenario::INDEXER_VOLUMES].aabb_query(p_aabb, cull_aabb);
+	scenario->local_fog.aabb_query(p_aabb, cull_aabb);
 	return cull_aabb.instances;
 }
 
@@ -1405,6 +1406,7 @@ Vector<ObjectID> RendererSceneCull::instances_cull_ray(const Vector3 &p_from, co
 	CullRay cull_ray;
 	scenario->indexers[Scenario::INDEXER_GEOMETRY].ray_query(p_from, p_to, cull_ray);
 	scenario->indexers[Scenario::INDEXER_VOLUMES].ray_query(p_from, p_to, cull_ray);
+	scenario->local_fog.ray_query(p_from, p_to, cull_ray);
 	return cull_ray.instances;
 }
 
@@ -1430,6 +1432,7 @@ Vector<ObjectID> RendererSceneCull::instances_cull_convex(const Vector<Plane> &p
 	CullConvex cull_convex;
 	scenario->indexers[Scenario::INDEXER_GEOMETRY].convex_query(p_convex.ptr(), p_convex.size(), points.ptr(), points.size(), cull_convex);
 	scenario->indexers[Scenario::INDEXER_VOLUMES].convex_query(p_convex.ptr(), p_convex.size(), points.ptr(), points.size(), cull_convex);
+	scenario->local_fog.convex_query(p_convex.ptr(), p_convex.size(), points.ptr(), points.size(), cull_convex);
 	return cull_convex.instances;
 }
 
@@ -1988,6 +1991,17 @@ void RendererSceneCull::_update_instance(Instance *p_instance) const {
 		}
 	}
 
+	if (p_instance->base_type == RSE::INSTANCE_FOG_VOLUME && RSG::fog->fog_volume_is_local(p_instance->base)) {
+		auto &tree = p_instance->scenario->local_fog;
+		if (p_instance->indexer_id.is_valid()) {
+			tree.update(p_instance->indexer_id, bvh_aabb);
+		} else {
+			p_instance->indexer_id = tree.insert(bvh_aabb, p_instance);
+		}
+		p_instance->prev_transformed_aabb = p_instance->transformed_aabb;
+		return;
+	}
+
 	if (!p_instance->indexer_id.is_valid()) {
 		if ((1 << p_instance->base_type) & RSE::INSTANCE_GEOMETRY_MASK) {
 			p_instance->indexer_id = p_instance->scenario->indexers[Scenario::INDEXER_GEOMETRY].insert(bvh_aabb, p_instance);
@@ -2147,6 +2161,12 @@ void RendererSceneCull::_update_instance(Instance *p_instance) const {
 void RendererSceneCull::_unpair_instance(Instance *p_instance) {
 	if (!p_instance->indexer_id.is_valid()) {
 		return; //nothing to do
+	}
+
+	if (p_instance->array_index == -1 && p_instance->base_type == RSE::INSTANCE_FOG_VOLUME) {
+		p_instance->scenario->local_fog.remove(p_instance->indexer_id);
+		p_instance->indexer_id = DynamicBVH::ID();
+		return;
 	}
 
 	while (p_instance->pairs.first()) {
@@ -2664,13 +2684,49 @@ void RendererSceneCull::_light_instance_setup_directional_shadow(int p_shadow_in
 	cull_shadow.ortho_fast_valid = (valid_cascades == splits && splits > 0);
 }
 
-bool RendererSceneCull::_light_instance_update_shadow(Instance *p_instance, const Transform3D p_cam_transform, const Projection &p_cam_projection, bool p_cam_orthogonal, bool p_cam_vaspect, RID p_shadow_atlas, Scenario *p_scenario, float p_screen_mesh_lod_threshold, uint32_t p_visible_layers) {
+bool RendererSceneCull::_light_instance_update_shadow(Instance *p_instance, const Transform3D p_cam_transform, const Projection &p_cam_projection, bool p_cam_orthogonal, bool p_cam_vaspect, RID p_shadow_atlas, Scenario *p_scenario, float p_screen_mesh_lod_threshold, uint32_t p_visible_layers, bool *r_animated_only) {
 	InstanceLightData *light = static_cast<InstanceLightData *>(p_instance->base_data);
 
 	Transform3D light_transform = p_instance->transform;
 	light_transform.orthonormalize(); //scale does not count on lights
 
 	bool animated_material_found = false;
+	bool any_dynamic_found = false;
+	if (r_animated_only) {
+		*r_animated_only = false;
+	}
+	const int start_shadow_idx = max_shadows_used;
+	const bool is_full_update = light->is_shadow_update_full();
+	LocalVector<RenderGeometryInstance *> dynamic_scratch;
+
+	auto append_shadow_casters = [&](RendererSceneRender::RenderShadowData &r_shadow_data) {
+		dynamic_scratch.clear();
+		for (int j = 0; j < (int)instance_shadow_cull_result.size(); j++) {
+			Instance *instance = instance_shadow_cull_result[j];
+			if (!instance->visible || !((1 << instance->base_type) & RSE::INSTANCE_GEOMETRY_MASK) || !static_cast<InstanceGeometryData *>(instance->base_data)->can_cast_shadows || !(p_visible_layers & instance->layer_mask & RSG::light_storage->light_get_shadow_caster_mask(p_instance->base))) {
+				continue;
+			}
+			InstanceGeometryData *geom = static_cast<InstanceGeometryData *>(instance->base_data);
+			bool is_dynamic = geom->material_is_animated;
+			if (geom->material_is_animated) {
+				animated_material_found = true;
+			}
+			if (instance->mesh_instance.is_valid()) {
+				RSG::mesh_storage->mesh_instance_check_for_update(instance->mesh_instance);
+				is_dynamic = true;
+			}
+			if (is_dynamic) {
+				any_dynamic_found = true;
+				dynamic_scratch.push_back(geom->geometry_instance);
+			} else {
+				r_shadow_data.instances.push_back(geom->geometry_instance);
+			}
+		}
+		r_shadow_data.static_instance_count = uint32_t(r_shadow_data.instances.size());
+		for (uint32_t dj = 0; dj < dynamic_scratch.size(); dj++) {
+			r_shadow_data.instances.push_back(dynamic_scratch[dj]);
+		}
+	};
 
 	switch (RSG::light_storage->light_get_type(p_instance->base)) {
 		case RSE::LIGHT_DIRECTIONAL: {
@@ -2722,22 +2778,7 @@ bool RendererSceneCull::_light_instance_update_shadow(Instance *p_instance, cons
 						light_culler->cull_regular_light(instance_shadow_cull_result);
 					}
 
-					for (int j = 0; j < (int)instance_shadow_cull_result.size(); j++) {
-						Instance *instance = instance_shadow_cull_result[j];
-						if (!instance->visible || !((1 << instance->base_type) & RSE::INSTANCE_GEOMETRY_MASK) || !static_cast<InstanceGeometryData *>(instance->base_data)->can_cast_shadows || !(p_visible_layers & instance->layer_mask & RSG::light_storage->light_get_shadow_caster_mask(p_instance->base))) {
-							continue;
-						} else {
-							if (static_cast<InstanceGeometryData *>(instance->base_data)->material_is_animated) {
-								animated_material_found = true;
-							}
-
-							if (instance->mesh_instance.is_valid()) {
-								RSG::mesh_storage->mesh_instance_check_for_update(instance->mesh_instance);
-							}
-						}
-
-						shadow_data.instances.push_back(static_cast<InstanceGeometryData *>(instance->base_data)->geometry_instance);
-					}
+					append_shadow_casters(shadow_data);
 
 					RSG::mesh_storage->update_mesh_instances();
 
@@ -2805,21 +2846,7 @@ bool RendererSceneCull::_light_instance_update_shadow(Instance *p_instance, cons
 						light_culler->cull_regular_light(instance_shadow_cull_result);
 					}
 
-					for (int j = 0; j < (int)instance_shadow_cull_result.size(); j++) {
-						Instance *instance = instance_shadow_cull_result[j];
-						if (!instance->visible || !((1 << instance->base_type) & RSE::INSTANCE_GEOMETRY_MASK) || !static_cast<InstanceGeometryData *>(instance->base_data)->can_cast_shadows || !(p_visible_layers & instance->layer_mask & RSG::light_storage->light_get_shadow_caster_mask(p_instance->base))) {
-							continue;
-						} else {
-							if (static_cast<InstanceGeometryData *>(instance->base_data)->material_is_animated) {
-								animated_material_found = true;
-							}
-							if (instance->mesh_instance.is_valid()) {
-								RSG::mesh_storage->mesh_instance_check_for_update(instance->mesh_instance);
-							}
-						}
-
-						shadow_data.instances.push_back(static_cast<InstanceGeometryData *>(instance->base_data)->geometry_instance);
-					}
+					append_shadow_casters(shadow_data);
 
 					RSG::mesh_storage->update_mesh_instances();
 					RSG::light_storage->light_instance_set_shadow_transform(light->instance, cm, xform, radius, 0, i, 0);
@@ -2873,21 +2900,7 @@ bool RendererSceneCull::_light_instance_update_shadow(Instance *p_instance, cons
 				light_culler->cull_regular_light(instance_shadow_cull_result);
 			}
 
-			for (int j = 0; j < (int)instance_shadow_cull_result.size(); j++) {
-				Instance *instance = instance_shadow_cull_result[j];
-				if (!instance->visible || !((1 << instance->base_type) & RSE::INSTANCE_GEOMETRY_MASK) || !static_cast<InstanceGeometryData *>(instance->base_data)->can_cast_shadows || !(p_visible_layers & instance->layer_mask & RSG::light_storage->light_get_shadow_caster_mask(p_instance->base))) {
-					continue;
-				} else {
-					if (static_cast<InstanceGeometryData *>(instance->base_data)->material_is_animated) {
-						animated_material_found = true;
-					}
-
-					if (instance->mesh_instance.is_valid()) {
-						RSG::mesh_storage->mesh_instance_check_for_update(instance->mesh_instance);
-					}
-				}
-				shadow_data.instances.push_back(static_cast<InstanceGeometryData *>(instance->base_data)->geometry_instance);
-			}
+			append_shadow_casters(shadow_data);
 
 			RSG::mesh_storage->update_mesh_instances();
 
@@ -2939,22 +2952,7 @@ bool RendererSceneCull::_light_instance_update_shadow(Instance *p_instance, cons
 				light_culler->cull_regular_light(instance_shadow_cull_result);
 			}
 
-			for (int j = 0; j < (int)instance_shadow_cull_result.size(); j++) {
-				Instance *instance = instance_shadow_cull_result[j];
-				if (!instance->visible || !((1 << instance->base_type) & RSE::INSTANCE_GEOMETRY_MASK) || !static_cast<InstanceGeometryData *>(instance->base_data)->can_cast_shadows || !(p_visible_layers & instance->layer_mask & RSG::light_storage->light_get_shadow_caster_mask(p_instance->base))) {
-					continue;
-				} else {
-					if (static_cast<InstanceGeometryData *>(instance->base_data)->material_is_animated) {
-						animated_material_found = true;
-					}
-
-					if (instance->mesh_instance.is_valid()) {
-						RSG::mesh_storage->mesh_instance_check_for_update(instance->mesh_instance);
-					}
-				}
-
-				shadow_data.instances.push_back(static_cast<InstanceGeometryData *>(instance->base_data)->geometry_instance);
-			}
+			append_shadow_casters(shadow_data);
 
 			RSG::mesh_storage->update_mesh_instances();
 
@@ -2962,6 +2960,21 @@ bool RendererSceneCull::_light_instance_update_shadow(Instance *p_instance, cons
 			shadow_data.light = light->instance;
 			shadow_data.pass = 0;
 		}
+	}
+
+	uint64_t cache_version = 0;
+	if (is_full_update && any_dynamic_found) {
+		cache_version = (light->get_static_shadow_version() * 0x9E3779B97F4A7C15ULL) ^ uint64_t(p_visible_layers);
+		if (cache_version == 0) {
+			cache_version = 1;
+		}
+	}
+	for (int si = start_shadow_idx; si < max_shadows_used; si++) {
+		render_shadow_data[si].static_version = cache_version;
+		render_shadow_data[si].has_dynamic_casters = any_dynamic_found;
+	}
+	if (r_animated_only) {
+		*r_animated_only = animated_material_found;
 	}
 
 	return animated_material_found;
@@ -3797,6 +3810,21 @@ void RendererSceneCull::_render_scene(const RendererSceneRender::CameraData *p_c
 
 	scene_cull_result.clear();
 
+	if (unified_lighting && !scenario->local_fog.is_empty()) {
+		Vector3 corners[8];
+		p_camera_data->main_projection.get_endpoints(p_camera_data->main_transform, corners);
+		auto collect = [&](void *p_leaf) {
+			const Instance *instance = static_cast<const Instance *>(p_leaf);
+			if ((instance->layer_mask & p_visible_layers) && InstanceBounds(instance->transformed_aabb).in_frustum(cull.frustum)) {
+				auto *fog = static_cast<const InstanceFogVolumeData *>(instance->base_data);
+				scene_cull_result.fog_volumes.push_back(fog->instance);
+				return scene_cull_result.fog_volumes.size() == 64;
+			}
+			return false;
+		};
+		scenario->local_fog.convex_query(planes.ptr(), planes.size(), corners, 8, collect);
+	}
+
 	{
 		uint64_t cull_from = 0;
 		uint64_t cull_to = scenario->instance_data.size();
@@ -3871,6 +3899,9 @@ void RendererSceneCull::_render_scene(const RendererSceneRender::CameraData *p_c
 				render_shadow_data[max_shadows_used].light = cull.shadows[i].light_instance;
 				render_shadow_data[max_shadows_used].scenario = p_scenario;
 				render_shadow_data[max_shadows_used].pass = j;
+				render_shadow_data[max_shadows_used].static_version = 0;
+				render_shadow_data[max_shadows_used].static_instance_count = UINT32_MAX;
+				render_shadow_data[max_shadows_used].has_dynamic_casters = false;
 				render_shadow_data[max_shadows_used].instances.merge_unordered(scene_cull_result.directional_shadows[i].cascade_geometry_instances[j]);
 				max_shadows_used++;
 			}
@@ -3888,6 +3919,23 @@ void RendererSceneCull::_render_scene(const RendererSceneRender::CameraData *p_c
 
 			if (!RSG::light_storage->light_instance_is_shadow_visible_at_position(light->instance, camera_position)) {
 				continue;
+			}
+
+			// Only use camera-independent zeros here. Keep the pairings and leave a
+			// full update pending even if the atlas still owns a clean shadow.
+			if (unified_lighting && RSG::light_storage->light_has_zero_emission(ins->base)) {
+				bool skip = true;
+				for (const Instance *receiver : light->geometries) {
+					const InstanceGeometryData *geom = static_cast<const InstanceGeometryData *>(receiver->base_data);
+					if (!geom->geometry_instance->can_ignore_zero_emission_lights()) {
+						skip = false;
+						break;
+					}
+				}
+				if (skip) {
+					light->request_full_shadow_update();
+					continue;
+				}
 			}
 
 			float coverage = 0.f;
@@ -4016,8 +4064,13 @@ void RendererSceneCull::_render_scene(const RendererSceneRender::CameraData *p_c
 			if (redraw && max_shadows_used < MAX_UPDATE_SHADOWS) {
 				//must redraw!
 				RENDER_TIMESTAMP("> Render Light3D " + itos(i));
-				if (_light_instance_update_shadow(ins, p_camera_data->main_transform, p_camera_data->main_projection, p_camera_data->is_orthogonal, p_camera_data->vaspect, p_shadow_atlas, scenario, p_screen_mesh_lod_threshold, p_visible_layers)) {
-					light->make_shadow_dirty();
+				bool animated_only = false;
+				if (_light_instance_update_shadow(ins, p_camera_data->main_transform, p_camera_data->main_projection, p_camera_data->is_orthogonal, p_camera_data->vaspect, p_shadow_atlas, scenario, p_screen_mesh_lod_threshold, p_visible_layers, &animated_only)) {
+					if (animated_only) {
+						light->request_full_shadow_update();
+					} else {
+						light->make_shadow_dirty();
+					}
 				}
 				RENDER_TIMESTAMP("< Render Light3D " + itos(i));
 			} else {
@@ -4766,6 +4819,7 @@ void RendererSceneCull::update() {
 		Scenario *s = scenario_owner.get_or_null(rids[i]);
 		s->indexers[Scenario::INDEXER_GEOMETRY].optimize_incremental(indexer_update_iterations);
 		s->indexers[Scenario::INDEXER_VOLUMES].optimize_incremental(indexer_update_iterations);
+		if (!s->local_fog.is_empty()) s->local_fog.optimize_incremental(indexer_update_iterations);
 	}
 	scene_render->update();
 	update_dirty_instances();

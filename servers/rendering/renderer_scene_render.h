@@ -164,6 +164,10 @@ public:
 	RendererEnvironmentStorage::TonemapParameters environment_get_tonemap_parameters(RID p_env, bool p_limit_agx_white, float p_output_max_value) const;
 
 	// Fog
+	void environment_set_sky_artistic_grading(RID p_env, Vector3 p_zenith_tint, Vector3 p_horizon_tint, Vector3 p_sun_azimuth_tint, float p_horizon_power);
+	void environment_set_weather(RID p_env, Vector4 p_weather, Vector4 p_wind);
+	void environment_set_dynamic_clouds(RID p_env, int p_mode, RID p_weather_or_plate_tex, Vector4 p_shape_params, Vector4 p_wind_and_shadow_params, Vector2 p_deck, Vector3 p_ground_albedo);
+	void environment_set_volumetric_light_mode(RID p_env, int p_mode, float p_intensity, float p_temporal_weight, Vector3 p_extinction_phase_quality);
 	void environment_set_height_fog_state(RID p_env, const Dictionary &p_state);
 	Dictionary environment_get_height_fog_state(RID p_env) const;
 	Dictionary environment_get_height_fog_status(RID p_env) const;
@@ -318,6 +322,11 @@ public:
 		RID scenario; // Directional atlas ownership.
 		int pass = 0;
 		PagedArray<RenderGeometryInstance *> instances;
+		// When static_version != 0 and has_dynamic_casters is true, instances[0..static_instance_count)
+		// are view-independent static casters and instances[static_instance_count..size) are dynamic casters.
+		uint64_t static_version = 0;
+		uint32_t static_instance_count = UINT32_MAX;
+		bool has_dynamic_casters = false;
 	};
 
 	struct RenderSDFGIData {

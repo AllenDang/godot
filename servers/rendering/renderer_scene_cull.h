@@ -376,6 +376,7 @@ public:
 		};
 
 		DynamicBVH indexers[INDEXER_MAX];
+		DynamicBVH local_fog; // Outside the flat geometry/visibility traversal.
 
 		RID self;
 
@@ -763,6 +764,7 @@ public:
 		// so that we can detect lights that are being made dirty
 		// each frame, and switch on tighter caster culling.
 		int32_t shadow_dirty_count;
+		uint64_t static_shadow_version = 1;
 
 		uint32_t light_update_frame_id;
 		bool light_intersects_multiple_cameras;
@@ -770,7 +772,16 @@ public:
 
 	public:
 		bool is_shadow_dirty() const { return shadow_dirty_count != 0; }
-		void make_shadow_dirty() { shadow_dirty_count = light_intersects_multiple_cameras ? 1 : 2; }
+		void make_shadow_dirty() {
+			shadow_dirty_count = light_intersects_multiple_cameras ? 1 : 2;
+			static_shadow_version++;
+			if (static_shadow_version == 0) {
+				static_shadow_version = 1;
+			}
+		}
+		// Force one full-volume update without invalidating unchanged static casters.
+		void request_full_shadow_update() { shadow_dirty_count = 1; }
+		uint64_t get_static_shadow_version() const { return static_shadow_version; }
 		void detect_light_intersects_multiple_cameras(uint32_t p_frame_id) {
 			// We need to detect the case where shadow updates are occurring
 			// more than once per frame. In this case, we need to turn off
@@ -1140,7 +1151,7 @@ public:
 
 	void _light_instance_setup_directional_shadow(int p_shadow_index, Instance *p_instance, const Transform3D p_cam_transform, const Projection &p_cam_projection, bool p_cam_orthogonal, bool p_cam_vaspect, bool p_near_first, const Vector2 *p_receiver_depths);
 
-	_FORCE_INLINE_ bool _light_instance_update_shadow(Instance *p_instance, const Transform3D p_cam_transform, const Projection &p_cam_projection, bool p_cam_orthogonal, bool p_cam_vaspect, RID p_shadow_atlas, Scenario *p_scenario, float p_screen_mesh_lod_threshold, uint32_t p_visible_layers = 0xFFFFFF);
+	_FORCE_INLINE_ bool _light_instance_update_shadow(Instance *p_instance, const Transform3D p_cam_transform, const Projection &p_cam_projection, bool p_cam_orthogonal, bool p_cam_vaspect, RID p_shadow_atlas, Scenario *p_scenario, float p_screen_mesh_lod_threshold, uint32_t p_visible_layers = 0xFFFFFF, bool *r_animated_only = nullptr);
 
 	RID _render_get_environment(RID p_camera, RID p_scenario);
 	RID _render_get_compositor(RID p_camera, RID p_scenario);
@@ -1324,6 +1335,10 @@ public:
 	PASS3RC(float, environment_get_white, RID, bool, float)
 
 	// Fog
+	PASS5(environment_set_sky_artistic_grading, RID, Vector3, Vector3, Vector3, float)
+	PASS3(environment_set_weather, RID, Vector4, Vector4)
+	PASS7(environment_set_dynamic_clouds, RID, int, RID, Vector4, Vector4, Vector2, Vector3)
+	PASS5(environment_set_volumetric_light_mode, RID, int, float, float, Vector3)
 	PASS2(environment_set_height_fog_state, RID, const Dictionary &)
 	PASS1RC(Dictionary, environment_get_height_fog_state, RID)
 	PASS1RC(Dictionary, environment_get_height_fog_status, RID)

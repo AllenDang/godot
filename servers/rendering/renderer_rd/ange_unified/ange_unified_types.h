@@ -70,6 +70,19 @@ enum AngeGBufferFlags : uint32_t {
 	ANGE_GBUF_FLAG_THIN_GEOMETRY = (1u << 5),
 };
 
+struct alignas(16) LocalFogVolumeGPU {
+	float inv_transform[3][4];
+	uint32_t packed_density_falloff;
+	uint32_t packed_height_soft_flags;
+	uint32_t packed_lit_inscatter_rgb;
+	uint32_t packed_albedo;
+	float noise_phase[4];
+	float world_min[4], world_max[4];
+};
+static_assert(sizeof(LocalFogVolumeGPU) == 112);
+
+static constexpr uint32_t ANGE_MAX_LOCAL_FOG = 64;
+
 // Exact std140 UBO shared by Subpass 0/1/2 and GI shaders.
 struct alignas(16) AngeUnifiedParamsUBO {
 	float prev_view_proj[16];
@@ -101,12 +114,15 @@ struct alignas(16) AngeUnifiedParamsUBO {
 	float shadow_dimensions[4]; // xy = atlas size, zw = last minmax tile (zero for the 1x1 fallback).
 	float view_to_prev_clip[16]; // Precomputed prev_view_proj * current_inv_view for single-multiply SSCS & screen-GI reprojection.
 	float prev_depth_scale[4]; // DRS scale for SSCS, independent of the water grid dimensions.
+	float fog_terrain_rect[4];
+	float fog_terrain_heights[4];
 };
 
 // Keep the shared water contract as an unchanged prefix.
 static_assert(offsetof(AngeUnifiedParamsUBO, shadow_dimensions) == WaterRenderContract::ubo_bytes);
 static_assert(offsetof(AngeUnifiedParamsUBO, view_to_prev_clip) == WaterRenderContract::ubo_bytes + 16);
-static_assert(sizeof(AngeUnifiedParamsUBO) == WaterRenderContract::ubo_bytes + 96);
+static_assert(offsetof(AngeUnifiedParamsUBO, fog_terrain_rect) == WaterRenderContract::ubo_bytes + 96);
+static_assert(sizeof(AngeUnifiedParamsUBO) == WaterRenderContract::ubo_bytes + 128);
 static_assert(offsetof(AngeUnifiedParamsUBO, water_height_grid_bounds) == WaterRenderContract::bounds_offset);
 static_assert(offsetof(AngeUnifiedParamsUBO, water_caustic_params) == WaterRenderContract::caustic_offset);
 static_assert(offsetof(AngeUnifiedParamsUBO, water_reflection_params) == WaterRenderContract::reflection_offset);

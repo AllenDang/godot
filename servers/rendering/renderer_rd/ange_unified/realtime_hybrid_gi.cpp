@@ -1,3 +1,5 @@
+#include "servers/rendering/renderer_rd/storage_rd/material_storage.h"
+#include "servers/rendering/renderer_rd/storage_rd/render_scene_data_rd.h"
 /**************************************************************************/
 /*  realtime_hybrid_gi.cpp                                                */
 /**************************************************************************/
@@ -60,9 +62,10 @@ struct alignas(16) GiUpdateParamsCPU {
 	int32_t slice_update_range[4];
 	float prev_depth_uv_scale[2];
 	float color_uv_offset[2];
+	float cloud_params[4], cloud_origin[4];
 };
 
-static_assert(sizeof(GiUpdateParamsCPU) == 448);
+static_assert(sizeof(GiUpdateParamsCPU) == 480);
 
 struct alignas(16) ScreenGiParamsCPU {
 	float proj[16];
@@ -378,6 +381,11 @@ void RealtimeHybridGI::free() {
 	water_shafts_denoise_shader.version_free(water_shafts_denoise_version);
 	pyramid_shader.version_free(pyramid_version); // Frees both sets of dependent pipelines.
 	denoise_shader.version_free(denoise_version);
+	if (fog_version.is_valid()) {
+		rd->free_rid(fog_pipeline);
+		fog_shader.version_free(fog_version);
+		fog_version = RID();
+	}
 	if (probe_shader_version.is_valid()) {
 		probe_shader.version_free(probe_shader_version);
 		probe_shader_version = RID();
@@ -1074,7 +1082,7 @@ void RealtimeHybridGI::produce_water_pyramid(Ref<RenderSceneBuffersRD> rb, Scree
 }
 
 void RealtimeHybridGI::update_world_and_screen_probes(
-		Ref<RenderSceneBuffersRD> p_rb,
+		Ref<RenderSceneBuffersRD> p_rb, RID p_environment,
 		const Transform3D &p_cam_transform,
 		const AABB &p_voxel_bounds,
 		ScreenGIHistory &r_screen_history,
@@ -1111,6 +1119,12 @@ void RealtimeHybridGI::update_world_and_screen_probes(
 	const Vector3 cam_pos = p_cam_transform.origin;
 
 	GiUpdateParamsCPU gp = {};
+	RID plate = RenderSceneDataRD::cloud_plate_resources(p_environment, gp.cloud_params, gp.cloud_origin);
+	if (gp.cloud_params[0] != 2.0f) {
+		for (int axis = 0; axis < 3; ++axis) {
+			gp.cloud_origin[axis] += cam_pos[axis];
+		}
+	}
 	copy_proj(last_rsm_world_to_uv, gp.rsm_world_to_uv);
 	copy_proj(last_rsm_uv_to_world, gp.rsm_uv_to_world);
 	copy_proj(prev_view_proj, gp.prev_view_proj);
@@ -1280,7 +1294,7 @@ void RealtimeHybridGI::update_world_and_screen_probes(
 		RID uset;
 		for (int w = 0; w < 2; w++) {
 			const ProbeUsetEntry &ce = probe_uset_cache[dst_idx][w];
-			if (ce.prev_col == safe_prev_col && ce.prev_dep == safe_prev_dep && ce.exposure == exposure && ce.uset.is_valid() && rd->uniform_set_is_valid(ce.uset)) {
+			if (ce.prev_col == safe_prev_col && ce.prev_dep == safe_prev_dep && ce.exposure == exposure && ce.plate == plate && ce.uset.is_valid() && rd->uniform_set_is_valid(ce.uset)) {
 				uset = ce.uset;
 				break;
 			}
@@ -1296,11 +1310,12 @@ void RealtimeHybridGI::update_world_and_screen_probes(
 			RD::Uniform u7(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 7, Vector<RID>({ nearest_sampler, safe_prev_dep }));
 			RD::Uniform u8(RD::UNIFORM_TYPE_UNIFORM_BUFFER, 8, Vector<RID>({ probe_params_ubo }));
 
+			RD::Uniform u9(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 10, Vector<RID>({ RendererRD::MaterialStorage::get_singleton()->sampler_rd_get_default(RSE::CANVAS_ITEM_TEXTURE_FILTER_LINEAR, RSE::CANVAS_ITEM_TEXTURE_REPEAT_ENABLED), plate }));
 			RID shader_rid = probe_shader.version_get_shader(probe_shader_version, 0);
-			uset = uset_cache->get_cache(shader_rid, 0, u0, u1, u2, u3, u4, u5, u6, u7, u8, sampled(9, nearest_sampler, exposure));
+			uset = uset_cache->get_cache(shader_rid, 0, u0, u1, u2, u3, u4, u5, u6, u7, u8, sampled(9, nearest_sampler, exposure), u9);
 			const uint8_t slot = probe_uset_next[dst_idx] & 1u;
 			probe_uset_next[dst_idx] = slot ^ 1u;
-			probe_uset_cache[dst_idx][slot] = { safe_prev_col, safe_prev_dep, exposure, uset };
+			probe_uset_cache[dst_idx][slot] = { safe_prev_col, safe_prev_dep, exposure, plate, uset };
 		}
 
 		pending_probe_uset = uset;
@@ -1441,6 +1456,7 @@ void RealtimeHybridGI::update_world_and_screen_probes(
 	sp.resolved_uv_offset[0] = r_screen_history.color_uv_offset.x;
 	sp.resolved_uv_offset[1] = r_screen_history.color_uv_offset.y;
 	sp.slice_count = p_quality.screen_quality == 0 ? 2 : 3;
+	DEV_ASSERT(sp.slice_count <= 4); // Scalar masks in gi_screen_probes.glsl.
 	sp.step_count = 2 + p_quality.screen_quality * 2;
 	sp.use_bent = p_quality.screen_bent_normal;
 	sp.use_spatial_filter = p_quality.spatial_filter;
@@ -1465,6 +1481,7 @@ void RealtimeHybridGI::update_world_and_screen_probes(
 	}
 	rc.produced_depth = RID();
 	r_screen.linear_depth = rc.depth_mip[dst][0];
+	r_screen.quarter_depth = screen_trace && levels > 1 ? rc.depth_mip[dst][1] : RID();
 	r_screen.radiance = radiance ? rc.radiance_tex[dst] : RID();
 	r_screen_history.ping = dst;
 	if (!screen_trace) {
@@ -1608,6 +1625,84 @@ void RealtimeHybridGI::update_world_and_screen_probes(
 	r_screen_history.filtered_projection = r_screen_history.projection;
 	r_screen_history.filtered_camera = r_screen_history.camera;
 	r_screen_history.valid = true;
+}
+
+// Produce a five-level linear depth chain without overwriting GI or water history.
+RID RealtimeHybridGI::prepare_transparent_depth(Ref<RenderSceneBuffersRD> p_rb, RID p_depth, const Projection &p_projection) {
+	const Size2i half = p_rb->get_internal_size() / 2;
+	if (half.x < 16 || half.y < 16 || p_depth.is_null()) {
+		return RID();
+	}
+	initialize();
+	const StringName ctx = SNAME("ange_unified_gi");
+	// Keep transparent depth independent of the water and temporal GI histories.
+	const StringName slot = SNAME("transparent_depth");
+	if (!p_rb->has_texture(ctx, slot)) {
+		p_rb->create_texture(ctx, slot, RD::DATA_FORMAT_R32_SFLOAT, RD::TEXTURE_USAGE_SAMPLING_BIT | RD::TEXTURE_USAGE_STORAGE_BIT, RD::TEXTURE_SAMPLES_1, half, 1, 5);
+	}
+	RD *rd = RD::get_singleton();
+	ScreenGiParamsCPU params = {};
+	copy_proj(p_projection.inverse(), params.inv_proj);
+	rd->buffer_update(screen_params_ubo, 0, sizeof(params), &params);
+	RID source = p_depth;
+	for (int level = 0; level < 5; level += 2) {
+		const bool fused = level < 4;
+		const int mode = fused ? 3 : 1;
+		const RID shader = pyramid_shader.version_get_shader(pyramid_version, mode);
+		const RID dst = p_rb->get_texture_slice(ctx, slot, 0, level);
+		const RID last = fused ? p_rb->get_texture_slice(ctx, slot, 0, level + 1) : dst;
+		const RD::Uniform image(RD::UNIFORM_TYPE_IMAGE, 0, dst);
+		const RD::Uniform input(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 2, Vector<RID>({ nearest_sampler, source }));
+		const RD::Uniform ubo(RD::UNIFORM_TYPE_UNIFORM_BUFFER, 4, screen_params_ubo);
+		auto *cache = UniformSetCacheRD::get_singleton();
+		const RID set = fused ? cache->get_cache(shader, 0, image, input, ubo, RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 5, last))
+							  : cache->get_cache(shader, 0, image, input, ubo);
+		const Size2i size = p_rb->get_texture_slice_size(ctx, slot, level + int(fused));
+		const Size2i output = p_rb->get_texture_slice_size(ctx, slot, level);
+		const Size2i input_size = level ? p_rb->get_texture_slice_size(ctx, slot, level - 1) : p_rb->get_effective_internal_size();
+		const int32_t push[4] = { output.x, output.y, input_size.x, input_size.y };
+		RD::ComputeListID cl = rd->compute_list_begin();
+		rd->compute_list_bind_compute_pipeline(cl, pyramid_pipeline[level == 0][mode]);
+		rd->compute_list_bind_uniform_set(cl, set, 0);
+		rd->compute_list_set_push_constant(cl, push, sizeof(push));
+		// Fused groups have 16x16 lanes producing 8x8 second-level cells.
+		rd->compute_list_dispatch(cl, (size.x + 7) / 8, (size.y + 7) / 8, 1);
+		rd->compute_list_end();
+		source = last;
+	}
+	return p_rb->get_texture(ctx, slot);
+}
+
+void RealtimeHybridGI::light_local_fog(RID p_volumes, uint32_t p_count, const AngeUnifiedParamsUBO &p_view,
+		const Color &p_ambient, RID p_distant_sky, bool p_has_probes) {
+	if (!p_count) return;
+	RD *rd = RD::get_singleton();
+	if (fog_version.is_null()) {
+		fog_shader.initialize({ "" });
+		fog_version = fog_shader.version_create();
+		fog_pipeline = rd->compute_pipeline_create(fog_shader.version_get_shader(fog_version, 0));
+	}
+	struct alignas(16) Push {
+		float cascade[3][4];
+		float ambient[4];
+		uint32_t count;
+	} pc{};
+	memcpy(pc.cascade, p_view.gi_cascade_origin_inv_step, sizeof(pc.cascade));
+	for (int i = 0; i < 3; ++i) {
+		pc.ambient[i] = p_ambient[i];
+	}
+	pc.count = p_count;
+	pc.ambient[3] = p_has_probes && history_valid ? 1.0f : 0.0f;
+	RID set = UniformSetCacheRD::get_singleton()->get_cache(fog_shader.version_get_shader(fog_version, 0), 0,
+			RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 0, p_volumes),
+			RD::Uniform(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 1, Vector<RID>({ linear_sampler, get_irradiance_l0_texture() })),
+			RD::Uniform(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 2, Vector<RID>({ nearest_sampler, p_distant_sky })));
+	auto cl = rd->compute_list_begin();
+	rd->compute_list_bind_compute_pipeline(cl, fog_pipeline);
+	rd->compute_list_bind_uniform_set(cl, set, 0);
+	rd->compute_list_set_push_constant(cl, &pc, sizeof(pc));
+	rd->compute_list_dispatch(cl, 1, 1, 1);
+	rd->compute_list_end();
 }
 
 } // namespace RendererSceneRenderImplementation

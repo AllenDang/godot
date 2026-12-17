@@ -33,6 +33,8 @@
 #include "servers/rendering/renderer_scene_render.h"
 #include "servers/rendering/storage/render_scene_data.h"
 
+class RenderSceneBuffersRD;
+
 // This is a container for data related to rendering a single frame of a viewport where we load this data into a UBO
 // that can be used by the main scene shader but also by various effects.
 
@@ -42,6 +44,8 @@ class RenderSceneDataRD : public RenderSceneData {
 public:
 	RID camera;
 	uint64_t cut_revision = 0;
+	bool dual_source_fog = false;
+	static RID cloud_plate_resources(RID p_env, float *r_control = nullptr, float *r_origin = nullptr);
 	bool calculate_motion_vectors = false;
 
 	Transform3D cam_transform;
@@ -99,7 +103,7 @@ public:
 	virtual Projection get_view_projection(uint32_t p_view) const override;
 
 	RID create_uniform_buffer();
-	void update_ubo(RID p_uniform_buffer, RSE::ViewportDebugDraw p_debug_mode, RID p_env, RID p_reflection_probe_instance, RID p_camera_attributes, bool p_pancake_shadows, const Size2i &p_screen_size, const Size2 &p_viewport_size, const Color &p_default_bg_color, float p_luminance_multiplier, bool p_opaque_render_buffers, bool p_apply_alpha_multiplier);
+	void update_ubo(RID p_uniform_buffer, RSE::ViewportDebugDraw p_debug_mode, RID p_env, RID p_reflection_probe_instance, RID p_camera_attributes, bool p_pancake_shadows, const Size2i &p_screen_size, const Size2 &p_viewport_size, const Color &p_default_bg_color, float p_luminance_multiplier, bool p_opaque_render_buffers, bool p_apply_alpha_multiplier, RenderSceneBuffersRD *p_flora_view = nullptr, RID p_radiance = RID());
 	virtual RID get_uniform_buffer() const override;
 
 	static uint32_t get_uniform_buffer_size_bytes() { return sizeof(UBODATA); }
@@ -118,10 +122,20 @@ private:
 		SCENE_DATA_FLAGS_IN_SHADOW_PASS = 1 << 7, // Only used by Forward+ renderer.
 		SCENE_DATA_FLAGS_IN_REFLECTION_PROBE = 1 << 8,
 		SCENE_DATA_FLAGS_WORKING_ACESCG = 1 << 9,
+		SCENE_DATA_FLAGS_DUAL_SOURCE_FOG = 1 << 10,
 		SCENE_DATA_FLAGS_MAX
 	};
 
 	// This struct is loaded into Set 1 - Binding 0, populated at start of rendering a frame, must match with shader code
+	struct alignas(16) UnifiedAirTransportGPU {
+		float ap_extinction_ratio_and_start[4];
+		float hfog_phase_and_mip[4];
+		float froxel_params[4];
+		float cloud_shadow_params[4];
+		float cloud_shadow_origin_and_rect[4];
+	};
+	static_assert(sizeof(UnifiedAirTransportGPU) == 80);
+
 	struct UBO {
 		float projection_matrix[16];
 		float inv_projection_matrix[16];
@@ -195,7 +209,13 @@ private:
 		RendererEnvironmentStorage::HeightFogData height_fog;
 		float height_fog_view[4]; // orthographic, capture view, complete radiance source, reserved
 		float aerial_perspective[4];
+		UnifiedAirTransportGPU air;
 	};
+
+#ifndef REAL_T_IS_DOUBLE
+	static_assert(offsetof(UBO, air) == 3152);
+	static_assert(sizeof(UBO) == 3232);
+#endif
 
 	struct UBODATA {
 		UBO ubo;
