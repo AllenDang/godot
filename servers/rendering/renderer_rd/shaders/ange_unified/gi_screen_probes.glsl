@@ -94,13 +94,15 @@ float remap_cosine_scalar(float h, float side_sign, float sn, float u_pole, floa
 #ifndef AO_ONLY
 // Accumulate the open-direction first moment in the 2D slice plane (view-space) and
 // apply camera_to_world once after all slices finish.
-void integrate_open_directions_2d(uint mask, hvec3 up_v, hvec3 view_v, hvec3 tangent_v,
+void integrate_open_directions_2d(uint mask, half up_dot_view, half up_dot_tan, hvec3 view_v, hvec3 tangent_v,
 		float n, float cn, float sn, float u_pole, float c_scale, float s_scale,
 		float dither, float weight, inout hvec3 moment_v, inout hvec2 sky) {
-	hvec3 proj_v = half(cn) * view_v + half(sn) * tangent_v;
-	hvec3 perp_v = half(cn) * tangent_v - half(sn) * view_v;
-	half proj_y = dot(up_v, proj_v);
-	half perp_y = dot(up_v, perp_v);
+	half cnh = half(cn);
+	half snh = half(sn);
+	hvec3 proj_v = cnh * view_v + snh * tangent_v;
+	hvec3 perp_v = cnh * tangent_v - snh * view_v;
+	half proj_y = cnh * up_dot_view + snh * up_dot_tan;
+	half perp_y = cnh * up_dot_tan - snh * up_dot_view;
 	const hvec2 mids[8] = hvec2[](
 			hvec2(0.195090, -0.980785), hvec2(0.555570, -0.831470),
 			hvec2(0.831470, -0.555570), hvec2(0.980785, -0.195090),
@@ -219,6 +221,7 @@ void main() {
 	hvec2 rot_step = hvec2(cos(step_phi), sin(step_phi));
 #ifndef AO_ONLY
 	hvec3 up_v = hvec3(params.camera_to_world[0][1], params.camera_to_world[1][1], params.camera_to_world[2][1]);
+	half up_dot_view = dot(up_v, view);
 #endif
 
 	for (int slice = 0; slice < slice_count; slice++) {
@@ -262,7 +265,7 @@ void main() {
 			float t = (float(s) + jitter) * inv_step_count;
 			float step_r = radius * t * t + footprint;
 			vec2 offset = axis_uv_pm * step_r;
-			int lod = clamp(int(floatBitsToUint(max(px_per_meter * step_r, 4.0)) >> 23u) - 129, 0, params.max_lod);
+			int lod = min(int(floatBitsToUint(max(px_per_meter * step_r, 4.0)) >> 23u) - 129, params.max_lod);
 			// Standard floor-halving mip sizes match Vulkan/Metal mip extents bit-exactly and avoid
 			// per-lane divergent UBO indirect indexing (LDC.U serialization on Adreno).
 			ivec2 msz = max(size >> lod, ivec2(1));
@@ -333,7 +336,7 @@ void main() {
 				float inv_dist = inversesqrt(dist2);                                                                   \
 				float h_front = dv * inv_dist;                                                                         \
 				float uf = remap_cosine_scalar(h_front, (side_sign_s), sn, u_pole, c_scale, s_scale);                  \
-				uint bf = clamp(uint(floor(uf * 32.0 + dither)), 0u, 32u);                                             \
+				uint bf = min(uint(fma(uf, 32.0, dither)), 32u);                                                       \
 				bool can_add = (is_pos_side)                                                                           \
 						? (bf < 32u && ((~slice_mask) >> bf) != 0u)                                                    \
 						: (bf > 0u && ((~slice_mask) << (32u - bf)) != 0u);                                            \
@@ -348,7 +351,7 @@ void main() {
 					if (dv_back * abs(dv_back) > (tan_sq_s) * dist2_back) {                                            \
 						float h_back = dv_back * inversesqrt(dist2_back);                                              \
 						float ub = remap_cosine_scalar(h_back, (side_sign_s), sn, u_pole, c_scale, s_scale);           \
-						bb = clamp(uint(floor(ub * 32.0 + dither)), 0u, 32u);                                          \
+						bb = min(uint(fma(ub, 32.0, dither)), 32u);                                                    \
 					}                                                                                                  \
 					uint b0 = (is_pos_side) ? bf : bb;                                                                 \
 					uint b1 = (is_pos_side) ? bb : bf;                                                                 \
@@ -374,17 +377,17 @@ void main() {
 				break;
 			}
 		}
-		open_sum += half((1.0 - float(bitCount(slice_mask)) * 0.03125) * slice_weight);
+		open_sum += half(float(32u - bitCount(slice_mask)) * slice_weight);
 #ifndef AO_ONLY
 		if (slice_mask != 0u) {
 			any_blocked = true;
 		}
 		if (use_bent && (any_blocked || slice + 1 < slice_count)) {
-			integrate_open_directions_2d(slice_mask, up_v, view, tangent, n, cn, sn, u_pole, c_scale, s_scale, dither, slice_weight, moment_v, sky);
+			integrate_open_directions_2d(slice_mask, up_dot_view, dot(up_v, tangent), view, tangent, n, cn, sn, u_pole, c_scale, s_scale, dither, slice_weight, moment_v, sky);
 		}
 #endif
 	}
-	float visibility = float(open_sum) / max(float(measure), 1e-5);
+	float visibility = (float(open_sum) * 0.03125) / max(float(measure), 1e-5);
 	float ao = ((floatBitsToUint(visibility) & 0x7F800000u) == 0x7F800000u) ? 1.0 : clamp(visibility, 0.04, 1.0);
 #ifdef AO_ONLY
 	imageStore(dst_gi, p, vec4(ao));

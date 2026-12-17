@@ -128,7 +128,7 @@ bool ange_sample_gi_cascade(int cascade, vec3 world_pos, vec3 world_normal, bool
 	return true;
 }
 #else
-bool ange_sample_gi_cascade_c0_lobes(vec3 world_pos, vec3 world_normal, bool need_bent, out vec3 r_irradiance, out vec3 r_bent_normal, out float r_sky_vis, out float r_edge_fade, out vec4 r_aperture) {
+bool ange_sample_gi_cascade_c0_lobes(vec3 world_pos, vec3 world_normal, out vec3 r_irradiance, out float r_sky_vis, out float r_edge_fade, out vec4 r_aperture) {
 	r_aperture = vec4(0.0);
 	vec4 orig_inv = ange_unified.gi_cascade_origin_inv_step[0];
 	// orig_inv.w == 1.0 / spacing, so spacing cancels algebraically (drops UBO load + mul).
@@ -136,7 +136,6 @@ bool ange_sample_gi_cascade_c0_lobes(vec3 world_pos, vec3 world_normal, bool nee
 
 	if (any(lessThan(grid_coord, vec3(1.0))) || any(greaterThan(grid_coord, vec3(31.0, 15.0, 31.0)))) {
 		r_irradiance = vec3(0.0);
-		r_bent_normal = world_normal;
 		r_sky_vis = 1.0;
 		r_edge_fade = 0.0;
 		return false;
@@ -153,21 +152,10 @@ bool ange_sample_gi_cascade_c0_lobes(vec3 world_pos, vec3 world_normal, bool nee
 	ange_sample_voxel_lobes(world_pos, world_normal, orig_inv, incoming, r_aperture);
 	r_sky_vis = incoming.a;
 	r_irradiance = incoming.rgb;
-	if (need_bent) {
-		vec3 uvw = vec3(grid_coord.x * (1.0 / 32.0), grid_coord.y * (1.0 / 16.0), grid_coord.z * (1.0 / 96.0));
-		vec4 l1_aniso = textureLod(sampler3D(gi_direction_l1, SAMPLER_LINEAR_CLAMP), uvw, 0.0);
-		vec3 dom_dir = l1_aniso.xyz;
-		float len2_d = dot(dom_dir, dom_dir);
-		dom_dir = (len2_d > 1e-8) ? (dom_dir * inversesqrt(len2_d)) : vec3(0.0, 1.0, 0.0);
-		float aniso = clamp(l1_aniso.w, 0.0, 1.0);
-		r_bent_normal = normalize(mix(world_normal, dom_dir, aniso * 0.52));
-	} else {
-		r_bent_normal = world_normal;
-	}
 	return true;
 }
 
-bool ange_sample_gi_cascade_l01(int cascade, vec3 world_pos, vec3 world_normal, bool need_bent, out vec3 r_irradiance, out vec3 r_bent_normal, out float r_sky_vis, out float r_edge_fade) {
+bool ange_sample_gi_cascade_l01(int cascade, vec3 world_pos, vec3 world_normal, bool need_bent, bool skip_l0, out vec3 r_irradiance, out vec3 r_bent_normal, out float r_sky_vis, out float r_edge_fade) {
 	vec4 orig_inv = ange_unified.gi_cascade_origin_inv_step[cascade];
 	// orig_inv.w == 1.0 / spacing, so spacing cancels algebraically (drops UBO load + mul).
 	vec3 grid_coord = fma(world_pos - orig_inv.xyz, vec3(orig_inv.w), world_normal * 0.42);
@@ -187,7 +175,7 @@ bool ange_sample_gi_cascade_l01(int cascade, vec3 world_pos, vec3 world_normal, 
 	// Issue both 3D trilinear fetches back-to-back so Adreno TP overlaps L1 & L0 latency.
 	vec3 uvw = vec3(grid_coord.x * (1.0 / 32.0), grid_coord.y * (1.0 / 16.0), (grid_coord.z + float(cascade) * 32.0) * (1.0 / 96.0));
 	vec4 l1_aniso = textureLod(sampler3D(gi_direction_l1, SAMPLER_LINEAR_CLAMP), uvw, 0.0);
-	vec4 l0_vis = textureLod(sampler3D(gi_irradiance_l0, SAMPLER_LINEAR_CLAMP), uvw, 0.0);
+	vec4 l0_vis = skip_l0 ? vec4(0.0) : textureLod(sampler3D(gi_irradiance_l0, SAMPLER_LINEAR_CLAMP), uvw, 0.0);
 
 	vec3 dom_dir = l1_aniso.xyz;
 	float len2_d = dot(dom_dir, dom_dir);
@@ -576,17 +564,16 @@ void ange_evaluate_hybrid_gi_clip(
 #endif
 		{
 			int c_start = sc_skip_gi_cascade0() ? 1 : 0;
-			// Peel Cascade 0 voxel lobes outside the C1/C2 L0+L1 loop (excluded only from
-			// UBERSHADER): removes voxel-lobe/aperture/rough_surface state from the loop body
-			// and skips the C1/C2 loop completely on Cascade 0 interior pixels.
+			bool c0_l1_only = false;
+			// Peel Cascade 0 voxel lobes outside the L0+L1 loop and route the rare (<1%)
+			// disoccluded C0 L1 bent-normal lookup through the single loop fetch site.
 			if (!sc_skip_gi_cascade0() && ange_voxel_lobe_c0_enabled()) {
 				c_start = 1;
 				vec3 c_irr;
-				vec3 c_bn;
 				float c_vis;
 				float c_fade;
 				vec4 aperture;
-				if (ange_sample_gi_cascade_c0_lobes(world_pos, world_normal, need_bent, c_irr, c_bn, c_vis, c_fade, aperture)) {
+				if (ange_sample_gi_cascade_c0_lobes(world_pos, world_normal, c_irr, c_vis, c_fade, aperture)) {
 					// The local cosine integral includes radiance only on hit directions.
 					// Keep escaped directions available to the material's reflection source.
 					r_rough_surface = vec4(c_irr, clamp(1.0 - aperture.a, 0.0, 1.0)) * c_fade;
@@ -600,11 +587,13 @@ void ange_evaluate_hybrid_gi_clip(
 						c_vis = 1.0;
 					}
 					world_irr = c_irr;
-					bent_n = c_bn;
 					sky_vis = c_vis;
 					first_fade = c_fade;
 					hit = true;
-					if (c_fade >= 0.99) {
+					if (need_bent) {
+						c_start = 0;
+						c0_l1_only = true;
+					} else if (c_fade >= 0.99) {
 						c_start = 3;
 					}
 				}
@@ -617,8 +606,16 @@ void ange_evaluate_hybrid_gi_clip(
 				vec3 c_bn;
 				float c_vis;
 				float c_fade;
-				if (!ange_sample_gi_cascade_l01(c, world_pos, world_normal, need_bent, c_irr, c_bn, c_vis, c_fade)) {
+				bool is_c0_bent = c0_l1_only && c == 0;
+				if (!ange_sample_gi_cascade_l01(c, world_pos, world_normal, need_bent, is_c0_bent, c_irr, c_bn, c_vis, c_fade)) {
 					if (hit) {
+						break;
+					}
+					continue;
+				}
+				if (is_c0_bent) {
+					bent_n = c_bn;
+					if (first_fade >= 0.99) {
 						break;
 					}
 					continue;

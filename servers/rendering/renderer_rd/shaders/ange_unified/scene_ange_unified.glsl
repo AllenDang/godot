@@ -1310,6 +1310,16 @@ void main() {
 #ifdef NORMAL_USED
 #if defined(MODE_GBUFFER) && defined(NORMAL_MAP_USED)
 	hvec3 raw_geo_normal = normal;
+#elif defined(ANGE_UNIFIED_FORWARD_SPEC_FLAGS) && !defined(UBERSHADER) && !defined(NORMAL_MAP_USED) && defined(ANGE_SHADE_NORMALS_ACTIVE) && !defined(MODE_RENDER_DEPTH) && !defined(MODE_UNSHADED) && !defined(MODE_GBUFFER) && !defined(MODE_RSM)
+	// Normalize once in FP32 and reuse normal_highp for world_n_fwd when inv_view_matrix is
+	// orthonormal (guaranteed by sc_sky_capture_simple()), avoiding an FP16 roundtrip + second normalize.
+	hvec3 geo_normal;
+	if (sc_sky_capture_simple()) {
+		normal_highp = normalize(normal_highp);
+		geo_normal = hvec3(normal_highp);
+	} else {
+		geo_normal = normalize(normal);
+	}
 #else
 	hvec3 geo_normal = normalize(normal);
 #endif
@@ -1771,10 +1781,35 @@ void main() {
 			dot(scene_data.inv_view_matrix[0], vec4(vertex, 1.0)),
 			dot(scene_data.inv_view_matrix[1], vec4(vertex, 1.0)),
 			dot(scene_data.inv_view_matrix[2], vec4(vertex, 1.0)));
+#if defined(ANGE_UNIFIED_FORWARD_SPEC_FLAGS) && !defined(UBERSHADER)
+	vec3 world_n_fwd;
+	if (sc_sky_capture_simple()) {
+#if defined(NORMAL_USED) && !defined(NORMAL_MAP_USED) && defined(ANGE_SHADE_NORMALS_ACTIVE) && !defined(MODE_GBUFFER) && !defined(MODE_RSM)
+		world_n_fwd = vec3(
+				dot(scene_data.inv_view_matrix[0].xyz, normal_highp),
+				dot(scene_data.inv_view_matrix[1].xyz, normal_highp),
+				dot(scene_data.inv_view_matrix[2].xyz, normal_highp));
+#else
+		// Restore FP32 unit length from normalized FP16 normal (1-step NR, |len-1| < 6e-6).
+		vec3 n32 = vec3(normal);
+		n32 *= fma(-0.5, dot(n32, n32), 1.5);
+		world_n_fwd = vec3(
+				dot(scene_data.inv_view_matrix[0].xyz, n32),
+				dot(scene_data.inv_view_matrix[1].xyz, n32),
+				dot(scene_data.inv_view_matrix[2].xyz, n32));
+#endif
+	} else {
+		world_n_fwd = normalize(vec3(
+				dot(scene_data.inv_view_matrix[0].xyz, vec3(normal)),
+				dot(scene_data.inv_view_matrix[1].xyz, vec3(normal)),
+				dot(scene_data.inv_view_matrix[2].xyz, vec3(normal))));
+	}
+#else
 	vec3 world_n_fwd = normalize(vec3(
 			dot(scene_data.inv_view_matrix[0].xyz, vec3(normal)),
 			dot(scene_data.inv_view_matrix[1].xyz, vec3(normal)),
 			dot(scene_data.inv_view_matrix[2].xyz, vec3(normal))));
+#endif
 	vec4 rough_surface = vec4(0.0);
 	half material_ao_fwd = ao;
 	float capsule_ao_fwd = sc_has_capsule_ao() ? ange_eval_capsule_ambient_ao(world_pos_fwd, world_n_fwd) : 1.0;
