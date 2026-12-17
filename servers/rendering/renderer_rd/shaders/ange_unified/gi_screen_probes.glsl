@@ -113,7 +113,6 @@ void integrate_open_directions_2d(uint mask, hvec3 up_v, hvec3 view_v, hvec3 tan
 			vec2(-0.707107, 0.707107));
 	hvec2 slice_mom = hvec2(0.0);
 	hvec2 slice_sky = hvec2(0.0);
-	uint inv_mask = ~mask;
 	float lower = 0.0;
 	float u32 = u_pole * 32.0;
 	float hc32 = c_scale * 16.0;
@@ -130,14 +129,18 @@ void integrate_open_directions_2d(uint mask, hvec3 up_v, hvec3 view_v, hvec3 tan
 	e[7] = 32u;
 	uint sb = 0u;
 	if (mask == 0u) {
+		half sky0 = half(0.0);
 		[[unroll]] for (int i = 0; i < 8; i++) {
 			half wh = half(e[i] - sb);
 			slice_mom += mids[i] * wh;
-			half above = half(mids[i].x * proj_y + mids[i].y * perp_y > half(0.0));
-			slice_sky += hvec2(wh, wh) * above;
+			if (mids[i].x * proj_y + mids[i].y * perp_y > half(0.0)) {
+				sky0 += wh;
+			}
 			sb = e[i];
 		}
+		slice_sky = hvec2(sky0, sky0);
 	} else {
+		uint inv_mask = ~mask;
 		[[unroll]] for (int i = 0; i < 8; i++) {
 			uint w = e[i] - sb;
 			half oc = half(bitCount(bitfieldExtract(inv_mask, int(sb & 31u), int(w))));

@@ -210,6 +210,7 @@ void main() {
 	hvec3 center_p0_n_sc;
 	half center_p0_n_bias;
 	float center_p0_z;
+	float center_p0_neg96 = 0.0;
 	{
 		ivec2 cp = local;
 		int idx = (local.y + 2) * INNER.x + local.x + 2;
@@ -228,6 +229,7 @@ void main() {
 			gi = texelFetch(raw_gi, cq, 0);
 			bent = hvec4(texelFetch(raw_bent, cq, 0));
 			float neg96_inv_z = -96.0 / max(center_z, 1e-5);
+			center_p0_neg96 = neg96_inv_z;
 			vec4 gi_sum = gi * 4.0;
 			hvec4 bent_sum = bent * half(4.0);
 			vec3 second_moment = gi.rgb * gi.rgb * 4.0;
@@ -366,8 +368,10 @@ void main() {
 	vec4 gi = vec4(0.0, 0.0, 0.0, 1.0);
 	hvec4 bent = hvec4(0.0, 1.0, 0.0, 1.0);
 	if (center_z < SKY_DEPTH) {
+		const bool hist_on = SC_D_ACTIVE ? SC_D_HISTORY : (params.history_valid != 0);
+		float pref_hz = SKY_DEPTH;
 		if (use_spatial) {
-			float neg96_inv_z = -96.0 / max(center_z, 1e-5);
+			float neg96_inv_z = center_p0_neg96;
 			vec4 gi_sum = gi_first[inner] * 4.0;
 			hvec4 bent_sum = bent_first[inner] * half(4.0);
 			float total = 4.0;
@@ -385,6 +389,9 @@ void main() {
 			uvec2 g5 = texelFetch(surface_guide, clamp(base2 + ivec2(-2, 2), ivec2(0), hi), 0).xy;
 			uvec2 g6 = texelFetch(surface_guide, clamp(base2 + ivec2(0, 2), ivec2(0), hi), 0).xy;
 			uvec2 g7 = texelFetch(surface_guide, clamp(base2 + ivec2(2, 2), ivec2(0), hi), 0).xy;
+			if (SC_D_ACTIVE && SC_D_STATIC_CAM && hist_on && center_z > 0.0) {
+				pref_hz = texelFetch(history_depth, p, 0).r;
+			}
 			ACCUM_P2(1, 0, g4, 2.0);
 			ACCUM_P2(-1, 1, g5, 1.0);
 			ACCUM_P2(0, 1, g6, 2.0);
@@ -398,7 +405,6 @@ void main() {
 		}
 		// raw_gi is sanitized once on write by gi_screen_probes.glsl and all A-Trous
 		// weights are finite non-negative with total >= 4.0, so gi and sigma are finite.
-		bool hist_on = SC_D_ACTIVE ? SC_D_HISTORY : (params.history_valid != 0);
 		if (hist_on) {
 			bool ok_h = false;
 			ivec2 q = p;
@@ -414,7 +420,7 @@ void main() {
 				q = ivec2(uv * vec2(size));
 			}
 			if (ok_h) {
-				float z = texelFetch(history_depth, q, 0).r;
+				float z = (SC_D_ACTIVE && SC_D_STATIC_CAM && use_spatial) ? pref_hz : texelFetch(history_depth, q, 0).r;
 				if (z < SKY_DEPTH && abs(z - expected) < 0.04 * expected) {
 					vec4 hist = texelFetch(history_gi, q, 0);
 					hvec4 hbent = hvec4(texelFetch(history_bent, q, 0));

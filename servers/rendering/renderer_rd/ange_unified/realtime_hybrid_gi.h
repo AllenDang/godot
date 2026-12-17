@@ -163,6 +163,7 @@ private:
 	RID pyramid_version;
 	RID pyramid_pipeline[6];
 	RID pyramid_first_fast_pipeline;
+	RID pyramid_fused_mid_pipeline;
 	GiScreenDenoiseShaderRD denoise_shader;
 	RID denoise_version;
 	RID denoise_pipeline[SCREEN_VARIANT_COUNT];

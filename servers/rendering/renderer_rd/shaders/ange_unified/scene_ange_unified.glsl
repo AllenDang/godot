@@ -1809,7 +1809,7 @@ void main() {
 		vec3 base_amb_fwd = vec3(0.0);
 		if (bool(scene_data.flags & SCENE_DATA_FLAGS_USE_AMBIENT_LIGHT) && sc_scene_use_ambient_cubemap()) {
 			float bent_hemi_fwd = clamp(gi_bn_fwd.y * 0.5 + 0.5, 0.0, 1.0);
-			vec3 flat_amb_fwd = scene_data.ambient_light_color_energy.rgb * mix(vec3(0.72, 0.65, 0.58), vec3(1.10, 1.12, 1.16), bent_hemi_fwd);
+			vec3 flat_amb_fwd = (scene_data.ambient_light_color_energy.rgb * (1.0 - scene_data.ambient_color_sky_mix)) * mix(vec3(0.72, 0.65, 0.58), vec3(1.10, 1.12, 1.16), bent_hemi_fwd);
 #if defined(ANGE_UNIFIED_FORWARD_SPEC_FLAGS) && !defined(UBERSHADER)
 			// When sky_orientation == Identity and camera basis is orthonormal,
 			// radiance_inverse_xform * mat3(view_matrix) == Identity and gi_bn_fwd is unit-length,
@@ -1833,11 +1833,8 @@ void main() {
 #else
 			vec3 oct_amb_fwd = sample_sky_radiance(ambient_dir_fwd, 0.0, MAX_ROUGHNESS_LOD).rgb;
 #endif
-			if (scene_data.sky_capture_data.x == 0.0) {
-				oct_amb_fwd *= float(REFLECTION_MULTIPLIER);
-			}
-			oct_amb_fwd *= scene_data.IBL_exposure_normalization;
-			base_amb_fwd = mix(flat_amb_fwd, oct_amb_fwd * scene_data.ambient_light_color_energy.a, scene_data.ambient_color_sky_mix);
+			float amb_mul = (scene_data.sky_capture_data.x == 0.0 ? float(REFLECTION_MULTIPLIER) : 1.0) * scene_data.IBL_exposure_normalization * scene_data.ambient_light_color_energy.a * scene_data.ambient_color_sky_mix;
+			base_amb_fwd = flat_amb_fwd + oct_amb_fwd * amb_mul;
 			gi_irr_fwd += ange_sky_irradiance(base_amb_fwd, gi_sky_vis_fwd, aperture) * col_ao_fwd;
 		} else if (ange_lighting_disabled(ANGE_NO_WORLD_BOUNCE) && bool(scene_data.flags & SCENE_DATA_FLAGS_USE_AMBIENT_LIGHT)) {
 			gi_irr_fwd += ange_sky_irradiance(scene_data.ambient_light_color_energy.rgb, gi_sky_vis_fwd, aperture) * col_ao_fwd;
@@ -2014,7 +2011,13 @@ void main() {
 		hvec3 ref_vec = reflect(-view, indirect_normal);
 		ref_vec = mix(ref_vec, indirect_normal, roughness * roughness);
 		half horizon = min(half(1.0) + dot(ref_vec, indirect_normal), half(1.0));
+#if defined(ANGE_UNIFIED_FORWARD_SPEC_FLAGS) && !defined(UBERSHADER)
+		ref_vec = sc_sky_capture_simple()
+				? hvec3(dot(scene_data.inv_view_matrix[0].xyz, vec3(ref_vec)), dot(scene_data.inv_view_matrix[1].xyz, vec3(ref_vec)), dot(scene_data.inv_view_matrix[2].xyz, vec3(ref_vec)))
+				: hvec3(scene_data.radiance_inverse_xform * vec3(ref_vec));
+#else
 		ref_vec = hvec3(scene_data.radiance_inverse_xform * vec3(ref_vec));
+#endif
 #ifdef USE_RADIANCE_OCTMAP_ARRAY
 		float lod;
 		float blend = modf(float(sqrt(roughness)) * MAX_ROUGHNESS_LOD, lod);
@@ -2024,10 +2027,8 @@ void main() {
 		float lod = float(sqrt(roughness)) * MAX_ROUGHNESS_LOD;
 		indirect_specular_light = hvec3(sample_sky_radiance(vec3(ref_vec), 0.0, lod).rgb);
 #endif
-		if (scene_data.sky_capture_data.x == 0.0) {
-			indirect_specular_light *= REFLECTION_MULTIPLIER;
-		}
-		indirect_specular_light *= half(scene_data.IBL_exposure_normalization) * horizon * horizon * half(scene_data.ambient_light_color_energy.a);
+		half spec_mul = half((scene_data.sky_capture_data.x == 0.0 ? float(REFLECTION_MULTIPLIER) : 1.0) * scene_data.IBL_exposure_normalization * scene_data.ambient_light_color_energy.a);
+		indirect_specular_light *= (horizon * horizon) * spec_mul;
 #if defined(CUSTOM_RADIANCE_USED)
 		indirect_specular_light = mix(indirect_specular_light, custom_radiance.rgb, custom_radiance.a);
 #endif

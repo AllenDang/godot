@@ -46,6 +46,7 @@ shared float s_d4[100];
 #endif
 layout(constant_id = 0) const uint sc_hiz_flags = 0u;
 const bool SC_FIRST_FAST = (sc_hiz_flags & 1u) != 0u;
+const bool SC_NOT_FIRST = (sc_hiz_flags & 2u) != 0u;
 layout(push_constant, std430) uniform PyramidPush {
 	ivec4 level;
 }
@@ -259,7 +260,7 @@ void main() {
 #ifdef FIRST_MIP
 	const bool first = true;
 #else
-	bool first = pc.level.x == 0;
+	bool first = SC_NOT_FIRST ? false : (pc.level.x == 0);
 #endif
 	bool zero_uv_off = SC_FIRST_FAST ? true : all(equal(params.resolved_uv_offset, vec2(0.0)));
 

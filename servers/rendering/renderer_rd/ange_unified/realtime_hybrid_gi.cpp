@@ -208,6 +208,8 @@ void RealtimeHybridGI::initialize() {
 			Vector<RD::PipelineSpecializationConstant> scv;
 			scv.push_back(sc);
 			pyramid_first_fast_pipeline = rd->compute_pipeline_create(pyramid_shader.version_get_shader(pyramid_version, 5), scv);
+			scv.write[0].int_value = 2;
+			pyramid_fused_mid_pipeline = rd->compute_pipeline_create(pyramid_shader.version_get_shader(pyramid_version, 2), scv);
 		}
 		if (rd->texture_is_format_supported_for_usage(RD::DATA_FORMAT_R32G32B32A32_SFLOAT, RD::TEXTURE_USAGE_STORAGE_BIT | RD::TEXTURE_USAGE_SAMPLING_BIT)) {
 			guide_shader.initialize(variants);
@@ -258,12 +260,13 @@ void RealtimeHybridGI::free() {
 		return;
 	}
 	RD *rd = RD::get_singleton();
-	for (RID id : { irradiance_l0_ping[0], irradiance_l0_ping[1], direction_l1_tex, rsm_flux_tex, rsm_normal_tex, rsm_depth_tex, fallback_white_2d, fallback_bent, pyramid_pipeline[0], pyramid_pipeline[1], pyramid_pipeline[2], pyramid_pipeline[3], pyramid_pipeline[4], pyramid_pipeline[5], pyramid_first_fast_pipeline, denoise_pipeline[SCREEN_FULL], denoise_pipeline[SCREEN_AO_ONLY], denoise_pipeline[SCREEN_WITH_GUIDE], probe_pipeline, probe_params_ubo, screen_pipeline[SCREEN_FULL], screen_pipeline[SCREEN_AO_ONLY], screen_pipeline[SCREEN_WITH_GUIDE], screen_params_ubo, guide_pipeline, guide_persp_pipeline, linear_sampler, nearest_sampler }) {
+	for (RID id : { irradiance_l0_ping[0], irradiance_l0_ping[1], direction_l1_tex, rsm_flux_tex, rsm_normal_tex, rsm_depth_tex, fallback_white_2d, fallback_bent, pyramid_pipeline[0], pyramid_pipeline[1], pyramid_pipeline[2], pyramid_pipeline[3], pyramid_pipeline[4], pyramid_pipeline[5], pyramid_first_fast_pipeline, pyramid_fused_mid_pipeline, denoise_pipeline[SCREEN_FULL], denoise_pipeline[SCREEN_AO_ONLY], denoise_pipeline[SCREEN_WITH_GUIDE], probe_pipeline, probe_params_ubo, screen_pipeline[SCREEN_FULL], screen_pipeline[SCREEN_AO_ONLY], screen_pipeline[SCREEN_WITH_GUIDE], screen_params_ubo, guide_pipeline, guide_persp_pipeline, linear_sampler, nearest_sampler }) {
 		if (id.is_valid()) {
 			rd->free_rid(id);
 		}
 	}
 	pyramid_first_fast_pipeline = RID();
+	pyramid_fused_mid_pipeline = RID();
 	guide_persp_pipeline = RID();
 	probe_params_ubo = RID();
 	screen_params_ubo = RID();
@@ -871,6 +874,8 @@ void RealtimeHybridGI::update_world_and_screen_probes(
 					sp.proj[2 * 4 + 3] == -1.0f && sp.proj[3 * 4 + 3] == 0.0f &&
 					sp.inv_proj[2 * 4 + 2] == 0.0f && sp.inv_proj[3 * 4 + 2] == -1.0f) {
 				active_pyr_pipe = pyramid_first_fast_pipeline;
+			} else if (active_fused_mode == 2 && level > 0 && pyramid_fused_mid_pipeline.is_valid()) {
+				active_pyr_pipe = pyramid_fused_mid_pipeline;
 			}
 			rd->compute_list_bind_compute_pipeline(cl, active_pyr_pipe);
 			rd->compute_list_bind_uniform_set(cl, set, 0);

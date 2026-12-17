@@ -13,7 +13,10 @@ vec4 sample_sky_radiance(vec3 direction, float layer, float lod) {
 	}
 #elif defined(ANGE_UNIFIED_FORWARD_SPEC_FLAGS)
 	if (sc_sky_capture_simple()) {
-		vec2 old_uv = vec3_to_oct_with_border(direction, border);
+		float inv_l1 = 1.0 / (abs(direction.x) + abs(direction.y) + abs(direction.z));
+		vec2 oct_e = direction.xy * inv_l1;
+		oct_e = (direction.z >= 0.0) ? oct_e : oct_wrap(oct_e);
+		vec2 old_uv = fma(oct_e, vec2(0.5 - scene_data_block.data.radiance_border_size), vec2(0.5));
 #ifdef USE_RADIANCE_OCTMAP_ARRAY
 		return textureLod(sampler2DArray(radiance_octmap, DEFAULT_SAMPLER_LINEAR_WITH_MIPMAPS_CLAMP), vec3(old_uv, layer), lod);
 #else
@@ -65,7 +68,10 @@ vec3 sample_sky_radiance_pair(vec3 direction, float layer_a, float layer_b, floa
 	}
 #elif defined(ANGE_UNIFIED_FORWARD_SPEC_FLAGS)
 	if (sc_sky_capture_simple()) {
-		vec2 old_uv = vec3_to_oct_with_border(direction, border);
+		float inv_l1 = 1.0 / (abs(direction.x) + abs(direction.y) + abs(direction.z));
+		vec2 oct_e = direction.xy * inv_l1;
+		oct_e = (direction.z >= 0.0) ? oct_e : oct_wrap(oct_e);
+		vec2 old_uv = fma(oct_e, vec2(0.5 - scene_data_block.data.radiance_border_size), vec2(0.5));
 		vec3 sa = textureLod(sampler2DArray(radiance_octmap, DEFAULT_SAMPLER_LINEAR_WITH_MIPMAPS_CLAMP), vec3(old_uv, layer_a), lod).rgb;
 		if (!need_b) {
 			return sa;
@@ -151,7 +157,11 @@ vec4 native_ap_process(vec3 vertex) {
 
 vec4 native_height_fog_process_ray(vec3 origin_view, vec3 view_ray, float distance_to_surface) {
 #if defined(ANGE_UNIFIED_FORWARD_SPEC_FLAGS) && !defined(UBERSHADER) && !defined(USE_MULTIVIEW)
+#ifdef ANGE_FORWARD_WORLD_REFLECTIONS
+	if (sc_hf_direct() && sc_camera_perspective() && sc_skip_sharp_world_reflection()) {
+#else
 	if (sc_hf_direct() && sc_camera_perspective()) {
+#endif
 		float hf_start = scene_data.height_fog.density.w;
 		if (distance_to_surface <= hf_start) {
 			return vec4(0.0, 0.0, 0.0, 1.0);
@@ -167,8 +177,8 @@ vec4 native_height_fog_process_ray(vec3 origin_view, vec3 view_ray, float distan
 		float hf_phi = (hf_x < 0.001)
 				? (1.0 - hf_x * (0.5 - hf_x * (1.0 / 6.0 - hf_x * (1.0 / 24.0))))
 				: ((1.0 - exp2(-hf_x * 1.44269504089)) / hf_x);
-		float hf_tau = scene_data.height_fog.density.x * exp2(hf_neg * 1.44269504089) * hf_rem * hf_phi;
-		float hf_trans = max(exp2(-hf_tau * 1.44269504089), 1.0 - scene_data.height_fog.control.x);
+		float hf_tau2 = (scene_data.height_fog.density.x * 1.44269504089) * exp2(hf_neg * 1.44269504089) * hf_rem * hf_phi;
+		float hf_trans = max(exp2(-hf_tau2), 1.0 - scene_data.height_fog.control.x);
 		vec3 hf_scat = scene_data.height_fog.source.rgb * (1.0 - hf_trans);
 #ifdef ANGE_FORWARD_WORLD_REFLECTIONS
 		if (any(greaterThan(scene_data.height_fog.color0.rgb, vec3(0.0)))) {
@@ -181,7 +191,7 @@ vec4 native_height_fog_process_ray(vec3 origin_view, vec3 view_ray, float distan
 				float hf_d0 = dot(hf_ray, scene_data.height_fog.direction0.xyz);
 				if (hf_d0 > 0.0) {
 					float hf_df = 1.0 - hf_ds / hf_rem;
-					float hf_dir_op = 1.0 - exp2(-hf_tau * hf_df * 1.44269504089);
+					float hf_dir_op = 1.0 - exp2(-hf_tau2 * hf_df);
 					float hf_lobe;
 					if (sc_hf_exp4()) {
 						float hf_d02 = hf_d0 * hf_d0;
@@ -192,7 +202,7 @@ vec4 native_height_fog_process_ray(vec3 origin_view, vec3 view_ray, float distan
 					hf_scat += scene_data.height_fog.color0.rgb * (hf_lobe * hf_dir_op * (1.0 / (4.0 * 3.141592653589793)));
 				} else if (!sc_hf_exp4() && scene_data.height_fog.control.z <= 0.0) {
 					float hf_df = 1.0 - hf_ds / hf_rem;
-					float hf_dir_op = 1.0 - exp2(-hf_tau * hf_df * 1.44269504089);
+					float hf_dir_op = 1.0 - exp2(-hf_tau2 * hf_df);
 					hf_scat += scene_data.height_fog.color0.rgb * (hf_dir_op * (1.0 / (4.0 * 3.141592653589793)));
 				}
 			}
