@@ -66,8 +66,8 @@ void main() {
 }
 #elif defined(CLOUD_NOISE) || defined(CLOUD_WEATHER)
 // Periods are powers of two. Wrap lattice indices, never the interpolation.
-vec3 random3(ivec3 cell, int period) {
-	uvec3 p = (uvec3(cell) & uint(period - 1)) * uvec3(1597334677u, 3812015801u, 2798796415u);
+vec3 random3(uvec3 wrapped_cell) {
+	uvec3 p = wrapped_cell * uvec3(1597334677u, 3812015801u, 2798796415u);
 	uint h = p.x ^ p.y ^ p.z;
 	h ^= h >> 16u;
 	h *= 2246822519u;
@@ -121,7 +121,8 @@ void main() {
 	for (int i = int(gl_LocalInvocationIndex); i < LEVELS*27; i += int(gl_WorkGroupSize.x*gl_WorkGroupSize.y*gl_WorkGroupSize.z)) {
 		int period = 4 << (i / 27);
 		ivec3 c = ivec3(i%3, i/3%3, i/9%3)-1;
-		sites[i] = vec3(c) + random3(ivec3(uv*float(period))+c, period);
+		uvec3 cell = uvec3(ivec3(uv * float(period)) + c);
+		sites[i] = vec3(c) + random3(cell & uint(period - 1));
 	}
 	barrier();
 	float a = worley(uv,0), b = worley(uv,1), c = worley(uv,2);
@@ -146,12 +147,17 @@ layout(push_constant, std430) uniform Weather { vec4 controls; } weather;
 
 vec3 field(vec2 uv, int period) {
 	vec2 p = uv * float(period);
-	ivec2 base = ivec2(floor(p));
+	uvec2 base = uvec2(ivec2(floor(p)));
 	vec2 w = smoothstep(vec2(0.0), vec2(1.0), fract(p));
-	vec3 a = random3(ivec3(base, 1), period);
-	vec3 b = random3(ivec3(base + ivec2(1, 0), 1), period);
-	vec3 c = random3(ivec3(base + ivec2(0, 1), 1), period);
-	vec3 d = random3(ivec3(base + 1, 1), period);
+	// Z = 1 is in range for every weather period. Mask only XY to avoid
+	// a driver miscompile of the constant lane in a vector AND.
+	uint mask = uint(period - 1);
+	uvec2 lo = base & mask;
+	uvec2 hi = (base + 1u) & mask;
+	vec3 a = random3(uvec3(lo, 1u));
+	vec3 b = random3(uvec3(hi.x, lo.y, 1u));
+	vec3 c = random3(uvec3(lo.x, hi.y, 1u));
+	vec3 d = random3(uvec3(hi, 1u));
 	vec3 v = mix(mix(a, b, w.x), mix(c, d, w.x), w.y);
 	return v;
 }
