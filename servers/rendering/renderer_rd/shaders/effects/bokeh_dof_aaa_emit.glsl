@@ -14,11 +14,6 @@ layout(local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
 
 const uint MAX_HIGHLIGHT_EMITTERS = 16384u;
 
-struct HighlightEmitter {
-	vec4 pos_rad_norm; // xy = center, z = abs_radius, w = normalization
-	vec4 radiance_pad; // rgb = light.rgb * norm
-};
-
 #ifdef FUSE_PREPARE
 layout(set = 0, binding = 0) uniform sampler2D depth_tex;
 layout(set = 0, binding = 1) uniform sampler2D color_tex;
@@ -33,11 +28,13 @@ layout(set = 0, binding = 2, std430) buffer IndirectArgs {
 	uint near_first_vertex;
 	uint near_first_instance;
 } indirect;
+// Packed pairs of vec4 per emitter (pos_rad_norm, radiance_pad); flat vec4[] avoids Adreno 740 QGLC
+// VK_ERROR_UNKNOWN (-13) on writeonly runtime-sized struct-of-vec4 SSBOs with identical std430 layout.
 layout(set = 0, binding = 3, std430) writeonly buffer FarEmitterList {
-	HighlightEmitter emitters[];
+	vec4 emitters[];
 } far_list;
 layout(set = 0, binding = 4, std430) writeonly buffer NearEmitterList {
-	HighlightEmitter emitters[];
+	vec4 emitters[];
 } near_list;
 #endif
 layout(set = 0, binding = 5, rgba16f) uniform restrict writeonly image2D dst_tile;
@@ -134,11 +131,13 @@ layout(set = 0, binding = 2, std430) buffer IndirectArgs {
 	uint near_first_vertex;
 	uint near_first_instance;
 } indirect;
+// Packed pairs of vec4 per emitter (pos_rad_norm, radiance_pad); flat vec4[] avoids Adreno 740 QGLC
+// VK_ERROR_UNKNOWN (-13) on writeonly runtime-sized struct-of-vec4 SSBOs with identical std430 layout.
 layout(set = 0, binding = 3, std430) writeonly buffer FarEmitterList {
-	HighlightEmitter emitters[];
+	vec4 emitters[];
 } far_list;
 layout(set = 0, binding = 4, std430) writeonly buffer NearEmitterList {
-	HighlightEmitter emitters[];
+	vec4 emitters[];
 } near_list;
 layout(set = 0, binding = 5, rgba16f) uniform restrict writeonly image2D dst_tile;
 #endif
@@ -241,19 +240,20 @@ void main() {
 					float norm_h = abs(round_r16f(radius >= 0.0 ? normalization : -normalization));
 					if (abs_coc >= 4.0 && norm_h != 0.0) {
 						vec3 col_h = vec3(round_r16f(color.r), round_r16f(color.g), round_r16f(color.b));
-						HighlightEmitter e;
-						e.pos_rad_norm = vec4(vec2(hp) + 0.5, abs_coc, norm_h);
-						e.radiance_pad = vec4(col_h * norm_h, 0.0);
+						vec4 pos_rad_norm = vec4(vec2(hp) + 0.5, abs_coc, norm_h);
+						vec4 radiance_pad = vec4(col_h * norm_h, 0.0);
 						uint cap = min(params.scatter_enabled, MAX_HIGHLIGHT_EMITTERS);
 						if (radius >= 0.0) {
 							uint idx = atomicAdd(indirect.far_instance_count, 1u);
 							if (idx < cap) {
-								far_list.emitters[idx] = e;
+								far_list.emitters[idx * 2u] = pos_rad_norm;
+								far_list.emitters[idx * 2u + 1u] = radiance_pad;
 							}
 						} else {
 							uint idx = atomicAdd(indirect.near_instance_count, 1u);
 							if (idx < cap) {
-								near_list.emitters[idx] = e;
+								near_list.emitters[idx * 2u] = pos_rad_norm;
+								near_list.emitters[idx * 2u + 1u] = radiance_pad;
 							}
 						}
 					}
@@ -275,19 +275,20 @@ void main() {
 		if (light.a != 0.0) {
 			float abs_radius = abs(coc);
 			float norm = abs(light.a);
-			HighlightEmitter e;
-			e.pos_rad_norm = vec4(vec2(p) + 0.5, abs_radius, norm);
-			e.radiance_pad = vec4(light.rgb * norm, 0.0);
+			vec4 pos_rad_norm = vec4(vec2(p) + 0.5, abs_radius, norm);
+			vec4 radiance_pad = vec4(light.rgb * norm, 0.0);
 			uint cap = min(ep.max_emitters, MAX_HIGHLIGHT_EMITTERS);
 			if (light.a > 0.0) {
 				uint idx = atomicAdd(indirect.far_instance_count, 1u);
 				if (idx < cap) {
-					far_list.emitters[idx] = e;
+					far_list.emitters[idx * 2u] = pos_rad_norm;
+					far_list.emitters[idx * 2u + 1u] = radiance_pad;
 				}
 			} else {
 				uint idx = atomicAdd(indirect.near_instance_count, 1u);
 				if (idx < cap) {
-					near_list.emitters[idx] = e;
+					near_list.emitters[idx * 2u] = pos_rad_norm;
+					near_list.emitters[idx * 2u + 1u] = radiance_pad;
 				}
 			}
 		}
@@ -301,7 +302,7 @@ void main() {
 			coc < -2.25 && coc >= -5.5 ? coc : 0.0);
 #ifdef USE_SUBGROUP_REDUCE
 	vec3 sg_min = subgroupMin(radii);
-	if (subgroupElect()) {
+	if (gl_SubgroupInvocationID == 0u) {
 		s_fg_min[gl_SubgroupID] = sg_min;
 	}
 	barrier();
@@ -311,7 +312,7 @@ void main() {
 			tile_min = min(tile_min, s_fg_min[k]);
 		}
 		tile_min = subgroupMin(tile_min);
-		if (subgroupElect()) {
+		if (gl_SubgroupInvocationID == 0u) {
 			imageStore(dst_tile, ivec2(gl_WorkGroupID.xy), vec4(tile_min, 0.0));
 		}
 	}

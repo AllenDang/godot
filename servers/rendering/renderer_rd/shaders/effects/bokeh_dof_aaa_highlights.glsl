@@ -5,14 +5,10 @@
 
 const uint MAX_HIGHLIGHT_EMITTERS = 16384u;
 
-struct HighlightEmitter {
-	vec4 pos_rad_norm; // xy = center, z = abs_radius, w = normalization
-	vec4 radiance_pad; // rgb = light.rgb * norm
-};
-
 layout(set = 0, binding = 0) uniform sampler2D source;
+// Packed pairs of vec4 per emitter (pos_rad_norm, radiance_pad), matching bokeh_dof_aaa_emit.glsl.
 layout(set = 0, binding = 1, std430) readonly buffer EmitterList {
-	HighlightEmitter emitters[];
+	vec4 emitters[];
 } emitter_list;
 layout(location = 0) flat out vec4 emitter; // xy = center, z = abs_radius, w = normalization
 layout(location = 1) flat out vec3 radiance;
@@ -22,9 +18,9 @@ void main() {
 		gl_Position = vec4(0.0, 0.0, 0.0, 1.0);
 		return;
 	}
-	HighlightEmitter e = emitter_list.emitters[gl_InstanceIndex];
-	emitter = e.pos_rad_norm;
-	radiance = e.radiance_pad.rgb;
+	uint base = uint(gl_InstanceIndex) * 2u;
+	emitter = emitter_list.emitters[base];
+	radiance = emitter_list.emitters[base + 1u].rgb;
 	ivec2 size = unpack_size(params.eff_half_packed);
 	vec2 corner = vec2(
 			(gl_VertexIndex == 1 || gl_VertexIndex >= 4) ? 1.0 : -1.0,

@@ -33,11 +33,7 @@ shared uint wg_active;
 
 bool any_active(bool hit) {
 #ifdef USE_SUBGROUP_VOTE
-	hit = subgroupAny(hit);
-	if (gl_NumSubgroups == 1u) {
-		return hit;
-	}
-	hit = hit && subgroupElect();
+	hit = subgroupAny(hit) && gl_SubgroupInvocationID == 0u;
 #endif
 	if (gl_LocalInvocationIndex == 0u) {
 		wg_active = 0u;

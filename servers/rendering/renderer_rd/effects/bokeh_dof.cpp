@@ -256,7 +256,18 @@ struct BokehDOF::Diaphragm {
 				prepare_shaders[i] = emit.version_get_shader(emit_version, i + 1);
 				prepare_pipelines[i] = rd->compute_pipeline_create(prepare_shaders[i]);
 			}
-		} else {
+			if (prepare_pipelines[0].is_null() || prepare_pipelines[1].is_null()) {
+				for (int i = 0; i < 2; ++i) {
+					if (prepare_pipelines[i].is_valid()) {
+						rd->free_rid(prepare_pipelines[i]);
+						prepare_pipelines[i] = RID();
+					}
+					prepare_shaders[i] = RID();
+				}
+				fuse_prepare = false;
+			}
+		}
+		if (!fuse_prepare) {
 			emit_shader = emit.version_get_shader(emit_version, 0);
 			emit_pipeline = rd->compute_pipeline_create(emit_shader);
 		}
@@ -1082,20 +1093,22 @@ bool BokehDOF::bokeh_dof_aaa(const RenderDataRD *p_data, bool p_back_depth, bool
 				const uint32_t init_args[8] = { 6u, 0u, 0u, 0u, 6u, 0u, 0u, 0u };
 				rd->buffer_update(indirect_buf, 0, sizeof(init_args), init_args);
 			}
-			RID emit_set = sets->get_cache(diaphragm->emit_shader, 0,
-					sample(0, source),
-					sample(1, highlights),
-					RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 2, indirect_buf),
-					RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 3, far_buf),
-					RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 4, near_buf),
-					RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 5, tile));
-			const int32_t emit_push[4] = { eff_half.x, eff_half.y, scatter_enabled ? tier_budget.dof_max_scatter_sprites : 0, 0 };
-			RD::ComputeListID emit_cl = rd->compute_list_begin();
-			rd->compute_list_bind_compute_pipeline(emit_cl, diaphragm->emit_pipeline);
-			rd->compute_list_bind_uniform_set(emit_cl, emit_set, 0);
-			rd->compute_list_set_push_constant(emit_cl, emit_push, sizeof(emit_push));
-			rd->compute_list_dispatch(emit_cl, eff_tiles.x, eff_tiles.y, 1);
-			rd->compute_list_end();
+			if (diaphragm->emit_pipeline.is_valid()) {
+				RID emit_set = sets->get_cache(diaphragm->emit_shader, 0,
+						sample(0, source),
+						sample(1, highlights),
+						RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 2, indirect_buf),
+						RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 3, far_buf),
+						RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 4, near_buf),
+						RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 5, tile));
+				const int32_t emit_push[4] = { eff_half.x, eff_half.y, scatter_enabled ? tier_budget.dof_max_scatter_sprites : 0, 0 };
+				RD::ComputeListID emit_cl = rd->compute_list_begin();
+				rd->compute_list_bind_compute_pipeline(emit_cl, diaphragm->emit_pipeline);
+				rd->compute_list_bind_uniform_set(emit_cl, emit_set, 0);
+				rd->compute_list_set_push_constant(emit_cl, emit_push, sizeof(emit_push));
+				rd->compute_list_dispatch(emit_cl, eff_tiles.x, eff_tiles.y, 1);
+				rd->compute_list_end();
+			}
 			if (eye == 0) {
 				RENDER_TIMESTAMP("DoF: Tile+Dilate");
 			}

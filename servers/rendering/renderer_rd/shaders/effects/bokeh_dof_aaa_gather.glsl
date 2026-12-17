@@ -281,11 +281,18 @@ void main() {
 	hvec4 resolved = hvec4(0.0);
 	hvec4 bg = hvec4(0.0);
 	half background_coc = half(0.0);
-	for (int layer = 3; layer >= last_layer; --layer) {
+	// Ascending constant-bound loop without continue avoids Adreno 740 QGLC (V@0676)
+	// descending signed-loop miscompile (GPU TDR) across divergent continue/break CFG.
+	for (int step = 0; step < 5; ++step) {
+		int layer = 3 - step;
+		if (layer < last_layer) {
+			break;
+		}
 		bool receiver = reconstruct && layer == recv_band;
-		half radius;
+		half radius = half(0.0);
 		half lo = half(0.25);
 		half hi = half(65000.0);
+		bool layer_active = true;
 		if (layer == 3) {
 			radius = receiver ? max(radii.z, self_near) : radii.z;
 			lo = receiver ? half(0.25) : max(half(5.5), over_start);
@@ -298,88 +305,88 @@ void main() {
 			lo = max(half(0.25), over_start);
 			hi = half(2.25);
 		} else if (layer == 0) {
-			if (!receiver) {
-				continue;
-			}
+			layer_active = receiver;
 			radius = self_near;
 			hi = over_start;
 		} else {
 			radius = far_radius;
 		}
-		if (radius <= lo) {
-			continue;
+		if (!layer_active || !(radius > lo)) {
+			layer_active = false;
 		}
 
 		// Count the center in the aperture area of every layer, but only
 		// the receiver can contribute its color. Match the ring tap density.
-		half valid = center_cat;
-		hvec4 fg = hvec4(0.0);
-		half fg_cov = half(0.0);
-		if (layer < 0) {
-			DOF_FAR_ACCUM(center_tap, half(0.0), center_cat)
-		} else if (receiver && center_tap.r >= half(0.0) && center_cat > half(0.0)) {
-			half overlap = smoothstep_w15(self_near + half(0.75));
-			fg_cov = center_cat * overlap * disc_weight(radius, self_near);
-			fg = weight_disc(center_tap.rgb, self_near, half(0.0), fg_cov, hvec3(0.35, -0.45, 0.30));
-		}
-
-		int tier_rings = radius <= half(1.75) ? 1 : (radius <= half(4.5) ? 2 : 3);
-		int num_rings = min(tier_rings, cap_rings);
-		for (int ring = 1; ring <= num_rings; ++ring) {
-			int count = 6 * ring;
-			float dtheta = ring == 1 ? 1.04719755 : (ring == 2 ? 0.52359878 : 0.34906585);
-			float cs = ring == 1 ? 0.5 : (ring == 2 ? 0.86602540 : 0.93969262);
-			float sn = ring == 1 ? 0.86602540 : (ring == 2 ? 0.5 : 0.34202014);
-			float rl, rh, ring_radius;
-			if (num_rings == 1) {
-				rl = 0.37796447; rh = 1.0; ring_radius = 1.0;
-			} else if (num_rings == 2) {
-				rl = ring == 1 ? 0.22941573 : 0.60697698;
-				rh = ring == 1 ? 0.60697698 : 1.0;
-				ring_radius = float(ring) * 0.5;
-			} else {
-				rl = ring == 1 ? 0.16439899 : (ring == 2 ? 0.43495884 : 0.71660166);
-				rh = ring == 1 ? 0.43495884 : (ring == 2 ? 0.71660166 : 1.0);
-				ring_radius = float(ring) * (1.0 / 3.0);
+		if (layer_active) {
+			half valid = center_cat;
+			hvec4 fg = hvec4(0.0);
+			half fg_cov = half(0.0);
+			if (layer < 0) {
+				DOF_FAR_ACCUM(center_tap, half(0.0), center_cat)
+			} else if (receiver && center_tap.r >= half(0.0) && center_cat > half(0.0)) {
+				half overlap = smoothstep_w15(self_near + half(0.75));
+				fg_cov = center_cat * overlap * disc_weight(radius, self_near);
+				fg = weight_disc(center_tap.rgb, self_near, half(0.0), fg_cov, hvec3(0.35, -0.45, 0.30));
 			}
-			half r_base = half(mix(ring_radius, rh, jitter_mix));
-			half r_span = half((rl - rh) * jitter_mix);
-			float theta = dtheta * fract(base_ign + 0.371 * float(ring));
-			vec2 dir = vec2(cos(theta), sin(theta));
-			float j_acc = fract(base_ign_yx + 0.61803399 * float(ring * 19));
-			float u_sec = (theta - rotation) * inv_sector + 0.5;
-			float du_sec = dtheta * inv_sector;
-			for (int i = 0; i < count; i += 3) {
-				half df0, df1, df2;
-				half cat0, cat1, cat2;
-				ivec2 q0, q1, q2;
-				DOF_PREP(df0, cat0, q0, float(radius))
-				DOF_PREP(df1, cat1, q1, float(radius))
-				DOF_PREP(df2, cat2, q2, float(radius))
-				hvec4 s0 = hvec4(texelFetch(source, q0, 0));
-				hvec4 s1 = hvec4(texelFetch(source, q1, 0));
-				hvec4 s2 = hvec4(texelFetch(source, q2, 0));
-				if (layer < 0) {
-					DOF_FAR_ACCUM(s0, df0, cat0)
-					DOF_FAR_ACCUM(s1, df1, cat1)
-					DOF_FAR_ACCUM(s2, df2, cat2)
+
+			int tier_rings = radius <= half(1.75) ? 1 : (radius <= half(4.5) ? 2 : 3);
+			int num_rings = min(tier_rings, cap_rings);
+			for (int ring = 1; ring <= num_rings; ++ring) {
+				int count = 6 * ring;
+				float dtheta = ring == 1 ? 1.04719755 : (ring == 2 ? 0.52359878 : 0.34906585);
+				float cs = ring == 1 ? 0.5 : (ring == 2 ? 0.86602540 : 0.93969262);
+				float sn = ring == 1 ? 0.86602540 : (ring == 2 ? 0.5 : 0.34202014);
+				float rl, rh, ring_radius;
+				if (num_rings == 1) {
+					rl = 0.37796447; rh = 1.0; ring_radius = 1.0;
+				} else if (num_rings == 2) {
+					rl = ring == 1 ? 0.22941573 : 0.60697698;
+					rh = ring == 1 ? 0.60697698 : 1.0;
+					ring_radius = float(ring) * 0.5;
 				} else {
-					DOF_NEAR_ACCUM(s0, df0, cat0)
-					DOF_NEAR_ACCUM(s1, df1, cat1)
-					DOF_NEAR_ACCUM(s2, df2, cat2)
+					rl = ring == 1 ? 0.16439899 : (ring == 2 ? 0.43495884 : 0.71660166);
+					rh = ring == 1 ? 0.43495884 : (ring == 2 ? 0.71660166 : 1.0);
+					ring_radius = float(ring) * (1.0 / 3.0);
+				}
+				half r_base = half(mix(ring_radius, rh, jitter_mix));
+				half r_span = half((rl - rh) * jitter_mix);
+				float theta = dtheta * fract(base_ign + 0.371 * float(ring));
+				vec2 dir = vec2(cos(theta), sin(theta));
+				float j_acc = fract(base_ign_yx + 0.61803399 * float(ring * 19));
+				float u_sec = (theta - rotation) * inv_sector + 0.5;
+				float du_sec = dtheta * inv_sector;
+				for (int i = 0; i < count; i += 3) {
+					half df0, df1, df2;
+					half cat0, cat1, cat2;
+					ivec2 q0, q1, q2;
+					DOF_PREP(df0, cat0, q0, float(radius))
+					DOF_PREP(df1, cat1, q1, float(radius))
+					DOF_PREP(df2, cat2, q2, float(radius))
+					hvec4 s0 = hvec4(texelFetch(source, q0, 0));
+					hvec4 s1 = hvec4(texelFetch(source, q1, 0));
+					hvec4 s2 = hvec4(texelFetch(source, q2, 0));
+					if (layer < 0) {
+						DOF_FAR_ACCUM(s0, df0, cat0)
+						DOF_FAR_ACCUM(s1, df1, cat1)
+						DOF_FAR_ACCUM(s2, df2, cat2)
+					} else {
+						DOF_NEAR_ACCUM(s0, df0, cat0)
+						DOF_NEAR_ACCUM(s1, df1, cat1)
+						DOF_NEAR_ACCUM(s2, df2, cat2)
+					}
 				}
 			}
-		}
 
-		// Porter-Duff under. Occluded layers, including the far receiver,
-		// need no further texture reads.
-		if (fg_cov > half(0.0)) {
-			float alpha = clamp(2.0 * float(fg_cov) / max(float(valid), 1.0), 0.0, 1.0);
-			vec4 layer_fg = vec4(vec3(fg.rgb) / max(float(fg.a), 1e-5) * alpha, alpha);
-			float remain = 1.0 - float(resolved.a);
-			resolved = hvec4(vec4(resolved) + remain * layer_fg);
-			if (resolved.a >= half(0.996)) {
-				break;
+			// Porter-Duff under. Occluded layers, including the far receiver,
+			// need no further texture reads.
+			if (fg_cov > half(0.0)) {
+				float alpha = clamp(2.0 * float(fg_cov) / max(float(valid), 1.0), 0.0, 1.0);
+				vec4 layer_fg = vec4(vec3(fg.rgb) / max(float(fg.a), 1e-5) * alpha, alpha);
+				float remain = 1.0 - float(resolved.a);
+				resolved = hvec4(vec4(resolved) + remain * layer_fg);
+				if (resolved.a >= half(0.996)) {
+					break;
+				}
 			}
 		}
 	}
