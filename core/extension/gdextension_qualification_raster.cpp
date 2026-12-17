@@ -107,7 +107,7 @@ GDExtensionDeviceSessionResultV1 Registry::qualification_raster_unit_create(GDEx
 			return result(error, 16);
 		}
 		const bool accepted = qualification_accepted_call_locked(bridge, 18);
-		bridge->collect_retired_children_locked();
+		bridge->collect_retired_children_locked(bridge->storage_retired_cap_for(rd));
 		if (auto *existing = bridge->find_unit_by_origin_locked(*request)) {
 			if (!existing->raster || memcmp(&existing->raster->origin, q, sizeof(*q))) {
 				return result(ERR_INVALID_DATA, 16);

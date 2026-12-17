@@ -529,6 +529,13 @@ struct Registry::QualificationBridge {
 	// Origins, including collected cold entries, retain their independent
 	// finite session credit until bridge close; physical refunds do not reset it.
 	static constexpr uint32_t STORAGE_HISTORY_CAPACITY = STORAGE_CHILD_CAPACITY * 4;
+	// Live-window uninstalled-frontier FIFO lookback cap (B-021.2): bounds retired
+	// storage origin maps/buckets under dynamic spawn/destroy churn while preserving
+	// recent-frame replay/diagnostic lookback and full qualification tests.
+	static constexpr uint32_t STORAGE_LIVE_RETIRED_CAP = 4096;
+	uint32_t storage_retired_cap_for(const RenderingDevice *p_rd) const {
+		return (!storage_frontiers && p_rd && !p_rd->screen_swap_chains.is_empty()) ? STORAGE_LIVE_RETIRED_CAP : UINT32_MAX;
+	}
 	// Preserve the legacy SceneDepth envelope; size NativeUnit hot/cold capacity for multi-system Full preparation.
 	static constexpr uint32_t SCENE_DEPTH_HISTORY_CAPACITY = CHILD_CAPACITY * 10;
 	static constexpr uint32_t UNIT_HISTORY_CAPACITY = UNIT_CHILD_CAPACITY * 8;
@@ -610,7 +617,7 @@ struct Registry::QualificationBridge {
 		Error maintenance_error = OK;
 		bool creating = true, retiring = false, queued = false, acknowledged = false, cleanup_serial_reserved = false, queue_ref_credit = false, unacknowledged_tracked = false;
 	};
-	void collect_retired_children_locked();
+	void collect_retired_children_locked(uint32_t p_max_retired_storage = UINT32_MAX);
 	// Additive TESTS_ENABLED diagnostics; callers hold Registry::mutex.
 	void trace_storage_child(Storage &child, const char *stage);
 	// Read-only component accounting under Registry::mutex. These observations
@@ -1526,7 +1533,7 @@ struct Registry::QualificationBridge {
 	UniformSet *sets[RESOURCE_CAPACITY] = {};
 	NativeUnit *units[UNIT_CHILD_CAPACITY] = {};
 };
-inline void Registry::QualificationBridge::collect_retired_children_locked() {
+inline void Registry::QualificationBridge::collect_retired_children_locked(uint32_t p_max_retired_storage) {
 	auto *bridge = this;
 	// Registry::mutex excludes original forward/reverse ticket-pin writers.
 	// Native ACK alone is insufficient: a retired ticket can still retain this
@@ -1590,6 +1597,9 @@ inline void Registry::QualificationBridge::collect_retired_children_locked() {
 			bridge->storage_origins.release_collected(child->history_index, child->serial);
 		} else {
 			bridge->storage_origins.archive_retired_origin(child->history_index, child->serial, child->retire_serial, qualification_storage_origin_hash(child->origin));
+			if (!bridge->storage_frontiers && p_max_retired_storage != UINT32_MAX && bridge->storage_origins.retired_count() > p_max_retired_storage) {
+				bridge->storage_origins.reclaim_oldest_retired(p_max_retired_storage);
+			}
 		}
 		return true;
 	};

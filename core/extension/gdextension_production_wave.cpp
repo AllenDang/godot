@@ -247,6 +247,7 @@ void Registry::production_waves_close_attachment_locked(ProductionAttachment &p_
 				dispose_buf.size = 0;
 				p_rd->frames[p_rd->frame].buffers_to_dispose_of.push_back(dispose_buf);
 			}
+			p_rd->frames_pending_resources_for_processing = uint32_t(p_rd->frames.size());
 		}
 	};
 	if (p_rd->_thread_safe_.try_lock()) {
@@ -410,6 +411,7 @@ GDExtensionDeviceSessionResultV1 Registry::production_wave_compile_v1(
 			dispose_buf.driver_id = r_buf;
 			dispose_buf.size = 0;
 			rd->frames[rd->frame].buffers_to_dispose_of.push_back(dispose_buf);
+			rd->frames_pending_resources_for_processing = uint32_t(rd->frames.size());
 		}
 		r_buf = RDD::BufferID();
 		r_mapped = nullptr;
@@ -2099,17 +2101,23 @@ GDExtensionDeviceSessionResultV1 Registry::production_wave_destroy_v1(const Ange
 	if (rd && rd->driver && (param_buf.id || status_buf.id)) {
 		auto enqueue_on_rd = [&]() {
 			if (!rd->frames.is_empty()) {
+				bool enqueued = false;
 				if (param_buf.id) {
 					RenderingDevice::Buffer dispose_buf;
 					dispose_buf.driver_id = param_buf;
 					dispose_buf.size = 0;
 					rd->frames[rd->frame].buffers_to_dispose_of.push_back(dispose_buf);
+					enqueued = true;
 				}
 				if (status_buf.id) {
 					RenderingDevice::Buffer dispose_buf;
 					dispose_buf.driver_id = status_buf;
 					dispose_buf.size = 0;
 					rd->frames[rd->frame].buffers_to_dispose_of.push_back(dispose_buf);
+					enqueued = true;
+				}
+				if (enqueued) {
+					rd->frames_pending_resources_for_processing = uint32_t(rd->frames.size());
 				}
 			}
 		};

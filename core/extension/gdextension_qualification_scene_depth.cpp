@@ -331,7 +331,7 @@ GDExtensionDeviceSessionResultV1 Registry::qualification_scene_depth_quote(GDExt
 		if (error != OK) {
 			return result(error, 16);
 		}
-		bridge->collect_retired_children_locked();
+		bridge->collect_retired_children_locked(bridge->storage_retired_cap_for(rd));
 		for (auto *existing : bridge->scene_depth) {
 			if (!existing || !origin(existing->origin, request->allocation_slot, request->part, request->allocation_generation)) {
 				continue;
@@ -875,7 +875,7 @@ GDExtensionDeviceSessionResultV1 Registry::qualification_scene_depth_release(GDE
 	bridge->acknowledge_child_locked(child);
 	--bridge->children;
 	--records[bridge->library].private_refs;
-	bridge->collect_retired_children_locked();
+	bridge->collect_retired_children_locked(bridge->storage_retired_cap_for(rd));
 	qualification_trim_cleanup_ref_credits_locked(bridge);
 	return result(OK);
 }

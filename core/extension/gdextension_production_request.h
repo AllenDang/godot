@@ -1986,7 +1986,9 @@ class ProductionAttachment {
 	// Attachment-scoped persistent UniformSet cache for long-lived retained storage bindings (BUG-195D-1).
 	static constexpr uint32_t PERSISTENT_SET_MAX_LIVE = 32768u;
 	static constexpr uint32_t PERSISTENT_SET_SOFT_MAX_LIVE = 28672u;
-	static constexpr uint64_t PERSISTENT_SET_IDLE_TTL_FRAMES = 3600u;
+	static constexpr uint32_t PERSISTENT_SET_IDLE_TTL_TRIGGER_LIVE = 1024u;
+	static constexpr uint64_t PERSISTENT_SET_IDLE_TTL_FRAMES = 600u;
+	static constexpr uint32_t PERSISTENT_SET_FREE_BUDGET_PER_FRAME = 256u;
 	PersistentSetTable persistent_set_lookup;
 	HashSet<const QualificationPhysicalReturn *> persistent_set_physicals;
 	HashMap<QualificationPhysicalReturn *, LocalVector<PersistentSetEntry *>> persistent_sets_by_dep;
@@ -2032,8 +2034,9 @@ class ProductionAttachment {
 		const uint64_t prev_frame = p_entry->last_used_frame;
 		p_entry->last_used_frame = persistent_set_frame;
 		if (likely(p_entry->in_lru && (persistent_set_lru_head == p_entry ||
-					(persistent_set_frame >= prev_frame && (persistent_set_frame - prev_frame) < 8u &&
-						persistent_set_lookup.size() <= (PERSISTENT_SET_SOFT_MAX_LIVE / 2u))))) {
+					(persistent_set_frame > 0u && persistent_set_frame >= prev_frame &&
+						(persistent_set_frame - prev_frame) < 8u &&
+						persistent_set_lookup.size() <= PERSISTENT_SET_IDLE_TTL_TRIGGER_LIVE)))) {
 			return;
 		}
 		if (p_entry->in_lru) {

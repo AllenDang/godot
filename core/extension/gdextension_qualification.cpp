@@ -622,8 +622,12 @@ GDExtensionDeviceSessionResultV1 Registry::qualification_storage_create(GDExtens
 		if (bridge->storage_generation_closed(*request)) {
 			return result(ERR_DOES_NOT_EXIST, GDEXTENSION_DEVICE_SESSION_REASON_STORAGE_STALE_GENERATION_V1);
 		}
+		const uint32_t max_retired_storage = bridge->storage_retired_cap_for(rd);
 		if (bridge->storage_acknowledged_count > 0) {
-			bridge->collect_retired_children_locked();
+			bridge->collect_retired_children_locked(max_retired_storage);
+		}
+		if (max_retired_storage != UINT32_MAX && bridge->storage_origins.retired_count() > max_retired_storage) {
+			bridge->storage_origins.reclaim_oldest_retired(max_retired_storage);
 		}
 		if (auto *existing = bridge->find_storage_by_origin_locked(*request)) {
 			if (memcmp(&existing->origin, request, sizeof(*request))) {
@@ -793,7 +797,7 @@ GDExtensionDeviceSessionResultV1 Registry::qualification_native_unit_create(GDEx
 			return result(error, 16);
 		}
 		const bool accepted = qualification_accepted_call_locked(bridge, 4);
-		bridge->collect_retired_children_locked();
+		bridge->collect_retired_children_locked(bridge->storage_retired_cap_for(rd));
 		if (auto *existing = bridge->find_unit_by_origin_locked(*request)) {
 			if (existing->raster || memcmp(&existing->origin, request, sizeof(*request))) {
 				return result(ERR_INVALID_DATA, 16);

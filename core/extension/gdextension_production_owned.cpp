@@ -717,10 +717,11 @@ void Registry::production_persistent_sets_reap_and_retire_rt(RenderingDevice *p_
 					attachment->persistent_set_last_engine_frame = engine_frame;
 					attachment->persistent_set_freed_this_frame = 0;
 					const uint64_t cur_frame = ++attachment->persistent_set_frame;
-					// Only run idle TTL eviction when live set count exceeds half the soft cap;
-					// dependency/external-RID/close evictions remain immediate and exact, so
-					// steady-state multi-in-flight working sets well below cap never hit TTL cliffs.
-					if (attachment->persistent_set_lookup.size() > (ProductionAttachment::PERSISTENT_SET_SOFT_MAX_LIVE / 2u)) {
+					// Only run idle TTL eviction when live set count exceeds the idle-TTL
+					// trigger threshold; dependency/external-RID/close evictions remain
+					// immediate and exact, and active systems touch their sets every frame
+					// so lowering this threshold never evicts live working sets (B-021.2).
+					if (attachment->persistent_set_lookup.size() > ProductionAttachment::PERSISTENT_SET_IDLE_TTL_TRIGGER_LIVE) {
 						PersistentSetEntry *cursor = attachment->persistent_set_lru_tail;
 						while (cursor != nullptr &&
 								cur_frame >= cursor->last_used_frame &&
@@ -736,10 +737,10 @@ void Registry::production_persistent_sets_reap_and_retire_rt(RenderingDevice *p_
 				if (attachment->persistent_sets_pending_reap.is_empty()) {
 					continue;
 				}
-				if (!is_closing && p_unlock_rd_around_free && attachment->persistent_set_freed_this_frame >= 64u) {
+				if (!is_closing && p_unlock_rd_around_free && attachment->persistent_set_freed_this_frame >= ProductionAttachment::PERSISTENT_SET_FREE_BUDGET_PER_FRAME) {
 					continue;
 				}
-				const uint32_t max_scan = is_closing ? UINT32_MAX : (attachment->persistent_sets_pending_reap.size() > 1024u ? 1024u : 256u);
+				const uint32_t max_scan = is_closing ? UINT32_MAX : (attachment->persistent_sets_pending_reap.size() > 1024u ? 1024u : 512u);
 				uint32_t scanned = 0u;
 				uint32_t i = is_closing ? 0u : (attachment->persistent_set_reap_cursor % attachment->persistent_sets_pending_reap.size());
 				while (scanned < max_scan && !attachment->persistent_sets_pending_reap.is_empty()) {
@@ -774,7 +775,7 @@ void Registry::production_persistent_sets_reap_and_retire_rt(RenderingDevice *p_
 					if (can_free && entry->evicted && !entry->retire_enqueued &&
 							entry->physical.production_uses == nullptr &&
 							p_rd->_qualification_free_event_available(entry->physical.event_capacity_reserved) &&
-							(is_closing || attachment->persistent_set_freed_this_frame < 64u)) {
+							(is_closing || attachment->persistent_set_freed_this_frame < ProductionAttachment::PERSISTENT_SET_FREE_BUDGET_PER_FRAME)) {
 						entry->physical.use_closed.store(true);
 						entry->retire_enqueued = true;
 						if (!is_closing) {
@@ -785,7 +786,7 @@ void Registry::production_persistent_sets_reap_and_retire_rt(RenderingDevice *p_
 						to_free_attachments.push_back(attachment);
 					}
 					++i;
-					if (!is_closing && attachment->persistent_set_freed_this_frame >= 64u && scanned >= 64u) {
+					if (!is_closing && attachment->persistent_set_freed_this_frame >= ProductionAttachment::PERSISTENT_SET_FREE_BUDGET_PER_FRAME && scanned >= ProductionAttachment::PERSISTENT_SET_FREE_BUDGET_PER_FRAME) {
 						break;
 					}
 				}

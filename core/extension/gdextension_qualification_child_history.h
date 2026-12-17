@@ -65,6 +65,46 @@ private:
 	HashMap<uint32_t, uint32_t> retired_pos;
 	HashMap<uint64_t, LocalVector<uint32_t>> retired_by_hash;
 	HashMap<uint32_t, uint64_t> retired_slot_hash;
+	struct RetiredFifoEntry {
+		uint32_t index = 0;
+		uint64_t retire_serial = 0;
+	};
+	LocalVector<RetiredFifoEntry> retired_fifo;
+	uint32_t retired_fifo_head = 0;
+	uint32_t retired_fifo_count = 0;
+
+	void _push_retired_fifo(uint32_t p_index, uint64_t p_retire_serial) {
+		if (retired_fifo.is_empty()) {
+			retired_fifo.resize(64);
+			retired_fifo_head = 0;
+			retired_fifo_count = 0;
+		} else if (retired_fifo_count == retired_fifo.size()) {
+			// Compact out any entries already reclaimed out-of-order before growing.
+			const uint32_t cap = retired_fifo.size();
+			LocalVector<RetiredFifoEntry> compacted;
+			compacted.reserve(retired);
+			for (uint32_t i = 0; i < retired_fifo_count; ++i) {
+				const RetiredFifoEntry &e = retired_fifo[(retired_fifo_head + i) % cap];
+				if (entries && e.index < Capacity && entries[e.index].serial && entries[e.index].retire_serial == e.retire_serial) {
+					compacted.push_back(e);
+				}
+			}
+			const uint32_t live_count = compacted.size();
+			uint32_t new_cap = cap;
+			if (live_count >= new_cap) {
+				new_cap = cap * 2u;
+			}
+			retired_fifo.resize(new_cap);
+			for (uint32_t i = 0; i < live_count; ++i) {
+				retired_fifo[i] = compacted[i];
+			}
+			retired_fifo_head = 0;
+			retired_fifo_count = live_count;
+		}
+		const uint32_t tail = (retired_fifo_head + retired_fifo_count) % retired_fifo.size();
+		retired_fifo[tail] = { p_index, p_retire_serial };
+		++retired_fifo_count;
+	}
 
 	void _release_slot(uint32_t p_index) {
 		if (occupied == 0) {
@@ -102,6 +142,10 @@ private:
 			retired_slot_hash.erase(p_index);
 		}
 		CRASH_COND(retired_slots.size() != retired || retired_pos.size() != retired);
+		if (retired == 0) {
+			retired_fifo_head = 0;
+			retired_fifo_count = 0;
+		}
 	}
 
 public:
@@ -191,6 +235,7 @@ public:
 			retired_slot_hash.insert(p_index, p_key_hash);
 		}
 		++retired;
+		_push_retired_fifo(p_index, p_retire_serial);
 		CRASH_COND(retired_slots.size() != retired || retired_pos.size() != retired);
 	}
 	// Only the original collector may call this after its complete hot-child
@@ -213,6 +258,30 @@ public:
 			_untrack_retired(index);
 			_release_slot(index);
 		}
+	}
+	// FIFO-reclaim the oldest already-cold entries down to p_max_retired, keeping
+	// all retired maps/buckets consistent and ignoring entries already reclaimed out-of-order.
+	uint32_t reclaim_oldest_retired(uint32_t p_max_retired) {
+		if (!entries || retired <= p_max_retired) {
+			return 0;
+		}
+		uint32_t reclaimed = 0;
+		const uint32_t cap = retired_fifo.size();
+		while (retired > p_max_retired && retired_fifo_count > 0 && cap > 0) {
+			const RetiredFifoEntry entry = retired_fifo[retired_fifo_head];
+			retired_fifo_head = (retired_fifo_head + 1u) % cap;
+			--retired_fifo_count;
+			if (entry.index < Capacity && entries[entry.index].serial && entries[entry.index].retire_serial == entry.retire_serial) {
+				entries[entry.index] = {};
+				CRASH_COND(!occupied);
+				--occupied;
+				--retired;
+				_untrack_retired(entry.index);
+				_release_slot(entry.index);
+				++reclaimed;
+			}
+		}
+		return reclaimed;
 	}
 	template <typename Predicate>
 	const Entry *find_retired(Predicate p_match) const {

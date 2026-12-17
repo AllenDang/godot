@@ -1693,4 +1693,50 @@ TEST_CASE("[Qualification][V53-R13] QualificationChildHistory O(1) prepare/reuse
 	CHECK(fallback_found->serial == 4201);
 	hashed_history.reclaim_cold(fallback_idx, [](const TestOrigin &) { return true; });
 	CHECK(hashed_history.retired_count() == 0);
+
+	// 7. B-021.2: FIFO reclaim_oldest_retired bounds retired archive, erases empty hash buckets,
+	//    and safely skips entries already reclaimed out-of-order even after slot reuse.
+	GDExtensionDeviceExit::QualificationChildHistory<TestOrigin, 64> fifo_history;
+	uint32_t fifo_slots[20] = {};
+	for (uint32_t i = 0; i < 20; ++i) {
+		REQUIRE(fifo_history.prepare(fifo_slots[i]) == OK);
+		fifo_history.begin(fifo_slots[i], { 500 + i, 1 + i }, 5000 + i);
+		fifo_history.archive_retired_origin(fifo_slots[i], 5000 + i, 6000 + i, 0x55aa0000ull + i);
+	}
+	CHECK(fifo_history.retired_count() == 20u);
+	CHECK(fifo_history.retired_hash_bucket_count() == 20u);
+
+	// Reclaim entry 0 out-of-order, reuse its slot, and re-retire with a newer retire_serial.
+	fifo_history.reclaim_cold(fifo_slots[0], [](const TestOrigin &o) { return o.slot == 500; });
+	CHECK(fifo_history.retired_count() == 19u);
+	uint32_t reused_slot = UINT32_MAX;
+	REQUIRE(fifo_history.prepare(reused_slot) == OK);
+	CHECK(reused_slot == fifo_slots[0]);
+	fifo_history.begin(reused_slot, { 999, 99 }, 5999);
+	fifo_history.archive_retired_origin(reused_slot, 5999, 6999, 0x55aa9999ull);
+	CHECK(fifo_history.retired_count() == 20u);
+	CHECK(fifo_history.retired_hash_bucket_count() == 20u);
+
+	// FIFO-bound to 8 newest entries: evicts oldest 12 (indices 1..12), keeps 13..19 + reused_slot.
+	CHECK(fifo_history.reclaim_oldest_retired(8u) == 12u);
+	CHECK(fifo_history.retired_count() == 8u);
+	CHECK(fifo_history.used_count() == 8u);
+	CHECK(fifo_history.retired_hash_bucket_count() == 8u);
+	for (uint32_t i = 1; i <= 12; ++i) {
+		CHECK(fifo_history.find_retired_by_hash(0x55aa0000ull + i, [&](const TestOrigin &o) { return o.slot == 500 + i; }) == nullptr);
+	}
+	for (uint32_t i = 13; i < 20; ++i) {
+		const auto *kept = fifo_history.find_retired_by_hash(0x55aa0000ull + i, [&](const TestOrigin &o) { return o.slot == 500 + i; });
+		REQUIRE(kept != nullptr);
+		CHECK(kept->serial == 5000 + i);
+	}
+	const auto *kept_reused = fifo_history.find_retired_by_hash(0x55aa9999ull, [](const TestOrigin &o) { return o.slot == 999; });
+	REQUIRE(kept_reused != nullptr);
+	CHECK(kept_reused->serial == 5999);
+
+	// Drain to 0 via FIFO reclaim.
+	CHECK(fifo_history.reclaim_oldest_retired(0u) == 8u);
+	CHECK(fifo_history.retired_count() == 0u);
+	CHECK(fifo_history.used_count() == 0u);
+	CHECK(fifo_history.retired_hash_bucket_count() == 0u);
 }
