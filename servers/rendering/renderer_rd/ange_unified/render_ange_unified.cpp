@@ -8162,11 +8162,13 @@ void RenderAngeUnified::_update_shader_quality_settings() {
 RenderAngeUnified::RenderAngeUnified() {
 	singleton = this;
 
-	// Adreno 740 QCC rejects large unified color and water ubershaders with
-	// VK_ERROR_UNKNOWN. Skip their preloads and wait for specialized PSOs on first use.
+	// These drivers fail to compile unified ubershaders. Wait for the same
+	// specialized pipelines on first use instead of preloading the failing variants.
 	RD *rd = RD::get_singleton();
 	disable_ubershaders = rd->get_driver_workarounds().disable_ubershaders ||
-			(rd->get_device_api_name() == "Vulkan" && rd->get_device_vendor_name() == "Qualcomm" && rd->get_device_name() == "Adreno (TM) 740");
+			(rd->get_device_api_name() == "Vulkan" && rd->get_device_vendor_name() == "Qualcomm" &&
+					(rd->get_device_name() == "Adreno (TM) 730" || rd->get_device_name() == "Adreno (TM) 740")) ||
+			(rd->get_device_api_name() == "Metal" && rd->get_device_name() == "Apple M5 (Apple9)");
 	// Metal lowers Vulkan subpass input attachments to colorAttachments[1..N] in the same
 	// MTLRenderPassDescriptor, and Metal validation forbids dual-source blending with MRT.
 	use_dual_src_tile_fog = RD::get_singleton()->has_feature(RD::SUPPORTS_DUAL_SRC_BLEND) &&

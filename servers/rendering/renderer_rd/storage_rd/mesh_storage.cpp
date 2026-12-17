@@ -384,7 +384,7 @@ void MeshStorage::mesh_add_surface(RID p_mesh, const RenderingServerTypes::Surfa
 	const bool requested_storage_buffer = (new_surface.format & RSE::ARRAY_FLAG_USE_STORAGE_BUFFER);
 	const BitField<RD::BufferCreationBits> as_storage_flag = (use_as_storage || requested_storage_buffer) ? RD::BUFFER_CREATION_AS_STORAGE_BIT : 0;
 	const BitField<RD::BufferCreationBits> requested_storage_flag = requested_storage_buffer ? RD::BUFFER_CREATION_AS_STORAGE_BIT : 0;
-	BitField<RD::BufferCreationBits> build_flags;
+	BitField<RD::BufferCreationBits> build_flags = 0;
 	if (new_surface.primitive == RSE::PRIMITIVE_TRIANGLES && !(new_surface.format & RSE::ARRAY_FLAG_USE_2D_VERTICES) && RD::get_singleton()->has_feature(RD::SUPPORTS_RAY_QUERY)) {
 		build_flags.set_flag(RD::BUFFER_CREATION_DEVICE_ADDRESS_BIT);
 		build_flags.set_flag(RD::BUFFER_CREATION_ACCELERATION_STRUCTURE_BUILD_INPUT_READ_ONLY_BIT);

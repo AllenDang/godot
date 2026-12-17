@@ -420,44 +420,36 @@ void ange_evaluate_hybrid_gi_clip(
 		}
 	}
 
+	// Keep both outer cascades at literal indices. This avoids dynamic UBO reads
+	// and divergent texture sampling in a loop in the forward lighting shader.
 	if (!hit || first_fade < 0.99) {
-#ifdef GL_EXT_control_flow_attributes
-		[[dont_unroll]]
-#endif
-		for (int c = 1; c < 3; c++) {
-			vec3 c_irr;
-			vec3 c_bn;
-			float c_vis;
-			float c_fade;
-			vec4 aperture;
-			if (!ange_sample_gi_cascade(c, world_pos, world_normal, need_bent, c_irr, c_bn, c_vis, c_fade, aperture)) {
-				if (hit) {
-					break;
-				}
-				continue;
-			}
-			if (!hit) {
-				if (ange_lighting_disabled(ANGE_NO_VOXEL_VISIBILITY)) {
-					r_aperture = vec4(0.0);
-					c_vis = 1.0;
-				}
+		vec3 c_irr, c_bn;
+		float c_vis, c_fade;
+		vec4 aperture;
+		bool adjacent = false;
+		if (ange_sample_gi_cascade(1, world_pos, world_normal, need_bent, c_irr, c_bn, c_vis, c_fade, aperture)) {
+			if (hit) {
+				adjacent = true;
+			} else {
 				world_irr = c_irr;
 				bent_n = c_bn;
 				sky_vis = c_vis;
 				first_fade = c_fade;
 				hit = true;
-				if (c_fade >= 0.99) {
-					break;
+				if (first_fade < 0.99) {
+					adjacent = ange_sample_gi_cascade(2, world_pos, world_normal, need_bent, c_irr, c_bn, c_vis, c_fade, aperture);
 				}
-			} else {
-				r_aperture.a *= first_fade;
-				world_irr = mix(c_irr, world_irr, first_fade);
-				if (need_bent) {
-					bent_n = normalize(mix(c_bn, bent_n, first_fade));
-				}
-				sky_vis = mix(c_vis, sky_vis, first_fade);
-				break;
 			}
+		} else if (!hit) {
+			hit = ange_sample_gi_cascade(2, world_pos, world_normal, need_bent, world_irr, bent_n, sky_vis, c_fade, aperture);
+		}
+		if (adjacent) {
+			r_aperture.a *= first_fade;
+			world_irr = mix(c_irr, world_irr, first_fade);
+			if (need_bent) {
+				bent_n = normalize(mix(c_bn, bent_n, first_fade));
+			}
+			sky_vis = mix(c_vis, sky_vis, first_fade);
 		}
 	}
 
