@@ -142,8 +142,8 @@ void integrate_open_directions_2d(uint mask, hvec3 up_v, hvec3 view_v, hvec3 tan
 			uint end_bit = 32u;
 			if (i < 7) {
 				theta += dtheta;
-				half term = half_c + theta * s_scale - dot(half_cs, edges[i]);
-				half upper = clamp(u_pole + sign(theta) * term, lower, half(1.0));
+				half term = fma(theta, s_scale, half_c) - dot(half_cs, edges[i]);
+				half upper = clamp(fma(sign(theta), term, u_pole), lower, half(1.0));
 				end_bit = min(uint(max(upper * half(32.0) + dither, half(0.0))), 32u);
 				lower = upper;
 			}
@@ -159,8 +159,8 @@ void integrate_open_directions_2d(uint mask, hvec3 up_v, hvec3 view_v, hvec3 tan
 		uint end_bit = 32u;
 		if (i < 7) {
 			theta += dtheta;
-			half term = half_c + theta * s_scale - dot(half_cs, edges[i]);
-			half upper = clamp(u_pole + sign(theta) * term, lower, half(1.0));
+			half term = fma(theta, s_scale, half_c) - dot(half_cs, edges[i]);
+			half upper = clamp(fma(sign(theta), term, u_pole), lower, half(1.0));
 			end_bit = min(uint(max(upper * half(32.0) + dither, half(0.0))), 32u);
 			lower = upper;
 		}
@@ -247,6 +247,7 @@ void main() {
 #endif
 	float step_phi = PI / float(slice_count);
 	float inv_step_count = 1.0 / float(step_count);
+	float radius_inv2 = radius * (inv_step_count * inv_step_count);
 	float phi0 = noise.x * step_phi;
 	hvec2 rot_dir = hvec2(cos(phi0), sin(phi0));
 	hvec2 rot_step = hvec2(cos(step_phi), sin(step_phi));
@@ -271,13 +272,15 @@ void main() {
 		float sn_f = clamp(float(dot(tangent, projected)) * inv_nl, -1.0, 1.0);
 		float n_f = (sn_f < 0.0 ? -1.0 : 1.0) * acos_fast_pos(cn_f);
 		float slice_norm = max(cn_f + n_f * sn_f, 1e-4);
-		float inv_norm = 0.25 / slice_norm;
+		float inv_norm = 0.5 / slice_norm;
+		float c_scale_f = cn_f * inv_norm;
+		float s_scale_f = sn_f * inv_norm;
 		half cn = half(cn_f);
 		half sn = half(sn_f);
 		half n_h = half(n_f);
-		half u_pole = half((2.0 * cn_f + (2.0 * n_f - PI) * sn_f) * inv_norm);
-		half c_scale = half(2.0 * cn_f * inv_norm);
-		half s_scale = half(2.0 * sn_f * inv_norm);
+		half u_pole = half(fma(n_f - 0.5 * PI, s_scale_f, c_scale_f));
+		half c_scale = half(c_scale_f);
+		half s_scale = half(s_scale_f);
 		half dither = half(fract(0.5 + 0.618033989 * float(h + uint(slice) * 19u)));
 		half slice_weight = half(slice_norm * normal_length);
 #ifndef AO_ONLY
@@ -290,11 +293,11 @@ void main() {
 		float jitter_s = fract(noise.y + float(slice) * 0.618033989);
 
 		[[dont_unroll]] for (int s = 0; s < step_count; s++) {
-			float t = (float(s) + jitter_s) * inv_step_count;
+			float si = float(s) + jitter_s;
 			jitter_s = fract(jitter_s + 0.854101966);
-			float step_r = radius * t * t + footprint;
+			float step_r = fma(radius_inv2, si * si, footprint);
 			vec2 offset = axis_uv_pm * step_r;
-			int lod = clamp(int(floatBitsToUint(max(px_per_meter * step_r, 4.0)) >> 23u) - 129, 0, params.max_lod);
+			int lod = min(int(floatBitsToUint(max(px_per_meter * step_r, 4.0)) >> 23u) - 129, params.max_lod);
 			ivec4 msh = params.mip_size_hi[lod];
 			// Issue both independent fetches unconditionally in one basic block so mobile GPUs overlap both TP requests.
 			vec2 uv0 = uv + offset;
@@ -399,7 +402,7 @@ void main() {
 				break;
 			}
 		}
-		open_sum += (half(1.0) - half(bitCount(slice_mask)) * half(0.03125)) * slice_weight;
+		open_sum += half(32 - bitCount(slice_mask)) * slice_weight;
 #ifndef AO_ONLY
 		if (slice_mask != 0u) {
 			any_blocked = true;
@@ -409,7 +412,7 @@ void main() {
 		}
 #endif
 	}
-	float visibility = float(open_sum) / max(float(measure), 1e-5);
+	float visibility = (float(open_sum) * 0.03125) / max(float(measure), 1e-5);
 	float ao = clamp(visibility, 0.04, 1.0);
 #ifdef AO_ONLY
 	out_gi = (isnan(ao) || isinf(ao)) ? 1.0 : ao;

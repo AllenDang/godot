@@ -100,8 +100,9 @@ uint voxel_faces(uint coverage) {
 }
 
 uint voxel_quadrant_bit(int face, vec3 cell_position) {
-	int axis = face / 2;
-	int quadrant = int(cell_position[(axis + 1) % 3] >= 0.5) + 2 * int(cell_position[(axis + 2) % 3] >= 0.5);
+	int axis = face >> 1;
+	vec2 uv = (axis == 0) ? cell_position.yz : ((axis == 1) ? cell_position.zx : cell_position.xy);
+	int quadrant = int(uv.x >= 0.5) | (int(uv.y >= 0.5) << 1);
 	return 1u << uint(6 * quadrant + face);
 }
 
@@ -178,10 +179,10 @@ bool trace_voxels_mat(vec3 start, vec3 direction, float max_t, out ivec3 cell, o
 			if (end >= max_t) {
 				break;
 			}
-			ivec3 crossed = ivec3(clamp(floor((vec3(end) - boundary) * abs_dir) + 1.0, vec3(0.0), vec3(remaining)));
-			crossed = mix(crossed, remaining + 1, lessThanEqual(far_planes, vec3(end)));
-			cell += crossed * step_dir;
-			boundary += vec3(crossed) * inv;
+			vec3 crossed = clamp(floor((vec3(end) - boundary) * abs_dir) + 1.0, vec3(0.0), vec3(remaining));
+			crossed = mix(crossed, vec3(remaining + 1), lessThanEqual(far_planes, vec3(end)));
+			cell += ivec3(crossed) * step_dir;
+			boundary += crossed * inv;
 			entry = end;
 			continue;
 		}
@@ -204,10 +205,10 @@ bool trace_voxels_mat(vec3 start, vec3 direction, float max_t, out ivec3 cell, o
 			if (end >= max_t) {
 				break;
 			}
-			ivec3 crossed = ivec3(clamp(floor((vec3(end) - boundary) * abs_dir) + 1.0, vec3(0.0), vec3(remaining)));
-			crossed = mix(crossed, remaining + 1, lessThanEqual(far_planes, vec3(end)));
-			cell += crossed * step_dir;
-			boundary += vec3(crossed) * inv;
+			vec3 crossed = clamp(floor((vec3(end) - boundary) * abs_dir) + 1.0, vec3(0.0), vec3(remaining));
+			crossed = mix(crossed, vec3(remaining + 1), lessThanEqual(far_planes, vec3(end)));
+			cell += ivec3(crossed) * step_dir;
+			boundary += crossed * inv;
 			entry = end;
 			continue;
 		}
@@ -233,10 +234,10 @@ bool trace_voxels_mat(vec3 start, vec3 direction, float max_t, out ivec3 cell, o
 			if (end >= max_t) {
 				break;
 			}
-			ivec3 crossed = ivec3(clamp(floor((vec3(end) - boundary) * abs_dir) + 1.0, vec3(0.0), vec3(remaining)));
-			crossed = mix(crossed, remaining + 1, lessThanEqual(far_planes, vec3(end)));
-			cell += crossed * step_dir;
-			boundary += vec3(crossed) * inv;
+			vec3 crossed = clamp(floor((vec3(end) - boundary) * abs_dir) + 1.0, vec3(0.0), vec3(remaining));
+			crossed = mix(crossed, vec3(remaining + 1), lessThanEqual(far_planes, vec3(end)));
+			cell += ivec3(crossed) * step_dir;
+			boundary += crossed * inv;
 			entry = end;
 			continue;
 		}

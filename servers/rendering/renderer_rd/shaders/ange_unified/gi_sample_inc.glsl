@@ -123,34 +123,29 @@ bool ange_sample_gi_cascade(const int cascade, const vec3 world_pos, const vec3 
 	}
 	r_edge_fade = 1.0 - smoothstep(0.72, 0.94, max_axis);
 
-	if (cascade == 0 && ange_voxel_lobe_c0_enabled()) {
+	bool use_lobes = cascade == 0 && ange_voxel_lobe_c0_enabled();
+	if (use_lobes) {
 		// Six cosine-integrated irradiance/sky lobes. Sample inside the receiver's
 		// hemisphere so probes across a one-cell wall do not dominate the gather.
 		vec4 incoming;
 		ange_sample_voxel_lobes(world_pos, world_normal, orig_inv, incoming, r_aperture);
 		r_sky_vis = incoming.a;
 		r_irradiance = incoming.rgb;
-		if (need_bent) {
-			vec3 uvw = vec3(grid_coord.x * (1.0 / 32.0), grid_coord.y * (1.0 / 16.0), (grid_coord.z + float(cascade) * 32.0) * (1.0 / 96.0));
-			vec4 l1_aniso = textureLod(sampler3D(gi_direction_l1, SAMPLER_LINEAR_CLAMP), uvw, 0.0);
-			vec3 dom_dir = l1_aniso.xyz;
-			float len2_d = dot(dom_dir, dom_dir);
-			dom_dir = (len2_d > 1e-8) ? (dom_dir * inversesqrt(len2_d)) : vec3(0.0, 1.0, 0.0);
-			float aniso = clamp(l1_aniso.w, 0.0, 1.0);
-			r_bent_normal = normalize(mix(world_normal, dom_dir, aniso * 0.52));
-		} else {
+		if (!need_bent) {
 			r_bent_normal = world_normal;
+			return true;
 		}
-	} else {
-		vec3 uvw = vec3(grid_coord.x * (1.0 / 32.0), grid_coord.y * (1.0 / 16.0), (grid_coord.z + float(cascade) * 32.0) * (1.0 / 96.0));
-		vec4 l1_aniso = textureLod(sampler3D(gi_direction_l1, SAMPLER_LINEAR_CLAMP), uvw, 0.0);
+	}
+	vec3 uvw = vec3(grid_coord.x * (1.0 / 32.0), grid_coord.y * (1.0 / 16.0), (grid_coord.z + float(cascade) * 32.0) * (1.0 / 96.0));
+	vec4 l1_aniso = textureLod(sampler3D(gi_direction_l1, SAMPLER_LINEAR_CLAMP), uvw, 0.0);
 
-		vec3 dom_dir = l1_aniso.xyz;
-		float len2_d = dot(dom_dir, dom_dir);
-		dom_dir = (len2_d > 1e-8) ? (dom_dir * inversesqrt(len2_d)) : vec3(0.0, 1.0, 0.0);
-		float aniso = clamp(l1_aniso.w, 0.0, 1.0);
+	vec3 dom_dir = l1_aniso.xyz;
+	float len2_d = dot(dom_dir, dom_dir);
+	dom_dir = (len2_d > 1e-8) ? (dom_dir * inversesqrt(len2_d)) : vec3(0.0, 1.0, 0.0);
+	float aniso = clamp(l1_aniso.w, 0.0, 1.0);
 
-		r_bent_normal = need_bent ? normalize(mix(world_normal, dom_dir, aniso * 0.52)) : world_normal;
+	r_bent_normal = need_bent ? normalize(mix(world_normal, dom_dir, aniso * 0.52)) : world_normal;
+	if (!use_lobes) {
 		vec4 l0_vis = textureLod(sampler3D(gi_irradiance_l0, SAMPLER_LINEAR_CLAMP), uvw, 0.0);
 		float dir_response = mix(1.0, 0.22 + 1.08 * clamp(dot(world_normal, dom_dir) * 0.5 + 0.5, 0.0, 1.0), aniso);
 		r_irradiance = l0_vis.rgb * dir_response;

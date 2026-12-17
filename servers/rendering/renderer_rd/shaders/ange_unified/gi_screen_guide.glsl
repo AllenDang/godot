@@ -54,32 +54,47 @@ void main() {
 	// can move a reconstructed normal across a packSnorm4x8 quantization boundary.
 	vec2 step_xy = params.uv_to_view_sb.xy * inv_size;
 	vec2 u = fma((vec2(p) + 0.5) * inv_size, params.uv_to_view_sb.xy, params.uv_to_view_sb.zw);
-	float p23 = params.proj[2][3];
-	float p33 = params.proj[3][3];
-	float cw = fma(-z, p23, p33);
-	vec3 center = vec3(u * cw, -z);
-
 	bool left = p.x > 0 && (p.x == hi.x || abs(dl - z) < abs(dr - z));
 	bool up = p.y > 0 && (p.y == hi.y || abs(du - z) < abs(dd - z));
-
 	float zx = left ? dl : dr;
-	float cwx = fma(-zx, p23, p33);
-	float ux = u.x + (left ? -step_xy.x : (p.x < hi.x ? step_xy.x : 0.0));
-	vec3 dx = vec3(ux * cwx, u.y * cwx, -zx) - center;
-
 	float zy = up ? du : dd;
-	float cwy = fma(-zy, p23, p33);
-	float uy = u.y + (up ? -step_xy.y : (p.y < hi.y ? step_xy.y : 0.0));
-	vec3 dy = vec3(u.x * cwy, uy * cwy, -zy) - center;
-
-	vec3 n = cross(left ? -dx : dx, up ? dy : -dy);
-	float len2 = dot(n, n);
+	float sx = left ? -step_xy.x : (p.x < hi.x ? step_xy.x : 0.0);
+	float sy = up ? -step_xy.y : (p.y < hi.y ? step_xy.y : 0.0);
 	vec3 res;
-	if (len2 > 1e-16) {
-		float facing = p23 == 0.0 ? n.z : -dot(n, center);
-		res = n * ((facing < 0.0 ? -1.0 : 1.0) * inversesqrt(len2));
+	if (params.proj[2][3] == -1.0 && params.proj[3][3] == 0.0) {
+		// Exact cross(dx, dy) for center = vec3(u * z, -z); flip to face camera (z * px * py >= 0).
+		float dzx = zx - z;
+		float dzy = zy - z;
+		float px = sx * zx;
+		float py = sy * zy;
+		float nx = dzx * py;
+		float ny = dzy * px;
+		float nz = u.x * nx + u.y * ny + px * py;
+		vec3 c = vec3(nx, ny, nz);
+		float len2 = dot(c, c);
+		if (len2 > 1e-16) {
+			float sgn = (px * py < 0.0) ? -1.0 : 1.0;
+			res = c * (sgn * inversesqrt(len2));
+		} else {
+			res = normalize(vec3(-u, 1.0));
+		}
 	} else {
-		res = p23 == 0.0 ? vec3(0.0, 0.0, 1.0) : normalize(-center);
+		float p23 = params.proj[2][3];
+		float p33 = params.proj[3][3];
+		float cw = fma(-z, p23, p33);
+		vec3 center = vec3(u * cw, -z);
+		float cwx = fma(-zx, p23, p33);
+		vec3 dx = vec3((u.x + sx) * cwx, u.y * cwx, -zx) - center;
+		float cwy = fma(-zy, p23, p33);
+		vec3 dy = vec3(u.x * cwy, (u.y + sy) * cwy, -zy) - center;
+		vec3 n = cross(left ? -dx : dx, up ? dy : -dy);
+		float len2 = dot(n, n);
+		if (len2 > 1e-16) {
+			float facing = (p23 == 0.0) ? n.z : -dot(n, center);
+			res = n * ((facing < 0.0 ? -1.0 : 1.0) * inversesqrt(len2));
+		} else {
+			res = (p23 == 0.0) ? vec3(0.0, 0.0, 1.0) : normalize(-center);
+		}
 	}
 	out_guide = uvec2(pack_guide_normal(res), floatBitsToUint(z));
 }
