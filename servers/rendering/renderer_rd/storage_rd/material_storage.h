@@ -91,6 +91,7 @@ public:
 	};
 
 	struct MaterialData {
+		RID get_material_rid() const { return self; }
 		Vector<RendererRD::TextureStorage::RenderTarget *> render_target_cache;
 		bool has_only_immutable_textures() const;
 		void update_uniform_buffer(const HashMap<StringName, ShaderLanguage::ShaderNode::Uniform> &p_uniforms, const uint32_t *p_uniform_offsets, const HashMap<StringName, Variant> &p_parameters, uint8_t *p_buffer, uint32_t p_buffer_size, bool p_use_linear_color);
@@ -317,6 +318,8 @@ private:
 	MaterialDataRequestFunction material_data_request_func[SHADER_TYPE_MAX];
 	mutable RID_Owner<Material, true> material_owner;
 	Material *get_material(RID p_rid) { return material_owner.get_or_null(p_rid); }
+	static bool _shader_affects_gi(const Shader *p_shader);
+	bool _material_affects_gi(const Material *p_material) const;
 
 	SelfList<Material>::List material_update_list;
 	Mutex material_update_list_mutex;
@@ -511,6 +514,7 @@ public:
 
 	virtual bool material_is_animated(RID p_material) override;
 	virtual bool material_casts_shadows(RID p_material) override;
+	virtual bool material_affects_gi(RID p_material) const override;
 	virtual RSE::CullMode material_get_cull_mode(RID p_material) const override;
 
 	virtual void material_get_instance_shader_parameters(RID p_material, List<InstanceShaderParam> *r_parameters) override;

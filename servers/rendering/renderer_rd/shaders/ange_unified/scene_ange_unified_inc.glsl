@@ -1,3 +1,6 @@
+#ifdef MODE_WATER_PREPASS
+#undef USE_VERTEX_LIGHTING
+#endif
 #define M_PI 3.14159265359
 #define MAX_VIEWS 2
 
@@ -268,29 +271,7 @@ layout(constant_id = 3) const bool sc_emulate_point_size = false;
 #define ANGE_GBUF_FLAG_SPECULAR_OCCLUSION_DISABLED (1u << 4)
 #define ANGE_GBUF_FLAG_THIN_GEOMETRY (1u << 5)
 
-// Exact std140 UBO matching AngeUnifiedParamsUBO (912 bytes):
-struct AngeUnifiedParams {
-	mat4 prev_view_proj;
-	vec4 prev_view_depth_row;
-	vec4 prev_camera_origin_ortho;
-
-	vec4 capsule_p0_radius[16];
-	vec4 capsule_p1_strength[16];
-	uvec4 capsule_and_zbin_counts;
-
-	vec4 zbin_depth_params;
-
-	vec4 gi_cascade_origin_inv_step[3];
-	vec4 gi_cascade_scroll_offset[3];
-	vec4 gi_params0;
-	vec4 gi_sky_ambient_top;
-	vec4 gi_sky_ambient_ground;
-	vec3 flat_reflection;
-	float sdsm_active;
-	vec4 dir_soft_cone_radius[2];
-	vec4 primary_sun_prev_clip_dir;
-	mat4 view_to_prev_clip;
-};
+#include "unified_params_inc.glsl"
 
 /* Set 0: Base Pass */
 
@@ -378,7 +359,7 @@ layout(set = 0, binding = 13, std430) restrict readonly buffer GlobalShaderUnifo
 global_shader_uniforms;
 
 layout(set = 0, binding = 14) uniform sampler DEFAULT_SAMPLER_LINEAR_WITH_MIPMAPS_CLAMP;
-layout(set = 1, binding = 43) uniform texture2DArray scene_pre_exposure;
+layout(set = 1, binding = 57) uniform texture2DArray scene_pre_exposure;
 float view_pre_exposure(int eye) {
 #ifdef USE_MULTIVIEW
 	int layers = textureSize(sampler2DArray(scene_pre_exposure, DEFAULT_SAMPLER_LINEAR_WITH_MIPMAPS_CLAMP), 0).z;
@@ -392,6 +373,10 @@ layout(set = 0, binding = 15) uniform texture2D ltc_lut1;
 layout(set = 0, binding = 16) uniform texture2D ltc_lut2;
 layout(set = 0, binding = 17) uniform texture2D area_light_atlas;
 layout(set = 0, binding = 18) uniform texture2D kulla_conty_lut;
+layout(set = 0, binding = 19) uniform texture2D water_absorption_lut;
+layout(set = 0, binding = 20) uniform texture2D water_detail_atlas;
+layout(set = 0, binding = 21) uniform texture2D water_rain_flipbook;
+layout(set = 0, binding = 22) uniform texture2D water_breaker_lut;
 
 /* Set 1: Render Pass */
 
@@ -441,18 +426,18 @@ layout(set = 1, binding = 2) uniform texture2D radiance_octmap;
 layout(set = 1, binding = 3) uniform texture2DArray reflection_atlas;
 layout(set = 1, binding = 4) uniform texture2D shadow_atlas;
 layout(set = 1, binding = 5) uniform texture2D directional_shadow_atlas;
-layout(set = 1, binding = 45) uniform texture2D directional_shadow_minmax;
+layout(set = 1, binding = 56) uniform texture2D directional_shadow_minmax;
 layout(set = 1, binding = 6) uniform texture2DArray lightmap_textures[MAX_LIGHTMAP_TEXTURES * 2];
 
 #ifdef USE_MULTIVIEW
 layout(set = 1, binding = 9) uniform texture2DArray depth_buffer;
 layout(set = 1, binding = 10) uniform texture2DArray color_buffer;
-layout(set = 1, binding = 44) uniform texture2DArray normal_roughness_buffer;
+layout(set = 1, binding = 55) uniform texture2DArray normal_roughness_buffer;
 #define multiviewSampler sampler2DArray
 #else
 layout(set = 1, binding = 9) uniform texture2D depth_buffer;
 layout(set = 1, binding = 10) uniform texture2D color_buffer;
-layout(set = 1, binding = 44) uniform texture2D normal_roughness_buffer;
+layout(set = 1, binding = 55) uniform texture2D normal_roughness_buffer;
 #define multiviewSampler sampler2D
 #endif
 
@@ -496,6 +481,8 @@ layout(set = 1, binding = 29, std140) uniform AngeUnifiedParamsBlock {
 ange_unified_block;
 #define ange_unified ange_unified_block.data
 
+layout(set = 1, binding = 30) uniform texture2D directional_shadow_tiles;
+
 // Disabled features in a reserved component of the clipmap parameters.
 // Zero preserves the default path, including reflection-probe capture.
 const uint ANGE_NO_SCREEN_AO = 1u;
@@ -525,12 +512,21 @@ const uint TILE_VOXEL_LOBE_C0 = 1u << 14;
 const uint TILE_SCREEN_GI = 1u << 15;
 const uint TILE_SKY_CAPTURE_BLEND = 1u << 16;
 const uint TILE_NO_DEBUG_DISABLED = 1u << 17;
-const uint TILE_WORKING_ACESCG = 1u << 18;
-const uint TILE_OMNI_SHADOWS = 1u << 19;
-const uint TILE_SPOT_SHADOWS = 1u << 20;
-const uint TILE_CHECK_RECEIVER_MASK = 1u << 21;
-const uint TILE_DIR_SHADOW_MINMAX = 1u << 22;
-layout(constant_id = 4) const uint tile_view_features = 0x1FE2Fu;
+const uint TILE_WORKING_ACESCG = 1u << 27;
+const uint TILE_OMNI_SHADOWS = 1u << 28;
+const uint TILE_SPOT_SHADOWS = 1u << 29;
+const uint TILE_CHECK_RECEIVER_MASK = 1u << 30;
+const uint TILE_DIR_SHADOW_MINMAX = 1u << 31;
+const uint TILE_CAMERA_WATER = 1u << 18;
+const uint TILE_WATER_RECEIVER = 1u << 19;
+const uint TILE_WATER_WAVE_FIELD = 1u << 20;
+const uint TILE_WATER_CAUSTIC_CHROMA = 1u << 21;
+const uint TILE_PUNCTUAL_SHADOWS = 1u << 22;
+const uint TILE_WATER_SHAFTS_PRECOMPUTED = 1u << 23;
+const uint TILE_CAMERA_WATER_SUBMERGED = 1u << 24;
+const uint TILE_ORTHO_CAMERA = 1u << 25;
+const uint TILE_FOG_DEBUG = 1u << 26;
+layout(constant_id = 4) const uint tile_view_features = 0x7FFE2Fu;
 
 bool ange_lighting_disabled(uint mask) {
 	return ((tile_view_features & TILE_NO_DEBUG_DISABLED) == 0u) && ((uint(ange_unified.gi_cascade_scroll_offset[0].z) & mask) == mask);
@@ -551,25 +547,92 @@ bool ange_voxel_lobe_c0_enabled() {
 bool ange_screen_gi_enabled() {
 	return (tile_view_features & TILE_SCREEN_GI) != 0u;
 }
+
+bool ange_sky_capture_blend_enabled() {
+	return (tile_view_features & TILE_SKY_CAPTURE_BLEND) != 0u;
+}
+
+bool ange_water_wave_field_enabled() {
+	return (tile_view_features & TILE_WATER_WAVE_FIELD) != 0u;
+}
+
+bool ange_water_caustic_chroma_enabled() {
+	return (tile_view_features & TILE_WATER_CAUSTIC_CHROMA) != 0u;
+}
 #else
+#define ANGE_FORWARD_VIEW_FEATURES
+// Matches SceneShaderAngeUnified::ForwardViewFeature.
+const uint FWD_CAMERA_WATER = 1u << 0;
+const uint FWD_CAPSULE_AO = 1u << 1;
+const uint FWD_WORLD_GI = 1u << 2;
+const uint FWD_VOXEL_LOBE_C0 = 1u << 3;
+const uint FWD_SCREEN_GI = 1u << 4;
+const uint FWD_WORLD_REFLECTIONS = 1u << 5;
+const uint FWD_SDSM_ACTIVE = 1u << 6;
+const uint FWD_NO_DEBUG_DISABLED = 1u << 7;
+const uint FWD_WATER_RECEIVER = 1u << 8;
+const uint FWD_PROBE_VOXEL_FALLBACK = 1u << 9;
+const uint FWD_WATER_LAKE_PPR = 1u << 10;
+const uint FWD_WATER_REFLECTION = 1u << 11;
+const uint FWD_WATER_HIGH_REFL = 1u << 12;
+const uint FWD_NATIVE_HEIGHT_FOG = 1u << 13;
+const uint FWD_AERIAL_PERSPECTIVE = 1u << 14;
+const uint FWD_SKY_CAPTURE_BLEND = 1u << 15;
+const uint FWD_WATER_WAVE_FIELD = 1u << 16;
+const uint FWD_WATER_CAUSTIC_CHROMA = 1u << 17;
+const uint FWD_WATER_REFRACTION_CHROMA = 1u << 18;
+const uint FWD_WATER_HIGH_TIER = 1u << 19;
+const uint FWD_WATER_WET = 1u << 20;
+const uint FWD_PUNCTUAL_SHADOWS = 1u << 21;
+const uint FWD_WATER_SHAFTS_PRECOMPUTED = 1u << 22;
+#ifndef UBERSHADER
+layout(constant_id = 4) const uint forward_view_features = 0x3FFF7Fu;
+#else
+const uint forward_view_features = 0x3FFF7Fu;
+#endif
+
+bool ange_fwd_feature(uint bit) {
+	return (forward_view_features & bit) != 0u;
+}
+
+vec4 ange_water_tier_flags() {
+#ifdef UBERSHADER
+	return ange_unified.water_tier_flags;
+#else
+	return vec4(ange_unified.water_tier_flags.xyz, ange_fwd_feature(FWD_WATER_HIGH_TIER) ? 1.0 : 0.0);
+#endif
+}
+
 bool ange_lighting_disabled(uint mask) {
-	return (uint(ange_unified.gi_cascade_scroll_offset[0].z) & mask) == mask;
+	return ((forward_view_features & FWD_NO_DEBUG_DISABLED) == 0u) && ((uint(ange_unified.gi_cascade_scroll_offset[0].z) & mask) == mask);
 }
 
 bool ange_sdsm_active() {
-	return ange_unified.sdsm_active > 0.5;
+	return ange_fwd_feature(FWD_SDSM_ACTIVE) && ange_unified.sdsm_active > 0.5;
 }
 
 bool ange_world_gi_enabled() {
-	return ange_unified.gi_sky_ambient_top.w > 0.5;
+	return ange_fwd_feature(FWD_WORLD_GI) && ange_unified.gi_sky_ambient_top.w > 0.5;
 }
 
 bool ange_voxel_lobe_c0_enabled() {
-	return ange_unified.gi_cascade_scroll_offset[0].x > 0.5;
+	return ange_fwd_feature(FWD_VOXEL_LOBE_C0) && ange_unified.gi_cascade_scroll_offset[0].x > 0.5;
 }
 
 bool ange_screen_gi_enabled() {
-	return !ange_lighting_disabled(ANGE_NO_SCREEN_AO | ANGE_NO_SCREEN_BOUNCE | ANGE_NO_SCREEN_BENT) && ange_unified.gi_sky_ambient_ground.w > 0.5;
+	return ange_fwd_feature(FWD_SCREEN_GI) && !ange_lighting_disabled(ANGE_NO_SCREEN_AO | ANGE_NO_SCREEN_BOUNCE | ANGE_NO_SCREEN_BENT) && ange_unified.gi_sky_ambient_ground.w > 0.5;
+}
+
+bool ange_sky_capture_blend_enabled() {
+	return ange_fwd_feature(FWD_SKY_CAPTURE_BLEND);
+}
+
+bool ange_water_wave_field_enabled() {
+	return ange_fwd_feature(FWD_WATER_WAVE_FIELD);
+}
+
+bool ange_water_caustic_chroma_enabled() {
+	return ange_fwd_feature(FWD_WATER_CAUSTIC_CHROMA);
 }
 #endif
 
@@ -586,6 +649,23 @@ layout(set = 1, binding = 36) uniform texture2D prev_depth_pyramid;
 layout(set = 1, binding = 37) uniform texture2D gi_screen_bent_normal;
 layout(set = 1, binding = 39) uniform texture3D gi_world_lobes;
 layout(set = 1, binding = 42) uniform texture2D gi_surface_radiance;
+#ifdef MODE_WATER_SUBPASS
+#ifdef WATER_FRAGMENT_STAGE
+layout(input_attachment_index = 0, set = 1, binding = 43) uniform subpassInput water_depth_in;
+#endif
+#else
+layout(set = 1, binding = 43) uniform texture2D water_opaque_depth;
+#endif
+layout(set = 1, binding = 44) uniform texture2D water_hiz;
+layout(set = 1, binding = 45) uniform texture2D water_radiance;
+layout(set = 1, binding = 46) uniform texture2D lake_reflection;
+layout(set = 1, binding = 47) uniform texture2D water_reflection_resolved;
+layout(set = 1, binding = 48) uniform texture2D water_caustics_map;
+layout(set = 1, binding = 49) uniform texture2D water_height_grid;
+layout(set = 1, binding = 50) uniform texture2DArray water_shafts;
+layout(set = 1, binding = 51) uniform texture2D water_scene_color_full;
+layout(set = 1, binding = 52) uniform texture2D water_wave_field;
+layout(set = 1, binding = 53) uniform texture2D water_reflection_guide;
 // The forward, shadow and G-buffer variants share the render-pass layout.
 // Its canonical descriptor set is created from the default G-buffer shader.
 #if !defined(ANGE_TILE_LIGHTING_PASS) || defined(TILE_WORLD_REFLECTIONS_ENABLED)

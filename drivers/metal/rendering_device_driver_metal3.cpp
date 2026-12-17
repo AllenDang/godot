@@ -103,6 +103,7 @@ void RenderingDeviceDriverMetal::_resolve_sync_mode() {
 		if (timestamp_queries_supported) {
 			timestamp_fence = NS::TransferPtr(device->newFence());
 		}
+		capabilities.draw_timestamps = timestamp_queries_supported && device->supportsCounterSampling(MTL::CounterSamplingPointAtDrawBoundary);
 	} else {
 		print_verbose("Metal 3: Native hazard tracking enabled.");
 	}

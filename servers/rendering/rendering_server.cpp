@@ -29,6 +29,8 @@
 /**************************************************************************/
 
 #include "rendering_server.h"
+#include "storage/water_view_medium.h"
+#include "storage/water_budget_view.h"
 #include "rendering_server.compat.inc"
 
 #include "core/config/project_settings.h"
@@ -2293,6 +2295,12 @@ void RenderingServer::get_argument_options(const StringName &p_function, int p_i
 #endif
 
 void RenderingServer::_bind_methods() {
+	bind_water_budget_methods();
+  ClassDB::bind_static_method("RenderingServer", D_METHOD("viewport_set_water_medium","target","camera","waterline","extinction","scatter",
+      "profile","control","endpoints","domain","wake","displacement","bed","wave"), &set_viewport_water_medium,
+      DEFVAL(PackedFloat32Array()), DEFVAL(Vector4()), DEFVAL(Vector4()), DEFVAL(Vector4()), DEFVAL(Vector4()),
+      DEFVAL(RID()), DEFVAL(RID()), DEFVAL(RID()));
+  ClassDB::bind_static_method("RenderingServer", D_METHOD("viewport_set_water_height_grid", "target", "camera", "texture", "origin_xz", "inv_span", "wind", "ocean_normals", "sea_origin", "wave_texture"), &set_viewport_water_height_grid);
 	BIND_CONSTANT(RSE::NO_INDEX_ARRAY);
 	BIND_CONSTANT(RSE::ARRAY_WEIGHTS_SIZE);
 	BIND_CONSTANT(RSE::CANVAS_ITEM_Z_MIN);

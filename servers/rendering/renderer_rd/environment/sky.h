@@ -39,6 +39,7 @@
 #include "servers/rendering/rendering_device.h"
 #include "servers/rendering/rendering_server_types.h"
 #include "servers/rendering/shader_compiler.h"
+#include "servers/rendering/storage/water_view_medium.h"
 
 // Forward declare RendererSceneRenderRD so we can pass it into some of our methods, these classes are pretty tightly bound
 class RendererSceneRenderRD;
@@ -107,6 +108,8 @@ private:
 		float flat_background[4]; // Linear RGB; w selects opaque (1) or transparent (-1).
 	};
 
+	static_assert(sizeof(SkyPushConstant) == 112);
+
 	struct SkyShaderData : public RendererRD::MaterialStorage::ShaderData {
 		bool valid = false;
 		RID version;
@@ -135,11 +138,12 @@ private:
 		virtual ~SkyShaderData();
 	};
 
-	void _render_sky(RD::DrawListID p_list, float p_time, RID p_fb, PipelineCacheRD *p_pipeline, RID p_uniform_set, RID p_texture_set, const Projection &p_projection, const Basis &p_orientation, const Vector3 &p_position, float p_luminance_multiplier, float p_brightness_modifier, float p_border_size = 0.0, RID p_scene_uniform_set = RID(), const Color *p_flat_background = nullptr);
+	void _render_sky(RD::DrawListID p_list, float p_time, RID p_fb, PipelineCacheRD *p_pipeline, RID p_uniform_set, RID p_texture_set, const Projection &p_projection, const Basis &p_orientation, const Vector3 &p_position, float p_luminance_multiplier, float p_brightness_modifier, float p_border_size = 0.0, uint32_t p_water_features = 0, RID p_scene_uniform_set = RID(), const Color *p_flat_background = nullptr);
 
 public:
 	PhysicalSkyView physical_sky_view;
 	struct SkySceneState {
+		RID water_shafts, water_caustics;
 		struct UBO {
 			float combined_reprojection[RendererSceneRender::MAX_RENDER_VIEWS][16]; // 2 x 64 - 128
 			float view_inv_projections[RendererSceneRender::MAX_RENDER_VIEWS][16]; // 2 x 64 - 256
@@ -169,13 +173,17 @@ public:
 			float height_fog_capture_next_xform[12];
 			float height_fog_inv_projection[16];
 			float height_fog_view[4]; // orthographic, capture view, complete source, exposure
+			WaterViewMedium water_view;
 			float height_fog_capture[4]; // managed, shared blend, old complete, roughness layers
 			float height_fog_fallback[4];
-			float height_fog_radiance[4]; // border, reserved
+			float height_fog_radiance[4]; // border, reserved, viewport width/height
 			float physical_sky_view[4]; // active, ready, capture altitude km, reserved
 		};
 
+		static_assert(offsetof(UBO, height_fog) == 352);
+		static_assert(sizeof(UBO) == 1056);
 		UBO ubo;
+		uint32_t water_features(bool p_background) const;
 		RID physical_sky_view_texture;
 
 		uint32_t view_count = 1;
@@ -358,6 +366,7 @@ public:
 
 	uint32_t sky_ggx_samples_quality;
 	bool sky_use_octmap_array;
+	bool compiling_clear_color_sky = false;
 
 	Sky *dirty_sky_list = nullptr;
 	mutable RID_Owner<Sky, true> sky_owner;

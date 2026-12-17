@@ -936,7 +936,12 @@ Dictionary RendererEnvironmentStorage::environment_get_unified_lighting_state(RI
 	state[SNAME("world_rays")] = String::num_int64(settings.world_rays ? settings.world_rays : int(GLOBAL_GET("rendering/global_illumination/ange_unified/world_probe_ray_count")));
 	state[SNAME("world_refresh_frames")] = String::num_int64(settings.world_refresh_frames);
 	const char *tiers[] = { "low", "medium", "high" };
+	state[SNAME("water_budget_target_ms")] = settings.water_budget_target_ms;
+	state[SNAME("water_budget_frame_ms")] = settings.water_budget_frame_ms;
 	state[SNAME("screen_quality")] = tiers[settings.screen_quality];
+	state[SNAME("water_tier")] = settings.water_tier;
+	state[SNAME("water_ray_query")] = settings.water_ray_query;
+	state[SNAME("water_reflection_scale")] = settings.water_reflection_scale;
 	int distribution = settings.cascade_distribution;
 	if (distribution < 0) {
 		distribution = bool(GLOBAL_GET("rendering/lights_and_shadows/directional_shadow/ange_unified_near_first")) ? (bool(GLOBAL_GET("rendering/lights_and_shadows/directional_shadow/ange_unified_sdsm")) ? 2 : 1) : 0;
@@ -944,6 +949,20 @@ Dictionary RendererEnvironmentStorage::environment_get_unified_lighting_state(RI
 	const char *distributions[] = { "regular", "near_first", "sdsm" };
 	state[SNAME("cascade_distribution")] = distributions[distribution];
 	return state;
+}
+
+double RendererEnvironmentStorage::UnifiedLighting::default_water_budget_target_ms() {
+	// Mobile GPUs (High/Ultra targets at 720p+ internal resolution) need wider
+	// water-pass budgets than desktop 60 FPS (2.0 ms) so quality does not
+	// silently step down on healthy 25-60 FPS frames while severe overload
+	// (<20 FPS with >10 ms water) still throttles cleanly.
+	const bool is_mobile = OS::get_singleton() && OS::get_singleton()->has_feature("mobile");
+	return is_mobile ? 10.0 : 2.0;
+}
+
+double RendererEnvironmentStorage::UnifiedLighting::default_water_budget_frame_ms() {
+	const bool is_mobile = OS::get_singleton() && OS::get_singleton()->has_feature("mobile");
+	return is_mobile ? 50.0 : 16.67;
 }
 
 RendererEnvironmentStorage::UnifiedLighting RendererEnvironmentStorage::environment_get_unified_lighting(RID p_env) const {
@@ -1009,7 +1028,13 @@ void RendererEnvironmentStorage::environment_set_unified_lighting(RID p_env, con
 	if (p_options.has(SNAME("world_reflections"))) {
 		next.world_reflections = bool(p_options[SNAME("world_reflections")]);
 	}
+	next.water_budget_target_ms = p_options.get(SNAME("water_budget_target_ms"), next.water_budget_target_ms);
+	next.water_budget_frame_ms = p_options.get(SNAME("water_budget_frame_ms"), next.water_budget_frame_ms);
+	ERR_FAIL_COND(!(next.water_budget_target_ms > 0 && next.water_budget_frame_ms > 0));
 	next.screen_quality = CLAMP(int(p_options.get(SNAME("screen_quality"), 1)), 0, 2);
+	next.water_tier = CLAMP(int(p_options.get(SNAME("water_tier"), -1)), -1, 3);
+	next.water_ray_query = p_options.get(SNAME("water_ray_query"), true);
+	next.water_reflection_scale = CLAMP(float(p_options.get(SNAME("water_reflection_scale"), 0.5f)), 0.25f, 0.5f);
 	next.world_rays = int(p_options.get(SNAME("world_rays"), 0));
 	ERR_FAIL_COND(next.world_rays != 0 && next.world_rays != 32 && next.world_rays != 64);
 	next.world_refresh_frames = CLAMP(int(p_options.get(SNAME("world_refresh_frames"), 8)), 1, 64);
@@ -1024,6 +1049,9 @@ void RendererEnvironmentStorage::environment_set_unified_lighting(RID p_env, con
 			prev.contact_shadows != next.contact_shadows || prev.far_leaf_cutout != next.far_leaf_cutout ||
 			prev.capsule_shadows != next.capsule_shadows || prev.world_reflections != next.world_reflections ||
 			prev.screen_quality != next.screen_quality || prev.world_rays != next.world_rays ||
+			prev.water_tier != next.water_tier || prev.water_ray_query != next.water_ray_query ||
+			prev.water_reflection_scale != next.water_reflection_scale ||
+			prev.water_budget_frame_ms != next.water_budget_frame_ms || prev.water_budget_target_ms != next.water_budget_target_ms ||
 			prev.world_refresh_frames != next.world_refresh_frames || prev.cascade_distribution != next.cascade_distribution) {
 		if (prev.directional_shadows != next.directional_shadows || prev.cascade_distribution != next.cascade_distribution || prev.far_leaf_cutout != next.far_leaf_cutout) {
 			RendererUtilities::bump_shadow_mutation_epoch();

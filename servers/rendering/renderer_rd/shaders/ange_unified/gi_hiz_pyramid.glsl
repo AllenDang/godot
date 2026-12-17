@@ -4,6 +4,11 @@
 
 #VERSION_DEFINES
 
+#ifdef LINEAR_RADIANCE
+#undef EXPLICIT_FP16
+#undef RADIANCE_FORMAT
+#define RADIANCE_FORMAT rgba16f
+#endif
 #include "../half_inc.glsl"
 #include "gi_screen_common_inc.glsl"
 
@@ -31,8 +36,14 @@ shared float s_z[17 * 17];
 shared hvec3 s_col[17 * 17];
 #endif
 #endif
+#ifdef FUSED_GUIDE
+layout(set = 0, binding = 7, rg32ui) uniform writeonly uimage2D dst_guide;
+shared float s_d4[100];
+#endif
+layout(constant_id = 0) const bool FIRST_MIP = false;
 layout(push_constant, std430) uniform PyramidPush {
-	ivec4 level;
+	ivec2 dst_size;
+	ivec2 src_size;
 }
 pc;
 
@@ -47,7 +58,9 @@ hvec3 tone_compress_first(vec3 raw_rgb, float inv_exp, out half out_w) {
 	// Identity up to 8, continuous unit slope at the knee, asymptote 16.
 	float excess = max(luma - 8.0, 0.0);
 	float new_luma = min(luma, 8.0) + 8.0 * excess / (8.0 + excess);
+#ifndef LINEAR_RADIANCE
 	color *= new_luma / max(luma, 1e-8);
+#endif
 	out_w = half(1.0 / (1.0 + new_luma));
 	return hvec3(color);
 }
@@ -198,12 +211,44 @@ void reduce_mip0_pixel(ivec2 p, ivec2 size, ivec2 src_size, vec2 inv_src_size, v
 #endif
 }
 
+#ifdef FUSED_GUIDE
+float reduce_mip0_depth_only(ivec2 p, ivec2 size, ivec2 src_size, vec2 inv_src_size, bool first) {
+	ivec2 lo = 2 * p;
+	ivec2 hi = mix(lo + 2, src_size, equal(p + 1, size));
+	if (any(notEqual(size, max(src_size / 2, ivec2(1))))) {
+		lo = p * src_size / size;
+		hi = min(src_size, max((p + 1) * src_size / size, lo + 1));
+	}
+	float closest = first ? 0.0 : SKY_DEPTH;
+	if (all(equal(hi - lo, ivec2(2)))) {
+		vec2 uv = vec2(lo + 1) * inv_src_size;
+		vec4 depths = textureGather(src_depth, uv).wzxy;
+		closest = first ? max(max(depths.x, depths.y), max(depths.z, depths.w)) : min(min(depths.x, depths.y), min(depths.z, depths.w));
+	} else {
+		for (int y = lo.y; y < hi.y; y++) {
+			for (int x = lo.x; x < hi.x; x++) {
+				float z = texelFetch(src_depth, ivec2(x, y), 0).r;
+				closest = first ? max(closest, z) : min(closest, z);
+			}
+		}
+	}
+	if (first ? closest <= 1e-5 : closest >= SKY_DEPTH) {
+		return SKY_DEPTH;
+	}
+	if (first) {
+		return -(params.inv_proj[2][2] * closest + params.inv_proj[3][2]) /
+				(params.inv_proj[2][3] * closest + params.inv_proj[3][3]);
+	}
+	return closest;
+}
+#endif
+
 void main() {
-	ivec2 size = imageSize(dst_depth);
-	bool first = pc.level.x == 0;
+	ivec2 size = pc.dst_size;
+	bool first = FIRST_MIP;
 	ivec2 tex_src_size = textureSize(src_depth, 0);
 	vec2 inv_tex_src_size = 1.0 / vec2(tex_src_size);
-	ivec2 src_size = (first && pc.level.y > 0 && pc.level.z > 0) ? pc.level.yz : tex_src_size;
+	ivec2 src_size = pc.src_size;
 	vec2 inv_src_size = 1.0 / vec2(src_size);
 	bool zero_uv_off = all(equal(params.resolved_uv_offset, vec2(0.0)));
 	float inv_exp = 1.0;
@@ -214,7 +259,85 @@ void main() {
 	}
 #endif
 
-#if !defined(FUSED_2MIP)
+#if defined(FUSED_GUIDE)
+	ivec2 wg0 = ivec2(gl_WorkGroupID.xy) * 8;
+	ivec2 local = ivec2(gl_LocalInvocationID.xy);
+	ivec2 p = wg0 + local;
+	float z0 = SKY_DEPTH;
+	vec3 c0 = vec3(0.0);
+	if (all(lessThan(p, size))) {
+		reduce_mip0_pixel(p, size, src_size, inv_src_size, inv_tex_src_size, first, zero_uv_off, inv_exp, z0, c0);
+	}
+	int ci = (local.y + 1) * 10 + (local.x + 1);
+	s_d4[ci] = z0;
+
+	// Load the 36 perimeter halo depths using the first 36 lanes (depth-only, no dst writes).
+	uint lid = gl_LocalInvocationIndex;
+	if (lid < 36u) {
+		int hx, hy;
+		if (lid < 10u) {
+			hx = int(lid);
+			hy = 0;
+		} else if (lid < 20u) {
+			hx = int(lid - 10u);
+			hy = 9;
+		} else if (lid < 28u) {
+			hx = 0;
+			hy = int(lid - 19u);
+		} else {
+			hx = 9;
+			hy = int(lid - 27u);
+		}
+		ivec2 hp = clamp(wg0 + ivec2(hx - 1, hy - 1), ivec2(0), size - 1);
+		s_d4[hy * 10 + hx] = reduce_mip0_depth_only(hp, size, src_size, inv_tex_src_size, first);
+	}
+	barrier();
+
+	if (any(greaterThanEqual(p, size))) {
+		return;
+	}
+	if (z0 >= SKY_DEPTH) {
+		imageStore(dst_guide, p, uvec4(0u, floatBitsToUint(z0), 0u, 0u));
+		return;
+	}
+	ivec2 hi = size - 1;
+	float dl = (p.x > 0) ? s_d4[ci - 1] : z0;
+	float dr = (p.x < hi.x) ? s_d4[ci + 1] : z0;
+	float du = (p.y > 0) ? s_d4[ci - 10] : z0;
+	float dd = (p.y < hi.y) ? s_d4[ci + 10] : z0;
+
+	vec2 inv_size = 1.0 / vec2(size);
+	vec2 step_xy = params.uv_to_view_sb.xy * inv_size;
+	vec2 u = fma((vec2(p) + 0.5) * inv_size, params.uv_to_view_sb.xy, params.uv_to_view_sb.zw);
+	float p23 = params.proj[2][3];
+	float p33 = params.proj[3][3];
+	float cw = fma(-z0, p23, p33);
+	vec3 center = vec3(u * cw, -z0);
+
+	bool left = p.x > 0 && (p.x == hi.x || abs(dl - z0) < abs(dr - z0));
+	bool up = p.y > 0 && (p.y == hi.y || abs(du - z0) < abs(dd - z0));
+
+	float zx = left ? dl : dr;
+	float cwx = fma(-zx, p23, p33);
+	float ux = u.x + (left ? -step_xy.x : (p.x < hi.x ? step_xy.x : 0.0));
+	vec3 dx = vec3(ux * cwx, u.y * cwx, -zx) - center;
+
+	float zy = up ? du : dd;
+	float cwy = fma(-zy, p23, p33);
+	float uy = u.y + (up ? -step_xy.y : (p.y < hi.y ? step_xy.y : 0.0));
+	vec3 dy = vec3(u.x * cwy, uy * cwy, -zy) - center;
+
+	vec3 n = cross(left ? -dx : dx, up ? dy : -dy);
+	float len2 = dot(n, n);
+	vec3 res;
+	if (len2 > 1e-16) {
+		float facing = p23 == 0.0 ? n.z : -dot(n, center);
+		res = n * ((facing < 0.0 ? -1.0 : 1.0) * inversesqrt(len2));
+	} else {
+		res = p23 == 0.0 ? vec3(0.0, 0.0, 1.0) : normalize(-center);
+	}
+	imageStore(dst_guide, p, uvec4(pack_guide_normal(res), floatBitsToUint(z0), 0u, 0u));
+#elif !defined(FUSED_2MIP)
 	ivec2 p = ivec2(gl_GlobalInvocationID.xy);
 	if (any(greaterThanEqual(p, size))) {
 		return;
@@ -223,7 +346,7 @@ void main() {
 	hvec3 c0;
 	reduce_mip0_pixel(p, size, src_size, inv_src_size, inv_tex_src_size, first, zero_uv_off, inv_exp, z0, c0);
 #else
-	ivec2 size1 = imageSize(dst_depth_1);
+	ivec2 size1 = size / 2;
 	ivec2 wg0 = ivec2(gl_WorkGroupID.xy) * 16;
 	ivec2 local = ivec2(gl_LocalInvocationID.xy);
 	ivec2 p0 = wg0 + local;
@@ -301,6 +424,9 @@ void main() {
 			int idx = y * 17 + x;
 			if (s_z[idx] <= depth_limit1) {
 				hvec3 col = s_col[idx];
+#ifdef LINEAR_RADIANCE
+				if (first) col = min(col, vec3(65000.0));
+#endif
 				half w = half(1.0) / (half(1.0) + dot(col, luma_k1));
 				sum1 += col * w;
 				weight1 += w;

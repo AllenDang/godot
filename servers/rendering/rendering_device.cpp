@@ -269,7 +269,7 @@ Error RenderingDevice::_acceleration_structure_scratch_buffer_create(Acceleratio
 		ERR_FAIL_COND_V(!p_acceleration_structure->scratch_buffer, ERR_CANT_CREATE);
 
 		_THREAD_SAFE_LOCK_
-		buffer_memory += scratch_size;
+		buffer_memory += driver->buffer_get_allocation_size(p_acceleration_structure->scratch_buffer);
 		_THREAD_SAFE_UNLOCK_
 	}
 
@@ -518,7 +518,7 @@ Error RenderingDevice::tlas_build(RID p_tlas, Span<AccelerationStructureInstance
 		AccelerationStructure::InstanceBuffer instance_buffer;
 		instance_buffer.driver_id = instance_buffer_driver_id;
 		instance_buffer.frame_used = frames_drawn;
-		instance_buffer.used_size = 0;
+		instance_buffer.used_size = instance_buffer_used_size;
 		instance_buffer.data_ptr = data_ptr;
 
 		instance_buffer_index = tlas->instance_buffers.size();
@@ -543,7 +543,8 @@ Error RenderingDevice::tlas_build(RID p_tlas, Span<AccelerationStructureInstance
 		rdd_instance.flags = rd_instance.flags;
 
 		if (rd_instance.blas.is_valid()) {
-			ERR_FAIL_COND_V_MSG(!rd_instance.hit_sbt_range, ERR_INVALID_PARAMETER, "Instance " + itos(i) + " has an invalid hit shader binding table range.");
+			// Inline ray queries have no hit groups or shader binding table.
+			ERR_FAIL_COND_V_MSG(!rd_instance.hit_sbt_range && !has_feature(SUPPORTS_RAY_QUERY), ERR_INVALID_PARAMETER, "Instance " + itos(i) + " has an invalid hit shader binding table range.");
 
 			AccelerationStructure *blas = acceleration_structure_owner.get_or_null(rd_instance.blas);
 			ERR_FAIL_NULL_V(blas, ERR_INVALID_PARAMETER);
@@ -4272,8 +4273,13 @@ RID RenderingDevice::index_buffer_create(uint32_t p_index_count, IndexBufferForm
 	index_buffer.supports_restart_indices = p_use_restart_indices;
 	index_buffer.index_count = p_index_count;
 	uint32_t size_bytes = p_index_count * ((p_format == INDEX_BUFFER_FORMAT_UINT16) ? 2 : 4);
+	// BLAS validation also consumes max_index in release builds.
 #ifdef DEBUG_ENABLED
-	if (p_data.size()) {
+	const bool validate_indices = true;
+#else
+	const bool validate_indices = p_creation_bits.has_flag(BUFFER_CREATION_ACCELERATION_STRUCTURE_BUILD_INPUT_READ_ONLY_BIT);
+#endif
+	if (validate_indices && p_data.size()) {
 		index_buffer.max_index = 0;
 		ERR_FAIL_COND_V_MSG((uint32_t)p_data.size() != size_bytes, RID(),
 				"Default index buffer initializer array size (" + itos(p_data.size()) + ") does not match format required size (" + itos(size_bytes) + ").");
@@ -4298,9 +4304,6 @@ RID RenderingDevice::index_buffer_create(uint32_t p_index_count, IndexBufferForm
 	} else {
 		index_buffer.max_index = 0xFFFFFFFF;
 	}
-#else
-	index_buffer.max_index = 0xFFFFFFFF;
-#endif
 	index_buffer.size = size_bytes;
 	index_buffer.usage = (RDD::BUFFER_USAGE_TRANSFER_FROM_BIT | RDD::BUFFER_USAGE_TRANSFER_TO_BIT | RDD::BUFFER_USAGE_INDEX_BIT);
 	if (p_creation_bits.has_flag(BUFFER_CREATION_AS_STORAGE_BIT)) {
@@ -8389,6 +8392,16 @@ void RenderingDevice::draw_command_end_label() {
 	draw_graph.end_label();
 }
 
+void RenderingDevice::preserve_attachment_depth(RID p_texture) {
+	ERR_RENDER_THREAD_GUARD();
+
+	Texture *tex = texture_owner.get_or_null(p_texture);
+	if (!tex || !tex->draw_tracker) {
+		return;
+	}
+	draw_graph.preserve_attachment_depth(tex->draw_tracker);
+}
+
 String RenderingDevice::get_device_vendor_name() const {
 	return _get_device_vendor_name(device);
 }
@@ -9268,14 +9281,27 @@ void RenderingDevice::_free_rids(T &p_owner, const char *p_type) {
 }
 
 void RenderingDevice::capture_timestamp(const String &p_name) {
+	_capture_timestamp(p_name, false);
+}
+
+void RenderingDevice::capture_draw_timestamp(const String &p_name) {
+	_capture_timestamp(p_name, true);
+}
+
+void RenderingDevice::_capture_timestamp(const String &p_name, bool p_draw_boundary) {
 	ERR_RENDER_THREAD_GUARD();
 
-	ERR_FAIL_COND_MSG(draw_list.active && draw_list.state.draw_count > 0, "Capturing timestamps during draw list creation is not allowed. Offending timestamp was: " + p_name);
+	ERR_FAIL_COND(p_draw_boundary && (!draw_list.active || !driver->get_capabilities().draw_timestamps));
+	ERR_FAIL_COND_MSG(!p_draw_boundary && draw_list.active && draw_list.state.draw_count > 0, "Capturing timestamps during draw list creation is not allowed. Offending timestamp was: " + p_name);
 	ERR_FAIL_COND_MSG(compute_list.active && compute_list.state.dispatch_count > 0, "Capturing timestamps during compute list creation is not allowed. Offending timestamp was: " + p_name);
 	ERR_FAIL_COND_MSG(raytracing_list.active && raytracing_list.state.trace_count > 0, "Capturing timestamps during raytracing list creation is not allowed. Offending timestamp was: " + p_name);
 	ERR_FAIL_COND_MSG(frames[frame].timestamp_count >= max_timestamp_query_elements, vformat("Tried capturing more timestamps than the configured maximum (%d). You can increase this limit in the project settings under 'Debug/Settings' called 'Max Timestamp Query Elements'.", max_timestamp_query_elements));
 
-	draw_graph.add_capture_timestamp(frames[frame].timestamp_pool, frames[frame].timestamp_count);
+	if (p_draw_boundary) {
+		draw_graph.add_draw_list_timestamp(frames[frame].timestamp_pool, frames[frame].timestamp_count);
+	} else {
+		draw_graph.add_capture_timestamp(frames[frame].timestamp_pool, frames[frame].timestamp_count);
+	}
 
 	frames[frame].timestamp_names[frames[frame].timestamp_count] = p_name;
 	frames[frame].timestamp_cpu_values[frames[frame].timestamp_count] = OS::get_singleton()->get_ticks_usec();

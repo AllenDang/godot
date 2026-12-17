@@ -38,8 +38,79 @@
 
 using namespace RendererSceneRenderImplementation;
 
+bool SceneShaderAngeUnified::ShaderData::collect_static_shadow_inputs(const ShaderCompiler::GeneratedCode &p_code) {
+	if (uses_shared_shadow_material() || uses_camera_dependent_vertex() || uses_vertex_time || uses_point_size ||
+			uses_particle_trails || uses_screen_texture || uses_depth_texture || uses_normal_texture || single_layer_water ||
+			uses_water_linear_depth || uses_custom_light || uses_shadow_to_opacity || stencil_enabled || writes_depth ||
+			uses_alpha_clip || uses_alpha_antialiasing || uses_depth_prepass_alpha || wireframe || p_code.uses_global_textures) {
+		return false;
+	}
+	for (const auto &uniform : uniforms) {
+		if (uniform.value.scope != ShaderLanguage::ShaderNode::Uniform::SCOPE_LOCAL) {
+			return false;
+		}
+	}
+
+	// Whole-material flags include the color pass. Inspect the compiler's comment-free
+	// output, keeping every helper and both sides of any unrecognized condition.
+	// Only an exact braced negative shadow test is dead in SHADOW_PASS.
+	const String guard = "if (!IN_SHADOW_PASS)\n";
+	String body = p_code.stage_globals[ShaderCompiler::STAGE_VERTEX] + p_code.stage_globals[ShaderCompiler::STAGE_FRAGMENT];
+	for (const auto &stage : p_code.code) {
+		const String &src = stage.value;
+		int start = 0;
+		for (int pos = src.find(guard); pos >= 0; pos = src.find(guard, start)) {
+			body += src.substr(start, pos - start);
+			start = pos + guard.length();
+			while (start < src.length() && src[start] == '\t') {
+				++start;
+			}
+			if (start == src.length() || src[start] != '{') {
+				return false;
+			}
+			int depth = 1;
+			++start;
+			while (start < src.length() && depth != 0) {
+				depth += (src[start] == '{') - (src[start] == '}');
+				++start;
+			}
+			if (depth != 0) {
+				return false;
+			}
+		}
+		body += src.substr(start);
+	}
+	// These are the spatial builtin expansions registered in init(), including
+	// TIME and EXPOSURE (scene_data_block), camera, screen and engine samplers.
+	for (const char *input : { "scene_data", "view_matrix", "projection_matrix", "modelview", "read_viewport_size",
+				 "view_highp", "eye_offset", "ViewIndex", "OUTPUT_IS_MULTIVIEW", "gl_Frag", "gl_FrontFacing", "screen_uv", "INSTANCE_INDEX",
+				 "VERTEX_INDEX", "instance_custom", "water_", "ange_unified", "global_shader_uniforms" }) {
+		if (body.contains(input)) {
+			return false;
+		}
+	}
+	for (int i = 0; i < texture_uniforms.size(); ++i) {
+		const auto &texture = texture_uniforms[i];
+		// The compiler emits one declaration per stage. Check the emitted name
+		// before excluding any color-only binding, including sampler arguments.
+		const String name = "m_" + String(texture.name);
+		const String declaration = " " + name + ";";
+		if (texture.array_size || name.contains("__") || !p_code.stage_globals[ShaderCompiler::STAGE_VERTEX].contains(declaration) ||
+				!p_code.stage_globals[ShaderCompiler::STAGE_FRAGMENT].contains(declaration)) {
+			return false;
+		}
+		if (body.count(name) > 2) {
+			shadow_texture_indices.push_back(i);
+		}
+	}
+	return true;
+}
+
 void SceneShaderAngeUnified::ShaderData::set_code(const String &p_code) {
 	code = p_code;
+	++code_revision; // version_set_code can retain the same version RID.
+	static_shadow = false;
+	shadow_texture_indices.clear();
 	ubo_size = 0;
 	uniforms.clear();
 	_clear_vertex_input_mask_cache();
@@ -71,6 +142,11 @@ void SceneShaderAngeUnified::ShaderData::set_code(const String &p_code) {
 	uses_bent_normal_map = false;
 	wireframe = false;
 
+	single_layer_water = false;
+	water_bounded_lights = false;
+	can_cull_water_lights = false;
+	water_early_z = false;
+	uses_water_linear_depth = false;
 	unshaded = false;
 	uses_vertex = false;
 	uses_sss = false;
@@ -129,6 +205,8 @@ void SceneShaderAngeUnified::ShaderData::set_code(const String &p_code) {
 	actions.render_mode_flags["fog_disabled"] = &uses_inline_fog;
 	actions.write_flag_pointers["DEPTH"] = &writes_depth;
 	actions.write_flag_pointers["POSITION"] = &uses_override_position;
+	actions.render_mode_flags["single_layer_water"] = &single_layer_water;
+	actions.render_mode_flags["water_bounded_lights"] = &water_bounded_lights;
 	actions.render_mode_flags["unshaded"] = &unshaded;
 	actions.render_mode_flags["wireframe"] = &wireframe;
 	actions.render_mode_flags["particle_trails"] = &uses_particle_trails;
@@ -139,6 +217,7 @@ void SceneShaderAngeUnified::ShaderData::set_code(const String &p_code) {
 	actions.render_mode_flags["debug_shadow_splits"] = &uses_toon_or_vertex_shading;
 	actions.render_mode_flags["shadow_to_opacity"] = &uses_shadow_to_opacity;
 
+	actions.usage_flag_pointers["WATER_LINEAR_DEPTH"] = &uses_water_linear_depth;
 	actions.usage_flag_pointers["ALPHA"] = &uses_alpha;
 	actions.usage_flag_pointers["ALPHA_SCISSOR_THRESHOLD"] = &uses_alpha_clip;
 	actions.usage_flag_pointers["ALPHA_HASH_SCALE"] = &uses_alpha_clip;
@@ -239,6 +318,11 @@ void SceneShaderAngeUnified::ShaderData::set_code(const String &p_code) {
 	uses_depth_texture = gen_code.uses_depth_texture;
 	uses_normal_texture = gen_code.uses_normal_roughness_texture;
 	uses_custom_light = gen_code.code.has("light") && !gen_code.code["light"].is_empty();
+	// Custom light() can ignore attenuation and camera-dependent vertex shaders
+	// can move past source bounds unless the shader explicitly opts in with
+	// water_bounded_lights (ATTENUATION-bounded light() + conservative instance AABB).
+	can_cull_water_lights = single_layer_water && (water_bounded_lights || !uses_custom_light) && !uses_toon_or_vertex_shading && !uses_shadow_to_opacity &&
+			(water_bounded_lights || !uses_camera_dependent_vertex()) && !uses_point_size && !gen_code.defines.has("#define LIGHT_VERTEX_USED\n");
 
 	uses_normal |= uses_normal_map | uses_bent_normal_map | uses_anisotropy;
 	uses_tangent |= uses_normal_map | uses_bent_normal_map | uses_anisotropy;
@@ -266,6 +350,13 @@ void SceneShaderAngeUnified::ShaderData::set_code(const String &p_code) {
 	if (writes_depth) {
 		gen_code.defines.push_back("\n#define FRAGMENT_DEPTH_USED\n");
 	}
+	// PREMUL_ALPHA_FACTOR can discard dry edges even in a shader without a user discard.
+	water_early_z = single_layer_water && !unshaded && depth_test == DEPTH_TEST_ENABLED && !stencil_enabled &&
+			!uses_discard && !writes_depth && !is_cutout_or_a2c() && !uses_alpha_antialiasing &&
+			!uses_depth_prepass_alpha && !gen_code.defines.has("#define PREMUL_ALPHA_USED\n");
+	if (water_early_z) {
+		gen_code.defines.push_back("\n#define WATER_EARLY_Z_ELIGIBLE\n");
+	}
 
 	SceneShaderAngeUnified::singleton->shader.version_set_code(version, gen_code.code, gen_code.uniforms, gen_code.stage_globals[ShaderCompiler::STAGE_VERTEX], gen_code.stage_globals[ShaderCompiler::STAGE_FRAGMENT], gen_code.defines);
 
@@ -280,6 +371,7 @@ void SceneShaderAngeUnified::ShaderData::set_code(const String &p_code) {
 	}
 
 	uses_blend_alpha = blend_mode_uses_blend_alpha(BlendMode(blend_mode));
+	static_shadow = collect_static_shadow_inputs(gen_code);
 }
 
 bool SceneShaderAngeUnified::ShaderData::is_animated() const {
@@ -287,6 +379,9 @@ bool SceneShaderAngeUnified::ShaderData::is_animated() const {
 }
 
 bool SceneShaderAngeUnified::ShaderData::casts_shadows() const {
+	if (version.is_null()) {
+		return true; // Failed shaders use the default opaque surface.
+	}
 	bool has_read_screen_alpha = uses_screen_texture || uses_depth_texture || uses_normal_texture;
 	bool has_base_alpha = (uses_alpha && !is_cutout_or_a2c()) || has_read_screen_alpha;
 	bool has_alpha = has_base_alpha || uses_blend_alpha;
@@ -380,12 +475,28 @@ void SceneShaderAngeUnified::ShaderData::_create_pipeline(PipelineKey p_pipeline
 	RD::PipelineColorBlendState blend_state;
 	const bool is_gbuffer_pass = (p_pipeline_key.version == SHADER_VERSION_GBUFFER_PASS || p_pipeline_key.version == SHADER_VERSION_GBUFFER_PASS_MULTIVIEW || p_pipeline_key.version == SHADER_VERSION_GBUFFER_DEFER_FOG || p_pipeline_key.version == SHADER_VERSION_GBUFFER_DEFER_FOG_MULTIVIEW);
 	const bool is_rsm_pass = (p_pipeline_key.version == SHADER_VERSION_RSM_PASS);
+	const bool is_color_pass = p_pipeline_key.version == SHADER_VERSION_WATER_SUBPASS || p_pipeline_key.version == SHADER_VERSION_LIGHTMAP_WATER_SUBPASS ||
+			p_pipeline_key.version == SHADER_VERSION_COLOR_PASS || p_pipeline_key.version == SHADER_VERSION_COLOR_PASS_MULTIVIEW ||
+			p_pipeline_key.version == SHADER_VERSION_LIGHTMAP_COLOR_PASS || p_pipeline_key.version == SHADER_VERSION_LIGHTMAP_COLOR_PASS_MULTIVIEW ||
+			p_pipeline_key.version == SHADER_VERSION_WATER_EARLY_Z || p_pipeline_key.version == SHADER_VERSION_LIGHTMAP_WATER_EARLY_Z ||
+			p_pipeline_key.version == SHADER_VERSION_WATER_SUBPASS_EARLY_Z || p_pipeline_key.version == SHADER_VERSION_LIGHTMAP_WATER_SUBPASS_EARLY_Z;
 
-	const bool is_reactive_pass = (p_pipeline_key.version >= SHADER_VERSION_REACTIVE && p_pipeline_key.version <= SHADER_VERSION_REACTIVE_LIGHTMAP_MULTIVIEW);
+	const bool is_reactive_pass = (p_pipeline_key.version >= SHADER_VERSION_REACTIVE && p_pipeline_key.version <= SHADER_VERSION_REACTIVE_LIGHTMAP_MULTIVIEW) ||
+			p_pipeline_key.version >= SHADER_VERSION_WATER_UNDERSIDE_REACTIVE;
 	const bool is_reactive_opaque_pass = (p_pipeline_key.version == SHADER_VERSION_REACTIVE_OPAQUE || p_pipeline_key.version == SHADER_VERSION_REACTIVE_OPAQUE_MULTIVIEW);
 	const bool is_sep_trans_pass = (p_pipeline_key.version >= SHADER_VERSION_SEPARATE_TRANSLUCENCY && p_pipeline_key.version <= SHADER_VERSION_SEPARATE_TRANSLUCENCY_LIGHTMAP_MULTIVIEW);
 
-	if (is_gbuffer_pass) {
+	if (p_pipeline_key.version == SHADER_VERSION_WATER_PREPASS || p_pipeline_key.version == SHADER_VERSION_WATER_PREPASS_INDIRECT) {
+		blend_state = RD::PipelineColorBlendState::create_disabled(2);
+		depth_stencil_state.enable_depth_test = true;
+		depth_stencil_state.enable_depth_write = true;
+		depth_stencil_state.depth_compare_operator = RD::COMPARE_OP_GREATER_OR_EQUAL;
+	} else if (p_pipeline_key.version == SHADER_VERSION_WATER_UNDERSIDE || p_pipeline_key.version == SHADER_VERSION_WATER_UNDERSIDE_SUBPASS || p_pipeline_key.version == SHADER_VERSION_WATER_UNDERSIDE_REACTIVE) {
+		blend_state = blend_state_blend;
+		depth_stencil_state.enable_depth_test = true;
+		depth_stencil_state.enable_depth_write = p_pipeline_key.water_depth_write;
+		depth_stencil_state.depth_compare_operator = RD::COMPARE_OP_GREATER_OR_EQUAL;
+	} else if (is_gbuffer_pass) {
 		blend_state = RD::PipelineColorBlendState::create_disabled(SceneShaderAngeUnified::use_hw_depth_input() ? 4 : 5);
 	} else if (p_pipeline_key.version == SHADER_VERSION_COLOR_FOG_MASK || p_pipeline_key.version == SHADER_VERSION_LIGHTMAP_FOG_MASK || p_pipeline_key.version == SHADER_VERSION_COLOR_FOG_MASK_MULTIVIEW || p_pipeline_key.version == SHADER_VERSION_LIGHTMAP_FOG_MASK_MULTIVIEW) {
 		blend_state = RD::PipelineColorBlendState::create_disabled(2);
@@ -453,10 +564,10 @@ void SceneShaderAngeUnified::ShaderData::_create_pipeline(PipelineKey p_pipeline
 			}
 		}
 
-		if (is_reactive_pass || p_pipeline_key.version == SHADER_VERSION_COLOR_PASS || p_pipeline_key.version == SHADER_VERSION_COLOR_PASS_MULTIVIEW || p_pipeline_key.version == SHADER_VERSION_LIGHTMAP_COLOR_PASS || p_pipeline_key.version == SHADER_VERSION_LIGHTMAP_COLOR_PASS_MULTIVIEW) {
+		if (is_color_pass || is_reactive_pass) {
 			if (uses_alpha_pass()) {
 				blend_state = blend_state_blend;
-				depth_stencil_state.enable_depth_write = writes_color_depth();
+				depth_stencil_state.enable_depth_write = single_layer_water ? p_pipeline_key.water_depth_write : writes_color_depth();
 			} else {
 				blend_state = blend_state_opaque;
 			}
@@ -467,11 +578,11 @@ void SceneShaderAngeUnified::ShaderData::_create_pipeline(PipelineKey p_pipeline
 			blend_state = RD::PipelineColorBlendState::create_disabled(5);
 		}
 	} else {
-		if (is_reactive_pass || p_pipeline_key.version == SHADER_VERSION_COLOR_PASS || p_pipeline_key.version == SHADER_VERSION_COLOR_PASS_MULTIVIEW || p_pipeline_key.version == SHADER_VERSION_LIGHTMAP_COLOR_PASS || p_pipeline_key.version == SHADER_VERSION_LIGHTMAP_COLOR_PASS_MULTIVIEW || p_pipeline_key.version == SHADER_VERSION_MOTION_VECTORS || p_pipeline_key.version == SHADER_VERSION_MOTION_VECTORS_MULTIVIEW) {
+		if (is_color_pass || is_reactive_pass) {
 			blend_state = blend_state_opaque;
-			if (p_pipeline_key.version == SHADER_VERSION_MOTION_VECTORS || p_pipeline_key.version == SHADER_VERSION_MOTION_VECTORS_MULTIVIEW) {
-				depth_stencil_state.enable_depth_write = false;
-			}
+		} else if (p_pipeline_key.version == SHADER_VERSION_MOTION_VECTORS || p_pipeline_key.version == SHADER_VERSION_MOTION_VECTORS_MULTIVIEW) {
+			blend_state = blend_state_opaque;
+			depth_stencil_state.enable_depth_write = false;
 		} else if (p_pipeline_key.version == SHADER_VERSION_DEPTH_PASS_WITH_MATERIAL) {
 			blend_state = RD::PipelineColorBlendState::create_disabled(5);
 		}
@@ -510,6 +621,14 @@ void SceneShaderAngeUnified::ShaderData::_create_pipeline(PipelineKey p_pipeline
 	sc.bool_value = emulate_point_size_flag;
 	sc.type = RD::PIPELINE_SPECIALIZATION_CONSTANT_TYPE_BOOL;
 	specialization_constants.push_back(sc);
+
+	if (!p_pipeline_key.ubershader) {
+		sc = {};
+		sc.constant_id = 4;
+		sc.int_value = p_pipeline_key.forward_features;
+		sc.type = RD::PIPELINE_SPECIALIZATION_CONSTANT_TYPE_INT;
+		specialization_constants.push_back(sc);
+	}
 
 	RID shader_rid = get_shader_variant(p_pipeline_key.version, p_pipeline_key.ubershader);
 	ERR_FAIL_COND(shader_rid.is_null());
@@ -596,7 +715,58 @@ void SceneShaderAngeUnified::MaterialData::set_next_pass(RID p_pass) {
 	next_pass = p_pass;
 }
 
+bool SceneShaderAngeUnified::MaterialData::has_static_shadow_inputs() const {
+	if (!shader_data->static_shadow || shadow_textures.size() != shader_data->shadow_texture_indices.size() ||
+			(!shadow_textures.is_empty() && shadow_texture_code_revision != shader_data->code_revision)) {
+		return false;
+	}
+	RD *rd = RD::get_singleton();
+	if ((shader_data->ubo_size || !shader_data->texture_uniforms.is_empty()) && !rd->uniform_set_is_valid(uniform_set)) {
+		return false;
+	}
+	// RD starts image uploads without a tracker and permanently installs one
+	// before the first write (even an in-place update through a shared view).
+	// Recheck on every candidate, since such writes need not dirty a material.
+	for (RID id : shadow_textures) {
+		const RD::Texture *tex = rd->texture_owner.get_or_null(id);
+		if (!tex || !tex->has_initial_data || tex->owner.is_valid() || tex->draw_tracker) {
+			return false;
+		}
+	}
+	return true;
+}
+
 bool SceneShaderAngeUnified::MaterialData::update_parameters(const HashMap<StringName, Variant> &p_parameters, bool p_uniform_dirty, bool p_textures_dirty) {
+	if (p_uniform_dirty || p_textures_dirty) {
+		++param_revision;
+	}
+	// Mirror only the scalar local bindings that update_textures will resolve.
+	// A uniform-only edit does not rebind textures, even after a proxy changes.
+	if (p_textures_dirty) {
+		shadow_texture_code_revision = shader_data->code_revision;
+		shadow_textures.clear();
+		if (shader_data->static_shadow) {
+			for (uint32_t index : shader_data->shadow_texture_indices) {
+				const auto &texture = shader_data->texture_uniforms[index];
+				const Variant *value = p_parameters.getptr(texture.name);
+				if ((value && value->get_type() != Variant::RID) || (!value && shader_data->default_texture_params.has(texture.name))) {
+					break;
+				}
+				const RID id = value ? RID(*value) : RID();
+				if (id.is_valid()) {
+					shadow_textures.push_back(RendererRD::TextureStorage::get_singleton()->texture_get_rd_texture(id, texture.use_color));
+				} else {
+					shadow_textures.push_back(get_default_texture_id(texture.type, texture.hint));
+				}
+			}
+		}
+	}
+	const Variant *lake = p_parameters.getptr(SNAME("lake_ppr_enabled"));
+	lake_ppr = shader_data->single_layer_water && (lake ? bool(*lake) : bool(shader_data->get_default_parameter(SNAME("lake_ppr_enabled"))));
+	if (lake_ppr) {
+		const Variant *layers = p_parameters.getptr(SNAME("lake_ppr_layers"));
+		lake_layers = layers ? uint32_t(int64_t(*layers)) : UINT32_MAX;
+	}
 	if (shader_data->version.is_valid()) {
 		RID base_shader = SceneShaderAngeUnified::singleton->shader.version_get_shader(shader_data->version, (SceneShaderAngeUnified::singleton->use_fp16 ? SHADER_VERSION_MAX * 2 : 0));
 		MutexLock lock(SceneShaderAngeUnified::singleton_mutex);
@@ -641,6 +811,16 @@ void SceneShaderAngeUnified::init(const String p_defines) {
 	}
 
 	{
+		auto *rd = RD::get_singleton();
+		const String prepass = "\n#define MODE_WATER_PREPASS\n";
+		String indirect_prepass = prepass;
+		if (rd->get_device_capabilities().fragment_stores_and_atomics) {
+			indirect_prepass += "#define WATER_INDIRECT\n";
+			if ((rd->limit_get(RD::LIMIT_SUBGROUP_IN_SHADERS) & RD::SHADER_STAGE_FRAGMENT_BIT) &&
+					(rd->limit_get(RD::LIMIT_SUBGROUP_OPERATIONS) & RD::SUBGROUP_BASIC_BIT)) {
+				indirect_prepass += "#define WATER_SUBGROUP_ELECT\n";
+			}
+		}
 		Vector<ShaderRD::VariantDefine> shader_versions;
 		for (uint32_t fp16 = 0; fp16 < 2; fp16++) {
 			for (uint32_t ubershader = 0; ubershader < 2; ubershader++) {
@@ -690,6 +870,22 @@ void SceneShaderAngeUnified::init(const String p_defines) {
 				shader_versions.push_back(ShaderRD::VariantDefine(shader_group, base_define + "\n#define SEPARATE_TRANSLUCENCY\n#define USE_LIGHTMAP\n", default_enabled));
 				shader_versions.push_back(ShaderRD::VariantDefine(shader_group_multiview, base_define + "\n#define SEPARATE_TRANSLUCENCY\n#define USE_MULTIVIEW\n", false));
 				shader_versions.push_back(ShaderRD::VariantDefine(shader_group_multiview, base_define + "\n#define SEPARATE_TRANSLUCENCY\n#define USE_LIGHTMAP\n#define USE_MULTIVIEW\n", false));
+				const int water_group = fp16 ? SHADER_GROUP_WATER_FP16 : SHADER_GROUP_WATER_FP32;
+				shader_versions.push_back(ShaderRD::VariantDefine(water_group, base_define + "\n#define MODE_WATER_SUBPASS\n", false));
+				shader_versions.push_back(ShaderRD::VariantDefine(water_group, base_define + "\n#define MODE_WATER_SUBPASS\n#define USE_LIGHTMAP\n", false));
+				shader_versions.push_back(ShaderRD::VariantDefine(water_group, base_define + prepass, false));
+				shader_versions.push_back(ShaderRD::VariantDefine(water_group, base_define + indirect_prepass, false));
+				shader_versions.push_back(ShaderRD::VariantDefine(water_group, base_define + "\n#define MODE_WATER_UNDERSIDE\n", false));
+				shader_versions.push_back(ShaderRD::VariantDefine(water_group, base_define + "\n#define MODE_WATER_UNDERSIDE\n#define MODE_WATER_SUBPASS\n", false));
+				const int early_group = fp16 ? SHADER_GROUP_WATER_EARLY_Z_FP16 : SHADER_GROUP_WATER_EARLY_Z_FP32;
+				const String early_water = base_define + "\n#define MODE_WATER_EARLY_Z\n";
+				shader_versions.push_back(ShaderRD::VariantDefine(early_group, early_water, false));
+				shader_versions.push_back(ShaderRD::VariantDefine(early_group, early_water + "#define USE_LIGHTMAP\n", false));
+				shader_versions.push_back(ShaderRD::VariantDefine(early_group, early_water + "#define MODE_WATER_SUBPASS\n", false));
+				shader_versions.push_back(ShaderRD::VariantDefine(early_group, early_water + "#define MODE_WATER_SUBPASS\n#define USE_LIGHTMAP\n", false));
+				shader_versions.push_back(ShaderRD::VariantDefine(water_group, base_define + "\n#define MODE_WATER_UNDERSIDE\n#define WRITE_REACTIVE\n", false));
+				shader_versions.push_back(ShaderRD::VariantDefine(early_group, early_water + "#define WRITE_REACTIVE\n", false));
+				shader_versions.push_back(ShaderRD::VariantDefine(early_group, early_water + "#define USE_LIGHTMAP\n#define WRITE_REACTIVE\n", false));
 			}
 		}
 
@@ -744,6 +940,27 @@ void SceneShaderAngeUnified::init(const String p_defines) {
 		actions.renames["ALPHA_ANTIALIASING_EDGE"] = "alpha_antialiasing_edge_highp";
 		actions.renames["ALPHA_TEXTURE_COORDINATE"] = "alpha_texture_coordinate";
 
+		actions.renames["WATER_HIT"] = "water_hit";
+		actions.renames["WATER_RECEIVER_HEIGHT"] = "(water_receiver_surface_y(ange_inv_view_point(water_hit.xyz).xz))";
+		actions.custom_samplers["WATER_ABSORPTION_LUT"] = "SAMPLER_LINEAR_CLAMP";
+		actions.renames["WATER_ABSORPTION_LUT"] = "water_absorption_lut";
+		actions.custom_samplers["WATER_DETAIL_ATLAS"] = "SAMPLER_LINEAR_WITH_MIPMAPS_REPEAT";
+		actions.renames["WATER_DETAIL_ATLAS"] = "water_detail_atlas";
+		actions.custom_samplers["WATER_LINEAR_DEPTH"] = "SAMPLER_LINEAR_CLAMP";
+		actions.renames["WATER_LINEAR_DEPTH"] = "water_hiz";
+		actions.custom_samplers["WATER_RAIN_FLIPBOOK"] = "SAMPLER_LINEAR_CLAMP";
+		actions.renames["WATER_RAIN_FLIPBOOK"] = "water_rain_flipbook";
+		actions.custom_samplers["WATER_BREAKER_LUT"] = "SAMPLER_LINEAR_CLAMP";
+		actions.renames["WATER_BREAKER_LUT"] = "water_breaker_lut";
+		actions.renames["WATER_TIER_FLAGS"] = "ange_water_tier_flags()";
+		actions.renames["WATER_PREPASS"] = "water_prepass";
+		actions.custom_samplers["WATER_CAUSTICS_MAP"] = "SAMPLER_LINEAR_WITH_MIPMAPS_REPEAT";
+		actions.renames["WATER_CAUSTICS_MAP"] = "water_caustics_map";
+		actions.renames["WATER_CAUSTIC_PARAMS"] = "ange_unified.water_caustic_params";
+		actions.renames["WATER_SUN_XZ"] = "ange_unified.water_ray_controls.zw";
+		actions.renames["WATER_BUDGET"] = "ange_unified.water_budget";
+		actions.renames["WATER_TRANSMISSION"] = "water_transmission_highp";
+		actions.renames["WATER_SCATTERING"] = "water_scattering_highp";
 		actions.renames["TIME"] = "scene_time";
 		actions.renames["EXPOSURE"] = "(1.0 / scene_data_block.data.emissive_exposure_normalization)";
 		actions.renames["PI"] = String::num(Math::PI);
@@ -909,6 +1126,7 @@ void SceneShaderAngeUnified::init(const String p_defines) {
 		}
 
 		actions.render_mode_defines["debug_shadow_splits"] = "#define DEBUG_DRAW_PSSM_SPLITS\n";
+		actions.render_mode_defines["single_layer_water"] = "#define SINGLE_LAYER_WATER\n";
 		actions.render_mode_defines["fog_disabled"] = "#define FOG_DISABLED\n";
 		actions.render_mode_defines["specular_occlusion_disabled"] = "#define SPECULAR_OCCLUSION_DISABLED\n";
 

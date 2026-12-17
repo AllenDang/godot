@@ -2,8 +2,8 @@
 // Layer, derivative LOD and border semantics remain identical to native sampling.
 vec4 sample_sky_radiance(vec3 direction, float layer, float lod) {
 	vec2 border = vec2(scene_data_block.data.radiance_border_size, 1.0 - 2.0 * scene_data_block.data.radiance_border_size);
-#ifdef ANGE_TILE_LIGHTING_PASS
-	if ((tile_view_features & TILE_SKY_CAPTURE_BLEND) == 0u) {
+#if defined(ANGE_TILE_LIGHTING_PASS) || defined(ANGE_FORWARD_VIEW_FEATURES)
+	if (!ange_sky_capture_blend_enabled()) {
 		vec2 old_uv = vec3_to_oct_with_border(direction, border);
 #ifdef USE_RADIANCE_OCTMAP_ARRAY
 		return textureLod(sampler2DArray(radiance_octmap, DEFAULT_SAMPLER_LINEAR_WITH_MIPMAPS_CLAMP), vec3(old_uv, layer), lod);
@@ -37,6 +37,42 @@ vec4 sample_sky_radiance(vec3 direction, float layer, float lod) {
 	}
 	return vec4(result, 1.0);
 }
+
+#ifdef USE_RADIANCE_OCTMAP_ARRAY
+// Sample two adjacent roughness layers using a single octahedral projection & capture orientation transform.
+vec3 sample_sky_radiance_pair(vec3 direction, float layer_a, float layer_b, float blend, float lod) {
+	vec2 border = vec2(scene_data_block.data.radiance_border_size, 1.0 - 2.0 * scene_data_block.data.radiance_border_size);
+#if defined(ANGE_TILE_LIGHTING_PASS) || defined(ANGE_FORWARD_VIEW_FEATURES)
+	if (!ange_sky_capture_blend_enabled()) {
+		vec2 old_uv = vec3_to_oct_with_border(direction, border);
+		vec3 sa = textureLod(sampler2DArray(radiance_octmap, DEFAULT_SAMPLER_LINEAR_WITH_MIPMAPS_CLAMP), vec3(old_uv, layer_a), lod).rgb;
+		if (blend <= 0.0) {
+			return sa;
+		}
+		vec3 sb = textureLod(sampler2DArray(radiance_octmap, DEFAULT_SAMPLER_LINEAR_WITH_MIPMAPS_CLAMP), vec3(old_uv, layer_b), lod).rgb;
+		return mix(sa, sb, blend);
+	}
+#endif
+	uint fogged_maps = uint(scene_data_block.data.sky_capture_data.w);
+	vec3 old_direction = (fogged_maps & 1u) != 0u ? scene_data_block.data.sky_capture_old_xform * direction : direction;
+	vec2 old_uv = vec3_to_oct_with_border(old_direction, border);
+	vec3 old_a = textureLod(sampler2DArray(radiance_octmap, DEFAULT_SAMPLER_LINEAR_WITH_MIPMAPS_CLAMP), vec3(old_uv, layer_a), lod).rgb;
+	vec3 old_s = (blend > 0.0) ? mix(old_a, textureLod(sampler2DArray(radiance_octmap, DEFAULT_SAMPLER_LINEAR_WITH_MIPMAPS_CLAMP), vec3(old_uv, layer_b), lod).rgb, blend) : old_a;
+	if (scene_data_block.data.sky_capture_data.x == 0.0) {
+		return old_s;
+	}
+	vec3 old_rgb = scene_data_block.data.sky_capture_data.z > 0.0 ? old_s : scene_data_block.data.sky_capture_fallback.rgb;
+	vec3 result = old_rgb;
+	if (scene_data_block.data.sky_capture_data.y > 0.0) {
+		vec3 next_direction = (fogged_maps & 2u) != 0u ? scene_data_block.data.sky_capture_next_xform * direction : direction;
+		vec2 next_uv = vec3_to_oct_with_border(next_direction, border);
+		vec3 next_a = textureLod(sampler2DArray(radiance_octmap_next, DEFAULT_SAMPLER_LINEAR_WITH_MIPMAPS_CLAMP), vec3(next_uv, layer_a), lod).rgb;
+		vec3 next_rgb = (blend > 0.0) ? mix(next_a, textureLod(sampler2DArray(radiance_octmap_next, DEFAULT_SAMPLER_LINEAR_WITH_MIPMAPS_CLAMP), vec3(next_uv, layer_b), lod).rgb, blend) : next_a;
+		result = mix(old_rgb, next_rgb, scene_data_block.data.sky_capture_data.y);
+	}
+	return result;
+}
+#endif
 
 #ifndef SKY_RADIANCE_SAMPLE_ONLY
 bool native_ap_enabled() {
@@ -88,12 +124,11 @@ vec4 native_height_fog_process_ray(vec3 origin_view, vec3 view_ray, float distan
 	if (scene_data.height_fog.control.w == 0.0 || scene_data.height_fog.control.x == 0.0 || scene_data.height_fog.density.x <= 0.0 || distance_to_surface <= scene_data.height_fog.density.w) {
 		return vec4(0.0, 0.0, 0.0, 1.0);
 	}
-	// Row-major 3x4 inv_view_matrix -> world_dir = (dot(row0, v), dot(row1, v), dot(row2, v)).
+	// Row-major 3x4 inv_view_matrix (orthonormal camera basis) -> world_dir stays unit length.
 	vec3 ray = vec3(
 			dot(scene_data.inv_view_matrix[0].xyz, view_ray),
 			dot(scene_data.inv_view_matrix[1].xyz, view_ray),
 			dot(scene_data.inv_view_matrix[2].xyz, view_ray));
-	ray = normalize(ray);
 	vec3 origin = vec3(
 			dot(scene_data.inv_view_matrix[0], vec4(origin_view, 1.0)),
 			dot(scene_data.inv_view_matrix[1], vec4(origin_view, 1.0)),
@@ -114,13 +149,7 @@ vec4 native_height_fog_process_ray(vec3 origin_view, vec3 view_ray, float distan
 #ifdef USE_RADIANCE_OCTMAP_ARRAY
 		float low_layer = floor(roughness_layer);
 		float frac_layer = roughness_layer - low_layer;
-		vec3 low_color = sample_sky_radiance(radiance_ray, low_layer, 0.0).rgb;
-		if (frac_layer > 0.0) {
-			vec3 high_color = sample_sky_radiance(radiance_ray, min(low_layer + 1.0, MAX_ROUGHNESS_LOD), 0.0).rgb;
-			capture_color = mix(low_color, high_color, frac_layer);
-		} else {
-			capture_color = low_color;
-		}
+		capture_color = sample_sky_radiance_pair(radiance_ray, low_layer, min(low_layer + 1.0, MAX_ROUGHNESS_LOD), frac_layer, 0.0);
 #else
 		capture_color = sample_sky_radiance(radiance_ray, 0.0, roughness_layer).rgb;
 #endif

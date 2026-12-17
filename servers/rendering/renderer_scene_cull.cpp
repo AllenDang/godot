@@ -1086,6 +1086,52 @@ void RendererSceneCull::instance_geometry_set_transparency(RID p_instance, float
 	}
 }
 
+static bool _instance_affects_gi(const RendererSceneCull::Instance *p_instance, bool p_visibility_change = false) {
+	if (!p_instance->scenario || (!p_instance->visible && !p_visibility_change)) {
+		return false;
+	}
+	const RSE::InstanceType type = p_instance->base_type;
+	if (!((1u << type) & RSE::INSTANCE_GEOMETRY_MASK)) {
+		return type == RSE::INSTANCE_LIGHT || type == RSE::INSTANCE_REFLECTION_PROBE || type == RSE::INSTANCE_VOXEL_GI;
+	}
+
+	if (p_instance->material_overlay.is_valid() && RSG::material_storage->material_affects_gi(p_instance->material_overlay)) {
+		return true;
+	}
+	if (p_instance->material_override.is_valid()) {
+		return RSG::material_storage->material_affects_gi(p_instance->material_override);
+	}
+
+	// Match the surface selection in _geometry_instance_update, including opaque particle draw passes.
+	auto mesh_affects_gi = [&](RID p_mesh) {
+		if (p_mesh.is_null()) {
+			return true;
+		}
+		const int count = RSG::mesh_storage->mesh_get_surface_count(p_mesh);
+		for (int i = 0; i < count; i++) {
+			RID material = type == RSE::INSTANCE_MESH && i < p_instance->materials.size() ? p_instance->materials[i] : RID();
+			if (material.is_null()) {
+				material = RSG::mesh_storage->mesh_surface_get_material(p_mesh, i);
+			}
+			if (material.is_null() || RSG::material_storage->material_affects_gi(material)) {
+				return true;
+			}
+		}
+		return count <= 0;
+	};
+	if (type == RSE::INSTANCE_PARTICLES) {
+		const int passes = RSG::particles_storage->particles_get_draw_passes(p_instance->base);
+		for (int i = 0; i < passes; i++) {
+			RID mesh = RSG::particles_storage->particles_get_draw_pass_mesh(p_instance->base, i);
+			if (mesh.is_valid() && mesh_affects_gi(mesh)) {
+				return true;
+			}
+		}
+		return false;
+	}
+	return mesh_affects_gi(type == RSE::INSTANCE_MULTIMESH ? RSG::mesh_storage->multimesh_get_mesh(p_instance->base) : p_instance->base);
+}
+
 void RendererSceneCull::instance_set_transform(RID p_instance, const Transform3D &p_transform) {
 	Instance *instance = instance_owner.get_or_null(p_instance);
 	ERR_FAIL_NULL(instance);
@@ -1103,8 +1149,10 @@ void RendererSceneCull::instance_set_transform(RID p_instance, const Transform3D
 
 #endif
 	instance->transform = p_transform;
-	if (instance->scenario != nullptr && ((1u << instance->base_type) & (RSE::INSTANCE_GEOMETRY_MASK | (1u << RSE::INSTANCE_LIGHT)))) {
+	if (_instance_affects_gi(instance)) {
 		invalidate_instance_gi(instance, InstanceGIChange::TRANSFORM);
+	}
+	if (instance->scenario != nullptr && ((1u << instance->base_type) & (RSE::INSTANCE_GEOMETRY_MASK | (1u << RSE::INSTANCE_LIGHT)))) {
 		if (instance->visible) {
 			instance->invalidate_shadow_caster();
 		}
@@ -1163,8 +1211,11 @@ void RendererSceneCull::instance_set_visible(RID p_instance, bool p_visible) {
 	}
 
 	instance->visible = p_visible;
-	if (instance->scenario != nullptr && ((1u << instance->base_type) & (RSE::INSTANCE_GEOMETRY_MASK | (1u << RSE::INSTANCE_LIGHT)))) {
+	// Both hiding and revealing a contributor invalidate the captured scene.
+	if (_instance_affects_gi(instance, true)) {
 		invalidate_instance_gi(instance, InstanceGIChange::VISIBILITY);
+	}
+	if (instance->scenario != nullptr && ((1u << instance->base_type) & (RSE::INSTANCE_GEOMETRY_MASK | (1u << RSE::INSTANCE_LIGHT)))) {
 		instance->invalidate_shadow_caster();
 	}
 
@@ -1294,6 +1345,20 @@ void RendererSceneCull::instance_set_ignore_culling(RID p_instance, bool p_enabl
 			idata.flags &= ~InstanceData::FLAG_IGNORE_ALL_CULLING;
 		}
 	}
+}
+
+// Called synchronously after scene culling. Include off-camera reflectors in this view's scenario.
+void RendererSceneCull::cull_reflection_meshes(RID p_scenario, const AABB &p_bounds, uint32_t p_layers, LocalVector<RenderGeometryInstance *> &r_instances) const {
+	Scenario *scenario = scenario_owner.get_or_null(p_scenario);
+	auto collect = [&](void *p_data) {
+		const Instance *instance = static_cast<Instance *>(p_data);
+		if (instance->base_type == RSE::INSTANCE_MESH && instance->visible && (instance->layer_mask & p_layers) &&
+				instance->cast_shadows != RSE::SHADOW_CASTING_SETTING_SHADOWS_ONLY) {
+			r_instances.push_back(static_cast<InstanceGeometryData *>(instance->base_data)->geometry_instance);
+		}
+		return false;
+	};
+	scenario->indexers[Scenario::INDEXER_GEOMETRY].aabb_query(p_bounds, collect);
 }
 
 Vector<ObjectID> RendererSceneCull::instances_cull_aabb(const AABB &p_aabb, RID p_scenario) const {
@@ -1508,8 +1573,12 @@ void RendererSceneCull::instance_geometry_set_material_overlay(RID p_instance, R
 	Instance *instance = instance_owner.get_or_null(p_instance);
 	ERR_FAIL_NULL(instance);
 
+	if (instance->scenario && instance->visible && instance->material_overlay != p_material &&
+			((instance->material_overlay.is_valid() && RSG::material_storage->material_affects_gi(instance->material_overlay)) ||
+					(p_material.is_valid() && RSG::material_storage->material_affects_gi(p_material)))) {
+		RendererUtilities::bump_gi_scene_mutation_epoch();
+	}
 	if (instance->material_overlay != p_material) {
-		invalidate_voxel_region(instance);
 		instance->invalidate_shadow_caster();
 	}
 	instance->material_overlay = p_material;
@@ -1724,7 +1793,9 @@ void RendererSceneCull::instance_geometry_set_shader_parameter(RID p_instance, c
 	ERR_FAIL_NULL(instance);
 
 	if (instance->instance_uniforms.get(p_parameter) != p_value) {
-		invalidate_instance_gi(instance, InstanceGIChange::PARAMETERS);
+		if (_instance_affects_gi(instance)) {
+			invalidate_instance_gi(instance, InstanceGIChange::PARAMETERS);
+		}
 		instance->invalidate_shadow_caster();
 	}
 	instance->instance_uniforms.set(instance->self, p_parameter, p_value);
@@ -3963,6 +4034,7 @@ void RendererSceneCull::_render_scene(const RendererSceneRender::CameraData *p_c
 		// Q: Should this whole block be skipped if we're rendering our reflection probe?
 
 		sdfgi_update_data.update_static = false;
+		sdfgi_update_data.scenario = p_scenario;
 
 		if (cull.sdfgi.region_count > 0) {
 			//update regions

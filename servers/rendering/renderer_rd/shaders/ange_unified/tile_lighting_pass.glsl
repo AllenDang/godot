@@ -254,7 +254,7 @@ float ange_eval_screen_contact_shadow(vec4 prev_clip_pos, vec3 view_geo_n, vec4 
 	vec4 dclip = clip_dir * t_step;
 	float proj32 = prev_projection_matrix[3][2];
 	float proj22 = prev_projection_matrix[2][2];
-	vec2 prev_depth_scale = ange_unified.gi_cascade_scroll_offset[2].yz;
+	vec2 prev_depth_scale = ange_unified.prev_depth_scale.xy;
 	vec2 depth_scale = prev_depth_scale.x > 0.0 ? prev_depth_scale : vec2(1.0);
 	vec2 half_ds = 0.5 * depth_scale;
 	vec4 p_uvw = vec4((pclip.xy + vec2(pclip.w)) * half_ds, pclip.z, pclip.w);
@@ -589,6 +589,11 @@ vec4 ange_legacy_fog_process(vec3 vertex) {
 }
 #endif
 
+#ifndef TILE_PASS_LOCAL
+#include "camera_water_inc.glsl"
+#include "water_receiver_inc.glsl"
+#endif
+
 vec3 ange_tile_vertex(float raw_depth) {
 	vec2 ndc_xy = gl_FragCoord.xy * (2.0 * scene_data.screen_pixel_size) - 1.0;
 #ifdef USE_MULTIVIEW
@@ -751,18 +756,7 @@ void main() {
 
 #ifndef TILE_PASS_LOCAL
 	bool has_base_spec = (specular > half(0.0) || metallic > half(0.0));
-	bool defer_base_spec = false;
-#if defined(TILE_WORLD_REFLECTIONS_ENABLED) && (defined(TILE_DEFER_SHARP_WORLD_REFL) || defined(TILE_PASS_SHARP_REFL))
-	// Partition the entire base lobe, including probe coverage and the sky remainder.
-	if ((tile_view_features & TILE_WORLD_REFLECTIONS) != 0u && ange_unified.gi_cascade_scroll_offset[0].y >= 0.5 && has_base_spec) {
-		defer_base_spec = ange_needs_sharp_world_reflection(float(roughness), float(max(f0.r, max(f0.g, f0.b))));
-	}
-#endif
 #ifdef TILE_PASS_SHARP_REFL
-	if (!defer_base_spec) {
-		frag_lighting = empty_lighting;
-		return;
-	}
 	float raw_depth = subpassLoad(gbuf_depth_in).r;
 	if (raw_depth <= 1e-7) {
 		frag_lighting = empty_lighting;
@@ -771,8 +765,6 @@ void main() {
 	vec3 vertex = ange_tile_vertex(raw_depth);
 	hvec3 N = ange_oct_unpack_normal_h(g1.rg);
 	const bool eval_base_spec = true;
-#else
-	bool eval_base_spec = has_base_spec && !defer_base_spec;
 #endif
 
 	vec3 world_pos = vec3(0.0);
@@ -790,6 +782,25 @@ void main() {
 	hvec3 V = current_projection_matrix[3][3] > 0.5 ? hvec3(0.0, 0.0, 1.0) : hvec3(-view_seg * inversesqrt(max(dot(view_seg, view_seg), 1e-20)));
 	half ndotv_raw = dot(N, V);
 	half ndotv_px = clamp(ndotv_raw, half(0.0), half(1.0));
+#ifndef TILE_PASS_LOCAL
+	float base_f0 = float(max(f0.r, max(f0.g, f0.b)));
+	float view_reflectance = mix(base_f0, 1.0, float(ange_schlick5_h(ndotv_px)));
+	bool defer_base_spec = false;
+#if defined(TILE_WORLD_REFLECTIONS_ENABLED) && (defined(TILE_DEFER_SHARP_WORLD_REFL) || defined(TILE_PASS_SHARP_REFL))
+	// Partition the entire base lobe, including probe coverage and the sky remainder.
+	if ((tile_view_features & TILE_WORLD_REFLECTIONS) != 0u && ange_unified.gi_cascade_scroll_offset[0].y >= 0.5 && has_base_spec) {
+		defer_base_spec = ange_needs_sharp_world_reflection(float(roughness), view_reflectance);
+	}
+#endif
+#ifdef TILE_PASS_SHARP_REFL
+	if (!defer_base_spec) {
+		frag_lighting = empty_lighting;
+		return;
+	}
+#else
+	bool eval_base_spec = has_base_spec && !defer_base_spec;
+#endif
+#endif
 	hvec2 kc_ev_clamped = hvec2(1.0);
 	bool have_kc_ev = false;
 
@@ -857,8 +868,17 @@ void main() {
 			shadow = mix(1.0, s_pssm, directional_lights.data[i].shadow_opacity);
 		}
 
-		if (shadow > 1e-4) {
-			hvec3 l_rad = hvec3(min(directional_lights.data[i].color * directional_lights.data[i].energy, vec3(65000.0)));
+		if (shadow > 1e-5) {
+			vec3 sun = directional_lights.data[i].color * directional_lights.data[i].energy;
+			if ((tile_view_features & TILE_WATER_RECEIVER) != 0u && i == 0u && ange_unified.water_caustic_params.x > 0.0) {
+				world_pos = ange_inv_view_point(vertex);
+				have_world_pos = true;
+				float wy = water_receiver_surface_y_above(world_pos);
+				if (wy > -1e4 && wy - world_pos.y > 0.08) {
+					sun *= water_receiver_sun(world_pos, wy, ange_inv_view_dir(L));
+				}
+			}
+			hvec3 l_rad = hvec3(min(sun, vec3(65000.0)));
 			if (working_acescg) {
 				l_rad = max(hmat3(SCENE_REC709_TO_AP1) * l_rad, hvec3(0.0));
 			}
@@ -989,7 +1009,7 @@ void main() {
 							shadow = mix(1.0, ange_sample_omni_dp_pcf(shadow_atlas, omni_lights.data[idx].soft_shadow_scale / ssample.z, pos, uv_rect, flip_ofs, sdepth, scene_data.taa_frame_count), omni_lights.data[idx].shadow_opacity);
 						}
 						float att_shadow = att * shadow;
-						if (att_shadow > 1e-4) {
+						if (att_shadow > 1e-5) {
 							vec3 radiance = omni_lights.data[idx].color;
 							if (sc_use_light_projector() && omni_lights.data[idx].projector_rect != vec4(0.0)) {
 								radiance *= sample_omni_projector(idx, vertex, dv_dx, dv_dy);
@@ -1058,7 +1078,7 @@ void main() {
 							shadow = mix(1.0, ange_sample_local_pcf(shadow_atlas, spot_lights.data[idx].soft_shadow_scale * scene_data.shadow_atlas_pixel_size, suv, depth_gradient, spot_lights.data[idx].atlas_rect, scene_data.taa_frame_count), spot_lights.data[idx].shadow_opacity);
 						}
 						float att_shadow = att * shadow;
-						if (att_shadow > 1e-4) {
+						if (att_shadow > 1e-5) {
 							vec3 radiance = spot_lights.data[idx].color;
 							if (sc_use_light_projector() && spot_lights.data[idx].projector_rect != vec4(0.0)) {
 								radiance *= sample_spot_projector(idx, vertex, dv_dx, dv_dy);
@@ -1289,7 +1309,7 @@ void main() {
 			}
 #ifdef TILE_WORLD_REFLECTIONS_ENABLED
 			if ((tile_view_features & TILE_WORLD_REFLECTIONS) != 0u) {
-				ange_reflect_world(world_pos, vec3(world_normal), vec3(world_ref_vec), float(roughness), float(max(f0.r, max(f0.g, f0.b))), float(material_visibility), rough_surface, local_reflection_f);
+				ange_reflect_world(world_pos, vec3(world_normal), vec3(world_ref_vec), float(roughness), base_f0, view_reflectance, float(material_visibility), rough_surface, local_reflection_f);
 			}
 #endif
 			hvec4 local_reflection = hvec4(local_reflection_f);
@@ -1353,7 +1373,7 @@ void main() {
 			}
 #ifdef TILE_WORLD_REFLECTIONS_ENABLED
 			if ((tile_view_features & TILE_WORLD_REFLECTIONS) != 0u) {
-				ange_reflect_world(world_pos, vec3(world_normal), vec3(world_ref_vec), float(cc_roughness), float(cc_f), float(material_visibility), vec4(0.0), local_coat_f);
+				ange_reflect_world(world_pos, vec3(world_normal), vec3(world_ref_vec), float(cc_roughness), 0.04 * float(g1.b), float(cc_f), float(material_visibility), vec4(0.0), local_coat_f);
 			}
 #endif
 			hvec4 local_coat = hvec4(local_coat_f);
@@ -1387,17 +1407,22 @@ void main() {
 #endif
 
 	// 4. Unified Single-Pass Height Fog & Aerial Perspective Transport:
+	// A proven submerged view has no outer air path. Upward exits still integrate air in the medium.
+	vec2 wl_bounds = vec2(0.0);
+	bool full_underwater = (tile_view_features & TILE_CAMERA_WATER_SUBMERGED) != 0u;
+	if (!full_underwater && (tile_view_features & TILE_CAMERA_WATER) != 0u && ange_unified.water_extinction.w != 0.0) {
+		wl_bounds = camera_water_bounds();
+		full_underwater = water_view_fully_submerged_bounds(wl_bounds);
+	}
+	float view_ray_len2 = dot(view_seg, view_seg);
+	float view_ray_inv = inversesqrt(max(view_ray_len2, 1e-20));
+	float view_ray_len = view_ray_len2 * view_ray_inv;
+	vec3 view_ray_dir = view_seg * view_ray_inv;
 	float fog_alpha = 1.0;
-	if ((flags & ANGE_GBUF_FLAG_FOG_DISABLED) == 0u) {
+	if ((flags & ANGE_GBUF_FLAG_FOG_DISABLED) == 0u && !full_underwater) {
 		vec4 legacy_fog = vec4(0.0);
 		bool use_native_hfog = false;
 #ifdef TILE_NATIVE_FOG
-		// Keep only the half-precision V live across lighting.
-		vec3 fog_seg = vertex - view_origin;
-		float view_ray_len2 = dot(fog_seg, fog_seg);
-		float view_ray_inv = inversesqrt(max(view_ray_len2, 1e-20));
-		float view_ray_len = view_ray_len2 * view_ray_inv;
-		vec3 view_ray_dir = fog_seg * view_ray_inv;
 		vec4 native_hfog = vec4(0.0, 0.0, 0.0, 1.0);
 
 		if ((tile_view_features & TILE_NATIVE_HEIGHT_FOG) != 0u && scene_data.height_fog.options.z > 0.0) {
@@ -1406,7 +1431,7 @@ void main() {
 			// Match the near-unity cutoff in the full fog integration for both projections.
 			native_hfog.a = native_height_fog_process(vertex).a;
 #else
-			native_hfog = scene_data.height_fog_view.x > 0.0
+			native_hfog = (tile_view_features & TILE_ORTHO_CAMERA) != 0u
 					? native_height_fog_process(vertex)
 					: native_height_fog_process_ray(view_origin, view_ray_dir, view_ray_len);
 #endif
@@ -1415,21 +1440,21 @@ void main() {
 		}
 
 		if ((tile_view_features & TILE_AERIAL_PERSPECTIVE) != 0u && native_ap_enabled()) {
-			vec4 ap = scene_data.height_fog_view.x > 0.0
+			vec4 ap = (tile_view_features & TILE_ORTHO_CAMERA) != 0u
 					? native_ap_process(vertex)
 					: native_ap_process_ray(gl_FragCoord.xy * scene_data.screen_pixel_size, view_ray_len);
 			if (!use_native_hfog) {
 				native_hfog = vec4(legacy_fog.rgb * legacy_fog.a / max(scene_data.emissive_exposure_normalization, 1e-8), 1.0 - legacy_fog.a);
 			}
 			native_hfog = vec4(native_hfog.rgb + native_hfog.a * ap.rgb, native_hfog.a * clamp(ap.a, 0.0, 1.0));
-			if (scene_data.aerial_perspective.z > 0.0) {
+			if ((tile_view_features & TILE_FOG_DEBUG) != 0u && scene_data.aerial_perspective.z > 0.0) {
 				native_hfog = ap;
 			}
 			use_native_hfog = true;
 		}
 
 		if (use_native_hfog) {
-			float air_debug = scene_data.aerial_perspective.z > 0.0 ? scene_data.aerial_perspective.z : scene_data.height_fog.options.y;
+			float air_debug = (tile_view_features & TILE_FOG_DEBUG) == 0u ? 0.0 : (scene_data.aerial_perspective.z > 0.0 ? scene_data.aerial_perspective.z : scene_data.height_fog.options.y);
 			fog_alpha = (air_debug == 1.0 || air_debug == 2.0) ? 0.0 : native_hfog.a;
 #ifndef TILE_PASS_SHARP_REFL
 			vec3 fog_rgb = working_acescg ? max(SCENE_REC709_TO_AP1 * native_hfog.rgb, vec3(0.0)) : native_hfog.rgb;
@@ -1458,6 +1483,26 @@ void main() {
 
 #ifdef TILE_PASS_SHARP_REFL
 	vec3 out_rgb = (vec3(indirect_specular_light) / float(sc_luminance_multiplier())) * fog_alpha;
+#else
+	if ((tile_view_features & TILE_CAMERA_WATER) != 0u) {
+		if (ange_unified.water_extinction.w != 0.) {
+			CameraWaterTransport w = camera_water_transport_ray_submerged(vertex, view_ray_dir, view_ray_len, (flags & ANGE_GBUF_FLAG_FOG_DISABLED) == 0u, full_underwater);
+			if (working_acescg) {
+				w.inscatter = max(SCENE_REC709_TO_AP1 * w.inscatter, vec3(0.0));
+			}
+			if (full_underwater) {
+				out_rgb = camera_water_color(lit_radiance, w) / float(sc_luminance_multiplier());
+			} else if (w.coverage > 0.0) {
+				vec3 wet_rgb = camera_water_color(lit_radiance, w) / float(sc_luminance_multiplier());
+				out_rgb = mix(out_rgb, wet_rgb, w.coverage);
+			}
+			if (!full_underwater || ange_unified.water_reflection_params.w > 0.0) {
+				out_rgb = camera_water_lens_with_d_bounds(out_rgb, w.water_d, wl_bounds);
+			}
+		} else {
+			out_rgb = camera_water_lens(out_rgb);
+		}
+	}
 #endif
 #ifdef EXPORT_NORMAL_ROUGHNESS
 	compact_normal = ange_compact_normal(world_normal, roughness, flags);

@@ -569,6 +569,7 @@ public:
 	}
 
 	void _begin() override;
+	void build_acceleration_structure(MDAccelerationStructure *p_as, MTL::Buffer *p_scratch) override;
 	void _commit() override;
 	void _end() override;
 

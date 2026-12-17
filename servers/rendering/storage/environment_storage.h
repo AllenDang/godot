@@ -112,6 +112,17 @@ public:
 		bool capsule_shadows = true;
 		int world_reflections = -1;
 		int screen_quality = 1;
+		int water_tier = -1;
+		bool water_ray_query = true;
+		float water_reflection_scale = 0.5f;
+
+		int resolved_water_tier() const { return water_tier < 0 ? screen_quality : water_tier; }
+
+		static double default_water_budget_target_ms();
+		static double default_water_budget_frame_ms();
+
+		double water_budget_target_ms = default_water_budget_target_ms();
+		double water_budget_frame_ms = default_water_budget_frame_ms();
 		int world_rays = 0;
 		int world_refresh_frames = 8;
 		int cascade_distribution = -1;

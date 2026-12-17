@@ -448,6 +448,43 @@ void RenderingDeviceGraph::_store_attachment(ResourceTracker *p_resource_tracker
 	}
 }
 
+void RenderingDeviceGraph::preserve_attachment_depth(ResourceTracker *p_resource_tracker) {
+	if (!p_resource_tracker || !p_resource_tracker->is_discardable) {
+		return;
+	}
+	ResourceTracker *search_tracker = p_resource_tracker->parent != nullptr ? p_resource_tracker->parent : p_resource_tracker;
+	search_tracker->reset_if_outdated(tracking_frame);
+	if (search_tracker->write_command_or_list_index < 0) {
+		return;
+	}
+	auto promote_cmd = [&](int32_t p_cmd_idx) {
+		uint32_t offset = command_data_offsets[p_cmd_idx];
+		RecordedCommand *cmd = reinterpret_cast<RecordedCommand *>(&command_data[offset]);
+		if (cmd->type != RecordedCommand::TYPE_DRAW_LIST) {
+			return;
+		}
+		RecordedDrawListCommand *draw_cmd = static_cast<RecordedDrawListCommand *>(cmd);
+		ResourceTracker **trackers = draw_cmd->trackers();
+		for (uint32_t i = 0; i < draw_cmd->trackers_count; i++) {
+			if (trackers[i] == p_resource_tracker || trackers[i] == search_tracker) {
+				draw_cmd->store_ops()[i] = RDD::ATTACHMENT_STORE_OP_STORE;
+				// Intentionally keep stencil_store_ops[i] = ATTACHMENT_STORE_OP_DONT_CARE.
+				return;
+			}
+		}
+	};
+	if (search_tracker->write_command_list_enabled) {
+		int32_t write_list_index = search_tracker->write_command_or_list_index;
+		while (write_list_index >= 0) {
+			const RecordedSliceListNode &node = write_slice_list_nodes[write_list_index];
+			promote_cmd(node.command_index);
+			write_list_index = node.next_list_index;
+		}
+	} else {
+		promote_cmd(search_tracker->write_command_or_list_index);
+	}
+}
+
 RenderingDeviceGraph::RaytracingListInstruction *RenderingDeviceGraph::_allocate_raytracing_list_instruction(uint32_t p_instruction_size) {
 	uint32_t raytracing_list_data_offset = raytracing_instruction_list.data.size();
 	raytracing_instruction_list.data.resize(raytracing_list_data_offset + p_instruction_size);
@@ -1101,6 +1138,11 @@ void RenderingDeviceGraph::_run_draw_list_command(RDD::CommandBufferID p_command
 				driver->command_buffer_execute_secondary(p_command_buffer, execute_commands_instruction->command_buffer);
 				instruction_data_cursor += sizeof(DrawListExecuteCommandsInstruction);
 			} break;
+			case DrawListInstruction::TYPE_TIMESTAMP: {
+				const auto *sample = reinterpret_cast<const DrawListTimestampInstruction *>(instruction);
+				driver->command_timestamp_write(p_command_buffer, sample->pool, sample->index);
+				instruction_data_cursor += sizeof(DrawListTimestampInstruction);
+			} break;
 			case DrawListInstruction::TYPE_NEXT_SUBPASS: {
 				const DrawListNextSubpassInstruction *next_subpass_instruction = reinterpret_cast<const DrawListNextSubpassInstruction *>(instruction);
 				driver->command_next_render_subpass(p_command_buffer, next_subpass_instruction->command_buffer_type);
@@ -1710,6 +1752,10 @@ void RenderingDeviceGraph::_print_draw_list(const uint8_t *p_instruction_data, u
 			case DrawListInstruction::TYPE_EXECUTE_COMMANDS: {
 				print_line("\tEXECUTE COMMANDS");
 				instruction_data_cursor += sizeof(DrawListExecuteCommandsInstruction);
+			} break;
+			case DrawListInstruction::TYPE_TIMESTAMP: {
+				print_line("\tTIMESTAMP");
+				instruction_data_cursor += sizeof(DrawListTimestampInstruction);
 			} break;
 			case DrawListInstruction::TYPE_NEXT_SUBPASS: {
 				print_line("\tNEXT SUBPASS");
@@ -2383,6 +2429,13 @@ void RenderingDeviceGraph::add_draw_list_execute_commands(RDD::CommandBufferID p
 	DrawListExecuteCommandsInstruction *instruction = reinterpret_cast<DrawListExecuteCommandsInstruction *>(_allocate_draw_list_instruction(sizeof(DrawListExecuteCommandsInstruction)));
 	instruction->type = DrawListInstruction::TYPE_EXECUTE_COMMANDS;
 	instruction->command_buffer = p_command_buffer;
+}
+
+void RenderingDeviceGraph::add_draw_list_timestamp(RDD::QueryPoolID p_pool, uint32_t p_index) {
+	auto *sample = reinterpret_cast<DrawListTimestampInstruction *>(_allocate_draw_list_instruction(sizeof(DrawListTimestampInstruction)));
+	sample->type = DrawListInstruction::TYPE_TIMESTAMP;
+	sample->pool = p_pool;
+	sample->index = p_index;
 }
 
 void RenderingDeviceGraph::add_draw_list_next_subpass(RDD::CommandBufferType p_command_buffer_type) {

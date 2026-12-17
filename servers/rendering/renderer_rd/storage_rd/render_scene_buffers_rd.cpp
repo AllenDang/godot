@@ -1113,7 +1113,8 @@ uint32_t RenderSceneBuffersRD::get_color_usage_bits(bool p_resolve, bool p_msaa,
 	} else if (p_resolve) {
 		usage_bits |= RD::TEXTURE_USAGE_CAN_COPY_TO_BIT | (p_storage ? RD::TEXTURE_USAGE_STORAGE_BIT : 0);
 	} else {
-		usage_bits |= (p_storage ? RD::TEXTURE_USAGE_STORAGE_BIT : 0);
+		// Single-sample opaque color can be copied directly for water refraction.
+		usage_bits |= RD::TEXTURE_USAGE_CAN_COPY_FROM_BIT | (p_storage ? RD::TEXTURE_USAGE_STORAGE_BIT : 0);
 	}
 
 	return usage_bits;

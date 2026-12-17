@@ -183,6 +183,7 @@ private:
 		bool is_render_target;
 		bool used_by_3d_material = false;
 		bool is_proxy;
+		bool was_material_texture = false;
 
 		Ref<Image> image_cache_2d;
 		String path;

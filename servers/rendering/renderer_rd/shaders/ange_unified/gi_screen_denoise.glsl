@@ -77,7 +77,7 @@ bool history_enabled() {
 }
 
 bool history_coord(ivec2 p, ivec2 size, float cz, out ivec2 q, out float expected) {
-	if (opt_specialized ? opt_cam_stationary : params.padding != 0) {
+	if (opt_specialized ? opt_cam_stationary : params.camera_stationary != 0) {
 		q = p;
 		expected = cz;
 		return cz > 0.0;

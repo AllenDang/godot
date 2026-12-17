@@ -1402,6 +1402,8 @@ public:
 	};
 
 	RID blas_create(Span<AccelerationStructureGeometry> p_geometries, BitField<AccelerationStructureFlagBits> p_flags);
+	bool blas_format_supported(DataFormat p_format) const { return driver->blas_format_supported(p_format); }
+	bool acceleration_structure_is_valid(RID p_id) const { return acceleration_structure_owner.owns(p_id); }
 	RID tlas_create(uint32_t p_max_instance_count, BitField<AccelerationStructureFlagBits> p_flags);
 
 	typedef int64_t HitShaderBindingTableRange;
@@ -1902,6 +1904,7 @@ private:
 	};
 
 	uint32_t max_timestamp_query_elements = 0;
+	void _capture_timestamp(const String &p_name, bool p_draw_boundary);
 
 	int frame = 0;
 	TightLocalVector<Frame> frames;
@@ -1962,6 +1965,8 @@ public:
 	/****************/
 
 	void capture_timestamp(const String &p_name);
+	// Renderer-only single-view sample. Does not interrupt the active render pass.
+	void capture_draw_timestamp(const String &p_name);
 	uint32_t get_captured_timestamps_count() const;
 	uint64_t get_captured_timestamps_frame() const;
 	uint64_t get_captured_timestamp_gpu_time(uint32_t p_index) const;
@@ -1996,6 +2001,7 @@ public:
 	void _draw_command_begin_label(String p_label_name, const Color &p_color = Color(1, 1, 1, 1));
 	void draw_command_begin_label(const Span<char> p_label_name, const Color &p_color = Color(1, 1, 1, 1));
 	void draw_command_end_label();
+	void preserve_attachment_depth(RID p_texture);
 
 	String get_device_vendor_name() const;
 	String get_device_name() const;

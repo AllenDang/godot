@@ -78,6 +78,19 @@ public:
 		SHADER_VERSION_SEPARATE_TRANSLUCENCY_LIGHTMAP,
 		SHADER_VERSION_SEPARATE_TRANSLUCENCY_MULTIVIEW,
 		SHADER_VERSION_SEPARATE_TRANSLUCENCY_LIGHTMAP_MULTIVIEW,
+		SHADER_VERSION_WATER_SUBPASS,
+		SHADER_VERSION_LIGHTMAP_WATER_SUBPASS,
+		SHADER_VERSION_WATER_PREPASS,
+		SHADER_VERSION_WATER_PREPASS_INDIRECT,
+		SHADER_VERSION_WATER_UNDERSIDE,
+		SHADER_VERSION_WATER_UNDERSIDE_SUBPASS,
+		SHADER_VERSION_WATER_EARLY_Z,
+		SHADER_VERSION_LIGHTMAP_WATER_EARLY_Z,
+		SHADER_VERSION_WATER_SUBPASS_EARLY_Z,
+		SHADER_VERSION_LIGHTMAP_WATER_SUBPASS_EARLY_Z,
+		SHADER_VERSION_WATER_UNDERSIDE_REACTIVE,
+		SHADER_VERSION_WATER_EARLY_Z_REACTIVE,
+		SHADER_VERSION_LIGHTMAP_WATER_EARLY_Z_REACTIVE,
 		SHADER_VERSION_MAX
 	};
 
@@ -106,6 +119,36 @@ public:
 		SHADER_GROUP_FOG_FP32_MULTIVIEW,
 		SHADER_GROUP_FOG_FP16,
 		SHADER_GROUP_FOG_FP16_MULTIVIEW,
+		SHADER_GROUP_WATER_FP32,
+		SHADER_GROUP_WATER_FP16,
+		SHADER_GROUP_WATER_EARLY_Z_FP32,
+		SHADER_GROUP_WATER_EARLY_Z_FP16,
+	};
+
+	enum ForwardViewFeature : uint32_t {
+		FWD_CAMERA_WATER = 1u << 0,
+		FWD_CAPSULE_AO = 1u << 1,
+		FWD_WORLD_GI = 1u << 2,
+		FWD_VOXEL_LOBE_C0 = 1u << 3,
+		FWD_SCREEN_GI = 1u << 4,
+		FWD_WORLD_REFLECTIONS = 1u << 5,
+		FWD_SDSM_ACTIVE = 1u << 6,
+		FWD_NO_DEBUG_DISABLED = 1u << 7,
+		FWD_WATER_RECEIVER = 1u << 8,
+		FWD_PROBE_VOXEL_FALLBACK = 1u << 9,
+		FWD_WATER_LAKE_PPR = 1u << 10,
+		FWD_WATER_REFLECTION = 1u << 11,
+		FWD_WATER_HIGH_REFL = 1u << 12,
+		FWD_NATIVE_HEIGHT_FOG = 1u << 13,
+		FWD_AERIAL_PERSPECTIVE = 1u << 14,
+		FWD_SKY_CAPTURE_BLEND = 1u << 15,
+		FWD_WATER_WAVE_FIELD = 1u << 16,
+		FWD_WATER_CAUSTIC_CHROMA = 1u << 17,
+		FWD_WATER_REFRACTION_CHROMA = 1u << 18,
+		FWD_WATER_HIGH_TIER = 1u << 19,
+		FWD_WATER_WET = 1u << 20,
+		FWD_PUNCTUAL_SHADOWS = 1u << 21,
+		FWD_WATER_SHAFTS_PRECOMPUTED = 1u << 22,
 	};
 
 	struct ShaderSpecialization {
@@ -225,8 +268,10 @@ public:
 			RD::PolygonCullMode cull_mode = RD::POLYGON_CULL_MAX;
 			RSE::PrimitiveType primitive_type = RSE::PRIMITIVE_MAX;
 			ShaderSpecialization shader_specialization = {};
+			uint32_t forward_features = 0;
 			ShaderVersion version = SHADER_VERSION_MAX;
 			uint32_t render_pass = 0;
+			bool water_depth_write = false;
 			uint32_t wireframe = false;
 			uint32_t ubershader = false;
 
@@ -238,8 +283,10 @@ public:
 						shader_specialization.packed_0 == p_other.shader_specialization.packed_0 &&
 						shader_specialization.packed_1 == p_other.shader_specialization.packed_1 &&
 						shader_specialization.packed_2 == p_other.shader_specialization.packed_2 &&
+						forward_features == p_other.forward_features &&
 						version == p_other.version &&
 						render_pass == p_other.render_pass &&
+						water_depth_write == p_other.water_depth_write &&
 						wireframe == p_other.wireframe &&
 						ubershader == p_other.ubershader;
 			}
@@ -252,8 +299,10 @@ public:
 				h = hash_murmur3_one_32(shader_specialization.packed_0, h);
 				h = hash_murmur3_one_32(shader_specialization.packed_1, h);
 				h = hash_murmur3_one_float(shader_specialization.packed_2, h);
+				h = hash_murmur3_one_32(forward_features, h);
 				h = hash_murmur3_one_32(version, h);
 				h = hash_murmur3_one_32(render_pass, h);
+				h = hash_murmur3_one_32(water_depth_write, h);
 				h = hash_murmur3_one_32(wireframe, h);
 				h = hash_murmur3_one_32(ubershader, h);
 				return hash_fmix32(h);
@@ -264,6 +313,10 @@ public:
 		PipelineHashMapRD<PipelineKey, ShaderData, void (ShaderData::*)(PipelineKey)> pipeline_hash_map;
 
 		RID version;
+		uint64_t code_revision = 0;
+		bool static_shadow = false;
+		LocalVector<uint32_t> shadow_texture_indices;
+		bool collect_static_shadow_inputs(const ShaderCompiler::GeneratedCode &p_code);
 
 		static const uint32_t VERTEX_INPUT_MASKS_SIZE = SHADER_VERSION_MAX * 2;
 		std::atomic<uint64_t> vertex_input_masks[VERTEX_INPUT_MASKS_SIZE] = {};
@@ -275,6 +328,11 @@ public:
 
 		String code;
 
+		bool single_layer_water = false;
+		bool water_bounded_lights = false;
+		bool can_cull_water_lights = false;
+		bool water_early_z = false;
+		bool uses_water_linear_depth = false;
 		DepthDraw depth_draw = DEPTH_DRAW_OPAQUE;
 		DepthTest depth_test = DEPTH_TEST_ENABLED;
 
@@ -347,6 +405,13 @@ public:
 			return uses_alpha_clip || alpha_antialiasing_mode != ALPHA_ANTIALIASING_OFF;
 		}
 
+		_FORCE_INLINE_ ShaderVersion water_subpass_version(bool p_lightmap, bool p_early_z) const {
+			if (p_early_z && water_early_z) {
+				return p_lightmap ? SHADER_VERSION_LIGHTMAP_WATER_SUBPASS_EARLY_Z : SHADER_VERSION_WATER_SUBPASS_EARLY_Z;
+			}
+			return p_lightmap ? SHADER_VERSION_LIGHTMAP_WATER_SUBPASS : SHADER_VERSION_WATER_SUBPASS;
+		}
+
 		// Fix legacy ForwardMobile trap: alpha-clipped / alpha-to-coverage foliage cards
 		// stay in Subpass 0 (G-Buffer Early-Z + Halton-8 TAAU supersampling) instead of transparent sort!
 		_FORCE_INLINE_ bool uses_alpha_pass() const {
@@ -410,7 +475,13 @@ public:
 
 	struct MaterialData : public RendererRD::MaterialStorage::MaterialData {
 		ShaderData *shader_data = nullptr;
+		bool lake_ppr = false;
+		uint32_t lake_layers = UINT32_MAX;
 		RID uniform_set;
+		uint64_t param_revision = 1;
+		uint64_t shadow_texture_code_revision = 0;
+		LocalVector<RID> shadow_textures;
+		bool has_static_shadow_inputs() const;
 		uint64_t last_pass = 0;
 		uint32_t index = 0;
 		RID next_pass;

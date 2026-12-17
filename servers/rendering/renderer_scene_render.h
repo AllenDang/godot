@@ -327,6 +327,7 @@ public:
 	};
 
 	struct RenderSDFGIUpdateData {
+		RID scenario;
 		bool update_static = false;
 		uint32_t static_cascade_count;
 		uint32_t *static_cascade_indices = nullptr;

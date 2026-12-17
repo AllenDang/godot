@@ -83,6 +83,7 @@ public:
 			TYPE_BIND_UNIFORM_SETS,
 			TYPE_BIND_VERTEX_BUFFERS,
 			TYPE_CLEAR_ATTACHMENTS,
+			TYPE_TIMESTAMP,
 			TYPE_DRAW,
 			TYPE_DRAW_INDEXED,
 			TYPE_DRAW_INDIRECT,
@@ -696,6 +697,11 @@ private:
 		}
 	};
 
+	struct DrawListTimestampInstruction : DrawListInstruction {
+		RDD::QueryPoolID pool;
+		uint32_t index;
+	};
+
 	struct DrawListNextSubpassInstruction : DrawListInstruction {
 		RDD::CommandBufferType command_buffer_type;
 	};
@@ -975,6 +981,7 @@ public:
 	void add_draw_list_draw_indirect(RDD::BufferID p_buffer, uint32_t p_offset, uint32_t p_draw_count, uint32_t p_stride);
 	void add_draw_list_draw_indexed_indirect(RDD::BufferID p_buffer, uint32_t p_offset, uint32_t p_draw_count, uint32_t p_stride);
 	void add_draw_list_execute_commands(RDD::CommandBufferID p_command_buffer);
+	void add_draw_list_timestamp(RDD::QueryPoolID p_pool, uint32_t p_index);
 	void add_draw_list_next_subpass(RDD::CommandBufferType p_command_buffer_type);
 	void add_draw_list_set_blend_constants(const Color &p_color);
 	void add_draw_list_set_line_width(float p_width);
@@ -995,6 +1002,7 @@ public:
 	void add_synchronization();
 	void preserve_depth_attachment(ResourceTracker *p_tracker);
 	void discard_resource_tracker(ResourceTracker *p_tracker);
+	void preserve_attachment_depth(ResourceTracker *p_resource_tracker);
 	void begin_label(const Span<char> &p_label_name, const Color &p_color);
 	void end_label();
 	void end(bool p_reorder_commands, bool p_full_barriers, RDD::CommandBufferID &r_command_buffer, CommandBufferPool &r_command_buffer_pool);

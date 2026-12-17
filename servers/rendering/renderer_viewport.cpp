@@ -29,6 +29,7 @@
 /**************************************************************************/
 
 #include "renderer_viewport.h"
+#include "storage/water_budget_view.h"
 
 #include "core/config/engine.h"
 #include "core/config/project_settings.h"
@@ -1068,6 +1069,7 @@ void RendererViewport::viewport_initialize(RID p_rid) {
 	Viewport *viewport = viewport_owner.get_or_null(p_rid);
 	viewport->self = p_rid;
 	viewport->render_target = RSG::texture_storage->render_target_create();
+	if (OS::get_singleton()->get_current_rendering_method() == "ange_unified") register_water_budget_target(p_rid, viewport->render_target);
 	viewport->shadow_atlas = RSG::light_storage->shadow_atlas_create();
 	viewport->viewport_render_direct_to_screen = false;
 
@@ -1519,6 +1521,7 @@ void RendererViewport::viewport_attach_camera(RID p_viewport, RID p_camera) {
 	Viewport *viewport = viewport_owner.get_or_null(p_viewport);
 	ERR_FAIL_NULL(viewport);
 
+	if (viewport->camera != p_camera) invalidate_water_budget_camera(viewport->render_target);
 	viewport->camera = p_camera;
 }
 
@@ -1934,6 +1937,7 @@ bool RendererViewport::free(RID p_rid) {
 			num_viewports_with_motion_vectors--;
 		}
 
+		if (OS::get_singleton()->get_current_rendering_method() == "ange_unified") register_water_budget_target(p_rid, RID());
 		viewport_owner.free(p_rid);
 
 		return true;

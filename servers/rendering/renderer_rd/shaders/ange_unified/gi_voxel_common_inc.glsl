@@ -11,7 +11,7 @@ struct VoxelLight {
 
 #ifdef MODE_VOXEL_CAPTURE
 layout(set = 1, binding = 40, std430) restrict buffer VoxelGeometry {
-#elif defined(ANGE_SAMPLE_WORLD_REFLECTION)
+#elif defined(ANGE_SAMPLE_WORLD_REFLECTION) && !defined(ANGE_WATER_TRACE)
 layout(set = 1, binding = 40, std430) restrict readonly buffer VoxelGeometry {
 #elif defined(ANGE_STORE_SURFACE_RADIANCE)
 layout(set = 0, binding = 0, std430) restrict buffer VoxelGeometry {
@@ -39,7 +39,7 @@ uvec2 voxel_surface(int slot) {
 }
 
 #ifndef ANGE_VOXEL_CLEAR
-#if defined(MODE_VOXEL_CAPTURE) || defined(ANGE_SAMPLE_WORLD_REFLECTION)
+#if defined(MODE_VOXEL_CAPTURE) || (defined(ANGE_SAMPLE_WORLD_REFLECTION) && !defined(ANGE_WATER_TRACE))
 layout(set = 1, binding = 41, std140) uniform VoxelParams {
 #else
 layout(set = 0, binding = 1, std140) uniform VoxelParams {

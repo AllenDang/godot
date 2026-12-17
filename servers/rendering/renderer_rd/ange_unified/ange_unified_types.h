@@ -30,6 +30,9 @@
 
 #pragma once
 
+#include "servers/rendering/storage/water_view_medium.h"
+#include "water_render_contract.h"
+
 #include <cstdint>
 
 namespace RendererSceneRenderImplementation {
@@ -67,7 +70,7 @@ enum AngeGBufferFlags : uint32_t {
 	ANGE_GBUF_FLAG_THIN_GEOMETRY = (1u << 5),
 };
 
-// Exact std140 UBO shared by Subpass 0/1/2 and GI shaders (53 std140 vec4 slots).
+// Exact std140 UBO shared by Subpass 0/1/2 and GI shaders.
 struct alignas(16) AngeUnifiedParamsUBO {
 	float prev_view_proj[16];
 	float prev_view_depth_row[4];
@@ -80,7 +83,7 @@ struct alignas(16) AngeUnifiedParamsUBO {
 	float zbin_depth_params[4]; // x=log_scale, y=log_bias, z=contact shadow view distance limit, w=zbin_max_view_z
 
 	float gi_cascade_origin_inv_step[ANGE_GI_CASCADES][4];
-	float gi_cascade_scroll_offset[ANGE_GI_CASCADES][4]; // [0].xyz = voxel_valid/world_refl/disable_mask, [1].xyz = screen_gi_w/h/inv_w, [2].x = inv_h, .w = probe spacing
+	float gi_cascade_scroll_offset[ANGE_GI_CASCADES][4]; // [0].xyz = voxel_valid/world_refl/disable_mask, [1].xyz = screen_gi_w/h/inv_w, [2].xyz = inv_h/water grid height/caustic side, .w = probe spacing
 	float gi_params0[4]; // x=gi_intensity, y=multi_bounce_ao, z=screen_ao_intensity, w=spec_occ_strength
 	float gi_sky_ambient_top[4]; // rgb=zenith_irradiance, w=gi_enabled
 	float gi_sky_ambient_ground[4]; // rgb=ground_irradiance, w=prev_depth_valid
@@ -88,9 +91,27 @@ struct alignas(16) AngeUnifiedParamsUBO {
 	float sdsm_active;
 	float dir_soft_cone_radius[8]; // Precomputed PCSS emitter cone radius * soft_shadow_scale for directional lights 0..7.
 	float primary_sun_prev_clip_dir[4]; // Precomputed prev_view_proj * vec4(primary_sun_world_dir, 0.0) for SSCS.
+	WaterViewOptics water_view;
+	float water_budget[4]; // SSR steps, budget level (-1 for static low quality), caustic strength, fine-wave period scale.
+	float water_height_grid_bounds[4]; // Origin XZ, inverse span, grid width (0 disables).
+	float water_caustic_params[4];
+	float water_reflection_params[4]; // Active, history valid, shaft integral ready, lens droplet fade.
+	float water_tier_flags[4]; // Tier, flags, scale, unified water receivers active.
+	WaterNearProfile water_profile;
+	float shadow_dimensions[4]; // xy = atlas size, zw = last minmax tile (zero for the 1x1 fallback).
 	float view_to_prev_clip[16]; // Precomputed prev_view_proj * current_inv_view for single-multiply SSCS & screen-GI reprojection.
+	float prev_depth_scale[4]; // DRS scale for SSCS, independent of the water grid dimensions.
 };
 
-static_assert(sizeof(AngeUnifiedParamsUBO) == 912, "AngeUnifiedParamsUBO must remain 912 bytes for std140 layout parity");
+// Keep the shared water contract as an unchanged prefix.
+static_assert(offsetof(AngeUnifiedParamsUBO, shadow_dimensions) == WaterRenderContract::ubo_bytes);
+static_assert(offsetof(AngeUnifiedParamsUBO, view_to_prev_clip) == WaterRenderContract::ubo_bytes + 16);
+static_assert(sizeof(AngeUnifiedParamsUBO) == WaterRenderContract::ubo_bytes + 96);
+static_assert(offsetof(AngeUnifiedParamsUBO, water_height_grid_bounds) == WaterRenderContract::bounds_offset);
+static_assert(offsetof(AngeUnifiedParamsUBO, water_caustic_params) == WaterRenderContract::caustic_offset);
+static_assert(offsetof(AngeUnifiedParamsUBO, water_reflection_params) == WaterRenderContract::reflection_offset);
+static_assert(offsetof(AngeUnifiedParamsUBO, water_tier_flags) == WaterRenderContract::flags_offset);
+static_assert(offsetof(AngeUnifiedParamsUBO, water_profile) == WaterRenderContract::profile_offset);
+static_assert(offsetof(AngeUnifiedParamsUBO, water_profile) + offsetof(WaterNearProfile, control) == WaterRenderContract::profile_control_offset);
 
 } // namespace RendererSceneRenderImplementation

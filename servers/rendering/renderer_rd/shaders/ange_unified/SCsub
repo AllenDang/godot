@@ -7,7 +7,7 @@ if "RD_GLSL" in env["BUILDERS"]:
     gl_include_files = (
         [str(f) for f in Glob("*_inc.glsl")]
         + [str(f) for f in Glob("../*_inc.glsl")]
-        + ["../environment/mobile_fog_transport_inc.glsl", "../environment/height_fog_inc.glsl"]
+        + ["../environment/mobile_fog_transport_inc.glsl", "../environment/height_fog_inc.glsl", "../environment/water_view_inc.glsl"]
     )
 
     # Includes the GI pyramid, SSILVB and denoise compute stages.

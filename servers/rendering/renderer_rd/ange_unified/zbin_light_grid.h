@@ -46,6 +46,7 @@ class ZBinLightGrid {
 public:
 	struct LightEntry {
 		uint32_t packed_type_and_index; // [31:30] 0=Omni, 1=Spot, 2=Area; [29:0] light buffer index
+		uint32_t cull_mask;
 		Vector3 view_pos;
 		float radius;
 		float min_view_z;

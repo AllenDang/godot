@@ -179,6 +179,14 @@ void integrate_open_directions_2d(uint mask, hvec3 up_v, hvec3 view_v, hvec3 tan
 }
 #endif
 
+#ifndef AO_ONLY
+layout(constant_id = 8) const bool linear_radiance = false;
+hvec3 probe_radiance(ivec2 p, int lod) {
+	vec3 rgb = texelFetch(prev_color_mip_tex, p, lod).rgb;
+	return hvec3(linear_radiance ? gi_compress_highlights(rgb) : rgb);
+}
+#endif
+
 void main() {
 	ivec2 size = params.mip_size_hi[0].xy;
 	ivec2 p = min(ivec2(gl_FragCoord.xy), size - 1);
@@ -216,7 +224,8 @@ void main() {
 	float radius = params.radius;
 	float radius2 = radius * radius;
 	float inv_half_radius = 2.0 / max(radius, 1e-5);
-	float footprint = 1.0 / (abs(uv_per_meter.x) * fsize.x);
+	vec2 px_pm_vec = uv_per_meter * fsize;
+	float footprint = 1.0 / abs(px_pm_vec.x);
 	float base_thickness = min(max(0.30 * radius, 1.5 * footprint), 0.75 * radius);
 	uint h = hilbert_index(uvec2(p) & 63u);
 	vec2 noise = fract(0.5 + vec2(0.7548776865, 0.5698403120) * float(h));
@@ -277,7 +286,7 @@ void main() {
 		measure += slice_weight;
 		uint slice_mask = 0u;
 		vec2 axis_uv_pm = vec2(axis_h) * uv_per_meter;
-		float px_per_meter = length(axis_uv_pm * fsize);
+		float px_per_meter = length(vec2(axis_h) * px_pm_vec);
 		float jitter_s = fract(noise.y + float(slice) * 0.618033989);
 
 		[[dont_unroll]] for (int s = 0; s < step_count; s++) {
@@ -377,12 +386,12 @@ void main() {
 				bool need0 = weight0 > half(0.0);
 				bool need1 = weight1 > half(0.0);
 				if (need0 && need1) {
-					hvec3 rad0 = hvec3(texelFetch(prev_color_mip_tex, q0, lod).rgb);
-					hvec3 rad1 = hvec3(texelFetch(prev_color_mip_tex, q1, lod).rgb);
+					hvec3 rad0 = probe_radiance(q0, lod);
+					hvec3 rad1 = probe_radiance(q1, lod);
 					bounce += rad0 * weight0;
 					bounce += rad1 * weight1;
 				} else if (need0 || need1) {
-					bounce += hvec3(texelFetch(prev_color_mip_tex, need0 ? q0 : q1, lod).rgb) * (need0 ? weight0 : weight1);
+					bounce += probe_radiance(need0 ? q0 : q1, lod) * (need0 ? weight0 : weight1);
 				}
 			}
 #endif
