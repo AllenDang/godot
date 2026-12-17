@@ -167,7 +167,14 @@ public:
 	virtual void render_target_set_msaa_needs_resolve(RID p_render_target, bool p_needs_resolve) = 0;
 	virtual bool render_target_get_msaa_needs_resolve(RID p_render_target) const = 0;
 	virtual void render_target_do_msaa_resolve(RID p_render_target) = 0;
+	virtual void render_target_set_output_window(RID, int, bool = false) {}
+	virtual void render_target_update_output(RID, bool) {}
 	virtual void render_target_set_use_hdr(RID p_render_target, bool p_use_hdr) = 0;
+	virtual float render_target_get_display_paper_white(RID p_render_target) const { return 200.0f; }
+	virtual bool render_target_uses_hdr_ui_overlay(RID p_render_target) const { return false; }
+	virtual void render_target_set_ui_overlay_allowed(RID p_render_target, bool p_allowed) {}
+	virtual void render_target_set_ui_overlay_used(RID p_render_target, bool p_used) {}
+	virtual void render_target_set_hdr_ui_calibration(RID p_render_target, float p_paper_white_nits, float p_scrim_nits) {}
 	virtual bool render_target_is_using_hdr(RID p_render_target) const = 0;
 	virtual void render_target_set_use_debanding(RID p_render_target, bool p_use_debanding) = 0;
 	virtual bool render_target_is_using_debanding(RID p_render_target) const = 0;

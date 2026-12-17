@@ -33,6 +33,7 @@
 #include "core/math/projection.h"
 #include "core/math/transform_3d.h"
 #include "servers/rendering/renderer_rd/ange_unified/ange_unified_types.h"
+#include "servers/rendering/renderer_rd/pipeline_cache_rd.h"
 #include "servers/rendering/renderer_rd/shaders/ange_unified/gi_hiz_pyramid.glsl.gen.h"
 #include "servers/rendering/renderer_rd/shaders/ange_unified/gi_probe_update.glsl.gen.h"
 #include "servers/rendering/renderer_rd/shaders/ange_unified/gi_screen_denoise.glsl.gen.h"
@@ -49,6 +50,7 @@ struct ScreenGIHistory {
 	Transform3D camera;
 	Vector2 color_uv_offset;
 	float luminance_multiplier = 1.0f;
+	RID exposure;
 	Projection filtered_projection;
 	Transform3D filtered_camera;
 	uint32_t ping = 0;
@@ -65,6 +67,7 @@ struct ScreenGIHistory {
 		bool screen_trace = false;
 		bool ao_only = false;
 		bool filter = false;
+		bool spatial_filter = false;
 		bool populated = false;
 
 		Size2i mip_extents[5];
@@ -76,15 +79,20 @@ struct ScreenGIHistory {
 		RID guide_mip[5];
 		RID raw_gi_tex;
 		RID raw_bent_tex;
+		RID mid_gi_tex;
+		RID mid_bent_tex;
+		RID mid_sigma_tex;
 		RID filtered_gi_tex[2];
 		RID filtered_bent_tex[2];
 
 		RID guide_uset[2][5];
 		RID screen_uset[2];
-		RID denoise_uset[2];
+		RID denoise_p1_uset[2];
+		RID denoise_p2_uset[2];
 		struct PyramidEntry {
 			RID src_z;
 			RID src_color;
+			RID exposure;
 			RID uset;
 		};
 		PyramidEntry pyramid_l0[2][2];
@@ -125,7 +133,8 @@ private:
 	Vector3 last_rsm_center;
 	Vector3 last_rsm_sun_dir;
 	Vector3 prev_probe_sun_dir;
-	uint64_t last_rsm_gi_epoch = 0;
+	uint64_t last_rsm_epoch = 0;
+	uint64_t rsm_generation = 0;
 	bool rsm_valid = false;
 
 	Vector3 prev_cascade_origins[ANGE_GI_CASCADES];
@@ -134,6 +143,24 @@ private:
 	RID probe_shader_version;
 	RID probe_pipeline;
 	RID probe_params_ubo;
+	RID convergence_pipeline;
+	RID convergence_buffer;
+
+	class ProbeComparison : public RefCounted {
+		GDSOFTCLASS(ProbeComparison, RefCounted);
+
+	public:
+		bool equal = false;
+		static void receive(const PackedByteArray &p_bytes, const Ref<ProbeComparison> &p_result);
+	};
+	Ref<ProbeComparison> comparison;
+	uint32_t steady_frames = 0;
+	uint64_t probe_rsm_generation = 0;
+	Vector3 probe_sun_dir;
+	Color probe_sun_color;
+	Color probe_sky_top;
+	Color probe_sky_ground;
+	bool probe_rsm_valid = false;
 
 	enum ScreenVariant {
 		SCREEN_FULL,
@@ -142,28 +169,42 @@ private:
 		SCREEN_VARIANT_COUNT,
 	};
 
+	enum DenoiseVariant {
+		DENOISE_P1_DEPTH,
+		DENOISE_P1_GUIDE,
+		DENOISE_P2_DEPTH,
+		DENOISE_P2_GUIDE,
+		DENOISE_AO_ONLY,
+		DENOISE_VARIANT_COUNT,
+	};
+
 	GiScreenGuideShaderRD guide_shader;
 	RID guide_version;
-	RID guide_pipeline;
+	PipelineCacheRD guide_pipeline;
+	bool guide_supported = false;
+	bool use_packed_radiance = false;
+	bool use_packed_sigma = false;
 	GiHizPyramidShaderRD pyramid_shader;
 	RID pyramid_version;
-	RID pyramid_pipeline[5];
+	RID pyramid_pipeline[4];
 	GiScreenDenoiseShaderRD denoise_shader;
 	RID denoise_version;
-	RID denoise_pipeline[SCREEN_VARIANT_COUNT];
+	PipelineCacheRD denoise_pipeline[DENOISE_VARIANT_COUNT];
 
 	GiScreenProbesShaderRD screen_shader;
 	RID screen_shader_version;
-	RID screen_pipeline[SCREEN_VARIANT_COUNT];
+	PipelineCacheRD screen_pipeline[SCREEN_VARIANT_COUNT];
 	RID screen_params_ubo;
 
 	RID linear_sampler;
 	RID nearest_sampler;
 	RID fallback_white_2d;
+	RID fallback_exposure_2d;
 	RID fallback_bent;
 	struct ProbeUsetEntry {
 		RID prev_col;
 		RID prev_dep;
+		RID exposure;
 		RID uset;
 	};
 	ProbeUsetEntry probe_uset_cache[2][2];

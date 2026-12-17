@@ -5,6 +5,7 @@ layout(set = 0, binding = 4, std140) uniform ScreenGiParams {
 	mat4 camera_to_world;
 	mat4 view_to_history_clip;
 	vec4 history_depth_row;
+	vec4 history_uv; // inv_size.xy, delta_jitter_uv.xy
 	float radius;
 	float feedback_gain;
 	float luminance_multiplier;
@@ -67,3 +68,17 @@ vec3 depth_normal(sampler2D depths, ivec2 p, int lod, vec3 center) {
 	}
 	return p23 == 0.0 ? vec3(0.0, 0.0, 1.0) : normalize(-center);
 }
+
+uint pack_guide_normal(vec3 n) {
+	return packSnorm4x8(vec4(n, 0.0));
+}
+
+vec3 unpack_guide_normal(uint packed) {
+	return unpackSnorm4x8(packed).xyz;
+}
+
+#ifdef HALF_INC_H
+hvec3 unpack_guide_normal_h(uint packed) {
+	return hvec3(unpackSnorm4x8(packed).xyz);
+}
+#endif

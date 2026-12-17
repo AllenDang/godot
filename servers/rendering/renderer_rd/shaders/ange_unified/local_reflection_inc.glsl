@@ -31,7 +31,7 @@ void ange_accumulate_reflection(uint index, vec3 vertex, vec3 direction, float l
 	result.a += weight;
 }
 
-#if !defined(MODE_VOXEL_CAPTURE) && (!defined(ANGE_TILE_LIGHTING_PASS) || defined(TILE_WORLD_REFLECTIONS_ENABLED))
+#if !defined(MODE_VOXEL_CAPTURE) && (!defined(ANGE_TILE_LIGHTING_PASS) || (defined(TILE_WORLD_REFLECTIONS_ENABLED) && !defined(TILE_DEFER_SHARP_WORLD_REFL)))
 // Interpolate radiosity only across the same coplanar material. Neighboring
 // sheets, different emissive surfaces and hard corners keep their own values.
 vec3 ange_surface_radiance(ivec3 cell, int face, uvec2 material, vec3 hit, vec3 hit_normal) {
@@ -123,6 +123,30 @@ vec3 ange_refine_surface_radiance(vec3 hit, vec3 normal, vec3 radiance) {
 }
 #endif
 
+#if !defined(MODE_VOXEL_CAPTURE) && (!defined(ANGE_TILE_LIGHTING_PASS) || defined(TILE_WORLD_REFLECTIONS_ENABLED))
+float ange_world_reflection_broad(float roughness, float reflectance) {
+#if defined(CUSTOM_RADIANCE_USED) || defined(USE_LIGHTMAP)
+	// These forward variants only replace their existing sharp reflection.
+	return smoothstep(0.18, 0.35, roughness);
+#else
+	float alpha = roughness * roughness;
+	float a2 = alpha * alpha;
+	// Normal-incidence GGX half-vector slopes. For a 45-degree reflection cone,
+	// tan^2(half angle) is 3 - 2*sqrt(2). Normalize the tail to the rough endpoint.
+	const float cone_slope2 = 0.171572875;
+	float tail = a2 * (1.0 + cone_slope2) / (a2 + cone_slope2);
+	// Low-reflectance surfaces give up the expensive sharp query earlier.
+	float importance = smoothstep(0.04, 0.25, reflectance);
+	vec2 fade_range = mix(vec2(0.18, 0.35), vec2(0.65, 0.85), importance);
+	return mix(tail, 1.0, smoothstep(fade_range.x, fade_range.y, roughness));
+#endif
+}
+
+bool ange_needs_sharp_world_reflection(float roughness, float reflectance) {
+	return reflectance > 0.01 && ange_world_reflection_broad(roughness, reflectance) < 1.0;
+}
+#endif
+
 // Fill the uncovered part of a glossy reflection with the first world-space
 // surface it sees. The light cache contains emission, direct and bounced light.
 // An escaped ray retains the normal environment lookup.
@@ -134,22 +158,11 @@ void ange_reflect_world(vec3 world_pos, vec3 normal, vec3 direction, float rough
 	float available = 1.0 - local.a;
 	// A broad cosine integral and a sharp first hit share the uncovered energy.
 	// Coverage is premultiplied, so a missing surface leaves its share for the sky.
-#if defined(CUSTOM_RADIANCE_USED) || defined(USE_LIGHTMAP)
-	// These forward variants only replace their existing sharp reflection.
-	float broad = smoothstep(0.18, 0.35, roughness);
-#else
-	float alpha = roughness * roughness;
-	float a2 = alpha * alpha;
-	// Normal-incidence GGX half-vector slopes. For a 45-degree reflection cone,
-	// tan^2(half angle) is 3 - 2*sqrt(2). Normalize the tail to the rough endpoint.
-	const float cone_slope2 = 0.171572875;
-	float tail = a2 * (1.0 + cone_slope2) / (a2 + cone_slope2);
-	// Low-reflectance surfaces give up the expensive sharp query earlier.
-	float importance = smoothstep(0.04, 0.25, reflectance);
-	vec2 fade_range = mix(vec2(0.18, 0.35), vec2(0.65, 0.85), importance);
-	float broad = mix(tail, 1.0, smoothstep(fade_range.x, fade_range.y, roughness));
-#endif
+	float broad = ange_world_reflection_broad(roughness, reflectance);
 	local += vec4(broad_surface.rgb * material_visibility, broad_surface.a) * (available * broad);
+#if defined(ANGE_TILE_LIGHTING_PASS) && defined(TILE_DEFER_SHARP_WORLD_REFL)
+	return;
+#else
 	if (broad >= 1.0 || reflectance <= 0.01) {
 		return;
 	}
@@ -184,5 +197,6 @@ void ange_reflect_world(vec3 world_pos, vec3 normal, vec3 direction, float rough
 	}
 	// A first-hit ray already resolves external occlusion in this direction.
 	local += vec4(weight * material_visibility * radiance, weight);
+#endif
 #endif
 }

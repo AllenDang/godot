@@ -868,7 +868,11 @@ void MDCommandBuffer::_copy_texture_buffer(CopySource p_source,
 			}
 		}
 
-		if (!isArrayTexture(texture->textureType())) {
+		if (region.row_pitch) {
+			bytesPerRow = region.row_pitch;
+			bytesPerImg = pf.getBytesPerLayer(mtlPixFmt, bytesPerRow, buffImgHt);
+		}
+		if (!isArrayTexture(texture->textureType()) && texture->textureType() != MTL::TextureType3D) {
 			bytesPerImg = 0;
 		}
 
@@ -971,24 +975,44 @@ void MDCommandBuffer::render_clear_attachments(VectorView<RDD::AttachmentClear> 
 	float depth_value = 0;
 	uint32_t stencil_value = 0;
 
+	// Pre-populate active attachment pixel formats on the encoder so the clear pipeline
+	// matches the MTLRenderPassDescriptor even when clearing a subset of attachments.
+	if (render.pass->is_tile_fused) {
+		for (uint32_t idx = 0; idx < render.pass->attachments.size(); idx++) {
+			const MDAttachment &att = render.pass->attachments[idx];
+			if (att.getFirstUseSubpassIndex() != UINT32_MAX && (att.type & MDAttachmentType::Color) && att.metal_color_slot < ClearAttKey::COLOR_COUNT) {
+				key.set_color_format_readonly(att.metal_color_slot, att.format);
+			}
+		}
+	} else {
+		for (uint32_t i = 0; i < subpass.color_references.size() && i < ClearAttKey::COLOR_COUNT; i++) {
+			uint32_t idx = subpass.color_references[i].attachment;
+			if (idx != RDD::AttachmentReference::UNUSED) {
+				key.set_color_format_readonly(i, render.pass->attachments[idx].format);
+			}
+		}
+	}
+
 	for (uint32_t i = 0; i < p_attachment_clears.size(); i++) {
 		const RDD::AttachmentClear &attClear = p_attachment_clears[i];
 		uint32_t attachment_index;
 		if (attClear.aspect.has_flag(RDD::TEXTURE_ASPECT_COLOR_BIT)) {
 			attachment_index = attClear.color_attachment;
 		} else {
-			attachment_index = subpass.depth_stencil_reference.attachment;
+			attachment_index = render.pass->is_tile_fused ? render.pass->fused_depth_stencil_attachment : subpass.depth_stencil_reference.attachment;
 		}
 
 		const MDAttachment &mda = render.pass->attachments[attachment_index];
 		if (attClear.aspect.has_flag(RDD::TEXTURE_ASPECT_COLOR_BIT)) {
-			key.set_color_format(attachment_index, mda.format);
-
-			clear_colors[attachment_index] = simd_make_float4(
-					attClear.value.color.r,
-					attClear.value.color.g,
-					attClear.value.color.b,
-					attClear.value.color.a);
+			uint32_t slot = render.pass->is_tile_fused ? mda.metal_color_slot : attachment_index;
+			if (slot < ClearAttKey::COLOR_COUNT) {
+				key.set_color_format(slot, mda.format);
+				clear_colors[slot] = simd_make_float4(
+						attClear.value.color.r,
+						attClear.value.color.g,
+						attClear.value.color.b,
+						attClear.value.color.a);
+			}
 		}
 
 		if (attClear.aspect.has_flag(RDD::TEXTURE_ASPECT_DEPTH_BIT)) {
@@ -1273,7 +1297,11 @@ void MDCommandBuffer::render_begin_pass(RDD::RenderPassID p_render_pass, RDD::Fr
 	for (uint32_t i = 0; i < p_clear_values.size(); i++) {
 		render.clear_values[i] = p_clear_values[i];
 	}
-	render.is_rendering_entire_area = (p_rect.position == Point2i(0, 0)) && p_rect.size == fb->size;
+	// When render_area starts at (0, 0), MTLRenderPassDescriptor's renderTargetWidth/Height
+	// strictly bounds rasterization, LoadActionClear, and StoreActionStore to [0, width) x [0, height).
+	// Using hardware LoadActionClear avoids full-RT LoadActionLoad + ClearAttachments quad and
+	// preserves on-chip TBDR efficiency for tile-fused multipass pipelines under DRS.
+	render.is_rendering_entire_area = (p_rect.position == Point2i(0, 0));
 	render.frameBuffer = fb;
 	render_next_subpass();
 }

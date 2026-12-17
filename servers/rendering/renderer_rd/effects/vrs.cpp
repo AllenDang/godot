@@ -124,7 +124,7 @@ void VRS::update_vrs_texture(RID p_vrs_fb, RID p_render_target) {
 		if (vrs_mode == RSE::VIEWPORT_VRS_TEXTURE) {
 			RID vrs_texture = texture_storage->render_target_get_vrs_texture(p_render_target);
 			if (vrs_texture.is_valid()) {
-				RID rd_texture = texture_storage->texture_get_rd_texture(vrs_texture);
+				RID rd_texture = texture_storage->texture_get_rd_texture_for_sampling(vrs_texture);
 				int layers = texture_storage->texture_get_layers(vrs_texture);
 				if (rd_texture.is_valid()) {
 					// Copy into our density buffer
@@ -137,7 +137,7 @@ void VRS::update_vrs_texture(RID p_vrs_fb, RID p_render_target) {
 			if (interface.is_valid() && interface->get_vrs_texture_format() == XRInterface::XR_VRS_TEXTURE_FORMAT_UNIFIED) {
 				RID vrs_texture = interface->get_vrs_texture();
 				if (vrs_texture.is_valid()) {
-					RID rd_texture = texture_storage->texture_get_rd_texture(vrs_texture);
+					RID rd_texture = texture_storage->texture_get_rd_texture_for_sampling(vrs_texture);
 					int layers = texture_storage->texture_get_layers(vrs_texture);
 
 					if (rd_texture.is_valid()) {

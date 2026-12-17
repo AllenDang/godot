@@ -63,7 +63,12 @@ float ange_area_shadow(uint idx, vec3 vertex, vec3 normal) {
 	float emitter_size = area_lights.data[idx].soft_shadow_size;
 	uint samples = sc_penumbra_shadow_samples();
 	float visibility;
-	if (sc_use_light_soft_shadows() && emitter_size > 0.0 && samples > 0u) {
+#ifdef ANGE_TILE_LIGHTING_PASS
+	bool soft_shadows = sc_tile_area_shadows();
+#else
+	bool soft_shadows = sc_use_light_soft_shadows();
+#endif
+	if (soft_shadows && emitter_size > 0.0 && samples > 0u) {
 		vec3 up = abs(dir.z) < 0.999 ? vec3(0.0, 0.0, 1.0) : vec3(0.0, 1.0, 0.0);
 		vec3 tangent = normalize(cross(up, dir));
 		mat2x3 basis = mat2x3(tangent, cross(tangent, dir)) * (emitter_size * blur);
@@ -90,7 +95,7 @@ float ange_area_shadow(uint idx, vec3 vertex, vec3 normal) {
 			vec2 offset = disk * scene_data.penumbra_shadow_kernel[i].xy;
 			vec3 ray = normalize(normalize(local + basis * offset) + bias);
 			vec2 uv = ange_area_shadow_uv(ray, rect);
-			visibility += texture(sampler2DShadow(shadow_atlas, shadow_sampler), vec3(uv, compare_depth));
+			visibility += textureLod(sampler2DShadow(shadow_atlas, shadow_sampler), vec3(uv, compare_depth), 0.0);
 		}
 		visibility /= float(samples);
 	} else {

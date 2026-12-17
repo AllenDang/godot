@@ -57,13 +57,14 @@ enum AngeShadingModel : uint32_t {
 	ANGE_SHADING_CHARACTER = 3,
 };
 
-// Per-pixel bitflags stored in GBuf2.a (8 bits).
+// GBuf2.a stores flags in bits 0..5 and the receiver mask slot (0..3) in bits 6..7.
 enum AngeGBufferFlags : uint32_t {
 	ANGE_GBUF_FLAG_VALID = (1u << 0),
 	ANGE_GBUF_FLAG_SHADOWS_DISABLED = (1u << 1),
 	ANGE_GBUF_FLAG_AMBIENT_DISABLED = (1u << 2),
 	ANGE_GBUF_FLAG_FOG_DISABLED = (1u << 3),
 	ANGE_GBUF_FLAG_SPECULAR_OCCLUSION_DISABLED = (1u << 4),
+	ANGE_GBUF_FLAG_THIN_GEOMETRY = (1u << 5),
 };
 
 // Exact std140 UBO shared by Subpass 0/1/2 and GI shaders (53 std140 vec4 slots).
@@ -76,7 +77,7 @@ struct alignas(16) AngeUnifiedParamsUBO {
 	float capsule_p1_strength[ANGE_MAX_CAPSULE_SHADOWS][4];
 	uint32_t capsule_and_zbin_counts[4]; // x=capsule_count, y=tile_cols, z=tile_rows, w=zbin_light_count
 
-	float zbin_depth_params[4]; // x=log_scale, y=log_bias, z=inv_tile_px, w=omni_count_packed
+	float zbin_depth_params[4]; // x=log_scale, y=log_bias, z=contact shadow view distance limit, w=zbin_max_view_z
 
 	float gi_cascade_origin_inv_step[ANGE_GI_CASCADES][4];
 	float gi_cascade_scroll_offset[ANGE_GI_CASCADES][4]; // [0].xyz = voxel_valid/world_refl/disable_mask, [1].xyz = screen_gi_w/h/inv_w, [2].x = inv_h, .w = probe spacing
@@ -87,8 +88,9 @@ struct alignas(16) AngeUnifiedParamsUBO {
 	float sdsm_active;
 	float dir_soft_cone_radius[8]; // Precomputed PCSS emitter cone radius * soft_shadow_scale for directional lights 0..7.
 	float primary_sun_prev_clip_dir[4]; // Precomputed prev_view_proj * vec4(primary_sun_world_dir, 0.0) for SSCS.
+	float view_to_prev_clip[16]; // Precomputed prev_view_proj * current_inv_view for single-multiply SSCS & screen-GI reprojection.
 };
 
-static_assert(sizeof(AngeUnifiedParamsUBO) == 848, "AngeUnifiedParamsUBO must remain 848 bytes for std140 layout parity");
+static_assert(sizeof(AngeUnifiedParamsUBO) == 912, "AngeUnifiedParamsUBO must remain 912 bytes for std140 layout parity");
 
 } // namespace RendererSceneRenderImplementation

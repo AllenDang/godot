@@ -68,6 +68,9 @@ void RendererEnvironmentStorage::environment_free(RID p_rid) {
 		RendererRD::AerialPerspective::get_singleton()->free_environment(p_rid);
 	}
 #endif
+	if (motion_blur_count && environment_get_motion_blur_settings(p_rid).enabled) {
+		--motion_blur_count;
+	}
 	environment_owner.free(p_rid);
 }
 
@@ -948,6 +951,42 @@ RendererEnvironmentStorage::UnifiedLighting RendererEnvironmentStorage::environm
 	return env ? env->unified_lighting : UnifiedLighting();
 }
 
+void RendererEnvironmentStorage::environment_set_motion_blur(RID p_env, bool p_enabled, float p_shutter_angle, float p_max_radius_px) {
+	Environment *env = environment_owner.get_or_null(p_env);
+	ERR_FAIL_NULL(env);
+	ERR_FAIL_COND(!(p_shutter_angle >= 0 && p_shutter_angle <= 360 && p_max_radius_px >= 4 && p_max_radius_px <= 48));
+	if (env->motion_blur.enabled != p_enabled) {
+		motion_blur_count += p_enabled ? 1 : -1;
+	}
+	env->motion_blur = { p_enabled, p_shutter_angle, p_max_radius_px };
+}
+
+RendererEnvironmentStorage::MotionBlurSettings RendererEnvironmentStorage::environment_get_motion_blur_settings(RID p_env) const {
+	const Environment *env = environment_owner.get_or_null(p_env);
+	return env ? env->motion_blur : MotionBlurSettings();
+}
+
+Dictionary RendererEnvironmentStorage::environment_get_motion_blur(RID p_env) const {
+	const MotionBlurSettings blur = environment_get_motion_blur_settings(p_env);
+	Dictionary state;
+	state[SNAME("enabled")] = blur.enabled;
+	state[SNAME("shutter_angle")] = blur.shutter_angle;
+	state[SNAME("max_radius_px")] = blur.max_radius_px;
+	return state;
+}
+
+const Dictionary &RendererEnvironmentStorage::environment_get_postfx_state(RID p_env) const {
+	const Environment *env = environment_owner.get_or_null(p_env);
+	static const Dictionary empty;
+	return env ? env->postfx_state : empty;
+}
+
+void RendererEnvironmentStorage::environment_set_postfx_state(RID p_env, const Dictionary &p_state) {
+	Environment *env = environment_owner.get_or_null(p_env);
+	ERR_FAIL_NULL(env);
+	env->postfx_state = p_state.duplicate(true);
+}
+
 void RendererEnvironmentStorage::environment_set_unified_lighting(RID p_env, const Dictionary &p_options) {
 	Environment *env = environment_owner.get_or_null(p_env);
 	ERR_FAIL_NULL(env);
@@ -986,6 +1025,9 @@ void RendererEnvironmentStorage::environment_set_unified_lighting(RID p_env, con
 			prev.capsule_shadows != next.capsule_shadows || prev.world_reflections != next.world_reflections ||
 			prev.screen_quality != next.screen_quality || prev.world_rays != next.world_rays ||
 			prev.world_refresh_frames != next.world_refresh_frames || prev.cascade_distribution != next.cascade_distribution) {
+		if (prev.directional_shadows != next.directional_shadows || prev.cascade_distribution != next.cascade_distribution || prev.far_leaf_cutout != next.far_leaf_cutout) {
+			RendererUtilities::bump_shadow_mutation_epoch();
+		}
 		env->unified_lighting = next;
 		RendererUtilities::bump_gi_scene_mutation_epoch();
 	}

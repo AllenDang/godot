@@ -14,6 +14,7 @@ layout(push_constant, std430) uniform Params {
 	vec2 pad;
 	float luminance_multiplier;
 	float brightness_multiplier;
+	vec4 flat_background;
 }
 params;
 
@@ -49,6 +50,7 @@ layout(push_constant, std430) uniform Params {
 	vec2 border_size;
 	float luminance_multiplier;
 	float brightness_multiplier;
+	vec4 flat_background;
 }
 params;
 
@@ -80,7 +82,7 @@ layout(set = 0, binding = 2, std140) uniform SkySceneData {
 	float z_far; // 4 - 52
 	uint directional_light_count; // 4 - 56
 	bool fog_use_legacy_blending; // 4 - 60
-	uint pad1; // 4 - 64
+	uint sky_flags; // 4 - 64 (bit 0 = ACEScg AP1 working space)
 	HeightFogData height_fog;
 	mat4 height_fog_world_from_view;
 	mat4 height_fog_sky_orientation;
@@ -256,6 +258,8 @@ float atan2_approx(float y, float x) {
 	return r;
 }
 
+layout(set=2,binding=6) uniform texture2DArray sky_pre_exposure;
+
 void main() {
 	vec2 uv = uv_interp * 0.5 + 0.5;
 	vec3 cube_normal;
@@ -367,7 +371,7 @@ void main() {
 #CODE : SKY
 	}
 
-	frag_color.rgb = color;
+	frag_color.rgb = params.flat_background.w != 0.0 ? params.flat_background.rgb : color;
 	frag_color.a = alpha;
 
 	// Apply environment 'brightness' setting separately before fog to ensure consistent luminance.
@@ -418,12 +422,29 @@ void main() {
 
 	// For mobile renderer we're multiplying by 0.5 as we're using a UNORM buffer.
 	// For both mobile and clustered, we also bake in the exposure value for the environment and camera.
-	frag_color.rgb = frag_color.rgb * params.luminance_multiplier;
+	if (params.flat_background.w < 0.0) {
+		frag_color.rgb = params.flat_background.rgb * params.brightness_multiplier;
+	}
+	frag_color.rgb *= params.luminance_multiplier;
 
 	// Blending is disabled for Sky, so alpha doesn't blend.
 	// Alpha is used for subsurface scattering so make sure it doesn't get applied to Sky.
 	if (!AT_CUBEMAP_PASS && !AT_HALF_RES_PASS && !AT_QUARTER_RES_PASS) {
+		if ((sky_scene_data.sky_flags & 1u) != 0u) {
+			const mat3 sky_rec709_to_ap1 = mat3(
+					0.613097, 0.070194, 0.020616,
+					0.339523, 0.916354, 0.109570,
+					0.047379, 0.013452, 0.869815);
+			frag_color.rgb = max(sky_rec709_to_ap1 * frag_color.rgb, vec3(0.0));
+		}
 		frag_color.a = 0.0;
+#ifdef USE_MULTIVIEW
+		int eye = int(ViewIndex);
+#else
+		int eye = 0;
+#endif
+		float P = texelFetch(sampler2DArray(sky_pre_exposure, SAMPLER_LINEAR_CLAMP), ivec3(0, 0, eye), 0).r;
+		frag_color.rgb = clamp(frag_color.rgb * P, vec3(0.0), vec3(65000.0));
 	}
 
 #ifdef USE_DEBANDING

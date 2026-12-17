@@ -79,8 +79,11 @@ public:
 #pragma mark - Metal-specific methods
 
 	// Platform-specific data for the Windows embedded in this driver.
+	void window_set_wide_gamut(DisplayServerEnums::WindowID p_window, bool p_enabled);
+
 	struct WindowPlatformData {
 		CA::MetalLayer *layer;
+		bool wide_gamut;
 	};
 
 	class API_AVAILABLE(macos(11.0), ios(14.0), tvos(14.0)) Surface {
@@ -97,11 +100,14 @@ public:
 		// BT.2408 recommendation of 203 nits for HDR Reference White, rounded to 200
 		// to be a more pleasant player-facing value.
 		float hdr_reference_luminance = 200.0f;
-		float hdr_max_luminance = 1000.0f;
-		// linear_luminance_scale must always equal hdr_reference_luminance on Apple platforms.
+		float hdr_max_luminance = DEFAULT_HDR_MAX_LUMINANCE;
+		// Physical brightness of EDR linear 1.0 at the current display setting.
 		float hdr_linear_luminance_scale = 200.0f;
 		bool needs_resize = false;
 		bool hdr_output = false;
+		bool wide_gamut = false;
+
+		Error configure_layer(CA::MetalLayer *p_layer, RDD::DataFormat &r_format, RDD::ColorSpace &r_color_space);
 
 		Surface(MTL::Device *p_device) :
 				device(p_device) {}

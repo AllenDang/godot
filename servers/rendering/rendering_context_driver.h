@@ -40,13 +40,20 @@ class RenderingDeviceDriver;
 
 class RenderingContextDriver {
 public:
+	static constexpr float DEFAULT_HDR_MAX_LUMINANCE = 1000.f;
 	typedef uint64_t SurfaceID;
 
 private:
-	HashMap<DisplayServerEnums::WindowID, SurfaceID> window_surface_map;
+	struct WindowSurface {
+		SurfaceID surface = 0;
+		float edr_headroom = 0.f; // Supplied by the OS for EDR-capable windows.
+	};
+	HashMap<DisplayServerEnums::WindowID, WindowSurface> window_surface_map;
 
 public:
 	SurfaceID surface_get_from_window(DisplayServerEnums::WindowID p_window) const;
+	void window_set_edr_headroom(DisplayServerEnums::WindowID p_window, float p_headroom);
+	float window_get_edr_headroom(DisplayServerEnums::WindowID p_window) const;
 	Error window_create(DisplayServerEnums::WindowID p_window, const void *p_platform_data);
 	void window_set_size(DisplayServerEnums::WindowID p_window, uint32_t p_width, uint32_t p_height);
 	void window_set_vsync_mode(DisplayServerEnums::WindowID p_window, DisplayServerEnums::VSyncMode p_vsync_mode);

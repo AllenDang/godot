@@ -1,4 +1,22 @@
-#[compute]
+#[vertex]
+
+#version 450
+
+#VERSION_DEFINES
+
+void main() {
+	vec2 pos;
+	if (gl_VertexIndex == 0) {
+		pos = vec2(-1.0, -1.0);
+	} else if (gl_VertexIndex == 1) {
+		pos = vec2(-1.0, 3.0);
+	} else {
+		pos = vec2(3.0, -1.0);
+	}
+	gl_Position = vec4(pos, 0.0, 1.0);
+}
+
+#[fragment]
 
 #version 450
 
@@ -6,28 +24,34 @@
 
 #include "gi_screen_common_inc.glsl"
 
-layout(local_size_x = 8, local_size_y = 8) in;
-layout(rgba32f, set = 0, binding = 0) uniform writeonly image2D guide;
+layout(location = 0) out uvec2 out_guide;
 layout(set = 0, binding = 1) uniform sampler2D depth_level;
 
-void main() {
-	ivec2 p = ivec2(gl_GlobalInvocationID.xy);
-	ivec2 size = imageSize(guide);
-	if (any(greaterThanEqual(p, size))) {
-		return;
-	}
-	float z = texelFetch(depth_level, p, 0).r;
-	if (z >= SKY_DEPTH) {
-		imageStore(guide, p, vec4(0.0, 0.0, 0.0, z));
-		return;
-	}
-	ivec2 hi = size - 1;
-	ivec2 l = max(p - ivec2(1, 0), ivec2(0)), r = min(p + ivec2(1, 0), hi);
-	ivec2 u_c = max(p - ivec2(0, 1), ivec2(0)), d_c = min(p + ivec2(0, 1), hi);
-	float dl = texelFetch(depth_level, l, 0).r, dr = texelFetch(depth_level, r, 0).r;
-	float du = texelFetch(depth_level, u_c, 0).r, dd = texelFetch(depth_level, d_c, 0).r;
+layout(push_constant, std430) uniform GuidePush {
+	ivec4 pc_level;
+}
+pc;
 
-	vec2 inv_size = 1.0 / vec2(size);
+void main() {
+	ivec2 hi = params.mip_size_hi[pc.pc_level.x].zw;
+	ivec2 p = min(ivec2(gl_FragCoord.xy), hi);
+	vec2 inv_size = intBitsToFloat(pc.pc_level.yz);
+	// Gather order is bottom-left, bottom-right, top-right, top-left.
+	// Center the two footprints at opposite corners of p. The sampler clamps at the edges.
+	vec4 g_tl = textureGather(depth_level, vec2(p) * inv_size, 0);
+	float z = g_tl.y;
+	if (z >= SKY_DEPTH) {
+		out_guide = uvec2(0u, floatBitsToUint(z));
+		return;
+	}
+	vec4 g_br = textureGather(depth_level, vec2(p + 1) * inv_size, 0);
+	float dl = g_tl.x;
+	float dr = g_br.z;
+	float du = g_tl.z;
+	float dd = g_br.x;
+
+	// Preserve the original UV rounding before the FMA. Reassociating with mip_sb
+	// can move a reconstructed normal across a packSnorm4x8 quantization boundary.
 	vec2 step_xy = params.uv_to_view_sb.xy * inv_size;
 	vec2 u = fma((vec2(p) + 0.5) * inv_size, params.uv_to_view_sb.xy, params.uv_to_view_sb.zw);
 	float p23 = params.proj[2][3];
@@ -35,17 +59,17 @@ void main() {
 	float cw = fma(-z, p23, p33);
 	vec3 center = vec3(u * cw, -z);
 
-	bool left = l.x != p.x && (r.x == p.x || abs(dl - z) < abs(dr - z));
-	bool up = u_c.y != p.y && (d_c.y == p.y || abs(du - z) < abs(dd - z));
+	bool left = p.x > 0 && (p.x == hi.x || abs(dl - z) < abs(dr - z));
+	bool up = p.y > 0 && (p.y == hi.y || abs(du - z) < abs(dd - z));
 
 	float zx = left ? dl : dr;
 	float cwx = fma(-zx, p23, p33);
-	float ux = u.x + (left ? -step_xy.x : (r.x != p.x ? step_xy.x : 0.0));
+	float ux = u.x + (left ? -step_xy.x : (p.x < hi.x ? step_xy.x : 0.0));
 	vec3 dx = vec3(ux * cwx, u.y * cwx, -zx) - center;
 
 	float zy = up ? du : dd;
 	float cwy = fma(-zy, p23, p33);
-	float uy = u.y + (up ? -step_xy.y : (d_c.y != p.y ? step_xy.y : 0.0));
+	float uy = u.y + (up ? -step_xy.y : (p.y < hi.y ? step_xy.y : 0.0));
 	vec3 dy = vec3(u.x * cwy, uy * cwy, -zy) - center;
 
 	vec3 n = cross(left ? -dx : dx, up ? dy : -dy);
@@ -57,5 +81,5 @@ void main() {
 	} else {
 		res = p23 == 0.0 ? vec3(0.0, 0.0, 1.0) : normalize(-center);
 	}
-	imageStore(guide, p, vec4(res, z));
+	out_guide = uvec2(pack_guide_normal(res), floatBitsToUint(z));
 }

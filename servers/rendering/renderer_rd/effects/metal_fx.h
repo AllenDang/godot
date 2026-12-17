@@ -50,6 +50,7 @@ namespace RendererRD {
 
 struct MFXSpatialContext {
 	MTLFX::SpatialScalerBase *scaler = nullptr;
+	RDD::DataFormat output_format = RDD::DATA_FORMAT_MAX;
 	MFXSpatialContext() = default;
 	~MFXSpatialContext();
 };
@@ -75,7 +76,7 @@ class MFXSpatialEffect : public SpatialUpscaler {
 
 public:
 	virtual const Span<char> get_label() const final { return "MetalFX Spatial Upscale"; }
-	virtual void ensure_context(Ref<RenderSceneBuffersRD> p_render_buffers) final;
+	virtual void ensure_context(Ref<RenderSceneBuffersRD> p_render_buffers, RID p_destination) final;
 	virtual void process(Ref<RenderSceneBuffersRD> p_render_buffers, RID p_src, RID p_dst) final;
 
 	struct CreateParams {
@@ -105,9 +106,10 @@ class MFXTemporalEffect {
 		MTLFX::TemporalScalerBase *scaler = nullptr;
 		RDD::TextureID src;
 		RDD::TextureID depth;
-		RDD::TextureID motion;
+		RDD::TextureID motion, reactive;
 		RDD::TextureID exposure;
 		Vector2 jitter_offset;
+		Vector2i input_content_size;
 		RDD::TextureID dst;
 		bool reset = false;
 
@@ -116,8 +118,10 @@ class MFXTemporalEffect {
 				RDD::TextureID p_src,
 				RDD::TextureID p_depth,
 				RDD::TextureID p_motion,
+				RDD::TextureID p_reactive,
 				RDD::TextureID p_exposure,
 				Vector2 p_jitter_offset,
+				Vector2i p_input_content_size,
 				RDD::TextureID p_dst,
 				const MFXTemporalContext &p_ctx,
 				bool p_reset) :
@@ -126,8 +130,10 @@ class MFXTemporalEffect {
 				src(p_src),
 				depth(p_depth),
 				motion(p_motion),
+				reactive(p_reactive),
 				exposure(p_exposure),
 				jitter_offset(p_jitter_offset),
+				input_content_size(p_input_content_size),
 				dst(p_dst),
 				reset(p_reset) {}
 
@@ -151,9 +157,10 @@ public:
 		RDD::DataFormat input_format;
 		RDD::DataFormat depth_format;
 		RDD::DataFormat motion_format;
-		RDD::DataFormat reactive_format;
+		RDD::DataFormat reactive_format = RDD::DATA_FORMAT_MAX;
 		RDD::DataFormat output_format;
 		Vector2 motion_vector_scale;
+		bool dynamic_resolution = false;
 	};
 
 	MFXTemporalContext *create_context(CreateParams p_params) const;
@@ -161,10 +168,11 @@ public:
 	struct Params {
 		RID src;
 		RID depth;
-		RID motion;
+		RID motion, reactive;
 		RID exposure;
 		RID dst;
 		Vector2 jitter_offset;
+		Vector2i input_content_size;
 		bool reset = false;
 	};
 

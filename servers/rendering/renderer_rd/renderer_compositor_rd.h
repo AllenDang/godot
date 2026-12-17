@@ -84,12 +84,17 @@ protected:
 
 		uint32_t layer; // 4 - 68
 		uint32_t source_is_srgb; // 4 - 72
-		uint32_t use_debanding; // 4 - 76
+		int32_t dither_levels; // 4 - 76
 		uint32_t target_color_space; // 4 - 80
 
 		float reference_multiplier; // 4 - 84
 		float output_max_value; // 4 - 88
-		uint32_t pad[2]; // 8 - 96 (padding to reach 16-byte boundary)
+		uint32_t frame_index, source_space; // 8 - 96
+
+		float ui_paper_white_scale; // 4 - 100
+		float hdr_ui_scrim_scale; // 4 - 104
+		uint32_t use_ui_overlay; // 4 - 108
+		uint32_t pad_ui; // 4 - 112
 	};
 
 	struct BlitPipelines {
@@ -104,9 +109,14 @@ protected:
 		RID index_buffer;
 		RID array;
 		RID sampler;
+		RID stbn_texture;
 	} blit;
 
-	HashMap<RID, RID> render_target_descriptors;
+	struct BlitDescriptor {
+		RID uniform_set;
+		RID ui_texture;
+	};
+	HashMap<RID, BlitDescriptor> render_target_descriptors;
 
 	double time = 0.0;
 	double delta = 0.0;
@@ -163,6 +173,7 @@ public:
 		low_end = false;
 	}
 
+	RID get_stbn_texture();
 	static RendererCompositorRD *get_singleton() { return singleton; }
 	RendererCompositorRD();
 	~RendererCompositorRD();

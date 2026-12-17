@@ -88,6 +88,9 @@ public:
 
 	virtual void material_set_next_pass(RID p_material, RID p_next_material) = 0;
 
+	virtual void material_set_postfx_hints(RID p_material, int p_translucency_stage, float p_reactive, bool p_motion_vectors) {}
+	virtual Dictionary material_get_postfx_hints(RID p_material) const { return Dictionary(); }
+
 	virtual bool material_is_animated(RID p_material) = 0;
 	virtual bool material_casts_shadows(RID p_material) = 0;
 	virtual RSE::CullMode material_get_cull_mode(RID p_material) const = 0;

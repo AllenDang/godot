@@ -319,6 +319,9 @@ public:
 	enum ColorSpace {
 		COLOR_SPACE_REC709_LINEAR,
 		COLOR_SPACE_REC709_NONLINEAR_SRGB,
+		COLOR_SPACE_DISPLAY_P3_SRGB,
+		COLOR_SPACE_DISPLAY_P3_LINEAR,
+		COLOR_SPACE_REC2020_PQ,
 		COLOR_SPACE_MAX,
 	};
 
@@ -1038,6 +1041,7 @@ public:
 		SUPPORTS_HDR_OUTPUT,
 		SUPPORTS_RASTERIZATION_RATE_MAP,
 		SUPPORTS_GPU_MAPPABLE_BUFFER,
+		SUPPORTS_DEPTH_INPUT_ATTACHMENT,
 	};
 
 	enum SubgroupOperations {
@@ -1054,6 +1058,7 @@ public:
 	// Driver workarounds that require higher level code and cannot be solely implemented in RenderingDeviceDriver.
 	struct DriverWorkarounds {
 		bool avoid_compute_after_draw = false;
+		bool avoid_draw_after_compute = false;
 		bool dont_print_on_render_pipeline_creation_failure = false;
 		bool disable_ubershaders = false;
 		bool avoid_store_op_dont_care_in_draw_list_with_no_bound_pipeline = false;
@@ -1070,6 +1075,11 @@ protected:
 	/*****************/
 
 	static const char *const FORMAT_NAMES[DATA_FORMAT_MAX];
+
+public:
+	static const char *get_data_format_name(DataFormat p_format) { return FORMAT_NAMES[p_format]; }
+
+protected:
 
 	/*****************/
 	/**** TEXTURE ****/

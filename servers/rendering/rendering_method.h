@@ -54,11 +54,14 @@ public:
 	virtual void camera_set_orthogonal(RID p_camera, float p_size, float p_z_near, float p_z_far) = 0;
 	virtual void camera_set_frustum(RID p_camera, float p_size, Vector2 p_offset, float p_z_near, float p_z_far) = 0;
 	virtual void camera_set_transform(RID p_camera, const Transform3D &p_transform) = 0;
+	virtual void camera_notify_cut(RID p_camera) = 0;
 	virtual void camera_set_cull_mask(RID p_camera, uint32_t p_layers) = 0;
 	virtual void camera_set_environment(RID p_camera, RID p_env) = 0;
 	virtual void camera_set_camera_attributes(RID p_camera, RID p_attributes) = 0;
 	virtual void camera_set_compositor(RID p_camera, RID p_compositor) = 0;
 	virtual void camera_set_use_vertical_aspect(RID p_camera, bool p_enable) = 0;
+	virtual bool camera_uses_motion_blur(RID p_camera, RID p_scenario) = 0;
+	virtual bool camera_uses_physical_dof(RID p_camera, RID p_scenario) const = 0;
 	virtual bool is_camera(RID p_camera) const = 0;
 
 	virtual RID occluder_allocate() = 0;
@@ -287,6 +290,10 @@ public:
 
 	// SSAO
 	virtual Dictionary environment_get_unified_lighting_state(RID p_env) const = 0;
+	virtual void environment_set_motion_blur(RID p_env, bool p_enabled, float p_shutter_angle, float p_max_radius_px) = 0;
+	virtual Dictionary environment_get_motion_blur(RID p_env) const = 0;
+	virtual void environment_set_postfx_state(RID p_env, const Dictionary &p_state) = 0;
+	virtual Dictionary environment_get_postfx_state(RID p_env) const = 0;
 	virtual void environment_set_unified_lighting(RID p_env, const Dictionary &p_options) = 0;
 	virtual void environment_set_ssao(RID p_env, bool p_enable, float p_radius, float p_intensity, float p_power, float p_detail, float p_horizon, float p_sharpness, float p_light_affect, float p_ao_channel_affect) = 0;
 

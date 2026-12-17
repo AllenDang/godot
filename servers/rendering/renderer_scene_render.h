@@ -241,6 +241,10 @@ public:
 
 	// SSAO
 	Dictionary environment_get_unified_lighting_state(RID p_env) const;
+	void environment_set_motion_blur(RID p_env, bool p_enabled, float p_shutter_angle, float p_max_radius_px);
+	Dictionary environment_get_motion_blur(RID p_env) const;
+	void environment_set_postfx_state(RID p_env, const Dictionary &p_state);
+	Dictionary environment_get_postfx_state(RID p_env) const;
 	void environment_set_unified_lighting(RID p_env, const Dictionary &p_options);
 	void environment_set_ssao(RID p_env, bool p_enable, float p_radius, float p_intensity, float p_power, float p_detail, float p_horizon, float p_sharpness, float p_light_affect, float p_ao_channel_affect);
 	bool environment_get_ssao_enabled(RID p_env) const;
@@ -311,6 +315,7 @@ public:
 
 	struct RenderShadowData {
 		RID light;
+		RID scenario; // Directional atlas ownership.
 		int pass = 0;
 		PagedArray<RenderGeometryInstance *> instances;
 	};
@@ -333,6 +338,8 @@ public:
 	};
 
 	struct CameraData {
+		RID camera;
+		uint64_t cut_revision = 0;
 		// flags
 		uint32_t view_count;
 		bool is_orthogonal;

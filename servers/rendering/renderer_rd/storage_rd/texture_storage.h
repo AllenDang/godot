@@ -181,6 +181,7 @@ private:
 
 		RenderTarget *render_target = nullptr;
 		bool is_render_target;
+		bool used_by_3d_material = false;
 		bool is_proxy;
 
 		Ref<Image> image_cache_2d;
@@ -403,7 +404,13 @@ private:
 		uint32_t view_count;
 		RID color;
 		Vector<RID> color_slices;
+		bool color_storage_required = false;
 		RID color_multisample; // Needed when 2D MSAA is enabled.
+		RID ui_overlay; // Lazy RGBA8_UNORM premul sRGB 2D UI layer for HDR10/EDR root viewports.
+		bool ui_overlay_used = false;
+		bool ui_overlay_allowed = true;
+		float ui_paper_white_nits = 0.0f; // <= 1.0 => follow display paper white.
+		float hdr_ui_scrim_nits = 250.0f; // Soft luminance ceiling behind UI in HDR10/EDR.
 
 		RSE::ViewportMSAA msaa = RSE::VIEWPORT_MSAA_DISABLED; // 2D MSAA mode
 		bool msaa_needs_resolve = false; // 2D MSAA needs resolved
@@ -415,7 +422,15 @@ private:
 
 		bool is_transparent = false;
 		bool use_hdr = false;
+		int output_window = -1;
+		bool intermediate = false; // Sampled by a parent Canvas in linear Rec.709.
+		RD::ScreenOutput display;
+		bool linear_composition() const { return use_hdr || output_window >= 0; }
+		bool uses_hdr_ui_overlay() const {
+			return ui_overlay_allowed && !intermediate && output_window >= 0 && display.extended() && !is_transparent && overridden.color.is_null() && size.width > 0 && size.height > 0;
+		}
 		bool use_debanding = false;
+		bool use_ign = false;
 
 		bool sdf_enabled = false;
 
@@ -500,6 +515,8 @@ private:
 
 	void _clear_render_target(RenderTarget *rt);
 	void _update_render_target(RenderTarget *rt);
+	void _update_render_target_views(RenderTarget *rt);
+	bool _ensure_color_storage(RenderTarget *rt);
 	void _create_render_target_backbuffer(RenderTarget *rt);
 	void _render_target_allocate_sdf(RenderTarget *rt);
 	void _render_target_clear_sdf(RenderTarget *rt);
@@ -641,6 +658,7 @@ public:
 
 	virtual void texture_rd_initialize(RID p_texture, const RID &p_rd_texture, const RSE::TextureLayeredType p_layer_type = RSE::TEXTURE_LAYERED_2D_ARRAY) override;
 	virtual RID texture_get_rd_texture(RID p_texture, bool p_srgb = false) const override;
+	RID texture_get_rd_texture_for_sampling(RID p_texture, bool p_srgb = false) const;
 	virtual uint64_t texture_get_native_handle(RID p_texture, bool p_srgb = false) const override;
 
 	//internal usage
@@ -865,9 +883,30 @@ public:
 	virtual void render_target_set_msaa_needs_resolve(RID p_render_target, bool p_needs_resolve) override;
 	virtual bool render_target_get_msaa_needs_resolve(RID p_render_target) const override;
 	virtual void render_target_do_msaa_resolve(RID p_render_target) override;
+	void render_target_set_output_window(RID p_target, int p_window, bool p_intermediate = false) override;
+	void render_target_update_output(RID p_target, bool p_ready) override;
+	RD::ColorSpace render_target_get_composition_space(RID p_target) const;
+	Color render_target_get_canvas_clear_color(RID p_target) const;
+	RD::ScreenOutput render_target_get_output(RID p_target) const;
+	float render_target_get_display_paper_white(RID p_target) const override {
+		const auto display = render_target_get_output(p_target);
+		return display.extended() && display.paper_white > 0.0f ? display.paper_white : 200.0f;
+	}
+	bool render_target_uses_hdr_ui_overlay(RID p_target) const override;
+	void render_target_set_ui_overlay_allowed(RID p_target, bool p_allowed) override;
+	void render_target_set_ui_overlay_used(RID p_target, bool p_used) override;
+	bool render_target_is_ui_overlay_used(RID p_target) const;
+	void render_target_set_hdr_ui_calibration(RID p_target, float p_paper_white_nits, float p_scrim_nits) override;
+	float render_target_get_ui_paper_white_nits(RID p_target) const;
+	float render_target_get_hdr_ui_scrim_nits(RID p_target) const;
+	RID render_target_get_rd_ui_overlay_texture(RID p_target);
+	RID render_target_get_rd_ui_overlay_framebuffer(RID p_target);
+	bool render_target_get_scene_hdr(RID p_target) const;
 	virtual void render_target_set_use_hdr(RID p_render_target, bool p_use_hdr) override;
 	virtual bool render_target_is_using_hdr(RID p_render_target) const override;
 	virtual void render_target_set_use_debanding(RID p_render_target, bool p_use_debanding) override;
+	void render_target_set_use_ign(RID p_render_target, bool p_use_ign);
+	bool render_target_is_using_ign(RID p_render_target) const;
 	virtual bool render_target_is_using_debanding(RID p_render_target) const override;
 
 	void render_target_copy_to_back_buffer(RID p_render_target, const Rect2i &p_region, bool p_gen_mipmaps);
@@ -919,6 +958,7 @@ public:
 	virtual Size2i render_target_get_velocity_target_size(RID p_render_target) const override { return Size2i(0, 0); }
 
 	RID render_target_get_rd_framebuffer(RID p_render_target);
+	bool render_target_ensure_storage(RID p_render_target);
 	RID render_target_get_rd_texture(RID p_render_target);
 	RID render_target_get_rd_texture_slice(RID p_render_target, uint32_t p_layer);
 	RID render_target_get_rd_texture_msaa(RID p_render_target);

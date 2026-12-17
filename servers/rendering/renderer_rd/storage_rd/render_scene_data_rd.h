@@ -40,6 +40,8 @@ class RenderSceneDataRD : public RenderSceneData {
 	GDCLASS(RenderSceneDataRD, RenderSceneData);
 
 public:
+	RID camera;
+	uint64_t cut_revision = 0;
 	bool calculate_motion_vectors = false;
 
 	Transform3D cam_transform;
@@ -86,6 +88,8 @@ public:
 
 	float time;
 	float time_step;
+	float prev_time_step = 0.0f;
+	float roughness_limiter_scale = 1.0f;
 
 	virtual Transform3D get_cam_transform() const override;
 	virtual Projection get_cam_projection() const override;
@@ -113,6 +117,7 @@ private:
 		SCENE_DATA_FLAGS_USE_PANCAKE_SHADOWS = 1 << 6,
 		SCENE_DATA_FLAGS_IN_SHADOW_PASS = 1 << 7, // Only used by Forward+ renderer.
 		SCENE_DATA_FLAGS_IN_REFLECTION_PROBE = 1 << 8,
+		SCENE_DATA_FLAGS_WORKING_ACESCG = 1 << 9,
 		SCENE_DATA_FLAGS_MAX
 	};
 

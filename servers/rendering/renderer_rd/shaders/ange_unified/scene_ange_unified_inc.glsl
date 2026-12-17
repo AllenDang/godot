@@ -266,8 +266,9 @@ layout(constant_id = 3) const bool sc_emulate_point_size = false;
 #define ANGE_GBUF_FLAG_AMBIENT_DISABLED (1u << 2)
 #define ANGE_GBUF_FLAG_FOG_DISABLED (1u << 3)
 #define ANGE_GBUF_FLAG_SPECULAR_OCCLUSION_DISABLED (1u << 4)
+#define ANGE_GBUF_FLAG_THIN_GEOMETRY (1u << 5)
 
-// Exact std140 UBO matching AngeUnifiedParamsUBO (848 bytes):
+// Exact std140 UBO matching AngeUnifiedParamsUBO (912 bytes):
 struct AngeUnifiedParams {
 	mat4 prev_view_proj;
 	vec4 prev_view_depth_row;
@@ -288,6 +289,7 @@ struct AngeUnifiedParams {
 	float sdsm_active;
 	vec4 dir_soft_cone_radius[2];
 	vec4 primary_sun_prev_clip_dir;
+	mat4 view_to_prev_clip;
 };
 
 /* Set 0: Base Pass */
@@ -376,6 +378,15 @@ layout(set = 0, binding = 13, std430) restrict readonly buffer GlobalShaderUnifo
 global_shader_uniforms;
 
 layout(set = 0, binding = 14) uniform sampler DEFAULT_SAMPLER_LINEAR_WITH_MIPMAPS_CLAMP;
+layout(set = 1, binding = 43) uniform texture2DArray scene_pre_exposure;
+float view_pre_exposure(int eye) {
+#ifdef USE_MULTIVIEW
+	int layers = textureSize(sampler2DArray(scene_pre_exposure, DEFAULT_SAMPLER_LINEAR_WITH_MIPMAPS_CLAMP), 0).z;
+	return texelFetch(sampler2DArray(scene_pre_exposure, DEFAULT_SAMPLER_LINEAR_WITH_MIPMAPS_CLAMP), ivec3(0, 0, min(eye, layers - 1)), 0).r;
+#else
+	return texelFetch(sampler2DArray(scene_pre_exposure, DEFAULT_SAMPLER_LINEAR_WITH_MIPMAPS_CLAMP), ivec3(0, 0, 0), 0).r;
+#endif
+}
 
 layout(set = 0, binding = 15) uniform texture2D ltc_lut1;
 layout(set = 0, binding = 16) uniform texture2D ltc_lut2;
@@ -408,7 +419,8 @@ struct InstanceData {
 	uvec2 spot_lights;
 	uvec2 area_lights;
 	uvec2 decals;
-	uvec2 padding;
+	float material_reactive;
+	uint padding;
 #ifdef USE_DOUBLE_PRECISION
 	vec4 model_precision;
 	vec4 prev_model_precision;
@@ -429,15 +441,18 @@ layout(set = 1, binding = 2) uniform texture2D radiance_octmap;
 layout(set = 1, binding = 3) uniform texture2DArray reflection_atlas;
 layout(set = 1, binding = 4) uniform texture2D shadow_atlas;
 layout(set = 1, binding = 5) uniform texture2D directional_shadow_atlas;
+layout(set = 1, binding = 45) uniform texture2D directional_shadow_minmax;
 layout(set = 1, binding = 6) uniform texture2DArray lightmap_textures[MAX_LIGHTMAP_TEXTURES * 2];
 
 #ifdef USE_MULTIVIEW
 layout(set = 1, binding = 9) uniform texture2DArray depth_buffer;
 layout(set = 1, binding = 10) uniform texture2DArray color_buffer;
+layout(set = 1, binding = 44) uniform texture2DArray normal_roughness_buffer;
 #define multiviewSampler sampler2DArray
 #else
 layout(set = 1, binding = 9) uniform texture2D depth_buffer;
 layout(set = 1, binding = 10) uniform texture2D color_buffer;
+layout(set = 1, binding = 44) uniform texture2D normal_roughness_buffer;
 #define multiviewSampler sampler2D
 #endif
 
@@ -496,7 +511,7 @@ const uint TILE_DIRECTIONAL_SHADOWS = 1u << 0;
 const uint TILE_AREA_TEXTURE = 1u << 1;
 const uint TILE_WORLD_REFLECTIONS = 1u << 2;
 const uint TILE_NATIVE_HEIGHT_FOG = 1u << 3;
-const uint TILE_SKIP_EMPTY_BLEND = 1u << 4;
+const uint TILE_DIRECTIONAL_LIGHT_SIZE = 1u << 4;
 const uint TILE_HAS_FOLIAGE = 1u << 5;
 const uint TILE_CONTACT_SHADOWS = 1u << 6;
 const uint TILE_CAPSULE_AO = 1u << 7;
@@ -510,6 +525,11 @@ const uint TILE_VOXEL_LOBE_C0 = 1u << 14;
 const uint TILE_SCREEN_GI = 1u << 15;
 const uint TILE_SKY_CAPTURE_BLEND = 1u << 16;
 const uint TILE_NO_DEBUG_DISABLED = 1u << 17;
+const uint TILE_WORKING_ACESCG = 1u << 18;
+const uint TILE_OMNI_SHADOWS = 1u << 19;
+const uint TILE_SPOT_SHADOWS = 1u << 20;
+const uint TILE_CHECK_RECEIVER_MASK = 1u << 21;
+const uint TILE_DIR_SHADOW_MINMAX = 1u << 22;
 layout(constant_id = 4) const uint tile_view_features = 0x1FE2Fu;
 
 bool ange_lighting_disabled(uint mask) {
@@ -599,6 +619,33 @@ vec3 ange_oct_unpack_normal(vec2 packed_oct) {
 	float t = max(-n.z, 0.0);
 	n.x += (n.x >= 0.0) ? -t : t;
 	n.y += (n.y >= 0.0) ? -t : t;
-	float len_n = length(n);
-	return (len_n > 1e-5) ? (n / len_n) : vec3(0.0, 0.0, 1.0);
+	return n * inversesqrt(dot(n, n));
 }
+
+#ifdef HALF_INC_H
+hvec2 ange_oct_pack_normal_h(hvec3 n) {
+	half l1 = abs(n.x) + abs(n.y) + abs(n.z);
+	hvec3 u = (l1 > half(1e-4)) ? (n / l1) : hvec3(0.0, 0.0, 1.0);
+	hvec2 oct = (u.z >= half(0.0)) ? u.xy : ((half(1.0) - abs(u.yx)) * hvec2(u.x >= half(0.0) ? half(1.0) : half(-1.0), u.y >= half(0.0) ? half(1.0) : half(-1.0)));
+	return clamp(oct * half(0.5) + half(0.5), hvec2(0.0), hvec2(1.0));
+}
+
+hvec3 ange_oct_unpack_normal_h(hvec2 packed_oct) {
+	hvec2 f = packed_oct * half(2.0) - half(1.0);
+	hvec3 n = hvec3(f.x, f.y, half(1.0) - abs(f.x) - abs(f.y));
+	half t = max(-n.z, half(0.0));
+	n.x += (n.x >= half(0.0)) ? -t : t;
+	n.y += (n.y >= half(0.0)) ? -t : t;
+	return n * inversesqrt(dot(n, n));
+}
+#endif
+
+vec4 normal_roughness_compatibility(vec4 packed_value) {
+	if (packed_value.a == 0.0) {
+		return vec4(0.0);
+	}
+	vec3 view_normal = ange_oct_unpack_normal(packed_value.rg) * mat3(scene_data_block.data.view_matrix);
+	return vec4(normalize(view_normal) * 0.5 + 0.5, packed_value.b);
+}
+
+#include "../normal_roughness_gather_inc.glsl"

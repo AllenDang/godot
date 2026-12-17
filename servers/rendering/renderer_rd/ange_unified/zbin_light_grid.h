@@ -50,6 +50,12 @@ public:
 		float radius;
 		float min_view_z;
 		float max_view_z;
+		Vector3 cone_apex;
+		Vector3 cone_dir;
+		float cone_range = 0.0f;
+		float cone_cos = -1.0f;
+		float cone_tan = 0.0f;
+		bool contributes = true;
 
 		bool operator<(const LightEntry &p_other) const {
 			return (min_view_z + max_view_z) < (p_other.min_view_z + p_other.max_view_z);
@@ -59,14 +65,12 @@ public:
 private:
 	RID storage_buffer;
 	uint32_t allocated_bytes = 0;
-	bool last_empty = false;
 	bool gpu_full_upload_needed = true;
 	uint32_t prev_tile_cols = 0;
 	uint32_t prev_tile_rows = 0;
 	uint32_t dirty_row_min = UINT32_MAX;
 	uint32_t dirty_row_max = 0;
 	LocalVector<uint32_t> cpu_staging;
-	LocalVector<LightEntry> scratch_lights;
 
 public:
 	void initialize();
@@ -74,14 +78,15 @@ public:
 
 	void build(
 			const Size2i &p_internal_size,
-			const Projection &p_projection,
-			const Transform3D &p_view_transform,
+			const Projection *p_projections,
+			uint32_t p_view_count,
 			float p_z_near,
 			float p_z_far,
 			const LightEntry *p_lights,
 			uint32_t p_light_count,
 			AngeUnifiedParamsUBO &r_ubo);
 
+	_FORCE_INLINE_ uint32_t get_packed_light(uint32_t p_slot) const { return cpu_staging[p_slot]; }
 	_FORCE_INLINE_ RID get_buffer() const { return storage_buffer; }
 };
 

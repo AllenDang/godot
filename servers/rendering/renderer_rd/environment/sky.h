@@ -104,7 +104,7 @@ private:
 		float border_size[2]; // 8 - 88
 		float luminance_multiplier; // 4 - 92
 		float brightness_multiplier; // 4 - 96
-		// 128 is the max size of a push constant. We can replace "pad" but we can't add any more.
+		float flat_background[4]; // Linear RGB; w selects opaque (1) or transparent (-1).
 	};
 
 	struct SkyShaderData : public RendererRD::MaterialStorage::ShaderData {
@@ -135,7 +135,7 @@ private:
 		virtual ~SkyShaderData();
 	};
 
-	void _render_sky(RD::DrawListID p_list, float p_time, RID p_fb, PipelineCacheRD *p_pipeline, RID p_uniform_set, RID p_texture_set, const Projection &p_projection, const Basis &p_orientation, const Vector3 &p_position, float p_luminance_multiplier, float p_brightness_modifier, float p_border_size = 0.0, RID p_scene_uniform_set = RID());
+	void _render_sky(RD::DrawListID p_list, float p_time, RID p_fb, PipelineCacheRD *p_pipeline, RID p_uniform_set, RID p_texture_set, const Projection &p_projection, const Basis &p_orientation, const Vector3 &p_position, float p_luminance_multiplier, float p_brightness_modifier, float p_border_size = 0.0, RID p_scene_uniform_set = RID(), const Color *p_flat_background = nullptr);
 
 public:
 	PhysicalSkyView physical_sky_view;
@@ -161,7 +161,7 @@ public:
 			float z_far; // 4 - 340
 			uint32_t directional_light_count; // 4 - 344
 			uint32_t fog_use_legacy_blending; // 4 - 348
-			uint32_t pad1; // 4 - 352
+			uint32_t sky_flags; // 4 - 352
 			RendererEnvironmentStorage::HeightFogData height_fog;
 			float height_fog_world_from_view[16];
 			float height_fog_sky_orientation[16]; // artwork direction -> physical world ray in capture
@@ -195,11 +195,8 @@ public:
 		RID fog_shader;
 		RID fog_material;
 
-		// These are lazily initialized, use "get_fog_only_texture_uniform_set" instead.
-		RID fog_only_texture_uniform_set;
-		RID fog_only_texture_multiview_uniform_set;
 
-		RID get_fog_only_texture_uniform_set(RID p_default_shader_rd, bool p_is_multiview);
+		RID get_fog_only_texture_uniform_set(RID p_default_shader_rd, bool p_is_multiview, const Ref<RenderSceneBuffersRD> &rb);
 	} sky_scene_state;
 
 	struct ReflectionData {
@@ -393,7 +390,7 @@ public:
 	void setup_sky(const RenderDataRD *p_render_data, const Size2i p_screen_size);
 	void update_radiance_buffers(Ref<RenderSceneBuffersRD> p_render_buffers, RID p_env, const Vector3 &p_global_pos, double p_time, float p_luminance_multiplier = 1.0, float p_brightness_multiplier = 1.0);
 	void update_res_buffers(Ref<RenderSceneBuffersRD> p_render_buffers, RID p_env, double p_time, float p_luminance_multiplier = 1.0, float p_brightness_multiplier = 1.0);
-	void draw_sky(RD::DrawListID p_draw_list, Ref<RenderSceneBuffersRD> p_render_buffers, RID p_env, RID p_fb, double p_time, float p_luminance_multiplier = 1.0, float p_brightness_multiplier = 1.0);
+	void draw_sky(RD::DrawListID p_draw_list, Ref<RenderSceneBuffersRD> p_render_buffers, RID p_env, RID p_fb, double p_time, float p_luminance_multiplier = 1.0, float p_brightness_multiplier = 1.0, const Color *p_flat_background = nullptr);
 
 	void invalidate_sky(Sky *p_sky);
 	void update_dirty_skys();

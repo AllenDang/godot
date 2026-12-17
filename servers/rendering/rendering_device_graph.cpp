@@ -407,8 +407,27 @@ void RenderingDeviceGraph::_check_discardable_attachment_dependency(ResourceTrac
 		return;
 	}
 
+	_store_attachment(p_resource_tracker, p_previous_command_index, needs_depth_or_color_store, needs_stencil_store);
+}
+
+// Next-frame samples cannot create graph dependencies. Preserve depth from the
+// last draw (or partial draws) without forcing a stencil store or changing loads.
+void RenderingDeviceGraph::preserve_depth_attachment(ResourceTracker *p_tracker) {
+	if (!p_tracker->is_discardable || p_tracker->command_frame != tracking_frame || p_tracker->write_command_or_list_index < 0) {
+		return;
+	}
+	if (p_tracker->write_command_list_enabled) {
+		for (int32_t i = p_tracker->write_command_or_list_index; i >= 0; i = write_slice_list_nodes[i].next_list_index) {
+			_store_attachment(p_tracker, write_slice_list_nodes[i].command_index, true, false);
+		}
+	} else {
+		_store_attachment(p_tracker, p_tracker->write_command_or_list_index, true, false);
+	}
+}
+
+void RenderingDeviceGraph::_store_attachment(ResourceTracker *p_resource_tracker, int32_t p_command_index, bool p_store_color_or_depth, bool p_store_stencil) {
 	// Check if the previous command is a draw list.
-	uint32_t previous_command_offset = command_data_offsets[p_previous_command_index];
+	uint32_t previous_command_offset = command_data_offsets[p_command_index];
 	RecordedDrawListCommand *previous_draw_list_command = reinterpret_cast<RecordedDrawListCommand *>(&command_data[previous_command_offset]);
 	if (previous_draw_list_command->type != RecordedCommand::TYPE_DRAW_LIST) {
 		return;
@@ -418,10 +437,10 @@ void RenderingDeviceGraph::_check_discardable_attachment_dependency(ResourceTrac
 	ResourceTracker **trackers = previous_draw_list_command->trackers();
 	for (uint32_t i = 0; i < previous_draw_list_command->trackers_count; i++) {
 		if (trackers[i] == p_resource_tracker) {
-			if (needs_depth_or_color_store) {
+			if (p_store_color_or_depth) {
 				previous_draw_list_command->store_ops()[i] = RDD::ATTACHMENT_STORE_OP_STORE;
 			}
-			if (needs_stencil_store) {
+			if (p_store_stencil) {
 				previous_draw_list_command->stencil_store_ops()[i] = RDD::ATTACHMENT_STORE_OP_STORE;
 			}
 			return;
@@ -1239,6 +1258,10 @@ void RenderingDeviceGraph::_run_render_commands(int32_t p_level, const RecordedC
 					driver->command_buffer_begin(r_command_buffer);
 				}
 
+				if (driver_workarounds.avoid_draw_after_compute) {
+					workarounds_state.compute_list_found = true;
+				}
+
 				const RecordedComputeListCommand *compute_list_command = reinterpret_cast<const RecordedComputeListCommand *>(command);
 				driver->command_begin_compute_pass(r_command_buffer);
 				_run_compute_list_command(r_command_buffer, compute_list_command->instruction_data(), compute_list_command->instruction_data_size);
@@ -1251,8 +1274,13 @@ void RenderingDeviceGraph::_run_render_commands(int32_t p_level, const RecordedC
 				}
 
 				const RecordedDrawListCommand *draw_list_command = reinterpret_cast<const RecordedDrawListCommand *>(command);
+				bool should_split = draw_list_command->split_cmd_buffer;
+				if (driver_workarounds.avoid_draw_after_compute && workarounds_state.compute_list_found) {
+					workarounds_state.compute_list_found = false;
+					should_split = true;
+				}
 
-				if (draw_list_command->split_cmd_buffer) {
+				if (should_split) {
 					// Create or reuse a command buffer and finish recording the current one.
 					driver->command_buffer_end(r_command_buffer);
 
@@ -2692,6 +2720,24 @@ void RenderingDeviceGraph::add_synchronization() {
 	}
 }
 
+void RenderingDeviceGraph::discard_resource_tracker(ResourceTracker *p_tracker) {
+	if (p_tracker == nullptr) {
+		return;
+	}
+	ResourceTracker *child = p_tracker->dirty_shared_list;
+	while (child != nullptr) {
+		ResourceTracker *next = child->next_shared;
+		child->in_parent_dirty_list = false;
+		child->next_shared = nullptr;
+		child->usage = RESOURCE_USAGE_NONE;
+		child->usage_access.clear();
+		child = next;
+	}
+	p_tracker->dirty_shared_list = nullptr;
+	p_tracker->usage = RESOURCE_USAGE_NONE;
+	p_tracker->usage_access.clear();
+}
+
 void RenderingDeviceGraph::begin_label(const Span<char> &p_label_name, const Color &p_color) {
 	uint32_t command_label_offset = command_label_chars.size();
 	int command_label_size = p_label_name.size();
@@ -2834,6 +2880,9 @@ void RenderingDeviceGraph::end(bool p_reorder_commands, bool p_full_barriers, RD
 		if (driver_workarounds.avoid_compute_after_draw) {
 			// Reset the state of the workaround.
 			workarounds_state.draw_list_found = false;
+		}
+		if (driver_workarounds.avoid_draw_after_compute) {
+			workarounds_state.compute_list_found = false;
 		}
 
 #if PRINT_DRAW_LIST_STATS

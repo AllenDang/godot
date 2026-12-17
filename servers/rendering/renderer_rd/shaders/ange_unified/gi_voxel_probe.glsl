@@ -6,6 +6,7 @@
 
 // Pure gather pass over cached hit texels written by gi_voxel_trace.glsl.
 // Keeps spatially coherent 4x4x4 workgroups for 3D image/texture locality.
+#include "../half_inc.glsl"
 #include "gi_voxel_common_inc.glsl"
 #include "gi_voxel_directions_inc.glsl"
 
@@ -43,9 +44,11 @@ void main() {
 	// contiguous hit block written by gi_voxel_trace.glsl.
 	uvec3 group = gl_WorkGroupID;
 	group.z += pc.z_offset / gl_WorkGroupSize.z;
-	uint group_index = (group.z * gl_NumWorkGroups.y + group.y) * gl_NumWorkGroups.x + group.x;
+	uint group_index = (group.z * 4u + group.y) * uint(ANGE_WORLD_PROBE_RAYS) * 8u + group.x;
 	const uint group_size = gl_WorkGroupSize.x * gl_WorkGroupSize.y * gl_WorkGroupSize.z;
-	uint base = group_index * (group_size * uint(ANGE_WORLD_PROBE_RAYS)) + gl_LocalInvocationIndex;
+	const uint ray_stride = 8u * group_size;
+	uint base = group_index * group_size + gl_LocalInvocationIndex;
+	// The weighted sums and SSBO sky radiance can exceed FP16 range.
 	vec4 sum[6];
 	vec4 environment[6];
 	vec3 normalization = vec3(0.0);
@@ -64,33 +67,34 @@ void main() {
 			vec3 a_abs = abs(axis);
 			normalization += a_abs;
 
-			uint h0 = hits.texels[base + uint(i * 2) * group_size];
-			uint h1 = hits.texels[base + uint(i * 2 + 1) * group_size];
+			uint h0 = hits.texels[base + uint(i * 2) * ray_stride];
+			uint h1 = hits.texels[base + uint(i * 2 + 1) * ray_stride];
 			backfaces += uint(h0 == BACKFACE) + uint(h1 == BACKFACE);
 
-			vec4 inc0 = vec4(0.0);
-			vec4 inc1 = vec4(0.0);
+			// Only select unfiltered RGBA16F texels in half. Widen before weighting.
+			hvec4 inc0 = hvec4(0.0);
+			hvec4 inc1 = hvec4(0.0);
 			if (h0 < BACKFACE) {
-				inc0.rgb = texelFetch(lit_faces, ivec3(h0 & 255u, (h0 >> 8u) & 255u, h0 >> 16u), 0).rgb;
+				inc0.rgb = hvec3(texelFetch(lit_faces, ivec3(h0 & 255u, (h0 >> 8u) & 255u, h0 >> 16u), 0).rgb);
 			}
 			if (h1 < BACKFACE) {
-				inc1.rgb = texelFetch(lit_faces, ivec3(h1 & 255u, (h1 >> 8u) & 255u, h1 >> 16u), 0).rgb;
+				inc1.rgb = hvec3(texelFetch(lit_faces, ivec3(h1 & 255u, (h1 >> 8u) & 255u, h1 >> 16u), 0).rgb);
 			}
 			vec4 sky0 = vec4(0.0);
 			vec4 sky1 = vec4(0.0);
 			if (h0 == ESCAPE) {
-				inc0.a = axis.y > 0.0 ? 1.0 : 0.0;
+				inc0.a = axis.y > 0.0 ? half(1.0) : half(0.0);
 				sky0 = vec4(boundary.rays[pat_base + i * 2].radiance.rgb, 1.0);
 			}
 			if (h1 == ESCAPE) {
-				inc1.a = (-axis.y) > 0.0 ? 1.0 : 0.0;
+				inc1.a = (-axis.y) > 0.0 ? half(1.0) : half(0.0);
 				sky1 = vec4(boundary.rays[pat_base + i * 2 + 1].radiance.rgb, 1.0);
 			}
 			for (int k = 0; k < 3; k++) {
 				bool positive = axis[k] >= 0.0;
 				float wk = a_abs[k];
-				sum[2 * k] += (positive ? inc0 : inc1) * wk;
-				sum[2 * k + 1] += (positive ? inc1 : inc0) * wk;
+				sum[2 * k] += vec4(positive ? inc0 : inc1) * wk;
+				sum[2 * k + 1] += vec4(positive ? inc1 : inc0) * wk;
 				environment[2 * k] += (positive ? sky0 : sky1) * wk;
 				environment[2 * k + 1] += (positive ? sky1 : sky0) * wk;
 			}
@@ -101,18 +105,18 @@ void main() {
 			vec3 a_abs = abs(axis);
 			normalization += a_abs;
 
-			uint h0 = hits.texels[base + uint(i * 2) * group_size];
-			uint h1 = hits.texels[base + uint(i * 2 + 1) * group_size];
+			uint h0 = hits.texels[base + uint(i * 2) * ray_stride];
+			uint h1 = hits.texels[base + uint(i * 2 + 1) * ray_stride];
 			backfaces += uint(h0 == BACKFACE) + uint(h1 == BACKFACE);
 
 			if (h0 < BACKFACE || h1 < BACKFACE) {
-				vec3 inc0 = h0 < BACKFACE ? texelFetch(lit_faces, ivec3(h0 & 255u, (h0 >> 8u) & 255u, h0 >> 16u), 0).rgb : vec3(0.0);
-				vec3 inc1 = h1 < BACKFACE ? texelFetch(lit_faces, ivec3(h1 & 255u, (h1 >> 8u) & 255u, h1 >> 16u), 0).rgb : vec3(0.0);
+				hvec3 inc0 = h0 < BACKFACE ? hvec3(texelFetch(lit_faces, ivec3(h0 & 255u, (h0 >> 8u) & 255u, h0 >> 16u), 0).rgb) : hvec3(0.0);
+				hvec3 inc1 = h1 < BACKFACE ? hvec3(texelFetch(lit_faces, ivec3(h1 & 255u, (h1 >> 8u) & 255u, h1 >> 16u), 0).rgb) : hvec3(0.0);
 				for (int k = 0; k < 3; k++) {
 					bool positive = axis[k] >= 0.0;
 					float wk = a_abs[k];
-					sum[2 * k].rgb += (positive ? inc0 : inc1) * wk;
-					sum[2 * k + 1].rgb += (positive ? inc1 : inc0) * wk;
+					sum[2 * k].rgb += vec3(positive ? inc0 : inc1) * wk;
+					sum[2 * k + 1].rgb += vec3(positive ? inc1 : inc0) * wk;
 				}
 			}
 		}

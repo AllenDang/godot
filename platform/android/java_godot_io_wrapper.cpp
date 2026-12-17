@@ -62,6 +62,16 @@ GodotIOJavaWrapper::GodotIOJavaWrapper(JNIEnv *p_env, jobject p_godot_io_instanc
 		_get_model = p_env->GetMethodID(cls, "getModel", "()Ljava/lang/String;");
 		_get_screen_DPI = p_env->GetMethodID(cls, "getScreenDPI", "()I");
 		_get_scaled_density = p_env->GetMethodID(cls, "getScaledDensity", "()F");
+		_is_hdr10_supported = p_env->GetMethodID(cls, "isHdr10Supported", "()Z");
+		if (p_env->ExceptionCheck()) {
+			p_env->ExceptionClear();
+			_is_hdr10_supported = nullptr;
+		}
+		_get_hdr10_peak_luminance = p_env->GetMethodID(cls, "getHdr10PeakLuminance", "()F");
+		if (p_env->ExceptionCheck()) {
+			p_env->ExceptionClear();
+			_get_hdr10_peak_luminance = nullptr;
+		}
 		_get_screen_refresh_rate = p_env->GetMethodID(cls, "getScreenRefreshRate", "(D)D");
 		_get_unique_id = p_env->GetMethodID(cls, "getUniqueID", "()Ljava/lang/String;");
 		_show_keyboard = p_env->GetMethodID(cls, "showKeyboard", "(Ljava/lang/String;IIII)V");
@@ -171,6 +181,26 @@ float GodotIOJavaWrapper::get_scaled_density() {
 		return env->CallFloatMethod(godot_io_instance, _get_scaled_density);
 	} else {
 		return 1.0f;
+	}
+}
+
+bool GodotIOJavaWrapper::is_hdr10_supported() {
+	if (_is_hdr10_supported) {
+		JNIEnv *env = get_jni_env();
+		ERR_FAIL_NULL_V(env, false);
+		return env->CallBooleanMethod(godot_io_instance, _is_hdr10_supported);
+	} else {
+		return false;
+	}
+}
+
+float GodotIOJavaWrapper::get_hdr10_peak_luminance() {
+	if (_get_hdr10_peak_luminance) {
+		JNIEnv *env = get_jni_env();
+		ERR_FAIL_NULL_V(env, 0.0f);
+		return env->CallFloatMethod(godot_io_instance, _get_hdr10_peak_luminance);
+	} else {
+		return 0.0f;
 	}
 }
 

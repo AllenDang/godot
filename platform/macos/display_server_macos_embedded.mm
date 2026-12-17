@@ -170,6 +170,7 @@ DisplayServerMacOSEmbedded::DisplayServerMacOSEmbedded(const String &p_rendering
 #ifdef METAL_ENABLED
 		if (rendering_driver == "metal") {
 			wpd.metal.layer = (__bridge CA::MetalLayer *)layer;
+			wpd.metal.wide_gamut = NSScreen.mainScreen.colorSpace && CGColorSpaceIsWideGamutRGB(NSScreen.mainScreen.colorSpace.CGColorSpace);
 		}
 #endif
 		Error err = rendering_context->window_create(window_id_counter, &wpd);

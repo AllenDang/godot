@@ -425,7 +425,7 @@ TextureStorage::TextureStorage() {
 		tformat.format = RD::DATA_FORMAT_R8G8B8A8_UNORM;
 		tformat.width = 4;
 		tformat.height = 4;
-		tformat.array_layers = 1;
+		tformat.array_layers = RendererSceneRender::MAX_RENDER_VIEWS;
 		tformat.usage_bits = RD::TEXTURE_USAGE_SAMPLING_BIT | RD::TEXTURE_USAGE_CAN_UPDATE_BIT;
 		tformat.texture_type = RD::TEXTURE_TYPE_2D_ARRAY;
 
@@ -440,7 +440,9 @@ TextureStorage::TextureStorage() {
 
 		{
 			Vector<Vector<uint8_t>> vpv;
-			vpv.push_back(pv);
+			for (uint32_t eye = 0; eye < tformat.array_layers; ++eye) {
+				vpv.push_back(pv);
+			}
 			default_rd_textures[DEFAULT_RD_TEXTURE_2D_ARRAY_WHITE] = RD::get_singleton()->texture_create(tformat, RD::TextureView(), vpv);
 		}
 	}
@@ -968,6 +970,9 @@ void TextureStorage::texture_free(RID p_texture) {
 	ERR_FAIL_NULL(t);
 	ERR_FAIL_COND(t->is_render_target);
 
+	if (t->used_by_3d_material) {
+		RendererUtilities::bump_shadow_mutation_epoch();
+	}
 	t->cleanup();
 
 	if (t->is_proxy && t->proxy_to.is_valid()) {
@@ -1641,11 +1646,16 @@ void TextureStorage::_texture_2d_update(RID p_texture, const Ref<Image> &p_image
 	TextureToRDFormat f;
 	Ref<Image> validated = _validate_texture_format(p_image, f);
 
+	if (tex->used_by_3d_material) {
+		RendererUtilities::bump_shadow_mutation_epoch();
+	}
 	RD::get_singleton()->texture_update(tex->rd_texture, p_layer, validated->get_data());
 }
 
 void TextureStorage::texture_2d_update(RID p_texture, const Ref<Image> &p_image, int p_layer) {
 	_texture_2d_update(p_texture, p_image, p_layer, false);
+	// used_by_3d_material misses direct atlas inputs (decals, projectors and
+	// area lights) and their proxies. Keep GI conservative on updates and replacements.
 	if (Texture *tex = texture_owner.get_or_null(p_texture); tex && !tex->is_render_target && tex->canvas_texture == nullptr) {
 		RendererUtilities::bump_gi_scene_mutation_epoch();
 	}
@@ -1686,6 +1696,9 @@ void TextureStorage::texture_3d_update(RID p_texture, const Vector<Ref<Image>> &
 		}
 	}
 
+	if (tex->used_by_3d_material) {
+		RendererUtilities::bump_shadow_mutation_epoch();
+	}
 	RD::get_singleton()->texture_update(tex->rd_texture, 0, all_data);
 }
 
@@ -1699,6 +1712,10 @@ void TextureStorage::texture_proxy_update(RID p_texture, RID p_proxy_to) {
 	Texture *proxy_to = texture_owner.get_or_null(p_proxy_to);
 	ERR_FAIL_NULL(proxy_to);
 	ERR_FAIL_COND(proxy_to->is_proxy);
+	const bool used_by_3d_material = tex->used_by_3d_material;
+	if (used_by_3d_material && tex->proxy_to != p_proxy_to) {
+		RendererUtilities::bump_shadow_mutation_epoch();
+	}
 
 	if (tex->proxy_to.is_valid()) {
 		//unlink proxy
@@ -1718,7 +1735,9 @@ void TextureStorage::texture_proxy_update(RID p_texture, RID p_proxy_to) {
 	// Copy canvas_texture so it doesn't leak.
 	CanvasTexture *canvas_texture = tex->canvas_texture;
 
+	proxy_to->used_by_3d_material |= used_by_3d_material;
 	*tex = *proxy_to;
+	tex->used_by_3d_material = used_by_3d_material;
 
 	tex->proxy_to = p_proxy_to;
 	tex->is_render_target = false;
@@ -1775,6 +1794,9 @@ void TextureStorage::texture_drawable_blit_rect(const TypedArray<RID> &p_texture
 				ERR_FAIL_COND_MSG(texture_2d_get_size(p_textures[i - 1]) != texture_2d_get_size(p_textures[i]), "All Blit_Rect output textures must be same size.");
 			}
 			srgb_mask += tex->drawable_type == RSE::TEXTURE_DRAWABLE_FORMAT_RGBA8_SRGB ? srgbMaskArray[i] : 0;
+			if (tex->used_by_3d_material) {
+				RendererUtilities::bump_shadow_mutation_epoch();
+			}
 			tar_textures[i] = tex->cached_rd_slices[p_to_mipmap];
 		}
 
@@ -2001,6 +2023,10 @@ Vector<Ref<Image>> TextureStorage::texture_3d_get(RID p_texture) const {
 
 void TextureStorage::texture_drawable_generate_mipmaps(RID p_texture) {
 	Texture *tex = get_texture(p_texture);
+	ERR_FAIL_NULL(tex);
+	if (tex->used_by_3d_material) {
+		RendererUtilities::bump_shadow_mutation_epoch();
+	}
 	CopyEffects *copy_effects = CopyEffects::get_singleton();
 	ERR_FAIL_NULL(copy_effects);
 
@@ -2056,7 +2082,12 @@ void TextureStorage::texture_replace(RID p_texture, RID p_by_texture) {
 	Vector<RID> proxies_to_update = tex->proxies;
 	Vector<RID> proxies_to_redirect = by_tex->proxies;
 
+	const bool used_by_3d_material = tex->used_by_3d_material;
+	if (used_by_3d_material || by_tex->used_by_3d_material) {
+		RendererUtilities::bump_shadow_mutation_epoch();
+	}
 	*tex = *by_tex;
+	tex->used_by_3d_material |= used_by_3d_material;
 
 	tex->proxies = proxies_to_update; //restore proxies, so they can be updated
 
@@ -2075,6 +2106,7 @@ void TextureStorage::texture_replace(RID p_texture, RID p_by_texture) {
 
 	decal_atlas_mark_dirty_on_texture(p_texture);
 	area_light_atlas_mark_dirty_on_texture(p_texture);
+	// As in texture_2d_update, atlas users can bypass material texture binding.
 	if (tex->canvas_texture == nullptr) {
 		RendererUtilities::bump_gi_scene_mutation_epoch();
 	}
@@ -2258,28 +2290,26 @@ void TextureStorage::texture_rd_initialize(RID p_texture, const RID &p_rd_textur
 	texture_owner.initialize_rid(p_texture, texture);
 }
 
+RID TextureStorage::texture_get_rd_texture_for_sampling(RID p_texture, bool p_srgb) const {
+	const Texture *tex = p_texture.is_valid() ? texture_owner.get_or_null(p_texture) : nullptr;
+	return tex ? ((p_srgb && tex->rd_texture_srgb.is_valid()) ? tex->rd_texture_srgb : tex->rd_texture) : RID();
+}
+
 RID TextureStorage::texture_get_rd_texture(RID p_texture, bool p_srgb) const {
-	if (p_texture.is_null()) {
-		return RID();
+	// RenderingServer exports viewport textures (also through proxies) to user
+	// compute. Promote before handing out the first RD view. During a list only
+	// the existing view is safe, and RD rejects non-storage image bindings.
+	const Texture *tex = p_texture.is_valid() ? texture_owner.get_or_null(p_texture) : nullptr;
+	if (tex && tex->rd_texture.is_valid() && tex->render_target && tex->render_target->color.is_valid() && !RD::get_singleton()->is_recording_list()) {
+		ERR_FAIL_COND_V(!get_singleton()->_ensure_color_storage(tex->render_target), RID());
 	}
-
-	Texture *tex = texture_owner.get_or_null(p_texture);
-	if (!tex) {
-		return RID();
-	}
-
-	return (p_srgb && tex->rd_texture_srgb.is_valid()) ? tex->rd_texture_srgb : tex->rd_texture;
+	return texture_get_rd_texture_for_sampling(p_texture, p_srgb);
 }
 
 uint64_t TextureStorage::texture_get_native_handle(RID p_texture, bool p_srgb) const {
-	Texture *tex = texture_owner.get_or_null(p_texture);
-	ERR_FAIL_NULL_V(tex, 0);
-
-	if (p_srgb && tex->rd_texture_srgb.is_valid()) {
-		return RD::get_singleton()->get_driver_resource(RD::DRIVER_RESOURCE_TEXTURE, tex->rd_texture_srgb);
-	} else {
-		return RD::get_singleton()->get_driver_resource(RD::DRIVER_RESOURCE_TEXTURE, tex->rd_texture);
-	}
+	RID texture = texture_get_rd_texture(p_texture, p_srgb);
+	ERR_FAIL_COND_V(texture.is_null(), 0);
+	return RD::get_singleton()->get_driver_resource(RD::DRIVER_RESOURCE_TEXTURE, texture);
 }
 
 Ref<Image> TextureStorage::_validate_texture_format(const Ref<Image> &p_image, TextureToRDFormat &r_format) {
@@ -4314,6 +4344,11 @@ void TextureStorage::_clear_render_target(RenderTarget *rt) {
 	if (rt->color_multisample.is_valid()) {
 		RD::get_singleton()->free_rid(rt->color_multisample);
 	}
+	if (rt->ui_overlay.is_valid()) {
+		RD::get_singleton()->free_rid(rt->ui_overlay);
+		rt->ui_overlay = RID();
+		rt->ui_overlay_used = false;
+	}
 
 	if (rt->backbuffer.is_valid()) {
 		RD::get_singleton()->free_rid(rt->backbuffer);
@@ -4352,11 +4387,11 @@ void TextureStorage::_update_render_target(RenderTarget *rt) {
 		return;
 	}
 
-	rt->color_format = render_target_get_color_format(rt->use_hdr, false);
-	rt->color_format_srgb = render_target_get_color_format(rt->use_hdr, true);
-	rt->msaa = render_target_get_nearest_supported_msaa(rt->msaa, rt->use_hdr);
+	rt->color_format = render_target_get_color_format(rt->linear_composition(), false);
+	rt->color_format_srgb = render_target_get_color_format(rt->linear_composition(), true);
+	rt->msaa = render_target_get_nearest_supported_msaa(rt->msaa, rt->linear_composition());
 
-	if (rt->use_hdr) {
+	if (rt->linear_composition()) {
 		rt->image_format = rt->is_transparent ? Image::FORMAT_RGBAH : Image::FORMAT_RGBH;
 	} else {
 		rt->image_format = rt->is_transparent ? Image::FORMAT_RGBA8 : Image::FORMAT_RGB8;
@@ -4378,8 +4413,15 @@ void TextureStorage::_update_render_target(RenderTarget *rt) {
 		}
 		rd_color_attachment_format.samples = RD::TEXTURE_SAMPLES_1;
 		rd_color_attachment_format.usage_bits = render_target_get_color_usage_bits(false);
-		rd_color_attachment_format.shareable_formats.push_back(rt->color_format);
-		rd_color_attachment_format.shareable_formats.push_back(rt->color_format_srgb);
+		if (rt->color_storage_required || rt->view_count > 1) {
+			rd_color_attachment_format.usage_bits |= RD::TEXTURE_USAGE_STORAGE_BIT;
+		}
+		// Even one entry enables VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT. Same-format
+		// views (including HDR alpha swizzles) need no format list at all.
+		if (rt->color_format_srgb != rt->color_format) {
+			rd_color_attachment_format.shareable_formats.push_back(rt->color_format);
+			rd_color_attachment_format.shareable_formats.push_back(rt->color_format_srgb);
+		}
 		if (rt->msaa != RSE::VIEWPORT_MSAA_DISABLED) {
 			rd_color_attachment_format.is_resolve_buffer = true;
 		}
@@ -4407,8 +4449,53 @@ void TextureStorage::_update_render_target(RenderTarget *rt) {
 		ERR_FAIL_COND(rt->color_multisample.is_null());
 	}
 
-	{ //update texture
+	_update_render_target_views(rt);
+}
 
+bool TextureStorage::_ensure_color_storage(RenderTarget *rt) {
+	rt->color_storage_required = true;
+	if (rt->color.is_null()) {
+		return false;
+	}
+
+	RD *rd = RD::get_singleton();
+	RD::TextureFormat format = rd->texture_get_format(rt->color);
+	if (format.usage_bits & RD::TEXTURE_USAGE_STORAGE_BIT) {
+		return true;
+	}
+	// Never replace a framebuffer or bound descriptors mid-list.
+	ERR_FAIL_COND_V(rd->is_recording_list(), false);
+	format.usage_bits |= RD::TEXTURE_USAGE_STORAGE_BIT | RD::TEXTURE_USAGE_CAN_COPY_TO_BIT;
+	const RID replacement = rd->texture_create(format, RD::TextureView());
+	ERR_FAIL_COND_V(replacement.is_null(), false);
+	for (uint32_t layer = 0; layer < format.array_layers; layer++) {
+		if (rd->texture_copy(rt->color, replacement, Vector3(), Vector3(), Vector3(format.width, format.height, 1), 0, 0, layer, layer) != OK) {
+			rd->free_rid(replacement);
+			return false;
+		}
+	}
+	// Freeing the owner invalidates cached framebuffers and slices. Leave the
+	// independently allocated MSAA, UI, SDF, overrides and backbuffer intact.
+	rd->free_rid(rt->color);
+	rt->color = replacement;
+	rt->color_slices.clear();
+	// The backbuffer pass samples color. The normal canvas set samples
+	// the independent backbuffer and remains valid.
+	if (rt->backbuffer_uniform_set.is_valid() && !rd->uniform_set_is_valid(rt->backbuffer_uniform_set)) {
+		rt->backbuffer_uniform_set = RID();
+	}
+	_update_render_target_views(rt);
+	return true;
+}
+
+bool TextureStorage::render_target_ensure_storage(RID p_render_target) {
+	RenderTarget *rt = get_render_target(p_render_target);
+	ERR_FAIL_NULL_V(rt, false);
+	return _ensure_color_storage(rt);
+}
+
+void TextureStorage::_update_render_target_views(RenderTarget *rt) {
+	{
 		Texture *tex = get_texture(rt->texture);
 
 		//free existing textures
@@ -4443,7 +4530,7 @@ void TextureStorage::_update_render_target(RenderTarget *rt) {
 		tex->rd_format = rt->color_format;
 		tex->rd_format_srgb = rt->color_format_srgb;
 		tex->format = rt->image_format;
-		tex->validated_format = rt->use_hdr ? Image::FORMAT_RGBAH : Image::FORMAT_RGBA8;
+		tex->validated_format = rt->linear_composition() ? Image::FORMAT_RGBAH : Image::FORMAT_RGBA8;
 
 		Vector<RID> proxies = tex->proxies; //make a copy, since update may change it
 		for (int i = 0; i < proxies.size(); i++) {
@@ -4741,6 +4828,104 @@ void TextureStorage::render_target_do_msaa_resolve(RID p_render_target) {
 	rt->msaa_needs_resolve = false;
 }
 
+void TextureStorage::render_target_set_output_window(RID p_target, int p_window, bool p_intermediate) {
+	RenderTarget *rt = get_render_target(p_target);
+	if (rt->output_window == p_window && rt->intermediate == p_intermediate) {
+		return;
+	}
+	rt->intermediate = p_intermediate;
+	const bool was_linear = rt->linear_composition();
+	rt->output_window = p_window;
+	rt->display = RD::ScreenOutput();
+	if (was_linear != rt->linear_composition()) _update_render_target(rt);
+}
+
+void TextureStorage::render_target_update_output(RID p_target, bool p_ready) {
+	RenderTarget *rt = get_render_target(p_target);
+	if (rt->output_window >= 0) {
+		rt->display = p_ready ? RD::get_singleton()->screen_get_output(rt->output_window) : RD::ScreenOutput();
+	}
+}
+
+RD::ColorSpace TextureStorage::render_target_get_composition_space(RID p_target) const {
+	const RenderTarget *rt = get_render_target(p_target);
+	return rt->intermediate ? RD::COLOR_SPACE_REC709_LINEAR : rt->display.color_space;
+}
+
+RD::ScreenOutput TextureStorage::render_target_get_output(RID p_target) const {
+	return get_render_target(p_target)->display;
+}
+
+bool TextureStorage::render_target_get_scene_hdr(RID p_target) const {
+	return get_render_target(p_target)->use_hdr;
+}
+
+bool TextureStorage::render_target_uses_hdr_ui_overlay(RID p_target) const {
+	const RenderTarget *rt = render_target_owner.get_or_null(p_target);
+	return rt && rt->uses_hdr_ui_overlay();
+}
+
+void TextureStorage::render_target_set_ui_overlay_allowed(RID p_target, bool p_allowed) {
+	RenderTarget *rt = render_target_owner.get_or_null(p_target);
+	if (rt) {
+		rt->ui_overlay_allowed = p_allowed;
+	}
+}
+
+void TextureStorage::render_target_set_ui_overlay_used(RID p_target, bool p_used) {
+	RenderTarget *rt = render_target_owner.get_or_null(p_target);
+	if (rt) {
+		rt->ui_overlay_used = p_used;
+	}
+}
+
+bool TextureStorage::render_target_is_ui_overlay_used(RID p_target) const {
+	const RenderTarget *rt = render_target_owner.get_or_null(p_target);
+	return rt && rt->ui_overlay_used && rt->ui_overlay.is_valid();
+}
+
+void TextureStorage::render_target_set_hdr_ui_calibration(RID p_target, float p_paper_white_nits, float p_scrim_nits) {
+	RenderTarget *rt = render_target_owner.get_or_null(p_target);
+	if (!rt) {
+		return;
+	}
+	rt->ui_paper_white_nits = p_paper_white_nits > 1.0f ? CLAMP(p_paper_white_nits, 80.0f, 600.0f) : 0.0f;
+	rt->hdr_ui_scrim_nits = p_scrim_nits > 1.0f ? CLAMP(p_scrim_nits, 80.0f, 1000.0f) : 0.0f;
+}
+
+float TextureStorage::render_target_get_ui_paper_white_nits(RID p_target) const {
+	const RenderTarget *rt = render_target_owner.get_or_null(p_target);
+	return rt ? rt->ui_paper_white_nits : 0.0f;
+}
+
+float TextureStorage::render_target_get_hdr_ui_scrim_nits(RID p_target) const {
+	const RenderTarget *rt = render_target_owner.get_or_null(p_target);
+	return rt ? rt->hdr_ui_scrim_nits : 250.0f;
+}
+
+RID TextureStorage::render_target_get_rd_ui_overlay_texture(RID p_target) {
+	RenderTarget *rt = render_target_owner.get_or_null(p_target);
+	ERR_FAIL_NULL_V(rt, RID());
+	if (rt->size.width <= 0 || rt->size.height <= 0) {
+		return RID();
+	}
+	if (rt->ui_overlay.is_null()) {
+		RD::TextureFormat tf;
+		tf.format = RD::DATA_FORMAT_R8G8B8A8_UNORM;
+		tf.width = uint32_t(rt->size.width);
+		tf.height = uint32_t(rt->size.height);
+		tf.usage_bits = RD::TEXTURE_USAGE_SAMPLING_BIT | RD::TEXTURE_USAGE_COLOR_ATTACHMENT_BIT | RD::TEXTURE_USAGE_CAN_COPY_FROM_BIT;
+		rt->ui_overlay = RD::get_singleton()->texture_create(tf, RD::TextureView());
+	}
+	return rt->ui_overlay;
+}
+
+RID TextureStorage::render_target_get_rd_ui_overlay_framebuffer(RID p_target) {
+	RID tex = render_target_get_rd_ui_overlay_texture(p_target);
+	ERR_FAIL_COND_V(tex.is_null(), RID());
+	return FramebufferCacheRD::get_singleton()->get_cache(tex);
+}
+
 void TextureStorage::render_target_set_use_hdr(RID p_render_target, bool p_use_hdr) {
 	RenderTarget *rt = render_target_owner.get_or_null(p_render_target);
 	ERR_FAIL_NULL(rt);
@@ -4750,14 +4935,28 @@ void TextureStorage::render_target_set_use_hdr(RID p_render_target, bool p_use_h
 	}
 
 	rt->use_hdr = p_use_hdr;
-	_update_render_target(rt);
+	if (rt->output_window < 0) _update_render_target(rt);
 }
 
 bool TextureStorage::render_target_is_using_hdr(RID p_render_target) const {
 	RenderTarget *rt = render_target_owner.get_or_null(p_render_target);
 	ERR_FAIL_NULL_V(rt, false);
 
-	return rt->use_hdr;
+	return rt->linear_composition();
+}
+
+void TextureStorage::render_target_set_use_ign(RID p_render_target, bool p_use_ign) {
+	RenderTarget *rt = render_target_owner.get_or_null(p_render_target);
+	ERR_FAIL_NULL(rt);
+
+	rt->use_ign = p_use_ign;
+}
+
+bool TextureStorage::render_target_is_using_ign(RID p_render_target) const {
+	RenderTarget *rt = render_target_owner.get_or_null(p_render_target);
+	ERR_FAIL_NULL_V(rt, false);
+
+	return rt->use_ign;
 }
 
 void TextureStorage::render_target_set_use_debanding(RID p_render_target, bool p_use_debanding) {
@@ -4859,6 +5058,26 @@ void TextureStorage::render_target_disable_clear_request(RID p_render_target) {
 	rt->clear_requested = false;
 }
 
+Color TextureStorage::render_target_get_canvas_clear_color(RID p_target) const {
+	const RenderTarget *rt = get_render_target(p_target);
+	if (!rt->linear_composition()) {
+		return rt->clear_color;
+	}
+	const Color c = rt->clear_color.srgb_to_linear();
+	// Same D65 matrices as display_color_inc.glsl. Linear 1 is paper white.
+	switch (render_target_get_composition_space(p_target)) {
+		case RD::COLOR_SPACE_DISPLAY_P3_SRGB:
+		case RD::COLOR_SPACE_DISPLAY_P3_LINEAR:
+			return Color(0.822462f*c.r + 0.177538f*c.g, 0.033194f*c.r + 0.966806f*c.g,
+					0.017083f*c.r + 0.072397f*c.g + 0.910520f*c.b, c.a);
+		case RD::COLOR_SPACE_REC2020_PQ:
+			return Color(0.627404f*c.r + 0.329283f*c.g + 0.043313f*c.b,
+					0.069097f*c.r + 0.919540f*c.g + 0.011363f*c.b, 0.016391f*c.r + 0.088013f*c.g + 0.895596f*c.b, c.a);
+		default:
+			return c;
+	}
+}
+
 void TextureStorage::render_target_do_clear_request(RID p_render_target) {
 	RenderTarget *rt = render_target_owner.get_or_null(p_render_target);
 	ERR_FAIL_NULL(rt);
@@ -4866,7 +5085,7 @@ void TextureStorage::render_target_do_clear_request(RID p_render_target) {
 		return;
 	}
 	Vector<Color> clear_colors;
-	clear_colors.push_back(rt->use_hdr ? rt->clear_color.srgb_to_linear() : rt->clear_color);
+	clear_colors.push_back(render_target_get_canvas_clear_color(p_render_target));
 	RD::get_singleton()->draw_list_begin(rt->get_framebuffer(), RD::DRAW_CLEAR_COLOR_0, clear_colors);
 	RD::get_singleton()->draw_list_end();
 	rt->clear_requested = false;
@@ -5184,7 +5403,7 @@ void TextureStorage::render_target_copy_to_back_buffer(RID p_render_target, cons
 	// TODO figure out stereo support here
 
 	if (RendererSceneRenderRD::get_singleton()->_render_buffers_can_be_storage()) {
-		copy_effects->copy_to_rect(rt->color, rt->backbuffer_mipmap0, region, false, false, false, !rt->use_hdr, true);
+		copy_effects->copy_to_rect(rt->color, rt->backbuffer_mipmap0, region, false, false, false, !rt->linear_composition(), true);
 	} else {
 		Rect2 src_rect = Rect2(region);
 		src_rect.position /= Size2(rt->size);
@@ -5209,7 +5428,7 @@ void TextureStorage::render_target_copy_to_back_buffer(RID p_render_target, cons
 
 		RID mipmap = rt->backbuffer_mipmaps[i];
 		if (RendererSceneRenderRD::get_singleton()->_render_buffers_can_be_storage()) {
-			copy_effects->gaussian_blur(prev_texture, mipmap, region, texture_size, !rt->use_hdr);
+			copy_effects->gaussian_blur(prev_texture, mipmap, region, texture_size, !rt->linear_composition());
 		} else {
 			copy_effects->gaussian_blur_raster(prev_texture, mipmap, region, texture_size);
 		}
@@ -5241,7 +5460,7 @@ void TextureStorage::render_target_clear_back_buffer(RID p_render_target, const 
 
 	// Single texture copy for backbuffer.
 	if (RendererSceneRenderRD::get_singleton()->_render_buffers_can_be_storage()) {
-		copy_effects->set_color(rt->backbuffer_mipmap0, p_color, region, !rt->use_hdr);
+		copy_effects->set_color(rt->backbuffer_mipmap0, p_color, region, !rt->linear_composition());
 	} else {
 		copy_effects->set_color_raster(rt->backbuffer_mipmap0, p_color, region);
 	}
@@ -5281,7 +5500,7 @@ void TextureStorage::render_target_gen_back_buffer_mipmaps(RID p_render_target, 
 		RID mipmap = rt->backbuffer_mipmaps[i];
 
 		if (RendererSceneRenderRD::get_singleton()->_render_buffers_can_be_storage()) {
-			copy_effects->gaussian_blur(prev_texture, mipmap, region, texture_size, !rt->use_hdr);
+			copy_effects->gaussian_blur(prev_texture, mipmap, region, texture_size, !rt->linear_composition());
 		} else {
 			copy_effects->gaussian_blur_raster(prev_texture, mipmap, region, texture_size);
 		}
@@ -5367,8 +5586,13 @@ uint32_t TextureStorage::render_target_get_color_usage_bits(bool p_msaa) {
 	if (p_msaa) {
 		return RD::TEXTURE_USAGE_COLOR_ATTACHMENT_BIT;
 	} else {
-		// FIXME: Storage bit should only be requested when FSR is required.
-		return RD::TEXTURE_USAGE_SAMPLING_BIT | RD::TEXTURE_USAGE_COLOR_ATTACHMENT_BIT | RD::TEXTURE_USAGE_CAN_COPY_FROM_BIT | RD::TEXTURE_USAGE_STORAGE_BIT;
+		// Clustered FSR and native spatial scaling can write directly to the output.
+		uint32_t usage = RD::TEXTURE_USAGE_SAMPLING_BIT | RD::TEXTURE_USAGE_COLOR_ATTACHMENT_BIT | RD::TEXTURE_USAGE_CAN_COPY_FROM_BIT;
+		auto *renderer = RendererSceneRenderRD::get_singleton();
+		if (!renderer || renderer->_render_buffers_can_be_storage() || RD::get_singleton()->has_feature(RD::SUPPORTS_METALFX_SPATIAL)) {
+			usage |= RD::TEXTURE_USAGE_STORAGE_BIT;
+		}
+		return usage;
 	}
 }
 

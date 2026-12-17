@@ -76,6 +76,8 @@ private:
 
 	struct Mesh {
 		struct Surface {
+			// An exported buffer can be modified without a MeshStorage setter.
+			bool buffer_exposed = false;
 			RSE::PrimitiveType primitive = RSE::PRIMITIVE_POINTS;
 			uint64_t format = 0;
 
@@ -248,6 +250,7 @@ private:
 		bool aabb_dirty = false;
 		bool buffer_set = false;
 		bool indirect = false;
+		bool buffer_exposed = false;
 		bool motion_vectors_enabled = false;
 		uint32_t motion_vectors_current_offset = 0;
 		uint32_t motion_vectors_previous_offset = 0;
@@ -481,6 +484,11 @@ public:
 	_FORCE_INLINE_ AABB mesh_surface_get_aabb(void *p_surface) {
 		Mesh::Surface *s = reinterpret_cast<Mesh::Surface *>(p_surface);
 		return s->aabb;
+	}
+
+	_FORCE_INLINE_ bool mesh_surface_is_dynamic(void *p_surface) const {
+		const Mesh::Surface *surface = static_cast<const Mesh::Surface *>(p_surface);
+		return surface->buffer_exposed || (surface->format & RSE::ARRAY_FLAG_USE_DYNAMIC_UPDATE);
 	}
 
 	_FORCE_INLINE_ uint64_t mesh_surface_get_format(void *p_surface) {
@@ -722,6 +730,10 @@ public:
 	void _update_dirty_multimeshes();
 	void _multimesh_get_motion_vectors_offsets(RID p_multimesh, uint32_t &r_current_offset, uint32_t &r_prev_offset);
 	bool _multimesh_uses_motion_vectors_offsets(RID p_multimesh);
+	bool multimesh_has_dynamic_shadow_data(RID p_multimesh) const {
+		const MultiMesh *mm = multimesh_owner.get_or_null(p_multimesh);
+		return !mm || mm->indirect || mm->buffer_exposed || mm->motion_vectors_enabled || mm->xform_format != RSE::MULTIMESH_TRANSFORM_3D;
+	}
 	bool _multimesh_uses_motion_vectors(RID p_multimesh);
 
 	_FORCE_INLINE_ bool multimesh_uses_indirect(RID p_multimesh) const {

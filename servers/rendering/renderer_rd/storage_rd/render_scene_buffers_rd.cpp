@@ -115,34 +115,93 @@ void RenderSceneBuffersRD::update_sizes(NamedTexture &p_named_texture) {
 
 void RenderSceneBuffersRD::free_named_texture(NamedTexture &p_named_texture) {
 	if (p_named_texture.texture.is_valid()) {
+		if (p_named_texture.transient_group >= 0 && p_named_texture.transient_group < TRANSIENT_GROUP_COUNT) {
+			Vector<RID> &group_list = transient_group_textures[p_named_texture.transient_group];
+			int64_t idx = group_list.find(p_named_texture.texture);
+			if (idx >= 0) {
+				group_list.remove_at(idx);
+			}
+			Vector<TransientAlloc> &allocs = transient_group_allocs[p_named_texture.transient_group];
+			for (int i = 0; i < allocs.size(); ++i) {
+				if (allocs[i].texture == p_named_texture.texture) {
+					allocs.remove_at(i);
+					break;
+				}
+			}
+		}
 		RD::get_singleton()->free_rid(p_named_texture.texture);
 	}
 	p_named_texture.texture = RID();
+	p_named_texture.transient_group = -1;
 	p_named_texture.slices.clear(); // slices should be freed automatically as dependents...
 }
 
-void RenderSceneBuffersRD::update_samplers() {
-	float computed_mipmap_bias = texture_mipmap_bias;
-
-	if (use_taa || (RSE::scaling_3d_mode_type(scaling_3d_mode) == RSE::VIEWPORT_SCALING_3D_TYPE_TEMPORAL)) {
-		// Use negative mipmap LOD bias when TAA or FSR2 is enabled to compensate for loss of sharpness.
-		// This restores sharpness in still images to be roughly at the same level as without TAA,
-		// but moving scenes will still be blurrier.
-		computed_mipmap_bias -= 0.5;
+void RenderSceneBuffersRD::update_samplers(bool p_force) {
+	// The viewport already folds scaling into texture_mipmap_bias. Recompute from
+	// the effective render size for temporal scaling instead of stacking generic AA offsets.
+	float computed_mipmap_bias = 0.0f;
+	auto aniso = anisotropic_filtering_level;
+	const Size2i active_size = get_effective_internal_size();
+	const bool upscaling = (uses_mobile_temporal_upscaler() || use_taa) && active_size.x < target_size.x;
+	if (upscaling) {
+		computed_mipmap_bias = CLAMP(std::log2(float(active_size.x) / float(target_size.x)) + postfx.mip_lod_bias_offset, -3.0f, 0.0f);
+		aniso = postfx.profile == ViewportPostFX::AAA ? RSE::VIEWPORT_ANISOTROPY_16X : MAX(aniso, RSE::VIEWPORT_ANISOTROPY_8X);
+	} else if (!uses_mobile_temporal_upscaler() && postfx.profile == ViewportPostFX::MOBILE && postfx.upscaler == ViewportPostFX::AUTO) {
+		// Preserve project mip settings, native TAA, FXAA and other renderer paths.
+		computed_mipmap_bias = texture_mipmap_bias;
+		if (use_taa || RSE::scaling_3d_mode_type(scaling_3d_mode) == RSE::VIEWPORT_SCALING_3D_TYPE_TEMPORAL) {
+			computed_mipmap_bias -= 0.5f;
+		}
+		if (screen_space_aa == RSE::VIEWPORT_SCREEN_SPACE_AA_FXAA) {
+			computed_mipmap_bias -= 0.25f;
+		}
 	}
 
-	if (screen_space_aa == RSE::VIEWPORT_SCREEN_SPACE_AA_FXAA) {
-		// Use negative mipmap LOD bias when FXAA is enabled to compensate for loss of sharpness.
-		// If both TAA and FXAA are enabled, combine their negative LOD biases together.
-		computed_mipmap_bias -= 0.25;
+	if (!p_force && upscaling == last_sampler_upscaling && Math::abs(computed_mipmap_bias - last_sampler_mipmap_bias) < 0.04f) {
+		return;
 	}
+	last_sampler_mipmap_bias = computed_mipmap_bias;
+	last_sampler_upscaling = upscaling;
 
 	RendererRD::MaterialStorage *material_storage = RendererRD::MaterialStorage::get_singleton();
 	material_storage->samplers_rd_free(samplers);
-	samplers = material_storage->samplers_rd_allocate(computed_mipmap_bias, anisotropic_filtering_level);
+	samplers = material_storage->samplers_rd_allocate(computed_mipmap_bias, aniso, upscaling);
+}
+
+void RenderSceneBuffersRD::set_effective_internal_size(const Size2i &p_size) {
+	if (internal_size.x <= 0 || internal_size.y <= 0) {
+		return;
+	}
+	Size2i clamped;
+	if (p_size.x <= 0 || p_size.y <= 0) {
+		clamped = internal_size;
+	} else {
+		clamped.x = CLAMP(p_size.x, 16, internal_size.x);
+		clamped.y = CLAMP(p_size.y, 16, internal_size.y);
+	}
+	prev_effective_internal_size = (effective_internal_size.x > 0 && effective_internal_size.y > 0) ? effective_internal_size : internal_size;
+	if (effective_internal_size != clamped) {
+		effective_internal_size = clamped;
+		update_samplers(false);
+	}
+}
+
+void RenderSceneBuffersRD::set_taau_output(const StringName &p_name) {
+	taau_output = p_name;
+	if (p_name.is_empty()) {
+		taau_history_direct = false;
+	}
+	if (p_name.is_empty() && has_meta(SNAME("_ange_temporal_output"))) {
+		remove_meta(SNAME("_ange_temporal_output"));
+		remove_meta(SNAME("_ange_temporal_reset"));
+	}
 }
 
 void RenderSceneBuffersRD::cleanup() {
+	set_separate_translucency_active(false);
+	velocity_static_cleared = false;
+	reactive_mask_empty = false;
+
 	// Free our data buffers (but don't destroy them)
 	for (KeyValue<StringName, Ref<RenderBufferCustomDataRD>> &E : data_buffers) {
 		E.value->free_data();
@@ -153,16 +212,22 @@ void RenderSceneBuffersRD::cleanup() {
 		free_named_texture(E.value);
 	}
 	named_textures.clear();
-	taau_ready = false;
-
-	// Clear weight_buffer / blur textures.
-	for (WeightBuffers &weight_buffer : weight_buffers) {
-		if (weight_buffer.weight.is_valid()) {
-			RD::get_singleton()->free_rid(weight_buffer.weight);
-			weight_buffer.weight = RID();
-		}
-		weight_buffer.fb = RID();
+	for (int g = 0; g < TRANSIENT_GROUP_COUNT; ++g) {
+		transient_group_textures[g].clear();
+		transient_group_allocs[g].clear();
 	}
+	active_transient_group = -1;
+	transient_barrier_pending = false;
+	if (transient_alias_pool.is_valid()) {
+		RD::get_singleton()->free_rid(transient_alias_pool);
+		transient_alias_pool = RID();
+		transient_pool_capacity = 0;
+		transient_pool_mem_bits = 0;
+	}
+	set_taau_output(StringName());
+	taau_history_direct = false;
+
+	glow_used = blur_used = dof_used = back_color_used = false;
 
 #ifdef METAL_ENABLED
 	if (mfx_spatial_context) {
@@ -176,10 +241,13 @@ void RenderSceneBuffersRD::configure(const RenderSceneBuffersConfiguration *p_co
 	RendererRD::TextureStorage *texture_storage = RendererRD::TextureStorage::get_singleton();
 
 	render_target = p_config->get_render_target();
-	force_hdr = texture_storage->render_target_is_using_hdr(render_target) || (preferred_data_format == RD::DATA_FORMAT_B10G11R11_UFLOAT_PACK32 && texture_storage->render_target_get_transparent(render_target));
+	postfx = p_config->get_postfx();
+	force_hdr = postfx.motion_blur || postfx.physical_dof || postfx.profile == ViewportPostFX::AAA || texture_storage->render_target_get_scene_hdr(render_target) || (preferred_data_format == RD::DATA_FORMAT_B10G11R11_UFLOAT_PACK32 && texture_storage->render_target_get_transparent(render_target));
 
 	target_size = p_config->get_target_size();
 	internal_size = p_config->get_internal_size();
+	effective_internal_size = internal_size;
+	prev_effective_internal_size = internal_size;
 	view_count = p_config->get_view_count();
 
 	scaling_3d_mode = p_config->get_scaling_3d_mode();
@@ -203,12 +271,11 @@ void RenderSceneBuffersRD::configure(const RenderSceneBuffersConfiguration *p_co
 
 	// Create our color buffer.
 	const bool resolve_target = msaa_3d != RSE::VIEWPORT_MSAA_DISABLED;
-	const bool color_needs_storage = can_be_storage || flora_desktop_tile_compute;
 	const bool transparent_bg = render_target.is_valid() && texture_storage->render_target_get_transparent(render_target);
-	if (!transparent_bg && !can_be_storage) {
+	if (postfx.profile == ViewportPostFX::MOBILE && !postfx.motion_blur && !postfx.physical_dof && !transparent_bg && !can_be_storage) {
 		// Non-transparent Mobile 3D viewports use 32-bit packed float HDR (B10G11R11_UFLOAT_PACK32),
 		// enabling full linear HDR range (luminance_multiplier = 1.0) at 32bpp with hardware AFBC/UBWC.
-		const uint32_t probe_usage = get_color_usage_bits(resolve_target, false, color_needs_storage);
+		const uint32_t probe_usage = get_color_usage_bits(resolve_target, false, can_be_storage);
 		if (RD::get_singleton()->texture_is_format_supported_for_usage(RD::DATA_FORMAT_B10G11R11_UFLOAT_PACK32, probe_usage)) {
 			base_data_format = RD::DATA_FORMAT_B10G11R11_UFLOAT_PACK32;
 		} else {
@@ -217,13 +284,22 @@ void RenderSceneBuffersRD::configure(const RenderSceneBuffersConfiguration *p_co
 	} else {
 		base_data_format = force_hdr ? RD::DATA_FORMAT_R16G16B16A16_SFLOAT : preferred_data_format;
 	}
-	create_texture(RB_SCOPE_BUFFERS, RB_TEX_COLOR, get_base_data_format(), get_color_usage_bits(resolve_target, false, color_needs_storage));
+	create_texture(RB_SCOPE_BUFFERS, RB_TEX_COLOR, get_base_data_format(), get_color_usage_bits(resolve_target, false, can_be_storage));
 
 	// TODO: Detect when it is safe to use RD::TEXTURE_USAGE_TRANSIENT_BIT for RB_TEX_DEPTH, RB_TEX_COLOR_MSAA and/or RB_TEX_DEPTH_MSAA.
 	// (it means we cannot sample from it, we cannot copy from/to it) to save VRAM (and maybe performance too).
 
 	// Create our depth buffer. Non-MSAA depth is per-frame discardable so TBDR skips depth/stencil writeback when unread (and keeps stencilStoreOp=DONT_CARE even when depth is sampled by TAAU).
-	create_texture(RB_SCOPE_BUFFERS, RB_TEX_DEPTH, get_depth_format(resolve_target, false, can_be_storage), get_depth_usage_bits(resolve_target, false, can_be_storage), RD::TEXTURE_SAMPLES_1, Size2i(), 0, 1, true, !resolve_target);
+	uint32_t depth_usage = get_depth_usage_bits(resolve_target, false, can_be_storage);
+	if (postfx.motion_blur && (depth_usage & RD::TEXTURE_USAGE_DEPTH_RESOLVE_ATTACHMENT_BIT)) {
+		// The sparse velocity pass depth-tests against this resolve attachment.
+		depth_usage |= RD::TEXTURE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT;
+	}
+	// Use float depth for shutter reprojection, retaining the scene stencil plane.
+	const bool shutter_depth = postfx.motion_blur && !can_be_storage;
+	const RD::DataFormat depth_format = shutter_depth && (depth_usage & RD::TEXTURE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT) ?
+			RD::DATA_FORMAT_D32_SFLOAT_S8_UINT : get_depth_format(resolve_target, false, can_be_storage);
+	create_texture(RB_SCOPE_BUFFERS, RB_TEX_DEPTH, depth_format, depth_usage, RD::TEXTURE_SAMPLES_1, Size2i(), 0, 1, true, !resolve_target);
 
 	// Create our MSAA buffers.
 	if (msaa_3d == RSE::VIEWPORT_MSAA_DISABLED) {
@@ -231,7 +307,7 @@ void RenderSceneBuffersRD::configure(const RenderSceneBuffersConfiguration *p_co
 	} else {
 		texture_samples = msaa_to_samples(msaa_3d);
 		create_texture(RB_SCOPE_BUFFERS, RB_TEX_COLOR_MSAA, get_base_data_format(), get_color_usage_bits(false, true, can_be_storage), texture_samples, Size2i(), 0, 1, true, true);
-		create_texture(RB_SCOPE_BUFFERS, RB_TEX_DEPTH_MSAA, get_depth_format(false, true, can_be_storage), get_depth_usage_bits(false, true, can_be_storage), texture_samples, Size2i(), 0, 1, true, true);
+		create_texture(RB_SCOPE_BUFFERS, RB_TEX_DEPTH_MSAA, shutter_depth ? RD::DATA_FORMAT_D32_SFLOAT_S8_UINT : get_depth_format(false, true, can_be_storage), get_depth_usage_bits(false, true, can_be_storage), texture_samples, Size2i(), 0, 1, true, true);
 	}
 
 	// VRS (note, our vrs object will only be set if VRS is supported)
@@ -252,6 +328,8 @@ void RenderSceneBuffersRD::configure_for_reflections(const Size2i p_reflection_s
 
 	target_size = p_reflection_size;
 	internal_size = p_reflection_size;
+	effective_internal_size = p_reflection_size;
+	prev_effective_internal_size = p_reflection_size;
 	render_target = RID();
 	scaling_3d_mode = RSE::VIEWPORT_SCALING_3D_MODE_OFF;
 	fsr_sharpness = 0.0;
@@ -291,18 +369,14 @@ void RenderSceneBuffersRD::set_use_debanding(bool p_use_debanding) {
 }
 
 #ifdef METAL_ENABLED
-void RenderSceneBuffersRD::ensure_mfx(RendererRD::MFXSpatialEffect *p_effect) {
+void RenderSceneBuffersRD::ensure_mfx(RendererRD::MFXSpatialEffect *p_effect, RID p_destination) {
+	const RD::DataFormat output_format = RD::get_singleton()->texture_get_format(p_destination).format;
 	if (mfx_spatial_context) {
-		return;
+		if (mfx_spatial_context->output_format == output_format) {
+			return;
+		}
+		memdelete(mfx_spatial_context);
 	}
-
-	RendererRD::TextureStorage *texture_storage = RendererRD::TextureStorage::get_singleton();
-	RenderingDevice *rd = RD::get_singleton();
-
-	// Determine the output format of the render target.
-	RID dest = texture_storage->render_target_get_rd_texture(render_target);
-	RD::TextureFormat tf = rd->texture_get_format(dest);
-	RD::DataFormat output_format = tf.format;
 
 	RendererRD::MFXSpatialEffect::CreateParams params = {
 		.input_size = internal_size,
@@ -346,6 +420,116 @@ RID RenderSceneBuffersRD::create_texture(const StringName &p_context, const Stri
 	tf.is_discardable = p_discardable;
 
 	return create_texture_from_format(p_context, p_texture_name, tf, RD::TextureView(), p_unique);
+}
+
+RID RenderSceneBuffersRD::create_transient_texture(const StringName &p_context, const StringName &p_texture_name, TransientGroup p_group, const RD::DataFormat p_data_format, const uint32_t p_usage_bits, const RD::TextureSamples p_texture_samples, const Size2i p_size, const uint32_t p_layers, const uint32_t p_mipmaps, bool p_unique) {
+	NTKey key(p_context, p_texture_name);
+	if (named_textures.has(key)) {
+		return named_textures[key].texture;
+	}
+
+	Size2i size = p_size == Size2i(0, 0) ? internal_size : p_size;
+	uint32_t layers = p_layers == 0 ? view_count : p_layers;
+	uint32_t mipmaps = p_mipmaps == 0 ? 1 : p_mipmaps;
+
+	RD::TextureFormat tf;
+	tf.format = p_data_format;
+	if (layers > 1) {
+		tf.texture_type = RD::TEXTURE_TYPE_2D_ARRAY;
+	}
+	tf.width = size.x;
+	tf.height = size.y;
+	tf.depth = 1;
+	tf.array_layers = layers;
+	tf.mipmaps = mipmaps;
+	tf.usage_bits = p_usage_bits;
+	tf.samples = p_texture_samples;
+	tf.is_discardable = false;
+
+	RD *rd = RD::get_singleton();
+	uint64_t req_size = 0;
+	uint64_t req_align = 1;
+	uint32_t mem_bits = 0;
+	if (p_group >= 0 && p_group < TRANSIENT_GROUP_COUNT && rd->texture_get_aliasing_requirements(tf, req_size, req_align, mem_bits)) {
+		if (!transient_alias_pool.is_valid()) {
+			const uint64_t full_w = MAX(internal_size.x, target_size.x);
+			const uint64_t full_h = MAX(internal_size.y, target_size.y);
+			const uint64_t px_full = full_w * full_h * MAX(view_count, 1u);
+			const uint64_t px_half = uint64_t((internal_size.x + 1) / 2) * uint64_t((internal_size.y + 1) / 2) * MAX(view_count, 1u);
+			// Size once proportionally to viewport so Group 0 (DoF), Group 1 (TAAU), and Group 2 (MB+Optics+Glow)
+			// share a single backing allocation with zero reallocation churn.
+			uint64_t budget = MAX(px_half * 56ull, px_full * 14ull) + (2ull * 1024ull * 1024ull);
+			budget = MAX(budget, ((req_size + 65535ull) & ~65535ull));
+			transient_alias_pool = rd->aliasing_pool_create(budget, mem_bits);
+			if (transient_alias_pool.is_valid()) {
+				transient_pool_capacity = budget;
+				transient_pool_mem_bits = mem_bits;
+			}
+		}
+
+		if (transient_alias_pool.is_valid() && (transient_pool_mem_bits & mem_bits) != 0) {
+			const uint64_t mask = MAX(req_align, uint64_t(1)) - 1ull;
+			// Exact first-fit non-overlapping interval placement within this group (reclaims freed holes on effect toggles).
+			const Vector<TransientAlloc> &allocs = transient_group_allocs[p_group];
+			uint64_t candidate = 0;
+			bool moved = true;
+			while (moved) {
+				moved = false;
+				candidate = (candidate + mask) & ~mask;
+				for (int i = 0; i < allocs.size(); ++i) {
+					const uint64_t a0 = allocs[i].offset;
+					const uint64_t a1 = a0 + allocs[i].size;
+					if (candidate < a1 && candidate + req_size > a0) {
+						candidate = a1;
+						moved = true;
+					}
+				}
+			}
+			if (candidate + req_size <= transient_pool_capacity) {
+				RID tex = rd->texture_create_aliased(tf, RD::TextureView(), transient_alias_pool, candidate);
+				if (tex.is_valid()) {
+					NamedTexture &named_texture = named_textures[key];
+					named_texture.format = tf;
+					named_texture.is_unique = p_unique;
+					named_texture.transient_group = int(p_group);
+					named_texture.texture = tex;
+					Array arr = { p_context, p_texture_name };
+					rd->set_resource_name(named_texture.texture, String("RenderBuffer Transient {0}/{1}").format(arr));
+					update_sizes(named_texture);
+					transient_group_allocs[p_group].push_back({ tex, candidate, req_size });
+					transient_group_textures[p_group].push_back(tex);
+					// A group can allocate its first alias after begin_transient_group().
+					if (active_transient_group == int(p_group) && transient_barrier_pending) {
+						rd->texture_discard_aliased(transient_group_textures[p_group]);
+						transient_barrier_pending = false;
+					}
+					return tex;
+				}
+			}
+		}
+	}
+
+	return create_texture_from_format(p_context, p_texture_name, tf, RD::TextureView(), p_unique);
+}
+
+void RenderSceneBuffersRD::begin_transient_group(TransientGroup p_group) {
+	if (p_group < 0 || p_group >= TRANSIENT_GROUP_COUNT) {
+		return;
+	}
+	if (active_transient_group == int(p_group)) {
+		return;
+	}
+	transient_barrier_pending = active_transient_group >= 0 && transient_alias_pool.is_valid();
+	if (transient_barrier_pending && !transient_group_textures[p_group].is_empty()) {
+		RD::get_singleton()->texture_discard_aliased(transient_group_textures[p_group]);
+		transient_barrier_pending = false;
+	}
+	active_transient_group = int(p_group);
+}
+
+void RenderSceneBuffersRD::end_transient_frame() {
+	// Keep active_transient_group across frame boundary so Frame N+1's first group
+	// still emits a clean aliasing barrier if Frame N ended in a different group.
 }
 
 RID RenderSceneBuffersRD::_create_texture_from_format(const StringName &p_context, const StringName &p_texture_name, const Ref<RDTextureFormat> &p_texture_format, const Ref<RDTextureView> &p_view, bool p_unique) {
@@ -526,6 +710,13 @@ Size2i RenderSceneBuffersRD::get_texture_slice_size(const StringName &p_context,
 	return named_texture.sizes[p_mipmap];
 }
 
+void RenderSceneBuffersRD::swap_named_textures(const StringName &p_context_a, const StringName &p_name_a, const StringName &p_context_b, const StringName &p_name_b) {
+	NamedTexture *a = named_textures.getptr(NTKey(p_context_a, p_name_a));
+	NamedTexture *b = named_textures.getptr(NTKey(p_context_b, p_name_b));
+	ERR_FAIL_COND(!a || !b);
+	SWAP(*a, *b);
+}
+
 void RenderSceneBuffersRD::clear_context(const StringName &p_context) {
 	Vector<NTKey> to_free; // free these
 
@@ -543,8 +734,64 @@ void RenderSceneBuffersRD::clear_context(const StringName &p_context) {
 	}
 }
 
+void RenderSceneBuffersRD::clear_texture(const StringName &p_context, const StringName &p_texture_name) {
+	NTKey key(p_context, p_texture_name);
+	if (named_textures.has(key)) {
+		free_named_texture(named_textures[key]);
+		named_textures.erase(key);
+	}
+}
+
+int RenderSceneBuffersRD::allocate_glow_textures(Size2i p_source_size, int p_levels, bool p_physical) {
+	glow_used = true;
+	const uint32_t usage = RD::TEXTURE_USAGE_SAMPLING_BIT | RD::TEXTURE_USAGE_COLOR_ATTACHMENT_BIT;
+	const bool supports_packed = RD::get_singleton()->texture_is_format_supported_for_usage(RD::DATA_FORMAT_B10G11R11_UFLOAT_PACK32, usage);
+	const RD::DataFormat glow_format = supports_packed ? RD::DATA_FORMAT_B10G11R11_UFLOAT_PACK32 : (p_physical ? RD::DATA_FORMAT_R16G16B16A16_SFLOAT : get_base_data_format());
+	const Size2i size((p_source_size.x + 3) / 4, (p_source_size.y + 3) / 4);
+	const int mips = MIN(p_levels, Image::get_image_required_mipmaps(size.x, size.y, Image::FORMAT_RGBAH) + 1);
+	if (has_texture(RB_SCOPE_GLOW, RB_TEX_GLOW_DOWN)) {
+		const RD::TextureFormat format = get_texture_format(RB_SCOPE_GLOW, RB_TEX_GLOW_DOWN);
+		if (format.width == uint32_t(size.x) && format.height == uint32_t(size.y) && format.mipmaps == uint32_t(mips) && format.format == glow_format) {
+			return mips;
+		}
+		clear_context(RB_SCOPE_GLOW);
+	}
+
+	create_transient_texture(RB_SCOPE_GLOW, RB_TEX_GLOW_DOWN, TRANSIENT_GROUP_POST_OPTICS, glow_format, usage, RD::TEXTURE_SAMPLES_1, size, view_count, mips);
+	create_transient_texture(RB_SCOPE_GLOW, RB_TEX_GLOW_UP, TRANSIENT_GROUP_POST_OPTICS, glow_format, usage, RD::TEXTURE_SAMPLES_1, size, view_count, MAX(1, mips - 1));
+	return mips;
+}
+
+void RenderSceneBuffersRD::free_buffer(const StringName &p_name) {
+	const NTKey key(RB_SCOPE_BUFFERS, p_name);
+	NamedTexture *texture = named_textures.getptr(key);
+	if (texture) {
+		free_named_texture(*texture);
+		named_textures.erase(key);
+	}
+}
+
+// Called after all draws, including a viewport that switched back to a subpass.
+void RenderSceneBuffersRD::release_unused_raster_buffers() {
+	if (!glow_used && has_texture(RB_SCOPE_GLOW, RB_TEX_GLOW_DOWN)) {
+		clear_context(RB_SCOPE_GLOW);
+	}
+	if (!dof_used && has_texture(SNAME("bokeh_dof"), SNAME("prefilter"))) {
+		clear_context(SNAME("bokeh_dof"));
+	}
+	if (!blur_used && has_texture(RB_SCOPE_BUFFERS, RB_TEX_BLUR_0)) {
+		free_buffer(RB_TEX_BLUR_0);
+		free_buffer(RB_TEX_BLUR_1);
+	}
+	if (!back_color_used && has_texture(RB_SCOPE_BUFFERS, RB_TEX_BACK_COLOR)) {
+		free_buffer(RB_TEX_BACK_COLOR);
+	}
+	glow_used = blur_used = dof_used = back_color_used = false;
+}
+
 // Allocate shared buffers
 void RenderSceneBuffersRD::allocate_blur_textures() {
+	blur_used = true;
 	if (has_texture(RB_SCOPE_BUFFERS, RB_TEX_BLUR_0)) {
 		// already allocated...
 		return;
@@ -569,55 +816,6 @@ void RenderSceneBuffersRD::allocate_blur_textures() {
 	create_texture(RB_SCOPE_BUFFERS, RB_TEX_BLUR_1, get_base_data_format(), usage_bits, RD::TEXTURE_SAMPLES_1, Size2i(blur_size.x >> 1, blur_size.y >> 1), view_count, mipmaps_required - 1);
 }
 
-void RenderSceneBuffersRD::allocate_dof_weight_buffers() {
-	if (can_be_storage || weight_buffers[0].weight.is_valid()) {
-		return;
-	}
-	allocate_blur_textures();
-
-	Size2i blur_size = internal_size;
-	if (RSE::scaling_3d_mode_type(scaling_3d_mode) == RSE::VIEWPORT_SCALING_3D_TYPE_TEMPORAL) {
-		blur_size = target_size;
-	}
-
-	// Create 4 weight textures, 2 full size, 2 half size (only needed when Bokeh DoF raster path runs).
-	RD::TextureFormat tf;
-	tf.format = RD::DATA_FORMAT_R16_SFLOAT; // We could probably use DATA_FORMAT_R8_SNORM if we don't pre-multiply by blur_size but that depends on whether we can remove DEPTH_GAP
-	tf.width = blur_size.x;
-	tf.height = blur_size.y;
-	tf.texture_type = RD::TEXTURE_TYPE_2D;
-	tf.array_layers = 1; // Our DOF effect handles one eye per turn
-	tf.usage_bits = RD::TEXTURE_USAGE_SAMPLING_BIT | RD::TEXTURE_USAGE_CAN_COPY_TO_BIT | RD::TEXTURE_USAGE_COLOR_ATTACHMENT_BIT;
-	tf.mipmaps = 1;
-	for (uint32_t i = 0; i < 4; i++) {
-		// associated blur texture
-		RID texture;
-		if (i == 1) {
-			texture = get_texture_slice(RB_SCOPE_BUFFERS, RB_TEX_BLUR_0, 0, 0);
-		} else if (i == 2) {
-			texture = get_texture_slice(RB_SCOPE_BUFFERS, RB_TEX_BLUR_1, 0, 0);
-		} else if (i == 3) {
-			texture = get_texture_slice(RB_SCOPE_BUFFERS, RB_TEX_BLUR_0, 0, 1);
-		}
-
-		// create weight texture
-		weight_buffers[i].weight = RD::get_singleton()->texture_create(tf, RD::TextureView());
-
-		// create frame buffer
-		Vector<RID> fb;
-		if (i != 0) {
-			fb.push_back(texture);
-		}
-		fb.push_back(weight_buffers[i].weight);
-		weight_buffers[i].fb = RD::get_singleton()->framebuffer_create(fb);
-
-		if (i == 1) {
-			// next 2 are half size
-			tf.width = MAX(1u, tf.width >> 1);
-			tf.height = MAX(1u, tf.height >> 1);
-		}
-	}
-}
 
 // Data buffers
 
@@ -779,15 +977,6 @@ void RenderSceneBuffersRD::set_flora_tile_vis_active(bool p_active, bool p_deskt
 	flora_desktop_tile_compute = p_desktop_tile_compute;
 	clear_context(SNAME("flora_vis"));
 	if (compute_changed && internal_size.x > 0 && internal_size.y > 0 && has_texture(RB_SCOPE_BUFFERS, RB_TEX_COLOR)) {
-		const bool resolve_target = msaa_3d != RSE::VIEWPORT_MSAA_DISABLED;
-		const bool color_needs_storage = can_be_storage || flora_desktop_tile_compute;
-		const uint32_t color_usage = get_color_usage_bits(resolve_target, false, color_needs_storage);
-		if (!RD::get_singleton()->texture_is_format_supported_for_usage(base_data_format, color_usage)) {
-			base_data_format = RD::DATA_FORMAT_R16G16B16A16_SFLOAT;
-		}
-		free_named_texture(named_textures[NTKey(RB_SCOPE_BUFFERS, RB_TEX_COLOR)]);
-		named_textures.erase(NTKey(RB_SCOPE_BUFFERS, RB_TEX_COLOR));
-		create_texture(RB_SCOPE_BUFFERS, RB_TEX_COLOR, base_data_format, color_usage);
 		if (has_texture(RB_SCOPE_BUFFERS, RB_TEX_VELOCITY)) {
 			free_named_texture(named_textures[NTKey(RB_SCOPE_BUFFERS, RB_TEX_VELOCITY)]);
 			named_textures.erase(NTKey(RB_SCOPE_BUFFERS, RB_TEX_VELOCITY));
@@ -837,7 +1026,7 @@ RID RenderSceneBuffersRD::get_flora_vis_layer(uint32_t p_layer) {
 
 RID RenderSceneBuffersRD::get_directional_shadow_texture() const {
 	RendererRD::LightStorage *light_storage = RendererRD::LightStorage::get_singleton();
-	return light_storage ? light_storage->directional_shadow_get_texture() : RID();
+	return light_storage ? light_storage->directional_shadow_export_texture() : RID();
 }
 
 // Velocity texture.
@@ -845,13 +1034,20 @@ RID RenderSceneBuffersRD::get_directional_shadow_texture() const {
 void RenderSceneBuffersRD::ensure_velocity() {
 	if (!has_texture(RB_SCOPE_BUFFERS, RB_TEX_VELOCITY)) {
 		const bool msaa = msaa_3d != RSE::VIEWPORT_MSAA_DISABLED;
-		const bool need_storage = can_be_storage || flora_desktop_tile_compute || scaling_3d_mode == RSE::VIEWPORT_SCALING_3D_MODE_METALFX_TEMPORAL;
+		const bool need_storage = can_be_storage || flora_desktop_tile_compute;
 		create_texture(RB_SCOPE_BUFFERS, RB_TEX_VELOCITY, get_velocity_format(), get_velocity_usage_bits(msaa, false, need_storage));
 
 		if (msaa) {
 			create_texture(RB_SCOPE_BUFFERS, RB_TEX_VELOCITY_MSAA, get_velocity_format(), get_velocity_usage_bits(false, msaa, need_storage), texture_samples, Size2i(), 0, 1, true, true);
 		}
 	}
+}
+
+bool RenderSceneBuffersRD::uses_multisample_motion() const {
+	// Without hardware depth resolve the single-sample copy is R32F, not a depth attachment.
+	return postfx.motion_blur && msaa_3d != RSE::VIEWPORT_MSAA_DISABLED &&
+			!RD::get_singleton()->has_feature(RD::SUPPORTS_FRAMEBUFFER_DEPTH_RESOLVE) &&
+			RendererRD::TextureStorage::get_singleton()->render_target_get_override_velocity(render_target).is_null();
 }
 
 bool RenderSceneBuffersRD::has_velocity_buffer(bool p_has_msaa) {
@@ -928,12 +1124,15 @@ RD::DataFormat RenderSceneBuffersRD::get_depth_format(bool p_resolve, bool p_msa
 		// Use R32 for resolve on Forward+ (p_storage == true), or if we don't support depth resolve.
 		return RD::DATA_FORMAT_R32_SFLOAT;
 	} else {
+		const uint32_t usage = get_depth_usage_bits(p_resolve, p_msaa, p_storage);
+		// Match the R32F G-buffer history in both render buffers and precompiled framebuffer formats.
+		const bool prefer_float = p_storage || (usage & RD::TEXTURE_USAGE_INPUT_ATTACHMENT_BIT);
 		const RenderingDeviceCommons::DataFormat preferred_formats[2] = {
-			p_storage ? RD::DATA_FORMAT_D32_SFLOAT_S8_UINT : RD::DATA_FORMAT_D24_UNORM_S8_UINT,
-			p_storage ? RD::DATA_FORMAT_D24_UNORM_S8_UINT : RD::DATA_FORMAT_D32_SFLOAT_S8_UINT
+			prefer_float ? RD::DATA_FORMAT_D32_SFLOAT_S8_UINT : RD::DATA_FORMAT_D24_UNORM_S8_UINT,
+			prefer_float ? RD::DATA_FORMAT_D24_UNORM_S8_UINT : RD::DATA_FORMAT_D32_SFLOAT_S8_UINT
 		};
 
-		return RD::get_singleton()->texture_is_format_supported_for_usage(preferred_formats[0], get_depth_usage_bits(p_resolve, p_msaa, p_storage)) ? preferred_formats[0] : preferred_formats[1];
+		return RD::get_singleton()->texture_is_format_supported_for_usage(preferred_formats[0], usage) ? preferred_formats[0] : preferred_formats[1];
 	}
 }
 
@@ -973,6 +1172,9 @@ uint32_t RenderSceneBuffersRD::get_depth_usage_bits(bool p_resolve, bool p_msaa,
 		}
 	} else {
 		usage_bits |= RD::TEXTURE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT;
+		if (!p_storage && RD::get_singleton()->has_feature(RD::SUPPORTS_DEPTH_INPUT_ATTACHMENT)) {
+			usage_bits |= RD::TEXTURE_USAGE_INPUT_ATTACHMENT_BIT;
+		}
 	}
 
 	return usage_bits;

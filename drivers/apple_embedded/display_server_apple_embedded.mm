@@ -99,6 +99,7 @@ DisplayServerAppleEmbedded::DisplayServerAppleEmbedded(const String &p_rendering
 		if (@available(iOS 14.0, *)) {
 			layer = [GDTAppDelegateService.viewController.godotView initializeRenderingForDriver:@"metal"];
 			wpd.metal.layer = (__bridge CA::MetalLayer *)layer;
+			wpd.metal.wide_gamut = GDTAppDelegateService.viewController.godotView.traitCollection.displayGamut == UIDisplayGamutP3;
 			rendering_context = memnew(RenderingContextDriverMetal);
 		} else {
 			OS::get_singleton()->alert("Metal is only supported on iOS 14.0 and later.");
@@ -853,14 +854,23 @@ void DisplayServerAppleEmbedded::_update_hdr_output(bool edr_headroom_changed) {
 		return;
 	}
 
+#ifdef METAL_ENABLED
+	if (rendering_driver == "metal") {
+		if (@available(iOS 14.0, *)) {
+			bool wide = GDTAppDelegateService.viewController.godotView.traitCollection.displayGamut == UIDisplayGamutP3;
+			static_cast<RenderingContextDriverMetal *>(rendering_context)->window_set_wide_gamut(DisplayServerEnums::MAIN_WINDOW_ID, wide);
+		}
+	}
+#endif
 	bool desired = edr_requested && _screen_hdr_is_supported();
 	bool hdr_state_changed = rendering_context->window_get_hdr_output_enabled(DisplayServerEnums::MAIN_WINDOW_ID) != desired;
 	if (hdr_state_changed) {
 		rendering_context->window_set_hdr_output_enabled(DisplayServerEnums::MAIN_WINDOW_ID, desired);
 	}
 
+	rendering_context->window_set_edr_headroom(DisplayServerEnums::MAIN_WINDOW_ID, _screen_current_edr_headroom());
 	float reference_luminance = _calculate_current_reference_luminance();
-	rendering_context->window_set_hdr_output_reference_luminance(DisplayServerEnums::MAIN_WINDOW_ID, reference_luminance);
+	rendering_context->window_set_hdr_output_reference_luminance(DisplayServerEnums::MAIN_WINDOW_ID, 200.f);
 	rendering_context->window_set_hdr_output_linear_luminance_scale(DisplayServerEnums::MAIN_WINDOW_ID, reference_luminance);
 
 	float max_luminance = _screen_potential_edr_headroom() * hardware_reference_luminance_nits;
@@ -927,8 +937,8 @@ bool DisplayServerAppleEmbedded::window_is_hdr_output_requested(DisplayServerEnu
 
 bool DisplayServerAppleEmbedded::window_is_hdr_output_enabled(DisplayServerEnums::WindowID p_window) const {
 #if defined(RD_ENABLED)
-	if (rendering_context) {
-		return rendering_context->window_get_hdr_output_enabled(p_window);
+	if (rendering_device) {
+		return rendering_device->screen_get_output(p_window).extended();
 	}
 #endif
 	return false;
@@ -945,13 +955,13 @@ float DisplayServerAppleEmbedded::window_get_hdr_output_reference_luminance(Disp
 float DisplayServerAppleEmbedded::_calculate_current_reference_luminance() const {
 	float potential = _screen_potential_edr_headroom();
 	float current = _screen_current_edr_headroom();
-	return potential * hardware_reference_luminance_nits / current;
+	return potential * hardware_reference_luminance_nits / MAX(current, 1.0f);
 }
 
 float DisplayServerAppleEmbedded::window_get_hdr_output_current_reference_luminance(DisplayServerEnums::WindowID p_window) const {
 #if defined(RD_ENABLED)
 	if (rendering_context) {
-		return rendering_context->window_get_hdr_output_reference_luminance(p_window);
+		return rendering_context->window_get_hdr_output_linear_luminance_scale(p_window);
 	}
 #endif
 	return 200.0f;
@@ -971,8 +981,9 @@ float DisplayServerAppleEmbedded::window_get_hdr_output_current_max_luminance(Di
 
 float DisplayServerAppleEmbedded::window_get_output_max_linear_value(DisplayServerEnums::WindowID p_window) const {
 #if defined(RD_ENABLED)
-	if (rendering_context) {
-		return rendering_context->window_get_output_max_linear_value(p_window);
+	if (rendering_device) {
+		const auto display = rendering_device->screen_get_output(p_window);
+		return MAX(1.f, display.peak / MAX(display.paper_white, 1.f));
 	}
 #endif
 	return 1.0f;

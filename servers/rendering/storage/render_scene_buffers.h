@@ -33,10 +33,24 @@
 #include "core/object/ref_counted.h"
 #include "servers/rendering/rendering_server_enums.h"
 
+struct ViewportPostFX {
+	enum Profile { MOBILE, AAA };
+	enum Upscaler { AUTO, TSR, METALFX, SGSR2, FSR2, ASR };
+	enum Tier { TIER_AUTO = 0, TIER_ULTRA = 1, TIER_HIGH = 2, TIER_MEDIUM = 3, TIER_LOW = 4 };
+	Profile profile = MOBILE;
+	Upscaler upscaler = AUTO;
+	Tier tier = TIER_AUTO;
+	float mip_lod_bias_offset = -0.38f;
+	float sharpness = 0.25f;
+	bool physical_dof = false;
+	bool motion_blur = false;
+};
+
 class RenderSceneBuffersConfiguration : public RefCounted {
 	GDCLASS(RenderSceneBuffersConfiguration, RefCounted);
 
 private:
+	ViewportPostFX postfx;
 	RID render_target;
 
 	Size2i internal_size;
@@ -57,6 +71,9 @@ protected:
 	static void _bind_methods();
 
 public:
+	const ViewportPostFX &get_postfx() const { return postfx; }
+	void set_postfx(const ViewportPostFX &p_postfx) { postfx = p_postfx; }
+
 	RID get_render_target() const { return render_target; }
 	void set_render_target(RID p_render_target) { render_target = p_render_target; }
 
@@ -114,4 +131,6 @@ public:
 	virtual void set_texture_mipmap_bias(float p_texture_mipmap_bias) = 0;
 	virtual void set_anisotropic_filtering_level(RSE::ViewportAnisotropicFiltering p_anisotropic_filtering_level) = 0;
 	virtual void set_use_debanding(bool p_use_debanding) = 0;
+	virtual void set_effective_internal_size(const Size2i &p_size) {}
+	virtual Size2i get_effective_internal_size() const { return Size2i(); }
 };

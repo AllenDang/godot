@@ -226,6 +226,7 @@ private:
 	Error _buffer_update(Buffer *p_buffer, RID p_buffer_id, uint32_t p_offset, uint32_t p_size, const void *p_data);
 
 public:
+	Error buffer_copy_to_texture(RID p_buffer, RID p_texture, uint32_t p_row_pitch);
 	Error buffer_copy(RID p_src_buffer, RID p_dst_buffer, uint32_t p_src_offset, uint32_t p_dst_offset, uint32_t p_size);
 	/**
 	 * @brief Updates the given GPU buffer at offset and size with the given CPU data.
@@ -371,6 +372,7 @@ public:
 		bool is_discardable = false;
 		bool is_subsampled = false;
 		bool has_initial_data = false;
+		bool native_handle_exposed = false;
 		bool pending_clear = false;
 
 		BitField<RDD::TextureAspectBits> read_aspect_flags = {};
@@ -467,6 +469,10 @@ public:
 	};
 
 	RID texture_create(const TextureFormat &p_format, const TextureView &p_view, const Vector<Vector<uint8_t>> &p_data = Vector<Vector<uint8_t>>());
+	bool texture_get_aliasing_requirements(const TextureFormat &p_format, uint64_t &r_size, uint64_t &r_alignment, uint32_t &r_memory_type_bits);
+	RID aliasing_pool_create(uint64_t p_size, uint32_t p_memory_type_bits);
+	RID texture_create_aliased(const TextureFormat &p_format, const TextureView &p_view, RID p_pool, uint64_t p_offset);
+	void texture_discard_aliased(Span<RID> p_textures);
 	RID texture_create_shared(const TextureView &p_view, RID p_with_texture);
 	RID texture_create_from_extension(TextureType p_type, DataFormat p_format, TextureSamples p_samples, BitField<RenderingDevice::TextureUsageBits> p_usage, uint64_t p_image, uint64_t p_width, uint64_t p_height, uint64_t p_depth, uint64_t p_layers, uint64_t p_mipmaps = 1);
 	RID texture_create_shared_from_slice(const TextureView &p_view, RID p_with_texture, uint32_t p_layer, uint32_t p_mipmap, uint32_t p_mipmaps = 1, TextureSliceType p_slice_type = TEXTURE_SLICE_2D, uint32_t p_layers = 0);
@@ -476,6 +482,7 @@ public:
 
 	bool texture_is_format_supported_for_usage(DataFormat p_format, BitField<TextureUsageBits> p_usage) const;
 	bool texture_is_shared(RID p_texture);
+	bool texture_is_immutable(RID p_texture);
 	bool texture_is_valid(RID p_texture);
 	TextureFormat texture_get_format(RID p_texture);
 	TextureSamples texture_get_nearest_supported_samples(const TextureFormat &p_format);
@@ -490,6 +497,7 @@ public:
 
 	void texture_set_discardable(RID p_texture, bool p_discardable);
 	bool texture_is_discardable(RID p_texture);
+	void texture_preserve_depth(RID p_texture);
 
 public:
 	/*************/
@@ -1324,6 +1332,17 @@ public:
 	int screen_get_height(DisplayServerEnums::WindowID p_screen = DisplayServerEnums::MAIN_WINDOW_ID) const;
 	int screen_get_pre_rotation_degrees(DisplayServerEnums::WindowID p_screen = DisplayServerEnums::MAIN_WINDOW_ID) const;
 	FramebufferFormatID screen_get_framebuffer_format(DisplayServerEnums::WindowID p_screen = DisplayServerEnums::MAIN_WINDOW_ID) const;
+	struct ScreenOutput {
+		DataFormat format = DATA_FORMAT_MAX;
+		ColorSpace color_space = COLOR_SPACE_REC709_NONLINEAR_SRGB;
+		float paper_white = 100.f;
+		float peak = 100.f;
+		float headroom = 1.f;
+		float linear_unit_nits = 100.f;
+		bool extended() const { return color_space == COLOR_SPACE_DISPLAY_P3_LINEAR || color_space == COLOR_SPACE_REC709_LINEAR || color_space == COLOR_SPACE_REC2020_PQ; }
+	};
+	Error screen_update_output(DisplayServerEnums::WindowID p_screen);
+	ScreenOutput screen_get_output(DisplayServerEnums::WindowID p_screen) const;
 	ColorSpace screen_get_color_space(DisplayServerEnums::WindowID p_screen = DisplayServerEnums::MAIN_WINDOW_ID) const;
 	bool screen_get_hdr_output_supported(DisplayServerEnums::WindowID p_screen = DisplayServerEnums::MAIN_WINDOW_ID) const;
 	Error screen_free(DisplayServerEnums::WindowID p_screen = DisplayServerEnums::MAIN_WINDOW_ID);
@@ -1699,6 +1718,8 @@ private:
 	void _compute_list_flush_barrier_restore(ComputeListID p_list, bool p_flush_pc);
 
 public:
+	bool is_recording_list() const { return draw_list.active || compute_list.active || raytracing_list.active; }
+
 	ComputeListID compute_list_begin();
 	void compute_list_bind_compute_pipeline(ComputeListID p_list, RID p_compute_pipeline);
 	void compute_list_bind_uniform_set(ComputeListID p_list, RID p_uniform_set, uint32_t p_index);
@@ -1805,10 +1826,17 @@ private:
 	// nature of the GPU. They will get deleted
 	// when the frame is cycled.
 
+	struct AliasingPool {
+		RDD::AliasingPoolID driver_id;
+		uint64_t size = 0;
+	};
+	RID_Owner<AliasingPool> aliasing_pool_owner;
+
 	struct Frame {
 		// List in usage order, from last to free to first to free.
 		List<Buffer> buffers_to_dispose_of;
 		List<Texture> textures_to_dispose_of;
+		List<AliasingPool> aliasing_pools_to_dispose_of;
 		List<Framebuffer> framebuffers_to_dispose_of;
 		List<RDD::SamplerID> samplers_to_dispose_of;
 		List<Shader> shaders_to_dispose_of;

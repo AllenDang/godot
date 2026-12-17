@@ -164,6 +164,8 @@ layout(location = 14) out vec2 point_coord_interp;
 
 invariant gl_Position;
 
+float scene_time;
+
 #GLOBALS
 
 #define scene_data scene_data_block.data
@@ -263,7 +265,9 @@ void vertex_shader(in vec3 vertex,
 		in mat3x4 in_inv_view_matrix,
 		in vec2 viewport_size,
 		in uint scene_directional_light_count,
+		in float p_scene_time,
 		out vec4 screen_position_output) {
+	scene_time = p_scene_time;
 	vec4 instance_custom = vec4(0.0);
 #ifdef ANGE_SHADOW_DEPTH_ONLY
 	vec3 vertex_interp;
@@ -278,17 +282,19 @@ void vertex_shader(in vec3 vertex,
 	vec4 color_highp = color_attrib;
 #endif
 
+#if defined(USE_DOUBLE_PRECISION) || defined(INV_VIEW_MATRIX_USED) || !defined(ANGE_SHADOW_DEPTH_ONLY)
 	mat4 inv_view_matrix = transpose(mat4(in_inv_view_matrix[0],
 			in_inv_view_matrix[1],
 			in_inv_view_matrix[2],
 			vec4(0.0, 0.0, 0.0, 1.0)));
+#endif
 
 	mat4 model_matrix = transpose(mat4(in_model_matrix[0],
 			in_model_matrix[1],
 			in_model_matrix[2],
 			vec4(0.0, 0.0, 0.0, 1.0)));
 
-#if defined(NORMAL_USED) || defined(ANGE_TANGENT_FRAME_ACTIVE) || defined(MODEL_NORMAL_MATRIX_USED) || defined(MODELVIEW_NORMAL_MATRIX_USED)
+#if (!defined(ANGE_SHADOW_DEPTH_ONLY) && (defined(NORMAL_USED) || defined(ANGE_TANGENT_FRAME_ACTIVE))) || defined(MODEL_NORMAL_MATRIX_USED) || defined(MODELVIEW_NORMAL_MATRIX_USED) || (defined(VERTEX_WORLD_COORDS_USED) && defined(NORMAL_USED))
 	mat3 model_normal_matrix;
 	if (bool(instances.data[instance_index].flags & INSTANCE_FLAGS_NON_UNIFORM_SCALE)) {
 		model_normal_matrix = transpose(inverse(mat3(model_matrix)));
@@ -373,7 +379,7 @@ void vertex_shader(in vec3 vertex,
 		model_matrix = read_model_matrix;
 #endif
 #endif
-#if defined(NORMAL_USED) || defined(ANGE_TANGENT_FRAME_ACTIVE) || defined(MODEL_NORMAL_MATRIX_USED) || defined(MODELVIEW_NORMAL_MATRIX_USED)
+#if (!defined(ANGE_SHADOW_DEPTH_ONLY) && (defined(NORMAL_USED) || defined(ANGE_TANGENT_FRAME_ACTIVE))) || defined(MODEL_NORMAL_MATRIX_USED) || defined(MODELVIEW_NORMAL_MATRIX_USED) || (defined(VERTEX_WORLD_COORDS_USED) && defined(NORMAL_USED))
 		model_normal_matrix = model_normal_matrix * mat3(matrix);
 #endif
 	}
@@ -441,10 +447,10 @@ void vertex_shader(in vec3 vertex,
 	vec3 temp_precision;
 	modelview[3].xyz = double_add_vec3(model_origin, model_precision, inv_view_matrix[3].xyz, view_precision, temp_precision);
 	modelview[3].xyz = mat3(read_view_matrix) * modelview[3].xyz;
-#else
+#elif !defined(ANGE_SHADOW_DEPTH_ONLY) || defined(MODELVIEW_MATRIX_USED) || defined(SKIP_TRANSFORM_USED) || defined(VERTEX_WORLD_COORDS_USED)
 	mat4 modelview = read_view_matrix * model_matrix;
 #endif
-#if defined(NORMAL_USED) || defined(ANGE_TANGENT_FRAME_ACTIVE) || defined(MODEL_NORMAL_MATRIX_USED) || defined(MODELVIEW_NORMAL_MATRIX_USED)
+#if (!defined(ANGE_SHADOW_DEPTH_ONLY) && (defined(NORMAL_USED) || defined(ANGE_TANGENT_FRAME_ACTIVE))) || defined(MODEL_NORMAL_MATRIX_USED) || defined(MODELVIEW_NORMAL_MATRIX_USED) || (defined(VERTEX_WORLD_COORDS_USED) && defined(NORMAL_USED))
 	mat3 modelview_normal = mat3(read_view_matrix) * model_normal_matrix;
 #endif
 	vec2 read_viewport_size = scene_data.viewport_size;
@@ -464,7 +470,11 @@ void vertex_shader(in vec3 vertex,
 	half roughness = half(roughness_highp);
 
 #if !defined(SKIP_TRANSFORM_USED) && !defined(VERTEX_WORLD_COORDS_USED)
+#if defined(ANGE_SHADOW_DEPTH_ONLY) && !defined(MODELVIEW_MATRIX_USED) && !defined(USE_DOUBLE_PRECISION)
+	vertex = (read_view_matrix * vec4((model_matrix * vec4(vertex, 1.0)).xyz, 1.0)).xyz;
+#else
 	vertex = (modelview * vec4(vertex, 1.0)).xyz;
+#endif
 #ifndef ANGE_SHADOW_DEPTH_ONLY
 #ifdef NORMAL_USED
 	// For correct non-uniform scale handling, normal has to be transformed by normal matrix, but tangent vectors need to use model matrix as is
@@ -699,6 +709,7 @@ void main() {
 			scene_data_block.prev_data.inv_view_matrix,
 			scene_data_block.prev_data.viewport_size,
 			scene_data_block.prev_data.directional_light_count,
+			scene_data_block.prev_data.time,
 			prev_screen_position);
 #else
 	vec4 screen_position;
@@ -759,6 +770,7 @@ void main() {
 			scene_data_block.data.inv_view_matrix,
 			scene_data_block.data.viewport_size,
 			scene_data_block.data.directional_light_count,
+			scene_data_block.data.time,
 			screen_position);
 }
 
@@ -936,6 +948,8 @@ layout(set = MATERIAL_UNIFORM_SET, binding = 0, std140) uniform MaterialUniforms
 /* clang-format on */
 #endif
 
+float scene_time;
+
 #GLOBALS
 
 #define scene_data scene_data_block.data
@@ -953,6 +967,8 @@ layout(location = 4) out float depth_output_buffer;
 
 #elif defined(MODE_VOXEL_CAPTURE)
 layout(location = 0) out float voxel_dummy;
+#elif defined(MODE_COMPACT)
+layout(location = 0) out vec4 compact_out;
 #elif defined(MODE_RSM)
 
 layout(location = 0) out vec4 rsm_flux_out;
@@ -961,14 +977,25 @@ layout(location = 1) out vec4 rsm_normal_out;
 #elif defined(MODE_GBUFFER)
 
 layout(location = 0) out vec4 frag_color;
+#ifdef WRITE_REACTIVE
+layout(location = 1) out vec2 reactive_coverage;
+#endif
 layout(location = 1) out vec4 gbuf0_out;
 layout(location = 2) out vec4 gbuf1_out;
 layout(location = 3) out vec4 gbuf2_out;
+#ifdef HAS_GBUF_DEPTH_OUT
 layout(location = 4) out float gbuf_depth_out;
+#endif
 
 #else
 
 layout(location = 0) out vec4 frag_color;
+#ifdef WRITE_REACTIVE
+layout(location = 1) out vec2 reactive_coverage;
+#endif
+#ifdef SEPARATE_TRANSLUCENCY
+layout(location = 1) out vec4 trans_modulate;
+#endif
 #ifdef WRITE_FOG_MASK
 layout(location = 1) out float fog_eligibility;
 #endif
@@ -1051,6 +1078,7 @@ hvec4 fog_process(vec3 vertex) {
 
 void main() {
 #ifndef ANGE_SHADOW_DEPTH_ONLY
+	scene_time = scene_data_block.data.time;
 #ifdef UBERSHADER
 	bool front_facing = gl_FrontFacing;
 	if (uc_cull_mode() == POLYGON_CULL_BACK && !front_facing) {
@@ -1390,7 +1418,7 @@ void main() {
 		vec3 point = (world_pos - voxel_params.origin_scale.xyz) * voxel_params.origin_scale.w;
 		// Put a surface on a cell boundary on the solid side of that boundary.
 		ivec3 cell = ivec3(floor(point - n * 0.02));
-		if (inside_voxels(cell)) {
+		if (inside_voxels(cell) && (voxel_params.dirty_bmin.w == 0u || voxel_dirty_brick(uvec3(cell >> 2)))) {
 			int f = 2 * axis + int(n[axis] < 0.0);
 			vec3 diffuse = vec3(albedo) * (1.0 - float(metallic));
 			vec3 source = vec3(emission);
@@ -1421,7 +1449,7 @@ void main() {
 #endif
 			int brick = voxel_brick_index(cell);
 			uint bbit = 1u << (brick & 31);
-			if ((atomicOr(voxels.words[VOXEL_BRICKS + (brick >> 5)], bbit) & bbit) == 0u) {
+			if ((atomicOr(voxels.words[VOXEL_BRICKS + (brick >> 5)], bbit) & bbit) == 0u && voxel_params.dirty_bmin.w == 0u) {
 				uvec3 bc = uvec3(cell >> 2);
 				atomicMax(voxels.words[VOXEL_BRICK_AABB + 0], 16u - bc.x);
 				atomicMax(voxels.words[VOXEL_BRICK_AABB + 1], 8u - bc.y);
@@ -1432,12 +1460,15 @@ void main() {
 			}
 			uint face_bit = 1u << f;
 			atomicOr(voxels.words[idx], voxel_quadrant_bit(f, point - vec3(cell)) | (glossy_source ? face_bit << 24u : 0u));
-			atomicOr(voxels.words[VOXEL_PAYLOAD + slot], instances.data[draw_call.instance_index].layer_mask);
+			atomicOr(voxels.words[VOXEL_LAYERS + slot], instances.data[draw_call.instance_index].layer_mask);
 			atomicMax(voxels.words[VOXEL_SURFACES + 2 * slot], (depth << 24u) | material);
 			atomicMax(voxels.words[VOXEL_SURFACES + 2 * slot + 1], (depth << 24u) | flux);
 		}
 	}
 	voxel_dummy = 0.0;
+	return;
+#elif defined(MODE_COMPACT)
+	compact_out = vec4(ange_oct_pack_normal(normalize(mat3(inv_view_matrix) * vec3(normal))), clamp(roughness_highp, 0.0, 1.0), 1.0);
 	return;
 #elif defined(MODE_RSM)
 	// Fast 128x128 Directional RSM Flux + World Normal capture for Real-Time Hybrid GI:
@@ -1526,8 +1557,8 @@ void main() {
 #if defined(DEFER_GBUFFER_FOG) && !defined(FOG_DISABLED)
 #define FOG_DISABLED
 #endif
-	// The upper three bits select a full receiver layer mask for tile lighting.
-	uint gbuf_flags = ANGE_GBUF_FLAG_VALID | (draw_call.uv_offset_or_receiver_slot << 5u);
+	// Bits 6..7 select a receiver layer mask. Bit 5 marks thin geometry.
+	uint gbuf_flags = ANGE_GBUF_FLAG_VALID | (draw_call.uv_offset_or_receiver_slot << 6u);
 #ifdef SHADOWS_DISABLED
 	gbuf_flags |= ANGE_GBUF_FLAG_SHADOWS_DISABLED;
 #endif
@@ -1539,6 +1570,9 @@ void main() {
 #endif
 #ifdef SPECULAR_OCCLUSION_DISABLED
 	gbuf_flags |= ANGE_GBUF_FLAG_SPECULAR_OCCLUSION_DISABLED;
+#endif
+#if defined(ALPHA_SCISSOR_USED) || defined(ALPHA_HASH_USED) || defined(LIGHT_BACKLIGHT_USED)
+	gbuf_flags |= ANGE_GBUF_FLAG_THIN_GEOMETRY;
 #endif
 
 #ifdef MODE_UNSHADED
@@ -1567,40 +1601,59 @@ void main() {
 		unshaded_rgb = mix(unshaded_rgb, vec3(fog.rgb), float(fog.a));
 	}
 #endif
+	unshaded_rgb = scene_rec709_to_working(unshaded_rgb, scene_data.flags);
 	frag_color = vec4(unshaded_rgb / float(sc_luminance_multiplier()), float(alpha));
-	gbuf0_out = vec4(0.0);
-	gbuf1_out = vec4(0.5, 0.5, 0.0, 0.0);
+#ifdef WRITE_REACTIVE
+	float mat_r_u = instances.data[draw_call.instance_index].material_reactive;
+	reactive_coverage = vec2(mat_r_u >= 0.0 ? clamp(mat_r_u, 0.0, 1.0) : clamp(float(alpha), 0.0, 1.0), 0.0);
+#endif
+	frag_color.rgb = clamp(frag_color.rgb * view_pre_exposure(int(ViewIndex)), vec3(0.0), vec3(65000.0));
+	gbuf0_out = vec4(0.0, 0.0, 0.0, float(roughness));
+	gbuf1_out = vec4(ange_oct_pack_normal(normalize(vec3(normal))), 0.0, 0.0);
 	gbuf2_out = vec4(0.0); // Unshaded color is already complete.
+#ifdef HAS_GBUF_DEPTH_OUT
 	gbuf_depth_out = gl_FragCoord.z;
+#endif
 	return;
 #else
 	// Shaded surface: SceneColor stores exposed EMISSION (attenuated by fog transmittance if any),
 	// so Subpass 1 additive lighting + fog inscatter sums to exact (EMISSION + L_lit) * T_fog + L_fog!
-	vec3 exposed_em = vec3(emission) * scene_data.emissive_exposure_normalization;
-#ifndef FOG_DISABLED
 #ifdef EMISSION_USED
 	const bool may_have_emission = true;
 #else
 	bool may_have_emission = decal_count_gb > 0u;
 #endif
-	if (may_have_emission && dot(exposed_em, exposed_em) > 1e-8) {
-		float fog_T = 1.0;
-		if (scene_data.height_fog.options.z > 0.0) {
-			fog_T = native_height_fog_transmittance(vertex);
-		} else if (!sc_disable_fog() && bool(scene_data.flags & SCENE_DATA_FLAGS_USE_FOG)) {
-			fog_T = 1.0 - float(fog_process(vertex).a);
-		}
-		if (native_ap_enabled()) {
-			fog_T *= clamp(native_ap_process(vertex).a, 0.0, 1.0);
-		}
-		float air_dbg = scene_data.aerial_perspective.z > 0.0 ? scene_data.aerial_perspective.z : scene_data.height_fog.options.y;
-		if (air_dbg > 0.5) {
-			fog_T = 0.0;
-		}
-		exposed_em *= fog_T;
-	}
+	vec3 exposed_em = vec3(0.0);
+	if (may_have_emission) {
+		exposed_em = vec3(emission) * scene_data.emissive_exposure_normalization;
+		if (any(greaterThan(abs(exposed_em), vec3(0.0)))) {
+#ifndef FOG_DISABLED
+			if (dot(exposed_em, exposed_em) > 1e-8) {
+				float fog_T = 1.0;
+				if (scene_data.height_fog.options.z > 0.0) {
+					fog_T = native_height_fog_transmittance(vertex);
+				} else if (!sc_disable_fog() && bool(scene_data.flags & SCENE_DATA_FLAGS_USE_FOG)) {
+					fog_T = 1.0 - float(fog_process(vertex).a);
+				}
+				if (native_ap_enabled()) {
+					fog_T *= clamp(native_ap_process(vertex).a, 0.0, 1.0);
+				}
+				float air_dbg = scene_data.aerial_perspective.z > 0.0 ? scene_data.aerial_perspective.z : scene_data.height_fog.options.y;
+				if (air_dbg > 0.5) {
+					fog_T = 0.0;
+				}
+				exposed_em *= fog_T;
+			}
 #endif
-	frag_color = vec4(clamp(exposed_em / float(sc_luminance_multiplier()), vec3(0.0), vec3(65000.0)), float(alpha));
+			exposed_em = scene_rec709_to_working(exposed_em, scene_data.flags);
+			exposed_em = clamp((exposed_em / float(sc_luminance_multiplier())) * view_pre_exposure(int(ViewIndex)), vec3(0.0), vec3(65000.0));
+		}
+	}
+	frag_color = vec4(exposed_em, float(alpha));
+#ifdef WRITE_REACTIVE
+	float mat_r_g = instances.data[draw_call.instance_index].material_reactive;
+	reactive_coverage = vec2(mat_r_g >= 0.0 ? clamp(mat_r_g, 0.0, 1.0) : clamp(float(alpha), 0.0, 1.0), 0.0);
+#endif
 
 	vec3 view_n_pack = vec3(0.0, 0.0, 1.0);
 #ifdef NORMAL_USED
@@ -1640,7 +1693,9 @@ void main() {
 	gbuf0_out = vec4(clamp(vec3(albedo), vec3(0.0), vec3(1.0)), clamp(float(roughness), 0.0, 1.0));
 	gbuf1_out = vec4(oct_n.x, oct_n.y, g1_b, float(shading_model) / 3.0);
 	gbuf2_out = vec4(clamp(float(ao), 0.0, 1.0), g2_g, g2_b, float(gbuf_flags) / 255.0);
+#ifdef HAS_GBUF_DEPTH_OUT
 	gbuf_depth_out = gl_FragCoord.z;
+#endif
 	return;
 #endif
 #endif // MODE_GBUFFER
@@ -1719,6 +1774,13 @@ void main() {
 		half variance = half(scene_data.roughness_limiter_amount) * half(dot(dndu, dndu) + dot(dndv, dndv));
 		half kernelRoughness2 = min(half(2.0) * variance, half(scene_data.roughness_limiter_limit));
 		roughness = sqrt(min(half(1.0), roughness2 + kernelRoughness2));
+	}
+#endif
+
+#ifndef MODE_RENDER_DEPTH
+	if (bool(scene_data.flags & SCENE_DATA_FLAGS_WORKING_ACESCG)) {
+		albedo = hvec3(max(SCENE_REC709_TO_AP1 * vec3(albedo), vec3(0.0)));
+		emission = hvec3(max(SCENE_REC709_TO_AP1 * vec3(emission), vec3(0.0)));
 	}
 #endif
 
@@ -1938,6 +2000,13 @@ void main() {
 		cc_specular_light = hvec3(vec3(cc_specular_light) * (1.0 - local_coat.a) + local_coat.rgb);
 #endif
 	}
+	if (bool(scene_data.flags & SCENE_DATA_FLAGS_WORKING_ACESCG)) {
+		ambient_light = hvec3(max(SCENE_REC709_TO_AP1 * vec3(ambient_light), vec3(0.0)));
+		indirect_specular_light = hvec3(max(SCENE_REC709_TO_AP1 * vec3(indirect_specular_light), vec3(0.0)));
+#ifdef LIGHT_CLEARCOAT_USED
+		cc_specular_light = hvec3(max(SCENE_REC709_TO_AP1 * vec3(cc_specular_light), vec3(0.0)));
+#endif
+	}
 	ambient_light *= albedo.rgb;
 #endif // !AMBIENT_LIGHT_DISABLED
 
@@ -1988,7 +2057,7 @@ void main() {
 #endif
 		float size_A = sc_use_light_soft_shadows() ? directional_lights.data[i].size : 0.0;
 		light_compute(normal, hvec3(directional_lights.data[i].direction), view, saturateHalf(size_A),
-				hvec3(directional_lights.data[i].color * directional_lights.data[i].energy),
+				hvec3(scene_rec709_to_working(directional_lights.data[i].color * directional_lights.data[i].energy, scene_data.flags)),
 				true, shadow, f0, roughness, metallic, half(directional_lights.data[i].specular), albedo, alpha,
 				screen_uv, hvec3(1.0),
 #ifdef LIGHT_BACKLIGHT_USED
@@ -2138,7 +2207,7 @@ void main() {
 
 #ifndef FOG_DISABLED
 	if (!use_native_height_fog) {
-		out_color.rgb = mix(out_color.rgb, fog.rgb, fog.a);
+		out_color.rgb = mix(out_color.rgb, hvec3(scene_rec709_to_working(vec3(fog.rgb), scene_data.flags)), fog.a);
 	}
 #endif
 
@@ -2149,7 +2218,7 @@ void main() {
 
 #ifndef FOG_DISABLED
 	if (use_native_height_fog) {
-		vec3 fog_L = native_height_fog.rgb * scene_data.emissive_exposure_normalization / float(sc_luminance_multiplier());
+		vec3 fog_L = scene_rec709_to_working(native_height_fog.rgb, scene_data.flags) * scene_data.emissive_exposure_normalization / float(sc_luminance_multiplier());
 #ifdef HEIGHT_FOG_BLEND_MUL
 		out_color.rgb = hvec3(mix(vec3(1.0), vec3(out_color.rgb), native_height_fog.a));
 #else
@@ -2179,6 +2248,25 @@ void main() {
 #endif
 #endif
 	frag_color = vec4(out_color);
+#ifdef WRITE_REACTIVE
+	float mat_reactive = instances.data[draw_call.instance_index].material_reactive;
+	float reactive_r = mat_reactive >= 0.0 ? clamp(mat_reactive, 0.0, 1.0) : clamp(float(alpha), 0.0, 1.0);
+	float shading_change = 0.0;
+#if !defined(MODE_UNSHADED) && defined(NORMAL_USED) && defined(ANGE_FRAG_NEEDS_VIEW)
+	{
+		float gloss = 1.0 - clamp(float(roughness), 0.0, 1.0);
+		vec3 n_v = normalize(vec3(normal));
+		float n_curv = length(dFdx(n_v)) + length(dFdy(n_v));
+		float fresnel = pow(1.0 - clamp(dot(n_v, vec3(view)), 0.0, 1.0), 4.0);
+		shading_change = gloss * gloss * clamp(4.0 * n_curv + fresnel, 0.0, 1.0);
+	}
+#endif
+	reactive_coverage = vec2(reactive_r, shading_change);
+#endif
+#ifdef SEPARATE_TRANSLUCENCY
+	trans_modulate = vec4(1.0 - clamp(float(alpha), 0.0, 1.0));
+#endif
+	frag_color.rgb *= view_pre_exposure(int(ViewIndex));
 	{
 		// A single nonfinite highlight otherwise contaminates reflection prefiltering
 		// or downstream screen-space GI / Hi-Z mip pyramids. Preserve finite values.

@@ -168,6 +168,8 @@ layout(location = 14) out vec2 point_coord_interp;
 
 invariant gl_Position;
 
+float scene_time;
+
 #GLOBALS
 
 #define scene_data scene_data_block.data
@@ -275,7 +277,9 @@ void vertex_shader(in vec3 vertex,
 		in mat3x4 in_inv_view_matrix,
 		in vec2 viewport_size,
 		in uint scene_directional_light_count,
+		in float p_scene_time,
 		out vec4 screen_position_output) {
+	scene_time = p_scene_time;
 	vec4 instance_custom = vec4(0.0);
 #if defined(COLOR_USED)
 	vec4 color_highp = color_attrib;
@@ -753,6 +757,7 @@ void main() {
 			scene_data_block.prev_data.inv_view_matrix,
 			scene_data_block.prev_data.viewport_size,
 			scene_data_block.prev_data.directional_light_count,
+			scene_data_block.prev_data.time,
 			prev_screen_position);
 #else
 	// Unused output.
@@ -814,6 +819,7 @@ void main() {
 			scene_data_block.data.inv_view_matrix,
 			scene_data_block.data.viewport_size,
 			scene_data_block.data.directional_light_count,
+			scene_data_block.data.time,
 			screen_position);
 }
 
@@ -995,6 +1001,8 @@ layout(set = MATERIAL_UNIFORM_SET, binding = 0, std140) uniform MaterialUniforms
 /* clang-format on */
 #endif
 
+float scene_time;
+
 #GLOBALS
 
 #define scene_data scene_data_block.data
@@ -1022,6 +1030,9 @@ layout(location = 1) out vec4 specular_buffer; //specular and SSS (subsurface sc
 #else
 
 layout(location = 0) out vec4 frag_color;
+#ifdef WRITE_REACTIVE
+layout(location = 1) out vec2 reactive_coverage;
+#endif
 #ifdef DEFER_OPAQUE_FOG
 layout(location = 1) out float fog_eligibility;
 #endif
@@ -1116,6 +1127,7 @@ hvec4 fog_process(vec3 vertex) {
 #endif //!MODE_RENDER DEPTH
 
 void main() {
+	scene_time = scene_data_block.data.time;
 #ifdef UBERSHADER
 	bool front_facing = gl_FrontFacing;
 	if (uc_cull_mode() == POLYGON_CULL_BACK && !front_facing) {
@@ -1600,6 +1612,13 @@ void main() {
 #endif // NORMAL_USED
 	//apply energy conservation
 
+#ifndef MODE_RENDER_DEPTH
+	if (bool(scene_data.flags & SCENE_DATA_FLAGS_WORKING_ACESCG)) {
+		albedo = hvec3(max(SCENE_REC709_TO_AP1 * vec3(albedo), vec3(0.0)));
+		emission = hvec3(max(SCENE_REC709_TO_AP1 * vec3(emission), vec3(0.0)));
+	}
+#endif
+
 	hvec3 indirect_specular_light = hvec3(0.0);
 	hvec3 direct_specular_light = hvec3(0.0);
 	hvec3 diffuse_light = hvec3(0.0);
@@ -1891,6 +1910,13 @@ void main() {
 	indirect_specular_light *= specular_occlusion;
 #endif // BENT_NORMAL_MAP_USED
 #endif // USE_SPECULAR_OCCLUSION
+	if (bool(scene_data.flags & SCENE_DATA_FLAGS_WORKING_ACESCG)) {
+		ambient_light = hvec3(max(SCENE_REC709_TO_AP1 * vec3(ambient_light), vec3(0.0)));
+		indirect_specular_light = hvec3(max(SCENE_REC709_TO_AP1 * vec3(indirect_specular_light), vec3(0.0)));
+#ifdef LIGHT_CLEARCOAT_USED
+		cc_specular_light = hvec3(max(SCENE_REC709_TO_AP1 * vec3(cc_specular_light), vec3(0.0)));
+#endif
+	}
 	ambient_light *= albedo.rgb;
 
 #endif // !AMBIENT_LIGHT_DISABLED
@@ -2170,7 +2196,7 @@ void main() {
 			float size_A = sc_use_light_soft_shadows() ? directional_lights.data[i].size : 0.0;
 
 			light_compute(normal, hvec3(directional_lights.data[i].direction), view, saturateHalf(size_A),
-					hvec3(directional_lights.data[i].color * directional_lights.data[i].energy * tint),
+					hvec3(scene_rec709_to_working(directional_lights.data[i].color * directional_lights.data[i].energy * tint, scene_data.flags)),
 					true, shadow, f0, roughness, metallic, half(directional_lights.data[i].specular), albedo, alpha,
 					screen_uv, hvec3(1.0),
 #ifdef LIGHT_BACKLIGHT_USED
@@ -2370,10 +2396,10 @@ void main() {
 
 #ifndef FOG_DISABLED
 	if (use_native_height_fog) {
-		diffuse_buffer.rgb = diffuse_buffer.rgb * native_height_fog.a + native_height_fog.rgb * scene_data.emissive_exposure_normalization;
+		diffuse_buffer.rgb = diffuse_buffer.rgb * native_height_fog.a + scene_rec709_to_working(native_height_fog.rgb, scene_data.flags) * scene_data.emissive_exposure_normalization;
 		specular_buffer.rgb *= native_height_fog.a;
 	} else {
-		diffuse_buffer.rgb = mix(diffuse_buffer.rgb, fog.rgb, fog.a);
+		diffuse_buffer.rgb = mix(diffuse_buffer.rgb, scene_rec709_to_working(fog.rgb, scene_data.flags), fog.a);
 		specular_buffer.rgb = mix(specular_buffer.rgb, vec3(0.0), fog.a);
 	}
 #endif // !FOG_DISABLED
@@ -2389,7 +2415,7 @@ void main() {
 #ifndef FOG_DISABLED
 	// Draw "fixed" fog before volumetric fog to ensure volumetric fog can appear in front of the sky.
 	if (!use_native_height_fog) {
-		out_color.rgb = mix(out_color.rgb, fog.rgb, fog.a);
+		out_color.rgb = mix(out_color.rgb, hvec3(scene_rec709_to_working(vec3(fog.rgb), scene_data.flags)), fog.a);
 	}
 #endif // !FOG_DISABLED
 
@@ -2402,7 +2428,7 @@ void main() {
 
 #ifndef FOG_DISABLED
 	if (use_native_height_fog) {
-		vec3 fog_L = native_height_fog.rgb * scene_data.emissive_exposure_normalization / sc_luminance_multiplier();
+		vec3 fog_L = scene_rec709_to_working(native_height_fog.rgb, scene_data.flags) * scene_data.emissive_exposure_normalization / sc_luminance_multiplier();
 #ifdef HEIGHT_FOG_BLEND_MUL
 		out_color.rgb = hvec3(mix(vec3(1.0), vec3(out_color.rgb), native_height_fog.a));
 #else
@@ -2431,6 +2457,22 @@ void main() {
 #endif
 #endif
 	frag_color = out_color;
+#ifdef WRITE_REACTIVE
+	float mat_reactive = instances.data[draw_call.instance_index].material_reactive;
+	float reactive_r = mat_reactive >= 0.0 ? clamp(mat_reactive, 0.0, 1.0) : clamp(float(alpha), 0.0, 1.0);
+	float shading_change = 0.0;
+#if !defined(MODE_UNSHADED) && defined(NORMAL_USED)
+	{
+		float gloss = 1.0 - clamp(float(roughness), 0.0, 1.0);
+		vec3 n_v = normalize(vec3(normal));
+		float n_curv = length(dFdx(n_v)) + length(dFdy(n_v));
+		float fresnel = pow(1.0 - clamp(dot(n_v, vec3(view)), 0.0, 1.0), 4.0);
+		shading_change = gloss * gloss * clamp(4.0 * n_curv + fresnel, 0.0, 1.0);
+	}
+#endif
+	reactive_coverage = vec2(reactive_r, shading_change);
+#endif
+	frag_color.rgb = clamp(frag_color.rgb * view_pre_exposure(int(ViewIndex)), vec3(0.0), vec3(65000.0));
 
 	if (sc_use_material_debanding()) {
 		// From https://alex.vlachos.com/graphics/Alex_Vlachos_Advanced_VR_Rendering_GDC2015.pdf

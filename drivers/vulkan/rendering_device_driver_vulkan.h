@@ -287,16 +287,28 @@ public:
 			VmaAllocationInfo info = {};
 		} allocation; // All 0/null if just a view.
 		bool is_subsampled = false;
+		bool is_aliased = false;
 #ifdef DEBUG_ENABLED
 		bool created_from_extension = false;
 		bool transient = false;
 #endif
 	};
 
+	struct AliasingPoolInfo {
+		VmaAllocation allocation = nullptr;
+		uint64_t size = 0;
+	};
+
 	VkSampleCountFlagBits _ensure_supported_sample_count(TextureSamples p_requested_sample_count);
+	void _fill_aliased_image_create_info(const TextureFormat &p_format, VkImageCreateInfo &r_create_info);
 
 public:
 	virtual TextureID texture_create(const TextureFormat &p_format, const TextureView &p_view) override final;
+	virtual bool texture_get_aliasing_requirements(const TextureFormat &p_format, uint64_t &r_size, uint64_t &r_alignment, uint32_t &r_memory_type_bits) override final;
+	virtual AliasingPoolID aliasing_pool_create(uint64_t p_size, uint32_t p_memory_type_bits) override final;
+	virtual void aliasing_pool_free(AliasingPoolID p_pool) override final;
+	virtual uint64_t aliasing_pool_get_size(AliasingPoolID p_pool) override final;
+	virtual TextureID texture_create_aliased(const TextureFormat &p_format, const TextureView &p_view, AliasingPoolID p_pool, uint64_t p_offset) override final;
 	virtual TextureSamples texture_get_nearest_supported_samples(const TextureFormat &p_format) override final;
 	virtual TextureID texture_create_from_extension(uint64_t p_native_texture, TextureType p_type, DataFormat p_format, uint32_t p_array_layers, bool p_depth_stencil, uint32_t p_mipmaps) override final;
 	virtual TextureID texture_create_shared(TextureID p_original_texture, const TextureView &p_view) override final;
@@ -430,8 +442,10 @@ private:
 		VkSwapchainKHR vk_swapchain = VK_NULL_HANDLE;
 		RenderingContextDriver::SurfaceID surface = RenderingContextDriver::SurfaceID();
 		VkFormat format = VK_FORMAT_UNDEFINED;
-		VkColorSpaceKHR color_space = VK_COLOR_SPACE_SRGB_NONLINEAR_KHR;
-		RDD::ColorSpace rdd_color_space = RDD::COLOR_SPACE_REC709_NONLINEAR_SRGB;
+		VkColorSpaceKHR color_space = VK_COLOR_SPACE_MAX_ENUM_KHR;
+		RDD::ColorSpace rdd_color_space = RDD::COLOR_SPACE_MAX;
+		float hdr_meta_peak_nits = 0.0f;
+		float hdr_meta_paper_white_nits = 0.0f;
 		TightLocalVector<VkImage> images;
 		TightLocalVector<VkImageView> image_views;
 		TightLocalVector<VkSemaphore> present_semaphores;
@@ -447,7 +461,8 @@ private:
 #endif
 	};
 
-	bool _determine_swap_chain_format(RenderingContextDriver::SurfaceID p_surface, VkFormat &r_format, VkColorSpaceKHR &r_color_space, RDD::ColorSpace &r_rdd_color_space);
+	void _apply_swap_chain_hdr_metadata(SwapChain *p_swap_chain);
+	bool _determine_swap_chain_format(RenderingContextDriver::SurfaceID p_surface, VkFormat &r_format, VkColorSpaceKHR &r_color_space, RDD::ColorSpace &r_rdd_color_space, bool p_force_sdr = false);
 	void _swap_chain_release(SwapChain *p_swap_chain);
 
 public:

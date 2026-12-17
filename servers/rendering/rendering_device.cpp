@@ -1070,6 +1070,33 @@ void RenderingDevice::_staging_buffer_execute_required_action(StagingBuffers &p_
 	}
 }
 
+// Transfer a complete 3D base level from a compute-produced, row-aligned buffer.
+Error RenderingDevice::buffer_copy_to_texture(RID p_buffer, RID p_texture, uint32_t p_row_pitch) {
+	ERR_RENDER_THREAD_GUARD_V(ERR_UNAVAILABLE);
+	ERR_FAIL_COND_V(draw_list.active || compute_list.active || raytracing_list.active, ERR_BUSY);
+	Buffer *src = _get_buffer_from_owner(p_buffer);
+	Texture *dst = texture_owner.get_or_null(p_texture);
+	ERR_FAIL_NULL_V(src, ERR_INVALID_PARAMETER);
+	ERR_FAIL_NULL_V(dst, ERR_INVALID_PARAMETER);
+	ERR_FAIL_COND_V(dst->type != TEXTURE_TYPE_3D || !(dst->usage_flags & TEXTURE_USAGE_CAN_COPY_TO_BIT), ERR_INVALID_PARAMETER);
+	ERR_FAIL_COND_V(p_row_pitch < dst->width * get_image_format_pixel_size(dst->format) ||
+			uint64_t(p_row_pitch) * dst->height * dst->depth > src->size, ERR_INVALID_PARAMETER);
+	_check_transfer_worker_buffer(src);
+	_check_transfer_worker_texture(dst);
+	if (_texture_make_mutable(dst, p_texture)) {
+		draw_graph.add_synchronization();
+	}
+	RDG::RecordedBufferToTextureCopy copy = {};
+	copy.from_buffer = src->driver_id;
+	copy.region.texture_subresource.aspect = RDD::TEXTURE_ASPECT_COLOR;
+	copy.region.texture_region_size = Vector3i(dst->width, dst->height, dst->depth);
+	copy.region.row_pitch = p_row_pitch;
+	// Track both ends: storage-write -> copy-read and copy-write -> subsequent sample.
+	draw_graph.add_texture_update(dst->driver_id, dst->draw_tracker, copy, src->draw_tracker);
+	_texture_update_shared_fallback(p_texture, dst, true);
+	return OK;
+}
+
 Error RenderingDevice::buffer_copy(RID p_src_buffer, RID p_dst_buffer, uint32_t p_src_offset, uint32_t p_dst_offset, uint32_t p_size) {
 	ERR_RENDER_THREAD_GUARD_V(ERR_UNAVAILABLE);
 
@@ -1797,6 +1824,95 @@ RID RenderingDevice::texture_create(const TextureFormat &p_format, const Texture
 	}
 
 	return id;
+}
+
+bool RenderingDevice::texture_get_aliasing_requirements(const TextureFormat &p_format, uint64_t &r_size, uint64_t &r_alignment, uint32_t &r_memory_type_bits) {
+	ERR_RENDER_THREAD_GUARD_V(false);
+	RDD::TextureFormat format = p_format;
+	if (!p_format.shareable_formats.is_empty() && !p_format.shareable_formats.has(p_format.format)) {
+		format.shareable_formats.push_back(p_format.format);
+	}
+	return driver->texture_get_aliasing_requirements(format, r_size, r_alignment, r_memory_type_bits);
+}
+
+RID RenderingDevice::aliasing_pool_create(uint64_t p_size, uint32_t p_memory_type_bits) {
+	ERR_RENDER_THREAD_GUARD_V(RID());
+	RDD::AliasingPoolID driver_id = driver->aliasing_pool_create(p_size, p_memory_type_bits);
+	if (!driver_id) {
+		return RID();
+	}
+	AliasingPool pool;
+	pool.driver_id = driver_id;
+	pool.size = driver->aliasing_pool_get_size(driver_id);
+	texture_memory += pool.size;
+	return aliasing_pool_owner.make_rid(pool);
+}
+
+RID RenderingDevice::texture_create_aliased(const TextureFormat &p_format, const TextureView &p_view, RID p_pool, uint64_t p_offset) {
+	ERR_RENDER_THREAD_GUARD_V(RID());
+	AliasingPool *pool = aliasing_pool_owner.get_or_null(p_pool);
+	if (!pool) {
+		return RID();
+	}
+	RDD::TextureFormat format = p_format;
+	RDD::TextureView tv;
+	tv.format = (p_view.format_override == DATA_FORMAT_MAX) ? format.format : p_view.format_override;
+	tv.swizzle_r = p_view.swizzle_r;
+	tv.swizzle_g = p_view.swizzle_g;
+	tv.swizzle_b = p_view.swizzle_b;
+	tv.swizzle_a = p_view.swizzle_a;
+
+	Texture texture;
+	texture.driver_id = driver->texture_create_aliased(format, tv, pool->driver_id, p_offset);
+	if (!texture.driver_id) {
+		return RID();
+	}
+	texture.type = format.texture_type;
+	texture.format = format.format;
+	texture.width = format.width;
+	texture.height = format.height;
+	texture.depth = format.depth;
+	texture.layers = format.array_layers;
+	texture.mipmaps = format.mipmaps;
+	texture.base_mipmap = 0;
+	texture.base_layer = 0;
+	texture.is_resolve_buffer = format.is_resolve_buffer;
+	texture.is_discardable = format.is_discardable;
+	texture.is_subsampled = format.is_subsampled;
+	texture.usage_flags = format.usage_bits;
+	texture.samples = format.samples;
+	texture.allowed_shared_formats = format.shareable_formats;
+	texture.has_initial_data = false;
+
+	if ((format.usage_bits & (TEXTURE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT | TEXTURE_USAGE_DEPTH_RESOLVE_ATTACHMENT_BIT))) {
+		texture.read_aspect_flags.set_flag(RDD::TEXTURE_ASPECT_DEPTH_BIT);
+		texture.barrier_aspect_flags.set_flag(RDD::TEXTURE_ASPECT_DEPTH_BIT);
+		if (format_has_stencil(format.format)) {
+			texture.barrier_aspect_flags.set_flag(RDD::TEXTURE_ASPECT_STENCIL_BIT);
+		}
+	} else {
+		texture.read_aspect_flags.set_flag(RDD::TEXTURE_ASPECT_COLOR_BIT);
+		texture.barrier_aspect_flags.set_flag(RDD::TEXTURE_ASPECT_COLOR_BIT);
+	}
+	texture.bound = false;
+	_texture_make_mutable(&texture, RID());
+	// Backing memory is already accounted for by the aliasing pool itself.
+	RID id = texture_owner.make_rid(texture);
+	return id;
+}
+
+void RenderingDevice::texture_discard_aliased(Span<RID> p_textures) {
+	ERR_RENDER_THREAD_GUARD();
+	if (p_textures.is_empty()) {
+		return;
+	}
+	draw_graph.add_synchronization();
+	for (uint32_t i = 0; i < p_textures.size(); ++i) {
+		Texture *tex = texture_owner.get_or_null(p_textures[i]);
+		if (tex && tex->draw_tracker) {
+			draw_graph.discard_resource_tracker(tex->draw_tracker);
+		}
+	}
 }
 
 RID RenderingDevice::texture_create_shared(const TextureView &p_view, RID p_with_texture) {
@@ -2941,6 +3057,16 @@ bool RenderingDevice::texture_is_shared(RID p_texture) {
 	return tex->owner.is_valid();
 }
 
+bool RenderingDevice::texture_is_immutable(RID p_texture) {
+	ERR_RENDER_THREAD_GUARD_V(false);
+	const Texture *tex = texture_owner.get_or_null(p_texture);
+	if (tex && tex->owner.is_valid()) {
+		tex = texture_owner.get_or_null(tex->owner);
+	}
+	// A writable usage or the first subsequent transfer creates a tracker.
+	return tex && tex->has_initial_data && !tex->draw_tracker && !tex->native_handle_exposed;
+}
+
 bool RenderingDevice::texture_is_valid(RID p_texture) {
 	ERR_RENDER_THREAD_GUARD_V(false);
 
@@ -3142,6 +3268,15 @@ void RenderingDevice::texture_set_discardable(RID p_texture, bool p_discardable)
 	}
 }
 
+void RenderingDevice::texture_preserve_depth(RID p_texture) {
+	ERR_RENDER_THREAD_GUARD();
+	Texture *texture = texture_owner.get_or_null(p_texture);
+	ERR_FAIL_NULL(texture);
+	ERR_FAIL_COND(!(texture->usage_flags & TEXTURE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT) || texture->owner.is_valid());
+	ERR_FAIL_NULL(texture->draw_tracker);
+	draw_graph.preserve_depth_attachment(texture->draw_tracker);
+}
+
 bool RenderingDevice::texture_is_discardable(RID p_texture) {
 	ERR_RENDER_THREAD_GUARD_V(false);
 
@@ -3311,9 +3446,11 @@ RDD::RenderPassID RenderingDevice::_render_pass_create(RenderingDeviceDriver *p_
 			subpass.color_references.push_back(reference);
 		}
 
+		bool used_as_depth_input = false;
 		for (int j = 0; j < pass->input_attachments.size(); j++) {
 			int32_t attachment = pass->input_attachments[j];
 			RDD::AttachmentReference reference;
+			reference.aspect = RDD::TEXTURE_ASPECT_COLOR_BIT;
 			if (attachment == ATTACHMENT_UNUSED) {
 				reference.attachment = RDD::AttachmentReference::UNUSED;
 				reference.layout = RDD::TEXTURE_LAYOUT_UNDEFINED;
@@ -3322,10 +3459,19 @@ RDD::RenderPassID RenderingDevice::_render_pass_create(RenderingDeviceDriver *p_
 				ERR_FAIL_COND_V_MSG(!(p_attachments[attachment].usage_flags & TEXTURE_USAGE_INPUT_ATTACHMENT_BIT), RDD::RenderPassID(), "Invalid framebuffer format attachment(" + itos(attachment) + "), in pass (" + itos(i) + "), it isn't marked as an input texture.");
 				ERR_FAIL_COND_V_MSG(attachment_last_pass[attachment] == i, RDD::RenderPassID(), "Invalid framebuffer format attachment(" + itos(attachment) + "), in pass (" + itos(i) + "), it already was used for something else before in this pass.");
 				reference.attachment = attachment_remap[attachment];
-				reference.layout = RDD::TEXTURE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+				const bool is_depth_stencil = (p_attachments[attachment].usage_flags & TEXTURE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT) != 0;
+				if (is_depth_stencil) {
+					ERR_FAIL_COND_V_MSG(!p_driver->has_feature(SUPPORTS_DEPTH_INPUT_ATTACHMENT), RDD::RenderPassID(), "The driver does not support depth input attachments.");
+					reference.layout = RDD::TEXTURE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL;
+					reference.aspect = RDD::TEXTURE_ASPECT_DEPTH_BIT;
+					if (attachment == pass->depth_attachment) {
+						used_as_depth_input = true;
+					}
+				} else {
+					reference.layout = RDD::TEXTURE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+				}
 				attachment_last_pass[attachment] = i;
 			}
-			reference.aspect = RDD::TEXTURE_ASPECT_COLOR_BIT;
 			subpass.input_references.push_back(reference);
 		}
 
@@ -3360,9 +3506,11 @@ RDD::RenderPassID RenderingDevice::_render_pass_create(RenderingDeviceDriver *p_
 			int32_t attachment = pass->depth_attachment;
 			ERR_FAIL_INDEX_V_MSG(attachment, p_attachments.size(), RDD::RenderPassID(), "Invalid framebuffer depth format attachment(" + itos(attachment) + "), in pass (" + itos(i) + "), depth attachment.");
 			ERR_FAIL_COND_V_MSG(!(p_attachments[attachment].usage_flags & TEXTURE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT), RDD::RenderPassID(), "Invalid framebuffer depth format attachment(" + itos(attachment) + "), in pass (" + itos(i) + "), it's marked as depth, but it's not a depth attachment.");
-			ERR_FAIL_COND_V_MSG(attachment_last_pass[attachment] == i, RDD::RenderPassID(), "Invalid framebuffer depth format attachment(" + itos(attachment) + "), in pass (" + itos(i) + "), it already was used for something else before in this pass.");
+			// The input and resolve loops already reject conflicts with color or resolve attachments.
+			ERR_FAIL_COND_V_MSG(used_as_depth_input && pass->depth_resolve_attachment != ATTACHMENT_UNUSED, RDD::RenderPassID(), "A read-only depth input attachment cannot be resolved.");
+			ERR_FAIL_COND_V_MSG(attachment_last_pass[attachment] == i && !used_as_depth_input, RDD::RenderPassID(), "Invalid framebuffer depth format attachment(" + itos(attachment) + "), in pass (" + itos(i) + "), it already was used for something else before in this pass.");
 			subpass.depth_stencil_reference.attachment = attachment_remap[attachment];
-			subpass.depth_stencil_reference.layout = RDD::TEXTURE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
+			subpass.depth_stencil_reference.layout = used_as_depth_input ? RDD::TEXTURE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL : RDD::TEXTURE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
 			attachment_last_pass[attachment] = i;
 
 			if (is_multisample_first) {
@@ -3437,6 +3585,14 @@ RDD::RenderPassID RenderingDevice::_render_pass_create(RenderingDeviceDriver *p_
 				dependency.dst_stages = (RDD::PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT | RDD::PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT | RDD::PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT | RDD::PIPELINE_STAGE_FRAGMENT_SHADER_BIT);
 				dependency.src_access = (RDD::BARRIER_ACCESS_COLOR_ATTACHMENT_WRITE_BIT | RDD::BARRIER_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT);
 				dependency.dst_access = (RDD::BARRIER_ACCESS_COLOR_ATTACHMENT_READ_BIT | RDD::BARRIER_ACCESS_COLOR_ATTACHMENT_WRITE_BIT | RDD::BARRIER_ACCESS_DEPTH_STENCIL_ATTACHMENT_READ_BIT | RDD::BARRIER_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT | RDD::BARRIER_ACCESS_INPUT_ATTACHMENT_READ_BIT);
+				// Finish input reads before a subsequent subpass restores the writable depth layout.
+				for (const RDD::AttachmentReference &input : subpasses[p_src].input_references) {
+					if (input.layout == RDD::TEXTURE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL) {
+						dependency.src_stages.set_flag(RDD::PIPELINE_STAGE_FRAGMENT_SHADER_BIT);
+						dependency.src_access.set_flag(RDD::BARRIER_ACCESS_INPUT_ATTACHMENT_READ_BIT);
+						break;
+					}
+				}
 				dependency.is_by_region = true;
 				subpass_dependencies.push_back(dependency);
 			};
@@ -3455,6 +3611,11 @@ RDD::RenderPassID RenderingDevice::_render_pass_create(RenderingDeviceDriver *p_
 						if (prev_sp.depth_stencil_reference.attachment == p_remapped_att ||
 								prev_sp.depth_resolve_reference.attachment == p_remapped_att) {
 							return true;
+						}
+						for (const RDD::AttachmentReference &r : prev_sp.input_references) {
+							if (r.attachment == p_remapped_att && r.layout == RDD::TEXTURE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL) {
+								return true;
+							}
 						}
 						for (const RDD::AttachmentReference &r : prev_sp.color_references) {
 							if (r.attachment == p_remapped_att) {
@@ -5564,6 +5725,42 @@ RenderingDevice::FramebufferFormatID RenderingDevice::screen_get_framebuffer_for
 	Vector<AttachmentFormat> screen_attachment;
 	screen_attachment.push_back(attachment);
 	return const_cast<RenderingDevice *>(this)->framebuffer_format_create(screen_attachment);
+}
+
+// Refresh a changed presentation surface before building this frame's LUT and
+// Canvas state. Drawable acquisition still belongs to the final screen blit.
+Error RenderingDevice::screen_update_output(DisplayServerEnums::WindowID p_screen) {
+	_THREAD_SAFE_METHOD_
+	auto it = screen_swap_chains.find(p_screen);
+	if (it == screen_swap_chains.end()) {
+		return ERR_DOES_NOT_EXIST;
+	}
+	const auto surface = context->surface_get_from_window(p_screen);
+	if (context->surface_get_needs_resize(surface) || driver->swap_chain_get_format(it->value) == DATA_FORMAT_MAX) {
+		_flush_and_stall_for_all_frames();
+		return driver->swap_chain_resize(main_queue, it->value, _get_swap_chain_desired_count());
+	}
+	return OK;
+}
+
+RenderingDevice::ScreenOutput RenderingDevice::screen_get_output(DisplayServerEnums::WindowID p_screen) const {
+	_THREAD_SAFE_METHOD_
+	ScreenOutput out;
+	auto it = screen_swap_chains.find(p_screen);
+	if (it == screen_swap_chains.end()) {
+		return out;
+	}
+	out.format = driver->swap_chain_get_format(it->value);
+	if (out.format == DATA_FORMAT_MAX) return out;
+	out.color_space = driver->swap_chain_get_color_space(it->value);
+	if (out.extended()) {
+		out.paper_white = context->window_get_hdr_output_reference_luminance(p_screen);
+		out.peak = context->window_get_hdr_output_max_luminance(p_screen);
+		out.linear_unit_nits = out.color_space == COLOR_SPACE_REC2020_PQ ? out.paper_white : context->window_get_hdr_output_linear_luminance_scale(p_screen);
+		float native_headroom = context->window_get_edr_headroom(p_screen);
+		out.headroom = native_headroom > 0.f ? native_headroom : out.peak / MAX(out.linear_unit_nits, 1.f);
+	}
+	return out;
 }
 
 RenderingDevice::ColorSpace RenderingDevice::screen_get_color_space(DisplayServerEnums::WindowID p_screen) const {
@@ -8088,6 +8285,10 @@ void RenderingDevice::_free_internal(RID p_id) {
 		RDG::resource_tracker_free(hit_sbt->draw_tracker);
 		frames[frame].buffers_to_dispose_of.push_back(*hit_sbt);
 		hit_sbt_owner.free(p_id);
+	} else if (aliasing_pool_owner.owns(p_id)) {
+		AliasingPool *pool = aliasing_pool_owner.get_or_null(p_id);
+		frames[frame].aliasing_pools_to_dispose_of.push_back(*pool);
+		aliasing_pool_owner.free(p_id);
 	} else {
 #ifdef DEV_ENABLED
 		ERR_PRINT("Attempted to free invalid ID: " + itos(p_id.get_id()) + " " + resource_name);
@@ -8362,6 +8563,14 @@ void RenderingDevice::_free_pending_resources(int p_frame) {
 		driver->texture_free(texture->driver_id);
 
 		frames[p_frame].textures_to_dispose_of.pop_front();
+	}
+
+	// Aliasing pools (freed strictly after all aliased textures bound to them).
+	while (frames[p_frame].aliasing_pools_to_dispose_of.front()) {
+		AliasingPool &pool = frames[p_frame].aliasing_pools_to_dispose_of.front()->get();
+		texture_memory -= pool.size;
+		driver->aliasing_pool_free(pool.driver_id);
+		frames[p_frame].aliasing_pools_to_dispose_of.pop_front();
 	}
 
 	// Buffers.
@@ -9094,6 +9303,12 @@ uint64_t RenderingDevice::get_driver_resource(DriverResource p_resource, RID p_r
 			Texture *tex = texture_owner.get_or_null(p_rid);
 			ERR_FAIL_NULL_V(tex, 0);
 
+			if (p_resource != DRIVER_RESOURCE_TEXTURE_DATA_FORMAT) {
+				// Native writes bypass RD's resource trackers.
+				Texture *owner = tex->owner.is_valid() ? texture_owner.get_or_null(tex->owner) : tex;
+				ERR_FAIL_NULL_V(owner, 0);
+				owner->native_handle_exposed = true;
+			}
 			driver_id = tex->driver_id.id;
 		} break;
 		case DRIVER_RESOURCE_SAMPLER: {

@@ -2010,6 +2010,7 @@ void RenderForwardClustered::_render_scene(RenderDataRD *p_render_data, const Co
 	RID radiance_texture;
 	bool draw_sky = false;
 	bool draw_sky_fog_only = false;
+	Color flat_background;
 	// We invert luminance_multiplier for sky so that we can combine it with exposure value.
 	float sky_luminance_multiplier = 1.0 / rb->get_luminance_multiplier();
 	float sky_brightness_multiplier = 1.0;
@@ -2037,7 +2038,8 @@ void RenderForwardClustered::_render_scene(RenderDataRD *p_render_data, const Co
 				clear_color.b *= bg_energy_multiplier;
 				if (!p_render_data->transparent_bg && (rb->has_custom_data(RB_SCOPE_FOG) || environment_get_fog_enabled(p_render_data->environment))) {
 					draw_sky_fog_only = true;
-					RendererRD::MaterialStorage::get_singleton()->material_set_param(sky.sky_scene_state.fog_material, "clear_color", Variant(clear_color.srgb_to_linear()));
+					flat_background = clear_color.srgb_to_linear();
+					flat_background.a = 1.0f;
 				}
 			} break;
 			case RSE::ENV_BG_COLOR: {
@@ -2047,7 +2049,8 @@ void RenderForwardClustered::_render_scene(RenderDataRD *p_render_data, const Co
 				clear_color.b *= bg_energy_multiplier;
 				if (!p_render_data->transparent_bg && (rb->has_custom_data(RB_SCOPE_FOG) || environment_get_fog_enabled(p_render_data->environment))) {
 					draw_sky_fog_only = true;
-					RendererRD::MaterialStorage::get_singleton()->material_set_param(sky.sky_scene_state.fog_material, "clear_color", Variant(clear_color.srgb_to_linear()));
+					flat_background = clear_color.srgb_to_linear();
+					flat_background.a = 1.0f;
 				}
 			} break;
 			case RSE::ENV_BG_SKY: {
@@ -2303,7 +2306,7 @@ void RenderForwardClustered::_render_scene(RenderDataRD *p_render_data, const Co
 		RD::get_singleton()->draw_command_begin_label("Draw Sky");
 		RD::DrawListID draw_list = RD::get_singleton()->draw_list_begin(color_only_framebuffer, RD::DRAW_DEFAULT_ALL, Vector<Color>(), 1.0f, 0u, p_render_data->render_region);
 
-		sky.draw_sky(draw_list, rb, p_render_data->environment, color_only_framebuffer, time, sky_luminance_multiplier, sky_brightness_multiplier);
+		sky.draw_sky(draw_list, rb, p_render_data->environment, color_only_framebuffer, time, sky_luminance_multiplier, sky_brightness_multiplier, draw_sky_fog_only ? &flat_background : nullptr);
 
 		RD::get_singleton()->draw_list_end();
 		RD::get_singleton()->draw_command_end_label();
@@ -2539,10 +2542,13 @@ void RenderForwardClustered::_render_scene(RenderDataRD *p_render_data, const Co
 		} else if (scale_type == SCALE_TAAU && mobile_taau) {
 			RD::get_singleton()->draw_command_begin_label("TAAU");
 			RENDER_TIMESTAMP("TAAU");
-			mobile_taau->process(rb,
-					p_render_data->scene_data->cam_projection, p_render_data->scene_data->cam_transform,
-					p_render_data->scene_data->prev_cam_projection, p_render_data->scene_data->prev_cam_transform,
-					p_render_data->scene_data->taa_jitter);
+			mobile_taau->reactive_mask(rb);
+			for (uint32_t eye = 0; eye < rb->get_view_count(); ++eye) {
+				RID layer = rb->get_texture_slice(SNAME("taau"), SNAME("reactive"), eye, 0);
+				RD::get_singleton()->draw_list_begin(FramebufferCacheRD::get_singleton()->get_cache(layer), RD::DRAW_CLEAR_COLOR_0, Vector<Color>({ Color() }));
+				RD::get_singleton()->draw_list_end();
+			}
+			mobile_taau->process(rb, *p_render_data->scene_data);
 			RD::get_singleton()->draw_command_end_label();
 		} else if (using_taa) {
 			RD::get_singleton()->draw_command_begin_label("TAA");

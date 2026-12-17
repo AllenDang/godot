@@ -19,13 +19,18 @@ layout(push_constant, std140) uniform Pos {
 
 	uint layer;
 	bool source_is_srgb;
-	bool use_debanding;
+	int dither_levels; // Negative selects animated IGN, positive selects STBN.
 	uint target_color_space;
 
 	float reference_multiplier;
 	float output_max_value;
-	uint pad1;
-	uint pad2;
+	uint frame_index;
+	uint source_space;
+
+	float ui_paper_white_scale;
+	float hdr_ui_scrim_scale;
+	uint use_ui_overlay;
+	uint pad_ui;
 }
 data;
 
@@ -65,13 +70,18 @@ layout(push_constant, std140) uniform Pos {
 
 	uint layer;
 	bool source_is_srgb;
-	bool use_debanding;
+	int dither_levels; // Negative selects animated IGN, positive selects STBN.
 	uint target_color_space;
 
 	float reference_multiplier;
 	float output_max_value;
-	uint pad1;
-	uint pad2;
+	uint frame_index;
+	uint source_space;
+
+	float ui_paper_white_scale;
+	float hdr_ui_scrim_scale;
+	uint use_ui_overlay;
+	uint pad_ui;
 }
 data;
 
@@ -98,21 +108,22 @@ vec3 linear_to_srgb(vec3 color) {
 	return mix((vec3(1.0f) + a) * pow(color.rgb, vec3(1.0f / 2.4f)) - a, 12.92f * color.rgb, lessThan(color.rgb, vec3(0.0031308f)));
 }
 
-// From https://alex.vlachos.com/graphics/Alex_Vlachos_Advanced_VR_Rendering_GDC2015.pdf
-// and https://www.shadertoy.com/view/MslGR8 (5th one starting from the bottom)
-// NOTE: `frag_coord` is in pixels (i.e. not normalized UV).
-// This dithering must be applied after encoding changes (linear/nonlinear) have been applied
-// as the final step before quantization from floating point to integer values.
-vec3 screen_space_dither(vec2 frag_coord) {
-	// Iestyn's RGB dither (7 asm instructions) from Portal 2 X360, slightly modified for VR.
-	// Removed the time component to avoid passing time into this shader.
-	vec3 dither = vec3(dot(vec2(171.0, 231.0), frag_coord));
-	dither.rgb = fract(dither.rgb / vec3(103.0, 71.0, 97.0));
+#include "display_color_inc.glsl"
+layout(binding = 1) uniform sampler2DArray stbn_atlas;
+layout(binding = 2) uniform sampler2D ui_overlay_rt;
+#include "effects/animated_dither_inc.glsl"
+float dither_code(ivec2 p) {
+	if (data.dither_levels < 0) return animated_ign_tpdf(vec2(p), data.frame_index);
+	int slice = int(data.frame_index & 63u);
+	ivec2 q = ivec2(-p.y, p.x) + ivec2(23, 41);
+	float a = texelFetch(stbn_atlas, ivec3(p & 63, slice), 0).r;
+	float b = texelFetch(stbn_atlas, ivec3(q & 63, slice), 0).r;
+	return ((a + b) * 255.0 + 1.0) / 256.0 - 1.0;
+}
 
-	// Subtract 0.5 to avoid slightly brightening the whole viewport.
-	// Use a dither strength of 100% rather than the 37.5% suggested by the original source.
-	// Divide by 255 to align to 8-bit quantization.
-	return (dither.rgb - 0.5) / 255.0;
+vec3 st2084(vec3 normalized_nits) {
+	vec3 y = pow(clamp(normalized_nits, 0.0, 1.0), vec3(2610.0 / 16384.0));
+	return pow((3424.0 / 4096.0 + 2413.0 / 128.0 * y) / (1.0 + 2392.0 / 128.0 * y), vec3(2523.0 / 32.0));
 }
 
 void main() {
@@ -151,41 +162,44 @@ void main() {
 	color = textureLod(src_rt, uv, 0.0);
 #endif
 
-	// Colorspace conversion for final blit.
-	if (data.target_color_space == COLOR_SPACE_REC709_LINEAR) {
-		if (data.source_is_srgb == true) {
-			// sRGB -> linear conversion
-			color.rgb = srgb_to_linear(color.rgb);
-		}
-
-		// Negative values may be interpreted as scRGB colors,
-		// so clip them to the intended Rec. 709 colors.
-		// Additionally, it is important that the game developer can trust that
-		// Window.output_max_linear_value is truly the max output value, even if
-		// the max luminance has been misconfigured by the player. This ensures that
-		// the resulting image will always be as the game developer expects when they
-		// use Window.output_max_linear_value and tonemapping functions will behave
-		// as expected.
-		color.rgb = clamp(color.rgb, vec3(0.0), vec3(data.output_max_value));
-
-		// Adjust brightness of SDR content to reference luminance.
-		color.rgb *= data.reference_multiplier;
-	} else if (data.target_color_space == COLOR_SPACE_REC709_NONLINEAR_SRGB) {
-		// Negative values and values above 1.0 will be clipped by the target,
-		// so no need to clip them here.
-		if (data.source_is_srgb == false) {
-			// linear -> sRGB conversion
-			color.rgb = linear_to_srgb(color.rgb);
-
-			// Even if debanding was applied earlier in the rendering process, it must
-			// be reapplied after the linear_to_srgb floating point operations.
-			// When the linear_to_srgb operation was not performed, the source is
-			// already an 8-bit format and debanding cannot be effective. In this
-			// case, GPU driver rounding error can add noise so debanding should be
-			// skipped entirely.
-			if (data.use_debanding) {
-				color.rgb += screen_space_dither(gl_FragCoord.xy);
+	if (data.source_is_srgb) color.rgb = srgb_to_linear(color.rgb);
+	if (data.source_space != data.target_color_space) {
+		color.rgb = display_primaries(display_to_rec709(color.rgb, data.source_space), data.target_color_space);
+	}
+	if (data.use_ui_overlay != 0u) {
+		vec4 ui = textureLod(ui_overlay_rt, uv, 0.0);
+		float ui_a = clamp(ui.a, 0.0, 1.0);
+		if (ui_a > 1e-4) {
+			vec3 ui_straight = clamp(ui.rgb / max(ui_a, 1e-4), 0.0, 1.0);
+			vec3 ui_lin = srgb_to_linear(ui_straight);
+			if (data.target_color_space != COLOR_SPACE_REC709_LINEAR && data.target_color_space != COLOR_SPACE_REC709_NONLINEAR_SRGB) {
+				ui_lin = display_primaries(ui_lin, data.target_color_space);
 			}
+			ui_lin *= data.ui_paper_white_scale;
+			// Soft-knee HDR background scrim protection behind translucent/opaque UI over bright 3D highlights.
+			if (data.hdr_ui_scrim_scale > 0.0) {
+				vec3 luma = vec3(0.2126, 0.7152, 0.0722);
+				if (data.target_color_space == DISPLAY_REC2020_PQ) {
+					luma = vec3(0.2627, 0.6780, 0.0593);
+				} else if (data.target_color_space == DISPLAY_P3_LINEAR || data.target_color_space == DISPLAY_P3_SRGB) {
+					luma = vec3(0.22897, 0.69174, 0.07929);
+				}
+				float bg_luma = max(dot(color.rgb, luma), 1e-5);
+				float scrim_cap = data.hdr_ui_scrim_scale;
+				float target_luma = bg_luma > scrim_cap ? (scrim_cap + (bg_luma - scrim_cap) * 0.15) : bg_luma;
+				float scrim_gain = mix(1.0, target_luma / bg_luma, smoothstep(0.05, 0.45, ui_a));
+				color.rgb *= scrim_gain;
+			}
+			color.rgb = color.rgb * (1.0 - ui_a) + ui_lin * ui_a;
 		}
 	}
+	bool pq = data.target_color_space == DISPLAY_REC2020_PQ;
+	bool edr = data.target_color_space == DISPLAY_P3_LINEAR || data.target_color_space == COLOR_SPACE_REC709_LINEAR;
+	if (edr || pq) {
+		color.rgb = clamp(color.rgb, vec3(0.0), vec3(data.output_max_value)) * data.reference_multiplier;
+		if (pq) color.rgb = st2084(color.rgb);
+	} else {
+		color.rgb = linear_to_srgb(clamp(color.rgb, 0.0, 1.0));
+	}
+	if (data.dither_levels != 0) color.rgb += dither_code(ivec2(gl_FragCoord.xy)) / float(abs(data.dither_levels));
 }

@@ -25,6 +25,22 @@ float ange_compute_specular_occlusion(float ndotv, float ao, float roughness, ve
 	return clamp(base_so * indoor_sky_gate, 0.05, 1.0);
 }
 
+#ifdef HALF_INC_H
+half ange_contact_specular_occlusion_h(half ndotv, half ao, half roughness) {
+	if (ao >= half(0.999)) {
+		return half(1.0);
+	}
+	return clamp(pow(ndotv + ao, exp2(half(-16.0) * roughness - half(1.0))) - half(1.0) + ao, half(0.0), half(1.0));
+}
+
+half ange_compute_specular_occlusion_h(half ndotv, half ao, half roughness, hvec3 world_reflect, hvec3 world_bent_normal, half sky_vis, half strength) {
+	half base_so = ange_contact_specular_occlusion_h(ndotv, ao, roughness);
+	half cone_align = clamp(dot(world_reflect, world_bent_normal) * half(0.5) + half(0.5), half(0.25), half(1.0));
+	half indoor_sky_gate = mix(half(1.0), mix(half(0.35), half(1.0), sky_vis) * cone_align, clamp(strength, half(0.0), half(1.0)));
+	return clamp(base_so * indoor_sky_gate, half(0.05), half(1.0));
+}
+#endif
+
 // Kulla-Conty Multi-Scattering GGX Energy Compensation Factor (with pre-fetched e_v):
 vec3 ange_kulla_conty_multiscatter_ev(texture2D kc_lut, sampler lin_clamp, vec2 e_v, float ndotl, float roughness, vec3 f0) {
 	float e_l = textureLod(sampler2D(kc_lut, lin_clamp), vec2(clamp(ndotl, 0.01, 0.99), clamp(roughness, 0.01, 0.99)), 0.0).r;
@@ -41,42 +57,43 @@ vec3 ange_kulla_conty_multiscatter(texture2D kc_lut, sampler lin_clamp, float nd
 }
 
 void ange_sample_voxel_lobes(vec3 world_pos, vec3 world_normal, vec4 origin, out vec4 incoming, out vec4 aperture) {
-	aperture = vec4(0.0);
 	vec3 q = clamp((world_pos + world_normal * 0.6 - origin.xyz) * origin.w, vec3(0.5), vec3(31.5, 15.5, 31.5));
-	incoming = vec4(0.0);
 	vec2 uv_xy = q.xy * vec2(1.0 / 64.0, 1.0 / 16.0);
-	vec3 n2 = world_normal * world_normal;
+	hvec3 wn_h = hvec3(world_normal);
+	hvec3 n2 = wn_h * wn_h;
+	hvec4 inc_h = hvec4(0.0);
+	hvec4 ape_h = hvec4(0.0);
 
 	// Axis 1 (Y) surf always sampled to recover probe interpolation confidence from surface.a;
 	// env_y 3D trilinear fetch is skipped on vertical walls where n2.y <= 1e-4.
 	int face_y = 2 + int(world_normal.y < 0.0);
 	vec3 uv_y = vec3(uv_xy, (q.z + float(face_y * 32)) * (1.0 / 192.0));
-	vec4 surf_y = textureLod(sampler3D(gi_world_lobes, SAMPLER_LINEAR_CLAMP), uv_y, 0.0);
-	float confidence = surf_y.a;
-	if (n2.y > 1e-4) {
-		vec4 env_y = textureLod(sampler3D(gi_world_lobes, SAMPLER_LINEAR_CLAMP), uv_y + vec3(0.5, 0.0, 0.0), 0.0);
-		surf_y.a = world_normal.y >= 0.0 ? env_y.a : 0.0;
-		incoming += surf_y * n2.y;
-		aperture += env_y * n2.y;
+	hvec4 surf_y = hvec4(textureLod(sampler3D(gi_world_lobes, SAMPLER_LINEAR_CLAMP), uv_y, 0.0));
+	half confidence = surf_y.a;
+	if (n2.y > half(1e-4)) {
+		hvec4 env_y = hvec4(textureLod(sampler3D(gi_world_lobes, SAMPLER_LINEAR_CLAMP), uv_y + vec3(0.5, 0.0, 0.0), 0.0));
+		surf_y.a = world_normal.y >= 0.0 ? env_y.a : half(0.0);
+		inc_h += surf_y * n2.y;
+		ape_h += env_y * n2.y;
 	}
 
 	// Skip X and Z lobe fetches on axis-aligned floors/walls where n^2 <= 1e-4.
-	if (n2.x > 1e-4) {
+	if (n2.x > half(1e-4)) {
 		int face_x = int(world_normal.x < 0.0);
 		vec3 uv_x = vec3(uv_xy, (q.z + float(face_x * 32)) * (1.0 / 192.0));
-		incoming += textureLod(sampler3D(gi_world_lobes, SAMPLER_LINEAR_CLAMP), uv_x, 0.0) * n2.x;
-		aperture += textureLod(sampler3D(gi_world_lobes, SAMPLER_LINEAR_CLAMP), uv_x + vec3(0.5, 0.0, 0.0), 0.0) * n2.x;
+		inc_h += hvec4(textureLod(sampler3D(gi_world_lobes, SAMPLER_LINEAR_CLAMP), uv_x, 0.0)) * n2.x;
+		ape_h += hvec4(textureLod(sampler3D(gi_world_lobes, SAMPLER_LINEAR_CLAMP), uv_x + vec3(0.5, 0.0, 0.0), 0.0)) * n2.x;
 	}
-	if (n2.z > 1e-4) {
+	if (n2.z > half(1e-4)) {
 		int face_z = 4 + int(world_normal.z < 0.0);
 		vec3 uv_z = vec3(uv_xy, (q.z + float(face_z * 32)) * (1.0 / 192.0));
-		incoming += textureLod(sampler3D(gi_world_lobes, SAMPLER_LINEAR_CLAMP), uv_z, 0.0) * n2.z;
-		aperture += textureLod(sampler3D(gi_world_lobes, SAMPLER_LINEAR_CLAMP), uv_z + vec3(0.5, 0.0, 0.0), 0.0) * n2.z;
+		inc_h += hvec4(textureLod(sampler3D(gi_world_lobes, SAMPLER_LINEAR_CLAMP), uv_z, 0.0)) * n2.z;
+		ape_h += hvec4(textureLod(sampler3D(gi_world_lobes, SAMPLER_LINEAR_CLAMP), uv_z + vec3(0.5, 0.0, 0.0), 0.0)) * n2.z;
 	}
 
-	float inv_weight = 1.0 / max(confidence, 1.0 / 64.0);
-	incoming *= inv_weight;
-	aperture *= inv_weight;
+	half inv_weight = half(1.0) / max(confidence, half(1.0 / 64.0));
+	incoming = vec4(inc_h * inv_weight);
+	aperture = vec4(ape_h * inv_weight);
 }
 
 bool ange_sample_gi_cascade(int cascade, vec3 world_pos, vec3 world_normal, bool need_bent, out vec3 r_irradiance, out vec3 r_bent_normal, out float r_sky_vis, out float r_edge_fade, out vec4 r_aperture) {
@@ -145,20 +162,20 @@ bool ange_sample_gi_cascade(int cascade, vec3 world_pos, vec3 world_normal, bool
 // Reproject into the source raster. All channels use the same bilinear/depth
 // weights, with confidence falling continuously at disocclusions and screen edges.
 vec4 ange_sample_screen_gi_bilateral_clip(vec3 world_pos, vec4 clip, out vec4 bent, out float confidence) {
-	vec4 neutral = vec4(0.0, 0.0, 0.0, 1.0);
+	hvec4 neutral = hvec4(0.0, 0.0, 0.0, 1.0);
 	bent = vec4(0.0, 1.0, 0.0, 1.0);
 	confidence = 0.0;
 	if (!ange_screen_gi_enabled()) {
-		return neutral;
+		return vec4(neutral);
 	}
 	float expected = (ange_unified.prev_camera_origin_ortho.w > 0.5) ? dot(ange_unified.prev_view_depth_row, vec4(world_pos, 1.0)) : clip.w;
 	if (clip.w <= 0.0 || expected <= 0.0 || clip.z < 0.0 || clip.z > clip.w) {
-		return neutral;
+		return vec4(neutral);
 	}
 	vec2 uv = clip.xy / clip.w * 0.5 + 0.5;
 	vec2 edge = min(uv, 1.0 - uv);
 	if (min(edge.x, edge.y) <= 0.0) {
-		return neutral;
+		return vec4(neutral);
 	}
 	vec2 fsize = ange_unified.gi_cascade_scroll_offset[1].xy;
 	vec2 inv_fsize = vec2(ange_unified.gi_cascade_scroll_offset[1].z, ange_unified.gi_cascade_scroll_offset[2].x);
@@ -180,54 +197,57 @@ vec4 ange_sample_screen_gi_bilateral_clip(vec3 world_pos, vec4 clip, out vec4 be
 	// equal 1.0 and total == 1.0, so hardware bilinear filtering is mathematically exact
 	// (2 textureLod fetches instead of 8 texelFetch + manual weighted sum).
 	if (all(lessThanEqual(dz_abs, vec4(0.01 * expected)))) {
-		vec4 sig = textureLod(sampler2D(gi_screen_short_range, SAMPLER_LINEAR_CLAMP), uv, 0.0);
-		vec4 gi_val = ao_only ? vec4(0.0, 0.0, 0.0, sig.r) : sig;
+		hvec4 sig = hvec4(textureLod(sampler2D(gi_screen_short_range, SAMPLER_LINEAR_CLAMP), uv, 0.0));
+		hvec4 gi_val = ao_only ? hvec4(0.0, 0.0, 0.0, sig.r) : sig;
 		if (need_screen_bent) {
-			vec4 bn_val = textureLod(sampler2D(gi_screen_bent_normal, SAMPLER_LINEAR_CLAMP), uv, 0.0);
-			float blen2 = dot(bn_val.xyz, bn_val.xyz);
+			hvec4 bn_val = hvec4(textureLod(sampler2D(gi_screen_bent_normal, SAMPLER_LINEAR_CLAMP), uv, 0.0));
+			bn_val.xyz = bn_val.xyz * half(2.0) - half(1.0);
+			float blen2 = dot(vec3(bn_val.xyz), vec3(bn_val.xyz));
 			if (blen2 < 1e-10) {
-				return neutral;
+				return vec4(neutral);
 			}
 			confidence = edge_conf;
-			bent = vec4(bn_val.xyz * inversesqrt(blen2), mix(1.0, bn_val.w, confidence));
+			bent = vec4(vec3(bn_val.xyz) * inversesqrt(blen2), mix(1.0, float(bn_val.w), confidence));
 		} else {
 			confidence = edge_conf;
 		}
-		return mix(neutral, gi_val, confidence);
+		return vec4(mix(neutral, gi_val, half(confidence)));
 	}
 
 	vec2 f = fract(pos);
-	vec4 weights = vec4(1.0 - f.x, f.x, 1.0 - f.x, f.x) * vec4(vec2(1.0 - f.y), vec2(f.y));
-	weights *= 1.0 - smoothstep(vec4(0.01), vec4(0.04), dz_abs * inv_exp);
-	float total = ((weights.x + weights.y) + weights.z) + weights.w;
-	if (total < 1e-5) {
-		return neutral;
+	hvec4 weights = hvec4(1.0 - f.x, f.x, 1.0 - f.x, f.x) * hvec4(vec2(1.0 - f.y), vec2(f.y));
+	weights *= hvec4(1.0 - smoothstep(vec4(0.01), vec4(0.04), dz_abs * inv_exp));
+	half total = ((weights.x + weights.y) + weights.z) + weights.w;
+	if (float(total) < 1e-5) {
+		return vec4(neutral);
 	}
-	vec4 gi_sum = vec4(0.0), bent_sum = vec4(0.0);
+	hvec4 gi_sum = hvec4(0.0), bent_sum = hvec4(0.0);
 #ifdef GL_EXT_control_flow_attributes
 	[[unroll]]
 #endif
 	for (int tap = 0; tap < 4; tap++) {
-		float w = weights[tap];
-		if (w > 0.0) {
+		half w = weights[tap];
+		if (w > half(0.0)) {
 			ivec2 q = clamp(base + ivec2(tap & 1, tap >> 1), ivec2(0), size - 1);
-			vec4 signal = texelFetch(sampler2D(gi_screen_short_range, SAMPLER_NEAREST_CLAMP), q, 0);
-			gi_sum += (ao_only ? vec4(0.0, 0.0, 0.0, signal.r) : signal) * w;
+			hvec4 signal = hvec4(texelFetch(sampler2D(gi_screen_short_range, SAMPLER_NEAREST_CLAMP), q, 0));
+			gi_sum += (ao_only ? hvec4(0.0, 0.0, 0.0, signal.r) : signal) * w;
 			if (need_screen_bent) {
-				bent_sum += texelFetch(sampler2D(gi_screen_bent_normal, SAMPLER_NEAREST_CLAMP), q, 0) * w;
+				bent_sum += hvec4(texelFetch(sampler2D(gi_screen_bent_normal, SAMPLER_NEAREST_CLAMP), q, 0)) * w;
 			}
 		}
 	}
-	float blen2 = need_screen_bent ? dot(bent_sum.xyz, bent_sum.xyz) : 1.0;
+	hvec3 bent_dir = bent_sum.xyz * half(2.0) - hvec3(total);
+	// Keep normalization in FP32: 1e-10 underflows in half and 1 / total can exceed 65504.
+	float blen2 = need_screen_bent ? dot(vec3(bent_dir), vec3(bent_dir)) : 1.0;
 	if (need_screen_bent && blen2 < 1e-10) {
-		return neutral;
+		return vec4(neutral);
 	}
-	float inv_total = 1.0 / total;
-	confidence = smoothstep(0.0, 0.5, total) * edge_conf;
+	float inv_total = 1.0 / float(total);
+	confidence = smoothstep(0.0, 0.5, float(total)) * edge_conf;
 	if (need_screen_bent) {
-		bent = vec4(bent_sum.xyz * inversesqrt(blen2), mix(1.0, bent_sum.w * inv_total, confidence));
+		bent = vec4(vec3(bent_dir) * inversesqrt(blen2), mix(1.0, float(bent_sum.w) * inv_total, confidence));
 	}
-	return mix(neutral, gi_sum * inv_total, confidence);
+	return mix(vec4(neutral), vec4(gi_sum) * inv_total, confidence);
 }
 
 vec4 ange_sample_screen_gi_bilateral(vec3 world_pos, out vec4 bent, out float confidence) {
@@ -285,11 +305,11 @@ void ange_evaluate_hybrid_gi_clip(
 	if (!ange_world_gi_enabled()) {
 		r_diffuse_gi_irradiance = screen_bounce;
 		if (ange_voxel_lobe_c0_enabled()) {
-			vec3 origin = ange_unified.gi_cascade_origin_inv_step[0].xyz;
-			vec3 cell = world_pos - origin;
+			vec4 origin_inv = ange_unified.gi_cascade_origin_inv_step[0];
+			vec3 cell = (world_pos - origin_inv.xyz) * origin_inv.w;
 			if (all(greaterThanEqual(cell, vec3(1.0))) && all(lessThan(cell, vec3(31.0, 15.0, 31.0)))) {
 				vec4 incoming, aperture;
-				ange_sample_voxel_lobes(world_pos, world_normal, ange_unified.gi_cascade_origin_inv_step[0], incoming, aperture);
+				ange_sample_voxel_lobes(world_pos, world_normal, origin_inv, incoming, aperture);
 				r_rough_surface = vec4(incoming.rgb, 1.0 - aperture.a);
 				if (!ange_lighting_disabled(ANGE_NO_VOXEL_VISIBILITY)) {
 					r_aperture = vec4(aperture.rgb, 1.0);

@@ -381,9 +381,12 @@ void SceneShaderAngeUnified::ShaderData::_create_pipeline(PipelineKey p_pipeline
 	const bool is_gbuffer_pass = (p_pipeline_key.version == SHADER_VERSION_GBUFFER_PASS || p_pipeline_key.version == SHADER_VERSION_GBUFFER_PASS_MULTIVIEW || p_pipeline_key.version == SHADER_VERSION_GBUFFER_DEFER_FOG || p_pipeline_key.version == SHADER_VERSION_GBUFFER_DEFER_FOG_MULTIVIEW);
 	const bool is_rsm_pass = (p_pipeline_key.version == SHADER_VERSION_RSM_PASS);
 
+	const bool is_reactive_pass = (p_pipeline_key.version >= SHADER_VERSION_REACTIVE && p_pipeline_key.version <= SHADER_VERSION_REACTIVE_LIGHTMAP_MULTIVIEW);
+	const bool is_reactive_opaque_pass = (p_pipeline_key.version == SHADER_VERSION_REACTIVE_OPAQUE || p_pipeline_key.version == SHADER_VERSION_REACTIVE_OPAQUE_MULTIVIEW);
+	const bool is_sep_trans_pass = (p_pipeline_key.version >= SHADER_VERSION_SEPARATE_TRANSLUCENCY && p_pipeline_key.version <= SHADER_VERSION_SEPARATE_TRANSLUCENCY_LIGHTMAP_MULTIVIEW);
+
 	if (is_gbuffer_pass) {
-		// Subpass 0 writes 5 color targets: SceneColor + GBuf0 + GBuf1 + GBuf2 + GBufDepth
-		blend_state = RD::PipelineColorBlendState::create_disabled(5);
+		blend_state = RD::PipelineColorBlendState::create_disabled(SceneShaderAngeUnified::use_hw_depth_input() ? 4 : 5);
 	} else if (p_pipeline_key.version == SHADER_VERSION_COLOR_FOG_MASK || p_pipeline_key.version == SHADER_VERSION_LIGHTMAP_FOG_MASK || p_pipeline_key.version == SHADER_VERSION_COLOR_FOG_MASK_MULTIVIEW || p_pipeline_key.version == SHADER_VERSION_LIGHTMAP_FOG_MASK_MULTIVIEW) {
 		blend_state = RD::PipelineColorBlendState::create_disabled(2);
 		multisample_state.enable_alpha_to_coverage = alpha_antialiasing_mode != ALPHA_ANTIALIASING_OFF && multisample_state.sample_count != RD::TEXTURE_SAMPLES_1;
@@ -392,9 +395,54 @@ void SceneShaderAngeUnified::ShaderData::_create_pipeline(PipelineKey p_pipeline
 		blend_state = RD::PipelineColorBlendState::create_disabled(1);
 		depth_stencil_state.enable_depth_test = false;
 		depth_stencil_state.enable_depth_write = false;
+	} else if (p_pipeline_key.version == SHADER_VERSION_COMPACT || p_pipeline_key.version == SHADER_VERSION_COMPACT_MULTIVIEW) {
+		blend_state = RD::PipelineColorBlendState::create_disabled(1);
+		depth_stencil_state.enable_depth_test = true;
+		depth_stencil_state.enable_depth_write = true;
+		depth_stencil_state.depth_compare_operator = RD::COMPARE_OP_GREATER_OR_EQUAL;
 	} else if (is_rsm_pass) {
 		// RSM writes 2 color targets: Flux + WorldNormal
 		blend_state = RD::PipelineColorBlendState::create_disabled(2);
+	} else if (is_reactive_opaque_pass) {
+		RD::PipelineColorBlendState::Attachment no_color;
+		no_color.enable_blend = false;
+		no_color.write_r = false;
+		no_color.write_g = false;
+		no_color.write_b = false;
+		no_color.write_a = false;
+		blend_state.attachments.push_back(no_color);
+		depth_stencil_state.enable_depth_test = true;
+		depth_stencil_state.enable_depth_write = false;
+		depth_stencil_state.depth_compare_operator = RD::COMPARE_OP_GREATER_OR_EQUAL;
+	} else if (is_sep_trans_pass) {
+		RD::PipelineColorBlendState::Attachment trans_color;
+		trans_color.enable_blend = true;
+		if (blend_mode == BLEND_MODE_ADD) {
+			trans_color.src_color_blend_factor = RD::BLEND_FACTOR_SRC_ALPHA;
+			trans_color.dst_color_blend_factor = RD::BLEND_FACTOR_ONE;
+		} else if (blend_mode == BLEND_MODE_PREMULTIPLIED_ALPHA) {
+			trans_color.src_color_blend_factor = RD::BLEND_FACTOR_ONE;
+			trans_color.dst_color_blend_factor = RD::BLEND_FACTOR_ONE_MINUS_SRC_ALPHA;
+		} else {
+			trans_color.src_color_blend_factor = RD::BLEND_FACTOR_SRC_ALPHA;
+			trans_color.dst_color_blend_factor = RD::BLEND_FACTOR_ONE_MINUS_SRC_ALPHA;
+		}
+		trans_color.color_blend_op = RD::BLEND_OP_ADD;
+		trans_color.src_alpha_blend_factor = RD::BLEND_FACTOR_ONE;
+		trans_color.dst_alpha_blend_factor = RD::BLEND_FACTOR_ONE_MINUS_SRC_ALPHA;
+		trans_color.alpha_blend_op = RD::BLEND_OP_ADD;
+		blend_state.attachments.push_back(trans_color);
+
+		RD::PipelineColorBlendState::Attachment trans_mod;
+		trans_mod.enable_blend = true;
+		trans_mod.src_color_blend_factor = RD::BLEND_FACTOR_ZERO;
+		trans_mod.dst_color_blend_factor = (blend_mode == BLEND_MODE_ADD) ? RD::BLEND_FACTOR_ONE : RD::BLEND_FACTOR_SRC_COLOR;
+		trans_mod.color_blend_op = RD::BLEND_OP_ADD;
+		trans_mod.src_alpha_blend_factor = RD::BLEND_FACTOR_ZERO;
+		trans_mod.dst_alpha_blend_factor = RD::BLEND_FACTOR_ONE;
+		trans_mod.alpha_blend_op = RD::BLEND_OP_ADD;
+		blend_state.attachments.push_back(trans_mod);
+		depth_stencil_state.enable_depth_write = false;
 	} else if (uses_alpha || uses_blend_alpha) {
 		if (multisample_state.sample_count > RD::TEXTURE_SAMPLES_1) {
 			if (alpha_antialiasing_mode == ALPHA_ANTIALIASING_ALPHA_TO_COVERAGE) {
@@ -405,12 +453,10 @@ void SceneShaderAngeUnified::ShaderData::_create_pipeline(PipelineKey p_pipeline
 			}
 		}
 
-		if (p_pipeline_key.version == SHADER_VERSION_COLOR_PASS || p_pipeline_key.version == SHADER_VERSION_COLOR_PASS_MULTIVIEW || p_pipeline_key.version == SHADER_VERSION_LIGHTMAP_COLOR_PASS || p_pipeline_key.version == SHADER_VERSION_LIGHTMAP_COLOR_PASS_MULTIVIEW) {
+		if (is_reactive_pass || p_pipeline_key.version == SHADER_VERSION_COLOR_PASS || p_pipeline_key.version == SHADER_VERSION_COLOR_PASS_MULTIVIEW || p_pipeline_key.version == SHADER_VERSION_LIGHTMAP_COLOR_PASS || p_pipeline_key.version == SHADER_VERSION_LIGHTMAP_COLOR_PASS_MULTIVIEW) {
 			if (uses_alpha_pass()) {
 				blend_state = blend_state_blend;
-				if (depth_draw == DEPTH_DRAW_OPAQUE && !is_cutout_or_a2c()) {
-					depth_stencil_state.enable_depth_write = false;
-				}
+				depth_stencil_state.enable_depth_write = writes_color_depth();
 			} else {
 				blend_state = blend_state_opaque;
 			}
@@ -421,16 +467,27 @@ void SceneShaderAngeUnified::ShaderData::_create_pipeline(PipelineKey p_pipeline
 			blend_state = RD::PipelineColorBlendState::create_disabled(5);
 		}
 	} else {
-		if (p_pipeline_key.version == SHADER_VERSION_COLOR_PASS || p_pipeline_key.version == SHADER_VERSION_COLOR_PASS_MULTIVIEW || p_pipeline_key.version == SHADER_VERSION_LIGHTMAP_COLOR_PASS || p_pipeline_key.version == SHADER_VERSION_LIGHTMAP_COLOR_PASS_MULTIVIEW) {
+		if (is_reactive_pass || p_pipeline_key.version == SHADER_VERSION_COLOR_PASS || p_pipeline_key.version == SHADER_VERSION_COLOR_PASS_MULTIVIEW || p_pipeline_key.version == SHADER_VERSION_LIGHTMAP_COLOR_PASS || p_pipeline_key.version == SHADER_VERSION_LIGHTMAP_COLOR_PASS_MULTIVIEW || p_pipeline_key.version == SHADER_VERSION_MOTION_VECTORS || p_pipeline_key.version == SHADER_VERSION_MOTION_VECTORS_MULTIVIEW) {
 			blend_state = blend_state_opaque;
-		} else if (p_pipeline_key.version == SHADER_VERSION_MOTION_VECTORS || p_pipeline_key.version == SHADER_VERSION_MOTION_VECTORS_MULTIVIEW) {
-			blend_state = blend_state_opaque;
-			depth_stencil_state.enable_depth_write = false;
+			if (p_pipeline_key.version == SHADER_VERSION_MOTION_VECTORS || p_pipeline_key.version == SHADER_VERSION_MOTION_VECTORS_MULTIVIEW) {
+				depth_stencil_state.enable_depth_write = false;
+			}
 		} else if (p_pipeline_key.version == SHADER_VERSION_DEPTH_PASS_WITH_MATERIAL) {
 			blend_state = RD::PipelineColorBlendState::create_disabled(5);
 		}
 	}
 
+	if (is_reactive_pass || is_reactive_opaque_pass) {
+		RD::PipelineColorBlendState::Attachment coverage;
+		coverage.enable_blend = true;
+		coverage.src_color_blend_factor = RD::BLEND_FACTOR_ONE;
+		coverage.dst_color_blend_factor = RD::BLEND_FACTOR_ONE;
+		coverage.color_blend_op = RD::BLEND_OP_MAXIMUM;
+		coverage.src_alpha_blend_factor = RD::BLEND_FACTOR_ONE;
+		coverage.dst_alpha_blend_factor = RD::BLEND_FACTOR_ONE;
+		coverage.alpha_blend_op = RD::BLEND_OP_MAXIMUM;
+		blend_state.attachments.push_back(coverage);
+	}
 	Vector<RD::PipelineSpecializationConstant> specialization_constants;
 	RD::PipelineSpecializationConstant sc;
 	sc.constant_id = 0;
@@ -568,6 +625,9 @@ SceneShaderAngeUnified::SceneShaderAngeUnified() {
 void SceneShaderAngeUnified::init(const String p_defines) {
 	RendererRD::MaterialStorage *material_storage = RendererRD::MaterialStorage::get_singleton();
 
+	// XR may supply an external depth image without input attachment usage.
+	hw_depth_input = RD::get_singleton()->has_feature(RD::SUPPORTS_DEPTH_INPUT_ATTACHMENT) && !RendererCompositorRD::get_singleton()->is_xr_enabled() &&
+			RD::get_singleton()->texture_is_format_supported_for_usage(RD::DATA_FORMAT_D32_SFLOAT_S8_UINT, RenderSceneBuffersRD::get_depth_usage_bits(false, false, false));
 	use_fp16 = RD::get_singleton()->has_feature(RD::SUPPORTS_HALF_FLOAT);
 	emulate_point_size = !RD::get_singleton()->has_feature(RD::SUPPORTS_POINT_SIZE);
 
@@ -591,8 +651,13 @@ void SceneShaderAngeUnified::init(const String p_defines) {
 				int shader_group_multiview = fp16 ? SHADER_GROUP_FP16_MULTIVIEW : SHADER_GROUP_FP32_MULTIVIEW;
 				base_define += ubershader ? "\n#define UBERSHADER\n" : "";
 
+				String gbuf_define = base_define + "\n#define MODE_GBUFFER\n";
+				if (!use_hw_depth_input()) {
+					gbuf_define += "#define HAS_GBUF_DEPTH_OUT\n";
+				}
+
 				bool default_enabled = (uint32_t(use_fp16) == fp16);
-				shader_versions.push_back(ShaderRD::VariantDefine(shader_group, base_define + "\n#define MODE_GBUFFER\n", default_enabled)); // SHADER_VERSION_GBUFFER_PASS
+				shader_versions.push_back(ShaderRD::VariantDefine(shader_group, gbuf_define, default_enabled)); // SHADER_VERSION_GBUFFER_PASS
 				shader_versions.push_back(ShaderRD::VariantDefine(shader_group, base_define + "", default_enabled)); // SHADER_VERSION_COLOR_PASS
 				shader_versions.push_back(ShaderRD::VariantDefine(shader_group, base_define + "\n#define USE_LIGHTMAP\n", default_enabled)); // SHADER_VERSION_LIGHTMAP_COLOR_PASS
 				shader_versions.push_back(ShaderRD::VariantDefine(shader_group, base_define + "\n#define MODE_RENDER_DEPTH\n#define SHADOW_PASS\n", default_enabled)); // SHADER_VERSION_SHADOW_PASS
@@ -602,17 +667,29 @@ void SceneShaderAngeUnified::init(const String p_defines) {
 				shader_versions.push_back(ShaderRD::VariantDefine(shader_group, base_define + "\n#define MODE_RSM\n#define MODE_VOXEL_CAPTURE\n", default_enabled));
 				shader_versions.push_back(ShaderRD::VariantDefine(shader_group, base_define + "\n#define MODE_RENDER_MOTION_VECTORS\n", default_enabled)); // SHADER_VERSION_MOTION_VECTORS
 
-				shader_versions.push_back(ShaderRD::VariantDefine(shader_group_multiview, base_define + "\n#define USE_MULTIVIEW\n#define MODE_GBUFFER\n", false)); // SHADER_VERSION_GBUFFER_PASS_MULTIVIEW
+				shader_versions.push_back(ShaderRD::VariantDefine(shader_group_multiview, gbuf_define + "\n#define USE_MULTIVIEW\n", false)); // SHADER_VERSION_GBUFFER_PASS_MULTIVIEW
 				shader_versions.push_back(ShaderRD::VariantDefine(shader_group_multiview, base_define + "\n#define USE_MULTIVIEW\n", false)); // SHADER_VERSION_COLOR_PASS_MULTIVIEW
 				shader_versions.push_back(ShaderRD::VariantDefine(shader_group_multiview, base_define + "\n#define USE_MULTIVIEW\n#define USE_LIGHTMAP\n", false)); // SHADER_VERSION_LIGHTMAP_COLOR_PASS_MULTIVIEW
 				shader_versions.push_back(ShaderRD::VariantDefine(shader_group_multiview, base_define + "\n#define USE_MULTIVIEW\n#define MODE_RENDER_DEPTH\n#define SHADOW_PASS\n", false)); // SHADER_VERSION_SHADOW_PASS_MULTIVIEW
 				shader_versions.push_back(ShaderRD::VariantDefine(shader_group_multiview, base_define + "\n#define USE_MULTIVIEW\n#define MODE_RENDER_MOTION_VECTORS\n", false)); // SHADER_VERSION_MOTION_VECTORS_MULTIVIEW
-				shader_versions.push_back(ShaderRD::VariantDefine(fog_group, base_define + "\n#define MODE_GBUFFER\n#define DEFER_GBUFFER_FOG\n", false));
+				shader_versions.push_back(ShaderRD::VariantDefine(fog_group, gbuf_define + "\n#define DEFER_GBUFFER_FOG\n", false));
 				shader_versions.push_back(ShaderRD::VariantDefine(fog_group, base_define + "\n#define WRITE_FOG_MASK\n", false));
 				shader_versions.push_back(ShaderRD::VariantDefine(fog_group, base_define + "\n#define USE_LIGHTMAP\n#define WRITE_FOG_MASK\n", false));
-				shader_versions.push_back(ShaderRD::VariantDefine(fog_group_multiview, base_define + "\n#define MODE_GBUFFER\n#define DEFER_GBUFFER_FOG\n#define USE_MULTIVIEW\n", false));
+				shader_versions.push_back(ShaderRD::VariantDefine(fog_group_multiview, gbuf_define + "\n#define DEFER_GBUFFER_FOG\n#define USE_MULTIVIEW\n", false));
 				shader_versions.push_back(ShaderRD::VariantDefine(fog_group_multiview, base_define + "\n#define WRITE_FOG_MASK\n#define USE_MULTIVIEW\n", false));
 				shader_versions.push_back(ShaderRD::VariantDefine(fog_group_multiview, base_define + "\n#define USE_LIGHTMAP\n#define WRITE_FOG_MASK\n#define USE_MULTIVIEW\n", false));
+				shader_versions.push_back(ShaderRD::VariantDefine(shader_group, base_define + "\n#define MODE_RSM\n#define MODE_COMPACT\n", default_enabled));
+				shader_versions.push_back(ShaderRD::VariantDefine(shader_group_multiview, base_define + "\n#define MODE_RSM\n#define MODE_COMPACT\n#define USE_MULTIVIEW\n", false));
+				shader_versions.push_back(ShaderRD::VariantDefine(shader_group, base_define + "\n#define WRITE_REACTIVE\n", default_enabled));
+				shader_versions.push_back(ShaderRD::VariantDefine(shader_group, base_define + "\n#define WRITE_REACTIVE\n#define USE_LIGHTMAP\n", default_enabled));
+				shader_versions.push_back(ShaderRD::VariantDefine(shader_group_multiview, base_define + "\n#define WRITE_REACTIVE\n#define USE_MULTIVIEW\n", false));
+				shader_versions.push_back(ShaderRD::VariantDefine(shader_group_multiview, base_define + "\n#define WRITE_REACTIVE\n#define USE_LIGHTMAP\n#define USE_MULTIVIEW\n", false));
+				shader_versions.push_back(ShaderRD::VariantDefine(shader_group, base_define + "\n#define WRITE_REACTIVE\n", default_enabled));
+				shader_versions.push_back(ShaderRD::VariantDefine(shader_group_multiview, base_define + "\n#define WRITE_REACTIVE\n#define USE_MULTIVIEW\n", false));
+				shader_versions.push_back(ShaderRD::VariantDefine(shader_group, base_define + "\n#define SEPARATE_TRANSLUCENCY\n", default_enabled));
+				shader_versions.push_back(ShaderRD::VariantDefine(shader_group, base_define + "\n#define SEPARATE_TRANSLUCENCY\n#define USE_LIGHTMAP\n", default_enabled));
+				shader_versions.push_back(ShaderRD::VariantDefine(shader_group_multiview, base_define + "\n#define SEPARATE_TRANSLUCENCY\n#define USE_MULTIVIEW\n", false));
+				shader_versions.push_back(ShaderRD::VariantDefine(shader_group_multiview, base_define + "\n#define SEPARATE_TRANSLUCENCY\n#define USE_LIGHTMAP\n#define USE_MULTIVIEW\n", false));
 			}
 		}
 
@@ -667,7 +744,7 @@ void SceneShaderAngeUnified::init(const String p_defines) {
 		actions.renames["ALPHA_ANTIALIASING_EDGE"] = "alpha_antialiasing_edge_highp";
 		actions.renames["ALPHA_TEXTURE_COORDINATE"] = "alpha_texture_coordinate";
 
-		actions.renames["TIME"] = "scene_data_block.data.time";
+		actions.renames["TIME"] = "scene_time";
 		actions.renames["EXPOSURE"] = "(1.0 / scene_data_block.data.emissive_exposure_normalization)";
 		actions.renames["PI"] = String::num(Math::PI);
 		actions.renames["TAU"] = String::num(Math::TAU);
@@ -789,6 +866,7 @@ void SceneShaderAngeUnified::init(const String p_defines) {
 
 		actions.usage_defines["MODEL_MATRIX"] = "#define MODEL_MATRIX_USED\n";
 		actions.usage_defines["MODEL_NORMAL_MATRIX"] = "#define MODEL_NORMAL_MATRIX_USED\n";
+		actions.usage_defines["MODELVIEW_MATRIX"] = "#define MODELVIEW_MATRIX_USED\n";
 		actions.usage_defines["MODELVIEW_NORMAL_MATRIX"] = "#define MODELVIEW_NORMAL_MATRIX_USED\n";
 		actions.usage_defines["VIEW_MATRIX"] = "#define VIEW_MATRIX_USED\n";
 		actions.usage_defines["INV_VIEW_MATRIX"] = "#define INV_VIEW_MATRIX_USED\n";

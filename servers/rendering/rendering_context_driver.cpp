@@ -34,18 +34,29 @@ RenderingContextDriver::~RenderingContextDriver() {
 }
 
 RenderingContextDriver::SurfaceID RenderingContextDriver::surface_get_from_window(DisplayServerEnums::WindowID p_window) const {
-	HashMap<DisplayServerEnums::WindowID, SurfaceID>::ConstIterator it = window_surface_map.find(p_window);
+	auto it = window_surface_map.find(p_window);
 	if (it != window_surface_map.end()) {
-		return it->value;
+		return it->value.surface;
 	} else {
 		return SurfaceID();
 	}
 }
 
+void RenderingContextDriver::window_set_edr_headroom(DisplayServerEnums::WindowID p_window, float p_headroom) {
+	if (WindowSurface *window = window_surface_map.getptr(p_window)) {
+		window->edr_headroom = MAX(p_headroom, 1.f);
+	}
+}
+
+float RenderingContextDriver::window_get_edr_headroom(DisplayServerEnums::WindowID p_window) const {
+	const WindowSurface *window = window_surface_map.getptr(p_window);
+	return window ? window->edr_headroom : 0.f;
+}
+
 Error RenderingContextDriver::window_create(DisplayServerEnums::WindowID p_window, const void *p_platform_data) {
 	SurfaceID surface = surface_create(p_platform_data);
 	if (surface != 0) {
-		window_surface_map[p_window] = surface;
+		window_surface_map[p_window] = { surface, 0.f };
 		return OK;
 	} else {
 		return ERR_CANT_CREATE;

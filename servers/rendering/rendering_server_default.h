@@ -350,6 +350,8 @@ public:
 
 	FUNC2(material_set_render_priority, RID, int)
 	FUNC2(material_set_next_pass, RID, RID)
+	FUNC4(material_set_postfx_hints, RID, int, float, bool)
+	FUNC1RC(Dictionary, material_get_postfx_hints, RID)
 
 	/* MESH API */
 
@@ -717,6 +719,7 @@ public:
 	FUNC4(camera_set_orthogonal, RID, float, float, float)
 	FUNC5(camera_set_frustum, RID, float, Vector2, float, float)
 	FUNC2(camera_set_transform, RID, const Transform3D &)
+	FUNC1(camera_notify_cut, RID)
 	FUNC2(camera_set_cull_mask, RID, uint32_t)
 	FUNC2(camera_set_environment, RID, RID)
 	FUNC2(camera_set_camera_attributes, RID, RID)
@@ -748,12 +751,19 @@ public:
 
 	FUNC2(viewport_set_clear_mode, RID, RSE::ViewportClearMode)
 
+	FUNC2(viewport_set_use_parent_output, RID, bool)
 	FUNC3(viewport_attach_to_screen, RID, const Rect2 &, int)
 	FUNC2(viewport_set_render_direct_to_screen, RID, bool)
 
 	FUNC2(viewport_set_scaling_3d_mode, RID, RSE::ViewportScaling3DMode)
 	FUNC2(viewport_set_scaling_3d_scale, RID, float)
 	FUNC2(viewport_set_fsr_sharpness, RID, float)
+	FUNC1RC(Dictionary, viewport_get_postfx, RID)
+	FUNC5(viewport_set_postfx, RID, int, int, float, float)
+	FUNC2(viewport_set_postfx_tier, RID, int)
+	FUNC1RC(Dictionary, viewport_get_postfx_tier, RID)
+	FUNC5(viewport_set_drs, RID, bool, float, float, float)
+	FUNC1RC(Dictionary, viewport_get_drs_info, RID)
 	FUNC2(viewport_set_texture_mipmap_bias, RID, float)
 	FUNC2(viewport_set_anisotropic_filtering_level, RID, RSE::ViewportAnisotropicFiltering)
 
@@ -778,6 +788,9 @@ public:
 	FUNC2(viewport_set_transparent_background, RID, bool)
 	FUNC2(viewport_set_use_hdr_2d, RID, bool)
 	FUNC1RC(bool, viewport_is_using_hdr_2d, RID)
+	FUNC1RC(bool, viewport_is_compositing_linear, RID)
+	FUNC1RC(float, viewport_get_display_paper_white, RID)
+	FUNC3(viewport_set_hdr_ui_calibration, RID, float, float)
 	FUNC2(viewport_set_snap_2d_transforms_to_pixel, RID, bool)
 	FUNC2(viewport_set_snap_2d_vertices_to_pixel, RID, bool)
 
@@ -872,6 +885,10 @@ public:
 	FUNC1(environment_set_ssr_roughness_quality, RSE::EnvironmentSSRRoughnessQuality)
 
 	FUNC1RC(Dictionary, environment_get_unified_lighting_state, RID)
+	FUNC4(environment_set_motion_blur, RID, bool, float, float)
+	FUNC1RC(Dictionary, environment_get_motion_blur, RID)
+	FUNC2(environment_set_postfx_state, RID, const Dictionary &)
+	FUNC1RC(Dictionary, environment_get_postfx_state, RID)
 	FUNC2(environment_set_unified_lighting, RID, const Dictionary &)
 	FUNC10(environment_set_ssao, RID, bool, float, float, float, float, float, float, float, float)
 	FUNC6(environment_set_ssao_quality, RSE::EnvironmentSSAOQuality, bool, float, int, float, float)
@@ -936,6 +953,10 @@ public:
 	FUNC2(camera_attributes_set_dof_blur_quality, RSE::DOFBlurQuality, bool)
 	FUNC1(camera_attributes_set_dof_blur_bokeh_shape, RSE::DOFBokehShape)
 
+	FUNC10(camera_attributes_set_dof_diaphragm, RID, bool, float, float, float, int, float, float, float, float)
+	FUNC1RC(Dictionary, camera_attributes_get_dof_diaphragm, RID)
+	FUNC2(camera_attributes_set_dof_optics, RID, const Dictionary &)
+	FUNC1RC(Dictionary, camera_attributes_get_dof_optics, RID)
 	FUNC8(camera_attributes_set_dof_blur, RID, bool, float, float, bool, float, float, float)
 	FUNC3(camera_attributes_set_exposure, RID, float, float)
 	FUNC6(camera_attributes_set_auto_exposure, RID, bool, float, float, float, float)

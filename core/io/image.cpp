@@ -2303,6 +2303,7 @@ Error Image::generate_mipmap_roughness(RoughnessChannel p_roughness_channel, con
 	LocalVector<double> normal_sat_vec; //summed area table
 	int normal_w = 0, normal_h = 0;
 
+	ERR_FAIL_COND_V_MSG(!mipmaps, ERR_UNCONFIGURED, "Image must have mipmaps before generating roughness mipmaps.");
 	ERR_FAIL_COND_V_MSG(p_normal_map.is_null() || p_normal_map->is_empty(), ERR_INVALID_PARAMETER, "Must provide a valid normal map for roughness mipmaps");
 
 	Ref<Image> nm = p_normal_map->duplicate();
@@ -2363,8 +2364,8 @@ Error Image::generate_mipmap_roughness(RoughnessChannel p_roughness_channel, con
 				int from_y = y * normal_h / h;
 				int to_x = (x + 1) * normal_w / w;
 				int to_y = (y + 1) * normal_h / h;
-				to_x = MIN(to_x - 1, normal_w);
-				to_y = MIN(to_y - 1, normal_h);
+				to_x = CLAMP(to_x - 1, from_x, normal_w - 1);
+				to_y = CLAMP(to_y - 1, from_y, normal_h - 1);
 
 				int size_x = (to_x - from_x) + 1;
 				int size_y = (to_y - from_y) + 1;
@@ -2380,21 +2381,21 @@ Error Image::generate_mipmap_roughness(RoughnessChannel p_roughness_channel, con
 					avg[2] += normal_sat[tofs + 2];
 				}
 
-				if (from_y > 0 && to_x > 0) {
+				if (from_y > 0) {
 					uint32_t tofs = ((from_y - 1) * normal_w + to_x) * 3;
 					avg[0] -= normal_sat[tofs + 0];
 					avg[1] -= normal_sat[tofs + 1];
 					avg[2] -= normal_sat[tofs + 2];
 				}
 
-				if (from_x > 0 && to_y > 0) {
+				if (from_x > 0) {
 					uint32_t tofs = (to_y * normal_w + (from_x - 1)) * 3;
 					avg[0] -= normal_sat[tofs + 0];
 					avg[1] -= normal_sat[tofs + 1];
 					avg[2] -= normal_sat[tofs + 2];
 				}
 
-				if (to_y > 0 && to_x > 0) {
+				{
 					uint32_t tofs = (to_y * normal_w + to_x) * 3;
 					avg[0] += normal_sat[tofs + 0];
 					avg[1] += normal_sat[tofs + 1];
@@ -2429,15 +2430,15 @@ Error Image::generate_mipmap_roughness(RoughnessChannel p_roughness_channel, con
 					} break;
 				}
 
-				float variance = 0;
-				if (r < 1.0f) {
+				float variance = 0.0f;
+				if (r < 0.9999f) {
 					float r2 = r * r;
-					float kappa = (3.0f * r - r * r2) / (1.0f - r2);
+					float kappa = MAX((3.0f * r - r * r2) / MAX(1.0f - r2, 1e-6f), 1e-4f);
 					variance = 0.25f / kappa;
 				}
 
-				float threshold = 0.4;
-				roughness = Math::sqrt(roughness * roughness + MIN(3.0f * variance, threshold * threshold));
+				float threshold = 0.4f;
+				roughness = Math::sqrt(MIN(1.0f, roughness * roughness + MIN(3.0f * variance, threshold * threshold)));
 
 				switch (p_roughness_channel) {
 					case ROUGHNESS_CHANNEL_R: {
@@ -3995,6 +3996,7 @@ void Image::_bind_methods() {
 	ClassDB::bind_method(D_METHOD("flip_x"), &Image::flip_x);
 	ClassDB::bind_method(D_METHOD("flip_y"), &Image::flip_y);
 	ClassDB::bind_method(D_METHOD("generate_mipmaps", "renormalize", "preserve_alpha_test_coverage", "alpha_test_threshold"), &Image::generate_mipmaps, DEFVAL(false), DEFVAL(false), DEFVAL(0.5f));
+	ClassDB::bind_method(D_METHOD("generate_mipmap_roughness", "roughness_channel", "normal_map"), &Image::generate_mipmap_roughness);
 	ClassDB::bind_method(D_METHOD("clear_mipmaps"), &Image::clear_mipmaps);
 
 #ifndef DISABLE_DEPRECATED
@@ -4157,6 +4159,12 @@ void Image::_bind_methods() {
 	BIND_ENUM_CONSTANT(USED_CHANNELS_RG);
 	BIND_ENUM_CONSTANT(USED_CHANNELS_RGB);
 	BIND_ENUM_CONSTANT(USED_CHANNELS_RGBA);
+
+	BIND_ENUM_CONSTANT(ROUGHNESS_CHANNEL_R);
+	BIND_ENUM_CONSTANT(ROUGHNESS_CHANNEL_G);
+	BIND_ENUM_CONSTANT(ROUGHNESS_CHANNEL_B);
+	BIND_ENUM_CONSTANT(ROUGHNESS_CHANNEL_L);
+	BIND_ENUM_CONSTANT(ROUGHNESS_CHANNEL_A);
 
 	BIND_ENUM_CONSTANT(COMPRESS_SOURCE_GENERIC);
 	BIND_ENUM_CONSTANT(COMPRESS_SOURCE_SRGB);

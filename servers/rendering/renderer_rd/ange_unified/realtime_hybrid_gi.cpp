@@ -30,8 +30,11 @@
 
 #include "realtime_hybrid_gi.h"
 
+#include "core/object/callable_mp.h"
+#include "servers/rendering/renderer_rd/framebuffer_cache_rd.h"
 #include "servers/rendering/renderer_rd/uniform_set_cache_rd.h"
 #include "servers/rendering/rendering_device.h"
+#include "servers/rendering/rendering_server_globals.h"
 
 #include <cstring>
 
@@ -51,7 +54,11 @@ struct alignas(16) GiUpdateParamsCPU {
 	float sky_top_and_prev_valid[4];
 	float sky_ground[4];
 	int32_t slice_update_range[4];
+	float prev_depth_uv_scale[2];
+	float color_uv_offset[2];
 };
+
+static_assert(sizeof(GiUpdateParamsCPU) == 448);
 
 struct alignas(16) ScreenGiParamsCPU {
 	float proj[16];
@@ -59,6 +66,7 @@ struct alignas(16) ScreenGiParamsCPU {
 	float camera_to_world[16];
 	float view_to_history_clip[16];
 	float history_depth_row[4];
+	float history_uv[4];
 	float radius;
 	float feedback_gain;
 	float luminance_multiplier;
@@ -75,7 +83,7 @@ struct alignas(16) ScreenGiParamsCPU {
 	int32_t mip_size_hi[5][4];
 };
 
-static_assert(sizeof(ScreenGiParamsCPU) == 496);
+static_assert(sizeof(ScreenGiParamsCPU) == 512);
 
 static void copy_depth_row(const Projection &p_view, float *r_dst) {
 	for (int i = 0; i < 4; i++) {
@@ -92,6 +100,14 @@ static void copy_proj(const Projection &p_src, float *r_dst) {
 }
 
 } // namespace
+
+void RealtimeHybridGI::ProbeComparison::receive(const PackedByteArray &p_bytes, const Ref<ProbeComparison> &p_result) {
+	if (p_result.is_valid() && p_bytes.size() == sizeof(uint32_t)) {
+		uint32_t changed;
+		memcpy(&changed, p_bytes.ptr(), sizeof(changed));
+		p_result->equal = changed == 0;
+	}
+}
 
 void RealtimeHybridGI::initialize() {
 	if (initialized) {
@@ -180,42 +196,71 @@ void RealtimeHybridGI::initialize() {
 		fallback_white_2d = rd->texture_create(tf, RD::TextureView(), init_d);
 		tf.width = 1;
 		tf.height = 1;
-		tf.format = RD::DATA_FORMAT_R8G8B8A8_SNORM;
-		fallback_bent = rd->texture_create(tf, RD::TextureView(), { Vector<uint8_t>({ 0, 127, 0, 127 }) });
+		// Neutral exposure divisor for the GI pyramid/probe passes, matching the exposure
+		// ring's initial Color(1, 1, 0, 1). Cannot reuse fallback_white_2d: its R=0 hits the
+		// shaders' 1e-6 divisor clamp and scales indirect radiance by ~1e6.
+		Vector<uint8_t> exposure_bytes;
+		exposure_bytes.resize(8);
+		uint16_t *e = reinterpret_cast<uint16_t *>(exposure_bytes.ptrw());
+		e[0] = one_h;
+		e[1] = one_h;
+		e[2] = 0;
+		e[3] = one_h;
+		fallback_exposure_2d = rd->texture_create(tf, RD::TextureView(), { exposure_bytes });
+		tf.format = RD::DATA_FORMAT_R8G8B8A8_UNORM;
+		fallback_bent = rd->texture_create(tf, RD::TextureView(), { Vector<uint8_t>({ 128, 255, 128, 255 }) });
 	}
 
-	// 4. Compute pipelines & UBOs.
+	// 4. Compute/raster pipelines & UBOs.
 	{
 		Vector<String> variants;
 		variants.push_back("");
-		probe_shader.initialize(variants);
+		probe_shader.initialize({ "", "#define CHECK_CONVERGENCE\n" });
 		probe_shader_version = probe_shader.version_create();
 		probe_pipeline = rd->compute_pipeline_create(probe_shader.version_get_shader(probe_shader_version, 0));
+		convergence_pipeline = rd->compute_pipeline_create(probe_shader.version_get_shader(probe_shader_version, 1));
+		convergence_buffer = rd->storage_buffer_create(sizeof(uint32_t));
 		probe_params_ubo = rd->uniform_buffer_create(sizeof(GiUpdateParamsCPU));
 
-		pyramid_shader.initialize({ "", "#define DEPTH_ONLY\n", "#define FUSED_2MIP\n", "#define DEPTH_ONLY\n#define FUSED_2MIP\n", "#define FUSED_GUIDE\n" });
+		const String fp16_def = rd->has_feature(RD::SUPPORTS_HALF_FLOAT) ? "#define EXPLICIT_FP16\n" : "";
+		use_packed_radiance = rd->texture_is_format_supported_for_usage(RD::DATA_FORMAT_B10G11R11_UFLOAT_PACK32,
+				RD::TEXTURE_USAGE_STORAGE_BIT | RD::TEXTURE_USAGE_SAMPLING_BIT);
+		use_packed_sigma = rd->texture_is_format_supported_for_usage(RD::DATA_FORMAT_B10G11R11_UFLOAT_PACK32,
+				RD::TEXTURE_USAGE_COLOR_ATTACHMENT_BIT | RD::TEXTURE_USAGE_SAMPLING_BIT);
+		const String pyramid_base_def = fp16_def + (use_packed_radiance ? "#define RADIANCE_FORMAT r11f_g11f_b10f\n" : "#define RADIANCE_FORMAT rgba16f\n");
+		pyramid_shader.initialize({ "", "#define DEPTH_ONLY\n", "#define FUSED_2MIP\n", "#define DEPTH_ONLY\n#define FUSED_2MIP\n" }, pyramid_base_def);
 		pyramid_version = pyramid_shader.version_create();
-		for (int i = 0; i < 5; i++) {
+		for (int i = 0; i < 4; i++) {
 			pyramid_pipeline[i] = rd->compute_pipeline_create(pyramid_shader.version_get_shader(pyramid_version, i));
 		}
-		if (rd->texture_is_format_supported_for_usage(RD::DATA_FORMAT_R32G32B32A32_SFLOAT, RD::TEXTURE_USAGE_STORAGE_BIT | RD::TEXTURE_USAGE_SAMPLING_BIT)) {
+		guide_supported = rd->texture_is_format_supported_for_usage(RD::DATA_FORMAT_R32G32_UINT,
+				RD::TEXTURE_USAGE_COLOR_ATTACHMENT_BIT | RD::TEXTURE_USAGE_SAMPLING_BIT);
+		if (guide_supported) {
 			guide_shader.initialize(variants);
 			guide_version = guide_shader.version_create();
-			guide_pipeline = rd->compute_pipeline_create(guide_shader.version_get_shader(guide_version, 0));
+			guide_pipeline.setup(guide_shader.version_get_shader(guide_version, 0), RD::RENDER_PRIMITIVE_TRIANGLES, {}, {}, {}, RD::PipelineColorBlendState::create_disabled(1), 0);
 		}
 
-		const String fp16_def = rd->has_feature(RD::SUPPORTS_HALF_FLOAT) ? "#define EXPLICIT_FP16\n" : "";
-		const Vector<String> screen_variants = { "", "#define AO_ONLY\n", "#define USE_DEPTH_GUIDE\n" };
-		denoise_shader.initialize(screen_variants, fp16_def);
+		const Vector<String> denoise_variants = {
+			"#define PASS1\n",
+			"#define PASS1\n#define USE_DEPTH_GUIDE\n",
+			"#define PASS2\n",
+			"#define PASS2\n#define USE_DEPTH_GUIDE\n",
+			"#define AO_ONLY\n",
+		};
+		denoise_shader.initialize(denoise_variants, fp16_def);
 		denoise_version = denoise_shader.version_create();
-		for (int i = 0; i < SCREEN_VARIANT_COUNT; i++) {
-			denoise_pipeline[i] = rd->compute_pipeline_create(denoise_shader.version_get_shader(denoise_version, i));
+		for (int i = 0; i < DENOISE_VARIANT_COUNT; i++) {
+			const int mrt_count = (i == DENOISE_AO_ONLY) ? 1 : ((i == DENOISE_P1_DEPTH || i == DENOISE_P1_GUIDE) ? 3 : 2);
+			denoise_pipeline[i].setup(denoise_shader.version_get_shader(denoise_version, i), RD::RENDER_PRIMITIVE_TRIANGLES, {}, {}, {}, RD::PipelineColorBlendState::create_disabled(mrt_count), 0);
 		}
 
+		const Vector<String> screen_variants = { "", "#define AO_ONLY\n", "#define USE_DEPTH_GUIDE\n" };
 		screen_shader.initialize(screen_variants, fp16_def);
 		screen_shader_version = screen_shader.version_create();
 		for (int i = 0; i < SCREEN_VARIANT_COUNT; i++) {
-			screen_pipeline[i] = rd->compute_pipeline_create(screen_shader.version_get_shader(screen_shader_version, i));
+			RD::PipelineColorBlendState blend = RD::PipelineColorBlendState::create_disabled(i == SCREEN_AO_ONLY ? 1 : 2);
+			screen_pipeline[i].setup(screen_shader.version_get_shader(screen_shader_version, i), RD::RENDER_PRIMITIVE_TRIANGLES, {}, {}, {}, blend, 0);
 		}
 		screen_params_ubo = rd->uniform_buffer_create(sizeof(ScreenGiParamsCPU));
 
@@ -238,7 +283,14 @@ void RealtimeHybridGI::free() {
 		return;
 	}
 	RD *rd = RD::get_singleton();
-	for (RID id : { irradiance_l0_ping[0], irradiance_l0_ping[1], direction_l1_tex, rsm_flux_tex, rsm_normal_tex, rsm_depth_tex, fallback_white_2d, fallback_bent, pyramid_pipeline[0], pyramid_pipeline[1], pyramid_pipeline[2], pyramid_pipeline[3], pyramid_pipeline[4], denoise_pipeline[SCREEN_FULL], denoise_pipeline[SCREEN_AO_ONLY], denoise_pipeline[SCREEN_WITH_GUIDE], probe_pipeline, probe_params_ubo, screen_pipeline[SCREEN_FULL], screen_pipeline[SCREEN_AO_ONLY], screen_pipeline[SCREEN_WITH_GUIDE], screen_params_ubo, guide_pipeline, linear_sampler, nearest_sampler }) {
+	for (int i = 0; i < SCREEN_VARIANT_COUNT; i++) {
+		screen_pipeline[i].clear();
+	}
+	for (int i = 0; i < DENOISE_VARIANT_COUNT; i++) {
+		denoise_pipeline[i].clear();
+	}
+	guide_pipeline.clear();
+	for (RID id : { irradiance_l0_ping[0], irradiance_l0_ping[1], direction_l1_tex, rsm_flux_tex, rsm_normal_tex, rsm_depth_tex, fallback_white_2d, fallback_exposure_2d, fallback_bent, pyramid_pipeline[0], pyramid_pipeline[1], pyramid_pipeline[2], pyramid_pipeline[3], probe_pipeline, convergence_pipeline, convergence_buffer, probe_params_ubo, screen_params_ubo, linear_sampler, nearest_sampler }) {
 		if (id.is_valid()) {
 			rd->free_rid(id);
 		}
@@ -248,8 +300,8 @@ void RealtimeHybridGI::free() {
 	if (guide_version.is_valid()) {
 		guide_shader.version_free(guide_version);
 		guide_version = RID();
-		guide_pipeline = RID();
 	}
+	guide_supported = false;
 	pyramid_shader.version_free(pyramid_version);
 	denoise_shader.version_free(denoise_version);
 	if (probe_shader_version.is_valid()) {
@@ -268,12 +320,15 @@ void RealtimeHybridGI::free() {
 	rsm_depth_tex = RID();
 	rsm_framebuffer = RID();
 	fallback_white_2d = RID();
+	fallback_exposure_2d = RID();
 	for (int d = 0; d < 2; d++) {
 		probe_uset_next[d] = 0;
 		for (int w = 0; w < 2; w++) {
 			probe_uset_cache[d][w] = ProbeUsetEntry();
 		}
 	}
+	comparison.unref();
+	steady_frames = 0;
 	history_valid = false;
 	rsm_valid = false;
 	initialized = false;
@@ -290,7 +345,7 @@ bool RealtimeHybridGI::should_refresh_rsm(const Vector3 &p_cam_origin, const Vec
 		return true;
 	}
 	// Low-cost periodic refresh only when scene/lighting/material state changed.
-	return last_rsm_gi_epoch != RendererUtilities::get_gi_scene_mutation_epoch() && (p_frame & 7u) == 0u;
+	return last_rsm_epoch != RendererUtilities::get_rsm_mutation_epoch() && (p_frame & 7u) == 0u;
 }
 
 void RealtimeHybridGI::prepare_rsm_view(const Vector3 &p_cam_origin, const Vector3 &p_sun_dir, Projection &r_proj, Transform3D &r_xform) {
@@ -326,7 +381,8 @@ void RealtimeHybridGI::mark_rsm_rendered(const Vector3 &p_cam_origin, const Vect
 	last_rsm_uv_to_world = (depth_corr_clip * p_proj * inv_xform).inverse();
 	last_rsm_center = p_cam_origin;
 	last_rsm_sun_dir = p_sun_dir.normalized();
-	last_rsm_gi_epoch = RendererUtilities::get_gi_scene_mutation_epoch();
+	last_rsm_epoch = RendererUtilities::get_rsm_mutation_epoch();
+	rsm_generation++;
 	rsm_valid = true;
 }
 
@@ -385,7 +441,9 @@ void RealtimeHybridGI::update_world_and_screen_probes(
 		}
 	}
 	copy_proj(prev_view_proj, r_ubo.prev_view_proj);
+	copy_proj(prev_view_proj * Projection(p_cam_transform), r_ubo.view_to_prev_clip);
 
+	bool origins_unchanged = history_valid;
 	for (uint32_t c = 0; c < ANGE_GI_CASCADES; c++) {
 		const float step = spacings[c];
 		const Vector3 extent(float(ANGE_GI_DIM_X) * step, float(ANGE_GI_DIM_Y) * step, float(ANGE_GI_DIM_Z) * step);
@@ -420,6 +478,7 @@ void RealtimeHybridGI::update_world_and_screen_probes(
 		r_ubo.gi_cascade_scroll_offset[c][2] = 0.0f;
 		r_ubo.gi_cascade_scroll_offset[c][3] = step;
 
+		origins_unchanged = origins_unchanged && (c == 0 || prev_cascade_origins[c] == min_corner);
 		prev_cascade_origins[c] = min_corner;
 	}
 	// Default screen GI dimensions matching fallback_white_2d (2x2); overwritten below when active.
@@ -427,6 +486,8 @@ void RealtimeHybridGI::update_world_and_screen_probes(
 	r_ubo.gi_cascade_scroll_offset[1][1] = 2.0f;
 	r_ubo.gi_cascade_scroll_offset[1][2] = 0.5f;
 	r_ubo.gi_cascade_scroll_offset[2][0] = 0.5f;
+	r_ubo.gi_cascade_scroll_offset[2][1] = 1.0f;
+	r_ubo.gi_cascade_scroll_offset[2][2] = 1.0f;
 
 	const bool depth_valid = p_prev_frame_valid && p_prev_depth_tex.is_valid();
 	// Switching Flora resolve paths can replace scene color while the depth history is still valid.
@@ -435,7 +496,9 @@ void RealtimeHybridGI::update_world_and_screen_probes(
 	const bool radiance = p_quality.screen_bounce || p_world_reflections;
 	const bool ao_only = p_quality.screen_ao && !p_quality.screen_bounce && !p_quality.screen_bent_normal;
 	const bool filter = p_quality.spatial_filter || p_quality.temporal_filter;
+	auto sampled = [](int p_binding, RID p_sampler, RID p_texture) { return RD::Uniform(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, p_binding, Vector<RID>({ p_sampler, p_texture })); };
 	const float lum_mult = r_screen_history.luminance_multiplier;
+	const RID exposure = r_screen_history.exposure.is_valid() ? r_screen_history.exposure : fallback_exposure_2d;
 
 	r_ubo.gi_params0[0] = 0.95f; // gi_intensity
 	r_ubo.gi_params0[1] = 0.38f; // multi_bounce_ao_strength
@@ -453,6 +516,7 @@ void RealtimeHybridGI::update_world_and_screen_probes(
 	r_ubo.gi_sky_ambient_ground[3] = depth_valid ? 1.0f : 0.0f;
 
 	RID pending_probe_uset;
+	bool check_convergence = false;
 	if (p_enable_gi) {
 		const uint32_t prev_idx = current_ping;
 		const uint32_t dst_idx = 1u - current_ping;
@@ -480,9 +544,32 @@ void RealtimeHybridGI::update_world_and_screen_probes(
 		gp.sky_ground[1] = p_sky_ground.g;
 		gp.sky_ground[2] = p_sky_ground.b;
 
-		// Full 96-slice update (32x16x96 = 49,152 probes = 768 workgroups, <0.25ms on mobile/M-series!)
+		// Only cascade 0 samples the previous frame, its exposure and jittered
+		// matrices. Always update it, even if the same input RIDs are reused.
+		// Far cascades feed back only their own L0. RSM generation covers both matrices and textures.
+		const bool steady = !sun_jumped && origins_unchanged && probe_rsm_generation == rsm_generation &&
+				probe_rsm_valid == rsm_valid && probe_sun_dir == p_sun_dir &&
+				probe_sun_color == p_sun_illuminance && probe_sky_top == p_sky_zenith && probe_sky_ground == p_sky_ground;
+		if (!steady) {
+			// A pending readback owns its own reference and cannot re-enable
+			// skipping after any input changes or after destruction.
+			comparison.unref();
+			steady_frames = 0;
+			probe_rsm_generation = rsm_generation;
+			probe_rsm_valid = rsm_valid;
+			probe_sun_dir = p_sun_dir;
+			probe_sun_color = p_sun_illuminance;
+			probe_sky_top = p_sky_zenith;
+			probe_sky_ground = p_sky_ground;
+		} else if (comparison.is_null() || !comparison->equal) {
+			steady_frames++;
+			check_convergence = steady_frames >= 16u && steady_frames % 16u == 0u;
+		}
+		// Identical L0 pings are a fixed point for this deterministic update.
+		// L1 is derived from L0 and has no feedback or separate ping.
+		const bool converged = comparison.is_valid() && comparison->equal;
 		gp.slice_update_range[0] = 0;
-		gp.slice_update_range[1] = int32_t(ANGE_GI_TOTAL_Z);
+		gp.slice_update_range[1] = converged ? ANGE_GI_DIM_Z : ANGE_GI_TOTAL_Z;
 		gp.slice_update_range[2] = sun_jumped ? 1 : 0;
 		const Projection &sp_proj = r_screen_history.projection;
 		const float sv_z_len2 = source_view.columns[0][2] * source_view.columns[0][2] +
@@ -492,6 +579,12 @@ void RealtimeHybridGI::update_world_and_screen_probes(
 				sp_proj.columns[2][3] == -1.0f && sp_proj.columns[3][3] == 0.0f && sv_z_len2 <= 1.0002f;
 		gp.slice_update_range[3] = persp_view_z_ok ? 1 : 0;
 
+		const Vector2 depth_scale = p_rb.is_valid() ? p_rb->get_prev_dynamic_uv_scale() : Vector2(1, 1);
+		gp.prev_depth_uv_scale[0] = depth_scale.x;
+		gp.prev_depth_uv_scale[1] = depth_scale.y;
+		gp.color_uv_offset[0] = r_screen_history.color_uv_offset.x;
+		gp.color_uv_offset[1] = r_screen_history.color_uv_offset.y;
+
 		rd->buffer_update(probe_params_ubo, 0, sizeof(GiUpdateParamsCPU), &gp);
 
 		RID safe_prev_col = prev_tex_ok ? p_prev_color_tex : fallback_white_2d;
@@ -500,7 +593,7 @@ void RealtimeHybridGI::update_world_and_screen_probes(
 		RID uset;
 		for (int w = 0; w < 2; w++) {
 			const ProbeUsetEntry &ce = probe_uset_cache[dst_idx][w];
-			if (ce.prev_col == safe_prev_col && ce.prev_dep == safe_prev_dep && ce.uset.is_valid() && rd->uniform_set_is_valid(ce.uset)) {
+			if (ce.prev_col == safe_prev_col && ce.prev_dep == safe_prev_dep && ce.exposure == exposure && ce.uset.is_valid() && rd->uniform_set_is_valid(ce.uset)) {
 				uset = ce.uset;
 				break;
 			}
@@ -517,10 +610,10 @@ void RealtimeHybridGI::update_world_and_screen_probes(
 			RD::Uniform u8(RD::UNIFORM_TYPE_UNIFORM_BUFFER, 8, Vector<RID>({ probe_params_ubo }));
 
 			RID shader_rid = probe_shader.version_get_shader(probe_shader_version, 0);
-			uset = uset_cache->get_cache(shader_rid, 0, u0, u1, u2, u3, u4, u5, u6, u7, u8);
+			uset = uset_cache->get_cache(shader_rid, 0, u0, u1, u2, u3, u4, u5, u6, u7, u8, sampled(9, nearest_sampler, exposure));
 			const uint8_t slot = probe_uset_next[dst_idx] & 1u;
 			probe_uset_next[dst_idx] = slot ^ 1u;
-			probe_uset_cache[dst_idx][slot] = { safe_prev_col, safe_prev_dep, uset };
+			probe_uset_cache[dst_idx][slot] = { safe_prev_col, safe_prev_dep, exposure, uset };
 		}
 
 		pending_probe_uset = uset;
@@ -535,9 +628,24 @@ void RealtimeHybridGI::update_world_and_screen_probes(
 		RD::ComputeListID cl = rd->compute_list_begin();
 		rd->compute_list_bind_compute_pipeline(cl, probe_pipeline);
 		rd->compute_list_bind_uniform_set(cl, pending_probe_uset, 0);
-		rd->compute_list_dispatch_threads(cl, ANGE_GI_DIM_X, ANGE_GI_DIM_Y, ANGE_GI_TOTAL_Z);
+		rd->compute_list_dispatch_threads(cl, ANGE_GI_DIM_X, ANGE_GI_DIM_Y, gp.slice_update_range[1]);
 		rd->compute_list_end();
 		pending_probe_uset = RID();
+		if (check_convergence) {
+			RID set = uset_cache->get_cache(probe_shader.version_get_shader(probe_shader_version, 1), 0,
+					sampled(0, nearest_sampler, irradiance_l0_ping[0]), sampled(1, nearest_sampler, irradiance_l0_ping[1]),
+					RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 2, convergence_buffer));
+			rd->buffer_clear(convergence_buffer, 0, sizeof(uint32_t));
+			cl = rd->compute_list_begin();
+			rd->compute_list_bind_compute_pipeline(cl, convergence_pipeline);
+			rd->compute_list_bind_uniform_set(cl, set, 0);
+			rd->compute_list_dispatch_threads(cl, ANGE_GI_DIM_X, ANGE_GI_DIM_Y, ANGE_GI_TOTAL_Z - ANGE_GI_DIM_Z);
+			rd->compute_list_end();
+			comparison.instantiate();
+			if (rd->buffer_get_data_async(convergence_buffer, callable_mp_static(&ProbeComparison::receive).bind(comparison)) != OK) {
+				comparison.unref();
+			}
+		}
 	};
 
 	if (!p_enable_gi) {
@@ -561,11 +669,12 @@ void RealtimeHybridGI::update_world_and_screen_probes(
 	r_ubo.gi_cascade_scroll_offset[1][2] = 1.0f / float(half.x);
 	r_ubo.gi_cascade_scroll_offset[2][0] = 1.0f / float(half.y);
 	const int levels = screen_trace ? MIN(5, Image::get_image_required_mipmaps(half.x, half.y, Image::FORMAT_RF) + 1) : 1;
-	const bool use_guide = p_quality.screen_bounce && filter && guide_pipeline.is_valid();
+	const bool use_guide = p_quality.screen_bounce && filter && guide_supported;
+	const bool need_denoise_mid = screen_trace && filter && !ao_only && p_quality.spatial_filter;
 	ScreenGIHistory::CachedResources &rc = r_screen_history.cache;
 	const bool cache_valid = rc.populated && rc.half_size == half && rc.levels == levels &&
 			rc.use_guide == use_guide && rc.radiance == radiance && rc.screen_trace == screen_trace &&
-			rc.ao_only == ao_only && rc.filter == filter && rd->texture_is_valid(rc.depth_tex[0]);
+			rc.ao_only == ao_only && rc.filter == filter && rc.spatial_filter == p_quality.spatial_filter && rd->texture_is_valid(rc.depth_tex[0]);
 	if (!cache_valid) {
 		const StringName surface_guide = SNAME("surface_guide");
 		const StringName colors = SNAME("radiance");
@@ -574,33 +683,49 @@ void RealtimeHybridGI::update_world_and_screen_probes(
 		const StringName filtered_bent[] = { SNAME("bent_0"), SNAME("bent_1") };
 		const StringName raw_gi = SNAME("raw_gi");
 		const StringName raw_bent = SNAME("raw_bent");
+		const StringName mid_gi = SNAME("mid_gi");
+		const StringName mid_bent = SNAME("mid_bent");
+		const StringName mid_sigma = SNAME("mid_sigma");
 		const uint32_t usage = RD::TEXTURE_USAGE_SAMPLING_BIT | RD::TEXTURE_USAGE_STORAGE_BIT;
+		const uint32_t raster_usage = RD::TEXTURE_USAGE_SAMPLING_BIT | RD::TEXTURE_USAGE_COLOR_ATTACHMENT_BIT;
 		if (!p_rb->has_texture(ctx, depths[0]) || p_rb->get_texture_slice_size(ctx, depths[0], 0) != half ||
 				p_rb->has_texture(ctx, surface_guide) != use_guide || p_rb->has_texture(ctx, colors) != radiance ||
 				p_rb->has_texture(ctx, raw_gi) != screen_trace || p_rb->has_texture(ctx, raw_bent) != (screen_trace && !ao_only) ||
-				p_rb->has_texture(ctx, filtered_gi[0]) != (screen_trace && filter)) {
+				p_rb->has_texture(ctx, filtered_gi[0]) != (screen_trace && filter) ||
+				p_rb->has_texture(ctx, mid_gi) != need_denoise_mid) {
 			p_rb->clear_context(ctx);
-			auto allocate = [&](const StringName &p_name, RD::DataFormat p_format, int p_levels = 1) {
-				p_rb->create_texture(ctx, p_name, p_format, usage, RD::TEXTURE_SAMPLES_1, half, 1, p_levels);
+			auto allocate = [&](const StringName &p_name, RD::DataFormat p_format, int p_levels = 1, uint32_t p_usage = usage) {
+				p_rb->create_texture(ctx, p_name, p_format, p_usage, RD::TEXTURE_SAMPLES_1, half, 1, p_levels);
+			};
+			auto allocate_transient = [&](const StringName &p_name, RD::DataFormat p_format) {
+				p_rb->create_transient_texture(ctx, p_name, RenderSceneBuffersRD::TRANSIENT_GROUP_GI, p_format, raster_usage, RD::TEXTURE_SAMPLES_1, half, 1, 1);
 			};
 			if (use_guide) {
-				allocate(surface_guide, RD::DATA_FORMAT_R32G32B32A32_SFLOAT, levels);
+				// Raster COLOR_ATTACHMENT_BIT (no STORAGE_BIT) unlocks Mali AFBC / Adreno UBWC on all 5 RG32UI surface_guide mips.
+				allocate(surface_guide, RD::DATA_FORMAT_R32G32_UINT, levels, raster_usage);
 			}
 			if (radiance) {
-				allocate(colors, RD::DATA_FORMAT_R16G16B16A16_SFLOAT, levels);
+				// Tone compression caps luminance at 16. Saturated blue can reach 16 / 0.0722.
+				allocate(colors, use_packed_radiance ? RD::DATA_FORMAT_B10G11R11_UFLOAT_PACK32 : RD::DATA_FORMAT_R16G16B16A16_SFLOAT, levels);
 			}
 			if (screen_trace) {
-				allocate(raw_gi, ao_only ? RD::DATA_FORMAT_R32_SFLOAT : RD::DATA_FORMAT_R16G16B16A16_SFLOAT);
+				// Raster COLOR_ATTACHMENT_BIT (no STORAGE_BIT) enables Mali AFBC & Adreno UBWC on raw/mid/filtered GI & bent writes/reads.
+				allocate(raw_gi, ao_only ? RD::DATA_FORMAT_R32_SFLOAT : RD::DATA_FORMAT_R16G16B16A16_SFLOAT, 1, raster_usage);
 				if (!ao_only) {
-					allocate(raw_bent, RD::DATA_FORMAT_R8G8B8A8_SNORM);
+					allocate(raw_bent, RD::DATA_FORMAT_R8G8B8A8_UNORM, 1, raster_usage);
 				}
+			}
+			if (need_denoise_mid) {
+				allocate_transient(mid_gi, RD::DATA_FORMAT_R16G16B16A16_SFLOAT);
+				allocate_transient(mid_bent, RD::DATA_FORMAT_R8G8B8A8_UNORM);
+				allocate_transient(mid_sigma, use_packed_sigma ? RD::DATA_FORMAT_B10G11R11_UFLOAT_PACK32 : RD::DATA_FORMAT_R16G16B16A16_SFLOAT);
 			}
 			for (int i = 0; i < 2; i++) {
 				allocate(depths[i], RD::DATA_FORMAT_R32_SFLOAT, levels);
 				if (screen_trace && filter) {
-					allocate(filtered_gi[i], ao_only ? RD::DATA_FORMAT_R32_SFLOAT : RD::DATA_FORMAT_R16G16B16A16_SFLOAT);
+					allocate(filtered_gi[i], ao_only ? RD::DATA_FORMAT_R32_SFLOAT : RD::DATA_FORMAT_R16G16B16A16_SFLOAT, 1, raster_usage);
 					if (!ao_only) {
-						allocate(filtered_bent[i], RD::DATA_FORMAT_R8G8B8A8_SNORM);
+						allocate(filtered_bent[i], RD::DATA_FORMAT_R8G8B8A8_UNORM, 1, raster_usage);
 					}
 				}
 			}
@@ -614,6 +739,7 @@ void RealtimeHybridGI::update_world_and_screen_probes(
 		rc.screen_trace = screen_trace;
 		rc.ao_only = ao_only;
 		rc.filter = filter;
+		rc.spatial_filter = p_quality.spatial_filter;
 		for (int l = 0; l < 5; l++) {
 			rc.mip_extents[l] = l < levels ? p_rb->get_texture_slice_size(ctx, depths[0], l) : Size2i(1, 1);
 		}
@@ -647,6 +773,11 @@ void RealtimeHybridGI::update_world_and_screen_probes(
 				rc.raw_bent_tex = p_rb->get_texture(ctx, raw_bent);
 			}
 		}
+		if (need_denoise_mid) {
+			rc.mid_gi_tex = p_rb->get_texture(ctx, mid_gi);
+			rc.mid_bent_tex = p_rb->get_texture(ctx, mid_bent);
+			rc.mid_sigma_tex = p_rb->get_texture(ctx, mid_sigma);
+		}
 		rc.populated = true;
 	}
 
@@ -657,9 +788,26 @@ void RealtimeHybridGI::update_world_and_screen_probes(
 	copy_proj(r_screen_history.projection, sp.proj);
 	copy_proj(inv_proj, sp.inv_proj);
 	copy_proj(Projection(r_screen_history.camera), sp.camera_to_world);
-	const Projection view_to_history(r_screen_history.filtered_camera.affine_inverse() * r_screen_history.camera);
-	copy_proj(r_screen_history.filtered_projection * view_to_history, sp.view_to_history_clip);
-	copy_depth_row(view_to_history, sp.history_depth_row);
+	// get_cam_projection() includes the depth correction and the exact TAA jitter.
+	const bool same_camera = r_screen_history.camera == r_screen_history.filtered_camera;
+	const bool camera_stationary = same_camera && r_screen_history.projection == r_screen_history.filtered_projection;
+	bool jitter_only = false;
+	sp.padding = camera_stationary;
+	if (!camera_stationary) {
+		const Projection view_to_history(r_screen_history.filtered_camera.affine_inverse() * r_screen_history.camera);
+		copy_proj(r_screen_history.filtered_projection * view_to_history, sp.view_to_history_clip);
+		copy_depth_row(view_to_history, sp.history_depth_row);
+		// A rigid inverse times the original transform can still have rounding
+		// residue. Only substitute cz when the history transform is exactly identity.
+		if (same_camera && view_to_history == Projection() && sp.proj[11] == -1.0f && sp.proj[15] == 0.0f &&
+				sp.proj[1] == 0.0f && sp.proj[3] == 0.0f && sp.proj[4] == 0.0f && sp.proj[7] == 0.0f &&
+				sp.proj[12] == 0.0f && sp.proj[13] == 0.0f) {
+			Projection history = r_screen_history.filtered_projection;
+			history.columns[2][0] = r_screen_history.projection.columns[2][0];
+			history.columns[2][1] = r_screen_history.projection.columns[2][1];
+			jitter_only = history == r_screen_history.projection;
+		}
+	}
 	// Precompute affine UV -> view-space XY scale/bias for every mip level (valid for perspective, frustum, and ortho).
 	const float uv_sx = 2.0f * inv_proj.columns[0][0];
 	const float uv_sy = 2.0f * inv_proj.columns[1][1];
@@ -684,6 +832,24 @@ void RealtimeHybridGI::update_world_and_screen_probes(
 		sp.mip_size_hi[l][2] = ex - 1;
 		sp.mip_size_hi[l][3] = ey - 1;
 	}
+	// With clip.w = cz, the history projection subtracts its column 2
+	// offset from the current one. Keep the full path near texel boundaries.
+	for (int axis = 0; jitter_only && axis < 2; axis++) {
+		const float extent = float(sp.mip_size_hi[0][axis]);
+		const float scale = sp.proj[axis * 5];
+		const float offset = sp.proj[8 + axis];
+		const float delta = 0.5f * (offset - sp.view_to_history_clip[8 + axis]);
+		sp.history_uv[axis] = 1.0f / extent;
+		sp.history_uv[2 + axis] = delta;
+		// Bound the affine error across the row/column by its two endpoints.
+		// Reserve 1/16 texel for float arithmetic and reciprocal rounding.
+		jitter_only = extent <= 16384.0f && Math::abs(offset) <= 1.0f && Math::abs(scale) >= 1e-4f &&
+				Math::abs(scale) <= 1e4f && Math::abs(delta * extent) <= 0.375f;
+		for (float pixel : { 0.0f, extent - 1.0f }) {
+			const double ndc = (double(pixel) * sp.mip_sb[0][axis] + sp.mip_sb[0][2 + axis]) * scale - offset;
+			jitter_only = jitter_only && Math::abs((ndc * 0.5 + 0.5) * extent - (pixel + 0.5)) < 0.0625;
+		}
+	}
 	sp.radius = CLAMP(p_ssao_radius * 1.6f, 0.4f, 4.0f);
 	sp.feedback_gain = p_quality.screen_bounce ? 0.65f : 0.0f;
 	sp.luminance_multiplier = lum_mult;
@@ -701,41 +867,21 @@ void RealtimeHybridGI::update_world_and_screen_probes(
 	rd->buffer_update(screen_params_ubo, 0, sizeof(sp), &sp);
 
 	auto image = [](int p_binding, RID p_texture) { return RD::Uniform(RD::UNIFORM_TYPE_IMAGE, p_binding, p_texture); };
-	auto sampled = [](int p_binding, RID p_sampler, RID p_texture) { return RD::Uniform(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, p_binding, Vector<RID>({ p_sampler, p_texture })); };
+	FramebufferCacheRD *fb_cache = FramebufferCacheRD::get_singleton();
 	const int pyramid_mode = radiance ? 0 : 1;
 	const int pyramid_fused_mode = pyramid_mode + 2;
-	constexpr int PYRAMID_FUSED_GUIDE_MODE = 4;
 	RID src_z = p_prev_depth_tex;
 	RID src_color = p_prev_color_tex;
-	RID guide_sh;
-	auto emit_guide_range = [&](RD::ComputeListID p_cl, int p_begin, int p_end) {
-		if (p_begin >= p_end) {
-			return;
-		}
-		rd->compute_list_bind_compute_pipeline(p_cl, guide_pipeline);
-		for (int g = p_begin; g < p_end; g++) {
-			RID gset = rc.guide_uset[dst][g];
-			if (gset.is_null() || !rd->uniform_set_is_valid(gset)) {
-				if (guide_sh.is_null()) {
-					guide_sh = guide_shader.version_get_shader(guide_version, 0);
-				}
-				const RD::Uniform params(RD::UNIFORM_TYPE_UNIFORM_BUFFER, 4, screen_params_ubo);
-				gset = uset_cache->get_cache(guide_sh, 0,
-						image(0, rc.guide_mip[g]), sampled(1, nearest_sampler, rc.depth_mip[dst][g]), params);
-				rc.guide_uset[dst][g] = gset;
-			}
-			const Size2i gext = rc.mip_extents[g];
-			rd->compute_list_bind_uniform_set(p_cl, gset, 0);
-			rd->compute_list_dispatch_threads(p_cl, gext.x, gext.y, 1);
-		}
-	};
-	int ready_depth = 0;
-	int guide_done = 0;
+	RENDER_TIMESTAMP("Unified: GI World Probes");
 	flush_world_probes();
-	// Fuse pairs of mip reductions in 16x16 (17x17 odd-tail-safe) LDS passes, interleave
-	// completed depth mips' surface-guide passes into the next wave's ComputeList, and
-	// fuse the final odd mip's guide generation directly into pyramid mode 4 (-1 GPU barrier).
+	RENDER_TIMESTAMP("Unified: GI HiZ Pyramid");
+	// Fuse pairs of mip reductions in 16x16 (17x17 odd-tail-safe) LDS passes.
+	RD::ComputeListID pyramid_list = rd->compute_list_begin();
 	for (int32_t level = 0; level < levels;) {
+		if (level > 0) {
+			// RD starts a new graph command for the image-to-sampler transition.
+			rd->compute_list_add_barrier(pyramid_list);
+		}
 		const RID z = rc.depth_mip[dst][level];
 		const Size2i extent = rc.mip_extents[level];
 		bool can_fuse = false;
@@ -750,7 +896,7 @@ void RealtimeHybridGI::update_world_and_screen_probes(
 			if (level == 0) {
 				for (int w = 0; w < 2; w++) {
 					const ScreenGIHistory::CachedResources::PyramidEntry &pe = rc.pyramid_l0[dst][w];
-					if (pe.src_z == src_z && (!radiance || pe.src_color == src_color) && pe.uset.is_valid() && rd->uniform_set_is_valid(pe.uset)) {
+					if (pe.src_z == src_z && (!radiance || (pe.src_color == src_color && pe.exposure == exposure)) && pe.uset.is_valid() && rd->uniform_set_is_valid(pe.uset)) {
 						set = pe.uset;
 						break;
 					}
@@ -763,7 +909,7 @@ void RealtimeHybridGI::update_world_and_screen_probes(
 				const RD::Uniform params(RD::UNIFORM_TYPE_UNIFORM_BUFFER, 4, screen_params_ubo);
 				if (radiance) {
 					set = uset_cache->get_cache(pyramid_fused, 0, image(0, z), image(1, rc.radiance_mip[level]),
-							sampled(2, nearest_sampler, src_z), sampled(3, linear_sampler, src_color), params,
+							sampled(2, nearest_sampler, src_z), sampled(3, linear_sampler, src_color), sampled(8, nearest_sampler, level == 0 ? exposure : fallback_exposure_2d), params,
 							image(5, z1), image(6, rc.radiance_mip[level + 1]));
 				} else {
 					set = uset_cache->get_cache(pyramid_fused, 0, image(0, z), sampled(2, nearest_sampler, src_z), params, image(5, z1));
@@ -771,7 +917,7 @@ void RealtimeHybridGI::update_world_and_screen_probes(
 				if (level == 0) {
 					const uint8_t slot = rc.pyramid_l0_next[dst] & 1u;
 					rc.pyramid_l0_next[dst] = slot ^ 1u;
-					rc.pyramid_l0[dst][slot] = { src_z, radiance ? src_color : RID(), set };
+					rc.pyramid_l0[dst][slot] = { src_z, radiance ? src_color : RID(), exposure, set };
 				} else {
 					rc.pyramid_uset[dst][level] = set;
 				}
@@ -779,28 +925,20 @@ void RealtimeHybridGI::update_world_and_screen_probes(
 			if (radiance) {
 				src_color = rc.radiance_mip[level + 1];
 			}
-			RD::ComputeListID cl = rd->compute_list_begin();
-			rd->compute_list_bind_compute_pipeline(cl, pyramid_pipeline[pyramid_fused_mode]);
-			rd->compute_list_bind_uniform_set(cl, set, 0);
-			const int32_t push[4] = { level, 0, 0, 0 };
-			rd->compute_list_set_push_constant(cl, push, sizeof(push));
-			rd->compute_list_dispatch(cl, uint32_t((extent_next.x + 7) / 8), uint32_t((extent_next.y + 7) / 8), 1u);
-			if (screen_trace && use_guide && guide_done < ready_depth) {
-				emit_guide_range(cl, guide_done, ready_depth);
-				guide_done = ready_depth;
-			}
-			rd->compute_list_end();
+			rd->compute_list_bind_compute_pipeline(pyramid_list, pyramid_pipeline[pyramid_fused_mode]);
+			rd->compute_list_bind_uniform_set(pyramid_list, set, 0);
+			const Size2i prev_src_sz = (level == 0) ? p_rb->get_prev_effective_internal_size() : Size2i();
+			const int32_t push[4] = { level, prev_src_sz.x, prev_src_sz.y, 0 };
+			rd->compute_list_set_push_constant(pyramid_list, push, sizeof(push));
+			rd->compute_list_dispatch(pyramid_list, uint32_t((extent_next.x + 7) / 8), uint32_t((extent_next.y + 7) / 8), 1u);
 			src_z = z1;
 			level += 2;
-			ready_depth = level;
 		} else {
-			const bool can_fuse_guide = screen_trace && use_guide && radiance && (level == levels - 1);
-			const int active_mode = can_fuse_guide ? PYRAMID_FUSED_GUIDE_MODE : pyramid_mode;
 			RID set;
 			if (level == 0) {
 				for (int w = 0; w < 2; w++) {
 					const ScreenGIHistory::CachedResources::PyramidEntry &pe = rc.pyramid_l0[dst][w];
-					if (pe.src_z == src_z && (!radiance || pe.src_color == src_color) && pe.uset.is_valid() && rd->uniform_set_is_valid(pe.uset)) {
+					if (pe.src_z == src_z && (!radiance || (pe.src_color == src_color && pe.exposure == exposure)) && pe.uset.is_valid() && rd->uniform_set_is_valid(pe.uset)) {
 						set = pe.uset;
 						break;
 					}
@@ -809,22 +947,18 @@ void RealtimeHybridGI::update_world_and_screen_probes(
 				set = rc.pyramid_uset[dst][level];
 			}
 			if (set.is_null()) {
-				const RID pyramid = pyramid_shader.version_get_shader(pyramid_version, active_mode);
+				const RID pyramid = pyramid_shader.version_get_shader(pyramid_version, pyramid_mode);
 				const RD::Uniform params(RD::UNIFORM_TYPE_UNIFORM_BUFFER, 4, screen_params_ubo);
-				if (can_fuse_guide) {
+				if (radiance) {
 					set = uset_cache->get_cache(pyramid, 0, image(0, z), image(1, rc.radiance_mip[level]),
-							sampled(2, nearest_sampler, src_z), sampled(3, linear_sampler, src_color), params,
-							image(7, rc.guide_mip[level]));
-				} else if (radiance) {
-					set = uset_cache->get_cache(pyramid, 0, image(0, z), image(1, rc.radiance_mip[level]),
-							sampled(2, nearest_sampler, src_z), sampled(3, linear_sampler, src_color), params);
+							sampled(2, nearest_sampler, src_z), sampled(3, linear_sampler, src_color), sampled(8, nearest_sampler, level == 0 ? exposure : fallback_exposure_2d), params);
 				} else {
 					set = uset_cache->get_cache(pyramid, 0, image(0, z), sampled(2, nearest_sampler, src_z), params);
 				}
 				if (level == 0) {
 					const uint8_t slot = rc.pyramid_l0_next[dst] & 1u;
 					rc.pyramid_l0_next[dst] = slot ^ 1u;
-					rc.pyramid_l0[dst][slot] = { src_z, radiance ? src_color : RID(), set };
+					rc.pyramid_l0[dst][slot] = { src_z, radiance ? src_color : RID(), exposure, set };
 				} else {
 					rc.pyramid_uset[dst][level] = set;
 				}
@@ -832,70 +966,86 @@ void RealtimeHybridGI::update_world_and_screen_probes(
 			if (radiance) {
 				src_color = rc.radiance_mip[level];
 			}
-			RD::ComputeListID cl = rd->compute_list_begin();
-			rd->compute_list_bind_compute_pipeline(cl, pyramid_pipeline[active_mode]);
-			rd->compute_list_bind_uniform_set(cl, set, 0);
-			const int32_t push[4] = { level, 0, 0, 0 };
-			rd->compute_list_set_push_constant(cl, push, sizeof(push));
-			rd->compute_list_dispatch_threads(cl, extent.x, extent.y, 1);
-			if (screen_trace && use_guide && guide_done < ready_depth) {
-				emit_guide_range(cl, guide_done, ready_depth);
-				guide_done = ready_depth;
-			}
-			rd->compute_list_end();
+			rd->compute_list_bind_compute_pipeline(pyramid_list, pyramid_pipeline[pyramid_mode]);
+			rd->compute_list_bind_uniform_set(pyramid_list, set, 0);
+			const Size2i prev_src_sz = (level == 0) ? p_rb->get_prev_effective_internal_size() : Size2i();
+			const int32_t push[4] = { level, prev_src_sz.x, prev_src_sz.y, 0 };
+			rd->compute_list_set_push_constant(pyramid_list, push, sizeof(push));
+			rd->compute_list_dispatch_threads(pyramid_list, extent.x, extent.y, 1);
 			src_z = z;
 			level += 1;
-			ready_depth = level;
-			if (can_fuse_guide && guide_done == level - 1) {
-				guide_done = level;
-			}
 		}
 	}
+	rd->compute_list_end();
 	r_screen.linear_depth = rc.depth_mip[dst][0];
 	r_screen.radiance = radiance ? rc.radiance_tex : RID();
 	if (!screen_trace) {
 		r_screen_history.valid = false;
 		return;
 	}
-	// Flush any remaining surface-guide mips not already interleaved/fused above (e.g. even mip counts).
+	// Render AFBC-compressed RG32UI surface_guide across all mip levels via lightweight fullscreen raster passes.
 	RID guide;
 	if (use_guide) {
+		RENDER_TIMESTAMP("Unified: GI Screen Guide");
 		guide = rc.guide_tex;
-		if (guide_done < levels) {
-			RD::ComputeListID cl = rd->compute_list_begin();
-			emit_guide_range(cl, guide_done, levels);
-			rd->compute_list_end();
+		const RID guide_sh = guide_shader.version_get_shader(guide_version, 0);
+		for (int g = 0; g < levels; g++) {
+			RID gset = rc.guide_uset[dst][g];
+			if (gset.is_null() || !rd->uniform_set_is_valid(gset)) {
+				const RD::Uniform params(RD::UNIFORM_TYPE_UNIFORM_BUFFER, 4, screen_params_ubo);
+				gset = uset_cache->get_cache(guide_sh, 0, sampled(1, nearest_sampler, rc.depth_mip[dst][g]), params);
+				rc.guide_uset[dst][g] = gset;
+			}
+			RID g_fb = fb_cache->get_cache(rc.guide_mip[g]);
+			RD::DrawListID dl = rd->draw_list_begin(g_fb, RD::DRAW_IGNORE_COLOR_ALL);
+			rd->draw_list_bind_render_pipeline(dl, guide_pipeline.get_render_pipeline(RD::INVALID_ID, rd->framebuffer_get_format(g_fb)));
+			rd->draw_list_bind_uniform_set(dl, gset, 0);
+			const float inv_size[2] = { 1.0f / float(sp.mip_size_hi[g][0]), 1.0f / float(sp.mip_size_hi[g][1]) };
+			int32_t push[4] = { g, 0, 0, 0 };
+			memcpy(&push[1], inv_size, sizeof(inv_size));
+			rd->draw_list_set_push_constant(dl, push, sizeof(push));
+			rd->draw_list_draw(dl, false, 1, 3);
+			rd->draw_list_end();
 		}
 	}
 	const RID raw = rc.raw_gi_tex;
 	const RID bent = ao_only ? RID() : rc.raw_bent_tex;
 	const RID depth = rc.depth_tex[dst];
-	auto dispatch = [&](RID p_pipeline, RID p_set) {
-		RD::ComputeListID cl = rd->compute_list_begin();
-		rd->compute_list_bind_compute_pipeline(cl, p_pipeline);
-		rd->compute_list_bind_uniform_set(cl, p_set, 0);
-		rd->compute_list_dispatch_threads(cl, half.x, half.y, 1);
-		rd->compute_list_end();
-	};
 	const ScreenVariant screen_variant = ao_only ? SCREEN_AO_ONLY : (use_guide ? SCREEN_WITH_GUIDE : SCREEN_FULL);
 	RID screen_set = rc.screen_uset[dst];
 	if (screen_set.is_null() || !rd->uniform_set_is_valid(screen_set)) {
 		const RD::Uniform params(RD::UNIFORM_TYPE_UNIFORM_BUFFER, 4, screen_params_ubo);
 		if (ao_only) {
 			screen_set = uset_cache->get_cache(screen_shader.version_get_shader(screen_shader_version, SCREEN_AO_ONLY), 0,
-					image(0, raw), sampled(2, nearest_sampler, depth), params);
+					sampled(2, nearest_sampler, depth), params);
 		} else if (use_guide) {
 			screen_set = uset_cache->get_cache(screen_shader.version_get_shader(screen_shader_version, SCREEN_WITH_GUIDE), 0,
-					image(0, raw), sampled(1, nearest_sampler, r_screen.radiance), sampled(2, nearest_sampler, depth), image(3, bent),
-					params, sampled(5, nearest_sampler, guide));
+					sampled(1, nearest_sampler, r_screen.radiance), params, sampled(5, nearest_sampler, guide));
 		} else {
 			screen_set = uset_cache->get_cache(screen_shader.version_get_shader(screen_shader_version, SCREEN_FULL), 0,
-					image(0, raw), sampled(1, nearest_sampler, radiance ? r_screen.radiance : fallback_white_2d),
-					sampled(2, nearest_sampler, depth), image(3, bent), params);
+					sampled(1, nearest_sampler, radiance ? r_screen.radiance : fallback_white_2d),
+					sampled(2, nearest_sampler, depth), params);
 		}
 		rc.screen_uset[dst] = screen_set;
 	}
-	dispatch(screen_pipeline[screen_variant], screen_set);
+	RENDER_TIMESTAMP("Unified: GI Screen Probes");
+	{
+		RID raw_fb = ao_only ? fb_cache->get_cache(raw) : fb_cache->get_cache(raw, bent);
+		RD::DrawListID dl = rd->draw_list_begin(raw_fb, RD::DRAW_IGNORE_COLOR_ALL);
+		// PipelineCacheRD expands each bit to a bool specialization constant of the same ID.
+		// Zero selects the UBO fallback for any future sample counts.
+		uint32_t probe_spec = 0;
+		if ((sp.slice_count == 2 || sp.slice_count == 3) && (sp.step_count == 2 || sp.step_count == 4 || sp.step_count == 6)) {
+			probe_spec = 1u | (uint32_t(sp.slice_count == 3) << 1) | (uint32_t(sp.step_count == 4) << 2) |
+					(uint32_t(sp.step_count == 6) << 3) | (uint32_t(sp.proj[2 * 4 + 3] == 0.0f) << 4) |
+					(uint32_t(sp.use_bent != 0) << 5) | (uint32_t(sp.feedback_gain > 0.0f) << 6) |
+					(uint32_t(sp.proj[11] == -1.0f && sp.proj[15] == 0.0f) << 7);
+		}
+		rd->draw_list_bind_render_pipeline(dl, screen_pipeline[screen_variant].get_render_pipeline(RD::INVALID_ID, rd->framebuffer_get_format(raw_fb), false, 0, probe_spec));
+		rd->draw_list_bind_uniform_set(dl, screen_set, 0);
+		rd->draw_list_draw(dl, false, 1, 3);
+		rd->draw_list_end();
+	}
 
 	if (!filter) {
 		r_screen.short_range = raw;
@@ -907,23 +1057,66 @@ void RealtimeHybridGI::update_world_and_screen_probes(
 	if (!ao_only) {
 		r_screen.bent_normal = rc.filtered_bent_tex[dst];
 	}
-	RID denoise_set = rc.denoise_uset[dst];
-	if (denoise_set.is_null() || !rd->uniform_set_is_valid(denoise_set)) {
-		const RD::Uniform params(RD::UNIFORM_TYPE_UNIFORM_BUFFER, 4, screen_params_ubo);
-		if (ao_only) {
-			denoise_set = uset_cache->get_cache(denoise_shader.version_get_shader(denoise_version, SCREEN_AO_ONLY), 0,
-					image(0, r_screen.short_range), sampled(2, nearest_sampler, raw), params, sampled(5, nearest_sampler, r_screen.linear_depth),
+	RENDER_TIMESTAMP("Unified: GI Screen Denoise");
+	// PASS1 is always spatial and has no history. Only specialize the temporal variants.
+	const uint32_t denoise_spec = 1u | (uint32_t(sp.use_spatial_filter != 0) << 1) |
+			(uint32_t(sp.history_valid != 0) << 2) | (uint32_t(sp.history_valid && camera_stationary) << 3) |
+			(uint32_t(sp.history_valid && jitter_only) << 4);
+	if (ao_only) {
+		RID p2_set = rc.denoise_p2_uset[dst];
+		if (p2_set.is_null() || !rd->uniform_set_is_valid(p2_set)) {
+			const RD::Uniform params(RD::UNIFORM_TYPE_UNIFORM_BUFFER, 4, screen_params_ubo);
+			p2_set = uset_cache->get_cache(denoise_shader.version_get_shader(denoise_version, DENOISE_AO_ONLY), 0,
+					sampled(2, nearest_sampler, raw), params, sampled(5, nearest_sampler, r_screen.linear_depth),
 					sampled(6, nearest_sampler, rc.filtered_gi_tex[hist]), sampled(8, nearest_sampler, rc.depth_mip[hist][0]));
-		} else {
-			denoise_set = uset_cache->get_cache(denoise_shader.version_get_shader(denoise_version, screen_variant), 0,
-					image(0, r_screen.short_range), image(1, r_screen.bent_normal),
-					sampled(2, nearest_sampler, raw), sampled(3, nearest_sampler, bent), params,
-					sampled(5, nearest_sampler, use_guide ? guide : r_screen.linear_depth), sampled(6, nearest_sampler, rc.filtered_gi_tex[hist]),
-					sampled(7, nearest_sampler, rc.filtered_bent_tex[hist]), sampled(8, nearest_sampler, rc.depth_mip[hist][0]));
+			rc.denoise_p2_uset[dst] = p2_set;
 		}
-		rc.denoise_uset[dst] = denoise_set;
+		RID dst_fb = fb_cache->get_cache(r_screen.short_range);
+		RD::DrawListID dl = rd->draw_list_begin(dst_fb, RD::DRAW_IGNORE_COLOR_ALL);
+		rd->draw_list_bind_render_pipeline(dl, denoise_pipeline[DENOISE_AO_ONLY].get_render_pipeline(RD::INVALID_ID, rd->framebuffer_get_format(dst_fb), false, 0, denoise_spec));
+		rd->draw_list_bind_uniform_set(dl, p2_set, 0);
+		rd->draw_list_draw(dl, false, 1, 3);
+		rd->draw_list_end();
+	} else {
+		const DenoiseVariant p1_var = use_guide ? DENOISE_P1_GUIDE : DENOISE_P1_DEPTH;
+		const DenoiseVariant p2_var = use_guide ? DENOISE_P2_GUIDE : DENOISE_P2_DEPTH;
+		const RID guide_or_depth = use_guide ? guide : r_screen.linear_depth;
+		if (need_denoise_mid) {
+			p_rb->begin_transient_group(RenderSceneBuffersRD::TRANSIENT_GROUP_GI);
+			RID p1_set = rc.denoise_p1_uset[dst];
+			if (p1_set.is_null() || !rd->uniform_set_is_valid(p1_set)) {
+				const RD::Uniform params(RD::UNIFORM_TYPE_UNIFORM_BUFFER, 4, screen_params_ubo);
+				p1_set = uset_cache->get_cache(denoise_shader.version_get_shader(denoise_version, p1_var), 0,
+						sampled(2, nearest_sampler, raw), sampled(3, nearest_sampler, bent), params,
+						sampled(5, nearest_sampler, guide_or_depth));
+				rc.denoise_p1_uset[dst] = p1_set;
+			}
+			RID mid_fb = fb_cache->get_cache(rc.mid_gi_tex, rc.mid_bent_tex, rc.mid_sigma_tex);
+			RD::DrawListID dl1 = rd->draw_list_begin(mid_fb, RD::DRAW_IGNORE_COLOR_ALL);
+			rd->draw_list_bind_render_pipeline(dl1, denoise_pipeline[p1_var].get_render_pipeline(RD::INVALID_ID, rd->framebuffer_get_format(mid_fb)));
+			rd->draw_list_bind_uniform_set(dl1, p1_set, 0);
+			rd->draw_list_draw(dl1, false, 1, 3);
+			rd->draw_list_end();
+		}
+		RID p2_set = rc.denoise_p2_uset[dst];
+		if (p2_set.is_null() || !rd->uniform_set_is_valid(p2_set)) {
+			const RD::Uniform params(RD::UNIFORM_TYPE_UNIFORM_BUFFER, 4, screen_params_ubo);
+			const RID in_gi = need_denoise_mid ? rc.mid_gi_tex : raw;
+			const RID in_bent = need_denoise_mid ? rc.mid_bent_tex : bent;
+			const RID in_sigma = need_denoise_mid ? rc.mid_sigma_tex : fallback_white_2d;
+			p2_set = uset_cache->get_cache(denoise_shader.version_get_shader(denoise_version, p2_var), 0,
+					sampled(0, nearest_sampler, in_sigma), sampled(2, nearest_sampler, in_gi), sampled(3, nearest_sampler, in_bent), params,
+					sampled(5, nearest_sampler, guide_or_depth), sampled(6, nearest_sampler, rc.filtered_gi_tex[hist]),
+					sampled(7, nearest_sampler, rc.filtered_bent_tex[hist]), sampled(8, nearest_sampler, rc.depth_mip[hist][0]));
+			rc.denoise_p2_uset[dst] = p2_set;
+		}
+		RID dst_fb = fb_cache->get_cache(r_screen.short_range, r_screen.bent_normal);
+		RD::DrawListID dl2 = rd->draw_list_begin(dst_fb, RD::DRAW_IGNORE_COLOR_ALL);
+		rd->draw_list_bind_render_pipeline(dl2, denoise_pipeline[p2_var].get_render_pipeline(RD::INVALID_ID, rd->framebuffer_get_format(dst_fb), false, 0, denoise_spec));
+		rd->draw_list_bind_uniform_set(dl2, p2_set, 0);
+		rd->draw_list_draw(dl2, false, 1, 3);
+		rd->draw_list_end();
 	}
-	dispatch(denoise_pipeline[screen_variant], denoise_set);
 	r_screen_history.filtered_projection = r_screen_history.projection;
 	r_screen_history.filtered_camera = r_screen_history.camera;
 	r_screen_history.ping = dst;

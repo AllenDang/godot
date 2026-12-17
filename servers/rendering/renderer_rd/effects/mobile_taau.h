@@ -30,54 +30,26 @@
 
 #pragma once
 
-#include "servers/rendering/renderer_rd/shaders/effects/mobile_taau.glsl.gen.h"
-#include "servers/rendering/renderer_rd/storage_rd/render_scene_buffers_rd.h"
+#include "core/object/ref_counted.h"
+#include "temporal_upscaler.h"
+
+class RenderSceneBuffersRD;
+class RenderSceneDataRD;
 
 namespace RendererRD {
+class BokehDOF;
+class TemporalKernels;
 
 class MobileTAAU {
+	TemporalKernels *kernels;
 public:
-	enum OutputMode {
-		OUTPUT_MODE_R11G11B10F = 0,
-		OUTPUT_MODE_RGBA16F = 1,
-		OUTPUT_MODE_RGB10A2 = 2,
-		OUTPUT_MODE_MAX = 3,
-	};
-
-	struct PushConstant {
-		float reprojection_matrix[16];
-		float internal_size[2];
-		float target_size[2];
-		float inv_internal_size[2];
-		float inv_target_size[2];
-		float jitter_pixels[2];
-		float variance_gamma;
-		float reset_history;
-		float base_upscale_alpha;
-		float pad0;
-		float pad1;
-		float pad2;
-	};
-
 	MobileTAAU();
 	~MobileTAAU();
-
-	void process(
-			Ref<RenderSceneBuffersRD> p_render_buffers,
-			const Projection &p_current_projection,
-			const Transform3D &p_current_transform,
-			const Projection &p_previous_projection,
-			const Transform3D &p_previous_transform,
-			const Vector2 &p_taa_jitter,
-			bool p_static_velocity = false);
-
-private:
-	MobileTaauShaderRD shader;
-	RID shader_version;
-	RID pipelines[OUTPUT_MODE_MAX][2][2];
-
-	RID get_pipeline(OutputMode p_mode, bool p_use_lds, bool p_static_velocity);
-	RD::DataFormat select_history_format(RD::DataFormat p_preferred, OutputMode &r_mode) const;
+	static RID reactive_framebuffer(const Ref<RenderSceneBuffersRD> &rb, bool resolve_depth);
+	static RID reactive_mask(const Ref<RenderSceneBuffersRD> &rb);
+	static void convert_native_inputs(TemporalKernels &p_kernels, RenderSceneBuffersRD &rb, const TemporalUpscaler::Frame &f, RID p_motion, RID p_radiance, RID p_reactive_r8);
+	static void restore_native_exposure(TemporalKernels &p_kernels, RenderSceneBuffersRD &rb, const TemporalUpscaler::Frame &f, RID p_src, RID p_dst);
+	bool will_fuse_dof_composite(const Ref<RenderSceneBuffersRD> &rb, const RenderSceneDataRD &scene, RID current_depth = RID()) const;
+	void process(const Ref<RenderSceneBuffersRD> &rb, const RenderSceneDataRD &scene, RID current_depth = RID(), RID previous_depth = RID(), bool has_normal_roughness = false, double delta_time = 1.0 / 60.0, const BokehDOF *p_deferred_dof = nullptr);
 };
-
-} // namespace RendererRD
+} //namespace RendererRD

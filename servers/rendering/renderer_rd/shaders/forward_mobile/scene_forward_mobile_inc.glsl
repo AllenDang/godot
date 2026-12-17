@@ -334,6 +334,11 @@ layout(set = 0, binding = 13, std430) restrict readonly buffer GlobalShaderUnifo
 global_shader_uniforms;
 
 layout(set = 0, binding = 14) uniform sampler DEFAULT_SAMPLER_LINEAR_WITH_MIPMAPS_CLAMP;
+layout(set = 1, binding = 43) uniform texture2DArray scene_pre_exposure;
+float view_pre_exposure(int eye) {
+	int layers = textureSize(sampler2DArray(scene_pre_exposure, DEFAULT_SAMPLER_LINEAR_WITH_MIPMAPS_CLAMP), 0).z;
+	return texelFetch(sampler2DArray(scene_pre_exposure, DEFAULT_SAMPLER_LINEAR_WITH_MIPMAPS_CLAMP), ivec3(0, 0, min(eye, layers - 1)), 0).r;
+}
 
 layout(set = 0, binding = 15) uniform texture2D ltc_lut1;
 
@@ -367,7 +372,8 @@ struct InstanceData {
 	uvec2 spot_lights;
 	uvec2 area_lights;
 	uvec2 decals;
-	uvec2 padding;
+	float material_reactive;
+	uint padding;
 #ifdef USE_DOUBLE_PRECISION
 	vec4 model_precision;
 	vec4 prev_model_precision;

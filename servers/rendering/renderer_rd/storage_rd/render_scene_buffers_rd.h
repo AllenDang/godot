@@ -42,6 +42,9 @@
 #endif
 
 #define RB_SCOPE_BUFFERS SNAME("render_buffers")
+#define RB_SCOPE_GLOW SNAME("raster_glow")
+#define RB_TEX_GLOW_DOWN SNAME("down")
+#define RB_TEX_GLOW_UP SNAME("up")
 #define RB_SCOPE_VRS SNAME("VRS")
 
 #define RB_TEXTURE SNAME("texture")
@@ -68,6 +71,40 @@ class RenderSceneBuffersRD : public RenderSceneBuffers {
 
 private:
 	bool can_be_storage = true;
+	bool glow_used = false;
+	bool blur_used = false;
+	bool dof_used = false;
+	bool back_color_used = false;
+	bool separate_translucency_active = false;
+	Rect2i sep_trans_rect;
+	bool taau_history_direct = false;
+	bool velocity_static_cleared = false;
+	bool reactive_mask_empty = false;
+
+public:
+	enum TransientGroup {
+		TRANSIENT_GROUP_DOF = 0,
+		TRANSIENT_GROUP_TAAU = 1,
+		TRANSIENT_GROUP_POST_OPTICS = 2,
+		TRANSIENT_GROUP_GI = 3,
+		TRANSIENT_GROUP_COUNT = 4,
+	};
+
+private:
+	struct TransientAlloc {
+		RID texture;
+		uint64_t offset = 0;
+		uint64_t size = 0;
+	};
+	RID transient_alias_pool;
+	uint64_t transient_pool_capacity = 0;
+	uint32_t transient_pool_mem_bits = 0;
+	Vector<TransientAlloc> transient_group_allocs[TRANSIENT_GROUP_COUNT];
+	Vector<RID> transient_group_textures[TRANSIENT_GROUP_COUNT];
+	int active_transient_group = -1;
+	bool transient_barrier_pending = false;
+	void free_buffer(const StringName &p_name);
+	ViewportPostFX postfx;
 	bool force_hdr = false;
 	uint32_t max_cluster_elements = 512;
 	RD::DataFormat preferred_data_format = RD::DATA_FORMAT_MAX;
@@ -75,8 +112,7 @@ private:
 	RendererRD::VRS *vrs = nullptr;
 	uint64_t auto_exposure_version = 1;
 	RSE::ViewportVRSMode vrs_mode = RSE::VIEWPORT_VRS_DISABLED;
-	uint32_t taau_write_index = 0;
-	bool taau_ready = false;
+	StringName taau_output;
 	bool flora_tile_vis_active = false;
 	bool flora_desktop_tile_compute = false;
 	bool flora_has_translucent = true;
@@ -90,8 +126,13 @@ private:
 	Size2i target_size = Size2i(0, 0);
 	uint32_t view_count = 1;
 
-	// The internal size of the textures we render 3D to in case we render at a lower resolution and upscale
+	// The internal size of the textures we render 3D to in case we render at a lower resolution and upscale.
+	// When DRS is active, internal_size is the fixed maximum allocation while effective_internal_size scales per-frame with zero reallocation.
 	Size2i internal_size = Size2i(0, 0);
+	Size2i effective_internal_size = Size2i(0, 0);
+	Size2i prev_effective_internal_size = Size2i(0, 0);
+	float last_sampler_mipmap_bias = 999.0f;
+	bool last_sampler_upscaling = false;
 	RSE::ViewportScaling3DMode scaling_3d_mode = RSE::VIEWPORT_SCALING_3D_MODE_OFF;
 	float fsr_sharpness = 0.2f;
 	float texture_mipmap_bias = 0.0f;
@@ -169,6 +210,7 @@ private:
 		// Cache the data used to create our texture
 		RD::TextureFormat format;
 		bool is_unique; // If marked as unique, we return it into our pool
+		int transient_group = -1; // -1 = persistent, 0..TRANSIENT_GROUP_COUNT-1 = aliased transient group
 
 		// Our texture objects, slices are lazy (i.e. only created when requested).
 		RID texture;
@@ -186,7 +228,7 @@ private:
 	// Samplers.
 	RendererRD::MaterialStorage::Samplers samplers;
 
-	void update_samplers();
+	void update_samplers(bool p_force = true);
 
 protected:
 	static void _bind_methods();
@@ -206,6 +248,10 @@ public:
 		base_data_format = force_hdr ? RD::DATA_FORMAT_R16G16B16A16_SFLOAT : preferred_data_format;
 	}
 	RD::DataFormat get_preferred_data_format() const { return preferred_data_format; }
+	bool uses_mobile_temporal_upscaler() const {
+		return scaling_3d_mode == RSE::VIEWPORT_SCALING_3D_MODE_TAAU || scaling_3d_mode == RSE::VIEWPORT_SCALING_3D_MODE_METALFX_TEMPORAL;
+	}
+	const ViewportPostFX &get_postfx() const { return postfx; }
 	RD::DataFormat get_base_data_format() const { return base_data_format; }
 	float get_luminance_multiplier() const;
 	void set_vrs(RendererRD::VRS *p_vrs) { vrs = p_vrs; }
@@ -218,9 +264,28 @@ public:
 	virtual void set_texture_mipmap_bias(float p_texture_mipmap_bias) override;
 	virtual void set_anisotropic_filtering_level(RSE::ViewportAnisotropicFiltering p_anisotropic_filtering_level) override;
 	virtual void set_use_debanding(bool p_use_debanding) override;
+	virtual void set_effective_internal_size(const Size2i &p_size) override;
+	virtual Size2i get_effective_internal_size() const override {
+		return (effective_internal_size.x > 0 && effective_internal_size.y > 0) ? effective_internal_size : internal_size;
+	}
+	_FORCE_INLINE_ Size2i get_prev_effective_internal_size() const {
+		return (prev_effective_internal_size.x > 0 && prev_effective_internal_size.y > 0) ? prev_effective_internal_size : get_effective_internal_size();
+	}
+	_FORCE_INLINE_ Vector2 get_dynamic_uv_scale() const {
+		const Size2i eff = get_effective_internal_size();
+		return Vector2(float(eff.x) / float(MAX(internal_size.x, 1)), float(eff.y) / float(MAX(internal_size.y, 1)));
+	}
+	_FORCE_INLINE_ Vector2 get_prev_dynamic_uv_scale() const {
+		const Size2i eff = get_prev_effective_internal_size();
+		return Vector2(float(eff.x) / float(MAX(internal_size.x, 1)), float(eff.y) / float(MAX(internal_size.y, 1)));
+	}
+	_FORCE_INLINE_ bool is_dynamic_resolution_active() const {
+		const Size2i eff = get_effective_internal_size();
+		return eff.x > 0 && eff.y > 0 && eff != internal_size;
+	}
 
 #ifdef METAL_ENABLED
-	void ensure_mfx(RendererRD::MFXSpatialEffect *p_effect);
+	void ensure_mfx(RendererRD::MFXSpatialEffect *p_effect, RID p_destination);
 	_FORCE_INLINE_ RendererRD::MFXSpatialContext *get_mfx_spatial_context() const { return mfx_spatial_context; }
 #endif
 
@@ -228,6 +293,9 @@ public:
 
 	bool has_texture(const StringName &p_context, const StringName &p_texture_name) const;
 	RID create_texture(const StringName &p_context, const StringName &p_texture_name, const RD::DataFormat p_data_format, const uint32_t p_usage_bits, const RD::TextureSamples p_texture_samples = RD::TEXTURE_SAMPLES_1, const Size2i p_size = Size2i(0, 0), const uint32_t p_layers = 0, const uint32_t p_mipmaps = 1, bool p_unique = true, bool p_discardable = false);
+	RID create_transient_texture(const StringName &p_context, const StringName &p_texture_name, TransientGroup p_group, const RD::DataFormat p_data_format, const uint32_t p_usage_bits, const RD::TextureSamples p_texture_samples = RD::TEXTURE_SAMPLES_1, const Size2i p_size = Size2i(0, 0), const uint32_t p_layers = 0, const uint32_t p_mipmaps = 1, bool p_unique = true);
+	void begin_transient_group(TransientGroup p_group);
+	void end_transient_frame();
 	RID create_texture_from_format(const StringName &p_context, const StringName &p_texture_name, const RD::TextureFormat &p_texture_format, RD::TextureView p_view = RD::TextureView(), bool p_unique = true);
 	RID create_texture_view(const StringName &p_context, const StringName &p_texture_name, const StringName &p_view_name, RD::TextureView p_view = RD::TextureView());
 	RID get_texture(const StringName &p_context, const StringName &p_texture_name) const;
@@ -236,11 +304,37 @@ public:
 	RID get_texture_slice_view(const StringName &p_context, const StringName &p_texture_name, const uint32_t p_layer, const uint32_t p_mipmap, const uint32_t p_layers = 1, const uint32_t p_mipmaps = 1, RD::TextureView p_view = RD::TextureView());
 	Size2i get_texture_slice_size(const StringName &p_context, const StringName &p_texture_name, const uint32_t p_mipmap);
 
+	void swap_named_textures(const StringName &p_context_a, const StringName &p_name_a, const StringName &p_context_b, const StringName &p_name_b);
 	void clear_context(const StringName &p_context);
+	void clear_texture(const StringName &p_context, const StringName &p_texture_name);
 
 	// Allocate shared buffers
 	void allocate_blur_textures();
-	void allocate_dof_weight_buffers();
+	int allocate_glow_textures(Size2i p_source_size, int p_levels, bool p_physical);
+	void mark_back_color_used() { back_color_used = true; }
+	void release_unused_raster_buffers();
+	void mark_dof_used() { dof_used = true; }
+	void set_separate_translucency_active(bool p_active) {
+		separate_translucency_active = p_active;
+		if (!p_active) {
+			sep_trans_rect = Rect2i(Point2i(), internal_size);
+		}
+	}
+	void set_sep_trans_rect(const Rect2i &p_rect) { sep_trans_rect = p_rect; }
+	const Rect2i &get_sep_trans_rect() const { return sep_trans_rect; }
+	bool has_separate_translucency() const { return separate_translucency_active; }
+	RID get_dof_coc(uint32_t p_eye) {
+		if (dof_used && has_texture(SNAME("bokeh_dof"), SNAME("full_coc"))) {
+			return get_texture_slice(SNAME("bokeh_dof"), SNAME("full_coc"), p_eye, 0);
+		}
+		return RID();
+	}
+	RID get_dof_coc_texture() const {
+		if (dof_used && has_texture(SNAME("bokeh_dof"), SNAME("full_coc"))) {
+			return get_texture(SNAME("bokeh_dof"), SNAME("full_coc"));
+		}
+		return RID();
+	}
 
 	// Custom data
 	bool has_custom_data(const StringName &p_name);
@@ -308,15 +402,13 @@ public:
 	RID get_depth_msaa_subsampled();
 
 	// back buffer (color)
+	bool can_reuse_blur_for_screen() const {
+		// Screen readers sample at the internal resolution. Temporal blur scratch can be larger.
+		return internal_size == target_size || (!has_upscaled_texture() && RSE::scaling_3d_mode_type(scaling_3d_mode) != RSE::VIEWPORT_SCALING_3D_TYPE_TEMPORAL);
+	}
 	RID get_back_buffer_texture() const {
-		// Prefer returning the dedicated backbuffer color texture if it was created. Return the reused blur texture otherwise.
-		if (has_texture(RB_SCOPE_BUFFERS, RB_TEX_BACK_COLOR)) {
-			return get_texture(RB_SCOPE_BUFFERS, RB_TEX_BACK_COLOR);
-		} else if (has_texture(RB_SCOPE_BUFFERS, RB_TEX_BLUR_0)) {
-			return get_texture(RB_SCOPE_BUFFERS, RB_TEX_BLUR_0);
-		} else {
-			return RID();
-		}
+		const StringName name = can_reuse_blur_for_screen() ? RB_TEX_BLUR_0 : RB_TEX_BACK_COLOR;
+		return has_texture(RB_SCOPE_BUFFERS, name) ? get_texture(RB_SCOPE_BUFFERS, name) : RID();
 	}
 
 	// Upscaled & TAAU.
@@ -332,20 +424,12 @@ public:
 		return get_texture_slice(RB_SCOPE_BUFFERS, RB_TEX_COLOR_UPSCALED, p_layer, 0);
 	}
 
-	_FORCE_INLINE_ uint32_t get_taau_write_index() const { return taau_write_index; }
-	_FORCE_INLINE_ void set_taau_output_state(uint32_t p_write_index, bool p_ready) {
-		taau_write_index = p_write_index;
-		taau_ready = p_ready;
-	}
-	_FORCE_INLINE_ bool has_taau_output() const {
-		return taau_ready && has_texture(SNAME("taau"), taau_write_index == 0 ? SNAME("history_0") : SNAME("history_1"));
-	}
-	_FORCE_INLINE_ RID get_taau_output_texture() const {
-		return get_texture(SNAME("taau"), taau_write_index == 0 ? SNAME("history_0") : SNAME("history_1"));
-	}
-	_FORCE_INLINE_ RID get_taau_output_texture(const uint32_t p_layer) {
-		return get_texture_slice(SNAME("taau"), taau_write_index == 0 ? SNAME("history_0") : SNAME("history_1"), p_layer, 0);
-	}
+	void set_taau_output(const StringName &p_name);
+	bool has_taau_output() const { return !taau_output.is_empty() && has_texture(SNAME("taau"), taau_output); }
+	RID get_taau_output_texture() const { return get_texture(SNAME("taau"), taau_output); }
+	RID get_taau_output_texture(uint32_t p_layer) { return get_texture_slice(SNAME("taau"), taau_output, p_layer, 0); }
+	void set_taau_history_direct(bool p_direct) { taau_history_direct = p_direct; }
+	bool is_taau_history_direct() const { return taau_history_direct && has_taau_output(); }
 
 	// FloraTileVis single-RenderPass multi-subpass visibility buffer API.
 	void set_flora_tile_vis_active(bool p_active, bool p_desktop_tile_compute = false);
@@ -368,7 +452,14 @@ public:
 
 	// Velocity, currently only used by TAA (Clustered) but we'll be using this in other places soon too.
 
+	// Whole-attachment guarantees for this frame. Renderers must opt in after all writers.
+	void set_velocity_static_cleared(bool p_cleared) { velocity_static_cleared = p_cleared; }
+	bool is_velocity_static_cleared() const { return velocity_static_cleared; }
+	void set_reactive_mask_empty(bool p_empty) { reactive_mask_empty = p_empty; }
+	bool is_reactive_mask_empty() const { return reactive_mask_empty; }
+
 	void ensure_velocity();
+	bool uses_multisample_motion() const;
 	bool has_velocity_buffer(bool p_has_msaa);
 	RID get_velocity_buffer(bool p_get_msaa);
 	RID get_velocity_buffer(bool p_get_msaa, uint32_t p_layer);
@@ -524,12 +615,5 @@ private:
 
 	////////////////////////////////////////////////////////////////////////////////////////////////////////////
 	// Everything after this needs to be re-evaluated, this is all old implementation
-public:
-	struct WeightBuffers {
-		RID weight;
-		RID fb; // FB with both texture and weight writing into one level lower
-	};
 
-	// 2 full size, 2 half size
-	WeightBuffers weight_buffers[4]; // Only used in raster
 };

@@ -732,6 +732,57 @@ void DisplayServerAndroid::free_vulkan_global_context() {
 }
 #endif
 
+#ifdef RD_ENABLED
+void DisplayServerAndroid::window_request_hdr_output(bool p_enable, DisplayServerEnums::WindowID p_window) {
+	hdr_requested = p_enable;
+	if (!rendering_context_global) {
+		return;
+	}
+	GodotIOJavaWrapper *io = OS_Android::get_singleton()->get_godot_io_java();
+	const float peak = io->get_hdr10_peak_luminance();
+	rendering_context_global->window_set_hdr_output_reference_luminance(p_window, 200.f);
+	rendering_context_global->window_set_hdr_output_max_luminance(p_window, peak > 0.f && Math::is_finite(peak) ? MAX(200.f, peak) : RenderingContextDriver::DEFAULT_HDR_MAX_LUMINANCE);
+	rendering_context_global->window_set_hdr_output_enabled(p_window, p_enable && io->is_hdr10_supported());
+}
+
+bool DisplayServerAndroid::window_is_hdr_output_supported(DisplayServerEnums::WindowID p_window) const {
+	return rendering_device && rendering_device->screen_get_hdr_output_supported(p_window) &&
+			OS_Android::get_singleton()->get_godot_io_java()->is_hdr10_supported();
+}
+
+bool DisplayServerAndroid::window_is_hdr_output_requested(DisplayServerEnums::WindowID) const {
+	return hdr_requested;
+}
+
+bool DisplayServerAndroid::window_is_hdr_output_enabled(DisplayServerEnums::WindowID p_window) const {
+	return rendering_device && rendering_device->screen_get_output(p_window).color_space == RD::COLOR_SPACE_REC2020_PQ;
+}
+
+float DisplayServerAndroid::window_get_hdr_output_current_reference_luminance(DisplayServerEnums::WindowID p_window) const {
+	if (!rendering_device) {
+		return 0.0f;
+	}
+	const auto out = rendering_device->screen_get_output(p_window);
+	return out.extended() ? out.paper_white : 0.0f;
+}
+
+float DisplayServerAndroid::window_get_hdr_output_current_max_luminance(DisplayServerEnums::WindowID p_window) const {
+	if (!rendering_device) {
+		return 0.0f;
+	}
+	const auto out = rendering_device->screen_get_output(p_window);
+	return out.extended() ? out.peak : 0.0f;
+}
+
+float DisplayServerAndroid::window_get_output_max_linear_value(DisplayServerEnums::WindowID p_window) const {
+	if (!rendering_device) {
+		return 1.0f;
+	}
+	const auto out = rendering_device->screen_get_output(p_window);
+	return out.extended() ? MAX(out.headroom, 1.0f) : 1.0f;
+}
+#endif
+
 void DisplayServerAndroid::reset_window() {
 #if defined(RD_ENABLED)
 	if (rendering_context_global) {
@@ -763,6 +814,7 @@ void DisplayServerAndroid::reset_window() {
 		Size2i display_size = OS_Android::get_singleton()->get_display_size();
 		rendering_context_global->window_set_size(DisplayServerEnums::MAIN_WINDOW_ID, display_size.width, display_size.height);
 		rendering_context_global->window_set_vsync_mode(DisplayServerEnums::MAIN_WINDOW_ID, last_vsync_mode);
+		window_request_hdr_output(hdr_requested, DisplayServerEnums::MAIN_WINDOW_ID);
 
 		if (rendering_device) {
 			rendering_device->screen_create(DisplayServerEnums::MAIN_WINDOW_ID);

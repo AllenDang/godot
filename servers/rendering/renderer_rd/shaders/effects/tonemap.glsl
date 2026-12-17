@@ -54,6 +54,7 @@ layout(set = 3, binding = 0) uniform sampler2D source_color_correction;
 #else
 layout(set = 3, binding = 0) uniform sampler3D source_color_correction;
 #endif
+layout(set = 3, binding = 1) uniform sampler2DArray stbn_atlas;
 
 #define FLAG_USE_BCS (1 << 0)
 #define FLAG_USE_GLOW (1 << 1)
@@ -84,6 +85,10 @@ layout(push_constant, std430) uniform Params {
 	float luminance_multiplier;
 
 	vec4 tonemapper_params;
+	uint frame_index;
+	uint stbn_pad0;
+	uint stbn_pad1;
+	uint stbn_pad2;
 }
 params;
 
@@ -835,20 +840,16 @@ vec3 do_fxaa(vec3 color, float exposure, vec2 uv_interp) {
 #endif
 }
 
-// From https://alex.vlachos.com/graphics/Alex_Vlachos_Advanced_VR_Rendering_GDC2015.pdf
-// and https://www.shadertoy.com/view/MslGR8 (5th one starting from the bottom)
-// NOTE: `frag_coord` is in pixels (i.e. not normalized UV).
-// This dithering must be applied after encoding changes (linear/nonlinear) have been applied
-// as the final step before quantization from floating point to integer values.
+// Unified 64-frame Spatio-Temporal Blue Noise (STBN) triangular-PDF dithering.
 vec3 screen_space_dither(vec2 frag_coord, float bit_alignment_diviser) {
-	// Iestyn's RGB dither (7 asm instructions) from Portal 2 X360, slightly modified for VR.
-	// Removed the time component to avoid passing time into this shader.
-	vec3 dither = vec3(dot(vec2(171.0, 231.0), frag_coord));
-	dither.rgb = fract(dither.rgb / vec3(103.0, 71.0, 97.0));
-
-	// Subtract 0.5 to avoid slightly brightening the whole viewport.
-	// Use a dither strength of 100% rather than the 37.5% suggested by the original source.
-	return (dither.rgb - 0.5) / bit_alignment_diviser;
+	ivec2 p = ivec2(frag_coord);
+	int slice = int(params.frame_index & 63u);
+	ivec2 q = ivec2(-p.y, p.x) + ivec2(23, 41);
+	float n1 = texelFetch(stbn_atlas, ivec3(p & 63, slice), 0).r;
+	float n2 = texelFetch(stbn_atlas, ivec3(q & 63, slice), 0).r;
+	n1 = (n1 * 255.0 + 0.5) / 256.0;
+	n2 = (n2 * 255.0 + 0.5) / 256.0;
+	return vec3((n1 + n2 - 1.0) / bit_alignment_diviser);
 }
 
 void main() {

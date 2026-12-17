@@ -39,6 +39,7 @@
 #include "servers/rendering/renderer_rd/effects/mobile_taau.h"
 #include "servers/rendering/renderer_rd/effects/resolve.h"
 #include "servers/rendering/renderer_rd/effects/smaa.h"
+namespace RendererRD { class CombineLUT; class ExposureHistogram; }
 #include "servers/rendering/renderer_rd/effects/tone_mapper.h"
 #include "servers/rendering/renderer_rd/effects/vrs.h"
 #include "servers/rendering/renderer_rd/environment/gi.h"
@@ -55,6 +56,13 @@
 #include "servers/rendering/renderer_rd/effects/metal_fx.h"
 #endif
 
+namespace RendererRD {
+class MotionBlur;
+class LensFlare;
+class BilateralGrid;
+class SeparateTranslucency;
+}
+
 class RendererSceneRenderRD : public RendererSceneRender, public RenderingShaderLibrary {
 	friend RendererRD::SkyRD;
 	friend RendererRD::GI;
@@ -66,8 +74,14 @@ protected:
 	RendererRD::DebugEffects *debug_effects = nullptr;
 	RendererRD::Luminance *luminance = nullptr;
 	RendererRD::SMAA *smaa = nullptr;
+	RendererRD::BilateralGrid *bilateral_grid = nullptr;
+	RendererRD::ExposureHistogram *exposure_histogram = nullptr;
+	RendererRD::CombineLUT *combine_lut = nullptr;
 	RendererRD::ToneMapper *tone_mapper = nullptr;
 	RendererRD::FSR *fsr = nullptr;
+	RendererRD::LensFlare *lens_flare = nullptr;
+	RendererRD::MotionBlur *motion_blur = nullptr;
+	RendererRD::SeparateTranslucency *separate_translucency = nullptr;
 	RendererRD::MobileTAAU *mobile_taau = nullptr;
 	RendererRD::VRS *vrs = nullptr;
 	RendererRD::Resolve *resolve_effects = nullptr;
@@ -76,6 +90,7 @@ protected:
 #endif
 	double time = 0.0;
 	double time_step = 0.0;
+	double prev_time_step = 0.0;
 
 	/* ENVIRONMENT */
 
@@ -91,6 +106,7 @@ protected:
 
 	virtual void setup_render_buffer_data(Ref<RenderSceneBuffersRD> p_render_buffers) = 0;
 
+	void resolve_flora_tiles(const Ref<RenderSceneBuffersRD> &rb, RenderDataRD *data, bool defer_fog, bool velocity);
 	virtual void _render_scene(RenderDataRD *p_render_data, const Color &p_default_color) = 0;
 	virtual void _render_buffers_debug_draw(const RenderDataRD *p_render_data);
 
@@ -114,7 +130,7 @@ protected:
 	void _render_buffers_copy_screen_texture(const RenderDataRD *p_render_data);
 	void _render_buffers_ensure_depth_texture(const RenderDataRD *p_render_data);
 	void _render_buffers_copy_depth_texture(const RenderDataRD *p_render_data, bool p_use_msaa = false, bool p_nearest_surface = false);
-	void _render_buffers_post_process_and_tonemap(const RenderDataRD *p_render_data, bool p_use_msaa = false);
+	void _render_buffers_post_process_and_tonemap(const RenderDataRD *p_render_data, bool p_use_msaa = false, bool p_motion_blur = false);
 	void _post_process_subpass(RID p_source_texture, RID p_framebuffer, const RenderDataRD *p_render_data);
 	void _disable_clear_request(const RenderDataRD *p_render_data);
 

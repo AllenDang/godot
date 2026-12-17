@@ -58,6 +58,9 @@ private:
 	struct DummyMaterial {
 		RID shader;
 		RID next_pass;
+		int translucency_stage = 0;
+		float reactive = -1.0f;
+		bool motion_vectors = false;
 	};
 
 	mutable RID_Owner<DummyMaterial> material_owner;
@@ -124,6 +127,22 @@ public:
 	virtual Variant material_get_param(RID p_material, const StringName &p_param) const override { return Variant(); }
 
 	virtual void material_set_next_pass(RID p_material, RID p_next_material) override;
+	virtual void material_set_postfx_hints(RID p_material, int p_translucency_stage, float p_reactive, bool p_motion_vectors) override {
+		if (DummyMaterial *m = material_owner.get_or_null(p_material)) {
+			m->translucency_stage = CLAMP(p_translucency_stage, 0, 2);
+			m->reactive = p_reactive < 0.0f ? -1.0f : CLAMP(p_reactive, 0.0f, 1.0f);
+			m->motion_vectors = p_motion_vectors;
+		}
+	}
+	virtual Dictionary material_get_postfx_hints(RID p_material) const override {
+		Dictionary out;
+		if (const DummyMaterial *m = material_owner.get_or_null(p_material)) {
+			out["translucency_stage"] = m->translucency_stage;
+			out["reactive"] = m->reactive;
+			out["motion_vectors"] = m->motion_vectors;
+		}
+		return out;
+	}
 
 	virtual bool material_is_animated(RID p_material) override { return false; }
 	virtual bool material_casts_shadows(RID p_material) override { return false; }
