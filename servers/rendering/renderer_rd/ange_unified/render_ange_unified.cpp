@@ -3430,17 +3430,18 @@ void RenderAngeUnified::_render_scene(RenderDataRD *p_render_data, const Color &
 
 		// Sparse dynamic motion vectors (0 cost for static terrain/buildings; (-1, -1) sentinel derived inline by MobileTAAU):
 		if (rb_data.is_valid() && motion_vectors_required) {
-			if (has_override_velocity || use_msaa || flora_has_velocity || velocity_cleared_by_flora_subpass) {
+			if (has_override_velocity || use_msaa) {
 				rb_data->velocity_static_cleared = false;
 			} else {
+				const bool flora_populated = flora_has_velocity || velocity_cleared_by_flora_subpass;
 				const bool need_draw = scene_state.has_dynamic_opaque_motion;
-				const bool need_clear = need_draw || !rb_data->velocity_static_cleared;
+				const bool need_clear = !flora_populated && (need_draw || !rb_data->velocity_static_cleared);
 				if (need_clear || need_draw) {
 					RID mv_fb = rb_data->get_motion_vectors_fb();
 					if (mv_fb.is_valid()) {
 						RD::get_singleton()->draw_command_begin_label("Render Dynamic Motion Vectors");
-						Vector<Color> mv_clear = { Color(-1.0f, -1.0f, 0.0f, 0.0f) };
-						BitField<RD::DrawFlags> mv_flags = RD::DRAW_CLEAR_COLOR_0;
+						Vector<Color> mv_clear = need_clear ? Vector<Color>({ Color(-1.0f, -1.0f, 0.0f, 0.0f) }) : Vector<Color>();
+						BitField<RD::DrawFlags> mv_flags = need_clear ? BitField<RD::DrawFlags>(RD::DRAW_CLEAR_COLOR_0) : BitField<RD::DrawFlags>(RD::DRAW_DEFAULT_ALL);
 						if (need_draw) {
 							auto fmt = RD::get_singleton()->framebuffer_get_format(mv_fb);
 							auto list = RD::get_singleton()->draw_list_begin(mv_fb, mv_flags, mv_clear, 0.0f, 0u, p_render_data->render_region);
@@ -3467,7 +3468,12 @@ void RenderAngeUnified::_render_scene(RenderDataRD *p_render_data, const Color &
 						RD::get_singleton()->draw_command_end_label();
 					}
 				}
-				static_velocity = !need_draw;
+				if (flora_populated) {
+					rb_data->velocity_static_cleared = false;
+					static_velocity = false;
+				} else {
+					static_velocity = !need_draw;
+				}
 			}
 		} else if (rb_data.is_valid()) {
 			rb_data->velocity_static_cleared = false;
