@@ -4652,6 +4652,14 @@ void RendererSceneCull::_update_dirty_instance(Instance *p_instance) const {
 				}
 				is_animated = RSG::material_storage->material_is_animated(p_instance->material_override);
 				p_instance->instance_uniforms.materials_append(p_instance->material_override);
+
+				// Keep deletion notifications for hidden surface overrides. The instance
+				// can outlive their materials when the whole-mesh override is cleared.
+				for (const RID &surface_material : p_instance->materials.span()) {
+					if (surface_material.is_valid()) {
+						RSG::material_storage->material_update_dependency(surface_material, &p_instance->dependency_tracker);
+					}
+				}
 			} else {
 				if (p_instance->base_type == RSE::INSTANCE_MESH) {
 					RID mesh = p_instance->base;

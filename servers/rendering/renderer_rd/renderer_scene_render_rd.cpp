@@ -714,6 +714,7 @@ void RendererSceneRenderRD::_render_buffers_post_process_and_tonemap(const Rende
 		RD::get_singleton()->draw_command_end_label();
 	}
 
+	int glow_mipmaps = 0;
 	if (bloom) {
 		RENDER_TIMESTAMP("Glow");
 
@@ -726,33 +727,32 @@ void RendererSceneRenderRD::_render_buffers_post_process_and_tonemap(const Rende
 			}
 		}
 
-		int mipmaps;
 		if (can_use_storage) {
 			rb->allocate_blur_textures();
-			mipmaps = rb->get_texture_format(RB_SCOPE_BUFFERS, RB_TEX_BLUR_1).mipmaps;
+			glow_mipmaps = rb->get_texture_format(RB_SCOPE_BUFFERS, RB_TEX_BLUR_1).mipmaps;
 		} else {
 			const RendererRD::PostFXTierBudget glow_tier = RendererRD::PostFXTier::budget_for(rb->get_postfx().tier);
-			mipmaps = rb->allocate_glow_textures(color_size, physical ? glow_tier.glow_max_octaves : 6, physical);
-			for (int i = mipmaps; i < glow_levels.size(); ++i) {
-				glow_levels.write[mipmaps - 1] += glow_levels[i];
+			glow_mipmaps = rb->allocate_glow_textures(color_size, physical ? glow_tier.glow_max_octaves : 6, physical);
+			for (int i = glow_mipmaps; i < glow_levels.size(); ++i) {
+				glow_levels.write[glow_mipmaps - 1] += glow_levels[i];
 			}
-			max_glow_index = mipmaps - 1;
+			max_glow_index = glow_mipmaps - 1;
 			if (physical) {
 				float total = 0, radius_weight = 1;
 				const float strength = environment_get_glow_strength(p_render_data->environment);
-				for (int i = 0; i < mipmaps; ++i) {
+				for (int i = 0; i < glow_mipmaps; ++i) {
 					// Energy-conserving dual-lobe Airy PSF: core exponential decay + broad atmospheric veil on coarse octaves.
 					const float broad_veil = (i >= 3) ? (0.035f * Math::pow(1.25f, float(i - 3))) : 0.0f;
 					glow_levels.write[i] *= (radius_weight + broad_veil);
 					radius_weight *= strength;
 					total += glow_levels[i];
 				}
-				for (int i = 0; i < mipmaps; ++i) {
+				for (int i = 0; i < glow_mipmaps; ++i) {
 					glow_levels.write[i] = total > 0 ? glow_levels[i] / total : 0;
 				}
 			}
 		}
-		max_glow_index = MIN(max_glow_index, mipmaps - 1);
+		max_glow_index = MIN(max_glow_index, glow_mipmaps - 1);
 
 		float luminance_multiplier = rb->get_luminance_multiplier();
 		if (can_use_storage) {
@@ -926,7 +926,7 @@ void RendererSceneRenderRD::_render_buffers_post_process_and_tonemap(const Rende
 			tonemap.glow_mode = environment_get_glow_blend_mode(p_render_data->environment);
 			tonemap.glow_intensity = tonemap.glow_mode == RSE::ENV_GLOW_BLEND_MODE_MIX ? environment_get_glow_mix(p_render_data->environment) : environment_get_glow_intensity(p_render_data->environment);
 			for (int i = 0; i < RSE::MAX_GLOW_LEVELS; i++) {
-				tonemap.glow_levels[i] = environment_get_glow_levels(p_render_data->environment)[i];
+				tonemap.glow_levels[i] = i < glow_mipmaps ? environment_get_glow_levels(p_render_data->environment)[i] : 0.0f;
 			}
 
 			Size2i msize = can_use_storage ? rb->get_texture_slice_size(RB_SCOPE_BUFFERS, RB_TEX_BLUR_1, 0) : rb->get_texture_slice_size(RB_SCOPE_GLOW, RB_TEX_GLOW_UP, 0);
