@@ -199,6 +199,14 @@ void SceneShaderForwardMobile::ShaderData::set_code(const String &p_code) {
 	} else {
 		depth_test = DEPTH_TEST_ENABLED;
 	}
+	// Adreno 730 can fail to link specialized color pipelines for alpha-clipped
+	// materials with custom light() code, in both FP16 and FP32. The equivalent
+	// ubershader passes the lighting options as push constants and links correctly.
+	RenderingDevice *rd = RD::get_singleton();
+	prefer_color_ubershader = uses_alpha_clip && gen_code.code.has("light") &&
+			rd->get_device_api_name() == "Vulkan" && rd->get_device_vendor_name() == "Qualcomm" &&
+			rd->get_device_name() == "Adreno (TM) 730";
+
 	uses_vertex_time = gen_code.uses_vertex_time;
 	uses_fragment_time = gen_code.uses_fragment_time;
 	uses_vertex_view_or_projection = gen_code.uses_vertex_view_or_projection;

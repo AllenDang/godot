@@ -2999,7 +2999,8 @@ void RenderForwardMobile::_render_list_template(RenderingDevice::DrawListID p_dr
 		pipeline_key.framebuffer_format_id = framebuffer_format;
 		pipeline_key.wireframe = p_params->force_wireframe;
 		pipeline_key.render_pass = p_params->subpass;
-		pipeline_key.ubershader = 0;
+		pipeline_key.ubershader = !disable_ubershaders && shader->prefer_color_ubershader &&
+				pipeline_key.version == SceneShaderForwardMobile::SHADER_VERSION_COLOR_PASS;
 
 		bool emulate_point_size = shader->uses_point_size && scene_shader.emulate_point_size;
 
