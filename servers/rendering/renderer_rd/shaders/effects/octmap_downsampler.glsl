@@ -34,7 +34,11 @@ layout(set = 0, binding = 0) uniform sampler2D source_octmap;
 
 layout(OCTMAP_FORMAT, set = 1, binding = 0) uniform restrict writeonly image2D dest_octmap;
 
+#ifdef OCTMAP_PARAMS_UBO
+layout(set = 2, binding = 0, std140) uniform Params {
+#else
 layout(push_constant, std430) uniform Params {
+#endif
 	float border_size;
 	uint size;
 	uint pad1;
