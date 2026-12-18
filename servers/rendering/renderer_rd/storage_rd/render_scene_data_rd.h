@@ -210,11 +210,12 @@ private:
 		float height_fog_view[4]; // orthographic, capture view, complete radiance source, reserved
 		float aerial_perspective[4];
 		UnifiedAirTransportGPU air;
+		float flat_reflection[4];
 	};
 
 #ifndef REAL_T_IS_DOUBLE
 	static_assert(offsetof(UBO, air) == 3152);
-	static_assert(sizeof(UBO) == 3232);
+	static_assert(sizeof(UBO) == 3248);
 #endif
 
 	struct UBODATA {

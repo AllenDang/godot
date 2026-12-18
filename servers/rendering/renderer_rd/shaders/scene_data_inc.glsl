@@ -103,4 +103,5 @@ struct SceneData {
 	vec4 height_fog_view;
 	vec4 aerial_perspective;
 	UnifiedAirTransportGPU air;
+	vec4 flat_reflection;
 };

@@ -298,7 +298,16 @@ void light_compute(hvec3 N, hvec3 L, hvec3 V, half A, hvec3 light_color, bool is
 			// https://google.github.io/filament/Filament.html#lighting/occlusion/specularocclusion
 			half f90 = clamp(dot(f0, hvec3(50.0 * 0.33)), metallic, half(1.0));
 			hvec3 F = f0 + (f90 - f0) * cLdotH5;
+#ifdef MOBILE_GGX_MULTISCATTER
+			hvec3 specular_brdf_NL = cNdotL * D * F * G;
+			if (max(energy_compensation.r, max(energy_compensation.g, energy_compensation.b)) > half(1e-4)) {
+				vec2 uv = clamp(vec2(cNdotL, roughness), vec2(0.01), vec2(0.99));
+				half e_l = half(textureLod(sampler2D(kulla_conty_lut, DEFAULT_SAMPLER_LINEAR_WITH_MIPMAPS_CLAMP), uv, 0.0).r);
+				specular_brdf_NL += cNdotL * energy_compensation * (half(1.0) - e_l);
+			}
+#else
 			hvec3 specular_brdf_NL = energy_compensation * cNdotL * D * F * G;
+#endif
 			specular_light += specular_brdf_NL * atten_light * specular_amount;
 #endif
 		}

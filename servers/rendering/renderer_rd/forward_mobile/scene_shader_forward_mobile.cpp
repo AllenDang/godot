@@ -456,7 +456,20 @@ void SceneShaderForwardMobile::ShaderData::_create_pipeline(PipelineKey p_pipeli
 	}
 
 	// Convert the specialization from the key to pipeline specialization constants.
-	if (p_pipeline_key.version >= SHADER_VERSION_REACTIVE) {
+	if (p_pipeline_key.version >= SHADER_VERSION_SEPARATE_TRANSLUCENCY) {
+		// The composite adds accumulated color and multiplies the scene by remaining transmittance.
+		blend_attachment.enable_blend = true;
+		blend_attachment.src_alpha_blend_factor = RD::BLEND_FACTOR_ONE;
+		blend_attachment.dst_alpha_blend_factor = RD::BLEND_FACTOR_ONE_MINUS_SRC_ALPHA;
+		blend_state.attachments.clear();
+		blend_state.attachments.push_back(blend_attachment);
+		RD::PipelineColorBlendState::Attachment transmittance;
+		transmittance.enable_blend = true;
+		transmittance.src_color_blend_factor = RD::BLEND_FACTOR_ZERO;
+		transmittance.dst_color_blend_factor = blend_mode == BLEND_MODE_ADD ? RD::BLEND_FACTOR_ONE : RD::BLEND_FACTOR_SRC_COLOR;
+		blend_state.attachments.push_back(transmittance);
+		depth_stencil_state.enable_depth_write = false;
+	} else if (p_pipeline_key.version >= SHADER_VERSION_REACTIVE) {
 		RD::PipelineColorBlendState::Attachment coverage;
 		coverage.enable_blend = true;
 		coverage.src_color_blend_factor = RD::BLEND_FACTOR_ONE;
@@ -666,6 +679,10 @@ void SceneShaderForwardMobile::init(const String p_defines) {
 				shader_versions.push_back(ShaderRD::VariantDefine(shader_group, base_define + "\n#define WRITE_REACTIVE\n#define USE_LIGHTMAP\n", default_enabled));
 				shader_versions.push_back(ShaderRD::VariantDefine(shader_group_multiview, base_define + "\n#define WRITE_REACTIVE\n#define USE_MULTIVIEW\n", false));
 				shader_versions.push_back(ShaderRD::VariantDefine(shader_group_multiview, base_define + "\n#define WRITE_REACTIVE\n#define USE_LIGHTMAP\n#define USE_MULTIVIEW\n", false));
+				shader_versions.push_back(ShaderRD::VariantDefine(shader_group, base_define + "\n#define SEPARATE_TRANSLUCENCY\n", default_enabled));
+				shader_versions.push_back(ShaderRD::VariantDefine(shader_group, base_define + "\n#define SEPARATE_TRANSLUCENCY\n#define USE_LIGHTMAP\n", default_enabled));
+				shader_versions.push_back(ShaderRD::VariantDefine(shader_group_multiview, base_define + "\n#define SEPARATE_TRANSLUCENCY\n#define USE_MULTIVIEW\n", false));
+				shader_versions.push_back(ShaderRD::VariantDefine(shader_group_multiview, base_define + "\n#define SEPARATE_TRANSLUCENCY\n#define USE_LIGHTMAP\n#define USE_MULTIVIEW\n", false));
 			}
 		}
 

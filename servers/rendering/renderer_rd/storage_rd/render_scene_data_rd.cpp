@@ -229,6 +229,13 @@ void RenderSceneDataRD::update_ubo(RID p_uniform_buffer, RSE::ViewportDebugDraw 
 		RSE::EnvironmentReflectionSource ref_src = render_scene_render->environment_get_reflection_source(p_env);
 		if ((ref_src == RSE::ENV_REFLECTION_SOURCE_BG && env_bg == RSE::ENV_BG_SKY) || ref_src == RSE::ENV_REFLECTION_SOURCE_SKY) {
 			ubo.flags |= SCENE_DATA_FLAGS_USE_REFLECTION_CUBEMAP;
+		} else if (ref_src == RSE::ENV_REFLECTION_SOURCE_BG && (env_bg == RSE::ENV_BG_COLOR || env_bg == RSE::ENV_BG_CLEAR_COLOR)) {
+			const Color background = env_bg == RSE::ENV_BG_COLOR ? render_scene_render->environment_get_bg_color(p_env) : p_default_bg_color;
+			const float exposure = p_camera_attributes.is_valid() ? RSG::camera_attributes->camera_attributes_get_exposure_normalization_factor(p_camera_attributes) : 1.0f;
+			const Color radiance = background.srgb_to_linear() * (bg_energy_multiplier * render_scene_render->environment_get_bg_intensity(p_env) * exposure);
+			ubo.flat_reflection[0] = radiance.r;
+			ubo.flat_reflection[1] = radiance.g;
+			ubo.flat_reflection[2] = radiance.b;
 		}
 
 		if ((ubo.flags & SCENE_DATA_FLAGS_USE_AMBIENT_CUBEMAP) || (ubo.flags & SCENE_DATA_FLAGS_USE_REFLECTION_CUBEMAP) || RendererEnvironmentStorage::get_singleton()->environment_get_height_fog_data(p_env).source[3] > 0.0f) {
@@ -288,6 +295,11 @@ void RenderSceneDataRD::update_ubo(RID p_uniform_buffer, RSE::ViewportDebugDraw 
 			ubo.ambient_light_color_energy[1] = clear_color.g;
 			ubo.ambient_light_color_energy[2] = clear_color.b;
 			ubo.ambient_light_color_energy[3] = 1.0;
+			if (p_reflection_probe_instance.is_null()) {
+				ubo.flat_reflection[0] = clear_color.r;
+				ubo.flat_reflection[1] = clear_color.g;
+				ubo.flat_reflection[2] = clear_color.b;
+			}
 		}
 	}
 

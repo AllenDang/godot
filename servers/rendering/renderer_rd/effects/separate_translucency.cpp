@@ -42,11 +42,21 @@ RID SeparateTranslucency::framebuffer(const Ref<RenderSceneBuffersRD> &rb, bool 
 	}
 	RID col = rb->get_texture(RB_SCOPE_SEP_TRANS, SNAME("color"));
 	RID mod = rb->get_texture(RB_SCOPE_SEP_TRANS, SNAME("modulate"));
-	RID depth = (p_use_msaa && !p_resolve_depth) ? rb->get_texture(RB_SCOPE_BUFFERS, RB_TEX_BACK_DEPTH) : rb->get_depth_texture();
 	RD::FramebufferPass pass;
 	pass.color_attachments = { 0, 1 };
 	pass.depth_attachment = 2;
-	Vector<RID> targets = { col, mod, depth };
+	Vector<RID> targets;
+	if (p_use_msaa && !p_resolve_depth) {
+		// The sampled R32F depth copy cannot serve as a depth attachment. Keep the
+		// scene's multisample depth and resolve only the two translucent targets.
+		const RD::TextureSamples samples = rb->get_texture_samples();
+		RID color_msaa = rb->create_texture(RB_SCOPE_SEP_TRANS, SNAME("color_msaa"), RD::DATA_FORMAT_R16G16B16A16_SFLOAT, RD::TEXTURE_USAGE_COLOR_ATTACHMENT_BIT, samples, internal_size, 0, 1, true, true);
+		RID modulate_msaa = rb->create_texture(RB_SCOPE_SEP_TRANS, SNAME("modulate_msaa"), RD::DATA_FORMAT_R8_UNORM, RD::TEXTURE_USAGE_COLOR_ATTACHMENT_BIT, samples, internal_size, 0, 1, true, true);
+		targets = { color_msaa, modulate_msaa, rb->get_depth_msaa(), col, mod };
+		pass.resolve_attachments = { 3, 4 };
+	} else {
+		targets = { col, mod, rb->get_depth_texture() };
+	}
 	return FramebufferCacheRD::get_singleton()->get_cache_multipass(targets, { pass }, rb->get_view_count());
 }
 

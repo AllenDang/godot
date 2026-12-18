@@ -32,6 +32,7 @@
 
 #include "core/config/project_settings.h"
 #include "servers/rendering/renderer_rd/effects/exposure_histogram.h"
+#include "servers/rendering/renderer_rd/effects/separate_translucency.h"
 #include "servers/rendering/renderer_rd/forward_mobile/flora_tile_vis.h"
 #include "servers/rendering/renderer_rd/framebuffer_cache_rd.h"
 #include "servers/rendering/renderer_rd/storage_rd/light_storage.h"
@@ -1005,6 +1006,14 @@ void RenderForwardMobile::_render_scene(RenderDataRD *p_render_data, const Color
 	_fill_instance_data(RENDER_LIST_OPAQUE);
 	_fill_instance_data(RENDER_LIST_ALPHA);
 
+	rb->set_separate_translucency_active(false);
+	RenderList &after_dof = render_list[RENDER_LIST_ALPHA_AFTER_DOF];
+	if (!after_dof.elements.is_empty()) {
+		after_dof.sort_by_reverse_depth_and_priority();
+		_fill_instance_data(RENDER_LIST_ALPHA_AFTER_DOF);
+		using_subpass_post_process = false;
+	}
+
 	if (p_render_data->render_info) {
 		p_render_data->render_info->info[RSE::VIEWPORT_RENDER_INFO_TYPE_VISIBLE][RSE::VIEWPORT_RENDER_INFO_DRAW_CALLS_IN_FRAME] = p_render_data->instances->size();
 		p_render_data->render_info->info[RSE::VIEWPORT_RENDER_INFO_TYPE_VISIBLE][RSE::VIEWPORT_RENDER_INFO_OBJECTS_IN_FRAME] = p_render_data->instances->size();
@@ -1746,6 +1755,22 @@ void RenderForwardMobile::_render_scene(RenderDataRD *p_render_data, const Color
 			_render_buffers_copy_depth_texture(p_render_data, true, true);
 			resolved_depth = rb->get_texture(RB_SCOPE_BUFFERS, RB_TEX_BACK_DEPTH);
 		}
+
+		if (!after_dof.elements.is_empty()) {
+			RENDER_TIMESTAMP("Mobile: Separate Translucency");
+			RID fb = RendererRD::SeparateTranslucency::framebuffer(rb, use_msaa, false);
+			auto fmt = RD::get_singleton()->framebuffer_get_format(fb);
+			const Vector<Color> clears = { Color(0, 0, 0, 0), Color(1, 1, 1, 1) };
+			auto dl = RD::get_singleton()->draw_list_begin(fb, RD::DRAW_CLEAR_COLOR_0 | RD::DRAW_CLEAR_COLOR_1, clears, 0.0f, 0, p_render_data->render_region);
+			RID set = _setup_render_pass_uniform_set(RENDER_LIST_ALPHA_AFTER_DOF, p_render_data, is_multiview, radiance_texture, samplers, true);
+			RenderListParameters params(after_dof.elements.ptr(), after_dof.element_info.ptr(), after_dof.elements.size(), reverse_cull, PASS_MODE_COLOR_TRANSPARENT, set, base_specialization, get_debug_draw_mode() == RSE::VIEWPORT_DEBUG_DRAW_WIREFRAME, Vector2(), p_render_data->scene_data->lod_distance_multiplier, p_render_data->scene_data->screen_mesh_lod_threshold, p_render_data->scene_data->view_count, 0, true);
+			params.framebuffer_format = fmt;
+			params.separate_translucency = true;
+			_render_list(dl, fmt, &params, 0, params.element_count);
+			RD::get_singleton()->draw_list_end();
+			rb->set_separate_translucency_active(true);
+		}
+
 		if (_debug_draw_can_use_effects(get_debug_draw_mode())) {
 			bokeh_dof->process_pre_temporal(p_render_data, resolved_depth.is_valid(), temporal_coverage);
 		}
@@ -2447,6 +2472,8 @@ void RenderForwardMobile::_update_render_base_uniform_set() {
 			uniforms.push_back(u);
 		}
 
+		uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_TEXTURE, 18, kulla_conty_lut.get_texture()));
+
 		render_base_uniform_set = UniformSetCacheRD::get_singleton()->get_cache_vec(scene_shader.default_shader_rd, SCENE_UNIFORM_SET, uniforms);
 	}
 }
@@ -2601,6 +2628,7 @@ void RenderForwardMobile::_fill_render_list(RenderListType p_render_list, const 
 		rl->clear();
 		if (p_render_list == RENDER_LIST_OPAQUE) {
 			render_list[RENDER_LIST_ALPHA].clear(); //opaque fills alpha too
+			render_list[RENDER_LIST_ALPHA_AFTER_DOF].clear();
 		}
 	}
 
@@ -2732,13 +2760,20 @@ void RenderForwardMobile::_fill_render_list(RenderListType p_render_list, const 
 #else
 				bool force_alpha = false;
 #endif
-				if (!force_alpha && (surf->flags & GeometryInstanceSurfaceDataCache::FLAG_PASS_OPAQUE)) {
+				const bool after_dof = !force_alpha && p_render_data->reflection_probe.is_null() &&
+						surf->material && surf->material->postfx_translucency_stage == 2 &&
+						!(surf->flags & GeometryInstanceSurfaceDataCache::FLAG_USES_SCREEN_TEXTURE) &&
+						surf->shader->blend_mode != SceneShaderForwardMobile::ShaderData::BLEND_MODE_MUL &&
+						surf->shader->blend_mode != SceneShaderForwardMobile::ShaderData::BLEND_MODE_SUB;
+				if (!after_dof && !force_alpha && (surf->flags & GeometryInstanceSurfaceDataCache::FLAG_PASS_OPAQUE)) {
 					rl->add_element(surf);
 					if ((inst->flags_cache & INSTANCE_DATA_FLAGS_DYNAMIC) || (surf->shader && (surf->shader->uses_camera_dependent_vertex() || (surf->shader->uses_vertex_time && surf->shader->uses_vertex)))) {
 						scene_state.has_dynamic_opaque_motion = true;
 					}
 				}
-				if (force_alpha || (surf->flags & GeometryInstanceSurfaceDataCache::FLAG_PASS_ALPHA)) {
+				if (after_dof) {
+					render_list[RENDER_LIST_ALPHA_AFTER_DOF].add_element(surf);
+				} else if (force_alpha || (surf->flags & GeometryInstanceSurfaceDataCache::FLAG_PASS_ALPHA)) {
 					render_list[RENDER_LIST_ALPHA].add_element(surf);
 				}
 
@@ -2976,7 +3011,9 @@ void RenderForwardMobile::_render_list_template(RenderingDevice::DrawListID p_dr
 					bool lightmap = pipeline_key.version == SceneShaderForwardMobile::SHADER_VERSION_LIGHTMAP_COLOR_PASS || pipeline_key.version == SceneShaderForwardMobile::SHADER_VERSION_LIGHTMAP_COLOR_PASS_MULTIVIEW;
 					pipeline_key.version = p_params->view_count > 1 ? (lightmap ? SceneShaderForwardMobile::SHADER_VERSION_LIGHTMAP_FOG_MASK_MULTIVIEW : SceneShaderForwardMobile::SHADER_VERSION_COLOR_FOG_MASK_MULTIVIEW) : (lightmap ? SceneShaderForwardMobile::SHADER_VERSION_LIGHTMAP_FOG_MASK : SceneShaderForwardMobile::SHADER_VERSION_COLOR_FOG_MASK);
 				}
-				if (p_params->write_reactive) {
+				if (p_params->separate_translucency) {
+					pipeline_key.version = p_params->view_count > 1 ? (element_info.uses_lightmap ? SceneShaderForwardMobile::SHADER_VERSION_SEPARATE_TRANSLUCENCY_LIGHTMAP_MULTIVIEW : SceneShaderForwardMobile::SHADER_VERSION_SEPARATE_TRANSLUCENCY_MULTIVIEW) : (element_info.uses_lightmap ? SceneShaderForwardMobile::SHADER_VERSION_SEPARATE_TRANSLUCENCY_LIGHTMAP : SceneShaderForwardMobile::SHADER_VERSION_SEPARATE_TRANSLUCENCY);
+				} else if (p_params->write_reactive) {
 					pipeline_key.version = p_params->view_count > 1 ? (element_info.uses_lightmap ? SceneShaderForwardMobile::SHADER_VERSION_REACTIVE_LIGHTMAP_MULTIVIEW : SceneShaderForwardMobile::SHADER_VERSION_REACTIVE_MULTIVIEW) : (element_info.uses_lightmap ? SceneShaderForwardMobile::SHADER_VERSION_REACTIVE_LIGHTMAP : SceneShaderForwardMobile::SHADER_VERSION_REACTIVE);
 				}
 			} break;
@@ -4004,6 +4041,7 @@ void RenderForwardMobile::_update_shader_quality_settings() {
 }
 
 RenderForwardMobile::RenderForwardMobile() {
+	kulla_conty_lut.initialize();
 	singleton = this;
 
 	disable_ubershaders = RD::get_singleton()->get_driver_workarounds().disable_ubershaders;
@@ -4077,6 +4115,7 @@ RenderForwardMobile::RenderForwardMobile() {
 }
 
 RenderForwardMobile::~RenderForwardMobile() {
+	kulla_conty_lut.free();
 	RSG::light_storage->directional_shadow_atlas_set_size(0);
 
 	if (ltc.lut1_texture.is_valid()) {

@@ -1032,6 +1032,8 @@ layout(location = 1) out vec4 specular_buffer; //specular and SSS (subsurface sc
 layout(location = 0) out vec4 frag_color;
 #ifdef WRITE_REACTIVE
 layout(location = 1) out vec2 reactive_coverage;
+#elif defined(SEPARATE_TRANSLUCENCY)
+layout(location = 1) out float transmittance;
 #endif
 #ifdef DEFER_OPAQUE_FOG
 layout(location = 1) out float fog_eligibility;
@@ -1049,6 +1051,8 @@ layout(location = 1) out float fog_eligibility;
 #define SPECULAR_SCHLICK_GGX
 #endif
 
+#include "../specular_occlusion_inc.glsl"
+#define MOBILE_GGX_MULTISCATTER
 #include "../scene_forward_lights_inc.glsl"
 
 #endif //!defined(MODE_RENDER_DEPTH) && !defined(MODE_UNSHADED) && !defined(USE_VERTEX_LIGHTING)
@@ -1671,6 +1675,15 @@ void main() {
 		indirect_specular_light *= half(scene_data.IBL_exposure_normalization);
 		indirect_specular_light *= horizon * horizon;
 		indirect_specular_light *= half(scene_data.ambient_light_color_energy.a);
+	} else if (any(greaterThan(scene_data.flat_reflection.rgb, vec3(0.0)))) {
+		indirect_specular_light = hvec3(scene_data.flat_reflection.rgb);
+#ifndef SPECULAR_OCCLUSION_DISABLED
+		// Mobile has no voxel lobes. Integrate the visible sky hemisphere analytically
+		// and use the same specular cone response as Unified before local probes.
+		half sky_visibility = half(0.5) + half(0.5) * (hmat3(inv_view_matrix) * indirect_normal).y;
+		half ndotv = clamp(dot(normal, view), half(0.0), half(1.0));
+		indirect_specular_light *= ange_compute_specular_occlusion_h(ndotv, ao, roughness, reflect(-view, normal), indirect_normal, sky_visibility, half(0.78));
+#endif
 	}
 
 #if defined(CUSTOM_RADIANCE_USED)
@@ -1981,6 +1994,19 @@ void main() {
 #ifdef USE_VERTEX_LIGHTING
 	diffuse_light += hvec3(diffuse_light_interp.rgb);
 	direct_specular_light += hvec3(specular_light_interp.rgb) * f0;
+#else
+	// Kulla-Conty view term shared by directional, omni and spot lights.
+	hvec3 kc_prefactor = hvec3(0.0);
+#if defined(SPECULAR_SCHLICK_GGX)
+	if (metallic > half(0.0) && roughness >= half(0.045)) {
+		vec2 uv = clamp(vec2(dot(normal, view), roughness), vec2(0.01), vec2(0.99));
+		hvec2 ev = hvec2(textureLod(sampler2D(kulla_conty_lut, DEFAULT_SAMPLER_LINEAR_WITH_MIPMAPS_CLAMP), uv, 0.0).rg);
+		half e_avg = max(ev.g, half(0.02));
+		hvec3 f_avg = f0 + (hvec3(1.0) - f0) * half(1.0 / 21.0);
+		kc_prefactor = ((f_avg * f_avg * e_avg) / max(hvec3(1.0) - f_avg * (half(1.0) - e_avg), hvec3(1e-4))) *
+				((half(1.0) - ev.r) / max(half(M_PI) * (half(1.0) - e_avg), half(1e-4)));
+	}
+#endif
 #endif
 
 	uint directional_lights_count = sc_directional_lights(scene_data.directional_light_count);
@@ -2198,7 +2224,7 @@ void main() {
 			light_compute(normal, hvec3(directional_lights.data[i].direction), view, saturateHalf(size_A),
 					hvec3(scene_rec709_to_working(directional_lights.data[i].color * directional_lights.data[i].energy * (i == 0u ? sample_unified_cloud_transmittance((inv_view_matrix * vec4(vertex, 1.0)).xyz, mat3(inv_view_matrix) * directional_lights.data[i].direction) : 1.0) * tint, scene_data.flags)),
 					true, shadow, f0, roughness, metallic, half(directional_lights.data[i].specular), albedo, alpha,
-					screen_uv, hvec3(1.0),
+					screen_uv, kc_prefactor,
 #ifdef LIGHT_BACKLIGHT_USED
 					backlight,
 #endif
@@ -2234,7 +2260,7 @@ void main() {
 			break;
 		}
 
-		light_process_omni(light_index, vertex, view, normal, vertex_ddx, vertex_ddy, f0, roughness, metallic, scene_data.taa_frame_count, albedo, alpha, screen_uv, hvec3(1.0),
+		light_process_omni(light_index, vertex, view, normal, vertex_ddx, vertex_ddy, f0, roughness, metallic, scene_data.taa_frame_count, albedo, alpha, screen_uv, kc_prefactor,
 #ifdef LIGHT_BACKLIGHT_USED
 				backlight,
 #endif
@@ -2266,7 +2292,7 @@ void main() {
 			break;
 		}
 
-		light_process_spot(light_index, vertex, view, normal, vertex_ddx, vertex_ddy, f0, roughness, metallic, scene_data.taa_frame_count, albedo, alpha, screen_uv, hvec3(1.0),
+		light_process_spot(light_index, vertex, view, normal, vertex_ddx, vertex_ddy, f0, roughness, metallic, scene_data.taa_frame_count, albedo, alpha, screen_uv, kc_prefactor,
 #ifdef LIGHT_BACKLIGHT_USED
 				backlight,
 #endif
@@ -2457,6 +2483,9 @@ void main() {
 #endif
 #endif
 	frag_color = out_color;
+#ifdef SEPARATE_TRANSLUCENCY
+	transmittance = 1.0 - clamp(float(alpha), 0.0, 1.0);
+#endif
 #ifdef WRITE_REACTIVE
 	float mat_reactive = instances.data[draw_call.instance_index].material_reactive;
 	float reactive_r = mat_reactive >= 0.0 ? clamp(mat_reactive, 0.0, 1.0) : clamp(float(alpha), 0.0, 1.0);
