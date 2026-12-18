@@ -5223,7 +5223,10 @@ void RenderForwardMobile::_mesh_compile_pipeline_for_surface(SceneShaderForwardM
 	bool emulate_point_size = p_shader->uses_point_size && scene_shader.emulate_point_size;
 	r_pipeline_key.vertex_format_id = mesh_storage->mesh_surface_get_vertex_format(p_mesh_surface, input_mask, p_instanced_surface, false, emulate_point_size);
 	r_pipeline_key.ubershader = true;
-	p_shader->pipeline_hash_map.compile_pipeline(r_pipeline_key, r_pipeline_key.hash(), p_source, r_pipeline_key.ubershader);
+	// Keep background mesh/surface precompilations at low priority so PipelineCompilation
+	// tasks never saturate all WorkerThreadPool threads and starve nested ShaderCompilation tasks.
+	const bool high_priority = r_pipeline_key.ubershader && p_source != RSE::PIPELINE_SOURCE_MESH && p_source != RSE::PIPELINE_SOURCE_SURFACE;
+	p_shader->pipeline_hash_map.compile_pipeline(r_pipeline_key, r_pipeline_key.hash(), p_source, high_priority);
 
 	if (r_pipeline_pairs != nullptr) {
 		r_pipeline_pairs->push_back({ p_shader, r_pipeline_key });

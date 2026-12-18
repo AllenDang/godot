@@ -848,18 +848,26 @@ RID SceneShaderForwardClustered::ShaderData::_get_shader_variant(uint16_t p_shad
 	ERR_FAIL_COND_V(p_indexed144 && p_instance192, RID());
 	ERR_FAIL_COND_V(p_instance192 && !instance192_shader_supported(), RID());
 	if (version.is_valid()) {
-		ERR_FAIL_NULL_V(SceneShaderForwardClustered::singleton, RID());
-		if (p_instance192) {
+		SceneShaderForwardClustered *s = nullptr;
+		int group_to_enable = -1;
+		uint32_t variant_to_get = p_shader_version;
+		{
 			MutexLock lock(SceneShaderForwardClustered::singleton_mutex);
-			SceneShaderForwardClustered::singleton->shader.version_enable_group(version, SceneShaderForwardClustered::singleton->instance192_shader_groups[p_shader_version]);
-			return SceneShaderForwardClustered::singleton->shader.version_get_shader(version, p_shader_version + INSTANCE192_VARIANT_OFFSET);
+			s = SceneShaderForwardClustered::singleton;
+			ERR_FAIL_NULL_V(s, RID());
+			if (p_instance192) {
+				group_to_enable = s->instance192_shader_groups[p_shader_version];
+				variant_to_get = p_shader_version + INSTANCE192_VARIANT_OFFSET;
+			} else if (p_indexed144) {
+				group_to_enable = s->indexed144_shader_groups[p_shader_version];
+				variant_to_get = p_shader_version + INDEXED144_VARIANT_OFFSET;
+			}
 		}
-		if (p_indexed144) {
-			MutexLock lock(SceneShaderForwardClustered::singleton_mutex);
-			SceneShaderForwardClustered::singleton->shader.version_enable_group(version, SceneShaderForwardClustered::singleton->indexed144_shader_groups[p_shader_version]);
-			return SceneShaderForwardClustered::singleton->shader.version_get_shader(version, p_shader_version + INDEXED144_VARIANT_OFFSET);
+		// Never hold singleton_mutex across ShaderRD::version_get_shader(), which waits on WorkerThreadPool.
+		if (group_to_enable >= 0) {
+			s->shader.version_enable_group(version, group_to_enable);
 		}
-		return SceneShaderForwardClustered::singleton->shader.version_get_shader(version, p_shader_version);
+		return s->shader.version_get_shader(version, variant_to_get);
 	} else {
 		return RID();
 	}
@@ -878,40 +886,56 @@ Error SceneShaderForwardClustered::ShaderData::get_native_shader_if_ready(Pipeli
 	if (p_instance192 && !instance192_shader_supported()) {
 		return ERR_UNAVAILABLE;
 	}
-	MutexLock lock(SceneShaderForwardClustered::singleton_mutex);
-	if (!SceneShaderForwardClustered::singleton || version.is_null()) {
-		return ERR_UNAVAILABLE;
+	SceneShaderForwardClustered *s = nullptr;
+	{
+		MutexLock lock(SceneShaderForwardClustered::singleton_mutex);
+		s = SceneShaderForwardClustered::singleton;
+		if (!s || version.is_null()) {
+			return ERR_UNAVAILABLE;
+		}
 	}
 	uint32_t shader_index = _get_shader_version(p_pipeline_version, p_color_pass_flags, p_ubershader);
 	shader_index += p_instance192 ? INSTANCE192_VARIANT_OFFSET : p_indexed144 ? INDEXED144_VARIANT_OFFSET : 0;
-	return SceneShaderForwardClustered::singleton->shader.version_get_native_shader_if_ready(version, shader_index, r_shader, r_input_mask);
+	return s->shader.version_get_native_shader_if_ready(version, shader_index, r_shader, r_input_mask);
 }
 
 Error SceneShaderForwardClustered::ShaderData::get_native_recipe_shader_variant_if_ready(RID &r_shader, uint64_t &r_input_mask) const {
 	if (!instance192_shader_supported()) {
 		return ERR_UNAVAILABLE;
 	}
-	MutexLock lock(SceneShaderForwardClustered::singleton_mutex);
-	if (!SceneShaderForwardClustered::singleton || version.is_null()) {
-		return ERR_UNAVAILABLE;
+	SceneShaderForwardClustered *s = nullptr;
+	int variant_idx = -1;
+	{
+		MutexLock lock(SceneShaderForwardClustered::singleton_mutex);
+		s = SceneShaderForwardClustered::singleton;
+		if (!s || version.is_null()) {
+			return ERR_UNAVAILABLE;
+		}
+		variant_idx = s->native_recipe_shader_variant;
+		if (variant_idx < 0) {
+			return ERR_UNAVAILABLE;
+		}
 	}
-	const int variant_idx = SceneShaderForwardClustered::singleton->native_recipe_shader_variant;
-	if (variant_idx < 0) {
-		return ERR_UNAVAILABLE;
-	}
-	return SceneShaderForwardClustered::singleton->shader.version_get_native_shader_if_ready(version, variant_idx, r_shader, r_input_mask);
+	return s->shader.version_get_native_shader_if_ready(version, variant_idx, r_shader, r_input_mask);
 }
 
 RID SceneShaderForwardClustered::ShaderData::warm_native_recipe_shader_variant() const {
 	ERR_FAIL_COND_V(!instance192_shader_supported(), RID());
 	if (version.is_valid()) {
-		MutexLock lock(SceneShaderForwardClustered::singleton_mutex);
-		ERR_FAIL_NULL_V(SceneShaderForwardClustered::singleton, RID());
-		const int group_idx = SceneShaderForwardClustered::singleton->native_recipe_shader_group;
-		const int variant_idx = SceneShaderForwardClustered::singleton->native_recipe_shader_variant;
-		ERR_FAIL_COND_V(group_idx < 0 || variant_idx < 0, RID());
-		SceneShaderForwardClustered::singleton->shader.version_enable_group(version, group_idx);
-		return SceneShaderForwardClustered::singleton->shader.version_get_shader(version, variant_idx);
+		SceneShaderForwardClustered *s = nullptr;
+		int group_idx = -1;
+		int variant_idx = -1;
+		{
+			MutexLock lock(SceneShaderForwardClustered::singleton_mutex);
+			s = SceneShaderForwardClustered::singleton;
+			ERR_FAIL_NULL_V(s, RID());
+			group_idx = s->native_recipe_shader_group;
+			variant_idx = s->native_recipe_shader_variant;
+			ERR_FAIL_COND_V(group_idx < 0 || variant_idx < 0, RID());
+		}
+		// Never hold singleton_mutex across ShaderRD::version_get_shader(), which waits on WorkerThreadPool.
+		s->shader.version_enable_group(version, group_idx);
+		return s->shader.version_get_shader(version, variant_idx);
 	}
 	return RID();
 }
