@@ -2455,15 +2455,7 @@ RDD::TextureID RenderingDeviceDriverVulkan::texture_create(const TextureFormat &
 	// Lazy allocations imply DEDICATED_MEMORY_BIT and cannot use our small pools.
 	if (alloc_create_info.usage != VMA_MEMORY_USAGE_GPU_LAZILY_ALLOCATED) {
 		alloc_create_info.preferredFlags = (p_format.usage_bits & TEXTURE_USAGE_CPU_READ_BIT) ? VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT : VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT;
-		// On Adreno 730 (0615.95), suballocated RGBA16F sky filter images
-		// can return NaNs after a recapture even when mip zero is finite.
-		// Keep the multi-level color/storage images in their own allocations.
-		const VkImageUsageFlags filter_usage = VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT;
-		if (create_info.format == VK_FORMAT_R16G16B16A16_SFLOAT && create_info.mipLevels > 1 && (create_info.usage & filter_usage) == filter_usage &&
-				physical_device_properties.vendorID == RenderingContextDriver::Vendor::VENDOR_QUALCOMM &&
-				strcmp(physical_device_properties.deviceName, "Adreno (TM) 730") == 0) {
-			alloc_create_info.flags |= VMA_ALLOCATION_CREATE_DEDICATED_MEMORY_BIT;
-		} else if (image_size <= SMALL_ALLOCATION_MAX_SIZE) {
+		if (image_size <= SMALL_ALLOCATION_MAX_SIZE) {
 			uint32_t mem_type_index = 0;
 			if (vmaFindMemoryTypeIndexForImageInfo(allocator, &create_info, &alloc_create_info, &mem_type_index) == VK_SUCCESS) {
 				alloc_create_info.pool = _find_or_create_small_allocs_pool(mem_type_index);
