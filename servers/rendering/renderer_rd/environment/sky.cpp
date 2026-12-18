@@ -334,15 +334,6 @@ void SkyRD::ReflectionData::clear_reflection_data() {
 	coefficient_buffer = RID();
 }
 
-// On Adreno 730 (0615.95) the captured RGBA16F base level stays valid,
-// but subsequent sky filter levels can contain NaNs. Isolate compute
-// writes from the color attachment's mip views during managed captures.
-static bool sky_needs_separate_filter_target() {
-	RD *rd = RD::get_singleton();
-	return rd->get_device_api_name() == "Vulkan" && rd->get_device_vendor_name() == "Qualcomm" &&
-			rd->get_device_name() == "Adreno (TM) 730";
-}
-
 void SkyRD::ReflectionData::update_reflection_data(int p_size, int p_mipmaps, bool p_use_array, RID p_base_cube, int p_base_layer, bool p_low_quality, int p_roughness_layers, RD::DataFormat p_texture_format, float p_border_size) {
 	//recreate radiance and all data
 
@@ -411,10 +402,6 @@ void SkyRD::ReflectionData::update_reflection_data(int p_size, int p_mipmaps, bo
 	tf.usage_bits = RD::TEXTURE_USAGE_SAMPLING_BIT | RD::TEXTURE_USAGE_COLOR_ATTACHMENT_BIT;
 	if (!use_raster_effect) {
 		tf.usage_bits |= RD::TEXTURE_USAGE_STORAGE_BIT;
-		if (!p_use_array && sky_needs_separate_filter_target() &&
-				(RD::get_singleton()->texture_get_format(p_base_cube).usage_bits & RD::TEXTURE_USAGE_CAN_COPY_TO_BIT)) {
-			tf.usage_bits |= RD::TEXTURE_USAGE_CAN_COPY_TO_BIT;
-		}
 	}
 
 	downsampled_radiance_octmap = RD::get_singleton()->texture_create(tf, RD::TextureView());
@@ -2145,7 +2132,7 @@ void SkyRD::_allocate_capture_radiance(Sky *sky) {
 		tf.height = h;
 		tf.usage_bits = RD::TEXTURE_USAGE_COLOR_ATTACHMENT_BIT | RD::TEXTURE_USAGE_SAMPLING_BIT;
 		if (!use_raster_effect) {
-			tf.usage_bits |= sky_needs_separate_filter_target() ? RD::TEXTURE_USAGE_CAN_COPY_TO_BIT : RD::TEXTURE_USAGE_STORAGE_BIT;
+			tf.usage_bits |= RD::TEXTURE_USAGE_STORAGE_BIT;
 		}
 
 #ifdef DEBUG_ENABLED
@@ -2190,45 +2177,6 @@ void SkyRD::sky_cancel_capture(RID p_sky) {
 	_release_capture_work(sky);
 	sky->pending_input = CaptureInput();
 	sky->capture_error = "cancelled";
-}
-
-static bool sky_filter_separate_target(SkyRD::Sky *p_work, int p_level, uint32_t p_samples) {
-	RD *rd = RD::get_singleton();
-	RendererRD::CopyEffects *effects = RendererRD::CopyEffects::get_singleton();
-	const SkyRD::ReflectionData &reflection = p_work->reflection;
-	const auto &mips = reflection.layers[0].mipmaps;
-	const auto &downsample = reflection.downsampled_layer.mipmaps;
-	RD::TextureFormat tf;
-	tf.format = RD::DATA_FORMAT_R16G16B16A16_SFLOAT;
-	tf.width = mips[p_level].size.x;
-	tf.height = mips[p_level].size.y;
-	tf.usage_bits = RD::TEXTURE_USAGE_STORAGE_BIT | RD::TEXTURE_USAGE_CAN_COPY_FROM_BIT;
-	RID target = rd->texture_create(tf, RD::TextureView());
-	if (target.is_null()) {
-		return false;
-	}
-
-	bool ok = true;
-	// The first roughness level is the size of the largest downsample.
-	// Reuse its target, copying only the region written by each dispatch.
-	if (p_level == 1) {
-		RID src = reflection.radiance_base_octmap;
-		for (uint32_t i = 0; i < downsample.size(); i++) {
-			const Size2i size = downsample[i].size;
-			effects->octmap_downsample(src, target, size, reflection.uv_border_size);
-			if (rd->texture_copy(target, reflection.downsampled_radiance_octmap, Vector3(), Vector3(), Vector3(size.x, size.y, 1), 0, i, 0, 0) != OK) {
-				ok = false;
-				break;
-			}
-			src = downsample[i].view;
-		}
-	}
-	if (ok) {
-		effects->octmap_roughness(reflection.downsampled_radiance_octmap, target, p_samples, float(p_level) / (mips.size() - 1.0), downsample[0].size.x, tf.width, reflection.uv_border_size);
-		ok = rd->texture_copy(target, p_work->radiance, Vector3(), Vector3(), Vector3(tf.width, tf.height, 1), 0, p_level, 0, 0) == OK;
-	}
-	rd->free_rid(target);
-	return ok;
 }
 
 bool SkyRD::_capture_step(Sky *sky) {
@@ -2298,15 +2246,7 @@ bool SkyRD::_capture_step(Sky *sky) {
 	}
 	const int max_layer = sky_use_octmap_array ? work->reflection.layers.size() : work->reflection.layers[0].mipmaps.size();
 	if (sky->capture_filter < max_layer) {
-		if (!sky_use_octmap_array && sky_needs_separate_filter_target() &&
-				(RD::get_singleton()->texture_get_format(work->radiance).usage_bits & RD::TEXTURE_USAGE_CAN_COPY_TO_BIT)) {
-			if (!sky_filter_separate_target(work, sky->capture_filter, sky_ggx_samples_quality)) {
-				sky->capture_error = "capture_filter_failed";
-				return false;
-			}
-		} else {
-			work->reflection.create_reflection_importance_sample(sky_use_octmap_array, sky->capture_filter, sky_ggx_samples_quality);
-		}
+		work->reflection.create_reflection_importance_sample(sky_use_octmap_array, sky->capture_filter, sky_ggx_samples_quality);
 		if (sky_use_octmap_array) {
 			work->reflection.update_reflection_mipmaps(sky->capture_filter, sky->capture_filter + 1);
 		}
