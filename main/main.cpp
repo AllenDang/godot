@@ -371,8 +371,9 @@ static String resolve_ange_spirv_opt_bin() {
 	return String();
 }
 
-static void ange_optimize_spirv_binary(const String &p_spirv_opt_bin, const String &p_tmp_prefix, Vector<uint8_t> &r_spv) {
-	if (p_spirv_opt_bin.is_empty() || r_spv.size() < 32768 || (r_spv.size() % 4) != 0) {
+static void ange_optimize_spirv_binary(const String &p_spirv_opt_bin, const String &p_tmp_prefix, Vector<uint8_t> &r_spv, bool p_is_mobile_target = false) {
+	const int min_opt_bytes = p_is_mobile_target ? 2048 : 32768;
+	if (p_spirv_opt_bin.is_empty() || r_spv.size() < min_opt_bytes || (r_spv.size() % 4) != 0) {
 		return;
 	}
 	const uint32_t word_count = static_cast<uint32_t>(r_spv.size() / 4);
@@ -457,6 +458,7 @@ static void ange_optimize_spirv_binary(const String &p_spirv_opt_bin, const Stri
 	// while shrinking ANGE compute shaders 3x-5x and cutting OpLoads 50x-185x.
 	List<String> opt_args;
 	opt_args.push_back("--preserve-bindings");
+	opt_args.push_back("--preserve-interface");
 	opt_args.push_back("--preserve-spec-constants");
 	opt_args.push_back("--strip-debug");
 	const String spirv_opt_mode = OS::get_singleton()->get_environment("ANGE_SPIRV_OPT");
@@ -465,6 +467,10 @@ static void ange_optimize_spirv_binary(const String &p_spirv_opt_bin, const Stri
 		opt_args.push_back("--eliminate-dead-branches");
 		opt_args.push_back("--scalar-replacement=0");
 		opt_args.push_back("--convert-local-access-chains");
+		if (spirv_opt_mode == "aggressive") {
+			opt_args.push_back("--ssa-rewrite");
+			opt_args.push_back("--ccp");
+		}
 		opt_args.push_back("--eliminate-local-single-block");
 		opt_args.push_back("--eliminate-local-single-store");
 		opt_args.push_back("--eliminate-dead-code-aggressive");
@@ -474,24 +480,24 @@ static void ange_optimize_spirv_binary(const String &p_spirv_opt_bin, const Stri
 		opt_args.push_back("--eliminate-dead-functions");
 		opt_args.push_back("--eliminate-dead-const");
 	}
-	if (spirv_opt_mode == "aggressive") {
-		opt_args.push_back("--ssa-rewrite");
-		opt_args.push_back("--ccp");
-	}
 	opt_args.push_back(in_tmp);
 	opt_args.push_back("-o");
 	opt_args.push_back(out_tmp);
 	int opt_exit = -1;
 	if (OS::get_singleton()->execute(p_spirv_opt_bin, opt_args, nullptr, &opt_exit) == OK && opt_exit == 0) {
 		Vector<uint8_t> opt_spv = FileAccess::get_file_as_bytes(out_tmp);
-		if (spirv_opt_mode == "aggressive" && opt_spv.size() >= 100 * 1024) {
+		const int min_inline_bytes = p_is_mobile_target ? 2048 : (100 * 1024);
+		if ((p_is_mobile_target || spirv_opt_mode == "aggressive") && spirv_opt_mode != "strip_only" && opt_spv.size() >= min_inline_bytes) {
 			const String inl_tmp = p_tmp_prefix + ".inl.spv";
 			List<String> inl_args;
 			inl_args.push_back("--preserve-bindings");
+			inl_args.push_back("--preserve-interface");
 			inl_args.push_back("--preserve-spec-constants");
 			inl_args.push_back("--inline-entry-points-exhaustive");
+			inl_args.push_back("--cfg-cleanup");
 			inl_args.push_back("--scalar-replacement=0");
 			inl_args.push_back("--convert-local-access-chains");
+			inl_args.push_back("--combine-access-chains");
 			inl_args.push_back("--eliminate-local-single-block");
 			inl_args.push_back("--eliminate-local-single-store");
 			inl_args.push_back("--eliminate-dead-code-aggressive");
@@ -2686,9 +2692,9 @@ Error Main::setup(const char *execpath, int argc, char *argv[], bool p_second_ph
 					failed_count.fetch_add(1u, std::memory_order_relaxed);
 					continue;
 				}
-				if (!metal_spirv_opt_bin.is_empty()) {
+				if (!metal_spirv_opt_bin.is_empty() && (aot_ios || !OS::get_singleton()->get_environment("ANGE_SPIRV_OPT").is_empty())) {
 					const String base_tmp = (!job.spv_out_path.is_empty() ? job.spv_out_path : job.out_path) + ".opt";
-					ange_optimize_spirv_binary(metal_spirv_opt_bin, base_tmp, spv);
+					ange_optimize_spirv_binary(metal_spirv_opt_bin, base_tmp, spv, aot_ios);
 				}
 				if (!job.spv_out_path.is_empty()) {
 					String spv_parent = job.spv_out_path.get_base_dir();
@@ -2829,7 +2835,7 @@ Error Main::setup(const char *execpath, int argc, char *argv[], bool p_second_ph
 			}
 			if (!spirv_opt_bin.is_empty()) {
 				const String base_tmp = (!job.spv_out_path.is_empty() ? job.spv_out_path : job.out_path) + ".opt";
-				ange_optimize_spirv_binary(spirv_opt_bin, base_tmp, spv);
+				ange_optimize_spirv_binary(spirv_opt_bin, base_tmp, spv, true);
 			}
 			if (!job.spv_out_path.is_empty()) {
 				String spv_parent = job.spv_out_path.get_base_dir();
