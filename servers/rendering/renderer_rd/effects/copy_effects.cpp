@@ -49,6 +49,14 @@ CopyEffects::CopyEffects(BitField<RasterEffects> p_raster_effects) {
 	singleton = this;
 	raster_effects = p_raster_effects;
 
+	// On Adreno 730 (0615.95) a compute dispatch can see stale push constants
+	// during sky recapture. The wrong border and size produce NaNs in the
+	// filtered radiance used by both ambient lighting and fog.
+	RD *rd = RD::get_singleton();
+	use_octmap_ubo = rd->get_device_api_name() == "Vulkan" && rd->get_device_vendor_name() == "Qualcomm" &&
+			rd->get_device_name() == "Adreno (TM) 730";
+	const String octmap_defines = use_octmap_ubo ? "\n#define OCTMAP_PARAMS_UBO\n" : "";
+
 	if (raster_effects.has_flag(RASTER_EFFECT_GAUSSIAN_BLUR)) {
 		// init blur shader (on compute use copy shader)
 
@@ -199,7 +207,7 @@ CopyEffects::CopyEffects(BitField<RasterEffects> p_raster_effects) {
 				downsampler_modes.push_back(mode);
 			}
 
-			octmap_downsampler.compute_shader.initialize(downsampler_modes);
+			octmap_downsampler.compute_shader.initialize(downsampler_modes, octmap_defines);
 			octmap_downsampler.shader_version = octmap_downsampler.compute_shader.version_create();
 			for (int i = 0; i < DOWNSAMPLER_MODE_COMPUTE_MAX; i++) {
 				octmap_downsampler.compute_pipelines[i].create_compute_pipeline(octmap_downsampler.compute_shader.version_get_shader(octmap_downsampler.shader_version, i));
@@ -301,7 +309,7 @@ CopyEffects::CopyEffects(BitField<RasterEffects> p_raster_effects) {
 			cubemap_roughness_modes.push_back("\n#define OCTMAP_FORMAT rgba16f\n");
 			cubemap_roughness_modes.push_back("\n#define OCTMAP_FORMAT rgb10_a2\n");
 
-			roughness.compute_shader.initialize(cubemap_roughness_modes);
+			roughness.compute_shader.initialize(cubemap_roughness_modes, octmap_defines);
 
 			roughness.shader_version = roughness.compute_shader.version_create();
 
@@ -1310,11 +1318,39 @@ void CopyEffects::copy_cubemap_to_octmap(RID p_source_rd_texture, RID p_dst_fram
 	RD::get_singleton()->draw_list_end();
 }
 
+template <typename Params>
+static void dispatch_octmap_filter(RID p_shader, RID p_pipeline, const RD::Uniform &p_source, const RD::Uniform &p_dest, const Params &p_params, const Size2i &p_size, bool p_use_ubo) {
+	UniformSetCacheRD *cache = UniformSetCacheRD::get_singleton();
+	ERR_FAIL_NULL(cache);
+
+	RD *rd = RD::get_singleton();
+	RID params_buffer;
+	if (p_use_ubo) {
+		// Each mip dispatch needs its own immutable parameters until the GPU is done.
+		params_buffer = rd->uniform_buffer_create(sizeof(Params), Span<uint8_t>(reinterpret_cast<const uint8_t *>(&p_params), sizeof(Params)));
+		ERR_FAIL_COND(params_buffer.is_null());
+	}
+
+	RD::ComputeListID list = rd->compute_list_begin();
+	rd->compute_list_bind_compute_pipeline(list, p_pipeline);
+	rd->compute_list_bind_uniform_set(list, cache->get_cache(p_shader, 0, p_source), 0);
+	rd->compute_list_bind_uniform_set(list, cache->get_cache(p_shader, 1, p_dest), 1);
+	if (p_use_ubo) {
+		RD::Uniform params_uniform(RD::UNIFORM_TYPE_UNIFORM_BUFFER, 0, Vector<RID>({ params_buffer }));
+		rd->compute_list_bind_uniform_set(list, cache->get_cache(p_shader, 2, params_uniform), 2);
+	} else {
+		rd->compute_list_set_push_constant(list, &p_params, sizeof(Params));
+	}
+	rd->compute_list_dispatch(list, Math::division_round_up(p_size.x, 8), Math::division_round_up(p_size.y, 8), 1);
+	rd->compute_list_end();
+	if (params_buffer.is_valid()) {
+		rd->free_rid(params_buffer);
+	}
+}
+
 void CopyEffects::octmap_downsample(RID p_source_octmap, RID p_dest_octmap, const Size2i &p_size, float p_border_size) {
 	ERR_FAIL_COND_MSG(raster_effects.has_flag(RASTER_EFFECT_OCTMAP), "Can't use compute based octmap downsample.");
 
-	UniformSetCacheRD *uniform_set_cache = UniformSetCacheRD::get_singleton();
-	ERR_FAIL_NULL(uniform_set_cache);
 	MaterialStorage *material_storage = MaterialStorage::get_singleton();
 	ERR_FAIL_NULL(material_storage);
 
@@ -1345,19 +1381,7 @@ void CopyEffects::octmap_downsample(RID p_source_octmap, RID p_dest_octmap, cons
 	RID shader = octmap_downsampler.compute_shader.version_get_shader(octmap_downsampler.shader_version, mode);
 	ERR_FAIL_COND(shader.is_null());
 
-	RD::ComputeListID compute_list = RD::get_singleton()->compute_list_begin();
-	RD::get_singleton()->compute_list_bind_compute_pipeline(compute_list, octmap_downsampler.compute_pipelines[mode].get_rid());
-	RD::get_singleton()->compute_list_bind_uniform_set(compute_list, uniform_set_cache->get_cache(shader, 0, u_source_octmap), 0);
-	RD::get_singleton()->compute_list_bind_uniform_set(compute_list, uniform_set_cache->get_cache(shader, 1, u_dest_octmap), 1);
-
-	int x_groups = Math::division_round_up(p_size.x, 8);
-	int y_groups = Math::division_round_up(p_size.y, 8);
-
-	RD::get_singleton()->compute_list_set_push_constant(compute_list, &octmap_downsampler.push_constant, sizeof(OctmapDownsamplerPushConstant));
-
-	RD::get_singleton()->compute_list_dispatch(compute_list, x_groups, y_groups, 1);
-
-	RD::get_singleton()->compute_list_end();
+	dispatch_octmap_filter(shader, octmap_downsampler.compute_pipelines[mode].get_rid(), u_source_octmap, u_dest_octmap, octmap_downsampler.push_constant, p_size, use_octmap_ubo);
 }
 
 void CopyEffects::octmap_downsample_raster(RID p_source_octmap, RID p_dest_framebuffer, const Size2i &p_size, float p_border_size) {
@@ -1513,8 +1537,6 @@ void CopyEffects::octmap_filter_raster(RID p_source_octmap, RID p_dest_framebuff
 void CopyEffects::octmap_roughness(RID p_source_rd_texture, RID p_dest_texture, uint32_t p_sample_count, float p_roughness, uint32_t p_source_size, uint32_t p_dest_size, float p_border_size) {
 	ERR_FAIL_COND_MSG(raster_effects.has_flag(RASTER_EFFECT_OCTMAP), "Can't use compute based octmap roughness.");
 
-	UniformSetCacheRD *uniform_set_cache = UniformSetCacheRD::get_singleton();
-	ERR_FAIL_NULL(uniform_set_cache);
 	MaterialStorage *material_storage = MaterialStorage::get_singleton();
 	ERR_FAIL_NULL(material_storage);
 
@@ -1552,20 +1574,7 @@ void CopyEffects::octmap_roughness(RID p_source_rd_texture, RID p_dest_texture, 
 	RID shader = roughness.compute_shader.version_get_shader(roughness.shader_version, mode);
 	ERR_FAIL_COND(shader.is_null());
 
-	RD::ComputeListID compute_list = RD::get_singleton()->compute_list_begin();
-	RD::get_singleton()->compute_list_bind_compute_pipeline(compute_list, roughness.compute_pipelines[mode].get_rid());
-
-	RD::get_singleton()->compute_list_bind_uniform_set(compute_list, uniform_set_cache->get_cache(shader, 0, u_source_rd_texture), 0);
-	RD::get_singleton()->compute_list_bind_uniform_set(compute_list, uniform_set_cache->get_cache(shader, 1, u_dest_texture), 1);
-
-	RD::get_singleton()->compute_list_set_push_constant(compute_list, &roughness.push_constant, sizeof(OctmapRoughnessPushConstant));
-
-	int x_groups = (p_dest_size + 7) / 8;
-	int y_groups = x_groups;
-
-	RD::get_singleton()->compute_list_dispatch(compute_list, x_groups, y_groups, 1);
-
-	RD::get_singleton()->compute_list_end();
+	dispatch_octmap_filter(shader, roughness.compute_pipelines[mode].get_rid(), u_source_rd_texture, u_dest_texture, roughness.push_constant, Size2i(p_dest_size, p_dest_size), use_octmap_ubo);
 }
 
 void CopyEffects::octmap_roughness_raster(RID p_source_rd_texture, RID p_dest_framebuffer, uint32_t p_sample_count, float p_roughness, uint32_t p_source_size, uint32_t p_dest_size, float p_border_size) {

@@ -57,6 +57,7 @@ public:
 
 private:
 	BitField<RasterEffects> raster_effects;
+	bool use_octmap_ubo = false;
 
 	// Blur raster shader
 
@@ -271,7 +272,7 @@ private:
 	};
 
 	struct OctmapDownsampler {
-		OctmapDownsamplerPushConstant push_constant;
+		OctmapDownsamplerPushConstant push_constant = {};
 		OctmapDownsamplerShaderRD compute_shader;
 		OctmapDownsamplerRasterShaderRD raster_shader;
 		RID shader_version;
