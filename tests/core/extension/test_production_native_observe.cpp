@@ -356,6 +356,7 @@ struct Access {
 					return coalesce_compute_passes;
 				case API_TRAIT_BUFFER_CLEARS_WITH_COPY_ENGINE:
 				case API_TRAIT_BUFFERS_REQUIRE_TRANSITIONS:
+				case API_TRAIT_LEVEL_FENCE_SYNCHRONIZATION:
 					return 0;
 				case API_TRAIT_SHADER_CHANGE_INVALIDATION:
 					return SHADER_CHANGE_INVALIDATION_ALL_BOUND_UNIFORM_SETS;
@@ -1230,7 +1231,7 @@ struct Access {
 				true; // Fixture teardown only, never progress.
 	}
 	static void graph_initialize(Enrollment &e) {
-		e.rd.draw_graph.initialize(&e.driver, [](RenderingDeviceDriver *, VectorView<RenderingDeviceDriver::AttachmentLoadOp>, VectorView<RenderingDeviceDriver::AttachmentStoreOp>, void *) { return RenderingDeviceDriver::RenderPassID(); }, 1, RDD::CommandQueueFamilyID(1), 0);
+		e.rd.draw_graph.initialize(&e.driver, [](RenderingDeviceDriver *, VectorView<RenderingDeviceDriver::AttachmentLoadOp>, VectorView<RenderingDeviceDriver::AttachmentStoreOp>, VectorView<RenderingDeviceDriver::AttachmentLoadOp>, VectorView<RenderingDeviceDriver::AttachmentStoreOp>, void *) { return RenderingDeviceDriver::RenderPassID(); }, 1, RDD::CommandQueueFamilyID(1), 0);
 		e.rd.draw_graph.begin();
 		e.rd.frames[0].qualification_epoch = 1;
 		e.rd.frames[0].fence = RDD::FenceID(93);
@@ -2354,7 +2355,7 @@ struct Access {
 	static void checked_dispatch_primitive() {
 		using namespace GDExtensionDeviceExit;
 		Enrollment e;
-		e.rd.draw_graph.initialize(&e.driver, [](RenderingDeviceDriver *, VectorView<RenderingDeviceDriver::AttachmentLoadOp>, VectorView<RenderingDeviceDriver::AttachmentStoreOp>, void *) { return RenderingDeviceDriver::RenderPassID(); }, 1, RDD::CommandQueueFamilyID(1), 0);
+		e.rd.draw_graph.initialize(&e.driver, [](RenderingDeviceDriver *, VectorView<RenderingDeviceDriver::AttachmentLoadOp>, VectorView<RenderingDeviceDriver::AttachmentStoreOp>, VectorView<RenderingDeviceDriver::AttachmentLoadOp>, VectorView<RenderingDeviceDriver::AttachmentStoreOp>, void *) { return RenderingDeviceDriver::RenderPassID(); }, 1, RDD::CommandQueueFamilyID(1), 0);
 		e.rd.draw_graph.begin();
 		// The same ordinary RD shader/pipeline construction used by RecordSource.
 		// No unit import, runtime scope/window or production handler grant is implied.
@@ -9250,7 +9251,7 @@ struct Access {
 		} drv;
 
 		RenderingDeviceGraph graph;
-		graph.initialize(&drv, [](RDD *, VectorView<RDD::AttachmentLoadOp>, VectorView<RDD::AttachmentStoreOp>, void *) { return RDD::RenderPassID(); }, 1, RDD::CommandQueueFamilyID(1), 0);
+		graph.initialize(&drv, [](RDD *, VectorView<RDD::AttachmentLoadOp>, VectorView<RDD::AttachmentStoreOp>, VectorView<RDD::AttachmentLoadOp>, VectorView<RDD::AttachmentStoreOp>, void *) { return RDD::RenderPassID(); }, 1, RDD::CommandQueueFamilyID(1), 0);
 		RenderingDeviceGraph::ResourceTracker b0, b1, b2, b3;
 		b0.buffer_driver_id = RDD::BufferID(1);
 		b1.buffer_driver_id = RDD::BufferID(2);

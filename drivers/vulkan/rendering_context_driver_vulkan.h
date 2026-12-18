@@ -106,6 +106,7 @@ private:
 	TightLocalVector<DeviceQueueFamilies> device_queue_families;
 	VkDebugUtilsMessengerEXT debug_messenger = VK_NULL_HANDLE;
 	VkDebugReportCallbackEXT debug_report = VK_NULL_HANDLE;
+	bool debug_utils_enabled = false;
 	Functions functions;
 
 	Error _initialize_vulkan_version();

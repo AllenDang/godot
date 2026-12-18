@@ -52,7 +52,7 @@ public:
 		TransferTestDriverBase driver;
 		device.driver = &driver;
 		device.render_thread_id = Thread::get_caller_id();
-		device.draw_graph.initialize(&driver, [](RenderingDeviceDriver *, VectorView<RDD::AttachmentLoadOp>, VectorView<RDD::AttachmentStoreOp>, void *) { return RDD::RenderPassID(); }, 1, RDD::CommandQueueFamilyID(1), 0);
+		device.draw_graph.initialize(&driver, [](RenderingDeviceDriver *, VectorView<RDD::AttachmentLoadOp>, VectorView<RDD::AttachmentStoreOp>, VectorView<RDD::AttachmentLoadOp>, VectorView<RDD::AttachmentStoreOp>, void *) { return RDD::RenderPassID(); }, 1, RDD::CommandQueueFamilyID(1), 0);
 		device.draw_graph.begin(false);
 		// Minimal original RD owners, not a new production injection endpoint.
 		RDG::ResourceTracker tracker;
@@ -1345,7 +1345,7 @@ public:
 		device.frames.resize(2);
 		device.frames_drawn = 10;
 		device.frames[0].qualification_epoch = 1;
-		device.draw_graph.initialize(&driver, [](RenderingDeviceDriver *, VectorView<RenderingDeviceDriver::AttachmentLoadOp>, VectorView<RenderingDeviceDriver::AttachmentStoreOp>, void *) { return RenderingDeviceDriver::RenderPassID(); }, 2, RenderingDeviceDriver::CommandQueueFamilyID(1), 0);
+		device.draw_graph.initialize(&driver, [](RenderingDeviceDriver *, VectorView<RenderingDeviceDriver::AttachmentLoadOp>, VectorView<RenderingDeviceDriver::AttachmentStoreOp>, VectorView<RenderingDeviceDriver::AttachmentLoadOp>, VectorView<RenderingDeviceDriver::AttachmentStoreOp>, void *) { return RenderingDeviceDriver::RenderPassID(); }, 2, RenderingDeviceDriver::CommandQueueFamilyID(1), 0);
 		device.draw_graph.begin();
 		auto &staging = device.download_staging_buffers;
 		staging.blocks.resize(1);
@@ -1596,7 +1596,7 @@ public:
 		device.driver = &driver;
 		device.frames.resize(1);
 		device.frames[0].qualification_epoch = 1;
-		device.draw_graph.initialize(&driver, [](RenderingDeviceDriver *, VectorView<RenderingDeviceDriver::AttachmentLoadOp>, VectorView<RenderingDeviceDriver::AttachmentStoreOp>, void *) { return RenderingDeviceDriver::RenderPassID(); }, 1, RenderingDeviceDriver::CommandQueueFamilyID(1), 0);
+		device.draw_graph.initialize(&driver, [](RenderingDeviceDriver *, VectorView<RenderingDeviceDriver::AttachmentLoadOp>, VectorView<RenderingDeviceDriver::AttachmentStoreOp>, VectorView<RenderingDeviceDriver::AttachmentLoadOp>, VectorView<RenderingDeviceDriver::AttachmentStoreOp>, void *) { return RenderingDeviceDriver::RenderPassID(); }, 1, RenderingDeviceDriver::CommandQueueFamilyID(1), 0);
 		device.draw_graph.begin();
 		RenderingDeviceGraph::ResourceTracker destination;
 		destination.buffer_driver_id = RenderingDeviceDriver::BufferID(72);

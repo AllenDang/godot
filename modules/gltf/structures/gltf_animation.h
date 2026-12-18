@@ -51,6 +51,11 @@ public:
 		Interpolation interpolation = INTERP_LINEAR;
 		Vector<double> times;
 		Vector<T> values;
+		// Zero-copy tight float32 BufferView spans for direct parallel animation evaluation.
+		const float *raw_times_f32 = nullptr;
+		const T *raw_values_ptr = nullptr;
+		int32_t raw_times_count = 0;
+		int32_t raw_values_count = 0;
 	};
 
 	struct NodeTrack {
@@ -60,10 +65,19 @@ public:
 		Vector<Channel<real_t>> weight_tracks;
 	};
 
+	struct ACLData {
+		PackedByteArray bytes;
+		float sample_rate = 0.0f;
+		float duration = 0.0f;
+		Vector<int> node_indices;
+		Vector<uint8_t> channel_masks;
+	};
+
 	String original_name;
 	bool loop = false;
 	HashMap<int, NodeTrack> node_tracks;
 	HashMap<String, Channel<Variant>> pointer_tracks;
+	ACLData acl_data;
 	Dictionary additional_data;
 
 public:

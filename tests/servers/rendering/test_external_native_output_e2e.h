@@ -345,7 +345,7 @@ static void run_wave_g_native_output_cpu() {
 						+[](void *, GDExtensionProductionAttachmentRefV1) {},
 						false, false, false, false, &pool, nullptr, true) == OK);
 		REQUIRE(ports.qual_open(&Enrollment::ABI, fixture.ready, fixture.context, fixture.session, { fixture.instance, fixture.holder.handle_serial }, &fixture.qualification).native_error == OK);
-		fixture.rd.draw_graph.initialize(&fixture.driver, [](RenderingDeviceDriver *, VectorView<RenderingDeviceDriver::AttachmentLoadOp>, VectorView<RenderingDeviceDriver::AttachmentStoreOp>, void *) { return RenderingDeviceDriver::RenderPassID(); }, 1, RDD::CommandQueueFamilyID(1), 0);
+		fixture.rd.draw_graph.initialize(&fixture.driver, [](RenderingDeviceDriver *, VectorView<RenderingDeviceDriver::AttachmentLoadOp>, VectorView<RenderingDeviceDriver::AttachmentStoreOp>, VectorView<RenderingDeviceDriver::AttachmentLoadOp>, VectorView<RenderingDeviceDriver::AttachmentStoreOp>, void *) { return RenderingDeviceDriver::RenderPassID(); }, 1, RDD::CommandQueueFamilyID(1), 0);
 		fixture.rd.draw_graph.begin();
 		fixture.rd.upload_staging_buffers.block_size = 4096;
 		fixture.rd.download_staging_buffers.block_size = 4096;

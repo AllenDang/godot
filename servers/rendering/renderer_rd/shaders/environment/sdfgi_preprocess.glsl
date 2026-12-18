@@ -1052,7 +1052,11 @@ void main() {
 	uint write_index = store_from_index + read_index;
 
 	if (read_index < store_position_count) {
-		dst_process_voxels.data[write_index] = store_positions[read_index];
+		// Keep the shared-to-std430 transfer scalar on mobile SPIR-V compilers.
+		dst_process_voxels.data[write_index].position = store_positions[read_index].position;
+		dst_process_voxels.data[write_index].albedo = store_positions[read_index].albedo;
+		dst_process_voxels.data[write_index].light = store_positions[read_index].light;
+		dst_process_voxels.data[write_index].light_aniso = store_positions[read_index].light_aniso;
 	}
 
 	if (pos == ivec3(0)) {

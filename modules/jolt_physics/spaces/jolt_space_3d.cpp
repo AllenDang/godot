@@ -36,6 +36,7 @@
 #include "../misc/jolt_stream_wrappers.h"
 #include "../objects/jolt_area_3d.h"
 #include "../objects/jolt_body_3d.h"
+#include "../objects/jolt_soft_body_3d.h"
 #include "../shapes/jolt_shape_3d.h"
 #include "jolt_body_activation_listener_3d.h"
 #include "jolt_contact_listener_3d.h"
@@ -84,6 +85,9 @@ void JoltSpace3D::_pre_step(float p_step) {
 		object->pre_step(p_step);
 	}
 
+#ifdef TESTS_ENABLED
+	walking_soft_bodies_for_tests = true;
+#endif
 	const JPH::BodyID *active_soft_bodies = physics_system->GetActiveBodiesUnsafe(JPH::EBodyType::SoftBody);
 	const JPH::uint32 active_soft_body_count = physics_system->GetNumActiveBodies(JPH::EBodyType::SoftBody);
 
@@ -93,6 +97,9 @@ void JoltSpace3D::_pre_step(float p_step) {
 		object->pre_step(p_step);
 	}
 
+#ifdef TESTS_ENABLED
+	walking_soft_bodies_for_tests = false;
+#endif
 	physics_system->SetBodyActivationListener(body_activation_listener);
 }
 
@@ -141,11 +148,8 @@ JoltSpace3D::JoltSpace3D(JPH::JobSystem *p_job_system, JPH::TempAllocator *p_tem
 
 	physics_system->SetSimCollideBodyVsBody([](const JPH::Body &p_body1, const JPH::Body &p_body2, JPH::Mat44Arg p_transform_com1, JPH::Mat44Arg p_transform_com2, JPH::CollideShapeSettings &p_collide_shape_settings, JPH::CollideShapeCollector &p_collector, const JPH::ShapeFilter &p_shape_filter) {
 		if (p_body1.IsSensor() || p_body2.IsSensor()) {
-			JPH::CollideShapeSettings new_collide_shape_settings = p_collide_shape_settings;
-			// Since we're breaking the sensor down into leaf shapes we'll end up stripping away our `JoltCustomDoubleSidedShape` decorator shape and thus any back-face collision, so we simply force-enable it like this rather than going through the trouble of reapplying the decorator.
-			new_collide_shape_settings.mBackFaceMode = JPH::EBackFaceMode::CollideWithBackFaces;
 			JPH::SubShapeIDCreator part1, part2;
-			JPH::CollideShapeVsShapePerLeaf<JPH::AnyHitCollisionCollector<JPH::CollideShapeCollector>>(p_body1.GetShape(), p_body2.GetShape(), JPH::Vec3::sOne(), JPH::Vec3::sOne(), p_transform_com1, p_transform_com2, part1, part2, new_collide_shape_settings, p_collector, p_shape_filter);
+			JPH::CollideShapeVsShapePerLeaf<JPH::AnyHitCollisionCollector<JPH::CollideShapeCollector>>(p_body1.GetShape(), p_body2.GetShape(), JPH::Vec3::sOne(), JPH::Vec3::sOne(), p_transform_com1, p_transform_com2, part1, part2, p_collide_shape_settings, p_collector, p_shape_filter);
 		} else {
 			JPH::PhysicsSystem::sDefaultSimCollideBodyVsBody(p_body1, p_body2, p_transform_com1, p_transform_com2, p_collide_shape_settings, p_collector, p_shape_filter);
 		}
@@ -192,6 +196,19 @@ void JoltSpace3D::step(float p_step) {
 	last_step = p_step;
 
 	_pre_step(p_step);
+	// Destroy failed bodies after active-array traversal, before Update.
+	// No borrowed body pointer may survive this step.
+	for (JoltSoftBody3D *body : faulted_soft_bodies) {
+		body->remove_faulted_live_body();
+	}
+	faulted_soft_bodies.clear();
+#ifdef TESTS_ENABLED
+	const JPH::BodyID *solving = physics_system->GetActiveBodiesUnsafe(JPH::EBodyType::SoftBody);
+	const uint32_t solving_count = physics_system->GetNumActiveBodies(JPH::EBodyType::SoftBody);
+	for (uint32_t i = 0; i < solving_count; ++i) {
+		try_get_soft_body(solving[i])->record_solver_step_for_tests();
+	}
+#endif
 
 	const JPH::EPhysicsUpdateError update_error = physics_system->Update(p_step, 1, temp_allocator, job_system);
 
@@ -427,6 +444,15 @@ JPH::Body *JoltSpace3D::add_object(const JoltObject3D &p_object, const JPH::Soft
 }
 
 void JoltSpace3D::remove_object(const JPH::BodyID &p_jolt_id) {
+#ifdef TESTS_ENABLED
+	// Observe deletion directly: stale active-array slots can hide unsafe removal
+	// from healthy-neighbor output.
+	if (walking_soft_bodies_for_tests) {
+		if (JoltSoftBody3D *body = try_get_soft_body(p_jolt_id)) {
+			body->record_removal_during_traversal_for_tests();
+		}
+	}
+#endif
 	JPH::BodyInterface &body_iface = get_body_iface();
 
 	if (!pending_objects_sleeping.erase_unordered(p_jolt_id) && !pending_objects_awake.erase_unordered(p_jolt_id)) {

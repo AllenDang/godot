@@ -52,6 +52,7 @@ public:
 			USES_ARGUMENT_BUFFERS = 1 << 1,
 			NEEDS_DEBUG_LOGGING = 1 << 2,
 			HAS_MSL_FRAGMENT_COLOR_OUTPUT = 1 << 3,
+			USES_FRAMEBUFFER_FETCH = 1 << 4,
 
 			/// A special value indicating that the shader failed to compile, so the compiled library data is invalid and should be ignored.
 			INVALID_SHADER = 0xFFFFFFFF,
@@ -114,7 +115,7 @@ public:
 
 		/// Returns `true` if the compiled MSL fragment stage declares at least one active color output.
 		bool has_msl_fragment_color_output() const {
-			return flags & HAS_MSL_FRAGMENT_COLOR_OUTPUT;
+			return !is_invalid() && (flags & HAS_MSL_FRAGMENT_COLOR_OUTPUT);
 		}
 
 		void set_has_msl_fragment_color_output(bool p_value) {
@@ -125,8 +126,19 @@ public:
 			}
 		}
 
-		bool has_valid_profile() const;
+		bool uses_framebuffer_fetch() const {
+			return !is_invalid() && (flags & USES_FRAMEBUFFER_FETCH);
+		}
 
+		void set_uses_framebuffer_fetch(bool p_value) {
+			if (p_value) {
+				flags |= USES_FRAMEBUFFER_FETCH;
+			} else {
+				flags &= ~USES_FRAMEBUFFER_FETCH;
+			}
+		}
+
+		bool has_valid_profile() const;
 		bool is_invalid() const {
 			return flags == INVALID_SHADER;
 		}
@@ -219,7 +231,8 @@ public:
 	// including sets created with shaders which do not themselves use length().
 	// Version5 records HAS_MSL_FRAGMENT_COLOR_OUTPUT from compiled MSL fragment output analysis.
 	// Version6 invalidates pre-f0a1233a4 caches that stored stale fragment_output_mask under version 5.
-	static constexpr uint32_t FORMAT_VERSION = 6;
+	// Version7 moves USES_FRAMEBUFFER_FETCH to bit 1 << 4 so stale v3/v6 caches cannot misinterpret bit 1 << 3.
+	static constexpr uint32_t FORMAT_VERSION = 7;
 	static void append_compile_policy_arguments(List<String> &r_args, const StageData &p_stage);
 #ifdef TESTS_ENABLED
 	struct OfflineCompileTestResult {

@@ -37,7 +37,7 @@ TEST_FORCE_LINK(test_rendering_device_graph_handles)
 TEST_CASE("[R02][Graph] append returns distinct original graph handles") {
 	RenderingDeviceGraph graph;
 	TransferTestDriverBase driver;
-	graph.initialize(&driver, [](RenderingDeviceDriver *, VectorView<RenderingDeviceDriver::AttachmentLoadOp>, VectorView<RenderingDeviceDriver::AttachmentStoreOp>, void *) { return RenderingDeviceDriver::RenderPassID(); }, 1, RenderingDeviceDriver::CommandQueueFamilyID(1), 0);
+	graph.initialize(&driver, [](RenderingDeviceDriver *, VectorView<RenderingDeviceDriver::AttachmentLoadOp>, VectorView<RenderingDeviceDriver::AttachmentStoreOp>, VectorView<RenderingDeviceDriver::AttachmentLoadOp>, VectorView<RenderingDeviceDriver::AttachmentStoreOp>, void *) { return RenderingDeviceDriver::RenderPassID(); }, 1, RenderingDeviceDriver::CommandQueueFamilyID(1), 0);
 	graph.begin();
 	graph.add_compute_list_begin();
 	const auto first = graph.add_compute_list_dispatch(1, 2, 3);
@@ -55,7 +55,7 @@ TEST_CASE("[R02][Graph] append returns distinct original graph handles") {
 	CHECK(graph.contains_record(first));
 	CHECK(graph.contains_record(second));
 	RenderingDeviceGraph foreign;
-	foreign.initialize(&driver, [](RenderingDeviceDriver *, VectorView<RenderingDeviceDriver::AttachmentLoadOp>, VectorView<RenderingDeviceDriver::AttachmentStoreOp>, void *) { return RenderingDeviceDriver::RenderPassID(); }, 1, RenderingDeviceDriver::CommandQueueFamilyID(1), 0);
+	foreign.initialize(&driver, [](RenderingDeviceDriver *, VectorView<RenderingDeviceDriver::AttachmentLoadOp>, VectorView<RenderingDeviceDriver::AttachmentStoreOp>, VectorView<RenderingDeviceDriver::AttachmentLoadOp>, VectorView<RenderingDeviceDriver::AttachmentStoreOp>, void *) { return RenderingDeviceDriver::RenderPassID(); }, 1, RenderingDeviceDriver::CommandQueueFamilyID(1), 0);
 	foreign.begin();
 	foreign.add_compute_list_begin();
 	const auto foreign_record = foreign.add_compute_list_dispatch(1, 2, 3);
@@ -83,7 +83,7 @@ TEST_CASE("[R02][Graph] append returns distinct original graph handles") {
 TEST_CASE("[R02][Graph] texture update and clear return graph command handles") {
 	RenderingDeviceGraph graph;
 	TransferTestDriverBase driver;
-	graph.initialize(&driver, [](RenderingDeviceDriver *, VectorView<RenderingDeviceDriver::AttachmentLoadOp>, VectorView<RenderingDeviceDriver::AttachmentStoreOp>, void *) { return RenderingDeviceDriver::RenderPassID(); }, 1, RenderingDeviceDriver::CommandQueueFamilyID(1), 0);
+	graph.initialize(&driver, [](RenderingDeviceDriver *, VectorView<RenderingDeviceDriver::AttachmentLoadOp>, VectorView<RenderingDeviceDriver::AttachmentStoreOp>, VectorView<RenderingDeviceDriver::AttachmentLoadOp>, VectorView<RenderingDeviceDriver::AttachmentStoreOp>, void *) { return RenderingDeviceDriver::RenderPassID(); }, 1, RenderingDeviceDriver::CommandQueueFamilyID(1), 0);
 	graph.begin();
 	RenderingDeviceGraph::ResourceTracker source;
 	source.buffer_driver_id = RenderingDeviceDriver::BufferID(71);
@@ -106,7 +106,7 @@ TEST_CASE("[R02][Graph] texture update and clear return graph command handles") 
 TEST_CASE("[R02][Graph] dependency path reports actual adjacency length") {
 	RenderingDeviceGraph graph;
 	TransferTestDriverBase driver;
-	graph.initialize(&driver, [](RenderingDeviceDriver *, VectorView<RenderingDeviceDriver::AttachmentLoadOp>, VectorView<RenderingDeviceDriver::AttachmentStoreOp>, void *) { return RenderingDeviceDriver::RenderPassID(); }, 1, RenderingDeviceDriver::CommandQueueFamilyID(1), 0);
+	graph.initialize(&driver, [](RenderingDeviceDriver *, VectorView<RenderingDeviceDriver::AttachmentLoadOp>, VectorView<RenderingDeviceDriver::AttachmentStoreOp>, VectorView<RenderingDeviceDriver::AttachmentLoadOp>, VectorView<RenderingDeviceDriver::AttachmentStoreOp>, void *) { return RenderingDeviceDriver::RenderPassID(); }, 1, RenderingDeviceDriver::CommandQueueFamilyID(1), 0);
 	graph.begin();
 	RenderingDeviceGraph::ResourceTracker destination;
 	destination.buffer_driver_id = RenderingDeviceDriver::BufferID(72);
@@ -184,7 +184,7 @@ TEST_CASE("[R02][Graph] vertex and index bind handles retain original payload an
 		CAPTURE(discard_return);
 		Graph graph;
 		GraphBindHandleTestDriver driver;
-		graph.initialize(&driver, [](Driver *, VectorView<Driver::AttachmentLoadOp>, VectorView<Driver::AttachmentStoreOp>, void *) { return Driver::RenderPassID(); }, 1, Driver::CommandQueueFamilyID(1), 0);
+		graph.initialize(&driver, [](Driver *, VectorView<Driver::AttachmentLoadOp>, VectorView<Driver::AttachmentStoreOp>, VectorView<Driver::AttachmentLoadOp>, VectorView<Driver::AttachmentStoreOp>, void *) { return Driver::RenderPassID(); }, 1, Driver::CommandQueueFamilyID(1), 0);
 		graph.begin();
 		graph.add_draw_list_begin(Driver::RenderPassID(21), Driver::FramebufferID(22), Rect2i(), {}, {}, {});
 		Driver::BufferID buffers[] = { Driver::BufferID(31), Driver::BufferID(), Driver::BufferID(33) };
@@ -288,7 +288,7 @@ TEST_CASE("[R02][Graph] vertex and index bind handles retain original payload an
 TEST_CASE("[R02][Graph] rejected primary begin cannot execute or resolve an upload") {
 	RenderingDeviceGraph graph;
 	RecordSlotTestDriver driver;
-	graph.initialize(&driver, [](RenderingDeviceDriver *, VectorView<RenderingDeviceDriver::AttachmentLoadOp>, VectorView<RenderingDeviceDriver::AttachmentStoreOp>, void *) { return RenderingDeviceDriver::RenderPassID(); }, 1, RenderingDeviceDriver::CommandQueueFamilyID(1), 0);
+	graph.initialize(&driver, [](RenderingDeviceDriver *, VectorView<RenderingDeviceDriver::AttachmentLoadOp>, VectorView<RenderingDeviceDriver::AttachmentStoreOp>, VectorView<RenderingDeviceDriver::AttachmentLoadOp>, VectorView<RenderingDeviceDriver::AttachmentStoreOp>, void *) { return RenderingDeviceDriver::RenderPassID(); }, 1, RenderingDeviceDriver::CommandQueueFamilyID(1), 0);
 	graph.begin(false);
 	RenderingDeviceGraph::ResourceTracker destination;
 	destination.buffer_driver_id = RenderingDeviceDriver::BufferID(72);
@@ -312,7 +312,7 @@ TEST_CASE("[R02][Graph] rejected primary begin cannot execute or resolve an uplo
 TEST_CASE("[R02][Graph] actual graph execution maps recorded commands to the native command-buffer slot") {
 	RenderingDeviceGraph graph;
 	RecordSlotTestDriver driver;
-	graph.initialize(&driver, [](RenderingDeviceDriver *, VectorView<RenderingDeviceDriver::AttachmentLoadOp>, VectorView<RenderingDeviceDriver::AttachmentStoreOp>, void *) { return RenderingDeviceDriver::RenderPassID(); }, 1, RenderingDeviceDriver::CommandQueueFamilyID(1), 0);
+	graph.initialize(&driver, [](RenderingDeviceDriver *, VectorView<RenderingDeviceDriver::AttachmentLoadOp>, VectorView<RenderingDeviceDriver::AttachmentStoreOp>, VectorView<RenderingDeviceDriver::AttachmentLoadOp>, VectorView<RenderingDeviceDriver::AttachmentStoreOp>, void *) { return RenderingDeviceDriver::RenderPassID(); }, 1, RenderingDeviceDriver::CommandQueueFamilyID(1), 0);
 	graph.begin();
 	RenderingDeviceGraph::ResourceTracker destination;
 	destination.buffer_driver_id = RenderingDeviceDriver::BufferID(72);
@@ -344,7 +344,7 @@ TEST_CASE("[R02][Graph] actual graph execution maps recorded commands to the nat
 	CHECK(graph.record_mapping_state(upload) == RenderingDeviceGraph::RecordMappingState::Recorded);
 	CHECK(graph.record_mapping_state(dispatch) == RenderingDeviceGraph::RecordMappingState::Recorded);
 	RenderingDeviceGraph foreign;
-	foreign.initialize(&driver, [](RenderingDeviceDriver *, VectorView<RenderingDeviceDriver::AttachmentLoadOp>, VectorView<RenderingDeviceDriver::AttachmentStoreOp>, void *) { return RenderingDeviceDriver::RenderPassID(); }, 1, RenderingDeviceDriver::CommandQueueFamilyID(1), 0);
+	foreign.initialize(&driver, [](RenderingDeviceDriver *, VectorView<RenderingDeviceDriver::AttachmentLoadOp>, VectorView<RenderingDeviceDriver::AttachmentStoreOp>, VectorView<RenderingDeviceDriver::AttachmentLoadOp>, VectorView<RenderingDeviceDriver::AttachmentStoreOp>, void *) { return RenderingDeviceDriver::RenderPassID(); }, 1, RenderingDeviceDriver::CommandQueueFamilyID(1), 0);
 	foreign.begin();
 	CHECK_FALSE(foreign.resolve_record_command_buffer_slot(dispatch, slot));
 	graph.begin();
@@ -356,7 +356,7 @@ TEST_CASE("[R02][Graph] actual graph execution maps recorded commands to the nat
 TEST_CASE("[R02][Graph] rejected split-buffer begin does not resolve a later upload") {
 	RenderingDeviceGraph graph;
 	RecordSlotTestDriver driver;
-	graph.initialize(&driver, [](RenderingDeviceDriver *, VectorView<RenderingDeviceDriver::AttachmentLoadOp>, VectorView<RenderingDeviceDriver::AttachmentStoreOp>, void *) { return RenderingDeviceDriver::RenderPassID(); }, 1, RenderingDeviceDriver::CommandQueueFamilyID(1), 0);
+	graph.initialize(&driver, [](RenderingDeviceDriver *, VectorView<RenderingDeviceDriver::AttachmentLoadOp>, VectorView<RenderingDeviceDriver::AttachmentStoreOp>, VectorView<RenderingDeviceDriver::AttachmentLoadOp>, VectorView<RenderingDeviceDriver::AttachmentStoreOp>, void *) { return RenderingDeviceDriver::RenderPassID(); }, 1, RenderingDeviceDriver::CommandQueueFamilyID(1), 0);
 	graph.begin();
 	RenderingDeviceGraph::ResourceTracker destination;
 	destination.buffer_driver_id = RenderingDeviceDriver::BufferID(72);
@@ -386,7 +386,7 @@ TEST_CASE("[R02][Graph] rejected split-buffer begin does not resolve a later upl
 TEST_CASE("[R02][Graph] split draw command puts later upload in the next native slot") {
 	RenderingDeviceGraph graph;
 	RecordSlotTestDriver driver;
-	graph.initialize(&driver, [](RenderingDeviceDriver *, VectorView<RenderingDeviceDriver::AttachmentLoadOp>, VectorView<RenderingDeviceDriver::AttachmentStoreOp>, void *) { return RenderingDeviceDriver::RenderPassID(); }, 1, RenderingDeviceDriver::CommandQueueFamilyID(1), 0);
+	graph.initialize(&driver, [](RenderingDeviceDriver *, VectorView<RenderingDeviceDriver::AttachmentLoadOp>, VectorView<RenderingDeviceDriver::AttachmentStoreOp>, VectorView<RenderingDeviceDriver::AttachmentLoadOp>, VectorView<RenderingDeviceDriver::AttachmentStoreOp>, void *) { return RenderingDeviceDriver::RenderPassID(); }, 1, RenderingDeviceDriver::CommandQueueFamilyID(1), 0);
 	graph.begin();
 	RenderingDeviceGraph::ResourceTracker destination;
 	destination.buffer_driver_id = RenderingDeviceDriver::BufferID(72);
@@ -409,7 +409,7 @@ TEST_CASE("[R02][Graph] split draw command puts later upload in the next native 
 	CHECK(actual != primary);
 	CHECK(current == actual);
 	RenderingDeviceGraph foreign;
-	foreign.initialize(&driver, [](RenderingDeviceDriver *, VectorView<RenderingDeviceDriver::AttachmentLoadOp>, VectorView<RenderingDeviceDriver::AttachmentStoreOp>, void *) { return RenderingDeviceDriver::RenderPassID(); }, 1, RenderingDeviceDriver::CommandQueueFamilyID(1), 0);
+	foreign.initialize(&driver, [](RenderingDeviceDriver *, VectorView<RenderingDeviceDriver::AttachmentLoadOp>, VectorView<RenderingDeviceDriver::AttachmentStoreOp>, VectorView<RenderingDeviceDriver::AttachmentLoadOp>, VectorView<RenderingDeviceDriver::AttachmentStoreOp>, void *) { return RenderingDeviceDriver::RenderPassID(); }, 1, RenderingDeviceDriver::CommandQueueFamilyID(1), 0);
 	foreign.begin();
 	CHECK_FALSE(foreign.resolve_record_command_buffer(after, actual));
 	uint32_t slot = UINT32_MAX;
@@ -424,7 +424,7 @@ TEST_CASE("[R02][Graph] readback copy handles map only their actual executed nat
 	for (int failure = 0; failure < 3; failure++) {
 		RenderingDeviceGraph graph;
 		RecordSlotTestDriver driver;
-		graph.initialize(&driver, [](RenderingDeviceDriver *, VectorView<RenderingDeviceDriver::AttachmentLoadOp>, VectorView<RenderingDeviceDriver::AttachmentStoreOp>, void *) { return RenderingDeviceDriver::RenderPassID(); }, 1, RenderingDeviceDriver::CommandQueueFamilyID(1), 0);
+		graph.initialize(&driver, [](RenderingDeviceDriver *, VectorView<RenderingDeviceDriver::AttachmentLoadOp>, VectorView<RenderingDeviceDriver::AttachmentStoreOp>, VectorView<RenderingDeviceDriver::AttachmentLoadOp>, VectorView<RenderingDeviceDriver::AttachmentStoreOp>, void *) { return RenderingDeviceDriver::RenderPassID(); }, 1, RenderingDeviceDriver::CommandQueueFamilyID(1), 0);
 		graph.begin(failure != 2);
 		const auto before = graph.add_buffer_get_data(RenderingDeviceDriver::BufferID(71), nullptr, RenderingDeviceDriver::BufferID(81), { 8, 16, 32 });
 		graph.add_draw_list_begin(RenderingDeviceDriver::RenderPassID(), RenderingDeviceDriver::FramebufferID(), Rect2i(), {}, {}, {}, 0, true);
@@ -459,7 +459,7 @@ TEST_CASE("[R02][Graph] readback copy handles map only their actual executed nat
 TEST_CASE("[D32][Graph] depth draw records keep original storage and reject failed native mapping") {
 	RenderingDeviceGraph graph;
 	RecordSlotTestDriver driver;
-	graph.initialize(&driver, [](RenderingDeviceDriver *, VectorView<RenderingDeviceDriver::AttachmentLoadOp>, VectorView<RenderingDeviceDriver::AttachmentStoreOp>, void *) { return RenderingDeviceDriver::RenderPassID(); }, 1, RenderingDeviceDriver::CommandQueueFamilyID(1), 0);
+	graph.initialize(&driver, [](RenderingDeviceDriver *, VectorView<RenderingDeviceDriver::AttachmentLoadOp>, VectorView<RenderingDeviceDriver::AttachmentStoreOp>, VectorView<RenderingDeviceDriver::AttachmentLoadOp>, VectorView<RenderingDeviceDriver::AttachmentStoreOp>, void *) { return RenderingDeviceDriver::RenderPassID(); }, 1, RenderingDeviceDriver::CommandQueueFamilyID(1), 0);
 	graph.begin(false);
 	RenderingDeviceGraph::ResourceTracker target;
 	target.texture_driver_id = RenderingDeviceDriver::TextureID(72);
@@ -507,7 +507,7 @@ TEST_CASE("[D32][Graph] depth draw records keep original storage and reject fail
 TEST_CASE("[R02][Graph][DrawCloseRelation] actual draws belong to their exact closed original list") {
 	RenderingDeviceGraph graph;
 	TransferTestDriverBase driver;
-	graph.initialize(&driver, [](RenderingDeviceDriver *, VectorView<RenderingDeviceDriver::AttachmentLoadOp>, VectorView<RenderingDeviceDriver::AttachmentStoreOp>, void *) { return RenderingDeviceDriver::RenderPassID(); }, 1, RenderingDeviceDriver::CommandQueueFamilyID(1), 0);
+	graph.initialize(&driver, [](RenderingDeviceDriver *, VectorView<RenderingDeviceDriver::AttachmentLoadOp>, VectorView<RenderingDeviceDriver::AttachmentStoreOp>, VectorView<RenderingDeviceDriver::AttachmentLoadOp>, VectorView<RenderingDeviceDriver::AttachmentStoreOp>, void *) { return RenderingDeviceDriver::RenderPassID(); }, 1, RenderingDeviceDriver::CommandQueueFamilyID(1), 0);
 	graph.begin();
 	const auto begin = graph.add_draw_list_begin(RenderingDeviceDriver::RenderPassID(), RenderingDeviceDriver::FramebufferID(), Rect2i(), {}, {}, {});
 	const auto binding = graph.add_draw_list_bind_pipeline(RenderingDeviceDriver::PipelineID(21), {});
@@ -559,7 +559,7 @@ struct Driver : TransferTestDriverBase {
 	uint32_t framebuffer_failures = 0;
 	bool fail_render_pass = false;
 	uint64_t last_freed_render_pass = 0;
-	static RenderPassID create_render_pass(RenderingDeviceDriver *driver, VectorView<AttachmentLoadOp>, VectorView<AttachmentStoreOp>, void *) {
+	static RenderPassID create_render_pass(RenderingDeviceDriver *driver, VectorView<AttachmentLoadOp>, VectorView<AttachmentStoreOp>, VectorView<AttachmentLoadOp>, VectorView<AttachmentStoreOp>, void *) {
 		auto &self = *static_cast<Driver *>(driver);
 		++self.render_pass_creates;
 		return self.fail_render_pass ? RenderPassID() : RenderPassID(100 + self.render_pass_creates);
@@ -653,7 +653,7 @@ TEST_CASE("[R02][Graph][ComputeCloseRelation] actual dispatches belong to their 
 	RenderingDeviceGraph graph, foreign;
 	TransferTestDriverBase driver;
 	auto initialize = [&](RenderingDeviceGraph &target) {
-		target.initialize(&driver, [](RDD *, VectorView<RDD::AttachmentLoadOp>, VectorView<RDD::AttachmentStoreOp>, void *) { return RDD::RenderPassID(); }, 1, RDD::CommandQueueFamilyID(1), 0);
+		target.initialize(&driver, [](RDD *, VectorView<RDD::AttachmentLoadOp>, VectorView<RDD::AttachmentStoreOp>, VectorView<RDD::AttachmentLoadOp>, VectorView<RDD::AttachmentStoreOp>, void *) { return RDD::RenderPassID(); }, 1, RDD::CommandQueueFamilyID(1), 0);
 		target.begin();
 	};
 	initialize(graph);

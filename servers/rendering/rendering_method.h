@@ -286,6 +286,8 @@ public:
 	virtual void environment_set_ssr_roughness_quality(RSE::EnvironmentSSRRoughnessQuality p_quality) = 0;
 
 	// SSAO
+	virtual Dictionary environment_get_unified_lighting_state(RID p_env) const = 0;
+	virtual void environment_set_unified_lighting(RID p_env, const Dictionary &p_options) = 0;
 	virtual void environment_set_ssao(RID p_env, bool p_enable, float p_radius, float p_intensity, float p_power, float p_detail, float p_horizon, float p_sharpness, float p_light_affect, float p_ao_channel_affect) = 0;
 
 	virtual bool environment_get_ssao_enabled(RID p_env) const = 0;

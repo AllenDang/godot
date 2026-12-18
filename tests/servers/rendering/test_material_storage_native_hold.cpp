@@ -167,7 +167,7 @@ public:
 		rd.frames.resize(1);
 		rd.frame = 0;
 		rd.pipeline_cache_enabled = false;
-		rd.draw_graph.initialize(&driver, [](RenderingDeviceDriver *, VectorView<RenderingDeviceDriver::AttachmentLoadOp>, VectorView<RenderingDeviceDriver::AttachmentStoreOp>, void *) { return RenderingDeviceDriver::RenderPassID(); }, 1, RenderingDeviceDriver::CommandQueueFamilyID(1), 0);
+		rd.draw_graph.initialize(&driver, [](RenderingDeviceDriver *, VectorView<RenderingDeviceDriver::AttachmentLoadOp>, VectorView<RenderingDeviceDriver::AttachmentStoreOp>, VectorView<RenderingDeviceDriver::AttachmentLoadOp>, VectorView<RenderingDeviceDriver::AttachmentStoreOp>, void *) { return RenderingDeviceDriver::RenderPassID(); }, 1, RenderingDeviceDriver::CommandQueueFamilyID(1), 0);
 		rd.draw_graph.begin();
 	}
 	static RID shader(RenderingDevice &rd, uint32_t ubo_bytes = 16, RID immutable_sampler = RID(), bool raster = false) {
@@ -499,7 +499,7 @@ class TestMaterialStorageNativeHoldAccess {
 			if (trait == API_TRAIT_SHADER_CHANGE_INVALIDATION) {
 				return SHADER_CHANGE_INVALIDATION_ALL_BOUND_UNIFORM_SETS;
 			}
-			if (trait == API_TRAIT_BUFFERS_REQUIRE_TRANSITIONS || trait == API_TRAIT_BUFFER_CLEARS_WITH_COPY_ENGINE || trait == API_TRAIT_TEXTURE_OUTPUTS_REQUIRE_CLEARS || trait == API_TRAIT_COALESCE_COMPUTE_PASSES) {
+			if (trait == API_TRAIT_BUFFERS_REQUIRE_TRANSITIONS || trait == API_TRAIT_BUFFER_CLEARS_WITH_COPY_ENGINE || trait == API_TRAIT_TEXTURE_OUTPUTS_REQUIRE_CLEARS || trait == API_TRAIT_COALESCE_COMPUTE_PASSES || trait == API_TRAIT_LEVEL_FENCE_SYNCHRONIZATION) {
 				return 0;
 			}
 			FAIL_CHECK("Unexpected material hold CPU driver trait: ", uint32_t(trait));

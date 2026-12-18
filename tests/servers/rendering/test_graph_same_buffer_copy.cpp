@@ -109,7 +109,7 @@ struct Fixture {
 
 	explicit Fixture(bool p_require_transitions) {
 		driver.require_transitions = p_require_transitions;
-		graph.initialize(&driver, [](RDD *, VectorView<RDD::AttachmentLoadOp>, VectorView<RDD::AttachmentStoreOp>, void *) { return RDD::RenderPassID(); }, 1, RDD::CommandQueueFamilyID(1), 0);
+		graph.initialize(&driver, [](RDD *, VectorView<RDD::AttachmentLoadOp>, VectorView<RDD::AttachmentStoreOp>, VectorView<RDD::AttachmentLoadOp>, VectorView<RDD::AttachmentStoreOp>, void *) { return RDD::RenderPassID(); }, 1, RDD::CommandQueueFamilyID(1), 0);
 		graph.begin();
 		buffer.buffer_driver_id = RDD::BufferID(71);
 		before_destination.buffer_driver_id = RDD::BufferID(72);

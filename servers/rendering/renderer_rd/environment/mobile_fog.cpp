@@ -1,3 +1,33 @@
+/**************************************************************************/
+/*  mobile_fog.cpp                                                        */
+/**************************************************************************/
+/*                         This file is part of:                          */
+/*                             GODOT ENGINE                               */
+/*                        https://godotengine.org                         */
+/**************************************************************************/
+/* Copyright (c) 2014-present Godot Engine contributors (see AUTHORS.md). */
+/* Copyright (c) 2007-2014 Juan Linietsky, Ariel Manzur.                  */
+/*                                                                        */
+/* Permission is hereby granted, free of charge, to any person obtaining  */
+/* a copy of this software and associated documentation files (the        */
+/* "Software"), to deal in the Software without restriction, including    */
+/* without limitation the rights to use, copy, modify, merge, publish,    */
+/* distribute, sublicense, and/or sell copies of the Software, and to     */
+/* permit persons to whom the Software is furnished to do so, subject to  */
+/* the following conditions:                                              */
+/*                                                                        */
+/* The above copyright notice and this permission notice shall be         */
+/* included in all copies or substantial portions of the Software.        */
+/*                                                                        */
+/* THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND,        */
+/* EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF     */
+/* MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. */
+/* IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY   */
+/* CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT,   */
+/* TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE      */
+/* SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.                 */
+/**************************************************************************/
+
 #include "mobile_fog.h"
 
 #include "servers/rendering/renderer_rd/framebuffer_cache_rd.h"
@@ -51,18 +81,21 @@ bool MobileFog::MobileFogView::composite_mobile_ao(RID p_ao, RID p_guide, int p_
 	}
 	return owner->composite(this, p_ao, p_guide, p_algorithm, p_view, p_radius, p_intensity, p_max_distance);
 }
+bool MobileFog::can_defer(const RenderDataRD *p_data) {
+	auto height_fog = p_data->environment.is_valid() ? RendererEnvironmentStorage::get_singleton()->environment_get_height_fog_data(p_data->environment) : RendererEnvironmentStorage::HeightFogData();
+	bool native_height = height_fog.options[2] > 0.0f;
+	bool height_enabled = native_height && height_fog.control[3] > 0.0f && height_fog.density[0] > 0.0f && height_fog.control[0] > 0.0f;
+	bool ap_enabled = p_data->scene_data->aerial_perspective_parameters.x > 0.0f || p_data->scene_data->aerial_perspective_parameters.y > 0.0f;
+	bool legacy_fog = p_data->environment.is_valid() && RendererEnvironmentStorage::get_singleton()->environment_get_fog_enabled(p_data->environment) && !native_height;
+	return (height_enabled || ap_enabled) && !legacy_fog;
+}
 bool MobileFog::prepare(const RenderDataRD *p_data, bool p_requested, RID p_radiance, RID p_next, RID p_ap0, RID p_ap1, bool p_array, int p_roughness_layers, float p_luminance) {
 	Ref<RenderSceneBuffersRD> rb = p_data->render_buffers;
 	Ref<MobileFogView> view;
 	if (rb->has_custom_data(SNAME("mobile_fog"))) {
 		view = rb->get_custom_data(SNAME("mobile_fog"));
 	}
-	auto height_fog = p_data->environment.is_valid() ? RendererEnvironmentStorage::get_singleton()->environment_get_height_fog_data(p_data->environment) : RendererEnvironmentStorage::HeightFogData();
-	bool native_height = height_fog.options[2] > 0.0f;
-	bool height_enabled = native_height && height_fog.control[3] > 0.0f && height_fog.density[0] > 0.0f && height_fog.control[0] > 0.0f;
-	bool ap_enabled = p_data->scene_data->aerial_perspective_parameters.x > 0.0f || p_data->scene_data->aerial_perspective_parameters.y > 0.0f;
-	bool legacy_fog = p_data->environment.is_valid() && RendererEnvironmentStorage::get_singleton()->environment_get_fog_enabled(p_data->environment) && !native_height;
-	if (!p_requested || (!height_enabled && !ap_enabled) || legacy_fog) {
+	if (!p_requested || !can_defer(p_data)) {
 		if (view.is_valid()) {
 			view->active = false;
 		}
@@ -132,18 +165,23 @@ bool MobileFog::composite(MobileFogView *view, RID p_ao, RID p_guide, int p_algo
 	// A view is composited exactly once, even if a producer calls twice.
 	ERR_FAIL_COND_V(view->applied & (1u << p_eye), false);
 	RD *rd = RD::get_singleton();
+	bool msaa = rb->get_msaa_3d() != RSE::VIEWPORT_MSAA_DISABLED;
+	const bool needs_guide = (p_algorithm == 1) || (p_algorithm == 2 && msaa);
 	if (p_algorithm != 0) {
-		ERR_FAIL_COND_V(!rd->texture_is_valid(p_ao) || !rd->texture_is_valid(p_guide), false);
+		ERR_FAIL_COND_V(!rd->texture_is_valid(p_ao) || (needs_guide && !rd->texture_is_valid(p_guide)), false);
 		RD::TextureFormat ao_format = rd->texture_get_format(p_ao);
-		RD::TextureFormat guide_format = rd->texture_get_format(p_guide);
 		Size2i size = rb->get_internal_size();
 		Size2i expected = p_algorithm == 1 ? Size2i((size.x + 1) / 2, (size.y + 1) / 2) : size;
-		ERR_FAIL_COND_V(Size2i(ao_format.width, ao_format.height) != expected || Size2i(guide_format.width, guide_format.height) != expected, false);
-		ERR_FAIL_COND_V(ao_format.samples != RD::TEXTURE_SAMPLES_1 || guide_format.samples != RD::TEXTURE_SAMPLES_1, false);
+		ERR_FAIL_COND_V(Size2i(ao_format.width, ao_format.height) != expected, false);
+		ERR_FAIL_COND_V(ao_format.samples != RD::TEXTURE_SAMPLES_1, false);
 		ERR_FAIL_COND_V(ao_format.format != (p_algorithm == 1 ? RD::DATA_FORMAT_R16_SFLOAT : RD::DATA_FORMAT_R8_UINT), false);
-		ERR_FAIL_COND_V(guide_format.format != (p_algorithm == 1 ? RD::DATA_FORMAT_R32G32_UINT : RD::DATA_FORMAT_R32_SFLOAT), false);
+		if (needs_guide) {
+			RD::TextureFormat guide_format = rd->texture_get_format(p_guide);
+			ERR_FAIL_COND_V(Size2i(guide_format.width, guide_format.height) != expected, false);
+			ERR_FAIL_COND_V(guide_format.samples != RD::TEXTURE_SAMPLES_1, false);
+			ERR_FAIL_COND_V(guide_format.format != (p_algorithm == 1 ? RD::DATA_FORMAT_R32G32_UINT : RD::DATA_FORMAT_R32_SFLOAT), false);
+		}
 	}
-	bool msaa = rb->get_msaa_3d() != RSE::VIEWPORT_MSAA_DISABLED;
 	int variant = (view->array ? 6 : 0) + (msaa ? 3 : 0) + p_algorithm;
 	RID shader_rid = shader.version_get_shader(version, variant);
 	ERR_FAIL_COND_V(shader_rid.is_null(), false);
@@ -198,7 +236,9 @@ bool MobileFog::composite(MobileFogView *view, RID p_ao, RID p_guide, int p_algo
 	uniform(2, RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, nearest_sampler, rb->get_texture_slice(SNAME("mobile_fog"), SNAME("mask"), p_eye, 0, 1, 1));
 	if (p_algorithm) {
 		uniform(3, RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, nearest_sampler, p_ao);
-		uniform(4, RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, nearest_sampler, p_guide);
+		if (needs_guide) {
+			uniform(4, RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, nearest_sampler, p_guide);
+		}
 	}
 	uniform(5, RD::UNIFORM_TYPE_SAMPLER, linear_sampler);
 	uniform(6, RD::UNIFORM_TYPE_TEXTURE, view->radiance);
@@ -222,7 +262,11 @@ bool MobileFog::composite(MobileFogView *view, RID p_ao, RID p_guide, int p_algo
 	push.effect[1] = p_intensity;
 	push.effect[2] = p_max_distance;
 	push.effect[3] = view->luminance;
-	push.camera[0] = view->orthographic;
+	const bool sparse_persp = !view->orthographic &&
+			inverse[0][1] == 0.0f && inverse[0][2] == 0.0f && inverse[0][3] == 0.0f &&
+			inverse[1][0] == 0.0f && inverse[1][2] == 0.0f && inverse[1][3] == 0.0f &&
+			inverse[2][0] == 0.0f && inverse[2][1] == 0.0f && inverse[2][2] == 0.0f;
+	push.camera[0] = view->orthographic ? 1.0f : (sparse_persp ? 0.0f : -1.0f);
 	push.camera[1] = view->projection[p_eye][1][1];
 	push.camera[2] = p_eye;
 	push.camera[3] = view->roughness_lod;

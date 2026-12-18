@@ -207,7 +207,7 @@ public:
 	// Same original graph/enrollment setup as actual_reader_graph_membership_controls.
 	// This mechanical fixture does not assert Scene producer/source admission.
 	static Ref<NativeHeightRange> actual_closed_prefix(Fixture &f) {
-		f.rd.draw_graph.initialize(&f.driver, [](RDD *, VectorView<RDD::AttachmentLoadOp>, VectorView<RDD::AttachmentStoreOp>, void *) { return RDD::RenderPassID(); }, 1, RDD::CommandQueueFamilyID(1), 0);
+		f.rd.draw_graph.initialize(&f.driver, [](RDD *, VectorView<RDD::AttachmentLoadOp>, VectorView<RDD::AttachmentStoreOp>, VectorView<RDD::AttachmentLoadOp>, VectorView<RDD::AttachmentStoreOp>, void *) { return RDD::RenderPassID(); }, 1, RDD::CommandQueueFamilyID(1), 0);
 		f.rd.draw_graph.begin(true);
 		f.rd.frames[0].command_buffer = RDD::CommandBufferID(45);
 		Ref<NativeHeightRange> range;
@@ -1012,7 +1012,7 @@ public:
 		Fixture f;
 		class GraphDriver : public TransferTestDriverBase {} driver;
 		RenderingDeviceGraph graph;
-		graph.initialize(&driver, [](RDD *, VectorView<RDD::AttachmentLoadOp>, VectorView<RDD::AttachmentStoreOp>, void *) { return RDD::RenderPassID(); }, 1, RDD::CommandQueueFamilyID(1), 0);
+		graph.initialize(&driver, [](RDD *, VectorView<RDD::AttachmentLoadOp>, VectorView<RDD::AttachmentStoreOp>, VectorView<RDD::AttachmentLoadOp>, VectorView<RDD::AttachmentStoreOp>, void *) { return RDD::RenderPassID(); }, 1, RDD::CommandQueueFamilyID(1), 0);
 		graph.begin(true);
 		graph.add_compute_list_begin();
 		const auto dispatch = graph.add_compute_list_dispatch(1, 1, 1);
@@ -1028,7 +1028,7 @@ public:
 		++forged.graph_instance;
 		CHECK_FALSE(graph.is_instruction_in_closed_list(forged, close));
 		// Enrollment validates the original RD graph, frame and actual handle.
-		f.rd.draw_graph.initialize(&driver, [](RDD *, VectorView<RDD::AttachmentLoadOp>, VectorView<RDD::AttachmentStoreOp>, void *) { return RDD::RenderPassID(); }, 1, RDD::CommandQueueFamilyID(1), 0);
+		f.rd.draw_graph.initialize(&driver, [](RDD *, VectorView<RDD::AttachmentLoadOp>, VectorView<RDD::AttachmentStoreOp>, VectorView<RDD::AttachmentLoadOp>, VectorView<RDD::AttachmentStoreOp>, void *) { return RDD::RenderPassID(); }, 1, RDD::CommandQueueFamilyID(1), 0);
 		f.rd.draw_graph.begin(true);
 		Ref<NativeHeightRange> reader;
 		REQUIRE(f.rd._native_height_range_prepare(reader) == OK);

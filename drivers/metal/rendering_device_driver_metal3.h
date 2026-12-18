@@ -33,6 +33,8 @@
 #include "drivers/metal/metal3_objects.h"
 #include "drivers/metal/rendering_device_driver_metal.h"
 
+#include "modules/modules_enabled.gen.h" // For perfci.
+
 #include <Metal/Metal.hpp>
 
 #ifdef TESTS_ENABLED
@@ -84,6 +86,11 @@ class API_AVAILABLE(macos(11.0), ios(14.0), tvos(14.0)) RenderingDeviceDriverMet
 	Error _execute_and_present(CommandQueueID p_cmd_queue, VectorView<SemaphoreID> p_wait_semaphores, VectorView<CommandBufferID> p_cmd_buffers, VectorView<SemaphoreID> p_cmd_semaphores, FenceID p_cmd_fence, VectorView<SwapChainID> p_swap_chains);
 	bool _qualification_incremental_fact_bound_impl(uint64_t p_graphs, uint32_t p_current, bool p_include_pending, uint32_t &r_main, uint32_t &r_copy) const;
 	uint32_t _qualification_native_call_bound_for_profile_impl(uint32_t p_main_slots, uint32_t p_worker_slots, uint32_t p_frames, bool p_include_pending) const;
+
+#ifdef MODULE_PERFCI_ENABLED
+	bool perfci_capturing = false;
+	void _perfci_frame_boundary();
+#endif
 
 protected:
 	Error _create_device() override;

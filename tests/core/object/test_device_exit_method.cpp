@@ -986,7 +986,7 @@ TEST_CASE("device_exit::method/every-cached-static-dispatch-keeps-frame-until-re
 		Ref<GDExtension> extension;
 		extension.instantiate();
 		REQUIRE_EQ(extension->open_library("libgodot://method-entry", loader), OK);
-		MethodBind *method = ClassDB::get_method("DeviceExitMethodFixture", "probe");
+		const MethodBind *method = ClassDB::get_method("DeviceExitMethodFixture", "probe");
 		REQUIRE(method != nullptr);
 		close_in_body = true;
 		close_result = OK;
@@ -1028,7 +1028,7 @@ TEST_CASE("device_exit::method/closed-cached-dispatch-never-enters-body-and-enco
 	Ref<GDExtension> extension;
 	extension.instantiate();
 	REQUIRE_EQ(extension->open_library("libgodot://method-closed", loader), OK);
-	MethodBind *method = ClassDB::get_method("DeviceExitMethodFixture", "probe");
+	const MethodBind *method = ClassDB::get_method("DeviceExitMethodFixture", "probe");
 	REQUIRE(method != nullptr);
 	close_in_body = false;
 	calls = 0;
@@ -1063,7 +1063,7 @@ static void check_default(Variant::Type type, const T &seed, GDExtensionClassMet
 	Ref<GDExtension> extension;
 	extension.instantiate();
 	REQUIRE_EQ(extension->open_library("libgodot://method-default", loader), OK);
-	MethodBind *method = ClassDB::get_method("DeviceExitMethodFixture", "probe");
+	const MethodBind *method = ClassDB::get_method("DeviceExitMethodFixture", "probe");
 	REQUIRE(method != nullptr);
 	REQUIRE_EQ(extension->close_library(), OK);
 	typename PtrToArg<T>::EncodeT raw{};
@@ -1149,7 +1149,7 @@ TEST_CASE("device_exit::method/closed-ref-return-releases-initialized-storage") 
 	Ref<GDExtension> extension;
 	extension.instantiate();
 	REQUIRE_EQ(extension->open_library("libgodot://method-ref-default", loader), OK);
-	MethodBind *method = ClassDB::get_method("DeviceExitMethodFixture", "probe");
+	const MethodBind *method = ClassDB::get_method("DeviceExitMethodFixture", "probe");
 	REQUIRE(method != nullptr);
 	REQUIRE_EQ(extension->close_library(), OK);
 	Ref<RefCounted> seed;
@@ -1242,7 +1242,7 @@ TEST_CASE("device_exit::method/quota-refusal-does-not-publish-and-cached-dispatc
 		TestDeviceExitEntry::restore_method_refs(*extension.ptr(), limit);
 		CHECK(ClassDB::get_method("DeviceExitMethodFixture", "probe") == nullptr);
 		register_probe(fixture_get, extension.ptr());
-		MethodBind *method = ClassDB::get_method("DeviceExitMethodFixture", "probe");
+		const MethodBind *method = ClassDB::get_method("DeviceExitMethodFixture", "probe");
 		REQUIRE(method != nullptr);
 		const uint32_t call_limit = TestDeviceExitEntry::exhaust_method_refs(*extension.ptr(), 0);
 		calls = 0;
@@ -1282,7 +1282,7 @@ TEST_CASE("device_exit::method/closed-void-does-not-write-return-storage") {
 	Ref<GDExtension> extension;
 	extension.instantiate();
 	REQUIRE_EQ(extension->open_library("libgodot://method-void", loader), OK);
-	MethodBind *method = ClassDB::get_method("DeviceExitMethodFixture", "probe");
+	const MethodBind *method = ClassDB::get_method("DeviceExitMethodFixture", "probe");
 	REQUIRE(method != nullptr);
 	REQUIRE_EQ(extension->close_library(), OK);
 	Variant variant = 99;
@@ -1444,7 +1444,7 @@ TEST_CASE("device_exit::method/reload-preserves-old-cached-return-abi-in-both-di
 		Ref<GDExtension> extension;
 		extension.instantiate();
 		REQUIRE_EQ(extension->open_library("libgodot://method-reload", loader), OK);
-		MethodBind *old_method = ClassDB::get_method("DeviceExitMethodFixture", "probe");
+		const MethodBind *old_method = ClassDB::get_method("DeviceExitMethodFixture", "probe");
 		REQUIRE(old_method != nullptr);
 		StringName name("DeviceExitMethodFixture");
 		Access::prepare(*extension.ptr());
@@ -1453,7 +1453,7 @@ TEST_CASE("device_exit::method/reload-preserves-old-cached-return-abi-in-both-di
 		loader->set_initialization_function(entry);
 		return_class = old_ref ? "Object" : "RefCounted";
 		REQUIRE_EQ(extension->open_library("libgodot://method-reload", loader), OK);
-		MethodBind *new_method = ClassDB::get_method(name, "probe");
+		const MethodBind *new_method = ClassDB::get_method(name, "probe");
 		CHECK(new_method != old_method);
 		CHECK_FALSE(old_method->is_valid());
 		Access::finish(*extension.ptr());
@@ -1584,7 +1584,7 @@ static void native_method_child() {
 		std::_Exit(92);
 	}
 	const uint64_t old_generation = loader->generation;
-	MethodBind *old_method = ClassDB::get_method("DeviceExitNativeMethod", "probe");
+	const MethodBind *old_method = ClassDB::get_method("DeviceExitNativeMethod", "probe");
 	if (!old_method) {
 		std::_Exit(93);
 	}
@@ -1611,7 +1611,7 @@ static void native_method_child() {
 	if (extension->open_library(path, loader) != OK || loader->generation == old_generation) {
 		std::_Exit(95);
 	}
-	MethodBind *new_method = ClassDB::get_method(name, "probe");
+	const MethodBind *new_method = ClassDB::get_method(name, "probe");
 	if (!new_method || new_method == old_method || old_method->is_valid()) {
 		std::_Exit(95);
 	}

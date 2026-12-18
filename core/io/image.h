@@ -51,6 +51,10 @@ typedef Vector<uint8_t> (*SaveJPGBufferFunc)(const Ref<Image> &p_img, float p_qu
 
 typedef Ref<Image> (*ImageMemLoadFunc)(const uint8_t *p_data, int p_size);
 typedef Ref<Image> (*ScalableImageMemLoadFunc)(const uint8_t *p_data, int p_size, float p_scale);
+// Decodes at a reduced size when the source exceeds the given limits. The
+// codec performs the downscale itself, so a full-size buffer is never
+// allocated. A non-positive limit means "no limit" on that axis.
+typedef Ref<Image> (*ReducedImageMemLoadFunc)(const uint8_t *p_data, int p_size, int p_max_width, int p_max_height);
 
 typedef Error (*SaveWebPFunc)(const String &p_path, const Ref<Image> &p_img, const bool p_lossy, const float p_quality);
 typedef Vector<uint8_t> (*SaveWebPBufferFunc)(const Ref<Image> &p_img, const bool p_lossy, const float p_quality);
@@ -220,6 +224,8 @@ public:
 	static inline ImageMemLoadFunc _png_mem_unpacker_func = nullptr;
 	static inline ImageMemLoadFunc _jpg_mem_loader_func = nullptr;
 	static inline ImageMemLoadFunc _webp_mem_loader_func = nullptr;
+	static inline ReducedImageMemLoadFunc _jpg_scaled_mem_loader_func = nullptr;
+	static inline ReducedImageMemLoadFunc _webp_scaled_mem_loader_func = nullptr;
 	static inline ImageMemLoadFunc _tga_mem_loader_func = nullptr;
 	static inline ImageMemLoadFunc _bmp_mem_loader_func = nullptr;
 	static inline ScalableImageMemLoadFunc _svg_scalable_mem_loader_func = nullptr;
@@ -296,6 +302,7 @@ private:
 	Dictionary _get_data() const;
 
 	Error _load_from_buffer(const Vector<uint8_t> &p_array, ImageMemLoadFunc p_loader);
+	Error _load_from_buffer_scaled(const Vector<uint8_t> &p_array, ReducedImageMemLoadFunc p_loader, int p_max_width, int p_max_height);
 
 	_FORCE_INLINE_ void _generate_mipmap_from_format(Image::Format p_format, const uint8_t *p_src, uint8_t *p_dst, uint32_t p_width, uint32_t p_height, bool p_renormalize = false);
 
@@ -440,6 +447,8 @@ public:
 	Error load_png_from_buffer(const Vector<uint8_t> &p_array);
 	Error load_jpg_from_buffer(const Vector<uint8_t> &p_array);
 	Error load_webp_from_buffer(const Vector<uint8_t> &p_array);
+	Error load_jpg_from_buffer_scaled(const Vector<uint8_t> &p_array, int p_max_width, int p_max_height);
+	Error load_webp_from_buffer_scaled(const Vector<uint8_t> &p_array, int p_max_width, int p_max_height);
 	Error load_tga_from_buffer(const Vector<uint8_t> &p_array);
 	Error load_bmp_from_buffer(const Vector<uint8_t> &p_array);
 	Error load_ktx_from_buffer(const Vector<uint8_t> &p_array);

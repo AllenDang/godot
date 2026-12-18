@@ -105,7 +105,7 @@ public:
 	using Effect = RenderingDevice::NativeAppendEffect;
 	static void attach(RenderingDevice &p_device, RenderingDeviceDriver &p_driver) {
 		p_device.driver = &p_driver;
-		p_device.draw_graph.initialize(&p_driver, [](RenderingDeviceDriver *, VectorView<RenderingDeviceDriver::AttachmentLoadOp>, VectorView<RenderingDeviceDriver::AttachmentStoreOp>, void *) { return RenderingDeviceDriver::RenderPassID(); }, 1, RenderingDeviceDriver::CommandQueueFamilyID(1), 0);
+		p_device.draw_graph.initialize(&p_driver, [](RenderingDeviceDriver *, VectorView<RenderingDeviceDriver::AttachmentLoadOp>, VectorView<RenderingDeviceDriver::AttachmentStoreOp>, VectorView<RenderingDeviceDriver::AttachmentLoadOp>, VectorView<RenderingDeviceDriver::AttachmentStoreOp>, void *) { return RenderingDeviceDriver::RenderPassID(); }, 1, RenderingDeviceDriver::CommandQueueFamilyID(1), 0);
 		p_device.draw_graph.begin();
 	}
 	static RID buffer(RenderingDevice &p_device, uint64_t p_id, uint32_t p_size = 32) {
@@ -446,7 +446,7 @@ TEST_CASE("[B4] native_packet_join") {
 	SUBCASE("J13 record offsets must identify actual instruction boundaries") {
 		RenderingDeviceGraph graph;
 		TransferTestDriverBase driver;
-		graph.initialize(&driver, [](RenderingDeviceDriver *, VectorView<RenderingDeviceDriver::AttachmentLoadOp>, VectorView<RenderingDeviceDriver::AttachmentStoreOp>, void *) { return RenderingDeviceDriver::RenderPassID(); }, 1, RenderingDeviceDriver::CommandQueueFamilyID(1), 0);
+		graph.initialize(&driver, [](RenderingDeviceDriver *, VectorView<RenderingDeviceDriver::AttachmentLoadOp>, VectorView<RenderingDeviceDriver::AttachmentStoreOp>, VectorView<RenderingDeviceDriver::AttachmentLoadOp>, VectorView<RenderingDeviceDriver::AttachmentStoreOp>, void *) { return RenderingDeviceDriver::RenderPassID(); }, 1, RenderingDeviceDriver::CommandQueueFamilyID(1), 0);
 		graph.begin();
 		graph.add_compute_list_begin();
 		// The x-group word equals the dispatch opcode. Reading an arbitrary
@@ -532,7 +532,7 @@ TEST_CASE("[B4] native_packet_join") {
 			RenderingDeviceGraph graph;
 			ExternalOutputGraphDriver driver;
 			driver.begin_ok = variant != 1;
-			graph.initialize(&driver, [](RenderingDeviceDriver *, VectorView<RenderingDeviceDriver::AttachmentLoadOp>, VectorView<RenderingDeviceDriver::AttachmentStoreOp>, void *) { return RenderingDeviceDriver::RenderPassID(); }, 1, RenderingDeviceDriver::CommandQueueFamilyID(1), 0);
+			graph.initialize(&driver, [](RenderingDeviceDriver *, VectorView<RenderingDeviceDriver::AttachmentLoadOp>, VectorView<RenderingDeviceDriver::AttachmentStoreOp>, VectorView<RenderingDeviceDriver::AttachmentLoadOp>, VectorView<RenderingDeviceDriver::AttachmentStoreOp>, void *) { return RenderingDeviceDriver::RenderPassID(); }, 1, RenderingDeviceDriver::CommandQueueFamilyID(1), 0);
 			graph.begin();
 			check(graph, driver, driver.begin_ok, variant != 2);
 		}
@@ -763,7 +763,7 @@ TEST_CASE("[RenderingServer][ExternalOutputSurface] Exact six ClassDB methods") 
 	};
 	for (const Expected &item : expected) {
 		INFO(item.name);
-		MethodBind *method = ClassDB::get_method("RenderingServer", item.name);
+		const MethodBind *method = ClassDB::get_method("RenderingServer", item.name);
 		REQUIRE(method != nullptr);
 		REQUIRE(method->get_argument_count() == item.count);
 		CHECK(method->get_return_info().type == item.result);

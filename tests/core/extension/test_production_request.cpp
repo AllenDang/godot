@@ -1048,7 +1048,7 @@ struct Access {
 			if (trait == API_TRAIT_HONORS_PIPELINE_BARRIERS) {
 				return 1;
 			}
-			if (trait == API_TRAIT_BUFFER_CLEARS_WITH_COPY_ENGINE || trait == API_TRAIT_BUFFERS_REQUIRE_TRANSITIONS || trait == API_TRAIT_COALESCE_COMPUTE_PASSES) {
+			if (trait == API_TRAIT_BUFFER_CLEARS_WITH_COPY_ENGINE || trait == API_TRAIT_BUFFERS_REQUIRE_TRANSITIONS || trait == API_TRAIT_COALESCE_COMPUTE_PASSES || trait == API_TRAIT_LEVEL_FENCE_SYNCHRONIZATION) {
 				return 0;
 			}
 			if (trait == API_TRAIT_SHADER_CHANGE_INVALIDATION) {
@@ -3318,7 +3318,7 @@ struct Access {
 			if (phase++ == 0) {
 				// Replace the quoted metadata prefix with the actual empty CPU
 				// frame before the queued create. No source is fabricated complete.
-				fixture.rd.draw_graph.initialize(&fixture.driver, [](RenderingDeviceDriver *, VectorView<RenderingDeviceDriver::AttachmentLoadOp>, VectorView<RenderingDeviceDriver::AttachmentStoreOp>, void *) { return RenderingDeviceDriver::RenderPassID(); }, 1, RDD::CommandQueueFamilyID(1), 0);
+				fixture.rd.draw_graph.initialize(&fixture.driver, [](RenderingDeviceDriver *, VectorView<RenderingDeviceDriver::AttachmentLoadOp>, VectorView<RenderingDeviceDriver::AttachmentStoreOp>, VectorView<RenderingDeviceDriver::AttachmentLoadOp>, VectorView<RenderingDeviceDriver::AttachmentStoreOp>, void *) { return RenderingDeviceDriver::RenderPassID(); }, 1, RDD::CommandQueueFamilyID(1), 0);
 				fixture.rd.draw_graph.begin();
 				fixture.rd.frames[0].qualification_epoch = 1;
 				fixture.rd.frames[0].fence = RDD::FenceID(93);
@@ -4883,7 +4883,7 @@ struct Access {
 				break;
 			}
 			if (test.phase == 1) {
-				fixture.rd.draw_graph.initialize(&fixture.driver, [](RenderingDeviceDriver *, VectorView<RenderingDeviceDriver::AttachmentLoadOp>, VectorView<RenderingDeviceDriver::AttachmentStoreOp>, void *) { return RenderingDeviceDriver::RenderPassID(); }, 1, RDD::CommandQueueFamilyID(1), 0);
+				fixture.rd.draw_graph.initialize(&fixture.driver, [](RenderingDeviceDriver *, VectorView<RenderingDeviceDriver::AttachmentLoadOp>, VectorView<RenderingDeviceDriver::AttachmentStoreOp>, VectorView<RenderingDeviceDriver::AttachmentLoadOp>, VectorView<RenderingDeviceDriver::AttachmentStoreOp>, void *) { return RenderingDeviceDriver::RenderPassID(); }, 1, RDD::CommandQueueFamilyID(1), 0);
 				fixture.rd.draw_graph.begin();
 				if (!test.record_window) {
 					fixture.rd.frames[0].qualification_epoch = 1;
@@ -5481,7 +5481,7 @@ struct Access {
 				break;
 			}
 			if (test.phase == 1) {
-				fixture.rd.draw_graph.initialize(&fixture.driver, [](RenderingDeviceDriver *, VectorView<RenderingDeviceDriver::AttachmentLoadOp>, VectorView<RenderingDeviceDriver::AttachmentStoreOp>, void *) { return RenderingDeviceDriver::RenderPassID(); }, 1, RDD::CommandQueueFamilyID(1), 0);
+				fixture.rd.draw_graph.initialize(&fixture.driver, [](RenderingDeviceDriver *, VectorView<RenderingDeviceDriver::AttachmentLoadOp>, VectorView<RenderingDeviceDriver::AttachmentStoreOp>, VectorView<RenderingDeviceDriver::AttachmentLoadOp>, VectorView<RenderingDeviceDriver::AttachmentStoreOp>, void *) { return RenderingDeviceDriver::RenderPassID(); }, 1, RDD::CommandQueueFamilyID(1), 0);
 				fixture.rd.draw_graph.begin();
 				fixture.rd.frames[0].qualification_epoch = 1;
 				fixture.rd.frames[0].fence = RDD::FenceID(93);
@@ -5790,7 +5790,7 @@ struct Access {
 				break;
 			}
 			if (test.phase == 1) {
-				fixture.rd.draw_graph.initialize(&fixture.driver, [](RenderingDeviceDriver *, VectorView<RenderingDeviceDriver::AttachmentLoadOp>, VectorView<RenderingDeviceDriver::AttachmentStoreOp>, void *) { return RenderingDeviceDriver::RenderPassID(); }, 1, RDD::CommandQueueFamilyID(1), 0);
+				fixture.rd.draw_graph.initialize(&fixture.driver, [](RenderingDeviceDriver *, VectorView<RenderingDeviceDriver::AttachmentLoadOp>, VectorView<RenderingDeviceDriver::AttachmentStoreOp>, VectorView<RenderingDeviceDriver::AttachmentLoadOp>, VectorView<RenderingDeviceDriver::AttachmentStoreOp>, void *) { return RenderingDeviceDriver::RenderPassID(); }, 1, RDD::CommandQueueFamilyID(1), 0);
 				fixture.rd.draw_graph.begin();
 				fixture.rd.frames[0].qualification_epoch = 1;
 				fixture.rd.frames[0].fence = RDD::FenceID(93);
@@ -12574,7 +12574,7 @@ struct Access {
 			}
 		} probe;
 		probe.fixture = &fixture;
-		fixture.rd.draw_graph.initialize(&fixture.driver, [](RenderingDeviceDriver *, VectorView<RenderingDeviceDriver::AttachmentLoadOp>, VectorView<RenderingDeviceDriver::AttachmentStoreOp>, void *) { return RenderingDeviceDriver::RenderPassID(); }, 1, RDD::CommandQueueFamilyID(1), 0);
+		fixture.rd.draw_graph.initialize(&fixture.driver, [](RenderingDeviceDriver *, VectorView<RenderingDeviceDriver::AttachmentLoadOp>, VectorView<RenderingDeviceDriver::AttachmentStoreOp>, VectorView<RenderingDeviceDriver::AttachmentLoadOp>, VectorView<RenderingDeviceDriver::AttachmentStoreOp>, void *) { return RenderingDeviceDriver::RenderPassID(); }, 1, RDD::CommandQueueFamilyID(1), 0);
 		fixture.rd.draw_graph.begin();
 		const Error initialized = ordinal_initialize(fixture, server, plan, &Probe::receive, &probe);
 		CHECK(initialized == OK);
@@ -12584,7 +12584,7 @@ struct Access {
 		}
 		// Replace prepare_device's quoted timestamp prefix with the actual empty
 		// controlled frame, matching SplitStorage before its original create FIFO.
-		fixture.rd.draw_graph.initialize(&fixture.driver, [](RenderingDeviceDriver *, VectorView<RenderingDeviceDriver::AttachmentLoadOp>, VectorView<RenderingDeviceDriver::AttachmentStoreOp>, void *) { return RenderingDeviceDriver::RenderPassID(); }, 1, RDD::CommandQueueFamilyID(1), 0);
+		fixture.rd.draw_graph.initialize(&fixture.driver, [](RenderingDeviceDriver *, VectorView<RenderingDeviceDriver::AttachmentLoadOp>, VectorView<RenderingDeviceDriver::AttachmentStoreOp>, VectorView<RenderingDeviceDriver::AttachmentLoadOp>, VectorView<RenderingDeviceDriver::AttachmentStoreOp>, void *) { return RenderingDeviceDriver::RenderPassID(); }, 1, RDD::CommandQueueFamilyID(1), 0);
 		fixture.rd.draw_graph.begin();
 		// The ordinary storage row reaches frozen only through its real owner
 		// factory. No resource kind/imported bit or protected frame is edited.
@@ -13020,7 +13020,7 @@ struct Access {
 			REQUIRE(fixture.registry.production_request_locked(ref, false, fixture.request, rd) == OK);
 		}
 		auto &request = *fixture.request;
-		fixture.rd.draw_graph.initialize(&fixture.driver, [](RenderingDeviceDriver *, VectorView<RenderingDeviceDriver::AttachmentLoadOp>, VectorView<RenderingDeviceDriver::AttachmentStoreOp>, void *) { return RenderingDeviceDriver::RenderPassID(); }, 1, RDD::CommandQueueFamilyID(1), 0);
+		fixture.rd.draw_graph.initialize(&fixture.driver, [](RenderingDeviceDriver *, VectorView<RenderingDeviceDriver::AttachmentLoadOp>, VectorView<RenderingDeviceDriver::AttachmentStoreOp>, VectorView<RenderingDeviceDriver::AttachmentLoadOp>, VectorView<RenderingDeviceDriver::AttachmentStoreOp>, void *) { return RenderingDeviceDriver::RenderPassID(); }, 1, RDD::CommandQueueFamilyID(1), 0);
 		fixture.rd.draw_graph.begin();
 		fixture.rd.frames[0].qualification_epoch = 1;
 		fixture.rd.frames[0].fence = RDD::FenceID(93);
@@ -13290,7 +13290,7 @@ struct Access {
 		if (!check_step(open_qualification(&Enrollment::ABI, fixture.ready, fixture.context, fixture.session, { fixture.instance, fixture.holder.handle_serial }, &fixture.qualification).native_error == OK)) {
 			return;
 		}
-		fixture.rd.draw_graph.initialize(&fixture.driver, [](RenderingDeviceDriver *, VectorView<RenderingDeviceDriver::AttachmentLoadOp>, VectorView<RenderingDeviceDriver::AttachmentStoreOp>, void *) { return RenderingDeviceDriver::RenderPassID(); }, 1, RDD::CommandQueueFamilyID(1), 0);
+		fixture.rd.draw_graph.initialize(&fixture.driver, [](RenderingDeviceDriver *, VectorView<RenderingDeviceDriver::AttachmentLoadOp>, VectorView<RenderingDeviceDriver::AttachmentStoreOp>, VectorView<RenderingDeviceDriver::AttachmentLoadOp>, VectorView<RenderingDeviceDriver::AttachmentStoreOp>, void *) { return RenderingDeviceDriver::RenderPassID(); }, 1, RDD::CommandQueueFamilyID(1), 0);
 		fixture.rd.draw_graph.begin();
 		// Freeze prices the real readback suffix from this fixture staging profile.
 		fixture.rd.download_staging_buffers.block_size = 4096;
@@ -14192,7 +14192,7 @@ struct Access {
 			if (!check_step(mesh_row->surfaces[0]->vertex_buffer.is_valid() && mesh_row->surfaces[1]->vertex_buffer.is_valid())) {
 				return;
 			}
-			fixture.rd.draw_graph.initialize(&fixture.driver, [](RenderingDeviceDriver *, VectorView<RenderingDeviceDriver::AttachmentLoadOp>, VectorView<RenderingDeviceDriver::AttachmentStoreOp>, void *) { return RenderingDeviceDriver::RenderPassID(); }, 1, RDD::CommandQueueFamilyID(1), 0);
+			fixture.rd.draw_graph.initialize(&fixture.driver, [](RenderingDeviceDriver *, VectorView<RenderingDeviceDriver::AttachmentLoadOp>, VectorView<RenderingDeviceDriver::AttachmentStoreOp>, VectorView<RenderingDeviceDriver::AttachmentLoadOp>, VectorView<RenderingDeviceDriver::AttachmentStoreOp>, void *) { return RenderingDeviceDriver::RenderPassID(); }, 1, RDD::CommandQueueFamilyID(1), 0);
 			fixture.rd.draw_graph.begin();
 			fixture.rd.frames[0].qualification_epoch = 1;
 			fixture.rd.frames[0].fence = RDD::FenceID(93);
@@ -16648,7 +16648,7 @@ struct Access {
 			REQUIRE(fixture.registry.production_request_locked(ref, false, fixture.request, rd) == OK);
 		}
 		auto &request = *fixture.request;
-		fixture.rd.draw_graph.initialize(&fixture.driver, [](RenderingDeviceDriver *, VectorView<RenderingDeviceDriver::AttachmentLoadOp>, VectorView<RenderingDeviceDriver::AttachmentStoreOp>, void *) { return RenderingDeviceDriver::RenderPassID(); }, 1, RDD::CommandQueueFamilyID(1), 0);
+		fixture.rd.draw_graph.initialize(&fixture.driver, [](RenderingDeviceDriver *, VectorView<RenderingDeviceDriver::AttachmentLoadOp>, VectorView<RenderingDeviceDriver::AttachmentStoreOp>, VectorView<RenderingDeviceDriver::AttachmentLoadOp>, VectorView<RenderingDeviceDriver::AttachmentStoreOp>, void *) { return RenderingDeviceDriver::RenderPassID(); }, 1, RDD::CommandQueueFamilyID(1), 0);
 		fixture.rd.draw_graph.begin();
 		fixture.rd.frames[0].qualification_epoch = 1;
 		fixture.rd.frames[0].fence = RDD::FenceID(93);
@@ -19096,7 +19096,7 @@ struct Access {
 				&fixture.driver,
 				[](RenderingDeviceDriver *,
 						VectorView<RenderingDeviceDriver::AttachmentLoadOp>,
-						VectorView<RenderingDeviceDriver::AttachmentStoreOp>,
+						VectorView<RenderingDeviceDriver::AttachmentStoreOp>, VectorView<RenderingDeviceDriver::AttachmentLoadOp>, VectorView<RenderingDeviceDriver::AttachmentStoreOp>,
 						void *) { return RenderingDeviceDriver::RenderPassID(); },
 				1, RDD::CommandQueueFamilyID(1), 0);
 		fixture.rd.draw_graph.begin();
@@ -19531,7 +19531,7 @@ struct Access {
 		REQUIRE(ordinal_initialize(fixture, server, plan, &OwnedStorageProbe::receive, &probe) == OK);
 		fixture.driver.output_storage_factory = true;
 		fixture.driver.output_storage_fail_at = fail_at;
-		fixture.rd.draw_graph.initialize(&fixture.driver, [](RenderingDeviceDriver *, VectorView<RenderingDeviceDriver::AttachmentLoadOp>, VectorView<RenderingDeviceDriver::AttachmentStoreOp>, void *) { return RenderingDeviceDriver::RenderPassID(); }, 1, RDD::CommandQueueFamilyID(1), 0);
+		fixture.rd.draw_graph.initialize(&fixture.driver, [](RenderingDeviceDriver *, VectorView<RenderingDeviceDriver::AttachmentLoadOp>, VectorView<RenderingDeviceDriver::AttachmentStoreOp>, VectorView<RenderingDeviceDriver::AttachmentLoadOp>, VectorView<RenderingDeviceDriver::AttachmentStoreOp>, void *) { return RenderingDeviceDriver::RenderPassID(); }, 1, RDD::CommandQueueFamilyID(1), 0);
 		fixture.rd.draw_graph.begin();
 		fixture.rd.frames[0].fence = RDD::FenceID(93);
 		fixture.rd.frames[0].command_buffer = RDD::CommandBufferID(90);
@@ -19879,7 +19879,7 @@ struct Access {
 		probe.generation_root = generation_root;
 		REQUIRE(ordinal_initialize(fixture, server, plan, &PipelinePrefixProbe::receive, &probe) == OK);
 		fixture.driver.raster_device = &fixture.rd;
-		fixture.rd.draw_graph.initialize(&fixture.driver, [](RenderingDeviceDriver *, VectorView<RenderingDeviceDriver::AttachmentLoadOp>, VectorView<RenderingDeviceDriver::AttachmentStoreOp>, void *) { return RenderingDeviceDriver::RenderPassID(); }, 1, RDD::CommandQueueFamilyID(1), 0);
+		fixture.rd.draw_graph.initialize(&fixture.driver, [](RenderingDeviceDriver *, VectorView<RenderingDeviceDriver::AttachmentLoadOp>, VectorView<RenderingDeviceDriver::AttachmentStoreOp>, VectorView<RenderingDeviceDriver::AttachmentLoadOp>, VectorView<RenderingDeviceDriver::AttachmentStoreOp>, void *) { return RenderingDeviceDriver::RenderPassID(); }, 1, RDD::CommandQueueFamilyID(1), 0);
 		fixture.rd.draw_graph.begin();
 		fixture.rd.frames[0].fence = RDD::FenceID(93);
 		fixture.rd.frames[0].command_buffer = RDD::CommandBufferID(90);
@@ -20895,7 +20895,7 @@ struct Access {
 		if (root_group) {
 			// Actual empty graph, so no unrelated timestamp command can masquerade
 			// as this original empty request's captured source.
-			fixture.rd.draw_graph.initialize(&fixture.driver, [](RenderingDeviceDriver *, VectorView<RenderingDeviceDriver::AttachmentLoadOp>, VectorView<RenderingDeviceDriver::AttachmentStoreOp>, void *) { return RenderingDeviceDriver::RenderPassID(); }, 1, RDD::CommandQueueFamilyID(1), 0);
+			fixture.rd.draw_graph.initialize(&fixture.driver, [](RenderingDeviceDriver *, VectorView<RenderingDeviceDriver::AttachmentLoadOp>, VectorView<RenderingDeviceDriver::AttachmentStoreOp>, VectorView<RenderingDeviceDriver::AttachmentLoadOp>, VectorView<RenderingDeviceDriver::AttachmentStoreOp>, void *) { return RenderingDeviceDriver::RenderPassID(); }, 1, RDD::CommandQueueFamilyID(1), 0);
 			fixture.rd.draw_graph.begin();
 			fixture.rd.frames[0].fence = RDD::FenceID(93);
 			fixture.rd.frames[0].command_buffer = RDD::CommandBufferID(90);
@@ -21534,7 +21534,7 @@ struct Access {
 		fixture.public_port = true;
 		REQUIRE(ordinal_initialize(fixture, server, plan) == OK);
 		fixture.driver.output_storage_factory = true;
-		fixture.rd.draw_graph.initialize(&fixture.driver, [](RenderingDeviceDriver *, VectorView<RenderingDeviceDriver::AttachmentLoadOp>, VectorView<RenderingDeviceDriver::AttachmentStoreOp>, void *) { return RenderingDeviceDriver::RenderPassID(); }, 1, RDD::CommandQueueFamilyID(1), 0);
+		fixture.rd.draw_graph.initialize(&fixture.driver, [](RenderingDeviceDriver *, VectorView<RenderingDeviceDriver::AttachmentLoadOp>, VectorView<RenderingDeviceDriver::AttachmentStoreOp>, VectorView<RenderingDeviceDriver::AttachmentLoadOp>, VectorView<RenderingDeviceDriver::AttachmentStoreOp>, void *) { return RenderingDeviceDriver::RenderPassID(); }, 1, RDD::CommandQueueFamilyID(1), 0);
 		fixture.rd.draw_graph.begin();
 		// Freeze prices the real readback suffix from this fixture staging profile.
 		fixture.rd.download_staging_buffers.block_size = 4096;
@@ -22434,7 +22434,7 @@ struct Access {
 		bool rejects_public(RID receiver, const Dictionary &wire, Error expected_error, const char *expected_detail) {
 			auto &registry = enrollment.registry;
 			auto *attachment = enrollment.request->attachment;
-			MethodBind *method = ClassDB::get_method("RenderingServer", "particles_scene_connect");
+			const MethodBind *method = ClassDB::get_method("RenderingServer", "particles_scene_connect");
 			if (!method) return false;
 			// Includes every paid row, alignment bytes, and request suffix.
 			Vector<uint8_t> payload_before;
@@ -23003,7 +23003,7 @@ struct Access {
 				}
 				check("connection_typed_height_resolution_rejected_atomic", height_resolution_rejected);
 				auto connects_boundary = [&](const RendererRD::SceneConnectConfig &valid_config) {
-					MethodBind *method = ClassDB::get_method("RenderingServer", "particles_scene_connect");
+					const MethodBind *method = ClassDB::get_method("RenderingServer", "particles_scene_connect");
 					if (!method) return false;
 					const Dictionary wire = connection_wire(valid_config);
 					const auto serial_before = registry.serials.next;

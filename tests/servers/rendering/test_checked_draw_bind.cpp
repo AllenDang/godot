@@ -83,7 +83,7 @@ class TestCheckedBindAccess {
 		Fixture() {
 			rd.driver = &driver;
 			rd.render_thread_id = Thread::get_caller_id();
-			rd.draw_graph.initialize(&driver, [](RDD *, VectorView<RDD::AttachmentLoadOp>, VectorView<RDD::AttachmentStoreOp>, void *) { return RDD::RenderPassID(); }, 1, RDD::CommandQueueFamilyID(1), 0);
+			rd.draw_graph.initialize(&driver, [](RDD *, VectorView<RDD::AttachmentLoadOp>, VectorView<RDD::AttachmentStoreOp>, VectorView<RDD::AttachmentLoadOp>, VectorView<RDD::AttachmentStoreOp>, void *) { return RDD::RenderPassID(); }, 1, RDD::CommandQueueFamilyID(1), 0);
 			rd.draw_graph.begin();
 			begin();
 			vertex_tracker.buffer_driver_id = RDD::BufferID(31);

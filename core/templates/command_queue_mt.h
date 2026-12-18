@@ -147,14 +147,9 @@ class CommandQueueMT {
 		pending.store(true);
 	}
 
-	template <typename T, bool NeedsSync, typename... Args>
-	_FORCE_INLINE_ void _push_internal(Args &&...args) {
-		// Argument construction may reenter this queue. Do it before locking or
-		// reserving a buffer address, then publish the complete command at once.
-		alignas(T) char staged_mem[sizeof(T)];
-		T *staged = memnew_placement(staged_mem, T(std::forward<Args>(args)...));
-		MutexLock mlock(mutex);
-		create_command(staged);
+	template <typename T, bool NeedsSync>
+	_FORCE_INLINE_ void _push_internal(MutexLock<BinaryMutex> &p_lock, const T *p_staged) {
+		create_command(p_staged);
 		// The queue now owns the payload; raw staging storage is not destroyed.
 
 		if (pump_task_id != WorkerThreadPool::INVALID_TASK_ID) {
@@ -163,8 +158,17 @@ class CommandQueueMT {
 
 		if constexpr (NeedsSync) {
 			sync_tail++;
-			_wait_for_sync(mlock);
+			_wait_for_sync(p_lock);
 		}
+	}
+
+	_FORCE_INLINE_ void _sync_internal(MutexLock<BinaryMutex> &p_lock) {
+		using MethodType = decltype(&CommandQueueMT::_no_op);
+		using CommandType = Command<CommandQueueMT, MethodType, true>;
+		static_assert(sizeof(CommandType) <= MAX_COMMAND_SIZE);
+		alignas(CommandType) char staged_mem[sizeof(CommandType)];
+		CommandType *staged = memnew_placement(staged_mem, CommandType(this, &CommandQueueMT::_no_op));
+		_push_internal<CommandType, true>(p_lock, staged);
 	}
 
 	_FORCE_INLINE_ void _prevent_sync_wraparound() {
@@ -188,8 +192,7 @@ class CommandQueueMT {
 
 		if (unlikely(flush_read_ptr)) {
 			// Another thread is flushing.
-			lock.temp_unlock(); // Not really temp.
-			sync();
+			_sync_internal(lock);
 			flushing = false;
 			return;
 		}
@@ -282,7 +285,12 @@ public:
 		// Standard command, no sync.
 		using CommandType = Command<T, M, false, Args...>;
 		static_assert(sizeof(CommandType) <= MAX_COMMAND_SIZE);
-		_push_internal<CommandType, false>(p_instance, p_method, std::forward<Args>(p_args)...);
+		// Argument construction may reenter this queue. Do it before locking or
+		// reserving a buffer address, then publish the complete command at once.
+		alignas(CommandType) char staged_mem[sizeof(CommandType)];
+		CommandType *staged = memnew_placement(staged_mem, CommandType(p_instance, p_method, std::forward<Args>(p_args)...));
+		MutexLock lock(mutex);
+		_push_internal<CommandType, false>(lock, staged);
 	}
 
 	template <typename T, typename M, typename... Args>
@@ -290,7 +298,12 @@ public:
 		// Standard command, sync.
 		using CommandType = Command<T, M, true, Args...>;
 		static_assert(sizeof(CommandType) <= MAX_COMMAND_SIZE);
-		_push_internal<CommandType, true>(p_instance, p_method, std::forward<Args>(p_args)...);
+		// Argument construction may reenter this queue. Do it before locking or
+		// reserving a buffer address, then publish the complete command at once.
+		alignas(CommandType) char staged_mem[sizeof(CommandType)];
+		CommandType *staged = memnew_placement(staged_mem, CommandType(p_instance, p_method, std::forward<Args>(p_args)...));
+		MutexLock lock(mutex);
+		_push_internal<CommandType, true>(lock, staged);
 	}
 
 	template <typename T, typename M, typename R, typename... Args>
@@ -298,7 +311,12 @@ public:
 		// Command with return value, sync.
 		using CommandType = CommandRet<T, M, R, Args...>;
 		static_assert(sizeof(CommandType) <= MAX_COMMAND_SIZE);
-		_push_internal<CommandType, true>(p_instance, p_method, r_ret, std::forward<Args>(p_args)...);
+		// Argument construction may reenter this queue. Do it before locking or
+		// reserving a buffer address, then publish the complete command at once.
+		alignas(CommandType) char staged_mem[sizeof(CommandType)];
+		CommandType *staged = memnew_placement(staged_mem, CommandType(p_instance, p_method, r_ret, std::forward<Args>(p_args)...));
+		MutexLock lock(mutex);
+		_push_internal<CommandType, true>(lock, staged);
 	}
 
 	_FORCE_INLINE_ void flush_if_pending() {
@@ -312,7 +330,8 @@ public:
 	}
 
 	void sync() {
-		push_and_sync(this, &CommandQueueMT::_no_op);
+		MutexLock lock(mutex);
+		_sync_internal(lock);
 	}
 
 	void wait_and_flush() {

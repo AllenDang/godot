@@ -157,7 +157,7 @@ uint32_t MetalHeapAllocator::_pool_for_options(MTL::ResourceOptions p_options) {
 	if (storage == MTL::StorageModeShared) {
 		return cache == MTL::CPUCacheModeWriteCombined ? POOL_SHARED_WC : POOL_SHARED;
 	}
-	// Private and Memoryless both land in the private pool.
+	// Private buffers land in the private pool.
 	return POOL_PRIVATE;
 }
 
@@ -178,9 +178,7 @@ uint32_t MetalHeapAllocator::select_pool(MTL::ResourceOptions p_options, uint64_
 }
 
 uint32_t MetalHeapAllocator::_pool_for_texture(const MTL::TextureDescriptor *p_desc, uint64_t p_size) {
-	// Memoryless textures may be placed into any heap:
-	// newTextureWithDescriptor:offset: permits StorageModeMemoryless
-	// regardless of the heap's storage mode.
+	// StorageModeMemoryless textures bypass placement heaps in new_texture().
 	const bool is_shared = p_desc->storageMode() == MTL::StorageModeShared;
 	if (p_size <= SMALL_ALLOC_THRESHOLD) {
 		return is_shared ? POOL_SHARED_SMALL : POOL_PRIVATE_SMALL;
@@ -533,6 +531,12 @@ bool MetalHeapAllocator::texture_allocation_quote(const MTL::TextureDescriptor *
 }
 
 MetalTexture MetalHeapAllocator::new_texture(const MTL::TextureDescriptor *p_desc) {
+	if (p_desc->storageMode() == MTL::StorageModeMemoryless) {
+		// Memoryless textures have no backing store and cannot be placed in a Private or Shared MTL::Heap.
+		MetalTexture result;
+		result.texture = NS::TransferPtr(device->newTexture(p_desc));
+		return result;
+	}
 	TextureAllocationQuote quote;
 	MetalTexture result;
 	if (!texture_allocation_quote(p_desc, quote)) {

@@ -97,7 +97,7 @@ HashMap<String, GLTFAnimation::Channel<Variant>> &GLTFAnimation::get_pointer_tra
 }
 
 bool GLTFAnimation::is_empty_of_tracks() const {
-	return node_tracks.is_empty() && pointer_tracks.is_empty();
+	return node_tracks.is_empty() && pointer_tracks.is_empty() && acl_data.bytes.is_empty();
 }
 
 GLTFAnimation::GLTFAnimation() {

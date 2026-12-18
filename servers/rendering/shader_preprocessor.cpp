@@ -1354,8 +1354,11 @@ Error ShaderPreprocessor::preprocess(const String &p_code, const String &p_filen
 
 		if (rendering_method == "forward_plus") {
 			insert_builtin_define("CURRENT_RENDERER", _MKSTR(2), pp_state);
-		} else if (rendering_method == "mobile") {
+		} else if (rendering_method == "mobile" || rendering_method == "ange_unified") {
 			insert_builtin_define("CURRENT_RENDERER", _MKSTR(1), pp_state);
+			if (rendering_method == "ange_unified") {
+				insert_builtin_define("ANGE_UNIFIED_RENDERER", _MKSTR(1), pp_state);
+			}
 		} else { // gl_compatibility
 			insert_builtin_define("CURRENT_RENDERER", _MKSTR(0), pp_state);
 		}

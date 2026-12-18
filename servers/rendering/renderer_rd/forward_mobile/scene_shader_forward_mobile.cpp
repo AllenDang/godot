@@ -95,6 +95,10 @@ void SceneShaderForwardMobile::ShaderData::set_code(const String &p_code) {
 	uses_sss = false;
 	uses_transmittance = false;
 	uses_time = false;
+	uses_vertex_view_or_projection = false;
+	uses_override_position = false;
+	uses_z_clip_scale = false;
+	uses_skip_vertex_transform = false;
 	writes_modelview_or_projection = false;
 	uses_world_coordinates = false;
 	uses_particle_trails = false;
@@ -220,6 +224,10 @@ void SceneShaderForwardMobile::ShaderData::set_code(const String &p_code) {
 	}
 	uses_vertex_time = gen_code.uses_vertex_time;
 	uses_fragment_time = gen_code.uses_fragment_time;
+	uses_vertex_view_or_projection = gen_code.uses_vertex_view_or_projection;
+	uses_override_position = gen_code.defines.has("#define OVERRIDE_POSITION\n");
+	uses_z_clip_scale = gen_code.defines.has("#define Z_CLIP_SCALE_USED\n");
+	uses_skip_vertex_transform = gen_code.defines.has("#define SKIP_TRANSFORM_USED\n");
 	uses_screen_texture_mipmaps = gen_code.uses_screen_texture_mipmaps;
 	uses_screen_texture = gen_code.uses_screen_texture;
 	uses_depth_texture = gen_code.uses_depth_texture;
@@ -393,7 +401,7 @@ Error SceneShaderForwardMobile::ShaderData::get_external_pipeline_key(const Rend
 			return ERR_INVALID_PARAMETER;
 		}
 	} else if (request.pass == ExternalPacketPass::MOTION) {
-		if (p_transparent || key.version != SceneShaderForwardMobile::SHADER_VERSION_MOTION_VECTORS_MULTIVIEW) {
+		if (p_transparent || (key.version != SceneShaderForwardMobile::SHADER_VERSION_MOTION_VECTORS && key.version != SceneShaderForwardMobile::SHADER_VERSION_MOTION_VECTORS_MULTIVIEW)) {
 			return ERR_INVALID_PARAMETER;
 		}
 	} else if (key.version != SceneShaderForwardMobile::SHADER_VERSION_SHADOW_PASS && key.version != SceneShaderForwardMobile::SHADER_VERSION_SHADOW_PASS_DP) {
@@ -454,7 +462,8 @@ SceneShaderForwardMobile::ShaderData::NativePipelineValueState SceneShaderForwar
 			RD::COMPARE_OP_ALWAYS,
 		};
 
-		uint32_t stencil_mask = 255;
+		// Reserve stencil bit 0x80 for FloraTileVis hardware Early-Stencil tile skipping.
+		uint32_t stencil_mask = 0x7F;
 
 		RD::PipelineDepthStencilState::StencilOperationState op;
 		op.fail = RD::STENCIL_OP_KEEP;
@@ -509,12 +518,14 @@ SceneShaderForwardMobile::ShaderData::NativePipelineValueState SceneShaderForwar
 			multisample_state.enable_alpha_to_one = true;
 		}
 
-		if (p_pipeline_key.version == SHADER_VERSION_COLOR_PASS || p_pipeline_key.version == SHADER_VERSION_COLOR_PASS_MULTIVIEW || p_pipeline_key.version == SHADER_VERSION_LIGHTMAP_COLOR_PASS || p_pipeline_key.version == SHADER_VERSION_LIGHTMAP_COLOR_PASS_MULTIVIEW || p_pipeline_key.version == SHADER_VERSION_MOTION_VECTORS_MULTIVIEW) {
+		if (p_pipeline_key.version == SHADER_VERSION_COLOR_PASS || p_pipeline_key.version == SHADER_VERSION_COLOR_PASS_MULTIVIEW || p_pipeline_key.version == SHADER_VERSION_LIGHTMAP_COLOR_PASS || p_pipeline_key.version == SHADER_VERSION_LIGHTMAP_COLOR_PASS_MULTIVIEW) {
 			blend_state = blend_state_blend;
 			if (depth_draw == DEPTH_DRAW_OPAQUE && !uses_alpha_clip) {
 				// Alpha does not write to depth.
 				depth_stencil_state.enable_depth_write = false;
 			}
+		} else if (p_pipeline_key.version == SHADER_VERSION_MOTION_VECTORS || p_pipeline_key.version == SHADER_VERSION_MOTION_VECTORS_MULTIVIEW) {
+			blend_state = blend_state_opaque;
 		} else if (p_pipeline_key.version == SHADER_VERSION_SHADOW_PASS || p_pipeline_key.version == SHADER_VERSION_SHADOW_PASS_MULTIVIEW || p_pipeline_key.version == SHADER_VERSION_SHADOW_PASS_DP) {
 			// Contains nothing.
 		} else if (p_pipeline_key.version == SHADER_VERSION_DEPTH_PASS_WITH_MATERIAL) {
@@ -524,7 +535,7 @@ SceneShaderForwardMobile::ShaderData::NativePipelineValueState SceneShaderForwar
 			// Do not use this version (error case).
 		}
 	} else {
-		if (p_pipeline_key.version == SHADER_VERSION_COLOR_PASS || p_pipeline_key.version == SHADER_VERSION_COLOR_PASS_MULTIVIEW || p_pipeline_key.version == SHADER_VERSION_LIGHTMAP_COLOR_PASS || p_pipeline_key.version == SHADER_VERSION_LIGHTMAP_COLOR_PASS_MULTIVIEW || p_pipeline_key.version == SHADER_VERSION_MOTION_VECTORS_MULTIVIEW) {
+		if (p_pipeline_key.version == SHADER_VERSION_COLOR_PASS || p_pipeline_key.version == SHADER_VERSION_COLOR_PASS_MULTIVIEW || p_pipeline_key.version == SHADER_VERSION_LIGHTMAP_COLOR_PASS || p_pipeline_key.version == SHADER_VERSION_LIGHTMAP_COLOR_PASS_MULTIVIEW || p_pipeline_key.version == SHADER_VERSION_MOTION_VECTORS || p_pipeline_key.version == SHADER_VERSION_MOTION_VECTORS_MULTIVIEW) {
 			blend_state = blend_state_opaque;
 		} else if (p_pipeline_key.version == SHADER_VERSION_SHADOW_PASS || p_pipeline_key.version == SHADER_VERSION_SHADOW_PASS_MULTIVIEW || p_pipeline_key.version == SHADER_VERSION_SHADOW_PASS_DP) {
 			// Contains nothing.
@@ -1121,6 +1132,7 @@ void SceneShaderForwardMobile::init(const String p_defines) {
 				push_ordinary_variant(next_lazy_group++, base_define + "\n#define MODE_RENDER_DEPTH\n#define SHADOW_PASS\n", false); // SHADER_VERSION_SHADOW_PASS, should probably change this to MODE_RENDER_SHADOW because we don't have a depth pass here...
 				push_ordinary_variant(next_lazy_group++, base_define + "\n#define MODE_RENDER_DEPTH\n#define MODE_DUAL_PARABOLOID\n#define SHADOW_PASS\n", false); // SHADER_VERSION_SHADOW_PASS_DP
 				push_ordinary_variant(next_lazy_group++, base_define + "\n#define MODE_RENDER_DEPTH\n#define MODE_RENDER_MATERIAL\n", false); // SHADER_VERSION_DEPTH_PASS_WITH_MATERIAL
+				push_ordinary_variant(next_lazy_group++, base_define + "\n#define MODE_RENDER_MOTION_VECTORS\n", false); // SHADER_VERSION_MOTION_VECTORS
 
 				// Multiview versions of our shaders.
 				push_ordinary_variant(ubershader ? next_lazy_group++ : base_multiview_group, base_define + "\n#define USE_MULTIVIEW\n", false); // SHADER_VERSION_COLOR_PASS_MULTIVIEW

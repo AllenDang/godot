@@ -1,0 +1,501 @@
+/**************************************************************************/
+/*  world_voxel_gi.cpp                                                    */
+/**************************************************************************/
+/*                         This file is part of:                          */
+/*                             GODOT ENGINE                               */
+/*                        https://godotengine.org                         */
+/**************************************************************************/
+/* Copyright (c) 2014-present Godot Engine contributors (see AUTHORS.md). */
+/* Copyright (c) 2007-2014 Juan Linietsky, Ariel Manzur.                  */
+/*                                                                        */
+/* Permission is hereby granted, free of charge, to any person obtaining  */
+/* a copy of this software and associated documentation files (the        */
+/* "Software"), to deal in the Software without restriction, including    */
+/* without limitation the rights to use, copy, modify, merge, publish,    */
+/* distribute, sublicense, and/or sell copies of the Software, and to     */
+/* permit persons to whom the Software is furnished to do so, subject to  */
+/* the following conditions:                                              */
+/*                                                                        */
+/* The above copyright notice and this permission notice shall be         */
+/* included in all copies or substantial portions of the Software.        */
+/*                                                                        */
+/* THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND,        */
+/* EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF     */
+/* MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. */
+/* IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY   */
+/* CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT,   */
+/* TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE      */
+/* SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.                 */
+/**************************************************************************/
+
+#include "world_voxel_gi.h"
+
+#include "core/config/project_settings.h"
+#include "servers/rendering/renderer_rd/storage_rd/light_storage.h"
+#include "servers/rendering/renderer_rd/uniform_set_cache_rd.h"
+#include "servers/rendering/storage/camera_attributes_storage.h"
+#include "servers/rendering/storage/utilities.h"
+
+namespace RendererSceneRenderImplementation {
+
+namespace {
+struct alignas(16) VoxelParams {
+	float origin_scale[4];
+	float sun_direction[4];
+	float sun_power[4];
+	uint32_t counts[4];
+};
+struct alignas(16) VoxelLight {
+	float position_range[4];
+	float direction_cosine[4];
+	float power_attenuation[4];
+	uint32_t mask[4];
+	float shape[4];
+};
+static_assert(sizeof(VoxelParams) == 64 && sizeof(VoxelLight) == 80);
+} // namespace
+
+void WorldVoxelGI::allocate_volume(Volume &r_volume) {
+	RD *rd = RD::get_singleton();
+	r_volume.geometry = rd->storage_buffer_create(GEOMETRY_BYTES);
+	rd->buffer_clear(r_volume.geometry, 0, GEOMETRY_BYTES);
+	r_volume.geometry_dirty = false;
+	r_volume.params = rd->uniform_buffer_create(sizeof(VoxelParams));
+	RD::TextureFormat tf;
+	tf.texture_type = RD::TEXTURE_TYPE_3D;
+	tf.format = RD::DATA_FORMAT_R16G16B16A16_SFLOAT;
+	tf.width = 64; // Surface radiance and escaped environment, side by side.
+	tf.height = 16;
+	tf.depth = 32 * 6;
+	tf.usage_bits = RD::TEXTURE_USAGE_SAMPLING_BIT | RD::TEXTURE_USAGE_STORAGE_BIT;
+	r_volume.probes = rd->texture_create(tf, RD::TextureView());
+	r_volume.clear_set = RID();
+	r_volume.light_set = RID();
+	r_volume.trace_set = RID();
+	r_volume.gather_set = RID();
+	r_volume.reflect_set = RID();
+}
+
+void WorldVoxelGI::initialize(bool p_array_sky) {
+	default_reflections = GLOBAL_GET("rendering/reflections/world_space/enabled");
+	RD *rd = RD::get_singleton();
+	allocate_volume(volumes[published]);
+	RD::TextureFormat tf;
+	tf.texture_type = RD::TEXTURE_TYPE_3D;
+	tf.format = RD::DATA_FORMAT_R16G16B16A16_SFLOAT;
+	tf.width = 64 * 3;
+	tf.height = 32 * 2;
+	tf.depth = 64;
+	tf.usage_bits = RD::TEXTURE_USAGE_SAMPLING_BIT | RD::TEXTURE_USAGE_STORAGE_BIT;
+	lit_faces = rd->texture_create(tf, RD::TextureView());
+	tf.width = 32;
+	tf.height = 16;
+	tf.depth = 32 * 6;
+	incident = rd->texture_create(tf, RD::TextureView());
+	const int requested_rays = GLOBAL_GET("rendering/global_illumination/ange_unified/world_probe_ray_count");
+	default_rays = requested_rays <= 32 ? 32 : 64;
+	tf = RD::TextureFormat();
+	tf.width = 128;
+	tf.height = 128;
+	tf.format = RD::DATA_FORMAT_R8_UNORM;
+	tf.usage_bits = RD::TEXTURE_USAGE_COLOR_ATTACHMENT_BIT | RD::TEXTURE_USAGE_TRANSIENT_BIT;
+	tf.is_discardable = true;
+	raster_target = rd->texture_create(tf, RD::TextureView());
+	framebuffer = rd->framebuffer_create({ raster_target });
+	RD::SamplerState linear;
+	linear.min_filter = RD::SAMPLER_FILTER_LINEAR;
+	linear.mag_filter = RD::SAMPLER_FILTER_LINEAR;
+	sampler = rd->sampler_create(linear);
+	Vector<String> variants = { "" };
+	const Vector<String> ray_variants = { "#define ANGE_WORLD_PROBE_RAYS 32\n", "#define ANGE_WORLD_PROBE_RAYS 64\n" };
+	String boundary_defines;
+	if (p_array_sky) {
+		boundary_defines += "#define USE_RADIANCE_OCTMAP_ARRAY\n";
+	}
+#ifdef REAL_T_IS_DOUBLE
+	boundary_defines += "#define USE_DOUBLE_PRECISION\n";
+#endif
+	boundary_shader.initialize(ray_variants, boundary_defines, {}, { ShaderRD::DynamicBuffer::encode(0, 0) });
+	boundary_version = boundary_shader.version_create();
+	clear_shader.initialize(variants);
+	clear_version = clear_shader.version_create();
+	clear_pipeline = rd->compute_pipeline_create(clear_shader.version_get_shader(clear_version, 0));
+	light_shader.initialize(variants);
+	light_version = light_shader.version_create();
+	light_pipeline = rd->compute_pipeline_create(light_shader.version_get_shader(light_version, 0));
+	bounce_shader.initialize(variants);
+	bounce_version = bounce_shader.version_create();
+	bounce_pipeline = rd->compute_pipeline_create(bounce_shader.version_get_shader(bounce_version, 0));
+	trace_shader.initialize(ray_variants);
+	trace_version = trace_shader.version_create();
+	probe_shader.initialize(ray_variants);
+	probe_version = probe_shader.version_create();
+	set_probe_rays(default_rays);
+}
+
+void WorldVoxelGI::set_probe_rays(uint32_t p_rays) {
+	if (active_rays == p_rays) {
+		return;
+	}
+	RD *rd = RD::get_singleton();
+	if (active_rays != 0) {
+		for (RID resource : { boundary_pipeline, trace_pipeline, probe_pipeline, cached_gather_pipeline, boundary_radiance, ray_hits }) {
+			if (resource.is_valid()) {
+				rd->free_rid(resource);
+			}
+		}
+	}
+	active_rays = p_rays;
+	ray_variant = p_rays == 64 ? 1 : 0;
+	boundary_pipeline = rd->compute_pipeline_create(boundary_shader.version_get_shader(boundary_version, ray_variant));
+	trace_pipeline = rd->compute_pipeline_create(trace_shader.version_get_shader(trace_version, ray_variant));
+	probe_pipeline = rd->compute_pipeline_create(probe_shader.version_get_shader(probe_version, ray_variant));
+	RD::PipelineSpecializationConstant spec;
+	spec.type = RD::PIPELINE_SPECIALIZATION_CONSTANT_TYPE_BOOL;
+	spec.constant_id = 0;
+	spec.bool_value = false;
+	cached_gather_pipeline = rd->compute_pipeline_create(probe_shader.version_get_shader(probe_version, ray_variant), { spec });
+	boundary_radiance = rd->storage_buffer_create(8 * p_rays * 8 * sizeof(float));
+	ray_hits = rd->storage_buffer_create(32 * 16 * 32 * p_rays * sizeof(uint32_t));
+	for (Volume &v : volumes) {
+		v.trace_set = RID();
+		v.gather_set = RID();
+	}
+	boundary_uset_cache = BoundaryUsetCache();
+	valid = false;
+}
+
+void WorldVoxelGI::free() {
+	RD *rd = RD::get_singleton();
+	for (Volume &volume : volumes) {
+		volume.clear_set = RID();
+		volume.light_set = RID();
+		volume.trace_set = RID();
+		volume.gather_set = RID();
+		volume.reflect_set = RID();
+		if (volume.geometry.is_valid()) {
+			rd->free_rid(volume.geometry);
+			rd->free_rid(volume.params);
+			rd->free_rid(volume.probes);
+		}
+	}
+	boundary_uset_cache = BoundaryUsetCache();
+	for (RID id : { framebuffer, raster_target, lights, lit_faces, incident, ray_hits, boundary_radiance, boundary_pipeline, clear_pipeline, sampler, light_pipeline, bounce_pipeline, trace_pipeline, probe_pipeline, cached_gather_pipeline }) {
+		if (id.is_valid()) {
+			rd->free_rid(id);
+		}
+	}
+	boundary_shader.version_free(boundary_version);
+	clear_shader.version_free(clear_version);
+	bounce_shader.version_free(bounce_version);
+	light_shader.version_free(light_version);
+	trace_shader.version_free(trace_version);
+	probe_shader.version_free(probe_version);
+}
+
+AABB WorldVoxelGI::request_region(ObjectID p_owner, RID p_scenario, RID p_environment, uint32_t p_layers, const Vector3 &p_camera, uint64_t p_frame, int p_rays, uint32_t p_refresh_frames, bool p_reflections) {
+	set_probe_rays(p_rays == 0 ? default_rays : uint32_t(p_rays));
+	if (reflections_enabled != p_reflections) {
+		reflections_enabled = p_reflections;
+		valid = false;
+	}
+	const Vector3 size(32, 16, 32);
+	const AABB next((p_camera + Vector3(0.5, 0.5, 0.5)).floor() - size * 0.5, size);
+	const bool same_view = owner == p_owner && scenario == p_scenario && layers == p_layers && environment == p_environment;
+	const Vector3 shift = (next.position - volumes[published].bounds.position).abs();
+	// A camera cut or an incompatible view must never sample the old scene. A
+	// walking camera can use its completed world-space grid during the refresh.
+	const bool immediate = !valid || !same_view || shift[shift.max_axis_index()] >= size.y * 0.25f;
+	// First-hit traversal is substantially heavier than the three cached gathers.
+	// When p_refresh_frames >= 6, amortize across the full double-buffered window:
+	// Frame 0 = voxel capture + sky boundary only; middle frames = light + Z-slab trace/probe;
+	// final 3 frames = 1 bounce per frame (publishing on bounce 3). Immediate builds stay 1-frame.
+	const uint64_t gi_epoch = RendererUtilities::get_gi_scene_mutation_epoch();
+	const bool in_flight = next_group_z >= 0 || pending_bounce > 0;
+	if (!immediate && p_refresh_frames > 1 && in_flight) {
+		return AABB();
+	}
+	if (!immediate && !in_flight && next == volumes[published].bounds &&
+			(published_gi_epoch == gi_epoch || p_frame - last_refresh < p_refresh_frames)) {
+		return AABB();
+	}
+	const bool full_amortize = !immediate && p_refresh_frames >= 6u;
+	uint32_t frames = 1u;
+	if (full_amortize) {
+		const uint32_t trace_frames = CLAMP(p_refresh_frames - 4u, 1u, uint32_t(PROBE_GROUPS_Z));
+		frames = trace_frames;
+		groups_per_frame = Math::division_round_up(uint32_t(PROBE_GROUPS_Z), trace_frames);
+		defer_scatter = false;
+		defer_integrate = true;
+		split_bounces = true;
+	} else {
+		frames = immediate ? 1u : CLAMP(p_refresh_frames, 1u, 4u);
+		groups_per_frame = Math::division_round_up(uint32_t(PROBE_GROUPS_Z), frames);
+		defer_scatter = !immediate && p_refresh_frames > 4;
+		defer_integrate = false;
+		split_bounces = false;
+	}
+	building = (immediate || (!full_amortize && frames == 1u)) ? published : 1 - published;
+	if (building == published) {
+		valid = false;
+	}
+	volumes[building].bounds = next;
+	next_group_z = -1;
+	pending_bounce = 0;
+	capture_defer_pending = false;
+	owner = p_owner;
+	scenario = p_scenario;
+	environment = p_environment;
+	layers = p_layers;
+	last_refresh = p_frame;
+	// Allow one amortized settle refresh after an immediate scene-mount/camera-cut capture
+	// (when sky/async textures/lights may still settle on frame 0), then gate steady-state to 0 ms.
+	building_gi_epoch = immediate ? 0u : gi_epoch;
+	return next;
+}
+
+void WorldVoxelGI::begin_capture(const RenderDataRD *p_data, const Vector3 &p_sun_direction, const Color &p_sun_power, uint32_t p_sun_mask, bool p_physical_units) {
+	RD *rd = RD::get_singleton();
+	Volume &volume = volumes[building];
+	if (volume.geometry.is_null()) {
+		allocate_volume(volume);
+	}
+	next_group_z = 0;
+	pending_bounce = 0;
+	capture_defer_pending = defer_integrate;
+	last_step_frame = UINT64_MAX;
+	volume.reflection_atlas = p_data->reflection_atlas;
+	volume.region_layers = p_data->render_sdfgi_regions[0].world_region_layers;
+	if (volume.geometry_dirty) {
+		if (volume.clear_set.is_null() || !rd->uniform_set_is_valid(volume.clear_set)) {
+			volume.clear_set = UniformSetCacheRD::get_singleton()->get_cache(clear_shader.version_get_shader(clear_version, 0), 0,
+					RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 0, volume.geometry));
+		}
+		RD::ComputeListID cl = rd->compute_list_begin();
+		rd->compute_list_bind_compute_pipeline(cl, clear_pipeline);
+		rd->compute_list_bind_uniform_set(cl, volume.clear_set, 0);
+		const uint32_t pc_cells[4] = { 0u, 0u, 0u, 0u };
+		rd->compute_list_set_push_constant(cl, pc_cells, sizeof(pc_cells));
+		rd->compute_list_dispatch(cl, 16, 8, 16);
+		rd->compute_list_add_barrier(cl);
+		const uint32_t pc_bricks[4] = { 1u, 0u, 0u, 0u };
+		rd->compute_list_set_push_constant(cl, pc_bricks, sizeof(pc_bricks));
+		rd->compute_list_dispatch(cl, 1, 1, 1);
+		rd->compute_list_end();
+	}
+	volume.geometry_dirty = true;
+	VoxelParams gpu = {};
+	for (int k = 0; k < 3; k++) {
+		gpu.origin_scale[k] = volume.bounds.position[k];
+		gpu.sun_direction[k] = p_sun_direction[k];
+		gpu.sun_power[k] = p_sun_power[k];
+	}
+	gpu.origin_scale[3] = 2.0f;
+	LocalVector<VoxelLight> local;
+	auto *storage = RendererRD::LightStorage::get_singleton();
+	float exposure = p_data->camera_attributes.is_valid() ? RendererCameraAttributes::get_singleton()->camera_attributes_get_exposure_normalization_factor(p_data->camera_attributes) : 1.0f;
+	gpu.sun_power[3] = exposure;
+	if (p_data->sdfgi_update_data && p_data->sdfgi_update_data->update_static) {
+		const PagedArray<RID> &region_lights = p_data->sdfgi_update_data->static_positional_lights[0];
+		for (uint32_t i = 0; i < region_lights.size(); i++) {
+			RID li = region_lights[i];
+			RID base = storage->light_instance_get_base_light(li);
+			RSE::LightType type = storage->light_get_type(base);
+			if (type == RSE::LIGHT_DIRECTIONAL) {
+				continue;
+			}
+			Transform3D transform = storage->light_instance_get_base_transform(li);
+			Vector3 dir = -transform.basis.get_column(2).normalized();
+			Color color = storage->light_get_color(base).srgb_to_linear();
+			float energy = storage->light_get_param(base, RSE::LIGHT_PARAM_ENERGY) * storage->light_get_param(base, RSE::LIGHT_PARAM_INDIRECT_ENERGY) * exposure;
+			if (p_physical_units) {
+				float solid_angle = type == RSE::LIGHT_OMNI ? 4.0f : (type == RSE::LIGHT_AREA ? 2.0f : 1.0f);
+				energy *= storage->light_get_param(base, RSE::LIGHT_PARAM_INTENSITY) / (Math::PI * solid_angle);
+			} else {
+				energy *= Math::PI;
+			}
+			if (storage->light_is_negative(base)) {
+				energy = -energy;
+			}
+			if (Math::is_zero_approx(energy)) {
+				continue;
+			}
+			VoxelLight light = {};
+			light.mask[0] = storage->light_get_cull_mask(base);
+			for (int k = 0; k < 3; k++) {
+				light.position_range[k] = transform.origin[k];
+				light.direction_cosine[k] = dir[k];
+				light.power_attenuation[k] = color[k] * energy;
+			}
+			light.position_range[3] = MAX(0.001f, storage->light_get_param(base, RSE::LIGHT_PARAM_RANGE));
+			light.power_attenuation[3] = storage->light_get_param(base, RSE::LIGHT_PARAM_ATTENUATION);
+			if (type == RSE::LIGHT_SPOT) {
+				light.shape[3] = 1.0f;
+				light.shape[0] = 1.0f / MAX(0.001f, storage->light_get_param(base, RSE::LIGHT_PARAM_SPOT_ATTENUATION));
+				light.direction_cosine[3] = Math::cos(Math::deg_to_rad(storage->light_get_param(base, RSE::LIGHT_PARAM_SPOT_ANGLE)));
+			} else if (type == RSE::LIGHT_AREA) {
+				const Vector2 size = storage->light_area_get_size(base);
+				light.shape[3] = 2.0f;
+				light.shape[1] = size.x * 0.5f;
+				light.shape[2] = size.y * 0.5f;
+				if (storage->light_area_get_normalize_energy(base)) {
+					for (int k = 0; k < 3; k++) {
+						light.power_attenuation[k] /= MAX(0.001f, float(size.x * size.y));
+					}
+				}
+			}
+			local.push_back(light);
+		}
+	}
+	gpu.counts[0] = local.size();
+	gpu.counts[1] = p_sun_mask;
+	gpu.counts[2] = reflections_enabled;
+	const uint32_t needed = MAX(1u, local.size());
+	if (needed > light_capacity) {
+		if (lights.is_valid()) {
+			rd->free_rid(lights);
+		}
+		light_capacity = Math::next_power_of_2(needed);
+		lights = rd->storage_buffer_create(light_capacity * sizeof(VoxelLight));
+		for (Volume &v : volumes) {
+			v.light_set = RID();
+		}
+	}
+	if (!local.is_empty()) {
+		rd->buffer_update(lights, 0, local.size() * sizeof(VoxelLight), local.ptr());
+	}
+	rd->buffer_update(volume.params, 0, sizeof(gpu), &gpu);
+}
+
+void WorldVoxelGI::update_boundary(RID p_camera, RID p_sky, RID p_next_sky) {
+	RD *rd = RD::get_singleton();
+	RID set;
+	if (boundary_uset_cache.camera == p_camera && boundary_uset_cache.sky == p_sky && boundary_uset_cache.next_sky == p_next_sky &&
+			boundary_uset_cache.uset.is_valid() && rd->uniform_set_is_valid(boundary_uset_cache.uset)) {
+		set = boundary_uset_cache.uset;
+	} else {
+		set = UniformSetCacheRD::get_singleton()->get_cache(boundary_shader.version_get_shader(boundary_version, ray_variant), 0,
+				RD::Uniform(RD::UNIFORM_TYPE_UNIFORM_BUFFER_DYNAMIC, 0, p_camera), RD::Uniform(RD::UNIFORM_TYPE_TEXTURE, 1, p_sky),
+				RD::Uniform(RD::UNIFORM_TYPE_TEXTURE, 2, p_next_sky), RD::Uniform(RD::UNIFORM_TYPE_SAMPLER, 3, sampler),
+				RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 4, boundary_radiance));
+		boundary_uset_cache = { p_camera, p_sky, p_next_sky, set };
+	}
+	RD::ComputeListID cl = rd->compute_list_begin();
+	rd->compute_list_bind_compute_pipeline(cl, boundary_pipeline);
+	rd->compute_list_bind_uniform_set(cl, set, 0);
+	rd->compute_list_dispatch(cl, 8, 1, 1);
+	rd->compute_list_end();
+}
+
+void WorldVoxelGI::integrate(uint64_t p_frame) {
+	if ((next_group_z < 0 && pending_bounce == 0) || last_step_frame == p_frame) {
+		return;
+	}
+	last_step_frame = p_frame;
+	if (capture_defer_pending) {
+		capture_defer_pending = false;
+		return;
+	}
+	Volume &volume = volumes[building];
+	RD *rd = RD::get_singleton();
+	auto *cache = UniformSetCacheRD::get_singleton();
+	const RD::Uniform cells(RD::UNIFORM_TYPE_STORAGE_BUFFER, 0, volume.geometry);
+	const RD::Uniform grid(RD::UNIFORM_TYPE_UNIFORM_BUFFER, 1, volume.params);
+	auto dispatch = [&](RID p_pipeline, RID p_set, int p_size, bool p_first = false, bool p_last = false, int p_z = 0, int p_depth = 0) {
+		RD::ComputeListID cl = rd->compute_list_begin();
+		rd->compute_list_bind_compute_pipeline(cl, p_pipeline);
+		rd->compute_list_bind_uniform_set(cl, p_set, 0);
+		if (p_pipeline == probe_pipeline || p_pipeline == cached_gather_pipeline) {
+			const int32_t push[4] = { int32_t(p_first), int32_t(p_last), p_z, 0 };
+			rd->compute_list_set_push_constant(cl, push, sizeof(push));
+		}
+		rd->compute_list_dispatch_threads(cl, p_size, p_size / 2, p_depth ? p_depth : p_size);
+		rd->compute_list_end();
+	};
+	RID light_set;
+	if (next_group_z == 0) {
+		if (volume.light_set.is_null() || !rd->uniform_set_is_valid(volume.light_set)) {
+			volume.light_set = cache->get_cache(light_shader.version_get_shader(light_version, 0), 0, cells, grid,
+					RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 2, lights), RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 3, lit_faces));
+		}
+		light_set = volume.light_set;
+	}
+	if (volume.gather_set.is_null() || !rd->uniform_set_is_valid(volume.gather_set)) {
+		volume.gather_set = cache->get_cache(probe_shader.version_get_shader(probe_version, ray_variant), 0, cells, grid,
+				RD::Uniform(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 2, Vector<RID>({ sampler, lit_faces })), RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 3, volume.probes),
+				RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 4, boundary_radiance), RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 5, ray_hits),
+				RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 6, incident));
+	}
+	RID gather = volume.gather_set;
+	// Accumulate four distinct diffuse path lengths. Each step scatters only the
+	// preceding increment. Visibility and energy never feed back between frames.
+	if (next_group_z < PROBE_GROUPS_Z) {
+		// Capture and direct lighting share the first frame. Give part of that
+		// frame's gather to the reserved scatter frame and publish on the same frame.
+		const bool share_scatter_frame = defer_scatter && groups_per_frame > 1;
+		const int budget = share_scatter_frame && next_group_z == 0 ? groups_per_frame / 2 : groups_per_frame;
+		const int groups = MIN(budget, PROBE_GROUPS_Z - next_group_z);
+		if (volume.trace_set.is_null() || !rd->uniform_set_is_valid(volume.trace_set)) {
+			volume.trace_set = cache->get_cache(trace_shader.version_get_shader(trace_version, ray_variant), 0, cells, grid,
+					RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 4, boundary_radiance),
+					RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 5, ray_hits));
+		}
+		RID trace_set = volume.trace_set;
+		{
+			// light_pipeline writes lit_faces (and surface radiance), while trace_pipeline writes
+			// boundary_radiance/ray_hits from cell occupancy only; fuse independent dispatches into 1 ComputeList.
+			RD::ComputeListID cl = rd->compute_list_begin();
+			if (next_group_z == 0) {
+				rd->compute_list_bind_compute_pipeline(cl, light_pipeline);
+				rd->compute_list_bind_uniform_set(cl, light_set, 0);
+				rd->compute_list_dispatch_threads(cl, 64, 32, 64);
+			}
+			rd->compute_list_bind_compute_pipeline(cl, trace_pipeline);
+			rd->compute_list_bind_uniform_set(cl, trace_set, 0);
+			const int32_t push[4] = { 1, 0, next_group_z * 4, 0 };
+			rd->compute_list_set_push_constant(cl, push, sizeof(push));
+			rd->compute_list_dispatch(cl, 8u * active_rays, 4u, uint32_t(groups));
+			rd->compute_list_end();
+		}
+		dispatch(probe_pipeline, gather, 32, true, false, next_group_z * 4, groups * 4);
+		next_group_z += groups;
+		if (next_group_z < PROBE_GROUPS_Z) {
+			return;
+		}
+		if (split_bounces) {
+			pending_bounce = 1;
+			return;
+		}
+		if (defer_scatter && !share_scatter_frame) {
+			return;
+		}
+	} else if (next_group_z == 0) {
+		dispatch(light_pipeline, light_set, 64);
+	}
+	if (volume.reflect_set.is_null() || !rd->uniform_set_is_valid(volume.reflect_set)) {
+		volume.reflect_set = cache->get_cache(bounce_shader.version_get_shader(bounce_version, 0), 0, cells, grid,
+				RD::Uniform(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 2, Vector<RID>({ sampler, incident })), RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 3, lit_faces));
+	}
+	RID reflect = volume.reflect_set;
+	if (split_bounces && pending_bounce > 0) {
+		const int bounce = pending_bounce;
+		dispatch(bounce_pipeline, reflect, 64);
+		dispatch(cached_gather_pipeline.is_valid() ? cached_gather_pipeline : probe_pipeline, gather, 32, false, bounce == 3);
+		if (bounce < 3) {
+			pending_bounce = bounce + 1;
+			return;
+		}
+		pending_bounce = 0;
+	} else {
+		for (int bounce = 1; bounce < 4; bounce++) {
+			dispatch(bounce_pipeline, reflect, 64);
+			dispatch(cached_gather_pipeline.is_valid() ? cached_gather_pipeline : probe_pipeline, gather, 32, false, bounce == 3);
+		}
+	}
+	published = building;
+	published_gi_epoch = building_gi_epoch;
+	valid = true;
+	next_group_z = -1;
+	pending_bounce = 0;
+}
+} // namespace RendererSceneRenderImplementation

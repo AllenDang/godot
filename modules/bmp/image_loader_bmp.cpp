@@ -55,31 +55,35 @@ Error ImageLoaderBMP::convert_to_image(Ref<Image> p_image,
 
 	if (err == OK) {
 		size_t index = 0;
-		size_t width = (size_t)p_header.bmp_info_header.bmp_width;
-		size_t height = (size_t)p_header.bmp_info_header.bmp_height;
-		size_t bits_per_pixel = (size_t)p_header.bmp_info_header.bmp_bit_count;
+		const uint64_t width = (uint64_t)p_header.bmp_info_header.bmp_width;
+		// A negative height means the rows are stored top-down.
+		const bool top_down = p_header.bmp_info_header.bmp_height < 0;
+		const uint64_t height = top_down
+				? (uint64_t)(-(int64_t)p_header.bmp_info_header.bmp_height)
+				: (uint64_t)p_header.bmp_info_header.bmp_height;
+		const uint64_t bits_per_pixel = (uint64_t)p_header.bmp_info_header.bmp_bit_count;
 
 		// Image data (might be indexed)
 		Vector<uint8_t> data;
-		int data_len = 0;
-
-		if (bits_per_pixel <= 8) { // indexed
-			data_len = width * height;
-		} else { // color
-			data_len = width * height * 4;
-		}
+		const uint64_t data_len = width * height * (bits_per_pixel <= 8 ? 1 : 4);
 		ERR_FAIL_COND_V_MSG(data_len == 0, ERR_BUG, "Couldn't parse the BMP image data.");
-		err = data.resize(data_len);
+		err = data.resize((int64_t)data_len);
+		ERR_FAIL_COND_V(err != OK, err);
 
 		uint8_t *data_w = data.ptrw();
 		uint8_t *write_buffer = data_w;
 
-		const uint32_t width_bytes = (width * bits_per_pixel + 7) / 8;
-		const uint32_t line_width = (width_bytes + 3) & ~3; // Padded to 4 bytes.
+		const uint64_t width_bytes = (width * bits_per_pixel + 7) / 8;
+		const uint64_t line_width = (width_bytes + 3) & ~3ULL; // Padded to 4 bytes.
 
-		const uint8_t *line = p_buffer + (line_width * (height - 1));
-		const uint8_t *end_buffer = p_buffer + p_header.bmp_file_header.bmp_file_size - p_header.bmp_file_header.bmp_file_offset;
-		ERR_FAIL_COND_V(line + line_width > end_buffer, ERR_FILE_CORRUPT);
+		// The pixel array must fit between the pixel offset and the end of the
+		// file, as validated against the real file length by load_image().
+		const uint64_t pixel_bytes = p_header.bmp_file_header.bmp_file_size - p_header.bmp_file_header.bmp_file_offset;
+		ERR_FAIL_COND_V(line_width == 0 || line_width > pixel_bytes / height, ERR_FILE_CORRUPT);
+
+		// Bottom-up files store the top row last; top-down files store it first.
+		const uint8_t *line = p_buffer + (top_down ? 0 : line_width * (height - 1));
+		const int64_t line_advance = top_down ? (int64_t)line_width : -(int64_t)line_width;
 
 		for (uint64_t i = 0; i < height; i++) {
 			const uint8_t *line_ptr = line;
@@ -157,7 +161,7 @@ Error ImageLoaderBMP::convert_to_image(Ref<Image> p_image,
 					} break;
 				}
 			}
-			line -= line_width;
+			line += line_advance;
 		}
 
 		if (p_color_buffer == nullptr || color_table_size == 0) { // regular pixels
@@ -168,7 +172,8 @@ Error ImageLoaderBMP::convert_to_image(Ref<Image> p_image,
 
 			// Palette data
 			Vector<uint8_t> palette_data;
-			palette_data.resize(color_table_size * 4);
+			err = palette_data.resize(color_table_size * 4);
+			ERR_FAIL_COND_V(err != OK, err);
 
 			uint8_t *palette_data_w = palette_data.ptrw();
 			uint8_t *pal = palette_data_w;
@@ -185,14 +190,19 @@ Error ImageLoaderBMP::convert_to_image(Ref<Image> p_image,
 			}
 			// Extend palette to image
 			Vector<uint8_t> extended_data;
-			extended_data.resize(data.size() * 4);
+			err = extended_data.resize(data.size() * 4);
+			ERR_FAIL_COND_V(err != OK, err);
 
 			uint8_t *ex_w = extended_data.ptrw();
 			uint8_t *dest = ex_w;
 
-			const int num_pixels = width * height;
+			const uint64_t num_pixels = width * height;
 
-			for (int i = 0; i < num_pixels; i++) {
+			// Every index was masked to bits_per_pixel bits above, so a table of
+			// 1 << bits_per_pixel entries bounds all palette reads below.
+			ERR_FAIL_COND_V(bits_per_pixel > 8 || color_table_size < (1ULL << bits_per_pixel), ERR_FILE_CORRUPT);
+
+			for (uint64_t i = 0; i < num_pixels; i++) {
 				dest[0] = pal[write_buffer[i] * 4 + 0];
 				dest[1] = pal[write_buffer[i] * 4 + 1];
 				dest[2] = pal[write_buffer[i] * 4 + 2];
@@ -225,14 +235,50 @@ Error ImageLoaderBMP::load_image(Ref<Image> p_image, Ref<FileAccess> f, BitField
 			ERR_FAIL_COND_V_MSG(bmp_header.bmp_info_header.bmp_header_size < BITMAP_INFO_HEADER_MIN_SIZE, ERR_FILE_CORRUPT,
 					vformat("Couldn't parse the BMP info header. The file is likely corrupt: %s", f->get_path()));
 
+			// The stated file size and pixel offset drive every later allocation
+			// and bounds check, so both must agree with the real file.
+			ERR_FAIL_COND_V_MSG(bmp_header.bmp_file_header.bmp_file_size > f->get_length(), ERR_FILE_CORRUPT,
+					vformat("The BMP file size is larger than the file itself. The file is likely corrupt: %s", f->get_path()));
+			const uint64_t pixel_offset_min = (uint64_t)BITMAP_FILE_HEADER_SIZE + bmp_header.bmp_info_header.bmp_header_size;
+			ERR_FAIL_COND_V_MSG(bmp_header.bmp_file_header.bmp_file_offset < pixel_offset_min ||
+							bmp_header.bmp_file_header.bmp_file_offset >= bmp_header.bmp_file_header.bmp_file_size,
+					ERR_FILE_CORRUPT,
+					vformat("Couldn't parse the BMP pixel data offset. The file is likely corrupt: %s", f->get_path()));
+
 			bmp_header.bmp_info_header.bmp_width = f->get_32();
-			bmp_header.bmp_info_header.bmp_height = f->get_32();
+			bmp_header.bmp_info_header.bmp_height = (int32_t)f->get_32();
+
+			// A negative height is a top-down bitmap; INT32_MIN has no positive
+			// counterpart, so reject it along with zero and oversized extents.
+			const int64_t abs_height = bmp_header.bmp_info_header.bmp_height < 0
+					? -(int64_t)bmp_header.bmp_info_header.bmp_height
+					: (int64_t)bmp_header.bmp_info_header.bmp_height;
+			ERR_FAIL_COND_V_MSG(bmp_header.bmp_info_header.bmp_width == 0 || abs_height == 0 ||
+							bmp_header.bmp_info_header.bmp_width > (uint32_t)Image::MAX_WIDTH ||
+							abs_height > (int64_t)Image::MAX_HEIGHT,
+					ERR_FILE_CORRUPT,
+					vformat("Couldn't parse the BMP image dimensions. The file is likely corrupt: %s", f->get_path()));
 
 			bmp_header.bmp_info_header.bmp_planes = f->get_16();
 			ERR_FAIL_COND_V_MSG(bmp_header.bmp_info_header.bmp_planes != 1, ERR_FILE_CORRUPT,
 					vformat("Couldn't parse the BMP planes. The file is likely corrupt: %s", f->get_path()));
 
 			bmp_header.bmp_info_header.bmp_bit_count = f->get_16();
+			switch (bmp_header.bmp_info_header.bmp_bit_count) {
+				case 1:
+				case 2:
+				case 4:
+				case 8:
+				case 16:
+				case 24:
+				case 32:
+					break;
+				default:
+					// convert_to_image() only writes pixels for these depths; any
+					// other value would leave its output buffer uninitialized.
+					ERR_FAIL_V_MSG(ERR_FILE_CORRUPT,
+							vformat("Couldn't parse the BMP bit count. The file is likely corrupt: %s", f->get_path()));
+			}
 			bmp_header.bmp_info_header.bmp_compression = f->get_32();
 			bmp_header.bmp_info_header.bmp_size_image = f->get_32();
 			bmp_header.bmp_info_header.bmp_pixels_per_meter_x = f->get_32();
@@ -285,14 +331,20 @@ Error ImageLoaderBMP::load_image(Ref<Image> p_image, Ref<FileAccess> f, BitField
 						vformat("Couldn't parse the BMP color table: %s", f->get_path()));
 			}
 
+			// The color table sits between the info header and the pixel data.
+			ERR_FAIL_COND_V_MSG((uint64_t)ct_offset + (uint64_t)color_table_size * 4 > f->get_length(), ERR_FILE_CORRUPT,
+					vformat("The BMP color table extends past the end of the file. The file is likely corrupt: %s", f->get_path()));
+
 			Vector<uint8_t> bmp_color_table;
 			// Color table is usually 4 bytes per color -> [B][G][R][0]
-			bmp_color_table.resize(color_table_size * 4);
+			err = bmp_color_table.resize(color_table_size * 4);
+			ERR_FAIL_COND_V(err != OK, err);
 			uint8_t *bmp_color_table_w = bmp_color_table.ptrw();
 			f->get_buffer(bmp_color_table_w, color_table_size * 4);
 
 			f->seek(bmp_header.bmp_file_header.bmp_file_offset);
 
+			// Both operands were validated against the real file length above.
 			uint32_t bmp_buffer_size = (bmp_header.bmp_file_header.bmp_file_size - bmp_header.bmp_file_header.bmp_file_offset);
 
 			Vector<uint8_t> bmp_buffer;

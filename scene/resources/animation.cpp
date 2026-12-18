@@ -34,10 +34,28 @@
 #include "core/io/marshalls.h"
 #include "core/object/class_db.h"
 
+namespace {
+thread_local int g_acl_duplicate_depth = 0;
+}
+
 bool Animation::_set(const StringName &p_name, const Variant &p_value) {
 	String prop_name = p_name;
 
-	if (p_name == SNAME("_compression")) {
+	if (p_name == SNAME("_acl_compression")) {
+		Dictionary comp = p_value;
+		if (comp.has("ref")) {
+			Ref<AnimationACLData> ref_data = comp["ref"];
+			if (ref_data.is_valid() && ref_data->is_valid()) {
+				acl_data = ref_data;
+				return true;
+			}
+		}
+		ERR_FAIL_COND_V(!comp.has("data"), false);
+		PackedByteArray data = comp["data"];
+		float sr = comp.has("sample_rate") ? float(comp["sample_rate"]) : 0.0f;
+		acl_data = AnimationACLData::create_from_bytes(data, sr);
+		return acl_data.is_valid();
+	} else if (p_name == SNAME("_compression")) {
 		ERR_FAIL_COND_V(tracks.size() > 0, false); //can only set compression if no tracks exist
 		Dictionary comp = p_value;
 		ERR_FAIL_COND_V(!comp.has("fps"), false);
@@ -116,6 +134,25 @@ bool Animation::_set(const StringName &p_name, const Variant &p_value) {
 
 		if (what == "path") {
 			track_set_path(track, p_value);
+		} else if (what == "acl_track") {
+			int index = p_value;
+			ERR_FAIL_COND_V(acl_data.is_null() || !acl_data->is_valid(), false);
+			ERR_FAIL_UNSIGNED_INDEX_V((uint32_t)index, acl_data->get_num_tracks(), false);
+			Track *t = tracks[track];
+			t->interpolation = INTERPOLATION_LINEAR;
+			switch (t->type) {
+				case TYPE_POSITION_3D: {
+					static_cast<PositionTrack *>(t)->acl_track = index;
+				} break;
+				case TYPE_ROTATION_3D: {
+					static_cast<RotationTrack *>(t)->acl_track = index;
+				} break;
+				case TYPE_SCALE_3D: {
+					static_cast<ScaleTrack *>(t)->acl_track = index;
+				} break;
+				default:
+					return false;
+			}
 		} else if (what == "compressed_track") {
 			int index = p_value;
 			ERR_FAIL_COND_V(!compression.enabled, false);
@@ -464,7 +501,20 @@ bool Animation::_set(const StringName &p_name, const Variant &p_value) {
 bool Animation::_get(const StringName &p_name, Variant &r_ret) const {
 	String prop_name = p_name;
 
-	if (p_name == SNAME("_compression")) {
+	if (p_name == SNAME("_acl_compression")) {
+		if (acl_data.is_null() || !acl_data->is_valid()) {
+			return false;
+		}
+		Dictionary comp;
+		if (g_acl_duplicate_depth > 0) {
+			comp["ref"] = acl_data;
+		} else {
+			comp["data"] = acl_data->to_bytes();
+			comp["sample_rate"] = acl_data->get_sample_rate();
+		}
+		r_ret = comp;
+		return true;
+	} else if (p_name == SNAME("_compression")) {
 		if (!compression.enabled) {
 			return false;
 		}
@@ -546,6 +596,22 @@ bool Animation::_get(const StringName &p_name, Variant &r_ret) const {
 
 		} else if (what == "path") {
 			r_ret = track_get_path(track);
+		} else if (what == "acl_track") {
+			ERR_FAIL_COND_V(acl_data.is_null() || !acl_data->is_valid(), false);
+			Track *t = tracks[track];
+			switch (t->type) {
+				case TYPE_POSITION_3D:
+					r_ret = static_cast<PositionTrack *>(t)->acl_track;
+					break;
+				case TYPE_ROTATION_3D:
+					r_ret = static_cast<RotationTrack *>(t)->acl_track;
+					break;
+				case TYPE_SCALE_3D:
+					r_ret = static_cast<ScaleTrack *>(t)->acl_track;
+					break;
+				default:
+					return false;
+			}
 		} else if (what == "compressed_track") {
 			ERR_FAIL_COND_V(!compression.enabled, false);
 			Track *t = tracks[track];
@@ -867,6 +933,9 @@ bool Animation::_get(const StringName &p_name, Variant &r_ret) const {
 }
 
 void Animation::_get_property_list(List<PropertyInfo> *p_list) const {
+	if (acl_data.is_valid() && acl_data->is_valid()) {
+		p_list->push_back(PropertyInfo(Variant::DICTIONARY, "_acl_compression", PROPERTY_HINT_NONE, "", PROPERTY_USAGE_NO_EDITOR | PROPERTY_USAGE_INTERNAL));
+	}
 	if (compression.enabled) {
 		p_list->push_back(PropertyInfo(Variant::DICTIONARY, "_compression", PROPERTY_HINT_NONE, "", PROPERTY_USAGE_NO_EDITOR | PROPERTY_USAGE_INTERNAL));
 	}
@@ -876,7 +945,9 @@ void Animation::_get_property_list(List<PropertyInfo> *p_list) const {
 		p_list->push_back(PropertyInfo(Variant::BOOL, "tracks/" + itos(i) + "/imported", PROPERTY_HINT_NONE, "", PROPERTY_USAGE_NO_EDITOR | PROPERTY_USAGE_INTERNAL));
 		p_list->push_back(PropertyInfo(Variant::BOOL, "tracks/" + itos(i) + "/enabled", PROPERTY_HINT_NONE, "", PROPERTY_USAGE_NO_EDITOR | PROPERTY_USAGE_INTERNAL));
 		p_list->push_back(PropertyInfo(Variant::NODE_PATH, "tracks/" + itos(i) + "/path", PROPERTY_HINT_NONE, "", PROPERTY_USAGE_NO_EDITOR | PROPERTY_USAGE_INTERNAL));
-		if (track_is_compressed(i)) {
+		if (track_is_acl_compressed(i)) {
+			p_list->push_back(PropertyInfo(Variant::INT, "tracks/" + itos(i) + "/acl_track", PROPERTY_HINT_NONE, "", PROPERTY_USAGE_NO_EDITOR | PROPERTY_USAGE_INTERNAL));
+		} else if (track_is_compressed(i)) {
 			p_list->push_back(PropertyInfo(Variant::INT, "tracks/" + itos(i) + "/compressed_track", PROPERTY_HINT_NONE, "", PROPERTY_USAGE_NO_EDITOR | PROPERTY_USAGE_INTERNAL));
 		} else {
 			p_list->push_back(PropertyInfo(Variant::INT, "tracks/" + itos(i) + "/interp", PROPERTY_HINT_NONE, "", PROPERTY_USAGE_NO_EDITOR | PROPERTY_USAGE_INTERNAL));
@@ -891,6 +962,14 @@ void Animation::_get_property_list(List<PropertyInfo> *p_list) const {
 
 void Animation::reset_state() {
 	clear();
+}
+
+Ref<Resource> Animation::_duplicate(const DuplicateParams &p_params) const {
+	struct ScopedACLDuplicate {
+		ScopedACLDuplicate() { ++g_acl_duplicate_depth; }
+		~ScopedACLDuplicate() { --g_acl_duplicate_depth; }
+	} guard;
+	return Resource::_duplicate(p_params);
 }
 
 int Animation::add_track(TrackType p_type, int p_at_pos) {
@@ -1143,7 +1222,7 @@ int Animation::position_track_insert_key(int p_track, double p_time, const Vecto
 
 	PositionTrack *tt = static_cast<PositionTrack *>(t);
 
-	ERR_FAIL_COND_V(tt->compressed_track >= 0, -1);
+	ERR_FAIL_COND_V(tt->compressed_track >= 0 || tt->acl_track >= 0, -1);
 
 	TKey<Vector3> tkey;
 	tkey.time = p_time;
@@ -1160,6 +1239,12 @@ Error Animation::position_track_get_key(int p_track, int p_key, Vector3 *r_posit
 
 	PositionTrack *tt = static_cast<PositionTrack *>(t);
 	ERR_FAIL_COND_V(t->type != TYPE_POSITION_3D, ERR_INVALID_PARAMETER);
+
+	if (tt->acl_track >= 0) {
+		ERR_FAIL_COND_V(acl_data.is_null() || !acl_data->is_valid(), ERR_INVALID_PARAMETER);
+		ERR_FAIL_UNSIGNED_INDEX_V((uint32_t)p_key, acl_data->get_num_samples(), ERR_INVALID_PARAMETER);
+		return acl_data->sample_position(uint32_t(tt->acl_track), acl_data->get_sample_time(uint32_t(p_key)), *r_position) ? OK : ERR_INVALID_PARAMETER;
+	}
 
 	if (tt->compressed_track >= 0) {
 		Vector3i key;
@@ -1186,6 +1271,10 @@ Error Animation::try_position_track_interpolate(int p_track, double p_time, Vect
 	ERR_FAIL_COND_V(t->type != TYPE_POSITION_3D, ERR_INVALID_PARAMETER);
 
 	PositionTrack *tt = static_cast<PositionTrack *>(t);
+
+	if (tt->acl_track >= 0 && acl_data.is_valid()) {
+		return acl_data->sample_position(static_cast<uint32_t>(tt->acl_track), p_time, *r_interpolation) ? OK : ERR_UNAVAILABLE;
+	}
 
 	if (tt->compressed_track >= 0) {
 		if (_pos_scale_interpolate_compressed(tt->compressed_track, p_time, *r_interpolation)) {
@@ -1223,7 +1312,7 @@ int Animation::rotation_track_insert_key(int p_track, double p_time, const Quate
 
 	RotationTrack *rt = static_cast<RotationTrack *>(t);
 
-	ERR_FAIL_COND_V(rt->compressed_track >= 0, -1);
+	ERR_FAIL_COND_V(rt->compressed_track >= 0 || rt->acl_track >= 0, -1);
 
 	TKey<Quaternion> tkey;
 	tkey.time = p_time;
@@ -1240,6 +1329,12 @@ Error Animation::rotation_track_get_key(int p_track, int p_key, Quaternion *r_ro
 
 	RotationTrack *rt = static_cast<RotationTrack *>(t);
 	ERR_FAIL_COND_V(t->type != TYPE_ROTATION_3D, ERR_INVALID_PARAMETER);
+
+	if (rt->acl_track >= 0) {
+		ERR_FAIL_COND_V(acl_data.is_null() || !acl_data->is_valid(), ERR_INVALID_PARAMETER);
+		ERR_FAIL_UNSIGNED_INDEX_V((uint32_t)p_key, acl_data->get_num_samples(), ERR_INVALID_PARAMETER);
+		return acl_data->sample_rotation(uint32_t(rt->acl_track), acl_data->get_sample_time(uint32_t(p_key)), *r_rotation) ? OK : ERR_INVALID_PARAMETER;
+	}
 
 	if (rt->compressed_track >= 0) {
 		Vector3i key;
@@ -1266,6 +1361,10 @@ Error Animation::try_rotation_track_interpolate(int p_track, double p_time, Quat
 	ERR_FAIL_COND_V(t->type != TYPE_ROTATION_3D, ERR_INVALID_PARAMETER);
 
 	RotationTrack *rt = static_cast<RotationTrack *>(t);
+
+	if (rt->acl_track >= 0 && acl_data.is_valid()) {
+		return acl_data->sample_rotation(static_cast<uint32_t>(rt->acl_track), p_time, *r_interpolation) ? OK : ERR_UNAVAILABLE;
+	}
 
 	if (rt->compressed_track >= 0) {
 		if (_rotation_interpolate_compressed(rt->compressed_track, p_time, *r_interpolation)) {
@@ -1303,7 +1402,7 @@ int Animation::scale_track_insert_key(int p_track, double p_time, const Vector3 
 
 	ScaleTrack *st = static_cast<ScaleTrack *>(t);
 
-	ERR_FAIL_COND_V(st->compressed_track >= 0, -1);
+	ERR_FAIL_COND_V(st->compressed_track >= 0 || st->acl_track >= 0, -1);
 
 	TKey<Vector3> tkey;
 	tkey.time = p_time;
@@ -1320,6 +1419,12 @@ Error Animation::scale_track_get_key(int p_track, int p_key, Vector3 *r_scale) c
 
 	ScaleTrack *st = static_cast<ScaleTrack *>(t);
 	ERR_FAIL_COND_V(t->type != TYPE_SCALE_3D, ERR_INVALID_PARAMETER);
+
+	if (st->acl_track >= 0) {
+		ERR_FAIL_COND_V(acl_data.is_null() || !acl_data->is_valid(), ERR_INVALID_PARAMETER);
+		ERR_FAIL_UNSIGNED_INDEX_V((uint32_t)p_key, acl_data->get_num_samples(), ERR_INVALID_PARAMETER);
+		return acl_data->sample_scale(uint32_t(st->acl_track), acl_data->get_sample_time(uint32_t(p_key)), *r_scale) ? OK : ERR_INVALID_PARAMETER;
+	}
 
 	if (st->compressed_track >= 0) {
 		Vector3i key;
@@ -1346,6 +1451,10 @@ Error Animation::try_scale_track_interpolate(int p_track, double p_time, Vector3
 	ERR_FAIL_COND_V(t->type != TYPE_SCALE_3D, ERR_INVALID_PARAMETER);
 
 	ScaleTrack *st = static_cast<ScaleTrack *>(t);
+
+	if (st->acl_track >= 0 && acl_data.is_valid()) {
+		return acl_data->sample_scale(static_cast<uint32_t>(st->acl_track), p_time, *r_interpolation) ? OK : ERR_UNAVAILABLE;
+	}
 
 	if (st->compressed_track >= 0) {
 		if (_pos_scale_interpolate_compressed(st->compressed_track, p_time, *r_interpolation)) {
@@ -1470,7 +1579,7 @@ void Animation::track_remove_key(int p_track, int p_idx) {
 		case TYPE_POSITION_3D: {
 			PositionTrack *tt = static_cast<PositionTrack *>(t);
 
-			ERR_FAIL_COND(tt->compressed_track >= 0);
+			ERR_FAIL_COND(tt->compressed_track >= 0 || tt->acl_track >= 0);
 
 			ERR_FAIL_UNSIGNED_INDEX((uint32_t)p_idx, tt->positions.size());
 			tt->positions.remove_at(p_idx);
@@ -1479,7 +1588,7 @@ void Animation::track_remove_key(int p_track, int p_idx) {
 		case TYPE_ROTATION_3D: {
 			RotationTrack *rt = static_cast<RotationTrack *>(t);
 
-			ERR_FAIL_COND(rt->compressed_track >= 0);
+			ERR_FAIL_COND(rt->compressed_track >= 0 || rt->acl_track >= 0);
 
 			ERR_FAIL_UNSIGNED_INDEX((uint32_t)p_idx, rt->rotations.size());
 			rt->rotations.remove_at(p_idx);
@@ -1488,7 +1597,7 @@ void Animation::track_remove_key(int p_track, int p_idx) {
 		case TYPE_SCALE_3D: {
 			ScaleTrack *st = static_cast<ScaleTrack *>(t);
 
-			ERR_FAIL_COND(st->compressed_track >= 0);
+			ERR_FAIL_COND(st->compressed_track >= 0 || st->acl_track >= 0);
 
 			ERR_FAIL_UNSIGNED_INDEX((uint32_t)p_idx, st->scales.size());
 			st->scales.remove_at(p_idx);
@@ -1538,6 +1647,31 @@ void Animation::track_remove_key(int p_track, int p_idx) {
 	emit_changed();
 }
 
+int Animation::_find_acl_key(double p_time, FindMode p_find_mode, bool p_limit, bool p_backward) const {
+	if (acl_data.is_null() || !acl_data->is_valid() || acl_data->get_num_samples() == 0) {
+		return -1;
+	}
+	const uint32_t n = acl_data->get_num_samples();
+	const double dur = double(acl_data->get_duration());
+	if (!(p_time >= -CMP_EPSILON)) {
+		return p_limit ? -1 : 0;
+	}
+	if (p_time > dur + CMP_EPSILON) {
+		return p_limit ? -1 : int(n - 1);
+	}
+	int k = 0;
+	if (n > 1 && acl_data->get_sample_rate() > 0.0f) {
+		const double raw = p_time * double(acl_data->get_sample_rate());
+		k = p_backward ? int(Math::ceil(raw - CMP_EPSILON)) : int(Math::floor(raw + CMP_EPSILON));
+		k = CLAMP(k, 0, int(n - 1));
+	}
+	const double key_time = acl_data->get_sample_time(uint32_t(k));
+	if ((p_find_mode == FIND_MODE_APPROX && !Math::is_equal_approx(key_time, p_time)) || (p_find_mode == FIND_MODE_EXACT && key_time != p_time)) {
+		return -1;
+	}
+	return k;
+}
+
 int Animation::track_find_key(int p_track, double p_time, FindMode p_find_mode, bool p_limit, bool p_backward) const {
 	ERR_FAIL_UNSIGNED_INDEX_V((uint32_t)p_track, tracks.size(), -1);
 	Track *t = tracks[p_track];
@@ -1545,6 +1679,10 @@ int Animation::track_find_key(int p_track, double p_time, FindMode p_find_mode, 
 	switch (t->type) {
 		case TYPE_POSITION_3D: {
 			PositionTrack *tt = static_cast<PositionTrack *>(t);
+
+			if (tt->acl_track >= 0) {
+				return _find_acl_key(p_time, p_find_mode, p_limit, p_backward);
+			}
 
 			if (tt->compressed_track >= 0) {
 				double time;
@@ -1573,6 +1711,10 @@ int Animation::track_find_key(int p_track, double p_time, FindMode p_find_mode, 
 		case TYPE_ROTATION_3D: {
 			RotationTrack *rt = static_cast<RotationTrack *>(t);
 
+			if (rt->acl_track >= 0) {
+				return _find_acl_key(p_time, p_find_mode, p_limit, p_backward);
+			}
+
 			if (rt->compressed_track >= 0) {
 				double time;
 				double time_next;
@@ -1599,6 +1741,10 @@ int Animation::track_find_key(int p_track, double p_time, FindMode p_find_mode, 
 		} break;
 		case TYPE_SCALE_3D: {
 			ScaleTrack *st = static_cast<ScaleTrack *>(t);
+
+			if (st->acl_track >= 0) {
+				return _find_acl_key(p_time, p_find_mode, p_limit, p_backward);
+			}
 
 			if (st->compressed_track >= 0) {
 				double time;
@@ -1840,6 +1986,9 @@ int Animation::track_get_key_count(int p_track) const {
 	switch (t->type) {
 		case TYPE_POSITION_3D: {
 			PositionTrack *tt = static_cast<PositionTrack *>(t);
+			if (tt->acl_track >= 0 && acl_data.is_valid()) {
+				return static_cast<int>(acl_data->get_num_samples());
+			}
 			if (tt->compressed_track >= 0) {
 				return _get_compressed_key_count(tt->compressed_track);
 			}
@@ -1847,6 +1996,9 @@ int Animation::track_get_key_count(int p_track) const {
 		} break;
 		case TYPE_ROTATION_3D: {
 			RotationTrack *rt = static_cast<RotationTrack *>(t);
+			if (rt->acl_track >= 0 && acl_data.is_valid()) {
+				return static_cast<int>(acl_data->get_num_samples());
+			}
 			if (rt->compressed_track >= 0) {
 				return _get_compressed_key_count(rt->compressed_track);
 			}
@@ -1854,6 +2006,9 @@ int Animation::track_get_key_count(int p_track) const {
 		} break;
 		case TYPE_SCALE_3D: {
 			ScaleTrack *st = static_cast<ScaleTrack *>(t);
+			if (st->acl_track >= 0 && acl_data.is_valid()) {
+				return static_cast<int>(acl_data->get_num_samples());
+			}
 			if (st->compressed_track >= 0) {
 				return _get_compressed_key_count(st->compressed_track);
 			}
@@ -1976,6 +2131,11 @@ double Animation::track_get_key_time(int p_track, int p_key_idx) const {
 	switch (t->type) {
 		case TYPE_POSITION_3D: {
 			PositionTrack *tt = static_cast<PositionTrack *>(t);
+			if (tt->acl_track >= 0) {
+				ERR_FAIL_COND_V(acl_data.is_null() || !acl_data->is_valid(), -1);
+				ERR_FAIL_UNSIGNED_INDEX_V((uint32_t)p_key_idx, acl_data->get_num_samples(), -1);
+				return acl_data->get_sample_time(uint32_t(p_key_idx));
+			}
 			if (tt->compressed_track >= 0) {
 				Vector3i value;
 				double time;
@@ -1988,6 +2148,11 @@ double Animation::track_get_key_time(int p_track, int p_key_idx) const {
 		} break;
 		case TYPE_ROTATION_3D: {
 			RotationTrack *rt = static_cast<RotationTrack *>(t);
+			if (rt->acl_track >= 0) {
+				ERR_FAIL_COND_V(acl_data.is_null() || !acl_data->is_valid(), -1);
+				ERR_FAIL_UNSIGNED_INDEX_V((uint32_t)p_key_idx, acl_data->get_num_samples(), -1);
+				return acl_data->get_sample_time(uint32_t(p_key_idx));
+			}
 			if (rt->compressed_track >= 0) {
 				Vector3i value;
 				double time;
@@ -2000,6 +2165,11 @@ double Animation::track_get_key_time(int p_track, int p_key_idx) const {
 		} break;
 		case TYPE_SCALE_3D: {
 			ScaleTrack *st = static_cast<ScaleTrack *>(t);
+			if (st->acl_track >= 0) {
+				ERR_FAIL_COND_V(acl_data.is_null() || !acl_data->is_valid(), -1);
+				ERR_FAIL_UNSIGNED_INDEX_V((uint32_t)p_key_idx, acl_data->get_num_samples(), -1);
+				return acl_data->get_sample_time(uint32_t(p_key_idx));
+			}
 			if (st->compressed_track >= 0) {
 				Vector3i value;
 				double time;
@@ -2064,7 +2234,7 @@ void Animation::track_set_key_time(int p_track, int p_key_idx, double p_time) {
 	switch (t->type) {
 		case TYPE_POSITION_3D: {
 			PositionTrack *tt = static_cast<PositionTrack *>(t);
-			ERR_FAIL_COND(tt->compressed_track >= 0);
+			ERR_FAIL_COND(tt->compressed_track >= 0 || tt->acl_track >= 0);
 			ERR_FAIL_UNSIGNED_INDEX((uint32_t)p_key_idx, tt->positions.size());
 			TKey<Vector3> key = tt->positions[p_key_idx];
 			key.time = p_time;
@@ -2074,7 +2244,7 @@ void Animation::track_set_key_time(int p_track, int p_key_idx, double p_time) {
 		}
 		case TYPE_ROTATION_3D: {
 			RotationTrack *tt = static_cast<RotationTrack *>(t);
-			ERR_FAIL_COND(tt->compressed_track >= 0);
+			ERR_FAIL_COND(tt->compressed_track >= 0 || tt->acl_track >= 0);
 			ERR_FAIL_UNSIGNED_INDEX((uint32_t)p_key_idx, tt->rotations.size());
 			TKey<Quaternion> key = tt->rotations[p_key_idx];
 			key.time = p_time;
@@ -2084,7 +2254,7 @@ void Animation::track_set_key_time(int p_track, int p_key_idx, double p_time) {
 		}
 		case TYPE_SCALE_3D: {
 			ScaleTrack *tt = static_cast<ScaleTrack *>(t);
-			ERR_FAIL_COND(tt->compressed_track >= 0);
+			ERR_FAIL_COND(tt->compressed_track >= 0 || tt->acl_track >= 0);
 			ERR_FAIL_UNSIGNED_INDEX((uint32_t)p_key_idx, tt->scales.size());
 			TKey<Vector3> key = tt->scales[p_key_idx];
 			key.time = p_time;
@@ -2159,7 +2329,7 @@ real_t Animation::track_get_key_transition(int p_track, int p_key_idx) const {
 	switch (t->type) {
 		case TYPE_POSITION_3D: {
 			PositionTrack *tt = static_cast<PositionTrack *>(t);
-			if (tt->compressed_track >= 0) {
+			if (tt->compressed_track >= 0 || tt->acl_track >= 0) {
 				return 1.0;
 			}
 			ERR_FAIL_UNSIGNED_INDEX_V((uint32_t)p_key_idx, tt->positions.size(), -1);
@@ -2167,7 +2337,7 @@ real_t Animation::track_get_key_transition(int p_track, int p_key_idx) const {
 		} break;
 		case TYPE_ROTATION_3D: {
 			RotationTrack *rt = static_cast<RotationTrack *>(t);
-			if (rt->compressed_track >= 0) {
+			if (rt->compressed_track >= 0 || rt->acl_track >= 0) {
 				return 1.0;
 			}
 			ERR_FAIL_UNSIGNED_INDEX_V((uint32_t)p_key_idx, rt->rotations.size(), -1);
@@ -2175,7 +2345,7 @@ real_t Animation::track_get_key_transition(int p_track, int p_key_idx) const {
 		} break;
 		case TYPE_SCALE_3D: {
 			ScaleTrack *st = static_cast<ScaleTrack *>(t);
-			if (st->compressed_track >= 0) {
+			if (st->compressed_track >= 0 || st->acl_track >= 0) {
 				return 1.0;
 			}
 			ERR_FAIL_UNSIGNED_INDEX_V((uint32_t)p_key_idx, st->scales.size(), -1);
@@ -2215,6 +2385,41 @@ real_t Animation::track_get_key_transition(int p_track, int p_key_idx) const {
 	ERR_FAIL_V(0);
 }
 
+int Animation::add_acl_track(TrackType p_type, int32_t p_acl_track) {
+	int idx = add_track(p_type);
+	Track *t = tracks[idx];
+	t->interpolation = INTERPOLATION_LINEAR;
+	switch (p_type) {
+		case TYPE_POSITION_3D:
+			static_cast<PositionTrack *>(t)->acl_track = p_acl_track;
+			break;
+		case TYPE_ROTATION_3D:
+			static_cast<RotationTrack *>(t)->acl_track = p_acl_track;
+			break;
+		case TYPE_SCALE_3D:
+			static_cast<ScaleTrack *>(t)->acl_track = p_acl_track;
+			break;
+		default:
+			break;
+	}
+	return idx;
+}
+
+bool Animation::track_is_acl_compressed(int p_track) const {
+	ERR_FAIL_UNSIGNED_INDEX_V((uint32_t)p_track, tracks.size(), false);
+	Track *t = tracks[p_track];
+	switch (t->type) {
+		case TYPE_POSITION_3D:
+			return static_cast<PositionTrack *>(t)->acl_track >= 0;
+		case TYPE_ROTATION_3D:
+			return static_cast<RotationTrack *>(t)->acl_track >= 0;
+		case TYPE_SCALE_3D:
+			return static_cast<ScaleTrack *>(t)->acl_track >= 0;
+		default:
+			return false;
+	}
+}
+
 bool Animation::track_is_compressed(int p_track) const {
 	ERR_FAIL_UNSIGNED_INDEX_V((uint32_t)p_track, tracks.size(), false);
 	Track *t = tracks[p_track];
@@ -2222,15 +2427,15 @@ bool Animation::track_is_compressed(int p_track) const {
 	switch (t->type) {
 		case TYPE_POSITION_3D: {
 			PositionTrack *tt = static_cast<PositionTrack *>(t);
-			return tt->compressed_track >= 0;
+			return tt->compressed_track >= 0 || tt->acl_track >= 0;
 		} break;
 		case TYPE_ROTATION_3D: {
 			RotationTrack *rt = static_cast<RotationTrack *>(t);
-			return rt->compressed_track >= 0;
+			return rt->compressed_track >= 0 || rt->acl_track >= 0;
 		} break;
 		case TYPE_SCALE_3D: {
 			ScaleTrack *st = static_cast<ScaleTrack *>(t);
-			return st->compressed_track >= 0;
+			return st->compressed_track >= 0 || st->acl_track >= 0;
 		} break;
 		case TYPE_BLEND_SHAPE: {
 			BlendShapeTrack *bst = static_cast<BlendShapeTrack *>(t);
@@ -2250,7 +2455,7 @@ void Animation::track_set_key_value(int p_track, int p_key_idx, const Variant &p
 		case TYPE_POSITION_3D: {
 			ERR_FAIL_COND((p_value.get_type() != Variant::VECTOR3) && (p_value.get_type() != Variant::VECTOR3I));
 			PositionTrack *tt = static_cast<PositionTrack *>(t);
-			ERR_FAIL_COND(tt->compressed_track >= 0);
+			ERR_FAIL_COND(tt->compressed_track >= 0 || tt->acl_track >= 0);
 			ERR_FAIL_UNSIGNED_INDEX((uint32_t)p_key_idx, tt->positions.size());
 
 			tt->positions[p_key_idx].value = p_value;
@@ -2259,7 +2464,7 @@ void Animation::track_set_key_value(int p_track, int p_key_idx, const Variant &p
 		case TYPE_ROTATION_3D: {
 			ERR_FAIL_COND((p_value.get_type() != Variant::QUATERNION) && (p_value.get_type() != Variant::BASIS));
 			RotationTrack *rt = static_cast<RotationTrack *>(t);
-			ERR_FAIL_COND(rt->compressed_track >= 0);
+			ERR_FAIL_COND(rt->compressed_track >= 0 || rt->acl_track >= 0);
 			ERR_FAIL_UNSIGNED_INDEX((uint32_t)p_key_idx, rt->rotations.size());
 
 			rt->rotations[p_key_idx].value = p_value;
@@ -2268,7 +2473,7 @@ void Animation::track_set_key_value(int p_track, int p_key_idx, const Variant &p
 		case TYPE_SCALE_3D: {
 			ERR_FAIL_COND((p_value.get_type() != Variant::VECTOR3) && (p_value.get_type() != Variant::VECTOR3I));
 			ScaleTrack *st = static_cast<ScaleTrack *>(t);
-			ERR_FAIL_COND(st->compressed_track >= 0);
+			ERR_FAIL_COND(st->compressed_track >= 0 || st->acl_track >= 0);
 			ERR_FAIL_UNSIGNED_INDEX((uint32_t)p_key_idx, st->scales.size());
 
 			st->scales[p_key_idx].value = p_value;
@@ -2351,19 +2556,19 @@ void Animation::track_set_key_transition(int p_track, int p_key_idx, real_t p_tr
 	switch (t->type) {
 		case TYPE_POSITION_3D: {
 			PositionTrack *tt = static_cast<PositionTrack *>(t);
-			ERR_FAIL_COND(tt->compressed_track >= 0);
+			ERR_FAIL_COND(tt->compressed_track >= 0 || tt->acl_track >= 0);
 			ERR_FAIL_UNSIGNED_INDEX((uint32_t)p_key_idx, tt->positions.size());
 			tt->positions[p_key_idx].transition = p_transition;
 		} break;
 		case TYPE_ROTATION_3D: {
 			RotationTrack *rt = static_cast<RotationTrack *>(t);
-			ERR_FAIL_COND(rt->compressed_track >= 0);
+			ERR_FAIL_COND(rt->compressed_track >= 0 || rt->acl_track >= 0);
 			ERR_FAIL_UNSIGNED_INDEX((uint32_t)p_key_idx, rt->rotations.size());
 			rt->rotations[p_key_idx].transition = p_transition;
 		} break;
 		case TYPE_SCALE_3D: {
 			ScaleTrack *st = static_cast<ScaleTrack *>(t);
-			ERR_FAIL_COND(st->compressed_track >= 0);
+			ERR_FAIL_COND(st->compressed_track >= 0 || st->acl_track >= 0);
 			ERR_FAIL_UNSIGNED_INDEX((uint32_t)p_key_idx, st->scales.size());
 			st->scales[p_key_idx].transition = p_transition;
 		} break;
@@ -4118,6 +4323,7 @@ void Animation::clear() {
 	compression.bounds.clear();
 	compression.pages.clear();
 	compression.fps = 120;
+	acl_data.unref();
 	emit_changed();
 }
 
@@ -4873,7 +5079,7 @@ struct AnimationCompressionBufferBitsRead {
 };
 
 void Animation::compress(uint32_t p_page_size, uint32_t p_fps, float p_split_tolerance) {
-	ERR_FAIL_COND_MSG(compression.enabled, "This animation is already compressed");
+	ERR_FAIL_COND_MSG(compression.enabled || acl_data.is_valid(), "This animation is already compressed");
 
 	p_split_tolerance = CLAMP(p_split_tolerance, 1.1, 8.0);
 	compression.pages.clear();
