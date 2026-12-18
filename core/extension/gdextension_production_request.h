@@ -1910,8 +1910,13 @@ class ProductionAttachment {
 	bool rd_limits_cached = false;
 	uint64_t cached_max_push_constant = 0;
 	uint64_t cached_max_wg_x = 0, cached_max_wg_y = 0, cached_max_wg_z = 0;
+#if defined(ANDROID_ENABLED) || defined(IOS_ENABLED)
+	static constexpr uint32_t ARENA_IDLE_RECLAIM_FRAMES = 15u;
+	static constexpr uint32_t ARENA_TAIL_RECLAIM_FRAMES = 15u;
+#else
 	static constexpr uint32_t ARENA_IDLE_RECLAIM_FRAMES = 120u;
 	static constexpr uint32_t ARENA_TAIL_RECLAIM_FRAMES = 120u;
+#endif
 	static constexpr size_t ARENA_TAIL_RECLAIM_CUSHION_BYTES = 32u * 1024u;
 	static constexpr size_t ARENA_TAIL_LARGE_RECLAIM_MIN_BYTES = 64u * 1024u;
 	uint32_t idle_reclaim_frames = 0;

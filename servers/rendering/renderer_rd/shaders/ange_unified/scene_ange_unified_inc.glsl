@@ -202,9 +202,17 @@ uint sc_omni_lights(uint bound) {
 	return option_to_count(option, bound);
 }
 
+bool sc_omni_light_shadows() {
+	return true;
+}
+
 uint sc_spot_lights(uint bound) {
 	uint option = (sc_packed_1() >> 14) & 3U;
 	return option_to_count(option, bound);
+}
+
+bool sc_spot_light_shadows() {
+	return true;
 }
 
 uint sc_area_lights(uint bound) {

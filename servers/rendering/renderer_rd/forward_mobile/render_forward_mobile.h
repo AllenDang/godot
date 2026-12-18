@@ -196,6 +196,7 @@ private:
 		NativePassSelection native_pass;
 		const RenderDataRD *external_prepared_render_data = nullptr;
 		bool dynamic_motion_only = false;
+		bool half_res_alpha = false;
 
 		RenderListParameters(GeometryInstanceSurfaceDataCache **p_elements, RenderElementInfo *p_element_info, int p_element_count, bool p_reverse_cull, PassMode p_pass_mode, RID p_render_pass_uniform_set, SceneShaderForwardMobile::ShaderSpecialization p_base_specialization, bool p_force_wireframe = false, const Vector2 &p_uv_offset = Vector2(), float p_lod_distance_multiplier = 0.0, float p_screen_mesh_lod_threshold = 0.0, uint32_t p_view_count = 1, uint32_t p_element_offset = 0, bool p_use_material_feedback = false) {
 			elements = p_elements;
@@ -298,6 +299,7 @@ private:
 		RD::PolygonCullMode cull_mode = RD::POLYGON_CULL_MAX;
 		RSE::PrimitiveType primitive = RSE::PRIMITIVE_MAX;
 		RendererRD::ExternalPacketPass pass = RendererRD::ExternalPacketPass::OPAQUE;
+		bool half_res_add_zero_alpha = false;
 
 		bool operator==(const ExternalPipelineWarmKey &p_other) const {
 			return shader_rid == p_other.shader_rid &&
@@ -306,7 +308,8 @@ private:
 					subpass == p_other.subpass &&
 					cull_mode == p_other.cull_mode &&
 					primitive == p_other.primitive &&
-					pass == p_other.pass;
+					pass == p_other.pass &&
+					half_res_add_zero_alpha == p_other.half_res_add_zero_alpha;
 		}
 	};
 
@@ -319,6 +322,7 @@ private:
 			h = hash_murmur3_one_32(uint32_t(p_key.cull_mode), h);
 			h = hash_murmur3_one_32(uint32_t(p_key.primitive), h);
 			h = hash_murmur3_one_32(uint32_t(p_key.pass), h);
+			h = hash_murmur3_one_32(p_key.half_res_add_zero_alpha ? 1u : 0u, h);
 			return hash_fmix32(h);
 		}
 	};
@@ -727,8 +731,10 @@ protected:
 		uint32_t reflection_probe_count = 0;
 		RendererRD::ForwardID reflection_probes[MAX_RDL_CULL];
 		uint32_t omni_light_count = 0;
+		bool omni_light_has_shadow = false;
 		RendererRD::ForwardID omni_lights[MAX_RDL_CULL];
 		uint32_t spot_light_count = 0;
+		bool spot_light_has_shadow = false;
 		RendererRD::ForwardID spot_lights[MAX_RDL_CULL];
 		uint32_t area_light_count = 0;
 		RendererRD::ForwardID area_lights[MAX_RDL_CULL];

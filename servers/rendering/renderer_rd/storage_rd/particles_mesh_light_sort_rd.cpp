@@ -30,6 +30,8 @@
 
 #include "particles_mesh_light_sort_rd.h"
 
+#include "core/io/dir_access.h"
+#include "core/io/file_access.h"
 #include "core/templates/hash_map.h"
 #include "servers/rendering/renderer_rd/storage_rd/external_output_config.h"
 #include "servers/rendering/rendering_device.h"
@@ -1553,8 +1555,24 @@ static Error compile_light_bridge_compute_pipeline(RenderingDevice &p_rd, const 
 	String err;
 	RD::ShaderStageSPIRVData stage;
 	stage.shader_stage = RD::SHADER_STAGE_COMPUTE;
-	stage.spirv = p_rd.shader_compile_spirv_from_source(RD::SHADER_STAGE_COMPUTE, p_glsl, RD::SHADER_LANGUAGE_GLSL, &err);
-	ERR_FAIL_COND_V_MSG(stage.spirv.is_empty(), ERR_COMPILATION_FAILED, String("ParticleLight64 GPU bridge shader compile failed: ") + err);
+	const String glsl_str = String::utf8(p_glsl);
+	const String cache_dir = "user://shader_cache";
+	const String cache_path = cache_dir.path_join(String("ange_bridge_") + p_name + "_" + glsl_str.sha256_text().substr(0, 16) + ".spv");
+	if (FileAccess::exists(cache_path)) {
+		Vector<uint8_t> cached = FileAccess::get_file_as_bytes(cache_path);
+		if (cached.size() >= 20 && (cached.size() % 4) == 0 && cached[0] == 0x03 && cached[1] == 0x02 && cached[2] == 0x23 && cached[3] == 0x07) {
+			stage.spirv = cached;
+		}
+	}
+	if (stage.spirv.is_empty()) {
+		stage.spirv = p_rd.shader_compile_spirv_from_source(RD::SHADER_STAGE_COMPUTE, glsl_str, RD::SHADER_LANGUAGE_GLSL, &err);
+		ERR_FAIL_COND_V_MSG(stage.spirv.is_empty(), ERR_COMPILATION_FAILED, String("ParticleLight64 GPU bridge shader compile failed: ") + err);
+		DirAccess::make_dir_recursive_absolute(cache_dir);
+		Ref<FileAccess> fw = FileAccess::open(cache_path, FileAccess::WRITE);
+		if (fw.is_valid()) {
+			fw->store_buffer(stage.spirv.ptr(), stage.spirv.size());
+		}
+	}
 	Vector<RD::ShaderStageSPIRVData> stages;
 	stages.push_back(stage);
 	r_shader = p_rd.shader_create_from_spirv(stages, p_name);

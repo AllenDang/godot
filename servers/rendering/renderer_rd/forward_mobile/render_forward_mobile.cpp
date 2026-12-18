@@ -2052,7 +2052,11 @@ void RenderForwardMobile::_render_scene(RenderDataRD *p_render_data, const Color
 					rp_uniform_set = _setup_render_pass_uniform_set(RENDER_LIST_ALPHA, p_render_data, is_multiview, radiance_texture, samplers, true);
 
 					const bool capture_vfx_frag_ts = prepare_external_color && !is_reflection_probe && !is_multiview &&
-							RD::get_singleton() != nullptr;
+							RD::get_singleton() != nullptr
+#ifdef ANDROID_ENABLED
+							&& ((RSG::rasterizer->get_frame_number() & 3u) == 0u)
+#endif
+							;
 					if (capture_vfx_frag_ts) {
 						RD::get_singleton()->capture_timestamp("ange_vfx_frag_b");
 					}
@@ -2080,7 +2084,15 @@ void RenderForwardMobile::_render_scene(RenderDataRD *p_render_data, const Color
 								_select_native_pass(alpha_mode, 1, false, RD::get_singleton()->framebuffer_get_format(half_fb), 0, half_native_pass);
 						if (half_ready) {
 							LocalVector<AlphaDrawRun> alpha_runs;
+#if defined(ANDROID_ENABLED) || defined(IOS_ENABLED)
+							// Mobile TBDR (Adreno GMEM / Mali Tile / Apple Tile): allow up to 2 half-res
+							// passes so multi-system combat arenas (where PMA smoke & additive shockwaves
+							// interleave at the same depth) keep heavy volumetric smoke at half-res without
+							// ping-ponging 7-10 full-screen render passes per frame.
+							constexpr uint32_t kMaxHalfResPasses = 2u;
+#else
 							constexpr uint32_t kMaxHalfResPasses = 3u;
+#endif
 							plan_order_preserving_alpha_runs(half_flags.ptr(), alpha_total, kMaxHalfResPasses, alpha_runs);
 
 							copy_effects->copy_depth_to_fb(src_depth_tex, half_depth_fb);
@@ -2113,6 +2125,7 @@ void RenderForwardMobile::_render_scene(RenderDataRD *p_render_data, const Color
 									RenderListParameters half_params(render_list[RENDER_LIST_ALPHA].elements.ptr() + run.start, render_list[RENDER_LIST_ALPHA].element_info.ptr() + run.start, run.count, reverse_cull, alpha_mode, half_rp_uniform_set, base_specialization, get_debug_draw_mode() == RSE::VIEWPORT_DEBUG_DRAW_WIREFRAME, Vector2(), p_render_data->scene_data->lod_distance_multiplier, p_render_data->scene_data->screen_mesh_lod_threshold, 1, run.start, true);
 									half_params.native_pass = half_native_pass;
 									half_params.external_prepared_render_data = p_render_data;
+									half_params.half_res_alpha = true;
 									_prepare_external_color(half_params);
 
 									Vector<Color> clear_transparent;
@@ -2121,10 +2134,22 @@ void RenderForwardMobile::_render_scene(RenderDataRD *p_render_data, const Color
 									_render_list(draw_list, &half_params, 0, half_params.element_count);
 									RD::get_singleton()->draw_list_end();
 
+									// Use a color-only framebuffer when non-MSAA so mobile TBDR GPUs (Adreno/Mali)
+									// do not load/store full-res depth out of GMEM during the bilateral color composite.
+									RID composite_fb = framebuffer;
+									if (rb->get_msaa_3d() == RSE::VIEWPORT_MSAA_DISABLED && rb->get_view_count() == 1) {
+										RID color_only_tex = rb->get_internal_texture();
+										if (color_only_tex.is_valid()) {
+											RID candidate_fb = FramebufferCacheRD::get_singleton()->get_cache(color_only_tex);
+											if (candidate_fb.is_valid()) {
+												composite_fb = candidate_fb;
+											}
+										}
+									}
 									if (full_back_depth_tex.is_valid() && half_depth_tex.is_valid()) {
-										copy_effects->composite_premul_bilateral_to_fb(half_color_tex, half_depth_tex, full_back_depth_tex, half_size, bilateral_z_near, bilateral_z_far, bilateral_is_ortho, framebuffer, p_render_data->render_region);
+										copy_effects->composite_premul_bilateral_to_fb(half_color_tex, half_depth_tex, full_back_depth_tex, half_size, bilateral_z_near, bilateral_z_far, bilateral_is_ortho, composite_fb, p_render_data->render_region);
 									} else {
-										copy_effects->composite_premul_to_fb(half_color_tex, framebuffer, p_render_data->render_region);
+										copy_effects->composite_premul_to_fb(half_color_tex, composite_fb, p_render_data->render_region);
 									}
 									RD::get_singleton()->draw_command_end_label();
 								} else {
@@ -3807,7 +3832,16 @@ bool RenderForwardMobile::_select_native_surface_pipeline(const RenderListParame
 				total_omni_lights += particle_omni_lights;
 			}
 		}
-		specialization.omni_lights = SceneShaderForwardMobile::shader_count_for(total_omni_lights);
+		// Quantize dynamic particle light counts to a single stable specialized ceiling
+		// (MAX_RDL_CULL) instead of forcing the bloated Forward Mobile ubershader on every
+		// opaque scene mesh. When no paired scene light casts shadows (always true for
+		// particle lights), select SHADER_COUNT_MULTIPLE_NO_SHADOW so RESPV/SPIR-V dead-code-
+		// eliminates the paraboloid/PCF shadow blocks and avoids Adreno/Mali GPR LMEM spill.
+		const uint32_t effective_omni_lights =
+				particle_omni_lights > 0 ? uint32_t(MAX_RDL_CULL) : total_omni_lights;
+		specialization.omni_lights = (effective_omni_lights > 1 && !inst->omni_light_has_shadow)
+				? SceneShaderForwardMobile::SHADER_COUNT_MULTIPLE_NO_SHADOW
+				: SceneShaderForwardMobile::shader_count_for(effective_omni_lights);
 		uint32_t total_spot_lights = MIN(uint32_t(MAX_RDL_CULL), inst->spot_light_count);
 		uint32_t particle_spot_lights = 0;
 		if (elem_info.particle_counts_valid) {
@@ -3819,7 +3853,11 @@ bool RenderForwardMobile::_select_native_surface_pipeline(const RenderListParame
 				total_spot_lights += particle_spot_lights;
 			}
 		}
-		specialization.spot_lights = SceneShaderForwardMobile::shader_count_for(total_spot_lights);
+		const uint32_t effective_spot_lights =
+				particle_spot_lights > 0 ? uint32_t(MAX_RDL_CULL) : total_spot_lights;
+		specialization.spot_lights = (effective_spot_lights > 1 && !inst->spot_light_has_shadow)
+				? SceneShaderForwardMobile::SHADER_COUNT_MULTIPLE_NO_SHADOW
+				: SceneShaderForwardMobile::shader_count_for(effective_spot_lights);
 		specialization.area_lights = SceneShaderForwardMobile::shader_count_for(inst->area_light_count);
 		specialization.reflection_probes = SceneShaderForwardMobile::shader_count_for(inst->reflection_probe_count);
 		const bool allow_decals = !(inst->data && inst->data->base_type == RSE::INSTANCE_PARTICLES);
@@ -3833,6 +3871,7 @@ bool RenderForwardMobile::_select_native_surface_pipeline(const RenderListParame
 		}
 		specialization.decals = allow_decals && ((inst->decals_count > 0) || (particle_decals > 0));
 		uses_dynamic_particle_lighting = color_pass && (particle_omni_lights > 0 || particle_spot_lights > 0 || particle_decals > 0);
+		(void)uses_dynamic_particle_lighting;
 		selected.material_uniform_set = allow_override ? p_override.material_uniform_set : surf->material_uniform_set;
 		selected.shader = allow_override ? p_override.shader : surf->shader;
 		selected.used_material = allow_override ? nullptr : surf->material;
@@ -3849,10 +3888,7 @@ bool RenderForwardMobile::_select_native_surface_pipeline(const RenderListParame
 	selected.base_key.framebuffer_format_id = p_params.native_pass.framebuffer_format;
 	selected.base_key.wireframe = p_params.force_wireframe;
 	selected.base_key.render_pass = p_params.native_pass.subpass;
-	// BUG-246A: Route color-pass scene meshes affected by dynamic GPU particle lights or decals
-	// through Forward Mobile's native ubershader (mirroring BUG-227) so fluctuating particle
-	// light/decal counts flow via push constants instead of churning specialized render PSOs.
-	selected.base_key.ubershader = uses_dynamic_particle_lighting;
+	selected.base_key.ubershader = false;
 	r_selection = selected;
 	return true;
 }
@@ -3867,6 +3903,10 @@ RendererRD::ExternalPacketPipelineRequest RenderForwardMobile::_external_pipelin
 	// omni/spot/area lights, decals, and fog map to one stable pipeline tuple per
 	// (surface, pass_mode, variant) while live specialization flows via push constants at draw time.
 	external_request.color_flags = SceneShaderForwardMobile::EXTERNAL_COLOR_FLAG_UBERSHADER;
+	if (p_params.half_res_alpha && p_surface.shader &&
+			p_surface.shader->blend_mode == SceneShaderForwardMobile::ShaderData::BLEND_MODE_ADD) {
+		external_request.color_flags |= SceneShaderForwardMobile::EXTERNAL_COLOR_FLAG_HALF_RES_ADD_ZERO_ALPHA;
+	}
 	external_request.subpass = p_selection.base_key.render_pass;
 	external_request.view_count = p_params.view_count;
 	external_request.wireframe = p_params.force_wireframe;
@@ -4463,23 +4503,34 @@ uint32_t RenderForwardMobile::get_max_lights_per_mesh() {
 
 void RenderForwardMobile::GeometryInstanceForwardMobile::clear_light_instances() {
 	omni_light_count = 0;
+	omni_light_has_shadow = false;
 	spot_light_count = 0;
+	spot_light_has_shadow = false;
 	area_light_count = 0;
 }
 
 void RenderForwardMobile::GeometryInstanceForwardMobile::pair_light_instance(
 		const RID p_light_instance, RSE::LightType light_type, uint32_t placement_idx) {
 	if (placement_idx < (uint32_t)MAX_RDL_CULL) {
-		RendererRD::ForwardID light_id = RendererRD::LightStorage::get_singleton()->light_instance_get_forward_id(p_light_instance);
+		RendererRD::LightStorage *ls = RendererRD::LightStorage::get_singleton();
+		RendererRD::ForwardID light_id = ls->light_instance_get_forward_id(p_light_instance);
+		const RID base_light = ls->light_instance_get_base_light(p_light_instance);
+		const bool has_shadow = base_light.is_valid() && ls->light_has_shadow(base_light);
 		switch (light_type) {
 			case RSE::LIGHT_OMNI: {
 				omni_lights[placement_idx] = light_id;
+				if (has_shadow) {
+					omni_light_has_shadow = true;
+				}
 				if (placement_idx >= omni_light_count) {
 					omni_light_count = placement_idx + 1;
 				}
 			} break;
 			case RSE::LIGHT_SPOT: {
 				spot_lights[placement_idx] = light_id;
+				if (has_shadow) {
+					spot_light_has_shadow = true;
+				}
 				if (placement_idx >= spot_light_count) {
 					spot_light_count = placement_idx + 1;
 				}
@@ -6005,7 +6056,7 @@ Error RenderForwardMobile::warm_external_particle_render_pipeline(RID p_material
 	}
 
 	const bool transparent = shader_data->uses_alpha_pass();
-	auto warm_single_pass = [&](SceneShaderForwardMobile::ShaderVersion p_version, RendererRD::ExternalPacketPass p_pass, RD::FramebufferFormatID p_fb_format, uint32_t p_subpass, bool p_reverse_cull) -> Error {
+	auto warm_single_pass = [&](SceneShaderForwardMobile::ShaderVersion p_version, RendererRD::ExternalPacketPass p_pass, RD::FramebufferFormatID p_fb_format, uint32_t p_subpass, bool p_reverse_cull, bool p_half_res_add_zero_alpha = false) -> Error {
 		if (p_fb_format == RD::INVALID_FORMAT_ID) {
 			return ERR_UNAVAILABLE;
 		}
@@ -6043,6 +6094,9 @@ Error RenderForwardMobile::warm_external_particle_render_pipeline(RID p_material
 		request.subpass = p_subpass;
 		request.version = uint32_t(p_version);
 		request.color_flags = SceneShaderForwardMobile::EXTERNAL_COLOR_FLAG_UBERSHADER;
+		if (p_half_res_add_zero_alpha && shader_data->blend_mode == SceneShaderForwardMobile::ShaderData::BLEND_MODE_ADD) {
+			request.color_flags |= SceneShaderForwardMobile::EXTERNAL_COLOR_FLAG_HALF_RES_ADD_ZERO_ALPHA;
+		}
 		request.view_count = 1;
 		request.wireframe = false;
 		request.reverse_cull = p_reverse_cull;
@@ -6069,6 +6123,7 @@ Error RenderForwardMobile::warm_external_particle_render_pipeline(RID p_material
 		warm_key.cull_mode = key.cull_mode;
 		warm_key.primitive = key.primitive_type;
 		warm_key.pass = request.pass;
+		warm_key.half_res_add_zero_alpha = key.half_res_add_zero_alpha;
 		if (warmed_external_pipelines.has(warm_key)) {
 			return OK;
 		}
@@ -6184,7 +6239,8 @@ Error RenderForwardMobile::warm_external_particle_render_pipeline(RID p_material
 					shader_data->depth_draw != SceneShaderForwardMobile::ShaderData::DEPTH_DRAW_ALWAYS &&
 					!shader_data->stencil_enabled &&
 					(bm == SceneShaderForwardMobile::ShaderData::BLEND_MODE_MIX ||
-							bm == SceneShaderForwardMobile::ShaderData::BLEND_MODE_PREMULTIPLIED_ALPHA);
+							bm == SceneShaderForwardMobile::ShaderData::BLEND_MODE_PREMULTIPLIED_ALPHA ||
+							bm == SceneShaderForwardMobile::ShaderData::BLEND_MODE_ADD);
 			if (half_res_eligible) {
 				const RD::DataFormat half_depth_fmt = RenderSceneBuffersRD::get_depth_format(false, false, false);
 				if (RendererRD::CopyEffects *copy_effects = RendererRD::CopyEffects::get_singleton()) {
@@ -6205,7 +6261,7 @@ Error RenderForwardMobile::warm_external_particle_render_pipeline(RID p_material
 				half_attachments.push_back(half_depth);
 				const RD::FramebufferFormatID half_res_fb_format = rd->framebuffer_format_create(half_attachments);
 				if (half_res_fb_format != RD::INVALID_FORMAT_ID) {
-					(void)warm_single_pass(SceneShaderForwardMobile::SHADER_VERSION_COLOR_PASS, color_pass, half_res_fb_format, 0u, false);
+					(void)warm_single_pass(SceneShaderForwardMobile::SHADER_VERSION_COLOR_PASS, color_pass, half_res_fb_format, 0u, false, true);
 				}
 			}
 		}
@@ -6345,7 +6401,8 @@ bool RenderForwardMobile::_is_half_res_alpha_surface(const GeometryInstanceSurfa
 	}
 	const int bm = p_el->shader->blend_mode;
 	return bm == SceneShaderForwardMobile::ShaderData::BLEND_MODE_MIX ||
-			bm == SceneShaderForwardMobile::ShaderData::BLEND_MODE_PREMULTIPLIED_ALPHA;
+			bm == SceneShaderForwardMobile::ShaderData::BLEND_MODE_PREMULTIPLIED_ALPHA ||
+			bm == SceneShaderForwardMobile::ShaderData::BLEND_MODE_ADD;
 }
 
 void RenderForwardMobile::plan_order_preserving_alpha_runs(const uint8_t *p_half_flags, uint32_t p_count, uint32_t p_max_half_res_passes, LocalVector<AlphaDrawRun> &r_runs) {

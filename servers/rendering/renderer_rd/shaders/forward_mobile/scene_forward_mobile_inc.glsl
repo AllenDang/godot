@@ -172,6 +172,7 @@ uint sc_directional_penumbra_shadow_samples() {
 #define SHADER_COUNT_NONE 0
 #define SHADER_COUNT_SINGLE 1
 #define SHADER_COUNT_MULTIPLE 2
+#define SHADER_COUNT_MULTIPLE_NO_SHADOW 3
 
 uint option_to_count(uint option, uint bound) {
 	switch (option) {
@@ -180,6 +181,7 @@ uint option_to_count(uint option, uint bound) {
 		case SHADER_COUNT_SINGLE:
 			return 1;
 		case SHADER_COUNT_MULTIPLE:
+		case SHADER_COUNT_MULTIPLE_NO_SHADOW:
 			return bound;
 	}
 }
@@ -189,9 +191,19 @@ uint sc_omni_lights(uint bound) {
 	return option_to_count(option, bound);
 }
 
+bool sc_omni_light_shadows() {
+	uint option = (sc_packed_1() >> 12) & 3U;
+	return option != SHADER_COUNT_MULTIPLE_NO_SHADOW;
+}
+
 uint sc_spot_lights(uint bound) {
 	uint option = (sc_packed_1() >> 14) & 3U;
 	return option_to_count(option, bound);
+}
+
+bool sc_spot_light_shadows() {
+	uint option = (sc_packed_1() >> 14) & 3U;
+	return option != SHADER_COUNT_MULTIPLE_NO_SHADOW;
 }
 
 uint sc_area_lights(uint bound) {

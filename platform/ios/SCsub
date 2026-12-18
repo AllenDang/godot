@@ -6,6 +6,7 @@ from platform_ios_builders import generate_bundle
 from platform_methods import combine_libs_apple_embedded
 
 Import("env")
+Import("engine_build_identity")
 
 ios_lib = [
     "device_metrics.mm",
@@ -25,9 +26,15 @@ env_ios.Append(CCFLAGS=["-fmodules", "-fcxx-modules"])
 if "LIBS_EXTERNAL" in env_ios:
     env_ios.Depends(ios_lib, env_ios["LIBS_EXTERNAL"])
 
-combine_command = env_ios.CommandNoCache(
-    "#bin/libgodot" + env_ios["LIBSUFFIX"], [ios_lib] + env_ios["LIBS"], env.Run(combine_libs_apple_embedded)
+_ios_stamp, _ios_core_selection = engine_build_identity.install_mobile(
+    env_ios, None, "StaticLibrary", ordinary_inputs=[ios_lib]
 )
+_ios_identity_lib = env_ios.add_library("ios_build_identity", [_ios_stamp])
+
+combine_command = env_ios.CommandNoCache(
+    "#bin/libgodot" + env_ios["LIBSUFFIX"], [ios_lib, _ios_identity_lib] + env_ios["LIBS"], env.Run(combine_libs_apple_embedded)
+)
+env_ios.Depends(combine_command, _ios_core_selection)
 
 if env["generate_bundle"]:
     env.AlwaysBuild(env.CommandNoCache("generate_bundle", combine_command, env.Run(generate_bundle)))

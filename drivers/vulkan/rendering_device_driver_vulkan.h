@@ -194,6 +194,7 @@ class RenderingDeviceDriverVulkan : public RenderingDeviceDriver {
 	bool device_fault_support = false;
 	bool framebuffer_depth_resolve = false;
 	bool debug_utils_enabled = false;
+	uint32_t timestamp_valid_bits = 64;
 #if defined(VK_TRACK_DEVICE_MEMORY)
 	bool device_memory_report_support = false;
 #endif
@@ -420,6 +421,30 @@ public:
 		return true;
 	}
 	bool native_call_observation_supported() const override { return true; }
+	bool qualification_incremental_accounting_supported() const override { return true; }
+	bool qualification_incremental_fact_bound(uint64_t p_graphs, uint32_t p_current, uint32_t &r_main, uint32_t &r_copy) const override {
+		// On Vulkan, each nonempty main slot executes at most one vkQueueSubmit
+		// (waits/signals share VkSubmitInfo) and qualification_prepare_segment
+		// issues zero native calls.
+		if (p_graphs > 4096) {
+			return false;
+		}
+		const uint64_t bound = uint64_t(p_current) + (p_graphs + 1);
+		if (bound > 4096) {
+			return false;
+		}
+		r_main = uint32_t(bound);
+		r_copy = 0;
+		return true;
+	}
+	bool qualification_incremental_fact_bound_idle(uint64_t p_graphs, uint32_t &r_main, uint32_t &r_copy) const override {
+		return qualification_incremental_fact_bound(p_graphs, 0, r_main, r_copy);
+	}
+	Error qualification_worker_source_quote(CommandBufferID p_command, QueueCallReport &r_prefix, uint32_t &r_future) const override {
+		r_prefix = {};
+		r_future = 1; // Transfer worker issues at most one vkQueueSubmit, with zero pending prefix records.
+		return p_command ? OK : ERR_INVALID_PARAMETER;
+	}
 	uint32_t qualification_native_call_bound(uint32_t p_slots) const override {
 		// Each nonempty main or transfer-worker slot makes one vkQueueSubmit;
 		// waits/signals share that VkSubmitInfo. Segment preparation adds none.
@@ -499,6 +524,21 @@ private:
 		Framebuffer *active_framebuffer = nullptr;
 		RenderPassInfo *active_render_pass = nullptr;
 		LocalVector<PendingWaveCompletion> pending_wave_completions;
+		// Per-command-buffer compute state cache to elide redundant Vulkan binds.
+		static constexpr uint32_t MAX_TRACKED_COMPUTE_SETS = 8;
+		VkPipeline bound_compute_pipeline = VK_NULL_HANDLE;
+		VkPipelineLayout bound_compute_layout = VK_NULL_HANDLE;
+		VkDescriptorSet bound_compute_sets[MAX_TRACKED_COMPUTE_SETS] = {};
+		bool bound_compute_set_has_dynamic[MAX_TRACKED_COMPUTE_SETS] = {};
+
+		void reset_compute_bind_cache() {
+			bound_compute_pipeline = VK_NULL_HANDLE;
+			bound_compute_layout = VK_NULL_HANDLE;
+			for (uint32_t i = 0; i < MAX_TRACKED_COMPUTE_SETS; ++i) {
+				bound_compute_sets[i] = VK_NULL_HANDLE;
+				bound_compute_set_has_dynamic[i] = false;
+			}
+		}
 	};
 
 public:
@@ -661,9 +701,11 @@ private:
 	};
 
 	bool adreno_5xx_empty_descriptor_set_layout_workaround = false;
+	Error last_uniform_set_create_error = OK;
 
 public:
 	virtual UniformSetID uniform_set_create(VectorView<BoundUniform> p_uniforms, ShaderID p_shader, uint32_t p_set_index, int p_linear_pool_index) override final;
+	virtual Error take_last_uniform_set_create_error() override final;
 	virtual void linear_uniform_set_pools_reset(int p_linear_pool_index) override final;
 	virtual void uniform_set_free(UniformSetID p_uniform_set) override final;
 	QualificationDescriptorReturn qualification_uniform_set_free(UniformSetID p_uniform_set) override;
@@ -680,6 +722,7 @@ public:
 
 	virtual void command_clear_buffer(CommandBufferID p_cmd_buffer, BufferID p_buffer, uint64_t p_offset, uint64_t p_size) override final;
 	virtual void command_copy_buffer(CommandBufferID p_cmd_buffer, BufferID p_src_buffer, BufferID p_dst_buffer, VectorView<BufferCopyRegion> p_regions) override final;
+	virtual void command_copy_buffer_batch(CommandBufferID p_cmd_buffer, VectorView<BufferBatchCopy> p_copies) override final;
 	virtual bool command_wave_status_gather(
 			CommandBufferID p_cmd_buffer,
 			BufferID p_dst_status_buffer,
@@ -725,6 +768,13 @@ private:
 
 	static int caching_instance_count;
 	Mutex pipeline_cache_mutex;
+	// Serialize vkCreate*Pipelines against the shared VkPipelineCache on mobile
+	// GPU vendor families whose shader compiler backends (e.g. ARM Mali cmpbe_v2,
+	// Imagination PowerVR) are documented to race or heap-corrupt under
+	// multi-threaded parallel pipeline compilation.
+	Mutex vendor_pipeline_compile_mutex;
+	bool serialize_pipeline_compiles = false;
+	std::atomic<uint32_t> active_pipeline_compiles{ 0 };
 	PipelineCache pipelines_cache;
 	String pipeline_cache_id;
 	HashMap<uint64_t, bool> has_comp_alpha;
@@ -742,6 +792,7 @@ public:
 	virtual void pipeline_cache_free() override final;
 	virtual size_t pipeline_cache_query_size() override final;
 	virtual Vector<uint8_t> pipeline_cache_serialize() override final;
+	virtual bool pipeline_cache_has_active_compiles() const override final { return active_pipeline_compiles.load(std::memory_order_acquire) > 0; }
 
 	/*******************/
 	/**** RENDERING ****/

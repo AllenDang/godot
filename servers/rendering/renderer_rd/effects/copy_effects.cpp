@@ -809,7 +809,11 @@ void CopyEffects::copy_to_fb_rect(RID p_source_rd_texture, RID p_dest_framebuffe
 	RID shader = copy_to_fb.shader.version_get_shader(copy_to_fb.shader_version, mode);
 	ERR_FAIL_COND(shader.is_null());
 
-	const bool full_fb = (p_rect == Rect2i()) || (p_rect.position == Point2i() && p_rect.size == RD::get_singleton()->framebuffer_get_size(p_dest_framebuffer));
+	// Full-framebuffer opaque copy overwrites every color pixel; use DRAW_IGNORE_COLOR_ALL
+	// (VK_ATTACHMENT_LOAD_OP_DONT_CARE on color attachments) to avoid redundant DRAM->GMEM loads
+	// on mobile TBDR GPUs while keeping any attached depth/stencil undisturbed.
+	const Size2i fb_size = RD::get_singleton()->framebuffer_get_size(p_dest_framebuffer);
+	const bool full_fb = (p_rect == Rect2i()) || (p_rect.position == Point2i() && p_rect.size == fb_size);
 	BitField<RD::DrawFlags> draw_flags = full_fb ? RD::DRAW_IGNORE_COLOR_ALL : RD::DRAW_DEFAULT_ALL;
 	RD::DrawListID draw_list = RD::get_singleton()->draw_list_begin(p_dest_framebuffer, draw_flags, Vector<Color>(), 1.0f, 0, p_rect);
 	RD::get_singleton()->draw_list_bind_render_pipeline(draw_list, copy_to_fb.pipelines[mode].get_render_pipeline(RD::INVALID_ID, RD::get_singleton()->framebuffer_get_format(p_dest_framebuffer)));

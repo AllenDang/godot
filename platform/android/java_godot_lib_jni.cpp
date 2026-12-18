@@ -112,7 +112,10 @@ static void _terminate(JNIEnv *env, bool p_restart = false) {
 	bool restart_on_cleanup = false;
 	if (os_android) {
 		restart_on_cleanup = os_android->is_restart_on_exit_set();
-		if (main_loop_begun.clear_if_set()) { os_android->main_loop_end(); }
+		// Defer main_loop_end() into Main::cleanup() -> OS_Android::delete_main_loop()
+		// so guarded GDExtensions can preflight and deinitialize while SceneTree::root
+		// is still alive (matching desktop and iOS shutdown order).
+		main_loop_begun.clear_if_set();
 		Main::cleanup();
 		delete os_android;
 	}
