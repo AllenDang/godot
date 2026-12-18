@@ -484,7 +484,7 @@ static void ange_optimize_spirv_binary(const String &p_spirv_opt_bin, const Stri
 	int opt_exit = -1;
 	if (OS::get_singleton()->execute(p_spirv_opt_bin, opt_args, nullptr, &opt_exit) == OK && opt_exit == 0) {
 		Vector<uint8_t> opt_spv = FileAccess::get_file_as_bytes(out_tmp);
-		if (spirv_opt_mode != "strip_only" && opt_spv.size() >= 100 * 1024) {
+		if (spirv_opt_mode == "aggressive" && opt_spv.size() >= 100 * 1024) {
 			const String inl_tmp = p_tmp_prefix + ".inl.spv";
 			List<String> inl_args;
 			inl_args.push_back("--preserve-bindings");
