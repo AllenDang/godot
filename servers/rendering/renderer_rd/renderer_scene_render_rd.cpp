@@ -440,8 +440,12 @@ void RendererSceneRenderRD::_render_buffers_ensure_depth_texture(const RenderDat
 	}
 
 	// Note, this only creates our back depth texture if we haven't already created it.
-	uint32_t usage_bits = RD::TEXTURE_USAGE_SAMPLING_BIT;
-	usage_bits |= RD::TEXTURE_USAGE_CAN_COPY_TO_BIT | RD::TEXTURE_USAGE_STORAGE_BIT;
+	// Avoid setting STORAGE_BIT on mobile/raster-only renderers (where _render_buffers_can_be_storage()
+	// is false) so Qualcomm Adreno UBWC / ARM AFBC lossless compression stays enabled on RB_TEX_BACK_DEPTH.
+	uint32_t usage_bits = RD::TEXTURE_USAGE_SAMPLING_BIT | RD::TEXTURE_USAGE_CAN_COPY_TO_BIT;
+	if (_render_buffers_can_be_storage()) {
+		usage_bits |= RD::TEXTURE_USAGE_STORAGE_BIT;
+	}
 	usage_bits |= RD::TEXTURE_USAGE_COLOR_ATTACHMENT_BIT; // Set this as color attachment because we're copying data into it, it's not actually used as a depth buffer
 
 	rb->create_texture(RB_SCOPE_BUFFERS, RB_TEX_BACK_DEPTH, RD::DATA_FORMAT_R32_SFLOAT, usage_bits, RD::TEXTURE_SAMPLES_1);

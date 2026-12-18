@@ -61,6 +61,7 @@
 #include <mach-o/loader.h>
 #include <malloc/malloc.h>
 #include <pwd.h>
+#include <sys/sysctl.h>
 #include <unistd.h>
 #if TARGET_OS_OSX
 #include <fcntl.h>
@@ -2874,6 +2875,13 @@ String RenderingDeviceDriverMetal::_pipeline_cache_fingerprint() const {
 	const uint32_t api_ver[2] = { capabilities.version_major, capabilities.version_minor };
 	mix_bytes(reinterpret_cast<const uint8_t *>(api_ver), sizeof(api_ver));
 #ifdef __APPLE__
+	// Include OS build version (`kern.osversion`) so iOS/macOS OTA updates
+	// invalidate and prune stale MTLBinaryArchive caches cleanly.
+	char os_build[64] = {};
+	size_t os_build_len = sizeof(os_build) - 1;
+	if (sysctlbyname("kern.osversion", os_build, &os_build_len, nullptr, 0) == 0 && os_build_len > 0) {
+		mix_bytes(reinterpret_cast<const uint8_t *>(os_build), os_build_len);
+	}
 	if (const mach_header *hdr = _dyld_get_image_header(0)) {
 		const uint8_t *cursor = nullptr;
 		uint32_t ncmds = 0;

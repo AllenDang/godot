@@ -515,6 +515,98 @@ def attach_final_receipt(env, program, record):
     env.Clean(program, output)
 
 
+def install_mobile(env, target_nodes, kind, ordinary_inputs=None):
+    """Install controlled build identity for Android SharedLibrary and iOS StaticLibrary builds."""
+    from SCons.Script import Action
+
+    plat = str(env["platform"])
+    arch = str(env["arch"])
+    target_name = str(env["target"])
+    tag = f"{plat}.{target_name}.{arch}"
+    generated = env.File(f"#core/engine_build_identity.{tag}.gen.cpp")
+    record = env.File(f"#core/engine_build_identity.{tag}.gen.json")
+    selection_out = env.File(f"#bin/godot.{tag}.core-selection.json")
+
+    input_nodes = []
+    seen = set()
+    for item in list(env.Flatten(ordinary_inputs or [])) + list(env.Flatten(env.get("LIBS", []))):
+        node = item if hasattr(item, "abspath") else None
+        if node is None:
+            s = str(item)
+            if not (s.endswith(".a") or s.endswith(".o") or s.endswith(".os")):
+                continue
+            node = env.File(s)
+        absp = node.abspath
+        if not (absp.endswith(".a") or absp.endswith(".o") or absp.endswith(".os")):
+            continue
+        if absp not in seen:
+            seen.add(absp)
+            input_nodes.append(node)
+
+    input_specs = [
+        ("StaticArchive" if n.abspath.endswith(".a") else "Object", n.abspath)
+        for n in input_nodes
+    ]
+    recipes = [
+        env.File("#core/engine_build_identity.py"),
+        env.File("#core/SCsub"),
+        env.File(f"#platform/{plat}/SCsub"),
+        env.File("#SConstruct"),
+        env.File("#methods.py"),
+    ]
+    recipe_paths = [(n.path, n.abspath) for n in recipes]
+    option_keys = [
+        "platform", "arch", "target", "tools", "vulkan", "metal", "opengl3",
+        "builtin_glslang", "module_glslang_enabled", "ndk_platform", "ios_min_version",
+    ]
+    options = {k: env.get(k) for k in option_keys if k in env}
+    arguments = [{"kind": "Input", "ordinal": i} for i in range(len(input_specs))]
+    values = {
+        "arguments": arguments,
+        "options": options,
+        "platform": plat,
+        "architecture": arch,
+        "target_kind": kind,
+        "builtin_glslang": bool(env.get("builtin_glslang") and env.get("module_glslang_enabled")),
+    }
+
+    def generate(target, source, env):
+        if not values["builtin_glslang"]:
+            selection = {
+                "schema": 0, "core_stamp": "", "compiler_stamp": "",
+                "compiler_route": "Unavailable", "platform": plat,
+                "architecture": arch, "target_kind": kind,
+            }
+            pathlib.Path(target[0].abspath).write_text(render_source(selection), encoding="utf8")
+            pathlib.Path(target[1].abspath).write_text(json.dumps({"status": "unavailable"}, indent=2) + "\n", encoding="utf8")
+            pathlib.Path(target[2].abspath).write_text(json.dumps(selection, indent=2) + "\n", encoding="utf8")
+            return 0
+        snapshot = make_snapshot(
+            **values,
+            inputs=input_specs,
+            tools=[],
+            configuration=[("cxx", str(env.get("CXX", "")))],
+            recipes=[(role, pathlib.Path(p).read_bytes()) for role, p in recipe_paths],
+        )
+        core, compiler = derive_stamps(snapshot)
+        selection = selection_record(snapshot, core, compiler)
+        pathlib.Path(target[0].abspath).write_text(render_source(selection), encoding="utf8")
+        pathlib.Path(target[1].abspath).write_text(json.dumps({"snapshot": snapshot, "selection": selection}, indent=2) + "\n", encoding="utf8")
+        pathlib.Path(target[2].abspath).parent.mkdir(parents=True, exist_ok=True)
+        pathlib.Path(target[2].abspath).write_text(json.dumps(selection, indent=2) + "\n", encoding="utf8")
+        return 0
+
+    deps = input_nodes + recipes + [env.Value(json.dumps(values, sort_keys=True, default=str))]
+    env.Command([generated, record, selection_out], deps, Action(generate, f"Generating mobile controlled-build identity ({tag}) ..."))
+    builder = env.SharedObject if kind == "SharedLibrary" else env.Object
+    stamp = builder(generated)
+    if target_nodes is not None:
+        final = target_nodes[0]
+        final.add_source(stamp)
+        final.get_executor().add_sources(stamp)
+    return stamp, selection_out
+
+
 def expand_link_driver(command, ordinary_sources, process_env):
     """Ask the selected original clang driver for its actual ld invocation.
 

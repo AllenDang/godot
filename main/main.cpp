@@ -89,6 +89,9 @@
 #include <thread>
 #include <vector>
 #endif
+#ifdef VULKAN_ENABLED
+#include "drivers/vulkan/rendering_shader_container_vulkan.h"
+#endif
 
 #include "modules/register_module_types.h"
 #include "platform/register_platform_apis.h"
@@ -167,7 +170,7 @@
 #endif // TOOLS_ENABLED && !GDSCRIPT_NO_LSP
 #endif // MODULE_GDSCRIPT_ENABLED
 
-#if defined(METAL_ENABLED) && defined(MODULE_GLSLANG_ENABLED)
+#if (defined(METAL_ENABLED) || defined(VULKAN_ENABLED)) && defined(MODULE_GLSLANG_ENABLED)
 #include "modules/glslang/shader_compile.h"
 #include <mutex>
 #endif
@@ -189,6 +192,7 @@ static ZipArchive *zip_packed_data = nullptr;
 #endif
 static MessageQueue *message_queue = nullptr;
 static bool core_modules_initialized = false;
+static bool core_extensions_registered_in_setup = false;
 enum class Setup2ExtensionFailure {
 	NONE,
 	SCENE,
@@ -349,6 +353,199 @@ const Vector<String> &Main::get_forwardable_cli_arguments(Main::CLIScope p_scope
 }
 #endif
 
+#if defined(MODULE_GLSLANG_ENABLED) && (defined(METAL_ENABLED) || defined(VULKAN_ENABLED))
+static String resolve_ange_spirv_opt_bin() {
+	String env_opt = OS::get_singleton()->get_environment("ANGE_SPIRV_OPT");
+	if (env_opt == "0" || env_opt == "off") {
+		return String();
+	}
+	if (!env_opt.is_empty() && FileAccess::exists(env_opt)) {
+		return env_opt;
+	}
+	const char *cands[] = { "/opt/homebrew/bin/spirv-opt", "/usr/local/bin/spirv-opt", "/usr/bin/spirv-opt" };
+	for (const char *cand : cands) {
+		if (FileAccess::exists(String(cand))) {
+			return String(cand);
+		}
+	}
+	return String();
+}
+
+static void ange_optimize_spirv_binary(const String &p_spirv_opt_bin, const String &p_tmp_prefix, Vector<uint8_t> &r_spv) {
+	if (p_spirv_opt_bin.is_empty() || r_spv.size() < 32768 || (r_spv.size() % 4) != 0) {
+		return;
+	}
+	const uint32_t word_count = static_cast<uint32_t>(r_spv.size() / 4);
+	if (word_count < 6u) {
+		return;
+	}
+	const uint8_t *raw = r_spv.ptr();
+	auto read_u32 = [](const uint8_t *p) -> uint32_t {
+		return static_cast<uint32_t>(p[0]) |
+				(static_cast<uint32_t>(p[1]) << 8u) |
+				(static_cast<uint32_t>(p[2]) << 16u) |
+				(static_cast<uint32_t>(p[3]) << 24u);
+	};
+	if (read_u32(raw) != 0x07230203u) {
+		return;
+	}
+
+	// `OpExtension "SPV_KHR_float_controls"` causes `spirv-opt` load/store/DCE
+	// passes to silently no-op on SPIR-V 1.4/1.5 modules (where RoundingModeRTE
+	// is core), leaving ~17k dead local OpVariables/OpStores intact. Strip only
+	// that 6-word OpExtension before invoking `spirv-opt` and splice those exact
+	// words back immediately after `OpCapability` so reflection/contract checks
+	// remain 100% satisfied.
+	Vector<uint8_t> stripped_spv;
+	Vector<uint8_t> removed_ext_bytes;
+	{
+		uint32_t ext_start = 0u;
+		uint32_t ext_len = 0u;
+		uint32_t cur = 5u;
+		while (cur < word_count) {
+			const uint32_t w = read_u32(raw + cur * 4u);
+			const uint32_t wc = w >> 16u;
+			const uint32_t op = w & 0xFFFFu;
+			if (wc == 0u || cur + wc > word_count) {
+				break;
+			}
+			if (op == 17u) { // SpvOpCapability
+				cur += wc;
+				continue;
+			}
+			if (op == 10u) { // SpvOpExtension
+				if (wc >= 2u) {
+					const char *ext_cstr = reinterpret_cast<const char *>(raw + (cur + 1u) * 4u);
+					const size_t max_chars = static_cast<size_t>(wc - 1u) * 4u;
+					size_t slen = 0u;
+					while (slen < max_chars && ext_cstr[slen] != '\0') {
+						++slen;
+					}
+					if (slen == 22u && memcmp(ext_cstr, "SPV_KHR_float_controls", 22u) == 0) {
+						ext_start = cur * 4u;
+						ext_len = wc * 4u;
+						break;
+					}
+				}
+				cur += wc;
+				continue;
+			}
+			break;
+		}
+		if (ext_len > 0u) {
+			removed_ext_bytes.resize(static_cast<int>(ext_len));
+			memcpy(removed_ext_bytes.ptrw(), raw + ext_start, ext_len);
+			stripped_spv.resize(r_spv.size() - static_cast<int>(ext_len));
+			memcpy(stripped_spv.ptrw(), raw, ext_start);
+			memcpy(stripped_spv.ptrw() + ext_start, raw + ext_start + ext_len, static_cast<size_t>(r_spv.size()) - ext_start - ext_len);
+		}
+	}
+
+	const Vector<uint8_t> &input_spv = removed_ext_bytes.is_empty() ? r_spv : stripped_spv;
+	const String in_tmp = p_tmp_prefix + ".in.spv";
+	const String out_tmp = p_tmp_prefix + ".out.spv";
+	Ref<FileAccess> tf = FileAccess::open(in_tmp, FileAccess::WRITE);
+	if (tf.is_null()) {
+		return;
+	}
+	tf->store_buffer(input_spv.ptr(), input_spv.size());
+	tf->close();
+
+	// Zero-OpPhi, Adreno QGLC-safe SPIR-V reduction pipeline: avoids
+	// `--ssa-rewrite` (OpPhi crash in Qualcomm `libllvm-qgl.so`) and avoids
+	// `--inline-entry-points-exhaustive` (which explodes interval helpers 6x),
+	// while shrinking ANGE compute shaders 3x-5x and cutting OpLoads 50x-185x.
+	List<String> opt_args;
+	opt_args.push_back("--preserve-bindings");
+	opt_args.push_back("--preserve-spec-constants");
+	opt_args.push_back("--strip-debug");
+	const String spirv_opt_mode = OS::get_singleton()->get_environment("ANGE_SPIRV_OPT");
+	if (spirv_opt_mode != "strip_only") {
+		opt_args.push_back("--eliminate-dead-functions");
+		opt_args.push_back("--eliminate-dead-branches");
+		opt_args.push_back("--scalar-replacement=0");
+		opt_args.push_back("--convert-local-access-chains");
+		opt_args.push_back("--eliminate-local-single-block");
+		opt_args.push_back("--eliminate-local-single-store");
+		opt_args.push_back("--eliminate-dead-code-aggressive");
+		opt_args.push_back("--simplify-instructions");
+		opt_args.push_back("--redundancy-elimination");
+		opt_args.push_back("--eliminate-dead-code-aggressive");
+		opt_args.push_back("--eliminate-dead-functions");
+		opt_args.push_back("--eliminate-dead-const");
+	}
+	if (spirv_opt_mode == "aggressive") {
+		opt_args.push_back("--ssa-rewrite");
+		opt_args.push_back("--ccp");
+	}
+	opt_args.push_back(in_tmp);
+	opt_args.push_back("-o");
+	opt_args.push_back(out_tmp);
+	int opt_exit = -1;
+	if (OS::get_singleton()->execute(p_spirv_opt_bin, opt_args, nullptr, &opt_exit) == OK && opt_exit == 0) {
+		Vector<uint8_t> opt_spv = FileAccess::get_file_as_bytes(out_tmp);
+		if (spirv_opt_mode != "strip_only" && opt_spv.size() >= 100 * 1024) {
+			const String inl_tmp = p_tmp_prefix + ".inl.spv";
+			List<String> inl_args;
+			inl_args.push_back("--preserve-bindings");
+			inl_args.push_back("--preserve-spec-constants");
+			inl_args.push_back("--inline-entry-points-exhaustive");
+			inl_args.push_back("--scalar-replacement=0");
+			inl_args.push_back("--convert-local-access-chains");
+			inl_args.push_back("--eliminate-local-single-block");
+			inl_args.push_back("--eliminate-local-single-store");
+			inl_args.push_back("--eliminate-dead-code-aggressive");
+			inl_args.push_back("--simplify-instructions");
+			inl_args.push_back("--redundancy-elimination");
+			inl_args.push_back("--eliminate-dead-code-aggressive");
+			inl_args.push_back("--eliminate-dead-functions");
+			inl_args.push_back("--eliminate-dead-const");
+			inl_args.push_back(out_tmp);
+			inl_args.push_back("-o");
+			inl_args.push_back(inl_tmp);
+			int inl_exit = -1;
+			if (OS::get_singleton()->execute(p_spirv_opt_bin, inl_args, nullptr, &inl_exit) == OK && inl_exit == 0) {
+				Vector<uint8_t> inl_spv = FileAccess::get_file_as_bytes(inl_tmp);
+				if (inl_spv.size() >= 24 && (inl_spv.size() % 4) == 0 &&
+						inl_spv.size() <= 600 * 1024 &&
+						static_cast<uint64_t>(inl_spv.size()) * 10u <= static_cast<uint64_t>(opt_spv.size()) * 16u &&
+						read_u32(inl_spv.ptr()) == 0x07230203u) {
+					opt_spv = inl_spv;
+				}
+			}
+			DirAccess::remove_absolute(inl_tmp);
+		}
+		if (opt_spv.size() >= 24 && (opt_spv.size() % 4) == 0 && read_u32(opt_spv.ptr()) == 0x07230203u) {
+			if (!removed_ext_bytes.is_empty()) {
+				const uint32_t opt_wc = static_cast<uint32_t>(opt_spv.size() / 4);
+				const uint8_t *opt_raw = opt_spv.ptr();
+				uint32_t ins_word = 5u;
+				while (ins_word < opt_wc) {
+					const uint32_t w = read_u32(opt_raw + ins_word * 4u);
+					const uint32_t wc = w >> 16u;
+					const uint32_t op = w & 0xFFFFu;
+					if (wc == 0u || ins_word + wc > opt_wc || op != 17u) {
+						break;
+					}
+					ins_word += wc;
+				}
+				const uint32_t ins_byte = ins_word * 4u;
+				Vector<uint8_t> restored;
+				restored.resize(opt_spv.size() + removed_ext_bytes.size());
+				memcpy(restored.ptrw(), opt_raw, ins_byte);
+				memcpy(restored.ptrw() + ins_byte, removed_ext_bytes.ptr(), static_cast<size_t>(removed_ext_bytes.size()));
+				memcpy(restored.ptrw() + ins_byte + removed_ext_bytes.size(), opt_raw + ins_byte, static_cast<size_t>(opt_spv.size()) - ins_byte);
+				r_spv = restored;
+			} else {
+				r_spv = opt_spv;
+			}
+		}
+	}
+	DirAccess::remove_absolute(in_tmp);
+	DirAccess::remove_absolute(out_tmp);
+}
+#endif
+
 #ifdef METAL_ENABLED
 static PackedByteArray bake_metal_compute(const RenderingShaderContainerFormatMetal &p_format, const Vector<uint8_t> &p_spirv, const String &p_name, int64_t p_flags) {
 	Ref<RenderingShaderContainerMetal> container = p_format.create_container();
@@ -360,6 +557,21 @@ static PackedByteArray bake_metal_compute(const RenderingShaderContainerFormatMe
 	// A default-math export may otherwise succeed with only runtime MSL source.
 	if (container.is_null() || !container->set_code_from_spirv(p_name, stages, p_flags) ||
 			container->is_invalid() || container->mtl_shaders.size() != 1 || container->mtl_shaders[0].library_size == 0) {
+		return {};
+	}
+	return container->to_bytes();
+}
+#endif
+
+#if defined(VULKAN_ENABLED) && defined(MODULE_GLSLANG_ENABLED)
+static PackedByteArray bake_vulkan_compute(const RenderingShaderContainerFormatVulkan &p_format, const Vector<uint8_t> &p_spirv, const String &p_name, int64_t p_flags) {
+	Ref<RenderingShaderContainer> container = p_format.create_container();
+	Vector<RenderingDeviceCommons::ShaderStageSPIRVData> stages;
+	RenderingDeviceCommons::ShaderStageSPIRVData stage;
+	stage.shader_stage = RenderingDeviceCommons::SHADER_STAGE_COMPUTE;
+	stage.spirv = p_spirv;
+	stages.push_back(stage);
+	if (container.is_null() || !container->set_code_from_spirv(p_name, stages, p_flags)) {
 		return {};
 	}
 	return container->to_bytes();
@@ -1060,6 +1272,7 @@ void Main::test_cleanup() {
 
 	unregister_core_driver_types();
 	unregister_core_extensions();
+	core_extensions_registered_in_setup = false;
 	uninitialize_modules(MODULE_INITIALIZATION_LEVEL_CORE);
 
 	if (engine) {
@@ -1149,6 +1362,7 @@ Error Main::setup(const char *execpath, int argc, char *argv[], bool p_second_ph
 	_start_success = false;
 	main_setup_phase = MainSetupPhase::NONE;
 	core_modules_initialized = false;
+	core_extensions_registered_in_setup = false;
 	setup2_extension_failure = Setup2ExtensionFailure::NONE;
 	setup2_extension_error = OK;
 	GodotProfileZone("setup");
@@ -1282,6 +1496,9 @@ Error Main::setup(const char *execpath, int argc, char *argv[], bool p_second_ph
 #ifdef MODULE_GLSLANG_ENABLED
 	String ange_compile_glsl_metal_manifest;
 #endif
+#endif
+#if defined(VULKAN_ENABLED) && defined(MODULE_GLSLANG_ENABLED)
+	String ange_compile_glsl_vulkan_manifest;
 #endif
 
 	I = args.front();
@@ -2224,6 +2441,16 @@ Error Main::setup(const char *execpath, int argc, char *argv[], bool p_second_ph
 			}
 #endif
 #endif
+#if defined(VULKAN_ENABLED) && defined(MODULE_GLSLANG_ENABLED)
+		} else if (arg == "--ange-compile-glsl-vulkan") {
+			if (N) {
+				ange_compile_glsl_vulkan_manifest = N->get();
+				N = N->next();
+			} else {
+				OS::get_singleton()->print("Missing manifest path after --ange-compile-glsl-vulkan, aborting.\n");
+				goto error;
+			}
+#endif
 		} else if (arg == "--" || arg == "++") {
 			adding_user_args = true;
 		} else {
@@ -2424,6 +2651,7 @@ Error Main::setup(const char *execpath, int argc, char *argv[], bool p_second_ph
 		std::atomic<uint32_t> compiled_count{ 0 };
 		std::mutex glslang_mutex;
 		std::mutex log_mutex;
+		const String metal_spirv_opt_bin = resolve_ange_spirv_opt_bin();
 		auto worker_fn = [&]() {
 			RenderingShaderContainerFormatMetal format(profile, true);
 			for (;;) {
@@ -2457,6 +2685,10 @@ Error Main::setup(const char *execpath, int argc, char *argv[], bool p_second_ph
 					}
 					failed_count.fetch_add(1u, std::memory_order_relaxed);
 					continue;
+				}
+				if (!metal_spirv_opt_bin.is_empty()) {
+					const String base_tmp = (!job.spv_out_path.is_empty() ? job.spv_out_path : job.out_path) + ".opt";
+					ange_optimize_spirv_binary(metal_spirv_opt_bin, base_tmp, spv);
 				}
 				if (!job.spv_out_path.is_empty()) {
 					String spv_parent = job.spv_out_path.get_base_dir();
@@ -2517,6 +2749,139 @@ Error Main::setup(const char *execpath, int argc, char *argv[], bool p_second_ph
 		goto error;
 	}
 #endif
+#endif
+#if defined(VULKAN_ENABLED) && defined(MODULE_GLSLANG_ENABLED)
+	if (!ange_compile_glsl_vulkan_manifest.is_empty()) {
+		struct GlslVulkanJob {
+			String comp_path;
+			int64_t flags = 0;
+			String out_path;
+			String name;
+			String spv_out_path;
+		};
+		Error read_err = OK;
+		String manifest_text = FileAccess::get_file_as_string(ange_compile_glsl_vulkan_manifest, &read_err);
+		if (read_err != OK) {
+			OS::get_singleton()->printerr("Failed to read --ange-compile-glsl-vulkan manifest: %s\n",
+					ange_compile_glsl_vulkan_manifest.utf8().get_data());
+			goto error;
+		}
+		LocalVector<GlslVulkanJob> jobs;
+		Vector<String> lines = manifest_text.split("\n", false);
+		for (int i = 0; i < lines.size(); i++) {
+			String line = lines[i].strip_edges();
+			if (line.is_empty()) {
+				continue;
+			}
+			Vector<String> cols = line.split("\t");
+			if (cols.size() < 3) {
+				OS::get_singleton()->printerr("Invalid --ange-compile-glsl-vulkan line %d\n", i);
+				goto error;
+			}
+			GlslVulkanJob job;
+			job.comp_path = cols[0];
+			job.flags = cols[1].to_int();
+			job.out_path = cols[2];
+			job.name = (cols.size() >= 4 && !cols[3].is_empty()) ? cols[3] : String("ange_aot_compute");
+			job.spv_out_path = (cols.size() >= 5) ? cols[4] : String();
+			if (job.out_path.is_empty() && job.spv_out_path.is_empty()) {
+				OS::get_singleton()->printerr("Missing output path on --ange-compile-glsl-vulkan line %d\n", i);
+				goto error;
+			}
+			jobs.push_back(job);
+		}
+		if (jobs.is_empty()) {
+			exit_err = ERR_HELP;
+			goto error;
+		}
+		if (!core_modules_initialized) {
+			initialize_modules(MODULE_INITIALIZATION_LEVEL_CORE);
+			core_modules_initialized = true;
+		}
+		uint32_t compiled = 0u;
+		uint32_t failed = 0u;
+		const String spirv_opt_bin = resolve_ange_spirv_opt_bin();
+		RenderingShaderContainerFormatVulkan format;
+		const RenderingDeviceCommons::ShaderLanguageVersion lang_ver = format.get_shader_language_version();
+		const RenderingDeviceCommons::ShaderSpirvVersion spirv_ver = format.get_shader_spirv_version();
+		for (uint32_t idx = 0; idx < jobs.size(); ++idx) {
+			const GlslVulkanJob &job = jobs[idx];
+			Error ferr = OK;
+			String source_code = FileAccess::get_file_as_string(job.comp_path, &ferr);
+			if (ferr != OK || source_code.is_empty()) {
+				++failed;
+				continue;
+			}
+			String glslang_err;
+			Vector<uint8_t> spv = compile_glslang_shader(
+					RenderingDeviceCommons::SHADER_STAGE_COMPUTE,
+					source_code,
+					lang_ver,
+					spirv_ver,
+					&glslang_err);
+			if (spv.is_empty() || (spv.size() % 4) != 0) {
+				if (!glslang_err.is_empty()) {
+					OS::get_singleton()->printerr("[ANGE_GLSL_VULKAN_AOT_ERR] %s: %s\n",
+							job.name.utf8().get_data(), glslang_err.utf8().get_data());
+				}
+				++failed;
+				continue;
+			}
+			if (!spirv_opt_bin.is_empty()) {
+				const String base_tmp = (!job.spv_out_path.is_empty() ? job.spv_out_path : job.out_path) + ".opt";
+				ange_optimize_spirv_binary(spirv_opt_bin, base_tmp, spv);
+			}
+			if (!job.spv_out_path.is_empty()) {
+				String spv_parent = job.spv_out_path.get_base_dir();
+				if (!spv_parent.is_empty()) {
+					DirAccess::make_dir_recursive_absolute(spv_parent);
+				}
+				String spv_tmp = job.spv_out_path + ".tmp";
+				Ref<FileAccess> sf = FileAccess::open(spv_tmp, FileAccess::WRITE);
+				if (sf.is_null()) {
+					++failed;
+					continue;
+				}
+				sf->store_buffer(spv.ptr(), spv.size());
+				sf->close();
+				if (DirAccess::rename_absolute(spv_tmp, job.spv_out_path) != OK) {
+					DirAccess::remove_absolute(spv_tmp);
+					++failed;
+					continue;
+				}
+			}
+			if (!job.out_path.is_empty()) {
+				PackedByteArray out_bytes = bake_vulkan_compute(format, spv, job.name, job.flags);
+				if (out_bytes.is_empty()) {
+					++failed;
+					continue;
+				}
+				String parent_dir = job.out_path.get_base_dir();
+				if (!parent_dir.is_empty()) {
+					DirAccess::make_dir_recursive_absolute(parent_dir);
+				}
+				String tmp_out = job.out_path + ".tmp";
+				Ref<FileAccess> f = FileAccess::open(tmp_out, FileAccess::WRITE);
+				if (f.is_null()) {
+					++failed;
+					continue;
+				}
+				f->store_buffer(out_bytes.ptr(), out_bytes.size());
+				f->close();
+				if (DirAccess::rename_absolute(tmp_out, job.out_path) != OK) {
+					DirAccess::remove_absolute(tmp_out);
+					++failed;
+					continue;
+				}
+			}
+			++compiled;
+		}
+		OS::get_singleton()->print("[ANGE_GLSL_VULKAN_AOT_BATCH] compiled=%u failed=%u\n", compiled, failed);
+		if (failed == 0u) {
+			exit_err = ERR_HELP;
+		}
+		goto error;
+	}
 #endif
 
 	OS::get_singleton()->_in_editor = editor;
@@ -2696,12 +3061,20 @@ Error Main::setup(const char *execpath, int argc, char *argv[], bool p_second_ph
 	register_early_core_singletons();
 	initialize_modules(MODULE_INITIALIZATION_LEVEL_CORE);
 	core_modules_initialized = true;
+#ifdef ANDROID_ENABLED
+	// Android JNI calls Main::setup(..., false) on the UI thread, then calls
+	// Main::setup2() on the GL/Vulkan game loop thread after Thread::make_main_thread().
+	// Defer GDExtension registration/bootstrap to setup2() so guarded bindings
+	// observe the same OS main thread across open, SCENE init, SceneReady, and exit.
+	if (p_second_phase)
+#endif
 	{
 		const Error extension_error = register_core_extensions(); // After globals setup and before display.
 		if (extension_error != OK) {
 			exit_err = extension_error;
 			goto error;
 		}
+		core_extensions_registered_in_setup = true;
 	}
 
 	if (!editor) {
@@ -3526,6 +3899,7 @@ void Main::cleanup_setup_failure(Error p_error, const char *p_execpath) {
 
 	unregister_core_driver_types();
 	unregister_core_extensions();
+	core_extensions_registered_in_setup = false;
 	if (core_modules_initialized) {
 		uninitialize_modules(MODULE_INITIALIZATION_LEVEL_CORE);
 		core_modules_initialized = false;
@@ -3568,6 +3942,14 @@ Error Main::setup2(bool p_show_boot_logo) {
 
 	Thread::make_main_thread(); // Make whatever thread call this the main thread.
 	set_current_thread_safe_for_nodes(true);
+
+	if (!core_extensions_registered_in_setup) {
+		const Error extension_error = register_core_extensions();
+		if (extension_error != OK) {
+			return extension_error;
+		}
+		core_extensions_registered_in_setup = true;
+	}
 
 	// Don't use rich formatting to prevent ANSI escape codes from being written to log files.
 	print_header(false);
@@ -5795,6 +6177,12 @@ void Main::cleanup(bool p_force) {
 	if (!p_force) {
 		ERR_FAIL_COND(!_start_success);
 	}
+	if (input) {
+		input->flush_buffered_events();
+#ifdef DEBUG_ENABLED
+		input->flush_frame_parsed_events();
+#endif
+	}
 	if (GDExtensionManager::get_singleton()) {
 		// No selected main loop proves a pre-seam start/tool exit. A selected
 		// loop with a missed seam must retain Pending and fail G1 closed.
@@ -5975,6 +6363,7 @@ void Main::cleanup(bool p_force) {
 
 	unregister_core_driver_types();
 	unregister_core_extensions();
+	core_extensions_registered_in_setup = false;
 	uninitialize_modules(MODULE_INITIALIZATION_LEVEL_CORE);
 	core_modules_initialized = false;
 

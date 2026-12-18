@@ -1658,10 +1658,18 @@ void main() {
 
 #ifndef MODE_RENDER_DEPTH
 
-	vec3 vertex_ddx = dFdx(vertex);
-	vec3 vertex_ddy = dFdy(vertex);
-
 	uint decal_count = sc_decals(8);
+	vec3 vertex_ddx = vec3(0.0);
+	vec3 vertex_ddy = vec3(0.0);
+	bool need_vertex_dd = (decal_count > 0u);
+#if !defined(MODE_UNSHADED) && !defined(USE_VERTEX_LIGHTING)
+	need_vertex_dd = need_vertex_dd || (sc_omni_lights(8) > 0u) || (sc_spot_lights(8) > 0u) || (sc_area_lights(8) > 0u);
+#endif
+	if (need_vertex_dd) {
+		vertex_ddx = dFdx(vertex);
+		vertex_ddy = dFdy(vertex);
+	}
+	if (decal_count > 0u) {
 	uvec2 decal_indices = instances.data[draw_call.instance_index].decals;
 	for (uint i = 0; i < decal_count; i++) {
 		uint decal_index = (i > 3) ? ((decal_indices.y >> ((i - 4) * 8)) & 0xFF) : ((decal_indices.x >> (i * 8)) & 0xFF);
@@ -1669,6 +1677,9 @@ void main() {
 			break;
 		}
 		if (!bool(decals.data[decal_index].mask & instances.data[draw_call.instance_index].layer_mask)) {
+			continue;
+		}
+		if (decals.data[decal_index].albedo_rect == vec4(0.0) && decals.data[decal_index].emission_rect == vec4(0.0)) {
 			continue;
 		}
 
@@ -1742,6 +1753,7 @@ void main() {
 #endif
 		}
 	}
+	} // if (decal_count > 0u)
 #endif //!MODE_RENDER_DEPTH
 
 	/////////////////////// LIGHTING //////////////////////////////
@@ -2361,7 +2373,7 @@ void main() {
 	uvec2 omni_indices = instances.data[draw_call.instance_index].omni_lights;
 	for (uint i = 0; i < omni_light_count; i++) {
 		uint light_index = (i > 3) ? ((omni_indices.y >> ((i - 4) * 8)) & 0xFF) : ((omni_indices.x >> (i * 8)) & 0xFF);
-		if (i > 0 && light_index == 0xFF) {
+		if (light_index == 0xFF) {
 			break;
 		}
 
@@ -2393,7 +2405,7 @@ void main() {
 	uvec2 spot_indices = instances.data[draw_call.instance_index].spot_lights;
 	for (uint i = 0; i < spot_light_count; i++) {
 		uint light_index = (i > 3) ? ((spot_indices.y >> ((i - 4) * 8)) & 0xFF) : ((spot_indices.x >> (i * 8)) & 0xFF);
-		if (i > 0 && light_index == 0xFF) {
+		if (light_index == 0xFF) {
 			break;
 		}
 

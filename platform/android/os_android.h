@@ -62,6 +62,7 @@ private:
 	AudioDriverOpenSL audio_driver_android;
 
 	MainLoop *main_loop = nullptr;
+	bool main_loop_started = false;
 
 	struct FontInfo {
 		String font_name;

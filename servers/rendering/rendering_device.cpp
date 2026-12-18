@@ -7226,6 +7226,7 @@ RID RenderingDevice::_native_render_pipeline_create_internal(RID p_shader, Frame
 	ERR_FAIL_COND_V(!pipeline.driver_id, RID());
 
 	if (pipeline_cache_enabled) {
+		++pipeline_cache_dirty_pipelines;
 		update_pipeline_cache();
 	}
 
@@ -7344,7 +7345,17 @@ RID RenderingDevice::_qualification_pipeline_create(RID p_shader, const Vector<P
 	pipeline.driver_id = driver->compute_pipeline_create(shader->driver_id, p_specialization_constants);
 	ERR_FAIL_COND_V(!pipeline.driver_id, RID());
 
+	// Qualification / production particle compute shaders are 1:1 with a single
+	// compute pipeline (zero specialization constants). Release the underlying
+	// VkShaderModule / MTLLibrary immediately once the pipeline ISA is built so
+	// ARM Mali (cmpbe_v2 AST) and Apple Metal (MTLLibrary) do not pin hundreds of
+	// megabytes of dead compiler IR across 180-750 particle compute units.
+	if (p_cell != nullptr && shader->specialization_constants.is_empty()) {
+		driver->shader_destroy_modules(shader->driver_id);
+	}
+
 	if (pipeline_cache_enabled) {
+		++pipeline_cache_dirty_pipelines;
 		update_pipeline_cache();
 	}
 
@@ -14527,6 +14538,7 @@ void RenderingDevice::poll_completed_production_frames_nonblocking() {
 	if (native_disposal_active || frame_wait_draining || draw_list.active || compute_list.active || raytracing_list.active) {
 		return;
 	}
+	driver->poll_wave_completions();
 	if (auto *registry = production_entity_registry.load(std::memory_order_acquire)) {
 		registry->production_observe_completed_frames_rt(*this, GDExtensionDeviceExit::Registry::ProductionObservation::POLL);
 	}
@@ -17602,6 +17614,25 @@ Error RenderingDevice::initialize(RenderingContextDriver *p_context, DisplayServ
 		}
 		pipeline_cache_file_path += ".cache";
 
+		// Prune stale driver-OTA pipeline cache files (`pipelines.*.cache`) in
+		// the same cache directory that no longer match the active GPU/driver UUID.
+		if (!uuid_suffix.is_empty()) {
+			const String active_name = pipeline_cache_file_path.get_file();
+			Ref<DirAccess> cache_dir = DirAccess::open(cache_base_dir);
+			if (cache_dir.is_valid()) {
+				cache_dir->list_dir_begin();
+				String fname = cache_dir->get_next();
+				while (!fname.is_empty()) {
+					if (!cache_dir->current_is_dir() && fname != active_name &&
+							fname.begins_with("pipelines.") && fname.ends_with(".cache")) {
+						cache_dir->remove(fname);
+					}
+					fname = cache_dir->get_next();
+				}
+				cache_dir->list_dir_end();
+			}
+		}
+
 		Vector<uint8_t> cache_data = _load_pipeline_cache();
 		pipeline_cache_enabled = driver->pipeline_cache_create(cache_data);
 		if (pipeline_cache_enabled) {
@@ -17639,6 +17670,10 @@ void RenderingDevice::update_pipeline_cache(bool p_closing, bool p_force_sync_fl
 
 	const bool sync_save = p_closing || p_force_sync_flush;
 
+	if (pipeline_cache_sync_saving) {
+		return;
+	}
+
 	if (pipeline_cache_save_task != WorkerThreadPool::INVALID_TASK_ID) {
 		WorkerThreadPool *pool = WorkerThreadPool::get_singleton();
 		const bool still_saving = !pool->is_task_completed(pipeline_cache_save_task);
@@ -17659,31 +17694,53 @@ void RenderingDevice::update_pipeline_cache(bool p_closing, bool p_force_sync_fl
 		pipeline_cache_save_task = WorkerThreadPool::INVALID_TASK_ID;
 	}
 
+	if (!sync_save) {
+		// Never block the main thread on vkGetPipelineCacheData while background
+		// prewarm workers are actively compiling PSOs or before a batch of PSOs
+		// has accumulated (avoids per-pipeline vkGetPipelineCacheData main-thread stalls).
+		if (pipeline_cache_dirty_pipelines < 16 || driver->pipeline_cache_has_active_compiles()) {
+			return;
+		}
+	}
+
 	{
+		lock.temp_unlock();
 		size_t new_pipelines_cache_size = driver->pipeline_cache_query_size();
+		lock.temp_relock();
 		ERR_FAIL_COND(!new_pipelines_cache_size);
 		size_t difference = new_pipelines_cache_size > pipeline_cache_size ? (new_pipelines_cache_size - pipeline_cache_size) : 0;
 
 		bool must_save = false;
 
 		if (sync_save) {
-			must_save = difference > 0;
+			// Fixed-bucket mobile Vulkan drivers may add compiled PSOs without growing
+			// the queried blob size; also honor dirty_pipelines on forced/closing flush.
+			must_save = (difference > 0) || (pipeline_cache_dirty_pipelines > 0);
 		} else {
 			float save_interval = GLOBAL_GET("rendering/rendering_device/pipeline_cache/save_chunk_size_mb");
-			must_save = difference > 0 && difference / (1024.0f * 1024.0f) >= save_interval;
+			// Avoid thrashing PipelineCacheSave during warm-boot cache hits where cache
+			// size did not grow; still flush fixed-bucket drivers every 64 PSOs or on sync_save.
+			must_save = (difference > 0 && difference / (1024.0f * 1024.0f) >= save_interval) || (pipeline_cache_dirty_pipelines >= 64);
 		}
 
 		if (must_save) {
 			pipeline_cache_size = new_pipelines_cache_size;
+			pipeline_cache_dirty_pipelines = 0;
 		} else {
+			if (difference == 0 && pipeline_cache_size > 0 && pipeline_cache_dirty_pipelines >= 16 && pipeline_cache_dirty_pipelines < 64) {
+				// Already checked at this dirty count; avoid re-querying every single PSO until 64.
+				return;
+			}
 			return;
 		}
 	}
 
 	if (sync_save) {
+		pipeline_cache_sync_saving = true;
 		lock.temp_unlock();
 		_save_pipeline_cache(this);
 		lock.temp_relock();
+		pipeline_cache_sync_saving = false;
 	} else {
 		pipeline_cache_save_task = WorkerThreadPool::get_singleton()->add_native_task(&_save_pipeline_cache, this, false, "PipelineCacheSave");
 	}
@@ -17692,9 +17749,10 @@ void RenderingDevice::update_pipeline_cache(bool p_closing, bool p_force_sync_fl
 void RenderingDevice::_save_pipeline_cache(void *p_data) {
 	RenderingDevice *self = static_cast<RenderingDevice *>(p_data);
 
-	self->_thread_safe_.lock();
+	// Drivers serialize their own pipeline cache under driver-local locking
+	// (Vulkan pipeline_cache_mutex / Metal archive_mutex); avoid holding
+	// _thread_safe_ across potentially long driver cache serialization.
 	Vector<uint8_t> cache_blob = self->driver->pipeline_cache_serialize();
-	self->_thread_safe_.unlock();
 
 	if (cache_blob.is_empty()) {
 		return;

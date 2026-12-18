@@ -3794,7 +3794,7 @@ int32_t ParticlesStorage::particles_external_end_fast_refresh_batch_v1(
 			}
 			for (uint32_t i = 0; i < check_count && cache_hit; ++i) {
 				const RID set = slot.fast_refresh_guard_sets[bank][check_modes[i]];
-				cache_hit = set.is_valid() && rd->uniform_set_is_valid(set);
+				cache_hit = set.is_valid() && rd->uniform_set_is_valid(set) && rd->_production_resource_permitted(set);
 			}
 
 			if (!cache_hit || proof_dirty) {
@@ -3804,7 +3804,7 @@ int32_t ParticlesStorage::particles_external_end_fast_refresh_batch_v1(
 					if (binding == Guard::SOURCE_COUNT) {
 						const RID rid = RID::from_uint64(in.source_count_rid);
 						const RenderingDevice::Buffer *buf = rd->_production_output_storage_buffer(rid);
-						if (!buf) {
+						if (!buf || (buf->qualification_return && !rd->_production_resource_permitted(rid))) {
 							binding_ok = false;
 							break;
 						}
@@ -3813,7 +3813,7 @@ int32_t ParticlesStorage::particles_external_end_fast_refresh_batch_v1(
 						const uint32_t g = binding - Guard::SOURCE_COUNT_VALIDITY;
 						const RID rid = RID::from_uint64(in.source_gate_rids[g]);
 						const RenderingDevice::Buffer *buf = rd->_production_output_storage_buffer(rid);
-						if (!buf) {
+						if (!buf || (buf->qualification_return && !rd->_production_resource_permitted(rid))) {
 							binding_ok = false;
 							break;
 						}
@@ -3990,7 +3990,7 @@ int32_t ParticlesStorage::particles_external_end_fast_refresh_batch_v1(
 			}
 			for (uint32_t i = 0; i < check_count && cache_hit; ++i) {
 				const RID set = slot.fast_refresh_guard_sets[bank][check_modes[i]];
-				cache_hit = set.is_valid() && rd->uniform_set_is_valid(set);
+				cache_hit = set.is_valid() && rd->uniform_set_is_valid(set) && rd->_production_resource_permitted(set);
 			}
 
 			if (!cache_hit || proof_dirty) {
@@ -4024,7 +4024,7 @@ int32_t ParticlesStorage::particles_external_end_fast_refresh_batch_v1(
 					if (binding == Guard::SOURCE_COUNT) {
 						const RID rid = RID::from_uint64(in.source_count_rid);
 						const RenderingDevice::Buffer *buf = rd->_production_output_storage_buffer(rid);
-						if (!buf) {
+						if (!buf || (buf->qualification_return && !rd->_production_resource_permitted(rid))) {
 							binding_err = ERR_INVALID_PARAMETER;
 							break;
 						}
@@ -4033,7 +4033,7 @@ int32_t ParticlesStorage::particles_external_end_fast_refresh_batch_v1(
 						const uint32_t g = binding - Guard::SOURCE_COUNT_VALIDITY;
 						const RID rid = RID::from_uint64(in.source_gate_rids[g]);
 						const RenderingDevice::Buffer *buf = rd->_production_output_storage_buffer(rid);
-						if (!buf) {
+						if (!buf || (buf->qualification_return && !rd->_production_resource_permitted(rid))) {
 							binding_err = ERR_INVALID_PARAMETER;
 							break;
 						}

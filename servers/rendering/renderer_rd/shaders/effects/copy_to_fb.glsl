@@ -179,13 +179,15 @@ void main() {
 	vec2 half_inv = max(params.section.xy, vec2(1e-6));
 	float z_near = max(params.section.z, 1e-4);
 	float z_far = max(params.section.w, z_near + 1e-3);
+	float z_mul = z_near * z_far;
+	float z_diff = z_far - z_near;
 	bool is_ortho = params.pixel_size.x > 0.5;
-	float depth_sigma = max(params.pixel_size.y, 1e-3);
+	float inv_sigma_sq16 = 16.0 / max(params.pixel_size.y * params.pixel_size.y, 1e-6);
 
 	float raw_full_d = clamp(textureLod(source_full_depth, uv, 0.0).r, 0.0, 1.0);
 	float lin_full = is_ortho
 			? mix(z_far, z_near, raw_full_d)
-			: (z_near * z_far) / max(z_near + raw_full_d * (z_far - z_near), 1e-6);
+			: z_mul / max(z_near + raw_full_d * z_diff, 1e-6);
 
 	vec2 half_coord = uv / half_inv - vec2(0.5);
 	vec2 base_cell = floor(half_coord);
@@ -210,35 +212,22 @@ void main() {
 	vec4 best_col = vec4(0.0);
 	float best_diff = 1e30;
 	for (int k = 0; k < 4; ++k) {
-		vec4 c_k = textureLod(source_color, tap_uv[k], 0.0);
-		if (any(isnan(c_k)) || any(isinf(c_k))) {
-			c_k = vec4(0.0);
-		}
-		c_k = clamp(c_k, vec4(0.0), vec4(65504.0));
-		float raw_h = textureLod(source_half_depth, tap_uv[k], 0.0).r;
-		if (isnan(raw_h) || isinf(raw_h)) {
-			raw_h = 0.0;
-		}
-		raw_h = clamp(raw_h, 0.0, 1.0);
+		vec4 c_k = clamp(textureLod(source_color, tap_uv[k], 0.0), vec4(0.0), vec4(65504.0));
+		float raw_h = clamp(textureLod(source_half_depth, tap_uv[k], 0.0).r, 0.0, 1.0);
 		float lin_h = is_ortho
 				? mix(z_far, z_near, raw_h)
-				: (z_near * z_far) / max(z_near + raw_h * (z_far - z_near), 1e-6);
+				: z_mul / max(z_near + raw_h * z_diff, 1e-6);
 		float abs_diff = abs(lin_full - lin_h);
 		if (abs_diff < best_diff) {
 			best_diff = abs_diff;
 			best_col = c_k;
 		}
 		float rel_diff = abs_diff / max(min(lin_full, lin_h), 0.1);
-		float r = rel_diff / depth_sigma;
-		float w_depth = 1.0 / (1.0 + r * r * 16.0);
+		float w_depth = 1.0 / (1.0 + rel_diff * rel_diff * inv_sigma_sq16);
 		float w = bil_w[k] * w_depth;
 		accum += c_k * w;
 		w_sum += w;
 	}
-	if (any(isnan(best_col)) || any(isinf(best_col))) {
-		best_col = vec4(0.0);
-	}
-	best_col = clamp(best_col, vec4(0.0), vec4(65504.0));
 	vec4 color = (w_sum > 1e-4) ? (accum / w_sum) : best_col;
 	if (any(isnan(color)) || any(isinf(color))) {
 		color = vec4(0.0);

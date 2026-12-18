@@ -43,6 +43,9 @@
 #else
 #include <unistd.h>
 #endif
+#ifdef __ANDROID__
+#include <android/log.h>
+#endif
 #include <cstring>
 #include <new>
 #include <utility>
@@ -342,6 +345,9 @@ void require_close_success(Error p_error, CloseRoute p_route) {
 	const auto written = write(2, message, sizeof(message) - 1);
 	(void)written;
 #endif
+#ifdef __ANDROID__
+	__android_log_print(ANDROID_LOG_ERROR, "godot", "%s", message);
+#endif
 	std::_Exit(78);
 }
 
@@ -364,6 +370,9 @@ void require_level_dispatch_success(Error p_error, int32_t p_level, bool p_initi
 #else
 	const auto written = write(2, message, sizeof(message) - 1);
 	(void)written;
+#endif
+#ifdef __ANDROID__
+	__android_log_print(ANDROID_LOG_ERROR, "godot", "%s", message);
 #endif
 	std::_Exit(79);
 }

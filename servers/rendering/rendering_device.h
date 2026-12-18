@@ -2300,6 +2300,8 @@ private:
 
 	bool pipeline_cache_enabled = false;
 	size_t pipeline_cache_size = 0;
+	uint64_t pipeline_cache_dirty_pipelines = 0;
+	bool pipeline_cache_sync_saving = false;
 	String pipeline_cache_file_path;
 	WorkerThreadPool::TaskID pipeline_cache_save_task = WorkerThreadPool::INVALID_TASK_ID;
 

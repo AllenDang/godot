@@ -917,6 +917,7 @@ public:
 	virtual void pipeline_cache_free() = 0;
 	virtual size_t pipeline_cache_query_size() = 0;
 	virtual Vector<uint8_t> pipeline_cache_serialize() = 0;
+	virtual bool pipeline_cache_has_active_compiles() const { return false; }
 
 	/*******************/
 	/**** RENDERING ****/

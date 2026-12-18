@@ -809,7 +809,11 @@ void CopyEffects::copy_to_fb_rect(RID p_source_rd_texture, RID p_dest_framebuffe
 	RID shader = copy_to_fb.shader.version_get_shader(copy_to_fb.shader_version, mode);
 	ERR_FAIL_COND(shader.is_null());
 
-	RD::DrawListID draw_list = RD::get_singleton()->draw_list_begin(p_dest_framebuffer, RD::DRAW_DEFAULT_ALL, Vector<Color>(), 1.0f, 0, p_rect);
+	// Full-framebuffer opaque copy overwrites every pixel; use DRAW_IGNORE_ALL
+	// (VK_ATTACHMENT_LOAD_OP_DONT_CARE) to avoid redundant DRAM->GMEM loads on mobile TBDR GPUs.
+	const Size2i fb_size = RD::get_singleton()->framebuffer_get_size(p_dest_framebuffer);
+	const bool full_fb = (p_rect == Rect2i()) || (p_rect.position == Point2i(0, 0) && p_rect.size == fb_size);
+	RD::DrawListID draw_list = RD::get_singleton()->draw_list_begin(p_dest_framebuffer, full_fb ? RD::DRAW_IGNORE_ALL : RD::DRAW_DEFAULT_ALL, Vector<Color>(), 1.0f, 0, p_rect);
 	RD::get_singleton()->draw_list_bind_render_pipeline(draw_list, copy_to_fb.pipelines[mode].get_render_pipeline(RD::INVALID_ID, RD::get_singleton()->framebuffer_get_format(p_dest_framebuffer)));
 	RD::get_singleton()->draw_list_bind_uniform_set(draw_list, uniform_set_cache->get_cache(shader, 0, u_source_rd_texture), 0);
 	if (p_secondary.is_valid()) {

@@ -161,6 +161,12 @@ const uint MESH_INDEX_SHIFT = 5u;
 const uint MESH_INDEX_MASK = 7u;
 const float ROUNDING_FLOOR = 0.00000095367431640625; // 2^-20
 
+#ifdef MODE_VALIDATE
+shared uint s_soft_reject;
+shared uint s_mesh_first[MAX_MESH_VARIANTS];
+shared uint s_mesh_count[MAX_MESH_VARIANTS];
+#endif
+
 void fault(uint bits, uint ordinal) {
 	atomicOr(scratch.words[8], bits);
 	atomicMin(scratch.words[9], ordinal);
@@ -536,88 +542,114 @@ void main() {
 #endif
 #ifdef MODE_VALIDATE
 	uint lane = gl_GlobalInvocationID.x;
+	uint lid = gl_LocalInvocationID.x;
+	// Uniformly initialize workgroup-local atomic accumulators so 64 threads
+	// coalesce into at most 1 global atomic per mesh variant (64x less mobile
+	// L2 atomic contention on Adreno/Mali/Apple).
+	if (lid == 0u) {
+		s_soft_reject = 0u;
+	}
+	if (lid < MAX_MESH_VARIANTS) {
+		s_mesh_first[lid] = 0xffffffffu;
+		s_mesh_count[lid] = 0u;
+	}
+	barrier();
+
+	bool active_lane = true;
 	if (params.record_base > params.capacity || params.record_count > params.capacity - params.record_base) {
 		if (lane == 0u) {
 			fault(COUNT_FAULT, 0u);
 		}
-		return;
+		active_lane = false;
 	}
-	if (lane >= params.record_count) {
-		return;
+	if (active_lane && lane >= params.record_count) {
+		active_lane = false;
 	}
 	uint ordinal = params.record_base + lane;
 	// Never fetch uninitialized tails, or a source/meta/header-faulted packet.
-	if (ordinal >= scratch.words[0] || scratch.words[10] != 0u) {
-		return;
+	if (active_lane && (ordinal >= scratch.words[0] || scratch.words[10] != 0u)) {
+		active_lane = false;
 	}
-	uint current_capacity = uint(current_records.words.length()) / RECORD_WORDS;
-	if (ordinal >= current_capacity) {
-		fault(COUNT_FAULT, failure_ordinal(ordinal, false));
-		return;
+	if (active_lane) {
+		uint current_capacity = uint(current_records.words.length()) / RECORD_WORDS;
+		if (ordinal >= current_capacity) {
+			fault(COUNT_FAULT, failure_ordinal(ordinal, false));
+			active_lane = false;
+		}
 	}
-	uint first_failure;
-	uint bits = validate_record(ordinal, false, first_failure);
+	if (active_lane) {
+		uint first_failure;
+		uint bits = validate_record(ordinal, false, first_failure);
 #ifdef AUX_PARAMS_ENABLED
-	if (ordinal >= uint(instance_aux_params.words.length()) / 8u) {
-		bits |= COUNT_FAULT;
-		first_failure = min(first_failure, failure_ordinal(ordinal, false));
-	} else {
-		uint aux_base = ordinal * 8u;
-		for (uint k = 0u; k < 8u; k++) {
-			if (!finite_normal_or_zero(uintBitsToFloat(instance_aux_params.words[aux_base + k]))) {
-				bits |= NUMERIC_FAULT;
-				first_failure = min(first_failure, failure_ordinal(ordinal, false));
+		if (ordinal >= uint(instance_aux_params.words.length()) / 8u) {
+			bits |= COUNT_FAULT;
+			first_failure = min(first_failure, failure_ordinal(ordinal, false));
+		} else {
+			uint aux_base = ordinal * 8u;
+			for (uint k = 0u; k < 8u; k++) {
+				if (!finite_normal_or_zero(uintBitsToFloat(instance_aux_params.words[aux_base + k]))) {
+					bits |= NUMERIC_FAULT;
+					first_failure = min(first_failure, failure_ordinal(ordinal, false));
+				}
 			}
 		}
-	}
 #endif
-	uint flags = current_records.words[ordinal * RECORD_WORDS + 46u];
-	if ((flags & 2u) != 0u) {
+		uint flags = current_records.words[ordinal * RECORD_WORDS + 46u];
+		if ((flags & 2u) != 0u) {
 #ifdef MOTION_DISABLED
-		bits |= HISTORY_FAULT;
-		first_failure = min(first_failure, failure_ordinal(ordinal, true));
-#else
-		if (proof.options.x == 0u || ordinal >= uint(previous_records.words.length()) / RECORD_WORDS) {
 			bits |= HISTORY_FAULT;
 			first_failure = min(first_failure, failure_ordinal(ordinal, true));
-		} else {
-			uint previous_failure;
-			bits |= validate_record(ordinal, true, previous_failure);
-			first_failure = min(first_failure, previous_failure);
-		}
+#else
+			if (proof.options.x == 0u || ordinal >= uint(previous_records.words.length()) / RECORD_WORDS) {
+				bits |= HISTORY_FAULT;
+				first_failure = min(first_failure, failure_ordinal(ordinal, true));
+			} else {
+				uint previous_failure;
+				bits |= validate_record(ordinal, true, previous_failure);
+				first_failure = min(first_failure, previous_failure);
+			}
 #endif
+		}
+		const uint SOFT_BOUNDS_CULL_FLAG = 1u;
+		if ((proof.options.w & SOFT_BOUNDS_CULL_FLAG) != 0u && bits == BOUNDS_FAULT) {
+			// S-01/S-02: Soft-cull ONLY this outlier particle in-place (zero 3x3 basis + safe cull
+			// center origin + clear motion history flag) instead of zeroing the entire emitter.
+			// Record soft-rejected count in scratch.words[13] for diagnostics.
+			uint base = ordinal * RECORD_WORDS;
+			float safe_x = 0.5 * (proof.cull_min.x + proof.cull_max.x);
+			float safe_y = 0.5 * (proof.cull_min.y + proof.cull_max.y);
+			float safe_z = 0.5 * (proof.cull_min.z + proof.cull_max.z);
+			current_records.words[base + 0u] = 0u;
+			current_records.words[base + 1u] = 0u;
+			current_records.words[base + 2u] = 0u;
+			current_records.words[base + 3u] = floatBitsToUint(safe_x);
+			current_records.words[base + 4u] = 0u;
+			current_records.words[base + 5u] = 0u;
+			current_records.words[base + 6u] = 0u;
+			current_records.words[base + 7u] = floatBitsToUint(safe_y);
+			current_records.words[base + 8u] = 0u;
+			current_records.words[base + 9u] = 0u;
+			current_records.words[base + 10u] = 0u;
+			current_records.words[base + 11u] = floatBitsToUint(safe_z);
+			current_records.words[base + 46u] = flags & ~2u;
+			atomicAdd(s_soft_reject, 1u);
+			bits = 0u;
+		}
+		if (bits != 0u) {
+			fault(bits, first_failure);
+		} else if (proof.options.z != 0u) {
+			uint mesh_index = (flags >> MESH_INDEX_SHIFT) & MESH_INDEX_MASK;
+			atomicMin(s_mesh_first[mesh_index], ordinal);
+			atomicAdd(s_mesh_count[mesh_index], 1u);
+		}
 	}
-	const uint SOFT_BOUNDS_CULL_FLAG = 1u;
-	if ((proof.options.w & SOFT_BOUNDS_CULL_FLAG) != 0u && bits == BOUNDS_FAULT) {
-		// S-01/S-02: Soft-cull ONLY this outlier particle in-place (zero 3x3 basis + safe cull
-		// center origin + clear motion history flag) instead of zeroing the entire emitter.
-		// Record soft-rejected count in scratch.words[13] for diagnostics.
-		uint base = ordinal * RECORD_WORDS;
-		float safe_x = 0.5 * (proof.cull_min.x + proof.cull_max.x);
-		float safe_y = 0.5 * (proof.cull_min.y + proof.cull_max.y);
-		float safe_z = 0.5 * (proof.cull_min.z + proof.cull_max.z);
-		current_records.words[base + 0u] = 0u;
-		current_records.words[base + 1u] = 0u;
-		current_records.words[base + 2u] = 0u;
-		current_records.words[base + 3u] = floatBitsToUint(safe_x);
-		current_records.words[base + 4u] = 0u;
-		current_records.words[base + 5u] = 0u;
-		current_records.words[base + 6u] = 0u;
-		current_records.words[base + 7u] = floatBitsToUint(safe_y);
-		current_records.words[base + 8u] = 0u;
-		current_records.words[base + 9u] = 0u;
-		current_records.words[base + 10u] = 0u;
-		current_records.words[base + 11u] = floatBitsToUint(safe_z);
-		current_records.words[base + 46u] = flags & ~2u;
-		atomicAdd(scratch.words[13], 1u);
-		bits = 0u;
+	barrier();
+	if (lid == 0u && s_soft_reject != 0u) {
+		atomicAdd(scratch.words[13], s_soft_reject);
 	}
-	if (bits != 0u) {
-		fault(bits, first_failure);
-	} else if (proof.options.z != 0u) {
-		uint mesh_index = (flags >> MESH_INDEX_SHIFT) & MESH_INDEX_MASK;
-		atomicMin(scratch.words[MESH_FIRST_OFFSET + mesh_index], ordinal);
-		atomicAdd(scratch.words[MESH_COUNT_OFFSET + mesh_index], 1u);
+	if (lid < MAX_MESH_VARIANTS && s_mesh_count[lid] != 0u) {
+		atomicMin(scratch.words[MESH_FIRST_OFFSET + lid], s_mesh_first[lid]);
+		atomicAdd(scratch.words[MESH_COUNT_OFFSET + lid], s_mesh_count[lid]);
 	}
 #endif
 #ifdef MODE_FINALIZE

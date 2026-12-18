@@ -49,6 +49,7 @@
 #endif
 #include "main/main.h"
 #include "servers/camera/camera_server.h"
+#include "servers/rendering/rendering_server.h"
 
 #import <AVFoundation/AVFAudio.h>
 #import <AudioToolbox/AudioServices.h>
@@ -820,6 +821,16 @@ void OS_AppleEmbedded::on_enter_background() {
 	}
 
 	on_focus_out();
+
+	// Drain in-flight Metal GPU command buffers and flush pipeline cache
+	// synchronously before applicationDidEnterBackground returns so iOS never
+	// kills the app with BackgroundExecutionNotPermitted / 0xdead10cc.
+	if (RenderingServer *rs = RenderingServer::get_singleton()) {
+		rs->sync();
+		if (RenderingDevice *rd = rs->get_rendering_device()) {
+			rd->update_pipeline_cache(false, true);
+		}
+	}
 }
 
 void OS_AppleEmbedded::on_exit_background() {

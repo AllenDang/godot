@@ -375,11 +375,16 @@ Error SceneShaderForwardMobile::ShaderData::get_external_pipeline_key(const Rend
 	key.wireframe = request.wireframe;
 	key.instance192 = p_instance192;
 	key.indexed144 = p_indexed144;
-	if (request.color_flags & ~SceneShaderForwardMobile::EXTERNAL_COLOR_FLAG_UBERSHADER) {
+	constexpr uint32_t kAllowedColorFlags =
+			SceneShaderForwardMobile::EXTERNAL_COLOR_FLAG_UBERSHADER |
+			SceneShaderForwardMobile::EXTERNAL_COLOR_FLAG_HALF_RES_ADD_ZERO_ALPHA;
+	if (request.color_flags & ~kAllowedColorFlags) {
 		return ERR_INVALID_PARAMETER;
 	}
 	const bool use_ubershader = (request.color_flags & SceneShaderForwardMobile::EXTERNAL_COLOR_FLAG_UBERSHADER) != 0;
 	key.ubershader = use_ubershader;
+	key.half_res_add_zero_alpha = (request.color_flags & SceneShaderForwardMobile::EXTERNAL_COLOR_FLAG_HALF_RES_ADD_ZERO_ALPHA) != 0 &&
+			blend_mode == BLEND_MODE_ADD;
 	if (use_ubershader) {
 		key.shader_specialization = {};
 	} else {
@@ -413,6 +418,13 @@ Error SceneShaderForwardMobile::ShaderData::get_external_pipeline_key(const Rend
 SceneShaderForwardMobile::ShaderData::NativePipelineValueState SceneShaderForwardMobile::ShaderData::_build_native_pipeline_value_state(
         PipelineKey p_pipeline_key, RD::TextureSamples p_samples, bool p_emulate_point_size, bool p_depth_prepass) const {
 	RD::PipelineColorBlendState::Attachment blend_attachment = blend_mode_to_blend_attachment(BlendMode(blend_mode));
+	if (p_pipeline_key.half_res_add_zero_alpha && blend_mode == BLEND_MODE_ADD) {
+		// Exact Porter-Duff Over+Plus monoid inside the unified premultiplied half-res RGBA16F
+		// buffer: keep RGB additive (SRC_ALPHA, ONE) while preserving destination alpha (ZERO, ONE)
+		// so subsequent bilateral premul composite adds light without darkening background pixels.
+		blend_attachment.src_alpha_blend_factor = RD::BLEND_FACTOR_ZERO;
+		blend_attachment.dst_alpha_blend_factor = RD::BLEND_FACTOR_ONE;
+	}
 	RD::PipelineColorBlendState blend_state_blend;
 	blend_state_blend.attachments.push_back(blend_attachment);
 	RD::PipelineColorBlendState blend_state_opaque = RD::PipelineColorBlendState::create_disabled(1);

@@ -33,7 +33,7 @@
 #include "core/authors.gen.h"
 #include "core/config/project_settings.h"
 
-#ifdef MACOS_ENABLED
+#if defined(MACOS_ENABLED) || defined(ANDROID_ENABLED) || defined(IOS_ENABLED)
 #include "core/config/engine_build_identity.h"
 #endif
 #include "core/donors.gen.h"
@@ -175,7 +175,7 @@ Dictionary Engine::get_version_info() const {
 	stringver += "-" + String(dict["status"]) + " (" + String(dict["build"]) + ")";
 	dict["string"] = stringver;
 
-#ifdef MACOS_ENABLED
+#if defined(MACOS_ENABLED) || defined(ANDROID_ENABLED) || defined(IOS_ENABLED)
 	const EngineBuildIdentity &identity = get_engine_build_identity();
 	if (identity.schema == 1) {
 		Dictionary controlled;

@@ -72,7 +72,8 @@ public:
 	enum ShaderCount {
 		SHADER_COUNT_NONE,
 		SHADER_COUNT_SINGLE,
-		SHADER_COUNT_MULTIPLE
+		SHADER_COUNT_MULTIPLE,
+		SHADER_COUNT_MULTIPLE_NO_SHADOW
 	};
 
 	_FORCE_INLINE_ static ShaderCount shader_count_for(uint32_t p_count) {
@@ -217,6 +218,7 @@ public:
 			uint32_t ubershader = false;
 			bool indexed144 = false;
 			bool instance192 = false;
+			bool half_res_add_zero_alpha = false;
 
 			uint32_t hash() const {
 				uint32_t h = hash_murmur3_one_32(vertex_format_id);
@@ -235,6 +237,9 @@ public:
 				}
 				if (instance192) {
 					h = hash_murmur3_one_32(2, h);
+				}
+				if (half_res_add_zero_alpha) {
+					h = hash_murmur3_one_32(4, h);
 				}
 				return hash_fmix32(h);
 			}
@@ -452,6 +457,7 @@ public:
 
 	SceneForwardMobileShaderRD shader;
 	static constexpr uint32_t EXTERNAL_COLOR_FLAG_UBERSHADER = 1u;
+	static constexpr uint32_t EXTERNAL_COLOR_FLAG_HALF_RES_ADD_ZERO_ALPHA = 2u;
 	static constexpr uint32_t INDEXED144_VARIANT_OFFSET = SHADER_VERSION_MAX * 4;
 	static constexpr uint32_t INSTANCE192_VARIANT_OFFSET = INDEXED144_VARIANT_OFFSET * 2;
 	Vector<int> ordinary_shader_groups;

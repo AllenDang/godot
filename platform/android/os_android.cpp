@@ -152,6 +152,9 @@ void OS_Android::set_main_loop(MainLoop *p_main_loop) {
 }
 
 void OS_Android::delete_main_loop() {
+	if (main_loop_started) {
+		main_loop_end();
+	}
 	if (main_loop) {
 		memdelete(main_loop);
 		main_loop = nullptr;
@@ -361,6 +364,7 @@ MainLoop *OS_Android::get_main_loop() const {
 void OS_Android::main_loop_begin() {
 	if (main_loop) {
 		main_loop->initialize();
+		main_loop_started = true;
 	}
 
 #ifdef TOOLS_ENABLED
@@ -402,6 +406,10 @@ bool OS_Android::main_loop_iterate(bool *r_should_swap_buffers) {
 }
 
 void OS_Android::main_loop_end() {
+	if (!main_loop_started) {
+		return;
+	}
+	main_loop_started = false;
 #ifdef TOOLS_ENABLED
 	if (Engine::get_singleton()->is_editor_hint()) {
 		GameViewPlugin *game_view_plugin = _get_game_view_plugin();

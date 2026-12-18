@@ -159,6 +159,14 @@ float sc_luminance_multiplier() {
 	return 1.0;
 }
 
+bool sc_omni_light_shadows() {
+	return true;
+}
+
+bool sc_spot_light_shadows() {
+	return true;
+}
+
 layout(constant_id = 2) const bool sc_emulate_point_size = false;
 
 #ifdef POINT_SIZE_USED

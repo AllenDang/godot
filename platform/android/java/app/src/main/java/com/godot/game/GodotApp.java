@@ -33,8 +33,12 @@ package com.godot.game;
 import org.godotengine.godot.Godot;
 import org.godotengine.godot.GodotActivity;
 
+import android.os.Build;
 import android.os.Bundle;
 import android.util.Log;
+import android.view.Display;
+import android.view.Window;
+import android.view.WindowManager;
 
 import androidx.activity.EdgeToEdge;
 import androidx.core.splashscreen.SplashScreen;
@@ -70,6 +74,35 @@ public class GodotApp extends GodotActivity {
 		SplashScreen splashScreen = SplashScreen.installSplashScreen(this);
 		EdgeToEdge.enable(this);
 		super.onCreate(savedInstanceState);
+
+		// Request highest supported display refresh rate at current physical resolution
+		// (matching iOS ProMotion 120 Hz behavior) so high-refresh Android displays do not
+		// remain artificially locked to 60 Hz FIFO VSync.
+		if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+			Window win = getWindow();
+			if (win != null) {
+				Display display = (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R)
+						? getDisplay()
+						: getWindowManager().getDefaultDisplay();
+				if (display != null) {
+					Display.Mode currentMode = display.getMode();
+					Display.Mode bestMode = currentMode;
+					for (Display.Mode mode : display.getSupportedModes()) {
+						if (mode.getPhysicalWidth() == currentMode.getPhysicalWidth() &&
+								mode.getPhysicalHeight() == currentMode.getPhysicalHeight() &&
+								mode.getRefreshRate() > bestMode.getRefreshRate() + 0.5f) {
+							bestMode = mode;
+						}
+					}
+					if (bestMode.getModeId() != currentMode.getModeId()) {
+						WindowManager.LayoutParams lp = win.getAttributes();
+						lp.preferredDisplayModeId = bestMode.getModeId();
+						win.setAttributes(lp);
+						Log.i("GODOT", "Requested high-refresh display mode: " + bestMode.getRefreshRate() + " Hz");
+					}
+				}
+			}
+		}
 
 		Godot godot = getGodot();
 		if (godot != null && godot.getDisableGodotSplash()) {
