@@ -796,11 +796,17 @@ Error Main::prepare_extensions_for_natural_close(GDExtensionDeviceExit::CloseRou
 	for (;;) {
 		const Error prepared = manager->prepare_exit(p_route);
 		if (prepared != ERR_BUSY) {
-			// Flush any call_on_render_thread CallableCustom work queued during
-			// the final frame or final prepare_exit pass before preflight_exit()
-			// scans GDExtension CleanupAction holders.
-			if (prepared == OK && RenderingServer::get_singleton()) {
-				RenderingServer::get_singleton()->sync();
+			// Flush any call_on_render_thread CallableCustom work and stopped
+			// audio playbacks queued during the final frame or final
+			// prepare_exit pass before preflight_exit() scans GDExtension
+			// CleanupAction / BindingLifetime holders.
+			if (prepared == OK) {
+				if (RenderingServer::get_singleton()) {
+					RenderingServer::get_singleton()->sync();
+				}
+				if (AudioServer::get_singleton()) {
+					AudioServer::get_singleton()->flush_stopped_playbacks_for_exit();
+				}
 			}
 			return prepared;
 		}
@@ -809,6 +815,9 @@ Error Main::prepare_extensions_for_natural_close(GDExtensionDeviceExit::CloseRou
 		// OBSERVE/maintenance remains responsible for its actual native returns.
 		if (RenderingServer::get_singleton()) {
 			RenderingServer::get_singleton()->sync();
+		}
+		if (AudioServer::get_singleton()) {
+			AudioServer::get_singleton()->flush_stopped_playbacks_for_exit();
 		}
 		OS::get_singleton()->delay_usec(100);
 	}

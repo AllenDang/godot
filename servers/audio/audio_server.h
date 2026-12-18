@@ -458,6 +458,7 @@ public:
 	virtual void init();
 	virtual void finish();
 	virtual void update();
+	void flush_stopped_playbacks_for_exit();
 	virtual void load_default_bus_layout();
 
 	/* MISC config */

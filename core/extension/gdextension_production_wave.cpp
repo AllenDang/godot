@@ -324,8 +324,16 @@ GDExtensionDeviceSessionResultV1 Registry::production_wave_compile_v1(
 		}
 	} rd_guard{ rd };
 
+	// [B-022.4]: Wave compilation only resolves retained RIDs and allocates host-visible
+	// ring buffers without recording into the active frame command buffer, so transient
+	// frame-advance states (e.g. qualification_frame_advance_pending after an async
+	// pump_production_compute_frame_rt) must not fail compilation with ERR_UNAVAILABLE.
 	if (production_attachment_is_closing_locked(*attachment, rd) || !rd->driver || rd->frames.is_empty() ||
-			rd->production_finalization_started.load(std::memory_order_acquire) || rd->_recording_error() != OK) {
+			rd->production_finalization_started.load(std::memory_order_acquire) ||
+			rd->_recording_fatal_error() != OK ||
+			rd->frame_wait_native_code_valid.load(std::memory_order_acquire) ||
+			rd->frame_wait_draining.load(std::memory_order_acquire) ||
+			rd->native_disposal_active.load(std::memory_order_acquire)) {
 		return fail(0u, wave_result(ERR_UNAVAILABLE, 16u));
 	}
 	if (production_serials.exhausted) {
@@ -1129,6 +1137,14 @@ GDExtensionDeviceSessionResultV1 Registry::production_wave_compile_v1(
 			}
 			const uint64_t saved_att_serial = attachment->serial;
 			unlock_mutex_for_call();
+			if (unlikely(rd->_recording_error() == ERR_BUSY &&
+						rd->_recording_fatal_error() == OK &&
+						!rd->frame_wait_native_code_valid.load(std::memory_order_acquire) &&
+						!rd->frame_wait_draining.load(std::memory_order_acquire) &&
+						!rd->draw_list.active && !rd->compute_list.active && !rd->raytracing_list.active &&
+						!rd->production_recording_request)) {
+				(void)rd->_ensure_recording_ready();
+			}
 			const RID rid = rd->_uniform_set_create_qualification(
 					VectorView(create_uniforms.ptr(), create_uniforms.size()),
 					RID::from_uint64(unit_rs.secondary_rid),
@@ -1482,6 +1498,10 @@ GDExtensionDeviceSessionResultV1 Registry::production_wave_compile_v1(
 				push_unique_tracker(bank.status_src_trackers, src_rs.buffer->draw_tracker);
 				if (or_fault) {
 					wave->shared_state->or_fault_ranges[b].push_back({ g.dst_status_offset, g.byte_size });
+					// Note: v1 StatusGatherFlags only defines ANGE_WAVE_STATUS_OR_FAULT_V1 for both
+					// fault and publication-gate words; bank_gate_count stays 0 so fault_count + gate_count
+					// matches the exact combined OR-fault word count (keeping count_base_off and
+					// fault_or_accumulator exact without a lockstep ABI flag change).
 					wave->shared_state->bank_fault_count[b] += words;
 				} else {
 					wave->shared_state->bank_count_count[b] += words;
@@ -1654,6 +1674,48 @@ GDExtensionDeviceSessionResultV1 Registry::production_wave_execute_v1(
 			}
 		}
 	} rd_guard{ rd };
+
+	// [B-022.4]: Resume a transiently pending frame advance (e.g. left by non-blocking
+	// pump_production_compute_frame_rt) before checking _recording_error(), avoiding
+	// spurious ANGE_WAVE_EXEC_FALLBACK_REQUIRED_V1 (exec_state=5). Unlock Registry
+	// around _ensure_recording_ready() to preserve canonical RD -> Registry lock order,
+	// then re-lookup and revalidate epochs before touching cached pointers.
+	if (unlikely(rd->_recording_error() == ERR_BUSY &&
+				rd->driver && !rd->frames.is_empty() &&
+				!rd->production_finalization_started.load(std::memory_order_acquire) &&
+				rd->_recording_fatal_error() == OK &&
+				!rd->frame_wait_native_code_valid.load(std::memory_order_acquire) &&
+				!rd->frame_wait_draining.load(std::memory_order_acquire) &&
+				!rd->draw_list.active && !rd->compute_list.active && !rd->raytracing_list.active &&
+				!rd->production_recording_request)) {
+		RenderingDevice *target_rd = rd;
+		const uint64_t target_att_serial = attachment->serial;
+		const uint64_t target_wave_serial = wave->wave_serial;
+		unlock_mutex_for_call();
+		(void)target_rd->_ensure_recording_ready();
+		relock_mutex_after_call();
+		attachment = nullptr;
+		wave = nullptr;
+		if (production_attachment_locked({ instance, target_att_serial }, true, attachment, rd) == OK &&
+				rd == target_rd && attachment && attachment->resident_waves) {
+			if (CompiledProductionWave **found = attachment->resident_waves->waves.getptr(target_wave_serial)) {
+				wave = *found;
+			}
+		}
+		if (!attachment || !wave) {
+			r_result->status = wave_result(ERR_DOES_NOT_EXIST, 16u);
+			return r_result->status;
+		}
+		if (device_records[attachment->device].epoch != wave->compiled_device_epoch ||
+				attachment->library_generation != wave->compiled_library_generation ||
+				production_attachment_is_closing_locked(*attachment, rd)) {
+			r_result->exec_state = ANGE_WAVE_EXEC_STALE_DEVICE_EPOCH_V1;
+			r_result->status = wave_result(OK);
+			return r_result->status;
+		}
+		need_phys_revalidate = need_phys_revalidate ||
+				(retained_physical_epoch.load(std::memory_order_acquire) != wave->compiled_retained_physical_epoch);
+	}
 
 	if (unlikely(need_phys_revalidate)) {
 		const uint64_t reval_epoch = retained_physical_epoch.load(std::memory_order_acquire);

@@ -1647,6 +1647,34 @@ void AudioServer::_cleanup_lists() {
 	bus_details_graveyard_frame_old.maybe_cleanup();
 }
 
+void AudioServer::flush_stopped_playbacks_for_exit() {
+	const bool has_driver = AudioDriver::get_singleton() != nullptr;
+	if (has_driver) {
+		lock();
+	}
+	for (AudioStreamPlaybackListNode *playback : playback_list) {
+		const AudioStreamPlaybackListNode::PlaybackState state = playback->state.load();
+		if (state == AudioStreamPlaybackListNode::AWAITING_DELETION || state == AudioStreamPlaybackListNode::FADE_OUT_TO_DELETION) {
+			_delete_stream_playback_list_node(playback);
+		}
+	}
+	if (has_driver) {
+		unlock();
+	}
+
+	constexpr int MAX_CLEANUP_ATTEMPTS = 250;
+	for (int attempt = 0; attempt < MAX_CLEANUP_ATTEMPTS; attempt++) {
+		if (playback_list.maybe_cleanup()) {
+			break;
+		}
+		if (OS::get_singleton()) {
+			OS::get_singleton()->delay_usec(200);
+		}
+	}
+
+	_cleanup_lists();
+}
+
 void AudioServer::load_default_bus_layout() {
 	String layout_path = GLOBAL_GET("audio/buses/default_bus_layout");
 
