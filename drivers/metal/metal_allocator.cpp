@@ -433,7 +433,10 @@ void MetalHeapAllocator::_free_allocation(MetalAllocation &p_allocation) {
 	p_allocation.invalidate();
 
 	if (old_heap.get() != nullptr) {
-		old_heap->setPurgeableState(MTL::PurgeableStateEmpty);
+		// Never call setPurgeableState(Empty) on a heap being released here:
+		// an in-flight command buffer may still reference it via useHeaps().
+		// Releasing the last host reference lets Metal reclaim backing pages
+		// safely as soon as in-flight GPU work completes.
 		NS::SharedPtr<NS::AutoreleasePool> autorelease_pool = NS::TransferPtr(NS::AutoreleasePool::alloc()->init());
 		old_heap.reset();
 	}
@@ -753,7 +756,7 @@ void MetalHeapAllocator::trim_idle() {
 					block.purgeable_empty = false;
 					pool.empty_blocks--;
 					generation.fetch_add(1, std::memory_order_release);
-				} else if (!block.purgeable_empty) {
+				} else if (!block.purgeable_empty && idle_age >= EMPTY_BLOCK_IDLE_EPOCHS) {
 					block.heap->setPurgeableState(MTL::PurgeableStateEmpty);
 					block.purgeable_empty = true;
 				}
@@ -764,11 +767,8 @@ void MetalHeapAllocator::trim_idle() {
 	const bool released_resources = !evicted_heaps.is_empty() || !evicted_buffers.is_empty();
 	if (released_resources) {
 		NS::SharedPtr<NS::AutoreleasePool> autorelease_pool = NS::TransferPtr(NS::AutoreleasePool::alloc()->init());
-		for (NS::SharedPtr<MTL::Heap> &old_heap : evicted_heaps) {
-			if (old_heap.get() != nullptr) {
-				old_heap->setPurgeableState(MTL::PurgeableStateEmpty);
-			}
-		}
+		// Do not call setPurgeableState(Empty) before releasing evicted heaps:
+		// a previously submitted command buffer may still hold them via useHeaps().
 		evicted_heaps.clear();
 		for (MetalBuffer &old : evicted_buffers) {
 			old.buffer.reset();
@@ -777,12 +777,17 @@ void MetalHeapAllocator::trim_idle() {
 	}
 
 	// When a sole block held only recycled allocations and stale eviction just
-	// emptied it at RECYCLE_IDLE_EPOCHS, mark its backing heap PurgeableStateEmpty
-	// immediately instead of waiting an additional EMPTY_BLOCK_IDLE_EPOCHS.
+	// emptied it after at least EMPTY_BLOCK_IDLE_EPOCHS (safe past triple-buffered
+	// GPU flight), mark its backing heap PurgeableStateEmpty immediately.
 	if (!evicted_buffers.is_empty()) {
 		for (uint32_t p = 0; p < POOL_COUNT; p++) {
 			const uint32_t bi = sole_recycled_block[p];
 			if (bi == UINT32_MAX) {
+				continue;
+			}
+			const bool is_private = _is_private_pool(p);
+			const uint64_t recycle_idle_epochs = is_private ? PRIVATE_RECYCLE_IDLE_EPOCHS : RECYCLE_IDLE_EPOCHS;
+			if (recycle_idle_epochs < EMPTY_BLOCK_IDLE_EPOCHS) {
 				continue;
 			}
 			Pool &pool = pools[p];

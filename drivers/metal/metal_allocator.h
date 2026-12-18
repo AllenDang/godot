@@ -181,7 +181,9 @@ public:
 	/// particle SSBO heaps and empty private texture heaps reclaim promptly.
 	static constexpr uint64_t PRIVATE_RECYCLE_IDLE_EPOCHS = 2;
 	static constexpr uint64_t PRIVATE_EMPTY_BLOCK_IDLE_EPOCHS = 2;
-	static constexpr uint64_t PRIVATE_EMPTY_PURGE_IDLE_EPOCHS = 1;
+	// Must exceed max in-flight command buffers (frame_queue_size = 3) so a heap
+	// passed to useHeaps() is never marked volatile while still in use by the GPU.
+	static constexpr uint64_t PRIVATE_EMPTY_PURGE_IDLE_EPOCHS = 4;
 
 	/// The smallest allocation the allocator works in, in bytes. OffsetAllocator
 	/// hands out ranges in whole units, so every offset is a multiple of 256,
