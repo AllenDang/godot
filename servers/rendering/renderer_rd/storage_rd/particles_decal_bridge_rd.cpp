@@ -1042,9 +1042,6 @@ RID ParticlesDecalBridgeRD::_acquire_cached_uniform_set(RenderingDevice *p_rd, R
 	uint64_t oldest_tick = UINT64_MAX;
 	for (uint32_t i = 0; i < UNIFORM_SET_CACHE_CAPACITY; ++i) {
 		CachedDecalUniformSet &entry = decal_uniform_set_cache[i];
-		if (entry.uniform_set.is_valid() && !p_rd->uniform_set_is_valid(entry.uniform_set)) {
-			entry = CachedDecalUniformSet{};
-		}
 		if (entry.uniform_set.is_null()) {
 			if (free_idx == UINT32_MAX) {
 				free_idx = i;
@@ -1053,8 +1050,15 @@ RID ParticlesDecalBridgeRD::_acquire_cached_uniform_set(RenderingDevice *p_rd, R
 		}
 		if (entry.shader == p_shader && entry.rids[0] == key_rids[0] && entry.rids[1] == key_rids[1] &&
 				entry.rids[2] == key_rids[2] && entry.rids[3] == key_rids[3] && entry.rids[4] == key_rids[4]) {
-			entry.last_used_tick = decal_uniform_set_tick;
-			return entry.uniform_set;
+			if (p_rd->uniform_set_is_valid(entry.uniform_set)) {
+				entry.last_used_tick = decal_uniform_set_tick;
+				return entry.uniform_set;
+			}
+			entry = CachedDecalUniformSet{};
+			if (free_idx == UINT32_MAX) {
+				free_idx = i;
+			}
+			continue;
 		}
 		// Never evict an entry pinned during the current dispatch/frame (S-08 UAF fix).
 		if (entry.last_used_tick < decal_uniform_set_pin_tick && entry.last_used_tick < oldest_tick) {
@@ -1469,7 +1473,28 @@ uint32_t ParticlesDecalBridgeRD::dispatch_registered_external_decals_gpu(
 				clusters.push_back(valid_slots[i].reg.world_bounds);
 			}
 		}
-		while (clusters.size() > p_mobile_max_per_mesh) {
+		if (clusters.size() > 16u && clusters.size() > p_mobile_max_per_mesh) {
+			// O(E * K) greedy nearest-cluster merge avoids O(E^3) stalls with 20-50+ decal emitters.
+			LocalVector<AABB> reduced;
+			reduced.reserve(p_mobile_max_per_mesh);
+			for (uint32_t i = 0; i < p_mobile_max_per_mesh; ++i) {
+				reduced.push_back(clusters[i]);
+			}
+			for (uint32_t i = p_mobile_max_per_mesh; i < clusters.size(); ++i) {
+				uint32_t best_k = 0u;
+				real_t best_cost = INFINITY;
+				const real_t area_i = aabb_half_area(clusters[i]);
+				for (uint32_t k = 0; k < reduced.size(); ++k) {
+					const real_t cost = aabb_half_area(reduced[k].merge(clusters[i])) - aabb_half_area(reduced[k]) - area_i;
+					if (cost < best_cost) {
+						best_cost = cost;
+						best_k = k;
+					}
+				}
+				reduced[best_k] = reduced[best_k].merge(clusters[i]);
+			}
+			clusters = std::move(reduced);
+		} else while (clusters.size() > p_mobile_max_per_mesh) {
 			uint32_t best_a = 0u;
 			uint32_t best_b = 1u;
 			real_t best_cost = INFINITY;

@@ -620,6 +620,12 @@ void ParticlesCollisionSceneRD::shutdown() {
 			if (kv.value.current_snapshot.is_valid()) {
 				depth_to_drop.push_back(kv.value.current_snapshot);
 			}
+			for (uint32_t ri = 0; ri < kv.value.reusable_snapshots.size(); ++ri) {
+				if (kv.value.reusable_snapshots[ri].is_valid()) {
+					depth_to_drop.push_back(kv.value.reusable_snapshots[ri]);
+				}
+			}
+			kv.value.reusable_snapshots.clear();
 			if (kv.value.unpopulated_sentinel.is_valid()) {
 				depth_to_drop.push_back(kv.value.unpopulated_sentinel);
 			}
@@ -1281,34 +1287,70 @@ Error ParticlesCollisionSceneRD::prepare_viewport_depth_snapshot_target(
 
 		const bool want_normal = p_allow_normal_buffer && slot.wants_normal_buffer;
 		const bool sim_fail = (simulate_fb_fail_once.get() != 0u);
-		const bool can_reuse_existing = !sim_fail && slot.current_snapshot.is_valid() &&
-				slot.current_snapshot->active_leases.get() == 0u &&
-				slot.current_snapshot->texture_width == p_width &&
-				slot.current_snapshot->texture_height == p_height &&
-				slot.current_snapshot->framebuffer_rid.is_valid() &&
-				(want_normal
-						? (slot.current_snapshot->normal_texture.is_valid() && slot.current_snapshot->normal_framebuffer_rid.is_valid())
-						: (!slot.current_snapshot->normal_texture.is_valid() && !slot.current_snapshot->normal_framebuffer_rid.is_valid()));
-		if (can_reuse_existing) {
+		auto matches_target = [&](const Ref<DepthSnapshotGeneration> &p_gen) -> bool {
+			return p_gen.is_valid() &&
+					p_gen->active_leases.get() == 0u &&
+					p_gen->texture_width == p_width &&
+					p_gen->texture_height == p_height &&
+					p_gen->framebuffer_rid.is_valid() &&
+					(want_normal
+									? (p_gen->normal_texture.is_valid() && p_gen->normal_framebuffer_rid.is_valid())
+									: (!p_gen->normal_texture.is_valid() && !p_gen->normal_framebuffer_rid.is_valid()));
+		};
+		if (!sim_fail && matches_target(slot.current_snapshot)) {
 			r_target_gen = slot.current_snapshot;
 		} else {
-			if (sim_fail) {
-				simulate_fb_fail_once.set(0u);
+			// Mobile v24.1: Reuse an idle generation from the per-viewport ring pool before
+			// allocating fresh GPU textures/framebuffers or evicting persistent descriptor sets.
+			if (!sim_fail && !slot.reusable_snapshots.is_empty()) {
+				for (uint32_t ri = 0; ri < slot.reusable_snapshots.size();) {
+					Ref<DepthSnapshotGeneration> cand = slot.reusable_snapshots[ri];
+					if (cand.is_null()) {
+						slot.reusable_snapshots.remove_at_unordered(ri);
+						continue;
+					}
+					const bool dims_or_normal_mismatch =
+							cand->texture_width != p_width ||
+							cand->texture_height != p_height ||
+							(want_normal
+											? (!cand->normal_texture.is_valid() || !cand->normal_framebuffer_rid.is_valid())
+											: (cand->normal_texture.is_valid() || cand->normal_framebuffer_rid.is_valid()));
+					if (dims_or_normal_mismatch) {
+						slot.reusable_snapshots.remove_at_unordered(ri);
+						if (cand->active_leases.get() > 0u) {
+							retired_depth_snapshots.push_back(cand);
+						} else {
+							to_release.push_back(cand);
+						}
+						continue;
+					}
+					if (matches_target(cand)) {
+						slot.reusable_snapshots.remove_at_unordered(ri);
+						r_target_gen = cand;
+						break;
+					}
+					++ri;
+				}
 			}
-			Ref<DepthSnapshotGeneration> next_gen;
-			next_gen.instantiate();
-			next_gen->rd = device;
-			next_gen->device_guard = live_device_guard;
-			next_gen->live_rids = &live_rid_counter;
-			next_gen->fb_first_frees = &fb_first_free_counter;
-			next_gen->normal_fb_first_frees = &normal_fb_first_free_counter;
-			next_gen->meta = SceneDepthSnapshotMeta256();
-			next_gen->meta.view_id = p_viewport.get_id();
-			next_gen->meta.slab_thickness_m = slot.default_slab_thickness_m;
-			next_gen->meta.silhouette_jump_m = slot.default_silhouette_jump_m;
-			result_err = next_gen->allocate_gpu_resources(p_width, p_height, sim_fail, want_normal);
-			if (result_err == OK) {
-				r_target_gen = next_gen;
+			if (r_target_gen.is_null()) {
+				if (sim_fail) {
+					simulate_fb_fail_once.set(0u);
+				}
+				Ref<DepthSnapshotGeneration> next_gen;
+				next_gen.instantiate();
+				next_gen->rd = device;
+				next_gen->device_guard = live_device_guard;
+				next_gen->live_rids = &live_rid_counter;
+				next_gen->fb_first_frees = &fb_first_free_counter;
+				next_gen->normal_fb_first_frees = &normal_fb_first_free_counter;
+				next_gen->meta = SceneDepthSnapshotMeta256();
+				next_gen->meta.view_id = p_viewport.get_id();
+				next_gen->meta.slab_thickness_m = slot.default_slab_thickness_m;
+				next_gen->meta.silhouette_jump_m = slot.default_silhouette_jump_m;
+				result_err = next_gen->allocate_gpu_resources(p_width, p_height, sim_fail, want_normal);
+				if (result_err == OK) {
+					r_target_gen = next_gen;
+				}
 			}
 		}
 	}
@@ -1370,7 +1412,15 @@ Error ParticlesCollisionSceneRD::finalize_viewport_depth_snapshot_target(
 		result_err = p_target_gen->upload_metadata();
 		if (result_err == OK) {
 			if (slot.current_snapshot.is_valid() && slot.current_snapshot != p_target_gen) {
-				if (slot.current_snapshot->active_leases.get() > 0u) {
+				const bool same_shape =
+						slot.current_snapshot->texture_width == p_target_gen->texture_width &&
+						slot.current_snapshot->texture_height == p_target_gen->texture_height &&
+						slot.current_snapshot->framebuffer_rid.is_valid() &&
+						(slot.current_snapshot->normal_texture.is_valid() == p_target_gen->normal_texture.is_valid());
+				constexpr uint32_t kMaxReusableDepthPool = 4u;
+				if (same_shape && slot.reusable_snapshots.size() < kMaxReusableDepthPool) {
+					slot.reusable_snapshots.push_back(slot.current_snapshot);
+				} else if (slot.current_snapshot->active_leases.get() > 0u) {
 					retired_depth_snapshots.push_back(slot.current_snapshot);
 				} else {
 					to_release.push_back(slot.current_snapshot);
@@ -1620,7 +1670,7 @@ Error ParticlesCollisionSceneRD::capture_viewport_depth_snapshot(
 		return ERR_CANT_CREATE;
 	}
 
-	const RD::DrawListID dl = live_rd->draw_list_begin(target_gen->framebuffer_rid, RD::DRAW_DEFAULT_ALL, Vector<Color>(), 1.0f, 0u, Rect2i(0, 0, int(p_width), int(p_height)));
+	const RD::DrawListID dl = live_rd->draw_list_begin(target_gen->framebuffer_rid, RD::DRAW_IGNORE_ALL, Vector<Color>(), 1.0f, 0u, Rect2i(0, 0, int(p_width), int(p_height)));
 	live_rd->draw_list_bind_render_pipeline(dl, standalone_copy.pipeline);
 	live_rd->draw_list_bind_uniform_set(dl, uniform_set, 0u);
 	live_rd->draw_list_draw(dl, false, 1u, 3u);
@@ -1651,7 +1701,7 @@ Error ParticlesCollisionSceneRD::capture_viewport_depth_snapshot(
 		if (n_uset.is_null()) {
 			return ERR_CANT_CREATE;
 		}
-		const RD::DrawListID ndl = live_rd->draw_list_begin(target_gen->normal_framebuffer_rid, RD::DRAW_DEFAULT_ALL, Vector<Color>(), 1.0f, 0u, Rect2i(0, 0, int(p_width), int(p_height)));
+		const RD::DrawListID ndl = live_rd->draw_list_begin(target_gen->normal_framebuffer_rid, RD::DRAW_IGNORE_ALL, Vector<Color>(), 1.0f, 0u, Rect2i(0, 0, int(p_width), int(p_height)));
 		live_rd->draw_list_bind_render_pipeline(ndl, standalone_copy.normal_pipeline);
 		live_rd->draw_list_bind_uniform_set(ndl, n_uset, 0u);
 		live_rd->draw_list_draw(ndl, false, 1u, 3u);
@@ -1686,6 +1736,18 @@ void ParticlesCollisionSceneRD::invalidate_viewport_depth_snapshot(RID p_viewpor
 				}
 				slot->current_snapshot.unref();
 			}
+			for (uint32_t ri = 0; ri < slot->reusable_snapshots.size(); ++ri) {
+				Ref<DepthSnapshotGeneration> pooled = slot->reusable_snapshots[ri];
+				if (pooled.is_null()) {
+					continue;
+				}
+				if (pooled->active_leases.get() > 0u || !can_release_gpu) {
+					retired_depth_snapshots.push_back(pooled);
+				} else {
+					to_release.push_back(pooled);
+				}
+			}
+			slot->reusable_snapshots.clear();
 			const bool keep_armed_slot = p_preserve_armed_request && slot->pending_capture;
 			if (!keep_armed_slot) {
 				if (slot->unpopulated_sentinel.is_valid()) {

@@ -87,9 +87,24 @@ struct CompiledProductionWave {
 	};
 
 	struct DynamicSetTemplate {
+		static constexpr uint32_t NORMAL_CACHE_CAPACITY = 4u;
+		struct NormalCacheEntry {
+			uint64_t depth_rid = 0;
+			uint64_t normal_rid = 0;
+		};
+
 		PersistentSetKey base_key;
 		uint32_t shader_set = 0;
+		uint64_t shader_rid = 0;
+		uint64_t viewport_rid = 0;
+		uint64_t default_set_serial = 0;
+		uint32_t scene_depth_binding_count = 0; // 2 for PAIR, 3 for TRIPLE (single scene_depth slot)
 		bool has_scene_depth = false;
+		bool want_normal = false;
+		LocalVector<RenderingDevice::Uniform> tail_uniforms;
+		LocalVector<uint64_t> tail_external_rids;
+		NormalCacheEntry normal_cache[NORMAL_CACHE_CAPACITY] = {};
+		uint32_t normal_cache_cursor = 0;
 	};
 
 	struct BankPlan {

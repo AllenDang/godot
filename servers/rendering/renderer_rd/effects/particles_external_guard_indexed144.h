@@ -40,6 +40,7 @@ namespace RendererRD {
 // K05 INDEXED_144 ribbon/trail guard preparation and layout validator.
 class ParticlesExternalGuardIndexed144 {
 public:
+	static constexpr uint32_t MAX_STAGE_STORAGE_BUFFERS = 8u;
 	static constexpr uint32_t MAX_SEGMENTS = (1u << 18u); // 262,144 segments (1,048,576 vertices)
 	static constexpr uint32_t VERTEX_STRIDE_BYTES = 144u;
 	static constexpr uint32_t VERTICES_PER_SEGMENT = 4u;
@@ -125,7 +126,19 @@ public:
 		Vector<PushConstant> validation_chunks;
 		Vector<uint32_t> validation_groups_x;
 		PushConstant finalize;
-		Vector<RD::Uniform> uniforms;
+		Vector<RD::Uniform> init_uniforms;
+		Vector<RD::Uniform> validate_uniforms;
+		Vector<RD::Uniform> finalize_uniforms;
+
+		const Vector<RD::Uniform> &uniforms_for_mode(Mode p_mode) const {
+			if (p_mode == initialize_mode) {
+				return init_uniforms;
+			}
+			if (p_mode == finalize_mode) {
+				return finalize_uniforms;
+			}
+			return validate_uniforms;
+		}
 	};
 
 private:
@@ -175,6 +188,7 @@ public:
 };
 
 static_assert(ParticlesExternalGuardIndexed144::BINDING_COUNT == 14);
+static_assert(ParticlesExternalGuardIndexed144::MAX_STAGE_STORAGE_BUFFERS <= 8u);
 static_assert(sizeof(ParticlesExternalGuardIndexed144::PushConstant) == 32);
 static_assert(sizeof(ParticlesExternalGuardIndexed144::GeometryProofHeader) == 240);
 static_assert(offsetof(ParticlesExternalGuardIndexed144::GeometryProofHeader, source_accessor) == 192);

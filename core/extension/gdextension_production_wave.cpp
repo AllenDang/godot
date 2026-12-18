@@ -174,6 +174,97 @@ void detach_wave_shared_state(CompiledProductionWave &p_wave) {
 	}
 }
 
+template <typename UniformSetT>
+void fill_persistent_set_meta(PersistentSetEntry *p_entry, UniformSetT *p_us) {
+	p_entry->cached_uniform_set = p_us;
+	if (p_us && p_us->driver_id && p_us->shared_textures_to_update.is_empty() && p_us->pending_clear_textures.is_empty()) {
+		p_entry->cached_shader_rid = p_us->shader_id.get_id();
+		p_entry->cached_set_format = p_us->format;
+		p_entry->cached_set_fast_valid = true;
+	} else {
+		p_entry->cached_shader_rid = 0;
+		p_entry->cached_set_format = 0;
+		p_entry->cached_set_fast_valid = false;
+	}
+}
+
+bool depth_lease_is_populated(
+		const Ref<RendererRD::ParticlesCollisionSceneRD::DepthReadLease> &p_lease,
+		RenderingDevice *p_rd,
+		bool p_want_normal) {
+	if (p_lease.is_null() || !p_rd) {
+		return false;
+	}
+	const Ref<RendererRD::ParticlesCollisionSceneRD::DepthSnapshotGeneration> gen = p_lease->get_generation();
+	if (gen.is_null() ||
+			(gen->meta.flags & RendererRD::SceneDepthSnapshotMeta256::FLAG_PRESENT) == 0u ||
+			gen->meta_buffer.is_null() || gen->depth_texture.is_null() ||
+			!p_rd->texture_is_valid(gen->depth_texture)) {
+		return false;
+	}
+	if (p_want_normal && (gen->normal_texture.is_null() || !p_rd->texture_is_valid(gen->normal_texture))) {
+		return false;
+	}
+	return true;
+}
+
+uint64_t lookup_cached_normal_rid(
+		const CompiledProductionWave::DynamicSetTemplate &p_tmpl,
+		uint64_t p_depth_rid,
+		RenderingDevice *p_rd) {
+	if (!p_depth_rid || !p_rd) {
+		return 0ull;
+	}
+	for (uint32_t i = 0; i < CompiledProductionWave::DynamicSetTemplate::NORMAL_CACHE_CAPACITY; ++i) {
+		if (p_tmpl.normal_cache[i].depth_rid == p_depth_rid && p_tmpl.normal_cache[i].normal_rid != 0ull) {
+			if (p_rd->texture_is_valid(RID::from_uint64(p_tmpl.normal_cache[i].normal_rid))) {
+				return p_tmpl.normal_cache[i].normal_rid;
+			}
+			return 0ull;
+		}
+	}
+	return 0ull;
+}
+
+void store_cached_normal_rid(
+		CompiledProductionWave::DynamicSetTemplate &r_tmpl,
+		uint64_t p_depth_rid,
+		uint64_t p_normal_rid) {
+	if (!p_depth_rid || !p_normal_rid) {
+		return;
+	}
+	for (uint32_t i = 0; i < CompiledProductionWave::DynamicSetTemplate::NORMAL_CACHE_CAPACITY; ++i) {
+		if (r_tmpl.normal_cache[i].depth_rid == p_depth_rid) {
+			r_tmpl.normal_cache[i].normal_rid = p_normal_rid;
+			return;
+		}
+	}
+	const uint32_t slot = r_tmpl.normal_cache_cursor % CompiledProductionWave::DynamicSetTemplate::NORMAL_CACHE_CAPACITY;
+	r_tmpl.normal_cache[slot].depth_rid = p_depth_rid;
+	r_tmpl.normal_cache[slot].normal_rid = p_normal_rid;
+	++r_tmpl.normal_cache_cursor;
+}
+
+// Releases retired DepthReadLeases AFTER both RD::_thread_safe_ and Registry::mutex are unlocked.
+struct DeferredDepthLeaseReleaser {
+	RenderingDevice *rd = nullptr;
+	LocalVector<Ref<RendererRD::ParticlesCollisionSceneRD::DepthReadLease>> leases;
+
+	~DeferredDepthLeaseReleaser() {
+		if (!rd || leases.is_empty()) {
+			return;
+		}
+		if (auto *cs = RendererRD::ParticlesCollisionSceneRD::get_for_device(rd)) {
+			for (uint32_t i = 0; i < leases.size(); ++i) {
+				if (leases[i].is_valid()) {
+					(void)cs->release_depth_snapshot_read_lease(leases[i]);
+				}
+			}
+		}
+		leases.clear();
+	}
+};
+
 } // namespace
 
 void Registry::production_waves_close_attachment_locked(ProductionAttachment &p_attachment, RenderingDevice *p_rd) {
@@ -292,6 +383,7 @@ GDExtensionDeviceSessionResultV1 Registry::production_wave_compile_v1(
 		return fail(0u, wave_result(ERR_INVALID_PARAMETER, 2u));
 	}
 
+	DeferredDepthLeaseReleaser deferred_depth_releases;
 	Lock lock(*this);
 	ProductionAttachment *attachment = nullptr;
 	RenderingDevice *rd = nullptr;
@@ -432,18 +524,6 @@ GDExtensionDeviceSessionResultV1 Registry::production_wave_compile_v1(
 			}
 		}
 		wave->pinned_set_serials.clear();
-	};
-	auto fill_persistent_set_meta = [](PersistentSetEntry *p_entry, const RenderingDevice::UniformSet *p_us) {
-		p_entry->cached_uniform_set = const_cast<RenderingDevice::UniformSet *>(p_us);
-		if (p_us && p_us->driver_id && p_us->shared_textures_to_update.is_empty() && p_us->pending_clear_textures.is_empty()) {
-			p_entry->cached_shader_rid = p_us->shader_id.get_id();
-			p_entry->cached_set_format = p_us->format;
-			p_entry->cached_set_fast_valid = true;
-		} else {
-			p_entry->cached_shader_rid = 0;
-			p_entry->cached_set_format = 0;
-			p_entry->cached_set_fast_valid = false;
-		}
 	};
 
 	auto cleanup_wave_on_error = [&](bool p_attachment_valid = true) {
@@ -896,7 +976,10 @@ GDExtensionDeviceSessionResultV1 Registry::production_wave_compile_v1(
 			CompiledProductionWave::DynamicSetTemplate tmpl;
 			tmpl.base_key = key;
 			tmpl.shader_set = item.shader_set;
+			tmpl.shader_rid = unit_rs.secondary_rid;
 			tmpl.has_scene_depth = has_scene_depth;
+			tmpl.tail_uniforms = create_uniforms;
+			tmpl.tail_external_rids = create_external_rids;
 			wave->dynamic_set_templates.insert(item.resource_slot, tmpl);
 		}
 
@@ -909,7 +992,9 @@ GDExtensionDeviceSessionResultV1 Registry::production_wave_compile_v1(
 			}
 		}
 		// SceneDepth sets always route through shared_depth_leases below -> O(1) persistent_set_lookup
-		// so their DepthSnapshotGeneration stays actively leased until attachment close.
+		// so their DepthSnapshotGeneration stays actively leased until overridden or wave destroy.
+		uint64_t compiled_sd_depth_rid = 0ull;
+		uint64_t compiled_sd_normal_rid = 0ull;
 
 		if (!entry) {
 			if (!can_create_on_miss && has_scene_depth) {
@@ -941,6 +1026,13 @@ GDExtensionDeviceSessionResultV1 Registry::production_wave_compile_v1(
 					sd_exp += sd_specs[sd_count].want_normal ? 3u : 2u;
 					++sd_count;
 				}
+				if (sd_ok && sd_count == 1u) {
+					if (CompiledProductionWave::DynamicSetTemplate *tmpl_ptr = wave->dynamic_set_templates.getptr(item.resource_slot)) {
+						tmpl_ptr->viewport_rid = sd_specs[0].viewport_rid;
+						tmpl_ptr->want_normal = sd_specs[0].want_normal;
+						tmpl_ptr->scene_depth_binding_count = sd_exp;
+					}
+				}
 				Ref<RendererRD::ParticlesCollisionSceneRD::DepthReadLease> acq_leases[MAX_SCENE_DEPTH_SET1_PAIRS];
 				bool newly_acquired[MAX_SCENE_DEPTH_SET1_PAIRS] = {};
 				RID acq_meta[MAX_SCENE_DEPTH_SET1_PAIRS];
@@ -950,20 +1042,15 @@ GDExtensionDeviceSessionResultV1 Registry::production_wave_compile_v1(
 				RendererRD::ParticlesCollisionSceneRD *cs = nullptr;
 				const uint64_t saved_att_serial = attachment->serial;
 				if (acq_err == OK) {
-					// Reuse deduplicated shared DepthReadLeases from attachment->resident_waves when already acquired.
+					// Reuse deduplicated shared DepthReadLeases from attachment->resident_waves ONLY
+					// when the cached generation is populated (never pin/reuse a stale Frame-0 unpopulated sentinel).
 					bool all_cached_leases = true;
 					for (uint32_t d = 0; d < sd_count; ++d) {
 						const uint64_t lease_key = (sd_specs[d].viewport_rid << 1) | (sd_specs[d].want_normal ? 1ull : 0ull);
 						if (attachment->resident_waves) {
 							if (Ref<RendererRD::ParticlesCollisionSceneRD::DepthReadLease> *cached = attachment->resident_waves->shared_depth_leases.getptr(lease_key)) {
-								if (cached->is_valid()) {
+								if (depth_lease_is_populated(*cached, rd, sd_specs[d].want_normal)) {
 									acq_leases[d] = *cached;
-									if (sd_specs[d].want_normal) {
-										const Ref<RendererRD::ParticlesCollisionSceneRD::DepthSnapshotGeneration> gen = acq_leases[d]->get_generation();
-										if (gen.is_null() || gen->normal_texture.is_null()) {
-											all_cached_leases = false;
-										}
-									}
 									continue;
 								}
 							}
@@ -1087,13 +1174,50 @@ GDExtensionDeviceSessionResultV1 Registry::production_wave_compile_v1(
 						create_external_rids.push_back(acq_normal[d].get_id());
 						sd_full_uniforms.push_back(RenderingDevice::Uniform(RenderingDevice::UNIFORM_TYPE_TEXTURE, int(base + 2u), acq_normal[d]));
 					}
+					if (d == 0u && sd_count == 1u) {
+						compiled_sd_depth_rid = acq_depth[0].get_id();
+						compiled_sd_normal_rid = sd_specs[0].want_normal ? acq_normal[0].get_id() : 0ull;
+					}
 					const uint64_t lease_key = (sd_specs[d].viewport_rid << 1) | (sd_specs[d].want_normal ? 1ull : 0ull);
-					if (!attachment->resident_waves->shared_depth_leases.has(lease_key)) {
+					Ref<RendererRD::ParticlesCollisionSceneRD::DepthReadLease> *existing_shared =
+							attachment->resident_waves->shared_depth_leases.getptr(lease_key);
+					if (!existing_shared) {
 						attachment->resident_waves->shared_depth_leases.insert(lease_key, acq_leases[d]);
 						newly_acquired[d] = false;
 					} else if (newly_acquired[d] && acq_leases[d].is_valid()) {
-						// Retain on the wave so its generation remains leased and ~DepthReadLease() never runs under lock.
-						wave->scene_depth_leases.push_back(acq_leases[d]);
+						// Upgrade stale unpopulated Frame-0 sentinel in shared_depth_leases when a
+						// populated generation is now available and no live wave still pins the old sentinel.
+						const bool old_unpopulated = !depth_lease_is_populated(*existing_shared, rd, sd_specs[d].want_normal);
+						const bool new_populated = depth_lease_is_populated(acq_leases[d], rd, sd_specs[d].want_normal);
+						bool other_wave_uses_default = false;
+						if (old_unpopulated && new_populated) {
+							for (const KeyValue<uint64_t, CompiledProductionWave *> &wkv : attachment->resident_waves->waves) {
+								const CompiledProductionWave *ow = wkv.value;
+								if (!ow) {
+									continue;
+								}
+								for (const KeyValue<uint32_t, CompiledProductionWave::DynamicSetTemplate> &tkv : ow->dynamic_set_templates) {
+									if (tkv.value.has_scene_depth && tkv.value.default_set_serial != 0ull) {
+										const uint64_t ow_key = (tkv.value.viewport_rid << 1) | (tkv.value.want_normal ? 1ull : 0ull);
+										if (ow_key == lease_key) {
+											other_wave_uses_default = true;
+											break;
+										}
+									}
+								}
+								if (other_wave_uses_default) {
+									break;
+								}
+							}
+						}
+						if (old_unpopulated && new_populated && !other_wave_uses_default) {
+							deferred_depth_releases.rd = rd;
+							deferred_depth_releases.leases.push_back(*existing_shared);
+							*existing_shared = acq_leases[d];
+						} else {
+							// Retain on the wave so its generation remains leased and ~DepthReadLease() never runs under lock.
+							wave->scene_depth_leases.push_back(acq_leases[d]);
+						}
 						newly_acquired[d] = false;
 					}
 				}
@@ -1208,6 +1332,14 @@ GDExtensionDeviceSessionResultV1 Registry::production_wave_compile_v1(
 		++entry->pin_count;
 		wave->pinned_set_serials.push_back(entry->serial);
 		attachment->persistent_set_lru_touch(entry);
+		if (has_special) {
+			if (CompiledProductionWave::DynamicSetTemplate *tmpl_ptr = wave->dynamic_set_templates.getptr(item.resource_slot)) {
+				tmpl_ptr->default_set_serial = entry->serial;
+				if (compiled_sd_depth_rid != 0ull && compiled_sd_normal_rid != 0ull) {
+					store_cached_normal_rid(*tmpl_ptr, compiled_sd_depth_rid, compiled_sd_normal_rid);
+				}
+			}
+		}
 
 		ResolvedSlot &rs = resolved_slots[item.resource_slot];
 		rs.kind = SlotKind::SET;
@@ -1424,8 +1556,14 @@ GDExtensionDeviceSessionResultV1 Registry::production_wave_compile_v1(
 				for (uint32_t r = 0; r < run_len; ++r) {
 					const ResolvedSlot &set_rs = resolved_slots[run_first_slot + r];
 					run_ids[r] = set_rs.uniform_set->driver_id;
-					for (int ti = 0; ti < set_rs.uniform_set->draw_trackers.size(); ++ti) {
-						bank.compute_list.add_usage(set_rs.uniform_set->draw_trackers[ti], set_rs.uniform_set->draw_trackers_usage[ti]);
+					// Dynamic scene_depth sets supply their active UniformSet's RDG trackers at execute time
+					// (either from the live override or the default entry) so retiring a stale compile-time
+					// Frame-0 depth snapshot never leaves dangling ResourceTracker* pointers in bank.compute_list.
+					const CompiledProductionWave::DynamicSetTemplate *dyn_tmpl = wave->dynamic_set_templates.getptr(run_first_slot + r);
+					if (!dyn_tmpl || !dyn_tmpl->has_scene_depth) {
+						for (int ti = 0; ti < set_rs.uniform_set->draw_trackers.size(); ++ti) {
+							bank.compute_list.add_usage(set_rs.uniform_set->draw_trackers[ti], set_rs.uniform_set->draw_trackers_usage[ti]);
+						}
 					}
 				}
 				const uint32_t ids_base_off = bank.compute_list.emit_bind_uniform_sets_static(
@@ -1586,6 +1724,7 @@ GDExtensionDeviceSessionResultV1 Registry::production_wave_execute_v1(
 		return r_result->status;
 	}
 
+	DeferredDepthLeaseReleaser deferred_depth_releases;
 	Lock lock(*this);
 	ProductionAttachment *attachment = nullptr;
 	CompiledProductionWave *wave = nullptr;
@@ -1796,7 +1935,6 @@ GDExtensionDeviceSessionResultV1 Registry::production_wave_execute_v1(
 	}
 
 	const uint32_t parity_bank = wave->dual_parity ? (p_input->parity_bank & 1u) : 0u;
-	const CompiledProductionWave::BankPlan &bank = wave->banks[parity_bank];
 
 	if (p_input->param_slab_bytes > wave->param_slab_bytes) {
 		r_result->status = wave_result(ERR_INVALID_PARAMETER, 2u);
@@ -1813,15 +1951,253 @@ GDExtensionDeviceSessionResultV1 Registry::production_wave_execute_v1(
 		return r_result->status;
 	}
 
+	// Phase 1 (slow-path pre-pass, zero unlocks on steady-state hit):
+	// Resolve normal_texture RIDs (for TRIPLE / want_normal overrides) and create missing
+	// PersistentSetEntry objects on demand when live scene_depth rotates to a new generation,
+	// so live scene_depth waves stay resident without falling back or breaking ABI.
+	if (p_input->set_override_count > 0u) {
+		const uint64_t target_att_serial = attachment->serial;
+		const uint64_t target_wave_serial = wave->wave_serial;
+		RenderingDevice *target_rd = rd;
+		auto reverify_after_unlock = [&]() -> bool {
+			attachment = nullptr;
+			wave = nullptr;
+			if (production_attachment_locked({ instance, target_att_serial }, true, attachment, rd) == OK &&
+					rd == target_rd && attachment && attachment->resident_waves) {
+				if (CompiledProductionWave **found = attachment->resident_waves->waves.getptr(target_wave_serial)) {
+					wave = *found;
+				}
+			}
+			if (!attachment || !wave) {
+				r_result->status = wave_result(ERR_DOES_NOT_EXIST, 16u);
+				return false;
+			}
+			if (device_records[attachment->device].epoch != wave->compiled_device_epoch ||
+					attachment->library_generation != wave->compiled_library_generation ||
+					production_attachment_is_closing_locked(*attachment, rd)) {
+				r_result->exec_state = ANGE_WAVE_EXEC_STALE_DEVICE_EPOCH_V1;
+				r_result->status = wave_result(OK);
+				return false;
+			}
+			if (!rd->driver || rd->frames.is_empty() ||
+					rd->production_finalization_started.load(std::memory_order_acquire) ||
+					rd->_recording_error() != OK ||
+					rd->draw_list.active || rd->compute_list.active || rd->raytracing_list.active) {
+				r_result->exec_state = ANGE_WAVE_EXEC_FALLBACK_REQUIRED_V1;
+				r_result->status = wave_result(OK);
+				return false;
+			}
+			for (uint32_t ei = 0; ei < wave->external_storage_rids.size(); ++ei) {
+				const RenderingDevice::Buffer *ebuf = rd->storage_buffer_owner.get_or_null(wave->external_storage_rids[ei]);
+				if (unlikely(!ebuf || !ebuf->driver_id || !ebuf->draw_tracker ||
+							ebuf->native_immutable_retire_requested || ebuf->transfer_worker_index >= 0)) {
+					r_result->exec_state = ANGE_WAVE_EXEC_STALE_PHYSICAL_EPOCH_V1;
+					r_result->status = wave_result(OK);
+					return false;
+				}
+			}
+			return true;
+		};
+
+		for (uint32_t i = 0; i < p_input->set_override_count; ++i) {
+			const AngeProductionWaveDynamicSetOverrideV1 &ov = p_input->set_overrides[i];
+			if (ov.override_kind != ANGE_WAVE_OVERRIDE_SCENE_DEPTH_PAIR_V1 &&
+					ov.override_kind != ANGE_WAVE_OVERRIDE_SCENE_DEPTH_TRIPLE_V1) {
+				continue;
+			}
+			const LocalVector<uint32_t> *pre_patch_offsets = wave->banks[parity_bank].set_patch_offsets.getptr(ov.compiled_set_slot);
+			if (!pre_patch_offsets || pre_patch_offsets->is_empty()) {
+				continue;
+			}
+			CompiledProductionWave::DynamicSetTemplate *tmpl = wave->dynamic_set_templates.getptr(ov.compiled_set_slot);
+			if (!tmpl || !tmpl->has_scene_depth || ov.primary_rid == 0ull || ov.secondary_rid == 0ull) {
+				continue;
+			}
+			const bool want_triple = (ov.override_kind == ANGE_WAVE_OVERRIDE_SCENE_DEPTH_TRIPLE_V1) || tmpl->want_normal;
+			const uint32_t req_bindings = want_triple ? 3u : 2u;
+			if (tmpl->base_key.size() < req_bindings || tmpl->scene_depth_binding_count != req_bindings) {
+				continue;
+			}
+			const RID meta_rid = RID::from_uint64(ov.primary_rid);
+			const RID depth_rid = RID::from_uint64(ov.secondary_rid);
+			const RenderingDevice::Buffer *meta_buf = rd->storage_buffer_owner.get_or_null(meta_rid);
+			if (!meta_buf || !meta_buf->driver_id || !rd->texture_is_valid(depth_rid)) {
+				continue;
+			}
+
+			uint64_t normal_rid_u64 = 0ull;
+			if (want_triple) {
+				normal_rid_u64 = lookup_cached_normal_rid(*tmpl, ov.secondary_rid, rd);
+				if (normal_rid_u64 == 0ull) {
+					const RID vp_rid = RID::from_uint64(tmpl->viewport_rid);
+					unlock_mutex_for_call();
+					target_rd->_thread_safe_.unlock();
+					RID resolved_normal;
+					if (auto *cs = RendererRD::ParticlesCollisionSceneRD::get_for_device(target_rd)) {
+						if (cs->is_initialized()) {
+							resolved_normal = cs->get_depth_snapshot_normal_texture(vp_rid);
+						}
+					}
+					target_rd->_thread_safe_.lock();
+					relock_mutex_after_call();
+					if (!reverify_after_unlock()) {
+						return r_result->status;
+					}
+					tmpl = wave->dynamic_set_templates.getptr(ov.compiled_set_slot);
+					if (!tmpl || !resolved_normal.is_valid() || !rd->texture_is_valid(resolved_normal)) {
+						continue;
+					}
+					normal_rid_u64 = resolved_normal.get_id();
+					store_cached_normal_rid(*tmpl, ov.secondary_rid, normal_rid_u64);
+				}
+			}
+
+			thread_local PersistentSetKey tls_pre_key;
+			tls_pre_key = tmpl->base_key;
+			PersistentSetBindingKey *pkb = tls_pre_key.data();
+			pkb[0].rid = ov.primary_rid;
+			pkb[0].backing_serial = WAVE_PERSISTENT_SET_EXTERNAL_SERIAL;
+			pkb[1].rid = ov.secondary_rid;
+			pkb[1].backing_serial = WAVE_PERSISTENT_SET_EXTERNAL_SERIAL;
+			if (want_triple) {
+				pkb[2].rid = normal_rid_u64;
+				pkb[2].backing_serial = WAVE_PERSISTENT_SET_EXTERNAL_SERIAL;
+			}
+			tls_pre_key.cached_hash64 = 0ull;
+
+			bool hit_live = false;
+			if (PersistentSetEntry **found = attachment->persistent_set_lookup.getptr(tls_pre_key)) {
+				PersistentSetEntry *fe = *found;
+				if (fe && !fe->evicted && !fe->physical.use_closed.load(std::memory_order_relaxed)) {
+					const RenderingDevice::UniformSet *fus = rd->uniform_set_owner.get_or_null(fe->rid);
+					if (fus && fus->driver_id && fus->shared_textures_to_update.is_empty() && fus->pending_clear_textures.is_empty()) {
+						hit_live = true;
+					}
+				}
+			}
+			if (hit_live) {
+				continue;
+			}
+
+			// Create the live SceneDepth Set-1 on miss so resident wave execution never falls back on new frames.
+			const RID shader_rid = RID::from_uint64(tmpl->shader_rid);
+			const RenderingDevice::Shader *sh = rd->shader_owner.get_or_null(shader_rid);
+			if (!sh || !sh->driver_id || !sh->qualification_return ||
+					sh->qualification_return->use_closed.load(std::memory_order_acquire) ||
+					tmpl->shader_set >= uint32_t(sh->uniform_sets.size()) ||
+					req_bindings + tmpl->tail_uniforms.size() != uint32_t(sh->uniform_sets[tmpl->shader_set].size()) ||
+					production_serials.exhausted || production_serials.next > UINT64_MAX - 2u) {
+				continue;
+			}
+			LocalVector<RenderingDevice::Uniform> ov_uniforms;
+			ov_uniforms.reserve(req_bindings + tmpl->tail_uniforms.size());
+			ov_uniforms.push_back(RenderingDevice::Uniform(RenderingDevice::UNIFORM_TYPE_STORAGE_BUFFER, 0, meta_rid));
+			ov_uniforms.push_back(RenderingDevice::Uniform(RenderingDevice::UNIFORM_TYPE_TEXTURE, 1, depth_rid));
+			if (want_triple) {
+				ov_uniforms.push_back(RenderingDevice::Uniform(RenderingDevice::UNIFORM_TYPE_TEXTURE, 2, RID::from_uint64(normal_rid_u64)));
+			}
+			LocalVector<QualificationPhysicalReturn *> ov_deps;
+			ov_deps.push_back(sh->qualification_return);
+			for (uint32_t ti = 0; ti < tmpl->tail_uniforms.size(); ++ti) {
+				const RenderingDevice::Uniform &tu = tmpl->tail_uniforms[ti];
+				ov_uniforms.push_back(tu);
+				if (tu.uniform_type == RenderingDevice::UNIFORM_TYPE_STORAGE_BUFFER && tu.get_id_count() == 1u) {
+					const RenderingDevice::Buffer *tb = rd->storage_buffer_owner.get_or_null(tu.get_id(0u));
+					if (tb && tb->qualification_return && !ov_deps.has(tb->qualification_return)) {
+						ov_deps.push_back(tb->qualification_return);
+					}
+				}
+			}
+			LocalVector<uint64_t> ov_ext_rids;
+			ov_ext_rids.reserve(req_bindings + tmpl->tail_external_rids.size());
+			ov_ext_rids.push_back(ov.primary_rid);
+			ov_ext_rids.push_back(ov.secondary_rid);
+			if (want_triple) {
+				ov_ext_rids.push_back(normal_rid_u64);
+			}
+			for (uint32_t ei = 0; ei < tmpl->tail_external_rids.size(); ++ei) {
+				ov_ext_rids.push_back(tmpl->tail_external_rids[ei]);
+			}
+
+			PersistentSetEntry *new_entry = memnew(PersistentSetEntry);
+			production_serials.take(new_entry->serial);
+			production_serials.take(new_entry->physical.serial);
+			new_entry->physical.bridge = attachment->serial;
+			new_entry->physical.child = new_entry->serial;
+			new_entry->key = tls_pre_key;
+			new_entry->dependencies = ov_deps;
+			new_entry->external_rids = ov_ext_rids;
+			if (!rd->_qualification_reserve_free_event(&new_entry->physical)) {
+				memdelete(new_entry);
+				continue;
+			}
+			const uint32_t create_shader_set = tmpl->shader_set;
+			unlock_mutex_for_call();
+			const RID created_rid = target_rd->_uniform_set_create_qualification(
+					VectorView(ov_uniforms.ptr(), ov_uniforms.size()),
+					shader_rid,
+					create_shader_set,
+					false,
+					&new_entry->physical,
+					&ov_deps,
+					nullptr,
+					nullptr);
+			relock_mutex_after_call();
+
+			ProductionAttachment *rechecked_att = nullptr;
+			RenderingDevice *rechecked_rd = nullptr;
+			const bool att_ok = (production_attachment_locked({ instance, target_att_serial }, true, rechecked_att, rechecked_rd) == OK &&
+					rechecked_att != nullptr && rechecked_rd == target_rd && rechecked_att->serial == target_att_serial);
+			if (created_rid.is_null()) {
+				target_rd->_qualification_release_free_event(&new_entry->physical);
+				memdelete(new_entry);
+				if (!reverify_after_unlock()) {
+					return r_result->status;
+				}
+				continue;
+			}
+			new_entry->rid = created_rid;
+			new_entry->physical.rid = created_rid.get_id();
+			if (!att_ok || production_attachment_is_closing_locked(*rechecked_att, target_rd)) {
+				if (att_ok) {
+					rechecked_att->persistent_set_push_live(new_entry);
+					production_persistent_set_index_deps_locked(*rechecked_att, *new_entry);
+					rechecked_att->persistent_set_mark_evicted(new_entry);
+				}
+				r_result->exec_state = ANGE_WAVE_EXEC_STALE_DEVICE_EPOCH_V1;
+				r_result->status = wave_result(OK);
+				return r_result->status;
+			}
+			fill_persistent_set_meta(new_entry, target_rd->uniform_set_owner.get_or_null(created_rid));
+			new_entry->last_used_tick = ++rechecked_att->persistent_set_tick;
+			rechecked_att->persistent_set_push_live(new_entry);
+			production_persistent_set_index_deps_locked(*rechecked_att, *new_entry);
+			if (!rechecked_att->persistent_set_lookup.has(new_entry->key)) {
+				rechecked_att->persistent_set_lookup.insert(new_entry->key, new_entry);
+				rechecked_att->persistent_set_lru_touch(new_entry);
+				production_persistent_sets_evict_lru_locked(*rechecked_att);
+			} else {
+				rechecked_att->persistent_set_mark_evicted(new_entry);
+			}
+			if (!reverify_after_unlock()) {
+				return r_result->status;
+			}
+		}
+	}
+
+	const CompiledProductionWave::BankPlan &bank = wave->banks[parity_bank];
+
 	// Pre-validate & resolve ALL dynamic push patches and set overrides BEFORE recording any RDG command!
 	thread_local LocalVector<RDG::PrecompiledComputeListPatch> tls_patches;
 	thread_local LocalVector<RDD::UniformSetID> tls_override_ids;
 	thread_local LocalVector<RDG::ResourceTracker *> tls_extra_trackers;
 	thread_local LocalVector<RDG::ResourceUsage> tls_extra_usages;
+	thread_local LocalVector<uint32_t> tls_overridden_slots;
 	tls_patches.clear();
 	tls_override_ids.clear();
 	tls_extra_trackers.clear();
 	tls_extra_usages.clear();
+	tls_overridden_slots.clear();
 
 	if (p_input->push_patch_count > 0u) {
 		tls_patches.reserve(p_input->push_patch_count + p_input->set_override_count * 2u);
@@ -1880,25 +2256,39 @@ GDExtensionDeviceSessionResultV1 Registry::production_wave_execute_v1(
 				continue;
 			}
 			const RenderingDevice::UniformSet *ov_us = nullptr;
+			PersistentSetEntry *ov_entry = nullptr;
+			CompiledProductionWave::DynamicSetTemplate *sd_tmpl = nullptr;
 			if (ov.override_kind == ANGE_WAVE_OVERRIDE_EXTERNAL_SET_RID_V1) {
 				ov_us = rd->uniform_set_owner.get_or_null(RID::from_uint64(ov.primary_rid));
 			} else if (ov.override_kind == ANGE_WAVE_OVERRIDE_SCENE_DEPTH_PAIR_V1 ||
 					ov.override_kind == ANGE_WAVE_OVERRIDE_SCENE_DEPTH_TRIPLE_V1) {
-				const CompiledProductionWave::DynamicSetTemplate *tmpl = wave->dynamic_set_templates.getptr(ov.compiled_set_slot);
-				if (tmpl && tmpl->base_key.size() >= 2u) {
-					thread_local PersistentSetKey tls_ov_key;
-					tls_ov_key = tmpl->base_key;
-					PersistentSetBindingKey *kb = tls_ov_key.data();
-					kb[0].rid = ov.primary_rid;
-					kb[0].backing_serial = WAVE_PERSISTENT_SET_EXTERNAL_SERIAL;
-					kb[1].rid = ov.secondary_rid;
-					kb[1].backing_serial = WAVE_PERSISTENT_SET_EXTERNAL_SERIAL;
-					tls_ov_key.cached_hash64 = 0ull;
-					if (PersistentSetEntry **found = attachment->persistent_set_lookup.getptr(tls_ov_key)) {
-						PersistentSetEntry *entry = *found;
-						if (entry && !entry->evicted && !entry->physical.use_closed.load(std::memory_order_relaxed)) {
-							ov_us = rd->uniform_set_owner.get_or_null(entry->rid);
-							attachment->persistent_set_lru_touch(entry);
+				sd_tmpl = wave->dynamic_set_templates.getptr(ov.compiled_set_slot);
+				if (sd_tmpl && sd_tmpl->has_scene_depth) {
+					const bool want_triple = (ov.override_kind == ANGE_WAVE_OVERRIDE_SCENE_DEPTH_TRIPLE_V1) || sd_tmpl->want_normal;
+					const uint32_t req_bindings = want_triple ? 3u : 2u;
+					if (sd_tmpl->base_key.size() >= req_bindings && sd_tmpl->scene_depth_binding_count == req_bindings) {
+						const uint64_t normal_rid_u64 = want_triple ? lookup_cached_normal_rid(*sd_tmpl, ov.secondary_rid, rd) : 0ull;
+						if (!want_triple || normal_rid_u64 != 0ull) {
+							thread_local PersistentSetKey tls_ov_key;
+							tls_ov_key = sd_tmpl->base_key;
+							PersistentSetBindingKey *kb = tls_ov_key.data();
+							kb[0].rid = ov.primary_rid;
+							kb[0].backing_serial = WAVE_PERSISTENT_SET_EXTERNAL_SERIAL;
+							kb[1].rid = ov.secondary_rid;
+							kb[1].backing_serial = WAVE_PERSISTENT_SET_EXTERNAL_SERIAL;
+							if (want_triple) {
+								kb[2].rid = normal_rid_u64;
+								kb[2].backing_serial = WAVE_PERSISTENT_SET_EXTERNAL_SERIAL;
+							}
+							tls_ov_key.cached_hash64 = 0ull;
+							if (PersistentSetEntry **found = attachment->persistent_set_lookup.getptr(tls_ov_key)) {
+								PersistentSetEntry *entry = *found;
+								if (entry && !entry->evicted && !entry->physical.use_closed.load(std::memory_order_relaxed)) {
+									ov_entry = entry;
+									ov_us = rd->uniform_set_owner.get_or_null(entry->rid);
+									attachment->persistent_set_lru_touch(entry);
+								}
+							}
 						}
 					}
 				}
@@ -1908,6 +2298,82 @@ GDExtensionDeviceSessionResultV1 Registry::production_wave_execute_v1(
 				r_result->status = wave_result(OK);
 				return r_result->status;
 			}
+			tls_overridden_slots.push_back(ov.compiled_set_slot);
+
+			// Once a SceneDepth slot is overridden with a live generation different from the
+			// compile-time Frame-0 default, unpin that stale compile-time default and release
+			// its stale DepthReadLease so Frame-0 depth is never permanently leaked or pinned.
+			if (sd_tmpl && ov_entry && sd_tmpl->default_set_serial != 0ull && sd_tmpl->default_set_serial != ov_entry->serial) {
+				if (PersistentSetEntry **def_found = attachment->persistent_sets_by_serial.getptr(sd_tmpl->default_set_serial)) {
+					if (*def_found && (*def_found)->pin_count > 0u) {
+						--(*def_found)->pin_count;
+					}
+				}
+				(void)wave->pinned_set_serials.erase(sd_tmpl->default_set_serial);
+				sd_tmpl->default_set_serial = 0ull;
+
+				if (!wave->scene_depth_leases.is_empty()) {
+					uint32_t keep = 0u;
+					for (uint32_t li = 0; li < wave->scene_depth_leases.size(); ++li) {
+						Ref<RendererRD::ParticlesCollisionSceneRD::DepthReadLease> &l = wave->scene_depth_leases[li];
+						const Ref<RendererRD::ParticlesCollisionSceneRD::DepthSnapshotGeneration> g = l.is_valid() ? l->get_generation() : Ref<RendererRD::ParticlesCollisionSceneRD::DepthSnapshotGeneration>();
+						const bool matches_live = g.is_valid() && g->meta_buffer.get_id() == ov.primary_rid && g->depth_texture.get_id() == ov.secondary_rid;
+						if (!matches_live && l.is_valid()) {
+							deferred_depth_releases.rd = rd;
+							deferred_depth_releases.leases.push_back(l);
+							l.unref();
+						} else if (l.is_valid()) {
+							if (keep != li) {
+								wave->scene_depth_leases[keep] = l;
+							}
+							++keep;
+						}
+					}
+					wave->scene_depth_leases.resize(keep);
+				}
+
+				if (attachment->resident_waves) {
+					const uint64_t lease_key = (sd_tmpl->viewport_rid << 1) | (sd_tmpl->want_normal ? 1ull : 0ull);
+					if (Ref<RendererRD::ParticlesCollisionSceneRD::DepthReadLease> *shared_lease =
+									attachment->resident_waves->shared_depth_leases.getptr(lease_key)) {
+						const Ref<RendererRD::ParticlesCollisionSceneRD::DepthSnapshotGeneration> sg =
+								shared_lease->is_valid() ? (*shared_lease)->get_generation() : Ref<RendererRD::ParticlesCollisionSceneRD::DepthSnapshotGeneration>();
+						const bool shared_is_stale = sg.is_null() ||
+								(sg->meta.flags & RendererRD::SceneDepthSnapshotMeta256::FLAG_PRESENT) == 0u ||
+								sg->meta_buffer.get_id() != ov.primary_rid ||
+								sg->depth_texture.get_id() != ov.secondary_rid;
+						if (shared_is_stale) {
+							bool any_wave_uses_default = false;
+							for (const KeyValue<uint64_t, CompiledProductionWave *> &wkv : attachment->resident_waves->waves) {
+								const CompiledProductionWave *ow = wkv.value;
+								if (!ow) {
+									continue;
+								}
+								for (const KeyValue<uint32_t, CompiledProductionWave::DynamicSetTemplate> &tkv : ow->dynamic_set_templates) {
+									if (tkv.value.has_scene_depth && tkv.value.default_set_serial != 0ull) {
+										const uint64_t ow_key = (tkv.value.viewport_rid << 1) | (tkv.value.want_normal ? 1ull : 0ull);
+										if (ow_key == lease_key) {
+											any_wave_uses_default = true;
+											break;
+										}
+									}
+								}
+								if (any_wave_uses_default) {
+									break;
+								}
+							}
+							if (!any_wave_uses_default) {
+								if (shared_lease->is_valid()) {
+									deferred_depth_releases.rd = rd;
+									deferred_depth_releases.leases.push_back(*shared_lease);
+								}
+								attachment->resident_waves->shared_depth_leases.erase(lease_key);
+							}
+						}
+					}
+				}
+			}
+
 			const uint32_t id_slot = tls_override_ids.size();
 			tls_override_ids.push_back(ov_us->driver_id);
 			for (uint32_t po = 0; po < patch_offsets->size(); ++po) {
@@ -1925,6 +2391,45 @@ GDExtensionDeviceSessionResultV1 Registry::production_wave_execute_v1(
 			const uintptr_t encoded = reinterpret_cast<uintptr_t>(tls_patches[p].data);
 			if (encoded >= 1u && encoded <= tls_override_ids.size()) {
 				tls_patches[p].data = &tls_override_ids[uint32_t(encoded - 1u)];
+			}
+		}
+	}
+
+	// For any dynamic scene_depth set used by this bank that was NOT overridden on this call,
+	// verify its compile-time default entry is still live and supply its RDG trackers.
+	if (!wave->dynamic_set_templates.is_empty()) {
+		for (const KeyValue<uint32_t, CompiledProductionWave::DynamicSetTemplate> &kv : wave->dynamic_set_templates) {
+			if (!kv.value.has_scene_depth) {
+				continue;
+			}
+			const LocalVector<uint32_t> *slot_offsets = bank.set_patch_offsets.getptr(kv.key);
+			if (!slot_offsets || slot_offsets->is_empty()) {
+				continue;
+			}
+			if (tls_overridden_slots.has(kv.key)) {
+				continue;
+			}
+			if (kv.value.default_set_serial == 0ull) {
+				r_result->exec_state = ANGE_WAVE_EXEC_STALE_PHYSICAL_EPOCH_V1;
+				r_result->status = wave_result(OK);
+				return r_result->status;
+			}
+			PersistentSetEntry **def_found = attachment->persistent_sets_by_serial.getptr(kv.value.default_set_serial);
+			if (!def_found || !*def_found || (*def_found)->evicted ||
+					(*def_found)->physical.use_closed.load(std::memory_order_acquire)) {
+				r_result->exec_state = ANGE_WAVE_EXEC_STALE_PHYSICAL_EPOCH_V1;
+				r_result->status = wave_result(OK);
+				return r_result->status;
+			}
+			const RenderingDevice::UniformSet *def_us = rd->uniform_set_owner.get_or_null((*def_found)->rid);
+			if (!def_us || !def_us->driver_id || !def_us->shared_textures_to_update.is_empty() || !def_us->pending_clear_textures.is_empty()) {
+				r_result->exec_state = ANGE_WAVE_EXEC_STALE_PHYSICAL_EPOCH_V1;
+				r_result->status = wave_result(OK);
+				return r_result->status;
+			}
+			for (int ti = 0; ti < def_us->draw_trackers.size(); ++ti) {
+				tls_extra_trackers.push_back(def_us->draw_trackers[ti]);
+				tls_extra_usages.push_back(def_us->draw_trackers_usage[ti]);
 			}
 		}
 	}
@@ -2142,7 +2647,13 @@ GDExtensionDeviceSessionResultV1 Registry::production_wave_destroy_v1(const Ange
 	wave->status_ring_mapped = nullptr;
 	memdelete(wave);
 
-	if (attachment->resident_waves->waves.is_empty() && attachment->resident_waves->shared_depth_leases.is_empty()) {
+	if (attachment->resident_waves->waves.is_empty()) {
+		for (KeyValue<uint64_t, Ref<RendererRD::ParticlesCollisionSceneRD::DepthReadLease>> &lkv : attachment->resident_waves->shared_depth_leases) {
+			if (lkv.value.is_valid()) {
+				rel_leases.push_back(lkv.value);
+			}
+		}
+		attachment->resident_waves->shared_depth_leases.clear();
 		memdelete(attachment->resident_waves);
 		attachment->resident_waves = nullptr;
 	}

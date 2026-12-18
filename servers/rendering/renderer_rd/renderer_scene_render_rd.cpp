@@ -2207,11 +2207,21 @@ void RendererSceneRenderRD::capture_particle_scene_depth_snapshot(RD *p_rd, cons
 	const bool wants_normal = collision_scene->has_pending_depth_snapshot_normal_request(viewport, frame_number);
 	const RID src_normal = wants_normal ? _render_buffers_get_normal_texture(rb) : RID();
 
+#if defined(ANDROID_ENABLED) || defined(IOS_ENABLED)
+	// Mobile v24.1: Half-resolution collision depth snapshot (4x less bandwidth & VRAM;
+	// particle depth collision uses ~0.45m slab tolerance and UV-scales by meta width/height).
+	const uint32_t snap_w = MAX(2u, uint32_t(internal_size.x) / 2u);
+	const uint32_t snap_h = MAX(2u, uint32_t(internal_size.y) / 2u);
+#else
+	const uint32_t snap_w = uint32_t(internal_size.x);
+	const uint32_t snap_h = uint32_t(internal_size.y);
+#endif
+
 	Ref<RendererRD::ParticlesCollisionSceneRD::DepthSnapshotGeneration> dst_gen;
 	if (collision_scene->prepare_viewport_depth_snapshot_target(
 				viewport,
-				uint32_t(internal_size.x),
-				uint32_t(internal_size.y),
+				snap_w,
+				snap_h,
 				rb->get_render_target(),
 				dst_gen,
 				src_normal.is_valid()) != OK ||
@@ -2222,7 +2232,7 @@ void RendererSceneRenderRD::capture_particle_scene_depth_snapshot(RD *p_rd, cons
 	copy_effects->copy_to_fb_rect(
 			src_depth_view,
 			dst_gen->framebuffer_rid,
-			Rect2i(0, 0, internal_size.x, internal_size.y),
+			Rect2i(0, 0, int(snap_w), int(snap_h)),
 			false,
 			false,
 			false,
@@ -2241,7 +2251,7 @@ void RendererSceneRenderRD::capture_particle_scene_depth_snapshot(RD *p_rd, cons
 		copy_effects->copy_to_fb_rect(
 				src_normal,
 				dst_gen->normal_framebuffer_rid,
-				Rect2i(0, 0, internal_size.x, internal_size.y),
+				Rect2i(0, 0, int(snap_w), int(snap_h)),
 				false,
 				false,
 				false,

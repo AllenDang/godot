@@ -314,7 +314,7 @@ RID RenderForwardMobile::RenderBufferDataForwardMobile::ensure_half_res_alpha_fb
 		color_tex = render_buffers->get_texture(RB_SCOPE_MOBILE, kHalfColorName);
 	} else {
 		const uint32_t color_usage = RD::TEXTURE_USAGE_COLOR_ATTACHMENT_BIT | RD::TEXTURE_USAGE_SAMPLING_BIT;
-		color_tex = render_buffers->create_texture(RB_SCOPE_MOBILE, kHalfColorName, RD::DATA_FORMAT_R16G16B16A16_SFLOAT, color_usage, RD::TEXTURE_SAMPLES_1, r_half_size, 1);
+		color_tex = render_buffers->create_texture(RB_SCOPE_MOBILE, kHalfColorName, RD::DATA_FORMAT_R16G16B16A16_SFLOAT, color_usage, RD::TEXTURE_SAMPLES_1, r_half_size, 1, 1, true, true);
 	}
 
 	RID depth_tex;
@@ -323,7 +323,7 @@ RID RenderForwardMobile::RenderBufferDataForwardMobile::ensure_half_res_alpha_fb
 	} else {
 		const RD::DataFormat depth_fmt = RenderSceneBuffersRD::get_depth_format(false, false, false);
 		const uint32_t depth_usage = RD::TEXTURE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT | RD::TEXTURE_USAGE_SAMPLING_BIT;
-		depth_tex = render_buffers->create_texture(RB_SCOPE_MOBILE, kHalfDepthName, depth_fmt, depth_usage, RD::TEXTURE_SAMPLES_1, r_half_size, 1);
+		depth_tex = render_buffers->create_texture(RB_SCOPE_MOBILE, kHalfDepthName, depth_fmt, depth_usage, RD::TEXTURE_SAMPLES_1, r_half_size, 1, 1, true, true);
 	}
 
 	if (color_tex.is_null() || depth_tex.is_null()) {
@@ -1740,7 +1740,9 @@ void RenderForwardMobile::_render_scene(RenderDataRD *p_render_data, const Color
 				const bool capture_vfx_frag_ts = prepare_external_color && !is_reflection_probe && !is_multiview &&
 						RD::get_singleton() != nullptr
 #ifdef ANDROID_ENABLED
-						&& ((RSG::rasterizer->get_frame_number() & 3u) == 0u)
+						// 5 Hz cadence on Android (every 12 frames) avoids starving ANGE's governor EMA
+						// while keeping Vulkan timestamp query overhead negligible on Adreno/Mali.
+						&& ((RSG::rasterizer->get_frame_number() % 12u) == 0u)
 #endif
 						;
 				if (capture_vfx_frag_ts) {
@@ -1771,11 +1773,10 @@ void RenderForwardMobile::_render_scene(RenderDataRD *p_render_data, const Color
 					if (half_ready) {
 						LocalVector<AlphaDrawRun> alpha_runs;
 #if defined(ANDROID_ENABLED) || defined(IOS_ENABLED)
-						// Mobile TBDR (Adreno GMEM / Mali Tile / Apple Tile): allow up to 2 half-res
-						// passes so multi-system combat arenas (where PMA smoke & additive shockwaves
-						// interleave at the same depth) keep heavy volumetric smoke at half-res without
-						// ping-ponging 7-10 full-screen render passes per frame.
-						constexpr uint32_t kMaxHalfResPasses = 2u;
+						// Mobile v25 TBDR (Adreno GMEM / Mali Tile / Apple Tile): cap at 1 half-res
+						// pass so heavy volumetric smoke never splits the transparent pass into 4-6
+						// full-res GMEM load/store round-trips per frame.
+						constexpr uint32_t kMaxHalfResPasses = 1u;
 #else
 						constexpr uint32_t kMaxHalfResPasses = 3u;
 #endif

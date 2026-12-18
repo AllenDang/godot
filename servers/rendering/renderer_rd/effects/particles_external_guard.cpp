@@ -89,8 +89,8 @@ Error ParticlesExternalGuard::_prepare_pipelines_impl() {
 	RD *rd = RD::get_singleton();
 	if (!rd ||
 			rd->limit_get(RD::LIMIT_MAX_PUSH_CONSTANT_SIZE) < sizeof(PushConstant) ||
-			rd->limit_get(RD::LIMIT_MAX_STORAGE_BUFFERS_PER_UNIFORM_SET) < BINDING_COUNT ||
-			rd->limit_get(RD::LIMIT_MAX_STORAGE_BUFFERS_PER_SHADER_STAGE) < BINDING_COUNT ||
+			rd->limit_get(RD::LIMIT_MAX_STORAGE_BUFFERS_PER_UNIFORM_SET) < MAX_STAGE_STORAGE_BUFFERS ||
+			rd->limit_get(RD::LIMIT_MAX_STORAGE_BUFFERS_PER_SHADER_STAGE) < MAX_STAGE_STORAGE_BUFFERS ||
 			rd->limit_get(RD::LIMIT_MAX_COMPUTE_WORKGROUP_SIZE_X) < 64 ||
 			rd->limit_get(RD::LIMIT_MAX_COMPUTE_WORKGROUP_INVOCATIONS) < 64 ||
 			rd->limit_get(RD::LIMIT_MAX_COMPUTE_WORKGROUP_COUNT_X) == 0) {
@@ -308,10 +308,44 @@ Error ParticlesExternalGuard::plan_layout(const PushConstant &p_request, const B
 		plan.validation_groups_x.push_back((chunk.record_count + 63) / 64);
 		base += chunk.record_count;
 	}
-	for (uint32_t i = 0; i < BINDING_COUNT; i++) {
-		if (p_bindings.buffers[i].rid.is_valid()) {
-			plan.uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, i, p_bindings.buffers[i].rid));
+	auto push_uniform = [&](Vector<RD::Uniform> &r_list, Binding p_binding) {
+		if (p_bindings.buffers[p_binding].rid.is_valid()) {
+			r_list.push_back(RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, p_binding, p_bindings.buffers[p_binding].rid));
 		}
+	};
+	// Mode-scoped descriptor lists keep every stage within Vulkan 1.1's baseline <= 8 SSBOs.
+	const Binding init_bindings[] = {
+		OUTPUT_META,
+		SOURCE_COUNT,
+		GUARD_SCRATCH,
+		GEOMETRY_PROOF,
+		SOURCE_COUNT_VALIDITY,
+		SOURCE_ATTRIBUTES_VALIDITY,
+		SOURCE_DENSE_IDS_VALIDITY,
+		SOURCE_INSTANCE_GATE,
+	};
+	for (Binding b : init_bindings) {
+		push_uniform(plan.init_uniforms, b);
+	}
+	if (p_request.capacity > 0) {
+		push_uniform(plan.validate_uniforms, CURRENT_RECORDS);
+		if (!no_previous_records) {
+			push_uniform(plan.validate_uniforms, PREVIOUS_RECORDS);
+		}
+		push_uniform(plan.validate_uniforms, GUARD_SCRATCH);
+		push_uniform(plan.validate_uniforms, GEOMETRY_PROOF);
+		if (aux_enabled) {
+			push_uniform(plan.validate_uniforms, INSTANCE_AUX_PARAMS);
+		}
+	}
+	const Binding finalize_bindings[] = {
+		GUARD_SCRATCH,
+		GUARD_STATUS,
+		PROTECTED_COMMANDS,
+		GEOMETRY_PROOF,
+	};
+	for (Binding b : finalize_bindings) {
+		push_uniform(plan.finalize_uniforms, b);
 	}
 	r_plan = plan;
 	return OK;

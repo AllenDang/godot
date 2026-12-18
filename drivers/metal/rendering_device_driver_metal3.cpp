@@ -82,7 +82,7 @@ Error RenderingDeviceDriverMetal::_create_device() {
 	Error err = ::RenderingDeviceDriverMetal::_create_device();
 	ERR_FAIL_COND_V(err, err);
 
-	device_queue = NS::TransferPtr(device->newCommandQueue());
+	device_queue = NS::TransferPtr(device->newCommandQueue(256));
 	ERR_FAIL_NULL_V(device_queue.get(), ERR_CANT_CREATE);
 	device_queue->setLabel(MTLSTR("Godot Main Command Queue"));
 

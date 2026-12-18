@@ -2245,9 +2245,9 @@ TEST_CASE("[ExternalOutput][Metal][BUG-213] multi-mesh INSTANCE_192 fast-refresh
 
 	Guard::LayoutPlan plan;
 	REQUIRE(Guard::plan_layout(req, bindings, proof, 8u, plan) == OK);
-	const RID init_set = rd.uniform_set_create(plan.uniforms, guard.get_shader(plan.initialize_mode), 0);
-	const RID val_set = rd.uniform_set_create(plan.uniforms, guard.get_shader(plan.validate_mode), 0);
-	const RID fin_set = rd.uniform_set_create(plan.uniforms, guard.get_shader(plan.finalize_mode), 0);
+	const RID init_set = rd.uniform_set_create(plan.init_uniforms, guard.get_shader(plan.initialize_mode), 0);
+	const RID val_set = rd.uniform_set_create(plan.validate_uniforms, guard.get_shader(plan.validate_mode), 0);
+	const RID fin_set = rd.uniform_set_create(plan.finalize_uniforms, guard.get_shader(plan.finalize_mode), 0);
 	REQUIRE(init_set.is_valid());
 	REQUIRE(val_set.is_valid());
 	REQUIRE(fin_set.is_valid());
@@ -2683,8 +2683,8 @@ TEST_CASE("[ExternalOutput][Block23][BUG-227] Forward Mobile external pipeline k
 	CHECK(key_uber.shader_specialization.packed_2 == 0.0f);
 	CHECK(key_uber.cull_mode == RD::POLYGON_CULL_BACK);
 
-	// Unknown color_flags bits are still rejected.
-	req.color_flags = Scene::EXTERNAL_COLOR_FLAG_UBERSHADER | 2u;
+	// Unknown color_flags bits are still rejected (bit 2 is EXTERNAL_COLOR_FLAG_HALF_RES_ADD_ZERO_ALPHA).
+	req.color_flags = Scene::EXTERNAL_COLOR_FLAG_UBERSHADER | 4u;
 	CHECK(shader.get_external_pipeline_key(req, RSE::PRIMITIVE_TRIANGLES, true, false, false, key_uber) == ERR_INVALID_PARAMETER);
 
 	// color_flags == 0 preserves exact non-ubershader specialization contract.

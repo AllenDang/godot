@@ -106,10 +106,15 @@ constexpr NS::UInteger RESOURCE_STORAGE_MODE_MASK = 0xFull << RESOURCE_STORAGE_M
 std::atomic<uint64_t> MetalHeapAllocator::total_buffer_recycle_hits{ 0 };
 
 uint64_t MetalHeapAllocator::_preferred_block_size(uint32_t p_pool) const {
-	if (local_device) {
+#if defined(IOS_ENABLED)
+	const bool tight_4gb_ios = (device != nullptr && device->recommendedMaxWorkingSetSize() <= 3ull * 1024 * 1024 * 1024);
+#else
+	const bool tight_4gb_ios = false;
+#endif
+	if (local_device || tight_4gb_ios) {
 		switch (p_pool) {
 			case POOL_PRIVATE:
-				return 8ull * 1024 * 1024;
+				return tight_4gb_ios ? (4ull * 1024 * 1024) : (8ull * 1024 * 1024);
 			case POOL_SHARED:
 			case POOL_SHARED_WC:
 				return 4ull * 1024 * 1024;

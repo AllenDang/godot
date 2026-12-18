@@ -346,27 +346,31 @@ TEST_CASE("[particle_ribbon_k05] Live Metal GPU ParticlesExternalGuardIndexed144
 	Guard::LayoutPlan plan;
 	REQUIRE(Guard::plan_layout(req, bindings, proof, 8, plan) == OK);
 
-	const RID uniform_set = rd.uniform_set_create(plan.uniforms, guard.get_shader(Guard::INIT), 0);
-	REQUIRE(uniform_set.is_valid());
+	const RID init_uset = rd.uniform_set_create(plan.init_uniforms, guard.get_shader(plan.initialize_mode), 0);
+	const RID val_uset = rd.uniform_set_create(plan.validate_uniforms, guard.get_shader(plan.validate_mode), 0);
+	const RID fin_uset = rd.uniform_set_create(plan.finalize_uniforms, guard.get_shader(plan.finalize_mode), 0);
+	REQUIRE(init_uset.is_valid());
+	REQUIRE(val_uset.is_valid());
+	REQUIRE(fin_uset.is_valid());
 
 	const auto run_guard_gpu = [&](uint32_t &r_fault_bits, uint32_t &r_index_count, uint32_t &r_instance_count) {
 		RD::ComputeListID cl = rd.compute_list_begin();
 		rd.compute_list_bind_compute_pipeline(cl, guard.get_pipeline(plan.initialize_mode));
-		rd.compute_list_bind_uniform_set(cl, uniform_set, 0);
+		rd.compute_list_bind_uniform_set(cl, init_uset, 0);
 		rd.compute_list_set_push_constant(cl, &plan.initialize, sizeof(Guard::PushConstant));
 		rd.compute_list_dispatch(cl, 1, 1, 1);
 		rd.compute_list_add_barrier(cl);
 
 		for (int c = 0; c < plan.validation_chunks.size(); c++) {
 			rd.compute_list_bind_compute_pipeline(cl, guard.get_pipeline(Guard::VALIDATE));
-			rd.compute_list_bind_uniform_set(cl, uniform_set, 0);
+			rd.compute_list_bind_uniform_set(cl, val_uset, 0);
 			rd.compute_list_set_push_constant(cl, &plan.validation_chunks[c], sizeof(Guard::PushConstant));
 			rd.compute_list_dispatch(cl, plan.validation_groups_x[c], 1, 1);
 		}
 		rd.compute_list_add_barrier(cl);
 
 		rd.compute_list_bind_compute_pipeline(cl, guard.get_pipeline(plan.finalize_mode));
-		rd.compute_list_bind_uniform_set(cl, uniform_set, 0);
+		rd.compute_list_bind_uniform_set(cl, fin_uset, 0);
 		rd.compute_list_set_push_constant(cl, &plan.finalize, sizeof(Guard::PushConstant));
 		rd.compute_list_dispatch(cl, 1, 1, 1);
 		rd.compute_list_end();
@@ -422,7 +426,9 @@ TEST_CASE("[particle_ribbon_k05] Live Metal GPU ParticlesExternalGuardIndexed144
 	CHECK(cmd_inst_count == 0u);
 
 	// Clean teardown on same Metal RD with 0 leaked RIDs:
-	rd.free_rid(uniform_set);
+	rd.free_rid(fin_uset);
+	rd.free_rid(val_uset);
+	rd.free_rid(init_uset);
 	rd.free_rid(source_rid);
 	RibbonRD::free_buffers_rd(rd, bufs);
 	CHECK(bufs.live_count == 0);
@@ -552,12 +558,18 @@ TEST_CASE("[particle_ribbon_k05] D3-P0-3 Live Metal GPU ParticlesExternalGuardIn
 	CHECK(plan.initialize_mode == Guard::INIT_NO_MOTION);
 	CHECK(plan.validate_mode == Guard::VALIDATE_NO_MOTION);
 	CHECK(plan.finalize_mode == Guard::FINALIZE_NO_MOTION);
-	CHECK(plan.uniforms.size() == 12); // 14 bindings minus 2 omitted motion bindings
+	CHECK(plan.init_uniforms.size() == 8);
+	CHECK(plan.validate_uniforms.size() == 4);
+	CHECK(plan.finalize_uniforms.size() == 4);
 
-	const RID uniform_set = rd.uniform_set_create(plan.uniforms, guard.get_shader(plan.initialize_mode), 0);
-	REQUIRE(uniform_set.is_valid());
+	const RID init_uset = rd.uniform_set_create(plan.init_uniforms, guard.get_shader(plan.initialize_mode), 0);
+	const RID val_uset = rd.uniform_set_create(plan.validate_uniforms, guard.get_shader(plan.validate_mode), 0);
+	const RID fin_uset = rd.uniform_set_create(plan.finalize_uniforms, guard.get_shader(plan.finalize_mode), 0);
+	REQUIRE(init_uset.is_valid());
+	REQUIRE(val_uset.is_valid());
+	REQUIRE(fin_uset.is_valid());
 	RD::ComputeListID cl = rd.compute_list_begin();
-	REQUIRE(guard.record(cl, plan, uniform_set, uniform_set, uniform_set) == OK);
+	REQUIRE(guard.record(cl, plan, init_uset, val_uset, fin_uset) == OK);
 	rd.compute_list_end();
 	rd.submit();
 	rd.sync();
@@ -570,7 +582,9 @@ TEST_CASE("[particle_ribbon_k05] D3-P0-3 Live Metal GPU ParticlesExternalGuardIn
 	CHECK(decode_uint32(cmd_rb.ptr() + 0) == 12u);
 	CHECK(decode_uint32(cmd_rb.ptr() + 4) == 1u);
 
-	rd.free_rid(uniform_set);
+	rd.free_rid(fin_uset);
+	rd.free_rid(val_uset);
+	rd.free_rid(init_uset);
 	rd.free_rid(source_rid);
 	RibbonRD::free_buffers_rd(rd, bufs);
 	CHECK(bufs.live_count == 0);
@@ -865,8 +879,12 @@ TEST_CASE("[particle_ribbon_k05] O-01 degenerate ribbon quad admission, NaN/pad0
 
 	Guard::LayoutPlan plan;
 	REQUIRE(Guard::plan_layout(req, bindings, proof, 8u, plan) == OK);
-	const RID uniform_set = rd.uniform_set_create(plan.uniforms, guard.get_shader(plan.initialize_mode), 0);
-	REQUIRE(uniform_set.is_valid());
+	const RID init_uset = rd.uniform_set_create(plan.init_uniforms, guard.get_shader(plan.initialize_mode), 0);
+	const RID val_uset = rd.uniform_set_create(plan.validate_uniforms, guard.get_shader(plan.validate_mode), 0);
+	const RID fin_uset = rd.uniform_set_create(plan.finalize_uniforms, guard.get_shader(plan.finalize_mode), 0);
+	REQUIRE(init_uset.is_valid());
+	REQUIRE(val_uset.is_valid());
+	REQUIRE(fin_uset.is_valid());
 
 	const auto dispatch_indexed144 = [&](const LocalVector<RendererRD::Float144Vertex> &p_curr,
 											 const LocalVector<RendererRD::Float144Vertex> &p_prev,
@@ -879,7 +897,7 @@ TEST_CASE("[particle_ribbon_k05] O-01 degenerate ribbon quad admission, NaN/pad0
 		REQUIRE(rd.buffer_update(bufs.rids[RibbonRD::OUTPUT_META], 0, meta_bytes.size(), meta_bytes.ptr()) == OK);
 
 		RD::ComputeListID cl = rd.compute_list_begin();
-		REQUIRE(guard.record(cl, plan, uniform_set, uniform_set, uniform_set) == OK);
+		REQUIRE(guard.record(cl, plan, init_uset, val_uset, fin_uset) == OK);
 		rd.compute_list_end();
 		rd.submit();
 		rd.sync();
@@ -919,7 +937,9 @@ TEST_CASE("[particle_ribbon_k05] O-01 degenerate ribbon quad admission, NaN/pad0
 	CHECK(fault == 32u);
 	CHECK(idx_count == 0u);
 
-	rd.free_rid(uniform_set);
+	rd.free_rid(fin_uset);
+	rd.free_rid(val_uset);
+	rd.free_rid(init_uset);
 	rd.free_rid(source_rid);
 	RibbonRD::free_buffers_rd(rd, bufs);
 	CHECK(bufs.live_count == 0);

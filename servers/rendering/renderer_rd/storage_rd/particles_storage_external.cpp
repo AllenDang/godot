@@ -693,7 +693,8 @@ Error ParticlesStorage::_external_guard_prepare_owned_prefix(GDExtensionProducti
 		return error;
 	}
 	Guard::Bindings bindings;
-	Vector<RD::ProductionOutputUniformSource> sources;
+	RD::ProductionOutputUniformSource binding_sources[Guard::BINDING_COUNT];
+	bool has_binding_source[Guard::BINDING_COUNT] = {};
 	uint32_t owned_ordinal = 0;
 	for (uint32_t binding = 0; binding < Guard::BINDING_COUNT; ++binding) {
 		const bool imported = binding == Guard::SOURCE_COUNT || (binding >= Guard::SOURCE_COUNT_VALIDITY && binding <= Guard::SOURCE_INSTANCE_GATE);
@@ -725,7 +726,8 @@ Error ParticlesStorage::_external_guard_prepare_owned_prefix(GDExtensionProducti
 			source.owned_ordinal = owned_ordinal++;
 			source.byte_size = resource.bytes;
 		}
-		sources.push_back(source);
+		binding_sources[binding] = source;
+		has_binding_source[binding] = true;
 	}
 	Guard::PushConstant push;
 	push.capacity = owner.config.capacity;
@@ -735,7 +737,15 @@ Error ParticlesStorage::_external_guard_prepare_owned_prefix(GDExtensionProducti
 	push.record_count = push.capacity;
 	Guard::LayoutPlan plan;
 	error = Guard::plan_layout(push, bindings, proof, p_max_groups_x, plan);
-	if (error != OK || sources.size() != plan.uniforms.size()) {
+	auto verify_mode_uniforms = [&](const Vector<RD::Uniform> &p_uniforms) -> bool {
+		for (const RD::Uniform &u : p_uniforms) {
+			if (u.binding >= Guard::BINDING_COUNT || !has_binding_source[u.binding] || u.get_id_count() != 1 || u.get_id(0) != binding_sources[u.binding].buffer) {
+				return false;
+			}
+		}
+		return true;
+	};
+	if (error != OK || !verify_mode_uniforms(plan.init_uniforms) || !verify_mode_uniforms(plan.validate_uniforms) || !verify_mode_uniforms(plan.finalize_uniforms)) {
 		return error != OK ? error : ERR_INVALID_DATA;
 	}
 	if (slot.guard_proof_payload && memcmp(payload, &proof, sizeof(proof))) {
@@ -798,9 +808,14 @@ Error ParticlesStorage::_external_guard_prepare_owned_prefix(GDExtensionProducti
 		if (slot.guard_uniform_sets[mode].is_valid()) {
 			continue; // Preserve the exact original native factory prefix on retry.
 		}
+		const Vector<RD::Uniform> &mode_uniforms = plan.uniforms_for_mode(mode);
+		Vector<RD::ProductionOutputUniformSource> mode_sources;
+		for (const RD::Uniform &u : mode_uniforms) {
+			mode_sources.push_back(binding_sources[u.binding]);
+		}
 		error = owner.device->_production_output_owned_uniform_set_create(p_context, slot.original_pin, slot.guard_owned_group, ordinal,
-				VectorView<RD::Uniform>(plan.uniforms.ptr(), plan.uniforms.size()), external_guard->get_shader(mode), 0, slot.guard_uniform_sets[mode], slot.guard_uniform_witnesses[mode],
-				VectorView<RD::ProductionOutputUniformSource>(sources.ptr(), sources.size()));
+				VectorView<RD::Uniform>(mode_uniforms.ptr(), mode_uniforms.size()), external_guard->get_shader(mode), 0, slot.guard_uniform_sets[mode], slot.guard_uniform_witnesses[mode],
+				VectorView<RD::ProductionOutputUniformSource>(mode_sources.ptr(), mode_sources.size()));
 		if (error != OK) {
 			return error;
 		}
@@ -936,7 +951,8 @@ Error ParticlesStorage::_external_guard_prepare_owned_prefix_indexed144(GDExtens
 	};
 
 	Guard::Bindings bindings;
-	Vector<RD::ProductionOutputUniformSource> sources;
+	RD::ProductionOutputUniformSource binding_sources[Guard::BINDING_COUNT];
+	bool has_binding_source[Guard::BINDING_COUNT] = {};
 	for (uint32_t binding = 0; binding < Guard::BINDING_COUNT; ++binding) {
 		const bool imported = binding == Guard::SOURCE_COUNT || binding >= Guard::SOURCE_COUNT_VALIDITY;
 		RD::ProductionOutputUniformSource source;
@@ -968,7 +984,8 @@ Error ParticlesStorage::_external_guard_prepare_owned_prefix_indexed144(GDExtens
 			source.owned_ordinal = ordinal_for_role(role);
 			source.byte_size = resource.bytes;
 		}
-		sources.push_back(source);
+		binding_sources[binding] = source;
+		has_binding_source[binding] = true;
 	}
 
 	Guard::PushConstant push;
@@ -980,7 +997,15 @@ Error ParticlesStorage::_external_guard_prepare_owned_prefix_indexed144(GDExtens
 	push.segment_count = push.capacity;
 	Guard::LayoutPlan plan;
 	error = Guard::plan_layout(push, bindings, proof, p_max_groups_x, plan);
-	if (error != OK || sources.size() != plan.uniforms.size()) {
+	auto verify_mode_uniforms = [&](const Vector<RD::Uniform> &p_uniforms) -> bool {
+		for (const RD::Uniform &u : p_uniforms) {
+			if (u.binding >= Guard::BINDING_COUNT || !has_binding_source[u.binding] || u.get_id_count() != 1 || u.get_id(0) != binding_sources[u.binding].buffer) {
+				return false;
+			}
+		}
+		return true;
+	};
+	if (error != OK || !verify_mode_uniforms(plan.init_uniforms) || !verify_mode_uniforms(plan.validate_uniforms) || !verify_mode_uniforms(plan.finalize_uniforms)) {
 		return error != OK ? error : ERR_INVALID_DATA;
 	}
 	if (slot.guard_proof_payload && memcmp(payload, &proof, sizeof(proof))) {
@@ -1035,9 +1060,14 @@ Error ParticlesStorage::_external_guard_prepare_owned_prefix_indexed144(GDExtens
 		if (slot.guard_uniform_sets[mode].is_valid()) {
 			continue;
 		}
+		const Vector<RD::Uniform> &mode_uniforms = plan.uniforms_for_mode(mode);
+		Vector<RD::ProductionOutputUniformSource> mode_sources;
+		for (const RD::Uniform &u : mode_uniforms) {
+			mode_sources.push_back(binding_sources[u.binding]);
+		}
 		error = owner.device->_production_output_owned_uniform_set_create(p_context, slot.original_pin, slot.guard_owned_group, ordinal,
-				VectorView<RD::Uniform>(plan.uniforms.ptr(), plan.uniforms.size()), external_guard_indexed144->get_shader(mode), 0, slot.guard_uniform_sets[mode], slot.guard_uniform_witnesses[mode],
-				VectorView<RD::ProductionOutputUniformSource>(sources.ptr(), sources.size()));
+				VectorView<RD::Uniform>(mode_uniforms.ptr(), mode_uniforms.size()), external_guard_indexed144->get_shader(mode), 0, slot.guard_uniform_sets[mode], slot.guard_uniform_witnesses[mode],
+				VectorView<RD::ProductionOutputUniformSource>(mode_sources.ptr(), mode_sources.size()));
 		if (error != OK) {
 			return error;
 		}
@@ -3025,7 +3055,7 @@ int32_t ParticlesStorage::particles_external_end_fast_refresh_v1(const GDExtensi
 						}
 						return int32_t(ERR_UNAVAILABLE);
 					}
-					const RID created = rd->uniform_set_create(plan.uniforms, shader, 0);
+					const RID created = rd->uniform_set_create(plan.uniforms_for_mode(mode), shader, 0);
 					if (created.is_null()) {
 						const Error create_err = rd->get_last_uniform_set_create_error() == ERR_BUSY ? ERR_BUSY : ERR_CANT_CREATE;
 						for (uint32_t j = 0; j < i; ++j) {
@@ -3250,7 +3280,7 @@ int32_t ParticlesStorage::particles_external_end_fast_refresh_v1(const GDExtensi
 						}
 						return int32_t(ERR_UNAVAILABLE);
 					}
-					const RID created = rd->uniform_set_create(plan.uniforms, shader, 0);
+					const RID created = rd->uniform_set_create(plan.uniforms_for_mode(mode), shader, 0);
 					if (created.is_null()) {
 						const Error create_err = rd->get_last_uniform_set_create_error() == ERR_BUSY ? ERR_BUSY : ERR_CANT_CREATE;
 						for (uint32_t j = 0; j < i; ++j) {
@@ -3863,7 +3893,7 @@ int32_t ParticlesStorage::particles_external_end_fast_refresh_batch_v1(
 						if (shader.is_null()) {
 							create_err = ERR_UNAVAILABLE;
 						} else {
-							const RID created = rd->uniform_set_create(plan.uniforms, shader, 0);
+							const RID created = rd->uniform_set_create(plan.uniforms_for_mode(mode), shader, 0);
 							if (created.is_null()) {
 								create_err = rd->get_last_uniform_set_create_error() == ERR_BUSY ? ERR_BUSY : ERR_CANT_CREATE;
 							} else {
@@ -4085,7 +4115,7 @@ int32_t ParticlesStorage::particles_external_end_fast_refresh_batch_v1(
 						if (shader.is_null()) {
 							create_err = ERR_UNAVAILABLE;
 						} else {
-							const RID created = rd->uniform_set_create(plan.uniforms, shader, 0);
+							const RID created = rd->uniform_set_create(plan.uniforms_for_mode(mode), shader, 0);
 							if (created.is_null()) {
 								create_err = rd->get_last_uniform_set_create_error() == ERR_BUSY ? ERR_BUSY : ERR_CANT_CREATE;
 							} else {

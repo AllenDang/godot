@@ -844,24 +844,28 @@ TEST_CASE("[particle_mesh_subuv_light] O-01 mixed zero-size batch bit-exact enco
 
 	Guard::LayoutPlan plan;
 	REQUIRE(Guard::plan_layout(req, bindings, proof, 8u, plan) == OK);
-	const RID uniform_set = rd.uniform_set_create(plan.uniforms, guard.get_shader(plan.initialize_mode), 0);
-	REQUIRE(uniform_set.is_valid());
+	const RID init_uset = rd.uniform_set_create(plan.init_uniforms, guard.get_shader(plan.initialize_mode), 0);
+	const RID val_uset = rd.uniform_set_create(plan.validate_uniforms, guard.get_shader(plan.validate_mode), 0);
+	const RID fin_uset = rd.uniform_set_create(plan.finalize_uniforms, guard.get_shader(plan.finalize_mode), 0);
+	REQUIRE(init_uset.is_valid());
+	REQUIRE(val_uset.is_valid());
+	REQUIRE(fin_uset.is_valid());
 
 	RD::ComputeListID cl = rd.compute_list_begin();
 	rd.compute_list_bind_compute_pipeline(cl, guard.get_pipeline(plan.initialize_mode));
-	rd.compute_list_bind_uniform_set(cl, uniform_set, 0);
+	rd.compute_list_bind_uniform_set(cl, init_uset, 0);
 	rd.compute_list_set_push_constant(cl, &plan.initialize, sizeof(Guard::PushConstant));
 	rd.compute_list_dispatch(cl, 1, 1, 1);
 	rd.compute_list_add_barrier(cl);
 	for (int c = 0; c < plan.validation_chunks.size(); c++) {
 		rd.compute_list_bind_compute_pipeline(cl, guard.get_pipeline(plan.validate_mode));
-		rd.compute_list_bind_uniform_set(cl, uniform_set, 0);
+		rd.compute_list_bind_uniform_set(cl, val_uset, 0);
 		rd.compute_list_set_push_constant(cl, &plan.validation_chunks[c], sizeof(Guard::PushConstant));
 		rd.compute_list_dispatch(cl, plan.validation_groups_x[c], 1, 1);
 	}
 	rd.compute_list_add_barrier(cl);
 	rd.compute_list_bind_compute_pipeline(cl, guard.get_pipeline(plan.finalize_mode));
-	rd.compute_list_bind_uniform_set(cl, uniform_set, 0);
+	rd.compute_list_bind_uniform_set(cl, fin_uset, 0);
 	rd.compute_list_set_push_constant(cl, &plan.finalize, sizeof(Guard::PushConstant));
 	rd.compute_list_dispatch(cl, 1, 1, 1);
 	rd.compute_list_end();
@@ -876,7 +880,9 @@ TEST_CASE("[particle_mesh_subuv_light] O-01 mixed zero-size batch bit-exact enco
 	CHECK(decode_uint32(cmd_rb.ptr() + 0) == 36u);
 	CHECK(decode_uint32(cmd_rb.ptr() + 4) == 64u);
 
-	rd.free_rid(uniform_set);
+	rd.free_rid(fin_uset);
+	rd.free_rid(val_uset);
+	rd.free_rid(init_uset);
 	rd.free_rid(curr_rid);
 	rd.free_rid(prev_rid);
 	rd.free_rid(meta_rid);
@@ -1027,24 +1033,28 @@ TEST_CASE("[particle_mesh_subuv_light] O-01 singular and non-finite rejection on
 
 	Guard::LayoutPlan plan;
 	REQUIRE(Guard::plan_layout(req, bindings, proof, 8u, plan) == OK);
-	const RID uniform_set = rd.uniform_set_create(plan.uniforms, guard.get_shader(plan.initialize_mode), 0);
-	REQUIRE(uniform_set.is_valid());
+	const RID init_uset = rd.uniform_set_create(plan.init_uniforms, guard.get_shader(plan.initialize_mode), 0);
+	const RID val_uset = rd.uniform_set_create(plan.validate_uniforms, guard.get_shader(plan.validate_mode), 0);
+	const RID fin_uset = rd.uniform_set_create(plan.finalize_uniforms, guard.get_shader(plan.finalize_mode), 0);
+	REQUIRE(init_uset.is_valid());
+	REQUIRE(val_uset.is_valid());
+	REQUIRE(fin_uset.is_valid());
 
 	const auto run_single = [&](const uint32_t p_raw_words[48], uint32_t &r_fault, uint32_t &r_inst_count) {
 		REQUIRE(rd.buffer_update(curr_rid, 0, 192, p_raw_words) == OK);
 		RD::ComputeListID cl = rd.compute_list_begin();
 		rd.compute_list_bind_compute_pipeline(cl, guard.get_pipeline(plan.initialize_mode));
-		rd.compute_list_bind_uniform_set(cl, uniform_set, 0);
+		rd.compute_list_bind_uniform_set(cl, init_uset, 0);
 		rd.compute_list_set_push_constant(cl, &plan.initialize, sizeof(Guard::PushConstant));
 		rd.compute_list_dispatch(cl, 1, 1, 1);
 		rd.compute_list_add_barrier(cl);
 		rd.compute_list_bind_compute_pipeline(cl, guard.get_pipeline(plan.validate_mode));
-		rd.compute_list_bind_uniform_set(cl, uniform_set, 0);
+		rd.compute_list_bind_uniform_set(cl, val_uset, 0);
 		rd.compute_list_set_push_constant(cl, &plan.validation_chunks[0], sizeof(Guard::PushConstant));
 		rd.compute_list_dispatch(cl, plan.validation_groups_x[0], 1, 1);
 		rd.compute_list_add_barrier(cl);
 		rd.compute_list_bind_compute_pipeline(cl, guard.get_pipeline(plan.finalize_mode));
-		rd.compute_list_bind_uniform_set(cl, uniform_set, 0);
+		rd.compute_list_bind_uniform_set(cl, fin_uset, 0);
 		rd.compute_list_set_push_constant(cl, &plan.finalize, sizeof(Guard::PushConstant));
 		rd.compute_list_dispatch(cl, 1, 1, 1);
 		rd.compute_list_end();
@@ -1088,7 +1098,9 @@ TEST_CASE("[particle_mesh_subuv_light] O-01 singular and non-finite rejection on
 	CHECK(fault == 16u);
 	CHECK(inst_count == 0u);
 
-	rd.free_rid(uniform_set);
+	rd.free_rid(fin_uset);
+	rd.free_rid(val_uset);
+	rd.free_rid(init_uset);
 	rd.free_rid(curr_rid);
 	rd.free_rid(meta_rid);
 	rd.free_rid(source_rid);

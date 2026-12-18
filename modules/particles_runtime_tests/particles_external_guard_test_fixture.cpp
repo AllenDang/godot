@@ -308,20 +308,40 @@ Error ParticlesExternalGuardTestFixture::run() {
 	static_assert(Guard::MODE_COUNT == 14);
 	static_assert(Guard::BINDING_COUNT == 13);
 	auto source_layout_matches = [](const auto *p_shader, Guard::Mode p_mode) {
-		const bool empty = p_mode == Guard::INIT_EMPTY || p_mode == Guard::FINALIZE_EMPTY;
+		const bool is_init = p_mode == Guard::INIT || p_mode == Guard::INIT_EMPTY || p_mode == Guard::INIT_NO_MOTION ||
+				p_mode == Guard::INIT_AUX || p_mode == Guard::INIT_NO_MOTION_AUX;
+		const bool is_finalize = p_mode == Guard::FINALIZE || p_mode == Guard::FINALIZE_EMPTY || p_mode == Guard::FINALIZE_NO_MOTION ||
+				p_mode == Guard::FINALIZE_AUX || p_mode == Guard::FINALIZE_NO_MOTION_AUX;
 		const bool no_motion = p_mode == Guard::INIT_NO_MOTION || p_mode == Guard::VALIDATE_NO_MOTION || p_mode == Guard::FINALIZE_NO_MOTION ||
 				p_mode == Guard::INIT_NO_MOTION_AUX || p_mode == Guard::VALIDATE_NO_MOTION_AUX || p_mode == Guard::FINALIZE_NO_MOTION_AUX;
 		const bool aux = p_mode >= Guard::INIT_AUX && p_mode <= Guard::FINALIZE_NO_MOTION_AUX;
-		const int expected_size = (empty ? 10 : (no_motion ? 11 : 12)) + (aux ? 1 : 0);
-		const uint32_t expected_mask = (empty ? 0xffcu : (no_motion ? 0xffdu : 0xfffu)) | (aux ? (1u << Guard::INSTANCE_AUX_PARAMS) : 0u);
-		if (!p_shader || p_shader->uniform_sets.size() != 1 || p_shader->uniform_sets[0].size() != expected_size) {
+		int expected_size = 0;
+		uint32_t expected_mask = 0u;
+		if (is_init) {
+			expected_size = 8;
+			expected_mask = (1u << Guard::OUTPUT_META) | (1u << Guard::SOURCE_COUNT) | (1u << Guard::GUARD_SCRATCH) |
+					(1u << Guard::GEOMETRY_PROOF) | (1u << Guard::SOURCE_COUNT_VALIDITY) | (1u << Guard::SOURCE_ATTRIBUTES_VALIDITY) |
+					(1u << Guard::SOURCE_DENSE_IDS_VALIDITY) | (1u << Guard::SOURCE_INSTANCE_GATE);
+		} else if (is_finalize) {
+			expected_size = 4;
+			expected_mask = (1u << Guard::GUARD_SCRATCH) | (1u << Guard::GUARD_STATUS) |
+					(1u << Guard::PROTECTED_COMMANDS) | (1u << Guard::GEOMETRY_PROOF);
+		} else {
+			expected_size = 3 + (no_motion ? 0 : 1) + (aux ? 1 : 0);
+			expected_mask = (1u << Guard::CURRENT_RECORDS) | (1u << Guard::GUARD_SCRATCH) | (1u << Guard::GEOMETRY_PROOF) |
+					(no_motion ? 0u : (1u << Guard::PREVIOUS_RECORDS)) |
+					(aux ? (1u << Guard::INSTANCE_AUX_PARAMS) : 0u);
+		}
+		if (!p_shader || p_shader->uniform_sets.size() != 1 || p_shader->uniform_sets[0].size() != expected_size || expected_size > int(Guard::MAX_STAGE_STORAGE_BUFFERS)) {
 			return false;
 		}
 		uint32_t seen = 0;
 		for (const auto &uniform : p_shader->uniform_sets[0]) {
+			const bool expected_writable = uniform.binding == Guard::CURRENT_RECORDS ||
+					(uniform.binding >= Guard::GUARD_SCRATCH && uniform.binding <= Guard::PROTECTED_COMMANDS);
 			if (uniform.binding >= Guard::BINDING_COUNT || (seen & (1u << uniform.binding)) ||
 					uniform.type != RD::UNIFORM_TYPE_STORAGE_BUFFER ||
-					uniform.writable != (uniform.binding >= Guard::GUARD_SCRATCH && uniform.binding <= Guard::PROTECTED_COMMANDS)) {
+					uniform.writable != expected_writable) {
 				return false;
 			}
 			seen |= 1u << uniform.binding;

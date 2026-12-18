@@ -45,7 +45,14 @@
 // barriers does not, probably due to driver issues (see comment on PR #84976
 // https://github.com/godotengine/godot/pull/84976#issuecomment-1878566830).
 
+// Mobile v25: On mobile Vulkan (Adreno/Mali), coalescing per-buffer barriers into a
+// single VkMemoryBarrier eliminates 100-400 VkBufferMemoryBarrier alloca() structs per
+// wave edge and avoids driver CPU stalls (mobile GPUs flush L2 globally regardless).
+#if defined(ANDROID_ENABLED) || defined(IOS_ENABLED)
+#define USE_BUFFER_BARRIERS 0
+#else
 #define USE_BUFFER_BARRIERS 1
+#endif
 
 namespace GDExtensionDeviceExit {
 class Registry;

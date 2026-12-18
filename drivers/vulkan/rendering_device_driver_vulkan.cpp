@@ -61,8 +61,19 @@
 
 #include "rendering_device_driver_vulkan.h"
 
+#include "core/config/engine.h"
+#include "core/config/project_settings.h"
+#include "core/os/os.h"
+#include "core/templates/fixed_vector.h"
+#include "drivers/vulkan/vulkan_fence_wait.h"
+#include "drivers/vulkan/vulkan_hooks.h"
+
 #ifdef ANDROID_ENABLED
 #include <dlfcn.h>
+static inline uint64_t _android_pipeline_ticks_usec() {
+	OS *os = OS::get_singleton();
+	return os ? os->get_ticks_usec() : 0u;
+}
 static void _android_purge_scudo_now() {
 	using MalloptFn = int (*)(int, int);
 	static MalloptFn s_mallopt = reinterpret_cast<MalloptFn>(dlsym(RTLD_DEFAULT, "mallopt"));
@@ -74,23 +85,25 @@ static void _android_purge_scudo_now() {
 		}
 	}
 }
-static void _android_maybe_purge_vendor_compiler_heap() {
-	static std::atomic<uint32_t> s_compile_counter{ 0 };
-	// Purge Scudo compiler arenas every 4 pipelines on Android (Adreno libllvm-qgl
-	// and Mali cmpbe_v2 both retain hundreds of MB per thread across large compute
-	// pipeline loads if left unpurged).
-	if ((s_compile_counter.fetch_add(1u, std::memory_order_relaxed) & 3u) == 3u) {
-		_android_purge_scudo_now();
+static void _android_maybe_purge_vendor_compiler_heap(uint64_t p_elapsed_usec) {
+	// Purge Scudo compiler arenas every 4 real cold compiles (>= 2000 us) on Android
+	// (Adreno libllvm-qgl and Mali cmpbe_v2 retain hundreds of MB per thread across large
+	// cold pipeline loads if left unpurged). Avoid purging every 4 warm VkPipelineCache hits
+	// (~50-300 us), which burns 1.5-3.5s on warm boot; keep a low-frequency 64-hit safety purge.
+	static std::atomic<uint32_t> s_cold_compile_counter{ 0 };
+	static std::atomic<uint32_t> s_fast_hit_counter{ 0 };
+	constexpr uint64_t kColdCompileThresholdUsec = 2000u;
+	if (p_elapsed_usec >= kColdCompileThresholdUsec) {
+		if ((s_cold_compile_counter.fetch_add(1u, std::memory_order_relaxed) & 3u) == 3u) {
+			_android_purge_scudo_now();
+		}
+	} else {
+		if ((s_fast_hit_counter.fetch_add(1u, std::memory_order_relaxed) & 63u) == 63u) {
+			_android_purge_scudo_now();
+		}
 	}
 }
 #endif
-
-#include "core/config/engine.h"
-#include "core/config/project_settings.h"
-#include "core/os/os.h"
-#include "core/templates/fixed_vector.h"
-#include "drivers/vulkan/vulkan_fence_wait.h"
-#include "drivers/vulkan/vulkan_hooks.h"
 
 #include <thirdparty/misc/smolv.h>
 
@@ -5854,12 +5867,23 @@ void RenderingDeviceDriverVulkan::_prewarm_compute_container_sync(const Ref<Rend
 		VkResult prewarm_err = VK_ERROR_UNKNOWN;
 		if (serialize_pipeline_compiles) {
 			MutexLock vendor_lock(vendor_pipeline_compile_mutex);
+#ifdef ANDROID_ENABLED
+			const uint64_t compile_t0 = _android_pipeline_ticks_usec();
+#endif
 			prewarm_err = vkCreateComputePipelines(vk_device, vk_cache, 1, &cp_ci, VKC::get_allocation_callbacks(VK_OBJECT_TYPE_PIPELINE), &tmp_pipeline);
 #ifdef ANDROID_ENABLED
-			_android_maybe_purge_vendor_compiler_heap();
+			const uint64_t compile_t1 = _android_pipeline_ticks_usec();
+			_android_maybe_purge_vendor_compiler_heap(compile_t1 >= compile_t0 ? (compile_t1 - compile_t0) : 0u);
 #endif
 		} else {
+#ifdef ANDROID_ENABLED
+			const uint64_t compile_t0 = _android_pipeline_ticks_usec();
+#endif
 			prewarm_err = vkCreateComputePipelines(vk_device, vk_cache, 1, &cp_ci, VKC::get_allocation_callbacks(VK_OBJECT_TYPE_PIPELINE), &tmp_pipeline);
+#ifdef ANDROID_ENABLED
+			const uint64_t compile_t1 = _android_pipeline_ticks_usec();
+			_android_maybe_purge_vendor_compiler_heap(compile_t1 >= compile_t0 ? (compile_t1 - compile_t0) : 0u);
+#endif
 		}
 		active_pipeline_compiles.fetch_sub(1u, std::memory_order_acq_rel);
 		if (prewarm_err == VK_SUCCESS && tmp_pipeline != VK_NULL_HANDLE) {
@@ -7976,13 +8000,24 @@ RDD::PipelineID RenderingDeviceDriverVulkan::render_pipeline_create(
 	VkResult err = VK_ERROR_UNKNOWN;
 	if (serialize_pipeline_compiles) {
 		MutexLock vendor_lock(vendor_pipeline_compile_mutex);
-		err = vkCreateGraphicsPipelines(vk_device, pipelines_cache.vk_cache, 1, &pipeline_create_info, VKC::get_allocation_callbacks(VK_OBJECT_TYPE_PIPELINE), &vk_pipeline);
-	} else {
-		err = vkCreateGraphicsPipelines(vk_device, pipelines_cache.vk_cache, 1, &pipeline_create_info, VKC::get_allocation_callbacks(VK_OBJECT_TYPE_PIPELINE), &vk_pipeline);
-	}
 #ifdef ANDROID_ENABLED
-	_android_maybe_purge_vendor_compiler_heap();
+		const uint64_t compile_t0 = _android_pipeline_ticks_usec();
 #endif
+		err = vkCreateGraphicsPipelines(vk_device, pipelines_cache.vk_cache, 1, &pipeline_create_info, VKC::get_allocation_callbacks(VK_OBJECT_TYPE_PIPELINE), &vk_pipeline);
+#ifdef ANDROID_ENABLED
+		const uint64_t compile_t1 = _android_pipeline_ticks_usec();
+		_android_maybe_purge_vendor_compiler_heap(compile_t1 >= compile_t0 ? (compile_t1 - compile_t0) : 0u);
+#endif
+	} else {
+#ifdef ANDROID_ENABLED
+		const uint64_t compile_t0 = _android_pipeline_ticks_usec();
+#endif
+		err = vkCreateGraphicsPipelines(vk_device, pipelines_cache.vk_cache, 1, &pipeline_create_info, VKC::get_allocation_callbacks(VK_OBJECT_TYPE_PIPELINE), &vk_pipeline);
+#ifdef ANDROID_ENABLED
+		const uint64_t compile_t1 = _android_pipeline_ticks_usec();
+		_android_maybe_purge_vendor_compiler_heap(compile_t1 >= compile_t0 ? (compile_t1 - compile_t0) : 0u);
+#endif
+	}
 	active_pipeline_compiles.fetch_sub(1u, std::memory_order_acq_rel);
 
 	// Don't print error for VK_ERROR_UNKNOWN on Adreno 660.
@@ -8560,8 +8595,10 @@ RDD::PipelineID RenderingDeviceDriverVulkan::compute_pipeline_create(ShaderID p_
 	// compiler PSS by thread count (triggering 3+ GB RSS and VK_ERROR_UNKNOWN -13).
 	{
 		MutexLock vendor_lock(vendor_pipeline_compile_mutex);
+		const uint64_t compile_t0 = _android_pipeline_ticks_usec();
 		err = vkCreateComputePipelines(vk_device, pipelines_cache.vk_cache, 1, &pipeline_create_info, VKC::get_allocation_callbacks(VK_OBJECT_TYPE_PIPELINE), &vk_pipeline);
-		_android_maybe_purge_vendor_compiler_heap();
+		const uint64_t compile_t1 = _android_pipeline_ticks_usec();
+		_android_maybe_purge_vendor_compiler_heap(compile_t1 >= compile_t0 ? (compile_t1 - compile_t0) : 0u);
 	}
 #else
 	if (serialize_pipeline_compiles) {

@@ -177,18 +177,6 @@ void main() {
 	// params.section = (half_inv_x, half_inv_y, z_near, z_far);
 	// params.pixel_size = (is_orthogonal, depth_sigma).
 	vec2 half_inv = max(params.section.xy, vec2(1e-6));
-	float z_near = max(params.section.z, 1e-4);
-	float z_far = max(params.section.w, z_near + 1e-3);
-	float z_mul = z_near * z_far;
-	float z_diff = z_far - z_near;
-	bool is_ortho = params.pixel_size.x > 0.5;
-	float inv_sigma_sq16 = 16.0 / max(params.pixel_size.y * params.pixel_size.y, 1e-6);
-
-	float raw_full_d = clamp(textureLod(source_full_depth, uv, 0.0).r, 0.0, 1.0);
-	float lin_full = is_ortho
-			? mix(z_far, z_near, raw_full_d)
-			: z_mul / max(z_near + raw_full_d * z_diff, 1e-6);
-
 	vec2 half_coord = uv / half_inv - vec2(0.5);
 	vec2 base_cell = floor(half_coord);
 	vec2 frac = clamp(half_coord - base_cell, vec2(0.0), vec2(1.0));
@@ -201,6 +189,40 @@ void main() {
 	tap_uv[2] = clamp((base_cell + vec2(0.5, 1.5)) * half_inv, uv_min, uv_max);
 	tap_uv[3] = clamp((base_cell + vec2(1.5, 1.5)) * half_inv, uv_min, uv_max);
 
+	// Fetch the 4 half-res color taps first and discard empty sky/arena pixels before touching
+	// full-res 2K depth, half-res depth, or ROP premul blend (skips 50-75% of 2K pixels on mobile).
+	vec4 c_taps[4];
+	c_taps[0] = clamp(textureLod(source_color, tap_uv[0], 0.0), vec4(0.0), vec4(65504.0));
+	c_taps[1] = clamp(textureLod(source_color, tap_uv[1], 0.0), vec4(0.0), vec4(65504.0));
+	c_taps[2] = clamp(textureLod(source_color, tap_uv[2], 0.0), vec4(0.0), vec4(65504.0));
+	c_taps[3] = clamp(textureLod(source_color, tap_uv[3], 0.0), vec4(0.0), vec4(65504.0));
+	vec4 c_sum = c_taps[0] + c_taps[1] + c_taps[2] + c_taps[3];
+	if (dot(c_sum, vec4(1.0)) <= 1.0e-5) {
+		discard;
+	}
+
+	float z_near = max(params.section.z, 1e-4);
+	float z_far = max(params.section.w, z_near + 1e-3);
+	float z_mul = z_near * z_far;
+	float z_diff = z_far - z_near;
+	bool is_ortho = params.pixel_size.x > 0.5;
+	float inv_sigma_sq16 = 16.0 / max(params.pixel_size.y * params.pixel_size.y, 1e-6);
+
+	float raw_full_d = clamp(textureLod(source_full_depth, uv, 0.0).r, 0.0, 1.0);
+	float lin_full = is_ortho
+			? mix(z_far, z_near, raw_full_d)
+			: z_mul / max(z_near + raw_full_d * z_diff, 1e-6);
+
+	// Single 4-texel textureGather collapses 4 scalar half-depth fetches into 1 texture instruction.
+	// Gather component order: .w=(i0,j0), .z=(i1,j0), .x=(i0,j1), .y=(i1,j1).
+	vec2 gather_uv = clamp((base_cell + vec2(1.0, 1.0)) * half_inv, uv_min, uv_max);
+	vec4 raw_h_gather = clamp(textureGather(source_half_depth, gather_uv, 0), vec4(0.0), vec4(1.0));
+	float raw_h_taps[4];
+	raw_h_taps[0] = raw_h_gather.w;
+	raw_h_taps[1] = raw_h_gather.z;
+	raw_h_taps[2] = raw_h_gather.x;
+	raw_h_taps[3] = raw_h_gather.y;
+
 	float bil_w[4];
 	bil_w[0] = (1.0 - frac.x) * (1.0 - frac.y);
 	bil_w[1] = frac.x * (1.0 - frac.y);
@@ -212,8 +234,8 @@ void main() {
 	vec4 best_col = vec4(0.0);
 	float best_diff = 1e30;
 	for (int k = 0; k < 4; ++k) {
-		vec4 c_k = clamp(textureLod(source_color, tap_uv[k], 0.0), vec4(0.0), vec4(65504.0));
-		float raw_h = clamp(textureLod(source_half_depth, tap_uv[k], 0.0).r, 0.0, 1.0);
+		vec4 c_k = c_taps[k];
+		float raw_h = raw_h_taps[k];
 		float lin_h = is_ortho
 				? mix(z_far, z_near, raw_h)
 				: z_mul / max(z_near + raw_h * z_diff, 1e-6);

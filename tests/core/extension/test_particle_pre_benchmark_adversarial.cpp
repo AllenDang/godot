@@ -446,8 +446,12 @@ void main() {
 
 	Guard::LayoutPlan guard_plan;
 	REQUIRE(Guard::plan_layout(dummy_req, guard_bindings, proof, 4, guard_plan) == OK);
-	const RID guard_uset = rd.uniform_set_create(guard_plan.uniforms, guard.get_shader(guard_plan.initialize_mode), 0);
-	REQUIRE(guard_uset.is_valid());
+	const RID guard_init_uset = rd.uniform_set_create(guard_plan.init_uniforms, guard.get_shader(guard_plan.initialize_mode), 0);
+	const RID guard_val_uset = rd.uniform_set_create(guard_plan.validate_uniforms, guard.get_shader(guard_plan.validate_mode), 0);
+	const RID guard_fin_uset = rd.uniform_set_create(guard_plan.finalize_uniforms, guard.get_shader(guard_plan.finalize_mode), 0);
+	REQUIRE(guard_init_uset.is_valid());
+	REQUIRE(guard_val_uset.is_valid());
+	REQUIRE(guard_fin_uset.is_valid());
 
 	struct WriterPush {
 		float red_chan;
@@ -489,7 +493,7 @@ void main() {
 
 		// Pass 2: Guard compute validates vertices/indices/keys and emits PROTECTED_COMMANDS:
 		RD::ComputeListID cl_guard = rd.compute_list_begin();
-		REQUIRE(guard.record(cl_guard, guard_plan, guard_uset, guard_uset, guard_uset) == OK);
+		REQUIRE(guard.record(cl_guard, guard_plan, guard_init_uset, guard_val_uset, guard_fin_uset) == OK);
 		rd.compute_list_end();
 
 		// Pass 3: Same-frame GPU buffer_copy from INDEX_STAGING -> index_buffer:
@@ -530,7 +534,9 @@ void main() {
 	}
 
 	// Clean child-before-parent disposal:
-	rd.free_rid(guard_uset);
+	rd.free_rid(guard_fin_uset);
+	rd.free_rid(guard_val_uset);
+	rd.free_rid(guard_init_uset);
 	rd.free_rid(raster_uset);
 	rd.free_rid(writer_uset);
 	rd.free_rid(index_array);
@@ -794,13 +800,17 @@ TEST_CASE("[particle_pre_benchmark_adversarial] Cat-2 Degenerate 0/1-particle ri
 
 	Guard::LayoutPlan plan;
 	REQUIRE(Guard::plan_layout(req, bindings, proof, 4, plan) == OK);
-	const RID guard_uset = rd.uniform_set_create(plan.uniforms, guard.get_shader(plan.initialize_mode), 0);
-	REQUIRE(guard_uset.is_valid());
+	const RID guard_init_uset = rd.uniform_set_create(plan.init_uniforms, guard.get_shader(plan.initialize_mode), 0);
+	const RID guard_val_uset = rd.uniform_set_create(plan.validate_uniforms, guard.get_shader(plan.validate_mode), 0);
+	const RID guard_fin_uset = rd.uniform_set_create(plan.finalize_uniforms, guard.get_shader(plan.finalize_mode), 0);
+	REQUIRE(guard_init_uset.is_valid());
+	REQUIRE(guard_val_uset.is_valid());
+	REQUIRE(guard_fin_uset.is_valid());
 
 	// (i) Canonicalized subnormal/NaN ribbon quad passes GPU guard with 0 fault bits:
 	{
 		RD::ComputeListID cl = rd.compute_list_begin();
-		REQUIRE(guard.record(cl, plan, guard_uset, guard_uset, guard_uset) == OK);
+		REQUIRE(guard.record(cl, plan, guard_init_uset, guard_val_uset, guard_fin_uset) == OK);
 		rd.compute_list_end();
 		rd.submit();
 		rd.sync();
@@ -850,7 +860,7 @@ TEST_CASE("[particle_pre_benchmark_adversarial] Cat-2 Degenerate 0/1-particle ri
 
 	REQUIRE(Guard::plan_layout(req, bindings, proof, 4, plan) == OK);
 	RD::ComputeListID cl_zero = rd.compute_list_begin();
-	REQUIRE(guard.record(cl_zero, plan, guard_uset, guard_uset, guard_uset) == OK);
+	REQUIRE(guard.record(cl_zero, plan, guard_init_uset, guard_val_uset, guard_fin_uset) == OK);
 	rd.compute_list_end();
 
 	Vector<Color> sentinel_clear;
@@ -894,7 +904,9 @@ TEST_CASE("[particle_pre_benchmark_adversarial] Cat-2 Degenerate 0/1-particle ri
 	rd.free_rid(fb);
 	rd.free_rid(target_tex);
 	rd.free_rid(empty_draw_shader);
-	rd.free_rid(guard_uset);
+	rd.free_rid(guard_fin_uset);
+	rd.free_rid(guard_val_uset);
+	rd.free_rid(guard_init_uset);
 	rd.free_rid(source_rid);
 	RibbonRD::free_buffers_rd(rd, bufs);
 	REQUIRE(guard.release_pipelines_standalone_rd() == OK);
@@ -1962,9 +1974,9 @@ TEST_CASE("[particle_pre_benchmark_adversarial][WaveGGodot] Cat-6 NATIVE-S02 K03
 				CHECK(plan.finalize_mode == Guard192::FINALIZE_NO_MOTION);
 			}
 
-			const RID init_uset = rd.uniform_set_create(plan.uniforms, guard192.get_shader(plan.initialize_mode), 0);
-			const RID val_uset = rd.uniform_set_create(plan.uniforms, guard192.get_shader(plan.validate_mode), 0);
-			const RID fin_uset = rd.uniform_set_create(plan.uniforms, guard192.get_shader(plan.finalize_mode), 0);
+			const RID init_uset = rd.uniform_set_create(plan.init_uniforms, guard192.get_shader(plan.initialize_mode), 0);
+			const RID val_uset = rd.uniform_set_create(plan.validate_uniforms, guard192.get_shader(plan.validate_mode), 0);
+			const RID fin_uset = rd.uniform_set_create(plan.finalize_uniforms, guard192.get_shader(plan.finalize_mode), 0);
 			REQUIRE(init_uset.is_valid());
 			REQUIRE(val_uset.is_valid());
 			REQUIRE(fin_uset.is_valid());

@@ -316,6 +316,9 @@ private:
 		RID render_target;
 		Ref<DepthSnapshotGeneration> current_snapshot;
 		Ref<DepthSnapshotGeneration> unpopulated_sentinel;
+		// Mobile v24.1: Small per-viewport ring pool (up to 4 generations) so in-flight
+		// compute leases never force per-frame texture alloc/free + persistent-set eviction.
+		LocalVector<Ref<DepthSnapshotGeneration>> reusable_snapshots;
 		float default_slab_thickness_m = 0.50f;
 		float default_silhouette_jump_m = 0.50f;
 		uint64_t last_captured_frame = 0;

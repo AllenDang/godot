@@ -93,7 +93,9 @@ static void rejects_unchanged(const Guard::PushConstant &p_request, const Guard:
 	CHECK(Guard::plan_layout(p_request, p_bindings, p_proof, p_groups, plan) == ERR_INVALID_PARAMETER);
 	CHECK(plan.initialize.capacity == 999);
 	CHECK(plan.finalize.sequence_high == 777);
-	CHECK(plan.uniforms.is_empty());
+	CHECK(plan.init_uniforms.is_empty());
+	CHECK(plan.validate_uniforms.is_empty());
+	CHECK(plan.finalize_uniforms.is_empty());
 	CHECK(plan.validation_chunks.is_empty());
 }
 
@@ -116,7 +118,9 @@ TEST_CASE("[ExternalOutputGuard] bounded chunks cover every capacity lane once b
 	CHECK(plan.finalize.record_count == 0);
 	CHECK(plan.finalize.sequence_low == 0x12345678);
 	CHECK(plan.finalize.sequence_high == 0xabcdef01);
-	CHECK(plan.uniforms.size() == 12);
+	CHECK(plan.init_uniforms.size() == 8);
+	CHECK(plan.validate_uniforms.size() == 4);
+	CHECK(plan.finalize_uniforms.size() == 4);
 	CHECK(plan.initialize_mode == Guard::INIT);
 	CHECK(plan.finalize_mode == Guard::FINALIZE);
 	// A caller cannot silently validate a suffix/subset and then finalize.
@@ -134,11 +138,16 @@ TEST_CASE("[ExternalOutputGuard] zero capacity retains actual source validation 
 	Guard::LayoutPlan plan;
 	REQUIRE(Guard::plan_layout(request, bindings, source_header(), 1, plan) == OK);
 	CHECK(plan.validation_chunks.is_empty());
-	CHECK(plan.uniforms.size() == 10);
+	CHECK(plan.init_uniforms.size() == 8);
+	CHECK(plan.validate_uniforms.is_empty());
+	CHECK(plan.finalize_uniforms.size() == 4);
 	CHECK(plan.initialize_mode == Guard::INIT_EMPTY);
 	CHECK(plan.finalize_mode == Guard::FINALIZE_EMPTY);
-	for (const auto &uniform : plan.uniforms) {
+	for (const auto &uniform : plan.init_uniforms) {
 		CHECK(uniform.binding >= Guard::OUTPUT_META);
+	}
+	for (const auto &uniform : plan.finalize_uniforms) {
+		CHECK(uniform.binding >= Guard::GUARD_SCRATCH);
 	}
 	auto missing_source = bindings;
 	missing_source.buffers[Guard::SOURCE_COUNT] = Guard::BufferBinding();
@@ -248,7 +257,9 @@ TEST_CASE("[ExternalOutputGuard] five source roles retain nonzero offsets and sh
 		}
 		Guard::LayoutPlan plan;
 		REQUIRE(Guard::plan_layout(request_for(capacity), bindings, proof, 8, plan) == OK);
-		CHECK(plan.uniforms.size() == (capacity == 0 ? 10 : 12));
+		CHECK(plan.init_uniforms.size() == 8);
+		CHECK(plan.validate_uniforms.size() == (capacity == 0 ? 0 : 4));
+		CHECK(plan.finalize_uniforms.size() == 4);
 		auto last_word = proof;
 		last_word.source_accessor[0] = 7;
 		for (uint32_t &word : last_word.source_gate_words) {
@@ -331,19 +342,24 @@ TEST_CASE("[ExternalOutputGuard] role 9 INSTANCE_AUX_PARAMS binding 12 plans AUX
 
 	Guard::LayoutPlan plan;
 	REQUIRE(Guard::plan_layout(request, bindings_aux, proof_aux, 8, plan) == OK);
-	CHECK(plan.uniforms.size() == 13);
-	CHECK(plan.uniforms[12].binding == Guard::INSTANCE_AUX_PARAMS);
+	CHECK(plan.init_uniforms.size() == 8);
+	CHECK(plan.validate_uniforms.size() == 5);
+	CHECK(plan.validate_uniforms[4].binding == Guard::INSTANCE_AUX_PARAMS);
+	CHECK(plan.finalize_uniforms.size() == 4);
 	CHECK(plan.initialize_mode == Guard::INIT_AUX);
 	CHECK(plan.validate_mode == Guard::VALIDATE_AUX);
 	CHECK(plan.finalize_mode == Guard::FINALIZE_AUX);
 
-	// No-motion + aux selects *_NO_MOTION_AUX and 12 uniforms (omits binding 1, includes binding 12).
+	// No-motion + aux selects *_NO_MOTION_AUX and 4 validate uniforms (omits binding 1, includes binding 12).
 	auto bindings_no_motion_aux = bindings_aux;
 	bindings_no_motion_aux.buffers[Guard::PREVIOUS_RECORDS] = Guard::BufferBinding();
 	auto proof_no_motion_aux = proof_aux;
 	proof_no_motion_aux.options[0] = 0;
 	REQUIRE(Guard::plan_layout(request, bindings_no_motion_aux, proof_no_motion_aux, 8, plan) == OK);
-	CHECK(plan.uniforms.size() == 12);
+	CHECK(plan.init_uniforms.size() == 8);
+	CHECK(plan.validate_uniforms.size() == 4);
+	CHECK(plan.validate_uniforms[3].binding == Guard::INSTANCE_AUX_PARAMS);
+	CHECK(plan.finalize_uniforms.size() == 4);
 	CHECK(plan.initialize_mode == Guard::INIT_NO_MOTION_AUX);
 	CHECK(plan.validate_mode == Guard::VALIDATE_NO_MOTION_AUX);
 	CHECK(plan.finalize_mode == Guard::FINALIZE_NO_MOTION_AUX);

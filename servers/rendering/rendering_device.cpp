@@ -15483,9 +15483,14 @@ Error RenderingDevice::ensure_ordinary_draw_ready() {
 	if (ready != OK) {
 		return ready;
 	}
+#if !defined(ANDROID_ENABLED)
 	// Flush pending production compute + readback work BEFORE 3D draw/present begins,
 	// so particle compute executes on the GPU in parallel with CPU 3D encoding + VSync wait
 	// and readbacks are already complete when swap_buffers(true) rotates back to this slot.
+	// Disabled on Android Vulkan (Adreno/Mali): splitting compute and 3D render into 2
+	// swap_buffers() / vkQueueSubmit / vkWaitForFences per presented frame collapses Adreno
+	// DVFS clocks (3.3x-5.0x stall). Keeping compute + readback + 3D draw in one submission
+	// lets swap_buffers(true) drain download_buffer_get_data_requests cleanly on ring rotation.
 	if (is_main_instance && render_thread_id == Thread::get_caller_id() &&
 			frames.size() > 1 && !native_disposal_active && !qualification_frame_advance_pending &&
 			!frame_wait_draining && !draw_list.active && !compute_list.active && !raytracing_list.active &&
@@ -15496,6 +15501,7 @@ Error RenderingDevice::ensure_ordinary_draw_ready() {
 		swap_buffers(false);
 		return _ensure_recording_ready();
 	}
+#endif
 	return OK;
 }
 
@@ -17718,9 +17724,17 @@ void RenderingDevice::update_pipeline_cache(bool p_closing, bool p_force_sync_fl
 			must_save = (difference > 0) || (pipeline_cache_dirty_pipelines > 0);
 		} else {
 			float save_interval = GLOBAL_GET("rendering/rendering_device/pipeline_cache/save_chunk_size_mb");
+#if defined(ANDROID_ENABLED)
+			// Mobile v25: Flush Vulkan VkPipelineCache promptly on Android so Adreno/Mali
+			// warm boots always hit native ISA cache even after short sessions or process kills.
+			save_interval = MIN(save_interval, 0.5f);
+			constexpr uint32_t kDirtyFlushCount = 16u;
+#else
+			constexpr uint32_t kDirtyFlushCount = 64u;
+#endif
 			// Avoid thrashing PipelineCacheSave during warm-boot cache hits where cache
-			// size did not grow; still flush fixed-bucket drivers every 64 PSOs or on sync_save.
-			must_save = (difference > 0 && difference / (1024.0f * 1024.0f) >= save_interval) || (pipeline_cache_dirty_pipelines >= 64);
+			// size did not grow; still flush fixed-bucket drivers every kDirtyFlushCount PSOs or on sync_save.
+			must_save = (difference > 0 && difference / (1024.0f * 1024.0f) >= save_interval) || (pipeline_cache_dirty_pipelines >= kDirtyFlushCount);
 		}
 
 		if (must_save) {

@@ -47,9 +47,24 @@ def main():
         raise SystemExit("required component tools missing: " + str(tools))
     with tempfile.TemporaryDirectory(prefix="particle-external-guard-") as directory:
         temp = Path(directory)
-        for mode in ("INIT", "VALIDATE", "FINALIZE", "INIT_EMPTY", "FINALIZE_EMPTY", "INIT_AUX", "VALIDATE_AUX", "FINALIZE_AUX"):
+        for mode in (
+            "INIT",
+            "VALIDATE",
+            "FINALIZE",
+            "INIT_EMPTY",
+            "FINALIZE_EMPTY",
+            "INIT_NO_MOTION",
+            "VALIDATE_NO_MOTION",
+            "FINALIZE_NO_MOTION",
+            "INIT_AUX",
+            "VALIDATE_AUX",
+            "FINALIZE_AUX",
+            "INIT_NO_MOTION_AUX",
+            "VALIDATE_NO_MOTION_AUX",
+            "FINALIZE_NO_MOTION_AUX",
+        ):
             shader = temp / (mode + ".comp")
-            base_mode = mode.removesuffix("_EMPTY").removesuffix("_AUX")
+            base_mode = mode.split("_", 1)[0]
             defines = (
                 "#define EXTERNAL_MAX_SURFACES "
                 + str(surface_limit)
@@ -57,8 +72,10 @@ def main():
                 + base_mode
                 + "\n"
             )
-            if mode.endswith("_EMPTY"):
+            if "_EMPTY" in mode:
                 defines += "#define MODE_EMPTY\n"
+            if "_NO_MOTION" in mode:
+                defines += "#define MOTION_DISABLED\n"
             if mode.endswith("_AUX"):
                 defines += "#define AUX_PARAMS_ENABLED\n"
             shader.write_text(glsl.replace("#version 450", "#version 450\n" + defines))
@@ -70,41 +87,49 @@ def main():
                 assert f"OpMemberDecorate %Params {member} Offset {member * 4}" in assembly
             for member, offset in enumerate((0, 16, 32, 48, 64, 80, 96, 144, 192, 208, 224, 240)):
                 assert f"OpMemberDecorate %GeometryProof {member} Offset {offset}" in assembly, (mode, "GeometryProof member", member, "expected offset", offset)
-            for index, name in enumerate((
-                "current_records",
-                "previous_records",
-                "output_meta",
-                "source_count",
-                "scratch",
-                "status",
-                "commands",
-                "proof",
-                "source_count_validity",
-                "source_attributes_validity",
-                "source_dense_ids_validity",
-                "source_instance_gate",
-            )):
-                if mode.endswith("_EMPTY") and index < 2:
-                    assert f"OpDecorate %{name} Binding {index}" not in assembly, (
-                        "empty guard must not require record descriptors"
-                    )
-                else:
-                    assert f"OpDecorate %{name} Binding {index}" in assembly
-                    assert f"OpDecorate %{name} DescriptorSet 0" in assembly
-            if mode.endswith("_AUX"):
-                assert "OpDecorate %instance_aux_params Binding 12" in assembly
-                assert "OpDecorate %instance_aux_params DescriptorSet 0" in assembly
-                assert "OpMemberDecorate %InstanceAuxParams 0 NonWritable" in assembly
+            all_bindings = (
+                (0, "current_records"),
+                (1, "previous_records"),
+                (2, "output_meta"),
+                (3, "source_count"),
+                (4, "scratch"),
+                (5, "status"),
+                (6, "commands"),
+                (7, "proof"),
+                (8, "source_count_validity"),
+                (9, "source_attributes_validity"),
+                (10, "source_dense_ids_validity"),
+                (11, "source_instance_gate"),
+                (12, "instance_aux_params"),
+            )
+            if base_mode == "INIT":
+                expected_indices = {2, 3, 4, 7, 8, 9, 10, 11}
+            elif base_mode == "FINALIZE":
+                expected_indices = {4, 5, 6, 7}
             else:
-                assert "OpDecorate %instance_aux_params Binding 12" not in assembly
-            for name in ("SourceCount", "SourceCountValidity", "SourceAttributesValidity", "SourceDenseIdsValidity", "SourceInstanceGate"):
-                assert f"OpMemberDecorate %{name} 0 Restrict" not in assembly, "source READ aliases must remain legal"
-                assert f"OpMemberDecorate %{name} 0 NonWritable" in assembly
+                expected_indices = {0, 4, 7}
+                if "_NO_MOTION" not in mode:
+                    expected_indices.add(1)
+                if mode.endswith("_AUX"):
+                    expected_indices.add(12)
+            assert len(expected_indices) <= 8, (mode, "must stay within <= 8 SSBOs")
+            for index, name in all_bindings:
+                if index in expected_indices:
+                    assert f"OpDecorate %{name} Binding {index}" in assembly, (mode, name, index)
+                    assert f"OpDecorate %{name} DescriptorSet 0" in assembly, (mode, name, index)
+                else:
+                    assert f"OpDecorate %{name} Binding {index}" not in assembly, (mode, "unexpected binding", name, index)
+            if base_mode == "VALIDATE" and mode.endswith("_AUX"):
+                assert "OpMemberDecorate %InstanceAuxParams 0 NonWritable" in assembly
+            if base_mode == "INIT":
+                for name in ("SourceCount", "SourceCountValidity", "SourceAttributesValidity", "SourceDenseIdsValidity", "SourceInstanceGate"):
+                    assert f"OpMemberDecorate %{name} 0 Restrict" not in assembly, "source READ aliases must remain legal"
+                    assert f"OpMemberDecorate %{name} 0 NonWritable" in assembly
             assert "ArrayStride 144" in assembly
             if base_mode == "VALIDATE":
                 assert assembly.count("NoContraction") >= 8
             assert "OpExecutionMode %main LocalSize 64 1 1" in assembly
-            print(mode + ": SPIR-V compile/validate/layout PASS")
+            print(f"{mode}: SPIR-V compile/validate/layout PASS ({len(expected_indices)} SSBOs)")
         if args.shader_only:
             print(json.dumps({"gpu_execution": False, "cpu_execution": False, "shader_layout_only": True}))
             return

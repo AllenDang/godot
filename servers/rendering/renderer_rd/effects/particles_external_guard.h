@@ -48,6 +48,7 @@ public:
 		INSTANCE_AUX_PARAMS,
 		BINDING_COUNT,
 	};
+	static constexpr uint32_t MAX_STAGE_STORAGE_BUFFERS = 8u;
 	static constexpr uint32_t GUARD_SCRATCH_WORDS = 32u;
 	static constexpr uint32_t GUARD_SCRATCH_BYTES = GUARD_SCRATCH_WORDS * 4u;
 	static constexpr uint32_t LEGACY_GUARD_SCRATCH_BYTES = 64u;
@@ -106,7 +107,19 @@ public:
 		Vector<PushConstant> validation_chunks;
 		Vector<uint32_t> validation_groups_x;
 		PushConstant finalize;
-		Vector<RD::Uniform> uniforms;
+		Vector<RD::Uniform> init_uniforms;
+		Vector<RD::Uniform> validate_uniforms;
+		Vector<RD::Uniform> finalize_uniforms;
+
+		const Vector<RD::Uniform> &uniforms_for_mode(Mode p_mode) const {
+			if (p_mode == initialize_mode) {
+				return init_uniforms;
+			}
+			if (p_mode == finalize_mode) {
+				return finalize_uniforms;
+			}
+			return validate_uniforms;
+		}
 	};
 
 private:
@@ -158,6 +171,7 @@ static_assert(ParticlesExternalGuard::GUARD_SCRATCH_WORDS == 32u && ParticlesExt
 static_assert(ParticlesExternalGuard::SOURCE_COUNT_VALIDITY == 8 && ParticlesExternalGuard::SOURCE_INSTANCE_GATE == 11);
 static_assert(ParticlesExternalGuard::INSTANCE_AUX_PARAMS == 12);
 static_assert(ParticlesExternalGuard::BINDING_COUNT == 13);
+static_assert(ParticlesExternalGuard::MAX_STAGE_STORAGE_BUFFERS <= 8u);
 static_assert(ParticlesExternalGuard::MODE_COUNT == 14);
 static_assert(sizeof(ParticlesExternalGuard::PushConstant) == 32);
 static_assert(sizeof(ParticlesExternalGuard::GeometryProofHeader) == 240);

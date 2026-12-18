@@ -52,7 +52,7 @@
 // RIBBON_EXACT_SUCCESSOR endpoint-key motion-vector history validity.
 layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
 
-#ifndef MODE_EMPTY
+#ifdef MODE_VALIDATE
 layout(set = 0, binding = 0, std430) restrict readonly buffer CurrentVertices {
 	uint words[];
 }
@@ -76,6 +76,7 @@ layout(set = 0, binding = 3, std430) restrict buffer IndexStaging {
 index_staging;
 #endif
 
+#ifdef MODE_INIT
 layout(set = 0, binding = 4, std430) restrict readonly buffer OutputMetadata {
 	uint words[];
 }
@@ -85,12 +86,14 @@ layout(set = 0, binding = 5, std430) readonly buffer SourceCount {
 	uint words[];
 }
 source_count;
+#endif
 
 layout(set = 0, binding = 6, std430) restrict buffer GuardScratch {
 	uint words[];
 }
 scratch;
 
+#ifdef MODE_FINALIZE
 layout(set = 0, binding = 7, std430) restrict buffer GuardStatus {
 	uint words[];
 }
@@ -100,6 +103,7 @@ layout(set = 0, binding = 8, std430) restrict buffer ProtectedCommands {
 	uint words[];
 }
 commands;
+#endif
 
 struct RibbonSurfaceProof {
 	vec4 current_displacement_min;
@@ -125,6 +129,7 @@ layout(set = 0, binding = 9, std430) restrict readonly buffer GeometryProof {
 }
 proof;
 
+#ifdef MODE_INIT
 layout(set = 0, binding = 10, std430) readonly buffer SourceCountValidity {
 	uint words[];
 }
@@ -144,6 +149,7 @@ layout(set = 0, binding = 13, std430) readonly buffer SourceInstanceGate {
 	uint words[];
 }
 source_instance_gate;
+#endif
 
 layout(push_constant, std430) uniform Params {
 	uint capacity; // max_segments
@@ -257,7 +263,7 @@ uint failure_ordinal(uint seg_ordinal, bool previous) {
 	return seg_ordinal * (2u * stride) + (previous ? stride : 0u);
 }
 
-#ifndef MODE_EMPTY
+#ifdef MODE_VALIDATE
 uint read_vertex_word(uint v_base, uint offset, bool previous) {
 #ifdef MOTION_DISABLED
 	return current_vertices.words[v_base + offset];
@@ -345,25 +351,19 @@ uint validate_vertex(uint v_index, bool previous, uint seg_ordinal, out uint fir
 
 bool valid_surface_span() {
 	return params.surface_count > 0u && params.surface_count <= EXTERNAL_MAX_SURFACES &&
+#ifdef MODE_FINALIZE
 			params.surface_count <= uint(commands.words.length()) / 5u &&
+#endif
 			params.surface_count <= uint(proof.surfaces.length());
 }
 
+#ifdef MODE_INIT
 void initialize_guard() {
 	for (uint i = 0u; i < 16u; i++) {
 		scratch.words[i] = 0u;
 	}
 	scratch.words[9] = 0xffffffffu;
 	scratch.words[11] = params.surface_count;
-	for (uint i = 0u; i < 8u; i++) {
-		status.words[i] = 0u;
-	}
-	status.words[4] = params.sequence_low;
-	status.words[5] = params.sequence_high;
-	status.words[6] = 2u; // Profile 2 = INDEXED_144
-	for (uint i = 0u; i < min(EXTERNAL_MAX_SURFACES * 5u, uint(commands.words.length())); i++) {
-		commands.words[i] = 0u;
-	}
 
 	uint initial_fault = 0u;
 #ifdef MODE_EMPTY
@@ -445,11 +445,17 @@ void initialize_guard() {
 		fault(initial_fault, 0u);
 	}
 }
+#endif
 
 void main() {
-	if (uint(scratch.words.length()) < 16u || uint(status.words.length()) < 8u) {
+	if (uint(scratch.words.length()) < 16u) {
 		return;
 	}
+#ifdef MODE_FINALIZE
+	if (uint(status.words.length()) < 8u) {
+		return;
+	}
+#endif
 #ifdef MODE_INIT
 	if (gl_GlobalInvocationID.x == 0u) {
 		initialize_guard();
@@ -559,6 +565,13 @@ void main() {
 	status.words[1] = bits == 0u ? active_segments : 0u;
 	status.words[2] = 0u;
 	status.words[3] = 0u;
+	status.words[4] = params.sequence_low;
+	status.words[5] = params.sequence_high;
+	status.words[6] = 2u; // Profile 2 = INDEXED_144
+	status.words[7] = 0u;
+	for (uint i = 0u; i < min(EXTERNAL_MAX_SURFACES * 5u, uint(commands.words.length())); i++) {
+		commands.words[i] = 0u;
+	}
 	if (bits == 0u && active_segments != 0u) {
 		for (uint i = 0u; i < params.surface_count; i++) {
 			commands.words[i * 5u + 0u] = active_segments * INDICES_PER_SEGMENT; // indexCount
