@@ -61,10 +61,26 @@ GDExtensionDeviceSessionResultV1 ange_production_wave_destroy_v1(
 	return GDExtensionDeviceExit::Registry::get_singleton().production_wave_destroy_v1(p_wave);
 }
 
+GDExtensionDeviceSessionResultV1 ange_production_wave_run_aux_v1(
+		GDExtensionProductionAttachmentRefV1 p_attachment,
+		AngeProductionWaveAuxCallbackV1 p_callback,
+		void *p_userdata) {
+	AngeProductionWaveExecuteInputV1 in{};
+	in.abi = { ANGE_PRODUCTION_WAVE_ABI_VERSION_V1, uint32_t(sizeof(AngeProductionWaveExecuteInputV1)), 0 };
+	in.wave.registry_instance = p_attachment.registry_instance;
+	in.wave.wave_serial = p_attachment.handle_serial;
+	in.flags = ANGE_WAVE_EXEC_INTERNAL_RUN_AUX_V1;
+	in.param_slab = reinterpret_cast<const void *>(p_callback);
+	in.set_overrides = reinterpret_cast<const AngeProductionWaveDynamicSetOverrideV1 *>(p_userdata);
+	AngeProductionWaveExecuteResultV1 out{};
+	return GDExtensionDeviceExit::Registry::get_singleton().production_wave_execute_v1(&in, &out);
+}
+
 static_assert(std::is_same_v<decltype(&::ange_production_wave_compile_v1), AngeProductionWaveCompileFnV1>);
 static_assert(std::is_same_v<decltype(&::ange_production_wave_execute_v1), AngeProductionWaveExecuteFnV1>);
 static_assert(std::is_same_v<decltype(&::ange_production_wave_poll_status_v1), AngeProductionWavePollStatusFnV1>);
 static_assert(std::is_same_v<decltype(&::ange_production_wave_destroy_v1), AngeProductionWaveDestroyFnV1>);
+static_assert(std::is_same_v<decltype(&::ange_production_wave_run_aux_v1), AngeProductionWaveRunAuxFnV1>);
 
 namespace GDExtensionDeviceExit {
 namespace {
@@ -915,5 +931,6 @@ void register_production_interfaces() {
 	GDExtension::register_interface_function("ange_production_wave_execute_v1", reinterpret_cast<GDExtensionInterfaceFunctionPtr>(&::ange_production_wave_execute_v1));
 	GDExtension::register_interface_function("ange_production_wave_poll_status_v1", reinterpret_cast<GDExtensionInterfaceFunctionPtr>(&::ange_production_wave_poll_status_v1));
 	GDExtension::register_interface_function("ange_production_wave_destroy_v1", reinterpret_cast<GDExtensionInterfaceFunctionPtr>(&::ange_production_wave_destroy_v1));
+	GDExtension::register_interface_function("ange_production_wave_run_aux_v1", reinterpret_cast<GDExtensionInterfaceFunctionPtr>(&::ange_production_wave_run_aux_v1));
 }
 } // namespace GDExtensionDeviceExit

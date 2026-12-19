@@ -313,6 +313,15 @@ using AngeProductionWavePollStatusFnV1 = GDExtensionDeviceSessionResultV1 (*)(
 using AngeProductionWaveDestroyFnV1 = GDExtensionDeviceSessionResultV1 (*)(
 		AngeProductionWaveHandleV1 p_wave);
 
+using AngeProductionWaveAuxCallbackV1 = void (*)(void *p_userdata);
+
+constexpr uint32_t ANGE_WAVE_EXEC_INTERNAL_RUN_AUX_V1 = 1u << 31;
+
+using AngeProductionWaveRunAuxFnV1 = GDExtensionDeviceSessionResultV1 (*)(
+		GDExtensionProductionAttachmentRefV1 p_attachment,
+		AngeProductionWaveAuxCallbackV1 p_callback,
+		void *p_userdata);
+
 GDExtensionDeviceSessionResultV1 ange_production_wave_compile_v1(
 		const AngeProductionWaveCompileInputV1 *p_input,
 		AngeProductionWaveCompileResultV1 *r_result);
@@ -327,3 +336,8 @@ GDExtensionDeviceSessionResultV1 ange_production_wave_poll_status_v1(
 
 GDExtensionDeviceSessionResultV1 ange_production_wave_destroy_v1(
 		AngeProductionWaveHandleV1 p_wave);
+
+GDExtensionDeviceSessionResultV1 ange_production_wave_run_aux_v1(
+		GDExtensionProductionAttachmentRefV1 p_attachment,
+		AngeProductionWaveAuxCallbackV1 p_callback,
+		void *p_userdata);

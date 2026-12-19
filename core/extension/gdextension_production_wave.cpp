@@ -1856,6 +1856,55 @@ GDExtensionDeviceSessionResultV1 Registry::production_wave_execute_v1(
 		r_result->status = wave_result(ERR_INVALID_PARAMETER, 2u);
 		return r_result->status;
 	}
+	if ((p_input->flags & ANGE_WAVE_EXEC_INTERNAL_RUN_AUX_V1) != 0u) {
+		const auto callback = reinterpret_cast<AngeProductionWaveAuxCallbackV1>(const_cast<void *>(p_input->param_slab));
+		void *userdata = const_cast<void *>(static_cast<const void *>(p_input->set_overrides));
+		if (!callback) {
+			r_result->status = wave_result(ERR_INVALID_PARAMETER, 2u);
+			return r_result->status;
+		}
+		GDExtensionProductionAttachmentRefV1 att_ref{};
+		att_ref.registry_instance = p_input->wave.registry_instance;
+		att_ref.handle_serial = p_input->wave.wave_serial;
+		Lock lock(*this);
+		ProductionAttachment *attachment = nullptr;
+		RenderingDevice *rd = nullptr;
+		Error err = production_attachment_locked(att_ref, true, attachment, rd);
+		if (err != OK || !attachment || !rd) {
+			r_result->status = wave_result(err == OK ? ERR_INVALID_DATA : err, 16u);
+			return r_result->status;
+		}
+		if (rd->render_thread_id != Thread::get_caller_id() ||
+				production_attachment_is_closing_locked(*attachment, rd) || !rd->driver || rd->frames.is_empty() ||
+				rd->production_finalization_started.load(std::memory_order_acquire) ||
+				rd->_recording_fatal_error() != OK ||
+				rd->frame_wait_native_code_valid.load(std::memory_order_acquire) ||
+				rd->frame_wait_draining.load(std::memory_order_acquire) ||
+				rd->production_recording_request != nullptr) {
+			r_result->status = wave_result(ERR_UNAVAILABLE, 16u);
+			return r_result->status;
+		}
+		RenderingDevice *target_rd = rd;
+		unlock_mutex_for_call();
+		struct AuxPreAppendScope {
+			RenderingDevice &rd_ref;
+			bool previous = false;
+			explicit AuxPreAppendScope(RenderingDevice &p_rd) :
+					rd_ref(p_rd), previous(p_rd.production_output_fast_refresh.aux_pre_append_active) {
+				rd_ref.production_output_fast_refresh.aux_pre_append_active = true;
+			}
+			~AuxPreAppendScope() {
+				rd_ref.production_output_fast_refresh.aux_pre_append_active = previous;
+			}
+		};
+		{
+			AuxPreAppendScope aux_scope(*target_rd);
+			callback(userdata);
+		}
+		relock_mutex_after_call();
+		r_result->status = wave_result(OK);
+		return r_result->status;
+	}
 	if (p_input->wave.registry_instance != instance || p_input->wave.wave_serial == 0ull) {
 		r_result->status = wave_result(ERR_DOES_NOT_EXIST, 16u);
 		return r_result->status;
