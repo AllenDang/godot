@@ -205,15 +205,17 @@ struct ParticleLightRecord64 {
 	}
 
 	static bool is_valid_record(const ParticleLightRecord64 &p_rec) {
+		const float max_color = MAX(p_rec.color_hdr[0], MAX(p_rec.color_hdr[1], p_rec.color_hdr[2]));
 		if (!Math::is_finite(p_rec.position_world[0]) || !Math::is_finite(p_rec.position_world[1]) || !Math::is_finite(p_rec.position_world[2]) ||
-				!Math::is_finite(p_rec.radius) || !(p_rec.radius > 0.0f) ||
+				!Math::is_finite(p_rec.radius) || !(p_rec.radius > 1e-4f) ||
 				!Math::is_finite(p_rec.color_hdr[0]) || p_rec.color_hdr[0] < 0.0f ||
 				!Math::is_finite(p_rec.color_hdr[1]) || p_rec.color_hdr[1] < 0.0f ||
 				!Math::is_finite(p_rec.color_hdr[2]) || p_rec.color_hdr[2] < 0.0f ||
-				(p_rec.color_hdr[0] <= 0.0f && p_rec.color_hdr[1] <= 0.0f && p_rec.color_hdr[2] <= 0.0f) ||
+				!(max_color > 1e-5f) ||
 				!Math::is_finite(p_rec.attenuation_exp) || p_rec.attenuation_exp < 0.0f ||
 				!Math::is_finite(p_rec.specular_scale) || p_rec.specular_scale < 0.0f ||
-				!Math::is_finite(p_rec.diffuse_scale) || p_rec.diffuse_scale < 0.0f ||
+				!Math::is_finite(p_rec.diffuse_scale) || !(p_rec.diffuse_scale > 1e-5f) ||
+				!(max_color * p_rec.diffuse_scale > 1e-5f) ||
 				!Math::is_finite(p_rec.volumetric_scattering) || p_rec.volumetric_scattering < 0.0f) {
 			return false;
 		}

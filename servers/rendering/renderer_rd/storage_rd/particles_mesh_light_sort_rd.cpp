@@ -1104,15 +1104,17 @@ void main() {
 				? (outer_q16 > 0u && outer_q16 <= 32768u && inner_q16 < outer_q16)
 				: (outer_q16 == 0u && inner_q16 == 0u && spot_dir_oct == 0u);
 
+		float max_color = max(cr, max(cg, cb));
 		if (finite_pos &&
-				is_finite_u32(w[3]) && radius > 0.0 &&
+				is_finite_u32(w[3]) && radius > 1e-4 &&
 				is_finite_u32(w[4]) && cr >= 0.0 &&
 				is_finite_u32(w[5]) && cg >= 0.0 &&
 				is_finite_u32(w[6]) && cb >= 0.0 &&
-				(cr > 0.0 || cg > 0.0 || cb > 0.0) &&
+				max_color > 1e-5 &&
 				is_finite_u32(w[7]) && atten >= 0.0 &&
 				is_finite_u32(w[12]) && spec_s >= 0.0 &&
-				is_finite_u32(w[13]) && diff_s >= 0.0 &&
+				is_finite_u32(w[13]) && diff_s > 1e-5 &&
+				(max_color * diff_s) > 1e-5 &&
 				is_finite_u32(w[14]) && fog_s >= 0.0 &&
 				(flags_lo & ~7u) == 0u && (flags_lo & 1u) != 0u &&
 				kind_ok &&

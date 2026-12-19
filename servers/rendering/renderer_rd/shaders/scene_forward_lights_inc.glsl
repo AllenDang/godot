@@ -461,7 +461,20 @@ half get_omni_attenuation(float distance, float inv_range, float decay) {
 	nd *= nd; // nd^4
 	nd = max(1.0 - nd, 0.0);
 	nd *= nd; // nd^2
-	return half(nd * pow(max(distance, 0.0001), -decay));
+	if (nd <= 0.0) {
+		return half(0.0);
+	}
+	float d = max(distance, 0.0001);
+	float atten;
+	if (abs(decay - 2.0) < 0.001) {
+		float inv_d = 1.0 / d;
+		atten = inv_d * inv_d;
+	} else if (abs(decay - 1.0) < 0.001) {
+		atten = 1.0 / d;
+	} else {
+		atten = pow(d, -decay);
+	}
+	return half(nd * atten);
 }
 
 void light_process_omni(uint idx, vec3 vertex, hvec3 eye_vec, hvec3 normal, vec3 vertex_ddx, vec3 vertex_ddy, hvec3 f0, half roughness, half metallic, float taa_frame_count, hvec3 albedo, inout half alpha, vec2 screen_uv, hvec3 energy_compensation,
@@ -815,7 +828,16 @@ void light_process_spot(uint idx, vec3 vertex, hvec3 eye_vec, hvec3 normal, vec3
 
 	// This conversion to a highp float is crucial to prevent light leaking due to precision errors.
 	float spot_rim = max(1e-4, (1.0 - scos) / (1.0 - cone_angle));
-	spot_attenuation *= half(1.0 - pow(spot_rim, spot_lights.data[idx].cone_attenuation));
+	float cone_atten = spot_lights.data[idx].cone_attenuation;
+	float spot_rim_pow;
+	if (abs(cone_atten - 1.0) < 0.001) {
+		spot_rim_pow = spot_rim;
+	} else if (abs(cone_atten - 2.0) < 0.001) {
+		spot_rim_pow = spot_rim * spot_rim;
+	} else {
+		spot_rim_pow = pow(spot_rim, cone_atten);
+	}
+	spot_attenuation *= half(1.0 - spot_rim_pow);
 	if (spot_attenuation <= HALF_FLT_MIN) {
 		return;
 	}

@@ -44,7 +44,20 @@ half get_omni_attenuation(float distance, float inv_range, float decay) {
 	nd *= nd; // nd^4
 	nd = max(1.0 - nd, 0.0);
 	nd *= nd; // nd^2
-	return half(nd * pow(max(distance, 0.0001), -decay));
+	if (nd <= 0.0) {
+		return half(0.0);
+	}
+	float d = max(distance, 0.0001);
+	float atten;
+	if (abs(decay - 2.0) < 0.001) {
+		float inv_d = 1.0 / d;
+		atten = inv_d * inv_d;
+	} else if (abs(decay - 1.0) < 0.001) {
+		atten = 1.0 / d;
+	} else {
+		atten = pow(d, -decay);
+	}
+	return half(nd * atten);
 }
 
 void light_process_omni_vertex(uint idx, vec3 vertex, hvec3 eye_vec, hvec3 normal, half roughness,

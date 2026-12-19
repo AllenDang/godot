@@ -147,13 +147,14 @@ void main() {
 
 		bool subuv_ok = ((flags & 2u) == 0u) || (subrect.z > 0.0 && subrect.w > 0.0);
 
+		float max_rgb = max(col.r, max(col.g, col.b));
 		if (finite_all &&
 				albedo_mix >= 0.0 && albedo_mix <= 1.0 &&
 				dot(q, q) > 1e-12 &&
-				sz.x > 0.0 && sz.y > 0.0 && sz.z > 0.0 &&
+				sz.x > 1e-4 && sz.y > 1e-4 && sz.z > 1e-4 &&
 				emission_energy >= 0.0 &&
 				col.r >= 0.0 && col.g >= 0.0 && col.b >= 0.0 && col.a >= 0.0 &&
-				(col.a > 0.0 || emission_energy > 0.0) &&
+				(col.a > 1e-4 || (emission_energy > 1e-4 && max_rgb > 1e-4)) &&
 				upper_fade >= 1e-5 && lower_fade >= 1e-5 &&
 				normal_fade >= 0.0 && normal_fade <= 1.0 &&
 				fade_begin >= 0.0 && fade_length >= 0.0 &&
@@ -745,14 +746,15 @@ Error ParticlesDecalBridgeRD::compact_particle_decals_deterministic(
 				!Math::is_finite(c.orientation_quat[0]) || !Math::is_finite(c.orientation_quat[1]) ||
 				!Math::is_finite(c.orientation_quat[2]) || !Math::is_finite(c.orientation_quat[3]) ||
 				!Math::is_finite(q_len2) || q_len2 <= 1e-12f ||
-				!Math::is_finite(c.size_world[0]) || c.size_world[0] <= 0.0f ||
-				!Math::is_finite(c.size_world[1]) || c.size_world[1] <= 0.0f ||
-				!Math::is_finite(c.size_world[2]) || c.size_world[2] <= 0.0f ||
+				!Math::is_finite(c.size_world[0]) || c.size_world[0] <= 1e-4f ||
+				!Math::is_finite(c.size_world[1]) || c.size_world[1] <= 1e-4f ||
+				!Math::is_finite(c.size_world[2]) || c.size_world[2] <= 1e-4f ||
 				!Math::is_finite(c.emission_energy) || c.emission_energy < 0.0f ||
 				!Math::is_finite(c.color_rgba[0]) || c.color_rgba[0] < 0.0f ||
 				!Math::is_finite(c.color_rgba[1]) || c.color_rgba[1] < 0.0f ||
 				!Math::is_finite(c.color_rgba[2]) || c.color_rgba[2] < 0.0f ||
 				!Math::is_finite(c.color_rgba[3]) || c.color_rgba[3] < 0.0f ||
+				!(c.color_rgba[3] > 1e-4f || (c.emission_energy > 1e-4f && MAX(c.color_rgba[0], MAX(c.color_rgba[1], c.color_rgba[2])) > 1e-4f)) ||
 				!Math::is_finite(c.upper_fade) || c.upper_fade < 1e-5f ||
 				!Math::is_finite(c.lower_fade) || c.lower_fade < 1e-5f ||
 				!Math::is_finite(c.normal_fade) || c.normal_fade < 0.0f || c.normal_fade > 1.0f ||

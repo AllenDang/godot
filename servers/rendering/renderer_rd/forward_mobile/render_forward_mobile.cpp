@@ -1451,15 +1451,53 @@ void RenderForwardMobile::_render_scene(RenderDataRD *p_render_data, const Color
 			case RSE::ENV_BG_COLOR: {
 				clear_color = bg_mode == RSE::ENV_BG_CLEAR_COLOR ? p_default_bg_color : environment_get_bg_color(p_render_data->environment);
 
-				if (!p_render_data->transparent_bg && (environment_get_fog_enabled(p_render_data->environment) || RendererEnvironmentStorage::get_singleton()->environment_get_height_fog_data(p_render_data->environment).control[3] > 0.0f)) {
-					draw_sky_fog_only = true;
-					RendererRD::MaterialStorage::get_singleton()->material_set_param(sky.sky_scene_state.fog_material, "clear_color", Variant(clear_color));
+				const Color linear_clear_color = clear_color.srgb_to_linear();
+				const Color scaled_clear_color(
+						linear_clear_color.r * bg_energy_multiplier,
+						linear_clear_color.g * bg_energy_multiplier,
+						linear_clear_color.b * bg_energy_multiplier,
+						clear_color.a);
+
+				const RendererEnvironmentStorage::HeightFogData height_fog = RendererEnvironmentStorage::get_singleton()->environment_get_height_fog_data(p_render_data->environment);
+				const bool fog_enabled = environment_get_fog_enabled(p_render_data->environment);
+				const bool has_height_fog = height_fog.control[3] > 0.0f || height_fog.options[2] > 0.0f;
+				const bool has_volumetric_fog = environment_get_volumetric_fog_enabled(p_render_data->environment);
+
+				if (!p_render_data->transparent_bg && (fog_enabled || height_fog.control[3] > 0.0f)) {
+					bool skip_redundant_sky_fog = false;
+					if (rb_data.is_valid() && !is_reflection_probe && !has_height_fog && !has_volumetric_fog && fog_enabled &&
+							environment_get_fog_mode(p_render_data->environment) == RSE::ENV_FOG_MODE_EXPONENTIAL) {
+						const float fog_sky_affect = environment_get_fog_sky_affect(p_render_data->environment);
+						const float fog_aerial_perspective = environment_get_fog_aerial_perspective(p_render_data->environment);
+						const float fog_sun_scatter = environment_get_fog_sun_scatter(p_render_data->environment);
+						const bool no_sun_scatter = fog_sun_scatter <= 0.001f || p_render_data->directional_light_count == 0;
+						const bool no_aerial = fog_aerial_perspective <= 1e-4f;
+
+						if (fog_sky_affect <= 1e-4f) {
+							skip_redundant_sky_fog = true;
+						} else if (no_sun_scatter && no_aerial && Math::abs(fog_sky_affect - 1.0f) < 1e-4f) {
+							const Color fog_linear = environment_get_fog_light_color(p_render_data->environment).srgb_to_linear();
+							const float fog_energy = environment_get_fog_light_energy(p_render_data->environment);
+							const Color effective_fog(
+									fog_linear.r * fog_energy,
+									fog_linear.g * fog_energy,
+									fog_linear.b * fog_energy,
+									1.0f);
+							if (Math::abs(effective_fog.r - scaled_clear_color.r) <= 1e-3f &&
+									Math::abs(effective_fog.g - scaled_clear_color.g) <= 1e-3f &&
+									Math::abs(effective_fog.b - scaled_clear_color.b) <= 1e-3f) {
+								skip_redundant_sky_fog = true;
+							}
+						}
+					}
+
+					if (!skip_redundant_sky_fog) {
+						draw_sky_fog_only = true;
+						RendererRD::MaterialStorage::get_singleton()->material_set_param(sky.sky_scene_state.fog_material, "clear_color", Variant(clear_color));
+					}
 				}
 
-				clear_color = clear_color.srgb_to_linear();
-				clear_color.r *= bg_energy_multiplier;
-				clear_color.g *= bg_energy_multiplier;
-				clear_color.b *= bg_energy_multiplier;
+				clear_color = scaled_clear_color;
 			} break;
 			case RSE::ENV_BG_SKY: {
 				draw_sky = !p_render_data->transparent_bg;
@@ -2134,9 +2172,10 @@ void RenderForwardMobile::_render_scene(RenderDataRD *p_render_data, const Color
 							// Mobile TBDR (Adreno GMEM / Mali Tile / Apple Tile): with W32-3 fused half-res
 							// bilateral composite eliminating standalone color_only_fb passes between
 							// [Half, Full] runs and copy_depth_to_fb executing once per frame (unless an
-							// intervening full-res run writes depth), allow 2 half-res runs so interleaved
-							// heavy volumetric smoke emitters are not demoted back to full-res 2K.
-							constexpr uint32_t kMaxHalfResPasses = 2u;
+							// intervening full-res run writes depth), allow 4 half-res runs (reusing the
+							// single half-res target per pass) so multi-emitter combat scenes do not demote
+							// 3rd/4th interleaved volumetric smoke/fireball runs back to full-res.
+							constexpr uint32_t kMaxHalfResPasses = 4u;
 #else
 							constexpr uint32_t kMaxHalfResPasses = 3u;
 #endif
