@@ -1641,7 +1641,18 @@ GDExtensionDeviceSessionResultV1 Registry::production_wave_compile_v1(
 			const RenderingDevice::ComputePipeline *pipe = unit_rs.pipeline;
 
 			if (prev_level != UINT32_MAX && pd.level != prev_level) {
-				bank.compute_list.emit_memory_barrier();
+				bool next_level_has_indirect = false;
+				for (uint32_t m = k; m < bank_disps.size() && bank_disps[m].level == pd.level; ++m) {
+					if ((p_input->dispatches[bank_disps[m].orig_index].flags & ANGE_WAVE_DISPATCH_INDIRECT_V1) != 0u) {
+						next_level_has_indirect = true;
+						break;
+					}
+				}
+				if (next_level_has_indirect) {
+					bank.compute_list.emit_memory_barrier();
+				} else {
+					bank.compute_list.emit_memory_barrier_compute_only();
+				}
 				++bank.barrier_count;
 			}
 			prev_level = pd.level;

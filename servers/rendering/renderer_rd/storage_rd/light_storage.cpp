@@ -2103,6 +2103,7 @@ bool LightStorage::reflection_probe_instance_begin_render(RID p_instance, RID p_
 			tf.width = atlas->size;
 			tf.height = atlas->size;
 			tf.usage_bits = get_reflection_probe_depth_usage_bits();
+			tf.is_discardable = true;
 			atlas->depth_buffer = RD::get_singleton()->texture_create(tf, RD::TextureView());
 		}
 		atlas->reflections.resize(atlas->count);
@@ -2391,7 +2392,14 @@ RD::DataFormat LightStorage::get_reflection_probe_depth_format() {
 }
 
 uint32_t LightStorage::get_reflection_probe_depth_usage_bits() {
-	return RD::TEXTURE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT | RD::TEXTURE_USAGE_SAMPLING_BIT;
+	uint32_t usage_bits = RD::TEXTURE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT;
+#if defined(ANDROID_ENABLED)
+	RendererSceneRenderRD *scene_render = RendererSceneRenderRD::get_singleton();
+	if (scene_render != nullptr && !scene_render->_render_buffers_can_be_storage()) {
+		usage_bits |= RD::TEXTURE_USAGE_TRANSIENT_BIT;
+	}
+#endif
+	return usage_bits;
 }
 
 /* LIGHTMAP API */

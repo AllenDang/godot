@@ -494,7 +494,17 @@ MetalBuffer MetalHeapAllocator::new_buffer(NS::UInteger p_length, MTL::ResourceO
 
 	MetalBuffer result;
 	MTL::Heap *heap = nullptr;
-	if (sa.size > _preferred_block_size(pool_index) / 2) {
+	uint64_t dedicated_threshold = _preferred_block_size(pool_index) / 2;
+#if defined(IOS_ENABLED)
+	if (pool_index == POOL_PRIVATE && device != nullptr && device->recommendedMaxWorkingSetSize() <= (3ull << 30)) {
+		// W40-M1: On 4 GB iOS devices, route >= 512 KiB GPU-private buffers to exact-sized
+		// dedicated single-resource placement heaps instead of 4 MiB shared blocks so
+		// freeing ephemeral / [FROZEN_ALIAS] buffers returns 100% of backing pages
+		// immediately while preserving Metal 3 useHeaps() residency.
+		dedicated_threshold = MIN(dedicated_threshold, 512ull * 1024 - 1ull);
+	}
+#endif
+	if (sa.size > dedicated_threshold) {
 		if (!_dedicated_allocate(pool_index, sa.size, result.allocation, heap)) {
 			return result;
 		}

@@ -652,6 +652,7 @@ private:
 	HashSet<uint64_t> prewarmed_container_hashes;
 	LocalVector<WorkerThreadPool::TaskID> prewarm_tasks;
 	std::atomic<bool> prewarm_tearing_down{ false };
+	std::atomic<uint64_t> prewarm_dirty_pipelines{ 0 };
 	static void _prewarm_compute_task(void *p_userdata);
 	void _prewarm_compute_container_sync(const Ref<RenderingShaderContainer> &p_shader_container);
 	void _join_prewarm_tasks();
@@ -820,6 +821,7 @@ public:
 	virtual size_t pipeline_cache_query_size() override final;
 	virtual Vector<uint8_t> pipeline_cache_serialize() override final;
 	virtual bool pipeline_cache_has_active_compiles() const override final { return active_pipeline_compiles.load(std::memory_order_acquire) > 0; }
+	virtual uint64_t pipeline_cache_take_dirty_count() override final { return prewarm_dirty_pipelines.exchange(0u, std::memory_order_acq_rel); }
 
 	/*******************/
 	/**** RENDERING ****/
@@ -896,6 +898,7 @@ public:
 	virtual void command_compute_dispatch(CommandBufferID p_cmd_buffer, uint32_t p_x_groups, uint32_t p_y_groups, uint32_t p_z_groups) override final;
 	virtual void command_compute_dispatch_indirect(CommandBufferID p_cmd_buffer, BufferID p_indirect_buffer, uint64_t p_offset) override final;
 	virtual void command_compute_memory_barrier(CommandBufferID p_cmd_buffer) override final;
+	virtual void command_compute_memory_barrier_compute_only(CommandBufferID p_cmd_buffer) override final;
 
 	// ----- PIPELINE -----
 

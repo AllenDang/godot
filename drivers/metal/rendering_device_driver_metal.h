@@ -544,7 +544,21 @@ protected:
 	 * there are no more references to the MDLibrary associated with the cache entry.
 	 */
 	static constexpr uint32_t MAX_PREWARMED_COMPUTE_LIBRARIES = 1024u;
+	static constexpr uint32_t MAX_PREWARMED_COMPUTE_LIBRARIES_4GB_IOS = 64u;
 	static constexpr uint32_t PREWARMED_COMPUTE_IDLE_FRAMES = 60u;
+	static constexpr uint32_t PREWARMED_COMPUTE_IDLE_FRAMES_4GB_IOS = 4u;
+	static constexpr uint32_t MAX_PREWARM_EVICTS_PER_FRAME = 4u;
+	static constexpr uint32_t MAX_PREWARM_EVICTS_PER_FRAME_4GB_IOS = 32u;
+	bool tight_4gb_ios = false;
+	_FORCE_INLINE_ uint32_t _max_prewarmed_compute_libraries() const {
+		return tight_4gb_ios ? MAX_PREWARMED_COMPUTE_LIBRARIES_4GB_IOS : MAX_PREWARMED_COMPUTE_LIBRARIES;
+	}
+	_FORCE_INLINE_ uint32_t _prewarmed_compute_idle_frames() const {
+		return tight_4gb_ios ? PREWARMED_COMPUTE_IDLE_FRAMES_4GB_IOS : PREWARMED_COMPUTE_IDLE_FRAMES;
+	}
+	_FORCE_INLINE_ uint32_t _max_prewarm_evicts_per_frame() const {
+		return tight_4gb_ios ? MAX_PREWARM_EVICTS_PER_FRAME_4GB_IOS : MAX_PREWARM_EVICTS_PER_FRAME;
+	}
 	HashMap<SHA256Digest, ShaderCacheEntry *> _shader_cache;
 	HashMap<SHA256Digest, std::shared_ptr<MDLibrary>> _prewarmed_libraries;
 	LocalVector<SHA256Digest> _prewarmed_order;

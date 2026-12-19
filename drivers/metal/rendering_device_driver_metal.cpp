@@ -2049,7 +2049,8 @@ Error RenderingDeviceDriverMetal::shader_prewarm_container_async(const Ref<Rende
 				_shader_cache[library_key] = cd;
 				_prewarmed_libraries[library_key] = library;
 				_prewarmed_order.push_back(library_key);
-				while (_prewarmed_libraries.size() > MAX_PREWARMED_COMPUTE_LIBRARIES && !_prewarmed_order.is_empty()) {
+				const uint32_t max_prewarmed = _max_prewarmed_compute_libraries();
+				while (_prewarmed_libraries.size() > max_prewarmed && !_prewarmed_order.is_empty()) {
 					SHA256Digest oldest = _prewarmed_order[0];
 					_prewarmed_order.remove_at(0);
 					if (std::shared_ptr<MDLibrary> *ep = _prewarmed_libraries.getptr(oldest); ep != nullptr) {
@@ -5878,13 +5879,15 @@ bool RenderingDeviceDriverMetal::_sweep_warm_lazy_libraries(uint32_t p_frames_dr
 			}
 		}
 	}
+	const uint32_t prewarm_idle_frames = _prewarmed_compute_idle_frames();
 	if (!p_force_all) {
 		MutexLock lock(_shader_cache_lock);
 		if (!_prewarmed_libraries.is_empty()) {
 			uint32_t evicted_prewarm = 0;
-			constexpr uint32_t MAX_PREWARM_EVICTS_PER_FRAME = 4u;
+			const uint32_t max_prewarm_evicts = _max_prewarm_evicts_per_frame();
+			LocalVector<SHA256Digest> prewarm_keys_to_erase;
 			for (KeyValue<SHA256Digest, std::shared_ptr<MDLibrary>> &kv : _prewarmed_libraries) {
-				if (evicted_prewarm >= MAX_PREWARM_EVICTS_PER_FRAME) {
+				if (evicted_prewarm >= max_prewarm_evicts) {
 					break;
 				}
 				const std::shared_ptr<MDLibrary> &lib = kv.value;
@@ -5892,10 +5895,32 @@ bool RenderingDeviceDriverMetal::_sweep_warm_lazy_libraries(uint32_t p_frames_dr
 					continue;
 				}
 				const uint32_t used_frame = lib->get_last_used_frame();
-				if (p_frames_drawn >= used_frame && (p_frames_drawn - used_frame) >= PREWARMED_COMPUTE_IDLE_FRAMES &&
+				if (p_frames_drawn >= used_frame && (p_frames_drawn - used_frame) >= prewarm_idle_frames &&
 						lib->retire_ready_nonblocking()) {
 					to_evict.push_back({ lib, false, true });
+					prewarm_keys_to_erase.push_back(kv.key);
 					++evicted_prewarm;
+				}
+			}
+			// Erase evicted prewarm entries cleanly while to_evict keeps a strong reference
+			// alive until outside _shader_cache_lock (~MDLibrary calls shader_cache_free_entry).
+			for (const SHA256Digest &erase_key : prewarm_keys_to_erase) {
+				_prewarmed_libraries.erase(erase_key);
+			}
+			if (!prewarm_keys_to_erase.is_empty()) {
+				for (uint32_t i = 0; i < _prewarmed_order.size();) {
+					bool erased = false;
+					for (const SHA256Digest &erase_key : prewarm_keys_to_erase) {
+						if (memcmp(_prewarmed_order[i].data, erase_key.data, sizeof(erase_key.data)) == 0) {
+							erased = true;
+							break;
+						}
+					}
+					if (erased) {
+						_prewarmed_order.remove_at(i);
+					} else {
+						++i;
+					}
 				}
 			}
 		}
@@ -5920,7 +5945,7 @@ bool RenderingDeviceDriverMetal::_sweep_warm_lazy_libraries(uint32_t p_frames_dr
 			if (!p_force_all) {
 				const uint32_t idle_frames = evict.is_render
 						? RENDER_LAZY_LIB_IDLE_FRAMES
-						: (evict.is_prewarm ? PREWARMED_COMPUTE_IDLE_FRAMES : LAZY_LIB_IDLE_FRAMES);
+						: (evict.is_prewarm ? prewarm_idle_frames : LAZY_LIB_IDLE_FRAMES);
 				const uint32_t used_frame = evict.library->get_last_used_frame();
 				if (p_frames_drawn < used_frame || (p_frames_drawn - used_frame) < idle_frames) {
 					continue;
@@ -8151,6 +8176,10 @@ size_t RenderingDeviceDriverMetal::get_texel_buffer_alignment_for_format(MTL::Pi
 RenderingDeviceDriverMetal::RenderingDeviceDriverMetal(RenderingContextDriverMetal *p_context_driver) :
 		context_driver(p_context_driver) {
 	DEV_ASSERT(p_context_driver != nullptr);
+#if defined(IOS_ENABLED)
+	MTL::Device *ctx_device = p_context_driver ? p_context_driver->get_metal_device() : nullptr;
+	tight_4gb_ios = (ctx_device != nullptr && ctx_device->recommendedMaxWorkingSetSize() <= (3ull << 30));
+#endif
 	if (String res = OS::get_singleton()->get_environment("GODOT_MTL_ARCHIVE_FAIL_ON_MISS"); res == "1") {
 		archive_fail_on_miss = true;
 	}
@@ -8166,8 +8195,9 @@ RenderingDeviceDriverMetal::RenderingDeviceDriverMetal(RenderingContextDriverMet
 		// Default interactive windowed Metal sessions to PERSIST so world-load and
 		// gameplay-triggered PSOs are always cached to disk across launches (bounded
 		// by ARCHIVE_MAX_DISK_BYTES / COMPUTE_ARCHIVE_MAX_DISK_BYTES). Keep
-		// RELEASE_AFTER_WARMUP for headless and automated `ange test` runs so
-		// multi-system stress suites reclaim binary-archive host memory promptly.
+		// RELEASE_AFTER_WARMUP for headless, automated `ange test` runs, and 4 GB iOS
+		// devices (which still serialize dirty archives to disk before releasing
+		// in-RAM MTL::BinaryArchive host memory).
 		bool is_automated_or_headless =
 				!OS::get_singleton()->get_environment("ANGE_TEST_RESULTS_JSONL").is_empty() ||
 				!OS::get_singleton()->get_environment("ANGE_TEST_MODE").is_empty();
@@ -8187,7 +8217,7 @@ RenderingDeviceDriverMetal::RenderingDeviceDriverMetal(RenderingContextDriverMet
 				}
 			}
 		}
-		pipeline_cache_mode = is_automated_or_headless
+		pipeline_cache_mode = (is_automated_or_headless || tight_4gb_ios)
 				? PipelineCacheMode::RELEASE_AFTER_WARMUP
 				: PipelineCacheMode::PERSIST;
 	}

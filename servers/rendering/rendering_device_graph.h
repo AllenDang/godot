@@ -146,7 +146,8 @@ public:
 			TYPE_DISPATCH_INDIRECT,
 			TYPE_SET_PUSH_CONSTANT,
 			TYPE_UNIFORM_SET_PREPARE_FOR_USE,
-			TYPE_MEMORY_BARRIER
+			TYPE_MEMORY_BARRIER,
+			TYPE_MEMORY_BARRIER_COMPUTE_ONLY
 		};
 
 		Type type = TYPE_NONE;
@@ -381,6 +382,7 @@ public:
 
 	struct WorkaroundsState {
 		bool draw_list_found = false;
+		uint32_t cb_barrier_count = 0;
 	};
 
 	struct PrecompiledComputeListPatch {
@@ -409,6 +411,7 @@ public:
 		void emit_dispatch(uint32_t p_x_groups, uint32_t p_y_groups, uint32_t p_z_groups);
 		void emit_dispatch_indirect(RDD::BufferID p_buffer, uint32_t p_offset);
 		void emit_memory_barrier();
+		void emit_memory_barrier_compute_only();
 		void add_usage(ResourceTracker *p_tracker, ResourceUsage p_usage);
 	};
 
@@ -1126,6 +1129,7 @@ private:
 	bool _level_is_all_compute_lists(const RecordedCommandSort *p_sorted_commands, uint32_t p_sorted_commands_count) const;
 	bool _can_coalesce_next_compute_level(const RecordedCommandSort *p_sorted_commands, uint32_t p_sorted_commands_count) const;
 	void _run_render_commands(int32_t p_level, const RecordedCommandSort *p_sorted_commands, uint32_t p_sorted_commands_count, RDD::CommandBufferID &r_command_buffer, CommandBufferPool &r_command_buffer_pool, int32_t &r_current_label_index, int32_t &r_current_label_level, bool &r_compute_pass_open, bool p_keep_compute_pass_open, bool p_skip_group_begin);
+	bool _split_command_buffer(RDD::CommandBufferID &r_command_buffer, CommandBufferPool &r_command_buffer_pool, int32_t &r_current_label_index, int32_t &r_current_label_level, bool &r_compute_pass_open, bool p_close_command_group);
 	void _run_label_command_change(RDD::CommandBufferID p_command_buffer, int32_t p_new_label_index, int32_t p_new_level, bool p_ignore_previous_value, bool p_use_label_for_empty, const RecordedCommandSort *p_sorted_commands, uint32_t p_sorted_commands_count, int32_t &r_current_label_index, int32_t &r_current_label_level);
 	void _boost_priority_for_render_commands(RecordedCommandSort *p_sorted_commands, uint32_t p_sorted_commands_count, uint32_t &r_boosted_priority);
 	void _group_barriers_for_render_commands(RDD::CommandBufferID p_command_buffer, const RecordedCommandSort *p_sorted_commands, uint32_t p_sorted_commands_count, bool p_full_memory_barrier);

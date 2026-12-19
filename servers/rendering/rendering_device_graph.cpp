@@ -1602,6 +1602,12 @@ void RenderingDeviceGraph::_run_compute_list_command(RDD::CommandBufferID p_comm
 			} break;
 			case ComputeListInstruction::TYPE_MEMORY_BARRIER: {
 				driver->command_compute_memory_barrier(p_command_buffer);
+				++workarounds_state.cb_barrier_count;
+				instruction_data_cursor += sizeof(ComputeListInstruction);
+			} break;
+			case ComputeListInstruction::TYPE_MEMORY_BARRIER_COMPUTE_ONLY: {
+				driver->command_compute_memory_barrier_compute_only(p_command_buffer);
+				++workarounds_state.cb_barrier_count;
 				instruction_data_cursor += sizeof(ComputeListInstruction);
 			} break;
 			default:
@@ -1975,6 +1981,7 @@ void RenderingDeviceGraph::_run_render_commands(int32_t p_level, const RecordedC
 					}
 					// Avoid compute after draw workaround. Refer to the comment that enables this in the Vulkan driver for more information.
 					workarounds_state.draw_list_found = false;
+					workarounds_state.cb_barrier_count = 0;
 
 					// Create or reuse a command buffer and finish recording the current one.
 					driver->command_buffer_end(r_command_buffer);
@@ -2013,6 +2020,7 @@ void RenderingDeviceGraph::_run_render_commands(int32_t p_level, const RecordedC
 				const RecordedDrawListCommand *draw_list_command = reinterpret_cast<const RecordedDrawListCommand *>(command);
 
 				if (draw_list_command->split_cmd_buffer) {
+					workarounds_state.cb_barrier_count = 0;
 					// Create or reuse a command buffer and finish recording the current one.
 					driver->command_buffer_end(r_command_buffer);
 
@@ -2108,6 +2116,46 @@ void RenderingDeviceGraph::_run_render_commands(int32_t p_level, const RecordedC
 	if (!p_keep_compute_pass_open) {
 		driver->command_group_end(r_command_buffer);
 	}
+}
+
+bool RenderingDeviceGraph::_split_command_buffer(RDD::CommandBufferID &r_command_buffer, CommandBufferPool &r_command_buffer_pool, int32_t &r_current_label_index, int32_t &r_current_label_level, bool &r_compute_pass_open, bool p_close_command_group) {
+	if (r_compute_pass_open) {
+		driver->command_end_compute_pass(r_command_buffer);
+		r_compute_pass_open = false;
+	}
+	if (p_close_command_group) {
+		driver->command_group_end(r_command_buffer);
+	}
+	if (command_label_count > 0) {
+		driver->command_end_label(r_command_buffer);
+		r_current_label_index = -1;
+		r_current_label_level = -1;
+	}
+
+	workarounds_state.draw_list_found = false;
+	workarounds_state.cb_barrier_count = 0;
+
+	driver->command_buffer_end(r_command_buffer);
+
+	while (r_command_buffer_pool.buffers_used >= r_command_buffer_pool.buffers.size()) {
+		RDD::CommandBufferID command_buffer = driver->command_buffer_create(r_command_buffer_pool.pool);
+		RDD::SemaphoreID command_semaphore = driver->semaphore_create();
+		r_command_buffer_pool.buffers.push_back(command_buffer);
+		r_command_buffer_pool.semaphores.push_back(command_semaphore);
+	}
+
+	uint32_t command_buffer_index = r_command_buffer_pool.buffers_used++;
+	r_command_buffer = r_command_buffer_pool.buffers[command_buffer_index];
+	const bool begun = driver->command_buffer_begin(r_command_buffer);
+	command_buffer_begun.push_back(begun);
+	if (!begun) {
+		command_buffer_begin_failed = true;
+		return false;
+	}
+	if (command_label_count > 0) {
+		_run_label_command_change(r_command_buffer, -1, -1, true, true, nullptr, 0, r_current_label_index, r_current_label_level);
+	}
+	return true;
 }
 
 void RenderingDeviceGraph::_run_label_command_change(RDD::CommandBufferID p_command_buffer, int32_t p_new_label_index, int32_t p_new_level, bool p_ignore_previous_value, bool p_use_label_for_empty, const RecordedCommandSort *p_sorted_commands, uint32_t p_sorted_commands_count, int32_t &r_current_label_index, int32_t &r_current_label_level) {
@@ -2329,10 +2377,12 @@ void RenderingDeviceGraph::_group_barriers_for_render_commands(RDD::CommandBuffe
 	const VectorView<RDD::AccelerationStructureBarrier> acceleration_structure_barriers = !are_acceleration_structure_barriers_empty ? barrier_group.acceleration_structure_barriers : VectorView<RDD::AccelerationStructureBarrier>();
 
 	driver->command_pipeline_barrier(p_command_buffer, barrier_group.src_stages, barrier_group.dst_stages, memory_barriers, buffer_barriers, texture_barriers, acceleration_structure_barriers);
+	++workarounds_state.cb_barrier_count;
 
 	bool separate_texture_barriers = !barrier_group.normalization_barriers.is_empty() && !barrier_group.transition_barriers.is_empty();
 	if (separate_texture_barriers) {
 		driver->command_pipeline_barrier(p_command_buffer, barrier_group.src_stages, barrier_group.dst_stages, VectorView<RDD::MemoryAccessBarrier>(), VectorView<RDD::BufferBarrier>(), barrier_group.transition_barriers, VectorView<RDD::AccelerationStructureBarrier>());
+		++workarounds_state.cb_barrier_count;
 	}
 }
 
@@ -2610,6 +2660,10 @@ void RenderingDeviceGraph::_print_compute_list(const uint8_t *p_instruction_data
 			} break;
 			case ComputeListInstruction::TYPE_MEMORY_BARRIER: {
 				print_line("\tMEMORY BARRIER");
+				instruction_data_cursor += sizeof(ComputeListInstruction);
+			} break;
+			case ComputeListInstruction::TYPE_MEMORY_BARRIER_COMPUTE_ONLY: {
+				print_line("\tMEMORY BARRIER (COMPUTE ONLY)");
 				instruction_data_cursor += sizeof(ComputeListInstruction);
 			} break;
 			default:
@@ -3313,6 +3367,13 @@ void RenderingDeviceGraph::PrecompiledComputeList::emit_memory_barrier() {
 	instructions.resize_uninitialized(offset + sizeof(ComputeListInstruction));
 	ComputeListInstruction *instruction = reinterpret_cast<ComputeListInstruction *>(&instructions[offset]);
 	instruction->type = ComputeListInstruction::TYPE_MEMORY_BARRIER;
+}
+
+void RenderingDeviceGraph::PrecompiledComputeList::emit_memory_barrier_compute_only() {
+	const uint32_t offset = GRAPH_ALIGN(instructions.size());
+	instructions.resize_uninitialized(offset + sizeof(ComputeListInstruction));
+	ComputeListInstruction *instruction = reinterpret_cast<ComputeListInstruction *>(&instructions[offset]);
+	instruction->type = ComputeListInstruction::TYPE_MEMORY_BARRIER_COMPUTE_ONLY;
 }
 
 void RenderingDeviceGraph::PrecompiledComputeList::add_usage(ResourceTracker *p_tracker, ResourceUsage p_usage) {
@@ -4085,6 +4146,7 @@ void RenderingDeviceGraph::end(bool p_reorder_commands, bool p_full_barriers, RD
 		int32_t current_label_level = -1;
 		_run_label_command_change(r_command_buffer, -1, -1, true, true, nullptr, 0, current_label_index, current_label_level);
 
+		workarounds_state.cb_barrier_count = 0;
 		if (driver_workarounds.avoid_compute_after_draw) {
 			// Reset the state of the workaround.
 			workarounds_state.draw_list_found = false;
@@ -4129,9 +4191,18 @@ void RenderingDeviceGraph::end(bool p_reorder_commands, bool p_full_barriers, RD
 				const uint32_t level_command_count = level_end - level_start;
 				_boost_priority_for_render_commands(level_command_ptr, level_command_count, boosted_priority);
 
+				if (driver_workarounds.max_barriers_per_command_buffer > 0 &&
+						workarounds_state.cb_barrier_count >= driver_workarounds.max_barriers_per_command_buffer) {
+					const bool had_open_group = compute_pass_open;
+					if (!_split_command_buffer(r_command_buffer, r_command_buffer_pool, current_label_index, current_label_level, compute_pass_open, had_open_group)) {
+						break;
+					}
+				}
+
 				const bool coalesced_from_prev = compute_pass_open;
 				if (coalesced_from_prev) {
 					driver->command_compute_memory_barrier(r_command_buffer);
+					++workarounds_state.cb_barrier_count;
 				} else {
 					_group_barriers_for_render_commands(r_command_buffer, level_command_ptr, level_command_count, p_full_barriers);
 				}
@@ -4173,6 +4244,12 @@ void RenderingDeviceGraph::end(bool p_reorder_commands, bool p_full_barriers, RD
 			for (uint32_t i = 0; i < command_count; i++) {
 				if (command_buffer_begin_failed) {
 					break;
+				}
+				if (driver_workarounds.max_barriers_per_command_buffer > 0 &&
+						workarounds_state.cb_barrier_count >= driver_workarounds.max_barriers_per_command_buffer) {
+					if (!_split_command_buffer(r_command_buffer, r_command_buffer_pool, current_label_index, current_label_level, compute_pass_open, false)) {
+						break;
+					}
 				}
 				_group_barriers_for_render_commands(r_command_buffer, &commands_sorted[i], 1, p_full_barriers);
 				_run_render_commands(i, &commands_sorted[i], 1, r_command_buffer, r_command_buffer_pool, current_label_index, current_label_level, compute_pass_open, false, false);

@@ -465,20 +465,27 @@ static void ange_optimize_spirv_binary(const String &p_spirv_opt_bin, const Stri
 	if (spirv_opt_mode != "strip_only") {
 		opt_args.push_back("--eliminate-dead-functions");
 		opt_args.push_back("--eliminate-dead-branches");
+		opt_args.push_back("--merge-blocks");
+		opt_args.push_back("--if-conversion");
+		opt_args.push_back("--fold-spec-const-op-composite");
 		opt_args.push_back("--scalar-replacement=0");
 		opt_args.push_back("--convert-local-access-chains");
+		opt_args.push_back("--copy-propagate-arrays");
 		if (spirv_opt_mode == "aggressive") {
 			opt_args.push_back("--ssa-rewrite");
 			opt_args.push_back("--ccp");
 		}
 		opt_args.push_back("--eliminate-local-single-block");
 		opt_args.push_back("--eliminate-local-single-store");
+		opt_args.push_back("--eliminate-dead-inserts");
+		opt_args.push_back("--vector-dce");
 		opt_args.push_back("--eliminate-dead-code-aggressive");
 		opt_args.push_back("--simplify-instructions");
 		opt_args.push_back("--redundancy-elimination");
 		opt_args.push_back("--eliminate-dead-code-aggressive");
 		opt_args.push_back("--eliminate-dead-functions");
 		opt_args.push_back("--eliminate-dead-const");
+		opt_args.push_back("--compact-ids");
 	}
 	opt_args.push_back(in_tmp);
 	opt_args.push_back("-o");
@@ -495,17 +502,24 @@ static void ange_optimize_spirv_binary(const String &p_spirv_opt_bin, const Stri
 			inl_args.push_back("--preserve-spec-constants");
 			inl_args.push_back("--inline-entry-points-exhaustive");
 			inl_args.push_back("--cfg-cleanup");
+			inl_args.push_back("--merge-blocks");
+			inl_args.push_back("--if-conversion");
+			inl_args.push_back("--fold-spec-const-op-composite");
 			inl_args.push_back("--scalar-replacement=0");
 			inl_args.push_back("--convert-local-access-chains");
 			inl_args.push_back("--combine-access-chains");
+			inl_args.push_back("--copy-propagate-arrays");
 			inl_args.push_back("--eliminate-local-single-block");
 			inl_args.push_back("--eliminate-local-single-store");
+			inl_args.push_back("--eliminate-dead-inserts");
+			inl_args.push_back("--vector-dce");
 			inl_args.push_back("--eliminate-dead-code-aggressive");
 			inl_args.push_back("--simplify-instructions");
 			inl_args.push_back("--redundancy-elimination");
 			inl_args.push_back("--eliminate-dead-code-aggressive");
 			inl_args.push_back("--eliminate-dead-functions");
 			inl_args.push_back("--eliminate-dead-const");
+			inl_args.push_back("--compact-ids");
 			inl_args.push_back(out_tmp);
 			inl_args.push_back("-o");
 			inl_args.push_back(inl_tmp);

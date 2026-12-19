@@ -819,6 +819,16 @@ void RenderingDeviceDriverVulkan::_check_driver_workarounds(const VkPhysicalDevi
 				p_device_properties.vendorID == RenderingContextDriver::Vendor::VENDOR_QUALCOMM &&
 				strstr(p_driver_properties->driverInfo, "Compiler Version: EV031.32.02.") != nullptr;
 	}
+
+	// Workaround for Qualcomm Adreno proprietary Vulkan/KGSL command-buffer barrier cliff:
+	// submitting >~260 vkCmdPipelineBarrier calls in a single VkCommandBuffer causes Adreno 7xx
+	// KGSL submission stalls (+120..180 ms/frame on heavy multi-wave VFX scenes). Splitting at
+	// RDG level boundaries once a CB accumulates >= 160 barriers keeps each CB safely below the
+	// cliff via semaphore-chained submission while imposing zero splits on normal frames (< 160).
+	if (p_device_properties.vendorID == RenderingContextDriver::Vendor::VENDOR_QUALCOMM &&
+			strstr(p_device_properties.deviceName, "Turnip") == nullptr) {
+		driver_workarounds.max_barriers_per_command_buffer = 160u;
+	}
 }
 
 void RenderingDeviceDriverVulkan::_get_device_properties() {
@@ -1413,11 +1423,13 @@ Error RenderingDeviceDriverVulkan::_initialize_device(const LocalVector<VkDevice
 
 	void *create_info_next = nullptr;
 	VkPhysicalDeviceShaderFloat16Int8FeaturesKHR shader_features = {};
-	shader_features.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_FLOAT16_INT8_FEATURES_KHR;
-	shader_features.pNext = create_info_next;
-	shader_features.shaderFloat16 = shader_capabilities.shader_float16_is_supported;
-	shader_features.shaderInt8 = shader_capabilities.shader_int8_is_supported;
-	create_info_next = &shader_features;
+	if (enabled_device_extension_names.has(VK_KHR_SHADER_FLOAT16_INT8_EXTENSION_NAME) || physical_device_properties.apiVersion >= VK_API_VERSION_1_2) {
+		shader_features.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_FLOAT16_INT8_FEATURES_KHR;
+		shader_features.pNext = create_info_next;
+		shader_features.shaderFloat16 = shader_capabilities.shader_float16_is_supported;
+		shader_features.shaderInt8 = shader_capabilities.shader_int8_is_supported;
+		create_info_next = &shader_features;
+	}
 
 	VkPhysicalDeviceBufferDeviceAddressFeaturesKHR buffer_device_address_features = {};
 	if (buffer_device_address_support) {
@@ -6464,6 +6476,7 @@ void RenderingDeviceDriverVulkan::_prewarm_compute_container_sync(const Ref<Rend
 		}
 		active_pipeline_compiles.fetch_sub(1u, std::memory_order_acq_rel);
 		if (prewarm_err == VK_SUCCESS && tmp_pipeline != VK_NULL_HANDLE) {
+			prewarm_dirty_pipelines.fetch_add(1u, std::memory_order_release);
 			vkDestroyPipeline(vk_device, tmp_pipeline, VKC::get_allocation_callbacks(VK_OBJECT_TYPE_PIPELINE));
 		}
 	}
@@ -8955,7 +8968,7 @@ RDD::PipelineID RenderingDeviceDriverVulkan::render_pipeline_create(
 	// Rasterization.
 	VkPipelineRasterizationStateCreateInfo rasterization_state_create_info = {};
 	rasterization_state_create_info.sType = VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO;
-	rasterization_state_create_info.depthClampEnable = p_rasterization_state.enable_depth_clamp;
+	rasterization_state_create_info.depthClampEnable = p_rasterization_state.enable_depth_clamp && physical_device_features.depthClamp;
 	rasterization_state_create_info.rasterizerDiscardEnable = p_rasterization_state.discard_primitives;
 	rasterization_state_create_info.polygonMode = p_rasterization_state.wireframe ? VK_POLYGON_MODE_LINE : VK_POLYGON_MODE_FILL;
 	rasterization_state_create_info.cullMode = (PolygonCullMode)p_rasterization_state.cull_mode;
@@ -9811,6 +9824,22 @@ void RenderingDeviceDriverVulkan::command_compute_memory_barrier(CommandBufferID
 			p_cmd_buffer,
 			PIPELINE_STAGE_COMPUTE_SHADER_BIT,
 			PIPELINE_STAGE_COMPUTE_SHADER_BIT | PIPELINE_STAGE_DRAW_INDIRECT_BIT,
+			VectorView<MemoryAccessBarrier>(&barrier, 1),
+			VectorView<BufferBarrier>(),
+			VectorView<TextureBarrier>(),
+			VectorView<AccelerationStructureBarrier>());
+}
+
+void RenderingDeviceDriverVulkan::command_compute_memory_barrier_compute_only(CommandBufferID p_cmd_buffer) {
+	MemoryAccessBarrier barrier;
+	// Narrow compute-to-compute barrier for wave levels with no indirect dispatches:
+	// omits DRAW_INDIRECT_BIT / INDIRECT_COMMAND_READ_BIT to avoid Adreno CP sync stalls.
+	barrier.src_access = BARRIER_ACCESS_SHADER_WRITE_BIT;
+	barrier.dst_access = BARRIER_ACCESS_SHADER_READ_BIT | BARRIER_ACCESS_SHADER_WRITE_BIT;
+	command_pipeline_barrier(
+			p_cmd_buffer,
+			PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+			PIPELINE_STAGE_COMPUTE_SHADER_BIT,
 			VectorView<MemoryAccessBarrier>(&barrier, 1),
 			VectorView<BufferBarrier>(),
 			VectorView<TextureBarrier>(),

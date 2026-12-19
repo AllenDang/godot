@@ -125,7 +125,7 @@ bool MobileFog::prepare(const RenderDataRD *p_data, bool p_requested, RID p_radi
 		view->projection[eye] = p_data->scene_data->get_view_projection(eye);
 	}
 	if (!rb->has_texture(SNAME("mobile_fog"), SNAME("mask"))) {
-		rb->create_texture(SNAME("mobile_fog"), SNAME("mask"), RD::DATA_FORMAT_R8_UNORM, RD::TEXTURE_USAGE_COLOR_ATTACHMENT_BIT | RD::TEXTURE_USAGE_SAMPLING_BIT, rb->get_texture_samples(), rb->get_internal_size(), rb->get_view_count(), 1);
+		rb->create_texture(SNAME("mobile_fog"), SNAME("mask"), RD::DATA_FORMAT_R8_UNORM, RD::TEXTURE_USAGE_COLOR_ATTACHMENT_BIT | RD::TEXTURE_USAGE_SAMPLING_BIT, rb->get_texture_samples(), rb->get_internal_size(), rb->get_view_count(), 1, true, true);
 	}
 	return true;
 }

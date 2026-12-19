@@ -1071,6 +1071,10 @@ void main() {
 	}
 	barrier();
 
+	if (s_active_count == 0u) {
+		return;
+	}
+
 	uint w[16];
 	bool valid = false;
 	if (tid < s_active_count) {
@@ -1133,8 +1137,9 @@ void main() {
 
 	if (tid == 0u) {
 		uint sum = 0u;
-		for (uint i = 0u; i < 256u; ++i) {
-			uint v = (i < s_active_count) ? s_prefix[i] : 0u;
+		uint prefix_limit = min(s_active_count, 256u);
+		for (uint i = 0u; i < prefix_limit; ++i) {
+			uint v = s_prefix[i];
 			s_prefix[i] = sum;
 			sum += v;
 		}
@@ -1209,11 +1214,18 @@ void main() {
 	uint reserved_omni = params.counts.y;
 	uint base_spot = params.counts2.x;
 	uint reserved_spot = params.counts2.y;
+	bool contiguous_tail_break_omni = (params.counts.w & 8u) != 0u;
+	bool contiguous_tail_break_spot = (params.counts.w & 16u) != 0u;
 
 	for (uint s = tid; s < reserved_omni; s += 256u) {
 		uint omni_base = (base_omni + s) * 56u;
 		for (uint i = 0u; i < 56u; ++i) {
 			omni_lights.words[omni_base + i] = 0u;
+		}
+		if (contiguous_tail_break_omni) {
+			// Negative inv_radius marks empty tail slots in contiguous ForwardMobile light layouts
+			// so scene_forward_mobile.glsl can break immediately on the first empty slot.
+			omni_lights.words[omni_base + 3u] = floatBitsToUint(-1.0);
 		}
 		uint elem_base = s * 20u;
 		for (uint i = 0u; i < 20u; ++i) {
@@ -1229,6 +1241,9 @@ void main() {
 		uint spot_base = (base_spot + s) * 56u;
 		for (uint i = 0u; i < 56u; ++i) {
 			spot_lights.words[spot_base + i] = 0u;
+		}
+		if (contiguous_tail_break_spot) {
+			spot_lights.words[spot_base + 3u] = floatBitsToUint(-1.0);
 		}
 		uint elem_base = s * 20u;
 		for (uint i = 0u; i < 20u; ++i) {
@@ -2029,6 +2044,8 @@ ParticlesMeshLightSortRD::GpuLightDispatchResult ParticlesMeshLightSortRD::dispa
 	uint32_t total_valid_cap = 0u;
 	uint32_t total_omni_cap = 0u;
 	uint32_t total_spot_cap = 0u;
+	uint32_t omni_emitter_count = 0u;
+	uint32_t spot_emitter_count = 0u;
 	for (uint32_t i = 0; i < matched_slots.size(); ++i) {
 		const ExternalLightSlotRegistration &reg = matched_slots[i];
 		RID uset;
@@ -2055,9 +2072,11 @@ ParticlesMeshLightSortRD::GpuLightDispatchResult ParticlesMeshLightSortRD::dispa
 		total_valid_cap += reg.capacity;
 		if (avail_omni > 0u && (reg.light_kind_mask & ExternalLightSlotRegistration::LIGHT_KIND_OMNI) != 0u) {
 			total_omni_cap += reg.capacity;
+			++omni_emitter_count;
 		}
 		if (avail_spot > 0u && (reg.light_kind_mask & ExternalLightSlotRegistration::LIGHT_KIND_SPOT) != 0u) {
 			total_spot_cap += reg.capacity;
+			++spot_emitter_count;
 		}
 	}
 	if (valid_slots.is_empty() || (total_omni_cap == 0u && total_spot_cap == 0u)) {
@@ -2069,11 +2088,12 @@ ParticlesMeshLightSortRD::GpuLightDispatchResult ParticlesMeshLightSortRD::dispa
 	if (reserved_omni == 0u && reserved_spot == 0u) {
 		return result;
 	}
-	// [S-11]: On ForwardMobile (p_mobile_max_per_mesh > 0, typically MAX_RDL_CULL=8), if total declared
-	// emitter capacity exceeds the per-mesh cull budget, switch to global GPU Top-K active compaction
-	// instead of static per-emitter capacity partitioning so idle/0-live ghost slots never starve live lights.
-	const bool mobile_force_active_omni_topk = (p_mobile_max_per_mesh > 0u) && (total_omni_cap > p_mobile_max_per_mesh);
-	const bool mobile_force_active_spot_topk = (p_mobile_max_per_mesh > 0u) && (total_spot_cap > p_mobile_max_per_mesh);
+	// [S-11]: On ForwardMobile (p_mobile_max_per_mesh > 0, typically MAX_RDL_CULL=8), switch to global
+	// GPU Top-K active compaction whenever declared capacity exceeds the per-mesh cull budget OR
+	// multiple emitters are active, so live lights pack contiguously with negative inv_radius tail
+	// sentinels and scene_forward_mobile.glsl breaks immediately on the first empty slot.
+	const bool mobile_force_active_omni_topk = (p_mobile_max_per_mesh > 0u) && (total_omni_cap > p_mobile_max_per_mesh || omni_emitter_count > 1u);
+	const bool mobile_force_active_spot_topk = (p_mobile_max_per_mesh > 0u) && (total_spot_cap > p_mobile_max_per_mesh || spot_emitter_count > 1u);
 	const bool partitioned_omni = !mobile_force_active_omni_topk && (reserved_omni > 0u) && (total_omni_cap <= reserved_omni) && (valid_slots.size() <= 256u);
 	const bool partitioned_spot = !mobile_force_active_spot_topk && (reserved_spot > 0u) && (total_spot_cap <= reserved_spot) && (valid_slots.size() <= 256u);
 
@@ -2174,9 +2194,13 @@ ParticlesMeshLightSortRD::GpuLightDispatchResult ParticlesMeshLightSortRD::dispa
 	emit_params.counts[0] = p_base_omni_index;
 	emit_params.counts[1] = reserved_omni;
 	emit_params.counts[2] = MAX_STAGED_LIGHT_CANDIDATES;
+	const bool contiguous_tail_break_omni = (p_mobile_max_per_mesh > 0u) && (!partitioned_omni || omni_emitter_count == 1u);
+	const bool contiguous_tail_break_spot = (p_mobile_max_per_mesh > 0u) && (!partitioned_spot || spot_emitter_count == 1u);
 	emit_params.counts[3] = ((active_cluster_context.active && active_cluster_context.camera_orthogonal) ? 1u : 0u) |
 			(partitioned_omni ? 2u : 0u) |
-			(partitioned_spot ? 4u : 0u);
+			(partitioned_spot ? 4u : 0u) |
+			(contiguous_tail_break_omni ? 8u : 0u) |
+			(contiguous_tail_break_spot ? 16u : 0u);
 	emit_params.counts2[0] = p_base_spot_index;
 	emit_params.counts2[1] = reserved_spot;
 	emit_params.counts2[2] = 0u;

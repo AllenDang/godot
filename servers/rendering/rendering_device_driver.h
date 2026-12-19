@@ -939,6 +939,7 @@ public:
 	virtual size_t pipeline_cache_query_size() = 0;
 	virtual Vector<uint8_t> pipeline_cache_serialize() = 0;
 	virtual bool pipeline_cache_has_active_compiles() const { return false; }
+	virtual uint64_t pipeline_cache_take_dirty_count() { return 0; }
 
 	/*******************/
 	/**** RENDERING ****/
@@ -1069,6 +1070,7 @@ public:
 	virtual void command_begin_compute_pass(CommandBufferID p_cmd_buffer);
 	virtual void command_end_compute_pass(CommandBufferID p_cmd_buffer);
 	virtual void command_compute_memory_barrier(CommandBufferID p_cmd_buffer);
+	virtual void command_compute_memory_barrier_compute_only(CommandBufferID p_cmd_buffer) { command_compute_memory_barrier(p_cmd_buffer); }
 
 	// Binding.
 	virtual void command_bind_compute_pipeline(CommandBufferID p_cmd_buffer, PipelineID p_pipeline) = 0;

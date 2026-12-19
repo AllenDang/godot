@@ -68,7 +68,117 @@
 #include <android/asset_manager_jni.h>
 #include <android/input.h>
 #include <android/native_window_jni.h>
+#include <dlfcn.h>
+#include <time.h>
 #include <unistd.h>
+
+#ifdef ANDROID_ENABLED
+namespace {
+
+struct APerformanceHintManager;
+struct APerformanceHintSession;
+
+struct AndroidAdpfSession {
+	using GetManagerFn = APerformanceHintManager *(*)();
+	using CreateSessionFn = APerformanceHintSession *(*)(APerformanceHintManager *, const int32_t *, size_t, int64_t);
+	using UpdateTargetFn = int (*)(APerformanceHintSession *, int64_t);
+	using ReportActualFn = int (*)(APerformanceHintSession *, int64_t);
+	using CloseSessionFn = void (*)(APerformanceHintSession *);
+
+	Mutex mutex;
+	void *libandroid = nullptr;
+	GetManagerFn fn_get_manager = nullptr;
+	CreateSessionFn fn_create_session = nullptr;
+	UpdateTargetFn fn_update_target = nullptr;
+	ReportActualFn fn_report_actual = nullptr;
+	CloseSessionFn fn_close_session = nullptr;
+	APerformanceHintSession *session = nullptr;
+	int64_t target_ns = 0;
+	bool resolved = false;
+
+	void ensure_resolved_locked() {
+		if (resolved) {
+			return;
+		}
+		resolved = true;
+		libandroid = dlopen("libandroid.so", RTLD_NOW | RTLD_LOCAL);
+		void *handle = libandroid ? libandroid : RTLD_DEFAULT;
+		fn_get_manager = reinterpret_cast<GetManagerFn>(dlsym(handle, "APerformanceHint_getManager"));
+		fn_create_session = reinterpret_cast<CreateSessionFn>(dlsym(handle, "APerformanceHint_createSession"));
+		fn_update_target = reinterpret_cast<UpdateTargetFn>(dlsym(handle, "APerformanceHint_updateTargetWorkDuration"));
+		fn_report_actual = reinterpret_cast<ReportActualFn>(dlsym(handle, "APerformanceHint_reportActualWorkDuration"));
+		fn_close_session = reinterpret_cast<CloseSessionFn>(dlsym(handle, "APerformanceHint_closeSession"));
+	}
+
+	static int64_t compute_target_ns() {
+		int64_t computed_ns = 16666667LL;
+		if (DisplayServerAndroid *dsa = DisplayServerAndroid::get_singleton()) {
+			const float refresh_hz = dsa->screen_get_refresh_rate();
+			if (refresh_hz > 1.0f) {
+				computed_ns = static_cast<int64_t>(1000000000.0 / static_cast<double>(refresh_hz));
+			}
+		}
+		return CLAMP(computed_ns, 8333333LL, 16666667LL);
+	}
+
+	void start() {
+		MutexLock lock(mutex);
+		if (session != nullptr) {
+			return;
+		}
+		ensure_resolved_locked();
+		if (!fn_get_manager || !fn_create_session || !fn_report_actual || !fn_close_session) {
+			return;
+		}
+		APerformanceHintManager *mgr = fn_get_manager();
+		if (!mgr) {
+			return;
+		}
+		const int32_t tid = static_cast<int32_t>(gettid());
+		const int64_t initial_target_ns = compute_target_ns();
+		session = fn_create_session(mgr, &tid, 1u, initial_target_ns);
+		if (session != nullptr) {
+			target_ns = initial_target_ns;
+			print_line(vformat("[ADPF] session created target_ns=%s", String::num_int64(target_ns)));
+		}
+	}
+
+	void report_frame(int64_t p_actual_ns) {
+		if (p_actual_ns <= 0) {
+			return;
+		}
+		MutexLock lock(mutex);
+		if (!session || !fn_report_actual) {
+			return;
+		}
+		if (fn_update_target) {
+			const int64_t desired_target_ns = compute_target_ns();
+			if (desired_target_ns != target_ns) {
+				if (fn_update_target(session, desired_target_ns) == 0) {
+					target_ns = desired_target_ns;
+				}
+			}
+		}
+		fn_report_actual(session, p_actual_ns);
+	}
+
+	void stop() {
+		MutexLock lock(mutex);
+		if (session != nullptr && fn_close_session != nullptr) {
+			fn_close_session(session);
+			session = nullptr;
+			target_ns = 0;
+		}
+	}
+};
+
+static AndroidAdpfSession &get_adpf_session() {
+	static AndroidAdpfSession s_adpf;
+	return s_adpf;
+}
+
+} // namespace
+#endif
 
 static JavaClassWrapper *java_class_wrapper = nullptr;
 static OS_Android *os_android = nullptr;
@@ -97,6 +207,10 @@ static void _terminate(JNIEnv *env, bool p_restart = false) {
 	}
 
 	step.set(STEP_TERMINATED); // Ensure no further steps are attempted and no further events are sent
+
+#ifdef ANDROID_ENABLED
+	get_adpf_session().stop();
+#endif
 
 	// lets cleanup
 	// Unregister android plugins
@@ -348,6 +462,9 @@ JNIEXPORT jboolean JNICALL Java_org_godotengine_godot_GodotLib_step(JNIEnv *env,
 		os_android->main_loop_begin();
 		main_loop_begun.set();
 		godot_java->on_godot_main_loop_started(env);
+#ifdef ANDROID_ENABLED
+		get_adpf_session().start();
+#endif
 		step.increment();
 	}
 
@@ -360,7 +477,21 @@ JNIEXPORT jboolean JNICALL Java_org_godotengine_godot_GodotLib_step(JNIEnv *env,
 	}
 
 	bool should_swap_buffers = false;
-	if (os_android->main_loop_iterate(&should_swap_buffers)) {
+#ifdef ANDROID_ENABLED
+	struct timespec adpf_t0 = {};
+	clock_gettime(CLOCK_MONOTONIC, &adpf_t0);
+#endif
+	const bool should_terminate = os_android->main_loop_iterate(&should_swap_buffers);
+#ifdef ANDROID_ENABLED
+	if (!should_terminate) {
+		struct timespec adpf_t1 = {};
+		clock_gettime(CLOCK_MONOTONIC, &adpf_t1);
+		const int64_t actual_ns = static_cast<int64_t>(adpf_t1.tv_sec - adpf_t0.tv_sec) * 1000000000LL +
+				static_cast<int64_t>(adpf_t1.tv_nsec - adpf_t0.tv_nsec);
+		get_adpf_session().report_frame(actual_ns);
+	}
+#endif
+	if (should_terminate) {
 		_terminate(env, false);
 	}
 

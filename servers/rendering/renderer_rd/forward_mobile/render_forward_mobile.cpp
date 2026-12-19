@@ -360,8 +360,12 @@ RID RenderForwardMobile::RenderBufferDataForwardMobile::ensure_half_res_alpha_fb
 	if (render_buffers->has_texture(RB_SCOPE_MOBILE, kHalfDepthName)) {
 		depth_tex = render_buffers->get_texture(RB_SCOPE_MOBILE, kHalfDepthName);
 	} else {
-		const RD::DataFormat depth_fmt = RenderSceneBuffersRD::get_depth_format(false, false, false);
 		const uint32_t depth_usage = RD::TEXTURE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT | RD::TEXTURE_USAGE_SAMPLING_BIT;
+		// Half-res alpha explicitly excludes stencil-enabled shaders; prefer 4 B/px D32_SFLOAT
+		// to avoid Metal's silent 8 B/px Depth32Float_Stencil8 promotion from D24_UNORM_S8_UINT.
+		const RD::DataFormat depth_fmt = RD::get_singleton()->texture_is_format_supported_for_usage(RD::DATA_FORMAT_D32_SFLOAT, depth_usage)
+				? RD::DATA_FORMAT_D32_SFLOAT
+				: RenderSceneBuffersRD::get_depth_format(false, false, false);
 		depth_tex = render_buffers->create_texture(RB_SCOPE_MOBILE, kHalfDepthName, depth_fmt, depth_usage, RD::TEXTURE_SAMPLES_1, r_half_size, 1, 1, true, true);
 	}
 
@@ -6387,7 +6391,10 @@ Error RenderForwardMobile::warm_external_particle_render_pipeline(RID p_material
 							bm == SceneShaderForwardMobile::ShaderData::BLEND_MODE_PREMULTIPLIED_ALPHA ||
 							bm == SceneShaderForwardMobile::ShaderData::BLEND_MODE_ADD);
 			if (half_res_eligible) {
-				const RD::DataFormat half_depth_fmt = RenderSceneBuffersRD::get_depth_format(false, false, false);
+				const uint32_t half_depth_usage = RD::TEXTURE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT | RD::TEXTURE_USAGE_SAMPLING_BIT;
+				const RD::DataFormat half_depth_fmt = rd->texture_is_format_supported_for_usage(RD::DATA_FORMAT_D32_SFLOAT, half_depth_usage)
+						? RD::DATA_FORMAT_D32_SFLOAT
+						: RenderSceneBuffersRD::get_depth_format(false, false, false);
 				if (RendererRD::CopyEffects *copy_effects = RendererRD::CopyEffects::get_singleton()) {
 					const RD::FramebufferFormatID composite_target_fb =
 							(unmerged_fb_format != RD::INVALID_FORMAT_ID) ? unmerged_fb_format : color_fb_format;
@@ -6402,7 +6409,7 @@ Error RenderForwardMobile::warm_external_particle_render_pipeline(RID p_material
 				RD::AttachmentFormat half_depth;
 				half_depth.format = half_depth_fmt;
 				half_depth.samples = RD::TEXTURE_SAMPLES_1;
-				half_depth.usage_flags = RD::TEXTURE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT | RD::TEXTURE_USAGE_SAMPLING_BIT;
+				half_depth.usage_flags = half_depth_usage;
 				half_attachments.push_back(half_depth);
 				const RD::FramebufferFormatID half_res_fb_format = rd->framebuffer_format_create(half_attachments);
 				if (half_res_fb_format != RD::INVALID_FORMAT_ID) {

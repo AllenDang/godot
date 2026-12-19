@@ -6078,7 +6078,22 @@ Error RenderingDevice::shader_prewarm_container_async(const Vector<uint8_t> &p_s
 	if (shader_container.is_null() || !shader_container->from_bytes(p_shader_binary)) {
 		return ERR_INVALID_DATA;
 	}
-	return driver->shader_prewarm_container_async(shader_container, p_wait_ready);
+	Error err = driver->shader_prewarm_container_async(shader_container, p_wait_ready);
+	if (err == OK && pipeline_cache_enabled) {
+		const uint64_t prewarm_dirty = driver->pipeline_cache_take_dirty_count();
+		if (prewarm_dirty > 0) {
+			bool should_update = false;
+			{
+				MutexLock lock(_thread_safe_);
+				pipeline_cache_dirty_pipelines += prewarm_dirty;
+				should_update = (pipeline_cache_dirty_pipelines >= 16u);
+			}
+			if (should_update) {
+				update_pipeline_cache();
+			}
+		}
+	}
+	return err;
 }
 
 bool RenderingDevice::shader_prewarm_rid_async(RID p_shader) {
@@ -18013,6 +18028,8 @@ void RenderingDevice::update_pipeline_cache(bool p_closing, bool p_force_sync_fl
 	if (pipeline_cache_sync_saving) {
 		return;
 	}
+
+	pipeline_cache_dirty_pipelines += driver->pipeline_cache_take_dirty_count();
 
 	if (pipeline_cache_save_task != WorkerThreadPool::INVALID_TASK_ID) {
 		WorkerThreadPool *pool = WorkerThreadPool::get_singleton();

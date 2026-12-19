@@ -235,7 +235,10 @@ void RenderSceneBuffersRD::configure(const RenderSceneBuffersConfiguration *p_co
 	} else {
 		base_data_format = force_hdr ? RD::DATA_FORMAT_R16G16B16A16_SFLOAT : preferred_data_format;
 	}
-	create_texture(RB_SCOPE_BUFFERS, RB_TEX_COLOR, get_base_data_format(), get_color_usage_bits(resolve_target, false, color_needs_storage));
+	// Mark RB_TEX_COLOR discardable so merged subpass post-process skips full-res HDR DRAM writeback
+	// on TBDR GPUs (RDG _check_discardable_attachment_dependency auto-promotes back to STORE whenever
+	// used_screen_texture or a separate post-process/composite pass reads it).
+	create_texture(RB_SCOPE_BUFFERS, RB_TEX_COLOR, get_base_data_format(), get_color_usage_bits(resolve_target, false, color_needs_storage), RD::TEXTURE_SAMPLES_1, Size2i(), 0, 1, true, true);
 
 	// TODO: Detect when it is safe to use RD::TEXTURE_USAGE_TRANSIENT_BIT for RB_TEX_DEPTH, RB_TEX_COLOR_MSAA and/or RB_TEX_DEPTH_MSAA.
 	// (it means we cannot sample from it, we cannot copy from/to it) to save VRAM (and maybe performance too).
@@ -932,10 +935,27 @@ RID RenderSceneBuffersRD::get_velocity_depth_buffer() {
 uint32_t RenderSceneBuffersRD::get_color_usage_bits(bool p_resolve, bool p_msaa, bool p_storage) {
 	DEV_ASSERT((!p_resolve && !p_msaa) || (p_resolve != p_msaa));
 
-	uint32_t usage_bits = RD::TEXTURE_USAGE_SAMPLING_BIT | RD::TEXTURE_USAGE_COLOR_ATTACHMENT_BIT | RD::TEXTURE_USAGE_INPUT_ATTACHMENT_BIT;
 	if (p_msaa) {
-		usage_bits |= RD::TEXTURE_USAGE_CAN_COPY_FROM_BIT;
-	} else if (p_resolve) {
+#if defined(ANDROID_ENABLED) || defined(IOS_ENABLED)
+		if (!p_storage) {
+			// On ForwardMobile, MSAA color is resolved in-pass via resolve_attachments and never
+			// sampled or copied via texture_resolve_multisample. On Vulkan (Android), LAZILY_ALLOCATED
+			// TRANSIENT_BIT avoids physical DRAM on single-pass frames while lazily backing pages if a
+			// split pass requires STORE+LOAD. On Metal (iOS), omit TRANSIENT_BIT so split opaque->alpha
+			// or MobileFog passes never hit StorageModeMemoryless LoadActionDontCare (is_discardable=true
+			// already elides writeback on single-pass frames).
+#if defined(ANDROID_ENABLED)
+			return RD::TEXTURE_USAGE_COLOR_ATTACHMENT_BIT | RD::TEXTURE_USAGE_INPUT_ATTACHMENT_BIT | RD::TEXTURE_USAGE_TRANSIENT_BIT;
+#else
+			return RD::TEXTURE_USAGE_COLOR_ATTACHMENT_BIT | RD::TEXTURE_USAGE_INPUT_ATTACHMENT_BIT;
+#endif
+		}
+#endif
+		return RD::TEXTURE_USAGE_SAMPLING_BIT | RD::TEXTURE_USAGE_COLOR_ATTACHMENT_BIT | RD::TEXTURE_USAGE_INPUT_ATTACHMENT_BIT | RD::TEXTURE_USAGE_CAN_COPY_FROM_BIT;
+	}
+
+	uint32_t usage_bits = RD::TEXTURE_USAGE_SAMPLING_BIT | RD::TEXTURE_USAGE_COLOR_ATTACHMENT_BIT | RD::TEXTURE_USAGE_INPUT_ATTACHMENT_BIT;
+	if (p_resolve) {
 		usage_bits |= RD::TEXTURE_USAGE_CAN_COPY_TO_BIT | (p_storage ? RD::TEXTURE_USAGE_STORAGE_BIT : 0);
 	} else {
 		usage_bits |= (p_storage ? RD::TEXTURE_USAGE_STORAGE_BIT : 0);

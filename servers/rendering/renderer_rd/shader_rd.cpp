@@ -46,6 +46,100 @@
 #include <atomic>
 #endif
 
+#if defined(ANDROID_ENABLED) || defined(IOS_ENABLED)
+#include <condition_variable>
+#include <mutex>
+#endif
+
+#if defined(ANDROID_ENABLED)
+#include <dlfcn.h>
+#include <malloc.h>
+
+#include <atomic>
+#endif
+
+#if defined(ANDROID_ENABLED) || defined(IOS_ENABLED)
+namespace {
+
+struct MobileShaderCompileGate {
+	std::mutex mutex;
+	std::condition_variable cv;
+	int active = 0;
+
+	static int max_concurrent() {
+#if defined(IOS_ENABLED)
+		return 1;
+#else
+		return 2;
+#endif
+	}
+
+	void acquire() {
+		std::unique_lock<std::mutex> lock(mutex);
+		const int cap = max_concurrent();
+		cv.wait(lock, [&]() { return active < cap; });
+		++active;
+	}
+
+	void release() {
+		{
+			std::lock_guard<std::mutex> lock(mutex);
+			--active;
+		}
+		cv.notify_one();
+	}
+};
+
+struct MobileShaderCompileGuard {
+	MobileShaderCompileGate &gate;
+	explicit MobileShaderCompileGuard(MobileShaderCompileGate &p_gate) :
+			gate(p_gate) {
+		gate.acquire();
+	}
+	~MobileShaderCompileGuard() {
+		gate.release();
+	}
+	MobileShaderCompileGuard(const MobileShaderCompileGuard &) = delete;
+	MobileShaderCompileGuard &operator=(const MobileShaderCompileGuard &) = delete;
+};
+
+static MobileShaderCompileGate &get_mobile_shader_compile_gate() {
+	static MobileShaderCompileGate gate;
+	return gate;
+}
+
+#if defined(ANDROID_ENABLED)
+static void _android_shader_purge_scudo() {
+	using MalloptFn = int (*)(int, int);
+	static MalloptFn s_mallopt = reinterpret_cast<MalloptFn>(dlsym(RTLD_DEFAULT, "mallopt"));
+	if (s_mallopt) {
+#ifdef M_PURGE_ALL
+		constexpr int kPurgeAll = M_PURGE_ALL;
+#else
+		constexpr int kPurgeAll = -104; // M_PURGE_ALL (Android 14+ Scudo)
+#endif
+#ifdef M_PURGE
+		constexpr int kPurge = M_PURGE;
+#else
+		constexpr int kPurge = -101; // M_PURGE (Android 8+ Bionic)
+#endif
+		if (s_mallopt(kPurgeAll, 0) == 0) {
+			s_mallopt(kPurge, 0);
+		}
+	}
+}
+
+static void _android_maybe_purge_shader_heap() {
+	static std::atomic<uint32_t> s_cold_compile_counter{ 0 };
+	if ((s_cold_compile_counter.fetch_add(1u, std::memory_order_relaxed) & 3u) == 3u) {
+		_android_shader_purge_scudo();
+	}
+}
+#endif
+
+} // namespace
+#endif
+
 #define ENABLE_SHADER_CACHE 1
 
 void ShaderRD::_add_stage(const char *p_code, StageType p_stage_type) {
@@ -432,6 +526,10 @@ void ShaderRD::_compile_variant(uint32_t p_variant, CompileData p_data) {
 		return; // Variant is disabled, return.
 	}
 
+#if defined(ANDROID_ENABLED) || defined(IOS_ENABLED)
+	MobileShaderCompileGuard mobile_compile_guard(get_mobile_shader_compile_gate());
+#endif
+
 	Vector<String> variant_stage_sources = _build_variant_stage_sources(variant, p_data);
 	const Vector<uint64_t> variant_dynamic_buffers = variant_defines[variant].use_dynamic_buffers ? dynamic_buffers : Vector<uint64_t>();
 	Vector<RD::ShaderStageSPIRVData> variant_stages = compile_stages(variant_stage_sources, variant_dynamic_buffers);
@@ -450,10 +548,13 @@ void ShaderRD::_compile_variant(uint32_t p_variant, CompileData p_data) {
 		}
 #endif
 	}
-#if defined(MACOS_ENABLED)
+#if defined(MACOS_ENABLED) || defined(IOS_ENABLED) || defined(ANDROID_ENABLED)
 	variant_stages.clear();
 	variant_stage_sources.clear();
 	shader_data.clear();
+#endif
+#if defined(ANDROID_ENABLED)
+	_android_maybe_purge_shader_heap();
 #endif
 }
 
@@ -781,10 +882,10 @@ void ShaderRD::_compile_version_start(Version *p_version, int p_group) {
 	compile_data.group = p_group;
 
 	const int variant_count = group_to_variant_map[p_group].size();
-#if defined(MACOS_ENABLED)
-	// BUG-231: Cap concurrent cold shader-variant compilation tasks on unified-memory
-	// macOS hosts so glslang + SPIRV-Cross CompilerMSL do not fan out across all cores
-	// and accumulate N parallel libmalloc magazines during startup.
+#if defined(MACOS_ENABLED) || defined(IOS_ENABLED) || defined(ANDROID_ENABLED)
+	// BUG-231 / W40-A1: Cap concurrent cold shader-variant compilation tasks on unified-memory
+	// macOS / iOS / Android hosts so glslang + SPIRV-Cross do not fan out across all cores
+	// and accumulate N parallel allocator magazines during startup.
 	const int compile_tasks = variant_count > 1 ? MIN(2, variant_count) : -1;
 #else
 	const int compile_tasks = -1;

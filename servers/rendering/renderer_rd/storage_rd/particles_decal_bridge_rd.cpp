@@ -107,6 +107,10 @@ void main() {
 	}
 	barrier();
 
+	if (s_active_count == 0u) {
+		return;
+	}
+
 	uint w[32];
 	bool valid = false;
 	if (tid < s_active_count) {
@@ -171,8 +175,9 @@ void main() {
 
 	if (tid == 0u) {
 		uint sum = 0u;
-		for (uint i = 0u; i < 256u; ++i) {
-			uint v = (i < s_active_count) ? s_prefix[i] : 0u;
+		uint prefix_limit = min(s_active_count, 256u);
+		for (uint i = 0u; i < prefix_limit; ++i) {
+			uint v = s_prefix[i];
 			s_prefix[i] = sum;
 			sum += v;
 		}
@@ -1325,7 +1330,10 @@ uint32_t ParticlesDecalBridgeRD::dispatch_registered_external_decals_gpu(
 	if (reserved_decals == 0u) {
 		return 0u;
 	}
-	const bool mobile_force_active_topk = (p_mobile_max_per_mesh > 0u) && (total_valid_cap > p_mobile_max_per_mesh);
+	// On ForwardMobile (p_mobile_max_per_mesh > 0), compact multi-emitter decals via global Top-K
+	// so live decals are always contiguous from base_decal with negative inv_extents.x tail
+	// sentinels, allowing scene_forward_mobile.glsl to break immediately on the first empty slot.
+	const bool mobile_force_active_topk = (p_mobile_max_per_mesh > 0u) && (total_valid_cap > p_mobile_max_per_mesh || valid_slots.size() > 1u);
 	const bool partitioned_mode = !mobile_force_active_topk && (total_valid_cap <= reserved_decals) && (valid_slots.size() <= MAX_DISPATCH_EMITTERS);
 
 	RD::Uniform emit_u[5];

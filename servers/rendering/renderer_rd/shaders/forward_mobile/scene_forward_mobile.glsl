@@ -1660,21 +1660,25 @@ void main() {
 
 	vec3 vertex_ddx = vec3(0.0);
 	vec3 vertex_ddy = vec3(0.0);
-#if !defined(USE_INSTANCE192_OUTPUT) && !defined(USE_INDEXED144_VERTEX_INPUT)
-	uint decal_count = sc_decals(8);
-	bool need_vertex_dd = (decal_count > 0u) && sc_decal_use_mipmaps();
-#else
-	bool need_vertex_dd = false;
-#endif
 #if !defined(MODE_UNSHADED) && !defined(USE_VERTEX_LIGHTING)
-	need_vertex_dd = need_vertex_dd || (sc_omni_lights(8) > 0u) || (sc_spot_lights(8) > 0u) || (sc_area_lights(8) > 0u);
-#endif
+	// Only light projectors with mipmaps read vertex_ddx/vertex_ddy during lighting;
+	// omit them for non-projector omni/spot/area lights so 6 FP32 VGPRs do not stay live
+	// across the entire decal + IBL + CSM + local lighting fragment shader.
+	bool need_vertex_dd = sc_use_light_projector() && sc_projector_use_mipmaps() && ((sc_omni_lights(8) > 0u) || (sc_spot_lights(8) > 0u));
 	if (need_vertex_dd) {
 		vertex_ddx = dFdx(vertex);
 		vertex_ddy = dFdy(vertex);
 	}
+#endif
 #if !defined(USE_INSTANCE192_OUTPUT) && !defined(USE_INDEXED144_VERTEX_INPUT)
+	uint decal_count = sc_decals(8);
 	if (decal_count > 0u) {
+	vec3 decal_vertex_ddx = vec3(0.0);
+	vec3 decal_vertex_ddy = vec3(0.0);
+	if (sc_decal_use_mipmaps()) {
+		decal_vertex_ddx = dFdx(vertex);
+		decal_vertex_ddy = dFdy(vertex);
+	}
 	uvec2 decal_indices = instances.data[draw_call.instance_index].decals;
 	uint instance_layer_mask = instances.data[draw_call.instance_index].layer_mask;
 	for (uint i = 0; i < decal_count; i++) {
@@ -1686,24 +1690,36 @@ void main() {
 		if (decal_inv_ext_x < 0.0) {
 			break;
 		}
-		if (decal_inv_ext_x == 0.0 || !bool(decals.data[decal_index].mask & instance_layer_mask)) {
-			continue;
-		}
-		bool has_albedo = (decals.data[decal_index].albedo_rect.z > 0.0) && (decals.data[decal_index].modulate.a > 0.0);
-		bool has_emission = (decals.data[decal_index].emission_rect.z > 0.0) && (decals.data[decal_index].emission_energy > 0.0);
-		if (!has_albedo && !has_emission) {
+		if (decal_inv_ext_x == 0.0) {
 			continue;
 		}
 
-		vec3 uv_local = (decals.data[decal_index].xform * vec4(vertex, 1.0)).xyz;
+		// Load xform once and reject out-of-bounds fragments first (85-95% of floor pixels)
+		// before touching mask/rects/modulate/fade fields across the 240-byte DecalData record.
+		mat4 decal_xform = decals.data[decal_index].xform;
+		vec3 uv_local = (decal_xform * vec4(vertex, 1.0)).xyz;
 		if (any(lessThan(uv_local, vec3(0.0, -1.0, 0.0))) || any(greaterThan(uv_local, vec3(1.0)))) {
 			continue; //out of decal
 		}
 
-		float fade = pow(1.0 - (uv_local.y > 0.0 ? uv_local.y : -uv_local.y), uv_local.y > 0.0 ? decals.data[decal_index].upper_fade : decals.data[decal_index].lower_fade);
+		if (!bool(decals.data[decal_index].mask & instance_layer_mask)) {
+			continue;
+		}
+		vec4 decal_albedo_rect = decals.data[decal_index].albedo_rect;
+		vec4 decal_modulate = decals.data[decal_index].modulate;
+		vec4 decal_emission_rect = decals.data[decal_index].emission_rect;
+		float decal_emission_energy = decals.data[decal_index].emission_energy;
+		bool has_albedo = (decal_albedo_rect.z > 0.0) && (decal_modulate.a > 0.0);
+		bool has_emission = (decal_emission_rect.z > 0.0) && (decal_emission_energy > 0.0);
+		if (!has_albedo && !has_emission) {
+			continue;
+		}
 
-		if (decals.data[decal_index].normal_fade > 0.0) {
-			fade *= smoothstep(decals.data[decal_index].normal_fade, 1.0, dot(vec3(geo_normal), decals.data[decal_index].normal) * 0.5 + 0.5);
+		float fade = pow(1.0 - abs(uv_local.y), uv_local.y > 0.0 ? decals.data[decal_index].upper_fade : decals.data[decal_index].lower_fade);
+
+		float decal_normal_fade = decals.data[decal_index].normal_fade;
+		if (decal_normal_fade > 0.0) {
+			fade *= smoothstep(decal_normal_fade, 1.0, dot(vec3(geo_normal), decals.data[decal_index].normal) * 0.5 + 0.5);
 		}
 		if (fade <= 0.0) {
 			continue;
@@ -1712,29 +1728,30 @@ void main() {
 		vec2 ddx = vec2(0.0);
 		vec2 ddy = vec2(0.0);
 		if (sc_decal_use_mipmaps()) {
-			//we need ddx/ddy for mipmaps, so simulate them
-			ddx = (decals.data[decal_index].xform * vec4(vertex_ddx, 0.0)).xz;
-			ddy = (decals.data[decal_index].xform * vec4(vertex_ddy, 0.0)).xz;
+			// Reuse already-loaded decal_xform and evaluate only the .xz components needed for UV gradients.
+			ddx = decal_xform[0].xz * decal_vertex_ddx.x + decal_xform[1].xz * decal_vertex_ddx.y + decal_xform[2].xz * decal_vertex_ddx.z;
+			ddy = decal_xform[0].xz * decal_vertex_ddy.x + decal_xform[1].xz * decal_vertex_ddy.y + decal_xform[2].xz * decal_vertex_ddy.z;
 		}
 
 		if (has_albedo) {
 			//has albedo
 			vec4 decal_albedo;
 			if (sc_decal_use_mipmaps()) {
-				decal_albedo = textureGrad(sampler2D(decal_atlas_srgb, decal_sampler), uv_local.xz * decals.data[decal_index].albedo_rect.zw + decals.data[decal_index].albedo_rect.xy, ddx * decals.data[decal_index].albedo_rect.zw, ddy * decals.data[decal_index].albedo_rect.zw);
+				decal_albedo = textureGrad(sampler2D(decal_atlas_srgb, decal_sampler), uv_local.xz * decal_albedo_rect.zw + decal_albedo_rect.xy, ddx * decal_albedo_rect.zw, ddy * decal_albedo_rect.zw);
 			} else {
-				decal_albedo = textureLod(sampler2D(decal_atlas_srgb, decal_sampler), uv_local.xz * decals.data[decal_index].albedo_rect.zw + decals.data[decal_index].albedo_rect.xy, 0.0);
+				decal_albedo = textureLod(sampler2D(decal_atlas_srgb, decal_sampler), uv_local.xz * decal_albedo_rect.zw + decal_albedo_rect.xy, 0.0);
 			}
-			decal_albedo *= decals.data[decal_index].modulate;
+			decal_albedo *= decal_modulate;
 			decal_albedo.a *= fade;
 			albedo = hvec3(mix(vec3(albedo), decal_albedo.rgb, decal_albedo.a * decals.data[decal_index].albedo_mix));
 
-			if (decals.data[decal_index].normal_rect.z > 0.0) {
+			vec4 decal_normal_rect = decals.data[decal_index].normal_rect;
+			if (decal_normal_rect.z > 0.0) {
 				vec3 decal_normal;
 				if (sc_decal_use_mipmaps()) {
-					decal_normal = textureGrad(sampler2D(decal_atlas, decal_sampler), uv_local.xz * decals.data[decal_index].normal_rect.zw + decals.data[decal_index].normal_rect.xy, ddx * decals.data[decal_index].normal_rect.zw, ddy * decals.data[decal_index].normal_rect.zw).xyz;
+					decal_normal = textureGrad(sampler2D(decal_atlas, decal_sampler), uv_local.xz * decal_normal_rect.zw + decal_normal_rect.xy, ddx * decal_normal_rect.zw, ddy * decal_normal_rect.zw).xyz;
 				} else {
-					decal_normal = textureLod(sampler2D(decal_atlas, decal_sampler), uv_local.xz * decals.data[decal_index].normal_rect.zw + decals.data[decal_index].normal_rect.xy, 0.0).xyz;
+					decal_normal = textureLod(sampler2D(decal_atlas, decal_sampler), uv_local.xz * decal_normal_rect.zw + decal_normal_rect.xy, 0.0).xyz;
 				}
 				decal_normal.xy = decal_normal.xy * vec2(2.0, -2.0) - vec2(1.0, -1.0); //users prefer flipped y normal maps in most authoring software
 				decal_normal.z = sqrt(max(0.0, 1.0 - dot(decal_normal.xy, decal_normal.xy)));
@@ -1744,12 +1761,13 @@ void main() {
 				normal = hvec3(normalize(mix(vec3(normal), decal_normal, decal_albedo.a)));
 			}
 
-			if (decals.data[decal_index].orm_rect.z > 0.0) {
+			vec4 decal_orm_rect = decals.data[decal_index].orm_rect;
+			if (decal_orm_rect.z > 0.0) {
 				vec3 decal_orm;
 				if (sc_decal_use_mipmaps()) {
-					decal_orm = textureGrad(sampler2D(decal_atlas, decal_sampler), uv_local.xz * decals.data[decal_index].orm_rect.zw + decals.data[decal_index].orm_rect.xy, ddx * decals.data[decal_index].orm_rect.zw, ddy * decals.data[decal_index].orm_rect.zw).xyz;
+					decal_orm = textureGrad(sampler2D(decal_atlas, decal_sampler), uv_local.xz * decal_orm_rect.zw + decal_orm_rect.xy, ddx * decal_orm_rect.zw, ddy * decal_orm_rect.zw).xyz;
 				} else {
-					decal_orm = textureLod(sampler2D(decal_atlas, decal_sampler), uv_local.xz * decals.data[decal_index].orm_rect.zw + decals.data[decal_index].orm_rect.xy, 0.0).xyz;
+					decal_orm = textureLod(sampler2D(decal_atlas, decal_sampler), uv_local.xz * decal_orm_rect.zw + decal_orm_rect.xy, 0.0).xyz;
 				}
 				ao = half(mix(float(ao), decal_orm.r, decal_albedo.a));
 				roughness = half(mix(float(roughness), decal_orm.g, decal_albedo.a));
@@ -1761,14 +1779,14 @@ void main() {
 			//emission is additive, so its independent from albedo
 			vec4 decal_emission;
 			if (sc_decal_use_mipmaps()) {
-				decal_emission = textureGrad(sampler2D(decal_atlas_srgb, decal_sampler), uv_local.xz * decals.data[decal_index].emission_rect.zw + decals.data[decal_index].emission_rect.xy, ddx * decals.data[decal_index].emission_rect.zw, ddy * decals.data[decal_index].emission_rect.zw);
+				decal_emission = textureGrad(sampler2D(decal_atlas_srgb, decal_sampler), uv_local.xz * decal_emission_rect.zw + decal_emission_rect.xy, ddx * decal_emission_rect.zw, ddy * decal_emission_rect.zw);
 			} else {
-				decal_emission = textureLod(sampler2D(decal_atlas_srgb, decal_sampler), uv_local.xz * decals.data[decal_index].emission_rect.zw + decals.data[decal_index].emission_rect.xy, 0.0);
+				decal_emission = textureLod(sampler2D(decal_atlas_srgb, decal_sampler), uv_local.xz * decal_emission_rect.zw + decal_emission_rect.xy, 0.0);
 			}
 #ifdef PREMUL_ALPHA_USED
-			emission += hvec3(decal_emission.rgb * decal_emission.a * decals.data[decal_index].modulate.rgb * decals.data[decal_index].emission_energy * fade * float(alpha));
+			emission += hvec3(decal_emission.rgb * decal_emission.a * decal_modulate.rgb * decal_emission_energy * fade * float(alpha));
 #else
-			emission += hvec3(decal_emission.rgb * decal_emission.a * decals.data[decal_index].modulate.rgb * decals.data[decal_index].emission_energy * fade);
+			emission += hvec3(decal_emission.rgb * decal_emission.a * decal_modulate.rgb * decal_emission_energy * fade);
 #endif
 		}
 	}
@@ -2396,11 +2414,19 @@ void main() {
 
 #ifndef USE_VERTEX_LIGHTING
 	uint omni_light_count = sc_omni_lights(8);
+	if (omni_light_count > 0u) {
 	uvec2 omni_indices = instances.data[draw_call.instance_index].omni_lights;
 	for (uint i = 0; i < omni_light_count; i++) {
 		uint light_index = (i > 3) ? ((omni_indices.y >> ((i - 4) * 8)) & 0xFF) : ((omni_indices.x >> (i * 8)) & 0xFF);
 		if (light_index == 0xFF) {
 			break;
+		}
+		float omni_inv_radius = omni_lights.data[light_index].inv_radius;
+		if (omni_inv_radius < 0.0) {
+			break;
+		}
+		if (omni_inv_radius == 0.0) {
+			continue;
 		}
 
 		light_process_omni(light_index, vertex, view, normal, vertex_ddx, vertex_ddy, f0, roughness, metallic, scene_data.taa_frame_count, albedo, alpha, screen_uv, hvec3(1.0),
@@ -2426,13 +2452,22 @@ void main() {
 #endif
 				diffuse_light, direct_specular_light);
 	}
+	}
 
 	uint spot_light_count = sc_spot_lights(8);
+	if (spot_light_count > 0u) {
 	uvec2 spot_indices = instances.data[draw_call.instance_index].spot_lights;
 	for (uint i = 0; i < spot_light_count; i++) {
 		uint light_index = (i > 3) ? ((spot_indices.y >> ((i - 4) * 8)) & 0xFF) : ((spot_indices.x >> (i * 8)) & 0xFF);
 		if (light_index == 0xFF) {
 			break;
+		}
+		float spot_inv_radius = spot_lights.data[light_index].inv_radius;
+		if (spot_inv_radius < 0.0) {
+			break;
+		}
+		if (spot_inv_radius == 0.0) {
+			continue;
 		}
 
 		light_process_spot(light_index, vertex, view, normal, vertex_ddx, vertex_ddy, f0, roughness, metallic, scene_data.taa_frame_count, albedo, alpha, screen_uv, hvec3(1.0),
@@ -2458,8 +2493,10 @@ void main() {
 #endif
 				diffuse_light, direct_specular_light);
 	}
+	}
 
 	uint area_light_count = sc_area_lights(8);
+	if (area_light_count > 0u) {
 	uvec2 area_indices = instances.data[draw_call.instance_index].area_lights;
 	for (uint i = 0; i < area_light_count; i++) {
 		uint light_index = (i > 3) ? ((area_indices.y >> ((i - 4) * 8)) & 0xFF) : ((area_indices.x >> (i * 8)) & 0xFF);
@@ -2489,6 +2526,7 @@ void main() {
 				binormal, tangent, anisotropy,
 #endif
 				diffuse_light, direct_specular_light);
+	}
 	}
 #endif // !VERTEX_LIGHTING
 
