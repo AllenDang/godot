@@ -1677,6 +1677,39 @@ void RenderForwardMobile::_render_scene(RenderDataRD *p_render_data, const Color
 			}
 
 			if (scene_state.used_screen_texture || global_surface_data.screen_texture_used) {
+#if defined(ANDROID_ENABLED) || defined(IOS_ENABLED)
+				// Mobile TBDR (Adreno/Mali/Apple): allocate a dedicated half-resolution single-mip
+				// RB_TEX_BACK_COLOR instead of full-res RB_TEX_BLUR_0 + full mipmap chain.
+				// RenderSceneBuffersRD::get_back_buffer_texture() prefers RB_TEX_BACK_COLOR, and
+				// scene_forward_mobile.glsl samples color_buffer with normalized SCREEN_UV (no
+				// texelFetch/textureSize), cutting 2K RGBA16F copy bandwidth by >=75% and skipping
+				// per-frame raster mipmap passes.
+				if (rb->has_internal_texture()) {
+					if (!rb->has_texture(RB_SCOPE_BUFFERS, RB_TEX_BACK_COLOR)) {
+						const Size2i internal_size = rb->get_internal_size();
+						const Size2i back_size(MAX(1, internal_size.x / 2), MAX(1, internal_size.y / 2));
+						const uint32_t usage_bits = RD::TEXTURE_USAGE_SAMPLING_BIT | RD::TEXTURE_USAGE_CAN_COPY_TO_BIT | RD::TEXTURE_USAGE_COLOR_ATTACHMENT_BIT;
+						rb->create_texture(RB_SCOPE_BUFFERS, RB_TEX_BACK_COLOR, rb->get_base_data_format(), usage_bits, RD::TEXTURE_SAMPLES_1, back_size, 0U, 1U);
+					}
+
+					if (scene_state.used_screen_texture || (!is_reflection_probe && !external_screen_texture_warmed)) {
+						external_screen_texture_warmed = true;
+						const Size2i dest_size = rb->get_texture_slice_size(RB_SCOPE_BUFFERS, RB_TEX_BACK_COLOR, 0);
+						if (dest_size.x > 0 && dest_size.y > 0) {
+							RD::get_singleton()->draw_command_begin_label("Copy Screen Texture (Half-Res)");
+							for (uint32_t v = 0; v < rb->get_view_count(); v++) {
+								RID src_texture = rb->get_internal_texture(v);
+								RID dest = rb->get_texture_slice(RB_SCOPE_BUFFERS, RB_TEX_BACK_COLOR, v, 0);
+								RID dest_fb = FramebufferCacheRD::get_singleton()->get_cache(dest);
+								if (src_texture.is_valid() && dest_fb.is_valid()) {
+									copy_effects->copy_to_fb_rect(src_texture, dest_fb, Rect2i(0, 0, dest_size.x, dest_size.y));
+								}
+							}
+							RD::get_singleton()->draw_command_end_label();
+						}
+					}
+				}
+#else
 				_render_buffers_ensure_screen_texture(p_render_data);
 
 				if (scene_state.used_screen_texture || (!is_reflection_probe && !external_screen_texture_warmed)) {
@@ -1684,6 +1717,7 @@ void RenderForwardMobile::_render_scene(RenderDataRD *p_render_data, const Color
 					// Copy screen texture to backbuffer so we can read from it
 					_render_buffers_copy_screen_texture(p_render_data);
 				}
+#endif
 			}
 
 			if (use_msaa && has_depth_texture_override && !supports_depth_resolve) {
@@ -1740,9 +1774,9 @@ void RenderForwardMobile::_render_scene(RenderDataRD *p_render_data, const Color
 				const bool capture_vfx_frag_ts = prepare_external_color && !is_reflection_probe && !is_multiview &&
 						RD::get_singleton() != nullptr
 #ifdef ANDROID_ENABLED
-						// 5 Hz cadence on Android (every 12 frames) avoids starving ANGE's governor EMA
-						// while keeping Vulkan timestamp query overhead negligible on Adreno/Mali.
-						&& ((RSG::rasterizer->get_frame_number() % 12u) == 0u)
+						// 15 Hz cadence on Android (every 4 frames) lets ANGE's governor EMA react
+						// to 2K fragment overdraw in ~67ms while cutting timestamp query pairs by 75%.
+						&& ((RSG::rasterizer->get_frame_number() % 4u) == 0u)
 #endif
 						;
 				if (capture_vfx_frag_ts) {

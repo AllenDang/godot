@@ -33,7 +33,10 @@
 #include "core/extension/gdextension_qualification_internal.h"
 #include "core/extension/gdextension_scene_late_depth.h"
 #include "core/os/thread.h"
+#include "servers/rendering/renderer_compositor.h"
+#include "servers/rendering/renderer_viewport.h"
 #include "servers/rendering/rendering_device.h"
+#include "servers/rendering/rendering_server_globals.h"
 
 #include <algorithm>
 #include <cstring>
@@ -1383,6 +1386,39 @@ GDExtensionDeviceSessionResultV1 Registry::production_wave_compile_v1(
 	}
 
 	// Stage 5: Pre-bake RDG compute instruction stream per parity bank.
+	// Collect commutative write-only atomic sink trackers exempt from false WAW barriers:
+	// 1) FaultPlane buffers referenced by OR_FAULT StatusRing gathers (buffer byte_size > 4;
+	//    4-byte PersistentInstanceFaultGate / OutputVersionGate buffers MUST remain non-exempt
+	//    because CaptureAdmission / SystemParticle / MethodQualification / OutputPrep read them
+	//    via atomicOr(..., 0u) through READ_WRITE bindings — invisible to !usage_is_write scans —
+	//    and CaptureAdmission -> Body ordering on FaultPlane[2..3] relies on the shared 4-byte
+	//    gate trackers remaining serialized).
+	// 2) Attachment-global RecordRing stats/payload buffers (exempted per bank only when NO
+	//    dispatch in that bank binds them as READ_ONLY or indirect).
+	HashSet<RDG::ResourceTracker *> waw_exempt_trackers;
+	if (wave->status_ring_enabled && p_input->status_gathers != nullptr && p_input->status_gather_count > 0u) {
+		for (uint32_t i = 0; i < p_input->status_gather_count; ++i) {
+			const AngeProductionWaveStatusGatherItemV1 &g = p_input->status_gathers[i];
+			if ((g.flags & ANGE_WAVE_STATUS_OR_FAULT_V1) == 0u || g.src_resource_slot >= resolved_slots.size()) {
+				continue;
+			}
+			const ResolvedSlot &src_rs = resolved_slots[g.src_resource_slot];
+			if (src_rs.kind == SlotKind::STORAGE && (g.byte_size > 4u || src_rs.byte_size > 4u) &&
+					src_rs.buffer && src_rs.buffer->draw_tracker) {
+				waw_exempt_trackers.insert(src_rs.buffer->draw_tracker);
+			}
+		}
+	}
+	auto resolve_storage_tracker = [&](uint64_t p_rid) -> RDG::ResourceTracker * {
+		if (p_rid == 0ull) {
+			return nullptr;
+		}
+		const RenderingDevice::Buffer *rbuf = rd->storage_buffer_owner.get_or_null(RID::from_uint64(p_rid));
+		return rbuf ? rbuf->draw_tracker : nullptr;
+	};
+	RDG::ResourceTracker *const ring_stats_tracker = resolve_storage_tracker(attachment->cached_ring_stats_rid);
+	RDG::ResourceTracker *const ring_payload_tracker = resolve_storage_tracker(attachment->cached_ring_payload_rid);
+
 	for (uint32_t b = 0; b < bank_count; ++b) {
 		CompiledProductionWave::BankPlan &bank = wave->banks[b];
 		bank.dispatch_push_locs.resize(p_input->dispatch_count);
@@ -1457,6 +1493,38 @@ GDExtensionDeviceSessionResultV1 Registry::production_wave_compile_v1(
 		}
 
 		if (need_auto_levels && !bank_disps.is_empty()) {
+			bool ring_stats_waw_exempt = (ring_stats_tracker != nullptr);
+			bool ring_payload_waw_exempt = (ring_payload_tracker != nullptr);
+			if (ring_stats_waw_exempt || ring_payload_waw_exempt) {
+				for (uint32_t k = 0; k < bank_disps.size() && (ring_stats_waw_exempt || ring_payload_waw_exempt); ++k) {
+					const AngeProductionWaveDispatchItemV1 &d = p_input->dispatches[bank_disps[k].orig_index];
+					for (uint32_t si = 0; si < d.set_count; ++si) {
+						const RenderingDevice::UniformSet *us = resolved_slots[d.first_set_slot + si].uniform_set;
+						for (int ti = 0; ti < us->draw_trackers.size(); ++ti) {
+							if (usage_is_write(us->draw_trackers_usage[ti])) {
+								continue;
+							}
+							RDG::ResourceTracker *trk = us->draw_trackers[ti];
+							if (ring_stats_waw_exempt && trk == ring_stats_tracker) {
+								ring_stats_waw_exempt = false;
+							}
+							if (ring_payload_waw_exempt && trk == ring_payload_tracker) {
+								ring_payload_waw_exempt = false;
+							}
+						}
+					}
+					if ((d.flags & ANGE_WAVE_DISPATCH_INDIRECT_V1) != 0u) {
+						RDG::ResourceTracker *ind_trk = resolved_slots[d.groups_x].buffer->draw_tracker;
+						if (ring_stats_waw_exempt && ind_trk == ring_stats_tracker) {
+							ring_stats_waw_exempt = false;
+						}
+						if (ring_payload_waw_exempt && ind_trk == ring_payload_tracker) {
+							ring_payload_waw_exempt = false;
+						}
+					}
+				}
+			}
+
 			HashMap<RDG::ResourceTracker *, uint32_t> last_write_level;
 			HashMap<RDG::ResourceTracker *, uint32_t> last_read_level;
 			for (uint32_t k = 0; k < bank_disps.size(); ++k) {
@@ -1466,10 +1534,17 @@ GDExtensionDeviceSessionResultV1 Registry::production_wave_compile_v1(
 					if (!p_trk) {
 						return;
 					}
-					if (uint32_t *w_lvl = last_write_level.getptr(p_trk)) {
-						lvl = MAX(lvl, *w_lvl + 1u);
+					const bool is_write = usage_is_write(p_usage);
+					const bool is_waw_exempt = is_write &&
+							(waw_exempt_trackers.has(p_trk) ||
+									(ring_stats_waw_exempt && p_trk == ring_stats_tracker) ||
+									(ring_payload_waw_exempt && p_trk == ring_payload_tracker));
+					if (!is_waw_exempt) {
+						if (uint32_t *w_lvl = last_write_level.getptr(p_trk)) {
+							lvl = MAX(lvl, *w_lvl + 1u);
+						}
 					}
-					if (usage_is_write(p_usage)) {
+					if (is_write) {
 						if (uint32_t *r_lvl = last_read_level.getptr(p_trk)) {
 							lvl = MAX(lvl, *r_lvl + 1u);
 						}
@@ -2469,11 +2544,41 @@ GDExtensionDeviceSessionResultV1 Registry::production_wave_execute_v1(
 
 	// Cmd 2: Single precompiled compute list with in-place patches + merged trackers.
 	if (bank.dispatch_count > 0u) {
+#if defined(ANDROID_ENABLED) || defined(IOS_ENABLED)
+		bool emit_t2_ts = false;
+		uint32_t t2_ts_id = 0u;
+		if (uint32_t(rd->frame) < rd->frames.size()) {
+			const auto &gpu_frame = rd->frames[rd->frame];
+			// Align 1-in-4 (15 Hz) mobile compute timestamp cadence with render_forward_mobile's
+			// ange_vfx_frag_b/e gate ((RSG::rasterizer->get_frame_number() % 4u) == 0u).
+			// Waves executed during _process() / frame_pre_draw record into the upcoming GPU frame
+			// before begin_frame() increments rasterizer->get_frame_number() (F - 1 -> F), whereas
+			// waves executed inside _draw() camera callbacks already observe F.
+			const uint64_t target_frame = RSG::rasterizer
+					? (RSG::rasterizer->get_frame_number() +
+							((RSG::viewport && RSG::viewport->is_camera_invocation_active()) ? 0ull : 1ull))
+					: gpu_frame.index;
+			if ((target_frame & 3ull) == 0ull && gpu_frame.timestamp_pool &&
+					gpu_frame.timestamp_count < rd->max_timestamp_query_elements &&
+					rd->max_timestamp_query_elements - gpu_frame.timestamp_count >= 2u) {
+				static uint32_t s_t2_ts_seq = 0u;
+				t2_ts_id = 32u + ((s_t2_ts_seq++) & 31u);
+				emit_t2_ts = true;
+				rd->_insert_recorded_timestamp("ange_vfx_sim_b_" + itos(t2_ts_id));
+			}
+		}
+#endif
 		rd->draw_graph.add_precompiled_compute_list(
 				bank.compute_list,
 				VectorView(tls_patches.ptr(), tls_patches.size()),
 				VectorView(tls_extra_trackers.ptr(), tls_extra_trackers.size()),
 				VectorView(tls_extra_usages.ptr(), tls_extra_usages.size()));
+#if defined(ANDROID_ENABLED) || defined(IOS_ENABLED)
+		if (emit_t2_ts && uint32_t(rd->frame) < rd->frames.size() &&
+				rd->frames[rd->frame].timestamp_count < rd->max_timestamp_query_elements) {
+			rd->_insert_recorded_timestamp("ange_vfx_sim_e_" + itos(t2_ts_id));
+		}
+#endif
 	}
 
 	// Cmd 3: Coalesced StatusRing gather + lightweight completion callback (also frees FrameParamRing slot).
