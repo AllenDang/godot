@@ -849,6 +849,12 @@ public:
 		BufferCopyRegion region;
 	};
 
+	struct BufferBatchClear {
+		BufferID buffer;
+		uint64_t offset = 0;
+		uint64_t size = 0;
+	};
+
 	struct WaveStatusGatherDesc {
 		BufferID source;
 		uint64_t src_byte_offset = 0;
@@ -876,6 +882,14 @@ public:
 	};
 
 	virtual void command_clear_buffer(CommandBufferID p_cmd_buffer, BufferID p_buffer, uint64_t p_offset, uint64_t p_size) = 0;
+	virtual void command_clear_buffer_batch(CommandBufferID p_cmd_buffer, VectorView<BufferBatchClear> p_clears) {
+		for (uint32_t i = 0; i < p_clears.size(); ++i) {
+			const BufferBatchClear &c = p_clears[i];
+			if (c.buffer.id && c.size > 0u) {
+				command_clear_buffer(p_cmd_buffer, c.buffer, c.offset, c.size);
+			}
+		}
+	}
 	virtual void command_copy_buffer(CommandBufferID p_cmd_buffer, BufferID p_src_buffer, BufferID p_dst_buffer, VectorView<BufferCopyRegion> p_regions) = 0;
 	virtual void command_copy_buffer_batch(CommandBufferID p_cmd_buffer, VectorView<BufferBatchCopy> p_copies);
 	// Coalesces wave status gathers into p_dst_status_buffer at p_dst_slot_byte_offset,
@@ -895,6 +909,10 @@ public:
 			void *p_completion_userdata);
 	// Non-blocking poll for drivers whose wave completion callbacks are fence-backed (e.g. Vulkan).
 	virtual void poll_wave_completions() {}
+	// Returns true when batched buffer clear/copy/status-gather commands execute in
+	// PIPELINE_STAGE_COMPUTE_SHADER_BIT with shader read/write accesses (e.g. Vulkan BDA compute
+	// transfer), allowing RenderingDeviceGraph to synchronize them natively in compute stage.
+	virtual bool supports_compute_batch_transfers() const { return false; }
 
 	virtual void command_copy_texture(CommandBufferID p_cmd_buffer, TextureID p_src_texture, TextureLayout p_src_texture_layout, TextureID p_dst_texture, TextureLayout p_dst_texture_layout, VectorView<TextureCopyRegion> p_regions) = 0;
 	virtual void command_resolve_texture(CommandBufferID p_cmd_buffer, TextureID p_src_texture, TextureLayout p_src_texture_layout, uint32_t p_src_layer, uint32_t p_src_mipmap, TextureID p_dst_texture, TextureLayout p_dst_texture_layout, uint32_t p_dst_layer, uint32_t p_dst_mipmap) = 0;

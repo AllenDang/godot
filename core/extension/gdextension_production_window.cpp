@@ -35,8 +35,11 @@
 #include "core/extension/gdextension_record_source.h"
 #include "core/extension/gdextension_scene_phase_bind.h"
 #include "core/os/thread.h"
+#include "servers/rendering/renderer_compositor.h"
+#include "servers/rendering/renderer_viewport.h"
 #include "servers/rendering/rendering_device.h"
 #include "servers/rendering/rendering_server_default.h"
+#include "servers/rendering/rendering_server_globals.h"
 
 #include "servers/rendering/renderer_scene_cull.h"
 #include "servers/rendering/renderer_rd/storage_rd/particles_storage.h"
@@ -5086,22 +5089,96 @@ void Registry::production_begin_simulation_timestamp(ProductionPhysicalContextRe
 		return;
 	}
 	auto &scope = *production_physical_frame;
-	if (request->next_action >= request->action_count || scope.profile_frame >= 0 ||
+	if (request->next_action >= request->action_count ||
 			uint32_t(device->frame) >= device->frames.size() ||
 			device->_recording_error() != OK || device->compute_list.active ||
 			device->draw_list.active || device->raytracing_list.active) {
 		return;
 	}
-	const auto &gpu_frame = device->frames[device->frame];
-	if (!gpu_frame.timestamp_pool || gpu_frame.timestamp_count >= device->max_timestamp_query_elements ||
-			device->max_timestamp_query_elements - gpu_frame.timestamp_count < 2) {
+	// If an earlier span is still open in this physical frame, only rotate to a new span
+	// once the previous span actually recorded graph work (prevents duplicate empty spans).
+	if (scope.profile_frame >= 0 && request->graph_count <= scope.profile_graph_begin) {
 		return;
 	}
+	const auto &gpu_frame = device->frames[device->frame];
+	if (!gpu_frame.timestamp_pool) {
+		return;
+	}
+#if defined(ANDROID_ENABLED) || defined(IOS_ENABLED)
+	// Align 1-in-4 (15 Hz) mobile Tier-1 compute timestamp cadence with Tier-2 waves and
+	// render_forward_mobile's ange_vfx_frag_b/e gate.
+	const uint64_t target_frame = RSG::rasterizer
+			? (RSG::rasterizer->get_frame_number() +
+					  ((RSG::viewport && RSG::viewport->is_camera_invocation_active()) ? 0ull : 1ull))
+			: gpu_frame.index;
+	if ((target_frame & 3ull) != 0ull) {
+		return;
+	}
+	constexpr uint32_t kMaxTier1PairsPerFrame = 4u;
+#else
+	constexpr uint32_t kMaxTier1PairsPerFrame = 32u;
+#endif
+	struct Tier1TimestampFrameState {
+		const Registry *registry = nullptr;
+		const RenderingDevice *device = nullptr;
+		int frame = -1;
+		uint64_t epoch = 0;
+		uint32_t used_id_mask = 0u;
+		uint32_t pair_count = 0u;
+		uint32_t next_id = 0u;
+	};
+	static Tier1TimestampFrameState s_tier1_ts_state;
+	if (s_tier1_ts_state.registry != this || s_tier1_ts_state.device != device ||
+			s_tier1_ts_state.frame != device->frame ||
+			s_tier1_ts_state.epoch != gpu_frame.qualification_epoch ||
+			gpu_frame.timestamp_count == 0) {
+		s_tier1_ts_state.registry = this;
+		s_tier1_ts_state.device = device;
+		s_tier1_ts_state.frame = device->frame;
+		s_tier1_ts_state.epoch = gpu_frame.qualification_epoch;
+		s_tier1_ts_state.used_id_mask = 0u;
+		s_tier1_ts_state.pair_count = 0u;
+		s_tier1_ts_state.next_id = 0u;
+	}
+	if (s_tier1_ts_state.pair_count >= kMaxTier1PairsPerFrame) {
+		return;
+	}
+	const bool closing_prev = scope.profile_frame >= 0 &&
+			scope.profile_frame == device->frame &&
+			scope.profile_epoch == gpu_frame.qualification_epoch;
+	const uint32_t needed_slots = closing_prev ? 3u : 2u;
+	if (gpu_frame.timestamp_count >= device->max_timestamp_query_elements ||
+			device->max_timestamp_query_elements - gpu_frame.timestamp_count < needed_slots) {
+		return;
+	}
+	// Reserve distinct Tier-1 IDs strictly in 0..31 so they never collide with Tier-2's 32..63
+	// or with an earlier Tier-1 request in the same GPU frame.
+	uint32_t resolved_id = UINT32_MAX;
+	if (profile_id < 32u && (s_tier1_ts_state.used_id_mask & (1u << profile_id)) == 0u) {
+		resolved_id = profile_id;
+	} else {
+		for (uint32_t k = 0u; k < 32u; ++k) {
+			const uint32_t cand = (s_tier1_ts_state.next_id + k) & 31u;
+			if ((s_tier1_ts_state.used_id_mask & (1u << cand)) == 0u) {
+				resolved_id = cand;
+				break;
+			}
+		}
+	}
+	if (resolved_id == UINT32_MAX) {
+		return;
+	}
+	if (closing_prev) {
+		device->_insert_recorded_timestamp("ange_vfx_sim_e_" + itos(scope.profile_id));
+	}
+	s_tier1_ts_state.used_id_mask |= (1u << resolved_id);
+	s_tier1_ts_state.pair_count += 1u;
+	s_tier1_ts_state.next_id = (resolved_id + 1u) & 31u;
 	scope.profile_frame = device->frame;
 	scope.profile_epoch = gpu_frame.qualification_epoch;
-	scope.profile_id = profile_id;
+	scope.profile_id = resolved_id;
 	scope.profile_graph_begin = request->graph_count;
-	device->_insert_recorded_timestamp("ange_vfx_sim_b_" + itos(profile_id));
+	device->_insert_recorded_timestamp("ange_vfx_sim_b_" + itos(resolved_id));
 }
 
 GDExtensionDeviceSessionResultV1 Registry::production_close_segment_v2(ProductionPhysicalContextRef context, GDExtensionProductionRequestRefV1 ref, GDExtensionProductionSegmentV2 *out, uint32_t expected_contract) {

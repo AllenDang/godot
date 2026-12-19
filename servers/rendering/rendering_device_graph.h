@@ -183,6 +183,7 @@ public:
 			TYPE_BOTTOM_LEVEL_ACCELERATION_STRUCTURE_BUILD,
 			TYPE_TOP_LEVEL_ACCELERATION_STRUCTURE_BUILD,
 			TYPE_BUFFER_CLEAR,
+			TYPE_BUFFER_CLEAR_BATCH,
 			TYPE_BUFFER_COPY,
 			TYPE_BUFFER_GET_DATA,
 			TYPE_BUFFER_UPDATE,
@@ -230,6 +231,7 @@ public:
 	};
 
 	using RecordedBufferBatchCopy = RDD::BufferBatchCopy;
+	using RecordedBufferBatchClear = RDD::BufferBatchClear;
 
 	struct RecordedBufferToTextureCopy {
 		RDD::BufferID from_buffer;
@@ -513,6 +515,18 @@ private:
 		RDD::BufferID buffer;
 		uint32_t offset = 0;
 		uint32_t size = 0;
+	};
+
+	struct RecordedBufferClearBatchCommand : RecordedCommand {
+		uint32_t clears_count = 0;
+
+		_FORCE_INLINE_ RecordedBufferBatchClear *clears() {
+			return reinterpret_cast<RecordedBufferBatchClear *>(&this[1]);
+		}
+
+		_FORCE_INLINE_ const RecordedBufferBatchClear *clears() const {
+			return reinterpret_cast<const RecordedBufferBatchClear *>(&this[1]);
+		}
 	};
 
 	struct RecordedBufferCopyCommand : RecordedCommand {
@@ -1068,6 +1082,7 @@ private:
 	bool driver_buffers_require_transitions : 1;
 	bool driver_coalesce_compute_passes : 1;
 	bool driver_uses_level_fences : 1;
+	bool driver_compute_batch_transfers : 1;
 	WorkaroundsState workarounds_state;
 	TightLocalVector<Frame> frames;
 	uint32_t frame = 0;
@@ -1128,6 +1143,7 @@ public:
 	void add_blas_build(RDD::AccelerationStructureID p_blas, RDD::BufferID p_scratch_buffer, ResourceTracker *p_dst_tracker, VectorView<ResourceTracker *> p_src_trackers);
 	void add_tlas_build(RDD::AccelerationStructureID p_tlas, RDD::BufferID p_scratch_buffer, RDD::BufferID p_instance_buffer, uint32_t p_instance_offset, uint32_t p_instance_count, ResourceTracker *p_dst_tracker, VectorView<ResourceTracker *> p_src_trackers);
 	void add_buffer_clear(RDD::BufferID p_dst, ResourceTracker *p_dst_tracker, uint32_t p_offset, uint32_t p_size);
+	RecordHandle add_buffer_clear_batch(VectorView<RecordedBufferBatchClear> p_clears, VectorView<ResourceTracker *> p_unique_dst_trackers);
 	RecordHandle add_buffer_copy(RDD::BufferID p_src, ResourceTracker *p_src_tracker, RDD::BufferID p_dst, ResourceTracker *p_dst_tracker, RDD::BufferCopyRegion p_region);
 	RecordHandle add_buffer_get_data(RDD::BufferID p_src, ResourceTracker *p_src_tracker, RDD::BufferID p_dst, RDD::BufferCopyRegion p_region);
 	RecordHandle add_buffer_update(RDD::BufferID p_dst, ResourceTracker *p_dst_tracker, VectorView<RecordedBufferCopy> p_buffer_copies);

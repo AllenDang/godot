@@ -378,6 +378,8 @@ public:
 	void copy_depth_to_fb(RID p_source_depth_texture, RID p_dest_depth_framebuffer);
 	void composite_premul_to_fb(RID p_source_rd_texture, RID p_dest_framebuffer, const Rect2i &p_rect);
 	void composite_premul_bilateral_to_fb(RID p_source_color_texture, RID p_source_half_depth_texture, RID p_source_full_depth_texture, const Size2i &p_half_size, float p_z_near, float p_z_far, bool p_is_orthogonal, RID p_dest_framebuffer, const Rect2i &p_rect);
+	void composite_premul_in_draw_list(RD::DrawListID p_draw_list, RD::FramebufferFormatID p_fb_format, RID p_source_rd_texture);
+	void composite_premul_bilateral_in_draw_list(RD::DrawListID p_draw_list, RD::FramebufferFormatID p_fb_format, RID p_source_color_texture, RID p_source_half_depth_texture, RID p_source_full_depth_texture, const Size2i &p_half_size, float p_z_near, float p_z_far, bool p_is_orthogonal);
 	void warm_particle_depth_copy_pipeline();
 	void warm_half_res_alpha_pipelines(RD::FramebufferFormatID p_color_fb_format, RD::DataFormat p_depth_format);
 	void copy_to_atlas_fb(RID p_source_rd_texture, RID p_dest_framebuffer, const Rect2 &p_uv_rect, RD::DrawListID p_draw_list, bool p_flip_y = false, bool p_panorama = false);

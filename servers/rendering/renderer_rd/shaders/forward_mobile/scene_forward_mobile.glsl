@@ -1662,7 +1662,7 @@ void main() {
 	vec3 vertex_ddy = vec3(0.0);
 #if !defined(USE_INSTANCE192_OUTPUT) && !defined(USE_INDEXED144_VERTEX_INPUT)
 	uint decal_count = sc_decals(8);
-	bool need_vertex_dd = (decal_count > 0u);
+	bool need_vertex_dd = (decal_count > 0u) && sc_decal_use_mipmaps();
 #else
 	bool need_vertex_dd = false;
 #endif
@@ -1676,15 +1676,22 @@ void main() {
 #if !defined(USE_INSTANCE192_OUTPUT) && !defined(USE_INDEXED144_VERTEX_INPUT)
 	if (decal_count > 0u) {
 	uvec2 decal_indices = instances.data[draw_call.instance_index].decals;
+	uint instance_layer_mask = instances.data[draw_call.instance_index].layer_mask;
 	for (uint i = 0; i < decal_count; i++) {
 		uint decal_index = (i > 3) ? ((decal_indices.y >> ((i - 4) * 8)) & 0xFF) : ((decal_indices.x >> (i * 8)) & 0xFF);
 		if (decal_index == 0xFF) {
 			break;
 		}
-		if (!bool(decals.data[decal_index].mask & instances.data[draw_call.instance_index].layer_mask)) {
+		float decal_inv_ext_x = decals.data[decal_index].inv_extents.x;
+		if (decal_inv_ext_x < 0.0) {
+			break;
+		}
+		if (decal_inv_ext_x == 0.0 || !bool(decals.data[decal_index].mask & instance_layer_mask)) {
 			continue;
 		}
-		if (decals.data[decal_index].albedo_rect == vec4(0.0) && decals.data[decal_index].emission_rect == vec4(0.0)) {
+		bool has_albedo = (decals.data[decal_index].albedo_rect.z > 0.0) && (decals.data[decal_index].modulate.a > 0.0);
+		bool has_emission = (decals.data[decal_index].emission_rect.z > 0.0) && (decals.data[decal_index].emission_energy > 0.0);
+		if (!has_albedo && !has_emission) {
 			continue;
 		}
 
@@ -1698,12 +1705,19 @@ void main() {
 		if (decals.data[decal_index].normal_fade > 0.0) {
 			fade *= smoothstep(decals.data[decal_index].normal_fade, 1.0, dot(vec3(geo_normal), decals.data[decal_index].normal) * 0.5 + 0.5);
 		}
+		if (fade <= 0.0) {
+			continue;
+		}
 
-		//we need ddx/ddy for mipmaps, so simulate them
-		vec2 ddx = (decals.data[decal_index].xform * vec4(vertex_ddx, 0.0)).xz;
-		vec2 ddy = (decals.data[decal_index].xform * vec4(vertex_ddy, 0.0)).xz;
+		vec2 ddx = vec2(0.0);
+		vec2 ddy = vec2(0.0);
+		if (sc_decal_use_mipmaps()) {
+			//we need ddx/ddy for mipmaps, so simulate them
+			ddx = (decals.data[decal_index].xform * vec4(vertex_ddx, 0.0)).xz;
+			ddy = (decals.data[decal_index].xform * vec4(vertex_ddy, 0.0)).xz;
+		}
 
-		if (decals.data[decal_index].albedo_rect != vec4(0.0)) {
+		if (has_albedo) {
 			//has albedo
 			vec4 decal_albedo;
 			if (sc_decal_use_mipmaps()) {
@@ -1715,7 +1729,7 @@ void main() {
 			decal_albedo.a *= fade;
 			albedo = hvec3(mix(vec3(albedo), decal_albedo.rgb, decal_albedo.a * decals.data[decal_index].albedo_mix));
 
-			if (decals.data[decal_index].normal_rect != vec4(0.0)) {
+			if (decals.data[decal_index].normal_rect.z > 0.0) {
 				vec3 decal_normal;
 				if (sc_decal_use_mipmaps()) {
 					decal_normal = textureGrad(sampler2D(decal_atlas, decal_sampler), uv_local.xz * decals.data[decal_index].normal_rect.zw + decals.data[decal_index].normal_rect.xy, ddx * decals.data[decal_index].normal_rect.zw, ddy * decals.data[decal_index].normal_rect.zw).xyz;
@@ -1730,7 +1744,7 @@ void main() {
 				normal = hvec3(normalize(mix(vec3(normal), decal_normal, decal_albedo.a)));
 			}
 
-			if (decals.data[decal_index].orm_rect != vec4(0.0)) {
+			if (decals.data[decal_index].orm_rect.z > 0.0) {
 				vec3 decal_orm;
 				if (sc_decal_use_mipmaps()) {
 					decal_orm = textureGrad(sampler2D(decal_atlas, decal_sampler), uv_local.xz * decals.data[decal_index].orm_rect.zw + decals.data[decal_index].orm_rect.xy, ddx * decals.data[decal_index].orm_rect.zw, ddy * decals.data[decal_index].orm_rect.zw).xyz;
@@ -1743,7 +1757,7 @@ void main() {
 			}
 		}
 
-		if (decals.data[decal_index].emission_rect != vec4(0.0)) {
+		if (has_emission) {
 			//emission is additive, so its independent from albedo
 			vec4 decal_emission;
 			if (sc_decal_use_mipmaps()) {
@@ -1787,6 +1801,12 @@ void main() {
 #ifndef MODE_UNSHADED
 	// Used in regular draw pass and when drawing SDFs for SDFGI and materials for VoxelGI.
 	emission *= half(scene_data.emissive_exposure_normalization);
+#endif
+
+#if !defined(MODE_RENDER_DEPTH) && !defined(MODE_UNSHADED)
+#if defined(USE_INSTANCE192_OUTPUT) && defined(PREMUL_ALPHA_USED) && !defined(USE_SHADOW_TO_OPACITY)
+	if (premul_alpha > half(0.001)) {
+#endif
 #endif
 
 #if !defined(MODE_RENDER_DEPTH) && !defined(MODE_UNSHADED)
@@ -2138,7 +2158,7 @@ void main() {
 
 	uint directional_lights_count = sc_directional_lights(scene_data.directional_light_count);
 	if (directional_lights_count > 0) {
-#ifndef SHADOWS_DISABLED
+#if !defined(SHADOWS_DISABLED) && !(defined(USE_INSTANCE192_OUTPUT) && defined(PREMUL_ALPHA_USED))
 		// Do shadow and lighting in two passes to reduce register pressure
 		half shadows[8];
 
@@ -2322,7 +2342,7 @@ void main() {
 			// We're not doing light transmittence
 
 			half shadow = half(1.0);
-#ifndef SHADOWS_DISABLED
+#if !defined(SHADOWS_DISABLED) && !(defined(USE_INSTANCE192_OUTPUT) && defined(PREMUL_ALPHA_USED))
 			shadow = mix(half(1.0), shadows[i], half(directional_lights.data[i].shadow_opacity));
 #endif
 			blur_shadow(shadow);
@@ -2473,6 +2493,12 @@ void main() {
 #endif // !VERTEX_LIGHTING
 
 #endif //!defined(MODE_RENDER_DEPTH) && !defined(MODE_UNSHADED)
+
+#if !defined(MODE_RENDER_DEPTH) && !defined(MODE_UNSHADED)
+#if defined(USE_INSTANCE192_OUTPUT) && defined(PREMUL_ALPHA_USED) && !defined(USE_SHADOW_TO_OPACITY)
+	} // if (premul_alpha > half(0.001))
+#endif
+#endif
 
 #ifdef USE_SHADOW_TO_OPACITY
 #ifndef MODE_RENDER_DEPTH

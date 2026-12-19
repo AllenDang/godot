@@ -51,6 +51,7 @@ RenderingDeviceGraph::RenderingDeviceGraph() {
 	driver_buffers_require_transitions = false;
 	driver_coalesce_compute_passes = false;
 	driver_uses_level_fences = false;
+	driver_compute_batch_transfers = false;
 }
 
 RenderingDeviceGraph::~RenderingDeviceGraph() {
@@ -120,6 +121,9 @@ bool RenderingDeviceGraph::contains_record(const RecordHandle &p_handle) const {
 		}
 		if (command->type == RecordedCommand::TYPE_BUFFER_UPDATE_BATCH || command->type == RecordedCommand::TYPE_BUFFER_GET_DATA_BATCH) {
 			return p_handle.offset < static_cast<const RecordedBufferBatchCommand *>(command)->copies_count;
+		}
+		if (command->type == RecordedCommand::TYPE_BUFFER_CLEAR_BATCH) {
+			return p_handle.offset < static_cast<const RecordedBufferClearBatchCommand *>(command)->clears_count;
 		}
 		if (p_handle.offset != 0) {
 			return false;
@@ -547,6 +551,11 @@ bool RenderingDeviceGraph::resolve_record_command_buffer_slot_batch(const Record
 			r_cached_index = p_handle.index;
 			r_cached_slot = r_slot;
 			r_cached_limit = static_cast<const RecordedBufferBatchCommand *>(command)->copies_count;
+		} else if (command->type == RecordedCommand::TYPE_BUFFER_CLEAR_BATCH) {
+			r_cached_kind = 1;
+			r_cached_index = p_handle.index;
+			r_cached_slot = r_slot;
+			r_cached_limit = static_cast<const RecordedBufferClearBatchCommand *>(command)->clears_count;
 		}
 	} else if (p_handle.kind == 2 && compute_record_offsets_sorted) {
 		r_cached_kind = 2;
@@ -1888,6 +1897,12 @@ void RenderingDeviceGraph::_run_render_commands(int32_t p_level, const RecordedC
 				}
 				driver->command_clear_buffer(r_command_buffer, buffer_clear_command->buffer, buffer_clear_command->offset, buffer_clear_command->size);
 			} break;
+			case RecordedCommand::TYPE_BUFFER_CLEAR_BATCH: {
+				const RecordedBufferClearBatchCommand *batch_command = reinterpret_cast<const RecordedBufferClearBatchCommand *>(command);
+				const RecordedBufferBatchClear *batch_clears = batch_command->clears();
+				const uint32_t count = batch_command->clears_count;
+				driver->command_clear_buffer_batch(r_command_buffer, VectorView(batch_clears, count));
+			} break;
 			case RecordedCommand::TYPE_BUFFER_COPY: {
 				const RecordedBufferCopyCommand *buffer_copy_command = reinterpret_cast<const RecordedBufferCopyCommand *>(command);
 				if (unlikely(!buffer_copy_command->source.id || !buffer_copy_command->destination.id)) {
@@ -2139,6 +2154,7 @@ void RenderingDeviceGraph::_run_label_command_change(RDD::CommandBufferID p_comm
 
 				switch (command->type) {
 					case RecordedCommand::TYPE_BUFFER_CLEAR:
+					case RecordedCommand::TYPE_BUFFER_CLEAR_BATCH:
 					case RecordedCommand::TYPE_BUFFER_COPY:
 					case RecordedCommand::TYPE_BUFFER_GET_DATA:
 					case RecordedCommand::TYPE_BUFFER_UPDATE:
@@ -2330,6 +2346,10 @@ void RenderingDeviceGraph::_print_render_commands(const RecordedCommandSort *p_s
 			case RecordedCommand::TYPE_BUFFER_CLEAR: {
 				const RecordedBufferClearCommand *buffer_clear_command = reinterpret_cast<const RecordedBufferClearCommand *>(command);
 				print_line(command_index, "LEVEL", command_level, "BUFFER CLEAR DESTINATION", itos(buffer_clear_command->buffer.id));
+			} break;
+			case RecordedCommand::TYPE_BUFFER_CLEAR_BATCH: {
+				const RecordedBufferClearBatchCommand *batch_command = reinterpret_cast<const RecordedBufferClearBatchCommand *>(command);
+				print_line(command_index, "LEVEL", command_level, "BUFFER CLEAR BATCH CLEARS", batch_command->clears_count);
 			} break;
 			case RecordedCommand::TYPE_BUFFER_COPY: {
 				const RecordedBufferCopyCommand *buffer_copy_command = reinterpret_cast<const RecordedBufferCopyCommand *>(command);
@@ -2627,6 +2647,7 @@ void RenderingDeviceGraph::initialize(RDD *p_driver, RenderPassCreationFunction 
 	driver_buffers_require_transitions = driver->api_trait_get(RDD::API_TRAIT_BUFFERS_REQUIRE_TRANSITIONS);
 	driver_coalesce_compute_passes = driver->api_trait_get(RDD::API_TRAIT_COALESCE_COMPUTE_PASSES);
 	driver_uses_level_fences = driver->api_trait_get(RDD::API_TRAIT_LEVEL_FENCE_SYNCHRONIZATION);
+	driver_compute_batch_transfers = driver->supports_compute_batch_transfers();
 }
 
 void RenderingDeviceGraph::finalize() {
@@ -2767,6 +2788,45 @@ void RenderingDeviceGraph::add_buffer_clear(RDD::BufferID p_dst, ResourceTracker
 	_add_command_to_graph(&p_dst_tracker, &usage, 1, command_index, command);
 }
 
+RenderingDeviceGraph::RecordHandle RenderingDeviceGraph::add_buffer_clear_batch(VectorView<RecordedBufferBatchClear> p_clears, VectorView<ResourceTracker *> p_unique_dst_trackers) {
+	if (p_clears.size() == 0) {
+		return RecordHandle();
+	}
+	const size_t clears_bytes = size_t(p_clears.size()) * sizeof(RecordedBufferBatchClear);
+	const uint64_t command_size = sizeof(RecordedBufferClearBatchCommand) + clears_bytes;
+	int32_t command_index;
+	RecordedBufferClearBatchCommand *command = static_cast<RecordedBufferClearBatchCommand *>(_allocate_command(command_size, command_index));
+	command->type = RecordedCommand::TYPE_BUFFER_CLEAR_BATCH;
+	command->clears_count = p_clears.size();
+	memcpy(static_cast<void *>(command->clears()), p_clears.ptr(), clears_bytes);
+
+	ResourceUsage usage;
+	if (driver_compute_batch_transfers) {
+		command->self_stages = RDD::PIPELINE_STAGE_COMPUTE_SHADER_BIT;
+		usage = RESOURCE_USAGE_STORAGE_BUFFER_READ_WRITE;
+	} else if (driver_clears_with_copy_engine) {
+		command->self_stages = RDD::PIPELINE_STAGE_COPY_BIT;
+		usage = RESOURCE_USAGE_COPY_TO;
+	} else {
+		command->self_stages = RDD::PIPELINE_STAGE_CLEAR_STORAGE_BIT;
+		usage = RESOURCE_USAGE_STORAGE_BUFFER_READ_WRITE;
+	}
+
+	if (p_unique_dst_trackers.size() > 0) {
+		thread_local LocalVector<ResourceUsage> tls_clear_usages;
+		if (tls_clear_usages.size() < p_unique_dst_trackers.size() || tls_clear_usages[0] != usage) {
+			tls_clear_usages.resize(p_unique_dst_trackers.size());
+			for (uint32_t i = 0; i < tls_clear_usages.size(); ++i) {
+				tls_clear_usages[i] = usage;
+			}
+		}
+		_add_command_to_graph(const_cast<ResourceTracker **>(p_unique_dst_trackers.ptr()), tls_clear_usages.ptr(), p_unique_dst_trackers.size(), command_index, command);
+	} else {
+		_add_command_to_graph(nullptr, nullptr, 0, command_index, command);
+	}
+	return { graph_instance, uint64_t(tracking_frame), 1, uint32_t(command_index), 0 };
+}
+
 RenderingDeviceGraph::RecordHandle RenderingDeviceGraph::add_buffer_copy(RDD::BufferID p_src, ResourceTracker *p_src_tracker, RDD::BufferID p_dst, ResourceTracker *p_dst_tracker, RDD::BufferCopyRegion p_region) {
 	// Source tracker is allowed to be null as it could be a read-only buffer.
 	DEV_ASSERT(p_dst_tracker != nullptr);
@@ -2835,17 +2895,17 @@ RenderingDeviceGraph::RecordHandle RenderingDeviceGraph::add_buffer_get_data_bat
 	int32_t command_index;
 	RecordedBufferBatchCommand *command = static_cast<RecordedBufferBatchCommand *>(_allocate_command(command_size, command_index));
 	command->type = RecordedCommand::TYPE_BUFFER_GET_DATA_BATCH;
-	command->self_stages = RDD::PIPELINE_STAGE_COPY_BIT;
+	command->self_stages = driver_compute_batch_transfers ? RDD::PIPELINE_STAGE_COMPUTE_SHADER_BIT : RDD::PIPELINE_STAGE_COPY_BIT;
 	command->copies_count = p_copies.size();
 	memcpy(command->copies(), p_copies.ptr(), copies_bytes);
 
 	if (p_unique_src_trackers.size() > 0) {
+		const ResourceUsage read_usage = driver_compute_batch_transfers ? RESOURCE_USAGE_STORAGE_BUFFER_READ : RESOURCE_USAGE_COPY_FROM;
 		thread_local LocalVector<ResourceUsage> tls_read_usages;
-		if (tls_read_usages.size() < p_unique_src_trackers.size()) {
-			const uint32_t old_size = tls_read_usages.size();
+		if (tls_read_usages.size() < p_unique_src_trackers.size() || tls_read_usages[0] != read_usage) {
 			tls_read_usages.resize(p_unique_src_trackers.size());
-			for (uint32_t i = old_size; i < tls_read_usages.size(); ++i) {
-				tls_read_usages[i] = RESOURCE_USAGE_COPY_FROM;
+			for (uint32_t i = 0; i < tls_read_usages.size(); ++i) {
+				tls_read_usages[i] = read_usage;
 			}
 		}
 		_add_command_to_graph(const_cast<ResourceTracker **>(p_unique_src_trackers.ptr()), tls_read_usages.ptr(), p_unique_src_trackers.size(), command_index, command);
@@ -2864,17 +2924,17 @@ RenderingDeviceGraph::RecordHandle RenderingDeviceGraph::add_buffer_update_batch
 	int32_t command_index;
 	RecordedBufferBatchCommand *command = static_cast<RecordedBufferBatchCommand *>(_allocate_command(command_size, command_index));
 	command->type = RecordedCommand::TYPE_BUFFER_UPDATE_BATCH;
-	command->self_stages = RDD::PIPELINE_STAGE_COPY_BIT;
+	command->self_stages = driver_compute_batch_transfers ? RDD::PIPELINE_STAGE_COMPUTE_SHADER_BIT : RDD::PIPELINE_STAGE_COPY_BIT;
 	command->copies_count = p_copies.size();
 	memcpy(command->copies(), p_copies.ptr(), copies_bytes);
 
 	if (p_unique_dst_trackers.size() > 0) {
+		const ResourceUsage write_usage = driver_compute_batch_transfers ? RESOURCE_USAGE_STORAGE_BUFFER_READ_WRITE : RESOURCE_USAGE_COPY_TO;
 		thread_local LocalVector<ResourceUsage> tls_write_usages;
-		if (tls_write_usages.size() < p_unique_dst_trackers.size()) {
-			const uint32_t old_size = tls_write_usages.size();
+		if (tls_write_usages.size() < p_unique_dst_trackers.size() || tls_write_usages[0] != write_usage) {
 			tls_write_usages.resize(p_unique_dst_trackers.size());
-			for (uint32_t i = old_size; i < tls_write_usages.size(); ++i) {
-				tls_write_usages[i] = RESOURCE_USAGE_COPY_TO;
+			for (uint32_t i = 0; i < tls_write_usages.size(); ++i) {
+				tls_write_usages[i] = write_usage;
 			}
 		}
 		_add_command_to_graph(const_cast<ResourceTracker **>(p_unique_dst_trackers.ptr()), tls_write_usages.ptr(), p_unique_dst_trackers.size(), command_index, command);
@@ -2900,7 +2960,7 @@ RenderingDeviceGraph::RecordHandle RenderingDeviceGraph::add_wave_status_gather(
 	int32_t command_index;
 	RecordedWaveStatusGatherCommand *command = static_cast<RecordedWaveStatusGatherCommand *>(_allocate_command(command_size, command_index));
 	command->type = RecordedCommand::TYPE_WAVE_STATUS_GATHER;
-	command->self_stages = RDD::PIPELINE_STAGE_COMPUTE_SHADER_BIT | RDD::PIPELINE_STAGE_COPY_BIT;
+	command->self_stages = driver_compute_batch_transfers ? BitField<RDD::PipelineStageBits>(RDD::PIPELINE_STAGE_COMPUTE_SHADER_BIT) : BitField<RDD::PipelineStageBits>(RDD::PIPELINE_STAGE_COMPUTE_SHADER_BIT | RDD::PIPELINE_STAGE_COPY_BIT);
 	command->dst_buffer = p_dst_buffer;
 	command->dst_slot_byte_offset = p_dst_slot_byte_offset;
 	command->wave_exec_seq = p_wave_exec_seq;
@@ -2917,12 +2977,12 @@ RenderingDeviceGraph::RecordHandle RenderingDeviceGraph::add_wave_status_gather(
 		pending_wave_status_commands.push_back(uint32_t(command_index));
 	}
 	if (p_unique_src_trackers.size() > 0) {
+		const ResourceUsage read_usage = driver_compute_batch_transfers ? RESOURCE_USAGE_STORAGE_BUFFER_READ : RESOURCE_USAGE_COPY_FROM;
 		thread_local LocalVector<ResourceUsage> tls_read_usages;
-		if (tls_read_usages.size() < p_unique_src_trackers.size()) {
-			const uint32_t old_size = tls_read_usages.size();
+		if (tls_read_usages.size() < p_unique_src_trackers.size() || tls_read_usages[0] != read_usage) {
 			tls_read_usages.resize(p_unique_src_trackers.size());
-			for (uint32_t i = old_size; i < tls_read_usages.size(); ++i) {
-				tls_read_usages[i] = RESOURCE_USAGE_COPY_FROM;
+			for (uint32_t i = 0; i < tls_read_usages.size(); ++i) {
+				tls_read_usages[i] = read_usage;
 			}
 		}
 		_add_command_to_graph(const_cast<ResourceTracker **>(p_unique_src_trackers.ptr()), tls_read_usages.ptr(), p_unique_src_trackers.size(), command_index, command);
@@ -3966,6 +4026,7 @@ void RenderingDeviceGraph::end(bool p_reorder_commands, bool p_full_barriers, RD
 			6, // TYPE_BOTTOM_LEVEL_ACCELERATION_STRUCTURE_BUILD
 			6, // TYPE_TOP_LEVEL_ACCELERATION_STRUCTURE_BUILD
 			1, // TYPE_BUFFER_CLEAR
+			1, // TYPE_BUFFER_CLEAR_BATCH
 			1, // TYPE_BUFFER_COPY
 			1, // TYPE_BUFFER_GET_DATA
 			1, // TYPE_BUFFER_UPDATE

@@ -185,6 +185,10 @@ class RenderingDeviceDriverVulkan : public RenderingDeviceDriver {
 	StorageBufferCapabilities storage_buffer_capabilities;
 	RenderingShaderContainerFormatVulkan shader_container_format;
 	bool buffer_device_address_support = false;
+	bool bda_transfer_supported = false;
+	VkPipelineLayout bda_transfer_pipeline_layout = VK_NULL_HANDLE;
+	VkPipeline bda_scatter_copy_pipeline = VK_NULL_HANDLE;
+	VkPipeline bda_bulk_clear_pipeline = VK_NULL_HANDLE;
 	bool vulkan_memory_model_support = false;
 	bool vulkan_memory_model_device_scope_support = false;
 	AccelerationStructureCapabilities acceleration_structure_capabilities;
@@ -232,6 +236,8 @@ class RenderingDeviceDriverVulkan : public RenderingDeviceDriver {
 	Error _initialize_device(const LocalVector<VkDeviceQueueCreateInfo> &p_queue_create_info);
 	Error _initialize_allocator();
 	Error _initialize_pipeline_cache();
+	void _initialize_bda_transfer_pipelines();
+	void _destroy_bda_transfer_pipelines();
 	VkResult _create_render_pass(VkDevice p_device, const VkRenderPassCreateInfo2 *p_create_info, const VkAllocationCallbacks *p_allocator, VkRenderPass *p_render_pass);
 	bool _release_image_semaphore(CommandQueue *p_command_queue, uint32_t p_semaphore_index, bool p_release_on_swap_chain);
 	bool _recreate_image_semaphore(CommandQueue *p_command_queue, uint32_t p_semaphore_index, bool p_release_on_swap_chain);
@@ -269,11 +275,13 @@ public:
 			uint64_t size = UINT64_MAX;
 		} allocation;
 		uint64_t size = 0;
+		uint64_t device_address = 0;
 		VkBufferView vk_view = VK_NULL_HANDLE; // For texel buffers.
 		// If dynamic buffer, then its range is [0; RenderingDeviceDriverVulkan::frame_count)
 		// else it's UINT32_MAX.
 		uint32_t frame_idx = UINT32_MAX;
 		uint32_t map_count = 0;
+		bool is_host_visible = false;
 
 		bool is_dynamic() const { return frame_idx != UINT32_MAX; }
 	};
@@ -509,6 +517,12 @@ private:
 		VkCommandPool vk_command_pool = VK_NULL_HANDLE;
 		CommandBufferType buffer_type = COMMAND_BUFFER_TYPE_PRIMARY;
 		LocalVector<CommandBufferInfo *> command_buffers_created;
+		// Per-pool scratch ring for BDA compute transfer descriptors (reset on command_pool_reset).
+		BufferID bda_scratch_buffer;
+		uint8_t *bda_scratch_mapped = nullptr;
+		uint64_t bda_scratch_address = 0;
+		uint32_t bda_scratch_capacity = 0;
+		uint32_t bda_scratch_offset = 0;
 	};
 
 public:
@@ -521,9 +535,13 @@ private:
 
 	struct CommandBufferInfo {
 		VkCommandBuffer vk_command_buffer = VK_NULL_HANDLE;
+		CommandPool *owner_pool = nullptr;
 		Framebuffer *active_framebuffer = nullptr;
 		RenderPassInfo *active_render_pass = nullptr;
 		LocalVector<PendingWaveCompletion> pending_wave_completions;
+		// Deferred COMPUTE_SHADER_BIT (SHADER_WRITE) -> HOST_BIT (HOST_READ) barrier for BDA
+		// batch transfers targeting HOST_VISIBLE readback buffers; flushed once at command_buffer_end.
+		bool needs_bda_host_read_barrier = false;
 		// Per-command-buffer compute state cache to elide redundant Vulkan binds.
 		static constexpr uint32_t MAX_TRACKED_COMPUTE_SETS = 8;
 		VkPipeline bound_compute_pipeline = VK_NULL_HANDLE;
@@ -721,6 +739,7 @@ public:
 	/******************/
 
 	virtual void command_clear_buffer(CommandBufferID p_cmd_buffer, BufferID p_buffer, uint64_t p_offset, uint64_t p_size) override final;
+	virtual void command_clear_buffer_batch(CommandBufferID p_cmd_buffer, VectorView<BufferBatchClear> p_clears) override final;
 	virtual void command_copy_buffer(CommandBufferID p_cmd_buffer, BufferID p_src_buffer, BufferID p_dst_buffer, VectorView<BufferCopyRegion> p_regions) override final;
 	virtual void command_copy_buffer_batch(CommandBufferID p_cmd_buffer, VectorView<BufferBatchCopy> p_copies) override final;
 	virtual bool command_wave_status_gather(
@@ -735,6 +754,14 @@ public:
 			WaveCompletionCallback p_completion_callback,
 			void *p_completion_userdata) override final;
 	virtual void poll_wave_completions() override final;
+	virtual bool supports_compute_batch_transfers() const override final { return bda_transfer_supported; }
+
+private:
+	bool _bda_scratch_upload(CommandBufferInfo *p_cmd_buffer, const void *p_data, uint32_t p_bytes, uint64_t *r_address);
+	void _command_clear_buffer_batch_transfer(CommandBufferID p_cmd_buffer, VectorView<BufferBatchClear> p_clears, bool p_wrap_compute_barriers);
+	void _command_copy_buffer_batch_transfer(CommandBufferID p_cmd_buffer, VectorView<BufferBatchCopy> p_copies, bool p_wrap_compute_barriers);
+
+public:
 
 	virtual void command_copy_texture(CommandBufferID p_cmd_buffer, TextureID p_src_texture, TextureLayout p_src_texture_layout, TextureID p_dst_texture, TextureLayout p_dst_texture_layout, VectorView<TextureCopyRegion> p_regions) override final;
 	virtual void command_resolve_texture(CommandBufferID p_cmd_buffer, TextureID p_src_texture, TextureLayout p_src_texture_layout, uint32_t p_src_layer, uint32_t p_src_mipmap, TextureID p_dst_texture, TextureLayout p_dst_texture_layout, uint32_t p_dst_layer, uint32_t p_dst_mipmap) override final;

@@ -444,11 +444,26 @@ void RendererSceneRenderRD::_render_buffers_ensure_depth_texture(const RenderDat
 	// Note, this only creates our back depth texture if we haven't already created it.
 	// Avoid setting STORAGE_BIT on mobile/raster-only renderers (where _render_buffers_can_be_storage()
 	// is false) so Qualcomm Adreno UBWC / ARM AFBC lossless compression stays enabled on RB_TEX_BACK_DEPTH.
-	uint32_t usage_bits = RD::TEXTURE_USAGE_SAMPLING_BIT | RD::TEXTURE_USAGE_CAN_COPY_TO_BIT;
+	// Include CAN_COPY_FROM_BIT (UBWC/AFBC-safe transfer source) so capture_particle_scene_depth_snapshot
+	// can direct-copy RB_TEX_BACK_DEPTH without a redundant second raster copy pass.
+	uint32_t usage_bits = RD::TEXTURE_USAGE_SAMPLING_BIT | RD::TEXTURE_USAGE_CAN_COPY_TO_BIT | RD::TEXTURE_USAGE_CAN_COPY_FROM_BIT;
 	if (_render_buffers_can_be_storage()) {
 		usage_bits |= RD::TEXTURE_USAGE_STORAGE_BIT;
 	}
 	usage_bits |= RD::TEXTURE_USAGE_COLOR_ATTACHMENT_BIT; // Set this as color attachment because we're copying data into it, it's not actually used as a depth buffer
+
+#if defined(ANDROID_ENABLED) || defined(IOS_ENABLED)
+	// Mobile TBDR (Adreno/Mali/Apple): allocate half-res RB_TEX_BACK_DEPTH when non-MSAA on
+	// raster-only mobile renderers (matching RB_TEX_BACK_COLOR). All mobile depth_buffer readers
+	// sample with normalized UV (SCREEN_UV / textureLod), while MSAA raster resolve uses
+	// texelFetch(gl_FragCoord.xy) and therefore keeps full-res when MSAA is enabled.
+	if (!_render_buffers_can_be_storage() && rb->get_msaa_3d() == RSE::VIEWPORT_MSAA_DISABLED) {
+		const Size2i internal_size = rb->get_internal_size();
+		const Size2i back_depth_size(MAX(1, internal_size.x / 2), MAX(1, internal_size.y / 2));
+		rb->create_texture(RB_SCOPE_BUFFERS, RB_TEX_BACK_DEPTH, RD::DATA_FORMAT_R32_SFLOAT, usage_bits, RD::TEXTURE_SAMPLES_1, back_depth_size, 0U, 1U);
+		return;
+	}
+#endif
 
 	rb->create_texture(RB_SCOPE_BUFFERS, RB_TEX_BACK_DEPTH, RD::DATA_FORMAT_R32_SFLOAT, usage_bits, RD::TEXTURE_SAMPLES_1);
 }
@@ -465,7 +480,12 @@ void RendererSceneRenderRD::_render_buffers_copy_depth_texture(const RenderDataR
 	RD::get_singleton()->draw_command_begin_label("Copy Depth Texture");
 
 	bool can_use_storage = _render_buffers_can_be_storage();
-	Size2i size = rb->get_internal_size();
+	Size2i size = rb->has_texture(RB_SCOPE_BUFFERS, RB_TEX_BACK_DEPTH)
+			? rb->get_texture_slice_size(RB_SCOPE_BUFFERS, RB_TEX_BACK_DEPTH, 0)
+			: rb->get_internal_size();
+	if (size.x <= 0 || size.y <= 0) {
+		size = rb->get_internal_size();
+	}
 	for (uint32_t v = 0; v < p_render_data->scene_data->view_count; v++) {
 		RID depth_texture = rb->get_depth_texture(v);
 		RID depth_back_texture = rb->get_texture_slice(RB_SCOPE_BUFFERS, RB_TEX_BACK_DEPTH, v, 0);
@@ -479,7 +499,29 @@ void RendererSceneRenderRD::_render_buffers_copy_depth_texture(const RenderDataR
 
 				resolve_effects->resolve_depth_raster(rb->get_depth_msaa(v), depth_back_fb, texture_multisamples[rb->get_msaa_3d()], p_nearest_surface);
 			} else {
+#if defined(ANDROID_ENABLED) || defined(IOS_ENABLED)
+				// Point-sampled nearest copy (p_bilinear_filtering=false) prevents depth averaging
+				// across silhouettes during half-res downsample and guarantees compatibility with
+				// D32F/D24S8 depth textures on both Vulkan Mobile and iOS Metal Mobile.
+				copy_effects->copy_to_fb_rect(
+						depth_texture,
+						depth_back_fb,
+						Rect2i(0, 0, size.x, size.y),
+						false,
+						false,
+						false,
+						false,
+						RID(),
+						false,
+						false,
+						false,
+						false,
+						Rect2(),
+						1.0f,
+						/*p_bilinear_filtering=*/false);
+#else
 				copy_effects->copy_to_fb_rect(depth_texture, depth_back_fb, Rect2i(0, 0, size.x, size.y));
+#endif
 			}
 		}
 	}
@@ -2249,22 +2291,51 @@ void RendererSceneRenderRD::capture_particle_scene_depth_snapshot(RD *p_rd, cons
 		return;
 	}
 
-	copy_effects->copy_to_fb_rect(
-			src_depth_view,
-			dst_gen->framebuffer_rid,
-			Rect2i(0, 0, int(snap_w), int(snap_h)),
-			false,
-			false,
-			false,
-			false,
-			RID(),
-			false,
-			false,
-			/*p_linear=*/false,
-			false,
-			Rect2(),
-			1.0f,
-			/*p_bilinear_filtering=*/false);
+	// When RB_TEX_BACK_DEPTH was already copied on this frame at matching R32_SFLOAT dimensions
+	// (e.g. half-res on mobile or full-res on desktop), perform a direct GPU transfer copy into
+	// dst_gen->depth_texture instead of launching a second redundant raster copy_to_fb_rect pass.
+	// Preserves independent RID ownership on DepthSnapshotGeneration (safe across multi-viewport,
+	// resize, active DepthReadLease lifetimes, and teardown).
+	const bool can_direct_depth_copy = dst_gen->depth_texture.is_valid() &&
+			src_depth_view == src_depth &&
+			src_fmt.format == RD::DATA_FORMAT_R32_SFLOAT &&
+			src_fmt.texture_type == RD::TEXTURE_TYPE_2D &&
+			src_fmt.samples == RD::TEXTURE_SAMPLES_1 &&
+			src_fmt.array_layers == 1u &&
+			src_fmt.width == snap_w &&
+			src_fmt.height == snap_h &&
+			(src_fmt.usage_bits & RD::TEXTURE_USAGE_CAN_COPY_FROM_BIT) != 0u;
+	bool depth_copied = false;
+	if (can_direct_depth_copy) {
+		depth_copied = (p_rd->texture_copy(
+				src_depth_view,
+				dst_gen->depth_texture,
+				Vector3(0.0f, 0.0f, 0.0f),
+				Vector3(0.0f, 0.0f, 0.0f),
+				Vector3(float(snap_w), float(snap_h), 1.0f),
+				0u,
+				0u,
+				0u,
+				0u) == OK);
+	}
+	if (!depth_copied) {
+		copy_effects->copy_to_fb_rect(
+				src_depth_view,
+				dst_gen->framebuffer_rid,
+				Rect2i(0, 0, int(snap_w), int(snap_h)),
+				false,
+				false,
+				false,
+				false,
+				RID(),
+				false,
+				false,
+				/*p_linear=*/false,
+				false,
+				Rect2(),
+				1.0f,
+				/*p_bilinear_filtering=*/false);
+	}
 
 	bool has_normal_buffer = false;
 	if (src_normal.is_valid() && dst_gen->normal_framebuffer_rid.is_valid()) {
@@ -2316,13 +2387,17 @@ void RendererSceneRenderRD::dispatch_late_particle_collision_phase(RD *p_rd, con
 	capture_particle_scene_depth_snapshot(p_rd, p_render_data, p_is_reflection_probe);
 	Ref<RenderSceneBuffersRD> rb = p_render_data->render_buffers;
 	RID readable_depth;
+	Size2i depth_size = rb->get_internal_size();
 	if (rb->has_texture(RB_SCOPE_BUFFERS, RB_TEX_BACK_DEPTH)) {
 		readable_depth = rb->get_texture(RB_SCOPE_BUFFERS, RB_TEX_BACK_DEPTH);
+		const Size2i back_depth_size = rb->get_texture_slice_size(RB_SCOPE_BUFFERS, RB_TEX_BACK_DEPTH, 0);
+		if (back_depth_size.x > 0 && back_depth_size.y > 0) {
+			depth_size = back_depth_size;
+		}
 	} else if (rb->has_depth_texture()) {
 		readable_depth = rb->get_depth_texture();
 	}
-	const Size2i internal_size = rb->get_internal_size();
-	if (readable_depth.is_null() || internal_size.x <= 0 || internal_size.y <= 0) {
+	if (readable_depth.is_null() || depth_size.x <= 0 || depth_size.y <= 0) {
 		return;
 	}
 
@@ -2331,8 +2406,8 @@ void RendererSceneRenderRD::dispatch_late_particle_collision_phase(RD *p_rd, con
 			? p_render_data->source_viewport
 			: (p_render_data->get_native_camera_source().is_valid() ? p_render_data->get_native_camera_source()->get_viewport() : RID());
 	desc.depth_texture = readable_depth;
-	desc.width = uint32_t(internal_size.x);
-	desc.height = uint32_t(internal_size.y);
+	desc.width = uint32_t(depth_size.x);
+	desc.height = uint32_t(depth_size.y);
 	desc.view_count = p_render_data->scene_data ? MAX(p_render_data->scene_data->view_count, 1u) : MAX(rb->get_view_count(), 1u);
 	desc.reverse_z = true;
 	desc.z_near = (p_render_data->scene_data && p_render_data->scene_data->z_near > 0.0f) ? p_render_data->scene_data->z_near : 0.05f;

@@ -3701,7 +3701,11 @@ void RenderingServer::init() {
 	GLOBAL_DEF_RST("rendering/lights_and_shadows/use_physical_light_units", false);
 
 	GLOBAL_DEF(PropertyInfo(Variant::INT, "rendering/lights_and_shadows/directional_shadow/size", PROPERTY_HINT_RANGE, "256,16384"), 4096);
+#if defined(ANDROID_ENABLED) || defined(IOS_ENABLED)
+	GLOBAL_DEF("rendering/lights_and_shadows/directional_shadow/size.mobile", 1024);
+#else
 	GLOBAL_DEF("rendering/lights_and_shadows/directional_shadow/size.mobile", 2048);
+#endif
 	GLOBAL_DEF_RST("rendering/lights_and_shadows/directional_shadow/ange_unified_near_first", false);
 	GLOBAL_DEF_RST("rendering/lights_and_shadows/directional_shadow/ange_unified_sdsm", false);
 	GLOBAL_DEF(PropertyInfo(Variant::INT, "rendering/lights_and_shadows/directional_shadow/soft_shadow_filter_quality", PROPERTY_HINT_ENUM, "Hard (Fastest),Soft Very Low (Faster),Soft Low (Fast),Soft Medium (Average),Soft High (Slow),Soft Ultra (Slowest)"), 2);

@@ -28,6 +28,8 @@
 /* SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.                 */
 /**************************************************************************/
 
+#include <cstddef>
+#include <cstdlib>
 #include <optional>
 /**************************************************************************/
 /*  rendering_device_driver_vulkan.cpp                                    */
@@ -69,6 +71,7 @@
 #include "drivers/vulkan/vulkan_hooks.h"
 
 #ifdef ANDROID_ENABLED
+#include <android/log.h>
 #include <dlfcn.h>
 static inline uint64_t _android_pipeline_ticks_usec() {
 	OS *os = OS::get_singleton();
@@ -1091,9 +1094,8 @@ Error RenderingDeviceDriverVulkan::_check_device_capabilities() {
 				shader_capabilities.shader_float16_is_supported = device_features_vk_1_2.shaderFloat16;
 				shader_capabilities.shader_int8_is_supported = device_features_vk_1_2.shaderInt8;
 			}
-			if (enabled_device_extension_names.has(VK_KHR_BUFFER_DEVICE_ADDRESS_EXTENSION_NAME)) {
-				buffer_device_address_support = device_features_vk_1_2.bufferDeviceAddress;
-			}
+			// bufferDeviceAddress is core in Vulkan 1.2+; do not gate it on the 1.1 KHR extension string.
+			buffer_device_address_support = device_features_vk_1_2.bufferDeviceAddress;
 			if (enabled_device_extension_names.has(VK_KHR_VULKAN_MEMORY_MODEL_EXTENSION_NAME)) {
 				vulkan_memory_model_support = device_features_vk_1_2.vulkanMemoryModel;
 				vulkan_memory_model_device_scope_support = device_features_vk_1_2.vulkanMemoryModelDeviceScope;
@@ -1689,6 +1691,496 @@ Error RenderingDeviceDriverVulkan::_initialize_pipeline_cache() {
 	return OK;
 }
 
+static PFN_vkGetBufferDeviceAddress _get_buffer_device_address_fn(VkDevice p_device, const RenderingContextDriverVulkan::Functions &p_functions) {
+#ifdef USE_VOLK
+	if (vkGetBufferDeviceAddress != nullptr) {
+		return vkGetBufferDeviceAddress;
+	}
+	if (vkGetBufferDeviceAddressKHR != nullptr) {
+		return vkGetBufferDeviceAddressKHR;
+	}
+	if (p_device != VK_NULL_HANDLE && p_functions.GetDeviceProcAddr != nullptr) {
+		PFN_vkGetBufferDeviceAddress fn = PFN_vkGetBufferDeviceAddress(p_functions.GetDeviceProcAddr(p_device, "vkGetBufferDeviceAddress"));
+		if (fn != nullptr) {
+			return fn;
+		}
+		fn = PFN_vkGetBufferDeviceAddress(p_functions.GetDeviceProcAddr(p_device, "vkGetBufferDeviceAddressKHR"));
+		if (fn != nullptr) {
+			return fn;
+		}
+	}
+	return nullptr;
+#else
+	(void)p_device;
+	(void)p_functions;
+	return vkGetBufferDeviceAddress;
+#endif
+}
+
+namespace {
+
+struct BdaCopyDesc {
+	uint64_t src_addr = 0; // 0 => zero-fill dst_addr; non-zero => copy from src_addr.
+	uint64_t dst_addr = 0;
+	uint32_t size_bytes = 0; // <= 256 bytes, 4-byte aligned.
+	uint32_t pad0 = 0;
+};
+static_assert(sizeof(BdaCopyDesc) == 24, "BdaCopyDesc must match std430 SPIR-V layout");
+static_assert(offsetof(BdaCopyDesc, src_addr) == 0, "BdaCopyDesc::src_addr offset must match uvec2 std430 layout");
+static_assert(offsetof(BdaCopyDesc, dst_addr) == 8, "BdaCopyDesc::dst_addr offset must match uvec2 std430 layout");
+static_assert(offsetof(BdaCopyDesc, size_bytes) == 16, "BdaCopyDesc::size_bytes offset must match std430 layout");
+static_assert(offsetof(BdaCopyDesc, pad0) == 20, "BdaCopyDesc::pad0 offset must match std430 layout");
+
+struct BdaClearDesc {
+	uint64_t dst_addr = 0;
+	uint32_t size_bytes = 0; // 4-byte aligned.
+	uint32_t pad0 = 0;
+};
+static_assert(sizeof(BdaClearDesc) == 16, "BdaClearDesc must match std430 SPIR-V layout");
+static_assert(offsetof(BdaClearDesc, dst_addr) == 0, "BdaClearDesc::dst_addr offset must match uvec2 std430 layout");
+static_assert(offsetof(BdaClearDesc, size_bytes) == 8, "BdaClearDesc::size_bytes offset must match std430 layout");
+static_assert(offsetof(BdaClearDesc, pad0) == 12, "BdaClearDesc::pad0 offset must match std430 layout");
+
+struct BdaTransferPushConstants {
+	uint64_t desc_addr = 0;
+	uint32_t desc_count = 0;
+	uint32_t pad0 = 0;
+};
+static_assert(sizeof(BdaTransferPushConstants) == 16, "BdaTransferPushConstants must match push constant block");
+static_assert(offsetof(BdaTransferPushConstants, desc_addr) == 0, "BdaTransferPushConstants::desc_addr offset must match uvec2 layout");
+static_assert(offsetof(BdaTransferPushConstants, desc_count) == 8, "BdaTransferPushConstants::desc_count offset must match layout");
+static_assert(offsetof(BdaTransferPushConstants, pad0) == 12, "BdaTransferPushConstants::pad0 offset must match layout");
+
+// Compiled with: glslangValidator -V --target-env vulkan1.2 | spirv-opt --strip-debug -O | spirv-val --target-env vulkan1.2
+// Verified via spirv-dis: ONLY OpCapability Shader + PhysicalStorageBufferAddresses (ZERO Int64 / ZERO OpTypeInt 64).
+// GLSL source (bda_scatter_copy.comp):
+//   Coalesced 16-lane sub-warp uvec4 copy/small-clear (4 chunks per 64-thread workgroup, 256 B max per chunk).
+//   #version 450
+//   #extension GL_EXT_buffer_reference : require
+//   #extension GL_EXT_buffer_reference_uvec2 : require
+//   layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+//   struct BdaCopyDesc { uvec2 src_addr; uvec2 dst_addr; uint size_bytes; uint pad0; };
+//   layout(buffer_reference, std430, buffer_reference_align = 8) readonly buffer DescBuf { BdaCopyDesc descs[]; };
+//   layout(buffer_reference, std430, buffer_reference_align = 16) readonly buffer SrcUvec4 { uvec4 data[]; };
+//   layout(buffer_reference, std430, buffer_reference_align = 16) writeonly buffer DstUvec4 { uvec4 data[]; };
+//   layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer SrcU32 { uint data[]; };
+//   layout(buffer_reference, std430, buffer_reference_align = 4) writeonly buffer DstU32 { uint data[]; };
+//   layout(push_constant) uniform PushConstants { uvec2 desc_addr; uint desc_count; uint pad0; } pc;
+//   void main() {
+//     uint chunk_idx = gl_GlobalInvocationID.x >> 4u; if (chunk_idx >= pc.desc_count) return;
+//     uint lane = gl_LocalInvocationID.x & 15u;
+//     BdaCopyDesc d = DescBuf(pc.desc_addr).descs[chunk_idx]; uint size_bytes = d.size_bytes;
+//     if ((d.src_addr.x | d.src_addr.y) == 0u) {
+//       if ((d.dst_addr.x & 15u) == 0u) {
+//         uint vec4_count = size_bytes >> 4u;
+//         if (lane < vec4_count) { DstUvec4(d.dst_addr).data[lane] = uvec4(0u); }
+//         uint tail_words = (size_bytes & 15u) >> 2u;
+//         if (lane < tail_words) { DstU32(d.dst_addr).data[(vec4_count << 2u) + lane] = 0u; }
+//       } else {
+//         uint words = size_bytes >> 2u; DstU32 dst = DstU32(d.dst_addr);
+//         for (uint i = lane; i < words; i += 16u) { dst.data[i] = 0u; }
+//       }
+//     } else {
+//       if (((d.src_addr.x | d.dst_addr.x) & 15u) == 0u) {
+//         uint vec4_count = size_bytes >> 4u;
+//         if (lane < vec4_count) { DstUvec4(d.dst_addr).data[lane] = SrcUvec4(d.src_addr).data[lane]; }
+//         uint tail_words = (size_bytes & 15u) >> 2u;
+//         if (lane < tail_words) { uint idx = (vec4_count << 2u) + lane; DstU32(d.dst_addr).data[idx] = SrcU32(d.src_addr).data[idx]; }
+//       } else {
+//         uint words = size_bytes >> 2u; SrcU32 src = SrcU32(d.src_addr); DstU32 dst = DstU32(d.dst_addr);
+//         for (uint i = lane; i < words; i += 16u) { dst.data[i] = src.data[i]; }
+//       }
+//     }
+//   }
+static const uint32_t kBdaScatterCopySpv[936] = {
+	0x07230203u, 0x00010500u, 0x0008000bu, 0x0000010fu, 0x00000000u, 0x00020011u, 0x00000001u, 0x00020011u,
+	0x000014e3u, 0x0006000bu, 0x00000001u, 0x4c534c47u, 0x6474732eu, 0x3035342eu, 0x00000000u, 0x0003000eu,
+	0x000014e4u, 0x00000001u, 0x0008000fu, 0x00000005u, 0x00000004u, 0x6e69616du, 0x00000000u, 0x0000000bu,
+	0x00000016u, 0x00000022u, 0x00060010u, 0x00000004u, 0x00000011u, 0x00000040u, 0x00000001u, 0x00000001u,
+	0x00040047u, 0x0000000bu, 0x0000000bu, 0x0000001cu, 0x00030047u, 0x00000014u, 0x00000002u, 0x00050048u,
+	0x00000014u, 0x00000000u, 0x00000023u, 0x00000000u, 0x00050048u, 0x00000014u, 0x00000001u, 0x00000023u,
+	0x00000008u, 0x00050048u, 0x00000014u, 0x00000002u, 0x00000023u, 0x0000000cu, 0x00040047u, 0x00000022u,
+	0x0000000bu, 0x0000001bu, 0x00050048u, 0x0000002fu, 0x00000000u, 0x00000023u, 0x00000000u, 0x00050048u,
+	0x0000002fu, 0x00000001u, 0x00000023u, 0x00000008u, 0x00050048u, 0x0000002fu, 0x00000002u, 0x00000023u,
+	0x00000010u, 0x00050048u, 0x0000002fu, 0x00000003u, 0x00000023u, 0x00000014u, 0x00040047u, 0x00000030u,
+	0x00000006u, 0x00000018u, 0x00030047u, 0x00000031u, 0x00000002u, 0x00040048u, 0x00000031u, 0x00000000u,
+	0x00000018u, 0x00050048u, 0x00000031u, 0x00000000u, 0x00000023u, 0x00000000u, 0x00040047u, 0x00000058u,
+	0x00000006u, 0x00000010u, 0x00030047u, 0x00000059u, 0x00000002u, 0x00040048u, 0x00000059u, 0x00000000u,
+	0x00000019u, 0x00050048u, 0x00000059u, 0x00000000u, 0x00000023u, 0x00000000u, 0x00040047u, 0x0000006cu,
+	0x00000006u, 0x00000004u, 0x00030047u, 0x0000006du, 0x00000002u, 0x00040048u, 0x0000006du, 0x00000000u,
+	0x00000019u, 0x00050048u, 0x0000006du, 0x00000000u, 0x00000023u, 0x00000000u, 0x00040047u, 0x000000a7u,
+	0x00000006u, 0x00000010u, 0x00030047u, 0x000000a8u, 0x00000002u, 0x00040048u, 0x000000a8u, 0x00000000u,
+	0x00000018u, 0x00050048u, 0x000000a8u, 0x00000000u, 0x00000023u, 0x00000000u, 0x00040047u, 0x000000c3u,
+	0x00000006u, 0x00000004u, 0x00030047u, 0x000000c4u, 0x00000002u, 0x00040048u, 0x000000c4u, 0x00000000u,
+	0x00000018u, 0x00050048u, 0x000000c4u, 0x00000000u, 0x00000023u, 0x00000000u, 0x00040047u, 0x000000ebu,
+	0x0000000bu, 0x00000019u, 0x00020013u, 0x00000002u, 0x00030021u, 0x00000003u, 0x00000002u, 0x00040015u,
+	0x00000006u, 0x00000020u, 0x00000000u, 0x00040017u, 0x00000009u, 0x00000006u, 0x00000003u, 0x00040020u,
+	0x0000000au, 0x00000001u, 0x00000009u, 0x0004003bu, 0x0000000au, 0x0000000bu, 0x00000001u, 0x0004002bu,
+	0x00000006u, 0x0000000cu, 0x00000000u, 0x00040020u, 0x0000000du, 0x00000001u, 0x00000006u, 0x0004002bu,
+	0x00000006u, 0x00000010u, 0x00000004u, 0x00040017u, 0x00000013u, 0x00000006u, 0x00000002u, 0x0005001eu,
+	0x00000014u, 0x00000013u, 0x00000006u, 0x00000006u, 0x00040020u, 0x00000015u, 0x00000009u, 0x00000014u,
+	0x0004003bu, 0x00000015u, 0x00000016u, 0x00000009u, 0x00040015u, 0x00000017u, 0x00000020u, 0x00000001u,
+	0x0004002bu, 0x00000017u, 0x00000018u, 0x00000001u, 0x00040020u, 0x00000019u, 0x00000009u, 0x00000006u,
+	0x00020014u, 0x0000001cu, 0x0004003bu, 0x0000000au, 0x00000022u, 0x00000001u, 0x0004002bu, 0x00000006u,
+	0x00000025u, 0x0000000fu, 0x0004002bu, 0x00000017u, 0x0000002au, 0x00000000u, 0x00040020u, 0x0000002bu,
+	0x00000009u, 0x00000013u, 0x00030027u, 0x0000002eu, 0x000014e5u, 0x0006001eu, 0x0000002fu, 0x00000013u,
+	0x00000013u, 0x00000006u, 0x00000006u, 0x0003001du, 0x00000030u, 0x0000002fu, 0x0003001eu, 0x00000031u,
+	0x00000030u, 0x00040020u, 0x0000002eu, 0x000014e5u, 0x00000031u, 0x00040020u, 0x00000034u, 0x000014e5u,
+	0x0000002fu, 0x0004002bu, 0x00000006u, 0x0000003eu, 0x00000001u, 0x00030027u, 0x00000056u, 0x000014e5u,
+	0x00040017u, 0x00000057u, 0x00000006u, 0x00000004u, 0x0003001du, 0x00000058u, 0x00000057u, 0x0003001eu,
+	0x00000059u, 0x00000058u, 0x00040020u, 0x00000056u, 0x000014e5u, 0x00000059u, 0x0007002cu, 0x00000057u,
+	0x0000005cu, 0x0000000cu, 0x0000000cu, 0x0000000cu, 0x0000000cu, 0x00040020u, 0x0000005du, 0x000014e5u,
+	0x00000057u, 0x0004002bu, 0x00000006u, 0x00000062u, 0x00000002u, 0x00030027u, 0x0000006bu, 0x000014e5u,
+	0x0003001du, 0x0000006cu, 0x00000006u, 0x0003001eu, 0x0000006du, 0x0000006cu, 0x00040020u, 0x0000006bu,
+	0x000014e5u, 0x0000006du, 0x00040020u, 0x00000073u, 0x000014e5u, 0x00000006u, 0x0004002bu, 0x00000006u,
+	0x0000008bu, 0x00000010u, 0x00030027u, 0x000000a6u, 0x000014e5u, 0x0003001du, 0x000000a7u, 0x00000057u,
+	0x0003001eu, 0x000000a8u, 0x000000a7u, 0x00040020u, 0x000000a6u, 0x000014e5u, 0x000000a8u, 0x00030027u,
+	0x000000c2u, 0x000014e5u, 0x0003001du, 0x000000c3u, 0x00000006u, 0x0003001eu, 0x000000c4u, 0x000000c3u,
+	0x00040020u, 0x000000c2u, 0x000014e5u, 0x000000c4u, 0x0004002bu, 0x00000006u, 0x000000eau, 0x00000040u,
+	0x0006002cu, 0x00000009u, 0x000000ebu, 0x000000eau, 0x0000003eu, 0x0000003eu, 0x00040020u, 0x00000108u,
+	0x000014e5u, 0x00000013u, 0x00050036u, 0x00000002u, 0x00000004u, 0x00000000u, 0x00000003u, 0x000200f8u,
+	0x00000005u, 0x000300f7u, 0x000000ecu, 0x00000000u, 0x000300fbu, 0x0000000cu, 0x000000edu, 0x000200f8u,
+	0x000000edu, 0x00050041u, 0x0000000du, 0x0000000eu, 0x0000000bu, 0x0000000cu, 0x0004003du, 0x00000006u,
+	0x0000000fu, 0x0000000eu, 0x000500c2u, 0x00000006u, 0x00000011u, 0x0000000fu, 0x00000010u, 0x00050041u,
+	0x00000019u, 0x0000001au, 0x00000016u, 0x00000018u, 0x0004003du, 0x00000006u, 0x0000001bu, 0x0000001au,
+	0x000500aeu, 0x0000001cu, 0x0000001du, 0x00000011u, 0x0000001bu, 0x000300f7u, 0x0000001fu, 0x00000000u,
+	0x000400fau, 0x0000001du, 0x0000001eu, 0x0000001fu, 0x000200f8u, 0x0000001eu, 0x000200f9u, 0x000000ecu,
+	0x000200f8u, 0x0000001fu, 0x00050041u, 0x0000000du, 0x00000023u, 0x00000022u, 0x0000000cu, 0x0004003du,
+	0x00000006u, 0x00000024u, 0x00000023u, 0x000500c7u, 0x00000006u, 0x00000026u, 0x00000024u, 0x00000025u,
+	0x00050041u, 0x0000002bu, 0x0000002cu, 0x00000016u, 0x0000002au, 0x0004003du, 0x00000013u, 0x0000002du,
+	0x0000002cu, 0x0004007cu, 0x0000002eu, 0x00000032u, 0x0000002du, 0x00060041u, 0x00000034u, 0x00000035u,
+	0x00000032u, 0x0000002au, 0x00000011u, 0x00050041u, 0x00000108u, 0x00000109u, 0x00000035u, 0x0000000cu,
+	0x0006003du, 0x00000013u, 0x0000010au, 0x00000109u, 0x00000002u, 0x00000008u, 0x00050041u, 0x00000108u,
+	0x0000010bu, 0x00000035u, 0x0000003eu, 0x0006003du, 0x00000013u, 0x0000010cu, 0x0000010bu, 0x00000002u,
+	0x00000008u, 0x00050041u, 0x00000073u, 0x0000010du, 0x00000035u, 0x00000062u, 0x0006003du, 0x00000006u,
+	0x0000010eu, 0x0000010du, 0x00000002u, 0x00000008u, 0x00050051u, 0x00000006u, 0x0000003du, 0x0000010au,
+	0x00000000u, 0x00050051u, 0x00000006u, 0x00000040u, 0x0000010au, 0x00000001u, 0x000500c5u, 0x00000006u,
+	0x00000041u, 0x0000003du, 0x00000040u, 0x000500aau, 0x0000001cu, 0x00000042u, 0x00000041u, 0x0000000cu,
+	0x000300f7u, 0x00000044u, 0x00000000u, 0x000400fau, 0x00000042u, 0x00000043u, 0x0000008eu, 0x000200f8u,
+	0x00000043u, 0x00050051u, 0x00000006u, 0x00000046u, 0x0000010cu, 0x00000000u, 0x000500c7u, 0x00000006u,
+	0x00000047u, 0x00000046u, 0x00000025u, 0x000500aau, 0x0000001cu, 0x00000048u, 0x00000047u, 0x0000000cu,
+	0x000300f7u, 0x0000004au, 0x00000000u, 0x000400fau, 0x00000048u, 0x00000049u, 0x00000075u, 0x000200f8u,
+	0x00000049u, 0x000500c2u, 0x00000006u, 0x0000004du, 0x0000010eu, 0x00000010u, 0x000500b0u, 0x0000001cu,
+	0x00000050u, 0x00000026u, 0x0000004du, 0x000300f7u, 0x00000052u, 0x00000000u, 0x000400fau, 0x00000050u,
+	0x00000051u, 0x00000052u, 0x000200f8u, 0x00000051u, 0x0004007cu, 0x00000056u, 0x0000005au, 0x0000010cu,
+	0x00060041u, 0x0000005du, 0x0000005eu, 0x0000005au, 0x0000002au, 0x00000026u, 0x0005003eu, 0x0000005eu,
+	0x0000005cu, 0x00000002u, 0x00000010u, 0x000200f9u, 0x00000052u, 0x000200f8u, 0x00000052u, 0x000500c7u,
+	0x00000006u, 0x00000061u, 0x0000010eu, 0x00000025u, 0x000500c2u, 0x00000006u, 0x00000063u, 0x00000061u,
+	0x00000062u, 0x000500b0u, 0x0000001cu, 0x00000066u, 0x00000026u, 0x00000063u, 0x000300f7u, 0x00000068u,
+	0x00000000u, 0x000400fau, 0x00000066u, 0x00000067u, 0x00000068u, 0x000200f8u, 0x00000067u, 0x0004007cu,
+	0x0000006bu, 0x0000006eu, 0x0000010cu, 0x000500c4u, 0x00000006u, 0x00000070u, 0x0000004du, 0x00000062u,
+	0x00050080u, 0x00000006u, 0x00000072u, 0x00000070u, 0x00000026u, 0x00060041u, 0x00000073u, 0x00000074u,
+	0x0000006eu, 0x0000002au, 0x00000072u, 0x0005003eu, 0x00000074u, 0x0000000cu, 0x00000002u, 0x00000004u,
+	0x000200f9u, 0x00000068u, 0x000200f8u, 0x00000068u, 0x000200f9u, 0x0000004au, 0x000200f8u, 0x00000075u,
+	0x000500c2u, 0x00000006u, 0x00000078u, 0x0000010eu, 0x00000062u, 0x0004007cu, 0x0000006bu, 0x0000007du,
+	0x0000010cu, 0x000200f9u, 0x00000080u, 0x000200f8u, 0x00000080u, 0x000700f5u, 0x00000006u, 0x00000104u,
+	0x00000026u, 0x00000075u, 0x0000008du, 0x00000081u, 0x000500b0u, 0x0000001cu, 0x00000087u, 0x00000104u,
+	0x00000078u, 0x000400f6u, 0x00000082u, 0x00000081u, 0x00000000u, 0x000400fau, 0x00000087u, 0x00000081u,
+	0x00000082u, 0x000200f8u, 0x00000081u, 0x00060041u, 0x00000073u, 0x0000008au, 0x0000007du, 0x0000002au,
+	0x00000104u, 0x0005003eu, 0x0000008au, 0x0000000cu, 0x00000002u, 0x00000004u, 0x00050080u, 0x00000006u,
+	0x0000008du, 0x00000104u, 0x0000008bu, 0x000200f9u, 0x00000080u, 0x000200f8u, 0x00000082u, 0x000200f9u,
+	0x0000004au, 0x000200f8u, 0x0000004au, 0x000200f9u, 0x00000044u, 0x000200f8u, 0x0000008eu, 0x00050051u,
+	0x00000006u, 0x00000092u, 0x0000010cu, 0x00000000u, 0x000500c5u, 0x00000006u, 0x00000093u, 0x0000003du,
+	0x00000092u, 0x000500c7u, 0x00000006u, 0x00000094u, 0x00000093u, 0x00000025u, 0x000500aau, 0x0000001cu,
+	0x00000095u, 0x00000094u, 0x0000000cu, 0x000300f7u, 0x00000097u, 0x00000000u, 0x000400fau, 0x00000095u,
+	0x00000096u, 0x000000cau, 0x000200f8u, 0x00000096u, 0x000500c2u, 0x00000006u, 0x0000009au, 0x0000010eu,
+	0x00000010u, 0x000500b0u, 0x0000001cu, 0x0000009du, 0x00000026u, 0x0000009au, 0x000300f7u, 0x0000009fu,
+	0x00000000u, 0x000400fau, 0x0000009du, 0x0000009eu, 0x0000009fu, 0x000200f8u, 0x0000009eu, 0x0004007cu,
+	0x00000056u, 0x000000a2u, 0x0000010cu, 0x0004007cu, 0x000000a6u, 0x000000a9u, 0x0000010au, 0x00060041u,
+	0x0000005du, 0x000000abu, 0x000000a9u, 0x0000002au, 0x00000026u, 0x0006003du, 0x00000057u, 0x000000acu,
+	0x000000abu, 0x00000002u, 0x00000010u, 0x00060041u, 0x0000005du, 0x000000adu, 0x000000a2u, 0x0000002au,
+	0x00000026u, 0x0005003eu, 0x000000adu, 0x000000acu, 0x00000002u, 0x00000010u, 0x000200f9u, 0x0000009fu,
+	0x000200f8u, 0x0000009fu, 0x000500c7u, 0x00000006u, 0x000000b0u, 0x0000010eu, 0x00000025u, 0x000500c2u,
+	0x00000006u, 0x000000b1u, 0x000000b0u, 0x00000062u, 0x000500b0u, 0x0000001cu, 0x000000b4u, 0x00000026u,
+	0x000000b1u, 0x000300f7u, 0x000000b6u, 0x00000000u, 0x000400fau, 0x000000b4u, 0x000000b5u, 0x000000b6u,
+	0x000200f8u, 0x000000b5u, 0x000500c4u, 0x00000006u, 0x000000b9u, 0x0000009au, 0x00000062u, 0x00050080u,
+	0x00000006u, 0x000000bbu, 0x000000b9u, 0x00000026u, 0x0004007cu, 0x0000006bu, 0x000000beu, 0x0000010cu,
+	0x0004007cu, 0x000000c2u, 0x000000c5u, 0x0000010au, 0x00060041u, 0x00000073u, 0x000000c7u, 0x000000c5u,
+	0x0000002au, 0x000000bbu, 0x0006003du, 0x00000006u, 0x000000c8u, 0x000000c7u, 0x00000002u, 0x00000004u,
+	0x00060041u, 0x00000073u, 0x000000c9u, 0x000000beu, 0x0000002au, 0x000000bbu, 0x0005003eu, 0x000000c9u,
+	0x000000c8u, 0x00000002u, 0x00000004u, 0x000200f9u, 0x000000b6u, 0x000200f8u, 0x000000b6u, 0x000200f9u,
+	0x00000097u, 0x000200f8u, 0x000000cau, 0x000500c2u, 0x00000006u, 0x000000cdu, 0x0000010eu, 0x00000062u,
+	0x0004007cu, 0x000000c2u, 0x000000d2u, 0x0000010au, 0x0004007cu, 0x0000006bu, 0x000000d6u, 0x0000010cu,
+	0x000200f9u, 0x000000d9u, 0x000200f8u, 0x000000d9u, 0x000700f5u, 0x00000006u, 0x00000103u, 0x00000026u,
+	0x000000cau, 0x000000e9u, 0x000000dau, 0x000500b0u, 0x0000001cu, 0x000000e0u, 0x00000103u, 0x000000cdu,
+	0x000400f6u, 0x000000dbu, 0x000000dau, 0x00000000u, 0x000400fau, 0x000000e0u, 0x000000dau, 0x000000dbu,
+	0x000200f8u, 0x000000dau, 0x00060041u, 0x00000073u, 0x000000e5u, 0x000000d2u, 0x0000002au, 0x00000103u,
+	0x0006003du, 0x00000006u, 0x000000e6u, 0x000000e5u, 0x00000002u, 0x00000004u, 0x00060041u, 0x00000073u,
+	0x000000e7u, 0x000000d6u, 0x0000002au, 0x00000103u, 0x0005003eu, 0x000000e7u, 0x000000e6u, 0x00000002u,
+	0x00000004u, 0x00050080u, 0x00000006u, 0x000000e9u, 0x00000103u, 0x0000008bu, 0x000200f9u, 0x000000d9u,
+	0x000200f8u, 0x000000dbu, 0x000200f9u, 0x00000097u, 0x000200f8u, 0x00000097u, 0x000200f9u, 0x00000044u,
+	0x000200f8u, 0x00000044u, 0x000200f9u, 0x000000ecu, 0x000200f8u, 0x000000ecu, 0x000100fdu, 0x00010038u,
+};
+
+// GLSL source (bda_bulk_clear.comp):
+//   Loop-free coalesced 64-lane warp uvec4 bulk clear (4 KiB max per chunk, 4 unrolled uvec4 stores/lane,
+//   matching kBdaScatterCopySpv's Adreno QGLC-safe GlobalInvocationID + loop-free DstUvec4 idiom; 4B fallback).
+//   #version 450
+//   #extension GL_EXT_buffer_reference : require
+//   #extension GL_EXT_buffer_reference_uvec2 : require
+//   layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+//   struct BdaClearDesc { uvec2 dst_addr; uint size_bytes; uint pad0; };
+//   layout(buffer_reference, std430, buffer_reference_align = 8) readonly buffer ClearDescBuf { BdaClearDesc descs[]; };
+//   layout(buffer_reference, std430, buffer_reference_align = 16) writeonly buffer DstUvec4 { uvec4 data[]; };
+//   layout(buffer_reference, std430, buffer_reference_align = 4) writeonly buffer DstU32 { uint data[]; };
+//   layout(push_constant) uniform PushConstants { uvec2 desc_addr; uint desc_count; uint pad0; } pc;
+//   void main() {
+//     uint chunk_idx = gl_GlobalInvocationID.x >> 6u; if (chunk_idx >= pc.desc_count) return;
+//     uint lid = gl_LocalInvocationID.x;
+//     BdaClearDesc d = ClearDescBuf(pc.desc_addr).descs[chunk_idx]; uint size_bytes = d.size_bytes;
+//     if ((d.dst_addr.x & 15u) == 0u) {
+//       uint vec4_count = size_bytes >> 4u;
+//       if (lid < vec4_count) { DstUvec4(d.dst_addr).data[lid] = uvec4(0u); }
+//       uint i1 = lid + 64u; if (i1 < vec4_count) { DstUvec4(d.dst_addr).data[i1] = uvec4(0u); }
+//       uint i2 = lid + 128u; if (i2 < vec4_count) { DstUvec4(d.dst_addr).data[i2] = uvec4(0u); }
+//       uint i3 = lid + 192u; if (i3 < vec4_count) { DstUvec4(d.dst_addr).data[i3] = uvec4(0u); }
+//       uint tail_words = (size_bytes & 15u) >> 2u;
+//       if (lid < tail_words) { DstU32(d.dst_addr).data[(vec4_count << 2u) + lid] = 0u; }
+//     } else {
+//       uint words = size_bytes >> 2u; DstU32 dst = DstU32(d.dst_addr);
+//       for (uint i = lid; i < words; i += 64u) { dst.data[i] = 0u; }
+//     }
+//   }
+static const uint32_t kBdaBulkClearSpv[710] = {
+	0x07230203u, 0x00010500u, 0x0008000bu, 0x000000c4u, 0x00000000u, 0x00020011u, 0x00000001u, 0x00020011u,
+	0x000014e3u, 0x0006000bu, 0x00000001u, 0x4c534c47u, 0x6474732eu, 0x3035342eu, 0x00000000u, 0x0003000eu,
+	0x000014e4u, 0x00000001u, 0x0008000fu, 0x00000005u, 0x00000004u, 0x6e69616du, 0x00000000u, 0x0000000bu,
+	0x00000016u, 0x00000022u, 0x00060010u, 0x00000004u, 0x00000011u, 0x00000040u, 0x00000001u, 0x00000001u,
+	0x00040047u, 0x0000000bu, 0x0000000bu, 0x0000001cu, 0x00030047u, 0x00000014u, 0x00000002u, 0x00050048u,
+	0x00000014u, 0x00000000u, 0x00000023u, 0x00000000u, 0x00050048u, 0x00000014u, 0x00000001u, 0x00000023u,
+	0x00000008u, 0x00050048u, 0x00000014u, 0x00000002u, 0x00000023u, 0x0000000cu, 0x00040047u, 0x00000022u,
+	0x0000000bu, 0x0000001bu, 0x00050048u, 0x0000002du, 0x00000000u, 0x00000023u, 0x00000000u, 0x00050048u,
+	0x0000002du, 0x00000001u, 0x00000023u, 0x00000008u, 0x00050048u, 0x0000002du, 0x00000002u, 0x00000023u,
+	0x0000000cu, 0x00040047u, 0x0000002eu, 0x00000006u, 0x00000010u, 0x00030047u, 0x0000002fu, 0x00000002u,
+	0x00040048u, 0x0000002fu, 0x00000000u, 0x00000018u, 0x00050048u, 0x0000002fu, 0x00000000u, 0x00000023u,
+	0x00000000u, 0x00040047u, 0x0000004eu, 0x00000006u, 0x00000010u, 0x00030047u, 0x0000004fu, 0x00000002u,
+	0x00040048u, 0x0000004fu, 0x00000000u, 0x00000019u, 0x00050048u, 0x0000004fu, 0x00000000u, 0x00000023u,
+	0x00000000u, 0x00040047u, 0x0000008cu, 0x00000006u, 0x00000004u, 0x00030047u, 0x0000008du, 0x00000002u,
+	0x00040048u, 0x0000008du, 0x00000000u, 0x00000019u, 0x00050048u, 0x0000008du, 0x00000000u, 0x00000023u,
+	0x00000000u, 0x00040047u, 0x000000aeu, 0x0000000bu, 0x00000019u, 0x00020013u, 0x00000002u, 0x00030021u,
+	0x00000003u, 0x00000002u, 0x00040015u, 0x00000006u, 0x00000020u, 0x00000000u, 0x00040017u, 0x00000009u,
+	0x00000006u, 0x00000003u, 0x00040020u, 0x0000000au, 0x00000001u, 0x00000009u, 0x0004003bu, 0x0000000au,
+	0x0000000bu, 0x00000001u, 0x0004002bu, 0x00000006u, 0x0000000cu, 0x00000000u, 0x00040020u, 0x0000000du,
+	0x00000001u, 0x00000006u, 0x0004002bu, 0x00000006u, 0x00000010u, 0x00000006u, 0x00040017u, 0x00000013u,
+	0x00000006u, 0x00000002u, 0x0005001eu, 0x00000014u, 0x00000013u, 0x00000006u, 0x00000006u, 0x00040020u,
+	0x00000015u, 0x00000009u, 0x00000014u, 0x0004003bu, 0x00000015u, 0x00000016u, 0x00000009u, 0x00040015u,
+	0x00000017u, 0x00000020u, 0x00000001u, 0x0004002bu, 0x00000017u, 0x00000018u, 0x00000001u, 0x00040020u,
+	0x00000019u, 0x00000009u, 0x00000006u, 0x00020014u, 0x0000001cu, 0x0004003bu, 0x0000000au, 0x00000022u,
+	0x00000001u, 0x0004002bu, 0x00000017u, 0x00000028u, 0x00000000u, 0x00040020u, 0x00000029u, 0x00000009u,
+	0x00000013u, 0x00030027u, 0x0000002cu, 0x000014e5u, 0x0005001eu, 0x0000002du, 0x00000013u, 0x00000006u,
+	0x00000006u, 0x0003001du, 0x0000002eu, 0x0000002du, 0x0003001eu, 0x0000002fu, 0x0000002eu, 0x00040020u,
+	0x0000002cu, 0x000014e5u, 0x0000002fu, 0x00040020u, 0x00000032u, 0x000014e5u, 0x0000002du, 0x0004002bu,
+	0x00000006u, 0x0000003bu, 0x0000000fu, 0x0004002bu, 0x00000006u, 0x00000042u, 0x00000004u, 0x00030027u,
+	0x0000004cu, 0x000014e5u, 0x00040017u, 0x0000004du, 0x00000006u, 0x00000004u, 0x0003001du, 0x0000004eu,
+	0x0000004du, 0x0003001eu, 0x0000004fu, 0x0000004eu, 0x00040020u, 0x0000004cu, 0x000014e5u, 0x0000004fu,
+	0x0007002cu, 0x0000004du, 0x00000052u, 0x0000000cu, 0x0000000cu, 0x0000000cu, 0x0000000cu, 0x00040020u,
+	0x00000053u, 0x000014e5u, 0x0000004du, 0x0004002bu, 0x00000006u, 0x00000057u, 0x00000040u, 0x0004002bu,
+	0x00000006u, 0x00000065u, 0x00000080u, 0x0004002bu, 0x00000006u, 0x00000073u, 0x000000c0u, 0x0004002bu,
+	0x00000006u, 0x00000082u, 0x00000002u, 0x00030027u, 0x0000008bu, 0x000014e5u, 0x0003001du, 0x0000008cu,
+	0x00000006u, 0x0003001eu, 0x0000008du, 0x0000008cu, 0x00040020u, 0x0000008bu, 0x000014e5u, 0x0000008du,
+	0x00040020u, 0x00000093u, 0x000014e5u, 0x00000006u, 0x0004002bu, 0x00000006u, 0x000000adu, 0x00000001u,
+	0x0006002cu, 0x00000009u, 0x000000aeu, 0x00000057u, 0x000000adu, 0x000000adu, 0x00040020u, 0x000000bfu,
+	0x000014e5u, 0x00000013u, 0x00050036u, 0x00000002u, 0x00000004u, 0x00000000u, 0x00000003u, 0x000200f8u,
+	0x00000005u, 0x000300f7u, 0x000000afu, 0x00000000u, 0x000300fbu, 0x0000000cu, 0x000000b0u, 0x000200f8u,
+	0x000000b0u, 0x00050041u, 0x0000000du, 0x0000000eu, 0x0000000bu, 0x0000000cu, 0x0004003du, 0x00000006u,
+	0x0000000fu, 0x0000000eu, 0x000500c2u, 0x00000006u, 0x00000011u, 0x0000000fu, 0x00000010u, 0x00050041u,
+	0x00000019u, 0x0000001au, 0x00000016u, 0x00000018u, 0x0004003du, 0x00000006u, 0x0000001bu, 0x0000001au,
+	0x000500aeu, 0x0000001cu, 0x0000001du, 0x00000011u, 0x0000001bu, 0x000300f7u, 0x0000001fu, 0x00000000u,
+	0x000400fau, 0x0000001du, 0x0000001eu, 0x0000001fu, 0x000200f8u, 0x0000001eu, 0x000200f9u, 0x000000afu,
+	0x000200f8u, 0x0000001fu, 0x00050041u, 0x0000000du, 0x00000023u, 0x00000022u, 0x0000000cu, 0x0004003du,
+	0x00000006u, 0x00000024u, 0x00000023u, 0x00050041u, 0x00000029u, 0x0000002au, 0x00000016u, 0x00000028u,
+	0x0004003du, 0x00000013u, 0x0000002bu, 0x0000002au, 0x0004007cu, 0x0000002cu, 0x00000030u, 0x0000002bu,
+	0x00060041u, 0x00000032u, 0x00000033u, 0x00000030u, 0x00000028u, 0x00000011u, 0x00050041u, 0x000000bfu,
+	0x000000c0u, 0x00000033u, 0x0000000cu, 0x0006003du, 0x00000013u, 0x000000c1u, 0x000000c0u, 0x00000002u,
+	0x00000008u, 0x00050041u, 0x00000093u, 0x000000c2u, 0x00000033u, 0x000000adu, 0x0006003du, 0x00000006u,
+	0x000000c3u, 0x000000c2u, 0x00000002u, 0x00000008u, 0x00050051u, 0x00000006u, 0x0000003au, 0x000000c1u,
+	0x00000000u, 0x000500c7u, 0x00000006u, 0x0000003cu, 0x0000003au, 0x0000003bu, 0x000500aau, 0x0000001cu,
+	0x0000003du, 0x0000003cu, 0x0000000cu, 0x000300f7u, 0x0000003fu, 0x00000000u, 0x000400fau, 0x0000003du,
+	0x0000003eu, 0x00000095u, 0x000200f8u, 0x0000003eu, 0x000500c2u, 0x00000006u, 0x00000043u, 0x000000c3u,
+	0x00000042u, 0x000500b0u, 0x0000001cu, 0x00000046u, 0x00000024u, 0x00000043u, 0x000300f7u, 0x00000048u,
+	0x00000000u, 0x000400fau, 0x00000046u, 0x00000047u, 0x00000048u, 0x000200f8u, 0x00000047u, 0x0004007cu,
+	0x0000004cu, 0x00000050u, 0x000000c1u, 0x00060041u, 0x00000053u, 0x00000054u, 0x00000050u, 0x00000028u,
+	0x00000024u, 0x0005003eu, 0x00000054u, 0x00000052u, 0x00000002u, 0x00000010u, 0x000200f9u, 0x00000048u,
+	0x000200f8u, 0x00000048u, 0x00050080u, 0x00000006u, 0x00000058u, 0x00000024u, 0x00000057u, 0x000500b0u,
+	0x0000001cu, 0x0000005bu, 0x00000058u, 0x00000043u, 0x000300f7u, 0x0000005du, 0x00000000u, 0x000400fau,
+	0x0000005bu, 0x0000005cu, 0x0000005du, 0x000200f8u, 0x0000005cu, 0x0004007cu, 0x0000004cu, 0x00000060u,
+	0x000000c1u, 0x00060041u, 0x00000053u, 0x00000062u, 0x00000060u, 0x00000028u, 0x00000058u, 0x0005003eu,
+	0x00000062u, 0x00000052u, 0x00000002u, 0x00000010u, 0x000200f9u, 0x0000005du, 0x000200f8u, 0x0000005du,
+	0x00050080u, 0x00000006u, 0x00000066u, 0x00000024u, 0x00000065u, 0x000500b0u, 0x0000001cu, 0x00000069u,
+	0x00000066u, 0x00000043u, 0x000300f7u, 0x0000006bu, 0x00000000u, 0x000400fau, 0x00000069u, 0x0000006au,
+	0x0000006bu, 0x000200f8u, 0x0000006au, 0x0004007cu, 0x0000004cu, 0x0000006eu, 0x000000c1u, 0x00060041u,
+	0x00000053u, 0x00000070u, 0x0000006eu, 0x00000028u, 0x00000066u, 0x0005003eu, 0x00000070u, 0x00000052u,
+	0x00000002u, 0x00000010u, 0x000200f9u, 0x0000006bu, 0x000200f8u, 0x0000006bu, 0x00050080u, 0x00000006u,
+	0x00000074u, 0x00000024u, 0x00000073u, 0x000500b0u, 0x0000001cu, 0x00000077u, 0x00000074u, 0x00000043u,
+	0x000300f7u, 0x00000079u, 0x00000000u, 0x000400fau, 0x00000077u, 0x00000078u, 0x00000079u, 0x000200f8u,
+	0x00000078u, 0x0004007cu, 0x0000004cu, 0x0000007cu, 0x000000c1u, 0x00060041u, 0x00000053u, 0x0000007eu,
+	0x0000007cu, 0x00000028u, 0x00000074u, 0x0005003eu, 0x0000007eu, 0x00000052u, 0x00000002u, 0x00000010u,
+	0x000200f9u, 0x00000079u, 0x000200f8u, 0x00000079u, 0x000500c7u, 0x00000006u, 0x00000081u, 0x000000c3u,
+	0x0000003bu, 0x000500c2u, 0x00000006u, 0x00000083u, 0x00000081u, 0x00000082u, 0x000500b0u, 0x0000001cu,
+	0x00000086u, 0x00000024u, 0x00000083u, 0x000300f7u, 0x00000088u, 0x00000000u, 0x000400fau, 0x00000086u,
+	0x00000087u, 0x00000088u, 0x000200f8u, 0x00000087u, 0x0004007cu, 0x0000008bu, 0x0000008eu, 0x000000c1u,
+	0x000500c4u, 0x00000006u, 0x00000090u, 0x00000043u, 0x00000082u, 0x00050080u, 0x00000006u, 0x00000092u,
+	0x00000090u, 0x00000024u, 0x00060041u, 0x00000093u, 0x00000094u, 0x0000008eu, 0x00000028u, 0x00000092u,
+	0x0005003eu, 0x00000094u, 0x0000000cu, 0x00000002u, 0x00000004u, 0x000200f9u, 0x00000088u, 0x000200f8u,
+	0x00000088u, 0x000200f9u, 0x0000003fu, 0x000200f8u, 0x00000095u, 0x000500c2u, 0x00000006u, 0x00000098u,
+	0x000000c3u, 0x00000082u, 0x0004007cu, 0x0000008bu, 0x0000009du, 0x000000c1u, 0x000200f9u, 0x000000a0u,
+	0x000200f8u, 0x000000a0u, 0x000700f5u, 0x00000006u, 0x000000bcu, 0x00000024u, 0x00000095u, 0x000000acu,
+	0x000000a1u, 0x000500b0u, 0x0000001cu, 0x000000a7u, 0x000000bcu, 0x00000098u, 0x000400f6u, 0x000000a2u,
+	0x000000a1u, 0x00000000u, 0x000400fau, 0x000000a7u, 0x000000a1u, 0x000000a2u, 0x000200f8u, 0x000000a1u,
+	0x00060041u, 0x00000093u, 0x000000aau, 0x0000009du, 0x00000028u, 0x000000bcu, 0x0005003eu, 0x000000aau,
+	0x0000000cu, 0x00000002u, 0x00000004u, 0x00050080u, 0x00000006u, 0x000000acu, 0x000000bcu, 0x00000057u,
+	0x000200f9u, 0x000000a0u, 0x000200f8u, 0x000000a2u, 0x000200f9u, 0x0000003fu, 0x000200f8u, 0x0000003fu,
+	0x000200f9u, 0x000000afu, 0x000200f8u, 0x000000afu, 0x000100fdu, 0x00010038u,
+};
+
+} // namespace
+
+void RenderingDeviceDriverVulkan::_initialize_bda_transfer_pipelines() {
+	bda_transfer_supported = false;
+	const char *disable_bda_env = std::getenv("ANGE_VFX_DISABLE_VULKAN_BDA");
+	const bool disabled_env = (disable_bda_env != nullptr && disable_bda_env[0] == '1' && disable_bda_env[1] == '\0');
+	const PFN_vkGetBufferDeviceAddress get_bda_fn = _get_buffer_device_address_fn(vk_device, context_driver->functions_get());
+	const bool has_get_bda = (get_bda_fn != nullptr);
+	const bool has_int64 = (requested_device_features.shaderInt64 == VK_TRUE);
+	const uint32_t api_ver = physical_device_properties.apiVersion;
+
+	auto log_boot_status = [&](const char *p_fail_stage, VkResult p_fail_res) {
+		if (p_fail_stage != nullptr) {
+#ifdef ANDROID_ENABLED
+			__android_log_print(ANDROID_LOG_WARN, "godot",
+					"[VULKAN_BDA] init failed stage=%s vk_result=%d (falling back to transfer commands)",
+					p_fail_stage, int(p_fail_res));
+#endif
+			WARN_PRINT(vformat("[VULKAN_BDA] init failed stage=%s vk_result=%d (falling back to transfer commands)",
+					p_fail_stage, int(p_fail_res)));
+		}
+#ifdef ANDROID_ENABLED
+		__android_log_print(ANDROID_LOG_INFO, "godot",
+				"[VULKAN_BDA] active=%d api=0x%x bda=%d int64=%d get_bda=%d disabled_env=%d",
+				bda_transfer_supported ? 1 : 0,
+				unsigned(api_ver),
+				buffer_device_address_support ? 1 : 0,
+				has_int64 ? 1 : 0,
+				has_get_bda ? 1 : 0,
+				disabled_env ? 1 : 0);
+		print_verbose(vformat("[VULKAN_BDA] active=%d api=0x%x bda=%d int64=%d get_bda=%d disabled_env=%d",
+				bda_transfer_supported ? 1 : 0,
+				int64_t(api_ver),
+				buffer_device_address_support ? 1 : 0,
+				has_int64 ? 1 : 0,
+				has_get_bda ? 1 : 0,
+				disabled_env ? 1 : 0));
+#else
+		print_line(vformat("[VULKAN_BDA] active=%d api=0x%x bda=%d int64=%d get_bda=%d disabled_env=%d",
+				bda_transfer_supported ? 1 : 0,
+				int64_t(api_ver),
+				buffer_device_address_support ? 1 : 0,
+				has_int64 ? 1 : 0,
+				has_get_bda ? 1 : 0,
+				disabled_env ? 1 : 0));
+#endif
+	};
+
+	if (disabled_env ||
+			!buffer_device_address_support ||
+			api_ver < VK_API_VERSION_1_2 ||
+			!has_get_bda) {
+		log_boot_status(nullptr, VK_SUCCESS);
+		return;
+	}
+
+	VkPushConstantRange pc_range = {};
+	pc_range.stageFlags = VK_SHADER_STAGE_COMPUTE_BIT;
+	pc_range.offset = 0;
+	pc_range.size = sizeof(BdaTransferPushConstants);
+
+	VkPipelineLayoutCreateInfo layout_info = {};
+	layout_info.sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO;
+	layout_info.pushConstantRangeCount = 1;
+	layout_info.pPushConstantRanges = &pc_range;
+
+	VkResult layout_res = vkCreatePipelineLayout(vk_device, &layout_info, VKC::get_allocation_callbacks(VK_OBJECT_TYPE_PIPELINE_LAYOUT), &bda_transfer_pipeline_layout);
+	if (layout_res != VK_SUCCESS) {
+		bda_transfer_pipeline_layout = VK_NULL_HANDLE;
+		log_boot_status("vkCreatePipelineLayout", layout_res);
+		return;
+	}
+
+	const char *fail_stage = nullptr;
+	VkResult fail_res = VK_SUCCESS;
+	auto create_compute_pipe = [&](const uint32_t *p_spv, size_t p_spv_bytes, const char *p_name) -> VkPipeline {
+		VkShaderModuleCreateInfo mod_info = {};
+		mod_info.sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO;
+		mod_info.codeSize = p_spv_bytes;
+		mod_info.pCode = p_spv;
+		VkShaderModule mod = VK_NULL_HANDLE;
+		VkResult mod_res = vkCreateShaderModule(vk_device, &mod_info, VKC::get_allocation_callbacks(VK_OBJECT_TYPE_SHADER_MODULE), &mod);
+		if (mod_res != VK_SUCCESS) {
+			if (fail_stage == nullptr) {
+				fail_stage = p_name;
+				fail_res = mod_res;
+			}
+			return VK_NULL_HANDLE;
+		}
+
+		VkComputePipelineCreateInfo pipe_info = {};
+		pipe_info.sType = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO;
+		pipe_info.stage.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
+		pipe_info.stage.stage = VK_SHADER_STAGE_COMPUTE_BIT;
+		pipe_info.stage.module = mod;
+		pipe_info.stage.pName = "main";
+		pipe_info.layout = bda_transfer_pipeline_layout;
+
+		VkPipeline pipe = VK_NULL_HANDLE;
+		VkResult pipe_res = vkCreateComputePipelines(vk_device, VK_NULL_HANDLE, 1, &pipe_info, VKC::get_allocation_callbacks(VK_OBJECT_TYPE_PIPELINE), &pipe);
+		vkDestroyShaderModule(vk_device, mod, VKC::get_allocation_callbacks(VK_OBJECT_TYPE_SHADER_MODULE));
+		if (pipe_res != VK_SUCCESS) {
+			if (fail_stage == nullptr) {
+				fail_stage = p_name;
+				fail_res = pipe_res;
+			}
+			return VK_NULL_HANDLE;
+		}
+		return pipe;
+	};
+
+	// Unified coalesced uvec4 BDA kernel: kBdaScatterCopySpv handles both scatter copies
+	// and all zero-clears (src_addr==0) in 256 B sub-warp chunks with ZERO OpCapability Int64
+	// and ZERO Adreno QGLC compilation errors.
+	(void)kBdaBulkClearSpv;
+	bda_scatter_copy_pipeline = create_compute_pipe(kBdaScatterCopySpv, sizeof(kBdaScatterCopySpv), "bda_scatter_copy");
+	bda_bulk_clear_pipeline = VK_NULL_HANDLE;
+	if (bda_scatter_copy_pipeline != VK_NULL_HANDLE) {
+		bda_transfer_supported = true;
+		log_boot_status(nullptr, VK_SUCCESS);
+	} else {
+		_destroy_bda_transfer_pipelines();
+		log_boot_status(fail_stage != nullptr ? fail_stage : "vkCreateComputePipelines", fail_res);
+	}
+}
+
+void RenderingDeviceDriverVulkan::_destroy_bda_transfer_pipelines() {
+	bda_transfer_supported = false;
+	if (vk_device == VK_NULL_HANDLE) {
+		bda_scatter_copy_pipeline = VK_NULL_HANDLE;
+		bda_bulk_clear_pipeline = VK_NULL_HANDLE;
+		bda_transfer_pipeline_layout = VK_NULL_HANDLE;
+		return;
+	}
+	if (bda_scatter_copy_pipeline != VK_NULL_HANDLE) {
+		vkDestroyPipeline(vk_device, bda_scatter_copy_pipeline, VKC::get_allocation_callbacks(VK_OBJECT_TYPE_PIPELINE));
+		bda_scatter_copy_pipeline = VK_NULL_HANDLE;
+	}
+	if (bda_bulk_clear_pipeline != VK_NULL_HANDLE) {
+		vkDestroyPipeline(vk_device, bda_bulk_clear_pipeline, VKC::get_allocation_callbacks(VK_OBJECT_TYPE_PIPELINE));
+		bda_bulk_clear_pipeline = VK_NULL_HANDLE;
+	}
+	if (bda_transfer_pipeline_layout != VK_NULL_HANDLE) {
+		vkDestroyPipelineLayout(vk_device, bda_transfer_pipeline_layout, VKC::get_allocation_callbacks(VK_OBJECT_TYPE_PIPELINE_LAYOUT));
+		bda_transfer_pipeline_layout = VK_NULL_HANDLE;
+	}
+}
+
 static void _convert_subpass_attachments(const VkAttachmentReference2 *p_attachment_references_2, uint32_t p_attachment_references_count, TightLocalVector<VkAttachmentReference> &r_attachment_references) {
 	r_attachment_references.resize(p_attachment_references_count);
 	for (uint32_t i = 0; i < p_attachment_references_count; i++) {
@@ -1982,6 +2474,8 @@ Error RenderingDeviceDriverVulkan::initialize(uint32_t p_device_index, uint32_t 
 	err = _initialize_pipeline_cache();
 	ERR_FAIL_COND_V_MSG(err != OK, err, "Couldn't initialize Vulkan pipeline cache. This may be caused by an incompatible or outdated graphics driver.");
 
+	_initialize_bda_transfer_pipelines();
+
 	max_descriptor_sets_per_pool = MAX<uint32_t>(GLOBAL_GET("rendering/rendering_device/vulkan/max_descriptors_per_pool"), 256u);
 
 #if defined(DEBUG_ENABLED) || defined(DEV_ENABLED)
@@ -2090,6 +2584,18 @@ RDD::BufferID RenderingDeviceDriverVulkan::buffer_create(uint64_t p_size, BitFie
 	create_info.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
 	create_info.size = p_size;
 	create_info.usage = p_usage & ~BUFFER_USAGE_DYNAMIC_PERSISTENT_BIT;
+	const PFN_vkGetBufferDeviceAddress get_bda_fn = _get_buffer_device_address_fn(vk_device, context_driver->functions_get());
+	const bool want_bda = buffer_device_address_support &&
+			physical_device_properties.apiVersion >= VK_API_VERSION_1_2 &&
+			get_bda_fn != nullptr &&
+			!p_usage.has_flag(BUFFER_USAGE_DYNAMIC_PERSISTENT_BIT) &&
+			(p_usage.has_flag(BUFFER_USAGE_STORAGE_BIT) ||
+					p_usage.has_flag(BUFFER_USAGE_TRANSFER_FROM_BIT) ||
+					p_usage.has_flag(BUFFER_USAGE_TRANSFER_TO_BIT) ||
+					p_usage.has_flag(BUFFER_USAGE_DEVICE_ADDRESS_BIT));
+	if (want_bda) {
+		create_info.usage |= VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT;
+	}
 	create_info.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
 
 	VmaMemoryUsage vma_usage = VMA_MEMORY_USAGE_UNKNOWN;
@@ -2211,6 +2717,13 @@ RDD::BufferID RenderingDeviceDriverVulkan::buffer_create(uint64_t p_size, BitFie
 	buf_info->allocation.handle = allocation;
 	buf_info->allocation.size = alloc_info.size;
 	buf_info->size = original_size;
+	buf_info->is_host_visible = (p_allocation_type == MEMORY_ALLOCATION_TYPE_CPU);
+	if (want_bda) {
+		VkBufferDeviceAddressInfo addr_info = {};
+		addr_info.sType = VK_STRUCTURE_TYPE_BUFFER_DEVICE_ADDRESS_INFO;
+		addr_info.buffer = vk_buffer;
+		buf_info->device_address = get_bda_fn(vk_device, &addr_info);
+	}
 
 	return BufferID(buf_info);
 }
@@ -2352,11 +2865,16 @@ void RenderingDeviceDriverVulkan::buffer_flush(BufferID p_buffer) {
 uint64_t RenderingDeviceDriverVulkan::buffer_get_device_address(BufferID p_buffer) {
 	const BufferInfo *buf_info = (const BufferInfo *)p_buffer.id;
 	ERR_FAIL_NULL_V(buf_info, 0);
+	if (buf_info->device_address != 0) {
+		return buf_info->device_address;
+	}
+	const PFN_vkGetBufferDeviceAddress get_bda_fn = _get_buffer_device_address_fn(vk_device, context_driver->functions_get());
+	ERR_FAIL_NULL_V(get_bda_fn, 0);
 	VkBufferDeviceAddressInfo address_info = {};
 	address_info.sType = VK_STRUCTURE_TYPE_BUFFER_DEVICE_ADDRESS_INFO;
 	address_info.pNext = nullptr;
 	address_info.buffer = buf_info->vk_buffer;
-	return vkGetBufferDeviceAddress(vk_device, &address_info);
+	return get_bda_fn(vk_device, &address_info);
 }
 
 /*****************/
@@ -4519,6 +5037,7 @@ bool RenderingDeviceDriverVulkan::command_pool_reset(CommandPoolID p_cmd_pool) {
 
 	CommandPool *command_pool = (CommandPool *)(p_cmd_pool.id);
 	for (CommandBufferInfo *command_buffer : command_pool->command_buffers_created) {
+		command_buffer->needs_bda_host_read_barrier = false;
 		if (!command_buffer->pending_wave_completions.is_empty()) {
 			LocalVector<PendingWaveCompletion> aborted = std::move(command_buffer->pending_wave_completions);
 			_dispatch_wave_completions(aborted, false);
@@ -4526,6 +5045,8 @@ bool RenderingDeviceDriverVulkan::command_pool_reset(CommandPoolID p_cmd_pool) {
 	}
 	VkResult err = vkResetCommandPool(vk_device, command_pool->vk_command_pool, 0);
 	ERR_FAIL_COND_V_MSG(err, false, vformat("Couldn't reset Vulkan command pool (VkResult error %d).", err));
+
+	command_pool->bda_scratch_offset = 0;
 
 	return true;
 }
@@ -4540,6 +5061,17 @@ void RenderingDeviceDriverVulkan::command_pool_free(CommandPoolID p_cmd_pool) {
 			_dispatch_wave_completions(aborted, false);
 		}
 		VersatileResource::free(resources_allocator, command_buffer);
+	}
+	if (command_pool->bda_scratch_buffer.id != 0) {
+		if (command_pool->bda_scratch_mapped != nullptr) {
+			buffer_unmap(command_pool->bda_scratch_buffer);
+			command_pool->bda_scratch_mapped = nullptr;
+		}
+		buffer_free(command_pool->bda_scratch_buffer);
+		command_pool->bda_scratch_buffer = BufferID();
+		command_pool->bda_scratch_address = 0;
+		command_pool->bda_scratch_capacity = 0;
+		command_pool->bda_scratch_offset = 0;
 	}
 
 	vkDestroyCommandPool(vk_device, command_pool->vk_command_pool, VKC::get_allocation_callbacks(VK_OBJECT_TYPE_COMMAND_POOL));
@@ -4569,6 +5101,7 @@ RDD::CommandBufferID RenderingDeviceDriverVulkan::command_buffer_create(CommandP
 
 	CommandBufferInfo *command_buffer = VersatileResource::allocate<CommandBufferInfo>(resources_allocator);
 	command_buffer->vk_command_buffer = vk_command_buffer;
+	command_buffer->owner_pool = command_pool;
 	command_pool->command_buffers_created.push_back(command_buffer);
 	return CommandBufferID(command_buffer);
 }
@@ -4576,6 +5109,7 @@ RDD::CommandBufferID RenderingDeviceDriverVulkan::command_buffer_create(CommandP
 bool RenderingDeviceDriverVulkan::command_buffer_begin(CommandBufferID p_cmd_buffer) {
 	CommandBufferInfo *command_buffer = (CommandBufferInfo *)(p_cmd_buffer.id);
 	command_buffer->reset_compute_bind_cache();
+	command_buffer->needs_bda_host_read_barrier = false;
 	if (!command_buffer->pending_wave_completions.is_empty()) {
 		LocalVector<PendingWaveCompletion> aborted = std::move(command_buffer->pending_wave_completions);
 		_dispatch_wave_completions(aborted, false);
@@ -4595,6 +5129,7 @@ bool RenderingDeviceDriverVulkan::command_buffer_begin_secondary(CommandBufferID
 	Framebuffer *framebuffer = (Framebuffer *)(p_framebuffer.id);
 	RenderPassInfo *render_pass = (RenderPassInfo *)(p_render_pass.id);
 	CommandBufferInfo *command_buffer = (CommandBufferInfo *)(p_cmd_buffer.id);
+	command_buffer->needs_bda_host_read_barrier = false;
 
 	VkCommandBufferInheritanceInfo inheritance_info = {};
 	inheritance_info.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_INHERITANCE_INFO;
@@ -4615,6 +5150,20 @@ bool RenderingDeviceDriverVulkan::command_buffer_begin_secondary(CommandBufferID
 
 void RenderingDeviceDriverVulkan::command_buffer_end(CommandBufferID p_cmd_buffer) {
 	CommandBufferInfo *command_buffer = (CommandBufferInfo *)(p_cmd_buffer.id);
+	// Vulkan spec 7.9: flush compute shader stores (VK_ACCESS_SHADER_WRITE_BIT) to HOST_VISIBLE
+	// readback buffers once at command-buffer end instead of stalling mid-frame between waves.
+	if (command_buffer->needs_bda_host_read_barrier) {
+		VkMemoryBarrier host_mb = {};
+		host_mb.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER;
+		host_mb.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
+		host_mb.dstAccessMask = VK_ACCESS_HOST_READ_BIT;
+		vkCmdPipelineBarrier(
+				command_buffer->vk_command_buffer,
+				VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+				VK_PIPELINE_STAGE_HOST_BIT,
+				0, 1, &host_mb, 0, nullptr, 0, nullptr);
+		command_buffer->needs_bda_host_read_barrier = false;
+	}
 	vkEndCommandBuffer(command_buffer->vk_command_buffer);
 }
 
@@ -6675,10 +7224,226 @@ static void _texture_copy_region_to_vk(const RDD::TextureCopyRegion &p_copy_regi
 	r_vk_copy_region->extent.depth = p_copy_region.size.z;
 }
 
+bool RenderingDeviceDriverVulkan::_bda_scratch_upload(CommandBufferInfo *p_cmd_buffer, const void *p_data, uint32_t p_bytes, uint64_t *r_address) {
+	if (unlikely(!p_cmd_buffer || !p_cmd_buffer->owner_pool || !p_data || p_bytes == 0u)) {
+		return false;
+	}
+	CommandPool *pool = p_cmd_buffer->owner_pool;
+	constexpr uint32_t BDA_SCRATCH_CAPACITY = 4u * 1024u * 1024u; // 4 MiB per frame pool (~174k 24B descs = ~42 MiB of 256B chunks).
+	if (unlikely(pool->bda_scratch_buffer.id == 0)) {
+		BufferID buf = buffer_create(
+				BDA_SCRATCH_CAPACITY,
+				BUFFER_USAGE_TRANSFER_FROM_BIT | BUFFER_USAGE_STORAGE_BIT | BUFFER_USAGE_DEVICE_ADDRESS_BIT,
+				MEMORY_ALLOCATION_TYPE_CPU,
+				UINT64_MAX);
+		if (unlikely(!buf.id)) {
+			return false;
+		}
+		uint8_t *mapped = buffer_map(buf);
+		const BufferInfo *bi = (const BufferInfo *)buf.id;
+		if (unlikely(!mapped || !bi || bi->device_address == 0)) {
+			if (mapped) {
+				buffer_unmap(buf);
+			}
+			buffer_free(buf);
+			return false;
+		}
+		pool->bda_scratch_buffer = buf;
+		pool->bda_scratch_mapped = mapped;
+		pool->bda_scratch_address = bi->device_address;
+		pool->bda_scratch_capacity = BDA_SCRATCH_CAPACITY;
+		pool->bda_scratch_offset = 0;
+	}
+	const uint32_t aligned_off = (pool->bda_scratch_offset + 63u) & ~63u;
+	if (unlikely(p_bytes > pool->bda_scratch_capacity || aligned_off > pool->bda_scratch_capacity - p_bytes)) {
+		return false;
+	}
+	memcpy(pool->bda_scratch_mapped + aligned_off, p_data, p_bytes);
+	const BufferInfo *bi = (const BufferInfo *)pool->bda_scratch_buffer.id;
+	vmaFlushAllocation(allocator, bi->allocation.handle, aligned_off, p_bytes);
+	pool->bda_scratch_offset = aligned_off + p_bytes;
+	*r_address = pool->bda_scratch_address + uint64_t(aligned_off);
+	return true;
+}
+
 void RenderingDeviceDriverVulkan::command_clear_buffer(CommandBufferID p_cmd_buffer, BufferID p_buffer, uint64_t p_offset, uint64_t p_size) {
 	const CommandBufferInfo *command_buffer = (const CommandBufferInfo *)p_cmd_buffer.id;
 	const BufferInfo *buf_info = (const BufferInfo *)p_buffer.id;
 	vkCmdFillBuffer(command_buffer->vk_command_buffer, buf_info->vk_buffer, p_offset, p_size, 0);
+}
+
+void RenderingDeviceDriverVulkan::_command_clear_buffer_batch_transfer(CommandBufferID p_cmd_buffer, VectorView<BufferBatchClear> p_clears, bool p_wrap_compute_barriers) {
+	const CommandBufferInfo *command_buffer = (const CommandBufferInfo *)p_cmd_buffer.id;
+	ERR_FAIL_NULL(command_buffer);
+	bool any_valid = false;
+	for (uint32_t i = 0; i < p_clears.size(); ++i) {
+		if (p_clears[i].buffer.id && p_clears[i].size > 0u) {
+			any_valid = true;
+			break;
+		}
+	}
+	if (!any_valid) {
+		return;
+	}
+	if (p_wrap_compute_barriers) {
+		VkMemoryBarrier pre = {};
+		pre.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER;
+		pre.srcAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT;
+		pre.dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+		vkCmdPipelineBarrier(
+				command_buffer->vk_command_buffer,
+				VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+				VK_PIPELINE_STAGE_TRANSFER_BIT,
+				0, 1, &pre, 0, nullptr, 0, nullptr);
+	}
+	for (uint32_t i = 0; i < p_clears.size(); ++i) {
+		const BufferBatchClear &c = p_clears[i];
+		if (!c.buffer.id || c.size == 0u) {
+			continue;
+		}
+		const BufferInfo *buf_info = (const BufferInfo *)c.buffer.id;
+		vkCmdFillBuffer(command_buffer->vk_command_buffer, buf_info->vk_buffer, c.offset, c.size, 0);
+	}
+	if (p_wrap_compute_barriers) {
+		VkMemoryBarrier post = {};
+		post.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER;
+		post.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+		post.dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT;
+		vkCmdPipelineBarrier(
+				command_buffer->vk_command_buffer,
+				VK_PIPELINE_STAGE_TRANSFER_BIT,
+				VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+				0, 1, &post, 0, nullptr, 0, nullptr);
+	}
+}
+
+void RenderingDeviceDriverVulkan::command_clear_buffer_batch(CommandBufferID p_cmd_buffer, VectorView<BufferBatchClear> p_clears) {
+	if (p_clears.size() == 0) {
+		return;
+	}
+	ERR_FAIL_COND(!p_clears.ptr());
+	if (!bda_transfer_supported) {
+		_command_clear_buffer_batch_transfer(p_cmd_buffer, p_clears, false);
+		return;
+	}
+
+	CommandBufferInfo *command_buffer = (CommandBufferInfo *)p_cmd_buffer.id;
+	ERR_FAIL_NULL(command_buffer);
+
+	// Collapse hundreds of per-buffer vkCmdFillBuffer calls (which stall Adreno/Mali 2D blitter
+	// pipelines at ~15-25 us each) into 1-2 coalesced uvec4 BDA compute dispatches in COMPUTE_SHADER_BIT:
+	// - Small clears (< 1 KiB): 16-lane sub-warp uvec4 per 256 B chunk (4 chunks per 64-thread workgroup).
+	// - Bulk clears (>= 1 KiB): 64-lane warp uvec4 per 64 KiB chunk (1024 B/iter, 100% warp occupancy).
+	static constexpr uint64_t SMALL_CLEAR_MAX_BYTES = 16ull * 1024ull * 1024ull; // Route all particle clears through unified coalesced uvec4 bda_scatter_copy.
+	static constexpr uint64_t SMALL_CLEAR_CHUNK_BYTES = 256ull;
+	static constexpr uint64_t BULK_CLEAR_CHUNK_BYTES = 4096ull;
+	static constexpr uint32_t MAX_SMALL_CLEAR_DESCS = 131072u; // Up to 32 MiB per clear batch (~3 MiB scratch).
+	static constexpr uint32_t MAX_BULK_CLEAR_DESCS = 16384u;
+	static_assert(SMALL_CLEAR_CHUNK_BYTES == 256ull, "bda_scatter_copy sub-warp handles up to 256 B per chunk");
+
+	thread_local LocalVector<BdaCopyDesc> tls_small_descs;
+	thread_local LocalVector<BdaClearDesc> tls_bulk_descs;
+	thread_local LocalVector<BufferBatchClear> tls_fallback;
+	tls_small_descs.clear();
+	tls_bulk_descs.clear();
+	tls_fallback.clear();
+
+	bool any_host_visible_dst = false;
+	for (uint32_t i = 0; i < p_clears.size(); ++i) {
+		const BufferBatchClear &c = p_clears[i];
+		if (!c.buffer.id || c.size == 0u) {
+			continue;
+		}
+		const BufferInfo *buf_info = (const BufferInfo *)c.buffer.id;
+		const uint64_t base_addr = buf_info->device_address;
+		if (unlikely(base_addr == 0ull || ((base_addr | c.offset | c.size) & 3ull) != 0ull)) {
+			tls_fallback.push_back(c);
+			continue;
+		}
+		if (unlikely(buf_info->is_host_visible)) {
+			any_host_visible_dst = true;
+		}
+		const uint64_t dst_addr = base_addr + c.offset;
+		if (c.size <= SMALL_CLEAR_MAX_BYTES) {
+			const uint32_t chunks = uint32_t((c.size + SMALL_CLEAR_CHUNK_BYTES - 1ull) / SMALL_CLEAR_CHUNK_BYTES);
+			if (unlikely(tls_small_descs.size() + chunks > MAX_SMALL_CLEAR_DESCS)) {
+				tls_fallback.push_back(c);
+				continue;
+			}
+			uint64_t rem = c.size;
+			uint64_t cur = dst_addr;
+			while (rem > 0ull) {
+				const uint64_t step = MIN(rem, SMALL_CLEAR_CHUNK_BYTES);
+				tls_small_descs.push_back({ 0ull, cur, uint32_t(step), 0u });
+				cur += step;
+				rem -= step;
+			}
+		} else if (bda_bulk_clear_pipeline != VK_NULL_HANDLE) {
+			const uint64_t chunks64 = (c.size + BULK_CLEAR_CHUNK_BYTES - 1ull) / BULK_CLEAR_CHUNK_BYTES;
+			if (unlikely(chunks64 > MAX_BULK_CLEAR_DESCS || tls_bulk_descs.size() + uint32_t(chunks64) > MAX_BULK_CLEAR_DESCS)) {
+				tls_fallback.push_back(c);
+				continue;
+			}
+			uint64_t rem = c.size;
+			uint64_t cur = dst_addr;
+			while (rem > 0ull) {
+				const uint64_t step = MIN(rem, BULK_CLEAR_CHUNK_BYTES);
+				tls_bulk_descs.push_back({ cur, uint32_t(step), 0u });
+				cur += step;
+				rem -= step;
+			}
+		} else {
+			tls_fallback.push_back(c);
+		}
+	}
+
+	bool dispatched_compute = false;
+	if (!tls_small_descs.is_empty()) {
+		const uint32_t bytes = tls_small_descs.size() * uint32_t(sizeof(BdaCopyDesc));
+		uint64_t desc_addr = 0;
+		if (likely(_bda_scratch_upload(command_buffer, tls_small_descs.ptr(), bytes, &desc_addr))) {
+			BdaTransferPushConstants pc{ desc_addr, tls_small_descs.size(), 0u };
+			vkCmdBindPipeline(command_buffer->vk_command_buffer, VK_PIPELINE_BIND_POINT_COMPUTE, bda_scatter_copy_pipeline);
+			vkCmdPushConstants(command_buffer->vk_command_buffer, bda_transfer_pipeline_layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(pc), &pc);
+			vkCmdDispatch(command_buffer->vk_command_buffer, (tls_small_descs.size() + 3u) / 4u, 1u, 1u);
+			dispatched_compute = true;
+		} else {
+			_command_clear_buffer_batch_transfer(p_cmd_buffer, p_clears, true);
+			return;
+		}
+	}
+
+	if (!tls_bulk_descs.is_empty()) {
+		const uint32_t bytes = tls_bulk_descs.size() * uint32_t(sizeof(BdaClearDesc));
+		uint64_t desc_addr = 0;
+		if (likely(_bda_scratch_upload(command_buffer, tls_bulk_descs.ptr(), bytes, &desc_addr))) {
+			BdaTransferPushConstants pc{ desc_addr, tls_bulk_descs.size(), 0u };
+			vkCmdBindPipeline(command_buffer->vk_command_buffer, VK_PIPELINE_BIND_POINT_COMPUTE, bda_bulk_clear_pipeline);
+			vkCmdPushConstants(command_buffer->vk_command_buffer, bda_transfer_pipeline_layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(pc), &pc);
+			vkCmdDispatch(command_buffer->vk_command_buffer, tls_bulk_descs.size(), 1u, 1u);
+			dispatched_compute = true;
+		} else {
+			if (dispatched_compute) {
+				if (unlikely(any_host_visible_dst)) {
+					command_buffer->needs_bda_host_read_barrier = true;
+				}
+				command_buffer->reset_compute_bind_cache();
+			}
+			_command_clear_buffer_batch_transfer(p_cmd_buffer, p_clears, true);
+			return;
+		}
+	}
+
+	if (dispatched_compute) {
+		if (unlikely(any_host_visible_dst)) {
+			command_buffer->needs_bda_host_read_barrier = true;
+		}
+		command_buffer->reset_compute_bind_cache();
+	}
+
+	if (unlikely(!tls_fallback.is_empty())) {
+		_command_clear_buffer_batch_transfer(p_cmd_buffer, VectorView(tls_fallback.ptr(), tls_fallback.size()), true);
+	}
 }
 
 void RenderingDeviceDriverVulkan::command_copy_buffer(CommandBufferID p_cmd_buffer, BufferID p_src_buffer, BufferID p_dst_buffer, VectorView<BufferCopyRegion> p_regions) {
@@ -6689,13 +7454,32 @@ void RenderingDeviceDriverVulkan::command_copy_buffer(CommandBufferID p_cmd_buff
 	vkCmdCopyBuffer(command_buffer->vk_command_buffer, src_buf_info->vk_buffer, dst_buf_info->vk_buffer, p_regions.size(), (const VkBufferCopy *)p_regions.ptr());
 }
 
-void RenderingDeviceDriverVulkan::command_copy_buffer_batch(CommandBufferID p_cmd_buffer, VectorView<BufferBatchCopy> p_copies) {
-	if (p_copies.size() == 0) {
-		return;
-	}
-	ERR_FAIL_COND(!p_copies.ptr());
+void RenderingDeviceDriverVulkan::_command_copy_buffer_batch_transfer(CommandBufferID p_cmd_buffer, VectorView<BufferBatchCopy> p_copies, bool p_wrap_compute_barriers) {
 	const CommandBufferInfo *command_buffer = (const CommandBufferInfo *)p_cmd_buffer.id;
 	ERR_FAIL_NULL(command_buffer);
+
+	bool any_valid = false;
+	for (uint32_t i = 0; i < p_copies.size(); ++i) {
+		if (p_copies[i].source.id && p_copies[i].destination.id && p_copies[i].region.size > 0u) {
+			any_valid = true;
+			break;
+		}
+	}
+	if (!any_valid) {
+		return;
+	}
+
+	if (p_wrap_compute_barriers) {
+		VkMemoryBarrier pre = {};
+		pre.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER;
+		pre.srcAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT;
+		pre.dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT;
+		vkCmdPipelineBarrier(
+				command_buffer->vk_command_buffer,
+				VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+				VK_PIPELINE_STAGE_TRANSFER_BIT,
+				0, 1, &pre, 0, nullptr, 0, nullptr);
+	}
 
 	// Coalesce consecutive copies sharing identical (source, destination) buffers into a
 	// single multi-region vkCmdCopyBuffer call while strictly preserving copy order.
@@ -6726,6 +7510,328 @@ void RenderingDeviceDriverVulkan::command_copy_buffer_batch(CommandBufferID p_cm
 		}
 		i = j;
 	}
+
+	if (p_wrap_compute_barriers) {
+		VkMemoryBarrier post = {};
+		post.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER;
+		post.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+		post.dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT;
+		vkCmdPipelineBarrier(
+				command_buffer->vk_command_buffer,
+				VK_PIPELINE_STAGE_TRANSFER_BIT,
+				VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+				0, 1, &post, 0, nullptr, 0, nullptr);
+	}
+}
+
+void RenderingDeviceDriverVulkan::command_copy_buffer_batch(CommandBufferID p_cmd_buffer, VectorView<BufferBatchCopy> p_copies) {
+	if (p_copies.size() == 0) {
+		return;
+	}
+	ERR_FAIL_COND(!p_copies.ptr());
+	if (!bda_transfer_supported) {
+		_command_copy_buffer_batch_transfer(p_cmd_buffer, p_copies, false);
+		return;
+	}
+
+	CommandBufferInfo *command_buffer = (CommandBufferInfo *)p_cmd_buffer.id;
+	ERR_FAIL_NULL(command_buffer);
+
+	// Collapse hundreds of scattered small vkCmdCopyBuffer calls (FrameParamRing uploads and
+	// StatusRing gathers across distinct VkBuffers) into 1 BDA compute dispatch while preserving
+	// exact sequential RAW/WAW/WAR hazard semantics across overlapping buffer accesses.
+	struct WaveRange {
+		uint32_t start = 0;
+		uint32_t count = 0;
+	};
+	struct WriteTrackEntry {
+		uint32_t epoch = 0u;
+		uintptr_t buf_ptr = 0u;
+		uint64_t max_end = 0u;
+	};
+	struct ReadTrackEntry {
+		uint32_t epoch = 0u;
+		uintptr_t buf_ptr = 0u;
+	};
+	static constexpr uint32_t TRACK_TABLE_SIZE = 1024u;
+	static constexpr uint32_t TRACK_TABLE_MASK = TRACK_TABLE_SIZE - 1u;
+	static constexpr uint64_t MAX_CHUNK_BYTES = 256ull;
+	static constexpr uint64_t MAX_SINGLE_COPY_BYTES = 65536ull;
+	static constexpr uint32_t MAX_TOTAL_DESCS = 16384u;
+
+	thread_local LocalVector<BdaCopyDesc> tls_descs;
+	thread_local LocalVector<WaveRange> tls_waves;
+	thread_local WriteTrackEntry tls_write_track[TRACK_TABLE_SIZE];
+	thread_local ReadTrackEntry tls_read_track[TRACK_TABLE_SIZE];
+	thread_local uint32_t tls_track_epoch = 0u;
+
+	tls_descs.clear();
+	tls_waves.clear();
+
+	auto bump_epoch = [&]() {
+		if (++tls_track_epoch == 0u) {
+			memset(tls_write_track, 0, sizeof(tls_write_track));
+			memset(tls_read_track, 0, sizeof(tls_read_track));
+			tls_track_epoch = 1u;
+		}
+	};
+	bump_epoch();
+
+	auto hash_ptr = [](uintptr_t p) -> uint32_t {
+		uint64_t x = uint64_t(p);
+		x ^= x >> 33;
+		x *= 0xff51afd7ed558ccdULL;
+		x ^= x >> 33;
+		return uint32_t(x) & TRACK_TABLE_MASK;
+	};
+	auto has_in_write_table = [&](uintptr_t p_buf, uint32_t p_hash, uint32_t p_ep) -> WriteTrackEntry * {
+		uint32_t pos = p_hash;
+		for (uint32_t probe = 0; probe < 16u; ++probe) {
+			WriteTrackEntry &e = tls_write_track[pos];
+			if (e.epoch != p_ep) {
+				return nullptr;
+			}
+			if (e.buf_ptr == p_buf) {
+				return &e;
+			}
+			pos = (pos + 1u) & TRACK_TABLE_MASK;
+		}
+		return nullptr;
+	};
+	auto has_in_read_table = [&](uintptr_t p_buf, uint32_t p_hash, uint32_t p_ep) -> bool {
+		uint32_t pos = p_hash;
+		for (uint32_t probe = 0; probe < 16u; ++probe) {
+			const ReadTrackEntry &e = tls_read_track[pos];
+			if (e.epoch != p_ep) {
+				return false;
+			}
+			if (e.buf_ptr == p_buf) {
+				return true;
+			}
+			pos = (pos + 1u) & TRACK_TABLE_MASK;
+		}
+		return false;
+	};
+	auto insert_read_table = [&](uintptr_t p_buf, uint32_t p_hash, uint32_t p_ep, uint32_t &r_count) -> bool {
+		uint32_t pos = p_hash;
+		for (uint32_t probe = 0; probe < 16u; ++probe) {
+			ReadTrackEntry &e = tls_read_track[pos];
+			if (e.epoch != p_ep) {
+				e.epoch = p_ep;
+				e.buf_ptr = p_buf;
+				++r_count;
+				return true;
+			}
+			if (e.buf_ptr == p_buf) {
+				return true;
+			}
+			pos = (pos + 1u) & TRACK_TABLE_MASK;
+		}
+		return false;
+	};
+	auto insert_write_table = [&](uintptr_t p_buf, uint32_t p_hash, uint64_t p_end, uint32_t p_ep, uint32_t &r_count) -> WriteTrackEntry * {
+		uint32_t pos = p_hash;
+		for (uint32_t probe = 0; probe < 16u; ++probe) {
+			WriteTrackEntry &e = tls_write_track[pos];
+			if (e.epoch != p_ep) {
+				e.epoch = p_ep;
+				e.buf_ptr = p_buf;
+				e.max_end = p_end;
+				++r_count;
+				return &e;
+			}
+			if (e.buf_ptr == p_buf) {
+				e.max_end = p_end;
+				return &e;
+			}
+			pos = (pos + 1u) & TRACK_TABLE_MASK;
+		}
+		return nullptr;
+	};
+
+	const uint32_t count = p_copies.size();
+	bool can_scatter = true;
+	bool any_host_visible_dst = false;
+	uint32_t wave_start = 0u;
+	uint32_t wave_write_entries = 0u;
+	uint32_t wave_read_entries = 0u;
+	uintptr_t last_src_key = 0u;
+	uintptr_t last_dst_key = 0u;
+	WriteTrackEntry *last_dst_we = nullptr;
+	tls_descs.reserve(count);
+
+	for (uint32_t i = 0; i < count; ++i) {
+		const BufferBatchCopy &c = p_copies[i];
+		if (unlikely(!c.source.id || !c.destination.id || c.region.size == 0u)) {
+			continue;
+		}
+		const uint64_t copy_size = c.region.size;
+		const BufferInfo *src = (const BufferInfo *)c.source.id;
+		const BufferInfo *dst = (const BufferInfo *)c.destination.id;
+		const uint64_t src_base = src->device_address;
+		const uint64_t dst_base = dst->device_address;
+		if (unlikely(src->vk_buffer == dst->vk_buffer ||
+					src_base == 0ull || dst_base == 0ull ||
+					copy_size > MAX_SINGLE_COPY_BYTES ||
+					((src_base | dst_base | c.region.src_offset | c.region.dst_offset | copy_size) & 3ull) != 0ull)) {
+			can_scatter = false;
+			break;
+		}
+		if (dst->is_host_visible) {
+			any_host_visible_dst = true;
+		}
+		const uint32_t chunks = uint32_t((copy_size + MAX_CHUNK_BYTES - 1ull) / MAX_CHUNK_BYTES);
+		if (unlikely(tls_descs.size() + chunks > MAX_TOTAL_DESCS)) {
+			can_scatter = false;
+			break;
+		}
+
+		const uintptr_t src_key = uintptr_t(src);
+		const uintptr_t dst_key = uintptr_t(dst);
+		const uint64_t dst_end = c.region.dst_offset + copy_size;
+		uint32_t ep = tls_track_epoch;
+		bool need_barrier = false;
+		bool src_already_in_read = false;
+		bool dst_already_updated = false;
+		uint32_t src_hash = 0u;
+		uint32_t dst_hash = 0u;
+		bool have_src_hash = false;
+		bool have_dst_hash = false;
+
+		if (unlikely(wave_write_entries >= (TRACK_TABLE_SIZE / 2u) || wave_read_entries >= (TRACK_TABLE_SIZE / 2u))) {
+			need_barrier = true;
+		} else {
+			if (likely(src_key == last_src_key)) {
+				src_already_in_read = true;
+			} else {
+				src_hash = hash_ptr(src_key);
+				have_src_hash = true;
+				if (unlikely(has_in_write_table(src_key, src_hash, ep) != nullptr)) {
+					need_barrier = true;
+				}
+			}
+			if (likely(!need_barrier)) {
+				if (likely(dst_key == last_dst_key && last_dst_we != nullptr)) {
+					if (unlikely(c.region.dst_offset < last_dst_we->max_end)) {
+						need_barrier = true;
+					} else {
+						last_dst_we->max_end = dst_end;
+						dst_already_updated = true;
+					}
+				} else {
+					dst_hash = hash_ptr(dst_key);
+					have_dst_hash = true;
+					if (unlikely(has_in_read_table(dst_key, dst_hash, ep))) {
+						need_barrier = true;
+					} else if (WriteTrackEntry *we = has_in_write_table(dst_key, dst_hash, ep)) {
+						if (unlikely(c.region.dst_offset < we->max_end)) {
+							need_barrier = true;
+						} else {
+							we->max_end = dst_end;
+							last_dst_key = dst_key;
+							last_dst_we = we;
+							dst_already_updated = true;
+						}
+					}
+				}
+			}
+		}
+
+		if (unlikely(need_barrier && tls_descs.size() > wave_start)) {
+			tls_waves.push_back({ wave_start, tls_descs.size() - wave_start });
+			wave_start = tls_descs.size();
+			wave_write_entries = 0u;
+			wave_read_entries = 0u;
+			bump_epoch();
+			ep = tls_track_epoch;
+			last_src_key = 0u;
+			last_dst_key = 0u;
+			last_dst_we = nullptr;
+			src_already_in_read = false;
+			dst_already_updated = false;
+		}
+
+		if (!src_already_in_read) {
+			if (!have_src_hash) {
+				src_hash = hash_ptr(src_key);
+				have_src_hash = true;
+			}
+			if (unlikely(!insert_read_table(src_key, src_hash, ep, wave_read_entries))) {
+				can_scatter = false;
+				break;
+			}
+			last_src_key = src_key;
+		}
+		if (!dst_already_updated) {
+			if (!have_dst_hash) {
+				dst_hash = hash_ptr(dst_key);
+				have_dst_hash = true;
+			}
+			WriteTrackEntry *we = insert_write_table(dst_key, dst_hash, dst_end, ep, wave_write_entries);
+			if (unlikely(we == nullptr)) {
+				can_scatter = false;
+				break;
+			}
+			last_dst_key = dst_key;
+			last_dst_we = we;
+		}
+
+		static_assert(MAX_CHUNK_BYTES == 256ull, "bda_scatter_copy sub-warp handles up to 256 B per chunk");
+		uint64_t rem = copy_size;
+		uint64_t s_cur = src_base + c.region.src_offset;
+		uint64_t d_cur = dst_base + c.region.dst_offset;
+		while (rem > 0ull) {
+			const uint64_t step = MIN(rem, MAX_CHUNK_BYTES);
+			tls_descs.push_back({ s_cur, d_cur, uint32_t(step), 0u });
+			s_cur += step;
+			d_cur += step;
+			rem -= step;
+		}
+	}
+
+	if (likely(can_scatter)) {
+		if (tls_descs.is_empty()) {
+			return;
+		}
+		if (tls_descs.size() > wave_start) {
+			tls_waves.push_back({ wave_start, tls_descs.size() - wave_start });
+		}
+		const uint32_t desc_bytes = tls_descs.size() * uint32_t(sizeof(BdaCopyDesc));
+		uint64_t desc_base_addr = 0;
+		if (likely(_bda_scratch_upload(command_buffer, tls_descs.ptr(), desc_bytes, &desc_base_addr))) {
+			vkCmdBindPipeline(command_buffer->vk_command_buffer, VK_PIPELINE_BIND_POINT_COMPUTE, bda_scatter_copy_pipeline);
+			for (uint32_t w = 0; w < tls_waves.size(); ++w) {
+				if (unlikely(w > 0u)) {
+					VkMemoryBarrier mb = {};
+					mb.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER;
+					mb.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
+					mb.dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT;
+					vkCmdPipelineBarrier(
+							command_buffer->vk_command_buffer,
+							VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+							VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+							0, 1, &mb, 0, nullptr, 0, nullptr);
+				}
+				const WaveRange &wr = tls_waves[w];
+				BdaTransferPushConstants pc{
+					desc_base_addr + uint64_t(wr.start) * uint64_t(sizeof(BdaCopyDesc)),
+					wr.count,
+					0u
+				};
+				vkCmdPushConstants(command_buffer->vk_command_buffer, bda_transfer_pipeline_layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(pc), &pc);
+				vkCmdDispatch(command_buffer->vk_command_buffer, (wr.count + 3u) / 4u, 1u, 1u);
+			}
+			// Vulkan spec 7.9: defer SHADER_WRITE -> HOST_READ barrier until command_buffer_end so
+			// mid-frame waves do not stall behind an Adreno UCHE L2 flush.
+			if (any_host_visible_dst) {
+				command_buffer->needs_bda_host_read_barrier = true;
+			}
+			command_buffer->reset_compute_bind_cache();
+			return;
+		}
+	}
+
+	_command_copy_buffer_batch_transfer(p_cmd_buffer, p_copies, true);
 }
 
 bool RenderingDeviceDriverVulkan::command_wave_status_gather(
@@ -9452,6 +10558,7 @@ RenderingDeviceDriverVulkan::~RenderingDeviceDriverVulkan() {
 		buffer_free(breadcrumb_buffer);
 	}
 #endif
+	_destroy_bda_transfer_pipelines();
 
 	while (small_allocs_pools.size()) {
 		HashMap<uint32_t, VmaPool>::Iterator E = small_allocs_pools.begin();

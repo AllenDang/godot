@@ -29,6 +29,7 @@
 /**************************************************************************/
 
 #include "core/extension/gdextension_library_exit_guard.h"
+#include "core/extension/gdextension_scene_late_depth.h"
 #include "core/math/affine_f32.h"
 #include "servers/rendering/renderer_rd/renderer_scene_render_rd.h"
 #include "servers/rendering/renderer_rd/storage_rd/external_output_owner.h"
@@ -1877,8 +1878,30 @@ void ParticlesStorage::particles_external_query_owner_framebuffer_reads(RID p_pa
 	}
 	const ExternalOutputOwner &owner = *particles->external;
 	if (!owner.admits_work() || !owner.generation_selection_complete || !owner.generation_materials ||
+			owner.config.capacity == 0u ||
 			(owner.config.profile != ExternalOutputConfig::INSTANCE_192 && owner.config.profile != ExternalOutputConfig::INDEXED_144)) {
 		return;
+	}
+	// Conservative CPU-side zero-live skip: when no late transparent depth phase can still
+	// publish a brand-new slot after opaque rendering, skip dormant owners with zero open
+	// non-empty slots. Any RESERVED/WRITING/SEALED_RECORDED/ADOPTED open non-empty slot
+	// (including GPU-driven indirect draws whose live count resides on GPU) is always retained.
+	if (!GDExtensionDeviceExit::has_active_late_transparent_depth_phase(rd)) {
+		bool has_active_slot = false;
+		for (uint32_t s = 0; s < owner.slot_count; ++s) {
+			const ExternalOutputOwner::Slot &slot = owner.slots[s];
+			if ((slot.state == ExternalOutputOwner::LeaseState::RESERVED ||
+						slot.state == ExternalOutputOwner::LeaseState::WRITING ||
+						slot.state == ExternalOutputOwner::LeaseState::SEALED_RECORDED ||
+						slot.state == ExternalOutputOwner::LeaseState::ADOPTED) &&
+					!slot.publication_closed && !slot.pass_uses_closed && !slot.native_color_empty) {
+				has_active_slot = true;
+				break;
+			}
+		}
+		if (!has_active_slot) {
+			return;
+		}
 	}
 	for (uint32_t i = 0; i < owner.generation_material_count; ++i) {
 		const RID mat_rid = owner.generation_materials[i].material;

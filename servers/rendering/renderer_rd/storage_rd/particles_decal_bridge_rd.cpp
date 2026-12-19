@@ -149,6 +149,7 @@ void main() {
 				sz.x > 0.0 && sz.y > 0.0 && sz.z > 0.0 &&
 				emission_energy >= 0.0 &&
 				col.r >= 0.0 && col.g >= 0.0 && col.b >= 0.0 && col.a >= 0.0 &&
+				(col.a > 0.0 || emission_energy > 0.0) &&
 				upper_fade >= 1e-5 && lower_fade >= 1e-5 &&
 				normal_fade >= 0.0 && normal_fade <= 1.0 &&
 				fade_begin >= 0.0 && fade_length >= 0.0 &&
@@ -235,11 +236,17 @@ void main() {
 	uint tid = gl_LocalInvocationID.x;
 	uint base_decal = params.counts.x;
 	uint reserved = params.counts.y;
+	bool contiguous_tail_break = (params.counts.w & 4u) != 0u;
 
 	for (uint s = tid; s < reserved; s += 256u) {
 		uint dbase = (base_decal + s) * 60u;
 		for (uint i = 0u; i < 60u; ++i) {
 			decals_out.words[dbase + i] = 0u;
+		}
+		if (contiguous_tail_break) {
+			// Negative inv_extents.x marks empty tail slots in contiguous GPU decal layouts
+			// so ForwardMobile's fragment loop can break immediately on the first empty slot.
+			decals_out.words[dbase + 16u] = floatBitsToUint(-1.0);
 		}
 		uint elem_base = s * 20u;
 		for (uint i = 0u; i < 20u; ++i) {
@@ -282,7 +289,7 @@ layout(set = 0, binding = 3, std140) uniform EmitParams {
 	vec4 cluster_view_row1; // xyz = cluster_view.basis.rows[1], w = cluster_view.origin.y
 	vec4 cluster_view_row2; // xyz = cluster_view.basis.rows[2], w = cluster_view.origin.z
 	vec4 misc_floats;       // x = z_near, y = z_far, z = 0, w = 0
-	uvec4 counts;           // x = base_decal_index, y = reserved_count, z = max_staged, w = flags (bit0=ortho, bit1=partitioned)
+	uvec4 counts;           // x = base_decal_index, y = reserved_count, z = max_staged, w = flags (bit0=ortho, bit1=partitioned, bit2=contiguous_tail_break)
 } params;
 
 layout(set = 0, binding = 4, std430) readonly buffer EmitterAtlasRects {
@@ -315,6 +322,22 @@ vec4 compose_atlas_rect(vec4 base_rect, vec4 subrect, bool has_subuv) {
 	return vec4(base_rect.xy + subrect.xy * base_rect.zw, base_rect.zw * subrect.zw);
 }
 
+bool is_candidate_visible(uint cbase) {
+	float fade_begin = uintBitsToFloat(staging.words[cbase + 28u]);
+	float fade_length = uintBitsToFloat(staging.words[cbase + 29u]);
+	if (fade_begin > 0.0 && fade_length > 0.0) {
+		vec3 world_pos = vec3(
+				uintBitsToFloat(staging.words[cbase + 0u]),
+				uintBitsToFloat(staging.words[cbase + 1u]),
+				uintBitsToFloat(staging.words[cbase + 2u]));
+		float dist = length(world_pos - params.cam_origin.xyz);
+		if (dist >= fade_begin + fade_length) {
+			return false;
+		}
+	}
+	return true;
+}
+
 void write_vec4(uint base, vec4 v) {
 	decals_out.words[base + 0u] = floatBitsToUint(v.x);
 	decals_out.words[base + 1u] = floatBitsToUint(v.y);
@@ -341,9 +364,13 @@ void main() {
 	bool partitioned_mode = (params.counts.w & 2u) != 0u;
 
 	uvec4 my_key = uvec4(0u, 0xFFFFFFFFu, 0xFFFFFFFFu, 0xFFFFFFFFu);
+	bool my_visible = false;
 	if (my_idx < N) {
 		uint cbase = 4u + my_idx * 32u;
-		my_key = uvec4(staging.words[cbase + 23u], staging.words[cbase + 21u], staging.words[cbase + 20u], staging.words[cbase + 31u]);
+		my_visible = is_candidate_visible(cbase);
+		if (my_visible) {
+			my_key = uvec4(staging.words[cbase + 23u], staging.words[cbase + 21u], staging.words[cbase + 20u], staging.words[cbase + 31u]);
+		}
 	}
 	uint my_owner = (my_key.w >> 8u) & 0xFFu;
 	uint rank = 0u;
@@ -351,23 +378,27 @@ void main() {
 		uint load_idx = tile_base + tid;
 		if (load_idx < N) {
 			uint lbase = 4u + load_idx * 32u;
-			s_keys[tid] = uvec4(staging.words[lbase + 23u], staging.words[lbase + 21u], staging.words[lbase + 20u], staging.words[lbase + 31u]);
+			if (is_candidate_visible(lbase)) {
+				s_keys[tid] = uvec4(staging.words[lbase + 23u], staging.words[lbase + 21u], staging.words[lbase + 20u], staging.words[lbase + 31u]);
+			} else {
+				s_keys[tid] = uvec4(0u, 0xFFFFFFFFu, 0xFFFFFFFFu, 0xFFFFFFFFu);
+			}
 		} else {
 			s_keys[tid] = uvec4(0u, 0xFFFFFFFFu, 0xFFFFFFFFu, 0xFFFFFFFFu);
 		}
 		barrier();
 
-		if (my_idx < N) {
+		if (my_visible) {
 			uint tile_cnt = min(256u, N - tile_base);
 			if (partitioned_mode) {
 				for (uint j = 0u; j < tile_cnt; ++j) {
-					if (((s_keys[j].w >> 8u) & 0xFFu) == my_owner && beats(s_keys[j], my_key)) {
+					if (s_keys[j].x != 0u && ((s_keys[j].w >> 8u) & 0xFFu) == my_owner && beats(s_keys[j], my_key)) {
 						rank++;
 					}
 				}
 			} else {
 				for (uint j = 0u; j < tile_cnt; ++j) {
-					if (beats(s_keys[j], my_key)) {
+					if (s_keys[j].x != 0u && beats(s_keys[j], my_key)) {
 						rank++;
 					}
 				}
@@ -377,7 +408,7 @@ void main() {
 	}
 
 	uint out_slot = partitioned_mode ? (((my_key.w >> 16u) & 0xFFu) + rank) : rank;
-	if (my_idx < N && out_slot < reserved) {
+	if (my_visible && out_slot < reserved) {
 		uint cbase = 4u + my_idx * 32u;
 		vec3 world_pos = vec3(
 				uintBitsToFloat(staging.words[cbase + 0u]),
@@ -1392,10 +1423,13 @@ uint32_t ParticlesDecalBridgeRD::dispatch_registered_external_decals_gpu(
 
 	emit_params.misc_floats[0] = active_cluster_context.active ? active_cluster_context.z_near : 0.05f;
 	emit_params.misc_floats[1] = active_cluster_context.active ? active_cluster_context.z_far : 4000.0f;
+	const bool contiguous_tail_break = !partitioned_mode || (valid_slots.size() == 1u);
 	emit_params.counts[0] = p_base_decal_index;
 	emit_params.counts[1] = reserved_decals;
 	emit_params.counts[2] = MAX_STAGED_DECAL_CANDIDATES;
-	emit_params.counts[3] = ((active_cluster_context.active && active_cluster_context.camera_orthogonal) ? 1u : 0u) | (partitioned_mode ? 2u : 0u);
+	emit_params.counts[3] = ((active_cluster_context.active && active_cluster_context.camera_orthogonal) ? 1u : 0u) |
+			(partitioned_mode ? 2u : 0u) |
+			(contiguous_tail_break ? 4u : 0u);
 
 	p_rd->buffer_clear(decal_candidate_staging_buffer, 0, 16u);
 	p_rd->buffer_update(decal_emitter_atlas_rects_buffer, 0, atlas_rect_floats.size() * sizeof(float), atlas_rect_floats.ptr());

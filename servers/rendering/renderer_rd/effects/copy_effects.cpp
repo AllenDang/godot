@@ -653,7 +653,9 @@ void CopyEffects::copy_depth_to_fb(RID p_source_depth_texture, RID p_dest_depth_
 	RD::get_singleton()->draw_list_end();
 }
 
-void CopyEffects::composite_premul_to_fb(RID p_source_rd_texture, RID p_dest_framebuffer, const Rect2i &p_rect) {
+void CopyEffects::composite_premul_in_draw_list(RD::DrawListID p_draw_list, RD::FramebufferFormatID p_fb_format, RID p_source_rd_texture) {
+	ERR_FAIL_COND(p_fb_format == RD::INVALID_FORMAT_ID);
+	ERR_FAIL_COND(p_source_rd_texture.is_null());
 	UniformSetCacheRD *uniform_set_cache = UniformSetCacheRD::get_singleton();
 	ERR_FAIL_NULL(uniform_set_cache);
 	MaterialStorage *material_storage = MaterialStorage::get_singleton();
@@ -668,20 +670,32 @@ void CopyEffects::composite_premul_to_fb(RID p_source_rd_texture, RID p_dest_fra
 	RID shader = copy_to_fb.shader.version_get_shader(copy_to_fb.shader_version, COPY_TO_FB_COPY);
 	ERR_FAIL_COND(shader.is_null());
 
+	RID pipeline = copy_to_fb.premul_composite_pipeline.get_render_pipeline(RD::INVALID_ID, p_fb_format);
+	ERR_FAIL_COND(pipeline.is_null());
+
+	RD::get_singleton()->draw_list_bind_render_pipeline(p_draw_list, pipeline);
+	RD::get_singleton()->draw_list_bind_uniform_set(p_draw_list, uniform_set_cache->get_cache(shader, 0, u_source_rd_texture), 0);
+	RD::get_singleton()->draw_list_bind_index_array(p_draw_list, material_storage->get_quad_index_array());
+	RD::get_singleton()->draw_list_set_push_constant(p_draw_list, &copy_to_fb.push_constant, sizeof(CopyToFbPushConstant));
+	RD::get_singleton()->draw_list_draw(p_draw_list, true);
+}
+
+void CopyEffects::composite_premul_to_fb(RID p_source_rd_texture, RID p_dest_framebuffer, const Rect2i &p_rect) {
+	const RD::FramebufferFormatID fb_format = RD::get_singleton()->framebuffer_get_format(p_dest_framebuffer);
+	ERR_FAIL_COND(fb_format == RD::INVALID_FORMAT_ID);
+
 	RD::DrawListID draw_list = RD::get_singleton()->draw_list_begin(p_dest_framebuffer, RD::DRAW_DEFAULT_ALL, Vector<Color>(), 1.0f, 0, p_rect);
-	RD::get_singleton()->draw_list_bind_render_pipeline(draw_list, copy_to_fb.premul_composite_pipeline.get_render_pipeline(RD::INVALID_ID, RD::get_singleton()->framebuffer_get_format(p_dest_framebuffer)));
-	RD::get_singleton()->draw_list_bind_uniform_set(draw_list, uniform_set_cache->get_cache(shader, 0, u_source_rd_texture), 0);
-	RD::get_singleton()->draw_list_bind_index_array(draw_list, material_storage->get_quad_index_array());
-	RD::get_singleton()->draw_list_set_push_constant(draw_list, &copy_to_fb.push_constant, sizeof(CopyToFbPushConstant));
-	RD::get_singleton()->draw_list_draw(draw_list, true);
+	composite_premul_in_draw_list(draw_list, fb_format, p_source_rd_texture);
 	RD::get_singleton()->draw_list_end();
 }
 
-void CopyEffects::composite_premul_bilateral_to_fb(RID p_source_color_texture, RID p_source_half_depth_texture, RID p_source_full_depth_texture, const Size2i &p_half_size, float p_z_near, float p_z_far, bool p_is_orthogonal, RID p_dest_framebuffer, const Rect2i &p_rect) {
+void CopyEffects::composite_premul_bilateral_in_draw_list(RD::DrawListID p_draw_list, RD::FramebufferFormatID p_fb_format, RID p_source_color_texture, RID p_source_half_depth_texture, RID p_source_full_depth_texture, const Size2i &p_half_size, float p_z_near, float p_z_far, bool p_is_orthogonal) {
 	if (!p_source_half_depth_texture.is_valid() || !p_source_full_depth_texture.is_valid() || p_half_size.x <= 0 || p_half_size.y <= 0) {
-		composite_premul_to_fb(p_source_color_texture, p_dest_framebuffer, p_rect);
+		composite_premul_in_draw_list(p_draw_list, p_fb_format, p_source_color_texture);
 		return;
 	}
+	ERR_FAIL_COND(p_fb_format == RD::INVALID_FORMAT_ID);
+	ERR_FAIL_COND(p_source_color_texture.is_null());
 	UniformSetCacheRD *uniform_set_cache = UniformSetCacheRD::get_singleton();
 	ERR_FAIL_NULL(uniform_set_cache);
 	MaterialStorage *material_storage = MaterialStorage::get_singleton();
@@ -704,12 +718,26 @@ void CopyEffects::composite_premul_bilateral_to_fb(RID p_source_color_texture, R
 	RID shader = copy_to_fb.shader.version_get_shader(copy_to_fb.shader_version, COPY_TO_FB_BILATERAL_UPSAMPLE);
 	ERR_FAIL_COND(shader.is_null());
 
+	RID pipeline = copy_to_fb.premul_bilateral_composite_pipeline.get_render_pipeline(RD::INVALID_ID, p_fb_format);
+	ERR_FAIL_COND(pipeline.is_null());
+
+	RD::get_singleton()->draw_list_bind_render_pipeline(p_draw_list, pipeline);
+	RD::get_singleton()->draw_list_bind_uniform_set(p_draw_list, uniform_set_cache->get_cache(shader, 0, u_source_color, u_source_half_depth, u_source_full_depth), 0);
+	RD::get_singleton()->draw_list_bind_index_array(p_draw_list, material_storage->get_quad_index_array());
+	RD::get_singleton()->draw_list_set_push_constant(p_draw_list, &copy_to_fb.push_constant, sizeof(CopyToFbPushConstant));
+	RD::get_singleton()->draw_list_draw(p_draw_list, true);
+}
+
+void CopyEffects::composite_premul_bilateral_to_fb(RID p_source_color_texture, RID p_source_half_depth_texture, RID p_source_full_depth_texture, const Size2i &p_half_size, float p_z_near, float p_z_far, bool p_is_orthogonal, RID p_dest_framebuffer, const Rect2i &p_rect) {
+	if (!p_source_half_depth_texture.is_valid() || !p_source_full_depth_texture.is_valid() || p_half_size.x <= 0 || p_half_size.y <= 0) {
+		composite_premul_to_fb(p_source_color_texture, p_dest_framebuffer, p_rect);
+		return;
+	}
+	const RD::FramebufferFormatID fb_format = RD::get_singleton()->framebuffer_get_format(p_dest_framebuffer);
+	ERR_FAIL_COND(fb_format == RD::INVALID_FORMAT_ID);
+
 	RD::DrawListID draw_list = RD::get_singleton()->draw_list_begin(p_dest_framebuffer, RD::DRAW_DEFAULT_ALL, Vector<Color>(), 1.0f, 0, p_rect);
-	RD::get_singleton()->draw_list_bind_render_pipeline(draw_list, copy_to_fb.premul_bilateral_composite_pipeline.get_render_pipeline(RD::INVALID_ID, RD::get_singleton()->framebuffer_get_format(p_dest_framebuffer)));
-	RD::get_singleton()->draw_list_bind_uniform_set(draw_list, uniform_set_cache->get_cache(shader, 0, u_source_color, u_source_half_depth, u_source_full_depth), 0);
-	RD::get_singleton()->draw_list_bind_index_array(draw_list, material_storage->get_quad_index_array());
-	RD::get_singleton()->draw_list_set_push_constant(draw_list, &copy_to_fb.push_constant, sizeof(CopyToFbPushConstant));
-	RD::get_singleton()->draw_list_draw(draw_list, true);
+	composite_premul_bilateral_in_draw_list(draw_list, fb_format, p_source_color_texture, p_source_half_depth_texture, p_source_full_depth_texture, p_half_size, p_z_near, p_z_far, p_is_orthogonal);
 	RD::get_singleton()->draw_list_end();
 }
 

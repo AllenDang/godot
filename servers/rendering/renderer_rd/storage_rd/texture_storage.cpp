@@ -4225,6 +4225,9 @@ void TextureStorage::update_decal_buffer(const PagedArray<RID> &p_decals, const 
 		DecalData &dd = decals[i];
 
 		Vector3 decal_extents = decal->size / 2;
+		dd.inv_extents[0] = 1.0f / MAX(float(decal_extents.x), 1e-4f);
+		dd.inv_extents[1] = 1.0f / MAX(float(decal_extents.y), 1e-4f);
+		dd.inv_extents[2] = 1.0f / MAX(float(decal_extents.z), 1e-4f);
 
 		Transform3D scale_xform;
 		scale_xform.basis.scale(decal_extents);

@@ -1721,6 +1721,22 @@ GDExtensionDeviceSessionResultV1 Registry::production_wave_compile_v1(
 				}
 			}
 		}
+		// Sort status gathers by dst_byte_offset ascending at compile time so
+		// Vulkan's BDA command_copy_buffer_batch sees strictly non-decreasing
+		// dst_offset on status_ring_buf and never false-splits into multiple
+		// compute dispatch + barrier waves.
+		for (uint32_t b = 0; b < bank_count; ++b) {
+			LocalVector<RDD::WaveStatusGatherDesc> &gathers = wave->banks[b].status_gathers;
+			if (gathers.size() > 1u) {
+				std::sort(gathers.ptr(), gathers.ptr() + gathers.size(),
+						[](const RDD::WaveStatusGatherDesc &p_a, const RDD::WaveStatusGatherDesc &p_b) {
+							if (p_a.dst_byte_offset != p_b.dst_byte_offset) {
+								return p_a.dst_byte_offset < p_b.dst_byte_offset;
+							}
+							return p_a.src_byte_offset < p_b.src_byte_offset;
+						});
+			}
+		}
 	}
 
 	// Stage 7: Allocate dedicated host-visible FrameParamRing and StatusRing buffers.
@@ -2509,10 +2525,67 @@ GDExtensionDeviceSessionResultV1 Registry::production_wave_execute_v1(
 		}
 	}
 
-	// Cmd 0: Authorized pre-wave RDG buffer zero-clears (for SimStoragePool zero_on_reuse parts).
-	for (uint32_t i = 0; i < tls_buffer_clears.size(); ++i) {
-		const PendingWaveBufferClear &bc = tls_buffer_clears[i];
-		rd->draw_graph.add_buffer_clear(bc.buffer->driver_id, bc.buffer->draw_tracker, 0u, bc.byte_size);
+#if defined(ANDROID_ENABLED) || defined(IOS_ENABLED)
+	bool emit_t2_ts = false;
+	uint32_t t2_ts_id = 0u;
+	if (bank.dispatch_count > 0u && uint32_t(rd->frame) < rd->frames.size()) {
+		const auto &gpu_frame = rd->frames[rd->frame];
+		// Align 1-in-4 (15 Hz) mobile compute timestamp cadence with render_forward_mobile's
+		// ange_vfx_frag_b/e gate ((RSG::rasterizer->get_frame_number() % 4u) == 0u).
+		// Waves executed during _process() / frame_pre_draw record into the upcoming GPU frame
+		// before begin_frame() increments rasterizer->get_frame_number() (F - 1 -> F), whereas
+		// waves executed inside _draw() camera callbacks already observe F.
+		const uint64_t target_frame = RSG::rasterizer
+				? (RSG::rasterizer->get_frame_number() +
+						((RSG::viewport && RSG::viewport->is_camera_invocation_active()) ? 0ull : 1ull))
+				: gpu_frame.index;
+		if ((target_frame & 3ull) == 0ull && gpu_frame.timestamp_pool &&
+				gpu_frame.timestamp_count < rd->max_timestamp_query_elements) {
+			const uint32_t remaining_ts = rd->max_timestamp_query_elements - gpu_frame.timestamp_count;
+			if (remaining_ts >= 2u) {
+				static uint32_t s_t2_ts_seq = 0u;
+				t2_ts_id = 32u + ((s_t2_ts_seq++) & 31u);
+				emit_t2_ts = true;
+				if (remaining_ts >= 3u) {
+					rd->_insert_recorded_timestamp("ange_vfx_xfer_b_" + itos(t2_ts_id));
+				}
+			}
+		}
+	}
+#endif
+
+	// Cmd 0: Authorized pre-wave RDG buffer zero-clears (for SimStoragePool zero_on_reuse parts),
+	// deduplicated per buffer and submitted as a single batched RDG command to avoid N-node graph
+	// overhead, false WAW splits on duplicates, and per-call vkCmdFillBuffer stalls on mobile GPUs.
+	if (!tls_buffer_clears.is_empty()) {
+		thread_local LocalVector<RDG::RecordedBufferBatchClear> tls_clear_descs;
+		thread_local LocalVector<RDG::ResourceTracker *> tls_clear_trackers;
+		thread_local HashMap<uint64_t, uint32_t> tls_clear_index_by_buf;
+		tls_clear_descs.clear();
+		tls_clear_trackers.clear();
+		tls_clear_index_by_buf.clear();
+		tls_clear_descs.reserve(tls_buffer_clears.size());
+		tls_clear_trackers.reserve(tls_buffer_clears.size());
+		for (uint32_t i = 0; i < tls_buffer_clears.size(); ++i) {
+			const PendingWaveBufferClear &bc = tls_buffer_clears[i];
+			const uint64_t buf_key = bc.buffer->driver_id.id;
+			if (uint32_t *existing_idx = tls_clear_index_by_buf.getptr(buf_key)) {
+				RDG::RecordedBufferBatchClear &existing = tls_clear_descs[*existing_idx];
+				if (uint64_t(bc.byte_size) > existing.size) {
+					existing.size = uint64_t(bc.byte_size);
+				}
+				continue;
+			}
+			const uint32_t idx = tls_clear_descs.size();
+			tls_clear_index_by_buf.insert(buf_key, idx);
+			tls_clear_descs.push_back({ bc.buffer->driver_id, 0u, uint64_t(bc.byte_size) });
+			tls_clear_trackers.push_back(bc.buffer->draw_tracker);
+		}
+		if (!tls_clear_descs.is_empty()) {
+			rd->draw_graph.add_buffer_clear_batch(
+					VectorView(tls_clear_descs.ptr(), tls_clear_descs.size()),
+					VectorView(tls_clear_trackers.ptr(), tls_clear_trackers.size()));
+		}
 	}
 
 	// Cmd 1: Single FrameParamRing memcpy + single RDG scatter upload batch.
@@ -2545,27 +2618,9 @@ GDExtensionDeviceSessionResultV1 Registry::production_wave_execute_v1(
 	// Cmd 2: Single precompiled compute list with in-place patches + merged trackers.
 	if (bank.dispatch_count > 0u) {
 #if defined(ANDROID_ENABLED) || defined(IOS_ENABLED)
-		bool emit_t2_ts = false;
-		uint32_t t2_ts_id = 0u;
-		if (uint32_t(rd->frame) < rd->frames.size()) {
-			const auto &gpu_frame = rd->frames[rd->frame];
-			// Align 1-in-4 (15 Hz) mobile compute timestamp cadence with render_forward_mobile's
-			// ange_vfx_frag_b/e gate ((RSG::rasterizer->get_frame_number() % 4u) == 0u).
-			// Waves executed during _process() / frame_pre_draw record into the upcoming GPU frame
-			// before begin_frame() increments rasterizer->get_frame_number() (F - 1 -> F), whereas
-			// waves executed inside _draw() camera callbacks already observe F.
-			const uint64_t target_frame = RSG::rasterizer
-					? (RSG::rasterizer->get_frame_number() +
-							((RSG::viewport && RSG::viewport->is_camera_invocation_active()) ? 0ull : 1ull))
-					: gpu_frame.index;
-			if ((target_frame & 3ull) == 0ull && gpu_frame.timestamp_pool &&
-					gpu_frame.timestamp_count < rd->max_timestamp_query_elements &&
-					rd->max_timestamp_query_elements - gpu_frame.timestamp_count >= 2u) {
-				static uint32_t s_t2_ts_seq = 0u;
-				t2_ts_id = 32u + ((s_t2_ts_seq++) & 31u);
-				emit_t2_ts = true;
-				rd->_insert_recorded_timestamp("ange_vfx_sim_b_" + itos(t2_ts_id));
-			}
+		if (emit_t2_ts && uint32_t(rd->frame) < rd->frames.size() &&
+				rd->frames[rd->frame].timestamp_count < rd->max_timestamp_query_elements) {
+			rd->_insert_recorded_timestamp("ange_vfx_sim_b_" + itos(t2_ts_id));
 		}
 #endif
 		rd->draw_graph.add_precompiled_compute_list(
