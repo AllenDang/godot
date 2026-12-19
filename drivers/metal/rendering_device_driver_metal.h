@@ -544,7 +544,7 @@ protected:
 	 * there are no more references to the MDLibrary associated with the cache entry.
 	 */
 	static constexpr uint32_t MAX_PREWARMED_COMPUTE_LIBRARIES = 1024u;
-	static constexpr uint32_t MAX_PREWARMED_COMPUTE_LIBRARIES_4GB_IOS = 64u;
+	static constexpr uint32_t MAX_PREWARMED_COMPUTE_LIBRARIES_4GB_IOS = 24u;
 	static constexpr uint32_t PREWARMED_COMPUTE_IDLE_FRAMES = 60u;
 	static constexpr uint32_t PREWARMED_COMPUTE_IDLE_FRAMES_4GB_IOS = 4u;
 	static constexpr uint32_t MAX_PREWARM_EVICTS_PER_FRAME = 4u;

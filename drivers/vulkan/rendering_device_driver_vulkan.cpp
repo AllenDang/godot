@@ -821,13 +821,13 @@ void RenderingDeviceDriverVulkan::_check_driver_workarounds(const VkPhysicalDevi
 	}
 
 	// Workaround for Qualcomm Adreno proprietary Vulkan/KGSL command-buffer barrier cliff:
-	// submitting >~260 vkCmdPipelineBarrier calls in a single VkCommandBuffer causes Adreno 7xx
-	// KGSL submission stalls (+120..180 ms/frame on heavy multi-wave VFX scenes). Splitting at
-	// RDG level boundaries once a CB accumulates >= 160 barriers keeps each CB safely below the
-	// cliff via semaphore-chained submission while imposing zero splits on normal frames (< 160).
+	// Adreno 740 hits an empirical KGSL submission stall cliff around ~115-120 pipeline barriers
+	// in a single VkCommandBuffer (+120..180 ms/frame on heavy multi-wave VFX scenes). Splitting
+	// at level and intra-level compute-list boundaries once a CB accumulates >= 96 barriers keeps
+	// each CB safely below the cliff via semaphore-chained submission with zero splits on normal frames.
 	if (p_device_properties.vendorID == RenderingContextDriver::Vendor::VENDOR_QUALCOMM &&
 			strstr(p_device_properties.deviceName, "Turnip") == nullptr) {
-		driver_workarounds.max_barriers_per_command_buffer = 160u;
+		driver_workarounds.max_barriers_per_command_buffer = 96u;
 	}
 }
 
@@ -2615,6 +2615,7 @@ RDD::BufferID RenderingDeviceDriverVulkan::buffer_create(uint64_t p_size, BitFie
 	uint32_t vma_flags_to_remove = 0;
 
 	VmaAllocationCreateInfo alloc_create_info = {};
+	const bool is_uma = (physical_device_properties.deviceType == VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU);
 	switch (p_allocation_type) {
 		case MEMORY_ALLOCATION_TYPE_CPU: {
 			bool is_src = p_usage.has_flag(BUFFER_USAGE_TRANSFER_FROM_BIT);
@@ -2623,15 +2624,26 @@ RDD::BufferID RenderingDeviceDriverVulkan::buffer_create(uint64_t p_size, BitFie
 				// Looks like a staging buffer: CPU maps, writes sequentially, then GPU copies to VRAM.
 				alloc_create_info.flags = VMA_ALLOCATION_CREATE_HOST_ACCESS_SEQUENTIAL_WRITE_BIT;
 				alloc_create_info.preferredFlags |= VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT;
-				vma_flags_to_remove |= VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT;
+				if (!is_uma) {
+					vma_flags_to_remove |= VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT;
+				}
 			}
 			if (is_dst && !is_src) {
 				// Looks like a readback buffer: GPU copies from VRAM, then CPU maps and reads.
 				alloc_create_info.flags = VMA_ALLOCATION_CREATE_HOST_ACCESS_RANDOM_BIT;
 				alloc_create_info.preferredFlags |= VK_MEMORY_PROPERTY_HOST_CACHED_BIT;
-				vma_flags_to_remove |= VK_MEMORY_PROPERTY_HOST_CACHED_BIT;
+				if (is_uma) {
+					alloc_create_info.preferredFlags |= VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT;
+				} else {
+					vma_flags_to_remove |= VK_MEMORY_PROPERTY_HOST_CACHED_BIT;
+				}
 			}
-			vma_usage = VMA_MEMORY_USAGE_AUTO_PREFER_HOST;
+			// On UMA GPUs (Adreno/Mali/iGPU), keep DEVICE_LOCAL preferred for sequential upload
+			// buffers (e.g. FrameParamRing) instead of VMA_MEMORY_USAGE_AUTO_PREFER_HOST penalizing
+			// DEVICE_LOCAL, and keep HOST_CACHED | DEVICE_LOCAL preferred for readback buffers
+			// (e.g. StatusRing) while strictly requiring HOST_COHERENT_BIT | HOST_VISIBLE_BIT so
+			// CPU reads remain 100% cache-coherent without manual invalidation.
+			vma_usage = (is_uma && is_src && !is_dst) ? VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE : VMA_MEMORY_USAGE_AUTO_PREFER_HOST;
 			alloc_create_info.requiredFlags = (VK_MEMORY_PROPERTY_HOST_COHERENT_BIT | VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT);
 		} break;
 		case MEMORY_ALLOCATION_TYPE_GPU: {
@@ -4745,7 +4757,9 @@ Error RenderingDeviceDriverVulkan::command_queue_execute_and_present(CommandQueu
 	}
 
 	for (uint32_t i = 0; i < p_wait_semaphores.size(); i++) {
-		// FIXME: Allow specifying the stage mask in more detail.
+		// Keep ALL_COMMANDS_BIT: chained/submitted CBs can run compute, indirect dispatch,
+		// graphics, transfer, or raytracing on any queue family (narrowing to ALL_GRAPHICS_BIT
+		// would risk VUID-VkSubmitInfo-pWaitDstStageMask-00076 on non-graphics queues or omit RT).
 		wait_semaphores.push_back(VkSemaphore(p_wait_semaphores[i].id));
 		wait_semaphores_stages.push_back(VK_PIPELINE_STAGE_ALL_COMMANDS_BIT);
 	}

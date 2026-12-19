@@ -2169,13 +2169,10 @@ void RenderForwardMobile::_render_scene(RenderDataRD *p_render_data, const Color
 						if (half_ready) {
 							LocalVector<AlphaDrawRun> alpha_runs;
 #if defined(ANDROID_ENABLED) || defined(IOS_ENABLED)
-							// Mobile TBDR (Adreno GMEM / Mali Tile / Apple Tile): with W32-3 fused half-res
-							// bilateral composite eliminating standalone color_only_fb passes between
-							// [Half, Full] runs and copy_depth_to_fb executing once per frame (unless an
-							// intervening full-res run writes depth), allow 4 half-res runs (reusing the
-							// single half-res target per pass) so multi-emitter combat scenes do not demote
-							// 3rd/4th interleaved volumetric smoke/fireball runs back to full-res.
-							constexpr uint32_t kMaxHalfResPasses = 4u;
+							// Mobile TBDR (Adreno GMEM / Mali Tile / Apple Tile): cap at 2 half-res
+							// passes per frame so multi-emitter combat scenes do not fragment Adreno
+							// GMEM sub-passes (+4.85 ms SubVP split regression observed at 4u).
+							constexpr uint32_t kMaxHalfResPasses = 2u;
 #else
 							constexpr uint32_t kMaxHalfResPasses = 3u;
 #endif

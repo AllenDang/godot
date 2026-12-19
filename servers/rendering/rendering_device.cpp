@@ -1632,7 +1632,46 @@ Error RenderingDevice::_buffer_update(Buffer *p_buffer, RID p_buffer_id, uint32_
 			}
 			draw_graph.add_synchronization();
 		}
-		const auto handle = draw_graph.add_buffer_update(p_buffer->driver_id, p_buffer->draw_tracker, command_buffer_copies_vector);
+		RDG::RecordHandle handle;
+		bool use_compute_bda_update = driver->supports_compute_batch_transfers() &&
+				p_buffer->usage.has_flag(RDD::BUFFER_USAGE_STORAGE_BIT);
+		if (use_compute_bda_update) {
+			uint64_t total_copy_bytes = 0u;
+			for (uint32_t i = 0; i < command_buffer_copies_vector.size(); ++i) {
+				const RDG::RecordedBufferCopy &c = command_buffer_copies_vector[i];
+				if (!c.source.id ||
+						c.source.id == p_buffer->driver_id.id ||
+						c.region.size == 0u ||
+						c.region.size > 65536u ||
+						((c.region.src_offset | c.region.dst_offset | c.region.size) & 3u) != 0u) {
+					use_compute_bda_update = false;
+					break;
+				}
+				total_copy_bytes += c.region.size;
+				if (total_copy_bytes > 65536u) {
+					use_compute_bda_update = false;
+					break;
+				}
+			}
+		}
+		if (use_compute_bda_update) {
+			thread_local LocalVector<RDG::RecordedBufferBatchCopy> tls_update_batch_copies;
+			tls_update_batch_copies.clear();
+			tls_update_batch_copies.reserve(command_buffer_copies_vector.size());
+			for (uint32_t i = 0; i < command_buffer_copies_vector.size(); ++i) {
+				RDG::RecordedBufferBatchCopy bc;
+				bc.source = command_buffer_copies_vector[i].source;
+				bc.destination = p_buffer->driver_id;
+				bc.region = command_buffer_copies_vector[i].region;
+				tls_update_batch_copies.push_back(bc);
+			}
+			RDG::ResourceTracker *dst_tracker = p_buffer->draw_tracker;
+			handle = draw_graph.add_buffer_update_batch(
+					VectorView<RDG::RecordedBufferBatchCopy>(tls_update_batch_copies.ptr(), tls_update_batch_copies.size()),
+					VectorView<RDG::ResourceTracker *>(&dst_tracker, dst_tracker != nullptr ? 1u : 0u));
+		} else {
+			handle = draw_graph.add_buffer_update(p_buffer->driver_id, p_buffer->draw_tracker, command_buffer_copies_vector);
+		}
 		if (p_source) {
 			const auto &first = command_buffer_copies_vector[0].region;
 			const auto &last = command_buffer_copies_vector[command_buffer_copies_vector.size() - 1].region;

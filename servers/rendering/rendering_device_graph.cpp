@@ -1875,6 +1875,18 @@ void RenderingDeviceGraph::_run_render_commands(int32_t p_level, const RecordedC
 		const uint32_t command_index = p_sorted_commands[i].index;
 		const uint32_t command_data_offset = command_data_offsets[command_index];
 		const RecordedCommand *command = reinterpret_cast<const RecordedCommand *>(&command_data[command_data_offset]);
+		if (i > 0 &&
+				command->type == RecordedCommand::TYPE_COMPUTE_LIST &&
+				driver_workarounds.max_barriers_per_command_buffer > 0 &&
+				workarounds_state.cb_barrier_count >= driver_workarounds.max_barriers_per_command_buffer) {
+			// Intra-level safety net: multiple independent PrecompiledComputeLists can sit in the
+			// same RDG level and accumulate internal compute barriers past the driver cliff.
+			// Between commands in this loop no render pass is active and a command group is open.
+			if (!_split_command_buffer(r_command_buffer, r_command_buffer_pool, r_current_label_index, r_current_label_level, r_compute_pass_open, true)) {
+				return;
+			}
+			driver->command_group_begin(r_command_buffer);
+		}
 		if (r_compute_pass_open && command_label_count > 0 && (command->label_index != r_current_label_index || p_level != r_current_label_level)) {
 			driver->command_end_compute_pass(r_command_buffer);
 			r_compute_pass_open = false;
