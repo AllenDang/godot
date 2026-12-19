@@ -244,4 +244,40 @@ TEST_CASE("[Rendering][NativeOutputCull][BUG-137] far world host origin preserve
 		}
 	}
 }
+
+TEST_CASE("[Rendering][NativeOutputCull] zero-aligned bounds never emit float32 subnormals into guard proof") {
+	auto check_normal_or_zero_aabb = [](const AABB &box) {
+		const Vector3 end = box.get_end();
+		for (int axis = 0; axis < 3; ++axis) {
+			CHECK(NativeOutputCull::Detail::is_normal_or_zero(float(box.position[axis])));
+			CHECK(NativeOutputCull::Detail::is_normal_or_zero(float(end[axis])));
+		}
+	};
+	const AABB cases[] = {
+		AABB(Vector3(0.0f, -0.2f, -3.2f), Vector3(5.8f, 4.0f, 6.4f)),
+		AABB(Vector3(-5.8f, -4.0f, -3.2f), Vector3(5.8f, 4.0f, 3.2f)),
+		AABB(Vector3(0.0f, 0.0f, 0.0f), Vector3(4.0f, 2.5f, 4.0f)),
+	};
+	const float half_host[12] = { 0.5f, 0, 0, 0, 0, 0.5f, 0, 0, 0, 0, 0.5f, 0 };
+	const float half_inv[12] = { 2.0f, 0, 0, 0, 0, 2.0f, 0, 0, 0, 0, 2.0f, 0 };
+	for (const AABB &world : cases) {
+		NativeOutputCull::Envelope id_env;
+		REQUIRE(NativeOutputCull::compose(world, nullptr, nullptr, IDENTITY, IDENTITY, id_env) == OK);
+		contains(id_env.world, world);
+		const AABB id_reapplied = transform(IDENTITY).xform(id_env.local);
+		contains(id_reapplied, id_env.world);
+		check_normal_or_zero_aabb(id_env.world);
+		check_normal_or_zero_aabb(id_env.local);
+		check_normal_or_zero_aabb(id_reapplied);
+
+		NativeOutputCull::Envelope scaled_env;
+		REQUIRE(NativeOutputCull::compose(world, nullptr, nullptr, half_host, half_inv, scaled_env) == OK);
+		contains(scaled_env.world, world);
+		const AABB scaled_reapplied = transform(half_host).xform(scaled_env.local);
+		contains(scaled_reapplied, scaled_env.world);
+		check_normal_or_zero_aabb(scaled_env.world);
+		check_normal_or_zero_aabb(scaled_env.local);
+		check_normal_or_zero_aabb(scaled_reapplied);
+	}
+}
 } // namespace TestNativeOutputCull

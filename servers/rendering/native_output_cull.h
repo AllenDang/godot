@@ -72,6 +72,23 @@ inline bool nonsingular(const float *host) {
 	return std::isfinite(determinant) && determinant != 0;
 }
 
+inline bool is_normal_or_zero(float value) {
+	const int cls = std::fpclassify(value);
+	return cls == FP_NORMAL || cls == FP_ZERO;
+}
+inline float flush_subnormal_down(float value) {
+	if (std::fpclassify(value) == FP_SUBNORMAL) {
+		return value < 0.0f ? -std::numeric_limits<float>::min() : 0.0f;
+	}
+	return value == 0.0f ? 0.0f : value;
+}
+inline float flush_subnormal_up(float value) {
+	if (std::fpclassify(value) == FP_SUBNORMAL) {
+		return value > 0.0f ? std::numeric_limits<float>::min() : 0.0f;
+	}
+	return value == 0.0f ? 0.0f : value;
+}
+
 inline bool valid_box(const AABB &box) {
 	for (int axis = 0; axis < 3; ++axis) {
 		const double low = box.position[axis];
@@ -100,6 +117,11 @@ inline bool pack(const double *low, const double *high, AABB &out) {
 		if (double(maximum) < high[axis]) {
 			maximum = std::nextafter(maximum, std::numeric_limits<float>::infinity());
 		}
+		// Outward-flush float32 subnormals so packed cull envelopes satisfy
+		// particles_external_guard.glsl's strict finite_normal_or_zero() check
+		// (e.g. when authored bounds have min/max == 0.0 at an identity host).
+		minimum = flush_subnormal_down(minimum);
+		maximum = flush_subnormal_up(maximum);
 		if (!std::isfinite(minimum) || !std::isfinite(maximum)) {
 			return false;
 		}
@@ -108,13 +130,31 @@ inline bool pack(const double *low, const double *high, AABB &out) {
 		if (double(size) < width) {
 			size = std::nextafter(size, std::numeric_limits<float>::infinity());
 		}
+		size = flush_subnormal_up(size);
 		// AABB stores position/size, not two endpoints. Check the actual native
 		// rounded sum as well, so packing cannot lose the outward upper bound.
 		for (int attempt = 0; attempt < 2 && double(real_t(minimum) + real_t(size)) < double(maximum); ++attempt) {
 			size = std::nextafter(size, std::numeric_limits<float>::infinity());
 		}
-		const real_t end = real_t(minimum) + real_t(size);
-		if (!std::isfinite(size) || size <= 0 || !std::isfinite(double(end)) || double(end) < high[axis]) {
+		real_t end = real_t(minimum) + real_t(size);
+		if (std::fpclassify(float(end)) == FP_SUBNORMAL) {
+			if (end < 0.0f) {
+				size = -minimum;
+			} else {
+				const float target_end = std::numeric_limits<float>::min();
+				const double needed = double(target_end) - double(minimum);
+				size = float(needed);
+				if (double(size) < needed) {
+					size = std::nextafter(size, std::numeric_limits<float>::infinity());
+				}
+				for (int attempt = 0; attempt < 2 && real_t(minimum) + real_t(size) < real_t(target_end); ++attempt) {
+					size = std::nextafter(size, std::numeric_limits<float>::infinity());
+				}
+			}
+			end = real_t(minimum) + real_t(size);
+		}
+		if (!std::isfinite(size) || size <= 0 || !std::isfinite(double(end)) || double(end) < high[axis] ||
+				!is_normal_or_zero(float(minimum)) || !is_normal_or_zero(float(end))) {
 			return false;
 		}
 		packed.position[axis] = minimum;
@@ -291,8 +331,10 @@ inline Error compose(const AABB &current_world, const AABB *authenticated_candid
 		for (int axis = 0; axis < 3; ++axis) {
 			const real_t reapplied_end = reapplied.position[axis] + reapplied.size[axis];
 			const real_t world_end = candidate.world.position[axis] + candidate.world.size[axis];
-			const bool miss_low = reapplied.position[axis] > candidate.world.position[axis];
-			const bool miss_high = reapplied_end < world_end;
+			const bool subnormal_low = !Detail::is_normal_or_zero(float(reapplied.position[axis]));
+			const bool subnormal_high = !Detail::is_normal_or_zero(float(reapplied_end));
+			const bool miss_low = reapplied.position[axis] > candidate.world.position[axis] || subnormal_low;
+			const bool miss_high = reapplied_end < world_end || subnormal_high;
 			if (!miss_low && !miss_high && reapplied_valid) {
 				continue;
 			}
@@ -311,15 +353,22 @@ inline Error compose(const AABB &current_world, const AABB *authenticated_candid
 				}
 			}
 			const double step = scale * double(std::numeric_limits<float>::epsilon()) * double(1u << attempt);
+			const double min_normal_step = double(std::numeric_limits<float>::min()) * double(1u << attempt);
 			if (miss_low || !reapplied_valid) {
-				const double deficit = miss_low ? (double(reapplied.position[axis]) - double(candidate.world.position[axis])) : 0.0;
-				const double delta = deficit > step ? deficit : step;
+				const double deficit = reapplied.position[axis] > candidate.world.position[axis] ? (double(reapplied.position[axis]) - double(candidate.world.position[axis])) : 0.0;
+				double delta = deficit > step ? deficit : step;
+				if (subnormal_low && delta < min_normal_step) {
+					delta = min_normal_step;
+				}
 				const double next_low = target_low[axis] - delta;
 				target_low[axis] = next_low < Detail::down(target_low[axis]) ? next_low : Detail::down(target_low[axis]);
 			}
 			if (miss_high || !reapplied_valid) {
-				const double deficit = miss_high ? (double(world_end) - double(reapplied_end)) : 0.0;
-				const double delta = deficit > step ? deficit : step;
+				const double deficit = reapplied_end < world_end ? (double(world_end) - double(reapplied_end)) : 0.0;
+				double delta = deficit > step ? deficit : step;
+				if (subnormal_high && delta < min_normal_step) {
+					delta = min_normal_step;
+				}
 				const double next_high = target_high[axis] + delta;
 				target_high[axis] = next_high > Detail::up(target_high[axis]) ? next_high : Detail::up(target_high[axis]);
 			}
