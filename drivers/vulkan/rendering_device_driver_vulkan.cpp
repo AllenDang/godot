@@ -28,6 +28,7 @@
 /* SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.                 */
 /**************************************************************************/
 
+#include <atomic>
 #include <cstddef>
 #include <cstdlib>
 #include <optional>
@@ -7229,7 +7230,7 @@ bool RenderingDeviceDriverVulkan::_bda_scratch_upload(CommandBufferInfo *p_cmd_b
 		return false;
 	}
 	CommandPool *pool = p_cmd_buffer->owner_pool;
-	constexpr uint32_t BDA_SCRATCH_CAPACITY = 4u * 1024u * 1024u; // 4 MiB per frame pool (~174k 24B descs = ~42 MiB of 256B chunks).
+	constexpr uint32_t BDA_SCRATCH_CAPACITY = 8u * 1024u * 1024u; // 8 MiB per frame pool (~349k 24B descs = ~85 MiB of 256B chunks).
 	if (unlikely(pool->bda_scratch_buffer.id == 0)) {
 		BufferID buf = buffer_create(
 				BDA_SCRATCH_CAPACITY,
@@ -7317,6 +7318,26 @@ void RenderingDeviceDriverVulkan::_command_clear_buffer_batch_transfer(CommandBu
 	}
 }
 
+static void _log_vulkan_bda_runtime_disabled_once() {
+	static std::atomic<bool> s_logged_runtime_disable{ false };
+	if (!s_logged_runtime_disable.load(std::memory_order_relaxed) &&
+			!s_logged_runtime_disable.exchange(true, std::memory_order_relaxed)) {
+		print_line("[VULKAN_BDA] runtime_disabled_by_env=1");
+	}
+}
+
+static void _log_vulkan_bda_fallback(const char *p_op, const char *p_reason, uint32_t p_items, uint64_t p_total_bytes, uint32_t p_waves) {
+	static std::atomic<uint32_t> s_fallback_log_count{ 0u };
+	if (s_fallback_log_count.load(std::memory_order_relaxed) >= 8u) {
+		return;
+	}
+	const uint32_t idx = s_fallback_log_count.fetch_add(1u, std::memory_order_relaxed);
+	if (idx < 8u) {
+		print_line(vformat("[VULKAN_BDA_FALLBACK] #%d op=%s reason=%s items=%d bytes=%d waves=%d",
+				int64_t(idx + 1u), p_op, p_reason, int64_t(p_items), int64_t(p_total_bytes), int64_t(p_waves)));
+	}
+}
+
 void RenderingDeviceDriverVulkan::command_clear_buffer_batch(CommandBufferID p_cmd_buffer, VectorView<BufferBatchClear> p_clears) {
 	if (p_clears.size() == 0) {
 		return;
@@ -7324,6 +7345,13 @@ void RenderingDeviceDriverVulkan::command_clear_buffer_batch(CommandBufferID p_c
 	ERR_FAIL_COND(!p_clears.ptr());
 	if (!bda_transfer_supported) {
 		_command_clear_buffer_batch_transfer(p_cmd_buffer, p_clears, false);
+		return;
+	}
+	const char *env_disable = std::getenv("ANGE_VFX_DISABLE_VULKAN_BDA");
+	const bool bda_env_off = (env_disable != nullptr && env_disable[0] == '1');
+	if (unlikely(bda_env_off)) {
+		_log_vulkan_bda_runtime_disabled_once();
+		_command_clear_buffer_batch_transfer(p_cmd_buffer, p_clears, true);
 		return;
 	}
 
@@ -7349,14 +7377,22 @@ void RenderingDeviceDriverVulkan::command_clear_buffer_batch(CommandBufferID p_c
 	tls_fallback.clear();
 
 	bool any_host_visible_dst = false;
+	uint64_t total_clear_bytes = 0ull;
+	uint64_t fallback_bytes = 0ull;
+	const char *fallback_reason = nullptr;
 	for (uint32_t i = 0; i < p_clears.size(); ++i) {
 		const BufferBatchClear &c = p_clears[i];
 		if (!c.buffer.id || c.size == 0u) {
 			continue;
 		}
+		total_clear_bytes += c.size;
 		const BufferInfo *buf_info = (const BufferInfo *)c.buffer.id;
 		const uint64_t base_addr = buf_info->device_address;
 		if (unlikely(base_addr == 0ull || ((base_addr | c.offset | c.size) & 3ull) != 0ull)) {
+			if (fallback_reason == nullptr) {
+				fallback_reason = (base_addr == 0ull) ? "clear_no_bda_addr" : "clear_unaligned";
+			}
+			fallback_bytes += c.size;
 			tls_fallback.push_back(c);
 			continue;
 		}
@@ -7367,6 +7403,10 @@ void RenderingDeviceDriverVulkan::command_clear_buffer_batch(CommandBufferID p_c
 		if (c.size <= SMALL_CLEAR_MAX_BYTES) {
 			const uint32_t chunks = uint32_t((c.size + SMALL_CLEAR_CHUNK_BYTES - 1ull) / SMALL_CLEAR_CHUNK_BYTES);
 			if (unlikely(tls_small_descs.size() + chunks > MAX_SMALL_CLEAR_DESCS)) {
+				if (fallback_reason == nullptr) {
+					fallback_reason = "clear_max_small_descs";
+				}
+				fallback_bytes += c.size;
 				tls_fallback.push_back(c);
 				continue;
 			}
@@ -7381,6 +7421,10 @@ void RenderingDeviceDriverVulkan::command_clear_buffer_batch(CommandBufferID p_c
 		} else if (bda_bulk_clear_pipeline != VK_NULL_HANDLE) {
 			const uint64_t chunks64 = (c.size + BULK_CLEAR_CHUNK_BYTES - 1ull) / BULK_CLEAR_CHUNK_BYTES;
 			if (unlikely(chunks64 > MAX_BULK_CLEAR_DESCS || tls_bulk_descs.size() + uint32_t(chunks64) > MAX_BULK_CLEAR_DESCS)) {
+				if (fallback_reason == nullptr) {
+					fallback_reason = "clear_max_bulk_descs";
+				}
+				fallback_bytes += c.size;
 				tls_fallback.push_back(c);
 				continue;
 			}
@@ -7393,6 +7437,10 @@ void RenderingDeviceDriverVulkan::command_clear_buffer_batch(CommandBufferID p_c
 				rem -= step;
 			}
 		} else {
+			if (fallback_reason == nullptr) {
+				fallback_reason = "clear_exceeds_small_max_bytes";
+			}
+			fallback_bytes += c.size;
 			tls_fallback.push_back(c);
 		}
 	}
@@ -7408,6 +7456,9 @@ void RenderingDeviceDriverVulkan::command_clear_buffer_batch(CommandBufferID p_c
 			vkCmdDispatch(command_buffer->vk_command_buffer, (tls_small_descs.size() + 3u) / 4u, 1u, 1u);
 			dispatched_compute = true;
 		} else {
+			if (bda_scatter_copy_pipeline != VK_NULL_HANDLE && !bda_env_off) {
+				_log_vulkan_bda_fallback("clear", "clear_scratch_upload_failed", p_clears.size(), total_clear_bytes, 0u);
+			}
 			_command_clear_buffer_batch_transfer(p_cmd_buffer, p_clears, true);
 			return;
 		}
@@ -7429,6 +7480,9 @@ void RenderingDeviceDriverVulkan::command_clear_buffer_batch(CommandBufferID p_c
 				}
 				command_buffer->reset_compute_bind_cache();
 			}
+			if (bda_scatter_copy_pipeline != VK_NULL_HANDLE && !bda_env_off) {
+				_log_vulkan_bda_fallback("clear", "clear_bulk_scratch_upload_failed", p_clears.size(), total_clear_bytes, 0u);
+			}
 			_command_clear_buffer_batch_transfer(p_cmd_buffer, p_clears, true);
 			return;
 		}
@@ -7442,6 +7496,9 @@ void RenderingDeviceDriverVulkan::command_clear_buffer_batch(CommandBufferID p_c
 	}
 
 	if (unlikely(!tls_fallback.is_empty())) {
+		if (bda_scatter_copy_pipeline != VK_NULL_HANDLE && !bda_env_off) {
+			_log_vulkan_bda_fallback("clear", fallback_reason ? fallback_reason : "clear_item_fallback", tls_fallback.size(), fallback_bytes, 0u);
+		}
 		_command_clear_buffer_batch_transfer(p_cmd_buffer, VectorView(tls_fallback.ptr(), tls_fallback.size()), true);
 	}
 }
@@ -7533,6 +7590,13 @@ void RenderingDeviceDriverVulkan::command_copy_buffer_batch(CommandBufferID p_cm
 		_command_copy_buffer_batch_transfer(p_cmd_buffer, p_copies, false);
 		return;
 	}
+	const char *env_disable = std::getenv("ANGE_VFX_DISABLE_VULKAN_BDA");
+	const bool bda_env_off = (env_disable != nullptr && env_disable[0] == '1');
+	if (unlikely(bda_env_off)) {
+		_log_vulkan_bda_runtime_disabled_once();
+		_command_copy_buffer_batch_transfer(p_cmd_buffer, p_copies, true);
+		return;
+	}
 
 	CommandBufferInfo *command_buffer = (CommandBufferInfo *)p_cmd_buffer.id;
 	ERR_FAIL_NULL(command_buffer);
@@ -7553,11 +7617,13 @@ void RenderingDeviceDriverVulkan::command_copy_buffer_batch(CommandBufferID p_cm
 		uint32_t epoch = 0u;
 		uintptr_t buf_ptr = 0u;
 	};
-	static constexpr uint32_t TRACK_TABLE_SIZE = 1024u;
+	static constexpr uint32_t TRACK_TABLE_SIZE = 4096u;
 	static constexpr uint32_t TRACK_TABLE_MASK = TRACK_TABLE_SIZE - 1u;
+	static constexpr uint32_t TRACK_MAX_PROBES = 64u;
+	static constexpr uint32_t WAVE_TRACK_SPLIT_THRESHOLD = 2048u; // TRACK_TABLE_SIZE / 2u
 	static constexpr uint64_t MAX_CHUNK_BYTES = 256ull;
-	static constexpr uint64_t MAX_SINGLE_COPY_BYTES = 65536ull;
-	static constexpr uint32_t MAX_TOTAL_DESCS = 16384u;
+	static constexpr uint64_t MAX_SINGLE_COPY_BYTES = 1024ull * 1024ull; // 1 MiB
+	static constexpr uint32_t MAX_TOTAL_DESCS = 65536u;
 
 	thread_local LocalVector<BdaCopyDesc> tls_descs;
 	thread_local LocalVector<WaveRange> tls_waves;
@@ -7586,7 +7652,7 @@ void RenderingDeviceDriverVulkan::command_copy_buffer_batch(CommandBufferID p_cm
 	};
 	auto has_in_write_table = [&](uintptr_t p_buf, uint32_t p_hash, uint32_t p_ep) -> WriteTrackEntry * {
 		uint32_t pos = p_hash;
-		for (uint32_t probe = 0; probe < 16u; ++probe) {
+		for (uint32_t probe = 0; probe < TRACK_MAX_PROBES; ++probe) {
 			WriteTrackEntry &e = tls_write_track[pos];
 			if (e.epoch != p_ep) {
 				return nullptr;
@@ -7600,7 +7666,7 @@ void RenderingDeviceDriverVulkan::command_copy_buffer_batch(CommandBufferID p_cm
 	};
 	auto has_in_read_table = [&](uintptr_t p_buf, uint32_t p_hash, uint32_t p_ep) -> bool {
 		uint32_t pos = p_hash;
-		for (uint32_t probe = 0; probe < 16u; ++probe) {
+		for (uint32_t probe = 0; probe < TRACK_MAX_PROBES; ++probe) {
 			const ReadTrackEntry &e = tls_read_track[pos];
 			if (e.epoch != p_ep) {
 				return false;
@@ -7614,7 +7680,7 @@ void RenderingDeviceDriverVulkan::command_copy_buffer_batch(CommandBufferID p_cm
 	};
 	auto insert_read_table = [&](uintptr_t p_buf, uint32_t p_hash, uint32_t p_ep, uint32_t &r_count) -> bool {
 		uint32_t pos = p_hash;
-		for (uint32_t probe = 0; probe < 16u; ++probe) {
+		for (uint32_t probe = 0; probe < TRACK_MAX_PROBES; ++probe) {
 			ReadTrackEntry &e = tls_read_track[pos];
 			if (e.epoch != p_ep) {
 				e.epoch = p_ep;
@@ -7631,7 +7697,7 @@ void RenderingDeviceDriverVulkan::command_copy_buffer_batch(CommandBufferID p_cm
 	};
 	auto insert_write_table = [&](uintptr_t p_buf, uint32_t p_hash, uint64_t p_end, uint32_t p_ep, uint32_t &r_count) -> WriteTrackEntry * {
 		uint32_t pos = p_hash;
-		for (uint32_t probe = 0; probe < 16u; ++probe) {
+		for (uint32_t probe = 0; probe < TRACK_MAX_PROBES; ++probe) {
 			WriteTrackEntry &e = tls_write_track[pos];
 			if (e.epoch != p_ep) {
 				e.epoch = p_ep;
@@ -7650,8 +7716,19 @@ void RenderingDeviceDriverVulkan::command_copy_buffer_batch(CommandBufferID p_cm
 	};
 
 	const uint32_t count = p_copies.size();
+	auto compute_total_copy_bytes = [&]() -> uint64_t {
+		uint64_t sum = 0ull;
+		for (uint32_t k = 0u; k < count; ++k) {
+			if (p_copies[k].source.id && p_copies[k].destination.id) {
+				sum += p_copies[k].region.size;
+			}
+		}
+		return sum;
+	};
 	bool can_scatter = true;
 	bool any_host_visible_dst = false;
+	const char *fallback_reason = nullptr;
+	const char *wave_split_reason = nullptr;
 	uint32_t wave_start = 0u;
 	uint32_t wave_write_entries = 0u;
 	uint32_t wave_read_entries = 0u;
@@ -7674,6 +7751,15 @@ void RenderingDeviceDriverVulkan::command_copy_buffer_batch(CommandBufferID p_cm
 					src_base == 0ull || dst_base == 0ull ||
 					copy_size > MAX_SINGLE_COPY_BYTES ||
 					((src_base | dst_base | c.region.src_offset | c.region.dst_offset | copy_size) & 3ull) != 0ull)) {
+			if (src->vk_buffer == dst->vk_buffer) {
+				fallback_reason = "copy_same_buffer";
+			} else if (src_base == 0ull || dst_base == 0ull) {
+				fallback_reason = "copy_no_bda_addr";
+			} else if (copy_size > MAX_SINGLE_COPY_BYTES) {
+				fallback_reason = "copy_exceeds_max_single_bytes";
+			} else {
+				fallback_reason = "copy_unaligned";
+			}
 			can_scatter = false;
 			break;
 		}
@@ -7682,6 +7768,7 @@ void RenderingDeviceDriverVulkan::command_copy_buffer_batch(CommandBufferID p_cm
 		}
 		const uint32_t chunks = uint32_t((copy_size + MAX_CHUNK_BYTES - 1ull) / MAX_CHUNK_BYTES);
 		if (unlikely(tls_descs.size() + chunks > MAX_TOTAL_DESCS)) {
+			fallback_reason = "copy_exceeds_max_total_descs";
 			can_scatter = false;
 			break;
 		}
@@ -7691,6 +7778,7 @@ void RenderingDeviceDriverVulkan::command_copy_buffer_batch(CommandBufferID p_cm
 		const uint64_t dst_end = c.region.dst_offset + copy_size;
 		uint32_t ep = tls_track_epoch;
 		bool need_barrier = false;
+		const char *barrier_reason = nullptr;
 		bool src_already_in_read = false;
 		bool dst_already_updated = false;
 		uint32_t src_hash = 0u;
@@ -7698,8 +7786,9 @@ void RenderingDeviceDriverVulkan::command_copy_buffer_batch(CommandBufferID p_cm
 		bool have_src_hash = false;
 		bool have_dst_hash = false;
 
-		if (unlikely(wave_write_entries >= (TRACK_TABLE_SIZE / 2u) || wave_read_entries >= (TRACK_TABLE_SIZE / 2u))) {
+		if (unlikely(wave_write_entries >= WAVE_TRACK_SPLIT_THRESHOLD || wave_read_entries >= WAVE_TRACK_SPLIT_THRESHOLD)) {
 			need_barrier = true;
+			barrier_reason = "multi_wave_track_table_half_full";
 		} else {
 			if (likely(src_key == last_src_key)) {
 				src_already_in_read = true;
@@ -7708,12 +7797,14 @@ void RenderingDeviceDriverVulkan::command_copy_buffer_batch(CommandBufferID p_cm
 				have_src_hash = true;
 				if (unlikely(has_in_write_table(src_key, src_hash, ep) != nullptr)) {
 					need_barrier = true;
+					barrier_reason = "multi_wave_raw_hazard";
 				}
 			}
 			if (likely(!need_barrier)) {
 				if (likely(dst_key == last_dst_key && last_dst_we != nullptr)) {
 					if (unlikely(c.region.dst_offset < last_dst_we->max_end)) {
 						need_barrier = true;
+						barrier_reason = "multi_wave_dst_order_or_waw";
 					} else {
 						last_dst_we->max_end = dst_end;
 						dst_already_updated = true;
@@ -7723,9 +7814,11 @@ void RenderingDeviceDriverVulkan::command_copy_buffer_batch(CommandBufferID p_cm
 					have_dst_hash = true;
 					if (unlikely(has_in_read_table(dst_key, dst_hash, ep))) {
 						need_barrier = true;
+						barrier_reason = "multi_wave_war_hazard";
 					} else if (WriteTrackEntry *we = has_in_write_table(dst_key, dst_hash, ep)) {
 						if (unlikely(c.region.dst_offset < we->max_end)) {
 							need_barrier = true;
+							barrier_reason = "multi_wave_dst_order_or_waw";
 						} else {
 							we->max_end = dst_end;
 							last_dst_key = dst_key;
@@ -7738,6 +7831,9 @@ void RenderingDeviceDriverVulkan::command_copy_buffer_batch(CommandBufferID p_cm
 		}
 
 		if (unlikely(need_barrier && tls_descs.size() > wave_start)) {
+			if (wave_split_reason == nullptr) {
+				wave_split_reason = barrier_reason;
+			}
 			tls_waves.push_back({ wave_start, tls_descs.size() - wave_start });
 			wave_start = tls_descs.size();
 			wave_write_entries = 0u;
@@ -7757,6 +7853,7 @@ void RenderingDeviceDriverVulkan::command_copy_buffer_batch(CommandBufferID p_cm
 				have_src_hash = true;
 			}
 			if (unlikely(!insert_read_table(src_key, src_hash, ep, wave_read_entries))) {
+				fallback_reason = "copy_read_table_probe_overflow";
 				can_scatter = false;
 				break;
 			}
@@ -7769,6 +7866,7 @@ void RenderingDeviceDriverVulkan::command_copy_buffer_batch(CommandBufferID p_cm
 			}
 			WriteTrackEntry *we = insert_write_table(dst_key, dst_hash, dst_end, ep, wave_write_entries);
 			if (unlikely(we == nullptr)) {
+				fallback_reason = "copy_write_table_probe_overflow";
 				can_scatter = false;
 				break;
 			}
@@ -7799,6 +7897,14 @@ void RenderingDeviceDriverVulkan::command_copy_buffer_batch(CommandBufferID p_cm
 		const uint32_t desc_bytes = tls_descs.size() * uint32_t(sizeof(BdaCopyDesc));
 		uint64_t desc_base_addr = 0;
 		if (likely(_bda_scratch_upload(command_buffer, tls_descs.ptr(), desc_bytes, &desc_base_addr))) {
+			if (unlikely(tls_waves.size() > 1u && bda_scatter_copy_pipeline != VK_NULL_HANDLE && !bda_env_off)) {
+				_log_vulkan_bda_fallback(
+						"copy",
+						wave_split_reason ? wave_split_reason : "multi_wave_split",
+						count,
+						compute_total_copy_bytes(),
+						tls_waves.size());
+			}
 			vkCmdBindPipeline(command_buffer->vk_command_buffer, VK_PIPELINE_BIND_POINT_COMPUTE, bda_scatter_copy_pipeline);
 			for (uint32_t w = 0; w < tls_waves.size(); ++w) {
 				if (unlikely(w > 0u)) {
@@ -7829,8 +7935,17 @@ void RenderingDeviceDriverVulkan::command_copy_buffer_batch(CommandBufferID p_cm
 			command_buffer->reset_compute_bind_cache();
 			return;
 		}
+		fallback_reason = "copy_scratch_upload_failed";
 	}
 
+	if (bda_scatter_copy_pipeline != VK_NULL_HANDLE && !bda_env_off) {
+		_log_vulkan_bda_fallback(
+				"copy",
+				fallback_reason ? fallback_reason : "copy_fallback",
+				count,
+				compute_total_copy_bytes(),
+				tls_waves.size());
+	}
 	_command_copy_buffer_batch_transfer(p_cmd_buffer, p_copies, true);
 }
 

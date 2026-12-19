@@ -1384,6 +1384,41 @@ GDExtensionDeviceSessionResultV1 Registry::production_wave_compile_v1(
 			push_unique_tracker(bank.upload_dst_trackers, dst_rs.buffer->draw_tracker);
 		}
 	}
+	// Sort scatter copies by (dst_driver_id, dst_byte_offset) ascending at compile time so
+	// Vulkan's BDA command_copy_buffer_batch sees grouped, strictly non-decreasing dst_offset
+	// per destination buffer and never false-splits into multiple compute dispatch + barrier waves.
+	// All scatter copies read exclusively from wave->param_ring_buf (never a dst storage buffer),
+	// so reordering preserves exact semantics whenever dst intervals on the same dst_driver_id are
+	// pairwise disjoint; fall back to keeping original order if any two copies overlap on the same dst.
+	for (uint32_t b = 0; b < bank_count; ++b) {
+		LocalVector<CompiledProductionWave::ScatterCopyTemplate> &copies = wave->banks[b].scatter_copies;
+		if (copies.size() > 1u) {
+			LocalVector<CompiledProductionWave::ScatterCopyTemplate> sorted(copies);
+			std::sort(sorted.ptr(), sorted.ptr() + sorted.size(),
+					[](const CompiledProductionWave::ScatterCopyTemplate &p_a, const CompiledProductionWave::ScatterCopyTemplate &p_b) {
+						if (p_a.dst_driver_id.id != p_b.dst_driver_id.id) {
+							return p_a.dst_driver_id.id < p_b.dst_driver_id.id;
+						}
+						if (p_a.dst_byte_offset != p_b.dst_byte_offset) {
+							return p_a.dst_byte_offset < p_b.dst_byte_offset;
+						}
+						return p_a.src_slab_offset < p_b.src_slab_offset;
+					});
+			bool has_dst_overlap = false;
+			for (uint32_t i = 1u; i < sorted.size(); ++i) {
+				const CompiledProductionWave::ScatterCopyTemplate &prev = sorted[i - 1u];
+				const CompiledProductionWave::ScatterCopyTemplate &curr = sorted[i];
+				if (prev.dst_driver_id.id == curr.dst_driver_id.id &&
+						curr.dst_byte_offset < prev.dst_byte_offset + uint64_t(prev.byte_size)) {
+					has_dst_overlap = true;
+					break;
+				}
+			}
+			if (!has_dst_overlap) {
+				copies = std::move(sorted);
+			}
+		}
+	}
 
 	// Stage 5: Pre-bake RDG compute instruction stream per parity bank.
 	// Collect commutative write-only atomic sink trackers exempt from false WAW barriers:
