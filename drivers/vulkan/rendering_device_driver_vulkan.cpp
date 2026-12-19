@@ -1936,6 +1936,10 @@ Error RenderingDeviceDriverVulkan::initialize(uint32_t p_device_index, uint32_t 
 	context_device = context_driver->device_get(p_device_index);
 	physical_device = context_driver->physical_device_get(p_device_index);
 	frame_count = p_frame_count;
+	{
+		const RenderingContextDriverVulkan::Functions &functions = context_driver->functions_get();
+		debug_utils_enabled = (functions.CmdBeginDebugUtilsLabelEXT != nullptr || functions.CmdDebugMarkerBeginEXT != nullptr);
+	}
 
 	// Copy the queue family properties the context already retrieved.
 	uint32_t queue_family_count = context_driver->queue_family_get_count(p_device_index);
@@ -4763,6 +4767,11 @@ void RenderingDeviceDriverVulkan::_swap_chain_release(SwapChain *swap_chain) {
 		swap_chain->render_pass = RenderPassID();
 	}
 
+	if (swap_chain->render_pass_dont_care.id != 0) {
+		render_pass_free(swap_chain->render_pass_dont_care);
+		swap_chain->render_pass_dont_care = RenderPassID();
+	}
+
 	for (uint32_t i = 0; i < swap_chain->command_queues_acquired.size(); i++) {
 		_recreate_image_semaphore(swap_chain->command_queues_acquired[i], swap_chain->command_queues_acquired_semaphores[i], false);
 	}
@@ -5094,6 +5103,17 @@ Error RenderingDeviceDriverVulkan::swap_chain_resize(CommandQueueID p_cmd_queue,
 	DEV_ASSERT(swap_chain->render_pass.id == 0);
 	swap_chain->render_pass = RenderPassID(render_pass_info);
 
+	// Create a compatible DONT_CARE render pass for full-screen swapchain blits (avoids TBDR GMEM clear).
+	attachment.loadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
+	VkRenderPass vk_render_pass_dont_care = VK_NULL_HANDLE;
+	err = _create_render_pass(vk_device, &pass_info, VKC::get_allocation_callbacks(VK_OBJECT_TYPE_RENDER_PASS), &vk_render_pass_dont_care);
+	if (err == VK_SUCCESS) {
+		RenderPassInfo *dont_care_info = VersatileResource::allocate<RenderPassInfo>(resources_allocator);
+		dont_care_info->vk_render_pass = vk_render_pass_dont_care;
+		DEV_ASSERT(swap_chain->render_pass_dont_care.id == 0);
+		swap_chain->render_pass_dont_care = RenderPassID(dont_care_info);
+	}
+
 	VkFramebufferCreateInfo fb_create_info = {};
 	fb_create_info.sType = VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO;
 	fb_create_info.renderPass = vk_render_pass;
@@ -5213,6 +5233,13 @@ RDD::RenderPassID RenderingDeviceDriverVulkan::swap_chain_get_render_pass(SwapCh
 
 	SwapChain *swap_chain = (SwapChain *)(p_swap_chain.id);
 	return swap_chain->render_pass;
+}
+
+RDD::RenderPassID RenderingDeviceDriverVulkan::swap_chain_get_render_pass_dont_care(SwapChainID p_swap_chain) {
+	DEV_ASSERT(p_swap_chain.id != 0);
+
+	SwapChain *swap_chain = (SwapChain *)(p_swap_chain.id);
+	return swap_chain->render_pass_dont_care.id != 0 ? swap_chain->render_pass_dont_care : swap_chain->render_pass;
 }
 
 int RenderingDeviceDriverVulkan::swap_chain_get_pre_rotation_degrees(SwapChainID p_swap_chain) {
@@ -7244,6 +7271,12 @@ RDD::RenderPassID RenderingDeviceDriverVulkan::render_pass_create(VectorView<Att
 		vk_subpass_dependencies[i].dstStageMask = _rd_to_vk_pipeline_stages(p_subpass_dependencies[i].dst_stages);
 		vk_subpass_dependencies[i].srcAccessMask = _rd_to_vk_access_flags(p_subpass_dependencies[i].src_access);
 		vk_subpass_dependencies[i].dstAccessMask = _rd_to_vk_access_flags(p_subpass_dependencies[i].dst_access);
+		if (p_subpass_dependencies[i].is_by_region) {
+			vk_subpass_dependencies[i].dependencyFlags |= VK_DEPENDENCY_BY_REGION_BIT;
+			if (p_view_count > 1) {
+				vk_subpass_dependencies[i].dependencyFlags |= VK_DEPENDENCY_VIEW_LOCAL_BIT;
+			}
+		}
 	}
 
 	VkRenderPassCreateInfo2KHR create_info = {};
@@ -7456,9 +7489,13 @@ void RenderingDeviceDriverVulkan::command_bind_render_uniform_sets(CommandBuffer
 		return;
 	}
 
-	thread_local LocalVector<VkDescriptorSet> sets;
-	sets.clear();
-	sets.resize(p_set_count);
+	VkDescriptorSet stack_sets[16];
+	LocalVector<VkDescriptorSet> heap_sets;
+	VkDescriptorSet *sets = stack_sets;
+	if (unlikely(p_set_count > 16u)) {
+		heap_sets.resize(p_set_count);
+		sets = heap_sets.ptr();
+	}
 
 	uint32_t dynamic_offsets[MAX_DYNAMIC_BUFFERS];
 	uint32_t shift = 0u;
@@ -7482,7 +7519,7 @@ void RenderingDeviceDriverVulkan::command_bind_render_uniform_sets(CommandBuffer
 
 	const CommandBufferInfo *command_buffer = (const CommandBufferInfo *)p_cmd_buffer.id;
 	const ShaderInfo *shader_info = (const ShaderInfo *)p_shader.id;
-	vkCmdBindDescriptorSets(command_buffer->vk_command_buffer, VK_PIPELINE_BIND_POINT_GRAPHICS, shader_info->vk_pipeline_layout, p_first_set_index, p_set_count, &sets[0], curr_dynamic_offset, dynamic_offsets);
+	vkCmdBindDescriptorSets(command_buffer->vk_command_buffer, VK_PIPELINE_BIND_POINT_GRAPHICS, shader_info->vk_pipeline_layout, p_first_set_index, p_set_count, sets, curr_dynamic_offset, dynamic_offsets);
 }
 
 void RenderingDeviceDriverVulkan::command_render_draw(CommandBufferID p_cmd_buffer, uint32_t p_vertex_count, uint32_t p_instance_count, uint32_t p_base_vertex, uint32_t p_first_instance) {
@@ -8470,9 +8507,13 @@ void RenderingDeviceDriverVulkan::command_bind_compute_uniform_sets(CommandBuffe
 		return;
 	}
 
-	thread_local LocalVector<VkDescriptorSet> sets;
-	sets.clear();
-	sets.resize(p_set_count);
+	VkDescriptorSet stack_sets[16];
+	LocalVector<VkDescriptorSet> heap_sets;
+	VkDescriptorSet *sets = stack_sets;
+	if (unlikely(p_set_count > 16u)) {
+		heap_sets.resize(p_set_count);
+		sets = heap_sets.ptr();
+	}
 
 	uint32_t dynamic_offsets[MAX_DYNAMIC_BUFFERS];
 	uint32_t shift = 0u;
@@ -8702,6 +8743,9 @@ void RenderingDeviceDriverVulkan::command_timestamp_write(CommandBufferID p_cmd_
 /****************/
 
 void RenderingDeviceDriverVulkan::command_begin_label(CommandBufferID p_cmd_buffer, const char *p_label_name, const Color &p_color) {
+	if (likely(!debug_utils_enabled)) {
+		return;
+	}
 	const CommandBufferInfo *command_buffer = (const CommandBufferInfo *)p_cmd_buffer.id;
 	const RenderingContextDriverVulkan::Functions &functions = context_driver->functions_get();
 	if (!functions.CmdBeginDebugUtilsLabelEXT) {
@@ -8731,6 +8775,9 @@ void RenderingDeviceDriverVulkan::command_begin_label(CommandBufferID p_cmd_buff
 }
 
 void RenderingDeviceDriverVulkan::command_end_label(CommandBufferID p_cmd_buffer) {
+	if (likely(!debug_utils_enabled)) {
+		return;
+	}
 	const CommandBufferInfo *command_buffer = (const CommandBufferInfo *)p_cmd_buffer.id;
 	const RenderingContextDriverVulkan::Functions &functions = context_driver->functions_get();
 	if (!functions.CmdEndDebugUtilsLabelEXT) {
@@ -9044,6 +9091,10 @@ void RenderingDeviceDriverVulkan::end_segment() {
 /**************/
 
 void RenderingDeviceDriverVulkan::set_object_name(ObjectType p_type, ID p_driver_id, const String &p_name) {
+	const RenderingContextDriverVulkan::Functions &functions = context_driver->functions_get();
+	if (functions.SetDebugUtilsObjectNameEXT == nullptr && functions.DebugMarkerSetObjectNameEXT == nullptr) {
+		return;
+	}
 	switch (p_type) {
 		case OBJECT_TYPE_TEXTURE: {
 			const TextureInfo *tex_info = (const TextureInfo *)p_driver_id.id;

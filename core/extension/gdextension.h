@@ -125,7 +125,6 @@ class GDExtension : public Resource {
 #ifdef TOOLS_ENABLED
 	bool is_reloading = false;
 	bool scene_ready_aborting = false;
-	Vector<GDExtensionMethodBind *> invalid_methods;
 	Vector<ObjectID> instance_bindings;
 	bool has_get_classes_used_callback = false;
 	GDExtensionEditorGetClassesUsedCallback get_classes_used_callback = nullptr;

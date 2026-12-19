@@ -1786,7 +1786,7 @@ TEST_CASE("policy_options [ShaderCompilePolicy]") {
 					header.profile.features.msl_version = 30001;
 					break;
 				case 7:
-					header.flags = 16;
+					header.flags = 32;
 					break;
 			}
 			CAPTURE(invalid);

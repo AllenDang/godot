@@ -112,7 +112,7 @@ public:
 		return p_rd._texture_initialize(p_texture, 0, bytes, RenderingDeviceDriver::TEXTURE_LAYOUT_COPY_DST_OPTIMAL, true);
 	}
 	static void initialize_graph(RenderingDevice &p_rd, RenderingDeviceDriver *p_driver) {
-		p_rd.draw_graph.initialize(p_driver, [](RenderingDeviceDriver *, VectorView<RenderingDeviceDriver::AttachmentLoadOp>, VectorView<RenderingDeviceDriver::AttachmentStoreOp>, void *) { return RenderingDeviceDriver::RenderPassID(); }, 1, RenderingDeviceDriver::CommandQueueFamilyID(1), 1);
+		p_rd.draw_graph.initialize(p_driver, [](RenderingDeviceDriver *, VectorView<RenderingDeviceDriver::AttachmentLoadOp>, VectorView<RenderingDeviceDriver::AttachmentStoreOp>, VectorView<RenderingDeviceDriver::AttachmentLoadOp>, VectorView<RenderingDeviceDriver::AttachmentStoreOp>, void *) { return RenderingDeviceDriver::RenderPassID(); }, 1, RenderingDeviceDriver::CommandQueueFamilyID(1), 1);
 	}
 	static uint32_t texture_count(RenderingDevice &p_rd) { return p_rd.texture_owner.get_owned_list().size(); }
 	struct StagingProbe {

@@ -317,6 +317,22 @@ void Environment::_update_ssr() {
 
 // SSAO
 
+Dictionary Environment::get_unified_lighting_state() const {
+	return RS::get_singleton()->environment_get_unified_lighting_state(environment);
+}
+
+void Environment::set_unified_lighting(const Dictionary &p_options) {
+	if (unified_lighting == p_options) {
+		return;
+	}
+	unified_lighting = p_options.duplicate(true);
+	RS::get_singleton()->environment_set_unified_lighting(environment, unified_lighting);
+}
+
+Dictionary Environment::get_unified_lighting() const {
+	return unified_lighting.duplicate(true);
+}
+
 void Environment::set_ssao_enabled(bool p_enabled) {
 	ssao_enabled = p_enabled;
 	_update_ssao();
@@ -1349,6 +1365,11 @@ void Environment::_bind_methods() {
 	ADD_PROPERTY(PropertyInfo(Variant::FLOAT, "ssr_depth_tolerance", PROPERTY_HINT_RANGE, "0.01,128,0.1"), "set_ssr_depth_tolerance", "get_ssr_depth_tolerance");
 
 	// SSAO
+	ClassDB::bind_method(D_METHOD("get_unified_lighting_state"), &Environment::get_unified_lighting_state);
+	ClassDB::bind_method(D_METHOD("set_unified_lighting", "options"), &Environment::set_unified_lighting);
+	ClassDB::bind_method(D_METHOD("get_unified_lighting"), &Environment::get_unified_lighting);
+	ADD_PROPERTY(PropertyInfo(Variant::DICTIONARY, "unified_lighting", PROPERTY_HINT_NONE, "", PROPERTY_USAGE_STORAGE), "set_unified_lighting", "get_unified_lighting");
+
 	ClassDB::bind_method(D_METHOD("set_ssao_enabled", "enabled"), &Environment::set_ssao_enabled);
 	ClassDB::bind_method(D_METHOD("is_ssao_enabled"), &Environment::is_ssao_enabled);
 	ClassDB::bind_method(D_METHOD("set_ssao_radius", "radius"), &Environment::set_ssao_radius);
@@ -1654,6 +1675,9 @@ void Environment::_bind_methods() {
 }
 
 Environment::Environment() {
+	if (OS::get_singleton()->get_current_rendering_method() == "ange_unified") {
+		tonemap_white = MAX(1.0f, float(GLOBAL_GET("rendering/environment/defaults/ange_unified_tonemap_white")));
+	}
 	environment = RS::get_singleton()->environment_create();
 
 	set_camera_feed_id(bg_camera_feed_id);

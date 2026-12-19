@@ -129,6 +129,7 @@ private:
 	void _update_ssr();
 
 	// SSAO
+	Dictionary unified_lighting;
 	bool ssao_enabled = false;
 	float ssao_radius = 1.0;
 	float ssao_intensity = 2.0;
@@ -292,6 +293,10 @@ public:
 	float get_ssr_depth_tolerance() const;
 
 	// SSAO
+	void set_unified_lighting(const Dictionary &p_options);
+	Dictionary get_unified_lighting_state() const;
+	Dictionary get_unified_lighting() const;
+
 	void set_ssao_enabled(bool p_enabled);
 	bool is_ssao_enabled() const;
 	void set_ssao_radius(float p_radius);

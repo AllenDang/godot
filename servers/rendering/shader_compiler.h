@@ -86,6 +86,7 @@ public:
 		bool uses_global_textures = false;
 		bool uses_fragment_time = false;
 		bool uses_vertex_time = false;
+		bool uses_vertex_view_or_projection = false;
 		bool uses_screen_texture_mipmaps = false;
 		bool uses_screen_texture = false;
 		bool uses_depth_texture = false;
@@ -121,6 +122,7 @@ private:
 	const ShaderLanguage::FunctionNode *function = nullptr;
 	StringName current_func_name;
 	StringName time_name;
+	HashSet<StringName> vertex_camera_builtins;
 	HashSet<StringName> texture_functions;
 
 	HashSet<StringName> used_name_defines;

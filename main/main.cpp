@@ -487,7 +487,7 @@ static void ange_optimize_spirv_binary(const String &p_spirv_opt_bin, const Stri
 	if (OS::get_singleton()->execute(p_spirv_opt_bin, opt_args, nullptr, &opt_exit) == OK && opt_exit == 0) {
 		Vector<uint8_t> opt_spv = FileAccess::get_file_as_bytes(out_tmp);
 		const int min_inline_bytes = p_is_mobile_target ? 2048 : (100 * 1024);
-		if (spirv_opt_mode != "strip_only" && opt_spv.size() >= min_inline_bytes) {
+		if ((p_is_mobile_target || spirv_opt_mode == "aggressive") && spirv_opt_mode != "strip_only" && opt_spv.size() >= min_inline_bytes) {
 			const String inl_tmp = p_tmp_prefix + ".inl.spv";
 			List<String> inl_args;
 			inl_args.push_back("--preserve-bindings");
@@ -3290,7 +3290,7 @@ Error Main::setup(const char *execpath, int argc, char *argv[], bool p_second_ph
 
 	// Start with RenderingDevice-based backends.
 #ifdef RD_ENABLED
-	renderer_hints = "forward_plus,mobile";
+	renderer_hints = "forward_plus,mobile,ange_unified";
 	default_renderer_mobile = "mobile";
 #endif
 
@@ -3314,6 +3314,7 @@ Error Main::setup(const char *execpath, int argc, char *argv[], bool p_second_ph
 	if (!rendering_method.is_empty()) {
 		if (rendering_method != "forward_plus" &&
 				rendering_method != "mobile" &&
+				rendering_method != "ange_unified" &&
 				rendering_method != "gl_compatibility" &&
 				rendering_method != "dummy") {
 			OS::get_singleton()->print("Unknown rendering method '%s', aborting.\nValid options are ",
@@ -3399,7 +3400,7 @@ Error Main::setup(const char *execpath, int argc, char *argv[], bool p_second_ph
 		// Now validate whether the selected driver matches with the renderer.
 		bool valid_combination = false;
 		Vector<String> available_drivers;
-		if (rendering_method == "forward_plus" || rendering_method == "mobile") {
+		if (rendering_method == "forward_plus" || rendering_method == "mobile" || rendering_method == "ange_unified") {
 #ifdef VULKAN_ENABLED
 			available_drivers.push_back("vulkan");
 #endif

@@ -53,7 +53,7 @@ struct Fixture {
 	RDG::ResourceTracker other;
 	explicit Fixture(bool p_transitions = false) {
 		driver.transitions = p_transitions;
-		graph.initialize(&driver, [](RDD *, VectorView<RDD::AttachmentLoadOp>, VectorView<RDD::AttachmentStoreOp>, void *) { return RDD::RenderPassID(); }, 1, RDD::CommandQueueFamilyID(1), 0);
+		graph.initialize(&driver, [](RDD *, VectorView<RDD::AttachmentLoadOp>, VectorView<RDD::AttachmentStoreOp>, VectorView<RDD::AttachmentLoadOp>, VectorView<RDD::AttachmentStoreOp>, void *) { return RDD::RenderPassID(); }, 1, RDD::CommandQueueFamilyID(1), 0);
 		graph.begin();
 		buffer.buffer_driver_id = RDD::BufferID(71);
 		other.buffer_driver_id = RDD::BufferID(72);

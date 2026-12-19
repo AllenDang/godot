@@ -215,6 +215,10 @@ typedef struct SpvReflectPrvParser {
   const char*                     source_embedded;
   size_t                          node_count;
   SpvReflectPrvNode*              nodes;
+  // Maps a result id to (node index + 1); 0 means "no node". Sized by the id
+  // bound from the SPIR-V header so FindNode() is O(1) instead of O(node_count).
+  uint32_t                        id_bound;
+  uint32_t*                       node_index_by_id;
   uint32_t                        entry_point_count;
   uint32_t                        capability_count;
   uint32_t                        function_count;
@@ -233,8 +237,6 @@ typedef struct SpvReflectPrvParser {
   SpvReflectPrvPhysicalPointerStruct* physical_pointer_structs;
   uint32_t                            physical_pointer_struct_count;
 
-  uint32_t                            id_bound;
-  uint32_t*                           id_to_node;
   uint32_t*                           id_to_access_chain;
 } SpvReflectPrvParser;
 // clang-format on
@@ -515,19 +517,11 @@ static bool IsSpecConstant(const SpvReflectPrvNode* p_node) {
 }
 
 static SpvReflectPrvNode* FindNode(SpvReflectPrvParser* p_parser, uint32_t result_id) {
-  if (result_id != 0 && IsNotNull(p_parser->id_to_node) && result_id < p_parser->id_bound) {
-    uint32_t idx = p_parser->id_to_node[result_id];
-    return (idx != (uint32_t)INVALID_VALUE) ? &(p_parser->nodes[idx]) : NULL;
+  if (result_id == 0 || result_id >= p_parser->id_bound) {
+    return NULL;
   }
-  SpvReflectPrvNode* p_node = NULL;
-  for (size_t i = 0; i < p_parser->node_count; ++i) {
-    SpvReflectPrvNode* p_elem = &(p_parser->nodes[i]);
-    if (p_elem->result_id == result_id) {
-      p_node = p_elem;
-      break;
-    }
-  }
-  return p_node;
+  uint32_t index_plus_one = p_parser->node_index_by_id[result_id];
+  return index_plus_one ? &(p_parser->nodes[index_plus_one - 1]) : NULL;
 }
 
 static SpvReflectTypeDescription* FindType(SpvReflectShaderModule* p_module, uint32_t type_id) {
@@ -672,6 +666,8 @@ static void DestroyParser(SpvReflectPrvParser* p_parser) {
     }
 
     SafeFree(p_parser->nodes);
+    SafeFree(p_parser->node_index_by_id);
+    p_parser->id_bound = 0;
     SafeFree(p_parser->strings);
     SafeFree(p_parser->source_embedded);
     SafeFree(p_parser->functions);
@@ -680,9 +676,7 @@ static void DestroyParser(SpvReflectPrvParser* p_parser) {
     if (IsNotNull(p_parser->physical_pointer_structs)) {
       SafeFree(p_parser->physical_pointer_structs);
     }
-    SafeFree(p_parser->id_to_node);
     SafeFree(p_parser->id_to_access_chain);
-    p_parser->id_bound = 0;
     p_parser->node_count = 0;
   }
 }
@@ -720,6 +714,15 @@ static SpvReflectResult ParseNodes(SpvReflectPrvParser* p_parser) {
   if (IsNull(p_parser->nodes)) {
     return SPV_REFLECT_RESULT_ERROR_ALLOC_FAILED;
   }
+  // Allocate the result id -> node lookup table. Word 3 of the header is the id bound.
+  p_parser->id_bound = p_spirv[3];
+  if (p_parser->id_bound == 0) {
+    return SPV_REFLECT_RESULT_ERROR_SPIRV_INVALID_ID_REFERENCE;
+  }
+  p_parser->node_index_by_id = (uint32_t*)calloc(p_parser->id_bound, sizeof(*(p_parser->node_index_by_id)));
+  if (IsNull(p_parser->node_index_by_id)) {
+    return SPV_REFLECT_RESULT_ERROR_ALLOC_FAILED;
+  }
   // Mark all nodes with an invalid state
   for (uint32_t i = 0; i < node_count; ++i) {
     p_parser->nodes[i].op = (SpvOp)INVALID_VALUE;
@@ -748,21 +751,11 @@ static SpvReflectResult ParseNodes(SpvReflectPrvParser* p_parser) {
     }
   }
 
-  // O(1) SPIR-V <id> lookup tables bounded by header[3] (SPIR-V Bound)
-  {
-    uint32_t id_bound = (p_parser->spirv_word_count > 3) ? p_spirv[3] : 0;
-    if (id_bound > 0 && id_bound <= 16777216u) {
-      p_parser->id_to_node = (uint32_t*)malloc((size_t)id_bound * sizeof(uint32_t));
-      if (IsNotNull(p_parser->id_to_node)) {
-        memset(p_parser->id_to_node, 0xFF, (size_t)id_bound * sizeof(uint32_t));
-        p_parser->id_bound = id_bound;
-      }
-      if (p_parser->access_chain_count > 0 && p_parser->id_bound > 0) {
-        p_parser->id_to_access_chain = (uint32_t*)malloc((size_t)id_bound * sizeof(uint32_t));
-        if (IsNotNull(p_parser->id_to_access_chain)) {
-          memset(p_parser->id_to_access_chain, 0xFF, (size_t)id_bound * sizeof(uint32_t));
-        }
-      }
+  // O(1) SPIR-V <id> access-chain lookup table bounded by header[3] (SPIR-V Bound)
+  if (p_parser->access_chain_count > 0 && p_parser->id_bound <= 16777216u) {
+    p_parser->id_to_access_chain = (uint32_t*)malloc((size_t)p_parser->id_bound * sizeof(uint32_t));
+    if (IsNotNull(p_parser->id_to_access_chain)) {
+      memset(p_parser->id_to_access_chain, 0xFF, (size_t)p_parser->id_bound * sizeof(uint32_t));
     }
   }
 
@@ -924,9 +917,6 @@ static SpvReflectResult ParseNodes(SpvReflectPrvParser* p_parser) {
         SpvReflectPrvNode* p_fwd_node = FindNode(p_parser, result_id);
         if (p_fwd_node) {
           p_fwd_node->result_id = 0;
-          if (IsNotNull(p_parser->id_to_node) && result_id < p_parser->id_bound) {
-            p_parser->id_to_node[result_id] = (uint32_t)INVALID_VALUE;
-          }
         }
         // Register pointer type
         p_node->result_id = result_id;
@@ -1027,11 +1017,6 @@ static SpvReflectResult ParseNodes(SpvReflectPrvParser* p_parser) {
         if (function_node != (uint32_t)INVALID_VALUE) {
           SpvReflectPrvNode* p_func_node = &(p_parser->nodes[function_node]);
           CHECKED_READU32(p_parser, p_func_node->word_offset + 2, p_func_node->result_id);
-          if (IsNotNull(p_parser->id_to_node) && p_func_node->result_id != 0 &&
-              p_func_node->result_id < p_parser->id_bound &&
-              p_parser->id_to_node[p_func_node->result_id] == (uint32_t)INVALID_VALUE) {
-            p_parser->id_to_node[p_func_node->result_id] = function_node;
-          }
           ++(p_parser->function_count);
         }
         FALLTHROUGH;
@@ -1054,10 +1039,11 @@ static SpvReflectResult ParseNodes(SpvReflectPrvParser* p_parser) {
       } break;
     }
 
-    if (IsNotNull(p_parser->id_to_node) && p_node->result_id != 0 &&
-        p_node->result_id < p_parser->id_bound &&
-        p_parser->id_to_node[p_node->result_id] == (uint32_t)INVALID_VALUE) {
-      p_parser->id_to_node[p_node->result_id] = node_index;
+    // Register the node so FindNode() can reach it. Ids are unique, except for
+    // OpTypeForwardPointer whose result id is re-assigned to the OpTypePointer
+    // above, so overwriting is what we want.
+    if (p_node->result_id != 0 && p_node->result_id < p_parser->id_bound) {
+      p_parser->node_index_by_id[p_node->result_id] = node_index + 1;
     }
 
     if (p_node->is_type) {

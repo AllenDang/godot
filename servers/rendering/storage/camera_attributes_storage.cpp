@@ -30,6 +30,8 @@
 
 #include "camera_attributes_storage.h"
 
+#include "servers/rendering/storage/utilities.h"
+
 #ifdef DEBUG_ENABLED
 #include "core/os/os.h"
 #endif
@@ -130,8 +132,11 @@ float RendererCameraAttributes::camera_attributes_get_dof_blur_amount(RID p_came
 void RendererCameraAttributes::camera_attributes_set_exposure(RID p_camera_attributes, float p_multiplier, float p_exposure_normalization) {
 	CameraAttributes *cam_attributes = camera_attributes_owner.get_or_null(p_camera_attributes);
 	ERR_FAIL_NULL(cam_attributes);
-	cam_attributes->exposure_multiplier = p_multiplier;
-	cam_attributes->exposure_normalization = p_exposure_normalization;
+	if (cam_attributes->exposure_multiplier != p_multiplier || cam_attributes->exposure_normalization != p_exposure_normalization) {
+		cam_attributes->exposure_multiplier = p_multiplier;
+		cam_attributes->exposure_normalization = p_exposure_normalization;
+		RendererUtilities::bump_gi_scene_mutation_epoch();
+	}
 }
 
 float RendererCameraAttributes::camera_attributes_get_exposure_normalization_factor(RID p_camera_attributes) {

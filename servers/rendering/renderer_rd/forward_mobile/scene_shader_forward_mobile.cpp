@@ -95,6 +95,10 @@ void SceneShaderForwardMobile::ShaderData::set_code(const String &p_code) {
 	uses_sss = false;
 	uses_transmittance = false;
 	uses_time = false;
+	uses_vertex_view_or_projection = false;
+	uses_override_position = false;
+	uses_z_clip_scale = false;
+	uses_skip_vertex_transform = false;
 	writes_modelview_or_projection = false;
 	uses_world_coordinates = false;
 	uses_particle_trails = false;
@@ -192,8 +196,12 @@ void SceneShaderForwardMobile::ShaderData::set_code(const String &p_code) {
 
 	actions.uniforms = &uniforms;
 
-	MutexLock lock(SceneShaderForwardMobile::singleton_mutex);
-	Error err = SceneShaderForwardMobile::singleton->compiler.compile(RSE::SHADER_SPATIAL, code, &actions, path, gen_code);
+	Error err = OK;
+	{
+		MutexLock lock(SceneShaderForwardMobile::singleton_mutex);
+		ERR_FAIL_NULL(SceneShaderForwardMobile::singleton);
+		err = SceneShaderForwardMobile::singleton->compiler.compile(RSE::SHADER_SPATIAL, code, &actions, path, gen_code);
+	}
 
 	if (err != OK) {
 		if (version.is_valid()) {
@@ -220,6 +228,10 @@ void SceneShaderForwardMobile::ShaderData::set_code(const String &p_code) {
 	}
 	uses_vertex_time = gen_code.uses_vertex_time;
 	uses_fragment_time = gen_code.uses_fragment_time;
+	uses_vertex_view_or_projection = gen_code.uses_vertex_view_or_projection;
+	uses_override_position = gen_code.defines.has("#define OVERRIDE_POSITION\n");
+	uses_z_clip_scale = gen_code.defines.has("#define Z_CLIP_SCALE_USED\n");
+	uses_skip_vertex_transform = gen_code.defines.has("#define SKIP_TRANSFORM_USED\n");
 	uses_screen_texture_mipmaps = gen_code.uses_screen_texture_mipmaps;
 	uses_screen_texture = gen_code.uses_screen_texture;
 	uses_depth_texture = gen_code.uses_depth_texture;
@@ -398,7 +410,7 @@ Error SceneShaderForwardMobile::ShaderData::get_external_pipeline_key(const Rend
 			return ERR_INVALID_PARAMETER;
 		}
 	} else if (request.pass == ExternalPacketPass::MOTION) {
-		if (p_transparent || key.version != SceneShaderForwardMobile::SHADER_VERSION_MOTION_VECTORS_MULTIVIEW) {
+		if (p_transparent || (key.version != SceneShaderForwardMobile::SHADER_VERSION_MOTION_VECTORS && key.version != SceneShaderForwardMobile::SHADER_VERSION_MOTION_VECTORS_MULTIVIEW)) {
 			return ERR_INVALID_PARAMETER;
 		}
 	} else if (key.version != SceneShaderForwardMobile::SHADER_VERSION_SHADOW_PASS && key.version != SceneShaderForwardMobile::SHADER_VERSION_SHADOW_PASS_DP) {
@@ -466,7 +478,8 @@ SceneShaderForwardMobile::ShaderData::NativePipelineValueState SceneShaderForwar
 			RD::COMPARE_OP_ALWAYS,
 		};
 
-		uint32_t stencil_mask = 255;
+		// Reserve stencil bit 0x80 for FloraTileVis hardware Early-Stencil tile skipping.
+		uint32_t stencil_mask = 0x7F;
 
 		RD::PipelineDepthStencilState::StencilOperationState op;
 		op.fail = RD::STENCIL_OP_KEEP;
@@ -521,12 +534,14 @@ SceneShaderForwardMobile::ShaderData::NativePipelineValueState SceneShaderForwar
 			multisample_state.enable_alpha_to_one = true;
 		}
 
-		if (p_pipeline_key.version == SHADER_VERSION_COLOR_PASS || p_pipeline_key.version == SHADER_VERSION_COLOR_PASS_MULTIVIEW || p_pipeline_key.version == SHADER_VERSION_LIGHTMAP_COLOR_PASS || p_pipeline_key.version == SHADER_VERSION_LIGHTMAP_COLOR_PASS_MULTIVIEW || p_pipeline_key.version == SHADER_VERSION_MOTION_VECTORS_MULTIVIEW) {
+		if (p_pipeline_key.version == SHADER_VERSION_COLOR_PASS || p_pipeline_key.version == SHADER_VERSION_COLOR_PASS_MULTIVIEW || p_pipeline_key.version == SHADER_VERSION_LIGHTMAP_COLOR_PASS || p_pipeline_key.version == SHADER_VERSION_LIGHTMAP_COLOR_PASS_MULTIVIEW) {
 			blend_state = blend_state_blend;
 			if (depth_draw == DEPTH_DRAW_OPAQUE && !uses_alpha_clip) {
 				// Alpha does not write to depth.
 				depth_stencil_state.enable_depth_write = false;
 			}
+		} else if (p_pipeline_key.version == SHADER_VERSION_MOTION_VECTORS || p_pipeline_key.version == SHADER_VERSION_MOTION_VECTORS_MULTIVIEW) {
+			blend_state = blend_state_opaque;
 		} else if (p_pipeline_key.version == SHADER_VERSION_SHADOW_PASS || p_pipeline_key.version == SHADER_VERSION_SHADOW_PASS_MULTIVIEW || p_pipeline_key.version == SHADER_VERSION_SHADOW_PASS_DP) {
 			// Contains nothing.
 		} else if (p_pipeline_key.version == SHADER_VERSION_DEPTH_PASS_WITH_MATERIAL) {
@@ -536,7 +551,7 @@ SceneShaderForwardMobile::ShaderData::NativePipelineValueState SceneShaderForwar
 			// Do not use this version (error case).
 		}
 	} else {
-		if (p_pipeline_key.version == SHADER_VERSION_COLOR_PASS || p_pipeline_key.version == SHADER_VERSION_COLOR_PASS_MULTIVIEW || p_pipeline_key.version == SHADER_VERSION_LIGHTMAP_COLOR_PASS || p_pipeline_key.version == SHADER_VERSION_LIGHTMAP_COLOR_PASS_MULTIVIEW || p_pipeline_key.version == SHADER_VERSION_MOTION_VECTORS_MULTIVIEW) {
+		if (p_pipeline_key.version == SHADER_VERSION_COLOR_PASS || p_pipeline_key.version == SHADER_VERSION_COLOR_PASS_MULTIVIEW || p_pipeline_key.version == SHADER_VERSION_LIGHTMAP_COLOR_PASS || p_pipeline_key.version == SHADER_VERSION_LIGHTMAP_COLOR_PASS_MULTIVIEW || p_pipeline_key.version == SHADER_VERSION_MOTION_VECTORS || p_pipeline_key.version == SHADER_VERSION_MOTION_VECTORS_MULTIVIEW) {
 			blend_state = blend_state_opaque;
 		} else if (p_pipeline_key.version == SHADER_VERSION_SHADOW_PASS || p_pipeline_key.version == SHADER_VERSION_SHADOW_PASS_MULTIVIEW || p_pipeline_key.version == SHADER_VERSION_SHADOW_PASS_DP) {
 			// Contains nothing.
@@ -853,20 +868,23 @@ Error SceneShaderForwardMobile::ShaderData::get_native_shader_if_ready(ShaderVer
 		return ERR_UNAVAILABLE;
 	}
 	Error err = ERR_UNAVAILABLE;
+	SceneShaderForwardMobile *s = nullptr;
+	uint32_t shader_index = 0;
 	{
 		MutexLock lock(SceneShaderForwardMobile::singleton_mutex);
-		if (!SceneShaderForwardMobile::singleton || version.is_null()) {
+		s = SceneShaderForwardMobile::singleton;
+		if (!s || version.is_null()) {
 			return ERR_UNAVAILABLE;
 		}
-		const uint32_t fp16_idx = SceneShaderForwardMobile::singleton->use_fp16 ? 1u : 0u;
-		uint32_t shader_index = p_shader_version + (fp16_idx ? SHADER_VERSION_MAX * 2 : 0) + (p_ubershader ? SHADER_VERSION_MAX : 0);
+		const uint32_t fp16_idx = s->use_fp16 ? 1u : 0u;
+		shader_index = p_shader_version + (fp16_idx ? SHADER_VERSION_MAX * 2 : 0) + (p_ubershader ? SHADER_VERSION_MAX : 0);
 		if (p_instance192) {
 			shader_index += INSTANCE192_VARIANT_OFFSET;
 		} else if (p_indexed144) {
 			shader_index += INDEXED144_VARIANT_OFFSET;
 		}
-		err = SceneShaderForwardMobile::singleton->shader.version_get_native_shader_if_ready(version, shader_index, r_shader, r_input_mask);
 	}
+	err = s->shader.version_get_native_shader_if_ready(version, shader_index, r_shader, r_input_mask);
 	if (err == OK && r_shader.is_valid()) {
 		if (RD *rd = RD::get_singleton()) {
 			(void)rd->shader_prewarm_rid_async(r_shader);
@@ -880,18 +898,21 @@ Error SceneShaderForwardMobile::ShaderData::get_native_recipe_shader_variant_if_
 		return ERR_UNAVAILABLE;
 	}
 	Error err = ERR_UNAVAILABLE;
+	SceneShaderForwardMobile *s = nullptr;
+	int variant_idx = -1;
 	{
 		MutexLock lock(SceneShaderForwardMobile::singleton_mutex);
-		if (!SceneShaderForwardMobile::singleton || version.is_null()) {
+		s = SceneShaderForwardMobile::singleton;
+		if (!s || version.is_null()) {
 			return ERR_UNAVAILABLE;
 		}
-		const uint32_t fp16_idx = SceneShaderForwardMobile::singleton->use_fp16 ? 1u : 0u;
-		const int variant_idx = SceneShaderForwardMobile::singleton->native_recipe_shader_variants[fp16_idx];
+		const uint32_t fp16_idx = s->use_fp16 ? 1u : 0u;
+		variant_idx = s->native_recipe_shader_variants[fp16_idx];
 		if (variant_idx < 0) {
 			return ERR_UNAVAILABLE;
 		}
-		err = SceneShaderForwardMobile::singleton->shader.version_get_native_shader_if_ready(version, variant_idx, r_shader, r_input_mask);
 	}
+	err = s->shader.version_get_native_shader_if_ready(version, variant_idx, r_shader, r_input_mask);
 	if (err == OK && r_shader.is_valid()) {
 		if (RD *rd = RD::get_singleton()) {
 			(void)rd->shader_prewarm_rid_async(r_shader);
@@ -903,17 +924,21 @@ Error SceneShaderForwardMobile::ShaderData::get_native_recipe_shader_variant_if_
 RID SceneShaderForwardMobile::ShaderData::warm_native_recipe_shader_variant() const {
 	ERR_FAIL_COND_V(!instance192_shader_supported(), RID());
 	if (version.is_valid()) {
-		RID shader_rid;
+		SceneShaderForwardMobile *s = nullptr;
+		int group_idx = -1;
+		int variant_idx = -1;
 		{
 			MutexLock lock(SceneShaderForwardMobile::singleton_mutex);
-			ERR_FAIL_NULL_V(SceneShaderForwardMobile::singleton, RID());
-			const uint32_t fp16_idx = SceneShaderForwardMobile::singleton->use_fp16 ? 1u : 0u;
-			const int group_idx = SceneShaderForwardMobile::singleton->native_recipe_shader_groups[fp16_idx];
-			const int variant_idx = SceneShaderForwardMobile::singleton->native_recipe_shader_variants[fp16_idx];
+			s = SceneShaderForwardMobile::singleton;
+			ERR_FAIL_NULL_V(s, RID());
+			const uint32_t fp16_idx = s->use_fp16 ? 1u : 0u;
+			group_idx = s->native_recipe_shader_groups[fp16_idx];
+			variant_idx = s->native_recipe_shader_variants[fp16_idx];
 			ERR_FAIL_COND_V(group_idx < 0 || variant_idx < 0, RID());
-			SceneShaderForwardMobile::singleton->shader.version_enable_group(version, group_idx);
-			shader_rid = SceneShaderForwardMobile::singleton->shader.version_get_shader(version, variant_idx);
 		}
+		// Never hold singleton_mutex across ShaderRD::version_get_shader(), which waits on WorkerThreadPool.
+		s->shader.version_enable_group(version, group_idx);
+		RID shader_rid = s->shader.version_get_shader(version, variant_idx);
 		if (shader_rid.is_valid()) {
 			if (RD *rd = RD::get_singleton()) {
 				(void)rd->shader_prewarm_rid_async(shader_rid);
@@ -931,22 +956,26 @@ void SceneShaderForwardMobile::ShaderData::kick_shader_variant(ShaderVersion p_s
 	if (!version.is_valid()) {
 		return;
 	}
-	MutexLock lock(SceneShaderForwardMobile::singleton_mutex);
-	ERR_FAIL_NULL(SceneShaderForwardMobile::singleton);
-	const uint32_t fp16_idx = SceneShaderForwardMobile::singleton->use_fp16 ? 1u : 0u;
-	const uint32_t shader_index = p_shader_version + (fp16_idx ? SHADER_VERSION_MAX * 2 : 0) + (p_ubershader ? SHADER_VERSION_MAX : 0);
+	SceneShaderForwardMobile *s = nullptr;
 	int group = -1;
-	if (p_instance192) {
-		ERR_FAIL_COND(int64_t(shader_index) >= SceneShaderForwardMobile::singleton->instance192_shader_groups.size());
-		group = SceneShaderForwardMobile::singleton->instance192_shader_groups[shader_index];
-	} else if (p_indexed144) {
-		ERR_FAIL_COND(int64_t(shader_index) >= SceneShaderForwardMobile::singleton->indexed144_shader_groups.size());
-		group = SceneShaderForwardMobile::singleton->indexed144_shader_groups[shader_index];
-	} else if (int64_t(shader_index) < SceneShaderForwardMobile::singleton->ordinary_shader_groups.size()) {
-		group = SceneShaderForwardMobile::singleton->ordinary_shader_groups[shader_index];
+	{
+		MutexLock lock(SceneShaderForwardMobile::singleton_mutex);
+		s = SceneShaderForwardMobile::singleton;
+		ERR_FAIL_NULL(s);
+		const uint32_t fp16_idx = s->use_fp16 ? 1u : 0u;
+		const uint32_t shader_index = p_shader_version + (fp16_idx ? SHADER_VERSION_MAX * 2 : 0) + (p_ubershader ? SHADER_VERSION_MAX : 0);
+		if (p_instance192) {
+			ERR_FAIL_COND(int64_t(shader_index) >= s->instance192_shader_groups.size());
+			group = s->instance192_shader_groups[shader_index];
+		} else if (p_indexed144) {
+			ERR_FAIL_COND(int64_t(shader_index) >= s->indexed144_shader_groups.size());
+			group = s->indexed144_shader_groups[shader_index];
+		} else if (int64_t(shader_index) < s->ordinary_shader_groups.size()) {
+			group = s->ordinary_shader_groups[shader_index];
+		}
 	}
 	if (group >= 0) {
-		SceneShaderForwardMobile::singleton->shader.version_enable_group(version, group);
+		s->shader.version_enable_group(version, group);
 	}
 }
 
@@ -955,27 +984,35 @@ RID SceneShaderForwardMobile::ShaderData::get_shader_variant(ShaderVersion p_sha
 	ERR_FAIL_COND_V(p_indexed144 && p_instance192, RID());
 	ERR_FAIL_COND_V(p_instance192 && !instance192_shader_supported(), RID());
 	if (version.is_valid()) {
-		RID shader_rid;
+		SceneShaderForwardMobile *s = nullptr;
+		int group_to_enable = -1;
+		uint32_t variant_to_get = 0;
 		{
 			MutexLock lock(SceneShaderForwardMobile::singleton_mutex);
-			ERR_FAIL_NULL_V(SceneShaderForwardMobile::singleton, RID());
-			const uint32_t fp16_idx = SceneShaderForwardMobile::singleton->use_fp16 ? 1u : 0u;
+			s = SceneShaderForwardMobile::singleton;
+			ERR_FAIL_NULL_V(s, RID());
+			const uint32_t fp16_idx = s->use_fp16 ? 1u : 0u;
 			uint32_t shader_index = p_shader_version + (fp16_idx ? SHADER_VERSION_MAX * 2 : 0) + (p_ubershader ? SHADER_VERSION_MAX : 0);
 			if (p_instance192) {
-				ERR_FAIL_COND_V(int64_t(shader_index) >= SceneShaderForwardMobile::singleton->instance192_shader_groups.size(), RID());
-				SceneShaderForwardMobile::singleton->shader.version_enable_group(version, SceneShaderForwardMobile::singleton->instance192_shader_groups[shader_index]);
-				shader_rid = SceneShaderForwardMobile::singleton->shader.version_get_shader(version, INSTANCE192_VARIANT_OFFSET + shader_index);
+				ERR_FAIL_COND_V(int64_t(shader_index) >= s->instance192_shader_groups.size(), RID());
+				group_to_enable = s->instance192_shader_groups[shader_index];
+				variant_to_get = INSTANCE192_VARIANT_OFFSET + shader_index;
 			} else {
 				if (p_indexed144) {
-					ERR_FAIL_COND_V(int64_t(shader_index) >= SceneShaderForwardMobile::singleton->indexed144_shader_groups.size(), RID());
-					SceneShaderForwardMobile::singleton->shader.version_enable_group(version, SceneShaderForwardMobile::singleton->indexed144_shader_groups[shader_index]);
+					ERR_FAIL_COND_V(int64_t(shader_index) >= s->indexed144_shader_groups.size(), RID());
+					group_to_enable = s->indexed144_shader_groups[shader_index];
 					shader_index += INDEXED144_VARIANT_OFFSET;
-				} else if (int64_t(shader_index) < SceneShaderForwardMobile::singleton->ordinary_shader_groups.size()) {
-					SceneShaderForwardMobile::singleton->shader.version_enable_group(version, SceneShaderForwardMobile::singleton->ordinary_shader_groups[shader_index]);
+				} else if (int64_t(shader_index) < s->ordinary_shader_groups.size()) {
+					group_to_enable = s->ordinary_shader_groups[shader_index];
 				}
-				shader_rid = SceneShaderForwardMobile::singleton->shader.version_get_shader(version, shader_index);
+				variant_to_get = shader_index;
 			}
 		}
+		// Never hold singleton_mutex across ShaderRD::version_get_shader(), which waits on WorkerThreadPool.
+		if (group_to_enable >= 0) {
+			s->shader.version_enable_group(version, group_to_enable);
+		}
+		RID shader_rid = s->shader.version_get_shader(version, variant_to_get);
 		if (shader_rid.is_valid()) {
 			if (RD *rd = RD::get_singleton()) {
 				(void)rd->shader_prewarm_rid_async(shader_rid);
@@ -1008,9 +1045,13 @@ uint64_t SceneShaderForwardMobile::ShaderData::get_vertex_input_mask(ShaderVersi
 
 bool SceneShaderForwardMobile::ShaderData::is_valid() const {
 	if (version.is_valid()) {
-		MutexLock lock(SceneShaderForwardMobile::singleton_mutex);
-		ERR_FAIL_NULL_V(SceneShaderForwardMobile::singleton, false);
-		return SceneShaderForwardMobile::singleton->shader.version_is_valid(version);
+		SceneShaderForwardMobile *s = nullptr;
+		{
+			MutexLock lock(SceneShaderForwardMobile::singleton_mutex);
+			s = SceneShaderForwardMobile::singleton;
+		}
+		ERR_FAIL_NULL_V(s, false);
+		return s->shader.version_is_valid(version);
 	} else {
 		return false;
 	}
@@ -1026,9 +1067,13 @@ SceneShaderForwardMobile::ShaderData::~ShaderData() {
 	pipeline_hash_map.clear_pipelines();
 
 	if (version.is_valid()) {
-		MutexLock lock(SceneShaderForwardMobile::singleton_mutex);
-		ERR_FAIL_NULL(SceneShaderForwardMobile::singleton);
-		SceneShaderForwardMobile::singleton->shader.version_free(version);
+		SceneShaderForwardMobile *s = nullptr;
+		{
+			MutexLock lock(SceneShaderForwardMobile::singleton_mutex);
+			s = SceneShaderForwardMobile::singleton;
+		}
+		ERR_FAIL_NULL(s);
+		s->shader.version_free(version);
 	}
 }
 
@@ -1133,6 +1178,7 @@ void SceneShaderForwardMobile::init(const String p_defines) {
 				push_ordinary_variant(next_lazy_group++, base_define + "\n#define MODE_RENDER_DEPTH\n#define SHADOW_PASS\n", false); // SHADER_VERSION_SHADOW_PASS, should probably change this to MODE_RENDER_SHADOW because we don't have a depth pass here...
 				push_ordinary_variant(next_lazy_group++, base_define + "\n#define MODE_RENDER_DEPTH\n#define MODE_DUAL_PARABOLOID\n#define SHADOW_PASS\n", false); // SHADER_VERSION_SHADOW_PASS_DP
 				push_ordinary_variant(next_lazy_group++, base_define + "\n#define MODE_RENDER_DEPTH\n#define MODE_RENDER_MATERIAL\n", false); // SHADER_VERSION_DEPTH_PASS_WITH_MATERIAL
+				push_ordinary_variant(next_lazy_group++, base_define + "\n#define MODE_RENDER_MOTION_VECTORS\n", false); // SHADER_VERSION_MOTION_VECTORS
 
 				// Multiview versions of our shaders.
 				push_ordinary_variant(ubershader ? next_lazy_group++ : base_multiview_group, base_define + "\n#define USE_MULTIVIEW\n", false); // SHADER_VERSION_COLOR_PASS_MULTIVIEW

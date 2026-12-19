@@ -7,7 +7,7 @@ class TestQualificationStagingAccess {
 public:
  static RID attach(RenderingDevice &device, RenderingDeviceDriver &driver) {
   device.driver=&driver;device.frames.resize(2);device.frames_drawn=10;device.qualification_recording=true;
-  device.draw_graph.initialize(&driver,[](RenderingDeviceDriver *,VectorView<RenderingDeviceDriver::AttachmentLoadOp>,VectorView<RenderingDeviceDriver::AttachmentStoreOp>,void *){return RenderingDeviceDriver::RenderPassID();},2,RenderingDeviceDriver::CommandQueueFamilyID(1),0);
+  device.draw_graph.initialize(&driver,[](RenderingDeviceDriver *,VectorView<RenderingDeviceDriver::AttachmentLoadOp>,VectorView<RenderingDeviceDriver::AttachmentStoreOp>, VectorView<RenderingDeviceDriver::AttachmentLoadOp>, VectorView<RenderingDeviceDriver::AttachmentStoreOp>,void *){return RenderingDeviceDriver::RenderPassID();},2,RenderingDeviceDriver::CommandQueueFamilyID(1),0);
   device.draw_graph.begin();
   auto &staging=device.download_staging_buffers;staging.blocks.resize(1);staging.block_size=staging.max_size=64;
   staging.blocks.write[0].driver_id=RenderingDeviceDriver::BufferID(51);staging.blocks.write[0].frame_used=10;staging.blocks.write[0].fill_amount=32;

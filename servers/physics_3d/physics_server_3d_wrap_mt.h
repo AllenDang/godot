@@ -33,6 +33,7 @@
 #include "core/object/worker_thread_pool.h"
 #include "core/os/thread.h"
 #include "core/templates/command_queue_mt.h"
+#include "core/variant/typed_array.h"
 #include "servers/physics_3d/physics_server_3d.h"
 
 #ifdef DEBUG_ENABLED
@@ -107,6 +108,16 @@
 
 #define P3D_FUNC2RC(m_r, m_name, m_a1, m_a2) \
 	P3D_FUNC2RC_DEFAULT(m_r, m_name, m_a1, m_a2, m_r())
+
+#define P3D_FUNC3R_DEFAULT(m_r, m_name, m_a1, m_a2, m_a3, m_default) \
+	m_r m_name(m_a1 p1, m_a2 p2, m_a3 p3) override { \
+		Scope scope(this); \
+		ERR_FAIL_COND_V_MSG(!scope, m_default, "Physics server is stopping."); \
+		return _dispatch_return<m_r>(#m_name, &PhysicsServer3D::m_name, p1, p2, p3); \
+	}
+
+#define P3D_FUNC3R(m_r, m_name, m_a1, m_a2, m_a3) \
+	P3D_FUNC3R_DEFAULT(m_r, m_name, m_a1, m_a2, m_a3, m_r())
 
 #define P3D_FUNC3RC_DEFAULT(m_r, m_name, m_a1, m_a2, m_a3, m_default) \
 	m_r m_name(m_a1 p1, m_a2 p2, m_a3 p3) const override { \
@@ -518,6 +529,10 @@ public:
 	P3D_FUNC1(soft_body_remove_all_pinned_points, RID);
 	P3D_FUNC3(soft_body_pin_point, RID, int, bool);
 	P3D_FUNC2RC(bool, soft_body_is_point_pinned, RID, int);
+
+	P3D_FUNC3R(bool, soft_body_set_extra_property, RID, const StringName &, const Variant &);
+	P3D_FUNC2RC(Variant, soft_body_get_extra_property, RID, const StringName &);
+	P3D_FUNC1RC(TypedArray<Dictionary>, soft_body_get_extra_property_list, RID);
 
 	/* JOINT API */
 

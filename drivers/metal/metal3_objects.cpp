@@ -98,7 +98,10 @@ void MDCommandBuffer::_encode_residency(MTL::RenderCommandEncoder *p_enc) {
 		_resident_heaps.clear();
 		_resident_heaps_generation = alloc->get_heaps(_resident_heaps);
 	}
-	p_enc->useHeaps(_resident_heaps.ptr(), _resident_heaps.size(), MTL::RenderStageVertex | MTL::RenderStageFragment);
+	if (!_resident_heaps.is_empty()) {
+		p_enc->useHeaps(_resident_heaps.ptr(), _resident_heaps.size(), MTL::RenderStageVertex | MTL::RenderStageFragment);
+	}
+	_active_encoder_heaps_generation = _resident_heaps_generation;
 	device_driver->encode_imported_resources(p_enc);
 }
 
@@ -111,7 +114,10 @@ void MDCommandBuffer::_encode_residency(MTL::ComputeCommandEncoder *p_enc) {
 		_resident_heaps.clear();
 		_resident_heaps_generation = alloc->get_heaps(_resident_heaps);
 	}
-	p_enc->useHeaps(_resident_heaps.ptr(), _resident_heaps.size());
+	if (!_resident_heaps.is_empty()) {
+		p_enc->useHeaps(_resident_heaps.ptr(), _resident_heaps.size());
+	}
+	_active_encoder_heaps_generation = _resident_heaps_generation;
 	device_driver->encode_imported_resources(p_enc);
 }
 
@@ -1769,6 +1775,9 @@ void MDCommandBuffer::_render_set_dirty_state() {
 
 	if (sync_mode == RDM::SyncMode::HazardTracking) {
 		render.resource_tracker.encode(render.encoder.get());
+	} else if (device_driver->get_allocator()->get_heap_generation() != _active_encoder_heaps_generation) {
+		// Re-encode heaps if _scratch or a background loader grew the allocator mid-pass.
+		_encode_residency(render.encoder.get());
 	}
 
 	render.dirty.clear();
@@ -1938,14 +1947,16 @@ void MDCommandBuffer::_render_bind_uniform_sets() {
 				if (unlikely(sync_mode == RDM::SyncMode::HazardTracking)) {
 					render.resource_tracker.merge_from(set->usage_to_resources);
 				}
-				MTL::Buffer *arg_buf = set->arg_buffer.buffer.get();
-				if (unlikely(shader_set.buffer_sizes.resource_count != 0 &&
-							(sync_mode == RDM::SyncMode::HazardTracking || set->arg_buffer.allocation.kind == MetalAllocation::Kind::INVALID))) {
+				MTL::Buffer *arg_buf = set->arg_buffer_mtl();
+				const uint32_t arg_off = set->arg_buffer_offset;
+				if (unlikely(arg_buf != nullptr && shader_set.buffer_sizes.resource_count != 0 &&
+							(sync_mode == RDM::SyncMode::HazardTracking ||
+									(set->arg_arena_bucket == UINT16_MAX ? set->arg_buffer.allocation.kind == MetalAllocation::Kind::INVALID : arg_buf->heap() == nullptr)))) {
 					enc->useResource(arg_buf, MTL::ResourceUsageRead);
 				}
-				if (render.bound_arg_buffers[index] != arg_buf || render.bound_arg_offsets[index] != 0) {
+				if (render.bound_arg_buffers[index] != arg_buf || render.bound_arg_offsets[index] != arg_off) {
 					render.bound_arg_buffers[index] = arg_buf;
-					render.bound_arg_offsets[index] = 0;
+					render.bound_arg_offsets[index] = arg_off;
 					if (index == render.last_push_binding) {
 						render.last_push_binding = UINT32_MAX;
 					}
@@ -1956,7 +1967,7 @@ void MDCommandBuffer::_render_bind_uniform_sets() {
 						run_start = index;
 					}
 					batch_bufs[run_len] = arg_buf;
-					batch_offs[run_len] = 0;
+					batch_offs[run_len] = arg_off;
 					++run_len;
 				}
 			} else {
@@ -2003,7 +2014,16 @@ void MDCommandBuffer::render_begin_pass(RDD::RenderPassID p_render_pass, RDD::Fr
 void MDCommandBuffer::render_next_subpass() {
 	DEV_ASSERT(command_buffer());
 
+	const MDRenderPass &pass = *render.pass;
 	MDSubpass *prev_subpass = render.current_subpass;
+	if (pass.is_tile_fused && prev_subpass != nullptr) {
+		render.current_subpass = prev_subpass + 1;
+		render.dirty.set_flag(RenderState::DIRTY_PIPELINE);
+		render.dirty.set_flag(RenderState::DIRTY_DEPTH);
+		render.dirty.set_flag(RenderState::DIRTY_RASTER);
+		return;
+	}
+
 	if (prev_subpass != nullptr) {
 		_end_render_pass();
 		// The closed encoder updated F_cur, and this subpass depends on it.
@@ -2015,7 +2035,6 @@ void MDCommandBuffer::render_next_subpass() {
 			: prev_subpass + 1;
 
 	const MDFrameBuffer &fb = *render.frameBuffer;
-	const MDRenderPass &pass = *render.pass;
 	const MDSubpass &subpass = render.get_subpass();
 
 	NS::SharedPtr<MTL::RenderPassDescriptor> desc = NS::TransferPtr(MTL::RenderPassDescriptor::alloc()->init());
@@ -2027,72 +2046,189 @@ void MDCommandBuffer::render_next_subpass() {
 	PixelFormats &pf = device_driver->get_pixel_formats();
 
 	uint32_t attachmentCount = 0;
-	for (uint32_t i = 0; i < subpass.color_references.size(); i++) {
-		uint32_t idx = subpass.color_references[i].attachment;
-		if (idx == RDD::AttachmentReference::UNUSED) {
-			continue;
-		}
-
-		attachmentCount += 1;
-		MTL::RenderPassColorAttachmentDescriptor *ca = desc->colorAttachments()->object(i);
-
-		uint32_t resolveIdx = subpass.resolve_references.is_empty() ? RDD::AttachmentReference::UNUSED : subpass.resolve_references[i].attachment;
-		bool has_resolve = resolveIdx != RDD::AttachmentReference::UNUSED;
-		bool can_resolve = true;
-		if (resolveIdx != RDD::AttachmentReference::UNUSED) {
-			MTL::Texture *resolve_tex = fb.get_texture(resolveIdx);
-			can_resolve = flags::all(pf.getCapabilities(resolve_tex->pixelFormat()), kMTLFmtCapsResolve);
-			if (can_resolve) {
-				ca->setResolveTexture(resolve_tex);
-			} else {
-				CRASH_NOW_MSG("unimplemented: using a texture format that is not supported for resolve");
+	if (pass.is_tile_fused) {
+		for (uint32_t idx = 0; idx < pass.attachments.size(); idx++) {
+			const MDAttachment &attachment = pass.attachments[idx];
+			if (attachment.getFirstUseSubpassIndex() == UINT32_MAX || !(attachment.type & MDAttachmentType::Color)) {
+				continue;
 			}
-		}
-
-		const MDAttachment &attachment = pass.attachments[idx];
-
-		MTL::Texture *tex = fb.get_texture(idx);
-		ERR_FAIL_NULL_MSG(tex, "Frame buffer color texture is null.");
-
-		if ((attachment.type & MDAttachmentType::Color)) {
-			if (attachment.configureDescriptor(ca, pf, subpass, tex, render.is_rendering_entire_area, has_resolve, can_resolve, false)) {
-				Color clearColor = render.clear_values[idx].color;
-				ca->setClearColor(MTL::ClearColor(clearColor.r, clearColor.g, clearColor.b, clearColor.a));
+			const uint32_t slot = attachment.metal_color_slot;
+			if (slot == UINT32_MAX) {
+				continue;
 			}
-		}
-	}
 
-	if (subpass.depth_stencil_reference.attachment != RDD::AttachmentReference::UNUSED) {
-		attachmentCount += 1;
-		uint32_t idx = subpass.depth_stencil_reference.attachment;
-		const MDAttachment &attachment = pass.attachments[idx];
-		MTL::Texture *tex = fb.get_texture(idx);
-		ERR_FAIL_NULL_MSG(tex, "Frame buffer depth / stencil texture is null.");
-		if (attachment.type & MDAttachmentType::Depth) {
-			MTL::RenderPassDepthAttachmentDescriptor *da = desc->depthAttachment();
+			attachmentCount += 1;
+			MTL::RenderPassColorAttachmentDescriptor *ca = desc->colorAttachments()->object(slot);
+			MTL::Texture *tex = fb.get_texture(idx);
+			ERR_FAIL_NULL_MSG(tex, "Frame buffer color texture is null.");
 
-			uint32_t resolveIdx = subpass.depth_resolve_reference.attachment;
+			const MDSubpass &first_sp = pass.subpasses[attachment.getFirstUseSubpassIndex()];
+			const MDSubpass &last_sp = pass.subpasses[attachment.getLastUseSubpassIndex()];
+			uint32_t resolveIdx = RDD::AttachmentReference::UNUSED;
+			if (!last_sp.resolve_references.is_empty()) {
+				for (uint32_t c = 0; c < last_sp.color_references.size() && c < last_sp.resolve_references.size(); c++) {
+					if (last_sp.color_references[c].attachment == idx) {
+						resolveIdx = last_sp.resolve_references[c].attachment;
+						break;
+					}
+				}
+			}
 			bool has_resolve = resolveIdx != RDD::AttachmentReference::UNUSED;
 			bool can_resolve = true;
 			if (has_resolve) {
 				MTL::Texture *resolve_tex = fb.get_texture(resolveIdx);
 				can_resolve = flags::all(pf.getCapabilities(resolve_tex->pixelFormat()), kMTLFmtCapsResolve);
 				if (can_resolve) {
-					da->setResolveTexture(resolve_tex);
+					ca->setResolveTexture(resolve_tex);
 				} else {
 					CRASH_NOW_MSG("unimplemented: using a texture format that is not supported for resolve");
 				}
 			}
 
-			if (attachment.configureDescriptor(da, pf, subpass, tex, render.is_rendering_entire_area, has_resolve, can_resolve, false)) {
-				da->setClearDepth(render.clear_values[idx].depth);
+			ca->setTexture(tex);
+			const bool is_memoryless = tex->storageMode() == MTL::StorageModeMemoryless;
+			MTL::LoadAction load = render.is_rendering_entire_area ? attachment.loadAction : MTL::LoadActionLoad;
+			if (is_memoryless && load == MTL::LoadActionLoad) {
+				load = MTL::LoadActionDontCare;
+			}
+			ca->setLoadAction(load);
+			if (is_memoryless) {
+				ca->setStoreAction((has_resolve && can_resolve) ? MTL::StoreActionMultisampleResolve : MTL::StoreActionDontCare);
+			} else {
+				ca->setStoreAction(attachment.getMTLStoreAction(last_sp, render.is_rendering_entire_area, has_resolve, can_resolve, false));
+			}
+			if (load == MTL::LoadActionClear && attachment.shouldClear(first_sp, false)) {
+				Color clearColor = render.clear_values[idx].color;
+				ca->setClearColor(MTL::ClearColor(clearColor.r, clearColor.g, clearColor.b, clearColor.a));
 			}
 		}
 
-		if (attachment.type & MDAttachmentType::Stencil) {
-			MTL::RenderPassStencilAttachmentDescriptor *sa = desc->stencilAttachment();
-			if (attachment.configureDescriptor(sa, pf, subpass, tex, render.is_rendering_entire_area, false, false, true)) {
-				sa->setClearStencil(render.clear_values[idx].stencil);
+		if (pass.fused_depth_stencil_attachment != RDD::AttachmentReference::UNUSED) {
+			attachmentCount += 1;
+			const uint32_t idx = pass.fused_depth_stencil_attachment;
+			const MDAttachment &attachment = pass.attachments[idx];
+			const MDSubpass &first_sp = pass.subpasses[attachment.getFirstUseSubpassIndex()];
+			const MDSubpass &last_sp = pass.subpasses[attachment.getLastUseSubpassIndex()];
+			MTL::Texture *tex = fb.get_texture(idx);
+			ERR_FAIL_NULL_MSG(tex, "Frame buffer depth / stencil texture is null.");
+			const bool is_memoryless = tex->storageMode() == MTL::StorageModeMemoryless;
+
+			if (attachment.type & MDAttachmentType::Depth) {
+				MTL::RenderPassDepthAttachmentDescriptor *da = desc->depthAttachment();
+				uint32_t resolveIdx = last_sp.depth_resolve_reference.attachment;
+				bool has_resolve = resolveIdx != RDD::AttachmentReference::UNUSED;
+				bool can_resolve = true;
+				if (has_resolve) {
+					MTL::Texture *resolve_tex = fb.get_texture(resolveIdx);
+					can_resolve = flags::all(pf.getCapabilities(resolve_tex->pixelFormat()), kMTLFmtCapsResolve);
+					if (can_resolve) {
+						da->setResolveTexture(resolve_tex);
+					} else {
+						CRASH_NOW_MSG("unimplemented: using a texture format that is not supported for resolve");
+					}
+				}
+				da->setTexture(tex);
+				MTL::LoadAction load = render.is_rendering_entire_area ? attachment.loadAction : MTL::LoadActionLoad;
+				if (is_memoryless && load == MTL::LoadActionLoad) {
+					load = MTL::LoadActionDontCare;
+				}
+				da->setLoadAction(load);
+				if (is_memoryless) {
+					da->setStoreAction((has_resolve && can_resolve) ? MTL::StoreActionMultisampleResolve : MTL::StoreActionDontCare);
+				} else {
+					da->setStoreAction(attachment.getMTLStoreAction(last_sp, render.is_rendering_entire_area, has_resolve, can_resolve, false));
+				}
+				if (load == MTL::LoadActionClear && attachment.shouldClear(first_sp, false)) {
+					da->setClearDepth(render.clear_values[idx].depth);
+				}
+			}
+
+			if (attachment.type & MDAttachmentType::Stencil) {
+				MTL::RenderPassStencilAttachmentDescriptor *sa = desc->stencilAttachment();
+				sa->setTexture(tex);
+				MTL::LoadAction load = render.is_rendering_entire_area ? attachment.stencilLoadAction : MTL::LoadActionLoad;
+				if (is_memoryless && load == MTL::LoadActionLoad) {
+					load = MTL::LoadActionDontCare;
+				}
+				sa->setLoadAction(load);
+				if (is_memoryless) {
+					sa->setStoreAction(MTL::StoreActionDontCare);
+				} else {
+					sa->setStoreAction(attachment.getMTLStoreAction(last_sp, render.is_rendering_entire_area, false, false, true));
+				}
+				if (load == MTL::LoadActionClear && attachment.shouldClear(first_sp, true)) {
+					sa->setClearStencil(render.clear_values[idx].stencil);
+				}
+			}
+		}
+	} else {
+		for (uint32_t i = 0; i < subpass.color_references.size(); i++) {
+			uint32_t idx = subpass.color_references[i].attachment;
+			if (idx == RDD::AttachmentReference::UNUSED) {
+				continue;
+			}
+
+			attachmentCount += 1;
+			MTL::RenderPassColorAttachmentDescriptor *ca = desc->colorAttachments()->object(i);
+
+			uint32_t resolveIdx = subpass.resolve_references.is_empty() ? RDD::AttachmentReference::UNUSED : subpass.resolve_references[i].attachment;
+			bool has_resolve = resolveIdx != RDD::AttachmentReference::UNUSED;
+			bool can_resolve = true;
+			if (resolveIdx != RDD::AttachmentReference::UNUSED) {
+				MTL::Texture *resolve_tex = fb.get_texture(resolveIdx);
+				can_resolve = flags::all(pf.getCapabilities(resolve_tex->pixelFormat()), kMTLFmtCapsResolve);
+				if (can_resolve) {
+					ca->setResolveTexture(resolve_tex);
+				} else {
+					CRASH_NOW_MSG("unimplemented: using a texture format that is not supported for resolve");
+				}
+			}
+
+			const MDAttachment &attachment = pass.attachments[idx];
+
+			MTL::Texture *tex = fb.get_texture(idx);
+			ERR_FAIL_NULL_MSG(tex, "Frame buffer color texture is null.");
+
+			if ((attachment.type & MDAttachmentType::Color)) {
+				if (attachment.configureDescriptor(ca, pf, subpass, tex, render.is_rendering_entire_area, has_resolve, can_resolve, false)) {
+					Color clearColor = render.clear_values[idx].color;
+					ca->setClearColor(MTL::ClearColor(clearColor.r, clearColor.g, clearColor.b, clearColor.a));
+				}
+			}
+		}
+
+		if (subpass.depth_stencil_reference.attachment != RDD::AttachmentReference::UNUSED) {
+			attachmentCount += 1;
+			uint32_t idx = subpass.depth_stencil_reference.attachment;
+			const MDAttachment &attachment = pass.attachments[idx];
+			MTL::Texture *tex = fb.get_texture(idx);
+			ERR_FAIL_NULL_MSG(tex, "Frame buffer depth / stencil texture is null.");
+			if (attachment.type & MDAttachmentType::Depth) {
+				MTL::RenderPassDepthAttachmentDescriptor *da = desc->depthAttachment();
+
+				uint32_t resolveIdx = subpass.depth_resolve_reference.attachment;
+				bool has_resolve = resolveIdx != RDD::AttachmentReference::UNUSED;
+				bool can_resolve = true;
+				if (has_resolve) {
+					MTL::Texture *resolve_tex = fb.get_texture(resolveIdx);
+					can_resolve = flags::all(pf.getCapabilities(resolve_tex->pixelFormat()), kMTLFmtCapsResolve);
+					if (can_resolve) {
+						da->setResolveTexture(resolve_tex);
+					} else {
+						CRASH_NOW_MSG("unimplemented: using a texture format that is not supported for resolve");
+					}
+				}
+
+				if (attachment.configureDescriptor(da, pf, subpass, tex, render.is_rendering_entire_area, has_resolve, can_resolve, false)) {
+					da->setClearDepth(render.clear_values[idx].depth);
+				}
+			}
+
+			if (attachment.type & MDAttachmentType::Stencil) {
+				MTL::RenderPassStencilAttachmentDescriptor *sa = desc->stencilAttachment();
+				if (attachment.configureDescriptor(sa, pf, subpass, tex, render.is_rendering_entire_area, false, false, true)) {
+					sa->setClearStencil(render.clear_values[idx].stencil);
+				}
 			}
 		}
 	}
@@ -2267,6 +2403,7 @@ void MDCommandBuffer::render_end_pass() {
 	_pop_active_encoder_labels();
 	_fence_update(render.encoder.get());
 	render.end_encoding();
+	_active_encoder_heaps_generation = 0;
 	render.reset();
 	reset();
 }
@@ -2385,6 +2522,8 @@ void MDCommandBuffer::_compute_set_dirty_state() {
 
 	if (sync_mode == RDM::SyncMode::HazardTracking) {
 		compute.resource_tracker.encode(compute.encoder.get());
+	} else if (device_driver->get_allocator()->get_heap_generation() != _active_encoder_heaps_generation) {
+		_encode_residency(compute.encoder.get());
 	}
 
 	compute.dirty.clear();
@@ -2431,14 +2570,16 @@ void MDCommandBuffer::_compute_bind_uniform_sets() {
 				if (unlikely(sync_mode == RDM::SyncMode::HazardTracking)) {
 					compute.resource_tracker.merge_from(set->usage_to_resources);
 				}
-				MTL::Buffer *arg_buf = set->arg_buffer.buffer.get();
-				if (unlikely(shader_set.buffer_sizes.resource_count != 0 &&
-							(sync_mode == RDM::SyncMode::HazardTracking || set->arg_buffer.allocation.kind == MetalAllocation::Kind::INVALID))) {
+				MTL::Buffer *arg_buf = set->arg_buffer_mtl();
+				const uint32_t arg_off = set->arg_buffer_offset;
+				if (unlikely(arg_buf != nullptr && shader_set.buffer_sizes.resource_count != 0 &&
+							(sync_mode == RDM::SyncMode::HazardTracking ||
+									(set->arg_arena_bucket == UINT16_MAX ? set->arg_buffer.allocation.kind == MetalAllocation::Kind::INVALID : arg_buf->heap() == nullptr)))) {
 					enc->useResource(arg_buf, MTL::ResourceUsageRead);
 				}
-				if (compute.bound_arg_buffers[index] != arg_buf || compute.bound_arg_offsets[index] != 0) {
+				if (compute.bound_arg_buffers[index] != arg_buf || compute.bound_arg_offsets[index] != arg_off) {
 					compute.bound_arg_buffers[index] = arg_buf;
-					compute.bound_arg_offsets[index] = 0;
+					compute.bound_arg_offsets[index] = arg_off;
 					if (index == compute.last_push_binding) {
 						compute.last_push_binding = UINT32_MAX;
 					}
@@ -2449,7 +2590,7 @@ void MDCommandBuffer::_compute_bind_uniform_sets() {
 						run_start = index;
 					}
 					batch_bufs[run_len] = arg_buf;
-					batch_offs[run_len] = 0;
+					batch_offs[run_len] = arg_off;
 					++run_len;
 				}
 			} else {
@@ -2554,6 +2695,7 @@ void MDCommandBuffer::reset() {
 	push_constant_data_len = 0;
 	type = MDCommandBufferStateType::None;
 	binding_cache.clear();
+	_active_encoder_heaps_generation = 0;
 }
 
 void MDCommandBuffer::_end_compute_dispatch() {
@@ -2562,6 +2704,7 @@ void MDCommandBuffer::_end_compute_dispatch() {
 	_pop_active_encoder_labels();
 	_fence_update(compute.encoder.get());
 	compute.end_encoding();
+	_active_encoder_heaps_generation = 0;
 	compute.reset();
 	reset();
 }
@@ -2734,16 +2877,18 @@ void MDCommandBuffer::_bind_uniforms_argument_buffers(MDUniformSet *p_set, MDSha
 			render.last_push_binding = UINT32_MAX;
 		}
 	} else {
-		MTL::Buffer *arg_buf = p_set->arg_buffer.buffer.get();
-		if (shader_set.buffer_sizes.resource_count != 0 &&
-				(sync_mode == RDM::SyncMode::HazardTracking || p_set->arg_buffer.allocation.kind == MetalAllocation::Kind::INVALID)) {
+		MTL::Buffer *arg_buf = p_set->arg_buffer_mtl();
+		const uint32_t arg_off = p_set->arg_buffer_offset;
+		if (arg_buf != nullptr && shader_set.buffer_sizes.resource_count != 0 &&
+				(sync_mode == RDM::SyncMode::HazardTracking ||
+						(p_set->arg_arena_bucket == UINT16_MAX ? p_set->arg_buffer.allocation.kind == MetalAllocation::Kind::INVALID : arg_buf->heap() == nullptr))) {
 			enc->useResource(arg_buf, MTL::ResourceUsageRead);
 		}
-		enc->setVertexBuffer(arg_buf, 0, p_set_index);
-		enc->setFragmentBuffer(arg_buf, 0, p_set_index);
+		enc->setVertexBuffer(arg_buf, arg_off, p_set_index);
+		enc->setFragmentBuffer(arg_buf, arg_off, p_set_index);
 		if (p_set_index < RenderState::MAX_CACHED_ARG_SETS) {
 			render.bound_arg_buffers[p_set_index] = arg_buf;
-			render.bound_arg_offsets[p_set_index] = 0;
+			render.bound_arg_offsets[p_set_index] = arg_off;
 		}
 		if (p_set_index == render.last_push_binding) {
 			render.last_push_binding = UINT32_MAX;
@@ -2847,6 +2992,9 @@ void MDCommandBuffer::_bind_uniforms_direct(MDUniformSet *p_set, MDShader *p_sha
 				p_enc.set(buf_info->buffer.get(), frame_idx * buf_info->size_bytes, indexes.buffer);
 			} break;
 			case RDD::UNIFORM_TYPE_INPUT_ATTACHMENT: {
+				if (p_shader->uses_framebuffer_fetch) {
+					break;
+				}
 				size_t count = uniform.ids.size();
 				MTL::Texture **objects = ALLOCA_ARRAY(MTL::Texture *, count);
 				for (size_t j = 0; j < count; j += 1) {
@@ -2914,18 +3062,20 @@ void MDCommandBuffer::_bind_uniforms_argument_buffers_compute(MDUniformSet *p_se
 			compute.last_push_binding = UINT32_MAX;
 		}
 	} else {
-		MTL::Buffer *arg_buf = p_set->arg_buffer.buffer.get();
-		if (shader_set.buffer_sizes.resource_count != 0 &&
-				(sync_mode == RDM::SyncMode::HazardTracking || p_set->arg_buffer.allocation.kind == MetalAllocation::Kind::INVALID)) {
+		MTL::Buffer *arg_buf = p_set->arg_buffer_mtl();
+		const uint32_t arg_off = p_set->arg_buffer_offset;
+		if (arg_buf != nullptr && shader_set.buffer_sizes.resource_count != 0 &&
+				(sync_mode == RDM::SyncMode::HazardTracking ||
+						(p_set->arg_arena_bucket == UINT16_MAX ? p_set->arg_buffer.allocation.kind == MetalAllocation::Kind::INVALID : arg_buf->heap() == nullptr))) {
 			enc->useResource(arg_buf, MTL::ResourceUsageRead);
 		}
 		if (p_set_index >= ComputeState::MAX_CACHED_ARG_SETS ||
 				compute.bound_arg_buffers[p_set_index] != arg_buf ||
-				compute.bound_arg_offsets[p_set_index] != 0) {
-			enc->setBuffer(arg_buf, 0, p_set_index);
+				compute.bound_arg_offsets[p_set_index] != arg_off) {
+			enc->setBuffer(arg_buf, arg_off, p_set_index);
 			if (p_set_index < ComputeState::MAX_CACHED_ARG_SETS) {
 				compute.bound_arg_buffers[p_set_index] = arg_buf;
-				compute.bound_arg_offsets[p_set_index] = 0;
+				compute.bound_arg_offsets[p_set_index] = arg_off;
 			}
 			if (p_set_index == compute.last_push_binding) {
 				compute.last_push_binding = UINT32_MAX;

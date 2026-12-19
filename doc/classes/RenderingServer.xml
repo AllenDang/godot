@@ -1307,6 +1307,13 @@
 				Returns version, renderer, supported, finite, infinite, generation, configured, state, error and reason. State is ACTIVE, DISABLED, UNSUPPORTED or FAILED. Missing optional sky capture radiance disables capture scattering only.
 			</description>
 		</method>
+		<method name="environment_get_unified_lighting_state" qualifiers="const">
+			<return type="Dictionary" />
+			<param index="0" name="env" type="RID" />
+			<description>
+				Returns the ANGE Unified lighting state dictionary for the environment [param env].
+			</description>
+		</method>
 		<method name="environment_glow_set_use_bicubic_upscale">
 			<return type="void" />
 			<param index="0" name="enable" type="bool" />
@@ -1443,7 +1450,7 @@
 			<description>
 				Atomically submits version 1 analytic height fog for Mobile. Coefficients are per meter, distances are meters, and colors are canonical linear HDR.
 				An enabled payload requires [code]version[/code] (integer 1), [code]generation[/code] (nonnegative integer), [code]enabled[/code], [code]beta0_per_m[/code], [code]falloff_per_m[/code], [code]height_m[/code], [code]start_distance_m[/code], [code]max_opacity[/code], [code]base_source[/code] (Color), [code]directional_start_distance_m[/code], [code]directional_exponent[/code], [code]directional_sources[/code], [code]sky_capture_strength[/code], [code]sky_capture_roughness[/code] and [code]debug_view[/code]. Directional sources is an Array of up to two Dictionaries, each containing [code]direction_to_light[/code] (world Vector3) and [code]color[/code] (linear Color before the native 1/(4pi) phase factor). Directions are normalized on acceptance. Debug view is integer 0 (normal), 1 (T), or 2 (L); diagnostic values replace fragment RGB before framebuffer blending and retain the renderer storage conversion. A disabled payload may contain only version, generation and enabled=false.
-				All numeric values must be finite. Coefficients, distances, source RGB and sky capture strength are nonnegative; max opacity and capture roughness are in [code][0,1][/code], directional exponent is in [code][0.000001,1000][/code]. Capture strength may exceed 1. Unknown or malformed fields fail atomically. No author-unit conversion is performed. Invalid inputs disable analytic fog and report RENDER-FOG-FAILED. An empty dictionary releases analytic fog ownership. See environment_get_height_fog_status.
+				All numeric values must be finite. Coefficients, distances, source RGB and sky capture strength are nonnegative; max opacity and capture roughness are in the inclusive range 0 to 1, directional exponent is in the inclusive range 0.000001 to 1000. Capture strength may exceed 1. Unknown or malformed fields fail atomically. No author-unit conversion is performed. Invalid inputs disable analytic fog and report RENDER-FOG-FAILED. An empty dictionary releases analytic fog ownership. See environment_get_height_fog_status.
 			</description>
 		</method>
 		<method name="environment_set_sdfgi">
@@ -1589,6 +1596,14 @@
 			<param index="1" name="agx_contrast" type="float" />
 			<description>
 				See [member Environment.tonemap_agx_contrast] for more details.
+			</description>
+		</method>
+		<method name="environment_set_unified_lighting">
+			<return type="void" />
+			<param index="0" name="env" type="RID" />
+			<param index="1" name="options" type="Dictionary" />
+			<description>
+				Sets ANGE Unified lighting options for the environment [param env].
 			</description>
 		</method>
 		<method name="environment_set_volumetric_fog">
@@ -5538,7 +5553,10 @@
 			Use nearest-neighbor filtering for the viewport's 3D buffer. This looks crisper than [constant VIEWPORT_SCALING_3D_MODE_BILINEAR] and has no additional rendering cost. The amount of scaling can be set using [member Viewport.scaling_3d_scale]. Values greater than [code]1.0[/code] are not supported and bilinear downsampling will be used instead. A value of [code]1.0[/code] disables scaling.
 			[b]Note:[/b] When using the [b]Nearest[/b] scaling mode, to avoid uneven pixel scaling, it's highly recommended to use a value equal to an integer divisor with a dividend of [code]1[/code]. For example, it's best to use a scale of [code]0.5[/code] (1/2), [code]0.3333[/code] (1/3), [code]0.25[/code] (1/4), [code]0.2[/code] (1/5), and so on.
 		</constant>
-		<constant name="VIEWPORT_SCALING_3D_MODE_MAX" value="6" enum="ViewportScaling3DMode">
+		<constant name="VIEWPORT_SCALING_3D_MODE_TAAU" value="6" enum="ViewportScaling3DMode">
+			Use cross-backend lightweight temporal anti-aliasing and upscaling (MobileTAAU) for the viewport's 3D buffer. The amount of scaling can be set using [member Viewport.scaling_3d_scale]. Values less than [code]1.0[/code] will result in the viewport being temporally upscaled; a value of [code]1.0[/code] performs native-resolution temporal anti-aliasing.
+		</constant>
+		<constant name="VIEWPORT_SCALING_3D_MODE_MAX" value="7" enum="ViewportScaling3DMode">
 			Represents the size of the [enum ViewportScaling3DMode] enum.
 		</constant>
 		<constant name="VIEWPORT_UPDATE_DISABLED" value="0" enum="ViewportUpdateMode">
@@ -5842,6 +5860,7 @@
 			The rendering effect requires specular data to be separated out (Forward+ only).
 		</constant>
 		<constant name="COMPOSITOR_EFFECT_FLAG_NEEDS_POST_OPAQUE_FOG" value="32" enum="CompositorEffectFlags">
+			The rendering effect requests deferred native height fog and aerial perspective on Mobile. See [member CompositorEffect.needs_post_opaque_fog].
 		</constant>
 		<constant name="COMPOSITOR_EFFECT_CALLBACK_TYPE_PRE_OPAQUE" value="0" enum="CompositorEffectCallbackType">
 			The callback is called before our opaque rendering pass, but after depth prepass (if applicable).

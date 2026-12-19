@@ -977,7 +977,7 @@ void TestNativeDisposalAccess::checked_pipeline_compatibility() {
 	const RID wrong_both = create_pipeline(other_format, 1);
 	CHECK(driver.created_passes == 2);
 	CHECK(driver.created_pipelines == 4);
-	rd.draw_graph.initialize(&driver, [](RDD *, VectorView<RDD::AttachmentLoadOp>, VectorView<RDD::AttachmentStoreOp>, void *) { return RDD::RenderPassID(); }, 1, RDD::CommandQueueFamilyID(1), 0);
+	rd.draw_graph.initialize(&driver, [](RDD *, VectorView<RDD::AttachmentLoadOp>, VectorView<RDD::AttachmentStoreOp>, VectorView<RDD::AttachmentLoadOp>, VectorView<RDD::AttachmentStoreOp>, void *) { return RDD::RenderPassID(); }, 1, RDD::CommandQueueFamilyID(1), 0);
 	rd.draw_graph.begin();
 	const auto list = rd.draw_list_begin(framebuffer);
 	REQUIRE(list != int64_t(RD::INVALID_ID));
@@ -1149,7 +1149,7 @@ void TestNativeDisposalAccess::geometry_direct() {
 	const RID shader_rid = rd.shader_create_from_bytecode(container->to_bytes());
 	REQUIRE(shader_rid.is_valid());
 	const auto framebuffer_format = rd.framebuffer_format_create(Vector<RenderingDevice::AttachmentFormat>());
-	rd.draw_graph.initialize(&driver, [](RenderingDeviceDriver *, VectorView<RenderingDeviceDriver::AttachmentLoadOp>, VectorView<RenderingDeviceDriver::AttachmentStoreOp>, void *) { return RenderingDeviceDriver::RenderPassID(); }, 1, RenderingDeviceDriver::CommandQueueFamilyID(1), 0);
+	rd.draw_graph.initialize(&driver, [](RenderingDeviceDriver *, VectorView<RenderingDeviceDriver::AttachmentLoadOp>, VectorView<RenderingDeviceDriver::AttachmentStoreOp>, VectorView<RenderingDeviceDriver::AttachmentLoadOp>, VectorView<RenderingDeviceDriver::AttachmentStoreOp>, void *) { return RenderingDeviceDriver::RenderPassID(); }, 1, RenderingDeviceDriver::CommandQueueFamilyID(1), 0);
 	rd.draw_graph.begin(true);
 	const RDG::RecordHandle begin = rd.draw_graph.add_draw_list_begin(RDD::RenderPassID(1), RDD::FramebufferID(2), Rect2i(), {}, {}, {}, 0, false);
 	rd.draw_list.begin_handle = begin;
@@ -1527,7 +1527,7 @@ void TestNativeDisposalAccess::geometry_prepared() {
 				CHECK(origin_shader != shader);
 			}
 			const auto framebuffer_format = rd.framebuffer_format_create(Vector<RenderingDevice::AttachmentFormat>());
-			rd.draw_graph.initialize(&driver, [](RenderingDeviceDriver *, VectorView<RenderingDeviceDriver::AttachmentLoadOp>, VectorView<RenderingDeviceDriver::AttachmentStoreOp>, void *) { return RenderingDeviceDriver::RenderPassID(); }, 1, RDD::CommandQueueFamilyID(1), 0);
+			rd.draw_graph.initialize(&driver, [](RenderingDeviceDriver *, VectorView<RenderingDeviceDriver::AttachmentLoadOp>, VectorView<RenderingDeviceDriver::AttachmentStoreOp>, VectorView<RenderingDeviceDriver::AttachmentLoadOp>, VectorView<RenderingDeviceDriver::AttachmentStoreOp>, void *) { return RenderingDeviceDriver::RenderPassID(); }, 1, RDD::CommandQueueFamilyID(1), 0);
 			rd.draw_graph.begin(true);
 			const RDG::RecordHandle begin = rd.draw_graph.add_draw_list_begin(RDD::RenderPassID(1), RDD::FramebufferID(2), Rect2i(), {}, {}, {}, 0, false);
 			rd.draw_list.begin_handle = begin;
@@ -1763,7 +1763,7 @@ void TestNativeDisposalAccess::geometry_prepared_multiple() {
 		const RID shader = rd.shader_create_from_bytecode(container->to_bytes());
 		REQUIRE(shader.is_valid());
 		const auto framebuffer_format = rd.framebuffer_format_create(Vector<RenderingDevice::AttachmentFormat>());
-		rd.draw_graph.initialize(&driver, [](RenderingDeviceDriver *, VectorView<RenderingDeviceDriver::AttachmentLoadOp>, VectorView<RenderingDeviceDriver::AttachmentStoreOp>, void *) { return RenderingDeviceDriver::RenderPassID(); }, 1, RDD::CommandQueueFamilyID(1), 0);
+		rd.draw_graph.initialize(&driver, [](RenderingDeviceDriver *, VectorView<RenderingDeviceDriver::AttachmentLoadOp>, VectorView<RenderingDeviceDriver::AttachmentStoreOp>, VectorView<RenderingDeviceDriver::AttachmentLoadOp>, VectorView<RenderingDeviceDriver::AttachmentStoreOp>, void *) { return RenderingDeviceDriver::RenderPassID(); }, 1, RDD::CommandQueueFamilyID(1), 0);
 		rd.draw_graph.begin(true);
 		const RDG::RecordHandle begin = rd.draw_graph.add_draw_list_begin(RDD::RenderPassID(1), RDD::FramebufferID(2), Rect2i(), {}, {}, {}, 0, false);
 		rd.draw_list.begin_handle = begin;
@@ -2344,7 +2344,7 @@ void TestNativeDisposalAccess::foreign_pending_export_and_callback() {
 	CHECK(rd.vertex_buffer_owner.get_or_null(vertex)->native_external_access);
 	CHECK(errors.count == 0);
 
-	rd.draw_graph.initialize(&driver, [](RenderingDeviceDriver *, VectorView<RenderingDeviceDriver::AttachmentLoadOp>, VectorView<RenderingDeviceDriver::AttachmentStoreOp>, void *) { return RenderingDeviceDriver::RenderPassID(); }, 1, RenderingDeviceDriver::CommandQueueFamilyID(1), 0);
+	rd.draw_graph.initialize(&driver, [](RenderingDeviceDriver *, VectorView<RenderingDeviceDriver::AttachmentLoadOp>, VectorView<RenderingDeviceDriver::AttachmentStoreOp>, VectorView<RenderingDeviceDriver::AttachmentLoadOp>, VectorView<RenderingDeviceDriver::AttachmentStoreOp>, void *) { return RenderingDeviceDriver::RenderPassID(); }, 1, RenderingDeviceDriver::CommandQueueFamilyID(1), 0);
 	rd.draw_graph.begin();
 	RenderingDevice::CallbackResource callback;
 	callback.type = RenderingDevice::CALLBACK_RESOURCE_TYPE_BUFFER;
@@ -2395,7 +2395,7 @@ void TestNativeDisposalAccess::depth_disposal() {
 	for (uint64_t key = 1; key <= 2; ++key) {
 		const auto pass = driver.render_pass_create({}, {}, {}, 1, {});
 		const auto child = driver.framebuffer_create(pass, cache->textures, cache->width, cache->height);
-		cache->storage_map.insert(key, { child, pass });
+		cache->storage_map.insert(RenderingDeviceGraph::FramebufferStorageKey{ key, 0 }, { child, pass });
 	}
 	RenderingDevice::NativeImmutableHold immutable;
 	CHECK(rd.native_immutable_hold_acquire(VectorView<RID>(&texture, 1), immutable) == ERR_UNAVAILABLE);
@@ -3138,7 +3138,7 @@ void TestNativeDisposalAccess::depth_allocation_projection() {
 		auto *cache = rd.framebuffer_owner.get_or_null(framebuffer)->framebuffer_cache;
 		const auto pass = driver.render_pass_create({}, {}, {}, 1, {});
 		const auto child = driver.framebuffer_create(pass, cache->textures, cache->width, cache->height);
-		cache->storage_map.insert(1, { child, pass });
+		cache->storage_map.insert(RenderingDeviceGraph::FramebufferStorageKey{ 1, 0 }, { child, pass });
 	}
 	SUBCASE("unexposed driver allocation stays unknown") {
 		driver.actual_bytes = 0;
@@ -3899,7 +3899,7 @@ void TestNativeDisposalAccess::scene_selected_disposal() {
 	auto *cache = rd.framebuffer_owner.get_or_null(selected)->framebuffer_cache;
 	const auto pass = driver.render_pass_create({}, {}, {}, 1, {});
 	const auto child = driver.framebuffer_create(pass, cache->textures, cache->width, cache->height);
-	cache->storage_map.insert(1, { child, pass });
+	cache->storage_map.insert(RenderingDeviceGraph::FramebufferStorageKey{ 1, 0 }, { child, pass });
 	driver.framebuffer_witness = &sw;
 	REQUIRE(release(rd, fw) == OK);
 	REQUIRE(release(rd, sw) == OK);

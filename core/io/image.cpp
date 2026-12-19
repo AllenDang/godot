@@ -33,6 +33,7 @@
 
 #include "core/config/project_settings.h"
 #include "core/error/error_macros.h"
+#include "core/io/file_access_mmap.h"
 #include "core/io/image_loader.h"
 #include "core/io/resource_loader.h"
 #include "core/math/math_funcs.h"
@@ -2765,6 +2766,15 @@ Image::AlphaMode Image::detect_alpha() const {
 
 Error Image::load(const String &p_path) {
 	String path = ResourceUID::ensure_path(p_path);
+	if (_ktx_mem_loader_func && (path.has_extension("ktx2") || path.has_extension("ktx"))) {
+		FileAccessMMapView view;
+		if (view.open(path) == OK && view.is_valid() && view.size() > 0 && view.size() <= INT32_MAX) {
+			Ref<Image> ktx_img = _ktx_mem_loader_func(view.ptr(), static_cast<int>(view.size()));
+			ERR_FAIL_COND_V(ktx_img.is_null(), ERR_PARSE_ERROR);
+			copy_internals_from(ktx_img);
+			return OK;
+		}
+	}
 #ifdef DEBUG_ENABLED
 	if (path.begins_with("res://") && ResourceLoader::exists(path)) {
 		WARN_PRINT(vformat("Loaded resource as image file, this will not work on export: '%s'. Instead, import the image file as an Image resource and load it normally as a resource.", path));
@@ -2775,6 +2785,15 @@ Error Image::load(const String &p_path) {
 
 Ref<Image> Image::load_from_file(const String &p_path) {
 	String path = ResourceUID::ensure_path(p_path);
+	if (_ktx_mem_loader_func && (path.has_extension("ktx2") || path.has_extension("ktx"))) {
+		FileAccessMMapView view;
+		if (view.open(path) == OK && view.is_valid() && view.size() > 0 && view.size() <= INT32_MAX) {
+			Ref<Image> ktx_img = _ktx_mem_loader_func(view.ptr(), static_cast<int>(view.size()));
+			if (ktx_img.is_valid()) {
+				return ktx_img;
+			}
+		}
+	}
 #ifdef DEBUG_ENABLED
 	if (path.begins_with("res://") && ResourceLoader::exists(path)) {
 		WARN_PRINT(vformat("Loaded resource as image file, this will not work on export: '%s'. Instead, import the image file as an Image resource and load it normally as a resource.", path));
@@ -3938,6 +3957,8 @@ void Image::_bind_methods() {
 	ClassDB::bind_method(D_METHOD("load_png_from_buffer", "buffer"), &Image::load_png_from_buffer);
 	ClassDB::bind_method(D_METHOD("load_jpg_from_buffer", "buffer"), &Image::load_jpg_from_buffer);
 	ClassDB::bind_method(D_METHOD("load_webp_from_buffer", "buffer"), &Image::load_webp_from_buffer);
+	ClassDB::bind_method(D_METHOD("load_jpg_from_buffer_scaled", "buffer", "max_width", "max_height"), &Image::load_jpg_from_buffer_scaled);
+	ClassDB::bind_method(D_METHOD("load_webp_from_buffer_scaled", "buffer", "max_width", "max_height"), &Image::load_webp_from_buffer_scaled);
 	ClassDB::bind_method(D_METHOD("load_tga_from_buffer", "buffer"), &Image::load_tga_from_buffer);
 	ClassDB::bind_method(D_METHOD("load_bmp_from_buffer", "buffer"), &Image::load_bmp_from_buffer);
 	ClassDB::bind_method(D_METHOD("load_ktx_from_buffer", "buffer"), &Image::load_ktx_from_buffer);
@@ -4454,6 +4475,22 @@ Error Image::load_webp_from_buffer(const Vector<uint8_t> &p_array) {
 	return _load_from_buffer(p_array, _webp_mem_loader_func);
 }
 
+Error Image::load_jpg_from_buffer_scaled(const Vector<uint8_t> &p_array, int p_max_width, int p_max_height) {
+	ERR_FAIL_NULL_V_MSG(
+			_jpg_scaled_mem_loader_func,
+			ERR_UNAVAILABLE,
+			"The JPG module isn't enabled. Recompile the Godot editor or export template binary with the `module_jpg_enabled=yes` SCons option.");
+	return _load_from_buffer_scaled(p_array, _jpg_scaled_mem_loader_func, p_max_width, p_max_height);
+}
+
+Error Image::load_webp_from_buffer_scaled(const Vector<uint8_t> &p_array, int p_max_width, int p_max_height) {
+	ERR_FAIL_NULL_V_MSG(
+			_webp_scaled_mem_loader_func,
+			ERR_UNAVAILABLE,
+			"The WebP module isn't enabled. Recompile the Godot editor or export template binary with the `module_webp_enabled=yes` SCons option.");
+	return _load_from_buffer_scaled(p_array, _webp_scaled_mem_loader_func, p_max_width, p_max_height);
+}
+
 Error Image::load_tga_from_buffer(const Vector<uint8_t> &p_array) {
 	ERR_FAIL_NULL_V_MSG(
 			_tga_mem_loader_func,
@@ -4556,6 +4593,20 @@ Error Image::_load_from_buffer(const Vector<uint8_t> &p_array, ImageMemLoadFunc 
 	const uint8_t *r = p_array.ptr();
 
 	Ref<Image> image = p_loader(r, buffer_size);
+	ERR_FAIL_COND_V(image.is_null(), ERR_PARSE_ERROR);
+
+	copy_internals_from(image);
+
+	return OK;
+}
+
+Error Image::_load_from_buffer_scaled(const Vector<uint8_t> &p_array, ReducedImageMemLoadFunc p_loader, int p_max_width, int p_max_height) {
+	int buffer_size = p_array.size();
+
+	ERR_FAIL_COND_V(buffer_size == 0, ERR_INVALID_PARAMETER);
+	ERR_FAIL_NULL_V(p_loader, ERR_INVALID_PARAMETER);
+
+	Ref<Image> image = p_loader(p_array.ptr(), buffer_size, p_max_width, p_max_height);
 	ERR_FAIL_COND_V(image.is_null(), ERR_PARSE_ERROR);
 
 	copy_internals_from(image);

@@ -32,6 +32,7 @@
 
 #include "core/io/resource.h"
 #include "core/templates/local_vector.h"
+#include "scene/resources/animation_acl.h"
 
 #define ANIM_MIN_LENGTH 0.001
 
@@ -144,6 +145,7 @@ private:
 	struct PositionTrack : public Track {
 		LocalVector<TKey<Vector3>> positions;
 		int32_t compressed_track = -1;
+		int32_t acl_track = -1;
 		PositionTrack() { type = TYPE_POSITION_3D; }
 	};
 
@@ -152,6 +154,7 @@ private:
 	struct RotationTrack : public Track {
 		LocalVector<TKey<Quaternion>> rotations;
 		int32_t compressed_track = -1;
+		int32_t acl_track = -1;
 		RotationTrack() { type = TYPE_ROTATION_3D; }
 	};
 
@@ -160,6 +163,7 @@ private:
 	struct ScaleTrack : public Track {
 		LocalVector<TKey<Vector3>> scales;
 		int32_t compressed_track = -1;
+		int32_t acl_track = -1;
 		ScaleTrack() { type = TYPE_SCALE_3D; }
 	};
 
@@ -363,6 +367,9 @@ private:
 		bool enabled = false;
 	} compression;
 
+	Ref<AnimationACLData> acl_data;
+	int _find_acl_key(double p_time, FindMode p_find_mode, bool p_limit, bool p_backward) const;
+
 	Vector3i _compress_key(uint32_t p_track, const AABB &p_bounds, int32_t p_key = -1, float p_time = 0.0);
 	bool _rotation_interpolate_compressed(uint32_t p_compressed_track, double p_time, Quaternion &r_ret) const;
 	bool _pos_scale_interpolate_compressed(uint32_t p_compressed_track, double p_time, Vector3 &r_ret) const;
@@ -397,6 +404,7 @@ protected:
 	void _get_property_list(List<PropertyInfo> *p_list) const;
 
 	virtual void reset_state() override;
+	virtual Ref<Resource> _duplicate(const DuplicateParams &p_params) const override;
 
 	static void _bind_methods();
 
@@ -475,6 +483,112 @@ public:
 	Error try_blend_shape_track_interpolate(int p_track, double p_time, float *r_blend, bool p_backward = false) const;
 	float blend_shape_track_interpolate(int p_track, double p_time, bool p_backward = false) const;
 
+	// Fast internal C++ bulk key writers for sorted chronological tracks (zero binary search / per-key signal).
+	void position_track_set_keys_bulk(int p_track, const double *p_times, const Vector3 *p_values, int p_count) {
+		ERR_FAIL_INDEX(p_track, static_cast<int>(tracks.size()));
+		ERR_FAIL_COND(tracks[p_track]->type != TYPE_POSITION_3D || p_count < 0);
+		PositionTrack *tt = static_cast<PositionTrack *>(tracks[p_track]);
+		ERR_FAIL_COND(tt->compressed_track >= 0 || tt->acl_track >= 0);
+		tt->positions.resize(uint32_t(p_count));
+		TKey<Vector3> *dst = tt->positions.ptr();
+		for (int i = 0; i < p_count; i++) {
+			dst[i].time = float(p_times[i]);
+			dst[i].transition = 1.0f;
+			dst[i].value = p_values[i];
+		}
+	}
+	void rotation_track_set_keys_bulk(int p_track, const double *p_times, const Quaternion *p_values, int p_count) {
+		ERR_FAIL_INDEX(p_track, static_cast<int>(tracks.size()));
+		ERR_FAIL_COND(tracks[p_track]->type != TYPE_ROTATION_3D || p_count < 0);
+		RotationTrack *rt = static_cast<RotationTrack *>(tracks[p_track]);
+		ERR_FAIL_COND(rt->compressed_track >= 0 || rt->acl_track >= 0);
+		rt->rotations.resize(uint32_t(p_count));
+		TKey<Quaternion> *dst = rt->rotations.ptr();
+		for (int i = 0; i < p_count; i++) {
+			dst[i].time = float(p_times[i]);
+			dst[i].transition = 1.0f;
+			dst[i].value = p_values[i];
+		}
+	}
+	void scale_track_set_keys_bulk(int p_track, const double *p_times, const Vector3 *p_values, int p_count) {
+		ERR_FAIL_INDEX(p_track, static_cast<int>(tracks.size()));
+		ERR_FAIL_COND(tracks[p_track]->type != TYPE_SCALE_3D || p_count < 0);
+		ScaleTrack *st = static_cast<ScaleTrack *>(tracks[p_track]);
+		ERR_FAIL_COND(st->compressed_track >= 0 || st->acl_track >= 0);
+		st->scales.resize(uint32_t(p_count));
+		TKey<Vector3> *dst = st->scales.ptr();
+		for (int i = 0; i < p_count; i++) {
+			dst[i].time = float(p_times[i]);
+			dst[i].transition = 1.0f;
+			dst[i].value = p_values[i];
+		}
+	}
+	void blend_shape_track_set_keys_bulk(int p_track, const double *p_times, const float *p_values, int p_count) {
+		ERR_FAIL_INDEX(p_track, static_cast<int>(tracks.size()));
+		ERR_FAIL_COND(tracks[p_track]->type != TYPE_BLEND_SHAPE || p_count < 0);
+		BlendShapeTrack *bt = static_cast<BlendShapeTrack *>(tracks[p_track]);
+		ERR_FAIL_COND(bt->compressed_track >= 0);
+		bt->blend_shapes.resize(uint32_t(p_count));
+		TKey<float> *dst = bt->blend_shapes.ptr();
+		for (int i = 0; i < p_count; i++) {
+			dst[i].time = float(p_times[i]);
+			dst[i].transition = 1.0f;
+			dst[i].value = p_values[i];
+		}
+	}
+	void position_track_set_keys_bulk_f32(int p_track, const float *p_times, float p_time_offset, const Vector3 *p_values, int p_count) {
+		ERR_FAIL_INDEX(p_track, static_cast<int>(tracks.size()));
+		ERR_FAIL_COND(tracks[p_track]->type != TYPE_POSITION_3D || p_count < 0);
+		PositionTrack *tt = static_cast<PositionTrack *>(tracks[p_track]);
+		ERR_FAIL_COND(tt->compressed_track >= 0 || tt->acl_track >= 0);
+		tt->positions.resize(uint32_t(p_count));
+		TKey<Vector3> *dst = tt->positions.ptr();
+		for (int i = 0; i < p_count; i++) {
+			dst[i].time = double(p_times[i] - p_time_offset);
+			dst[i].transition = 1.0f;
+			dst[i].value = p_values[i];
+		}
+	}
+	void rotation_track_set_keys_bulk_f32(int p_track, const float *p_times, float p_time_offset, const Quaternion *p_values, int p_count) {
+		ERR_FAIL_INDEX(p_track, static_cast<int>(tracks.size()));
+		ERR_FAIL_COND(tracks[p_track]->type != TYPE_ROTATION_3D || p_count < 0);
+		RotationTrack *rt = static_cast<RotationTrack *>(tracks[p_track]);
+		ERR_FAIL_COND(rt->compressed_track >= 0 || rt->acl_track >= 0);
+		rt->rotations.resize(uint32_t(p_count));
+		TKey<Quaternion> *dst = rt->rotations.ptr();
+		for (int i = 0; i < p_count; i++) {
+			dst[i].time = double(p_times[i] - p_time_offset);
+			dst[i].transition = 1.0f;
+			dst[i].value = p_values[i];
+		}
+	}
+	void scale_track_set_keys_bulk_f32(int p_track, const float *p_times, float p_time_offset, const Vector3 *p_values, int p_count) {
+		ERR_FAIL_INDEX(p_track, static_cast<int>(tracks.size()));
+		ERR_FAIL_COND(tracks[p_track]->type != TYPE_SCALE_3D || p_count < 0);
+		ScaleTrack *st = static_cast<ScaleTrack *>(tracks[p_track]);
+		ERR_FAIL_COND(st->compressed_track >= 0 || st->acl_track >= 0);
+		st->scales.resize(uint32_t(p_count));
+		TKey<Vector3> *dst = st->scales.ptr();
+		for (int i = 0; i < p_count; i++) {
+			dst[i].time = double(p_times[i] - p_time_offset);
+			dst[i].transition = 1.0f;
+			dst[i].value = p_values[i];
+		}
+	}
+	void blend_shape_track_set_keys_bulk_f32(int p_track, const float *p_times, float p_time_offset, const float *p_values, int p_count) {
+		ERR_FAIL_INDEX(p_track, static_cast<int>(tracks.size()));
+		ERR_FAIL_COND(tracks[p_track]->type != TYPE_BLEND_SHAPE || p_count < 0);
+		BlendShapeTrack *bt = static_cast<BlendShapeTrack *>(tracks[p_track]);
+		ERR_FAIL_COND(bt->compressed_track >= 0);
+		bt->blend_shapes.resize(uint32_t(p_count));
+		TKey<float> *dst = bt->blend_shapes.ptr();
+		for (int i = 0; i < p_count; i++) {
+			dst[i].time = double(p_times[i] - p_time_offset);
+			dst[i].transition = 1.0f;
+			dst[i].value = p_values[i];
+		}
+	}
+
 	void track_set_interpolation_type(int p_track, InterpolationType p_interp);
 	InterpolationType track_get_interpolation_type(int p_track) const;
 
@@ -547,6 +661,11 @@ public:
 
 	void optimize(real_t p_allowed_velocity_err = 0.01, real_t p_allowed_angular_err = 0.01, int p_precision = 3);
 	void compress(uint32_t p_page_size = 8192, uint32_t p_fps = 120, float p_split_tolerance = 4.0); // 4.0 seems to be the split tolerance sweet spot from many tests.
+
+	void set_acl_data(const Ref<AnimationACLData> &p_data) { acl_data = p_data; }
+	Ref<AnimationACLData> get_acl_data() const { return acl_data; }
+	int add_acl_track(TrackType p_type, int32_t p_acl_track);
+	bool track_is_acl_compressed(int p_track) const;
 
 #ifdef TOOLS_ENABLED
 	const HashSet<StringName> &editor_get_folded_groups() const { return folded_groups; }

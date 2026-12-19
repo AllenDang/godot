@@ -119,7 +119,7 @@ public:
 		device.render_thread_id = Thread::get_caller_id();
 		device.is_main_instance = p_server_draw;
 		device.frames.resize(2);
-		device.draw_graph.initialize(&driver, [](RenderingDeviceDriver *, VectorView<RenderingDeviceDriver::AttachmentLoadOp>, VectorView<RenderingDeviceDriver::AttachmentStoreOp>, void *) { return RenderingDeviceDriver::RenderPassID(); }, 2, RenderingDeviceDriver::CommandQueueFamilyID(1), 0);
+		device.draw_graph.initialize(&driver, [](RenderingDeviceDriver *, VectorView<RenderingDeviceDriver::AttachmentLoadOp>, VectorView<RenderingDeviceDriver::AttachmentStoreOp>, VectorView<RenderingDeviceDriver::AttachmentLoadOp>, VectorView<RenderingDeviceDriver::AttachmentStoreOp>, void *) { return RenderingDeviceDriver::RenderPassID(); }, 2, RenderingDeviceDriver::CommandQueueFamilyID(1), 0);
 		for (uint32_t i = 0; i < 2; ++i) {
 			auto &frame = device.frames[i];
 			frame.fence_signaled = frame.primary_command_buffer_begun = true;
@@ -260,7 +260,7 @@ public:
 		device.driver = &driver;
 		device.render_thread_id = Thread::get_caller_id();
 		device.frames.resize(2);
-		device.draw_graph.initialize(&driver, [](RenderingDeviceDriver *, VectorView<RenderingDeviceDriver::AttachmentLoadOp>, VectorView<RenderingDeviceDriver::AttachmentStoreOp>, void *) { return RenderingDeviceDriver::RenderPassID(); }, 2, RenderingDeviceDriver::CommandQueueFamilyID(1), 0);
+		device.draw_graph.initialize(&driver, [](RenderingDeviceDriver *, VectorView<RenderingDeviceDriver::AttachmentLoadOp>, VectorView<RenderingDeviceDriver::AttachmentStoreOp>, VectorView<RenderingDeviceDriver::AttachmentLoadOp>, VectorView<RenderingDeviceDriver::AttachmentStoreOp>, void *) { return RenderingDeviceDriver::RenderPassID(); }, 2, RenderingDeviceDriver::CommandQueueFamilyID(1), 0);
 		device.frames[0].command_buffer = RenderingDeviceDriver::CommandBufferID(31);
 		device.frames[1].command_buffer = RenderingDeviceDriver::CommandBufferID(32);
 		device.frames[1].fence = RenderingDeviceDriver::FenceID(41);
@@ -396,7 +396,7 @@ public:
 		device.main_queue = RenderingDeviceDriver::CommandQueueID(1);
 		device.present_queue = device.main_queue;
 		device.frames.resize(2);
-		device.draw_graph.initialize(&driver, [](RenderingDeviceDriver *, VectorView<RenderingDeviceDriver::AttachmentLoadOp>, VectorView<RenderingDeviceDriver::AttachmentStoreOp>, void *) { return RenderingDeviceDriver::RenderPassID(); }, 2, RenderingDeviceDriver::CommandQueueFamilyID(1), 0);
+		device.draw_graph.initialize(&driver, [](RenderingDeviceDriver *, VectorView<RenderingDeviceDriver::AttachmentLoadOp>, VectorView<RenderingDeviceDriver::AttachmentStoreOp>, VectorView<RenderingDeviceDriver::AttachmentLoadOp>, VectorView<RenderingDeviceDriver::AttachmentStoreOp>, void *) { return RenderingDeviceDriver::RenderPassID(); }, 2, RenderingDeviceDriver::CommandQueueFamilyID(1), 0);
 		for (uint32_t i = 0; i < 2; ++i) {
 			auto &f = device.frames[i];
 			f.command_pool = RenderingDeviceDriver::CommandPoolID(21 + i);
@@ -644,7 +644,7 @@ public:
 		device.main_queue = RenderingDeviceDriver::CommandQueueID(1);
 		device.present_queue = device.main_queue;
 		device.frames.resize(2);
-		device.draw_graph.initialize(&driver, [](RenderingDeviceDriver *, VectorView<RenderingDeviceDriver::AttachmentLoadOp>, VectorView<RenderingDeviceDriver::AttachmentStoreOp>, void *) { return RenderingDeviceDriver::RenderPassID(); }, 2, RenderingDeviceDriver::CommandQueueFamilyID(1), 0);
+		device.draw_graph.initialize(&driver, [](RenderingDeviceDriver *, VectorView<RenderingDeviceDriver::AttachmentLoadOp>, VectorView<RenderingDeviceDriver::AttachmentStoreOp>, VectorView<RenderingDeviceDriver::AttachmentLoadOp>, VectorView<RenderingDeviceDriver::AttachmentStoreOp>, void *) { return RenderingDeviceDriver::RenderPassID(); }, 2, RenderingDeviceDriver::CommandQueueFamilyID(1), 0);
 		for (uint32_t i = 0; i < 2; ++i) {
 			auto &f = device.frames[i];
 			f.command_pool = RenderingDeviceDriver::CommandPoolID(21 + i);
@@ -952,7 +952,7 @@ public:
 		device.main_queue = RenderingDeviceDriver::CommandQueueID(1);
 		device.present_queue = device.main_queue;
 		device.frames.resize(2);
-		device.draw_graph.initialize(&driver, [](RenderingDeviceDriver *, VectorView<RenderingDeviceDriver::AttachmentLoadOp>, VectorView<RenderingDeviceDriver::AttachmentStoreOp>, void *) { return RenderingDeviceDriver::RenderPassID(); }, 2, RenderingDeviceDriver::CommandQueueFamilyID(1), 0);
+		device.draw_graph.initialize(&driver, [](RenderingDeviceDriver *, VectorView<RenderingDeviceDriver::AttachmentLoadOp>, VectorView<RenderingDeviceDriver::AttachmentStoreOp>, VectorView<RenderingDeviceDriver::AttachmentLoadOp>, VectorView<RenderingDeviceDriver::AttachmentStoreOp>, void *) { return RenderingDeviceDriver::RenderPassID(); }, 2, RenderingDeviceDriver::CommandQueueFamilyID(1), 0);
 		for (uint32_t i = 0; i < 2; ++i) {
 			auto &f = device.frames[i];
 			f.command_pool = RenderingDeviceDriver::CommandPoolID(21 + i);
@@ -1270,7 +1270,7 @@ public:
 		device.driver = &driver;
 		device.render_thread_id = Thread::get_caller_id();
 		device.is_main_instance = true;
-		device.draw_graph.initialize(&driver, [](RenderingDeviceDriver *, VectorView<RenderingDeviceDriver::AttachmentLoadOp>, VectorView<RenderingDeviceDriver::AttachmentStoreOp>, void *) { return RenderingDeviceDriver::RenderPassID(); }, 1, RenderingDeviceDriver::CommandQueueFamilyID(1), 0);
+		device.draw_graph.initialize(&driver, [](RenderingDeviceDriver *, VectorView<RenderingDeviceDriver::AttachmentLoadOp>, VectorView<RenderingDeviceDriver::AttachmentStoreOp>, VectorView<RenderingDeviceDriver::AttachmentLoadOp>, VectorView<RenderingDeviceDriver::AttachmentStoreOp>, void *) { return RenderingDeviceDriver::RenderPassID(); }, 1, RenderingDeviceDriver::CommandQueueFamilyID(1), 0);
 		device.draw_graph.begin(true);
 		device.draw_list.active = true;
 		device.production_output_list_head_owner = reinterpret_cast<::RendererRD::ExternalOutputOwner *>(uintptr_t(0x1));
@@ -1608,7 +1608,7 @@ public:
 		device.frames[0].command_buffer = RenderingDeviceDriver::CommandBufferID(31);
 		device.frames[0].command_pool = RenderingDeviceDriver::CommandPoolID(21);
 		device.frames[0].qualification_epoch = 1;
-		device.draw_graph.initialize(&driver, [](RenderingDeviceDriver *, VectorView<RenderingDeviceDriver::AttachmentLoadOp>, VectorView<RenderingDeviceDriver::AttachmentStoreOp>, void *) { return RenderingDeviceDriver::RenderPassID(); }, 1, RenderingDeviceDriver::CommandQueueFamilyID(1), 0);
+		device.draw_graph.initialize(&driver, [](RenderingDeviceDriver *, VectorView<RenderingDeviceDriver::AttachmentLoadOp>, VectorView<RenderingDeviceDriver::AttachmentStoreOp>, VectorView<RenderingDeviceDriver::AttachmentLoadOp>, VectorView<RenderingDeviceDriver::AttachmentStoreOp>, void *) { return RenderingDeviceDriver::RenderPassID(); }, 1, RenderingDeviceDriver::CommandQueueFamilyID(1), 0);
 		device.qualification_frame_advance_pending = true;
 
 		RenderingDevice *prev_rd = RenderingDevice::singleton;
@@ -1686,7 +1686,7 @@ public:
 			device.frames[i].primary_command_buffer_begun = false;
 			device.frames[i].qualification_epoch = 1 + i;
 		}
-		device.draw_graph.initialize(&driver, [](RenderingDeviceDriver *, VectorView<RenderingDeviceDriver::AttachmentLoadOp>, VectorView<RenderingDeviceDriver::AttachmentStoreOp>, void *) { return RenderingDeviceDriver::RenderPassID(); }, 2, RenderingDeviceDriver::CommandQueueFamilyID(1), 0);
+		device.draw_graph.initialize(&driver, [](RenderingDeviceDriver *, VectorView<RenderingDeviceDriver::AttachmentLoadOp>, VectorView<RenderingDeviceDriver::AttachmentStoreOp>, VectorView<RenderingDeviceDriver::AttachmentLoadOp>, VectorView<RenderingDeviceDriver::AttachmentStoreOp>, void *) { return RenderingDeviceDriver::RenderPassID(); }, 2, RenderingDeviceDriver::CommandQueueFamilyID(1), 0);
 
 		// 1. Transient qualification_graph_closed must NOT claim a fatal fence failure,
 		//    and _uniform_set_create_qualification for a managed caller must propagate
@@ -1800,7 +1800,7 @@ public:
 			device.frames[i].fence_signaled = false;
 			device.frames[i].primary_command_buffer_begun = false;
 		}
-		device.draw_graph.initialize(&driver, [](RenderingDeviceDriver *, VectorView<RenderingDeviceDriver::AttachmentLoadOp>, VectorView<RenderingDeviceDriver::AttachmentStoreOp>, void *) { return RenderingDeviceDriver::RenderPassID(); }, 2, RenderingDeviceDriver::CommandQueueFamilyID(1), 0);
+		device.draw_graph.initialize(&driver, [](RenderingDeviceDriver *, VectorView<RenderingDeviceDriver::AttachmentLoadOp>, VectorView<RenderingDeviceDriver::AttachmentStoreOp>, VectorView<RenderingDeviceDriver::AttachmentLoadOp>, VectorView<RenderingDeviceDriver::AttachmentStoreOp>, void *) { return RenderingDeviceDriver::RenderPassID(); }, 2, RenderingDeviceDriver::CommandQueueFamilyID(1), 0);
 
 		auto query_from_other_thread = [&device]() -> bool {
 			struct Probe {
@@ -1964,7 +1964,7 @@ public:
 		auto &frame = device.frames[0];
 		frame.fence_signaled = false;
 		frame.command_buffer = RenderingDeviceDriver::CommandBufferID(11);
-		device.draw_graph.initialize(device.driver, [](RenderingDeviceDriver *, VectorView<RenderingDeviceDriver::AttachmentLoadOp>, VectorView<RenderingDeviceDriver::AttachmentStoreOp>, void *) { return RenderingDeviceDriver::RenderPassID(); }, 1, RenderingDeviceDriver::CommandQueueFamilyID(1), 0);
+		device.draw_graph.initialize(device.driver, [](RenderingDeviceDriver *, VectorView<RenderingDeviceDriver::AttachmentLoadOp>, VectorView<RenderingDeviceDriver::AttachmentStoreOp>, VectorView<RenderingDeviceDriver::AttachmentLoadOp>, VectorView<RenderingDeviceDriver::AttachmentStoreOp>, void *) { return RenderingDeviceDriver::RenderPassID(); }, 1, RenderingDeviceDriver::CommandQueueFamilyID(1), 0);
 		device.draw_graph.begin(primary_began);
 		auto result = frame.download_buffer_get_data_requests[0].result;
 		frame.download_buffer_get_data_requests[0].size = size;
@@ -2049,7 +2049,7 @@ public:
 		frame.command_buffer_pool.pool = frame.command_pool;
 		frame.semaphore = driver.semaphore_create();
 		frame.fence = driver.fence_create();
-		device.draw_graph.initialize(&driver, [](RenderingDeviceDriver *, VectorView<RenderingDeviceDriver::AttachmentLoadOp>, VectorView<RenderingDeviceDriver::AttachmentStoreOp>, void *) { return RenderingDeviceDriver::RenderPassID(); }, 1, device.main_queue_family, 0);
+		device.draw_graph.initialize(&driver, [](RenderingDeviceDriver *, VectorView<RenderingDeviceDriver::AttachmentLoadOp>, VectorView<RenderingDeviceDriver::AttachmentStoreOp>, VectorView<RenderingDeviceDriver::AttachmentLoadOp>, VectorView<RenderingDeviceDriver::AttachmentStoreOp>, void *) { return RenderingDeviceDriver::RenderPassID(); }, 1, device.main_queue_family, 0);
 		device.texture_download_region_size_px = 4;
 		device.download_staging_buffers.block_size = 32;
 		device.download_staging_buffers.max_size = 32;

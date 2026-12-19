@@ -785,8 +785,6 @@ void GDExtension::_register_extension_class_internal(GDExtensionClassLibraryPtr 
 	}
 #endif
 
-	extension->gdextension.create_gdtype();
-
 	ClassDB::register_extension_class(&extension->gdextension);
 
 	if (p_extension_funcs->icon_path != nullptr) {
@@ -828,6 +826,8 @@ void GDExtension::_register_extension_class_method(GDExtensionClassLibraryPtr p_
 	StringName method_name = *reinterpret_cast<const StringName *>(p_method_info->name);
 	ERR_FAIL_COND_MSG(!self->extension_classes.has(class_name), vformat("Attempt to register extension method '%s' for unexisting class '%s'.", String(method_name), class_name));
 
+	bool is_from_old_extension = false;
+
 #ifdef TOOLS_ENABLED
 	Extension *extension = &self->extension_classes[class_name];
 	GDExtensionMethodBind *method = nullptr;
@@ -844,8 +844,6 @@ void GDExtension::_register_extension_class_method(GDExtensionClassLibraryPtr p_
 		// mark as invalid and create a new one.
 		if (!method->is_reloading || !method->try_update(p_method_info, method_reference)) {
 			method->valid = false;
-			self->invalid_methods.push_back(method);
-
 			method = nullptr;
 		}
 	}
@@ -856,13 +854,14 @@ void GDExtension::_register_extension_class_method(GDExtensionClassLibraryPtr p_
 		extension->methods[method_name] = method;
 	} else {
 		method->is_reloading = false;
+		is_from_old_extension = true;
 	}
 #else
 	GDExtensionMethodBind *method = memnew(GDExtensionMethodBind(p_method_info, std::move(method_reference)));
 	method->set_instance_class(class_name);
 #endif
 
-	ClassDB::bind_method_custom(class_name, method);
+	ClassDB::bind_method_custom(class_name, method, !is_from_old_extension);
 }
 
 void GDExtension::_register_extension_class_virtual_method(GDExtensionClassLibraryPtr p_library, GDExtensionConstStringNamePtr p_class_name, const GDExtensionClassVirtualMethodInfo *p_method_info) {
@@ -995,11 +994,7 @@ void GDExtension::_unregister_extension_class(GDExtensionClassLibraryPtr p_libra
 #endif
 	ERR_FAIL_COND_MSG(ext->gdextension.children.size(), vformat("Attempt to unregister class '%s' while other extension classes inherit from it.", class_name));
 
-#ifdef TOOLS_ENABLED
-	ClassDB::unregister_extension_class(class_name, !ext->is_reloading && !self->scene_ready_aborting);
-#else
 	ClassDB::unregister_extension_class(class_name);
-#endif
 
 	if (ext->gdextension.parent != nullptr) {
 		ext->gdextension.parent->children.erase(&ext->gdextension);
@@ -1337,11 +1332,10 @@ Error GDExtension::abort_scene_ready_load(Error original_error) {
 		// Every new class must have returned its real binding deinitializer.
 		// Old unregistered reload shells have no gdtype and must not be cleared
 		// again, reconstructed, notified, or passed to a closed generation.
-		require_close_success(entry.value.gdextension.gdtype ? ERR_BUSY : OK, CloseRoute::INIT_ABORT);
+		require_close_success((entry.value.gdextension.gdtype || ClassDB::class_exists(entry.key)) ? ERR_BUSY : OK, CloseRoute::INIT_ABORT);
 		for (KeyValue<StringName, GDExtensionMethodBind *> &method : entry.value.methods) {
 			method.value->valid = false;
 			method.value->is_reloading = false;
-			if (invalid_methods.find(method.value) == -1) { invalid_methods.push_back(method.value); }
 		}
 		entry.value.methods.clear();
 		entry.value.instance_state.clear(); // Variant destruction stays before close and under original guards.
@@ -1377,12 +1371,6 @@ GDExtension::~GDExtension() {
 	GDExtensionDeviceExit::Registry::get_singleton().detach(library_exit_ref);
 	library_exit_ref.reset();
 	GDExtensionDeviceExit::Registry::get_singleton().forget_binding_owner(this);
-#ifdef TOOLS_ENABLED
-	// If we have any invalid method binds still laying around, we can finally free them!
-	for (GDExtensionMethodBind *E : invalid_methods) {
-		memdelete(E);
-	}
-#endif
 }
 
 Error GDExtension::initialize_gdextensions(uint64_t &r_cycle) {
@@ -1522,7 +1510,7 @@ void GDExtension::_clear_extension(Extension *p_extension) {
 		if (obj->_get_extension() == &p_extension->gdextension) { obj->clear_internal_extension(); }
 	}
 
-	if (p_extension->gdextension.gdtype) { p_extension->gdextension.destroy_gdtype(); }
+	p_extension->gdextension.gdtype = nullptr;
 }
 
 void GDExtension::track_instance_binding(Object *p_object) {
@@ -1563,7 +1551,6 @@ void GDExtension::finish_reload() {
 		for (KeyValue<StringName, GDExtensionMethodBind *> &M : E.value.methods) {
 			if (M.value->is_reloading) {
 				M.value->valid = false;
-				invalid_methods.push_back(M.value);
 
 				M.value->is_reloading = false;
 				methods_to_remove.push_back(M.key);

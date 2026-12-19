@@ -51,6 +51,10 @@ Error ImageLoaderTGA::decode_tga_rle(const uint8_t *p_compressed_buffer, size_t 
 	size_t count = 0;
 
 	while (output_pos < p_output_size) {
+		// A run truncated right at a packet header must not read past the input.
+		if (compressed_pos >= p_input_size) {
+			return ERR_PARSE_ERROR;
+		}
 		c = p_compressed_buffer[compressed_pos];
 		compressed_pos += 1;
 		count = (c & 0x7f) + 1;
@@ -128,7 +132,9 @@ Error ImageLoaderTGA::convert_to_image(Ref<Image> p_image, const uint8_t *p_buff
 	}
 
 	Vector<uint8_t> image_data;
-	image_data.resize(width * height * sizeof(uint32_t));
+	// Dimensions are 16-bit and bounded by load_image(), so this cannot overflow.
+	Error resize_err = image_data.resize((size_t)width * (size_t)height * sizeof(uint32_t));
+	ERR_FAIL_COND_V(resize_err != OK, resize_err);
 	uint8_t *image_data_w = image_data.ptrw();
 
 	size_t i = 0;
@@ -165,6 +171,10 @@ Error ImageLoaderTGA::convert_to_image(Ref<Image> p_image, const uint8_t *p_buff
 					uint8_t a = 0xff;
 
 					if (p_header.color_map_depth == 24) {
+						// An index past the stored color map would read past it.
+						if (index >= p_header.color_map_length) {
+							return ERR_PARSE_ERROR;
+						}
 						// Due to low-high byte order, the color table must be
 						// read in the same order as image data (little endian)
 						r = (p_palette[(index * 3) + 2]);
@@ -300,7 +310,8 @@ Error ImageLoaderTGA::load_image(Ref<Image> p_image, Ref<FileAccess> f, BitField
 		err = FAILED; // TGA data appears to be truncated (fewer bytes than expected).
 	}
 
-	if (tga_header.image_width <= 0 || tga_header.image_height <= 0) {
+	// Both extents are uint16, so they cannot reach the Image::MAX_* ceilings.
+	if (tga_header.image_width == 0 || tga_header.image_height == 0) {
 		err = FAILED;
 	}
 
@@ -319,27 +330,33 @@ Error ImageLoaderTGA::load_image(Ref<Image> p_image, Ref<FileAccess> f, BitField
 				uint8_t *palette_w = palette.ptrw();
 				f->get_buffer(&palette_w[0], color_map_size);
 			} else {
-				return OK;
+				return err;
 			}
 		}
 
+		// Only the bytes after the header, ID and color map hold pixel data.
+		// Bound every read by that count so a truncated file fails cleanly
+		// instead of decoding the uninitialized tail of src_image.
+		const uint64_t pixel_data_len = src_image_len - f->get_position();
 		uint8_t *src_image_w = src_image.ptrw();
-		f->get_buffer(&src_image_w[0], src_image_len - f->get_position());
+		f->get_buffer(&src_image_w[0], pixel_data_len);
 
 		const uint8_t *src_image_r = src_image.ptr();
 
 		const size_t pixel_size = tga_header.pixel_depth >> 3;
-		size_t buffer_size = (tga_header.image_width * tga_header.image_height) * pixel_size;
+		// Dimensions are 16-bit and bounded above, so this cannot overflow.
+		size_t buffer_size = ((size_t)tga_header.image_width * (size_t)tga_header.image_height) * pixel_size;
 
 		Vector<uint8_t> uncompressed_buffer;
-		uncompressed_buffer.resize(buffer_size);
+		err = uncompressed_buffer.resize(buffer_size);
+		ERR_FAIL_COND_V(err != OK, err);
 		uint8_t *uncompressed_buffer_w = uncompressed_buffer.ptrw();
 		const uint8_t *uncompressed_buffer_r;
 
 		const uint8_t *buffer = nullptr;
 
 		if (is_encoded) {
-			err = decode_tga_rle(src_image_r, pixel_size, uncompressed_buffer_w, buffer_size, src_image_len);
+			err = decode_tga_rle(src_image_r, pixel_size, uncompressed_buffer_w, buffer_size, pixel_data_len);
 
 			if (err == OK) {
 				uncompressed_buffer_r = uncompressed_buffer.ptr();
@@ -347,7 +364,7 @@ Error ImageLoaderTGA::load_image(Ref<Image> p_image, Ref<FileAccess> f, BitField
 			}
 		} else {
 			buffer = src_image_r;
-			buffer_size = src_image_len;
+			buffer_size = pixel_data_len;
 		};
 
 		if (err == OK) {

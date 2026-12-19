@@ -50,26 +50,128 @@ float height_fog_log_tau(HeightFogData fog, vec3 origin, vec3 ray, float distanc
 	return log_tau;
 }
 
+// Direct optical-depth evaluation avoiding log/exp roundtrips in the normal FP32 range.
+// Falls back to log-domain evaluation for infinite rays or extreme exponents.
+bool height_fog_eval_tau(HeightFogData fog, vec3 origin, vec3 ray, float distance_to_surface, bool infinite_ray, out float out_tau, out float out_log_tau) {
+	float beta = fog.density.x;
+	float falloff = fog.density.y;
+	float start = fog.density.w;
+	if (beta <= 0.0 || (!infinite_ray && distance_to_surface <= start)) {
+		out_tau = 0.0;
+		out_log_tau = -1e30;
+		return true;
+	}
+	if (!infinite_ray) {
+		float remaining = distance_to_surface - start;
+		if (falloff <= 0.0) {
+			float tau = beta * remaining;
+			if (tau < 1e20) {
+				out_tau = tau;
+				out_log_tau = 0.0;
+				return true;
+			}
+		} else {
+			float start_height = origin.y + ray.y * start;
+			float end_height = origin.y + ray.y * distance_to_surface;
+			float dense_height = min(start_height, end_height);
+			float neg_exp = -falloff * (dense_height - fog.density.z);
+			if (abs(neg_exp) <= 40.0) {
+				float x = falloff * abs(ray.y) * remaining;
+				float phi;
+				if (x < 0.001) {
+					phi = 1.0 - x * (0.5 - x * (1.0 / 6.0 - x * (1.0 / 24.0)));
+				} else if (x > 50.0) {
+					phi = 1.0 / x;
+				} else {
+					phi = (1.0 - exp2(-x * 1.44269504089)) / x;
+				}
+				float tau = beta * exp2(neg_exp * 1.44269504089) * remaining * phi;
+				if (tau < 1e20) {
+					out_tau = tau;
+					out_log_tau = 0.0;
+					return true;
+				}
+			}
+		}
+	}
+	out_log_tau = height_fog_log_tau(fog, origin, ray, distance_to_surface, infinite_ray);
+	out_tau = exp(clamp(out_log_tau, -80.0, 69.0));
+	return false;
+}
+
+// Integrates height fog scattering from pre-evaluated optical depth and transmittance.
+vec4 height_fog_integrate_from_tau(HeightFogData fog, vec3 ray, float distance_to_surface, bool infinite_ray, vec3 capture_color, bool capture_ready, float tau, float log_tau, bool direct_tau, float raw_transmittance, float transmittance) {
+	float strength = capture_ready ? fog.source.w : 0.0;
+	vec3 source = mix(fog.source.rgb, capture_color, strength);
+	vec3 scattering = source * (1.0 - transmittance);
+	float directional_opacity = 0.0;
+	bool has_dir0 = any(greaterThan(fog.color0.rgb, vec3(0.0)));
+	bool has_dir1 = any(greaterThan(fog.color1.rgb, vec3(0.0)));
+	if ((has_dir0 || has_dir1) && strength < 1.0) {
+		if (infinite_ray) {
+			directional_opacity = (1.0 - raw_transmittance) * (1.0 - strength);
+		} else {
+			float remaining = max(distance_to_surface - fog.density.w, 0.0);
+			if (remaining > 0.0) {
+				if (fog.control.y == 0.0) {
+					directional_opacity = (1.0 - raw_transmittance) * (1.0 - strength);
+				} else {
+					float directional_fraction = max(1.0 - fog.control.y / remaining, 0.0);
+					if (directional_fraction > 0.0) {
+						float directional_tau = (direct_tau || log_tau < 69.0) ? (tau * directional_fraction) : exp(clamp(log_tau + log(directional_fraction), -80.0, 69.0));
+						directional_opacity = (1.0 - exp2(-directional_tau * 1.44269504089)) * (1.0 - strength);
+					}
+				}
+			}
+		}
+	}
+	if (directional_opacity > 0.0) {
+		vec3 directional = vec3(0.0);
+		if (has_dir0) {
+			float d0 = dot(ray, fog.direction0.xyz);
+			if (d0 > 0.0) {
+				directional += fog.color0.rgb * pow(d0, fog.control.z);
+			} else if (fog.control.z <= 0.0) {
+				directional += fog.color0.rgb;
+			}
+		}
+		if (has_dir1) {
+			float d1 = dot(ray, fog.direction1.xyz);
+			if (d1 > 0.0) {
+				directional += fog.color1.rgb * pow(d1, fog.control.z);
+			} else if (fog.control.z <= 0.0) {
+				directional += fog.color1.rgb;
+			}
+		}
+		scattering += directional * directional_opacity * (1.0 / (4.0 * 3.141592653589793));
+	}
+	return vec4(scattering, transmittance);
+}
+
 // Returns accumulated in-scattering L and transmittance T. Optional capture
 // scattering is disabled by the caller for every reflection capture view.
 vec4 height_fog_integrate(HeightFogData fog, vec3 origin, vec3 ray, float distance_to_surface, bool infinite_ray, vec3 capture_color, bool capture_ready) {
 	if (fog.control.w == 0.0 || fog.control.x == 0.0) {
 		return vec4(0.0, 0.0, 0.0, 1.0);
 	}
-	float log_tau = height_fog_log_tau(fog, origin, ray, distance_to_surface, infinite_ray);
-	float tau = exp(clamp(log_tau, -80.0, 69.0));
-	float transmittance = max(exp(-tau), 1.0 - fog.control.x);
-	float strength = capture_ready ? fog.source.w : 0.0;
-	vec3 source = mix(fog.source.rgb, capture_color, strength);
-	vec3 scattering = source * (1.0 - transmittance);
-	float remaining = max(distance_to_surface - fog.density.w, 0.0);
-	float directional_fraction = remaining > 0.0 ? max(1.0 - fog.control.y / remaining, 0.0) : 0.0;
-	float directional_tau = infinite_ray ? tau : (directional_fraction > 0.0 ? exp(clamp(log_tau + log(directional_fraction), -80.0, 69.0)) : 0.0);
-	float directional_opacity = (1.0 - exp(-directional_tau)) * (1.0 - strength);
-	vec3 directional = fog.color0.rgb * pow(max(dot(ray, fog.direction0.xyz), 0.0), fog.control.z);
-	directional += fog.color1.rgb * pow(max(dot(ray, fog.direction1.xyz), 0.0), fog.control.z);
-	scattering += directional * directional_opacity * (1.0 / (4.0 * 3.141592653589793));
-	return vec4(scattering, transmittance);
+	float tau;
+	float log_tau;
+	bool direct_tau = height_fog_eval_tau(fog, origin, ray, distance_to_surface, infinite_ray, tau, log_tau);
+	float raw_transmittance = exp2(-tau * 1.44269504089);
+	float transmittance = max(raw_transmittance, 1.0 - fog.control.x);
+	return height_fog_integrate_from_tau(fog, ray, distance_to_surface, infinite_ray, capture_color, capture_ready, tau, log_tau, direct_tau, raw_transmittance, transmittance);
+}
+
+// Transmittance-only fast path for G-buffer emission attenuation (identical to height_fog_integrate().a
+// without sky capture sampling or directional scattering).
+float height_fog_transmittance(HeightFogData fog, vec3 origin, vec3 ray, float distance_to_surface) {
+	if (fog.control.w == 0.0 || fog.control.x == 0.0) {
+		return 1.0;
+	}
+	float tau;
+	float log_tau;
+	height_fog_eval_tau(fog, origin, ray, distance_to_surface, false, tau, log_tau);
+	return max(exp2(-tau * 1.44269504089), 1.0 - fog.control.x);
 }
 
 #endif

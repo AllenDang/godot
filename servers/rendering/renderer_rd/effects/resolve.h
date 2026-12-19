@@ -43,7 +43,7 @@ private:
 	struct ResolvePushConstant {
 		int32_t screen_size[2];
 		int32_t samples;
-		uint32_t pad;
+		uint32_t nearest_surface;
 	};
 
 	enum ResolveMode {
@@ -73,7 +73,7 @@ public:
 
 	void resolve_gi(RID p_source_depth, RID p_source_normal_roughness, RID p_source_voxel_gi, RID p_dest_depth, RID p_dest_normal_roughness, RID p_dest_voxel_gi, Vector2i p_screen_size, int p_samples);
 	void resolve_depth(RID p_source_depth, RID p_dest_depth, Vector2i p_screen_size, int p_samples);
-	void resolve_depth_raster(RID p_source_rd_texture, RID p_dest_framebuffer, int p_samples);
+	void resolve_depth_raster(RID p_source_rd_texture, RID p_dest_framebuffer, int p_samples, bool p_nearest_surface = false);
 };
 
 } // namespace RendererRD

@@ -143,12 +143,12 @@ void main() {
 	} else {
 		// layer is always used here
 		coords = (coords + vec2(1.0)) / vec2(2.0);
-		color = texture(src_rt, vec3(coords, data.layer));
+		color = textureLod(src_rt, vec3(coords, data.layer), 0.0);
 	}
 #elif defined(USE_LAYER)
-	color = texture(src_rt, vec3(uv, data.layer));
+	color = textureLod(src_rt, vec3(uv, data.layer), 0.0);
 #else
-	color = texture(src_rt, uv);
+	color = textureLod(src_rt, uv, 0.0);
 #endif
 
 	// Colorspace conversion for final blit.

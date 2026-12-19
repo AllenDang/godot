@@ -1092,17 +1092,17 @@ Error RenderingDevice::hit_sbt_range_update(RID p_hit_sbt, HitShaderBindingTable
 
 RenderingDevice::Buffer *RenderingDevice::_get_buffer_from_owner(RID p_buffer) {
 	Buffer *buffer = nullptr;
-	if (vertex_buffer_owner.owns(p_buffer)) {
+	if (storage_buffer_owner.owns(p_buffer)) {
+		buffer = storage_buffer_owner.get_or_null(p_buffer);
+	} else if (uniform_buffer_owner.owns(p_buffer)) {
+		buffer = uniform_buffer_owner.get_or_null(p_buffer);
+	} else if (vertex_buffer_owner.owns(p_buffer)) {
 		buffer = vertex_buffer_owner.get_or_null(p_buffer);
 	} else if (index_buffer_owner.owns(p_buffer)) {
 		buffer = index_buffer_owner.get_or_null(p_buffer);
-	} else if (uniform_buffer_owner.owns(p_buffer)) {
-		buffer = uniform_buffer_owner.get_or_null(p_buffer);
 	} else if (texture_buffer_owner.owns(p_buffer)) {
 		DEV_ASSERT(false && "FIXME: Broken.");
 		//buffer = texture_buffer_owner.get_or_null(p_buffer)->buffer;
-	} else if (storage_buffer_owner.owns(p_buffer)) {
-		buffer = storage_buffer_owner.get_or_null(p_buffer);
 	}
 	return buffer;
 }
@@ -3314,7 +3314,7 @@ Error RenderingDevice::_texture_initialize(RID p_texture, uint32_t p_layer, cons
 			}
 			ERR_FAIL_NULL_V(write_ptr, ERR_CANT_CREATE);
 
-			if (driver->api_trait_get(RDD::API_TRAIT_HONORS_PIPELINE_BARRIERS) && driver->api_trait_get(RDD::API_TRAIT_TEXTURES_REQUIRE_LAYOUT_TRANSITIONS)) {
+			if (driver_honors_pipeline_barriers && driver->api_trait_get(RDD::API_TRAIT_TEXTURES_REQUIRE_LAYOUT_TRANSITIONS)) {
 				// Transition the texture to the optimal layout.
 				RDD::TextureBarrier tb;
 				tb.texture = texture->driver_id;
@@ -3382,7 +3382,7 @@ Error RenderingDevice::_texture_initialize(RID p_texture, uint32_t p_layer, cons
 			driver->buffer_unmap(transfer_worker->staging_buffer);
 
 			// If the texture does not have a tracker, it means it must be transitioned to the sampling state.
-			if (texture->draw_tracker == nullptr && driver->api_trait_get(RDD::API_TRAIT_HONORS_PIPELINE_BARRIERS) && driver->api_trait_get(RDD::API_TRAIT_TEXTURES_REQUIRE_LAYOUT_TRANSITIONS)) {
+			if (texture->draw_tracker == nullptr && driver_honors_pipeline_barriers && driver->api_trait_get(RDD::API_TRAIT_TEXTURES_REQUIRE_LAYOUT_TRANSITIONS)) {
 				RDD::TextureBarrier tb;
 				tb.texture = texture->driver_id;
 				tb.src_access = RDD::BARRIER_ACCESS_COPY_WRITE_BIT;
@@ -4643,7 +4643,7 @@ bool RenderingDevice::texture_is_format_supported_for_usage(DataFormat p_format,
 /**** FRAMEBUFFER ****/
 /*********************/
 
-RDD::RenderPassID RenderingDevice::_render_pass_create(RenderingDeviceDriver *p_driver, const Vector<AttachmentFormat> &p_attachments, const Vector<FramebufferPass> &p_passes, VectorView<RDD::AttachmentLoadOp> p_load_ops, VectorView<RDD::AttachmentStoreOp> p_store_ops, uint32_t p_view_count, VRSMethod p_vrs_method, int32_t p_vrs_attachment, Size2i p_vrs_texel_size, Vector<TextureSamples> *r_samples) {
+RDD::RenderPassID RenderingDevice::_render_pass_create(RenderingDeviceDriver *p_driver, const Vector<AttachmentFormat> &p_attachments, const Vector<FramebufferPass> &p_passes, VectorView<RDD::AttachmentLoadOp> p_load_ops, VectorView<RDD::AttachmentStoreOp> p_store_ops, uint32_t p_view_count, VRSMethod p_vrs_method, int32_t p_vrs_attachment, Size2i p_vrs_texel_size, Vector<TextureSamples> *r_samples, VectorView<RDD::AttachmentLoadOp> p_stencil_load_ops, VectorView<RDD::AttachmentStoreOp> p_stencil_store_ops) {
 	// NOTE:
 	// Before the refactor to RenderingDevice-RenderingDeviceDriver, there was commented out code to
 	// specify dependencies to external subpasses. Since it had been unused for a long timel it wasn't ported
@@ -4702,15 +4702,15 @@ RDD::RenderPassID RenderingDevice::_render_pass_create(RenderingDeviceDriver *p_
 			} else if (p_attachments[i].usage_flags & TEXTURE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT) {
 				description.load_op = p_load_ops[i];
 				description.store_op = p_store_ops[i];
-				description.stencil_load_op = p_load_ops[i];
-				description.stencil_store_op = p_store_ops[i];
+				description.stencil_load_op = p_stencil_load_ops.size() > 0 ? p_stencil_load_ops[i] : p_load_ops[i];
+				description.stencil_store_op = p_stencil_store_ops.size() > 0 ? p_stencil_store_ops[i] : p_store_ops[i];
 				description.initial_layout = RDD::TEXTURE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
 				description.final_layout = RDD::TEXTURE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
 			} else if (p_attachments[i].usage_flags & TEXTURE_USAGE_DEPTH_RESOLVE_ATTACHMENT_BIT) {
 				description.load_op = p_load_ops[i];
 				description.store_op = p_store_ops[i];
-				description.stencil_load_op = p_load_ops[i];
-				description.stencil_store_op = p_store_ops[i];
+				description.stencil_load_op = p_stencil_load_ops.size() > 0 ? p_stencil_load_ops[i] : p_load_ops[i];
+				description.stencil_store_op = p_stencil_store_ops.size() > 0 ? p_stencil_store_ops[i] : p_store_ops[i];
 				description.initial_layout = RDD::TEXTURE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
 				description.final_layout = RDD::TEXTURE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
 			} else {
@@ -4868,7 +4868,7 @@ RDD::RenderPassID RenderingDevice::_render_pass_create(RenderingDeviceDriver *p_
 			if (attachment_last_pass[attachment] != i) {
 				// Preserve can still be used to keep depth or color from being discarded after use.
 				attachment_last_pass[attachment] = i;
-				subpasses[i].preserve_attachments.push_back(attachment);
+				subpasses[i].preserve_attachments.push_back(attachment_remap[attachment]);
 			}
 		}
 
@@ -4877,14 +4877,70 @@ RDD::RenderPassID RenderingDevice::_render_pass_create(RenderingDeviceDriver *p_
 		}
 
 		if (i > 0) {
-			RDD::SubpassDependency dependency;
-			dependency.src_subpass = i - 1;
-			dependency.dst_subpass = i;
-			dependency.src_stages = (RDD::PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT | RDD::PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT | RDD::PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT);
-			dependency.dst_stages = (RDD::PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT | RDD::PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT | RDD::PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT | RDD::PIPELINE_STAGE_FRAGMENT_SHADER_BIT);
-			dependency.src_access = (RDD::BARRIER_ACCESS_COLOR_ATTACHMENT_WRITE_BIT | RDD::BARRIER_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT);
-			dependency.dst_access = (RDD::BARRIER_ACCESS_COLOR_ATTACHMENT_READ_BIT | RDD::BARRIER_ACCESS_COLOR_ATTACHMENT_WRITE_BIT | RDD::BARRIER_ACCESS_DEPTH_STENCIL_ATTACHMENT_READ_BIT | RDD::BARRIER_ACCESS_INPUT_ATTACHMENT_READ_BIT);
-			subpass_dependencies.push_back(dependency);
+			auto push_by_region_dep = [&](uint32_t p_src, uint32_t p_dst) {
+				for (const RDD::SubpassDependency &existing : subpass_dependencies) {
+					if (existing.src_subpass == p_src && existing.dst_subpass == p_dst) {
+						return;
+					}
+				}
+				RDD::SubpassDependency dependency;
+				dependency.src_subpass = p_src;
+				dependency.dst_subpass = p_dst;
+				dependency.src_stages = (RDD::PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT | RDD::PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT | RDD::PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT);
+				dependency.dst_stages = (RDD::PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT | RDD::PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT | RDD::PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT | RDD::PIPELINE_STAGE_FRAGMENT_SHADER_BIT);
+				dependency.src_access = (RDD::BARRIER_ACCESS_COLOR_ATTACHMENT_WRITE_BIT | RDD::BARRIER_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT);
+				dependency.dst_access = (RDD::BARRIER_ACCESS_COLOR_ATTACHMENT_READ_BIT | RDD::BARRIER_ACCESS_COLOR_ATTACHMENT_WRITE_BIT | RDD::BARRIER_ACCESS_DEPTH_STENCIL_ATTACHMENT_READ_BIT | RDD::BARRIER_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT | RDD::BARRIER_ACCESS_INPUT_ATTACHMENT_READ_BIT);
+				dependency.is_by_region = true;
+				subpass_dependencies.push_back(dependency);
+			};
+
+			// Keep sequential edge (required by Metal's subpass ordering invariant) and
+			// emit direct by-region edges from any earlier subpass whose attachment is
+			// consumed or modified here (eliminates non-transitive WAW/RAW hazards on Android Adreno/Mali).
+			for (int prev = 0; prev < i; prev++) {
+				bool shares_active_attachment = (prev == i - 1);
+				if (!shares_active_attachment) {
+					const RDD::Subpass &prev_sp = subpasses[prev];
+					auto used_in_prev = [&](uint32_t p_remapped_att) -> bool {
+						if (p_remapped_att == RDD::AttachmentReference::UNUSED) {
+							return false;
+						}
+						if (prev_sp.depth_stencil_reference.attachment == p_remapped_att ||
+								prev_sp.depth_resolve_reference.attachment == p_remapped_att) {
+							return true;
+						}
+						for (const RDD::AttachmentReference &r : prev_sp.color_references) {
+							if (r.attachment == p_remapped_att) {
+								return true;
+							}
+						}
+						for (const RDD::AttachmentReference &r : prev_sp.resolve_references) {
+							if (r.attachment == p_remapped_att) {
+								return true;
+							}
+						}
+						return false;
+					};
+					if (used_in_prev(subpass.depth_stencil_reference.attachment)) {
+						shares_active_attachment = true;
+					}
+					for (const RDD::AttachmentReference &r : subpass.color_references) {
+						if (used_in_prev(r.attachment)) {
+							shares_active_attachment = true;
+							break;
+						}
+					}
+					for (const RDD::AttachmentReference &r : subpass.input_references) {
+						if (used_in_prev(r.attachment)) {
+							shares_active_attachment = true;
+							break;
+						}
+					}
+				}
+				if (shares_active_attachment) {
+					push_by_region_dep(uint32_t(prev), uint32_t(i));
+				}
+			}
 		}
 	}
 
@@ -4900,14 +4956,14 @@ RDD::RenderPassID RenderingDevice::_render_pass_create(RenderingDeviceDriver *p_
 	return render_pass;
 }
 
-RDD::RenderPassID RenderingDevice::_render_pass_create_from_graph(RenderingDeviceDriver *p_driver, VectorView<RDD::AttachmentLoadOp> p_load_ops, VectorView<RDD::AttachmentStoreOp> p_store_ops, void *p_user_data) {
+RDD::RenderPassID RenderingDevice::_render_pass_create_from_graph(RenderingDeviceDriver *p_driver, VectorView<RDD::AttachmentLoadOp> p_load_ops, VectorView<RDD::AttachmentStoreOp> p_store_ops, VectorView<RDD::AttachmentLoadOp> p_stencil_load_ops, VectorView<RDD::AttachmentStoreOp> p_stencil_store_ops, void *p_user_data) {
 	DEV_ASSERT(p_driver != nullptr);
 	DEV_ASSERT(p_user_data != nullptr);
 
 	// The graph delegates the creation of the render pass to the user according to the load and store ops that were determined as necessary after
 	// resolving the dependencies between commands. This function creates a render pass for the framebuffer accordingly.
 	const FramebufferFormatKey *key = (const FramebufferFormatKey *)(p_user_data);
-	return _render_pass_create(p_driver, key->attachments, key->passes, p_load_ops, p_store_ops, key->view_count, key->vrs_method, key->vrs_attachment, key->vrs_texel_size);
+	return _render_pass_create(p_driver, key->attachments, key->passes, p_load_ops, p_store_ops, key->view_count, key->vrs_method, key->vrs_attachment, key->vrs_texel_size, nullptr, p_stencil_load_ops, p_stencil_store_ops);
 }
 
 RDG::ResourceUsage RenderingDevice::_vrs_usage_from_method(VRSMethod p_method) {
@@ -5307,8 +5363,6 @@ RID RenderingDevice::_qualification_framebuffer_create_multipass(const Vector<RI
 }
 
 RenderingDevice::FramebufferFormatID RenderingDevice::framebuffer_get_format(RID p_framebuffer) {
-	_THREAD_SAFE_METHOD_
-
 	Framebuffer *framebuffer = framebuffer_owner.get_or_null(p_framebuffer);
 	ERR_FAIL_NULL_V(framebuffer, INVALID_ID);
 
@@ -5316,8 +5370,6 @@ RenderingDevice::FramebufferFormatID RenderingDevice::framebuffer_get_format(RID
 }
 
 Size2 RenderingDevice::framebuffer_get_size(RID p_framebuffer) {
-	_THREAD_SAFE_METHOD_
-
 	Framebuffer *framebuffer = framebuffer_owner.get_or_null(p_framebuffer);
 	ERR_FAIL_NULL_V(framebuffer, Size2(0, 0));
 
@@ -5325,8 +5377,6 @@ Size2 RenderingDevice::framebuffer_get_size(RID p_framebuffer) {
 }
 
 bool RenderingDevice::framebuffer_is_valid(RID p_framebuffer) const {
-	_THREAD_SAFE_METHOD_
-
 	return framebuffer_owner.owns(p_framebuffer);
 }
 
@@ -5608,6 +5658,9 @@ Error RenderingDevice::_vertex_array_prepare_locked(uint32_t p_vertex_count, con
 		}
 
 		r_array.buffers.write[atf.binding] = buffer->driver_id;
+		if (buffer->usage.has_flag(RDD::BUFFER_USAGE_DYNAMIC_PERSISTENT_BIT)) {
+			r_array.has_dynamic_buffers = true;
+		}
 
 		if (r_used_buffers.has(buf)) {
 			// No need to add dependencies multiple times.
@@ -6044,9 +6097,8 @@ bool RenderingDevice::shader_prewarm_rid_async(RID p_shader) {
 RID RenderingDevice::shader_create_from_bytecode_with_samplers(const Vector<uint8_t> &p_shader_binary, RID p_placeholder, const Vector<PipelineImmutableSampler> &p_immutable_samplers) {
 	return _qualification_shader_create(p_shader_binary, p_placeholder, p_immutable_samplers, nullptr, RID());
 }
-RID RenderingDevice::_qualification_shader_create(const Vector<uint8_t> &p_shader_binary, RID p_placeholder, const Vector<PipelineImmutableSampler> &p_immutable_samplers, GDExtensionDeviceExit::QualificationPhysicalReturn *p_cell, RID p_reserved) {
-	_THREAD_SAFE_METHOD_
 
+RID RenderingDevice::_qualification_shader_create(const Vector<uint8_t> &p_shader_binary, RID p_placeholder, const Vector<PipelineImmutableSampler> &p_immutable_samplers, GDExtensionDeviceExit::QualificationPhysicalReturn *p_cell, RID p_reserved) {
 	Ref<RenderingShaderContainer> shader_container = driver->get_shader_container_format().create_container();
 	ERR_FAIL_COND_V(shader_container.is_null(), RID());
 
@@ -6090,6 +6142,8 @@ RID RenderingDevice::_qualification_shader_create(const Vector<uint8_t> &p_shade
 
 	RDD::ShaderID shader_id = driver->shader_create_from_container(shader_container, driver_immutable_samplers);
 	ERR_FAIL_COND_V(!shader_id, RID());
+
+	_THREAD_SAFE_METHOD_
 
 	// All good, let's create modules.
 
@@ -6478,6 +6532,7 @@ RID RenderingDevice::_uniform_set_create_qualification(const VectorView<RD::Unif
 	Vector<UniformSet::SharedTexture> shared_textures_to_update;
 	LocalVector<RID> pending_clear_textures;
 	Vector<RID> acceleration_structures;
+	bool has_dynamic_buffers = false;
 
 	for (uint32_t i = 0; i < set_uniform_count; i++) {
 		const ShaderUniform &set_uniform = set_uniforms[i];
@@ -6781,6 +6836,9 @@ RID RenderingDevice::_uniform_set_create_qualification(const VectorView<RD::Unif
 					untracked_usage[buffer_id] = RDG::RESOURCE_USAGE_UNIFORM_BUFFER_READ;
 				}
 
+				if (uniform.uniform_type == UNIFORM_TYPE_UNIFORM_BUFFER_DYNAMIC || buffer->usage.has_flag(RDD::BUFFER_USAGE_DYNAMIC_PERSISTENT_BIT)) {
+					has_dynamic_buffers = true;
+				}
 				driver_uniform.ids.push_back(buffer->driver_id);
 				{
 					const Error dependency_error = _check_transfer_worker_buffer(buffer);
@@ -6829,6 +6887,9 @@ RID RenderingDevice::_uniform_set_create_qualification(const VectorView<RD::Unif
 					untracked_usage[buffer_id] = RDG::RESOURCE_USAGE_STORAGE_BUFFER_READ;
 				}
 
+				if (uniform.uniform_type == UNIFORM_TYPE_STORAGE_BUFFER_DYNAMIC || buffer->usage.has_flag(RDD::BUFFER_USAGE_DYNAMIC_PERSISTENT_BIT)) {
+					has_dynamic_buffers = true;
+				}
 				driver_uniform.ids.push_back(buffer->driver_id);
 				{
 					const Error dependency_error = _check_transfer_worker_buffer(buffer);
@@ -6855,8 +6916,8 @@ RID RenderingDevice::_uniform_set_create_qualification(const VectorView<RD::Unif
 					ERR_FAIL_NULL_V_MSG(texture, RID(),
 							"InputAttachment (binding: " + itos(uniform.binding) + ", index " + itos(j) + ") is not a valid texture.");
 
-					ERR_FAIL_COND_V_MSG(!(texture->usage_flags & TEXTURE_USAGE_SAMPLING_BIT), RID(),
-							"InputAttachment (binding: " + itos(uniform.binding) + ", index " + itos(j) + ") needs the TEXTURE_USAGE_SAMPLING_BIT usage flag set in order to be used as uniform.");
+					ERR_FAIL_COND_V_MSG(!(texture->usage_flags & TEXTURE_USAGE_INPUT_ATTACHMENT_BIT), RID(),
+							"InputAttachment (binding: " + itos(uniform.binding) + ", index " + itos(j) + ") needs the TEXTURE_USAGE_INPUT_ATTACHMENT_BIT usage flag set in order to be used as uniform.");
 
 					DEV_ASSERT(!texture->owner.is_valid() || texture_owner.get_or_null(texture->owner));
 
@@ -6950,6 +7011,7 @@ RID RenderingDevice::_uniform_set_create_qualification(const VectorView<RD::Unif
 	uniform_set.acceleration_structures = acceleration_structures;
 	uniform_set.shader_set = p_shader_set;
 	uniform_set.shader_id = p_shader;
+	uniform_set.has_dynamic_buffers = has_dynamic_buffers;
 
 	RID id = reserved_set;
 	if (id.is_valid()) {
@@ -6977,8 +7039,6 @@ RID RenderingDevice::_uniform_set_create_qualification(const VectorView<RD::Unif
 }
 
 bool RenderingDevice::uniform_set_is_valid(RID p_uniform_set) {
-	_THREAD_SAFE_METHOD_
-
 	return uniform_set_owner.owns(p_uniform_set);
 }
 
@@ -7303,8 +7363,6 @@ RID RenderingDevice::_native_render_pipeline_create_internal(RID p_shader, Frame
 }
 
 bool RenderingDevice::render_pipeline_is_valid(RID p_pipeline) {
-	_THREAD_SAFE_METHOD_
-
 	return render_pipeline_owner.owns(p_pipeline);
 }
 
@@ -7391,8 +7449,6 @@ RID RenderingDevice::_qualification_pipeline_create(RID p_shader, const Vector<P
 }
 
 bool RenderingDevice::compute_pipeline_is_valid(RID p_pipeline) {
-	_THREAD_SAFE_METHOD_
-
 	return compute_pipeline_owner.owns(p_pipeline);
 }
 
@@ -7889,7 +7945,9 @@ RenderingDevice::DrawListID RenderingDevice::draw_list_begin_for_screen(DisplayS
 	Rect2i viewport = Rect2i(0, 0, context->surface_get_width(surface), context->surface_get_height(surface));
 
 	_draw_list_start(viewport);
+	draw_list_usage_epoch++;
 	draw_list_framebuffer_format = screen_get_framebuffer_format(p_screen);
+	draw_list_current_subpass = 0;
 	draw_list_subpass_count = 1;
 
 	RDD::RenderPassClearValue clear_value;
@@ -7897,6 +7955,42 @@ RenderingDevice::DrawListID RenderingDevice::draw_list_begin_for_screen(DisplayS
 
 	RDD::RenderPassID render_pass = driver->swap_chain_get_render_pass(sc_it->value);
 	draw_list.begin_handle = draw_graph.add_draw_list_begin(render_pass, fb_it->value, viewport, RDG::ATTACHMENT_OPERATION_CLEAR, clear_value, RDD::PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT, RDD::BreadcrumbMarker::BLIT_PASS, split_swapchain_into_its_own_cmd_buffer);
+
+	draw_graph.add_draw_list_set_viewport(viewport);
+	draw_graph.add_draw_list_set_scissor(viewport);
+
+	return int64_t(ID_TYPE_DRAW_LIST) << ID_BASE_SHIFT;
+}
+
+RenderingDevice::DrawListID RenderingDevice::draw_list_begin_for_screen_discard(DisplayServerEnums::WindowID p_screen) {
+	ERR_RENDER_THREAD_GUARD_V(INVALID_ID);
+
+	ERR_FAIL_COND_V_MSG(draw_list.active, INVALID_ID, "Only one draw list can be active at the same time.");
+	ERR_FAIL_COND_V_MSG(compute_list.active, INVALID_ID, "Only one draw/compute list can be active at the same time.");
+	ERR_FAIL_COND_V_MSG(raytracing_list.active, INVALID_ID, "Only one draw/raytracing list can be active at the same time.");
+
+	RenderingContextDriver::SurfaceID surface = context->surface_get_from_window(p_screen);
+	HashMap<DisplayServerEnums::WindowID, RDD::SwapChainID>::ConstIterator sc_it = screen_swap_chains.find(p_screen);
+	HashMap<DisplayServerEnums::WindowID, RDD::FramebufferID>::ConstIterator fb_it = screen_framebuffers.find(p_screen);
+	ERR_FAIL_COND_V_MSG(surface == 0, 0, "A surface was not created for the screen.");
+	ERR_FAIL_COND_V_MSG(sc_it == screen_swap_chains.end(), INVALID_ID, "Screen was never prepared.");
+	ERR_FAIL_COND_V_MSG(fb_it == screen_framebuffers.end(), INVALID_ID, "Framebuffer was never prepared.");
+
+	Rect2i viewport = Rect2i(0, 0, context->surface_get_width(surface), context->surface_get_height(surface));
+
+	_draw_list_start(viewport);
+	draw_list_usage_epoch++;
+	draw_list_framebuffer_format = screen_get_framebuffer_format(p_screen);
+	draw_list_current_subpass = 0;
+	draw_list_subpass_count = 1;
+
+	RDD::RenderPassClearValue clear_value;
+	clear_value.color = Color();
+
+	RDD::RenderPassID clear_rp = driver->swap_chain_get_render_pass(sc_it->value);
+	RDD::RenderPassID render_pass = driver->swap_chain_get_render_pass_dont_care(sc_it->value);
+	RDG::AttachmentOperation color_op = (render_pass != clear_rp) ? RDG::ATTACHMENT_OPERATION_IGNORE : RDG::ATTACHMENT_OPERATION_CLEAR;
+	draw_list.begin_handle = draw_graph.add_draw_list_begin(render_pass, fb_it->value, viewport, color_op, clear_value, RDD::PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT, RDD::BreadcrumbMarker::BLIT_PASS, split_swapchain_into_its_own_cmd_buffer);
 
 	draw_graph.add_draw_list_set_viewport(viewport);
 	draw_graph.add_draw_list_set_scissor(viewport);
@@ -7933,11 +8027,8 @@ RenderingDevice::DrawListBeginResult RenderingDevice::_draw_list_begin_recorded(
 	}
 	const uint32_t preparation_begin = draw_graph.qualification_command_count();
 
-	const FramebufferFormatKey *framebuffer_key;
-	{
-		_THREAD_SAFE_METHOD_
-		framebuffer_key = &framebuffer_formats[framebuffer->format_id].E->key();
-	}
+	const FramebufferFormatKey *framebuffer_key = static_cast<const FramebufferFormatKey *>(framebuffer->framebuffer_cache->render_pass_creation_user_data);
+	DEV_ASSERT(framebuffer_key != nullptr);
 
 	Point2i viewport_offset;
 	Point2i viewport_size = framebuffer->size;
@@ -7956,11 +8047,13 @@ RenderingDevice::DrawListBeginResult RenderingDevice::_draw_list_begin_recorded(
 	}
 
 	thread_local LocalVector<RDG::AttachmentOperation> operations;
+	thread_local LocalVector<RDG::AttachmentOperation> stencil_operations;
 	thread_local LocalVector<RDD::RenderPassClearValue> clear_values;
 	thread_local LocalVector<RDG::ResourceTracker *> resource_trackers;
 	thread_local LocalVector<RDG::ResourceUsage> resource_usages;
 	BitField<RDD::PipelineStageBits> stages = {};
 	operations.resize(framebuffer->texture_ids.size());
+	stencil_operations.resize(framebuffer->texture_ids.size());
 	clear_values.resize(framebuffer->texture_ids.size());
 	resource_trackers.clear();
 	resource_usages.clear();
@@ -7972,6 +8065,7 @@ RenderingDevice::DrawListBeginResult RenderingDevice::_draw_list_begin_recorded(
 		Texture *texture = texture_owner.get_or_null(texture_rid);
 		if (texture == nullptr) {
 			operations[i] = RDG::ATTACHMENT_OPERATION_DEFAULT;
+			stencil_operations[i] = RDG::ATTACHMENT_OPERATION_DEFAULT;
 			clear_values[i] = RDD::RenderPassClearValue();
 			continue;
 		}
@@ -7988,6 +8082,7 @@ RenderingDevice::DrawListBeginResult RenderingDevice::_draw_list_begin_recorded(
 		_texture_update_shared_fallback(texture_rid, texture, true);
 
 		RDG::AttachmentOperation operation = RDG::ATTACHMENT_OPERATION_DEFAULT;
+		RDG::AttachmentOperation stencil_operation = RDG::ATTACHMENT_OPERATION_DEFAULT;
 		RDD::RenderPassClearValue clear_value;
 		if (framebuffer_key->vrs_attachment == i && (texture->usage_flags & TEXTURE_USAGE_VRS_ATTACHMENT_BIT)) {
 			resource_trackers.push_back(texture->draw_tracker);
@@ -8001,18 +8096,24 @@ RenderingDevice::DrawListBeginResult RenderingDevice::_draw_list_begin_recorded(
 			} else if (p_draw_flags.has_flag(DrawFlags(DRAW_IGNORE_COLOR_0 << color_index))) {
 				operation = RDG::ATTACHMENT_OPERATION_IGNORE;
 			}
+			stencil_operation = operation;
 
 			resource_trackers.push_back(texture->draw_tracker);
 			resource_usages.push_back(RDG::RESOURCE_USAGE_ATTACHMENT_COLOR_READ_WRITE);
 			stages.set_flag(RDD::PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT);
 			color_index++;
 		} else if (texture->usage_flags & (TEXTURE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT | TEXTURE_USAGE_DEPTH_RESOLVE_ATTACHMENT_BIT)) {
-			if (p_draw_flags.has_flag(DRAW_CLEAR_DEPTH) || p_draw_flags.has_flag(DRAW_CLEAR_STENCIL)) {
+			if (p_draw_flags.has_flag(DRAW_CLEAR_DEPTH)) {
 				operation = RDG::ATTACHMENT_OPERATION_CLEAR;
 				clear_value.depth = p_clear_depth_value;
-				clear_value.stencil = p_clear_stencil_value;
-			} else if (p_draw_flags.has_flag(DRAW_IGNORE_DEPTH) || p_draw_flags.has_flag(DRAW_IGNORE_STENCIL)) {
+			} else if (p_draw_flags.has_flag(DRAW_IGNORE_DEPTH) || p_draw_flags.has_flag(DRAW_CLEAR_STENCIL)) {
 				operation = RDG::ATTACHMENT_OPERATION_IGNORE;
+			}
+			if (p_draw_flags.has_flag(DRAW_CLEAR_STENCIL)) {
+				stencil_operation = RDG::ATTACHMENT_OPERATION_CLEAR;
+				clear_value.stencil = p_clear_stencil_value;
+			} else if (p_draw_flags.has_flag(DRAW_IGNORE_STENCIL) || p_draw_flags.has_flag(DRAW_CLEAR_DEPTH)) {
+				stencil_operation = RDG::ATTACHMENT_OPERATION_IGNORE;
 			}
 
 			resource_trackers.push_back(texture->draw_tracker);
@@ -8022,10 +8123,11 @@ RenderingDevice::DrawListBeginResult RenderingDevice::_draw_list_begin_recorded(
 		}
 
 		operations[i] = operation;
+		stencil_operations[i] = stencil_operation;
 		clear_values[i] = clear_value;
 	}
 
-	result.begin_handle = draw_graph.add_draw_list_begin(framebuffer->framebuffer_cache, Rect2i(viewport_offset, viewport_size), operations, clear_values, stages, p_breadcrumb);
+	result.begin_handle = draw_graph.add_draw_list_begin(framebuffer->framebuffer_cache, Rect2i(viewport_offset, viewport_size), operations, clear_values, stages, p_breadcrumb, false, stencil_operations);
 	result.effect = NativeAppendEffect::NativePrefixOnly;
 	if (p_capture) {
 		const uint32_t preparation_end = draw_graph.qualification_command_count();
@@ -8055,6 +8157,7 @@ RenderingDevice::DrawListBeginResult RenderingDevice::_draw_list_begin_recorded(
 
 	_draw_list_start(Rect2i(viewport_offset, viewport_size));
 	draw_list.begin_handle = result.begin_handle;
+	draw_list_usage_epoch++;
 	draw_list_framebuffer_format = framebuffer->format_id;
 	draw_list_current_subpass = 0;
 	draw_list_subpass_count = framebuffer_key->passes.size();
@@ -8101,6 +8204,12 @@ RenderingDevice::DrawAppendResult RenderingDevice::_draw_list_bind_render_pipeli
 
 	ERR_FAIL_COND_V(!draw_list.active, result.failure(ERR_INVALID_PARAMETER));
 
+#ifndef DEBUG_ENABLED
+	if (!p_capture && p_render_pipeline == draw_list.state.pipeline && draw_list.state.pipeline.is_valid()) {
+		return result; // Redundant state, return before RID lookup.
+	}
+#endif
+
 	const RenderPipeline *pipeline = render_pipeline_owner.get_or_null(p_render_pipeline);
 	if (!pipeline && !p_capture) {
 		draw_list.state.pipeline = RID();
@@ -8136,7 +8245,7 @@ RenderingDevice::DrawAppendResult RenderingDevice::_draw_list_bind_render_pipeli
 			draw_list.state.pipeline_push_constant_size = pipeline->push_constant_size;
 			first_invalid_set = 0;
 		} else {
-			switch (driver->api_trait_get(RDD::API_TRAIT_SHADER_CHANGE_INVALIDATION)) {
+			switch (driver_shader_change_invalidation) {
 				case RDD::SHADER_CHANGE_INVALIDATION_ALL_BOUND_UNIFORM_SETS: {
 					first_invalid_set = 0;
 				} break;
@@ -8162,9 +8271,18 @@ RenderingDevice::DrawAppendResult RenderingDevice::_draw_list_bind_render_pipeli
 #endif
 		}
 
+		uint32_t expected_mask = 0;
+		uint32_t bound_mask = 0;
 		for (uint32_t i = 0; i < pcount; i++) {
-			draw_list.state.sets[i].bound = draw_list.state.sets[i].bound && i < first_invalid_set;
+			const bool keep_bound = draw_list.state.sets[i].bound && i < first_invalid_set;
+			draw_list.state.sets[i].bound = keep_bound;
 			draw_list.state.sets[i].pipeline_expected_format = pformats[i];
+			if (pformats[i] != 0) {
+				expected_mask |= (1u << i);
+			}
+			if (keep_bound) {
+				bound_mask |= (1u << i);
+			}
 		}
 
 		for (uint32_t i = pcount; i < draw_list.state.set_count; i++) {
@@ -8172,6 +8290,8 @@ RenderingDevice::DrawAppendResult RenderingDevice::_draw_list_bind_render_pipeli
 			draw_list.state.sets[i].bound = false;
 		}
 
+		draw_list.state.expected_sets_mask = expected_mask;
+		draw_list.state.bound_sets_mask = bound_mask;
 		draw_list.state.set_count = pcount; // Update set count.
 
 		draw_list.state.pipeline_shader = pipeline->shader;
@@ -8215,7 +8335,12 @@ RenderingDevice::BindAppendResult RenderingDevice::_draw_list_bind_uniform_set_r
 
 	ERR_FAIL_COND_V(!draw_list.active, result.failure(ERR_INVALID_PARAMETER));
 
-	const UniformSet *uniform_set = uniform_set_owner.get_or_null(p_uniform_set);
+	if (!p_capture && p_index < draw_list.state.set_count && draw_list.state.sets[p_index].bound && draw_list.state.sets[p_index].uniform_set == p_uniform_set) {
+		result.state_accepted = true;
+		return result;
+	}
+
+	UniformSet *uniform_set = uniform_set_owner.get_or_null(p_uniform_set);
 	ERR_FAIL_NULL_V(uniform_set, result.failure(ERR_INVALID_PARAMETER));
 	ERR_FAIL_COND_V_MSG(_native_immutable_uniform_set_writes(*uniform_set), result.failure(ERR_UNAUTHORIZED), "An immutable native backing cannot be bound for shader writes.");
 	ERR_FAIL_COND_V((!uniform_set->qualification_dependencies.is_empty() || uniform_set->qualification_return) && !qualification_recording && !_production_output_raster_permitted(p_uniform_set), result.failure(ERR_UNAUTHORIZED));
@@ -8264,8 +8389,11 @@ RenderingDevice::BindAppendResult RenderingDevice::_draw_list_bind_uniform_set_r
 
 	draw_list.state.sets[p_index].uniform_set_driver_id = uniform_set->driver_id; // Update set pointer.
 	draw_list.state.sets[p_index].bound = false; // Needs rebind.
+	draw_list.state.bound_sets_mask &= ~(1u << p_index);
 	draw_list.state.sets[p_index].uniform_set_format = uniform_set->format;
 	draw_list.state.sets[p_index].uniform_set = p_uniform_set;
+	draw_list.state.sets[p_index].uniform_set_ptr = uniform_set;
+	draw_list.state.sets[p_index].has_dynamic_buffers = uniform_set->has_dynamic_buffers;
 
 	bool validate_attachments = p_capture;
 #ifdef DEBUG_ENABLED
@@ -8359,6 +8487,13 @@ RenderingDevice::BindAppendResult RenderingDevice::_draw_list_bind_vertex_array_
 		ERR_FAIL_COND_V(!draw_graph.contains_record(draw_list.begin_handle), result.failure(ERR_INVALID_DATA));
 	}
 
+#ifndef DEBUG_ENABLED
+	if (!p_capture && draw_list.state.vertex_array == p_vertex_array && p_vertex_array.is_valid()) {
+		result.state_accepted = true;
+		return result; // Already set.
+	}
+#endif
+
 	VertexArray *vertex_array = vertex_array_owner.get_or_null(p_vertex_array);
 	ERR_FAIL_NULL_V(vertex_array, result.failure(ERR_INVALID_PARAMETER));
 
@@ -8402,7 +8537,7 @@ RenderingDevice::BindAppendResult RenderingDevice::_draw_list_bind_vertex_array_
 	draw_list.validation.vertex_array_size = vertex_array->vertex_count;
 	result.state_accepted = true;
 
-	result.bind_handle = draw_graph.add_draw_list_bind_vertex_buffers(vertex_array->buffers, vertex_array->offsets);
+	result.bind_handle = draw_graph.add_draw_list_bind_vertex_buffers(vertex_array->buffers, vertex_array->offsets, vertex_array->has_dynamic_buffers);
 	result.effect = NativeAppendEffect::Recorded;
 
 	for (int i = 0; i < vertex_array->draw_trackers.size(); i++) {
@@ -8443,6 +8578,7 @@ void RenderingDevice::draw_list_bind_vertex_buffers_format(DrawListID p_list, Ve
 	driver_buffers.resize_initialized(p_vertex_buffers.size());
 
 	FixedVector<RDG::ResourceTracker *, 32> draw_trackers;
+	bool has_dynamic_buffers = false;
 
 #if DEBUG_ENABLED
 	uint32_t max_instances_allowed = 0xFFFFFFFF;
@@ -8500,6 +8636,9 @@ void RenderingDevice::draw_list_bind_vertex_buffers_format(DrawListID p_list, Ve
 #endif
 
 		driver_buffers[i] = buffer->driver_id;
+		if (buffer->usage.has_flag(RDD::BUFFER_USAGE_DYNAMIC_PERSISTENT_BIT)) {
+			has_dynamic_buffers = true;
+		}
 
 		if (buffer->draw_tracker != nullptr) {
 			draw_trackers.push_back(buffer->draw_tracker);
@@ -8508,7 +8647,7 @@ void RenderingDevice::draw_list_bind_vertex_buffers_format(DrawListID p_list, Ve
 
 	draw_list.state.vertex_array = RID();
 
-	draw_graph.add_draw_list_bind_vertex_buffers(driver_buffers, offsets_span);
+	draw_graph.add_draw_list_bind_vertex_buffers(driver_buffers, offsets_span, has_dynamic_buffers);
 
 	for (RDG::ResourceTracker *tracker : draw_trackers) {
 		draw_graph.add_draw_list_usage(tracker, RDG::RESOURCE_USAGE_VERTEX_BUFFER_READ);
@@ -8538,6 +8677,13 @@ RenderingDevice::BindAppendResult RenderingDevice::_draw_list_bind_index_array_r
 	if (p_capture) {
 		ERR_FAIL_COND_V(!draw_graph.contains_record(draw_list.begin_handle), result.failure(ERR_INVALID_DATA));
 	}
+
+#ifndef DEBUG_ENABLED
+	if (!p_capture && draw_list.state.index_array == p_index_array && p_index_array.is_valid()) {
+		result.state_accepted = true;
+		return result; // Already set.
+	}
+#endif
 
 	IndexArray *index_array = index_array_owner.get_or_null(p_index_array);
 	ERR_FAIL_NULL_V(index_array, result.failure(ERR_INVALID_PARAMETER));
@@ -8879,81 +9025,103 @@ RenderingDevice::DrawAppendResult RenderingDevice::_draw_list_draw_recorded(Draw
 		}
 	}
 #endif
+	static_assert(MAX_UNIFORM_SETS <= 32, "Set bitmasks require MAX_UNIFORM_SETS <= 32");
+	auto ctz32 = [](uint32_t p_v) -> uint32_t {
+#if defined(_MSC_VER)
+		unsigned long idx = 0;
+		_BitScanForward(&idx, p_v);
+		return (uint32_t)idx;
+#else
+		return (uint32_t)__builtin_ctz(p_v);
+#endif
+	};
+
+	uint32_t pending_mask = draw_list.state.expected_sets_mask & ~draw_list.state.bound_sets_mask;
+
 	// Reserve pending-clear worker dependencies before descriptor graph prefixes.
-	for (uint32_t i = 0; i < draw_list.state.set_count; ++i) {
-		if (!draw_list.state.sets[i].pipeline_expected_format || draw_list.state.sets[i].bound) {
-			continue;
-		}
-		UniformSet *set = uniform_set_owner.get_or_null(draw_list.state.sets[i].uniform_set);
-		if (set) {
-			const Error error = _uniform_set_admit_clear_transfers(set);
-			if (error != OK) {
-				return result.failure(error);
+	{
+		uint32_t m = pending_mask;
+		while (m) {
+			uint32_t i = ctz32(m);
+			m &= m - 1u;
+			const DrawList::SetState &set_state = draw_list.state.sets[i];
+			UniformSet *set = set_state.uniform_set_ptr ? set_state.uniform_set_ptr : uniform_set_owner.get_or_null(set_state.uniform_set);
+			if (set) {
+				const Error error = _uniform_set_admit_clear_transfers(set);
+				if (error != OK) {
+					return result.failure(error);
+				}
 			}
 		}
 	}
-	thread_local LocalVector<RDD::UniformSetID> valid_descriptor_ids;
-	valid_descriptor_ids.clear();
-	valid_descriptor_ids.resize(draw_list.state.set_count);
-	uint32_t valid_set_count = 0;
-	uint32_t first_set_index = 0;
-	uint32_t last_set_index = 0;
-	bool found_first_set = false;
 
-	for (uint32_t i = 0; i < draw_list.state.set_count; i++) {
-		if (draw_list.state.sets[i].pipeline_expected_format == 0) {
-			continue; // Nothing expected by this pipeline.
-		}
-
-		if (!draw_list.state.sets[i].bound && !found_first_set) {
-			first_set_index = i;
-			found_first_set = true;
-		}
-		// Prepare descriptor sets if the API doesn't use pipeline barriers.
-		if (!driver->api_trait_get(RDD::API_TRAIT_HONORS_PIPELINE_BARRIERS)) {
-			{
-				result.effect = NativeAppendEffect::NativePrefixOnly;
-				ERR_FAIL_COND_V(p_capture && result.prefix_count >= DrawAppendResult::PREFIX_CAPACITY, result.failure(ERR_PARAMETER_RANGE_ERROR));
-				const auto prefix = draw_graph.add_draw_list_uniform_set_prepare_for_use(draw_list.state.pipeline_shader_driver_id, draw_list.state.sets[i].uniform_set_driver_id, i);
-				if (p_capture) {
-					result.prefix_handles[result.prefix_count++] = prefix;
-				}
+	if (unlikely(!driver_honors_pipeline_barriers)) {
+		uint32_t m = draw_list.state.expected_sets_mask;
+		while (m) {
+			uint32_t i = ctz32(m);
+			m &= m - 1u;
+			result.effect = NativeAppendEffect::NativePrefixOnly;
+			ERR_FAIL_COND_V(p_capture && result.prefix_count >= DrawAppendResult::PREFIX_CAPACITY, result.failure(ERR_PARAMETER_RANGE_ERROR));
+			const auto prefix = draw_graph.add_draw_list_uniform_set_prepare_for_use(draw_list.state.pipeline_shader_driver_id, draw_list.state.sets[i].uniform_set_driver_id, i);
+			if (p_capture) {
+				result.prefix_handles[result.prefix_count++] = prefix;
 			}
 		}
 	}
 
 	// Bind descriptor sets.
-	for (uint32_t i = first_set_index; i < draw_list.state.set_count; i++) {
-		if (draw_list.state.sets[i].pipeline_expected_format == 0) {
-			continue; // Nothing expected by this pipeline.
-		}
+	if (pending_mask != 0) {
+		RDD::UniformSetID valid_descriptor_ids[MAX_UNIFORM_SETS];
+		uint32_t valid_set_count = 0;
+		uint32_t first_set_index = 0;
+		uint32_t last_set_index = 0;
+		bool batch_has_dynamic_buffers = false;
 
-		if (!draw_list.state.sets[i].bound) {
+		uint32_t m = pending_mask;
+		while (m) {
+			uint32_t i = ctz32(m);
+			m &= m - 1u;
+			DrawList::SetState &set_state = draw_list.state.sets[i];
+
 			// Batch contiguous descriptor sets in a single call.
 			if (descriptor_set_batching) {
-				// All good, see if this requires re-binding.
-				if (i - last_set_index > 1) {
+				if (valid_set_count == 0) {
+					first_set_index = i;
+					valid_descriptor_ids[0] = set_state.uniform_set_driver_id;
+					valid_set_count = 1;
+					batch_has_dynamic_buffers = set_state.has_dynamic_buffers;
+				} else if (i - last_set_index > 1) {
 					// If the descriptor sets are not contiguous, bind the previous ones and start a new batch.
-					{
-						result.effect = NativeAppendEffect::NativePrefixOnly;
-						ERR_FAIL_COND_V(p_capture && result.prefix_count >= DrawAppendResult::PREFIX_CAPACITY, result.failure(ERR_PARAMETER_RANGE_ERROR));
-						const auto prefix = draw_graph.add_draw_list_bind_uniform_sets(draw_list.state.pipeline_shader_driver_id, valid_descriptor_ids, first_set_index, valid_set_count);
-						if (p_capture) {
-							result.prefix_handles[result.prefix_count++] = prefix;
-						}
+					result.effect = NativeAppendEffect::NativePrefixOnly;
+					ERR_FAIL_COND_V(p_capture && result.prefix_count >= DrawAppendResult::PREFIX_CAPACITY, result.failure(ERR_PARAMETER_RANGE_ERROR));
+					const auto prefix = draw_graph.add_draw_list_bind_uniform_sets(draw_list.state.pipeline_shader_driver_id, VectorView<RDD::UniformSetID>(valid_descriptor_ids, valid_set_count), first_set_index, valid_set_count, batch_has_dynamic_buffers);
+					if (p_capture) {
+						result.prefix_handles[result.prefix_count++] = prefix;
 					}
 
 					first_set_index = i;
 					valid_set_count = 1;
-					valid_descriptor_ids[0] = draw_list.state.sets[i].uniform_set_driver_id;
+					valid_descriptor_ids[0] = set_state.uniform_set_driver_id;
+					batch_has_dynamic_buffers = set_state.has_dynamic_buffers;
 				} else {
 					// Otherwise, keep storing in the current batch.
-					valid_descriptor_ids[valid_set_count] = draw_list.state.sets[i].uniform_set_driver_id;
-					valid_set_count++;
+					valid_descriptor_ids[valid_set_count++] = set_state.uniform_set_driver_id;
+					batch_has_dynamic_buffers = batch_has_dynamic_buffers || set_state.has_dynamic_buffers;
 				}
 
-				UniformSet *uniform_set = uniform_set_owner.get_or_null(draw_list.state.sets[i].uniform_set);
-				ERR_FAIL_NULL_V(uniform_set, result.failure(ERR_INVALID_PARAMETER));
+				last_set_index = i;
+			} else {
+				result.effect = NativeAppendEffect::NativePrefixOnly;
+				ERR_FAIL_COND_V(p_capture && result.prefix_count >= DrawAppendResult::PREFIX_CAPACITY, result.failure(ERR_PARAMETER_RANGE_ERROR));
+				const auto prefix = draw_graph.add_draw_list_bind_uniform_set(draw_list.state.pipeline_shader_driver_id, set_state.uniform_set_driver_id, i, set_state.has_dynamic_buffers);
+				if (p_capture) {
+					result.prefix_handles[result.prefix_count++] = prefix;
+				}
+			}
+
+			UniformSet *uniform_set = set_state.uniform_set_ptr ? set_state.uniform_set_ptr : uniform_set_owner.get_or_null(set_state.uniform_set);
+			ERR_FAIL_NULL_V(uniform_set, result.failure(ERR_INVALID_PARAMETER));
+			if (uniform_set->last_draw_list_usage_epoch != draw_list_usage_epoch) {
 				_uniform_set_update_shared(uniform_set);
 				{
 					const Error dependency_error = _uniform_set_update_clears(uniform_set);
@@ -8961,30 +9129,18 @@ RenderingDevice::DrawAppendResult RenderingDevice::_draw_list_draw_recorded(Draw
 						return result.failure(dependency_error);
 					}
 				}
-
+				uniform_set->last_draw_list_usage_epoch = draw_list_usage_epoch;
 				draw_graph.add_draw_list_usages(uniform_set->draw_trackers, uniform_set->draw_trackers_usage);
-				draw_list.state.sets[i].bound = true;
-
-				last_set_index = i;
-			} else {
-				{
-					result.effect = NativeAppendEffect::NativePrefixOnly;
-					ERR_FAIL_COND_V(p_capture && result.prefix_count >= DrawAppendResult::PREFIX_CAPACITY, result.failure(ERR_PARAMETER_RANGE_ERROR));
-					const auto prefix = draw_graph.add_draw_list_bind_uniform_set(draw_list.state.pipeline_shader_driver_id, draw_list.state.sets[i].uniform_set_driver_id, i);
-					if (p_capture) {
-						result.prefix_handles[result.prefix_count++] = prefix;
-					}
-				}
 			}
+			set_state.bound = true;
+			draw_list.state.bound_sets_mask |= (1u << i);
 		}
-	}
 
-	// Bind the remaining batch.
-	if (descriptor_set_batching && valid_set_count > 0) {
-		{
+		// Bind the remaining batch.
+		if (descriptor_set_batching && valid_set_count > 0) {
 			result.effect = NativeAppendEffect::NativePrefixOnly;
 			ERR_FAIL_COND_V(p_capture && result.prefix_count >= DrawAppendResult::PREFIX_CAPACITY, result.failure(ERR_PARAMETER_RANGE_ERROR));
-			const auto prefix = draw_graph.add_draw_list_bind_uniform_sets(draw_list.state.pipeline_shader_driver_id, valid_descriptor_ids, first_set_index, valid_set_count);
+			const auto prefix = draw_graph.add_draw_list_bind_uniform_sets(draw_list.state.pipeline_shader_driver_id, VectorView<RDD::UniformSetID>(valid_descriptor_ids, valid_set_count), first_set_index, valid_set_count, batch_has_dynamic_buffers);
 			if (p_capture) {
 				result.prefix_handles[result.prefix_count++] = prefix;
 			}
@@ -9203,28 +9359,44 @@ RenderingDevice::DrawAppendResult RenderingDevice::_draw_list_draw_indirect_reco
 			return result.failure(dependency_error);
 		}
 	}
-	for (uint32_t i = 0; i < draw_list.state.set_count; ++i) {
-		if (!draw_list.state.sets[i].pipeline_expected_format || draw_list.state.sets[i].bound) {
-			continue;
-		}
-		UniformSet *set = uniform_set_owner.get_or_null(draw_list.state.sets[i].uniform_set);
-		if (set) {
-			const Error error = _uniform_set_admit_clear_transfers(set);
-			if (error != OK) {
-				return result.failure(error);
+
+	static_assert(MAX_UNIFORM_SETS <= 32, "Set bitmasks require MAX_UNIFORM_SETS <= 32");
+	auto ctz32 = [](uint32_t p_v) -> uint32_t {
+#if defined(_MSC_VER)
+		unsigned long idx = 0;
+		_BitScanForward(&idx, p_v);
+		return (uint32_t)idx;
+#else
+		return (uint32_t)__builtin_ctz(p_v);
+#endif
+	};
+
+	uint32_t pending_mask = draw_list.state.expected_sets_mask & ~draw_list.state.bound_sets_mask;
+
+	// Reserve pending-clear worker dependencies before descriptor graph prefixes.
+	{
+		uint32_t m = pending_mask;
+		while (m) {
+			uint32_t i = ctz32(m);
+			m &= m - 1u;
+			const DrawList::SetState &set_state = draw_list.state.sets[i];
+			UniformSet *set = set_state.uniform_set_ptr ? set_state.uniform_set_ptr : uniform_set_owner.get_or_null(set_state.uniform_set);
+			if (set) {
+				const Error error = _uniform_set_admit_clear_transfers(set);
+				if (error != OK) {
+					return result.failure(error);
+				}
 			}
 		}
 	}
 
-	// Prepare descriptor sets if the API doesn't use pipeline barriers.
-	if (!driver->api_trait_get(RDD::API_TRAIT_HONORS_PIPELINE_BARRIERS)) {
-		for (uint32_t i = 0; i < draw_list.state.set_count; i++) {
-			if (draw_list.state.sets[i].pipeline_expected_format == 0) {
-				// Nothing expected by this pipeline.
-				continue;
-			}
-
+	if (unlikely(!driver_honors_pipeline_barriers)) {
+		uint32_t m = draw_list.state.expected_sets_mask;
+		while (m) {
+			uint32_t i = ctz32(m);
+			m &= m - 1u;
 			result.effect = NativeAppendEffect::NativePrefixOnly;
+			ERR_FAIL_COND_V(p_capture && result.prefix_count >= DrawAppendResult::PREFIX_CAPACITY, result.failure(ERR_PARAMETER_RANGE_ERROR));
 			const auto prepare = draw_graph.add_draw_list_uniform_set_prepare_for_use(draw_list.state.pipeline_shader_driver_id, draw_list.state.sets[i].uniform_set_driver_id, i);
 			if (p_capture) {
 				result.prefix_handles[result.prefix_count++] = prepare;
@@ -9232,32 +9404,76 @@ RenderingDevice::DrawAppendResult RenderingDevice::_draw_list_draw_indirect_reco
 		}
 	}
 
-	// Bind descriptor sets.
-	for (uint32_t i = 0; i < draw_list.state.set_count; i++) {
-		if (draw_list.state.sets[i].pipeline_expected_format == 0) {
-			continue; // Nothing expected by this pipeline.
-		}
-		if (!draw_list.state.sets[i].bound) {
-			// All good, see if this requires re-binding.
-			result.effect = NativeAppendEffect::NativePrefixOnly;
-			const auto bind = draw_graph.add_draw_list_bind_uniform_set(draw_list.state.pipeline_shader_driver_id, draw_list.state.sets[i].uniform_set_driver_id, i);
-			if (p_capture) {
-				result.prefix_handles[result.prefix_count++] = bind;
-			}
+	// Bind descriptor sets (batching contiguous sets when supported, matching draw_list_draw).
+	if (pending_mask != 0) {
+		RDD::UniformSetID valid_descriptor_ids[MAX_UNIFORM_SETS];
+		uint32_t valid_set_count = 0;
+		uint32_t first_set_index = 0;
+		uint32_t last_set_index = 0;
+		bool batch_has_dynamic_buffers = false;
 
-			UniformSet *uniform_set = uniform_set_owner.get_or_null(draw_list.state.sets[i].uniform_set);
-			ERR_FAIL_NULL_V(uniform_set, result.failure(ERR_INVALID_PARAMETER));
-			_uniform_set_update_shared(uniform_set);
-			{
-				const Error dependency_error = _uniform_set_update_clears(uniform_set);
-				if (dependency_error != OK) {
-					return result.failure(dependency_error);
+		uint32_t m = pending_mask;
+		while (m) {
+			uint32_t i = ctz32(m);
+			m &= m - 1u;
+			DrawList::SetState &set_state = draw_list.state.sets[i];
+
+			if (descriptor_set_batching) {
+				if (valid_set_count == 0) {
+					first_set_index = i;
+					valid_descriptor_ids[0] = set_state.uniform_set_driver_id;
+					valid_set_count = 1;
+					batch_has_dynamic_buffers = set_state.has_dynamic_buffers;
+				} else if (i - last_set_index > 1) {
+					result.effect = NativeAppendEffect::NativePrefixOnly;
+					ERR_FAIL_COND_V(p_capture && result.prefix_count >= DrawAppendResult::PREFIX_CAPACITY, result.failure(ERR_PARAMETER_RANGE_ERROR));
+					const auto bind = draw_graph.add_draw_list_bind_uniform_sets(draw_list.state.pipeline_shader_driver_id, VectorView<RDD::UniformSetID>(valid_descriptor_ids, valid_set_count), first_set_index, valid_set_count, batch_has_dynamic_buffers);
+					if (p_capture) {
+						result.prefix_handles[result.prefix_count++] = bind;
+					}
+					first_set_index = i;
+					valid_set_count = 1;
+					valid_descriptor_ids[0] = set_state.uniform_set_driver_id;
+					batch_has_dynamic_buffers = set_state.has_dynamic_buffers;
+				} else {
+					valid_descriptor_ids[valid_set_count++] = set_state.uniform_set_driver_id;
+					batch_has_dynamic_buffers = batch_has_dynamic_buffers || set_state.has_dynamic_buffers;
+				}
+				last_set_index = i;
+			} else {
+				result.effect = NativeAppendEffect::NativePrefixOnly;
+				ERR_FAIL_COND_V(p_capture && result.prefix_count >= DrawAppendResult::PREFIX_CAPACITY, result.failure(ERR_PARAMETER_RANGE_ERROR));
+				const auto bind = draw_graph.add_draw_list_bind_uniform_set(draw_list.state.pipeline_shader_driver_id, set_state.uniform_set_driver_id, i, set_state.has_dynamic_buffers);
+				if (p_capture) {
+					result.prefix_handles[result.prefix_count++] = bind;
 				}
 			}
 
-			draw_graph.add_draw_list_usages(uniform_set->draw_trackers, uniform_set->draw_trackers_usage);
+			UniformSet *uniform_set = set_state.uniform_set_ptr ? set_state.uniform_set_ptr : uniform_set_owner.get_or_null(set_state.uniform_set);
+			ERR_FAIL_NULL_V(uniform_set, result.failure(ERR_INVALID_PARAMETER));
+			if (uniform_set->last_draw_list_usage_epoch != draw_list_usage_epoch) {
+				_uniform_set_update_shared(uniform_set);
+				{
+					const Error dependency_error = _uniform_set_update_clears(uniform_set);
+					if (dependency_error != OK) {
+						return result.failure(dependency_error);
+					}
+				}
+				uniform_set->last_draw_list_usage_epoch = draw_list_usage_epoch;
+				draw_graph.add_draw_list_usages(uniform_set->draw_trackers, uniform_set->draw_trackers_usage);
+			}
 
-			draw_list.state.sets[i].bound = true;
+			set_state.bound = true;
+			draw_list.state.bound_sets_mask |= (1u << i);
+		}
+
+		if (descriptor_set_batching && valid_set_count > 0) {
+			result.effect = NativeAppendEffect::NativePrefixOnly;
+			ERR_FAIL_COND_V(p_capture && result.prefix_count >= DrawAppendResult::PREFIX_CAPACITY, result.failure(ERR_PARAMETER_RANGE_ERROR));
+			const auto bind = draw_graph.add_draw_list_bind_uniform_sets(draw_list.state.pipeline_shader_driver_id, VectorView<RDD::UniformSetID>(valid_descriptor_ids, valid_set_count), first_set_index, valid_set_count, batch_has_dynamic_buffers);
+			if (p_capture) {
+				result.prefix_handles[result.prefix_count++] = bind;
+			}
 		}
 	}
 
@@ -9430,6 +9646,8 @@ RenderingDevice::DrawAppendResult RenderingDevice::_draw_list_end_recorded(bool 
 	}
 
 	draw_list_bound_textures.clear();
+	draw_list_current_subpass = 0;
+	draw_list_subpass_count = 0;
 
 	result.effect = NativeAppendEffect::Recorded;
 	result.capture_complete = p_capture;
@@ -9495,7 +9713,7 @@ void RenderingDevice::raytracing_list_bind_raytracing_pipeline(RaytracingListID 
 		const uint32_t *pformats = pipeline->set_formats.ptr(); // Pipeline set formats.
 
 		uint32_t first_invalid_set = UINT32_MAX; // All valid by default.
-		switch (driver->api_trait_get(RDD::API_TRAIT_SHADER_CHANGE_INVALIDATION)) {
+		switch (driver_shader_change_invalidation) {
 			case RDD::SHADER_CHANGE_INVALIDATION_ALL_BOUND_UNIFORM_SETS: {
 				first_invalid_set = 0;
 			} break;
@@ -9651,7 +9869,7 @@ void RenderingDevice::raytracing_list_trace_rays(RaytracingListID p_list, uint32
 #endif
 
 	// Prepare descriptor sets if the API doesn't use pipeline barriers.
-	if (!driver->api_trait_get(RDD::API_TRAIT_HONORS_PIPELINE_BARRIERS)) {
+	if (!driver_honors_pipeline_barriers) {
 		for (uint32_t i = 0; i < raytracing_list.state.set_count; i++) {
 			if (raytracing_list.state.sets[i].pipeline_expected_format == 0) {
 				// Nothing expected by this pipeline.
@@ -9750,10 +9968,28 @@ RenderingDevice::ComputeListID RenderingDevice::compute_list_begin() {
 	ERR_FAIL_COND_V_MSG(raytracing_list.active, INVALID_ID, "Only one raytracing list can be active at the same time.");
 
 	compute_list.active = true;
+	compute_list_usage_epoch++;
+	compute_list_barrier_pipeline_pending = false;
+	compute_list_barrier_pc_pending = false;
 
 	draw_graph.add_compute_list_begin();
 
 	return ID_TYPE_COMPUTE_LIST;
+}
+
+void RenderingDevice::_compute_list_flush_barrier_restore(ComputeListID p_list, bool p_flush_pc) {
+	if (compute_list_barrier_pipeline_pending) {
+		compute_list_barrier_pipeline_pending = false;
+		if (compute_list_barrier_state.pipeline.is_valid()) {
+			compute_list_bind_compute_pipeline(p_list, compute_list_barrier_state.pipeline);
+		}
+	}
+	if (p_flush_pc && compute_list_barrier_pc_pending) {
+		compute_list_barrier_pc_pending = false;
+		if (compute_list_barrier_state.push_constant_size > 0) {
+			compute_list_set_push_constant(p_list, compute_list_barrier_state.push_constant_data, compute_list_barrier_state.push_constant_size);
+		}
+	}
 }
 
 void RenderingDevice::compute_list_bind_compute_pipeline(ComputeListID p_list, RID p_compute_pipeline) {
@@ -9763,12 +9999,26 @@ void RenderingDevice::compute_list_bind_compute_pipeline(ComputeListID p_list, R
 	ERR_FAIL_COND(p_list != ID_TYPE_COMPUTE_LIST);
 	ERR_FAIL_COND(!compute_list.active);
 
+#ifndef DEBUG_ENABLED
+	if (!compute_list_barrier_pipeline_pending && !compute_list_barrier_pc_pending &&
+			p_compute_pipeline == compute_list.state.pipeline && p_compute_pipeline.is_valid()) {
+		return; // Redundant state, return before RID lookup.
+	}
+#endif
+
 	const ComputePipeline *pipeline = compute_pipeline_owner.get_or_null(p_compute_pipeline);
 	if (!pipeline) {
 		compute_list.state.pipeline = RID();
 	}
 	ERR_FAIL_NULL(pipeline);
 	ERR_FAIL_COND(pipeline->qualification_return && ((!qualification_recording && !_production_resource_permitted(p_compute_pipeline)) || pipeline->qualification_return->use_closed.load()));
+
+	if (compute_list_barrier_pipeline_pending) {
+		compute_list_barrier_pipeline_pending = false;
+	}
+	if (compute_list_barrier_pc_pending && pipeline->shader != compute_list_barrier_state.pipeline_shader) {
+		compute_list_barrier_pc_pending = false;
+	}
 
 	if (p_compute_pipeline == compute_list.state.pipeline) {
 		return; // Redundant state, return.
@@ -9786,7 +10036,7 @@ void RenderingDevice::compute_list_bind_compute_pipeline(ComputeListID p_list, R
 		const uint32_t *pformats = pipeline->set_formats.ptr(); // Pipeline set formats.
 
 		uint32_t first_invalid_set = UINT32_MAX; // All valid by default.
-		switch (driver->api_trait_get(RDD::API_TRAIT_SHADER_CHANGE_INVALIDATION)) {
+		switch (driver_shader_change_invalidation) {
 			case RDD::SHADER_CHANGE_INVALIDATION_ALL_BOUND_UNIFORM_SETS: {
 				first_invalid_set = 0;
 			} break;
@@ -9805,9 +10055,18 @@ void RenderingDevice::compute_list_bind_compute_pipeline(ComputeListID p_list, R
 			} break;
 		}
 
+		uint32_t expected_mask = 0;
+		uint32_t bound_mask = 0;
 		for (uint32_t i = 0; i < pcount; i++) {
-			compute_list.state.sets[i].bound = compute_list.state.sets[i].bound && i < first_invalid_set;
+			const bool keep_bound = compute_list.state.sets[i].bound && i < first_invalid_set;
+			compute_list.state.sets[i].bound = keep_bound;
 			compute_list.state.sets[i].pipeline_expected_format = pformats[i];
+			if (pformats[i] != 0) {
+				expected_mask |= (1u << i);
+			}
+			if (keep_bound) {
+				bound_mask |= (1u << i);
+			}
 		}
 
 		for (uint32_t i = pcount; i < compute_list.state.set_count; i++) {
@@ -9815,7 +10074,10 @@ void RenderingDevice::compute_list_bind_compute_pipeline(ComputeListID p_list, R
 			compute_list.state.sets[i].bound = false;
 		}
 
+		compute_list.state.expected_sets_mask = expected_mask;
+		compute_list.state.bound_sets_mask = bound_mask;
 		compute_list.state.set_count = pcount; // Update set count.
+		compute_list.state.push_constant_size = 0;
 
 		if (pipeline->push_constant_size) {
 #ifdef DEBUG_ENABLED
@@ -9850,6 +10112,10 @@ void RenderingDevice::compute_list_bind_uniform_set(ComputeListID p_list, RID p_
 			"Attempting to bind a descriptor set (" + itos(p_index) + ") greater than what the hardware supports (" + itos(driver->limit_get(LIMIT_MAX_BOUND_UNIFORM_SETS)) + ").");
 #endif
 
+	if (p_index < compute_list.state.set_count && compute_list.state.sets[p_index].bound && compute_list.state.sets[p_index].uniform_set == p_uniform_set) {
+		return;
+	}
+
 	UniformSet *uniform_set = uniform_set_owner.get_or_null(p_uniform_set);
 	ERR_FAIL_NULL(uniform_set);
 	ERR_FAIL_COND_MSG(_native_immutable_uniform_set_writes(*uniform_set), "An immutable native backing cannot be bound for shader writes.");
@@ -9862,8 +10128,11 @@ void RenderingDevice::compute_list_bind_uniform_set(ComputeListID p_list, RID p_
 
 	compute_list.state.sets[p_index].uniform_set_driver_id = uniform_set->driver_id; // Update set pointer.
 	compute_list.state.sets[p_index].bound = false; // Needs rebind.
+	compute_list.state.bound_sets_mask &= ~(1u << p_index);
 	compute_list.state.sets[p_index].uniform_set_format = uniform_set->format;
 	compute_list.state.sets[p_index].uniform_set = p_uniform_set;
+	compute_list.state.sets[p_index].uniform_set_ptr = uniform_set;
+	compute_list.state.sets[p_index].has_dynamic_buffers = uniform_set->has_dynamic_buffers;
 
 #if 0
 	{ // Validate that textures bound are not attached as framebuffer bindings.
@@ -9887,8 +10156,13 @@ void RenderingDevice::compute_list_set_push_constant(ComputeListID p_list, const
 
 	ERR_FAIL_COND(p_list != ID_TYPE_COMPUTE_LIST);
 	ERR_FAIL_COND(!compute_list.active);
-	ERR_FAIL_COND(compute_list.state.pipeline.is_null());
 	ERR_FAIL_COND_MSG(p_data_size > MAX_PUSH_CONSTANT_SIZE, "Push constants can't be bigger than 128 bytes to maintain compatibility.");
+
+	if (unlikely(compute_list_barrier_pipeline_pending)) {
+		_compute_list_flush_barrier_restore(p_list, false);
+	}
+	compute_list_barrier_pc_pending = false;
+	ERR_FAIL_COND(compute_list.state.pipeline.is_null());
 
 #ifdef DEBUG_ENABLED
 	ERR_FAIL_COND_MSG(p_data_size != compute_list.validation.pipeline_push_constant_size,
@@ -9947,6 +10221,10 @@ RDG::RecordHandle RenderingDevice::_compute_list_dispatch_recorded(ComputeListID
 
 	ERR_FAIL_COND_V(p_list != ID_TYPE_COMPUTE_LIST, RDG::RecordHandle());
 	ERR_FAIL_COND_V(!compute_list.active, RDG::RecordHandle());
+
+	if (unlikely(compute_list_barrier_pipeline_pending || compute_list_barrier_pc_pending)) {
+		_compute_list_flush_barrier_restore(p_list, true);
+	}
 	ERR_FAIL_COND_V(compute_list.state.pipeline.is_null(), RDG::RecordHandle());
 
 #ifdef DEBUG_ENABLED
@@ -10002,88 +10280,104 @@ RDG::RecordHandle RenderingDevice::_compute_list_dispatch_recorded(ComputeListID
 		ERR_FAIL_NULL_V_MSG(uniform_set_owner.get_or_null(compute_list.state.sets[i].uniform_set),
 				RDG::RecordHandle(), "Uniform set (" + itos(i) + ") is invalid or was freed before compute dispatch.");
 	}
+
+	auto ctz32 = [](uint32_t p_v) -> uint32_t {
+#if defined(_MSC_VER)
+		unsigned long idx = 0;
+		_BitScanForward(&idx, p_v);
+		return (uint32_t)idx;
+#else
+		return (uint32_t)__builtin_ctz(p_v);
+#endif
+	};
+
 	// Reserve pending-clear worker dependencies before descriptor graph prefixes.
-	for (uint32_t i = 0; i < compute_list.state.set_count; ++i) {
-		if (!compute_list.state.sets[i].pipeline_expected_format || compute_list.state.sets[i].bound) {
-			continue;
-		}
-		UniformSet *set = uniform_set_owner.get_or_null(compute_list.state.sets[i].uniform_set);
-		if (set) {
-			const Error error = _uniform_set_admit_clear_transfers(set);
-			if (error != OK) {
-				return RDG::RecordHandle();
+	{
+		uint32_t m = compute_list.state.expected_sets_mask & ~compute_list.state.bound_sets_mask;
+		while (m) {
+			uint32_t i = ctz32(m);
+			m &= m - 1u;
+			const ComputeList::SetState &set_state = compute_list.state.sets[i];
+			UniformSet *set = set_state.uniform_set_ptr ? set_state.uniform_set_ptr : uniform_set_owner.get_or_null(set_state.uniform_set);
+			if (set) {
+				const Error error = _uniform_set_admit_clear_transfers(set);
+				if (error != OK) {
+					return RDG::RecordHandle();
+				}
 			}
 		}
 	}
-	thread_local LocalVector<RDD::UniformSetID> valid_descriptor_ids;
-	valid_descriptor_ids.clear();
-	valid_descriptor_ids.resize(compute_list.state.set_count);
 
-	uint32_t valid_set_count = 0;
-	uint32_t first_set_index = 0;
-	uint32_t last_set_index = 0;
-	bool found_first_set = false;
-
-	for (uint32_t i = 0; i < compute_list.state.set_count; i++) {
-		if (compute_list.state.sets[i].pipeline_expected_format == 0) {
-			// Nothing expected by this pipeline.
-			continue;
-		}
-
-		if (!compute_list.state.sets[i].bound && !found_first_set) {
-			first_set_index = i;
-			found_first_set = true;
-		}
-		// Prepare descriptor sets if the API doesn't use pipeline barriers.
-		if (!driver->api_trait_get(RDD::API_TRAIT_HONORS_PIPELINE_BARRIERS)) {
+	if (unlikely(!driver_honors_pipeline_barriers)) {
+		uint32_t m = compute_list.state.expected_sets_mask;
+		while (m) {
+			uint32_t i = ctz32(m);
+			m &= m - 1u;
 			draw_graph.add_compute_list_uniform_set_prepare_for_use(compute_list.state.pipeline_shader_driver_id, compute_list.state.sets[i].uniform_set_driver_id, i);
 		}
 	}
 
 	// Bind descriptor sets.
-	for (uint32_t i = first_set_index; i < compute_list.state.set_count; i++) {
-		if (compute_list.state.sets[i].pipeline_expected_format == 0) {
-			continue; // Nothing expected by this pipeline.
-		}
+	uint32_t pending_mask = compute_list.state.expected_sets_mask & ~compute_list.state.bound_sets_mask;
+	if (pending_mask != 0) {
+		RDD::UniformSetID valid_descriptor_ids[MAX_UNIFORM_SETS];
+		uint32_t valid_set_count = 0;
+		uint32_t first_set_index = 0;
+		uint32_t last_set_index = 0;
+		bool batch_has_dynamic_buffers = false;
 
-		if (!compute_list.state.sets[i].bound) {
+		uint32_t m = pending_mask;
+		while (m) {
+			uint32_t i = ctz32(m);
+			m &= m - 1u;
+			ComputeList::SetState &set_state = compute_list.state.sets[i];
+
 			// Descriptor set batching
 			if (descriptor_set_batching) {
-				// All good, see if this requires re-binding.
-				if (i - last_set_index > 1) {
+				if (valid_set_count == 0) {
+					first_set_index = i;
+					valid_descriptor_ids[0] = set_state.uniform_set_driver_id;
+					valid_set_count = 1;
+					batch_has_dynamic_buffers = set_state.has_dynamic_buffers;
+				} else if (i - last_set_index > 1) {
 					// If the descriptor sets are not contiguous, bind the previous ones and start a new batch.
-					draw_graph.add_compute_list_bind_uniform_sets(compute_list.state.pipeline_shader_driver_id, valid_descriptor_ids, first_set_index, valid_set_count);
+					draw_graph.add_compute_list_bind_uniform_sets(compute_list.state.pipeline_shader_driver_id, VectorView<RDD::UniformSetID>(valid_descriptor_ids, valid_set_count), first_set_index, valid_set_count, batch_has_dynamic_buffers);
 
 					first_set_index = i;
 					valid_set_count = 1;
-					valid_descriptor_ids[0] = compute_list.state.sets[i].uniform_set_driver_id;
+					valid_descriptor_ids[0] = set_state.uniform_set_driver_id;
+					batch_has_dynamic_buffers = set_state.has_dynamic_buffers;
 				} else {
 					// Otherwise, keep storing in the current batch.
-					valid_descriptor_ids[valid_set_count] = compute_list.state.sets[i].uniform_set_driver_id;
-					valid_set_count++;
+					valid_descriptor_ids[valid_set_count++] = set_state.uniform_set_driver_id;
+					batch_has_dynamic_buffers = batch_has_dynamic_buffers || set_state.has_dynamic_buffers;
 				}
 
 				last_set_index = i;
 			} else {
-				draw_graph.add_compute_list_bind_uniform_set(compute_list.state.pipeline_shader_driver_id, compute_list.state.sets[i].uniform_set_driver_id, i);
+				draw_graph.add_compute_list_bind_uniform_set(compute_list.state.pipeline_shader_driver_id, set_state.uniform_set_driver_id, i, set_state.has_dynamic_buffers);
 			}
-			UniformSet *uniform_set = uniform_set_owner.get_or_null(compute_list.state.sets[i].uniform_set);
-			_uniform_set_update_shared(uniform_set);
-			{
-				const Error dependency_error = _uniform_set_update_clears(uniform_set);
-				if (dependency_error != OK) {
-					return RDG::RecordHandle();
+			UniformSet *uniform_set = set_state.uniform_set_ptr ? set_state.uniform_set_ptr : uniform_set_owner.get_or_null(set_state.uniform_set);
+			ERR_FAIL_NULL_V(uniform_set, RDG::RecordHandle());
+			if (uniform_set->last_compute_list_usage_epoch != compute_list_usage_epoch) {
+				_uniform_set_update_shared(uniform_set);
+				{
+					const Error dependency_error = _uniform_set_update_clears(uniform_set);
+					if (dependency_error != OK) {
+						return RDG::RecordHandle();
+					}
 				}
+				uniform_set->last_compute_list_usage_epoch = compute_list_usage_epoch;
+				draw_graph.add_compute_list_usages(uniform_set->draw_trackers, uniform_set->draw_trackers_usage);
 			}
-
-			draw_graph.add_compute_list_usages(uniform_set->draw_trackers, uniform_set->draw_trackers_usage);
-			compute_list.state.sets[i].bound = true;
+			set_state.bound = true;
+			compute_list.state.bound_sets_mask |= (1u << i);
 		}
-	}
 
-	// Bind the remaining batch.
-	if (valid_set_count > 0) {
-		draw_graph.add_compute_list_bind_uniform_sets(compute_list.state.pipeline_shader_driver_id, valid_descriptor_ids, first_set_index, valid_set_count);
+		// Bind the remaining batch.
+		if (valid_set_count > 0) {
+			draw_graph.add_compute_list_bind_uniform_sets(compute_list.state.pipeline_shader_driver_id, VectorView<RDD::UniformSetID>(valid_descriptor_ids, valid_set_count), first_set_index, valid_set_count, batch_has_dynamic_buffers);
+		}
 	}
 	const RDG::RecordHandle recorded = draw_graph.add_compute_list_dispatch(p_x_groups, p_y_groups, p_z_groups);
 	if (reader.is_valid()) {
@@ -10117,6 +10411,10 @@ void RenderingDevice::compute_list_dispatch_threads(ComputeListID p_list, uint32
 
 	ERR_FAIL_COND(p_list != ID_TYPE_COMPUTE_LIST);
 	ERR_FAIL_COND(!compute_list.active);
+
+	if (unlikely(compute_list_barrier_pipeline_pending || compute_list_barrier_pc_pending)) {
+		_compute_list_flush_barrier_restore(p_list, true);
+	}
 	ERR_FAIL_COND(compute_list.state.pipeline.is_null());
 
 #ifdef DEBUG_ENABLED
@@ -10150,6 +10448,10 @@ void RenderingDevice::compute_list_dispatch_indirect(ComputeListID p_list, RID p
 
 	ERR_FAIL_COND(p_list != ID_TYPE_COMPUTE_LIST);
 	ERR_FAIL_COND(!compute_list.active);
+
+	if (unlikely(compute_list_barrier_pipeline_pending || compute_list_barrier_pc_pending)) {
+		_compute_list_flush_barrier_restore(p_list, true);
+	}
 	ERR_FAIL_COND(compute_list.state.pipeline.is_null());
 
 	Buffer *buffer = storage_buffer_owner.get_or_null(p_buffer);
@@ -10202,85 +10504,100 @@ void RenderingDevice::compute_list_dispatch_indirect(ComputeListID p_list, RID p
 		ERR_FAIL_NULL_MSG(uniform_set_owner.get_or_null(compute_list.state.sets[i].uniform_set),
 				"Uniform set (" + itos(i) + ") is invalid or was freed before compute dispatch.");
 	}
+
+	auto ctz32 = [](uint32_t p_v) -> uint32_t {
+#if defined(_MSC_VER)
+		unsigned long idx = 0;
+		_BitScanForward(&idx, p_v);
+		return (uint32_t)idx;
+#else
+		return (uint32_t)__builtin_ctz(p_v);
+#endif
+	};
+
 	// Reserve pending-clear worker dependencies before descriptor graph prefixes.
-	for (uint32_t i = 0; i < compute_list.state.set_count; ++i) {
-		if (!compute_list.state.sets[i].pipeline_expected_format || compute_list.state.sets[i].bound) {
-			continue;
-		}
-		UniformSet *set = uniform_set_owner.get_or_null(compute_list.state.sets[i].uniform_set);
-		if (set) {
-			const Error error = _uniform_set_admit_clear_transfers(set);
-			if (error != OK) {
-				return;
+	{
+		uint32_t m = compute_list.state.expected_sets_mask & ~compute_list.state.bound_sets_mask;
+		while (m) {
+			uint32_t i = ctz32(m);
+			m &= m - 1u;
+			const ComputeList::SetState &set_state = compute_list.state.sets[i];
+			UniformSet *set = set_state.uniform_set_ptr ? set_state.uniform_set_ptr : uniform_set_owner.get_or_null(set_state.uniform_set);
+			if (set) {
+				const Error error = _uniform_set_admit_clear_transfers(set);
+				if (error != OK) {
+					return;
+				}
 			}
 		}
 	}
-	thread_local LocalVector<RDD::UniformSetID> valid_descriptor_ids;
-	valid_descriptor_ids.clear();
-	valid_descriptor_ids.resize(compute_list.state.set_count);
 
-	uint32_t valid_set_count = 0;
-	uint32_t first_set_index = 0;
-	uint32_t last_set_index = 0;
-	bool found_first_set = false;
-
-	for (uint32_t i = 0; i < compute_list.state.set_count; i++) {
-		if (compute_list.state.sets[i].pipeline_expected_format == 0) {
-			// Nothing expected by this pipeline.
-			continue;
-		}
-
-		if (!compute_list.state.sets[i].bound && !found_first_set) {
-			first_set_index = i;
-			found_first_set = true;
-		}
-
-		// Prepare descriptor sets if the API doesn't use pipeline barriers.
-		if (!driver->api_trait_get(RDD::API_TRAIT_HONORS_PIPELINE_BARRIERS)) {
+	if (unlikely(!driver_honors_pipeline_barriers)) {
+		uint32_t m = compute_list.state.expected_sets_mask;
+		while (m) {
+			uint32_t i = ctz32(m);
+			m &= m - 1u;
 			draw_graph.add_compute_list_uniform_set_prepare_for_use(compute_list.state.pipeline_shader_driver_id, compute_list.state.sets[i].uniform_set_driver_id, i);
 		}
 	}
 
 	// Bind descriptor sets.
-	for (uint32_t i = first_set_index; i < compute_list.state.set_count; i++) {
-		if (compute_list.state.sets[i].pipeline_expected_format == 0) {
-			continue; // Nothing expected by this pipeline.
-		}
+	uint32_t pending_mask = compute_list.state.expected_sets_mask & ~compute_list.state.bound_sets_mask;
+	if (pending_mask != 0) {
+		RDD::UniformSetID valid_descriptor_ids[MAX_UNIFORM_SETS];
+		uint32_t valid_set_count = 0;
+		uint32_t first_set_index = 0;
+		uint32_t last_set_index = 0;
+		bool batch_has_dynamic_buffers = false;
 
-		if (!compute_list.state.sets[i].bound) {
-			// All good, see if this requires re-binding.
-			if (i - last_set_index > 1) {
+		uint32_t m = pending_mask;
+		while (m) {
+			uint32_t i = ctz32(m);
+			m &= m - 1u;
+			ComputeList::SetState &set_state = compute_list.state.sets[i];
+
+			if (valid_set_count == 0) {
+				first_set_index = i;
+				valid_descriptor_ids[0] = set_state.uniform_set_driver_id;
+				valid_set_count = 1;
+				batch_has_dynamic_buffers = set_state.has_dynamic_buffers;
+			} else if (i - last_set_index > 1) {
 				// If the descriptor sets are not contiguous, bind the previous ones and start a new batch.
-				draw_graph.add_compute_list_bind_uniform_sets(compute_list.state.pipeline_shader_driver_id, valid_descriptor_ids, first_set_index, valid_set_count);
+				draw_graph.add_compute_list_bind_uniform_sets(compute_list.state.pipeline_shader_driver_id, VectorView<RDD::UniformSetID>(valid_descriptor_ids, valid_set_count), first_set_index, valid_set_count, batch_has_dynamic_buffers);
 
 				first_set_index = i;
 				valid_set_count = 1;
-				valid_descriptor_ids[0] = compute_list.state.sets[i].uniform_set_driver_id;
+				valid_descriptor_ids[0] = set_state.uniform_set_driver_id;
+				batch_has_dynamic_buffers = set_state.has_dynamic_buffers;
 			} else {
 				// Otherwise, keep storing in the current batch.
-				valid_descriptor_ids[valid_set_count] = compute_list.state.sets[i].uniform_set_driver_id;
-				valid_set_count++;
+				valid_descriptor_ids[valid_set_count++] = set_state.uniform_set_driver_id;
+				batch_has_dynamic_buffers = batch_has_dynamic_buffers || set_state.has_dynamic_buffers;
 			}
 
 			last_set_index = i;
 
-			UniformSet *uniform_set = uniform_set_owner.get_or_null(compute_list.state.sets[i].uniform_set);
-			_uniform_set_update_shared(uniform_set);
-			{
-				const Error dependency_error = _uniform_set_update_clears(uniform_set);
-				if (dependency_error != OK) {
-					return;
+			UniformSet *uniform_set = set_state.uniform_set_ptr ? set_state.uniform_set_ptr : uniform_set_owner.get_or_null(set_state.uniform_set);
+			ERR_FAIL_NULL(uniform_set);
+			if (uniform_set->last_compute_list_usage_epoch != compute_list_usage_epoch) {
+				_uniform_set_update_shared(uniform_set);
+				{
+					const Error dependency_error = _uniform_set_update_clears(uniform_set);
+					if (dependency_error != OK) {
+						return;
+					}
 				}
+				uniform_set->last_compute_list_usage_epoch = compute_list_usage_epoch;
+				draw_graph.add_compute_list_usages(uniform_set->draw_trackers, uniform_set->draw_trackers_usage);
 			}
-
-			draw_graph.add_compute_list_usages(uniform_set->draw_trackers, uniform_set->draw_trackers_usage);
-			compute_list.state.sets[i].bound = true;
+			set_state.bound = true;
+			compute_list.state.bound_sets_mask |= (1u << i);
 		}
-	}
 
-	// Bind the remaining batch.
-	if (valid_set_count > 0) {
-		draw_graph.add_compute_list_bind_uniform_sets(compute_list.state.pipeline_shader_driver_id, valid_descriptor_ids, first_set_index, valid_set_count);
+		// Bind the remaining batch.
+		if (valid_set_count > 0) {
+			draw_graph.add_compute_list_bind_uniform_sets(compute_list.state.pipeline_shader_driver_id, VectorView<RDD::UniformSetID>(valid_descriptor_ids, valid_set_count), first_set_index, valid_set_count, batch_has_dynamic_buffers);
+		}
 	}
 
 	draw_graph.add_compute_list_dispatch_indirect(buffer->driver_id, p_offset);
@@ -10318,23 +10635,29 @@ void RenderingDevice::compute_list_add_barrier(ComputeListID p_list) {
 	ERR_FAIL_COND(p_list != ID_TYPE_COMPUTE_LIST);
 	ERR_FAIL_COND(!compute_list.active);
 
+	if (compute_list.state.dispatch_count == 0 && (compute_list_barrier_pipeline_pending || compute_list_barrier_pc_pending)) {
+		return;
+	}
+
 	compute_list_barrier_state = compute_list.state;
 	compute_list_end();
 	compute_list_begin();
 
-	if (compute_list_barrier_state.pipeline.is_valid()) {
-		compute_list_bind_compute_pipeline(p_list, compute_list_barrier_state.pipeline);
-	}
-
+	// Preserve CPU uniform-set bindings for layout-compatible reuse across the barrier
+	// without emitting eager pipeline/push-constant RDG instructions before the next dispatch.
+	compute_list.state.set_count = compute_list_barrier_state.set_count;
 	for (uint32_t i = 0; i < compute_list_barrier_state.set_count; i++) {
 		if (compute_list_barrier_state.sets[i].uniform_set.is_valid()) {
-			compute_list_bind_uniform_set(p_list, compute_list_barrier_state.sets[i].uniform_set, i);
+			compute_list.state.sets[i].uniform_set = compute_list_barrier_state.sets[i].uniform_set;
+			compute_list.state.sets[i].uniform_set_driver_id = compute_list_barrier_state.sets[i].uniform_set_driver_id;
+			compute_list.state.sets[i].uniform_set_format = compute_list_barrier_state.sets[i].uniform_set_format;
+			compute_list.state.sets[i].uniform_set_ptr = compute_list_barrier_state.sets[i].uniform_set_ptr;
+			compute_list.state.sets[i].has_dynamic_buffers = compute_list_barrier_state.sets[i].has_dynamic_buffers;
+			compute_list.state.sets[i].bound = false;
 		}
 	}
-
-	if (compute_list_barrier_state.push_constant_size > 0) {
-		compute_list_set_push_constant(p_list, compute_list_barrier_state.push_constant_data, compute_list_barrier_state.push_constant_size);
-	}
+	compute_list_barrier_pipeline_pending = compute_list_barrier_state.pipeline.is_valid();
+	compute_list_barrier_pc_pending = compute_list_barrier_state.push_constant_size > 0;
 }
 
 void RenderingDevice::_compute_list_add_intra_pass_barrier(ComputeListID p_list) {
@@ -10359,6 +10682,8 @@ RDG::RecordHandle RenderingDevice::_compute_list_end_recorded() {
 	ERR_RENDER_THREAD_GUARD_V(RDG::RecordHandle());
 	ERR_FAIL_COND_V_MSG(_recording_error() != OK, RDG::RecordHandle(), _recording_suspended_message(_recording_error()));
 	ERR_FAIL_COND_V(!compute_list.active, RDG::RecordHandle());
+	compute_list_barrier_pipeline_pending = false;
+	compute_list_barrier_pc_pending = false;
 	const auto recorded = draw_graph.add_compute_list_end();
 	const Ref<NativeHeightRange> reader = native_height_active_checked_range;
 	if (reader.is_valid() && reader->reader_scope) {
@@ -15413,6 +15738,10 @@ void RenderingDevice::draw_command_end_label() {
 	ERR_RENDER_THREAD_GUARD();
 	ERR_FAIL_COND_MSG(_recording_error() != OK, "Recording is suspended during frame fence recovery or readback callbacks.");
 
+	if (!context->is_debug_utils_enabled()) {
+		return;
+	}
+
 	draw_graph.end_label();
 }
 
@@ -17382,11 +17711,16 @@ Error RenderingDevice::initialize(RenderingContextDriver *p_context, DisplayServ
 	err = driver->initialize(device_index, frame_count);
 	ERR_FAIL_COND_V_MSG(err != OK, FAILED, "Failed to initialize driver for device.");
 
+	driver_honors_pipeline_barriers = driver->api_trait_get(RDD::API_TRAIT_HONORS_PIPELINE_BARRIERS);
+	driver_shader_change_invalidation = driver->api_trait_get(RDD::API_TRAIT_SHADER_CHANGE_INVALIDATION);
+
 	if (is_main_instance) {
 		// Only the singleton instance with a display should print this information.
 		String rendering_method;
 		if (OS::get_singleton()->get_current_rendering_method() == "mobile") {
 			rendering_method = "Forward Mobile";
+		} else if (OS::get_singleton()->get_current_rendering_method() == "ange_unified") {
+			rendering_method = "ANGE Unified";
 		} else {
 			rendering_method = "Forward+";
 		}
@@ -19531,7 +19865,7 @@ static_assert(ENUM_MEMBERS_EQUAL(RD::CALLBACK_RESOURCE_USAGE_STORAGE_IMAGE_READ_
 static_assert(ENUM_MEMBERS_EQUAL(RD::CALLBACK_RESOURCE_USAGE_ATTACHMENT_COLOR_READ_WRITE, RDG::RESOURCE_USAGE_ATTACHMENT_COLOR_READ_WRITE));
 static_assert(ENUM_MEMBERS_EQUAL(RD::CALLBACK_RESOURCE_USAGE_ATTACHMENT_DEPTH_STENCIL_READ_WRITE, RDG::RESOURCE_USAGE_ATTACHMENT_DEPTH_STENCIL_READ_WRITE));
 static_assert(ENUM_MEMBERS_EQUAL(RD::CALLBACK_RESOURCE_USAGE_GENERAL, RDG::RESOURCE_USAGE_GENERAL));
-static_assert(ENUM_MEMBERS_EQUAL(RD::CALLBACK_RESOURCE_USAGE_MAX, RDG::RESOURCE_USAGE_MAX));
+static_assert(ENUM_MEMBERS_EQUAL(RD::CALLBACK_RESOURCE_USAGE_MAX, RDG::RESOURCE_USAGE_CALLBACK_MAX));
 
 // Capture original producer outcomes after the caller has admitted the operation.
 // The copied identity does not itself grant operation or resource permission.

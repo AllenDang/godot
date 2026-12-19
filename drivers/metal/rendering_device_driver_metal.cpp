@@ -433,6 +433,7 @@ void RenderingDeviceDriverMetal::drain_completion_records() {
 #include <os/signpost.h>
 
 #include <algorithm>
+#include <string>
 
 #ifndef MTLGPUAddress
 typedef uint64_t MTLGPUAddress;
@@ -740,16 +741,20 @@ RDD::TextureID RenderingDeviceDriverMetal::texture_create(const TextureFormat &p
 
 	MTL::ResourceOptions options = 0;
 	bool is_linear = false;
+	bool is_memoryless = false;
 #if defined(VISIONOS_ENABLED)
 	const bool supports_memoryless = true;
 #else
-	GODOT_CLANG_WARNING_PUSH_AND_IGNORE("-Wdeprecated-declarations")
-	const bool supports_memoryless = (*device_properties).features.highestFamily >= MTL::GPUFamilyApple2 && (*device_properties).features.highestFamily < MTL::GPUFamilyMac1;
-	GODOT_CLANG_WARNING_POP
+	const bool supports_memoryless = device->supportsFamily(MTL::GPUFamilyApple2);
 #endif
-	if (supports_memoryless && p_format.usage_bits & TEXTURE_USAGE_TRANSIENT_BIT) {
-		options = base_hazard_tracking | MTL::ResourceStorageModeMemoryless;
-		desc->setStorageMode(MTL::StorageModeMemoryless);
+	const bool fbfetch_enabled = OS::get_singleton() == nullptr || OS::get_singleton()->get_environment("GODOT_MTL_DISABLE_FBFETCH") != "1";
+	const bool external_non_tile_usage = flags::any(p_format.usage_bits,
+			TEXTURE_USAGE_SAMPLING_BIT | TEXTURE_USAGE_STORAGE_BIT | TEXTURE_USAGE_STORAGE_ATOMIC_BIT |
+					TEXTURE_USAGE_CPU_READ_BIT | TEXTURE_USAGE_CAN_COPY_FROM_BIT | TEXTURE_USAGE_CAN_UPDATE_BIT | TEXTURE_USAGE_CAN_COPY_TO_BIT);
+	const bool input_without_fbfetch = (p_format.usage_bits & TEXTURE_USAGE_INPUT_ATTACHMENT_BIT) && !fbfetch_enabled;
+	if (supports_memoryless && (p_format.usage_bits & TEXTURE_USAGE_TRANSIENT_BIT) && !external_non_tile_usage && !input_without_fbfetch) {
+		options = base_hazard_tracking;
+		is_memoryless = true;
 	} else {
 		options = base_hazard_tracking | MTL::ResourceCPUCacheModeDefaultCache;
 		if (p_format.usage_bits & TEXTURE_USAGE_CPU_READ_BIT) {
@@ -764,6 +769,11 @@ RDD::TextureID RenderingDeviceDriverMetal::texture_create(const TextureFormat &p
 		}
 	}
 	desc->setResourceOptions(options);
+	if (is_memoryless) {
+		// The bundled metal-cpp aliases ResourceStorageModeMemoryless to Private.
+		// Set the typed property last so the combined options cannot overwrite it.
+		desc->setStorageMode(MTL::StorageModeMemoryless);
+	}
 
 	MTL::TextureUsage usage = desc->usage();
 	if (p_format.usage_bits & TEXTURE_USAGE_SAMPLING_BIT) {
@@ -781,7 +791,7 @@ RDD::TextureID RenderingDeviceDriverMetal::texture_create(const TextureFormat &p
 		usage |= MTL::TextureUsageRenderTarget;
 	}
 
-	if (p_format.usage_bits & TEXTURE_USAGE_INPUT_ATTACHMENT_BIT) {
+	if ((p_format.usage_bits & TEXTURE_USAGE_INPUT_ATTACHMENT_BIT) && !is_memoryless) {
 		usage |= MTL::TextureUsageShaderRead;
 	}
 
@@ -2154,16 +2164,32 @@ RDD::ShaderID RenderingDeviceDriverMetal::shader_create_from_container(const Ref
 	SHA256Digest prewarmed_key;
 	PipelineType pipeline_type = PIPELINE_TYPE_RASTERIZATION;
 	Vector<uint8_t> decompressed_code;
+	bool frag_is_position_invariant = false;
+	bool frag_disable_fast_math = false;
+	PackedByteArray frag_compressed_code;
+	uint32_t frag_code_compression_flags = 0;
+	uint32_t frag_code_decompressed_size = 0;
+	uint32_t frag_source_size = 0;
 	for (uint32_t shader_index = 0; shader_index < shaders.size(); shader_index++) {
 		NS::SharedPtr<NS::AutoreleasePool> pool = NS::TransferPtr(NS::AutoreleasePool::alloc()->init());
 		const RenderingShaderContainer::Shader &shader = shaders[shader_index];
 		const RSCM::StageData &shader_data = mtl_shaders[shader_index];
+		if (shader.shader_stage == RDD::ShaderStage::SHADER_STAGE_FRAGMENT) {
+			frag_is_position_invariant = shader_data.is_position_invariant;
+			frag_compressed_code = shader.code_compressed_bytes;
+			frag_code_compression_flags = shader.code_compression_flags;
+			frag_code_decompressed_size = shader.code_decompressed_size;
+			frag_source_size = shader_data.source_size;
+		}
 
 		if (shader.shader_stage == RDD::ShaderStage::SHADER_STAGE_COMPUTE) {
 			pipeline_type = PIPELINE_TYPE_COMPUTE;
 		}
 		ERR_FAIL_COND_V(shader_data.source_size == 0 || shader_data.compile_path_version != 1 || shader_data.supports_fast_math > 1 || shader_data.is_position_invariant > 1, RDD::ShaderID());
 		const bool effective_disable = ShaderCompilePolicy::effective_disable(shader_container->get_compile_flags(), shader_data.supports_fast_math);
+		if (shader.shader_stage == RDD::ShaderStage::SHADER_STAGE_FRAGMENT) {
+			frag_disable_fast_math = effective_disable;
+		}
 		ERR_FAIL_COND_V(shader_data.effective_disable_fast_math != uint32_t(effective_disable), RDD::ShaderID());
 		const uint64_t payload_size = uint64_t(shader_data.source_size) + shader_data.library_size;
 		ERR_FAIL_COND_V(payload_size != (shader.code_decompressed_size ? shader.code_decompressed_size : uint64_t(shader.code_compressed_bytes.size())), RDD::ShaderID());
@@ -2252,45 +2278,44 @@ RDD::ShaderID RenderingDeviceDriverMetal::shader_create_from_container(const Ref
 			audit["phase"] = "binary_load";
 			cd->creation_seq = ShaderCompileAudit::emit(audit);
 #endif
-#if DEV_ENABLED
-			NS::SharedPtr<NS::String> source = NS::TransferPtr(NS::String::alloc()->init((void *)decompressed_code.ptr(), shader_data.source_size, NS::UTF8StringEncoding));
-#endif
 			dispatch_data_t binary = dispatch_data_create(decompressed_code.ptr() + shader_data.source_size, shader_data.library_size, dispatch_get_main_queue(), DISPATCH_DATA_DESTRUCTOR_DEFAULT);
-			library = MDLibrary::create(cd, device,
-#if DEV_ENABLED
-					source.get(),
-#endif
-					binary);
+			library = MDLibrary::create(cd, device, binary);
 			dispatch_release(binary);
-		} else if (_shader_load_strategy == ShaderLoadStrategy::LAZY) {
-			// Retain compact zstd-compressed MSL bytes instead of an eagerly decompressed NS::String
-			// (BUG-188B). Decompressed transiently inside MDLazyLibrary::_load_locked().
-			const uint32_t decomp_size = shader.code_decompressed_size ? shader.code_decompressed_size : uint32_t(shader.code_compressed_bytes.size());
-			library = MDLibrary::create_lazy_compressed(cd, device, shader.code_compressed_bytes, decomp_size, shader_data.source_size, shader.code_compression_flags, options.get());
-#if TARGET_OS_OSX
-			// BUG-M1: Do not attach offline xcrun -O3 .metallib AirCacheSpec by default when
-			// MTLBinaryArchive persistence is active. Switching a render shader from runtime
-			// MSL (Run 1) to xcrun -O3 .metallib (Run 2) changes its MTL::Function hash and
-			// causes 100% MTLBinaryArchive misses across runs. Pre-baked AOT .metallib units
-			// from .pck use the shader_data.library_size > 0 branch above and are unaffected.
-			if (library &&
-					render_air_cache_enabled &&
-					pipeline_cache_mode == PipelineCacheMode::PERSIST &&
-					!mtl_reflection_data.needs_debug_logging() &&
-					(shader.shader_stage == RDD::SHADER_STAGE_VERTEX ||
-							shader.shader_stage == RDD::SHADER_STAGE_FRAGMENT) &&
-					shader_data.source_size >= RENDER_AIR_CACHE_MIN_SOURCE_BYTES) {
-				MDLibrary::AirCacheSpec air_spec;
-				air_spec.path = _pipeline_get_air_cache_dir().path_join(String::hex_encode_buffer(key_bytes.ptr(), key_bytes.size()) + ".metallib");
-				air_spec.msl_version = mtl_reflection_data.msl_version;
-				air_spec.position_invariant = shader_data.is_position_invariant != 0;
-				air_spec.disable_fast_math = effective_disable;
-				library->set_air_cache_spec(air_spec);
-			}
-#endif
 		} else {
-			NS::SharedPtr<NS::String> source = NS::TransferPtr(NS::String::alloc()->init((void *)decompressed_code.ptr(), shader_data.source_size, NS::UTF8StringEncoding));
-			library = MDLibrary::create(cd, device, source.get(), options.get(), _shader_load_strategy);
+			const ShaderLoadStrategy stage_strategy = (_shader_load_strategy == ShaderLoadStrategy::LAZY ||
+					(shader.shader_stage == RDD::SHADER_STAGE_FRAGMENT && mtl_reflection_data.uses_framebuffer_fetch()))
+					? ShaderLoadStrategy::LAZY
+					: _shader_load_strategy;
+			if (stage_strategy == ShaderLoadStrategy::LAZY) {
+				// Retain compact zstd-compressed MSL bytes instead of an eagerly decompressed NS::String
+				// (BUG-188B). Decompressed transiently inside MDLazyLibrary::_load_locked().
+				const uint32_t decomp_size = shader.code_decompressed_size ? shader.code_decompressed_size : uint32_t(shader.code_compressed_bytes.size());
+				library = MDLibrary::create_lazy_compressed(cd, device, shader.code_compressed_bytes, decomp_size, shader_data.source_size, shader.code_compression_flags, options.get());
+#if TARGET_OS_OSX
+				// BUG-M1: Do not attach offline xcrun -O3 .metallib AirCacheSpec by default when
+				// MTLBinaryArchive persistence is active. Switching a render shader from runtime
+				// MSL (Run 1) to xcrun -O3 .metallib (Run 2) changes its MTL::Function hash and
+				// causes 100% MTLBinaryArchive misses across runs. Pre-baked AOT .metallib units
+				// from .pck use the shader_data.library_size > 0 branch above and are unaffected.
+				if (library &&
+						render_air_cache_enabled &&
+						pipeline_cache_mode == PipelineCacheMode::PERSIST &&
+						!mtl_reflection_data.needs_debug_logging() &&
+						(shader.shader_stage == RDD::SHADER_STAGE_VERTEX ||
+								shader.shader_stage == RDD::SHADER_STAGE_FRAGMENT) &&
+						shader_data.source_size >= RENDER_AIR_CACHE_MIN_SOURCE_BYTES) {
+					MDLibrary::AirCacheSpec air_spec;
+					air_spec.path = _pipeline_get_air_cache_dir().path_join(String::hex_encode_buffer(key_bytes.ptr(), key_bytes.size()) + ".metallib");
+					air_spec.msl_version = mtl_reflection_data.msl_version;
+					air_spec.position_invariant = shader_data.is_position_invariant != 0;
+					air_spec.disable_fast_math = effective_disable;
+					library->set_air_cache_spec(air_spec);
+				}
+#endif
+			} else {
+				NS::SharedPtr<NS::String> source = NS::TransferPtr(NS::String::alloc()->init((void *)decompressed_code.ptr(), shader_data.source_size, NS::UTF8StringEncoding));
+				library = MDLibrary::create(cd, device, source.get(), options.get(), stage_strategy);
+			}
 		}
 
 		shader_cache_set_entry(library_key, cd);
@@ -2393,9 +2418,18 @@ RDD::ShaderID RenderingDeviceDriverMetal::shader_create_from_container(const Ref
 				libraries[RDD::ShaderStage::SHADER_STAGE_FRAGMENT]);
 		rs->fragment_output_mask = refl.fragment_output_mask;
 		rs->has_msl_fragment_color_output = mtl_reflection_data.has_msl_fragment_color_output();
+		rs->needs_debug_logging = mtl_reflection_data.needs_debug_logging();
+		rs->frag_is_position_invariant = frag_is_position_invariant;
+		rs->frag_disable_fast_math = frag_disable_fast_math;
+		rs->msl_version = mtl_reflection_data.msl_version;
+		rs->frag_compressed_code = frag_compressed_code;
+		rs->frag_code_compression_flags = frag_code_compression_flags;
+		rs->frag_code_decompressed_size = frag_code_decompressed_size;
+		rs->frag_source_size = frag_source_size;
 		shader = rs;
 	}
 
+	shader->uses_framebuffer_fetch = mtl_reflection_data.uses_framebuffer_fetch();
 	shader->push_constants.stages = refl.push_constant_stages;
 	shader->push_constants.size = refl.push_constant_size;
 	shader->push_constants.binding = mtl_reflection_data.push_constant_binding;
@@ -2614,6 +2648,9 @@ RDD::UniformSetID RenderingDeviceDriverMetal::uniform_set_create(VectorView<Boun
 					ADD_USAGE(buffer->buffer.get(), ui.active_stages, ui.usage);
 				} break;
 				case UNIFORM_TYPE_INPUT_ATTACHMENT: {
+					if (shader->uses_framebuffer_fetch) {
+						break;
+					}
 					size_t count = uniform.ids.size();
 					for (size_t j = 0; j < count; j += 1) {
 						MTL::Texture *texture = ((TextureInfo *)uniform.ids[j].id)->texture.get();
@@ -2653,33 +2690,62 @@ RDD::UniformSetID RenderingDeviceDriverMetal::uniform_set_create(VectorView<Boun
 
 		if (!is_dynamic) {
 			const bool unified_shared = device->hasUnifiedMemory();
-			set->arg_buffer = allocator->new_buffer(shader_set.buffer_size, base_hazard_tracking | (unified_shared ? MTL::ResourceStorageModeShared : MTL::ResourceStorageModePrivate));
-			if (!set->arg_buffer.buffer) {
-				memdelete(set);
-				ERR_FAIL_V_MSG(UniformSetID(), "Failed to allocate Metal argument buffer.");
-			}
-			if (shader_set.buffer_sizes.resource_count != 0 &&
-					!shader_set.buffer_sizes.write_address(arg_buffer_data.ptrw(), set->arg_buffer.buffer->gpuAddress())) {
-				allocator->free_buffer(set->arg_buffer);
-				memdelete(set);
-				ERR_FAIL_V_MSG(UniformSetID(), "Metal buffer-size table address overflow.");
-			}
-#if DEV_ENABLED
-			char label[64];
-			snprintf(label, sizeof(label), "Uniform Set %u", p_set_index);
-			set->arg_buffer.buffer->setLabel(NS::String::string(label, NS::UTF8StringEncoding));
-#endif
-			if (unified_shared) {
-				memcpy(set->arg_buffer.buffer->contents(), arg_buffer_data.ptr(), arg_buffer_data.size());
+			MTL::Buffer *arena_buf = nullptr;
+			uint32_t arena_off = 0;
+			uint16_t arena_bucket = UINT16_MAX;
+			uint16_t arena_chunk = 0;
+			if (unified_shared && _arg_buffer_arena.allocate(shader_set.buffer_size, allocator, base_hazard_tracking, _enable_debug_labels, arena_buf, arena_off, arena_bucket, arena_chunk)) {
+				if (shader_set.buffer_sizes.resource_count != 0 &&
+						!shader_set.buffer_sizes.write_address(arg_buffer_data.ptrw(), arena_buf->gpuAddress(), arena_off)) {
+					_arg_buffer_arena.release(arena_bucket, arena_chunk, arena_off);
+					memdelete(set);
+					ERR_FAIL_V_MSG(UniformSetID(), "Metal buffer-size table address overflow.");
+				}
+				set->arg_buffer_ptr = arena_buf;
+				set->arg_buffer_offset = arena_off;
+				set->arg_arena_bucket = arena_bucket;
+				set->arg_arena_chunk = arena_chunk;
+				if (!arg_buffer_data.is_empty()) {
+					memcpy(static_cast<uint8_t *>(arena_buf->contents()) + arena_off, arg_buffer_data.ptr(), arg_buffer_data.size());
+				}
 			} else {
-				const Error copy_error = _copy_queue_copy_to_buffer(arg_buffer_data, set->arg_buffer.buffer.get());
-				if (copy_error != OK) {
-					// Refusal happens before this destination is encoded. Any earlier
-					// flushed prefix remains in the original Frame completion reports.
-					last_uniform_set_create_error = copy_error;
+				const uint32_t alloc_size = MAX(shader_set.buffer_size, 64u);
+				const MTL::ResourceOptions storage_opts = unified_shared
+						? (MTL::ResourceStorageModeShared | MTL::ResourceCPUCacheModeWriteCombined)
+						: MTL::ResourceStorageModePrivate;
+				set->arg_buffer = allocator->new_buffer(alloc_size, base_hazard_tracking | storage_opts);
+				if (!set->arg_buffer.buffer) {
+					memdelete(set);
+					ERR_FAIL_V_MSG(UniformSetID(), "Failed to allocate Metal argument buffer.");
+				}
+				if (shader_set.buffer_sizes.resource_count != 0 &&
+						!shader_set.buffer_sizes.write_address(arg_buffer_data.ptrw(), set->arg_buffer.buffer->gpuAddress())) {
 					allocator->free_buffer(set->arg_buffer);
 					memdelete(set);
-					return UniformSetID();
+					ERR_FAIL_V_MSG(UniformSetID(), "Metal buffer-size table address overflow.");
+				}
+				set->arg_buffer_ptr = set->arg_buffer.buffer.get();
+				set->arg_buffer_offset = 0;
+				set->arg_arena_bucket = UINT16_MAX;
+				if (_enable_debug_labels) {
+					char label[64];
+					snprintf(label, sizeof(label), "Uniform Set %u", p_set_index);
+					set->arg_buffer.buffer->setLabel(NS::String::string(label, NS::UTF8StringEncoding));
+				}
+				if (!arg_buffer_data.is_empty()) {
+					if (unified_shared) {
+						memcpy(set->arg_buffer.buffer->contents(), arg_buffer_data.ptr(), arg_buffer_data.size());
+					} else {
+						const Error copy_error = _copy_queue_copy_to_buffer(arg_buffer_data, set->arg_buffer.buffer.get());
+						if (copy_error != OK) {
+							// Refusal happens before this destination is encoded. Any earlier
+							// flushed prefix remains in the original Frame completion reports.
+							last_uniform_set_create_error = copy_error;
+							allocator->free_buffer(set->arg_buffer);
+							memdelete(set);
+							return UniformSetID();
+						}
+					}
 				}
 			}
 		} else {
@@ -2700,10 +2766,100 @@ RDD::UniformSetID RenderingDeviceDriverMetal::uniform_set_create(VectorView<Boun
 	return UniformSetID(set);
 }
 
+bool RenderingDeviceDriverMetal::MDArgBufferArena::allocate(uint32_t p_size, MetalAllocator *p_allocator, MTL::ResourceOptions p_base_hazard_tracking, bool p_debug_labels, MTL::Buffer *&r_buffer, uint32_t &r_offset, uint16_t &r_bucket, uint16_t &r_chunk) {
+	const uint32_t req_size = round_up_to_alignment(MAX(p_size, 64u), min_align);
+	if (req_size > BUCKET_SIZES[BUCKET_COUNT - 1]) {
+		r_bucket = UINT16_MAX;
+		return false;
+	}
+	uint16_t bucket = 0;
+	while (bucket < BUCKET_COUNT && BUCKET_SIZES[bucket] < req_size) {
+		bucket++;
+	}
+	const uint32_t slot_size = round_up_to_alignment(BUCKET_SIZES[bucket], min_align);
+	if (slot_size > BUCKET_SIZES[BUCKET_COUNT - 1]) {
+		r_bucket = UINT16_MAX;
+		return false;
+	}
+
+	MutexLock lock(mutex);
+	LocalVector<FreeSlot> &fl = free_lists[bucket];
+	if (!fl.is_empty()) {
+		const FreeSlot slot = fl[fl.size() - 1];
+		fl.remove_at(fl.size() - 1);
+		r_buffer = chunks[slot.chunk_index].buffer.buffer.get();
+		r_offset = slot.offset;
+		r_bucket = bucket;
+		r_chunk = slot.chunk_index;
+		return true;
+	}
+
+	for (uint32_t ci = 0; ci < chunks.size(); ci++) {
+		Chunk &c = chunks[ci];
+		const uint32_t aligned_head = round_up_to_alignment(c.head, min_align);
+		if (aligned_head + slot_size <= CHUNK_SIZE) {
+			c.head = aligned_head + slot_size;
+			r_buffer = c.buffer.buffer.get();
+			r_offset = aligned_head;
+			r_bucket = bucket;
+			r_chunk = static_cast<uint16_t>(ci);
+			return true;
+		}
+	}
+
+	if (chunks.size() >= UINT16_MAX) {
+		r_bucket = UINT16_MAX;
+		return false;
+	}
+
+	Chunk new_chunk;
+	new_chunk.buffer = p_allocator->new_buffer(CHUNK_SIZE, p_base_hazard_tracking | MTL::ResourceStorageModeShared | MTL::ResourceCPUCacheModeWriteCombined);
+	if (!new_chunk.buffer.buffer) {
+		r_bucket = UINT16_MAX;
+		return false;
+	}
+	if (p_debug_labels) {
+		new_chunk.buffer.buffer->setLabel(MTLSTR("Argument Buffer Arena"));
+	}
+	new_chunk.head = slot_size;
+	const uint16_t chunk_idx = static_cast<uint16_t>(chunks.size());
+	chunks.push_back(std::move(new_chunk));
+	r_buffer = chunks[chunk_idx].buffer.buffer.get();
+	r_offset = 0;
+	r_bucket = bucket;
+	r_chunk = chunk_idx;
+	return true;
+}
+
+void RenderingDeviceDriverMetal::MDArgBufferArena::release(uint16_t p_bucket, uint16_t p_chunk, uint32_t p_offset) {
+	if (p_bucket >= BUCKET_COUNT) {
+		return;
+	}
+	MutexLock lock(mutex);
+	free_lists[p_bucket].push_back({ p_chunk, p_offset });
+}
+
+void RenderingDeviceDriverMetal::MDArgBufferArena::clear(MetalAllocator *p_allocator) {
+	MutexLock lock(mutex);
+	for (uint32_t b = 0; b < BUCKET_COUNT; b++) {
+		free_lists[b].clear();
+	}
+	if (p_allocator != nullptr) {
+		for (uint32_t i = 0; i < chunks.size(); i++) {
+			p_allocator->free_buffer(chunks[i].buffer);
+		}
+	}
+	chunks.clear();
+}
+
 void RenderingDeviceDriverMetal::uniform_set_free(UniformSetID p_uniform_set) {
 	NS::SharedPtr<NS::AutoreleasePool> autorelease_pool = NS::TransferPtr(NS::AutoreleasePool::alloc()->init());
 	MDUniformSet *obj = (MDUniformSet *)p_uniform_set.id;
-	allocator->free_buffer(obj->arg_buffer);
+	if (obj->arg_arena_bucket != UINT16_MAX) {
+		_arg_buffer_arena.release(obj->arg_arena_bucket, obj->arg_arena_chunk, obj->arg_buffer_offset);
+	} else if (obj->arg_buffer.buffer) {
+		allocator->free_buffer(obj->arg_buffer);
+	}
 	memdelete(obj);
 }
 
@@ -5353,6 +5509,7 @@ RDD::RenderPassID RenderingDeviceDriverMetal::render_pass_create(VectorView<Atta
 	for (uint32_t i = 0; i < p_attachments.size(); i++) {
 		const Attachment &a = p_attachments[i];
 		MDAttachment &mda = attachments[i];
+		mda.index = i;
 		MTL::PixelFormat format = pf.getMTLPixelFormat(a.format);
 		mda.format = format;
 		if (a.samples > TEXTURE_SAMPLES_1) {
@@ -5374,7 +5531,9 @@ RDD::RenderPassID RenderingDeviceDriverMetal::render_pass_create(VectorView<Atta
 			mda.type |= MDAttachmentType::Color;
 		}
 	}
-	MDRenderPass *obj = memnew(MDRenderPass(std::move(attachments), std::move(subpasses)));
+	const bool allow_tile_fusion = device->supportsFamily(MTL::GPUFamilyApple2) &&
+			(OS::get_singleton() == nullptr || OS::get_singleton()->get_environment("GODOT_MTL_DISABLE_FBFETCH") != "1");
+	MDRenderPass *obj = memnew(MDRenderPass(std::move(attachments), std::move(subpasses), allow_tile_fusion));
 	return RenderPassID(obj);
 }
 
@@ -5839,6 +5998,7 @@ bool RenderingDeviceDriverMetal::RenderPipelineCacheKey::operator==(const Render
 	if (cached_hash != p_rhs.cached_hash ||
 			shader_id != p_rhs.shader_id ||
 			vertex_format_id != p_rhs.vertex_format_id ||
+			frag_slot_remap_key != p_rhs.frag_slot_remap_key ||
 			render_primitive != p_rhs.render_primitive ||
 			dynamic_state != p_rhs.dynamic_state ||
 			color_format_count != p_rhs.color_format_count ||
@@ -5901,6 +6061,7 @@ uint64_t RenderingDeviceDriverMetal::RenderPipelineCacheKey::hash64() const {
 	mix_u64(cached_hash);
 	mix_u64(shader_id);
 	mix_u64(vertex_format_id);
+	mix_u64(frag_slot_remap_key);
 	mix_u64((uint64_t(render_primitive) << 32) | uint64_t(dynamic_state));
 	mix_u64((uint64_t(color_format_count) << 32) | (uint64_t(depth_format) << 16) | uint64_t(stencil_format));
 	for (uint32_t i = 0; i < color_format_count; ++i) {
@@ -5962,6 +6123,206 @@ bool RenderingDeviceDriverMetal::ComputePipelineCacheKey::operator==(const Compu
 	return true;
 }
 
+std::shared_ptr<MDLibrary> RenderingDeviceDriverMetal::_get_or_create_remapped_frag_library(MDRenderShader *p_shader, const uint32_t *p_out_slots, uint32_t p_out_count, const uint32_t *p_in_slots, uint32_t p_in_count) {
+	if (!p_shader || !p_shader->frag) {
+		return nullptr;
+	}
+
+	const bool check_in = p_shader->uses_framebuffer_fetch && p_in_slots != nullptr && p_in_count > 0;
+	bool is_identity = true;
+	if (p_out_slots != nullptr) {
+		for (uint32_t i = 0; i < p_out_count; i++) {
+			if (p_out_slots[i] != UINT32_MAX && p_out_slots[i] != i) {
+				is_identity = false;
+				break;
+			}
+		}
+	}
+	if (is_identity && check_in) {
+		for (uint32_t i = 0; i < p_in_count; i++) {
+			if (p_in_slots[i] != UINT32_MAX && p_in_slots[i] != i) {
+				is_identity = false;
+				break;
+			}
+		}
+	}
+	if (is_identity) {
+		return p_shader->frag;
+	}
+
+	uint64_t slot_key = 0;
+	bool can_key_slots = p_out_count <= 8 && (!check_in || p_in_count <= 8);
+	if (can_key_slots) {
+		uint32_t out_packed = 0xFFFFFFFFu;
+		if (p_out_slots != nullptr) {
+			for (uint32_t i = 0; i < p_out_count; i++) {
+				const uint32_t v = p_out_slots[i];
+				if (v != UINT32_MAX && v >= 15u) {
+					can_key_slots = false;
+					break;
+				}
+				const uint32_t nib = (v == UINT32_MAX) ? 0xFu : (v & 0xFu);
+				out_packed = (out_packed & ~(0xFu << (i * 4u))) | (nib << (i * 4u));
+			}
+		}
+		uint32_t in_packed = 0xFFFFFFFFu;
+		if (can_key_slots && check_in) {
+			for (uint32_t i = 0; i < p_in_count; i++) {
+				const uint32_t v = p_in_slots[i];
+				if (v != UINT32_MAX && v >= 15u) {
+					can_key_slots = false;
+					break;
+				}
+				const uint32_t nib = (v == UINT32_MAX) ? 0xFu : (v & 0xFu);
+				in_packed = (in_packed & ~(0xFu << (i * 4u))) | (nib << (i * 4u));
+			}
+		}
+		slot_key = (uint64_t(in_packed) << 32u) | uint64_t(out_packed);
+	}
+
+	if (can_key_slots) {
+		MutexLock shader_lock(p_shader->remapped_frag_mutex);
+		for (const MDRenderShader::RemappedFragCacheItem &item : p_shader->remapped_frag_slot_cache) {
+			if (item.slot_key == slot_key) {
+				return item.lib;
+			}
+		}
+	}
+
+	if (p_shader->frag_source_size == 0 || p_shader->frag_compressed_code.is_empty()) {
+		return p_shader->frag;
+	}
+
+	Vector<uint8_t> decompressed_code;
+	const uint8_t *src_bytes = nullptr;
+	if (p_shader->frag_code_decompressed_size > 0) {
+		decompressed_code.resize(p_shader->frag_code_decompressed_size);
+		Ref<RenderingShaderContainer> container = shader_container_format->create_container();
+		if (!container->decompress_code(p_shader->frag_compressed_code.ptr(), p_shader->frag_compressed_code.size(), p_shader->frag_code_compression_flags, decompressed_code.ptrw(), decompressed_code.size())) {
+			ERR_PRINT(vformat("Failed to decompress fragment shader '%s' for subpass slot remap.", String::utf8(p_shader->name.get_data())));
+			return p_shader->frag;
+		}
+		src_bytes = decompressed_code.ptr();
+	} else {
+		src_bytes = p_shader->frag_compressed_code.ptr();
+	}
+
+	const uint32_t avail_len = p_shader->frag_code_decompressed_size > 0 ? p_shader->frag_code_decompressed_size : (uint32_t)p_shader->frag_compressed_code.size();
+	if (p_shader->frag_source_size > avail_len) {
+		return p_shader->frag;
+	}
+
+	std::string src(reinterpret_cast<const char *>(src_bytes), p_shader->frag_source_size);
+	const size_t nul_pos = src.find('\0');
+	if (nul_pos != std::string::npos) {
+		src.resize(nul_pos);
+	}
+	if (src.empty()) {
+		return p_shader->frag;
+	}
+
+	// SPIRV-Cross puts color outputs in a struct before main0 and framebuffer
+	// fetch inputs in its parameters. Stage attributes can precede "fragment".
+	size_t frag_pos = src.find(" main0(");
+	if (frag_pos == std::string::npos) {
+		frag_pos = src.size();
+	}
+
+	auto remap_section = [](const std::string &p_str, size_t p_begin, size_t p_end, const uint32_t *p_slots, uint32_t p_count) -> std::string {
+		if (!p_slots || p_count == 0 || p_begin >= p_end) {
+			return p_str.substr(p_begin, p_end - p_begin);
+		}
+		std::string out;
+		out.reserve(p_end - p_begin + 16);
+		static constexpr const char *kTag = "[[color(";
+		static constexpr size_t kTagLen = 8;
+		size_t cur = p_begin;
+		while (cur < p_end) {
+			size_t hit = p_str.find(kTag, cur);
+			if (hit == std::string::npos || hit >= p_end) {
+				out.append(p_str, cur, p_end - cur);
+				break;
+			}
+			out.append(p_str, cur, hit + kTagLen - cur);
+			size_t num_start = hit + kTagLen;
+			size_t num_end = num_start;
+			uint32_t val = 0;
+			while (num_end < p_end && p_str[num_end] >= '0' && p_str[num_end] <= '9') {
+				val = val * 10u + uint32_t(p_str[num_end] - '0');
+				num_end++;
+			}
+			if (num_end > num_start && num_end + 1 < p_end && p_str[num_end] == ')' &&
+					(p_str[num_end + 1] == ']' || p_str[num_end + 1] == ',')) {
+				uint32_t mapped = (val < p_count && p_slots[val] != UINT32_MAX) ? p_slots[val] : val;
+				out.append(std::to_string(mapped));
+			} else {
+				out.append(p_str, num_start, num_end - num_start);
+			}
+			cur = num_end;
+		}
+		return out;
+	};
+
+	std::string remapped = remap_section(src, 0, frag_pos, p_out_slots, p_out_count);
+	if (check_in && frag_pos < src.size()) {
+		remapped += remap_section(src, frag_pos, src.size(), p_in_slots, p_in_count);
+	} else if (frag_pos < src.size()) {
+		remapped.append(src, frag_pos, src.size() - frag_pos);
+	}
+
+	if (remapped == src) {
+		if (can_key_slots) {
+			MutexLock shader_lock(p_shader->remapped_frag_mutex);
+			p_shader->remapped_frag_slot_cache.push_back({ slot_key, p_shader->frag });
+		}
+		return p_shader->frag;
+	}
+
+	std::string remapped_key_bytes = remapped;
+	remapped_key_bytes.push_back(p_shader->frag_disable_fast_math ? '\x01' : '\x00');
+	SHA256Digest remapped_hash(remapped_key_bytes.data(), remapped_key_bytes.size());
+	MutexLock shader_lock(p_shader->remapped_frag_mutex);
+	if (can_key_slots) {
+		for (const MDRenderShader::RemappedFragCacheItem &item : p_shader->remapped_frag_slot_cache) {
+			if (item.slot_key == slot_key) {
+				return item.lib;
+			}
+		}
+	}
+	if (std::optional<std::shared_ptr<MDLibrary>> cached = shader_cache_get_library(remapped_hash); cached) {
+		bool already_held = false;
+		for (const std::shared_ptr<MDLibrary> &held : p_shader->remapped_frag_libs) {
+			if (held.get() == cached->get()) {
+				already_held = true;
+				break;
+			}
+		}
+		if (!already_held) {
+			p_shader->remapped_frag_libs.push_back(*cached);
+		}
+		if (can_key_slots) {
+			p_shader->remapped_frag_slot_cache.push_back({ slot_key, *cached });
+		}
+		return *cached;
+	}
+
+	NS::SharedPtr<NS::AutoreleasePool> pool = NS::TransferPtr(NS::AutoreleasePool::alloc()->init());
+	const uint32_t msl_ver = p_shader->msl_version ? p_shader->msl_version : device_properties->features.msl_target_version;
+	NS::SharedPtr<MTL::CompileOptions> options = make_shader_compile_options(msl_ver, p_shader->needs_debug_logging, p_shader->frag_is_position_invariant, p_shader->frag_disable_fast_math);
+
+	ShaderCacheEntry *cd = memnew(ShaderCacheEntry(*this, remapped_hash));
+	cd->name = p_shader->name;
+	cd->stage = RDD::ShaderStage::SHADER_STAGE_FRAGMENT;
+	NS::SharedPtr<NS::String> remapped_ns = NS::TransferPtr(NS::String::alloc()->init((void *)remapped.data(), remapped.size(), NS::UTF8StringEncoding));
+	std::shared_ptr<MDLibrary> library = MDLibrary::create(cd, device, remapped_ns.get(), options.get(), _shader_load_strategy);
+	shader_cache_set_entry(remapped_hash, cd);
+	p_shader->remapped_frag_libs.push_back(library);
+	if (can_key_slots) {
+		p_shader->remapped_frag_slot_cache.push_back({ slot_key, library });
+	}
+	return library;
+}
+
 RDD::PipelineID RenderingDeviceDriverMetal::render_pipeline_create(
 		ShaderID p_shader,
 		VertexFormatID p_vertex_format,
@@ -5983,23 +6344,99 @@ RDD::PipelineID RenderingDeviceDriverMetal::render_pipeline_create(
 	MTL::VertexDescriptor *vert_desc = reinterpret_cast<MTL::VertexDescriptor *>(p_vertex_format.id);
 	MDRenderPass *pass = (MDRenderPass *)(p_render_pass.id);
 
+	const MDSubpass &subpass = pass->subpasses[p_render_subpass];
+	uint32_t out_slot_remap[MAX_COLOR_ATTACHMENT_COUNT];
+	uint32_t in_slot_remap[MAX_COLOR_ATTACHMENT_COUNT];
+	for (uint32_t k = 0; k < MAX_COLOR_ATTACHMENT_COUNT; k++) {
+		out_slot_remap[k] = UINT32_MAX;
+		in_slot_remap[k] = UINT32_MAX;
+	}
+	const uint32_t out_slot_count = MIN((uint32_t)subpass.color_references.size(), (uint32_t)MAX_COLOR_ATTACHMENT_COUNT);
+	const uint32_t in_slot_count = MIN((uint32_t)subpass.input_references.size(), (uint32_t)MAX_COLOR_ATTACHMENT_COUNT);
+	bool needs_frag_slot_remap = false;
+	const bool subpass_has_ds = subpass.depth_stencil_reference.attachment != AttachmentReference::UNUSED;
+
+	if (pass->is_tile_fused) {
+		for (uint32_t i = 0; i < out_slot_count; i++) {
+			uint32_t attachment = subpass.color_references[i].attachment;
+			if (attachment != AttachmentReference::UNUSED) {
+				const uint32_t slot = pass->attachments[attachment].metal_color_slot;
+				out_slot_remap[i] = slot;
+				if (slot != i) {
+					needs_frag_slot_remap = true;
+				}
+			}
+		}
+		if (shader->uses_framebuffer_fetch) {
+			for (uint32_t i = 0; i < in_slot_count; i++) {
+				uint32_t attachment = subpass.input_references[i].attachment;
+				if (attachment != AttachmentReference::UNUSED) {
+					const uint32_t slot = pass->attachments[attachment].metal_color_slot;
+					in_slot_remap[i] = slot;
+					if (slot != i) {
+						needs_frag_slot_remap = true;
+					}
+				}
+			}
+		}
+	} else {
+		for (uint32_t i = 0; i < out_slot_count; i++) {
+			if (subpass.color_references[i].attachment != AttachmentReference::UNUSED) {
+				out_slot_remap[i] = i;
+			}
+		}
+	}
+
+	uint64_t frag_slot_remap_key = 0;
+	if (pass->is_tile_fused) {
+		uint32_t out_packed = 0xFFFFFFFFu;
+		for (uint32_t i = 0; i < out_slot_count; i++) {
+			const uint32_t nib = (out_slot_remap[i] == UINT32_MAX) ? 0xFu : (out_slot_remap[i] & 0xFu);
+			out_packed = (out_packed & ~(0xFu << (i * 4u))) | (nib << (i * 4u));
+		}
+		uint32_t in_packed = 0xFFFFFFFFu;
+		if (shader->uses_framebuffer_fetch) {
+			for (uint32_t i = 0; i < in_slot_count; i++) {
+				const uint32_t nib = (in_slot_remap[i] == UINT32_MAX) ? 0xFu : (in_slot_remap[i] & 0xFu);
+				in_packed = (in_packed & ~(0xFu << (i * 4u))) | (nib << (i * 4u));
+			}
+		}
+		frag_slot_remap_key = (uint64_t(in_packed) << 32u) | uint64_t(out_packed);
+	}
+
 	// Build immutable cache key from all pipeline-defining inputs so repeated
 	// render_pipeline_create calls reuse compiled Metal PSO + DepthStencilState.
 	RenderPipelineCacheKey cache_key;
 	cache_key.shader_id = p_shader.id;
 	cache_key.vertex_format_id = p_vertex_format.id;
+	cache_key.frag_slot_remap_key = frag_slot_remap_key;
 	cache_key.render_primitive = uint32_t(p_render_primitive);
 	cache_key.dynamic_state = uint32_t(p_dynamic_state);
-	{
-		const MDSubpass &subpass = pass->subpasses[p_render_subpass];
-		cache_key.color_format_count = MIN<uint32_t>(subpass.color_references.size(), MAX_COLOR_ATTACHMENT_COUNT);
+	if (pass->is_tile_fused) {
+		cache_key.color_format_count = MIN<uint32_t>(pass->fused_color_count, MAX_COLOR_ATTACHMENT_COUNT);
+		for (const MDAttachment &att : pass->attachments) {
+			if ((att.type & MDAttachmentType::Color) && att.metal_color_slot < MAX_COLOR_ATTACHMENT_COUNT) {
+				cache_key.color_formats[att.metal_color_slot] = uint16_t(att.format);
+			}
+		}
+		if (pass->fused_depth_stencil_attachment != AttachmentReference::UNUSED) {
+			const MDAttachment &a = pass->attachments[pass->fused_depth_stencil_attachment];
+			if (a.type & MDAttachmentType::Depth) {
+				cache_key.depth_format = uint16_t(a.format);
+			}
+			if (a.type & MDAttachmentType::Stencil) {
+				cache_key.stencil_format = uint16_t(a.format);
+			}
+		}
+	} else {
+		cache_key.color_format_count = out_slot_count;
 		for (uint32_t i = 0; i < cache_key.color_format_count; ++i) {
 			const uint32_t attachment = subpass.color_references[i].attachment;
 			if (attachment != AttachmentReference::UNUSED) {
 				cache_key.color_formats[i] = uint16_t(pass->attachments[attachment].format);
 			}
 		}
-		if (subpass.depth_stencil_reference.attachment != AttachmentReference::UNUSED) {
+		if (subpass_has_ds) {
 			const MDAttachment &a = pass->attachments[subpass.depth_stencil_reference.attachment];
 			if (a.type & MDAttachmentType::Depth) {
 				cache_key.depth_format = uint16_t(a.format);
@@ -6031,8 +6468,8 @@ RDD::PipelineID RenderingDeviceDriverMetal::render_pipeline_create(
 			(p_multisample_state.enable_alpha_to_coverage ? 1u : 0u) |
 			(p_multisample_state.enable_alpha_to_one ? 2u : 0u);
 	{
-		const bool key_depth_enabled = p_depth_stencil_state.enable_depth_test && cache_key.depth_format != uint16_t(MTL::PixelFormatInvalid);
-		const bool key_stencil_enabled = p_depth_stencil_state.enable_stencil && cache_key.stencil_format != uint16_t(MTL::PixelFormatInvalid);
+		const bool key_depth_enabled = subpass_has_ds && p_depth_stencil_state.enable_depth_test && cache_key.depth_format != uint16_t(MTL::PixelFormatInvalid);
+		const bool key_stencil_enabled = subpass_has_ds && p_depth_stencil_state.enable_stencil && cache_key.stencil_format != uint16_t(MTL::PixelFormatInvalid);
 		cache_key.depth_stencil_flags =
 				(key_depth_enabled ? 1u : 0u) |
 				(key_stencil_enabled ? 2u : 0u) |
@@ -6063,12 +6500,16 @@ RDD::PipelineID RenderingDeviceDriverMetal::render_pipeline_create(
 	cache_key.blend_const_bits[3] = _metal_float_bits(p_blend_state.blend_constant.a);
 	cache_key.blend_attachments.reserve(p_color_attachments.size());
 	for (uint32_t i = 0; i < p_color_attachments.size(); ++i) {
-		if (p_color_attachments[i] == ATTACHMENT_UNUSED) {
+		if (p_color_attachments[i] == ATTACHMENT_UNUSED || i >= MAX_COLOR_ATTACHMENT_COUNT) {
+			continue;
+		}
+		const uint32_t target_slot = out_slot_remap[i];
+		if (target_slot == UINT32_MAX) {
 			continue;
 		}
 		const PipelineColorBlendState::Attachment &bs = p_blend_state.attachments[i];
 		RenderPipelineBlendAttachmentKey bk;
-		bk.slot = p_color_attachments[i];
+		bk.slot = int32_t(target_slot);
 		bk.enable_blend = bs.enable_blend ? 1u : 0u;
 		bk.src_color = uint8_t(bs.src_color_blend_factor);
 		bk.dst_color = uint8_t(bs.dst_color_blend_factor);
@@ -6090,6 +6531,7 @@ RDD::PipelineID RenderingDeviceDriverMetal::render_pipeline_create(
 	{
 		uint32_t h = hash_murmur3_one_64(cache_key.shader_id);
 		h = hash_murmur3_one_64(cache_key.vertex_format_id, h);
+		h = hash_murmur3_one_64(cache_key.frag_slot_remap_key, h);
 		h = hash_murmur3_one_32(cache_key.render_primitive, h);
 		h = hash_murmur3_one_32(cache_key.dynamic_state, h);
 		h = hash_murmur3_one_32(cache_key.color_format_count, h);
@@ -6163,19 +6605,39 @@ RDD::PipelineID RenderingDeviceDriverMetal::render_pipeline_create(
 
 	NS::SharedPtr<MTL::RenderPipelineDescriptor> desc = NS::TransferPtr(MTL::RenderPipelineDescriptor::alloc()->init());
 
-	{
-		const MDSubpass &subpass = pass->subpasses[p_render_subpass];
+	if (pass->is_tile_fused) {
+		for (const MDAttachment &att : pass->attachments) {
+			if ((att.type & MDAttachmentType::Color) && att.metal_color_slot != UINT32_MAX) {
+				MTL::RenderPipelineColorAttachmentDescriptor *ca_desc = desc->colorAttachments()->object(att.metal_color_slot);
+				ca_desc->setPixelFormat(att.format);
+				ca_desc->setBlendingEnabled(false);
+				ca_desc->setWriteMask(MTL::ColorWriteMaskNone);
+			}
+		}
+		if (pass->fused_depth_stencil_attachment != AttachmentReference::UNUSED) {
+			const MDAttachment &a = pass->attachments[pass->fused_depth_stencil_attachment];
+			if (a.type & MDAttachmentType::Depth) {
+				desc->setDepthAttachmentPixelFormat(a.format);
+			}
+			if (a.type & MDAttachmentType::Stencil) {
+				desc->setStencilAttachmentPixelFormat(a.format);
+			}
+		}
+	} else {
 		for (uint32_t i = 0; i < subpass.color_references.size(); i++) {
 			uint32_t attachment = subpass.color_references[i].attachment;
 			if (attachment != AttachmentReference::UNUSED) {
 				const MDAttachment &a = pass->attachments[attachment];
 				desc->colorAttachments()->object(i)->setPixelFormat(a.format);
+				if (i < MAX_COLOR_ATTACHMENT_COUNT) {
+					out_slot_remap[i] = i;
+				}
 			} else if (i < MAX_COLOR_ATTACHMENT_COUNT) {
 				desc->colorAttachments()->object(i)->setWriteMask(MTL::ColorWriteMaskNone);
 			}
 		}
 
-		if (subpass.depth_stencil_reference.attachment != AttachmentReference::UNUSED) {
+		if (subpass_has_ds) {
 			uint32_t attachment = subpass.depth_stencil_reference.attachment;
 			const MDAttachment &a = pass->attachments[attachment];
 
@@ -6190,7 +6652,9 @@ RDD::PipelineID RenderingDeviceDriverMetal::render_pipeline_create(
 	}
 
 	desc->setVertexDescriptor(vert_desc);
-	desc->setLabel(conv::to_nsstring(shader->name));
+	if (_enable_debug_labels) {
+		desc->setLabel(conv::to_nsstring(shader->name));
+	}
 
 	if (shader->uses_argument_buffers) {
 		// Set mutability of argument buffers.
@@ -6293,15 +6757,15 @@ RDD::PipelineID RenderingDeviceDriverMetal::render_pipeline_create(
 	desc->setAlphaToOneEnabled(p_multisample_state.enable_alpha_to_one);
 
 	// Depth buffer.
-	bool depth_enabled = p_depth_stencil_state.enable_depth_test && desc->depthAttachmentPixelFormat() != MTL::PixelFormatInvalid;
-	bool stencil_enabled = p_depth_stencil_state.enable_stencil && desc->stencilAttachmentPixelFormat() != MTL::PixelFormatInvalid;
+	bool depth_enabled = subpass_has_ds && p_depth_stencil_state.enable_depth_test && desc->depthAttachmentPixelFormat() != MTL::PixelFormatInvalid;
+	bool stencil_enabled = subpass_has_ds && p_depth_stencil_state.enable_stencil && desc->stencilAttachmentPixelFormat() != MTL::PixelFormatInvalid;
 
 	if (depth_enabled || stencil_enabled) {
 		NS::SharedPtr<MTL::DepthStencilDescriptor> ds_desc = NS::TransferPtr(MTL::DepthStencilDescriptor::alloc()->init());
 
 		pipeline->raster_state.depth_test.enabled = depth_enabled;
-		ds_desc->setDepthWriteEnabled(p_depth_stencil_state.enable_depth_write);
-		ds_desc->setDepthCompareFunction(COMPARE_OPERATORS[p_depth_stencil_state.depth_compare_operator]);
+		ds_desc->setDepthWriteEnabled(depth_enabled && p_depth_stencil_state.enable_depth_write);
+		ds_desc->setDepthCompareFunction(depth_enabled ? COMPARE_OPERATORS[p_depth_stencil_state.depth_compare_operator] : MTL::CompareFunctionAlways);
 		if (p_depth_stencil_state.enable_depth_range) {
 			WARN_PRINT("unsupported: depth range");
 		}
@@ -6346,18 +6810,23 @@ RDD::PipelineID RenderingDeviceDriverMetal::render_pipeline_create(
 	uint32_t enabled_color_attachment_slots = 0;
 	{
 		for (uint32_t i = 0; i < p_color_attachments.size(); i++) {
-			if (p_color_attachments[i] == ATTACHMENT_UNUSED && i < MAX_COLOR_ATTACHMENT_COUNT) {
-				desc->colorAttachments()->object(i)->setWriteMask(MTL::ColorWriteMaskNone);
-			}
-		}
-		for (uint32_t i = 0; i < p_color_attachments.size(); i++) {
 			if (p_color_attachments[i] == ATTACHMENT_UNUSED) {
+				if (!pass->is_tile_fused && i < MAX_COLOR_ATTACHMENT_COUNT) {
+					desc->colorAttachments()->object(i)->setWriteMask(MTL::ColorWriteMaskNone);
+				}
+				continue;
+			}
+			if (i >= MAX_COLOR_ATTACHMENT_COUNT) {
+				continue;
+			}
+			const uint32_t target_slot = out_slot_remap[i];
+			if (target_slot == UINT32_MAX) {
 				continue;
 			}
 
 			const PipelineColorBlendState::Attachment &bs = p_blend_state.attachments[i];
 
-			MTL::RenderPipelineColorAttachmentDescriptor *ca_desc = desc->colorAttachments()->object(p_color_attachments[i]);
+			MTL::RenderPipelineColorAttachmentDescriptor *ca_desc = desc->colorAttachments()->object(target_slot);
 			ca_desc->setBlendingEnabled(bs.enable_blend);
 
 			ca_desc->setSourceRGBBlendFactor(BLEND_FACTORS[bs.src_color_blend_factor]);
@@ -6382,8 +6851,8 @@ RDD::PipelineID RenderingDeviceDriverMetal::render_pipeline_create(
 				writeMask |= MTL::ColorWriteMaskAlpha;
 			}
 			ca_desc->setWriteMask(writeMask);
-			if (p_color_attachments[i] >= 0 && static_cast<uint32_t>(p_color_attachments[i]) < MAX_COLOR_ATTACHMENT_COUNT) {
-				enabled_color_attachment_slots |= (1u << static_cast<uint32_t>(p_color_attachments[i]));
+			if (target_slot < MAX_COLOR_ATTACHMENT_COUNT) {
+				enabled_color_attachment_slots |= (1u << target_slot);
 			}
 		}
 
@@ -6455,6 +6924,11 @@ RDD::PipelineID RenderingDeviceDriverMetal::render_pipeline_create(
 	}
 
 	if (local_frag) {
+		if (needs_frag_slot_remap) {
+			if (std::shared_ptr<MDLibrary> remapped_frag = _get_or_create_remapped_frag_library(shader, out_slot_remap, out_slot_count, in_slot_remap, in_slot_count)) {
+				local_frag = std::move(remapped_frag);
+			}
+		}
 		Result<NS::SharedPtr<MTL::Function>> function_or_err = _create_function(local_frag.get(), MTLSTR("main0"), p_specialization_constants);
 		ERR_FAIL_COND_V(std::holds_alternative<Error>(function_or_err), PipelineID());
 		desc->setFragmentFunction(std::get<NS::SharedPtr<MTL::Function>>(function_or_err).get());
@@ -6470,7 +6944,7 @@ RDD::PipelineID RenderingDeviceDriverMetal::render_pipeline_create(
 	bool arc_loaded_from_disk = false;
 	bool arc_probed_hit = false;
 	bool render_archive_reached_cap = false;
-	if (arc) {
+	if (arc && !needs_frag_slot_remap) {
 		MutexLock lock(archive_mutex);
 		if (archive.get() == arc) {
 			arc_loaded_from_disk = archive_loaded_from_disk;
@@ -6480,7 +6954,7 @@ RDD::PipelineID RenderingDeviceDriverMetal::render_pipeline_create(
 			}
 		}
 	}
-	if (arc) {
+	if (arc && !needs_frag_slot_remap) {
 		if (archive_fail_on_miss) {
 			options |= MTL::PipelineOptionFailOnBinaryArchiveMiss;
 		}
@@ -6557,7 +7031,7 @@ RDD::PipelineID RenderingDeviceDriverMetal::render_pipeline_create(
 			}
 		}
 	} else {
-		if (archive_fail_on_miss) {
+		if (archive_fail_on_miss && !needs_frag_slot_remap) {
 			ERR_FAIL_V_MSG(PipelineID(), "Missing Metal render pipeline archive.");
 		}
 		pipeline->state = NS::TransferPtr(device->newRenderPipelineState(desc.get(), options, nullptr, &error));
@@ -6769,7 +7243,9 @@ RDD::PipelineID RenderingDeviceDriverMetal::compute_pipeline_create(ShaderID p_s
 
 	NS::SharedPtr<MTL::ComputePipelineDescriptor> desc = NS::TransferPtr(MTL::ComputePipelineDescriptor::alloc()->init());
 	desc->setComputeFunction(function.get());
-	desc->setLabel(conv::to_nsstring(shader->name));
+	if (_enable_debug_labels) {
+		desc->setLabel(conv::to_nsstring(shader->name));
+	}
 
 	if (shader->uses_argument_buffers) {
 		// Set mutability of argument buffers.
@@ -7168,6 +7644,9 @@ Error RenderingDeviceDriverMetal::end_segment_checked(bool p_nonblocking) {
 #pragma mark - Misc
 
 void RenderingDeviceDriverMetal::set_object_name(ObjectType p_type, ID p_driver_id, const String &p_name) {
+	if (!_enable_debug_labels) {
+		return;
+	}
 	NS::String *label = conv::to_nsstring(p_name);
 
 	switch (p_type) {
@@ -7215,7 +7694,9 @@ void RenderingDeviceDriverMetal::set_object_name(ObjectType p_type, ID p_driver_
 		} break;
 		case OBJECT_TYPE_UNIFORM_SET: {
 			MDUniformSet *set = (MDUniformSet *)(p_driver_id.id);
-			set->arg_buffer.buffer->setLabel(label);
+			if (set->arg_arena_bucket == UINT16_MAX && set->arg_buffer.buffer) {
+				set->arg_buffer.buffer->setLabel(label);
+			}
 		} break;
 		case OBJECT_TYPE_PIPELINE: {
 			// Can't set label after creation.
@@ -7846,6 +8327,7 @@ RenderingDeviceDriverMetal::~RenderingDeviceDriverMetal() {
 	if (allocator != nullptr) {
 		{
 			NS::SharedPtr<NS::AutoreleasePool> pool = NS::TransferPtr(NS::AutoreleasePool::alloc()->init());
+			_arg_buffer_arena.clear(allocator);
 			allocator->free_buffer(copy_queue_buffer);
 
 #ifdef DEBUG_ENABLED
@@ -7873,7 +8355,17 @@ RenderingDeviceDriverMetal::~RenderingDeviceDriverMetal() {
 Error RenderingDeviceDriverMetal::_create_device() {
 	device = context_driver->get_metal_device();
 
-	device_scope = NS::TransferPtr(MTL::CaptureManager::sharedCaptureManager()->newCaptureScope(device));
+	MTL::CaptureManager *cap_mgr = MTL::CaptureManager::sharedCaptureManager();
+#ifdef DEV_ENABLED
+	_enable_debug_labels = true;
+#else
+	_enable_debug_labels = (OS::get_singleton() != nullptr &&
+								   (OS::get_singleton()->get_environment("METAL_CAPTURE_ENABLED") == U"1" ||
+										   OS::get_singleton()->get_environment("GODOT_MTL_DEBUG_LABELS") == U"1")) ||
+			(cap_mgr != nullptr && (cap_mgr->isCapturing() || cap_mgr->supportsDestination(MTL::CaptureDestinationGPUTraceDocument)));
+#endif
+
+	device_scope = NS::TransferPtr(cap_mgr->newCaptureScope(device));
 	device_scope->setLabel(MTLSTR("Godot Frame"));
 	device_scope->beginScope(); // Allow Xcode to capture the first frame, if desired.
 
@@ -8174,6 +8666,7 @@ Error RenderingDeviceDriverMetal::_initialize(uint32_t p_device_index, uint32_t 
 	}
 
 	device_properties = memnew(MetalDeviceProperties(device));
+	_arg_buffer_arena.min_align = MAX(64u, (uint32_t)device_properties->limits.minUniformBufferOffsetAlignment);
 	pixel_formats = memnew(PixelFormats(device, device_properties->features));
 	device_profile = device_profile_from_properties(device_properties);
 	resource_cache = std::make_unique<MDResourceCache>(device, *pixel_formats, device_properties->limits.maxPerStageBufferCount);

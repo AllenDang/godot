@@ -743,6 +743,9 @@ public:
 	// Retrieve the render pass that can be used to draw on the swap chain's framebuffers.
 	virtual RenderPassID swap_chain_get_render_pass(SwapChainID p_swap_chain) = 0;
 
+	// Retrieve a compatible render pass with DONT_CARE color loadOp when the blit overwrites the entire swapchain.
+	virtual RenderPassID swap_chain_get_render_pass_dont_care(SwapChainID p_swap_chain) { return swap_chain_get_render_pass(p_swap_chain); }
+
 	// Retrieve the rotation in degrees to apply as a pre-transform. Usually 0 on PC. May be 0, 90, 180 & 270 on Android.
 	virtual int swap_chain_get_pre_rotation_degrees(SwapChainID p_swap_chain) { return 0; }
 
@@ -972,6 +975,7 @@ public:
 		BitField<PipelineStageBits> dst_stages = {};
 		BitField<BarrierAccessBits> src_access = {};
 		BitField<BarrierAccessBits> dst_access = {};
+		bool is_by_region = false;
 	};
 
 	virtual RenderPassID render_pass_create(VectorView<Attachment> p_attachments, VectorView<Subpass> p_subpasses, VectorView<SubpassDependency> p_subpass_dependencies, uint32_t p_view_count, AttachmentReference p_fragment_density_map_attachment) = 0;
