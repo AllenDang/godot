@@ -47,6 +47,7 @@ static const float earth_gravity = 9.80665;
 @interface GDTView () {
 	UITouch *godot_touches[max_touches];
 	CGFloat last_edr_headroom;
+	BOOL in_display_link_draw;
 }
 
 @property(assign, nonatomic) BOOL isActive;
@@ -124,6 +125,7 @@ static const float earth_gravity = 9.80665;
 	self.preferredFrameRate = 60;
 	self.useCADisplayLink = bool(GLOBAL_DEF("display.AppleEmbedded/use_cadisplaylink", true)) ? YES : NO;
 	last_edr_headroom = 0.0;
+	in_display_link_draw = NO;
 
 #if !defined(VISIONOS_ENABLED)
 	self.contentScaleFactor = [UIScreen mainScreen].scale;
@@ -254,33 +256,36 @@ static const float earth_gravity = 9.80665;
 			return;
 		}
 
-		struct TimerDrawGuard {
-			bool *flag = nullptr;
-			~TimerDrawGuard() {
+		struct DrawGuard {
+			BOOL *flag = nullptr;
+			~DrawGuard() {
 				if (flag) {
-					*flag = false;
+					*flag = NO;
 				}
 			}
-		} timer_guard;
+		} draw_guard;
 
 		if (self.useCADisplayLink) {
-			// Pause the CADisplayLink to avoid recursion
-			[self.displayLink setPaused:YES];
+			// Guard against re-entrancy while draining input events without
+			// pausing/resuming CADisplayLink every frame (per-frame setPaused:YES/NO
+			// drops vsync ticks and caps iOS at ~58.5 FPS instead of 60.0 FPS).
+			if (in_display_link_draw) {
+				return;
+			}
+			in_display_link_draw = YES;
+			draw_guard.flag = &in_display_link_draw;
 
 			// Process all input events
 			while (CFRunLoopRunInMode(kCFRunLoopDefaultMode, 0.0, TRUE) == kCFRunLoopRunHandledSource) {
 				// Continue.
 			}
-
-			// We are good to go, resume the CADisplayLink
-			[self.displayLink setPaused:NO];
 		} else {
-			static bool in_timer_draw = false;
+			static BOOL in_timer_draw = NO;
 			if (in_timer_draw) {
 				return;
 			}
-			in_timer_draw = true;
-			timer_guard.flag = &in_timer_draw;
+			in_timer_draw = YES;
+			draw_guard.flag = &in_timer_draw;
 			while (CFRunLoopRunInMode(kCFRunLoopDefaultMode, 0.0, TRUE) == kCFRunLoopRunHandledSource) {
 				// Continue.
 			}

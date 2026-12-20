@@ -102,6 +102,8 @@ class RenderingDeviceDriverVulkan : public RenderingDeviceDriver {
 		VkBool32 quad_operations_in_all_stages = false;
 		bool size_control_is_supported = false;
 		bool compute_full_subgroups_is_supported = false;
+		bool required_size_compute_supported = false;
+		uint32_t max_compute_workgroup_subgroups = 0;
 
 		uint32_t supported_stages_flags_rd() const;
 		String supported_stages_desc() const;
@@ -548,13 +550,19 @@ private:
 		static constexpr uint32_t MAX_TRACKED_COMPUTE_SETS = 8;
 		VkPipeline bound_compute_pipeline = VK_NULL_HANDLE;
 		VkPipelineLayout bound_compute_layout = VK_NULL_HANDLE;
+		uint64_t bound_compute_pc_hash = 0;
+		uint32_t bound_compute_dsl_count = 0;
+		VkDescriptorSetLayout bound_compute_dsl[MAX_TRACKED_COMPUTE_SETS] = {};
 		VkDescriptorSet bound_compute_sets[MAX_TRACKED_COMPUTE_SETS] = {};
 		bool bound_compute_set_has_dynamic[MAX_TRACKED_COMPUTE_SETS] = {};
 
 		void reset_compute_bind_cache() {
 			bound_compute_pipeline = VK_NULL_HANDLE;
 			bound_compute_layout = VK_NULL_HANDLE;
+			bound_compute_pc_hash = 0;
+			bound_compute_dsl_count = 0;
 			for (uint32_t i = 0; i < MAX_TRACKED_COMPUTE_SETS; ++i) {
+				bound_compute_dsl[i] = VK_NULL_HANDLE;
 				bound_compute_sets[i] = VK_NULL_HANDLE;
 				bound_compute_set_has_dynamic[i] = false;
 			}
@@ -638,6 +646,9 @@ private:
 	struct ShaderInfo {
 		String name;
 		VkShaderStageFlags vk_push_constant_stages = 0;
+		uint32_t push_constant_size = 0;
+		uint32_t compute_local_size[3] = { 0, 0, 0 };
+		bool uses_subgroup_ops = false;
 		TightLocalVector<VkPipelineShaderStageCreateInfo> vk_stages_create_info;
 		TightLocalVector<VkDescriptorSetLayout> vk_descriptor_set_layouts;
 		TightLocalVector<respv::Shader> respv_stage_shaders;
@@ -645,6 +656,105 @@ private:
 		TightLocalVector<uint64_t> original_stage_size;
 		VkPipelineLayout vk_pipeline_layout = VK_NULL_HANDLE;
 	};
+
+	struct DescriptorSetLayoutBindingKey {
+		uint32_t binding = 0;
+		VkDescriptorType descriptor_type = VK_DESCRIPTOR_TYPE_SAMPLER;
+		uint32_t descriptor_count = 0;
+		VkShaderStageFlags stage_flags = 0;
+		Vector<uint64_t> immutable_samplers;
+
+		bool operator==(const DescriptorSetLayoutBindingKey &p_other) const {
+			if (binding != p_other.binding || descriptor_type != p_other.descriptor_type ||
+					descriptor_count != p_other.descriptor_count || stage_flags != p_other.stage_flags ||
+					immutable_samplers.size() != p_other.immutable_samplers.size()) {
+				return false;
+			}
+			for (int64_t i = 0; i < immutable_samplers.size(); ++i) {
+				if (immutable_samplers[i] != p_other.immutable_samplers[i]) {
+					return false;
+				}
+			}
+			return true;
+		}
+	};
+
+	struct DescriptorSetLayoutKey {
+		Vector<DescriptorSetLayoutBindingKey> bindings;
+
+		bool operator==(const DescriptorSetLayoutKey &p_other) const {
+			if (bindings.size() != p_other.bindings.size()) {
+				return false;
+			}
+			for (int64_t i = 0; i < bindings.size(); ++i) {
+				if (!(bindings[i] == p_other.bindings[i])) {
+					return false;
+				}
+			}
+			return true;
+		}
+	};
+
+	struct DescriptorSetLayoutKeyHasher {
+		static _FORCE_INLINE_ uint32_t hash(const DescriptorSetLayoutKey &p_key) {
+			uint32_t h = hash_murmur3_one_32(uint32_t(p_key.bindings.size()));
+			for (int64_t i = 0; i < p_key.bindings.size(); ++i) {
+				const DescriptorSetLayoutBindingKey &b = p_key.bindings[i];
+				h = hash_murmur3_one_32(b.binding, h);
+				h = hash_murmur3_one_32(uint32_t(b.descriptor_type), h);
+				h = hash_murmur3_one_32(b.descriptor_count, h);
+				h = hash_murmur3_one_32(uint32_t(b.stage_flags), h);
+				h = hash_murmur3_one_32(uint32_t(b.immutable_samplers.size()), h);
+				for (int64_t j = 0; j < b.immutable_samplers.size(); ++j) {
+					h = hash_murmur3_one_64(b.immutable_samplers[j], h);
+				}
+			}
+			return hash_fmix32(h);
+		}
+	};
+
+	struct PipelineLayoutKey {
+		Vector<uint64_t> set_layouts;
+		VkShaderStageFlags push_constant_stages = 0;
+		uint32_t push_constant_size = 0;
+
+		bool operator==(const PipelineLayoutKey &p_other) const {
+			if (push_constant_stages != p_other.push_constant_stages ||
+					push_constant_size != p_other.push_constant_size ||
+					set_layouts.size() != p_other.set_layouts.size()) {
+				return false;
+			}
+			for (int64_t i = 0; i < set_layouts.size(); ++i) {
+				if (set_layouts[i] != p_other.set_layouts[i]) {
+					return false;
+				}
+			}
+			return true;
+		}
+	};
+
+	struct PipelineLayoutKeyHasher {
+		static _FORCE_INLINE_ uint32_t hash(const PipelineLayoutKey &p_key) {
+			uint32_t h = hash_murmur3_one_32(uint32_t(p_key.set_layouts.size()));
+			for (int64_t i = 0; i < p_key.set_layouts.size(); ++i) {
+				h = hash_murmur3_one_64(p_key.set_layouts[i], h);
+			}
+			h = hash_murmur3_one_32(uint32_t(p_key.push_constant_stages), h);
+			h = hash_murmur3_one_32(p_key.push_constant_size, h);
+			return hash_fmix32(h);
+		}
+	};
+
+	Mutex layout_cache_mutex;
+	HashMap<DescriptorSetLayoutKey, VkDescriptorSetLayout, DescriptorSetLayoutKeyHasher> descriptor_set_layout_cache;
+	HashMap<PipelineLayoutKey, VkPipelineLayout, PipelineLayoutKeyHasher> pipeline_layout_cache;
+	HashSet<uint64_t> named_pooled_dsls;
+	HashSet<uint64_t> named_pooled_pipeline_layouts;
+
+	VkResult _acquire_descriptor_set_layout(const VkDescriptorSetLayoutCreateInfo &p_create_info, VkDescriptorSetLayout &r_layout);
+	VkResult _acquire_pipeline_layout(const VkDescriptorSetLayout *p_set_layouts, uint32_t p_set_layout_count, VkShaderStageFlags p_push_constant_stages, uint32_t p_push_constant_size, VkPipelineLayout &r_layout);
+	static void _scan_compute_spirv_subgroup_metadata(const uint8_t *p_bytes, uint32_t p_size, uint32_t r_local_size[3], bool &r_uses_subgroup_ops);
+	void _apply_compute_subgroup_size_control(const uint32_t p_local_size[3], bool p_uses_subgroup_ops, VkPipelineShaderStageCreateInfo &r_stage, VkPipelineShaderStageRequiredSubgroupSizeCreateInfo &r_req_info) const;
 
 	struct PrewarmTaskData {
 		RenderingDeviceDriverVulkan *driver = nullptr;

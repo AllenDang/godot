@@ -147,7 +147,7 @@ Error ExternalOutputConfig::parse(const Dictionary &p_config, ExternalOutputConf
 	ExternalOutputConfig config;
 	uint32_t schema, profile, space, motion;
 	if (!read_u32(p_config, "schema", schema) || schema != 1 ||
-			!read_u32(p_config, "profile", profile) || profile < INSTANCE_192 || profile > PARTICLE_DECAL_128 ||
+			!read_u32(p_config, "profile", profile) || profile < INSTANCE_192 || profile > INSTANCE_64 ||
 			!read_u32(p_config, "space", space) || space < WORLD || space > LOCAL ||
 			!read_u32(p_config, "motion", motion) || motion > REQUIRED ||
 			!read_u32(p_config, "capacity", config.capacity) ||
@@ -203,6 +203,9 @@ Error ExternalOutputConfig::parse(const Dictionary &p_config, ExternalOutputConf
 		return ERR_INVALID_PARAMETER;
 	}
 	if (config.profile == INSTANCE_192 && (config.surfaces.is_empty() || config.surfaces.size() > MAX_MESH_RIDS || config.surface_materials.is_empty())) {
+		return ERR_INVALID_PARAMETER;
+	}
+	if (config.profile == INSTANCE_64 && (config.motion != DISABLED || config.surfaces.size() != 1 || config.surface_materials.is_empty())) {
 		return ERR_INVALID_PARAMETER;
 	}
 	if (config.profile == SCENE_ONLY && (config.capacity != 0 || !config.surfaces.is_empty() || !config.surface_materials.is_empty() || config.pass_mask != 0 || config.motion != DISABLED || !config.query_enabled)) {

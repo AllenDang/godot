@@ -1654,6 +1654,10 @@ GDExtensionDeviceSessionResultV1 Registry::production_wave_compile_v1(
 					bank.compute_list.emit_memory_barrier_compute_only();
 				}
 				++bank.barrier_count;
+				// Reset pipeline tracking across wave-level boundaries so the first dispatch of
+				// the next level always emits TYPE_BIND_PIPELINE (+ uniform sets + push constants),
+				// keeping every wave level self-contained across intra-list VkCommandBuffer splits.
+				last_pipeline = RDD::PipelineID();
 			}
 			prev_level = pd.level;
 

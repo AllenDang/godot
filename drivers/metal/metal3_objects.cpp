@@ -1175,6 +1175,7 @@ void MDCommandBuffer::copy_buffer_batch(VectorView<RDD::BufferBatchCopy> p_copie
 					memcpy(alloc.ptr, tls_descs.ptr(), desc_bytes);
 
 					// Ensure compute encoder is active and includes any newly allocated scratch heap.
+					const bool encoder_was_open = (type == MDCommandBufferStateType::Compute && compute.encoder.get() != nullptr);
 					compute_begin_pass();
 					MTL::ComputeCommandEncoder *enc = compute.encoder.get();
 					if (device_driver->get_allocator()->get_heap_generation() != _resident_heaps_generation) {
@@ -1187,6 +1188,9 @@ void MDCommandBuffer::copy_buffer_batch(VectorView<RDD::BufferBatchCopy> p_copie
 						enc->useResources((const MTL::Resource *const *)tls_non_heap_writes.ptr(), tls_non_heap_writes.size(), MTL::ResourceUsageWrite);
 					}
 
+					if (encoder_was_open) {
+						enc->memoryBarrier(MTL::BarrierScopeBuffers);
+					}
 					enc->setComputePipelineState(pso);
 					const uint32_t tg = MIN(64u, uint32_t(pso->maxTotalThreadsPerThreadgroup()));
 					for (uint32_t w = 0; w < tls_waves.size(); ++w) {
@@ -1199,6 +1203,7 @@ void MDCommandBuffer::copy_buffer_batch(VectorView<RDD::BufferBatchCopy> p_copie
 						enc->setBytes(&wc, sizeof(uint32_t), 1);
 						enc->dispatchThreadgroups(MTL::Size((wc + tg - 1u) / tg, 1, 1), MTL::Size(tg, 1, 1));
 					}
+					enc->memoryBarrier(MTL::BarrierScopeBuffers);
 
 					// Invalidate cached compute state in case compute commands follow in this encoder.
 					compute.pipeline = nullptr;
@@ -1332,6 +1337,7 @@ bool MDCommandBuffer::wave_status_gather(
 					}
 				}
 				if (likely(alloc_ok)) {
+					const bool encoder_was_open = (type == MDCommandBufferStateType::Compute && compute.encoder.get() != nullptr);
 					compute_begin_pass();
 					MTL::ComputeCommandEncoder *enc = compute.encoder.get();
 					if (device_driver->get_allocator()->get_heap_generation() != _resident_heaps_generation) {
@@ -1342,6 +1348,9 @@ bool MDCommandBuffer::wave_status_gather(
 					}
 					if (unlikely(!dst_info->allocation.is_valid())) {
 						enc->useResource(dst_mtl, MTL::ResourceUsageWrite);
+					}
+					if (encoder_was_open) {
+						enc->memoryBarrier(MTL::BarrierScopeBuffers);
 					}
 					StatusGatherHeaderParams params;
 					params.wave_exec_seq = p_wave_exec_seq;
@@ -1364,6 +1373,7 @@ bool MDCommandBuffer::wave_status_gather(
 						tg <<= 1u;
 					}
 					enc->dispatchThreadgroups(MTL::Size(1, 1, 1), MTL::Size(tg, 1, 1));
+					enc->memoryBarrier(MTL::BarrierScopeBuffers);
 
 					compute.pipeline = nullptr;
 					compute.current_pipeline_writes_texture = false;
@@ -1737,6 +1747,9 @@ void MDCommandBuffer::_render_set_dirty_state() {
 				if (push_constant_binding < RenderState::MAX_CACHED_ARG_SETS) {
 					render.bound_arg_buffers[push_constant_binding] = nullptr;
 				}
+				if (push_constant_binding < render.uniform_sets.size()) {
+					render.uniform_sets[push_constant_binding] = nullptr;
+				}
 			}
 		}
 	}
@@ -1748,6 +1761,9 @@ void MDCommandBuffer::_render_set_dirty_state() {
 		render.encoder->setFragmentBytes(view_range, sizeof(view_range), VIEW_MASK_BUFFER_INDEX);
 		if (VIEW_MASK_BUFFER_INDEX < RenderState::MAX_CACHED_ARG_SETS) {
 			render.bound_arg_buffers[VIEW_MASK_BUFFER_INDEX] = nullptr;
+		}
+		if (VIEW_MASK_BUFFER_INDEX < render.uniform_sets.size()) {
+			render.uniform_sets[VIEW_MASK_BUFFER_INDEX] = nullptr;
 		}
 		if (render.last_push_binding == VIEW_MASK_BUFFER_INDEX) {
 			render.last_push_binding = UINT32_MAX;
@@ -2298,11 +2314,14 @@ void MDCommandBuffer::render_draw(uint32_t p_vertex_count,
 void MDCommandBuffer::render_bind_vertex_buffers(uint32_t p_binding_count, const RDD::BufferID *p_buffers, const uint64_t *p_offsets, uint64_t p_dynamic_offsets) {
 	DEV_ASSERT(type == MDCommandBufferStateType::Render);
 
+	const uint32_t prev_count = render.vertex_buffers.size();
 	render.vertex_buffers.resize(p_binding_count);
 	render.vertex_offsets.resize(p_binding_count);
 
-	// Are the existing buffer bindings the same?
-	bool same = true;
+	// Are the existing buffer bindings the same? Metal assigns bindings in
+	// descending order (first = 30 - (p_binding_count - 1)), so any count change
+	// shifts the physical slot of every element and must rebind MTL::Buffer*s.
+	bool same = (prev_count == p_binding_count) && !render.dirty.has_flag(RenderState::DIRTY_VERTEX);
 
 	// Reverse the buffers, as their bindings are assigned in descending order.
 	for (uint32_t i = 0; i < p_binding_count; i += 1) {
@@ -2538,6 +2557,9 @@ void MDCommandBuffer::_compute_set_dirty_state() {
 				}
 				if (push_constant_binding < ComputeState::MAX_CACHED_ARG_SETS) {
 					compute.bound_arg_buffers[push_constant_binding] = nullptr;
+				}
+				if (push_constant_binding < compute.uniform_sets.size()) {
+					compute.uniform_sets[push_constant_binding] = nullptr;
 				}
 			}
 		}

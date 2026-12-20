@@ -967,7 +967,7 @@ bool Registry::production_output_predecessor_matches_locked(const ProductionRequ
 	// Its sole Acquire READ32 grants no shader binding or predecessor records.
 	if (resource.output_predecessor_no_records) {
 		if (owner.config.capacity ||
-				(owner.config.profile != RendererRD::ExternalOutputConfig::INSTANCE_192 && owner.config.profile != RendererRD::ExternalOutputConfig::INDEXED_144) ||
+				(!RendererRD::ExternalOutputConfig::is_instance_profile(owner.config.profile) && owner.config.profile != RendererRD::ExternalOutputConfig::INDEXED_144) ||
 				role.bytes || role.resource_slot != UINT32_MAX || resource.output_predecessor_action >= request.action_count ||
 				resource.output_predecessor_use >= request.use_count) { return false; }
 		for (uint32_t r : { uint32_t(RendererRD::ExternalOutputStorage::CURRENT_RECORDS), uint32_t(RendererRD::ExternalOutputStorage::PREVIOUS_RECORDS) }) {
@@ -1057,7 +1057,7 @@ Error Registry::production_output_predecessor_accept_locked(ProductionRequest &r
 	}
 	if (!source.owner || source.slot >= source.owner->slot_count || source.view_cell >= source.owner->view_capacity ||
 			source.owner->device != &rd || source.owner->slots[source.slot].original_registry != this ||
-			(source.owner->config.profile != RendererRD::ExternalOutputConfig::INSTANCE_192 &&
+			(!RendererRD::ExternalOutputConfig::is_instance_profile(source.owner->config.profile) &&
 					source.owner->config.profile != RendererRD::ExternalOutputConfig::INDEXED_144)) {
 		return ERR_UNAUTHORIZED;
 	}
@@ -1146,7 +1146,8 @@ Error Registry::production_output_predecessor_accept_locked(ProductionRequest &r
 	const auto &origin = old_cell.pin.request->resources[role.resource_slot].declaration;
 	const auto &storage = old_slot.storage->resources[RendererRD::ExternalOutputStorage::CURRENT_RECORDS];
 	const auto *buffer = rd._production_output_storage_buffer(storage.rid);
-	const uint64_t expected_record_stride = source.owner->config.profile == RendererRD::ExternalOutputConfig::INDEXED_144 ? 576ull : 192ull;
+	const uint64_t expected_record_stride = source.owner->config.profile == RendererRD::ExternalOutputConfig::INDEXED_144 ? 576ull
+			: (source.owner->config.profile == RendererRD::ExternalOutputConfig::INSTANCE_64 ? 64ull : 192ull);
 	if (resource.request != &request || resource.request_serial != request.serial || resource.imported || resource.owned_serial || resource.use_count || resource.output_alias_prepared ||
 			resource.declaration.resource_kind != GDEXTENSION_PRODUCTION_STORAGE_V1 || resource.declaration.ownership != GDEXTENSION_PRODUCTION_RETAINED_PREPARED_V1 ||
 			resource.declaration.original_generation != origin.original_generation || resource.declaration.original_slot != origin.original_slot || resource.declaration.original_part != origin.original_part ||
@@ -1336,7 +1337,7 @@ Error Registry::production_output_history_guard_accept_locked(ProductionRequest 
 	const auto &view = anchor.output_predecessor_view;
 	if (!production_output_predecessor_matches_locked(request, anchor, rd) || anchor.output_predecessor_action != acquire || anchor.output_predecessor_no_records ||
 			view.is_empty() || !view.owner || !view.owner->config.capacity ||
-			(view.owner->config.profile != RendererRD::ExternalOutputConfig::INSTANCE_192 && view.owner->config.profile != RendererRD::ExternalOutputConfig::INDEXED_144) ||
+			(!RendererRD::ExternalOutputConfig::is_instance_profile(view.owner->config.profile) && view.owner->config.profile != RendererRD::ExternalOutputConfig::INDEXED_144) ||
 			guard.request != &request || guard.request_serial != request.serial || guard.output_alias_prepared || guard.owned_serial || guard.use_count ||
 			guard.retiring || guard.returned || !guard.output_predecessor_view.is_empty() || guard.declaration.resource_kind != GDEXTENSION_PRODUCTION_STORAGE_V1 ||
 			guard.declaration.ownership != GDEXTENSION_PRODUCTION_RETAINED_PREPARED_V1 || guard.declaration.physical_bytes != 32) { if (output_history_invalid_trace_once()) { std::fprintf(stderr, "[OUTPUT-HISTORY-INVALID] site=guard.data.2 request=%llu action=%llu resource=%u use=%u\n", (unsigned long long)request.serial, (unsigned long long)acquire, anchor_index, guard_index); } return ERR_INVALID_DATA; }
@@ -1364,7 +1365,7 @@ bool Registry::production_output_guard_resolve_locked(const ProductionRequest &r
 		if (!production_output_predecessor_matches_locked(request, anchor, rd) || anchor.output_predecessor_action != resource.output_action_ordinal || anchor.output_predecessor_no_records) { return false; }
 		const auto &view = anchor.output_predecessor_view;
 		if (!view.owner || !view.owner->config.capacity ||
-				(view.owner->config.profile != RendererRD::ExternalOutputConfig::INSTANCE_192 && view.owner->config.profile != RendererRD::ExternalOutputConfig::INDEXED_144) ||
+				(!RendererRD::ExternalOutputConfig::is_instance_profile(view.owner->config.profile) && view.owner->config.profile != RendererRD::ExternalOutputConfig::INDEXED_144) ||
 				view.slot >= view.owner->slot_count || view.view_cell >= view.owner->view_capacity) { return false; }
 		const auto &cell = view.owner->view_cells[view.view_cell]; const auto &slot = view.owner->slots[view.slot];
 		if (cell.pin.is_empty() || !cell.pin.request || slot.original_action_ordinal >= cell.pin.request->action_count ||
@@ -1641,7 +1642,7 @@ Error Registry::production_output_demand_publish(ProductionPhysicalContextRef co
 		return error;
 	}
 	const auto &pin = owner.generation_pin;
-	const bool supported_render_profile = owner.config.profile == RendererRD::ExternalOutputConfig::INSTANCE_192 ||
+	const bool supported_render_profile = RendererRD::ExternalOutputConfig::is_instance_profile(owner.config.profile) ||
 			owner.config.profile == RendererRD::ExternalOutputConfig::INDEXED_144 ||
 			owner.config.profile == RendererRD::ExternalOutputConfig::PARTICLE_LIGHT_64 ||
 			owner.config.profile == RendererRD::ExternalOutputConfig::PARTICLE_DECAL_128;
@@ -1652,9 +1653,11 @@ Error Registry::production_output_demand_publish(ProductionPhysicalContextRef co
 	if (row.output_owner_kind != ProductionOutputOwnerKind::GENERATION || row.output_generation != owner.generation || row.output_slot != UINT32_MAX || row.output_lease || row.output_demand_ready || !rd._production_output_owner_matches(ProductionOutputOwnerKind::GENERATION, row.output_particles, row.output_generation, UINT32_MAX, 0, pin, ref)) {
 		return ERR_INVALID_DATA;
 	}
-	if (owner.config.profile == RendererRD::ExternalOutputConfig::INSTANCE_192) {
+	if (RendererRD::ExternalOutputConfig::is_instance_profile(owner.config.profile)) {
 		RendererRD::ExternalOutputStorage::Instance192Layout layout;
-		error = RendererRD::ExternalOutputStorage::plan_instance192(owner.config.capacity, owner.generation_material_count, layout, owner.config.motion == RendererRD::ExternalOutputConfig::REQUIRED);
+		const uint32_t stride = owner.config.profile == RendererRD::ExternalOutputConfig::INSTANCE_64 ? 64u : 192u;
+		const bool motion = owner.config.profile == RendererRD::ExternalOutputConfig::INSTANCE_192 && owner.config.motion == RendererRD::ExternalOutputConfig::REQUIRED;
+		error = RendererRD::ExternalOutputStorage::plan_instance_records(owner.config.capacity, owner.generation_material_count, stride, layout, motion);
 		if (error != OK) {
 			return error;
 		}
@@ -1791,10 +1794,12 @@ Error Registry::production_output_demand_locked(ProductionAttachment &attachment
 			return error;
 		}
 	} else {
-		const bool plan_previous = (facts.motion_required != 0) || (acquire_alias_uses >= 4u);
-		const bool plan_aux = (acquire_alias_uses == 0u) ? aux_params_enabled : (facts.motion_required != 0 ? (acquire_alias_uses >= 4u) : (acquire_alias_uses >= 3u));
+		const bool is_instance64 = facts.profile == uint32_t(RendererRD::ExternalOutputConfig::INSTANCE_64);
+		const uint32_t stride = is_instance64 ? 64u : 192u;
+		const bool plan_previous = !is_instance64 && ((facts.motion_required != 0) || (acquire_alias_uses >= 4u));
+		const bool plan_aux = (acquire_alias_uses == 0u) ? aux_params_enabled : (is_instance64 ? (acquire_alias_uses >= 3u) : (facts.motion_required != 0 ? (acquire_alias_uses >= 4u) : (acquire_alias_uses >= 3u)));
 		RendererRD::ExternalOutputStorage::Instance192Layout layout;
-		error = RendererRD::ExternalOutputStorage::plan_instance192(facts.capacity, surfaces, layout, plan_previous, plan_aux);
+		error = RendererRD::ExternalOutputStorage::plan_instance_records(facts.capacity, surfaces, stride, layout, plan_previous, plan_aux);
 		if (error != OK) {
 			return error;
 		}
@@ -2845,6 +2850,12 @@ GDExtensionDeviceSessionResultV1 Registry::production_prepare_output_v3(GDExtens
 		GDEXTENSION_OUTPUT_ROLE_OUTPUT_META_V1,
 		GDEXTENSION_OUTPUT_ROLE_AUX_PARAMS_V1,
 	};
+	const uint32_t instance64_roles[4] = {
+		GDEXTENSION_OUTPUT_ROLE_CURRENT_INSTANCE64_V2,
+		GDEXTENSION_OUTPUT_ROLE_ALIGNED_PREVIOUS_RECORDS_V1,
+		GDEXTENSION_OUTPUT_ROLE_OUTPUT_META_V1,
+		GDEXTENSION_OUTPUT_ROLE_AUX_PARAMS_V1,
+	};
 	const uint32_t indexed_roles[5] = {
 		GDEXTENSION_OUTPUT_ROLE_CURRENT_VERTICES_V1,
 		GDEXTENSION_OUTPUT_ROLE_ALIGNED_PREVIOUS_VERTICES_V1,
@@ -2894,6 +2905,22 @@ GDExtensionDeviceSessionResultV1 Registry::production_prepare_output_v3(GDExtens
 		input_unused_start = 2u;
 		canonical_roles[0] = input->roles[0];
 		canonical_roles[1] = input->roles[1];
+	} else if (input->roles[0].role == GDEXTENSION_OUTPUT_ROLE_CURRENT_INSTANCE64_V2) {
+		if (input->roles[1].role != GDEXTENSION_OUTPUT_ROLE_OUTPUT_META_V1) {
+			return result(ERR_INVALID_DATA);
+		}
+		role_count = 4u;
+		expected_roles = instance64_roles;
+		canonical_roles[0] = input->roles[0];
+		canonical_roles[1] = { GDEXTENSION_OUTPUT_ROLE_ALIGNED_PREVIOUS_RECORDS_V1, UINT32_MAX, UINT32_MAX, 0, 0, 0 };
+		canonical_roles[2] = input->roles[1];
+		if (input->roles[2].role == GDEXTENSION_OUTPUT_ROLE_AUX_PARAMS_V1) {
+			input_unused_start = 3u;
+			canonical_roles[3] = input->roles[2];
+		} else {
+			input_unused_start = 2u;
+			canonical_roles[3] = { GDEXTENSION_OUTPUT_ROLE_AUX_PARAMS_V1, UINT32_MAX, UINT32_MAX, 0, 0, 0 };
+		}
 	} else if (input->roles[0].role == GDEXTENSION_OUTPUT_ROLE_CURRENT_RECORDS_V1) {
 		if (input->roles[1].role == GDEXTENSION_OUTPUT_ROLE_OUTPUT_META_V1) {
 			if (input->roles[2].role == GDEXTENSION_OUTPUT_ROLE_AUX_PARAMS_V1) {
@@ -3009,12 +3036,15 @@ GDExtensionDeviceSessionResultV1 Registry::production_prepare_output_v3(GDExtens
 			}
 		}
 	} else {
-		// INSTANCE_192: 192B/instance (max 2^20 instances), optional matching aligned-previous, 32B meta when non-empty, optional 32B/instance aux.
+		// INSTANCE_192 (192B/instance) or INSTANCE_64 (64B/instance, no previous records), max 2^20 instances, 32B meta when non-empty, optional 32B/instance aux.
+		const bool is_instance64 = canonical_roles[0].role == GDEXTENSION_OUTPUT_ROLE_CURRENT_INSTANCE64_V2;
+		const uint64_t record_stride = is_instance64 ? 64ull : 192ull;
 		const uint64_t curr_bytes = canonical_roles[0].bytes;
 		const uint64_t prev_bytes = canonical_roles[1].bytes;
 		const uint64_t meta_bytes = canonical_roles[2].bytes;
 		const uint64_t aux_bytes = role_count == 4u ? canonical_roles[3].bytes : 0ull;
-		if (curr_bytes % 192ull != 0 || (curr_bytes / 192ull) > (1ull << 20u) || aux_bytes % 32ull != 0) {
+		if ((is_instance64 && prev_bytes != 0) ||
+				curr_bytes % record_stride != 0 || (curr_bytes / record_stride) > (1ull << 20u) || aux_bytes % 32ull != 0) {
 			return result(ERR_INVALID_DATA);
 		}
 		if (curr_bytes == 0) {
@@ -3023,7 +3053,7 @@ GDExtensionDeviceSessionResultV1 Registry::production_prepare_output_v3(GDExtens
 			}
 		} else {
 			if ((prev_bytes != 0 && prev_bytes != curr_bytes) || meta_bytes != 32ull ||
-					(aux_bytes != 0 && aux_bytes != (curr_bytes / 192ull) * 32ull)) {
+					(aux_bytes != 0 && aux_bytes != (curr_bytes / record_stride) * 32ull)) {
 				return result(ERR_INVALID_DATA);
 			}
 		}
@@ -3514,7 +3544,8 @@ void Registry::production_output_acquire(ProductionPhysicalContextRef context, G
 	if (request->next_action != ordinal || owner.generation_pin.is_empty() || owner.generation_pin.request->attachment != request->attachment || !owner.metadata_directory_installed || owner.metadata_lease.is_empty() ||
 			owner.config.profile == RendererRD::ExternalOutputConfig::INDEXED_144 ||
 			owner.config.profile == RendererRD::ExternalOutputConfig::PARTICLE_LIGHT_64 ||
-			owner.config.profile == RendererRD::ExternalOutputConfig::PARTICLE_DECAL_128) {
+			owner.config.profile == RendererRD::ExternalOutputConfig::PARTICLE_DECAL_128 ||
+			owner.config.profile == RendererRD::ExternalOutputConfig::INSTANCE_64) {
 		out->status = output_status(ERR_UNAVAILABLE, "output_prepared_owner_required");
 		return;
 	}
@@ -3926,11 +3957,13 @@ void Registry::production_output_acquire_v2(ProductionPhysicalContextRef context
 	const bool is_light64 = (role_count == 2 && action.output_roles[0].role == GDEXTENSION_OUTPUT_ROLE_PARTICLE_LIGHTS_V2);
 	const bool is_decal128 = (role_count == 2 && action.output_roles[0].role == GDEXTENSION_OUTPUT_ROLE_PARTICLE_DECALS_V2);
 	const bool is_non_drawable_v2 = is_light64 || is_decal128;
-	const bool is_instance192_v2 = (role_count == 4);
-	const bool motion_required = !is_non_drawable_v2 && (owner.config.motion == RendererRD::ExternalOutputConfig::REQUIRED);
-	const bool allocate_previous = is_instance192_v2 ? ((motion_required && !parsed.common.history_reset) || (action.output_roles[1].bytes != 0)) : motion_required;
-	const bool allocate_aux = is_instance192_v2 && (action.output_roles[3].bytes != 0);
-	const bool generated_geometry = !is_non_drawable_v2 && !is_instance192_v2 && !motion_required && owner.config.capacity && request->native_static_sealed;
+	const bool is_instance64_v2 = (role_count == 4 && action.output_roles[0].role == GDEXTENSION_OUTPUT_ROLE_CURRENT_INSTANCE64_V2);
+	const bool is_instance192_v2 = (role_count == 4 && action.output_roles[0].role == GDEXTENSION_OUTPUT_ROLE_CURRENT_RECORDS_V1);
+	const bool is_instance_v2 = is_instance192_v2 || is_instance64_v2;
+	const bool motion_required = !is_non_drawable_v2 && !is_instance64_v2 && (owner.config.motion == RendererRD::ExternalOutputConfig::REQUIRED);
+	const bool allocate_previous = is_instance192_v2 ? ((motion_required && !parsed.common.history_reset) || (action.output_roles[1].bytes != 0)) : (is_instance64_v2 ? false : motion_required);
+	const bool allocate_aux = is_instance_v2 && (action.output_roles[3].bytes != 0);
+	const bool generated_geometry = !is_non_drawable_v2 && !is_instance_v2 && !motion_required && owner.config.capacity && request->native_static_sealed;
 	if (generated_geometry && (action.output_prepare_version != 3 || !action.output_plan_prepared ||
 			!action.scene_cull_prepared || action.scene_cull_capture.is_null() || action.scene_cull_capture != action.preinput_camera_source)) {
 		out->status = output_status(ERR_UNAUTHORIZED, "output_original_indexed_geometry_source");
@@ -3971,9 +4004,9 @@ void Registry::production_output_acquire_v2(ProductionPhysicalContextRef context
 			}
 			return;
 		}
-		if (is_instance192_v2) {
+		if (is_instance_v2) {
 			out->writable_count = 0;
-			const uint32_t strides[4] = { 192u, 192u, 4u, 32u };
+			const uint32_t strides[4] = { is_instance64_v2 ? 64u : 192u, 192u, 4u, 32u };
 			for (uint32_t i = 0; i < 4; ++i) {
 				const auto &role = action.output_roles[i];
 				if (!role.bytes || role.resource_slot >= request->resource_count) {
@@ -4037,7 +4070,7 @@ void Registry::production_output_acquire_v2(ProductionPhysicalContextRef context
 		return;
 	}
 
-	if (is_instance192_v2 || action.output_scene_prepared) {
+	if (is_instance_v2 || action.output_scene_prepared) {
 		error = production_output_scene_validate_locked(action, *input);
 		if (error != OK) {
 			out->status = output_status(error, "output_original_committed_scene");
@@ -4046,7 +4079,8 @@ void Registry::production_output_acquire_v2(ProductionPhysicalContextRef context
 	}
 	const auto expected_profile = is_light64 ? RendererRD::ExternalOutputConfig::PARTICLE_LIGHT_64
 			: (is_decal128 ? RendererRD::ExternalOutputConfig::PARTICLE_DECAL_128
-						   : (is_instance192_v2 ? RendererRD::ExternalOutputConfig::INSTANCE_192 : RendererRD::ExternalOutputConfig::INDEXED_144));
+						   : (is_instance64_v2 ? RendererRD::ExternalOutputConfig::INSTANCE_64
+											   : (is_instance192_v2 ? RendererRD::ExternalOutputConfig::INSTANCE_192 : RendererRD::ExternalOutputConfig::INDEXED_144)));
 	if (request->next_action != ordinal || owner.generation_pin.is_empty() || owner.generation_pin.request->attachment != request->attachment || !owner.metadata_directory_installed || owner.metadata_lease.is_empty() || owner.config.profile != expected_profile) {
 		out->status = output_status(ERR_UNAVAILABLE, "output_prepared_owner_required");
 		return;
@@ -4094,10 +4128,10 @@ void Registry::production_output_acquire_v2(ProductionPhysicalContextRef context
 			}
 		}
 		owned_resource_count = owner.config.capacity ? 3u : 2u; // CURRENT_RECORDS(optional) + OUTPUT_META + GUARD_STATUS
-	} else if (is_instance192_v2) {
+	} else if (is_instance_v2) {
 		surfaces = owner.generation_config_inline ? owner.generation_material_count : uint32_t(owner.config.surface_materials.size());
 		Storage::Instance192Layout layout;
-		error = Storage::plan_instance192(owner.config.capacity, surfaces, layout, allocate_previous, allocate_aux);
+		error = Storage::plan_instance_records(owner.config.capacity, surfaces, is_instance64_v2 ? 64u : 192u, layout, allocate_previous, allocate_aux);
 		if (error != OK || !surfaces || uint64_t(owner.slot_count) * surfaces > (owner.generation_config_inline ? owner.binding_capacity : owner.surface_capacity)) {
 			out->status = output_status(error == OK ? ERR_OUT_OF_MEMORY : error, "output_surface_capacity");
 			return;
@@ -4335,6 +4369,8 @@ void Registry::production_output_acquire_v2(ProductionPhysicalContextRef context
 					return OK;
 				};
 				error = allocate_decal128_owned(*slot.storage, context, slot.original_pin, slot.owned_group, owner.config.capacity);
+			} else if (is_instance64_v2) {
+				error = slot.storage->allocate_instance64_owned(context, slot.original_pin, slot.owned_group, owner.config.capacity, surfaces, allocate_aux);
 			} else if (is_instance192_v2) {
 				error = slot.storage->allocate_instance192_owned(context, slot.original_pin, slot.owned_group, owner.config.capacity, surfaces, allocate_previous, allocate_aux);
 			} else {
@@ -4405,7 +4441,7 @@ void Registry::production_output_acquire_v2(ProductionPhysicalContextRef context
 			relock_mutex_after_call();
 		}
 		if (error == OK) {
-			auto storage_role_to_v2_index = [is_non_drawable_v2, is_instance192_v2](uint32_t s_role) -> uint32_t {
+			auto storage_role_to_v2_index = [is_non_drawable_v2, is_instance_v2](uint32_t s_role) -> uint32_t {
 				if (is_non_drawable_v2) {
 					switch (s_role) {
 						case Storage::CURRENT_RECORDS:
@@ -4416,7 +4452,7 @@ void Registry::production_output_acquire_v2(ProductionPhysicalContextRef context
 							return UINT32_MAX;
 					}
 				}
-				if (is_instance192_v2) {
+				if (is_instance_v2) {
 					switch (s_role) {
 						case Storage::CURRENT_RECORDS:
 							return 0u;
@@ -4600,7 +4636,7 @@ Error Registry::production_output_cull_required_locked(const ProductionActionCel
 	const auto *owner = particles ? particles->external : nullptr;
 	if (!owner || owner->generation_registry != this || owner->generation != input.common.generation ||
 			owner->device != action.request->attachment->held_device ||
-			(owner->config.profile != RendererRD::ExternalOutputConfig::INSTANCE_192 &&
+			(!RendererRD::ExternalOutputConfig::is_instance_profile(owner->config.profile) &&
 					owner->config.profile != RendererRD::ExternalOutputConfig::INDEXED_144 &&
 					owner->config.profile != RendererRD::ExternalOutputConfig::PARTICLE_LIGHT_64 &&
 					owner->config.profile != RendererRD::ExternalOutputConfig::PARTICLE_DECAL_128) ||
@@ -5609,7 +5645,7 @@ Error Registry::production_output_read_begin_locked(RendererRD::ExternalOutputOw
 	if (empty) {
 		const OriginalOperationIdentity expected{ request.operation.owner_request_nonce, request.attachment->library_generation,
 			device_records[request.attachment->device].session, request.operation.record_generation, request.operation.canonical_begin, request.operation.canonical_end };
-		if ((owner.config.profile != RendererRD::ExternalOutputConfig::INSTANCE_192 && owner.config.profile != RendererRD::ExternalOutputConfig::INDEXED_144) || owner.config.capacity || !slot.storage ||
+		if ((!RendererRD::ExternalOutputConfig::is_instance_profile(owner.config.profile) && owner.config.profile != RendererRD::ExternalOutputConfig::INDEXED_144) || owner.config.capacity || !slot.storage ||
 				!slot.retained_host_snapshot || !slot.guard_resources_ready || !action.output_guard_complete ||
 				action.output_guard_append.state != CheckedRecordAppend::State::Appended || action.output_guard_append.error != OK ||
 				!action.output_guard_append.operation_bound || !same_original_operation_identity(action.output_guard_append.operation, expected) ||

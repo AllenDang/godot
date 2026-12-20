@@ -112,6 +112,11 @@ Error ParticlesExternalGuard::_prepare_pipelines_impl() {
 		modes.push_back("\n#define MODE_INIT\n#define MOTION_DISABLED\n#define AUX_PARAMS_ENABLED\n");
 		modes.push_back("\n#define MODE_VALIDATE\n#define MOTION_DISABLED\n#define AUX_PARAMS_ENABLED\n");
 		modes.push_back("\n#define MODE_FINALIZE\n#define MOTION_DISABLED\n#define AUX_PARAMS_ENABLED\n");
+		modes.push_back("\n#define MODE_INIT\n#define MOTION_DISABLED\n#define INSTANCE64_COMPACT\n");
+		modes.push_back("\n#define MODE_VALIDATE\n#define MOTION_DISABLED\n#define INSTANCE64_COMPACT\n");
+		modes.push_back("\n#define MODE_INIT\n#define MOTION_DISABLED\n#define AUX_PARAMS_ENABLED\n#define INSTANCE64_COMPACT\n");
+		modes.push_back("\n#define MODE_VALIDATE\n#define MOTION_DISABLED\n#define AUX_PARAMS_ENABLED\n#define INSTANCE64_COMPACT\n");
+		modes.push_back("\n#define MODE_INIT\n#define MODE_EMPTY\n#define MOTION_DISABLED\n#define INSTANCE64_COMPACT\n");
 		shader = memnew(ParticlesExternalGuardShaderRD);
 		shader->initialize(modes, "\n#define EXTERNAL_MAX_SURFACES " + uitos(ExternalOutputConfig::MAX_FLATTENED_SURFACES) + "u\n");
 		initialized = true;
@@ -221,7 +226,7 @@ Error ParticlesExternalGuard::configure_surface_mesh_index(SurfaceProof &r_surfa
 	return OK;
 }
 
-Error ParticlesExternalGuard::plan_layout(const PushConstant &p_request, const Bindings &p_bindings, const GeometryProofHeader &p_proof, uint32_t p_max_groups_x, LayoutPlan &r_plan) {
+Error ParticlesExternalGuard::plan_layout(const PushConstant &p_request, const Bindings &p_bindings, const GeometryProofHeader &p_proof, uint32_t p_max_groups_x, LayoutPlan &r_plan, bool p_instance64) {
 	if (p_request.capacity > (1u << 20) || p_request.surface_count == 0 || p_request.surface_count > ExternalOutputConfig::MAX_FLATTENED_SURFACES ||
 			p_request.record_base != 0 || p_request.record_count != p_request.capacity || p_request.reserved0 != 0 || p_request.reserved1 != 0 || p_max_groups_x == 0) {
 		return ERR_INVALID_PARAMETER;
@@ -232,9 +237,14 @@ Error ParticlesExternalGuard::plan_layout(const PushConstant &p_request, const B
 			(p_proof.options[3] & ~1u) != 0) {
 		return ERR_INVALID_PARAMETER;
 	}
-	const uint64_t records_bytes = uint64_t(p_request.capacity) * 192;
-	const bool no_previous_records = p_request.capacity != 0 && p_proof.options[0] == 0 &&
-			p_bindings.buffers[PREVIOUS_RECORDS].rid.is_null() && p_bindings.buffers[PREVIOUS_RECORDS].byte_length == 0;
+	if (p_instance64 && (p_proof.options[0] != 0 || mesh_variant_count != 0 ||
+			p_bindings.buffers[PREVIOUS_RECORDS].rid.is_valid() || p_bindings.buffers[PREVIOUS_RECORDS].byte_length != 0)) {
+		return ERR_INVALID_PARAMETER;
+	}
+	const uint64_t record_stride = p_instance64 ? 64u : 192u;
+	const uint64_t records_bytes = uint64_t(p_request.capacity) * record_stride;
+	const bool no_previous_records = p_request.capacity != 0 && (p_instance64 || (p_proof.options[0] == 0 &&
+			p_bindings.buffers[PREVIOUS_RECORDS].rid.is_null() && p_bindings.buffers[PREVIOUS_RECORDS].byte_length == 0));
 	const uint64_t previous_bytes = no_previous_records ? 0 : records_bytes;
 	const bool aux_enabled = p_request.capacity != 0 && p_proof.options[1] == 1;
 	const uint64_t aux_bytes = aux_enabled ? uint64_t(p_request.capacity) * 32 : 0;
@@ -277,7 +287,16 @@ Error ParticlesExternalGuard::plan_layout(const PushConstant &p_request, const B
 		}
 	}
 	LayoutPlan plan;
-	if (p_request.capacity == 0) {
+	if (p_instance64) {
+		if (p_request.capacity == 0) {
+			plan.initialize_mode = INIT_INSTANCE64_EMPTY;
+			plan.finalize_mode = FINALIZE_EMPTY;
+		} else {
+			plan.initialize_mode = aux_enabled ? INIT_INSTANCE64_AUX : INIT_INSTANCE64;
+			plan.validate_mode = aux_enabled ? VALIDATE_INSTANCE64_AUX : VALIDATE_INSTANCE64;
+			plan.finalize_mode = aux_enabled ? FINALIZE_NO_MOTION_AUX : FINALIZE_NO_MOTION;
+		}
+	} else if (p_request.capacity == 0) {
 		// These variants omit record descriptors entirely. No zero-sized or
 		// dummy particle buffer is required by their reflected layout.
 		plan.initialize_mode = INIT_EMPTY;

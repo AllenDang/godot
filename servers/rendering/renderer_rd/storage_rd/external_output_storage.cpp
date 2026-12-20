@@ -36,17 +36,18 @@
 
 namespace RendererRD {
 
-Error ExternalOutputStorage::plan_instance192(uint32_t p_capacity, uint32_t p_surface_count, Instance192Layout &r_layout, bool p_motion_required, bool p_aux_params_enabled) {
-	if (p_capacity > (1u << 20) || p_surface_count == 0 || p_surface_count > ExternalOutputConfig::MAX_FLATTENED_SURFACES) {
+Error ExternalOutputStorage::plan_instance_records(uint32_t p_capacity, uint32_t p_surface_count, uint32_t p_record_stride, Instance192Layout &r_layout, bool p_motion_required, bool p_aux_params_enabled) {
+	if ((p_record_stride != 192u && p_record_stride != 64u) ||
+			p_capacity > (1u << 20) || p_surface_count == 0 || p_surface_count > ExternalOutputConfig::MAX_FLATTENED_SURFACES) {
 		return ERR_INVALID_PARAMETER;
 	}
 	// Compute every extent before any native creation. RD has no public maximum
 	// storage-buffer-byte limit; actual allocation failure stays a native error.
-	// Fixed control extents match ParticlesExternalGuard's Instance192 ABI.
+	// Fixed control extents match ParticlesExternalGuard's Instance192/Instance64 ABI.
 	Instance192Layout layout;
-	const uint64_t previous_count = p_motion_required ? p_capacity : 0u;
+	const uint64_t previous_count = (p_record_stride == 192u && p_motion_required) ? p_capacity : 0u;
 	const uint64_t counts[INSTANCE192_RESOURCE_COUNT] = { p_capacity, previous_count, 8, ParticlesExternalGuard::GUARD_SCRATCH_WORDS, 8, p_surface_count, sizeof(ParticlesExternalGuard::GeometryProofHeader) + uint64_t(p_surface_count) * sizeof(ParticlesExternalGuard::SurfaceProof) };
-	const uint64_t strides[INSTANCE192_RESOURCE_COUNT] = { 192, 192, 4, 4, 4, 20, 1 };
+	const uint64_t strides[INSTANCE192_RESOURCE_COUNT] = { p_record_stride, p_record_stride, 4, 4, 4, 20, 1 };
 
 	for (uint32_t i = 0; i < INSTANCE192_RESOURCE_COUNT; ++i) {
 		const Error size_error = ExternalOutputConfig::checked_buffer_bytes(counts[i], strides[i], UINT32_MAX, layout.bytes[i]);
@@ -66,6 +67,14 @@ Error ExternalOutputStorage::plan_instance192(uint32_t p_capacity, uint32_t p_su
 	}
 	r_layout = layout;
 	return OK;
+}
+
+Error ExternalOutputStorage::plan_instance192(uint32_t p_capacity, uint32_t p_surface_count, Instance192Layout &r_layout, bool p_motion_required, bool p_aux_params_enabled) {
+	return plan_instance_records(p_capacity, p_surface_count, 192u, r_layout, p_motion_required, p_aux_params_enabled);
+}
+
+Error ExternalOutputStorage::plan_instance64(uint32_t p_capacity, uint32_t p_surface_count, Instance192Layout &r_layout, bool p_aux_params_enabled) {
+	return plan_instance_records(p_capacity, p_surface_count, 64u, r_layout, false, p_aux_params_enabled);
 }
 
 Error ExternalOutputStorage::allocate_instance192(uint32_t p_capacity, uint32_t p_surface_count, bool p_motion_required, bool p_aux_params_enabled) {
@@ -105,13 +114,13 @@ Error ExternalOutputStorage::allocate_instance192(uint32_t p_capacity, uint32_t 
 	return OK;
 }
 
-Error ExternalOutputStorage::allocate_instance192_owned(GDExtensionProductionPhysicalContextRefV1 context,
-		GDExtensionDeviceExit::ProductionOutputPin &pin, uint64_t &group, uint32_t capacity, uint32_t surface_count, bool p_motion_required, bool p_aux_params_enabled) {
+Error ExternalOutputStorage::_allocate_instance_records_owned(GDExtensionProductionPhysicalContextRefV1 context,
+		GDExtensionDeviceExit::ProductionOutputPin &pin, uint64_t &group, uint32_t capacity, uint32_t surface_count, uint32_t record_stride, bool p_motion_required, bool p_aux_params_enabled) {
 	if (attempted || retirement_requested || group) {
 		return ERR_ALREADY_IN_USE;
 	}
 	Instance192Layout layout;
-	Error error = plan_instance192(capacity, surface_count, layout, p_motion_required, p_aux_params_enabled);
+	Error error = plan_instance_records(capacity, surface_count, record_stride, layout, p_motion_required, p_aux_params_enabled);
 	if (error != OK) {
 		return error;
 	}
@@ -156,6 +165,16 @@ Error ExternalOutputStorage::allocate_instance192_owned(GDExtensionProductionPhy
 		}
 	}
 	return OK;
+}
+
+Error ExternalOutputStorage::allocate_instance192_owned(GDExtensionProductionPhysicalContextRefV1 context,
+		GDExtensionDeviceExit::ProductionOutputPin &pin, uint64_t &group, uint32_t capacity, uint32_t surface_count, bool p_motion_required, bool p_aux_params_enabled) {
+	return _allocate_instance_records_owned(context, pin, group, capacity, surface_count, 192u, p_motion_required, p_aux_params_enabled);
+}
+
+Error ExternalOutputStorage::allocate_instance64_owned(GDExtensionProductionPhysicalContextRefV1 context,
+		GDExtensionDeviceExit::ProductionOutputPin &pin, uint64_t &group, uint32_t capacity, uint32_t surface_count, bool p_aux_params_enabled) {
+	return _allocate_instance_records_owned(context, pin, group, capacity, surface_count, 64u, false, p_aux_params_enabled);
 }
 
 Error ExternalOutputStorage::allocate_indexed144_owned(GDExtensionProductionPhysicalContextRefV1 context,

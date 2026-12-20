@@ -72,6 +72,7 @@ extern char **environ;
 #endif
 #endif
 #if defined(IOS_ENABLED)
+#include <mach/mach.h>
 #include <malloc/malloc.h>
 #endif
 
@@ -3481,6 +3482,19 @@ struct AppleColdPsoReliefGuard {
 #endif
 
 #if defined(IOS_ENABLED)
+static uint64_t _ios_query_phys_footprint_bytes() {
+	task_vm_info_data_t vm_info = {};
+	mach_msg_type_number_t count = TASK_VM_INFO_COUNT;
+	if (task_info(mach_task_self(), TASK_VM_INFO, reinterpret_cast<task_info_t>(&vm_info), &count) == KERN_SUCCESS) {
+		return static_cast<uint64_t>(vm_info.phys_footprint);
+	}
+	return 0ull;
+}
+
+static void _ios_async_malloc_relief_cb(void *) {
+	malloc_zone_pressure_relief(nullptr, 0);
+}
+
 void RenderingDeviceDriverMetal::_ios_record_cold_pso_compile() {
 	ios_cold_pso_burst_count.fetch_add(1u, std::memory_order_relaxed);
 	ios_cold_pso_last_frame.store(last_segment_frame.load(std::memory_order_relaxed), std::memory_order_release);
@@ -3493,18 +3507,24 @@ void RenderingDeviceDriverMetal::_ios_maybe_relief_after_archive_release(bool p_
 	std::atomic<bool> &flag = p_is_compute ? ios_compute_archive_relief_done : ios_render_archive_relief_done;
 	if (!flag.exchange(true, std::memory_order_acq_rel)) {
 		const uint32_t burst_count = ios_cold_pso_burst_count.load(std::memory_order_acquire);
-		malloc_zone_pressure_relief(nullptr, 0);
+		// One-shot reclaim on the archive-release worker once warmup archives drop,
+		// so transient libMTLCompiler / MTLBinaryArchive slabs don't stay pinned on 4 GB iOS.
+		// begin_segment() remains 100% free of synchronous malloc_zone_pressure_relief calls.
+		if (tight_4gb_ios && _ios_query_phys_footprint_bytes() > IOS_ARCHIVE_RELEASE_RELIEF_RSS_BYTES) {
+			malloc_zone_pressure_relief(nullptr, 0);
+		}
 		ios_last_relief_cold_count.store(burst_count, std::memory_order_release);
 	}
 }
 
 void RenderingDeviceDriverMetal::_ios_maybe_relief_after_cold_pso_burst(uint32_t p_current_frame) {
-	if (archive_tearing_down.load(std::memory_order_acquire) ||
+	if (!tight_4gb_ios ||
+			archive_tearing_down.load(std::memory_order_acquire) ||
 			ios_post_warmup_relief_done.load(std::memory_order_acquire)) {
 		return;
 	}
 	const uint32_t burst_count = ios_cold_pso_burst_count.load(std::memory_order_acquire);
-	if (burst_count == 0u) {
+	if (burst_count == 0u || burst_count <= ios_last_relief_cold_count.load(std::memory_order_acquire)) {
 		return;
 	}
 	// While warmup archives are active or their background release task is still
@@ -3524,11 +3544,15 @@ void RenderingDeviceDriverMetal::_ios_maybe_relief_after_cold_pso_burst(uint32_t
 			(p_current_frame - last_frame) < IOS_COLD_PSO_RELIEF_IDLE_FRAMES) {
 		return;
 	}
+	// Never call malloc_zone_pressure_relief() synchronously on the Render Thread
+	// inside begin_segment(). Only dispatch asynchronous utility-queue relief on
+	// 4 GB iOS if phys_footprint exceeds the 1100 MiB Jetsam emergency threshold.
+	ios_last_relief_cold_count.store(burst_count, std::memory_order_release);
+	if (_ios_query_phys_footprint_bytes() <= IOS_EMERGENCY_RELIEF_RSS_BYTES) {
+		return;
+	}
 	if (!ios_post_warmup_relief_done.exchange(true, std::memory_order_acq_rel)) {
-		if (burst_count > ios_last_relief_cold_count.load(std::memory_order_acquire)) {
-			malloc_zone_pressure_relief(nullptr, 0);
-			ios_last_relief_cold_count.store(burst_count, std::memory_order_release);
-		}
+		dispatch_async_f(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), nullptr, &_ios_async_malloc_relief_cb);
 	}
 }
 #endif

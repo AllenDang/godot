@@ -1242,6 +1242,53 @@ void RenderForwardMobile::_render_scene(RenderDataRD *p_render_data, const Color
 		render_list[RENDER_LIST_OPAQUE].sort_by_key();
 	}
 	render_list[RENDER_LIST_ALPHA].sort_by_reverse_depth_and_priority();
+	{
+		// Additive blending is commutative: within maximal contiguous runs of additive
+		// external particle surfaces sharing render_priority and half-res eligibility
+		// (without depth write, screen-texture reads, or stencil), group by (shader, material, mesh)
+		// without disturbing depth ordering of any alpha-blended surface.
+		auto is_commutative_additive_external = [](const GeometryInstanceSurfaceDataCache *p_el) -> bool {
+			if (!p_el || p_el->external_surface_index == UINT32_MAX || !p_el->shader) {
+				return false;
+			}
+			if (p_el->shader->blend_mode != SceneShaderForwardMobile::ShaderData::BLEND_MODE_ADD) {
+				return false;
+			}
+			if (p_el->shader->depth_draw == SceneShaderForwardMobile::ShaderData::DEPTH_DRAW_ALWAYS ||
+					p_el->shader->uses_screen_texture ||
+					p_el->shader->stencil_enabled ||
+					(p_el->flags & (GeometryInstanceSurfaceDataCache::FLAG_USES_SCREEN_TEXTURE | GeometryInstanceSurfaceDataCache::FLAG_USES_STENCIL))) {
+				return false;
+			}
+			return true;
+		};
+		auto &alpha_list = render_list[RENDER_LIST_ALPHA];
+		const uint32_t alpha_count = alpha_list.elements.size();
+		uint32_t run_start = 0u;
+		while (run_start < alpha_count) {
+			const GeometryInstanceSurfaceDataCache *first = alpha_list.elements[run_start];
+			if (!is_commutative_additive_external(first)) {
+				++run_start;
+				continue;
+			}
+			const uint64_t run_priority = first->sort.priority;
+			const bool run_half_res = _is_half_res_alpha_surface(first);
+			uint32_t run_end = run_start + 1u;
+			while (run_end < alpha_count) {
+				const GeometryInstanceSurfaceDataCache *cand = alpha_list.elements[run_end];
+				if (!is_commutative_additive_external(cand) ||
+						cand->sort.priority != run_priority ||
+						_is_half_res_alpha_surface(cand) != run_half_res) {
+					break;
+				}
+				++run_end;
+			}
+			if (run_end - run_start > 1u) {
+				alpha_list.sort_by_key_range(run_start, run_end - run_start);
+			}
+			run_start = run_end;
+		}
+	}
 
 	_fill_instance_data(RENDER_LIST_OPAQUE);
 	_fill_instance_data(RENDER_LIST_ALPHA);
@@ -4170,7 +4217,7 @@ void RenderForwardMobile::_prepare_external_color(const RenderListParameters &p_
 		const auto request = _external_pipeline_request(p_params, element, selected);
 		const bool use_ubershader = (request.color_flags & SceneShaderForwardMobile::EXTERNAL_COLOR_FLAG_UBERSHADER) != 0;
 		const bool indexed144 = surface.get_profile() == RendererRD::ExternalOutputConfig::INDEXED_144;
-		const bool instance192 = surface.get_profile() == RendererRD::ExternalOutputConfig::INSTANCE_192;
+		const bool instance192 = RendererRD::ExternalOutputConfig::is_instance_profile(surface.get_profile());
 		if (!indexed144 && !(instance192 && selected.shader->instance192_shader_supported())) {
 			continue;
 		}
@@ -4221,7 +4268,7 @@ void RenderForwardMobile::_prepare_external_color(const RenderListParameters &p_
 		const auto request = _external_pipeline_request(p_params, element, selected);
 		const bool use_ubershader = (request.color_flags & SceneShaderForwardMobile::EXTERNAL_COLOR_FLAG_UBERSHADER) != 0;
 		const bool indexed144 = surface.get_profile() == RendererRD::ExternalOutputConfig::INDEXED_144;
-		const bool instance192 = surface.get_profile() == RendererRD::ExternalOutputConfig::INSTANCE_192;
+		const bool instance192 = RendererRD::ExternalOutputConfig::is_instance_profile(surface.get_profile());
 		if (indexed144 || (instance192 && selected.shader->instance192_shader_supported())) {
 			RID native_shader;
 			uint64_t input_mask = 0;
@@ -4273,6 +4320,10 @@ void RenderForwardMobile::_render_list_template(RenderingDevice::DrawListID p_dr
 	SceneShaderForwardMobile::ShaderData::PipelineKey pipeline_key;
 	uint32_t pipeline_hash = 0;
 	uint32_t prev_pipeline_hash = 0;
+	const GeometryInstanceForwardMobile *prev_ext_owner = nullptr;
+	const void *prev_ext_surface = nullptr;
+	const SceneShaderForwardMobile::MaterialData *prev_ext_material = nullptr;
+	uint32_t prev_ext_base_index = 0;
 	RID height_previous_pipeline;
 	bool height_saw_indexed = false;
 
@@ -4349,7 +4400,19 @@ void RenderForwardMobile::_render_list_template(RenderingDevice::DrawListID p_dr
 			const bool prepared_only = p_params->external_prepared_render_data != nullptr;
 			const RenderDataRD *external_render_data = prepared_only ? p_params->external_prepared_render_data : active_render_data;
 			if (!external_render_data || surf->external_surface.is_empty()) {
+				prev_ext_owner = nullptr;
 				continue;
+			}
+			// Consecutive surfaces from the same emitter with identical (owner, mesh surface, material)
+			// have bit-identical InstanceData entries; reusing the same base_index keeps push constants
+			// identical so adopted multi-surface indirect draws can coalesce into one multi-draw call.
+			if (surf->owner == prev_ext_owner && surf->surface == prev_ext_surface && surf->material == prev_ext_material) {
+				push_constant.base_index = prev_ext_base_index;
+			} else {
+				prev_ext_owner = surf->owner;
+				prev_ext_surface = surf->surface;
+				prev_ext_material = surf->material;
+				prev_ext_base_index = push_constant.base_index;
 			}
 			const auto external_request = _external_pipeline_request(*p_params, *surf, selected);
 			const auto external_cull_variant = (external_request.pass == RendererRD::ExternalPacketPass::SHADOW && external_request.double_sided_shadow) ? SceneShaderForwardMobile::ShaderData::CULL_VARIANT_DOUBLE_SIDED : (external_request.reverse_cull ? SceneShaderForwardMobile::ShaderData::CULL_VARIANT_REVERSED : SceneShaderForwardMobile::ShaderData::CULL_VARIANT_NORMAL);
@@ -4381,19 +4444,27 @@ void RenderForwardMobile::_render_list_template(RenderingDevice::DrawListID p_dr
 						}
 						return OK;
 					}, &push_context, draw_preparation);
-			// Checked recording can partially bind before refusal. Never reuse ordinary cached state.
-			prev_shader = nullptr;
-			prev_pipeline_hash = 0;
-			prev_vertex_array_rd = RID();
-			prev_index_array_rd = RID();
-			prev_xforms_uniform_set = RID();
-			prev_material_uniform_set = RID();
+			// ERR_UNAVAILABLE returns before touching RD draw_list bindings, so preserve ordinary
+			// cached state across skipped external draws. Only invalidate when an external draw
+			// (or partial checked bind) actually mutated draw_list state.
+			if (external_error != ERR_UNAVAILABLE) {
+				prev_shader = nullptr;
+				prev_pipeline_hash = 0;
+				prev_vertex_array_rd = RID();
+				prev_index_array_rd = RID();
+				prev_xforms_uniform_set = RID();
+				prev_material_uniform_set = RID();
+			}
+			if (external_error != OK) {
+				prev_ext_owner = nullptr;
+			}
 			if (external_error != OK && external_error != ERR_UNAVAILABLE) {
 				continue;
 			}
 
 			continue;
 		}
+		prev_ext_owner = nullptr;
 
 		if ((surf->owner->base_flags & INSTANCE_DATA_FLAG_MULTIMESH) && !(surf->owner->base_flags & INSTANCE_DATA_FLAG_PARTICLES)) {
 			if (!surf->owner->transforms_uniform_set.is_valid() || !RD::get_singleton()->uniform_set_is_valid(surf->owner->transforms_uniform_set)) {
@@ -5089,6 +5160,47 @@ void RenderForwardMobile::_append_late_generated_alpha_surfaces(const RenderData
 	}
 	if (appended) {
 		render_list[RENDER_LIST_ALPHA].sort_by_reverse_depth_and_priority();
+		auto is_commutative_additive_external = [](const GeometryInstanceSurfaceDataCache *p_el) -> bool {
+			if (!p_el || p_el->external_surface_index == UINT32_MAX || !p_el->shader) {
+				return false;
+			}
+			if (p_el->shader->blend_mode != SceneShaderForwardMobile::ShaderData::BLEND_MODE_ADD) {
+				return false;
+			}
+			if (p_el->shader->depth_draw == SceneShaderForwardMobile::ShaderData::DEPTH_DRAW_ALWAYS ||
+					p_el->shader->uses_screen_texture ||
+					p_el->shader->stencil_enabled ||
+					(p_el->flags & (GeometryInstanceSurfaceDataCache::FLAG_USES_SCREEN_TEXTURE | GeometryInstanceSurfaceDataCache::FLAG_USES_STENCIL))) {
+				return false;
+			}
+			return true;
+		};
+		auto &alpha_list = render_list[RENDER_LIST_ALPHA];
+		const uint32_t alpha_count = alpha_list.elements.size();
+		uint32_t run_start = 0u;
+		while (run_start < alpha_count) {
+			const GeometryInstanceSurfaceDataCache *first = alpha_list.elements[run_start];
+			if (!is_commutative_additive_external(first)) {
+				++run_start;
+				continue;
+			}
+			const uint64_t run_priority = first->sort.priority;
+			const bool run_half_res = _is_half_res_alpha_surface(first);
+			uint32_t run_end = run_start + 1u;
+			while (run_end < alpha_count) {
+				const GeometryInstanceSurfaceDataCache *cand = alpha_list.elements[run_end];
+				if (!is_commutative_additive_external(cand) ||
+						cand->sort.priority != run_priority ||
+						_is_half_res_alpha_surface(cand) != run_half_res) {
+					break;
+				}
+				++run_end;
+			}
+			if (run_end - run_start > 1u) {
+				alpha_list.sort_by_key_range(run_start, run_end - run_start);
+			}
+			run_start = run_end;
+		}
 		_fill_instance_data(RENDER_LIST_ALPHA);
 	}
 }
@@ -5827,7 +5939,8 @@ Error RenderForwardMobile::external_pipeline_prepare(const RendererRD::ExternalS
 	}
 	auto *material = static_cast<SceneShaderForwardMobile::MaterialData *>(original);
 	auto *shader = material->shader_data;
-	const bool instance192 = p_surface.profile == ExternalOutputConfig::INSTANCE_192;
+	const bool instance64 = p_surface.profile == ExternalOutputConfig::INSTANCE_64;
+	const bool instance192 = ExternalOutputConfig::is_instance_profile(p_surface.profile);
 	const bool indexed144 = p_surface.profile == ExternalOutputConfig::INDEXED_144;
 	// The checked source is the original flattened mesh or generated slot Surface.
 	const bool checked_geometry = instance192 || (indexed144 && r_preparation.source_geometry);
@@ -5878,7 +5991,7 @@ Error RenderForwardMobile::external_pipeline_prepare(const RendererRD::ExternalS
 		return fail("pass_classification", ERR_UNAVAILABLE);
 	}
 	SceneShaderForwardMobile::ShaderData::PipelineKey key = {};
-	const Error keyed = shader->get_external_pipeline_key(request, p_surface.primitive, instance192, indexed144, classification.transparent, key);
+	const Error keyed = shader->get_external_pipeline_key(request, p_surface.primitive, instance192, indexed144, classification.transparent, key, instance64);
 	if (keyed != OK) {
 		return fail("pipeline_key", keyed);
 	}
@@ -5896,7 +6009,7 @@ Error RenderForwardMobile::external_pipeline_prepare(const RendererRD::ExternalS
 		// Native execution revalidates actual derived VA/VF and ready Shader;
 		// the observation itself grants no physical custody or public readiness.
 		MeshStorage::mesh_surface_settle_completed_fallback_uploads(*geometry_source, input_mask);
-		error = shader->get_external_pipeline_value_plan(request, p_surface.primitive, instance192, indexed144, native_shader, *geometry_source, observed);
+		error = shader->get_external_pipeline_value_plan(request, p_surface.primitive, instance192, indexed144, native_shader, *geometry_source, observed, false, instance64);
 		if (error != OK) {
 			return fail("value_plan", error);
 		}
@@ -5904,7 +6017,7 @@ Error RenderForwardMobile::external_pipeline_prepare(const RendererRD::ExternalS
 				observed.key.version != key.version || observed.key.framebuffer_format_id != key.framebuffer_format_id ||
 				observed.key.primitive_type != key.primitive_type || observed.key.cull_mode != key.cull_mode ||
 				observed.key.wireframe != key.wireframe || observed.key.ubershader != key.ubershader ||
-				observed.key.instance192 != key.instance192 || observed.key.indexed144 != key.indexed144 ||
+				observed.key.instance192 != key.instance192 || observed.key.instance64 != key.instance64 || observed.key.indexed144 != key.indexed144 ||
 				observed.key.shader_specialization.packed_0 != key.shader_specialization.packed_0 ||
 				observed.key.shader_specialization.packed_1 != key.shader_specialization.packed_1 ||
 				memcmp(&observed.key.shader_specialization.packed_2, &key.shader_specialization.packed_2, sizeof(key.shader_specialization.packed_2)) != 0 || observed.key.render_pass != key.render_pass) {
@@ -6220,7 +6333,8 @@ Error RenderForwardMobile::warm_external_particle_render_pipeline(RID p_material
 	if (rd->draw_list.active || rd->compute_list.active || rd->raytracing_list.active) {
 		return ERR_BUSY;
 	}
-	const bool instance192 = p_profile == RendererRD::ExternalOutputConfig::INSTANCE_192;
+	const bool instance64 = p_profile == RendererRD::ExternalOutputConfig::INSTANCE_64;
+	const bool instance192 = RendererRD::ExternalOutputConfig::is_instance_profile(p_profile);
 	const bool indexed144 = p_profile == RendererRD::ExternalOutputConfig::INDEXED_144;
 	if ((!instance192 && !indexed144) || p_material.is_null() || p_pass_mask == 0 ||
 			(p_pass_mask & ~uint32_t(RendererRD::ExternalOutputConfig::PASS_KNOWN_MASK)) != 0) {
@@ -6313,7 +6427,7 @@ Error RenderForwardMobile::warm_external_particle_render_pipeline(RID p_material
 		request.specialization[2] = 0;
 
 		SceneShaderForwardMobile::ShaderData::PipelineKey key = {};
-		const Error keyed = shader_data->get_external_pipeline_key(request, primitive, instance192, indexed144, transparent, key);
+		const Error keyed = shader_data->get_external_pipeline_key(request, primitive, instance192, indexed144, transparent, key, instance64);
 		if (keyed != OK) {
 			return keyed;
 		}
@@ -6331,6 +6445,7 @@ Error RenderForwardMobile::warm_external_particle_render_pipeline(RID p_material
 		warm_key.primitive = key.primitive_type;
 		warm_key.pass = request.pass;
 		warm_key.half_res_add_zero_alpha = key.half_res_add_zero_alpha;
+		warm_key.instance64 = key.instance64;
 		if (warmed_external_pipelines.has(warm_key)) {
 			return OK;
 		}
@@ -6368,6 +6483,9 @@ Error RenderForwardMobile::warm_external_particle_render_pipeline(RID p_material
 		if (RendererRD::ParticlesDecalBridgeRD *decal_bridge = ts->get_decal_bridge_rd()) {
 			(void)decal_bridge->ensure_decal_gpu_bridge(rd);
 		}
+	}
+	if (RendererRD::ParticlesCollisionSceneRD *collision_scene = get_particles_collision_scene_rd()) {
+		(void)collision_scene->warm_standalone_copy_pipelines();
 	}
 	if (!external_depth_copy_pso_warmed) {
 		if (RendererRD::CopyEffects *copy_effects = RendererRD::CopyEffects::get_singleton()) {
@@ -6518,7 +6636,7 @@ Error RenderForwardMobile::kick_external_particle_render_pipeline_shaders(RID p_
 	if (!rd || !rd->native_immutable_is_render_thread() || !material_storage || !mesh_storage || get_singleton() != this) {
 		return ERR_UNAUTHORIZED;
 	}
-	const bool instance192 = p_profile == RendererRD::ExternalOutputConfig::INSTANCE_192;
+	const bool instance192 = RendererRD::ExternalOutputConfig::is_instance_profile(p_profile);
 	const bool indexed144 = p_profile == RendererRD::ExternalOutputConfig::INDEXED_144;
 	if ((!instance192 && !indexed144) || p_material.is_null() || p_pass_mask == 0 ||
 			(p_pass_mask & ~uint32_t(RendererRD::ExternalOutputConfig::PASS_KNOWN_MASK)) != 0) {

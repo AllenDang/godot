@@ -300,6 +300,7 @@ private:
 		RSE::PrimitiveType primitive = RSE::PRIMITIVE_MAX;
 		RendererRD::ExternalPacketPass pass = RendererRD::ExternalPacketPass::OPAQUE;
 		bool half_res_add_zero_alpha = false;
+		bool instance64 = false;
 
 		bool operator==(const ExternalPipelineWarmKey &p_other) const {
 			return shader_rid == p_other.shader_rid &&
@@ -309,7 +310,8 @@ private:
 					cull_mode == p_other.cull_mode &&
 					primitive == p_other.primitive &&
 					pass == p_other.pass &&
-					half_res_add_zero_alpha == p_other.half_res_add_zero_alpha;
+					half_res_add_zero_alpha == p_other.half_res_add_zero_alpha &&
+					instance64 == p_other.instance64;
 		}
 	};
 
@@ -322,7 +324,7 @@ private:
 			h = hash_murmur3_one_32(uint32_t(p_key.cull_mode), h);
 			h = hash_murmur3_one_32(uint32_t(p_key.primitive), h);
 			h = hash_murmur3_one_32(uint32_t(p_key.pass), h);
-			h = hash_murmur3_one_32(p_key.half_res_add_zero_alpha ? 1u : 0u, h);
+			h = hash_murmur3_one_32((p_key.half_res_add_zero_alpha ? 1u : 0u) | (p_key.instance64 ? 2u : 0u), h);
 			return hash_fmix32(h);
 		}
 	};

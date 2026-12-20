@@ -52,7 +52,11 @@ struct ExternalOutputConfig {
 		SCENE_ONLY = 3,
 		PARTICLE_LIGHT_64 = 4,
 		PARTICLE_DECAL_128 = 5,
+		INSTANCE_64 = 6,
 	};
+	static constexpr bool is_instance_profile(Profile p_profile) {
+		return p_profile == INSTANCE_192 || p_profile == INSTANCE_64;
+	}
 	enum Space : uint32_t {
 		WORLD = 1,
 		LOCAL = 2,

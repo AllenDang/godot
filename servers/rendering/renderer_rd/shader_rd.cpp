@@ -130,8 +130,14 @@ static void _android_shader_purge_scudo() {
 }
 
 static void _android_maybe_purge_shader_heap() {
+	// Skip Scudo M_PURGE_ALL once live frames are actively presenting;
+	// M_PURGE_ALL locks global allocator arenas and stalls the live RenderThread.
+	Engine *engine = Engine::get_singleton();
+	if (engine != nullptr && engine->get_frames_drawn() > 2u) {
+		return;
+	}
 	static std::atomic<uint32_t> s_cold_compile_counter{ 0 };
-	if ((s_cold_compile_counter.fetch_add(1u, std::memory_order_relaxed) & 3u) == 3u) {
+	if ((s_cold_compile_counter.fetch_add(1u, std::memory_order_relaxed) & 7u) == 7u) {
 		_android_shader_purge_scudo();
 	}
 }
@@ -526,33 +532,35 @@ void ShaderRD::_compile_variant(uint32_t p_variant, CompileData p_data) {
 		return; // Variant is disabled, return.
 	}
 
+	{
 #if defined(ANDROID_ENABLED) || defined(IOS_ENABLED)
-	MobileShaderCompileGuard mobile_compile_guard(get_mobile_shader_compile_gate());
+		MobileShaderCompileGuard mobile_compile_guard(get_mobile_shader_compile_gate());
 #endif
 
-	Vector<String> variant_stage_sources = _build_variant_stage_sources(variant, p_data);
-	const Vector<uint64_t> variant_dynamic_buffers = variant_defines[variant].use_dynamic_buffers ? dynamic_buffers : Vector<uint64_t>();
-	Vector<RD::ShaderStageSPIRVData> variant_stages = compile_stages(variant_stage_sources, variant_dynamic_buffers);
-	ERR_FAIL_COND(variant_stages.is_empty());
+		Vector<String> variant_stage_sources = _build_variant_stage_sources(variant, p_data);
+		const Vector<uint64_t> variant_dynamic_buffers = variant_defines[variant].use_dynamic_buffers ? dynamic_buffers : Vector<uint64_t>();
+		Vector<RD::ShaderStageSPIRVData> variant_stages = compile_stages(variant_stage_sources, variant_dynamic_buffers);
+		ERR_FAIL_COND(variant_stages.is_empty());
 
-	Vector<uint8_t> shader_data = RD::get_singleton()->shader_compile_binary_from_spirv(variant_stages, name + ":" + itos(variant));
-	ERR_FAIL_COND(shader_data.is_empty());
+		Vector<uint8_t> shader_data = RD::get_singleton()->shader_compile_binary_from_spirv(variant_stages, name + ":" + itos(variant));
+		ERR_FAIL_COND(shader_data.is_empty());
 
-	{
-		RID shader = RD::get_singleton()->shader_create_from_bytecode_with_samplers(shader_data, p_data.version->variants[variant], immutable_samplers);
-		p_data.version->variants.write[variant] = shader;
-		p_data.version->variant_compiled.write[variant] = shader.is_valid() ? 1 : 0;
+		{
+			RID shader = RD::get_singleton()->shader_create_from_bytecode_with_samplers(shader_data, p_data.version->variants[variant], immutable_samplers);
+			p_data.version->variants.write[variant] = shader;
+			p_data.version->variant_compiled.write[variant] = shader.is_valid() ? 1 : 0;
 #if ENABLE_SHADER_CACHE
-		if (shader_cache_user_dir_valid && shader.is_valid()) {
-			p_data.version->variant_data.write[variant] = shader_data;
+			if (shader_cache_user_dir_valid && shader.is_valid()) {
+				p_data.version->variant_data.write[variant] = shader_data;
+			}
+#endif
 		}
+#if defined(MACOS_ENABLED) || defined(IOS_ENABLED) || defined(ANDROID_ENABLED)
+		variant_stages.clear();
+		variant_stage_sources.clear();
+		shader_data.clear();
 #endif
 	}
-#if defined(MACOS_ENABLED) || defined(IOS_ENABLED) || defined(ANDROID_ENABLED)
-	variant_stages.clear();
-	variant_stage_sources.clear();
-	shader_data.clear();
-#endif
 #if defined(ANDROID_ENABLED)
 	_android_maybe_purge_shader_heap();
 #endif

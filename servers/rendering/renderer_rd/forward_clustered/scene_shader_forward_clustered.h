@@ -208,6 +208,7 @@ public:
 			uint32_t ubershader = false;
 			bool indexed144 = false;
 			bool instance192 = false;
+			bool instance64 = false;
 
 			uint32_t hash() const {
 				uint32_t h = hash_murmur3_one_64(vertex_format_id);
@@ -226,6 +227,9 @@ public:
 				}
 				if (instance192) {
 					h = hash_murmur3_one_32(2, h);
+				}
+				if (instance64) {
+					h = hash_murmur3_one_32(4, h);
 				}
 				return hash_fmix32(h);
 			}
@@ -249,14 +253,14 @@ public:
 		// Same value construction used by original external preparation. Caller
 		// retains the original material/profile/pass selection; this grants none.
 		Error get_external_pipeline_key(const RendererRD::ExternalPacketPipelineRequest &, RSE::PrimitiveType,
-				bool p_instance192, bool p_indexed144, bool p_transparent, PipelineKey &r_key);
+				bool p_instance192, bool p_indexed144, bool p_transparent, PipelineKey &r_key, bool p_instance64 = false);
 		// Observation under retained original owners, not a pipeline permit.
 		// Exact shader must already be ready. Missing VF stays zero with actual
 		// attributes; never synthesize an ID or execute a factory to fill it.
 		// Failure leaves output untouched. Recompute before admitted execution.
 		Error get_external_pipeline_value_plan(const RendererRD::ExternalPacketPipelineRequest &, RSE::PrimitiveType,
 				bool p_instance192, bool p_indexed144, RID p_expected_ready_shader,
-				const RendererRD::MeshStorage::NativeSurfaceHold &, NativePipelineValuePlan &r_plan, bool p_recipe_static_set1 = false);
+				const RendererRD::MeshStorage::NativeSurfaceHold &, NativePipelineValuePlan &r_plan, bool p_recipe_static_set1 = false, bool p_instance64 = false);
 
 	private:
 		// Deterministic values only. Context is sampled from original owners by

@@ -39,6 +39,59 @@
 #include <cstdio>
 #endif
 
+#include <cstring>
+
+namespace RDAdoptedIndirectCoalesce {
+struct AdoptedReplayFlushParams {
+	RenderingDevice::DrawListID list = 0;
+	RDG::RecordHandle begin;
+	RendererRD::ExternalOutputOwner *owner = nullptr;
+	uint32_t slot_index = UINT32_MAX;
+	GDExtensionDeviceExit::ProductionRequest *request = nullptr;
+	uint64_t groups[5] = {};
+	RID storage_reads[5];
+	RID commands;
+	uint32_t command_offset = 0;
+	uint32_t draw_count = 0;
+};
+
+struct PendingBatch {
+	RenderingDevice *device = nullptr;
+	AdoptedReplayFlushParams params;
+	RID pipeline;
+	RID vertex_array;
+	RID index_array;
+	RID material_uniform_set;
+	uint32_t material_uniform_set_index = 0;
+	RID transforms_uniform_set;
+	uint32_t push_bytes = 0;
+	uint8_t push_data[128] = {};
+	bool active = false;
+	bool busy = false;
+};
+
+static thread_local PendingBatch tls_pending;
+
+bool take_pending(const RenderingDevice *p_device, AdoptedReplayFlushParams &r_out) {
+	if (likely(!tls_pending.active || tls_pending.busy || tls_pending.device != p_device)) {
+		return false;
+	}
+	r_out = tls_pending.params;
+	tls_pending.active = false;
+	return true;
+}
+
+void discard(const RenderingDevice *p_device) {
+	if (unlikely(tls_pending.active && tls_pending.device == p_device)) {
+		tls_pending.active = false;
+	}
+}
+
+void set_busy(bool p_busy) {
+	tls_pending.busy = p_busy;
+}
+} // namespace RDAdoptedIndirectCoalesce
+
 namespace {
 void trace_staged_raster([[maybe_unused]] const char *stage, [[maybe_unused]] Error error,
 		[[maybe_unused]] uint32_t first = 0, [[maybe_unused]] uint32_t second = 0) {
@@ -177,34 +230,95 @@ Error RenderingDevice::_production_output_replay_adopted_record(RendererRD::Exte
 	if (!row.created_pipeline.is_valid() || !row.transforms_uniform_set.is_valid() || !commands.is_valid() || command_offset > UINT32_MAX) {
 		return ERR_INVALID_DATA;
 	}
+
+	const RID retained_va = geometry.get_retained_vertex_array();
+	const RID retained_ia = geometry.get_retained_index_array();
+	const uint64_t scope_groups[5] = {
+		row.pipeline_owned_group,
+		row.geometry_reserved_group,
+		row.material_reserved_group,
+		row.transforms_source_group ? row.transforms_source_group : row.transforms_owned_group,
+		slot.owned_group,
+	};
+	const RID scope_storage_reads[5] = {
+		commands,
+		slot.storage->resources[RendererRD::ExternalOutputStorage::CURRENT_RECORDS].rid,
+		owner.config.profile == RendererRD::ExternalOutputConfig::INDEXED_144
+				? slot.storage->resources[RendererRD::ExternalOutputStorage::INDEXED_VERTEX_HISTORY_VALIDITY].rid
+				: slot.storage->resources[RendererRD::ExternalOutputStorage::PREVIOUS_RECORDS].rid,
+		slot.storage->resources[RendererRD::ExternalOutputStorage::OUTPUT_META].rid,
+		slot.storage->resources[RendererRD::ExternalOutputStorage::INSTANCE_AUX_PARAMS].rid,
+	};
+	const Buffer *commands_buf = storage_buffer_owner.get_or_null(commands);
+	const bool command_span_valid = commands_buf != nullptr && command_offset <= commands_buf->size && 20u <= commands_buf->size - command_offset;
+
+	auto &pending = RDAdoptedIndirectCoalesce::tls_pending;
+	if (pending.active && !pending.busy && pending.device == this &&
+			same_read_list(pending.params.begin, draw_list.begin_handle) &&
+			pending.params.owner == &owner &&
+			pending.params.slot_index == slot_index &&
+			pending.params.request == slot.original_pin.request &&
+			pending.params.commands == commands &&
+			command_span_valid &&
+			command_offset == uint64_t(pending.params.command_offset) + uint64_t(pending.params.draw_count) * 20u &&
+			pending.params.draw_count < 64u &&
+			pending.pipeline == row.created_pipeline &&
+			pending.vertex_array == retained_va &&
+			pending.index_array == retained_ia &&
+			pending.material_uniform_set == material.uniform_set &&
+			pending.material_uniform_set_index == material.uniform_set_index &&
+			pending.transforms_uniform_set == row.transforms_uniform_set &&
+			std::memcmp(pending.params.groups, scope_groups, sizeof(scope_groups)) == 0 &&
+			pending.push_bytes == push_bytes &&
+			(push_bytes == 0u || (push != nullptr && std::memcmp(pending.push_data, push, push_bytes) == 0))) {
+		pending.params.draw_count += 1u;
+		return OK;
+	}
+
+	// Flush any prior non-coalescable adopted indirect batch before changing bindings.
+	RDAdoptedIndirectCoalesce::AdoptedReplayFlushParams prev_flush;
+	if (RDAdoptedIndirectCoalesce::take_pending(this, prev_flush)) {
+		if (draw_list.active && same_read_list(prev_flush.begin, draw_list.begin_handle)) {
+			auto &flush_scope = production_output_raster_recording;
+			flush_scope.owner = prev_flush.owner;
+			flush_scope.read = UINT32_MAX;
+			flush_scope.request = prev_flush.request;
+			flush_scope.begin = prev_flush.begin;
+			for (uint32_t gi = 0; gi < 5; ++gi) {
+				flush_scope.groups[gi] = prev_flush.groups[gi];
+				flush_scope.storage_reads[gi] = prev_flush.storage_reads[gi];
+			}
+			flush_scope.replay_adopted = true;
+			flush_scope.replay_slot = prev_flush.slot_index;
+			RDAdoptedIndirectCoalesce::set_busy(true);
+			draw_list_draw_indirect(prev_flush.list, true, prev_flush.commands, prev_flush.command_offset, prev_flush.draw_count, 20);
+			RDAdoptedIndirectCoalesce::set_busy(false);
+			production_output_raster_recording = ProductionOutputRasterRecording();
+		}
+	}
+
 	auto &scope = production_output_raster_recording;
 	scope.owner = &owner;
 	scope.read = UINT32_MAX;
 	scope.request = slot.original_pin.request;
 	scope.begin = draw_list.begin_handle;
-	scope.groups[0] = row.pipeline_owned_group;
-	scope.groups[1] = row.geometry_reserved_group;
-	scope.groups[2] = row.material_reserved_group;
-	scope.groups[3] = row.transforms_source_group ? row.transforms_source_group : row.transforms_owned_group;
-	scope.groups[4] = slot.owned_group;
-	scope.storage_reads[0] = commands;
-	scope.storage_reads[1] = slot.storage->resources[RendererRD::ExternalOutputStorage::CURRENT_RECORDS].rid;
-	scope.storage_reads[2] = owner.config.profile == RendererRD::ExternalOutputConfig::INDEXED_144
-			? slot.storage->resources[RendererRD::ExternalOutputStorage::INDEXED_VERTEX_HISTORY_VALIDITY].rid
-			: slot.storage->resources[RendererRD::ExternalOutputStorage::PREVIOUS_RECORDS].rid;
-	scope.storage_reads[3] = slot.storage->resources[RendererRD::ExternalOutputStorage::OUTPUT_META].rid;
-	scope.storage_reads[4] = slot.storage->resources[RendererRD::ExternalOutputStorage::INSTANCE_AUX_PARAMS].rid;
+	for (uint32_t gi = 0; gi < 5; ++gi) {
+		scope.groups[gi] = scope_groups[gi];
+		scope.storage_reads[gi] = scope_storage_reads[gi];
+	}
 	scope.replay_adopted = true;
 	scope.replay_slot = slot_index;
 	struct ReplayScopeReturn {
 		RenderingDevice &device;
 		~ReplayScopeReturn() {
+			RDAdoptedIndirectCoalesce::set_busy(false);
 			device.production_output_raster_recording = ProductionOutputRasterRecording();
 		}
 	} scope_return{ *this };
+	RDAdoptedIndirectCoalesce::set_busy(true);
 	draw_list_bind_render_pipeline(list, row.created_pipeline);
-	draw_list_bind_vertex_array(list, geometry.get_retained_vertex_array());
-	draw_list_bind_index_array(list, geometry.get_retained_index_array());
+	draw_list_bind_vertex_array(list, retained_va);
+	draw_list_bind_index_array(list, retained_ia);
 	if (material.uniform_set.is_valid()) {
 		draw_list_bind_uniform_set(list, material.uniform_set, material.uniform_set_index);
 	}
@@ -212,7 +326,34 @@ Error RenderingDevice::_production_output_replay_adopted_record(RendererRD::Exte
 	if (push && push_bytes) {
 		draw_list_set_push_constant(list, push, push_bytes);
 	}
-	draw_list_draw_indirect(list, true, commands, uint32_t(command_offset), 1, 20);
+	if (command_span_valid && draw_list.state.pipeline == row.created_pipeline && push_bytes <= sizeof(pending.push_data) && (push_bytes == 0u || push != nullptr)) {
+		pending.device = this;
+		pending.params.list = list;
+		pending.params.begin = draw_list.begin_handle;
+		pending.params.owner = &owner;
+		pending.params.slot_index = slot_index;
+		pending.params.request = slot.original_pin.request;
+		for (uint32_t gi = 0; gi < 5; ++gi) {
+			pending.params.groups[gi] = scope_groups[gi];
+			pending.params.storage_reads[gi] = scope_storage_reads[gi];
+		}
+		pending.params.commands = commands;
+		pending.params.command_offset = uint32_t(command_offset);
+		pending.params.draw_count = 1u;
+		pending.pipeline = row.created_pipeline;
+		pending.vertex_array = retained_va;
+		pending.index_array = retained_ia;
+		pending.material_uniform_set = material.uniform_set;
+		pending.material_uniform_set_index = material.uniform_set_index;
+		pending.transforms_uniform_set = row.transforms_uniform_set;
+		pending.push_bytes = push_bytes;
+		if (push_bytes > 0u) {
+			std::memcpy(pending.push_data, push, push_bytes);
+		}
+		pending.active = true;
+	} else {
+		draw_list_draw_indirect(list, true, commands, uint32_t(command_offset), 1, 20);
+	}
 	return OK;
 }
 
@@ -225,6 +366,28 @@ Error RenderingDevice::_production_output_read_record(RendererRD::ExternalPacket
 			native_height_active_checked_range.is_valid() || binding.read_cell >= binding.owner->read_capacity ||
 			production_output_list_reads == UINT32_MAX) {
 		return ERR_UNAVAILABLE;
+	}
+	{
+		RDAdoptedIndirectCoalesce::AdoptedReplayFlushParams prev_flush;
+		if (unlikely(RDAdoptedIndirectCoalesce::take_pending(this, prev_flush))) {
+			if (draw_list.active && same_read_list(prev_flush.begin, draw_list.begin_handle)) {
+				auto &flush_scope = production_output_raster_recording;
+				flush_scope.owner = prev_flush.owner;
+				flush_scope.read = UINT32_MAX;
+				flush_scope.request = prev_flush.request;
+				flush_scope.begin = prev_flush.begin;
+				for (uint32_t gi = 0; gi < 5; ++gi) {
+					flush_scope.groups[gi] = prev_flush.groups[gi];
+					flush_scope.storage_reads[gi] = prev_flush.storage_reads[gi];
+				}
+				flush_scope.replay_adopted = true;
+				flush_scope.replay_slot = prev_flush.slot_index;
+				RDAdoptedIndirectCoalesce::set_busy(true);
+				draw_list_draw_indirect(prev_flush.list, true, prev_flush.commands, prev_flush.command_offset, prev_flush.draw_count, 20);
+				RDAdoptedIndirectCoalesce::set_busy(false);
+				production_output_raster_recording = ProductionOutputRasterRecording();
+			}
+		}
 	}
 	if (!_thread_safe_.try_lock()) {
 		return ERR_BUSY;
@@ -557,6 +720,28 @@ Error RenderingDevice::_production_output_empty_read_record(RendererRD::External
 			production_output_list_reads == UINT32_MAX) {
 		return ERR_UNAVAILABLE;
 	}
+	{
+		RDAdoptedIndirectCoalesce::AdoptedReplayFlushParams prev_flush;
+		if (unlikely(RDAdoptedIndirectCoalesce::take_pending(this, prev_flush))) {
+			if (draw_list.active && same_read_list(prev_flush.begin, draw_list.begin_handle)) {
+				auto &flush_scope = production_output_raster_recording;
+				flush_scope.owner = prev_flush.owner;
+				flush_scope.read = UINT32_MAX;
+				flush_scope.request = prev_flush.request;
+				flush_scope.begin = prev_flush.begin;
+				for (uint32_t gi = 0; gi < 5; ++gi) {
+					flush_scope.groups[gi] = prev_flush.groups[gi];
+					flush_scope.storage_reads[gi] = prev_flush.storage_reads[gi];
+				}
+				flush_scope.replay_adopted = true;
+				flush_scope.replay_slot = prev_flush.slot_index;
+				RDAdoptedIndirectCoalesce::set_busy(true);
+				draw_list_draw_indirect(prev_flush.list, true, prev_flush.commands, prev_flush.command_offset, prev_flush.draw_count, 20);
+				RDAdoptedIndirectCoalesce::set_busy(false);
+				production_output_raster_recording = ProductionOutputRasterRecording();
+			}
+		}
+	}
 	if (!_thread_safe_.try_lock()) {
 		return ERR_BUSY;
 	}
@@ -571,7 +756,7 @@ Error RenderingDevice::_production_output_empty_read_record(RendererRD::External
 	auto &slot = owner.slots[read.slot];
 	const uint32_t pass = read.empty_color_pass == uint32_t(RendererRD::ExternalPacketPass::OPAQUE) ? Config::PASS_OPAQUE :
 			read.empty_color_pass == uint32_t(RendererRD::ExternalPacketPass::TRANSPARENT) ? Config::PASS_TRANSPARENT : 0;
-	if ((owner.config.profile != Config::INSTANCE_192 && owner.config.profile != Config::INDEXED_144) || owner.config.capacity != 0 || !slot.original_registry || !slot.storage ||
+	if ((!Config::is_instance_profile(owner.config.profile) && owner.config.profile != Config::INDEXED_144) || owner.config.capacity != 0 || !slot.original_registry || !slot.storage ||
 			!slot.guard_resources_ready || slot.publication_closed || slot.pass_uses_closed || read.surface >= slot.surface_count ||
 			(slot.state != Owner::LeaseState::SEALED_RECORDED && slot.state != Owner::LeaseState::ADOPTED) ||
 			!pass || !(owner.config.pass_mask & pass) || !(slot.request.pass_mask & pass) ||

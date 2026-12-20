@@ -41,6 +41,9 @@
 #if defined(MODE_EMPTY) && defined(MODE_VALIDATE)
 #error Empty packets have no record validation dispatch.
 #endif
+#if defined(INSTANCE64_COMPACT) && !defined(MOTION_DISABLED)
+#error Instance64 compact records do not support motion history.
+#endif
 
 // Instance192 only. All bindings and proof data are retained by the K owner.
 // Binding 3 is the original selected Count; 8..11 are its four original gates.
@@ -155,7 +158,13 @@ const uint META_FAULT = 4u;
 const uint NUMERIC_FAULT = 16u;
 const uint HISTORY_FAULT = 32u;
 const uint BOUNDS_FAULT = 64u;
+#ifdef INSTANCE64_COMPACT
+const uint RECORD_WORDS = 16u;
+const uint EXPECTED_PROFILE = 6u;
+#else
 const uint RECORD_WORDS = 48u;
+const uint EXPECTED_PROFILE = 1u;
+#endif
 const uint MAX_MESH_VARIANTS = 8u;
 const uint MESH_FIRST_OFFSET = 16u;
 const uint MESH_COUNT_OFFSET = 24u;
@@ -293,6 +302,21 @@ uint validate_record(uint ordinal, bool previous, out uint first_failure) {
 	uint failure_base = failure_ordinal(ordinal, previous);
 	uint base = ordinal * RECORD_WORDS;
 	uint record_fault = 0u;
+#ifdef INSTANCE64_COMPACT
+	for (uint i = 0u; i < 12u; i++) {
+		if (!finite_normal_or_zero(uintBitsToFloat(read_record(base, i, false)))) {
+			record_fault |= NUMERIC_FAULT;
+		}
+	}
+	for (uint i = 12u; i < 16u; i++) {
+		vec2 unpacked = unpackHalf2x16(read_record(base, i, false));
+		if (!finite_normal_or_zero(unpacked.x) || !finite_normal_or_zero(unpacked.y)) {
+			record_fault |= NUMERIC_FAULT;
+		}
+	}
+	bool multi_mesh = false;
+	uint bound_mesh = 0u;
+#else
 	for (uint i = 0u; i < 44u; i++) {
 		if (!finite_normal_or_zero(uintBitsToFloat(read_record(base, i, previous)))) {
 			record_fault |= NUMERIC_FAULT;
@@ -321,6 +345,7 @@ uint validate_record(uint ordinal, bool previous, out uint first_failure) {
 	if (multi_mesh && bound_mesh >= proof.options.z) {
 		record_fault |= NUMERIC_FAULT;
 	}
+#endif
 	if (record_fault != 0u) {
 		first_failure = failure_base;
 		return record_fault;
@@ -425,7 +450,7 @@ void initialize_guard() {
 		if (scratch.words[0] > params.capacity || scratch.words[4] != params.capacity) {
 			initial_fault |= COUNT_FAULT;
 		}
-		if (scratch.words[1] != 0u || scratch.words[2] != 0u || scratch.words[5] != 1u ||
+		if (scratch.words[1] != 0u || scratch.words[2] != 0u || scratch.words[5] != EXPECTED_PROFILE ||
 				scratch.words[6] != params.sequence_low || scratch.words[7] != params.sequence_high) {
 			initial_fault |= META_FAULT;
 		}
@@ -469,6 +494,11 @@ void initialize_guard() {
 	}
 #else
 	if (proof.options.y != 0u) {
+		initial_fault |= META_FAULT;
+	}
+#endif
+#ifdef INSTANCE64_COMPACT
+	if (mesh_variant_count != 0u) {
 		initial_fault |= META_FAULT;
 	}
 #endif
@@ -596,7 +626,11 @@ void main() {
 			}
 		}
 #endif
+#ifdef INSTANCE64_COMPACT
+		uint flags = 1u;
+#else
 		uint flags = current_records.words[ordinal * RECORD_WORDS + 46u];
+#endif
 		if ((flags & 2u) != 0u) {
 #ifdef MOTION_DISABLED
 			bits |= HISTORY_FAULT;
@@ -633,7 +667,9 @@ void main() {
 			current_records.words[base + 9u] = 0u;
 			current_records.words[base + 10u] = 0u;
 			current_records.words[base + 11u] = floatBitsToUint(safe_z);
+#ifndef INSTANCE64_COMPACT
 			current_records.words[base + 46u] = flags & ~2u;
+#endif
 			atomicAdd(s_soft_reject, 1u);
 			bits = 0u;
 		}

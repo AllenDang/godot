@@ -47,7 +47,7 @@ Error ParticlesStorage::_external_storage_prepare_owned_prefix(GDExtensionProduc
 	}
 	auto &owner = *particles->external;
 	if (!owner.device || owner.device != RenderingDevice::get_singleton() || slot_index >= owner.slot_count ||
-			(owner.config.profile != ExternalOutputConfig::INSTANCE_192 &&
+			(!ExternalOutputConfig::is_instance_profile(owner.config.profile) &&
 					owner.config.profile != ExternalOutputConfig::INDEXED_144 &&
 					owner.config.profile != ExternalOutputConfig::PARTICLE_LIGHT_64 &&
 					owner.config.profile != ExternalOutputConfig::PARTICLE_DECAL_128)) {
@@ -127,6 +127,8 @@ Error ParticlesStorage::_external_storage_prepare_owned_prefix(GDExtensionProduc
 				}
 			}
 		}
+	} else if (owner.config.profile == ExternalOutputConfig::INSTANCE_64) {
+		error = slot.storage->allocate_instance64_owned(context, slot.original_pin, slot.owned_group, owner.config.capacity, slot.surface_count);
 	} else {
 		error = slot.storage->allocate_instance192_owned(context, slot.original_pin, slot.owned_group, owner.config.capacity, slot.surface_count, slot.allocate_previous_records);
 	}
@@ -401,9 +403,9 @@ Error ParticlesStorage::_production_output_preparation_finish_row_locked(Externa
 	// share MeshStorage's global mesh_default_rd_buffers[] with unrelated scene meshes.
 	// In both cases the draw group borrows only its own VA/IA dependency closure.
 	const auto geometry_disposal_mode = (row.owner->slots[row.owner_slot].generated_indexed_mesh.is_valid() ||
-			row.owner->config.profile == ExternalOutputConfig::INSTANCE_192) ?
+			ExternalOutputConfig::is_instance_profile(row.owner->config.profile)) ?
 			RD::NativeClosureMode::DEPENDENCIES : RD::NativeClosureMode::BIDIRECTIONAL;
-	const auto material_disposal_mode = (row.owner->config.profile == ExternalOutputConfig::INSTANCE_192 || row.owner->config.profile == ExternalOutputConfig::INDEXED_144) ?
+	const auto material_disposal_mode = (ExternalOutputConfig::is_instance_profile(row.owner->config.profile) || row.owner->config.profile == ExternalOutputConfig::INDEXED_144) ?
 			RD::NativeClosureMode::MATERIAL_DISPOSAL :
 			RD::NativeClosureMode::BIDIRECTIONAL;
 	uint32_t material_capacity = row.max_resources;
@@ -490,6 +492,15 @@ Error ParticlesStorage::_production_output_preparation_finish_row_locked(Externa
 	row.finish_error = OK;
 	if (row.tuple_state != ExternalPipelinePreparation::TupleState::UNSELECTED) {
 		row.tuple_state = row.backend_error == OK && row.owned_pipeline_root.is_valid() ? ExternalPipelinePreparation::TupleState::READY : ExternalPipelinePreparation::TupleState::FAILED;
+		if (row.owner->preparation_rows && &row >= row.owner->preparation_rows && &row < row.owner->preparation_rows + row.owner->preparation_capacity) {
+			const uint32_t row_idx = uint32_t(&row - row.owner->preparation_rows);
+			auto &slot = row.owner->slots[row.owner_slot];
+			if (row.tuple_state == ExternalPipelinePreparation::TupleState::READY && row.tuple_surface != UINT32_MAX) {
+				slot.set_replay_row_index(row.tuple_surface, uint32_t(row.selection.pass), row_idx);
+			} else {
+				slot.invalidate_replay_row(row_idx);
+			}
+		}
 	}
 	return OK;
 }

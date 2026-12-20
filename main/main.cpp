@@ -1519,6 +1519,7 @@ Error Main::setup(const char *execpath, int argc, char *argv[], bool p_second_ph
 #endif
 #if defined(VULKAN_ENABLED) && defined(MODULE_GLSLANG_ENABLED)
 	String ange_compile_glsl_vulkan_manifest;
+	bool ange_vulkan_spirv_1_3 = false;
 #endif
 
 	I = args.front();
@@ -2462,6 +2463,8 @@ Error Main::setup(const char *execpath, int argc, char *argv[], bool p_second_ph
 #endif
 #endif
 #if defined(VULKAN_ENABLED) && defined(MODULE_GLSLANG_ENABLED)
+		} else if (arg == "--ange-vulkan-spirv-1-3") {
+			ange_vulkan_spirv_1_3 = true;
 		} else if (arg == "--ange-compile-glsl-vulkan") {
 			if (N) {
 				ange_compile_glsl_vulkan_manifest = N->get();
@@ -2549,7 +2552,7 @@ Error Main::setup(const char *execpath, int argc, char *argv[], bool p_second_ph
 		const bool aot_ios = (ange_metal_aot_platform == "ios");
 		const MetalDeviceProfile *profile = MetalDeviceProfile::get_profile(
 				aot_ios ? MetalDeviceProfile::Platform::iOS : MetalDeviceProfile::Platform::macOS,
-				MetalDeviceProfile::GPU::Apple7,
+				aot_ios ? MetalDeviceProfile::GPU::Apple6 : MetalDeviceProfile::GPU::Apple7,
 				aot_ios ? MinOsVersion(16, 0, 0) : MinOsVersion(14, 0, 0));
 		if (profile == nullptr) {
 			OS::get_singleton()->printerr("Failed to resolve MetalDeviceProfile for AOT compilation\n");
@@ -2656,7 +2659,7 @@ Error Main::setup(const char *execpath, int argc, char *argv[], bool p_second_ph
 		const bool aot_ios = (ange_metal_aot_platform == "ios");
 		const MetalDeviceProfile *profile = MetalDeviceProfile::get_profile(
 				aot_ios ? MetalDeviceProfile::Platform::iOS : MetalDeviceProfile::Platform::macOS,
-				MetalDeviceProfile::GPU::Apple7,
+				aot_ios ? MetalDeviceProfile::GPU::Apple6 : MetalDeviceProfile::GPU::Apple7,
 				aot_ios ? MinOsVersion(16, 0, 0) : MinOsVersion(14, 0, 0));
 		if (profile == nullptr) {
 			OS::get_singleton()->printerr("Failed to resolve MetalDeviceProfile for AOT compilation\n");
@@ -2823,7 +2826,10 @@ Error Main::setup(const char *execpath, int argc, char *argv[], bool p_second_ph
 		const String spirv_opt_bin = resolve_ange_spirv_opt_bin();
 		RenderingShaderContainerFormatVulkan format;
 		const RenderingDeviceCommons::ShaderLanguageVersion lang_ver = format.get_shader_language_version();
-		const RenderingDeviceCommons::ShaderSpirvVersion spirv_ver = format.get_shader_spirv_version();
+		// Use SPIR-V 1.3 when requested (--ange-vulkan-spirv-1-3) for universal Android Vulkan 1.1 compatibility;
+		// desktop Vulkan keeps format.get_shader_spirv_version() (SPIR-V 1.4).
+		const RenderingDeviceCommons::ShaderSpirvVersion spirv_ver =
+				ange_vulkan_spirv_1_3 ? RenderingDeviceCommons::SHADER_SPIRV_VERSION_1_3 : format.get_shader_spirv_version();
 		for (uint32_t idx = 0; idx < jobs.size(); ++idx) {
 			const GlslVulkanJob &job = jobs[idx];
 			Error ferr = OK;
@@ -2847,9 +2853,9 @@ Error Main::setup(const char *execpath, int argc, char *argv[], bool p_second_ph
 				++failed;
 				continue;
 			}
-			if (!spirv_opt_bin.is_empty()) {
+			if (!spirv_opt_bin.is_empty() && (ange_vulkan_spirv_1_3 || !OS::get_singleton()->get_environment("ANGE_SPIRV_OPT").is_empty())) {
 				const String base_tmp = (!job.spv_out_path.is_empty() ? job.spv_out_path : job.out_path) + ".opt";
-				ange_optimize_spirv_binary(spirv_opt_bin, base_tmp, spv, true);
+				ange_optimize_spirv_binary(spirv_opt_bin, base_tmp, spv, ange_vulkan_spirv_1_3);
 			}
 			if (!job.spv_out_path.is_empty()) {
 				String spv_parent = job.spv_out_path.get_base_dir();

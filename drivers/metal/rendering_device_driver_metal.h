@@ -141,9 +141,15 @@ protected:
 		RELEASE_AFTER_WARMUP,
 		PERSIST,
 	};
+#if defined(IOS_ENABLED)
+	static constexpr uint32_t ARCHIVE_WARMUP_IDLE_FRAMES = 30;
+	static constexpr uint32_t ARCHIVE_WARMUP_MIN_FRAMES = 6;
+	static constexpr uint32_t ARCHIVE_WARMUP_MAX_FRAMES = 900;
+#else
 	static constexpr uint32_t ARCHIVE_WARMUP_IDLE_FRAMES = 12;
 	static constexpr uint32_t ARCHIVE_WARMUP_MIN_FRAMES = 6;
 	static constexpr uint32_t ARCHIVE_WARMUP_MAX_FRAMES = 120;
+#endif
 	static constexpr uint32_t ARCHIVE_WARMUP_MAX_PIPELINES = 512;
 	static constexpr uint32_t ARCHIVE_WARMUP_MAX_COMPUTE_PIPELINES = 64;
 	static constexpr uint64_t ARCHIVE_MAX_BYTES_DEFAULT = 64ull * 1024ull * 1024ull;
@@ -152,8 +158,13 @@ protected:
 	static constexpr uint32_t ARCHIVE_MAX_ENTRIES = 4096;
 	static constexpr uint32_t COMPUTE_ARCHIVE_MAX_PIPELINES = 4096;
 	static constexpr uint64_t COMPUTE_ARCHIVE_MAX_DISK_BYTES = 128ull * 1024ull * 1024ull;
+#if defined(IOS_ENABLED)
+	static constexpr uint32_t COMPUTE_ARCHIVE_FLUSH_IDLE_FRAMES = 30;
+	static constexpr uint32_t COMPUTE_ARCHIVE_WARMUP_MAX_FRAMES = 900;
+#else
 	static constexpr uint32_t COMPUTE_ARCHIVE_FLUSH_IDLE_FRAMES = 12;
 	static constexpr uint32_t COMPUTE_ARCHIVE_WARMUP_MAX_FRAMES = 120;
+#endif
 	static constexpr uint32_t PERSIST_ARCHIVE_FLUSH_IDLE_FRAMES = 15;
 
 	Mutex archive_mutex;
@@ -548,8 +559,13 @@ protected:
 	 */
 	static constexpr uint32_t MAX_PREWARMED_COMPUTE_LIBRARIES = 1024u;
 	static constexpr uint32_t MAX_PREWARMED_COMPUTE_LIBRARIES_4GB_IOS = 24u;
+#if defined(IOS_ENABLED)
+	static constexpr uint32_t PREWARMED_COMPUTE_IDLE_FRAMES = 600u;
+	static constexpr uint32_t PREWARMED_COMPUTE_IDLE_FRAMES_4GB_IOS = 600u;
+#else
 	static constexpr uint32_t PREWARMED_COMPUTE_IDLE_FRAMES = 60u;
 	static constexpr uint32_t PREWARMED_COMPUTE_IDLE_FRAMES_4GB_IOS = 4u;
+#endif
 	static constexpr uint32_t MAX_PREWARM_EVICTS_PER_FRAME = 4u;
 	static constexpr uint32_t MAX_PREWARM_EVICTS_PER_FRAME_4GB_IOS = 32u;
 	bool tight_4gb_ios = false;
@@ -865,6 +881,8 @@ private:
 #if defined(IOS_ENABLED)
 	friend struct AppleColdPsoReliefGuard;
 	static constexpr uint32_t IOS_COLD_PSO_RELIEF_IDLE_FRAMES = 12u;
+	static constexpr uint64_t IOS_ARCHIVE_RELEASE_RELIEF_RSS_BYTES = 550ull * 1024ull * 1024ull;
+	static constexpr uint64_t IOS_EMERGENCY_RELIEF_RSS_BYTES = 1100ull * 1024ull * 1024ull;
 	std::atomic<bool> ios_compute_archive_relief_done{ false };
 	std::atomic<bool> ios_render_archive_relief_done{ false };
 	std::atomic<bool> ios_post_warmup_relief_done{ false };
@@ -1054,10 +1072,17 @@ public:
 	static uint64_t get_total_compute_pso_cache_hits() { return total_compute_pso_cache_hits.load(std::memory_order_relaxed); }
 	static uint64_t get_total_compute_pso_cache_misses() { return total_compute_pso_cache_misses.load(std::memory_order_relaxed); }
 	static uint64_t get_total_compute_pso_cache_evictions() { return total_compute_pso_cache_evictions.load(std::memory_order_relaxed); }
+#if defined(IOS_ENABLED)
+	static constexpr uint32_t LAZY_LIB_IDLE_FRAMES = 600u;
+	static constexpr uint32_t MAX_WARM_LAZY_LIBRARIES = 64u;
+	static constexpr uint32_t MAX_WARM_LAZY_LIBRARIES_4GB_IOS = 16u;
+	static constexpr uint32_t RENDER_LAZY_LIB_IDLE_FRAMES = 900u;
+#else
 	static constexpr uint32_t LAZY_LIB_IDLE_FRAMES = 4u;
 	static constexpr uint32_t MAX_WARM_LAZY_LIBRARIES = 64u;
 	static constexpr uint32_t MAX_WARM_LAZY_LIBRARIES_4GB_IOS = 16u;
 	static constexpr uint32_t RENDER_LAZY_LIB_IDLE_FRAMES = 60u;
+#endif
 	static constexpr uint32_t MAX_WARM_RENDER_LAZY_LIBRARIES = 64u;
 	static constexpr uint32_t MAX_WARM_RENDER_LAZY_LIBRARIES_ARCHIVE_HOLD = 128u;
 	static constexpr uint32_t MAX_WARM_RENDER_LAZY_LIBRARIES_4GB_IOS = 32u;

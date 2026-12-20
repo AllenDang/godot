@@ -89,21 +89,50 @@ static void _android_purge_scudo_now() {
 		}
 	}
 }
+static inline uint64_t _android_frames_drawn() {
+	Engine *engine = Engine::get_singleton();
+	return engine != nullptr ? engine->get_frames_drawn() : 0ull;
+}
 static void _android_maybe_purge_vendor_compiler_heap(uint64_t p_elapsed_usec) {
-	// Purge Scudo compiler arenas every 4 real cold compiles (>= 2000 us) on Android
-	// (Adreno libllvm-qgl and Mali cmpbe_v2 retain hundreds of MB per thread across large
-	// cold pipeline loads if left unpurged). Avoid purging every 4 warm VkPipelineCache hits
-	// (~50-300 us), which burns 1.5-3.5s on warm boot; keep a low-frequency 64-hit safety purge.
-	static std::atomic<uint32_t> s_cold_compile_counter{ 0 };
-	static std::atomic<uint32_t> s_fast_hit_counter{ 0 };
+	// Keep steady-state live frames (frames_drawn > 180) 100% purge-free so
+	// mallopt(M_PURGE_ALL, 0) global Scudo locks never hitch gameplay.
+	// During boot/prewarm (frames_drawn <= 2), purge every 8 cold compiles.
+	// During startup/warmup (2 < frames_drawn <= 180), allow at most 2 bounded
+	// cold-PSO burst purges so Adreno libllvm-glnext arenas don't stay pinned
+	// (+100-148 MiB) across the entire run.
+	constexpr uint64_t kBootPrewarmMaxFrames = 2ull;
+	constexpr uint64_t kWarmupPurgeMaxFrames = 180ull;
+	constexpr uint32_t kMaxWarmupPurges = 2u;
 	constexpr uint64_t kColdCompileThresholdUsec = 2000u;
-	if (p_elapsed_usec >= kColdCompileThresholdUsec) {
-		if ((s_cold_compile_counter.fetch_add(1u, std::memory_order_relaxed) & 3u) == 3u) {
+
+	if (p_elapsed_usec < kColdCompileThresholdUsec) {
+		return;
+	}
+
+	const uint64_t frames_drawn = _android_frames_drawn();
+	if (frames_drawn > kWarmupPurgeMaxFrames) {
+		return;
+	}
+
+	static std::atomic<uint32_t> s_cold_compile_counter{ 0 };
+	static std::atomic<uint32_t> s_warmup_purges_done{ 0 };
+	if (frames_drawn <= kBootPrewarmMaxFrames) {
+		if ((s_cold_compile_counter.fetch_add(1u, std::memory_order_relaxed) & 7u) == 7u) {
 			_android_purge_scudo_now();
 		}
-	} else {
-		if ((s_fast_hit_counter.fetch_add(1u, std::memory_order_relaxed) & 63u) == 63u) {
-			_android_purge_scudo_now();
+		return;
+	}
+
+	if (s_warmup_purges_done.load(std::memory_order_acquire) >= kMaxWarmupPurges) {
+		return;
+	}
+	if ((s_cold_compile_counter.fetch_add(1u, std::memory_order_relaxed) & 7u) == 7u) {
+		uint32_t done = s_warmup_purges_done.load(std::memory_order_acquire);
+		while (done < kMaxWarmupPurges) {
+			if (s_warmup_purges_done.compare_exchange_weak(done, done + 1u, std::memory_order_acq_rel, std::memory_order_acquire)) {
+				_android_purge_scudo_now();
+				break;
+			}
 		}
 	}
 }
@@ -1312,8 +1341,10 @@ Error RenderingDeviceDriverVulkan::_check_device_capabilities() {
 		subgroup_capabilities.quad_operations_in_all_stages = subgroup_properties.quadOperationsInAllStages;
 
 		if (subgroup_capabilities.size_control_is_supported && (subgroup_size_control_properties.requiredSubgroupSizeStages & VK_SHADER_STAGE_COMPUTE_BIT)) {
+			subgroup_capabilities.required_size_compute_supported = true;
 			subgroup_capabilities.min_size = subgroup_size_control_properties.minSubgroupSize;
 			subgroup_capabilities.max_size = subgroup_size_control_properties.maxSubgroupSize;
+			subgroup_capabilities.max_compute_workgroup_subgroups = subgroup_size_control_properties.maxComputeWorkgroupSubgroups;
 		}
 
 		if (fsr_capabilities.pipeline_supported || fsr_capabilities.primitive_supported || fsr_capabilities.attachment_supported) {
@@ -6074,6 +6105,209 @@ static VkShaderStageFlagBits RD_STAGE_TO_VK_SHADER_STAGE_BITS[RDD::SHADER_STAGE_
 	VK_SHADER_STAGE_INTERSECTION_BIT_KHR,
 };
 
+VkResult RenderingDeviceDriverVulkan::_acquire_descriptor_set_layout(const VkDescriptorSetLayoutCreateInfo &p_create_info, VkDescriptorSetLayout &r_layout) {
+	LocalVector<VkDescriptorSetLayoutBinding> sorted_bindings;
+	if (p_create_info.bindingCount > 0 && p_create_info.pBindings != nullptr) {
+		sorted_bindings.resize(p_create_info.bindingCount);
+		for (uint32_t i = 0; i < p_create_info.bindingCount; ++i) {
+			sorted_bindings[i] = p_create_info.pBindings[i];
+		}
+		// Canonical ascending sort by binding index (insertion sort: O(N) when already sorted).
+		for (uint32_t i = 1; i < sorted_bindings.size(); ++i) {
+			VkDescriptorSetLayoutBinding key_b = sorted_bindings[i];
+			uint32_t j = i;
+			while (j > 0 && sorted_bindings[j - 1].binding > key_b.binding) {
+				sorted_bindings[j] = sorted_bindings[j - 1];
+				--j;
+			}
+			sorted_bindings[j] = key_b;
+		}
+	}
+
+	DescriptorSetLayoutKey key;
+	key.bindings.resize(sorted_bindings.size());
+	DescriptorSetLayoutBindingKey *key_bindings_w = key.bindings.ptrw();
+	for (uint32_t i = 0; i < sorted_bindings.size(); ++i) {
+		const VkDescriptorSetLayoutBinding &b = sorted_bindings[i];
+		DescriptorSetLayoutBindingKey &bk = key_bindings_w[i];
+		bk.binding = b.binding;
+		bk.descriptor_type = b.descriptorType;
+		bk.descriptor_count = b.descriptorCount;
+		bk.stage_flags = b.stageFlags;
+		if (b.pImmutableSamplers != nullptr && b.descriptorCount > 0) {
+			bk.immutable_samplers.resize(b.descriptorCount);
+			uint64_t *imm_w = bk.immutable_samplers.ptrw();
+			for (uint32_t s = 0; s < b.descriptorCount; ++s) {
+				imm_w[s] = (uint64_t)b.pImmutableSamplers[s];
+			}
+		}
+	}
+
+	MutexLock lock(layout_cache_mutex);
+	if (const VkDescriptorSetLayout *cached = descriptor_set_layout_cache.getptr(key)) {
+		r_layout = *cached;
+		return VK_SUCCESS;
+	}
+
+	VkDescriptorSetLayoutCreateInfo canonical_ci = p_create_info;
+	canonical_ci.bindingCount = sorted_bindings.size();
+	canonical_ci.pBindings = sorted_bindings.is_empty() ? nullptr : sorted_bindings.ptr();
+
+	VkDescriptorSetLayout layout = VK_NULL_HANDLE;
+	VkResult res = vkCreateDescriptorSetLayout(vk_device, &canonical_ci, VKC::get_allocation_callbacks(VK_OBJECT_TYPE_DESCRIPTOR_SET_LAYOUT), &layout);
+	if (res == VK_SUCCESS) {
+		descriptor_set_layout_cache.insert(key, layout);
+		r_layout = layout;
+	}
+	return res;
+}
+
+VkResult RenderingDeviceDriverVulkan::_acquire_pipeline_layout(const VkDescriptorSetLayout *p_set_layouts, uint32_t p_set_layout_count, VkShaderStageFlags p_push_constant_stages, uint32_t p_push_constant_size, VkPipelineLayout &r_layout) {
+	PipelineLayoutKey key;
+	key.set_layouts.resize(p_set_layout_count);
+	uint64_t *set_layouts_w = key.set_layouts.ptrw();
+	for (uint32_t i = 0; i < p_set_layout_count; ++i) {
+		set_layouts_w[i] = (uint64_t)p_set_layouts[i];
+	}
+	key.push_constant_size = p_push_constant_size;
+	key.push_constant_stages = (p_push_constant_size > 0) ? p_push_constant_stages : 0;
+
+	MutexLock lock(layout_cache_mutex);
+	if (const VkPipelineLayout *cached = pipeline_layout_cache.getptr(key)) {
+		r_layout = *cached;
+		return VK_SUCCESS;
+	}
+
+	VkPipelineLayoutCreateInfo pipeline_layout_create_info = {};
+	pipeline_layout_create_info.sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO;
+	pipeline_layout_create_info.setLayoutCount = p_set_layout_count;
+	pipeline_layout_create_info.pSetLayouts = p_set_layout_count > 0 ? p_set_layouts : nullptr;
+
+	VkPushConstantRange push_constant_range = {};
+	if (p_push_constant_size > 0) {
+		push_constant_range.stageFlags = p_push_constant_stages;
+		push_constant_range.offset = 0;
+		push_constant_range.size = p_push_constant_size;
+		pipeline_layout_create_info.pushConstantRangeCount = 1;
+		pipeline_layout_create_info.pPushConstantRanges = &push_constant_range;
+	}
+
+	VkPipelineLayout layout = VK_NULL_HANDLE;
+	VkResult res = vkCreatePipelineLayout(vk_device, &pipeline_layout_create_info, VKC::get_allocation_callbacks(VK_OBJECT_TYPE_PIPELINE_LAYOUT), &layout);
+	if (res == VK_SUCCESS) {
+		pipeline_layout_cache.insert(key, layout);
+		r_layout = layout;
+	}
+	return res;
+}
+
+void RenderingDeviceDriverVulkan::_scan_compute_spirv_subgroup_metadata(const uint8_t *p_bytes, uint32_t p_size, uint32_t r_local_size[3], bool &r_uses_subgroup_ops) {
+	r_local_size[0] = 0;
+	r_local_size[1] = 0;
+	r_local_size[2] = 0;
+	r_uses_subgroup_ops = false;
+
+	if (p_bytes == nullptr || p_size < 20u || (p_size & 3u) != 0u) {
+		return;
+	}
+
+	auto read_u32 = [p_bytes](uint32_t p_word_idx) -> uint32_t {
+		uint32_t v = 0;
+		memcpy(&v, p_bytes + size_t(p_word_idx) * 4u, sizeof(uint32_t));
+		return v;
+	};
+
+	if (read_u32(0) != 0x07230203u) {
+		return;
+	}
+
+	const uint32_t total_words = p_size / 4u;
+	bool has_dynamic_local_size = false;
+	uint32_t idx = 5u;
+	while (idx < total_words) {
+		const uint32_t inst = read_u32(idx);
+		const uint32_t word_count = inst >> 16;
+		const uint32_t opcode = inst & 0xFFFFu;
+		if (word_count == 0u || idx + word_count > total_words) {
+			break;
+		}
+		if (opcode == 54u) { // OpFunction: all capabilities, execution modes, and annotations precede functions.
+			break;
+		}
+		if (opcode == 17u && word_count >= 2u) { // OpCapability
+			const uint32_t cap = read_u32(idx + 1u);
+			if (cap >= 61u && cap <= 69u) { // GroupNonUniform*
+				r_uses_subgroup_ops = true;
+			}
+		} else if (opcode == 16u && word_count >= 6u) { // OpExecutionMode
+			if (read_u32(idx + 2u) == 17u) { // LocalSize
+				r_local_size[0] = read_u32(idx + 3u);
+				r_local_size[1] = read_u32(idx + 4u);
+				r_local_size[2] = read_u32(idx + 5u);
+			}
+		} else if (opcode == 331u && word_count >= 3u) { // OpExecutionModeId
+			if (read_u32(idx + 2u) == 38u) { // LocalSizeId
+				has_dynamic_local_size = true;
+			}
+		} else if (opcode == 71u && word_count >= 4u) { // OpDecorate
+			if (read_u32(idx + 2u) == 11u && read_u32(idx + 3u) == 25u) { // BuiltIn WorkgroupSize
+				has_dynamic_local_size = true;
+			}
+		}
+		idx += word_count;
+	}
+
+	if (has_dynamic_local_size) {
+		r_local_size[0] = 0;
+		r_local_size[1] = 0;
+		r_local_size[2] = 0;
+	}
+}
+
+void RenderingDeviceDriverVulkan::_apply_compute_subgroup_size_control(const uint32_t p_local_size[3], bool p_uses_subgroup_ops, VkPipelineShaderStageCreateInfo &r_stage, VkPipelineShaderStageRequiredSubgroupSizeCreateInfo &r_req_info) const {
+	if (!subgroup_capabilities.size_control_is_supported || !subgroup_capabilities.required_size_compute_supported) {
+		return;
+	}
+	const uint64_t total_invocations = uint64_t(p_local_size[0]) * uint64_t(p_local_size[1]) * uint64_t(p_local_size[2]);
+	if (total_invocations == 0u) {
+		return;
+	}
+	const uint32_t vendor_id = physical_device_properties.vendorID;
+	if (!p_uses_subgroup_ops && !(vendor_id == 0x5143u && total_invocations >= 64u)) {
+		return;
+	}
+
+	uint32_t req_sg = 0u;
+	if (vendor_id == 0x13B5u) { // ARM Mali
+		req_sg = 16u;
+	} else if (vendor_id == 0x5143u) { // Qualcomm Adreno
+		req_sg = CLAMP(64u, subgroup_capabilities.min_size, subgroup_capabilities.max_size);
+	} else {
+		return;
+	}
+
+	// Strict VUID-02754 / 02755 / 02756 / 02760 / 02761 / 02762 compliance.
+	const bool is_pow2 = (req_sg != 0u) && ((req_sg & (req_sg - 1u)) == 0u);
+	if (!is_pow2 ||
+			req_sg < subgroup_capabilities.min_size ||
+			req_sg > subgroup_capabilities.max_size ||
+			subgroup_capabilities.max_compute_workgroup_subgroups == 0u ||
+			total_invocations > uint64_t(req_sg) * uint64_t(subgroup_capabilities.max_compute_workgroup_subgroups)) {
+		return;
+	}
+
+	r_req_info = {};
+	r_req_info.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_REQUIRED_SUBGROUP_SIZE_CREATE_INFO;
+	r_req_info.pNext = r_stage.pNext;
+	r_req_info.requiredSubgroupSize = req_sg;
+	r_stage.pNext = &r_req_info;
+
+	// VUID-02784 / 02785: require full subgroups only when supported and local_size_x is a multiple of req_sg.
+	if (subgroup_capabilities.compute_full_subgroups_is_supported && (p_local_size[0] % req_sg) == 0u) {
+		r_stage.flags |= VK_PIPELINE_SHADER_STAGE_CREATE_REQUIRE_FULL_SUBGROUPS_BIT;
+	}
+}
+
 RDD::ShaderID RenderingDeviceDriverVulkan::shader_create_from_container(const Ref<RenderingShaderContainer> &p_shader_container, const Vector<ImmutableSampler> &p_immutable_samplers) {
 	ShaderReflection shader_refl = p_shader_container->get_shader_reflection();
 	ERR_FAIL_COND_V_MSG(
@@ -6092,6 +6326,7 @@ RDD::ShaderID RenderingDeviceDriverVulkan::shader_create_from_container(const Re
 					int64_t(physical_device_properties.limits.maxPushConstantsSize)));
 	ShaderInfo shader_info;
 	shader_info.name = p_shader_container->shader_name.get_data();
+	shader_info.push_constant_size = shader_refl.push_constant_size;
 
 	for (uint32_t i = 0; i < SHADER_STAGE_MAX; i++) {
 		if (shader_refl.push_constant_stages.has_flag((ShaderStage)(1 << i))) {
@@ -6262,6 +6497,10 @@ RDD::ShaderID RenderingDeviceDriverVulkan::shader_create_from_container(const Re
 		shader_info.spirv_stage_bytes.push_back(decoded_spirv);
 #endif
 
+		if (shader_refl.stages_vector[i] == SHADER_STAGE_COMPUTE) {
+			_scan_compute_spirv_subgroup_metadata(decoded_spirv.ptr(), decoded_spirv.size(), shader_info.compute_local_size, shader_info.uses_subgroup_ops);
+		}
+
 		VkShaderModuleCreateInfo shader_module_create_info = {};
 		shader_module_create_info.sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO;
 		shader_module_create_info.codeSize = decoded_spirv.size();
@@ -6304,8 +6543,8 @@ RDD::ShaderID RenderingDeviceDriverVulkan::shader_create_from_container(const Re
 			}
 
 			VkDescriptorSetLayout layout = VK_NULL_HANDLE;
-			res = vkCreateDescriptorSetLayout(vk_device, &layout_create_info, VKC::get_allocation_callbacks(VK_OBJECT_TYPE_DESCRIPTOR_SET_LAYOUT), &layout);
-			if (res) {
+			res = _acquire_descriptor_set_layout(layout_create_info, layout);
+			if (res != VK_SUCCESS) {
 				error_text = vformat("Error (%d) creating descriptor set layout for set %d.", res, i);
 				break;
 			}
@@ -6316,33 +6555,16 @@ RDD::ShaderID RenderingDeviceDriverVulkan::shader_create_from_container(const Re
 
 	if (error_text.is_empty()) {
 		// Pipeline layout.
-		VkPipelineLayoutCreateInfo pipeline_layout_create_info = {};
-		pipeline_layout_create_info.sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO;
-		pipeline_layout_create_info.setLayoutCount = shader_info.vk_descriptor_set_layouts.size();
-		pipeline_layout_create_info.pSetLayouts = shader_info.vk_descriptor_set_layouts.ptr();
-
-		if (shader_refl.push_constant_size > 0) {
-			VkPushConstantRange *push_constant_range = ALLOCA_SINGLE(VkPushConstantRange);
-			*push_constant_range = {};
-			push_constant_range->stageFlags = shader_info.vk_push_constant_stages;
-			push_constant_range->size = shader_refl.push_constant_size;
-			pipeline_layout_create_info.pushConstantRangeCount = 1;
-			pipeline_layout_create_info.pPushConstantRanges = push_constant_range;
-		}
-
-		res = vkCreatePipelineLayout(vk_device, &pipeline_layout_create_info, VKC::get_allocation_callbacks(VK_OBJECT_TYPE_PIPELINE_LAYOUT), &shader_info.vk_pipeline_layout);
+		res = _acquire_pipeline_layout(shader_info.vk_descriptor_set_layouts.ptr(), shader_info.vk_descriptor_set_layouts.size(), shader_info.vk_push_constant_stages, shader_refl.push_constant_size, shader_info.vk_pipeline_layout);
 		if (res != VK_SUCCESS) {
 			error_text = vformat("Couldn't create Vulkan pipeline layout (VkResult error %d).", res);
 		}
 	}
 
 	if (!error_text.is_empty()) {
-		// Clean up if failed.
+		// Clean up if failed. Descriptor set layouts are device-lifetime pooled.
 		for (uint32_t i = 0; i < shader_info.vk_stages_create_info.size(); i++) {
 			vkDestroyShaderModule(vk_device, shader_info.vk_stages_create_info[i].module, VKC::get_allocation_callbacks(VK_OBJECT_TYPE_SHADER_MODULE));
-		}
-		for (uint32_t i = 0; i < shader_info.vk_descriptor_set_layouts.size(); i++) {
-			vkDestroyDescriptorSetLayout(vk_device, shader_info.vk_descriptor_set_layouts[i], VKC::get_allocation_callbacks(VK_OBJECT_TYPE_DESCRIPTOR_SET_LAYOUT));
 		}
 
 		ERR_FAIL_V_MSG(ShaderID(), error_text);
@@ -6417,6 +6639,10 @@ void RenderingDeviceDriverVulkan::_prewarm_compute_container_sync(const Ref<Rend
 	if (prewarm_tearing_down.load(std::memory_order_acquire)) {
 		return;
 	}
+
+	uint32_t compute_local_size[3] = { 0, 0, 0 };
+	bool uses_subgroup_ops = false;
+	_scan_compute_spirv_subgroup_metadata(decoded_spirv.ptr(), decoded_spirv.size(), compute_local_size, uses_subgroup_ops);
 
 	VkShaderModuleCreateInfo module_ci = {};
 	module_ci.sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO;
@@ -6508,7 +6734,7 @@ void RenderingDeviceDriverVulkan::_prewarm_compute_container_sync(const Ref<Rend
 			dsl_ci.pBindings = &placeholder_binding;
 		}
 		VkDescriptorSetLayout layout = VK_NULL_HANDLE;
-		if (vkCreateDescriptorSetLayout(vk_device, &dsl_ci, VKC::get_allocation_callbacks(VK_OBJECT_TYPE_DESCRIPTOR_SET_LAYOUT), &layout) != VK_SUCCESS) {
+		if (_acquire_descriptor_set_layout(dsl_ci, layout) != VK_SUCCESS) {
 			ok = false;
 			break;
 		}
@@ -6517,18 +6743,8 @@ void RenderingDeviceDriverVulkan::_prewarm_compute_container_sync(const Ref<Rend
 
 	VkPipelineLayout pipeline_layout = VK_NULL_HANDLE;
 	if (ok) {
-		VkPipelineLayoutCreateInfo pl_ci = {};
-		pl_ci.sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO;
-		pl_ci.setLayoutCount = set_layouts.size();
-		pl_ci.pSetLayouts = set_layouts.ptr();
-		VkPushConstantRange pc_range = {};
-		if (shader_refl.push_constant_size > 0) {
-			pc_range.stageFlags = VK_SHADER_STAGE_COMPUTE_BIT;
-			pc_range.size = shader_refl.push_constant_size;
-			pl_ci.pushConstantRangeCount = 1;
-			pl_ci.pPushConstantRanges = &pc_range;
-		}
-		if (vkCreatePipelineLayout(vk_device, &pl_ci, VKC::get_allocation_callbacks(VK_OBJECT_TYPE_PIPELINE_LAYOUT), &pipeline_layout) != VK_SUCCESS) {
+		const VkShaderStageFlags pc_stages = shader_refl.push_constant_size > 0 ? VK_SHADER_STAGE_COMPUTE_BIT : 0;
+		if (_acquire_pipeline_layout(set_layouts.ptr(), set_layouts.size(), pc_stages, shader_refl.push_constant_size, pipeline_layout) != VK_SUCCESS) {
 			ok = false;
 		}
 	}
@@ -6540,6 +6756,8 @@ void RenderingDeviceDriverVulkan::_prewarm_compute_container_sync(const Ref<Rend
 		cp_ci.stage.stage = VK_SHADER_STAGE_COMPUTE_BIT;
 		cp_ci.stage.module = vk_module;
 		cp_ci.stage.pName = "main";
+		VkPipelineShaderStageRequiredSubgroupSizeCreateInfo req_sg_info = {};
+		_apply_compute_subgroup_size_control(compute_local_size, uses_subgroup_ops, cp_ci.stage, req_sg_info);
 		cp_ci.layout = pipeline_layout;
 		VkPipeline tmp_pipeline = VK_NULL_HANDLE;
 		active_pipeline_compiles.fetch_add(1u, std::memory_order_acq_rel);
@@ -6571,12 +6789,6 @@ void RenderingDeviceDriverVulkan::_prewarm_compute_container_sync(const Ref<Rend
 		}
 	}
 
-	if (pipeline_layout != VK_NULL_HANDLE) {
-		vkDestroyPipelineLayout(vk_device, pipeline_layout, VKC::get_allocation_callbacks(VK_OBJECT_TYPE_PIPELINE_LAYOUT));
-	}
-	for (uint32_t i = 0; i < set_layouts.size(); i++) {
-		vkDestroyDescriptorSetLayout(vk_device, set_layouts[i], VKC::get_allocation_callbacks(VK_OBJECT_TYPE_DESCRIPTOR_SET_LAYOUT));
-	}
 	vkDestroyShaderModule(vk_device, vk_module, VKC::get_allocation_callbacks(VK_OBJECT_TYPE_SHADER_MODULE));
 }
 
@@ -6685,12 +6897,7 @@ Error RenderingDeviceDriverVulkan::shader_prewarm_container_async(const Ref<Rend
 void RenderingDeviceDriverVulkan::shader_free(ShaderID p_shader) {
 	ShaderInfo *shader_info = (ShaderInfo *)p_shader.id;
 
-	for (uint32_t i = 0; i < shader_info->vk_descriptor_set_layouts.size(); i++) {
-		vkDestroyDescriptorSetLayout(vk_device, shader_info->vk_descriptor_set_layouts[i], VKC::get_allocation_callbacks(VK_OBJECT_TYPE_DESCRIPTOR_SET_LAYOUT));
-	}
-
-	vkDestroyPipelineLayout(vk_device, shader_info->vk_pipeline_layout, VKC::get_allocation_callbacks(VK_OBJECT_TYPE_PIPELINE_LAYOUT));
-
+	// Descriptor set layouts and pipeline layouts are device-lifetime pooled and destroyed in ~RenderingDeviceDriverVulkan().
 	shader_destroy_modules(p_shader);
 
 	VersatileResource::free(resources_allocator, shader_info);
@@ -8859,6 +9066,12 @@ void RenderingDeviceDriverVulkan::command_render_draw_indexed(CommandBufferID p_
 void RenderingDeviceDriverVulkan::command_render_draw_indexed_indirect(CommandBufferID p_cmd_buffer, BufferID p_indirect_buffer, uint64_t p_offset, uint32_t p_draw_count, uint32_t p_stride) {
 	const CommandBufferInfo *command_buffer = (const CommandBufferInfo *)p_cmd_buffer.id;
 	const BufferInfo *buf_info = (const BufferInfo *)p_indirect_buffer.id;
+	if (p_draw_count > 1u && (!requested_device_features.multiDrawIndirect || p_draw_count > physical_device_properties.limits.maxDrawIndirectCount)) {
+		for (uint32_t i = 0; i < p_draw_count; ++i) {
+			vkCmdDrawIndexedIndirect(command_buffer->vk_command_buffer, buf_info->vk_buffer, p_offset + uint64_t(i) * uint64_t(p_stride), 1u, p_stride);
+		}
+		return;
+	}
 	vkCmdDrawIndexedIndirect(command_buffer->vk_command_buffer, buf_info->vk_buffer, p_offset, p_draw_count, p_stride);
 }
 
@@ -9357,29 +9570,49 @@ RDD::PipelineID RenderingDeviceDriverVulkan::render_pipeline_create(
 #endif
 
 	VkPipeline vk_pipeline = VK_NULL_HANDLE;
-	active_pipeline_compiles.fetch_add(1u, std::memory_order_acq_rel);
 	VkResult err = VK_ERROR_UNKNOWN;
-	if (serialize_pipeline_compiles) {
-		MutexLock vendor_lock(vendor_pipeline_compile_mutex);
+	bool warm_cache_hit = false;
+	if (pipeline_cache_control_support) {
+		VkGraphicsPipelineCreateInfo probe_ci = pipeline_create_info;
+		probe_ci.flags |= VK_PIPELINE_CREATE_FAIL_ON_PIPELINE_COMPILE_REQUIRED_BIT;
+		VkResult probe_err = vkCreateGraphicsPipelines(vk_device, pipelines_cache.vk_cache, 1, &probe_ci, VKC::get_allocation_callbacks(VK_OBJECT_TYPE_PIPELINE), &vk_pipeline);
+		if (probe_err == VK_SUCCESS && vk_pipeline != VK_NULL_HANDLE) {
+			err = VK_SUCCESS;
+			warm_cache_hit = true;
+		} else {
+			vk_pipeline = VK_NULL_HANDLE;
+		}
+	}
+	if (!warm_cache_hit) {
+		active_pipeline_compiles.fetch_add(1u, std::memory_order_acq_rel);
 #ifdef ANDROID_ENABLED
-		const uint64_t compile_t0 = _android_pipeline_ticks_usec();
+		uint64_t compile_elapsed_usec = 0u;
 #endif
-		err = vkCreateGraphicsPipelines(vk_device, pipelines_cache.vk_cache, 1, &pipeline_create_info, VKC::get_allocation_callbacks(VK_OBJECT_TYPE_PIPELINE), &vk_pipeline);
+		if (serialize_pipeline_compiles) {
+			MutexLock vendor_lock(vendor_pipeline_compile_mutex);
 #ifdef ANDROID_ENABLED
-		const uint64_t compile_t1 = _android_pipeline_ticks_usec();
-		_android_maybe_purge_vendor_compiler_heap(compile_t1 >= compile_t0 ? (compile_t1 - compile_t0) : 0u);
+			const uint64_t compile_t0 = _android_pipeline_ticks_usec();
 #endif
-	} else {
+			err = vkCreateGraphicsPipelines(vk_device, pipelines_cache.vk_cache, 1, &pipeline_create_info, VKC::get_allocation_callbacks(VK_OBJECT_TYPE_PIPELINE), &vk_pipeline);
 #ifdef ANDROID_ENABLED
-		const uint64_t compile_t0 = _android_pipeline_ticks_usec();
+			const uint64_t compile_t1 = _android_pipeline_ticks_usec();
+			compile_elapsed_usec = compile_t1 >= compile_t0 ? (compile_t1 - compile_t0) : 0u;
 #endif
-		err = vkCreateGraphicsPipelines(vk_device, pipelines_cache.vk_cache, 1, &pipeline_create_info, VKC::get_allocation_callbacks(VK_OBJECT_TYPE_PIPELINE), &vk_pipeline);
+		} else {
 #ifdef ANDROID_ENABLED
-		const uint64_t compile_t1 = _android_pipeline_ticks_usec();
-		_android_maybe_purge_vendor_compiler_heap(compile_t1 >= compile_t0 ? (compile_t1 - compile_t0) : 0u);
+			const uint64_t compile_t0 = _android_pipeline_ticks_usec();
+#endif
+			err = vkCreateGraphicsPipelines(vk_device, pipelines_cache.vk_cache, 1, &pipeline_create_info, VKC::get_allocation_callbacks(VK_OBJECT_TYPE_PIPELINE), &vk_pipeline);
+#ifdef ANDROID_ENABLED
+			const uint64_t compile_t1 = _android_pipeline_ticks_usec();
+			compile_elapsed_usec = compile_t1 >= compile_t0 ? (compile_t1 - compile_t0) : 0u;
+#endif
+		}
+		active_pipeline_compiles.fetch_sub(1u, std::memory_order_acq_rel);
+#ifdef ANDROID_ENABLED
+		_android_maybe_purge_vendor_compiler_heap(compile_elapsed_usec);
 #endif
 	}
-	active_pipeline_compiles.fetch_sub(1u, std::memory_order_acq_rel);
 
 	// Don't print error for VK_ERROR_UNKNOWN on Adreno 660.
 	if (unlikely(err == VK_ERROR_UNKNOWN && driver_workarounds.dont_print_on_render_pipeline_creation_failure)) {
@@ -9862,35 +10095,64 @@ void RenderingDeviceDriverVulkan::command_bind_compute_uniform_sets(CommandBuffe
 	CommandBufferInfo *command_buffer = (CommandBufferInfo *)p_cmd_buffer.id;
 	const ShaderInfo *shader_info = (const ShaderInfo *)p_shader.id;
 	const VkPipelineLayout vk_layout = shader_info->vk_pipeline_layout;
+	const uint32_t new_dsl_count = shader_info->vk_descriptor_set_layouts.size();
+	const uint64_t new_pc_hash = (shader_info->push_constant_size > 0u)
+			? ((uint64_t(shader_info->vk_push_constant_stages) << 32) | uint64_t(shader_info->push_constant_size))
+			: 0ull;
+
+	// Vulkan §14.2.2 pipeline layout compatibility prefix: push constant ranges must match
+	// and descriptor set layouts 0..k-1 must be identical (canonical pooled handles).
+	uint32_t compat_prefix = 0u;
+	if (command_buffer->bound_compute_layout != VK_NULL_HANDLE && command_buffer->bound_compute_pc_hash == new_pc_hash) {
+		const uint32_t max_check = MIN(command_buffer->bound_compute_dsl_count, MIN(new_dsl_count, CommandBufferInfo::MAX_TRACKED_COMPUTE_SETS));
+		while (compat_prefix < max_check &&
+				command_buffer->bound_compute_dsl[compat_prefix] == shader_info->vk_descriptor_set_layouts[compat_prefix]) {
+			++compat_prefix;
+		}
+	}
+
 	const bool can_track = (p_first_set_index + p_set_count) <= CommandBufferInfo::MAX_TRACKED_COMPUTE_SETS;
-	if (can_track && curr_dynamic_offset == 0u && command_buffer->bound_compute_layout == vk_layout) {
-		bool all_match = true;
-		for (uint32_t i = 0; i < p_set_count; ++i) {
-			const uint32_t slot = p_first_set_index + i;
-			if (command_buffer->bound_compute_sets[slot] != sets[i] || command_buffer->bound_compute_set_has_dynamic[slot]) {
-				all_match = false;
+	uint32_t skip = 0u;
+	if (can_track && curr_dynamic_offset == 0u && compat_prefix > p_first_set_index) {
+		while (skip < p_set_count) {
+			const uint32_t slot = p_first_set_index + skip;
+			if (slot >= compat_prefix || command_buffer->bound_compute_sets[slot] != sets[skip] || command_buffer->bound_compute_set_has_dynamic[slot]) {
 				break;
 			}
+			++skip;
 		}
-		if (all_match) {
+		if (skip == p_set_count) {
 			return;
 		}
 	}
-	if (command_buffer->bound_compute_layout != vk_layout) {
-		command_buffer->bound_compute_layout = vk_layout;
-		for (uint32_t i = 0; i < CommandBufferInfo::MAX_TRACKED_COMPUTE_SETS; ++i) {
-			command_buffer->bound_compute_sets[i] = VK_NULL_HANDLE;
-			command_buffer->bound_compute_set_has_dynamic[i] = false;
+
+	// Only invalidate descriptor sets at or above the compatible prefix.
+	for (uint32_t s = compat_prefix; s < CommandBufferInfo::MAX_TRACKED_COMPUTE_SETS; ++s) {
+		command_buffer->bound_compute_sets[s] = VK_NULL_HANDLE;
+		command_buffer->bound_compute_set_has_dynamic[s] = false;
+	}
+	command_buffer->bound_compute_layout = vk_layout;
+	command_buffer->bound_compute_pc_hash = new_pc_hash;
+	const uint32_t tracked_dsl_count = MIN(new_dsl_count, CommandBufferInfo::MAX_TRACKED_COMPUTE_SETS);
+	command_buffer->bound_compute_dsl_count = tracked_dsl_count;
+	for (uint32_t s = 0; s < tracked_dsl_count; ++s) {
+		command_buffer->bound_compute_dsl[s] = shader_info->vk_descriptor_set_layouts[s];
+	}
+	for (uint32_t s = tracked_dsl_count; s < CommandBufferInfo::MAX_TRACKED_COMPUTE_SETS; ++s) {
+		command_buffer->bound_compute_dsl[s] = VK_NULL_HANDLE;
+	}
+
+	const uint32_t bind_first = p_first_set_index + skip;
+	const uint32_t bind_count = p_set_count - skip;
+	for (uint32_t i = 0; i < bind_count; ++i) {
+		const uint32_t slot = bind_first + i;
+		if (slot < CommandBufferInfo::MAX_TRACKED_COMPUTE_SETS) {
+			const UniformSetInfo *usi = (const UniformSetInfo *)p_uniform_sets[skip + i].id;
+			command_buffer->bound_compute_sets[slot] = sets[skip + i];
+			command_buffer->bound_compute_set_has_dynamic[slot] = !usi->dynamic_buffers.is_empty();
 		}
 	}
-	if (can_track) {
-		for (uint32_t i = 0; i < p_set_count; ++i) {
-			const uint32_t slot = p_first_set_index + i;
-			command_buffer->bound_compute_sets[slot] = sets[i];
-			command_buffer->bound_compute_set_has_dynamic[slot] = (curr_dynamic_offset != 0u);
-		}
-	}
-	vkCmdBindDescriptorSets(command_buffer->vk_command_buffer, VK_PIPELINE_BIND_POINT_COMPUTE, vk_layout, p_first_set_index, p_set_count, &sets[0], curr_dynamic_offset, dynamic_offsets);
+	vkCmdBindDescriptorSets(command_buffer->vk_command_buffer, VK_PIPELINE_BIND_POINT_COMPUTE, vk_layout, bind_first, bind_count, &sets[skip], curr_dynamic_offset, dynamic_offsets);
 }
 
 void RenderingDeviceDriverVulkan::command_compute_dispatch(CommandBufferID p_cmd_buffer, uint32_t p_x_groups, uint32_t p_y_groups, uint32_t p_z_groups) {
@@ -9947,6 +10209,9 @@ RDD::PipelineID RenderingDeviceDriverVulkan::compute_pipeline_create(ShaderID p_
 	pipeline_create_info.stage = shader_info->vk_stages_create_info[0];
 	pipeline_create_info.layout = shader_info->vk_pipeline_layout;
 
+	VkPipelineShaderStageRequiredSubgroupSizeCreateInfo req_sg_info = {};
+	_apply_compute_subgroup_size_control(shader_info->compute_local_size, shader_info->uses_subgroup_ops, pipeline_create_info.stage, req_sg_info);
+
 	if (p_specialization_constants.size()) {
 		VkSpecializationMapEntry *specialization_map_entries = ALLOCA_ARRAY(VkSpecializationMapEntry, p_specialization_constants.size());
 		for (uint32_t i = 0; i < p_specialization_constants.size(); i++) {
@@ -9967,9 +10232,20 @@ RDD::PipelineID RenderingDeviceDriverVulkan::compute_pipeline_create(ShaderID p_
 	}
 
 	VkPipeline vk_pipeline = VK_NULL_HANDLE;
+	if (pipeline_cache_control_support) {
+		VkComputePipelineCreateInfo probe_ci = pipeline_create_info;
+		probe_ci.flags |= VK_PIPELINE_CREATE_FAIL_ON_PIPELINE_COMPILE_REQUIRED_BIT;
+		VkResult probe_err = vkCreateComputePipelines(vk_device, pipelines_cache.vk_cache, 1, &probe_ci, VKC::get_allocation_callbacks(VK_OBJECT_TYPE_PIPELINE), &vk_pipeline);
+		if (probe_err == VK_SUCCESS && vk_pipeline != VK_NULL_HANDLE) {
+			return PipelineID(vk_pipeline);
+		}
+		vk_pipeline = VK_NULL_HANDLE;
+	}
+
 	active_pipeline_compiles.fetch_add(1u, std::memory_order_acq_rel);
 	VkResult err = VK_ERROR_UNKNOWN;
 #ifdef ANDROID_ENABLED
+	uint64_t compile_elapsed_usec = 0u;
 	// Serialize compute pipeline compilation across all Android Vulkan vendors
 	// (Adreno libllvm-qgl, Mali cmpbe_v2, PowerVR): multi-threaded concurrent
 	// LLVM compilation of large particle compute SPIR-V modules multiplies peak
@@ -9979,7 +10255,7 @@ RDD::PipelineID RenderingDeviceDriverVulkan::compute_pipeline_create(ShaderID p_
 		const uint64_t compile_t0 = _android_pipeline_ticks_usec();
 		err = vkCreateComputePipelines(vk_device, pipelines_cache.vk_cache, 1, &pipeline_create_info, VKC::get_allocation_callbacks(VK_OBJECT_TYPE_PIPELINE), &vk_pipeline);
 		const uint64_t compile_t1 = _android_pipeline_ticks_usec();
-		_android_maybe_purge_vendor_compiler_heap(compile_t1 >= compile_t0 ? (compile_t1 - compile_t0) : 0u);
+		compile_elapsed_usec = compile_t1 >= compile_t0 ? (compile_t1 - compile_t0) : 0u;
 	}
 #else
 	if (serialize_pipeline_compiles) {
@@ -9990,6 +10266,9 @@ RDD::PipelineID RenderingDeviceDriverVulkan::compute_pipeline_create(ShaderID p_
 	}
 #endif
 	active_pipeline_compiles.fetch_sub(1u, std::memory_order_acq_rel);
+#ifdef ANDROID_ENABLED
+	_android_maybe_purge_vendor_compiler_heap(compile_elapsed_usec);
+#endif
 	ERR_FAIL_COND_V_MSG(err, PipelineID(), vformat("Couldn't create Vulkan compute pipelines (VkResult error %d).", err));
 
 	return PipelineID(vk_pipeline);
@@ -10455,10 +10734,19 @@ void RenderingDeviceDriverVulkan::set_object_name(ObjectType p_type, ID p_driver
 		} break;
 		case OBJECT_TYPE_SHADER: {
 			const ShaderInfo *shader_info = (const ShaderInfo *)p_driver_id.id;
+			MutexLock lock(layout_cache_mutex);
 			for (uint32_t i = 0; i < shader_info->vk_descriptor_set_layouts.size(); i++) {
-				_set_object_name(VK_OBJECT_TYPE_DESCRIPTOR_SET_LAYOUT, (uint64_t)shader_info->vk_descriptor_set_layouts[i], p_name);
+				const uint64_t dsl_handle = (uint64_t)shader_info->vk_descriptor_set_layouts[i];
+				if (dsl_handle != 0 && !named_pooled_dsls.has(dsl_handle)) {
+					named_pooled_dsls.insert(dsl_handle);
+					_set_object_name(VK_OBJECT_TYPE_DESCRIPTOR_SET_LAYOUT, dsl_handle, p_name);
+				}
 			}
-			_set_object_name(VK_OBJECT_TYPE_PIPELINE_LAYOUT, (uint64_t)shader_info->vk_pipeline_layout, p_name + " Pipeline Layout");
+			const uint64_t pl_handle = (uint64_t)shader_info->vk_pipeline_layout;
+			if (pl_handle != 0 && !named_pooled_pipeline_layouts.has(pl_handle)) {
+				named_pooled_pipeline_layouts.insert(pl_handle);
+				_set_object_name(VK_OBJECT_TYPE_PIPELINE_LAYOUT, pl_handle, p_name + " Pipeline Layout");
+			}
 		} break;
 		case OBJECT_TYPE_UNIFORM_SET: {
 			const UniformSetInfo *usi = (const UniformSetInfo *)p_driver_id.id;
@@ -10819,6 +11107,23 @@ RenderingDeviceDriverVulkan::~RenderingDeviceDriverVulkan() {
 	}
 
 	if (vk_device != VK_NULL_HANDLE) {
+		{
+			MutexLock lock(layout_cache_mutex);
+			for (const KeyValue<PipelineLayoutKey, VkPipelineLayout> &E : pipeline_layout_cache) {
+				if (E.value != VK_NULL_HANDLE) {
+					vkDestroyPipelineLayout(vk_device, E.value, VKC::get_allocation_callbacks(VK_OBJECT_TYPE_PIPELINE_LAYOUT));
+				}
+			}
+			pipeline_layout_cache.clear();
+			for (const KeyValue<DescriptorSetLayoutKey, VkDescriptorSetLayout> &E : descriptor_set_layout_cache) {
+				if (E.value != VK_NULL_HANDLE) {
+					vkDestroyDescriptorSetLayout(vk_device, E.value, VKC::get_allocation_callbacks(VK_OBJECT_TYPE_DESCRIPTOR_SET_LAYOUT));
+				}
+			}
+			descriptor_set_layout_cache.clear();
+			named_pooled_dsls.clear();
+			named_pooled_pipeline_layouts.clear();
+		}
 		vkDestroyDevice(vk_device, VKC::get_allocation_callbacks(VK_OBJECT_TYPE_DEVICE));
 	}
 }

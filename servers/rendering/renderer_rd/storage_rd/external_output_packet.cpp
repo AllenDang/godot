@@ -344,7 +344,7 @@ Error ParticlesStorage::particles_external_resolve(const ExternalPacketViewLease
 			!slot.storage || !slot.guard_resources_ready || view.flattened_surface >= slot.surface_count) {
 		return ERR_UNAVAILABLE;
 	}
-	if ((owner.config.profile == ExternalOutputConfig::INSTANCE_192 || owner.config.profile == ExternalOutputConfig::INDEXED_144) && owner.config.capacity == 0) {
+	if ((ExternalOutputConfig::is_instance_profile(owner.config.profile) || owner.config.profile == ExternalOutputConfig::INDEXED_144) && owner.config.capacity == 0) {
 		// A supported renderer pass with no empty-packet implementation skips
 		// this item. Malformed pass values remain an authority failure.
 		switch (pipeline_request.pass) {
@@ -787,7 +787,7 @@ Error ExternalPipelinePreparation::_prospective_admission(RID p_shader, uint64_t
 	// unrelated scene mesh into one particle system's disposal budget and OOM at
 	// ~30+ concurrent systems.
 	const auto geometry_mode = (source_geometry->is_external() ||
-			owner->config.profile == ExternalOutputConfig::INSTANCE_192) ?
+			ExternalOutputConfig::is_instance_profile(owner->config.profile)) ?
 			RD::NativeClosureMode::DEPENDENCIES : RD::NativeClosureMode::BIDIRECTIONAL;
 	error = rd->_native_prospective_closure_keys_locked(geometry_roots, { symbols, symbol_count }, max_resources, geometry_mode, geometry_nodes);
 	if (error != OK) {

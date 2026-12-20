@@ -59,7 +59,7 @@ class ExternalOutputOwner {
 	static constexpr uint32_t MAX_VIEWS = 8;
 	static constexpr uint32_t MAX_INFLIGHT = 4;
 	static constexpr uint32_t MAX_SLOTS = MAX_VIEWS * MAX_INFLIGHT;
-	static constexpr uint32_t GUARD_MODE_CAPACITY = 14;
+	static constexpr uint32_t GUARD_MODE_CAPACITY = 19;
 
 	enum class GenerationState : uint8_t {
 		CONFIGURED,
@@ -179,6 +179,45 @@ class ExternalOutputOwner {
 				cached_transforms_sets[i] = CachedTransformsUniformSet();
 			}
 			cached_transforms_count = 0;
+		}
+		static constexpr uint32_t REPLAY_ROW_CACHE_SURFACES = 8;
+		static constexpr uint32_t REPLAY_ROW_CACHE_PASSES = 6;
+		uint32_t last_ready_row_index[REPLAY_ROW_CACHE_SURFACES][REPLAY_ROW_CACHE_PASSES] = {
+			{ UINT32_MAX, UINT32_MAX, UINT32_MAX, UINT32_MAX, UINT32_MAX, UINT32_MAX },
+			{ UINT32_MAX, UINT32_MAX, UINT32_MAX, UINT32_MAX, UINT32_MAX, UINT32_MAX },
+			{ UINT32_MAX, UINT32_MAX, UINT32_MAX, UINT32_MAX, UINT32_MAX, UINT32_MAX },
+			{ UINT32_MAX, UINT32_MAX, UINT32_MAX, UINT32_MAX, UINT32_MAX, UINT32_MAX },
+			{ UINT32_MAX, UINT32_MAX, UINT32_MAX, UINT32_MAX, UINT32_MAX, UINT32_MAX },
+			{ UINT32_MAX, UINT32_MAX, UINT32_MAX, UINT32_MAX, UINT32_MAX, UINT32_MAX },
+			{ UINT32_MAX, UINT32_MAX, UINT32_MAX, UINT32_MAX, UINT32_MAX, UINT32_MAX },
+			{ UINT32_MAX, UINT32_MAX, UINT32_MAX, UINT32_MAX, UINT32_MAX, UINT32_MAX },
+		};
+		void clear_replay_row_cache() {
+			for (uint32_t s = 0; s < REPLAY_ROW_CACHE_SURFACES; ++s) {
+				for (uint32_t p = 0; p < REPLAY_ROW_CACHE_PASSES; ++p) {
+					last_ready_row_index[s][p] = UINT32_MAX;
+				}
+			}
+		}
+		void invalidate_replay_row(uint32_t p_row_index) {
+			for (uint32_t s = 0; s < REPLAY_ROW_CACHE_SURFACES; ++s) {
+				for (uint32_t p = 0; p < REPLAY_ROW_CACHE_PASSES; ++p) {
+					if (last_ready_row_index[s][p] == p_row_index) {
+						last_ready_row_index[s][p] = UINT32_MAX;
+					}
+				}
+			}
+		}
+		void set_replay_row_index(uint32_t p_surface, uint32_t p_pass, uint32_t p_row_index) {
+			if (p_pass < REPLAY_ROW_CACHE_PASSES) {
+				last_ready_row_index[p_surface & (REPLAY_ROW_CACHE_SURFACES - 1u)][p_pass] = p_row_index;
+			}
+		}
+		uint32_t get_replay_row_index(uint32_t p_surface, uint32_t p_pass) const {
+			if (p_pass < REPLAY_ROW_CACHE_PASSES) {
+				return last_ready_row_index[p_surface & (REPLAY_ROW_CACHE_SURFACES - 1u)][p_pass];
+			}
+			return UINT32_MAX;
 		}
 		void release_fast_refresh_resources(RenderingDevice *p_rd);
 
@@ -401,7 +440,7 @@ class ExternalOutputOwner {
 			// Render profiles additionally need the original retained native
 			// selection table. Only SceneOnly has no such persistent allocation.
 			CRASH_COND(p_inline_selection
-							? (p_config.profile != ExternalOutputConfig::INSTANCE_192 &&
+							? (!ExternalOutputConfig::is_instance_profile(p_config.profile) &&
 									  p_config.profile != ExternalOutputConfig::INDEXED_144 &&
 									  p_config.profile != ExternalOutputConfig::PARTICLE_LIGHT_64 &&
 									  p_config.profile != ExternalOutputConfig::PARTICLE_DECAL_128)

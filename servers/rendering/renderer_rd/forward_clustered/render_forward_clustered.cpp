@@ -456,12 +456,13 @@ void RenderForwardClustered::_prepare_external_color(const RenderListParameters 
 		}
 		auto *shader = element.shader;
 		const bool indexed144 = view.get_profile() == RendererRD::ExternalOutputConfig::INDEXED_144;
-		const bool instance192 = view.get_profile() == RendererRD::ExternalOutputConfig::INSTANCE_192;
+		const bool instance64 = view.get_profile() == RendererRD::ExternalOutputConfig::INSTANCE_64;
+		const bool instance192 = RendererRD::ExternalOutputConfig::is_instance_profile(view.get_profile());
 		if ((indexed144 || (instance192 && shader->instance192_shader_supported())) &&
 				(request.pass == RendererRD::ExternalPacketPass::OPAQUE || request.pass == RendererRD::ExternalPacketPass::TRANSPARENT || request.pass == RendererRD::ExternalPacketPass::MOTION) &&
 				particles_storage->particles_external_view_can_prepare_shader(view)) {
 			SceneShaderForwardClustered::ShaderData::PipelineKey key = {};
-			if (shader->get_external_pipeline_key(request, surface.get_primitive(), instance192, indexed144, shader->uses_alpha_pass(), key) == OK) {
+			if (shader->get_external_pipeline_key(request, surface.get_primitive(), instance192, indexed144, shader->uses_alpha_pass(), key, instance64) == OK) {
 				RID native_shader;
 				uint64_t input_mask = 0;
 				const Error ready = shader->get_native_shader_if_ready(key.version, key.color_pass_flags, key.ubershader, key.indexed144, key.instance192, native_shader, input_mask);
@@ -6258,7 +6259,8 @@ Error RenderForwardClustered::external_pipeline_prepare(const RendererRD::Extern
 	}
 	auto *material = static_cast<SceneShaderForwardClustered::MaterialData *>(original);
 	auto *shader = material->shader_data;
-	const bool instance192 = p_surface.profile == ExternalOutputConfig::INSTANCE_192;
+	const bool instance64 = p_surface.profile == ExternalOutputConfig::INSTANCE_64;
+	const bool instance192 = ExternalOutputConfig::is_instance_profile(p_surface.profile);
 	const bool indexed144 = p_surface.profile == ExternalOutputConfig::INDEXED_144;
 	// The checked source is the original flattened mesh or generated slot Surface.
 	const bool checked_geometry = instance192 || (indexed144 && r_preparation.source_geometry);
@@ -6309,7 +6311,7 @@ Error RenderForwardClustered::external_pipeline_prepare(const RendererRD::Extern
 		return fail(ERR_UNAVAILABLE);
 	}
 	SceneShaderForwardClustered::ShaderData::PipelineKey key = {};
-	const Error keyed = shader->get_external_pipeline_key(request, p_surface.primitive, instance192, indexed144, classification.transparent, key);
+	const Error keyed = shader->get_external_pipeline_key(request, p_surface.primitive, instance192, indexed144, classification.transparent, key, instance64);
 	if (keyed != OK) {
 		return fail(keyed);
 	}
@@ -6327,7 +6329,7 @@ Error RenderForwardClustered::external_pipeline_prepare(const RendererRD::Extern
 		// Native execution revalidates actual derived VA/VF and ready Shader;
 		// the observation itself grants no physical custody or public readiness.
 		MeshStorage::mesh_surface_settle_completed_fallback_uploads(*geometry_source, input_mask);
-		error = shader->get_external_pipeline_value_plan(request, p_surface.primitive, instance192, indexed144, native_shader, *geometry_source, observed);
+		error = shader->get_external_pipeline_value_plan(request, p_surface.primitive, instance192, indexed144, native_shader, *geometry_source, observed, false, instance64);
 		if (error != OK) {
 			return fail(error);
 		}
@@ -6335,7 +6337,7 @@ Error RenderForwardClustered::external_pipeline_prepare(const RendererRD::Extern
 				observed.key.version != key.version || observed.key.framebuffer_format_id != key.framebuffer_format_id ||
 				observed.key.primitive_type != key.primitive_type || observed.key.cull_mode != key.cull_mode ||
 				observed.key.wireframe != key.wireframe || observed.key.ubershader != key.ubershader ||
-				observed.key.instance192 != key.instance192 || observed.key.indexed144 != key.indexed144 ||
+				observed.key.instance192 != key.instance192 || observed.key.instance64 != key.instance64 || observed.key.indexed144 != key.indexed144 ||
 				observed.key.shader_specialization.packed_0 != key.shader_specialization.packed_0 ||
 				observed.key.shader_specialization.packed_1 != key.shader_specialization.packed_1 ||
 				observed.key.shader_specialization.packed_2 != key.shader_specialization.packed_2 || observed.key.color_pass_flags != key.color_pass_flags) {

@@ -108,8 +108,11 @@ Error ExternalOutputOwner::validate_native_selection(const ExternalOutputConfig 
 		return ERR_UNAVAILABLE;
 	}
 	uint32_t flattened = 0;
-	if (config.profile == ExternalOutputConfig::INSTANCE_192) {
+	if (ExternalOutputConfig::is_instance_profile(config.profile)) {
 		if (config.surfaces.is_empty()) {
+			return ERR_INVALID_PARAMETER;
+		}
+		if (config.profile == ExternalOutputConfig::INSTANCE_64 && (config.motion != ExternalOutputConfig::DISABLED || config.surfaces.size() != 1)) {
 			return ERR_INVALID_PARAMETER;
 		}
 		for (RID mesh : config.surfaces) {
@@ -465,7 +468,7 @@ Error ExternalOutputOwner::plan_generation_selection_layout(const ExternalOutput
 	if (config.profile == ExternalOutputConfig::PARTICLE_DECAL_128) {
 		return plan_decal128_selection_layout(config, views, reads, surface_consumers, out);
 	}
-	if (config.profile != ExternalOutputConfig::INSTANCE_192 &&
+	if (!ExternalOutputConfig::is_instance_profile(config.profile) &&
 			config.profile != ExternalOutputConfig::INDEXED_144 &&
 			config.profile != ExternalOutputConfig::PARTICLE_LIGHT_64) {
 		return ERR_UNAVAILABLE;
@@ -513,7 +516,7 @@ Error ExternalOutputOwner::install_metadata_directory(GDExtensionDeviceExit::Pro
 		if (config.profile == ExternalOutputConfig::PARTICLE_DECAL_128) {
 			return install_decal128_metadata_directory(context, request, registry, lease, p_views, p_reads, p_surfaces);
 		}
-		if ((config.profile != ExternalOutputConfig::INSTANCE_192 &&
+		if ((!ExternalOutputConfig::is_instance_profile(config.profile) &&
 					config.profile != ExternalOutputConfig::INDEXED_144 &&
 					config.profile != ExternalOutputConfig::PARTICLE_LIGHT_64) ||
 				!config_tags_inline) {
@@ -585,7 +588,7 @@ const MeshStorage::NativeSurfaceHold *ExternalOutputOwner::preparation_geometry_
 	if (!generation_surfaces_complete || p_surface >= generation_material_count || p_slot >= slot_count) {
 		return nullptr;
 	}
-	if (config.profile == ExternalOutputConfig::INSTANCE_192) {
+	if (ExternalOutputConfig::is_instance_profile(config.profile)) {
 		return &generation_materials[p_surface].geometry_source;
 	}
 	const auto &slot = slots[p_slot];
@@ -604,7 +607,7 @@ bool ExternalOutputOwner::preparation_source_matches(const ExternalPipelinePrepa
 	if (source_index == UINT32_MAX) {
 		return !row.source_geometry && row.source_material.is_null() && !row.source_material_generation;
 	}
-	const bool instance192 = config.profile == ExternalOutputConfig::INSTANCE_192;
+	const bool instance192 = ExternalOutputConfig::is_instance_profile(config.profile);
 	if (selected) {
 		if (!generation_selection_complete || source_index >= generation_material_count) {
 			return false;
@@ -658,7 +661,7 @@ Error ExternalOutputOwner::material_future_pipeline_plan(const ExternalPipelineP
 		return admitted;
 	}
 	const bool indexed = config.profile == ExternalOutputConfig::INDEXED_144 && slot.generated_indexed_mesh.is_valid();
-	if ((!indexed && config.profile != ExternalOutputConfig::INSTANCE_192) ||
+	if ((!indexed && !ExternalOutputConfig::is_instance_profile(config.profile)) ||
 			!generation_selection_complete || !generation_surfaces_complete ||
 			retained_mesh_count != generation_mesh_count || retained_material_count != generation_material_count ||
 			retained_surface_count != (indexed ? 0 : generation_material_count) || !generation_materials ||
@@ -720,7 +723,7 @@ Error ExternalOutputOwner::select_preparation_tuple(uint32_t p_slot, uint32_t p_
 	if (slot.original_pin.is_empty() || slot.pass_uses_closed || slot.state == LeaseState::RETIRING || !slot.preparation_reserved_count) {
 		return ERR_UNAUTHORIZED;
 	}
-	if (config.profile == ExternalOutputConfig::INSTANCE_192 || config.profile == ExternalOutputConfig::INDEXED_144) {
+	if (ExternalOutputConfig::is_instance_profile(config.profile) || config.profile == ExternalOutputConfig::INDEXED_144) {
 		// Renderer categories and wire bits are distinct. An unrequested pass
 		// cannot occupy this exact slot's finite preparation bank.
 		uint32_t pass = 0;
@@ -813,6 +816,7 @@ void ExternalOutputOwner::unselect_preparation_tuple(uint32_t p_slot, uint32_t p
 	row.source_material = RID();
 	row.source_material_generation = 0;
 	row.tuple_state = ExternalPipelinePreparation::TupleState::UNSELECTED;
+	slot.invalidate_replay_row(p_index);
 	if (slot.preparation_selected_count) {
 		--slot.preparation_selected_count;
 	}
@@ -898,7 +902,7 @@ Error ExternalOutputOwner::bind_preparation_rows(uint32_t p_slot, uint32_t p_cou
 		return ERR_OUT_OF_MEMORY;
 	}
 	if (generation_surfaces_complete) {
-		if (config.profile == ExternalOutputConfig::INSTANCE_192) {
+		if (ExternalOutputConfig::is_instance_profile(config.profile)) {
 			if (retained_surface_count != generation_material_count || slot.surface_count > retained_surface_count) {
 				return ERR_INVALID_DATA;
 			}
@@ -910,6 +914,7 @@ Error ExternalOutputOwner::bind_preparation_rows(uint32_t p_slot, uint32_t p_cou
 	// association. Existing owner serialization protects this complete claim.
 	slot.retire_preparation_index = 0;
 	slot.preparation_selected_count = 0;
+	slot.clear_replay_row_cache();
 	uint32_t next = 0;
 	for (uint32_t i = 0; i < count; ++i) {
 		while (next < preparation_capacity && !free_row(preparation_rows[next])) {
@@ -924,7 +929,7 @@ Error ExternalOutputOwner::bind_preparation_rows(uint32_t p_slot, uint32_t p_cou
 		row.serial = slot.lease_serial;
 		if (generation_surfaces_complete && i < slot.surface_count) {
 			const auto &source = generation_materials[i];
-			row.source_geometry = config.profile == ExternalOutputConfig::INSTANCE_192 ? &source.geometry_source : nullptr;
+			row.source_geometry = ExternalOutputConfig::is_instance_profile(config.profile) ? &source.geometry_source : nullptr;
 			row.source_material = source.material;
 			row.source_material_generation = source.generation;
 		}
@@ -970,6 +975,7 @@ Error ExternalOutputOwner::return_preparation_bank_row(uint32_t p_slot, uint32_t
 	}
 	row.~ExternalPipelinePreparation();
 	new (&row) ExternalPipelinePreparation;
+	slot.invalidate_replay_row(p_index);
 	if (surface) {
 		surface->preparation_row = nullptr;
 		surface->preparation_index = UINT32_MAX;
@@ -1061,6 +1067,9 @@ Error ExternalOutputOwner::return_reserved_cells() {
 	if (metadata_directories_placement) {
 		for (uint32_t i = 0; i < preparation_capacity; ++i) {
 			preparation_rows[i].~ExternalPipelinePreparation();
+		}
+		for (uint32_t s = 0; s < slot_count; ++s) {
+			slots[s].clear_replay_row_cache();
 		}
 		preparation_rows = nullptr;
 		preparation_capacity = 0;
@@ -1314,7 +1323,7 @@ bool ExternalOutputOwner::native_color_consumption_matches(uint32_t p_slot, cons
 	}
 	const auto &slot = slots[p_slot];
 	return slot.native_color_consumption_serial && slot.native_color_read_serial &&
-			slot.native_color_empty == ((config.profile == ExternalOutputConfig::INSTANCE_192 || config.profile == ExternalOutputConfig::INDEXED_144) && config.capacity == 0) &&
+			slot.native_color_empty == ((ExternalOutputConfig::is_instance_profile(config.profile) || config.profile == ExternalOutputConfig::INDEXED_144) && config.capacity == 0) &&
 			slot.native_color_read_cell < read_capacity && slot.native_color_close_graph != UINT32_MAX &&
 			(slot.state == LeaseState::ADOPTED || slot.state == LeaseState::RETIRING) &&
 			!slot.original_pin.is_empty() && slot.original_registry && slot.original_request.registry_instance &&
@@ -1365,6 +1374,7 @@ Error ExternalOutputOwner::return_slot_pin(uint32_t p_slot) {
 	cell.guard_proof_bytes = 0;
 	cell.guard_resources_ready = false;
 	cell.clear_cached_transforms_sets();
+	cell.clear_replay_row_cache();
 	cell.request = {};
 	cell.lease_token = {};
 	cell.record_token = {};
@@ -1394,7 +1404,7 @@ Error ExternalOutputOwner::acquire_camera_view(const ExternalSurfaceSelection &p
 	if (!r_view.is_empty()) {
 		return ERR_ALREADY_IN_USE;
 	}
-	const bool is_instance192 = config.profile == ExternalOutputConfig::INSTANCE_192;
+	const bool is_instance192 = ExternalOutputConfig::is_instance_profile(config.profile);
 	const bool is_indexed144 = config.profile == ExternalOutputConfig::INDEXED_144;
 	if (p_surface.owner != this || device != rd ||
 			(!is_instance192 && !is_indexed144) ||
@@ -2190,7 +2200,7 @@ Error ExternalOutputOwner::surface_acquire(uint32_t p_surface, ExternalSurfaceSe
 	if (!r_surface.is_empty()) {
 		return ERR_ALREADY_IN_USE;
 	}
-	if (!admits_work() || config.profile != ExternalOutputConfig::INSTANCE_192 || !generation_surfaces_complete ||
+	if (!admits_work() || !ExternalOutputConfig::is_instance_profile(config.profile) || !generation_surfaces_complete ||
 			!generation_selection_complete || !generation_materials || retained_surface_count != generation_material_count) {
 		return ERR_UNAVAILABLE;
 	}
@@ -2371,7 +2381,7 @@ Error ExternalOutputOwner::surface_return(ExternalSurfaceSelection &p_surface) {
 	}
 	GDExtensionDeviceExit::Registry *registry = nullptr;
 	if (cell.slot == UINT32_MAX) {
-		if (config.profile != ExternalOutputConfig::INSTANCE_192 || !generation_surfaces_complete || !generation_materials ||
+		if (!ExternalOutputConfig::is_instance_profile(config.profile) || !generation_surfaces_complete || !generation_materials ||
 				retained_surface_count != generation_material_count || cell.surface >= retained_surface_count || !generation_registry) {
 			return ERR_INVALID_DATA;
 		}
@@ -2388,7 +2398,7 @@ Error ExternalOutputOwner::surface_return(ExternalSurfaceSelection &p_surface) {
 		}
 		auto &slot = slots[cell.slot];
 		const MeshStorage::NativeSurfaceHold *source = slot.surfaces ? &slot.surfaces[cell.surface].geometry : nullptr;
-		if (config.profile == ExternalOutputConfig::INSTANCE_192 && generation_surfaces_complete) {
+		if (ExternalOutputConfig::is_instance_profile(config.profile) && generation_surfaces_complete) {
 			if (!generation_materials || cell.surface >= retained_surface_count || retained_surface_count != generation_material_count) {
 				return ERR_INVALID_DATA;
 			}
@@ -2459,10 +2469,11 @@ Error ExternalOutputOwner::acquire_generation_selection(GDExtensionDeviceExit::P
 		return ERR_UNAUTHORIZED;
 	}
 	if (!metadata_directories_placement || !generation_config_inline ||
-			(config.profile != ExternalOutputConfig::INSTANCE_192 &&
+			(!ExternalOutputConfig::is_instance_profile(config.profile) &&
 					config.profile != ExternalOutputConfig::INDEXED_144 &&
 					config.profile != ExternalOutputConfig::PARTICLE_LIGHT_64) ||
-			(config.profile == ExternalOutputConfig::INSTANCE_192 && (!generation_meshes || !generation_materials || !generation_mesh_count || !generation_material_count)) ||
+			(ExternalOutputConfig::is_instance_profile(config.profile) && (!generation_meshes || !generation_materials || !generation_mesh_count || !generation_material_count)) ||
+			(config.profile == ExternalOutputConfig::INSTANCE_64 && generation_mesh_count != 1) ||
 			(config.profile == ExternalOutputConfig::INDEXED_144 && (generation_meshes || generation_mesh_count || !generation_materials || !generation_material_count)) ||
 			(config.profile == ExternalOutputConfig::PARTICLE_LIGHT_64 && (generation_meshes || generation_materials || generation_mesh_count || generation_material_count))) {
 		return ERR_INVALID_DATA;
@@ -2488,7 +2499,7 @@ Error ExternalOutputOwner::acquire_generation_selection(GDExtensionDeviceExit::P
 		state = GenerationState::FAULTED_RETIRING;
 		return reason;
 	};
-	if (config.profile == ExternalOutputConfig::INSTANCE_192) {
+	if (ExternalOutputConfig::is_instance_profile(config.profile)) {
 		for (uint32_t i = 0; i < generation_mesh_count; ++i) {
 			auto &row = generation_meshes[i];
 			error = meshes->mesh_selection_acquire(row.mesh, row.lease);
@@ -2600,7 +2611,7 @@ Error ExternalOutputOwner::acquire_generation_surface_sources(GDExtensionDeviceE
 		state = GenerationState::FAULTED_RETIRING;
 		return reason;
 	};
-	if (config.profile == ExternalOutputConfig::INSTANCE_192) {
+	if (ExternalOutputConfig::is_instance_profile(config.profile)) {
 		for (uint32_t mesh = 0; mesh < generation_mesh_count; ++mesh) {
 			const RID rid = generation_meshes[mesh].mesh;
 			const int count = meshes->mesh_get_surface_count(rid);

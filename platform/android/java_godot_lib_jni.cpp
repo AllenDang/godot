@@ -55,6 +55,7 @@
 #include "core/profiling/profiling.h"
 #include "main/main.h"
 #include "servers/camera/camera_server.h"
+#include "servers/rendering/rendering_device.h"
 #include "servers/rendering/rendering_server.h"
 
 #ifndef XR_DISABLED
@@ -478,17 +479,21 @@ JNIEXPORT jboolean JNICALL Java_org_godotengine_godot_GodotLib_step(JNIEnv *env,
 
 	bool should_swap_buffers = false;
 #ifdef ANDROID_ENABLED
+	// Measure active CPU work time on this ADPF-tracked thread (CLOCK_THREAD_CPUTIME_ID)
+	// rather than CLOCK_MONOTONIC wall time, which includes VSync/fence/Swappy blocking
+	// waits inside swap_buffers() and misreports ~16.67ms every frame.
 	struct timespec adpf_t0 = {};
-	clock_gettime(CLOCK_MONOTONIC, &adpf_t0);
+	const bool adpf_has_t0 = (clock_gettime(CLOCK_THREAD_CPUTIME_ID, &adpf_t0) == 0);
 #endif
 	const bool should_terminate = os_android->main_loop_iterate(&should_swap_buffers);
 #ifdef ANDROID_ENABLED
-	if (!should_terminate) {
+	if (!should_terminate && adpf_has_t0) {
 		struct timespec adpf_t1 = {};
-		clock_gettime(CLOCK_MONOTONIC, &adpf_t1);
-		const int64_t actual_ns = static_cast<int64_t>(adpf_t1.tv_sec - adpf_t0.tv_sec) * 1000000000LL +
-				static_cast<int64_t>(adpf_t1.tv_nsec - adpf_t0.tv_nsec);
-		get_adpf_session().report_frame(actual_ns);
+		if (clock_gettime(CLOCK_THREAD_CPUTIME_ID, &adpf_t1) == 0) {
+			const int64_t actual_ns = static_cast<int64_t>(adpf_t1.tv_sec - adpf_t0.tv_sec) * 1000000000LL +
+					static_cast<int64_t>(adpf_t1.tv_nsec - adpf_t0.tv_nsec);
+			get_adpf_session().report_frame(actual_ns);
+		}
 	}
 #endif
 	if (should_terminate) {
@@ -838,6 +843,13 @@ JNIEXPORT void JNICALL Java_org_godotengine_godot_GodotLib_onRendererPaused(JNIE
 	if (DisplayServerAndroid *dsa = Object::cast_to<DisplayServerAndroid>(DisplayServer::get_singleton())) {
 		dsa->notify_application_paused();
 	}
+
+#ifdef ANDROID_ENABLED
+	// Flush deferred VkPipelineCache on app background (off live gameplay frames).
+	if (RenderingDevice *rd = RenderingDevice::get_singleton()) {
+		rd->update_pipeline_cache(false, true);
+	}
+#endif
 }
 
 JNIEXPORT void JNICALL Java_org_godotengine_godot_GodotLib_onOrientationChange(JNIEnv *env, jclass clazz, jint p_orientation) {

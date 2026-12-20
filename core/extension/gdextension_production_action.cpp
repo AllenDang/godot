@@ -1147,20 +1147,29 @@ void Registry::production_capture_issue_locked(RenderingDevice &rd, uint32_t slo
 				const uint32_t native_before = request.native_count;
 				const bool pending_before = graph.pending;
 				const int32_t error_before = graph.fact.issue_error;
-				bool captured = call_count > 0;
+				bool captured = false;
+				bool any_bad_call = false;
 				for (uint32_t ci = 0; ci < call_count; ++ci) {
 					const auto &source = report.calls[ci];
-					// A source fact comes only from this real command-slot issue.
-					// Aliases preserve every edge; only one row owns retain/release.
-					if (source.presentation_only || !source.serial || !source.queue_index || !source.completion_serial || source.completion == RDD::CompletionCapability::Disabled) {
-						captured = false;
+					// Presentation-only records (e.g. Vulkan vkQueuePresentKHR appended after
+					// vkQueueSubmit on the final swapchain-presenting command buffer) do not
+					// execute graph work and carry no completion fence of their own. Skip them
+					// without failing capture as long as a real execution source was captured.
+					if (source.presentation_only) {
 						continue;
 					}
+					// A source fact comes only from this real command-slot issue.
+					// Aliases preserve every edge; only one row owns retain/release.
+					if (!source.serial || !source.queue_index || !source.completion_serial || source.completion == RDD::CompletionCapability::Disabled) {
+						any_bad_call = true;
+						continue;
+					}
+					captured = true;
 					uint32_t owner = UINT32_MAX;
 					bool duplicate = false;
 					if (likely(ci < 8u && call_owner_state[ci] != 0u)) {
 						if (unlikely(call_owner_state[ci] == 2u)) {
-							captured = false;
+							any_bad_call = true;
 							duplicate = true;
 						} else {
 							owner = call_owner_cache[ci];
@@ -1183,7 +1192,7 @@ void Registry::production_capture_issue_locked(RenderingDevice &rd, uint32_t slo
 							if (old.member.source.serial == source.serial && old.member.source.queue_index == source.queue_index && old.member.source.completion_serial == source.completion_serial) {
 								const auto &prior = old.member.source;
 								if (prior.issue != source.issue || prior.error != source.error || prior.native_code != source.native_code || prior.completion != source.completion || prior.present != source.present || prior.presentation_only != source.presentation_only || prior.source_owner_returned != source.source_owner_returned || prior.frame_observer_owned != source.frame_observer_owned) {
-									captured = false;
+									any_bad_call = true;
 									duplicate = true;
 									if (ci < 8u) {
 										call_owner_state[ci] = 2u;
@@ -1204,7 +1213,7 @@ void Registry::production_capture_issue_locked(RenderingDevice &rd, uint32_t slo
 							const auto &old = request.natives[existing_owner];
 							const auto &prior = old.member.source;
 							if (prior.issue != source.issue || prior.error != source.error || prior.native_code != source.native_code || prior.completion != source.completion || prior.present != source.present || prior.presentation_only != source.presentation_only || prior.source_owner_returned != source.source_owner_returned || prior.frame_observer_owned != source.frame_observer_owned) {
-								captured = false;
+								any_bad_call = true;
 								duplicate = true;
 								if (ci < 8u) {
 									call_owner_state[ci] = 2u;
@@ -1234,7 +1243,7 @@ void Registry::production_capture_issue_locked(RenderingDevice &rd, uint32_t slo
 						continue;
 					}
 					if (request.native_count == request.capacity.native_memberships) {
-						captured = false;
+						any_bad_call = true;
 						continue;
 					}
 					const uint32_t index = request.native_count++;
@@ -1277,6 +1286,9 @@ void Registry::production_capture_issue_locked(RenderingDevice &rd, uint32_t slo
 						request.natives[graph.last_native].graph_next_native = index;
 					}
 					graph.last_native = index;
+				}
+				if (any_bad_call) {
+					captured = false;
 				}
 				if (!transfer && !hidden) {
 					const bool next_pending = !captured;

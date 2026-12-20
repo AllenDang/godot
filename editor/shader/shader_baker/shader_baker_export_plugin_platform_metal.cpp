@@ -43,7 +43,7 @@ RenderingShaderContainerFormat *ShaderBakerExportPluginPlatformMetal::create_sha
 		profile = MetalDeviceProfile::get_profile(MetalDeviceProfile::Platform::macOS, MetalDeviceProfile::GPU::Apple7, min_os_version);
 	} else if (os_name == U"iOS") {
 		min_os_version = (String)p_preset->get("application/min_ios_version");
-		profile = MetalDeviceProfile::get_profile(MetalDeviceProfile::Platform::iOS, MetalDeviceProfile::GPU::Apple7, min_os_version);
+		profile = MetalDeviceProfile::get_profile(MetalDeviceProfile::Platform::iOS, MetalDeviceProfile::GPU::Apple6, min_os_version);
 	} else if (os_name == U"visionOS") {
 		min_os_version = (String)p_preset->get("application/min_visionos_version");
 		profile = MetalDeviceProfile::get_profile(MetalDeviceProfile::Platform::visionOS, MetalDeviceProfile::GPU::Apple8, min_os_version);

@@ -83,6 +83,39 @@
 /**** HELPER FUNCTIONS ****/
 /**************************/
 
+#ifdef ANDROID_ENABLED
+namespace {
+struct AndroidPipelineCacheIdleTracker {
+	Mutex mutex;
+	HashMap<const RenderingDevice *, uint64_t> last_dirty_frame;
+};
+
+static AndroidPipelineCacheIdleTracker &get_android_pipeline_cache_idle_tracker() {
+	static AndroidPipelineCacheIdleTracker tracker;
+	return tracker;
+}
+
+static void _android_mark_pipeline_cache_dirty(const RenderingDevice *p_rd, uint64_t p_frame) {
+	AndroidPipelineCacheIdleTracker &tracker = get_android_pipeline_cache_idle_tracker();
+	MutexLock lock(tracker.mutex);
+	tracker.last_dirty_frame[p_rd] = p_frame;
+}
+
+static uint64_t _android_get_pipeline_cache_last_dirty_frame(const RenderingDevice *p_rd, uint64_t p_fallback) {
+	AndroidPipelineCacheIdleTracker &tracker = get_android_pipeline_cache_idle_tracker();
+	MutexLock lock(tracker.mutex);
+	const uint64_t *found = tracker.last_dirty_frame.getptr(p_rd);
+	return found ? *found : p_fallback;
+}
+
+static void _android_erase_pipeline_cache_idle_tracker(const RenderingDevice *p_rd) {
+	AndroidPipelineCacheIdleTracker &tracker = get_android_pipeline_cache_idle_tracker();
+	MutexLock lock(tracker.mutex);
+	tracker.last_dirty_frame.erase(p_rd);
+}
+} // namespace
+#endif
+
 static String _get_device_vendor_name(const RenderingContextDriver::Device &p_device) {
 	switch (p_device.vendor) {
 		case RenderingContextDriver::Vendor::VENDOR_AMD:
@@ -6125,7 +6158,11 @@ Error RenderingDevice::shader_prewarm_container_async(const Vector<uint8_t> &p_s
 			{
 				MutexLock lock(_thread_safe_);
 				pipeline_cache_dirty_pipelines += prewarm_dirty;
+#ifdef ANDROID_ENABLED
+				_android_mark_pipeline_cache_dirty(this, frames_drawn);
+#else
 				should_update = (pipeline_cache_dirty_pipelines >= 16u);
+#endif
 			}
 			if (should_update) {
 				update_pipeline_cache();
@@ -7341,6 +7378,9 @@ RID RenderingDevice::_native_render_pipeline_create_internal(RID p_shader, Frame
 
 	if (pipeline_cache_enabled) {
 		++pipeline_cache_dirty_pipelines;
+#ifdef ANDROID_ENABLED
+		_android_mark_pipeline_cache_dirty(this, frames_drawn);
+#endif
 		update_pipeline_cache();
 	}
 
@@ -7468,6 +7508,9 @@ RID RenderingDevice::_qualification_pipeline_create(RID p_shader, const Vector<P
 
 	if (pipeline_cache_enabled) {
 		++pipeline_cache_dirty_pipelines;
+#ifdef ANDROID_ENABLED
+		_android_mark_pipeline_cache_dirty(this, frames_drawn);
+#endif
 		update_pipeline_cache();
 	}
 
@@ -8235,11 +8278,61 @@ Error RenderingDevice::draw_list_begin_split(RID p_framebuffer, uint32_t p_split
 }
 #endif
 
+namespace RDAdoptedIndirectCoalesce {
+struct AdoptedReplayFlushParams {
+	RenderingDevice::DrawListID list = 0;
+	RDG::RecordHandle begin;
+	::RendererRD::ExternalOutputOwner *owner = nullptr;
+	uint32_t slot_index = UINT32_MAX;
+	GDExtensionDeviceExit::ProductionRequest *request = nullptr;
+	uint64_t groups[5] = {};
+	RID storage_reads[5];
+	RID commands;
+	uint32_t command_offset = 0;
+	uint32_t draw_count = 0;
+};
+bool take_pending(const RenderingDevice *p_device, AdoptedReplayFlushParams &r_out);
+void discard(const RenderingDevice *p_device);
+void set_busy(bool p_busy);
+} // namespace RDAdoptedIndirectCoalesce
+
+#define FLUSH_PENDING_ADOPTED_REPLAY() \
+	do { \
+		RDAdoptedIndirectCoalesce::AdoptedReplayFlushParams _adopted_flush; \
+		if (unlikely(RDAdoptedIndirectCoalesce::take_pending(this, _adopted_flush))) { \
+			if (draw_list.active && _adopted_flush.begin.is_valid() && \
+					draw_list.begin_handle.is_valid() && \
+					_adopted_flush.begin.graph_instance == draw_list.begin_handle.graph_instance && \
+					_adopted_flush.begin.graph_frame == draw_list.begin_handle.graph_frame && \
+					_adopted_flush.begin.kind == draw_list.begin_handle.kind && \
+					_adopted_flush.begin.index == draw_list.begin_handle.index && \
+					_adopted_flush.begin.offset == draw_list.begin_handle.offset && \
+					!production_output_raster_recording.owner) { \
+				auto &_scope = production_output_raster_recording; \
+				_scope.owner = _adopted_flush.owner; \
+				_scope.read = UINT32_MAX; \
+				_scope.request = _adopted_flush.request; \
+				_scope.begin = _adopted_flush.begin; \
+				for (uint32_t _gi = 0; _gi < 5; ++_gi) { \
+					_scope.groups[_gi] = _adopted_flush.groups[_gi]; \
+					_scope.storage_reads[_gi] = _adopted_flush.storage_reads[_gi]; \
+				} \
+				_scope.replay_adopted = true; \
+				_scope.replay_slot = _adopted_flush.slot_index; \
+				RDAdoptedIndirectCoalesce::set_busy(true); \
+				_draw_list_draw_indirect_recorded(_adopted_flush.list, true, _adopted_flush.commands, _adopted_flush.command_offset, _adopted_flush.draw_count, 20, false); \
+				RDAdoptedIndirectCoalesce::set_busy(false); \
+				production_output_raster_recording = ProductionOutputRasterRecording(); \
+			} \
+		} \
+	} while (false)
+
 void RenderingDevice::draw_list_set_blend_constants(DrawListID p_list, const Color &p_color) {
 	ERR_RENDER_THREAD_GUARD();
 	ERR_FAIL_COND_MSG(_recording_error() != OK, _recording_suspended_message(_recording_error()));
 
 	ERR_FAIL_COND(!draw_list.active);
+	FLUSH_PENDING_ADOPTED_REPLAY();
 
 	draw_graph.add_draw_list_set_blend_constants(p_color);
 }
@@ -8257,6 +8350,7 @@ RenderingDevice::DrawAppendResult RenderingDevice::_draw_list_bind_render_pipeli
 	}
 
 	ERR_FAIL_COND_V(!draw_list.active, result.failure(ERR_INVALID_PARAMETER));
+	FLUSH_PENDING_ADOPTED_REPLAY();
 
 #ifndef DEBUG_ENABLED
 	if (!p_capture && p_render_pipeline == draw_list.state.pipeline && draw_list.state.pipeline.is_valid()) {
@@ -8281,10 +8375,15 @@ RenderingDevice::DrawAppendResult RenderingDevice::_draw_list_bind_render_pipeli
 		return result; // Redundant state, return.
 	}
 
+	const RenderPipeline *prev_pipeline = draw_list.state.pipeline.is_valid() ? render_pipeline_owner.get_or_null(draw_list.state.pipeline) : nullptr;
+	const bool same_driver_pipeline = (prev_pipeline != nullptr && prev_pipeline->driver_id == pipeline->driver_id && prev_pipeline->stage_bits.get_different(pipeline->stage_bits).is_empty() && pipeline->driver_id);
+
 	draw_list.state.pipeline = p_render_pipeline;
 	draw_list.state.checked_push_constant_supplied = false;
 
-	result.draw_handle = draw_graph.add_draw_list_bind_pipeline(pipeline->driver_id, pipeline->stage_bits);
+	if (!same_driver_pipeline) {
+		result.draw_handle = draw_graph.add_draw_list_bind_pipeline(pipeline->driver_id, pipeline->stage_bits);
+	}
 
 	if (draw_list.state.pipeline_shader != pipeline->shader) {
 		// Shader changed, so descriptor sets may become incompatible.
@@ -8364,8 +8463,10 @@ RenderingDevice::DrawAppendResult RenderingDevice::_draw_list_bind_render_pipeli
 	draw_list.validation.pipeline_push_constant_size = pipeline->push_constant_size;
 #endif
 
-	result.effect = NativeAppendEffect::Recorded;
-	result.capture_complete = p_capture;
+	if (!same_driver_pipeline) {
+		result.effect = NativeAppendEffect::Recorded;
+		result.capture_complete = p_capture;
+	}
 	return result;
 }
 
@@ -8388,6 +8489,7 @@ RenderingDevice::BindAppendResult RenderingDevice::_draw_list_bind_uniform_set_r
 #endif
 
 	ERR_FAIL_COND_V(!draw_list.active, result.failure(ERR_INVALID_PARAMETER));
+	FLUSH_PENDING_ADOPTED_REPLAY();
 
 	if (!p_capture && p_index < draw_list.state.set_count && draw_list.state.sets[p_index].bound && draw_list.state.sets[p_index].uniform_set == p_uniform_set) {
 		result.state_accepted = true;
@@ -8537,6 +8639,7 @@ RenderingDevice::BindAppendResult RenderingDevice::_draw_list_bind_vertex_array_
 	}
 
 	ERR_FAIL_COND_V(!draw_list.active, result.failure(ERR_INVALID_PARAMETER));
+	FLUSH_PENDING_ADOPTED_REPLAY();
 	if (p_capture) {
 		ERR_FAIL_COND_V(!draw_graph.contains_record(draw_list.begin_handle), result.failure(ERR_INVALID_DATA));
 	}
@@ -8610,6 +8713,7 @@ void RenderingDevice::draw_list_bind_vertex_buffers_format(DrawListID p_list, Ve
 	ERR_FAIL_COND_MSG(_recording_error() != OK, _recording_suspended_message(_recording_error()));
 
 	ERR_FAIL_COND(!draw_list.active);
+	FLUSH_PENDING_ADOPTED_REPLAY();
 
 	const VertexDescriptionCache *vertex_description;
 	{
@@ -8728,6 +8832,7 @@ RenderingDevice::BindAppendResult RenderingDevice::_draw_list_bind_index_array_r
 	}
 
 	ERR_FAIL_COND_V(!draw_list.active, result.failure(ERR_INVALID_PARAMETER));
+	FLUSH_PENDING_ADOPTED_REPLAY();
 	if (p_capture) {
 		ERR_FAIL_COND_V(!draw_graph.contains_record(draw_list.begin_handle), result.failure(ERR_INVALID_DATA));
 	}
@@ -8795,6 +8900,7 @@ void RenderingDevice::draw_list_set_line_width(DrawListID p_list, float p_width)
 	ERR_FAIL_COND_MSG(_recording_error() != OK, _recording_suspended_message(_recording_error()));
 
 	ERR_FAIL_COND(!draw_list.active);
+	FLUSH_PENDING_ADOPTED_REPLAY();
 
 	draw_graph.add_draw_list_set_line_width(p_width);
 }
@@ -8809,6 +8915,7 @@ RenderingDevice::DrawAppendResult RenderingDevice::_draw_list_set_push_constant_
 	ERR_FAIL_COND_V_MSG(_recording_error() != OK, result.failure(_recording_error()), _recording_suspended_message(_recording_error()));
 
 	ERR_FAIL_COND_V(!draw_list.active, result.failure(ERR_INVALID_PARAMETER));
+	FLUSH_PENDING_ADOPTED_REPLAY();
 	ERR_FAIL_COND_V(draw_list.state.pipeline.is_null(), result.failure(ERR_INVALID_PARAMETER));
 
 	if (p_capture) {
@@ -8854,6 +8961,7 @@ RenderingDevice::DrawAppendResult RenderingDevice::_draw_list_draw_recorded(Draw
 	ERR_FAIL_COND_V_MSG(_recording_error() != OK, result.failure(_recording_error()), _recording_suspended_message(_recording_error()));
 
 	ERR_FAIL_COND_V(!draw_list.active, result.failure(ERR_INVALID_PARAMETER));
+	FLUSH_PENDING_ADOPTED_REPLAY();
 	ERR_FAIL_COND_V(draw_list.state.pipeline.is_null(), result.failure(ERR_INVALID_PARAMETER));
 
 	if (p_capture && p_profile == DrawCaptureProfile::ProceduralTriangle) {
@@ -9302,6 +9410,7 @@ RenderingDevice::DrawAppendResult RenderingDevice::_draw_list_draw_indirect_reco
 	}
 
 	ERR_FAIL_COND_V(!draw_list.active, result.failure(ERR_INVALID_PARAMETER));
+	FLUSH_PENDING_ADOPTED_REPLAY();
 	ERR_FAIL_COND_V(draw_list.state.pipeline.is_null(), result.failure(ERR_INVALID_PARAMETER));
 
 	Buffer *buffer = storage_buffer_owner.get_or_null(p_buffer);
@@ -9567,6 +9676,7 @@ RenderingDevice::DrawAppendResult RenderingDevice::_draw_list_draw_indirect_reco
 void RenderingDevice::draw_list_set_viewport(DrawListID p_list, const Rect2 &p_rect) {
 	ERR_FAIL_COND_MSG(_recording_error() != OK, _recording_suspended_message(_recording_error()));
 	ERR_FAIL_COND(!draw_list.active);
+	FLUSH_PENDING_ADOPTED_REPLAY();
 
 	if (p_rect.get_area() == 0) {
 		return;
@@ -9589,6 +9699,7 @@ RenderingDevice::DrawAppendResult RenderingDevice::_draw_list_enable_scissor_rec
 	}
 
 	ERR_FAIL_COND_V(!draw_list.active, result.failure(ERR_INVALID_PARAMETER));
+	FLUSH_PENDING_ADOPTED_REPLAY();
 
 	Rect2i rect = p_rect;
 	rect.position += draw_list.viewport.position;
@@ -9611,6 +9722,7 @@ void RenderingDevice::draw_list_disable_scissor(DrawListID p_list) {
 	ERR_FAIL_COND_MSG(_recording_error() != OK, _recording_suspended_message(_recording_error()));
 
 	ERR_FAIL_COND(!draw_list.active);
+	FLUSH_PENDING_ADOPTED_REPLAY();
 
 	draw_graph.add_draw_list_set_scissor(draw_list.viewport);
 }
@@ -9627,6 +9739,7 @@ RenderingDevice::DrawListID RenderingDevice::draw_list_switch_to_next_pass() {
 
 	ERR_FAIL_COND_V(!draw_list.active, INVALID_FORMAT_ID);
 	ERR_FAIL_COND_V(draw_list_current_subpass >= draw_list_subpass_count - 1, INVALID_FORMAT_ID);
+	FLUSH_PENDING_ADOPTED_REPLAY();
 
 	draw_list_current_subpass++;
 
@@ -9653,11 +9766,13 @@ Error RenderingDevice::draw_list_switch_to_next_pass_split(uint32_t p_splits, Dr
 #endif
 
 void RenderingDevice::_draw_list_start(const Rect2i &p_viewport) {
+	RDAdoptedIndirectCoalesce::discard(this);
 	draw_list.viewport = p_viewport;
 	draw_list.active = true;
 }
 
 void RenderingDevice::_draw_list_end(Rect2i *r_last_viewport) {
+	RDAdoptedIndirectCoalesce::discard(this);
 	if (r_last_viewport) {
 		*r_last_viewport = draw_list.viewport;
 	}
@@ -9680,6 +9795,7 @@ RenderingDevice::DrawAppendResult RenderingDevice::_draw_list_end_recorded(bool 
 	ERR_FAIL_COND_V_MSG(_recording_error() != OK, result.failure(_recording_error()), _recording_suspended_message(_recording_error()));
 
 	ERR_FAIL_COND_V_MSG(!draw_list.active, result.failure(ERR_INVALID_PARAMETER), "Immediate draw list is already inactive.");
+	FLUSH_PENDING_ADOPTED_REPLAY();
 
 	result.draw_handle = draw_graph.add_draw_list_end();
 
@@ -15778,6 +15894,7 @@ void RenderingDevice::draw_command_begin_label(const Span<char> p_label_name, co
 	if (!context->is_debug_utils_enabled()) {
 		return;
 	}
+	FLUSH_PENDING_ADOPTED_REPLAY();
 
 	draw_graph.begin_label(p_label_name, p_color);
 }
@@ -15795,6 +15912,7 @@ void RenderingDevice::draw_command_end_label() {
 	if (!context->is_debug_utils_enabled()) {
 		return;
 	}
+	FLUSH_PENDING_ADOPTED_REPLAY();
 
 	draw_graph.end_label();
 }
@@ -16765,6 +16883,14 @@ Error RenderingDevice::_begin_frame(bool p_presented, bool p_nonblocking) {
 		if (auto *registry = production_entity_registry.load(std::memory_order_acquire)) {
 			registry->production_observe_completed_frames_rt(*this);
 		}
+#ifdef ANDROID_ENABLED
+		if (pipeline_cache_enabled && pipeline_cache_dirty_pipelines >= 256u) {
+			const uint64_t last_dirty = _android_get_pipeline_cache_last_dirty_frame(this, frames_drawn);
+			if (frames_drawn >= last_dirty && (frames_drawn - last_dirty) >= 180u) {
+				update_pipeline_cache();
+			}
+		}
+#endif
 	}
 	return OK;
 }
@@ -18068,7 +18194,13 @@ void RenderingDevice::update_pipeline_cache(bool p_closing, bool p_force_sync_fl
 		return;
 	}
 
-	pipeline_cache_dirty_pipelines += driver->pipeline_cache_take_dirty_count();
+	const uint64_t newly_dirty = driver->pipeline_cache_take_dirty_count();
+	if (newly_dirty > 0) {
+		pipeline_cache_dirty_pipelines += newly_dirty;
+#ifdef ANDROID_ENABLED
+		_android_mark_pipeline_cache_dirty(this, frames_drawn);
+#endif
+	}
 
 	if (pipeline_cache_save_task != WorkerThreadPool::INVALID_TASK_ID) {
 		WorkerThreadPool *pool = WorkerThreadPool::get_singleton();
@@ -18091,12 +18223,35 @@ void RenderingDevice::update_pipeline_cache(bool p_closing, bool p_force_sync_fl
 	}
 
 	if (!sync_save) {
+#if defined(ANDROID_ENABLED)
+		// On Android Vulkan, never call driver->pipeline_cache_query_size()
+		// (vkGetPipelineCacheData) synchronously on the live RenderThread during
+		// active gameplay frames. Only dispatch an async WorkerThreadPool save once
+		// >= 256 dirty pipelines have accumulated AND >= 180 idle frames (~3s) have
+		// elapsed since the last dirty pipeline; smaller deltas flush on app pause
+		// (p_force_sync_flush) or shutdown (p_closing).
+		constexpr uint64_t kAndroidAsyncFlushDirtyThreshold = 256u;
+		constexpr uint64_t kAndroidAsyncFlushIdleFrames = 180u;
+		if (pipeline_cache_dirty_pipelines < kAndroidAsyncFlushDirtyThreshold || driver->pipeline_cache_has_active_compiles()) {
+			return;
+		}
+		const uint64_t last_dirty_frame = _android_get_pipeline_cache_last_dirty_frame(this, frames_drawn);
+		if (frames_drawn < last_dirty_frame || (frames_drawn - last_dirty_frame) < kAndroidAsyncFlushIdleFrames) {
+			return;
+		}
+		pipeline_cache_dirty_pipelines = 0;
+		pipeline_cache_save_task = WorkerThreadPool::get_singleton()->add_native_task(&_save_pipeline_cache, this, false, "PipelineCacheSave");
+		return;
+#else
 		// Never block the main thread on vkGetPipelineCacheData while background
 		// prewarm workers are actively compiling PSOs or before a batch of PSOs
 		// has accumulated (avoids per-pipeline vkGetPipelineCacheData main-thread stalls).
 		if (pipeline_cache_dirty_pipelines < 16 || driver->pipeline_cache_has_active_compiles()) {
 			return;
 		}
+#endif
+	} else if (p_force_sync_flush && !p_closing && pipeline_cache_dirty_pipelines == 0) {
+		return;
 	}
 
 	{
@@ -18114,14 +18269,7 @@ void RenderingDevice::update_pipeline_cache(bool p_closing, bool p_force_sync_fl
 			must_save = (difference > 0) || (pipeline_cache_dirty_pipelines > 0);
 		} else {
 			float save_interval = GLOBAL_GET("rendering/rendering_device/pipeline_cache/save_chunk_size_mb");
-#if defined(ANDROID_ENABLED)
-			// Mobile v25: Flush Vulkan VkPipelineCache promptly on Android so Adreno/Mali
-			// warm boots always hit native ISA cache even after short sessions or process kills.
-			save_interval = MIN(save_interval, 0.5f);
-			constexpr uint32_t kDirtyFlushCount = 16u;
-#else
 			constexpr uint32_t kDirtyFlushCount = 64u;
-#endif
 			// Avoid thrashing PipelineCacheSave during warm-boot cache hits where cache
 			// size did not grow; still flush fixed-bucket drivers every kDirtyFlushCount PSOs or on sync_save.
 			must_save = (difference > 0 && difference / (1024.0f * 1024.0f) >= save_interval) || (pipeline_cache_dirty_pipelines >= kDirtyFlushCount);
@@ -18211,6 +18359,7 @@ void RenderingDevice::capture_timestamp(const String &p_name) {
 	const Error rec_err = (qualification_recording || production_recording_request) ? _recording_error() : _ensure_recording_ready();
 	ERR_FAIL_COND_MSG(rec_err != OK, _recording_suspended_message(rec_err));
 
+	FLUSH_PENDING_ADOPTED_REPLAY();
 	ERR_FAIL_COND_MSG(draw_list.active && draw_list.state.draw_count > 0, "Capturing timestamps during draw list creation is not allowed. Offending timestamp was: " + p_name);
 	ERR_FAIL_COND_MSG(compute_list.active && compute_list.state.dispatch_count > 0, "Capturing timestamps during compute list creation is not allowed. Offending timestamp was: " + p_name);
 	ERR_FAIL_COND_MSG(raytracing_list.active && raytracing_list.state.trace_count > 0, "Capturing timestamps during raytracing list creation is not allowed. Offending timestamp was: " + p_name);
@@ -18564,6 +18713,9 @@ void RenderingDevice::finalize() {
 
 	if (pipeline_cache_enabled) {
 		update_pipeline_cache(true);
+#ifdef ANDROID_ENABLED
+		_android_erase_pipeline_cache_idle_tracker(this);
+#endif
 		driver->pipeline_cache_free();
 	}
 	get_container_compile_cache().erase_owner(this);

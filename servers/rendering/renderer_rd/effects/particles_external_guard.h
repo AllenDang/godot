@@ -30,6 +30,11 @@ public:
 		INIT_NO_MOTION_AUX,
 		VALIDATE_NO_MOTION_AUX,
 		FINALIZE_NO_MOTION_AUX,
+		INIT_INSTANCE64,
+		VALIDATE_INSTANCE64,
+		INIT_INSTANCE64_AUX,
+		VALIDATE_INSTANCE64_AUX,
+		INIT_INSTANCE64_EMPTY,
 		MODE_COUNT,
 	};
 	enum Binding {
@@ -160,7 +165,7 @@ public:
 	// inspect private RD allocation extents. uniform_set_create must run later
 	// under that owner's recorded-use obligation (it can append synchronization).
 	// Request base/count must cover the entire capacity; chunks cover it once.
-	static Error plan_layout(const PushConstant &p_request, const Bindings &p_bindings, const GeometryProofHeader &p_proof, uint32_t p_max_groups_x, LayoutPlan &r_plan);
+	static Error plan_layout(const PushConstant &p_request, const Bindings &p_bindings, const GeometryProofHeader &p_proof, uint32_t p_max_groups_x, LayoutPlan &r_plan, bool p_instance64 = false);
 	static Error configure_multi_mesh_proof(GeometryProofHeader &r_proof, uint32_t p_mesh_count);
 	static Error configure_surface_mesh_index(SurfaceProof &r_surface, const GeometryProofHeader &p_proof, uint32_t p_mesh_index);
 };
@@ -172,7 +177,7 @@ static_assert(ParticlesExternalGuard::SOURCE_COUNT_VALIDITY == 8 && ParticlesExt
 static_assert(ParticlesExternalGuard::INSTANCE_AUX_PARAMS == 12);
 static_assert(ParticlesExternalGuard::BINDING_COUNT == 13);
 static_assert(ParticlesExternalGuard::MAX_STAGE_STORAGE_BUFFERS <= 8u);
-static_assert(ParticlesExternalGuard::MODE_COUNT == 14);
+static_assert(ParticlesExternalGuard::MODE_COUNT == 19);
 static_assert(sizeof(ParticlesExternalGuard::PushConstant) == 32);
 static_assert(sizeof(ParticlesExternalGuard::GeometryProofHeader) == 240);
 static_assert(offsetof(ParticlesExternalGuard::GeometryProofHeader, source_accessor) == 192);

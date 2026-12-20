@@ -396,10 +396,11 @@ void SceneShaderForwardClustered::ShaderData::_create_pipeline(PipelineKey p_pip
 }
 
 Error SceneShaderForwardClustered::ShaderData::get_external_pipeline_key(const RendererRD::ExternalPacketPipelineRequest &request, RSE::PrimitiveType p_primitive,
-        bool p_instance192, bool p_indexed144, bool p_transparent, PipelineKey &r_key) {
+        bool p_instance192, bool p_indexed144, bool p_transparent, PipelineKey &r_key, bool p_instance64) {
 	using namespace RendererRD;
 	if (request.backend != ExternalPacketPipelineRequest::Backend::CLUSTERED || request.view_count != 1 ||
-			request.version >= SceneShaderForwardClustered::PIPELINE_VERSION_MAX || p_primitive >= RSE::PRIMITIVE_MAX) {
+			request.version >= SceneShaderForwardClustered::PIPELINE_VERSION_MAX || p_primitive >= RSE::PRIMITIVE_MAX ||
+			(p_instance64 && (!p_instance192 || p_indexed144))) {
 		return ERR_INVALID_PARAMETER;
 	}
 	PipelineKey key = {};
@@ -408,6 +409,7 @@ Error SceneShaderForwardClustered::ShaderData::get_external_pipeline_key(const R
 	key.primitive_type = p_primitive;
 	key.wireframe = request.wireframe;
 	key.instance192 = p_instance192;
+	key.instance64 = p_instance64;
 	key.indexed144 = p_indexed144;
 	// Select the exact specialized pipeline; readiness must be established
 	// before deriving geometry or creating the owned pipeline.
@@ -609,6 +611,13 @@ SceneShaderForwardClustered::ShaderData::NativePipelineValueState SceneShaderFor
 		sc.bool_value = p_pipeline_key.primitive_type == RSE::PRIMITIVE_TRIANGLES || p_pipeline_key.primitive_type == RSE::PRIMITIVE_TRIANGLE_STRIP;
 		sc.type = RD::PIPELINE_SPECIALIZATION_CONSTANT_TYPE_BOOL;
 		specialization_constants.push_back(sc);
+		if (p_pipeline_key.instance64) {
+			sc = {};
+			sc.constant_id = 6;
+			sc.bool_value = true;
+			sc.type = RD::PIPELINE_SPECIALIZATION_CONSTANT_TYPE_BOOL;
+			specialization_constants.push_back(sc);
+		}
 	}
 
 	NativePipelineValueState state;
@@ -623,7 +632,7 @@ SceneShaderForwardClustered::ShaderData::NativePipelineValueState SceneShaderFor
 
 Error SceneShaderForwardClustered::ShaderData::get_external_pipeline_value_plan(const RendererRD::ExternalPacketPipelineRequest &request, RSE::PrimitiveType p_primitive,
         bool p_instance192, bool p_indexed144, RID p_expected_ready_shader,
-        const RendererRD::MeshStorage::NativeSurfaceHold &p_source, NativePipelineValuePlan &r_plan, bool p_recipe_static_set1) {
+        const RendererRD::MeshStorage::NativeSurfaceHold &p_source, NativePipelineValuePlan &r_plan, bool p_recipe_static_set1, bool p_instance64) {
 	auto *rd = RD::get_singleton();
 	if (!rd || !rd->native_immutable_is_render_thread()) {
 		return ERR_UNAUTHORIZED;
@@ -636,7 +645,7 @@ Error SceneShaderForwardClustered::ShaderData::get_external_pipeline_value_plan(
 		return ERR_UNAVAILABLE;
 	}
 	PipelineKey key = {};
-	const Error keyed = get_external_pipeline_key(request, p_primitive, p_instance192, p_indexed144, uses_alpha_pass(), key);
+	const Error keyed = get_external_pipeline_key(request, p_primitive, p_instance192, p_indexed144, uses_alpha_pass(), key, p_instance64);
 	if (keyed != OK) {
 		return keyed;
 	}
@@ -693,6 +702,7 @@ RID SceneShaderForwardClustered::ShaderData::create_native_pipeline_checked(Pipe
 			p_observed.key.wireframe != p_pipeline_key.wireframe ||
 			p_observed.key.ubershader != p_pipeline_key.ubershader ||
 			p_observed.key.instance192 != p_pipeline_key.instance192 ||
+			p_observed.key.instance64 != p_pipeline_key.instance64 ||
 			p_observed.key.indexed144 != p_pipeline_key.indexed144 ||
 			p_observed.key.shader_specialization.packed_0 != p_pipeline_key.shader_specialization.packed_0 ||
 			p_observed.key.shader_specialization.packed_1 != p_pipeline_key.shader_specialization.packed_1 ||

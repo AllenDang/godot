@@ -247,7 +247,11 @@ Error Registry::output_metadata_selection_read(GDExtensionProductionAttachmentRe
 
 Error Registry::output_selection_facts_v2(GDExtensionProductionAttachmentRefV1 attachment,
 		GDExtensionOutputMetadataSelectionRefV2 ref, const GDExtensionOutputSelectionFactsInputV2 &input, GDExtensionOutputSelectionFactsV2 &out) {
-	if (!abi2(input) || input.reserved || input.profile < 1 || input.profile > 2 || (input.requested_pass_mask & ~uint32_t(0x1f))) { return ERR_INVALID_PARAMETER; }
+	if (!abi2(input) || input.reserved ||
+			(input.profile != uint32_t(RendererRD::ExternalOutputConfig::INSTANCE_192) &&
+					input.profile != uint32_t(RendererRD::ExternalOutputConfig::INDEXED_144) &&
+					input.profile != uint32_t(RendererRD::ExternalOutputConfig::INSTANCE_64)) ||
+			(input.requested_pass_mask & ~uint32_t(0x1f))) { return ERR_INVALID_PARAMETER; }
 	// There is no original generated Ribbon geometry-envelope owner in this
 	// transport. Never relabel source bounds or an unrelated mesh as that proof.
 	if (input.profile == 2) { return ERR_UNAVAILABLE; }
@@ -405,7 +409,7 @@ Error Registry::output_create_v4(ProductionPhysicalContextRef context, GDExtensi
 		uint32_t surfaces = 0;
 		GDExtensionOutputCreateResultV1 decoded{};
 		if (!RendererRD::ParticlesStorage::_external_decode_create(input.create.config, config, surfaces, decoded)) { return Error(decoded.status.error); }
-		if (config.profile != RendererRD::ExternalOutputConfig::INSTANCE_192 &&
+		if (!RendererRD::ExternalOutputConfig::is_instance_profile(config.profile) &&
 				config.profile != RendererRD::ExternalOutputConfig::INDEXED_144) { return ERR_INVALID_PARAMETER; }
 		const Error matched = output_metadata_selection_matches(attachment, input.selection, config);
 		if (matched != OK) { return matched; }

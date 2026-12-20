@@ -1590,6 +1590,65 @@ Error ParticlesCollisionSceneRD::ensure_standalone_normal_copy_pipeline(Renderin
 	return standalone_copy.normal_pipeline.is_valid() ? OK : ERR_CANT_CREATE;
 }
 
+Error ParticlesCollisionSceneRD::warm_standalone_copy_pipelines() {
+	RenderingDevice *live_rd = nullptr;
+	{
+		MutexLock lock(snapshot_mutex);
+		if (!device || GDExtensionDeviceExit::scene_opaque32_is_zero(device_capability)) {
+			return ERR_UNAVAILABLE;
+		}
+		if (!is_on_device_owner_thread(device, live_device_guard.ptr())) {
+			return ERR_UNAUTHORIZED;
+		}
+		if (standalone_copy.pipeline.is_valid() && standalone_copy.shader.is_valid() &&
+				standalone_copy.normal_pipeline.is_valid() && standalone_copy.normal_shader.is_valid() &&
+				standalone_copy.sampler.is_valid()) {
+			return OK;
+		}
+		live_rd = device;
+	}
+
+	uint32_t depth_usage = RD::TEXTURE_USAGE_SAMPLING_BIT |
+			RD::TEXTURE_USAGE_COLOR_ATTACHMENT_BIT |
+			RD::TEXTURE_USAGE_STORAGE_BIT |
+			RD::TEXTURE_USAGE_CAN_COPY_FROM_BIT |
+			RD::TEXTURE_USAGE_CAN_COPY_TO_BIT;
+	if (!live_rd->texture_is_format_supported_for_usage(RD::DATA_FORMAT_R32_SFLOAT, depth_usage)) {
+		depth_usage &= ~uint32_t(RD::TEXTURE_USAGE_STORAGE_BIT);
+	}
+	Vector<RD::AttachmentFormat> depth_attachments;
+	RD::AttachmentFormat depth_af;
+	depth_af.format = RD::DATA_FORMAT_R32_SFLOAT;
+	depth_af.samples = RD::TEXTURE_SAMPLES_1;
+	depth_af.usage_flags = depth_usage;
+	depth_attachments.push_back(depth_af);
+	const RD::FramebufferFormatID depth_fb_format = live_rd->framebuffer_format_create(depth_attachments);
+
+	Vector<RD::AttachmentFormat> normal_attachments;
+	RD::AttachmentFormat normal_af;
+	normal_af.format = RD::DATA_FORMAT_R8G8B8A8_UNORM;
+	normal_af.samples = RD::TEXTURE_SAMPLES_1;
+	normal_af.usage_flags = RD::TEXTURE_USAGE_SAMPLING_BIT |
+			RD::TEXTURE_USAGE_COLOR_ATTACHMENT_BIT |
+			RD::TEXTURE_USAGE_CAN_COPY_FROM_BIT |
+			RD::TEXTURE_USAGE_CAN_COPY_TO_BIT;
+	normal_attachments.push_back(normal_af);
+	const RD::FramebufferFormatID normal_fb_format = live_rd->framebuffer_format_create(normal_attachments);
+
+	Error err = OK;
+	MutexLock lock(snapshot_mutex);
+	if (depth_fb_format != RD::INVALID_FORMAT_ID) {
+		err = ensure_standalone_nearest_copy_pipeline(live_rd, depth_fb_format);
+	}
+	if (normal_fb_format != RD::INVALID_FORMAT_ID) {
+		const Error normal_err = ensure_standalone_normal_copy_pipeline(live_rd, normal_fb_format);
+		if (err == OK) {
+			err = normal_err;
+		}
+	}
+	return err;
+}
+
 Error ParticlesCollisionSceneRD::capture_viewport_depth_snapshot(
 		RID p_viewport,
 		RID p_src_depth_texture,

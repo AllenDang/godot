@@ -443,6 +443,7 @@ public:
 			uint32_t p_view_count = 1u,
 			bool p_is_reflection_probe = false,
 			RID p_src_normal_texture = RID());
+	Error warm_standalone_copy_pipelines();
 
 	void invalidate_viewport_depth_snapshot(RID p_viewport, bool p_preserve_armed_request = false);
 	void invalidate_render_target_depth_snapshot(RID p_render_target, bool p_preserve_armed_request = false);
