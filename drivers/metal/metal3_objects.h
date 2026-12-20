@@ -554,6 +554,8 @@ public:
 		uint32_t last_push_binding = UINT32_MAX;
 		uint32_t last_push_len = 0;
 		uint8_t last_push_data[MAX_PUSH_CONSTANT_SIZE] = {};
+		bool current_pipeline_writes_texture = false;
+		bool wrote_texture_since_barrier = false;
 
 		_FORCE_INLINE_ void reset();
 		void end_encoding();

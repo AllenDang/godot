@@ -147,6 +147,7 @@ protected:
 	static constexpr uint32_t ARCHIVE_WARMUP_MAX_PIPELINES = 512;
 	static constexpr uint32_t ARCHIVE_WARMUP_MAX_COMPUTE_PIPELINES = 64;
 	static constexpr uint64_t ARCHIVE_MAX_BYTES_DEFAULT = 64ull * 1024ull * 1024ull;
+	static constexpr uint64_t ARCHIVE_MAX_BYTES_4GB_IOS = 16ull * 1024ull * 1024ull;
 	static constexpr uint64_t ARCHIVE_MAX_DISK_BYTES = ARCHIVE_MAX_BYTES_DEFAULT;
 	static constexpr uint32_t ARCHIVE_MAX_ENTRIES = 4096;
 	static constexpr uint32_t COMPUTE_ARCHIVE_MAX_PIPELINES = 4096;
@@ -357,7 +358,9 @@ protected:
 	};
 
 	static constexpr uint32_t MAX_RENDER_PSO_CACHE_ENTRIES = 512;
+	static constexpr uint32_t MAX_RENDER_PSO_CACHE_ENTRIES_4GB_IOS = 256;
 	static constexpr uint32_t MAX_COMPUTE_PSO_CACHE_ENTRIES = 2048;
+	static constexpr uint32_t MAX_COMPUTE_PSO_CACHE_ENTRIES_4GB_IOS = 512;
 	mutable Mutex pipeline_state_cache_mutex;
 	uint64_t render_pso_cache_lru_clock = 0;
 	uint64_t compute_pso_cache_lru_clock = 0;
@@ -558,6 +561,21 @@ protected:
 	}
 	_FORCE_INLINE_ uint32_t _max_prewarm_evicts_per_frame() const {
 		return tight_4gb_ios ? MAX_PREWARM_EVICTS_PER_FRAME_4GB_IOS : MAX_PREWARM_EVICTS_PER_FRAME;
+	}
+	_FORCE_INLINE_ uint32_t _max_render_pso_cache_entries() const {
+		return tight_4gb_ios ? MAX_RENDER_PSO_CACHE_ENTRIES_4GB_IOS : MAX_RENDER_PSO_CACHE_ENTRIES;
+	}
+	_FORCE_INLINE_ uint32_t _max_compute_pso_cache_entries() const {
+		return tight_4gb_ios ? MAX_COMPUTE_PSO_CACHE_ENTRIES_4GB_IOS : MAX_COMPUTE_PSO_CACHE_ENTRIES;
+	}
+	_FORCE_INLINE_ uint32_t _max_warm_lazy_libraries() const {
+		return tight_4gb_ios ? MAX_WARM_LAZY_LIBRARIES_4GB_IOS : MAX_WARM_LAZY_LIBRARIES;
+	}
+	_FORCE_INLINE_ uint32_t _max_warm_render_lazy_libraries(bool p_hold_for_archive) const {
+		if (tight_4gb_ios) {
+			return MAX_WARM_RENDER_LAZY_LIBRARIES_4GB_IOS;
+		}
+		return p_hold_for_archive ? MAX_WARM_RENDER_LAZY_LIBRARIES_ARCHIVE_HOLD : MAX_WARM_RENDER_LAZY_LIBRARIES;
 	}
 	HashMap<SHA256Digest, ShaderCacheEntry *> _shader_cache;
 	HashMap<SHA256Digest, std::shared_ptr<MDLibrary>> _prewarmed_libraries;
@@ -836,7 +854,7 @@ private:
 	void _serialize_compute_archive_to_path(MTL::BinaryArchive *p_archive, const String &p_cache_path, uint64_t p_idle_epoch = 0);
 	void _wait_archive_release_task();
 	void _wait_compute_archive_flush_task();
-	void _dispatch_pipeline_archive_release(NS::SharedPtr<MTL::BinaryArchive> p_archive, bool p_serialize, uint32_t p_archive_count = 0);
+	void _dispatch_pipeline_archive_release(NS::SharedPtr<MTL::BinaryArchive> p_archive, bool p_serialize, uint32_t p_archive_count = 0, bool p_is_release = false);
 	void _dispatch_compute_archive_release(NS::SharedPtr<MTL::BinaryArchive> p_archive, bool p_serialize);
 	void _release_pipeline_archive_if_capped();
 	void _release_compute_archive_if_capped();
@@ -844,6 +862,19 @@ private:
 	void _maybe_flush_compute_archive();
 	static void _release_archive_task_func(void *p_userdata);
 	static void _flush_compute_archive_task_func(void *p_userdata);
+#if defined(IOS_ENABLED)
+	friend struct AppleColdPsoReliefGuard;
+	static constexpr uint32_t IOS_COLD_PSO_RELIEF_IDLE_FRAMES = 12u;
+	std::atomic<bool> ios_compute_archive_relief_done{ false };
+	std::atomic<bool> ios_render_archive_relief_done{ false };
+	std::atomic<bool> ios_post_warmup_relief_done{ false };
+	std::atomic<uint32_t> ios_cold_pso_burst_count{ 0u };
+	std::atomic<uint32_t> ios_cold_pso_last_frame{ 0u };
+	std::atomic<uint32_t> ios_last_relief_cold_count{ 0u };
+	void _ios_record_cold_pso_compile();
+	void _ios_maybe_relief_after_archive_release(bool p_is_compute);
+	void _ios_maybe_relief_after_cold_pso_burst(uint32_t p_current_frame);
+#endif
 
 public:
 	virtual bool pipeline_cache_create(const Vector<uint8_t> &p_data) override final;
@@ -1025,8 +1056,11 @@ public:
 	static uint64_t get_total_compute_pso_cache_evictions() { return total_compute_pso_cache_evictions.load(std::memory_order_relaxed); }
 	static constexpr uint32_t LAZY_LIB_IDLE_FRAMES = 4u;
 	static constexpr uint32_t MAX_WARM_LAZY_LIBRARIES = 64u;
+	static constexpr uint32_t MAX_WARM_LAZY_LIBRARIES_4GB_IOS = 16u;
 	static constexpr uint32_t RENDER_LAZY_LIB_IDLE_FRAMES = 60u;
 	static constexpr uint32_t MAX_WARM_RENDER_LAZY_LIBRARIES = 64u;
+	static constexpr uint32_t MAX_WARM_RENDER_LAZY_LIBRARIES_ARCHIVE_HOLD = 128u;
+	static constexpr uint32_t MAX_WARM_RENDER_LAZY_LIBRARIES_4GB_IOS = 32u;
 	static uint64_t get_total_compute_libraries_released() { return total_compute_libraries_released.load(std::memory_order_relaxed); }
 	static uint64_t get_total_render_libraries_released() { return total_render_libraries_released.load(std::memory_order_relaxed); }
 	static uint64_t get_total_lazy_libraries_unloaded() { return total_lazy_libraries_unloaded.load(std::memory_order_relaxed); }

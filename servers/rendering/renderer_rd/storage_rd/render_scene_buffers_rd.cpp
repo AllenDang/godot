@@ -774,7 +774,17 @@ RID RenderSceneBuffersRD::get_depth_msaa_subsampled() {
 	tf.height = internal_size.y;
 	tf.array_layers = view_count;
 	tf.samples = msaa_to_samples(msaa_3d);
-	tf.usage_bits = get_depth_usage_bits(false, true, can_be_storage);
+#if defined(ANDROID_ENABLED)
+	if (!can_be_storage && RD::get_singleton()->has_feature(RD::SUPPORTS_FRAMEBUFFER_DEPTH_RESOLVE)) {
+		// Subsampled MSAA depth is only bound inside FB_CONFIG_RENDER_AND_POST_PASS
+		// (never sampled by MobileFog or resolve_depth_raster), so LAZILY_ALLOCATED
+		// TRANSIENT_BIT avoids physical DRAM backing while staying VUID-00963 clean.
+		tf.usage_bits = RD::TEXTURE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT | RD::TEXTURE_USAGE_TRANSIENT_BIT;
+	} else
+#endif
+	{
+		tf.usage_bits = get_depth_usage_bits(false, true, can_be_storage);
+	}
 	tf.is_discardable = true;
 	tf.is_subsampled = true;
 
@@ -785,7 +795,16 @@ RID RenderSceneBuffersRD::get_depth_msaa_subsampled() {
 
 void RenderSceneBuffersRD::ensure_upscaled() {
 	if (!has_upscaled_texture()) {
-		uint32_t usage_bits = RD::TEXTURE_USAGE_SAMPLING_BIT | RD::TEXTURE_USAGE_STORAGE_BIT | RD::TEXTURE_USAGE_COLOR_ATTACHMENT_BIT | RD::TEXTURE_USAGE_INPUT_ATTACHMENT_BIT;
+		// Only set STORAGE_BIT when Forward+ or a compute/MetalFX temporal upscaler writes
+		// RB_TEX_COLOR_UPSCALED via storage image; omitting STORAGE_BIT on ForwardMobile
+		// preserves Mali AFBC and Adreno UBWC lossless framebuffer compression.
+		const bool needs_storage = can_be_storage ||
+				scaling_3d_mode == RSE::VIEWPORT_SCALING_3D_MODE_FSR2 ||
+				scaling_3d_mode == RSE::VIEWPORT_SCALING_3D_MODE_METALFX_TEMPORAL;
+		uint32_t usage_bits = RD::TEXTURE_USAGE_SAMPLING_BIT | RD::TEXTURE_USAGE_COLOR_ATTACHMENT_BIT | RD::TEXTURE_USAGE_INPUT_ATTACHMENT_BIT;
+		if (needs_storage) {
+			usage_bits |= RD::TEXTURE_USAGE_STORAGE_BIT;
+		}
 		RD::DataFormat upscaled_fmt = get_base_data_format();
 		if (!RD::get_singleton()->texture_is_format_supported_for_usage(upscaled_fmt, usage_bits)) {
 			upscaled_fmt = RD::DATA_FORMAT_R16G16B16A16_SFLOAT;
@@ -983,6 +1002,11 @@ uint32_t RenderSceneBuffersRD::get_depth_usage_bits(bool p_resolve, bool p_msaa,
 
 	uint32_t usage_bits = RD::TEXTURE_USAGE_SAMPLING_BIT;
 	if (p_msaa) {
+		// Note: RB_TEX_DEPTH_MSAA intentionally keeps SAMPLING_BIT (omitting TRANSIENT_BIT)
+		// because MobileFog::composite() samples get_depth_msaa() via sampler2DMS (and
+		// CompositorEffects can query get_depth_texture(true)); VUID-VkImageCreateInfo-usage-00963
+		// forbids combining TRANSIENT_ATTACHMENT_BIT with SAMPLED_BIT. is_discardable=true on
+		// RB_TEX_DEPTH_MSAA already elides DRAM writeback via storeOp=DONT_CARE when unread.
 		usage_bits |= RD::TEXTURE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT | RD::TEXTURE_USAGE_CAN_COPY_FROM_BIT;
 	} else if (p_resolve) {
 		usage_bits |= RD::TEXTURE_USAGE_CAN_COPY_TO_BIT;

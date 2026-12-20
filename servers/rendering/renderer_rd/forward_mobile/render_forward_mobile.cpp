@@ -1341,10 +1341,28 @@ void RenderForwardMobile::_render_scene(RenderDataRD *p_render_data, const Color
 		if (can_use_half_res_alpha) {
 			const uint32_t alpha_count = render_list[RENDER_LIST_ALPHA].elements.size();
 			for (uint32_t ai = 0; ai < alpha_count; ++ai) {
-				if (_is_half_res_alpha_surface(render_list[RENDER_LIST_ALPHA].elements[ai])) {
-					has_half_res_external_alpha = true;
-					break;
+				const GeometryInstanceSurfaceDataCache *el = render_list[RENDER_LIST_ALPHA].elements[ai];
+				if (!_is_half_res_alpha_surface(el)) {
+					continue;
 				}
+				// Skip dormant external particle emitters so zero-live volumetric emitters do not
+				// needlessly force used_depth_texture and split the mobile TBDR render pass.
+				if (el->owner && el->owner->instance_count == 0 &&
+						el->external_surface.get_profile() != RendererRD::ExternalOutputConfig::INDEXED_144) {
+					continue;
+				}
+				if ((el->flags & GeometryInstanceSurfaceDataCache::FLAG_USES_DEPTH_TEXTURE) &&
+						ps && !el->external_surface.is_empty() && el->owner && el->owner->data &&
+						el->owner->data->base_type == RSE::INSTANCE_PARTICLES) {
+					bool ext_screen_tex = false;
+					bool ext_depth_tex = false;
+					ps->particles_external_query_owner_framebuffer_reads(el->owner->data->base, ext_screen_tex, ext_depth_tex);
+					if (!ext_depth_tex) {
+						continue;
+					}
+				}
+				has_half_res_external_alpha = true;
+				break;
 			}
 		}
 		if (has_half_res_external_alpha) {
@@ -1357,7 +1375,7 @@ void RenderForwardMobile::_render_scene(RenderDataRD *p_render_data, const Color
 			using_subpass_post_process = false;
 		}
 
-		if (use_msaa && (global_surface_data.depth_texture_used || scene_state.used_depth_texture)) {
+		if (use_msaa && (scene_state.used_depth_texture || warm_ext_depth_tex)) {
 			resolve_depth_buffer = true;
 		}
 
@@ -3692,8 +3710,12 @@ void RenderForwardMobile::_fill_render_list(RenderListType p_render_list, const 
 					bool uses_screen_tex = (surf->flags & GeometryInstanceSurfaceDataCache::FLAG_USES_SCREEN_TEXTURE) != 0;
 					bool uses_depth_tex = (surf->flags & GeometryInstanceSurfaceDataCache::FLAG_USES_DEPTH_TEXTURE) != 0;
 					// Do not force backbuffer screen/depth copies (which split the mobile TBDR
-					// render pass) for dormant external particle owners with zero live slots.
-					if (surf->external_surface_index != UINT32_MAX && !surf->external_surface.is_empty() &&
+					// render pass) for zero-instance non-INDEXED_144 draws or dormant external
+					// particle owners with zero live slots.
+					if (inst->instance_count == 0 && surf->external_surface.get_profile() != RendererRD::ExternalOutputConfig::INDEXED_144) {
+						uses_screen_tex = false;
+						uses_depth_tex = false;
+					} else if (surf->external_surface_index != UINT32_MAX && !surf->external_surface.is_empty() &&
 							inst->data && inst->data->base_type == RSE::INSTANCE_PARTICLES) {
 						if (RendererRD::ParticlesStorage *ps = RendererRD::ParticlesStorage::get_singleton()) {
 							bool ext_screen_tex = false;

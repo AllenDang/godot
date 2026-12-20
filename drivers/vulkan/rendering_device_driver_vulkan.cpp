@@ -648,8 +648,13 @@ Error RenderingDeviceDriverVulkan::_initialize_device_extensions() {
 	_register_requested_device_extension(VK_KHR_16BIT_STORAGE_EXTENSION_NAME, false);
 	_register_requested_device_extension(VK_KHR_IMAGE_FORMAT_LIST_EXTENSION_NAME, false);
 	_register_requested_device_extension(VK_KHR_MAINTENANCE_2_EXTENSION_NAME, false);
+	_register_requested_device_extension(VK_KHR_MAINTENANCE_4_EXTENSION_NAME, false);
 	_register_requested_device_extension(VK_EXT_PIPELINE_CREATION_CACHE_CONTROL_EXTENSION_NAME, false);
 	_register_requested_device_extension(VK_EXT_SUBGROUP_SIZE_CONTROL_EXTENSION_NAME, false);
+	if (context_driver->functions_get().GetPhysicalDeviceProperties2 != nullptr) {
+		// VK_EXT_memory_budget requires VK_KHR_get_physical_device_properties2 (VUID-vkCreateDevice-ppEnabledExtensionNames-01387).
+		_register_requested_device_extension(VK_EXT_MEMORY_BUDGET_EXTENSION_NAME, false);
+	}
 	_register_requested_device_extension(VK_EXT_ASTC_DECODE_MODE_EXTENSION_NAME, false);
 	_register_requested_device_extension(VK_KHR_BUFFER_DEVICE_ADDRESS_EXTENSION_NAME, false);
 	_register_requested_device_extension(VK_KHR_VULKAN_MEMORY_MODEL_EXTENSION_NAME, false);
@@ -836,6 +841,21 @@ void RenderingDeviceDriverVulkan::_check_driver_workarounds(const VkPhysicalDevi
 			}
 		}
 		driver_workarounds.max_barriers_per_command_buffer = max_barriers;
+
+		uint32_t max_dispatches = 128u;
+		if (const char *env = getenv("ANGE_VFX_ADRENO_MAX_DISPATCHES")) {
+			const int parsed = atoi(env);
+			if (parsed >= 0) {
+				max_dispatches = uint32_t(parsed);
+			}
+		}
+		driver_workarounds.max_dispatches_per_command_buffer = max_dispatches;
+
+		bool split_comp_gfx = true;
+		if (const char *env = getenv("ANGE_VFX_ADRENO_SPLIT_COMP_GFX")) {
+			split_comp_gfx = (atoi(env) != 0);
+		}
+		driver_workarounds.split_compute_before_graphics = split_comp_gfx;
 	}
 }
 
@@ -1005,6 +1025,8 @@ Error RenderingDeviceDriverVulkan::_check_device_capabilities() {
 		VkPhysicalDevice16BitStorageFeaturesKHR storage_feature = {};
 		VkPhysicalDeviceMultiviewFeatures multiview_features = {};
 		VkPhysicalDevicePipelineCreationCacheControlFeatures pipeline_cache_control_features = {};
+		VkPhysicalDeviceSubgroupSizeControlFeatures subgroup_size_control_features = {};
+		VkPhysicalDeviceMaintenance4Features maintenance_4_features = {};
 		VkPhysicalDeviceVulkanMemoryModelFeatures memory_model_features = {};
 		VkPhysicalDeviceAccelerationStructureFeaturesKHR acceleration_structure_features = {};
 		VkPhysicalDeviceRayTracingPipelineFeaturesKHR raytracing_pipeline_features = {};
@@ -1068,6 +1090,21 @@ Error RenderingDeviceDriverVulkan::_check_device_capabilities() {
 			pipeline_cache_control_features.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PIPELINE_CREATION_CACHE_CONTROL_FEATURES;
 			pipeline_cache_control_features.pNext = next_features;
 			next_features = &pipeline_cache_control_features;
+		}
+
+		// Godot creates VkInstance with app_info.apiVersion <= VK_API_VERSION_1_2, so query
+		// standalone extension feature structs (never VkPhysicalDeviceVulkan13Features) to
+		// satisfy VUID-VkPhysicalDeviceFeatures2-pNext-pNext and VUID-06532 on all drivers.
+		if (enabled_device_extension_names.has(VK_EXT_SUBGROUP_SIZE_CONTROL_EXTENSION_NAME)) {
+			subgroup_size_control_features.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBGROUP_SIZE_CONTROL_FEATURES;
+			subgroup_size_control_features.pNext = next_features;
+			next_features = &subgroup_size_control_features;
+		}
+
+		if (enabled_device_extension_names.has(VK_KHR_MAINTENANCE_4_EXTENSION_NAME)) {
+			maintenance_4_features.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MAINTENANCE_4_FEATURES;
+			maintenance_4_features.pNext = next_features;
+			next_features = &maintenance_4_features;
 		}
 
 		if (enabled_device_extension_names.has(VK_KHR_BUFFER_DEVICE_ADDRESS_EXTENSION_NAME)) {
@@ -1170,6 +1207,15 @@ Error RenderingDeviceDriverVulkan::_check_device_capabilities() {
 			pipeline_cache_control_support = pipeline_cache_control_features.pipelineCreationCacheControl;
 		}
 
+		if (enabled_device_extension_names.has(VK_EXT_SUBGROUP_SIZE_CONTROL_EXTENSION_NAME)) {
+			subgroup_capabilities.size_control_is_supported = subgroup_size_control_features.subgroupSizeControl;
+			subgroup_capabilities.compute_full_subgroups_is_supported = subgroup_size_control_features.computeFullSubgroups;
+		}
+
+		if (enabled_device_extension_names.has(VK_KHR_MAINTENANCE_4_EXTENSION_NAME)) {
+			maintenance_4_support = maintenance_4_features.maintenance4;
+		}
+
 		if (enabled_device_extension_names.has(VK_EXT_DEVICE_FAULT_EXTENSION_NAME)) {
 			device_fault_support = true;
 		}
@@ -1207,7 +1253,6 @@ Error RenderingDeviceDriverVulkan::_check_device_capabilities() {
 			subgroup_properties.pNext = next_properties;
 			next_properties = &subgroup_properties;
 
-			subgroup_capabilities.size_control_is_supported = enabled_device_extension_names.has(VK_EXT_SUBGROUP_SIZE_CONTROL_EXTENSION_NAME);
 			if (subgroup_capabilities.size_control_is_supported) {
 				subgroup_size_control_properties.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBGROUP_SIZE_CONTROL_PROPERTIES;
 				subgroup_size_control_properties.pNext = next_properties;
@@ -1492,6 +1537,23 @@ Error RenderingDeviceDriverVulkan::_initialize_device(const LocalVector<VkDevice
 		create_info_next = &pipeline_cache_control_features;
 	}
 
+	VkPhysicalDeviceSubgroupSizeControlFeatures subgroup_size_control_features = {};
+	if (subgroup_capabilities.size_control_is_supported || subgroup_capabilities.compute_full_subgroups_is_supported) {
+		subgroup_size_control_features.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBGROUP_SIZE_CONTROL_FEATURES;
+		subgroup_size_control_features.pNext = create_info_next;
+		subgroup_size_control_features.subgroupSizeControl = subgroup_capabilities.size_control_is_supported;
+		subgroup_size_control_features.computeFullSubgroups = subgroup_capabilities.compute_full_subgroups_is_supported;
+		create_info_next = &subgroup_size_control_features;
+	}
+
+	VkPhysicalDeviceMaintenance4Features maintenance_4_features = {};
+	if (maintenance_4_support) {
+		maintenance_4_features.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MAINTENANCE_4_FEATURES;
+		maintenance_4_features.pNext = create_info_next;
+		maintenance_4_features.maintenance4 = VK_TRUE;
+		create_info_next = &maintenance_4_features;
+	}
+
 	VkPhysicalDeviceFaultFeaturesEXT device_fault_features = {};
 	if (device_fault_support) {
 		device_fault_features.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FAULT_FEATURES_EXT;
@@ -1659,6 +1721,12 @@ Error RenderingDeviceDriverVulkan::_initialize_allocator() {
 	}
 	if (buffer_device_address_support) {
 		allocator_info.flags |= VMA_ALLOCATOR_CREATE_BUFFER_DEVICE_ADDRESS_BIT;
+	}
+	if (enabled_device_extension_names.has(VK_EXT_MEMORY_BUDGET_EXTENSION_NAME)) {
+		allocator_info.flags |= VMA_ALLOCATOR_CREATE_EXT_MEMORY_BUDGET_BIT;
+	}
+	if (maintenance_4_support) {
+		allocator_info.flags |= VMA_ALLOCATOR_CREATE_KHR_MAINTENANCE4_BIT;
 	}
 #ifdef ANDROID_ENABLED
 	// Mobile UMA platforms share system RAM between CPU and GPU; VMA's desktop

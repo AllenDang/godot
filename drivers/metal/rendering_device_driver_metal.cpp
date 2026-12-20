@@ -71,6 +71,9 @@
 extern char **environ;
 #endif
 #endif
+#if defined(IOS_ENABLED)
+#include <malloc/malloc.h>
+#endif
 
 Mutex RenderingDeviceDriverMetal::archive_disk_flush_mutex;
 thread_local LocalVector<RenderingDeviceDriverMetal::CompletionRecord *> *RenderingDeviceDriverMetal::active_completion_records = nullptr;
@@ -1968,7 +1971,7 @@ Error RenderingDeviceDriverMetal::shader_prewarm_container_async(const Ref<Rende
 						if (pso_err == nullptr && state) {
 							MutexLock lock(pipeline_state_cache_mutex);
 							const bool inserted_new = !compute_pso_cache.has(cache_key);
-							if (inserted_new && compute_pso_cache.size() >= MAX_COMPUTE_PSO_CACHE_ENTRIES) {
+							if (inserted_new && compute_pso_cache.size() >= _max_compute_pso_cache_entries()) {
 								const ComputePipelineCacheKey *lru_key = nullptr;
 								uint64_t lru_tick = UINT64_MAX;
 								for (const KeyValue<ComputePipelineCacheKey, ComputePipelineCacheEntry> &kv : compute_pso_cache) {
@@ -2423,10 +2426,12 @@ RDD::ShaderID RenderingDeviceDriverMetal::shader_create_from_container(const Ref
 		rs->frag_is_position_invariant = frag_is_position_invariant;
 		rs->frag_disable_fast_math = frag_disable_fast_math;
 		rs->msl_version = mtl_reflection_data.msl_version;
-		rs->frag_compressed_code = frag_compressed_code;
-		rs->frag_code_compression_flags = frag_code_compression_flags;
-		rs->frag_code_decompressed_size = frag_code_decompressed_size;
-		rs->frag_source_size = frag_source_size;
+		if (rs->has_msl_fragment_color_output || mtl_reflection_data.uses_framebuffer_fetch()) {
+			rs->frag_compressed_code = frag_compressed_code;
+			rs->frag_code_compression_flags = frag_code_compression_flags;
+			rs->frag_code_decompressed_size = frag_code_decompressed_size;
+			rs->frag_source_size = frag_source_size;
+		}
 		shader = rs;
 	}
 
@@ -2511,14 +2516,26 @@ void RenderingDeviceDriverMetal::shader_destroy_modules(ShaderID p_shader) {
 	} else if (MDRenderShader *rs = dynamic_cast<MDRenderShader *>(shader); rs != nullptr) {
 		std::shared_ptr<MDLibrary> dropped_vert;
 		std::shared_ptr<MDLibrary> dropped_frag;
+		LocalVector<std::shared_ptr<MDLibrary>> dropped_remapped_libs;
+		LocalVector<MDRenderShader::RemappedFragCacheItem> dropped_remapped_cache;
 		{
 			MutexLock lock(pipeline_state_cache_mutex);
 			dropped_vert = std::move(rs->vert);
 			dropped_frag = std::move(rs->frag);
 			rs->modules_destroyed = true;
 		}
+		{
+			MutexLock shader_lock(rs->remapped_frag_mutex);
+			rs->frag_compressed_code.clear();
+			rs->frag_code_decompressed_size = 0;
+			rs->frag_source_size = 0;
+			dropped_remapped_libs = std::move(rs->remapped_frag_libs);
+			dropped_remapped_cache = std::move(rs->remapped_frag_slot_cache);
+		}
 		dropped_vert.reset();
 		dropped_frag.reset();
+		dropped_remapped_cache.clear();
+		dropped_remapped_libs.clear();
 	}
 }
 
@@ -3430,18 +3447,90 @@ struct MetalArchiveReleaseJob {
 	uint32_t archive_count = 0;
 	uint64_t compute_idle_epoch = 0;
 	bool serialize = false;
+	bool release_archive = false;
 };
 
 #ifdef __APPLE__
 // V53-R21: Keep Metal compiler temporaries draining through the local
 // NS::AutoreleasePool without firing mid-startup malloc_zone_pressure_relief
 // (which creates a -590 MB MADV_FREE_REUSABLE sawtooth across post_startup).
+// On iOS, record cold PSO completions so begin_segment() can issue a single
+// debounced post-warmup relief once the initial compilation burst settles.
 struct AppleColdPsoReliefGuard {
+#if defined(IOS_ENABLED)
+	RenderingDeviceDriverMetal *driver = nullptr;
+#endif
 	bool compiled_cold = false;
+	explicit AppleColdPsoReliefGuard(RenderingDeviceDriverMetal *p_driver) {
+#if defined(IOS_ENABLED)
+		driver = p_driver;
+#else
+		(void)p_driver;
+#endif
+	}
 	~AppleColdPsoReliefGuard() {
+#if defined(IOS_ENABLED)
+		if (compiled_cold && driver != nullptr) {
+			driver->_ios_record_cold_pso_compile();
+		}
+#else
 		(void)compiled_cold;
+#endif
 	}
 };
+#endif
+
+#if defined(IOS_ENABLED)
+void RenderingDeviceDriverMetal::_ios_record_cold_pso_compile() {
+	ios_cold_pso_burst_count.fetch_add(1u, std::memory_order_relaxed);
+	ios_cold_pso_last_frame.store(last_segment_frame.load(std::memory_order_relaxed), std::memory_order_release);
+}
+
+void RenderingDeviceDriverMetal::_ios_maybe_relief_after_archive_release(bool p_is_compute) {
+	if (archive_tearing_down.load(std::memory_order_acquire)) {
+		return;
+	}
+	std::atomic<bool> &flag = p_is_compute ? ios_compute_archive_relief_done : ios_render_archive_relief_done;
+	if (!flag.exchange(true, std::memory_order_acq_rel)) {
+		const uint32_t burst_count = ios_cold_pso_burst_count.load(std::memory_order_acquire);
+		malloc_zone_pressure_relief(nullptr, 0);
+		ios_last_relief_cold_count.store(burst_count, std::memory_order_release);
+	}
+}
+
+void RenderingDeviceDriverMetal::_ios_maybe_relief_after_cold_pso_burst(uint32_t p_current_frame) {
+	if (archive_tearing_down.load(std::memory_order_acquire) ||
+			ios_post_warmup_relief_done.load(std::memory_order_acquire)) {
+		return;
+	}
+	const uint32_t burst_count = ios_cold_pso_burst_count.load(std::memory_order_acquire);
+	if (burst_count == 0u) {
+		return;
+	}
+	// While warmup archives are active or their background release task is still
+	// pending, defer so archive release can reclaim both archive and compiler pages.
+	if (pipeline_cache_mode == PipelineCacheMode::RELEASE_AFTER_WARMUP &&
+			(archive_active.load(std::memory_order_acquire) ||
+					compute_archive_active.load(std::memory_order_acquire) ||
+					(archive_released_after_warmup.load(std::memory_order_acquire) &&
+							!ios_render_archive_relief_done.load(std::memory_order_acquire)) ||
+					(compute_archive_released_after_warmup.load(std::memory_order_acquire) &&
+							!ios_compute_archive_relief_done.load(std::memory_order_acquire)))) {
+		return;
+	}
+	const uint32_t last_frame = ios_cold_pso_last_frame.load(std::memory_order_acquire);
+	if (p_current_frame < ARCHIVE_WARMUP_MIN_FRAMES ||
+			p_current_frame < last_frame ||
+			(p_current_frame - last_frame) < IOS_COLD_PSO_RELIEF_IDLE_FRAMES) {
+		return;
+	}
+	if (!ios_post_warmup_relief_done.exchange(true, std::memory_order_acq_rel)) {
+		if (burst_count > ios_last_relief_cold_count.load(std::memory_order_acquire)) {
+			malloc_zone_pressure_relief(nullptr, 0);
+			ios_last_relief_cold_count.store(burst_count, std::memory_order_release);
+		}
+	}
+}
 #endif
 
 namespace {
@@ -4630,16 +4719,25 @@ void RenderingDeviceDriverMetal::_serialize_compute_archive_to_path(MTL::BinaryA
 
 void RenderingDeviceDriverMetal::_flush_compute_archive_task_func(void *p_userdata) {
 	MetalArchiveReleaseJob *job = static_cast<MetalArchiveReleaseJob *>(p_userdata);
-	const bool did_serialize = job->serialize && !job->driver->archive_tearing_down.load(std::memory_order_acquire);
+	RenderingDeviceDriverMetal *driver = job->driver;
+	const bool did_serialize = job->serialize && !driver->archive_tearing_down.load(std::memory_order_acquire);
+	const bool did_release = job->release_archive;
 	{
 		NS::SharedPtr<NS::AutoreleasePool> pool = NS::TransferPtr(NS::AutoreleasePool::alloc()->init());
 		if (job->archive) {
 			if (did_serialize) {
-				job->driver->_serialize_compute_archive_to_path(job->archive.get(), job->cache_path, job->compute_idle_epoch);
+				driver->_serialize_compute_archive_to_path(job->archive.get(), job->cache_path, job->compute_idle_epoch);
 			}
 			job->archive.reset();
 		}
 	}
+#if defined(IOS_ENABLED)
+	if (did_release) {
+		driver->_ios_maybe_relief_after_archive_release(true);
+	}
+#else
+	(void)did_release;
+#endif
 	memdelete(job);
 }
 
@@ -4691,6 +4789,7 @@ void RenderingDeviceDriverMetal::_dispatch_compute_archive_release(NS::SharedPtr
 			job->cache_path = cache_path;
 			// Never launch overlapping compute archive disk serializations or block the render/main thread mid-run.
 			job->serialize = want_serialize && !has_active_flush;
+			job->release_archive = true;
 			pending_compute_archive_flush_tasks.push_back(
 					wtp->add_native_task(&_flush_compute_archive_task_func, job, false, "MetalComputeArchiveRelease"));
 			return;
@@ -4703,6 +4802,9 @@ void RenderingDeviceDriverMetal::_dispatch_compute_archive_release(NS::SharedPtr
 		NS::SharedPtr<NS::AutoreleasePool> pool = NS::TransferPtr(NS::AutoreleasePool::alloc()->init());
 		p_archive.reset();
 	}
+#if defined(IOS_ENABLED)
+	_ios_maybe_relief_after_archive_release(true);
+#endif
 }
 
 void RenderingDeviceDriverMetal::_release_compute_archive_if_capped() {
@@ -4901,7 +5003,6 @@ void RenderingDeviceDriverMetal::_maybe_flush_compute_archive() {
 			return;
 		}
 		print_verbose("Metal: releasing compute binary pipeline archive after warmup to reclaim host memory.");
-		_dispatch_compute_archive_release(std::move(to_release), need_serialize);
 		{
 			NS::SharedPtr<MTL::BinaryArchive> drop_layers[MAX_READONLY_ARCHIVE_LAYERS];
 			bool any_drop = false;
@@ -4922,6 +5023,7 @@ void RenderingDeviceDriverMetal::_maybe_flush_compute_archive() {
 				}
 			}
 		}
+		_dispatch_compute_archive_release(std::move(to_release), need_serialize);
 		return;
 	}
 	NS::SharedPtr<MTL::BinaryArchive> to_flush;
@@ -4990,6 +5092,7 @@ void RenderingDeviceDriverMetal::_release_archive_task_func(void *p_userdata) {
 	MetalArchiveReleaseJob *job = static_cast<MetalArchiveReleaseJob *>(p_userdata);
 	RenderingDeviceDriverMetal *driver = job->driver;
 	const bool did_serialize = job->serialize && !driver->archive_tearing_down.load(std::memory_order_acquire);
+	const bool did_release = job->release_archive;
 	{
 		NS::SharedPtr<NS::AutoreleasePool> pool = NS::TransferPtr(NS::AutoreleasePool::alloc()->init());
 		if (job->archive) {
@@ -5006,6 +5109,13 @@ void RenderingDeviceDriverMetal::_release_archive_task_func(void *p_userdata) {
 			job->archive.reset();
 		}
 	}
+#if defined(IOS_ENABLED)
+	if (did_release) {
+		driver->_ios_maybe_relief_after_archive_release(false);
+	}
+#else
+	(void)did_release;
+#endif
 	if (job->serialize) {
 		driver->archive_pending_flushes.fetch_sub(1u, std::memory_order_release);
 	}
@@ -5024,7 +5134,7 @@ void RenderingDeviceDriverMetal::_wait_archive_release_task() {
 	pending_archive_release_tasks.clear();
 }
 
-void RenderingDeviceDriverMetal::_dispatch_pipeline_archive_release(NS::SharedPtr<MTL::BinaryArchive> p_archive, bool p_serialize, uint32_t p_archive_count) {
+void RenderingDeviceDriverMetal::_dispatch_pipeline_archive_release(NS::SharedPtr<MTL::BinaryArchive> p_archive, bool p_serialize, uint32_t p_archive_count, bool p_is_release) {
 	if (!p_archive) {
 		return;
 	}
@@ -5060,6 +5170,7 @@ void RenderingDeviceDriverMetal::_dispatch_pipeline_archive_release(NS::SharedPt
 			job->cache_path = cache_path;
 			job->archive_count = p_archive_count;
 			job->serialize = want_serialize && !has_active_release;
+			job->release_archive = p_is_release;
 			if (job->serialize) {
 				archive_pending_flushes.fetch_add(1u, std::memory_order_acq_rel);
 			}
@@ -5076,6 +5187,11 @@ void RenderingDeviceDriverMetal::_dispatch_pipeline_archive_release(NS::SharedPt
 		_clear_recorded_render_archive_entries_for(p_archive.get());
 		p_archive.reset();
 	}
+#if defined(IOS_ENABLED)
+	if (p_is_release) {
+		_ios_maybe_relief_after_archive_release(false);
+	}
+#endif
 }
 
 void RenderingDeviceDriverMetal::_release_pipeline_archive_if_capped() {
@@ -5113,7 +5229,7 @@ void RenderingDeviceDriverMetal::_release_pipeline_archive_if_capped() {
 		_clear_recorded_render_archive_entries_for(to_release.get());
 	}
 	print_verbose("Metal: releasing binary pipeline archive immediately upon hitting warmup cap.");
-	_dispatch_pipeline_archive_release(std::move(to_release), need_serialize, current_archive_count);
+	_dispatch_pipeline_archive_release(std::move(to_release), need_serialize, current_archive_count, true);
 }
 
 void RenderingDeviceDriverMetal::_maybe_release_pipeline_archive(uint32_t p_frames_drawn) {
@@ -5162,7 +5278,7 @@ void RenderingDeviceDriverMetal::_maybe_release_pipeline_archive(uint32_t p_fram
 			archive_idle_frames = 0;
 		}
 		if (to_flush) {
-			_dispatch_pipeline_archive_release(std::move(to_flush), true, current_archive_count);
+			_dispatch_pipeline_archive_release(std::move(to_flush), true, current_archive_count, false);
 		}
 		return;
 	}
@@ -5219,7 +5335,6 @@ void RenderingDeviceDriverMetal::_maybe_release_pipeline_archive(uint32_t p_fram
 	}
 
 	print_verbose("Metal: releasing binary pipeline archive after warmup to reclaim host memory.");
-	_dispatch_pipeline_archive_release(std::move(to_release), need_serialize, current_archive_count);
 	{
 		NS::SharedPtr<MTL::BinaryArchive> drop_layers[MAX_READONLY_ARCHIVE_LAYERS];
 		bool any_drop = false;
@@ -5240,6 +5355,7 @@ void RenderingDeviceDriverMetal::_maybe_release_pipeline_archive(uint32_t p_fram
 			}
 		}
 	}
+	_dispatch_pipeline_archive_release(std::move(to_release), need_serialize, current_archive_count, true);
 }
 
 bool RenderingDeviceDriverMetal::pipeline_cache_create(const Vector<uint8_t> &p_data) {
@@ -5257,6 +5373,10 @@ bool RenderingDeviceDriverMetal::pipeline_cache_create(const Vector<uint8_t> &p_
 	compute_archive_disk_write_disabled.store(false, std::memory_order_release);
 	compute_archive_released_after_warmup.store(false, std::memory_order_release);
 	compute_archive_serialize_failure_warned.store(false, std::memory_order_release);
+#if defined(IOS_ENABLED)
+	ios_compute_archive_relief_done.store(false, std::memory_order_release);
+	ios_render_archive_relief_done.store(false, std::memory_order_release);
+#endif
 
 	NS::SharedPtr<NS::AutoreleasePool> pool = NS::TransferPtr(NS::AutoreleasePool::alloc()->init());
 	String cache_path = _pipeline_get_cache_path();
@@ -5785,8 +5905,8 @@ void RenderingDeviceDriverMetal::_track_warm_lazy_library(const std::shared_ptr<
 				(archive_dirty_flag.load(std::memory_order_acquire) ||
 						archive_pending_flushes.load(std::memory_order_acquire) > 0u);
 		const uint32_t max_warm = p_is_render
-				? (hold_render_for_archive ? 128u : MAX_WARM_RENDER_LAZY_LIBRARIES)
-				: MAX_WARM_LAZY_LIBRARIES;
+				? _max_warm_render_lazy_libraries(hold_render_for_archive)
+				: _max_warm_lazy_libraries();
 		temp_refs.reserve(queue.size());
 		uint32_t write_idx = 0;
 		for (uint32_t i = 0; i < queue.size(); ++i) {
@@ -5996,6 +6116,9 @@ void RenderingDeviceDriverMetal::_tick_local_idle_maintenance() {
 	_maybe_release_pipeline_archive(tick_frame);
 	_maybe_flush_compute_archive();
 	(void)_sweep_warm_lazy_libraries(tick_frame, false);
+#if defined(IOS_ENABLED)
+	_ios_maybe_relief_after_cold_pso_burst(tick_frame);
+#endif
 	if (allocator != nullptr) {
 		allocator->trim_idle();
 	}
@@ -6214,30 +6337,41 @@ std::shared_ptr<MDLibrary> RenderingDeviceDriverMetal::_get_or_create_remapped_f
 		}
 	}
 
-	if (p_shader->frag_source_size == 0 || p_shader->frag_compressed_code.is_empty()) {
+	PackedByteArray local_frag_code;
+	uint32_t local_frag_compression_flags = 0;
+	uint32_t local_frag_decompressed_size = 0;
+	uint32_t local_frag_source_size = 0;
+	{
+		MutexLock shader_lock(p_shader->remapped_frag_mutex);
+		local_frag_code = p_shader->frag_compressed_code;
+		local_frag_compression_flags = p_shader->frag_code_compression_flags;
+		local_frag_decompressed_size = p_shader->frag_code_decompressed_size;
+		local_frag_source_size = p_shader->frag_source_size;
+	}
+	if (local_frag_source_size == 0 || local_frag_code.is_empty()) {
 		return p_shader->frag;
 	}
 
 	Vector<uint8_t> decompressed_code;
 	const uint8_t *src_bytes = nullptr;
-	if (p_shader->frag_code_decompressed_size > 0) {
-		decompressed_code.resize(p_shader->frag_code_decompressed_size);
+	if (local_frag_decompressed_size > 0) {
+		decompressed_code.resize(local_frag_decompressed_size);
 		Ref<RenderingShaderContainer> container = shader_container_format->create_container();
-		if (!container->decompress_code(p_shader->frag_compressed_code.ptr(), p_shader->frag_compressed_code.size(), p_shader->frag_code_compression_flags, decompressed_code.ptrw(), decompressed_code.size())) {
+		if (!container->decompress_code(local_frag_code.ptr(), local_frag_code.size(), local_frag_compression_flags, decompressed_code.ptrw(), decompressed_code.size())) {
 			ERR_PRINT(vformat("Failed to decompress fragment shader '%s' for subpass slot remap.", String::utf8(p_shader->name.get_data())));
 			return p_shader->frag;
 		}
 		src_bytes = decompressed_code.ptr();
 	} else {
-		src_bytes = p_shader->frag_compressed_code.ptr();
+		src_bytes = local_frag_code.ptr();
 	}
 
-	const uint32_t avail_len = p_shader->frag_code_decompressed_size > 0 ? p_shader->frag_code_decompressed_size : (uint32_t)p_shader->frag_compressed_code.size();
-	if (p_shader->frag_source_size > avail_len) {
+	const uint32_t avail_len = local_frag_decompressed_size > 0 ? local_frag_decompressed_size : (uint32_t)local_frag_code.size();
+	if (local_frag_source_size > avail_len) {
 		return p_shader->frag;
 	}
 
-	std::string src(reinterpret_cast<const char *>(src_bytes), p_shader->frag_source_size);
+	std::string src(reinterpret_cast<const char *>(src_bytes), local_frag_source_size);
 	const size_t nul_pos = src.find('\0');
 	if (nul_pos != std::string::npos) {
 		src.resize(nul_pos);
@@ -6362,7 +6496,7 @@ RDD::PipelineID RenderingDeviceDriverMetal::render_pipeline_create(
 		uint32_t p_render_subpass,
 		VectorView<PipelineSpecializationConstant> p_specialization_constants) {
 #ifdef __APPLE__
-	AppleColdPsoReliefGuard apple_cold_pso_relief_guard;
+	AppleColdPsoReliefGuard apple_cold_pso_relief_guard(this);
 #endif
 	NS::SharedPtr<NS::AutoreleasePool> autorelease_pool = NS::TransferPtr(NS::AutoreleasePool::alloc()->init());
 	MDRenderShader *shader = (MDRenderShader *)(p_shader.id);
@@ -7073,7 +7207,7 @@ RDD::PipelineID RenderingDeviceDriverMetal::render_pipeline_create(
 	total_render_pso_cache_misses.fetch_add(1, std::memory_order_relaxed);
 	{
 		MutexLock lock(pipeline_state_cache_mutex);
-		if (!render_pso_cache.has(cache_key) && render_pso_cache.size() >= MAX_RENDER_PSO_CACHE_ENTRIES) {
+		if (!render_pso_cache.has(cache_key) && render_pso_cache.size() >= _max_render_pso_cache_entries()) {
 			const RenderPipelineCacheKey *lru_key = nullptr;
 			uint64_t lru_tick = UINT64_MAX;
 			for (const KeyValue<RenderPipelineCacheKey, RenderPipelineCacheEntry> &kv : render_pso_cache) {
@@ -7116,6 +7250,24 @@ RDD::PipelineID RenderingDeviceDriverMetal::render_pipeline_create(
 	}
 	if (render_archive_reached_cap) {
 		_release_pipeline_archive_if_capped();
+	}
+	// On 4 GB iOS after warmup archive release, drop retained fragment compressed MSL
+	// once a non-tile-fused, non-fbfetch single-output shader has compiled its PSO.
+	// Multi-MRT / framebuffer-fetch / tile-fused shaders keep frag_compressed_code for
+	// subpass [[color(N)]] slot remapping.
+	if (tight_4gb_ios &&
+			pipeline_cache_mode == PipelineCacheMode::RELEASE_AFTER_WARMUP &&
+			archive_released_after_warmup.load(std::memory_order_acquire) &&
+			!needs_frag_slot_remap &&
+			!pass->is_tile_fused &&
+			!shader->uses_framebuffer_fetch &&
+			shader->fragment_output_mask <= 1u) {
+		MutexLock shader_lock(shader->remapped_frag_mutex);
+		if (shader->remapped_frag_slot_cache.is_empty() && !shader->frag_compressed_code.is_empty()) {
+			shader->frag_compressed_code.clear();
+			shader->frag_code_decompressed_size = 0;
+			shader->frag_source_size = 0;
+		}
 	}
 
 	return PipelineID(pipeline.release());
@@ -7164,7 +7316,7 @@ void RenderingDeviceDriverMetal::command_compute_dispatch_indirect(CommandBuffer
 
 RDD::PipelineID RenderingDeviceDriverMetal::compute_pipeline_create(ShaderID p_shader, VectorView<PipelineSpecializationConstant> p_specialization_constants) {
 #ifdef __APPLE__
-	AppleColdPsoReliefGuard apple_cold_pso_relief_guard;
+	AppleColdPsoReliefGuard apple_cold_pso_relief_guard(this);
 #endif
 	NS::SharedPtr<NS::AutoreleasePool> autorelease_pool = NS::TransferPtr(NS::AutoreleasePool::alloc()->init());
 	MDComputeShader *shader = (MDComputeShader *)(p_shader.id);
@@ -7424,7 +7576,7 @@ RDD::PipelineID RenderingDeviceDriverMetal::compute_pipeline_create(ShaderID p_s
 		MutexLock lock(pipeline_state_cache_mutex);
 		if (can_cache) {
 			const bool inserted_new = !compute_pso_cache.has(cache_key);
-			if (inserted_new && compute_pso_cache.size() >= MAX_COMPUTE_PSO_CACHE_ENTRIES) {
+			if (inserted_new && compute_pso_cache.size() >= _max_compute_pso_cache_entries()) {
 				const ComputePipelineCacheKey *lru_key = nullptr;
 				uint64_t lru_tick = UINT64_MAX;
 				for (const KeyValue<ComputePipelineCacheKey, ComputePipelineCacheEntry> &kv : compute_pso_cache) {
@@ -7634,6 +7786,9 @@ void RenderingDeviceDriverMetal::begin_segment(uint32_t p_frame_index, uint32_t 
 		_maybe_release_pipeline_archive(effective_frame);
 		_maybe_flush_compute_archive();
 		(void)_sweep_warm_lazy_libraries(effective_frame, false);
+#if defined(IOS_ENABLED)
+		_ios_maybe_relief_after_cold_pso_burst(effective_frame);
+#endif
 	}
 	if (allocator != nullptr && (is_local_rendering_device() || effective_frame != prev_segment_frame || effective_frame == 0u)) {
 		allocator->trim_idle();
@@ -8179,6 +8334,10 @@ RenderingDeviceDriverMetal::RenderingDeviceDriverMetal(RenderingContextDriverMet
 #if defined(IOS_ENABLED)
 	MTL::Device *ctx_device = p_context_driver ? p_context_driver->get_metal_device() : nullptr;
 	tight_4gb_ios = (ctx_device != nullptr && ctx_device->recommendedMaxWorkingSetSize() <= (3ull << 30));
+	if (tight_4gb_ios) {
+		archive_max_bytes = ARCHIVE_MAX_BYTES_4GB_IOS;
+		compute_archive_max_disk_bytes = ARCHIVE_MAX_BYTES_4GB_IOS;
+	}
 #endif
 	if (String res = OS::get_singleton()->get_environment("GODOT_MTL_ARCHIVE_FAIL_ON_MISS"); res == "1") {
 		archive_fail_on_miss = true;
@@ -8229,11 +8388,11 @@ RenderingDeviceDriverMetal::RenderingDeviceDriverMetal(RenderingContextDriverMet
 				archive_max_bytes = static_cast<uint64_t>(max_mb) * 1024ull * 1024ull;
 			} else {
 				WARN_PRINT(vformat("ANGE_MTL_PIPELINE_CACHE_MAX_MB='%s' out of range; using default %s MiB.",
-						max_mb_env, String::num_uint64(ARCHIVE_MAX_BYTES_DEFAULT / (1024ull * 1024ull))));
+						max_mb_env, String::num_uint64(archive_max_bytes / (1024ull * 1024ull))));
 			}
 		} else {
 			WARN_PRINT(vformat("ANGE_MTL_PIPELINE_CACHE_MAX_MB='%s' is not a valid integer; using default %s MiB.",
-					max_mb_env, String::num_uint64(ARCHIVE_MAX_BYTES_DEFAULT / (1024ull * 1024ull))));
+					max_mb_env, String::num_uint64(archive_max_bytes / (1024ull * 1024ull))));
 		}
 	}
 

@@ -508,6 +508,23 @@ void MDCommandBuffer::bind_pipeline(RDD::PipelineID p_pipeline) {
 			}
 			compute.mark_uniforms_dirty();
 			compute.pipeline = (MDComputePipeline *)p;
+			bool writes_tex = false;
+			if (const MDComputeShader *cshader = compute.pipeline->shader; cshader != nullptr) {
+				for (uint32_t s = 0; s < uint32_t(cshader->sets.size()) && !writes_tex; ++s) {
+					const LocalVector<UniformInfo> &uniforms = cshader->sets[s].uniforms;
+					for (uint32_t u = 0; u < uniforms.size(); ++u) {
+						const UniformInfo &ui = uniforms[u];
+						if ((ui.usage & MTL::ResourceUsageWrite) != 0 &&
+								(ui.dataType == MTL::DataTypeTexture ||
+										ui.slot.texture != UINT32_MAX ||
+										ui.arg_buffer.texture != UINT32_MAX)) {
+							writes_tex = true;
+							break;
+						}
+					}
+				}
+			}
+			compute.current_pipeline_writes_texture = writes_tex;
 		}
 	}
 }
@@ -1185,6 +1202,7 @@ void MDCommandBuffer::copy_buffer_batch(VectorView<RDD::BufferBatchCopy> p_copie
 
 					// Invalidate cached compute state in case compute commands follow in this encoder.
 					compute.pipeline = nullptr;
+					compute.current_pipeline_writes_texture = false;
 					compute.dirty.set_flag(ComputeState::DIRTY_ALL);
 					memset(compute.bound_arg_buffers, 0, sizeof(compute.bound_arg_buffers));
 					memset(compute.bound_arg_offsets, 0, sizeof(compute.bound_arg_offsets));
@@ -1348,6 +1366,7 @@ bool MDCommandBuffer::wave_status_gather(
 					enc->dispatchThreadgroups(MTL::Size(1, 1, 1), MTL::Size(tg, 1, 1));
 
 					compute.pipeline = nullptr;
+					compute.current_pipeline_writes_texture = false;
 					compute.dirty.set_flag(ComputeState::DIRTY_ALL);
 					memset(compute.bound_arg_buffers, 0, sizeof(compute.bound_arg_buffers));
 					memset(compute.bound_arg_offsets, 0, sizeof(compute.bound_arg_offsets));
@@ -2485,7 +2504,11 @@ void MDCommandBuffer::compute_end_pass() {
 void MDCommandBuffer::compute_memory_barrier() {
 	DEV_ASSERT(type == MDCommandBufferStateType::Compute);
 	if (compute.encoder) {
-		compute.encoder->memoryBarrier(MTL::BarrierScopeBuffers | MTL::BarrierScopeTextures);
+		const MTL::BarrierScope scope = compute.wrote_texture_since_barrier
+				? (MTL::BarrierScopeBuffers | MTL::BarrierScopeTextures)
+				: MTL::BarrierScopeBuffers;
+		compute.encoder->memoryBarrier(scope);
+		compute.wrote_texture_since_barrier = false;
 	}
 }
 
@@ -2628,6 +2651,8 @@ void MDCommandBuffer::ComputeState::reset() {
 	memset(bound_arg_offsets, 0, sizeof(bound_arg_offsets));
 	last_push_binding = UINT32_MAX;
 	last_push_len = 0;
+	current_pipeline_writes_texture = false;
+	wrote_texture_since_barrier = false;
 	resource_tracker.reset();
 }
 
@@ -2677,6 +2702,9 @@ void MDCommandBuffer::compute_dispatch(uint32_t p_x_groups, uint32_t p_y_groups,
 
 	MTL::ComputeCommandEncoder *enc = compute.encoder.get();
 	enc->dispatchThreadgroups(size, compute.pipeline->compute_state.local);
+	if (compute.current_pipeline_writes_texture) {
+		compute.wrote_texture_since_barrier = true;
+	}
 }
 
 void MDCommandBuffer::compute_dispatch_indirect(RDD::BufferID p_indirect_buffer, uint64_t p_offset) {
@@ -2688,6 +2716,9 @@ void MDCommandBuffer::compute_dispatch_indirect(RDD::BufferID p_indirect_buffer,
 
 	MTL::ComputeCommandEncoder *enc = compute.encoder.get();
 	enc->dispatchThreadgroups(indirectBuffer->buffer.get(), p_offset, compute.pipeline->compute_state.local);
+	if (compute.current_pipeline_writes_texture) {
+		compute.wrote_texture_since_barrier = true;
+	}
 }
 
 void MDCommandBuffer::reset() {
@@ -2845,7 +2876,9 @@ void MDCommandBuffer::_bind_uniforms_argument_buffers(MDUniformSet *p_set, MDSha
 			// This allocation, not the cached CPU template or a prior frame,
 			// owns the size table reached through the copied argument pointer.
 			ERR_FAIL_COND(!shader_set.buffer_sizes.write_address(alloc.ptr, alloc.buffer->gpuAddress(), alloc.offset));
-			enc->useResource(alloc.buffer, MTL::ResourceUsageRead);
+			if (sync_mode == RDM::SyncMode::HazardTracking || alloc.buffer->heap() == nullptr) {
+				enc->useResource(alloc.buffer, MTL::ResourceUsageRead);
+			}
 		}
 
 		// Update dynamic buffer GPU addresses.
@@ -3031,7 +3064,9 @@ void MDCommandBuffer::_bind_uniforms_argument_buffers_compute(MDUniformSet *p_se
 		memcpy(alloc.ptr, p_set->arg_buffer_data.ptr(), buffer_size);
 		if (shader_set.buffer_sizes.resource_count != 0) {
 			ERR_FAIL_COND(!shader_set.buffer_sizes.write_address(alloc.ptr, alloc.buffer->gpuAddress(), alloc.offset));
-			enc->useResource(alloc.buffer, MTL::ResourceUsageRead);
+			if (sync_mode == RDM::SyncMode::HazardTracking || alloc.buffer->heap() == nullptr) {
+				enc->useResource(alloc.buffer, MTL::ResourceUsageRead);
+			}
 		}
 
 		// Update dynamic buffer GPU addresses.

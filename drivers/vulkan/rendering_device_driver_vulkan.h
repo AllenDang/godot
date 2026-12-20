@@ -101,6 +101,7 @@ class RenderingDeviceDriverVulkan : public RenderingDeviceDriver {
 		VkSubgroupFeatureFlags supported_operations = 0;
 		VkBool32 quad_operations_in_all_stages = false;
 		bool size_control_is_supported = false;
+		bool compute_full_subgroups_is_supported = false;
 
 		uint32_t supported_stages_flags_rd() const;
 		String supported_stages_desc() const;
@@ -195,6 +196,7 @@ class RenderingDeviceDriverVulkan : public RenderingDeviceDriver {
 	bool ray_query_support = false;
 	RaytracingCapabilities raytracing_capabilities;
 	bool pipeline_cache_control_support = false;
+	bool maintenance_4_support = false;
 	bool device_fault_support = false;
 	bool framebuffer_depth_resolve = false;
 	bool debug_utils_enabled = false;

@@ -605,12 +605,12 @@ void RenderingServerDefault::sync() {
 void RenderingServerDefault::flush_command_queue_only() {
 	if (create_thread) {
 		if (Thread::get_caller_id() == server_thread) {
-			command_queue.flush_all();
+			command_queue.flush_if_pending();
 		} else {
 			command_queue.sync();
 		}
 	} else {
-		command_queue.flush_all();
+		command_queue.flush_if_pending();
 	}
 }
 
@@ -623,10 +623,15 @@ void RenderingServerDefault::poll_completed_production_frames_nonblocking() {
 		return;
 	}
 	if (create_thread) {
-		command_queue.push(rd, &RenderingDevice::poll_completed_production_frames_nonblocking);
-		command_queue.sync();
+		if (Thread::get_caller_id() == server_thread) {
+			command_queue.flush_if_pending();
+			rd->poll_completed_production_frames_nonblocking();
+		} else {
+			command_queue.push(rd, &RenderingDevice::poll_completed_production_frames_nonblocking);
+			command_queue.sync();
+		}
 	} else {
-		command_queue.flush_all();
+		command_queue.flush_if_pending();
 		rd->poll_completed_production_frames_nonblocking();
 	}
 }

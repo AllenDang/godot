@@ -1061,6 +1061,8 @@ public:
 		bool dont_print_on_render_pipeline_creation_failure = false;
 		bool disable_ubershaders = false;
 		uint32_t max_barriers_per_command_buffer = 0;
+		uint32_t max_dispatches_per_command_buffer = 0;
+		bool split_compute_before_graphics = false;
 	};
 
 	////////////////////////////////////////////
