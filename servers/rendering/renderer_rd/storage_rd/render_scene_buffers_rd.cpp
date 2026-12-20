@@ -1162,9 +1162,21 @@ RSE::ViewportMSAA RenderSceneBuffersRD::get_nearest_supported_msaa(RSE::Viewport
 	tf.format = p_format;
 	tf.usage_bits = p_usage_bits;
 	tf.samples = msaa_to_samples(p_msaa);
-	RD::TextureSamples samples = RD::get_singleton()->texture_get_nearest_supported_samples(tf);
-	if (samples != tf.samples && is_print_verbose_enabled()) {
-		print_verbose(vformat("MSAA %dx is not supported by the current hardware. Falling back to %dx.", 1 << tf.samples, 1 << samples));
+	RD *rd = RD::get_singleton();
+	RD::TextureSamples samples = rd->texture_get_nearest_supported_samples(tf);
+	if (samples != tf.samples) {
+		// On Mali-G615 MC6, falling back to single-sample depth loses the
+		// Vulkan queue in dense foliage. Leave explicit 1x and 2D targets alone.
+		if (tf.samples == RD::TEXTURE_SAMPLES_2 && samples == RD::TEXTURE_SAMPLES_1 &&
+				(p_usage_bits & RD::TEXTURE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT) &&
+				rd->get_device_api_name() == "Vulkan" && rd->get_device_name() == "Mali-G615 MC6") {
+			RD::TextureFormat candidate = tf;
+			candidate.samples = RD::TEXTURE_SAMPLES_4;
+			if (rd->texture_get_nearest_supported_samples(candidate) == candidate.samples) {
+				samples = candidate.samples;
+			}
+		}
+		WARN_PRINT_ONCE(vformat("MSAA %dx unsupported on %s. Using %dx.", 1 << tf.samples, rd->get_device_name(), 1 << samples));
 	}
 	return samples_to_msaa(samples);
 }
