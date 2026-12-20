@@ -1710,6 +1710,74 @@ void RenderForwardMobile::_render_scene(RenderDataRD *p_render_data, const Color
 		const bool use_flora_tile_vis = rb_data.is_valid() && !copy_canvas && RendererRD::FloraTileVis::is_supported(rb, is_reflection_probe, use_msaa);
 		bool velocity_cleared_by_flora_subpass = false;
 
+		// Post-Translucency Distortion: materials with render_priority >= 100 that read
+		// SCREEN_TEXTURE trigger a screen-texture copy AFTER all translucent surfaces with
+		// render_priority < 100 have rendered (including flushed half-res particle runs),
+		// allowing shockwaves/gravitational lenses/heat-haze to refract both opaque geometry
+		// and glowing translucent VFX behind them with zero extra copies when no lower-priority
+		// screen-texture surface exists.
+		constexpr uint8_t kPostAlphaScreenCopyPriority = uint8_t(100 - RSE::MATERIAL_RENDER_PRIORITY_MIN);
+		auto ensure_screen_texture_mobile = [&]() {
+#if defined(ANDROID_ENABLED) || defined(IOS_ENABLED)
+			if (rb->has_internal_texture() && !rb->has_texture(RB_SCOPE_BUFFERS, RB_TEX_BACK_COLOR)) {
+				const Size2i internal_size = rb->get_internal_size();
+				const Size2i back_size(MAX(1, internal_size.x / 2), MAX(1, internal_size.y / 2));
+				const uint32_t usage_bits = RD::TEXTURE_USAGE_SAMPLING_BIT | RD::TEXTURE_USAGE_CAN_COPY_TO_BIT | RD::TEXTURE_USAGE_COLOR_ATTACHMENT_BIT;
+				rb->create_texture(RB_SCOPE_BUFFERS, RB_TEX_BACK_COLOR, rb->get_base_data_format(), usage_bits, RD::TEXTURE_SAMPLES_1, back_size, 0U, 1U);
+			}
+#else
+			_render_buffers_ensure_screen_texture(p_render_data);
+#endif
+		};
+		auto copy_screen_texture_mobile = [&](const Span<char> p_label) {
+#if defined(ANDROID_ENABLED) || defined(IOS_ENABLED)
+			if (rb->has_internal_texture()) {
+				const Size2i dest_size = rb->get_texture_slice_size(RB_SCOPE_BUFFERS, RB_TEX_BACK_COLOR, 0);
+				if (dest_size.x > 0 && dest_size.y > 0) {
+					RD::get_singleton()->draw_command_begin_label(p_label);
+					for (uint32_t v = 0; v < rb->get_view_count(); v++) {
+						RID src_texture = rb->get_internal_texture(v);
+						RID dest = rb->get_texture_slice(RB_SCOPE_BUFFERS, RB_TEX_BACK_COLOR, v, 0);
+						RID dest_fb = FramebufferCacheRD::get_singleton()->get_cache(dest);
+						if (src_texture.is_valid() && dest_fb.is_valid()) {
+							copy_effects->copy_to_fb_rect(src_texture, dest_fb, Rect2i(0, 0, dest_size.x, dest_size.y));
+						}
+					}
+					RD::get_singleton()->draw_command_end_label();
+				}
+			}
+#else
+			RD::get_singleton()->draw_command_begin_label(p_label);
+			_render_buffers_copy_screen_texture(p_render_data);
+			RD::get_singleton()->draw_command_end_label();
+#endif
+		};
+		auto analyze_post_alpha_screen_copy = [&](uint32_t &r_split_idx, bool &r_has_pre_split_screen_read) {
+			r_split_idx = UINT32_MAX;
+			r_has_pre_split_screen_read = false;
+			if (!scene_state.used_screen_texture) {
+				return;
+			}
+			const uint32_t alpha_count = render_list[RENDER_LIST_ALPHA].elements.size();
+			for (uint32_t ai = 0; ai < alpha_count; ++ai) {
+				const GeometryInstanceSurfaceDataCache *el = render_list[RENDER_LIST_ALPHA].elements[ai];
+				if (!el || !el->shader || !el->shader->uses_screen_texture) {
+					continue;
+				}
+				if (el->sort.priority < kPostAlphaScreenCopyPriority) {
+					r_has_pre_split_screen_read = true;
+				} else if (r_split_idx == UINT32_MAX) {
+					r_split_idx = ai;
+				}
+			}
+			if (r_split_idx == 0u || r_split_idx >= alpha_count) {
+				if (r_split_idx == 0u) {
+					r_has_pre_split_screen_read = true;
+				}
+				r_split_idx = UINT32_MAX;
+			}
+		};
+
 		if (use_flora_tile_vis) {
 			RendererRD::FloraTileVisPassConfig flora_cfg = RendererRD::FloraTileVis::prepare_pass(
 					rb,
@@ -1804,13 +1872,6 @@ void RenderForwardMobile::_render_scene(RenderDataRD *p_render_data, const Color
 					}
 					fb_format = RD::get_singleton()->framebuffer_get_format(framebuffer);
 
-					if (scene_state.used_screen_texture || global_surface_data.screen_texture_used) {
-						_render_buffers_ensure_screen_texture(p_render_data);
-						if (scene_state.used_screen_texture) {
-							_render_buffers_copy_screen_texture(p_render_data);
-						}
-					}
-
 					if (scene_state.used_depth_texture || global_surface_data.depth_texture_used) {
 						_render_buffers_ensure_depth_texture(p_render_data);
 						if (scene_state.used_depth_texture) {
@@ -1822,21 +1883,47 @@ void RenderForwardMobile::_render_scene(RenderDataRD *p_render_data, const Color
 					dispatch_late_particle_collision_phase(RD::get_singleton(), p_render_data, is_reflection_probe);
 					_append_late_generated_alpha_surfaces(p_render_data, generated_surfaces);
 
+					uint32_t post_alpha_split_idx = UINT32_MAX;
+					bool has_pre_split_screen_read = false;
+					analyze_post_alpha_screen_copy(post_alpha_split_idx, has_pre_split_screen_read);
+					const bool has_post_alpha_split = post_alpha_split_idx != UINT32_MAX;
+
+					if (scene_state.used_screen_texture || global_surface_data.screen_texture_used) {
+						_render_buffers_ensure_screen_texture(p_render_data);
+						if (scene_state.used_screen_texture && (!has_post_alpha_split || has_pre_split_screen_read)) {
+							_render_buffers_copy_screen_texture(p_render_data);
+						}
+					}
+
 					if (render_list[RENDER_LIST_ALPHA].element_info.size() > 0) {
 						RD::get_singleton()->draw_command_begin_label("Render Transparent Pass");
 						RENDER_TIMESTAMP("Render Transparent");
+						const uint32_t alpha_total = render_list[RENDER_LIST_ALPHA].elements.size();
 						rp_uniform_set = _setup_render_pass_uniform_set(RENDER_LIST_ALPHA, p_render_data, is_multiview, radiance_texture, samplers, true);
 						const PassMode alpha_mode = prepare_external_color ? PASS_MODE_COLOR_TRANSPARENT : PASS_MODE_COLOR;
-						RenderListParameters render_list_params(render_list[RENDER_LIST_ALPHA].elements.ptr(), render_list[RENDER_LIST_ALPHA].element_info.ptr(), render_list[RENDER_LIST_ALPHA].elements.size(), reverse_cull, alpha_mode, rp_uniform_set, base_specialization, get_debug_draw_mode() == RSE::VIEWPORT_DEBUG_DRAW_WIREFRAME, Vector2(), p_render_data->scene_data->lod_distance_multiplier, p_render_data->scene_data->screen_mesh_lod_threshold, p_render_data->scene_data->view_count, 0, !is_reflection_probe);
-						ERR_FAIL_COND_MSG(!_select_native_pass(render_list_params.pass_mode, render_list_params.view_count, render_list_params.defer_opaque_fog, fb_format, 0, render_list_params.native_pass), "Invalid native pass selection");
-						if (prepare_external_color) {
-							render_list_params.external_prepared_render_data = p_render_data;
-							_prepare_external_color(render_list_params);
+						auto draw_flora_alpha_slice = [&](uint32_t p_start, uint32_t p_count, bool p_invoke_flora_cb) {
+							RenderListParameters render_list_params(render_list[RENDER_LIST_ALPHA].elements.ptr() + p_start, render_list[RENDER_LIST_ALPHA].element_info.ptr() + p_start, p_count, reverse_cull, alpha_mode, rp_uniform_set, base_specialization, get_debug_draw_mode() == RSE::VIEWPORT_DEBUG_DRAW_WIREFRAME, Vector2(), p_render_data->scene_data->lod_distance_multiplier, p_render_data->scene_data->screen_mesh_lod_threshold, p_render_data->scene_data->view_count, p_start, !is_reflection_probe);
+							ERR_FAIL_COND_MSG(!_select_native_pass(render_list_params.pass_mode, render_list_params.view_count, render_list_params.defer_opaque_fog, fb_format, 0, render_list_params.native_pass), "Invalid native pass selection");
+							if (prepare_external_color) {
+								render_list_params.external_prepared_render_data = p_render_data;
+								_prepare_external_color(render_list_params);
+							}
+							draw_list = RD::get_singleton()->draw_list_begin(framebuffer, RD::DRAW_DEFAULT_ALL, Vector<Color>(), 1.0f, 0, p_render_data->render_region, breadcrumb);
+							_render_list(draw_list, &render_list_params, 0, render_list_params.element_count);
+							if (p_invoke_flora_cb) {
+								rb->get_flora_subpass_resolve_callback().call(int64_t(draw_list), int64_t(fb_format), -2 - int64_t(RD::get_singleton()->draw_list_get_current_pass()), p_render_data, flora_cfg.defer_fog, flora_cfg.has_velocity);
+							}
+							RD::get_singleton()->draw_list_end();
+						};
+						if (has_post_alpha_split) {
+							draw_flora_alpha_slice(0u, post_alpha_split_idx, false);
+							RD::get_singleton()->draw_command_begin_label("Copy Post-Translucency Screen Texture");
+							_render_buffers_copy_screen_texture(p_render_data);
+							RD::get_singleton()->draw_command_end_label();
+							draw_flora_alpha_slice(post_alpha_split_idx, alpha_total - post_alpha_split_idx, true);
+						} else {
+							draw_flora_alpha_slice(0u, alpha_total, true);
 						}
-						draw_list = RD::get_singleton()->draw_list_begin(framebuffer, RD::DRAW_DEFAULT_ALL, Vector<Color>(), 1.0f, 0, p_render_data->render_region, breadcrumb);
-						_render_list(draw_list, &render_list_params, 0, render_list_params.element_count);
-						rb->get_flora_subpass_resolve_callback().call(int64_t(draw_list), int64_t(fb_format), -2 - int64_t(RD::get_singleton()->draw_list_get_current_pass()), p_render_data, flora_cfg.defer_fog, flora_cfg.has_velocity);
-						RD::get_singleton()->draw_list_end();
 						RD::get_singleton()->draw_command_end_label();
 					} else {
 						rb->get_flora_subpass_resolve_callback().call(int64_t(0), int64_t(fb_format), int64_t(-2), p_render_data, flora_cfg.defer_fog, flora_cfg.has_velocity);
@@ -1903,12 +1990,6 @@ void RenderForwardMobile::_render_scene(RenderDataRD *p_render_data, const Color
 					if (defer_fog) {
 						mobile_fog.finish(rb);
 					}
-					if (scene_state.used_screen_texture || global_surface_data.screen_texture_used) {
-						_render_buffers_ensure_screen_texture(p_render_data);
-						if (scene_state.used_screen_texture) {
-							_render_buffers_copy_screen_texture(p_render_data);
-						}
-					}
 					if (scene_state.used_depth_texture || global_surface_data.depth_texture_used) {
 						_render_buffers_ensure_depth_texture(p_render_data);
 						if (scene_state.used_depth_texture) {
@@ -1919,21 +2000,47 @@ void RenderForwardMobile::_render_scene(RenderDataRD *p_render_data, const Color
 					dispatch_late_particle_collision_phase(RD::get_singleton(), p_render_data, is_reflection_probe);
 					_append_late_generated_alpha_surfaces(p_render_data, generated_surfaces);
 
+					uint32_t post_alpha_split_idx = UINT32_MAX;
+					bool has_pre_split_screen_read = false;
+					analyze_post_alpha_screen_copy(post_alpha_split_idx, has_pre_split_screen_read);
+					const bool has_post_alpha_split = post_alpha_split_idx != UINT32_MAX;
+
+					if (scene_state.used_screen_texture || global_surface_data.screen_texture_used) {
+						_render_buffers_ensure_screen_texture(p_render_data);
+						if (scene_state.used_screen_texture && (!has_post_alpha_split || has_pre_split_screen_read)) {
+							_render_buffers_copy_screen_texture(p_render_data);
+						}
+					}
+
 					if (render_list[RENDER_LIST_ALPHA].element_info.size() > 0) {
 						RD::get_singleton()->draw_command_begin_label("Render Transparent Pass");
 						RENDER_TIMESTAMP("Render Transparent");
+						const uint32_t alpha_total = render_list[RENDER_LIST_ALPHA].elements.size();
 						rp_uniform_set = _setup_render_pass_uniform_set(RENDER_LIST_ALPHA, p_render_data, is_multiview, radiance_texture, samplers, true);
 						const PassMode alpha_mode = prepare_external_color ? PASS_MODE_COLOR_TRANSPARENT : PASS_MODE_COLOR;
-						RenderListParameters render_list_params(render_list[RENDER_LIST_ALPHA].elements.ptr(), render_list[RENDER_LIST_ALPHA].element_info.ptr(), render_list[RENDER_LIST_ALPHA].elements.size(), reverse_cull, alpha_mode, rp_uniform_set, base_specialization, get_debug_draw_mode() == RSE::VIEWPORT_DEBUG_DRAW_WIREFRAME, Vector2(), p_render_data->scene_data->lod_distance_multiplier, p_render_data->scene_data->screen_mesh_lod_threshold, p_render_data->scene_data->view_count, 0, !is_reflection_probe);
-						ERR_FAIL_COND_MSG(!_select_native_pass(render_list_params.pass_mode, render_list_params.view_count, render_list_params.defer_opaque_fog, fb_format, 0, render_list_params.native_pass), "Invalid native pass selection");
-						if (prepare_external_color) {
-							render_list_params.external_prepared_render_data = p_render_data;
-							_prepare_external_color(render_list_params);
+						auto draw_desktop_flora_alpha_slice = [&](uint32_t p_start, uint32_t p_count, bool p_invoke_flora_cb) {
+							RenderListParameters render_list_params(render_list[RENDER_LIST_ALPHA].elements.ptr() + p_start, render_list[RENDER_LIST_ALPHA].element_info.ptr() + p_start, p_count, reverse_cull, alpha_mode, rp_uniform_set, base_specialization, get_debug_draw_mode() == RSE::VIEWPORT_DEBUG_DRAW_WIREFRAME, Vector2(), p_render_data->scene_data->lod_distance_multiplier, p_render_data->scene_data->screen_mesh_lod_threshold, p_render_data->scene_data->view_count, p_start, !is_reflection_probe);
+							ERR_FAIL_COND_MSG(!_select_native_pass(render_list_params.pass_mode, render_list_params.view_count, render_list_params.defer_opaque_fog, fb_format, 0, render_list_params.native_pass), "Invalid native pass selection");
+							if (prepare_external_color) {
+								render_list_params.external_prepared_render_data = p_render_data;
+								_prepare_external_color(render_list_params);
+							}
+							draw_list = RD::get_singleton()->draw_list_begin(post_flora_fb, RD::DRAW_DEFAULT_ALL, Vector<Color>(), 1.0f, 0, p_render_data->render_region, breadcrumb);
+							_render_list(draw_list, &render_list_params, 0, render_list_params.element_count);
+							if (p_invoke_flora_cb) {
+								rb->get_flora_subpass_resolve_callback().call(int64_t(draw_list), int64_t(fb_format), -2 - int64_t(RD::get_singleton()->draw_list_get_current_pass()), p_render_data, flora_cfg.defer_fog, flora_cfg.has_velocity);
+							}
+							RD::get_singleton()->draw_list_end();
+						};
+						if (has_post_alpha_split) {
+							draw_desktop_flora_alpha_slice(0u, post_alpha_split_idx, false);
+							RD::get_singleton()->draw_command_begin_label("Copy Post-Translucency Screen Texture");
+							_render_buffers_copy_screen_texture(p_render_data);
+							RD::get_singleton()->draw_command_end_label();
+							draw_desktop_flora_alpha_slice(post_alpha_split_idx, alpha_total - post_alpha_split_idx, true);
+						} else {
+							draw_desktop_flora_alpha_slice(0u, alpha_total, true);
 						}
-						draw_list = RD::get_singleton()->draw_list_begin(post_flora_fb, RD::DRAW_DEFAULT_ALL, Vector<Color>(), 1.0f, 0, p_render_data->render_region, breadcrumb);
-						_render_list(draw_list, &render_list_params, 0, render_list_params.element_count);
-						rb->get_flora_subpass_resolve_callback().call(int64_t(draw_list), int64_t(fb_format), -2 - int64_t(RD::get_singleton()->draw_list_get_current_pass()), p_render_data, flora_cfg.defer_fog, flora_cfg.has_velocity);
-						RD::get_singleton()->draw_list_end();
 						RD::get_singleton()->draw_command_end_label();
 					} else {
 						rb->get_flora_subpass_resolve_callback().call(int64_t(0), int64_t(fb_format), int64_t(-2), p_render_data, flora_cfg.defer_fog, flora_cfg.has_velocity);
@@ -2103,50 +2210,6 @@ void RenderForwardMobile::_render_scene(RenderDataRD *p_render_data, const Color
 					last_external_transparent_subpass = 0;
 				}
 
-				if (scene_state.used_screen_texture || global_surface_data.screen_texture_used) {
-#if defined(ANDROID_ENABLED) || defined(IOS_ENABLED)
-					// Mobile TBDR (Adreno/Mali/Apple): allocate a dedicated half-resolution single-mip
-					// RB_TEX_BACK_COLOR instead of full-res RB_TEX_BLUR_0 + full mipmap chain.
-					// RenderSceneBuffersRD::get_back_buffer_texture() prefers RB_TEX_BACK_COLOR, and
-					// scene_forward_mobile.glsl samples color_buffer with normalized SCREEN_UV (no
-					// texelFetch/textureSize), cutting 2K RGBA16F copy bandwidth by >=75% and skipping
-					// per-frame raster mipmap passes.
-					if (rb->has_internal_texture()) {
-						if (!rb->has_texture(RB_SCOPE_BUFFERS, RB_TEX_BACK_COLOR)) {
-							const Size2i internal_size = rb->get_internal_size();
-							const Size2i back_size(MAX(1, internal_size.x / 2), MAX(1, internal_size.y / 2));
-							const uint32_t usage_bits = RD::TEXTURE_USAGE_SAMPLING_BIT | RD::TEXTURE_USAGE_CAN_COPY_TO_BIT | RD::TEXTURE_USAGE_COLOR_ATTACHMENT_BIT;
-							rb->create_texture(RB_SCOPE_BUFFERS, RB_TEX_BACK_COLOR, rb->get_base_data_format(), usage_bits, RD::TEXTURE_SAMPLES_1, back_size, 0U, 1U);
-						}
-
-						if (scene_state.used_screen_texture || (!is_reflection_probe && !external_screen_texture_warmed)) {
-							external_screen_texture_warmed = true;
-							const Size2i dest_size = rb->get_texture_slice_size(RB_SCOPE_BUFFERS, RB_TEX_BACK_COLOR, 0);
-							if (dest_size.x > 0 && dest_size.y > 0) {
-								RD::get_singleton()->draw_command_begin_label("Copy Screen Texture (Half-Res)");
-								for (uint32_t v = 0; v < rb->get_view_count(); v++) {
-									RID src_texture = rb->get_internal_texture(v);
-									RID dest = rb->get_texture_slice(RB_SCOPE_BUFFERS, RB_TEX_BACK_COLOR, v, 0);
-									RID dest_fb = FramebufferCacheRD::get_singleton()->get_cache(dest);
-									if (src_texture.is_valid() && dest_fb.is_valid()) {
-										copy_effects->copy_to_fb_rect(src_texture, dest_fb, Rect2i(0, 0, dest_size.x, dest_size.y));
-									}
-								}
-								RD::get_singleton()->draw_command_end_label();
-							}
-						}
-					}
-#else
-					_render_buffers_ensure_screen_texture(p_render_data);
-
-					if (scene_state.used_screen_texture || (!is_reflection_probe && !external_screen_texture_warmed)) {
-						external_screen_texture_warmed = true;
-						// Copy screen texture to backbuffer so we can read from it
-						_render_buffers_copy_screen_texture(p_render_data);
-					}
-#endif
-				}
-
 				if (use_msaa && has_depth_texture_override && !supports_depth_resolve) {
 					// We don't have a fallback for this, See PR #111322
 					WARN_PRINT_ONCE("MSAA Depth buffer resolve is not supported on this platform.");
@@ -2165,6 +2228,21 @@ void RenderForwardMobile::_render_scene(RenderDataRD *p_render_data, const Color
 
 				dispatch_late_particle_collision_phase(RD::get_singleton(), p_render_data, is_reflection_probe);
 				_append_late_generated_alpha_surfaces(p_render_data, generated_surfaces);
+
+				uint32_t post_alpha_split_idx = UINT32_MAX;
+				bool has_pre_split_screen_read = false;
+				analyze_post_alpha_screen_copy(post_alpha_split_idx, has_pre_split_screen_read);
+				const bool has_post_alpha_split = post_alpha_split_idx != UINT32_MAX;
+
+				if (scene_state.used_screen_texture || global_surface_data.screen_texture_used) {
+					ensure_screen_texture_mobile();
+					const bool need_pre_alpha_copy = (scene_state.used_screen_texture && (!has_post_alpha_split || has_pre_split_screen_read)) ||
+							(!is_reflection_probe && !external_screen_texture_warmed);
+					if (need_pre_alpha_copy) {
+						external_screen_texture_warmed = true;
+						copy_screen_texture_mobile("Copy Screen Texture");
+					}
+				}
 
 				if (render_list[RENDER_LIST_ALPHA].element_info.size() > 0) {
 					RD::get_singleton()->draw_command_begin_label("Render Transparent Pass");
@@ -2211,6 +2289,24 @@ void RenderForwardMobile::_render_scene(RenderDataRD *p_render_data, const Color
 					}
 					const PassMode alpha_mode = prepare_external_color ? PASS_MODE_COLOR_TRANSPARENT : PASS_MODE_COLOR;
 
+					auto draw_full_res_alpha_slice = [&](uint32_t p_start, uint32_t p_count) {
+						if (p_count == 0u) {
+							return;
+						}
+						RenderListParameters render_list_params(render_list[RENDER_LIST_ALPHA].elements.ptr() + p_start, render_list[RENDER_LIST_ALPHA].element_info.ptr() + p_start, p_count, reverse_cull, alpha_mode, rp_uniform_set, base_specialization, get_debug_draw_mode() == RSE::VIEWPORT_DEBUG_DRAW_WIREFRAME, Vector2(), p_render_data->scene_data->lod_distance_multiplier, p_render_data->scene_data->screen_mesh_lod_threshold, p_render_data->scene_data->view_count, p_start, !is_reflection_probe);
+						// The exact prepared key starts at subpass zero of this new list.
+						const uint32_t alpha_subpass = prepare_external_color ? 0 : RD::get_singleton()->draw_list_get_current_pass();
+						ERR_FAIL_COND_MSG(!_select_native_pass(render_list_params.pass_mode, render_list_params.view_count, render_list_params.defer_opaque_fog, fb_format, alpha_subpass, render_list_params.native_pass), "Invalid native pass selection");
+						if (prepare_external_color) {
+							render_list_params.external_prepared_render_data = p_render_data;
+							_prepare_external_color(render_list_params);
+						}
+
+						draw_list = RD::get_singleton()->draw_list_begin(framebuffer, RD::DRAW_DEFAULT_ALL, Vector<Color>(), 1.0f, 0, p_render_data->render_region, breadcrumb);
+						_render_list(draw_list, &render_list_params, 0, render_list_params.element_count);
+						RD::get_singleton()->draw_list_end();
+					};
+
 					bool executed_order_preserving_runs = false;
 					if (half_res_count > 0) {
 						RID half_color_tex;
@@ -2232,7 +2328,6 @@ void RenderForwardMobile::_render_scene(RenderDataRD *p_render_data, const Color
 						const bool half_ready = half_fb.is_valid() && half_color_tex.is_valid() && half_depth_tex.is_valid() && half_depth_fb.is_valid() && src_depth_tex.is_valid() &&
 								_select_native_pass(alpha_mode, 1, false, RD::get_singleton()->framebuffer_get_format(half_fb), 0, half_native_pass);
 						if (half_ready) {
-							LocalVector<AlphaDrawRun> alpha_runs;
 #if defined(ANDROID_ENABLED) || defined(IOS_ENABLED)
 							// Mobile TBDR (Adreno GMEM / Mali Tile / Apple Tile): cap at 2 half-res
 							// passes per frame so multi-emitter combat scenes do not fragment Adreno
@@ -2241,8 +2336,6 @@ void RenderForwardMobile::_render_scene(RenderDataRD *p_render_data, const Color
 #else
 							constexpr uint32_t kMaxHalfResPasses = 3u;
 #endif
-							plan_order_preserving_alpha_runs(half_flags.ptr(), alpha_total, kMaxHalfResPasses, alpha_runs);
-
 							copy_effects->copy_depth_to_fb(src_depth_tex, half_depth_fb);
 							_setup_environment(p_render_data, false, half_size, half_size, p_default_bg_color, opaque_render_buffers);
 							RID half_rp_uniform_set = _setup_render_pass_uniform_set(RENDER_LIST_ALPHA, p_render_data, is_multiview, radiance_texture, samplers, true);
@@ -2304,122 +2397,135 @@ void RenderForwardMobile::_render_scene(RenderDataRD *p_render_data, const Color
 								p_pending.active = false;
 							};
 
-							for (uint32_t ri = 0; ri < alpha_runs.size(); ++ri) {
-								const AlphaDrawRun &run = alpha_runs[ri];
-								if (run.count == 0) {
-									continue;
+							auto execute_half_res_aware_segment = [&](uint32_t p_seg_start, uint32_t p_seg_count) {
+								if (p_seg_count == 0u) {
+									return;
 								}
-								if (run.use_half_res) {
-									if (pending_fused_half_res_composite.active) {
-										flush_standalone_half_res_composite(pending_fused_half_res_composite);
+								LocalVector<AlphaDrawRun> alpha_runs;
+								plan_order_preserving_alpha_runs(half_flags.ptr() + p_seg_start, p_seg_count, kMaxHalfResPasses, alpha_runs);
+								for (uint32_t ri = 0; ri < alpha_runs.size(); ++ri) {
+									AlphaDrawRun run = alpha_runs[ri];
+									run.start += p_seg_start;
+									if (run.count == 0) {
+										continue;
 									}
-									RD::get_singleton()->draw_command_begin_label("Half-Res Translucent Particles Run");
-									if (half_depth_dirty) {
-										_render_buffers_copy_depth_texture(p_render_data, false);
-										full_back_depth_tex = rb->has_texture(RB_SCOPE_BUFFERS, RB_TEX_BACK_DEPTH)
-												? rb->get_texture(RB_SCOPE_BUFFERS, RB_TEX_BACK_DEPTH)
-												: RID();
-										RID cur_depth_tex = full_back_depth_tex.is_valid() ? full_back_depth_tex : rb->get_depth_texture();
-										if (cur_depth_tex.is_valid()) {
-											copy_effects->copy_depth_to_fb(cur_depth_tex, half_depth_fb);
+									if (run.use_half_res) {
+										if (pending_fused_half_res_composite.active) {
+											flush_standalone_half_res_composite(pending_fused_half_res_composite);
 										}
-										half_depth_dirty = false;
-									}
-									RenderListParameters half_params(render_list[RENDER_LIST_ALPHA].elements.ptr() + run.start, render_list[RENDER_LIST_ALPHA].element_info.ptr() + run.start, run.count, reverse_cull, alpha_mode, half_rp_uniform_set, base_specialization, get_debug_draw_mode() == RSE::VIEWPORT_DEBUG_DRAW_WIREFRAME, Vector2(), p_render_data->scene_data->lod_distance_multiplier, p_render_data->scene_data->screen_mesh_lod_threshold, 1, run.start, true);
-									half_params.native_pass = half_native_pass;
-									half_params.external_prepared_render_data = p_render_data;
-									half_params.half_res_alpha = true;
-									_prepare_external_color(half_params);
-
-									Vector<Color> clear_transparent;
-									clear_transparent.push_back(Color(0.0f, 0.0f, 0.0f, 0.0f));
-									draw_list = RD::get_singleton()->draw_list_begin(half_fb, RD::DRAW_CLEAR_COLOR_0, clear_transparent, 1.0f, 0, Rect2(), breadcrumb);
-									_render_list(draw_list, &half_params, 0, half_params.element_count);
-									RD::get_singleton()->draw_list_end();
-
-									PendingHalfResComposite composite_req;
-									composite_req.active = true;
-									composite_req.use_bilateral = full_back_depth_tex.is_valid() && half_depth_tex.is_valid();
-									composite_req.half_color = half_color_tex;
-									composite_req.half_depth = half_depth_tex;
-									composite_req.full_back_depth = full_back_depth_tex;
-									composite_req.composite_half_size = half_size;
-									composite_req.z_near = bilateral_z_near;
-									composite_req.z_far = bilateral_z_far;
-									composite_req.is_orthogonal = bilateral_is_ortho;
-
-									bool next_is_full_res_run = false;
-									for (uint32_t nj = ri + 1; nj < alpha_runs.size(); ++nj) {
-										if (alpha_runs[nj].count == 0) {
-											continue;
+										RD::get_singleton()->draw_command_begin_label("Half-Res Translucent Particles Run");
+										if (half_depth_dirty) {
+											_render_buffers_copy_depth_texture(p_render_data, false);
+											full_back_depth_tex = rb->has_texture(RB_SCOPE_BUFFERS, RB_TEX_BACK_DEPTH)
+													? rb->get_texture(RB_SCOPE_BUFFERS, RB_TEX_BACK_DEPTH)
+													: RID();
+											RID cur_depth_tex = full_back_depth_tex.is_valid() ? full_back_depth_tex : rb->get_depth_texture();
+											if (cur_depth_tex.is_valid()) {
+												copy_effects->copy_depth_to_fb(cur_depth_tex, half_depth_fb);
+											}
+											half_depth_dirty = false;
 										}
-										next_is_full_res_run = !alpha_runs[nj].use_half_res;
-										break;
-									}
+										RenderListParameters half_params(render_list[RENDER_LIST_ALPHA].elements.ptr() + run.start, render_list[RENDER_LIST_ALPHA].element_info.ptr() + run.start, run.count, reverse_cull, alpha_mode, half_rp_uniform_set, base_specialization, get_debug_draw_mode() == RSE::VIEWPORT_DEBUG_DRAW_WIREFRAME, Vector2(), p_render_data->scene_data->lod_distance_multiplier, p_render_data->scene_data->screen_mesh_lod_threshold, 1, run.start, true);
+										half_params.native_pass = half_native_pass;
+										half_params.external_prepared_render_data = p_render_data;
+										half_params.half_res_alpha = true;
+										_prepare_external_color(half_params);
 
-									if (can_fuse_half_res_composite && next_is_full_res_run) {
-										// Fuse the half-res composite directly into the start of the immediately
-										// following full-res transparent render pass on `framebuffer` to avoid a
-										// full-resolution color GMEM load+store round-trip on mobile TBDR GPUs.
-										pending_fused_half_res_composite = composite_req;
-									} else {
-										flush_standalone_half_res_composite(composite_req);
-									}
-									RD::get_singleton()->draw_command_end_label();
-								} else {
-									RenderListParameters render_list_params(render_list[RENDER_LIST_ALPHA].elements.ptr() + run.start, render_list[RENDER_LIST_ALPHA].element_info.ptr() + run.start, run.count, reverse_cull, alpha_mode, rp_uniform_set, base_specialization, get_debug_draw_mode() == RSE::VIEWPORT_DEBUG_DRAW_WIREFRAME, Vector2(), p_render_data->scene_data->lod_distance_multiplier, p_render_data->scene_data->screen_mesh_lod_threshold, p_render_data->scene_data->view_count, run.start, !is_reflection_probe);
-									if (!_select_native_pass(render_list_params.pass_mode, render_list_params.view_count, render_list_params.defer_opaque_fog, fb_format, alpha_subpass, render_list_params.native_pass)) {
-										flush_standalone_half_res_composite(pending_fused_half_res_composite);
-										ERR_FAIL_MSG("Invalid native pass selection");
-									}
-									if (prepare_external_color) {
-										render_list_params.external_prepared_render_data = p_render_data;
-										_prepare_external_color(render_list_params);
-									}
-									draw_list = RD::get_singleton()->draw_list_begin(framebuffer, RD::DRAW_DEFAULT_ALL, Vector<Color>(), 1.0f, 0, p_render_data->render_region, breadcrumb);
-									if (pending_fused_half_res_composite.active) {
-										RD::get_singleton()->draw_command_begin_label("Half-Res Composite (Fused)");
-										if (pending_fused_half_res_composite.use_bilateral && pending_fused_half_res_composite.full_back_depth.is_valid() && pending_fused_half_res_composite.half_depth.is_valid()) {
-											copy_effects->composite_premul_bilateral_in_draw_list(draw_list, fb_format, pending_fused_half_res_composite.half_color, pending_fused_half_res_composite.half_depth, pending_fused_half_res_composite.full_back_depth, pending_fused_half_res_composite.composite_half_size, pending_fused_half_res_composite.z_near, pending_fused_half_res_composite.z_far, pending_fused_half_res_composite.is_orthogonal);
-										} else {
-											copy_effects->composite_premul_in_draw_list(draw_list, fb_format, pending_fused_half_res_composite.half_color);
-										}
-										RD::get_singleton()->draw_command_end_label();
-										pending_fused_half_res_composite.active = false;
-									}
-									_render_list(draw_list, &render_list_params, 0, render_list_params.element_count);
-									RD::get_singleton()->draw_list_end();
+										Vector<Color> clear_transparent;
+										clear_transparent.push_back(Color(0.0f, 0.0f, 0.0f, 0.0f));
+										draw_list = RD::get_singleton()->draw_list_begin(half_fb, RD::DRAW_CLEAR_COLOR_0, clear_transparent, 1.0f, 0, Rect2(), breadcrumb);
+										_render_list(draw_list, &half_params, 0, half_params.element_count);
+										RD::get_singleton()->draw_list_end();
 
-									for (uint32_t ei = run.start; ei < run.start + run.count; ++ei) {
-										const GeometryInstanceSurfaceDataCache *el = render_list[RENDER_LIST_ALPHA].elements[ei];
-										if (el && el->shader && el->shader->depth_draw == SceneShaderForwardMobile::ShaderData::DEPTH_DRAW_ALWAYS) {
-											half_depth_dirty = true;
+										PendingHalfResComposite composite_req;
+										composite_req.active = true;
+										composite_req.use_bilateral = full_back_depth_tex.is_valid() && half_depth_tex.is_valid();
+										composite_req.half_color = half_color_tex;
+										composite_req.half_depth = half_depth_tex;
+										composite_req.full_back_depth = full_back_depth_tex;
+										composite_req.composite_half_size = half_size;
+										composite_req.z_near = bilateral_z_near;
+										composite_req.z_far = bilateral_z_far;
+										composite_req.is_orthogonal = bilateral_is_ortho;
+
+										bool next_is_full_res_run = false;
+										for (uint32_t nj = ri + 1; nj < alpha_runs.size(); ++nj) {
+											if (alpha_runs[nj].count == 0) {
+												continue;
+											}
+											next_is_full_res_run = !alpha_runs[nj].use_half_res;
 											break;
 										}
+
+										if (can_fuse_half_res_composite && next_is_full_res_run) {
+											// Fuse the half-res composite directly into the start of the immediately
+											// following full-res transparent render pass on `framebuffer` to avoid a
+											// full-resolution color GMEM load+store round-trip on mobile TBDR GPUs.
+											pending_fused_half_res_composite = composite_req;
+										} else {
+											flush_standalone_half_res_composite(composite_req);
+										}
+										RD::get_singleton()->draw_command_end_label();
+									} else {
+										RenderListParameters render_list_params(render_list[RENDER_LIST_ALPHA].elements.ptr() + run.start, render_list[RENDER_LIST_ALPHA].element_info.ptr() + run.start, run.count, reverse_cull, alpha_mode, rp_uniform_set, base_specialization, get_debug_draw_mode() == RSE::VIEWPORT_DEBUG_DRAW_WIREFRAME, Vector2(), p_render_data->scene_data->lod_distance_multiplier, p_render_data->scene_data->screen_mesh_lod_threshold, p_render_data->scene_data->view_count, run.start, !is_reflection_probe);
+										if (!_select_native_pass(render_list_params.pass_mode, render_list_params.view_count, render_list_params.defer_opaque_fog, fb_format, alpha_subpass, render_list_params.native_pass)) {
+											flush_standalone_half_res_composite(pending_fused_half_res_composite);
+											ERR_FAIL_MSG("Invalid native pass selection");
+										}
+										if (prepare_external_color) {
+											render_list_params.external_prepared_render_data = p_render_data;
+											_prepare_external_color(render_list_params);
+										}
+										draw_list = RD::get_singleton()->draw_list_begin(framebuffer, RD::DRAW_DEFAULT_ALL, Vector<Color>(), 1.0f, 0, p_render_data->render_region, breadcrumb);
+										if (pending_fused_half_res_composite.active) {
+											RD::get_singleton()->draw_command_begin_label("Half-Res Composite (Fused)");
+											if (pending_fused_half_res_composite.use_bilateral && pending_fused_half_res_composite.full_back_depth.is_valid() && pending_fused_half_res_composite.half_depth.is_valid()) {
+												copy_effects->composite_premul_bilateral_in_draw_list(draw_list, fb_format, pending_fused_half_res_composite.half_color, pending_fused_half_res_composite.half_depth, pending_fused_half_res_composite.full_back_depth, pending_fused_half_res_composite.composite_half_size, pending_fused_half_res_composite.z_near, pending_fused_half_res_composite.z_far, pending_fused_half_res_composite.is_orthogonal);
+											} else {
+												copy_effects->composite_premul_in_draw_list(draw_list, fb_format, pending_fused_half_res_composite.half_color);
+											}
+											RD::get_singleton()->draw_command_end_label();
+											pending_fused_half_res_composite.active = false;
+										}
+										_render_list(draw_list, &render_list_params, 0, render_list_params.element_count);
+										RD::get_singleton()->draw_list_end();
+
+										for (uint32_t ei = run.start; ei < run.start + run.count; ++ei) {
+											const GeometryInstanceSurfaceDataCache *el = render_list[RENDER_LIST_ALPHA].elements[ei];
+											if (el && el->shader && el->shader->depth_draw == SceneShaderForwardMobile::ShaderData::DEPTH_DRAW_ALWAYS) {
+												half_depth_dirty = true;
+												break;
+											}
+										}
 									}
 								}
-							}
-							DEV_ASSERT(!pending_fused_half_res_composite.active);
-							if (pending_fused_half_res_composite.active) {
-								flush_standalone_half_res_composite(pending_fused_half_res_composite);
+								DEV_ASSERT(!pending_fused_half_res_composite.active);
+								if (pending_fused_half_res_composite.active) {
+									flush_standalone_half_res_composite(pending_fused_half_res_composite);
+								}
+							};
+
+							if (has_post_alpha_split) {
+								execute_half_res_aware_segment(0u, post_alpha_split_idx);
+								external_screen_texture_warmed = true;
+								copy_screen_texture_mobile("Copy Post-Translucency Screen Texture");
+								execute_half_res_aware_segment(post_alpha_split_idx, alpha_total - post_alpha_split_idx);
+							} else {
+								execute_half_res_aware_segment(0u, alpha_total);
 							}
 							executed_order_preserving_runs = true;
 						}
 					}
 
 					if (!executed_order_preserving_runs) {
-						RenderListParameters render_list_params(render_list[RENDER_LIST_ALPHA].elements.ptr(), render_list[RENDER_LIST_ALPHA].element_info.ptr(), alpha_total, reverse_cull, alpha_mode, rp_uniform_set, base_specialization, get_debug_draw_mode() == RSE::VIEWPORT_DEBUG_DRAW_WIREFRAME, Vector2(), p_render_data->scene_data->lod_distance_multiplier, p_render_data->scene_data->screen_mesh_lod_threshold, p_render_data->scene_data->view_count, 0, !is_reflection_probe);
-						// The exact prepared key starts at subpass zero of this new list.
-						const uint32_t alpha_subpass = prepare_external_color ? 0 : RD::get_singleton()->draw_list_get_current_pass();
-						ERR_FAIL_COND_MSG(!_select_native_pass(render_list_params.pass_mode, render_list_params.view_count, render_list_params.defer_opaque_fog, fb_format, alpha_subpass, render_list_params.native_pass), "Invalid native pass selection");
-						if (prepare_external_color) {
-							render_list_params.external_prepared_render_data = p_render_data;
-							_prepare_external_color(render_list_params);
+						if (has_post_alpha_split) {
+							draw_full_res_alpha_slice(0u, post_alpha_split_idx);
+							external_screen_texture_warmed = true;
+							copy_screen_texture_mobile("Copy Post-Translucency Screen Texture");
+							draw_full_res_alpha_slice(post_alpha_split_idx, alpha_total - post_alpha_split_idx);
+						} else {
+							draw_full_res_alpha_slice(0u, alpha_total);
 						}
-
-						draw_list = RD::get_singleton()->draw_list_begin(framebuffer, RD::DRAW_DEFAULT_ALL, Vector<Color>(), 1.0f, 0, p_render_data->render_region, breadcrumb);
-						_render_list(draw_list, &render_list_params, 0, render_list_params.element_count);
-						RD::get_singleton()->draw_list_end();
 					}
 
 					if (capture_vfx_frag_ts) {
