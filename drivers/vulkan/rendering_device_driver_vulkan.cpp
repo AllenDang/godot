@@ -820,14 +820,22 @@ void RenderingDeviceDriverVulkan::_check_driver_workarounds(const VkPhysicalDevi
 				strstr(p_driver_properties->driverInfo, "Compiler Version: EV031.32.02.") != nullptr;
 	}
 
-	// Workaround for Qualcomm Adreno proprietary Vulkan/KGSL command-buffer barrier cliff:
-	// Adreno 740 hits an empirical KGSL submission stall cliff around ~115-120 pipeline barriers
-	// in a single VkCommandBuffer (+120..180 ms/frame on heavy multi-wave VFX scenes). Splitting
-	// at level and intra-level compute-list boundaries once a CB accumulates >= 96 barriers keeps
-	// each CB safely below the cliff via semaphore-chained submission with zero splits on normal frames.
+	// Workaround for Qualcomm Adreno proprietary Vulkan/KGSL command-buffer barrier/dispatch cliff:
+	// Adreno 740 hits severe KGSL submission/CP stalls when a single VkCommandBuffer accumulates
+	// too many compute barriers/dispatches (~60-115 barriers). Splitting at level and intra-level
+	// compute-list boundaries once a CB reaches 48 barriers keeps normal frames (<= 30 barriers)
+	// at 0 splits while unlocking full Adreno 740 Turbo DVFS & zero >100ms hitches on 52-88 VFX
+	// stress scenes. Supports optional ANGE_VFX_ADRENO_MAX_BARRIERS env override for A/B tuning.
 	if (p_device_properties.vendorID == RenderingContextDriver::Vendor::VENDOR_QUALCOMM &&
 			strstr(p_device_properties.deviceName, "Turnip") == nullptr) {
-		driver_workarounds.max_barriers_per_command_buffer = 96u;
+		uint32_t max_barriers = 48u;
+		if (const char *env = getenv("ANGE_VFX_ADRENO_MAX_BARRIERS")) {
+			const int parsed = atoi(env);
+			if (parsed >= 0) {
+				max_barriers = uint32_t(parsed);
+			}
+		}
+		driver_workarounds.max_barriers_per_command_buffer = max_barriers;
 	}
 }
 
