@@ -4319,7 +4319,24 @@ void RenderingDeviceGraph::end(bool p_reorder_commands, bool p_full_barriers, RD
 
 				const bool coalesced_from_prev = compute_pass_open;
 				if (coalesced_from_prev) {
-					driver->command_compute_memory_barrier(r_command_buffer);
+					bool level_needs_draw_indirect = false;
+					for (uint32_t ci = 0; ci < level_command_count; ++ci) {
+						const RecordedCommand *cmd = reinterpret_cast<const RecordedCommand *>(&command_data[command_data_offsets[level_command_ptr[ci].index]]);
+						if (cmd->self_stages.has_flag(RDD::PIPELINE_STAGE_DRAW_INDIRECT_BIT) ||
+								cmd->memory_barrier.dst_access.has_flag(RDD::BARRIER_ACCESS_INDIRECT_COMMAND_READ_BIT)) {
+							level_needs_draw_indirect = true;
+							break;
+						}
+					}
+					if (level_needs_draw_indirect) {
+						driver->command_compute_memory_barrier(r_command_buffer);
+					} else {
+						// Narrow compute-to-compute barrier when no command in the upcoming coalesced
+						// level reads indirect dispatch arguments: omits DRAW_INDIRECT_BIT /
+						// INDIRECT_COMMAND_READ_BIT to avoid Qualcomm Adreno CP sync stalls while
+						// preserving full compute shader write-to-read/write visibility.
+						driver->command_compute_memory_barrier_compute_only(r_command_buffer);
+					}
 					++workarounds_state.cb_barrier_count;
 				} else {
 					_group_barriers_for_render_commands(r_command_buffer, level_command_ptr, level_command_count, p_full_barriers);

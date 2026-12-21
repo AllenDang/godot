@@ -1779,6 +1779,346 @@ void RenderForwardMobile::_render_scene(RenderDataRD *p_render_data, const Color
 			}
 		};
 
+		// Shared non-merged transparent pass executor used by both standard Forward Mobile
+		// and FloraTileVis (mobile subpass + desktop tile compute) when merge_transparent_pass
+		// is false. Preserves exact (render_priority, reverse_depth) order, offloads eligible
+		// external volumetric VFX runs to half-res with bilateral upsample/fusion, brackets
+		// ANGE VFX fragment timestamps, and fuses Flora's translucent callback into the final
+		// full-res draw list whenever possible.
+		auto render_unmerged_transparent_pass = [&](RID p_target_fb, RD::FramebufferFormatID p_target_fb_format, bool p_prepare_external_color, bool p_has_post_alpha_split, uint32_t p_post_alpha_split_idx, bool p_depth_copied_this_frame, bool p_invoke_flora_translucent, bool p_flora_defer_fog, bool p_flora_has_velocity) {
+			if (render_list[RENDER_LIST_ALPHA].element_info.size() == 0) {
+				if (p_invoke_flora_translucent) {
+					rb->get_flora_subpass_resolve_callback().call(int64_t(0), int64_t(p_target_fb_format), int64_t(-2), p_render_data, p_flora_defer_fog, p_flora_has_velocity);
+				}
+				return;
+			}
+
+			RD::get_singleton()->draw_command_begin_label("Render Transparent Pass");
+			RENDER_TIMESTAMP("Render Transparent");
+
+			// Route A [A3]: Preserve exact sorted (render_priority, reverse_depth) order
+			// across RENDER_LIST_ALPHA with ZERO element reordering. Only contiguous eligible
+			// half-res segments offload to the premultiplied half-res target (bounded to
+			// kMaxHalfResPasses; smallest excess runs demote cleanly back to full-res).
+			const uint32_t alpha_total = render_list[RENDER_LIST_ALPHA].elements.size();
+			const bool opaque_render_buffers = p_render_data->render_buffers.is_valid();
+			const bool can_use_half_res = p_prepare_external_color && !is_reflection_probe && !is_multiview && !use_msaa &&
+					rb_data.is_valid() && p_render_data->scene_data->view_count == 1 &&
+					p_render_data->render_region == Rect2();
+
+			uint32_t half_res_count = 0;
+			LocalVector<uint8_t> half_flags;
+			if (can_use_half_res) {
+				for (uint32_t ai = 0; ai < alpha_total; ++ai) {
+					if (_is_half_res_alpha_surface(render_list[RENDER_LIST_ALPHA].elements[ai])) {
+						++half_res_count;
+					}
+				}
+				if (half_res_count > 0) {
+					half_flags.resize(alpha_total);
+					for (uint32_t ai = 0; ai < alpha_total; ++ai) {
+						half_flags[ai] = _is_half_res_alpha_surface(render_list[RENDER_LIST_ALPHA].elements[ai]) ? 1u : 0u;
+					}
+				}
+			}
+
+			rp_uniform_set = _setup_render_pass_uniform_set(RENDER_LIST_ALPHA, p_render_data, is_multiview, radiance_texture, samplers, true);
+
+			const bool capture_vfx_frag_ts = p_prepare_external_color && !is_reflection_probe && !is_multiview &&
+					RD::get_singleton() != nullptr
+#ifdef ANDROID_ENABLED
+					// 15 Hz cadence on Android (every 4 frames) lets ANGE's governor EMA react
+					// to 2K fragment overdraw in ~67ms while cutting timestamp query pairs by 75%.
+					&& ((RSG::rasterizer->get_frame_number() % 4u) == 0u)
+#endif
+					;
+			if (capture_vfx_frag_ts) {
+				RD::get_singleton()->capture_timestamp("ange_vfx_frag_b");
+			}
+			const PassMode alpha_mode = p_prepare_external_color ? PASS_MODE_COLOR_TRANSPARENT : PASS_MODE_COLOR;
+			bool flora_translucent_invoked = false;
+
+			auto invoke_flora_translucent_in_draw_list = [&](RD::DrawListID p_draw_list) {
+				if (!p_invoke_flora_translucent || flora_translucent_invoked) {
+					return;
+				}
+				rb->get_flora_subpass_resolve_callback().call(int64_t(p_draw_list), int64_t(p_target_fb_format), -2 - int64_t(RD::get_singleton()->draw_list_get_current_pass()), p_render_data, p_flora_defer_fog, p_flora_has_velocity);
+				flora_translucent_invoked = true;
+			};
+
+			auto draw_full_res_alpha_slice = [&](uint32_t p_start, uint32_t p_count, bool p_invoke_flora_cb) {
+				if (p_count == 0u) {
+					return;
+				}
+				RenderListParameters render_list_params(render_list[RENDER_LIST_ALPHA].elements.ptr() + p_start, render_list[RENDER_LIST_ALPHA].element_info.ptr() + p_start, p_count, reverse_cull, alpha_mode, rp_uniform_set, base_specialization, get_debug_draw_mode() == RSE::VIEWPORT_DEBUG_DRAW_WIREFRAME, Vector2(), p_render_data->scene_data->lod_distance_multiplier, p_render_data->scene_data->screen_mesh_lod_threshold, p_render_data->scene_data->view_count, p_start, !is_reflection_probe);
+				// Every non-merged transparent slice opens a fresh single-pass draw list at subpass 0.
+				ERR_FAIL_COND_MSG(!_select_native_pass(render_list_params.pass_mode, render_list_params.view_count, render_list_params.defer_opaque_fog, p_target_fb_format, 0u, render_list_params.native_pass), "Invalid native pass selection");
+				if (p_prepare_external_color) {
+					render_list_params.external_prepared_render_data = p_render_data;
+					_prepare_external_color(render_list_params);
+				}
+
+				RD::DrawListID alpha_draw_list = RD::get_singleton()->draw_list_begin(p_target_fb, RD::DRAW_DEFAULT_ALL, Vector<Color>(), 1.0f, 0, p_render_data->render_region, breadcrumb);
+				_render_list(alpha_draw_list, &render_list_params, 0, render_list_params.element_count);
+				if (p_invoke_flora_cb) {
+					invoke_flora_translucent_in_draw_list(alpha_draw_list);
+				}
+				RD::get_singleton()->draw_list_end();
+			};
+
+			bool executed_order_preserving_runs = false;
+			if (half_res_count > 0) {
+				RID half_color_tex;
+				RID half_depth_tex;
+				RID half_depth_fb;
+				Size2i half_size;
+				RID half_fb = rb_data->ensure_half_res_alpha_fb(half_color_tex, half_depth_tex, half_depth_fb, half_size);
+				if (!p_depth_copied_this_frame || !rb->has_texture(RB_SCOPE_BUFFERS, RB_TEX_BACK_DEPTH)) {
+					_render_buffers_ensure_depth_texture(p_render_data);
+					_render_buffers_copy_depth_texture(p_render_data, use_msaa && !supports_depth_resolve);
+				}
+				RID full_back_depth_tex = rb->has_texture(RB_SCOPE_BUFFERS, RB_TEX_BACK_DEPTH)
+						? rb->get_texture(RB_SCOPE_BUFFERS, RB_TEX_BACK_DEPTH)
+						: RID();
+				RID src_depth_tex = full_back_depth_tex.is_valid()
+						? full_back_depth_tex
+						: rb->get_depth_texture();
+				NativePassSelection half_native_pass;
+				const bool half_ready = half_fb.is_valid() && half_color_tex.is_valid() && half_depth_tex.is_valid() && half_depth_fb.is_valid() && src_depth_tex.is_valid() &&
+						_select_native_pass(alpha_mode, 1, false, RD::get_singleton()->framebuffer_get_format(half_fb), 0, half_native_pass);
+				if (half_ready) {
+#if defined(ANDROID_ENABLED) || defined(IOS_ENABLED)
+					// Mobile TBDR (Adreno GMEM / Mali Tile / Apple Tile): cap at 2 half-res
+					// passes per frame so multi-emitter combat scenes do not fragment Adreno
+					// GMEM sub-passes (+4.85 ms SubVP split regression observed at 4u).
+					constexpr uint32_t kMaxHalfResPasses = 2u;
+#else
+					constexpr uint32_t kMaxHalfResPasses = 3u;
+#endif
+					copy_effects->copy_depth_to_fb(src_depth_tex, half_depth_fb);
+					_setup_environment(p_render_data, false, half_size, half_size, p_default_bg_color, opaque_render_buffers);
+					half_res_alpha_modified_scene_ubo = true;
+					RID half_rp_uniform_set = _setup_render_pass_uniform_set(RENDER_LIST_ALPHA, p_render_data, is_multiview, radiance_texture, samplers, true);
+
+					bool half_depth_dirty = false;
+					const float bilateral_z_near = p_render_data->scene_data->cam_projection.get_z_near();
+					const float bilateral_z_far = p_render_data->scene_data->cam_projection.get_z_far();
+					const bool bilateral_is_ortho = p_render_data->scene_data->cam_orthogonal;
+
+					struct PendingHalfResComposite {
+						bool active = false;
+						bool use_bilateral = false;
+						RID half_color;
+						RID half_depth;
+						RID full_back_depth;
+						Size2i composite_half_size;
+						float z_near = 0.05f;
+						float z_far = 4000.0f;
+						bool is_orthogonal = false;
+					};
+					PendingHalfResComposite pending_fused_half_res_composite;
+
+					const bool can_fuse_half_res_composite =
+							p_target_fb.is_valid() &&
+							p_target_fb_format != RD::INVALID_FORMAT_ID &&
+							!using_subpass_post_process &&
+							!is_multiview &&
+							!use_msaa &&
+							p_render_data->scene_data->view_count == 1 &&
+							rb->get_view_count() == 1 &&
+							rb->get_msaa_3d() == RSE::VIEWPORT_MSAA_DISABLED &&
+							rb->get_vrs_mode() == RSE::VIEWPORT_VRS_DISABLED &&
+							!rb->has_texture(RB_SCOPE_VRS, RB_TEXTURE) &&
+							RD::get_singleton()->framebuffer_format_get_texture_samples(p_target_fb_format, 0) == RD::TEXTURE_SAMPLES_1;
+
+					auto composite_in_open_draw_list = [&](RD::DrawListID p_draw_list, PendingHalfResComposite &p_pending) {
+						if (!p_pending.active) {
+							return;
+						}
+						RD::get_singleton()->draw_command_begin_label("Half-Res Composite (Fused)");
+						if (p_pending.use_bilateral && p_pending.full_back_depth.is_valid() && p_pending.half_depth.is_valid()) {
+							copy_effects->composite_premul_bilateral_in_draw_list(p_draw_list, p_target_fb_format, p_pending.half_color, p_pending.half_depth, p_pending.full_back_depth, p_pending.composite_half_size, p_pending.z_near, p_pending.z_far, p_pending.is_orthogonal);
+						} else {
+							copy_effects->composite_premul_in_draw_list(p_draw_list, p_target_fb_format, p_pending.half_color);
+						}
+						RD::get_singleton()->draw_command_end_label();
+						p_pending.active = false;
+					};
+
+					auto flush_standalone_half_res_composite = [&](PendingHalfResComposite &p_pending) {
+						if (!p_pending.active) {
+							return;
+						}
+						// Use a color-only framebuffer when non-MSAA so mobile TBDR GPUs (Adreno/Mali)
+						// do not load/store full-res depth out of GMEM during the bilateral color composite.
+						RID composite_fb = p_target_fb;
+						if (rb->get_msaa_3d() == RSE::VIEWPORT_MSAA_DISABLED && rb->get_view_count() == 1) {
+							RID color_only_tex = rb->get_internal_texture();
+							if (color_only_tex.is_valid()) {
+								RID candidate_fb = FramebufferCacheRD::get_singleton()->get_cache(color_only_tex);
+								if (candidate_fb.is_valid()) {
+									composite_fb = candidate_fb;
+								}
+							}
+						}
+						if (p_pending.use_bilateral && p_pending.full_back_depth.is_valid() && p_pending.half_depth.is_valid()) {
+							copy_effects->composite_premul_bilateral_to_fb(p_pending.half_color, p_pending.half_depth, p_pending.full_back_depth, p_pending.composite_half_size, p_pending.z_near, p_pending.z_far, p_pending.is_orthogonal, composite_fb, p_render_data->render_region);
+						} else {
+							copy_effects->composite_premul_to_fb(p_pending.half_color, composite_fb, p_render_data->render_region);
+						}
+						p_pending.active = false;
+					};
+
+					auto execute_half_res_aware_segment = [&](uint32_t p_seg_start, uint32_t p_seg_count, bool p_is_final_segment) {
+						if (p_seg_count == 0u) {
+							return;
+						}
+						LocalVector<AlphaDrawRun> alpha_runs;
+						plan_order_preserving_alpha_runs(half_flags.ptr() + p_seg_start, p_seg_count, kMaxHalfResPasses, alpha_runs);
+						uint32_t last_non_empty_run_idx = UINT32_MAX;
+						for (uint32_t ri = 0; ri < alpha_runs.size(); ++ri) {
+							if (alpha_runs[ri].count > 0) {
+								last_non_empty_run_idx = ri;
+							}
+						}
+						for (uint32_t ri = 0; ri < alpha_runs.size(); ++ri) {
+							AlphaDrawRun run = alpha_runs[ri];
+							run.start += p_seg_start;
+							if (run.count == 0) {
+								continue;
+							}
+							const bool is_final_run = p_is_final_segment && (ri == last_non_empty_run_idx);
+							if (run.use_half_res) {
+								if (pending_fused_half_res_composite.active) {
+									flush_standalone_half_res_composite(pending_fused_half_res_composite);
+								}
+								RD::get_singleton()->draw_command_begin_label("Half-Res Translucent Particles Run");
+								if (half_depth_dirty) {
+									_render_buffers_copy_depth_texture(p_render_data, false);
+									full_back_depth_tex = rb->has_texture(RB_SCOPE_BUFFERS, RB_TEX_BACK_DEPTH)
+											? rb->get_texture(RB_SCOPE_BUFFERS, RB_TEX_BACK_DEPTH)
+											: RID();
+									RID cur_depth_tex = full_back_depth_tex.is_valid() ? full_back_depth_tex : rb->get_depth_texture();
+									if (cur_depth_tex.is_valid()) {
+										copy_effects->copy_depth_to_fb(cur_depth_tex, half_depth_fb);
+									}
+									half_depth_dirty = false;
+								}
+								RenderListParameters half_params(render_list[RENDER_LIST_ALPHA].elements.ptr() + run.start, render_list[RENDER_LIST_ALPHA].element_info.ptr() + run.start, run.count, reverse_cull, alpha_mode, half_rp_uniform_set, base_specialization, get_debug_draw_mode() == RSE::VIEWPORT_DEBUG_DRAW_WIREFRAME, Vector2(), p_render_data->scene_data->lod_distance_multiplier, p_render_data->scene_data->screen_mesh_lod_threshold, 1, run.start, true);
+								half_params.native_pass = half_native_pass;
+								half_params.external_prepared_render_data = p_render_data;
+								half_params.half_res_alpha = true;
+								_prepare_external_color(half_params);
+
+								Vector<Color> clear_transparent;
+								clear_transparent.push_back(Color(0.0f, 0.0f, 0.0f, 0.0f));
+								RD::DrawListID half_draw_list = RD::get_singleton()->draw_list_begin(half_fb, RD::DRAW_CLEAR_COLOR_0, clear_transparent, 1.0f, 0, Rect2(), breadcrumb);
+								_render_list(half_draw_list, &half_params, 0, half_params.element_count);
+								RD::get_singleton()->draw_list_end();
+
+								PendingHalfResComposite composite_req;
+								composite_req.active = true;
+								composite_req.use_bilateral = full_back_depth_tex.is_valid() && half_depth_tex.is_valid();
+								composite_req.half_color = half_color_tex;
+								composite_req.half_depth = half_depth_tex;
+								composite_req.full_back_depth = full_back_depth_tex;
+								composite_req.composite_half_size = half_size;
+								composite_req.z_near = bilateral_z_near;
+								composite_req.z_far = bilateral_z_far;
+								composite_req.is_orthogonal = bilateral_is_ortho;
+
+								bool next_is_full_res_run = false;
+								for (uint32_t nj = ri + 1; nj < alpha_runs.size(); ++nj) {
+									if (alpha_runs[nj].count == 0) {
+										continue;
+									}
+									next_is_full_res_run = !alpha_runs[nj].use_half_res;
+									break;
+								}
+
+								if (can_fuse_half_res_composite && next_is_full_res_run) {
+									// Fuse the half-res composite directly into the start of the immediately
+									// following full-res transparent render pass on `p_target_fb` to avoid a
+									// full-resolution color GMEM load+store round-trip on mobile TBDR GPUs.
+									pending_fused_half_res_composite = composite_req;
+								} else if (can_fuse_half_res_composite && is_final_run && p_invoke_flora_translucent && rb->has_flora_translucent()) {
+									// Fuse the final half-res composite directly with Flora's translucent pass
+									// on `p_target_fb` so mobile TBDR GPUs avoid an extra full-res color round-trip.
+									RD::DrawListID fused_draw_list = RD::get_singleton()->draw_list_begin(p_target_fb, RD::DRAW_DEFAULT_ALL, Vector<Color>(), 1.0f, 0, p_render_data->render_region, breadcrumb);
+									composite_in_open_draw_list(fused_draw_list, composite_req);
+									invoke_flora_translucent_in_draw_list(fused_draw_list);
+									RD::get_singleton()->draw_list_end();
+								} else {
+									flush_standalone_half_res_composite(composite_req);
+								}
+								RD::get_singleton()->draw_command_end_label();
+							} else {
+								RenderListParameters render_list_params(render_list[RENDER_LIST_ALPHA].elements.ptr() + run.start, render_list[RENDER_LIST_ALPHA].element_info.ptr() + run.start, run.count, reverse_cull, alpha_mode, rp_uniform_set, base_specialization, get_debug_draw_mode() == RSE::VIEWPORT_DEBUG_DRAW_WIREFRAME, Vector2(), p_render_data->scene_data->lod_distance_multiplier, p_render_data->scene_data->screen_mesh_lod_threshold, p_render_data->scene_data->view_count, run.start, !is_reflection_probe);
+								if (!_select_native_pass(render_list_params.pass_mode, render_list_params.view_count, render_list_params.defer_opaque_fog, p_target_fb_format, 0u, render_list_params.native_pass)) {
+									flush_standalone_half_res_composite(pending_fused_half_res_composite);
+									ERR_FAIL_MSG("Invalid native pass selection");
+								}
+								if (p_prepare_external_color) {
+									render_list_params.external_prepared_render_data = p_render_data;
+									_prepare_external_color(render_list_params);
+								}
+								RD::DrawListID full_draw_list = RD::get_singleton()->draw_list_begin(p_target_fb, RD::DRAW_DEFAULT_ALL, Vector<Color>(), 1.0f, 0, p_render_data->render_region, breadcrumb);
+								composite_in_open_draw_list(full_draw_list, pending_fused_half_res_composite);
+								_render_list(full_draw_list, &render_list_params, 0, render_list_params.element_count);
+								if (is_final_run && p_invoke_flora_translucent) {
+									invoke_flora_translucent_in_draw_list(full_draw_list);
+								}
+								RD::get_singleton()->draw_list_end();
+
+								for (uint32_t ei = run.start; ei < run.start + run.count; ++ei) {
+									const GeometryInstanceSurfaceDataCache *el = render_list[RENDER_LIST_ALPHA].elements[ei];
+									if (el && el->shader && el->shader->depth_draw == SceneShaderForwardMobile::ShaderData::DEPTH_DRAW_ALWAYS) {
+										half_depth_dirty = true;
+										break;
+									}
+								}
+							}
+						}
+						DEV_ASSERT(!pending_fused_half_res_composite.active);
+						if (pending_fused_half_res_composite.active) {
+							flush_standalone_half_res_composite(pending_fused_half_res_composite);
+						}
+					};
+
+					if (p_has_post_alpha_split) {
+						execute_half_res_aware_segment(0u, p_post_alpha_split_idx, false);
+						external_screen_texture_warmed = true;
+						copy_screen_texture_mobile("Copy Post-Translucency Screen Texture");
+						execute_half_res_aware_segment(p_post_alpha_split_idx, alpha_total - p_post_alpha_split_idx, true);
+					} else {
+						execute_half_res_aware_segment(0u, alpha_total, true);
+					}
+					executed_order_preserving_runs = true;
+				}
+			}
+
+			if (!executed_order_preserving_runs) {
+				if (p_has_post_alpha_split) {
+					draw_full_res_alpha_slice(0u, p_post_alpha_split_idx, false);
+					external_screen_texture_warmed = true;
+					copy_screen_texture_mobile("Copy Post-Translucency Screen Texture");
+					draw_full_res_alpha_slice(p_post_alpha_split_idx, alpha_total - p_post_alpha_split_idx, p_invoke_flora_translucent);
+				} else {
+					draw_full_res_alpha_slice(0u, alpha_total, p_invoke_flora_translucent);
+				}
+			}
+
+			if (capture_vfx_frag_ts) {
+				RD::get_singleton()->capture_timestamp("ange_vfx_frag_e");
+			}
+
+			if (p_invoke_flora_translucent && !flora_translucent_invoked) {
+				rb->get_flora_subpass_resolve_callback().call(int64_t(0), int64_t(p_target_fb_format), int64_t(-2), p_render_data, p_flora_defer_fog, p_flora_has_velocity);
+			}
+
+			RD::get_singleton()->draw_command_end_label(); // Render Transparent Pass
+		};
+
 		if (use_flora_tile_vis) {
 			RendererRD::FloraTileVisPassConfig flora_cfg = RendererRD::FloraTileVis::prepare_pass(
 					rb,
@@ -1872,12 +2212,19 @@ void RenderForwardMobile::_render_scene(RenderDataRD *p_render_data, const Color
 						mobile_fog.finish(rb);
 					}
 					fb_format = RD::get_singleton()->framebuffer_get_format(framebuffer);
+					if (!is_reflection_probe && p_render_data->scene_data->view_count == 1) {
+						last_external_transparent_fb_format = fb_format;
+						last_external_transparent_subpass = 0;
+					}
 
+					bool depth_copied_this_frame = false;
 					if (scene_state.used_depth_texture || global_surface_data.depth_texture_used) {
 						_render_buffers_ensure_depth_texture(p_render_data);
-						if (scene_state.used_depth_texture) {
+						if (scene_state.used_depth_texture || (!is_reflection_probe && !external_depth_texture_warmed)) {
+							external_depth_texture_warmed = true;
 							aerial_perspective.record_scene_depth_copy(false);
 							_render_buffers_copy_depth_texture(p_render_data, false);
+							depth_copied_this_frame = true;
 						}
 					}
 
@@ -1896,37 +2243,7 @@ void RenderForwardMobile::_render_scene(RenderDataRD *p_render_data, const Color
 						}
 					}
 
-					if (render_list[RENDER_LIST_ALPHA].element_info.size() > 0) {
-						RD::get_singleton()->draw_command_begin_label("Render Transparent Pass");
-						RENDER_TIMESTAMP("Render Transparent");
-						const uint32_t alpha_total = render_list[RENDER_LIST_ALPHA].elements.size();
-						rp_uniform_set = _setup_render_pass_uniform_set(RENDER_LIST_ALPHA, p_render_data, is_multiview, radiance_texture, samplers, true);
-						const PassMode alpha_mode = prepare_external_color ? PASS_MODE_COLOR_TRANSPARENT : PASS_MODE_COLOR;
-						auto draw_flora_alpha_slice = [&](uint32_t p_start, uint32_t p_count, bool p_invoke_flora_cb) {
-							RenderListParameters render_list_params(render_list[RENDER_LIST_ALPHA].elements.ptr() + p_start, render_list[RENDER_LIST_ALPHA].element_info.ptr() + p_start, p_count, reverse_cull, alpha_mode, rp_uniform_set, base_specialization, get_debug_draw_mode() == RSE::VIEWPORT_DEBUG_DRAW_WIREFRAME, Vector2(), p_render_data->scene_data->lod_distance_multiplier, p_render_data->scene_data->screen_mesh_lod_threshold, p_render_data->scene_data->view_count, p_start, !is_reflection_probe);
-							ERR_FAIL_COND_MSG(!_select_native_pass(render_list_params.pass_mode, render_list_params.view_count, render_list_params.defer_opaque_fog, fb_format, 0, render_list_params.native_pass), "Invalid native pass selection");
-							if (prepare_external_color) {
-								render_list_params.external_prepared_render_data = p_render_data;
-								_prepare_external_color(render_list_params);
-							}
-							draw_list = RD::get_singleton()->draw_list_begin(framebuffer, RD::DRAW_DEFAULT_ALL, Vector<Color>(), 1.0f, 0, p_render_data->render_region, breadcrumb);
-							_render_list(draw_list, &render_list_params, 0, render_list_params.element_count);
-							if (p_invoke_flora_cb) {
-								rb->get_flora_subpass_resolve_callback().call(int64_t(draw_list), int64_t(fb_format), -2 - int64_t(RD::get_singleton()->draw_list_get_current_pass()), p_render_data, flora_cfg.defer_fog, flora_cfg.has_velocity);
-							}
-							RD::get_singleton()->draw_list_end();
-						};
-						if (has_post_alpha_split) {
-							draw_flora_alpha_slice(0u, post_alpha_split_idx, false);
-							copy_screen_texture_mobile("Copy Post-Translucency Screen Texture");
-							draw_flora_alpha_slice(post_alpha_split_idx, alpha_total - post_alpha_split_idx, true);
-						} else {
-							draw_flora_alpha_slice(0u, alpha_total, true);
-						}
-						RD::get_singleton()->draw_command_end_label();
-					} else {
-						rb->get_flora_subpass_resolve_callback().call(int64_t(0), int64_t(fb_format), int64_t(-2), p_render_data, flora_cfg.defer_fog, flora_cfg.has_velocity);
-					}
+					render_unmerged_transparent_pass(framebuffer, fb_format, prepare_external_color, has_post_alpha_split, post_alpha_split_idx, depth_copied_this_frame, true, flora_cfg.defer_fog, flora_cfg.has_velocity);
 				}
 			} else {
 				// Desktop IMR 8x8 Tile VisID Bitmask DispatchIndirect Compute Resolve path.
@@ -1989,11 +2306,18 @@ void RenderForwardMobile::_render_scene(RenderDataRD *p_render_data, const Color
 					if (defer_fog) {
 						mobile_fog.finish(rb);
 					}
+					if (!is_reflection_probe && p_render_data->scene_data->view_count == 1) {
+						last_external_transparent_fb_format = fb_format;
+						last_external_transparent_subpass = 0;
+					}
+					bool depth_copied_this_frame = false;
 					if (scene_state.used_depth_texture || global_surface_data.depth_texture_used) {
 						_render_buffers_ensure_depth_texture(p_render_data);
-						if (scene_state.used_depth_texture) {
+						if (scene_state.used_depth_texture || (!is_reflection_probe && !external_depth_texture_warmed)) {
+							external_depth_texture_warmed = true;
 							aerial_perspective.record_scene_depth_copy(false);
 							_render_buffers_copy_depth_texture(p_render_data, false);
+							depth_copied_this_frame = true;
 						}
 					}
 					dispatch_late_particle_collision_phase(RD::get_singleton(), p_render_data, is_reflection_probe);
@@ -2011,37 +2335,7 @@ void RenderForwardMobile::_render_scene(RenderDataRD *p_render_data, const Color
 						}
 					}
 
-					if (render_list[RENDER_LIST_ALPHA].element_info.size() > 0) {
-						RD::get_singleton()->draw_command_begin_label("Render Transparent Pass");
-						RENDER_TIMESTAMP("Render Transparent");
-						const uint32_t alpha_total = render_list[RENDER_LIST_ALPHA].elements.size();
-						rp_uniform_set = _setup_render_pass_uniform_set(RENDER_LIST_ALPHA, p_render_data, is_multiview, radiance_texture, samplers, true);
-						const PassMode alpha_mode = prepare_external_color ? PASS_MODE_COLOR_TRANSPARENT : PASS_MODE_COLOR;
-						auto draw_desktop_flora_alpha_slice = [&](uint32_t p_start, uint32_t p_count, bool p_invoke_flora_cb) {
-							RenderListParameters render_list_params(render_list[RENDER_LIST_ALPHA].elements.ptr() + p_start, render_list[RENDER_LIST_ALPHA].element_info.ptr() + p_start, p_count, reverse_cull, alpha_mode, rp_uniform_set, base_specialization, get_debug_draw_mode() == RSE::VIEWPORT_DEBUG_DRAW_WIREFRAME, Vector2(), p_render_data->scene_data->lod_distance_multiplier, p_render_data->scene_data->screen_mesh_lod_threshold, p_render_data->scene_data->view_count, p_start, !is_reflection_probe);
-							ERR_FAIL_COND_MSG(!_select_native_pass(render_list_params.pass_mode, render_list_params.view_count, render_list_params.defer_opaque_fog, fb_format, 0, render_list_params.native_pass), "Invalid native pass selection");
-							if (prepare_external_color) {
-								render_list_params.external_prepared_render_data = p_render_data;
-								_prepare_external_color(render_list_params);
-							}
-							draw_list = RD::get_singleton()->draw_list_begin(post_flora_fb, RD::DRAW_DEFAULT_ALL, Vector<Color>(), 1.0f, 0, p_render_data->render_region, breadcrumb);
-							_render_list(draw_list, &render_list_params, 0, render_list_params.element_count);
-							if (p_invoke_flora_cb) {
-								rb->get_flora_subpass_resolve_callback().call(int64_t(draw_list), int64_t(fb_format), -2 - int64_t(RD::get_singleton()->draw_list_get_current_pass()), p_render_data, flora_cfg.defer_fog, flora_cfg.has_velocity);
-							}
-							RD::get_singleton()->draw_list_end();
-						};
-						if (has_post_alpha_split) {
-							draw_desktop_flora_alpha_slice(0u, post_alpha_split_idx, false);
-							copy_screen_texture_mobile("Copy Post-Translucency Screen Texture");
-							draw_desktop_flora_alpha_slice(post_alpha_split_idx, alpha_total - post_alpha_split_idx, true);
-						} else {
-							draw_desktop_flora_alpha_slice(0u, alpha_total, true);
-						}
-						RD::get_singleton()->draw_command_end_label();
-					} else {
-						rb->get_flora_subpass_resolve_callback().call(int64_t(0), int64_t(fb_format), int64_t(-2), p_render_data, flora_cfg.defer_fog, flora_cfg.has_velocity);
-					}
+					render_unmerged_transparent_pass(post_flora_fb, fb_format, prepare_external_color, has_post_alpha_split, post_alpha_split_idx, depth_copied_this_frame, true, flora_cfg.defer_fog, flora_cfg.has_velocity);
 				}
 			}
 		} else {
@@ -2212,6 +2506,7 @@ void RenderForwardMobile::_render_scene(RenderDataRD *p_render_data, const Color
 					WARN_PRINT_ONCE("MSAA Depth buffer resolve is not supported on this platform.");
 				}
 
+				bool depth_copied_this_frame = false;
 				if (scene_state.used_depth_texture || global_surface_data.depth_texture_used) {
 					_render_buffers_ensure_depth_texture(p_render_data);
 
@@ -2220,6 +2515,7 @@ void RenderForwardMobile::_render_scene(RenderDataRD *p_render_data, const Color
 						// Copy depth texture to backbuffer so we can read from it.
 						aerial_perspective.record_scene_depth_copy(use_msaa && !supports_depth_resolve);
 						_render_buffers_copy_depth_texture(p_render_data, use_msaa && !supports_depth_resolve); // Note, once fallback for has_depth_texture_override works, we also don't need to do our resolve here.
+						depth_copied_this_frame = true;
 					}
 				}
 
@@ -2241,297 +2537,7 @@ void RenderForwardMobile::_render_scene(RenderDataRD *p_render_data, const Color
 					}
 				}
 
-				if (render_list[RENDER_LIST_ALPHA].element_info.size() > 0) {
-					RD::get_singleton()->draw_command_begin_label("Render Transparent Pass");
-					RENDER_TIMESTAMP("Render Transparent");
-
-					// Route A [A3]: Preserve exact sorted (render_priority, reverse_depth) order
-					// across RENDER_LIST_ALPHA with ZERO element reordering. Only contiguous eligible
-					// half-res segments offload to the premultiplied half-res target (bounded to
-					// max_half_res_passes = 3; smallest excess runs demote cleanly back to full-res).
-					const uint32_t alpha_total = render_list[RENDER_LIST_ALPHA].elements.size();
-					const bool opaque_render_buffers = p_render_data->render_buffers.is_valid();
-					const bool can_use_half_res = prepare_external_color && !is_reflection_probe && !is_multiview && !use_msaa &&
-							rb_data.is_valid() && p_render_data->scene_data->view_count == 1 &&
-							p_render_data->render_region == Rect2();
-
-					uint32_t half_res_count = 0;
-					LocalVector<uint8_t> half_flags;
-					if (can_use_half_res) {
-						for (uint32_t ai = 0; ai < alpha_total; ++ai) {
-							if (_is_half_res_alpha_surface(render_list[RENDER_LIST_ALPHA].elements[ai])) {
-								++half_res_count;
-							}
-						}
-						if (half_res_count > 0) {
-							half_flags.resize(alpha_total);
-							for (uint32_t ai = 0; ai < alpha_total; ++ai) {
-								half_flags[ai] = _is_half_res_alpha_surface(render_list[RENDER_LIST_ALPHA].elements[ai]) ? 1u : 0u;
-							}
-						}
-					}
-
-					rp_uniform_set = _setup_render_pass_uniform_set(RENDER_LIST_ALPHA, p_render_data, is_multiview, radiance_texture, samplers, true);
-
-					const bool capture_vfx_frag_ts = prepare_external_color && !is_reflection_probe && !is_multiview &&
-							RD::get_singleton() != nullptr
-#ifdef ANDROID_ENABLED
-							// 15 Hz cadence on Android (every 4 frames) lets ANGE's governor EMA react
-							// to 2K fragment overdraw in ~67ms while cutting timestamp query pairs by 75%.
-							&& ((RSG::rasterizer->get_frame_number() % 4u) == 0u)
-#endif
-							;
-					if (capture_vfx_frag_ts) {
-						RD::get_singleton()->capture_timestamp("ange_vfx_frag_b");
-					}
-					const PassMode alpha_mode = prepare_external_color ? PASS_MODE_COLOR_TRANSPARENT : PASS_MODE_COLOR;
-
-					auto draw_full_res_alpha_slice = [&](uint32_t p_start, uint32_t p_count) {
-						if (p_count == 0u) {
-							return;
-						}
-						RenderListParameters render_list_params(render_list[RENDER_LIST_ALPHA].elements.ptr() + p_start, render_list[RENDER_LIST_ALPHA].element_info.ptr() + p_start, p_count, reverse_cull, alpha_mode, rp_uniform_set, base_specialization, get_debug_draw_mode() == RSE::VIEWPORT_DEBUG_DRAW_WIREFRAME, Vector2(), p_render_data->scene_data->lod_distance_multiplier, p_render_data->scene_data->screen_mesh_lod_threshold, p_render_data->scene_data->view_count, p_start, !is_reflection_probe);
-						// The exact prepared key starts at subpass zero of this new list.
-						const uint32_t alpha_subpass = prepare_external_color ? 0 : RD::get_singleton()->draw_list_get_current_pass();
-						ERR_FAIL_COND_MSG(!_select_native_pass(render_list_params.pass_mode, render_list_params.view_count, render_list_params.defer_opaque_fog, fb_format, alpha_subpass, render_list_params.native_pass), "Invalid native pass selection");
-						if (prepare_external_color) {
-							render_list_params.external_prepared_render_data = p_render_data;
-							_prepare_external_color(render_list_params);
-						}
-
-						draw_list = RD::get_singleton()->draw_list_begin(framebuffer, RD::DRAW_DEFAULT_ALL, Vector<Color>(), 1.0f, 0, p_render_data->render_region, breadcrumb);
-						_render_list(draw_list, &render_list_params, 0, render_list_params.element_count);
-						RD::get_singleton()->draw_list_end();
-					};
-
-					bool executed_order_preserving_runs = false;
-					if (half_res_count > 0) {
-						RID half_color_tex;
-						RID half_depth_tex;
-						RID half_depth_fb;
-						Size2i half_size;
-						RID half_fb = rb_data->ensure_half_res_alpha_fb(half_color_tex, half_depth_tex, half_depth_fb, half_size);
-						if (!rb->has_texture(RB_SCOPE_BUFFERS, RB_TEX_BACK_DEPTH)) {
-							_render_buffers_ensure_depth_texture(p_render_data);
-							_render_buffers_copy_depth_texture(p_render_data, use_msaa && !supports_depth_resolve);
-						}
-						RID full_back_depth_tex = rb->has_texture(RB_SCOPE_BUFFERS, RB_TEX_BACK_DEPTH)
-								? rb->get_texture(RB_SCOPE_BUFFERS, RB_TEX_BACK_DEPTH)
-								: RID();
-						RID src_depth_tex = full_back_depth_tex.is_valid()
-								? full_back_depth_tex
-								: rb->get_depth_texture();
-						NativePassSelection half_native_pass;
-						const bool half_ready = half_fb.is_valid() && half_color_tex.is_valid() && half_depth_tex.is_valid() && half_depth_fb.is_valid() && src_depth_tex.is_valid() &&
-								_select_native_pass(alpha_mode, 1, false, RD::get_singleton()->framebuffer_get_format(half_fb), 0, half_native_pass);
-						if (half_ready) {
-#if defined(ANDROID_ENABLED) || defined(IOS_ENABLED)
-							// Mobile TBDR (Adreno GMEM / Mali Tile / Apple Tile): cap at 2 half-res
-							// passes per frame so multi-emitter combat scenes do not fragment Adreno
-							// GMEM sub-passes (+4.85 ms SubVP split regression observed at 4u).
-							constexpr uint32_t kMaxHalfResPasses = 2u;
-#else
-							constexpr uint32_t kMaxHalfResPasses = 3u;
-#endif
-							copy_effects->copy_depth_to_fb(src_depth_tex, half_depth_fb);
-							_setup_environment(p_render_data, false, half_size, half_size, p_default_bg_color, opaque_render_buffers);
-							half_res_alpha_modified_scene_ubo = true;
-							RID half_rp_uniform_set = _setup_render_pass_uniform_set(RENDER_LIST_ALPHA, p_render_data, is_multiview, radiance_texture, samplers, true);
-
-							bool half_depth_dirty = false;
-							const float bilateral_z_near = p_render_data->scene_data->cam_projection.get_z_near();
-							const float bilateral_z_far = p_render_data->scene_data->cam_projection.get_z_far();
-							const bool bilateral_is_ortho = p_render_data->scene_data->cam_orthogonal;
-							const uint32_t alpha_subpass = prepare_external_color ? 0 : RD::get_singleton()->draw_list_get_current_pass();
-
-							struct PendingHalfResComposite {
-								bool active = false;
-								bool use_bilateral = false;
-								RID half_color;
-								RID half_depth;
-								RID full_back_depth;
-								Size2i composite_half_size;
-								float z_near = 0.05f;
-								float z_far = 4000.0f;
-								bool is_orthogonal = false;
-							};
-							PendingHalfResComposite pending_fused_half_res_composite;
-
-							const bool can_fuse_half_res_composite =
-									framebuffer.is_valid() &&
-									fb_format != RD::INVALID_FORMAT_ID &&
-									alpha_subpass == 0u &&
-									!using_subpass_post_process &&
-									!is_multiview &&
-									!use_msaa &&
-									p_render_data->scene_data->view_count == 1 &&
-									rb->get_view_count() == 1 &&
-									rb->get_msaa_3d() == RSE::VIEWPORT_MSAA_DISABLED &&
-									rb->get_vrs_mode() == RSE::VIEWPORT_VRS_DISABLED &&
-									!rb->has_texture(RB_SCOPE_VRS, RB_TEXTURE) &&
-									RD::get_singleton()->framebuffer_format_get_texture_samples(fb_format, 0) == RD::TEXTURE_SAMPLES_1;
-
-							auto flush_standalone_half_res_composite = [&](PendingHalfResComposite &p_pending) {
-								if (!p_pending.active) {
-									return;
-								}
-								// Use a color-only framebuffer when non-MSAA so mobile TBDR GPUs (Adreno/Mali)
-								// do not load/store full-res depth out of GMEM during the bilateral color composite.
-								RID composite_fb = framebuffer;
-								if (rb->get_msaa_3d() == RSE::VIEWPORT_MSAA_DISABLED && rb->get_view_count() == 1) {
-									RID color_only_tex = rb->get_internal_texture();
-									if (color_only_tex.is_valid()) {
-										RID candidate_fb = FramebufferCacheRD::get_singleton()->get_cache(color_only_tex);
-										if (candidate_fb.is_valid()) {
-											composite_fb = candidate_fb;
-										}
-									}
-								}
-								if (p_pending.use_bilateral && p_pending.full_back_depth.is_valid() && p_pending.half_depth.is_valid()) {
-									copy_effects->composite_premul_bilateral_to_fb(p_pending.half_color, p_pending.half_depth, p_pending.full_back_depth, p_pending.composite_half_size, p_pending.z_near, p_pending.z_far, p_pending.is_orthogonal, composite_fb, p_render_data->render_region);
-								} else {
-									copy_effects->composite_premul_to_fb(p_pending.half_color, composite_fb, p_render_data->render_region);
-								}
-								p_pending.active = false;
-							};
-
-							auto execute_half_res_aware_segment = [&](uint32_t p_seg_start, uint32_t p_seg_count) {
-								if (p_seg_count == 0u) {
-									return;
-								}
-								LocalVector<AlphaDrawRun> alpha_runs;
-								plan_order_preserving_alpha_runs(half_flags.ptr() + p_seg_start, p_seg_count, kMaxHalfResPasses, alpha_runs);
-								for (uint32_t ri = 0; ri < alpha_runs.size(); ++ri) {
-									AlphaDrawRun run = alpha_runs[ri];
-									run.start += p_seg_start;
-									if (run.count == 0) {
-										continue;
-									}
-									if (run.use_half_res) {
-										if (pending_fused_half_res_composite.active) {
-											flush_standalone_half_res_composite(pending_fused_half_res_composite);
-										}
-										RD::get_singleton()->draw_command_begin_label("Half-Res Translucent Particles Run");
-										if (half_depth_dirty) {
-											_render_buffers_copy_depth_texture(p_render_data, false);
-											full_back_depth_tex = rb->has_texture(RB_SCOPE_BUFFERS, RB_TEX_BACK_DEPTH)
-													? rb->get_texture(RB_SCOPE_BUFFERS, RB_TEX_BACK_DEPTH)
-													: RID();
-											RID cur_depth_tex = full_back_depth_tex.is_valid() ? full_back_depth_tex : rb->get_depth_texture();
-											if (cur_depth_tex.is_valid()) {
-												copy_effects->copy_depth_to_fb(cur_depth_tex, half_depth_fb);
-											}
-											half_depth_dirty = false;
-										}
-										RenderListParameters half_params(render_list[RENDER_LIST_ALPHA].elements.ptr() + run.start, render_list[RENDER_LIST_ALPHA].element_info.ptr() + run.start, run.count, reverse_cull, alpha_mode, half_rp_uniform_set, base_specialization, get_debug_draw_mode() == RSE::VIEWPORT_DEBUG_DRAW_WIREFRAME, Vector2(), p_render_data->scene_data->lod_distance_multiplier, p_render_data->scene_data->screen_mesh_lod_threshold, 1, run.start, true);
-										half_params.native_pass = half_native_pass;
-										half_params.external_prepared_render_data = p_render_data;
-										half_params.half_res_alpha = true;
-										_prepare_external_color(half_params);
-
-										Vector<Color> clear_transparent;
-										clear_transparent.push_back(Color(0.0f, 0.0f, 0.0f, 0.0f));
-										draw_list = RD::get_singleton()->draw_list_begin(half_fb, RD::DRAW_CLEAR_COLOR_0, clear_transparent, 1.0f, 0, Rect2(), breadcrumb);
-										_render_list(draw_list, &half_params, 0, half_params.element_count);
-										RD::get_singleton()->draw_list_end();
-
-										PendingHalfResComposite composite_req;
-										composite_req.active = true;
-										composite_req.use_bilateral = full_back_depth_tex.is_valid() && half_depth_tex.is_valid();
-										composite_req.half_color = half_color_tex;
-										composite_req.half_depth = half_depth_tex;
-										composite_req.full_back_depth = full_back_depth_tex;
-										composite_req.composite_half_size = half_size;
-										composite_req.z_near = bilateral_z_near;
-										composite_req.z_far = bilateral_z_far;
-										composite_req.is_orthogonal = bilateral_is_ortho;
-
-										bool next_is_full_res_run = false;
-										for (uint32_t nj = ri + 1; nj < alpha_runs.size(); ++nj) {
-											if (alpha_runs[nj].count == 0) {
-												continue;
-											}
-											next_is_full_res_run = !alpha_runs[nj].use_half_res;
-											break;
-										}
-
-										if (can_fuse_half_res_composite && next_is_full_res_run) {
-											// Fuse the half-res composite directly into the start of the immediately
-											// following full-res transparent render pass on `framebuffer` to avoid a
-											// full-resolution color GMEM load+store round-trip on mobile TBDR GPUs.
-											pending_fused_half_res_composite = composite_req;
-										} else {
-											flush_standalone_half_res_composite(composite_req);
-										}
-										RD::get_singleton()->draw_command_end_label();
-									} else {
-										RenderListParameters render_list_params(render_list[RENDER_LIST_ALPHA].elements.ptr() + run.start, render_list[RENDER_LIST_ALPHA].element_info.ptr() + run.start, run.count, reverse_cull, alpha_mode, rp_uniform_set, base_specialization, get_debug_draw_mode() == RSE::VIEWPORT_DEBUG_DRAW_WIREFRAME, Vector2(), p_render_data->scene_data->lod_distance_multiplier, p_render_data->scene_data->screen_mesh_lod_threshold, p_render_data->scene_data->view_count, run.start, !is_reflection_probe);
-										if (!_select_native_pass(render_list_params.pass_mode, render_list_params.view_count, render_list_params.defer_opaque_fog, fb_format, alpha_subpass, render_list_params.native_pass)) {
-											flush_standalone_half_res_composite(pending_fused_half_res_composite);
-											ERR_FAIL_MSG("Invalid native pass selection");
-										}
-										if (prepare_external_color) {
-											render_list_params.external_prepared_render_data = p_render_data;
-											_prepare_external_color(render_list_params);
-										}
-										draw_list = RD::get_singleton()->draw_list_begin(framebuffer, RD::DRAW_DEFAULT_ALL, Vector<Color>(), 1.0f, 0, p_render_data->render_region, breadcrumb);
-										if (pending_fused_half_res_composite.active) {
-											RD::get_singleton()->draw_command_begin_label("Half-Res Composite (Fused)");
-											if (pending_fused_half_res_composite.use_bilateral && pending_fused_half_res_composite.full_back_depth.is_valid() && pending_fused_half_res_composite.half_depth.is_valid()) {
-												copy_effects->composite_premul_bilateral_in_draw_list(draw_list, fb_format, pending_fused_half_res_composite.half_color, pending_fused_half_res_composite.half_depth, pending_fused_half_res_composite.full_back_depth, pending_fused_half_res_composite.composite_half_size, pending_fused_half_res_composite.z_near, pending_fused_half_res_composite.z_far, pending_fused_half_res_composite.is_orthogonal);
-											} else {
-												copy_effects->composite_premul_in_draw_list(draw_list, fb_format, pending_fused_half_res_composite.half_color);
-											}
-											RD::get_singleton()->draw_command_end_label();
-											pending_fused_half_res_composite.active = false;
-										}
-										_render_list(draw_list, &render_list_params, 0, render_list_params.element_count);
-										RD::get_singleton()->draw_list_end();
-
-										for (uint32_t ei = run.start; ei < run.start + run.count; ++ei) {
-											const GeometryInstanceSurfaceDataCache *el = render_list[RENDER_LIST_ALPHA].elements[ei];
-											if (el && el->shader && el->shader->depth_draw == SceneShaderForwardMobile::ShaderData::DEPTH_DRAW_ALWAYS) {
-												half_depth_dirty = true;
-												break;
-											}
-										}
-									}
-								}
-								DEV_ASSERT(!pending_fused_half_res_composite.active);
-								if (pending_fused_half_res_composite.active) {
-									flush_standalone_half_res_composite(pending_fused_half_res_composite);
-								}
-							};
-
-							if (has_post_alpha_split) {
-								execute_half_res_aware_segment(0u, post_alpha_split_idx);
-								external_screen_texture_warmed = true;
-								copy_screen_texture_mobile("Copy Post-Translucency Screen Texture");
-								execute_half_res_aware_segment(post_alpha_split_idx, alpha_total - post_alpha_split_idx);
-							} else {
-								execute_half_res_aware_segment(0u, alpha_total);
-							}
-							executed_order_preserving_runs = true;
-						}
-					}
-
-					if (!executed_order_preserving_runs) {
-						if (has_post_alpha_split) {
-							draw_full_res_alpha_slice(0u, post_alpha_split_idx);
-							external_screen_texture_warmed = true;
-							copy_screen_texture_mobile("Copy Post-Translucency Screen Texture");
-							draw_full_res_alpha_slice(post_alpha_split_idx, alpha_total - post_alpha_split_idx);
-						} else {
-							draw_full_res_alpha_slice(0u, alpha_total);
-						}
-					}
-
-					if (capture_vfx_frag_ts) {
-						RD::get_singleton()->capture_timestamp("ange_vfx_frag_e");
-					}
-
-					RD::get_singleton()->draw_command_end_label(); // Render Transparent Pass
-				}
+				render_unmerged_transparent_pass(framebuffer, fb_format, prepare_external_color, has_post_alpha_split, post_alpha_split_idx, depth_copied_this_frame, false, false, false);
 			}
 		}
 
