@@ -6681,6 +6681,31 @@ Error RenderForwardMobile::warm_external_particle_render_pipeline(RID p_material
 					const RD::FramebufferFormatID composite_target_fb =
 							(unmerged_fb_format != RD::INVALID_FORMAT_ID) ? unmerged_fb_format : color_fb_format;
 					copy_effects->warm_half_res_alpha_pipelines(composite_target_fb, half_depth_fmt);
+					if (color_subpass == 0u && color_fb_format != RD::INVALID_FORMAT_ID && color_fb_format != composite_target_fb) {
+						copy_effects->warm_half_res_alpha_pipelines(color_fb_format, RD::DATA_FORMAT_MAX);
+					}
+					// Also warm the 1-attachment color-only framebuffer format used by
+					// flush_standalone_half_res_composite() when non-MSAA && view_count == 1
+					// (single color attachment, TEXTURE_SAMPLES_1, no depth attachment).
+					const uint32_t color_only_usage = RenderSceneBuffersRD::get_color_usage_bits(false, false, buffers_can_be_storage);
+					auto warm_color_only_composite = [&](RD::DataFormat p_color_fmt) {
+						Vector<RD::AttachmentFormat> color_only_attachments;
+						RD::AttachmentFormat color_only_att;
+						color_only_att.format = p_color_fmt;
+						color_only_att.samples = RD::TEXTURE_SAMPLES_1;
+						color_only_att.usage_flags = color_only_usage;
+						color_only_attachments.push_back(color_only_att);
+						const RD::FramebufferFormatID color_only_fb_format = rd->framebuffer_format_create(color_only_attachments);
+						if (color_only_fb_format != RD::INVALID_FORMAT_ID && color_only_fb_format != composite_target_fb) {
+							copy_effects->warm_half_res_alpha_pipelines(color_only_fb_format, RD::DATA_FORMAT_MAX);
+						}
+					};
+					warm_color_only_composite(buffers_color_format);
+					if (!buffers_can_be_storage &&
+							buffers_color_format != RD::DATA_FORMAT_B10G11R11_UFLOAT_PACK32 &&
+							rd->texture_is_format_supported_for_usage(RD::DATA_FORMAT_B10G11R11_UFLOAT_PACK32, color_only_usage)) {
+						warm_color_only_composite(RD::DATA_FORMAT_B10G11R11_UFLOAT_PACK32);
+					}
 				}
 				Vector<RD::AttachmentFormat> half_attachments;
 				RD::AttachmentFormat half_color;
