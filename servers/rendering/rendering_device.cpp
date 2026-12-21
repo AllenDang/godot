@@ -18446,7 +18446,7 @@ Error RenderingDevice::initialize(RenderingContextDriver *p_context, DisplayServ
 	// Convert staging buffer size from MB.
 	uint32_t staging_max_size_mb = GLOBAL_GET("rendering/rendering_device/staging_buffer/max_size_mb");
 #if defined(ANDROID_ENABLED) || defined(IOS_ENABLED)
-	staging_max_size_mb = MIN(staging_max_size_mb, 24u);
+	staging_max_size_mb = MIN(staging_max_size_mb, 64u);
 #endif
 	upload_staging_buffers.max_size = MAX(1u, staging_max_size_mb);
 	upload_staging_buffers.max_size *= 1024 * 1024;

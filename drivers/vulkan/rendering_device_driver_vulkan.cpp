@@ -1781,9 +1781,9 @@ Error RenderingDeviceDriverVulkan::_initialize_allocator() {
 #ifdef ANDROID_ENABLED
 	// Mobile UMA platforms share system RAM between CPU and GPU; VMA's desktop
 	// 256 MiB default large-heap block size causes severe gl_mtrack over-allocation
-	// across Adreno, Mali, and PowerVR drivers. 8 MiB avoids Mali gl_mtrack
-	// over-billing while keeping vkAllocateMemory churn bounded.
-	allocator_info.preferredLargeHeapBlockSize = 8 * 1024 * 1024;
+	// across Adreno, Mali, and PowerVR drivers. 16 MiB cuts Mali gl_mtrack slack
+	// in half vs 32 MiB without triggering 8 MiB vkAllocateMemory hitches on bursts.
+	allocator_info.preferredLargeHeapBlockSize = 16 * 1024 * 1024;
 #endif
 	VkResult err = vmaCreateAllocator(&allocator_info, &allocator);
 	ERR_FAIL_COND_V_MSG(err, ERR_CANT_CREATE, vformat("Couldn't create Vulkan memory allocator (VkResult error %d).", err));
@@ -2664,12 +2664,15 @@ VmaPool RenderingDeviceDriverVulkan::_find_or_create_small_allocs_pool(uint32_t 
 	pci.flags = 0;
 #ifdef ANDROID_ENABLED
 	// Prevent small-object pools (<=4 KiB) from inheriting large-heap blockSize
-	// on mobile UMA drivers (Mali GL mtrack bills full reserved VMA blocks).
-	pci.blockSize = 1 * 1024 * 1024;
+	// on mobile UMA drivers (Mali GL mtrack bills full reserved VMA blocks), while
+	// keeping 1 warm 4 MiB block across drain/restart so Key-G/Key-R bursts do not
+	// hit synchronous kernel vkAllocateMemory page-fault stalls.
+	pci.blockSize = 4 * 1024 * 1024;
+	pci.minBlockCount = 1;
 #else
 	pci.blockSize = 0;
-#endif
 	pci.minBlockCount = 0;
+#endif
 	pci.maxBlockCount = SIZE_MAX;
 	pci.priority = 0.5f;
 	pci.minAllocationAlignment = 0;
