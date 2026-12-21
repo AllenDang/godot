@@ -1263,14 +1263,36 @@ void _maybe_relieve_macos_malloc_pressure(uint64_t p_min_interval_usec) {
 } // namespace
 #endif
 
+#ifdef IOS_ENABLED
+namespace {
+bool _is_tight_4gb_ios() {
+	static const bool is_tight = []() {
+		OS *os = OS::get_singleton();
+		if (!os) {
+			return false;
+		}
+		const Dictionary mem_info = os->get_memory_info();
+		if (!mem_info.has("physical")) {
+			return false;
+		}
+		const int64_t physical_bytes = mem_info["physical"];
+		return physical_bytes > 0 && static_cast<uint64_t>(physical_bytes) <= (4608ULL * 1024ULL * 1024ULL);
+	}();
+	return is_tight;
+}
+} // namespace
+#endif
+
 void RenderingDevice::_trim_idle_staging_buffers() {
 	if (!driver || frames.is_empty() || native_disposal_active || frame_wait_draining || frames_drawn == 0) {
 		return;
 	}
 	constexpr uint64_t STAGING_IDLE_FRAMES = 4;
 #if defined(IOS_ENABLED)
+	const uint64_t staging_idle_frames = _is_tight_4gb_ios() ? uint64_t(2) : STAGING_IDLE_FRAMES;
 	constexpr uint64_t STAGING_FLOOR_BYTES = 2u * 1024u * 1024u;
 #else
+	constexpr uint64_t staging_idle_frames = STAGING_IDLE_FRAMES;
 	constexpr uint64_t STAGING_FLOOR_BYTES = 8u * 1024u * 1024u;
 #endif
 	constexpr uint32_t TRANSFER_WORKER_TRIM_BYTES = 4u * 1024u * 1024u;
@@ -1285,7 +1307,7 @@ void RenderingDevice::_trim_idle_staging_buffers() {
 		if (p_staging.blocks.size() <= keep_blocks) {
 			return;
 		}
-		const uint64_t safe_age = uint64_t(frames.size()) + STAGING_IDLE_FRAMES;
+		const uint64_t safe_age = uint64_t(frames.size()) + staging_idle_frames;
 		for (int i = p_staging.blocks.size() - 1; i >= 0 && p_staging.blocks.size() > keep_blocks; --i) {
 			if (i == p_staging.current) {
 				continue;
@@ -18443,6 +18465,11 @@ Error RenderingDevice::initialize(RenderingContextDriver *p_context, DisplayServ
 	uint32_t staging_max_size_mb = GLOBAL_GET("rendering/rendering_device/staging_buffer/max_size_mb");
 #if defined(ANDROID_ENABLED) || defined(IOS_ENABLED)
 	staging_max_size_mb = MIN(staging_max_size_mb, 64u);
+#endif
+#ifdef IOS_ENABLED
+	if (_is_tight_4gb_ios()) {
+		staging_max_size_mb = MIN(staging_max_size_mb, 16u);
+	}
 #endif
 	upload_staging_buffers.max_size = MAX(1u, staging_max_size_mb);
 	upload_staging_buffers.max_size *= 1024 * 1024;

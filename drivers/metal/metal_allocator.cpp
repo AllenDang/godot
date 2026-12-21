@@ -101,6 +101,15 @@ constexpr NS::UInteger RESOURCE_CPU_CACHE_MODE_SHIFT = 0;
 constexpr NS::UInteger RESOURCE_CPU_CACHE_MODE_MASK = 0xFull << RESOURCE_CPU_CACHE_MODE_SHIFT;
 constexpr NS::UInteger RESOURCE_STORAGE_MODE_SHIFT = 4;
 constexpr NS::UInteger RESOURCE_STORAGE_MODE_MASK = 0xFull << RESOURCE_STORAGE_MODE_SHIFT;
+
+bool _is_tight_4gb_ios_device(MTL::Device *p_device) {
+#if defined(IOS_ENABLED)
+	return p_device != nullptr && p_device->recommendedMaxWorkingSetSize() <= (3ull * 1024 * 1024 * 1024);
+#else
+	(void)p_device;
+	return false;
+#endif
+}
 } // namespace
 
 std::atomic<uint64_t> MetalHeapAllocator::total_buffer_recycle_hits{ 0 };
@@ -150,6 +159,9 @@ bool MetalHeapAllocator::_is_private_pool(uint32_t p_pool) {
 }
 
 uint64_t MetalHeapAllocator::_max_recycled_bytes(uint32_t p_pool) const {
+	if (_is_tight_4gb_ios_device(device)) {
+		return _is_small_pool(p_pool) ? (512ull * 1024) : (1ull * 1024 * 1024);
+	}
 	if (local_device) {
 		return 1ull * 1024 * 1024;
 	}
@@ -696,6 +708,8 @@ void MetalHeapAllocator::trim_idle() {
 		sole_recycled_block[p] = UINT32_MAX;
 	}
 
+	const bool tight_4gb_ios = _is_tight_4gb_ios_device(device);
+
 	for (uint32_t p = 0; p < POOL_COUNT; p++) {
 		Pool &pool = pools[p];
 		SpinLockGuard lock(pool.mutex);
@@ -703,8 +717,8 @@ void MetalHeapAllocator::trim_idle() {
 			continue;
 		}
 		const bool is_private = _is_private_pool(p);
-		const uint64_t recycle_idle_epochs = is_private ? PRIVATE_RECYCLE_IDLE_EPOCHS : RECYCLE_IDLE_EPOCHS;
-		const uint64_t empty_block_idle_epochs = is_private ? PRIVATE_EMPTY_BLOCK_IDLE_EPOCHS : EMPTY_BLOCK_IDLE_EPOCHS;
+		const uint64_t recycle_idle_epochs = tight_4gb_ios ? 1 : (is_private ? PRIVATE_RECYCLE_IDLE_EPOCHS : RECYCLE_IDLE_EPOCHS);
+		const uint64_t empty_block_idle_epochs = tight_4gb_ios ? 2 : (is_private ? PRIVATE_EMPTY_BLOCK_IDLE_EPOCHS : EMPTY_BLOCK_IDLE_EPOCHS);
 
 		if (!pool.recycled_buffers.is_empty()) {
 			uint32_t live_blocks = 0;

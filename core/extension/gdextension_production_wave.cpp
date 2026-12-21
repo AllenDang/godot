@@ -2142,9 +2142,16 @@ GDExtensionDeviceSessionResultV1 Registry::production_wave_execute_v1(
 	if (uses_ring) {
 		const uint64_t prev_slot_seq = wave->slot_submitted_internal_seq[ring_slot];
 		if (prev_slot_seq != 0u && wave->shared_state->completed_internal_seq.load(std::memory_order_acquire) < prev_slot_seq) {
-			r_result->exec_state = ANGE_WAVE_EXEC_RING_FULL_BUSY_V1;
-			r_result->status = wave_result(OK);
-			return r_result->status;
+			// On Vulkan, wave completion callbacks are dispatched lazily when fences are polled.
+			// Waves using FrameParamRing without StatusRing (e.g. non-final chunks of a multi-chunk
+			// wave) are not polled via production_wave_poll_status_v1(), so poll completed fences
+			// once before declaring the ring slot busy.
+			rd->driver->poll_wave_completions();
+			if (wave->shared_state->completed_internal_seq.load(std::memory_order_acquire) < prev_slot_seq) {
+				r_result->exec_state = ANGE_WAVE_EXEC_RING_FULL_BUSY_V1;
+				r_result->status = wave_result(OK);
+				return r_result->status;
+			}
 		}
 	}
 
