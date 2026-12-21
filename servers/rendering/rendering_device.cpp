@@ -17203,18 +17203,14 @@ Error RenderingDevice::_begin_frame(bool p_presented, bool p_nonblocking) {
 			registry->production_observe_completed_frames_rt(*this);
 		}
 #ifdef ANDROID_ENABLED
-		if (pipeline_cache_enabled) {
-			if (pipeline_cache_dirty_pipelines >= 256u) {
-				const uint64_t last_gpu_ns = last_frame_gpu_duration_ns.load(std::memory_order_relaxed);
-				const bool gpu_is_light = (last_gpu_ns > 0 && last_gpu_ns < 6000000ULL);
-				if (gpu_is_light) {
-					const uint64_t last_dirty = _android_get_pipeline_cache_last_dirty_frame(this, frames_drawn);
-					if (frames_drawn >= last_dirty && (frames_drawn - last_dirty) >= 600u) {
-						update_pipeline_cache();
-					}
+		if (pipeline_cache_enabled && pipeline_cache_dirty_pipelines >= 256u) {
+			const uint64_t last_gpu_ns = last_frame_gpu_duration_ns.load(std::memory_order_relaxed);
+			const bool gpu_is_light = (last_gpu_ns > 0 && last_gpu_ns < 6000000ULL);
+			if (gpu_is_light) {
+				const uint64_t last_dirty = _android_get_pipeline_cache_last_dirty_frame(this, frames_drawn);
+				if (frames_drawn >= last_dirty && (frames_drawn - last_dirty) >= 600u) {
+					update_pipeline_cache();
 				}
-			} else if (pipeline_cache_dirty_pipelines == 0 && !pipeline_cache_ram_released && frames_drawn >= 900u) {
-				update_pipeline_cache();
 			}
 		}
 #endif
@@ -18622,23 +18618,6 @@ void RenderingDevice::update_pipeline_cache(bool p_closing, bool p_force_sync_fl
 		constexpr uint64_t kAndroidAsyncFlushDirtyThreshold = 256u;
 		constexpr uint64_t kAndroidAsyncFlushIdleFrames = 600u;
 		constexpr uint64_t kAndroidAsyncFlushMaxGpuNs = 6000000ULL;
-		constexpr uint64_t kAndroidWarmupReleaseFrames = 900u;
-		if (pipeline_cache_dirty_pipelines == 0) {
-			if (!pipeline_cache_ram_released && frames_drawn >= kAndroidWarmupReleaseFrames &&
-					pipeline_cache_save_task == WorkerThreadPool::INVALID_TASK_ID &&
-					!driver->pipeline_cache_has_active_compiles()) {
-				pipeline_cache_ram_released = true;
-				pipeline_cache_save_task = WorkerThreadPool::get_singleton()->add_native_task(
-						[](void *p_data) {
-							RenderingDevice *self = static_cast<RenderingDevice *>(p_data);
-							if (self && self->driver && self->driver->pipeline_cache_release_ram()) {
-								self->pipeline_cache_ever_released_ram.store(true, std::memory_order_release);
-							}
-						},
-						this, false, "PipelineCacheReleaseRAM");
-			}
-			return;
-		}
 		if (pipeline_cache_dirty_pipelines < kAndroidAsyncFlushDirtyThreshold || driver->pipeline_cache_has_active_compiles()) {
 			return;
 		}
@@ -18704,15 +18683,6 @@ void RenderingDevice::update_pipeline_cache(bool p_closing, bool p_force_sync_fl
 		_save_pipeline_cache(this);
 		lock.temp_relock();
 		pipeline_cache_sync_saving = false;
-#ifdef ANDROID_ENABLED
-		if (!p_closing && pipeline_cache_dirty_pipelines == 0 && !pipeline_cache_ram_released &&
-				frames_drawn >= 900u && !driver->pipeline_cache_has_active_compiles()) {
-			if (driver->pipeline_cache_release_ram()) {
-				pipeline_cache_ram_released = true;
-				pipeline_cache_ever_released_ram.store(true, std::memory_order_release);
-			}
-		}
-#endif
 	} else {
 		pipeline_cache_save_task = WorkerThreadPool::get_singleton()->add_native_task(&_save_pipeline_cache, this, false, "PipelineCacheSave");
 	}
@@ -18729,17 +18699,6 @@ void RenderingDevice::_save_pipeline_cache(void *p_data) {
 	if (cache_blob.is_empty()) {
 		return;
 	}
-#ifdef ANDROID_ENABLED
-	if (self->pipeline_cache_ever_released_ram.load(std::memory_order_acquire) &&
-			FileAccess::exists(self->pipeline_cache_file_path)) {
-		Ref<FileAccess> existing = FileAccess::open(self->pipeline_cache_file_path, FileAccess::READ, nullptr);
-		if (existing.is_valid() && existing->get_length() > uint64_t(cache_blob.size())) {
-			print_verbose(vformat("Preserving larger on-disk PSO cache (%.1f MiB > %.1f MiB post-release).",
-					existing->get_length() / (1024.0f * 1024.0f), cache_blob.size() / (1024.0f * 1024.0f)));
-			return;
-		}
-	}
-#endif
 	print_verbose(vformat("Updated PSO cache (%.1f MiB)", cache_blob.size() / (1024.0f * 1024.0f)));
 
 	DirAccess::make_dir_recursive_absolute(self->pipeline_cache_file_path.get_base_dir());
