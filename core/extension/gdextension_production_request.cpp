@@ -3008,6 +3008,60 @@ Error Registry::production_observe_service(GDExtensionProductionRequestRefV1 ref
 	if (!budget.controls || !budget.receipts || !budget.passes || !budget.deadline_micros) {
 		return OK;
 	}
+	auto try_fast_observe_locked = [&](const ProductionRequest &p_request, GDExtensionProductionReportV2 &r_snap) -> bool {
+		if (p_request.capture_inflight || p_request.continuation_inflight ||
+				p_request.effects_pending || p_request.source_device_lost ||
+				p_request.compute_list_open || p_request.draw_list_open ||
+				p_request.maintenance_serial ||
+				p_request.disposal_group_head != UINT32_MAX ||
+				p_request.output_owner_cursor != UINT32_MAX ||
+				p_request.output_owner_head != UINT32_MAX ||
+				p_request.native_prepared_unread || p_request.native_batch_pending_ack ||
+				p_request.attachment->closing ||
+				!device_records[p_request.attachment->device].live ||
+				production_material_qualification_needs_maintenance_locked(p_request)
+#ifdef TESTS_ENABLED
+				|| test_production_before_maintenance
+#endif
+		) {
+			return false;
+		}
+		if (!p_request.cancelled && !p_request.release_started && p_request.has_native_output_action) {
+			for (uint32_t i = 0; i < p_request.action_count; ++i) {
+				const auto &observer = p_request.actions[i].camera_ready_subscriber;
+				if (observer.registry && !observer.released && !observer.subscribed) {
+					return false;
+				}
+			}
+		}
+		const uint32_t res_count = p_request.resource_count;
+		const ProductionResourceSlot *const res_ptr = p_request.resources;
+		for (uint32_t i = 0; i < res_count; ++i) {
+#if defined(__GNUC__) || defined(__clang__)
+			if (i + 4u < res_count) {
+				__builtin_prefetch(&res_ptr[i + 4u], 0, 1);
+			}
+#endif
+			if (unlikely(res_ptr[i].retiring && !res_ptr[i].returned)) {
+				return false;
+			}
+		}
+		GDExtensionProductionReportV2 snap = {};
+		production_report_locked(p_request, snap);
+		if (snap.cause.native_error == OK &&
+				p_request.action_count > 0 &&
+				snap.recorded_action_end == p_request.action_count &&
+				snap.captured_segment > 0 &&
+				snap.possible_obligations == 0 &&
+				snap.known_obligations == snap.complete_obligations &&
+				snap.physical_returns_pending == 0 &&
+				snap.ready_readbacks == p_request.readback_count &&
+				snap.captured_segment == snap.acknowledged_segment) {
+			r_snap = snap;
+			return true;
+		}
+		return false;
+	};
 	uint64_t serial = 0;
 	bool returned = false;
 	{
@@ -3040,64 +3094,14 @@ Error Registry::production_observe_service(GDExtensionProductionRequestRefV1 ref
 				// may consume it. The current public observe DTO has no such field.
 				return ERR_UNAVAILABLE;
 			}
-		} else if (!request->capture_inflight && !request->continuation_inflight &&
-				!request->effects_pending && !request->source_device_lost &&
-				!request->compute_list_open && !request->draw_list_open &&
-				!request->maintenance_serial &&
-				request->disposal_group_head == UINT32_MAX &&
-				request->output_owner_cursor == UINT32_MAX &&
-				request->output_owner_head == UINT32_MAX &&
-				!request->native_prepared_unread && !request->native_batch_pending_ack &&
-				!request->attachment->closing &&
-				device_records[request->attachment->device].live &&
-				!production_material_qualification_needs_maintenance_locked(*request)
-#ifdef TESTS_ENABLED
-				&& !test_production_before_maintenance
-#endif
-		) {
-			bool extra_rt_work = false;
-			if (!request->cancelled && !request->release_started && request->has_native_output_action) {
-				for (uint32_t i = 0; i < request->action_count; ++i) {
-					const auto &observer = request->actions[i].camera_ready_subscriber;
-					if (observer.registry && !observer.released && !observer.subscribed) {
-						extra_rt_work = true;
-						break;
-					}
+		} else {
+			GDExtensionProductionReportV2 snap = {};
+			if (try_fast_observe_locked(*request, snap)) {
+				if (r_fast_report && r_fast_report_ready) {
+					*r_fast_report = snap;
+					*r_fast_report_ready = true;
 				}
-			}
-			if (!extra_rt_work) {
-				const uint32_t res_count = request->resource_count;
-				const ProductionResourceSlot *const res_ptr = request->resources;
-				for (uint32_t i = 0; i < res_count; ++i) {
-#if defined(__GNUC__) || defined(__clang__)
-					if (i + 4u < res_count) {
-						__builtin_prefetch(&res_ptr[i + 4u], 0, 1);
-					}
-#endif
-					if (unlikely(res_ptr[i].retiring && !res_ptr[i].returned)) {
-						extra_rt_work = true;
-						break;
-					}
-				}
-			}
-			if (!extra_rt_work) {
-				GDExtensionProductionReportV2 snap = {};
-				production_report_locked(*request, snap);
-				if (snap.cause.native_error == OK &&
-						request->action_count > 0 &&
-						snap.recorded_action_end == request->action_count &&
-						snap.captured_segment > 0 &&
-						snap.possible_obligations == 0 &&
-						snap.known_obligations == snap.complete_obligations &&
-						snap.physical_returns_pending == 0 &&
-						snap.ready_readbacks == request->readback_count &&
-						snap.captured_segment == snap.acknowledged_segment) {
-					if (r_fast_report && r_fast_report_ready) {
-						*r_fast_report = snap;
-						*r_fast_report_ready = true;
-					}
-					return OK;
-				}
+				return OK;
 			}
 		}
 	}
@@ -3106,6 +3110,26 @@ Error Registry::production_observe_service(GDExtensionProductionRequestRefV1 ref
 		const Error error = production_control_consume(ref, serial, &output);
 		if (error != OK) {
 			return error;
+		}
+		// If a stale async OBSERVE turn returned earlier (e.g. ERR_BUSY while readbacks were
+		// still in flight) and the request now satisfies fast-path completion under an active
+		// budget, deliver the fresh completed snapshot in this same call instead of wasting a frame.
+		if (output.result.native_error == OK ||
+				(output.result.native_error == ERR_BUSY && service_budget_active(budget))) {
+			Lock lock(*this);
+			ProductionRequest *request = nullptr;
+			RenderingDevice *rd = nullptr;
+			if (production_request_locked(ref, false, request, rd) == OK &&
+					request->control.state == ProductionControlState::OWNER_CONSUMED) {
+				GDExtensionProductionReportV2 snap = {};
+				if (try_fast_observe_locked(*request, snap)) {
+					if (r_fast_report && r_fast_report_ready) {
+						*r_fast_report = snap;
+						*r_fast_report_ready = true;
+					}
+					return OK;
+				}
+			}
 		}
 		// A nonzero retry consumes only the original turn, regardless of its
 		// offered deadline/reduction. A fresh turn requires a subsequent call.
@@ -3919,6 +3943,12 @@ void Registry::production_observe_completed_frames_rt(RenderingDevice &p_rd, Pro
 				const uint64_t sub_serial = slot.chain_reports[slot.chain_reports.size() - 1].submission_serial;
 				const auto poll = p_rd.driver->fence_poll(slot.fence, sub_serial);
 				if (!poll.native_error && !poll.matches(sub_serial)) {
+					// Even while CB 1 (graphics/present) is still queued on the swapchain,
+					// Adreno split_compute_before_graphics submits compute + readbacks in CB 0
+					// with its own VkFence; deliver those completed readbacks immediately.
+					if (slot.chain_reports.size() > 1 && !slot.download_buffer_get_data_requests.is_empty()) {
+						p_rd.poll_completed_split_compute_readbacks(f);
+					}
 					continue;
 				}
 			}
@@ -3989,6 +4019,9 @@ void Registry::production_observe_completed_frames_rt(RenderingDevice &p_rd, Pro
 			}
 			if (eligible) {
 				Error stall_err = p_rd._stall_for_frame(int(f), true);
+				if (stall_err == ERR_BUSY && slot.chain_reports.size() > 1 && !slot.download_buffer_get_data_requests.is_empty()) {
+					p_rd.poll_completed_split_compute_readbacks(f);
+				}
 				bool slot_presented = slot.present_attempted;
 				if (!slot_presented) {
 					for (uint32_t ci = 0; ci < slot.chain_reports.size(); ++ci) {
@@ -4010,6 +4043,8 @@ void Registry::production_observe_completed_frames_rt(RenderingDevice &p_rd, Pro
 					// after _execute_frame(true) while recording present_attempted in chain_reports).
 					p_rd._stall_for_frame(int(f), false);
 				}
+			} else if (slot.chain_reports.size() > 1 && !slot.download_buffer_get_data_requests.is_empty()) {
+				p_rd.poll_completed_split_compute_readbacks(f);
 			}
 		}
 	}

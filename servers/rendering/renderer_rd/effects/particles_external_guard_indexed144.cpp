@@ -103,15 +103,30 @@ Error ParticlesExternalGuardIndexed144::_prepare_pipelines_impl() {
 		modes.push_back("\n#define MODE_INIT\n#define MOTION_DISABLED\n");
 		modes.push_back("\n#define MODE_VALIDATE\n#define MOTION_DISABLED\n");
 		modes.push_back("\n#define MODE_FINALIZE\n#define MOTION_DISABLED\n");
+		modes.push_back("\n#define MODE_INIT_FINALIZE\n");
+		modes.push_back("\n#define MODE_INIT_FINALIZE\n#define MODE_EMPTY\n");
+		modes.push_back("\n#define MODE_INIT_FINALIZE\n#define MOTION_DISABLED\n");
 		shader = memnew(ParticlesExternalGuardIndexed144ShaderRD);
 		shader->initialize(modes, "\n#define EXTERNAL_MAX_SURFACES " + uitos(ExternalOutputConfig::MAX_FLATTENED_SURFACES) + "u\n");
 		initialized = true;
+	}
+	const bool supports_fused =
+			rd->limit_get(RD::LIMIT_MAX_STORAGE_BUFFERS_PER_UNIFORM_SET) >= FUSED_STAGE_STORAGE_BUFFERS &&
+			rd->limit_get(RD::LIMIT_MAX_STORAGE_BUFFERS_PER_SHADER_STAGE) >= FUSED_STAGE_STORAGE_BUFFERS;
+	for (int i = 0; i < MODE_COUNT; i++) {
+		if (is_fused_mode(Mode(i))) {
+			shader->set_variant_enabled(i, supports_fused);
+		}
 	}
 	shader_version = shader->version_create();
 	if (shader_version.is_null()) {
 		return ERR_CANT_CREATE;
 	}
 	for (int i = 0; i < MODE_COUNT; i++) {
+		if (is_fused_mode(Mode(i)) && !supports_fused) {
+			pipelines[i] = RID();
+			continue;
+		}
 		const RID variant = shader->version_get_shader(shader_version, i);
 		if (variant.is_null() || !shader->version_is_valid(shader_version)) {
 			const Error cleanup = _clear_pipeline_prefix();
@@ -176,6 +191,9 @@ RID ParticlesExternalGuardIndexed144::get_pipeline(Mode p_mode) const {
 
 RID ParticlesExternalGuardIndexed144::get_shader(Mode p_mode) {
 	if (!ready || p_mode < INIT || p_mode >= MODE_COUNT || _require_main_render_thread() != OK) {
+		return RID();
+	}
+	if (is_fused_mode(p_mode) && pipelines[p_mode].is_null()) {
 		return RID();
 	}
 	return shader->version_get_shader(shader_version, p_mode);
@@ -299,10 +317,12 @@ Error ParticlesExternalGuardIndexed144::plan_layout(
 		plan.initialize_mode = INIT_EMPTY;
 		plan.validate_mode = VALIDATE;
 		plan.finalize_mode = FINALIZE_EMPTY;
+		plan.fused_init_finalize_mode = INIT_FINALIZE_EMPTY;
 	} else if (motion_buffers_omitted) {
 		plan.initialize_mode = INIT_NO_MOTION;
 		plan.validate_mode = VALIDATE_NO_MOTION;
 		plan.finalize_mode = FINALIZE_NO_MOTION;
+		plan.fused_init_finalize_mode = INIT_FINALIZE_NO_MOTION;
 	}
 	plan.initialize = p_request;
 	plan.initialize.segment_count = 0;
@@ -354,6 +374,21 @@ Error ParticlesExternalGuardIndexed144::plan_layout(
 	};
 	for (Binding b : finalize_bindings) {
 		push_uniform(plan.finalize_uniforms, b);
+	}
+	const Binding fused_bindings[] = {
+		OUTPUT_META,
+		SOURCE_COUNT,
+		GUARD_SCRATCH,
+		GUARD_STATUS,
+		PROTECTED_COMMANDS,
+		GEOMETRY_PROOF,
+		SOURCE_COUNT_VALIDITY,
+		SOURCE_ATTRIBUTES_VALIDITY,
+		SOURCE_DENSE_IDS_VALIDITY,
+		SOURCE_INSTANCE_GATE,
+	};
+	for (Binding b : fused_bindings) {
+		push_uniform(plan.fused_init_finalize_uniforms, b);
 	}
 	r_plan = plan;
 	return OK;

@@ -117,15 +117,35 @@ Error ParticlesExternalGuard::_prepare_pipelines_impl() {
 		modes.push_back("\n#define MODE_INIT\n#define MOTION_DISABLED\n#define AUX_PARAMS_ENABLED\n#define INSTANCE64_COMPACT\n");
 		modes.push_back("\n#define MODE_VALIDATE\n#define MOTION_DISABLED\n#define AUX_PARAMS_ENABLED\n#define INSTANCE64_COMPACT\n");
 		modes.push_back("\n#define MODE_INIT\n#define MODE_EMPTY\n#define MOTION_DISABLED\n#define INSTANCE64_COMPACT\n");
+		modes.push_back("\n#define MODE_INIT_FINALIZE\n");
+		modes.push_back("\n#define MODE_INIT_FINALIZE\n#define MODE_EMPTY\n");
+		modes.push_back("\n#define MODE_INIT_FINALIZE\n#define MOTION_DISABLED\n");
+		modes.push_back("\n#define MODE_INIT_FINALIZE\n#define AUX_PARAMS_ENABLED\n");
+		modes.push_back("\n#define MODE_INIT_FINALIZE\n#define MOTION_DISABLED\n#define AUX_PARAMS_ENABLED\n");
+		modes.push_back("\n#define MODE_INIT_FINALIZE\n#define MOTION_DISABLED\n#define INSTANCE64_COMPACT\n");
+		modes.push_back("\n#define MODE_INIT_FINALIZE\n#define MOTION_DISABLED\n#define AUX_PARAMS_ENABLED\n#define INSTANCE64_COMPACT\n");
+		modes.push_back("\n#define MODE_INIT_FINALIZE\n#define MODE_EMPTY\n#define MOTION_DISABLED\n#define INSTANCE64_COMPACT\n");
 		shader = memnew(ParticlesExternalGuardShaderRD);
 		shader->initialize(modes, "\n#define EXTERNAL_MAX_SURFACES " + uitos(ExternalOutputConfig::MAX_FLATTENED_SURFACES) + "u\n");
 		initialized = true;
+	}
+	const bool supports_fused =
+			rd->limit_get(RD::LIMIT_MAX_STORAGE_BUFFERS_PER_UNIFORM_SET) >= FUSED_STAGE_STORAGE_BUFFERS &&
+			rd->limit_get(RD::LIMIT_MAX_STORAGE_BUFFERS_PER_SHADER_STAGE) >= FUSED_STAGE_STORAGE_BUFFERS;
+	for (int i = 0; i < MODE_COUNT; i++) {
+		if (is_fused_mode(Mode(i))) {
+			shader->set_variant_enabled(i, supports_fused);
+		}
 	}
 	shader_version = shader->version_create();
 	if (shader_version.is_null()) {
 		return ERR_CANT_CREATE;
 	}
 	for (int i = 0; i < MODE_COUNT; i++) {
+		if (is_fused_mode(Mode(i)) && !supports_fused) {
+			pipelines[i] = RID();
+			continue;
+		}
 		const RID variant = shader->version_get_shader(shader_version, i);
 		if (variant.is_null() || !shader->version_is_valid(shader_version)) {
 			const Error cleanup = _clear_pipeline_prefix();
@@ -190,6 +210,9 @@ RID ParticlesExternalGuard::get_pipeline(Mode p_mode) const {
 
 RID ParticlesExternalGuard::get_shader(Mode p_mode) {
 	if (!ready || p_mode < INIT || p_mode >= MODE_COUNT || _require_main_render_thread() != OK) {
+		return RID();
+	}
+	if (is_fused_mode(p_mode) && pipelines[p_mode].is_null()) {
 		return RID();
 	}
 	return shader->version_get_shader(shader_version, p_mode);
@@ -291,24 +314,29 @@ Error ParticlesExternalGuard::plan_layout(const PushConstant &p_request, const B
 		if (p_request.capacity == 0) {
 			plan.initialize_mode = INIT_INSTANCE64_EMPTY;
 			plan.finalize_mode = FINALIZE_EMPTY;
+			plan.fused_init_finalize_mode = INIT_FINALIZE_INSTANCE64_EMPTY;
 		} else {
 			plan.initialize_mode = aux_enabled ? INIT_INSTANCE64_AUX : INIT_INSTANCE64;
 			plan.validate_mode = aux_enabled ? VALIDATE_INSTANCE64_AUX : VALIDATE_INSTANCE64;
 			plan.finalize_mode = aux_enabled ? FINALIZE_NO_MOTION_AUX : FINALIZE_NO_MOTION;
+			plan.fused_init_finalize_mode = aux_enabled ? INIT_FINALIZE_INSTANCE64_AUX : INIT_FINALIZE_INSTANCE64;
 		}
 	} else if (p_request.capacity == 0) {
 		// These variants omit record descriptors entirely. No zero-sized or
 		// dummy particle buffer is required by their reflected layout.
 		plan.initialize_mode = INIT_EMPTY;
 		plan.finalize_mode = FINALIZE_EMPTY;
+		plan.fused_init_finalize_mode = INIT_FINALIZE_EMPTY;
 	} else if (no_previous_records) {
 		plan.initialize_mode = aux_enabled ? INIT_NO_MOTION_AUX : INIT_NO_MOTION;
 		plan.validate_mode = aux_enabled ? VALIDATE_NO_MOTION_AUX : VALIDATE_NO_MOTION;
 		plan.finalize_mode = aux_enabled ? FINALIZE_NO_MOTION_AUX : FINALIZE_NO_MOTION;
+		plan.fused_init_finalize_mode = aux_enabled ? INIT_FINALIZE_NO_MOTION_AUX : INIT_FINALIZE_NO_MOTION;
 	} else if (aux_enabled) {
 		plan.initialize_mode = INIT_AUX;
 		plan.validate_mode = VALIDATE_AUX;
 		plan.finalize_mode = FINALIZE_AUX;
+		plan.fused_init_finalize_mode = INIT_FINALIZE_AUX;
 	}
 	plan.initialize = p_request;
 	plan.initialize.record_count = 0;
@@ -365,6 +393,21 @@ Error ParticlesExternalGuard::plan_layout(const PushConstant &p_request, const B
 	};
 	for (Binding b : finalize_bindings) {
 		push_uniform(plan.finalize_uniforms, b);
+	}
+	const Binding fused_bindings[] = {
+		OUTPUT_META,
+		SOURCE_COUNT,
+		GUARD_SCRATCH,
+		GUARD_STATUS,
+		PROTECTED_COMMANDS,
+		GEOMETRY_PROOF,
+		SOURCE_COUNT_VALIDITY,
+		SOURCE_ATTRIBUTES_VALIDITY,
+		SOURCE_DENSE_IDS_VALIDITY,
+		SOURCE_INSTANCE_GATE,
+	};
+	for (Binding b : fused_bindings) {
+		push_uniform(plan.fused_init_finalize_uniforms, b);
 	}
 	r_plan = plan;
 	return OK;

@@ -1775,39 +1775,37 @@ CheckedRecordAppend Registry::production_record_effect_locked(ProductionRequest 
 		return observed;
 	};
 	if (cache_hit) {
-		if (!val_cache.index_dependent_slots.is_empty()) {
-			for (uint32_t k = 0; k < val_cache.index_dependent_slots.size(); ++k) {
-				if (!validate_slot(val_cache.index_dependent_slots[k])) {
+		for (uint32_t k = 0; k < val_cache.index_dependent_slots.size(); ++k) {
+			if (!validate_slot(val_cache.index_dependent_slots[k])) {
+				return fail_unauthorized();
+			}
+		}
+		for (uint32_t u = 0; u < action.declaration.use_count; ++u) {
+			if (!validate_slot(request.uses[action.declaration.first_use + u].declaration.resource_slot)) {
+				return fail_unauthorized();
+			}
+		}
+		if (action.declaration.action_kind == GDEXTENSION_PRODUCTION_DISPATCH_V1) {
+			const auto &dispatch = action.dispatch;
+			if (!validate_slot(dispatch.unit_slot)) {
+				return fail_unauthorized();
+			}
+			for (uint32_t s = 0; s < dispatch.set_count; ++s) {
+				if (!validate_slot(dispatch.first_set_slot + s)) {
 					return fail_unauthorized();
 				}
 			}
-			for (uint32_t u = 0; u < action.declaration.use_count; ++u) {
-				if (!validate_slot(request.uses[action.declaration.first_use + u].declaration.resource_slot)) {
-					return fail_unauthorized();
-				}
+		} else if (action.declaration.action_kind == GDEXTENSION_PRODUCTION_UPLOAD_V1) {
+			if (!validate_slot(action.upload.destination_slot)) {
+				return fail_unauthorized();
 			}
-			if (action.declaration.action_kind == GDEXTENSION_PRODUCTION_DISPATCH_V1) {
-				const auto &dispatch = action.dispatch;
-				if (!validate_slot(dispatch.unit_slot)) {
-					return fail_unauthorized();
-				}
-				for (uint32_t s = 0; s < dispatch.set_count; ++s) {
-					if (!validate_slot(dispatch.first_set_slot + s)) {
-						return fail_unauthorized();
-					}
-				}
-			} else if (action.declaration.action_kind == GDEXTENSION_PRODUCTION_UPLOAD_V1) {
-				if (!validate_slot(action.upload.destination_slot)) {
-					return fail_unauthorized();
-				}
-			} else if (action.declaration.action_kind == GDEXTENSION_PRODUCTION_COPY_V1) {
-				if (!validate_slot(action.copy.source_slot) || !validate_slot(action.copy.destination_slot)) {
-					return fail_unauthorized();
-				}
-			} else if (action.declaration.action_kind == GDEXTENSION_PRODUCTION_READBACK_V1) {
-				if (!validate_slot(request.readbacks[action.readback_slot].declaration.resource_slot)) {
-					return fail_unauthorized();
-				}
+		} else if (action.declaration.action_kind == GDEXTENSION_PRODUCTION_COPY_V1) {
+			if (!validate_slot(action.copy.source_slot) || !validate_slot(action.copy.destination_slot)) {
+				return fail_unauthorized();
+			}
+		} else if (action.declaration.action_kind == GDEXTENSION_PRODUCTION_READBACK_V1) {
+			if (!validate_slot(request.readbacks[action.readback_slot].declaration.resource_slot)) {
+				return fail_unauthorized();
 			}
 		}
 	} else {

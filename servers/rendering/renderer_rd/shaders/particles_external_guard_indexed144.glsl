@@ -34,12 +34,21 @@
 
 #VERSION_DEFINES
 
+#ifdef MODE_INIT_FINALIZE
+#define MODE_INIT
+#define MODE_FINALIZE
+#endif
+
 #ifndef EXTERNAL_MAX_SURFACES
 #error The original owner must supply the bounded flattened native surface limit.
 #endif
 
 #if defined(MODE_EMPTY) && defined(MODE_VALIDATE)
 #error Empty packets have no segment validation dispatch.
+#endif
+
+#if defined(MODE_INIT_FINALIZE) && defined(MODE_VALIDATE)
+#error Fused INIT+FINALIZE cannot combine with segment validation dispatch.
 #endif
 
 #if defined(MODE_EMPTY) && defined(MOTION_DISABLED)
@@ -50,7 +59,11 @@
 // Enforces Float144 finite normal/zero floats, interval-widened world & host-local
 // bounds containment, quad index bounds (< 4 * active_segments), and A05
 // RIBBON_EXACT_SUCCESSOR endpoint-key motion-vector history validity.
+#ifdef MODE_INIT_FINALIZE
+layout(local_size_x = 1, local_size_y = 1, local_size_z = 1) in;
+#else
 layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+#endif
 
 #ifdef MODE_VALIDATE
 layout(set = 0, binding = 0, std430) restrict readonly buffer CurrentVertices {

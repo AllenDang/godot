@@ -34,12 +34,20 @@
 
 #VERSION_DEFINES
 
+#ifdef MODE_INIT_FINALIZE
+#define MODE_INIT
+#define MODE_FINALIZE
+#endif
+
 #ifndef EXTERNAL_MAX_SURFACES
 #error The original owner must supply the bounded flattened native surface limit.
 #endif
 
 #if defined(MODE_EMPTY) && defined(MODE_VALIDATE)
 #error Empty packets have no record validation dispatch.
+#endif
+#if defined(MODE_INIT_FINALIZE) && defined(MODE_VALIDATE)
+#error Fused INIT+FINALIZE cannot combine with record validation dispatch.
 #endif
 #if defined(INSTANCE64_COMPACT) && !defined(MOTION_DISABLED)
 #error Instance64 compact records do not support motion history.
@@ -49,7 +57,11 @@
 // Binding 3 is the original selected Count; 8..11 are its four original gates.
 // Each is resolved independently by the original owner. Readonly source blocks
 // may share proven backing; these scalar offsets do not confer source authority.
+#ifdef MODE_INIT_FINALIZE
+layout(local_size_x = 1, local_size_y = 1, local_size_z = 1) in;
+#else
 layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+#endif
 
 #ifdef MODE_VALIDATE
 layout(set = 0, binding = 0, std430) restrict buffer CurrentRecords {
@@ -574,6 +586,21 @@ void main() {
 #endif
 #ifdef MODE_VALIDATE
 	uint lane = gl_GlobalInvocationID.x;
+	if (params.record_base > params.capacity || params.record_count > params.capacity - params.record_base) {
+		if (lane == 0u) {
+			fault(COUNT_FAULT, 0u);
+		}
+		return;
+	}
+	// Workgroup-uniform early exit for dead-tail workgroups before touching shared
+	// memory or executing workgroup barriers (scratch.words[0] and scratch.words[10]
+	// are immutable across MODE_VALIDATE).
+	uint wg_first_lane = lane & ~63u;
+	if (wg_first_lane >= params.record_count ||
+			params.record_base + wg_first_lane >= scratch.words[0] ||
+			scratch.words[10] != 0u) {
+		return;
+	}
 	uint lid = gl_LocalInvocationID.x;
 	// Uniformly initialize workgroup-local atomic accumulators so 64 threads
 	// coalesce into at most 1 global atomic per mesh variant (64x less mobile
@@ -587,21 +614,9 @@ void main() {
 	}
 	barrier();
 
-	bool active_lane = true;
-	if (params.record_base > params.capacity || params.record_count > params.capacity - params.record_base) {
-		if (lane == 0u) {
-			fault(COUNT_FAULT, 0u);
-		}
-		active_lane = false;
-	}
-	if (active_lane && lane >= params.record_count) {
-		active_lane = false;
-	}
 	uint ordinal = params.record_base + lane;
 	// Never fetch uninitialized tails, or a source/meta/header-faulted packet.
-	if (active_lane && (ordinal >= scratch.words[0] || scratch.words[10] != 0u)) {
-		active_lane = false;
-	}
+	bool active_lane = lane < params.record_count && ordinal < scratch.words[0];
 	if (active_lane) {
 		uint current_capacity = uint(current_records.words.length()) / RECORD_WORDS;
 		if (ordinal >= current_capacity) {

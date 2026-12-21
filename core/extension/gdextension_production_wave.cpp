@@ -2132,13 +2132,20 @@ GDExtensionDeviceSessionResultV1 Registry::production_wave_execute_v1(
 	}
 
 	// Ring-slot availability check (lock-free atomic acquire).
+	// Waves with neither a StatusRing nor a FrameParamRing never touch ring-slot
+	// memory and never register a completion callback, so they must not check or
+	// stamp slot_submitted_internal_seq (otherwise execution #ring_depth+1 would
+	// hit ANGE_WAVE_EXEC_RING_FULL_BUSY_V1 permanently).
+	const bool uses_ring = wave->status_ring_enabled || (wave->param_ring_buf.id != 0);
 	const uint64_t next_internal_seq = wave->internal_submit_seq + 1u;
-	const uint32_t ring_slot = uint32_t((next_internal_seq - 1u) % wave->ring_depth);
-	const uint64_t prev_slot_seq = wave->slot_submitted_internal_seq[ring_slot];
-	if (prev_slot_seq != 0u && wave->shared_state->completed_internal_seq.load(std::memory_order_acquire) < prev_slot_seq) {
-		r_result->exec_state = ANGE_WAVE_EXEC_RING_FULL_BUSY_V1;
-		r_result->status = wave_result(OK);
-		return r_result->status;
+	const uint32_t ring_slot = uses_ring ? uint32_t((next_internal_seq - 1u) % wave->ring_depth) : 0u;
+	if (uses_ring) {
+		const uint64_t prev_slot_seq = wave->slot_submitted_internal_seq[ring_slot];
+		if (prev_slot_seq != 0u && wave->shared_state->completed_internal_seq.load(std::memory_order_acquire) < prev_slot_seq) {
+			r_result->exec_state = ANGE_WAVE_EXEC_RING_FULL_BUSY_V1;
+			r_result->status = wave_result(OK);
+			return r_result->status;
+		}
 	}
 
 	// Phase 1 (slow-path pre-pass, zero unlocks on steady-state hit):
@@ -2736,7 +2743,7 @@ GDExtensionDeviceSessionResultV1 Registry::production_wave_execute_v1(
 	}
 
 	// Cmd 3: Coalesced StatusRing gather + lightweight completion callback (also frees FrameParamRing slot).
-	if (wave->status_ring_enabled || wave->param_ring_buf.id != 0) {
+	if (uses_ring) {
 		WaveCompletionTicket *ticket = memnew(WaveCompletionTicket);
 		ticket->state = wave->shared_state;
 		ticket->internal_seq = next_internal_seq;
@@ -2774,7 +2781,9 @@ GDExtensionDeviceSessionResultV1 Registry::production_wave_execute_v1(
 	}
 
 	wave->internal_submit_seq = next_internal_seq;
-	wave->slot_submitted_internal_seq[ring_slot] = next_internal_seq;
+	if (uses_ring) {
+		wave->slot_submitted_internal_seq[ring_slot] = next_internal_seq;
+	}
 
 	r_result->submitted_exec_seq = p_input->wave_exec_seq;
 	r_result->exec_state = ANGE_WAVE_EXEC_OK_V1;

@@ -619,6 +619,7 @@ void RenderingServerDefault::poll_completed_production_frames_nonblocking() {
 	if (!rd) {
 		return;
 	}
+	rd->poll_wave_completions_nonblocking();
 	if (!GDExtensionDeviceExit::Registry::get_singleton().has_active_production_requests(rd)) {
 		return;
 	}

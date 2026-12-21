@@ -871,7 +871,7 @@ void RenderingDeviceDriverVulkan::_check_driver_workarounds(const VkPhysicalDevi
 		}
 		driver_workarounds.max_barriers_per_command_buffer = max_barriers;
 
-		uint32_t max_dispatches = 128u;
+		uint32_t max_dispatches = 256u;
 		if (const char *env = getenv("ANGE_VFX_ADRENO_MAX_DISPATCHES")) {
 			const int parsed = atoi(env);
 			if (parsed >= 0) {
@@ -882,6 +882,17 @@ void RenderingDeviceDriverVulkan::_check_driver_workarounds(const VkPhysicalDevi
 
 		bool split_comp_gfx = true;
 		if (const char *env = getenv("ANGE_VFX_ADRENO_SPLIT_COMP_GFX")) {
+			split_comp_gfx = (atoi(env) != 0);
+		}
+		if (const char *env = getenv("ANGE_VK_SPLIT_COMPUTE_BEFORE_GFX")) {
+			split_comp_gfx = (atoi(env) != 0);
+		}
+		driver_workarounds.split_compute_before_graphics = split_comp_gfx;
+	} else if (p_device_properties.vendorID == RenderingContextDriver::Vendor::VENDOR_ARM) {
+		// Split compute/StatusRing gather into CB 0 before graphics/present CB 1 on ARM Mali
+		// so ResidentWave fences retire on Frame N+1 independently of swapchain present.
+		bool split_comp_gfx = true;
+		if (const char *env = getenv("ANGE_VK_SPLIT_COMPUTE_BEFORE_GFX")) {
 			split_comp_gfx = (atoi(env) != 0);
 		}
 		driver_workarounds.split_compute_before_graphics = split_comp_gfx;
@@ -4854,13 +4865,29 @@ Error RenderingDeviceDriverVulkan::command_queue_execute_and_present(CommandQueu
 	wait_semaphores_stages.clear();
 
 	if (!command_queue->pending_semaphores_for_execute.is_empty()) {
-		for (uint32_t i = 0; i < command_queue->pending_semaphores_for_execute.size(); i++) {
-			VkSemaphore wait_semaphore = command_queue->image_semaphores[command_queue->pending_semaphores_for_execute[i]];
-			wait_semaphores.push_back(wait_semaphore);
-			wait_semaphores_stages.push_back(VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT);
+		// Under split_compute_before_graphics, CB 0 runs pure compute/readback before graphics
+		// and does not touch the swapchain framebuffer. Defer consuming the swapchain acquire
+		// wait semaphore until the submission that actually renders to a swapchain framebuffer,
+		// presents swapchains, signals the frame fence (final CB), or submits without CBs.
+		bool consume_pending_semaphores = p_cmd_buffers.size() == 0 || p_swap_chains.size() > 0 || fence != nullptr;
+		if (!consume_pending_semaphores) {
+			for (uint32_t i = 0; i < p_cmd_buffers.size(); i++) {
+				const CommandBufferInfo *cb_info = (const CommandBufferInfo *)(p_cmd_buffers[i].id);
+				if (cb_info->uses_swap_chain_framebuffer) {
+					consume_pending_semaphores = true;
+					break;
+				}
+			}
 		}
+		if (consume_pending_semaphores) {
+			for (uint32_t i = 0; i < command_queue->pending_semaphores_for_execute.size(); i++) {
+				VkSemaphore wait_semaphore = command_queue->image_semaphores[command_queue->pending_semaphores_for_execute[i]];
+				wait_semaphores.push_back(wait_semaphore);
+				wait_semaphores_stages.push_back(VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT);
+			}
 
-		command_queue->pending_semaphores_for_execute.clear();
+			command_queue->pending_semaphores_for_execute.clear();
+		}
 	}
 
 	for (uint32_t i = 0; i < p_wait_semaphores.size(); i++) {
@@ -5172,6 +5199,7 @@ bool RenderingDeviceDriverVulkan::command_pool_reset(CommandPoolID p_cmd_pool) {
 	CommandPool *command_pool = (CommandPool *)(p_cmd_pool.id);
 	for (CommandBufferInfo *command_buffer : command_pool->command_buffers_created) {
 		command_buffer->needs_bda_host_read_barrier = false;
+		command_buffer->uses_swap_chain_framebuffer = false;
 		if (!command_buffer->pending_wave_completions.is_empty()) {
 			LocalVector<PendingWaveCompletion> aborted = std::move(command_buffer->pending_wave_completions);
 			_dispatch_wave_completions(aborted, false);
@@ -5244,6 +5272,7 @@ bool RenderingDeviceDriverVulkan::command_buffer_begin(CommandBufferID p_cmd_buf
 	CommandBufferInfo *command_buffer = (CommandBufferInfo *)(p_cmd_buffer.id);
 	command_buffer->reset_compute_bind_cache();
 	command_buffer->needs_bda_host_read_barrier = false;
+	command_buffer->uses_swap_chain_framebuffer = false;
 	if (!command_buffer->pending_wave_completions.is_empty()) {
 		LocalVector<PendingWaveCompletion> aborted = std::move(command_buffer->pending_wave_completions);
 		_dispatch_wave_completions(aborted, false);
@@ -5264,6 +5293,7 @@ bool RenderingDeviceDriverVulkan::command_buffer_begin_secondary(CommandBufferID
 	RenderPassInfo *render_pass = (RenderPassInfo *)(p_render_pass.id);
 	CommandBufferInfo *command_buffer = (CommandBufferInfo *)(p_cmd_buffer.id);
 	command_buffer->needs_bda_host_read_barrier = false;
+	command_buffer->uses_swap_chain_framebuffer = false;
 
 	VkCommandBufferInheritanceInfo inheritance_info = {};
 	inheritance_info.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_INHERITANCE_INFO;
@@ -7927,10 +7957,10 @@ void RenderingDeviceDriverVulkan::command_copy_buffer_batch(CommandBufferID p_cm
 		uint32_t epoch = 0u;
 		uintptr_t buf_ptr = 0u;
 	};
-	static constexpr uint32_t TRACK_TABLE_SIZE = 4096u;
+	static constexpr uint32_t TRACK_TABLE_SIZE = 8192u;
 	static constexpr uint32_t TRACK_TABLE_MASK = TRACK_TABLE_SIZE - 1u;
 	static constexpr uint32_t TRACK_MAX_PROBES = 64u;
-	static constexpr uint32_t WAVE_TRACK_SPLIT_THRESHOLD = 2048u; // TRACK_TABLE_SIZE / 2u
+	static constexpr uint32_t WAVE_TRACK_SPLIT_THRESHOLD = 4096u; // TRACK_TABLE_SIZE / 2u
 	static constexpr uint64_t MAX_CHUNK_BYTES = 256ull;
 	static constexpr uint64_t MAX_SINGLE_COPY_BYTES = 1024ull * 1024ull; // 1 MiB
 	static constexpr uint32_t MAX_TOTAL_DESCS = 65536u;
@@ -8274,10 +8304,10 @@ bool RenderingDeviceDriverVulkan::command_wave_status_gather(
 	(void)p_gate_count;
 	(void)p_count_count;
 	CommandBufferInfo *command_buffer = (CommandBufferInfo *)p_cmd_buffer.id;
-	if (!command_buffer || !p_dst_status_buffer.id) {
+	if (!command_buffer) {
 		return false;
 	}
-	if (p_gathers.size() > 0) {
+	if (p_dst_status_buffer.id != 0 && p_gathers.size() > 0) {
 		thread_local LocalVector<BufferBatchCopy> copies;
 		copies.clear();
 		copies.reserve(p_gathers.size());
@@ -8892,6 +8922,7 @@ void RenderingDeviceDriverVulkan::command_begin_render_pass(CommandBufferID p_cm
 		image_barrier.subresourceRange = framebuffer->swap_chain_image_subresource_range;
 		vkCmdPipelineBarrier(command_buffer->vk_command_buffer, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT, 0, 0, nullptr, 0, nullptr, 1, &image_barrier);
 		framebuffer->swap_chain_acquired = false;
+		command_buffer->uses_swap_chain_framebuffer = true;
 	}
 
 	VkRenderPassBeginInfo render_pass_begin = {};

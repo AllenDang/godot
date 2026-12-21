@@ -3649,9 +3649,11 @@ int32_t ParticlesStorage::particles_external_end_fast_refresh_batch_v1(
 		RID init_pipe;
 		RID validate_pipe;
 		RID finalize_pipe;
+		RID fused_pipe;
 		RID init_set;
 		RID validate_set;
 		RID finalize_set;
+		RID fused_set;
 		bool need_validate = false;
 	};
 	static constexpr uint32_t INLINE_BATCH_CAPACITY = 128;
@@ -3659,6 +3661,7 @@ int32_t ParticlesStorage::particles_external_end_fast_refresh_batch_v1(
 	LocalVector<BatchedGuardItem> overflow_gpu_items;
 	uint32_t gpu_item_count = 0;
 	bool any_need_validate = false;
+	bool all_fused_ready = true;
 	auto get_gpu_item = [&](uint32_t p_idx) -> BatchedGuardItem & {
 		return p_idx < INLINE_BATCH_CAPACITY ? inline_gpu_items[p_idx] : overflow_gpu_items[p_idx - INLINE_BATCH_CAPACITY];
 	};
@@ -3848,32 +3851,46 @@ int32_t ParticlesStorage::particles_external_end_fast_refresh_batch_v1(
 			Guard::Mode init_mode = Guard::INIT;
 			Guard::Mode validate_mode = Guard::VALIDATE;
 			Guard::Mode finalize_mode = Guard::FINALIZE;
+			Guard::Mode fused_mode = Guard::INIT_FINALIZE;
 			if (is_instance64) {
 				if (push.capacity == 0) {
 					init_mode = Guard::INIT_INSTANCE64_EMPTY;
 					finalize_mode = Guard::FINALIZE_EMPTY;
+					fused_mode = Guard::INIT_FINALIZE_INSTANCE64_EMPTY;
 				} else {
 					init_mode = aux_enabled ? Guard::INIT_INSTANCE64_AUX : Guard::INIT_INSTANCE64;
 					validate_mode = aux_enabled ? Guard::VALIDATE_INSTANCE64_AUX : Guard::VALIDATE_INSTANCE64;
 					finalize_mode = aux_enabled ? Guard::FINALIZE_NO_MOTION_AUX : Guard::FINALIZE_NO_MOTION;
+					fused_mode = aux_enabled ? Guard::INIT_FINALIZE_INSTANCE64_AUX : Guard::INIT_FINALIZE_INSTANCE64;
 				}
 			} else if (push.capacity == 0) {
 				init_mode = Guard::INIT_EMPTY;
 				finalize_mode = Guard::FINALIZE_EMPTY;
+				fused_mode = Guard::INIT_FINALIZE_EMPTY;
 			} else if (no_previous_records) {
 				init_mode = aux_enabled ? Guard::INIT_NO_MOTION_AUX : Guard::INIT_NO_MOTION;
 				validate_mode = aux_enabled ? Guard::VALIDATE_NO_MOTION_AUX : Guard::VALIDATE_NO_MOTION;
 				finalize_mode = aux_enabled ? Guard::FINALIZE_NO_MOTION_AUX : Guard::FINALIZE_NO_MOTION;
+				fused_mode = aux_enabled ? Guard::INIT_FINALIZE_NO_MOTION_AUX : Guard::INIT_FINALIZE_NO_MOTION;
 			} else if (aux_enabled) {
 				init_mode = Guard::INIT_AUX;
 				validate_mode = Guard::VALIDATE_AUX;
 				finalize_mode = Guard::FINALIZE_AUX;
+				fused_mode = Guard::INIT_FINALIZE_AUX;
 			}
 
 			const bool need_validate = fast_refresh_item_needs_validate(skip_validate, push.capacity, proof.options[2]);
-			const uint32_t mode_count = push.capacity ? 3u : 2u;
-			const uint32_t check_count = need_validate ? 3u : 2u;
-			const Guard::Mode check_modes[3] = { init_mode, need_validate ? validate_mode : finalize_mode, finalize_mode };
+			const bool fused_supported = external_guard->get_pipeline(fused_mode).is_valid();
+			Guard::Mode check_modes[4];
+			uint32_t check_count = 0;
+			check_modes[check_count++] = init_mode;
+			if (need_validate) {
+				check_modes[check_count++] = validate_mode;
+			}
+			check_modes[check_count++] = finalize_mode;
+			if (!need_validate && fused_supported) {
+				check_modes[check_count++] = fused_mode;
+			}
 
 			bool cache_hit = (slot.fast_refresh_source_count_rid[bank] == in.source_count_rid) && in.source_count_rid != 0;
 			for (uint32_t g = 0; g < 4 && cache_hit; ++g) {
@@ -3926,6 +3943,7 @@ int32_t ParticlesStorage::particles_external_end_fast_refresh_batch_v1(
 				init_mode = plan.initialize_mode;
 				validate_mode = plan.validate_mode;
 				finalize_mode = plan.finalize_mode;
+				fused_mode = plan.fused_init_finalize_mode;
 				if (proof_dirty) {
 					const RID proof_rid = slot.storage->resources[ExternalOutputStorage::GEOMETRY_PROOF].rid;
 					if (proof_rid.is_null()) {
@@ -3942,9 +3960,18 @@ int32_t ParticlesStorage::particles_external_end_fast_refresh_batch_v1(
 				if (!cache_hit) {
 					// S-09: Create replacement uniform sets before retiring old ones, and defer-free old sets.
 					RID created_sets[ExternalOutputOwner::GUARD_MODE_CAPACITY];
-					const Guard::Mode active_modes[3] = { init_mode, push.capacity ? validate_mode : finalize_mode, finalize_mode };
+					Guard::Mode active_modes[4];
+					uint32_t active_mode_count = 0;
+					active_modes[active_mode_count++] = init_mode;
+					if (push.capacity > 0) {
+						active_modes[active_mode_count++] = validate_mode;
+					}
+					active_modes[active_mode_count++] = finalize_mode;
+					if (fused_supported) {
+						active_modes[active_mode_count++] = fused_mode;
+					}
 					Error create_err = OK;
-					for (uint32_t i = 0; i < mode_count; ++i) {
+					for (uint32_t i = 0; i < active_mode_count; ++i) {
 						const Guard::Mode mode = active_modes[i];
 						const RID shader = external_guard->get_shader(mode);
 						if (shader.is_null()) {
@@ -3987,9 +4014,11 @@ int32_t ParticlesStorage::particles_external_end_fast_refresh_batch_v1(
 			const RID init_pipe = external_guard->get_pipeline(init_mode);
 			const RID finalize_pipe = external_guard->get_pipeline(finalize_mode);
 			const RID validate_pipe = need_validate ? external_guard->get_pipeline(validate_mode) : RID();
+			const RID fused_pipe = (!need_validate && fused_supported) ? external_guard->get_pipeline(fused_mode) : RID();
 			const RID init_set = slot.fast_refresh_guard_sets[bank][init_mode];
 			const RID finalize_set = slot.fast_refresh_guard_sets[bank][finalize_mode];
 			const RID validate_set = need_validate ? slot.fast_refresh_guard_sets[bank][validate_mode] : RID();
+			const RID fused_set = (!need_validate && fused_supported) ? slot.fast_refresh_guard_sets[bank][fused_mode] : RID();
 			if (init_pipe.is_null() || finalize_pipe.is_null() || init_set.is_null() || finalize_set.is_null() ||
 					(need_validate && (validate_pipe.is_null() || validate_set.is_null()))) {
 				set_item_result(idx, ERR_UNAVAILABLE);
@@ -4008,12 +4037,17 @@ int32_t ParticlesStorage::particles_external_end_fast_refresh_batch_v1(
 			item.init_pipe = init_pipe;
 			item.validate_pipe = validate_pipe;
 			item.finalize_pipe = finalize_pipe;
+			item.fused_pipe = fused_pipe;
 			item.init_set = init_set;
 			item.validate_set = validate_set;
 			item.finalize_set = finalize_set;
+			item.fused_set = fused_set;
 			item.need_validate = need_validate;
 			if (need_validate) {
 				any_need_validate = true;
+			}
+			if (fused_pipe.is_null() || fused_set.is_null()) {
+				all_fused_ready = false;
 			}
 			push_gpu_item(item);
 			continue;
@@ -4057,19 +4091,30 @@ int32_t ParticlesStorage::particles_external_end_fast_refresh_batch_v1(
 			Guard::Mode init_mode = Guard::INIT;
 			Guard::Mode validate_mode = Guard::VALIDATE;
 			Guard::Mode finalize_mode = Guard::FINALIZE;
+			Guard::Mode fused_mode = Guard::INIT_FINALIZE;
 			if (push.capacity == 0) {
 				init_mode = Guard::INIT_EMPTY;
 				finalize_mode = Guard::FINALIZE_EMPTY;
+				fused_mode = Guard::INIT_FINALIZE_EMPTY;
 			} else if (motion_buffers_omitted) {
 				init_mode = Guard::INIT_NO_MOTION;
 				validate_mode = Guard::VALIDATE_NO_MOTION;
 				finalize_mode = Guard::FINALIZE_NO_MOTION;
+				fused_mode = Guard::INIT_FINALIZE_NO_MOTION;
 			}
 
 			const bool need_validate = fast_refresh_item_needs_validate(skip_validate, push.capacity, proof.options[2]);
-			const uint32_t mode_count = push.capacity ? 3u : 2u;
-			const uint32_t check_count = need_validate ? 3u : 2u;
-			const Guard::Mode check_modes[3] = { init_mode, need_validate ? validate_mode : finalize_mode, finalize_mode };
+			const bool fused_supported = external_guard_indexed144->get_pipeline(fused_mode).is_valid();
+			Guard::Mode check_modes[4];
+			uint32_t check_count = 0;
+			check_modes[check_count++] = init_mode;
+			if (need_validate) {
+				check_modes[check_count++] = validate_mode;
+			}
+			check_modes[check_count++] = finalize_mode;
+			if (!need_validate && fused_supported) {
+				check_modes[check_count++] = fused_mode;
+			}
 
 			bool cache_hit = (slot.fast_refresh_source_count_rid[bank] == in.source_count_rid) && in.source_count_rid != 0;
 			for (uint32_t g = 0; g < 4 && cache_hit; ++g) {
@@ -4148,6 +4193,7 @@ int32_t ParticlesStorage::particles_external_end_fast_refresh_batch_v1(
 				init_mode = plan.initialize_mode;
 				validate_mode = plan.validate_mode;
 				finalize_mode = plan.finalize_mode;
+				fused_mode = plan.fused_init_finalize_mode;
 				if (proof_dirty) {
 					const RID proof_rid = slot.storage->resources[ExternalOutputStorage::GEOMETRY_PROOF].rid;
 					if (proof_rid.is_null()) {
@@ -4164,9 +4210,18 @@ int32_t ParticlesStorage::particles_external_end_fast_refresh_batch_v1(
 				if (!cache_hit) {
 					// S-09: Create replacement uniform sets before retiring old ones, and defer-free old sets.
 					RID created_sets[ExternalOutputOwner::GUARD_MODE_CAPACITY];
-					const Guard::Mode active_modes[3] = { init_mode, push.capacity ? validate_mode : finalize_mode, finalize_mode };
+					Guard::Mode active_modes[4];
+					uint32_t active_mode_count = 0;
+					active_modes[active_mode_count++] = init_mode;
+					if (push.capacity > 0) {
+						active_modes[active_mode_count++] = validate_mode;
+					}
+					active_modes[active_mode_count++] = finalize_mode;
+					if (fused_supported) {
+						active_modes[active_mode_count++] = fused_mode;
+					}
 					Error create_err = OK;
-					for (uint32_t i = 0; i < mode_count; ++i) {
+					for (uint32_t i = 0; i < active_mode_count; ++i) {
 						const Guard::Mode mode = active_modes[i];
 						const RID shader = external_guard_indexed144->get_shader(mode);
 						if (shader.is_null()) {
@@ -4209,9 +4264,11 @@ int32_t ParticlesStorage::particles_external_end_fast_refresh_batch_v1(
 			const RID init_pipe = external_guard_indexed144->get_pipeline(init_mode);
 			const RID finalize_pipe = external_guard_indexed144->get_pipeline(finalize_mode);
 			const RID validate_pipe = need_validate ? external_guard_indexed144->get_pipeline(validate_mode) : RID();
+			const RID fused_pipe = (!need_validate && fused_supported) ? external_guard_indexed144->get_pipeline(fused_mode) : RID();
 			const RID init_set = slot.fast_refresh_guard_sets[bank][init_mode];
 			const RID finalize_set = slot.fast_refresh_guard_sets[bank][finalize_mode];
 			const RID validate_set = need_validate ? slot.fast_refresh_guard_sets[bank][validate_mode] : RID();
+			const RID fused_set = (!need_validate && fused_supported) ? slot.fast_refresh_guard_sets[bank][fused_mode] : RID();
 			if (init_pipe.is_null() || finalize_pipe.is_null() || init_set.is_null() || finalize_set.is_null() ||
 					(need_validate && (validate_pipe.is_null() || validate_set.is_null()))) {
 				set_item_result(idx, ERR_UNAVAILABLE);
@@ -4230,12 +4287,17 @@ int32_t ParticlesStorage::particles_external_end_fast_refresh_batch_v1(
 			item.init_pipe = init_pipe;
 			item.validate_pipe = validate_pipe;
 			item.finalize_pipe = finalize_pipe;
+			item.fused_pipe = fused_pipe;
 			item.init_set = init_set;
 			item.validate_set = validate_set;
 			item.finalize_set = finalize_set;
+			item.fused_set = fused_set;
 			item.need_validate = need_validate;
 			if (need_validate) {
 				any_need_validate = true;
+			}
+			if (fused_pipe.is_null() || fused_set.is_null()) {
+				all_fused_ready = false;
 			}
 			push_gpu_item(item);
 			continue;
@@ -4244,9 +4306,9 @@ int32_t ParticlesStorage::particles_external_end_fast_refresh_batch_v1(
 		set_item_result(idx, ERR_UNAVAILABLE);
 	}
 
-	// Phase 2: Single compute_list executing all INSTANCE_192 and INDEXED_144 guards:
+	// Phase 2: Single compute_list executing all INSTANCE_192, INSTANCE_64, and INDEXED_144 guards:
 	//   Full mode:          Pass 1 (all INITs) -> 1 barrier -> Pass 2 (all VALIDATEs) -> 1 barrier -> Pass 3 (all FINALIZEs)
-	//   Trusted Tier 2:     Pass 1 (all INITs) -> 1 barrier -> Pass 3 (all FINALIZEs)  [skips VALIDATE & 2nd barrier!]
+	//   Trusted Tier 2:     Single fused Pass (all INIT_FINALIZEs, 0 barriers, half the dispatches!)
 	if (gpu_item_count > 0) {
 		const RD::ComputeListID cl = rd->compute_list_begin();
 		if (cl == RD::INVALID_ID) {
@@ -4267,77 +4329,97 @@ int32_t ParticlesStorage::particles_external_end_fast_refresh_batch_v1(
 			static_assert(sizeof(GuardPushConstant32) == sizeof(ParticlesExternalGuard::PushConstant));
 			static_assert(sizeof(GuardPushConstant32) == sizeof(ParticlesExternalGuardIndexed144::PushConstant));
 
-			// Pass 1: All INITs (0 barriers between independent outputs).
-			RID bound_pipe;
-			for (uint32_t k = 0; k < gpu_item_count; ++k) {
-				const BatchedGuardItem &item = get_gpu_item(k);
-				GuardPushConstant32 stage_pc;
-				stage_pc.capacity = item.capacity;
-				stage_pc.sequence_low = uint32_t(item.next_present_seq);
-				stage_pc.sequence_high = uint32_t(item.next_present_seq >> 32);
-				stage_pc.surface_count = item.surface_count;
-				if (item.init_pipe != bound_pipe) {
-					rd->compute_list_bind_compute_pipeline(cl, item.init_pipe);
-					bound_pipe = item.init_pipe;
+			if (!any_need_validate && all_fused_ready) {
+				// Fused single pass: INIT + FINALIZE in one 1-thread invocation per output (0 barriers).
+				RID bound_pipe;
+				for (uint32_t k = 0; k < gpu_item_count; ++k) {
+					const BatchedGuardItem &item = get_gpu_item(k);
+					GuardPushConstant32 stage_pc;
+					stage_pc.capacity = item.capacity;
+					stage_pc.sequence_low = uint32_t(item.next_present_seq);
+					stage_pc.sequence_high = uint32_t(item.next_present_seq >> 32);
+					stage_pc.surface_count = item.surface_count;
+					if (item.fused_pipe != bound_pipe) {
+						rd->compute_list_bind_compute_pipeline(cl, item.fused_pipe);
+						bound_pipe = item.fused_pipe;
+					}
+					rd->compute_list_bind_uniform_set(cl, item.fused_set, 0);
+					rd->compute_list_set_push_constant(cl, &stage_pc, sizeof(stage_pc));
+					rd->compute_list_dispatch(cl, 1, 1, 1);
 				}
-				rd->compute_list_bind_uniform_set(cl, item.init_set, 0);
-				rd->compute_list_set_push_constant(cl, &stage_pc, sizeof(stage_pc));
-				rd->compute_list_dispatch(cl, 1, 1, 1);
-			}
-			rd->compute_list_add_barrier(cl);
+			} else {
+				// Pass 1: All INITs (0 barriers between independent outputs).
+				RID bound_pipe;
+				for (uint32_t k = 0; k < gpu_item_count; ++k) {
+					const BatchedGuardItem &item = get_gpu_item(k);
+					GuardPushConstant32 stage_pc;
+					stage_pc.capacity = item.capacity;
+					stage_pc.sequence_low = uint32_t(item.next_present_seq);
+					stage_pc.sequence_high = uint32_t(item.next_present_seq >> 32);
+					stage_pc.surface_count = item.surface_count;
+					if (item.init_pipe != bound_pipe) {
+						rd->compute_list_bind_compute_pipeline(cl, item.init_pipe);
+						bound_pipe = item.init_pipe;
+					}
+					rd->compute_list_bind_uniform_set(cl, item.init_set, 0);
+					rd->compute_list_set_push_constant(cl, &stage_pc, sizeof(stage_pc));
+					rd->compute_list_dispatch(cl, 1, 1, 1);
+				}
+				rd->compute_list_add_barrier(cl);
 
-			// Pass 2: All VALIDATEs required by this batch (skipped completely when every item has need_validate == false,
-			// e.g. single-mesh TRUSTED_TIER2 batches; multi-mesh INSTANCE_192 items always need VALIDATE for mesh_first/mesh_count).
-			if (any_need_validate) {
-				bool any_validated = false;
+				// Pass 2: All VALIDATEs required by this batch (skipped completely when every item has need_validate == false,
+				// e.g. single-mesh TRUSTED_TIER2 batches; multi-mesh INSTANCE_192 items always need VALIDATE for mesh_first/mesh_count).
+				if (any_need_validate) {
+					bool any_validated = false;
+					bound_pipe = RID();
+					for (uint32_t k = 0; k < gpu_item_count; ++k) {
+						const BatchedGuardItem &item = get_gpu_item(k);
+						if (!item.need_validate || item.capacity == 0) {
+							continue;
+						}
+						any_validated = true;
+						if (item.validate_pipe != bound_pipe) {
+							rd->compute_list_bind_compute_pipeline(cl, item.validate_pipe);
+							bound_pipe = item.validate_pipe;
+						}
+						rd->compute_list_bind_uniform_set(cl, item.validate_set, 0);
+						const uint64_t chunk_capacity = MIN(uint64_t(max_groups_x) * 64ull, uint64_t(item.capacity));
+						for (uint32_t base = 0; base < item.capacity;) {
+							GuardPushConstant32 chunk;
+							chunk.capacity = item.capacity;
+							chunk.sequence_low = uint32_t(item.next_present_seq);
+							chunk.sequence_high = uint32_t(item.next_present_seq >> 32);
+							chunk.surface_count = item.surface_count;
+							chunk.base = base;
+							chunk.count = uint32_t(MIN(chunk_capacity, uint64_t(item.capacity - base)));
+							const uint32_t groups_x = (chunk.count + 63u) / 64u;
+							rd->compute_list_set_push_constant(cl, &chunk, sizeof(chunk));
+							rd->compute_list_dispatch(cl, groups_x, 1, 1);
+							base += chunk.count;
+						}
+					}
+					if (any_validated) {
+						rd->compute_list_add_barrier(cl);
+					}
+				}
+
+				// Pass 3: All FINALIZEs (0 barriers between independent outputs).
 				bound_pipe = RID();
 				for (uint32_t k = 0; k < gpu_item_count; ++k) {
 					const BatchedGuardItem &item = get_gpu_item(k);
-					if (!item.need_validate || item.capacity == 0) {
-						continue;
+					GuardPushConstant32 stage_pc;
+					stage_pc.capacity = item.capacity;
+					stage_pc.sequence_low = uint32_t(item.next_present_seq);
+					stage_pc.sequence_high = uint32_t(item.next_present_seq >> 32);
+					stage_pc.surface_count = item.surface_count;
+					if (item.finalize_pipe != bound_pipe) {
+						rd->compute_list_bind_compute_pipeline(cl, item.finalize_pipe);
+						bound_pipe = item.finalize_pipe;
 					}
-					any_validated = true;
-					if (item.validate_pipe != bound_pipe) {
-						rd->compute_list_bind_compute_pipeline(cl, item.validate_pipe);
-						bound_pipe = item.validate_pipe;
-					}
-					rd->compute_list_bind_uniform_set(cl, item.validate_set, 0);
-					const uint64_t chunk_capacity = MIN(uint64_t(max_groups_x) * 64ull, uint64_t(item.capacity));
-					for (uint32_t base = 0; base < item.capacity;) {
-						GuardPushConstant32 chunk;
-						chunk.capacity = item.capacity;
-						chunk.sequence_low = uint32_t(item.next_present_seq);
-						chunk.sequence_high = uint32_t(item.next_present_seq >> 32);
-						chunk.surface_count = item.surface_count;
-						chunk.base = base;
-						chunk.count = uint32_t(MIN(chunk_capacity, uint64_t(item.capacity - base)));
-						const uint32_t groups_x = (chunk.count + 63u) / 64u;
-						rd->compute_list_set_push_constant(cl, &chunk, sizeof(chunk));
-						rd->compute_list_dispatch(cl, groups_x, 1, 1);
-						base += chunk.count;
-					}
+					rd->compute_list_bind_uniform_set(cl, item.finalize_set, 0);
+					rd->compute_list_set_push_constant(cl, &stage_pc, sizeof(stage_pc));
+					rd->compute_list_dispatch(cl, 1, 1, 1);
 				}
-				if (any_validated) {
-					rd->compute_list_add_barrier(cl);
-				}
-			}
-
-			// Pass 3: All FINALIZEs (0 barriers between independent outputs).
-			bound_pipe = RID();
-			for (uint32_t k = 0; k < gpu_item_count; ++k) {
-				const BatchedGuardItem &item = get_gpu_item(k);
-				GuardPushConstant32 stage_pc;
-				stage_pc.capacity = item.capacity;
-				stage_pc.sequence_low = uint32_t(item.next_present_seq);
-				stage_pc.sequence_high = uint32_t(item.next_present_seq >> 32);
-				stage_pc.surface_count = item.surface_count;
-				if (item.finalize_pipe != bound_pipe) {
-					rd->compute_list_bind_compute_pipeline(cl, item.finalize_pipe);
-					bound_pipe = item.finalize_pipe;
-				}
-				rd->compute_list_bind_uniform_set(cl, item.finalize_set, 0);
-				rd->compute_list_set_push_constant(cl, &stage_pc, sizeof(stage_pc));
-				rd->compute_list_dispatch(cl, 1, 1, 1);
 			}
 			rd->compute_list_end();
 

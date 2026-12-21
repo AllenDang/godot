@@ -35,6 +35,14 @@ public:
 		INIT_INSTANCE64_AUX,
 		VALIDATE_INSTANCE64_AUX,
 		INIT_INSTANCE64_EMPTY,
+		INIT_FINALIZE,
+		INIT_FINALIZE_EMPTY,
+		INIT_FINALIZE_NO_MOTION,
+		INIT_FINALIZE_AUX,
+		INIT_FINALIZE_NO_MOTION_AUX,
+		INIT_FINALIZE_INSTANCE64,
+		INIT_FINALIZE_INSTANCE64_AUX,
+		INIT_FINALIZE_INSTANCE64_EMPTY,
 		MODE_COUNT,
 	};
 	enum Binding {
@@ -54,6 +62,10 @@ public:
 		BINDING_COUNT,
 	};
 	static constexpr uint32_t MAX_STAGE_STORAGE_BUFFERS = 8u;
+	static constexpr uint32_t FUSED_STAGE_STORAGE_BUFFERS = 10u;
+	static constexpr bool is_fused_mode(Mode p_mode) {
+		return p_mode >= INIT_FINALIZE && p_mode < MODE_COUNT;
+	}
 	static constexpr uint32_t GUARD_SCRATCH_WORDS = 32u;
 	static constexpr uint32_t GUARD_SCRATCH_BYTES = GUARD_SCRATCH_WORDS * 4u;
 	static constexpr uint32_t LEGACY_GUARD_SCRATCH_BYTES = 64u;
@@ -108,6 +120,7 @@ public:
 		Mode initialize_mode = INIT;
 		Mode validate_mode = VALIDATE;
 		Mode finalize_mode = FINALIZE;
+		Mode fused_init_finalize_mode = INIT_FINALIZE;
 		PushConstant initialize;
 		Vector<PushConstant> validation_chunks;
 		Vector<uint32_t> validation_groups_x;
@@ -115,6 +128,7 @@ public:
 		Vector<RD::Uniform> init_uniforms;
 		Vector<RD::Uniform> validate_uniforms;
 		Vector<RD::Uniform> finalize_uniforms;
+		Vector<RD::Uniform> fused_init_finalize_uniforms;
 
 		const Vector<RD::Uniform> &uniforms_for_mode(Mode p_mode) const {
 			if (p_mode == initialize_mode) {
@@ -122,6 +136,9 @@ public:
 			}
 			if (p_mode == finalize_mode) {
 				return finalize_uniforms;
+			}
+			if (p_mode == fused_init_finalize_mode) {
+				return fused_init_finalize_uniforms;
 			}
 			return validate_uniforms;
 		}
@@ -177,7 +194,8 @@ static_assert(ParticlesExternalGuard::SOURCE_COUNT_VALIDITY == 8 && ParticlesExt
 static_assert(ParticlesExternalGuard::INSTANCE_AUX_PARAMS == 12);
 static_assert(ParticlesExternalGuard::BINDING_COUNT == 13);
 static_assert(ParticlesExternalGuard::MAX_STAGE_STORAGE_BUFFERS <= 8u);
-static_assert(ParticlesExternalGuard::MODE_COUNT == 19);
+static_assert(ParticlesExternalGuard::FUSED_STAGE_STORAGE_BUFFERS == 10u);
+static_assert(ParticlesExternalGuard::MODE_COUNT == 27);
 static_assert(sizeof(ParticlesExternalGuard::PushConstant) == 32);
 static_assert(sizeof(ParticlesExternalGuard::GeometryProofHeader) == 240);
 static_assert(offsetof(ParticlesExternalGuard::GeometryProofHeader, source_accessor) == 192);

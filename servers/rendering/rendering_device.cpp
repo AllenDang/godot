@@ -1268,7 +1268,11 @@ void RenderingDevice::_trim_idle_staging_buffers() {
 		return;
 	}
 	constexpr uint64_t STAGING_IDLE_FRAMES = 4;
+#if defined(IOS_ENABLED)
+	constexpr uint64_t STAGING_FLOOR_BYTES = 2u * 1024u * 1024u;
+#else
 	constexpr uint64_t STAGING_FLOOR_BYTES = 8u * 1024u * 1024u;
+#endif
 	constexpr uint32_t TRANSFER_WORKER_TRIM_BYTES = 4u * 1024u * 1024u;
 	uint32_t freed_buffers = 0;
 
@@ -2310,6 +2314,7 @@ Error RenderingDevice::_buffer_get_data_async(RID p_buffer, const Callable &p_ca
 			const auto destination = frames[frame].download_buffer_staging_buffers[index];
 			const auto region = frames[frame].download_buffer_copy_regions[index];
 			const auto handle = draw_graph.add_buffer_get_data(buffer->driver_id, buffer->draw_tracker, destination, region);
+			frames[frame].download_buffer_copy_handles[index] = handle;
 			if (p_capture) {
 				p_capture->segment(p_capture->count++) = { handle, uint32_t(region.src_offset - p_offset), uint32_t(region.src_offset + region.size - p_offset) };
 			} else {
@@ -2375,6 +2380,7 @@ Error RenderingDevice::_buffer_get_data_async(RID p_buffer, const Callable &p_ca
 		const RDD::BufferCopyRegion region{ submit_from + p_offset, offset, amount };
 		frames[frame].download_buffer_staging_buffers.push_back(download_staging_buffers.blocks[download_staging_buffers.current].driver_id);
 		frames[frame].download_buffer_copy_regions.push_back(region);
+		frames[frame].download_buffer_copy_handles.push_back(RDG::RecordHandle());
 		++request.frame_local_count;
 		request.size += amount;
 		download_staging_buffers.blocks.write[download_staging_buffers.current].fill_amount = offset + amount;
@@ -14426,6 +14432,13 @@ Error RenderingDevice::_native_disposal_maintenance_step(const NativeDisposalBud
 			}
 			f.timestamp_result_count = f.timestamp_count;
 			f.timestamp_count = 0;
+#ifdef ANDROID_ENABLED
+			if (f.adpf_timestamp_pool && (f.adpf_timestamp_written || f.adpf_timestamp_begun)) {
+				driver->command_timestamp_query_pool_reset(f.command_buffer, f.adpf_timestamp_pool, 2);
+				f.adpf_timestamp_written = false;
+				f.adpf_timestamp_begun = false;
+			}
+#endif
 			f.index = Engine::get_singleton()->get_frames_drawn();
 			f.maintenance_wait = {};
 			frame_wait_error = OK;
@@ -14933,6 +14946,7 @@ Error RenderingDevice::_native_disposal_stall_step(uint32_t p_frame) {
 			cursor.request = 0;
 		}
 		f.download_buffer_copy_regions.clear();
+		f.download_buffer_copy_handles.clear();
 		f.download_buffer_staging_buffers.clear();
 		cursor.phase = 5;
 	}
@@ -15026,6 +15040,13 @@ Error RenderingDevice::_native_disposal_maintenance() {
 	return error;
 }
 
+void RenderingDevice::poll_wave_completions_nonblocking() {
+	if (!is_main_instance || !driver || native_disposal_active.load(std::memory_order_acquire)) {
+		return;
+	}
+	driver->poll_wave_completions();
+}
+
 void RenderingDevice::poll_completed_production_frames_nonblocking() {
 	if (!is_main_instance || render_thread_id != Thread::get_caller_id() || !driver || frames.is_empty() || uint32_t(frame) >= frames.size()) {
 		return;
@@ -15037,6 +15058,267 @@ void RenderingDevice::poll_completed_production_frames_nonblocking() {
 	if (auto *registry = production_entity_registry.load(std::memory_order_acquire)) {
 		registry->production_observe_completed_frames_rt(*this, GDExtensionDeviceExit::Registry::ProductionObservation::POLL);
 	}
+}
+
+uint32_t RenderingDevice::poll_completed_split_compute_readbacks(uint32_t p_frame) {
+	if (!driver || render_thread_id != Thread::get_caller_id()) {
+		return 0;
+	}
+	if (native_disposal_active || frame_wait_draining || frame_wait_error != OK || frame_issue_error != OK || failed_wait_frame >= 0) {
+		return 0;
+	}
+	driver->poll_wave_completions();
+	if (!driver->native_call_observation_supported()) {
+		return 0;
+	}
+	if (p_frame >= frames.size() || p_frame == uint32_t(frame)) {
+		return 0;
+	}
+	Frame &slot = frames[p_frame];
+	if (slot.disposal.active || !slot.fence_signaled ||
+			slot.maintenance_wait.mapped != nullptr || slot.maintenance_wait.phase > 0 ||
+			slot.chain_reports.size() <= 1 || slot.download_buffer_get_data_requests.is_empty()) {
+		return 0;
+	}
+
+	// Non-blocking poll of leading intermediate split command buffers (e.g. CB 0 compute +
+	// readback copies submitted before CB 1 graphics/present under split_compute_before_graphics).
+	// Strictly leave chain_reports / VkFence ownership untouched so _stall_for_frame recycles them.
+	const uint32_t intermediate_count = slot.chain_reports.size() - 1;
+	uint32_t completed_prefix_slots = 0;
+	for (uint32_t s = 0; s < intermediate_count; ++s) {
+		const auto &report = slot.chain_reports[s];
+		if (!report.issued || report.error != OK || report.calls.is_empty()) {
+			break;
+		}
+		bool slot_done = true;
+		bool any_non_present = false;
+		for (const auto &call : report.calls) {
+			if (call.presentation_only) {
+				continue;
+			}
+			any_non_present = true;
+			if (call.source_owner_returned) {
+				continue;
+			}
+			const auto completion = driver->native_call_poll(call.serial);
+			if (completion.native_error || !completion.matches(call.completion_serial)) {
+				slot_done = false;
+				break;
+			}
+		}
+		if (!slot_done || !any_non_present) {
+			break;
+		}
+		completed_prefix_slots = s + 1;
+	}
+	if (completed_prefix_slots == 0) {
+		return 0;
+	}
+
+	bool any_eligible = false;
+	for (const auto &req : slot.download_buffer_get_data_requests) {
+		if (req.capture && req.capture->registry && req.capture->state && req.max_command_slot < completed_prefix_slots) {
+			any_eligible = true;
+			break;
+		}
+	}
+	if (!any_eligible) {
+		return 0;
+	}
+
+	frame_wait_draining = true;
+	struct FrameWaitDrainingGuard {
+		std::atomic<bool> &draining;
+		~FrameWaitDrainingGuard() { draining = false; }
+	} draining_guard{ frame_wait_draining };
+
+	const LocalVector<BufferGetDataRequest> requests = std::move(slot.download_buffer_get_data_requests);
+	LocalVector<BufferGetDataRequest> remaining_requests;
+
+	bool whole_batch_locked = false;
+	GDExtensionDeviceExit::Registry *batch_registry = nullptr;
+	void *batch_cookie = nullptr;
+	uint32_t batch_delivered_count = 0;
+	if (requests.size() >= 2 && requests[0].capture && requests[0].capture->registry &&
+			requests[0].capture->state && requests[0].capture->request_serial &&
+			requests[0].max_command_slot < completed_prefix_slots) {
+		GDExtensionDeviceExit::Registry *cand_reg = requests[0].capture->registry;
+		const uint64_t cand_serial = requests[0].capture->request_serial;
+		bool all_same_eligible = true;
+		for (uint32_t bi = 1; bi < requests.size(); ++bi) {
+			auto *cap = requests[bi].capture;
+			if (!cap || !cap->state || cap->registry != cand_reg || cap->request_serial != cand_serial ||
+					requests[bi].max_command_slot >= completed_prefix_slots) {
+				all_same_eligible = false;
+				break;
+			}
+		}
+		if (all_same_eligible) {
+			static thread_local LocalVector<GDExtensionDeviceExit::BufferReadbackSourceCapture *> tls_batch_caps;
+			tls_batch_caps.resize(requests.size());
+			for (uint32_t bi = 0; bi < requests.size(); ++bi) {
+				tls_batch_caps[bi] = requests[bi].capture;
+			}
+			if (cand_reg->production_readback_delivery_batch_begin(cand_serial, tls_batch_caps.ptr(), requests.size(), batch_cookie) == OK) {
+				whole_batch_locked = true;
+				batch_registry = cand_reg;
+			}
+		}
+	}
+	auto finish_batch_delivery = [&]() {
+		if (whole_batch_locked && batch_registry) {
+			batch_registry->production_readback_delivery_batch_end(batch_cookie, batch_delivered_count);
+			whole_batch_locked = false;
+			batch_registry = nullptr;
+			batch_cookie = nullptr;
+		}
+	};
+	struct BatchDeliveryGuard {
+		decltype(finish_batch_delivery) &finish;
+		~BatchDeliveryGuard() { finish(); }
+	} batch_delivery_guard{ finish_batch_delivery };
+
+	RDD::BufferID mapped_staging_buf;
+	uint8_t *mapped_staging_ptr = nullptr;
+	auto unmap_cached_staging = [&]() {
+		if (mapped_staging_buf) {
+			driver->buffer_unmap(mapped_staging_buf);
+			mapped_staging_buf = RDD::BufferID();
+			mapped_staging_ptr = nullptr;
+		}
+	};
+	struct StagingUnmapGuard {
+		decltype(unmap_cached_staging) &unmap;
+		~StagingUnmapGuard() { unmap(); }
+	} staging_unmap_guard{ unmap_cached_staging };
+
+	uint32_t delivered_count = 0;
+	for (uint32_t i = 0; i < requests.size(); ++i) {
+		const BufferGetDataRequest &request = requests[i];
+		auto *capture = request.capture;
+		if (!capture || !capture->registry || !capture->state || request.max_command_slot >= completed_prefix_slots) {
+			remaining_requests.push_back(request);
+			continue;
+		}
+		bool capture_already_deferred = false;
+		for (const auto &pending : remaining_requests) {
+			if (pending.capture == capture) {
+				capture_already_deferred = true;
+				break;
+			}
+		}
+		if (capture_already_deferred) {
+			remaining_requests.push_back(request);
+			continue;
+		}
+		if (!whole_batch_locked) {
+			const Error delivery_err = capture->registry->production_readback_delivery(*capture, true);
+			if (delivery_err != OK) {
+				if (delivery_err == ERR_BUSY) {
+					remaining_requests.push_back(request);
+				}
+				continue;
+			}
+		}
+		// Never deliver out-of-order if an earlier multi-segment piece still lives in another frame.
+		if (capture->state->returned <= capture->state->issued && request.result_offset != capture->state->returned) {
+			if (!whole_batch_locked) {
+				capture->registry->production_readback_delivery(*capture, false);
+			}
+			remaining_requests.push_back(request);
+			continue;
+		}
+		auto finish_delivery = [&]() {
+			if (capture->state->returned <= capture->state->issued && request.size <= capture->state->issued - capture->state->returned) {
+				capture->state->returned += request.size;
+			}
+			if (whole_batch_locked) {
+				++batch_delivered_count;
+			} else {
+				capture->registry->production_readback_delivery(*capture, false);
+			}
+		};
+		struct DeliveryReturn {
+			decltype(finish_delivery) &finish;
+			~DeliveryReturn() { finish(); }
+		} delivery_return{ finish_delivery };
+
+		if (capture->state->returned > capture->state->issued || request.size > capture->state->issued - capture->state->returned) {
+			capture->state->error = ERR_INVALID_DATA;
+			continue;
+		}
+		Error &result_error = capture->state->error;
+		bool &delivered = capture->state->delivered;
+		const uint64_t byte_size = capture->byte_capacity;
+		uint8_t *byte_data = capture->bytes;
+		uint64_t completed = capture->state->completed;
+		if (result_error != OK || delivered) {
+			continue;
+		}
+		if (request.result_offset != completed || request.result_offset > byte_size || request.size > byte_size - request.result_offset) {
+			result_error = ERR_INVALID_DATA;
+			continue;
+		}
+		uint32_t array_offset = 0;
+		for (uint32_t j = 0; j < request.frame_local_count; ++j) {
+			const uint32_t local_index = request.frame_local_index + j;
+			const RDD::BufferCopyRegion &region = slot.download_buffer_copy_regions[local_index];
+			if (region.size > request.size - array_offset) {
+				result_error = ERR_INVALID_DATA;
+				break;
+			}
+			const RDD::BufferID staging_buf = slot.download_buffer_staging_buffers[local_index];
+			if (staging_buf != mapped_staging_buf) {
+				unmap_cached_staging();
+				int64_t native_code = 0;
+				mapped_staging_ptr = driver->buffer_map_observed(staging_buf, native_code);
+				if (mapped_staging_ptr == nullptr) {
+					result_error = ERR_CANT_ACQUIRE_RESOURCE;
+					capture->native_code = native_code;
+					ERR_PRINT("Failed to map an asynchronous readback staging buffer.");
+					break;
+				}
+				mapped_staging_buf = staging_buf;
+			}
+			memcpy(byte_data + request.result_offset + array_offset, mapped_staging_ptr + region.dst_offset, region.size);
+			array_offset += region.size;
+		}
+		if (result_error != OK) {
+			continue;
+		}
+		if (array_offset != request.size) {
+			result_error = ERR_INVALID_DATA;
+			continue;
+		}
+		completed += array_offset;
+		capture->state->completed = completed;
+		++delivered_count;
+		if (!request.final_segment) {
+			continue;
+		}
+		if (completed != byte_size) {
+			result_error = ERR_INVALID_DATA;
+			continue;
+		}
+		delivered = true;
+#if defined(TESTS_ENABLED) && defined(MODULE_SKINNED_MESH_CAPTURE_TESTS_ENABLED)
+		RenderCaptureTestHooks::observe_readback_completed(request.buffer.get_id(), byte_size);
+#endif
+	}
+
+	unmap_cached_staging();
+	finish_batch_delivery();
+
+	if (remaining_requests.is_empty()) {
+		slot.download_buffer_staging_buffers.clear();
+		slot.download_buffer_copy_regions.clear();
+		slot.download_buffer_copy_handles.clear();
+		slot.download_buffer_get_data_requests.clear();
+	} else {
+		slot.download_buffer_get_data_requests = std::move(remaining_requests);
+	}
+	return delivered_count;
 }
 
 void RenderingDevice::pump_production_compute_frame_rt(uint64_t p_wait_budget_usec) {
@@ -16875,6 +17157,26 @@ Error RenderingDevice::_begin_frame(bool p_presented, bool p_nonblocking) {
 
 	frames[frame].timestamp_result_count = frames[frame].timestamp_count;
 	frames[frame].timestamp_count = 0;
+#ifdef ANDROID_ENABLED
+	if (frames[frame].adpf_timestamp_pool) {
+		if (frames[frame].adpf_timestamp_written) {
+			uint64_t ts[2] = { 0, 0 };
+			driver->timestamp_query_pool_get_results(frames[frame].adpf_timestamp_pool, 2, ts);
+			if (ts[1] > ts[0]) {
+				const uint64_t gpu_ns = driver->timestamp_query_result_to_time(ts[1] - ts[0]);
+				if (gpu_ns > 0 && gpu_ns < 100000000ULL) {
+					last_frame_gpu_duration_ns.store(gpu_ns, std::memory_order_relaxed);
+				}
+			}
+		}
+		if (frames[frame].adpf_timestamp_written || frames[frame].adpf_timestamp_begun) {
+			driver->command_timestamp_query_pool_reset(frames[frame].command_buffer, frames[frame].adpf_timestamp_pool, 2);
+		}
+		driver->command_timestamp_write(frames[frame].command_buffer, frames[frame].adpf_timestamp_pool, 0);
+		frames[frame].adpf_timestamp_begun = true;
+		frames[frame].adpf_timestamp_written = false;
+	}
+#endif
 	frames[frame].index = Engine::get_singleton()->get_frames_drawn();
 	frame_wait_error = OK;
 	failed_wait_frame = -1;
@@ -16921,7 +17223,31 @@ Error RenderingDevice::_fail_frame_issue(Error p_error) {
 }
 
 void RenderingDevice::_seal_buffer_readback_records() {
-	for (const BufferGetDataRequest &request : frames[frame].download_buffer_get_data_requests) {
+	auto &f = frames[frame];
+	uint32_t cached_kind = 0;
+	uint32_t cached_index = UINT32_MAX;
+	uint32_t cached_slot = UINT32_MAX;
+	uint32_t cached_limit = 0;
+	uint32_t cached_compute_cursor = 0;
+	for (BufferGetDataRequest &request : f.download_buffer_get_data_requests) {
+		uint32_t max_slot = 0;
+		bool all_recorded = request.frame_local_count > 0 &&
+				request.frame_local_index + request.frame_local_count <= f.download_buffer_copy_handles.size();
+		if (all_recorded) {
+			for (uint32_t i = 0; i < request.frame_local_count; ++i) {
+				const RDG::RecordHandle &handle = f.download_buffer_copy_handles[request.frame_local_index + i];
+				uint32_t copy_slot = UINT32_MAX;
+				if (!handle.is_valid() ||
+						!draw_graph.resolve_record_command_buffer_slot_batch(handle, copy_slot, cached_kind, cached_index, cached_slot, cached_limit, cached_compute_cursor)) {
+					all_recorded = false;
+					break;
+				}
+				if (copy_slot > max_slot) {
+					max_slot = copy_slot;
+				}
+			}
+		}
+		request.max_command_slot = all_recorded ? max_slot : UINT32_MAX;
 		if (request.result.is_null()) {
 			continue;
 		}
@@ -17051,6 +17377,13 @@ Error RenderingDevice::_end_frame(bool p_nonblocking) {
 	if (draw_graph.recording_failed()) {
 		return _fail_frame_issue(FAILED);
 	}
+#ifdef ANDROID_ENABLED
+	if (frames[frame].adpf_timestamp_pool && frames[frame].adpf_timestamp_begun) {
+		driver->command_timestamp_write(command_buffer, frames[frame].adpf_timestamp_pool, 1);
+		frames[frame].adpf_timestamp_begun = false;
+		frames[frame].adpf_timestamp_written = true;
+	}
+#endif
 	GodotProfileZoneGrouped(_profile_zone, "driver->command_buffer_end");
 	driver->command_buffer_end(command_buffer);
 	GodotProfileZoneGrouped(_profile_zone, "driver->end_segment");
@@ -17691,6 +18024,7 @@ Error RenderingDevice::_stall_for_frame(uint32_t p_frame, bool p_nonblocking) {
 			if (remaining_requests.is_empty()) {
 				frames[p_frame].download_buffer_staging_buffers.clear();
 				frames[p_frame].download_buffer_copy_regions.clear();
+				frames[p_frame].download_buffer_copy_handles.clear();
 				frames[p_frame].download_buffer_get_data_requests.clear();
 			} else {
 				frames[p_frame].download_buffer_get_data_requests = std::move(remaining_requests);
@@ -18000,6 +18334,13 @@ Error RenderingDevice::initialize(RenderingContextDriver *p_context, DisplayServ
 		frames[i].timestamp_cpu_result_values.resize(max_timestamp_query_elements);
 		frames[i].timestamp_result_values.resize(max_timestamp_query_elements);
 		frames[i].timestamp_result_count = 0;
+#ifdef ANDROID_ENABLED
+		if (is_main_instance) {
+			frames[i].adpf_timestamp_pool = driver->timestamp_query_pool_create(2);
+			frames[i].adpf_timestamp_begun = false;
+			frames[i].adpf_timestamp_written = false;
+		}
+#endif
 
 		// Assign the main queue family and command pool to the command buffer pool.
 		frames[i].command_buffer_pool.pool = frames[i].command_pool;
@@ -18029,6 +18370,11 @@ Error RenderingDevice::initialize(RenderingContextDriver *p_context, DisplayServ
 			if (frames[i].timestamp_pool) {
 				driver->timestamp_query_pool_free(frames[i].timestamp_pool);
 			}
+#ifdef ANDROID_ENABLED
+			if (frames[i].adpf_timestamp_pool) {
+				driver->timestamp_query_pool_free(frames[i].adpf_timestamp_pool);
+			}
+#endif
 			for (uint32_t j = 0; j < frames[i].transfer_worker_semaphores.size(); j++) {
 				if (frames[i].transfer_worker_semaphores[j]) {
 					driver->semaphore_free(frames[i].transfer_worker_semaphores[j]);
@@ -18054,7 +18400,18 @@ Error RenderingDevice::initialize(RenderingContextDriver *p_context, DisplayServ
 	for (uint32_t i = 0; i < frames.size(); i++) {
 		// Reset all queries in a query pool before doing any operations with them..
 		driver->command_timestamp_query_pool_reset(frames[0].command_buffer, frames[i].timestamp_pool, max_timestamp_query_elements);
+#ifdef ANDROID_ENABLED
+		if (frames[i].adpf_timestamp_pool) {
+			driver->command_timestamp_query_pool_reset(frames[0].command_buffer, frames[i].adpf_timestamp_pool, 2);
+		}
+#endif
 	}
+#ifdef ANDROID_ENABLED
+	if (frames[0].adpf_timestamp_pool) {
+		driver->command_timestamp_write(frames[0].command_buffer, frames[0].adpf_timestamp_pool, 0);
+		frames[0].adpf_timestamp_begun = true;
+	}
+#endif
 
 	// Convert block size from KB.
 	upload_staging_buffers.block_size = GLOBAL_GET("rendering/rendering_device/staging_buffer/block_size_kb");
@@ -18698,6 +19055,12 @@ void RenderingDevice::finalize() {
 		_free_pending_resources(f);
 		driver->command_pool_free(frames[i].command_pool);
 		driver->timestamp_query_pool_free(frames[i].timestamp_pool);
+#ifdef ANDROID_ENABLED
+		if (frames[i].adpf_timestamp_pool) {
+			driver->timestamp_query_pool_free(frames[i].adpf_timestamp_pool);
+			frames[i].adpf_timestamp_pool = RDD::QueryPoolID();
+		}
+#endif
 		driver->semaphore_free(frames[i].semaphore);
 		driver->fence_free(frames[i].fence);
 

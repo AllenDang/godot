@@ -646,6 +646,7 @@ private:
 		Callable callback;
 		uint32_t size = 0;
 		uint32_t result_offset = 0;
+		uint32_t max_command_slot = UINT32_MAX;
 		bool final_segment = true;
 		Ref<BufferGetDataResult> result;
 		GDExtensionDeviceExit::BufferReadbackSourceCapture *capture = nullptr;
@@ -2965,6 +2966,7 @@ private:
 		// Pending asynchronous data transfer for buffers.
 		LocalVector<RDD::BufferID> download_buffer_staging_buffers;
 		LocalVector<RDD::BufferCopyRegion> download_buffer_copy_regions;
+		LocalVector<RDG::RecordHandle> download_buffer_copy_handles;
 		LocalVector<BufferGetDataRequest> download_buffer_get_data_requests;
 		// Native SETs consumed by lists submitted in this frame. Request-owned
 		// retirement uses this authenticated list to avoid waiting on unrelated
@@ -3038,11 +3040,19 @@ private:
 		TightLocalVector<uint64_t> timestamp_cpu_result_values;
 		TightLocalVector<uint64_t> timestamp_result_values;
 		uint32_t timestamp_result_count = 0;
+#ifdef ANDROID_ENABLED
+		RDD::QueryPoolID adpf_timestamp_pool;
+		bool adpf_timestamp_begun = false;
+		bool adpf_timestamp_written = false;
+#endif
 		uint64_t index = 0;
 	};
 
 	void _insert_recorded_timestamp(const String &p_name);
 	uint32_t max_timestamp_query_elements = 0;
+#ifdef ANDROID_ENABLED
+	std::atomic<uint64_t> last_frame_gpu_duration_ns{ 0 };
+#endif
 
 	int frame = 0;
 	TightLocalVector<Frame> frames;
@@ -3123,7 +3133,9 @@ public:
 	Error _stall_for_previous_frames();
 	Error _flush_and_stall_for_all_frames(bool p_begin_frame = true);
 	void pump_qualification_frame_if_idle();
+	void poll_wave_completions_nonblocking();
 	void poll_completed_production_frames_nonblocking();
+	uint32_t poll_completed_split_compute_readbacks(uint32_t p_frame);
 	void pump_production_compute_frame_rt(uint64_t p_wait_budget_usec);
 
 	template <typename T>
@@ -3156,6 +3168,11 @@ public:
 	uint64_t get_captured_timestamp_gpu_time(uint32_t p_index) const;
 	uint64_t get_captured_timestamp_cpu_time(uint32_t p_index) const;
 	String get_captured_timestamp_name(uint32_t p_index) const;
+#ifdef ANDROID_ENABLED
+	uint64_t get_last_frame_gpu_duration_ns() const {
+		return last_frame_gpu_duration_ns.load(std::memory_order_relaxed);
+	}
+#endif
 
 	/****************/
 	/**** LIMITS ****/

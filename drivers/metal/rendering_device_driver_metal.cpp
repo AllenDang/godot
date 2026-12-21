@@ -3510,8 +3510,11 @@ void RenderingDeviceDriverMetal::_ios_maybe_relief_after_archive_release(bool p_
 		// One-shot reclaim on the archive-release worker once warmup archives drop,
 		// so transient libMTLCompiler / MTLBinaryArchive slabs don't stay pinned on 4 GB iOS.
 		// begin_segment() remains 100% free of synchronous malloc_zone_pressure_relief calls.
-		if (tight_4gb_ios && _ios_query_phys_footprint_bytes() > IOS_ARCHIVE_RELEASE_RELIEF_RSS_BYTES) {
-			malloc_zone_pressure_relief(nullptr, 0);
+		if (tight_4gb_ios) {
+			(void)_sweep_warm_lazy_libraries(last_segment_frame.load(std::memory_order_acquire), /*p_force_all=*/false);
+			if (_ios_query_phys_footprint_bytes() > IOS_ARCHIVE_RELEASE_RELIEF_RSS_BYTES) {
+				malloc_zone_pressure_relief(nullptr, 0);
+			}
 		}
 		ios_last_relief_cold_count.store(burst_count, std::memory_order_release);
 	}
@@ -5379,6 +5382,11 @@ void RenderingDeviceDriverMetal::_maybe_release_pipeline_archive(uint32_t p_fram
 			}
 		}
 	}
+#if defined(IOS_ENABLED)
+	if (tight_4gb_ios) {
+		(void)_sweep_warm_lazy_libraries(p_frames_drawn, /*p_force_all=*/false);
+	}
+#endif
 	_dispatch_pipeline_archive_release(std::move(to_release), need_serialize, current_archive_count, true);
 }
 
@@ -5992,7 +6000,6 @@ bool RenderingDeviceDriverMetal::_sweep_warm_lazy_libraries(uint32_t p_frames_dr
 			auto sweep_queue = [&](LocalVector<WarmLazyLibraryEntry> &r_queue, uint32_t p_idle_frames, bool p_is_render) {
 				uint32_t write_idx = 0;
 				uint32_t evicted_here = 0;
-				constexpr uint32_t MAX_EVICTS_PER_FRAME = 4u;
 				for (uint32_t i = 0; i < r_queue.size(); ++i) {
 					std::shared_ptr<MDLibrary> locked = r_queue[i].library.lock();
 					if (!locked) {
@@ -6001,7 +6008,7 @@ bool RenderingDeviceDriverMetal::_sweep_warm_lazy_libraries(uint32_t p_frames_dr
 					const uint32_t used_frame = locked->get_last_used_frame();
 					const bool idle_expired = p_force_all ||
 							(p_frames_drawn >= used_frame && (p_frames_drawn - used_frame) >= p_idle_frames);
-					if (idle_expired && (p_force_all || (evicted_here < MAX_EVICTS_PER_FRAME && locked->retire_ready_nonblocking()))) {
+					if (idle_expired && (p_force_all || (evicted_here < LAZY_LIB_MAX_EVICTS_PER_FRAME && locked->retire_ready_nonblocking()))) {
 						to_evict.push_back({ std::move(locked), p_is_render, false });
 						++evicted_here;
 						continue;
@@ -6024,11 +6031,11 @@ bool RenderingDeviceDriverMetal::_sweep_warm_lazy_libraries(uint32_t p_frames_dr
 		}
 	}
 	const uint32_t prewarm_idle_frames = _prewarmed_compute_idle_frames();
-	if (!p_force_all) {
+	{
 		MutexLock lock(_shader_cache_lock);
 		if (!_prewarmed_libraries.is_empty()) {
 			uint32_t evicted_prewarm = 0;
-			const uint32_t max_prewarm_evicts = _max_prewarm_evicts_per_frame();
+			const uint32_t max_prewarm_evicts = p_force_all ? UINT32_MAX : _max_prewarm_evicts_per_frame();
 			LocalVector<SHA256Digest> prewarm_keys_to_erase;
 			for (KeyValue<SHA256Digest, std::shared_ptr<MDLibrary>> &kv : _prewarmed_libraries) {
 				if (evicted_prewarm >= max_prewarm_evicts) {
@@ -6036,11 +6043,15 @@ bool RenderingDeviceDriverMetal::_sweep_warm_lazy_libraries(uint32_t p_frames_dr
 				}
 				const std::shared_ptr<MDLibrary> &lib = kv.value;
 				if (!lib || !lib->is_library_loaded()) {
+					if (p_force_all) {
+						prewarm_keys_to_erase.push_back(kv.key);
+					}
 					continue;
 				}
 				const uint32_t used_frame = lib->get_last_used_frame();
-				if (p_frames_drawn >= used_frame && (p_frames_drawn - used_frame) >= prewarm_idle_frames &&
-						lib->retire_ready_nonblocking()) {
+				const bool idle_expired = p_force_all ||
+						(p_frames_drawn >= used_frame && (p_frames_drawn - used_frame) >= prewarm_idle_frames);
+				if (idle_expired && lib->retire_ready_nonblocking()) {
 					to_evict.push_back({ lib, false, true });
 					prewarm_keys_to_erase.push_back(kv.key);
 					++evicted_prewarm;

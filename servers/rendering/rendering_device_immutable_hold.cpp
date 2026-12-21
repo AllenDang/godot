@@ -3980,7 +3980,7 @@ Error RenderingDevice::_production_mq_drain_owned_disposals_step(const GDExtensi
 		return false;
 	};
 
-	auto frame_has_owned = [&](const Frame &f) -> bool {
+	auto frame_has_owned_non_set = [&](const Frame &f) -> bool {
 		for (auto *elem = f.render_pipelines_to_dispose_of.front(); elem; elem = elem->next()) {
 			const RenderPipeline &pipeline = elem->get();
 			if (owns_disposal(pipeline.production_disposal_uses, 0, pipeline.driver_id.id) || owns_qual_return(pipeline.qualification_return)) {
@@ -3990,12 +3990,6 @@ Error RenderingDevice::_production_mq_drain_owned_disposals_step(const GDExtensi
 		for (auto *elem = f.compute_pipelines_to_dispose_of.front(); elem; elem = elem->next()) {
 			const ComputePipeline &pipeline = elem->get();
 			if (owns_disposal(pipeline.production_disposal_uses, 1, pipeline.driver_id.id) || owns_qual_return(pipeline.qualification_return)) {
-				return true;
-			}
-		}
-		for (auto *elem = f.uniform_sets_to_dispose_of.front(); elem; elem = elem->next()) {
-			const UniformSet &uniform_set = elem->get();
-			if (owns_set(uniform_set)) {
 				return true;
 			}
 		}
@@ -4030,6 +4024,17 @@ Error RenderingDevice::_production_mq_drain_owned_disposals_step(const GDExtensi
 		}
 		return false;
 	};
+	auto frame_has_owned_set = [&](const Frame &f) -> bool {
+		for (auto *elem = f.uniform_sets_to_dispose_of.front(); elem; elem = elem->next()) {
+			if (owns_set(elem->get())) {
+				return true;
+			}
+		}
+		return false;
+	};
+	auto frame_has_owned = [&](const Frame &f) -> bool {
+		return frame_has_owned_non_set(f) || frame_has_owned_set(f);
+	};
 
 	struct ScopedBudget {
 		RenderingDevice &rd;
@@ -4051,12 +4056,17 @@ Error RenderingDevice::_production_mq_drain_owned_disposals_step(const GDExtensi
 	bool selective_set_dependencies = true;
 	LocalVector<Frame::NativeUniformSetUse> owned_set_identities;
 	for (const Frame &f : frames) {
-		any_owned |= frame_has_owned(f);
+		const bool has_non_set = frame_has_owned_non_set(f);
+		if (has_non_set) {
+			any_owned = true;
+			selective_set_dependencies = false;
+		}
 		for (auto *elem = f.uniform_sets_to_dispose_of.front(); elem; elem = elem->next()) {
 			const UniformSet &set = elem->get();
 			if (!owns_set(set)) {
 				continue;
 			}
+			any_owned = true;
 			if (!selective_set_only(set)) {
 				selective_set_dependencies = false;
 				continue;
@@ -4067,6 +4077,9 @@ Error RenderingDevice::_production_mq_drain_owned_disposals_step(const GDExtensi
 	}
 	if (!any_owned) {
 		return OK;
+	}
+	if (owned_set_identities.is_empty()) {
+		selective_set_dependencies = false;
 	}
 	// A SET can be consumed by a command list on a different frame slot than
 	// the slot that owns its logical disposal. Track only exact driver SET IDs
@@ -4105,9 +4118,6 @@ Error RenderingDevice::_production_mq_drain_owned_disposals_step(const GDExtensi
 		if ((frames[fi].fence_signaled ||
 				(frames[fi].maintenance_wait.phase == 4 && frames[fi].maintenance_wait.fence_returned &&
 						!frames[fi].download_buffer_get_data_requests.is_empty())) && (!selective_set_dependencies || frame_has_owned(frames[fi]) || frame_uses_owned_set(frames[fi]))) {
-			if (!frame_has_owned(frames[fi]) && !frame_uses_owned_set(frames[fi])) {
-				continue;
-			}
 			const Error poll_err = _native_disposal_stall_step(fi);
 			if (poll_err != OK) {
 				return poll_err;

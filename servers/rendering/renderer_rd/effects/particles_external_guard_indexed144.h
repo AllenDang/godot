@@ -41,6 +41,7 @@ namespace RendererRD {
 class ParticlesExternalGuardIndexed144 {
 public:
 	static constexpr uint32_t MAX_STAGE_STORAGE_BUFFERS = 8u;
+	static constexpr uint32_t FUSED_STAGE_STORAGE_BUFFERS = 10u;
 	static constexpr uint32_t MAX_SEGMENTS = (1u << 18u); // 262,144 segments (1,048,576 vertices)
 	static constexpr uint32_t VERTEX_STRIDE_BYTES = 144u;
 	static constexpr uint32_t VERTICES_PER_SEGMENT = 4u;
@@ -55,8 +56,14 @@ public:
 		INIT_NO_MOTION,
 		VALIDATE_NO_MOTION,
 		FINALIZE_NO_MOTION,
+		INIT_FINALIZE,
+		INIT_FINALIZE_EMPTY,
+		INIT_FINALIZE_NO_MOTION,
 		MODE_COUNT,
 	};
+	static constexpr bool is_fused_mode(Mode p_mode) {
+		return p_mode >= INIT_FINALIZE && p_mode < MODE_COUNT;
+	}
 
 	enum Binding {
 		CURRENT_VERTICES = 0,
@@ -122,6 +129,7 @@ public:
 		Mode initialize_mode = INIT;
 		Mode validate_mode = VALIDATE;
 		Mode finalize_mode = FINALIZE;
+		Mode fused_init_finalize_mode = INIT_FINALIZE;
 		PushConstant initialize;
 		Vector<PushConstant> validation_chunks;
 		Vector<uint32_t> validation_groups_x;
@@ -129,6 +137,7 @@ public:
 		Vector<RD::Uniform> init_uniforms;
 		Vector<RD::Uniform> validate_uniforms;
 		Vector<RD::Uniform> finalize_uniforms;
+		Vector<RD::Uniform> fused_init_finalize_uniforms;
 
 		const Vector<RD::Uniform> &uniforms_for_mode(Mode p_mode) const {
 			if (p_mode == initialize_mode) {
@@ -136,6 +145,9 @@ public:
 			}
 			if (p_mode == finalize_mode) {
 				return finalize_uniforms;
+			}
+			if (p_mode == fused_init_finalize_mode) {
+				return fused_init_finalize_uniforms;
 			}
 			return validate_uniforms;
 		}
@@ -189,6 +201,8 @@ public:
 
 static_assert(ParticlesExternalGuardIndexed144::BINDING_COUNT == 14);
 static_assert(ParticlesExternalGuardIndexed144::MAX_STAGE_STORAGE_BUFFERS <= 8u);
+static_assert(ParticlesExternalGuardIndexed144::FUSED_STAGE_STORAGE_BUFFERS == 10u);
+static_assert(ParticlesExternalGuardIndexed144::MODE_COUNT == 11);
 static_assert(sizeof(ParticlesExternalGuardIndexed144::PushConstant) == 32);
 static_assert(sizeof(ParticlesExternalGuardIndexed144::GeometryProofHeader) == 240);
 static_assert(offsetof(ParticlesExternalGuardIndexed144::GeometryProofHeader, source_accessor) == 192);

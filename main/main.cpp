@@ -443,6 +443,43 @@ static void ange_optimize_spirv_binary(const String &p_spirv_opt_bin, const Stri
 	}
 
 	const Vector<uint8_t> &input_spv = removed_ext_bytes.is_empty() ? r_spv : stripped_spv;
+	// Verify spirv-opt never strips an interface Block/PushConstant struct (spirv-opt's
+	// `--preserve-bindings` protects StorageBuffer/Uniform bindings but can still dead-strip
+	// an unreferenced PushConstant block after exhaustive inlining, tripping C04 reflection).
+	auto count_interface_block_sig = [&read_u32](const Vector<uint8_t> &p_spv) -> uint64_t {
+		if (p_spv.size() < 24 || (p_spv.size() % 4) != 0) {
+			return 0ull;
+		}
+		const uint32_t wc_tot = static_cast<uint32_t>(p_spv.size() / 4);
+		const uint8_t *p = p_spv.ptr();
+		uint32_t blocks = 0u;
+		uint32_t member_offsets = 0u;
+		uint32_t cur = 5u;
+		while (cur < wc_tot) {
+			const uint32_t w = read_u32(p + cur * 4u);
+			const uint32_t wc = w >> 16u;
+			const uint32_t op = w & 0xFFFFu;
+			if (wc == 0u || cur + wc > wc_tot) {
+				break;
+			}
+			if (op == 71u && wc >= 3u) { // SpvOpDecorate
+				const uint32_t dec = read_u32(p + (cur + 2u) * 4u);
+				if (dec == 2u || dec == 3u) { // Block or BufferBlock
+					++blocks;
+				}
+			} else if (op == 72u && wc >= 4u) { // SpvOpMemberDecorate
+				const uint32_t dec = read_u32(p + (cur + 3u) * 4u);
+				if (dec == 35u) { // Offset
+					++member_offsets;
+				}
+			} else if (op == 54u) { // SpvOpFunction -> past decorations section
+				break;
+			}
+			cur += wc;
+		}
+		return (static_cast<uint64_t>(blocks) << 32u) | static_cast<uint64_t>(member_offsets);
+	};
+	const uint64_t orig_block_sig = count_interface_block_sig(input_spv);
 	const String in_tmp = p_tmp_prefix + ".in.spv";
 	const String out_tmp = p_tmp_prefix + ".out.spv";
 	Ref<FileAccess> tf = FileAccess::open(in_tmp, FileAccess::WRITE);
@@ -452,26 +489,32 @@ static void ange_optimize_spirv_binary(const String &p_spirv_opt_bin, const Stri
 	tf->store_buffer(input_spv.ptr(), input_spv.size());
 	tf->close();
 
-	// Zero-OpPhi, Adreno QGLC-safe SPIR-V reduction pipeline: avoids
-	// `--ssa-rewrite` (OpPhi crash in Qualcomm `libllvm-qgl.so`) and avoids
-	// `--inline-entry-points-exhaustive` (which explodes interval helpers 6x),
-	// while shrinking ANGE compute shaders 3x-5x and cutting OpLoads 50x-185x.
+	// Adreno QGLC-safe SPIR-V reduction pipeline: keeps structural/dead-code stripping
+	// by default (~60-65% size savings, 100% Adreno 6xx/7xx/8xx + Mali + Metal safe),
+	// and gates aggressive CFG/SSA/array/inline rewrites (`--if-conversion`,
+	// `--scalar-replacement=0`, `--convert-local-access-chains`, `--copy-propagate-arrays`,
+	// `--ssa-rewrite`, `--ccp`, `--redundancy-elimination`, and Pass 2
+	// `--inline-entry-points-exhaustive`) strictly on `ANGE_SPIRV_OPT=aggressive` to avoid
+	// Adreno 740 QGLC miscompiles.
 	List<String> opt_args;
 	opt_args.push_back("--preserve-bindings");
 	opt_args.push_back("--preserve-interface");
 	opt_args.push_back("--preserve-spec-constants");
 	opt_args.push_back("--strip-debug");
 	const String spirv_opt_mode = OS::get_singleton()->get_environment("ANGE_SPIRV_OPT");
+	const bool aggressive_opt = (spirv_opt_mode == "aggressive");
 	if (spirv_opt_mode != "strip_only") {
 		opt_args.push_back("--eliminate-dead-functions");
 		opt_args.push_back("--eliminate-dead-branches");
 		opt_args.push_back("--merge-blocks");
-		opt_args.push_back("--if-conversion");
+		if (aggressive_opt) {
+			opt_args.push_back("--if-conversion");
+		}
 		opt_args.push_back("--fold-spec-const-op-composite");
-		opt_args.push_back("--scalar-replacement=0");
-		opt_args.push_back("--convert-local-access-chains");
-		opt_args.push_back("--copy-propagate-arrays");
-		if (spirv_opt_mode == "aggressive") {
+		if (aggressive_opt) {
+			opt_args.push_back("--scalar-replacement=0");
+			opt_args.push_back("--convert-local-access-chains");
+			opt_args.push_back("--copy-propagate-arrays");
 			opt_args.push_back("--ssa-rewrite");
 			opt_args.push_back("--ccp");
 		}
@@ -481,8 +524,10 @@ static void ange_optimize_spirv_binary(const String &p_spirv_opt_bin, const Stri
 		opt_args.push_back("--vector-dce");
 		opt_args.push_back("--eliminate-dead-code-aggressive");
 		opt_args.push_back("--simplify-instructions");
-		opt_args.push_back("--redundancy-elimination");
-		opt_args.push_back("--eliminate-dead-code-aggressive");
+		if (aggressive_opt) {
+			opt_args.push_back("--redundancy-elimination");
+			opt_args.push_back("--eliminate-dead-code-aggressive");
+		}
 		opt_args.push_back("--eliminate-dead-functions");
 		opt_args.push_back("--eliminate-dead-const");
 		opt_args.push_back("--compact-ids");
@@ -494,7 +539,7 @@ static void ange_optimize_spirv_binary(const String &p_spirv_opt_bin, const Stri
 	if (OS::get_singleton()->execute(p_spirv_opt_bin, opt_args, nullptr, &opt_exit) == OK && opt_exit == 0) {
 		Vector<uint8_t> opt_spv = FileAccess::get_file_as_bytes(out_tmp);
 		const int min_inline_bytes = p_is_mobile_target ? 2048 : (100 * 1024);
-		if ((p_is_mobile_target || spirv_opt_mode == "aggressive") && spirv_opt_mode != "strip_only" && opt_spv.size() >= min_inline_bytes) {
+		if (aggressive_opt && opt_spv.size() >= min_inline_bytes) {
 			const String inl_tmp = p_tmp_prefix + ".inl.spv";
 			List<String> inl_args;
 			inl_args.push_back("--preserve-bindings");
@@ -529,13 +574,16 @@ static void ange_optimize_spirv_binary(const String &p_spirv_opt_bin, const Stri
 				if (inl_spv.size() >= 24 && (inl_spv.size() % 4) == 0 &&
 						inl_spv.size() <= 600 * 1024 &&
 						static_cast<uint64_t>(inl_spv.size()) * 10u <= static_cast<uint64_t>(opt_spv.size()) * 16u &&
-						read_u32(inl_spv.ptr()) == 0x07230203u) {
+						read_u32(inl_spv.ptr()) == 0x07230203u &&
+						count_interface_block_sig(inl_spv) == orig_block_sig) {
 					opt_spv = inl_spv;
 				}
 			}
 			DirAccess::remove_absolute(inl_tmp);
 		}
-		if (opt_spv.size() >= 24 && (opt_spv.size() % 4) == 0 && read_u32(opt_spv.ptr()) == 0x07230203u) {
+		if (opt_spv.size() >= 24 && (opt_spv.size() % 4) == 0 &&
+				read_u32(opt_spv.ptr()) == 0x07230203u &&
+				count_interface_block_sig(opt_spv) == orig_block_sig) {
 			if (!removed_ext_bytes.is_empty()) {
 				const uint32_t opt_wc = static_cast<uint32_t>(opt_spv.size() / 4);
 				const uint8_t *opt_raw = opt_spv.ptr();
@@ -2853,9 +2901,9 @@ Error Main::setup(const char *execpath, int argc, char *argv[], bool p_second_ph
 				++failed;
 				continue;
 			}
-			if (!spirv_opt_bin.is_empty() && (ange_vulkan_spirv_1_3 || !OS::get_singleton()->get_environment("ANGE_SPIRV_OPT").is_empty())) {
+			if (!spirv_opt_bin.is_empty()) {
 				const String base_tmp = (!job.spv_out_path.is_empty() ? job.spv_out_path : job.out_path) + ".opt";
-				ange_optimize_spirv_binary(spirv_opt_bin, base_tmp, spv, ange_vulkan_spirv_1_3);
+				ange_optimize_spirv_binary(spirv_opt_bin, base_tmp, spv, true);
 			}
 			if (!job.spv_out_path.is_empty()) {
 				String spv_parent = job.spv_out_path.get_base_dir();

@@ -799,38 +799,44 @@ TEST_CASE("[ExternalOutput][Metal][BUG-82][BUG-83][BUG-86] binary archive bounds
 	auto *metal_driver = static_cast<RenderingDeviceDriverMetal *>(driver_base);
 	REQUIRE(metal_driver->initialize(0, 2) == OK);
 
-	// BUG-82 + BUG-86 + BUG-230 + BUG-231: Binary archive MUST release under continuous per-frame PSO churn
-	// at ARCHIVE_WARMUP_MAX_FRAMES (6), release after ARCHIVE_WARMUP_IDLE_FRAMES (2)
-	// when idle (with p_frames_drawn >= ARCHIVE_WARMUP_MIN_FRAMES = 2), and cap additions at
-	// ARCHIVE_WARMUP_MAX_PIPELINES (8) / compute (4).
+	// BUG-82 + BUG-86 + BUG-230 + BUG-231 + Phase-1/2: Binary archive MUST release under continuous
+	// per-frame PSO churn at ARCHIVE_WARMUP_MAX_FRAMES (120 on macOS), release after
+	// ARCHIVE_WARMUP_IDLE_FRAMES (12) when idle (with p_frames_drawn >= ARCHIVE_WARMUP_MIN_FRAMES = 6),
+	// and cap additions at ARCHIVE_WARMUP_MAX_PIPELINES (512) / compute (64).
+	const uint32_t archive_max_frames = RenderingDeviceDriverMetal::test_get_archive_warmup_max_frames();
+	const uint32_t archive_idle_frames = RenderingDeviceDriverMetal::test_get_archive_warmup_idle_frames();
+	const uint32_t archive_min_frames = RenderingDeviceDriverMetal::test_get_archive_warmup_min_frames();
+	const uint32_t archive_max_pipelines = RenderingDeviceDriverMetal::test_get_archive_warmup_max_pipelines();
+	const uint32_t archive_max_compute = RenderingDeviceDriverMetal::test_get_archive_warmup_max_compute_pipelines();
 	REQUIRE(metal_driver->pipeline_cache_create(Vector<uint8_t>()));
 	CHECK(metal_driver->is_pipeline_archive_active());
-	for (uint32_t f = 1; f < 6; ++f) {
+	for (uint32_t f = 1; f < archive_max_frames; ++f) {
 		metal_driver->test_step_pipeline_archive_frame(f, true);
 		CHECK(metal_driver->is_pipeline_archive_active());
 	}
-	metal_driver->test_step_pipeline_archive_frame(6, true);
+	metal_driver->test_step_pipeline_archive_frame(archive_max_frames, true);
 	CHECK_FALSE(metal_driver->is_pipeline_archive_active());
 
-	// Reopen and verify idle release after 2 idle frames (with p_frames_drawn >= 2).
+	// Reopen and verify idle release after ARCHIVE_WARMUP_IDLE_FRAMES idle frames
+	// (with p_frames_drawn >= ARCHIVE_WARMUP_MIN_FRAMES).
 	REQUIRE(metal_driver->pipeline_cache_create(Vector<uint8_t>()));
 	CHECK(metal_driver->is_pipeline_archive_active());
-	for (uint32_t f = 1; f < 2; ++f) {
+	for (uint32_t f = 1; f < archive_idle_frames; ++f) {
 		metal_driver->test_step_pipeline_archive_frame(f, false);
 		CHECK(metal_driver->is_pipeline_archive_active());
 	}
-	metal_driver->test_step_pipeline_archive_frame(2, false);
+	metal_driver->test_step_pipeline_archive_frame(MAX(archive_idle_frames, archive_min_frames), false);
 	CHECK_FALSE(metal_driver->is_pipeline_archive_active());
 
-	// Reopen and verify compute additions cap at 4 and total additions cap at 8,
-	// triggering immediate archive release on the very next frame!
+	// Reopen and verify compute additions cap at ARCHIVE_WARMUP_MAX_COMPUTE_PIPELINES and total
+	// additions cap at ARCHIVE_WARMUP_MAX_PIPELINES, triggering archive release on the next frame!
 	REQUIRE(metal_driver->pipeline_cache_create(Vector<uint8_t>()));
 	CHECK(metal_driver->is_pipeline_archive_active());
-	for (uint32_t i = 0; i < 4; ++i) {
+	for (uint32_t i = 0; i < archive_max_compute; ++i) {
 		CHECK(metal_driver->test_record_pipeline_archive_addition(true));
 	}
 	CHECK_FALSE(metal_driver->test_record_pipeline_archive_addition(true)); // Compute cap reached!
-	for (uint32_t i = 4; i < 8; ++i) {
+	for (uint32_t i = archive_max_compute; i < archive_max_pipelines; ++i) {
 		CHECK(metal_driver->test_record_pipeline_archive_addition(false));
 	}
 	CHECK_FALSE(metal_driver->test_record_pipeline_archive_addition(false)); // Total cap reached!
@@ -844,7 +850,8 @@ TEST_CASE("[ExternalOutput][Metal][BUG-82][BUG-83][BUG-86] binary archive bounds
 	CHECK(metal_driver->is_pipeline_archive_active());
 	CHECK(metal_driver->test_record_pipeline_archive_addition(true));
 	CHECK(metal_driver->test_record_pipeline_archive_addition(false));
-	CHECK(metal_driver->pipeline_cache_query_size() == 3u * 1024u);
+	// archive_count (1 base + 2 additions = 3) + archive_dirty (1) = 4 units * 1024 B = 4096 B.
+	CHECK(metal_driver->pipeline_cache_query_size() == 4u * 1024u);
 	const uint64_t serialize_calls_before = metal_driver->test_get_pipeline_archive_serialize_calls();
 	const Vector<uint8_t> serialized_blob = metal_driver->pipeline_cache_serialize();
 	CHECK(serialized_blob.is_empty());
@@ -1319,8 +1326,9 @@ TEST_CASE("[ExternalOutput][Metal][BUG-248] MDLazyLibrary deferred idle eviction
 
 	CHECK(RenderingDeviceDriverMetal::LAZY_LIB_IDLE_FRAMES == 4u);
 	CHECK(RenderingDeviceDriverMetal::MAX_WARM_LAZY_LIBRARIES == 64u);
-	CHECK(RenderingDeviceDriverMetal::RENDER_LAZY_LIB_IDLE_FRAMES == 8u);
-	CHECK(RenderingDeviceDriverMetal::MAX_WARM_RENDER_LAZY_LIBRARIES == 16u);
+	CHECK(RenderingDeviceDriverMetal::RENDER_LAZY_LIB_IDLE_FRAMES == 60u);
+	CHECK(RenderingDeviceDriverMetal::MAX_WARM_RENDER_LAZY_LIBRARIES == 64u);
+	CHECK(RenderingDeviceDriverMetal::LAZY_LIB_MAX_EVICTS_PER_FRAME == 4u);
 
 	// Part A: Same-frame and adjacent-frame render PSO variants reuse warm MTL::Library with 0 reloads,
 	// refreshing last-used frame on reuse and evicting exactly after RENDER_LAZY_LIB_IDLE_FRAMES (8) idle frames.
@@ -1505,8 +1513,19 @@ TEST_CASE("[ExternalOutput][Metal][BUG-248] MDLazyLibrary deferred idle eviction
 		CHECK(metal_driver->test_get_warm_lazy_library_count() == RenderingDeviceDriverMetal::MAX_WARM_LAZY_LIBRARIES);
 		CHECK(RenderingDeviceDriverMetal::get_total_lazy_libraries_unloaded() == unloaded_before + 2u);
 
+		// Idle eviction is paced at LAZY_LIB_MAX_EVICTS_PER_FRAME (4) per frame to avoid
+		// single-frame MTLLibrary release hitches; draining all MAX_WARM_LAZY_LIBRARIES (64)
+		// takes ceil(64 / 4) = 16 frames.
 		frame_num += RenderingDeviceDriverMetal::LAZY_LIB_IDLE_FRAMES;
 		metal_driver->begin_segment(frame_idx, frame_num);
+		CHECK(metal_driver->test_get_warm_lazy_library_count() ==
+				RenderingDeviceDriverMetal::MAX_WARM_LAZY_LIBRARIES - RenderingDeviceDriverMetal::LAZY_LIB_MAX_EVICTS_PER_FRAME);
+		const uint32_t drain_frames = (RenderingDeviceDriverMetal::MAX_WARM_LAZY_LIBRARIES + RenderingDeviceDriverMetal::LAZY_LIB_MAX_EVICTS_PER_FRAME - 1u) /
+				RenderingDeviceDriverMetal::LAZY_LIB_MAX_EVICTS_PER_FRAME;
+		for (uint32_t step = 1u; step < drain_frames; ++step) {
+			++frame_num;
+			metal_driver->begin_segment(frame_idx, frame_num);
+		}
 		CHECK(metal_driver->test_get_warm_lazy_library_count() == 0u);
 		CHECK(RenderingDeviceDriverMetal::get_total_lazy_libraries_unloaded() == unloaded_before + total_shaders);
 
@@ -1523,8 +1542,8 @@ TEST_CASE("[ExternalOutput][Metal][BUG-248] MDLazyLibrary deferred idle eviction
 TEST_CASE("[ExternalOutput][Metal][R15] Render MDLazyLibrary queue is isolated from compute FIFO eviction and short idle sweep") {
 	CHECK(RenderingDeviceDriverMetal::LAZY_LIB_IDLE_FRAMES == 4u);
 	CHECK(RenderingDeviceDriverMetal::MAX_WARM_LAZY_LIBRARIES == 64u);
-	CHECK(RenderingDeviceDriverMetal::RENDER_LAZY_LIB_IDLE_FRAMES == 8u);
-	CHECK(RenderingDeviceDriverMetal::MAX_WARM_RENDER_LAZY_LIBRARIES == 16u);
+	CHECK(RenderingDeviceDriverMetal::RENDER_LAZY_LIB_IDLE_FRAMES == 60u);
+	CHECK(RenderingDeviceDriverMetal::MAX_WARM_RENDER_LAZY_LIBRARIES == 64u);
 
 	RenderingContextDriverMetal context;
 	REQUIRE(context.initialize() == OK);
@@ -1630,6 +1649,7 @@ TEST_CASE("[ExternalOutput][Metal][R15] Render MDLazyLibrary queue is isolated f
 	// MDLazyLibrary reloads and refreshes their last-used frame independently of compute libraries.
 	frame_num += 1u;
 	metal_driver->begin_segment(frame_idx, frame_num);
+	const uint32_t r_pipe2_frame = frame_num;
 	const uint64_t loads_before_variant = MDLibrary::get_total_lazy_libraries_loaded();
 	raster.cull_mode = RD::POLYGON_CULL_BACK;
 	const RID r_pipe2 = rd.render_pipeline_create(render_shader, fb_fmt, RD::INVALID_FORMAT_ID, RD::RENDER_PRIMITIVE_TRIANGLES, raster, msaa, ds, blend);
@@ -1637,22 +1657,31 @@ TEST_CASE("[ExternalOutput][Metal][R15] Render MDLazyLibrary queue is isolated f
 	CHECK(MDLibrary::get_total_lazy_libraries_loaded() == loads_before_variant);
 	CHECK(metal_driver->test_get_warm_render_lazy_library_count() == 2u);
 
-	// After LAZY_LIB_IDLE_FRAMES (4) since compute creation (3 < RENDER_LAZY_LIB_IDLE_FRAMES since r_pipe2),
-	// compute libraries evict cleanly while render libraries remain warm.
+	// After LAZY_LIB_IDLE_FRAMES (4) since compute creation, paced compute eviction
+	// (LAZY_LIB_MAX_EVICTS_PER_FRAME = 4 per frame) drains all 64 compute libraries over 16 frames
+	// while render libraries remain warm (< RENDER_LAZY_LIB_IDLE_FRAMES = 60 since r_pipe2).
 	frame_num += RenderingDeviceDriverMetal::LAZY_LIB_IDLE_FRAMES - 1u;
 	metal_driver->begin_segment(frame_idx, frame_num);
+	CHECK(metal_driver->test_get_warm_compute_lazy_library_count() ==
+			RenderingDeviceDriverMetal::MAX_WARM_LAZY_LIBRARIES - RenderingDeviceDriverMetal::LAZY_LIB_MAX_EVICTS_PER_FRAME);
+	const uint32_t comp_drain_frames = (RenderingDeviceDriverMetal::MAX_WARM_LAZY_LIBRARIES + RenderingDeviceDriverMetal::LAZY_LIB_MAX_EVICTS_PER_FRAME - 1u) /
+			RenderingDeviceDriverMetal::LAZY_LIB_MAX_EVICTS_PER_FRAME;
+	for (uint32_t step = 1u; step < comp_drain_frames; ++step) {
+		++frame_num;
+		metal_driver->begin_segment(frame_idx, frame_num);
+	}
 	CHECK(metal_driver->test_get_warm_compute_lazy_library_count() == 0u);
 	CHECK(metal_driver->test_get_warm_render_lazy_library_count() == 2u);
 	CHECK(RenderingDeviceDriverMetal::get_total_render_libraries_released() == render_rel_before);
 	CHECK(RenderingDeviceDriverMetal::get_total_lazy_libraries_unloaded() == unloaded_before + compute_count);
 
-	// After RENDER_LAZY_LIB_IDLE_FRAMES - 1 (7) since r_pipe2, render libraries stay warm;
-	// after RENDER_LAZY_LIB_IDLE_FRAMES (8) since r_pipe2, render libraries cleanly unload.
-	frame_num += RenderingDeviceDriverMetal::RENDER_LAZY_LIB_IDLE_FRAMES - RenderingDeviceDriverMetal::LAZY_LIB_IDLE_FRAMES;
+	// After RENDER_LAZY_LIB_IDLE_FRAMES - 1 (59) since r_pipe2, render libraries stay warm;
+	// after RENDER_LAZY_LIB_IDLE_FRAMES (60) since r_pipe2, render libraries cleanly unload.
+	frame_num = r_pipe2_frame + RenderingDeviceDriverMetal::RENDER_LAZY_LIB_IDLE_FRAMES - 1u;
 	metal_driver->begin_segment(frame_idx, frame_num);
 	CHECK(metal_driver->test_get_warm_render_lazy_library_count() == 2u);
 	CHECK(RenderingDeviceDriverMetal::get_total_render_libraries_released() == render_rel_before);
-	frame_num += 1u;
+	frame_num = r_pipe2_frame + RenderingDeviceDriverMetal::RENDER_LAZY_LIB_IDLE_FRAMES;
 	metal_driver->begin_segment(frame_idx, frame_num);
 	CHECK(metal_driver->test_get_warm_render_lazy_library_count() == 0u);
 	CHECK(RenderingDeviceDriverMetal::get_total_render_libraries_released() == render_rel_before + 2u);
@@ -1965,7 +1994,10 @@ TEST_CASE("[ExternalOutput][Metal][BUG-207][BUG-230][BUG-231] compute_archive re
 	RenderingContextDriverMetal context;
 	REQUIRE(context.initialize() == OK);
 
-	// Part A: Verify compute_archive idle (2 frames) and active ceiling (6 frames) release.
+	// Part A: Verify compute_archive idle (COMPUTE_ARCHIVE_FLUSH_IDLE_FRAMES) and active ceiling
+	// (COMPUTE_ARCHIVE_WARMUP_MAX_FRAMES) release.
+	const uint32_t comp_idle_frames = RenderingDeviceDriverMetal::test_get_compute_archive_flush_idle_frames();
+	const uint32_t comp_max_frames = RenderingDeviceDriverMetal::test_get_compute_archive_warmup_max_frames();
 	{
 		RenderingDeviceDriver *driver_base = context.driver_create();
 		REQUIRE(driver_base != nullptr);
@@ -1974,17 +2006,19 @@ TEST_CASE("[ExternalOutput][Metal][BUG-207][BUG-230][BUG-231] compute_archive re
 
 		REQUIRE(metal_driver->pipeline_cache_create(Vector<uint8_t>()));
 		CHECK(metal_driver->is_compute_archive_active());
-		for (uint32_t f = 1; f < 2u; ++f) {
+		// Seed 1 compute addition so idle release is deterministic even when this test runs standalone.
+		metal_driver->test_note_compute_archive_addition();
+		for (uint32_t f = 1; f < comp_idle_frames; ++f) {
 			metal_driver->test_step_compute_archive_frame(false);
 			CHECK(metal_driver->is_compute_archive_active());
 		}
 		metal_driver->test_step_compute_archive_frame(false);
 		CHECK_FALSE(metal_driver->is_compute_archive_active());
 
-		// Reopen and verify active ceiling releases at 6 frames under continuous compute churn.
+		// Reopen and verify active ceiling releases at COMPUTE_ARCHIVE_WARMUP_MAX_FRAMES under continuous churn.
 		REQUIRE(metal_driver->pipeline_cache_create(Vector<uint8_t>()));
 		CHECK(metal_driver->is_compute_archive_active());
-		for (uint32_t f = 1; f < 6u; ++f) {
+		for (uint32_t f = 1; f < comp_max_frames; ++f) {
 			metal_driver->test_step_compute_archive_frame(true);
 			CHECK(metal_driver->is_compute_archive_active());
 		}
@@ -2010,10 +2044,15 @@ TEST_CASE("[ExternalOutput][Metal][BUG-207][BUG-230][BUG-231] compute_archive re
 		REQUIRE(metal_driver->pipeline_cache_create(Vector<uint8_t>()));
 		REQUIRE(metal_driver->is_pipeline_archive_active());
 		REQUIRE(metal_driver->is_compute_archive_active());
-		// Seed 1 render addition so any double-archived compute pipeline would increase query_size above baseline.
+		// Seed 1 render addition so any double-archived compute pipeline would bump render archive counters.
 		REQUIRE(metal_driver->test_record_pipeline_archive_addition(false));
-		const size_t render_archive_size_before = metal_driver->pipeline_cache_query_size();
-		CHECK(render_archive_size_before == 2048u);
+		const uint32_t render_added_before = metal_driver->test_get_render_archive_added_pipelines();
+		const uint32_t render_count_before = metal_driver->test_get_render_archive_count();
+		CHECK(render_added_before == 1u);
+		CHECK(render_count_before == 2u);
+		// archive_count (2) + archive_dirty (1) = 3 * 1024 B = 3072 B.
+		const size_t query_size_before = metal_driver->pipeline_cache_query_size();
+		CHECK(query_size_before == 3072u);
 
 		const char *kCompA = R"(#version 450
 layout(local_size_x = 1, local_size_y = 1, local_size_z = 1) in;
@@ -2041,21 +2080,26 @@ void main() { x[0] += 2072u; }
 			REQUIRE(r_pipe.is_valid());
 		};
 
+		const uint32_t render_idle_frames = RenderingDeviceDriverMetal::test_get_archive_warmup_idle_frames();
+		const uint32_t render_min_frames = RenderingDeviceDriverMetal::test_get_archive_warmup_min_frames();
 		const uint64_t comp_adds_before = RenderingDeviceDriverMetal::get_total_compute_archive_additions();
 		RID s1, p1, s2, p2;
 		create_compute_pso(kCompA, "bug207_comp_a", s1, p1);
 		// BUG-230 + BUG-231: compute_pipeline_create managed by compute_archive must NOT touch or keep alive
 		// the main render archive — frame 1 consumes the seeded render addition activity, then
-		// 2 subsequent idle frames (frames 2..3) must release the main render archive cleanly.
-		for (uint32_t f = 1; f <= 2u; ++f) {
+		// render_idle_frames subsequent idle frames must release the main render archive cleanly.
+		for (uint32_t f = 1; f <= render_idle_frames; ++f) {
 			metal_driver->test_step_pipeline_archive_frame(f, false);
 			CHECK(metal_driver->is_pipeline_archive_active());
 		}
 		create_compute_pso(kCompB, "bug207_comp_b", s2, p2);
 		CHECK(RenderingDeviceDriverMetal::get_total_compute_archive_additions() == comp_adds_before + 2u);
-		// Main render archive must NOT receive either compute pipeline or have its idle counter reset.
-		CHECK(metal_driver->pipeline_cache_query_size() == render_archive_size_before);
-		metal_driver->test_step_pipeline_archive_frame(3u, false);
+		// Main render archive must NOT receive either compute pipeline or have its idle counter reset;
+		// pipeline_cache_query_size() grows solely by the 2 compute additions + compute_archive_dirty (+3072 B).
+		CHECK(metal_driver->test_get_render_archive_added_pipelines() == render_added_before);
+		CHECK(metal_driver->test_get_render_archive_count() == render_count_before);
+		CHECK(metal_driver->pipeline_cache_query_size() == query_size_before + 3072u);
+		metal_driver->test_step_pipeline_archive_frame(MAX(render_idle_frames + 1u, render_min_frames), false);
 		CHECK_FALSE(metal_driver->is_pipeline_archive_active());
 
 		rd.free_rid(p1);
@@ -2505,10 +2549,10 @@ TEST_CASE("[ExternalOutput][Metal][BUG-234][BUG-241A][BUG-243A] MetalHeapAllocat
 		heap_alloc.get_stats(stats);
 		CHECK(stats.pools[MetalHeapAllocator::POOL_SHARED].allocation_count == 0u);
 		CHECK(stats.pools[MetalHeapAllocator::POOL_SHARED].block_count == 1u);
-		// When stale eviction empties the sole block at RECYCLE_IDLE_EPOCHS,
-		// mark its backing heap PurgeableStateEmpty immediately so physical pages
-		// are reclaimed right away rather than waiting EMPTY_BLOCK_IDLE_EPOCHS.
-		CHECK(heap_alloc.test_is_sole_block_purgeable_empty(MetalHeapAllocator::POOL_SHARED));
+		// GPU-flight safety (MTL_DEBUG_LAYER): RECYCLE_IDLE_EPOCHS (3) < EMPTY_BLOCK_IDLE_EPOCHS (4 >
+		// frame_queue_size = 3), so a sole block emptied at epoch 3 must NOT be marked PurgeableStateEmpty
+		// while an in-flight command buffer could still reference its heap via useHeaps().
+		CHECK_FALSE(heap_alloc.test_is_sole_block_purgeable_empty(MetalHeapAllocator::POOL_SHARED));
 
 		for (uint64_t i = 1; i < MetalHeapAllocator::EMPTY_BLOCK_IDLE_EPOCHS; ++i) {
 			heap_alloc.trim_idle();
@@ -2540,8 +2584,12 @@ TEST_CASE("[ExternalOutput][Metal][BUG-234][BUG-241A][BUG-243A] MetalHeapAllocat
 	context.driver_free(driver_base);
 }
 
-TEST_CASE("[ExternalOutput][Metal][BUG-241C] macOS Metal UMA defaults frame_queue_size to 2 and double-buffers dynamic persistent buffers cleanly") {
-	CHECK(uint32_t(GLOBAL_GET("rendering/rendering_device/vsync/frame_queue_size")) == 2u);
+TEST_CASE("[ExternalOutput][Metal][BUG-241C] macOS defaults frame_queue_size to 3 while iOS/Android keep 2 and Metal double-buffers dynamic persistent buffers cleanly") {
+	// Phase-1 intentionally raised macOS frame_queue_size to 3 for L5 triple-buffered throughput
+	// while keeping iOS and Android at 2 to bound mobile UMA memory.
+	CHECK(uint32_t(GLOBAL_GET("rendering/rendering_device/vsync/frame_queue_size")) == 3u);
+	CHECK(uint32_t(ProjectSettings::get_singleton()->get_setting("rendering/rendering_device/vsync/frame_queue_size.ios")) == 2u);
+	CHECK(uint32_t(ProjectSettings::get_singleton()->get_setting("rendering/rendering_device/vsync/frame_queue_size.android")) == 2u);
 
 	RenderingContextDriverMetal context;
 	REQUIRE(context.initialize() == OK);
@@ -2627,14 +2675,11 @@ TEST_CASE("[ExternalOutput][Metal][R17] Main-device begin_segment sweeps idle lo
 		local_alloc->free_buffer(scratch);
 
 		// Drive main-device frames WITHOUT calling local_driver->begin_segment()
-		// or local_rd.submit()/sync(). Frames 1..3 release compute_archive.
-		for (uint32_t f = 1u; f <= 3u; ++f) {
+		// or local_rd.submit()/sync(). Frame 4 reaches LAZY_LIB_IDLE_FRAMES (4) and
+		// evicts warm local compute MDLazyLibrary.
+		for (uint32_t f = 1u; f <= 4u; ++f) {
 			main_driver->begin_segment(f & 1u, f);
 		}
-		CHECK_FALSE(local_driver->is_compute_archive_active());
-
-		// Frame 4 reaches LAZY_LIB_IDLE_FRAMES (4) and evicts warm local compute MDLazyLibrary.
-		main_driver->begin_segment(0u, 4u);
 		CHECK(local_driver->test_get_warm_compute_lazy_library_count() == 0u);
 
 		// Frames 5..7 cover RECYCLE_IDLE_EPOCHS (3) + EMPTY_BLOCK_IDLE_EPOCHS (4)
@@ -2648,6 +2693,14 @@ TEST_CASE("[ExternalOutput][Metal][R17] Main-device begin_segment sweeps idle lo
 		CHECK(stats.pools[MetalHeapAllocator::POOL_PRIVATE].allocation_count == 0u);
 		CHECK(stats.pools[MetalHeapAllocator::POOL_PRIVATE].block_count == 0u);
 #endif
+
+		// Frame 1 consumes compute_archive_activity_this_frame, then COMPUTE_ARCHIVE_FLUSH_IDLE_FRAMES
+		// (12 on macOS) idle frames (through frame 13) release local_driver's compute_archive cleanly.
+		const uint32_t release_frame = RenderingDeviceDriverMetal::test_get_compute_archive_flush_idle_frames() + 1u;
+		for (uint32_t f = 8u; f <= release_frame; ++f) {
+			main_driver->begin_segment(f & 1u, f);
+		}
+		CHECK_FALSE(local_driver->is_compute_archive_active());
 
 		local_rd.free_rid(pipe);
 		local_rd.free_rid(sh);

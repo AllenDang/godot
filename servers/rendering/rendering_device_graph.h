@@ -382,6 +382,7 @@ public:
 
 	struct WorkaroundsState {
 		bool draw_list_found = false;
+		bool cb_has_buffer_readback = false;
 		uint32_t cb_barrier_count = 0;
 		uint32_t cb_compute_dispatch_count = 0;
 	};
@@ -1137,12 +1138,13 @@ private:
 						workarounds_state.cb_compute_dispatch_count >= driver_workarounds.max_dispatches_per_command_buffer);
 	}
 	_FORCE_INLINE_ bool _should_split_compute_before_graphics() const {
-		constexpr uint32_t SPLIT_COMPUTE_BEFORE_GRAPHICS_MIN_DISPATCHES = 24u;
-		constexpr uint32_t SPLIT_COMPUTE_BEFORE_GRAPHICS_MIN_BARRIERS = 12u;
+		constexpr uint32_t SPLIT_COMPUTE_BEFORE_GRAPHICS_MIN_DISPATCHES = 200u;
+		constexpr uint32_t SPLIT_COMPUTE_BEFORE_GRAPHICS_MIN_BARRIERS = 36u;
 		return driver_workarounds.split_compute_before_graphics &&
-				workarounds_state.cb_compute_dispatch_count > 0 &&
-				(workarounds_state.cb_compute_dispatch_count >= SPLIT_COMPUTE_BEFORE_GRAPHICS_MIN_DISPATCHES ||
-						workarounds_state.cb_barrier_count >= SPLIT_COMPUTE_BEFORE_GRAPHICS_MIN_BARRIERS);
+				(workarounds_state.cb_has_buffer_readback ||
+						(workarounds_state.cb_compute_dispatch_count > 0 &&
+								(workarounds_state.cb_compute_dispatch_count >= SPLIT_COMPUTE_BEFORE_GRAPHICS_MIN_DISPATCHES ||
+										workarounds_state.cb_barrier_count >= SPLIT_COMPUTE_BEFORE_GRAPHICS_MIN_BARRIERS)));
 	}
 	void _run_render_commands(int32_t p_level, const RecordedCommandSort *p_sorted_commands, uint32_t p_sorted_commands_count, RDD::CommandBufferID &r_command_buffer, CommandBufferPool &r_command_buffer_pool, int32_t &r_current_label_index, int32_t &r_current_label_level, bool &r_compute_pass_open, bool p_keep_compute_pass_open, bool p_skip_group_begin);
 	bool _split_command_buffer(RDD::CommandBufferID &r_command_buffer, CommandBufferPool &r_command_buffer_pool, int32_t &r_current_label_index, int32_t &r_current_label_level, bool &r_compute_pass_open, bool p_close_command_group);

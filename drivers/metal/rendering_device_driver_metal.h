@@ -561,7 +561,7 @@ protected:
 	static constexpr uint32_t MAX_PREWARMED_COMPUTE_LIBRARIES_4GB_IOS = 24u;
 #if defined(IOS_ENABLED)
 	static constexpr uint32_t PREWARMED_COMPUTE_IDLE_FRAMES = 600u;
-	static constexpr uint32_t PREWARMED_COMPUTE_IDLE_FRAMES_4GB_IOS = 600u;
+	static constexpr uint32_t PREWARMED_COMPUTE_IDLE_FRAMES_4GB_IOS = 300u;
 #else
 	static constexpr uint32_t PREWARMED_COMPUTE_IDLE_FRAMES = 60u;
 	static constexpr uint32_t PREWARMED_COMPUTE_IDLE_FRAMES_4GB_IOS = 4u;
@@ -1073,7 +1073,7 @@ public:
 	static uint64_t get_total_compute_pso_cache_misses() { return total_compute_pso_cache_misses.load(std::memory_order_relaxed); }
 	static uint64_t get_total_compute_pso_cache_evictions() { return total_compute_pso_cache_evictions.load(std::memory_order_relaxed); }
 #if defined(IOS_ENABLED)
-	static constexpr uint32_t LAZY_LIB_IDLE_FRAMES = 600u;
+	static constexpr uint32_t LAZY_LIB_IDLE_FRAMES = 300u;
 	static constexpr uint32_t MAX_WARM_LAZY_LIBRARIES = 64u;
 	static constexpr uint32_t MAX_WARM_LAZY_LIBRARIES_4GB_IOS = 16u;
 	static constexpr uint32_t RENDER_LAZY_LIB_IDLE_FRAMES = 900u;
@@ -1086,6 +1086,7 @@ public:
 	static constexpr uint32_t MAX_WARM_RENDER_LAZY_LIBRARIES = 64u;
 	static constexpr uint32_t MAX_WARM_RENDER_LAZY_LIBRARIES_ARCHIVE_HOLD = 128u;
 	static constexpr uint32_t MAX_WARM_RENDER_LAZY_LIBRARIES_4GB_IOS = 32u;
+	static constexpr uint32_t LAZY_LIB_MAX_EVICTS_PER_FRAME = 4u;
 	static uint64_t get_total_compute_libraries_released() { return total_compute_libraries_released.load(std::memory_order_relaxed); }
 	static uint64_t get_total_render_libraries_released() { return total_render_libraries_released.load(std::memory_order_relaxed); }
 	static uint64_t get_total_lazy_libraries_unloaded() { return total_lazy_libraries_unloaded.load(std::memory_order_relaxed); }
@@ -1094,6 +1095,27 @@ public:
 	bool is_pipeline_archive_active() const { return archive_active.load(std::memory_order_acquire); }
 	bool is_compute_archive_active() const { return compute_archive_active.load(std::memory_order_acquire); }
 #ifdef TESTS_ENABLED
+	static constexpr uint32_t test_get_archive_warmup_idle_frames() { return ARCHIVE_WARMUP_IDLE_FRAMES; }
+	static constexpr uint32_t test_get_archive_warmup_min_frames() { return ARCHIVE_WARMUP_MIN_FRAMES; }
+	static constexpr uint32_t test_get_archive_warmup_max_frames() { return ARCHIVE_WARMUP_MAX_FRAMES; }
+	static constexpr uint32_t test_get_archive_warmup_max_pipelines() { return ARCHIVE_WARMUP_MAX_PIPELINES; }
+	static constexpr uint32_t test_get_archive_warmup_max_compute_pipelines() { return ARCHIVE_WARMUP_MAX_COMPUTE_PIPELINES; }
+	static constexpr uint32_t test_get_compute_archive_flush_idle_frames() { return COMPUTE_ARCHIVE_FLUSH_IDLE_FRAMES; }
+	static constexpr uint32_t test_get_compute_archive_warmup_max_frames() { return COMPUTE_ARCHIVE_WARMUP_MAX_FRAMES; }
+	uint32_t test_get_render_archive_added_pipelines() {
+		MutexLock lock(archive_mutex);
+		return archive_added_pipelines;
+	}
+	uint32_t test_get_render_archive_count() {
+		MutexLock lock(archive_mutex);
+		return archive_count;
+	}
+	void test_note_compute_archive_addition() {
+		MutexLock lock(compute_archive_mutex);
+		if (compute_archive) {
+			++compute_archive_added_pipelines;
+		}
+	}
 	void test_step_pipeline_archive_frame(uint32_t p_frames_drawn, bool p_simulate_activity) {
 		if (p_simulate_activity) {
 			(void)_acquire_pipeline_archive();
@@ -1103,6 +1125,10 @@ public:
 	void test_step_compute_archive_frame(bool p_simulate_activity) {
 		if (p_simulate_activity) {
 			(void)_ensure_compute_archive(false);
+			MutexLock lock(compute_archive_mutex);
+			if (compute_archive) {
+				compute_archive_activity_this_frame = true;
+			}
 		}
 		_maybe_flush_compute_archive();
 	}

@@ -29,6 +29,7 @@
 /**************************************************************************/
 
 #include "core/extension/gdextension_production_request.h"
+#include "core/extension/gdextension_production_wave_abi.h"
 #include "core/extension/gdextension_qualification_internal.h"
 #include "core/io/native_drain_diagnostic.h"
 #include "core/object/callable_mp.h"
@@ -201,7 +202,7 @@ struct Access {
 			}
 			++set_binds;
 		}
-		uint8_t memory[32][256] = {};
+		uint8_t memory[32][1024] = {};
 		uint32_t delivery_maps = 0, delivery_unmaps = 0;
 		uint64_t delivery_map_id = 0;
 		bool fail_delivery_map = false;
@@ -210,9 +211,9 @@ struct Access {
 		BufferID buffer_create(uint64_t bytes, BitField<BufferUsageBits>, MemoryAllocationType, uint64_t) override {
 			CHECK(bytes > 0);
 			const bool worker_staging = worker_mode && bytes == sizeof(worker_memory) && !worker_buffer_id;
-			CHECK((bytes <= 256 || worker_staging));
+			CHECK((bytes <= 1024 || worker_staging));
 			CHECK(allocations + 1 < 32);
-			if (!bytes || (bytes > 256 && !worker_staging) || allocations + 1 >= 32) {
+			if (!bytes || (bytes > 1024 && !worker_staging) || allocations + 1 >= 32) {
 				return {};
 			}
 			const uint32_t id = ++allocations;
@@ -2176,6 +2177,9 @@ struct Access {
 		using namespace GDExtensionDeviceExit;
 		Enrollment e;
 		e.driver.honors_pipeline_barriers = honors_barriers;
+		// Enrollment bypasses RenderingDevice::initialize(), so mirror the driver's
+		// immutable pipeline-barrier trait onto RD's cached flag explicitly.
+		e.rd.driver_honors_pipeline_barriers = honors_barriers;
 		auto *r = owned_setup(e, true, logical_use);
 		if (!r) {
 			return;
@@ -7404,6 +7408,7 @@ struct Access {
 				r->uses[3].output_role = ProductionUseCell::OutputRole::DISPOSAL_RESERVED;
 				r->note_disposal_use_index(3);
 				CHECK(r->uses_touched_end() == 4);
+				r->graphs[0].request = r;
 				r->graphs[0].pending = false;
 				r->graphs[0].fact.action_ordinal = 77;
 				r->graph_count = 1;
@@ -7503,6 +7508,7 @@ struct Access {
 			r1->uses[2].binding.binding = 77;
 			r1->binding_used = 1;
 			r1->note_use_touched_end(r1->use_count + r1->binding_used);
+			r1->graphs[0].request = r1;
 			r1->graphs[0].fact.action_ordinal = 99;
 			r1->graph_count = 1;
 			r1->returns[0].serial = 18301;
@@ -10062,6 +10068,251 @@ struct Access {
 		e.rd.frames[1].chain_reports.clear();
 		e.rd.screen_swap_chains.clear();
 	}
+
+	static void r50_1_ringless_middle_chunk_executes_without_ring_full_busy() {
+		using namespace GDExtensionDeviceExit;
+		Enrollment e;
+		auto c = capacity(4);
+		c.resources = 4;
+		c.resource_uses = 8;
+		c.graph_memberships = 4;
+		c.native_memberships = 8;
+		c.return_cells = 4;
+		auto pool = c;
+		pool.requests = 4;
+		pool.suboperations *= 4;
+		pool.resources *= 4;
+		pool.resource_uses *= 4;
+		pool.graph_memberships *= 4;
+		pool.native_memberships *= 4;
+		pool.return_cells *= 4;
+		pool.retained_payload_bytes *= 4;
+		const auto attachment_ref = e.accept(pool);
+		REQUIRE(attachment_ref.handle_serial != 0);
+		graph_initialize(e);
+
+		ProductionAttachment *att = nullptr;
+		RenderingDevice *rd = nullptr;
+		{
+			MutexLock lock(e.registry->mutex);
+			REQUIRE(e.registry->production_attachment_locked(attachment_ref, true, att, rd) == OK);
+		}
+		REQUIRE(att != nullptr);
+
+		// Register original compute unit and retained storage buffer through a transient request.
+		const GDExtensionProductionOperationV1 op = { production_dto_abi<GDExtensionProductionOperationV1>(), 50101, 1, 10, 11 };
+		const GDExtensionProductionActionV2 action = { 0, 10, 0, 0, GDEXTENSION_PRODUCTION_DISPATCH_V1, 0, 0, 1, GDEXTENSION_PRODUCTION_LIST_CLOSE_AFTER_V1, UINT32_MAX };
+		const GDExtensionProductionResourceV1 resources[] = {
+			{ GDEXTENSION_PRODUCTION_UNIT_V1, 4, 5, GDEXTENSION_PRODUCTION_RETAINED_PREPARED_V1, 6, 0, 0 },
+			{ GDEXTENSION_PRODUCTION_STORAGE_V1, 1, 0, GDEXTENSION_PRODUCTION_RETAINED_PREPARED_V1, 1, 128, 0 },
+			{ GDEXTENSION_PRODUCTION_SET_V1, 2, 0, GDEXTENSION_PRODUCTION_CREATED_BY_OWNER_V1, 1, 0, 0 },
+		};
+		const GDExtensionProductionUseV1 use = { 1, GDEXTENSION_PRODUCTION_READ_WRITE_V1, 0, 128, 0 };
+		Request *r = nullptr;
+		{
+			MutexLock lock(e.registry->mutex);
+			REQUIRE(e.registry->production_reserve_metadata_rows_locked(*att, op, c, { nullptr, &action }, 1, resources, 3, &use, 1, { nullptr, nullptr, 0, nullptr }, 0, r, 2) == OK);
+		}
+		REQUIRE(r != nullptr);
+		const GDExtensionProductionRequestRefV1 req_ref{ Enrollment::INSTANCE, r->serial };
+		REQUIRE(import_original_unit(e, *r));
+
+		auto *st = memnew(Registry::QualificationBridge::Storage);
+		st->serial = 501;
+		st->creating = false;
+		st->origin = { Enrollment::ABI, 128, 1, 0, 1, 1, 0 };
+		st->physical.bridge = e.original_bridge->serial;
+		st->physical.child = st->serial;
+		const RID srid = e.rd._qualification_storage_create(128, &st->physical);
+		REQUIRE(srid.is_valid());
+		const auto *sbuf = e.rd.storage_buffer_owner.get_or_null(srid);
+		REQUIRE(sbuf != nullptr);
+		st->physical.rid = srid.get_id();
+		st->backing = { Enrollment::ABI, { Enrollment::INSTANCE, st->serial }, srid.get_id(), sbuf->backing_serial, sbuf->size, uint64_t(sbuf->usage), OK, 1 };
+		e.original_bridge->storage[0] = st;
+		e.original_storage = st;
+		REQUIRE(e.registry->production_cancel(req_ref).native_error == OK);
+		REQUIRE(e.registry->production_release(req_ref).native_error == OK);
+
+		const AngeProductionUnitImportItemV1 unit_item = { 0u, 0u, e.original_unit->backing };
+		const AngeProductionStorageImportItemV1 storage_item = { 1u, 0u, st->backing };
+		const GDExtensionProductionSetBindingV1 set_binding = { production_dto_abi<GDExtensionProductionSetBindingV1>(), 0u, 0u, 0u, 1u, 0u, 128u };
+		const AngeProductionSetCreateItemV1 set_item = { 2u, 0u, 0u, 0u, 1u, 0u };
+		const uint8_t default_push[16] = {};
+		const AngeProductionWaveDispatchItemV1 dispatch_item = {
+			0u, // unit_slot
+			2u, // first_set_slot
+			1u, // set_count
+			UINT32_MAX, // wave_level
+			1u, 1u, 1u, // groups x/y/z
+			0u, // flags
+			0u, // push_blob_offset
+			16u, // push_bytes
+			1u, // parity_mask (bank 0)
+			0u,
+		};
+
+		// Part A: Ringless middle chunk (status_ring_enabled == false && param_slab_bytes == 0).
+		// Must execute 120+ times consecutively without ever returning ANGE_WAVE_EXEC_RING_FULL_BUSY_V1.
+		AngeProductionWaveCompileInputV1 compile_in{};
+		compile_in.abi = { ANGE_PRODUCTION_WAVE_ABI_VERSION_V1, uint32_t(sizeof(AngeProductionWaveCompileInputV1)), 0u };
+		compile_in.attachment = attachment_ref;
+		compile_in.static_storage_rebind_epoch = 1u;
+		compile_in.flags = 0u; // No StatusRing
+		compile_in.param_slab_bytes = 0u; // No FrameParamRing
+		compile_in.status_ring_depth = 3u;
+		compile_in.units = &unit_item;
+		compile_in.unit_count = 1u;
+		compile_in.storages = &storage_item;
+		compile_in.storage_count = 1u;
+		compile_in.sets = &set_item;
+		compile_in.set_count = 1u;
+		compile_in.set_bindings = &set_binding;
+		compile_in.set_binding_count = 1u;
+		compile_in.dispatches = &dispatch_item;
+		compile_in.dispatch_count = 1u;
+		compile_in.default_push_blob = default_push;
+		compile_in.default_push_blob_bytes = uint32_t(sizeof(default_push));
+
+		AngeProductionWaveCompileResultV1 compile_out{};
+		REQUIRE(e.registry->production_wave_compile_v1(&compile_in, &compile_out).native_error == OK);
+		REQUIRE(compile_out.wave.wave_serial != 0ull);
+
+		for (uint64_t exec_seq = 1u; exec_seq <= 120u; ++exec_seq) {
+			AngeProductionWaveExecuteInputV1 exec_in{};
+			exec_in.abi = { ANGE_PRODUCTION_WAVE_ABI_VERSION_V1, uint32_t(sizeof(AngeProductionWaveExecuteInputV1)), 0u };
+			exec_in.wave = compile_out.wave;
+			exec_in.static_storage_rebind_epoch = 1u;
+			exec_in.wave_exec_seq = exec_seq;
+			exec_in.parity_bank = 0u;
+			AngeProductionWaveExecuteResultV1 exec_out{};
+			REQUIRE(e.registry->production_wave_execute_v1(&exec_in, &exec_out).native_error == OK);
+			REQUIRE(exec_out.exec_state == ANGE_WAVE_EXEC_OK_V1);
+			CHECK(exec_out.status_ring_slot == 0u);
+			CHECK(exec_out.dispatches_recorded == 1u);
+		}
+		REQUIRE(e.registry->production_wave_destroy_v1(compile_out.wave).native_error == OK);
+
+		// Part B: Ring-enabled wave (status_ring_enabled == true, ring_depth == 3)
+		// must still enforce ring backpressure on execution #4 when completions have not fired.
+		compile_in.flags = ANGE_WAVE_COMPILE_STATUS_RING_V1;
+		compile_in.status_ring_slot_bytes = uint32_t(sizeof(AngeWaveStatusHeaderV1));
+		AngeProductionWaveCompileResultV1 ring_compile_out{};
+		REQUIRE(e.registry->production_wave_compile_v1(&compile_in, &ring_compile_out).native_error == OK);
+		REQUIRE(ring_compile_out.wave.wave_serial != 0ull);
+
+		for (uint64_t exec_seq = 1u; exec_seq <= 4u; ++exec_seq) {
+			AngeProductionWaveExecuteInputV1 exec_in{};
+			exec_in.abi = { ANGE_PRODUCTION_WAVE_ABI_VERSION_V1, uint32_t(sizeof(AngeProductionWaveExecuteInputV1)), 0u };
+			exec_in.wave = ring_compile_out.wave;
+			exec_in.static_storage_rebind_epoch = 1u;
+			exec_in.wave_exec_seq = exec_seq;
+			exec_in.parity_bank = 0u;
+			AngeProductionWaveExecuteResultV1 exec_out{};
+			REQUIRE(e.registry->production_wave_execute_v1(&exec_in, &exec_out).native_error == OK);
+			if (exec_seq <= 3u) {
+				REQUIRE(exec_out.exec_state == ANGE_WAVE_EXEC_OK_V1);
+				CHECK(exec_out.status_ring_slot == uint32_t(exec_seq - 1u));
+			} else {
+				REQUIRE(exec_out.exec_state == ANGE_WAVE_EXEC_RING_FULL_BUSY_V1);
+			}
+		}
+		REQUIRE(e.registry->production_wave_destroy_v1(ring_compile_out.wave).native_error == OK);
+		const int32_t first_close = e.registry->production_close(attachment_ref).native_error;
+		CHECK((first_close == OK || first_close == ERR_BUSY));
+		e.rd._free_pending_resources(0);
+		if (first_close == ERR_BUSY) {
+			REQUIRE(e.registry->production_close(attachment_ref).native_error == OK);
+		}
+		st->physical.use_closed.store(true);
+		e.rd.qualification_retiring = true;
+		e.rd.free_rid(RID::from_uint64(st->backing.rid));
+		e.rd.qualification_retiring = false;
+		e.rd._free_pending_resources(0);
+	}
+
+	static void r50_2_smart_split_compute_before_graphics() {
+		struct AdrenoSplitDriver final : TransferTestDriverBase {
+			uint32_t cb_counter = 100u;
+			uint32_t sem_counter = 500u;
+			uint32_t begin_count = 0u;
+			uint32_t end_count = 0u;
+			uint64_t api_trait_get(ApiTrait p_trait) override {
+				switch (p_trait) {
+					case API_TRAIT_HONORS_PIPELINE_BARRIERS:
+						return 1;
+					case API_TRAIT_COALESCE_COMPUTE_PASSES:
+					case API_TRAIT_BUFFER_CLEARS_WITH_COPY_ENGINE:
+					case API_TRAIT_BUFFERS_REQUIRE_TRANSITIONS:
+						return 0;
+					default:
+						return TransferTestDriverBase::api_trait_get(p_trait);
+				}
+			}
+			DriverWorkarounds get_driver_workarounds() const override {
+				DriverWorkarounds w{};
+				w.split_compute_before_graphics = true;
+				w.max_barriers_per_command_buffer = 48u;
+				w.max_dispatches_per_command_buffer = 256u;
+				return w;
+			}
+			CommandBufferID command_buffer_create(CommandPoolID) override { return CommandBufferID(++cb_counter); }
+			bool command_buffer_begin(CommandBufferID) override {
+				++begin_count;
+				return true;
+			}
+			void command_buffer_end(CommandBufferID) override { ++end_count; }
+			SemaphoreID semaphore_create() override { return SemaphoreID(++sem_counter); }
+			void command_group_begin(CommandBufferID) override {}
+			void command_group_end(CommandBufferID) override {}
+			void command_begin_compute_pass(CommandBufferID) override {}
+			void command_end_compute_pass(CommandBufferID) override {}
+			void command_compute_memory_barrier(CommandBufferID) override {}
+			void command_pipeline_barrier(CommandBufferID, BitField<PipelineStageBits>, BitField<PipelineStageBits>, VectorView<MemoryAccessBarrier>, VectorView<BufferBarrier>, VectorView<TextureBarrier>, VectorView<AccelerationStructureBarrier>) override {}
+			void command_compute_dispatch(CommandBufferID, uint32_t, uint32_t, uint32_t) override {}
+			void command_copy_buffer(CommandBufferID, BufferID, BufferID, VectorView<BufferCopyRegion>) override {}
+			void command_begin_render_pass(CommandBufferID, RenderPassID, FramebufferID, CommandBufferType, const Rect2i &, VectorView<RenderPassClearValue>) override {}
+			void command_end_render_pass(CommandBufferID) override {}
+			void command_insert_breadcrumb(CommandBufferID, uint32_t) override {}
+		} drv;
+
+		RenderingDeviceGraph graph;
+		graph.initialize(&drv, [](RDD *, VectorView<RDD::AttachmentLoadOp>, VectorView<RDD::AttachmentStoreOp>, VectorView<RDD::AttachmentLoadOp>, VectorView<RDD::AttachmentStoreOp>, void *) { return RDD::RenderPassID(1); }, 1, RDD::CommandQueueFamilyID(1), 0);
+		RenderingDeviceGraph::ResourceTracker b0;
+		b0.buffer_driver_id = RDD::BufferID(1);
+		RenderingDeviceGraph::CommandBufferPool pool;
+
+		auto run_frame = [&](uint32_t p_compute_dispatches, bool p_add_readback) -> uint32_t {
+			pool.buffers_used = 0u;
+			RDD::CommandBufferID cb(10);
+			graph.begin(true);
+			graph.add_compute_list_begin();
+			graph.add_compute_list_usage(&b0, RenderingDeviceGraph::RESOURCE_USAGE_STORAGE_BUFFER_READ_WRITE);
+			for (uint32_t d = 0; d < p_compute_dispatches; ++d) {
+				graph.add_compute_list_dispatch(1, 1, 1);
+			}
+			graph.add_compute_list_end();
+			if (p_add_readback) {
+				RDD::BufferCopyRegion region{};
+				region.size = 16u;
+				graph.add_buffer_get_data(RDD::BufferID(1), &b0, RDD::BufferID(2), region);
+			}
+			graph.add_draw_list_begin(RDD::RenderPassID(1), RDD::FramebufferID(1), Rect2i(0, 0, 64, 64), {}, {}, {}, 0, false, {});
+			graph.add_draw_list_usage(&b0, RenderingDeviceGraph::RESOURCE_USAGE_STORAGE_BUFFER_READ);
+			graph.add_draw_list_end();
+			graph.end(true, false, cb, pool);
+			return pool.buffers_used;
+		};
+
+		// 1) Moderate zero-readback compute (30 dispatches, < 36 barriers, < 200 dispatches): 0 extra splits!
+		CHECK(run_frame(30u, false) == 0u);
+		// 2) Same moderate compute WITH buffer_get_data readback: splits CB-0 before graphics for early readback polling!
+		CHECK(run_frame(30u, true) == 1u);
+		// 3) Heavy zero-readback compute (>= 200 dispatches): splits CB-0 before graphics to protect Adreno cliff!
+		CHECK(run_frame(200u, false) == 1u);
+
+		graph.finalize();
+	}
 };
 TEST_CASE("[ProductionNativeObserve][PreparedNativeRecordV2] cancel rejects transferred native wait before consume without erasing actual prefix") {
 	Access::native_record_wait_rejection(false);
@@ -10453,4 +10704,12 @@ TEST_CASE("[ProductionNativeObserve][BUG-241B] production_output_demand_locked o
 
 TEST_CASE("[ProductionNativeObserve][BUG-246B] live viewport retiring disposals and pending graph deferrals avoid opening production maintenance cursors that abort draw") {
 	TestProductionNativeObserve::Access::bug246b_live_viewport_retire_and_pending_graph_avoid_draw_abort();
+}
+
+TEST_CASE("[ProductionWave][R50-1] ringless middle chunk executes 120 times without RING_FULL_BUSY while ring-enabled wave still enforces ring backpressure") {
+	TestProductionNativeObserve::Access::r50_1_ringless_middle_chunk_executes_without_ring_full_busy();
+}
+
+TEST_CASE("[RenderingDeviceGraph][R50-2] split_compute_before_graphics skips moderate zero-readback compute and splits on buffer_get_data or heavy compute") {
+	TestProductionNativeObserve::Access::r50_2_smart_split_compute_before_graphics();
 }

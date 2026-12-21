@@ -2025,6 +2025,7 @@ void RenderingDeviceGraph::_run_render_commands(int32_t p_level, const RecordedC
 					break;
 				}
 				driver->command_copy_buffer(r_command_buffer, buffer_get_data_command->source, buffer_get_data_command->destination, buffer_get_data_command->region);
+				workarounds_state.cb_has_buffer_readback = true;
 			} break;
 			case RecordedCommand::TYPE_BUFFER_UPDATE: {
 				const RecordedBufferUpdateCommand *buffer_update_command = reinterpret_cast<const RecordedBufferUpdateCommand *>(command);
@@ -2043,6 +2044,9 @@ void RenderingDeviceGraph::_run_render_commands(int32_t p_level, const RecordedC
 				const RecordedBufferBatchCopy *batch_copies = batch_command->copies();
 				const uint32_t count = batch_command->copies_count;
 				driver->command_copy_buffer_batch(r_command_buffer, VectorView(batch_copies, count));
+				if (command->type == RecordedCommand::TYPE_BUFFER_GET_DATA_BATCH && count > 0) {
+					workarounds_state.cb_has_buffer_readback = true;
+				}
 			} break;
 			case RecordedCommand::TYPE_DRIVER_CALLBACK: {
 				const RecordedDriverCallbackCommand *driver_callback_command = reinterpret_cast<const RecordedDriverCallbackCommand *>(command);
@@ -2066,6 +2070,9 @@ void RenderingDeviceGraph::_run_render_commands(int32_t p_level, const RecordedC
 						VectorView<RDD::WaveStatusGatherDesc>(gather_command->gathers(), gather_command->gathers_count),
 						cb,
 						ud);
+				if (driver_took_cb || cb != nullptr || gather_command->gathers_count > 0) {
+					workarounds_state.cb_has_buffer_readback = true;
+				}
 				if (!driver_took_cb && cb != nullptr) {
 					cb(ud, seq, false, false);
 				}
@@ -2082,6 +2089,7 @@ void RenderingDeviceGraph::_run_render_commands(int32_t p_level, const RecordedC
 					}
 					// Avoid compute after draw workaround. Refer to the comment that enables this in the Vulkan driver for more information.
 					workarounds_state.draw_list_found = false;
+					workarounds_state.cb_has_buffer_readback = false;
 					workarounds_state.cb_barrier_count = 0;
 					workarounds_state.cb_compute_dispatch_count = 0;
 
@@ -2124,6 +2132,7 @@ void RenderingDeviceGraph::_run_render_commands(int32_t p_level, const RecordedC
 				const RecordedDrawListCommand *draw_list_command = reinterpret_cast<const RecordedDrawListCommand *>(command);
 
 				if (draw_list_command->split_cmd_buffer) {
+					workarounds_state.cb_has_buffer_readback = false;
 					workarounds_state.cb_barrier_count = 0;
 					workarounds_state.cb_compute_dispatch_count = 0;
 					// Create or reuse a command buffer and finish recording the current one.
@@ -2238,6 +2247,7 @@ bool RenderingDeviceGraph::_split_command_buffer(RDD::CommandBufferID &r_command
 	}
 
 	workarounds_state.draw_list_found = false;
+	workarounds_state.cb_has_buffer_readback = false;
 	workarounds_state.cb_barrier_count = 0;
 	workarounds_state.cb_compute_dispatch_count = 0;
 
@@ -4252,6 +4262,7 @@ void RenderingDeviceGraph::end(bool p_reorder_commands, bool p_full_barriers, RD
 		int32_t current_label_level = -1;
 		_run_label_command_change(r_command_buffer, -1, -1, true, true, nullptr, 0, current_label_index, current_label_level);
 
+		workarounds_state.cb_has_buffer_readback = false;
 		workarounds_state.cb_barrier_count = 0;
 		workarounds_state.cb_compute_dispatch_count = 0;
 		if (driver_workarounds.avoid_compute_after_draw) {

@@ -1989,10 +1989,17 @@ class ProductionAttachment {
 	void reclaim_pod_pages();
 	void reclaim_unused_tail_pod_pages();
 	// Attachment-scoped persistent UniformSet cache for long-lived retained storage bindings (BUG-195D-1).
+#if defined(IOS_ENABLED)
+	static constexpr uint32_t PERSISTENT_SET_MAX_LIVE = 4096u;
+	static constexpr uint32_t PERSISTENT_SET_SOFT_MAX_LIVE = 3584u;
+	static constexpr uint32_t PERSISTENT_SET_IDLE_TTL_TRIGGER_LIVE = 512u;
+	static constexpr uint64_t PERSISTENT_SET_IDLE_TTL_FRAMES = 120u;
+#else
 	static constexpr uint32_t PERSISTENT_SET_MAX_LIVE = 32768u;
 	static constexpr uint32_t PERSISTENT_SET_SOFT_MAX_LIVE = 28672u;
 	static constexpr uint32_t PERSISTENT_SET_IDLE_TTL_TRIGGER_LIVE = 1024u;
 	static constexpr uint64_t PERSISTENT_SET_IDLE_TTL_FRAMES = 600u;
+#endif
 	static constexpr uint32_t PERSISTENT_SET_FREE_BUDGET_PER_FRAME = 256u;
 	PersistentSetTable persistent_set_lookup;
 	HashSet<const QualificationPhysicalReturn *> persistent_set_physicals;

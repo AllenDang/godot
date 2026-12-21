@@ -4492,6 +4492,7 @@ GDExtensionDeviceSessionResultV1 Registry::production_append_phase_separated_v1(
 			struct QueuedReadbackBatchItem {
 				uint32_t r_idx = 0;
 				uint32_t seg_index = 0;
+				uint32_t local_idx = 0;
 				bool became_mutable = false;
 			};
 			thread_local LocalVector<RDG::RecordedBufferBatchCopy> tls_rb_batch_copies;
@@ -4535,6 +4536,10 @@ GDExtensionDeviceSessionResultV1 Registry::production_append_phase_separated_v1(
 						obs.error = OK;
 						obs.state = CheckedRecordAppend::State::Appended;
 						tls_segments[qi.seg_index].handle = h;
+						auto &cur_frame = device->frames[device->frame];
+						if (qi.local_idx < cur_frame.download_buffer_copy_handles.size()) {
+							cur_frame.download_buffer_copy_handles[qi.local_idx] = h;
+						}
 					} else {
 						obs.error = FAILED;
 						obs.state = CheckedRecordAppend::State::Unknown;
@@ -4573,6 +4578,7 @@ GDExtensionDeviceSessionResultV1 Registry::production_append_phase_separated_v1(
 				auto &cur_frame = device->frames[device->frame];
 				cur_frame.download_buffer_staging_buffers.reserve(cur_frame.download_buffer_staging_buffers.size() + rb_to_run);
 				cur_frame.download_buffer_copy_regions.reserve(cur_frame.download_buffer_copy_regions.size() + rb_to_run);
+				cur_frame.download_buffer_copy_handles.reserve(cur_frame.download_buffer_copy_handles.size() + rb_to_run);
 				cur_frame.download_buffer_get_data_requests.reserve(cur_frame.download_buffer_get_data_requests.size() + rb_to_run);
 			}
 			const uint32_t rb_total = tls_readbacks.size();
@@ -4659,6 +4665,7 @@ GDExtensionDeviceSessionResultV1 Registry::production_append_phase_separated_v1(
 							const RDD::BufferCopyRegion region{ uint32_t(decl.byte_offset), alloc_off, copy_bytes };
 							cur_frame.download_buffer_staging_buffers.push_back(blk.driver_id);
 							cur_frame.download_buffer_copy_regions.push_back(region);
+							cur_frame.download_buffer_copy_handles.push_back(RDG::RecordHandle());
 							blk.fill_amount = alloc_off + copy_bytes;
 							dsb.used = true;
 
@@ -4688,7 +4695,7 @@ GDExtensionDeviceSessionResultV1 Registry::production_append_phase_separated_v1(
 
 							const uint32_t seg_index = tls_segments.size();
 							tls_segments.push_back({ RDG::RecordHandle(), 0u, copy_bytes });
-							tls_rb_batch_items.push_back({ r_idx, seg_index, became_mutable });
+							tls_rb_batch_items.push_back({ r_idx, seg_index, local_idx, became_mutable });
 							continue;
 						}
 					}

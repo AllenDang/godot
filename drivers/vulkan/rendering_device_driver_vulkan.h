@@ -546,6 +546,8 @@ private:
 		// Deferred COMPUTE_SHADER_BIT (SHADER_WRITE) -> HOST_BIT (HOST_READ) barrier for BDA
 		// batch transfers targeting HOST_VISIBLE readback buffers; flushed once at command_buffer_end.
 		bool needs_bda_host_read_barrier = false;
+		// True when this command buffer recorded a render pass targeting an acquired swapchain framebuffer.
+		bool uses_swap_chain_framebuffer = false;
 		// Per-command-buffer compute state cache to elide redundant Vulkan binds.
 		static constexpr uint32_t MAX_TRACKED_COMPUTE_SETS = 8;
 		VkPipeline bound_compute_pipeline = VK_NULL_HANDLE;
