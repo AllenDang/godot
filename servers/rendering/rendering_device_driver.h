@@ -939,6 +939,7 @@ public:
 	virtual size_t pipeline_cache_query_size() = 0;
 	virtual Vector<uint8_t> pipeline_cache_serialize() = 0;
 	virtual bool pipeline_cache_has_active_compiles() const { return false; }
+	virtual bool pipeline_cache_tracks_dirty_compiles() const { return false; }
 	virtual uint64_t pipeline_cache_take_dirty_count() { return 0; }
 
 	/*******************/
@@ -1176,6 +1177,9 @@ public:
 	// Commands.
 	virtual void command_timestamp_query_pool_reset(CommandBufferID p_cmd_buffer, QueryPoolID p_pool_id, uint32_t p_query_count) = 0;
 	virtual void command_timestamp_write(CommandBufferID p_cmd_buffer, QueryPoolID p_pool_id, uint32_t p_index) = 0;
+#ifdef ANDROID_ENABLED
+	virtual uint64_t take_frame_vsync_wait_ns() { return 0; }
+#endif
 
 	/****************/
 	/**** LABELS ****/

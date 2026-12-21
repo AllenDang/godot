@@ -3172,6 +3172,9 @@ public:
 	uint64_t get_last_frame_gpu_duration_ns() const {
 		return last_frame_gpu_duration_ns.load(std::memory_order_relaxed);
 	}
+	uint64_t take_frame_vsync_wait_ns() const {
+		return driver ? driver->take_frame_vsync_wait_ns() : 0u;
+	}
 #endif
 
 	/****************/

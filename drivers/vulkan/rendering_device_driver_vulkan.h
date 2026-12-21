@@ -935,6 +935,7 @@ public:
 	virtual size_t pipeline_cache_query_size() override final;
 	virtual Vector<uint8_t> pipeline_cache_serialize() override final;
 	virtual bool pipeline_cache_has_active_compiles() const override final { return active_pipeline_compiles.load(std::memory_order_acquire) > 0; }
+	virtual bool pipeline_cache_tracks_dirty_compiles() const override final { return pipeline_cache_control_support; }
 	virtual uint64_t pipeline_cache_take_dirty_count() override final { return prewarm_dirty_pipelines.exchange(0u, std::memory_order_acq_rel); }
 
 	/*******************/
@@ -1082,6 +1083,15 @@ public:
 	// Commands.
 	virtual void command_timestamp_query_pool_reset(CommandBufferID p_cmd_buffer, QueryPoolID p_pool_id, uint32_t p_query_count) override final;
 	virtual void command_timestamp_write(CommandBufferID p_cmd_buffer, QueryPoolID p_pool_id, uint32_t p_index) override final;
+#ifdef ANDROID_ENABLED
+private:
+	std::atomic<uint64_t> android_frame_vsync_wait_ns{ 0 };
+
+public:
+	virtual uint64_t take_frame_vsync_wait_ns() override final {
+		return android_frame_vsync_wait_ns.exchange(0u, std::memory_order_acq_rel);
+	}
+#endif
 
 	/****************/
 	/**** LABELS ****/

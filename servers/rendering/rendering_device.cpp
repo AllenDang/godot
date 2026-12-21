@@ -7383,11 +7383,18 @@ RID RenderingDevice::_native_render_pipeline_create_internal(RID p_shader, Frame
 	ERR_FAIL_COND_V(!pipeline.driver_id, RID());
 
 	if (pipeline_cache_enabled) {
-		++pipeline_cache_dirty_pipelines;
+		const uint64_t driver_dirty = driver->pipeline_cache_take_dirty_count();
+		const uint64_t added_dirty = driver->pipeline_cache_tracks_dirty_compiles() ? driver_dirty : (1u + driver_dirty);
+		if (added_dirty > 0) {
+			{
+				MutexLock cache_dirty_lock(_thread_safe_);
+				pipeline_cache_dirty_pipelines += added_dirty;
 #ifdef ANDROID_ENABLED
-		_android_mark_pipeline_cache_dirty(this, frames_drawn);
+				_android_mark_pipeline_cache_dirty(this, frames_drawn);
 #endif
-		update_pipeline_cache();
+			}
+			update_pipeline_cache();
+		}
 	}
 
 	pipeline.shader = p_shader;
@@ -7513,11 +7520,18 @@ RID RenderingDevice::_qualification_pipeline_create(RID p_shader, const Vector<P
 	}
 
 	if (pipeline_cache_enabled) {
-		++pipeline_cache_dirty_pipelines;
+		const uint64_t driver_dirty = driver->pipeline_cache_take_dirty_count();
+		const uint64_t added_dirty = driver->pipeline_cache_tracks_dirty_compiles() ? driver_dirty : (1u + driver_dirty);
+		if (added_dirty > 0) {
+			{
+				MutexLock cache_dirty_lock(_thread_safe_);
+				pipeline_cache_dirty_pipelines += added_dirty;
 #ifdef ANDROID_ENABLED
-		_android_mark_pipeline_cache_dirty(this, frames_drawn);
+				_android_mark_pipeline_cache_dirty(this, frames_drawn);
 #endif
-		update_pipeline_cache();
+			}
+			update_pipeline_cache();
+		}
 	}
 
 	pipeline.shader = p_shader;
@@ -17187,9 +17201,13 @@ Error RenderingDevice::_begin_frame(bool p_presented, bool p_nonblocking) {
 		}
 #ifdef ANDROID_ENABLED
 		if (pipeline_cache_enabled && pipeline_cache_dirty_pipelines >= 256u) {
-			const uint64_t last_dirty = _android_get_pipeline_cache_last_dirty_frame(this, frames_drawn);
-			if (frames_drawn >= last_dirty && (frames_drawn - last_dirty) >= 180u) {
-				update_pipeline_cache();
+			const uint64_t last_gpu_ns = last_frame_gpu_duration_ns.load(std::memory_order_relaxed);
+			const bool gpu_is_light = (last_gpu_ns > 0 && last_gpu_ns < 6000000ULL);
+			if (gpu_is_light) {
+				const uint64_t last_dirty = _android_get_pipeline_cache_last_dirty_frame(this, frames_drawn);
+				if (frames_drawn >= last_dirty && (frames_drawn - last_dirty) >= 600u) {
+					update_pipeline_cache();
+				}
 			}
 		}
 #endif
@@ -18583,13 +18601,21 @@ void RenderingDevice::update_pipeline_cache(bool p_closing, bool p_force_sync_fl
 #if defined(ANDROID_ENABLED)
 		// On Android Vulkan, never call driver->pipeline_cache_query_size()
 		// (vkGetPipelineCacheData) synchronously on the live RenderThread during
-		// active gameplay frames. Only dispatch an async WorkerThreadPool save once
-		// >= 256 dirty pipelines have accumulated AND >= 180 idle frames (~3s) have
-		// elapsed since the last dirty pipeline; smaller deltas flush on app pause
-		// (p_force_sync_flush) or shutdown (p_closing).
+		// active gameplay frames, and never run mid-combat WorkerThreadPool cache
+		// serialization + flash flush while the GPU is actively loaded (causes ~48ms
+		// driver/allocator/IO hitches). Only dispatch an async WorkerThreadPool save
+		// once >= 256 genuinely compiled dirty pipelines have accumulated, >= 600
+		// frames (~10s) have elapsed since the last compile, AND the GPU is light
+		// (< 6ms); otherwise flush on app pause (p_force_sync_flush) or shutdown
+		// (p_closing).
 		constexpr uint64_t kAndroidAsyncFlushDirtyThreshold = 256u;
-		constexpr uint64_t kAndroidAsyncFlushIdleFrames = 180u;
+		constexpr uint64_t kAndroidAsyncFlushIdleFrames = 600u;
+		constexpr uint64_t kAndroidAsyncFlushMaxGpuNs = 6000000ULL;
 		if (pipeline_cache_dirty_pipelines < kAndroidAsyncFlushDirtyThreshold || driver->pipeline_cache_has_active_compiles()) {
+			return;
+		}
+		const uint64_t last_gpu_ns = last_frame_gpu_duration_ns.load(std::memory_order_relaxed);
+		if (last_gpu_ns == 0 || last_gpu_ns >= kAndroidAsyncFlushMaxGpuNs) {
 			return;
 		}
 		const uint64_t last_dirty_frame = _android_get_pipeline_cache_last_dirty_frame(this, frames_drawn);

@@ -94,7 +94,12 @@ struct AndroidAdpfSession {
 	using WorkDurationSetCpuFn = void (*)(AWorkDuration *, int64_t);
 	using WorkDurationSetGpuFn = void (*)(AWorkDuration *, int64_t);
 
-	static constexpr int64_t kMaxValidGpuDurationNs = 100000000LL; // 100 ms sanity bound
+	static constexpr int64_t kMaxValidWorkDurationNs = 100000000LL; // 100 ms sanity bound
+	static constexpr int64_t kMaxValidGpuDurationNs = kMaxValidWorkDurationNs;
+	static constexpr int64_t kMinTargetDurationNs = 8333333LL; // 120 Hz floor
+	static constexpr int64_t kMaxTargetDurationNs = 16666667LL; // 60 Hz ceiling (uncapped)
+	static constexpr int64_t kMaxCappedTargetDurationNs = 33333333LL; // 30 Hz ceiling when Engine::max_fps is explicitly set
+	static constexpr uint32_t kRefreshPollIntervalFrames = 30u;
 
 	Mutex mutex;
 	void *libandroid = nullptr;
@@ -113,6 +118,7 @@ struct AndroidAdpfSession {
 	APerformanceHintSession *session = nullptr;
 	AWorkDuration *work_duration = nullptr;
 	int64_t target_ns = 0;
+	uint32_t refresh_poll_counter = 0;
 	bool resolved = false;
 
 	bool has_v2_locked() const {
@@ -147,14 +153,24 @@ struct AndroidAdpfSession {
 	}
 
 	static int64_t compute_target_ns() {
-		int64_t computed_ns = 16666667LL;
+		int64_t computed_ns = kMaxTargetDurationNs;
 		if (DisplayServerAndroid *dsa = DisplayServerAndroid::get_singleton()) {
 			const float refresh_hz = dsa->screen_get_refresh_rate();
 			if (refresh_hz > 1.0f) {
 				computed_ns = static_cast<int64_t>(1000000000.0 / static_cast<double>(refresh_hz));
 			}
 		}
-		return CLAMP(computed_ns, 8333333LL, 16666667LL);
+		// Keep uncapped ADPF target aligned with the actual 60Hz-120Hz display refresh
+		// and never over-relax beyond 16.67ms if LTPO drops to 30Hz/48Hz during heavy frames.
+		computed_ns = CLAMP(computed_ns, kMinTargetDurationNs, kMaxTargetDurationNs);
+		if (Engine *engine = Engine::get_singleton()) {
+			const int max_fps = engine->get_max_fps();
+			if (max_fps > 0) {
+				const int64_t max_fps_ns = static_cast<int64_t>(1000000000.0 / static_cast<double>(max_fps));
+				computed_ns = CLAMP(MAX(computed_ns, max_fps_ns), kMinTargetDurationNs, kMaxCappedTargetDurationNs);
+			}
+		}
+		return computed_ns;
 	}
 
 	void start() {
@@ -175,6 +191,7 @@ struct AndroidAdpfSession {
 		session = fn_create_session(mgr, &tid, 1u, initial_target_ns);
 		if (session != nullptr) {
 			target_ns = initial_target_ns;
+			refresh_poll_counter = 0;
 			if (has_v2_locked() && work_duration == nullptr) {
 				work_duration = fn_work_duration_create();
 			}
@@ -182,18 +199,19 @@ struct AndroidAdpfSession {
 		}
 	}
 
-	void report_frame(int64_t p_work_start_ns, int64_t p_actual_cpu_ns, int64_t p_actual_gpu_ns) {
-		const int64_t valid_cpu_ns = (p_actual_cpu_ns > 0) ? p_actual_cpu_ns : 0;
+	void report_frame(int64_t p_work_start_ns, int64_t p_active_work_wall_ns, int64_t p_step_wall_ns, int64_t p_actual_gpu_ns) {
+		const int64_t valid_cpu_ns = (p_active_work_wall_ns > 0) ? MIN(p_active_work_wall_ns, kMaxValidWorkDurationNs) : 0;
+		const int64_t valid_step_wall_ns = (p_step_wall_ns > 0) ? MIN(p_step_wall_ns, kMaxValidWorkDurationNs) : 0;
 		const int64_t valid_gpu_ns = (p_actual_gpu_ns > 0 && p_actual_gpu_ns < kMaxValidGpuDurationNs) ? p_actual_gpu_ns : 0;
-		const int64_t total_ns = MAX(valid_cpu_ns, valid_gpu_ns);
-		if (total_ns <= 0) {
+		if (valid_cpu_ns <= 0 && valid_gpu_ns <= 0 && valid_step_wall_ns <= 0) {
 			return;
 		}
 		MutexLock lock(mutex);
 		if (!session || !fn_report_actual) {
 			return;
 		}
-		if (fn_update_target) {
+		if (fn_update_target && (++refresh_poll_counter >= kRefreshPollIntervalFrames)) {
+			refresh_poll_counter = 0;
 			const int64_t desired_target_ns = compute_target_ns();
 			if (desired_target_ns != target_ns) {
 				if (fn_update_target(session, desired_target_ns) == 0) {
@@ -201,10 +219,22 @@ struct AndroidAdpfSession {
 				}
 			}
 		}
+		const int64_t active_target_ns = (target_ns > 0) ? target_ns : kMaxTargetDurationNs;
+		int64_t total_ns = MAX(valid_cpu_ns, valid_gpu_ns);
+		// Whenever true wall-clock frame time overruns the target budget (beyond 6.25%
+		// VSync jitter tolerance), always report at least the true wall overrun so
+		// PowerHAL boosts instead of downclocking CPU/GPU during blocking waits.
+		const int64_t overrun_threshold_ns = active_target_ns + (active_target_ns / 16);
+		if (valid_step_wall_ns > overrun_threshold_ns) {
+			total_ns = MAX(total_ns, valid_step_wall_ns);
+		}
+		if (total_ns <= 0) {
+			return;
+		}
 		if (has_v2_locked() && work_duration != nullptr && valid_gpu_ns > 0 && p_work_start_ns > 0) {
 			fn_work_duration_set_start(work_duration, p_work_start_ns);
 			fn_work_duration_set_total(work_duration, total_ns);
-			fn_work_duration_set_cpu(work_duration, valid_cpu_ns);
+			fn_work_duration_set_cpu(work_duration, valid_cpu_ns > 0 ? valid_cpu_ns : total_ns);
 			fn_work_duration_set_gpu(work_duration, valid_gpu_ns);
 			if (fn_report_actual2(session, work_duration) == 0) {
 				return;
@@ -223,6 +253,7 @@ struct AndroidAdpfSession {
 			fn_close_session(session);
 			session = nullptr;
 			target_ns = 0;
+			refresh_poll_counter = 0;
 		}
 	}
 };
@@ -533,10 +564,15 @@ JNIEXPORT jboolean JNICALL Java_org_godotengine_godot_GodotLib_step(JNIEnv *env,
 
 	bool should_swap_buffers = false;
 #ifdef ANDROID_ENABLED
-	// Measure active CPU work time on this ADPF-tracked thread (CLOCK_THREAD_CPUTIME_ID)
-	// rather than CLOCK_MONOTONIC wall time, which includes VSync/fence/Swappy blocking
-	// waits inside swap_buffers() and misreports ~16.67ms every frame.
-	// Capture CLOCK_MONOTONIC start timestamp separately for ADPF v2 AWorkDuration.
+	// Clear any leftover VSync/present wait accumulated before this step.
+	if (RenderingDevice *rd = RenderingDevice::get_singleton()) {
+		(void)rd->take_frame_vsync_wait_ns();
+	}
+	// Measure CLOCK_MONOTONIC wall duration across the frame step (capturing
+	// blocking kernel/driver/fence waits such as vkQueueSubmit and vkWaitForFences
+	// that CLOCK_THREAD_CPUTIME_ID omits), while subtracting intentional VSync
+	// sleep inside AcquireNextImageKHR / SwappyVk_queuePresent / QueuePresentKHR
+	// on on-budget frames so comfortable 60 FPS scenes do not over-boost.
 	struct timespec adpf_t0 = {};
 	const bool adpf_has_t0 = (clock_gettime(CLOCK_THREAD_CPUTIME_ID, &adpf_t0) == 0);
 	struct timespec adpf_mono_t0 = {};
@@ -544,23 +580,39 @@ JNIEXPORT jboolean JNICALL Java_org_godotengine_godot_GodotLib_step(JNIEnv *env,
 #endif
 	const bool should_terminate = os_android->main_loop_iterate(&should_swap_buffers);
 #ifdef ANDROID_ENABLED
-	if (!should_terminate && adpf_has_t0) {
-		struct timespec adpf_t1 = {};
-		if (clock_gettime(CLOCK_THREAD_CPUTIME_ID, &adpf_t1) == 0) {
-			const int64_t actual_cpu_ns = static_cast<int64_t>(adpf_t1.tv_sec - adpf_t0.tv_sec) * 1000000000LL +
-					static_cast<int64_t>(adpf_t1.tv_nsec - adpf_t0.tv_nsec);
-			const int64_t work_start_ns = adpf_has_mono_t0
-					? (static_cast<int64_t>(adpf_mono_t0.tv_sec) * 1000000000LL + static_cast<int64_t>(adpf_mono_t0.tv_nsec))
-					: 0;
-			int64_t actual_gpu_ns = 0;
-			if (RenderingDevice *rd = RenderingDevice::get_singleton()) {
-				const uint64_t gpu_ns = rd->get_last_frame_gpu_duration_ns();
-				if (gpu_ns > 0 && gpu_ns < static_cast<uint64_t>(AndroidAdpfSession::kMaxValidGpuDurationNs)) {
-					actual_gpu_ns = static_cast<int64_t>(gpu_ns);
-				}
+	if (!should_terminate && (adpf_has_mono_t0 || adpf_has_t0)) {
+		int64_t thread_cpu_ns = 0;
+		if (adpf_has_t0) {
+			struct timespec adpf_t1 = {};
+			if (clock_gettime(CLOCK_THREAD_CPUTIME_ID, &adpf_t1) == 0) {
+				thread_cpu_ns = static_cast<int64_t>(adpf_t1.tv_sec - adpf_t0.tv_sec) * 1000000000LL +
+						static_cast<int64_t>(adpf_t1.tv_nsec - adpf_t0.tv_nsec);
 			}
-			get_adpf_session().report_frame(work_start_ns, actual_cpu_ns, actual_gpu_ns);
 		}
+		int64_t work_start_ns = 0;
+		int64_t step_wall_ns = 0;
+		if (adpf_has_mono_t0) {
+			work_start_ns = static_cast<int64_t>(adpf_mono_t0.tv_sec) * 1000000000LL + static_cast<int64_t>(adpf_mono_t0.tv_nsec);
+			struct timespec adpf_mono_t1 = {};
+			if (clock_gettime(CLOCK_MONOTONIC, &adpf_mono_t1) == 0) {
+				step_wall_ns = static_cast<int64_t>(adpf_mono_t1.tv_sec - adpf_mono_t0.tv_sec) * 1000000000LL +
+						static_cast<int64_t>(adpf_mono_t1.tv_nsec - adpf_mono_t0.tv_nsec);
+			}
+		}
+		int64_t actual_gpu_ns = 0;
+		int64_t vsync_wait_ns = 0;
+		if (RenderingDevice *rd = RenderingDevice::get_singleton()) {
+			const uint64_t gpu_ns = rd->get_last_frame_gpu_duration_ns();
+			if (gpu_ns > 0 && gpu_ns < static_cast<uint64_t>(AndroidAdpfSession::kMaxValidGpuDurationNs)) {
+				actual_gpu_ns = static_cast<int64_t>(gpu_ns);
+			}
+			const uint64_t wait_ns = rd->take_frame_vsync_wait_ns();
+			if (wait_ns > 0 && step_wall_ns > 0) {
+				vsync_wait_ns = static_cast<int64_t>(MIN(wait_ns, static_cast<uint64_t>(step_wall_ns)));
+			}
+		}
+		const int64_t active_work_wall_ns = MAX(step_wall_ns - vsync_wait_ns, thread_cpu_ns);
+		get_adpf_session().report_frame(work_start_ns, active_work_wall_ns, step_wall_ns, actual_gpu_ns);
 	}
 #endif
 	if (should_terminate) {
