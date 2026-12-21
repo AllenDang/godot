@@ -4097,6 +4097,15 @@ Error RenderingDeviceDriverVulkan::swap_chain_resize(CommandQueueID p_cmd_queue,
 			break;
 	}
 
+#ifdef ANDROID_ENABLED
+	// Reno13 Pro repeatedly invalidates the FIFO swapchain on buffer acquisition.
+	// Use the newest complete frame when immediate presentation was requested.
+	if (present_mode == VK_PRESENT_MODE_IMMEDIATE_KHR && !present_modes.has(present_mode) &&
+			present_modes.has(VK_PRESENT_MODE_MAILBOX_KHR) && OS::get_singleton()->get_model_name() == "PKK110") {
+		present_mode = VK_PRESENT_MODE_MAILBOX_KHR;
+		surface->vsync_mode = DisplayServerEnums::VSYNC_MAILBOX;
+	}
+#endif
 	bool present_mode_available = present_modes.has(present_mode);
 	if (!present_mode_available) {
 		// Present mode is not available, fall back to FIFO which is guaranteed to be supported.
