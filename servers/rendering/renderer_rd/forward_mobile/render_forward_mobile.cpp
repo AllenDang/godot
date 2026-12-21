@@ -1119,7 +1119,17 @@ void RenderForwardMobile::_render_scene(RenderDataRD *p_render_data, const Color
 		global_pipeline_data_required.use_separate_post_pass = true;
 	}
 
-	_update_dirty_geometry_pipelines();
+	// A viewport can override the project MSAA setting. Use the actual
+	// attachment and resolve layout before off-screen surfaces enter view.
+	bool new_color_format = false;
+	if (!disable_ubershaders && !is_reflection_probe && msaa != RSE::VIEWPORT_MSAA_DISABLED && p_render_data->scene_data->view_count == 1) {
+		RD::FramebufferFormatID format = RD::get_singleton()->framebuffer_get_format(framebuffer);
+		if (!msaa_color_formats.has(format)) {
+			msaa_color_formats.push_back(format);
+			new_color_format = true;
+		}
+	}
+	_update_dirty_geometry_pipelines(new_color_format);
 
 	p_render_data->scene_data->emissive_exposure_normalization = -1.0;
 
@@ -3942,6 +3952,16 @@ void RenderForwardMobile::_mesh_generate_all_pipelines_for_surface_cache(Geometr
 	surface.uses_depth = (p_surface_cache->flags & (GeometryInstanceSurfaceDataCache::FLAG_PASS_DEPTH | GeometryInstanceSurfaceDataCache::FLAG_PASS_OPAQUE | GeometryInstanceSurfaceDataCache::FLAG_PASS_SHADOW)) != 0;
 	surface.can_use_lightmap = p_surface_cache->owner->lightmap_instance.is_valid() || p_surface_cache->owner->lightmap_sh;
 	_mesh_compile_pipelines_for_surface(surface, p_global, RSE::PIPELINE_SOURCE_SURFACE);
+
+	// Keep observed formats on the render thread. Mesh loading can run on workers.
+	for (RD::FramebufferFormatID format : msaa_color_formats) {
+		SceneShaderForwardMobile::ShaderData::PipelineKey key;
+		key.cull_mode = RD::POLYGON_CULL_DISABLED;
+		key.primitive_type = RendererRD::MeshStorage::get_singleton()->mesh_surface_get_primitive(surface.mesh_surface);
+		key.version = SceneShaderForwardMobile::SHADER_VERSION_COLOR_PASS;
+		key.framebuffer_format_id = format;
+		_mesh_compile_pipeline_for_surface(surface.shader, surface.mesh_surface, surface.instanced, RSE::PIPELINE_SOURCE_SURFACE, key, nullptr);
+	}
 }
 
 void RenderForwardMobile::_update_dirty_geometry_instances() {
@@ -3952,8 +3972,8 @@ void RenderForwardMobile::_update_dirty_geometry_instances() {
 	_update_dirty_geometry_pipelines();
 }
 
-void RenderForwardMobile::_update_dirty_geometry_pipelines() {
-	if (global_pipeline_data_required.key != global_pipeline_data_compiled.key) {
+void RenderForwardMobile::_update_dirty_geometry_pipelines(bool p_new_color_format) {
+	if (p_new_color_format || global_pipeline_data_required.key != global_pipeline_data_compiled.key) {
 		// Go through the entire list of surfaces and compile pipelines for everything again.
 		SelfList<GeometryInstanceSurfaceDataCache> *list = geometry_surface_compilation_all_list.first();
 		while (list != nullptr) {

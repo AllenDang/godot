@@ -717,6 +717,7 @@ public:
 		};
 	};
 
+	LocalVector<RD::FramebufferFormatID> msaa_color_formats;
 	GlobalPipelineData global_pipeline_data_compiled = {};
 	GlobalPipelineData global_pipeline_data_required = {};
 
@@ -732,7 +733,7 @@ public:
 	void _mesh_compile_pipelines_for_surface(const SurfacePipelineData &p_surface, const GlobalPipelineData &p_global, RSE::PipelineSource p_source, Vector<ShaderPipelinePair> *r_pipeline_pairs = nullptr);
 	void _mesh_generate_all_pipelines_for_surface_cache(GeometryInstanceSurfaceDataCache *p_surface_cache, const GlobalPipelineData &p_global);
 	void _update_dirty_geometry_instances();
-	void _update_dirty_geometry_pipelines();
+	void _update_dirty_geometry_pipelines(bool p_new_color_format = false);
 
 	// Global data about the scene that can be used to pre-allocate resources without relying on culling.
 	struct GlobalSurfaceData {
