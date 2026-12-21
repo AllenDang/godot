@@ -315,6 +315,7 @@ private:
 		bool used_screen_texture = false;
 		bool used_depth_texture = false;
 		bool used_lightmap = false;
+		bool used_stencil = false;
 		bool used_opaque_stencil = false;
 		bool has_dynamic_opaque_motion = false;
 
