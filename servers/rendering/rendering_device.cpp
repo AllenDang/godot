@@ -17213,7 +17213,7 @@ Error RenderingDevice::_begin_frame(bool p_presented, bool p_nonblocking) {
 						update_pipeline_cache();
 					}
 				}
-			} else if (pipeline_cache_dirty_pipelines == 0 && !pipeline_cache_ram_released && frames_drawn >= 180u) {
+			} else if (pipeline_cache_dirty_pipelines == 0 && !pipeline_cache_ram_released && frames_drawn >= 900u) {
 				update_pipeline_cache();
 			}
 		}
@@ -18622,15 +18622,20 @@ void RenderingDevice::update_pipeline_cache(bool p_closing, bool p_force_sync_fl
 		constexpr uint64_t kAndroidAsyncFlushDirtyThreshold = 256u;
 		constexpr uint64_t kAndroidAsyncFlushIdleFrames = 600u;
 		constexpr uint64_t kAndroidAsyncFlushMaxGpuNs = 6000000ULL;
-		constexpr uint64_t kAndroidWarmupReleaseFrames = 180u;
+		constexpr uint64_t kAndroidWarmupReleaseFrames = 900u;
 		if (pipeline_cache_dirty_pipelines == 0) {
 			if (!pipeline_cache_ram_released && frames_drawn >= kAndroidWarmupReleaseFrames &&
 					pipeline_cache_save_task == WorkerThreadPool::INVALID_TASK_ID &&
 					!driver->pipeline_cache_has_active_compiles()) {
-				if (driver->pipeline_cache_release_ram()) {
-					pipeline_cache_ram_released = true;
-					pipeline_cache_ever_released_ram.store(true, std::memory_order_release);
-				}
+				pipeline_cache_ram_released = true;
+				pipeline_cache_save_task = WorkerThreadPool::get_singleton()->add_native_task(
+						[](void *p_data) {
+							RenderingDevice *self = static_cast<RenderingDevice *>(p_data);
+							if (self && self->driver && self->driver->pipeline_cache_release_ram()) {
+								self->pipeline_cache_ever_released_ram.store(true, std::memory_order_release);
+							}
+						},
+						this, false, "PipelineCacheReleaseRAM");
 			}
 			return;
 		}
@@ -18701,7 +18706,7 @@ void RenderingDevice::update_pipeline_cache(bool p_closing, bool p_force_sync_fl
 		pipeline_cache_sync_saving = false;
 #ifdef ANDROID_ENABLED
 		if (!p_closing && pipeline_cache_dirty_pipelines == 0 && !pipeline_cache_ram_released &&
-				frames_drawn >= 180u && !driver->pipeline_cache_has_active_compiles()) {
+				frames_drawn >= 900u && !driver->pipeline_cache_has_active_compiles()) {
 			if (driver->pipeline_cache_release_ram()) {
 				pipeline_cache_ram_released = true;
 				pipeline_cache_ever_released_ram.store(true, std::memory_order_release);

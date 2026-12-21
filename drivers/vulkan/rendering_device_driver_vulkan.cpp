@@ -8776,6 +8776,7 @@ bool RenderingDeviceDriverVulkan::pipeline_cache_release_ram() {
 		return false;
 	}
 
+	VkPipelineCache old_cache = VK_NULL_HANDLE;
 	{
 		MutexLock cache_lock(pipeline_cache_mutex);
 		MutexLock vendor_lock(vendor_pipeline_compile_mutex);
@@ -8795,12 +8796,14 @@ bool RenderingDeviceDriverVulkan::pipeline_cache_release_ram() {
 			return false;
 		}
 
-		VkPipelineCache old_cache = pipelines_cache.vk_cache;
+		old_cache = pipelines_cache.vk_cache;
 		pipelines_cache.vk_cache = fresh_cache;
 		pipelines_cache.current_size = 0;
-		vkDestroyPipelineCache(vk_device, old_cache, VKC::get_allocation_callbacks(VK_OBJECT_TYPE_PIPELINE_CACHE));
 	}
 
+	if (old_cache != VK_NULL_HANDLE) {
+		vkDestroyPipelineCache(vk_device, old_cache, VKC::get_allocation_callbacks(VK_OBJECT_TYPE_PIPELINE_CACHE));
+	}
 	_android_purge_scudo_now();
 	print_verbose("Released post-warmup Vulkan VkPipelineCache RAM and purged Scudo arenas.");
 	return true;
