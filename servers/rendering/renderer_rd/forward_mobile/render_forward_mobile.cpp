@@ -1709,6 +1709,7 @@ void RenderForwardMobile::_render_scene(RenderDataRD *p_render_data, const Color
 		bool defer_fog = rb_data.is_valid() && mobile_fog.prepare(p_render_data, fog_requested, radiance_texture, next_radiance, aerial_perspective.get_texture(0), aerial_perspective.get_texture(1), is_using_radiance_octmap_array(), get_roughness_layers(), 1.0f / inverse_luminance_multiplier);
 		const bool use_flora_tile_vis = rb_data.is_valid() && !copy_canvas && RendererRD::FloraTileVis::is_supported(rb, is_reflection_probe, use_msaa);
 		bool velocity_cleared_by_flora_subpass = false;
+		bool half_res_alpha_modified_scene_ubo = false;
 
 		// Post-Translucency Distortion: materials with render_priority >= 100 that read
 		// SCREEN_TEXTURE trigger a screen-texture copy AFTER all translucent surfaces with
@@ -1889,9 +1890,9 @@ void RenderForwardMobile::_render_scene(RenderDataRD *p_render_data, const Color
 					const bool has_post_alpha_split = post_alpha_split_idx != UINT32_MAX;
 
 					if (scene_state.used_screen_texture || global_surface_data.screen_texture_used) {
-						_render_buffers_ensure_screen_texture(p_render_data);
+						ensure_screen_texture_mobile();
 						if (scene_state.used_screen_texture && (!has_post_alpha_split || has_pre_split_screen_read)) {
-							_render_buffers_copy_screen_texture(p_render_data);
+							copy_screen_texture_mobile("Copy Screen Texture");
 						}
 					}
 
@@ -1917,9 +1918,7 @@ void RenderForwardMobile::_render_scene(RenderDataRD *p_render_data, const Color
 						};
 						if (has_post_alpha_split) {
 							draw_flora_alpha_slice(0u, post_alpha_split_idx, false);
-							RD::get_singleton()->draw_command_begin_label("Copy Post-Translucency Screen Texture");
-							_render_buffers_copy_screen_texture(p_render_data);
-							RD::get_singleton()->draw_command_end_label();
+							copy_screen_texture_mobile("Copy Post-Translucency Screen Texture");
 							draw_flora_alpha_slice(post_alpha_split_idx, alpha_total - post_alpha_split_idx, true);
 						} else {
 							draw_flora_alpha_slice(0u, alpha_total, true);
@@ -2006,9 +2005,9 @@ void RenderForwardMobile::_render_scene(RenderDataRD *p_render_data, const Color
 					const bool has_post_alpha_split = post_alpha_split_idx != UINT32_MAX;
 
 					if (scene_state.used_screen_texture || global_surface_data.screen_texture_used) {
-						_render_buffers_ensure_screen_texture(p_render_data);
+						ensure_screen_texture_mobile();
 						if (scene_state.used_screen_texture && (!has_post_alpha_split || has_pre_split_screen_read)) {
-							_render_buffers_copy_screen_texture(p_render_data);
+							copy_screen_texture_mobile("Copy Screen Texture");
 						}
 					}
 
@@ -2034,9 +2033,7 @@ void RenderForwardMobile::_render_scene(RenderDataRD *p_render_data, const Color
 						};
 						if (has_post_alpha_split) {
 							draw_desktop_flora_alpha_slice(0u, post_alpha_split_idx, false);
-							RD::get_singleton()->draw_command_begin_label("Copy Post-Translucency Screen Texture");
-							_render_buffers_copy_screen_texture(p_render_data);
-							RD::get_singleton()->draw_command_end_label();
+							copy_screen_texture_mobile("Copy Post-Translucency Screen Texture");
 							draw_desktop_flora_alpha_slice(post_alpha_split_idx, alpha_total - post_alpha_split_idx, true);
 						} else {
 							draw_desktop_flora_alpha_slice(0u, alpha_total, true);
@@ -2338,6 +2335,7 @@ void RenderForwardMobile::_render_scene(RenderDataRD *p_render_data, const Color
 #endif
 							copy_effects->copy_depth_to_fb(src_depth_tex, half_depth_fb);
 							_setup_environment(p_render_data, false, half_size, half_size, p_default_bg_color, opaque_render_buffers);
+							half_res_alpha_modified_scene_ubo = true;
 							RID half_rp_uniform_set = _setup_render_pass_uniform_set(RENDER_LIST_ALPHA, p_render_data, is_multiview, radiance_texture, samplers, true);
 
 							bool half_depth_dirty = false;
@@ -2553,6 +2551,9 @@ void RenderForwardMobile::_render_scene(RenderDataRD *p_render_data, const Color
 						mv_flags = RD::DRAW_CLEAR_COLOR_0;
 					}
 					if (need_draw) {
+						if (half_res_alpha_modified_scene_ubo) {
+							_setup_environment(p_render_data, is_reflection_probe, screen_size, screen_size, p_default_bg_color, p_render_data->render_buffers.is_valid());
+						}
 						RID mv_rp_set = _setup_render_pass_uniform_set(RENDER_LIST_OPAQUE, nullptr, is_multiview, RID(), samplers);
 						RenderListParameters mv_params(render_list[RENDER_LIST_OPAQUE].elements.ptr(), render_list[RENDER_LIST_OPAQUE].element_info.ptr(), render_list[RENDER_LIST_OPAQUE].elements.size(), reverse_cull, PASS_MODE_MOTION_VECTORS, mv_rp_set, base_specialization, false, Vector2(), p_render_data->scene_data->lod_distance_multiplier, p_render_data->scene_data->screen_mesh_lod_threshold, p_render_data->scene_data->view_count);
 						mv_params.dynamic_motion_only = true;

@@ -882,7 +882,7 @@ private:
 	friend struct AppleColdPsoReliefGuard;
 	static constexpr uint32_t IOS_COLD_PSO_RELIEF_IDLE_FRAMES = 12u;
 	static constexpr uint64_t IOS_ARCHIVE_RELEASE_RELIEF_RSS_BYTES = 550ull * 1024ull * 1024ull;
-	static constexpr uint64_t IOS_EMERGENCY_RELIEF_RSS_BYTES = 1100ull * 1024ull * 1024ull;
+	static constexpr uint64_t IOS_EMERGENCY_RELIEF_RSS_BYTES = 700ull * 1024ull * 1024ull;
 	std::atomic<bool> ios_compute_archive_relief_done{ false };
 	std::atomic<bool> ios_render_archive_relief_done{ false };
 	std::atomic<bool> ios_post_warmup_relief_done{ false };

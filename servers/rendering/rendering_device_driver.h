@@ -941,6 +941,7 @@ public:
 	virtual bool pipeline_cache_has_active_compiles() const { return false; }
 	virtual bool pipeline_cache_tracks_dirty_compiles() const { return false; }
 	virtual uint64_t pipeline_cache_take_dirty_count() { return 0; }
+	virtual bool pipeline_cache_release_ram() { return false; }
 
 	/*******************/
 	/**** RENDERING ****/

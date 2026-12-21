@@ -2310,6 +2310,10 @@ private:
 	size_t pipeline_cache_size = 0;
 	uint64_t pipeline_cache_dirty_pipelines = 0;
 	bool pipeline_cache_sync_saving = false;
+#ifdef ANDROID_ENABLED
+	bool pipeline_cache_ram_released = false;
+	std::atomic<bool> pipeline_cache_ever_released_ram{ false };
+#endif
 	String pipeline_cache_file_path;
 	WorkerThreadPool::TaskID pipeline_cache_save_task = WorkerThreadPool::INVALID_TASK_ID;
 

@@ -1781,9 +1781,9 @@ Error RenderingDeviceDriverVulkan::_initialize_allocator() {
 #ifdef ANDROID_ENABLED
 	// Mobile UMA platforms share system RAM between CPU and GPU; VMA's desktop
 	// 256 MiB default large-heap block size causes severe gl_mtrack over-allocation
-	// across Adreno, Mali, and PowerVR drivers. 32 MiB matches UE5/VMA mobile
-	// guidance while avoiding excessive vkAllocateMemory churn.
-	allocator_info.preferredLargeHeapBlockSize = 32 * 1024 * 1024;
+	// across Adreno, Mali, and PowerVR drivers. 8 MiB avoids Mali gl_mtrack
+	// over-billing while keeping vkAllocateMemory churn bounded.
+	allocator_info.preferredLargeHeapBlockSize = 8 * 1024 * 1024;
 #endif
 	VkResult err = vmaCreateAllocator(&allocator_info, &allocator);
 	ERR_FAIL_COND_V_MSG(err, ERR_CANT_CREATE, vformat("Couldn't create Vulkan memory allocator (VkResult error %d).", err));
@@ -2662,7 +2662,13 @@ VmaPool RenderingDeviceDriverVulkan::_find_or_create_small_allocs_pool(uint32_t 
 	VmaPoolCreateInfo pci = {};
 	pci.memoryTypeIndex = p_mem_type_index;
 	pci.flags = 0;
+#ifdef ANDROID_ENABLED
+	// Prevent small-object pools (<=4 KiB) from inheriting large-heap blockSize
+	// on mobile UMA drivers (Mali GL mtrack bills full reserved VMA blocks).
+	pci.blockSize = 1 * 1024 * 1024;
+#else
 	pci.blockSize = 0;
+#endif
 	pci.minBlockCount = 0;
 	pci.maxBlockCount = SIZE_MAX;
 	pci.priority = 0.5f;
@@ -6657,15 +6663,37 @@ RDD::ShaderID RenderingDeviceDriverVulkan::shader_create_from_container(const Re
 	return ShaderID(shader_info_ptr);
 }
 
+namespace {
+struct VulkanPipelineCacheUseGuard {
+	std::atomic<uint32_t> *users = nullptr;
+	VkPipelineCache vk_cache = VK_NULL_HANDLE;
+
+	VulkanPipelineCacheUseGuard(Mutex &p_mutex, VkPipelineCache &p_cache, std::atomic<uint32_t> &p_users) {
+		MutexLock lock(p_mutex);
+		vk_cache = p_cache;
+		if (vk_cache != VK_NULL_HANDLE) {
+			p_users.fetch_add(1u, std::memory_order_acq_rel);
+			users = &p_users;
+		}
+	}
+
+	~VulkanPipelineCacheUseGuard() {
+		if (users != nullptr) {
+			users->fetch_sub(1u, std::memory_order_acq_rel);
+		}
+	}
+
+	VulkanPipelineCacheUseGuard(const VulkanPipelineCacheUseGuard &) = delete;
+	VulkanPipelineCacheUseGuard &operator=(const VulkanPipelineCacheUseGuard &) = delete;
+};
+} // namespace
+
 void RenderingDeviceDriverVulkan::_prewarm_compute_container_sync(const Ref<RenderingShaderContainer> &p_shader_container) {
 	if (p_shader_container.is_null() || prewarm_tearing_down.load(std::memory_order_acquire)) {
 		return;
 	}
-	VkPipelineCache vk_cache = VK_NULL_HANDLE;
-	{
-		MutexLock cache_lock(pipeline_cache_mutex);
-		vk_cache = pipelines_cache.vk_cache;
-	}
+	VulkanPipelineCacheUseGuard cache_guard(pipeline_cache_mutex, pipelines_cache.vk_cache, active_pipeline_cache_users);
+	VkPipelineCache vk_cache = cache_guard.vk_cache;
 	if (vk_cache == VK_NULL_HANDLE) {
 		return;
 	}
@@ -8740,6 +8768,47 @@ Vector<uint8_t> RenderingDeviceDriverVulkan::pipeline_cache_serialize() {
 	return out_buffer;
 }
 
+bool RenderingDeviceDriverVulkan::pipeline_cache_release_ram() {
+#ifdef ANDROID_ENABLED
+	if (active_pipeline_compiles.load(std::memory_order_acquire) > 0 ||
+			active_pipeline_cache_users.load(std::memory_order_acquire) > 0 ||
+			prewarm_dirty_pipelines.load(std::memory_order_acquire) > 0) {
+		return false;
+	}
+
+	{
+		MutexLock cache_lock(pipeline_cache_mutex);
+		MutexLock vendor_lock(vendor_pipeline_compile_mutex);
+		if (pipelines_cache.vk_cache == VK_NULL_HANDLE ||
+				active_pipeline_compiles.load(std::memory_order_acquire) > 0 ||
+				active_pipeline_cache_users.load(std::memory_order_acquire) > 0 ||
+				prewarm_dirty_pipelines.load(std::memory_order_acquire) > 0) {
+			return false;
+		}
+
+		VkPipelineCacheCreateInfo cache_info = {};
+		cache_info.sType = VK_STRUCTURE_TYPE_PIPELINE_CACHE_CREATE_INFO;
+		VkPipelineCache fresh_cache = VK_NULL_HANDLE;
+		VkResult err = vkCreatePipelineCache(vk_device, &cache_info, VKC::get_allocation_callbacks(VK_OBJECT_TYPE_PIPELINE_CACHE), &fresh_cache);
+		if (err != VK_SUCCESS || fresh_cache == VK_NULL_HANDLE) {
+			WARN_PRINT("Failed to recreate empty Vulkan pipeline cache after RAM release (VkResult error " + itos(err) + ").");
+			return false;
+		}
+
+		VkPipelineCache old_cache = pipelines_cache.vk_cache;
+		pipelines_cache.vk_cache = fresh_cache;
+		pipelines_cache.current_size = 0;
+		vkDestroyPipelineCache(vk_device, old_cache, VKC::get_allocation_callbacks(VK_OBJECT_TYPE_PIPELINE_CACHE));
+	}
+
+	_android_purge_scudo_now();
+	print_verbose("Released post-warmup Vulkan VkPipelineCache RAM and purged Scudo arenas.");
+	return true;
+#else
+	return false;
+#endif
+}
+
 /*******************/
 /**** RENDERING ****/
 /*******************/
@@ -9669,46 +9738,50 @@ RDD::PipelineID RenderingDeviceDriverVulkan::render_pipeline_create(
 	VkPipeline vk_pipeline = VK_NULL_HANDLE;
 	VkResult err = VK_ERROR_UNKNOWN;
 	bool warm_cache_hit = false;
-	if (pipeline_cache_control_support) {
-		VkGraphicsPipelineCreateInfo probe_ci = pipeline_create_info;
-		probe_ci.flags |= VK_PIPELINE_CREATE_FAIL_ON_PIPELINE_COMPILE_REQUIRED_BIT;
-		VkResult probe_err = vkCreateGraphicsPipelines(vk_device, pipelines_cache.vk_cache, 1, &probe_ci, VKC::get_allocation_callbacks(VK_OBJECT_TYPE_PIPELINE), &vk_pipeline);
-		if (probe_err == VK_SUCCESS && vk_pipeline != VK_NULL_HANDLE) {
-			err = VK_SUCCESS;
-			warm_cache_hit = true;
-		} else {
-			vk_pipeline = VK_NULL_HANDLE;
+	{
+		VulkanPipelineCacheUseGuard cache_guard(pipeline_cache_mutex, pipelines_cache.vk_cache, active_pipeline_cache_users);
+		VkPipelineCache vk_cache = cache_guard.vk_cache;
+		if (pipeline_cache_control_support) {
+			VkGraphicsPipelineCreateInfo probe_ci = pipeline_create_info;
+			probe_ci.flags |= VK_PIPELINE_CREATE_FAIL_ON_PIPELINE_COMPILE_REQUIRED_BIT;
+			VkResult probe_err = vkCreateGraphicsPipelines(vk_device, vk_cache, 1, &probe_ci, VKC::get_allocation_callbacks(VK_OBJECT_TYPE_PIPELINE), &vk_pipeline);
+			if (probe_err == VK_SUCCESS && vk_pipeline != VK_NULL_HANDLE) {
+				err = VK_SUCCESS;
+				warm_cache_hit = true;
+			} else {
+				vk_pipeline = VK_NULL_HANDLE;
+			}
 		}
-	}
-	if (!warm_cache_hit) {
-		active_pipeline_compiles.fetch_add(1u, std::memory_order_acq_rel);
+		if (!warm_cache_hit) {
+			active_pipeline_compiles.fetch_add(1u, std::memory_order_acq_rel);
 #ifdef ANDROID_ENABLED
-		uint64_t compile_elapsed_usec = 0u;
+			uint64_t compile_elapsed_usec = 0u;
 #endif
-		if (serialize_pipeline_compiles) {
-			MutexLock vendor_lock(vendor_pipeline_compile_mutex);
+			if (serialize_pipeline_compiles) {
+				MutexLock vendor_lock(vendor_pipeline_compile_mutex);
 #ifdef ANDROID_ENABLED
-			const uint64_t compile_t0 = _android_pipeline_ticks_usec();
+				const uint64_t compile_t0 = _android_pipeline_ticks_usec();
 #endif
-			err = vkCreateGraphicsPipelines(vk_device, pipelines_cache.vk_cache, 1, &pipeline_create_info, VKC::get_allocation_callbacks(VK_OBJECT_TYPE_PIPELINE), &vk_pipeline);
+				err = vkCreateGraphicsPipelines(vk_device, vk_cache, 1, &pipeline_create_info, VKC::get_allocation_callbacks(VK_OBJECT_TYPE_PIPELINE), &vk_pipeline);
 #ifdef ANDROID_ENABLED
-			const uint64_t compile_t1 = _android_pipeline_ticks_usec();
-			compile_elapsed_usec = compile_t1 >= compile_t0 ? (compile_t1 - compile_t0) : 0u;
+				const uint64_t compile_t1 = _android_pipeline_ticks_usec();
+				compile_elapsed_usec = compile_t1 >= compile_t0 ? (compile_t1 - compile_t0) : 0u;
 #endif
-		} else {
+			} else {
 #ifdef ANDROID_ENABLED
-			const uint64_t compile_t0 = _android_pipeline_ticks_usec();
+				const uint64_t compile_t0 = _android_pipeline_ticks_usec();
 #endif
-			err = vkCreateGraphicsPipelines(vk_device, pipelines_cache.vk_cache, 1, &pipeline_create_info, VKC::get_allocation_callbacks(VK_OBJECT_TYPE_PIPELINE), &vk_pipeline);
+				err = vkCreateGraphicsPipelines(vk_device, vk_cache, 1, &pipeline_create_info, VKC::get_allocation_callbacks(VK_OBJECT_TYPE_PIPELINE), &vk_pipeline);
 #ifdef ANDROID_ENABLED
-			const uint64_t compile_t1 = _android_pipeline_ticks_usec();
-			compile_elapsed_usec = compile_t1 >= compile_t0 ? (compile_t1 - compile_t0) : 0u;
+				const uint64_t compile_t1 = _android_pipeline_ticks_usec();
+				compile_elapsed_usec = compile_t1 >= compile_t0 ? (compile_t1 - compile_t0) : 0u;
+#endif
+			}
+			active_pipeline_compiles.fetch_sub(1u, std::memory_order_acq_rel);
+#ifdef ANDROID_ENABLED
+			_android_maybe_purge_vendor_compiler_heap(compile_elapsed_usec);
 #endif
 		}
-		active_pipeline_compiles.fetch_sub(1u, std::memory_order_acq_rel);
-#ifdef ANDROID_ENABLED
-		_android_maybe_purge_vendor_compiler_heap(compile_elapsed_usec);
-#endif
 	}
 
 	// Don't print error for VK_ERROR_UNKNOWN on Adreno 660.
@@ -10110,7 +10183,11 @@ RDD::RaytracingPipelineID RenderingDeviceDriverVulkan::raytracing_pipeline_creat
 	pipeline_create_info.maxPipelineRayRecursionDepth = p_max_trace_recursion_depth;
 
 	VkPipeline vk_pipeline = VK_NULL_HANDLE;
-	VkResult err = device_functions.CreateRaytracingPipelinesKHR(vk_device, VK_NULL_HANDLE, pipelines_cache.vk_cache, 1, &pipeline_create_info, nullptr, &vk_pipeline);
+	VkResult err = VK_ERROR_UNKNOWN;
+	{
+		VulkanPipelineCacheUseGuard cache_guard(pipeline_cache_mutex, pipelines_cache.vk_cache, active_pipeline_cache_users);
+		err = device_functions.CreateRaytracingPipelinesKHR(vk_device, VK_NULL_HANDLE, cache_guard.vk_cache, 1, &pipeline_create_info, nullptr, &vk_pipeline);
+	}
 	ERR_FAIL_COND_V_MSG(err, RaytracingPipelineID(), vformat("Couldn't create Vulkan raytracing pipelines (VkResult error %d).", err));
 
 	return RaytracingPipelineID(vk_pipeline);
@@ -10333,43 +10410,47 @@ RDD::PipelineID RenderingDeviceDriverVulkan::compute_pipeline_create(ShaderID p_
 	}
 
 	VkPipeline vk_pipeline = VK_NULL_HANDLE;
-	if (pipeline_cache_control_support) {
-		VkComputePipelineCreateInfo probe_ci = pipeline_create_info;
-		probe_ci.flags |= VK_PIPELINE_CREATE_FAIL_ON_PIPELINE_COMPILE_REQUIRED_BIT;
-		VkResult probe_err = vkCreateComputePipelines(vk_device, pipelines_cache.vk_cache, 1, &probe_ci, VKC::get_allocation_callbacks(VK_OBJECT_TYPE_PIPELINE), &vk_pipeline);
-		if (probe_err == VK_SUCCESS && vk_pipeline != VK_NULL_HANDLE) {
-			return PipelineID(vk_pipeline);
-		}
-		vk_pipeline = VK_NULL_HANDLE;
-	}
-
-	active_pipeline_compiles.fetch_add(1u, std::memory_order_acq_rel);
 	VkResult err = VK_ERROR_UNKNOWN;
-#ifdef ANDROID_ENABLED
-	uint64_t compile_elapsed_usec = 0u;
-	// Serialize compute pipeline compilation across all Android Vulkan vendors
-	// (Adreno libllvm-qgl, Mali cmpbe_v2, PowerVR): multi-threaded concurrent
-	// LLVM compilation of large particle compute SPIR-V modules multiplies peak
-	// compiler PSS by thread count (triggering 3+ GB RSS and VK_ERROR_UNKNOWN -13).
 	{
-		MutexLock vendor_lock(vendor_pipeline_compile_mutex);
-		const uint64_t compile_t0 = _android_pipeline_ticks_usec();
-		err = vkCreateComputePipelines(vk_device, pipelines_cache.vk_cache, 1, &pipeline_create_info, VKC::get_allocation_callbacks(VK_OBJECT_TYPE_PIPELINE), &vk_pipeline);
-		const uint64_t compile_t1 = _android_pipeline_ticks_usec();
-		compile_elapsed_usec = compile_t1 >= compile_t0 ? (compile_t1 - compile_t0) : 0u;
-	}
-#else
-	if (serialize_pipeline_compiles) {
-		MutexLock vendor_lock(vendor_pipeline_compile_mutex);
-		err = vkCreateComputePipelines(vk_device, pipelines_cache.vk_cache, 1, &pipeline_create_info, VKC::get_allocation_callbacks(VK_OBJECT_TYPE_PIPELINE), &vk_pipeline);
-	} else {
-		err = vkCreateComputePipelines(vk_device, pipelines_cache.vk_cache, 1, &pipeline_create_info, VKC::get_allocation_callbacks(VK_OBJECT_TYPE_PIPELINE), &vk_pipeline);
-	}
-#endif
-	active_pipeline_compiles.fetch_sub(1u, std::memory_order_acq_rel);
+		VulkanPipelineCacheUseGuard cache_guard(pipeline_cache_mutex, pipelines_cache.vk_cache, active_pipeline_cache_users);
+		VkPipelineCache vk_cache = cache_guard.vk_cache;
+		if (pipeline_cache_control_support) {
+			VkComputePipelineCreateInfo probe_ci = pipeline_create_info;
+			probe_ci.flags |= VK_PIPELINE_CREATE_FAIL_ON_PIPELINE_COMPILE_REQUIRED_BIT;
+			VkResult probe_err = vkCreateComputePipelines(vk_device, vk_cache, 1, &probe_ci, VKC::get_allocation_callbacks(VK_OBJECT_TYPE_PIPELINE), &vk_pipeline);
+			if (probe_err == VK_SUCCESS && vk_pipeline != VK_NULL_HANDLE) {
+				return PipelineID(vk_pipeline);
+			}
+			vk_pipeline = VK_NULL_HANDLE;
+		}
+
+		active_pipeline_compiles.fetch_add(1u, std::memory_order_acq_rel);
 #ifdef ANDROID_ENABLED
-	_android_maybe_purge_vendor_compiler_heap(compile_elapsed_usec);
+		uint64_t compile_elapsed_usec = 0u;
+		// Serialize compute pipeline compilation across all Android Vulkan vendors
+		// (Adreno libllvm-qgl, Mali cmpbe_v2, PowerVR): multi-threaded concurrent
+		// LLVM compilation of large particle compute SPIR-V modules multiplies peak
+		// compiler PSS by thread count (triggering 3+ GB RSS and VK_ERROR_UNKNOWN -13).
+		{
+			MutexLock vendor_lock(vendor_pipeline_compile_mutex);
+			const uint64_t compile_t0 = _android_pipeline_ticks_usec();
+			err = vkCreateComputePipelines(vk_device, vk_cache, 1, &pipeline_create_info, VKC::get_allocation_callbacks(VK_OBJECT_TYPE_PIPELINE), &vk_pipeline);
+			const uint64_t compile_t1 = _android_pipeline_ticks_usec();
+			compile_elapsed_usec = compile_t1 >= compile_t0 ? (compile_t1 - compile_t0) : 0u;
+		}
+#else
+		if (serialize_pipeline_compiles) {
+			MutexLock vendor_lock(vendor_pipeline_compile_mutex);
+			err = vkCreateComputePipelines(vk_device, vk_cache, 1, &pipeline_create_info, VKC::get_allocation_callbacks(VK_OBJECT_TYPE_PIPELINE), &vk_pipeline);
+		} else {
+			err = vkCreateComputePipelines(vk_device, vk_cache, 1, &pipeline_create_info, VKC::get_allocation_callbacks(VK_OBJECT_TYPE_PIPELINE), &vk_pipeline);
+		}
 #endif
+		active_pipeline_compiles.fetch_sub(1u, std::memory_order_acq_rel);
+#ifdef ANDROID_ENABLED
+		_android_maybe_purge_vendor_compiler_heap(compile_elapsed_usec);
+#endif
+	}
 	ERR_FAIL_COND_V_MSG(err, PipelineID(), vformat("Couldn't create Vulkan compute pipelines (VkResult error %d).", err));
 
 	if (pipeline_cache_control_support) {

@@ -917,6 +917,7 @@ private:
 	Mutex vendor_pipeline_compile_mutex;
 	bool serialize_pipeline_compiles = false;
 	std::atomic<uint32_t> active_pipeline_compiles{ 0 };
+	std::atomic<uint32_t> active_pipeline_cache_users{ 0 };
 	PipelineCache pipelines_cache;
 	String pipeline_cache_id;
 	HashMap<uint64_t, bool> has_comp_alpha;
@@ -937,6 +938,7 @@ public:
 	virtual bool pipeline_cache_has_active_compiles() const override final { return active_pipeline_compiles.load(std::memory_order_acquire) > 0; }
 	virtual bool pipeline_cache_tracks_dirty_compiles() const override final { return pipeline_cache_control_support; }
 	virtual uint64_t pipeline_cache_take_dirty_count() override final { return prewarm_dirty_pipelines.exchange(0u, std::memory_order_acq_rel); }
+	virtual bool pipeline_cache_release_ram() override final;
 
 	/*******************/
 	/**** RENDERING ****/

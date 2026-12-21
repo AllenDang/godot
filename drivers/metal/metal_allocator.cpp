@@ -497,11 +497,10 @@ MetalBuffer MetalHeapAllocator::new_buffer(NS::UInteger p_length, MTL::ResourceO
 	uint64_t dedicated_threshold = _preferred_block_size(pool_index) / 2;
 #if defined(IOS_ENABLED)
 	if (pool_index == POOL_PRIVATE && device != nullptr && device->recommendedMaxWorkingSetSize() <= (3ull << 30)) {
-		// W45-2: On 4 GB iOS devices, pack 512 KiB-2 MiB GPU-private buffers into shared
-		// 4 MiB POOL_PRIVATE placement blocks instead of spawning hundreds of dedicated
-		// single-resource heaps, while keeping > 2 MiB buffers on exact-sized dedicated
-		// heaps. Empty shared blocks are reclaimed promptly via _free_allocation() / trim_idle().
-		dedicated_threshold = MIN(dedicated_threshold, 2ull * 1024 * 1024);
+		// W55: On tight 4 GB iOS devices, route >512 KiB GPU-private buffers to exact-sized
+		// dedicated heaps so [FROZEN_ALIAS]-evicted 512 KiB-2 MiB slabs immediately return
+		// backing pages instead of pinning 4 MiB shared placement blocks.
+		dedicated_threshold = MIN(dedicated_threshold, 512ull * 1024);
 	}
 #endif
 	if (sa.size > dedicated_threshold) {
