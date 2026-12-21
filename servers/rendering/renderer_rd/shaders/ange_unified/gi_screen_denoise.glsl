@@ -328,8 +328,12 @@ void main() {
 	bool reproject = history_enabled() && history_coord(p, size, cz, q, expected);
 	float z = reproject ? texelFetch(history_depth, q, 0).r : SKY_DEPTH;
 	vec4 bent = c_bent;
-	vec3 sigma = vec3(0.0);
-	if (spatial_enabled()) {
+	vec3 sigma = history_enabled() ? texelFetch(sigma_mid, p, 0).rgb : vec3(0.0);
+	bool history_stable = reproject && z < SKY_DEPTH && abs(z - expected) < 0.025 * expected;
+	float max_sigma = max(sigma.r, max(sigma.g, sigma.b));
+	// Variance-guided bilateral early-out: skip the 24-fetch wide stride-2 spatial pass on
+	// flat, converged surfaces that already passed PASS1 and match temporal history.
+	if (spatial_enabled() && !(history_stable && max_sigma < 0.018 && gi.a > 0.85)) {
 		filter_neighbors(p, hi, cn, cz, gi, bent, sigma);
 	}
 	gi = sanitize_gi(gi);

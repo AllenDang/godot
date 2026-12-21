@@ -2986,6 +2986,14 @@ void LightStorage::directional_shadow_invalidate_static_cache(uint32_t p_first_s
 	}
 }
 
+const LightStorage::DirectionalShadow::StaticCascadeCache *LightStorage::directional_shadow_static_cache_get(int p_slot) const {
+	if (p_slot < 0 || p_slot >= DirectionalShadow::MAX_STATIC_CASCADES || directional_shadow.static_depth.is_null()) {
+		return nullptr;
+	}
+	const DirectionalShadow::StaticCascadeCache &c = directional_shadow.static_cascades[p_slot];
+	return c.valid ? &c : nullptr;
+}
+
 bool LightStorage::directional_shadow_static_cache_matches(int p_slot, RID p_light_instance, int p_cascade_index, const Rect2i &p_rect, const Projection &p_projection, const Transform3D &p_transform, float p_zfar, float p_lod_distance_multiplier, float p_screen_mesh_lod_threshold, uint64_t p_static_hash, uint32_t p_static_count) const {
 	if (p_slot < 0 || p_slot >= DirectionalShadow::MAX_STATIC_CASCADES || directional_shadow.static_depth.is_null()) {
 		return false;
@@ -3002,7 +3010,7 @@ bool LightStorage::directional_shadow_static_cache_matches(int p_slot, RID p_lig
 			memcmp(&c.transform.origin, &p_transform.origin, sizeof(p_transform.origin)) == 0;
 }
 
-void LightStorage::directional_shadow_static_cache_store(int p_slot, RID p_light_instance, int p_cascade_index, const Rect2i &p_rect, const Projection &p_projection, const Transform3D &p_transform, float p_zfar, float p_lod_distance_multiplier, float p_screen_mesh_lod_threshold, uint64_t p_static_hash, uint32_t p_static_count) {
+void LightStorage::directional_shadow_static_cache_store(int p_slot, RID p_light_instance, int p_cascade_index, const Rect2i &p_rect, const Projection &p_projection, const Transform3D &p_transform, float p_zfar, float p_lod_distance_multiplier, float p_screen_mesh_lod_threshold, uint64_t p_static_hash, uint32_t p_static_count, uint64_t p_shadow_epoch) {
 	if (p_slot < 0 || p_slot >= DirectionalShadow::MAX_STATIC_CASCADES) {
 		return;
 	}
@@ -3017,6 +3025,7 @@ void LightStorage::directional_shadow_static_cache_store(int p_slot, RID p_light
 	c.screen_mesh_lod_threshold = p_screen_mesh_lod_threshold;
 	c.static_hash = p_static_hash;
 	c.static_count = p_static_count;
+	c.shadow_epoch = p_shadow_epoch;
 	c.valid = true;
 }
 

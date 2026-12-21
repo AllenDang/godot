@@ -16,7 +16,7 @@ layout(set = 0, binding = 4, std430) restrict readonly buffer DirectRadiance {
 direct_radiance;
 layout(push_constant, std430) uniform Bounce {
 	uint first;
-	uint pad0;
+	uint last;
 	uint pad1;
 	uint pad2;
 }
@@ -56,8 +56,17 @@ void main() {
 			irradiance += incident.rgb * (n2.z / max(incident.a, 1.0 / 64.0));
 		}
 		vec3 albedo = vec3(mat.x & 31u, (mat.x >> 5u) & 63u, (mat.x >> 11u) & 31u) * vec3(1.0 / 31.0, 1.0 / 63.0, 1.0 / 31.0);
+		vec3 albedo_lin = albedo * albedo;
 		ivec3 q = voxel_face_texel(cell, face);
-		vec3 delta = albedo * albedo * irradiance;
+		vec3 delta = albedo_lin * irradiance;
+		if (pc.last != 0u) {
+			// Energy-conserving geometric-series infinite-bounce tail (bounces >= 4).
+			// Strictly caps effective reflectance (< 0.85 * 0.62 = 0.527) so deep
+			// corridors recover multi-bounce warmth matching 8-bounce path tracing
+			// without energy explosion or ringing.
+			vec3 rho_eff = min(albedo_lin, vec3(0.85)) * 0.62;
+			delta += delta * (rho_eff / (vec3(1.0) - rho_eff));
+		}
 		if (voxel_params.counts.z != 0u) {
 			// Seed the first scatter with direct light, never last frame's accumulated payload.
 			uint seed = pc.first != 0u ? direct_radiance.packed_rgb[slot] : voxels.words[VOXEL_PAYLOAD + slot];

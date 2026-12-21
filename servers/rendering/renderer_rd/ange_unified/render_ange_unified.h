@@ -32,6 +32,8 @@
 
 #include "core/templates/paged_allocator.h"
 #include "servers/rendering/multi_uma_buffer.h"
+#include "servers/rendering/renderer_rd/ange_unified/ange_directional_shadow_cache.h"
+#include "servers/rendering/renderer_rd/ange_unified/ange_gpu_driver_quirks.h"
 #include "servers/rendering/renderer_rd/ange_unified/ange_unified_types.h"
 #include "servers/rendering/renderer_rd/ange_unified/kulla_conty_lut.h"
 #include "half_res_local_fog.h"
@@ -232,6 +234,7 @@ private:
 	ScreenVolumetricCloud screen_cloud;
 	HalfResLocalFog local_fog;
 	WorldVolumetricShafts world_shafts;
+	AngeGpuDriverQuirks driver_quirks;
 	WorldVoxelGI world_voxels;
 	struct VoxelSurface {
 		uint64_t instance_revision;
@@ -765,6 +768,7 @@ private:
 
 			RID framebuffer;
 			Rect2i rect;
+			Rect2i scissor_rect;
 			Rect2i dp_render_area;
 			bool clear_depth = true;
 			bool is_directional = false;

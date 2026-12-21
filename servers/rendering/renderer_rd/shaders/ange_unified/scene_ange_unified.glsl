@@ -1661,7 +1661,7 @@ void main() {
 			vec2 slope = vec2(n[(axis + 1) % 3], n[(axis + 2) % 3]) / abs(n[axis]);
 			uvec2 slopes = uvec2(round(clamp(slope, -1.0, 1.0) * 7.0) + 7.0);
 			uint material = rgb.r | (rgb.g << 5u) | (rgb.b << 11u) | (slopes.x << 16u) | (slopes.y << 20u);
-			uint flux = packUnorm4x8(vec4(sqrt(clamp(source / 16.0, 0.0, 1.0)), 0.0));
+			uint flux = packUnorm4x8(vec4(sqrt(clamp(source / 64.0, 0.0, 1.0)), 0.0));
 			// Bits 24..29 mark surfaces whose view-dependent radiance
 			// must not be fed back into another specular reflection.
 			bool glossy_source = float(roughness) < 0.55 || float(metallic) > 0.05;

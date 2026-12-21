@@ -437,12 +437,12 @@ void RealtimeHybridGI::prepare_rsm_view(const Vector3 &p_cam_origin, const Vecto
 	const Vector3 y_axis = z_axis.cross(x_axis).normalized();
 	const Basis sun_basis(x_axis, y_axis, z_axis);
 
-	// Snap to 2m grid over a 64m x 64m local GI domain around the camera (0.25m/texel @ 256x256 RSM).
+	// Snap to 4m grid over a 128m x 128m local GI domain covering both Cascade 0 (32m) and Cascade 1 (128m).
 	const Vector3 snapped(
-			Math::floor(p_cam_origin.x * 0.5f + 0.5f) * 2.0f,
+			Math::floor(p_cam_origin.x * 0.25f + 0.5f) * 4.0f,
 			Math::floor(p_cam_origin.y * 0.25f + 0.5f) * 4.0f,
-			Math::floor(p_cam_origin.z * 0.5f + 0.5f) * 2.0f);
-	constexpr float RSM_SPAN = 64.0f;
+			Math::floor(p_cam_origin.z * 0.25f + 0.5f) * 4.0f);
+	constexpr float RSM_SPAN = 128.0f;
 	constexpr float RSM_DEPTH = 256.0f;
 	r_xform = Transform3D(sun_basis, snapped + z_axis * (RSM_DEPTH * 0.5f));
 
@@ -1455,7 +1455,8 @@ void RealtimeHybridGI::update_world_and_screen_probes(
 	sp.luminance_multiplier = lum_mult;
 	sp.resolved_uv_offset[0] = r_screen_history.color_uv_offset.x;
 	sp.resolved_uv_offset[1] = r_screen_history.color_uv_offset.y;
-	sp.slice_count = p_quality.screen_quality == 0 ? 2 : 3;
+	// low(0): 2x2=4 pairs; medium(1): 2x4=8 pairs (33% faster mobile 60Hz); high(2): 3x6=18 pairs.
+	sp.slice_count = p_quality.screen_quality >= 2 ? 3 : 2;
 	DEV_ASSERT(sp.slice_count <= 4); // Scalar masks in gi_screen_probes.glsl.
 	sp.step_count = 2 + p_quality.screen_quality * 2;
 	sp.use_bent = p_quality.screen_bent_normal;

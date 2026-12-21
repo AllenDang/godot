@@ -924,6 +924,13 @@ void main() {
 
 	hvec3 diffuse_light = hvec3(0.0);
 	hvec3 direct_specular_light = hvec3(0.0);
+	// Pre-scale high-dynamic-range physical lights (e.g. 100,000 Lux sun or high-lumen
+	// area/spot lamps) into FP16-safe radiance BEFORE clamping/accumulating in hvec3.
+	// When view_pre_exposure >= 1.0 (legacy non-physical scenes), direct_prescale == 1.0
+	// so every arithmetic op stays bit-identical to the legacy path.
+	float view_pre_exp_f = view_pre_exposure(ViewIndex);
+	float direct_prescale = min(max(view_pre_exp_f, 1e-12), 1.0);
+	float inv_direct_prescale = 1.0 / direct_prescale;
 
 	// Hoist light-independent view BRDF terms once per pixel; compute Kulla-Conty lazily on first lit specular.
 	half ndotv_brdf = max(ndotv_raw, half(1e-4));
@@ -981,7 +988,7 @@ void main() {
 					sun *= water_receiver_sun(world_pos, wy, ange_inv_view_dir(L));
 				}
 			}
-			hvec3 l_rad = hvec3(min(sun, vec3(65000.0)));
+			hvec3 l_rad = hvec3(min(sun * direct_prescale, vec3(65000.0)));
 			if (working_acescg) {
 				l_rad = max(hmat3(SCENE_REC709_TO_AP1) * l_rad, hvec3(0.0));
 			}
@@ -1123,7 +1130,7 @@ void main() {
 							eval_punctual = true;
 							p_ldir = hvec3(ldir);
 							p_sz = half(sz);
-							p_radiance = hvec3(min(radiance, vec3(65000.0)));
+							p_radiance = hvec3(min(radiance * direct_prescale, vec3(65000.0)));
 							p_att_shadow = half(min(att_shadow, 65000.0));
 							p_spec_amount = half(omni_lights.data[idx].specular_amount);
 						}
@@ -1192,7 +1199,7 @@ void main() {
 							eval_punctual = true;
 							p_ldir = hvec3(ldir);
 							p_sz = half(sz);
-							p_radiance = hvec3(min(radiance, vec3(65000.0)));
+							p_radiance = hvec3(min(radiance * direct_prescale, vec3(65000.0)));
 							p_att_shadow = half(min(att_shadow, 65000.0));
 							p_spec_amount = half(spot_lights.data[idx].specular_amount);
 						}
@@ -1237,7 +1244,7 @@ void main() {
 							vec2 ltc_fres = vec2(0.0);
 							vec4 area_rect = (tile_view_features & TILE_AREA_TEXTURE) != 0u ? area_lights.data[idx].projector_rect : vec4(0.0);
 							float max_mip = area_lights.data[idx].cone_angle;
-							vec3 radiance = area_lights.data[idx].color * att_ltc;
+							vec3 radiance = area_lights.data[idx].color * (att_ltc * direct_prescale);
 							if (working_acescg) {
 								radiance = max(SCENE_REC709_TO_AP1 * radiance, vec3(0.0));
 							}
@@ -1291,7 +1298,7 @@ void main() {
 
 #if defined(TILE_PASS_LOCAL) || defined(TILE_PASS_DIR)
 	// DST_ALPHA supplies direct AO and fog transmittance from the base draw.
-	vec3 local_out = (vec3(direct_lit) / float(sc_luminance_multiplier())) * view_pre_exposure(ViewIndex);
+	vec3 local_out = (vec3(direct_lit) * (view_pre_exp_f * inv_direct_prescale)) / float(sc_luminance_multiplier());
 	frag_lighting = vec4(clamp(local_out, vec3(0.0), vec3(65000.0)), 1.0);
 #else
 	// 3. Zero-Bake Real-Time Hybrid GI + Multi-Bounce Colored AO + Sky/Probe Specular IBL:
@@ -1508,7 +1515,7 @@ void main() {
 #ifndef TILE_PASS_SHARP_REFL
 	// Direct-light AO (preserves self-occlusion inside deep tree canopies & rock crevices!):
 	half direct_ao = mix(half(1.0), combined_ao, ao_light_affect);
-	vec3 lit_radiance = vec3(ambient_light + direct_lit * direct_ao + indirect_specular_light);
+	vec3 lit_radiance = vec3(ambient_light + indirect_specular_light) + (vec3(direct_lit) * (float(direct_ao) * inv_direct_prescale));
 	vec3 out_rgb = lit_radiance / float(sc_luminance_multiplier());
 #endif
 

@@ -217,6 +217,17 @@ void main() {
 	float p23 = params.proj[2][3];
 	float p33 = params.proj[3][3];
 	bool ortho = opt_specialized ? opt_is_ortho : p23 == 0.0;
+	// Distant background geometry (>72m) is owned by World GI Cascades 1/2 (128m/512m);
+	// skip horizon marching where 1 half-res pixel already spans >15 cm.
+	if (!ortho && depth > 72.0) {
+#ifdef AO_ONLY
+		out_gi = 1.0;
+#else
+		out_gi = vec4(0.0, 0.0, 0.0, 1.0);
+		out_bent = vec4(0.5, 1.0, 0.5, 1.0);
+#endif
+		return;
+	}
 	vec3 view_f = ortho ? vec3(0.0, 0.0, 1.0) : normalize(-center);
 	hvec3 view = hvec3(view_f);
 	// Signed UV per view-space meter, including Vulkan's Y flip.
@@ -241,6 +252,11 @@ void main() {
 
 	int slice_count = opt_slice_count != 0 ? opt_slice_count : params.slice_count;
 	int step_count = opt_step_count != 0 ? opt_step_count : params.step_count;
+	// Distance-adaptive horizon step decay: halve march steps beyond 28m where
+	// coarse screen footprints no longer resolve sub-meter contact occlusion.
+	if (!ortho && depth > 28.0 && step_count > 2) {
+		step_count = max(step_count >> 1, 2);
+	}
 #ifndef AO_ONLY
 	bool use_bent = opt_specialized ? opt_use_bent : params.use_bent != 0;
 	bool has_feedback = opt_specialized ? opt_has_feedback : params.feedback_gain > 0.0;
