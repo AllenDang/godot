@@ -1006,6 +1006,7 @@ public:
 
 	/* REFLECTION PROBE INSTANCE */
 
+	bool has_reflection_probe_instances() const { return reflection_probe_instance_owner.get_rid_count() > 0; }
 	bool owns_reflection_probe_instance(RID p_rid) { return reflection_probe_instance_owner.owns(p_rid); }
 
 	virtual RID reflection_probe_instance_create(RID p_probe) override;

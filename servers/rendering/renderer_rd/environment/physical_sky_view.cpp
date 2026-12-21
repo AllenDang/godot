@@ -287,6 +287,16 @@ bool PhysicalSkyView::initialize() {
 	}
 	return true;
 }
+void PhysicalSkyView::precompile(RID p_sky) {
+	if (pipeline.is_valid()) {
+		return;
+	}
+	Descriptor *d = descriptors.getptr(p_sky);
+	if (d && d->enabled && d->source.is_valid() && !initialize()) {
+		fail(p_sky, *d, shader_error);
+	}
+}
+
 bool PhysicalSkyView::prepare(RID p_sky, RID p_probe, const Vector3 &p_origin) {
 	finish();
 	const String method = OS::get_singleton()->get_current_rendering_method();

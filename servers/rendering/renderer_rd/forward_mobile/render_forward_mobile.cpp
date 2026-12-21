@@ -1161,6 +1161,11 @@ void RenderForwardMobile::_render_scene(RenderDataRD *p_render_data, const Color
 	if (get_debug_draw_mode() == RSE::VIEWPORT_DEBUG_DRAW_OVERDRAW) {
 		clear_color = Color(0, 0, 0, 1); //in overdraw mode, BG should always be black
 	} else if (is_environment(p_render_data->environment)) {
+		// Compile before an off-screen probe enters the frustum. The capture
+		// still evaluates the sky at its actual origin when scheduled.
+		if (!is_reflection_probe && light_storage->has_reflection_probe_instances()) {
+			sky.physical_sky_view.precompile(environment_get_sky(p_render_data->environment));
+		}
 		RSE::EnvironmentAmbientSource ambient_source = environment_get_ambient_source(p_render_data->environment);
 		RSE::EnvironmentBG bg_mode = environment_get_background(p_render_data->environment);
 		float bg_energy_multiplier = environment_get_bg_energy_multiplier(p_render_data->environment);
