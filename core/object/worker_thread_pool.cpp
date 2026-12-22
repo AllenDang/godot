@@ -593,11 +593,21 @@ bool WorkerThreadPool::_handle_runlevel(ThreadData *p_thread_data, MutexLock<Bin
 		case RUNLEVEL_NORMAL: {
 		} break;
 		case RUNLEVEL_PRE_EXIT_LANGUAGES: {
-			if (!p_thread_data->pre_exited_languages) {
-				if (!task_queue.first() && !low_priority_task_queue.first()) {
+			if (!task_queue.first() && !low_priority_task_queue.first()) {
+				if (!p_thread_data->pre_exited_languages) {
 					p_thread_data->pre_exited_languages = true;
 					runlevel_data.pre_exit_languages.num_idle_threads++;
+				}
+				if (runlevel_data.pre_exit_languages.num_idle_threads == threads.size()) {
 					control_cond_var.notify_all();
+				} else {
+					// Wake idle or awaiting threads that previously went back to sleep while low_priority_task_queue was non-empty.
+					for (uint32_t i = 0; i < threads.size(); i++) {
+						if (&threads[i] != p_thread_data && !threads[i].pre_exited_languages && (!threads[i].current_task || threads[i].awaited_task) && !threads[i].signaled) {
+							threads[i].cond_var.notify_one();
+							threads[i].signaled = true;
+						}
+					}
 				}
 			}
 		} break;
