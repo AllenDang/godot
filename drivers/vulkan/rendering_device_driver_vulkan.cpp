@@ -9911,9 +9911,14 @@ void RenderingDeviceDriverVulkan::command_copy_buffer_batch(CommandBufferID p_cm
 
 	thread_local LocalVector<BdaCopyDesc> tls_descs;
 	thread_local LocalVector<WaveRange> tls_waves;
-	thread_local WriteTrackEntry tls_write_track[TRACK_TABLE_SIZE];
-	thread_local ReadTrackEntry tls_read_track[TRACK_TABLE_SIZE];
+	thread_local LocalVector<WriteTrackEntry> tls_write_track;
+	thread_local LocalVector<ReadTrackEntry> tls_read_track;
 	thread_local uint32_t tls_track_epoch = 0u;
+
+	if (unlikely(tls_write_track.size() != TRACK_TABLE_SIZE)) {
+		tls_write_track.resize(TRACK_TABLE_SIZE);
+		tls_read_track.resize(TRACK_TABLE_SIZE);
+	}
 
 	tls_descs.clear();
 	tls_waves.clear();

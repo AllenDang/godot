@@ -2740,8 +2740,12 @@ GDExtensionDeviceSessionResultV1 Registry::production_append_phase_separated_v1(
 	};
 	static constexpr uint32_t kPipeRidCacheMask = 63u;
 	static constexpr uint32_t kUsRidCacheMask = 1023u;
-	static thread_local PipeRidCacheEntry tls_pipe_rid_cache[64];
-	static thread_local UsRidCacheEntry tls_us_rid_cache[1024];
+	static thread_local LocalVector<PipeRidCacheEntry> tls_pipe_rid_cache;
+	static thread_local LocalVector<UsRidCacheEntry> tls_us_rid_cache;
+	if (unlikely(tls_pipe_rid_cache.size() != 64u)) {
+		tls_pipe_rid_cache.resize(64u);
+		tls_us_rid_cache.resize(1024u);
+	}
 	static thread_local LocalVector<uint32_t> tls_slot_pipe_epoch;
 	static thread_local LocalVector<RenderingDevice::ComputePipeline *> tls_slot_pipelines;
 	static thread_local LocalVector<uint32_t> tls_slot_us_epoch;

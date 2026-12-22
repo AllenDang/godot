@@ -879,9 +879,14 @@ void MDCommandBuffer::copy_buffer_batch(VectorView<RDD::BufferBatchCopy> p_copie
 			thread_local LocalVector<WaveRange> tls_waves;
 			thread_local LocalVector<MTL::Buffer *> tls_non_heap_reads;
 			thread_local LocalVector<MTL::Buffer *> tls_non_heap_writes;
-			thread_local WriteTrackEntry tls_write_track[TRACK_TABLE_SIZE];
-			thread_local ReadTrackEntry tls_read_track[TRACK_TABLE_SIZE];
+			thread_local LocalVector<WriteTrackEntry> tls_write_track;
+			thread_local LocalVector<ReadTrackEntry> tls_read_track;
 			thread_local uint32_t tls_track_epoch = 0u;
+
+			if (unlikely(tls_write_track.size() != TRACK_TABLE_SIZE)) {
+				tls_write_track.resize(TRACK_TABLE_SIZE);
+				tls_read_track.resize(TRACK_TABLE_SIZE);
+			}
 
 			tls_descs.clear();
 			tls_waves.clear();
@@ -890,8 +895,8 @@ void MDCommandBuffer::copy_buffer_batch(VectorView<RDD::BufferBatchCopy> p_copie
 
 			auto bump_epoch = [&]() {
 				if (++tls_track_epoch == 0u) {
-					memset(tls_write_track, 0, sizeof(tls_write_track));
-					memset(tls_read_track, 0, sizeof(tls_read_track));
+					memset(tls_write_track.ptr(), 0, tls_write_track.size() * sizeof(WriteTrackEntry));
+					memset(tls_read_track.ptr(), 0, tls_read_track.size() * sizeof(ReadTrackEntry));
 					tls_track_epoch = 1u;
 				}
 			};

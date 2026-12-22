@@ -48,6 +48,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <memory>
 #include <new>
 #include <optional>
 #include <type_traits>
@@ -2740,7 +2741,11 @@ GDExtensionDeviceSessionResultV1 Registry::production_prepare_batch_v1(const Ang
 		}
 	} rd_unlock{ rd, rd_locked };
 
-	static thread_local ProductionBatchPrepCache tls_batch_cache;
+	static thread_local std::unique_ptr<ProductionBatchPrepCache> tls_batch_cache_ptr;
+	if (unlikely(!tls_batch_cache_ptr)) {
+		tls_batch_cache_ptr = std::make_unique<ProductionBatchPrepCache>();
+	}
+	ProductionBatchPrepCache &tls_batch_cache = *tls_batch_cache_ptr;
 	const uint64_t batch_phys_epoch = retained_physical_epoch.load(std::memory_order_acquire);
 	tls_batch_cache.begin_slots(request->resource_count, this, rd, request->attachment->serial, batch_phys_epoch);
 
