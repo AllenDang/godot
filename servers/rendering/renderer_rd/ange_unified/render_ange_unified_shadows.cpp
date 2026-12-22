@@ -866,21 +866,22 @@ void RenderAngeUnified::_render_scene_shadows(RenderDataRD *p_render_data, RID p
 				memcpy(&lod_bits[1], &p_inst->lod_model_scale, 4);
 				h = splitmix64(h ^ (uint64_t(p_inst->layer_mask) | (uint64_t(p_inst->data->cast_double_sided_shadows ? 1u : 0u) << 32)));
 				h = splitmix64(h ^ (uint64_t(lod_bits[0]) | (uint64_t(lod_bits[1]) << 32)));
-				uint64_t xf_words[6];
-				static_assert(sizeof(p_inst->transform.basis) == 36 && sizeof(p_inst->transform.origin) == 12);
-				uint32_t raw_xf[12];
-				memcpy(raw_xf, &p_inst->transform.basis, 36);
-				memcpy(raw_xf + 9, &p_inst->transform.origin, 12);
+				static_assert(sizeof(p_inst->transform.basis) == 9 * sizeof(real_t) && sizeof(p_inst->transform.origin) == 3 * sizeof(real_t));
+				uint64_t xf_words[6 * (sizeof(real_t) / 4)];
+				real_t raw_xf[12];
+				memcpy(raw_xf, &p_inst->transform.basis, sizeof(p_inst->transform.basis));
+				memcpy(raw_xf + 9, &p_inst->transform.origin, sizeof(p_inst->transform.origin));
 				memcpy(xf_words, raw_xf, sizeof(xf_words));
-				for (int wi = 0; wi < 6; wi++) {
+				for (size_t wi = 0; wi < sizeof(xf_words) / sizeof(xf_words[0]); wi++) {
 					h = splitmix64(h ^ xf_words[wi]);
 				}
-				uint64_t aabb_words[3];
-				uint32_t raw_aabb[6];
-				memcpy(raw_aabb, &p_inst->transformed_aabb.position, 12);
-				memcpy(raw_aabb + 3, &p_inst->transformed_aabb.size, 12);
+				static_assert(sizeof(p_inst->transformed_aabb.position) == 3 * sizeof(real_t) && sizeof(p_inst->transformed_aabb.size) == 3 * sizeof(real_t));
+				uint64_t aabb_words[3 * (sizeof(real_t) / 4)];
+				real_t raw_aabb[6];
+				memcpy(raw_aabb, &p_inst->transformed_aabb.position, sizeof(p_inst->transformed_aabb.position));
+				memcpy(raw_aabb + 3, &p_inst->transformed_aabb.size, sizeof(p_inst->transformed_aabb.size));
 				memcpy(aabb_words, raw_aabb, sizeof(aabb_words));
-				for (int wi = 0; wi < 3; wi++) {
+				for (size_t wi = 0; wi < sizeof(aabb_words) / sizeof(aabb_words[0]); wi++) {
 					h = splitmix64(h ^ aabb_words[wi]);
 				}
 				for (GeometryInstanceSurfaceDataCache *surf = p_inst->surface_caches; surf; surf = surf->next) {
@@ -998,11 +999,11 @@ void RenderAngeUnified::_render_scene_shadows(RenderDataRD *p_render_data, RID p
 					// clear is safe only when no hit or scrolled sub-rect lives in dir_atlas.
 					const bool preserve_hits = (copy_count < hit_count) || (scroll_count > 0);
 					if (scroll_count > 0) {
-						RD *rd = RD::get_singleton();
+						RD *scroll_rd = RD::get_singleton();
 						for (uint32_t i = 0; i < dcount; i++) {
 							const CachedDirCascadeInfo &info = dir_cache_info[i];
 							if (!info.cache_hit && info.scroll.can_scroll) {
-								rd->texture_copy(dir_static, dir_atlas,
+								scroll_rd->texture_copy(dir_static, dir_atlas,
 										Vector3(info.scroll.src_copy.position.x, info.scroll.src_copy.position.y, 0),
 										Vector3(info.scroll.dst_copy.position.x, info.scroll.dst_copy.position.y, 0),
 										Vector3(info.scroll.src_copy.size.x, info.scroll.src_copy.size.y, 1), 0, 0, 0, 0);

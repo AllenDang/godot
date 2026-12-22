@@ -2702,7 +2702,7 @@ bool RendererSceneCull::_light_instance_update_shadow(Instance *p_instance, cons
 	if (r_animated_only) {
 		*r_animated_only = false;
 	}
-	const int start_shadow_idx = max_shadows_used;
+	const uint32_t start_shadow_idx = max_shadows_used;
 	const bool is_full_update = light->is_shadow_update_full();
 	LocalVector<RenderGeometryInstance *> dynamic_scratch;
 
@@ -2976,7 +2976,7 @@ bool RendererSceneCull::_light_instance_update_shadow(Instance *p_instance, cons
 			cache_version = 1;
 		}
 	}
-	for (int si = start_shadow_idx; si < max_shadows_used; si++) {
+	for (uint32_t si = start_shadow_idx; si < max_shadows_used; si++) {
 		render_shadow_data[si].static_version = cache_version;
 		render_shadow_data[si].has_dynamic_casters = any_dynamic_found;
 	}

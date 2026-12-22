@@ -256,7 +256,7 @@ void MeshStorage::mesh_set_blend_shape_count(RID p_mesh, int p_blend_shape_count
 
 	ERR_FAIL_COND(mesh->surface_count > 0); //surfaces already exist
 
-	if (mesh->blend_shape_count != p_blend_shape_count) {
+	if (mesh->blend_shape_count != uint32_t(p_blend_shape_count)) {
 		RendererUtilities::bump_shadow_mutation_epoch();
 	}
 	mesh->blend_shape_count = p_blend_shape_count;

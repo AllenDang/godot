@@ -341,8 +341,8 @@ void ZBinLightGrid::build_fog(const PagedArray<RID> &p_visible, const Projection
 				(uint32_t(Math::make_half_float(params.albedo.g) >> 4) << 11) |
 				(uint32_t(Math::make_half_float(params.albedo.b) >> 5) << 22);
 		v.packed_albedo = v.packed_lit_inscatter_rgb;
-		for (int i = 0; i < 4; ++i) {
-			v.noise_phase[i] = params.noise_phase[i];
+		for (int comp = 0; comp < 4; ++comp) {
+			v.noise_phase[comp] = params.noise_phase[comp];
 		}
 		fog_entries.push_back(entry);
 	}

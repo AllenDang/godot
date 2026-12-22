@@ -432,9 +432,9 @@ void RendererEnvironmentStorage::environment_set_volumetric_light_mode(RID p_env
 	ERR_FAIL_NULL(env);
 	ERR_FAIL_UNSIGNED_INDEX(uint32_t(p_mode), 3);
 	env->volumetric_light = { p_mode, MAX(p_intensity, 0.0f), CLAMP(p_temporal_weight, 0.0f, 1.0f),
-		CLAMP(p_extinction_phase_quality.x, 0.f, 16.f),
+		CLAMP(float(p_extinction_phase_quality.x), 0.f, 16.f),
 		// Four-argument callers use the height layer's directional exponent.
-		p_extinction_phase_quality.z < 0 ? -1.0f : CLAMP(p_extinction_phase_quality.y, -0.9f, 0.95f),
+		p_extinction_phase_quality.z < 0 ? -1.0f : CLAMP(float(p_extinction_phase_quality.y), -0.9f, 0.95f),
 		p_extinction_phase_quality.z < 0 ? p_mode : CLAMP(int(p_extinction_phase_quality.z), 0, 3) };
 }
 

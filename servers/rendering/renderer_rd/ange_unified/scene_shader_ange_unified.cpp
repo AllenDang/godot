@@ -772,8 +772,8 @@ bool SceneShaderAngeUnified::MaterialData::update_parameters(const HashMap<Strin
 		shadow_texture_code_revision = shader_data->code_revision;
 		shadow_textures.clear();
 		if (shader_data->static_shadow) {
-			for (uint32_t index : shader_data->shadow_texture_indices) {
-				const auto &texture = shader_data->texture_uniforms[index];
+			for (uint32_t tex_index : shader_data->shadow_texture_indices) {
+				const auto &texture = shader_data->texture_uniforms[tex_index];
 				const Variant *value = p_parameters.getptr(texture.name);
 				if ((value && value->get_type() != Variant::RID) || (!value && shader_data->default_texture_params.has(texture.name))) {
 					break;

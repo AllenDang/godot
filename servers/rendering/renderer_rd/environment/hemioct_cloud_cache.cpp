@@ -359,7 +359,7 @@ void update(RID env, const Transform3D &camera, const Vector3 &sun, const Color 
 		// world-space coordinates used to reproject the previous frame.
 		const float velocity = weather.wind.w > 0 ? weather.wind[i] : cfg.wind[i];
 		const float shift = MAX(dt, 0.0) * velocity * .001;
-		c.wind[i] = Math::fmod(c.wind[i] + shift, 128.f);
+		c.wind[i] = Math::fmod(float(c.wind[i]) + shift, 128.f);
 		pc.wind[i] = c.wind[i];
 		pc.wind[2 + i] = velocity * .06f;
 		pc.history[2 * i] -= shift;
@@ -436,11 +436,11 @@ void update(RID env, const Transform3D &camera, const Vector3 &sun, const Color 
 					RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 0, c.weather_levels[i]),
 					RD::Uniform(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 1, Vector<RID>({ p.nearest_repeat, src })));
 		}
-		const float controls[4] = { cfg.shape.y, cfg.deck.y, fx.x, fx.z };
+		const float weather_controls[4] = { float(cfg.shape.y), float(cfg.deck.y), float(fx.x), float(fx.z) };
 		auto list = rd->compute_list_begin();
 		rd->compute_list_bind_compute_pipeline(list, p.pipelines[WEATHER]);
 		rd->compute_list_bind_uniform_set(list, output, 0);
-		rd->compute_list_set_push_constant(list, controls, sizeof(controls));
+		rd->compute_list_set_push_constant(list, weather_controls, sizeof(weather_controls));
 		rd->compute_list_dispatch(list, 64, 64, 1);
 		for (uint32_t i = 0; i < WEATHER_LEVELS; ++i) {
 			rd->compute_list_add_barrier(list);

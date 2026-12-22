@@ -426,7 +426,7 @@ bool PhysicalAtmosphereLut::reduce_distant(const PackedFloat32Array &p_medium, c
 		distant_buffer = rd->storage_buffer_create(16);
 	}
 	auto art = RendererEnvironmentStorage::get_singleton()->environment_get_sky_art(p_env);
-	float packed[12] = { art.zenith.x, art.zenith.y, art.zenith.z, 0, art.horizon.x, art.horizon.y, art.horizon.z, art.horizon_power, art.azimuth.x, art.azimuth.y, art.azimuth.z, 0 };
+	float packed[12] = { float(art.zenith.x), float(art.zenith.y), float(art.zenith.z), 0.0f, float(art.horizon.x), float(art.horizon.y), float(art.horizon.z), art.horizon_power, float(art.azimuth.x), float(art.azimuth.y), float(art.azimuth.z), 0.0f };
 	if (memcmp(packed, grade, sizeof(grade)) != 0) {
 		memcpy(grade, packed, sizeof(grade));
 		rd->buffer_update(grading_buffer, 0, sizeof(grade), grade);

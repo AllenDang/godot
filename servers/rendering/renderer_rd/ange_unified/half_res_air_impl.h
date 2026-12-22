@@ -202,17 +202,17 @@ struct HalfResAir {
 		rd->buffer_update(p.params, 0, sizeof(view), &view);
 		const int mvar = CLAMP(march_variant, 0, MarchVariants - 1);
 		const RID march_shader = compute_variant(p.march, p.march_version, mvar, p.march_pipes[mvar]);
-		const RD::Uniform params(RD::UNIFORM_TYPE_UNIFORM_BUFFER, 8, p.params);
-		RID march_set = bind(march_shader, current, samples, params, p.nearest);
+		const RD::Uniform params_uniform(RD::UNIFORM_TYPE_UNIFORM_BUFFER, 8, p.params);
+		RID march_set = bind(march_shader, current, samples, params_uniform, p.nearest);
 		auto reconstruct = [&](const auto &...extra) {
 			return cache->get_cache(p.temporal.version_get_shader(p.temporal_version, 0), 0,
 					RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 0, filtered[front]), sampled(1, p.nearest, current),
 					sampled(2, p.nearest, samples), sampled(3, p.nearest, filtered[front ^ 1]),
-					sampled(4, p.nearest, distances[front ^ 1]), params, extra...);
+					sampled(4, p.nearest, distances[front ^ 1]), params_uniform, extra...);
 		};
 		auto compose = [&](const auto &...extra) {
 			return cache->get_cache(p.composite.version_get_shader(p.composite_version, 0), 0,
-					sampled(0, p.nearest, filtered[front]), sampled(2, p.nearest, depth), params, extra...);
+					sampled(0, p.nearest, filtered[front]), sampled(2, p.nearest, depth), params_uniform, extra...);
 		};
 		RID composite_set, temporal_set;
 		if constexpr (Clouds) {

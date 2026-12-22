@@ -3359,10 +3359,10 @@ RenderAngeUnified::RenderAngeUnified() {
 
 	// Initialize Subpass 1 TileLightingPassShaderRD with lazy per-feature shader groups:
 	{
-		RD *rd = RD::get_singleton();
+		RD *tile_rd = RD::get_singleton();
 		constexpr uint32_t subgroup_ops = RD::SUBGROUP_BASIC_BIT | RD::SUBGROUP_ARITHMETIC_BIT | RD::SUBGROUP_BALLOT_BIT;
-		if ((rd->limit_get(RD::LIMIT_SUBGROUP_IN_SHADERS) & RD::SHADER_STAGE_FRAGMENT_BIT) != 0 &&
-				(rd->limit_get(RD::LIMIT_SUBGROUP_OPERATIONS) & subgroup_ops) == subgroup_ops) {
+		if ((tile_rd->limit_get(RD::LIMIT_SUBGROUP_IN_SHADERS) & RD::SHADER_STAGE_FRAGMENT_BIT) != 0 &&
+				(tile_rd->limit_get(RD::LIMIT_SUBGROUP_OPERATIONS) & subgroup_ops) == subgroup_ops) {
 			defines += "\n#define USE_SUBGROUP_OPS\n";
 		}
 		Vector<ShaderRD::VariantDefine> tile_variants;
