@@ -131,7 +131,7 @@ void main() {
 			}
 		}
 		vec3 emission = unpackUnorm4x8(mat.y).rgb;
-		vec3 radiance = voxel_params.sun_power.w * 16.0 * emission * emission + albedo * max(direct, vec3(0)) / 3.141593;
+		vec3 radiance = voxel_params.sun_power.w * 64.0 * emission * emission + albedo * max(direct, vec3(0)) / 3.141593;
 		if (voxel_params.counts.z != 0u) {
 			direct_radiance.packed_rgb[idx * 6 + face] = encode_surface_radiance(radiance);
 		}

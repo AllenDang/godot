@@ -459,6 +459,7 @@ private:
 			float screen_mesh_lod_threshold = 0.0f;
 			uint64_t static_hash = 0;
 			uint32_t static_count = 0;
+			uint64_t shadow_epoch = 0;
 			bool valid = false;
 		};
 
@@ -1261,8 +1262,9 @@ public:
 	void update_directional_shadow_atlas();
 	RID directional_shadow_ensure_static_depth();
 	void directional_shadow_invalidate_static_cache(uint32_t p_first_slot = 0);
+	const DirectionalShadow::StaticCascadeCache *directional_shadow_static_cache_get(int p_slot) const;
 	bool directional_shadow_static_cache_matches(int p_slot, RID p_light_instance, int p_cascade_index, const Rect2i &p_rect, const Projection &p_projection, const Transform3D &p_transform, float p_zfar, float p_lod_distance_multiplier, float p_screen_mesh_lod_threshold, uint64_t p_static_hash, uint32_t p_static_count) const;
-	void directional_shadow_static_cache_store(int p_slot, RID p_light_instance, int p_cascade_index, const Rect2i &p_rect, const Projection &p_projection, const Transform3D &p_transform, float p_zfar, float p_lod_distance_multiplier, float p_screen_mesh_lod_threshold, uint64_t p_static_hash, uint32_t p_static_count);
+	void directional_shadow_static_cache_store(int p_slot, RID p_light_instance, int p_cascade_index, const Rect2i &p_rect, const Projection &p_projection, const Transform3D &p_transform, float p_zfar, float p_lod_distance_multiplier, float p_screen_mesh_lod_threshold, uint64_t p_static_hash, uint32_t p_static_count, uint64_t p_shadow_epoch = 0);
 
 	_FORCE_INLINE_ uint32_t directional_shadow_atlas_matches_static_mask() const {
 		return directional_shadow.atlas_matches_static_mask;

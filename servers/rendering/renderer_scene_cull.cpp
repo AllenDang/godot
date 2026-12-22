@@ -2655,7 +2655,14 @@ void RendererSceneCull::_light_instance_setup_directional_shadow(int p_shadow_in
 
 		// a pre pass will need to be needed to determine the actual z-near to be used
 
+		// Quantize light-space Z bounds to a coarse grid so camera translation keeps the
+		// ortho depth plane and projection invariant across frames for scrolling shadow caches.
 		z_max = z_vec.dot(center) + radius + pancake_size;
+		{
+			const real_t z_quantum = MAX(radius * 0.5, real_t(4.0));
+			z_max = Math::ceil(z_max / z_quantum) * z_quantum;
+			z_min_cam = Math::floor(z_min_cam / z_quantum) * z_quantum;
+		}
 
 		{
 			Projection ortho_camera;

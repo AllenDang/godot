@@ -57,6 +57,11 @@ void main() {
 		int step_x = 64 - step_y * width;
 		while (y < hi.y) {
 			float y_val = texelFetch(src, ivec2(x, y), 0).a;
+			if (isnan(y_val) || isinf(y_val)) {
+				y_val = 0.0;
+			} else {
+				y_val = clamp(y_val, -24.0, 24.0);
+			}
 			float z = clamp((y_val + 14.0) * (31.0 / 28.0), 0.0, 31.0);
 			int a = int(z);
 			half f = half(z - float(a));

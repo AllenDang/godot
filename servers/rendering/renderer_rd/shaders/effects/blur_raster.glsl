@@ -470,7 +470,10 @@ void main() {
 			for (int ix = 0; ix < nx; ++ix) {
 				float sx = wx_span[ix];
 				vec3 c_f = texelFetch(source_color, ivec2(x0 + ix, y), 0).rgb * scale;
-				float lum = max(dot(c_f, luma_weights), exp2(-24.0));
+				float lum = clamp(dot(c_f, luma_weights), exp2(-24.0), 1e7);
+				if (isnan(lum)) {
+					lum = exp2(-24.0);
+				}
 				if (sx >= 0.99999) {
 					row_luma_prod *= lum;
 					has_full_x = true;
@@ -506,7 +509,11 @@ void main() {
 		}
 	}
 	float inv_cell = 1.0 / (extent.x * extent.y);
-	vec4 raw = vec4(rne_fp16(footprint * inv_cell), log_sum * inv_cell);
+	float avg_log = log_sum * inv_cell;
+	if (isnan(avg_log) || isinf(avg_log)) {
+		avg_log = 0.0;
+	}
+	vec4 raw = vec4(rne_fp16(footprint * inv_cell), avg_log);
 #ifdef METER_MRT
 	analysis_value = raw;
 #elif defined(METER_ONLY)

@@ -142,7 +142,8 @@ void main() {
 		}
 
 		// AABB guard: skip the entire 16-tap RSM loop when probe search disk cannot intersect [0.01, 0.99]^2.
-		float search_uv_rad = clamp(spacing * 0.045 + 0.065, 0.06, 0.34);
+		// RSM covers 128m x 128m (Cascade 0 + Cascade 1 full coverage, 0.5m/texel @ 256x256).
+		float search_uv_rad = clamp(spacing * 0.025 + 0.045, 0.04, 0.34);
 		if (all(greaterThan(probe_rsm_uv, vec2(0.01 - search_uv_rad))) && all(lessThan(probe_rsm_uv, vec2(0.99 + search_uv_rad)))) {
 			float rot_ang = (rot * 0.618034) * 6.2831853;
 			float rc = cos(rot_ang);
@@ -150,7 +151,7 @@ void main() {
 			float sp2 = spacing * spacing;
 			float sp2_045 = sp2 * 0.45;
 			float sp2_085 = sp2 * 0.85;
-			float search_r_m = search_uv_rad * 64.0;
+			float search_r_m = search_uv_rad * 128.0;
 			float ff_scale = (search_r_m * search_r_m) * (1.0 / 16.0);
 			// Hoist orthographic rsm_uv_to_world * 2D rotation and UV step vectors out of the 16-tap loop.
 			vec2 rsm_rx = vec2(rc, rs) * search_uv_rad;
@@ -208,8 +209,9 @@ void main() {
 		}
 	}
 
-	// 2. Gather Local Colored & Lit Screen Surfels in Near Cascade (handles roofed alcoves & local lights without cross-zone wash!):
-	if (params.sky_top_and_prev_valid.w > 0.01 && cascade == 0) {
+	// 2. Gather Local Colored & Lit Screen Surfels (Cascade 0 full 12 taps; Cascade 1/2 6 taps
+	// for distant valley/architecture continuity beyond the 128m RSM footprint without brightness pops):
+	if (params.sky_top_and_prev_valid.w > 0.01) {
 		float lum_mult = params.sky_top_and_prev_valid.w / max(texelFetch(history_exposure, ivec2(0), 0).r, 1e-6);
 		vec4 pclip = params.prev_view_proj * vec4(probe_pos, 1.0);
 		if (pclip.w > 0.15) {
@@ -228,11 +230,15 @@ void main() {
 				vec4 inv_m1 = params.prev_inv_view_proj[1];
 				vec4 inv_m2 = params.prev_inv_view_proj[2];
 				vec4 inv_m3 = params.prev_inv_view_proj[3];
-				vec2 scr_rx = vec2(rc, rs) * 0.34;
-				vec2 scr_ry = vec2(-rs, rc) * 0.34;
+				float uv_span = cascade == 0 ? 0.34 : (cascade == 1 ? 0.22 : 0.14);
+				vec2 scr_rx = vec2(rc, rs) * uv_span;
+				vec2 scr_ry = vec2(-rs, rc) * uv_span;
+				uint tap_count = cascade == 0 ? 12u : 6u;
+				float inv_tap_count = 1.0 / float(tap_count);
+				float scr_occ = 0.0;
 				vec3 screen_bounce = vec3(0.0);
-				for (uint k = 0u; k < 12u; k++) {
-					float ur = sqrt(fract(float(k) * (1.0 / 12.0) + rot_scr));
+				for (uint k = 0u; k < tap_count; k++) {
+					float ur = sqrt(fract(float(k) * inv_tap_count + rot_scr));
 					vec2 bdir = kVdcDir16[k];
 					vec2 suv = clamp(center_uv + (scr_rx * bdir.x + scr_ry * bdir.y) * ur, vec2(0.01), vec2(0.99));
 					float sd = textureLod(prev_scene_depth_tex, suv * params.prev_depth_uv_scale, 0.0).r;
@@ -250,6 +256,11 @@ void main() {
 					vec3 diff = spos - probe_pos;
 					float d2 = dot(diff, diff);
 					if (d2 < max_r2 && d2 > 0.04) {
+						// For outer cascades beyond the 128m RSM footprint, elevated screen geometry
+						// above the probe contributes approximate overhead sky enclosure (valleys/alcoves).
+						if (cascade > 0 && diff.y > spacing * 0.4) {
+							scr_occ += clamp(diff.y * inversesqrt(d2), 0.0, 1.0);
+						}
 						vec3 raw = textureLod(prev_scene_color_tex, suv + params.color_uv_offset, 0.0).rgb * lum_mult;
 						if (any(isnan(raw)) || any(isinf(raw))) {
 							continue;
@@ -261,11 +272,15 @@ void main() {
 						// Pure chrominance color-bleed + high-intensity local-light bounce (zero neutral sky feedback!):
 						vec3 chroma_col = (raw_scol - vec3(min_c * 0.85)) * clamp(rel_sat * 1.45, 0.0, 1.15);
 						vec3 bright_col = max(raw_scol - vec3(1.35), vec3(0.0)) * 0.22;
-						float atten = (0.92 / 12.0) / (1.0 + d2 * inv_2sp2);
+						float atten = (0.92 * inv_tap_count) / (1.0 + d2 * inv_2sp2);
 						vec3 c = (chroma_col + bright_col) * atten;
 						screen_bounce += c;
 						accum_dir += (diff * inversesqrt(d2)) * (dot(c, vec3(0.2126, 0.7152, 0.0722)) * 1.6);
 					}
+				}
+				if (cascade > 0 && scr_occ > 0.0) {
+					float far_sky_vis = clamp(1.0 - scr_occ * (0.55 * inv_tap_count), 0.22, 1.0);
+					sky_visibility = min(sky_visibility, far_sky_vis);
 				}
 				accum_irradiance += min(screen_bounce, vec3(1.25));
 			}

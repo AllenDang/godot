@@ -62,7 +62,28 @@ void WorldVoxelGI::allocate_volume(Volume &r_volume) {
 }
 
 void WorldVoxelGI::initialize(bool p_array_sky) {
+	array_sky = p_array_sky;
 	default_reflections = GLOBAL_GET("rendering/reflections/world_space/enabled");
+	const int requested_rays = GLOBAL_GET("rendering/global_illumination/ange_unified/world_probe_ray_count");
+	default_rays = requested_rays <= 32 ? 32 : 64;
+	// Defer the ~34-48 MiB 3D textures, geometry SSBOs, and compute pipelines
+	// until a view actually requests voxel_visibility or world_reflections.
+	// Keep only 224 bytes of zeroed dummy buffers for safe descriptor binding.
+	RD *rd = RD::get_singleton();
+	Vector<uint8_t> z_geom;
+	z_geom.resize(128);
+	memset(z_geom.ptrw(), 0, z_geom.size());
+	dummy_geometry = rd->storage_buffer_create(z_geom.size(), z_geom);
+	Vector<uint8_t> z_params;
+	z_params.resize(sizeof(VoxelParams));
+	memset(z_params.ptrw(), 0, z_params.size());
+	dummy_params = rd->uniform_buffer_create(sizeof(VoxelParams), z_params);
+}
+
+void WorldVoxelGI::ensure_allocated() {
+	if (gpu_allocated) {
+		return;
+	}
 	RD *rd = RD::get_singleton();
 	allocate_volume(volumes[published]);
 	RD::TextureFormat tf;
@@ -81,8 +102,6 @@ void WorldVoxelGI::initialize(bool p_array_sky) {
 	tf.height = 16;
 	tf.depth = 32 * 6;
 	incident = rd->texture_create(tf, RD::TextureView());
-	const int requested_rays = GLOBAL_GET("rendering/global_illumination/ange_unified/world_probe_ray_count");
-	default_rays = requested_rays <= 32 ? 32 : 64;
 	tf = RD::TextureFormat();
 	tf.width = 128;
 	tf.height = 128;
@@ -98,7 +117,7 @@ void WorldVoxelGI::initialize(bool p_array_sky) {
 	Vector<String> variants = { "" };
 	const Vector<String> ray_variants = { "#define ANGE_WORLD_PROBE_RAYS 32\n", "#define ANGE_WORLD_PROBE_RAYS 64\n" };
 	String boundary_defines;
-	if (p_array_sky) {
+	if (array_sky) {
 		boundary_defines += "#define USE_RADIANCE_OCTMAP_ARRAY\n";
 	}
 #ifdef REAL_T_IS_DOUBLE
@@ -120,6 +139,101 @@ void WorldVoxelGI::initialize(bool p_array_sky) {
 	probe_shader.initialize(ray_variants, rd->has_feature(RD::SUPPORTS_HALF_FLOAT) ? "#define EXPLICIT_FP16\n" : "");
 	probe_version = probe_shader.version_create();
 	set_probe_rays(default_rays);
+	gpu_allocated = true;
+	idle_frames = 0;
+}
+
+void WorldVoxelGI::release_gpu_resources() {
+	if (!gpu_allocated) {
+		return;
+	}
+	invalidate_for(owner);
+	RD *rd = RD::get_singleton();
+	for (Volume &volume : volumes) {
+		volume.clear_set = RID();
+		volume.light_set = RID();
+		volume.trace_set = RID();
+		volume.gather_set = RID();
+		volume.bounce_gather_set = RID();
+		volume.reflect_set = RID();
+		if (volume.geometry.is_valid()) {
+			rd->free_rid(volume.geometry);
+			rd->free_rid(volume.params);
+			rd->free_rid(volume.probes);
+		}
+		volume.geometry = RID();
+		volume.params = RID();
+		volume.probes = RID();
+		volume.bounds = AABB();
+		volume.reflection_atlas = RID();
+		volume.region_layers = 0;
+		volume.geometry_dirty = false;
+	}
+	boundary_uset_cache = BoundaryUsetCache();
+	auto free_rid = [&](RID &r_id) {
+		if (r_id.is_valid()) {
+			rd->free_rid(r_id);
+			r_id = RID();
+		}
+	};
+	free_rid(framebuffer);
+	free_rid(raster_target);
+	free_rid(lights);
+	free_rid(lit_faces);
+	free_rid(bounce_faces);
+	free_rid(direct_radiance);
+	free_rid(incident);
+	free_rid(ray_hits);
+	free_rid(boundary_radiance);
+	free_rid(boundary_pipeline);
+	free_rid(clear_pipeline);
+	free_rid(sampler);
+	free_rid(light_pipeline);
+	free_rid(bounce_pipeline);
+	free_rid(trace_pipeline);
+	free_rid(probe_pipeline);
+	free_rid(cached_gather_pipeline);
+	if (boundary_version.is_valid()) {
+		boundary_shader.version_free(boundary_version);
+		boundary_version = RID();
+	}
+	if (clear_version.is_valid()) {
+		clear_shader.version_free(clear_version);
+		clear_version = RID();
+	}
+	if (bounce_version.is_valid()) {
+		bounce_shader.version_free(bounce_version);
+		bounce_version = RID();
+	}
+	if (light_version.is_valid()) {
+		light_shader.version_free(light_version);
+		light_version = RID();
+	}
+	if (trace_version.is_valid()) {
+		trace_shader.version_free(trace_version);
+		trace_version = RID();
+	}
+	if (probe_version.is_valid()) {
+		probe_shader.version_free(probe_version);
+		probe_version = RID();
+	}
+	active_rays = 0;
+	light_capacity = 0;
+	previous_lights.clear();
+	previous_params = {};
+	published = 0;
+	building = 0;
+	gpu_allocated = false;
+	idle_frames = 0;
+}
+
+void WorldVoxelGI::mark_unused_frame() {
+	if (!gpu_allocated) {
+		return;
+	}
+	if (++idle_frames >= IDLE_RELEASE_FRAMES) {
+		release_gpu_resources();
+	}
 }
 
 void WorldVoxelGI::set_probe_rays(uint32_t p_rays) {
@@ -172,36 +286,21 @@ void WorldVoxelGI::invalidate_for(ObjectID p_owner) {
 }
 
 void WorldVoxelGI::free() {
-	invalidate_for(owner);
+	release_gpu_resources();
 	RD *rd = RD::get_singleton();
-	for (Volume &volume : volumes) {
-		volume.clear_set = RID();
-		volume.light_set = RID();
-		volume.trace_set = RID();
-		volume.gather_set = RID();
-		volume.bounce_gather_set = RID();
-		volume.reflect_set = RID();
-		if (volume.geometry.is_valid()) {
-			rd->free_rid(volume.geometry);
-			rd->free_rid(volume.params);
-			rd->free_rid(volume.probes);
-		}
+	if (dummy_geometry.is_valid()) {
+		rd->free_rid(dummy_geometry);
+		dummy_geometry = RID();
 	}
-	boundary_uset_cache = BoundaryUsetCache();
-	for (RID id : { framebuffer, raster_target, lights, lit_faces, bounce_faces, direct_radiance, incident, ray_hits, boundary_radiance, boundary_pipeline, clear_pipeline, sampler, light_pipeline, bounce_pipeline, trace_pipeline, probe_pipeline, cached_gather_pipeline }) {
-		if (id.is_valid()) {
-			rd->free_rid(id);
-		}
+	if (dummy_params.is_valid()) {
+		rd->free_rid(dummy_params);
+		dummy_params = RID();
 	}
-	boundary_shader.version_free(boundary_version);
-	clear_shader.version_free(clear_version);
-	bounce_shader.version_free(bounce_version);
-	light_shader.version_free(light_version);
-	trace_shader.version_free(trace_version);
-	probe_shader.version_free(probe_version);
 }
 
 AABB WorldVoxelGI::request_region(ObjectID p_owner, RID p_scenario, RID p_environment, uint32_t p_layers, const Vector3 &p_camera, uint64_t p_frame, int p_rays, uint32_t p_refresh_frames, bool p_reflections) {
+	idle_frames = 0;
+	ensure_allocated();
 	if (incremental_pending) {
 		// A canceled render consumed the mask without rasterizing it.
 		RendererUtilities::voxel_all_dirty.store(true, std::memory_order_release);
@@ -481,6 +580,9 @@ void WorldVoxelGI::begin_capture(const RenderDataRD *p_data, const Vector3 &p_su
 }
 
 void WorldVoxelGI::update_boundary(RID p_camera, RID p_sky, RID p_next_sky) {
+	if (!gpu_allocated) {
+		return;
+	}
 	RD *rd = RD::get_singleton();
 	RID set;
 	if (boundary_uset_cache.camera == p_camera && boundary_uset_cache.sky == p_sky && boundary_uset_cache.next_sky == p_next_sky &&
@@ -501,7 +603,7 @@ void WorldVoxelGI::update_boundary(RID p_camera, RID p_sky, RID p_next_sky) {
 }
 
 void WorldVoxelGI::integrate(uint64_t p_frame) {
-	if ((next_group_z < 0 && pending_bounce == 0) || last_step_frame == p_frame) {
+	if (!gpu_allocated || (next_group_z < 0 && pending_bounce == 0) || last_step_frame == p_frame) {
 		return;
 	}
 	last_step_frame = p_frame;
@@ -596,7 +698,7 @@ void WorldVoxelGI::integrate(uint64_t p_frame) {
 	const int first = split_bounces ? pending_bounce : 1;
 	const int last = split_bounces ? pending_bounce : 3;
 	for (int bounce = first; bounce <= last; bounce++) {
-		dispatch(bounce_pipeline, volume.reflect_set, 64, bounce == 1);
+		dispatch(bounce_pipeline, volume.reflect_set, 64, bounce == 1, bounce == 3);
 		dispatch(cached_gather_pipeline.is_valid() ? cached_gather_pipeline : probe_pipeline, gather, 32, false, bounce == 3);
 	}
 	rd->compute_list_end();

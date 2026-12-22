@@ -71,6 +71,11 @@ float ange_sample_directional_pcss(
 
 	// The view specialization removes the blocker search from hard-shadow pipelines.
 	vec2 uv = clamp(pos, tile_min, tile_max);
+	// Far cascades (Cascade 2/3) cover large world texels where multi-tap PCSS/PCF adds
+	// heavy TMU traffic with negligible penumbra gain; downgrade to 1-tap HW 2x2 bilinear compare.
+	if (cascade >= 2u) {
+		return textureLod(sampler2DShadow(shadow_tex, shadow_sampler), vec3(uv, depth), 0.0);
+	}
 	bool hard = !sc_use_directional_soft_shadows() || cone_radius <= 0.0;
 	if (hard && (sc_directional_soft_shadow_samples() == 0u || filter_scale <= 1e-4)) {
 		return textureLod(sampler2DShadow(shadow_tex, shadow_sampler), vec3(uv, depth), 0.0);
@@ -143,6 +148,23 @@ float ange_sample_directional_pcss(
 	float ca = pcss_cs.x;
 	float sa = pcss_cs.y;
 	mat2 rot = mat2(vec2(ca, -sa), vec2(sa, ca));
+
+	// Mid cascade (Cascade 1) skips the 13-tap blocker search + 16-tap Vogel PCSS loop:
+	// low/medium 2-split uses 1-tap HW bilinear compare; high/ultra uses a single 4-tap rotated PCF batch.
+	if (cascade == 1u) {
+		if (sc_at_most_two_shadow_cascades() && sc_directional_soft_shadow_samples() <= 4u) {
+			return textureLod(sampler2DShadow(shadow_tex, shadow_sampler), vec3(uv, depth), 0.0);
+		}
+		vec2 r_uv = px_size * clamp(filter_scale * 0.9, 0.5, 1.5);
+		vec2 o0 = rot[0] * r_uv;
+		vec2 o1 = rot[1] * r_uv;
+		return dot(vec4(
+						   textureLod(sampler2DShadow(shadow_tex, shadow_sampler), vec3(clamp(pos + o0, tile_min, tile_max), depth), 0.0),
+						   textureLod(sampler2DShadow(shadow_tex, shadow_sampler), vec3(clamp(pos - o0, tile_min, tile_max), depth), 0.0),
+						   textureLod(sampler2DShadow(shadow_tex, shadow_sampler), vec3(clamp(pos + o1, tile_min, tile_max), depth), 0.0),
+						   textureLod(sampler2DShadow(shadow_tex, shadow_sampler), vec3(clamp(pos - o1, tile_min, tile_max), depth), 0.0)),
+				vec4(0.25));
+	}
 
 	// uv_scale converts meters to atlas UV, including the cascade tile scale.
 	// Limit the angular search footprint to the existing mobile sampling budget.

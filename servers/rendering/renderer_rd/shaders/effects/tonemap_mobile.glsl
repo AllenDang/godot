@@ -851,10 +851,10 @@ hvec3 composite_sep_trans(vec2 uv, hvec3 base_rgb, bool native_source) {
 	}
 	return clamp(base_rgb * trans_mod + trans_premul, hvec3(0.0), hvec3(65000.0));
 }
-hvec3 extracted(vec3 absolute, vec2 uv) {
+vec3 extracted(vec3 absolute, vec2 uv) {
 	float peak = max(absolute.r, max(absolute.g, absolute.b));
 	if (peak <= 1e-6) {
-		return hvec3(0.0);
+		return vec3(0.0);
 	}
 	float t = params.threshold;
 	float ratio = 1.0;
@@ -862,7 +862,7 @@ hvec3 extracted(vec3 absolute, vec2 uv) {
 		float knee = max(params.knee, 0.0);
 		// Bit-exact early-out skips ~85% of full-res footprint_mean fetches and divisions.
 		if (peak <= t - knee) {
-			return hvec3(0.0);
+			return vec3(0.0);
 		}
 		float soft = clamp(peak - t + knee, 0.0, 2.0 * knee);
 		float soft_contrib = knee > 1e-5 ? (soft * soft) / (4.0 * knee) : 0.0;
@@ -880,15 +880,15 @@ hvec3 extracted(vec3 absolute, vec2 uv) {
 		vec2 width = size * params.src_pixel_size;
 		k = hvec3(textureLod(footprint_mean, SCENE_UV(footprint_uv_fast(uv, size, 1.0 / size, width, 1.0 / width, 0.5 * width)), 0.0).rgb);
 	}
-	return hvec3(min(absolute * ratio, vec3(params.cap))) * k;
+	return min(absolute * ratio, vec3(params.cap)) * vec3(k);
 }
-hvec3 add_lens_effects(hvec3 glow, half optical_scale, vec2 uv, hvec3 dirt_rgb, bool has_dirt) {
+vec3 add_lens_effects(vec3 glow, float optical_scale, vec2 uv, hvec3 dirt_rgb, bool has_dirt) {
 	if (use_lens_effects && has_dirt) {
 		// Chromatic RGB lens dirt replaces ordinary glow-map modulation.
-		return glow + hvec3(textureLod(wide_glow, SCENE_UV(uv), 0.0).rgb) * dirt_rgb * optical_scale;
+		return glow + textureLod(wide_glow, SCENE_UV(uv), 0.0).rgb * vec3(dirt_rgb) * optical_scale;
 	}
 	if (use_glow_map) {
-		glow = mix(glow, hvec3(texture(glow_map, uv).rgb) * glow, half(params.glow_map_strength));
+		glow = mix(glow, texture(glow_map, uv).rgb * glow, params.glow_map_strength);
 	}
 	return glow;
 }
@@ -1021,9 +1021,9 @@ void main() {
 #else
 	vec2 adaptation = texelFetch(u_exposure, ivec3(0), 0).ag;
 #endif
-	exposure *= adaptation.x / adaptation.y;
+	float P = max(adaptation.y, 1e-6);
+	exposure *= adaptation.x / P;
 	global_exposure = exposure;
-	float P = adaptation.y;
 	if (use_local_exposure) {
 		const vec3 scene_luma = (params.optics & 8u) != 0u ? AP1_LUMA : vec3(0.2126, 0.7152, 0.0722);
 		float y = dot(color.rgb, scene_luma) / P;
@@ -1031,7 +1031,7 @@ void main() {
 		float z = (clamp((logY + 14.0) / 28.0, 0.0, 1.0) * 31.0 + 0.5) / 32.0;
 		vec3 uvw = vec3(uv_dist, z);
 		vec2 sums = eye == 0 ? textureLod(grid0, uvw, 0.0).rg : textureLod(grid1, uvw, 0.0).rg;
-		if (y > 0.0 && sums.y > 1e-6) {
+		if (y > 0.0 && sums.y > 1e-6 && !isnan(sums.x) && !isinf(sums.x) && !isnan(sums.y) && !isinf(sums.y)) {
 			float exposed_log_scale = log2(max(exposure * P, exp2(-24.0)));
 			float L = logY + exposed_log_scale;
 			float B = sums.x / sums.y + exposed_log_scale;
@@ -1073,18 +1073,22 @@ void main() {
 			: hvec3(0.0);
 
 	if (use_glow && (!glow_mode_softlight || use_physical_glow)) {
-		float optical_scale = global_exposure * params.glow_intensity;
+		float optical_scale = (use_physical_glow ? exposure : global_exposure) * params.glow_intensity;
 		if (!use_physical_glow) optical_scale /= max(params.exposure, 1e-8);
-		hvec3 glow = optical_bloom(uv_dist);
-		if (use_physical_glow) glow -= half(P) * extracted(unfiltered * (params.luminance_multiplier / P), uv_dist);
-		glow *= half(optical_scale);
-		glow = add_lens_effects(glow, half(params.luminance_multiplier * optical_scale), uv_dist, dirt_rgb, has_dirt);
+		vec3 glow = vec3(optical_bloom(uv_dist));
+		if (use_physical_glow) glow -= P * extracted(unfiltered * (params.luminance_multiplier / P), uv_dist);
+		glow *= optical_scale;
+		glow = add_lens_effects(glow, params.luminance_multiplier * optical_scale, uv_dist, dirt_rgb, has_dirt);
+		if (any(isnan(glow)) || any(isinf(glow))) {
+			glow = vec3(0.0);
+		}
 
-		if (use_physical_glow) color.rgb += vec3(glow);
-		else if (glow_mode_mix) {
-			color.rgb = color.rgb * (1.0 - params.glow_intensity) + vec3(glow);
+		if (use_physical_glow) {
+			color.rgb = max(color.rgb + glow, vec3(0.0));
+		} else if (glow_mode_mix) {
+			color.rgb = color.rgb * (1.0 - params.glow_intensity) + glow;
 		} else {
-			color.rgb = apply_glow(color.rgb, vec3(glow), params.white);
+			color.rgb = apply_glow(color.rgb, glow, params.white);
 		}
 	}
 	if (use_anamorphic && (params.optics & 1024u) != 0u) {
@@ -1132,10 +1136,10 @@ void main() {
 		// at 1.0 and higher. This makes the issue only appear with HDR output that
 		// can exceed a 1.0 output value.
 		float optical_scale = params.glow_intensity * global_exposure / max(params.exposure, 1e-8);
-		hvec3 glow = add_lens_effects(optical_bloom(uv_dist) * half(optical_scale), half(params.luminance_multiplier * optical_scale), uv_dist, dirt_rgb, has_dirt);
+		vec3 glow = add_lens_effects(vec3(optical_bloom(uv_dist)) * optical_scale, params.luminance_multiplier * optical_scale, uv_dist, dirt_rgb, has_dirt);
 		bool unused_srgb = false;
 		bool unused_ap1;
-		vec3 glow_tm = apply_tonemapping(vec3(glow), unused_srgb, unused_ap1);
+		vec3 glow_tm = apply_tonemapping(glow, unused_srgb, unused_ap1);
 		color.rgb = apply_glow(color.rgb, glow_tm, params.white);
 	}
 #endif

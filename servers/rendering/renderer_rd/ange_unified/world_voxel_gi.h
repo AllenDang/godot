@@ -127,15 +127,25 @@ class WorldVoxelGI {
 	uint64_t building_gi_epoch = 0;
 	uint64_t published_gi_epoch = 0;
 	bool valid = false;
+	bool array_sky = false;
+	bool gpu_allocated = false;
+	uint32_t idle_frames = 0;
+	static constexpr uint32_t IDLE_RELEASE_FRAMES = 120;
+	RID dummy_geometry;
+	RID dummy_params;
 	bool default_reflections = false;
 	uint32_t default_rays = 32;
 	uint32_t active_rays = 0;
 	int ray_variant = 0;
+	void ensure_allocated();
 	void set_probe_rays(uint32_t p_rays);
 	bool reflections_enabled = false;
 
 public:
 	void initialize(bool p_array_sky);
+	void release_gpu_resources();
+	void mark_unused_frame();
+	bool is_allocated() const { return gpu_allocated; }
 	bool wants_reflections(int p_requested) const { return p_requested < 0 ? default_reflections : p_requested != 0; }
 	void invalidate_for(ObjectID p_owner);
 	void update_boundary(RID p_camera, RID p_sky, RID p_next_sky);
@@ -147,8 +157,14 @@ public:
 	const AABB &get_dirty_aabb() const { return dirty_aabb; }
 	void integrate(uint64_t p_frame);
 	RID get_framebuffer() const { return framebuffer; }
-	RID get_geometry(bool p_capture = false) const { return volumes[p_capture ? building : published].geometry; }
-	RID get_params(bool p_capture = false) const { return volumes[p_capture ? building : published].params; }
+	RID get_geometry(bool p_capture = false) const {
+		const RID g = volumes[p_capture ? building : published].geometry;
+		return g.is_valid() ? g : dummy_geometry;
+	}
+	RID get_params(bool p_capture = false) const {
+		const RID p = volumes[p_capture ? building : published].params;
+		return p.is_valid() ? p : dummy_params;
+	}
 	RID get_probes() const { return volumes[published].probes; }
 	const AABB &get_bounds(bool p_capture = false) const { return volumes[p_capture ? building : published].bounds; }
 	bool matches_reflection(RID p_atlas, RID p_environment) const { return p_atlas.is_valid() && volumes[published].reflection_atlas == p_atlas && environment == p_environment; }
