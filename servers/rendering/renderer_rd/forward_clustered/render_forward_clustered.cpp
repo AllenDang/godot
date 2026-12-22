@@ -6461,7 +6461,7 @@ Error RenderForwardClustered::_plan_native_material_recipe(RID selected_material
 	if (error != OK) {
 		return error;
 	}
-	auto fail = [&](Error error) { const Error returned = plan.release(); return returned == OK ? error : returned; };
+	auto fail = [&](Error p_err) { const Error returned = plan.release(); return returned == OK ? p_err : returned; };
 	MaterialStorage::MaterialData *original = nullptr;
 	error = plan._material_data(original);
 	if (error != OK) {

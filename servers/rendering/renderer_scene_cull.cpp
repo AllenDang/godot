@@ -32,6 +32,7 @@
 
 #include "core/config/engine.h"
 #include "core/config/project_settings.h"
+#include "core/io/native_drain_diagnostic.h"
 #include "core/math/geometry_3d.h"
 #include "core/object/callable_mp.h"
 #include "core/object/worker_thread_pool.h"
@@ -3259,11 +3260,14 @@ bool RendererSceneCull::_light_instance_update_shadow(Instance *p_instance, cons
 	return animated_material_found;
 }
 
+#ifndef _3D_DISABLED
 static bool _is_frame_start_camera_disabled_by_env() {
-	const char *env = std::getenv("ANGE_DISABLE_FRAME_START_CAMERA");
+	const NativeDrainDiagnostic::EnvironmentValue env_val("ANGE_DISABLE_FRAME_START_CAMERA");
+	const char *env = env_val.get();
 	return env != nullptr && env[0] != '\0' && std::strcmp(env, "0") != 0 &&
 			std::strcmp(env, "false") != 0 && std::strcmp(env, "FALSE") != 0;
 }
+#endif
 
 bool RendererSceneCull::build_viewport_camera_data(const Ref<RenderSceneBuffers> &p_render_buffers, RID p_camera, Size2 p_viewport_size, uint32_t p_jitter_phase_count, RendererSceneRender::CameraData &r_camera_data, uint64_t p_frame_number) const {
 #ifndef _3D_DISABLED

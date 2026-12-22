@@ -169,12 +169,12 @@ Error Registry::scene_height_stage_target(GDExtensionQualificationBridgeRefV1 re
 	return OK;
 }
 
-Error Registry::scene_height_capture_source(RID instance, RendererSceneRenderRD &renderer, const PagedArray<RenderGeometryInstance *> &geometry) {
+Error Registry::scene_height_capture_source(RID p_instance, RendererSceneRenderRD &renderer, const PagedArray<RenderGeometryInstance *> &geometry) {
 	using Storage = RendererRD::ParticlesStorage;
 	using Frame = Storage::HeightFrame;
 	Lock lock(*this);
 	auto *storage = Storage::get_singleton();
-	auto *pci = storage->particles_collision_instance_owner.get_or_null(instance);
+	auto *pci = storage->particles_collision_instance_owner.get_or_null(p_instance);
 	if (!pci || pci->staged_height_resources.is_null() || pci->pending_frame.is_valid()) {
 		return ERR_INVALID_DATA;
 	}
@@ -205,7 +205,7 @@ Error Registry::scene_height_capture_source(RID instance, RendererSceneRenderRD 
 		const auto &old = depth.native_frame;
 		const auto &range = old->native_range;
 		if (pci->current_frame != old || old->get_reference_count() != 2 || old->state != Frame::State::Current ||
-				old->resources != depth.native_owner || old->snapshot.instance != instance || old->snapshot.source_generation != pci->scene_source_key ||
+				old->resources != depth.native_owner || old->snapshot.instance != p_instance || old->snapshot.source_generation != pci->scene_source_key ||
 				old->snapshot.width != depth.native_owner->width || old->snapshot.height != depth.native_owner->height || range.is_null() || !range->native_complete ||
 				range->active_readers || range->owner_requested_return || range->observers_returned || range->uncaptured_prefix ||
 				range->append_error != OK || range->mapping_error != OK || range->issue_error != OK || range->retention_error != OK ||
@@ -220,7 +220,7 @@ Error Registry::scene_height_capture_source(RID instance, RendererSceneRenderRD 
 	if (!serials.take(original_k_frame_serial)) {
 		return ERR_PARAMETER_RANGE_ERROR;
 	}
-	error = Frame::create_candidate(*storage, instance, 0, depth.native_owner, pci->staged_height_native_capacity, pci->staged_height_transfer_capacity, depth.origin.allocation_generation, original_k_frame_serial, candidate);
+	error = Frame::create_candidate(*storage, p_instance, 0, depth.native_owner, pci->staged_height_native_capacity, pci->staged_height_transfer_capacity, depth.origin.allocation_generation, original_k_frame_serial, candidate);
 	if (error != OK) {
 		return error;
 	}
@@ -235,7 +235,7 @@ Error Registry::scene_height_capture_source(RID instance, RendererSceneRenderRD 
 	unlock_mutex_for_call();
 	// The existing storage wrapper installs and clears its modifying-begin
 	// hook around this exact pending candidate; no sink fields escape it.
-	storage->particles_collision_capture_scene_candidate(renderer, instance, geometry);
+	storage->particles_collision_capture_scene_candidate(renderer, p_instance, geometry);
 	error = candidate->capture_error;
 	relock_mutex_after_call();
 	if (old.is_valid() && old->state == Frame::State::Invalidated && old->native_range.is_valid()) {
@@ -244,7 +244,7 @@ Error Registry::scene_height_capture_source(RID instance, RendererSceneRenderRD 
 		old->native_range->owner_requested_return = true;
 	}
 	depth.native_operation = false;
-	pci = storage->particles_collision_instance_owner.get_or_null(instance);
+	pci = storage->particles_collision_instance_owner.get_or_null(p_instance);
 	if (pci && pci->pending_frame == candidate) {
 		pci->pending_frame.unref();
 	}

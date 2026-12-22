@@ -1192,7 +1192,14 @@ void RegistryMutexOwnership::enter(Registry *p_owner) {
 	owner = p_owner;
 	previous = current;
 	held = true;
+#if defined(__GNUC__) && !defined(__clang__) && (__GNUC__ >= 12)
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wdangling-pointer"
+#endif
 	current = this;
+#if defined(__GNUC__) && !defined(__clang__) && (__GNUC__ >= 12)
+#pragma GCC diagnostic pop
+#endif
 }
 
 void RegistryMutexOwnership::leave() {

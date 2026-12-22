@@ -681,14 +681,12 @@ Error Registry::production_dispatch_closure_locked(const ProductionRequest &requ
 					for (const auto &uniform : shader->uniform_sets[1]) {
 						if (uniform.binding == stats_binding_idx) {
 							if (uniform.type != RenderingDevice::UNIFORM_TYPE_STORAGE_BUFFER ||
-									uniform.length < 0 ||
 									(uniform.length > 0 && uint32_t(uniform.length) != RECORD_RING_STATS_BYTES)) {
 								return ERR_INVALID_DATA;
 							}
 							++stats_matches;
 						} else if (uniform.binding == payload_binding_idx) {
 							if (uniform.type != RenderingDevice::UNIFORM_TYPE_STORAGE_BUFFER ||
-									uniform.length < 0 ||
 									(uniform.length > 0 && uint32_t(uniform.length) != uint32_t(payload_binding.bytes))) {
 								return ERR_INVALID_DATA;
 							}
@@ -1853,7 +1851,9 @@ CheckedRecordAppend Registry::production_record_effect_locked(ProductionRequest 
 				}
 				if (uint64_t(table_cap) >= target_cap) {
 					val_cache.rid_to_slot.resize(table_cap);
-					std::memset(val_cache.rid_to_slot.ptr(), 0, sizeof(RenderingDevice::ProductionResourceValidationCache::SlotEntry) * table_cap);
+					for (uint32_t i = 0; i < table_cap; ++i) {
+						val_cache.rid_to_slot[i] = RenderingDevice::ProductionResourceValidationCache::SlotEntry{};
+					}
 					val_cache.rid_mask = table_cap - 1u;
 					auto insert_rid = [&](uint64_t rid_id, uint32_t slot_index, bool match_primary) -> uint32_t {
 						if (!rid_id) {

@@ -829,14 +829,14 @@ Error Registry::production_record_receive_locked(ProductionRequest &request, Ren
 			} else if (attachment.scene_registration) {
 				AuxPreAppendScope aux_scope(device, allow_aux_pre_append);
 				frame.scene_occurrence = attachment.scene_occurrence;
-				GDExtensionNativeScenePhaseV1 phase{};
-				phase.abi = { 1, sizeof(phase), 0 };
-				phase.device_capability = attachment.scene_config.device_capability;
-				phase.phase_token = scene_phase_opaque(instance, attachment.scene_registration, frame.scene_occurrence, frame.serial);
-				phase.physical_context = scene_phase_opaque(instance, frame.serial, serial, control);
-				phase.occurrence = frame.scene_occurrence;
-				phase.expiry_serial = frame.serial;
-				error = scene_phase_call_relay(attachment.scene_relay, phase, { instance, serial }, operation);
+				GDExtensionNativeScenePhaseV1 scene_phase{};
+				scene_phase.abi = { 1, sizeof(scene_phase), 0 };
+				scene_phase.device_capability = attachment.scene_config.device_capability;
+				scene_phase.phase_token = scene_phase_opaque(instance, attachment.scene_registration, frame.scene_occurrence, frame.serial);
+				scene_phase.physical_context = scene_phase_opaque(instance, frame.serial, serial, control);
+				scene_phase.occurrence = frame.scene_occurrence;
+				scene_phase.expiry_serial = frame.serial;
+				error = scene_phase_call_relay(attachment.scene_relay, scene_phase, { instance, serial }, operation);
 			} else {
 				AuxPreAppendScope aux_scope(device, allow_aux_pre_append);
 				receiver(userdata, { instance, frame.serial }, { instance, serial }, &operation);
@@ -2907,7 +2907,9 @@ GDExtensionDeviceSessionResultV1 Registry::production_append_phase_separated_v1(
 					uint32_t *canon_out = val_cache.canonical_slots.ptr();
 					val_cache.rid_to_slot.resize(table_cap);
 					auto *table_ptr = val_cache.rid_to_slot.ptr();
-					std::memset(table_ptr, 0, sizeof(RenderingDevice::ProductionResourceValidationCache::SlotEntry) * table_cap);
+					for (uint32_t i = 0; i < table_cap; ++i) {
+						table_ptr[i] = RenderingDevice::ProductionResourceValidationCache::SlotEntry{};
+					}
 					const uint32_t mask = table_cap - 1u;
 					val_cache.rid_mask = mask;
 					const uint32_t max_entries = (table_cap * 3u) / 4u;

@@ -2028,8 +2028,10 @@ typedef struct {
 	uint64_t error_size;
 } GDExtensionCompileComputeGlslOutputV1;
 
+#if UINTPTR_MAX == UINT64_MAX
 static_assert(sizeof(GDExtensionCompileComputeGlslInputV1) == 64);
 static_assert(sizeof(GDExtensionCompileComputeGlslOutputV1) == 64);
+#endif
 
 static constexpr uint32_t kCompileComputeStageNoneV1 = 0u;
 static constexpr uint32_t kCompileComputeStageValidationV1 = 1u;

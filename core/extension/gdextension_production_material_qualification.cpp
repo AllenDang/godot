@@ -840,8 +840,8 @@ Error Registry::production_material_qualification_observe_locked(ProductionReque
 							observed.material_generation = shader_obs.material_generation;
 							observed.shader_version_rid = shader_obs.shader_version.get_id();
 							observed.compiler_known = GDEXTENSION_MATERIAL_QUALIFICATION_NEEDS_INVERSE_V1 | GDEXTENSION_MATERIAL_QUALIFICATION_ZERO_DISPLACEMENT_V1;
-							observed.compiler_values = (shader_obs.needs_inverse ? GDEXTENSION_MATERIAL_QUALIFICATION_NEEDS_INVERSE_V1 : 0u) |
-									(shader_obs.zero_displacement ? GDEXTENSION_MATERIAL_QUALIFICATION_ZERO_DISPLACEMENT_V1 : 0u);
+							observed.compiler_values = (shader_obs.needs_inverse ? uint32_t(GDEXTENSION_MATERIAL_QUALIFICATION_NEEDS_INVERSE_V1) : 0u) |
+									(shader_obs.zero_displacement ? uint32_t(GDEXTENSION_MATERIAL_QUALIFICATION_ZERO_DISPLACEMENT_V1) : 0u);
 							if (shader_obs.material_recipe_rejections != UINT32_MAX) {
 								observed.source_gate_known = GDEXTENSION_MATERIAL_QUALIFICATION_SOURCE_GATE_KNOWN_MASK_V1;
 								observed.source_gate_rejections = shader_obs.material_recipe_rejections & GDEXTENSION_MATERIAL_QUALIFICATION_SOURCE_GATE_KNOWN_MASK_V1;

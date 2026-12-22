@@ -33,6 +33,7 @@
 
 #include "core/config/project_settings.h"
 #include "core/extension/gdextension_library_loader.h"
+#include "core/io/native_drain_diagnostic.h"
 #include "core/object/callable_mp.h"
 #include "core/object/class_db.h"
 #include "core/object/method_bind.h"
@@ -54,7 +55,8 @@ extern GDExtensionInterfaceFunctionPtr gdextension_get_guarded_proc_address(cons
 namespace {
 void core044_log_wrapper_busy(const char *branch, GDExtensionDeviceExit::CloseRoute route,
 		bool opening, bool closing, Error close_error, int initialized_level) {
-	const char *trace = std::getenv("ANGE_CORE044_TRACE_BUSY");
+	const NativeDrainDiagnostic::EnvironmentValue trace_val("ANGE_CORE044_TRACE_BUSY");
+	const char *trace = trace_val.get();
 	if (!trace || std::strcmp(trace, "1") != 0) {
 		return;
 	}

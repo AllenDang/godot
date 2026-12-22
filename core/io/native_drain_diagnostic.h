@@ -42,9 +42,6 @@
 
 // Temporary, opt-in observation only. Never participates in ownership or budgets.
 namespace NativeDrainDiagnostic {
-#ifdef TESTS_ENABLED
-inline SafeNumeric<uint32_t> lines_reserved{ 0 };
-inline SafeNumeric<uint64_t> next_pair{ 1 };
 // MSVC owns the secure CRT copy; other platforms retain getenv's borrowed value.
 class EnvironmentValue {
 	const char *value = nullptr;
@@ -72,6 +69,9 @@ public:
 	EnvironmentValue &operator=(const EnvironmentValue &) = delete;
 	const char *get() const { return value; }
 };
+#ifdef TESTS_ENABLED
+inline SafeNumeric<uint32_t> lines_reserved{ 0 };
+inline SafeNumeric<uint64_t> next_pair{ 1 };
 inline bool enabled() {
 	static const bool value = []() {
 		const EnvironmentValue setting_value("ANGE_NATIVE_DRAIN_DIAGNOSTIC");

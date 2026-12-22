@@ -13262,7 +13262,7 @@ void RenderingDevice::_native_height_seal_frame(uint32_t p_frame) {
 			if (draw_graph.record_mapping_state(member.handle) != RDG::RecordMappingState::Recorded ||
 					!draw_graph.resolve_record_command_buffer_slot(member.handle, member.slot) ||
 					!draw_graph.resolve_record_command_buffer(member.handle, member.command_buffer) || !member.command_buffer) {
-				member.state = NativeHeightRange::MemberState::MappingFailed;
+				member.state = NativeHeightRange::MemberState::MapFailed;
 				range->mapping_failed = true;
 				range->mapping_error = ERR_INVALID_DATA;
 				range->uncaptured_prefix = true;

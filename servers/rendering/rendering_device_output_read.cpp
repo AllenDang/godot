@@ -644,8 +644,8 @@ Error RenderingDevice::_production_output_read_record(RendererRD::ExternalPacket
 		return captured != OK ? captured : native.error;
 	};
 	NativeTransferDependency transfer_buffer[Owner::ReadCell::TRANSFER_CAPACITY];
-	auto bind_geometry = [&](bool indices) {
-		const BindAppendResult native = indices
+	auto bind_geometry = [&](bool p_indices) {
+		const BindAppendResult native = p_indices
 				? _draw_list_bind_index_array_recorded(list, binding.index_array, transfer_buffer, Owner::ReadCell::TRANSFER_CAPACITY, true)
 				: _draw_list_bind_vertex_array_recorded(list, binding.vertex_array, transfer_buffer, Owner::ReadCell::TRANSFER_CAPACITY, true);
 		const Error enrolled = transfers(transfer_buffer, native.transfer_count);
@@ -754,8 +754,8 @@ Error RenderingDevice::_production_output_empty_read_record(RendererRD::External
 		return ERR_UNAUTHORIZED;
 	}
 	auto &slot = owner.slots[read.slot];
-	const uint32_t pass = read.empty_color_pass == uint32_t(RendererRD::ExternalPacketPass::OPAQUE) ? Config::PASS_OPAQUE : read.empty_color_pass == uint32_t(RendererRD::ExternalPacketPass::TRANSPARENT) ? Config::PASS_TRANSPARENT
-																																																		   : 0;
+	const uint32_t pass = read.empty_color_pass == uint32_t(RendererRD::ExternalPacketPass::OPAQUE) ? uint32_t(Config::PASS_OPAQUE) : read.empty_color_pass == uint32_t(RendererRD::ExternalPacketPass::TRANSPARENT) ? uint32_t(Config::PASS_TRANSPARENT)
+																																																					 : 0u;
 	if ((!Config::is_instance_profile(owner.config.profile) && owner.config.profile != Config::INDEXED_144) || owner.config.capacity != 0 || !slot.original_registry || !slot.storage ||
 			!slot.guard_resources_ready || slot.publication_closed || slot.pass_uses_closed || read.surface >= slot.surface_count ||
 			(slot.state != Owner::LeaseState::SEALED_RECORDED && slot.state != Owner::LeaseState::ADOPTED) ||

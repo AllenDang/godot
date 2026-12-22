@@ -36,6 +36,7 @@
 #include "core/extension/gdextension_production_request.h"
 #include "core/io/json.h"
 #include "core/io/marshalls.h"
+#include "core/io/native_drain_diagnostic.h"
 #include "core/os/os.h"
 #include "core/variant/array.h"
 
@@ -809,7 +810,14 @@ Error write_unload_capsule_stream_atomic(const String &p_out_path, const Vector<
 	}
 	return OK;
 #else
-	std::FILE *fp = std::fopen(tmp_utf8.get_data(), "wb");
+	std::FILE *fp = nullptr;
+#ifdef _MSC_VER
+	if (fopen_s(&fp, tmp_utf8.get_data(), "wb") != 0) {
+		fp = nullptr;
+	}
+#else
+	fp = std::fopen(tmp_utf8.get_data(), "wb");
+#endif
 	if (!fp) {
 		return ERR_CANT_OPEN;
 	}
@@ -841,7 +849,8 @@ static String _read_unload_audit_env_var(const char *p_primary, const char *p_fa
 				return val;
 			}
 		}
-		const char *raw = std::getenv(name);
+		const NativeDrainDiagnostic::EnvironmentValue raw_val(name);
+		const char *raw = raw_val.get();
 		if (raw) {
 			const String val = String::utf8(raw).strip_edges();
 			if (!val.is_empty()) {

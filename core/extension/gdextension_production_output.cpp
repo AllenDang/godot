@@ -32,6 +32,7 @@
 #include "core/extension/gdextension_output_history_guard_uses.h"
 #include "core/extension/gdextension_production_output_ribbon.h"
 #include "core/extension/gdextension_production_request.h"
+#include "core/io/native_drain_diagnostic.h"
 #include "core/os/os.h"
 #include "servers/rendering/native_output_cull.h"
 #include "servers/rendering/renderer_rd/effects/particles_external_guard.h"
@@ -57,7 +58,8 @@
 namespace GDExtensionDeviceExit {
 namespace {
 bool output_history_invalid_trace_once() {
-	const char *enabled = std::getenv("ANGE_TRACE_OUTPUT_HISTORY_INVALID");
+	const NativeDrainDiagnostic::EnvironmentValue enabled_val("ANGE_TRACE_OUTPUT_HISTORY_INVALID");
+	const char *enabled = enabled_val.get();
 	if (!enabled || enabled[0] != '1') {
 		return false;
 	}
@@ -976,15 +978,15 @@ bool Registry::production_output_predecessor_matches_locked(const ProductionRequ
 			return false;
 		}
 		for (uint32_t r : { uint32_t(RendererRD::ExternalOutputStorage::CURRENT_RECORDS), uint32_t(RendererRD::ExternalOutputStorage::PREVIOUS_RECORDS) }) {
-			const auto &records = slot.storage->resources[r];
-			if (records.bytes || records.rid.is_valid() || records.witness.cell.is_valid()) {
+			const auto &rec = slot.storage->resources[r];
+			if (rec.bytes || rec.rid.is_valid() || rec.witness.cell.is_valid()) {
 				return false;
 			}
 		}
 		if (owner.config.profile == RendererRD::ExternalOutputConfig::INDEXED_144) {
 			for (uint32_t r : { uint32_t(RendererRD::ExternalOutputStorage::INDEXED_VERTEX_HISTORY_VALIDITY), uint32_t(RendererRD::ExternalOutputStorage::INDEXED_STAGING) }) {
-				const auto &records = slot.storage->resources[r];
-				if (records.bytes || records.rid.is_valid() || records.witness.cell.is_valid()) {
+				const auto &rec = slot.storage->resources[r];
+				if (rec.bytes || rec.rid.is_valid() || rec.witness.cell.is_valid()) {
 					return false;
 				}
 			}
@@ -1144,8 +1146,8 @@ Error Registry::production_output_predecessor_accept_locked(ProductionRequest &r
 			return ERR_INVALID_DATA;
 		}
 		for (uint32_t r : { uint32_t(RendererRD::ExternalOutputStorage::CURRENT_RECORDS), uint32_t(RendererRD::ExternalOutputStorage::PREVIOUS_RECORDS) }) {
-			const auto &records = old_slot.storage->resources[r];
-			if (records.bytes || records.rid.is_valid() || records.witness.cell.is_valid()) {
+			const auto &rec = old_slot.storage->resources[r];
+			if (rec.bytes || rec.rid.is_valid() || rec.witness.cell.is_valid()) {
 				if (output_history_invalid_trace_once()) {
 					std::fprintf(stderr, "[OUTPUT-HISTORY-INVALID] site=accept.data.6 request=%llu action=%llu resource=%u use=%u\n", (unsigned long long)request.serial, (unsigned long long)action_index, resource_index, use_index);
 				}
@@ -1154,8 +1156,8 @@ Error Registry::production_output_predecessor_accept_locked(ProductionRequest &r
 		}
 		if (source.owner->config.profile == RendererRD::ExternalOutputConfig::INDEXED_144) {
 			for (uint32_t r : { uint32_t(RendererRD::ExternalOutputStorage::INDEXED_VERTEX_HISTORY_VALIDITY), uint32_t(RendererRD::ExternalOutputStorage::INDEXED_STAGING) }) {
-				const auto &records = old_slot.storage->resources[r];
-				if (records.bytes || records.rid.is_valid() || records.witness.cell.is_valid()) {
+				const auto &rec = old_slot.storage->resources[r];
+				if (rec.bytes || rec.rid.is_valid() || rec.witness.cell.is_valid()) {
 					if (output_history_invalid_trace_once()) {
 						std::fprintf(stderr, "[OUTPUT-HISTORY-INVALID] site=accept.data.7 request=%llu action=%llu resource=%u use=%u\n", (unsigned long long)request.serial, (unsigned long long)action_index, resource_index, use_index);
 					}
@@ -1855,12 +1857,12 @@ Error Registry::production_output_demand_publish(ProductionPhysicalContextRef co
 		if (error != OK) {
 			return error;
 		}
-	} else if (owner.config.profile == RendererRD::ExternalOutputConfig::PARTICLE_DECAL_128) {
-		if (owner.config.capacity > RendererRD::ParticlesDecalBridgeRD::MAX_PARTICLE_DECALS || owner.generation_material_count != 0) {
-			return ERR_INVALID_PARAMETER;
-		}
 	} else {
-		if (owner.config.capacity > RendererRD::ParticlesMeshLightSortRD::MAX_PARTICLE_LIGHTS || owner.generation_material_count != 0) {
+		uint32_t max_aux = RendererRD::ParticlesMeshLightSortRD::MAX_PARTICLE_LIGHTS;
+		if (owner.config.profile == RendererRD::ExternalOutputConfig::PARTICLE_DECAL_128) {
+			max_aux = RendererRD::ParticlesDecalBridgeRD::MAX_PARTICLE_DECALS;
+		}
+		if (owner.config.capacity > max_aux || owner.generation_material_count != 0) {
 			return ERR_INVALID_PARAMETER;
 		}
 	}
@@ -6246,22 +6248,22 @@ Error Registry::production_output_read_begin_locked(RendererRD::ExternalOutputOw
 			return ERR_UNAUTHORIZED;
 		}
 		for (uint32_t role : { uint32_t(RendererRD::ExternalOutputStorage::CURRENT_RECORDS), uint32_t(RendererRD::ExternalOutputStorage::PREVIOUS_RECORDS), uint32_t(RendererRD::ExternalOutputStorage::INSTANCE_AUX_PARAMS) }) {
-			const auto &records = slot.storage->resources[role];
-			if (records.bytes || records.rid.is_valid() || records.witness.cell.is_valid()) {
+			const auto &rec = slot.storage->resources[role];
+			if (rec.bytes || rec.rid.is_valid() || rec.witness.cell.is_valid()) {
 				return ERR_UNAUTHORIZED;
 			}
 		}
 		if (owner.config.profile == RendererRD::ExternalOutputConfig::INDEXED_144) {
 			for (uint32_t role : { uint32_t(RendererRD::ExternalOutputStorage::INDEXED_VERTEX_HISTORY_VALIDITY), uint32_t(RendererRD::ExternalOutputStorage::INDEXED_STAGING) }) {
-				const auto &records = slot.storage->resources[role];
-				if (records.bytes || records.rid.is_valid() || records.witness.cell.is_valid()) {
+				const auto &rec = slot.storage->resources[role];
+				if (rec.bytes || rec.rid.is_valid() || rec.witness.cell.is_valid()) {
 					return ERR_UNAUTHORIZED;
 				}
 			}
 		}
 		const auto &material = owner.generation_materials[read.surface];
-		const uint32_t mask = read.empty_color_pass == uint32_t(RendererRD::ExternalPacketPass::OPAQUE) ? RendererRD::ExternalOutputConfig::PASS_OPAQUE : read.empty_color_pass == uint32_t(RendererRD::ExternalPacketPass::TRANSPARENT) ? RendererRD::ExternalOutputConfig::PASS_TRANSPARENT
-																																																										 : 0;
+		const uint32_t mask = read.empty_color_pass == uint32_t(RendererRD::ExternalPacketPass::OPAQUE) ? uint32_t(RendererRD::ExternalOutputConfig::PASS_OPAQUE) : read.empty_color_pass == uint32_t(RendererRD::ExternalPacketPass::TRANSPARENT) ? uint32_t(RendererRD::ExternalOutputConfig::PASS_TRANSPARENT)
+																																																												   : 0u;
 		if (!mask || !(slot.request.pass_mask & mask) || !(owner.config.pass_mask & mask) ||
 				(material.material.is_null() || !material.generation)) {
 			return ERR_UNAUTHORIZED;

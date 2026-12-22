@@ -4769,11 +4769,13 @@ GDExtensionDeviceSessionResultV1 Registry::production_release_v2(GDExtensionProd
 			if (!request->cancelled || !Lock::owns(*this)) {
 				return;
 			}
-			const char *enabled = std::getenv("ANGE_TRACE_OUTPUT_RELEASE_BUSY");
+			const NativeDrainDiagnostic::EnvironmentValue enabled_val("ANGE_TRACE_OUTPUT_RELEASE_BUSY");
+			const char *enabled = enabled_val.get();
 			if (!enabled || enabled[0] != '1') {
 				return;
 			}
-			if (const char *target = std::getenv("ANGE_TRACE_OUTPUT_RELEASE_NONCE")) {
+			const NativeDrainDiagnostic::EnvironmentValue target_val("ANGE_TRACE_OUTPUT_RELEASE_NONCE");
+			if (const char *target = target_val.get()) {
 				if (target[0] < '0' || target[0] > '9') {
 					return;
 				}
@@ -5753,11 +5755,13 @@ GDExtensionDeviceSessionResultV1 Registry::production_release_locked(ProductionR
 		if (!r->cancelled || !Lock::owns(*this)) {
 			return;
 		}
-		const char *enabled = std::getenv("ANGE_TRACE_OUTPUT_RELEASE_BUSY");
+		const NativeDrainDiagnostic::EnvironmentValue enabled_val("ANGE_TRACE_OUTPUT_RELEASE_BUSY");
+		const char *enabled = enabled_val.get();
 		if (!enabled || enabled[0] != '1') {
 			return;
 		}
-		if (const char *target = std::getenv("ANGE_TRACE_OUTPUT_RELEASE_NONCE")) {
+		const NativeDrainDiagnostic::EnvironmentValue target_val("ANGE_TRACE_OUTPUT_RELEASE_NONCE");
+		if (const char *target = target_val.get()) {
 			if (target[0] < '0' || target[0] > '9') {
 				return;
 			}
@@ -6544,14 +6548,18 @@ GDExtensionDeviceSessionResultV1 Registry::production_release_locked(ProductionR
 				r->graphs[i].reset_fast();
 			}
 			if (low_end < touched_graphs) {
-				std::memset(&r->graphs[low_end], 0, sizeof(ProductionGraphCell) * (touched_graphs - low_end));
+				for (uint32_t i = low_end; i < touched_graphs; ++i) {
+					r->graphs[i] = ProductionGraphCell{};
+				}
 			}
 		}
 	} else {
 		reset_prefix(r->graphs, r->graph_count, r->capacity.graph_memberships);
 	}
 	if (r->native_count) {
-		std::memset(r->natives, 0, sizeof(ProductionNativeCell) * r->native_count);
+		for (uint32_t i = 0; i < r->native_count; ++i) {
+			r->natives[i] = ProductionNativeCell{};
+		}
 	}
 	{
 		const uint32_t ret_end = MIN(r->resource_count, r->capacity.return_cells);

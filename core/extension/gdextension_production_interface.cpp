@@ -877,19 +877,24 @@ void register_production_interfaces() {
 	static_assert(sizeof(AngeProductionSetCreateItemV1) == 24);
 	static_assert(alignof(AngeProductionSetCreateItemV1) == 4);
 	static_assert(std::is_standard_layout_v<AngeProductionUploadItemV1> && std::is_trivially_copyable_v<AngeProductionUploadItemV1>);
+#if UINTPTR_MAX == UINT64_MAX
 	static_assert(sizeof(AngeProductionUploadItemV1) == 80);
 	static_assert(alignof(AngeProductionUploadItemV1) == 8);
 	static_assert(offsetof(AngeProductionUploadItemV1, payload) == 64);
 	static_assert(offsetof(AngeProductionUploadItemV1, payload_bytes) == 72);
+#endif
 	static_assert(std::is_standard_layout_v<AngeProductionDispatchItemV1> && std::is_trivially_copyable_v<AngeProductionDispatchItemV1>);
+#if UINTPTR_MAX == UINT64_MAX
 	static_assert(sizeof(AngeProductionDispatchItemV1) == 88);
 	static_assert(alignof(AngeProductionDispatchItemV1) == 8);
 	static_assert(offsetof(AngeProductionDispatchItemV1, push_data) == 72);
 	static_assert(offsetof(AngeProductionDispatchItemV1, push_bytes) == 80);
+#endif
 	static_assert(std::is_standard_layout_v<AngeProductionReadbackItemV1> && std::is_trivially_copyable_v<AngeProductionReadbackItemV1>);
 	static_assert(sizeof(AngeProductionReadbackItemV1) == 16);
 	static_assert(alignof(AngeProductionReadbackItemV1) == 8);
 	static_assert(std::is_standard_layout_v<AngeProductionPrepareBatchInputV1> && std::is_trivially_copyable_v<AngeProductionPrepareBatchInputV1>);
+#if UINTPTR_MAX == UINT64_MAX
 	static_assert(sizeof(AngeProductionPrepareBatchInputV1) == 144);
 	static_assert(alignof(AngeProductionPrepareBatchInputV1) == 8);
 	static_assert(offsetof(AngeProductionPrepareBatchInputV1, request) == 16);
@@ -900,6 +905,7 @@ void register_production_interfaces() {
 	static_assert(offsetof(AngeProductionPrepareBatchInputV1, uploads) == 96);
 	static_assert(offsetof(AngeProductionPrepareBatchInputV1, dispatches) == 112);
 	static_assert(offsetof(AngeProductionPrepareBatchInputV1, readbacks) == 128);
+#endif
 	static_assert(std::is_standard_layout_v<AngeProductionPrepareBatchResultV1> && std::is_trivially_copyable_v<AngeProductionPrepareBatchResultV1>);
 	static_assert(sizeof(AngeProductionPrepareBatchResultV1) == 72);
 	static_assert(alignof(AngeProductionPrepareBatchResultV1) == 8);

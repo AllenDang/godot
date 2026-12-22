@@ -99,7 +99,7 @@ private:
 		Recorded,
 		Sealed,
 		IssueAttached,
-		MappingFailed,
+		MapFailed,
 	};
 	struct GraphMember {
 		RenderingDeviceGraph::RecordHandle handle;

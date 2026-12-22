@@ -1246,7 +1246,7 @@ Error RenderingDevice::_native_prospective_hold_increments_locked(const VectorVi
 	return OK;
 }
 
-Error RenderingDevice::_production_output_resource_preflight_locked(GDExtensionDeviceExit::ProductionRequest &request, RID rid, uint32_t pins, const VectorView<NativeProspectiveMaterialOrigin> &origins, NativeProspectiveDisposalMetadata &metadata) {
+Error RenderingDevice::_production_output_resource_preflight_locked(GDExtensionDeviceExit::ProductionRequest &request, RID rid, uint32_t pins, const VectorView<NativeProspectiveMaterialOrigin> &origins, NativeProspectiveDisposalMetadata &r_metadata) {
 	using namespace GDExtensionDeviceExit;
 #ifdef TESTS_ENABLED
 	auto trace_refusal = [&](const char *p_stage, Error p_error, uint32_t p_kind, const UniformSet *p_set = nullptr) {
@@ -1262,7 +1262,7 @@ Error RenderingDevice::_production_output_resource_preflight_locked(GDExtensionD
 		std::fflush(stdout);
 	};
 #endif
-	metadata = NativeProspectiveDisposalMetadata();
+	r_metadata = NativeProspectiveDisposalMetadata();
 	const uint64_t wide_begin = uint64_t(request.use_count) + request.binding_used;
 	if (wide_begin > request.capacity.resource_uses) {
 #ifdef TESTS_ENABLED
@@ -1421,10 +1421,10 @@ Error RenderingDevice::_production_output_resource_preflight_locked(GDExtensionD
 			return ERR_UNAVAILABLE;
 		}
 	}
-	metadata.kind = kind;
-	metadata.serial = serial;
-	metadata.native_driver_id = native_driver_id;
-	metadata.qualified_borrow = qualified != nullptr;
+	r_metadata.kind = kind;
+	r_metadata.serial = serial;
+	r_metadata.native_driver_id = native_driver_id;
+	r_metadata.qualified_borrow = qualified != nullptr;
 	return OK;
 }
 
@@ -1562,8 +1562,8 @@ Error RenderingDevice::_production_output_hold_stage_locked(GDExtensionDeviceExi
 				return OK;
 			}
 		}
-		NativeProspectiveDisposalMetadata metadata;
-		const Error checked = _production_output_resource_preflight_locked(request, rid, pins, VectorView<NativeProspectiveMaterialOrigin>(origins, holds.size()), metadata);
+		NativeProspectiveDisposalMetadata disposal_meta;
+		const Error checked = _production_output_resource_preflight_locked(request, rid, pins, VectorView<NativeProspectiveMaterialOrigin>(origins, holds.size()), disposal_meta);
 		if (checked != OK) {
 			return checked;
 		}
@@ -1579,12 +1579,12 @@ Error RenderingDevice::_production_output_hold_stage_locked(GDExtensionDeviceExi
 				c.output_role = ProductionUseCell::OutputRole::DISPOSAL_STAGED;
 				request.note_disposal_use_index(i);
 				c.disposal.rid = rid.get_id();
-				c.disposal.serial = metadata.serial;
-				c.disposal.native_driver_id = metadata.native_driver_id;
-				c.disposal.kind = metadata.kind;
+				c.disposal.serial = disposal_meta.serial;
+				c.disposal.native_driver_id = disposal_meta.native_driver_id;
+				c.disposal.kind = disposal_meta.kind;
 				c.disposal.counter_pins_remaining = pins;
 				c.disposal.counter_dropped = pins == 0;
-				c.disposal.qualified_borrow = metadata.qualified_borrow;
+				c.disposal.qualified_borrow = disposal_meta.qualified_borrow;
 				++count;
 				ordinary += ordinary_cell;
 				return OK;
@@ -2667,7 +2667,7 @@ Error RenderingDevice::_production_output_owned_uniform_set_create(GDExtensionPr
 	return _production_output_owned_bind_locked(*request, pin.serial, group, ordinal, witness);
 }
 
-Error RenderingDevice::_production_output_owned_uniform_set_create(GDExtensionProductionPhysicalContextRefV1 context, GDExtensionDeviceExit::ProductionOutputPin &pin, uint64_t group, uint32_t ordinal, const VectorView<Uniform> &uniforms, RID shader, uint32_t index, RID &rid, NativeDisposalWitness &witness, const VectorView<ProductionOutputUniformSource> &sources) {
+Error RenderingDevice::_production_output_owned_uniform_set_create(GDExtensionProductionPhysicalContextRefV1 p_context, GDExtensionDeviceExit::ProductionOutputPin &pin, uint64_t group, uint32_t ordinal, const VectorView<Uniform> &uniforms, RID shader, uint32_t index, RID &rid, NativeDisposalWitness &witness, const VectorView<ProductionOutputUniformSource> &sources) {
 	using namespace GDExtensionDeviceExit;
 	if (!pin.registry || !group || rid.is_valid() || witness.cell.is_valid() || uniforms.size() == 0 || uniforms.size() != sources.size()) {
 		return ERR_INVALID_PARAMETER;
@@ -2675,7 +2675,7 @@ Error RenderingDevice::_production_output_owned_uniform_set_create(GDExtensionPr
 	Registry &registry = *pin.registry;
 	Registry::Lock lock(registry);
 	ProductionRequest *request = nullptr;
-	Error error = _production_output_owned_create_preflight_locked(context, pin, group, ordinal, request);
+	Error error = _production_output_owned_create_preflight_locked(p_context, pin, group, ordinal, request);
 	if (error != OK) {
 		return error;
 	}
@@ -3092,9 +3092,9 @@ Error RenderingDevice::_production_output_owned_render_pipeline_create_locked(GD
 Error RenderingDevice::_production_material_pipeline_destination_locked(GDExtensionDeviceExit::Registry &registry, GDExtensionDeviceExit::ProductionRequest &request, uint32_t index) {
 	using namespace GDExtensionDeviceExit;
 	ProductionRequest *actual = nullptr;
-	RenderingDevice *device = nullptr;
-	const Error found = registry.production_request_locked({ registry.instance, request.serial }, false, actual, device);
-	if (found != OK || actual != &request || device != this || !request.attachment || !request.serial || index >= request.resource_count || index >= request.capacity.return_cells) {
+	RenderingDevice *owner_device = nullptr;
+	const Error found = registry.production_request_locked({ registry.instance, request.serial }, false, actual, owner_device);
+	if (found != OK || actual != &request || owner_device != this || !request.attachment || !request.serial || index >= request.resource_count || index >= request.capacity.return_cells) {
 		return ERR_INVALID_PARAMETER;
 	}
 	auto &slot = request.resources[index];

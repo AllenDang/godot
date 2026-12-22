@@ -6247,7 +6247,7 @@ Error RenderForwardMobile::_plan_native_material_recipe(RID selected_material, R
 	if (error != OK) {
 		return error;
 	}
-	auto fail = [&](Error error) { const Error returned = plan.release(); return returned == OK ? error : returned; };
+	auto fail = [&](Error p_err) { const Error returned = plan.release(); return returned == OK ? p_err : returned; };
 	MaterialStorage::MaterialData *original = nullptr;
 	error = plan._material_data(original);
 	if (error != OK) {
@@ -6649,8 +6649,8 @@ Error RenderForwardMobile::warm_external_particle_render_pipeline(RID p_material
 		(void)collision_scene->warm_standalone_copy_pipelines();
 	}
 	if (!external_depth_copy_pso_warmed) {
-		if (RendererRD::CopyEffects *copy_effects = RendererRD::CopyEffects::get_singleton()) {
-			copy_effects->warm_particle_depth_copy_pipeline();
+		if (RendererRD::CopyEffects *copy_fx = RendererRD::CopyEffects::get_singleton()) {
+			copy_fx->warm_particle_depth_copy_pipeline();
 		}
 		external_depth_copy_pso_warmed = true;
 	}
@@ -6732,12 +6732,12 @@ Error RenderForwardMobile::warm_external_particle_render_pipeline(RID p_material
 				const RD::DataFormat half_depth_fmt = rd->texture_is_format_supported_for_usage(RD::DATA_FORMAT_D32_SFLOAT, half_depth_usage)
 						? RD::DATA_FORMAT_D32_SFLOAT
 						: RenderSceneBuffersRD::get_depth_format(false, false, false);
-				if (RendererRD::CopyEffects *copy_effects = RendererRD::CopyEffects::get_singleton()) {
+				if (RendererRD::CopyEffects *copy_fx = RendererRD::CopyEffects::get_singleton()) {
 					const RD::FramebufferFormatID composite_target_fb =
 							(unmerged_fb_format != RD::INVALID_FORMAT_ID) ? unmerged_fb_format : color_fb_format;
-					copy_effects->warm_half_res_alpha_pipelines(composite_target_fb, half_depth_fmt);
+					copy_fx->warm_half_res_alpha_pipelines(composite_target_fb, half_depth_fmt);
 					if (color_subpass == 0u && color_fb_format != RD::INVALID_FORMAT_ID && color_fb_format != composite_target_fb) {
-						copy_effects->warm_half_res_alpha_pipelines(color_fb_format, RD::DATA_FORMAT_MAX);
+						copy_fx->warm_half_res_alpha_pipelines(color_fb_format, RD::DATA_FORMAT_MAX);
 					}
 					// Also warm the 1-attachment color-only framebuffer format used by
 					// flush_standalone_half_res_composite() when non-MSAA && view_count == 1

@@ -1619,8 +1619,8 @@ struct PersistentSetTable {
 	_FORCE_INLINE_ uint32_t size() const { return live_count; }
 	_FORCE_INLINE_ bool is_empty() const { return live_count == 0; }
 	void clear() {
-		if (!slots.is_empty()) {
-			std::memset(slots.ptr(), 0, sizeof(Slot) * slots.size());
+		for (uint32_t i = 0; i < slots.size(); ++i) {
+			slots[i] = Slot{};
 		}
 		live_count = 0;
 		used_count = 0;
@@ -1628,7 +1628,9 @@ struct PersistentSetTable {
 	void rehash(uint32_t p_new_cap) {
 		LocalVector<Slot> next;
 		next.resize(p_new_cap);
-		std::memset(next.ptr(), 0, sizeof(Slot) * p_new_cap);
+		for (uint32_t i = 0; i < p_new_cap; ++i) {
+			next[i] = Slot{};
+		}
 		const uint32_t next_mask = p_new_cap - 1u;
 		PersistentSetEntry *const tomb = tombstone();
 		for (uint32_t i = 0; i < slots.size(); ++i) {
@@ -2187,7 +2189,7 @@ struct ProductionBatchPrepCache {
 		void *set_ptr = nullptr;
 		const GDExtensionProductionSetBindingV1 *batch_bindings = nullptr;
 	};
-	static_assert(sizeof(VerifiedSetSummary) == 64, "VerifiedSetSummary must fit 2 per 128B cache line");
+	static_assert(sizeof(VerifiedSetSummary) <= 64, "VerifiedSetSummary must fit 2 per 128B cache line");
 	struct PipeSummary {
 		uint32_t epoch = 0;
 		uint32_t push_constant_size = 0;

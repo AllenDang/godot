@@ -31,6 +31,7 @@
 #include "gdextension_camera_ready.h"
 
 #include "core/extension/gdextension_production_request.h"
+#include "core/io/native_drain_diagnostic.h"
 #include "core/object/callable_mp.h"
 #include "core/os/os.h"
 #include "servers/rendering/renderer_scene_cull.h"
@@ -876,7 +877,8 @@ void Registry::camera_ready_finish_delivery(ProductionCameraReadySubscriber &obs
 
 namespace {
 bool is_frame_start_camera_disabled_by_env() {
-	const char *env = std::getenv("ANGE_DISABLE_FRAME_START_CAMERA");
+	const NativeDrainDiagnostic::EnvironmentValue env_val("ANGE_DISABLE_FRAME_START_CAMERA");
+	const char *env = env_val.get();
 	return env != nullptr && env[0] != '\0' && std::strcmp(env, "0") != 0 &&
 			std::strcmp(env, "false") != 0 && std::strcmp(env, "FALSE") != 0;
 }

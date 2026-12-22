@@ -186,7 +186,9 @@ void ParticlesRibbonRD::build_ribbon_segment_quad(
 		Float144Vertex r_vertices[4],
 		uint32_t r_indices[6]) {
 	if (!Math::is_finite(p_half_width) || !p_head_world.is_finite() || !p_tail_world.is_finite() || !p_camera_world.is_finite()) {
-		memset(r_vertices, 0, sizeof(Float144Vertex) * 4u);
+		for (uint32_t i = 0; i < 4u; ++i) {
+			r_vertices[i] = Float144Vertex{};
+		}
 		memset(r_indices, 0, sizeof(uint32_t) * 6u);
 		return;
 	}
@@ -331,7 +333,9 @@ Error ParticlesRibbonRD::build_ribbon_segment_quad_checked(
 			!Math::is_finite(p_color.b) ||
 			!Math::is_finite(p_color.a) ||
 			!basis_finite) {
-		memset(r_vertices, 0, sizeof(Float144Vertex) * 4u);
+		for (uint32_t i = 0; i < 4u; ++i) {
+			r_vertices[i] = Float144Vertex{};
+		}
 		memset(r_indices, 0, sizeof(uint32_t) * 6u);
 		return ERR_INVALID_PARAMETER;
 	}

@@ -31,6 +31,7 @@
 #include "external_output_owner.h"
 
 #include "core/extension/gdextension_library_exit_guard.h"
+#include "core/io/native_drain_diagnostic.h"
 #include "servers/rendering/renderer_rd/effects/particles_external_guard.h"
 #include "servers/rendering/renderer_rd/storage_rd/external_output_packet.h"
 #include "servers/rendering/renderer_rd/storage_rd/external_output_storage.h"
@@ -291,7 +292,8 @@ Error ExternalOutputOwner::install_generation_root(GDExtensionDeviceExit::Produc
 Error ExternalOutputOwner::select_slot(const ExternalOutputRequest &request, uint32_t &out_view, uint32_t &out_slot) const {
 	// Temporary passive observer: no admission, state, custody or reply changes.
 	auto trace_invalid = [&](const char *reason, uint32_t selected, uint32_t available) {
-		const char *enabled = std::getenv("ANGE_TRACE_OUTPUT_SLOT_PREFLIGHT");
+		const NativeDrainDiagnostic::EnvironmentValue enabled_val("ANGE_TRACE_OUTPUT_SLOT_PREFLIGHT");
+		const char *enabled = enabled_val.get();
 		if (!enabled || enabled[0] != '1') {
 			return;
 		}
@@ -2009,9 +2011,9 @@ Error ExternalOutputOwner::read_reserve_from_view(const ExternalPacketViewLease 
 		if (!predecessor.original_registry || predecessor.original_pin.is_empty() || predecessor.native_camera_source.is_null()) {
 			return refuse_previous(ERR_UNAVAILABLE);
 		}
-		const Error borrowed = predecessor.original_registry->production_output_pin_borrow(predecessor.original_pin, *device, cell.previous_pin);
-		if (borrowed != OK) {
-			return refuse_previous(borrowed);
+		const Error prev_borrowed = predecessor.original_registry->production_output_pin_borrow(predecessor.original_pin, *device, cell.previous_pin);
+		if (prev_borrowed != OK) {
+			return refuse_previous(prev_borrowed);
 		}
 		cell.previous_slot = previous_slot;
 		cell.previous_camera_source = predecessor.native_camera_source;

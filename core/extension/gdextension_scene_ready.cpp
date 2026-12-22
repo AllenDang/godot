@@ -62,6 +62,7 @@ Error Registry::scene_install_plan_locked(const Record &record, GDExtensionScene
 	}
 	reason = SceneReadyFailureReason::NO_ROOT_WORLD;
 #ifdef _3D_DISABLED
+	(void)has_root_world;
 	return ERR_UNAVAILABLE;
 #else
 	if (!has_root_world) {

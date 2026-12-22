@@ -370,8 +370,8 @@ Error ParticlesStorage::particles_external_resolve(const ExternalPacketViewLease
 			default:
 				return ERR_UNAUTHORIZED;
 		}
-		const uint32_t pass = pipeline_request.pass == ExternalPacketPass::OPAQUE ? ExternalOutputConfig::PASS_OPAQUE : pipeline_request.pass == ExternalPacketPass::TRANSPARENT ? ExternalOutputConfig::PASS_TRANSPARENT
-																																												 : 0;
+		const uint32_t pass = pipeline_request.pass == ExternalPacketPass::OPAQUE ? uint32_t(ExternalOutputConfig::PASS_OPAQUE) : pipeline_request.pass == ExternalPacketPass::TRANSPARENT ? uint32_t(ExternalOutputConfig::PASS_TRANSPARENT)
+																																														   : 0u;
 		const auto &current = slot.storage->resources[ExternalOutputStorage::CURRENT_RECORDS];
 		const auto &previous = slot.storage->resources[ExternalOutputStorage::PREVIOUS_RECORDS];
 		const auto &aux = slot.storage->resources[ExternalOutputStorage::INSTANCE_AUX_PARAMS];

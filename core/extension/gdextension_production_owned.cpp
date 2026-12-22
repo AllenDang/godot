@@ -3182,14 +3182,12 @@ Error Registry::production_create_execute_locked(ProductionRequest &request, Ren
 				for (const auto &uniform : shader->uniform_sets[1]) {
 					if (uniform.binding == stats_binding_idx) {
 						if (uniform.type != RenderingDevice::UNIFORM_TYPE_STORAGE_BUFFER ||
-								uniform.length < 0 ||
 								(uniform.length > 0 && uint32_t(uniform.length) != RECORD_RING_STATS_BYTES)) {
 							return finish(ERR_INVALID_DATA);
 						}
 						++stats_matches;
 					} else if (uniform.binding == payload_binding_idx) {
 						if (uniform.type != RenderingDevice::UNIFORM_TYPE_STORAGE_BUFFER ||
-								uniform.length < 0 ||
 								(uniform.length > 0 && uint32_t(uniform.length) != uint32_t(payload_binding.bytes))) {
 							return finish(ERR_INVALID_DATA);
 						}

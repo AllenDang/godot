@@ -808,9 +808,9 @@ RID SceneShaderForwardMobile::ShaderData::create_native_pipeline(PipelineKey p_p
 #endif
 
 	const bool depth_prepass = false;
-	const bool emulate_point_size = uses_point_size && SceneShaderForwardMobile::singleton->emulate_point_size;
+	const bool use_emulate_point_size = uses_point_size && SceneShaderForwardMobile::singleton->emulate_point_size;
 	const auto samples = RD::get_singleton()->framebuffer_format_get_texture_samples(p_pipeline_key.framebuffer_format_id, 0);
-	auto state = _build_native_pipeline_value_state(p_pipeline_key, samples, emulate_point_size, depth_prepass);
+	auto state = _build_native_pipeline_value_state(p_pipeline_key, samples, use_emulate_point_size, depth_prepass);
 	const auto &primitive_rd = state.primitive;
 	const auto &raster_state = state.raster;
 	const auto &multisample_state = state.multisample;
@@ -1630,13 +1630,13 @@ Error SceneShaderForwardMobile::MaterialData::get_native_recipe_shader_if_ready(
 	if (classified != OK || !features.zero_displacement || (features.material_recipe_rejections & ~p_allowed_rejections) != 0 || shader_data->depth_test == ShaderData::DEPTH_TEST_ENABLED_INVERTED) {
 		return classified == OK ? ERR_UNAVAILABLE : classified;
 	}
-	RID shader;
+	RID recipe_shader;
 	uint64_t mask = 0;
-	const Error ready = shader_data->get_native_recipe_shader_variant_if_ready(shader, mask);
+	const Error ready = shader_data->get_native_recipe_shader_variant_if_ready(recipe_shader, mask);
 	if (ready != OK) {
 		return ready;
 	}
-	r_shader = shader;
+	r_shader = recipe_shader;
 	r_mask = mask;
 	r_set = uniform_set;
 	return OK;

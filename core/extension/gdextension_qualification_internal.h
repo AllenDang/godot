@@ -700,7 +700,9 @@ struct Registry::QualificationBridge {
 			const uint32_t new_cap = entries.is_empty() ? 64u : (entries.size() << 1);
 			LocalVector<Entry> next;
 			next.resize(new_cap);
-			std::memset(next.ptr(), 0, sizeof(Entry) * new_cap);
+			for (uint32_t i = 0; i < new_cap; ++i) {
+				next[i] = Entry{};
+			}
 			const uint32_t new_mask = new_cap - 1u;
 			Entry *dst = next.ptr();
 			for (uint32_t i = 0; i < entries.size(); ++i) {

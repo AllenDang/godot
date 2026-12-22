@@ -258,6 +258,7 @@ static_assert(offsetof(AngeProductionWaveDynamicSetOverrideV1, primary_rid) == 8
 static_assert(offsetof(AngeProductionWaveDynamicSetOverrideV1, secondary_rid) == 16);
 
 static_assert(std::is_standard_layout_v<AngeProductionWaveCompileInputV1> && std::is_trivially_copyable_v<AngeProductionWaveCompileInputV1>);
+#if UINTPTR_MAX == UINT64_MAX
 static_assert(sizeof(AngeProductionWaveCompileInputV1) == 184 && alignof(AngeProductionWaveCompileInputV1) == 8);
 static_assert(offsetof(AngeProductionWaveCompileInputV1, attachment) == 16);
 static_assert(offsetof(AngeProductionWaveCompileInputV1, static_storage_rebind_epoch) == 32);
@@ -269,6 +270,7 @@ static_assert(offsetof(AngeProductionWaveCompileInputV1, scatter_copies) == 120)
 static_assert(offsetof(AngeProductionWaveCompileInputV1, dispatches) == 136);
 static_assert(offsetof(AngeProductionWaveCompileInputV1, default_push_blob) == 152);
 static_assert(offsetof(AngeProductionWaveCompileInputV1, status_gathers) == 168);
+#endif
 
 static_assert(std::is_standard_layout_v<AngeProductionWaveCompileResultV1> && std::is_trivially_copyable_v<AngeProductionWaveCompileResultV1>);
 static_assert(sizeof(AngeProductionWaveCompileResultV1) == 80 && alignof(AngeProductionWaveCompileResultV1) == 8);
@@ -277,12 +279,14 @@ static_assert(offsetof(AngeProductionWaveCompileResultV1, compiled_retained_phys
 static_assert(offsetof(AngeProductionWaveCompileResultV1, compiled_barrier_count) == 72);
 
 static_assert(std::is_standard_layout_v<AngeProductionWaveExecuteInputV1> && std::is_trivially_copyable_v<AngeProductionWaveExecuteInputV1>);
+#if UINTPTR_MAX == UINT64_MAX
 static_assert(sizeof(AngeProductionWaveExecuteInputV1) == 104 && alignof(AngeProductionWaveExecuteInputV1) == 8);
 static_assert(offsetof(AngeProductionWaveExecuteInputV1, wave) == 16);
 static_assert(offsetof(AngeProductionWaveExecuteInputV1, wave_exec_seq) == 40);
 static_assert(offsetof(AngeProductionWaveExecuteInputV1, param_slab) == 56);
 static_assert(offsetof(AngeProductionWaveExecuteInputV1, push_patches) == 72);
 static_assert(offsetof(AngeProductionWaveExecuteInputV1, set_overrides) == 88);
+#endif
 
 static_assert(std::is_standard_layout_v<AngeProductionWaveExecuteResultV1> && std::is_trivially_copyable_v<AngeProductionWaveExecuteResultV1>);
 static_assert(sizeof(AngeProductionWaveExecuteResultV1) == 64 && alignof(AngeProductionWaveExecuteResultV1) == 8);
@@ -291,11 +295,13 @@ static_assert(offsetof(AngeProductionWaveExecuteResultV1, exec_state) == 48);
 static_assert(offsetof(AngeProductionWaveExecuteResultV1, scatter_copies_recorded) == 60);
 
 static_assert(std::is_standard_layout_v<AngeProductionWavePollStatusResultV1> && std::is_trivially_copyable_v<AngeProductionWavePollStatusResultV1>);
+#if UINTPTR_MAX == UINT64_MAX
 static_assert(sizeof(AngeProductionWavePollStatusResultV1) == 72 && alignof(AngeProductionWavePollStatusResultV1) == 8);
 static_assert(offsetof(AngeProductionWavePollStatusResultV1, completed_exec_seq) == 40);
 static_assert(offsetof(AngeProductionWavePollStatusResultV1, mapped_status_ptr) == 48);
 static_assert(offsetof(AngeProductionWavePollStatusResultV1, fault_or_accumulator) == 60);
 static_assert(offsetof(AngeProductionWavePollStatusResultV1, ready) == 64);
+#endif
 
 // 4 Additive GDExtension Entrypoints (zero breaking changes to v1/v2).
 using AngeProductionWaveCompileFnV1 = GDExtensionDeviceSessionResultV1 (*)(

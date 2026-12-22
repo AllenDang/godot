@@ -30,6 +30,7 @@
 
 #include "core/extension/gdextension_library_exit_guard.h"
 #include "core/extension/gdextension_production_request.h"
+#include "core/io/native_drain_diagnostic.h"
 #include "core/object/object.h"
 #include "core/os/memory.h"
 #include "core/os/thread.h"
@@ -55,7 +56,8 @@ void core044_log_busy(const char *branch, uint32_t slot, CloseRoute route, const
 		const HolderRetirement *holder = nullptr, uint64_t pending = 0,
 		uint64_t relay_serial = 0, uint32_t relay_record = UINT32_MAX,
 		uint64_t relay_generation = 0, uint64_t relay_holder = 0, uint32_t relay_active = 0) {
-	const char *trace = std::getenv("ANGE_CORE044_TRACE_BUSY");
+	const NativeDrainDiagnostic::EnvironmentValue trace_val("ANGE_CORE044_TRACE_BUSY");
+	const char *trace = trace_val.get();
 	if (!trace || std::strcmp(trace, "1") != 0) {
 		return;
 	}

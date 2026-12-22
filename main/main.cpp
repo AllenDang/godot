@@ -435,12 +435,19 @@ static void ange_optimize_spirv_binary(const String &p_spirv_opt_bin, const Stri
 			}
 			break;
 		}
-		if (ext_len > 0u) {
+		if (ext_len > 0u && static_cast<size_t>(ext_start) + static_cast<size_t>(ext_len) <= static_cast<size_t>(r_spv.size())) {
+			const size_t total_len = static_cast<size_t>(r_spv.size());
+			const size_t tail_start = static_cast<size_t>(ext_start) + static_cast<size_t>(ext_len);
+			const size_t tail_len = total_len - tail_start;
 			removed_ext_bytes.resize(static_cast<int>(ext_len));
 			memcpy(removed_ext_bytes.ptrw(), raw + ext_start, ext_len);
-			stripped_spv.resize(r_spv.size() - static_cast<int>(ext_len));
-			memcpy(stripped_spv.ptrw(), raw, ext_start);
-			memcpy(stripped_spv.ptrw() + ext_start, raw + ext_start + ext_len, static_cast<size_t>(r_spv.size()) - ext_start - ext_len);
+			stripped_spv.resize(static_cast<int>(total_len - ext_len));
+			if (ext_start > 0u) {
+				memcpy(stripped_spv.ptrw(), raw, ext_start);
+			}
+			if (tail_len > 0u) {
+				memcpy(stripped_spv.ptrw() + ext_start, raw + tail_start, tail_len);
+			}
 		}
 	}
 

@@ -229,6 +229,7 @@ typedef GDExtensionDeviceSessionResultV1 (*AngeProductionCopyReadbacksBatchFnV1)
 		AngeProductionCopyReadbacksBatchResultV1 *r_result);
 
 static_assert(std::is_standard_layout_v<AngeProductionCopyReadbackItemV1> && std::is_trivially_copyable_v<AngeProductionCopyReadbackItemV1>);
+#if UINTPTR_MAX == UINT64_MAX
 static_assert(sizeof(AngeProductionCopyReadbackItemV1) == 32);
 static_assert(alignof(AngeProductionCopyReadbackItemV1) == 8);
 static_assert(offsetof(AngeProductionCopyReadbackItemV1, readback_slot) == 0);
@@ -236,14 +237,17 @@ static_assert(offsetof(AngeProductionCopyReadbackItemV1, reserved) == 4);
 static_assert(offsetof(AngeProductionCopyReadbackItemV1, dst) == 8);
 static_assert(offsetof(AngeProductionCopyReadbackItemV1, capacity) == 16);
 static_assert(offsetof(AngeProductionCopyReadbackItemV1, written) == 24);
+#endif
 
 static_assert(std::is_standard_layout_v<AngeProductionCopyReadbacksBatchInputV1> && std::is_trivially_copyable_v<AngeProductionCopyReadbacksBatchInputV1>);
+#if UINTPTR_MAX == UINT64_MAX
 static_assert(sizeof(AngeProductionCopyReadbacksBatchInputV1) == 32);
 static_assert(alignof(AngeProductionCopyReadbacksBatchInputV1) == 8);
 static_assert(offsetof(AngeProductionCopyReadbacksBatchInputV1, abi) == 0);
 static_assert(offsetof(AngeProductionCopyReadbacksBatchInputV1, count) == 16);
 static_assert(offsetof(AngeProductionCopyReadbacksBatchInputV1, reserved) == 20);
 static_assert(offsetof(AngeProductionCopyReadbacksBatchInputV1, items) == 24);
+#endif
 
 static_assert(std::is_standard_layout_v<AngeProductionCopyReadbacksBatchResultV1> && std::is_trivially_copyable_v<AngeProductionCopyReadbacksBatchResultV1>);
 static_assert(sizeof(AngeProductionCopyReadbacksBatchResultV1) == 48);

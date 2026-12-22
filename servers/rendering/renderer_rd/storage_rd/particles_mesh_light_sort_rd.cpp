@@ -202,8 +202,7 @@ Instance192Record ParticlesMeshLightSortRD::make_canonical_degenerate_instance19
 		const Color &p_uv_rect,
 		uint64_t p_particle_id,
 		bool p_has_previous) {
-	Instance192Record rec;
-	memset(&rec, 0, sizeof(Instance192Record));
+	Instance192Record rec{};
 
 	float tx = 0.0f;
 	float ty = 0.0f;
@@ -225,7 +224,7 @@ Instance192Record ParticlesMeshLightSortRD::make_canonical_degenerate_instance19
 			!flush_subnormal_and_neg_zero(p_uv_rect.g, uv1) ||
 			!flush_subnormal_and_neg_zero(p_uv_rect.b, uv2) ||
 			!flush_subnormal_and_neg_zero(p_uv_rect.a, uv3)) {
-		memset(&rec, 0, sizeof(Instance192Record));
+		rec = Instance192Record{};
 		return rec;
 	}
 
@@ -264,7 +263,7 @@ Error ParticlesMeshLightSortRD::build_instance192_record_checked(
 		bool p_has_previous,
 		bool p_allow_zero_scale_degenerate,
 		Instance192Record &r_record) {
-	memset(&r_record, 0, sizeof(Instance192Record));
+	r_record = Instance192Record{};
 
 	float flushed_basis[3][3] = {};
 	float flushed_origin[3] = {};
@@ -356,8 +355,7 @@ Error ParticlesMeshLightSortRD::build_instance192_record_checked(
 		-(inv_b[2][0] * tx + inv_b[2][1] * ty + inv_b[2][2] * tz),
 	};
 
-	Instance192Record rec;
-	memset(&rec, 0, sizeof(Instance192Record));
+	Instance192Record rec{};
 	for (int r = 0; r < 3; ++r) {
 		rec.transform_rows[r][0] = flushed_basis[r][0];
 		rec.transform_rows[r][1] = flushed_basis[r][1];
@@ -439,8 +437,7 @@ Instance192Record ParticlesMeshLightSortRD::make_instance192_record(
 		uint64_t p_particle_id,
 		bool p_has_previous) {
 	(void)p_velocity;
-	Instance192Record rec;
-	memset(&rec, 0, sizeof(Instance192Record));
+	Instance192Record rec{};
 	const Error err = build_instance192_record_checked(
 			p_transform,
 			p_color,
@@ -450,7 +447,7 @@ Instance192Record ParticlesMeshLightSortRD::make_instance192_record(
 			true,
 			rec);
 	if (err != OK) {
-		memset(&rec, 0, sizeof(Instance192Record));
+		rec = Instance192Record{};
 	}
 	return rec;
 }

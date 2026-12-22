@@ -28,6 +28,7 @@
 /* SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.                 */
 /**************************************************************************/
 
+#include "core/io/native_drain_diagnostic.h"
 #include "core/os/os.h"
 #include "servers/rendering/renderer_rd/storage_rd/external_output_owner.h"
 #include "servers/rendering/renderer_rd/storage_rd/external_output_storage.h"
@@ -723,8 +724,10 @@ Error ParticlesStorage::_production_output_service(GDExtensionDeviceExit::Produc
 		if (outcome == ERR_BUSY && p_budget.passes <= 1 && r_usage.passes > passes_at_entry) {
 			return OK;
 		}
-		const char *enabled = std::getenv("ANGE_TRACE_OUTPUT_RELEASE_BUSY");
-		const char *target = std::getenv("ANGE_TRACE_OUTPUT_RETIRE_LEASE");
+		const NativeDrainDiagnostic::EnvironmentValue enabled_val("ANGE_TRACE_OUTPUT_RELEASE_BUSY");
+		const NativeDrainDiagnostic::EnvironmentValue target_val("ANGE_TRACE_OUTPUT_RETIRE_LEASE");
+		const char *enabled = enabled_val.get();
+		const char *target = target_val.get();
 		if (!enabled || enabled[0] != '1' || !target || target[0] < '0' || target[0] > '9') {
 			return outcome;
 		}

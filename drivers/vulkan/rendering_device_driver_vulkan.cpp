@@ -28,6 +28,8 @@
 /* SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.                 */
 /**************************************************************************/
 
+#include "core/io/native_drain_diagnostic.h"
+
 #include <atomic>
 #include <cstddef>
 #include <cstdlib>
@@ -871,37 +873,52 @@ void RenderingDeviceDriverVulkan::_check_driver_workarounds(const VkPhysicalDevi
 	if (p_device_properties.vendorID == RenderingContextDriver::Vendor::VENDOR_QUALCOMM &&
 			strstr(p_device_properties.deviceName, "Turnip") == nullptr) {
 		uint32_t max_barriers = 48u;
-		if (const char *env = getenv("ANGE_VFX_ADRENO_MAX_BARRIERS")) {
-			const int parsed = atoi(env);
-			if (parsed >= 0) {
-				max_barriers = uint32_t(parsed);
+		{
+			const NativeDrainDiagnostic::EnvironmentValue env("ANGE_VFX_ADRENO_MAX_BARRIERS");
+			if (env.get()) {
+				const int parsed = atoi(env.get());
+				if (parsed >= 0) {
+					max_barriers = uint32_t(parsed);
+				}
 			}
 		}
 		driver_workarounds.max_barriers_per_command_buffer = max_barriers;
 
 		uint32_t max_dispatches = 256u;
-		if (const char *env = getenv("ANGE_VFX_ADRENO_MAX_DISPATCHES")) {
-			const int parsed = atoi(env);
-			if (parsed >= 0) {
-				max_dispatches = uint32_t(parsed);
+		{
+			const NativeDrainDiagnostic::EnvironmentValue env("ANGE_VFX_ADRENO_MAX_DISPATCHES");
+			if (env.get()) {
+				const int parsed = atoi(env.get());
+				if (parsed >= 0) {
+					max_dispatches = uint32_t(parsed);
+				}
 			}
 		}
 		driver_workarounds.max_dispatches_per_command_buffer = max_dispatches;
 
 		bool split_comp_gfx = true;
-		if (const char *env = getenv("ANGE_VFX_ADRENO_SPLIT_COMP_GFX")) {
-			split_comp_gfx = (atoi(env) != 0);
+		{
+			const NativeDrainDiagnostic::EnvironmentValue env("ANGE_VFX_ADRENO_SPLIT_COMP_GFX");
+			if (env.get()) {
+				split_comp_gfx = (atoi(env.get()) != 0);
+			}
 		}
-		if (const char *env = getenv("ANGE_VK_SPLIT_COMPUTE_BEFORE_GFX")) {
-			split_comp_gfx = (atoi(env) != 0);
+		{
+			const NativeDrainDiagnostic::EnvironmentValue env("ANGE_VK_SPLIT_COMPUTE_BEFORE_GFX");
+			if (env.get()) {
+				split_comp_gfx = (atoi(env.get()) != 0);
+			}
 		}
 		driver_workarounds.split_compute_before_graphics = split_comp_gfx;
 	} else if (p_device_properties.vendorID == RenderingContextDriver::Vendor::VENDOR_ARM) {
 		// Split compute/StatusRing gather into CB 0 before graphics/present CB 1 on ARM Mali
 		// so ResidentWave fences retire on Frame N+1 independently of swapchain present.
 		bool split_comp_gfx = true;
-		if (const char *env = getenv("ANGE_VK_SPLIT_COMPUTE_BEFORE_GFX")) {
-			split_comp_gfx = (atoi(env) != 0);
+		{
+			const NativeDrainDiagnostic::EnvironmentValue env("ANGE_VK_SPLIT_COMPUTE_BEFORE_GFX");
+			if (env.get()) {
+				split_comp_gfx = (atoi(env.get()) != 0);
+			}
 		}
 		driver_workarounds.split_compute_before_graphics = split_comp_gfx;
 	}
@@ -3616,7 +3633,8 @@ static const uint32_t kBdaBulkClearSpv[710] = {
 
 void RenderingDeviceDriverVulkan::_initialize_bda_transfer_pipelines() {
 	bda_transfer_supported = false;
-	const char *disable_bda_env = std::getenv("ANGE_VFX_DISABLE_VULKAN_BDA");
+	const NativeDrainDiagnostic::EnvironmentValue disable_bda_env_val("ANGE_VFX_DISABLE_VULKAN_BDA");
+	const char *disable_bda_env = disable_bda_env_val.get();
 	const bool disabled_env = (disable_bda_env != nullptr && disable_bda_env[0] == '1' && disable_bda_env[1] == '\0');
 	const PFN_vkGetBufferDeviceAddress get_bda_fn = _get_buffer_device_address_fn(vk_device, context_driver->functions_get());
 	const bool has_get_bda = (get_bda_fn != nullptr);
@@ -9223,7 +9241,8 @@ void RenderingDeviceDriverVulkan::command_clear_buffer_batch(CommandBufferID p_c
 		_command_clear_buffer_batch_transfer(p_cmd_buffer, p_clears, false);
 		return;
 	}
-	const char *env_disable = std::getenv("ANGE_VFX_DISABLE_VULKAN_BDA");
+	const NativeDrainDiagnostic::EnvironmentValue env_disable_val("ANGE_VFX_DISABLE_VULKAN_BDA");
+	const char *env_disable = env_disable_val.get();
 	const bool bda_env_off = (env_disable != nullptr && env_disable[0] == '1');
 	if (unlikely(bda_env_off)) {
 		_log_vulkan_bda_runtime_disabled_once();
@@ -9466,7 +9485,8 @@ void RenderingDeviceDriverVulkan::command_copy_buffer_batch(CommandBufferID p_cm
 		_command_copy_buffer_batch_transfer(p_cmd_buffer, p_copies, false);
 		return;
 	}
-	const char *env_disable = std::getenv("ANGE_VFX_DISABLE_VULKAN_BDA");
+	const NativeDrainDiagnostic::EnvironmentValue env_disable_val("ANGE_VFX_DISABLE_VULKAN_BDA");
+	const char *env_disable = env_disable_val.get();
 	const bool bda_env_off = (env_disable != nullptr && env_disable[0] == '1');
 	if (unlikely(bda_env_off)) {
 		_log_vulkan_bda_runtime_disabled_once();
@@ -9512,8 +9532,10 @@ void RenderingDeviceDriverVulkan::command_copy_buffer_batch(CommandBufferID p_cm
 
 	auto bump_epoch = [&]() {
 		if (++tls_track_epoch == 0u) {
-			memset(tls_write_track, 0, sizeof(tls_write_track));
-			memset(tls_read_track, 0, sizeof(tls_read_track));
+			for (uint32_t i = 0; i < TRACK_TABLE_SIZE; ++i) {
+				tls_write_track[i] = {};
+				tls_read_track[i] = {};
+			}
 			tls_track_epoch = 1u;
 		}
 	};
