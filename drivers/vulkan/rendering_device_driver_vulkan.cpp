@@ -3824,17 +3824,17 @@ void RenderingDeviceDriverVulkan::_apply_swap_chain_hdr_metadata(SwapChain *p_sw
 	if (!set_metadata) {
 		return;
 	}
-	VkHdrMetadataEXT metadata{};
-	metadata.sType = VK_STRUCTURE_TYPE_HDR_METADATA_EXT;
-	metadata.displayPrimaryRed = { 0.708f, 0.292f };
-	metadata.displayPrimaryGreen = { 0.170f, 0.797f };
-	metadata.displayPrimaryBlue = { 0.131f, 0.046f };
-	metadata.whitePoint = { 0.3127f, 0.3290f };
-	metadata.maxLuminance = peak_nits;
-	metadata.minLuminance = 0.005f;
-	metadata.maxContentLightLevel = peak_nits;
-	metadata.maxFrameAverageLightLevel = CLAMP(paper_white * 2.0f, 80.0f, peak_nits);
-	set_metadata(vk_device, 1, &p_swap_chain->vk_swapchain, &metadata);
+	VkHdrMetadataEXT hdr_metadata{};
+	hdr_metadata.sType = VK_STRUCTURE_TYPE_HDR_METADATA_EXT;
+	hdr_metadata.displayPrimaryRed = { 0.708f, 0.292f };
+	hdr_metadata.displayPrimaryGreen = { 0.170f, 0.797f };
+	hdr_metadata.displayPrimaryBlue = { 0.131f, 0.046f };
+	hdr_metadata.whitePoint = { 0.3127f, 0.3290f };
+	hdr_metadata.maxLuminance = peak_nits;
+	hdr_metadata.minLuminance = 0.005f;
+	hdr_metadata.maxContentLightLevel = peak_nits;
+	hdr_metadata.maxFrameAverageLightLevel = CLAMP(paper_white * 2.0f, 80.0f, peak_nits);
+	set_metadata(vk_device, 1, &p_swap_chain->vk_swapchain, &hdr_metadata);
 	p_swap_chain->hdr_meta_peak_nits = peak_nits;
 	p_swap_chain->hdr_meta_paper_white_nits = paper_white;
 }
