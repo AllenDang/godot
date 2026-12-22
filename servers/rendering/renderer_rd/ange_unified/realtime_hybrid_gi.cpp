@@ -526,7 +526,6 @@ void RealtimeHybridGI::prepare_pyramid(Ref<RenderSceneBuffersRD> p_rb, ScreenGIH
 		const StringName mid_gi = SNAME("mid_gi");
 		const StringName mid_bent = SNAME("mid_bent");
 		const StringName mid_sigma = SNAME("mid_sigma");
-		const uint32_t usage = RD::TEXTURE_USAGE_SAMPLING_BIT | RD::TEXTURE_USAGE_STORAGE_BIT;
 		const uint32_t raster_usage = RD::TEXTURE_USAGE_SAMPLING_BIT | RD::TEXTURE_USAGE_COLOR_ATTACHMENT_BIT;
 		if (rc.levels != levels || rc.water_layout != water || !p_rb->has_texture(ctx, depths[0]) || p_rb->get_texture_slice_size(ctx, depths[0], 0) != half ||
 				p_rb->has_texture(ctx, surface_guide) != use_guide || p_rb->has_texture(ctx, colors[0]) != radiance ||
@@ -534,7 +533,7 @@ void RealtimeHybridGI::prepare_pyramid(Ref<RenderSceneBuffersRD> p_rb, ScreenGIH
 				p_rb->has_texture(ctx, filtered_gi[0]) != (screen_trace && filter) ||
 				p_rb->has_texture(ctx, mid_gi) != need_denoise_mid) {
 			p_rb->clear_context(ctx);
-			auto allocate = [&](const StringName &p_name, RD::DataFormat p_format, int p_levels = 1, uint32_t p_usage = usage) {
+			auto allocate = [&](const StringName &p_name, RD::DataFormat p_format, int p_levels = 1, uint32_t p_usage = RD::TEXTURE_USAGE_SAMPLING_BIT | RD::TEXTURE_USAGE_STORAGE_BIT) {
 				p_rb->create_texture(ctx, p_name, p_format, p_usage, RD::TEXTURE_SAMPLES_1, half, 1, p_levels);
 			};
 			auto allocate_transient = [&](const StringName &p_name, RD::DataFormat p_format) {

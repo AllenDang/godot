@@ -209,7 +209,7 @@ RenderAngeUnified::TileLightFeatures RenderAngeUnified::_build_unified_lighting_
 	const uint64_t frame = RSG::rasterizer->get_frame_number();
 
 	const auto quality = RendererEnvironmentStorage::get_singleton()->environment_get_unified_lighting(p_render_data->environment);
-	memset(&active_ubo_cpu, 0, sizeof(AngeUnifiedParamsUBO));
+	active_ubo_cpu = AngeUnifiedParamsUBO{};
 	light_storage->fill_directional_soft_cone_radii(p_render_data->directional_light_count, active_ubo_cpu.dir_soft_cone_radius, 8);
 	WaterNearSource near_source;
 	if (!p_is_reflection_probe && p_render_data->render_buffers.is_valid()) {
