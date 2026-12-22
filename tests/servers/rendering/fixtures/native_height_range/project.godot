@@ -1,5 +1,0 @@
-config_version=5
-[application]
-config/name="Native height range original Metal clear"
-[rendering]
-renderer/rendering_method="mobile"

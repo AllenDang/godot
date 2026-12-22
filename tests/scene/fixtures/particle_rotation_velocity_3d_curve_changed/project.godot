@@ -1,5 +1,0 @@
-config_version=5
-[application]
-config/name="Particle rotation velocity 3d curve changed regression"
-[rendering]
-renderer/rendering_method="mobile"

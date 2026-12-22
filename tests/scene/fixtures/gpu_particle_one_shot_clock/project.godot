@@ -1,5 +1,0 @@
-config_version=5
-[application]
-config/name="GPU one-shot scene clock regression"
-[rendering]
-renderer/rendering_method="gl_compatibility"

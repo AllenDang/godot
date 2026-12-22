@@ -1,5 +1,0 @@
-config_version=5
-[application]
-config/name="ParticlesExternalGuard fixed native preparation"
-[rendering]
-renderer/rendering_method="mobile"

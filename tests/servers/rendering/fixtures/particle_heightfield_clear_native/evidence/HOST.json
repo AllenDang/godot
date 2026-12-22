@@ -1,6 +1,0 @@
-{
-  "binary": "/Users/macbookair/Documents/Codex/2026-10-20/godot-ange/worktrees/b4-renderer-continuation-20261104/bin/godot.macos.editor.arm64",
-  "sha256": "71bffc666458ebc756a68ab3113d8e70f2e2112ca3f1efc375150949872ea272",
-  "build_log": "/tmp/b4-height-relay-final-build.log",
-  "native_command": "python3 tests/servers/rendering/fixtures/particle_heightfield_clear_native/run_native.py --binary /Users/macbookair/Documents/Codex/2026-10-20/godot-ange/worktrees/b4-renderer-continuation-20261104/bin/godot.macos.editor.arm64 --display-driver macos --rendering-driver metal"
-}
