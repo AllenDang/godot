@@ -74,17 +74,21 @@ TEST_CASE("[JoltTempAllocator][BUG-188B] demand-paged anonymous mmap backing pre
 	CHECK(alloc.Allocate(0u) == nullptr);
 	CHECK(alloc.get_top() == 0u);
 
-	// Nested LIFO allocations are 16-byte aligned and writable without overlap.
+	// Nested LIFO allocations are JPH_RVECTOR_ALIGNMENT-aligned and writable without overlap.
+	constexpr uint32_t kAlign = uint32_t(JPH_RVECTOR_ALIGNMENT);
+	constexpr auto aligned_up = [](uint32_t p_size) -> uint32_t {
+		return (p_size + kAlign - 1u) & ~(kAlign - 1u);
+	};
 	void *p0 = alloc.Allocate(13u);
 	void *p1 = alloc.Allocate(4097u);
 	void *p2 = alloc.Allocate(65536u);
 	REQUIRE(p0 != nullptr);
 	REQUIRE(p1 != nullptr);
 	REQUIRE(p2 != nullptr);
-	CHECK((uintptr_t(p0) & 15u) == 0u);
-	CHECK((uintptr_t(p1) & 15u) == 0u);
-	CHECK((uintptr_t(p2) & 15u) == 0u);
-	CHECK(alloc.get_top() == 16u + 4112u + 65536u);
+	CHECK((uintptr_t(p0) & (kAlign - 1u)) == 0u);
+	CHECK((uintptr_t(p1) & (kAlign - 1u)) == 0u);
+	CHECK((uintptr_t(p2) & (kAlign - 1u)) == 0u);
+	CHECK(alloc.get_top() == aligned_up(13u) + aligned_up(4097u) + aligned_up(65536u));
 
 	memset(p0, 0xA1, 13u);
 	memset(p1, 0xB2, 4097u);
