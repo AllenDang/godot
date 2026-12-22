@@ -2351,7 +2351,7 @@ GDExtensionDeviceSessionResultV1 Registry::production_prepare_output_v2(GDExtens
 	if (contract != OK) {
 		return predecessor_result(contract);
 	}
-	if (!input || uintptr_t(input) % alignof(*input) || !budget || uintptr_t(budget) % alignof(*budget) || !production_dto_valid(*input) ||
+	if (!input || uintptr_t(input) % alignof(GDExtensionProductionOutputPrepareV2) || !budget || uintptr_t(budget) % alignof(GDExtensionProductionServiceBudgetV1) || !production_dto_valid(*input) ||
 			!production_dto_valid(input->prepare) || !production_dto_valid(input->predecessor) || !production_dto_valid(input->predecessor.proof) ||
 			!production_dto_valid(*budget) || budget->reserved) {
 		return predecessor_result(ERR_INVALID_PARAMETER);
@@ -2366,7 +2366,7 @@ GDExtensionDeviceSessionResultV1 Registry::production_prepare_output_plan_v2(GDE
 	if (contract != OK) {
 		return predecessor_result(contract);
 	}
-	if (!input || uintptr_t(input) % alignof(*input) || !budget || uintptr_t(budget) % alignof(*budget) || !production_dto_valid(*input) ||
+	if (!input || uintptr_t(input) % alignof(GDExtensionProductionOutputPlanV2) || !budget || uintptr_t(budget) % alignof(GDExtensionProductionServiceBudgetV1) || !production_dto_valid(*input) ||
 			!production_dto_valid(input->plan) || !production_dto_valid(input->predecessor) || !production_dto_valid(input->predecessor.proof) ||
 			!production_dto_valid(*budget) || budget->reserved) {
 		return predecessor_result(ERR_INVALID_PARAMETER);
@@ -2553,8 +2553,8 @@ GDExtensionDeviceSessionResultV1 Registry::production_stage_output_history_fallb
 	if (contract != OK) {
 		return predecessor_result(contract);
 	}
-	if (!fallback || uintptr_t(fallback) % alignof(*fallback) || !production_dto_valid(*fallback) || !production_dto_valid(fallback->acquire) ||
-			!rows || uintptr_t(rows) % alignof(*rows) || !count || count > SIZE_MAX / sizeof(*rows) ||
+	if (!fallback || uintptr_t(fallback) % alignof(GDExtensionProductionOutputPlanV1) || !production_dto_valid(*fallback) || !production_dto_valid(fallback->acquire) ||
+			!rows || uintptr_t(rows) % alignof(GDExtensionProductionActionV2) || !count || size_t(count) > SIZE_MAX / sizeof(*rows) ||
 			!production_dto_valid(fallback->acquire.input) || fallback->acquire.input.common.has_previous_consumed_tuple || !fallback->acquire.input.common.history_reset) {
 		return predecessor_result(ERR_INVALID_PARAMETER);
 	}
@@ -2769,7 +2769,7 @@ Error Registry::production_history_fallback_validate_locked(ProductionRequest &r
 
 GDExtensionDeviceSessionResultV1 Registry::production_stage_output_history_static_v2(GDExtensionProductionRequestRefV1 ref, uint64_t ordinal,
 		const GDExtensionProductionOutputHistoryStaticV2 *input, GDExtensionProductionOutputHistoryStateV2 *out) {
-	if (!input || !out || uintptr_t(input) % alignof(*input) || uintptr_t(out) % alignof(*out) ||
+	if (!input || !out || uintptr_t(input) % alignof(GDExtensionProductionOutputHistoryStaticV2) || uintptr_t(out) % alignof(GDExtensionProductionOutputHistoryStateV2) ||
 			!production_dto_valid(*input) || input->kind < 1 || input->kind > 2 || (input->static_mask & ~0x17au) ||
 			(input->kind == 1 && !input->static_mask) || (input->kind == 2 && input->static_mask)) {
 		return predecessor_result(ERR_INVALID_PARAMETER);

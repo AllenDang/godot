@@ -1641,6 +1641,11 @@
 				Sets the resolution of the volumetric fog's froxel buffer. [param size] is modified by the screen's aspect ratio and then used to set the width and height of the buffer. While [param depth] is directly used to set the depth of the buffer.
 			</description>
 		</method>
+		<method name="flush_command_queue_only">
+			<return type="void" />
+			<description>
+			</description>
+		</method>
 		<method name="fog_volume_create">
 			<return type="RID" />
 			<description>
@@ -3288,6 +3293,13 @@
 				Reset the particles on the next update. Equivalent to [method GPUParticles3D.restart].
 			</description>
 		</method>
+		<method name="particles_scene_connect">
+			<return type="Dictionary" />
+			<param index="0" name="receiver_instance" type="RID" />
+			<param index="1" name="config" type="Dictionary" />
+			<description>
+			</description>
+		</method>
 		<method name="particles_set_amount">
 			<return type="void" />
 			<param index="0" name="particles" type="RID" />
@@ -4866,6 +4878,11 @@
 			<param index="1" name="enable" type="bool" />
 			<description>
 				Sets the [member VoxelGIData.use_two_bounces] value to use on the specified [param voxel_gi]'s [RID].
+			</description>
+		</method>
+		<method name="wait_submitted_frames_for_capture">
+			<return type="void" />
+			<description>
 			</description>
 		</method>
 	</methods>

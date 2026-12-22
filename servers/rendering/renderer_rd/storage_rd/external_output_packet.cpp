@@ -889,7 +889,7 @@ Error ExternalPipelinePreparation::_prospective_execution_geometry_matches(const
 	const auto *array = rd->vertex_array_owner.get_or_null(geometry[0].get_vertex_array());
 	RD::VertexDescriptionKey raw_key{ plan.attributes };
 	const auto *format = rd->vertex_format_cache.getptr(raw_key);
-	if (!array || !format || *format != geometry[0].get_vertex_format() || array->description != *format || array->vertex_count != plan.vertex_count ||
+	if (!array || !format || *format != geometry[0].get_vertex_format() || array->description != *format || array->vertex_count < 0 || uint32_t(array->vertex_count) != plan.vertex_count ||
 			(plan.existing_vertex_array.is_valid() && plan.existing_vertex_array != geometry[0].get_vertex_array()) ||
 			(plan.existing_vertex_format && plan.existing_vertex_format != *format) || array->offsets.size() != plan.buffers.size() || (!plan.offsets.is_empty() && plan.offsets.size() != plan.buffers.size())) {
 		return ERR_INVALID_DATA;

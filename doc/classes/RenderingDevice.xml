@@ -717,6 +717,16 @@
 				Returns [code]true[/code] if the [param feature] is supported by the GPU.
 			</description>
 		</method>
+		<method name="has_pending_ordinary_frame_advance" qualifiers="const">
+			<return type="bool" />
+			<description>
+			</description>
+		</method>
+		<method name="has_pending_production_frame_maintenance" qualifiers="const">
+			<return type="bool" />
+			<description>
+			</description>
+		</method>
 		<method name="hit_sbt_create" experimental="">
 			<return type="RID" />
 			<param index="0" name="raytracing_pipeline" type="RID" />

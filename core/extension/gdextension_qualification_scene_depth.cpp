@@ -659,7 +659,7 @@ Error Registry::qualification_scene_depth_service_execute_v2(QualificationBridge
 		// Name each strong hold: child, RT transport, local frame, optional
 		// getter source, then only the exact current/pending bindings.
 		const uint32_t named = 3 + uint32_t(source.is_valid()) + uint32_t(pci && pci->current_frame == frame) + uint32_t(pci && pci->pending_frame == frame);
-		return frame->get_reference_count() == named;
+		return frame->get_reference_count() == int(named);
 	};
 	auto save_usage = [&](const NativeHeightRange::Snapshot &snapshot, bool admitted) {
 		// Replace cumulative native7 fields, never add them again. RT alone owns

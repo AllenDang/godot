@@ -3069,7 +3069,9 @@ RenderingDeviceGraph::RecordHandle RenderingDeviceGraph::add_buffer_get_data_bat
 	command->type = RecordedCommand::TYPE_BUFFER_GET_DATA_BATCH;
 	command->self_stages = driver_compute_batch_transfers ? RDD::PIPELINE_STAGE_COMPUTE_SHADER_BIT : RDD::PIPELINE_STAGE_COPY_BIT;
 	command->copies_count = p_copies.size();
-	memcpy(command->copies(), p_copies.ptr(), copies_bytes);
+	for (uint32_t i = 0; i < p_copies.size(); ++i) {
+		command->copies()[i] = p_copies[i];
+	}
 
 	if (p_unique_src_trackers.size() > 0) {
 		const ResourceUsage read_usage = driver_compute_batch_transfers ? RESOURCE_USAGE_STORAGE_BUFFER_READ : RESOURCE_USAGE_COPY_FROM;
@@ -3098,7 +3100,9 @@ RenderingDeviceGraph::RecordHandle RenderingDeviceGraph::add_buffer_update_batch
 	command->type = RecordedCommand::TYPE_BUFFER_UPDATE_BATCH;
 	command->self_stages = driver_compute_batch_transfers ? RDD::PIPELINE_STAGE_COMPUTE_SHADER_BIT : RDD::PIPELINE_STAGE_COPY_BIT;
 	command->copies_count = p_copies.size();
-	memcpy(command->copies(), p_copies.ptr(), copies_bytes);
+	for (uint32_t i = 0; i < p_copies.size(); ++i) {
+		command->copies()[i] = p_copies[i];
+	}
 
 	if (p_unique_dst_trackers.size() > 0) {
 		const ResourceUsage write_usage = driver_compute_batch_transfers ? RESOURCE_USAGE_STORAGE_BUFFER_READ_WRITE : RESOURCE_USAGE_COPY_TO;
@@ -3142,8 +3146,8 @@ RenderingDeviceGraph::RecordHandle RenderingDeviceGraph::add_wave_status_gather(
 	command->gathers_count = p_gathers.size();
 	command->completion_callback = p_completion_callback;
 	command->completion_userdata = p_completion_userdata;
-	if (gathers_bytes > 0) {
-		memcpy(command->gathers(), p_gathers.ptr(), gathers_bytes);
+	for (uint32_t i = 0; i < p_gathers.size(); ++i) {
+		command->gathers()[i] = p_gathers[i];
 	}
 	if (p_completion_callback != nullptr) {
 		pending_wave_status_commands.push_back(uint32_t(command_index));

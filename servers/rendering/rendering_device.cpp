@@ -416,6 +416,7 @@ static BoundedShaderByteCache &get_container_compile_cache() {
 	return cache;
 }
 
+#ifdef MODULE_GLSLANG_ENABLED
 static bool compute_spirv_cache_key(RenderingDevice::ShaderStage p_stage, RenderingDevice::ShaderLanguage p_language, RenderingDevice::ShaderLanguageVersion p_lang_ver, RenderingDevice::ShaderSpirvVersion p_spv_ver, const CharString &p_expanded_utf8, Sha256Key &r_key) {
 	CryptoCore::SHA256Context ctx;
 	if (ctx.start() != OK) {
@@ -430,6 +431,7 @@ static bool compute_spirv_cache_key(RenderingDevice::ShaderStage p_stage, Render
 	}
 	return ctx.finish(r_key.data) == OK;
 }
+#endif
 
 static bool compute_container_cache_key(const RenderingDevice *p_rd, const Vector<RenderingDevice::ShaderStageSPIRVData> &p_spirv, const String &p_shader_name, uint64_t p_flags, Sha256Key &r_key) {
 	CryptoCore::SHA256Context ctx;
@@ -12321,7 +12323,7 @@ Error RenderingDevice::_native_height_range_enter_checked_call(const Ref<NativeH
 	if (valid != OK) {
 		return valid;
 	}
-	if (p_range->capture_sink != &r_sink || p_range->capture_frame != frame || p_range->capture_epoch != frames[frame].qualification_epoch) {
+	if (p_range->capture_sink != &r_sink || p_range->capture_frame != uint32_t(frame) || p_range->capture_epoch != frames[frame].qualification_epoch) {
 		p_range->uncaptured_prefix = true;
 		return ERR_INVALID_DATA;
 	}
@@ -12360,7 +12362,7 @@ Error RenderingDevice::_native_height_range_enroll_original_record(const Ref<Nat
 		}
 		p_range->uncaptured_prefix |= p_unknown;
 	};
-	if (p_range->capture_sink != &p_sink || p_range->capture_frame != frame || p_range->capture_epoch != frames[frame].qualification_epoch ||
+	if (p_range->capture_sink != &p_sink || p_range->capture_frame != uint32_t(frame) || p_range->capture_epoch != frames[frame].qualification_epoch ||
 			(p_cleanup ? (!p_sink.cleanup_attempted || p_range->capture_cleanup) : (p_business_index != p_range->capture_records || p_business_index >= p_sink.business_count))) {
 		fail(ERR_INVALID_DATA, true);
 		return p_range->append_error;
@@ -12510,7 +12512,7 @@ Error RenderingDevice::_native_height_range_close_checked_capture(const Ref<Nati
 	if (p_range->append_error == OK && r_sink.first_error != OK) {
 		p_range->append_error = r_sink.first_error;
 	}
-	if (p_range->capture_frame != frame || p_range->capture_epoch != frames[frame].qualification_epoch ||
+	if (p_range->capture_frame != uint32_t(frame) || p_range->capture_epoch != frames[frame].qualification_epoch ||
 			r_sink.owns_list || r_sink.restoration_unknown || p_range->capture_records != r_sink.business_count ||
 			p_range->capture_transfers != r_sink.transfer_count || p_range->checked_transfer_count != p_range->capture_transfers || p_range->capture_cleanup != r_sink.cleanup_attempted ||
 			(p_range->has_recorded_effect && !r_sink.restored)) {

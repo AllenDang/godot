@@ -13,6 +13,11 @@
 	<tutorials>
 	</tutorials>
 	<methods>
+		<method name="get_palette_commit_state" qualifiers="const">
+			<return type="Dictionary" />
+			<description>
+			</description>
+		</method>
 		<method name="get_skeleton" qualifiers="const">
 			<return type="RID" />
 			<description>
