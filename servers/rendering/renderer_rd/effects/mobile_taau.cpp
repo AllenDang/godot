@@ -36,7 +36,6 @@
 #include "servers/rendering/renderer_rd/effects/bokeh_dof.h"
 #include "servers/rendering/renderer_rd/effects/exposure_histogram.h"
 #include "servers/rendering/renderer_rd/effects/fsr2_upscaler.h"
-#include "servers/rendering/renderer_rd/effects/metal_fx.h"
 #include "servers/rendering/renderer_rd/effects/postfx_tier.h"
 #include "servers/rendering/renderer_rd/effects/sgsr2_upscaler.h"
 #include "servers/rendering/renderer_rd/effects/temporal_upscaler.h"
@@ -48,6 +47,10 @@
 #include "servers/rendering/renderer_rd/storage_rd/render_scene_buffers_rd.h"
 #include "servers/rendering/renderer_rd/storage_rd/render_scene_data_rd.h"
 #include "servers/rendering/renderer_rd/storage_rd/texture_storage.h"
+
+#ifdef METAL_MFXTEMPORAL_ENABLED
+#include "servers/rendering/renderer_rd/effects/metal_fx.h"
+#endif
 #include "servers/rendering/renderer_rd/uniform_set_cache_rd.h"
 #include "servers/rendering/rendering_server_globals.h"
 

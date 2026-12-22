@@ -32,7 +32,6 @@
 
 #include "core/templates/paged_allocator.h"
 #include "servers/rendering/multi_uma_buffer.h"
-#include "servers/rendering/renderer_rd/ange_unified/ange_directional_shadow_cache.h"
 #include "servers/rendering/renderer_rd/ange_unified/ange_gpu_driver_quirks.h"
 #include "servers/rendering/renderer_rd/ange_unified/ange_unified_types.h"
 #include "servers/rendering/renderer_rd/ange_unified/half_res_local_fog.h"

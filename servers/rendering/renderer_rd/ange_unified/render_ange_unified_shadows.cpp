@@ -28,18 +28,11 @@
 /* SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.                 */
 /**************************************************************************/
 
-#include "core/config/project_settings.h"
 #include "core/object/callable_mp.h"
-#include "core/os/os.h"
+#include "servers/rendering/renderer_rd/ange_unified/ange_directional_shadow_cache.h"
 #include "servers/rendering/renderer_rd/ange_unified/render_ange_unified.h"
-#include "servers/rendering/renderer_rd/ange_unified/water_absorption_lut.h"
-#include "servers/rendering/renderer_rd/effects/exposure_histogram.h"
-#include "servers/rendering/renderer_rd/effects/postfx_tier.h"
 #include "servers/rendering/renderer_rd/effects/separate_translucency.h"
 #include "servers/rendering/renderer_rd/environment/hemioct_cloud_cache.h"
-#include "servers/rendering/renderer_rd/environment/physical_sky_view.h"
-#include "servers/rendering/renderer_rd/forward_mobile/flora_tile_vis.h"
-#include "servers/rendering/renderer_rd/framebuffer_cache_rd.h"
 #include "servers/rendering/renderer_rd/storage_rd/light_storage.h"
 #include "servers/rendering/renderer_rd/storage_rd/mesh_storage.h"
 #include "servers/rendering/renderer_rd/storage_rd/particles_storage.h"
@@ -53,7 +46,6 @@
 
 #include "modules/modules_enabled.gen.h" // IWYU pragma: keep
 
-#include <algorithm>
 #ifdef MODULE_TEXTURE_STREAMING_ENABLED
 #include "modules/texture_streaming/texture_streaming.h"
 #endif

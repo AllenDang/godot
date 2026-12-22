@@ -32,7 +32,6 @@
 
 #include "servers/rendering/renderer_rd/shaders/effects/combine_lut.glsl.gen.h"
 #include "servers/rendering/renderer_rd/storage_rd/render_scene_buffers_rd.h"
-#include "servers/rendering/storage/environment_storage.h"
 
 namespace RendererRD {
 class CombineLUT {

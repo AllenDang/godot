@@ -574,10 +574,12 @@ bool AerialPerspective::render_view(const RenderDataRD *p_data, Ref<View> view, 
 	const Size2i internal = p_data->render_buffers->get_internal_size(), target = p_data->render_buffers->get_target_size();
 	int32_t dimensions[] = { internal.x, internal.y, target.x, target.y, int32_t(p_data->reflection_probe_pass) };
 	PackedByteArray key;
-	key.resize(sizeof(data) + sizeof(dimensions) + sizeof(receivers));
-	memcpy(key.ptrw() + sizeof(data) + sizeof(dimensions), receivers, sizeof(receivers));
-	memcpy(key.ptrw(), &data, sizeof(data));
-	memcpy(key.ptrw() + sizeof(data), dimensions, sizeof(dimensions));
+	ERR_FAIL_COND_V(key.resize(sizeof(data) + sizeof(dimensions) + sizeof(receivers)) != OK, false);
+	uint8_t *key_ptr = key.ptrw();
+	ERR_FAIL_NULL_V(key_ptr, false);
+	memcpy(key_ptr, &data, sizeof(data));
+	memcpy(key_ptr + sizeof(data), dimensions, sizeof(dimensions));
+	memcpy(key_ptr + sizeof(data) + sizeof(dimensions), receivers, sizeof(receivers));
 	// A view skipped for an even number of frames can see the same ping-pong
 	// RID with different transmittance. Only static plates permit view reuse.
 	if (data.cloud_control[0] != 2.0f && view->revision == env->revision && view->key == key && view->state == "READY") {

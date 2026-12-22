@@ -33,7 +33,7 @@
 #include "core/config/project_settings.h"
 #include "core/math/math_defs.h"
 #include "core/os/os.h"
-#include "servers/rendering/renderer_rd/ange_unified/render_ange_unified.h"
+#include "servers/rendering/renderer_rd/ange_unified/near_volumetric_fog.h"
 #include "servers/rendering/renderer_rd/effects/copy_effects.h"
 #include "servers/rendering/renderer_rd/effects/exposure_histogram.h"
 #include "servers/rendering/renderer_rd/environment/hemioct_cloud_cache.h"

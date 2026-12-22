@@ -30,7 +30,6 @@
 
 #include "zbin_light_grid.h"
 
-#include "core/os/os.h"
 #include "core/templates/sort_array.h"
 #include "servers/rendering/renderer_rd/environment/fog.h"
 #include "servers/rendering/renderer_scene_render.h"

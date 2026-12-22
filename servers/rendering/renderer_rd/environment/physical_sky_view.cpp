@@ -35,7 +35,6 @@
 #include "servers/rendering/renderer_rd/environment/atmosphere_shader_library.h"
 #include "servers/rendering/renderer_rd/environment/sky_artistic_grading.h"
 #include "servers/rendering/renderer_rd/environment/sky_view_shader_library.h"
-#include "servers/rendering/renderer_rd/storage_rd/texture_storage.h"
 #include "servers/rendering/renderer_rd/uniform_set_cache_rd.h"
 #include "servers/rendering/rendering_device.h"
 

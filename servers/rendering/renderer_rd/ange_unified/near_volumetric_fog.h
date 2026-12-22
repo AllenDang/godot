@@ -33,7 +33,6 @@
 #include "servers/rendering/renderer_rd/ange_unified/zbin_light_grid.h"
 #include "servers/rendering/renderer_rd/storage_rd/render_data_rd.h"
 #include "servers/rendering/renderer_rd/storage_rd/render_scene_buffers_rd.h"
-#include "servers/rendering/storage/environment_storage.h"
 
 class NearVolumetricFog {
 	struct Programs;
