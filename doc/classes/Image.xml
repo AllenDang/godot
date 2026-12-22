@@ -213,6 +213,13 @@
 				Flips the image vertically.
 			</description>
 		</method>
+		<method name="generate_mipmap_roughness">
+			<return type="int" enum="Error" />
+			<param index="0" name="roughness_channel" type="int" enum="Image.RoughnessChannel" />
+			<param index="1" name="normal_map" type="Image" />
+			<description>
+			</description>
+		</method>
 		<method name="generate_mipmaps">
 			<return type="int" enum="Error" />
 			<param index="0" name="renormalize" type="bool" default="false" />
@@ -911,6 +918,16 @@
 		</constant>
 		<constant name="USED_CHANNELS_RGBA" value="5" enum="UsedChannels">
 			The image uses four channels for red, green, blue, and alpha.
+		</constant>
+		<constant name="ROUGHNESS_CHANNEL_R" value="0" enum="RoughnessChannel">
+		</constant>
+		<constant name="ROUGHNESS_CHANNEL_G" value="1" enum="RoughnessChannel">
+		</constant>
+		<constant name="ROUGHNESS_CHANNEL_B" value="2" enum="RoughnessChannel">
+		</constant>
+		<constant name="ROUGHNESS_CHANNEL_L" value="4" enum="RoughnessChannel">
+		</constant>
+		<constant name="ROUGHNESS_CHANNEL_A" value="3" enum="RoughnessChannel">
 		</constant>
 		<constant name="COMPRESS_SOURCE_GENERIC" value="0" enum="CompressSource">
 			Source texture (before compression) is a regular texture. Default for all textures.

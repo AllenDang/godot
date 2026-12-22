@@ -1,0 +1,46 @@
+<?xml version="1.0" encoding="UTF-8" ?>
+<class name="PhysicalAtmosphereLut" inherits="RefCounted" api_type="core" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xsi:noNamespaceSchemaLocation="../class.xsd">
+	<brief_description>
+	</brief_description>
+	<description>
+	</description>
+	<tutorials>
+	</tutorials>
+	<methods>
+		<method name="bake_medium">
+			<return type="bool" />
+			<param index="0" name="medium" type="PackedFloat32Array" />
+			<param index="1" name="ground_albedo" type="Vector3" />
+			<description>
+			</description>
+		</method>
+		<method name="get_distant_buffer" qualifiers="const">
+			<return type="RID" />
+			<description>
+			</description>
+		</method>
+		<method name="get_distant_texture" qualifiers="const">
+			<return type="RID" />
+			<description>
+			</description>
+		</method>
+		<method name="get_multiscatter" qualifiers="const">
+			<return type="RID" />
+			<description>
+			</description>
+		</method>
+		<method name="get_transmittance" qualifiers="const">
+			<return type="RID" />
+			<description>
+			</description>
+		</method>
+		<method name="reduce_distant">
+			<return type="bool" />
+			<param index="0" name="medium" type="PackedFloat32Array" />
+			<param index="1" name="gain" type="Vector3" />
+			<param index="2" name="environment" type="RID" default="RID()" />
+			<description>
+			</description>
+		</method>
+	</methods>
+</class>

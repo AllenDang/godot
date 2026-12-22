@@ -13050,7 +13050,11 @@ bool RenderingDeviceDriverVulkan::has_feature(Features p_feature) {
 		case SUPPORTS_POINT_SIZE:
 			return true;
 		case SUPPORTS_RAY_QUERY:
-			return VULKAN_RAYTRACING_ENABLED && acceleration_structure_capabilities.acceleration_structure_support && ray_query_support && buffer_device_address_support;
+#if VULKAN_RAYTRACING_ENABLED
+			return acceleration_structure_capabilities.acceleration_structure_support && ray_query_support && buffer_device_address_support;
+#else
+			return false;
+#endif
 		case SUPPORTS_RAYTRACING_PIPELINE:
 			return acceleration_structure_capabilities.acceleration_structure_support && raytracing_capabilities.raytracing_pipeline_support;
 		case SUPPORTS_HDR_OUTPUT:

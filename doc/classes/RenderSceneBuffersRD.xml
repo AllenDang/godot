@@ -110,6 +110,11 @@
 				Returns the directional shadow atlas texture used for rendering 3D shadows, or an empty [RID] if unavailable.
 			</description>
 		</method>
+		<method name="get_flora_air_shader_source" qualifiers="static">
+			<return type="String" />
+			<description>
+			</description>
+		</method>
 		<method name="get_flora_vis_layer">
 			<return type="RID" />
 			<param index="0" name="layer" type="int" />
@@ -273,6 +278,20 @@
 			<return type="bool" />
 			<description>
 				Returns [code]true[/code] if the flora tile visibility subpass is currently active for this buffer.
+			</description>
+		</method>
+		<method name="set_atmosphere_terrain">
+			<return type="void" />
+			<param index="0" name="texture" type="RID" />
+			<param index="1" name="rect" type="Vector4" />
+			<param index="2" name="heights" type="Vector2" />
+			<description>
+			</description>
+		</method>
+		<method name="set_flora_air_callback">
+			<return type="void" />
+			<param index="0" name="callback" type="Callable" />
+			<description>
 			</description>
 		</method>
 		<method name="set_flora_coverage_resolve_callback">

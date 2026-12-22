@@ -51,6 +51,18 @@
 				[b]Note:[/b] The equivalent resource is [CameraAttributes].
 			</description>
 		</method>
+		<method name="camera_attributes_get_dof_diaphragm" qualifiers="const">
+			<return type="Dictionary" />
+			<param index="0" name="camera_attributes" type="RID" />
+			<description>
+			</description>
+		</method>
+		<method name="camera_attributes_get_dof_optics" qualifiers="const">
+			<return type="Dictionary" />
+			<param index="0" name="camera_attributes" type="RID" />
+			<description>
+			</description>
+		</method>
 		<method name="camera_attributes_set_auto_exposure">
 			<return type="void" />
 			<param index="0" name="camera_attributes" type="RID" />
@@ -90,6 +102,28 @@
 			<param index="1" name="use_jitter" type="bool" />
 			<description>
 				Sets the quality level of the DOF blur effect to [param quality]. [param use_jitter] can be used to jitter samples taken during the blur pass to hide artifacts at the cost of looking more fuzzy.
+			</description>
+		</method>
+		<method name="camera_attributes_set_dof_diaphragm">
+			<return type="void" />
+			<param index="0" name="camera_attributes" type="RID" />
+			<param index="1" name="dof_physical_mode" type="bool" />
+			<param index="2" name="focal_length_mm" type="float" />
+			<param index="3" name="aperture_fstop" type="float" />
+			<param index="4" name="focus_distance_m" type="float" />
+			<param index="5" name="aperture_blades" type="int" />
+			<param index="6" name="blade_curvature" type="float" />
+			<param index="7" name="blade_rotation_rad" type="float" />
+			<param index="8" name="cats_eye_vignetting" type="float" />
+			<param index="9" name="max_coc_px" type="float" />
+			<description>
+			</description>
+		</method>
+		<method name="camera_attributes_set_dof_optics">
+			<return type="void" />
+			<param index="0" name="camera_attributes" type="RID" />
+			<param index="1" name="optics" type="Dictionary" />
+			<description>
 			</description>
 		</method>
 		<method name="camera_attributes_set_exposure">
@@ -1307,6 +1341,18 @@
 				Returns version, renderer, supported, finite, infinite, generation, configured, state, error and reason. State is ACTIVE, DISABLED, UNSUPPORTED or FAILED. Missing optional sky capture radiance disables capture scattering only.
 			</description>
 		</method>
+		<method name="environment_get_motion_blur" qualifiers="const">
+			<return type="Dictionary" />
+			<param index="0" name="env" type="RID" />
+			<description>
+			</description>
+		</method>
+		<method name="environment_get_postfx_state" qualifiers="const">
+			<return type="Dictionary" />
+			<param index="0" name="env" type="RID" />
+			<description>
+			</description>
+		</method>
 		<method name="environment_get_unified_lighting_state" qualifiers="const">
 			<return type="Dictionary" />
 			<param index="0" name="env" type="RID" />
@@ -1397,6 +1443,18 @@
 				Sets the maximum layer to use if using Canvas background mode.
 			</description>
 		</method>
+		<method name="environment_set_dynamic_clouds">
+			<return type="void" />
+			<param index="0" name="env" type="RID" />
+			<param index="1" name="mode" type="int" />
+			<param index="2" name="weather_or_plate_tex" type="RID" />
+			<param index="3" name="shape_params" type="Vector4" />
+			<param index="4" name="wind_and_shadow_params" type="Vector4" />
+			<param index="5" name="deck" type="Vector2" default="Vector2(0, 0.45)" />
+			<param index="6" name="ground_albedo" type="Vector3" default="Vector3(0.4, 0.4, 0.4)" />
+			<description>
+			</description>
+		</method>
 		<method name="environment_set_fog">
 			<return type="void" />
 			<param index="0" name="env" type="RID" />
@@ -1453,6 +1511,22 @@
 				All numeric values must be finite. Coefficients, distances, source RGB and sky capture strength are nonnegative; max opacity and capture roughness are in the inclusive range 0 to 1, directional exponent is in the inclusive range 0.000001 to 1000. Capture strength may exceed 1. Unknown or malformed fields fail atomically. No author-unit conversion is performed. Invalid inputs disable analytic fog and report RENDER-FOG-FAILED. An empty dictionary releases analytic fog ownership. See environment_get_height_fog_status.
 			</description>
 		</method>
+		<method name="environment_set_motion_blur">
+			<return type="void" />
+			<param index="0" name="env" type="RID" />
+			<param index="1" name="enabled" type="bool" />
+			<param index="2" name="shutter_angle" type="float" />
+			<param index="3" name="max_radius_px" type="float" />
+			<description>
+			</description>
+		</method>
+		<method name="environment_set_postfx_state">
+			<return type="void" />
+			<param index="0" name="env" type="RID" />
+			<param index="1" name="state" type="Dictionary" />
+			<description>
+			</description>
+		</method>
 		<method name="environment_set_sdfgi">
 			<return type="void" />
 			<param index="0" name="env" type="RID" />
@@ -1497,6 +1571,16 @@
 			<param index="1" name="sky" type="RID" />
 			<description>
 				Sets the [Sky] to be used as the environment's background when using [i]BGMode[/i] sky. Equivalent to [member Environment.sky].
+			</description>
+		</method>
+		<method name="environment_set_sky_artistic_grading">
+			<return type="void" />
+			<param index="0" name="env" type="RID" />
+			<param index="1" name="zenith_tint" type="Vector3" />
+			<param index="2" name="horizon_tint" type="Vector3" />
+			<param index="3" name="sun_azimuth_tint" type="Vector3" />
+			<param index="4" name="horizon_power" type="float" />
+			<description>
 			</description>
 		</method>
 		<method name="environment_set_sky_custom_fov">
@@ -1641,6 +1725,24 @@
 				Sets the resolution of the volumetric fog's froxel buffer. [param size] is modified by the screen's aspect ratio and then used to set the width and height of the buffer. While [param depth] is directly used to set the depth of the buffer.
 			</description>
 		</method>
+		<method name="environment_set_volumetric_light_mode">
+			<return type="void" />
+			<param index="0" name="env" type="RID" />
+			<param index="1" name="mode" type="int" />
+			<param index="2" name="intensity" type="float" />
+			<param index="3" name="temporal_weight" type="float" />
+			<param index="4" name="extinction_phase_quality" type="Vector3" default="Vector3(1, 0.68, -1)" />
+			<description>
+			</description>
+		</method>
+		<method name="environment_set_weather">
+			<return type="void" />
+			<param index="0" name="env" type="RID" />
+			<param index="1" name="weather" type="Vector4" />
+			<param index="2" name="wind" type="Vector4" />
+			<description>
+			</description>
+		</method>
 		<method name="flush_command_queue_only">
 			<return type="void" />
 			<description>
@@ -1652,6 +1754,18 @@
 				Creates a new fog volume and adds it to the RenderingServer. It can be accessed with the RID that is returned. This RID will be used in all [code]fog_volume_*[/code] RenderingServer functions.
 				Once finished with your RID, you will want to free the RID using the RenderingServer's [method free_rid] method.
 				[b]Note:[/b] The equivalent node is [FogVolume].
+			</description>
+		</method>
+		<method name="fog_volume_set_local_fog">
+			<return type="void" />
+			<param index="0" name="volume" type="RID" />
+			<param index="1" name="density" type="float" />
+			<param index="2" name="falloff" type="float" />
+			<param index="3" name="color" type="Color" />
+			<param index="4" name="softness" type="float" />
+			<param index="5" name="follow_terrain" type="bool" />
+			<param index="6" name="noise_phase" type="Vector4" default="Vector4(0.55, 1, 1, 0.55)" />
+			<description>
 			</description>
 		</method>
 		<method name="fog_volume_set_material">
@@ -1749,6 +1863,17 @@
 			<return type="Dictionary" />
 			<description>
 				Returns supported, version, renderer, reason, width, height, and view_bytes for native Mobile physical-sky probe views. Forward+ and Compatibility report unsupported.
+			</description>
+		</method>
+		<method name="get_postfx_capabilities" qualifiers="const">
+			<return type="Dictionary" />
+			<description>
+			</description>
+		</method>
+		<method name="get_postfx_display_info" qualifiers="const">
+			<return type="Dictionary" />
+			<param index="0" name="window" type="int" default="0" />
+			<description>
 			</description>
 		</method>
 		<method name="get_rendering_device" qualifiers="const">
@@ -2476,6 +2601,12 @@
 				Returns the value of a certain material's parameter.
 			</description>
 		</method>
+		<method name="material_get_postfx_hints" qualifiers="const">
+			<return type="Dictionary" />
+			<param index="0" name="material" type="RID" />
+			<description>
+			</description>
+		</method>
 		<method name="material_set_next_pass">
 			<return type="void" />
 			<param index="0" name="material" type="RID" />
@@ -2491,6 +2622,15 @@
 			<param index="2" name="value" type="Variant" />
 			<description>
 				Sets a material's parameter.
+			</description>
+		</method>
+		<method name="material_set_postfx_hints">
+			<return type="void" />
+			<param index="0" name="material" type="RID" />
+			<param index="1" name="translucency_stage" type="int" />
+			<param index="2" name="reactive" type="float" />
+			<param index="3" name="motion_vectors" type="bool" />
+			<description>
 			</description>
 		</method>
 		<method name="material_set_render_priority">
@@ -4337,6 +4477,18 @@
 				[b]Note:[/b] The equivalent node is [Viewport].
 			</description>
 		</method>
+		<method name="viewport_get_display_paper_white" qualifiers="const">
+			<return type="float" />
+			<param index="0" name="viewport" type="RID" />
+			<description>
+			</description>
+		</method>
+		<method name="viewport_get_drs_info" qualifiers="const">
+			<return type="Dictionary" />
+			<param index="0" name="viewport" type="RID" />
+			<description>
+			</description>
+		</method>
 		<method name="viewport_get_measured_render_time_cpu" qualifiers="const">
 			<return type="float" />
 			<param index="0" name="viewport" type="RID" />
@@ -4352,6 +4504,18 @@
 				Returns the GPU time taken to render the last frame in milliseconds. To get a complete readout of GPU time spent to render the scene, sum the render times of all viewports that are drawn every frame. Unlike [method Engine.get_frames_per_second], this method accurately reflects GPU utilization even if framerate is capped via V-Sync or [member Engine.max_fps]. See also [method viewport_get_measured_render_time_cpu].
 				[b]Note:[/b] Requires measurements to be enabled on the specified [param viewport] using [method viewport_set_measure_render_time]. Otherwise, this method returns [code]0.0[/code].
 				[b]Note:[/b] When GPU utilization is low enough during a certain period of time, GPUs will decrease their power state (which in turn decreases core and memory clock speeds). This can cause the reported GPU time to increase if GPU utilization is kept low enough by a framerate cap (compared to what it would be at the GPU's highest power state). Keep this in mind when benchmarking using [method viewport_get_measured_render_time_gpu]. This behavior can be overridden in the graphics driver settings at the cost of higher power usage.
+			</description>
+		</method>
+		<method name="viewport_get_postfx" qualifiers="const">
+			<return type="Dictionary" />
+			<param index="0" name="viewport" type="RID" />
+			<description>
+			</description>
+		</method>
+		<method name="viewport_get_postfx_tier" qualifiers="const">
+			<return type="Dictionary" />
+			<param index="0" name="viewport" type="RID" />
+			<description>
 			</description>
 		</method>
 		<method name="viewport_get_render_info">
@@ -4396,6 +4560,33 @@
 			<description>
 				Returns the viewport's update mode.
 				[b]Warning:[/b] Calling this from any thread other than the rendering thread will be detrimental to performance.
+			</description>
+		</method>
+		<method name="viewport_get_water_budget_level" qualifiers="static">
+			<return type="int" />
+			<param index="0" name="viewport" type="RID" />
+			<description>
+			</description>
+		</method>
+		<method name="viewport_get_water_budget_state" qualifiers="static">
+			<return type="Dictionary" />
+			<param index="0" name="viewport" type="RID" />
+			<description>
+			</description>
+		</method>
+		<method name="viewport_is_compositing_linear" qualifiers="const">
+			<return type="bool" />
+			<param index="0" name="viewport" type="RID" />
+			<description>
+			</description>
+		</method>
+		<method name="viewport_record_water_budget_sample" qualifiers="static">
+			<return type="void" />
+			<param index="0" name="viewport" type="RID" />
+			<param index="1" name="coverage" type="float" />
+			<param index="2" name="frame_ms" type="float" />
+			<param index="3" name="water_ms" type="float" />
+			<description>
 			</description>
 		</method>
 		<method name="viewport_remove_canvas">
@@ -4502,6 +4693,16 @@
 				If [code]true[/code], the viewport's 3D elements are not rendered.
 			</description>
 		</method>
+		<method name="viewport_set_drs">
+			<return type="void" />
+			<param index="0" name="viewport" type="RID" />
+			<param index="1" name="enabled" type="bool" />
+			<param index="2" name="target_fps" type="float" />
+			<param index="3" name="min_scale" type="float" />
+			<param index="4" name="max_scale" type="float" />
+			<description>
+			</description>
+		</method>
 		<method name="viewport_set_environment_mode">
 			<return type="void" />
 			<param index="0" name="viewport" type="RID" />
@@ -4524,6 +4725,14 @@
 			<param index="1" name="transform" type="Transform2D" />
 			<description>
 				Sets the viewport's global transformation matrix.
+			</description>
+		</method>
+		<method name="viewport_set_hdr_ui_calibration">
+			<return type="void" />
+			<param index="0" name="viewport" type="RID" />
+			<param index="1" name="paper_white_nits" type="float" />
+			<param index="2" name="scrim_nits" type="float" />
+			<description>
 			</description>
 		</method>
 		<method name="viewport_set_measure_render_time">
@@ -4589,6 +4798,23 @@
 			<description>
 				Sets the [param size] of the shadow atlas's images (used for omni and spot lights) on the viewport specified by the [param viewport] RID. The value is rounded up to the nearest power of 2. If [param use_16_bits] is [code]true[/code], use 16 bits for the omni/spot shadow depth map. Enabling this results in shadows having less precision and may result in shadow acne, but can lead to performance improvements on some devices.
 				[b]Note:[/b] If this is set to [code]0[/code], no positional shadows will be visible at all. This can improve performance significantly on low-end systems by reducing both the CPU and GPU load (as fewer draw calls are needed to draw the scene without shadows).
+			</description>
+		</method>
+		<method name="viewport_set_postfx">
+			<return type="void" />
+			<param index="0" name="viewport" type="RID" />
+			<param index="1" name="profile" type="int" />
+			<param index="2" name="upscaler" type="int" />
+			<param index="3" name="mip_lod_bias_offset" type="float" />
+			<param index="4" name="sharpness" type="float" />
+			<description>
+			</description>
+		</method>
+		<method name="viewport_set_postfx_tier">
+			<return type="void" />
+			<param index="0" name="viewport" type="RID" />
+			<param index="1" name="tier" type="int" />
+			<description>
 			</description>
 		</method>
 		<method name="viewport_set_render_direct_to_screen">
@@ -4718,6 +4944,13 @@
 				If [code]true[/code], enables occlusion culling on the specified viewport. Equivalent to [member ProjectSettings.rendering/occlusion_culling/use_occlusion_culling].
 			</description>
 		</method>
+		<method name="viewport_set_use_parent_output">
+			<return type="void" />
+			<param index="0" name="viewport" type="RID" />
+			<param index="1" name="enable" type="bool" />
+			<description>
+			</description>
+		</method>
 		<method name="viewport_set_use_taa">
 			<return type="void" />
 			<param index="0" name="viewport" type="RID" />
@@ -4757,6 +4990,45 @@
 			<description>
 				Sets the update mode for Variable Rate Shading (VRS) for the viewport. VRS requires the input texture to be converted to the format usable by the VRS method supported by the hardware. The update mode defines how often this happens. If the GPU does not support VRS, or VRS is not enabled, this property is ignored.
 				If set to [constant RenderingServer.VIEWPORT_VRS_UPDATE_ONCE], the input texture is copied once and the mode is changed to [constant RenderingServer.VIEWPORT_VRS_UPDATE_DISABLED].
+			</description>
+		</method>
+		<method name="viewport_set_water_budget_frozen" qualifiers="static">
+			<return type="void" />
+			<param index="0" name="viewport" type="RID" />
+			<param index="1" name="frozen" type="bool" />
+			<description>
+			</description>
+		</method>
+		<method name="viewport_set_water_height_grid" qualifiers="static">
+			<return type="void" />
+			<param index="0" name="target" type="RID" />
+			<param index="1" name="camera" type="RID" />
+			<param index="2" name="texture" type="RID" />
+			<param index="3" name="origin_xz" type="Vector2" />
+			<param index="4" name="inv_span" type="float" />
+			<param index="5" name="wind" type="Vector4" />
+			<param index="6" name="ocean_normals" type="RID" />
+			<param index="7" name="sea_origin" type="Vector2" />
+			<param index="8" name="wave_texture" type="RID" />
+			<description>
+			</description>
+		</method>
+		<method name="viewport_set_water_medium" qualifiers="static">
+			<return type="void" />
+			<param index="0" name="target" type="RID" />
+			<param index="1" name="camera" type="RID" />
+			<param index="2" name="waterline" type="Vector4" />
+			<param index="3" name="extinction" type="Vector4" />
+			<param index="4" name="scatter" type="Vector4" />
+			<param index="5" name="profile" type="PackedFloat32Array" default="PackedFloat32Array()" />
+			<param index="6" name="control" type="Vector4" default="Vector4(0, 0, 0, 0)" />
+			<param index="7" name="endpoints" type="Vector4" default="Vector4(0, 0, 0, 0)" />
+			<param index="8" name="domain" type="Vector4" default="Vector4(0, 0, 0, 0)" />
+			<param index="9" name="wake" type="Vector4" default="Vector4(0, 0, 0, 0)" />
+			<param index="10" name="displacement" type="RID" default="RID()" />
+			<param index="11" name="bed" type="RID" default="RID()" />
+			<param index="12" name="wave" type="RID" default="RID()" />
+			<description>
 			</description>
 		</method>
 		<method name="visibility_notifier_create">
@@ -6021,6 +6293,12 @@
 		</constant>
 		<constant name="ENV_TONE_MAPPER_AGX" value="4" enum="EnvironmentToneMapper">
 			Uses an adjustable film-like tonemapping curve and desaturates bright values for a more realistic appearance. Better than other tonemappers at maintaining the hue of colors as they become brighter. The slowest tonemapping option.
+		</constant>
+		<constant name="ENV_TONE_MAPPER_GT7" value="5" enum="EnvironmentToneMapper">
+		</constant>
+		<constant name="ENV_TONE_MAPPER_ACES2" value="6" enum="EnvironmentToneMapper">
+		</constant>
+		<constant name="ENV_TONE_MAPPER_PBR_NEUTRAL" value="7" enum="EnvironmentToneMapper">
 		</constant>
 		<constant name="ENV_SSR_ROUGHNESS_QUALITY_DISABLED" value="0" enum="EnvironmentSSRRoughnessQuality">
 			Lowest quality of roughness filter for screen-space reflections. Rough materials will not have blurrier screen-space reflections compared to smooth (non-rough) materials. This is the fastest option.

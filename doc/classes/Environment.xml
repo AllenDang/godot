@@ -472,6 +472,12 @@
 		<constant name="TONE_MAPPER_AGX" value="4" enum="ToneMapper">
 			Uses an adjustable film-like tonemapping curve and desaturates bright values for a more realistic appearance. Better than other tonemappers at maintaining the hue of colors as they become brighter. The slowest tonemapping option.
 		</constant>
+		<constant name="TONE_MAPPER_GT7" value="5" enum="ToneMapper">
+		</constant>
+		<constant name="TONE_MAPPER_ACES2" value="6" enum="ToneMapper">
+		</constant>
+		<constant name="TONE_MAPPER_PBR_NEUTRAL" value="7" enum="ToneMapper">
+		</constant>
 		<constant name="GLOW_BLEND_MODE_ADDITIVE" value="0" enum="GlowBlendMode">
 			Adds the glow effect to the scene.
 		</constant>
