@@ -39,7 +39,7 @@
 
 #include <cstdlib>
 #ifdef TESTS_ENABLED
-#include "memory_allocation_test_hooks.h"
+#include "core/os/memory_allocation_test_hooks.h"
 #endif
 
 #ifdef DEBUG_ENABLED

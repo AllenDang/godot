@@ -353,8 +353,7 @@ signal wake
 func suspend():
 	await wake
 	return 42
-)"
-	);
+)");
 	REQUIRE(script->reload() == OK);
 	Ref<RefCounted> owner = memnew(RefCounted);
 	owner->set_script(script);

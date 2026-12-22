@@ -30,9 +30,9 @@
 
 #include "external_output_storage.h"
 
+#include "servers/rendering/renderer_rd/effects/particles_external_guard.h"
 #include "servers/rendering/renderer_rd/storage_rd/external_output_config.h"
 #include "servers/rendering/renderer_rd/storage_rd/particles_ribbon_rd.h"
-#include "servers/rendering/renderer_rd/effects/particles_external_guard.h"
 
 namespace RendererRD {
 

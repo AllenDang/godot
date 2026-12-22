@@ -28,27 +28,27 @@
 /* SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.                 */
 /**************************************************************************/
 
+#include "core/extension/gdextension_output_history_fallback.h"
+#include "core/extension/gdextension_output_history_guard_uses.h"
 #include "core/extension/gdextension_production_output_ribbon.h"
 #include "core/extension/gdextension_production_request.h"
-#include "core/extension/gdextension_output_history_guard_uses.h"
-#include "core/extension/gdextension_output_history_fallback.h"
 #include "core/os/os.h"
 #include "servers/rendering/native_output_cull.h"
+#include "servers/rendering/renderer_rd/effects/particles_external_guard.h"
+#include "servers/rendering/renderer_rd/effects/particles_external_guard_indexed144.h"
 #include "servers/rendering/renderer_rd/forward_clustered/render_forward_clustered.h"
 #include "servers/rendering/renderer_rd/forward_mobile/render_forward_mobile.h"
 #include "servers/rendering/renderer_rd/renderer_compositor_rd.h"
 #include "servers/rendering/renderer_rd/storage_rd/external_output_owner.h"
-#include "servers/rendering/renderer_rd/effects/particles_external_guard.h"
-#include "servers/rendering/renderer_rd/effects/particles_external_guard_indexed144.h"
 #include "servers/rendering/renderer_rd/storage_rd/external_output_storage.h"
 #include "servers/rendering/renderer_rd/storage_rd/particles_decal_bridge_rd.h"
 #include "servers/rendering/renderer_rd/storage_rd/particles_mesh_light_sort_rd.h"
 #include "servers/rendering/renderer_rd/storage_rd/particles_ribbon_rd.h"
 #include "servers/rendering/renderer_rd/storage_rd/particles_storage.h"
 #include "servers/rendering/renderer_rd/storage_rd/texture_storage.h"
+#include "servers/rendering/renderer_scene_cull.h"
 #include "servers/rendering/rendering_device.h"
 #include "servers/rendering/rendering_server_globals.h"
-#include "servers/rendering/renderer_scene_cull.h"
 
 #include <atomic>
 #include <cstdio>
@@ -58,7 +58,9 @@ namespace GDExtensionDeviceExit {
 namespace {
 bool output_history_invalid_trace_once() {
 	const char *enabled = std::getenv("ANGE_TRACE_OUTPUT_HISTORY_INVALID");
-	if (!enabled || enabled[0] != '1') { return false; }
+	if (!enabled || enabled[0] != '1') {
+		return false;
+	}
 	static std::atomic_flag emitted = ATOMIC_FLAG_INIT;
 	return !emitted.test_and_set(std::memory_order_relaxed);
 }
@@ -275,9 +277,11 @@ GDExtensionDeviceSessionResultV1 Registry::production_capture_camera(GDExtension
 		const auto &sample = action.preinput_camera_sample;
 		const auto &frozen = input.common.current_camera;
 		return status(source->get_viewport().get_id() == viewport_rid &&
-				token.view_id == frozen.view_id && token.view_epoch == frozen.view_epoch && token.capture_ordinal == frozen.capture_ordinal &&
-				key.view_id == token.view_id && key.view_epoch == token.view_epoch && key.view_epoch == input.view_epoch && key.present_seq == input.common.present_seq &&
-				sample.camera.view_id == frozen.view_id && sample.camera.view_epoch == frozen.view_epoch && sample.camera.capture_ordinal == frozen.capture_ordinal && sample.present_seq == input.common.present_seq ? OK : ERR_INVALID_DATA);
+								token.view_id == frozen.view_id && token.view_epoch == frozen.view_epoch && token.capture_ordinal == frozen.capture_ordinal &&
+								key.view_id == token.view_id && key.view_epoch == token.view_epoch && key.view_epoch == input.view_epoch && key.present_seq == input.common.present_seq &&
+								sample.camera.view_id == frozen.view_id && sample.camera.view_epoch == frozen.view_epoch && sample.camera.capture_ordinal == frozen.capture_ordinal && sample.present_seq == input.common.present_seq
+						? OK
+						: ERR_INVALID_DATA);
 	}
 	// Original storage/pipeline preparation may already own native effects.
 	// Only business freeze/append closes this pre-RECORD capture window;
@@ -814,8 +818,7 @@ Error output_decode(const GDExtensionOutputAcquireInputV1 &input, RendererRD::Ex
 	if (!production_dto_valid(input) || input.reserved || common.reserved || !input.particles || !common.generation || common.history_reset > 10 || common.has_actual_previous_camera > 1 || common.has_previous_consumed_tuple > 1 || (input.pass_mask & ~RendererRD::ExternalOutputConfig::PASS_KNOWN_MASK) || (!staged && (!common.current_camera.view_id || !common.current_camera.view_epoch || !common.current_camera.capture_ordinal))) {
 		return ERR_INVALID_PARAMETER;
 	}
-	if (staged && (common.current_camera.view_id || common.current_camera.view_epoch || common.current_camera.capture_ordinal ||
-			common.present_seq || input.view_epoch || common.has_actual_previous_camera)) {
+	if (staged && (common.current_camera.view_id || common.current_camera.view_epoch || common.current_camera.capture_ordinal || common.present_seq || input.view_epoch || common.has_actual_previous_camera)) {
 		return ERR_INVALID_PARAMETER;
 	}
 	if (common.has_actual_previous_camera && (!common.actual_previous_camera.view_id || !common.actual_previous_camera.view_epoch || !common.actual_previous_camera.capture_ordinal)) {
@@ -969,15 +972,21 @@ bool Registry::production_output_predecessor_matches_locked(const ProductionRequ
 		if (owner.config.capacity ||
 				(!RendererRD::ExternalOutputConfig::is_instance_profile(owner.config.profile) && owner.config.profile != RendererRD::ExternalOutputConfig::INDEXED_144) ||
 				role.bytes || role.resource_slot != UINT32_MAX || resource.output_predecessor_action >= request.action_count ||
-				resource.output_predecessor_use >= request.use_count) { return false; }
+				resource.output_predecessor_use >= request.use_count) {
+			return false;
+		}
 		for (uint32_t r : { uint32_t(RendererRD::ExternalOutputStorage::CURRENT_RECORDS), uint32_t(RendererRD::ExternalOutputStorage::PREVIOUS_RECORDS) }) {
 			const auto &records = slot.storage->resources[r];
-			if (records.bytes || records.rid.is_valid() || records.witness.cell.is_valid()) { return false; }
+			if (records.bytes || records.rid.is_valid() || records.witness.cell.is_valid()) {
+				return false;
+			}
 		}
 		if (owner.config.profile == RendererRD::ExternalOutputConfig::INDEXED_144) {
 			for (uint32_t r : { uint32_t(RendererRD::ExternalOutputStorage::INDEXED_VERTEX_HISTORY_VALIDITY), uint32_t(RendererRD::ExternalOutputStorage::INDEXED_STAGING) }) {
 				const auto &records = slot.storage->resources[r];
-				if (records.bytes || records.rid.is_valid() || records.witness.cell.is_valid()) { return false; }
+				if (records.bytes || records.rid.is_valid() || records.witness.cell.is_valid()) {
+					return false;
+				}
 			}
 		}
 		ProductionOutputGuardSource guard;
@@ -985,16 +994,24 @@ bool Registry::production_output_predecessor_matches_locked(const ProductionRequ
 				!production_output_guard_origin_matches_locked(*cell.pin.request, resource, source_action) ||
 				resource.primary != guard.buffer || resource.backing_serial != guard.backing || !guard.witness ||
 				resource.output_predecessor_witness.cell != guard.witness->cell || resource.declaration.physical_bytes != 32 ||
-				(resource.declaration.required_usage & ~uint64_t(rd.storage_buffer_owner.get_or_null(guard.buffer)->usage))) { return false; }
+				(resource.declaration.required_usage & ~uint64_t(rd.storage_buffer_owner.get_or_null(guard.buffer)->usage))) {
+			return false;
+		}
 		const auto &action = request.actions[resource.output_predecessor_action].declaration;
 		if (action.action_kind != GDEXTENSION_PRODUCTION_NATIVE_OUTPUT_V1 || resource.output_predecessor_use < action.first_use ||
-				resource.output_predecessor_use - action.first_use >= action.use_count) { return false; }
+				resource.output_predecessor_use - action.first_use >= action.use_count) {
+			return false;
+		}
 		const uint32_t index = uint32_t(&resource - request.resources);
 		for (uint32_t i = 0; i < request.use_count; ++i) {
 			const auto &use = request.uses[i];
-			if (use.declaration.resource_slot != index) { continue; }
+			if (use.declaration.resource_slot != index) {
+				continue;
+			}
 			if (i != resource.output_predecessor_use || use.request != &request || use.declaration.access != GDEXTENSION_PRODUCTION_READ_V1 ||
-					use.declaration.byte_offset || use.declaration.byte_size != 32) { return false; }
+					use.declaration.byte_offset || use.declaration.byte_size != 32) {
+				return false;
+			}
 		}
 		const auto &use = request.uses[resource.output_predecessor_use];
 		return use.request == &request && use.declaration.resource_slot == index && use.declaration.access == GDEXTENSION_PRODUCTION_READ_V1 &&
@@ -1047,12 +1064,19 @@ Error Registry::production_output_predecessor_accept_locked(ProductionRequest &r
 	if (staged) {
 		RendererRD::ExternalOutputRequest parsed;
 		if (!request.actions[action_index].staged_predecessor_intent || !request.actions[action_index].host_view_prepared ||
-				output_decode(*current, parsed, true) != OK || current->common.history_reset || !current->common.has_previous_consumed_tuple) { if (output_history_invalid_trace_once()) { std::fprintf(stderr, "[OUTPUT-HISTORY-INVALID] site=accept.data.1 request=%llu action=%llu resource=%u use=%u\n", (unsigned long long)request.serial, (unsigned long long)action_index, resource_index, use_index); } return ERR_INVALID_DATA; }
+				output_decode(*current, parsed, true) != OK || current->common.history_reset || !current->common.has_previous_consumed_tuple) {
+			if (output_history_invalid_trace_once()) {
+				std::fprintf(stderr, "[OUTPUT-HISTORY-INVALID] site=accept.data.1 request=%llu action=%llu resource=%u use=%u\n", (unsigned long long)request.serial, (unsigned long long)action_index, resource_index, use_index);
+			}
+			return ERR_INVALID_DATA;
+		}
 	}
 	RendererRD::ExternalConsumedColorProofSnapshot observed;
 	const Error checked = source.copy_native_color_consumption(observed);
 	if (checked != OK) {
-		if (checked == ERR_INVALID_DATA && output_history_invalid_trace_once()) { std::fprintf(stderr, "[OUTPUT-HISTORY-INVALID] site=accept.color_snapshot request=%llu action=%llu\n", (unsigned long long)request.serial, (unsigned long long)action_index); }
+		if (checked == ERR_INVALID_DATA && output_history_invalid_trace_once()) {
+			std::fprintf(stderr, "[OUTPUT-HISTORY-INVALID] site=accept.color_snapshot request=%llu action=%llu\n", (unsigned long long)request.serial, (unsigned long long)action_index);
+		}
 		return checked;
 	}
 	if (!source.owner || source.slot >= source.owner->slot_count || source.view_cell >= source.owner->view_capacity ||
@@ -1081,9 +1105,11 @@ Error Registry::production_output_predecessor_accept_locked(ProductionRequest &r
 		return ERR_INVALID_DATA;
 	}
 	const auto &camera = observed.get_common().current_camera_token;
-	if (!staged && (current->common.actual_previous_camera.view_id != camera.view_id || current->common.actual_previous_camera.view_epoch != camera.view_epoch ||
-			current->common.actual_previous_camera.capture_ordinal != camera.capture_ordinal)) {
-		if (output_history_invalid_trace_once()) { std::fprintf(stderr, "[OUTPUT-HISTORY-INVALID] site=accept.data.2 request=%llu action=%llu resource=%u use=%u\n", (unsigned long long)request.serial, (unsigned long long)action_index, resource_index, use_index); } return ERR_INVALID_DATA;
+	if (!staged && (current->common.actual_previous_camera.view_id != camera.view_id || current->common.actual_previous_camera.view_epoch != camera.view_epoch || current->common.actual_previous_camera.capture_ordinal != camera.capture_ordinal)) {
+		if (output_history_invalid_trace_once()) {
+			std::fprintf(stderr, "[OUTPUT-HISTORY-INVALID] site=accept.data.2 request=%llu action=%llu resource=%u use=%u\n", (unsigned long long)request.serial, (unsigned long long)action_index, resource_index, use_index);
+		}
+		return ERR_INVALID_DATA;
 	}
 	auto &action = request.actions[action_index];
 	auto &resource = request.resources[resource_index];
@@ -1092,40 +1118,79 @@ Error Registry::production_output_predecessor_accept_locked(ProductionRequest &r
 			use_index < action.declaration.first_use || use_index - action.declaration.first_use >= action.declaration.use_count ||
 			use.request != &request || use.declaration.resource_slot != resource_index || use.declaration.access != GDEXTENSION_PRODUCTION_READ_V1 ||
 			!old_slot.storage || old_slot.original_action_ordinal >= old_cell.pin.request->action_count) {
-		if (output_history_invalid_trace_once()) { std::fprintf(stderr, "[OUTPUT-HISTORY-INVALID] site=accept.data.3 request=%llu action=%llu resource=%u use=%u\n", (unsigned long long)request.serial, (unsigned long long)action_index, resource_index, use_index); } return ERR_INVALID_DATA;
+		if (output_history_invalid_trace_once()) {
+			std::fprintf(stderr, "[OUTPUT-HISTORY-INVALID] site=accept.data.3 request=%llu action=%llu resource=%u use=%u\n", (unsigned long long)request.serial, (unsigned long long)action_index, resource_index, use_index);
+		}
+		return ERR_INVALID_DATA;
 	}
 	if (!resource.output_predecessor_view.is_empty()) {
 		return resource.output_predecessor_action == action_index && resource.output_predecessor_view.owner == source.owner &&
-				resource.output_predecessor_view.slot == source.slot && production_output_predecessor_matches_locked(request, resource, rd) ? OK : ERR_ALREADY_IN_USE;
+						resource.output_predecessor_view.slot == source.slot && production_output_predecessor_matches_locked(request, resource, rd)
+				? OK
+				: ERR_ALREADY_IN_USE;
 	}
-	if (action.prepared && !(action.output_prepare_version == 3 && !action.output_plan_prepared && output_input_equal(action.output_input, *current))) { if (output_history_invalid_trace_once()) { std::fprintf(stderr, "[OUTPUT-HISTORY-INVALID] site=accept.data.4 request=%llu action=%llu resource=%u use=%u\n", (unsigned long long)request.serial, (unsigned long long)action_index, resource_index, use_index); } return ERR_INVALID_DATA; }
+	if (action.prepared && !(action.output_prepare_version == 3 && !action.output_plan_prepared && output_input_equal(action.output_input, *current))) {
+		if (output_history_invalid_trace_once()) {
+			std::fprintf(stderr, "[OUTPUT-HISTORY-INVALID] site=accept.data.4 request=%llu action=%llu resource=%u use=%u\n", (unsigned long long)request.serial, (unsigned long long)action_index, resource_index, use_index);
+		}
+		return ERR_INVALID_DATA;
+	}
 	const auto &role = old_cell.pin.request->actions[old_slot.original_action_ordinal].output_roles[0];
 	if (!source.owner->config.capacity) {
-		if (role.bytes || role.resource_slot != UINT32_MAX || !old_slot.guard_resources_ready) { if (output_history_invalid_trace_once()) { std::fprintf(stderr, "[OUTPUT-HISTORY-INVALID] site=accept.data.5 request=%llu action=%llu resource=%u use=%u\n", (unsigned long long)request.serial, (unsigned long long)action_index, resource_index, use_index); } return ERR_INVALID_DATA; }
+		if (role.bytes || role.resource_slot != UINT32_MAX || !old_slot.guard_resources_ready) {
+			if (output_history_invalid_trace_once()) {
+				std::fprintf(stderr, "[OUTPUT-HISTORY-INVALID] site=accept.data.5 request=%llu action=%llu resource=%u use=%u\n", (unsigned long long)request.serial, (unsigned long long)action_index, resource_index, use_index);
+			}
+			return ERR_INVALID_DATA;
+		}
 		for (uint32_t r : { uint32_t(RendererRD::ExternalOutputStorage::CURRENT_RECORDS), uint32_t(RendererRD::ExternalOutputStorage::PREVIOUS_RECORDS) }) {
 			const auto &records = old_slot.storage->resources[r];
-			if (records.bytes || records.rid.is_valid() || records.witness.cell.is_valid()) { if (output_history_invalid_trace_once()) { std::fprintf(stderr, "[OUTPUT-HISTORY-INVALID] site=accept.data.6 request=%llu action=%llu resource=%u use=%u\n", (unsigned long long)request.serial, (unsigned long long)action_index, resource_index, use_index); } return ERR_INVALID_DATA; }
+			if (records.bytes || records.rid.is_valid() || records.witness.cell.is_valid()) {
+				if (output_history_invalid_trace_once()) {
+					std::fprintf(stderr, "[OUTPUT-HISTORY-INVALID] site=accept.data.6 request=%llu action=%llu resource=%u use=%u\n", (unsigned long long)request.serial, (unsigned long long)action_index, resource_index, use_index);
+				}
+				return ERR_INVALID_DATA;
+			}
 		}
 		if (source.owner->config.profile == RendererRD::ExternalOutputConfig::INDEXED_144) {
 			for (uint32_t r : { uint32_t(RendererRD::ExternalOutputStorage::INDEXED_VERTEX_HISTORY_VALIDITY), uint32_t(RendererRD::ExternalOutputStorage::INDEXED_STAGING) }) {
 				const auto &records = old_slot.storage->resources[r];
-				if (records.bytes || records.rid.is_valid() || records.witness.cell.is_valid()) { if (output_history_invalid_trace_once()) { std::fprintf(stderr, "[OUTPUT-HISTORY-INVALID] site=accept.data.7 request=%llu action=%llu resource=%u use=%u\n", (unsigned long long)request.serial, (unsigned long long)action_index, resource_index, use_index); } return ERR_INVALID_DATA; }
+				if (records.bytes || records.rid.is_valid() || records.witness.cell.is_valid()) {
+					if (output_history_invalid_trace_once()) {
+						std::fprintf(stderr, "[OUTPUT-HISTORY-INVALID] site=accept.data.7 request=%llu action=%llu resource=%u use=%u\n", (unsigned long long)request.serial, (unsigned long long)action_index, resource_index, use_index);
+					}
+					return ERR_INVALID_DATA;
+				}
 			}
 		}
 		ProductionOutputGuardSource guard;
 		const auto &old_action = old_cell.pin.request->actions[old_slot.original_action_ordinal];
 		if (!production_output_guard_source_locked(*old_cell.pin.request, old_slot.original_action_ordinal, rd, guard) ||
-				!production_output_guard_origin_matches_locked(*old_cell.pin.request, resource, old_action)) { return ERR_UNAUTHORIZED; }
+				!production_output_guard_origin_matches_locked(*old_cell.pin.request, resource, old_action)) {
+			return ERR_UNAUTHORIZED;
+		}
 		const auto *buffer = rd.storage_buffer_owner.get_or_null(guard.buffer);
 		if (resource.request != &request || resource.request_serial != request.serial || resource.imported || resource.owned_serial || resource.use_count || resource.output_alias_prepared ||
 				resource.declaration.resource_kind != GDEXTENSION_PRODUCTION_STORAGE_V1 || resource.declaration.ownership != GDEXTENSION_PRODUCTION_RETAINED_PREPARED_V1 ||
 				resource.declaration.physical_bytes != 32 || !buffer || (resource.declaration.required_usage & ~uint64_t(buffer->usage)) ||
-				use.declaration.byte_offset || use.declaration.byte_size != 32) { if (output_history_invalid_trace_once()) { std::fprintf(stderr, "[OUTPUT-HISTORY-INVALID] site=accept.data.8 request=%llu action=%llu resource=%u use=%u\n", (unsigned long long)request.serial, (unsigned long long)action_index, resource_index, use_index); } return ERR_INVALID_DATA; }
+				use.declaration.byte_offset || use.declaration.byte_size != 32) {
+			if (output_history_invalid_trace_once()) {
+				std::fprintf(stderr, "[OUTPUT-HISTORY-INVALID] site=accept.data.8 request=%llu action=%llu resource=%u use=%u\n", (unsigned long long)request.serial, (unsigned long long)action_index, resource_index, use_index);
+			}
+			return ERR_INVALID_DATA;
+		}
 		for (uint32_t i = 0; i < request.use_count; ++i) {
-			if (request.uses[i].declaration.resource_slot == resource_index && i != use_index) { if (output_history_invalid_trace_once()) { std::fprintf(stderr, "[OUTPUT-HISTORY-INVALID] site=accept.data.9 request=%llu action=%llu resource=%u use=%u\n", (unsigned long long)request.serial, (unsigned long long)action_index, resource_index, use_index); } return ERR_INVALID_DATA; }
+			if (request.uses[i].declaration.resource_slot == resource_index && i != use_index) {
+				if (output_history_invalid_trace_once()) {
+					std::fprintf(stderr, "[OUTPUT-HISTORY-INVALID] site=accept.data.9 request=%llu action=%llu resource=%u use=%u\n", (unsigned long long)request.serial, (unsigned long long)action_index, resource_index, use_index);
+				}
+				return ERR_INVALID_DATA;
+			}
 		}
 		const Error retained = production_output_view_retain_locked(source, resource.output_predecessor_view, rd);
-		if (retained != OK) { return retained; }
+		if (retained != OK) {
+			return retained;
+		}
 		request.ever_had_output_predecessor = true;
 		request.has_output_alias_or_metadata = true;
 		resource.primary = guard.buffer;
@@ -1141,20 +1206,26 @@ Error Registry::production_output_predecessor_accept_locked(ProductionRequest &r
 		return OK;
 	}
 	if (!role.bytes || role.resource_slot >= old_cell.pin.request->resource_count) {
-		if (output_history_invalid_trace_once()) { std::fprintf(stderr, "[OUTPUT-HISTORY-INVALID] site=accept.data.10 request=%llu action=%llu resource=%u use=%u\n", (unsigned long long)request.serial, (unsigned long long)action_index, resource_index, use_index); } return ERR_INVALID_DATA;
+		if (output_history_invalid_trace_once()) {
+			std::fprintf(stderr, "[OUTPUT-HISTORY-INVALID] site=accept.data.10 request=%llu action=%llu resource=%u use=%u\n", (unsigned long long)request.serial, (unsigned long long)action_index, resource_index, use_index);
+		}
+		return ERR_INVALID_DATA;
 	}
 	const auto &origin = old_cell.pin.request->resources[role.resource_slot].declaration;
 	const auto &storage = old_slot.storage->resources[RendererRD::ExternalOutputStorage::CURRENT_RECORDS];
 	const auto *buffer = rd._production_output_storage_buffer(storage.rid);
 	const uint64_t expected_record_stride = source.owner->config.profile == RendererRD::ExternalOutputConfig::INDEXED_144 ? 576ull
-			: (source.owner->config.profile == RendererRD::ExternalOutputConfig::INSTANCE_64 ? 64ull : 192ull);
+																														  : (source.owner->config.profile == RendererRD::ExternalOutputConfig::INSTANCE_64 ? 64ull : 192ull);
 	if (resource.request != &request || resource.request_serial != request.serial || resource.imported || resource.owned_serial || resource.use_count || resource.output_alias_prepared ||
 			resource.declaration.resource_kind != GDEXTENSION_PRODUCTION_STORAGE_V1 || resource.declaration.ownership != GDEXTENSION_PRODUCTION_RETAINED_PREPARED_V1 ||
 			resource.declaration.original_generation != origin.original_generation || resource.declaration.original_slot != origin.original_slot || resource.declaration.original_part != origin.original_part ||
 			resource.declaration.physical_bytes != storage.bytes || uint64_t(storage.bytes) != uint64_t(source.owner->config.capacity) * expected_record_stride ||
 			storage.witness.cell.is_null() || !buffer ||
 			buffer->native_disposal.cell != storage.witness.cell || buffer->size != storage.bytes || (resource.declaration.required_usage & ~uint64_t(buffer->usage))) {
-		if (output_history_invalid_trace_once()) { std::fprintf(stderr, "[OUTPUT-HISTORY-INVALID] site=accept.data.11 request=%llu action=%llu resource=%u use=%u\n", (unsigned long long)request.serial, (unsigned long long)action_index, resource_index, use_index); } return ERR_INVALID_DATA;
+		if (output_history_invalid_trace_once()) {
+			std::fprintf(stderr, "[OUTPUT-HISTORY-INVALID] site=accept.data.11 request=%llu action=%llu resource=%u use=%u\n", (unsigned long long)request.serial, (unsigned long long)action_index, resource_index, use_index);
+		}
+		return ERR_INVALID_DATA;
 	}
 	// Reject every writable declaration before taking any source pin.
 	bool declared = false;
@@ -1163,13 +1234,19 @@ Error Registry::production_output_predecessor_accept_locked(ProductionRequest &r
 		if (row.declaration.resource_slot == resource_index) {
 			if (row.request != &request || row.declaration.access != GDEXTENSION_PRODUCTION_READ_V1 || !row.declaration.byte_size ||
 					row.declaration.byte_offset > storage.bytes || row.declaration.byte_size > storage.bytes - row.declaration.byte_offset) {
-				if (output_history_invalid_trace_once()) { std::fprintf(stderr, "[OUTPUT-HISTORY-INVALID] site=accept.data.12 request=%llu action=%llu resource=%u use=%u\n", (unsigned long long)request.serial, (unsigned long long)action_index, resource_index, use_index); } return ERR_INVALID_DATA;
+				if (output_history_invalid_trace_once()) {
+					std::fprintf(stderr, "[OUTPUT-HISTORY-INVALID] site=accept.data.12 request=%llu action=%llu resource=%u use=%u\n", (unsigned long long)request.serial, (unsigned long long)action_index, resource_index, use_index);
+				}
+				return ERR_INVALID_DATA;
 			}
 			declared = true;
 		}
 	}
 	if (!declared) {
-		if (output_history_invalid_trace_once()) { std::fprintf(stderr, "[OUTPUT-HISTORY-INVALID] site=accept.data.13 request=%llu action=%llu resource=%u use=%u\n", (unsigned long long)request.serial, (unsigned long long)action_index, resource_index, use_index); } return ERR_INVALID_DATA;
+		if (output_history_invalid_trace_once()) {
+			std::fprintf(stderr, "[OUTPUT-HISTORY-INVALID] site=accept.data.13 request=%llu action=%llu resource=%u use=%u\n", (unsigned long long)request.serial, (unsigned long long)action_index, resource_index, use_index);
+		}
+		return ERR_INVALID_DATA;
 	}
 	const Error retained = production_output_view_retain_locked(source, resource.output_predecessor_view, rd);
 	if (retained != OK) {
@@ -1208,7 +1285,9 @@ bool Registry::production_output_source_matches_locked(const ProductionRequest &
 		if (history_guard) {
 			if (!production_output_guard_matches_locked(request, resource, rd) || resource.output_action_ordinal != declaration.action_ordinal ||
 					resource.output_guard_anchor >= request.resource_count || !output_input_equal(request.resources[resource.output_guard_anchor].output_predecessor_input, action.output_input) ||
-					use.declaration.byte_offset || use.declaration.byte_size != 32) { return false; }
+					use.declaration.byte_offset || use.declaration.byte_size != 32) {
+				return false;
+			}
 			continue;
 		}
 		const bool predecessor = !resource.output_predecessor_view.is_empty();
@@ -1255,55 +1334,86 @@ bool Registry::production_output_guard_origin_matches_locked(const ProductionReq
 				(acquire.output_plan.acquire.roles[0].resource_slot == UINT32_MAX || (acquire.output_prepare_version == 3 && acquire.output_plan.acquire.roles[0].resource_slot == 0)) &&
 				resource.declaration.original_generation == acquire.output_input.common.generation && !resource.declaration.original_slot;
 	}
-	if (role.resource_slot >= request.resource_count) { return false; }
+	if (role.resource_slot >= request.resource_count) {
+		return false;
+	}
 	const auto &origin = request.resources[role.resource_slot].declaration;
 	return resource.declaration.original_generation == origin.original_generation && resource.declaration.original_slot == origin.original_slot;
 }
 
 bool Registry::production_output_guard_source_locked(const ProductionRequest &owner_request, uint64_t acquire_index, RenderingDevice &rd, ProductionOutputGuardSource &out) const {
 	const ProductionRequest *original = &owner_request;
-	if (acquire_index >= original->action_count || original->source_device_lost) { return false; }
+	if (acquire_index >= original->action_count || original->source_device_lost) {
+		return false;
+	}
 	const auto &source_action = original->actions[acquire_index];
 	auto *particles_storage = RendererRD::ParticlesStorage::get_singleton();
 	const auto *particles = particles_storage ? particles_storage->particles_owner.get_or_null(source_action.output_particles) : nullptr;
-	if (!particles || !particles->external || particles->external->device != &rd || particles->external->generation_registry != this || particles->external->generation != source_action.output_generation || source_action.output_slot >= particles->external->slot_count) { return false; }
+	if (!particles || !particles->external || particles->external->device != &rd || particles->external->generation_registry != this || particles->external->generation != source_action.output_generation || source_action.output_slot >= particles->external->slot_count) {
+		return false;
+	}
 	const auto *slot = &particles->external->slots[source_action.output_slot];
 	if (slot->original_registry != this || slot->original_request.registry_instance != instance || slot->original_request.handle_serial != original->serial ||
 			slot->original_action_ordinal != acquire_index || slot->lease_serial != source_action.output_lease || !slot->owned_group ||
-			slot->original_pin.serial != source_action.output_root || slot->request.common.present_seq != source_action.output_input.common.present_seq) { return false; }
-	if (!slot->storage) { return false; }
+			slot->original_pin.serial != source_action.output_root || slot->request.common.present_seq != source_action.output_input.common.present_seq) {
+		return false;
+	}
+	if (!slot->storage) {
+		return false;
+	}
 	const auto &acquire = original->actions[acquire_index];
 	if (acquire.request != original || !acquire.output_plan_prepared || !acquire.output_guard_complete ||
 			acquire.output_guard_append.error != OK || acquire.output_guard_append.state != CheckedRecordAppend::State::Appended || !acquire.output_guard_append.operation_bound ||
-			acquire.output_plan.finalize_action_ordinal >= original->action_count) { return false; }
-	if (!original->attachment) { return false; }
+			acquire.output_plan.finalize_action_ordinal >= original->action_count) {
+		return false;
+	}
+	if (!original->attachment) {
+		return false;
+	}
 	const OriginalOperationIdentity operation{ original->operation.owner_request_nonce, original->attachment->library_generation,
-			device_records[original->attachment->device].session, original->operation.record_generation, original->operation.canonical_begin, original->operation.canonical_end };
-	if (!same_original_operation_identity(acquire.output_guard_append.operation, operation)) { return false; }
+		device_records[original->attachment->device].session, original->operation.record_generation, original->operation.canonical_begin, original->operation.canonical_end };
+	if (!same_original_operation_identity(acquire.output_guard_append.operation, operation)) {
+		return false;
+	}
 	const auto &finalizer = original->actions[acquire.output_plan.finalize_action_ordinal];
 	if (finalizer.request != original || !finalizer.prepared || finalizer.output_acquire_action_ordinal != acquire_index ||
-			finalizer.declaration.action_kind != GDEXTENSION_PRODUCTION_NATIVE_OUTPUT_V1) { return false; }
+			finalizer.declaration.action_kind != GDEXTENSION_PRODUCTION_NATIVE_OUTPUT_V1) {
+		return false;
+	}
 	const auto &status = slot->storage->resources[RendererRD::ExternalOutputStorage::GUARD_STATUS];
 	const auto *buffer = rd.storage_buffer_owner.get_or_null(status.rid);
-	if (status.bytes != 32 || status.witness.cell.is_null() || !buffer || buffer->size != 32 || buffer->native_disposal.cell != status.witness.cell) { return false; }
+	if (status.bytes != 32 || status.witness.cell.is_null() || !buffer || buffer->size != 32 || buffer->native_disposal.cell != status.witness.cell) {
+		return false;
+	}
 	const auto &physical = **status.witness.cell;
 	if (physical.state != NativeDisposalWitness::State::LIVE || physical.device != uint64_t(rd.get_instance_id()) ||
 			physical.production_request != original || physical.production_request_serial != original->serial || physical.production_pin_serial != acquire.output_root ||
-			physical.production_group_serial != slot->owned_group || !physical.matches(status.rid.get_id(), buffer->backing_serial, buffer->driver_id.id)) { return false; }
+			physical.production_group_serial != slot->owned_group || !physical.matches(status.rid.get_id(), buffer->backing_serial, buffer->driver_id.id)) {
+		return false;
+	}
 	bool member = false;
 	const uint32_t end = MIN(original->disposal_use_high_water, original->capacity.resource_uses);
 	for (uint32_t i = original->use_count + original->binding_used; i < end; ++i) {
 		const auto &row = original->uses[i];
-		if (row.output_role != ProductionUseCell::OutputRole::DISPOSAL_MEMBER || row.disposal_group_serial != slot->owned_group || row.disposal_ordinal != physical.production_ordinal) { continue; }
+		if (row.output_role != ProductionUseCell::OutputRole::DISPOSAL_MEMBER || row.disposal_group_serial != slot->owned_group || row.disposal_ordinal != physical.production_ordinal) {
+			continue;
+		}
 		member = row.disposal.owned && row.disposal.request == original && row.disposal.request_serial == original->serial &&
 				row.disposal.rid == status.rid.get_id() && row.disposal.serial == buffer->backing_serial && row.disposal.state.load(std::memory_order_acquire) == 1;
 		break;
 	}
-	if (!member) { return false; }
+	if (!member) {
+		return false;
+	}
 	ProductionOutputGuardSource source;
-	source.buffer = status.rid; source.witness = &status.witness; source.request = original;
-	source.root = acquire.output_root; source.group = slot->owned_group; source.member = physical.production_ordinal;
-	source.backing = buffer->backing_serial; source.sequence = acquire.output_input.common.present_seq;
+	source.buffer = status.rid;
+	source.witness = &status.witness;
+	source.request = original;
+	source.root = acquire.output_root;
+	source.group = slot->owned_group;
+	source.member = physical.production_ordinal;
+	source.backing = buffer->backing_serial;
+	source.sequence = acquire.output_input.common.present_seq;
 	out = source;
 	return true;
 }
@@ -1311,27 +1421,35 @@ bool Registry::production_output_guard_source_locked(const ProductionRequest &ow
 // GuardStatus is a physical K source. The original typed caller proves the
 // semantic HistoryGather mapping; Core checks every actual accepted use/chunk.
 bool Registry::production_output_history_guard_uses_locked(const ProductionRequest &request, const ProductionResourceSlot &resource, uint64_t selected) const {
-	if (!resource.output_guard_history || !resource.output_guard_readonly || resource.output_action_ordinal >= request.action_count) { return false; }
+	if (!resource.output_guard_history || !resource.output_guard_readonly || resource.output_action_ordinal >= request.action_count) {
+		return false;
+	}
 	const auto &acquire = request.actions[resource.output_action_ordinal];
 	const auto &plan = acquire.output_plan;
 	if (!acquire.staged_predecessor_intent || acquire.staged_history_guard != uint32_t(&resource - request.resources) ||
 			!production_dto_valid(plan) || plan.acquire.action_ordinal != resource.output_action_ordinal ||
 			plan.finalize_action_ordinal >= request.action_count || plan.finalize_action_ordinal <= resource.output_action_ordinal ||
 			plan.seal_action_ordinal >= request.action_count || plan.seal_action_ordinal <= plan.finalize_action_ordinal ||
-			plan.acquire.first_source_use > request.use_count || plan.acquire.source_use_count > request.use_count - plan.acquire.first_source_use) { return false; }
+			plan.acquire.first_source_use > request.use_count || plan.acquire.source_use_count > request.use_count - plan.acquire.first_source_use) {
+		return false;
+	}
 	const uint32_t slot = uint32_t(&resource - request.resources);
 	for (uint32_t u = 0; u < request.use_count; ++u) {
-		if (request.uses[u].declaration.resource_slot == slot && request.uses[u].request != &request) { return false; }
+		if (request.uses[u].declaration.resource_slot == slot && request.uses[u].request != &request) {
+			return false;
+		}
 	}
-	return production_history_guard_use_coverage(slot, resource.output_action_ordinal, plan.finalize_action_ordinal, plan.seal_action_ordinal,
-			plan.acquire.first_source_use, plan.acquire.source_use_count, request.use_count, request.action_count,
-			[&](uint32_t u) -> const GDExtensionProductionUseV1 & { return request.uses[u].declaration; },
-			[&](uint32_t a) -> const GDExtensionProductionActionV2 & { return request.actions[a].declaration; }, selected);
+	return production_history_guard_use_coverage(slot, resource.output_action_ordinal, plan.finalize_action_ordinal, plan.seal_action_ordinal, plan.acquire.first_source_use, plan.acquire.source_use_count, request.use_count, request.action_count, [&](uint32_t u) -> const GDExtensionProductionUseV1 & { return request.uses[u].declaration; }, [&](uint32_t a) -> const GDExtensionProductionActionV2 & { return request.actions[a].declaration; }, selected);
 }
 
 Error Registry::production_output_history_guard_accept_locked(ProductionRequest &request, uint64_t acquire, uint32_t anchor_index, uint32_t guard_index, RenderingDevice &rd) {
 	if (!Lock::owns(*this) || !rd.native_immutable_is_render_thread() || request.frozen || request.native_static_sealed ||
-			request.cancelled || request.release_started || acquire >= request.action_count || anchor_index >= request.resource_count || guard_index >= request.resource_count || anchor_index == guard_index) { if (output_history_invalid_trace_once()) { std::fprintf(stderr, "[OUTPUT-HISTORY-INVALID] site=guard.data.1 request=%llu action=%llu resource=%u use=%u\n", (unsigned long long)request.serial, (unsigned long long)acquire, anchor_index, guard_index); } return ERR_INVALID_DATA; }
+			request.cancelled || request.release_started || acquire >= request.action_count || anchor_index >= request.resource_count || guard_index >= request.resource_count || anchor_index == guard_index) {
+		if (output_history_invalid_trace_once()) {
+			std::fprintf(stderr, "[OUTPUT-HISTORY-INVALID] site=guard.data.1 request=%llu action=%llu resource=%u use=%u\n", (unsigned long long)request.serial, (unsigned long long)acquire, anchor_index, guard_index);
+		}
+		return ERR_INVALID_DATA;
+	}
 	const auto &anchor = request.resources[anchor_index];
 	auto &guard = request.resources[guard_index];
 	const auto &view = anchor.output_predecessor_view;
@@ -1340,17 +1458,39 @@ Error Registry::production_output_history_guard_accept_locked(ProductionRequest 
 			(!RendererRD::ExternalOutputConfig::is_instance_profile(view.owner->config.profile) && view.owner->config.profile != RendererRD::ExternalOutputConfig::INDEXED_144) ||
 			guard.request != &request || guard.request_serial != request.serial || guard.output_alias_prepared || guard.owned_serial || guard.use_count ||
 			guard.retiring || guard.returned || !guard.output_predecessor_view.is_empty() || guard.declaration.resource_kind != GDEXTENSION_PRODUCTION_STORAGE_V1 ||
-			guard.declaration.ownership != GDEXTENSION_PRODUCTION_RETAINED_PREPARED_V1 || guard.declaration.physical_bytes != 32) { if (output_history_invalid_trace_once()) { std::fprintf(stderr, "[OUTPUT-HISTORY-INVALID] site=guard.data.2 request=%llu action=%llu resource=%u use=%u\n", (unsigned long long)request.serial, (unsigned long long)acquire, anchor_index, guard_index); } return ERR_INVALID_DATA; }
+			guard.declaration.ownership != GDEXTENSION_PRODUCTION_RETAINED_PREPARED_V1 || guard.declaration.physical_bytes != 32) {
+		if (output_history_invalid_trace_once()) {
+			std::fprintf(stderr, "[OUTPUT-HISTORY-INVALID] site=guard.data.2 request=%llu action=%llu resource=%u use=%u\n", (unsigned long long)request.serial, (unsigned long long)acquire, anchor_index, guard_index);
+		}
+		return ERR_INVALID_DATA;
+	}
 	if (guard.output_guard_readonly) {
 		return guard.output_guard_history && guard.output_action_ordinal == acquire && guard.output_guard_anchor == anchor_index &&
-				production_output_guard_matches_locked(request, guard, rd) ? OK : ERR_ALREADY_IN_USE;
+						production_output_guard_matches_locked(request, guard, rd)
+				? OK
+				: ERR_ALREADY_IN_USE;
 	}
-	if (guard.imported || guard.primary.is_valid() || guard.backing_serial || guard.output_witness.cell.is_valid()) { if (output_history_invalid_trace_once()) { std::fprintf(stderr, "[OUTPUT-HISTORY-INVALID] site=guard.data.3 request=%llu action=%llu resource=%u use=%u\n", (unsigned long long)request.serial, (unsigned long long)acquire, anchor_index, guard_index); } return ERR_INVALID_DATA; }
+	if (guard.imported || guard.primary.is_valid() || guard.backing_serial || guard.output_witness.cell.is_valid()) {
+		if (output_history_invalid_trace_once()) {
+			std::fprintf(stderr, "[OUTPUT-HISTORY-INVALID] site=guard.data.3 request=%llu action=%llu resource=%u use=%u\n", (unsigned long long)request.serial, (unsigned long long)acquire, anchor_index, guard_index);
+		}
+		return ERR_INVALID_DATA;
+	}
 	request.has_output_alias_or_metadata = true;
-	guard.output_guard_readonly = true; guard.output_guard_history = true; guard.output_action_ordinal = acquire; guard.output_guard_anchor = anchor_index;
+	guard.output_guard_readonly = true;
+	guard.output_guard_history = true;
+	guard.output_action_ordinal = acquire;
+	guard.output_guard_anchor = anchor_index;
 	const Error bound = production_output_guard_bind_locked(request, guard, rd);
-	if (bound != OK) { guard.output_guard_readonly = false; guard.output_guard_history = false; guard.output_action_ordinal = UINT64_MAX; guard.output_guard_anchor = UINT32_MAX; }
-	if (bound == ERR_INVALID_DATA && output_history_invalid_trace_once()) { std::fprintf(stderr, "[OUTPUT-HISTORY-INVALID] site=guard.bind_return request=%llu action=%llu anchor=%u guard=%u\n", (unsigned long long)request.serial, (unsigned long long)acquire, anchor_index, guard_index); }
+	if (bound != OK) {
+		guard.output_guard_readonly = false;
+		guard.output_guard_history = false;
+		guard.output_action_ordinal = UINT64_MAX;
+		guard.output_guard_anchor = UINT32_MAX;
+	}
+	if (bound == ERR_INVALID_DATA && output_history_invalid_trace_once()) {
+		std::fprintf(stderr, "[OUTPUT-HISTORY-INVALID] site=guard.bind_return request=%llu action=%llu anchor=%u guard=%u\n", (unsigned long long)request.serial, (unsigned long long)acquire, anchor_index, guard_index);
+	}
 	return bound;
 }
 
@@ -1360,65 +1500,105 @@ bool Registry::production_output_guard_resolve_locked(const ProductionRequest &r
 				resource.owned_serial || resource.use_count || resource.retiring || resource.returned || request.source_device_lost ||
 				resource.declaration.resource_kind != GDEXTENSION_PRODUCTION_STORAGE_V1 || resource.declaration.ownership != GDEXTENSION_PRODUCTION_RETAINED_PREPARED_V1 ||
 				resource.declaration.physical_bytes != 32 || resource.output_guard_anchor >= request.resource_count ||
-				!production_output_history_guard_uses_locked(request, resource, UINT64_MAX)) { return false; }
+				!production_output_history_guard_uses_locked(request, resource, UINT64_MAX)) {
+			return false;
+		}
 		const auto &anchor = request.resources[resource.output_guard_anchor];
-		if (!production_output_predecessor_matches_locked(request, anchor, rd) || anchor.output_predecessor_action != resource.output_action_ordinal || anchor.output_predecessor_no_records) { return false; }
+		if (!production_output_predecessor_matches_locked(request, anchor, rd) || anchor.output_predecessor_action != resource.output_action_ordinal || anchor.output_predecessor_no_records) {
+			return false;
+		}
 		const auto &view = anchor.output_predecessor_view;
 		if (!view.owner || !view.owner->config.capacity ||
 				(!RendererRD::ExternalOutputConfig::is_instance_profile(view.owner->config.profile) && view.owner->config.profile != RendererRD::ExternalOutputConfig::INDEXED_144) ||
-				view.slot >= view.owner->slot_count || view.view_cell >= view.owner->view_capacity) { return false; }
-		const auto &cell = view.owner->view_cells[view.view_cell]; const auto &slot = view.owner->slots[view.slot];
+				view.slot >= view.owner->slot_count || view.view_cell >= view.owner->view_capacity) {
+			return false;
+		}
+		const auto &cell = view.owner->view_cells[view.view_cell];
+		const auto &slot = view.owner->slots[view.slot];
 		if (cell.pin.is_empty() || !cell.pin.request || slot.original_action_ordinal >= cell.pin.request->action_count ||
-				!production_output_guard_origin_matches_locked(*cell.pin.request, resource, cell.pin.request->actions[slot.original_action_ordinal])) { return false; }
+				!production_output_guard_origin_matches_locked(*cell.pin.request, resource, cell.pin.request->actions[slot.original_action_ordinal])) {
+			return false;
+		}
 		ProductionOutputGuardSource source;
 		if (!production_output_guard_source_locked(*cell.pin.request, slot.original_action_ordinal, rd, source) || !source.witness ||
-				source.sequence != slot.request.common.present_seq) { return false; }
+				source.sequence != slot.request.common.present_seq) {
+			return false;
+		}
 		const auto *buffer = rd.storage_buffer_owner.get_or_null(source.buffer);
-		if (!buffer || (resource.declaration.required_usage & ~uint64_t(buffer->usage))) { return false; }
-		out = source; return true;
+		if (!buffer || (resource.declaration.required_usage & ~uint64_t(buffer->usage))) {
+			return false;
+		}
+		out = source;
+		return true;
 	}
 	if (!resource.output_guard_readonly || resource.output_alias_prepared || resource.request != &request || resource.request_serial != request.serial ||
 			resource.owned_serial || resource.use_count || resource.retiring || resource.returned || resource.declaration.resource_kind != GDEXTENSION_PRODUCTION_STORAGE_V1 ||
 			resource.declaration.physical_bytes != 32 || resource.output_guard_consumer >= request.action_count || request.source_device_lost ||
-			resource.declaration.ownership != GDEXTENSION_PRODUCTION_OUTPUT_ALIAS_V1) { return false; }
+			resource.declaration.ownership != GDEXTENSION_PRODUCTION_OUTPUT_ALIAS_V1) {
+		return false;
+	}
 	const uint32_t resource_index = uint32_t(&resource - request.resources);
 	const auto &consumer = request.actions[resource.output_guard_consumer];
 	if (consumer.request != &request || consumer.declaration.action_ordinal != resource.output_guard_consumer ||
-			consumer.declaration.action_kind != GDEXTENSION_PRODUCTION_READBACK_V1) { return false; }
+			consumer.declaration.action_kind != GDEXTENSION_PRODUCTION_READBACK_V1) {
+		return false;
+	}
 	bool used = false;
 	for (uint32_t i = 0; i < request.use_count; ++i) {
 		const auto &use = request.uses[i];
-		if (use.declaration.resource_slot != resource_index) { continue; }
+		if (use.declaration.resource_slot != resource_index) {
+			continue;
+		}
 		if (use.request != &request || use.declaration.access != GDEXTENSION_PRODUCTION_READ_V1 || use.declaration.byte_offset || use.declaration.byte_size != 32 ||
-				i < consumer.declaration.first_use || i - consumer.declaration.first_use >= consumer.declaration.use_count) { return false; }
+				i < consumer.declaration.first_use || i - consumer.declaration.first_use >= consumer.declaration.use_count) {
+			return false;
+		}
 		used = true;
 	}
-	if (!used) { return false; }
+	if (!used) {
+		return false;
+	}
 	const ProductionRequest *original = &request;
 	const RendererRD::ExternalOutputOwner::Slot *slot = nullptr;
 	uint64_t acquire_index = UINT64_MAX;
 	{
 		if (resource.declaration.ownership != GDEXTENSION_PRODUCTION_OUTPUT_ALIAS_V1 || resource.output_guard_finalizer >= request.action_count ||
-				resource.output_guard_finalizer >= resource.output_guard_consumer) { return false; }
+				resource.output_guard_finalizer >= resource.output_guard_consumer) {
+			return false;
+		}
 		const auto &finalizer = request.actions[resource.output_guard_finalizer];
 		acquire_index = finalizer.output_acquire_action_ordinal;
-		if (acquire_index >= resource.output_guard_finalizer) { return false; }
+		if (acquire_index >= resource.output_guard_finalizer) {
+			return false;
+		}
 		const auto &acquire = request.actions[acquire_index];
 		auto *particles_storage = RendererRD::ParticlesStorage::get_singleton();
 		const auto *particles = particles_storage ? particles_storage->particles_owner.get_or_null(acquire.output_particles) : nullptr;
 		if (!particles || !particles->external || particles->external->device != &rd || particles->external->generation != acquire.output_generation ||
-				!particles->external->admits_work() || acquire.output_slot >= particles->external->slot_count) { return false; }
+				!particles->external->admits_work() || acquire.output_slot >= particles->external->slot_count) {
+			return false;
+		}
 		slot = &particles->external->slots[acquire.output_slot];
 		if (slot->publication_closed || slot->pass_uses_closed || slot->lease_serial != acquire.output_lease ||
 				slot->original_action_ordinal != acquire_index || slot->original_request.registry_instance != instance || slot->original_request.handle_serial != request.serial ||
-				!const_cast<Registry *>(this)->production_output_pin_identity_matches_locked(slot->original_pin, slot->original_request, rd)) { return false; }
-		if (!production_output_guard_origin_matches_locked(request, resource, acquire)) { return false; }
+				!const_cast<Registry *>(this)->production_output_pin_identity_matches_locked(slot->original_pin, slot->original_request, rd)) {
+			return false;
+		}
+		if (!production_output_guard_origin_matches_locked(request, resource, acquire)) {
+			return false;
+		}
 	}
-	if (!original || !slot || original->actions[acquire_index].output_plan.finalize_action_ordinal != resource.output_guard_finalizer) { return false; }
+	if (!original || !slot || original->actions[acquire_index].output_plan.finalize_action_ordinal != resource.output_guard_finalizer) {
+		return false;
+	}
 	ProductionOutputGuardSource source;
-	if (!production_output_guard_source_locked(*original, acquire_index, rd, source)) { return false; }
+	if (!production_output_guard_source_locked(*original, acquire_index, rd, source)) {
+		return false;
+	}
 	const auto *buffer = rd.storage_buffer_owner.get_or_null(source.buffer);
-	if (!buffer || (resource.declaration.required_usage & ~uint64_t(buffer->usage))) { return false; }
+	if (!buffer || (resource.declaration.required_usage & ~uint64_t(buffer->usage))) {
+		return false;
+	}
 	out = source;
 	return true;
 }
@@ -1432,17 +1612,25 @@ bool Registry::production_output_guard_matches_locked(const ProductionRequest &r
 
 Error Registry::production_output_guard_bind_locked(ProductionRequest &request, ProductionResourceSlot &resource, RenderingDevice &rd) {
 	ProductionOutputGuardSource source;
-	if (!production_output_guard_resolve_locked(request, resource, rd, source)) { return ERR_UNAUTHORIZED; }
-	if (resource.imported) { return production_output_guard_matches_locked(request, resource, rd) ? OK : ERR_INVALID_DATA; }
-	if (resource.primary.is_valid() || resource.backing_serial || !resource.output_witness.cell.is_null()) { return ERR_INVALID_DATA; }
-	resource.primary = source.buffer; resource.backing_serial = source.backing; resource.output_witness = *source.witness;
-	resource.output_root_serial = source.root; resource.output_group_serial = source.group; resource.output_member_ordinal = source.member;
+	if (!production_output_guard_resolve_locked(request, resource, rd, source)) {
+		return ERR_UNAUTHORIZED;
+	}
+	if (resource.imported) {
+		return production_output_guard_matches_locked(request, resource, rd) ? OK : ERR_INVALID_DATA;
+	}
+	if (resource.primary.is_valid() || resource.backing_serial || !resource.output_witness.cell.is_null()) {
+		return ERR_INVALID_DATA;
+	}
+	resource.primary = source.buffer;
+	resource.backing_serial = source.backing;
+	resource.output_witness = *source.witness;
+	resource.output_root_serial = source.root;
+	resource.output_group_serial = source.group;
+	resource.output_member_ordinal = source.member;
 	resource.imported = true;
 	bump_resource_permission_epoch();
 	return OK;
 }
-
-
 
 bool Registry::production_output_alias_matches_locked(const ProductionRequest &request, const ProductionResourceSlot &slot, RenderingDevice &rd) const {
 	if (!slot.output_alias_prepared || !slot.imported || slot.request != &request || slot.request_serial != request.serial || slot.output_action_ordinal >= request.action_count || slot.output_witness.cell.is_null() || !slot.output_root_serial || !slot.output_group_serial || slot.retiring || slot.returned) {
@@ -2000,7 +2188,9 @@ bool predecessor_ref_equal(const GDExtensionOutputConsumedProofRefV2 &a, const G
 bool predecessor_equal(const GDExtensionProductionOutputPredecessorV2 &a, const GDExtensionProductionOutputPredecessorV2 &b) {
 	return production_dto_valid(a) && production_dto_valid(b) && a.resource_slot == b.resource_slot && a.use_index == b.use_index && predecessor_ref_equal(a.proof, b.proof);
 }
-GDExtensionDeviceSessionResultV1 predecessor_result(Error error) { return { int32_t(error), error == OK ? 0u : 16u, 0, 0 }; }
+GDExtensionDeviceSessionResultV1 predecessor_result(Error error) {
+	return { int32_t(error), error == OK ? 0u : 16u, 0, 0 };
+}
 } // namespace
 
 Error Registry::production_output_predecessor_service_locked(ProductionRequest &request, RenderingDevice &rd) {
@@ -2018,17 +2208,26 @@ Error Registry::production_output_predecessor_service_locked(ProductionRequest &
 	if (!production_dto_valid(binding) || !production_dto_valid(ref) || ref.registry_instance != instance || !ref.borrow_control_serial ||
 			!production_dto_valid(prepare) || binding.use_index < prepare.first_source_use ||
 			binding.use_index - prepare.first_source_use >= prepare.source_use_count) {
-		if (output_history_invalid_trace_once()) { std::fprintf(stderr, "[OUTPUT-HISTORY-INVALID] site=service.data.1 request=%llu action=%llu resource=%u use=%u\n", (unsigned long long)request.serial, (unsigned long long)prepare.action_ordinal, binding.resource_slot, binding.use_index); } return ERR_INVALID_DATA;
+		if (output_history_invalid_trace_once()) {
+			std::fprintf(stderr, "[OUTPUT-HISTORY-INVALID] site=service.data.1 request=%llu action=%llu resource=%u use=%u\n", (unsigned long long)request.serial, (unsigned long long)prepare.action_ordinal, binding.resource_slot, binding.use_index);
+		}
+		return ERR_INVALID_DATA;
 	}
 	// Resolve only the same accepted attachment's finite original request slab.
 	// No request/owner is created by a locator or caller RID.
 	ProductionRequest *original = nullptr;
 	for (uint32_t i = 0; i < request.attachment->quote.capacity.requests; ++i) {
 		auto &candidate = request.attachment->requests[i];
-		if (candidate.serial == ref.request_serial) { original = &candidate; break; }
+		if (candidate.serial == ref.request_serial) {
+			original = &candidate;
+			break;
+		}
 	}
 	if (!original || original == &request || original->attachment != request.attachment || ref.action_ordinal >= original->action_count) {
-		if (output_history_invalid_trace_once()) { std::fprintf(stderr, "[OUTPUT-HISTORY-INVALID] site=service.data.2 request=%llu action=%llu resource=%u use=%u\n", (unsigned long long)request.serial, (unsigned long long)prepare.action_ordinal, binding.resource_slot, binding.use_index); } return ERR_INVALID_DATA;
+		if (output_history_invalid_trace_once()) {
+			std::fprintf(stderr, "[OUTPUT-HISTORY-INVALID] site=service.data.2 request=%llu action=%llu resource=%u use=%u\n", (unsigned long long)request.serial, (unsigned long long)prepare.action_ordinal, binding.resource_slot, binding.use_index);
+		}
+		return ERR_INVALID_DATA;
 	}
 	auto &action = original->actions[ref.action_ordinal];
 	if (action.request != original || !action.consumed_proof_requested || action.consumed_proof_returned ||
@@ -2039,7 +2238,9 @@ Error Registry::production_output_predecessor_service_locked(ProductionRequest &
 	auto *storage = RendererRD::ParticlesStorage::get_singleton();
 	auto *particles = storage ? storage->particles_owner.get_or_null(action.output_particles) : nullptr;
 	if (!particles || !particles->external || particles->external->device != &rd || particles->external->generation != ref.generation ||
-			ref.slot_index >= particles->external->slot_count) { return ERR_UNAUTHORIZED; }
+			ref.slot_index >= particles->external->slot_count) {
+		return ERR_UNAUTHORIZED;
+	}
 	auto &slot = particles->external->slots[ref.slot_index];
 	auto &view = slot.consumed_proof_view;
 	if (slot.original_registry != this || slot.original_request.handle_serial != original->serial || slot.original_action_ordinal != ref.action_ordinal ||
@@ -2056,9 +2257,13 @@ Error Registry::production_output_predecessor_service_locked(ProductionRequest &
 		resource.output_predecessor_ref = ref;
 		resource.output_predecessor_use = binding.use_index;
 		const auto guard_slot = request.actions[prepare.action_ordinal].staged_history_guard;
-		if (guard_slot != UINT32_MAX) { return production_output_history_guard_accept_locked(request, prepare.action_ordinal, binding.resource_slot, guard_slot, rd); }
+		if (guard_slot != UINT32_MAX) {
+			return production_output_history_guard_accept_locked(request, prepare.action_ordinal, binding.resource_slot, guard_slot, rd);
+		}
 	}
-	if (accepted == ERR_INVALID_DATA && output_history_invalid_trace_once()) { std::fprintf(stderr, "[OUTPUT-HISTORY-INVALID] site=service.accept_propagated request=%llu action=%llu resource=%u use=%u\n", (unsigned long long)request.serial, (unsigned long long)prepare.action_ordinal, binding.resource_slot, binding.use_index); }
+	if (accepted == ERR_INVALID_DATA && output_history_invalid_trace_once()) {
+		std::fprintf(stderr, "[OUTPUT-HISTORY-INVALID] site=service.accept_propagated request=%llu action=%llu resource=%u use=%u\n", (unsigned long long)request.serial, (unsigned long long)prepare.action_ordinal, binding.resource_slot, binding.use_index);
+	}
 	return accepted;
 }
 
@@ -2067,18 +2272,24 @@ Error Registry::production_output_predecessor_control(GDExtensionProductionReque
 	uint64_t serial = 0;
 	{
 		Lock lock(*this, Lock::BLOCK_OR_BORROW);
-		ProductionRequest *request = nullptr; RenderingDevice *rd = nullptr;
+		ProductionRequest *request = nullptr;
+		RenderingDevice *rd = nullptr;
 		const Error resolved = production_request_locked(ref, false, request, rd);
-		if (resolved != OK) { return resolved; }
+		if (resolved != OK) {
+			return resolved;
+		}
 		if (request->contract_version != 2 || request->frozen || request->native_static_sealed || request->cancelled || request->release_started || request->capture_inflight ||
 				request->continuation_inflight || prepare.action_ordinal >= request->action_count || binding.resource_slot >= request->resource_count ||
-				binding.use_index >= request->use_count) { return ERR_INVALID_DATA; }
+				binding.use_index >= request->use_count) {
+			return ERR_INVALID_DATA;
+		}
 		auto &cell = request->control;
 		if (cell.state != ProductionControlState::OWNER_CONSUMED) {
 			if (!cell.input.predecessor_bind || cell.input.predecessor_staged != staged || cell.input.kind != ProductionControlKind::OBSERVE ||
-					memcmp(&cell.input.predecessor_prepare, &prepare, sizeof(prepare)) || !predecessor_equal(cell.input.predecessor, binding)) { return ERR_BUSY; }
-			if (cell.state == ProductionControlState::PENDING && (!cell.input.budget.controls || !cell.input.budget.receipts ||
-					!cell.input.budget.passes || !cell.input.budget.deadline_micros || OS::get_singleton()->get_ticks_usec() >= cell.input.budget.deadline_micros)) {
+					memcmp(&cell.input.predecessor_prepare, &prepare, sizeof(prepare)) || !predecessor_equal(cell.input.predecessor, binding)) {
+				return ERR_BUSY;
+			}
+			if (cell.state == ProductionControlState::PENDING && (!cell.input.budget.controls || !cell.input.budget.receipts || !cell.input.budget.passes || !cell.input.budget.deadline_micros || OS::get_singleton()->get_ticks_usec() >= cell.input.budget.deadline_micros)) {
 				// No queue publication occurred. Return only this expired immutable
 				// control; a later call may offer a separate original control turn.
 				cell.output = {};
@@ -2100,24 +2311,30 @@ Error Registry::production_output_predecessor_control(GDExtensionProductionReque
 			const auto &resource = request->resources[binding.resource_slot];
 			if (!resource.output_predecessor_view.is_empty()) {
 				const auto guard_slot = request->actions[prepare.action_ordinal].staged_history_guard;
-				const bool guard_ready = guard_slot == UINT32_MAX || (guard_slot < request->resource_count &&
-						request->resources[guard_slot].output_guard_history && request->resources[guard_slot].imported);
+				const bool guard_ready = guard_slot == UINT32_MAX || (guard_slot < request->resource_count && request->resources[guard_slot].output_guard_history && request->resources[guard_slot].imported);
 				return guard_ready && resource.output_predecessor_action == prepare.action_ordinal &&
-						resource.output_predecessor_use == binding.use_index && predecessor_ref_equal(resource.output_predecessor_ref, binding.proof) &&
-						output_input_equal(resource.output_predecessor_input, prepare.input) ? OK : ERR_ALREADY_IN_USE;
+								resource.output_predecessor_use == binding.use_index && predecessor_ref_equal(resource.output_predecessor_ref, binding.proof) &&
+								output_input_equal(resource.output_predecessor_input, prepare.input)
+						? OK
+						: ERR_ALREADY_IN_USE;
 			}
 			const auto &target_action = request->actions[prepare.action_ordinal];
 			const bool allow_v3_preprepared = target_action.prepared && target_action.output_prepare_version == 3 &&
 					!target_action.output_plan_prepared && target_action.output_first_source_use == prepare.first_source_use &&
 					target_action.output_source_use_count == prepare.source_use_count && output_input_equal(target_action.output_input, prepare.input);
-			if ((target_action.prepared && !allow_v3_preprepared) || !request->next_control_serial) { return ERR_INVALID_DATA; }
-			if (!budget.controls || !budget.receipts || !budget.passes || !budget.deadline_micros || OS::get_singleton()->get_ticks_usec() >= budget.deadline_micros) { return ERR_BUSY; }
+			if ((target_action.prepared && !allow_v3_preprepared) || !request->next_control_serial) {
+				return ERR_INVALID_DATA;
+			}
+			if (!budget.controls || !budget.receipts || !budget.passes || !budget.deadline_micros || OS::get_singleton()->get_ticks_usec() >= budget.deadline_micros) {
+				return ERR_BUSY;
+			}
 			request->release_ready = {};
 			cell = {};
 			cell.serial = request->next_control_serial;
 			request->next_control_serial = cell.serial == UINT64_MAX ? 0 : cell.serial + 1;
 			cell.input = { request->serial, request->operation.record_generation, ProductionControlKind::OBSERVE, budget, UINT32_MAX, false };
-			cell.input.predecessor_bind = true; cell.input.predecessor_staged = staged;
+			cell.input.predecessor_bind = true;
+			cell.input.predecessor_staged = staged;
 			cell.input.predecessor = binding;
 			cell.input.predecessor_prepare = prepare;
 			cell.state = ProductionControlState::PENDING;
@@ -2131,10 +2348,14 @@ Error Registry::production_output_predecessor_control(GDExtensionProductionReque
 GDExtensionDeviceSessionResultV1 Registry::production_prepare_output_v2(GDExtensionProductionRequestRefV1 ref,
 		const GDExtensionProductionOutputPrepareV2 *input, const GDExtensionProductionServiceBudgetV1 *budget) {
 	const Error contract = production_contract_check(ref, 2);
-	if (contract != OK) { return predecessor_result(contract); }
+	if (contract != OK) {
+		return predecessor_result(contract);
+	}
 	if (!input || uintptr_t(input) % alignof(*input) || !budget || uintptr_t(budget) % alignof(*budget) || !production_dto_valid(*input) ||
 			!production_dto_valid(input->prepare) || !production_dto_valid(input->predecessor) || !production_dto_valid(input->predecessor.proof) ||
-			!production_dto_valid(*budget) || budget->reserved) { return predecessor_result(ERR_INVALID_PARAMETER); }
+			!production_dto_valid(*budget) || budget->reserved) {
+		return predecessor_result(ERR_INVALID_PARAMETER);
+	}
 	const Error bound = production_output_predecessor_control(ref, input->prepare, input->predecessor, *budget);
 	return bound == OK ? production_prepare_output(ref, &input->prepare) : predecessor_result(bound);
 }
@@ -2142,10 +2363,14 @@ GDExtensionDeviceSessionResultV1 Registry::production_prepare_output_v2(GDExtens
 GDExtensionDeviceSessionResultV1 Registry::production_prepare_output_plan_v2(GDExtensionProductionRequestRefV1 ref,
 		const GDExtensionProductionOutputPlanV2 *input, const GDExtensionProductionServiceBudgetV1 *budget) {
 	const Error contract = production_contract_check(ref, 2);
-	if (contract != OK) { return predecessor_result(contract); }
+	if (contract != OK) {
+		return predecessor_result(contract);
+	}
 	if (!input || uintptr_t(input) % alignof(*input) || !budget || uintptr_t(budget) % alignof(*budget) || !production_dto_valid(*input) ||
 			!production_dto_valid(input->plan) || !production_dto_valid(input->predecessor) || !production_dto_valid(input->predecessor.proof) ||
-			!production_dto_valid(*budget) || budget->reserved) { return predecessor_result(ERR_INVALID_PARAMETER); }
+			!production_dto_valid(*budget) || budget->reserved) {
+		return predecessor_result(ERR_INVALID_PARAMETER);
+	}
 	const Error bound = production_output_predecessor_control(ref, input->plan.acquire, input->predecessor, *budget);
 	return bound == OK ? production_prepare_output_plan(ref, &input->plan) : predecessor_result(bound);
 }
@@ -2157,32 +2382,56 @@ GDExtensionDeviceSessionResultV1 Registry::production_stage_output_plan_with_pre
 
 GDExtensionDeviceSessionResultV1 Registry::production_stage_output_plan_with_history_guard_v2(GDExtensionProductionRequestRefV1 ref,
 		const GDExtensionProductionOutputPlanV2 *input, uint32_t guard_slot, const GDExtensionProductionServiceBudgetV1 *stage_budget, const GDExtensionProductionServiceBudgetV1 *turn_budget) {
-	const Error contract = production_contract_check(ref, 2); if (contract != OK) { return predecessor_result(contract); }
+	const Error contract = production_contract_check(ref, 2);
+	if (contract != OK) {
+		return predecessor_result(contract);
+	}
 	if (!input || uintptr_t(input) % alignof(GDExtensionProductionOutputPlanV2) || !production_dto_valid(*input) ||
 			!production_dto_valid(input->plan) || !production_dto_valid(input->predecessor) || !production_dto_valid(input->predecessor.proof) ||
 			!stage_budget || uintptr_t(stage_budget) % alignof(GDExtensionProductionServiceBudgetV1) || !production_dto_valid(*stage_budget) || stage_budget->reserved ||
 			!stage_budget->controls || !stage_budget->passes || !stage_budget->receipts || !stage_budget->deadline_micros ||
-			!turn_budget || uintptr_t(turn_budget) % alignof(GDExtensionProductionServiceBudgetV1) || !production_dto_valid(*turn_budget) || turn_budget->reserved) { return predecessor_result(ERR_INVALID_PARAMETER); }
+			!turn_budget || uintptr_t(turn_budget) % alignof(GDExtensionProductionServiceBudgetV1) || !production_dto_valid(*turn_budget) || turn_budget->reserved) {
+		return predecessor_result(ERR_INVALID_PARAMETER);
+	}
 	RendererRD::ExternalOutputRequest parsed;
-	if (output_decode(input->plan.acquire.input, parsed, true) != OK || !input->plan.acquire.input.common.has_previous_consumed_tuple || input->plan.acquire.input.common.history_reset) { return predecessor_result(ERR_INVALID_DATA); }
+	if (output_decode(input->plan.acquire.input, parsed, true) != OK || !input->plan.acquire.input.common.has_previous_consumed_tuple || input->plan.acquire.input.common.history_reset) {
+		return predecessor_result(ERR_INVALID_DATA);
+	}
 	{
-		Lock lock(*this); ProductionRequest *request = nullptr; RenderingDevice *rd = nullptr;
-		const Error resolved = production_request_locked(ref, false, request, rd); if (resolved != OK) { return predecessor_result(resolved); }
+		Lock lock(*this);
+		ProductionRequest *request = nullptr;
+		RenderingDevice *rd = nullptr;
+		const Error resolved = production_request_locked(ref, false, request, rd);
+		if (resolved != OK) {
+			return predecessor_result(resolved);
+		}
 		const auto ordinal = input->plan.acquire.action_ordinal;
-		if (request->native_static_sealed || request->frozen || ordinal >= request->action_count || request->cancelled || request->release_started) { return predecessor_result(ERR_BUSY); }
+		if (request->native_static_sealed || request->frozen || ordinal >= request->action_count || request->cancelled || request->release_started) {
+			return predecessor_result(ERR_BUSY);
+		}
 		auto &action = request->actions[ordinal];
-		if (guard_slot != UINT32_MAX && (guard_slot >= request->resource_count || guard_slot == input->predecessor.resource_slot ||
-				request->resources[guard_slot].declaration.physical_bytes != 32 || request->resources[guard_slot].declaration.ownership != GDEXTENSION_PRODUCTION_RETAINED_PREPARED_V1)) { return predecessor_result(ERR_INVALID_DATA); }
+		if (guard_slot != UINT32_MAX && (guard_slot >= request->resource_count || guard_slot == input->predecessor.resource_slot || request->resources[guard_slot].declaration.physical_bytes != 32 || request->resources[guard_slot].declaration.ownership != GDEXTENSION_PRODUCTION_RETAINED_PREPARED_V1)) {
+			return predecessor_result(ERR_INVALID_DATA);
+		}
 		if (!action.host_view_prepared || !action.preinput_host_prepared || action.preinput_camera_source.is_valid() || action.camera_ready_subscriber.subscribed ||
-				memcmp(action.preinput_host_transform.host_token.bytes, input->plan.acquire.input.common.current_host_token.bytes, 32)) { return predecessor_result(ERR_UNCONFIGURED); }
+				memcmp(action.preinput_host_transform.host_token.bytes, input->plan.acquire.input.common.current_host_token.bytes, 32)) {
+			return predecessor_result(ERR_UNCONFIGURED);
+		}
 		if (action.staged_predecessor_intent) {
-			if (action.staged_history_guard != guard_slot || memcmp(&action.output_plan, &input->plan, sizeof(input->plan)) || memcmp(&request->native_stage_budget, stage_budget, sizeof(*stage_budget))) { return predecessor_result(ERR_ALREADY_IN_USE); }
+			if (action.staged_history_guard != guard_slot || memcmp(&action.output_plan, &input->plan, sizeof(input->plan)) || memcmp(&request->native_stage_budget, stage_budget, sizeof(*stage_budget))) {
+				return predecessor_result(ERR_ALREADY_IN_USE);
+			}
 		} else {
 			const bool allow_v3_preprepared = action.prepared && action.output_prepare_version == 3 &&
 					!action.output_plan_prepared && output_input_equal(action.output_input, input->plan.acquire.input);
-			if ((action.prepared && !allow_v3_preprepared) || request->native_staged_anchor != UINT64_MAX || OS::get_singleton()->get_ticks_usec() >= stage_budget->deadline_micros) { return predecessor_result(ERR_BUSY); }
-			action.staged_predecessor_intent = true; action.output_plan = input->plan; action.staged_history_guard = guard_slot;
-			request->native_staged_anchor = ordinal; production_native_stage_latch_budget_locked(*request, *stage_budget);
+			if ((action.prepared && !allow_v3_preprepared) || request->native_staged_anchor != UINT64_MAX || OS::get_singleton()->get_ticks_usec() >= stage_budget->deadline_micros) {
+				return predecessor_result(ERR_BUSY);
+			}
+			action.staged_predecessor_intent = true;
+			action.output_plan = input->plan;
+			action.staged_history_guard = guard_slot;
+			request->native_staged_anchor = ordinal;
+			production_native_stage_latch_budget_locked(*request, *stage_budget);
 		}
 	}
 	// An already accepted predecessor OBSERVE must remain consumable even
@@ -2196,169 +2445,278 @@ GDExtensionDeviceSessionResultV1 Registry::production_stage_output_plan_with_his
 
 Error Registry::production_output_history_validate_locked(ProductionRequest &request, ProductionActionCell &action, RenderingDevice &rd, const GDExtensionOutputAcquireInputV1 &current) {
 	if (!Lock::owns(*this) || !action.staged_predecessor_intent || !current.common.has_previous_consumed_tuple || !current.common.has_actual_previous_camera ||
-			current.common.history_reset || !current.common.present_seq || !current.view_epoch) { return ERR_INVALID_DATA; }
+			current.common.history_reset || !current.common.present_seq || !current.view_epoch) {
+		return ERR_INVALID_DATA;
+	}
 	uint32_t found = 0;
 	for (uint32_t i = 0; i < request.resource_count; ++i) {
 		auto &resource = request.resources[i];
-		if (resource.output_predecessor_view.is_empty() || resource.output_predecessor_action != action.declaration.action_ordinal) { continue; }
-		if (!production_output_predecessor_matches_locked(request, resource, rd)) { return ERR_UNAUTHORIZED; }
+		if (resource.output_predecessor_view.is_empty() || resource.output_predecessor_action != action.declaration.action_ordinal) {
+			continue;
+		}
+		if (!production_output_predecessor_matches_locked(request, resource, rd)) {
+			return ERR_UNAUTHORIZED;
+		}
 		RendererRD::ExternalConsumedColorProofSnapshot proof;
-		const Error observed = resource.output_predecessor_view.copy_native_color_consumption(proof); if (observed != OK) { return observed; }
+		const Error observed = resource.output_predecessor_view.copy_native_color_consumption(proof);
+		if (observed != OK) {
+			return observed;
+		}
 		const auto &previous = proof.get_common().current_camera_token;
 		if (proof.get_particles().get_id() != current.particles || proof.get_generation() != current.common.generation || proof.get_view_epoch() != current.view_epoch ||
 				proof.get_common().present_seq >= current.common.present_seq || previous.view_id != current.common.actual_previous_camera.view_id ||
 				previous.view_epoch != current.common.actual_previous_camera.view_epoch || previous.capture_ordinal != current.common.actual_previous_camera.capture_ordinal ||
 				memcmp(proof.get_common().view_tag.ptr(), current.common.view_tag.bytes, 32) ||
 				!output_token_nonzero(current.common.output_tag) || memcmp(proof.get_common().output_tag.ptr(), current.common.output_tag.bytes, 32) == 0 ||
-				memcmp(proof.get_token().bytes, current.common.previous_consumed_tuple_token.bytes, 32)) { return ERR_INVALID_DATA; }
+				memcmp(proof.get_token().bytes, current.common.previous_consumed_tuple_token.bytes, 32)) {
+			return ERR_INVALID_DATA;
+		}
 		++found;
 	}
-	if (!found) { return ERR_UNCONFIGURED; }
+	if (!found) {
+		return ERR_UNCONFIGURED;
+	}
 	// Commit actual current association only after every retained source agrees.
 	for (uint32_t i = 0; i < request.resource_count; ++i) {
 		auto &resource = request.resources[i];
-		if (!resource.output_predecessor_view.is_empty() && resource.output_predecessor_action == action.declaration.action_ordinal) { resource.output_predecessor_input = current; }
+		if (!resource.output_predecessor_view.is_empty() && resource.output_predecessor_action == action.declaration.action_ordinal) {
+			resource.output_predecessor_input = current;
+		}
 	}
 	return OK;
 }
 
 Error Registry::production_output_history_borrow_locked(ProductionPhysicalContextRef context, ProductionRequest &request, uint64_t ordinal, RenderingDevice &rd, ProductionOutputHistoryBorrow &out) {
-	ProductionRequest *original = nullptr; RenderingDevice *device = nullptr;
+	ProductionRequest *original = nullptr;
+	RenderingDevice *device = nullptr;
 	const Error admitted = production_physical_request_locked(context, { instance, request.serial }, original, device, false);
-	if (admitted != OK) { return admitted; }
-	if (original != &request || device != &rd || !request.frozen || ordinal >= request.action_count || request.source_device_lost || request.effects_pending) { return ERR_UNAUTHORIZED; }
+	if (admitted != OK) {
+		return admitted;
+	}
+	if (original != &request || device != &rd || !request.frozen || ordinal >= request.action_count || request.source_device_lost || request.effects_pending) {
+		return ERR_UNAUTHORIZED;
+	}
 	const auto &action = request.actions[ordinal];
-	if (!action.output_source_prepared || !action.preinput_host_prepared || action.preinput_host_returned || !action.output_input.common.has_previous_consumed_tuple) { return ERR_UNCONFIGURED; }
+	if (!action.output_source_prepared || !action.preinput_host_prepared || action.preinput_host_returned || !action.output_input.common.has_previous_consumed_tuple) {
+		return ERR_UNCONFIGURED;
+	}
 	for (uint32_t i = 0; i < request.resource_count; ++i) {
-		const auto &resource = request.resources[i]; const auto &view = resource.output_predecessor_view;
-		if (view.is_empty() || resource.output_predecessor_action != ordinal) { continue; }
+		const auto &resource = request.resources[i];
+		const auto &view = resource.output_predecessor_view;
+		if (view.is_empty() || resource.output_predecessor_action != ordinal) {
+			continue;
+		}
 		if (!production_output_predecessor_matches_locked(request, resource, rd) || !output_input_equal(resource.output_predecessor_input, action.output_input) ||
-				!view.owner || view.view_cell >= view.owner->view_capacity) { return ERR_UNAUTHORIZED; }
-		const auto &cell = view.owner->view_cells[view.view_cell]; const auto &slot = view.owner->slots[view.slot];
-		if (cell.pin.is_empty() || slot.original_action_ordinal >= cell.pin.request->action_count) { return ERR_UNAUTHORIZED; }
-		if (!slot.retained_host_snapshot || !production_dto_valid(resource.output_predecessor_host)) { return ERR_UNAVAILABLE; }
-		ProductionOutputHistoryBorrow borrowed; borrowed.previous_view = &view; borrowed.current_host = &action.preinput_host_transform;
-		borrowed.previous_host = &resource.output_predecessor_host; borrowed.previous_records_witness = &resource.output_predecessor_witness;
-		borrowed.consumed_proof = &resource.output_predecessor_ref; borrowed.consumed_tuple = &resource.output_predecessor_token;
+				!view.owner || view.view_cell >= view.owner->view_capacity) {
+			return ERR_UNAUTHORIZED;
+		}
+		const auto &cell = view.owner->view_cells[view.view_cell];
+		const auto &slot = view.owner->slots[view.slot];
+		if (cell.pin.is_empty() || slot.original_action_ordinal >= cell.pin.request->action_count) {
+			return ERR_UNAUTHORIZED;
+		}
+		if (!slot.retained_host_snapshot || !production_dto_valid(resource.output_predecessor_host)) {
+			return ERR_UNAVAILABLE;
+		}
+		ProductionOutputHistoryBorrow borrowed;
+		borrowed.previous_view = &view;
+		borrowed.current_host = &action.preinput_host_transform;
+		borrowed.previous_host = &resource.output_predecessor_host;
+		borrowed.previous_records_witness = &resource.output_predecessor_witness;
+		borrowed.consumed_proof = &resource.output_predecessor_ref;
+		borrowed.consumed_tuple = &resource.output_predecessor_token;
 		borrowed.previous_no_records = resource.output_predecessor_no_records;
-		if (!borrowed.previous_no_records) { borrowed.previous_records = resource.primary; } else { borrowed.previous_records_witness = nullptr; }
+		if (!borrowed.previous_no_records) {
+			borrowed.previous_records = resource.primary;
+		} else {
+			borrowed.previous_records_witness = nullptr;
+		}
 		ProductionOutputGuardSource guard;
-		if (!production_output_guard_source_locked(*cell.pin.request, slot.original_action_ordinal, rd, guard)) { return ERR_UNAUTHORIZED; }
-		borrowed.previous_guard_status = guard.buffer; borrowed.previous_guard_witness = guard.witness;
-		borrowed.previous_guard_backing = guard.backing; borrowed.previous_guard_sequence = guard.sequence;
+		if (!production_output_guard_source_locked(*cell.pin.request, slot.original_action_ordinal, rd, guard)) {
+			return ERR_UNAUTHORIZED;
+		}
+		borrowed.previous_guard_status = guard.buffer;
+		borrowed.previous_guard_witness = guard.witness;
+		borrowed.previous_guard_backing = guard.backing;
+		borrowed.previous_guard_sequence = guard.sequence;
 		borrowed.previous_guard_bytes = 32;
 		borrowed.previous_guard_profile = view.get_profile() == RendererRD::ExternalOutputConfig::INDEXED_144 ? 2u : 1u;
-		out = borrowed; return OK;
+		out = borrowed;
+		return OK;
 	}
 	return ERR_UNCONFIGURED;
 }
 
 GDExtensionDeviceSessionResultV1 Registry::production_stage_output_history_fallback_v2(GDExtensionProductionRequestRefV1 ref,
 		const GDExtensionProductionOutputPlanV1 *fallback, const GDExtensionProductionActionV2 *rows, uint32_t count) {
-	const Error contract = production_contract_check(ref, 2); if (contract != OK) { return predecessor_result(contract); }
+	const Error contract = production_contract_check(ref, 2);
+	if (contract != OK) {
+		return predecessor_result(contract);
+	}
 	if (!fallback || uintptr_t(fallback) % alignof(*fallback) || !production_dto_valid(*fallback) || !production_dto_valid(fallback->acquire) ||
 			!rows || uintptr_t(rows) % alignof(*rows) || !count || count > SIZE_MAX / sizeof(*rows) ||
-			!production_dto_valid(fallback->acquire.input) || fallback->acquire.input.common.has_previous_consumed_tuple || !fallback->acquire.input.common.history_reset) { return predecessor_result(ERR_INVALID_PARAMETER); }
-	Lock lock(*this); ProductionRequest *request = nullptr; RenderingDevice *rd = nullptr;
-	const Error resolved = production_request_locked(ref, true, request, rd); if (resolved != OK) { return predecessor_result(resolved); }
+			!production_dto_valid(fallback->acquire.input) || fallback->acquire.input.common.has_previous_consumed_tuple || !fallback->acquire.input.common.history_reset) {
+		return predecessor_result(ERR_INVALID_PARAMETER);
+	}
+	Lock lock(*this);
+	ProductionRequest *request = nullptr;
+	RenderingDevice *rd = nullptr;
+	const Error resolved = production_request_locked(ref, true, request, rd);
+	if (resolved != OK) {
+		return predecessor_result(resolved);
+	}
 	if (request->frozen || request->native_static_sealed || request->next_action || request->graph_count || request->capture_inflight || request->cancelled || request->release_started ||
-			count != request->action_count || count > request->capacity.suboperations / 2 || request->native_staged_anchor >= count) { return predecessor_result(ERR_INVALID_DATA); }
-	const auto &anchor = request->actions[request->native_staged_anchor]; const auto &primary = anchor.output_plan;
+			count != request->action_count || count > request->capacity.suboperations / 2 || request->native_staged_anchor >= count) {
+		return predecessor_result(ERR_INVALID_DATA);
+	}
+	const auto &anchor = request->actions[request->native_staged_anchor];
+	const auto &primary = anchor.output_plan;
 	if (!anchor.output_plan_prepared || !anchor.staged_predecessor_intent || !primary.acquire.input.common.has_previous_consumed_tuple || primary.acquire.input.common.history_reset ||
 			fallback->acquire.action_ordinal != primary.acquire.action_ordinal || fallback->finalize_action_ordinal != primary.finalize_action_ordinal ||
 			fallback->seal_action_ordinal != primary.seal_action_ordinal || fallback->acquire.canonical_suboperation != primary.acquire.canonical_suboperation ||
 			fallback->finalize_canonical_suboperation != primary.finalize_canonical_suboperation || fallback->seal_canonical_suboperation != primary.seal_canonical_suboperation ||
-			!production_history_same_output_roles(primary.acquire.roles, fallback->acquire.roles) || fallback->source_space != primary.source_space) { return predecessor_result(ERR_INVALID_DATA); }
-    auto fallback_identity = fallback->acquire.input;
-    fallback_identity.common.history_reset = primary.acquire.input.common.history_reset;
-    fallback_identity.common.has_previous_consumed_tuple = primary.acquire.input.common.has_previous_consumed_tuple;
-    fallback_identity.common.previous_consumed_tuple_token = primary.acquire.input.common.previous_consumed_tuple_token;
-    if (fallback->acquire.input.common.history_reset != 7 ||
-            memcmp(&fallback_identity, &primary.acquire.input, sizeof(fallback_identity)) ||
-            fallback->acquire.read_capacity != primary.acquire.read_capacity || fallback->acquire.read_graph_capacity != primary.acquire.read_graph_capacity ||
-            fallback->acquire.source_recipe_substep != primary.acquire.source_recipe_substep || fallback->acquire.reserved || fallback->reserved ||
-            fallback->finalize_source_recipe_substep != primary.finalize_source_recipe_substep || fallback->seal_source_recipe_substep != primary.seal_source_recipe_substep ||
-            fallback->guard_work_limit != primary.guard_work_limit || fallback->guard_dispatch_limit != primary.guard_dispatch_limit ||
-            fallback->guard_graph_limit != primary.guard_graph_limit || fallback->guard_native_limit != primary.guard_native_limit ||
-            fallback->guard_owned_resource_limit != primary.guard_owned_resource_limit) { return predecessor_result(ERR_INVALID_DATA); }
-    for (const auto &read : fallback->reads) {
-        if (read.resource_slot >= request->resource_count || read.use_index >= request->use_count ||
-                read.use_index < fallback->acquire.first_source_use || read.use_index - fallback->acquire.first_source_use >= fallback->acquire.source_use_count ||
-                !read.generation || read.word_offset > UINT32_MAX) { return predecessor_result(ERR_INVALID_DATA); }
-        const auto &resource = request->resources[read.resource_slot]; const auto &use = request->uses[read.use_index];
-        const uint64_t offset = read.word_offset * 4;
-        if (resource.request != request || resource.declaration.original_generation != read.generation || resource.declaration.resource_kind != GDEXTENSION_PRODUCTION_STORAGE_V1 ||
-                use.request != request || use.declaration.resource_slot != read.resource_slot || use.declaration.access != GDEXTENSION_PRODUCTION_READ_V1 ||
-                offset < use.declaration.byte_offset || offset - use.declaration.byte_offset > use.declaration.byte_size || use.declaration.byte_size - (offset - use.declaration.byte_offset) < 4 ||
-                offset > resource.declaration.physical_bytes || resource.declaration.physical_bytes - offset < 4) { return predecessor_result(ERR_INVALID_DATA); }
-    }
+			!production_history_same_output_roles(primary.acquire.roles, fallback->acquire.roles) || fallback->source_space != primary.source_space) {
+		return predecessor_result(ERR_INVALID_DATA);
+	}
+	auto fallback_identity = fallback->acquire.input;
+	fallback_identity.common.history_reset = primary.acquire.input.common.history_reset;
+	fallback_identity.common.has_previous_consumed_tuple = primary.acquire.input.common.has_previous_consumed_tuple;
+	fallback_identity.common.previous_consumed_tuple_token = primary.acquire.input.common.previous_consumed_tuple_token;
+	if (fallback->acquire.input.common.history_reset != 7 ||
+			memcmp(&fallback_identity, &primary.acquire.input, sizeof(fallback_identity)) ||
+			fallback->acquire.read_capacity != primary.acquire.read_capacity || fallback->acquire.read_graph_capacity != primary.acquire.read_graph_capacity ||
+			fallback->acquire.source_recipe_substep != primary.acquire.source_recipe_substep || fallback->acquire.reserved || fallback->reserved ||
+			fallback->finalize_source_recipe_substep != primary.finalize_source_recipe_substep || fallback->seal_source_recipe_substep != primary.seal_source_recipe_substep ||
+			fallback->guard_work_limit != primary.guard_work_limit || fallback->guard_dispatch_limit != primary.guard_dispatch_limit ||
+			fallback->guard_graph_limit != primary.guard_graph_limit || fallback->guard_native_limit != primary.guard_native_limit ||
+			fallback->guard_owned_resource_limit != primary.guard_owned_resource_limit) {
+		return predecessor_result(ERR_INVALID_DATA);
+	}
+	for (const auto &read : fallback->reads) {
+		if (read.resource_slot >= request->resource_count || read.use_index >= request->use_count ||
+				read.use_index < fallback->acquire.first_source_use || read.use_index - fallback->acquire.first_source_use >= fallback->acquire.source_use_count ||
+				!read.generation || read.word_offset > UINT32_MAX) {
+			return predecessor_result(ERR_INVALID_DATA);
+		}
+		const auto &resource = request->resources[read.resource_slot];
+		const auto &use = request->uses[read.use_index];
+		const uint64_t offset = read.word_offset * 4;
+		if (resource.request != request || resource.declaration.original_generation != read.generation || resource.declaration.resource_kind != GDEXTENSION_PRODUCTION_STORAGE_V1 ||
+				use.request != request || use.declaration.resource_slot != read.resource_slot || use.declaration.access != GDEXTENSION_PRODUCTION_READ_V1 ||
+				offset < use.declaration.byte_offset || offset - use.declaration.byte_offset > use.declaration.byte_size || use.declaration.byte_size - (offset - use.declaration.byte_offset) < 4 ||
+				offset > resource.declaration.physical_bytes || resource.declaration.physical_bytes - offset < 4) {
+			return predecessor_result(ERR_INVALID_DATA);
+		}
+	}
 	for (uint32_t a = 0; a < count; ++a) {
-		const auto &original = request->actions[a].declaration; const auto &candidate = rows[a];
+		const auto &original = request->actions[a].declaration;
+		const auto &candidate = rows[a];
 		if (candidate.action_ordinal != a || candidate.canonical_suboperation != original.canonical_suboperation || candidate.source_recipe_substep != original.source_recipe_substep ||
 				candidate.source_recipe_reserved || candidate.action_kind != original.action_kind || candidate.list_boundary != original.list_boundary || candidate.readback_slot != original.readback_slot ||
-				candidate.first_use > request->use_count || candidate.use_count > request->use_count - candidate.first_use) { return predecessor_result(ERR_INVALID_DATA); }
+				candidate.first_use > request->use_count || candidate.use_count > request->use_count - candidate.first_use) {
+			return predecessor_result(ERR_INVALID_DATA);
+		}
 		for (uint32_t u = 0; u < candidate.use_count; ++u) {
 			const auto &use = request->uses[candidate.first_use + u].declaration;
-			if (use.resource_slot >= request->resource_count) { return predecessor_result(ERR_INVALID_DATA); }
+			if (use.resource_slot >= request->resource_count) {
+				return predecessor_result(ERR_INVALID_DATA);
+			}
 			const auto &resource = request->resources[use.resource_slot];
-			if (!resource.output_predecessor_view.is_empty() || resource.output_guard_history) { return predecessor_result(ERR_UNAUTHORIZED); }
+			if (!resource.output_predecessor_view.is_empty() || resource.output_guard_history) {
+				return predecessor_result(ERR_UNAUTHORIZED);
+			}
 		}
-        if (a > fallback->finalize_action_ordinal && candidate.action_kind != GDEXTENSION_PRODUCTION_NATIVE_OUTPUT_V1) {
-            for (uint32_t u = 0; u < candidate.use_count; ++u) {
-                const auto &use = request->uses[candidate.first_use + u].declaration;
-                if (use.access != GDEXTENSION_PRODUCTION_WRITE_V1 && use.access != GDEXTENSION_PRODUCTION_READ_WRITE_V1 && use.access != GDEXTENSION_PRODUCTION_ATOMIC_V1) { continue; }
-                for (const auto &role : fallback->acquire.roles) {
-                    if (role.bytes && role.resource_slot == use.resource_slot) { return predecessor_result(ERR_INVALID_DATA); }
-                }
-                if (anchor.output_prepare_version == 3 && !anchor.output_roles_pending_v3) {
-                    for (uint32_t r_idx = 0; r_idx < anchor.output_role_count; ++r_idx) {
-                        if (anchor.output_roles[r_idx].bytes && anchor.output_roles[r_idx].resource_slot == use.resource_slot) { return predecessor_result(ERR_INVALID_DATA); }
-                    }
-                }
-            }
-        }
-		if (request->native_history_fallback && memcmp(&request->actions[count + a].declaration, &candidate, sizeof(candidate))) { return predecessor_result(ERR_ALREADY_IN_USE); }
+		if (a > fallback->finalize_action_ordinal && candidate.action_kind != GDEXTENSION_PRODUCTION_NATIVE_OUTPUT_V1) {
+			for (uint32_t u = 0; u < candidate.use_count; ++u) {
+				const auto &use = request->uses[candidate.first_use + u].declaration;
+				if (use.access != GDEXTENSION_PRODUCTION_WRITE_V1 && use.access != GDEXTENSION_PRODUCTION_READ_WRITE_V1 && use.access != GDEXTENSION_PRODUCTION_ATOMIC_V1) {
+					continue;
+				}
+				for (const auto &role : fallback->acquire.roles) {
+					if (role.bytes && role.resource_slot == use.resource_slot) {
+						return predecessor_result(ERR_INVALID_DATA);
+					}
+				}
+				if (anchor.output_prepare_version == 3 && !anchor.output_roles_pending_v3) {
+					for (uint32_t r_idx = 0; r_idx < anchor.output_role_count; ++r_idx) {
+						if (anchor.output_roles[r_idx].bytes && anchor.output_roles[r_idx].resource_slot == use.resource_slot) {
+							return predecessor_result(ERR_INVALID_DATA);
+						}
+					}
+				}
+			}
+		}
+		if (request->native_history_fallback && memcmp(&request->actions[count + a].declaration, &candidate, sizeof(candidate))) {
+			return predecessor_result(ERR_ALREADY_IN_USE);
+		}
 	}
-	if (request->native_history_fallback) { return predecessor_result(memcmp(&request->native_history_fallback_plan, fallback, sizeof(*fallback)) ? ERR_ALREADY_IN_USE : OK); }
+	if (request->native_history_fallback) {
+		return predecessor_result(memcmp(&request->native_history_fallback_plan, fallback, sizeof(*fallback)) ? ERR_ALREADY_IN_USE : OK);
+	}
 	for (uint32_t a = 0; a < count; ++a) {
-		auto &cell = request->actions[count + a]; cell.declaration = rows[a];
+		auto &cell = request->actions[count + a];
+		cell.declaration = rows[a];
 		cell.prepared = rows[a].action_kind == GDEXTENSION_PRODUCTION_NATIVE_OUTPUT_V1 || rows[a].action_kind == GDEXTENSION_PRODUCTION_READBACK_V1;
 	}
-	request->native_history_fallback_plan = *fallback; request->native_history_fallback = true;
+	request->native_history_fallback_plan = *fallback;
+	request->native_history_fallback = true;
 	return predecessor_result(OK);
 }
 
 Error Registry::production_history_fallback_validate_locked(ProductionRequest &request, RenderingDevice &rd) {
-	if (!request.native_history_fallback) { return OK; }
-	if (!Lock::owns(*this) || request.action_count > request.capacity.suboperations / 2 || request.native_staged_anchor >= request.action_count) { return ERR_INVALID_DATA; }
+	if (!request.native_history_fallback) {
+		return OK;
+	}
+	if (!Lock::owns(*this) || request.action_count > request.capacity.suboperations / 2 || request.native_staged_anchor >= request.action_count) {
+		return ERR_INVALID_DATA;
+	}
 	for (uint32_t a = 0; a < request.action_count; ++a) {
-		const auto &primary = request.actions[a]; const auto &fallback = request.actions[request.action_count + a];
-		if (fallback.request != &request || !fallback.prepared) { return ERR_UNCONFIGURED; }
+		const auto &primary = request.actions[a];
+		const auto &fallback = request.actions[request.action_count + a];
+		if (fallback.request != &request || !fallback.prepared) {
+			return ERR_UNCONFIGURED;
+		}
 		if (primary.declaration.action_kind == GDEXTENSION_PRODUCTION_DISPATCH_V1) {
 			// Same actual dispatch cardinality/launch gives the same graph suffix;
 			// both payloads and all distinct resources were retained and charged.
-			if (primary.dispatch.groups_x != fallback.dispatch.groups_x || primary.dispatch.groups_y != fallback.dispatch.groups_y || primary.dispatch.groups_z != fallback.dispatch.groups_z) { return ERR_INVALID_DATA; }
-			const Error closure = production_dispatch_closure_locked(request, rd, fallback, fallback.dispatch); if (closure != OK) { return closure; }
+			if (primary.dispatch.groups_x != fallback.dispatch.groups_x || primary.dispatch.groups_y != fallback.dispatch.groups_y || primary.dispatch.groups_z != fallback.dispatch.groups_z) {
+				return ERR_INVALID_DATA;
+			}
+			const Error closure = production_dispatch_closure_locked(request, rd, fallback, fallback.dispatch);
+			if (closure != OK) {
+				return closure;
+			}
 		} else if (primary.declaration.action_kind == GDEXTENSION_PRODUCTION_UPLOAD_V1) {
-            uint32_t primary_graphs = 0, fallback_graphs = 0;
-            const Error p = production_staging_graph_bound(primary.upload.bytes, rd.upload_staging_buffers.block_size, primary_graphs);
-            const Error f = production_staging_graph_bound(fallback.upload.bytes, rd.upload_staging_buffers.block_size, fallback_graphs);
-            if (p != OK || f != OK || primary_graphs != fallback_graphs) { return ERR_INVALID_DATA; }
-        }
+			uint32_t primary_graphs = 0, fallback_graphs = 0;
+			const Error p = production_staging_graph_bound(primary.upload.bytes, rd.upload_staging_buffers.block_size, primary_graphs);
+			const Error f = production_staging_graph_bound(fallback.upload.bytes, rd.upload_staging_buffers.block_size, fallback_graphs);
+			if (p != OK || f != OK || primary_graphs != fallback_graphs) {
+				return ERR_INVALID_DATA;
+			}
+		}
 	}
 	const auto &anchor = request.actions[request.native_staged_anchor];
-	const auto &p = request.native_history_fallback_plan; ProductionActionCell check;
+	const auto &p = request.native_history_fallback_plan;
+	ProductionActionCell check;
 	check.declaration = request.actions[request.action_count + p.acquire.action_ordinal].declaration;
-	check.output_input = p.acquire.input; check.output_source_prepared = true;
-	if (p.acquire.source_resource_slot >= request.resource_count) { return ERR_INVALID_DATA; }
-	check.output_source = &request.resources[p.acquire.source_resource_slot]; check.output_source_use = p.acquire.source_use_index;
-	check.output_source_generation = p.acquire.source_generation; check.output_first_source_use = p.acquire.first_source_use; check.output_source_use_count = p.acquire.source_use_count;
+	check.output_input = p.acquire.input;
+	check.output_source_prepared = true;
+	if (p.acquire.source_resource_slot >= request.resource_count) {
+		return ERR_INVALID_DATA;
+	}
+	check.output_source = &request.resources[p.acquire.source_resource_slot];
+	check.output_source_use = p.acquire.source_use_index;
+	check.output_source_generation = p.acquire.source_generation;
+	check.output_first_source_use = p.acquire.first_source_use;
+	check.output_source_use_count = p.acquire.source_use_count;
 	if (anchor.output_prepare_version == 3 && !anchor.output_roles_pending_v3) {
 		const auto &act = check.declaration;
 		if (act.action_ordinal != p.acquire.action_ordinal || act.action_kind != GDEXTENSION_PRODUCTION_NATIVE_OUTPUT_V1 ||
 				act.first_use > request.use_count || act.use_count > request.use_count - act.first_use || !p.acquire.source_use_count ||
 				p.acquire.first_source_use < act.first_use || p.acquire.first_source_use - act.first_use > act.use_count ||
-				p.acquire.source_use_count > act.use_count - (p.acquire.first_source_use - act.first_use)) { return ERR_INVALID_DATA; }
+				p.acquire.source_use_count > act.use_count - (p.acquire.first_source_use - act.first_use)) {
+			return ERR_INVALID_DATA;
+		}
 		const bool omit_previous_history = p.acquire.input.common.history_reset != 0 && !p.acquire.input.common.has_previous_consumed_tuple;
 		auto is_previous_history_role = [](uint32_t p_role) -> bool {
 			return p_role == GDEXTENSION_OUTPUT_ROLE_ALIGNED_PREVIOUS_RECORDS_V1 ||
@@ -2368,14 +2726,20 @@ Error Registry::production_history_fallback_validate_locked(ProductionRequest &r
 		uint32_t active_roles = 0, matched_roles = 0;
 		for (uint32_t r_idx = 0; r_idx < anchor.output_role_count; ++r_idx) {
 			const auto &role = anchor.output_roles[r_idx];
-			if (role.bytes && !(omit_previous_history && is_previous_history_role(role.role))) { ++active_roles; }
+			if (role.bytes && !(omit_previous_history && is_previous_history_role(role.role))) {
+				++active_roles;
+			}
 		}
 		for (uint32_t i = 0; i < act.use_count; ++i) {
 			const uint32_t index = act.first_use + i;
 			const auto &use = request.uses[index].declaration;
-			if (use.resource_slot >= request.resource_count) { return ERR_INVALID_DATA; }
+			if (use.resource_slot >= request.resource_count) {
+				return ERR_INVALID_DATA;
+			}
 			if (index >= p.acquire.first_source_use && index - p.acquire.first_source_use < p.acquire.source_use_count) {
-				if (use.access != GDEXTENSION_PRODUCTION_READ_V1 || !use.byte_size) { return ERR_INVALID_DATA; }
+				if (use.access != GDEXTENSION_PRODUCTION_READ_V1 || !use.byte_size) {
+					return ERR_INVALID_DATA;
+				}
 				continue;
 			}
 			bool found_role = false;
@@ -2390,110 +2754,184 @@ Error Registry::production_history_fallback_validate_locked(ProductionRequest &r
 					break;
 				}
 			}
-			if (!found_role) { return ERR_INVALID_DATA; }
+			if (!found_role) {
+				return ERR_INVALID_DATA;
+			}
 		}
-		if (matched_roles != active_roles) { return ERR_INVALID_DATA; }
-	} else if (!production_history_acquire_use_coverage(p.acquire, check.declaration, request.resource_count, request.use_count,
-			[&](uint32_t i) -> const auto & { return request.uses[i].declaration; },
-			[&](uint32_t i) -> const auto & { return request.resources[i].declaration; })) { return ERR_INVALID_DATA; }
+		if (matched_roles != active_roles) {
+			return ERR_INVALID_DATA;
+		}
+	} else if (!production_history_acquire_use_coverage(p.acquire, check.declaration, request.resource_count, request.use_count, [&](uint32_t i) -> const auto & { return request.uses[i].declaration; }, [&](uint32_t i) -> const auto & { return request.resources[i].declaration; })) {
+		return ERR_INVALID_DATA;
+	}
 	return production_output_source_matches_locked(request, check, rd) ? OK : ERR_UNAUTHORIZED;
 }
 
 GDExtensionDeviceSessionResultV1 Registry::production_stage_output_history_static_v2(GDExtensionProductionRequestRefV1 ref, uint64_t ordinal,
- const GDExtensionProductionOutputHistoryStaticV2 *input, GDExtensionProductionOutputHistoryStateV2 *out) {
- if (!input || !out || uintptr_t(input) % alignof(*input) || uintptr_t(out) % alignof(*out) ||
-     !production_dto_valid(*input) || input->kind < 1 || input->kind > 2 || (input->static_mask & ~0x17au) ||
-     (input->kind == 1 && !input->static_mask) || (input->kind == 2 && input->static_mask)) { return predecessor_result(ERR_INVALID_PARAMETER); }
- const Error contract = production_contract_check(ref, 2); if (contract != OK) { return predecessor_result(contract); }
- Lock lock(*this); ProductionRequest *request = nullptr; RenderingDevice *rd = nullptr;
- const Error resolved = production_request_locked(ref, false, request, rd); if (resolved != OK) { return predecessor_result(resolved); }
- if (ordinal != request->native_staged_anchor || ordinal >= request->action_count) { return predecessor_result(ERR_INVALID_DATA); }
- if (request->native_history_static_prepared) {
-  if (memcmp(input, &request->native_history_static, sizeof(*input))) { return predecessor_result(ERR_ALREADY_IN_USE); }
-  if (request->native_history_state.finalized && (request->control.input.kind != ProductionControlKind::RECORD ||
-      request->control.state != ProductionControlState::OWNER_CONSUMED || !request->frozen)) { return predecessor_result(ERR_BUSY); }
-  *out = request->native_history_state; return predecessor_result(OK);
- }
- if (request->native_static_sealed || request->frozen || request->next_action || request->graph_count || request->cancelled || request->release_started ||
-     (input->kind == 2) != request->native_history_fallback) { return predecessor_result(ERR_BUSY); }
- const auto &action = request->actions[ordinal];
- if (!action.output_plan_prepared || (input->kind == 1 && (action.staged_predecessor_intent || action.output_input.common.has_previous_consumed_tuple))) { return predecessor_result(ERR_INVALID_DATA); }
- bool token = false; for (auto byte : input->previous_color_token.bytes) { token |= byte != 0; }
- if (bool(input->static_mask & 2u) == token) { return predecessor_result(ERR_INVALID_DATA); }
- auto *storage = RendererRD::ParticlesStorage::get_singleton();
- auto *particles = storage ? storage->particles_owner.get_or_null(RID::from_uint64(action.output_input.particles)) : nullptr;
- auto *owner = particles ? particles->external : nullptr;
- if (!owner || owner->device != rd || owner->generation_registry != this || owner->generation != action.output_input.common.generation) { return predecessor_result(ERR_UNAUTHORIZED); }
- if (token) {
-  bool found = false;
-  for (uint32_t v = 0; v < owner->config.max_views; ++v) {
-   const auto &view = owner->views[v];
-   if (!view.occupied || view.closed || view.tag.size() != 32 ||
-       memcmp(view.tag.ptr(), action.output_input.common.view_tag.bytes, 32)) { continue; }
-   for (const auto &tuple : view.consumed) {
-    if (!tuple.valid || memcmp(tuple.token.bytes, input->previous_color_token.bytes, 32)) { continue; }
-    if (found) { return predecessor_result(ERR_INVALID_DATA); }
-    request->native_history_previous_camera = tuple.camera;
-    request->native_history_previous_present = tuple.present;
-    request->native_history_previous_epoch = tuple.epoch; found = true;
-   }
-  }
-  if (!found) { return predecessor_result(ERR_UNAVAILABLE); }
- }
- const uint64_t uploads[] = { input->reset_upload_action, input->fallback_reset_upload_action };
- for (uint32_t bank = 0; bank < (input->kind == 2 ? 2u : 1u); ++bank) {
-  const auto index = uploads[bank];
-  if (index >= ordinal || index >= request->action_count) { return predecessor_result(ERR_INVALID_DATA); }
-  const auto &upload = request->actions[bank * request->action_count + index];
-  if (upload.request != request || upload.declaration.action_kind != GDEXTENSION_PRODUCTION_UPLOAD_V1 || !upload.prepared ||
-      (upload.upload.bytes != 4 && upload.upload.bytes != 12) || upload.payload_bytes != upload.upload.bytes || upload.recorded_bytes ||
-      upload.payload_offset < request->payload_offset || upload.payload_offset - request->payload_offset > request->capacity.retained_payload_bytes ||
-      upload.payload_bytes > request->capacity.retained_payload_bytes - (upload.payload_offset - request->payload_offset)) { return predecessor_result(ERR_INVALID_DATA); }
- }
- if (input->kind == 1 && input->fallback_reset_upload_action != UINT64_MAX) { return predecessor_result(ERR_INVALID_DATA); }
- request->native_history_static = *input; request->native_history_static_prepared = true; request->native_history_has_tuple = token;
- request->native_history_state = { production_dto_abi<GDExtensionProductionOutputHistoryStateV2>(), 0, input->static_mask, 0, 0 };
- *out = request->native_history_state; return predecessor_result(OK);
+		const GDExtensionProductionOutputHistoryStaticV2 *input, GDExtensionProductionOutputHistoryStateV2 *out) {
+	if (!input || !out || uintptr_t(input) % alignof(*input) || uintptr_t(out) % alignof(*out) ||
+			!production_dto_valid(*input) || input->kind < 1 || input->kind > 2 || (input->static_mask & ~0x17au) ||
+			(input->kind == 1 && !input->static_mask) || (input->kind == 2 && input->static_mask)) {
+		return predecessor_result(ERR_INVALID_PARAMETER);
+	}
+	const Error contract = production_contract_check(ref, 2);
+	if (contract != OK) {
+		return predecessor_result(contract);
+	}
+	Lock lock(*this);
+	ProductionRequest *request = nullptr;
+	RenderingDevice *rd = nullptr;
+	const Error resolved = production_request_locked(ref, false, request, rd);
+	if (resolved != OK) {
+		return predecessor_result(resolved);
+	}
+	if (ordinal != request->native_staged_anchor || ordinal >= request->action_count) {
+		return predecessor_result(ERR_INVALID_DATA);
+	}
+	if (request->native_history_static_prepared) {
+		if (memcmp(input, &request->native_history_static, sizeof(*input))) {
+			return predecessor_result(ERR_ALREADY_IN_USE);
+		}
+		if (request->native_history_state.finalized && (request->control.input.kind != ProductionControlKind::RECORD || request->control.state != ProductionControlState::OWNER_CONSUMED || !request->frozen)) {
+			return predecessor_result(ERR_BUSY);
+		}
+		*out = request->native_history_state;
+		return predecessor_result(OK);
+	}
+	if (request->native_static_sealed || request->frozen || request->next_action || request->graph_count || request->cancelled || request->release_started ||
+			(input->kind == 2) != request->native_history_fallback) {
+		return predecessor_result(ERR_BUSY);
+	}
+	const auto &action = request->actions[ordinal];
+	if (!action.output_plan_prepared || (input->kind == 1 && (action.staged_predecessor_intent || action.output_input.common.has_previous_consumed_tuple))) {
+		return predecessor_result(ERR_INVALID_DATA);
+	}
+	bool token = false;
+	for (auto byte : input->previous_color_token.bytes) {
+		token |= byte != 0;
+	}
+	if (bool(input->static_mask & 2u) == token) {
+		return predecessor_result(ERR_INVALID_DATA);
+	}
+	auto *storage = RendererRD::ParticlesStorage::get_singleton();
+	auto *particles = storage ? storage->particles_owner.get_or_null(RID::from_uint64(action.output_input.particles)) : nullptr;
+	auto *owner = particles ? particles->external : nullptr;
+	if (!owner || owner->device != rd || owner->generation_registry != this || owner->generation != action.output_input.common.generation) {
+		return predecessor_result(ERR_UNAUTHORIZED);
+	}
+	if (token) {
+		bool found = false;
+		for (uint32_t v = 0; v < owner->config.max_views; ++v) {
+			const auto &view = owner->views[v];
+			if (!view.occupied || view.closed || view.tag.size() != 32 ||
+					memcmp(view.tag.ptr(), action.output_input.common.view_tag.bytes, 32)) {
+				continue;
+			}
+			for (const auto &tuple : view.consumed) {
+				if (!tuple.valid || memcmp(tuple.token.bytes, input->previous_color_token.bytes, 32)) {
+					continue;
+				}
+				if (found) {
+					return predecessor_result(ERR_INVALID_DATA);
+				}
+				request->native_history_previous_camera = tuple.camera;
+				request->native_history_previous_present = tuple.present;
+				request->native_history_previous_epoch = tuple.epoch;
+				found = true;
+			}
+		}
+		if (!found) {
+			return predecessor_result(ERR_UNAVAILABLE);
+		}
+	}
+	const uint64_t uploads[] = { input->reset_upload_action, input->fallback_reset_upload_action };
+	for (uint32_t bank = 0; bank < (input->kind == 2 ? 2u : 1u); ++bank) {
+		const auto index = uploads[bank];
+		if (index >= ordinal || index >= request->action_count) {
+			return predecessor_result(ERR_INVALID_DATA);
+		}
+		const auto &upload = request->actions[bank * request->action_count + index];
+		if (upload.request != request || upload.declaration.action_kind != GDEXTENSION_PRODUCTION_UPLOAD_V1 || !upload.prepared ||
+				(upload.upload.bytes != 4 && upload.upload.bytes != 12) || upload.payload_bytes != upload.upload.bytes || upload.recorded_bytes ||
+				upload.payload_offset < request->payload_offset || upload.payload_offset - request->payload_offset > request->capacity.retained_payload_bytes ||
+				upload.payload_bytes > request->capacity.retained_payload_bytes - (upload.payload_offset - request->payload_offset)) {
+			return predecessor_result(ERR_INVALID_DATA);
+		}
+	}
+	if (input->kind == 1 && input->fallback_reset_upload_action != UINT64_MAX) {
+		return predecessor_result(ERR_INVALID_DATA);
+	}
+	request->native_history_static = *input;
+	request->native_history_static_prepared = true;
+	request->native_history_has_tuple = token;
+	request->native_history_state = { production_dto_abi<GDExtensionProductionOutputHistoryStateV2>(), 0, input->static_mask, 0, 0 };
+	*out = request->native_history_state;
+	return predecessor_result(OK);
 }
 
 Error Registry::production_history_choose_locked(ProductionRequest &request, ProductionActionCell &action, RenderingDevice &rd, GDExtensionOutputAcquireInputV1 &actual) {
-	if (!request.native_history_static_prepared) { return request.native_history_fallback ? ERR_UNCONFIGURED : OK; }
-	if (request.native_history_selected || request.next_action || request.graph_count) { return ERR_UNAUTHORIZED; }
+	if (!request.native_history_static_prepared) {
+		return request.native_history_fallback ? ERR_UNCONFIGURED : OK;
+	}
+	if (request.native_history_selected || request.next_action || request.graph_count) {
+		return ERR_UNAUTHORIZED;
+	}
 	const uint32_t mask = production_history_final_mask(request.native_history_static.static_mask, request.native_history_has_tuple,
-	 request.native_history_previous_epoch, request.native_history_previous_present, request.native_history_previous_camera, actual);
+			request.native_history_previous_epoch, request.native_history_previous_present, request.native_history_previous_camera, actual);
 	const uint32_t reset = production_history_reset_reason(mask);
 	const bool dynamic = request.native_history_static.kind == 2;
 	if (!dynamic) {
-	 actual.common.history_reset = reset;
-	 const auto ordinal = request.native_history_static.reset_upload_action;
-	 memcpy(request.attachment->payload + request.actions[ordinal].payload_offset, &reset, 4);
-	 request.native_history_state = { production_dto_abi<GDExtensionProductionOutputHistoryStateV2>(), 1, mask, reset, 0 };
-	 request.native_history_selected = true; return OK;
+		actual.common.history_reset = reset;
+		const auto ordinal = request.native_history_static.reset_upload_action;
+		memcpy(request.attachment->payload + request.actions[ordinal].payload_offset, &reset, 4);
+		request.native_history_state = { production_dto_abi<GDExtensionProductionOutputHistoryStateV2>(), 1, mask, reset, 0 };
+		request.native_history_selected = true;
+		return OK;
 	}
-	if (!action.staged_predecessor_intent) { return ERR_UNAUTHORIZED; }
+	if (!action.staged_predecessor_intent) {
+		return ERR_UNAUTHORIZED;
+	}
 	bool found = false, matches = actual.common.has_actual_previous_camera;
 	for (uint32_t r = 0; r < request.resource_count; ++r) {
-		const auto &source = request.resources[r]; const auto &view = source.output_predecessor_view;
-		if (view.is_empty() || source.output_predecessor_action != action.declaration.action_ordinal) { continue; }
-		if (!production_output_predecessor_matches_locked(request, source, rd)) { return ERR_UNAUTHORIZED; }
-		RendererRD::ExternalConsumedColorProofSnapshot proof; const Error copied = view.copy_native_color_consumption(proof); if (copied != OK) { return copied; }
+		const auto &source = request.resources[r];
+		const auto &view = source.output_predecessor_view;
+		if (view.is_empty() || source.output_predecessor_action != action.declaration.action_ordinal) {
+			continue;
+		}
+		if (!production_output_predecessor_matches_locked(request, source, rd)) {
+			return ERR_UNAUTHORIZED;
+		}
+		RendererRD::ExternalConsumedColorProofSnapshot proof;
+		const Error copied = view.copy_native_color_consumption(proof);
+		if (copied != OK) {
+			return copied;
+		}
 		const auto &previous = proof.get_common().current_camera_token;
 		matches &= proof.get_view_epoch() == actual.view_epoch && proof.get_common().present_seq < actual.common.present_seq &&
 				previous.view_id == actual.common.actual_previous_camera.view_id && previous.view_epoch == actual.common.actual_previous_camera.view_epoch && previous.capture_ordinal == actual.common.actual_previous_camera.capture_ordinal;
 		found = true;
 	}
-	if (!found) { return ERR_UNCONFIGURED; }
-	if (matches != (mask == 0)) { return ERR_INVALID_DATA; }
+	if (!found) {
+		return ERR_UNCONFIGURED;
+	}
+	if (matches != (mask == 0)) {
+		return ERR_INVALID_DATA;
+	}
 	if (mask) {
 		const auto &fallback = request.native_history_fallback_plan;
 		// Install only immutable preparation values. The stable action objects,
 		// camera subscriber, request, nonce and ordinal/fact clocks never move.
 		for (uint32_t a = 0; a < request.action_count; ++a) {
-			auto &target = request.actions[a]; const auto &prepared = request.actions[request.action_count + a];
-			target.declaration = prepared.declaration; target.dispatch = prepared.dispatch; target.upload = prepared.upload;
-			target.payload_offset = prepared.payload_offset; target.payload_bytes = prepared.payload_bytes;
+			auto &target = request.actions[a];
+			const auto &prepared = request.actions[request.action_count + a];
+			target.declaration = prepared.declaration;
+			target.dispatch = prepared.dispatch;
+			target.upload = prepared.upload;
+			target.payload_offset = prepared.payload_offset;
+			target.payload_bytes = prepared.payload_bytes;
 		}
-		action.output_plan = fallback; action.output_source = &request.resources[fallback.acquire.source_resource_slot];
+		action.output_plan = fallback;
+		action.output_source = &request.resources[fallback.acquire.source_resource_slot];
 		if (action.output_prepare_version == 3) {
 			const auto &act = action.declaration;
 			const bool clear_previous_history = !fallback.acquire.input.common.has_previous_consumed_tuple && fallback.acquire.input.common.history_reset != 0;
@@ -2509,10 +2947,14 @@ Error Registry::production_history_choose_locked(ProductionRequest &request, Pro
 					role.bytes = 0;
 					continue;
 				}
-				if (!role.bytes) { continue; }
+				if (!role.bytes) {
+					continue;
+				}
 				for (uint32_t i = 0; i < act.use_count; ++i) {
 					const uint32_t u_idx = act.first_use + i;
-					if (u_idx >= fallback.acquire.first_source_use && u_idx - fallback.acquire.first_source_use < fallback.acquire.source_use_count) { continue; }
+					if (u_idx >= fallback.acquire.first_source_use && u_idx - fallback.acquire.first_source_use < fallback.acquire.source_use_count) {
+						continue;
+					}
 					const auto &use = request.uses[u_idx].declaration;
 					if (use.resource_slot == role.resource_slot && use.access == GDEXTENSION_PRODUCTION_WRITE_V1) {
 						role.use_index = u_idx;
@@ -2526,65 +2968,107 @@ Error Registry::production_history_choose_locked(ProductionRequest &request, Pro
 				action.output_roles[i] = { role.role, role.resource_slot, role.use_index, role.allocation_generation, role.bytes };
 			}
 		}
-		action.output_source_use = fallback.acquire.source_use_index; action.output_source_generation = fallback.acquire.source_generation;
-		action.output_first_source_use = fallback.acquire.first_source_use; action.output_source_use_count = fallback.acquire.source_use_count;
-		const auto camera = actual.common.current_camera; const auto previous = actual.common.actual_previous_camera;
-		const auto present = actual.common.present_seq; const auto epoch = actual.view_epoch; const auto has_previous = actual.common.has_actual_previous_camera;
-		actual = fallback.acquire.input; actual.common.current_camera = camera; actual.common.actual_previous_camera = previous;
-		actual.common.present_seq = present; actual.view_epoch = epoch; actual.common.has_actual_previous_camera = has_previous; actual.common.history_reset = reset;
-		action.staged_predecessor_intent = false; request.native_history_used_fallback = true;
+		action.output_source_use = fallback.acquire.source_use_index;
+		action.output_source_generation = fallback.acquire.source_generation;
+		action.output_first_source_use = fallback.acquire.first_source_use;
+		action.output_source_use_count = fallback.acquire.source_use_count;
+		const auto camera = actual.common.current_camera;
+		const auto previous = actual.common.actual_previous_camera;
+		const auto present = actual.common.present_seq;
+		const auto epoch = actual.view_epoch;
+		const auto has_previous = actual.common.has_actual_previous_camera;
+		actual = fallback.acquire.input;
+		actual.common.current_camera = camera;
+		actual.common.actual_previous_camera = previous;
+		actual.common.present_seq = present;
+		actual.view_epoch = epoch;
+		actual.common.has_actual_previous_camera = has_previous;
+		actual.common.history_reset = reset;
+		action.staged_predecessor_intent = false;
+		request.native_history_used_fallback = true;
 	}
 	const auto reset_ordinal = mask ? request.native_history_static.fallback_reset_upload_action : request.native_history_static.reset_upload_action;
 	memcpy(request.attachment->payload + request.actions[reset_ordinal].payload_offset, &reset, 4);
 	request.native_history_state = { production_dto_abi<GDExtensionProductionOutputHistoryStateV2>(), 1, mask, reset, 0 };
-	request.native_history_selected = true; return OK;
+	request.native_history_selected = true;
+	return OK;
 }
 
 GDExtensionDeviceSessionResultV1 Registry::production_read_staged_output_input_v2(GDExtensionProductionRequestRefV1 ref, uint64_t ordinal, GDExtensionProductionOutputPrepareV1 *out) {
-	if (!out || uintptr_t(out) % alignof(GDExtensionProductionOutputPrepareV1)) { return predecessor_result(ERR_INVALID_PARAMETER); }
+	if (!out || uintptr_t(out) % alignof(GDExtensionProductionOutputPrepareV1)) {
+		return predecessor_result(ERR_INVALID_PARAMETER);
+	}
 	const Error contract = production_contract_check(ref, 2);
-	if (contract != OK) { return predecessor_result(contract); }
+	if (contract != OK) {
+		return predecessor_result(contract);
+	}
 	Lock lock(*this);
-	ProductionRequest *request = nullptr; RenderingDevice *rd = nullptr;
+	ProductionRequest *request = nullptr;
+	RenderingDevice *rd = nullptr;
 	const Error resolved = production_request_locked(ref, false, request, rd);
-	if (resolved != OK) { return predecessor_result(resolved); }
-	if (!request->native_static_sealed || !request->native_prepared_executor || ordinal != request->native_staged_anchor || ordinal >= request->action_count) { return predecessor_result(ERR_INVALID_DATA); }
+	if (resolved != OK) {
+		return predecessor_result(resolved);
+	}
+	if (!request->native_static_sealed || !request->native_prepared_executor || ordinal != request->native_staged_anchor || ordinal >= request->action_count) {
+		return predecessor_result(ERR_INVALID_DATA);
+	}
 	const auto &action = request->actions[ordinal];
 	if (request->control.input.kind != ProductionControlKind::RECORD || request->control.state != ProductionControlState::OWNER_CONSUMED ||
-			!request->frozen || action.output_camera_pending || action.preinput_camera_source.is_null() || !action.output_plan_prepared) { return predecessor_result(ERR_BUSY); }
+			!request->frozen || action.output_camera_pending || action.preinput_camera_source.is_null() || !action.output_plan_prepared) {
+		return predecessor_result(ERR_BUSY);
+	}
 	*out = action.output_plan.acquire;
 	return predecessor_result(OK);
 }
 
 GDExtensionDeviceSessionResultV1 Registry::production_stage_camera_payload_v2(GDExtensionProductionRequestRefV1 ref, const GDExtensionProductionCameraPayloadV1 *input) {
 	const Error contract = production_contract_check(ref, 2);
-	if (contract != OK) { return predecessor_result(contract); }
-	if (!input || uintptr_t(input) % alignof(GDExtensionProductionCameraPayloadV1) || !production_dto_valid(*input) || input->reserved || input->needs_inverse > 1) { return predecessor_result(ERR_INVALID_PARAMETER); }
+	if (contract != OK) {
+		return predecessor_result(contract);
+	}
+	if (!input || uintptr_t(input) % alignof(GDExtensionProductionCameraPayloadV1) || !production_dto_valid(*input) || input->reserved || input->needs_inverse > 1) {
+		return predecessor_result(ERR_INVALID_PARAMETER);
+	}
 	Lock lock(*this);
-	ProductionRequest *request = nullptr; RenderingDevice *rd = nullptr;
+	ProductionRequest *request = nullptr;
+	RenderingDevice *rd = nullptr;
 	const Error resolved = production_request_locked(ref, true, request, rd);
-	if (resolved != OK) { return predecessor_result(resolved); }
+	if (resolved != OK) {
+		return predecessor_result(resolved);
+	}
 	if (request->native_staged_anchor != input->acquire_action_ordinal || input->acquire_action_ordinal >= request->action_count ||
-			!request->actions[input->acquire_action_ordinal].output_camera_pending) { return predecessor_result(ERR_INVALID_DATA); }
+			!request->actions[input->acquire_action_ordinal].output_camera_pending) {
+		return predecessor_result(ERR_INVALID_DATA);
+	}
 	const uint64_t ordinals[] = { input->view_upload_action_ordinal, input->sort_upload_action_ordinal, input->control_upload_action_ordinal };
 	const uint64_t bytes[] = { 96, 72, 12 };
 	bool any = false;
 	for (uint32_t i = 0; i < 3; ++i) {
-		if (ordinals[i] == UINT64_MAX) { continue; }
+		if (ordinals[i] == UINT64_MAX) {
+			continue;
+		}
 		any = true;
-		if (ordinals[i] >= input->acquire_action_ordinal) { return predecessor_result(ERR_INVALID_DATA); }
+		if (ordinals[i] >= input->acquire_action_ordinal) {
+			return predecessor_result(ERR_INVALID_DATA);
+		}
 		const auto &action = request->actions[ordinals[i]];
 		if (action.request != request || action.declaration.action_ordinal != ordinals[i] || action.declaration.action_kind != GDEXTENSION_PRODUCTION_UPLOAD_V1 ||
 				!action.prepared || action.upload.bytes != bytes[i] || action.recorded_bytes ||
 				(action.camera_payload_kind && action.camera_payload_kind != i + 1) || action.payload_offset < request->payload_offset ||
 				action.payload_offset - request->payload_offset > request->capacity.retained_payload_bytes ||
-				bytes[i] > request->capacity.retained_payload_bytes - (action.payload_offset - request->payload_offset)) { return predecessor_result(ERR_INVALID_DATA); }
+				bytes[i] > request->capacity.retained_payload_bytes - (action.payload_offset - request->payload_offset)) {
+			return predecessor_result(ERR_INVALID_DATA);
+		}
 		if (action.upload.destination_slot >= request->resource_count || action.declaration.first_use >= request->use_count ||
 				action.declaration.use_count > request->use_count - action.declaration.first_use ||
-				action.upload.destination_offset > UINT64_MAX - bytes[i]) { return predecessor_result(ERR_INVALID_DATA); }
+				action.upload.destination_offset > UINT64_MAX - bytes[i]) {
+			return predecessor_result(ERR_INVALID_DATA);
+		}
 		const auto &resource = request->resources[action.upload.destination_slot];
 		if (resource.declaration.resource_kind != GDEXTENSION_PRODUCTION_STORAGE_V1 || !resource.imported || resource.retiring ||
-				action.upload.destination_offset + bytes[i] > resource.declaration.physical_bytes) { return predecessor_result(ERR_INVALID_DATA); }
+				action.upload.destination_offset + bytes[i] > resource.declaration.physical_bytes) {
+			return predecessor_result(ERR_INVALID_DATA);
+		}
 		bool writable = false, consumed = false;
 		for (uint32_t u = 0; u < action.declaration.use_count; ++u) {
 			const auto &use = request->uses[action.declaration.first_use + u].declaration;
@@ -2594,7 +3078,9 @@ GDExtensionDeviceSessionResultV1 Registry::production_stage_camera_payload_v2(GD
 		const auto finalizer = request->actions[input->acquire_action_ordinal].output_plan.finalize_action_ordinal;
 		for (uint64_t a = input->acquire_action_ordinal + 1; a < finalizer && a < request->action_count; ++a) {
 			const auto &row = request->actions[a].declaration;
-			if (row.action_kind != GDEXTENSION_PRODUCTION_DISPATCH_V1 || row.first_use > request->use_count || row.use_count > request->use_count - row.first_use) { continue; }
+			if (row.action_kind != GDEXTENSION_PRODUCTION_DISPATCH_V1 || row.first_use > request->use_count || row.use_count > request->use_count - row.first_use) {
+				continue;
+			}
 			for (uint32_t u = 0; u < row.use_count; ++u) {
 				const auto &use = request->uses[row.first_use + u].declaration;
 				consumed |= use.resource_slot == action.upload.destination_slot && use.access == GDEXTENSION_PRODUCTION_READ_V1 &&
@@ -2605,17 +3091,29 @@ GDExtensionDeviceSessionResultV1 Registry::production_stage_camera_payload_v2(GD
 		if (!writable || !consumed) {
 			return predecessor_result(ERR_INVALID_DATA);
 		}
-		for (uint32_t j = 0; j < i; ++j) { if (ordinals[j] == ordinals[i]) { return predecessor_result(ERR_INVALID_DATA); } }
+		for (uint32_t j = 0; j < i; ++j) {
+			if (ordinals[j] == ordinals[i]) {
+				return predecessor_result(ERR_INVALID_DATA);
+			}
+		}
 	}
-	if (!any) { return predecessor_result(ERR_INVALID_PARAMETER); }
+	if (!any) {
+		return predecessor_result(ERR_INVALID_PARAMETER);
+	}
 	for (uint32_t i = 0; i < 3; ++i) {
-		if (request->native_camera_uploads[i] != UINT64_MAX && request->native_camera_uploads[i] != ordinals[i]) { return predecessor_result(ERR_ALREADY_IN_USE); }
+		if (request->native_camera_uploads[i] != UINT64_MAX && request->native_camera_uploads[i] != ordinals[i]) {
+			return predecessor_result(ERR_ALREADY_IN_USE);
+		}
 	}
 	if ((request->native_camera_uploads[0] != UINT64_MAX || request->native_camera_uploads[1] != UINT64_MAX || request->native_camera_uploads[2] != UINT64_MAX) &&
-			request->native_camera_needs_inverse != input->needs_inverse) { return predecessor_result(ERR_ALREADY_IN_USE); }
+			request->native_camera_needs_inverse != input->needs_inverse) {
+		return predecessor_result(ERR_ALREADY_IN_USE);
+	}
 	for (uint32_t i = 0; i < 3; ++i) {
 		request->native_camera_uploads[i] = ordinals[i];
-		if (ordinals[i] != UINT64_MAX) { request->actions[ordinals[i]].camera_payload_kind = i + 1; }
+		if (ordinals[i] != UINT64_MAX) {
+			request->actions[ordinals[i]].camera_payload_kind = i + 1;
+		}
 	}
 	request->native_camera_needs_inverse = input->needs_inverse;
 	return predecessor_result(OK);
@@ -2624,16 +3122,24 @@ GDExtensionDeviceSessionResultV1 Registry::production_stage_camera_payload_v2(GD
 GDExtensionDeviceSessionResultV1 Registry::production_stage_output_plan_v2(GDExtensionProductionRequestRefV1 ref,
 		const GDExtensionProductionOutputPlanV1 *input, const GDExtensionProductionServiceBudgetV1 *budget) {
 	const Error contract = production_contract_check(ref, 2);
-	if (contract != OK) { return predecessor_result(contract); }
+	if (contract != OK) {
+		return predecessor_result(contract);
+	}
 	if (!input || uintptr_t(input) % alignof(GDExtensionProductionOutputPlanV1) || !budget || uintptr_t(budget) % alignof(GDExtensionProductionServiceBudgetV1) ||
 			!production_dto_valid(*budget) || budget->reserved || !budget->controls || !budget->passes || !budget->receipts ||
-			!budget->deadline_micros || OS::get_singleton()->get_ticks_usec() >= budget->deadline_micros) { return predecessor_result(ERR_INVALID_PARAMETER); }
+			!budget->deadline_micros || OS::get_singleton()->get_ticks_usec() >= budget->deadline_micros) {
+		return predecessor_result(ERR_INVALID_PARAMETER);
+	}
 	Lock lock(*this, Lock::BLOCK_OR_BORROW);
-	ProductionRequest *request = nullptr; RenderingDevice *rd = nullptr;
+	ProductionRequest *request = nullptr;
+	RenderingDevice *rd = nullptr;
 	const Error resolved = production_request_locked(ref, true, request, rd);
-	if (resolved != OK) { return predecessor_result(resolved); }
-	if (request->native_staged_anchor != UINT64_MAX && (request->native_staged_anchor != input->acquire.action_ordinal ||
-			memcmp(&request->native_stage_budget, budget, sizeof(*budget)))) { return predecessor_result(ERR_ALREADY_IN_USE); }
+	if (resolved != OK) {
+		return predecessor_result(resolved);
+	}
+	if (request->native_staged_anchor != UINT64_MAX && (request->native_staged_anchor != input->acquire.action_ordinal || memcmp(&request->native_stage_budget, budget, sizeof(*budget)))) {
+		return predecessor_result(ERR_ALREADY_IN_USE);
+	}
 	const auto prepared = production_prepare_output_plan_internal(ref, input, true);
 	if (prepared.native_error == OK) {
 		request->native_staged_anchor = input->acquire.action_ordinal;
@@ -2669,9 +3175,7 @@ GDExtensionDeviceSessionResultV1 Registry::production_prepare_output_internal(GD
 	if (action->declaration.canonical_suboperation != input->canonical_suboperation || action->declaration.source_recipe_substep != input->source_recipe_substep || input->source_resource_slot >= request->resource_count || input->source_use_index >= request->use_count || input->source_use_index < action->declaration.first_use || input->source_use_index - action->declaration.first_use >= action->declaration.use_count || (input->read_capacity && input->read_capacity > request->capacity.graph_memberships / input->read_graph_capacity)) {
 		return result(ERR_INVALID_DATA);
 	}
-	if (staged && (!action->host_view_prepared ||
-			action->camera_ready_subscriber.closed || action->camera_ready_subscriber.released || !action->preinput_host_prepared ||
-			action->preinput_host_returned || action->preinput_camera_returned || action->preinput_camera_source.is_valid())) {
+	if (staged && (!action->host_view_prepared || action->camera_ready_subscriber.closed || action->camera_ready_subscriber.released || !action->preinput_host_prepared || action->preinput_host_returned || action->preinput_camera_returned || action->preinput_camera_source.is_valid())) {
 		return result(ERR_UNCONFIGURED);
 	}
 	if (action->preinput_host_prepared && memcmp(action->preinput_host_transform.host_token.bytes, input->input.common.current_host_token.bytes, 32) != 0) {
@@ -2717,7 +3221,9 @@ GDExtensionDeviceSessionResultV1 Registry::production_prepare_output_internal(GD
 			retained |= !previous.output_predecessor_view.is_empty() && previous.output_predecessor_action == input->action_ordinal &&
 					output_input_equal(previous.output_predecessor_input, input->input);
 		}
-		if (!action->staged_predecessor_intent || !retained) { return result(ERR_UNCONFIGURED); }
+		if (!action->staged_predecessor_intent || !retained) {
+			return result(ERR_UNCONFIGURED);
+		}
 	}
 	const uint32_t roles[3] = { 1, 2, 7 };
 	const bool all_roles_inactive = !input->roles[0].bytes && !input->roles[1].bytes && !input->roles[2].bytes;
@@ -3294,7 +3800,9 @@ GDExtensionDeviceSessionResultV1 Registry::production_prepare_output_plan_intern
 	if (acquire.request != request || finalizer.request != request || seal.request != request || acquire.declaration.action_kind != GDEXTENSION_PRODUCTION_NATIVE_OUTPUT_V1 || finalizer.declaration.action_kind != GDEXTENSION_PRODUCTION_NATIVE_OUTPUT_V1 || seal.declaration.action_kind != GDEXTENSION_PRODUCTION_NATIVE_OUTPUT_V1 || finalizer.declaration.action_ordinal != input->finalize_action_ordinal || seal.declaration.action_ordinal != input->seal_action_ordinal || finalizer.declaration.canonical_suboperation != input->finalize_canonical_suboperation || finalizer.declaration.source_recipe_substep != input->finalize_source_recipe_substep || seal.declaration.canonical_suboperation != input->seal_canonical_suboperation || seal.declaration.source_recipe_substep != input->seal_source_recipe_substep || (finalizer.output_acquire_action_ordinal != UINT64_MAX && finalizer.output_acquire_action_ordinal != input->acquire.action_ordinal) || (seal.output_acquire_action_ordinal != UINT64_MAX && seal.output_acquire_action_ordinal != input->acquire.action_ordinal)) {
 		return result(ERR_INVALID_DATA);
 	}
-	if (!acquire.output_scene_prepared || acquire.output_scene.particles != input->acquire.input.particles || acquire.output_scene.generation != input->acquire.input.common.generation) { return result(ERR_UNCONFIGURED); }
+	if (!acquire.output_scene_prepared || acquire.output_scene.particles != input->acquire.input.particles || acquire.output_scene.generation != input->acquire.input.common.generation) {
+		return result(ERR_UNCONFIGURED);
+	}
 	// Guard authenticates the last writer of these same original aliases.
 	// Keep unrelated work/read-only rows legal, but no later ordinary writer
 	// (including a post-Seal suffix) may invalidate that frozen validation.
@@ -3349,8 +3857,7 @@ GDExtensionDeviceSessionResultV1 Registry::production_prepare_output_plan_intern
 		if (output_decode(input->acquire.input, decoded, staged) != OK) {
 			return result(ERR_INVALID_PARAMETER);
 		}
-		if (staged && (!acquire.host_view_prepared || acquire.camera_ready_subscriber.closed || acquire.camera_ready_subscriber.released ||
-				!acquire.preinput_host_prepared || acquire.preinput_host_returned || acquire.preinput_camera_returned || acquire.preinput_camera_source.is_valid())) {
+		if (staged && (!acquire.host_view_prepared || acquire.camera_ready_subscriber.closed || acquire.camera_ready_subscriber.released || !acquire.preinput_host_prepared || acquire.preinput_host_returned || acquire.preinput_camera_returned || acquire.preinput_camera_source.is_valid())) {
 			return result(ERR_UNCONFIGURED);
 		}
 		if (staged && input->acquire.input.common.has_previous_consumed_tuple) {
@@ -3760,17 +4267,19 @@ void Registry::production_output_acquire(ProductionPhysicalContextRef context, G
 			if (!set.output_set_deferred || set.imported || set.primary.is_valid()) {
 				continue;
 			}
-            if (request->native_history_selected) {
-                bool selected_set = false;
-                for (uint32_t a = 0; a < request->action_count; ++a) {
-                    const auto &selected = request->actions[a];
-                    selected_set |= selected.declaration.action_kind == GDEXTENSION_PRODUCTION_DISPATCH_V1 &&
-                            i >= selected.dispatch.first_set_slot && i - selected.dispatch.first_set_slot < selected.dispatch.set_count;
-                }
-                // The unchosen immutable preparation retains no physical SET
-                // prefix. Its paid finite slot remains until original release.
-                if (!selected_set) { continue; }
-            }
+			if (request->native_history_selected) {
+				bool selected_set = false;
+				for (uint32_t a = 0; a < request->action_count; ++a) {
+					const auto &selected = request->actions[a];
+					selected_set |= selected.declaration.action_kind == GDEXTENSION_PRODUCTION_DISPATCH_V1 &&
+							i >= selected.dispatch.first_set_slot && i - selected.dispatch.first_set_slot < selected.dispatch.set_count;
+				}
+				// The unchosen immutable preparation retains no physical SET
+				// prefix. Its paid finite slot remains until original release.
+				if (!selected_set) {
+					continue;
+				}
+			}
 			bool participates = false, ready = true;
 			for (uint32_t b = 0; b < set.binding_count; ++b) {
 				const auto &resource = request->resources[request->uses[set.first_binding + b].binding.resource_slot];
@@ -3964,8 +4473,7 @@ void Registry::production_output_acquire_v2(ProductionPhysicalContextRef context
 	const bool allocate_previous = is_instance192_v2 ? ((motion_required && !parsed.common.history_reset) || (action.output_roles[1].bytes != 0)) : (is_instance64_v2 ? false : motion_required);
 	const bool allocate_aux = is_instance_v2 && (action.output_roles[3].bytes != 0);
 	const bool generated_geometry = !is_non_drawable_v2 && !is_instance_v2 && !motion_required && owner.config.capacity && request->native_static_sealed;
-	if (generated_geometry && (action.output_prepare_version != 3 || !action.output_plan_prepared ||
-			!action.scene_cull_prepared || action.scene_cull_capture.is_null() || action.scene_cull_capture != action.preinput_camera_source)) {
+	if (generated_geometry && (action.output_prepare_version != 3 || !action.output_plan_prepared || !action.scene_cull_prepared || action.scene_cull_capture.is_null() || action.scene_cull_capture != action.preinput_camera_source)) {
 		out->status = output_status(ERR_UNAUTHORIZED, "output_original_indexed_geometry_source");
 		return;
 	}
@@ -4078,9 +4586,9 @@ void Registry::production_output_acquire_v2(ProductionPhysicalContextRef context
 		}
 	}
 	const auto expected_profile = is_light64 ? RendererRD::ExternalOutputConfig::PARTICLE_LIGHT_64
-			: (is_decal128 ? RendererRD::ExternalOutputConfig::PARTICLE_DECAL_128
-						   : (is_instance64_v2 ? RendererRD::ExternalOutputConfig::INSTANCE_64
-											   : (is_instance192_v2 ? RendererRD::ExternalOutputConfig::INSTANCE_192 : RendererRD::ExternalOutputConfig::INDEXED_144)));
+											 : (is_decal128 ? RendererRD::ExternalOutputConfig::PARTICLE_DECAL_128
+															: (is_instance64_v2 ? RendererRD::ExternalOutputConfig::INSTANCE_64
+																				: (is_instance192_v2 ? RendererRD::ExternalOutputConfig::INSTANCE_192 : RendererRD::ExternalOutputConfig::INDEXED_144)));
 	if (request->next_action != ordinal || owner.generation_pin.is_empty() || owner.generation_pin.request->attachment != request->attachment || !owner.metadata_directory_installed || owner.metadata_lease.is_empty() || owner.config.profile != expected_profile) {
 		out->status = output_status(ERR_UNAVAILABLE, "output_prepared_owner_required");
 		return;
@@ -4615,8 +5123,12 @@ static Error output_scene_query_world(const RendererSceneCull::NativeParticleSce
 	}
 	// A default is only an initial domain. It cannot renew an invalidated
 	// instance projection or replace a different generation's query source.
-	if (facts.query_generation != generation) { return ERR_INVALID_DATA; }
-	if (!facts.query_committed) { return ERR_UNCONFIGURED; }
+	if (facts.query_generation != generation) {
+		return ERR_INVALID_DATA;
+	}
+	if (!facts.query_committed) {
+		return ERR_UNCONFIGURED;
+	}
 	const Vector3 end = facts.query_world.get_end();
 	if (!facts.query_world.is_finite() || !end.is_finite() || !facts.query_world.has_volume() ||
 			end.x <= facts.query_world.position.x || end.y <= facts.query_world.position.y || end.z <= facts.query_world.position.z) {
@@ -4657,17 +5169,23 @@ Error Registry::production_output_cull_required_locked(const ProductionActionCel
 	AABB current_world = declared;
 	if (owner->config.space == RendererRD::ExternalOutputConfig::LOCAL) {
 		const Error transformed = NativeOutputCull::transform_bounds(declared, action.preinput_host_transform.affine, current_world);
-		if (transformed != OK) { return transformed; }
+		if (transformed != OK) {
+			return transformed;
+		}
 	}
 	AABB previous_world;
 	bool has_previous = false;
 	if (include_candidate && !input.common.history_reset && input.common.has_previous_consumed_tuple) {
-		if (!action.request || (action.request->native_static_sealed && !action.staged_predecessor_intent)) { return ERR_UNAUTHORIZED; }
+		if (!action.request || (action.request->native_static_sealed && !action.staged_predecessor_intent)) {
+			return ERR_UNAUTHORIZED;
+		}
 		const auto &request = *action.request;
 		for (uint32_t index = 0; index < request.resource_count; ++index) {
 			const auto &resource = request.resources[index];
 			const auto &view = resource.output_predecessor_view;
-			if (view.is_empty() || resource.output_predecessor_action != action.declaration.action_ordinal) { continue; }
+			if (view.is_empty() || resource.output_predecessor_action != action.declaration.action_ordinal) {
+				continue;
+			}
 			if (!production_output_predecessor_matches_locked(request, resource, *owner->device) ||
 					!output_input_equal(resource.output_predecessor_input, action.output_input) || view.owner != owner ||
 					view.get_space() != owner->config.space || !production_dto_valid(resource.output_predecessor_host)) {
@@ -4675,7 +5193,9 @@ Error Registry::production_output_cull_required_locked(const ProductionActionCel
 			}
 			RendererRD::ExternalConsumedColorProofSnapshot proof;
 			const Error copied = view.copy_native_color_consumption(proof);
-			if (copied != OK) { return copied; }
+			if (copied != OK) {
+				return copied;
+			}
 			const auto &common = proof.get_common();
 			if (proof.get_particles().get_id() != input.particles || proof.get_generation() != input.common.generation ||
 					common.output_tag.size() != 32 || common.view_tag.size() != 32 || common.current_host_token.size() != 32 ||
@@ -4689,39 +5209,59 @@ Error Registry::production_output_cull_required_locked(const ProductionActionCel
 			const auto &previous_host = proof.get_current_host();
 			for (uint32_t row = 0; row < 3; ++row) {
 				for (uint32_t column = 0; column < 3; ++column) {
-					if (previous_host.basis[row][column] != real_t(resource.output_predecessor_host.affine[row * 4 + column])) { return ERR_INVALID_DATA; }
+					if (previous_host.basis[row][column] != real_t(resource.output_predecessor_host.affine[row * 4 + column])) {
+						return ERR_INVALID_DATA;
+					}
 				}
-				if (previous_host.origin[row] != real_t(resource.output_predecessor_host.affine[row * 4 + 3])) { return ERR_INVALID_DATA; }
+				if (previous_host.origin[row] != real_t(resource.output_predecessor_host.affine[row * 4 + 3])) {
+					return ERR_INVALID_DATA;
+				}
 			}
 			AABB candidate = common.bounds;
 			if (view.get_space() == RendererRD::ExternalOutputConfig::LOCAL) {
 				const Error transformed = NativeOutputCull::transform_bounds(common.bounds, resource.output_predecessor_host.affine, candidate);
-				if (transformed != OK) { return transformed; }
+				if (transformed != OK) {
+					return transformed;
+				}
 			}
-			if (has_previous && candidate != previous_world) { return ERR_INVALID_DATA; }
+			if (has_previous && candidate != previous_world) {
+				return ERR_INVALID_DATA;
+			}
 			previous_world = candidate;
 			has_previous = true;
 		}
-		if (!has_previous) { return ERR_UNCONFIGURED; }
+		if (!has_previous) {
+			return ERR_UNCONFIGURED;
+		}
 	}
 	AABB query_world;
 	if (owner->config.query_enabled) {
 		auto *scene = static_cast<RendererSceneCull *>(RSG::scene);
-		if (!scene) { return ERR_UNAVAILABLE; }
+		if (!scene) {
+			return ERR_UNAVAILABLE;
+		}
 		RendererSceneCull::NativeParticleSceneFacts facts;
 		const Error observed = scene->instance_get_committed_particle_scene_facts(RID::from_uint64(action.output_scene.instance),
 				RID::from_uint64(input.particles), facts);
-		if (observed != OK) { return observed; }
+		if (observed != OK) {
+			return observed;
+		}
 		const Error queried = output_scene_query_world(facts, input.common.generation, owner->config.query_bounds, query_world);
-		if (queried != OK) { return queried; }
+		if (queried != OK) {
+			return queried;
+		}
 		// A real query owner must commit a changed pose before this selected
 		// view. Cull preparation has no authority to issue a query revision.
 		if (facts.query_committed) {
 			for (uint32_t row = 0; row < 3; ++row) {
 				for (uint32_t column = 0; column < 3; ++column) {
-					if (facts.transform.basis[row][column] != real_t(action.preinput_host_transform.affine[row * 4 + column])) { return ERR_UNCONFIGURED; }
+					if (facts.transform.basis[row][column] != real_t(action.preinput_host_transform.affine[row * 4 + column])) {
+						return ERR_UNCONFIGURED;
+					}
 				}
-				if (facts.transform.origin[row] != real_t(action.preinput_host_transform.affine[row * 4 + 3])) { return ERR_UNCONFIGURED; }
+				if (facts.transform.origin[row] != real_t(action.preinput_host_transform.affine[row * 4 + 3])) {
+					return ERR_UNCONFIGURED;
+				}
 			}
 		}
 	}
@@ -4731,7 +5271,9 @@ Error Registry::production_output_cull_required_locked(const ProductionActionCel
 			action.preinput_host_transform.affine, action.preinput_host_transform.inverse, envelope);
 	if (composed == OK) {
 		out = envelope.world;
-		if (out_local) { *out_local = envelope.local; }
+		if (out_local) {
+			*out_local = envelope.local;
+		}
 	}
 	return composed;
 }
@@ -4751,16 +5293,11 @@ Error Registry::production_prepare_staged_cull_locked(ProductionRequest &request
 			request.next_action > action.declaration.action_ordinal ||
 			(staged && !action.host_view_prepared) ||
 			capture->get_viewport() != action.camera_ready_viewport ||
-			(action.host_view_prepared && (!action.host_view_received ||
-					capture->get_invocation().camera != action.host_view_camera ||
-					capture->get_presentation_key().view_id != action.host_view_key.view_id ||
-					capture->get_presentation_key().view_epoch != action.host_view_key.view_epoch))) {
+			(action.host_view_prepared && (!action.host_view_received || capture->get_invocation().camera != action.host_view_camera || capture->get_presentation_key().view_id != action.host_view_key.view_id || capture->get_presentation_key().view_epoch != action.host_view_key.view_epoch))) {
 		return ERR_UNAUTHORIZED;
 	}
 	const uint64_t effective_deadline = production_native_stage_effective_deadline_locked(request);
-	if (staged && (!effective_deadline || OS::get_singleton()->get_ticks_usec() >= effective_deadline ||
-			request.native_stage_controls_used >= budget.controls || request.native_stage_passes_used >= budget.passes ||
-			request.native_stage_receipts_used >= budget.receipts)) {
+	if (staged && (!effective_deadline || OS::get_singleton()->get_ticks_usec() >= effective_deadline || request.native_stage_controls_used >= budget.controls || request.native_stage_passes_used >= budget.passes || request.native_stage_receipts_used >= budget.receipts)) {
 		return ERR_BUSY;
 	}
 	auto *storage = RendererRD::ParticlesStorage::get_singleton();
@@ -4778,26 +5315,40 @@ Error Registry::production_prepare_staged_cull_locked(ProductionRequest &request
 		return ERR_UNAUTHORIZED;
 	}
 	const Error admission = production_output_pin_new_work_matches_locked(owner->generation_pin, rd);
-	if (admission != OK) { return admission; }
-	if (!production_output_source_matches_locked(request, action, rd)) { return ERR_UNAUTHORIZED; }
+	if (admission != OK) {
+		return admission;
+	}
+	if (!production_output_source_matches_locked(request, action, rd)) {
+		return ERR_UNAUTHORIZED;
+	}
 	AABB required, native_local;
 	const bool candidate = !request.native_history_static_prepared || request.native_history_static.kind != 1;
 	const Error gathered = production_output_cull_required_locked(action, action.output_input, candidate, required, &native_local);
-	if (gathered != OK) { return gathered; }
+	if (gathered != OK) {
+		return gathered;
+	}
 	const auto &host = action.preinput_host_transform;
 	Transform3D transform;
 	for (uint32_t row = 0; row < 3; ++row) {
-		for (uint32_t column = 0; column < 3; ++column) { transform.basis[row][column] = host.affine[row * 4 + column]; }
+		for (uint32_t column = 0; column < 3; ++column) {
+			transform.basis[row][column] = host.affine[row * 4 + column];
+		}
 		transform.origin[row] = host.affine[row * 4 + 3];
 	}
 	auto *scene = static_cast<RendererSceneCull *>(RSG::scene);
-	if (!scene) { return ERR_UNAVAILABLE; }
-	if (staged && OS::get_singleton()->get_ticks_usec() >= effective_deadline) { return ERR_BUSY; }
+	if (!scene) {
+		return ERR_UNAVAILABLE;
+	}
+	if (staged && OS::get_singleton()->get_ticks_usec() >= effective_deadline) {
+		return ERR_BUSY;
+	}
 	RendererSceneCull::NativeParticleSceneFacts facts;
 	const Error committed = scene->instance_commit_particle_output_cull(RID::from_uint64(action.output_scene.instance),
 			RID::from_uint64(action.output_scene.particles), RID::from_uint64(action.output_scene.scenario), owner->generation,
 			transform, native_local, required, facts);
-	if (committed != OK) { return committed; }
+	if (committed != OK) {
+		return committed;
+	}
 	if (facts.instance.get_id() != action.output_scene.instance || facts.particles.get_id() != action.output_scene.particles ||
 			facts.scenario.get_id() != action.output_scene.scenario || facts.transform != transform ||
 			!facts.version || !facts.world_aabb.encloses(required)) {
@@ -4815,54 +5366,84 @@ Error Registry::production_prepare_staged_cull_locked(ProductionRequest &request
 // The physical RECORD supplies append authority. This observation binds its
 // original source to the actual committed scene envelope and selected window.
 Error Registry::production_output_scene_validate_locked(const ProductionActionCell &action, const GDExtensionOutputAcquireInputV1 &input) const {
-	if (!action.output_scene_prepared || !action.preinput_host_prepared || action.preinput_host_returned) { return ERR_UNCONFIGURED; }
+	if (!action.output_scene_prepared || !action.preinput_host_prepared || action.preinput_host_returned) {
+		return ERR_UNCONFIGURED;
+	}
 	const auto &source = action.output_scene;
 	const auto &host = action.preinput_host_transform;
 	if (source.particles != input.particles || source.generation != input.common.generation ||
 			memcmp(&source.host.host_token, &host.host_token, sizeof(host.host_token)) ||
 			memcmp(source.host.affine, host.affine, sizeof(host.affine)) ||
-			memcmp(&host.host_token, &input.common.current_host_token, sizeof(host.host_token))) { return ERR_INVALID_DATA; }
+			memcmp(&host.host_token, &input.common.current_host_token, sizeof(host.host_token))) {
+		return ERR_INVALID_DATA;
+	}
 	// RenderingServerDefault owns exactly this SceneCull (see its _init).
 	auto *scene = static_cast<RendererSceneCull *>(RSG::scene);
-	if (!scene) { return ERR_UNAVAILABLE; }
+	if (!scene) {
+		return ERR_UNAVAILABLE;
+	}
 	RendererSceneCull::NativeParticleSceneFacts facts;
 	const Error observed = scene->instance_get_committed_particle_scene_facts(RID::from_uint64(source.instance), RID::from_uint64(source.particles), facts);
-	if (observed != OK) { return observed; }
-	if (facts.instance.get_id() != source.instance || facts.particles.get_id() != source.particles || facts.scenario.get_id() != source.scenario) { return ERR_INVALID_DATA; }
+	if (observed != OK) {
+		return observed;
+	}
+	if (facts.instance.get_id() != source.instance || facts.particles.get_id() != source.particles || facts.scenario.get_id() != source.scenario) {
+		return ERR_INVALID_DATA;
+	}
 	for (uint32_t row = 0; row < 3; ++row) {
 		for (uint32_t column = 0; column < 3; ++column) {
-			if (facts.transform.basis[row][column] != real_t(host.affine[row * 4 + column])) { return ERR_INVALID_DATA; }
+			if (facts.transform.basis[row][column] != real_t(host.affine[row * 4 + column])) {
+				return ERR_INVALID_DATA;
+			}
 		}
-		if (facts.transform.origin[row] != real_t(host.affine[row * 4 + 3])) { return ERR_INVALID_DATA; }
+		if (facts.transform.origin[row] != real_t(host.affine[row * 4 + 3])) {
+			return ERR_INVALID_DATA;
+		}
 	}
 	auto *storage = RendererRD::ParticlesStorage::get_singleton();
 	const auto *particles = storage ? storage->particles_owner.get_or_null(RID::from_uint64(input.particles)) : nullptr;
 	const auto *owner = particles ? particles->external : nullptr;
 	if (!owner || !action.request || !action.request->attachment || owner->generation_registry != this ||
-			owner->generation != input.common.generation || owner->device != action.request->attachment->held_device) { return ERR_UNAUTHORIZED; }
+			owner->generation != input.common.generation || owner->device != action.request->attachment->held_device) {
+		return ERR_UNAUTHORIZED;
+	}
 	// SceneOnly has no authored geometry declaration or native geometry guard.
 	// Keep its original query-only world envelope and ordinary Host association.
 	if (owner->config.profile == RendererRD::ExternalOutputConfig::SCENE_ONLY) {
-		if (action.scene_cull_prepared) { return ERR_UNAUTHORIZED; }
-		if (!owner->config.query_enabled) { return OK; }
+		if (action.scene_cull_prepared) {
+			return ERR_UNAUTHORIZED;
+		}
+		if (!owner->config.query_enabled) {
+			return OK;
+		}
 		AABB query_world;
 		const Error queried = output_scene_query_world(facts, input.common.generation, owner->config.query_bounds, query_world);
-		if (queried != OK) { return queried; }
+		if (queried != OK) {
+			return queried;
+		}
 		return facts.world_aabb.encloses(query_world) ? OK : ERR_INVALID_DATA;
 	}
 	AABB required;
 	const Error gathered = production_output_cull_required_locked(action, input, false, required);
-	if (gathered != OK) { return gathered; }
-	if (!facts.world_aabb.encloses(required)) { return ERR_INVALID_DATA; }
+	if (gathered != OK) {
+		return gathered;
+	}
+	if (!facts.world_aabb.encloses(required)) {
+		return ERR_INVALID_DATA;
+	}
 	if (action.scene_cull_prepared) {
 		if (action.scene_cull_error != OK || action.scene_cull_capture.is_null() || facts.version != action.scene_cull_version ||
 				(action.preinput_camera_source.is_valid() && action.preinput_camera_source != action.scene_cull_capture) ||
 				facts.local_aabb != action.scene_cull_local || facts.world_aabb != action.scene_cull_world ||
-				!facts.world_aabb.encloses(action.scene_cull_required_world)) { return ERR_INVALID_DATA; }
+				!facts.world_aabb.encloses(action.scene_cull_required_world)) {
+			return ERR_INVALID_DATA;
+		}
 		const auto &capture = action.scene_cull_capture;
 		const auto &token = capture->get_token();
 		if (!scene->instance_particle_output_cull_window_matches(facts.instance, capture->get_viewport(),
-				token.view_id, token.view_epoch, token.capture_ordinal)) { return ERR_UNAUTHORIZED; }
+					token.view_id, token.view_epoch, token.capture_ordinal)) {
+			return ERR_UNAUTHORIZED;
+		}
 	}
 	return OK;
 }
@@ -5000,8 +5581,7 @@ void Registry::production_finalize_output(ProductionPhysicalContextRef context, 
 			}
 			const uint32_t use_index = resource.output_predecessor_use;
 			if ((!borrowed.previous_no_records && (resource.primary != borrowed.previous_records || &resource.output_predecessor_witness != borrowed.previous_records_witness)) ||
-					(borrowed.previous_no_records && (!resource.output_predecessor_no_records || resource.primary != borrowed.previous_guard_status ||
-							!borrowed.previous_guard_witness || resource.output_predecessor_witness.cell != borrowed.previous_guard_witness->cell)) ||
+					(borrowed.previous_no_records && (!resource.output_predecessor_no_records || resource.primary != borrowed.previous_guard_status || !borrowed.previous_guard_witness || resource.output_predecessor_witness.cell != borrowed.previous_guard_witness->cell)) ||
 					use_index >= request->use_count || use_index < acquire.output_first_source_use ||
 					use_index - acquire.output_first_source_use >= acquire.output_source_use_count ||
 					!production_output_predecessor_matches_locked(*request, resource, *rd)) {
@@ -5111,8 +5691,11 @@ void Registry::production_finalize_output(ProductionPhysicalContextRef context, 
 	upload.segment_stride = sizeof(ProductionGraphCell);
 	upload.capacity = guard_remaining - uint32_t(remaining_dispatches);
 	upload.consumed = acquire.output_guard_upload_bytes;
-	if (!acquire.output_guard_entered) { acquire.output_guard_graph_begin = request->graph_count; }
-	acquire.output_guard_entered = true; acquire.output_guard_record_serial = record_serial;
+	if (!acquire.output_guard_entered) {
+		acquire.output_guard_graph_begin = request->graph_count;
+	}
+	acquire.output_guard_entered = true;
+	acquire.output_guard_record_serial = record_serial;
 	slot.state = RendererRD::ExternalOutputOwner::LeaseState::WRITING;
 	++request->capture_inflight;
 	rd->production_recording_request = request;
@@ -5123,7 +5706,9 @@ void Registry::production_finalize_output(ProductionPhysicalContextRef context, 
 	unlock_mutex_for_call();
 	if (upload.consumed < upload_total_bytes) {
 		observed = rd->_record_source_buffer_upload(identity, upload_target_rid, 0, upload_total_bytes, upload_payload, upload);
-	} else { observed.state = CheckedRecordAppend::State::Appended; }
+	} else {
+		observed.state = CheckedRecordAppend::State::Appended;
+	}
 	relock_mutex_after_call();
 	for (uint32_t i = 0; i < upload.count; ++i) {
 		CheckedRecordAppend segment = observed;
@@ -5148,11 +5733,15 @@ void Registry::production_finalize_output(ProductionPhysicalContextRef context, 
 					rd->compute_list_add_barrier(list);
 				}
 				const uint32_t mode = is_indexed144
-						? uint32_t(stage == 0 ? guard_plan_144.initialize_mode : stage + 1 == dispatches ? guard_plan_144.finalize_mode : guard_plan_144.validate_mode)
-						: uint32_t(stage == 0 ? guard_plan.initialize_mode : stage + 1 == dispatches ? guard_plan.finalize_mode : guard_plan.validate_mode);
+						? uint32_t(stage == 0 ? guard_plan_144.initialize_mode : stage + 1 == dispatches ? guard_plan_144.finalize_mode
+																										 : guard_plan_144.validate_mode)
+						: uint32_t(stage == 0 ? guard_plan.initialize_mode : stage + 1 == dispatches ? guard_plan.finalize_mode
+																									 : guard_plan.validate_mode);
 				const void *push_ptr = is_indexed144
-						? static_cast<const void *>(stage == 0 ? &guard_plan_144.initialize : stage + 1 == dispatches ? &guard_plan_144.finalize : &guard_plan_144.validation_chunks[stage - 1])
-						: static_cast<const void *>(stage == 0 ? &guard_plan.initialize : stage + 1 == dispatches ? &guard_plan.finalize : &guard_plan.validation_chunks[stage - 1]);
+						? static_cast<const void *>(stage == 0 ? &guard_plan_144.initialize : stage + 1 == dispatches ? &guard_plan_144.finalize
+																													  : &guard_plan_144.validation_chunks[stage - 1])
+						: static_cast<const void *>(stage == 0 ? &guard_plan.initialize : stage + 1 == dispatches ? &guard_plan.finalize
+																												  : &guard_plan.validation_chunks[stage - 1]);
 				const uint32_t push_bytes = is_indexed144 ? uint32_t(sizeof(RendererRD::ParticlesExternalGuardIndexed144::PushConstant)) : uint32_t(sizeof(Guard::PushConstant));
 				const uint32_t groups = stage == 0 || stage + 1 == dispatches ? 1 : (is_indexed144 ? guard_plan_144.validation_groups_x[stage - 1] : guard_plan.validation_groups_x[stage - 1]);
 				const RID pipeline = is_indexed144
@@ -5183,7 +5772,9 @@ void Registry::production_finalize_output(ProductionPhysicalContextRef context, 
 			observed.state = CheckedRecordAppend::State::Unknown;
 			observed.error = ERR_INVALID_DATA;
 		}
-		if (observed.error == OK && observed.state == CheckedRecordAppend::State::Appended) { acquire.output_guard_dispatch_cursor = completed_stages; }
+		if (observed.error == OK && observed.state == CheckedRecordAppend::State::Appended) {
+			acquire.output_guard_dispatch_cursor = completed_stages;
+		}
 	}
 	rd->_production_output_guard_end_locked();
 	rd->production_recording_request = nullptr;
@@ -5204,12 +5795,13 @@ void Registry::production_finalize_output(ProductionPhysicalContextRef context, 
 		++request->next_action;
 		out->record_token = acquire.output_record_token;
 	} else if (!(request->native_batch_enabled && production_native_batch_frame_locked(*request) &&
-			observed.state == CheckedRecordAppend::State::KnownPrefix && (observed.error == OK || observed.error == ERR_BUSY))) {
+					   observed.state == CheckedRecordAppend::State::KnownPrefix && (observed.error == OK || observed.error == ERR_BUSY))) {
 		request->cancelled = true;
 	}
 	acquire.output_guard_append = finalizer.original_append = observed;
 	++request->revision;
-	out->state = observed.state == CheckedRecordAppend::State::Appended ? GDEXTENSION_PRODUCTION_APPENDED_V1 : observed.state == CheckedRecordAppend::State::Unknown ? GDEXTENSION_PRODUCTION_UNKNOWN_V1 : GDEXTENSION_PRODUCTION_KNOWN_PREFIX_V1;
+	out->state = observed.state == CheckedRecordAppend::State::Appended ? GDEXTENSION_PRODUCTION_APPENDED_V1 : observed.state == CheckedRecordAppend::State::Unknown ? GDEXTENSION_PRODUCTION_UNKNOWN_V1
+																																									 : GDEXTENSION_PRODUCTION_KNOWN_PREFIX_V1;
 	out->custody = acquire.output_guard_complete ? GDEXTENSION_OUTPUT_CUSTODY_ACCEPTED_V1 : GDEXTENSION_OUTPUT_CUSTODY_RETAINED_PREFIX_V1;
 	out->status = output_status(observed.error, "output_finalize_guard");
 }
@@ -5600,9 +6192,7 @@ Error Registry::production_output_read_begin_locked(RendererRD::ExternalOutputOw
 	}
 	auto &read = owner.read_cells[index];
 	if (read.slot >= owner.slot_count || read.state != Owner::ReadCell::State::RESERVED || !read.consumer || read.admitted ||
-			(read.consumption_kind == Owner::ReadCell::ConsumptionKind::RASTER ?
-					(read.preparation >= owner.preparation_capacity || graph_limit < 2) :
-					(read.consumption_kind != Owner::ReadCell::ConsumptionKind::EMPTY_COLOR || read.preparation != UINT32_MAX || graph_limit != 1)) ||
+			(read.consumption_kind == Owner::ReadCell::ConsumptionKind::RASTER ? (read.preparation >= owner.preparation_capacity || graph_limit < 2) : (read.consumption_kind != Owner::ReadCell::ConsumptionKind::EMPTY_COLOR || read.preparation != UINT32_MAX || graph_limit != 1)) ||
 			graph_limit > Owner::ReadCell::GRAPH_CAPACITY) {
 		return ERR_INVALID_PARAMETER;
 	}
@@ -5641,7 +6231,9 @@ Error Registry::production_output_read_begin_locked(RendererRD::ExternalOutputOw
 	bool color = false;
 	if (action.request != &request || action.declaration.action_kind != GDEXTENSION_PRODUCTION_NATIVE_OUTPUT_V1 ||
 			action.output_root != slot.original_pin.serial || action.output_slot != read.slot || action.output_lease != slot.lease_serial ||
-			read.surface >= slot.surface_count) { return ERR_UNAUTHORIZED; }
+			read.surface >= slot.surface_count) {
+		return ERR_UNAUTHORIZED;
+	}
 	if (empty) {
 		const OriginalOperationIdentity expected{ request.operation.owner_request_nonce, request.attachment->library_generation,
 			device_records[request.attachment->device].session, request.operation.record_generation, request.operation.canonical_begin, request.operation.canonical_end };
@@ -5650,22 +6242,30 @@ Error Registry::production_output_read_begin_locked(RendererRD::ExternalOutputOw
 				action.output_guard_append.state != CheckedRecordAppend::State::Appended || action.output_guard_append.error != OK ||
 				!action.output_guard_append.operation_bound || !same_original_operation_identity(action.output_guard_append.operation, expected) ||
 				read.raster_bound || read.draw_accepted || read.transfer_count || read.graph_count ||
-				!owner.generation_surfaces_complete || read.surface >= owner.generation_material_count) { return ERR_UNAUTHORIZED; }
+				!owner.generation_surfaces_complete || read.surface >= owner.generation_material_count) {
+			return ERR_UNAUTHORIZED;
+		}
 		for (uint32_t role : { uint32_t(RendererRD::ExternalOutputStorage::CURRENT_RECORDS), uint32_t(RendererRD::ExternalOutputStorage::PREVIOUS_RECORDS), uint32_t(RendererRD::ExternalOutputStorage::INSTANCE_AUX_PARAMS) }) {
 			const auto &records = slot.storage->resources[role];
-			if (records.bytes || records.rid.is_valid() || records.witness.cell.is_valid()) { return ERR_UNAUTHORIZED; }
+			if (records.bytes || records.rid.is_valid() || records.witness.cell.is_valid()) {
+				return ERR_UNAUTHORIZED;
+			}
 		}
 		if (owner.config.profile == RendererRD::ExternalOutputConfig::INDEXED_144) {
 			for (uint32_t role : { uint32_t(RendererRD::ExternalOutputStorage::INDEXED_VERTEX_HISTORY_VALIDITY), uint32_t(RendererRD::ExternalOutputStorage::INDEXED_STAGING) }) {
 				const auto &records = slot.storage->resources[role];
-				if (records.bytes || records.rid.is_valid() || records.witness.cell.is_valid()) { return ERR_UNAUTHORIZED; }
+				if (records.bytes || records.rid.is_valid() || records.witness.cell.is_valid()) {
+					return ERR_UNAUTHORIZED;
+				}
 			}
 		}
 		const auto &material = owner.generation_materials[read.surface];
-		const uint32_t mask = read.empty_color_pass == uint32_t(RendererRD::ExternalPacketPass::OPAQUE) ? RendererRD::ExternalOutputConfig::PASS_OPAQUE :
-				read.empty_color_pass == uint32_t(RendererRD::ExternalPacketPass::TRANSPARENT) ? RendererRD::ExternalOutputConfig::PASS_TRANSPARENT : 0;
+		const uint32_t mask = read.empty_color_pass == uint32_t(RendererRD::ExternalPacketPass::OPAQUE) ? RendererRD::ExternalOutputConfig::PASS_OPAQUE : read.empty_color_pass == uint32_t(RendererRD::ExternalPacketPass::TRANSPARENT) ? RendererRD::ExternalOutputConfig::PASS_TRANSPARENT
+																																																										 : 0;
 		if (!mask || !(slot.request.pass_mask & mask) || !(owner.config.pass_mask & mask) ||
-				(material.material.is_null() || !material.generation)) { return ERR_UNAUTHORIZED; }
+				(material.material.is_null() || !material.generation)) {
+			return ERR_UNAUTHORIZED;
+		}
 		color = true;
 	} else {
 		const auto &row = owner.preparation_rows[read.preparation];
@@ -5830,8 +6430,7 @@ Error Registry::production_output_read_close_locked(RendererRD::ExternalOutputOw
 			return captured;
 		}
 	}
-	if (read.draw_accepted && (read.draw_graph >= request.graph_count ||
-			!owner.device->draw_graph.is_draw_in_closed_list(request.graphs[read.draw_graph].handle, append.handle))) {
+	if (read.draw_accepted && (read.draw_graph >= request.graph_count || !owner.device->draw_graph.is_draw_in_closed_list(request.graphs[read.draw_graph].handle, append.handle))) {
 		read.capture_complete = false;
 		return ERR_INVALID_DATA;
 	}
@@ -5845,11 +6444,17 @@ Error Registry::production_output_read_close_locked(RendererRD::ExternalOutputOw
 }
 
 void Registry::production_output_read_adopt_locked(RendererRD::ExternalOutputOwner &owner, uint32_t index) {
-	if (index >= owner.read_capacity || !owner.device) { return; }
+	if (index >= owner.read_capacity || !owner.device) {
+		return;
+	}
 	auto &read = owner.read_cells[index];
-	if (read.slot >= owner.slot_count || read.pin.is_empty() || read.close_graph == UINT32_MAX || !read.list_linked) { return; }
+	if (read.slot >= owner.slot_count || read.pin.is_empty() || read.close_graph == UINT32_MAX || !read.list_linked) {
+		return;
+	}
 	auto &slot = owner.slots[read.slot];
-	if (slot.original_registry != this || !production_output_pin_matches_locked(read.pin, slot.original_request, *owner.device)) { return; }
+	if (slot.original_registry != this || !production_output_pin_matches_locked(read.pin, slot.original_request, *owner.device)) {
+		return;
+	}
 	auto &request = *read.pin.request;
 	const uint32_t graph = read.close_graph;
 	using Kind = RendererRD::ExternalOutputOwner::ReadCell::ConsumptionKind;
@@ -5870,15 +6475,16 @@ void Registry::production_output_read_adopt_locked(RendererRD::ExternalOutputOwn
 		if (color) {
 			auto &surface = owner.slots[read.slot].surfaces[read.surface];
 			if (empty) {
-				if (surface.color_empty_close_graph == UINT32_MAX) { surface.color_empty_close_graph = graph; }
+				if (surface.color_empty_close_graph == UINT32_MAX) {
+					surface.color_empty_close_graph = graph;
+				}
 			} else if (surface.color_close_graph == UINT32_MAX) {
 				surface.color_draw_graph = read.draw_graph;
 				surface.color_close_graph = graph;
 			}
 			bool covered = slot.surface_count != 0;
 			for (uint32_t i = 0; i < slot.surface_count; ++i) {
-				covered &= empty ? slot.surfaces[i].color_empty_close_graph != UINT32_MAX :
-						(slot.surfaces[i].color_draw_graph != UINT32_MAX && slot.surfaces[i].color_close_graph != UINT32_MAX);
+				covered &= empty ? slot.surfaces[i].color_empty_close_graph != UINT32_MAX : (slot.surfaces[i].color_draw_graph != UINT32_MAX && slot.surfaces[i].color_close_graph != UINT32_MAX);
 			}
 			auto &mutable_slot = owner.slots[read.slot];
 			if (covered && mutable_slot.state == RendererRD::ExternalOutputOwner::LeaseState::SEALED_RECORDED) {
@@ -5894,10 +6500,14 @@ void Registry::production_output_read_adopt_locked(RendererRD::ExternalOutputOwn
 						if (!read.color_consumption_serial) {
 							return;
 						}
-						if (slot.original_action_ordinal >= request.action_count) { return; }
+						if (slot.original_action_ordinal >= request.action_count) {
+							return;
+						}
 						const auto &action = request.actions[slot.original_action_ordinal];
 						if (action.request != &request || action.output_particles.is_null() || action.output_generation != owner.generation ||
-								action.output_slot != read.slot || action.output_lease != slot.lease_serial) { return; }
+								action.output_slot != read.slot || action.output_lease != slot.lease_serial) {
+							return;
+						}
 						mutable_slot.native_color_consumption_particles = action.output_particles;
 						const uint64_t words[] = { instance, request.serial, slot.original_action_ordinal, read.color_consumption_serial };
 						for (uint32_t word = 0; word < 4; ++word) {
@@ -5919,7 +6529,8 @@ void Registry::production_output_read_adopt_locked(RendererRD::ExternalOutputOwn
 						const auto &camera = slot.request.common.current_camera_token;
 						tuple.camera = { camera.view_id, camera.view_epoch, camera.capture_ordinal };
 						tuple.present = slot.request.common.present_seq;
-						tuple.epoch = slot.request.view_epoch; tuple.valid = true;
+						tuple.epoch = slot.request.view_epoch;
+						tuple.valid = true;
 					}
 				}
 			}
@@ -5988,20 +6599,35 @@ Error Registry::production_output_reads_settle(RendererRD::ExternalOutputOwner &
 				return ERR_BUSY;
 			}
 			for (uint32_t t = 0; t < request.graphs[graph_index].output_read_transfer_count; ++t) {
-				if (OS::get_singleton()->get_ticks_usec() >= budget.deadline_micros) { return ERR_BUSY; }
+				if (OS::get_singleton()->get_ticks_usec() >= budget.deadline_micros) {
+					return ERR_BUSY;
+				}
 				auto &dependency = request.graphs[graph_index].output_read_transfers[t];
-				if (!dependency.pending) { continue; }
-				if (dependency.worker >= owner.device->transfer_worker_pool.size() || !owner.device->transfer_worker_pool[dependency.worker]) { return ERR_INVALID_DATA; }
+				if (!dependency.pending) {
+					continue;
+				}
+				if (dependency.worker >= owner.device->transfer_worker_pool.size() || !owner.device->transfer_worker_pool[dependency.worker]) {
+					return ERR_INVALID_DATA;
+				}
 				auto *worker = owner.device->transfer_worker_pool[dependency.worker];
-				if (!worker->thread_mutex.try_lock()) { return ERR_BUSY; }
-				if (!worker->operations_mutex.try_lock()) { worker->thread_mutex.unlock(); return ERR_BUSY; }
+				if (!worker->thread_mutex.try_lock()) {
+					return ERR_BUSY;
+				}
+				if (!worker->operations_mutex.try_lock()) {
+					worker->thread_mutex.unlock();
+					return ERR_BUSY;
+				}
 				// This monotonic original owner frontier advances only after its
 				// real source/fence return. A caller bool/phase never writes it.
-				if (worker->operations_processed >= dependency.operation) { dependency.pending = false; }
+				if (worker->operations_processed >= dependency.operation) {
+					dependency.pending = false;
+				}
 
 				worker->operations_mutex.unlock();
 				worker->thread_mutex.unlock();
-				if (dependency.pending) { return ERR_BUSY; }
+				if (dependency.pending) {
+					return ERR_BUSY;
+				}
 			}
 			while (read.settle_native_cursor < request.native_count && metadata_visits < 64) {
 				if (OS::get_singleton()->get_ticks_usec() >= budget.deadline_micros) {
@@ -6066,7 +6692,9 @@ bool consumed_disjoint(const A *a, const B *b) {
 			(x + sizeof(A) <= y || y + sizeof(B) <= x);
 }
 template <class T>
-bool consumed_aligned(const T *p) { return p && uintptr_t(p) % alignof(T) == 0 && uintptr_t(p) <= UINTPTR_MAX - sizeof(T); }
+bool consumed_aligned(const T *p) {
+	return p && uintptr_t(p) % alignof(T) == 0 && uintptr_t(p) <= UINTPTR_MAX - sizeof(T);
+}
 bool consumed_ref_matches(const GDExtensionOutputConsumedProofRefV2 &a, const GDExtensionOutputConsumedProofRefV2 &b) {
 	return production_dto_valid(a) && production_dto_valid(b) && a.registry_instance == b.registry_instance &&
 			a.request_serial == b.request_serial && a.borrow_control_serial == b.borrow_control_serial && a.action_ordinal == b.action_ordinal &&
@@ -6075,7 +6703,9 @@ bool consumed_ref_matches(const GDExtensionOutputConsumedProofRefV2 &a, const GD
 			!memcmp(a.lease_token.bytes, b.lease_token.bytes, sizeof(a.lease_token.bytes)) &&
 			!memcmp(a.original_color_token.bytes, b.original_color_token.bytes, sizeof(a.original_color_token.bytes));
 }
-GDExtensionDeviceSessionResultV1 consumed_result(Error error) { return { int32_t(error), 0, 0, 0 }; }
+GDExtensionDeviceSessionResultV1 consumed_result(Error error) {
+	return { int32_t(error), 0, 0, 0 };
+}
 GDExtensionProductionHostTransformV1 consumed_host(const Transform3D &host) {
 	GDExtensionProductionHostTransformV1 out{};
 	out.abi = production_dto_abi<GDExtensionProductionHostTransformV1>();
@@ -6094,16 +6724,29 @@ GDExtensionProductionHostTransformV1 consumed_host(const Transform3D &host) {
 
 GDExtensionDeviceSessionResultV1 Registry::output_consumed_prepare_v2(GDExtensionProductionRequestRefV1 ref, const GDExtensionOutputConsumedSelectorV2 *selector) {
 	const Error contract = production_contract_check(ref, 2);
-	if (contract != OK) { return consumed_result(contract); }
-	if (!consumed_aligned(selector) || !production_dto_valid(*selector)) { return consumed_result(ERR_INVALID_PARAMETER); }
+	if (contract != OK) {
+		return consumed_result(contract);
+	}
+	if (!consumed_aligned(selector) || !production_dto_valid(*selector)) {
+		return consumed_result(ERR_INVALID_PARAMETER);
+	}
 	Lock lock(*this);
-	ProductionRequest *request = nullptr; RenderingDevice *rd = nullptr;
+	ProductionRequest *request = nullptr;
+	RenderingDevice *rd = nullptr;
 	const Error resolved = production_request_locked(ref, true, request, rd);
-	if (resolved != OK) { return consumed_result(resolved); }
-	if (request->frozen || request->cancelled || request->control.state != ProductionControlState::OWNER_CONSUMED || request->continuation_inflight) { return consumed_result(ERR_BUSY); }
-	if (selector->action_ordinal >= request->action_count) { return consumed_result(ERR_INVALID_PARAMETER); }
+	if (resolved != OK) {
+		return consumed_result(resolved);
+	}
+	if (request->frozen || request->cancelled || request->control.state != ProductionControlState::OWNER_CONSUMED || request->continuation_inflight) {
+		return consumed_result(ERR_BUSY);
+	}
+	if (selector->action_ordinal >= request->action_count) {
+		return consumed_result(ERR_INVALID_PARAMETER);
+	}
 	auto &action = request->actions[selector->action_ordinal];
-	if (action.request != request || action.declaration.action_kind != GDEXTENSION_PRODUCTION_NATIVE_OUTPUT_V1 || !action.output_source_prepared || (action.output_acquire_action_ordinal != UINT64_MAX && (!action.output_plan_prepared || action.output_acquire_action_ordinal != selector->action_ordinal)) || action.output_state != ProductionActionCell::OutputState::UNBOUND) { return consumed_result(ERR_UNAUTHORIZED); }
+	if (action.request != request || action.declaration.action_kind != GDEXTENSION_PRODUCTION_NATIVE_OUTPUT_V1 || !action.output_source_prepared || (action.output_acquire_action_ordinal != UINT64_MAX && (!action.output_plan_prepared || action.output_acquire_action_ordinal != selector->action_ordinal)) || action.output_state != ProductionActionCell::OutputState::UNBOUND) {
+		return consumed_result(ERR_UNAUTHORIZED);
+	}
 	action.consumed_proof_requested = true;
 	return consumed_result(OK);
 }
@@ -6115,29 +6758,45 @@ Error Registry::output_consumed_service_locked(ProductionRequest &request, Rende
 	const auto &budget = input.budget;
 	if (!rd.native_immutable_is_render_thread() || control.state != ProductionControlState::EXECUTING ||
 			input.kind != ProductionControlKind::OBSERVE || input.request_serial != request.serial ||
-			(input.consumed_operation != 1 && input.consumed_operation != 2)) { return ERR_UNAUTHORIZED; }
+			(input.consumed_operation != 1 && input.consumed_operation != 2)) {
+		return ERR_UNAUTHORIZED;
+	}
 	if (!budget.controls || !budget.passes || !budget.receipts || !budget.deadline_micros ||
-			OS::get_singleton()->get_ticks_usec() >= budget.deadline_micros || request.capture_inflight || request.continuation_inflight) { return ERR_BUSY; }
-	if (input.consumed_action_ordinal >= request.action_count) { return ERR_INVALID_PARAMETER; }
+			OS::get_singleton()->get_ticks_usec() >= budget.deadline_micros || request.capture_inflight || request.continuation_inflight) {
+		return ERR_BUSY;
+	}
+	if (input.consumed_action_ordinal >= request.action_count) {
+		return ERR_INVALID_PARAMETER;
+	}
 	auto &action = request.actions[input.consumed_action_ordinal];
 	if (action.request != &request || action.declaration.action_kind != GDEXTENSION_PRODUCTION_NATIVE_OUTPUT_V1 ||
-			!action.consumed_proof_requested || !action.output_generation || !action.output_lease || action.output_particles.is_null()) { return ERR_UNAUTHORIZED; }
+			!action.consumed_proof_requested || !action.output_generation || !action.output_lease || action.output_particles.is_null()) {
+		return ERR_UNAUTHORIZED;
+	}
 	auto *storage = RendererRD::ParticlesStorage::get_singleton();
 	auto *particles = storage ? storage->particles_owner.get_or_null(action.output_particles) : nullptr;
-	if (!particles || !particles->external) { return ERR_DOES_NOT_EXIST; }
+	if (!particles || !particles->external) {
+		return ERR_DOES_NOT_EXIST;
+	}
 	auto &owner = *particles->external;
-	if (owner.device != &rd || owner.generation != action.output_generation || action.output_slot >= owner.slot_count) { return ERR_INVALID_DATA; }
+	if (owner.device != &rd || owner.generation != action.output_generation || action.output_slot >= owner.slot_count) {
+		return ERR_INVALID_DATA;
+	}
 	auto &slot = owner.slots[action.output_slot];
 	auto &view = slot.consumed_proof_view;
 	if (slot.original_registry != this || slot.original_request.registry_instance != instance ||
 			slot.original_request.handle_serial != request.serial || slot.original_action_ordinal != input.consumed_action_ordinal ||
 			slot.lease_serial != action.output_lease || !production_output_pin_matches_locked(slot.original_pin, slot.original_request, rd) ||
-			view.is_empty() || !owner.preparation_view_matches(view, action.output_slot, true)) { return ERR_UNAUTHORIZED; }
+			view.is_empty() || !owner.preparation_view_matches(view, action.output_slot, true)) {
+		return ERR_UNAUTHORIZED;
+	}
 	auto &cell = owner.view_cells[view.view_cell];
 	if (cell.camera_source.is_null() || cell.camera_source != slot.native_camera_source ||
 			(input.consumed_operation == 1 && cell.camera_source != action.preinput_camera_source) || !slot.retained_host_snapshot ||
 			!owner.native_color_consumption_matches(action.output_slot, slot.native_color_consumption_token) ||
-			slot.native_color_consumption_particles != action.output_particles || slot.lease_token.size() != 32) { return ERR_UNAVAILABLE; }
+			slot.native_color_consumption_particles != action.output_particles || slot.lease_token.size() != 32) {
+		return ERR_UNAVAILABLE;
+	}
 	control.output.service_usage = { 1, 1, 1 };
 	GDExtensionOutputConsumedProofV2 proof{};
 	proof.abi = production_dto_abi<GDExtensionOutputConsumedProofV2>();
@@ -6156,12 +6815,18 @@ Error Registry::output_consumed_service_locked(ProductionRequest &request, Rende
 	memcpy(ref.lease_token.bytes, slot.lease_token.ptr(), 32);
 	ref.original_color_token = slot.native_color_consumption_token;
 	if (input.consumed_operation == 1) {
-		if (slot.consumed_borrow_serial || action.consumed_proof_returned) { return ERR_ALREADY_IN_USE; }
+		if (slot.consumed_borrow_serial || action.consumed_proof_returned) {
+			return ERR_ALREADY_IN_USE;
+		}
 		const Error admission = production_output_pin_new_work_matches_locked(cell.pin, rd);
-		if (admission != OK) { return admission; }
+		if (admission != OK) {
+			return admission;
+		}
 		proof.original_acquire = action.output_input;
 		const Error camera = production_camera_sample(**cell.camera_source, proof.original_camera);
-		if (camera != OK) { return camera; }
+		if (camera != OK) {
+			return camera;
+		}
 		proof.current_host = consumed_host(slot.current_host);
 		proof.current_host.host_token = action.preinput_host_transform.host_token;
 		proof.previous_host = consumed_host(slot.previous_host);
@@ -6174,13 +6839,23 @@ Error Registry::output_consumed_service_locked(ProductionRequest &request, Rende
 	}
 	if (!slot.consumed_borrow_serial || action.consumed_proof_returned ||
 			!consumed_ref_matches(ref, input.consumed_expected) ||
-			!consumed_ref_matches(ref, action.consumed_read_ref)) { return ERR_INVALID_DATA; }
+			!consumed_ref_matches(ref, action.consumed_read_ref)) {
+		return ERR_INVALID_DATA;
+	}
 	// Same explicit view_return operation under the already-held Registry lock.
 	// This returns one metadata pin, never the slot root or any native use.
 	const Error returned = production_output_unpin_locked(cell.pin);
-	if (returned != OK) { return returned; }
-	cell.camera_source.unref(); cell.consumer = nullptr; cell.serial = 0; cell.slot = UINT32_MAX;
-	view.owner = nullptr; view.serial = 0; view.slot = view.view_cell = UINT32_MAX; view.retained_host_snapshot = false;
+	if (returned != OK) {
+		return returned;
+	}
+	cell.camera_source.unref();
+	cell.consumer = nullptr;
+	cell.serial = 0;
+	cell.slot = UINT32_MAX;
+	view.owner = nullptr;
+	view.serial = 0;
+	view.slot = view.view_cell = UINT32_MAX;
+	view.retained_host_snapshot = false;
 	action.consumed_proof_returned = true;
 	control.output.consumed_result = true;
 	return OK;
@@ -6190,17 +6865,24 @@ Error Registry::output_consumed_service_locked(ProductionRequest &request, Rende
 Error Registry::output_consumed_control_v2(GDExtensionProductionRequestRefV1 ref, uint32_t operation, uint64_t ordinal,
 		const GDExtensionOutputConsumedProofRefV2 *expected, const GDExtensionProductionServiceBudgetV1 &budget, uint64_t &serial) {
 	Lock lock(*this);
-	ProductionRequest *request = nullptr; RenderingDevice *rd = nullptr;
+	ProductionRequest *request = nullptr;
+	RenderingDevice *rd = nullptr;
 	const Error resolved = production_request_locked(ref, false, request, rd);
-	if (resolved != OK) { return resolved; }
-	if (request->continuation_inflight || ordinal >= request->action_count) { return ERR_BUSY; }
+	if (resolved != OK) {
+		return resolved;
+	}
+	if (request->continuation_inflight || ordinal >= request->action_count) {
+		return ERR_BUSY;
+	}
 	auto &cell = request->control;
 	if (cell.state != ProductionControlState::OWNER_CONSUMED) {
 		if (cell.input.kind != ProductionControlKind::OBSERVE || cell.input.consumed_operation != operation ||
-				cell.input.consumed_action_ordinal != ordinal || (expected && !consumed_ref_matches(cell.input.consumed_expected, *expected))) { return ERR_BUSY; }
+				cell.input.consumed_action_ordinal != ordinal || (expected && !consumed_ref_matches(cell.input.consumed_expected, *expected))) {
+			return ERR_BUSY;
+		}
 		if (cell.state == ProductionControlState::PENDING &&
 				(!cell.input.budget.controls || !cell.input.budget.receipts || !cell.input.budget.passes ||
-				 !cell.input.budget.deadline_micros || OS::get_singleton()->get_ticks_usec() >= cell.input.budget.deadline_micros)) {
+						!cell.input.budget.deadline_micros || OS::get_singleton()->get_ticks_usec() >= cell.input.budget.deadline_micros)) {
 			// This exact immutable turn never published. Reconcile only its
 			// no-effect result; a retry cannot renew its retained authorization.
 			cell.output = {};
@@ -6213,13 +6895,23 @@ Error Registry::output_consumed_control_v2(GDExtensionProductionRequestRefV1 ref
 		serial = cell.serial;
 		return OK;
 	}
-	if (!budget.controls || !budget.receipts || !budget.passes || !budget.deadline_micros || OS::get_singleton()->get_ticks_usec() >= budget.deadline_micros) { return ERR_BUSY; }
+	if (!budget.controls || !budget.receipts || !budget.passes || !budget.deadline_micros || OS::get_singleton()->get_ticks_usec() >= budget.deadline_micros) {
+		return ERR_BUSY;
+	}
 	auto &action = request->actions[ordinal];
-	if (action.request != request || action.declaration.action_kind != GDEXTENSION_PRODUCTION_NATIVE_OUTPUT_V1 || !action.output_lease) { return ERR_UNAUTHORIZED; }
+	if (action.request != request || action.declaration.action_kind != GDEXTENSION_PRODUCTION_NATIVE_OUTPUT_V1 || !action.output_lease) {
+		return ERR_UNAUTHORIZED;
+	}
 	if (operation == 1) {
-		if (request->cancelled || request->release_started || request->source_device_lost || request->attachment->closing || action.consumed_read_ref.borrow_control_serial || action.consumed_proof_returned) { return ERR_UNAVAILABLE; }
-	} else if (!expected || action.consumed_proof_returned || !consumed_ref_matches(action.consumed_read_ref, *expected)) { return ERR_INVALID_DATA; }
-	if (!request->next_control_serial) { return ERR_PARAMETER_RANGE_ERROR; }
+		if (request->cancelled || request->release_started || request->source_device_lost || request->attachment->closing || action.consumed_read_ref.borrow_control_serial || action.consumed_proof_returned) {
+			return ERR_UNAVAILABLE;
+		}
+	} else if (!expected || action.consumed_proof_returned || !consumed_ref_matches(action.consumed_read_ref, *expected)) {
+		return ERR_INVALID_DATA;
+	}
+	if (!request->next_control_serial) {
+		return ERR_PARAMETER_RANGE_ERROR;
+	}
 	request->release_ready = {};
 	cell = {};
 	cell.serial = request->next_control_serial;
@@ -6227,7 +6919,9 @@ Error Registry::output_consumed_control_v2(GDExtensionProductionRequestRefV1 ref
 	cell.input = { request->serial, request->operation.record_generation, ProductionControlKind::OBSERVE, budget, UINT32_MAX, false };
 	cell.input.consumed_operation = operation;
 	cell.input.consumed_action_ordinal = ordinal;
-	if (expected) { cell.input.consumed_expected = *expected; }
+	if (expected) {
+		cell.input.consumed_expected = *expected;
+	}
 	cell.state = ProductionControlState::PENDING;
 	serial = cell.serial;
 	return OK;
@@ -6236,31 +6930,46 @@ Error Registry::output_consumed_control_v2(GDExtensionProductionRequestRefV1 ref
 GDExtensionDeviceSessionResultV1 Registry::output_consumed_borrow_v2(GDExtensionProductionRequestRefV1 request, const GDExtensionOutputConsumedSelectorV2 *selector,
 		const GDExtensionProductionServiceBudgetV1 *budget, GDExtensionOutputConsumedBorrowResultV2 *out) {
 	const Error contract = production_contract_check(request, 2);
-	if (contract != OK) { return consumed_result(contract); }
+	if (contract != OK) {
+		return consumed_result(contract);
+	}
 	if (!consumed_aligned(selector) || !consumed_aligned(budget) || !consumed_aligned(out) || !production_dto_valid(*selector) ||
-			!production_dto_valid(*budget) || budget->reserved || !consumed_disjoint(selector, out) || !consumed_disjoint(budget, out)) { return consumed_result(ERR_INVALID_PARAMETER); }
+			!production_dto_valid(*budget) || budget->reserved || !consumed_disjoint(selector, out) || !consumed_disjoint(budget, out)) {
+		return consumed_result(ERR_INVALID_PARAMETER);
+	}
 	uint64_t serial = 0;
 	const Error accepted = output_consumed_control_v2(request, 1, selector->action_ordinal, nullptr, *budget, serial);
-	if (accepted != OK) { return consumed_result(accepted); }
+	if (accepted != OK) {
+		return consumed_result(accepted);
+	}
 	{
 		Lock lock(*this);
-		ProductionRequest *original = nullptr; RenderingDevice *rd = nullptr;
+		ProductionRequest *original = nullptr;
+		RenderingDevice *rd = nullptr;
 		const Error resolved = production_request_locked(request, false, original, rd);
-		if (resolved != OK) { return consumed_result(resolved); }
+		if (resolved != OK) {
+			return consumed_result(resolved);
+		}
 		auto &cell = original->control;
-		if (cell.serial != serial) { return consumed_result(ERR_INVALID_DATA); }
+		if (cell.serial != serial) {
+			return consumed_result(ERR_INVALID_DATA);
+		}
 		if (cell.state == ProductionControlState::RETURNED) {
 			GDExtensionOutputConsumedBorrowResultV2 projected{};
 			projected.abi = production_dto_abi<GDExtensionOutputConsumedBorrowResultV2>();
 			projected.result = cell.output.result;
 			projected.report = cell.output.report;
 			projected.proof = cell.output.consumed_proof;
-			if (!cell.output.consumed_result) { cell.state = ProductionControlState::OWNER_CONSUMED; }
+			if (!cell.output.consumed_result) {
+				cell.state = ProductionControlState::OWNER_CONSUMED;
+			}
 			*out = projected;
 			return projected.result;
 		}
 	}
-	if (!budget->controls || !budget->receipts || !budget->passes || !budget->deadline_micros || OS::get_singleton()->get_ticks_usec() >= budget->deadline_micros) { return consumed_result(ERR_BUSY); }
+	if (!budget->controls || !budget->receipts || !budget->passes || !budget->deadline_micros || OS::get_singleton()->get_ticks_usec() >= budget->deadline_micros) {
+		return consumed_result(ERR_BUSY);
+	}
 	const Error scheduled = production_control_schedule(request, serial);
 	return consumed_result(scheduled == OK ? ERR_BUSY : scheduled);
 }
@@ -6268,21 +6977,36 @@ GDExtensionDeviceSessionResultV1 Registry::output_consumed_borrow_v2(GDExtension
 GDExtensionDeviceSessionResultV1 Registry::output_consumed_read_v2(GDExtensionProductionRequestRefV1 ref,
 		const GDExtensionOutputConsumedProofRefV2 *expected, GDExtensionOutputConsumedProofV2 *out) {
 	const Error contract = production_contract_check(ref, 2);
-	if (contract != OK) { return consumed_result(contract); }
-	if (!consumed_aligned(expected) || !consumed_aligned(out) || !production_dto_valid(*expected) || !consumed_disjoint(expected, out)) { return consumed_result(ERR_INVALID_PARAMETER); }
+	if (contract != OK) {
+		return consumed_result(contract);
+	}
+	if (!consumed_aligned(expected) || !consumed_aligned(out) || !production_dto_valid(*expected) || !consumed_disjoint(expected, out)) {
+		return consumed_result(ERR_INVALID_PARAMETER);
+	}
 	Lock lock(*this);
-	ProductionRequest *request = nullptr; RenderingDevice *rd = nullptr;
+	ProductionRequest *request = nullptr;
+	RenderingDevice *rd = nullptr;
 	const Error resolved = production_request_locked(ref, false, request, rd);
-	if (resolved != OK) { return consumed_result(resolved); }
+	if (resolved != OK) {
+		return consumed_result(resolved);
+	}
 	auto &cell = request->control;
-	if (!expected->borrow_control_serial || cell.serial != expected->borrow_control_serial || cell.state == ProductionControlState::OWNER_CONSUMED) { return consumed_result(ERR_DOES_NOT_EXIST); }
-	if (cell.state != ProductionControlState::RETURNED) { return consumed_result(ERR_BUSY); }
+	if (!expected->borrow_control_serial || cell.serial != expected->borrow_control_serial || cell.state == ProductionControlState::OWNER_CONSUMED) {
+		return consumed_result(ERR_DOES_NOT_EXIST);
+	}
+	if (cell.state != ProductionControlState::RETURNED) {
+		return consumed_result(ERR_BUSY);
+	}
 	if (cell.input.kind != ProductionControlKind::OBSERVE || cell.input.consumed_operation != 1 ||
 			cell.input.request_serial != request->serial || cell.output.request_serial != request->serial || cell.output.control_serial != cell.serial ||
 			cell.output.result.native_error != OK || !cell.output.consumed_result || !consumed_ref_matches(cell.output.consumed_proof.ref, *expected) ||
-			expected->registry_instance != instance || expected->request_serial != request->serial || expected->action_ordinal >= request->action_count) { return consumed_result(ERR_INVALID_DATA); }
+			expected->registry_instance != instance || expected->request_serial != request->serial || expected->action_ordinal >= request->action_count) {
+		return consumed_result(ERR_INVALID_DATA);
+	}
 	auto &action = request->actions[expected->action_ordinal];
-	if (action.request != request || action.consumed_read_ref.borrow_control_serial || action.consumed_proof_returned) { return consumed_result(ERR_INVALID_DATA); }
+	if (action.request != request || action.consumed_read_ref.borrow_control_serial || action.consumed_proof_returned) {
+		return consumed_result(ERR_INVALID_DATA);
+	}
 	action.consumed_read_ref = *expected;
 	*out = cell.output.consumed_proof;
 	cell.state = ProductionControlState::OWNER_CONSUMED;
@@ -6292,19 +7016,30 @@ GDExtensionDeviceSessionResultV1 Registry::output_consumed_read_v2(GDExtensionPr
 GDExtensionDeviceSessionResultV1 Registry::output_consumed_return_v2(GDExtensionProductionRequestRefV1 request,
 		const GDExtensionOutputConsumedProofRefV2 *expected, const GDExtensionProductionServiceBudgetV1 *budget, GDExtensionProductionReportV2 *out) {
 	const Error contract = production_contract_check(request, 2);
-	if (contract != OK) { return consumed_result(contract); }
+	if (contract != OK) {
+		return consumed_result(contract);
+	}
 	if (!consumed_aligned(expected) || !consumed_aligned(budget) || !consumed_aligned(out) || !production_dto_valid(*expected) ||
-			!production_dto_valid(*budget) || budget->reserved || !consumed_disjoint(expected, out) || !consumed_disjoint(budget, out)) { return consumed_result(ERR_INVALID_PARAMETER); }
+			!production_dto_valid(*budget) || budget->reserved || !consumed_disjoint(expected, out) || !consumed_disjoint(budget, out)) {
+		return consumed_result(ERR_INVALID_PARAMETER);
+	}
 	uint64_t serial = 0;
 	const Error accepted = output_consumed_control_v2(request, 2, expected->action_ordinal, expected, *budget, serial);
-	if (accepted != OK) { return consumed_result(accepted); }
+	if (accepted != OK) {
+		return consumed_result(accepted);
+	}
 	{
 		Lock lock(*this);
-		ProductionRequest *original = nullptr; RenderingDevice *rd = nullptr;
+		ProductionRequest *original = nullptr;
+		RenderingDevice *rd = nullptr;
 		const Error resolved = production_request_locked(request, false, original, rd);
-		if (resolved != OK) { return consumed_result(resolved); }
+		if (resolved != OK) {
+			return consumed_result(resolved);
+		}
 		auto &cell = original->control;
-		if (cell.serial != serial) { return consumed_result(ERR_INVALID_DATA); }
+		if (cell.serial != serial) {
+			return consumed_result(ERR_INVALID_DATA);
+		}
 		if (cell.state == ProductionControlState::RETURNED) {
 			const auto result = cell.output.result;
 			*out = cell.output.report;
@@ -6312,7 +7047,9 @@ GDExtensionDeviceSessionResultV1 Registry::output_consumed_return_v2(GDExtension
 			return result;
 		}
 	}
-	if (!budget->controls || !budget->receipts || !budget->passes || !budget->deadline_micros || OS::get_singleton()->get_ticks_usec() >= budget->deadline_micros) { return consumed_result(ERR_BUSY); }
+	if (!budget->controls || !budget->receipts || !budget->passes || !budget->deadline_micros || OS::get_singleton()->get_ticks_usec() >= budget->deadline_micros) {
+		return consumed_result(ERR_BUSY);
+	}
 	const Error scheduled = production_control_schedule(request, serial);
 	return consumed_result(scheduled == OK ? ERR_BUSY : scheduled);
 }

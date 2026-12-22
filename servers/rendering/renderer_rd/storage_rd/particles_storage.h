@@ -30,14 +30,14 @@
 
 #pragma once
 
+#include "core/extension/gdextension_external_output_interface.h"
 #include "core/extension/gdextension_interface.gen.h"
 #include "core/templates/local_vector.h"
-#include "core/extension/gdextension_external_output_interface.h"
 #include "core/templates/rid_owner.h"
 #include "core/templates/self_list.h"
-#include "servers/rendering/renderer_rd/pipeline_deferred_rd.h"
 #include "servers/rendering/renderer_rd/effects/particles_external_guard.h"
 #include "servers/rendering/renderer_rd/effects/particles_external_guard_indexed144.h"
+#include "servers/rendering/renderer_rd/pipeline_deferred_rd.h"
 #include "servers/rendering/renderer_rd/shaders/particles.glsl.gen.h"
 #include "servers/rendering/renderer_rd/shaders/particles_copy.glsl.gen.h"
 #include "servers/rendering/renderer_rd/storage_rd/material_storage.h"

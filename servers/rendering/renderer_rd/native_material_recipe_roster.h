@@ -1,3 +1,33 @@
+/**************************************************************************/
+/*  native_material_recipe_roster.h                                       */
+/**************************************************************************/
+/*                         This file is part of:                          */
+/*                             GODOT ENGINE                               */
+/*                        https://godotengine.org                         */
+/**************************************************************************/
+/* Copyright (c) 2014-present Godot Engine contributors (see AUTHORS.md). */
+/* Copyright (c) 2007-2014 Juan Linietsky, Ariel Manzur.                  */
+/*                                                                        */
+/* Permission is hereby granted, free of charge, to any person obtaining  */
+/* a copy of this software and associated documentation files (the        */
+/* "Software"), to deal in the Software without restriction, including    */
+/* without limitation the rights to use, copy, modify, merge, publish,    */
+/* distribute, sublicense, and/or sell copies of the Software, and to     */
+/* permit persons to whom the Software is furnished to do so, subject to  */
+/* the following conditions:                                              */
+/*                                                                        */
+/* The above copyright notice and this permission notice shall be         */
+/* included in all copies or substantial portions of the Software.        */
+/*                                                                        */
+/* THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND,        */
+/* EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF     */
+/* MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. */
+/* IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY   */
+/* CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT,   */
+/* TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE      */
+/* SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.                 */
+/**************************************************************************/
+
 #pragma once
 
 #include "servers/rendering/renderer_rd/storage_rd/material_storage.h"
@@ -10,7 +40,7 @@ class Registry;
 namespace RendererSceneRenderImplementation {
 class RenderForwardMobile;
 class RenderForwardClustered;
-}
+} //namespace RendererSceneRenderImplementation
 
 namespace RendererRD {
 // Original retained requirements. This class has no accepted operation, factory
@@ -24,8 +54,20 @@ class NativeMaterialRecipeRoster {
 	friend class TestMaterialStorageNativeHoldAccess;
 #endif
 	using RD = RenderingDevice;
-	enum class Backend { MOBILE, CLUSTERED };
-	enum class Role { PIPELINE, VERTEX_ARRAY, SCENE, INSTANCE, IMPLEMENTATION, CLUSTER, CURRENT, PREVIOUS, AUX_PARAMS, SET, TARGET, FRAMEBUFFER };
+	enum class Backend { MOBILE,
+		CLUSTERED };
+	enum class Role { PIPELINE,
+		VERTEX_ARRAY,
+		SCENE,
+		INSTANCE,
+		IMPLEMENTATION,
+		CLUSTER,
+		CURRENT,
+		PREVIOUS,
+		AUX_PARAMS,
+		SET,
+		TARGET,
+		FRAMEBUFFER };
 	struct FixedData {
 		Vector<uint8_t> scene, instance, implementation, cluster, current, previous, aux, push;
 	};
@@ -88,9 +130,13 @@ public:
 	uint32_t get_raw_borrowed_count() const { return roster_complete ? borrowed.size() : 0; }
 	uint32_t get_owned_dependency_edge_count() const { return roster_complete ? edge_count : 0; }
 	bool has_binding(uint32_t p_set, uint32_t p_binding, RD::UniformType p_type) const {
-		if (!roster_complete) { return false; }
+		if (!roster_complete) {
+			return false;
+		}
 		for (const auto &entry : bindings) {
-			if (entry.set == p_set && entry.binding == p_binding && entry.type == p_type) { return true; }
+			if (entry.set == p_set && entry.binding == p_binding && entry.type == p_type) {
+				return true;
+			}
 		}
 		return false;
 	}

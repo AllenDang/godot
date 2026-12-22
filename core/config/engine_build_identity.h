@@ -1,5 +1,5 @@
 /**************************************************************************/
-/*  engine_build_identity.h                                             */
+/*  engine_build_identity.h                                               */
 /**************************************************************************/
 /*                         This file is part of:                          */
 /*                             GODOT ENGINE                               */
@@ -28,8 +28,7 @@
 /* SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.                 */
 /**************************************************************************/
 
-#ifndef ENGINE_BUILD_IDENTITY_H
-#define ENGINE_BUILD_IDENTITY_H
+#pragma once
 
 #include <cstdint>
 
@@ -46,5 +45,3 @@ struct EngineBuildIdentity {
 };
 
 const EngineBuildIdentity &get_engine_build_identity();
-
-#endif // ENGINE_BUILD_IDENTITY_H

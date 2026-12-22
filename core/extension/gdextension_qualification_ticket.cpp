@@ -70,7 +70,10 @@ void add_graph(QualificationTicket *ticket, const RDG::RecordHandle &handle, uin
 		ticket->mapping_failed = true;
 		return;
 	}
- if(ticket->credits.capacity && ticket->credits.commit_graph()!=OK){ticket->mapping_failed=true;return;}
+	if (ticket->credits.capacity && ticket->credits.commit_graph() != OK) {
+		ticket->mapping_failed = true;
+		return;
+	}
 	GDExtensionQualificationFactV1 fact = {};
 	fact.graph_instance = handle.graph_instance;
 	fact.graph_frame = handle.graph_frame;
@@ -145,7 +148,7 @@ Error qualification_reserve_fact_plan(QualificationTicket *ticket, RDD &driver, 
 	ticket->worker_credits.reserve(QualificationTicket::FACT_CAPACITY);
 	return OK;
 }
-}
+} //namespace
 Error qualification_native_capacity(RenderingDeviceDriver &driver, uint32_t current_commands, uint64_t graph_bound, uint32_t workers) {
 	const uint64_t capacity = QualificationTicket::FACT_CAPACITY;
 	uint32_t main = 0, copy = 0;
@@ -203,9 +206,11 @@ Error Registry::qualification_typed_upload_capacity(QualificationTicket *ticket,
 	for (auto *image : ticket->texture_uploads) {
 		bound += image->upload.max_segments;
 	}
- const Error capacity=qualification_native_capacity(*rd->driver,rd->draw_graph.qualification_command_count(),bound,rd->transfer_worker_pool_max_size);
- if(capacity!=OK)return capacity;
- return qualification_reserve_fact_plan(ticket,*rd->driver,rd->draw_graph.qualification_command_count(),bound);
+	const Error capacity = qualification_native_capacity(*rd->driver, rd->draw_graph.qualification_command_count(), bound, rd->transfer_worker_pool_max_size);
+	if (capacity != OK) {
+		return capacity;
+	}
+	return qualification_reserve_fact_plan(ticket, *rd->driver, rd->draw_graph.qualification_command_count(), bound);
 }
 void Registry::qualification_add_upload_graph(QualificationTicket *ticket, RenderingDevice *rd, uint64_t graph_instance, uint64_t frame, uint32_t kind, uint32_t index, uint32_t offset, uint64_t serial, uint64_t begin, uint64_t size) {
 	add_graph(ticket, { graph_instance, frame, kind, index, offset }, 6, rd->frame, rd->frames[rd->frame].qualification_epoch, serial, begin, size);
@@ -365,8 +370,15 @@ Error Registry::qualification_record_preflight(QualificationBridge *bridge, Rend
 	return OK;
 }
 void Registry::qualification_record_append(QualificationTicket *ticket, RenderingDevice *rd) {
- const Error admission=rd->_qualification_admit_frame_ticket(ticket);
- if(admission!=OK){Lock lock(*this);ticket->recording=false;ticket->append_failed=admission!=ERR_BUSY;ticket->report.native_error=admission;qualification_ticket_publish(ticket,rd);return;}
+	const Error admission = rd->_qualification_admit_frame_ticket(ticket);
+	if (admission != OK) {
+		Lock lock(*this);
+		ticket->recording = false;
+		ticket->append_failed = admission != ERR_BUSY;
+		ticket->report.native_error = admission;
+		qualification_ticket_publish(ticket, rd);
+		return;
+	}
 	const auto &request = ticket->origin;
 	rd->qualification_recording = true;
 	auto capture = rd->compute_list_begin();
@@ -566,7 +578,8 @@ void Registry::qualification_ticket_publish(QualificationTicket *ticket, Renderi
 	if (sources_returned && result_complete && !ticket->append_failed && !ticket->admission_closed) {
 		next.state = 8;
 		next.phase = 5;
-		next.owned_size = ticket->method_gates_bound ? ticket->method_origin.readback_size : ticket->multi_readback ? ticket->range_origin.readback_size : ticket->result->bytes.size();
+		next.owned_size = ticket->method_gates_bound ? ticket->method_origin.readback_size : ticket->multi_readback ? ticket->range_origin.readback_size
+																													: ticket->result->bytes.size();
 	}
 	// A logical copy/append failure closes future appends. Physical ownership
 	// can return independently only after every exact native source succeeded
@@ -651,7 +664,7 @@ GDExtensionDeviceSessionResultV1 Registry::qualification_record(GDExtensionQuali
 		error = qualification_record_preflight(bridge, rd, *request, resources);
 		if (error != OK) {
 			return result(error, error == ERR_UNAVAILABLE ? 18 : (error == ERR_PARAMETER_RANGE_ERROR || error == ERR_BUSY) ? 19
-																														  : 2);
+																														   : 2);
 		}
 		const uint32_t slot = bridge->allocate_ticket_slot_locked();
 		const uint32_t refs_needed = bridge->cleanup_refs_reserved ? 1 : 3;
@@ -659,8 +672,11 @@ GDExtensionDeviceSessionResultV1 Registry::qualification_record(GDExtensionQuali
 			return result(ERR_PARAMETER_RANGE_ERROR, 19);
 		}
 		ticket = memnew(QualificationTicket);
-  error=qualification_reserve_fact_plan(ticket,*rd->driver,rd->draw_graph.qualification_command_count(),(request->readback_size+31)/32+2);
-  if(error!=OK){memdelete(ticket);return result(error,19);}
+		error = qualification_reserve_fact_plan(ticket, *rd->driver, rd->draw_graph.qualification_command_count(), (request->readback_size + 31) / 32 + 2);
+		if (error != OK) {
+			memdelete(ticket);
+			return result(error, 19);
+		}
 		ticket->origin = *request;
 		ticket->bridge_serial = bridge->serial;
 		ticket->library = bridge->library;
@@ -751,8 +767,12 @@ void Registry::qualification_ticket_step(QualificationTicket *ticket, RenderingD
 					}
 					ticket->recording = true;
 				}
-    const Error admission=rd->_qualification_admit_frame_ticket(ticket);
-    if(admission!=OK){Lock lock(*this);ticket->recording=false;break;}
+				const Error admission = rd->_qualification_admit_frame_ticket(ticket);
+				if (admission != OK) {
+					Lock lock(*this);
+					ticket->recording = false;
+					break;
+				}
 				rd->qualification_recording = true;
 				const Error error = rd->_buffer_get_data_async(RID::from_uint64(range.readback_buffer), Callable(), range.readback_offset, range.readback_size, owned);
 				rd->qualification_recording = false;
@@ -1150,8 +1170,11 @@ GDExtensionDeviceSessionResultV1 Registry::qualification_prepare_uploads(GDExten
 		return result(ERR_PARAMETER_RANGE_ERROR, 19);
 	}
 	auto *ticket = memnew(QualificationTicket);
- error=qualification_reserve_fact_plan(ticket,*rd->driver,rd->draw_graph.qualification_command_count(),graph_bound);
- if(error!=OK){memdelete(ticket);return result(error,19);}
+	error = qualification_reserve_fact_plan(ticket, *rd->driver, rd->draw_graph.qualification_command_count(), graph_bound);
+	if (error != OK) {
+		memdelete(ticket);
+		return result(error, 19);
+	}
 	ticket->prepared = true;
 	ticket->multi_readback = p_multi_readback;
 	ticket->preparation = *request;
@@ -1311,8 +1334,10 @@ GDExtensionDeviceSessionResultV1 Registry::qualification_upload(GDExtensionQuali
 		if (error != OK) {
 			return result(error, 16);
 		}
-  error=rd->_qualification_admit_frame_ticket(ticket);
-  if(error!=OK)return result(error,19);
+		error = rd->_qualification_admit_frame_ticket(ticket);
+		if (error != OK) {
+			return result(error, 19);
+		}
 		ticket->recording = true;
 		upload->attempted = true;
 		upload->last_request_revision = request->expected_revision;
@@ -1408,7 +1433,9 @@ GDExtensionDeviceSessionResultV1 Registry::qualification_record_prepared(GDExten
 			graph_bound += (upload.plan.byte_size + 31) / 32;
 		}
 		error = qualification_native_capacity(*rd->driver, rd->draw_graph.qualification_command_count(), graph_bound, rd->transfer_worker_pool_max_size);
-  if(error==OK)error=qualification_reserve_fact_plan(ticket,*rd->driver,0,graph_bound);
+		if (error == OK) {
+			error = qualification_reserve_fact_plan(ticket, *rd->driver, 0, graph_bound);
+		}
 		if (error != OK) {
 			return result(error, error == ERR_UNAVAILABLE ? 18 : 19);
 		}
@@ -1416,7 +1443,7 @@ GDExtensionDeviceSessionResultV1 Registry::qualification_record_prepared(GDExten
 		error = qualification_record_preflight(bridge, rd, *request, resources);
 		if (error != OK) {
 			return result(error, error == ERR_UNAVAILABLE ? 18 : (error == ERR_PARAMETER_RANGE_ERROR || error == ERR_BUSY) ? 19
-																														  : 2);
+																														   : 2);
 		}
 		if (rd->_recording_error() != OK || rd->draw_list.active || rd->compute_list.active || rd->raytracing_list.active || rd->frame_wait_draining || rd->draw_graph.has_driver_callbacks()) {
 			return result(ERR_BUSY, 19);
@@ -1537,10 +1564,12 @@ GDExtensionDeviceSessionResultV1 Registry::qualification_record_prepared_common(
 	if (descriptor_error != OK) {
 		return result(descriptor_error, 2);
 	}
- if (method && (validate_qualification_method_record(*method) != OK || depth || !operation || memcmp(&method->record.record, request, sizeof(*request)))) return result(ERR_INVALID_PARAMETER, 2);
- const uint32_t range_count = method ? 6 : request->readback_count;
- const uint32_t result_bytes = method ? method->readback_size : request->readback_size;
- const auto range_at = [&](uint32_t index) -> const GDExtensionQualificationReadbackRangeV1 & { return index < 3 ? request->readbacks[index] : method->gates[index - 3]; };
+	if (method && (validate_qualification_method_record(*method) != OK || depth || !operation || memcmp(&method->record.record, request, sizeof(*request)))) {
+		return result(ERR_INVALID_PARAMETER, 2);
+	}
+	const uint32_t range_count = method ? 6 : request->readback_count;
+	const uint32_t result_bytes = method ? method->readback_size : request->readback_size;
+	const auto range_at = [&](uint32_t index) -> const GDExtensionQualificationReadbackRangeV1 & { return index < 3 ? request->readbacks[index] : method->gates[index - 3]; };
 	QualificationBridge *bridge = nullptr;
 	RenderingDevice *rd = nullptr;
 	QualificationTicket *ticket = nullptr;
@@ -1577,8 +1606,12 @@ GDExtensionDeviceSessionResultV1 Registry::qualification_record_prepared_common(
 		} else if (depth && ticket->recorded) {
 			return result(ERR_INVALID_DATA, 16);
 		}
-  if (ticket->method_gates_bound && (!method || memcmp(&ticket->method_origin, method, sizeof(*method)))) return result(ERR_INVALID_DATA, 16);
-  if (method && ticket->recorded && !ticket->method_gates_bound) return result(ERR_INVALID_DATA, 16);
+		if (ticket->method_gates_bound && (!method || memcmp(&ticket->method_origin, method, sizeof(*method)))) {
+			return result(ERR_INVALID_DATA, 16);
+		}
+		if (method && ticket->recorded && !ticket->method_gates_bound) {
+			return result(ERR_INVALID_DATA, 16);
+		}
 		if (ticket->recorded) {
 			if (memcmp(&ticket->range_origin, request, sizeof(*request))) {
 				return result(ERR_INVALID_DATA, 16);
@@ -1668,7 +1701,9 @@ GDExtensionDeviceSessionResultV1 Registry::qualification_record_prepared_common(
 			graph_bound += image->upload.max_segments;
 		}
 		error = qualification_native_capacity(*rd->driver, rd->draw_graph.qualification_command_count(), graph_bound, rd->transfer_worker_pool_max_size);
-  if(error==OK)error=qualification_reserve_fact_plan(ticket,*rd->driver,0,graph_bound);
+		if (error == OK) {
+			error = qualification_reserve_fact_plan(ticket, *rd->driver, 0, graph_bound);
+		}
 		if (error != OK) {
 			return result(error, error == ERR_UNAVAILABLE ? 18 : 19);
 		}
@@ -1677,7 +1712,7 @@ GDExtensionDeviceSessionResultV1 Registry::qualification_record_prepared_common(
 		error = qualification_record_preflight(bridge, rd, legacy, resources, request->capture_set1, request->body_set1, true, depth_target);
 		if (error != OK) {
 			return result(error, error == ERR_UNAVAILABLE ? 18 : (error == ERR_PARAMETER_RANGE_ERROR || error == ERR_BUSY) ? 19
-																														  : 2);
+																														   : 2);
 		}
 		if (depth) {
 			const auto &raster = *depth_raster->raster;
@@ -1803,11 +1838,16 @@ GDExtensionDeviceSessionResultV1 Registry::qualification_record_prepared_common(
 			ticket->operation = *operation;
 			ticket->operation_bound = true;
 		}
-  error=rd->_qualification_admit_frame_ticket(ticket);
-  if(error!=OK)return result(error,19);
+		error = rd->_qualification_admit_frame_ticket(ticket);
+		if (error != OK) {
+			return result(error, 19);
+		}
 		ticket->origin = legacy;
 		ticket->range_origin = *request;
-  if (method) { ticket->method_origin = *method; ticket->method_gates_bound = true; }
+		if (method) {
+			ticket->method_origin = *method;
+			ticket->method_gates_bound = true;
+		}
 		ticket->result = owned[0];
 		for (uint32_t i = 1; i < range_count; ++i) {
 			ticket->additional_results[i - 1] = owned[i];
@@ -2182,59 +2222,99 @@ GDExtensionDeviceSessionResultV1 Registry::qualification_observe_v3(GDExtensionQ
 
 namespace GDExtensionDeviceExit {
 void Registry::qualification_report_method(const QualificationTicket *ticket, GDExtensionQualificationMethodReportV1 &out) const {
- out = {}; out.abi = { 1, sizeof(out), 0 };
- qualification_report_v2(ticket, out.record);
- if (!ticket->method_gates_bound) return;
- out.readback_size = ticket->method_origin.readback_size;
- for (uint32_t i = 0; i < 3; ++i) {
-  out.gates[i].source = ticket->method_origin.gates[i];
-  if (ticket->readback_result(3 + i).is_valid()) out.gates[i].readback_request = ticket->readback_serial(3 + i);
- }
+	out = {};
+	out.abi = { 1, sizeof(out), 0 };
+	qualification_report_v2(ticket, out.record);
+	if (!ticket->method_gates_bound) {
+		return;
+	}
+	out.readback_size = ticket->method_origin.readback_size;
+	for (uint32_t i = 0; i < 3; ++i) {
+		out.gates[i].source = ticket->method_origin.gates[i];
+		if (ticket->readback_result(3 + i).is_valid()) {
+			out.gates[i].readback_request = ticket->readback_serial(3 + i);
+		}
+	}
 }
 GDExtensionDeviceSessionResultV1 Registry::qualification_record_method_v1(GDExtensionQualificationBridgeRefV1 ref, GDExtensionQualificationTicketRefV1 ticket_ref, const GDExtensionQualificationMethodRecordV1 *request, GDExtensionQualificationMethodReportV1 *out) {
- if (!aligned(request) || !aligned(out) || !separate(request, sizeof(*request), out, sizeof(*out))) return result(ERR_INVALID_PARAMETER, 2);
- *out = {};
- if (validate_qualification_method_record(*request) != OK) return result(ERR_INVALID_PARAMETER, 2);
- const auto operation = qualification_operation_identity(request->record);
- GDExtensionQualificationReportV2 report = {};
- const auto status = qualification_record_prepared_common(ref, ticket_ref, &request->record.record, &report, &operation, nullptr, nullptr, nullptr, request);
- if (status.native_error != OK) return status;
- Lock lock(*this); QualificationBridge *bridge = nullptr; RenderingDevice *rd = nullptr; QualificationTicket *ticket = nullptr;
- Error error = qualification_bridge_locked(ref, true, true, bridge, rd, 17);
- if (error == OK) error = qualification_ticket_locked(bridge, ticket_ref, ticket);
- if (error != OK) return result(error, 17);
- qualification_report_method(ticket, *out); return result(OK);
+	if (!aligned(request) || !aligned(out) || !separate(request, sizeof(*request), out, sizeof(*out))) {
+		return result(ERR_INVALID_PARAMETER, 2);
+	}
+	*out = {};
+	if (validate_qualification_method_record(*request) != OK) {
+		return result(ERR_INVALID_PARAMETER, 2);
+	}
+	const auto operation = qualification_operation_identity(request->record);
+	GDExtensionQualificationReportV2 report = {};
+	const auto status = qualification_record_prepared_common(ref, ticket_ref, &request->record.record, &report, &operation, nullptr, nullptr, nullptr, request);
+	if (status.native_error != OK) {
+		return status;
+	}
+	Lock lock(*this);
+	QualificationBridge *bridge = nullptr;
+	RenderingDevice *rd = nullptr;
+	QualificationTicket *ticket = nullptr;
+	Error error = qualification_bridge_locked(ref, true, true, bridge, rd, 17);
+	if (error == OK) {
+		error = qualification_ticket_locked(bridge, ticket_ref, ticket);
+	}
+	if (error != OK) {
+		return result(error, 17);
+	}
+	qualification_report_method(ticket, *out);
+	return result(OK);
 }
 GDExtensionDeviceSessionResultV1 Registry::qualification_observe_method_v1(GDExtensionQualificationBridgeRefV1 ref, GDExtensionQualificationTicketRefV1 ticket_ref, const GDExtensionQualificationBudgetV1 *budget, GDExtensionQualificationMethodReportV1 *out) {
- if (!aligned(budget) || !aligned(out) || !separate(budget, sizeof(*budget), out, sizeof(*out))) return result(ERR_INVALID_PARAMETER, 2);
- *out = {};
- uint64_t owner_bridge_serial = 0;
- uint64_t owner_ticket_serial = 0;
- QualificationTicket *owner_ticket = nullptr;
- OriginalOperationIdentity owner_operation = {};
- GDExtensionQualificationMethodRecordV1 owner_method = {};
- {
-  Lock lock(*this); QualificationBridge *bridge = nullptr; RenderingDevice *rd = nullptr; QualificationTicket *ticket = nullptr;
-  Error error = qualification_bridge_locked(ref, false, false, bridge, rd);
-  if (error == OK) error = qualification_ticket_locked(bridge, ticket_ref, ticket);
-  if (error != OK) return result(error, 17);
-  if (!ticket->method_gates_bound || !ticket->operation_bound || ticket->serial != ticket_ref.handle_serial || ticket->bridge_serial != bridge->serial || !same_original_operation_identity(ticket->operation, qualification_operation_identity(ticket->method_origin.record))) {
-   return result(ERR_INVALID_DATA, 16);
-  }
-  owner_bridge_serial = bridge->serial;
-  owner_ticket_serial = ticket->serial;
-  owner_ticket = ticket;
-  owner_operation = ticket->operation;
-  owner_method = ticket->method_origin;
- }
- GDExtensionQualificationReportV2 report = {};
- const auto status = qualification_observe_v2(ref, ticket_ref, budget, &report);
- if (status.native_error != OK) return status;
- Lock lock(*this); QualificationBridge *bridge = nullptr; RenderingDevice *rd = nullptr; QualificationTicket *ticket = nullptr;
- Error error = qualification_bridge_locked(ref, false, false, bridge, rd);
- if (error == OK) error = qualification_ticket_locked(bridge, ticket_ref, ticket);
- if (error != OK) return result(error, 17);
- if (!ticket->method_gates_bound || !ticket->operation_bound || ticket != owner_ticket || bridge->serial != owner_bridge_serial || ticket->serial != owner_ticket_serial || ticket->serial != ticket_ref.handle_serial || ticket->bridge_serial != bridge->serial || !same_original_operation_identity(ticket->operation, owner_operation) || memcmp(&ticket->method_origin, &owner_method, sizeof(owner_method))) return result(ERR_INVALID_DATA, 16);
- qualification_report_method(ticket, *out); return result(OK);
+	if (!aligned(budget) || !aligned(out) || !separate(budget, sizeof(*budget), out, sizeof(*out))) {
+		return result(ERR_INVALID_PARAMETER, 2);
+	}
+	*out = {};
+	uint64_t owner_bridge_serial = 0;
+	uint64_t owner_ticket_serial = 0;
+	QualificationTicket *owner_ticket = nullptr;
+	OriginalOperationIdentity owner_operation = {};
+	GDExtensionQualificationMethodRecordV1 owner_method = {};
+	{
+		Lock lock(*this);
+		QualificationBridge *bridge = nullptr;
+		RenderingDevice *rd = nullptr;
+		QualificationTicket *ticket = nullptr;
+		Error error = qualification_bridge_locked(ref, false, false, bridge, rd);
+		if (error == OK) {
+			error = qualification_ticket_locked(bridge, ticket_ref, ticket);
+		}
+		if (error != OK) {
+			return result(error, 17);
+		}
+		if (!ticket->method_gates_bound || !ticket->operation_bound || ticket->serial != ticket_ref.handle_serial || ticket->bridge_serial != bridge->serial || !same_original_operation_identity(ticket->operation, qualification_operation_identity(ticket->method_origin.record))) {
+			return result(ERR_INVALID_DATA, 16);
+		}
+		owner_bridge_serial = bridge->serial;
+		owner_ticket_serial = ticket->serial;
+		owner_ticket = ticket;
+		owner_operation = ticket->operation;
+		owner_method = ticket->method_origin;
+	}
+	GDExtensionQualificationReportV2 report = {};
+	const auto status = qualification_observe_v2(ref, ticket_ref, budget, &report);
+	if (status.native_error != OK) {
+		return status;
+	}
+	Lock lock(*this);
+	QualificationBridge *bridge = nullptr;
+	RenderingDevice *rd = nullptr;
+	QualificationTicket *ticket = nullptr;
+	Error error = qualification_bridge_locked(ref, false, false, bridge, rd);
+	if (error == OK) {
+		error = qualification_ticket_locked(bridge, ticket_ref, ticket);
+	}
+	if (error != OK) {
+		return result(error, 17);
+	}
+	if (!ticket->method_gates_bound || !ticket->operation_bound || ticket != owner_ticket || bridge->serial != owner_bridge_serial || ticket->serial != owner_ticket_serial || ticket->serial != ticket_ref.handle_serial || ticket->bridge_serial != bridge->serial || !same_original_operation_identity(ticket->operation, owner_operation) || memcmp(&ticket->method_origin, &owner_method, sizeof(owner_method))) {
+		return result(ERR_INVALID_DATA, 16);
+	}
+	qualification_report_method(ticket, *out);
+	return result(OK);
 }
 } // namespace GDExtensionDeviceExit

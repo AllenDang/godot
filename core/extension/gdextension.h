@@ -140,7 +140,9 @@ class GDExtension : public Resource {
 	void clear_instance_bindings();
 #endif
 
-	enum class MainLoopCallback { STARTUP, SHUTDOWN, FRAME };
+	enum class MainLoopCallback { STARTUP,
+		SHUTDOWN,
+		FRAME };
 	void _call_main_loop_callback(MainLoopCallback p_kind);
 	bool is_shutdown_callback_dispatched() const { return shutdown_callback_dispatched; }
 	uint8_t main_loop_callback_mask = 0;
@@ -198,7 +200,7 @@ public:
 #endif
 
 	InitializationLevel get_minimum_library_initialization_level() const;
-	// OK means the legacy void callback returned, not a binding/core G2 acknowledgement.
+	// OK means the legacy void callback returned, not a binding/core G2 acknowledgment.
 	Error initialize_library(InitializationLevel p_level);
 	Error deinitialize_library(InitializationLevel p_level);
 

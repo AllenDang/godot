@@ -29,8 +29,8 @@
 /**************************************************************************/
 
 #include "core/extension/gdextension.h"
-#include "core/extension/gdextension_output_config_facts.h"
 #include "core/extension/gdextension_library_exit_guard.h"
+#include "core/extension/gdextension_output_config_facts.h"
 #include "core/object/object.h"
 #include "core/os/thread.h"
 #include "servers/rendering/rendering_device.h"
@@ -429,14 +429,22 @@ GDExtensionDeviceSessionResultV1 Registry::copy_device_session(GDExtensionDevice
 	return result(OK);
 }
 GDExtensionDeviceSessionResultV1 Registry::output_device_facts_v2(GDExtensionDeviceRegistryContextRef context, GDExtensionOriginalDeviceSessionRef session, GDExtensionOutputDeviceFactsV2 *out) {
-	if (!aligned_pointer(out)) { return result(ERR_INVALID_PARAMETER, 2); }
+	if (!aligned_pointer(out)) {
+		return result(ERR_INVALID_PARAMETER, 2);
+	}
 	GDExtensionDeviceSessionViewV1 original{};
 	const auto copied = copy_device_session(context, session, true, &original);
-	if (copied.native_error != OK) { return copied; }
+	if (copied.native_error != OK) {
+		return copied;
+	}
 	GDExtensionOutputDeviceFactsV2 facts{};
 	facts.abi = { 2, sizeof(facts), 0 };
-	facts.registry_instance = instance; facts.device_epoch = original.device_epoch; facts.session = original.session;
-	if (!output_device_tag_v2(instance, original.device_epoch, original.session, facts.device_tag)) { return result(ERR_INVALID_DATA); }
+	facts.registry_instance = instance;
+	facts.device_epoch = original.device_epoch;
+	facts.session = original.session;
+	if (!output_device_tag_v2(instance, original.device_epoch, original.session, facts.device_tag)) {
+		return result(ERR_INVALID_DATA);
+	}
 	*out = facts;
 	return result(OK);
 }

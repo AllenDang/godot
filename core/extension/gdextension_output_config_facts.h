@@ -1,5 +1,5 @@
 /**************************************************************************/
-/*  gdextension_output_config_facts.h                                        */
+/*  gdextension_output_config_facts.h                                     */
 /**************************************************************************/
 /*                         This file is part of:                          */
 /*                             GODOT ENGINE                               */
@@ -28,8 +28,9 @@
 /* SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.                 */
 /**************************************************************************/
 
-// Native Output configuration value projections; none grants owner/native authority.
 #pragma once
+
+// Native Output configuration value projections; none grants owner/native authority.
 #include "core/extension/gdextension_interface.gen.h"
 
 #include <cmath>

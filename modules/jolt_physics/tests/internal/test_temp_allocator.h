@@ -30,9 +30,10 @@
 
 #pragma once
 
+#include "tests/test_macros.h"
+
 #include "modules/jolt_physics/jolt_project_settings.h"
 #include "modules/jolt_physics/spaces/jolt_temp_allocator.h"
-#include "tests/test_macros.h"
 
 #include <cstdint>
 #include <cstring>

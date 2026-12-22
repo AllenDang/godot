@@ -33,7 +33,6 @@
 #include "core/config/engine.h"
 #include "core/extension/gdextension.h"
 #include "core/extension/gdextension_camera_ready.h"
-#include "servers/rendering/rendering_server_globals.h"
 #include "core/extension/gdextension_production_request.h"
 #include "core/extension/gdextension_special_compat_hashes.h"
 #include "core/io/file_access.h"
@@ -46,6 +45,7 @@
 #include "core/variant/variant.h"
 #include "core/version.h"
 #include "servers/rendering/rendering_device.h"
+#include "servers/rendering/rendering_server_globals.h"
 
 #include <optional>
 
@@ -415,7 +415,9 @@ Error Registry::camera_ready_bind_relay(GDExtensionProductionAttachmentRefV1 ref
 	if (error != OK) {
 		return error;
 	}
-	if (attachment->camera_ready_closed || attachment->camera_ready_close_active) { return ERR_BUSY; }
+	if (attachment->camera_ready_closed || attachment->camera_ready_close_active) {
+		return ERR_BUSY;
+	}
 	// One original attachment owns this camera token and its close/retry state.
 	for (const auto *other : production_attachments) {
 		if (other && other != attachment && other->camera_ready_relay.registry_instance == token.registry_instance && other->camera_ready_relay.serial == token.serial) {
@@ -498,13 +500,21 @@ Error Registry::camera_ready_close(GDExtensionProductionAttachmentRefV1 ref, GDE
 		Lock lock(*this);
 		RenderingDevice *device = nullptr;
 		const Error error = production_attachment_locked(ref, false, attachment, device);
-		if (error != OK) { return error; }
-		if (attachment->scene_registration != 0) { return ERR_ALREADY_IN_USE; }
+		if (error != OK) {
+			return error;
+		}
+		if (attachment->scene_registration != 0) {
+			return ERR_ALREADY_IN_USE;
+		}
 		token = { scene_phase_word(wire.token, 0), scene_phase_word(wire.token, 1) };
 		const auto expected_wire = scene_phase_opaque(token.registry_instance, token.serial, SCENE_RELAY_KIND, attachment->library_generation);
-		if (token.registry_instance != instance || !token.serial || memcmp(&wire.token, &expected_wire, sizeof(wire.token)) != 0) { return ERR_INVALID_DATA; }
+		if (token.registry_instance != instance || !token.serial || memcmp(&wire.token, &expected_wire, sizeof(wire.token)) != 0) {
+			return ERR_INVALID_DATA;
+		}
 		const auto bound = attachment->camera_ready_relay;
-		if (bound.serial && (bound.registry_instance != token.registry_instance || bound.serial != token.serial)) { return ERR_ALREADY_IN_USE; }
+		if (bound.serial && (bound.registry_instance != token.registry_instance || bound.serial != token.serial)) {
+			return ERR_ALREADY_IN_USE;
+		}
 		if (attachment->camera_ready_relay_closed) {
 			out.entry_closed = out.relay_cell_released = out.relay_holder_closed = 1;
 			return OK;
@@ -515,28 +525,42 @@ Error Registry::camera_ready_close(GDExtensionProductionAttachmentRefV1 ref, GDE
 			return ERR_BUSY;
 		}
 		for (const auto *other : production_attachments) {
-			if (other && other != attachment && other->camera_ready_relay.registry_instance == token.registry_instance && other->camera_ready_relay.serial == token.serial) { return ERR_ALREADY_IN_USE; }
+			if (other && other != attachment && other->camera_ready_relay.registry_instance == token.registry_instance && other->camera_ready_relay.serial == token.serial) {
+				return ERR_ALREADY_IN_USE;
+			}
 		}
 		const auto *relay = find_normal_relay_locked(token);
 		if (!relay) {
-			if (!bound.serial) { return ERR_DOES_NOT_EXIST; }
+			if (!bound.serial) {
+				return ERR_DOES_NOT_EXIST;
+			}
 			attachment->camera_ready_closed = attachment->camera_ready_relay_closed = true;
 			out.entry_closed = out.relay_cell_released = out.relay_holder_closed = 1;
 			return OK;
 		}
-		if (relay->destruction_thread != Thread::get_caller_id()) { return ERR_UNAUTHORIZED; }
-		if (relay->record != attachment->library || relay->generation != attachment->library_generation) { return ERR_INVALID_DATA; }
+		if (relay->destruction_thread != Thread::get_caller_id()) {
+			return ERR_UNAUTHORIZED;
+		}
+		if (relay->record != attachment->library || relay->generation != attachment->library_generation) {
+			return ERR_INVALID_DATA;
+		}
 		if (!attachment->camera_ready_closed) {
 			const auto *first_custom = relay->callback.is_custom() ? dynamic_cast<const CallableCustomExtension *>(relay->callback.get_custom()) : nullptr;
-			if (!first_custom || first_custom->scene_phase_receiver) { return ERR_ALREADY_IN_USE; }
+			if (!first_custom || first_custom->scene_phase_receiver) {
+				return ERR_ALREADY_IN_USE;
+			}
 		}
 		if (!bound.serial) {
 			// Only a still-retained original Callable proves an unbound typed leaf.
-			if (!relay->callback.is_custom() || relay->releasing || relay->release_requested || relay->cancelled) { return ERR_UNAVAILABLE; }
+			if (!relay->callback.is_custom() || relay->releasing || relay->release_requested || relay->cancelled) {
+				return ERR_UNAVAILABLE;
+			}
 			const auto *custom = dynamic_cast<const CallableCustomExtension *>(relay->callback.get_custom());
 			if (!custom || !custom->camera_ready_receiver || custom->camera_ready_relay.registry_instance != token.registry_instance ||
 					custom->camera_ready_relay.serial != token.serial || custom->scene_phase_receiver ||
-					!scene_phase_holder_matches_locked(custom->cleanup, custom->owner, token, false)) { return ERR_UNAUTHORIZED; }
+					!scene_phase_holder_matches_locked(custom->cleanup, custom->owner, token, false)) {
+				return ERR_UNAUTHORIZED;
+			}
 			attachment->camera_ready_relay = token; // Original close custody only, never opens delivery.
 		}
 		attachment->camera_ready_closed = true;
@@ -553,21 +577,31 @@ Error Registry::camera_ready_close(GDExtensionProductionAttachmentRefV1 ref, GDE
 	}
 	const Error outcome = [&]() -> Error {
 		const Error cancelled = cancel_normal_relay(token);
-		if (cancelled != OK) { return cancelled; }
+		if (cancelled != OK) {
+			return cancelled;
+		}
 		const Error released = release_normal_relay_holder(token);
 		NormalRelaySnapshot snapshot;
 		const Error observed = observe_normal_relay(token, snapshot);
-		if (observed != OK) { return observed; }
+		if (observed != OK) {
+			return observed;
+		}
 		out.active_deliveries = snapshot.active_deliveries;
 		out.relay_cell_released = snapshot.cell_released;
 		out.relay_holder_closed = snapshot.holder_closed;
-		if (released != OK && released != ERR_BUSY) { return released; }
-		if (released == ERR_BUSY || snapshot.active_deliveries || !snapshot.cell_released || !snapshot.holder_closed) { return ERR_BUSY; }
+		if (released != OK && released != ERR_BUSY) {
+			return released;
+		}
+		if (released == ERR_BUSY || snapshot.active_deliveries || !snapshot.cell_released || !snapshot.holder_closed) {
+			return ERR_BUSY;
+		}
 		return forget_normal_relay(token);
 	}();
 	Lock lock(*this);
 	attachment->camera_ready_close_active = false;
-	if (outcome == OK) { attachment->camera_ready_relay_closed = true; }
+	if (outcome == OK) {
+		attachment->camera_ready_relay_closed = true;
+	}
 	return outcome;
 }
 

@@ -260,14 +260,12 @@ Error ParticlesExternalGuard::plan_layout(const PushConstant &p_request, const B
 			(p_proof.options[3] & ~1u) != 0) {
 		return ERR_INVALID_PARAMETER;
 	}
-	if (p_instance64 && (p_proof.options[0] != 0 || mesh_variant_count != 0 ||
-			p_bindings.buffers[PREVIOUS_RECORDS].rid.is_valid() || p_bindings.buffers[PREVIOUS_RECORDS].byte_length != 0)) {
+	if (p_instance64 && (p_proof.options[0] != 0 || mesh_variant_count != 0 || p_bindings.buffers[PREVIOUS_RECORDS].rid.is_valid() || p_bindings.buffers[PREVIOUS_RECORDS].byte_length != 0)) {
 		return ERR_INVALID_PARAMETER;
 	}
 	const uint64_t record_stride = p_instance64 ? 64u : 192u;
 	const uint64_t records_bytes = uint64_t(p_request.capacity) * record_stride;
-	const bool no_previous_records = p_request.capacity != 0 && (p_instance64 || (p_proof.options[0] == 0 &&
-			p_bindings.buffers[PREVIOUS_RECORDS].rid.is_null() && p_bindings.buffers[PREVIOUS_RECORDS].byte_length == 0));
+	const bool no_previous_records = p_request.capacity != 0 && (p_instance64 || (p_proof.options[0] == 0 && p_bindings.buffers[PREVIOUS_RECORDS].rid.is_null() && p_bindings.buffers[PREVIOUS_RECORDS].byte_length == 0));
 	const uint64_t previous_bytes = no_previous_records ? 0 : records_bytes;
 	const bool aux_enabled = p_request.capacity != 0 && p_proof.options[1] == 1;
 	const uint64_t aux_bytes = aux_enabled ? uint64_t(p_request.capacity) * 32 : 0;
@@ -278,8 +276,8 @@ Error ParticlesExternalGuard::plan_layout(const PushConstant &p_request, const B
 		const bool valid_length = is_source(i)
 				? buffer.byte_length >= 4
 				: (i == GUARD_SCRATCH
-						  ? (buffer.byte_length == GUARD_SCRATCH_BYTES || (mesh_variant_count == 0 && buffer.byte_length == LEGACY_GUARD_SCRATCH_BYTES))
-						  : buffer.byte_length == expected[i]);
+								  ? (buffer.byte_length == GUARD_SCRATCH_BYTES || (mesh_variant_count == 0 && buffer.byte_length == LEGACY_GUARD_SCRATCH_BYTES))
+								  : buffer.byte_length == expected[i]);
 		if (buffer.byte_length > UINT32_MAX || (buffer.byte_length & 3) != 0 || !valid_length) {
 			return ERR_INVALID_PARAMETER;
 		}

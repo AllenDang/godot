@@ -584,8 +584,10 @@ GDExtensionDeviceSessionResultV1 Registry::qualification_texture_upload(GDExtens
 			c->upload_origin = *q;
 			c->upload_ticket = ticket->serial;
 		}
-  e=rd->_qualification_admit_frame_ticket(ticket);
-  if(e!=OK)return result(e,19);
+		e = rd->_qualification_admit_frame_ticket(ticket);
+		if (e != OK) {
+			return result(e, 19);
+		}
 		c->upload_attempted = true;
 		c->last_upload_revision = q->expected_revision;
 		ticket->recording = true;

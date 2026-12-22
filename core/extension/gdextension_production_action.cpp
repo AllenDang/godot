@@ -751,7 +751,9 @@ Error Registry::production_dispatch_closure_locked(const ProductionRequest &requ
 				}
 				bool physical_dependency = storage.use_count == 1 && storage.uses[0].linked() && storage.uses[0].same_physical() && has_qual_dep(set->qualification_dependencies, storage.uses[0].physical, s + 1u);
 				const bool history_guard = storage.output_guard_history && production_output_history_guard_uses_locked(request, storage, action.declaration.action_ordinal) && production_output_guard_matches_locked(request, storage, rd);
-				if (storage.output_guard_readonly && !history_guard) { return ERR_UNAUTHORIZED; }
+				if (storage.output_guard_readonly && !history_guard) {
+					return ERR_UNAUTHORIZED;
+				}
 				bool any_writable = false;
 				bool has_storage_uniform = false;
 				bool storage_writable = false;
@@ -762,7 +764,9 @@ Error Registry::production_dispatch_closure_locked(const ProductionRequest &requ
 					for (const auto &dependency : set->production_output_dependencies) {
 						physical_dependency |= dependency.cell == (history_guard ? storage.output_witness.cell : storage.output_predecessor_witness.cell);
 					}
-					if (any_writable) { return ERR_UNAUTHORIZED; }
+					if (any_writable) {
+						return ERR_UNAUTHORIZED;
+					}
 				}
 				if (!storage.imported || storage.retiring || storage.output_alias_prepared || storage.declaration.resource_kind != GDEXTENSION_PRODUCTION_STORAGE_V1 || !physical_dependency) {
 					return ERR_INVALID_DATA;
@@ -880,7 +884,9 @@ Error Registry::production_dispatch_closure_locked(const ProductionRequest &requ
 				}
 			}
 			const bool history_guard = storage.output_guard_history && production_output_history_guard_uses_locked(request, storage, action.declaration.action_ordinal) && production_output_guard_matches_locked(request, storage, rd);
-			if (storage.output_guard_readonly && !history_guard) { return ERR_UNAUTHORIZED; }
+			if (storage.output_guard_readonly && !history_guard) {
+				return ERR_UNAUTHORIZED;
+			}
 			bool any_writable = false;
 			bool has_storage_uniform = false;
 			bool storage_writable = false;
@@ -893,7 +899,9 @@ Error Registry::production_dispatch_closure_locked(const ProductionRequest &requ
 						physical_dependency |= dependency.cell == (history_guard ? storage.output_witness.cell : storage.output_predecessor_witness.cell);
 					}
 				}
-				if (any_writable) { return ERR_UNAUTHORIZED; }
+				if (any_writable) {
+					return ERR_UNAUTHORIZED;
+				}
 			}
 			if ((!storage.imported && !(deferred && storage.output_alias_prepared)) || storage.retiring || storage.declaration.resource_kind != GDEXTENSION_PRODUCTION_STORAGE_V1 || !physical_dependency) {
 				return ERR_INVALID_DATA;
@@ -1569,7 +1577,9 @@ CheckedRecordAppend Registry::production_record_effect_locked(ProductionRequest 
 		if (declaration.source_kind == GDEXTENSION_PRODUCTION_READBACK_NATIVE_OUTPUT_GUARD_V1) {
 			observed.error = production_output_guard_bind_locked(request, resource, rd);
 			rd.production_resource_validation_cache.invalidate();
-			if (observed.error != OK || resource.output_guard_consumer != index) { return observed; }
+			if (observed.error != OK || resource.output_guard_consumer != index) {
+				return observed;
+			}
 		}
 		if (resource.output_alias_prepared) {
 			// Only this exact original output action/root/source and factory
@@ -1730,10 +1740,14 @@ CheckedRecordAppend Registry::production_record_effect_locked(ProductionRequest 
 		const auto &resource = request.resources[i];
 		// CPU metadata has no RD backing or physical use; reserve forbids it
 		// in action use rows. Actual resources retain the permission checks below.
-		if (resource.declaration.resource_kind == GDEXTENSION_PRODUCTION_OUTPUT_METADATA_V1) { return true; }
+		if (resource.declaration.resource_kind == GDEXTENSION_PRODUCTION_OUTPUT_METADATA_V1) {
+			return true;
+		}
 		// An unbound current guard is not a resource of earlier actions. Its
 		// sole declared READBACK row resolves and admits it after Finalize.
-		if (resource.output_guard_readonly && (resource.output_guard_history ? !production_output_history_guard_uses_locked(request, resource, index) : resource.output_guard_consumer != index)) { return true; }
+		if (resource.output_guard_readonly && (resource.output_guard_history ? !production_output_history_guard_uses_locked(request, resource, index) : resource.output_guard_consumer != index)) {
+			return true;
+		}
 		// A sealed output prefix can upload camera, control and reset data
 		// before Acquire provides output aliases and their dependent sets.
 		// Each upload's actual destination and declared uses still require permission.
@@ -2161,8 +2175,11 @@ Error Registry::production_close_segment_locked(ProductionRequest &request, GDEx
 	request.segment_action_begin = request.next_action;
 	if (request.native_batch_enabled && production_native_batch_frame_locked(request)) {
 		auto *tail = production_native_batch_cell_locked(request, request.native_batch_tail);
-		if (!tail || !tail->live || tail->control != request.control.serial || tail->has_segment) { return ERR_INVALID_DATA; }
-		tail->segment = request.segment; tail->has_segment = true;
+		if (!tail || !tail->live || tail->control != request.control.serial || tail->has_segment) {
+			return ERR_INVALID_DATA;
+		}
+		tail->segment = request.segment;
+		tail->has_segment = true;
 	}
 	out = request.segment;
 	return OK;
@@ -2171,8 +2188,12 @@ Error Registry::production_close_segment_locked(ProductionRequest &request, GDEx
 // immutable-segment comparison. A numeric public RequestRef never reaches it.
 Error Registry::production_ack_segment_locked(ProductionRequest &request, uint64_t segment, uint64_t revision) {
 	if (request.native_batch_enabled) {
-		if (!segment || request.capture_inflight || request.effects_pending || request.source_device_lost || request.control.state != ProductionControlState::OWNER_CONSUMED) { return ERR_BUSY; }
-		if (segment == request.acknowledged_segment && revision == request.native_batch_last_ack_revision) { return OK; }
+		if (!segment || request.capture_inflight || request.effects_pending || request.source_device_lost || request.control.state != ProductionControlState::OWNER_CONSUMED) {
+			return ERR_BUSY;
+		}
+		if (segment == request.acknowledged_segment && revision == request.native_batch_last_ack_revision) {
+			return OK;
+		}
 		const auto &control = request.control;
 		// Slot Cancel executes on the original FIFO outside a camera batch.
 		// Its consumed control is the source of any new physical cutoff.
@@ -2182,15 +2203,24 @@ Error Registry::production_ack_segment_locked(ProductionRequest &request, uint64
 				control.output.segment.segment_revision == revision && request.segment.segment == segment &&
 				request.segment.segment_revision == revision;
 		if (cancel_segment) {
-			if (request.native_batch_pending_ack || request.native_prepared_unread) { return ERR_INVALID_DATA; }
+			if (request.native_batch_pending_ack || request.native_prepared_unread) {
+				return ERR_INVALID_DATA;
+			}
 		} else {
 			const auto *cell = production_native_batch_cell_locked(request, request.native_batch_pending_ack);
 			if (!cell || !cell->live || !cell->read || !cell->has_segment || cell->control != request.native_batch_control ||
-					cell->segment.segment != segment || cell->segment.segment_revision != revision) { return ERR_DOES_NOT_EXIST; }
+					cell->segment.segment != segment || cell->segment.segment_revision != revision) {
+				return ERR_DOES_NOT_EXIST;
+			}
 		}
-		if (segment != request.acknowledged_segment + 1 || request.revision == UINT64_MAX) { return ERR_INVALID_DATA; }
-		request.acknowledged_segment = segment; request.native_batch_last_ack_revision = revision;
-		request.native_batch_pending_ack = 0; ++request.revision; return OK;
+		if (segment != request.acknowledged_segment + 1 || request.revision == UINT64_MAX) {
+			return ERR_INVALID_DATA;
+		}
+		request.acknowledged_segment = segment;
+		request.native_batch_last_ack_revision = revision;
+		request.native_batch_pending_ack = 0;
+		++request.revision;
+		return OK;
 	}
 
 	if (!segment || segment != request.segment.segment || revision != request.segment.segment_revision) {

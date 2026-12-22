@@ -29,13 +29,15 @@
 /**************************************************************************/
 
 #include "render_forward_mobile.h"
-#include <cstdio>
-#include <cstdlib>
 
 #include "core/config/project_settings.h"
 #include "core/extension/gdextension_scene_late_depth.h"
+
+#include <cstdio>
+#include <cstdlib>
 #ifdef TESTS_ENABLED
 #include "core/os/os.h"
+
 #include <cstdio>
 #endif
 #include "servers/rendering/render_capture_test_hooks.h"
@@ -632,10 +634,14 @@ bool RenderForwardMobile::_render_buffers_can_be_storage() {
 RID RenderForwardMobile::_setup_render_pass_uniform_set(RenderListType p_render_list, const RenderDataRD *p_render_data, bool p_is_multiview, RID p_radiance_texture, const RendererRD::MaterialStorage::Samplers &p_samplers, bool p_use_directional_shadow_atlas, uint32_t p_pass_offset, Error *p_error, Vector<RD::Uniform> *p_native_sources) {
 	if (p_native_sources) {
 #ifdef MODULE_TEXTURE_STREAMING_ENABLED
-		if (p_error) { *p_error = ERR_UNAVAILABLE; }
+		if (p_error) {
+			*p_error = ERR_UNAVAILABLE;
+		}
 		return RID();
 #endif
-		if (!p_error) { return RID(); }
+		if (!p_error) {
+			return RID();
+		}
 		if (!RD::get_singleton() || !RD::get_singleton()->native_immutable_is_render_thread()) {
 			*p_error = ERR_UNAUTHORIZED;
 			return RID();
@@ -697,7 +703,10 @@ RID RenderForwardMobile::_setup_render_pass_uniform_set(RenderListType p_render_
 		u.binding = 1;
 		u.uniform_type = RD::UNIFORM_TYPE_STORAGE_BUFFER_DYNAMIC;
 		if (scene_state.instance_buffer[p_render_list].get_size(0u) == 0u) {
-			if (p_native_sources) { *p_error = ERR_BUSY; return RID(); }
+			if (p_native_sources) {
+				*p_error = ERR_BUSY;
+				return RID();
+			}
 			// Any buffer will do since it's not used, so just create one.
 			// We can't use scene_shader.default_vec4_xform_buffer because it's not dynamic.
 			scene_state.instance_buffer[p_render_list].set_storage_size(0u, INSTANCE_DATA_BUFFER_MIN_SIZE * sizeof(SceneState::InstanceData));
@@ -940,8 +949,13 @@ RID RenderForwardMobile::_setup_render_pass_uniform_set(RenderListType p_render_
 
 	if (p_native_sources) {
 		Vector<RD::Uniform> sources;
-		if (sources.resize(uniforms.size()) != OK) { *p_error = ERR_OUT_OF_MEMORY; return RID(); }
-		for (uint32_t i = 0; i < uniforms.size(); i++) { sources.write[i] = uniforms[i]; }
+		if (sources.resize(uniforms.size()) != OK) {
+			*p_error = ERR_OUT_OF_MEMORY;
+			return RID();
+		}
+		for (uint32_t i = 0; i < uniforms.size(); i++) {
+			sources.write[i] = uniforms[i];
+		}
 		*p_native_sources = std::move(sources);
 		return RID(); // Source collection has no UniformSet identity.
 	}
@@ -3243,10 +3257,14 @@ void RenderForwardMobile::base_uniforms_changed() {
 void RenderForwardMobile::_update_render_base_uniform_set(Error *p_error, Vector<RD::Uniform> *p_native_sources) {
 	if (p_native_sources) {
 #ifdef MODULE_TEXTURE_STREAMING_ENABLED
-		if (p_error) { *p_error = ERR_UNAVAILABLE; }
+		if (p_error) {
+			*p_error = ERR_UNAVAILABLE;
+		}
 		return;
 #endif
-		if (!p_error) { return; }
+		if (!p_error) {
+			return;
+		}
 		if (!RD::get_singleton() || !RD::get_singleton()->native_immutable_is_render_thread()) {
 			*p_error = ERR_UNAUTHORIZED;
 			return;
@@ -3266,7 +3284,9 @@ void RenderForwardMobile::_update_render_base_uniform_set(Error *p_error, Vector
 			RD::get_singleton()->free_rid(render_base_uniform_set);
 		}
 
-		if (!p_native_sources) { lightmap_texture_array_version = light_storage->lightmap_array_get_version(); }
+		if (!p_native_sources) {
+			lightmap_texture_array_version = light_storage->lightmap_array_get_version();
+		}
 
 		auto *texture_storage = RendererRD::TextureStorage::get_singleton();
 		// The fixed qualification scene has no lights, probes, lightmaps, decals,
@@ -3489,8 +3509,13 @@ void RenderForwardMobile::_update_render_base_uniform_set(Error *p_error, Vector
 
 		if (p_native_sources) {
 			Vector<RD::Uniform> sources;
-			if (sources.resize(uniforms.size()) != OK) { *p_error = ERR_OUT_OF_MEMORY; return; }
-			for (uint32_t i = 0; i < uniforms.size(); i++) { sources.write[i] = uniforms[i]; }
+			if (sources.resize(uniforms.size()) != OK) {
+				*p_error = ERR_OUT_OF_MEMORY;
+				return;
+			}
+			for (uint32_t i = 0; i < uniforms.size(); i++) {
+				sources.write[i] = uniforms[i];
+			}
 			*p_native_sources = std::move(sources);
 			return;
 		}
@@ -4540,11 +4565,7 @@ void RenderForwardMobile::_render_list_template(RenderingDevice::DrawListID p_dr
 			using ExternalDrawPreparation = RendererRD::ParticlesStorage::ExternalDrawPreparation;
 			const bool is_color_or_motion_pass = (p_pass_mode == PASS_MODE_COLOR || p_pass_mode == PASS_MODE_COLOR_TRANSPARENT || p_pass_mode == PASS_MODE_MOTION_VECTORS);
 			const ExternalDrawPreparation draw_preparation = (prepared_only || !is_color_or_motion_pass) ? ExternalDrawPreparation::PREPARED_ONLY : ExternalDrawPreparation::PREPARE_FOR_DRAW;
-			const Error external_error = particles_storage->particles_external_draw(surf->external_surface, external_render_data, draw_list, external_request,
-					+[](void *renderer, const RendererRD::ExternalSurfaceSelection &surface, const RendererRD::ExternalPacketViewLease &view, const RendererRD::ExternalPacketPipelineRequest &request, const RendererRD::ExternalPipelinePreparation *&out) {
-						return static_cast<RenderForwardMobile *>(renderer)->external_pipeline_prepare_for_view(surface, view, request, out);
-					}, this,
-					+[](void *context, const RendererRD::ExternalPacketBinding &binding, const void *&out_push, uint32_t &out_bytes) {
+			const Error external_error = particles_storage->particles_external_draw(surf->external_surface, external_render_data, draw_list, external_request, +[](void *renderer, const RendererRD::ExternalSurfaceSelection &surface, const RendererRD::ExternalPacketViewLease &view, const RendererRD::ExternalPacketPipelineRequest &request, const RendererRD::ExternalPipelinePreparation *&out) { return static_cast<RenderForwardMobile *>(renderer)->external_pipeline_prepare_for_view(surface, view, request, out); }, this, +[](void *context, const RendererRD::ExternalPacketBinding &binding, const void *&out_push, uint32_t &out_bytes) {
 						auto &selected_push = *static_cast<ExternalPushContext *>(context);
 						out_push = selected_push.push;
 						if (binding.uses_ubershader()) {
@@ -4555,8 +4576,7 @@ void RenderForwardMobile::_render_list_template(RenderingDevice::DrawListID p_dr
 						} else {
 							out_bytes = sizeof(SceneState::PushConstant) - sizeof(SceneState::PushConstantUbershader);
 						}
-						return OK;
-					}, &push_context, draw_preparation);
+						return OK; }, &push_context, draw_preparation);
 			// ERR_UNAVAILABLE returns before touching RD draw_list bindings, so preserve ordinary
 			// cached state across skipped external draws. Only invalidate when an external draw
 			// (or partial checked bind) actually mutated draw_list state.
@@ -4721,8 +4741,6 @@ void RenderForwardMobile::_render_list_template(RenderingDevice::DrawListID p_dr
 			}
 
 			if (!p_height_sink) {
-
-
 				RD::get_singleton()->draw_list_set_push_constant(draw_list, &push_constant, push_constant_size);
 			}
 
@@ -6180,37 +6198,41 @@ Error RenderForwardMobile::external_pipeline_prepare_for_view(const RendererRD::
 
 Error RenderForwardMobile::build_native_material_fixed_pass_data(Vector<uint8_t> &r_instance, Vector<uint8_t> &r_implementation, Vector<uint8_t> &r_cluster, Vector<uint8_t> &r_push) {
 #ifdef REAL_T_IS_DOUBLE
- return ERR_UNAVAILABLE;
+	return ERR_UNAVAILABLE;
 #else
- SceneState::InstanceData instance{};
- const Transform3D identity;
- RendererRD::MaterialStorage::store_transform(identity, instance.transform);
- RendererRD::MaterialStorage::store_transform(identity, instance.prev_transform);
- instance.layer_mask = 1;
- instance.set_compressed_aabb(AABB(Vector3(-0.5, -0.5, 0), Vector3(1, 1, 0)));
- instance.set_uv_scale(Vector4());
- auto bytes = [](const void *data, uint32_t size) {
-  Vector<uint8_t> result;
-  if (result.resize(size) != OK) { return result; }
-  memcpy(result.ptrw(), data, size);
-  return result;
- };
- Vector<uint8_t> implementation_bytes, cluster_bytes;
- // Pipeline specialization light counts must be NONE. Light code only
- // checks sentinel after the first light. Decals/probes stop at i=0.
- for (int i = 0; i < 2; ++i) {
-  instance.omni_lights[i] = instance.spot_lights[i] = instance.area_lights[i] = UINT32_MAX;
-  instance.decals[i] = instance.reflection_probes[i] = UINT32_MAX;
- }
- const uint32_t push[4] = {};
- Vector<uint8_t> instance_bytes = bytes(&instance, sizeof(instance));
- Vector<uint8_t> push_bytes = bytes(push, sizeof(push));
- if (instance_bytes.size() != sizeof(instance) || push_bytes.size() != sizeof(push)) { return ERR_OUT_OF_MEMORY; }
- r_instance = instance_bytes;
- r_implementation = implementation_bytes;
- r_cluster = cluster_bytes;
- r_push = push_bytes;
- return OK;
+	SceneState::InstanceData instance{};
+	const Transform3D identity;
+	RendererRD::MaterialStorage::store_transform(identity, instance.transform);
+	RendererRD::MaterialStorage::store_transform(identity, instance.prev_transform);
+	instance.layer_mask = 1;
+	instance.set_compressed_aabb(AABB(Vector3(-0.5, -0.5, 0), Vector3(1, 1, 0)));
+	instance.set_uv_scale(Vector4());
+	auto bytes = [](const void *data, uint32_t size) {
+		Vector<uint8_t> result;
+		if (result.resize(size) != OK) {
+			return result;
+		}
+		memcpy(result.ptrw(), data, size);
+		return result;
+	};
+	Vector<uint8_t> implementation_bytes, cluster_bytes;
+	// Pipeline specialization light counts must be NONE. Light code only
+	// checks sentinel after the first light. Decals/probes stop at i=0.
+	for (int i = 0; i < 2; ++i) {
+		instance.omni_lights[i] = instance.spot_lights[i] = instance.area_lights[i] = UINT32_MAX;
+		instance.decals[i] = instance.reflection_probes[i] = UINT32_MAX;
+	}
+	const uint32_t push[4] = {};
+	Vector<uint8_t> instance_bytes = bytes(&instance, sizeof(instance));
+	Vector<uint8_t> push_bytes = bytes(push, sizeof(push));
+	if (instance_bytes.size() != sizeof(instance) || push_bytes.size() != sizeof(push)) {
+		return ERR_OUT_OF_MEMORY;
+	}
+	r_instance = instance_bytes;
+	r_implementation = implementation_bytes;
+	r_cluster = cluster_bytes;
+	r_push = push_bytes;
+	return OK;
 #endif
 }
 
@@ -6218,7 +6240,9 @@ Error RenderForwardMobile::_plan_native_material_recipe(RID selected_material, R
 	using namespace RendererRD;
 	auto *storage = MaterialStorage::get_singleton();
 	auto *meshes = MeshStorage::get_singleton();
-	if (!storage || !meshes || get_singleton() != this) { return ERR_UNCONFIGURED; }
+	if (!storage || !meshes || get_singleton() != this) {
+		return ERR_UNCONFIGURED;
+	}
 	Error error = plan._begin(*storage, *meshes, selected_material, selected_mesh, selected_surface, actual_format, limit, p_allowed_rejections);
 	if (error != OK) {
 		return error;
@@ -6226,15 +6250,23 @@ Error RenderForwardMobile::_plan_native_material_recipe(RID selected_material, R
 	auto fail = [&](Error error) { const Error returned = plan.release(); return returned == OK ? error : returned; };
 	MaterialStorage::MaterialData *original = nullptr;
 	error = plan._material_data(original);
-	if (error != OK) { return fail(error); }
-	if (!original || original->get_native_recipe_backend() != 1) { return fail(ERR_UNAVAILABLE); }
+	if (error != OK) {
+		return fail(error);
+	}
+	if (!original || original->get_native_recipe_backend() != 1) {
+		return fail(ERR_UNAVAILABLE);
+	}
 	auto *material = static_cast<SceneShaderForwardMobile::MaterialData *>(original);
-	if (!material->shader_data || material->shader_data->depth_test == SceneShaderForwardMobile::ShaderData::DEPTH_TEST_ENABLED_INVERTED) { return fail(ERR_UNAVAILABLE); }
+	if (!material->shader_data || material->shader_data->depth_test == SceneShaderForwardMobile::ShaderData::DEPTH_TEST_ENABLED_INVERTED) {
+		return fail(ERR_UNAVAILABLE);
+	}
 	const bool alpha_pass = material->shader_data->uses_alpha_pass();
 	const uint32_t alpha_pass_gate_bits = uint32_t(MaterialStorage::ShaderData::MATERIAL_RECIPE_ALPHA) |
 			uint32_t(MaterialStorage::ShaderData::MATERIAL_RECIPE_DEPTH_MODE) |
 			uint32_t(MaterialStorage::ShaderData::MATERIAL_RECIPE_FRAMEBUFFER_READ);
-	if (alpha_pass && (p_allowed_rejections & alpha_pass_gate_bits) != alpha_pass_gate_bits) { return fail(ERR_UNAVAILABLE); }
+	if (alpha_pass && (p_allowed_rejections & alpha_pass_gate_bits) != alpha_pass_gate_bits) {
+		return fail(ERR_UNAVAILABLE);
+	}
 	ExternalPacketPipelineRequest request;
 	request.backend = ExternalPacketPipelineRequest::Backend::MOBILE;
 	request.pass = alpha_pass ? ExternalPacketPass::TRANSPARENT : ExternalPacketPass::OPAQUE;
@@ -6255,8 +6287,12 @@ Error RenderForwardMobile::_plan_native_material_recipe(RID selected_material, R
 	memcpy(&request.specialization[2], &specialization.packed_2, sizeof(request.specialization[2]));
 	SceneShaderForwardMobile::ShaderData::NativePipelineValuePlan pipeline;
 	error = material->shader_data->get_external_pipeline_value_plan(request, plan.surface.get_primitive(), true, false, plan.material.get_plan().material.snapshot.shader, plan.surface, pipeline, true);
-	if (error != OK) { return fail(error); }
-	if (pipeline.input_mask != plan.material.get_input_mask() || pipeline.native_shader != plan.material.get_plan().material.snapshot.shader) { return fail(ERR_INVALID_DATA); }
+	if (error != OK) {
+		return fail(error);
+	}
+	if (pipeline.input_mask != plan.material.get_input_mask() || pipeline.native_shader != plan.material.get_plan().material.snapshot.shader) {
+		return fail(ERR_INVALID_DATA);
+	}
 	plan.primitive = pipeline.state.primitive;
 	plan.raster = pipeline.state.raster;
 	plan.multisample = pipeline.state.multisample;
@@ -6265,20 +6301,28 @@ Error RenderForwardMobile::_plan_native_material_recipe(RID selected_material, R
 	plan.specialization = pipeline.state.specialization;
 	Vector<RD::Uniform> base, pass;
 	_update_render_base_uniform_set(&error, &base);
-	if (error != OK) { return fail(error); }
+	if (error != OK) {
+		return fail(error);
+	}
 	const auto &samplers = storage->samplers_rd_get_default();
 	_setup_render_pass_uniform_set(alpha_pass ? RENDER_LIST_ALPHA : RENDER_LIST_OPAQUE, nullptr, false, RID(), samplers, false, 0u, &error, &pass);
-	if (error != OK) { return fail(error); }
+	if (error != OK) {
+		return fail(error);
+	}
 	NativeMaterialRecipeRoster::FixedData fixed;
 	error = RenderSceneDataRD::build_native_material_fixed_scene_data(fixed.scene, 32u, p_allowed_rejections ? 16u : 32u);
-	if (error == OK) { error = build_native_material_fixed_pass_data(fixed.instance, fixed.implementation, fixed.cluster, fixed.push); }
+	if (error == OK) {
+		error = build_native_material_fixed_pass_data(fixed.instance, fixed.implementation, fixed.cluster, fixed.push);
+	}
 	if (error == OK && fixed.instance.size() == sizeof(SceneState::InstanceData)) {
 		auto *inst_data = reinterpret_cast<SceneState::InstanceData *>(fixed.instance.ptrw());
 		const bool compressed = (plan.surface.get_format() & RSE::ARRAY_FLAG_COMPRESS_ATTRIBUTES) != 0;
 		inst_data->set_compressed_aabb(compressed ? plan.surface.get_aabb() : AABB(Vector3(0.0, 0.0, 0.0), Vector3(1.0, 1.0, 1.0)));
 		inst_data->set_uv_scale(compressed ? plan.surface.get_uv_scale() : Vector4(0.0, 0.0, 0.0, 0.0));
 	}
-	if (error != OK) { return fail(error); }
+	if (error != OK) {
+		return fail(error);
+	}
 	// Exact finite Instance192 current/reset CPU input. No GPU or mesh-byte
 	// qualification is inferred from these bytes or the retained candidate.
 	float instance[48] = {};
@@ -6288,10 +6332,14 @@ Error RenderForwardMobile::_plan_native_material_recipe(RID selected_material, R
 	instance[24] = instance[29] = instance[34] = 1.0f;
 	instance[35] = 2.0f;
 	instance[36] = instance[37] = instance[38] = instance[39] = 1.0f;
-	if (fixed.current.resize(sizeof(instance)) != OK) { return fail(ERR_OUT_OF_MEMORY); }
+	if (fixed.current.resize(sizeof(instance)) != OK) {
+		return fail(ERR_OUT_OF_MEMORY);
+	}
 	memcpy(fixed.current.ptrw(), instance, sizeof(instance));
 	fixed.previous = fixed.current;
-	if (fixed.aux.resize_initialized(32) != OK) { return fail(ERR_OUT_OF_MEMORY); }
+	if (fixed.aux.resize_initialized(32) != OK) {
+		return fail(ERR_OUT_OF_MEMORY);
+	}
 	error = plan._finish(NativeMaterialRecipeRoster::Backend::MOBILE, pipeline.geometry, base, pass, fixed, limit);
 	return error == OK ? OK : fail(error);
 }
@@ -6828,8 +6876,8 @@ Error RenderForwardMobile::kick_external_particle_render_pipeline_shaders(RID p_
 		if (!transparent) {
 			const SceneShaderForwardMobile::ShaderVersion alt_opaque_version =
 					(color_version == SceneShaderForwardMobile::SHADER_VERSION_COLOR_FOG_MASK)
-							? SceneShaderForwardMobile::SHADER_VERSION_COLOR_PASS
-							: SceneShaderForwardMobile::SHADER_VERSION_COLOR_FOG_MASK;
+					? SceneShaderForwardMobile::SHADER_VERSION_COLOR_PASS
+					: SceneShaderForwardMobile::SHADER_VERSION_COLOR_FOG_MASK;
 			kick_version(alt_opaque_version);
 		}
 		if (transparent && color_version != SceneShaderForwardMobile::SHADER_VERSION_COLOR_PASS) {

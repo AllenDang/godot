@@ -33,6 +33,7 @@
 #include "core/io/marshalls.h"
 #ifdef TESTS_ENABLED
 #include "core/os/os.h"
+
 #include <cstdio>
 #endif
 #include "servers/rendering/render_capture_test_hooks.h"
@@ -712,11 +713,13 @@ Error MeshStorage::_mesh_add_external_surface(RID p_mesh, const ExternalSurfaceD
 		ERR_FAIL_COND_V(p_surface.previous_allocation_generation || p_surface.previous_vertex_buffer_size, ERR_INVALID_PARAMETER);
 	} else {
 		ERR_FAIL_COND_V(!p_surface.previous_allocation_generation || p_surface.current_allocation_generation == p_surface.previous_allocation_generation ||
-				p_surface.previous_vertex_buffer_size < vertex_bytes, ERR_INVALID_PARAMETER);
+						p_surface.previous_vertex_buffer_size < vertex_bytes,
+				ERR_INVALID_PARAMETER);
 	}
 	ERR_FAIL_COND_V(p_surface.vertex_buffer_size < vertex_bytes || p_surface.index_buffer_size < uint64_t(p_surface.index_count) * sizeof(uint32_t), ERR_INVALID_PARAMETER);
 	ERR_FAIL_COND_V(!RD::get_singleton()->_validate_external_indexed_surface_buffers(p_surface.current_vertex_buffer, p_surface.previous_vertex_buffer,
-			p_surface.index_buffer, p_surface.index_array, p_surface.vertex_count, p_surface.index_count, p_no_motion), ERR_INVALID_PARAMETER);
+							p_surface.index_buffer, p_surface.index_array, p_surface.vertex_count, p_surface.index_count, p_no_motion),
+			ERR_INVALID_PARAMETER);
 
 	Mesh::Surface *surface = memnew(Mesh::Surface);
 	surface->external = true;
@@ -1136,10 +1139,7 @@ Error MeshStorage::_native_hold_prospective_geometry(const NativeSurfaceHold &so
 			return ERR_INVALID_DATA;
 		}
 	}
-	if (source.surface->external && (source.surface->previous_vertex_buffer.is_valid() ||
-			source.surface->previous_allocation_generation || !source.current_generation ||
-			source.current_generation != source.surface->current_allocation_generation ||
-			source.index_array.is_null() || source.index_array != source.surface->index_array)) {
+	if (source.surface->external && (source.surface->previous_vertex_buffer.is_valid() || source.surface->previous_allocation_generation || !source.current_generation || source.current_generation != source.surface->current_allocation_generation || source.index_array.is_null() || source.index_array != source.surface->index_array)) {
 		return ERR_UNAVAILABLE;
 	}
 	NativeProspectiveGeometryPlan plan;

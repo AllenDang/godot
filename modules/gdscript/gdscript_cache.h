@@ -83,7 +83,7 @@ class TestGDScriptCacheAccessor;
 #ifdef TESTS_ENABLED
 class ActiveReloadCacheTestAccessor;
 #endif
-}
+} //namespace GDScriptTests
 
 class GDScriptCache {
 	// String key is full path.

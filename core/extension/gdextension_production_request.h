@@ -37,8 +37,8 @@
 #include "core/extension/gdextension_scene_phase.h"
 #include "core/templates/hash_set.h"
 #include "servers/rendering/native_disposal_witness.h"
-#include "servers/rendering/renderer_viewport.h"
 #include "servers/rendering/renderer_rd/storage_rd/external_output_packet.h"
+#include "servers/rendering/renderer_viewport.h"
 #include "servers/rendering/rendering_device.h"
 
 #include <atomic>
@@ -118,31 +118,57 @@ constexpr GDExtensionDeviceExitAbi production_dto_abi<GDExtensionProductionRecor
 	return { 2, sizeof(GDExtensionProductionRecordReportV2), 0 };
 }
 template <>
-constexpr GDExtensionDeviceExitAbi production_dto_abi<GDExtensionProductionOutputPredecessorV2>() { return { 2, sizeof(GDExtensionProductionOutputPredecessorV2), 0 }; }
+constexpr GDExtensionDeviceExitAbi production_dto_abi<GDExtensionProductionOutputPredecessorV2>() {
+	return { 2, sizeof(GDExtensionProductionOutputPredecessorV2), 0 };
+}
 template <>
-constexpr GDExtensionDeviceExitAbi production_dto_abi<GDExtensionProductionOutputPrepareV2>() { return { 2, sizeof(GDExtensionProductionOutputPrepareV2), 0 }; }
+constexpr GDExtensionDeviceExitAbi production_dto_abi<GDExtensionProductionOutputPrepareV2>() {
+	return { 2, sizeof(GDExtensionProductionOutputPrepareV2), 0 };
+}
 template <>
-constexpr GDExtensionDeviceExitAbi production_dto_abi<GDExtensionProductionOutputPrepareV3>() { return { 3, sizeof(GDExtensionProductionOutputPrepareV3), 0 }; }
+constexpr GDExtensionDeviceExitAbi production_dto_abi<GDExtensionProductionOutputPrepareV3>() {
+	return { 3, sizeof(GDExtensionProductionOutputPrepareV3), 0 };
+}
 template <>
-constexpr GDExtensionDeviceExitAbi production_dto_abi<GDExtensionOutputAcquireResultV2>() { return { 2, sizeof(GDExtensionOutputAcquireResultV2), 0 }; }
+constexpr GDExtensionDeviceExitAbi production_dto_abi<GDExtensionOutputAcquireResultV2>() {
+	return { 2, sizeof(GDExtensionOutputAcquireResultV2), 0 };
+}
 template <>
-constexpr GDExtensionDeviceExitAbi production_dto_abi<GDExtensionProductionOutputPlanV2>() { return { 2, sizeof(GDExtensionProductionOutputPlanV2), 0 }; }
+constexpr GDExtensionDeviceExitAbi production_dto_abi<GDExtensionProductionOutputPlanV2>() {
+	return { 2, sizeof(GDExtensionProductionOutputPlanV2), 0 };
+}
 template <>
-constexpr GDExtensionDeviceExitAbi production_dto_abi<GDExtensionOutputConsumedSelectorV2>() { return { 2, sizeof(GDExtensionOutputConsumedSelectorV2), 0 }; }
+constexpr GDExtensionDeviceExitAbi production_dto_abi<GDExtensionOutputConsumedSelectorV2>() {
+	return { 2, sizeof(GDExtensionOutputConsumedSelectorV2), 0 };
+}
 template <>
-constexpr GDExtensionDeviceExitAbi production_dto_abi<GDExtensionOutputConsumedProofRefV2>() { return { 2, sizeof(GDExtensionOutputConsumedProofRefV2), 0 }; }
+constexpr GDExtensionDeviceExitAbi production_dto_abi<GDExtensionOutputConsumedProofRefV2>() {
+	return { 2, sizeof(GDExtensionOutputConsumedProofRefV2), 0 };
+}
 template <>
-constexpr GDExtensionDeviceExitAbi production_dto_abi<GDExtensionOutputConsumedProofV2>() { return { 2, sizeof(GDExtensionOutputConsumedProofV2), 0 }; }
+constexpr GDExtensionDeviceExitAbi production_dto_abi<GDExtensionOutputConsumedProofV2>() {
+	return { 2, sizeof(GDExtensionOutputConsumedProofV2), 0 };
+}
 template <>
-constexpr GDExtensionDeviceExitAbi production_dto_abi<GDExtensionOutputConsumedBorrowResultV2>() { return { 2, sizeof(GDExtensionOutputConsumedBorrowResultV2), 0 }; }
+constexpr GDExtensionDeviceExitAbi production_dto_abi<GDExtensionOutputConsumedBorrowResultV2>() {
+	return { 2, sizeof(GDExtensionOutputConsumedBorrowResultV2), 0 };
+}
 template <>
-constexpr GDExtensionDeviceExitAbi production_dto_abi<GDExtensionProductionPreparedResultRefV2>() { return { 2, sizeof(GDExtensionProductionPreparedResultRefV2), 0 }; }
+constexpr GDExtensionDeviceExitAbi production_dto_abi<GDExtensionProductionPreparedResultRefV2>() {
+	return { 2, sizeof(GDExtensionProductionPreparedResultRefV2), 0 };
+}
 template <>
-constexpr GDExtensionDeviceExitAbi production_dto_abi<GDExtensionProductionPreparedActionResultV2>() { return { 2, sizeof(GDExtensionProductionPreparedActionResultV2), 0 }; }
+constexpr GDExtensionDeviceExitAbi production_dto_abi<GDExtensionProductionPreparedActionResultV2>() {
+	return { 2, sizeof(GDExtensionProductionPreparedActionResultV2), 0 };
+}
 template <>
-constexpr GDExtensionDeviceExitAbi production_dto_abi<GDExtensionProductionOutputHistoryStaticV2>() { return { 2, sizeof(GDExtensionProductionOutputHistoryStaticV2), 0 }; }
+constexpr GDExtensionDeviceExitAbi production_dto_abi<GDExtensionProductionOutputHistoryStaticV2>() {
+	return { 2, sizeof(GDExtensionProductionOutputHistoryStaticV2), 0 };
+}
 template <>
-constexpr GDExtensionDeviceExitAbi production_dto_abi<GDExtensionProductionOutputHistoryStateV2>() { return { 2, sizeof(GDExtensionProductionOutputHistoryStateV2), 0 }; }
+constexpr GDExtensionDeviceExitAbi production_dto_abi<GDExtensionProductionOutputHistoryStateV2>() {
+	return { 2, sizeof(GDExtensionProductionOutputHistoryStateV2), 0 };
+}
 template <class T>
 bool production_dto_valid(const T &value) {
 	const auto expected = production_dto_abi<T>();
@@ -475,17 +501,7 @@ class ProductionResourceSlot {
 				!material_pipeline_reservation.is_valid() && !material_pipeline_shader_hold.is_active() &&
 				!creating && !creating_set_counted && !retiring &&
 				metadata_consumer == nullptr && metadata_data == nullptr;
-		if (likely(hot_clean && (p_clean_cold_request ||
-					(output_action_ordinal == UINT64_MAX && output_group_serial == 0 && output_root_serial == 0 &&
-							output_member_ordinal == UINT32_MAX && output_member_use_index == UINT32_MAX &&
-							!output_predecessor_no_records &&
-							output_predecessor_use == UINT32_MAX && output_predecessor_action == UINT64_MAX &&
-							output_guard_anchor == UINT32_MAX && output_guard_consumer == UINT64_MAX && output_guard_finalizer == UINT64_MAX &&
-							transfer_worker == UINT32_MAX && transfer_operation == 0 && transfer_action_ordinal == 0 &&
-							metadata_root_serial == 0 && !metadata_created && !metadata_returned && metadata_kind == 0 && !metadata_generation_bound &&
-							metadata_consumed_control_serial == 0 && metadata_consumed_particles == 0 && metadata_consumed_generation == 0 &&
-							owned_backing.abi.struct_size == 0 && create_origin.abi.struct_size == 0 &&
-							retire_origin.abi.struct_size == 0 && retire_report.abi.struct_size == 0)))) {
+		if (likely(hot_clean && (p_clean_cold_request || (output_action_ordinal == UINT64_MAX && output_group_serial == 0 && output_root_serial == 0 && output_member_ordinal == UINT32_MAX && output_member_use_index == UINT32_MAX && !output_predecessor_no_records && output_predecessor_use == UINT32_MAX && output_predecessor_action == UINT64_MAX && output_guard_anchor == UINT32_MAX && output_guard_consumer == UINT64_MAX && output_guard_finalizer == UINT64_MAX && transfer_worker == UINT32_MAX && transfer_operation == 0 && transfer_action_ordinal == 0 && metadata_root_serial == 0 && !metadata_created && !metadata_returned && metadata_kind == 0 && !metadata_generation_bound && metadata_consumed_control_serial == 0 && metadata_consumed_particles == 0 && metadata_consumed_generation == 0 && owned_backing.abi.struct_size == 0 && create_origin.abi.struct_size == 0 && retire_origin.abi.struct_size == 0 && retire_report.abi.struct_size == 0)))) {
 			request = nullptr;
 			request_serial = 0;
 			declaration = {};
@@ -681,30 +697,7 @@ class ProductionActionCell {
 				!preinput_host_prepared && !preinput_host_returned &&
 				!output_plan_prepared && !output_source_prepared && output_root == 0 &&
 				!material_qualification_constructed && material_qualification == nullptr;
-		if (likely(hot_clean && (p_clean_cold_request ||
-					(!native_batch.live && !native_batch.read && !native_batch.has_segment &&
-							native_batch.next == 0 && native_batch.control == 0 &&
-							!native_prepared_result_valid && !native_prepared_record_consumed && !native_prepared_result_read &&
-							!consumed_proof_returned && !consumed_proof_requested &&
-							!preinput_camera_returned &&
-							!camera_ready_viewport.is_valid() &&
-							!host_view_camera.is_valid() && !host_view_prepared && !host_view_received &&
-							!output_scene_prepared &&
-							!scene_cull_prepared && !scene_cull_attempted &&
-							!output_roles_pending_v3 &&
-							output_acquire_action_ordinal == UINT64_MAX &&
-							!output_guard_entered && !output_guard_complete &&
-							!staged_predecessor_intent && staged_history_guard == UINT32_MAX &&
-							output_guard_upload_bytes == 0 && output_guard_dispatch_cursor == 0 &&
-							output_guard_graph_begin == 0 && output_guard_record_serial == 0 &&
-							output_source == nullptr && output_source_use == UINT32_MAX &&
-							output_first_source_use == UINT32_MAX && output_source_use_count == 0 &&
-							output_source_generation == 0 && !output_particles.is_valid() &&
-							output_generation == 0 && output_lease == 0 &&
-							output_slot == UINT32_MAX &&
-							output_read_capacity == 0 && output_read_graph_capacity == 0 && output_read_cursor == 0 &&
-							output_preparation_borrower_headroom == 0 &&
-							camera_payload_kind == 0 && !output_camera_pending)))) {
+		if (likely(hot_clean && (p_clean_cold_request || (!native_batch.live && !native_batch.read && !native_batch.has_segment && native_batch.next == 0 && native_batch.control == 0 && !native_prepared_result_valid && !native_prepared_record_consumed && !native_prepared_result_read && !consumed_proof_returned && !consumed_proof_requested && !preinput_camera_returned && !camera_ready_viewport.is_valid() && !host_view_camera.is_valid() && !host_view_prepared && !host_view_received && !output_scene_prepared && !scene_cull_prepared && !scene_cull_attempted && !output_roles_pending_v3 && output_acquire_action_ordinal == UINT64_MAX && !output_guard_entered && !output_guard_complete && !staged_predecessor_intent && staged_history_guard == UINT32_MAX && output_guard_upload_bytes == 0 && output_guard_dispatch_cursor == 0 && output_guard_graph_begin == 0 && output_guard_record_serial == 0 && output_source == nullptr && output_source_use == UINT32_MAX && output_first_source_use == UINT32_MAX && output_source_use_count == 0 && output_source_generation == 0 && !output_particles.is_valid() && output_generation == 0 && output_lease == 0 && output_slot == UINT32_MAX && output_read_capacity == 0 && output_read_graph_capacity == 0 && output_read_cursor == 0 && output_preparation_borrower_headroom == 0 && camera_payload_kind == 0 && !output_camera_pending)))) {
 			const uint32_t kind = declaration.action_kind;
 			request = nullptr;
 			declaration = {};
@@ -843,6 +836,7 @@ class ProductionGraphCell {
 #endif
 public:
 	static constexpr uint32_t MAX_OUTPUT_READ_TRANSFERS = 32;
+
 private:
 	ProductionGraphCell() = default;
 	ProductionRequest *request = nullptr;
@@ -2045,10 +2039,7 @@ class ProductionAttachment {
 		}
 		const uint64_t prev_frame = p_entry->last_used_frame;
 		p_entry->last_used_frame = persistent_set_frame;
-		if (likely(p_entry->in_lru && (persistent_set_lru_head == p_entry ||
-					(persistent_set_frame > 0u && persistent_set_frame >= prev_frame &&
-						(persistent_set_frame - prev_frame) < 8u &&
-						persistent_set_lookup.size() <= PERSISTENT_SET_IDLE_TTL_TRIGGER_LIVE)))) {
+		if (likely(p_entry->in_lru && (persistent_set_lru_head == p_entry || (persistent_set_frame > 0u && persistent_set_frame >= prev_frame && (persistent_set_frame - prev_frame) < 8u && persistent_set_lookup.size() <= PERSISTENT_SET_IDLE_TTL_TRIGGER_LIVE)))) {
 			return;
 		}
 		if (p_entry->in_lru) {

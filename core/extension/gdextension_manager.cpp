@@ -423,7 +423,9 @@ Error GDExtensionManager::cancel_pending_scene_ready_for_start_abort(GDExtension
 }
 
 Error GDExtensionManager::prepare_exit(GDExtensionDeviceExit::CloseRoute p_route) {
-	if (!Thread::is_main_thread()) { return ERR_UNAUTHORIZED; }
+	if (!Thread::is_main_thread()) {
+		return ERR_UNAUTHORIZED;
+	}
 	// Natural shutdown has no further FRAME callbacks. Continue the existing
 	// accepted metadata-return service before each bounded ordinary owner pass.
 	if (p_route == GDExtensionDeviceExit::CloseRoute::SHUTDOWN || p_route == GDExtensionDeviceExit::CloseRoute::TEST_CLEANUP) {
@@ -437,7 +439,9 @@ Error GDExtensionManager::prepare_exit(GDExtensionDeviceExit::CloseRoute p_route
 	}
 	bool pending = false;
 	for (const Ref<GDExtension> &owner : owners) {
-		if (owner->loader->get_device_exit_guard_version() != 1 || !owner->is_library_open()) { continue; }
+		if (owner->loader->get_device_exit_guard_version() != 1 || !owner->is_library_open()) {
+			continue;
+		}
 		const Error prepared = owner->prepare_exit(p_route);
 		if (prepared == ERR_BUSY) {
 			pending = true;
@@ -458,7 +462,9 @@ Error GDExtensionManager::prepare_exit(GDExtensionDeviceExit::CloseRoute p_route
 Error GDExtensionManager::preflight_exit(GDExtensionDeviceExit::CloseRoute p_route) {
 	// Prepare every owner before sealing any owner. BUSY leaves normal admission open.
 	const Error prepared = prepare_exit(p_route);
-	if (prepared != OK) { return prepared; }
+	if (prepared != OK) {
+		return prepared;
+	}
 	Vector<Ref<GDExtension>> owners;
 	for (const KeyValue<String, Ref<GDExtension>> &E : gdextension_map) {
 		owners.push_back(E.value);

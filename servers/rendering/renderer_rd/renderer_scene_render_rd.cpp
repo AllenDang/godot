@@ -2308,15 +2308,15 @@ void RendererSceneRenderRD::capture_particle_scene_depth_snapshot(RD *p_rd, cons
 	bool depth_copied = false;
 	if (can_direct_depth_copy) {
 		depth_copied = (p_rd->texture_copy(
-				src_depth_view,
-				dst_gen->depth_texture,
-				Vector3(0.0f, 0.0f, 0.0f),
-				Vector3(0.0f, 0.0f, 0.0f),
-				Vector3(float(snap_w), float(snap_h), 1.0f),
-				0u,
-				0u,
-				0u,
-				0u) == OK);
+								src_depth_view,
+								dst_gen->depth_texture,
+								Vector3(0.0f, 0.0f, 0.0f),
+								Vector3(0.0f, 0.0f, 0.0f),
+								Vector3(float(snap_w), float(snap_h), 1.0f),
+								0u,
+								0u,
+								0u,
+								0u) == OK);
 	}
 	if (!depth_copied) {
 		copy_effects->copy_to_fb_rect(

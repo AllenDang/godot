@@ -30,8 +30,8 @@
 
 #include "core/extension/gdextension.h"
 #include "core/extension/gdextension_qualification_internal.h"
-#include "servers/rendering/renderer_scene_cull.h"
 #include "servers/rendering/renderer_rd/renderer_scene_render_rd.h"
+#include "servers/rendering/renderer_scene_cull.h"
 
 #include <type_traits>
 
@@ -97,28 +97,48 @@ Error Registry::scene_height_stage_target(GDExtensionQualificationBridgeRefV1 re
 	QualificationBridge *bridge = nullptr;
 	RenderingDevice *rd = nullptr;
 	Error error = qualification_bridge_locked(ref, true, false, bridge, rd);
-	if (error != OK) return error;
-	if (bridge->closing || records[bridge->library].quiescing || records[bridge->library].close_started || rd->production_finalization_started.load()) return ERR_UNAVAILABLE;
+	if (error != OK) {
+		return error;
+	}
+	if (bridge->closing || records[bridge->library].quiescing || records[bridge->library].close_started || rd->production_finalization_started.load()) {
+		return ERR_UNAVAILABLE;
+	}
 	uint32_t index = UINT32_MAX;
 	error = qualification_scene_depth_locked(bridge, facet, index);
-	if (error != OK) return error;
+	if (error != OK) {
+		return error;
+	}
 	auto &depth = *bridge->scene_depth[index];
-	if (!depth.create_attempted || depth.native_operation || depth.retiring || depth.native_owner.is_null()) return ERR_BUSY;
-	if (native_capacity < 2) return ERR_INVALID_PARAMETER;
+	if (!depth.create_attempted || depth.native_operation || depth.retiring || depth.native_owner.is_null()) {
+		return ERR_BUSY;
+	}
+	if (native_capacity < 2) {
+		return ERR_INVALID_PARAMETER;
+	}
 	auto *scene = RendererSceneCull::singleton;
 	auto *source = scene ? scene->instance_owner.get_or_null(source_instance) : nullptr;
-	if (!source || source->base_type != RSE::INSTANCE_PARTICLES_COLLISION || !source->base_data || !source->scenario || !source->visible) return ERR_INVALID_PARAMETER;
+	if (!source || source->base_type != RSE::INSTANCE_PARTICLES_COLLISION || !source->base_data || !source->scenario || !source->visible) {
+		return ERR_INVALID_PARAMETER;
+	}
 	auto *storage = RendererRD::ParticlesStorage::get_singleton();
-	if (!storage->particles_collision_is_heightfield(source->base)) return ERR_INVALID_PARAMETER;
+	if (!storage->particles_collision_is_heightfield(source->base)) {
+		return ERR_INVALID_PARAMETER;
+	}
 	const auto *collision = static_cast<const RendererSceneCull::InstanceParticlesCollisionData *>(source->base_data);
 	auto *pci = storage->particles_collision_instance_owner.get_or_null(collision->instance);
-	if (!pci || pci->pending_frame.is_valid()) return ERR_BUSY;
-	if (depth.native_scene_source.is_valid() && depth.native_scene_source != source_instance) return ERR_INVALID_DATA;
+	if (!pci || pci->pending_frame.is_valid()) {
+		return ERR_BUSY;
+	}
+	if (depth.native_scene_source.is_valid() && depth.native_scene_source != source_instance) {
+		return ERR_INVALID_DATA;
+	}
 	if (pci->staged_height_resources.is_valid()) {
 		return pci->staged_height_resources == depth.native_owner &&
-				pci->staged_height_bridge.registry_instance == ref.registry_instance && pci->staged_height_bridge.handle_serial == ref.handle_serial &&
-				pci->staged_height_facet.registry_instance == facet.registry_instance && pci->staged_height_facet.handle_serial == facet.handle_serial &&
-				pci->staged_height_native_capacity == native_capacity && pci->staged_height_transfer_capacity == transfer_capacity ? OK : ERR_BUSY;
+						pci->staged_height_bridge.registry_instance == ref.registry_instance && pci->staged_height_bridge.handle_serial == ref.handle_serial &&
+						pci->staged_height_facet.registry_instance == facet.registry_instance && pci->staged_height_facet.handle_serial == facet.handle_serial &&
+						pci->staged_height_native_capacity == native_capacity && pci->staged_height_transfer_capacity == transfer_capacity
+				? OK
+				: ERR_BUSY;
 	}
 	if (depth.native_frame.is_valid()) {
 		const auto &old = depth.native_frame;
@@ -130,7 +150,9 @@ Error Registry::scene_height_stage_target(GDExtensionQualificationBridgeRefV1 re
 				old->snapshot.width != depth.native_owner->width || old->snapshot.height != depth.native_owner->height || range.is_null() || !range->native_complete ||
 				range->active_readers || range->owner_requested_return || range->observers_returned || range->uncaptured_prefix ||
 				range->append_error != OK || range->mapping_error != OK || range->issue_error != OK || range->retention_error != OK ||
-				range->completion_error != OK || range->return_error != OK) return ERR_BUSY;
+				range->completion_error != OK || range->return_error != OK) {
+			return ERR_BUSY;
+		}
 	} else if (pci->current_frame.is_valid() && pci->current_frame->resources == depth.native_owner) {
 		return ERR_INVALID_DATA;
 	}
@@ -153,18 +175,30 @@ Error Registry::scene_height_capture_source(RID instance, RendererSceneRenderRD 
 	Lock lock(*this);
 	auto *storage = Storage::get_singleton();
 	auto *pci = storage->particles_collision_instance_owner.get_or_null(instance);
-	if (!pci || pci->staged_height_resources.is_null() || pci->pending_frame.is_valid()) return ERR_INVALID_DATA;
+	if (!pci || pci->staged_height_resources.is_null() || pci->pending_frame.is_valid()) {
+		return ERR_INVALID_DATA;
+	}
 	QualificationBridge *bridge = nullptr;
 	RenderingDevice *rd = nullptr;
 	Error error = qualification_bridge_locked(pci->staged_height_bridge, true, false, bridge, rd);
-	if (error != OK) return error;
-	if (bridge->closing || records[bridge->library].quiescing || records[bridge->library].close_started || rd->production_finalization_started.load()) return ERR_UNAVAILABLE;
+	if (error != OK) {
+		return error;
+	}
+	if (bridge->closing || records[bridge->library].quiescing || records[bridge->library].close_started || rd->production_finalization_started.load()) {
+		return ERR_UNAVAILABLE;
+	}
 	uint32_t index = UINT32_MAX;
 	error = qualification_scene_depth_locked(bridge, pci->staged_height_facet, index);
-	if (error != OK) return error;
+	if (error != OK) {
+		return error;
+	}
 	auto &depth = *bridge->scene_depth[index];
-	if (depth.native_operation || depth.retiring || depth.native_owner != pci->staged_height_resources) return ERR_BUSY;
-	if (!pci->next_scene_content_ordinal || pci->next_scene_content_ordinal == UINT64_MAX) return ERR_PARAMETER_RANGE_ERROR;
+	if (depth.native_operation || depth.retiring || depth.native_owner != pci->staged_height_resources) {
+		return ERR_BUSY;
+	}
+	if (!pci->next_scene_content_ordinal || pci->next_scene_content_ordinal == UINT64_MAX) {
+		return ERR_PARAMETER_RANGE_ERROR;
+	}
 	// A reader or sample may have appeared after staging, so admission is
 	// rechecked on the actual source occurrence before any native candidate.
 	if (depth.native_frame.is_valid()) {
@@ -175,15 +209,21 @@ Error Registry::scene_height_capture_source(RID instance, RendererSceneRenderRD 
 				old->snapshot.width != depth.native_owner->width || old->snapshot.height != depth.native_owner->height || range.is_null() || !range->native_complete ||
 				range->active_readers || range->owner_requested_return || range->observers_returned || range->uncaptured_prefix ||
 				range->append_error != OK || range->mapping_error != OK || range->issue_error != OK || range->retention_error != OK ||
-				range->completion_error != OK || range->return_error != OK) return ERR_BUSY;
+				range->completion_error != OK || range->return_error != OK) {
+			return ERR_BUSY;
+		}
 	}
 	Ref<Frame> old = depth.native_frame;
 	Ref<Frame> candidate;
 	// Registry lock is held. Burn failed candidate identities; never recycle.
 	uint64_t original_k_frame_serial = 0;
-	if (!serials.take(original_k_frame_serial)) return ERR_PARAMETER_RANGE_ERROR;
+	if (!serials.take(original_k_frame_serial)) {
+		return ERR_PARAMETER_RANGE_ERROR;
+	}
 	error = Frame::create_candidate(*storage, instance, 0, depth.native_owner, pci->staged_height_native_capacity, pci->staged_height_transfer_capacity, depth.origin.allocation_generation, original_k_frame_serial, candidate);
-	if (error != OK) return error;
+	if (error != OK) {
+		return error;
+	}
 	// This same original C row owns the complete failure prefix before any
 	// native effect, and cannot retire/free while the synchronous capture runs.
 	depth.native_frame = candidate;
@@ -205,7 +245,9 @@ Error Registry::scene_height_capture_source(RID instance, RendererSceneRenderRD 
 	}
 	depth.native_operation = false;
 	pci = storage->particles_collision_instance_owner.get_or_null(instance);
-	if (pci && pci->pending_frame == candidate) pci->pending_frame.unref();
+	if (pci && pci->pending_frame == candidate) {
+		pci->pending_frame.unref();
+	}
 	if (candidate->prefix.is_restoration_unknown() || candidate->prefix.has_open_list() ||
 			(candidate->native_range.is_valid() && candidate->native_range->uncaptured_prefix)) {
 		// The original native owner must quarantine an unproved close/prefix.
@@ -220,7 +262,9 @@ Error Registry::scene_height_capture_source(RID instance, RendererSceneRenderRD 
 			// Current and C custody. The empty failed range stays in the original
 			// finite RD directory until its original observers are returned.
 			depth.native_frame = old;
-			if (candidate->native_range.is_valid()) candidate->native_range->owner_requested_return = true;
+			if (candidate->native_range.is_valid()) {
+				candidate->native_range->owner_requested_return = true;
+			}
 		}
 		return error;
 	}
@@ -229,12 +273,12 @@ Error Registry::scene_height_capture_source(RID instance, RendererSceneRenderRD 
 	// prefix save, raw/checked worker tuple and complete sink/capture counters.
 	// Reuse that original closure; do not re-derive a parallel receipt ledger.
 	error = rd->_native_height_range_validate(range);
-	if (error == OK && (range->capture_sink != &candidate->prefix || !range->recording_closed || range->uncaptured_prefix ||
-			range->capture_frame != uint32_t(rd->frame) || range->capture_epoch != rd->frames[rd->frame].qualification_epoch ||
-			range->producer_resources.ptr() != candidate->resources.ptr() || range->producer_depth.cell != candidate->resources->depth_witness.cell ||
-			range->append_error != OK || range->mapping_error != OK || range->issue_error != OK || range->retention_error != OK ||
-			range->completion_error != OK || range->return_error != OK || range->observers_returned)) error = ERR_INVALID_DATA;
-	if (error == OK && (!pci || pci->scene_source_key != candidate->snapshot.source_generation || bridge->closing || records[bridge->library].quiescing || records[bridge->library].close_started)) error = ERR_UNAVAILABLE;
+	if (error == OK && (range->capture_sink != &candidate->prefix || !range->recording_closed || range->uncaptured_prefix || range->capture_frame != uint32_t(rd->frame) || range->capture_epoch != rd->frames[rd->frame].qualification_epoch || range->producer_resources.ptr() != candidate->resources.ptr() || range->producer_depth.cell != candidate->resources->depth_witness.cell || range->append_error != OK || range->mapping_error != OK || range->issue_error != OK || range->retention_error != OK || range->completion_error != OK || range->return_error != OK || range->observers_returned)) {
+		error = ERR_INVALID_DATA;
+	}
+	if (error == OK && (!pci || pci->scene_source_key != candidate->snapshot.source_generation || bridge->closing || records[bridge->library].quiescing || records[bridge->library].close_started)) {
+		error = ERR_UNAVAILABLE;
+	}
 	if (error != OK) {
 		candidate->capture_error = error;
 		candidate->state = Frame::State::FailedRetiring;
@@ -253,7 +297,9 @@ Error Registry::scene_height_capture_source(RID instance, RendererSceneRenderRD 
 // Zero head is zero Height work; this is not another directory or authority.
 // p_dispatch_error releases selected operation pins when no occurrence issued.
 void Registry::scene_height_publish_recorded_locked(RenderingDevice &device, uint64_t occurrence, Error p_dispatch_error) {
-	if (!scene_height_recorded_head) return;
+	if (!scene_height_recorded_head) {
+		return;
+	}
 	using Storage = RendererRD::ParticlesStorage;
 	using Frame = Storage::HeightFrame;
 	auto *storage = Storage::get_singleton();
@@ -275,29 +321,21 @@ void Registry::scene_height_publish_recorded_locked(RenderingDevice &device, uin
 		auto &record = records[bridge->library];
 		auto &registered_device = device_records[bridge->device];
 		Error error = p_dispatch_error;
-		if (error == OK && (!storage || !occurrence || occurrence != scene_phase_occurrence ||
-				!registered_device.live || registered_device.epoch != bridge->epoch || registered_device.object != &device ||
-				!device.is_main_instance || RenderingDevice::get_singleton() != &device ||
-				registered_device.execution_thread != Thread::get_caller_id() || device.render_thread_id != Thread::get_caller_id() ||
-				!bridge->holder || bridge->holder->pending || bridge->holder->generation != record.snapshot.library_generation ||
-				depth->retiring || depth->acknowledged)) error = ERR_UNAVAILABLE;
+		if (error == OK && (!storage || !occurrence || occurrence != scene_phase_occurrence || !registered_device.live || registered_device.epoch != bridge->epoch || registered_device.object != &device || !device.is_main_instance || RenderingDevice::get_singleton() != &device || registered_device.execution_thread != Thread::get_caller_id() || device.render_thread_id != Thread::get_caller_id() || !bridge->holder || bridge->holder->pending || bridge->holder->generation != record.snapshot.library_generation || depth->retiring || depth->acknowledged)) {
+			error = ERR_UNAVAILABLE;
+		}
 		const auto &range = frame->native_range;
 		auto *pci = storage ? storage->particles_collision_instance_owner.get_or_null(frame->snapshot.instance) : nullptr;
 		const auto *base = pci ? storage->particles_collision_owner.get_or_null(pci->collision) : nullptr;
-		if (error == OK) error = device._native_height_range_validate(range);
-		if (error == OK && (bridge->closing || records[bridge->library].quiescing || records[bridge->library].close_started ||
-				frame->capture_error != OK || frame->snapshot.producer_occurrence || frame->content_ordinal ||
-				frame->resources != depth->native_owner || frame->snapshot.original_allocation_generation != depth->origin.allocation_generation ||
-				range->capture_sink != &frame->prefix || !range->recording_closed || range->uncaptured_prefix ||
-				range->capture_frame != uint32_t(device.frame) || range->capture_epoch != device.frames[device.frame].qualification_epoch ||
-				range->producer_resources.ptr() != frame->resources.ptr() || range->producer_depth.cell != frame->resources->depth_witness.cell ||
-				range->append_error != OK || range->mapping_error != OK || range->issue_error != OK || range->retention_error != OK ||
-				range->completion_error != OK || range->return_error != OK || range->owner_requested_return || range->observers_returned ||
-				!pci || !pci->active || !pci->scene_managed || pci->pending_frame.is_valid() || !base ||
-				base->type != RSE::PARTICLES_COLLISION_TYPE_HEIGHTFIELD_COLLIDE || frame->snapshot.base != pci->collision ||
-				pci->scene_source_key != frame->snapshot.source_generation || base->scene_shape_revision != frame->snapshot.shape_revision ||
-				pci->transform != frame->snapshot.transform || base->extents != frame->snapshot.extents || base->heightfield_resolution != frame->snapshot.resolution)) error = ERR_INVALID_DATA;
-		if (error == OK && (!pci->next_scene_content_ordinal || pci->next_scene_content_ordinal == UINT64_MAX)) error = ERR_PARAMETER_RANGE_ERROR;
+		if (error == OK) {
+			error = device._native_height_range_validate(range);
+		}
+		if (error == OK && (bridge->closing || records[bridge->library].quiescing || records[bridge->library].close_started || frame->capture_error != OK || frame->snapshot.producer_occurrence || frame->content_ordinal || frame->resources != depth->native_owner || frame->snapshot.original_allocation_generation != depth->origin.allocation_generation || range->capture_sink != &frame->prefix || !range->recording_closed || range->uncaptured_prefix || range->capture_frame != uint32_t(device.frame) || range->capture_epoch != device.frames[device.frame].qualification_epoch || range->producer_resources.ptr() != frame->resources.ptr() || range->producer_depth.cell != frame->resources->depth_witness.cell || range->append_error != OK || range->mapping_error != OK || range->issue_error != OK || range->retention_error != OK || range->completion_error != OK || range->return_error != OK || range->owner_requested_return || range->observers_returned || !pci || !pci->active || !pci->scene_managed || pci->pending_frame.is_valid() || !base || base->type != RSE::PARTICLES_COLLISION_TYPE_HEIGHTFIELD_COLLIDE || frame->snapshot.base != pci->collision || pci->scene_source_key != frame->snapshot.source_generation || base->scene_shape_revision != frame->snapshot.shape_revision || pci->transform != frame->snapshot.transform || base->extents != frame->snapshot.extents || base->heightfield_resolution != frame->snapshot.resolution)) {
+			error = ERR_INVALID_DATA;
+		}
+		if (error == OK && (!pci->next_scene_content_ordinal || pci->next_scene_content_ordinal == UINT64_MAX)) {
+			error = ERR_PARAMETER_RANGE_ERROR;
+		}
 		depth->native_operation = false;
 		if (error != OK) {
 			frame->capture_error = error;
@@ -514,9 +552,11 @@ GDExtensionDeviceSessionResultV1 Registry::qualification_scene_depth_create(GDEx
 	child->report.create_outcome = uint32_t(outcome);
 	child->report.maintenance_error = observation;
 	allocation_report(observed, child->report);
-	child->report.state = child->report.maintenance_error != OK ? 7 :
-			child->report.creation_error == OK ? 3 : child->report.known_created_mask ? 4 : 8;
-	child->report.custody = child->report.maintenance_error != OK ? 5 : child->report.known_created_mask ? 2 : 1;
+	child->report.state = child->report.maintenance_error != OK ? 7 : child->report.creation_error == OK ? 3
+			: child->report.known_created_mask															 ? 4
+																										 : 8;
+	child->report.custody = child->report.maintenance_error != OK ? 5 : child->report.known_created_mask ? 2
+																										 : 1;
 	++child->report.revision;
 	child->create_report = child->report;
 	*out = child->report;
@@ -529,7 +569,9 @@ Error Registry::qualification_scene_depth_service_execute_v2(QualificationBridge
 	using Storage = RendererRD::ParticlesStorage;
 	using Frame = Storage::HeightFrame;
 	using Owner = Storage::HeightFrameResources;
-	if (!bridge || !cell || !rd) return ERR_INVALID_PARAMETER;
+	if (!bridge || !cell || !rd) {
+		return ERR_INVALID_PARAMETER;
+	}
 	const auto request = cell->height_request;
 	const auto grant = cell->height_paid.grant;
 	const uint64_t execution = cell->height_paid.execution_serial;
@@ -548,17 +590,23 @@ Error Registry::qualification_scene_depth_service_execute_v2(QualificationBridge
 		QualificationBridge *original = nullptr;
 		RenderingDevice *device = nullptr;
 		Error error = qualification_bridge_locked({ instance, bridge_serial }, true, false, original, device);
-		if (error != OK) return error;
+		if (error != OK) {
+			return error;
+		}
 		if (original != bridge || device != rd || bridge->epoch != epoch || bridge->find_rt_by_serial(cell_serial) != cell || cell->serial != cell_serial ||
 				!cell->occupied || !cell->active || !cell->queued || !cell->executing || !cell->height_service_v2 ||
 				active_qualification_bridge != bridge || active_qualification_serial != cell_serial ||
 				memcmp(&request, &cell->height_request, sizeof(request)) || !cell->height_paid.accepted || !cell->height_paid.executing ||
 				!cell->height_paid.valid_usage() || !execution || cell->height_paid.execution_serial != execution || cell->height_paid.used.controls != controls ||
 				memcmp(&grant, &cell->height_paid.grant, sizeof(grant)) || cell->height_request.operation_serial != cell->header.operation_serial ||
-				cell->scene_depth_serial != request.facet.handle_serial || (request.mode != 1 && request.mode != 2)) return ERR_INVALID_DATA;
+				cell->scene_depth_serial != request.facet.handle_serial || (request.mode != 1 && request.mode != 2)) {
+			return ERR_INVALID_DATA;
+		}
 		uint32_t index = UINT32_MAX;
 		error = qualification_scene_depth_locked(bridge, request.facet, index);
-		if (error != OK) return error;
+		if (error != OK) {
+			return error;
+		}
 		auto *selected = bridge->scene_depth[index];
 		if ((child && child != selected) || selected->quoting || !selected->native_operation || !selected->accepted_rt_refs ||
 				selected->origin.allocation_slot != request.allocation_slot || selected->origin.part != request.part ||
@@ -568,29 +616,40 @@ Error Registry::qualification_scene_depth_service_execute_v2(QualificationBridge
 				&selected->native_owner->device != rd || selected->native_frame->snapshot.original_allocation_generation != request.allocation_generation ||
 				selected->native_frame->snapshot.original_k_frame_serial != request.expected_frame_version ||
 				cell->height_execution_frame_hold.ptr() != selected->native_frame.ptr() || cell->height_execution_owner_hold.ptr() != selected->native_owner.ptr() ||
-				cell->height_execution_range_hold != selected->native_frame->native_range) return ERR_INVALID_DATA;
+				cell->height_execution_range_hold != selected->native_frame->native_range) {
+			return ERR_INVALID_DATA;
+		}
 		child = selected;
 		if ((frame.is_valid() && (child->native_frame != frame || child->native_owner != owner)) ||
-				(source.is_valid() && child->native_frame != source)) return ERR_INVALID_DATA;
+				(source.is_valid() && child->native_frame != source)) {
+			return ERR_INVALID_DATA;
+		}
 		auto *storage = Storage::get_singleton();
-		if (!storage) return ERR_UNAVAILABLE;
+		if (!storage) {
+			return ERR_UNAVAILABLE;
+		}
 		const auto &frozen = child->native_frame->snapshot;
 		pci = storage->particles_collision_instance_owner.get_or_null(frozen.instance);
 		// RETIRE authenticates the retained original physical objects. The live
 		// Scene RID may have lost/replaced its base and PCI in the meantime.
 		if (request.mode == 1) {
-			if (pci && pci->scene_source_key != frozen.source_generation) return ERR_INVALID_DATA;
+			if (pci && pci->scene_source_key != frozen.source_generation) {
+				return ERR_INVALID_DATA;
+			}
 			auto *scene = RendererSceneCull::singleton;
 			auto *scene_source = scene && child->native_scene_source.is_valid() ? scene->instance_owner.get_or_null(child->native_scene_source) : nullptr;
-			if (scene_source && (scene_source->base_type != RSE::INSTANCE_PARTICLES_COLLISION || !scene_source->base_data ||
-					static_cast<const RendererSceneCull::InstanceParticlesCollisionData *>(scene_source->base_data)->instance != frozen.instance)) return ERR_BUSY;
+			if (scene_source && (scene_source->base_type != RSE::INSTANCE_PARTICLES_COLLISION || !scene_source->base_data || static_cast<const RendererSceneCull::InstanceParticlesCollisionData *>(scene_source->base_data)->instance != frozen.instance)) {
+				return ERR_BUSY;
+			}
 			const auto *base = pci ? storage->particles_collision_owner.get_or_null(pci->collision) : nullptr;
 			if (bridge->closing || records[bridge->library].quiescing || records[bridge->library].close_started || rd->production_finalization_started.load() ||
 					child->retiring || !scene_source || !scene_source->scenario || !scene_source->visible || !pci || !pci->active || !pci->scene_managed || !base ||
 					base->type != RSE::PARTICLES_COLLISION_TYPE_HEIGHTFIELD_COLLIDE || pci->current_frame != child->native_frame ||
 					child->native_frame->state != Frame::State::Current || !child->native_frame->content_ordinal || !frozen.producer_occurrence ||
 					child->native_frame->capture_error != OK || frozen.base != pci->collision || frozen.shape_revision != base->scene_shape_revision ||
-					frozen.transform != pci->transform || frozen.extents != base->extents || frozen.resolution != base->heightfield_resolution) return ERR_BUSY;
+					frozen.transform != pci->transform || frozen.extents != base->extents || frozen.resolution != base->heightfield_resolution) {
+				return ERR_BUSY;
+			}
 		} else if (pci && pci->scene_source_key != frozen.source_generation) {
 			pci = nullptr; // Never detach bindings of a replacement source.
 		}
@@ -606,43 +665,78 @@ Error Registry::qualification_scene_depth_service_execute_v2(QualificationBridge
 		// Replace cumulative native7 fields, never add them again. RT alone owns
 		// the eighth wire field, controls, which this hook never writes.
 		auto &wire = cell->height_paid.used;
-		wire.polls = used.polls; wire.frees = used.frees; wire.issues = used.issues;
-		wire.retains = used.retains; wire.releases = used.releases; wire.recycles = used.recycles; wire.passes = used.passes;
-		if (admitted) { cell->height_snapshot = snapshot; cell->height_row_admitted = true; }
+		wire.polls = used.polls;
+		wire.frees = used.frees;
+		wire.issues = used.issues;
+		wire.retains = used.retains;
+		wire.releases = used.releases;
+		wire.recycles = used.recycles;
+		wire.passes = used.passes;
+		if (admitted) {
+			cell->height_snapshot = snapshot;
+			cell->height_row_admitted = true;
+		}
 	};
 	{
 		Lock lock(*this);
 		const Error error = authenticate();
-		if (error != OK) return error;
+		if (error != OK) {
+			return error;
+		}
 		owner = child->native_owner;
 		frame = child->native_frame; // Original custody before unlocked getter.
 		const auto &wire = cell->height_paid.used;
-		used.polls = wire.polls; used.frees = wire.frees; used.issues = wire.issues;
-		used.retains = wire.retains; used.releases = wire.releases; used.recycles = wire.recycles; used.passes = wire.passes;
+		used.polls = wire.polls;
+		used.frees = wire.frees;
+		used.issues = wire.issues;
+		used.retains = wire.retains;
+		used.releases = wire.releases;
+		used.recycles = wire.recycles;
+		used.passes = wire.passes;
 		total = { cell->height_paid.grant.receipts, cell->height_paid.grant.passes, cell->height_paid.grant.deadline_usec };
 		continuation = child->retiring;
-		if (request.mode == 2 && !no_independent_sample()) return ERR_BUSY;
+		if (request.mode == 2 && !no_independent_sample()) {
+			return ERR_BUSY;
+		}
 		cell->height_report = child->report;
 	}
 	const Error pinned = Frame::pin_native_source(frame, owner, source);
 	NativeHeightRange::Snapshot initial;
-	if (pinned == OK) rd->_native_height_range_snapshot(source->native_range, initial); // Pure projection outside Registry.
+	if (pinned == OK) {
+		rd->_native_height_range_snapshot(source->native_range, initial); // Pure projection outside Registry.
+	}
 	{
 		Lock lock(*this);
 		const Error error = authenticate();
-		if (error != OK) return error;
-		if (pinned != OK) return pinned;
-		if (child->retiring != continuation) return ERR_INVALID_DATA;
-		if (request.mode == 1 && (initial.owner_requested_return || initial.observers_returned)) return ERR_BUSY;
+		if (error != OK) {
+			return error;
+		}
+		if (pinned != OK) {
+			return pinned;
+		}
+		if (child->retiring != continuation) {
+			return ERR_INVALID_DATA;
+		}
+		if (request.mode == 1 && (initial.owner_requested_return || initial.observers_returned)) {
+			return ERR_BUSY;
+		}
 		if (request.mode == 2) {
-			if (!no_independent_sample()) return ERR_BUSY;
-			if (!continuation && (initial.owner_requested_return || initial.observers_returned)) return ERR_INVALID_DATA;
+			if (!no_independent_sample()) {
+				return ERR_BUSY;
+			}
+			if (!continuation && (initial.owner_requested_return || initial.observers_returned)) {
+				return ERR_INVALID_DATA;
+			}
 			if (continuation) {
 				const GDExtensionStorageSceneDepthRetireRequestV1 expected{ { 1, sizeof(GDExtensionDeviceExitAbi), 0 }, request.facet, request.allocation_slot, request.part, request.allocation_generation, 3, 0 };
-				if (memcmp(&expected, &child->retirement, sizeof(expected)) || child->report.retire_attempt != 3) return ERR_INVALID_DATA;
+				if (memcmp(&expected, &child->retirement, sizeof(expected)) || child->report.retire_attempt != 3) {
+					return ERR_INVALID_DATA;
+				}
 				const bool staged = pci && pci->staged_height_bridge.registry_instance == instance && pci->staged_height_bridge.handle_serial == bridge_serial &&
 						pci->staged_height_facet.registry_instance == request.facet.registry_instance && pci->staged_height_facet.handle_serial == request.facet.handle_serial && pci->staged_height_resources == owner;
-				if (pci && (pci->current_frame == source || pci->pending_frame == source || staged)) return ERR_BUSY;
+				if (pci && (pci->current_frame == source || pci->pending_frame == source || staged)) {
+					return ERR_BUSY;
+				}
 			}
 		}
 	}
@@ -659,28 +753,51 @@ Error Registry::qualification_scene_depth_service_execute_v2(QualificationBridge
 		Lock lock(*this);
 		save_usage(snapshot, admitted); // Every return retains actual spend.
 		const Error error = authenticate();
-		if (error != OK || child->retiring != continuation) { cell->height_row_admitted = false; return first_cause(error != OK ? error : ERR_INVALID_DATA); }
-		if (request.mode == 1 || continuation || !admitted) return first;
+		if (error != OK || child->retiring != continuation) {
+			cell->height_row_admitted = false;
+			return first_cause(error != OK ? error : ERR_INVALID_DATA);
+		}
+		if (request.mode == 1 || continuation || !admitted) {
+			return first;
+		}
 		// A new independent sample during phase1 prevents detach. Its paid
 		// snapshot/spend and first native cause remain on the original cell.
-		if (!no_independent_sample()) return first_cause(ERR_BUSY);
+		if (!no_independent_sample()) {
+			return first_cause(ERR_BUSY);
+		}
 	}
 	const Error validated = source->validate_native_source(owner); // Getter outside Registry.
 	{
 		Lock lock(*this);
 		const Error error = authenticate();
-		if (error != OK) { cell->height_row_admitted = false; return first_cause(error); }
-		if (validated != OK) { cell->height_row_admitted = false; return first_cause(validated); }
-		if (!no_independent_sample()) return first_cause(ERR_BUSY);
-		if (child->report.revision == UINT64_MAX) return first_cause(ERR_PARAMETER_RANGE_ERROR);
+		if (error != OK) {
+			cell->height_row_admitted = false;
+			return first_cause(error);
+		}
+		if (validated != OK) {
+			cell->height_row_admitted = false;
+			return first_cause(validated);
+		}
+		if (!no_independent_sample()) {
+			return first_cause(ERR_BUSY);
+		}
+		if (child->report.revision == UINT64_MAX) {
+			return first_cause(ERR_PARAMETER_RANGE_ERROR);
+		}
 		if (pci) {
 			if (pci->staged_height_bridge.registry_instance == instance && pci->staged_height_bridge.handle_serial == bridge_serial &&
 					pci->staged_height_facet.registry_instance == request.facet.registry_instance && pci->staged_height_facet.handle_serial == request.facet.handle_serial &&
 					pci->staged_height_resources == owner) {
-				pci->staged_height_resources.unref(); pci->staged_height_bridge = {}; pci->staged_height_facet = {};
+				pci->staged_height_resources.unref();
+				pci->staged_height_bridge = {};
+				pci->staged_height_facet = {};
 			}
-			if (pci->current_frame == source) pci->current_frame.unref();
-			if (pci->pending_frame == source) pci->pending_frame.unref();
+			if (pci->current_frame == source) {
+				pci->current_frame.unref();
+			}
+			if (pci->pending_frame == source) {
+				pci->pending_frame.unref();
+			}
 		}
 		child->retirement = { { 1, sizeof(GDExtensionDeviceExitAbi), 0 }, request.facet, request.allocation_slot, request.part, request.allocation_generation, 3, 0 };
 		child->retiring = true;
@@ -698,7 +815,10 @@ Error Registry::qualification_scene_depth_service_execute_v2(QualificationBridge
 		// An unadmitted phase2 must not erase phase1's snapshot/admission.
 		save_usage(returned_snapshot, return_admitted);
 		const Error error = authenticate();
-		if (error != OK) { cell->height_row_admitted = false; return first_cause(error); }
+		if (error != OK) {
+			cell->height_row_admitted = false;
+			return first_cause(error);
+		}
 		cell->height_report = child->report;
 	}
 	return first_cause(second);
@@ -759,10 +879,16 @@ GDExtensionDeviceSessionResultV1 Registry::qualification_scene_depth_retire(GDEx
 				if (pci->staged_height_bridge.registry_instance == ref.registry_instance && pci->staged_height_bridge.handle_serial == ref.handle_serial &&
 						pci->staged_height_facet.registry_instance == request->facet.registry_instance && pci->staged_height_facet.handle_serial == request->facet.handle_serial &&
 						pci->staged_height_resources == child->native_owner) {
-					pci->staged_height_resources.unref(); pci->staged_height_bridge = {}; pci->staged_height_facet = {};
+					pci->staged_height_resources.unref();
+					pci->staged_height_bridge = {};
+					pci->staged_height_facet = {};
 				}
-				if (child->native_frame.is_valid() && pci->current_frame == child->native_frame) pci->current_frame.unref();
-				if (child->native_frame.is_valid() && pci->pending_frame == child->native_frame) pci->pending_frame.unref();
+				if (child->native_frame.is_valid() && pci->current_frame == child->native_frame) {
+					pci->current_frame.unref();
+				}
+				if (child->native_frame.is_valid() && pci->pending_frame == child->native_frame) {
+					pci->pending_frame.unref();
+				}
 			}
 		}
 		child->retirement = *request;
@@ -789,7 +915,9 @@ GDExtensionDeviceSessionResultV1 Registry::qualification_scene_depth_retire(GDEx
 		}
 	}
 	if (child->native_owner.is_valid()) {
-		if (maintenance == OK) maintenance = child->native_owner->retire_step();
+		if (maintenance == OK) {
+			maintenance = child->native_owner->retire_step();
+		}
 		const Error observation = child->native_owner->observe_allocation(observed);
 		if (observation != OK) {
 			maintenance = observation;
@@ -806,10 +934,12 @@ GDExtensionDeviceSessionResultV1 Registry::qualification_scene_depth_retire(GDEx
 	const bool returned = maintenance == OK && child->report.known_created_mask && child->report.all_created_children_returned &&
 			(!(child->report.known_created_mask & 1) || child->report.depth_state == uint32_t(NativeDisposalWitness::State::RETURNED)) &&
 			(!(child->report.known_created_mask & 2) || child->report.framebuffer_state == uint32_t(NativeDisposalWitness::State::RETURNED));
-	child->report.state = child->report.maintenance_error != OK ? 7 :
-			!child->report.known_created_mask ? 9 : returned ? 6 : 5;
-	child->report.custody = child->report.maintenance_error != OK ? 5 :
-			child->report.state == 6 ? 4 : child->report.state == 9 ? 1 : 3;
+	child->report.state = child->report.maintenance_error != OK ? 7 : !child->report.known_created_mask ? 9
+			: returned																					? 6
+																										: 5;
+	child->report.custody = child->report.maintenance_error != OK ? 5 : child->report.state == 6 ? 4
+			: child->report.state == 9															 ? 1
+																								 : 3;
 	++child->report.revision;
 	*out = child->report;
 	return result(OK);

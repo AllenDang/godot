@@ -192,7 +192,9 @@ bool RenderingDeviceGraph::contains_record(const RecordHandle &p_handle) const {
 }
 
 bool RenderingDeviceGraph::is_draw_list_closed_by(const RecordHandle &p_begin, const RecordHandle &p_close) const {
-	if (p_begin.kind != 5 || p_close.kind != 7 || !contains_record(p_begin) || !contains_record(p_close)) { return false; }
+	if (p_begin.kind != 5 || p_close.kind != 7 || !contains_record(p_begin) || !contains_record(p_close)) {
+		return false;
+	}
 	const auto *command = reinterpret_cast<const RecordedCommand *>(&command_data[command_data_offsets[p_close.index]]);
 	const auto *list = static_cast<const RecordedDrawListCommand *>(command);
 	return list->list_index == p_begin.index;

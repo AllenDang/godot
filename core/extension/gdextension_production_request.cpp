@@ -29,17 +29,17 @@
 /**************************************************************************/
 
 #include "core/extension/gdextension_production_request.h"
+
 #include "core/extension/gdextension_camera_ready.h"
 #include "core/extension/gdextension_external_output_interface.h"
-#include "core/extension/gdextension_production_material_qualification.h"
-
 #include "core/extension/gdextension_production_legacy_projection.h"
+#include "core/extension/gdextension_production_material_qualification.h"
 #include "core/io/native_drain_diagnostic.h"
 #include "core/os/os.h"
 #include "core/os/thread.h"
-#include "servers/rendering/rendering_device.h"
-#include "servers/rendering/renderer_rd/storage_rd/particles_storage.h"
 #include "servers/rendering/renderer_rd/storage_rd/external_output_owner.h"
+#include "servers/rendering/renderer_rd/storage_rd/particles_storage.h"
+#include "servers/rendering/rendering_device.h"
 #include "servers/rendering/rendering_server_default.h"
 
 #include <atomic>
@@ -404,9 +404,7 @@ GDExtensionDeviceSessionResultV1 Registry::production_request_requirements_inter
 	// not dereference their pointer. Output may not overwrite an input span.
 	auto span = [&](auto *p, uint32_t count) {
 		using T = std::remove_cv_t<std::remove_pointer_t<decltype(p)>>;
-		return !count || (aligned(p) && count <= SIZE_MAX / sizeof(T) &&
-				uint64_t(count) * sizeof(T) <= UINTPTR_MAX - uintptr_t(p) &&
-				separate(p, size_t(count) * sizeof(T), out, sizeof(*out)));
+		return !count || (aligned(p) && count <= SIZE_MAX / sizeof(T) && uint64_t(count) * sizeof(T) <= UINTPTR_MAX - uintptr_t(p) && separate(p, size_t(count) * sizeof(T), out, sizeof(*out)));
 	};
 	if (!span(actions, action_count) || !span(resources, resource_count) || !span(uses, use_count) || !span(uploads, upload_count) || !span(readbacks, readback_count) || !span(outputs, output_count) || !span(demands, output_count) || output_count > demand_capacity || sizeof(*out) > UINTPTR_MAX - uintptr_t(out)) {
 		return result(ERR_INVALID_PARAMETER);
@@ -1034,9 +1032,13 @@ GDExtensionDeviceSessionResultV1 Registry::production_accept(const GDExtensionDe
 	return result(OK);
 }
 Error Registry::production_attachment_locked(GDExtensionProductionAttachmentRefV1 ref, bool admit, ProductionAttachment *&out, RenderingDevice *&rd, StringName *detail) {
-	if (detail) *detail = StringName();
+	if (detail) {
+		*detail = StringName();
+	}
 	auto fail = [&](Error error, const char *cause) {
-		if (detail) *detail = StringName(cause);
+		if (detail) {
+			*detail = StringName(cause);
+		}
 		return error;
 	};
 	out = nullptr;
@@ -1094,9 +1096,13 @@ Error Registry::production_attachment_locked(GDExtensionProductionAttachmentRefV
 	return OK;
 }
 Error Registry::production_request_locked(GDExtensionProductionRequestRefV1 ref, bool admit, ProductionRequest *&out, RenderingDevice *&rd, bool p_allow_static_sealed, StringName *detail) {
-	if (detail) *detail = StringName();
+	if (detail) {
+		*detail = StringName();
+	}
 	auto fail = [&](Error error, const char *cause) {
-		if (detail) *detail = StringName(cause);
+		if (detail) {
+			*detail = StringName(cause);
+		}
 		return error;
 	};
 	out = nullptr;
@@ -1324,13 +1330,21 @@ Error Registry::production_reserve_metadata_rows_locked(ProductionAttachment &a,
 			return ERR_INVALID_DATA;
 		}
 		if (readback.source_kind == GDEXTENSION_PRODUCTION_READBACK_NATIVE_OUTPUT_GUARD_V1) {
-			if (actions[uint32_t(readback.producer_action_ordinal)].action_kind != GDEXTENSION_PRODUCTION_NATIVE_OUTPUT_V1) { return ERR_INVALID_DATA; }
-			if (guard_readback_slot_count[readback.resource_slot] != 1u) { return ERR_INVALID_DATA; }
+			if (actions[uint32_t(readback.producer_action_ordinal)].action_kind != GDEXTENSION_PRODUCTION_NATIVE_OUTPUT_V1) {
+				return ERR_INVALID_DATA;
+			}
+			if (guard_readback_slot_count[readback.resource_slot] != 1u) {
+				return ERR_INVALID_DATA;
+			}
 			uint32_t matching_in_copy = 0;
 			for (uint32_t u = 0; u < copy_action.use_count; ++u) {
 				const auto &use = uses[copy_action.first_use + u];
-				if (use.resource_slot != readback.resource_slot) { continue; }
-				if (use.access != GDEXTENSION_PRODUCTION_READ_V1 || use.byte_offset || use.byte_size != 32) { return ERR_INVALID_DATA; }
+				if (use.resource_slot != readback.resource_slot) {
+					continue;
+				}
+				if (use.access != GDEXTENSION_PRODUCTION_READ_V1 || use.byte_offset || use.byte_size != 32) {
+					return ERR_INVALID_DATA;
+				}
 				++matching_in_copy;
 			}
 			if (matching_in_copy == 0 ||
@@ -2173,16 +2187,26 @@ Error Registry::production_freeze_rd_locked(ProductionRequest &r, RenderingDevic
 			}
 			if (resource.output_guard_readonly) {
 				if (resource.output_guard_history) {
-					if (!production_output_guard_matches_locked(r, resource, *rd)) { return ERR_INVALID_DATA; }
+					if (!production_output_guard_matches_locked(r, resource, *rd)) {
+						return ERR_INVALID_DATA;
+					}
 					continue;
 				}
-				if (resource.output_alias_prepared || resource.owned_serial || resource.use_count || resource.declaration.physical_bytes != 32) { return ERR_INVALID_DATA; }
-				if (resource.imported || resource.output_guard_finalizer >= r.action_count) { return ERR_INVALID_DATA; }
+				if (resource.output_alias_prepared || resource.owned_serial || resource.use_count || resource.declaration.physical_bytes != 32) {
+					return ERR_INVALID_DATA;
+				}
+				if (resource.imported || resource.output_guard_finalizer >= r.action_count) {
+					return ERR_INVALID_DATA;
+				}
 				const auto &finalizer = r.actions[resource.output_guard_finalizer];
-				if (finalizer.output_acquire_action_ordinal >= resource.output_guard_finalizer) { return ERR_INVALID_DATA; }
+				if (finalizer.output_acquire_action_ordinal >= resource.output_guard_finalizer) {
+					return ERR_INVALID_DATA;
+				}
 				const auto &acquire = r.actions[finalizer.output_acquire_action_ordinal];
 				if (!acquire.output_plan_prepared || acquire.output_plan.finalize_action_ordinal != resource.output_guard_finalizer ||
-						!production_output_guard_origin_matches_locked(r, resource, acquire)) { return ERR_INVALID_DATA; }
+						!production_output_guard_origin_matches_locked(r, resource, acquire)) {
+					return ERR_INVALID_DATA;
+				}
 				continue;
 			}
 			if (resource.output_alias_prepared || resource.output_set_deferred) {
@@ -2202,17 +2226,27 @@ Error Registry::production_freeze_rd_locked(ProductionRequest &r, RenderingDevic
 			const auto &resource = r.resources[i];
 			if (resource.output_guard_readonly) {
 				if (resource.output_guard_history) {
-					if (!production_output_guard_matches_locked(r, resource, *rd)) { return ERR_INVALID_DATA; }
+					if (!production_output_guard_matches_locked(r, resource, *rd)) {
+						return ERR_INVALID_DATA;
+					}
 					continue;
 				}
-				if (resource.output_alias_prepared || resource.owned_serial || resource.use_count || resource.declaration.physical_bytes != 32) { return ERR_INVALID_DATA; }
+				if (resource.output_alias_prepared || resource.owned_serial || resource.use_count || resource.declaration.physical_bytes != 32) {
+					return ERR_INVALID_DATA;
+				}
 				{
-					if (resource.imported || resource.output_guard_finalizer >= r.action_count) { return ERR_INVALID_DATA; }
+					if (resource.imported || resource.output_guard_finalizer >= r.action_count) {
+						return ERR_INVALID_DATA;
+					}
 					const auto &finalizer = r.actions[resource.output_guard_finalizer];
-					if (finalizer.output_acquire_action_ordinal >= resource.output_guard_finalizer) { return ERR_INVALID_DATA; }
+					if (finalizer.output_acquire_action_ordinal >= resource.output_guard_finalizer) {
+						return ERR_INVALID_DATA;
+					}
 					const auto &acquire = r.actions[finalizer.output_acquire_action_ordinal];
 					if (!acquire.output_plan_prepared || acquire.output_plan.finalize_action_ordinal != resource.output_guard_finalizer ||
-							!production_output_guard_origin_matches_locked(r, resource, acquire)) { return ERR_INVALID_DATA; }
+							!production_output_guard_origin_matches_locked(r, resource, acquire)) {
+						return ERR_INVALID_DATA;
+					}
 				}
 				continue;
 			}
@@ -2263,7 +2297,9 @@ Error Registry::production_freeze_rd_locked(ProductionRequest &r, RenderingDevic
 			const auto &writer = r.actions[readback.producer_action_ordinal];
 			const auto &resource = r.resources[readback.resource_slot];
 			if (readback.source_kind == GDEXTENSION_PRODUCTION_READBACK_NATIVE_OUTPUT_GUARD_V1) {
-				if (!resource.output_guard_readonly || resource.output_guard_history || resource.output_guard_finalizer != readback.producer_action_ordinal || resource.output_guard_consumer != readback.copy_action_ordinal || readback.byte_offset || readback.byte_size != 32) { return ERR_INVALID_DATA; }
+				if (!resource.output_guard_readonly || resource.output_guard_history || resource.output_guard_finalizer != readback.producer_action_ordinal || resource.output_guard_consumer != readback.copy_action_ordinal || readback.byte_offset || readback.byte_size != 32) {
+					return ERR_INVALID_DATA;
+				}
 				continue;
 			}
 			if (resource.output_alias_prepared) {
@@ -2362,9 +2398,13 @@ GDExtensionDeviceSessionResultV1 Registry::production_prepare_dispatch_locked(Pr
 		return result(e, 16);
 	}
 	if (history_fallback) {
-		if (!r->native_history_fallback || r->native_static_sealed || r->native_history_selected || r->action_count > r->capacity.suboperations / 2) { return result(ERR_INVALID_DATA); }
+		if (!r->native_history_fallback || r->native_static_sealed || r->native_history_selected || r->action_count > r->capacity.suboperations / 2) {
+			return result(ERR_INVALID_DATA);
+		}
 		a = &r->actions[r->action_count + value.action_ordinal];
-		if (a->request != r || a->declaration.action_kind != GDEXTENSION_PRODUCTION_DISPATCH_V1) { return result(ERR_INVALID_DATA); }
+		if (a->request != r || a->declaration.action_kind != GDEXTENSION_PRODUCTION_DISPATCH_V1) {
+			return result(ERR_INVALID_DATA);
+		}
 	}
 	if (value.canonical_suboperation != a->declaration.canonical_suboperation || value.source_recipe_substep != a->declaration.source_recipe_substep) {
 		return result(ERR_INVALID_DATA);
@@ -2526,9 +2566,13 @@ GDExtensionDeviceSessionResultV1 Registry::production_prepare_upload_locked(Prod
 		return result(e, 16);
 	}
 	if (unlikely(history_fallback)) {
-		if (!r->native_history_fallback || r->native_static_sealed || r->native_history_selected || r->action_count > r->capacity.suboperations / 2) { return result(ERR_INVALID_DATA); }
+		if (!r->native_history_fallback || r->native_static_sealed || r->native_history_selected || r->action_count > r->capacity.suboperations / 2) {
+			return result(ERR_INVALID_DATA);
+		}
 		a = &r->actions[r->action_count + value.action_ordinal];
-		if (a->request != r || a->declaration.action_kind != GDEXTENSION_PRODUCTION_UPLOAD_V1) { return result(ERR_INVALID_DATA); }
+		if (a->request != r || a->declaration.action_kind != GDEXTENSION_PRODUCTION_UPLOAD_V1) {
+			return result(ERR_INVALID_DATA);
+		}
 	}
 	if (unlikely(value.canonical_suboperation != a->declaration.canonical_suboperation || value.source_recipe_substep != a->declaration.source_recipe_substep)) {
 		return result(ERR_INVALID_DATA);
@@ -2608,7 +2652,9 @@ GDExtensionDeviceSessionResultV1 Registry::production_prepare_readback_locked(Pr
 				(resource.output_guard_readonly && (resource.output_guard_finalizer != readback.producer_action_ordinal || resource.output_guard_consumer != ordinal))) {
 			return result(ERR_INVALID_DATA, 2);
 		}
-		if (resource.output_guard_history) { return result(ERR_INVALID_DATA); }
+		if (resource.output_guard_history) {
+			return result(ERR_INVALID_DATA);
+		}
 		resource.output_guard_readonly = true;
 		resource.output_guard_finalizer = readback.producer_action_ordinal;
 		resource.output_guard_consumer = ordinal;
@@ -2797,7 +2843,7 @@ GDExtensionDeviceSessionResultV1 Registry::production_prepare_batch_v1(const Ang
 							return fail(3, i, res);
 						}
 						if (unlikely(request->cancelled || request->release_started || request->frozen ||
-								request->attachment->closing || request->control.state != ProductionControlState::OWNER_CONSUMED)) {
+									request->attachment->closing || request->control.state != ProductionControlState::OWNER_CONSUMED)) {
 							tls_batch_cache.invalidate_slots();
 							error = production_request_locked(p_input->request, true, request, rd);
 							if (error != OK) {
@@ -2970,20 +3016,44 @@ GDExtensionDeviceSessionResultV1 Registry::production_control_receipt(GDExtensio
 		return result(ERR_INVALID_DATA);
 	}
 	switch (cell.input.kind) {
-		case ProductionControlKind::OBSERVE: receipt.kind = GDEXTENSION_PRODUCTION_CONTROL_RECEIPT_KIND_OBSERVE_V1; break;
-		case ProductionControlKind::CANCEL: receipt.kind = GDEXTENSION_PRODUCTION_CONTROL_RECEIPT_KIND_CANCEL_V1; break;
-		case ProductionControlKind::RELEASE: receipt.kind = GDEXTENSION_PRODUCTION_CONTROL_RECEIPT_KIND_RELEASE_V1; break;
-		case ProductionControlKind::STORAGE_CREATE: receipt.kind = GDEXTENSION_PRODUCTION_CONTROL_RECEIPT_KIND_STORAGE_CREATE_V1; break;
-		case ProductionControlKind::SET_CREATE: receipt.kind = GDEXTENSION_PRODUCTION_CONTROL_RECEIPT_KIND_SET_CREATE_V1; break;
-		case ProductionControlKind::RASTER_CREATE: receipt.kind = GDEXTENSION_PRODUCTION_CONTROL_RECEIPT_KIND_RASTER_CREATE_V1; break;
-		case ProductionControlKind::RECORD: receipt.kind = GDEXTENSION_PRODUCTION_CONTROL_RECEIPT_KIND_RECORD_V1; break;
+		case ProductionControlKind::OBSERVE:
+			receipt.kind = GDEXTENSION_PRODUCTION_CONTROL_RECEIPT_KIND_OBSERVE_V1;
+			break;
+		case ProductionControlKind::CANCEL:
+			receipt.kind = GDEXTENSION_PRODUCTION_CONTROL_RECEIPT_KIND_CANCEL_V1;
+			break;
+		case ProductionControlKind::RELEASE:
+			receipt.kind = GDEXTENSION_PRODUCTION_CONTROL_RECEIPT_KIND_RELEASE_V1;
+			break;
+		case ProductionControlKind::STORAGE_CREATE:
+			receipt.kind = GDEXTENSION_PRODUCTION_CONTROL_RECEIPT_KIND_STORAGE_CREATE_V1;
+			break;
+		case ProductionControlKind::SET_CREATE:
+			receipt.kind = GDEXTENSION_PRODUCTION_CONTROL_RECEIPT_KIND_SET_CREATE_V1;
+			break;
+		case ProductionControlKind::RASTER_CREATE:
+			receipt.kind = GDEXTENSION_PRODUCTION_CONTROL_RECEIPT_KIND_RASTER_CREATE_V1;
+			break;
+		case ProductionControlKind::RECORD:
+			receipt.kind = GDEXTENSION_PRODUCTION_CONTROL_RECEIPT_KIND_RECORD_V1;
+			break;
 	}
 	switch (cell.state) {
-		case ProductionControlState::PENDING: receipt.state = GDEXTENSION_PRODUCTION_CONTROL_RECEIPT_PENDING_V1; break;
-		case ProductionControlState::QUEUED: receipt.state = GDEXTENSION_PRODUCTION_CONTROL_RECEIPT_QUEUED_V1; break;
-		case ProductionControlState::EXECUTING: receipt.state = GDEXTENSION_PRODUCTION_CONTROL_RECEIPT_EXECUTING_V1; break;
-		case ProductionControlState::RETURNED: receipt.state = GDEXTENSION_PRODUCTION_CONTROL_RECEIPT_RETURNED_V1; break;
-		case ProductionControlState::OWNER_CONSUMED: receipt.state = GDEXTENSION_PRODUCTION_CONTROL_RECEIPT_OWNER_CONSUMED_V1; break;
+		case ProductionControlState::PENDING:
+			receipt.state = GDEXTENSION_PRODUCTION_CONTROL_RECEIPT_PENDING_V1;
+			break;
+		case ProductionControlState::QUEUED:
+			receipt.state = GDEXTENSION_PRODUCTION_CONTROL_RECEIPT_QUEUED_V1;
+			break;
+		case ProductionControlState::EXECUTING:
+			receipt.state = GDEXTENSION_PRODUCTION_CONTROL_RECEIPT_EXECUTING_V1;
+			break;
+		case ProductionControlState::RETURNED:
+			receipt.state = GDEXTENSION_PRODUCTION_CONTROL_RECEIPT_RETURNED_V1;
+			break;
+		case ProductionControlState::OWNER_CONSUMED:
+			receipt.state = GDEXTENSION_PRODUCTION_CONTROL_RECEIPT_OWNER_CONSUMED_V1;
+			break;
 	}
 	if (cell.record_history.schedule_result_valid) {
 		receipt.schedule_result_valid = 1;
@@ -3704,7 +3774,7 @@ Error Registry::production_native_owner_locked(const ProductionRequest &r, uint3
 	}
 	const auto &owner = r.natives[cell.owner_index];
 	if (unlikely(owner.request != &r || owner.owner_index != cell.owner_index || !same_native_source(cell.member.source, owner.member.source) ||
-			(cell.owner_index != index && (cell.member.retained || cell.member.owner_released)))) {
+				(cell.owner_index != index && (cell.member.retained || cell.member.owner_released)))) {
 		return ERR_INVALID_DATA;
 	}
 	const bool has_parent = (cell.fact.membership_parent != UINT32_MAX) && !(cell.fact.phase == 0 && cell.fact.membership_parent == 0 && r.graph_count == 0);
@@ -4321,8 +4391,8 @@ GDExtensionDeviceSessionResultV1 Registry::production_facts_v2(GDExtensionProduc
 			const auto &owner = n_ptr[oi];
 			cached_retention_error = owner.member.retention_error;
 			cached_comp_native_code = owner.observation.completion_native_code;
-			cached_issued_completion = owner.observation.state == NativeSourceObservation::State::Complete ? 2u
-					: owner.observation.completion_error != OK											 ? 3u
+			cached_issued_completion = owner.observation.state == NativeSourceObservation::State::Complete					   ? 2u
+					: owner.observation.completion_error != OK																   ? 3u
 					: owner.observation.state == NativeSourceObservation::State::Unknown || owner.member.retention_error != OK ? 4u
 																															   : 1u;
 		}
@@ -4549,10 +4619,8 @@ GDExtensionDeviceSessionResultV1 Registry::production_copy_readbacks_batch_v1(
 		};
 		AngeProductionCopyReadbackItemV1 &item = items[i];
 		if (unlikely(item.reserved != 0u ||
-				item.capacity > SIZE_MAX ||
-				(item.capacity > 0u && (!item.dst ||
-						!separate(item.dst, size_t(item.capacity), items, items_bytes) ||
-						!separate(item.dst, size_t(item.capacity), r_result, sizeof(*r_result)))))) {
+					item.capacity > SIZE_MAX ||
+					(item.capacity > 0u && (!item.dst || !separate(item.dst, size_t(item.capacity), items, items_bytes) || !separate(item.dst, size_t(item.capacity), r_result, sizeof(*r_result)))))) {
 			return fail_item(result(ERR_INVALID_PARAMETER, 2));
 		}
 		if (unlikely(item.readback_slot >= rb_total)) {
@@ -4592,8 +4660,8 @@ GDExtensionDeviceSessionResultV1 Registry::production_copy_readbacks_batch_v1(
 					const uint32_t oi = ncell.owner_index;
 					if (likely(oi == cached_complete_owner_idx && cached_complete_owner != nullptr)) {
 						if (unlikely(ncell.request != request || oi > n ||
-								!same_native_source(ncell.member.source, cached_complete_owner->member.source) ||
-								(oi != n && (ncell.member.retained || ncell.member.owner_released)))) {
+									!same_native_source(ncell.member.source, cached_complete_owner->member.source) ||
+									(oi != n && (ncell.member.retained || ncell.member.owner_released)))) {
 							return fail_item(result(ERR_BUSY, 16));
 						}
 					} else {
@@ -4619,9 +4687,9 @@ GDExtensionDeviceSessionResultV1 Registry::production_copy_readbacks_batch_v1(
 			return fail_item(result(ERR_PARAMETER_RANGE_ERROR, 19));
 		}
 		if (unlikely(!range(cell.bytes_offset, declaration.byte_size, attachment_rb_bytes) ||
-				cell.bytes_offset < request_rb_offset ||
-				!range(cell.bytes_offset - request_rb_offset, declaration.byte_size, request_rb_bytes) ||
-				!item.dst)) {
+					cell.bytes_offset < request_rb_offset ||
+					!range(cell.bytes_offset - request_rb_offset, declaration.byte_size, request_rb_bytes) ||
+					!item.dst)) {
 			return fail_item(result(ERR_INVALID_DATA, 16));
 		}
 		if (unlikely(!separate(item.dst, size_t(declaration.byte_size), arena, arena_bytes))) {
@@ -4696,30 +4764,44 @@ GDExtensionDeviceSessionResultV1 Registry::production_release_v2(GDExtensionProd
 			return result(error, 16);
 		}
 
-	// Temporary first-per-site observation of this ORIGINAL cancelled request.
-	auto trace_release_busy = [&](uint32_t site, const char *field, uint32_t index = UINT32_MAX, const ProductionUseCell *pin = nullptr) {
-		if (!request->cancelled || !Lock::owns(*this)) { return; }
-		const char *enabled = std::getenv("ANGE_TRACE_OUTPUT_RELEASE_BUSY");
-		if (!enabled || enabled[0] != '1') { return; }
-		if (const char *target = std::getenv("ANGE_TRACE_OUTPUT_RELEASE_NONCE")) {
-			if (target[0] < '0' || target[0] > '9') { return; }
-			const int saved_errno = errno; errno = 0;
-			char *end = nullptr; const auto wanted = std::strtoull(target, &end, 10);
-			const bool exact = errno == 0 && *end == '\0'; errno = saved_errno;
-			if (!exact || wanted != request->operation.owner_request_nonce) { return; }
-		}
-		static std::atomic<uint64_t> emitted{ 0 };
-		const uint64_t bit = uint64_t(1) << site;
-		if (emitted.fetch_or(bit, std::memory_order_relaxed) & bit) { return; }
-		const auto *b = input; const ProductionServiceUsage *u = nullptr;
-		std::fprintf(stderr, "[OUTPUT-RELEASE-BUSY] phase=public site=%s serial=%llu control=%llu kind=%u state=%u index=%u revision=%llu unread=%u capture=%u continuation=%u effects=%u lost=%u maintenance=%llu release_started=%u release_cursor=%u actions=%u:%u graphs=%u natives=%u source_consumer=%p source_pin=%llu source_owner=%u source_slot=%u source_lease=%llu budget=%u:%u:%u:%u usage_controls_receipts_passes=%u:%u:%u reclaim=%u preserve=%u\n",
-				field, (unsigned long long)request->serial, (unsigned long long)request->control.serial, unsigned(request->control.input.kind), unsigned(request->control.state), index,
-				(unsigned long long)request->revision, request->native_prepared_unread, request->capture_inflight, request->continuation_inflight, unsigned(request->effects_pending), unsigned(request->source_device_lost),
-				(unsigned long long)request->maintenance_serial, unsigned(request->release_started), request->release_cursor, request->next_action, request->action_count, request->graph_count, request->native_count,
-				static_cast<const void *>(pin ? pin->output_consumer : nullptr), (unsigned long long)(pin ? pin->output_pin_serial : 0), unsigned(pin ? pin->output_owner_kind : ProductionOutputOwnerKind::NONE),
-				pin ? pin->output_slot : UINT32_MAX, (unsigned long long)(pin ? pin->output_lease : 0), unsigned(b != nullptr), b ? b->controls : 0, b ? b->receipts : 0, b ? b->passes : 0,
-				u ? u->controls : 0, u ? u->receipts : 0, u ? u->passes : 0, unsigned(false), unsigned(false));
-	};
+		// Temporary first-per-site observation of this ORIGINAL cancelled request.
+		auto trace_release_busy = [&](uint32_t site, const char *field, uint32_t index = UINT32_MAX, const ProductionUseCell *pin = nullptr) {
+			if (!request->cancelled || !Lock::owns(*this)) {
+				return;
+			}
+			const char *enabled = std::getenv("ANGE_TRACE_OUTPUT_RELEASE_BUSY");
+			if (!enabled || enabled[0] != '1') {
+				return;
+			}
+			if (const char *target = std::getenv("ANGE_TRACE_OUTPUT_RELEASE_NONCE")) {
+				if (target[0] < '0' || target[0] > '9') {
+					return;
+				}
+				const int saved_errno = errno;
+				errno = 0;
+				char *end = nullptr;
+				const auto wanted = std::strtoull(target, &end, 10);
+				const bool exact = errno == 0 && *end == '\0';
+				errno = saved_errno;
+				if (!exact || wanted != request->operation.owner_request_nonce) {
+					return;
+				}
+			}
+			static std::atomic<uint64_t> emitted{ 0 };
+			const uint64_t bit = uint64_t(1) << site;
+			if (emitted.fetch_or(bit, std::memory_order_relaxed) & bit) {
+				return;
+			}
+			const auto *b = input;
+			const ProductionServiceUsage *u = nullptr;
+			std::fprintf(stderr, "[OUTPUT-RELEASE-BUSY] phase=public site=%s serial=%llu control=%llu kind=%u state=%u index=%u revision=%llu unread=%u capture=%u continuation=%u effects=%u lost=%u maintenance=%llu release_started=%u release_cursor=%u actions=%u:%u graphs=%u natives=%u source_consumer=%p source_pin=%llu source_owner=%u source_slot=%u source_lease=%llu budget=%u:%u:%u:%u usage_controls_receipts_passes=%u:%u:%u reclaim=%u preserve=%u\n",
+					field, (unsigned long long)request->serial, (unsigned long long)request->control.serial, unsigned(request->control.input.kind), unsigned(request->control.state), index,
+					(unsigned long long)request->revision, request->native_prepared_unread, request->capture_inflight, request->continuation_inflight, unsigned(request->effects_pending), unsigned(request->source_device_lost),
+					(unsigned long long)request->maintenance_serial, unsigned(request->release_started), request->release_cursor, request->next_action, request->action_count, request->graph_count, request->native_count,
+					static_cast<const void *>(pin ? pin->output_consumer : nullptr), (unsigned long long)(pin ? pin->output_pin_serial : 0), unsigned(pin ? pin->output_owner_kind : ProductionOutputOwnerKind::NONE),
+					pin ? pin->output_slot : UINT32_MAX, (unsigned long long)(pin ? pin->output_lease : 0), unsigned(b != nullptr), b ? b->controls : 0, b ? b->receipts : 0, b ? b->passes : 0,
+					u ? u->controls : 0, u ? u->receipts : 0, u ? u->passes : 0, unsigned(false), unsigned(false));
+		};
 		production_native_record_reject_wait_locked(*request);
 		production_report_locked(*request, *report);
 		// Release is cleanup of an exhausted or explicitly cancelled plan. No
@@ -4728,7 +4810,8 @@ GDExtensionDeviceSessionResultV1 Registry::production_release_v2(GDExtensionProd
 			if (report->cause.native_error == OK) {
 				report->cause = result(ERR_BUSY, 16);
 			}
-			trace_release_busy(1, "unrecorded_suffix"); return result(ERR_BUSY, 16);
+			trace_release_busy(1, "unrecorded_suffix");
+			return result(ERR_BUSY, 16);
 		}
 		if (request->output_consumer_count > 0) {
 			for (uint32_t i = 0, end = request->uses_touched_end(); i < end; ++i) {
@@ -4736,14 +4819,16 @@ GDExtensionDeviceSessionResultV1 Registry::production_release_v2(GDExtensionProd
 					if (report->cause.native_error == OK) {
 						report->cause = result(ERR_BUSY, 16);
 					}
-					trace_release_busy(2, "output_consumer", i, &request->uses[i]); return result(ERR_BUSY, 16); // Do not publish cleanup while native last-use owns the arena.
+					trace_release_busy(2, "output_consumer", i, &request->uses[i]);
+					return result(ERR_BUSY, 16); // Do not publish cleanup while native last-use owns the arena.
 				}
 			}
 		}
 		auto &cell = request->control;
 		if (cell.state != ProductionControlState::OWNER_CONSUMED) {
 			if (cell.input.kind != ProductionControlKind::RELEASE) {
-				trace_release_busy(3, "other_immutable_control"); return result(ERR_BUSY, 16); // Never overtake another immutable turn.
+				trace_release_busy(3, "other_immutable_control");
+				return result(ERR_BUSY, 16); // Never overtake another immutable turn.
 			}
 			held = cell.input.budget;
 			serial = cell.serial;
@@ -4761,7 +4846,8 @@ GDExtensionDeviceSessionResultV1 Registry::production_release_v2(GDExtensionProd
 			publish = cell.state == ProductionControlState::PENDING && service_budget_active(offered);
 		} else {
 			if (!service_budget_active(offered)) {
-				trace_release_busy(4, "fresh_budget_inactive"); return result(ERR_BUSY, 16); // Fresh zero/expired input is only metadata.
+				trace_release_busy(4, "fresh_budget_inactive");
+				return result(ERR_BUSY, 16); // Fresh zero/expired input is only metadata.
 			}
 			// Steady-state main-thread fast path: check eligibility FIRST to avoid an
 			// entire redundant dry-run production_release_locked(false) scan over all
@@ -4857,7 +4943,9 @@ GDExtensionDeviceSessionResultV1 Registry::production_release_v2(GDExtensionProd
 					return found_map_failure;
 				}();
 				if (ready.native_error != ERR_BUSY || (!own_tail && !mq_tail) || request->capture_inflight || request->continuation_inflight || (request->compute_list_open || request->draw_list_open) || (report->cause.native_error != OK && !returned_map_failure && !mq_tail) || (!request->cancelled && request->next_action != request->action_count)) {
-					if (ready.native_error == ERR_BUSY) { trace_release_busy(5, "ready_refused"); }
+					if (ready.native_error == ERR_BUSY) {
+						trace_release_busy(5, "ready_refused");
+					}
 					return ready;
 				}
 			}
@@ -4992,9 +5080,13 @@ bool Registry::production_output_pin_matches_locked(const ProductionOutputPin &p
 	return production_output_pin_identity_matches_locked(pin, ref, device) && device_records[pin.request->attachment->device].execution_thread == Thread::get_caller_id();
 }
 Error Registry::production_output_pin_new_work_matches_locked(const ProductionOutputPin &source, RenderingDevice &device, StringName *detail) {
-	if (detail) *detail = StringName();
+	if (detail) {
+		*detail = StringName();
+	}
 	auto fail = [&](Error error, const char *cause) {
-		if (detail) *detail = StringName(cause);
+		if (detail) {
+			*detail = StringName(cause);
+		}
 		return error;
 	};
 	if (source.registry != this || !source.request || !production_output_pin_matches_locked(source, { instance, source.request_serial }, device)) {
@@ -5512,16 +5604,16 @@ bool Registry::production_release_main_fast_path_eligible_locked(const Productio
 #endif
 		const auto &slot = res_ptr[i];
 		if (unlikely(slot.transfer_pending || slot.metadata_data || slot.metadata_consumer ||
-				!slot.output_predecessor_view.is_empty() ||
-				(slot.scene_depth_lease_count != 0 && !on_render_thread) ||
-				slot.retiring || slot.material_pipeline_shader_hold.is_active() || slot.material_pipeline_reservation.is_valid())) {
+					!slot.output_predecessor_view.is_empty() ||
+					(slot.scene_depth_lease_count != 0 && !on_render_thread) ||
+					slot.retiring || slot.material_pipeline_shader_hold.is_active() || slot.material_pipeline_reservation.is_valid())) {
 			return false;
 		}
 		if (unlikely(slot.scene_depth_lease_count != 0)) {
 			++sd_slot_count;
 		}
 		if (unlikely(slot.declaration.ownership == GDEXTENSION_PRODUCTION_CREATED_BY_OWNER_V1 &&
-				!slot.cached_persistent_set && !slot.returned && slot.primary.is_valid())) {
+					!slot.cached_persistent_set && !slot.returned && slot.primary.is_valid())) {
 			return false;
 		}
 		has_pins |= slot.use_count != 0;
@@ -5543,10 +5635,10 @@ bool Registry::production_release_main_fast_path_eligible_locked(const Productio
 #endif
 		const auto &action = act_ptr[i];
 		if (unlikely(action.material_qualification || action.scene_attempt.content.is_valid() ||
-				action.preinput_camera_source.is_valid() || action.scene_cull_capture.is_valid() ||
-				((check_all_camera_sub || action.output_state != ProductionActionCell::OutputState::UNBOUND) &&
-						action.camera_ready_subscriber.registry && !action.camera_ready_subscriber.released) ||
-				(action.preinput_host_prepared && !action.preinput_host_returned))) {
+					action.preinput_camera_source.is_valid() || action.scene_cull_capture.is_valid() ||
+					((check_all_camera_sub || action.output_state != ProductionActionCell::OutputState::UNBOUND) &&
+							action.camera_ready_subscriber.registry && !action.camera_ready_subscriber.released) ||
+					(action.preinput_host_prepared && !action.preinput_host_returned))) {
 			return false;
 		}
 	}
@@ -5658,20 +5750,34 @@ GDExtensionDeviceSessionResultV1 Registry::production_release_locked(ProductionR
 
 	// Temporary first-per-site observation of this ORIGINAL cancelled request.
 	auto trace_release_busy = [&](uint32_t site, const char *field, uint32_t index = UINT32_MAX, const ProductionUseCell *pin = nullptr) {
-		if (!r->cancelled || !Lock::owns(*this)) { return; }
+		if (!r->cancelled || !Lock::owns(*this)) {
+			return;
+		}
 		const char *enabled = std::getenv("ANGE_TRACE_OUTPUT_RELEASE_BUSY");
-		if (!enabled || enabled[0] != '1') { return; }
+		if (!enabled || enabled[0] != '1') {
+			return;
+		}
 		if (const char *target = std::getenv("ANGE_TRACE_OUTPUT_RELEASE_NONCE")) {
-			if (target[0] < '0' || target[0] > '9') { return; }
-			const int saved_errno = errno; errno = 0;
-			char *end = nullptr; const auto wanted = std::strtoull(target, &end, 10);
-			const bool exact = errno == 0 && *end == '\0'; errno = saved_errno;
-			if (!exact || wanted != r->operation.owner_request_nonce) { return; }
+			if (target[0] < '0' || target[0] > '9') {
+				return;
+			}
+			const int saved_errno = errno;
+			errno = 0;
+			char *end = nullptr;
+			const auto wanted = std::strtoull(target, &end, 10);
+			const bool exact = errno == 0 && *end == '\0';
+			errno = saved_errno;
+			if (!exact || wanted != r->operation.owner_request_nonce) {
+				return;
+			}
 		}
 		static std::atomic<uint64_t> emitted{ 0 };
 		const uint64_t bit = uint64_t(1) << site;
-		if (emitted.fetch_or(bit, std::memory_order_relaxed) & bit) { return; }
-		const auto *b = budget; const ProductionServiceUsage *u = usage;
+		if (emitted.fetch_or(bit, std::memory_order_relaxed) & bit) {
+			return;
+		}
+		const auto *b = budget;
+		const ProductionServiceUsage *u = usage;
 		std::fprintf(stderr, "[OUTPUT-RELEASE-BUSY] phase=locked site=%s serial=%llu control=%llu kind=%u state=%u index=%u revision=%llu unread=%u capture=%u continuation=%u effects=%u lost=%u maintenance=%llu release_started=%u release_cursor=%u actions=%u:%u graphs=%u natives=%u source_consumer=%p source_pin=%llu source_owner=%u source_slot=%u source_lease=%llu budget=%u:%u:%u:%u usage_controls_receipts_passes=%u:%u:%u reclaim=%u preserve=%u\n",
 				field, (unsigned long long)r->serial, (unsigned long long)r->control.serial, unsigned(r->control.input.kind), unsigned(r->control.state), index,
 				(unsigned long long)r->revision, r->native_prepared_unread, r->capture_inflight, r->continuation_inflight, unsigned(r->effects_pending), unsigned(r->source_device_lost),
@@ -5683,7 +5789,10 @@ GDExtensionDeviceSessionResultV1 Registry::production_release_locked(ProductionR
 	if (usage) {
 		*usage = {};
 	}
-	if (request.native_prepared_unread) { trace_release_busy(1, "native_prepared_unread"); return result(ERR_BUSY, 16); } // Exact native replies remain with their original owner.
+	if (request.native_prepared_unread) {
+		trace_release_busy(1, "native_prepared_unread");
+		return result(ERR_BUSY, 16);
+	} // Exact native replies remain with their original owner.
 	// Original RT owner must return this hold after pipeline physical return.
 	// Owner/library release cannot reclaim an arena still named by a pipeline.
 	// Fused single pass over r->resources collects rare-path triggers + has_pins.
@@ -5725,216 +5834,230 @@ GDExtensionDeviceSessionResultV1 Registry::production_release_locked(ProductionR
 			return result(ERR_UNAVAILABLE, 16);
 		}
 	} else {
-	for (uint32_t i = 0; i < r->resource_count; ++i) {
+		for (uint32_t i = 0; i < r->resource_count; ++i) {
 #if defined(__GNUC__) || defined(__clang__)
-		if (i + 4u < r->resource_count) {
-			__builtin_prefetch(&r->resources[i + 4u], 0, 1);
-			__builtin_prefetch(reinterpret_cast<const uint8_t *>(&r->resources[i + 4u]) + 128, 0, 1);
-		}
+			if (i + 4u < r->resource_count) {
+				__builtin_prefetch(&r->resources[i + 4u], 0, 1);
+				__builtin_prefetch(reinterpret_cast<const uint8_t *>(&r->resources[i + 4u]) + 128, 0, 1);
+			}
 #endif
-		const auto &resource = r->resources[i];
-		if (unlikely(resource.material_pipeline_shader_hold.is_active() || resource.material_pipeline_reservation.is_valid())) {
-			trace_release_busy(2, "material_pipeline_hold", i); return result(ERR_BUSY, 16);
+			const auto &resource = r->resources[i];
+			if (unlikely(resource.material_pipeline_shader_hold.is_active() || resource.material_pipeline_reservation.is_valid())) {
+				trace_release_busy(2, "material_pipeline_hold", i);
+				return result(ERR_BUSY, 16);
+			}
+			if (unlikely(resource.transfer_pending) && first_transfer_i == UINT32_MAX) {
+				first_transfer_i = i;
+			}
+			if (unlikely(resource.metadata_data || resource.metadata_consumer) && first_meta_i == UINT32_MAX) {
+				first_meta_i = i;
+			}
+			if (unlikely(resource.scene_depth_lease_count != 0) && first_sd_i == UINT32_MAX) {
+				first_sd_i = i;
+			}
+			if (unlikely(!resource.output_predecessor_view.is_empty()) && first_pred_i == UINT32_MAX) {
+				first_pred_i = i;
+			}
+			has_pins |= resource.use_count != 0;
 		}
-		if (unlikely(resource.transfer_pending) && first_transfer_i == UINT32_MAX) {
-			first_transfer_i = i;
-		}
-		if (unlikely(resource.metadata_data || resource.metadata_consumer) && first_meta_i == UINT32_MAX) {
-			first_meta_i = i;
-		}
-		if (unlikely(resource.scene_depth_lease_count != 0) && first_sd_i == UINT32_MAX) {
-			first_sd_i = i;
-		}
-		if (unlikely(!resource.output_predecessor_view.is_empty()) && first_pred_i == UINT32_MAX) {
-			first_pred_i = i;
-		}
-		has_pins |= resource.use_count != 0;
-	}
-	if (r->uses && r->output_consumer_count > 0) {
-		for (uint32_t i = 0, end = r->uses_touched_end(); i < end; ++i) {
-			if (r->uses[i].output_consumer) {
-				trace_release_busy(3, "output_consumer", i, &r->uses[i]); return result(ERR_BUSY, 16); // Actual consumer last-use still owns this arena.
+		if (r->uses && r->output_consumer_count > 0) {
+			for (uint32_t i = 0, end = r->uses_touched_end(); i < end; ++i) {
+				if (r->uses[i].output_consumer) {
+					trace_release_busy(3, "output_consumer", i, &r->uses[i]);
+					return result(ERR_BUSY, 16); // Actual consumer last-use still owns this arena.
+				}
 			}
 		}
-	}
-	if (r->maintenance_serial) {
-		if (!rd || !rd->_thread_safe_.try_lock()) {
-			trace_release_busy(4, "maintenance_rd_lock"); return result(ERR_BUSY, 16);
+		if (r->maintenance_serial) {
+			if (!rd || !rd->_thread_safe_.try_lock()) {
+				trace_release_busy(4, "maintenance_rd_lock");
+				return result(ERR_BUSY, 16);
+			}
+			const bool active = rd->native_disposal_active && r->maintenance_serial == rd->native_disposal_continuation.serial;
+			rd->_thread_safe_.unlock();
+			if (active) {
+				trace_release_busy(5, "maintenance_active");
+				return result(ERR_BUSY, 16); // Finish the original accepted cursor before reclaim.
+			}
+			r->maintenance_serial = 0;
 		}
-		const bool active = rd->native_disposal_active && r->maintenance_serial == rd->native_disposal_continuation.serial;
-		rd->_thread_safe_.unlock();
-		if (active) {
-			trace_release_busy(5, "maintenance_active"); return result(ERR_BUSY, 16); // Finish the original accepted cursor before reclaim.
+		if (r->capture_inflight || r->continuation_inflight || r->effects_pending || r->source_device_lost) {
+			trace_release_busy(6, "inflight_effects_or_device");
+			return result(ERR_BUSY, 16);
 		}
-		r->maintenance_serial = 0;
-	}
-	if (r->capture_inflight || r->continuation_inflight || r->effects_pending || r->source_device_lost) {
-		trace_release_busy(6, "inflight_effects_or_device"); return result(ERR_BUSY, 16);
-	}
-	if (r->graph_count > r->capacity.graph_memberships || r->native_count > r->capacity.native_memberships) {
-		return result(ERR_INVALID_DATA, 16);
-	}
-	for (uint32_t i = 0; i < r->graph_count; ++i) {
-#if defined(__GNUC__) || defined(__clang__)
-		if (i + 4u < r->graph_count) {
-			__builtin_prefetch(&r->graphs[i + 4u], 0, 1);
-		}
-#endif
-		if (unlikely(!r->graphs || r->graphs[i].request != r)) {
+		if (r->graph_count > r->capacity.graph_memberships || r->native_count > r->capacity.native_memberships) {
 			return result(ERR_INVALID_DATA, 16);
 		}
-		if (unlikely(r->graphs[i].pending)) {
-			trace_release_busy(7, "graph_pending", i); return result(ERR_BUSY, 16);
-		}
-	}
-	if (unlikely(first_transfer_i != UINT32_MAX || first_meta_i != UINT32_MAX)) {
-		const uint32_t res_start = MIN(first_transfer_i, first_meta_i);
-		for (uint32_t i = res_start; i < r->resource_count; ++i) {
-			auto &resource = r->resources[i];
-			if (resource.transfer_pending) {
-				trace_release_busy(8, "transfer_pending", i); return result(ERR_BUSY, 16);
+		for (uint32_t i = 0; i < r->graph_count; ++i) {
+#if defined(__GNUC__) || defined(__clang__)
+			if (i + 4u < r->graph_count) {
+				__builtin_prefetch(&r->graphs[i + 4u], 0, 1);
 			}
-			if (!resource.metadata_data && !resource.metadata_consumer) {
-				continue;
-			}
-			if (resource.metadata_kind == 2) {
-				return result(output_metadata_selection_release_locked(*r, resource, rd, reclaim, budget, usage), 16);
-			}
-			if (reclaim || !resource.metadata_generation_bound || !resource.metadata_root_serial || !resource.metadata_consumed_control_serial ||
-					!resource.metadata_consumed_particles || !resource.metadata_consumed_generation || !resource.metadata_data || !resource.metadata_consumer || resource.metadata_returned) {
-				trace_release_busy(9, "metadata_owner_bound", i); return result(ERR_BUSY, 16);
-			}
-			// Host readiness may admit only this exact consumed tail. Reclaim and
-			// zero-budget inspection never destroy an owner or return its allocation.
-			if (!budget && !usage) {
-				return result(OK);
-			}
-			if (!rd || !rd->native_immutable_is_render_thread() || !r->attachment || device_records[r->attachment->device].execution_thread != Thread::get_caller_id() ||
-					!budget || !usage || !service_budget_active(*budget) || !budget->passes || !budget->receipts) {
-				trace_release_busy(10, "metadata_budget_or_thread", i); return result(ERR_BUSY, 16);
-			}
-			if (r->control.state != ProductionControlState::EXECUTING || r->control.input.kind != ProductionControlKind::RELEASE || r->control.input.request_serial != r->serial || r->control.serial <= resource.metadata_consumed_control_serial) {
-				return result(ERR_UNAUTHORIZED, 16);
-			}
-			if (r->revision == UINT64_MAX) {
-				return result(ERR_PARAMETER_RANGE_ERROR, 16);
-			}
-			auto *storage = RendererRD::ParticlesStorage::get_singleton();
-			const RID particles_rid = RID::from_uint64(resource.metadata_consumed_particles);
-			auto *particles = storage ? storage->particles_owner.get_or_null(particles_rid) : nullptr;
-			auto *owner = particles ? particles->external : nullptr;
-			if (!owner || static_cast<void *>(owner) != resource.metadata_data || &owner->metadata_lease != resource.metadata_consumer ||
-					owner->metadata_lease.registry != this || owner->metadata_lease.request != r || owner->metadata_lease.request_serial != r->serial ||
-					owner->metadata_lease.resource_slot != i || owner->metadata_lease.data != resource.metadata_data ||
-					owner->device != rd || owner->generation_registry != this || owner->generation_request.registry_instance != instance ||
-					owner->generation_request.handle_serial != r->serial || owner->generation_root_serial != resource.metadata_root_serial ||
-					owner->generation != resource.metadata_consumed_generation || !owner->generation_pin.is_empty() ||
-					owner->state != RendererRD::ExternalOutputOwner::GenerationState::RELEASED || owner->generation_selection_unpublished ||
-					owner->surface_cells || owner->view_cells || owner->read_cells || owner->generation_meshes || owner->generation_materials ||
-					owner->preparation_rows || owner->preparation_capacity || owner->has_generation_selection_custody() ||
-					owner->surface_capacity || owner->view_capacity || owner->read_capacity || owner->has_live_slots()) {
+#endif
+			if (unlikely(!r->graphs || r->graphs[i].request != r)) {
 				return result(ERR_INVALID_DATA, 16);
 			}
-			// Pin the original arena across real dependency notifications and metadata
-			// return. Never call particles_free or its destructor under Registry.
+			if (unlikely(r->graphs[i].pending)) {
+				trace_release_busy(7, "graph_pending", i);
+				return result(ERR_BUSY, 16);
+			}
+		}
+		if (unlikely(first_transfer_i != UINT32_MAX || first_meta_i != UINT32_MAX)) {
+			const uint32_t res_start = MIN(first_transfer_i, first_meta_i);
+			for (uint32_t i = res_start; i < r->resource_count; ++i) {
+				auto &resource = r->resources[i];
+				if (resource.transfer_pending) {
+					trace_release_busy(8, "transfer_pending", i);
+					return result(ERR_BUSY, 16);
+				}
+				if (!resource.metadata_data && !resource.metadata_consumer) {
+					continue;
+				}
+				if (resource.metadata_kind == 2) {
+					return result(output_metadata_selection_release_locked(*r, resource, rd, reclaim, budget, usage), 16);
+				}
+				if (reclaim || !resource.metadata_generation_bound || !resource.metadata_root_serial || !resource.metadata_consumed_control_serial ||
+						!resource.metadata_consumed_particles || !resource.metadata_consumed_generation || !resource.metadata_data || !resource.metadata_consumer || resource.metadata_returned) {
+					trace_release_busy(9, "metadata_owner_bound", i);
+					return result(ERR_BUSY, 16);
+				}
+				// Host readiness may admit only this exact consumed tail. Reclaim and
+				// zero-budget inspection never destroy an owner or return its allocation.
+				if (!budget && !usage) {
+					return result(OK);
+				}
+				if (!rd || !rd->native_immutable_is_render_thread() || !r->attachment || device_records[r->attachment->device].execution_thread != Thread::get_caller_id() ||
+						!budget || !usage || !service_budget_active(*budget) || !budget->passes || !budget->receipts) {
+					trace_release_busy(10, "metadata_budget_or_thread", i);
+					return result(ERR_BUSY, 16);
+				}
+				if (r->control.state != ProductionControlState::EXECUTING || r->control.input.kind != ProductionControlKind::RELEASE || r->control.input.request_serial != r->serial || r->control.serial <= resource.metadata_consumed_control_serial) {
+					return result(ERR_UNAUTHORIZED, 16);
+				}
+				if (r->revision == UINT64_MAX) {
+					return result(ERR_PARAMETER_RANGE_ERROR, 16);
+				}
+				auto *storage = RendererRD::ParticlesStorage::get_singleton();
+				const RID particles_rid = RID::from_uint64(resource.metadata_consumed_particles);
+				auto *particles = storage ? storage->particles_owner.get_or_null(particles_rid) : nullptr;
+				auto *owner = particles ? particles->external : nullptr;
+				if (!owner || static_cast<void *>(owner) != resource.metadata_data || &owner->metadata_lease != resource.metadata_consumer ||
+						owner->metadata_lease.registry != this || owner->metadata_lease.request != r || owner->metadata_lease.request_serial != r->serial ||
+						owner->metadata_lease.resource_slot != i || owner->metadata_lease.data != resource.metadata_data ||
+						owner->device != rd || owner->generation_registry != this || owner->generation_request.registry_instance != instance ||
+						owner->generation_request.handle_serial != r->serial || owner->generation_root_serial != resource.metadata_root_serial ||
+						owner->generation != resource.metadata_consumed_generation || !owner->generation_pin.is_empty() ||
+						owner->state != RendererRD::ExternalOutputOwner::GenerationState::RELEASED || owner->generation_selection_unpublished ||
+						owner->surface_cells || owner->view_cells || owner->read_cells || owner->generation_meshes || owner->generation_materials ||
+						owner->preparation_rows || owner->preparation_capacity || owner->has_generation_selection_custody() ||
+						owner->surface_capacity || owner->view_capacity || owner->read_capacity || owner->has_live_slots()) {
+					return result(ERR_INVALID_DATA, 16);
+				}
+				// Pin the original arena across real dependency notifications and metadata
+				// return. Never call particles_free or its destructor under Registry.
+				++r->capture_inflight;
+				++usage->passes;
+				++usage->receipts;
+				unlock_mutex_for_call();
+				storage->particles_free(particles_rid);
+				relock_mutex_after_call();
+				--r->capture_inflight;
+				if (storage->owns_particles(particles_rid) || !resource.metadata_returned || resource.metadata_data || resource.metadata_consumer) {
+					trace_release_busy(11, "metadata_destruction_pending", i);
+					return result(ERR_BUSY, 16);
+				}
+				trace_release_busy(12, "metadata_owner_returned_one", i);
+				return result(ERR_BUSY, 16); // One real owner destruction per paid turn.
+			}
+		}
+		for (uint32_t i = 0; i < r->native_count; ++i) {
+#if defined(__GNUC__) || defined(__clang__)
+			if (i + 4u < r->native_count) {
+				__builtin_prefetch(&r->natives[i + 4u], 0, 1);
+			}
+#endif
+			const ProductionNativeCell *owner = nullptr;
+			const Error error = production_native_owner_locked(*r, i, owner, true);
+			if (unlikely(error != OK)) {
+				return result(error, 16);
+			}
+			if (r->natives[i].owner_index != i) {
+				continue;
+			}
+			if (owner->member.source.issue == RDD::IssueFact::NotIssued) {
+				if (owner->member.retained || owner->member.owner_released) {
+					return result(ERR_INVALID_DATA, 16);
+				}
+				continue;
+			}
+			native_issued = true;
+			if (owner->observation.state != NativeSourceObservation::State::Complete || !owner->member.retained) {
+				trace_release_busy(13, "native_observation_incomplete", i);
+				return result(ERR_BUSY, 16);
+			}
+			native_refs_pending |= !owner->member.owner_released;
+		}
+		if (native_issued && (!rd || !r->attachment || !device_records[r->attachment->device].live)) {
+			return result(ERR_UNAVAILABLE, 16);
+		}
+		for (uint32_t i = 0, end = MIN(r->resource_count, r->capacity.return_cells); i < end; ++i) {
+			if (r->returns[i].pending) {
+				trace_release_busy(14, "return_cell_pending", i);
+				return result(ERR_BUSY, 16);
+			}
+		}
+		for (uint32_t i = 0; i < r->readback_count; ++i) {
+			if (r->readbacks[i].source.issued && r->readbacks[i].source.returned != r->readbacks[i].source.issued) {
+				trace_release_busy(15, "readback_unreturned", i);
+				return result(ERR_BUSY, 16);
+			}
+		}
+		const bool check_all_camera_sub = r->has_native_output_action;
+		for (uint32_t i = 0; i < r->action_count; ++i) {
+#if defined(__GNUC__) || defined(__clang__)
+			if (i + 4u < r->action_count) {
+				__builtin_prefetch(&r->actions[i + 4u], 0, 1);
+				__builtin_prefetch(reinterpret_cast<const uint8_t *>(&r->actions[i + 4u]) + 128, 0, 1);
+			}
+#endif
+			auto &action = r->actions[i];
+			if (unlikely(first_action_tail_i == UINT32_MAX &&
+						((r->material_qualification_action_count > 0 && action.material_qualification) ||
+								(action.preinput_host_prepared && !action.preinput_host_returned) ||
+								((check_all_camera_sub || action.output_state != ProductionActionCell::OutputState::UNBOUND) &&
+										action.camera_ready_subscriber.registry && !action.camera_ready_subscriber.released) ||
+								!action.preinput_camera_source.is_null() || !action.scene_cull_capture.is_null()))) {
+				first_action_tail_i = i;
+			}
+			auto &content = action.scene_attempt.content;
+			if (likely(!content.is_valid())) {
+				continue;
+			}
+			if (reclaim) {
+				return result(ERR_BUSY, 16);
+			}
+			if (!budget && !usage) {
+				return result(OK);
+			} // Readiness only, no owner call.
+			if (!budget || !usage || !service_budget_active(*budget) || usage->passes >= MIN(budget->passes, 64u) || usage->receipts >= MIN(budget->receipts, 128u)) {
+				return result(ERR_BUSY, 16);
+			}
 			++r->capture_inflight;
 			++usage->passes;
 			++usage->receipts;
+			Ref<SceneReadContent> returning = content;
 			unlock_mutex_for_call();
-			storage->particles_free(particles_rid);
+			const Error returned = returning->return_after_reads();
+			relock_mutex_after_call();
+			if (returned == OK) {
+				content.unref();
+			} // returning still pins destructor.
+			unlock_mutex_for_call();
+			returning.unref(); // Native owner destruction never runs under Registry.
 			relock_mutex_after_call();
 			--r->capture_inflight;
-			if (storage->owns_particles(particles_rid) || !resource.metadata_returned || resource.metadata_data || resource.metadata_consumer) {
-				trace_release_busy(11, "metadata_destruction_pending", i); return result(ERR_BUSY, 16);
-			}
-			trace_release_busy(12, "metadata_owner_returned_one", i); return result(ERR_BUSY, 16); // One real owner destruction per paid turn.
+			return result(returned == OK ? ERR_BUSY : returned, 16); // One charged owner return per turn.
 		}
-	}
-	for (uint32_t i = 0; i < r->native_count; ++i) {
-#if defined(__GNUC__) || defined(__clang__)
-		if (i + 4u < r->native_count) {
-			__builtin_prefetch(&r->natives[i + 4u], 0, 1);
-		}
-#endif
-		const ProductionNativeCell *owner = nullptr;
-		const Error error = production_native_owner_locked(*r, i, owner, true);
-		if (unlikely(error != OK)) {
-			return result(error, 16);
-		}
-		if (r->natives[i].owner_index != i) {
-			continue;
-		}
-		if (owner->member.source.issue == RDD::IssueFact::NotIssued) {
-			if (owner->member.retained || owner->member.owner_released) {
-				return result(ERR_INVALID_DATA, 16);
-			}
-			continue;
-		}
-		native_issued = true;
-		if (owner->observation.state != NativeSourceObservation::State::Complete || !owner->member.retained) {
-			trace_release_busy(13, "native_observation_incomplete", i); return result(ERR_BUSY, 16);
-		}
-		native_refs_pending |= !owner->member.owner_released;
-	}
-	if (native_issued && (!rd || !r->attachment || !device_records[r->attachment->device].live)) {
-		return result(ERR_UNAVAILABLE, 16);
-	}
-	for (uint32_t i = 0, end = MIN(r->resource_count, r->capacity.return_cells); i < end; ++i) {
-		if (r->returns[i].pending) {
-			trace_release_busy(14, "return_cell_pending", i); return result(ERR_BUSY, 16);
-		}
-	}
-	for (uint32_t i = 0; i < r->readback_count; ++i) {
-		if (r->readbacks[i].source.issued && r->readbacks[i].source.returned != r->readbacks[i].source.issued) {
-			trace_release_busy(15, "readback_unreturned", i); return result(ERR_BUSY, 16);
-		}
-	}
-	const bool check_all_camera_sub = r->has_native_output_action;
-	for (uint32_t i = 0; i < r->action_count; ++i) {
-#if defined(__GNUC__) || defined(__clang__)
-		if (i + 4u < r->action_count) {
-			__builtin_prefetch(&r->actions[i + 4u], 0, 1);
-			__builtin_prefetch(reinterpret_cast<const uint8_t *>(&r->actions[i + 4u]) + 128, 0, 1);
-		}
-#endif
-		auto &action = r->actions[i];
-		if (unlikely(first_action_tail_i == UINT32_MAX &&
-					((r->material_qualification_action_count > 0 && action.material_qualification) ||
-							(action.preinput_host_prepared && !action.preinput_host_returned) ||
-							((check_all_camera_sub || action.output_state != ProductionActionCell::OutputState::UNBOUND) &&
-									action.camera_ready_subscriber.registry && !action.camera_ready_subscriber.released) ||
-							!action.preinput_camera_source.is_null() || !action.scene_cull_capture.is_null()))) {
-			first_action_tail_i = i;
-		}
-		auto &content = action.scene_attempt.content;
-		if (likely(!content.is_valid())) {
-			continue;
-		}
-		if (reclaim) {
-			return result(ERR_BUSY, 16);
-		}
-		if (!budget && !usage) {
-			return result(OK);
-		} // Readiness only, no owner call.
-		if (!budget || !usage || !service_budget_active(*budget) || usage->passes >= MIN(budget->passes, 64u) || usage->receipts >= MIN(budget->receipts, 128u)) {
-			return result(ERR_BUSY, 16);
-		}
-		++r->capture_inflight;
-		++usage->passes;
-		++usage->receipts;
-		Ref<SceneReadContent> returning = content;
-		unlock_mutex_for_call();
-		const Error returned = returning->return_after_reads();
-		relock_mutex_after_call();
-		if (returned == OK) {
-			content.unref();
-		} // returning still pins destructor.
-		unlock_mutex_for_call();
-		returning.unref(); // Native owner destruction never runs under Registry.
-		relock_mutex_after_call();
-		--r->capture_inflight;
-		return result(returned == OK ? ERR_BUSY : returned, 16); // One charged owner return per turn.
-	}
 	}
 	if (unlikely(first_sd_i != UINT32_MAX)) {
 		for (uint32_t i = first_sd_i; i < r->resource_count; ++i) {
@@ -6018,12 +6141,20 @@ GDExtensionDeviceSessionResultV1 Registry::production_release_locked(ProductionR
 	if (unlikely(first_pred_i != UINT32_MAX)) {
 		for (uint32_t i = first_pred_i; i < r->resource_count; ++i) {
 			auto &view = r->resources[i].output_predecessor_view;
-			if (view.is_empty()) { continue; }
-			if (reclaim) { return result(ERR_BUSY, 16); }
-			if (!budget && !usage) { return result(OK); } // Pure readiness, no source return.
+			if (view.is_empty()) {
+				continue;
+			}
+			if (reclaim) {
+				return result(ERR_BUSY, 16);
+			}
+			if (!budget && !usage) {
+				return result(OK);
+			} // Pure readiness, no source return.
 			if (!rd || !rd->native_immutable_is_render_thread() || !budget || !usage || !service_budget_active(*budget) ||
 					usage->passes >= MIN(budget->passes, 64u) || usage->receipts >= MIN(budget->receipts, 128u) ||
-					!rd->_thread_safe_.try_lock()) { return result(ERR_BUSY, 16); }
+					!rd->_thread_safe_.try_lock()) {
+				return result(ERR_BUSY, 16);
+			}
 			++usage->passes;
 			++usage->receipts;
 			const Error returned = production_output_view_return_locked(view);
@@ -6167,7 +6298,9 @@ GDExtensionDeviceSessionResultV1 Registry::production_release_locked(ProductionR
 			cell.member = returned_member;
 			--r->capture_inflight;
 			if (cell.release_error != returned || returned == OK) {
-				if (r->release_ready.revision == r->revision) { ++r->release_ready.revision; }
+				if (r->release_ready.revision == r->revision) {
+					++r->release_ready.revision;
+				}
 				++r->revision;
 			}
 			cell.release_error = returned;
@@ -6273,7 +6406,9 @@ GDExtensionDeviceSessionResultV1 Registry::production_release_locked(ProductionR
 		}
 	}
 	if (preserve_arena) {
-		if (locked) { rd->_thread_safe_.unlock(); }
+		if (locked) {
+			rd->_thread_safe_.unlock();
+		}
 		return result(OK); // Owner-step facts returned; arena is not yet reclaimed.
 	}
 	e = production_unpin_resources_locked(*r);
@@ -7076,7 +7211,9 @@ GDExtensionDeviceSessionResultV1 Registry::production_close(GDExtensionProductio
 		return result(ERR_BUSY, 16);
 	}
 	if (a->camera_ready_relay.serial && !a->camera_ready_relay_closed) {
-		if (find_normal_relay_locked(a->camera_ready_relay)) { return result(ERR_BUSY, 16); }
+		if (find_normal_relay_locked(a->camera_ready_relay)) {
+			return result(ERR_BUSY, 16);
+		}
 		// Original forget is possible only after actual holder closure.
 		a->camera_ready_closed = a->camera_ready_relay_closed = true;
 	}
@@ -7284,7 +7421,9 @@ Error Registry::production_control_accept(GDExtensionProductionRequestRefV1 ref,
 		return ERR_PARAMETER_RANGE_ERROR;
 	}
 	const bool owner_only = kind == ProductionControlKind::RELEASE && service_budget_active(limit) && production_release_owner_tail_locked(*r, rd, true);
-	if (!owner_only) { r->release_ready = {}; }
+	if (!owner_only) {
+		r->release_ready = {};
+	}
 	cell = {};
 	cell.serial = r->next_control_serial;
 	r->next_control_serial = cell.serial == UINT64_MAX ? 0 : cell.serial + 1;
@@ -7314,7 +7453,9 @@ Error Registry::production_control_schedule(GDExtensionProductionRequestRefV1 re
 		return drain_trace.result(OK, "existing_control");
 	}
 	if (cell.input.release_owner_only) {
-		if (this != &get_singleton() || cell.input.kind != ProductionControlKind::RELEASE || cell.input.request_serial != r->serial || cell.input.record_generation != r->operation.record_generation) { return drain_trace.result(ERR_INVALID_DATA, "owner_phase_identity_rejected"); }
+		if (this != &get_singleton() || cell.input.kind != ProductionControlKind::RELEASE || cell.input.request_serial != r->serial || cell.input.record_generation != r->operation.record_generation) {
+			return drain_trace.result(ERR_INVALID_DATA, "owner_phase_identity_rejected");
+		}
 		cell.record_history.schedule_attempted = true;
 		cell.record_history.queue_possible = false;
 		cell.record_history.admitted = true;
@@ -7354,7 +7495,9 @@ bool Registry::production_native_record_reject_wait_locked(ProductionRequest &re
 	if (!request.serial || !request.attachment || request.contract_version != 2 || !request.native_prepared_executor || (!request.frozen && !request.native_static_sealed) ||
 			!cell.serial || cell.state != ProductionControlState::QUEUED || !cell.scene_waiting || cell.input.kind != ProductionControlKind::RECORD ||
 			cell.input.request_serial != request.serial || cell.input.record_generation != request.operation.record_generation ||
-			!cell.record_history.admitted || request.capture_inflight || request.continuation_inflight) { return false; }
+			!cell.record_history.admitted || request.capture_inflight || request.continuation_inflight) {
+		return false;
+	}
 	// CQMT transferred this exact original admitted mailbox to window waiting.
 	// No current native window is supplied: original receive refuses before its
 	// CallbackScope/body, retaining all prior effects/segment/ACK obligations.
@@ -7374,25 +7517,39 @@ void Registry::production_control_execute_locked(ProductionRequest &request, Ren
 	switch (cell.input.kind) {
 		case ProductionControlKind::RECORD:
 			if (cell.input.output_cancel) {
-				if (!service_budget_active(cell.input.budget)) { cell.output.result = result(ERR_BUSY); break; }
+				if (!service_budget_active(cell.input.budget)) {
+					cell.output.result = result(ERR_BUSY);
+					break;
+				}
 				cell.output.service_usage = { 1, 1, 1 };
 			}
-			if (request.native_stage_control == cell.serial) { cell.output.service_usage = { 1, 1, 1 }; }
-			if (request.native_prepared_executor && !cell.input.output_cancel) { cell.output.segment = request.segment; } // Recording refusal preserves prior known prefix/ACK custody.
+			if (request.native_stage_control == cell.serial) {
+				cell.output.service_usage = { 1, 1, 1 };
+			}
+			if (request.native_prepared_executor && !cell.input.output_cancel) {
+				cell.output.segment = request.segment;
+			} // Recording refusal preserves prior known prefix/ACK custody.
 			if (request.native_batch_enabled && !cell.input.output_cancel && rd && p_native_invocation) {
-				request.native_batch_control = cell.serial; request.native_batch_head = request.native_batch_tail = request.native_batch_read_cursor = 0;
-				request.native_batch_read_started = false; request.native_batch_pending_ack = 0;
+				request.native_batch_control = cell.serial;
+				request.native_batch_head = request.native_batch_tail = request.native_batch_read_cursor = 0;
+				request.native_batch_read_started = false;
+				request.native_batch_pending_ack = 0;
 				for (;;) {
 					const uint32_t before_action = request.next_action, before_graph = request.graph_count;
 					request.native_batch_continue = false;
 					const Error received = production_record_receive_locked(request, *rd, p_native_invocation);
 					cell.output.result = result(received);
 					if (received != OK || !request.native_batch_continue || request.next_action >= request.action_count || request.effects_pending || request.source_device_lost || request.cancelled ||
-							(request.next_action == before_action && request.graph_count == before_graph)) { break; }
-					if (production_native_stage_charge_locked(request, false) != OK) { break; }
+							(request.next_action == before_action && request.graph_count == before_graph)) {
+						break;
+					}
+					if (production_native_stage_charge_locked(request, false) != OK) {
+						break;
+					}
 					// Additional actual frame: original control remains EXECUTING;
 					// no fabricated owner consume/application/ACK occurs here.
-					++cell.output.service_usage.passes; ++cell.output.service_usage.receipts;
+					++cell.output.service_usage.passes;
+					++cell.output.service_usage.receipts;
 				}
 			} else {
 				cell.output.result = result(rd ? production_record_receive_locked(request, *rd, p_native_invocation) : ERR_UNAVAILABLE);

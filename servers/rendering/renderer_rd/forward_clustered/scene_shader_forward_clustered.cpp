@@ -29,12 +29,12 @@
 /**************************************************************************/
 
 #include "scene_shader_forward_clustered.h"
-#include "servers/rendering/renderer_rd/storage_rd/external_output_config.h"
 
 #include "core/config/project_settings.h"
 #include "core/math/math_defs.h"
 #include "servers/rendering/renderer_rd/forward_clustered/render_forward_clustered.h"
 #include "servers/rendering/renderer_rd/renderer_compositor_rd.h"
+#include "servers/rendering/renderer_rd/storage_rd/external_output_config.h"
 #include "servers/rendering/renderer_rd/storage_rd/external_output_packet.h"
 #include "servers/rendering/renderer_rd/storage_rd/material_storage.h"
 
@@ -268,7 +268,9 @@ void SceneShaderForwardClustered::ShaderData::set_code(const String &p_code) {
 		native_features_need_inverse = uses_inverse_model_matrix || uses_alpha_hash;
 		native_material_recipe_rejections = 0;
 		auto reject = [&](bool condition, NativeMaterialRecipeRejection reason) {
-			if (condition) { native_material_recipe_rejections |= reason; }
+			if (condition) {
+				native_material_recipe_rejections |= reason;
+			}
 		};
 		reject(uses_vertex, MATERIAL_RECIPE_VERTEX_WRITE);
 		reject(!instance192_shader_supported(), MATERIAL_RECIPE_VERTEX_MODE);
@@ -301,7 +303,9 @@ Error SceneShaderForwardClustered::ShaderData::get_native_instance192_shader_fea
 	using Output = RendererRD::ExternalOutputConfig;
 	const bool transparent = uses_alpha_pass();
 	features.output_pass_mask = transparent ? Output::PASS_TRANSPARENT : Output::PASS_OPAQUE;
-	if (!transparent || uses_depth_in_alpha_pass()) { features.output_pass_mask |= Output::PASS_DEPTH | Output::PASS_SHADOW; }
+	if (!transparent || uses_depth_in_alpha_pass()) {
+		features.output_pass_mask |= Output::PASS_DEPTH | Output::PASS_SHADOW;
+	}
 	features.output_pass_mask |= Output::PASS_PROBE;
 	r_features = features;
 	return OK;
@@ -396,7 +400,7 @@ void SceneShaderForwardClustered::ShaderData::_create_pipeline(PipelineKey p_pip
 }
 
 Error SceneShaderForwardClustered::ShaderData::get_external_pipeline_key(const RendererRD::ExternalPacketPipelineRequest &request, RSE::PrimitiveType p_primitive,
-        bool p_instance192, bool p_indexed144, bool p_transparent, PipelineKey &r_key, bool p_instance64) {
+		bool p_instance192, bool p_indexed144, bool p_transparent, PipelineKey &r_key, bool p_instance64) {
 	using namespace RendererRD;
 	if (request.backend != ExternalPacketPipelineRequest::Backend::CLUSTERED || request.view_count != 1 ||
 			request.version >= SceneShaderForwardClustered::PIPELINE_VERSION_MAX || p_primitive >= RSE::PRIMITIVE_MAX ||
@@ -442,7 +446,7 @@ Error SceneShaderForwardClustered::ShaderData::get_external_pipeline_key(const R
 }
 
 SceneShaderForwardClustered::ShaderData::NativePipelineValueState SceneShaderForwardClustered::ShaderData::_build_native_pipeline_value_state(
-        PipelineKey p_pipeline_key, RD::TextureSamples p_samples, bool p_emulate_point_size, bool p_depth_prepass) const {
+		PipelineKey p_pipeline_key, RD::TextureSamples p_samples, bool p_emulate_point_size, bool p_depth_prepass) const {
 	// Color pass -> attachment 0: Color/Diffuse, attachment 1: Separate Specular, attachment 2: Motion Vectors
 	RD::PipelineColorBlendState::Attachment blend_attachment = blend_mode_to_blend_attachment(BlendMode(blend_mode));
 	RD::PipelineColorBlendState blend_state_color_blend;
@@ -631,8 +635,8 @@ SceneShaderForwardClustered::ShaderData::NativePipelineValueState SceneShaderFor
 }
 
 Error SceneShaderForwardClustered::ShaderData::get_external_pipeline_value_plan(const RendererRD::ExternalPacketPipelineRequest &request, RSE::PrimitiveType p_primitive,
-        bool p_instance192, bool p_indexed144, RID p_expected_ready_shader,
-        const RendererRD::MeshStorage::NativeSurfaceHold &p_source, NativePipelineValuePlan &r_plan, bool p_recipe_static_set1, bool p_instance64) {
+		bool p_instance192, bool p_indexed144, RID p_expected_ready_shader,
+		const RendererRD::MeshStorage::NativeSurfaceHold &p_source, NativePipelineValuePlan &r_plan, bool p_recipe_static_set1, bool p_instance64) {
 	auto *rd = RD::get_singleton();
 	if (!rd || !rd->native_immutable_is_render_thread()) {
 		return ERR_UNAUTHORIZED;
@@ -696,18 +700,18 @@ RID SceneShaderForwardClustered::ShaderData::create_native_pipeline_checked(Pipe
 		return RID();
 	}
 	if ((p_observed.key.version != p_pipeline_key.version ||
-			p_observed.key.framebuffer_format_id != p_pipeline_key.framebuffer_format_id ||
-			p_observed.key.primitive_type != p_pipeline_key.primitive_type ||
-			p_observed.key.cull_mode != p_pipeline_key.cull_mode ||
-			p_observed.key.wireframe != p_pipeline_key.wireframe ||
-			p_observed.key.ubershader != p_pipeline_key.ubershader ||
-			p_observed.key.instance192 != p_pipeline_key.instance192 ||
-			p_observed.key.instance64 != p_pipeline_key.instance64 ||
-			p_observed.key.indexed144 != p_pipeline_key.indexed144 ||
-			p_observed.key.shader_specialization.packed_0 != p_pipeline_key.shader_specialization.packed_0 ||
-			p_observed.key.shader_specialization.packed_1 != p_pipeline_key.shader_specialization.packed_1 ||
-			p_observed.key.shader_specialization.packed_2 != p_pipeline_key.shader_specialization.packed_2 ||
-			p_observed.key.color_pass_flags != p_pipeline_key.color_pass_flags)) {
+				p_observed.key.framebuffer_format_id != p_pipeline_key.framebuffer_format_id ||
+				p_observed.key.primitive_type != p_pipeline_key.primitive_type ||
+				p_observed.key.cull_mode != p_pipeline_key.cull_mode ||
+				p_observed.key.wireframe != p_pipeline_key.wireframe ||
+				p_observed.key.ubershader != p_pipeline_key.ubershader ||
+				p_observed.key.instance192 != p_pipeline_key.instance192 ||
+				p_observed.key.instance64 != p_pipeline_key.instance64 ||
+				p_observed.key.indexed144 != p_pipeline_key.indexed144 ||
+				p_observed.key.shader_specialization.packed_0 != p_pipeline_key.shader_specialization.packed_0 ||
+				p_observed.key.shader_specialization.packed_1 != p_pipeline_key.shader_specialization.packed_1 ||
+				p_observed.key.shader_specialization.packed_2 != p_pipeline_key.shader_specialization.packed_2 ||
+				p_observed.key.color_pass_flags != p_pipeline_key.color_pass_flags)) {
 		r_factory_error = ERR_INVALID_DATA;
 		return RID();
 	}
@@ -728,7 +732,6 @@ RID SceneShaderForwardClustered::ShaderData::create_native_pipeline_checked(Pipe
 			"SPEC PACKED #0:", p_pipeline_key.shader_specialization.packed_0,
 			"WIREFRAME:", p_pipeline_key.wireframe);
 #endif
-
 
 	const auto &state = p_observed.state;
 	const auto &primitive_rd = state.primitive;
@@ -779,8 +782,8 @@ RID SceneShaderForwardClustered::ShaderData::create_native_pipeline(PipelineKey 
 			+[](void *owner, const RendererRD::NativePipelineFactoryInput &input, Error &r_factory_error) -> RID {
 				auto &output = *static_cast<RendererRD::ExternalPipelinePreparation *>(owner);
 				const RID pipeline = output._create_pipeline(input.shader, input.framebuffer_format, input.vertex_format,
-					input.primitive, input.raster, input.multisample, input.depth_stencil, input.blend,
-					input.dynamic_state, input.render_pass, input.specialization);
+						input.primitive, input.raster, input.multisample, input.depth_stencil, input.blend,
+						input.dynamic_state, input.render_pass, input.specialization);
 				r_factory_error = output.last_error;
 				return pipeline;
 			} };
@@ -905,7 +908,8 @@ Error SceneShaderForwardClustered::ShaderData::get_native_shader_if_ready(Pipeli
 		}
 	}
 	uint32_t shader_index = _get_shader_version(p_pipeline_version, p_color_pass_flags, p_ubershader);
-	shader_index += p_instance192 ? INSTANCE192_VARIANT_OFFSET : p_indexed144 ? INDEXED144_VARIANT_OFFSET : 0;
+	shader_index += p_instance192 ? INSTANCE192_VARIANT_OFFSET : p_indexed144 ? INDEXED144_VARIANT_OFFSET
+																			  : 0;
 	return s->shader.version_get_native_shader_if_ready(version, shader_index, r_shader, r_input_mask);
 }
 

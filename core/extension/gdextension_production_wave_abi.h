@@ -35,7 +35,7 @@
 // Must remain byte-for-byte ABI-identical to:
 //   ANGE_p0_joint/src/godot/particle/ange_production_wave_abi.h
 
-#include "gdextension_external_output_interface.h"
+#include "core/extension/gdextension_external_output_interface.h"
 
 #include <cstddef>
 #include <cstdint>

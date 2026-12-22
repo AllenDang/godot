@@ -30,14 +30,14 @@
 
 #pragma once
 
-#include <atomic>
-
 #include "drivers/metal/metal_allocator.h"
 #include "drivers/metal/metal_buffer_size_table.h"
 #include "drivers/metal/metal_device_properties.h"
 #include "drivers/metal/metal_utils.h"
 #include "drivers/metal/pixel_formats.h"
 #include "drivers/metal/sha256_digest.h"
+
+#include <atomic>
 
 #ifdef DEBUG_ENABLED
 #include "core/os/os.h"

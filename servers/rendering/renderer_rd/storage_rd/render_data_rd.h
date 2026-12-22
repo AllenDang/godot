@@ -43,7 +43,6 @@ class RenderDataRD : public RenderData {
 	friend class RendererSceneRenderRD;
 	const RendererViewport::CameraInvocationScope *native_invocation = nullptr;
 
-
 	static bool camera_payload_matches(const RendererSceneRender::CameraData &p_a, const RendererSceneRender::CameraData &p_b) {
 		if (p_a.source_viewport != p_b.source_viewport || p_a.source_view_id != p_b.source_view_id ||
 				p_a.source_view_epoch != p_b.source_view_epoch || p_a.source_capture_ordinal != p_b.source_capture_ordinal ||

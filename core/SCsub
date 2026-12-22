@@ -4,7 +4,7 @@ from misc.utility.scons_hints import *
 import os
 
 import core_builders
-import engine_build_identity
+import engine_build_identity  # noqa: F401
 
 Export("engine_build_identity")
 

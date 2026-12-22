@@ -33,7 +33,7 @@
 /* ABI definitions are generated solely from gdextension_interface.json. */
 #ifndef GDEXTENSION_EXTERNAL_OUTPUT_TYPED_V1_H
 #define GDEXTENSION_EXTERNAL_OUTPUT_TYPED_V1_H
-#include "gdextension_interface.gen.h"
+#include "core/extension/gdextension_interface.gen.h"
 
 typedef GDExtensionInterfaceDeviceSessionOutputCreateV1 GDExtensionInterfaceOutputCreateV1;
 typedef GDExtensionInterfaceDeviceSessionOutputSealV1 GDExtensionInterfaceOutputSealV1;

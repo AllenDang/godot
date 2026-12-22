@@ -38,9 +38,9 @@
 #include "servers/display/display_server.h"
 #include "servers/rendering/render_capture_test_hooks.h"
 #include "servers/rendering/renderer_canvas_cull.h"
+#include "servers/rendering/renderer_rd/storage_rd/scene_connect_config.h"
 #include "servers/rendering/renderer_scene_cull.h"
 #include "servers/rendering/rendering_device.h"
-#include "servers/rendering/renderer_rd/storage_rd/scene_connect_config.h"
 #include "servers/rendering/rendering_server_globals.h"
 
 #include "modules/modules_enabled.gen.h"
@@ -103,7 +103,9 @@ Dictionary RenderingServerDefault::particles_scene_connect(RID p_receiver_instan
 	Dictionary result;
 	result["error"] = ERR_UNAVAILABLE;
 	result["detail"] = StringName("WaitingPhase");
-	if (!is_on_render_thread()) return result;
+	if (!is_on_render_thread()) {
+		return result;
+	}
 	RendererRD::SceneConnectConfig config;
 	StringName detail;
 	if (!RendererRD::SceneConnectConfig::parse(p_config, config, detail)) {
@@ -116,19 +118,21 @@ Dictionary RenderingServerDefault::particles_scene_connect(RID p_receiver_instan
 	const Error error = GDExtensionDeviceExit::Registry::scene_connect_current(p_receiver_instance, config, connection, epoch, detail);
 	result["error"] = error;
 	result["detail"] = detail;
-	if (error != OK) return result;
+	if (error != OK) {
+		return result;
+	}
 	PackedByteArray token, encoded_epoch;
 	token.resize(sizeof(connection.bytes));
 	memcpy(token.ptrw(), connection.bytes, sizeof(connection.bytes));
 	encoded_epoch.resize(8);
-	for (uint32_t i = 0; i < 8; ++i) encoded_epoch.set(i, uint8_t(epoch >> (8 * i)));
+	for (uint32_t i = 0; i < 8; ++i) {
+		encoded_epoch.set(i, uint8_t(epoch >> (8 * i)));
+	}
 	result["connection"] = token;
 	result["connection_epoch"] = encoded_epoch;
 	result["state"] = StringName("Connected");
 	return result;
 }
-
-
 
 Dictionary RenderingServerDefault::particles_external_poll(RID p_particles, const PackedByteArray &p_generation) {
 	if (!is_on_render_thread()) {

@@ -2650,7 +2650,7 @@ GDExtensionDeviceSessionResultV1 Registry::production_wave_execute_v1(
 		// waves executed inside _draw() camera callbacks already observe F.
 		const uint64_t target_frame = RSG::rasterizer
 				? (RSG::rasterizer->get_frame_number() +
-						((RSG::viewport && RSG::viewport->is_camera_invocation_active()) ? 0ull : 1ull))
+						  ((RSG::viewport && RSG::viewport->is_camera_invocation_active()) ? 0ull : 1ull))
 				: gpu_frame.index;
 		if ((target_frame & 3ull) == 0ull && gpu_frame.timestamp_pool &&
 				gpu_frame.timestamp_count < rd->max_timestamp_query_elements) {

@@ -200,7 +200,9 @@ GDExtensionDeviceSessionResultV1 device_session_camera_ready_bind_request_v1(GDE
 }
 GDExtensionDeviceSessionResultV1 device_session_camera_ready_close_v1(GDExtensionProductionAttachmentRefV1 attachment, GDExtensionNormalRelayRefV1 relay, GDExtensionCameraReadyCloseV1 *out) {
 	SceneMemoryRange output;
-	if (!scene_object_range(out, output)) { return { ERR_INVALID_PARAMETER, 0, 0, 0 }; }
+	if (!scene_object_range(out, output)) {
+		return { ERR_INVALID_PARAMETER, 0, 0, 0 };
+	}
 	return { Registry::get_singleton().camera_ready_close(attachment, relay, *out), 0, 0, 0 };
 }
 GDExtensionDeviceSessionResultV1 device_session_production_read_camera_ready_v1(GDExtensionProductionRequestRefV1 request, uint64_t action_ordinal, GDExtensionProductionCameraSampleV1 *out) {
@@ -536,12 +538,12 @@ static_assert(std::is_same_v<decltype(&device_session_production_release_v2), GD
 // Installed by the original device-session aggregator after fixed B source review.
 // This publishes checked physical mechanics, not Runtime logical authority.
 GDExtensionDeviceSessionResultV1 device_session_production_prepare_host_view_v1(GDExtensionProductionRequestRefV1 request, uint64_t ordinal, const GDExtensionProductionHostViewInputV1 *value) {
- return Registry::get_singleton().production_prepare_host_view(request, ordinal, value);
+	return Registry::get_singleton().production_prepare_host_view(request, ordinal, value);
 }
 static_assert(std::is_same_v<decltype(&device_session_production_prepare_host_view_v1), GDExtensionInterfaceDeviceSessionProductionPrepareHostViewV1>);
 
 GDExtensionDeviceSessionResultV1 device_session_production_read_host_view_v1(GDExtensionProductionRequestRefV1 request, uint64_t ordinal, GDExtensionProductionHostViewAssociationV1 *value) {
- return Registry::get_singleton().production_read_host_view(request, ordinal, value);
+	return Registry::get_singleton().production_read_host_view(request, ordinal, value);
 }
 static_assert(std::is_same_v<decltype(&device_session_production_read_host_view_v1), GDExtensionInterfaceDeviceSessionProductionReadHostViewV1>);
 
@@ -571,7 +573,6 @@ GDExtensionDeviceSessionResultV1 device_session_production_request_requirements_
 	return Registry::get_singleton().production_request_requirements_v2(ref, actions, action_count, resources, resource_count, uses, use_count, uploads, upload_count, readbacks, readback_count, binding_count, payload_bytes, outputs, output_count, demands, demand_capacity, out);
 }
 static_assert(std::is_same_v<decltype(&device_session_production_request_requirements_v2), GDExtensionInterfaceDeviceSessionProductionRequestRequirementsV2>);
-
 
 GDExtensionDeviceSessionResultV1 device_session_output_consumed_prepare_v2(GDExtensionProductionRequestRefV1 request, const GDExtensionOutputConsumedSelectorV2 *selector) {
 	return Registry::get_singleton().output_consumed_prepare_v2(request, selector);
@@ -644,15 +645,21 @@ GDExtensionDeviceSessionResultV1 device_session_production_prepared_result_read_
 	return Registry::get_singleton().production_prepared_result_read_v2(request, expected, out);
 }
 
-GDExtensionDeviceSessionResultV1 device_session_production_stage_output_history_fallback_v2(GDExtensionProductionRequestRefV1 request, const GDExtensionProductionOutputPlanV1 *plan, const GDExtensionProductionActionV2 *actions, uint32_t count) { return Registry::get_singleton().production_stage_output_history_fallback_v2(request, plan, actions, count); }
-GDExtensionDeviceSessionResultV1 device_session_production_prepare_history_fallback_dispatch_v2(GDExtensionProductionRequestRefV1 request, const GDExtensionProductionDispatchV2 *input, const void *data, uint32_t bytes) { return Registry::get_singleton().production_prepare_dispatch_v2(request, input, data, bytes, 2, true); }
-GDExtensionDeviceSessionResultV1 device_session_production_prepare_history_fallback_upload_v2(GDExtensionProductionRequestRefV1 request, const GDExtensionProductionUploadV2 *input, const void *data, uint64_t bytes) { return Registry::get_singleton().production_prepare_upload_v2(request, input, data, bytes, 2, true); }
+GDExtensionDeviceSessionResultV1 device_session_production_stage_output_history_fallback_v2(GDExtensionProductionRequestRefV1 request, const GDExtensionProductionOutputPlanV1 *plan, const GDExtensionProductionActionV2 *actions, uint32_t count) {
+	return Registry::get_singleton().production_stage_output_history_fallback_v2(request, plan, actions, count);
+}
+GDExtensionDeviceSessionResultV1 device_session_production_prepare_history_fallback_dispatch_v2(GDExtensionProductionRequestRefV1 request, const GDExtensionProductionDispatchV2 *input, const void *data, uint32_t bytes) {
+	return Registry::get_singleton().production_prepare_dispatch_v2(request, input, data, bytes, 2, true);
+}
+GDExtensionDeviceSessionResultV1 device_session_production_prepare_history_fallback_upload_v2(GDExtensionProductionRequestRefV1 request, const GDExtensionProductionUploadV2 *input, const void *data, uint64_t bytes) {
+	return Registry::get_singleton().production_prepare_upload_v2(request, input, data, bytes, 2, true);
+}
 static_assert(std::is_same_v<decltype(&device_session_production_stage_output_history_fallback_v2), GDExtensionInterfaceDeviceSessionProductionStageOutputHistoryFallbackV2>);
 static_assert(std::is_same_v<decltype(&device_session_production_prepare_history_fallback_dispatch_v2), GDExtensionInterfaceDeviceSessionProductionPrepareHistoryFallbackDispatchV2>);
 static_assert(std::is_same_v<decltype(&device_session_production_prepare_history_fallback_upload_v2), GDExtensionInterfaceDeviceSessionProductionPrepareHistoryFallbackUploadV2>);
 
 GDExtensionDeviceSessionResultV1 device_session_production_stage_output_history_static_v2(GDExtensionProductionRequestRefV1 request, uint64_t ordinal, const GDExtensionProductionOutputHistoryStaticV2 *input, GDExtensionProductionOutputHistoryStateV2 *out) {
- return Registry::get_singleton().production_stage_output_history_static_v2(request, ordinal, input, out);
+	return Registry::get_singleton().production_stage_output_history_static_v2(request, ordinal, input, out);
 }
 static_assert(std::is_same_v<decltype(&device_session_production_stage_output_history_static_v2), GDExtensionInterfaceDeviceSessionProductionStageOutputHistoryStaticV2>);
 
@@ -679,7 +686,7 @@ GDExtensionDeviceSessionResultV1 ange_production_copy_readbacks_batch_v1(
 }
 static_assert(std::is_same_v<decltype(&ange_production_copy_readbacks_batch_v1), AngeProductionCopyReadbacksBatchFnV1>);
 void register_production_interfaces() {
- GDExtension::register_interface_function("device_session_production_stage_output_history_static_v2", reinterpret_cast<GDExtensionInterfaceFunctionPtr>(&device_session_production_stage_output_history_static_v2));
+	GDExtension::register_interface_function("device_session_production_stage_output_history_static_v2", reinterpret_cast<GDExtensionInterfaceFunctionPtr>(&device_session_production_stage_output_history_static_v2));
 	GDExtension::register_interface_function("device_session_production_prepare_output_v2", reinterpret_cast<GDExtensionInterfaceFunctionPtr>(&device_session_production_prepare_output_v2));
 	GDExtension::register_interface_function("device_session_production_prepare_output_v3", reinterpret_cast<GDExtensionInterfaceFunctionPtr>(&device_session_production_prepare_output_v3));
 	GDExtension::register_interface_function("device_session_production_stage_output_plan_with_predecessor_v2", reinterpret_cast<GDExtensionInterfaceFunctionPtr>(&device_session_production_stage_output_plan_with_predecessor_v2));

@@ -5022,13 +5022,11 @@ void RendererSceneCull::_update_dirty_instance(Instance *p_instance) const {
 			if (external_particles) {
 				RendererRD::ParticlesStorage::ExternalSceneMaterialFacts facts;
 				auto *storage = RendererRD::ParticlesStorage::get_singleton();
-				const Error observed = storage && storage == RSG::particles_storage ? storage->particles_external_scene_material_facts(p_instance->base, facts,
-						+[](void *p_context, RID p_mesh, RID p_material) {
+				const Error observed = storage && storage == RSG::particles_storage ? storage->particles_external_scene_material_facts(p_instance->base, facts, +[](void *p_context, RID p_mesh, RID p_material) {
 							Instance *instance = static_cast<Instance *>(p_context);
 							RSG::utilities->base_update_dependency(p_mesh, &instance->dependency_tracker);
 							RSG::material_storage->material_update_dependency(p_material, &instance->dependency_tracker);
-							instance->instance_uniforms.materials_append(p_material);
-						}, p_instance) : ERR_UNAVAILABLE;
+							instance->instance_uniforms.materials_append(p_material); }, p_instance) : ERR_UNAVAILABLE;
 				can_cast_shadows = can_cast_shadows && observed == OK && facts.casts_shadows;
 				is_animated = observed == OK && facts.animated;
 			} else if (p_instance->material_override.is_valid()) {

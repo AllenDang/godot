@@ -1,5 +1,5 @@
 /**************************************************************************/
-/*  scene_connect_config.h                                              */
+/*  scene_connect_config.h                                                */
 /**************************************************************************/
 /*                         This file is part of:                          */
 /*                             GODOT ENGINE                               */
@@ -41,18 +41,24 @@ struct SceneWireInput {
 		r_detail = "BadField";
 		uint32_t seen = 0;
 		for (const Variant *key = p_map.next(nullptr); key; key = p_map.next(key)) {
-			if (key->get_type() != Variant::STRING && key->get_type() != Variant::STRING_NAME) return false;
+			if (key->get_type() != Variant::STRING && key->get_type() != Variant::STRING_NAME) {
+				return false;
+			}
 			const StringName name = *key;
 			bool known = false;
 			for (uint32_t i = 0; i < p_count; ++i) {
 				if (name == p_fields[i]) {
-					if (seen & (1u << i)) return false;
+					if (seen & (1u << i)) {
+						return false;
+					}
 					seen |= 1u << i;
 					known = true;
 					break;
 				}
 			}
-			if (!known) return false;
+			if (!known) {
+				return false;
+			}
 		}
 		return seen == (1u << p_count) - 1;
 	}
@@ -88,15 +94,21 @@ struct SceneWireInput {
 
 	static bool phase_request(const Dictionary &p_request, const char *p_identity_field, PackedByteArray &r_phase, PackedByteArray &r_identity, StringName &r_detail) {
 		const char *fields[] = { "schema", "phase_token", p_identity_field };
-		if (!SceneWireInput::fields(p_request, fields, 3, r_detail)) return false;
+		if (!SceneWireInput::fields(p_request, fields, 3, r_detail)) {
+			return false;
+		}
 		uint32_t schema = 0;
-		if (!u32(p_request["schema"], schema, r_detail)) return false;
+		if (!u32(p_request["schema"], schema, r_detail)) {
+			return false;
+		}
 		if (schema != 1) {
 			r_detail = "BadSchema";
 			return false;
 		}
 		PackedByteArray phase, identity;
-		if (!token(p_request["phase_token"], phase, r_detail) || !token(p_request[p_identity_field], identity, r_detail)) return false;
+		if (!token(p_request["phase_token"], phase, r_detail) || !token(p_request[p_identity_field], identity, r_detail)) {
+			return false;
+		}
 		r_phase = phase;
 		r_identity = identity;
 		return true;
@@ -122,7 +134,9 @@ struct ScenePollInput {
 	uint32_t max_events = 0;
 	static bool parse(const Variant &p_token, const Variant &p_max_events, ScenePollInput &r_input, StringName &r_detail) {
 		ScenePollInput parsed;
-		if (!SceneWireInput::token(p_token, parsed.token, r_detail) || !SceneWireInput::u32(p_max_events, parsed.max_events, r_detail)) return false;
+		if (!SceneWireInput::token(p_token, parsed.token, r_detail) || !SceneWireInput::u32(p_max_events, parsed.max_events, r_detail)) {
+			return false;
+		}
 		if (parsed.max_events < 1 || parsed.max_events > 256) {
 			r_detail = "BadField";
 			return false;

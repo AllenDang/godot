@@ -30,14 +30,13 @@
 
 #include "particles_storage.h"
 
-#include "height_frame.h"
-
 #include "core/extension/gdextension_library_exit_guard.h"
 #include "servers/rendering/renderer_rd/effects/particles_external_guard.h"
 #include "servers/rendering/renderer_rd/effects/particles_external_guard_indexed144.h"
 #include "servers/rendering/renderer_rd/effects/sort_effects.h"
 #include "servers/rendering/renderer_rd/renderer_compositor_rd.h"
 #include "servers/rendering/renderer_rd/storage_rd/external_output_owner.h"
+#include "servers/rendering/renderer_rd/storage_rd/height_frame.h"
 #include "servers/rendering/renderer_rd/storage_rd/particles_collision_scene_rd.h"
 #include "servers/rendering/renderer_rd/storage_rd/particles_decal_bridge_rd.h"
 #include "servers/rendering/renderer_rd/storage_rd/particles_mesh_light_sort_rd.h"
@@ -1796,7 +1795,9 @@ bool ParticlesStorage::_particles_process(Particles *p_particles, double p_delta
 	auto *rd = RD::get_singleton();
 	Ref<NativeHeightRange> height_reader;
 	auto finish_height_reader = [&](Error p_error) -> Error {
-		if (height_reader.is_null()) return p_error;
+		if (height_reader.is_null()) {
+			return p_error;
+		}
 		bool closed = false;
 		const Error finished = rd->_native_height_reader_finish(height_reader, closed);
 		bool unknown = false;
@@ -1804,10 +1805,18 @@ bool ParticlesStorage::_particles_process(Particles *p_particles, double p_delta
 		// RD retains an unclosed/unknown prefix for its original owner. Never
 		// manufacture closure or return its producer/resources from here.
 		const Error requested = closed ? rd->_native_height_reader_request_return(height_reader) : OK;
-		if (p_error != OK) return p_error;
-		if (recorded != OK) return recorded;
-		if (finished != OK) return finished;
-		if (unknown) return ERR_INVALID_DATA;
+		if (p_error != OK) {
+			return p_error;
+		}
+		if (recorded != OK) {
+			return recorded;
+		}
+		if (finished != OK) {
+			return finished;
+		}
+		if (unknown) {
+			return ERR_INVALID_DATA;
+		}
 		return closed ? requested : ERR_BUSY;
 	};
 	auto stop_height_reader = [&](Error p_error) -> bool {
@@ -1826,12 +1835,16 @@ bool ParticlesStorage::_particles_process(Particles *p_particles, double p_delta
 			return fail_process(); // No reader or sampled prefix was admitted.
 		}
 		const Error begun = rd->_native_height_reader_begin(height_reader, compute_list);
-		if (begun != OK) return stop_height_reader(finish_height_reader(begun));
+		if (begun != OK) {
+			return stop_height_reader(finish_height_reader(begun));
+		}
 	} else {
 		compute_list = rd->compute_list_begin();
 	}
 	if (compute_list == RD::INVALID_ID) {
-		if (height_reader.is_valid()) return stop_height_reader(finish_height_reader(ERR_CANT_CREATE));
+		if (height_reader.is_valid()) {
+			return stop_height_reader(finish_height_reader(ERR_CANT_CREATE));
+		}
 		ERR_PRINT("Particle process compute list could not be opened.");
 		return fail_process();
 	}
@@ -1870,7 +1883,9 @@ bool ParticlesStorage::_particles_process(Particles *p_particles, double p_delta
 	if (p_particles->trails_enabled && p_particles->trail_bind_poses.size() > 1) {
 		//trails requires two passes in order to catch particle starts
 		if (!dispatch_process_chunks(process_amount / p_particles->trail_bind_poses.size())) {
-			if (height_reader.is_valid()) return stop_height_reader(finish_height_reader(ERR_CANT_CREATE));
+			if (height_reader.is_valid()) {
+				return stop_height_reader(finish_height_reader(ERR_CANT_CREATE));
+			}
 			RD::get_singleton()->compute_list_end();
 			return fail_process();
 		}
@@ -1879,12 +1894,18 @@ bool ParticlesStorage::_particles_process(Particles *p_particles, double p_delta
 			// compute_list_add_barrier is end + begin + state restoration. Finish
 			// this authenticated list and open exactly one reader for the next.
 			const Error finished = finish_height_reader(OK);
-			if (finished != OK) return stop_height_reader(finished);
+			if (finished != OK) {
+				return stop_height_reader(finished);
+			}
 			height_reader.unref();
 			const Error prepared = rd->_native_height_reader_prepare(collision_height_frame->native_range, p_particles->collision_textures_uniform_set, COLLISION_TEXTURTES_UNIFORM_SET, height_reader);
-			if (prepared != OK) return stop_height_reader(prepared);
+			if (prepared != OK) {
+				return stop_height_reader(prepared);
+			}
 			const Error begun = rd->_native_height_reader_begin(height_reader, compute_list);
-			if (begun != OK) return stop_height_reader(finish_height_reader(begun));
+			if (begun != OK) {
+				return stop_height_reader(finish_height_reader(begun));
+			}
 			bind_process_compute_state();
 		} else {
 			rd->compute_list_add_barrier(compute_list);
@@ -1892,13 +1913,17 @@ bool ParticlesStorage::_particles_process(Particles *p_particles, double p_delta
 
 		push_constant.trail_pass = true;
 		if (!dispatch_process_chunks(process_amount - p_particles->amount)) {
-			if (height_reader.is_valid()) return stop_height_reader(finish_height_reader(ERR_CANT_CREATE));
+			if (height_reader.is_valid()) {
+				return stop_height_reader(finish_height_reader(ERR_CANT_CREATE));
+			}
 			RD::get_singleton()->compute_list_end();
 			return fail_process();
 		}
 	} else {
 		if (!dispatch_process_chunks(process_amount)) {
-			if (height_reader.is_valid()) return stop_height_reader(finish_height_reader(ERR_CANT_CREATE));
+			if (height_reader.is_valid()) {
+				return stop_height_reader(finish_height_reader(ERR_CANT_CREATE));
+			}
 			RD::get_singleton()->compute_list_end();
 			return fail_process();
 		}
@@ -1906,7 +1931,9 @@ bool ParticlesStorage::_particles_process(Particles *p_particles, double p_delta
 
 	if (height_reader.is_valid()) {
 		const Error finished = finish_height_reader(OK);
-		if (finished != OK) return stop_height_reader(finished);
+		if (finished != OK) {
+			return stop_height_reader(finished);
+		}
 	} else {
 		rd->compute_list_end();
 	}
@@ -2909,7 +2936,9 @@ void ParticlesStorage::_heightfield_invalidate_base_instances(RID p_collision) {
 	ERR_FAIL_NULL(collision);
 	for (const RID &rid : collision->instances) {
 		ParticlesCollisionInstance *instance = particles_collision_instance_owner.get_or_null(rid);
-		if (instance) _heightfield_free_instance_target(instance);
+		if (instance) {
+			_heightfield_free_instance_target(instance);
+		}
 	}
 }
 
@@ -3155,7 +3184,9 @@ void ParticlesStorage::particles_collision_instance_free(RID p_rid) {
 	ParticlesCollisionInstance *instance = particles_collision_instance_owner.get_or_null(p_rid);
 	ERR_FAIL_NULL(instance);
 	ParticlesCollision *collision = particles_collision_owner.get_or_null(instance->collision);
-	if (collision) collision->instances.erase(p_rid);
+	if (collision) {
+		collision->instances.erase(p_rid);
+	}
 	_heightfield_free_instance_target(instance);
 	particles_collision_instance_owner.free(p_rid);
 }

@@ -37,9 +37,13 @@
 #include "servers/rendering/rendering_device_graph.h"
 
 class RenderingDevice;
-namespace GDExtensionDeviceExit { class Registry; }
+namespace GDExtensionDeviceExit {
+class Registry;
+}
 #ifdef TESTS_ENABLED
-namespace TestProductionNativeObserve { struct Access; }
+namespace TestProductionNativeObserve {
+struct Access;
+}
 #endif
 
 // Original RD mechanical custody for one checked height producer or one

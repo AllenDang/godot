@@ -35,9 +35,9 @@
 #include "core/extension/gdextension_record_source.h"
 #include "core/templates/hash_map.h"
 #include "core/templates/local_vector.h"
-#include "servers/rendering/rendering_device.h"
-#include "servers/rendering/renderer_rd/storage_rd/height_frame_resources.h"
 #include "servers/rendering/renderer_rd/storage_rd/height_frame.h"
+#include "servers/rendering/renderer_rd/storage_rd/height_frame_resources.h"
+#include "servers/rendering/rendering_device.h"
 
 #include <cstring>
 
@@ -149,19 +149,25 @@ inline Error validate_qualification_record_v3(const GDExtensionQualificationReco
 	return validate_qualification_record_v2(q.record);
 }
 inline Error validate_qualification_method_record(const GDExtensionQualificationMethodRecordV1 &q) {
- if (q.abi.abi_version != 1 || q.abi.struct_size != sizeof(q) || q.abi.reserved || q.reserved || validate_qualification_record_v3(q.record) != OK || q.record.record.readback_count != 3 || q.readback_size > 16384) return ERR_INVALID_PARAMETER;
- uint64_t total = q.record.record.readback_size;
- const uint32_t roles[] = { GDEXTENSION_QUALIFICATION_READBACK_METHOD_INPUT_GATE_V1, GDEXTENSION_QUALIFICATION_READBACK_METHOD_INSTANCE_GATE_V1, GDEXTENSION_QUALIFICATION_READBACK_METHOD_OUTPUT_GATE_V1 };
- for (uint32_t i = 0; i < 3; ++i) {
-  const auto &r = q.gates[i];
-  if (!r.readback_buffer || !r.source_allocation_generation || !r.observed_backing_serial || r.readback_size != sizeof(uint32_t) || r.readback_offset > UINT32_MAX - sizeof(uint32_t) || r.result_offset != total || r.role != roles[i]) return ERR_INVALID_PARAMETER;
-  for (uint32_t k = 0; k < 3 + i; ++k) {
-   const auto &other = k < 3 ? q.record.record.readbacks[k] : q.gates[k - 3];
-   if (r.readback_buffer == other.readback_buffer && (r.observed_backing_serial != other.observed_backing_serial || r.source_allocation_generation != other.source_allocation_generation || (r.readback_offset < other.readback_offset + other.readback_size && other.readback_offset < r.readback_offset + r.readback_size))) return ERR_INVALID_DATA;
-  }
-  total += r.readback_size;
- }
- return total == q.readback_size ? OK : ERR_INVALID_PARAMETER;
+	if (q.abi.abi_version != 1 || q.abi.struct_size != sizeof(q) || q.abi.reserved || q.reserved || validate_qualification_record_v3(q.record) != OK || q.record.record.readback_count != 3 || q.readback_size > 16384) {
+		return ERR_INVALID_PARAMETER;
+	}
+	uint64_t total = q.record.record.readback_size;
+	const uint32_t roles[] = { GDEXTENSION_QUALIFICATION_READBACK_METHOD_INPUT_GATE_V1, GDEXTENSION_QUALIFICATION_READBACK_METHOD_INSTANCE_GATE_V1, GDEXTENSION_QUALIFICATION_READBACK_METHOD_OUTPUT_GATE_V1 };
+	for (uint32_t i = 0; i < 3; ++i) {
+		const auto &r = q.gates[i];
+		if (!r.readback_buffer || !r.source_allocation_generation || !r.observed_backing_serial || r.readback_size != sizeof(uint32_t) || r.readback_offset > UINT32_MAX - sizeof(uint32_t) || r.result_offset != total || r.role != roles[i]) {
+			return ERR_INVALID_PARAMETER;
+		}
+		for (uint32_t k = 0; k < 3 + i; ++k) {
+			const auto &other = k < 3 ? q.record.record.readbacks[k] : q.gates[k - 3];
+			if (r.readback_buffer == other.readback_buffer && (r.observed_backing_serial != other.observed_backing_serial || r.source_allocation_generation != other.source_allocation_generation || (r.readback_offset < other.readback_offset + other.readback_size && other.readback_offset < r.readback_offset + r.readback_size))) {
+				return ERR_INVALID_DATA;
+			}
+		}
+		total += r.readback_size;
+	}
+	return total == q.readback_size ? OK : ERR_INVALID_PARAMETER;
 }
 // Shared bounded-source admission. This does not authorize a caller or issue
 // an operation; both consumers retain their original bridge admission gates.
@@ -200,8 +206,8 @@ struct QualificationTicket {
 
 	CheckedRecordAppend capture_append, body_append;
 	bool multi_readback = false;
- bool method_gates_bound = false;
- GDExtensionQualificationMethodRecordV1 method_origin = {};
+	bool method_gates_bound = false;
+	GDExtensionQualificationMethodRecordV1 method_origin = {};
 	uint64_t additional_readback_serials[5] = {};
 	uint64_t original_readback_serial = 0;
 	Ref<RenderingDevice::BufferGetDataResult> additional_results[5];
@@ -219,16 +225,16 @@ struct QualificationTicket {
 	const NativeSourceOrigin source_origin;
 	LocalVector<GraphMember> graphs;
 	LocalVector<NativeMember> natives;
- // Registry mutex owns the accounting. Facts and exact native identities
- // remain append-only until the original ACK, including completed sources.
- QualificationFactCredits credits;
- uint32_t credit_graph_plan = 0, credit_main_plan = 0, credit_copy_plan = 0;
- struct WorkerCredit {
-  uint32_t worker = 0, frame = 0, remaining = 0;
-  uint64_t operation = 0, epoch = 0;
- };
- LocalVector<WorkerCredit> worker_credits;
- LocalVector<uint64_t> admitted_native_serials;
+	// Registry mutex owns the accounting. Facts and exact native identities
+	// remain append-only until the original ACK, including completed sources.
+	QualificationFactCredits credits;
+	uint32_t credit_graph_plan = 0, credit_main_plan = 0, credit_copy_plan = 0;
+	struct WorkerCredit {
+		uint32_t worker = 0, frame = 0, remaining = 0;
+		uint64_t operation = 0, epoch = 0;
+	};
+	LocalVector<WorkerCredit> worker_credits;
+	LocalVector<uint64_t> admitted_native_serials;
 
 	struct Upload {
 		GDExtensionQualificationUploadPlanV1 plan = {};
@@ -308,7 +314,8 @@ struct QualificationTicket {
 		}
 	}
 
-	uint32_t readback_count() const { return method_gates_bound ? 6 : multi_readback ? range_origin.readback_count : 1; }
+	uint32_t readback_count() const { return method_gates_bound ? 6 : multi_readback ? range_origin.readback_count
+																					 : 1; }
 	Ref<RenderingDevice::BufferGetDataResult> &readback_result(uint32_t index) { return index ? additional_results[index - 1] : result; }
 	const Ref<RenderingDevice::BufferGetDataResult> &readback_result(uint32_t index) const { return index ? additional_results[index - 1] : result; }
 	uint64_t readback_serial(uint32_t index) const { return index ? additional_readback_serials[index - 1] : original_readback_serial; }
@@ -323,7 +330,9 @@ struct QualificationTicket {
 	}
 	uint32_t &readback_cursor(uint32_t index) { return index ? additional_copies_joined[index - 1] : readback_copies_joined; }
 	GDExtensionQualificationReadbackRangeV1 readback_range(uint32_t index) const {
-		if (method_gates_bound && index >= 3) return method_origin.gates[index - 3];
+		if (method_gates_bound && index >= 3) {
+			return method_origin.gates[index - 3];
+		}
 		if (multi_readback) {
 			return range_origin.readbacks[index];
 		}

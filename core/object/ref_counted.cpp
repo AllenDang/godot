@@ -41,8 +41,7 @@ bool RefCounted::init_ref() {
 	bool result = false;
 	const Error admitted = cohort.execute(this, false, [](void *context, ReferenceCohort &p_cohort) {
 		GDExtensionDeviceExit::record_binding_entry_result(OK);
-		return static_cast<RefCounted *>(context)->_init_ref(p_cohort);
-	}, this, result);
+		return static_cast<RefCounted *>(context)->_init_ref(p_cohort); }, this, result);
 	if (admitted != OK) {
 		GDExtensionDeviceExit::record_binding_entry_result(admitted);
 	}
@@ -119,9 +118,7 @@ int RefCounted::get_reference_count() const {
 bool RefCounted::reference() {
 	ReferenceCohort cohort;
 	bool result = false;
-	const Error admitted = cohort.execute(this, false, [](void *context, ReferenceCohort &p_cohort) {
-		return static_cast<RefCounted *>(context)->_reference(p_cohort);
-	}, this, result);
+	const Error admitted = cohort.execute(this, false, [](void *context, ReferenceCohort &p_cohort) { return static_cast<RefCounted *>(context)->_reference(p_cohort); }, this, result);
 	GDExtensionDeviceExit::record_binding_entry_result(admitted);
 	return admitted == OK && result;
 }
@@ -138,9 +135,7 @@ bool RefCounted::_reference(ReferenceCohort &p_cohort) {
 bool RefCounted::unreference() {
 	ReferenceCohort cohort;
 	bool result = false;
-	const Error admitted = cohort.execute(this, true, [](void *context, ReferenceCohort &p_cohort) {
-		return static_cast<RefCounted *>(context)->_unreference(p_cohort, false);
-	}, this, result);
+	const Error admitted = cohort.execute(this, true, [](void *context, ReferenceCohort &p_cohort) { return static_cast<RefCounted *>(context)->_unreference(p_cohort, false); }, this, result);
 	if (admitted != OK) {
 		GDExtensionDeviceExit::stop_lifetime_entry(admitted == ERR_PARAMETER_RANGE_ERROR ? GDExtensionDeviceExit::LifetimeFailure::LIMIT : (admitted == ERR_BUSY ? GDExtensionDeviceExit::LifetimeFailure::ASSOCIATION_BUSY : GDExtensionDeviceExit::LifetimeFailure::UNREGISTERED));
 	}

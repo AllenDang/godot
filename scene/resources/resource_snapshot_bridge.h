@@ -1,5 +1,34 @@
-#ifndef ANGE_RESOURCE_SNAPSHOT_BRIDGE_V1_H
-#define ANGE_RESOURCE_SNAPSHOT_BRIDGE_V1_H
+/**************************************************************************/
+/*  resource_snapshot_bridge.h                                            */
+/**************************************************************************/
+/*                         This file is part of:                          */
+/*                             GODOT ENGINE                               */
+/*                        https://godotengine.org                         */
+/**************************************************************************/
+/* Copyright (c) 2014-present Godot Engine contributors (see AUTHORS.md). */
+/* Copyright (c) 2007-2014 Juan Linietsky, Ariel Manzur.                  */
+/*                                                                        */
+/* Permission is hereby granted, free of charge, to any person obtaining  */
+/* a copy of this software and associated documentation files (the        */
+/* "Software"), to deal in the Software without restriction, including    */
+/* without limitation the rights to use, copy, modify, merge, publish,    */
+/* distribute, sublicense, and/or sell copies of the Software, and to     */
+/* permit persons to whom the Software is furnished to do so, subject to  */
+/* the following conditions:                                              */
+/*                                                                        */
+/* The above copyright notice and this permission notice shall be         */
+/* included in all copies or substantial portions of the Software.        */
+/*                                                                        */
+/* THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND,        */
+/* EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF     */
+/* MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. */
+/* IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY   */
+/* CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT,   */
+/* TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE      */
+/* SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.                 */
+/**************************************************************************/
+
+#pragma once
 
 /* Godot-core / ANGE host adapter seam.
  * Curve/gradient and E22 texture snapshot exports are observational source
@@ -27,85 +56,85 @@ extern "C" {
 
 typedef uint32_t AngeCaptureStatusV1;
 enum {
-    ANGE_CAPTURE_OK_V1 = 0,
-    ANGE_CAPTURE_WRONG_TYPE_V1 = 1,
-    ANGE_CAPTURE_WRONG_THREAD_V1 = 2,
-    ANGE_CAPTURE_LIMIT_V1 = 3,
-    ANGE_CAPTURE_BAD_ARGUMENT_V1 = 4,
-    ANGE_CAPTURE_SOURCE_BUSY_V1 = 5
+	ANGE_CAPTURE_OK_V1 = 0,
+	ANGE_CAPTURE_WRONG_TYPE_V1 = 1,
+	ANGE_CAPTURE_WRONG_THREAD_V1 = 2,
+	ANGE_CAPTURE_LIMIT_V1 = 3,
+	ANGE_CAPTURE_BAD_ARGUMENT_V1 = 4,
+	ANGE_CAPTURE_SOURCE_BUSY_V1 = 5
 };
 
 typedef struct AngeCurvePointV1 {
-    double x, y, left, right;
-    int32_t left_mode, right_mode;
+	double x, y, left, right;
+	int32_t left_mode, right_mode;
 } AngeCurvePointV1;
 
 typedef struct AngeGradientStopV1 {
-    double offset, r, g, b, a;
+	double offset, r, g, b, a;
 } AngeGradientStopV1;
 
 /* source is an already retained live Godot Object pointer, obtained from the
  * original selected Ref. An arbitrary or dangling pointer is outside this
  * typed ABI. All calls run on the admitted Godot main thread. */
 typedef AngeCaptureStatusV1 (*AngeResourceContentRevisionFnV1)(
-    void *source, uint64_t *content_revision);
+		void *source, uint64_t *content_revision);
 
 typedef AngeCaptureStatusV1 (*AngeCurveSnapshotFnV1)(
-    void *source, const double *sample_x, uint32_t sample_count,
-    AngeCurvePointV1 *points, uint32_t point_capacity,
-    double *samples, uint32_t sample_capacity,
-    uint32_t *points_written, uint32_t *samples_written,
-    double *domain_min, double *domain_max, uint64_t *content_revision);
+		void *source, const double *sample_x, uint32_t sample_count,
+		AngeCurvePointV1 *points, uint32_t point_capacity,
+		double *samples, uint32_t sample_capacity,
+		uint32_t *points_written, uint32_t *samples_written,
+		double *domain_min, double *domain_max, uint64_t *content_revision);
 
 typedef AngeCaptureStatusV1 (*AngeGradientSnapshotFnV1)(
-    void *source, const double *sample_x, uint32_t sample_count,
-    AngeGradientStopV1 *stops, uint32_t stop_capacity,
-    double *rgba_samples, uint32_t rgba_capacity,
-    uint32_t *stops_written, uint32_t *rgba_written,
-    int32_t *mode, int32_t *color_space, uint64_t *content_revision);
+		void *source, const double *sample_x, uint32_t sample_count,
+		AngeGradientStopV1 *stops, uint32_t stop_capacity,
+		double *rgba_samples, uint32_t rgba_capacity,
+		uint32_t *stops_written, uint32_t *rgba_written,
+		int32_t *mode, int32_t *color_space, uint64_t *content_revision);
 
 typedef struct AngeTextureSourceTupleV1 {
-    uint64_t wrapper_id, wrapper_revision, child_id, child_revision;
-    uint32_t source_kind, width, native_mode, child_present;
+	uint64_t wrapper_id, wrapper_revision, child_id, child_revision;
+	uint32_t source_kind, width, native_mode, child_present;
 } AngeTextureSourceTupleV1;
 
 typedef struct AngeTextureSnapshotPlanV1 {
-    AngeTextureSourceTupleV1 source;
-    uint32_t output_format, real_bytes, point_count, bake_resolution;
-    uint64_t output_bytes, scratch_bytes;
+	AngeTextureSourceTupleV1 source;
+	uint32_t output_format, real_bytes, point_count, bake_resolution;
+	uint64_t output_bytes, scratch_bytes;
 } AngeTextureSnapshotPlanV1;
 
 typedef struct AngeTextureSnapshotResultV1 {
-    AngeTextureSourceTupleV1 source;
-    uint32_t initialized_pixels, status;
+	AngeTextureSourceTupleV1 source;
+	uint32_t initialized_pixels, status;
 } AngeTextureSnapshotResultV1;
 
 typedef uint32_t (*AngeTextureSnapshotPlanFnV1)(
-    void *retained_wrapper, uint32_t output_format,
-    AngeTextureSnapshotPlanV1 *out);
+		void *retained_wrapper, uint32_t output_format,
+		AngeTextureSnapshotPlanV1 *out);
 typedef uint32_t (*AngeTextureSnapshotFnV1)(
-    void *retained_wrapper, const AngeTextureSnapshotPlanV1 *expected,
-    uint8_t *output, uint64_t output_capacity,
-    void *scratch, uint64_t scratch_capacity,
-    AngeTextureSnapshotResultV1 *out);
+		void *retained_wrapper, const AngeTextureSnapshotPlanV1 *expected,
+		uint8_t *output, uint64_t output_capacity,
+		void *scratch, uint64_t scratch_capacity,
+		AngeTextureSnapshotResultV1 *out);
 
 enum {
-    ANGE_TEXTURE_SOURCE_CURVE_V1 = 1,
-    ANGE_TEXTURE_SOURCE_GRADIENT_1D_V1 = 2,
-    ANGE_TEXTURE_FORMAT_RGBAF_V1 = 1,
-    ANGE_TEXTURE_FORMAT_RGBA8_V1 = 2,
-    ANGE_TEXTURE_CURVE_RGB_V1 = 1,
-    ANGE_TEXTURE_CURVE_RED_V1 = 2,
-    ANGE_TEXTURE_GRADIENT_HDR_V1 = 1,
-    ANGE_TEXTURE_GRADIENT_LDR_V1 = 2,
-    ANGE_TEXTURE_OK_V1 = 0,
-    ANGE_TEXTURE_WRONG_TYPE_V1 = 1,
-    ANGE_TEXTURE_WRONG_THREAD_V1 = 2,
-    ANGE_TEXTURE_LIMIT_V1 = 3,
-    ANGE_TEXTURE_BAD_ARGUMENT_V1 = 4,
-    ANGE_TEXTURE_STALE_SOURCE_V1 = 5,
-    ANGE_TEXTURE_INVALID_SOURCE_V1 = 6,
-    ANGE_TEXTURE_UNSUPPORTED_V1 = 7
+	ANGE_TEXTURE_SOURCE_CURVE_V1 = 1,
+	ANGE_TEXTURE_SOURCE_GRADIENT_1D_V1 = 2,
+	ANGE_TEXTURE_FORMAT_RGBAF_V1 = 1,
+	ANGE_TEXTURE_FORMAT_RGBA8_V1 = 2,
+	ANGE_TEXTURE_CURVE_RGB_V1 = 1,
+	ANGE_TEXTURE_CURVE_RED_V1 = 2,
+	ANGE_TEXTURE_GRADIENT_HDR_V1 = 1,
+	ANGE_TEXTURE_GRADIENT_LDR_V1 = 2,
+	ANGE_TEXTURE_OK_V1 = 0,
+	ANGE_TEXTURE_WRONG_TYPE_V1 = 1,
+	ANGE_TEXTURE_WRONG_THREAD_V1 = 2,
+	ANGE_TEXTURE_LIMIT_V1 = 3,
+	ANGE_TEXTURE_BAD_ARGUMENT_V1 = 4,
+	ANGE_TEXTURE_STALE_SOURCE_V1 = 5,
+	ANGE_TEXTURE_INVALID_SOURCE_V1 = 6,
+	ANGE_TEXTURE_UNSUPPORTED_V1 = 7
 };
 
 #ifdef __cplusplus
@@ -146,7 +175,7 @@ static_assert(offsetof(AngeTextureSnapshotResultV1, initialized_pixels) == 48);
 static_assert(offsetof(AngeTextureSnapshotResultV1, status) == 52);
 #else
 _Static_assert(sizeof(AngeCurvePointV1) == 40 && _Alignof(AngeCurvePointV1) == 8,
-               "Curve snapshot ABI layout");
+		"Curve snapshot ABI layout");
 _Static_assert(offsetof(AngeCurvePointV1, x) == 0, "Curve x offset");
 _Static_assert(offsetof(AngeCurvePointV1, y) == 8, "Curve y offset");
 _Static_assert(offsetof(AngeCurvePointV1, left) == 16, "Curve left offset");
@@ -154,7 +183,7 @@ _Static_assert(offsetof(AngeCurvePointV1, right) == 24, "Curve right offset");
 _Static_assert(offsetof(AngeCurvePointV1, left_mode) == 32, "Curve mode offset");
 _Static_assert(offsetof(AngeCurvePointV1, right_mode) == 36, "Curve mode offset");
 _Static_assert(sizeof(AngeGradientStopV1) == 40 && _Alignof(AngeGradientStopV1) == 8,
-               "Gradient snapshot ABI layout");
+		"Gradient snapshot ABI layout");
 _Static_assert(offsetof(AngeGradientStopV1, offset) == 0, "Gradient offset offset");
 _Static_assert(offsetof(AngeGradientStopV1, r) == 8, "Gradient r offset");
 _Static_assert(offsetof(AngeGradientStopV1, g) == 16, "Gradient g offset");
@@ -181,6 +210,4 @@ _Static_assert(sizeof(AngeTextureSnapshotResultV1) == 56 && _Alignof(AngeTexture
 _Static_assert(offsetof(AngeTextureSnapshotResultV1, source) == 0, "Texture result source offset");
 _Static_assert(offsetof(AngeTextureSnapshotResultV1, initialized_pixels) == 48, "Texture result pixel count offset");
 _Static_assert(offsetof(AngeTextureSnapshotResultV1, status) == 52, "Texture result status offset");
-#endif
-
 #endif

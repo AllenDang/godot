@@ -488,11 +488,11 @@ Error ParticlesStorage::_external_guard_copy_history_locked(const GDExtensionDev
 	const auto &borrow = p_borrow;
 	if (!borrow.previous_view || !borrow.current_host || !borrow.previous_host ||
 			!borrow.consumed_proof || !borrow.consumed_tuple ||
-			(borrow.previous_no_records ?
-					(owner.config.capacity || borrow.previous_records.is_valid() || borrow.previous_records_witness || !borrow.previous_guard_witness ||
-							borrow.previous_guard_status.is_null() || p_predecessor_read.buffer != borrow.previous_guard_status ||
-							borrow.previous_guard_bytes != 32 || borrow.previous_guard_profile != expected_guard_profile || p_predecessor_read.byte_offset || p_predecessor_read.byte_size != 32) :
-					(!borrow.previous_records_witness || borrow.previous_records.is_null() || p_predecessor_read.buffer != borrow.previous_records)) || p_predecessor_read.owned_group ||
+			(borrow.previous_no_records ? (owner.config.capacity || borrow.previous_records.is_valid() || borrow.previous_records_witness || !borrow.previous_guard_witness ||
+												  borrow.previous_guard_status.is_null() || p_predecessor_read.buffer != borrow.previous_guard_status ||
+												  borrow.previous_guard_bytes != 32 || borrow.previous_guard_profile != expected_guard_profile || p_predecessor_read.byte_offset || p_predecessor_read.byte_size != 32)
+										: (!borrow.previous_records_witness || borrow.previous_records.is_null() || p_predecessor_read.buffer != borrow.previous_records)) ||
+			p_predecessor_read.owned_group ||
 			p_predecessor_read.resource_slot == UINT32_MAX || p_predecessor_read.use_index == UINT32_MAX) {
 		return ERR_INVALID_DATA;
 	}
@@ -520,15 +520,21 @@ Error ParticlesStorage::_external_guard_copy_history_locked(const GDExtensionDev
 	if (borrow.previous_no_records) {
 		for (uint32_t r : { uint32_t(ExternalOutputStorage::CURRENT_RECORDS), uint32_t(ExternalOutputStorage::PREVIOUS_RECORDS), uint32_t(ExternalOutputStorage::INSTANCE_AUX_PARAMS) }) {
 			const auto &absent = previous.storage->resources[r];
-			if (absent.bytes || absent.rid.is_valid()) { return ERR_INVALID_DATA; }
+			if (absent.bytes || absent.rid.is_valid()) {
+				return ERR_INVALID_DATA;
+			}
 		}
 		if (is_indexed144) {
 			for (uint32_t r : { uint32_t(ExternalOutputStorage::INDEXED_VERTEX_HISTORY_VALIDITY), uint32_t(ExternalOutputStorage::INDEXED_STAGING) }) {
 				const auto &absent = previous.storage->resources[r];
-				if (absent.bytes || absent.rid.is_valid()) { return ERR_INVALID_DATA; }
+				if (absent.bytes || absent.rid.is_valid()) {
+					return ERR_INVALID_DATA;
+				}
 			}
 		}
-		if (borrow.previous_guard_sequence != previous.request.common.present_seq) { return ERR_INVALID_DATA; }
+		if (borrow.previous_guard_sequence != previous.request.common.present_seq) {
+			return ERR_INVALID_DATA;
+		}
 	}
 	const RID retained_buffer = borrow.previous_no_records ? borrow.previous_guard_status : borrow.previous_records;
 	const auto *buffer = rd->storage_buffer_owner.get_or_null(retained_buffer);
@@ -625,11 +631,7 @@ Error ParticlesStorage::_external_guard_prepare_owned_prefix(GDExtensionProducti
 		return ERR_UNAVAILABLE;
 	}
 	const bool history = !slot.request.common.history_reset && slot.request.common.has_previous_consumed_tuple;
-	if (history != bool(p_history) || (p_history &&
-			(p_history->request_serial != slot.original_request.handle_serial || p_history->lease_serial != slot.lease_serial ||
-					p_history->surfaces.size() != slot.surface_count || p_history->predecessor_read.buffer.is_null() ||
-					p_history->predecessor_read.resource_slot == UINT32_MAX || p_history->predecessor_read.use_index == UINT32_MAX ||
-					memcmp(&p_history->current_host, &p_host, sizeof(p_host)) != 0))) {
+	if (history != bool(p_history) || (p_history && (p_history->request_serial != slot.original_request.handle_serial || p_history->lease_serial != slot.lease_serial || p_history->surfaces.size() != slot.surface_count || p_history->predecessor_read.buffer.is_null() || p_history->predecessor_read.resource_slot == UINT32_MAX || p_history->predecessor_read.use_index == UINT32_MAX || memcmp(&p_history->current_host, &p_host, sizeof(p_host)) != 0))) {
 		return ERR_INVALID_DATA;
 	}
 	if ((owner.config.motion == ExternalOutputConfig::REQUIRED && !slot.request.common.history_reset && !history) ||
@@ -848,11 +850,7 @@ Error ParticlesStorage::_external_guard_prepare_owned_prefix_indexed144(GDExtens
 		return ERR_UNAVAILABLE;
 	}
 	const bool history = !slot.request.common.history_reset && slot.request.common.has_previous_consumed_tuple;
-	if (history != bool(p_history) || (p_history &&
-			(p_history->request_serial != slot.original_request.handle_serial || p_history->lease_serial != slot.lease_serial ||
-					p_history->surfaces.size() != slot.surface_count || p_history->predecessor_read.buffer.is_null() ||
-					p_history->predecessor_read.resource_slot == UINT32_MAX || p_history->predecessor_read.use_index == UINT32_MAX ||
-					memcmp(&p_history->current_host, &p_host, sizeof(p_host)) != 0))) {
+	if (history != bool(p_history) || (p_history && (p_history->request_serial != slot.original_request.handle_serial || p_history->lease_serial != slot.lease_serial || p_history->surfaces.size() != slot.surface_count || p_history->predecessor_read.buffer.is_null() || p_history->predecessor_read.resource_slot == UINT32_MAX || p_history->predecessor_read.use_index == UINT32_MAX || memcmp(&p_history->current_host, &p_host, sizeof(p_host)) != 0))) {
 		return ERR_INVALID_DATA;
 	}
 	if ((owner.config.motion == ExternalOutputConfig::REQUIRED && !slot.request.common.history_reset && !history) ||
@@ -1821,11 +1819,11 @@ Error ParticlesStorage::particles_external_scene_material_facts(RID p_particles,
 			owner.generation_material_count > ExternalOutputConfig::MAX_FLATTENED_SURFACES ||
 			owner.retained_material_count != owner.generation_material_count ||
 			(is_instance192
-					? (!owner.generation_meshes || !owner.generation_mesh_count ||
-							owner.generation_mesh_count > ExternalOutputConfig::MAX_MESH_RIDS ||
-							owner.retained_mesh_count != owner.generation_mesh_count ||
-							owner.retained_surface_count != owner.generation_material_count)
-					: (owner.generation_meshes || owner.generation_mesh_count || owner.retained_mesh_count || owner.retained_surface_count))) {
+							? (!owner.generation_meshes || !owner.generation_mesh_count ||
+									  owner.generation_mesh_count > ExternalOutputConfig::MAX_MESH_RIDS ||
+									  owner.retained_mesh_count != owner.generation_mesh_count ||
+									  owner.retained_surface_count != owner.generation_material_count)
+							: (owner.generation_meshes || owner.generation_mesh_count || owner.retained_mesh_count || owner.retained_surface_count))) {
 		return ERR_UNAVAILABLE;
 	}
 	auto *materials = MaterialStorage::get_singleton();
@@ -1844,8 +1842,8 @@ Error ParticlesStorage::particles_external_scene_material_facts(RID p_particles,
 		const auto &source = owner.generation_materials[i];
 		if (source.material.is_null() || !source.generation || !source.lease.is_active() ||
 				(is_instance192
-						? (source.mesh.is_null() || source.native_surface == UINT32_MAX || !source.geometry_source.is_valid())
-						: (!source.mesh.is_null() || source.native_surface != UINT32_MAX || source.geometry_source.is_valid()))) {
+								? (source.mesh.is_null() || source.native_surface == UINT32_MAX || !source.geometry_source.is_valid())
+								: (!source.mesh.is_null() || source.native_surface != UINT32_MAX || source.geometry_source.is_valid()))) {
 			return ERR_INVALID_DATA;
 		}
 		MaterialStorage::NativeSelectionShaderObservation classification;
@@ -2594,8 +2592,7 @@ uint32_t ParticlesStorage::particles_external_select_fast_refresh_slot(const Ext
 			continue;
 		}
 		if (best_slot == UINT32_MAX || (is_adopted && !best_is_adopted) ||
-				(is_adopted == best_is_adopted && (cand.request.common.present_seq > best_present_seq ||
-				(cand.request.common.present_seq == best_present_seq && cand.lease_serial > best_lease_serial)))) {
+				(is_adopted == best_is_adopted && (cand.request.common.present_seq > best_present_seq || (cand.request.common.present_seq == best_present_seq && cand.lease_serial > best_lease_serial)))) {
 			best_slot = i;
 			best_is_adopted = is_adopted;
 			best_present_seq = cand.request.common.present_seq;
@@ -2998,9 +2995,7 @@ int32_t ParticlesStorage::particles_external_end_fast_refresh_v1(const GDExtensi
 		push.record_base = 0;
 		push.record_count = push.capacity;
 
-		const bool no_previous_records = push.capacity != 0 && (is_instance64 || (proof.options[0] == 0 &&
-				slot.storage->resources[ExternalOutputStorage::PREVIOUS_RECORDS].rid.is_null() &&
-				slot.storage->resources[ExternalOutputStorage::PREVIOUS_RECORDS].bytes == 0));
+		const bool no_previous_records = push.capacity != 0 && (is_instance64 || (proof.options[0] == 0 && slot.storage->resources[ExternalOutputStorage::PREVIOUS_RECORDS].rid.is_null() && slot.storage->resources[ExternalOutputStorage::PREVIOUS_RECORDS].bytes == 0));
 		const bool aux_enabled = push.capacity != 0 && proof.options[1] == 1;
 		Guard::Mode init_mode = Guard::INIT;
 		Guard::Mode validate_mode = Guard::VALIDATE;
@@ -3844,9 +3839,7 @@ int32_t ParticlesStorage::particles_external_end_fast_refresh_batch_v1(
 			push.record_base = 0;
 			push.record_count = push.capacity;
 
-			const bool no_previous_records = push.capacity != 0 && (is_instance64 || (proof.options[0] == 0 &&
-					slot.storage->resources[ExternalOutputStorage::PREVIOUS_RECORDS].rid.is_null() &&
-					slot.storage->resources[ExternalOutputStorage::PREVIOUS_RECORDS].bytes == 0));
+			const bool no_previous_records = push.capacity != 0 && (is_instance64 || (proof.options[0] == 0 && slot.storage->resources[ExternalOutputStorage::PREVIOUS_RECORDS].rid.is_null() && slot.storage->resources[ExternalOutputStorage::PREVIOUS_RECORDS].bytes == 0));
 			const bool aux_enabled = push.capacity != 0 && proof.options[1] == 1;
 			Guard::Mode init_mode = Guard::INIT;
 			Guard::Mode validate_mode = Guard::VALIDATE;

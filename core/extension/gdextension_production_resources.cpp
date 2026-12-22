@@ -527,8 +527,12 @@ Error Registry::production_unpin_resources_locked(ProductionRequest &p_request) 
 		if (unlikely(uc > 2u)) {
 			return ERR_INVALID_DATA;
 		}
-		if (unlikely(!slot.output_predecessor_view.is_empty())) { return ERR_BUSY; } // Original RT release must return it first.
-		if (unlikely(slot.scene_depth_lease_count != 0u)) { return ERR_BUSY; }
+		if (unlikely(!slot.output_predecessor_view.is_empty())) {
+			return ERR_BUSY;
+		} // Original RT release must return it first.
+		if (unlikely(slot.scene_depth_lease_count != 0u)) {
+			return ERR_BUSY;
+		}
 		if (unlikely(slot.output_alias_prepared && slot.output_witness.cell.is_valid() && slot.output_witness.cell->state != NativeDisposalWitness::State::RETURNED)) {
 			return ERR_BUSY;
 		}
@@ -562,8 +566,12 @@ Error Registry::production_unpin_resources_locked(ProductionRequest &p_request) 
 		// Prior guard aliases borrow the anchor's existing ViewLease. Sets have
 		// returned above and RT has returned that lease before this observation.
 		if (unlikely(slot.output_guard_history)) {
-			slot.output_witness = {}; slot.primary = {}; slot.backing_serial = 0;
-			slot.output_guard_readonly = false; slot.output_guard_history = false; slot.output_guard_anchor = UINT32_MAX;
+			slot.output_witness = {};
+			slot.primary = {};
+			slot.backing_serial = 0;
+			slot.output_guard_readonly = false;
+			slot.output_guard_history = false;
+			slot.output_guard_anchor = UINT32_MAX;
 		}
 		if (unlikely(clear_predecessor)) {
 			slot.output_predecessor_witness = {};

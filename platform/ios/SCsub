@@ -32,7 +32,9 @@ _ios_stamp, _ios_core_selection = engine_build_identity.install_mobile(
 _ios_identity_lib = env_ios.add_library("ios_build_identity", [_ios_stamp])
 
 combine_command = env_ios.CommandNoCache(
-    "#bin/libgodot" + env_ios["LIBSUFFIX"], [ios_lib, _ios_identity_lib] + env_ios["LIBS"], env.Run(combine_libs_apple_embedded)
+    "#bin/libgodot" + env_ios["LIBSUFFIX"],
+    [ios_lib, _ios_identity_lib] + env_ios["LIBS"],
+    env.Run(combine_libs_apple_embedded),
 )
 env_ios.Depends(combine_command, _ios_core_selection)
 

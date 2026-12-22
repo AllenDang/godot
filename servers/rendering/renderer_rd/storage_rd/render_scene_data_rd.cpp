@@ -372,7 +372,9 @@ Error RenderSceneDataRD::build_native_material_fixed_scene_data(Vector<uint8_t> 
 	ubo.height_fog_view[0] = 1.0f; // Original orthographic flag, no fog enabled.
 	data.prev_ubo = ubo; // Reset, no historical scene input.
 	Vector<uint8_t> bytes;
-	if (bytes.resize(sizeof(data)) != OK) { return ERR_OUT_OF_MEMORY; }
+	if (bytes.resize(sizeof(data)) != OK) {
+		return ERR_OUT_OF_MEMORY;
+	}
 	memcpy(bytes.ptrw(), &data, sizeof(data));
 	r_bytes = bytes;
 	return OK;

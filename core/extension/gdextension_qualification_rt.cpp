@@ -31,10 +31,10 @@
 #include "core/extension/gdextension_qualification_depth.h"
 #include "core/extension/gdextension_qualification_internal.h"
 #include "core/extension/gdextension_qualification_rt_depth.h"
-#include "core/os/thread.h"
 #include "core/os/os.h"
-#include "servers/rendering/rendering_server_default.h"
+#include "core/os/thread.h"
 #include "servers/rendering/renderer_rd/storage_rd/particles_storage.h"
+#include "servers/rendering/rendering_server_default.h"
 
 namespace GDExtensionDeviceExit {
 thread_local Registry::QualificationBridge *Registry::active_qualification_bridge = nullptr;
@@ -678,7 +678,9 @@ Error Registry::qualification_rt_schedule(GDExtensionQualificationBridgeRefV1 re
 			// Expired before publication: return original no-work usage without
 			// taking a queue pin or touching Scene/native state.
 			uint32_t index = 0;
-			if (qualification_scene_depth_locked(bridge, cell->height_request.facet, index) == OK) cell->height_report = bridge->scene_depth[index]->report;
+			if (qualification_scene_depth_locked(bridge, cell->height_request.facet, index) == OK) {
+				cell->height_report = bridge->scene_depth[index]->report;
+			}
 			cell->height_paid.publish(ERR_BUSY, false, OS::get_singleton()->get_ticks_usec());
 			cell->call_result = result(ERR_BUSY, 16);
 			cell->state = 2;
@@ -751,7 +753,9 @@ GDExtensionDeviceSessionResultV1 Registry::qualification_rt_activate(GDExtension
 		if (rt_ref.registry_instance != instance || !cell || !cell->occupied || rt_ref.handle_serial != cell->serial) {
 			return result(ERR_DOES_NOT_EXIST, 17);
 		}
-		if (cell->height_service_v2) return result(ERR_UNAVAILABLE, 18);
+		if (cell->height_service_v2) {
+			return result(ERR_UNAVAILABLE, 18);
+		}
 		if (cell->active) {
 			// A completed, observed cleanup admission error can be retried on this
 			// exact retained cell only while the original child proves no retirement
@@ -828,7 +832,9 @@ GDExtensionDeviceSessionResultV1 Registry::qualification_rt_observe(GDExtensionQ
 		if (rt_ref.registry_instance != instance || !cell || !cell->occupied || rt_ref.handle_serial != cell->serial) {
 			return result(ERR_DOES_NOT_EXIST, 17);
 		}
-		if (cell->height_service_v2) return result(ERR_UNAVAILABLE, 18);
+		if (cell->height_service_v2) {
+			return result(ERR_UNAVAILABLE, 18);
+		}
 		if (result_capacity != cell->header.result_capacity || segment_capacity != cell->header.segment_capacity) {
 			return result(ERR_INVALID_PARAMETER, 2);
 		}
@@ -882,7 +888,9 @@ GDExtensionDeviceSessionResultV1 Registry::qualification_rt_release(GDExtensionQ
 	if (rt_ref.registry_instance != instance || !cell || !cell->occupied || rt_ref.handle_serial != cell->serial) {
 		return result(ERR_DOES_NOT_EXIST, 17);
 	}
-	if (cell->height_service_v2 && cell->active && !cell->height_paid.observed) return result(ERR_BUSY, 16);
+	if (cell->height_service_v2 && cell->active && !cell->height_paid.observed) {
+		return result(ERR_BUSY, 16);
+	}
 	if (cell->queued || cell->executing) {
 		return result(ERR_BUSY, 19);
 	}
@@ -1325,178 +1333,351 @@ void Registry::qualification_rt_dispatch(uint64_t bridge_serial, uint64_t serial
 }
 
 GDExtensionDeviceSessionResultV1 Registry::qualification_scene_depth_service_reserve_v2(GDExtensionQualificationBridgeRefV1 ref, const GDExtensionSceneDepthServiceRequestV2 *input, const GDExtensionQualificationServiceGrantV2 *grant, GDExtensionQualificationRtRefV1 *out) {
- if (!aligned(input) || !aligned(grant) || !aligned(out) || !disjoint(input,sizeof(*input),grant,sizeof(*grant)) || !disjoint(input,sizeof(*input),out,sizeof(*out)) || !disjoint(grant,sizeof(*grant),out,sizeof(*out))) return result(ERR_INVALID_PARAMETER,2);
- *out={};
- const auto request=*input;
- QualificationHeightPaidLedger ledger;
- if(request.abi.abi_version!=2 || request.abi.struct_size!=sizeof(request) || request.abi.reserved || request.reserved || !request.operation_serial || !request.allocation_generation || !request.expected_frame_version || (request.mode!=1 && request.mode!=2) || grant->abi.abi_version!=2 || grant->abi.struct_size!=sizeof(*grant) || grant->abi.reserved || grant->reserved || !grant->grant_serial || !grant->deadline_usec || !grant->controls || !grant->receipts || !grant->passes) return result(ERR_INVALID_PARAMETER,2);
- Lock lock(*this);
- QualificationBridge *bridge=nullptr;RenderingDevice *rd=nullptr;
- Error error=qualification_bridge_locked(ref,false,false,bridge,rd);
- if(error!=OK)return result(error,16);
- if(bridge->rt_cells.is_empty())return result(ERR_UNAVAILABLE,18);
- if(QualificationRtCell *existing=bridge->find_rt_by_operation(request.operation_serial)) {
-  if(!existing->height_service_v2)return result(ERR_BUSY,16);
-  if(memcmp(&existing->height_request,&request,sizeof(request)) || memcmp(&existing->height_paid.grant,grant,sizeof(*grant)))return result(ERR_INVALID_DATA,16);
-  *out={instance,existing->serial};return result(OK);
- }
- if(request.operation_serial<=bridge->rt_retired_highwater || grant->grant_serial<=bridge->height_grant_highwater)return result(ERR_DOES_NOT_EXIST,17);
- auto *cell=bridge->find_free_rt_cell();
- if(!cell)return result(ERR_BUSY,16);
- if(!ledger.accept(*grant,OS::get_singleton()->get_ticks_usec()))return result(ERR_INVALID_PARAMETER,2);
- if(request.mode==1) {
-  error=qualification_bridge_locked(ref,false,true,bridge,rd);
-  if(error!=OK)return result(error,16);
- }
- if(bridge->rt_config.max_result_bytes<sizeof(GDExtensionStorageSceneDepthReportV1) || (request.mode==2 && bridge->rt_config.max_request_bytes<sizeof(GDExtensionStorageSceneDepthRetireRequestV1)))return result(ERR_PARAMETER_RANGE_ERROR,19);
- uint32_t index=0;error=qualification_scene_depth_locked(bridge,request.facet,index);
- if(error!=OK)return result(error,17);
- auto *child=bridge->scene_depth[index];
- if(child->quoting || child->native_operation || child->acknowledged || child->accepted_rt_refs==UINT32_MAX)return result(ERR_BUSY,16);
- if(child->origin.allocation_slot!=request.allocation_slot || child->origin.part!=request.part || child->origin.allocation_generation!=request.allocation_generation)return result(ERR_INVALID_DATA,16);
- // These are original physical object identities, never caller-provided ranges.
- if(child->native_owner.is_null() || child->native_frame.is_null() || child->native_frame->native_range.is_null())return result(ERR_UNAVAILABLE,18);
- if(child->native_frame->resources!=child->native_owner || &child->native_owner->device!=rd)return result(ERR_INVALID_DATA,16);
- if(child->native_frame->snapshot.original_k_frame_serial!=request.expected_frame_version || child->native_frame->snapshot.original_allocation_generation!=request.allocation_generation)return result(ERR_INVALID_DATA,16);
- if(request.mode==1 && child->retiring)return result(ERR_BUSY,16);
- const GDExtensionStorageSceneDepthRetireRequestV1 retire{{1,sizeof(GDExtensionDeviceExitAbi),0},request.facet,request.allocation_slot,request.part,request.allocation_generation,3,0};
- if(request.mode==2) {
-  error=qualification_cleanup_retire_matches_original_child_locked(bridge,23,&retire);
-  if(error!=OK)return result(error,16);
- }
- const bool use_cleanup=request.mode==2 && child->cleanup_serial_reserved;
- const bool eligible_slot=request.mode==2 && bridge->cleanup_refs_reserved;
- const bool use_slot=eligible_slot && !bridge->cleanup_slot_in_use;
- const uint32_t refs_needed=uint32_t(!use_slot)+uint32_t(!use_slot);
- if(private_limit<refs_needed || records[bridge->library].private_refs>private_limit-refs_needed)return result(eligible_slot && bridge->cleanup_slot_in_use?ERR_BUSY:ERR_PARAMETER_RANGE_ERROR,19);
- if(use_cleanup?(qualification_serials.exhausted || !qualification_cleanup_serial_reservations):!qualification_serial_capacity(1))return result(ERR_PARAMETER_RANGE_ERROR,19);
- // All rejection paths above precede original ref/serial/grant publication.
- if(use_cleanup){--qualification_cleanup_serial_reservations;child->cleanup_serial_reserved=false;}
- qualification_serials.take(cell->serial);
- cell->header={{1,sizeof(GDExtensionQualificationRtRequestV1),0},request.mode==2?23u:0u,0,request.operation_serial,0,request.mode==2?uint32_t(sizeof(retire)):0u,uint32_t(sizeof(GDExtensionStorageSceneDepthReportV1)),0,0};
- if(request.mode==2)memcpy(cell->request.ptrw(),&retire,sizeof(retire));
- memset(cell->result.ptrw(),0,cell->header.result_capacity);
- cell->height_service_v2=true;cell->height_request=request;cell->height_paid=ledger;
- cell->height_frame_identity=child->native_frame.ptr();cell->height_owner_identity=child->native_owner.ptr();cell->height_range_identity=child->native_frame->native_range.ptr();
- cell->height_snapshot={};cell->height_report={};cell->height_row_admitted=false;
- cell->scene_depth_serial=child->serial;cell->cleanup_child_serial=use_cleanup?child->serial:0;
- cell->raster_serial=0;cell->ticket=nullptr;cell->resource_refs.clear();
- cell->occupied=true;cell->ever_accepted=true;bridge->rt_ever_accepted=true;cell->active=false;cell->queued=false;cell->executing=false;cell->observed=false;cell->admission_consumed=false;
- cell->state=0;cell->call_result={};cell->result_bytes=cell->segment_count=0;
- cell->slot_ref_credit=use_slot;cell->queue_ref_credit=false;cell->queue_ref_reserved=!use_slot;
- if(use_slot)bridge->cleanup_slot_in_use=true;else ++records[bridge->library].private_refs;
- if(cell->queue_ref_reserved)++records[bridge->library].private_refs;
- ++child->accepted_rt_refs;++bridge->children;bridge->height_grant_highwater=grant->grant_serial;
- *out={instance,cell->serial};return result(OK);
+	if (!aligned(input) || !aligned(grant) || !aligned(out) || !disjoint(input, sizeof(*input), grant, sizeof(*grant)) || !disjoint(input, sizeof(*input), out, sizeof(*out)) || !disjoint(grant, sizeof(*grant), out, sizeof(*out))) {
+		return result(ERR_INVALID_PARAMETER, 2);
+	}
+	*out = {};
+	const auto request = *input;
+	QualificationHeightPaidLedger ledger;
+	if (request.abi.abi_version != 2 || request.abi.struct_size != sizeof(request) || request.abi.reserved || request.reserved || !request.operation_serial || !request.allocation_generation || !request.expected_frame_version || (request.mode != 1 && request.mode != 2) || grant->abi.abi_version != 2 || grant->abi.struct_size != sizeof(*grant) || grant->abi.reserved || grant->reserved || !grant->grant_serial || !grant->deadline_usec || !grant->controls || !grant->receipts || !grant->passes) {
+		return result(ERR_INVALID_PARAMETER, 2);
+	}
+	Lock lock(*this);
+	QualificationBridge *bridge = nullptr;
+	RenderingDevice *rd = nullptr;
+	Error error = qualification_bridge_locked(ref, false, false, bridge, rd);
+	if (error != OK) {
+		return result(error, 16);
+	}
+	if (bridge->rt_cells.is_empty()) {
+		return result(ERR_UNAVAILABLE, 18);
+	}
+	if (QualificationRtCell *existing = bridge->find_rt_by_operation(request.operation_serial)) {
+		if (!existing->height_service_v2) {
+			return result(ERR_BUSY, 16);
+		}
+		if (memcmp(&existing->height_request, &request, sizeof(request)) || memcmp(&existing->height_paid.grant, grant, sizeof(*grant))) {
+			return result(ERR_INVALID_DATA, 16);
+		}
+		*out = { instance, existing->serial };
+		return result(OK);
+	}
+	if (request.operation_serial <= bridge->rt_retired_highwater || grant->grant_serial <= bridge->height_grant_highwater) {
+		return result(ERR_DOES_NOT_EXIST, 17);
+	}
+	auto *cell = bridge->find_free_rt_cell();
+	if (!cell) {
+		return result(ERR_BUSY, 16);
+	}
+	if (!ledger.accept(*grant, OS::get_singleton()->get_ticks_usec())) {
+		return result(ERR_INVALID_PARAMETER, 2);
+	}
+	if (request.mode == 1) {
+		error = qualification_bridge_locked(ref, false, true, bridge, rd);
+		if (error != OK) {
+			return result(error, 16);
+		}
+	}
+	if (bridge->rt_config.max_result_bytes < sizeof(GDExtensionStorageSceneDepthReportV1) || (request.mode == 2 && bridge->rt_config.max_request_bytes < sizeof(GDExtensionStorageSceneDepthRetireRequestV1))) {
+		return result(ERR_PARAMETER_RANGE_ERROR, 19);
+	}
+	uint32_t index = 0;
+	error = qualification_scene_depth_locked(bridge, request.facet, index);
+	if (error != OK) {
+		return result(error, 17);
+	}
+	auto *child = bridge->scene_depth[index];
+	if (child->quoting || child->native_operation || child->acknowledged || child->accepted_rt_refs == UINT32_MAX) {
+		return result(ERR_BUSY, 16);
+	}
+	if (child->origin.allocation_slot != request.allocation_slot || child->origin.part != request.part || child->origin.allocation_generation != request.allocation_generation) {
+		return result(ERR_INVALID_DATA, 16);
+	}
+	// These are original physical object identities, never caller-provided ranges.
+	if (child->native_owner.is_null() || child->native_frame.is_null() || child->native_frame->native_range.is_null()) {
+		return result(ERR_UNAVAILABLE, 18);
+	}
+	if (child->native_frame->resources != child->native_owner || &child->native_owner->device != rd) {
+		return result(ERR_INVALID_DATA, 16);
+	}
+	if (child->native_frame->snapshot.original_k_frame_serial != request.expected_frame_version || child->native_frame->snapshot.original_allocation_generation != request.allocation_generation) {
+		return result(ERR_INVALID_DATA, 16);
+	}
+	if (request.mode == 1 && child->retiring) {
+		return result(ERR_BUSY, 16);
+	}
+	const GDExtensionStorageSceneDepthRetireRequestV1 retire{ { 1, sizeof(GDExtensionDeviceExitAbi), 0 }, request.facet, request.allocation_slot, request.part, request.allocation_generation, 3, 0 };
+	if (request.mode == 2) {
+		error = qualification_cleanup_retire_matches_original_child_locked(bridge, 23, &retire);
+		if (error != OK) {
+			return result(error, 16);
+		}
+	}
+	const bool use_cleanup = request.mode == 2 && child->cleanup_serial_reserved;
+	const bool eligible_slot = request.mode == 2 && bridge->cleanup_refs_reserved;
+	const bool use_slot = eligible_slot && !bridge->cleanup_slot_in_use;
+	const uint32_t refs_needed = uint32_t(!use_slot) + uint32_t(!use_slot);
+	if (private_limit < refs_needed || records[bridge->library].private_refs > private_limit - refs_needed) {
+		return result(eligible_slot && bridge->cleanup_slot_in_use ? ERR_BUSY : ERR_PARAMETER_RANGE_ERROR, 19);
+	}
+	if (use_cleanup ? (qualification_serials.exhausted || !qualification_cleanup_serial_reservations) : !qualification_serial_capacity(1)) {
+		return result(ERR_PARAMETER_RANGE_ERROR, 19);
+	}
+	// All rejection paths above precede original ref/serial/grant publication.
+	if (use_cleanup) {
+		--qualification_cleanup_serial_reservations;
+		child->cleanup_serial_reserved = false;
+	}
+	qualification_serials.take(cell->serial);
+	cell->header = { { 1, sizeof(GDExtensionQualificationRtRequestV1), 0 }, request.mode == 2 ? 23u : 0u, 0, request.operation_serial, 0, request.mode == 2 ? uint32_t(sizeof(retire)) : 0u, uint32_t(sizeof(GDExtensionStorageSceneDepthReportV1)), 0, 0 };
+	if (request.mode == 2) {
+		memcpy(cell->request.ptrw(), &retire, sizeof(retire));
+	}
+	memset(cell->result.ptrw(), 0, cell->header.result_capacity);
+	cell->height_service_v2 = true;
+	cell->height_request = request;
+	cell->height_paid = ledger;
+	cell->height_frame_identity = child->native_frame.ptr();
+	cell->height_owner_identity = child->native_owner.ptr();
+	cell->height_range_identity = child->native_frame->native_range.ptr();
+	cell->height_snapshot = {};
+	cell->height_report = {};
+	cell->height_row_admitted = false;
+	cell->scene_depth_serial = child->serial;
+	cell->cleanup_child_serial = use_cleanup ? child->serial : 0;
+	cell->raster_serial = 0;
+	cell->ticket = nullptr;
+	cell->resource_refs.clear();
+	cell->occupied = true;
+	cell->ever_accepted = true;
+	bridge->rt_ever_accepted = true;
+	cell->active = false;
+	cell->queued = false;
+	cell->executing = false;
+	cell->observed = false;
+	cell->admission_consumed = false;
+	cell->state = 0;
+	cell->call_result = {};
+	cell->result_bytes = cell->segment_count = 0;
+	cell->slot_ref_credit = use_slot;
+	cell->queue_ref_credit = false;
+	cell->queue_ref_reserved = !use_slot;
+	if (use_slot) {
+		bridge->cleanup_slot_in_use = true;
+	} else {
+		++records[bridge->library].private_refs;
+	}
+	if (cell->queue_ref_reserved) {
+		++records[bridge->library].private_refs;
+	}
+	++child->accepted_rt_refs;
+	++bridge->children;
+	bridge->height_grant_highwater = grant->grant_serial;
+	*out = { instance, cell->serial };
+	return result(OK);
 }
 
 GDExtensionDeviceSessionResultV1 Registry::qualification_scene_depth_service_activate_v2(GDExtensionQualificationBridgeRefV1 ref, GDExtensionQualificationRtRefV1 rt, uint64_t expected_grant, uint64_t expected_execution) {
- {
-  Lock lock(*this);QualificationBridge *bridge=nullptr;RenderingDevice *rd=nullptr;
-  Error error=qualification_bridge_locked(ref,false,false,bridge,rd);if(error!=OK)return result(error,16);
-  auto *cell=bridge->find_rt_by_serial(rt.handle_serial);
-  if(rt.registry_instance!=instance || !cell || !cell->occupied || cell->serial!=rt.handle_serial || !cell->height_service_v2)return result(ERR_DOES_NOT_EXIST,17);
-  auto &paid=cell->height_paid;
-  if(paid.grant.grant_serial!=expected_grant || paid.execution_serial!=expected_execution)return result(ERR_INVALID_DATA,16);
-  if(cell->queued || cell->executing)return result(OK);
-  if(cell->active && cell->state==2) {
-   Error retry_cause=ERR_BUSY;
-   const auto &snapshot=cell->height_snapshot;
-   // A known settled business prefix may still owe physical observer release.
-   // Preserve its append error while allowing only this exact cleanup retry;
-   // native mapping/issue/retain/completion/return failures remain terminal.
-   if(cell->height_request.mode==2 && snapshot.prefix_settled && !snapshot.observers_returned && snapshot.append_error!=OK && paid.last_error==snapshot.append_error && snapshot.mapping_error==OK && snapshot.issue_error==OK && snapshot.retention_error==OK && snapshot.completion_error==OK && snapshot.return_error==OK)retry_cause=snapshot.append_error;
-   if(!paid.retry(retry_cause,OS::get_singleton()->get_ticks_usec(),expected_grant,expected_execution))return result(ERR_BUSY,16);
-   cell->observed=false;cell->call_result={};cell->height_row_admitted=false;
-   memset(cell->result.ptrw(),0,cell->header.result_capacity);
-  } else if(!cell->active) {
-   if(expected_execution)return result(ERR_INVALID_DATA,16);
-   cell->active=true;
-  } else if(cell->state!=1)return result(ERR_BUSY,16);
-  cell->state=1;
- }
- // Same bounded scalar queue, original refs and refusal rollback as legacy RT.
- const Error error=qualification_rt_schedule(ref,rt.handle_serial);return result(error,error==OK?0:16);
+	{
+		Lock lock(*this);
+		QualificationBridge *bridge = nullptr;
+		RenderingDevice *rd = nullptr;
+		Error error = qualification_bridge_locked(ref, false, false, bridge, rd);
+		if (error != OK) {
+			return result(error, 16);
+		}
+		auto *cell = bridge->find_rt_by_serial(rt.handle_serial);
+		if (rt.registry_instance != instance || !cell || !cell->occupied || cell->serial != rt.handle_serial || !cell->height_service_v2) {
+			return result(ERR_DOES_NOT_EXIST, 17);
+		}
+		auto &paid = cell->height_paid;
+		if (paid.grant.grant_serial != expected_grant || paid.execution_serial != expected_execution) {
+			return result(ERR_INVALID_DATA, 16);
+		}
+		if (cell->queued || cell->executing) {
+			return result(OK);
+		}
+		if (cell->active && cell->state == 2) {
+			Error retry_cause = ERR_BUSY;
+			const auto &snapshot = cell->height_snapshot;
+			// A known settled business prefix may still owe physical observer release.
+			// Preserve its append error while allowing only this exact cleanup retry;
+			// native mapping/issue/retain/completion/return failures remain terminal.
+			if (cell->height_request.mode == 2 && snapshot.prefix_settled && !snapshot.observers_returned && snapshot.append_error != OK && paid.last_error == snapshot.append_error && snapshot.mapping_error == OK && snapshot.issue_error == OK && snapshot.retention_error == OK && snapshot.completion_error == OK && snapshot.return_error == OK) {
+				retry_cause = snapshot.append_error;
+			}
+			if (!paid.retry(retry_cause, OS::get_singleton()->get_ticks_usec(), expected_grant, expected_execution)) {
+				return result(ERR_BUSY, 16);
+			}
+			cell->observed = false;
+			cell->call_result = {};
+			cell->height_row_admitted = false;
+			memset(cell->result.ptrw(), 0, cell->header.result_capacity);
+		} else if (!cell->active) {
+			if (expected_execution) {
+				return result(ERR_INVALID_DATA, 16);
+			}
+			cell->active = true;
+		} else if (cell->state != 1) {
+			return result(ERR_BUSY, 16);
+		}
+		cell->state = 1;
+	}
+	// Same bounded scalar queue, original refs and refusal rollback as legacy RT.
+	const Error error = qualification_rt_schedule(ref, rt.handle_serial);
+	return result(error, error == OK ? 0 : 16);
 }
 
 GDExtensionDeviceSessionResultV1 Registry::qualification_scene_depth_service_observe_v2(GDExtensionQualificationBridgeRefV1 ref, GDExtensionQualificationRtRefV1 rt, GDExtensionQualificationServiceObservationV2 *out, GDExtensionStorageSceneDepthReportV1 *report) {
- if(!aligned(out) || !aligned(report) || !disjoint(out,sizeof(*out),report,sizeof(*report)))return result(ERR_INVALID_PARAMETER,2);
- *out={};*report={};
- Lock lock(*this);QualificationBridge *bridge=nullptr;RenderingDevice *rd=nullptr;
- Error error=qualification_bridge_locked(ref,false,false,bridge,rd);if(error!=OK)return result(error,16);
- auto *cell=bridge->find_rt_by_serial(rt.handle_serial);
- if(rt.registry_instance!=instance || !cell || !cell->occupied || cell->serial!=rt.handle_serial || !cell->height_service_v2)return result(ERR_DOES_NOT_EXIST,17);
- out->abi={2,sizeof(*out),0};out->mode=cell->height_request.mode;out->operation_serial=cell->height_request.operation_serial;out->slot_generation=cell->serial;out->grant_serial=cell->height_paid.grant.grant_serial;
- out->state=1;
- if(cell->state!=2 || cell->executing)return result(OK);
- const auto &paid=cell->height_paid;
- out->state=2;out->execution_serial=paid.execution_serial;out->result_bytes=sizeof(*report);out->call_result=cell->call_result;out->used=paid.used;out->remaining=paid.remaining();out->service_flags=paid.flags;
- *report=cell->height_report;cell->height_paid.observe();cell->observed=true;
- return result(OK);
+	if (!aligned(out) || !aligned(report) || !disjoint(out, sizeof(*out), report, sizeof(*report))) {
+		return result(ERR_INVALID_PARAMETER, 2);
+	}
+	*out = {};
+	*report = {};
+	Lock lock(*this);
+	QualificationBridge *bridge = nullptr;
+	RenderingDevice *rd = nullptr;
+	Error error = qualification_bridge_locked(ref, false, false, bridge, rd);
+	if (error != OK) {
+		return result(error, 16);
+	}
+	auto *cell = bridge->find_rt_by_serial(rt.handle_serial);
+	if (rt.registry_instance != instance || !cell || !cell->occupied || cell->serial != rt.handle_serial || !cell->height_service_v2) {
+		return result(ERR_DOES_NOT_EXIST, 17);
+	}
+	out->abi = { 2, sizeof(*out), 0 };
+	out->mode = cell->height_request.mode;
+	out->operation_serial = cell->height_request.operation_serial;
+	out->slot_generation = cell->serial;
+	out->grant_serial = cell->height_paid.grant.grant_serial;
+	out->state = 1;
+	if (cell->state != 2 || cell->executing) {
+		return result(OK);
+	}
+	const auto &paid = cell->height_paid;
+	out->state = 2;
+	out->execution_serial = paid.execution_serial;
+	out->result_bytes = sizeof(*report);
+	out->call_result = cell->call_result;
+	out->used = paid.used;
+	out->remaining = paid.remaining();
+	out->service_flags = paid.flags;
+	*report = cell->height_report;
+	cell->height_paid.observe();
+	cell->observed = true;
+	return result(OK);
 }
 
 void Registry::qualification_scene_depth_service_dispatch_v2(QualificationBridge *bridge, QualificationRtCell *cell, RenderingDevice *rd, Error admission) {
- QualificationBridge::SceneDepth *child=nullptr;bool owns_native_operation=false;
- const uint64_t bridge_serial=bridge->serial,cell_serial=cell->serial,epoch=bridge->epoch;
- Error called=admission;
- {
-  Lock lock(*this);
-  uint32_t index=0;
-  if(called==OK)called=qualification_scene_depth_locked(bridge,cell->height_request.facet,index);
-  if(called==OK) {
-   child=bridge->scene_depth[index];
-   if(!child->accepted_rt_refs || child->native_frame.ptr()!=cell->height_frame_identity || child->native_frame.is_null() || child->native_owner.is_null() || child->native_owner.ptr()!=cell->height_owner_identity || child->native_frame->resources!=child->native_owner || &child->native_owner->device!=rd || child->native_frame->native_range.ptr()!=cell->height_range_identity || child->origin.allocation_slot!=cell->height_request.allocation_slot || child->origin.part!=cell->height_request.part || child->origin.allocation_generation!=cell->height_request.allocation_generation || child->native_frame->snapshot.original_allocation_generation!=cell->height_request.allocation_generation || child->native_frame->snapshot.original_k_frame_serial!=cell->height_request.expected_frame_version)called=ERR_INVALID_DATA;
-  }
-  const uint64_t now=OS::get_singleton()->get_ticks_usec();
-  if(called==OK && !cell->height_paid.begin(now))called=ERR_BUSY;
-  if(called==OK && cell->height_request.mode==1 && (bridge->closing || child->retiring))called=ERR_BUSY;
-  if(called==OK && child->native_operation)called=ERR_BUSY;
-  if(called==OK) {
-   child->native_operation=true;owns_native_operation=true;
-   cell->height_execution_frame_hold=child->native_frame;
-   cell->height_execution_owner_hold=child->native_owner;
-   cell->height_execution_range_hold=child->native_frame->native_range;
-   cell->admission_consumed=false;
-  }
-  if(child)cell->height_report=child->report;
- }
- const auto before=cell->height_paid.used;
- const auto prior_snapshot=cell->height_snapshot;
- cell->height_row_admitted=false;
- if(called==OK) {
-  // Deliberately unresolved Scene implementation dependency. It must authenticate
-  // the real physical source closure before any native issue/poll/return. No bool
-  // or default quota can substitute. All arguments remain in the original cell.
-  auto *previous_bridge=active_qualification_bridge;const uint64_t previous_serial=active_qualification_serial;
-  active_qualification_bridge=bridge;active_qualification_serial=cell_serial;
-  cell->height_snapshot={};
-  called=qualification_scene_depth_service_execute_v2(bridge,cell,rd);
-  active_qualification_bridge=previous_bridge;active_qualification_serial=previous_serial;
- }
- Lock lock(*this);
- // Child and bridge refs are held by this same queued original cell, not a new owner.
- const bool unchanged=bridge->serial==bridge_serial && bridge->epoch==epoch && bridge->find_rt_by_serial(cell_serial)==cell && cell->serial==cell_serial && cell->occupied && cell->executing && cell->height_service_v2 && cell->scene_depth_serial==cell->height_request.facet.handle_serial && (!child || (child->accepted_rt_refs && child->native_frame.ptr()==cell->height_frame_identity && child->native_frame.is_valid() && child->native_owner.is_valid() && child->native_owner.ptr()==cell->height_owner_identity && child->native_frame->resources==child->native_owner && &child->native_owner->device==rd && child->origin.allocation_slot==cell->height_request.allocation_slot && child->origin.part==cell->height_request.part && child->origin.allocation_generation==cell->height_request.allocation_generation && child->native_frame->snapshot.original_allocation_generation==cell->height_request.allocation_generation && child->native_frame->snapshot.original_k_frame_serial==cell->height_request.expected_frame_version && child->native_frame->native_range.ptr()==cell->height_range_identity));
- if(!unchanged)called=ERR_INVALID_DATA;
- auto &used=cell->height_paid.used;
- if(used.controls!=before.controls)called=ERR_INVALID_DATA;
- auto preserve_charge=[&](uint32_t &actual,uint32_t original) {if(actual<original){actual=original;called=ERR_INVALID_DATA;}};
- preserve_charge(used.controls,before.controls);preserve_charge(used.polls,before.polls);preserve_charge(used.frees,before.frees);preserve_charge(used.issues,before.issues);preserve_charge(used.retains,before.retains);preserve_charge(used.releases,before.releases);preserve_charge(used.recycles,before.recycles);preserve_charge(used.passes,before.passes);
- if(!cell->height_paid.valid_usage())called=ERR_INVALID_DATA;
- if(owns_native_operation)child->native_operation=false;
- cell->height_execution_range_hold.unref();cell->height_execution_frame_hold.unref();cell->height_execution_owner_hold.unref();
- // No-work/unadmitted returns carry the last original snapshot and pending
- // fact. Calling the Scene hook alone does not authenticate a new observation.
- const bool snapshot_admitted=cell->height_row_admitted && unchanged;
- if(!snapshot_admitted)cell->height_snapshot=prior_snapshot;
- const bool pending=(cell->height_request.mode==2 && !cell->height_snapshot.observers_returned) || (cell->height_request.mode==1 && cell->height_snapshot.has_recorded_effect && !cell->height_snapshot.native_complete && !cell->height_snapshot.prefix_settled);
- cell->height_paid.project_continuation(snapshot_admitted,pending);
- cell->height_paid.publish(called,snapshot_admitted,OS::get_singleton()->get_ticks_usec());
- cell->call_result=result(called,called==OK?0:16);cell->result_bytes=cell->header.result_capacity;cell->segment_count=0;cell->state=2;cell->executing=false;cell->observed=false;
- memcpy(cell->result.ptrw(),&cell->height_report,sizeof(cell->height_report));
- CRASH_COND(!cell->queued);
- if(cell->queue_ref_credit)bridge->release_cleanup_queue(cell->queued,cell->queue_ref_credit);
- else {cell->queued=false;--bridge->children;if(!cell->queue_ref_reserved)--records[bridge->library].private_refs;}
- qualification_trim_cleanup_ref_credits_locked(bridge);
+	QualificationBridge::SceneDepth *child = nullptr;
+	bool owns_native_operation = false;
+	const uint64_t bridge_serial = bridge->serial, cell_serial = cell->serial, epoch = bridge->epoch;
+	Error called = admission;
+	{
+		Lock lock(*this);
+		uint32_t index = 0;
+		if (called == OK) {
+			called = qualification_scene_depth_locked(bridge, cell->height_request.facet, index);
+		}
+		if (called == OK) {
+			child = bridge->scene_depth[index];
+			if (!child->accepted_rt_refs || child->native_frame.ptr() != cell->height_frame_identity || child->native_frame.is_null() || child->native_owner.is_null() || child->native_owner.ptr() != cell->height_owner_identity || child->native_frame->resources != child->native_owner || &child->native_owner->device != rd || child->native_frame->native_range.ptr() != cell->height_range_identity || child->origin.allocation_slot != cell->height_request.allocation_slot || child->origin.part != cell->height_request.part || child->origin.allocation_generation != cell->height_request.allocation_generation || child->native_frame->snapshot.original_allocation_generation != cell->height_request.allocation_generation || child->native_frame->snapshot.original_k_frame_serial != cell->height_request.expected_frame_version) {
+				called = ERR_INVALID_DATA;
+			}
+		}
+		const uint64_t now = OS::get_singleton()->get_ticks_usec();
+		if (called == OK && !cell->height_paid.begin(now)) {
+			called = ERR_BUSY;
+		}
+		if (called == OK && cell->height_request.mode == 1 && (bridge->closing || child->retiring)) {
+			called = ERR_BUSY;
+		}
+		if (called == OK && child->native_operation) {
+			called = ERR_BUSY;
+		}
+		if (called == OK) {
+			child->native_operation = true;
+			owns_native_operation = true;
+			cell->height_execution_frame_hold = child->native_frame;
+			cell->height_execution_owner_hold = child->native_owner;
+			cell->height_execution_range_hold = child->native_frame->native_range;
+			cell->admission_consumed = false;
+		}
+		if (child) {
+			cell->height_report = child->report;
+		}
+	}
+	const auto before = cell->height_paid.used;
+	const auto prior_snapshot = cell->height_snapshot;
+	cell->height_row_admitted = false;
+	if (called == OK) {
+		// Deliberately unresolved Scene implementation dependency. It must authenticate
+		// the real physical source closure before any native issue/poll/return. No bool
+		// or default quota can substitute. All arguments remain in the original cell.
+		auto *previous_bridge = active_qualification_bridge;
+		const uint64_t previous_serial = active_qualification_serial;
+		active_qualification_bridge = bridge;
+		active_qualification_serial = cell_serial;
+		cell->height_snapshot = {};
+		called = qualification_scene_depth_service_execute_v2(bridge, cell, rd);
+		active_qualification_bridge = previous_bridge;
+		active_qualification_serial = previous_serial;
+	}
+	Lock lock(*this);
+	// Child and bridge refs are held by this same queued original cell, not a new owner.
+	const bool unchanged = bridge->serial == bridge_serial && bridge->epoch == epoch && bridge->find_rt_by_serial(cell_serial) == cell && cell->serial == cell_serial && cell->occupied && cell->executing && cell->height_service_v2 && cell->scene_depth_serial == cell->height_request.facet.handle_serial && (!child || (child->accepted_rt_refs && child->native_frame.ptr() == cell->height_frame_identity && child->native_frame.is_valid() && child->native_owner.is_valid() && child->native_owner.ptr() == cell->height_owner_identity && child->native_frame->resources == child->native_owner && &child->native_owner->device == rd && child->origin.allocation_slot == cell->height_request.allocation_slot && child->origin.part == cell->height_request.part && child->origin.allocation_generation == cell->height_request.allocation_generation && child->native_frame->snapshot.original_allocation_generation == cell->height_request.allocation_generation && child->native_frame->snapshot.original_k_frame_serial == cell->height_request.expected_frame_version && child->native_frame->native_range.ptr() == cell->height_range_identity));
+	if (!unchanged) {
+		called = ERR_INVALID_DATA;
+	}
+	auto &used = cell->height_paid.used;
+	if (used.controls != before.controls) {
+		called = ERR_INVALID_DATA;
+	}
+	auto preserve_charge = [&](uint32_t &actual, uint32_t original) {if(actual<original){actual=original;called=ERR_INVALID_DATA;} };
+	preserve_charge(used.controls, before.controls);
+	preserve_charge(used.polls, before.polls);
+	preserve_charge(used.frees, before.frees);
+	preserve_charge(used.issues, before.issues);
+	preserve_charge(used.retains, before.retains);
+	preserve_charge(used.releases, before.releases);
+	preserve_charge(used.recycles, before.recycles);
+	preserve_charge(used.passes, before.passes);
+	if (!cell->height_paid.valid_usage()) {
+		called = ERR_INVALID_DATA;
+	}
+	if (owns_native_operation) {
+		child->native_operation = false;
+	}
+	cell->height_execution_range_hold.unref();
+	cell->height_execution_frame_hold.unref();
+	cell->height_execution_owner_hold.unref();
+	// No-work/unadmitted returns carry the last original snapshot and pending
+	// fact. Calling the Scene hook alone does not authenticate a new observation.
+	const bool snapshot_admitted = cell->height_row_admitted && unchanged;
+	if (!snapshot_admitted) {
+		cell->height_snapshot = prior_snapshot;
+	}
+	const bool pending = (cell->height_request.mode == 2 && !cell->height_snapshot.observers_returned) || (cell->height_request.mode == 1 && cell->height_snapshot.has_recorded_effect && !cell->height_snapshot.native_complete && !cell->height_snapshot.prefix_settled);
+	cell->height_paid.project_continuation(snapshot_admitted, pending);
+	cell->height_paid.publish(called, snapshot_admitted, OS::get_singleton()->get_ticks_usec());
+	cell->call_result = result(called, called == OK ? 0 : 16);
+	cell->result_bytes = cell->header.result_capacity;
+	cell->segment_count = 0;
+	cell->state = 2;
+	cell->executing = false;
+	cell->observed = false;
+	memcpy(cell->result.ptrw(), &cell->height_report, sizeof(cell->height_report));
+	CRASH_COND(!cell->queued);
+	if (cell->queue_ref_credit) {
+		bridge->release_cleanup_queue(cell->queued, cell->queue_ref_credit);
+	} else {
+		cell->queued = false;
+		--bridge->children;
+		if (!cell->queue_ref_reserved) {
+			--records[bridge->library].private_refs;
+		}
+	}
+	qualification_trim_cleanup_ref_credits_locked(bridge);
 }
 
 } // namespace GDExtensionDeviceExit

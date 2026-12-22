@@ -1947,10 +1947,10 @@ static GDExtensionDeviceSessionResultV1 record_prepared_v3(GDExtensionQualificat
 	return Registry::get_singleton().qualification_record_prepared_v3(b, t, q, o);
 }
 static GDExtensionDeviceSessionResultV1 record_method_v1(GDExtensionQualificationBridgeRefV1 b, GDExtensionQualificationTicketRefV1 t, const GDExtensionQualificationMethodRecordV1 *q, GDExtensionQualificationMethodReportV1 *o) {
- return Registry::get_singleton().qualification_record_method_v1(b, t, q, o);
+	return Registry::get_singleton().qualification_record_method_v1(b, t, q, o);
 }
 static GDExtensionDeviceSessionResultV1 observe_method_v1(GDExtensionQualificationBridgeRefV1 b, GDExtensionQualificationTicketRefV1 t, const GDExtensionQualificationBudgetV1 *q, GDExtensionQualificationMethodReportV1 *o) {
- return Registry::get_singleton().qualification_observe_method_v1(b, t, q, o);
+	return Registry::get_singleton().qualification_observe_method_v1(b, t, q, o);
 }
 static_assert(std::is_same_v<decltype(&record_method_v1), GDExtensionInterfaceDeviceSessionQualificationRecordMethodV1>);
 static_assert(std::is_same_v<decltype(&observe_method_v1), GDExtensionInterfaceDeviceSessionQualificationObserveMethodV1>);
@@ -1983,12 +1983,18 @@ static GDExtensionDeviceSessionResultV1 rt_observe(GDExtensionQualificationBridg
 static GDExtensionDeviceSessionResultV1 rt_release(GDExtensionQualificationBridgeRefV1 b, GDExtensionQualificationRtRefV1 r) {
 	return Registry::get_singleton().qualification_rt_release(b, r);
 }
-static GDExtensionDeviceSessionResultV1 height_service_reserve_v2(GDExtensionQualificationBridgeRefV1 b,const GDExtensionSceneDepthServiceRequestV2 *r,const GDExtensionQualificationServiceGrantV2 *g,GDExtensionQualificationRtRefV1 *o) { return Registry::get_singleton().qualification_scene_depth_service_reserve_v2(b,r,g,o); }
-static GDExtensionDeviceSessionResultV1 height_service_activate_v2(GDExtensionQualificationBridgeRefV1 b,GDExtensionQualificationRtRefV1 r,uint64_t g,uint64_t e) { return Registry::get_singleton().qualification_scene_depth_service_activate_v2(b,r,g,e); }
-static GDExtensionDeviceSessionResultV1 height_service_observe_v2(GDExtensionQualificationBridgeRefV1 b,GDExtensionQualificationRtRefV1 r,GDExtensionQualificationServiceObservationV2 *o,GDExtensionStorageSceneDepthReportV1 *a) { return Registry::get_singleton().qualification_scene_depth_service_observe_v2(b,r,o,a); }
-static_assert(std::is_same_v<decltype(&height_service_reserve_v2),GDExtensionInterfaceDeviceSessionQualificationSceneDepthServiceReserveV2>);
-static_assert(std::is_same_v<decltype(&height_service_activate_v2),GDExtensionInterfaceDeviceSessionQualificationSceneDepthServiceActivateV2>);
-static_assert(std::is_same_v<decltype(&height_service_observe_v2),GDExtensionInterfaceDeviceSessionQualificationSceneDepthServiceObserveV2>);
+static GDExtensionDeviceSessionResultV1 height_service_reserve_v2(GDExtensionQualificationBridgeRefV1 b, const GDExtensionSceneDepthServiceRequestV2 *r, const GDExtensionQualificationServiceGrantV2 *g, GDExtensionQualificationRtRefV1 *o) {
+	return Registry::get_singleton().qualification_scene_depth_service_reserve_v2(b, r, g, o);
+}
+static GDExtensionDeviceSessionResultV1 height_service_activate_v2(GDExtensionQualificationBridgeRefV1 b, GDExtensionQualificationRtRefV1 r, uint64_t g, uint64_t e) {
+	return Registry::get_singleton().qualification_scene_depth_service_activate_v2(b, r, g, e);
+}
+static GDExtensionDeviceSessionResultV1 height_service_observe_v2(GDExtensionQualificationBridgeRefV1 b, GDExtensionQualificationRtRefV1 r, GDExtensionQualificationServiceObservationV2 *o, GDExtensionStorageSceneDepthReportV1 *a) {
+	return Registry::get_singleton().qualification_scene_depth_service_observe_v2(b, r, o, a);
+}
+static_assert(std::is_same_v<decltype(&height_service_reserve_v2), GDExtensionInterfaceDeviceSessionQualificationSceneDepthServiceReserveV2>);
+static_assert(std::is_same_v<decltype(&height_service_activate_v2), GDExtensionInterfaceDeviceSessionQualificationSceneDepthServiceActivateV2>);
+static_assert(std::is_same_v<decltype(&height_service_observe_v2), GDExtensionInterfaceDeviceSessionQualificationSceneDepthServiceObserveV2>);
 
 // BUG-215: Stateless, pure-C, thread-safe compute GLSL -> SPIR-V (+ optional
 // native shader container) compiler procedure. Uses Godot core RenderingDevice
@@ -2223,8 +2229,8 @@ void register_qualification_interfaces() {
 	GDExtension::register_interface_function("device_session_qualification_prepare_uploads_v1", reinterpret_cast<GDExtensionInterfaceFunctionPtr>(&prepare_uploads));
 	GDExtension::register_interface_function("device_session_qualification_prepare_uploads_v2", reinterpret_cast<GDExtensionInterfaceFunctionPtr>(&prepare_uploads_v2));
 	GDExtension::register_interface_function("device_session_qualification_record_prepared_v2", reinterpret_cast<GDExtensionInterfaceFunctionPtr>(&record_prepared_v2));
- GDExtension::register_interface_function("device_session_qualification_record_method_v1", reinterpret_cast<GDExtensionInterfaceFunctionPtr>(&record_method_v1));
- GDExtension::register_interface_function("device_session_qualification_observe_method_v1", reinterpret_cast<GDExtensionInterfaceFunctionPtr>(&observe_method_v1));
+	GDExtension::register_interface_function("device_session_qualification_record_method_v1", reinterpret_cast<GDExtensionInterfaceFunctionPtr>(&record_method_v1));
+	GDExtension::register_interface_function("device_session_qualification_observe_method_v1", reinterpret_cast<GDExtensionInterfaceFunctionPtr>(&observe_method_v1));
 	GDExtension::register_interface_function("device_session_qualification_record_prepared_v3", reinterpret_cast<GDExtensionInterfaceFunctionPtr>(&record_prepared_v3));
 	GDExtension::register_interface_function("device_session_qualification_record_prepared_v4", reinterpret_cast<GDExtensionInterfaceFunctionPtr>(&record_prepared_v4));
 	GDExtension::register_interface_function("device_session_qualification_observe_v3", reinterpret_cast<GDExtensionInterfaceFunctionPtr>(&observe_v3));

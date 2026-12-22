@@ -59,21 +59,21 @@ bool abi(const GDExtensionDeviceExitAbi &value) {
 	return value.abi_version == 1 && value.struct_size == sizeof(value) && !value.reserved;
 }
 using RdUnlock = MutexScopeUnlock<Mutex>;
-#define fill_persistent_set_uniform_meta(p_entry_expr, p_us_expr)                                                                  \
-	do {                                                                                                                           \
-		PersistentSetEntry *_pe_meta = (p_entry_expr);                                                                             \
-		const auto *_us_meta = (p_us_expr);                                                                                        \
-		_pe_meta->cached_uniform_set = const_cast<std::remove_const_t<std::remove_pointer_t<decltype(_us_meta)>> *>(_us_meta);     \
-		if (_us_meta && _us_meta->driver_id && _us_meta->shared_textures_to_update.is_empty() &&                                   \
-				_us_meta->pending_clear_textures.is_empty()) {                                                                     \
-			_pe_meta->cached_shader_rid = _us_meta->shader_id.get_id();                                                            \
-			_pe_meta->cached_set_format = _us_meta->format;                                                                        \
-			_pe_meta->cached_set_fast_valid = true;                                                                                \
-		} else {                                                                                                                   \
-			_pe_meta->cached_shader_rid = 0;                                                                                       \
-			_pe_meta->cached_set_format = 0;                                                                                       \
-			_pe_meta->cached_set_fast_valid = false;                                                                               \
-		}                                                                                                                          \
+#define fill_persistent_set_uniform_meta(p_entry_expr, p_us_expr) \
+	do { \
+		PersistentSetEntry *_pe_meta = (p_entry_expr); \
+		const auto *_us_meta = (p_us_expr); \
+		_pe_meta->cached_uniform_set = const_cast<std::remove_const_t<std::remove_pointer_t<decltype(_us_meta)>> *>(_us_meta); \
+		if (_us_meta && _us_meta->driver_id && _us_meta->shared_textures_to_update.is_empty() && \
+				_us_meta->pending_clear_textures.is_empty()) { \
+			_pe_meta->cached_shader_rid = _us_meta->shader_id.get_id(); \
+			_pe_meta->cached_set_format = _us_meta->format; \
+			_pe_meta->cached_set_fast_valid = true; \
+		} else { \
+			_pe_meta->cached_shader_rid = 0; \
+			_pe_meta->cached_set_format = 0; \
+			_pe_meta->cached_set_fast_valid = false; \
+		} \
 	} while (0)
 } //namespace
 
@@ -907,8 +907,7 @@ void Registry::production_persistent_sets_evict_for_dependency_rt(RenderingDevic
 					}
 				};
 				const bool is_closing = production_attachment_is_closing_locked(*attachment, p_rd);
-				if (is_closing && (!attachment->persistent_set_lookup.is_empty() ||
-						attachment->persistent_sets.size() > attachment->persistent_sets_pending_reap.size())) {
+				if (is_closing && (!attachment->persistent_set_lookup.is_empty() || attachment->persistent_sets.size() > attachment->persistent_sets_pending_reap.size())) {
 					// On shutdown / natural close, bulk-evict and enqueue all idle sets once
 					// instead of scanning pending_reap per retiring buffer (avoids O(B*N)).
 					attachment->persistent_set_lookup.clear();
@@ -3956,8 +3955,7 @@ Error Registry::production_sets_step_locked(ProductionRequest &request, Renderin
 	if (rd.native_disposal_active.load()) {
 		return production_maintenance_locked(request, rd, budget, usage);
 	}
-	const bool is_closing_exit = request.attachment && (request.attachment->closing ||
-			(request.attachment->library < RECORD_CAPACITY && records[request.attachment->library].natural_close_draining));
+	const bool is_closing_exit = request.attachment && (request.attachment->closing || (request.attachment->library < RECORD_CAPACITY && records[request.attachment->library].natural_close_draining));
 	const bool live_window_set_drain = !rd.screen_swap_chains.is_empty() && rd.driver && !rd.frames.is_empty() &&
 			!rd.draw_list.active && !rd.compute_list.active && !rd.raytracing_list.active &&
 			!rd.frame_wait_draining && !rd.draw_graph.has_driver_callbacks();
@@ -4115,8 +4113,7 @@ Error Registry::production_maintenance_locked(ProductionRequest &request, Render
 		}
 	}
 	has_retiring_disposals |= has_retiring_output_groups;
-	const bool is_closing_exit = request.attachment && (request.attachment->closing ||
-			(request.attachment->library < RECORD_CAPACITY && records[request.attachment->library].natural_close_draining));
+	const bool is_closing_exit = request.attachment && (request.attachment->closing || (request.attachment->library < RECORD_CAPACITY && records[request.attachment->library].natural_close_draining));
 	if (own_or_idle_disposal && (mq_in_place_early || request.graph_count > 0)) {
 		if (!any_graph_pending) {
 			// Godot's normal _end_frame() already submitted this request's GPU work + readback.
@@ -4388,8 +4385,7 @@ Error Registry::production_maintenance_locked(ProductionRequest &request, Render
 	} else {
 		// A fresh RD cursor captures only this frame's buffer-disposal prefix.
 		// An interrupted ordinary advance has already selected the current frame.
-		const uint32_t fresh_buffer_target = rd.qualification_frame_advance_pending ?
-				uint32_t(rd.frame) : (rd.frame + 1) % rd.frames.size();
+		const uint32_t fresh_buffer_target = rd.qualification_frame_advance_pending ? uint32_t(rd.frame) : (rd.frame + 1) % rd.frames.size();
 		for (uint32_t frame_index = 0; frame_index < rd.frames.size(); ++frame_index) {
 			if (resuming && frame_index != rd.native_disposal_continuation.target) {
 				continue;
@@ -4460,7 +4456,6 @@ Error Registry::production_maintenance_locked(ProductionRequest &request, Render
 			if (!closure_prefix(frame.render_pipelines_to_dispose_of, 0) || !closure_prefix(frame.compute_pipelines_to_dispose_of, 1) || !closure_prefix(frame.shaders_to_dispose_of, 5) || !closure_prefix(frame.samplers_to_dispose_of, 6) || !closure_prefix(frame.textures_to_dispose_of, 8)) {
 				return drain_owned_on_close(drain_trace.result(ERR_BUSY, "foreign_closure_prefix"));
 			}
-
 		}
 	}
 	const uint32_t avail_receipts = MIN(budget.receipts, 128u) > usage.receipts ? (MIN(budget.receipts, 128u) - usage.receipts) : 0u;

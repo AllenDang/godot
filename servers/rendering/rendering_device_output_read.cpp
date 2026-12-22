@@ -754,8 +754,8 @@ Error RenderingDevice::_production_output_empty_read_record(RendererRD::External
 		return ERR_UNAUTHORIZED;
 	}
 	auto &slot = owner.slots[read.slot];
-	const uint32_t pass = read.empty_color_pass == uint32_t(RendererRD::ExternalPacketPass::OPAQUE) ? Config::PASS_OPAQUE :
-			read.empty_color_pass == uint32_t(RendererRD::ExternalPacketPass::TRANSPARENT) ? Config::PASS_TRANSPARENT : 0;
+	const uint32_t pass = read.empty_color_pass == uint32_t(RendererRD::ExternalPacketPass::OPAQUE) ? Config::PASS_OPAQUE : read.empty_color_pass == uint32_t(RendererRD::ExternalPacketPass::TRANSPARENT) ? Config::PASS_TRANSPARENT
+																																																		   : 0;
 	if ((!Config::is_instance_profile(owner.config.profile) && owner.config.profile != Config::INDEXED_144) || owner.config.capacity != 0 || !slot.original_registry || !slot.storage ||
 			!slot.guard_resources_ready || slot.publication_closed || slot.pass_uses_closed || read.surface >= slot.surface_count ||
 			(slot.state != Owner::LeaseState::SEALED_RECORDED && slot.state != Owner::LeaseState::ADOPTED) ||
@@ -798,8 +798,7 @@ Error RenderingDevice::_production_output_empty_read_record(RendererRD::External
 			surface.command_offset > commands.bytes || surface.command_extent > commands.bytes - surface.command_offset) {
 		return ERR_INVALID_DATA;
 	}
-	if (production_output_list_head_owner && (production_output_list_head_read >= production_output_list_head_owner->read_capacity ||
-			!same_read_list(production_output_list_head_owner->read_cells[production_output_list_head_read].list_begin, draw_list.begin_handle))) {
+	if (production_output_list_head_owner && (production_output_list_head_read >= production_output_list_head_owner->read_capacity || !same_read_list(production_output_list_head_owner->read_cells[production_output_list_head_read].list_begin, draw_list.begin_handle))) {
 		return ERR_BUSY;
 	}
 	if (!owner.generation_materials || read.surface >= owner.generation_material_count) {

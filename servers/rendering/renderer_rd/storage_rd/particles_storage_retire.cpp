@@ -29,15 +29,16 @@
 /**************************************************************************/
 
 #include "core/os/os.h"
-#include <atomic>
-#include <cerrno>
-#include <cstdio>
-#include <cstdlib>
 #include "servers/rendering/renderer_rd/storage_rd/external_output_owner.h"
 #include "servers/rendering/renderer_rd/storage_rd/external_output_storage.h"
 #include "servers/rendering/renderer_rd/storage_rd/particles_decal_bridge_rd.h"
 #include "servers/rendering/renderer_rd/storage_rd/particles_mesh_light_sort_rd.h"
 #include "servers/rendering/renderer_rd/storage_rd/particles_storage.h"
+
+#include <atomic>
+#include <cerrno>
+#include <cstdio>
+#include <cstdlib>
 
 namespace RendererRD {
 Error ParticlesStorage::_external_storage_prepare_owned_prefix(GDExtensionProductionPhysicalContextRefV1 context, RID particle_rid, uint32_t slot_index) {
@@ -260,7 +261,7 @@ Error ParticlesStorage::_external_preparation_bank_reserve_owned_prefix(GDExtens
 			// transient refusal does not leave row custody that makes the next
 			// retry look already in use. Keep the original error as the API result.
 			for (uint64_t *group : { &row.transforms_owned_group, &row.material_reserved_group,
-					&row.geometry_reserved_group, &row.pipeline_owned_group }) {
+						 &row.geometry_reserved_group, &row.pipeline_owned_group }) {
 				if (*group) {
 					const Error rollback = owner.device->_production_output_owned_rollback(context, slot.original_pin, *group);
 					if (rollback == OK) {
@@ -403,11 +404,10 @@ Error ParticlesStorage::_production_output_preparation_finish_row_locked(Externa
 	// share MeshStorage's global mesh_default_rd_buffers[] with unrelated scene meshes.
 	// In both cases the draw group borrows only its own VA/IA dependency closure.
 	const auto geometry_disposal_mode = (row.owner->slots[row.owner_slot].generated_indexed_mesh.is_valid() ||
-			ExternalOutputConfig::is_instance_profile(row.owner->config.profile)) ?
-			RD::NativeClosureMode::DEPENDENCIES : RD::NativeClosureMode::BIDIRECTIONAL;
-	const auto material_disposal_mode = (ExternalOutputConfig::is_instance_profile(row.owner->config.profile) || row.owner->config.profile == ExternalOutputConfig::INDEXED_144) ?
-			RD::NativeClosureMode::MATERIAL_DISPOSAL :
-			RD::NativeClosureMode::BIDIRECTIONAL;
+												ExternalOutputConfig::is_instance_profile(row.owner->config.profile))
+			? RD::NativeClosureMode::DEPENDENCIES
+			: RD::NativeClosureMode::BIDIRECTIONAL;
+	const auto material_disposal_mode = (ExternalOutputConfig::is_instance_profile(row.owner->config.profile) || row.owner->config.profile == ExternalOutputConfig::INDEXED_144) ? RD::NativeClosureMode::MATERIAL_DISPOSAL : RD::NativeClosureMode::BIDIRECTIONAL;
 	uint32_t material_capacity = row.max_resources;
 	Vector<RID> pass_observers;
 	const bool bounded_material_observers = row.owner->generation_config_inline && material_disposal_mode == RD::NativeClosureMode::MATERIAL_DISPOSAL;
@@ -716,21 +716,32 @@ Error ParticlesStorage::_production_output_service(GDExtensionDeviceExit::Produc
 	// Temporary first failed return per authenticated SLOT phase. The selector
 	// is only a diagnostic lease, independently joined to original Registry logs.
 	auto trace_failure = [&](uint32_t phase, const char *site, Error outcome, uint64_t group = 0,
-			const GDExtensionDeviceExit::ProductionDisposalObservation *native = nullptr, uint32_t witness = UINT32_MAX) {
-		if (outcome == OK) { return outcome; }
+								 const GDExtensionDeviceExit::ProductionDisposalObservation *native = nullptr, uint32_t witness = UINT32_MAX) {
+		if (outcome == OK) {
+			return outcome;
+		}
 		if (outcome == ERR_BUSY && p_budget.passes <= 1 && r_usage.passes > passes_at_entry) {
 			return OK;
 		}
 		const char *enabled = std::getenv("ANGE_TRACE_OUTPUT_RELEASE_BUSY");
 		const char *target = std::getenv("ANGE_TRACE_OUTPUT_RETIRE_LEASE");
-		if (!enabled || enabled[0] != '1' || !target || target[0] < '0' || target[0] > '9') { return outcome; }
-		const int saved_errno = errno; errno = 0;
-		char *end = nullptr; const auto wanted = std::strtoull(target, &end, 10);
-		const bool exact = errno == 0 && *end == '\0'; errno = saved_errno;
-		if (!exact || wanted != slot.lease_serial) { return outcome; }
+		if (!enabled || enabled[0] != '1' || !target || target[0] < '0' || target[0] > '9') {
+			return outcome;
+		}
+		const int saved_errno = errno;
+		errno = 0;
+		char *end = nullptr;
+		const auto wanted = std::strtoull(target, &end, 10);
+		const bool exact = errno == 0 && *end == '\0';
+		errno = saved_errno;
+		if (!exact || wanted != slot.lease_serial) {
+			return outcome;
+		}
 		static std::atomic<uint32_t> emitted{ 0 };
 		const uint32_t bit = uint32_t(1) << phase;
-		if (emitted.fetch_or(bit, std::memory_order_relaxed) & bit) { return outcome; }
+		if (emitted.fetch_or(bit, std::memory_order_relaxed) & bit) {
+			return outcome;
+		}
 		const auto *preparation = slot.preparation_reserved_count && owner.preparation_rows && slot.retire_preparation_index < owner.preparation_capacity ? &owner.preparation_rows[slot.retire_preparation_index] : nullptr;
 		const auto *surface = slot.surfaces && slot.retire_surface < slot.surface_count ? &slot.surfaces[slot.retire_surface] : nullptr;
 		const unsigned preparation_flags = preparation ? unsigned(preparation->finish_complete) | (unsigned(preparation->geometry_adopted) << 1) | (unsigned(preparation->material_adopted) << 2) | (unsigned(preparation->material_transferred) << 3) | (unsigned(preparation->geometry_transferred[0]) << 4) | (unsigned(preparation->geometry_transferred[1]) << 5) : 0;
@@ -810,9 +821,13 @@ Error ParticlesStorage::_production_output_service(GDExtensionDeviceExit::Produc
 			!slot.consumed_borrow_serial && !slot.consumed_proof_view.is_empty()) {
 		if (!p_budget.controls || r_usage.passes >= MIN(p_budget.passes, 64u) ||
 				r_usage.receipts >= MIN(p_budget.receipts, 128u) || !p_budget.deadline_micros ||
-				OS::get_singleton()->get_ticks_usec() >= p_budget.deadline_micros) { return trace_failure(2, "proof.L658", ERR_BUSY); }
+				OS::get_singleton()->get_ticks_usec() >= p_budget.deadline_micros) {
+			return trace_failure(2, "proof.L658", ERR_BUSY);
+		}
 		error = owner.view_return(slot.consumed_proof_view);
-		if (error != OK) { return trace_failure(2, "proof.L660", error); }
+		if (error != OK) {
+			return trace_failure(2, "proof.L660", error);
+		}
 		++r_usage.passes;
 		r_usage.controls = 1;
 	}

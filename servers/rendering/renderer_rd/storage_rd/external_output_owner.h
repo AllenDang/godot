@@ -220,7 +220,6 @@ class ExternalOutputOwner {
 			return UINT32_MAX;
 		}
 		void release_fast_refresh_resources(RenderingDevice *p_rd);
-
 	};
 	Error validate_scene_cull(uint32_t p_slot, bool p_allow_sealed_replay = false) const;
 
@@ -228,10 +227,10 @@ class ExternalOutputOwner {
 		// CPU records for the original at-most-four in-flight slots, priced
 		// inline by sizeof(owner). A record grants no source/GPU custody.
 		struct ConsumedTuple {
-		 GDExtensionOutputTokenV1 token{};
-		 GDExtensionOutputCameraV1 camera{};
-		 uint64_t present = 0, epoch = 0;
-		 bool valid = false;
+			GDExtensionOutputTokenV1 token{};
+			GDExtensionOutputCameraV1 camera{};
+			uint64_t present = 0, epoch = 0;
+			bool valid = false;
 		} consumed[4];
 		PackedByteArray tag;
 		uint64_t epoch = 0;
@@ -261,7 +260,8 @@ class ExternalOutputOwner {
 		uint32_t slot = UINT32_MAX;
 	};
 	struct ReadCell {
-		enum class ConsumptionKind : uint8_t { RASTER, EMPTY_COLOR };
+		enum class ConsumptionKind : uint8_t { RASTER,
+			EMPTY_COLOR };
 		ConsumptionKind consumption_kind = ConsumptionKind::RASTER;
 		uint32_t empty_color_pass = 0; // Actual ExternalPacketPass, never schema pass mask.
 		enum class State : uint8_t { UNUSED,

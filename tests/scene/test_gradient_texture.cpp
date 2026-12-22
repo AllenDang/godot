@@ -55,7 +55,7 @@ TEST_CASE("[SceneTree][GradientTexture1D] Create GradientTexture1D") {
 TEST_CASE("[SceneTree][GradientTexture1D] Width one samples the gradient endpoint") {
 	Ref<GradientTexture1D> gradient_texture = memnew(GradientTexture1D);
 	Ref<Gradient> test_gradient = memnew(Gradient);
-	test_gradient->set_colors(PackedColorArray{Color(0.2, 0.4, 0.6, 0.8), Color(0.9, 0.1, 0.3, 1.0)});
+	test_gradient->set_colors(PackedColorArray{ Color(0.2, 0.4, 0.6, 0.8), Color(0.9, 0.1, 0.3, 1.0) });
 	gradient_texture->set_gradient(test_gradient);
 	gradient_texture->set_width(1);
 
@@ -97,7 +97,7 @@ TEST_CASE("[SceneTree][GradientTexture2D] Create GradientTexture2D") {
 TEST_CASE("[SceneTree][GradientTexture2D] Width or height one samples deterministically") {
 	Ref<GradientTexture2D> gradient_texture = memnew(GradientTexture2D);
 	Ref<Gradient> test_gradient = memnew(Gradient);
-	test_gradient->set_colors(PackedColorArray{Color(0.2, 0.4, 0.6, 0.8), Color(0.9, 0.1, 0.3, 1.0)});
+	test_gradient->set_colors(PackedColorArray{ Color(0.2, 0.4, 0.6, 0.8), Color(0.9, 0.1, 0.3, 1.0) });
 	gradient_texture->set_gradient(test_gradient);
 	gradient_texture->set_fill_from(Vector2(0, 0));
 	gradient_texture->set_fill_to(Vector2(0, 1));

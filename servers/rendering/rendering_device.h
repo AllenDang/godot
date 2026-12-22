@@ -122,7 +122,7 @@ class ProductionUseCell;
 namespace RendererSceneRenderImplementation {
 class RenderForwardMobile;
 class RenderForwardClustered;
-}
+} //namespace RendererSceneRenderImplementation
 class RenderingDevice : public RenderingDeviceCommons {
 #if defined(TESTS_ENABLED) && defined(MODULE_SKINNED_MESH_CAPTURE_TESTS_ENABLED)
 	friend class RenderCaptureTestAccess;
@@ -1393,7 +1393,6 @@ public:
 	};
 	// Existing original format only. No cache/render-pass factory or default.
 	Error framebuffer_format_get_native_layout(FramebufferFormatID, NativeFramebufferLayout &);
-
 
 	RID framebuffer_create(const Vector<RID> &p_texture_attachments, FramebufferFormatID p_format_check = INVALID_ID, uint32_t p_view_count = 1);
 	RID framebuffer_create_multipass(const Vector<RID> &p_texture_attachments, const Vector<FramebufferPass> &p_passes, FramebufferFormatID p_format_check = INVALID_ID, uint32_t p_view_count = 1);

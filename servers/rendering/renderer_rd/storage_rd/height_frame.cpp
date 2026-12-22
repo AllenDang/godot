@@ -1,5 +1,5 @@
 /**************************************************************************/
-/*  height_frame.cpp                                             */
+/*  height_frame.cpp                                                      */
 /**************************************************************************/
 /*                         This file is part of:                          */
 /*                             GODOT ENGINE                               */
@@ -31,7 +31,6 @@
 #include "height_frame.h"
 
 #include "core/extension/gdextension_library_exit_guard.h"
-
 #include "servers/rendering/native_height_range.h"
 #include "servers/rendering/renderer_rd/renderer_scene_render_rd.h"
 
@@ -132,28 +131,41 @@ Error ParticlesStorage::HeightFrame::validate_native_source(const Ref<HeightFram
 			&prefix.rd != &resources->device || native_range.is_null() || prefix.native_range != native_range ||
 			state == State::Allocated || state == State::Recording || !snapshot.instance.is_valid() || !snapshot.base.is_valid() ||
 			!snapshot.source_generation || !snapshot.shape_revision || !snapshot.original_allocation_generation || !snapshot.original_k_frame_serial ||
-			snapshot.width != resources->width || snapshot.height != resources->height) return ERR_INVALID_DATA;
+			snapshot.width != resources->width || snapshot.height != resources->height) {
+		return ERR_INVALID_DATA;
+	}
 	NativeHeightRange::Snapshot physical;
 	const Error checked = resources->device._native_height_range_validate_checked_source(native_range, prefix, resources->depth_witness, physical);
-	if (checked != OK) return checked;
+	if (checked != OK) {
+		return checked;
+	}
 	HeightFrameResources::Observation observed;
 	const Error witnessed = resources->observe(observed); // Fixed witness reads; never a native completion poll.
-	if (witnessed != OK) return witnessed;
+	if (witnessed != OK) {
+		return witnessed;
+	}
 	auto same = [&](const NativeDisposalWitness::Report &p_now, const NativeDisposalWitness::Report &p_original) {
 		return p_original.rid && p_original.serial && p_now.rid == p_original.rid && p_now.serial == p_original.serial &&
-				(p_now.state == NativeDisposalWitness::State::LIVE || (physical.observers_returned &&
-						(p_now.state == NativeDisposalWitness::State::ENQUEUED || p_now.state == NativeDisposalWitness::State::RETURNED)));
+				(p_now.state == NativeDisposalWitness::State::LIVE || (physical.observers_returned && (p_now.state == NativeDisposalWitness::State::ENQUEUED || p_now.state == NativeDisposalWitness::State::RETURNED)));
 	};
 	if (!same(observed.depth, snapshot.depth_allocation) || !same(observed.framebuffer, snapshot.framebuffer_allocation) ||
-			resources->depth.get_id() != snapshot.depth_allocation.rid || resources->framebuffer.get_id() != snapshot.framebuffer_allocation.rid) return ERR_INVALID_DATA;
-	if (prefix.business_count && (prefix.business[0].operation != HeightCaptureCheckedSink::Operation::Begin || prefix.business[0].resource != resources->framebuffer)) return ERR_INVALID_DATA;
+			resources->depth.get_id() != snapshot.depth_allocation.rid || resources->framebuffer.get_id() != snapshot.framebuffer_allocation.rid) {
+		return ERR_INVALID_DATA;
+	}
+	if (prefix.business_count && (prefix.business[0].operation != HeightCaptureCheckedSink::Operation::Begin || prefix.business[0].resource != resources->framebuffer)) {
+		return ERR_INVALID_DATA;
+	}
 	return OK;
 }
 
 Error ParticlesStorage::HeightFrame::pin_native_source(const Ref<HeightFrame> &p_original_frame, const Ref<HeightFrameResources> &p_original_owner, Ref<HeightFrame> &r_source) {
-	if (r_source.is_valid() || p_original_frame.is_null()) return ERR_INVALID_PARAMETER;
+	if (r_source.is_valid() || p_original_frame.is_null()) {
+		return ERR_INVALID_PARAMETER;
+	}
 	const Error valid = p_original_frame->validate_native_source(p_original_owner);
-	if (valid != OK) return valid;
+	if (valid != OK) {
+		return valid;
+	}
 	r_source = p_original_frame; // The same original Frame, never a wrapper/token.
 	return OK;
 }
@@ -164,14 +176,20 @@ Error ParticlesStorage::HeightFrame::service_native_source(const Ref<HeightFrame
 	// Strong local holds survive original RD unlock/return and directory erasure.
 	const Ref<HeightFrame> source = p_original_source;
 	const Ref<HeightFrameResources> owner = p_original_owner;
-	if (source.is_null()) return ERR_INVALID_PARAMETER;
+	if (source.is_null()) {
+		return ERR_INVALID_PARAMETER;
+	}
 	const Error valid = source->validate_native_source(owner);
-	if (valid != OK) return valid;
+	if (valid != OK) {
+		return valid;
+	}
 	const Ref<NativeHeightRange> range = source->native_range;
 	const Error serviced = owner->device._native_height_range_service_step(range, p_request_return, p_total_budget, r_cumulative_usage, r_snapshot, r_admitted);
 	// Do not erase the admitted flag, actual prefix snapshot or spent usage if
 	// a post-call identity failure is found. Scene rechecks its own row on relock.
-	if (p_original_source != source || p_original_owner != owner || source->native_range != range) return ERR_INVALID_DATA;
+	if (p_original_source != source || p_original_owner != owner || source->native_range != range) {
+		return ERR_INVALID_DATA;
+	}
 	const Error revalidated = source->validate_native_source(owner);
 	return revalidated != OK ? revalidated : serviced;
 }

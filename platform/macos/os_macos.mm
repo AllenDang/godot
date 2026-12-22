@@ -1233,7 +1233,9 @@ void OS_MacOS_NSApp::cleanup() {
 			Main::cleanup();
 		}
 	}
-	if (main_start_status != EXIT_SUCCESS) { set_exit_code(main_start_status); }
+	if (main_start_status != EXIT_SUCCESS) {
+		set_exit_code(main_start_status);
+	}
 	godot_cleanup_profiler();
 }
 
@@ -1321,7 +1323,9 @@ void OS_MacOS_Headless::run() {
 	}
 
 	Main::cleanup();
-	if (ret != EXIT_SUCCESS) { set_exit_code(ret); }
+	if (ret != EXIT_SUCCESS) {
+		set_exit_code(ret);
+	}
 }
 
 OS_MacOS_Headless::OS_MacOS_Headless(const char *p_execpath, int p_argc, char **p_argv) :
@@ -1389,7 +1393,9 @@ void OS_MacOS_Embedded::run() {
 	}
 
 	Main::cleanup();
-	if (ret != EXIT_SUCCESS) { set_exit_code(ret); }
+	if (ret != EXIT_SUCCESS) {
+		set_exit_code(ret);
+	}
 }
 
 OS_MacOS_Embedded::OS_MacOS_Embedded(const char *p_execpath, int p_argc, char **p_argv) :

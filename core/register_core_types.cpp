@@ -156,7 +156,7 @@ void replace_core_extension_manager() {
 	_destroy_extension_manager();
 	_create_extension_manager();
 }
-}
+} //namespace TestDeviceExitStartup
 #endif
 
 void register_core_types() {

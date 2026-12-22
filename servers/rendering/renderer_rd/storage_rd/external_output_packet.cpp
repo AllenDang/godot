@@ -32,10 +32,11 @@
 
 #include "core/extension/gdextension_production_request.h"
 #include "servers/rendering/renderer_rd/storage_rd/external_output_owner.h"
-#include "servers/rendering/renderer_rd/storage_rd/render_data_rd.h"
 #include "servers/rendering/renderer_rd/storage_rd/external_output_storage.h"
 #include "servers/rendering/renderer_rd/storage_rd/particles_storage.h"
+#include "servers/rendering/renderer_rd/storage_rd/render_data_rd.h"
 #include "servers/rendering/rendering_server_globals.h"
+
 #include <cstdio>
 #include <cstdlib>
 
@@ -245,26 +246,36 @@ Error ParticlesStorage::particles_external_view_acquire(const ExternalSurfaceSel
 				const auto &saved = slot.request.common;
 				const uint64_t request = slot.original_request.handle_serial;
 				request_registry = slot.original_request.registry_instance;
-				if (request && (!request_min || request < request_min)) request_min = request;
-				if (request > request_max) request_max = request;
-				if (saved.present_seq && (!saved_min || saved.present_seq < saved_min)) saved_min = saved.present_seq;
-				if (saved.present_seq > saved_max) saved_max = saved.present_seq;
+				if (request && (!request_min || request < request_min))
+					request_min = request;
+				if (request > request_max)
+					request_max = request;
+				if (saved.present_seq && (!saved_min || saved.present_seq < saved_min))
+					saved_min = saved.present_seq;
+				if (saved.present_seq > saved_max)
+					saved_max = saved.present_seq;
 				if (slot.native_camera_source.is_valid()) {
 					const uint64_t present = slot.native_camera_source->get_presentation_key().present_seq;
-					if (present && (!native_min || present < native_min)) native_min = present;
-					if (present > native_max) native_max = present;
+					if (present && (!native_min || present < native_min))
+						native_min = present;
+					if (present > native_max)
+						native_max = present;
 				}
 				const bool same = source.is_valid() && slot.native_camera_source == source;
 				same_source += same;
 				const bool ready = is_open && (slot.state == ExternalOutputOwner::LeaseState::SEALED_RECORDED || slot.state == ExternalOutputOwner::LeaseState::ADOPTED);
-				if (ready && same) { ++direct_eligible; direct_request = request; }
+				if (ready && same) {
+					++direct_eligible;
+					direct_request = request;
+				}
 				const uint32_t view_index = i / owner.config.max_inflight;
 				// Key candidate only: original previous-camera/pin/cell gates remain in acquire_camera_view.
 				if (ready && source.is_valid() && view_index < owner.config.max_views &&
 						owner.views[view_index].occupied && !owner.views[view_index].closed &&
 						saved.generation == owner.generation && owner.views[view_index].epoch == slot.request.view_epoch &&
 						slot.request.view_epoch == token.view_epoch && saved.current_camera_token == token) {
-					++key_eligible; key_request = request;
+					++key_eligible;
+					key_request = request;
 				}
 			}
 			std::fprintf(stderr, "[OUTPUT-CURRENT-CAMERA] site=%u error=%d generation=%llu surface=%u source=%p camera=%llu:%llu:%llu present=%llu slots=%u active=%u sealed=%u adopted=%u open=%u closed=%u same_source=%u direct_eligible=%u direct_request=%llu key_eligible=%u key_request=%llu saved_present=%llu:%llu native_present=%llu:%llu requests=%llu:%llu:%llu\n",
@@ -359,8 +370,8 @@ Error ParticlesStorage::particles_external_resolve(const ExternalPacketViewLease
 			default:
 				return ERR_UNAUTHORIZED;
 		}
-		const uint32_t pass = pipeline_request.pass == ExternalPacketPass::OPAQUE ? ExternalOutputConfig::PASS_OPAQUE :
-				pipeline_request.pass == ExternalPacketPass::TRANSPARENT ? ExternalOutputConfig::PASS_TRANSPARENT : 0;
+		const uint32_t pass = pipeline_request.pass == ExternalPacketPass::OPAQUE ? ExternalOutputConfig::PASS_OPAQUE : pipeline_request.pass == ExternalPacketPass::TRANSPARENT ? ExternalOutputConfig::PASS_TRANSPARENT
+																																												 : 0;
 		const auto &current = slot.storage->resources[ExternalOutputStorage::CURRENT_RECORDS];
 		const auto &previous = slot.storage->resources[ExternalOutputStorage::PREVIOUS_RECORDS];
 		const auto &aux = slot.storage->resources[ExternalOutputStorage::INSTANCE_AUX_PARAMS];
@@ -787,8 +798,9 @@ Error ExternalPipelinePreparation::_prospective_admission(RID p_shader, uint64_t
 	// unrelated scene mesh into one particle system's disposal budget and OOM at
 	// ~30+ concurrent systems.
 	const auto geometry_mode = (source_geometry->is_external() ||
-			ExternalOutputConfig::is_instance_profile(owner->config.profile)) ?
-			RD::NativeClosureMode::DEPENDENCIES : RD::NativeClosureMode::BIDIRECTIONAL;
+									   ExternalOutputConfig::is_instance_profile(owner->config.profile))
+			? RD::NativeClosureMode::DEPENDENCIES
+			: RD::NativeClosureMode::BIDIRECTIONAL;
 	error = rd->_native_prospective_closure_keys_locked(geometry_roots, { symbols, symbol_count }, max_resources, geometry_mode, geometry_nodes);
 	if (error != OK) {
 #ifdef TESTS_ENABLED

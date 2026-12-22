@@ -37,8 +37,6 @@
 #ifdef MACOS_ENABLED
 #include <malloc/malloc.h>
 #endif
-#include <iterator>
-
 #include "core/config/engine.h"
 #include "core/config/project_settings.h"
 #include "core/crypto/crypto_core.h"
@@ -54,15 +52,17 @@
 #include "core/os/os.h"
 #include "core/profiling/profiling.h"
 #include "core/templates/fixed_vector.h"
-#include "servers/rendering/renderer_rd/storage_rd/particles_storage.h"
 #include "servers/rendering/renderer_rd/height_capture_checked_sink.h"
 #include "servers/rendering/renderer_rd/storage_rd/height_frame_resources.h"
+#include "servers/rendering/renderer_rd/storage_rd/particles_storage.h"
 #include "servers/rendering/rendering_device_binds.h"
 #include "servers/rendering/rendering_server.h"
 #include "servers/rendering/rendering_shader_container.h"
 #include "servers/rendering/shader_include_db.h"
 
 #include "modules/modules_enabled.gen.h"
+
+#include <iterator>
 
 #if defined(TESTS_ENABLED) && defined(MODULE_SKINNED_MESH_CAPTURE_TESTS_ENABLED)
 #include "servers/rendering/render_capture_test_hooks.h"
@@ -6568,8 +6568,7 @@ RID RenderingDevice::_uniform_set_create_qualification(const VectorView<RD::Unif
 							const auto &resource = p_production->resources[r];
 							const bool history_guard = resource.output_guard_history && resource.output_witness.cell == buffer->native_disposal.cell &&
 									GDExtensionDeviceExit::Registry::get_singleton().production_output_guard_matches_locked(*p_production, resource, *this);
-							if (resource.primary == uniform.get_id(i) && (history_guard || (resource.output_predecessor_witness.cell == buffer->native_disposal.cell &&
-									GDExtensionDeviceExit::Registry::get_singleton().production_output_predecessor_matches_locked(*p_production, resource, *this)))) {
+							if (resource.primary == uniform.get_id(i) && (history_guard || (resource.output_predecessor_witness.cell == buffer->native_disposal.cell && GDExtensionDeviceExit::Registry::get_singleton().production_output_predecessor_matches_locked(*p_production, resource, *this)))) {
 								for (const auto &reflected : shader->uniform_sets[p_shader_set]) {
 									predecessor |= reflected.binding == uniform.binding && reflected.type == UNIFORM_TYPE_STORAGE_BUFFER && !reflected.writable;
 								}
@@ -10656,7 +10655,9 @@ void RenderingDevice::compute_list_dispatch_threads(ComputeListID p_list, uint32
 void RenderingDevice::compute_list_dispatch_indirect(ComputeListID p_list, RID p_buffer, uint32_t p_offset) {
 	ERR_RENDER_THREAD_GUARD();
 	if (native_height_active_checked_range.is_valid() && native_height_active_checked_range->reader_scope) {
-		if (native_height_active_checked_range->append_error == OK) { native_height_active_checked_range->append_error = ERR_UNAVAILABLE; }
+		if (native_height_active_checked_range->append_error == OK) {
+			native_height_active_checked_range->append_error = ERR_UNAVAILABLE;
+		}
 		return; // Exclusive reader recipe enrolls direct dispatches only.
 	}
 	ERR_FAIL_COND_MSG(_recording_error() != OK, _recording_suspended_message(_recording_error()));
@@ -10842,7 +10843,9 @@ void RenderingDevice::compute_list_dispatch_indirect(ComputeListID p_list, RID p
 void RenderingDevice::compute_list_add_barrier(ComputeListID p_list) {
 	ERR_RENDER_THREAD_GUARD();
 	if (native_height_active_checked_range.is_valid() && native_height_active_checked_range->reader_scope) {
-		if (native_height_active_checked_range->append_error == OK) { native_height_active_checked_range->append_error = ERR_UNAVAILABLE; }
+		if (native_height_active_checked_range->append_error == OK) {
+			native_height_active_checked_range->append_error = ERR_UNAVAILABLE;
+		}
 		return; // Later lists require their own authenticated reader.
 	}
 	ERR_FAIL_COND_MSG(_recording_error() != OK, _recording_suspended_message(_recording_error()));
@@ -12278,7 +12281,9 @@ Error RenderingDevice::_native_height_range_prepare_checked_capture(RendererRD::
 Error RenderingDevice::_native_height_range_validate_checked_source(const Ref<NativeHeightRange> &p_range, const RendererRD::HeightCaptureCheckedSink &p_sink, const NativeDisposalWitness &p_original_depth, NativeHeightRange::Snapshot &r_snapshot) const {
 	r_snapshot = {};
 	const Error valid = _native_height_range_validate(p_range);
-	if (valid != OK) return valid;
+	if (valid != OK) {
+		return valid;
+	}
 	if (&p_sink.rd != this || p_sink.native_range != p_range || p_sink.quoted_resources.is_null() ||
 			p_range->reader_scope || p_range->producer.is_valid() || p_range->capture_sink != &p_sink ||
 			!p_range->recording_started || !p_range->recording_closed || p_range->uncaptured_prefix ||
@@ -12287,16 +12292,21 @@ Error RenderingDevice::_native_height_range_validate_checked_source(const Ref<Na
 			p_range->capture_frame != p_sink.native_capture_frame || !p_range->capture_epoch || p_range->capture_epoch != p_sink.native_capture_epoch ||
 			p_range->capture_records != p_sink.business_count || p_range->capture_transfers != p_sink.transfer_count ||
 			p_range->checked_transfer_count != p_range->capture_transfers || p_range->capture_cleanup != p_sink.cleanup_attempted ||
-			p_range->append_error != p_sink.first_error || p_original_depth.cell.is_null()) return ERR_INVALID_DATA;
+			p_range->append_error != p_sink.first_error || p_original_depth.cell.is_null()) {
+		return ERR_INVALID_DATA;
+	}
 	// This is the original capture epoch, not today's active frame/graph. A
 	// sealed/issued range remains authentic when its frame slot advances.
 	for (uint32_t member = 0; member < p_range->graph_count; ++member) {
-		if (p_range->graphs[member].frame != p_range->capture_frame || p_range->graphs[member].frame_epoch != p_range->capture_epoch) return ERR_INVALID_DATA;
+		if (p_range->graphs[member].frame != p_range->capture_frame || p_range->graphs[member].frame_epoch != p_range->capture_epoch) {
+			return ERR_INVALID_DATA;
+		}
 	}
 	if ((p_range->producer_depth.cell.is_valid() && p_range->producer_depth.cell != p_original_depth.cell) ||
 			(p_range->producer_resources.is_valid() && p_range->producer_resources.ptr() != p_sink.quoted_resources.ptr()) ||
-			(p_range->has_recorded_effect && (!p_range->producer_depth.cell.is_valid() ||
-					(!p_range->observers_returned && p_range->producer_resources.is_null())))) return ERR_INVALID_DATA;
+			(p_range->has_recorded_effect && (!p_range->producer_depth.cell.is_valid() || (!p_range->observers_returned && p_range->producer_resources.is_null())))) {
+		return ERR_INVALID_DATA;
+	}
 	// Return intentionally drops the range's resource Ref. The source Frame
 	// and sink still own the original pair until the Scene owner drops Frame.
 	_native_height_range_snapshot(p_range, r_snapshot);
@@ -12403,7 +12413,10 @@ Error RenderingDevice::_native_height_range_enroll_original_record(const Ref<Nat
 					for (RID texture_rid : fb->texture_ids) {
 						const Texture *candidate = texture_owner.get_or_null(texture_rid);
 						if (candidate && (candidate->usage_flags & TEXTURE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT)) {
-							if (depth) { fail(ERR_INVALID_DATA, true); break; }
+							if (depth) {
+								fail(ERR_INVALID_DATA, true);
+								break;
+							}
 							depth = candidate;
 						}
 					}
@@ -12435,8 +12448,8 @@ Error RenderingDevice::_native_height_range_enroll_original_record(const Ref<Nat
 			result(record.bind.error, record.bind.effect, record.bind.capture_complete);
 			save(record.bind.bind_handle);
 			if (record.transfer_offset != p_range->capture_transfers || record.transfer_offset > p_sink.transfer_count ||
-				record.transfer_count > p_sink.transfer_count - record.transfer_offset || record.bind.transfer_count != record.transfer_count ||
-				p_range->checked_transfer_count < p_range->capture_transfers || record.transfer_count != p_range->checked_transfer_count - p_range->capture_transfers) {
+					record.transfer_count > p_sink.transfer_count - record.transfer_offset || record.bind.transfer_count != record.transfer_count ||
+					p_range->checked_transfer_count < p_range->capture_transfers || record.transfer_count != p_range->checked_transfer_count - p_range->capture_transfers) {
 				fail(ERR_INVALID_DATA, true);
 			} else {
 				for (uint32_t i = 0; i < record.transfer_count; ++i) {
@@ -12607,9 +12620,13 @@ Error RenderingDevice::_native_height_reader_prepare(const Ref<NativeHeightRange
 	// Membership authenticates this original admission; selected service never
 	// discovers readers by scanning unrelated directory rows or public IDs.
 	r_reader->next_reader = p_producer->first_reader;
-	if (r_reader->next_reader) r_reader->next_reader->previous_reader = r_reader.ptr();
+	if (r_reader->next_reader) {
+		r_reader->next_reader->previous_reader = r_reader.ptr();
+	}
 	p_producer->first_reader = r_reader.ptr();
-	if (!p_producer->selected_reader_cursor) p_producer->selected_reader_cursor = r_reader.ptr();
+	if (!p_producer->selected_reader_cursor) {
+		p_producer->selected_reader_cursor = r_reader.ptr();
+	}
 	++p_producer->active_readers;
 	return OK;
 }
@@ -12686,7 +12703,9 @@ Error RenderingDevice::_native_height_reader_enroll(const Ref<NativeHeightRange>
 			!p_handle.is_valid() || !draw_graph.contains_record(p_handle) || p_reader->graph_count == p_reader->limits.graph_members) {
 		if (p_reader.is_valid()) {
 			p_reader->uncaptured_prefix = true;
-			if (p_reader->append_error == OK) { p_reader->append_error = ERR_INVALID_DATA; }
+			if (p_reader->append_error == OK) {
+				p_reader->append_error = ERR_INVALID_DATA;
+			}
 		}
 		return ERR_INVALID_DATA;
 	}
@@ -12746,7 +12765,9 @@ Error RenderingDevice::_native_height_reader_returns_step(const NativeDisposalBu
 }
 
 Error RenderingDevice::_native_height_reader_returns_step(const NativeDisposalBudget &p_budget, NativeDisposalUsage &r_usage, bool *r_row_admitted) {
-	if (r_row_admitted) *r_row_admitted = false;
+	if (r_row_admitted) {
+		*r_row_admitted = false;
+	}
 	ERR_RENDER_THREAD_GUARD_V(ERR_UNAUTHORIZED);
 	if (native_height_ranges.is_empty()) {
 		return OK;
@@ -12767,7 +12788,9 @@ Error RenderingDevice::_native_height_reader_returns_step(const NativeDisposalBu
 		}
 		reader->owner_service_work_admitted = true;
 	}
-	if (r_row_admitted) *r_row_admitted = true;
+	if (r_row_admitted) {
+		*r_row_admitted = true;
+	}
 	native_height_reader_return_cursor = index;
 	// Reuse may observe a closed producer's real completion while Current
 	// remains readable. Observation does not revoke/return its observers.
@@ -12818,7 +12841,9 @@ Error RenderingDevice::_native_height_range_service_frame_preflight(const Ref<Na
 	}
 	if (native_disposal_active) {
 		return native_disposal_continuation.height_selection == p_range && !native_disposal_continuation.production_owner &&
-				native_disposal_continuation.scene_selection.cell.is_null() ? OK : ERR_BUSY;
+						native_disposal_continuation.scene_selection.cell.is_null()
+				? OK
+				: ERR_BUSY;
 	}
 	if (qualification_frame_advance_pending || frame_issue_error != OK || frame_wait_error != OK || !p_range->graph_count ||
 			p_range->worker_count || p_range->checked_transfer_count || native_height_active_checked_range.is_valid()) {
@@ -12827,14 +12852,20 @@ Error RenderingDevice::_native_height_range_service_frame_preflight(const Ref<Na
 	const auto &recording = frames[frame];
 	bool held = false;
 	for (const auto &range : recording.native_height_ranges) {
-		if (range != p_range) return ERR_BUSY;
+		if (range != p_range) {
+			return ERR_BUSY;
+		}
 		held = true;
 	}
-	if (!held || !recording.primary_command_buffer_begun || recording.fence_signaled) return ERR_BUSY;
+	if (!held || !recording.primary_command_buffer_begun || recording.fence_signaled) {
+		return ERR_BUSY;
+	}
 	for (uint32_t member = 0; member < p_range->graph_count; ++member) {
 		const auto &graph = p_range->graphs[member];
 		if (graph.frame != uint32_t(frame) || graph.frame_epoch != recording.qualification_epoch || graph.issue_attempted ||
-				graph.state != NativeHeightRange::MemberState::Recorded || !draw_graph.contains_record(graph.handle)) return ERR_BUSY;
+				graph.state != NativeHeightRange::MemberState::Recorded || !draw_graph.contains_record(graph.handle)) {
+			return ERR_BUSY;
+		}
 	}
 	// Resolve original handles against the original graph. No counter interval,
 	// copied ID, or paid grant substitutes for coverage of a closed command.
@@ -12844,7 +12875,9 @@ Error RenderingDevice::_native_height_range_service_frame_preflight(const Ref<Na
 			uint32_t actual = UINT32_MAX;
 			captured = draw_graph._resolve_record_command_index(p_range->graphs[member].handle, actual) && actual == command;
 		}
-		if (!captured) return ERR_BUSY;
+		if (!captured) {
+			return ERR_BUSY;
+		}
 	}
 	for (const auto &slot : frames) {
 		if (slot.fence_signaled || slot.disposal.active || !slot.qualification_tickets.is_empty() || !slot.download_buffer_get_data_requests.is_empty() ||
@@ -12853,18 +12886,37 @@ Error RenderingDevice::_native_height_range_service_frame_preflight(const Ref<Na
 				!slot.raytracing_pipelines_to_dispose_of.is_empty() || !slot.acceleration_structures_to_dispose_of.is_empty() ||
 				!slot.uniform_sets_to_dispose_of.is_empty() || !slot.shaders_to_dispose_of.is_empty() || !slot.samplers_to_dispose_of.is_empty() ||
 				!slot.framebuffers_to_dispose_of.is_empty() || !slot.textures_to_dispose_of.is_empty() || !slot.buffers_to_dispose_of.is_empty() ||
-				!slot.qualification_hidden_reports.is_empty()) return ERR_BUSY;
-		for (const auto &range : slot.native_height_ranges) if (range != p_range) return ERR_BUSY;
+				!slot.qualification_hidden_reports.is_empty()) {
+			return ERR_BUSY;
+		}
+		for (const auto &range : slot.native_height_ranges) {
+			if (range != p_range) {
+				return ERR_BUSY;
+			}
+		}
 		for (const auto &report : slot.chain_reports) {
-			for (const auto &call : report.calls) if (!call.source_owner_returned) return ERR_BUSY;
+			for (const auto &call : report.calls) {
+				if (!call.source_owner_returned) {
+					return ERR_BUSY;
+				}
+			}
 		}
 	}
-	if (!transfer_worker_pool_mutex.try_lock()) return ERR_BUSY;
+	if (!transfer_worker_pool_mutex.try_lock()) {
+		return ERR_BUSY;
+	}
 	bool idle = true;
 	for (uint32_t index = 0; index < transfer_worker_pool_size && idle; ++index) {
 		auto *worker = transfer_worker_pool[index];
-		if (!worker->thread_mutex.try_lock()) { idle = false; break; }
-		if (!worker->operations_mutex.try_lock()) { worker->thread_mutex.unlock(); idle = false; break; }
+		if (!worker->thread_mutex.try_lock()) {
+			idle = false;
+			break;
+		}
+		if (!worker->operations_mutex.try_lock()) {
+			worker->thread_mutex.unlock();
+			idle = false;
+			break;
+		}
 		idle = worker->operations_processed == worker->operations_counter && !worker->recording && !worker->submission_pending &&
 				!worker->submitted && !worker->height_observer_pending && !worker->qualification_observer_pending &&
 				!worker->production_observer_pending && !worker->height_watcher_count;
@@ -12885,25 +12937,45 @@ Error RenderingDevice::_native_height_range_service_step(const Ref<NativeHeightR
 	};
 	// Original total grant plus cumulative usage. This check precedes every
 	// owner flag / paid episode / original continuation mutation.
-	if (!available()) return ERR_BUSY;
+	if (!available()) {
+		return ERR_BUSY;
+	}
 	const Error valid = _native_height_range_validate(p_range);
-	if (valid != OK) return valid;
-	if (!p_range->recording_closed) return ERR_BUSY;
-	if (p_range->uncaptured_prefix) return ERR_INVALID_DATA;
-	if (native_disposal_budget || !_thread_safe_.try_lock()) return ERR_BUSY;
+	if (valid != OK) {
+		return valid;
+	}
+	if (!p_range->recording_closed) {
+		return ERR_BUSY;
+	}
+	if (p_range->uncaptured_prefix) {
+		return ERR_INVALID_DATA;
+	}
+	if (native_disposal_budget || !_thread_safe_.try_lock()) {
+		return ERR_BUSY;
+	}
 	MutexScopeUnlock<Mutex> unlock(_thread_safe_);
-	if (native_disposal_active && native_disposal_continuation.height_selection != p_range) return ERR_BUSY;
+	if (native_disposal_active && native_disposal_continuation.height_selection != p_range) {
+		return ERR_BUSY;
+	}
 	bool needs_issue = false;
-	for (uint32_t member = 0; member < p_range->graph_count; ++member) needs_issue |= !p_range->graphs[member].issue_attempted;
+	for (uint32_t member = 0; member < p_range->graph_count; ++member) {
+		needs_issue |= !p_range->graphs[member].issue_attempted;
+	}
 	if (needs_issue || (native_disposal_active && native_disposal_continuation.height_selection == p_range)) {
 		const Error preflight = _native_height_range_service_frame_preflight(p_range);
-		if (preflight != OK) return preflight;
+		if (preflight != OK) {
+			return preflight;
+		}
 	}
 	// Coverage/lock checks may consume wall time. A resumed paid episode
 	// still needs remaining original allowance before changing owner state.
-	if (!available()) return ERR_BUSY;
+	if (!available()) {
+		return ERR_BUSY;
+	}
 	if (!p_range->owner_service_work_admitted) {
-		if (!_native_disposal_charge(p_budget, r_usage, NativeDisposalWork::WORK)) return ERR_BUSY;
+		if (!_native_disposal_charge(p_budget, r_usage, NativeDisposalWork::WORK)) {
+			return ERR_BUSY;
+		}
 		p_range->owner_service_work_admitted = true;
 	}
 	r_row_admitted = true;
@@ -12915,10 +12987,14 @@ Error RenderingDevice::_native_height_range_service_step(const Ref<NativeHeightR
 		NativeHeightRange::Snapshot &snapshot;
 		~SnapshotOnReturn() { rd._native_height_range_snapshot(range, snapshot); }
 	} snapshot_on_return{ *this, p_range, r_snapshot };
-	if (p_request_return) p_range->owner_requested_return = true;
+	if (p_request_return) {
+		p_range->owner_requested_return = true;
+	}
 	if (needs_issue || (native_disposal_active && native_disposal_continuation.height_selection == p_range)) {
 		const Error advanced = _native_disposal_maintenance_step(p_budget, r_usage, nullptr, nullptr, p_range);
-		if (advanced != OK) return advanced;
+		if (advanced != OK) {
+			return advanced;
+		}
 	}
 	// An ordinary original issue may have left its independent observer
 	// retain pending without an active frame continuation. Resume only this
@@ -12929,7 +13005,9 @@ Error RenderingDevice::_native_height_range_service_step(const Ref<NativeHeightR
 		const Error retained = _native_height_retain_sources(p_range);
 		native_disposal_budget = nullptr;
 		native_disposal_usage = nullptr;
-		if (retained != OK) return retained;
+		if (retained != OK) {
+			return retained;
+		}
 	}
 	// One original admitted reader per turn, using this same total grant and
 	// cumulative ledger. The producer's return flag never supplies a reader's
@@ -12939,15 +13017,23 @@ Error RenderingDevice::_native_height_range_service_step(const Ref<NativeHeightR
 		NativeHeightRange *selected = p_range->selected_reader_cursor ? p_range->selected_reader_cursor : p_range->first_reader;
 		if (!selected || selected->producer != p_range || !selected->reader_scope || selected->observers_returned ||
 				(selected->previous_reader ? selected->previous_reader->next_reader != selected : p_range->first_reader != selected) ||
-				(selected->next_reader && selected->next_reader->previous_reader != selected)) return ERR_INVALID_DATA;
+				(selected->next_reader && selected->next_reader->previous_reader != selected)) {
+			return ERR_INVALID_DATA;
+		}
 		const Ref<NativeHeightRange> reader = selected;
 		const Error reader_valid = _native_height_range_validate(reader);
-		if (reader_valid != OK) return reader_valid;
+		if (reader_valid != OK) {
+			return reader_valid;
+		}
 		if (!reader->owner_service_work_admitted) {
-			if (!_native_disposal_charge(p_budget, r_usage, NativeDisposalWork::WORK)) return ERR_BUSY;
+			if (!_native_disposal_charge(p_budget, r_usage, NativeDisposalWork::WORK)) {
+				return ERR_BUSY;
+			}
 			// Unrequested/open rows pay only their inspection, never acquire a
 			// pending observer-return episode from the producer's permission.
-			if (reader->owner_requested_return && reader->recording_closed && !reader->reader_owns_list) reader->owner_service_work_admitted = true;
+			if (reader->owner_requested_return && reader->recording_closed && !reader->reader_owns_list) {
+				reader->owner_service_work_admitted = true;
+			}
 		}
 		p_range->selected_reader_cursor = reader->next_reader ? reader->next_reader : p_range->first_reader;
 		if (reader->owner_requested_return && reader->recording_closed && !reader->reader_owns_list) {
@@ -12966,13 +13052,22 @@ Error RenderingDevice::_native_height_range_service_step(const Ref<NativeHeightR
 				} else {
 					reader_error = observed_reader;
 				}
-				if (observed_reader != OK && observed_reader != ERR_BUSY && observed_reader != reader->append_error) reader_error = observed_reader;
+				if (observed_reader != OK && observed_reader != ERR_BUSY && observed_reader != reader->append_error) {
+					reader_error = observed_reader;
+				}
 			}
-			if (reader->uncaptured_prefix) reader_error = ERR_INVALID_DATA;
+			if (reader->uncaptured_prefix) {
+				reader_error = ERR_INVALID_DATA;
+			}
 			for (Error error : { reader->mapping_error, reader->issue_error, reader->retention_error, reader->completion_error, reader->return_error }) {
-				if (error != OK) { reader_error = error; break; }
+				if (error != OK) {
+					reader_error = error;
+					break;
+				}
 			}
-			if (reader->observers_returned) reader->owner_service_work_admitted = false;
+			if (reader->observers_returned) {
+				reader->owner_service_work_admitted = false;
+			}
 		}
 	}
 	const Error observed = _native_height_range_observe(p_range, p_budget, r_usage, r_snapshot);
@@ -12984,12 +13079,20 @@ Error RenderingDevice::_native_height_range_service_step(const Ref<NativeHeightR
 		p_range->owner_service_work_admitted = false;
 	}
 	// The pure return guard also projects any observer/error changes.
-	if (p_range->uncaptured_prefix) return ERR_INVALID_DATA;
-	for (Error error : { p_range->mapping_error, p_range->issue_error, p_range->retention_error, p_range->completion_error, p_range->return_error }) {
-		if (error != OK) return error;
+	if (p_range->uncaptured_prefix) {
+		return ERR_INVALID_DATA;
 	}
-	if (reader_error != OK && reader_error != ERR_BUSY) return reader_error;
-	if (observed != OK && observed != ERR_BUSY) return observed;
+	for (Error error : { p_range->mapping_error, p_range->issue_error, p_range->retention_error, p_range->completion_error, p_range->return_error }) {
+		if (error != OK) {
+			return error;
+		}
+	}
+	if (reader_error != OK && reader_error != ERR_BUSY) {
+		return reader_error;
+	}
+	if (observed != OK && observed != ERR_BUSY) {
+		return observed;
+	}
 	return p_range->owner_requested_return ? returned : observed;
 }
 
@@ -13010,7 +13113,9 @@ Error RenderingDevice::_native_height_reader_finish(const Ref<NativeHeightRange>
 		if (native_height_active_checked_range != p_reader || !compute_list.active ||
 				p_reader->capture_frame != uint32_t(frame) || p_reader->capture_epoch != frames[frame].qualification_epoch) {
 			p_reader->uncaptured_prefix = true;
-			if (p_reader->append_error == OK) { p_reader->append_error = ERR_INVALID_DATA; }
+			if (p_reader->append_error == OK) {
+				p_reader->append_error = ERR_INVALID_DATA;
+			}
 			return p_reader->append_error;
 		}
 		_compute_list_end_recorded();
@@ -13448,9 +13553,14 @@ Error RenderingDevice::_native_height_range_return(const Ref<NativeHeightRange> 
 	if (p_range->producer.is_valid()) {
 		DEV_ASSERT(p_range->producer->active_readers > 0);
 		auto &producer = *p_range->producer.ptr();
-		if (p_range->previous_reader) p_range->previous_reader->next_reader = p_range->next_reader;
-		else producer.first_reader = p_range->next_reader;
-		if (p_range->next_reader) p_range->next_reader->previous_reader = p_range->previous_reader;
+		if (p_range->previous_reader) {
+			p_range->previous_reader->next_reader = p_range->next_reader;
+		} else {
+			producer.first_reader = p_range->next_reader;
+		}
+		if (p_range->next_reader) {
+			p_range->next_reader->previous_reader = p_range->previous_reader;
+		}
 		if (producer.selected_reader_cursor == p_range.ptr()) {
 			producer.selected_reader_cursor = p_range->next_reader ? p_range->next_reader : producer.first_reader;
 		}
@@ -14559,8 +14669,11 @@ Error RenderingDevice::_native_scene_disposal_maintenance(const NativeDisposalWi
 				{
 					WorkerBudget scoped_budget(*this, budget, usage);
 					if (!_wait_for_transfer_worker(worker, false)) {
-						if (worker->completion_error != OK) error = worker->completion_error;
-						else if (worker->poisoned) error = FAILED;
+						if (worker->completion_error != OK) {
+							error = worker->completion_error;
+						} else if (worker->poisoned) {
+							error = FAILED;
+						}
 					}
 				}
 				worker->thread_mutex.unlock();
@@ -16339,8 +16452,7 @@ void RenderingDevice::swap_buffers(bool p_present) {
 		if (error == ERR_BUSY && frame_issue_error.load() == OK && frame_wait_error.load() == OK && !frame_wait_native_code_valid.load()) {
 			return; // Early source contention retains this exact pending slot.
 		}
-		ERR_FAIL_COND_MSG(error != OK, vformat("Failed to finish pending rendering frame advance: error=%d issue=%d wait=%d native_code_valid=%d native_code=%d.",
-				int(error), int(frame_issue_error.load()), int(frame_wait_error.load()), int(frame_wait_native_code_valid.load()), frame_wait_native_code.load()));
+		ERR_FAIL_COND_MSG(error != OK, vformat("Failed to finish pending rendering frame advance: error=%d issue=%d wait=%d native_code_valid=%d native_code=%d.", int(error), int(frame_issue_error.load()), int(frame_wait_error.load()), int(frame_wait_native_code_valid.load()), frame_wait_native_code.load()));
 		return;
 	}
 	ERR_FAIL_COND_MSG(frame_issue_error != OK, "Cannot advance a frame after a non-replayable rendering issue failure.");
@@ -16378,8 +16490,7 @@ void RenderingDevice::swap_buffers(bool p_present) {
 	if (begin_error == ERR_BUSY && frame_issue_error.load() == OK && frame_wait_error.load() == OK && !frame_wait_native_code_valid.load()) {
 		return; // No fence error was observed; recording stays suspended.
 	}
-	ERR_FAIL_COND_MSG(begin_error != OK, vformat("Failed to begin the next rendering frame: error=%d issue=%d wait=%d native_code_valid=%d native_code=%d.",
-			int(begin_error), int(frame_issue_error.load()), int(frame_wait_error.load()), int(frame_wait_native_code_valid.load()), frame_wait_native_code.load()));
+	ERR_FAIL_COND_MSG(begin_error != OK, vformat("Failed to begin the next rendering frame: error=%d issue=%d wait=%d native_code_valid=%d native_code=%d.", int(begin_error), int(frame_issue_error.load()), int(frame_wait_error.load()), int(frame_wait_native_code_valid.load()), frame_wait_native_code.load()));
 }
 
 void RenderingDevice::wait_submitted_frames_for_capture() {
@@ -21093,21 +21204,33 @@ GDExtensionOutputStatusV1 device_session_output_withdraw_v1(GDExtensionProductio
 } // namespace GDExtensionDeviceExit
 
 Error RenderingDevice::shader_get_native_raster_layout_if_ready(RID p_shader, ShaderReflection &r_layout) {
-	if (!native_immutable_is_render_thread()) { return ERR_UNAUTHORIZED; }
+	if (!native_immutable_is_render_thread()) {
+		return ERR_UNAUTHORIZED;
+	}
 	_THREAD_SAFE_METHOD_
 	const Shader *shader = shader_owner.owns(p_shader) ? shader_owner.get_or_null(p_shader) : nullptr;
-	if (!shader || native_immutable_resource_is_retiring(p_shader)) { return ERR_INVALID_DATA; }
-	if (!shader->driver_id) { return ERR_UNAVAILABLE; }
-	if (_native_render_pipeline_shader_shape(*shader) != NativeRenderPipelineShaderShape::SUPPORTED || shader->has_multiview || shader->has_dynamic_buffers) { return ERR_UNAVAILABLE; }
+	if (!shader || native_immutable_resource_is_retiring(p_shader)) {
+		return ERR_INVALID_DATA;
+	}
+	if (!shader->driver_id) {
+		return ERR_UNAVAILABLE;
+	}
+	if (_native_render_pipeline_shader_shape(*shader) != NativeRenderPipelineShaderShape::SUPPORTED || shader->has_multiview || shader->has_dynamic_buffers) {
+		return ERR_UNAVAILABLE;
+	}
 	r_layout = static_cast<const ShaderReflection &>(*shader);
 	return OK;
 }
 
 Error RenderingDevice::framebuffer_format_get_native_layout(FramebufferFormatID format, NativeFramebufferLayout &out) {
-	if (!native_immutable_is_render_thread()) { return ERR_UNAUTHORIZED; }
+	if (!native_immutable_is_render_thread()) {
+		return ERR_UNAUTHORIZED;
+	}
 	_THREAD_SAFE_METHOD_
 	const auto *actual = framebuffer_formats.getptr(format);
-	if (!actual || !actual->E || !actual->render_pass) { return ERR_INVALID_DATA; }
+	if (!actual || !actual->E || !actual->render_pass) {
+		return ERR_INVALID_DATA;
+	}
 	NativeFramebufferLayout layout;
 	layout.attachments = actual->E->key().attachments;
 	layout.passes = actual->E->key().passes;

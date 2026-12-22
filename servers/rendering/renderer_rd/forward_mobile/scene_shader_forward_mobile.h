@@ -40,7 +40,7 @@
 namespace RendererRD {
 class ExternalPipelinePreparation;
 struct ExternalPacketPipelineRequest;
-}
+} //namespace RendererRD
 
 namespace RendererSceneRenderImplementation {
 

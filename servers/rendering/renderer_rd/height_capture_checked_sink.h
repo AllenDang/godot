@@ -28,11 +28,10 @@
 /* SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.                 */
 /**************************************************************************/
 
-#ifndef HEIGHT_CAPTURE_CHECKED_SINK_H
-#define HEIGHT_CAPTURE_CHECKED_SINK_H
+#pragma once
 
-#include "servers/rendering/rendering_device.h"
 #include "servers/rendering/renderer_rd/storage_rd/particles_storage.h"
+#include "servers/rendering/rendering_device.h"
 
 class NativeHeightRange;
 #ifdef TESTS_ENABLED
@@ -48,7 +47,7 @@ namespace RendererRD {
 // retain resources through the original native owner's retirement/close proof.
 class HeightCaptureCheckedSink {
 	friend class ParticlesStorage;
-friend class ::RenderingDevice;
+	friend class ::RenderingDevice;
 #ifdef TESTS_ENABLED
 	friend class ::TestNativeHeightRangeAccess;
 #endif
@@ -162,5 +161,3 @@ public:
 };
 
 } // namespace RendererRD
-
-#endif // HEIGHT_CAPTURE_CHECKED_SINK_H

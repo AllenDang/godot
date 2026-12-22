@@ -55,9 +55,13 @@ class ParticlesScenePairsTestFixture;
 class ParticlesHeightfieldClearTestFixture;
 class RenderingDevice;
 
-namespace GDExtensionDeviceExit { class Registry; }
+namespace GDExtensionDeviceExit {
+class Registry;
+}
 #ifdef TESTS_ENABLED
-namespace TestProductionRequest { struct Access; }
+namespace TestProductionRequest {
+struct Access;
+}
 #endif
 
 class RendererSceneCull : public RenderingMethod {
@@ -101,7 +105,6 @@ public:
 			uint64_t p_expected_version, const Transform3D &p_expected_host, const AABB &p_expected_local, const AABB &p_expected_world);
 	bool instance_particle_output_cull_window_matches(RID p_instance, RID p_viewport, uint64_t p_view_id,
 			uint64_t p_view_epoch, uint64_t p_capture_ordinal) const;
-
 
 	struct SceneSphereSource {
 		uint64_t source_key = 0;
@@ -607,7 +610,6 @@ public:
 		uint64_t native_output_cull_generation = 0, native_output_cull_version = 0;
 		SelfList<Instance> native_output_cull_item;
 
-
 		SelfList<Instance> update_item;
 
 		AABB *custom_aabb = nullptr; // <Zylann> would using aabb directly with a bool be better?
@@ -634,13 +636,20 @@ public:
 		// A kept physical BVH pair can change eligible kind/shape/pose. Revision
 		// follows the original source mutation, never a later snapshot hash.
 		void scene_source_changed() {
-			if (base_type != RSE::INSTANCE_PARTICLES_COLLISION) return;
+			if (base_type != RSE::INSTANCE_PARTICLES_COLLISION) {
+				return;
+			}
 			for (const SelfList<InstancePair> *link = pairs.first(); link; link = link->next()) {
 				InstancePair *pair = link->self();
 				Instance *receiver = pair->a == this ? pair->b : pair->a;
-				if (receiver->base_type != RSE::INSTANCE_PARTICLES) continue;
-				if (receiver->scene_pair_revision == UINT64_MAX) receiver->scene_pair_exhausted = true;
-				else ++receiver->scene_pair_revision;
+				if (receiver->base_type != RSE::INSTANCE_PARTICLES) {
+					continue;
+				}
+				if (receiver->scene_pair_revision == UINT64_MAX) {
+					receiver->scene_pair_exhausted = true;
+				} else {
+					++receiver->scene_pair_revision;
+				}
 			}
 		}
 

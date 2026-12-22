@@ -1,5 +1,5 @@
 /**************************************************************************/
-/*  gdextension_production_metadata.cpp                                    */
+/*  gdextension_production_metadata.cpp                                   */
 /**************************************************************************/
 /*                         This file is part of:                          */
 /*                             GODOT ENGINE                               */

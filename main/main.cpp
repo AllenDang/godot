@@ -85,6 +85,7 @@
 
 #ifdef METAL_ENABLED
 #include "drivers/metal/rendering_shader_container_metal.h"
+
 #include <atomic>
 #include <thread>
 #include <vector>
@@ -125,8 +126,8 @@
 
 #ifdef TESTS_ENABLED
 #include "servers/rendering/dummy/rasterizer_dummy.h"
-#include "tests/test_main.h"
 #include "tests/core/object/device_exit_startup_fixture.h"
+#include "tests/test_main.h"
 #endif
 
 #ifdef TOOLS_ENABLED
@@ -172,6 +173,7 @@
 
 #if (defined(METAL_ENABLED) || defined(VULKAN_ENABLED)) && defined(MODULE_GLSLANG_ENABLED)
 #include "modules/glslang/shader_compile.h"
+
 #include <mutex>
 #endif
 
@@ -1072,7 +1074,9 @@ Error Main::prepare_extensions_for_natural_close(GDExtensionDeviceExit::CloseRou
 		return ERR_INVALID_PARAMETER;
 	}
 	auto *manager = GDExtensionManager::get_singleton();
-	if (!manager) { return OK; }
+	if (!manager) {
+		return OK;
+	}
 	for (;;) {
 		const Error prepared = manager->prepare_exit(p_route);
 		if (prepared != ERR_BUSY) {

@@ -29,8 +29,6 @@
 /**************************************************************************/
 
 #include "material_storage.h"
-#include <cstdio>
-#include <cstdlib>
 
 #include "core/config/engine.h"
 #include "core/config/project_settings.h"
@@ -42,6 +40,9 @@
 #include "servers/rendering/renderer_rd/shader_rd.h"
 #include "servers/rendering/renderer_rd/storage_rd/texture_storage.h"
 #include "servers/rendering/storage/variant_converters.h"
+
+#include <cstdio>
+#include <cstdlib>
 
 using namespace RendererRD;
 
@@ -1680,8 +1681,11 @@ bool MaterialStorage::MaterialData::update_parameters_uniform_set(const HashMap<
 		const RID previous_set = state.uniform_set;
 		Vector<RD::Uniform> previous_sources = std::move(state.uniform_sources);
 		state = {};
-		if (p_sources) { state.uniform_sources = *p_sources; }
-		else if (previous_set == uniform_set) { state.uniform_sources = std::move(previous_sources); }
+		if (p_sources) {
+			state.uniform_sources = *p_sources;
+		} else if (previous_set == uniform_set) {
+			state.uniform_sources = std::move(previous_sources);
+		}
 		state.owner_generation = generation;
 		state.shader = p_shader;
 		state.uniform_set = uniform_set;
@@ -3462,14 +3466,22 @@ Error MaterialStorage::material_recipe_source_acquire(RID p_material, NativeReci
 		return fail(error == OK ? ERR_INVALID_DATA : error);
 	}
 	const uint64_t supported_mask = (1ull << 0) | (1ull << 1) | (1ull << 3) | (1ull << 4) | (1ull << 5);
-	if (!(actual_mask & 1) || (actual_mask & ~supported_mask)) { return fail(ERR_UNAVAILABLE); }
+	if (!(actual_mask & 1) || (actual_mask & ~supported_mask)) {
+		return fail(ERR_UNAVAILABLE);
+	}
 	RD::ShaderReflection layout;
 	error = rd->shader_get_native_raster_layout_if_ready(ready_shader, layout);
-	if (error != OK) { return fail(error); }
-	if (layout.uniform_sets.size() > 4 || layout.push_constant_size != 16 || !layout.stages_bits.has_flag(RD::SHADER_STAGE_FRAGMENT_BIT)) { return fail(ERR_UNAVAILABLE); }
+	if (error != OK) {
+		return fail(error);
+	}
+	if (layout.uniform_sets.size() > 4 || layout.push_constant_size != 16 || !layout.stages_bits.has_flag(RD::SHADER_STAGE_FRAGMENT_BIT)) {
+		return fail(ERR_UNAVAILABLE);
+	}
 	for (const auto &set : layout.uniform_sets) {
 		for (const auto &binding : set) {
-			if (binding.writable || binding.type == RD::UNIFORM_TYPE_IMAGE || binding.type == RD::UNIFORM_TYPE_IMAGE_BUFFER) { return fail(ERR_UNAVAILABLE); }
+			if (binding.writable || binding.type == RD::UNIFORM_TYPE_IMAGE || binding.type == RD::UNIFORM_TYPE_IMAGE_BUFFER) {
+				return fail(ERR_UNAVAILABLE);
+			}
 		}
 	}
 	NativeMaterialFuturePipelinePlan plan;
@@ -3479,20 +3491,26 @@ Error MaterialStorage::material_recipe_source_acquire(RID p_material, NativeReci
 	}
 	Vector<RD::NativeProspectiveKey> future_closure;
 	Vector<RD::NativeProspectiveSymbol> symbols;
-	if (symbols.resize(1) != OK) { return fail(ERR_OUT_OF_MEMORY); }
+	if (symbols.resize(1) != OK) {
+		return fail(ERR_OUT_OF_MEMORY);
+	}
 	symbols.write[0] = plan.pipeline;
 	{
 		MutexLock lock(rd->_thread_safe_);
 		error = rd->_native_prospective_closure_keys_locked(plan.roots, symbols, limit, false, future_closure);
 	}
-	if (error != OK) { return fail(error); }
+	if (error != OK) {
+		return fail(error);
+	}
 	// Retain the exact RAW material roots without the not-yet-created pipeline.
 	// This is the original material future plan, including all default samplers.
 	error = rd->native_immutable_hold_acquire(plan.material.roots, source.physical, limit);
 	if (error != OK) {
 		return fail(error);
 	}
-	if (plan.material.snapshot.uniform_set.is_valid() && plan.material.snapshot.uniform_set_index != 3) { return fail(ERR_UNAVAILABLE); }
+	if (plan.material.snapshot.uniform_set.is_valid() && plan.material.snapshot.uniform_set_index != 3) {
+		return fail(ERR_UNAVAILABLE);
+	}
 	source.borrowed_closure_nodes = source.physical._resource_span().size();
 	source.material_future_closure_nodes = future_closure.size();
 	source.plan = std::move(plan);
@@ -3533,17 +3551,25 @@ Error MaterialStorage::material_recipe_source_release(NativeRecipeSource &source
 	return OK;
 }
 
-
 #include "servers/rendering/renderer_rd/native_material_recipe_roster.h"
 
 Error NativeMaterialRecipeRoster::_begin_material(MaterialStorage &storage, RID selected, uint32_t limit, uint32_t p_allowed_rejections) {
-	if (is_active()) { return ERR_ALREADY_IN_USE; }
+	if (is_active()) {
+		return ERR_ALREADY_IN_USE;
+	}
 	RD *rd = RD::get_singleton();
-	if (!rd || !rd->native_immutable_is_render_thread()) { return ERR_UNAUTHORIZED; }
-	if (!limit || limit > 1024) { return ERR_INVALID_PARAMETER; }
+	if (!rd || !rd->native_immutable_is_render_thread()) {
+		return ERR_UNAUTHORIZED;
+	}
+	if (!limit || limit > 1024) {
+		return ERR_INVALID_PARAMETER;
+	}
 	const Error error = storage.material_recipe_source_acquire(selected, material, limit, p_allowed_rejections);
 	if (error != OK) {
-		if (material.is_active()) { material_owner = &storage; device = rd; }
+		if (material.is_active()) {
+			material_owner = &storage;
+			device = rd;
+		}
 		return error;
 	}
 	material_owner = &storage;
@@ -3553,17 +3579,29 @@ Error NativeMaterialRecipeRoster::_begin_material(MaterialStorage &storage, RID 
 
 Error NativeMaterialRecipeRoster::_begin(MaterialStorage &storage, MeshStorage &meshes, RID selected, RID selected_mesh, uint32_t selected_surface, RD::FramebufferFormatID format, uint32_t limit, uint32_t p_allowed_rejections) {
 	Error error = _begin_material(storage, selected, limit, p_allowed_rejections);
-	if (error != OK) { return error; }
+	if (error != OK) {
+		return error;
+	}
 	mesh_owner = &meshes;
 	error = meshes.mesh_selection_acquire(selected_mesh, mesh);
-	if (error == OK) { error = meshes.mesh_selection_source_hold_acquire(mesh, selected_surface, surface); }
-	if (error == OK && (surface.is_external() || surface.get_primitive() != RSE::PRIMITIVE_TRIANGLES || surface.get_vertex_count() != 4 || surface.get_index_count() != 6)) { error = ERR_UNAVAILABLE; }
-	if (error == OK && surface.get_material_selection().is_valid() && surface.get_material_selection() != selected) { error = ERR_INVALID_DATA; }
-	if (error == OK) { error = device->framebuffer_format_get_native_layout(format, framebuffer); }
+	if (error == OK) {
+		error = meshes.mesh_selection_source_hold_acquire(mesh, selected_surface, surface);
+	}
+	if (error == OK && (surface.is_external() || surface.get_primitive() != RSE::PRIMITIVE_TRIANGLES || surface.get_vertex_count() != 4 || surface.get_index_count() != 6)) {
+		error = ERR_UNAVAILABLE;
+	}
+	if (error == OK && surface.get_material_selection().is_valid() && surface.get_material_selection() != selected) {
+		error = ERR_INVALID_DATA;
+	}
+	if (error == OK) {
+		error = device->framebuffer_format_get_native_layout(format, framebuffer);
+	}
 	if (error == OK) {
 		// Exact finite normal opaque raster target. Keep the complete actual VRS
 		// roster, but explicitly refuse it rather than silently dropping VRS.
-		if (framebuffer.view_count != 1 || framebuffer.vrs_method != RD::VRS_METHOD_NONE || framebuffer.vrs_attachment != RD::ATTACHMENT_UNUSED || framebuffer.attachments.size() != 2 || framebuffer.passes.size() != 1 || framebuffer.passes[0].color_attachments.size() != 1 || framebuffer.passes[0].depth_attachment < 0 || !framebuffer.passes[0].input_attachments.is_empty() || !framebuffer.passes[0].resolve_attachments.is_empty() || framebuffer.passes[0].preserve_attachments.size() || framebuffer.passes[0].depth_resolve_attachment != RD::ATTACHMENT_UNUSED) { error = ERR_UNAVAILABLE; }
+		if (framebuffer.view_count != 1 || framebuffer.vrs_method != RD::VRS_METHOD_NONE || framebuffer.vrs_attachment != RD::ATTACHMENT_UNUSED || framebuffer.attachments.size() != 2 || framebuffer.passes.size() != 1 || framebuffer.passes[0].color_attachments.size() != 1 || framebuffer.passes[0].depth_attachment < 0 || !framebuffer.passes[0].input_attachments.is_empty() || !framebuffer.passes[0].resolve_attachments.is_empty() || framebuffer.passes[0].preserve_attachments.size() || framebuffer.passes[0].depth_resolve_attachment != RD::ATTACHMENT_UNUSED) {
+			error = ERR_UNAVAILABLE;
+		}
 	}
 	if (error == OK) {
 		const uint32_t depth = framebuffer.passes[0].depth_attachment;
@@ -3571,59 +3609,94 @@ Error NativeMaterialRecipeRoster::_begin(MaterialStorage &storage, MeshStorage &
 		const bool copy_ok = p_allowed_rejections != 0
 				? ((framebuffer.attachments[color].usage_flags & RD::TEXTURE_USAGE_CAN_COPY_FROM_BIT) != 0)
 				: ((framebuffer.attachments[depth].usage_flags & RD::TEXTURE_USAGE_CAN_COPY_FROM_BIT) != 0);
-		if (depth >= uint32_t(framebuffer.attachments.size()) || color < 0 || color >= framebuffer.attachments.size() || uint32_t(color) == depth || framebuffer.attachments[depth].format != RD::DATA_FORMAT_D32_SFLOAT || !copy_ok || material.get_layout().fragment_output_mask != 1) { error = ERR_UNAVAILABLE; }
+		if (depth >= uint32_t(framebuffer.attachments.size()) || color < 0 || color >= framebuffer.attachments.size() || uint32_t(color) == depth || framebuffer.attachments[depth].format != RD::DATA_FORMAT_D32_SFLOAT || !copy_ok || material.get_layout().fragment_output_mask != 1) {
+			error = ERR_UNAVAILABLE;
+		}
 		for (const auto &attachment : framebuffer.attachments) {
-			if (attachment.samples != RD::TEXTURE_SAMPLES_1 || attachment.usage_flags == RD::AttachmentFormat::UNUSED_ATTACHMENT || (attachment.usage_flags & RD::TEXTURE_USAGE_VRS_ATTACHMENT_BIT)) { error = ERR_UNAVAILABLE; }
+			if (attachment.samples != RD::TEXTURE_SAMPLES_1 || attachment.usage_flags == RD::AttachmentFormat::UNUSED_ATTACHMENT || (attachment.usage_flags & RD::TEXTURE_USAGE_VRS_ATTACHMENT_BIT)) {
+				error = ERR_UNAVAILABLE;
+			}
 		}
 	}
-	if (error == OK) { target_height = p_allowed_rejections ? 16u : 32u; framebuffer_format = format; return OK; }
+	if (error == OK) {
+		target_height = p_allowed_rejections ? 16u : 32u;
+		framebuffer_format = format;
+		return OK;
+	}
 	const Error returned = release();
 	return returned == OK ? error : returned;
 }
 
 Error NativeMaterialRecipeRoster::_material_data(MaterialStorage::MaterialData *&out) const {
-	if (!device || device != RD::get_singleton() || !device->native_immutable_is_render_thread() || !material_owner || !material.is_valid()) { return ERR_UNAUTHORIZED; }
+	if (!device || device != RD::get_singleton() || !device->native_immutable_is_render_thread() || !material_owner || !material.is_valid()) {
+		return ERR_UNAUTHORIZED;
+	}
 	return material_owner->material_get_native_preparation_data(material.selection.rid, material.selection.generation, out);
 }
 
 Error NativeMaterialRecipeRoster::_input_kind(RD::UniformType type, uint32_t index, RD::NativeProspectiveInput::Kind &out) {
 	switch (type) {
-		case RD::UNIFORM_TYPE_UNIFORM_BUFFER: out = RD::NativeProspectiveInput::UNIFORM_BUFFER; return OK;
-		case RD::UNIFORM_TYPE_STORAGE_BUFFER: out = RD::NativeProspectiveInput::STORAGE_BUFFER; return OK;
-		case RD::UNIFORM_TYPE_TEXTURE: out = RD::NativeProspectiveInput::TEXTURE; return OK;
-		case RD::UNIFORM_TYPE_SAMPLER: out = RD::NativeProspectiveInput::SAMPLER; return OK;
-		case RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE: out = index % 2 ? RD::NativeProspectiveInput::TEXTURE : RD::NativeProspectiveInput::SAMPLER; return OK;
-		default: return ERR_UNAVAILABLE;
+		case RD::UNIFORM_TYPE_UNIFORM_BUFFER:
+			out = RD::NativeProspectiveInput::UNIFORM_BUFFER;
+			return OK;
+		case RD::UNIFORM_TYPE_STORAGE_BUFFER:
+			out = RD::NativeProspectiveInput::STORAGE_BUFFER;
+			return OK;
+		case RD::UNIFORM_TYPE_TEXTURE:
+			out = RD::NativeProspectiveInput::TEXTURE;
+			return OK;
+		case RD::UNIFORM_TYPE_SAMPLER:
+			out = RD::NativeProspectiveInput::SAMPLER;
+			return OK;
+		case RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE:
+			out = index % 2 ? RD::NativeProspectiveInput::TEXTURE : RD::NativeProspectiveInput::SAMPLER;
+			return OK;
+		default:
+			return ERR_UNAVAILABLE;
 	}
 }
 
 Error NativeMaterialRecipeRoster::_validate_borrowed(const RD::ShaderUniform &reflected, const RD::Uniform &source) const {
-	if (source.uniform_type != reflected.type || reflected.writable) { return ERR_INVALID_DATA; }
+	if (source.uniform_type != reflected.type || reflected.writable) {
+		return ERR_INVALID_DATA;
+	}
 	const bool buffer = reflected.type == RD::UNIFORM_TYPE_UNIFORM_BUFFER || reflected.type == RD::UNIFORM_TYPE_STORAGE_BUFFER;
 	const uint64_t expected = buffer ? 1 : uint64_t(reflected.length) * (reflected.type == RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE ? 2 : 1);
-	if (!expected || expected != source.get_id_count()) { return ERR_INVALID_DATA; }
+	if (!expected || expected != source.get_id_count()) {
+		return ERR_INVALID_DATA;
+	}
 	MutexLock lock(device->_thread_safe_);
 	for (uint32_t i = 0; i < source.get_id_count(); i++) {
 		const RID rid = source.get_id(i);
 		RD::NativeProspectiveInput::Kind kind;
 		const Error typed = _input_kind(reflected.type, i, kind);
-		if (typed != OK || rid.is_null() || device->native_immutable_resource_is_retiring(rid)) { return typed == OK ? ERR_INVALID_DATA : typed; }
+		if (typed != OK || rid.is_null() || device->native_immutable_resource_is_retiring(rid)) {
+			return typed == OK ? ERR_INVALID_DATA : typed;
+		}
 		switch (kind) {
 			case RD::NativeProspectiveInput::UNIFORM_BUFFER: {
 				const auto *actual = device->uniform_buffer_owner.get_or_null(rid);
-				if (!actual || !actual->driver_id || actual->size < reflected.length) { return ERR_INVALID_DATA; }
+				if (!actual || !actual->driver_id || actual->size < reflected.length) {
+					return ERR_INVALID_DATA;
+				}
 			} break;
 			case RD::NativeProspectiveInput::STORAGE_BUFFER: {
 				const auto *actual = device->storage_buffer_owner.get_or_null(rid);
-				if (!actual || !actual->driver_id || (reflected.length && actual->size != reflected.length)) { return ERR_INVALID_DATA; }
+				if (!actual || !actual->driver_id || (reflected.length && actual->size != reflected.length)) {
+					return ERR_INVALID_DATA;
+				}
 			} break;
 			case RD::NativeProspectiveInput::TEXTURE: {
 				const auto *actual = device->texture_owner.get_or_null(rid);
-				if (!actual || !actual->driver_id || !(actual->usage_flags & RD::TEXTURE_USAGE_SAMPLING_BIT)) { return ERR_INVALID_DATA; }
+				if (!actual || !actual->driver_id || !(actual->usage_flags & RD::TEXTURE_USAGE_SAMPLING_BIT)) {
+					return ERR_INVALID_DATA;
+				}
 			} break;
 			case RD::NativeProspectiveInput::SAMPLER: {
 				const auto *actual = device->sampler_owner.get_or_null(rid);
-				if (!actual || !actual->driver_id) { return ERR_INVALID_DATA; }
+				if (!actual || !actual->driver_id) {
+					return ERR_INVALID_DATA;
+				}
 			} break;
 		}
 	}
@@ -3631,32 +3704,53 @@ Error NativeMaterialRecipeRoster::_validate_borrowed(const RD::ShaderUniform &re
 }
 
 Error NativeMaterialRecipeRoster::_add_symbol(const RD::NativeProspectiveSymbol &symbol, Role role, const Vector<uint8_t> &bytes, RD::NativeProspectiveKey &key, uint32_t limit) {
-	if (uint64_t(symbols.size()) >= limit) { return ERR_PARAMETER_RANGE_ERROR; }
+	if (uint64_t(symbols.size()) >= limit) {
+		return ERR_PARAMETER_RANGE_ERROR;
+	}
 	key = { RID(), uint32_t(symbols.size()) };
-	if (symbols.push_back(symbol)) { return ERR_OUT_OF_MEMORY; }
+	if (symbols.push_back(symbol)) {
+		return ERR_OUT_OF_MEMORY;
+	}
 	Owned item;
 	item.role = role;
 	item.symbol = key.future;
 	item.bytes = bytes;
-	if (owned.push_back(item)) { return ERR_OUT_OF_MEMORY; }
+	if (owned.push_back(item)) {
+		return ERR_OUT_OF_MEMORY;
+	}
 	return OK;
 }
 
 Error NativeMaterialRecipeRoster::_join_bindings(Backend backend, const Vector<RD::Uniform> &base, const Vector<RD::Uniform> &pass, const FixedData &fixed, uint32_t limit) {
-	if (!material.is_valid() || !symbols.is_empty() || !borrowed.is_empty() || !bindings.is_empty()) { return ERR_INVALID_DATA; }
+	if (!material.is_valid() || !symbols.is_empty() || !borrowed.is_empty() || !bindings.is_empty()) {
+		return ERR_INVALID_DATA;
+	}
 	const auto &reflection = material.get_layout();
-	if (reflection.uniform_sets.size() > 4 || fixed.push.size() != 16) { return ERR_UNAVAILABLE; }
-	for (RID rid : material.get_plan().material.roots) { if (uint64_t(borrowed.size()) >= limit) { return ERR_PARAMETER_RANGE_ERROR; } if (borrowed.push_back(rid)) { return ERR_OUT_OF_MEMORY; } }
+	if (reflection.uniform_sets.size() > 4 || fixed.push.size() != 16) {
+		return ERR_UNAVAILABLE;
+	}
+	for (RID rid : material.get_plan().material.roots) {
+		if (uint64_t(borrowed.size()) >= limit) {
+			return ERR_PARAMETER_RANGE_ERROR;
+		}
+		if (borrowed.push_back(rid)) {
+			return ERR_OUT_OF_MEMORY;
+		}
+	}
 	RD::NativeProspectiveKey pipeline;
 	Error error = _add_symbol(material.get_plan().pipeline, Role::PIPELINE, {}, pipeline, limit);
-	if (error != OK) { return error; }
+	if (error != OK) {
+		return error;
+	}
 	for (uint32_t set = 0; set < uint32_t(reflection.uniform_sets.size()); set++) {
 		const Vector<RD::Uniform> *sources = set == 0 ? &base : (set == 1 ? &pass : (set == 3 ? &material.get_uniform_sources() : nullptr));
 		RD::NativeProspectiveSymbol descriptor;
 		descriptor.kind = RD::NativeProspectiveSymbol::FUTURE_UNIFORM_SET;
 		descriptor.shader = material.get_plan().material.snapshot.shader;
 		for (const auto &reflected : reflection.uniform_sets[set]) {
-			if (reflected.writable) { return ERR_UNAVAILABLE; }
+			if (reflected.writable) {
+				return ERR_UNAVAILABLE;
+			}
 			Binding binding;
 			binding.set = set;
 			binding.binding = reflected.binding;
@@ -3664,98 +3758,179 @@ Error NativeMaterialRecipeRoster::_join_bindings(Backend backend, const Vector<R
 			const RD::Uniform *raw = nullptr;
 			if (sources) {
 				for (const auto &entry : *sources) {
-					if (entry.binding == reflected.binding) { if (raw) { return ERR_INVALID_DATA; } raw = &entry; }
+					if (entry.binding == reflected.binding) {
+						if (raw) {
+							return ERR_INVALID_DATA;
+						}
+						raw = &entry;
+					}
 				}
-				if (!raw) { return ERR_INVALID_DATA; }
+				if (!raw) {
+					return ERR_INVALID_DATA;
+				}
 				binding.immutable_sampler = raw->immutable_sampler;
 			}
 			const Vector<uint8_t> *replacement = nullptr;
 			Role role = Role::SCENE;
 			RD::NativeProspectiveSymbol::Kind owned_kind = RD::NativeProspectiveSymbol::FUTURE_UNIFORM_BUFFER;
-			if (set == 1 && reflected.binding == 0) { replacement = &fixed.scene; }
-			if (set == 1 && reflected.binding == (backend == Backend::MOBILE ? 1u : 2u)) { replacement = &fixed.instance; role = Role::INSTANCE; owned_kind = RD::NativeProspectiveSymbol::FUTURE_STORAGE_BUFFER; }
-			if (set == 1 && backend == Backend::CLUSTERED && reflected.binding == 1) { replacement = &fixed.implementation; role = Role::IMPLEMENTATION; }
-			if (set == 1 && backend == Backend::CLUSTERED && reflected.binding == 9) { replacement = &fixed.cluster; role = Role::CLUSTER; owned_kind = RD::NativeProspectiveSymbol::FUTURE_STORAGE_BUFFER; }
+			if (set == 1 && reflected.binding == 0) {
+				replacement = &fixed.scene;
+			}
+			if (set == 1 && reflected.binding == (backend == Backend::MOBILE ? 1u : 2u)) {
+				replacement = &fixed.instance;
+				role = Role::INSTANCE;
+				owned_kind = RD::NativeProspectiveSymbol::FUTURE_STORAGE_BUFFER;
+			}
+			if (set == 1 && backend == Backend::CLUSTERED && reflected.binding == 1) {
+				replacement = &fixed.implementation;
+				role = Role::IMPLEMENTATION;
+			}
+			if (set == 1 && backend == Backend::CLUSTERED && reflected.binding == 9) {
+				replacement = &fixed.cluster;
+				role = Role::CLUSTER;
+				owned_kind = RD::NativeProspectiveSymbol::FUTURE_STORAGE_BUFFER;
+			}
 			if (set == 2) {
-				if (reflected.binding > 2) { return ERR_UNAVAILABLE; }
+				if (reflected.binding > 2) {
+					return ERR_UNAVAILABLE;
+				}
 				replacement = reflected.binding == 0 ? &fixed.current : (reflected.binding == 1 ? &fixed.previous : &fixed.aux);
 				role = reflected.binding == 0 ? Role::CURRENT : (reflected.binding == 1 ? Role::PREVIOUS : Role::AUX_PARAMS);
 				owned_kind = RD::NativeProspectiveSymbol::FUTURE_STORAGE_BUFFER;
 			}
 			if (replacement) {
 				const bool ubo = owned_kind == RD::NativeProspectiveSymbol::FUTURE_UNIFORM_BUFFER;
-				if (reflected.type != (ubo ? RD::UNIFORM_TYPE_UNIFORM_BUFFER : RD::UNIFORM_TYPE_STORAGE_BUFFER) || replacement->is_empty() || (ubo ? uint32_t(replacement->size()) < reflected.length : (reflected.length && uint32_t(replacement->size()) != reflected.length))) { return ERR_INVALID_DATA; }
+				if (reflected.type != (ubo ? RD::UNIFORM_TYPE_UNIFORM_BUFFER : RD::UNIFORM_TYPE_STORAGE_BUFFER) || replacement->is_empty() || (ubo ? uint32_t(replacement->size()) < reflected.length : (reflected.length && uint32_t(replacement->size()) != reflected.length))) {
+					return ERR_INVALID_DATA;
+				}
 				// The source slot may be original dynamic backing; only owned fixed
 				// substitution converts it to the actual native static reflection.
 				if (raw) {
 					const bool typed_source = ubo ? (raw->uniform_type == RD::UNIFORM_TYPE_UNIFORM_BUFFER || raw->uniform_type == RD::UNIFORM_TYPE_UNIFORM_BUFFER_DYNAMIC) : (raw->uniform_type == RD::UNIFORM_TYPE_STORAGE_BUFFER || raw->uniform_type == RD::UNIFORM_TYPE_STORAGE_BUFFER_DYNAMIC);
-					if (!typed_source || raw->get_id_count() != 1 || raw->get_id(0).is_null()) { return ERR_INVALID_DATA; }
+					if (!typed_source || raw->get_id_count() != 1 || raw->get_id(0).is_null()) {
+						return ERR_INVALID_DATA;
+					}
 				}
 				RD::NativeProspectiveSymbol leaf;
 				leaf.kind = owned_kind;
 				RD::NativeProspectiveKey key;
 				error = _add_symbol(leaf, role, *replacement, key, limit);
-				if (error != OK || binding.inputs.push_back(key)) { return error == OK ? ERR_OUT_OF_MEMORY : error; }
+				if (error != OK || binding.inputs.push_back(key)) {
+					return error == OK ? ERR_OUT_OF_MEMORY : error;
+				}
 			} else {
-				if (!raw) { return ERR_INVALID_DATA; }
+				if (!raw) {
+					return ERR_INVALID_DATA;
+				}
 				error = _validate_borrowed(reflected, *raw);
-				if (error != OK) { return error; }
+				if (error != OK) {
+					return error;
+				}
 				for (uint32_t i = 0; i < raw->get_id_count(); i++) {
 					const RID rid = raw->get_id(i);
-					if (uint64_t(borrowed.size()) >= limit) { return ERR_PARAMETER_RANGE_ERROR; }
-					if (binding.inputs.push_back({ rid, UINT32_MAX }) || borrowed.push_back(rid)) { return ERR_OUT_OF_MEMORY; }
+					if (uint64_t(borrowed.size()) >= limit) {
+						return ERR_PARAMETER_RANGE_ERROR;
+					}
+					if (binding.inputs.push_back({ rid, UINT32_MAX }) || borrowed.push_back(rid)) {
+						return ERR_OUT_OF_MEMORY;
+					}
 				}
 			}
 			for (uint32_t i = 0; i < uint32_t(binding.inputs.size()); i++) {
 				RD::NativeProspectiveInput input;
 				input.key = binding.inputs[i];
 				error = _input_kind(reflected.type, i, input.kind);
-				if (error != OK) { return error; }
+				if (error != OK) {
+					return error;
+				}
 				bool present = false;
 				for (const auto &existing : descriptor.inputs) {
-					if (existing.key == input.key) { if (existing.kind != input.kind) { return ERR_INVALID_DATA; } present = true; }
+					if (existing.key == input.key) {
+						if (existing.kind != input.kind) {
+							return ERR_INVALID_DATA;
+						}
+						present = true;
+					}
 				}
-				if (!present && descriptor.inputs.push_back(input)) { return ERR_OUT_OF_MEMORY; }
+				if (!present && descriptor.inputs.push_back(input)) {
+					return ERR_OUT_OF_MEMORY;
+				}
 			}
-			if (uint64_t(bindings.size()) >= limit) { return ERR_PARAMETER_RANGE_ERROR; }
-			if (bindings.push_back(binding)) { return ERR_OUT_OF_MEMORY; }
+			if (uint64_t(bindings.size()) >= limit) {
+				return ERR_PARAMETER_RANGE_ERROR;
+			}
+			if (bindings.push_back(binding)) {
+				return ERR_OUT_OF_MEMORY;
+			}
 		}
 		if (!reflection.uniform_sets[set].is_empty()) {
 			if (set == 3) {
-				if (material.get_plan().material.snapshot.uniform_set.is_null() || material.get_plan().material.snapshot.uniform_set_index != 3) { return ERR_INVALID_DATA; }
+				if (material.get_plan().material.snapshot.uniform_set.is_null() || material.get_plan().material.snapshot.uniform_set_index != 3) {
+					return ERR_INVALID_DATA;
+				}
 			} else {
 				RD::NativeProspectiveKey key;
 				error = _add_symbol(descriptor, Role::SET, {}, key, limit);
-				if (error != OK) { return error; }
+				if (error != OK) {
+					return error;
+				}
 			}
-		} else if (set == 3 && material.get_plan().material.snapshot.uniform_set.is_valid()) { return ERR_INVALID_DATA; }
+		} else if (set == 3 && material.get_plan().material.snapshot.uniform_set.is_valid()) {
+			return ERR_INVALID_DATA;
+		}
 	}
 	return OK;
 }
 
 Error NativeMaterialRecipeRoster::_finish(Backend backend, const MeshStorage::NativeVertexArrayPlan &actual_geometry, const Vector<RD::Uniform> &base, const Vector<RD::Uniform> &pass, const FixedData &fixed, uint32_t limit) {
-	if (!device || device != RD::get_singleton() || !device->native_immutable_is_render_thread() || !surface.is_valid() || roster_complete || borrowed_hold.is_active()) { return ERR_UNAUTHORIZED; }
+	if (!device || device != RD::get_singleton() || !device->native_immutable_is_render_thread() || !surface.is_valid() || roster_complete || borrowed_hold.is_active()) {
+		return ERR_UNAUTHORIZED;
+	}
 	MeshStorage::NativeProspectiveGeometryPlan geometry_roster;
 	Error error = MeshStorage::_native_hold_prospective_geometry(surface, material.get_input_mask(), actual_geometry, limit, geometry_roster);
-	if (error != OK) { return error; }
+	if (error != OK) {
+		return error;
+	}
 	error = _join_bindings(backend, base, pass, fixed, limit);
-	if (error != OK) { return error; }
+	if (error != OK) {
+		return error;
+	}
 	RD::NativeProspectiveKey va;
 	if (geometry_roster.future_vertex_array) {
 		error = _add_symbol(geometry_roster.vertex_array, Role::VERTEX_ARRAY, {}, va, limit);
-		if (error != OK) { return error; }
+		if (error != OK) {
+			return error;
+		}
 	}
 	for (const auto *group : { &geometry_roster.initial, &geometry_roster.directory }) {
 		for (auto key : group->roots) {
-			if (key.actual.is_valid()) { if (uint64_t(borrowed.size()) >= limit) { return ERR_PARAMETER_RANGE_ERROR; } if (borrowed.push_back(key.actual)) { return ERR_OUT_OF_MEMORY; } }
-			else if (geometry_roster.future_vertex_array && key.future == 1) { key = va; }
-			else { return ERR_INVALID_DATA; }
-			if (roots.push_back(key)) { return ERR_OUT_OF_MEMORY; }
+			if (key.actual.is_valid()) {
+				if (uint64_t(borrowed.size()) >= limit) {
+					return ERR_PARAMETER_RANGE_ERROR;
+				}
+				if (borrowed.push_back(key.actual)) {
+					return ERR_OUT_OF_MEMORY;
+				}
+			} else if (geometry_roster.future_vertex_array && key.future == 1) {
+				key = va;
+			} else {
+				return ERR_INVALID_DATA;
+			}
+			if (roots.push_back(key)) {
+				return ERR_OUT_OF_MEMORY;
+			}
 		}
 	}
 	// Every exact borrowed VB referenced by the future VA remains retained even
 	// when that VA has not been instantiated yet.
-	for (RID rid : geometry_roster.vertex_array.dependencies) { if (uint64_t(borrowed.size()) >= limit) { return ERR_PARAMETER_RANGE_ERROR; } if (borrowed.push_back(rid)) { return ERR_OUT_OF_MEMORY; } }
+	for (RID rid : geometry_roster.vertex_array.dependencies) {
+		if (uint64_t(borrowed.size()) >= limit) {
+			return ERR_PARAMETER_RANGE_ERROR;
+		}
+		if (borrowed.push_back(rid)) {
+			return ERR_OUT_OF_MEMORY;
+		}
+	}
 	RD::NativeProspectiveSymbol fb;
 	fb.kind = RD::NativeProspectiveSymbol::FUTURE_FRAMEBUFFER;
 	for (uint32_t i = 0; i < uint32_t(framebuffer.attachments.size()); i++) {
@@ -3764,7 +3939,9 @@ Error NativeMaterialRecipeRoster::_finish(Backend backend, const MeshStorage::Na
 		texture.kind = RD::NativeProspectiveSymbol::FUTURE_TEXTURE;
 		RD::NativeProspectiveKey key;
 		error = _add_symbol(texture, Role::TARGET, {}, key, limit);
-		if (error != OK) { return error; }
+		if (error != OK) {
+			return error;
+		}
 		auto &description = owned.write[owned.size() - 1].texture;
 		description.format = attachment.format;
 		description.width = 32;
@@ -3777,23 +3954,37 @@ Error NativeMaterialRecipeRoster::_finish(Backend backend, const MeshStorage::Na
 		RD::NativeProspectiveInput input;
 		input.kind = RD::NativeProspectiveInput::TEXTURE;
 		input.key = key;
-		if (fb.inputs.push_back(input)) { return ERR_OUT_OF_MEMORY; }
+		if (fb.inputs.push_back(input)) {
+			return ERR_OUT_OF_MEMORY;
+		}
 	}
 	RD::NativeProspectiveKey framebuffer_key;
 	error = _add_symbol(fb, Role::FRAMEBUFFER, {}, framebuffer_key, limit);
-	if (error != OK) { return error; }
+	if (error != OK) {
+		return error;
+	}
 	for (uint32_t i = 0; i < uint32_t(symbols.size()); i++) {
-		if (roots.push_back({ RID(), i })) { return ERR_OUT_OF_MEMORY; }
+		if (roots.push_back({ RID(), i })) {
+			return ERR_OUT_OF_MEMORY;
+		}
 		edge_count += symbols[i].dependencies.size() + symbols[i].inputs.size() + uint32_t(symbols[i].shader.is_valid());
 	}
-	for (RID rid : borrowed) { if (roots.push_back({ rid, UINT32_MAX })) { return ERR_OUT_OF_MEMORY; } }
+	for (RID rid : borrowed) {
+		if (roots.push_back({ rid, UINT32_MAX })) {
+			return ERR_OUT_OF_MEMORY;
+		}
+	}
 	{
 		MutexLock lock(device->_thread_safe_);
 		error = device->_native_prospective_closure_keys_locked(roots, symbols, limit, false, closure);
 	}
-	if (error != OK) { return error; }
+	if (error != OK) {
+		return error;
+	}
 	error = device->native_immutable_hold_acquire(borrowed, borrowed_hold, limit);
-	if (error != OK) { return error; }
+	if (error != OK) {
+		return error;
+	}
 	geometry = actual_geometry;
 	push = fixed.push;
 	roster_complete = true;
@@ -3801,28 +3992,56 @@ Error NativeMaterialRecipeRoster::_finish(Backend backend, const MeshStorage::Na
 }
 
 Error NativeMaterialRecipeRoster::release() {
-	if (!device || device != RD::get_singleton() || !device->native_immutable_is_render_thread()) { return ERR_UNAUTHORIZED; }
+	if (!device || device != RD::get_singleton() || !device->native_immutable_is_render_thread()) {
+		return ERR_UNAUTHORIZED;
+	}
 	roster_complete = false; // A return prefix cannot be reused as a complete roster.
 	if (borrowed_hold.is_active()) {
 		const Error error = device->native_immutable_hold_release(borrowed_hold);
-		if (error != OK) { return error; }
+		if (error != OK) {
+			return error;
+		}
 	}
 	if (surface.is_active()) {
 		const Error error = MeshStorage::mesh_surface_hold_release(surface);
-		if (error != OK) { return error; }
+		if (error != OK) {
+			return error;
+		}
 	}
 	if (material.is_active()) {
 		const Error error = material_owner->material_recipe_source_release(material);
-		if (error != OK) { return error; }
+		if (error != OK) {
+			return error;
+		}
 	}
 	if (mesh.is_active()) {
 		const Error error = mesh_owner->mesh_selection_release(mesh);
-		if (error != OK) { return error; }
+		if (error != OK) {
+			return error;
+		}
 	}
-	symbols.clear(); owned.clear(); borrowed.clear(); bindings.clear(); roots.clear(); closure.clear();
-	geometry = MeshStorage::NativeVertexArrayPlan(); framebuffer = RD::NativeFramebufferLayout(); framebuffer_format = 0;
-	primitive = RD::RENDER_PRIMITIVE_MAX; raster = RD::PipelineRasterizationState(); multisample = RD::PipelineMultisampleState(); depth_stencil = RD::PipelineDepthStencilState(); blend = RD::PipelineColorBlendState(); specialization.clear(); push.clear();
-	edge_count = 0; target_height = 32; roster_complete = false; material_owner = nullptr; mesh_owner = nullptr; device = nullptr;
+	symbols.clear();
+	owned.clear();
+	borrowed.clear();
+	bindings.clear();
+	roots.clear();
+	closure.clear();
+	geometry = MeshStorage::NativeVertexArrayPlan();
+	framebuffer = RD::NativeFramebufferLayout();
+	framebuffer_format = 0;
+	primitive = RD::RENDER_PRIMITIVE_MAX;
+	raster = RD::PipelineRasterizationState();
+	multisample = RD::PipelineMultisampleState();
+	depth_stencil = RD::PipelineDepthStencilState();
+	blend = RD::PipelineColorBlendState();
+	specialization.clear();
+	push.clear();
+	edge_count = 0;
+	target_height = 32;
+	roster_complete = false;
+	material_owner = nullptr;
+	mesh_owner = nullptr;
+	device = nullptr;
 	return OK;
 }
 

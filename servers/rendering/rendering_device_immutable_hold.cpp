@@ -1507,8 +1507,7 @@ Error RenderingDevice::_production_output_hold_stage_locked(GDExtensionDeviceExi
 	// public dry inventory return restores it, on success as well as refusal.
 	if (holds.size() > 2 || (!limit && holds.size()) ||
 			(mode == NativeClosureMode::MATERIAL_DISPOSAL && (!reserved_group || holds.size() > 1)) ||
-			(material_budget && (mode != NativeClosureMode::MATERIAL_DISPOSAL ||
-					!material_budget->ordinary_limit || material_budget->ordinary_limit > limit))) {
+			(material_budget && (mode != NativeClosureMode::MATERIAL_DISPOSAL || !material_budget->ordinary_limit || material_budget->ordinary_limit > limit))) {
 		return ERR_INVALID_PARAMETER;
 	}
 	for (uint32_t h = 0; h < holds.size(); ++h) {
@@ -2607,8 +2606,7 @@ Error RenderingDevice::_production_output_owned_indexed144_buffer_create(GDExten
 	physical.production_ordinal = ordinal;
 
 	registry.production_native_effect_enter_locked(*request);
-	const RID created = vertices ? vertex_buffer_create(bytes, {}, BUFFER_CREATION_AS_STORAGE_BIT) :
-			index_buffer_create(bytes / sizeof(uint32_t), INDEX_BUFFER_FORMAT_UINT32, {}, false, BUFFER_CREATION_AS_STORAGE_BIT);
+	const RID created = vertices ? vertex_buffer_create(bytes, {}, BUFFER_CREATION_AS_STORAGE_BIT) : index_buffer_create(bytes / sizeof(uint32_t), INDEX_BUFFER_FORMAT_UINT32, {}, false, BUFFER_CREATION_AS_STORAGE_BIT);
 	if (created.is_null()) {
 		return ERR_CANT_CREATE;
 	}
@@ -2825,8 +2823,7 @@ Error RenderingDevice::_production_output_owned_uniform_set_create_locked(GDExte
 			if (resource.primary != source.buffer || use.request != request || use.declaration.resource_slot != source.resource_slot ||
 					use.declaration.access != GDEXTENSION_PRODUCTION_READ_V1 || use.declaration.byte_offset != source.byte_offset ||
 					use.declaration.byte_size != source.byte_size ||
-					(resource.output_predecessor_view.is_empty() ? buffer->qualification_return != resource.uses[0].physical :
-						!registry.production_output_predecessor_matches_locked(*request, resource, *this))) {
+					(resource.output_predecessor_view.is_empty() ? buffer->qualification_return != resource.uses[0].physical : !registry.production_output_predecessor_matches_locked(*request, resource, *this))) {
 				return ERR_UNAUTHORIZED;
 			}
 		}
@@ -2875,8 +2872,7 @@ Error RenderingDevice::_production_output_guard_begin_locked(GDExtensionDeviceEx
 		const auto &physical = **witnesses[i].cell;
 		if (physical.production_request != &request || physical.production_request_serial != request.serial || physical.production_pin_serial != pin.serial ||
 				physical.production_group_serial != (buffer ? storage_group : guard_group) || physical.state != NativeDisposalWitness::State::LIVE ||
-				physical.device != uint64_t(get_instance_id()) || !physical.matches(resources[i].get_id(), buffer ? buffer->backing_serial : set->native_disposal_serial,
-						buffer ? buffer->driver_id.id : set->driver_id.id)) {
+				physical.device != uint64_t(get_instance_id()) || !physical.matches(resources[i].get_id(), buffer ? buffer->backing_serial : set->native_disposal_serial, buffer ? buffer->driver_id.id : set->driver_id.id)) {
 			return ERR_UNAUTHORIZED;
 		}
 		bool member_found = false;
@@ -4116,8 +4112,9 @@ Error RenderingDevice::_production_mq_drain_owned_disposals_step(const GDExtensi
 	}
 	for (uint32_t fi = 0; fi < frames.size(); ++fi) {
 		if ((frames[fi].fence_signaled ||
-				(frames[fi].maintenance_wait.phase == 4 && frames[fi].maintenance_wait.fence_returned &&
-						!frames[fi].download_buffer_get_data_requests.is_empty())) && (!selective_set_dependencies || frame_has_owned(frames[fi]) || frame_uses_owned_set(frames[fi]))) {
+					(frames[fi].maintenance_wait.phase == 4 && frames[fi].maintenance_wait.fence_returned &&
+							!frames[fi].download_buffer_get_data_requests.is_empty())) &&
+				(!selective_set_dependencies || frame_has_owned(frames[fi]) || frame_uses_owned_set(frames[fi]))) {
 			const Error poll_err = _native_disposal_stall_step(fi);
 			if (poll_err != OK) {
 				return poll_err;

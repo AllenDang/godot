@@ -2288,7 +2288,7 @@ RDD::ShaderID RenderingDeviceDriverMetal::shader_create_from_container(const Ref
 			dispatch_release(binary);
 		} else {
 			const ShaderLoadStrategy stage_strategy = (_shader_load_strategy == ShaderLoadStrategy::LAZY ||
-					(shader.shader_stage == RDD::SHADER_STAGE_FRAGMENT && mtl_reflection_data.uses_framebuffer_fetch()))
+															  (shader.shader_stage == RDD::SHADER_STAGE_FRAGMENT && mtl_reflection_data.uses_framebuffer_fetch()))
 					? ShaderLoadStrategy::LAZY
 					: _shader_load_strategy;
 			if (stage_strategy == ShaderLoadStrategy::LAZY) {

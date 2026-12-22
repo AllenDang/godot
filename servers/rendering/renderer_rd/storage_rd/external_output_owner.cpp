@@ -77,7 +77,9 @@ Error ExternalOutputOwner::validate_scene_cull(uint32_t p_slot, bool p_allow_sea
 	}
 	const auto &camera = slot.request.common.current_camera_token;
 	return scene->instance_particle_output_cull_window_matches(slot.scene_cull_instance, slot.scene_cull_viewport,
-			camera.view_id, camera.view_epoch, camera.capture_ordinal) ? OK : ERR_BUSY;
+				   camera.view_id, camera.view_epoch, camera.capture_ordinal)
+			? OK
+			: ERR_BUSY;
 }
 
 Error ExternalOutputOwner::validate_native_selection(const ExternalOutputConfig &config, uint32_t &surface_count) {
@@ -304,7 +306,8 @@ Error ExternalOutputOwner::select_slot(const ExternalOutputRequest &request, uin
 		auto hex32 = [](const uint8_t *bytes, int64_t size, char (&text)[65]) {
 			static const char digits[] = "0123456789abcdef";
 			if (size != 32) {
-				text[0] = '-'; text[1] = '\0';
+				text[0] = '-';
+				text[1] = '\0';
 				return;
 			}
 			for (uint32_t i = 0; i < 32; ++i) {
@@ -705,8 +708,7 @@ bool ExternalOutputOwner::preparation_view_matches(const ExternalPacketViewLease
 	if (!slot.original_registry->production_output_pin_matches_locked(cell.pin, slot.original_request, *device)) {
 		return false;
 	}
-	if (cell.camera_source.is_valid() && (slot.native_camera_source != cell.camera_source ||
-			cell.camera_source->get_token() != slot.request.common.current_camera_token)) {
+	if (cell.camera_source.is_valid() && (slot.native_camera_source != cell.camera_source || cell.camera_source->get_token() != slot.request.common.current_camera_token)) {
 		return false;
 	}
 	return cleanup || (admits_work() && !slot.pass_uses_closed && (slot.state == LeaseState::SEALED_RECORDED || slot.state == LeaseState::ADOPTED));
@@ -1233,7 +1235,9 @@ Error ExternalOutputOwner::seal_recorded_slot(uint32_t p_slot, const Ref<Rendere
 	}
 	if (slot.state == LeaseState::SEALED_RECORDED || slot.state == LeaseState::ADOPTED) {
 		return slot.native_camera_source == p_source && slot.record_token.size() == 32 && slot.packet_token.size() == 32 &&
-					memcmp(slot.record_token.ptr(), p_record_token.bytes, 32) == 0 && memcmp(slot.packet_token.ptr(), p_packet_token.bytes, 32) == 0 ? OK : ERR_INVALID_DATA;
+						memcmp(slot.record_token.ptr(), p_record_token.bytes, 32) == 0 && memcmp(slot.packet_token.ptr(), p_packet_token.bytes, 32) == 0
+				? OK
+				: ERR_INVALID_DATA;
 	}
 	if (slot.state != LeaseState::RESERVED && slot.state != LeaseState::WRITING) {
 		return ERR_INVALID_DATA;
@@ -1684,16 +1688,25 @@ Error ExternalOutputOwner::view_acquire(uint32_t p_slot, RendererViewport &p_vie
 	if (slot.consumed_proof_requested && slot.consumed_proof_view.is_empty() && !slot.consumed_borrow_serial) {
 		// Preflight the second quoted cell and serial before admitting any view.
 		// The persistent original proof pin is prepaid before the first append.
-		if (next_view_serial == UINT64_MAX) { return ERR_PARAMETER_RANGE_ERROR; }
+		if (next_view_serial == UINT64_MAX) {
+			return ERR_PARAMETER_RANGE_ERROR;
+		}
 		uint32_t proof_index = UINT32_MAX;
 		for (uint32_t i = 0; i < view_capacity; ++i) {
 			const auto &candidate = view_cells[i];
-			if (i != selected && !candidate.consumer && candidate.pin.is_empty() && candidate.camera_source.is_null()) { proof_index = i; break; }
+			if (i != selected && !candidate.consumer && candidate.pin.is_empty() && candidate.camera_source.is_null()) {
+				proof_index = i;
+				break;
+			}
 		}
-		if (proof_index == UINT32_MAX) { return ERR_OUT_OF_MEMORY; }
+		if (proof_index == UINT32_MAX) {
+			return ERR_OUT_OF_MEMORY;
+		}
 		auto &proof_cell = view_cells[proof_index];
 		const Error proof_borrowed = slot.original_registry->production_output_pin_borrow(slot.original_pin, *device, proof_cell.pin);
-		if (proof_borrowed != OK) { return proof_borrowed; }
+		if (proof_borrowed != OK) {
+			return proof_borrowed;
+		}
 		auto &proof = slot.consumed_proof_view;
 		proof_cell.camera_source = p_source;
 		proof_cell.consumer = &proof;

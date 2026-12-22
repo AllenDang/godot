@@ -63,7 +63,9 @@ void core044_log_busy(const char *branch, uint32_t slot, CloseRoute route, const
 	size_t size = 0;
 	const auto u64 = [](uint64_t value) { return static_cast<unsigned long long>(value); };
 	const auto append = [&](const char *format, auto... values) {
-		if (size >= sizeof(message) - 1) { return; }
+		if (size >= sizeof(message) - 1) {
+			return;
+		}
 		const int length = std::snprintf(message + size, sizeof(message) - size, format, values...);
 		if (length > 0) {
 			const size_t available = sizeof(message) - size - 1;
@@ -1276,29 +1278,48 @@ Error Registry::publish_exit_result(const GDExtensionDeviceExitAbi *abi, GuardTo
 	return OK;
 }
 
-
 Error Registry::register_prepare(const GDExtensionDeviceExitAbi *abi, GuardToken token, GDExtensionDeviceExitPrepareFnV1 callback, void *userdata) {
-	if (!abi_valid(abi) || !callback || token.registry_instance != instance || !token.handle_serial) { return ERR_INVALID_PARAMETER; }
+	if (!abi_valid(abi) || !callback || token.registry_instance != instance || !token.handle_serial) {
+		return ERR_INVALID_PARAMETER;
+	}
 	const auto *scope = BootstrapScope::current;
 	const auto *entry = RegistrationContext::current;
-	if (!scope || scope->reference.registry != this || entry != &scope->context || !entry->admitted) { return ERR_UNAUTHORIZED; }
+	if (!scope || scope->reference.registry != this || entry != &scope->context || !entry->admitted) {
+		return ERR_UNAUTHORIZED;
+	}
 	Lock lock(*this);
 	auto &record = records[scope->reference.slot];
-	if (record.guard_token != token.handle_serial || record.owner_thread != Thread::get_caller_id() || record.original_owner != scope->expected) { return ERR_UNAUTHORIZED; }
-	if (record.guard_enrollment != GuardEnrollment::PENDING_BOOTSTRAP || record.quiescing || record.close_started) { return ERR_UNAVAILABLE; }
-	if (record.prepare_callback) { return ERR_ALREADY_IN_USE; }
+	if (record.guard_token != token.handle_serial || record.owner_thread != Thread::get_caller_id() || record.original_owner != scope->expected) {
+		return ERR_UNAUTHORIZED;
+	}
+	if (record.guard_enrollment != GuardEnrollment::PENDING_BOOTSTRAP || record.quiescing || record.close_started) {
+		return ERR_UNAVAILABLE;
+	}
+	if (record.prepare_callback) {
+		return ERR_ALREADY_IN_USE;
+	}
 	record.prepare_callback = callback;
 	record.prepare_userdata = userdata;
 	return OK;
 }
 
 Error Registry::prepare_exit(const RecordRef &ref, CloseRoute route) {
-	if (ref.registry != this) { return ERR_INVALID_DATA; }
+	if (ref.registry != this) {
+		return ERR_INVALID_DATA;
+	}
 	switch (route) {
-		case CloseRoute::INIT_ABORT: case CloseRoute::RELOAD: case CloseRoute::LAST_REF:
-		case CloseRoute::EXPLICIT: case CloseRoute::SHUTDOWN: case CloseRoute::TEST_CLEANUP:
-		case CloseRoute::LEVEL_DEINIT: case CloseRoute::SETUP_ABORT: case CloseRoute::DISPLAY_ABORT: break;
-		default: return ERR_INVALID_PARAMETER;
+		case CloseRoute::INIT_ABORT:
+		case CloseRoute::RELOAD:
+		case CloseRoute::LAST_REF:
+		case CloseRoute::EXPLICIT:
+		case CloseRoute::SHUTDOWN:
+		case CloseRoute::TEST_CLEANUP:
+		case CloseRoute::LEVEL_DEINIT:
+		case CloseRoute::SETUP_ABORT:
+		case CloseRoute::DISPLAY_ABORT:
+			break;
+		default:
+			return ERR_INVALID_PARAMETER;
 	}
 	GDExtensionDeviceExitPrepareFnV1 callback = nullptr;
 	void *userdata = nullptr;
@@ -1306,9 +1327,15 @@ Error Registry::prepare_exit(const RecordRef &ref, CloseRoute route) {
 	{
 		Lock lock(*this);
 		auto &record = records[ref.slot];
-		if (record.owner_thread != Thread::get_caller_id()) { return ERR_UNAUTHORIZED; }
-		if (!record.attached || record.close_started || record.close_error != OK) { return ERR_UNAVAILABLE; }
-		if (record.preflight_sealed) { return record.preflight_route == route ? OK : ERR_INVALID_DATA; }
+		if (record.owner_thread != Thread::get_caller_id()) {
+			return ERR_UNAUTHORIZED;
+		}
+		if (!record.attached || record.close_started || record.close_error != OK) {
+			return ERR_UNAVAILABLE;
+		}
+		if (record.preflight_sealed) {
+			return record.preflight_route == route ? OK : ERR_INVALID_DATA;
+		}
 		// Ready may still install the original producer. Do not cache an empty
 		// drain result until that original lifecycle frame has settled.
 		if (record.scene_ready_state == Record::SceneReadyState::PENDING || record.scene_ready_state == Record::SceneReadyState::IN_FRAME) {
@@ -1317,16 +1344,24 @@ Error Registry::prepare_exit(const RecordRef &ref, CloseRoute route) {
 			// CORE044_DIAGNOSTIC_END
 			return ERR_BUSY;
 		}
-		if (!record.prepare_callback) { return OK; } // V1 behavior unchanged.
-		if (record.quiescing) { return ERR_UNAVAILABLE; }
-		if (record.guard_enrollment != GuardEnrollment::QUALIFIED) { return ERR_UNAUTHORIZED; }
+		if (!record.prepare_callback) {
+			return OK;
+		} // V1 behavior unchanged.
+		if (record.quiescing) {
+			return ERR_UNAVAILABLE;
+		}
+		if (record.guard_enrollment != GuardEnrollment::QUALIFIED) {
+			return ERR_UNAUTHORIZED;
+		}
 		if (record.prepare_active) {
 			// CORE044_DIAGNOSTIC_BEGIN
 			core044_log_busy("prepare.active", ref.slot, route, record);
 			// CORE044_DIAGNOSTIC_END
 			return ERR_BUSY;
 		}
-		if (record.prepare_ready) { return record.prepare_route == route ? OK : ERR_INVALID_DATA; }
+		if (record.prepare_ready) {
+			return record.prepare_route == route ? OK : ERR_INVALID_DATA;
+		}
 		// No DSO pointer is invoked until an ordinary CallbackScope admits entry.
 		if (record.active_callbacks) {
 			// CORE044_DIAGNOSTIC_BEGIN
@@ -1359,14 +1394,20 @@ Error Registry::prepare_exit(const RecordRef &ref, CloseRoute route) {
 	Lock lock(*this);
 	auto &record = records[ref.slot];
 	record.prepare_active = false;
-	if (record.snapshot.library_generation != generation || !record.attached || record.quiescing || record.close_started) { return ERR_UNAVAILABLE; }
+	if (record.snapshot.library_generation != generation || !record.attached || record.quiescing || record.close_started) {
+		return ERR_UNAVAILABLE;
+	}
 	if (result != OK) {
 		// CORE044_DIAGNOSTIC_BEGIN
-		if (result == ERR_BUSY) { core044_log_busy("prepare.callback_busy", ref.slot, route, record, nullptr, pending); }
+		if (result == ERR_BUSY) {
+			core044_log_busy("prepare.callback_busy", ref.slot, route, record, nullptr, pending);
+		}
 		// CORE044_DIAGNOSTIC_END
 		return result;
 	}
-	if (pending == UINT64_MAX) { return ERR_INVALID_DATA; } // Callback must write an actual pending result.
+	if (pending == UINT64_MAX) {
+		return ERR_INVALID_DATA;
+	} // Callback must write an actual pending result.
 	if (pending || record.active_callbacks) {
 		// CORE044_DIAGNOSTIC_BEGIN
 		core044_log_busy("prepare.pending_or_callbacks", ref.slot, route, record, nullptr, pending);
@@ -1389,7 +1430,9 @@ Error Registry::prepare_exit(const RecordRef &ref, CloseRoute route) {
 
 Error Registry::guarded_preflight(const RecordRef &ref, CloseRoute route) {
 	const Error prepared = prepare_exit(ref, route);
-	if (prepared != OK) { return prepared; }
+	if (prepared != OK) {
+		return prepared;
+	}
 	RecordRef retained;
 	RegistrationContext context;
 	PreflightFnV1 callback = nullptr;

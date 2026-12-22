@@ -231,12 +231,18 @@ public:
 	ExternalConsumedColorProofLease &operator=(ExternalConsumedColorProofLease &&) noexcept = default;
 	bool is_empty() const { return retained.is_empty(); }
 	Error retain_from(const ExternalPacketViewLease &p_original) {
-		if (!is_empty()) { return ERR_ALREADY_IN_USE; }
+		if (!is_empty()) {
+			return ERR_ALREADY_IN_USE;
+		}
 		ExternalConsumedColorProofSnapshot proof;
 		const Error observed = p_original.copy_native_color_consumption(proof);
-		if (observed != OK) { return observed; }
+		if (observed != OK) {
+			return observed;
+		}
 		const Error held = p_original.retain_native_color_consumption(retained);
-		if (held != OK) { return held; }
+		if (held != OK) {
+			return held;
+		}
 		snapshot = std::move(proof);
 		return OK;
 	}
@@ -248,7 +254,9 @@ public:
 		r_proof = {};
 		ExternalConsumedColorProofSnapshot current;
 		const Error observed = retained.copy_native_color_consumption(current);
-		if (observed != OK) { return observed; }
+		if (observed != OK) {
+			return observed;
+		}
 		if (current.get_request().registry_instance != snapshot.get_request().registry_instance ||
 				current.get_request().handle_serial != snapshot.get_request().handle_serial ||
 				current.get_action_ordinal() != snapshot.get_action_ordinal() ||
@@ -266,7 +274,9 @@ public:
 
 	Error release_checked() {
 		const Error returned = retained.release_checked();
-		if (returned == OK) { snapshot = {}; }
+		if (returned == OK) {
+			snapshot = {};
+		}
 		return returned;
 	}
 };

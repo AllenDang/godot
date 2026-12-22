@@ -2312,24 +2312,26 @@ ParticlesMeshLightSortRD::GpuLightDispatchResult ParticlesMeshLightSortRD::dispa
 					reduced[best_k] = reduced[best_k].merge(clusters[i]);
 				}
 				clusters = std::move(reduced);
-			} else while (clusters.size() > p_mobile_max_per_mesh) {
-				uint32_t best_a = 0u;
-				uint32_t best_b = 1u;
-				real_t best_cost = INFINITY;
-				for (uint32_t a = 0; a < clusters.size(); ++a) {
-					const real_t area_a = aabb_half_area(clusters[a]);
-					for (uint32_t b = a + 1u; b < clusters.size(); ++b) {
-						const AABB merged = clusters[a].merge(clusters[b]);
-						const real_t cost = aabb_half_area(merged) - area_a - aabb_half_area(clusters[b]);
-						if (cost < best_cost) {
-							best_cost = cost;
-							best_a = a;
-							best_b = b;
+			} else {
+				while (clusters.size() > p_mobile_max_per_mesh) {
+					uint32_t best_a = 0u;
+					uint32_t best_b = 1u;
+					real_t best_cost = INFINITY;
+					for (uint32_t a = 0; a < clusters.size(); ++a) {
+						const real_t area_a = aabb_half_area(clusters[a]);
+						for (uint32_t b = a + 1u; b < clusters.size(); ++b) {
+							const AABB merged = clusters[a].merge(clusters[b]);
+							const real_t cost = aabb_half_area(merged) - area_a - aabb_half_area(clusters[b]);
+							if (cost < best_cost) {
+								best_cost = cost;
+								best_a = a;
+								best_b = b;
+							}
 						}
 					}
+					clusters[best_a] = clusters[best_a].merge(clusters[best_b]);
+					clusters.remove_at_unordered(best_b);
 				}
-				clusters[best_a] = clusters[best_a].merge(clusters[best_b]);
-				clusters.remove_at_unordered(best_b);
 			}
 			for (uint32_t ci = 0; ci < clusters.size(); ++ci) {
 				r_out.push_back({ clusters[ci], p_base_idx, p_reserved, true });

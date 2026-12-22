@@ -36,7 +36,9 @@
 // tests supply CPU operations to verify the native failure prefix without a GPU.
 // Maintenance poll/recycle must not call this blocking helper.
 struct VulkanFenceWaitResult {
-	enum Phase { QUERY, WAIT, RESET } phase = QUERY;
+	enum Phase { QUERY,
+		WAIT,
+		RESET } phase = QUERY;
 	VkResult result = VK_SUCCESS;
 };
 
@@ -45,8 +47,12 @@ VulkanFenceWaitResult vulkan_fence_wait_and_reset(Query p_query, Wait p_wait, Re
 	VkResult result = p_query();
 	if (result == VK_NOT_READY) {
 		result = p_wait();
-		if (result != VK_SUCCESS) { return { VulkanFenceWaitResult::WAIT, result }; }
+		if (result != VK_SUCCESS) {
+			return { VulkanFenceWaitResult::WAIT, result };
+		}
 	}
-	if (result != VK_SUCCESS) { return { VulkanFenceWaitResult::QUERY, result }; }
+	if (result != VK_SUCCESS) {
+		return { VulkanFenceWaitResult::QUERY, result };
+	}
 	return { VulkanFenceWaitResult::RESET, p_reset() };
 }

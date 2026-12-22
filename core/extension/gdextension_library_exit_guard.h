@@ -58,7 +58,8 @@ struct AABB;
 class RenderingDevice;
 class RendererSceneRenderRD;
 class RenderGeometryInstance;
-template <class T> class PagedArray;
+template <class T>
+class PagedArray;
 class NativeDisposalWitness;
 class RenderingServerDefault;
 class TestProductionResourceUseAccess;
@@ -721,7 +722,9 @@ private:
 #endif
 	void production_control_dispatch(uint64_t, uint64_t, uint64_t, uint64_t);
 	void production_persistent_sets_close_drain_rt(uint64_t, uint64_t);
-	enum class ProductionObservation : uint8_t { FRAME, POLL, COMPUTE_PUMP };
+	enum class ProductionObservation : uint8_t { FRAME,
+		POLL,
+		COMPUTE_PUMP };
 	void production_observe_completed_frames_rt(RenderingDevice &, ProductionObservation p_observation = ProductionObservation::FRAME);
 	static constexpr uint32_t RECORD_CAPACITY = MAX_LIVE_GENERATIONS;
 	static constexpr uint32_t VIEW_CAPACITY = 8192;
@@ -1465,9 +1468,9 @@ public:
 	GDExtensionDeviceSessionResultV1 qualification_record_prepared_v3(GDExtensionQualificationBridgeRefV1, GDExtensionQualificationTicketRefV1, const GDExtensionQualificationRecordV3 *, GDExtensionQualificationReportV2 *);
 	GDExtensionDeviceSessionResultV1 qualification_observe_v2(GDExtensionQualificationBridgeRefV1, GDExtensionQualificationTicketRefV1, const GDExtensionQualificationBudgetV1 *, GDExtensionQualificationReportV2 *);
 	void qualification_report_v2(const QualificationTicket *, GDExtensionQualificationReportV2 &) const;
- GDExtensionDeviceSessionResultV1 qualification_record_method_v1(GDExtensionQualificationBridgeRefV1, GDExtensionQualificationTicketRefV1, const GDExtensionQualificationMethodRecordV1 *, GDExtensionQualificationMethodReportV1 *);
- GDExtensionDeviceSessionResultV1 qualification_observe_method_v1(GDExtensionQualificationBridgeRefV1, GDExtensionQualificationTicketRefV1, const GDExtensionQualificationBudgetV1 *, GDExtensionQualificationMethodReportV1 *);
- void qualification_report_method(const QualificationTicket *, GDExtensionQualificationMethodReportV1 &) const;
+	GDExtensionDeviceSessionResultV1 qualification_record_method_v1(GDExtensionQualificationBridgeRefV1, GDExtensionQualificationTicketRefV1, const GDExtensionQualificationMethodRecordV1 *, GDExtensionQualificationMethodReportV1 *);
+	GDExtensionDeviceSessionResultV1 qualification_observe_method_v1(GDExtensionQualificationBridgeRefV1, GDExtensionQualificationTicketRefV1, const GDExtensionQualificationBudgetV1 *, GDExtensionQualificationMethodReportV1 *);
+	void qualification_report_method(const QualificationTicket *, GDExtensionQualificationMethodReportV1 &) const;
 	GDExtensionDeviceSessionResultV1 qualification_record_prepared(GDExtensionQualificationBridgeRefV1, GDExtensionQualificationTicketRefV1, const GDExtensionQualificationRecordV1 *, GDExtensionQualificationReportV1 *);
 	GDExtensionDeviceSessionResultV1 qualification_cancel(GDExtensionQualificationBridgeRefV1, GDExtensionQualificationTicketRefV1);
 	GDExtensionDeviceSessionResultV1 qualification_rt_configure(GDExtensionQualificationBridgeRefV1, const GDExtensionQualificationRtConfigV1 *);

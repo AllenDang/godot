@@ -45,7 +45,6 @@
 #include "core/object/script_language.h"
 #include "core/os/keyboard.h"
 #include "core/os/os.h"
-#include "servers/rendering/rendering_server.h"
 #include "core/string/string_builder.h"
 #include "core/version.h"
 #include "editor/doc/doc_data_compressed.gen.h"
@@ -63,6 +62,7 @@
 #include "editor/themes/editor_scale.h"
 #include "scene/gui/line_edit.h"
 #include "servers/display/display_server.h"
+#include "servers/rendering/rendering_server.h"
 
 #include "modules/modules_enabled.gen.h" // For gdscript, mono.
 

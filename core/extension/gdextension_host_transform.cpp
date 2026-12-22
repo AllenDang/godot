@@ -1,6 +1,32 @@
 /**************************************************************************/
 /*  gdextension_host_transform.cpp                                        */
 /**************************************************************************/
+/*                         This file is part of:                          */
+/*                             GODOT ENGINE                               */
+/*                        https://godotengine.org                         */
+/**************************************************************************/
+/* Copyright (c) 2014-present Godot Engine contributors (see AUTHORS.md). */
+/* Copyright (c) 2007-2014 Juan Linietsky, Ariel Manzur.                  */
+/*                                                                        */
+/* Permission is hereby granted, free of charge, to any person obtaining  */
+/* a copy of this software and associated documentation files (the        */
+/* "Software"), to deal in the Software without restriction, including    */
+/* without limitation the rights to use, copy, modify, merge, publish,    */
+/* distribute, sublicense, and/or sell copies of the Software, and to     */
+/* permit persons to whom the Software is furnished to do so, subject to  */
+/* the following conditions:                                              */
+/*                                                                        */
+/* The above copyright notice and this permission notice shall be         */
+/* included in all copies or substantial portions of the Software.        */
+/*                                                                        */
+/* THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND,        */
+/* EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF     */
+/* MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. */
+/* IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY   */
+/* CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT,   */
+/* TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE      */
+/* SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.                 */
+/**************************************************************************/
 
 #include "core/extension/gdextension_production_request.h"
 #include "core/math/affine_f32.h"
@@ -123,25 +149,47 @@ GDExtensionDeviceSessionResultV1 Registry::production_prepare_host_transform(GDE
 GDExtensionDeviceSessionResultV1 Registry::production_prepare_output_scene(GDExtensionProductionRequestRefV1 ref, uint64_t ordinal, const GDExtensionProductionOutputSceneInputV1 *input) {
 	auto status = [](Error e) -> GDExtensionDeviceSessionResultV1 { return { int32_t(e), e == OK ? 0u : 16u, 0, 0 }; };
 	if (!input || uintptr_t(input) % alignof(GDExtensionProductionOutputSceneInputV1) || !production_dto_valid(*input) ||
-			!input->instance || !input->particles || !input->generation || !input->scenario) { return status(ERR_INVALID_PARAMETER); }
+			!input->instance || !input->particles || !input->generation || !input->scenario) {
+		return status(ERR_INVALID_PARAMETER);
+	}
 	GDExtensionProductionHostTransformV1 host{};
 	Error error = production_host_transform(input->host, host);
-	if (error != OK) { return status(error); }
+	if (error != OK) {
+		return status(error);
+	}
 	Lock lock(*this);
 	ProductionRequest *request = nullptr;
 	RenderingDevice *device = nullptr;
 	error = production_request_locked(ref, true, request, device);
-	if (error != OK) { return status(error); }
+	if (error != OK) {
+		return status(error);
+	}
 	const auto *entry = RegistrationContext::current;
-	if (is_production_metadata_entry() || !entry || !entry->admitted || !entry->reference || entry->reference->registry != this || entry->reference->slot != request->attachment->library) { return status(ERR_UNAUTHORIZED); }
-	if (request->contract_version != 2 || ordinal >= request->action_count || request->source_device_lost) { return status(ERR_INVALID_DATA); }
-	if (request->cancelled || request->release_started || request->frozen || request->append_effect_entered || request->effects_pending || request->continuation_inflight || request->control.state != ProductionControlState::OWNER_CONSUMED) { return status(ERR_BUSY); }
+	if (is_production_metadata_entry() || !entry || !entry->admitted || !entry->reference || entry->reference->registry != this || entry->reference->slot != request->attachment->library) {
+		return status(ERR_UNAUTHORIZED);
+	}
+	if (request->contract_version != 2 || ordinal >= request->action_count || request->source_device_lost) {
+		return status(ERR_INVALID_DATA);
+	}
+	if (request->cancelled || request->release_started || request->frozen || request->append_effect_entered || request->effects_pending || request->continuation_inflight || request->control.state != ProductionControlState::OWNER_CONSUMED) {
+		return status(ERR_BUSY);
+	}
 	auto &action = request->actions[ordinal];
-	if (action.request != request || action.declaration.action_ordinal != ordinal || action.declaration.action_kind != GDEXTENSION_PRODUCTION_NATIVE_OUTPUT_V1) { return status(ERR_INVALID_DATA); }
-	if (!action.preinput_host_prepared || action.preinput_host_returned) { return status(ERR_UNCONFIGURED); }
-	if (memcmp(&action.preinput_host_transform, &host, sizeof(host))) { return status(ERR_INVALID_DATA); }
-	if (action.output_scene_prepared) { return status(memcmp(&action.output_scene, input, sizeof(*input)) ? ERR_INVALID_DATA : OK); }
-	if (action.prepared || action.output_state != ProductionActionCell::OutputState::UNBOUND) { return status(ERR_BUSY); }
+	if (action.request != request || action.declaration.action_ordinal != ordinal || action.declaration.action_kind != GDEXTENSION_PRODUCTION_NATIVE_OUTPUT_V1) {
+		return status(ERR_INVALID_DATA);
+	}
+	if (!action.preinput_host_prepared || action.preinput_host_returned) {
+		return status(ERR_UNCONFIGURED);
+	}
+	if (memcmp(&action.preinput_host_transform, &host, sizeof(host))) {
+		return status(ERR_INVALID_DATA);
+	}
+	if (action.output_scene_prepared) {
+		return status(memcmp(&action.output_scene, input, sizeof(*input)) ? ERR_INVALID_DATA : OK);
+	}
+	if (action.prepared || action.output_state != ProductionActionCell::OutputState::UNBOUND) {
+		return status(ERR_BUSY);
+	}
 	// Same trust boundary as prepare_host_transform: original E09 checks and
 	// retains the semantic source. Core binds only physical values here, and
 	// checks the actual committed instance later in the original RT operation.
