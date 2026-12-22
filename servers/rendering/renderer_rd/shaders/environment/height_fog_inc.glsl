@@ -159,8 +159,12 @@ vec4 height_fog_integrate_from_tau(const HeightFogData fog, const vec3 ray, cons
 	}
 	if (directional_opacity > 0.0) {
 		vec3 directional = vec3(0.0);
-		if (has_dir0) directional += fog.color0.rgb * fog_dual_hg(dot(ray, fog.direction0.xyz), fog.options.w);
-		if (has_dir1) directional += fog.color1.rgb * fog_dual_hg(dot(ray, fog.direction1.xyz), fog.options.w);
+		if (has_dir0) {
+			directional += fog.color0.rgb * fog_dual_hg(dot(ray, fog.direction0.xyz), fog.options.w);
+		}
+		if (has_dir1) {
+			directional += fog.color1.rgb * fog_dual_hg(dot(ray, fog.direction1.xyz), fog.options.w);
+		}
 		scattering += directional * directional_opacity;
 	}
 	return vec4(scattering, transmittance);

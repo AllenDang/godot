@@ -28,17 +28,16 @@
 /* SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.                 */
 /**************************************************************************/
 
-#include "render_ange_unified.h"
-#include "water_absorption_lut.h"
-#include "servers/rendering/renderer_rd/environment/hemioct_cloud_cache.h"
-#include "servers/rendering/renderer_rd/environment/physical_sky_view.h"
-
 #include "core/config/project_settings.h"
 #include "core/object/callable_mp.h"
 #include "core/os/os.h"
+#include "servers/rendering/renderer_rd/ange_unified/render_ange_unified.h"
+#include "servers/rendering/renderer_rd/ange_unified/water_absorption_lut.h"
 #include "servers/rendering/renderer_rd/effects/exposure_histogram.h"
 #include "servers/rendering/renderer_rd/effects/postfx_tier.h"
 #include "servers/rendering/renderer_rd/effects/separate_translucency.h"
+#include "servers/rendering/renderer_rd/environment/hemioct_cloud_cache.h"
+#include "servers/rendering/renderer_rd/environment/physical_sky_view.h"
 #include "servers/rendering/renderer_rd/forward_mobile/flora_tile_vis.h"
 #include "servers/rendering/renderer_rd/framebuffer_cache_rd.h"
 #include "servers/rendering/renderer_rd/storage_rd/light_storage.h"
@@ -52,13 +51,12 @@
 #include "servers/rendering/storage/ltc_lut.gen.h"
 #include "servers/rendering/storage/utilities.h"
 
-#include <algorithm>
-
 #include "modules/modules_enabled.gen.h" // IWYU pragma: keep
+
+#include <algorithm>
 #ifdef MODULE_TEXTURE_STREAMING_ENABLED
 #include "modules/texture_streaming/texture_streaming.h"
 #endif
-
 
 using namespace RendererSceneRenderImplementation;
 
@@ -1187,7 +1185,6 @@ void RenderAngeUnified::_render_scene_shadows(RenderDataRD *p_render_data, RID p
 	}
 }
 
-
 /* Shadow & Secondary Pass Helpers */
 
 void RenderAngeUnified::_render_shadow_pass(RID p_light, RID p_shadow_atlas, int p_pass, const PagedArray<RenderGeometryInstance *> &p_instances, float p_lod_distance_multiplier, float p_screen_mesh_lod_threshold, bool p_open_pass, bool p_close_pass, bool p_clear_region, RenderingServerTypes::RenderInfo *p_render_info, const Transform3D &p_main_cam_transform) {
@@ -1371,7 +1368,9 @@ void RenderAngeUnified::_render_shadow_append(RID p_framebuffer, const PagedArra
 	RenderDataRD render_data;
 	render_data.scene_data = &scene_data;
 	render_data.instances = &p_instances;
-	if (p_override_mode == PASS_MODE_RSM) render_data.environment = rsm_cloud_environment;
+	if (p_override_mode == PASS_MODE_RSM) {
+		render_data.environment = rsm_cloud_environment;
+	}
 	render_data.render_info = p_render_info;
 
 	Size2i screen_size = RD::get_singleton()->framebuffer_get_size(p_framebuffer);
@@ -1440,8 +1439,9 @@ void RenderAngeUnified::_render_shadow_process() {
 		const uint32_t pass_offset = pass_count - 1u - i;
 		const bool is_voxel = (sp.pass_mode == PASS_MODE_VOXEL);
 		RenderPassUsetKey key = base_key;
-		if (sp.pass_mode == PASS_MODE_RSM && rsm_cloud_environment.is_valid())
+		if (sp.pass_mode == PASS_MODE_RSM && rsm_cloud_environment.is_valid()) {
 			key.cloud_plate = RenderSceneDataRD::cloud_plate_resources(rsm_cloud_environment);
+		}
 		key.scene_ubo = scene_state.uniform_buffers._get(uint32_t(0u - pass_offset));
 		if (is_voxel) {
 			if (voxel_shader.is_null()) {
@@ -1809,4 +1809,3 @@ bool RenderAngeUnified::_render_shadow_end(Ref<RenderSceneBuffersRD> p_rb, bool 
 	}
 	return directional_reused;
 }
-

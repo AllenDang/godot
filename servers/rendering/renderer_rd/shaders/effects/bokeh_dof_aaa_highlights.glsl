@@ -9,7 +9,8 @@ layout(set = 0, binding = 0) uniform sampler2D source;
 // Packed pairs of vec4 per emitter (pos_rad_norm, radiance_pad), matching bokeh_dof_aaa_emit.glsl.
 layout(set = 0, binding = 1, std430) readonly buffer EmitterList {
 	vec4 emitters[];
-} emitter_list;
+}
+emitter_list;
 layout(location = 0) flat out vec4 emitter; // xy = center, z = abs_radius, w = normalization
 layout(location = 1) flat out vec3 radiance;
 

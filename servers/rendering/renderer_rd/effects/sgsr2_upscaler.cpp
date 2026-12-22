@@ -1,3 +1,33 @@
+/**************************************************************************/
+/*  sgsr2_upscaler.cpp                                                    */
+/**************************************************************************/
+/*                         This file is part of:                          */
+/*                             GODOT ENGINE                               */
+/*                        https://godotengine.org                         */
+/**************************************************************************/
+/* Copyright (c) 2014-present Godot Engine contributors (see AUTHORS.md). */
+/* Copyright (c) 2007-2014 Juan Linietsky, Ariel Manzur.                  */
+/*                                                                        */
+/* Permission is hereby granted, free of charge, to any person obtaining  */
+/* a copy of this software and associated documentation files (the        */
+/* "Software"), to deal in the Software without restriction, including    */
+/* without limitation the rights to use, copy, modify, merge, publish,    */
+/* distribute, sublicense, and/or sell copies of the Software, and to     */
+/* permit persons to whom the Software is furnished to do so, subject to  */
+/* the following conditions:                                              */
+/*                                                                        */
+/* The above copyright notice and this permission notice shall be         */
+/* included in all copies or substantial portions of the Software.        */
+/*                                                                        */
+/* THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND,        */
+/* EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF     */
+/* MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. */
+/* IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY   */
+/* CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT,   */
+/* TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE      */
+/* SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.                 */
+/**************************************************************************/
+
 #include "sgsr2_upscaler.h"
 
 #include "servers/rendering/renderer_rd/storage_rd/material_storage.h"
@@ -71,14 +101,11 @@ StringName SGSR2TemporalUpscaler::resolve(RenderSceneBuffersRD &rb, const Frame 
 	RID activation = slice(SNAME("activation"));
 	const Size2i eff = rb.get_effective_internal_size();
 	RD::get_singleton()->draw_command_begin_label("SGSR2 Temporal");
-	dispatch(CONVERT, sets->get_cache(kernels[CONVERT], 0, params, sample(1, f.color), sample(2, f.depth),
-							  sample(3, f.velocity), sample(4, f.reactive), image(6, current), image(7, ycocg)),
+	dispatch(CONVERT, sets->get_cache(kernels[CONVERT], 0, params, sample(1, f.color), sample(2, f.depth), sample(3, f.velocity), sample(4, f.reactive), image(6, current), image(7, ycocg)),
 			eff);
-	dispatch(ACTIVATE, sets->get_cache(kernels[ACTIVATE], 0, params, sample(1, current), sample(2, ycocg),
-							   sample(3, slice(motion[write_index ^ 1])), image(4, activation)),
+	dispatch(ACTIVATE, sets->get_cache(kernels[ACTIVATE], 0, params, sample(1, current), sample(2, ycocg), sample(3, slice(motion[write_index ^ 1])), image(4, activation)),
 			eff);
-	dispatch(UPSCALE, sets->get_cache(kernels[UPSCALE], 0, params, sample(1, ycocg), sample(2, activation),
-							  image(3, slice(history[write_index])), sample(4, current), sample(7, slice(history[write_index ^ 1]), true), sample(8, f.previous_exposure)),
+	dispatch(UPSCALE, sets->get_cache(kernels[UPSCALE], 0, params, sample(1, ycocg), sample(2, activation), image(3, slice(history[write_index])), sample(4, current), sample(7, slice(history[write_index ^ 1]), true), sample(8, f.previous_exposure)),
 			rb.get_target_size());
 	RD::get_singleton()->draw_command_end_label();
 	return history[write_index];

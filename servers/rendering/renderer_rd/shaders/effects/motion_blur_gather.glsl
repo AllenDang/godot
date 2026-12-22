@@ -27,7 +27,8 @@ layout(push_constant, std430) uniform Gather {
 	uint internal_size, color_size, flat_size;
 	uint sep_begin, sep_end;
 	vec2 flat_scale;
-} params;
+}
+params;
 layout(set = 0, binding = 0) uniform sampler2D color;
 #ifndef RESOLVE_ONLY
 layout(set = 0, binding = 1) uniform sampler2D velocity_flat;
@@ -293,10 +294,20 @@ void main() {
 			half w1b = weight_fast_h(v.z, inv_vw, cyl_x_lo, inv_cyl_x, y1b, d_b, inv_extent);
 
 			if (can_mirror) {
-				if (y0a.x < z_lo && y0a.y < 0.5) { c0a = c1a; w0a = max(w0a, w1a * half(0.5)); }
-				else if (y1a.x < z_lo && y1a.y < 0.5) { c1a = c0a; w1a = max(w1a, w0a * half(0.5)); }
-				if (y0b.x < z_lo && y0b.y < 0.5) { c0b = c1b; w0b = max(w0b, w1b * half(0.5)); }
-				else if (y1b.x < z_lo && y1b.y < 0.5) { c1b = c0b; w1b = max(w1b, w0b * half(0.5)); }
+				if (y0a.x < z_lo && y0a.y < 0.5) {
+					c0a = c1a;
+					w0a = max(w0a, w1a * half(0.5));
+				} else if (y1a.x < z_lo && y1a.y < 0.5) {
+					c1a = c0a;
+					w1a = max(w1a, w0a * half(0.5));
+				}
+				if (y0b.x < z_lo && y0b.y < 0.5) {
+					c0b = c1b;
+					w0b = max(w0b, w1b * half(0.5));
+				} else if (y1b.x < z_lo && y1b.y < 0.5) {
+					c1b = c0b;
+					w1b = max(w1b, w0b * half(0.5));
+				}
 			}
 			sum += (c0a * w0a + c1a * w1a) + (c0b * w0b + c1b * w1b);
 			total += (w0a + w1a) + (w0b + w1b);
@@ -317,8 +328,13 @@ void main() {
 			half w0 = weight_fast_h(v.z, inv_vw, cyl_x_lo, inv_cyl_x, y0, dh9, inv_extent);
 			half w1 = weight_fast_h(v.z, inv_vw, cyl_x_lo, inv_cyl_x, y1, dh9, inv_extent);
 			if (can_mirror) {
-				if (y0.x < z_lo && y0.y < 0.5) { c0 = c1; w0 = max(w0, w1 * half(0.5)); }
-				else if (y1.x < z_lo && y1.y < 0.5) { c1 = c0; w1 = max(w1, w0 * half(0.5)); }
+				if (y0.x < z_lo && y0.y < 0.5) {
+					c0 = c1;
+					w0 = max(w0, w1 * half(0.5));
+				} else if (y1.x < z_lo && y1.y < 0.5) {
+					c1 = c0;
+					w1 = max(w1, w0 * half(0.5));
+				}
 			}
 			sum += c0 * w0 + c1 * w1;
 			total += w0 + w1;
@@ -345,8 +361,13 @@ void main() {
 			hvec3 c0 = finite_hdr_h(hvec4(textureLod(color, uv0, 0.0))).rgb;
 			hvec3 c1 = finite_hdr_h(hvec4(textureLod(color, uv1, 0.0))).rgb;
 			if (can_mirror) {
-				if (y0.x < z_lo && y0.y < 0.5) { c0 = c1; w0 = max(w0, w1 * half(0.5)); }
-				else if (y1.x < z_lo && y1.y < 0.5) { c1 = c0; w1 = max(w1, w0 * half(0.5)); }
+				if (y0.x < z_lo && y0.y < 0.5) {
+					c0 = c1;
+					w0 = max(w0, w1 * half(0.5));
+				} else if (y1.x < z_lo && y1.y < 0.5) {
+					c1 = c0;
+					w1 = max(w1, w0 * half(0.5));
+				}
 			}
 			sum += c0 * w0 + c1 * w1;
 			total += w0 + w1;

@@ -34,9 +34,19 @@
 #include "servers/rendering/rendering_server_enums.h"
 
 struct ViewportPostFX {
-	enum Profile { MOBILE, AAA };
-	enum Upscaler { AUTO, TSR, METALFX, SGSR2, FSR2, ASR };
-	enum Tier { TIER_AUTO = 0, TIER_ULTRA = 1, TIER_HIGH = 2, TIER_MEDIUM = 3, TIER_LOW = 4 };
+	enum Profile { MOBILE,
+		AAA };
+	enum Upscaler { AUTO,
+		TSR,
+		METALFX,
+		SGSR2,
+		FSR2,
+		ASR };
+	enum Tier { TIER_AUTO = 0,
+		TIER_ULTRA = 1,
+		TIER_HIGH = 2,
+		TIER_MEDIUM = 3,
+		TIER_LOW = 4 };
 	Profile profile = MOBILE;
 	Upscaler upscaler = AUTO;
 	Tier tier = TIER_AUTO;

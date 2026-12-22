@@ -10,13 +10,15 @@ layout(set = 0, binding = 1, std430) buffer IndirectCmds {
 	uint cmd_planar[4];
 	uint visible;
 	uint pad[3];
-} cmds;
+}
+cmds;
 
 layout(push_constant, std430) uniform Occlusion {
 	ivec4 rect;
 	uvec4 counts;
 	vec4 depth_params;
-} pc;
+}
+pc;
 
 shared uint s_vis;
 shared uint s_skip;

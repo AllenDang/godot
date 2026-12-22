@@ -6849,7 +6849,9 @@ bool RenderingDeviceDriverVulkan::_acceleration_structure_create(VkAccelerationS
 #if VULKAN_RAYTRACING_ENABLED
 	RDD::BufferID buffer = buffer_create(p_size_info.accelerationStructureSize, RDD::BUFFER_USAGE_ACCELERATION_STRUCTURE_STORAGE_BIT | RDD::BUFFER_USAGE_STORAGE_BIT | RDD::BUFFER_USAGE_DEVICE_ADDRESS_BIT, RDD::MEMORY_ALLOCATION_TYPE_GPU, UINT64_MAX);
 	r_accel_info->buffer = buffer;
-	if (!buffer) return false;
+	if (!buffer) {
+		return false;
+	}
 
 	// Scratch address must be a multiple of minAccelerationStructureScratchOffsetAlignment.
 	r_accel_info->scratch_alignment = acceleration_structure_capabilities.min_acceleration_structure_scratch_offset_alignment;

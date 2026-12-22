@@ -32,8 +32,8 @@
 
 #include "core/os/os.h"
 #include "core/templates/sort_array.h"
-#include "servers/rendering/renderer_scene_render.h"
 #include "servers/rendering/renderer_rd/environment/fog.h"
+#include "servers/rendering/renderer_scene_render.h"
 #include "servers/rendering/rendering_device.h"
 
 #include <cfloat>
@@ -52,7 +52,7 @@ namespace {
 
 // Mara & McGuire, JCGT 2013. In the (axis, positive depth) section, each
 // extremum is either a tangent point or an end of the near-plane chord.
-// Use doubles for the nearly cancelling products when a tangent grazes the eye.
+// Use doubles for the nearly canceling products when a tangent grazes the eye.
 static void project_clipped_sphere_axis(float p_c, float p_vz, float p_r, float p_z_near, float p_proj_scale, float &r_ndc_min, float &r_ndc_max) {
 	const double c = p_c;
 	const double z = p_vz;
@@ -268,8 +268,10 @@ void ZBinLightGrid::free() {
 }
 
 bool ZBinLightGrid::FogEntry::operator<(const FogEntry &p_other) const {
-	if (min_z != p_other.min_z) return min_z < p_other.min_z;
-	// Canonical tie-break for coincident, differently coloured media.
+	if (min_z != p_other.min_z) {
+		return min_z < p_other.min_z;
+	}
+	// Canonical tie-break for coincident, differently colored media.
 	return memcmp(&volume, &p_other.volume, sizeof(volume)) < 0;
 }
 
@@ -281,30 +283,38 @@ void ZBinLightGrid::build_fog(const PagedArray<RID> &p_visible, const Projection
 	fog_boxes_only = true;
 	fog_has_terrain = false;
 	fog_far_z = 0.0f;
-	if (p_reallocated) fog_cols = 0;
+	if (p_reallocated) {
+		fog_cols = 0;
+	}
 	for (uint32_t i = 0; i < p_visible.size(); ++i) {
 		RendererRD::Fog::LocalFogParameters params;
 		Transform3D transform;
 		bool box;
-		if (!RendererRD::Fog::get_singleton()->get_visible_local_fog(p_visible[i], transform, box, params)) continue;
+		if (!RendererRD::Fog::get_singleton()->get_visible_local_fog(p_visible[i], transform, box, params)) {
+			continue;
+		}
 
-		const AABB bounds = (p_view * transform).xform(AABB(Vector3(-1,-1,-1), Vector3(2,2,2)));
+		const AABB bounds = (p_view * transform).xform(AABB(Vector3(-1, -1, -1), Vector3(2, 2, 2)));
 		const float far_z = -bounds.position.z;
-		if (far_z < p_near) continue;
+		if (far_z < p_near) {
+			continue;
+		}
 		const float near_z = MAX(-bounds.get_end().z, p_near);
-		Vector2 min_pixel(p_size), max_pixel(0,0);
+		Vector2 min_pixel(p_size), max_pixel(0, 0);
 		for (int corner = 0; corner < 8; ++corner) {
 			const Vector4 clip = p_projection.xform(Vector4(
 					bounds.position.x + ((corner & 1) ? bounds.size.x : 0),
 					bounds.position.y + ((corner & 2) ? bounds.size.y : 0),
 					(corner & 4) ? -far_z : -near_z, 1));
-			const Vector2 pixel = (Vector2(clip.x, clip.y) / clip.w + Vector2(1,1)) * Vector2(p_size) * 0.5f;
+			const Vector2 pixel = (Vector2(clip.x, clip.y) / clip.w + Vector2(1, 1)) * Vector2(p_size) * 0.5f;
 			min_pixel = min_pixel.min(pixel);
 			max_pixel = max_pixel.max(pixel);
 		}
 		const Vector2i first = Vector2i((min_pixel / 16).floor()).max(Vector2i());
-		const Vector2i end = (Vector2i((max_pixel / 16).floor()) + Vector2i(1,1)).min(Vector2i(p_cols, p_rows));
-		if (first.x >= end.x || first.y >= end.y) continue;
+		const Vector2i end = (Vector2i((max_pixel / 16).floor()) + Vector2i(1, 1)).min(Vector2i(p_cols, p_rows));
+		if (first.x >= end.x || first.y >= end.y) {
+			continue;
+		}
 		FogEntry entry{};
 		entry.min_z = -bounds.get_end().z;
 		entry.max_z = far_z;
@@ -317,7 +327,9 @@ void ZBinLightGrid::build_fog(const PagedArray<RID> &p_visible, const Projection
 		entry.tiles = Rect2i(first, end - first);
 		const Transform3D inv = transform.affine_inverse();
 		for (int row = 0; row < 3; ++row) {
-			for (int col = 0; col < 3; ++col) entry.volume.inv_transform[row][col] = inv.basis[row][col];
+			for (int col = 0; col < 3; ++col) {
+				entry.volume.inv_transform[row][col] = inv.basis[row][col];
+			}
 			entry.volume.inv_transform[row][3] = inv.origin[row];
 		}
 		auto &v = entry.volume;
@@ -344,7 +356,9 @@ void ZBinLightGrid::build_fog(const PagedArray<RID> &p_visible, const Projection
 	}
 
 	fog_entries.sort();
-	if (fog_entries.size() > ANGE_MAX_LOCAL_FOG) fog_entries.resize(ANGE_MAX_LOCAL_FOG);
+	if (fog_entries.size() > ANGE_MAX_LOCAL_FOG) {
+		fog_entries.resize(ANGE_MAX_LOCAL_FOG);
+	}
 	LocalFogVolumeGPU gpu[ANGE_MAX_LOCAL_FOG];
 	const bool layout_changed = fog_cols != p_cols || fog_rows != p_rows;
 	bool changed = layout_changed || last_fog_tiles.size() != fog_entries.size();
@@ -356,12 +370,14 @@ void ZBinLightGrid::build_fog(const PagedArray<RID> &p_visible, const Projection
 		changed = changed || last_fog_tiles[i] != fog_entries[i].tiles;
 	}
 	RD *rd = RD::get_singleton();
-	rd->buffer_update(fog_ubo, 0, fog_entries.size()*sizeof(*gpu), gpu);
-	const uint32_t prefix_offset = (ZBIN_HEADER_UINTS + 4*p_cols*p_rows)*sizeof(uint32_t);
+	rd->buffer_update(fog_ubo, 0, fog_entries.size() * sizeof(*gpu), gpu);
+	const uint32_t prefix_offset = (ZBIN_HEADER_UINTS + 4 * p_cols * p_rows) * sizeof(uint32_t);
 	uint32_t prefix[64], n = 0;
 	for (uint32_t slice = 0; slice < 64; ++slice) {
-		const float end_z = Math::pow(2.0f, (float(slice+1)-p_log_bias)/p_log_scale);
-		while (n < fog_entries.size() && fog_entries[n].min_z <= end_z) ++n;
+		const float end_z = Math::pow(2.0f, (float(slice + 1) - p_log_bias) / p_log_scale);
+		while (n < fog_entries.size() && fog_entries[n].min_z <= end_z) {
+			++n;
+		}
 		prefix[slice] = n;
 	}
 	if (layout_changed || memcmp(prefix, last_fog_prefix, sizeof(prefix))) {
@@ -384,11 +400,13 @@ void ZBinLightGrid::build_fog(const PagedArray<RID> &p_visible, const Projection
 			fog_pixel_rect = Rect2i(px0, py0, MAX(0, px1 - px0), MAX(0, py1 - py0));
 		}
 	}
-	if (!changed) return;
+	if (!changed) {
+		return;
+	}
 	const uint32_t stride = p_cols * 2;
 	uint32_t first_row = p_rows, end_row = 0;
 	if (layout_changed) {
-		fog_masks.resize(stride*p_rows);
+		fog_masks.resize(stride * p_rows);
 		first_row = 0;
 		end_row = p_rows;
 	} else {
@@ -403,16 +421,18 @@ void ZBinLightGrid::build_fog(const PagedArray<RID> &p_visible, const Projection
 		first_row = MIN(first_row, uint32_t(entry.tiles.position.y));
 		end_row = MAX(end_row, uint32_t(entry.tiles.get_end().y));
 	}
-	memset(fog_masks.ptr()+first_row*stride, 0, (end_row-first_row)*stride*sizeof(uint32_t));
+	memset(fog_masks.ptr() + first_row * stride, 0, (end_row - first_row) * stride * sizeof(uint32_t));
 	for (uint32_t i = 0; i < fog_entries.size(); ++i) {
 		const Rect2i &r = fog_entries[i].tiles;
 		for (int y = r.position.y; y < r.get_end().y; ++y) {
-			uint32_t *row = fog_masks.ptr() + y*stride + (i >> 5);
-			for (int x = r.position.x; x < r.get_end().x; ++x) row[x*2] |= 1u << (i & 31);
+			uint32_t *row = fog_masks.ptr() + y * stride + (i >> 5);
+			for (int x = r.position.x; x < r.get_end().x; ++x) {
+				row[x * 2] |= 1u << (i & 31);
+			}
 		}
 	}
-	rd->buffer_update(storage_buffer, prefix_offset + sizeof(prefix) + first_row*stride*4,
-			(end_row-first_row)*stride*4, fog_masks.ptr()+first_row*stride);
+	rd->buffer_update(storage_buffer, prefix_offset + sizeof(prefix) + first_row * stride * 4,
+			(end_row - first_row) * stride * 4, fog_masks.ptr() + first_row * stride);
 	fog_cols = p_cols;
 	fog_rows = p_rows;
 }

@@ -1,3 +1,33 @@
+/**************************************************************************/
+/*  water_budget_view.cpp                                                 */
+/**************************************************************************/
+/*                         This file is part of:                          */
+/*                             GODOT ENGINE                               */
+/*                        https://godotengine.org                         */
+/**************************************************************************/
+/* Copyright (c) 2014-present Godot Engine contributors (see AUTHORS.md). */
+/* Copyright (c) 2007-2014 Juan Linietsky, Ariel Manzur.                  */
+/*                                                                        */
+/* Permission is hereby granted, free of charge, to any person obtaining  */
+/* a copy of this software and associated documentation files (the        */
+/* "Software"), to deal in the Software without restriction, including    */
+/* without limitation the rights to use, copy, modify, merge, publish,    */
+/* distribute, sublicense, and/or sell copies of the Software, and to     */
+/* permit persons to whom the Software is furnished to do so, subject to  */
+/* the following conditions:                                              */
+/*                                                                        */
+/* The above copyright notice and this permission notice shall be         */
+/* included in all copies or substantial portions of the Software.        */
+/*                                                                        */
+/* THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND,        */
+/* EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF     */
+/* MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. */
+/* IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY   */
+/* CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT,   */
+/* TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE      */
+/* SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.                 */
+/**************************************************************************/
+
 #include "water_budget_view.h"
 
 #include "core/object/class_db.h"
@@ -17,7 +47,9 @@ Dictionary budget_state(RID viewport) {
 	MutexLock lock(budget_mutex);
 	Dictionary result;
 	auto view = lookup(viewport);
-	if (!view) return result;
+	if (!view) {
+		return result;
+	}
 	const auto &s = (*view)->governor;
 	result["ppr_dispatches"] = (*view)->ppr_dispatches;
 	result["rt_active"] = (*view)->tlas_instances > 0;
@@ -49,7 +81,9 @@ void freeze_budget(RID viewport, bool frozen) {
 	MutexLock lock(budget_mutex);
 	if (auto view = lookup(viewport)) {
 		(*view)->frozen = frozen;
-		if (frozen) (*view)->governor.reset_timing();
+		if (frozen) {
+			(*view)->governor.reset_timing();
+		}
 	}
 }
 
@@ -61,7 +95,9 @@ void record_sample(RID viewport, double coverage, double frame_ms, double water_
 	ERR_FAIL_COND(!std::isfinite(coverage) || coverage > 1);
 	v.injected = coverage >= 0;
 	if (v.injected) {
-		if (!v.frozen) v.governor.sample(frame_ms, water_ms);
+		if (!v.frozen) {
+			v.governor.sample(frame_ms, water_ms);
+		}
 		v.governor.route(coverage * v.viewport_pixels, v.viewport_pixels, v.eligible, v.governor.screen_quality);
 	}
 }
@@ -69,8 +105,11 @@ void record_sample(RID viewport, double coverage, double frame_ms, double water_
 
 void register_water_budget_target(RID viewport, RID target) {
 	MutexLock lock(budget_mutex);
-	if (target.is_valid()) viewport_targets[viewport] = target;
-	else viewport_targets.erase(viewport);
+	if (target.is_valid()) {
+		viewport_targets[viewport] = target;
+	} else {
+		viewport_targets.erase(viewport);
+	}
 }
 
 void invalidate_water_budget_camera(RID target) {
@@ -105,7 +144,9 @@ void get_water_ray_controls(RID target, float *controls) {
 }
 void WaterBudgetView::detach() {
 	MutexLock lock(budget_mutex);
-	if (auto entry = views.getptr(target); entry && *entry == this) views.erase(target);
+	if (auto entry = views.getptr(target); entry && *entry == this) {
+		views.erase(target);
+	}
 	target = RID();
 	governor = {};
 	frozen = injected = false;
@@ -116,14 +157,18 @@ WaterBudgetGovernor WaterBudgetView::update(RID p_target, double pixels, double 
 		double frame_target, double water_target, double frame_ms, double water_ms, double upper_ms, bool completed) {
 	MutexLock lock(budget_mutex);
 	if (target != p_target) {
-		if (auto entry = views.getptr(target); entry && *entry == this) views.erase(target);
+		if (auto entry = views.getptr(target); entry && *entry == this) {
+			views.erase(target);
+		}
 		target = p_target;
 		views[target] = this;
 		marker = "Water viewport " + itos(target.get_id());
 	}
 	governor.target_frame_ms = frame_target;
 	governor.target_water_ms = water_target;
-	if (cut) governor.initialized = false;
+	if (cut) {
+		governor.initialized = false;
+	}
 	viewport_pixels = size;
 	eligible = can_split;
 	if (frozen || !eligible || quality < 1 || pixels < 256) {
@@ -132,7 +177,8 @@ WaterBudgetGovernor WaterBudgetView::update(RID p_target, double pixels, double 
 		governor.sample(frame_ms, water_ms, upper_ms);
 	}
 	governor.route(pixels, size, eligible, quality);
-	const float target_strength = governor.budget_level >= 2 ? 0.0f : governor.budget_level == 1 ? 0.5f : 1.0f;
+	const float target_strength = governor.budget_level >= 2 ? 0.0f : governor.budget_level == 1 ? 0.5f
+																								 : 1.0f;
 	ray_strength += std::clamp(target_strength - ray_strength, -0.1f, 0.1f);
 	ppr_dispatches = 0;
 	tlas_instances = 0;

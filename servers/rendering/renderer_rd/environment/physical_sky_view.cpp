@@ -29,11 +29,11 @@
 /**************************************************************************/
 
 #include "physical_sky_view.h"
-#include "sky_artistic_grading.h"
 
 #include "core/os/os.h"
 #include "core/templates/hash_set.h"
 #include "servers/rendering/renderer_rd/environment/atmosphere_shader_library.h"
+#include "servers/rendering/renderer_rd/environment/sky_artistic_grading.h"
 #include "servers/rendering/renderer_rd/environment/sky_view_shader_library.h"
 #include "servers/rendering/renderer_rd/storage_rd/texture_storage.h"
 #include "servers/rendering/renderer_rd/uniform_set_cache_rd.h"
@@ -421,7 +421,9 @@ PhysicalSkyView::CloudLighting PhysicalSkyView::cloud_lighting(RID p_sky) const 
 
 Vector3 PhysicalSkyView::cloud_air_extinction(RID p_sky, float p_height_km) const {
 	const Descriptor *d = descriptors.getptr(p_sky);
-	if (!d || !d->enabled) return Vector3(.0118,.0195,.0391);
+	if (!d || !d->enabled) {
+		return Vector3(.0118, .0195, .0391);
+	}
 	const float *m = d->medium;
 	const float ray = m[3] * Math::exp(-p_height_km / MAX(m[7], .001f));
 	const float mie = Math::exp(-p_height_km / MAX(m[16], .001f));

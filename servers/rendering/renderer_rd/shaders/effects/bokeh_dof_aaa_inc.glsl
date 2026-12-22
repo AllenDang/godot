@@ -9,7 +9,8 @@ layout(push_constant, std430) uniform Params {
 	uint max_rings;
 	uint eff_full_packed, eff_half_packed, eff_tiles_packed, scatter_enabled;
 	float sector, inv_sector, cos_half, sph_k;
-} params;
+}
+params;
 
 ivec2 unpack_size(uint packed) {
 	return ivec2(packed & 0xffffu, packed >> 16u);

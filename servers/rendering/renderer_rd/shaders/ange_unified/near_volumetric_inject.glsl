@@ -154,9 +154,9 @@ shared vec3 s_world_sun_dir;
 #ifndef NO_LOCAL_LIGHTS
 struct SharedFroxelLight {
 	vec4 pos_inv_r;
-	vec4 color_att;   // rgb = color * volumetric_fog_energy, w = -0.5 * attenuation
-	vec4 dir_shadow;  // xyz = spot direction or (atlas flip, orthonormal flag), w = opacity
-	vec4 atlas_rect;  // xyzw = shadow atlas rect
+	vec4 color_att; // rgb = color * volumetric_fog_energy, w = -0.5 * attenuation
+	vec4 dir_shadow; // xyz = spot direction or (atlas flip, orthonormal flag), w = opacity
+	vec4 atlas_rect; // xyzw = shadow atlas rect
 	// Stored as vec4 columns (no mat4/fp16 in shared struct: avoids Adreno 730 QGLC colSize assertion).
 	vec4 sm0;
 	vec4 sm1; // omni w = inverse radius squared
@@ -585,7 +585,9 @@ void main() {
 		neighborhood[lane] = sample_value;
 		barrier();
 	}
-	if (any(greaterThanEqual(raw_id, dim))) return;
+	if (any(greaterThanEqual(raw_id, dim))) {
+		return;
+	}
 	if (v.settings.y < 1.0 && noisy_density > 0.0) {
 		vec4 clip = v.previous_vp * vec4(world, 1);
 		vec3 previous = mat3(v.previous_view) * world + v.previous_view[3].xyz;

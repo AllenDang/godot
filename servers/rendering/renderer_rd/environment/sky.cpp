@@ -28,23 +28,23 @@
 /* SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.                 */
 /**************************************************************************/
 
-#include "servers/rendering/renderer_rd/effects/exposure_histogram.h"
 #include "sky.h"
-#include "servers/rendering/renderer_rd/ange_unified/render_ange_unified.h"
-#include "hemioct_cloud_cache.h"
 
 #include "core/config/project_settings.h"
 #include "core/math/math_defs.h"
 #include "core/os/os.h"
+#include "servers/rendering/renderer_rd/ange_unified/render_ange_unified.h"
 #include "servers/rendering/renderer_rd/effects/copy_effects.h"
+#include "servers/rendering/renderer_rd/effects/exposure_histogram.h"
+#include "servers/rendering/renderer_rd/environment/hemioct_cloud_cache.h"
 #include "servers/rendering/renderer_rd/framebuffer_cache_rd.h"
 #include "servers/rendering/renderer_rd/renderer_compositor_rd.h"
 #include "servers/rendering/renderer_rd/renderer_scene_render_rd.h"
 #include "servers/rendering/renderer_rd/storage_rd/light_storage.h"
 #include "servers/rendering/renderer_rd/storage_rd/material_storage.h"
-#include "servers/rendering/renderer_rd/storage_rd/render_scene_data_rd.h"
 #include "servers/rendering/renderer_rd/storage_rd/render_data_rd.h"
 #include "servers/rendering/renderer_rd/storage_rd/render_scene_buffers_rd.h"
+#include "servers/rendering/renderer_rd/storage_rd/render_scene_data_rd.h"
 #include "servers/rendering/renderer_rd/storage_rd/texture_storage.h"
 #include "servers/rendering/renderer_rd/uniform_set_cache_rd.h"
 #include "servers/rendering/rendering_server_default.h"
@@ -707,8 +707,7 @@ RID SkyRD::Sky::get_textures(SkyTextureSetVersion p_version, RID p_default_shade
 	const bool volume = p_version == SKY_TEXTURE_SET_BACKGROUND && state.water_shafts.is_valid();
 	uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_TEXTURE, 6, volume ? state.water_shafts : texture_storage->texture_rd_get_default(RendererRD::TextureStorage::DEFAULT_RD_TEXTURE_2D_ARRAY_BLACK)));
 	uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_TEXTURE, 7, volume ? state.water_caustics : texture_storage->texture_rd_get_default(RendererRD::TextureStorage::DEFAULT_RD_TEXTURE_BLACK)));
-	uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_TEXTURE, 8, ExposureHistogram::shading_texture(
-			p_version == SKY_TEXTURE_SET_BACKGROUND ? p_render_buffers : Ref<RenderSceneBuffersRD>())));
+	uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_TEXTURE, 8, ExposureHistogram::shading_texture(p_version == SKY_TEXTURE_SET_BACKGROUND ? p_render_buffers : Ref<RenderSceneBuffersRD>())));
 	RenderSceneBuffersRD *near_view = p_version == SKY_TEXTURE_SET_BACKGROUND ? p_render_buffers.ptr() : nullptr;
 	sky_near_uniforms(uniforms, near_view);
 	const RID cache = HemioctCloudCache::texture(cloud_environment);
@@ -1078,14 +1077,15 @@ RID SkyRD::SkySceneState::get_fog_only_texture_uniform_set(RID p_default_shader_
 			u.append_id(texture_storage->texture_rd_get_default(RendererRD::TextureStorage::DEFAULT_RD_TEXTURE_BLACK));
 			uniforms.push_back(u);
 		}
-		for (int binding : { 9, 17, 18, 19 }) uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_TEXTURE, binding, texture_storage->texture_rd_get_default(RendererRD::TextureStorage::DEFAULT_RD_TEXTURE_BLACK)));
+		for (int binding : { 9, 17, 18, 19 }) {
+			uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_TEXTURE, binding, texture_storage->texture_rd_get_default(RendererRD::TextureStorage::DEFAULT_RD_TEXTURE_BLACK)));
+		}
 		sky_near_uniforms(uniforms, rb.ptr());
 		uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_TEXTURE, 6, water_shafts.is_valid() ? water_shafts : texture_storage->texture_rd_get_default(RendererRD::TextureStorage::DEFAULT_RD_TEXTURE_2D_ARRAY_BLACK)));
 		uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_TEXTURE, 7, water_caustics.is_valid() ? water_caustics : texture_storage->texture_rd_get_default(RendererRD::TextureStorage::DEFAULT_RD_TEXTURE_BLACK)));
 		uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_TEXTURE, 8, ExposureHistogram::shading_texture(rb)));
-		return UniformSetCacheRD::get_singleton()->get_cache_vec(p_default_shader_rd,SKY_SET_TEXTURES,uniforms);
+		return UniformSetCacheRD::get_singleton()->get_cache_vec(p_default_shader_rd, SKY_SET_TEXTURES, uniforms);
 	}
-
 }
 
 void SkyRD::set_texture_format(RD::DataFormat p_texture_format) {
@@ -1114,8 +1114,6 @@ SkyRD::~SkyRD() {
 	if (RD::get_singleton()->uniform_set_is_valid(sky_scene_state.default_fog_uniform_set)) {
 		RD::get_singleton()->free_rid(sky_scene_state.default_fog_uniform_set);
 	}
-
-
 }
 
 void SkyRD::setup_sky(const RenderDataRD *p_render_data, const Size2i p_screen_size, bool p_screen_clouds) {
@@ -1141,14 +1139,16 @@ void SkyRD::setup_sky(const RenderDataRD *p_render_data, const Size2i p_screen_s
 	if (p_screen_clouds) {
 		sky_scene_state.ubo.dynamic_clouds = 2;
 		const Vector4 drift = HemioctCloudCache::field(p_render_data->environment).drift;
-		for (int i = 0; i < 4; ++i) sky_scene_state.ubo.cirrus_drift[i] = drift[i];
+		for (int i = 0; i < 4; ++i) {
+			sky_scene_state.ubo.cirrus_drift[i] = drift[i];
+		}
 	}
 	if (sky) {
-		sky->cloud_environment=p_render_data->environment;
-		uint64_t gen=HemioctCloudCache::generation(p_render_data->environment);
-		if(sky->cloud_generation!=gen) {
-			sky->cloud_generation=gen;
-			sky->reflection.dirty=true;
+		sky->cloud_environment = p_render_data->environment;
+		uint64_t gen = HemioctCloudCache::generation(p_render_data->environment);
+		if (sky->cloud_generation != gen) {
+			sky->cloud_generation = gen;
+			sky->reflection.dirty = true;
 		}
 		// Save our screen size; our buffers will already have been cleared.
 		sky->screen_size.x = p_screen_size.x < 4 ? 4 : p_screen_size.x;
@@ -1267,7 +1267,8 @@ void SkyRD::setup_sky(const RenderDataRD *p_render_data, const Size2i p_screen_s
 	sky_scene_state.water_shafts = RID();
 	sky_scene_state.water_caustics = RID();
 	sky_scene_state.ubo.water_view = p_render_data->reflection_probe.is_null() && p_render_data->render_buffers.is_valid()
-			? get_viewport_water_medium(p_render_data->render_buffers->get_render_target()) : WaterViewMedium{};
+			? get_viewport_water_medium(p_render_data->render_buffers->get_render_target())
+			: WaterViewMedium{};
 	if (shader_data->uses_light || sun_scatter_enabled || sky_scene_state.ubo.water_view.optics.extinction[3]) {
 		const PagedArray<RID> &lights = *p_render_data->lights;
 		// Run through the list of lights in the scene and pick out the Directional Lights.

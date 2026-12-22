@@ -992,7 +992,8 @@ layout(location = 1) out vec4 water_pre_normal_rough;
 #ifdef WATER_INDIRECT
 layout(set = 1, binding = 54, std430) restrict buffer ReflectionDispatch {
 	uint x, y, z, groups_x;
-} reflection_dispatch;
+}
+reflection_dispatch;
 #endif
 #elif defined(MODE_GBUFFER)
 
@@ -1313,9 +1314,7 @@ void main() {
 		float wp_dz_dx = dFdx(wp_vz);
 		float wp_dz_dy = dFdy(wp_vz);
 		vec2 wp_qpos = vec2(wp_px & 1) - 0.5;
-		float wp_z_center = wp_vz
-				- wp_qpos.x * wp_dz_dx * sign(dFdx(gl_FragCoord.x))
-				- wp_qpos.y * wp_dz_dy * sign(dFdy(gl_FragCoord.y));
+		float wp_z_center = wp_vz - wp_qpos.x * wp_dz_dx * sign(dFdx(gl_FragCoord.x)) - wp_qpos.y * wp_dz_dy * sign(dFdy(gl_FragCoord.y));
 		float wp_quad_min_z = wp_z_center - 0.5 * (abs(wp_dz_dx) + abs(wp_dz_dy)) - 1e-3;
 		if (max(max(wp_qz.x, wp_qz.y), max(wp_qz.z, wp_qz.w)) <= wp_quad_min_z) {
 			discard;
@@ -1346,9 +1345,7 @@ void main() {
 		float wd_ddx = dFdx(gl_FragCoord.z);
 		float wd_ddy = dFdy(gl_FragCoord.z);
 		vec2 wd_qpos = vec2(wd_px & 1) - 0.5;
-		float wd_z_center = gl_FragCoord.z
-				- wd_qpos.x * wd_ddx * sign(dFdx(gl_FragCoord.x))
-				- wd_qpos.y * wd_ddy * sign(dFdy(gl_FragCoord.y));
+		float wd_z_center = gl_FragCoord.z - wd_qpos.x * wd_ddx * sign(dFdx(gl_FragCoord.x)) - wd_qpos.y * wd_ddy * sign(dFdy(gl_FragCoord.y));
 		float wd_quad_max_z = wd_z_center + 0.5 * (abs(wd_ddx) + abs(wd_ddy)) + 1e-5;
 		if (min(min(wd_qz.x, wd_qz.y), min(wd_qz.z, wd_qz.w)) > wd_quad_max_z) {
 			discard;
@@ -1386,9 +1383,7 @@ void main() {
 		float wd_ddx = dFdx(gl_FragCoord.z);
 		float wd_ddy = dFdy(gl_FragCoord.z);
 		vec2 wd_qpos = vec2(wd_px & 1) - 0.5;
-		float wd_z_center = gl_FragCoord.z
-				- wd_qpos.x * wd_ddx * sign(dFdx(gl_FragCoord.x))
-				- wd_qpos.y * wd_ddy * sign(dFdy(gl_FragCoord.y));
+		float wd_z_center = gl_FragCoord.z - wd_qpos.x * wd_ddx * sign(dFdx(gl_FragCoord.x)) - wd_qpos.y * wd_ddy * sign(dFdy(gl_FragCoord.y));
 		float wd_quad_max_z = wd_z_center + 0.5 * (abs(wd_ddx) + abs(wd_ddy)) + 1e-5;
 		if (min(min(wd_qz.x, wd_qz.y), min(wd_qz.z, wd_qz.w)) > wd_quad_max_z) {
 			discard;
@@ -1425,7 +1420,9 @@ void main() {
 	vec3 wu_ray_dir = vertex * wu_inv;
 	CameraWaterTransport path = camera_water_transport_ray(vertex, wu_ray_dir, wu_len2 * wu_inv, false);
 	float coverage = premul_alpha_highp * path.coverage;
-	if (coverage <= 0.0) discard;
+	if (coverage <= 0.0) {
+		discard;
+	}
 	vec3 interface_rgb = water_underside_ray(vertex, wu_ray_dir, normal_highp);
 	vec3 lit = camera_water_color(interface_rgb, path) / float(sc_luminance_multiplier());
 	vec3 underside = scene_rec709_to_working(camera_water_lens_with_d(lit, path.water_d), scene_data.flags);
@@ -1439,7 +1436,9 @@ void main() {
 #endif
 #elif defined(MODE_WATER_PREPASS)
 #if defined(SINGLE_LAYER_WATER) && !defined(MODE_UNSHADED)
-	if (-vertex.z >= opaque_depth || premul_alpha_highp <= 0.0) discard;
+	if (-vertex.z >= opaque_depth || premul_alpha_highp <= 0.0) {
+		discard;
+	}
 	// Encode per-draw lake-PPR eligibility in the sign of R32F water_pre_depth so
 	// water_reflect_trace / water_reflect_denoise can skip redundant SSR/RT on PPR-covered interiors.
 #ifdef WATER_INDIRECT
@@ -1697,9 +1696,8 @@ void main() {
 #ifdef NORMAL_USED
 	world_rsm_n = normalize(ange_inv_view_dir(vec3(normal)));
 #endif
-	float cloud_T = scene_data.air.cloud_shadow_params.x == 2.0 ?
-			sample_unified_cloud_transmittance(ange_inv_view_point(vertex), normalize(ange_inv_view_dir(vec3(0.0, 0.0, 1.0)))) : 1.0;
-	rsm_flux_out = vec4(clamp(vec3(albedo), vec3(0.0), vec3(1.0))*cloud_T, cloud_T);
+	float cloud_T = scene_data.air.cloud_shadow_params.x == 2.0 ? sample_unified_cloud_transmittance(ange_inv_view_point(vertex), normalize(ange_inv_view_dir(vec3(0.0, 0.0, 1.0)))) : 1.0;
+	rsm_flux_out = vec4(clamp(vec3(albedo), vec3(0.0), vec3(1.0)) * cloud_T, cloud_T);
 	rsm_normal_out = vec4(world_rsm_n * 0.5 + 0.5, 1.0);
 	return;
 #endif
@@ -1806,8 +1804,7 @@ void main() {
 		native_height_fog = native_near_fog(vertex);
 		if (scene_data.height_fog.options.z == 0.0 && !sc_disable_fog() && bool(scene_data.flags & SCENE_DATA_FLAGS_USE_FOG)) {
 			fog = fog_process(vertex);
-			native_height_fog = air_compose(native_height_fog, air_from_fog(vec4(vec3(fog.rgb) * float(fog.a) /
-					max(scene_data.emissive_exposure_normalization, 1e-8), 1.0 - float(fog.a))));
+			native_height_fog = air_compose(native_height_fog, air_from_fog(vec4(vec3(fog.rgb) * float(fog.a) / max(scene_data.emissive_exposure_normalization, 1e-8), 1.0 - float(fog.a))));
 		}
 	} else if (ange_fwd_feature(FWD_NATIVE_HEIGHT_FOG) && scene_data.height_fog.options.z > 0.0) {
 		use_native_height_fog = true;
@@ -1870,23 +1867,25 @@ void main() {
 			vec3 raw_exposed_em = exposed_em;
 #ifndef FOG_DISABLED
 			if (!bool(scene_data.flags & SCENE_DATA_FLAGS_DUAL_SOURCE_FOG) && dot(exposed_em, exposed_em) > 1e-8) {
-					vec3 fog_T = vec3(1.0);
-					if (scene_data.air.froxel_params.x == 2.0 && scene_data.height_fog.control.w > 0.0) {
-						fog_T = native_near_fog_transmittance(vertex);
-						if (scene_data.height_fog.options.z == 0.0 && !sc_disable_fog() && bool(scene_data.flags & SCENE_DATA_FLAGS_USE_FOG)) fog_T *= 1.0 - float(fog_process(vertex).a);
-					} else if (scene_data.height_fog.options.z > 0.0) {
-						fog_T = vec3(native_height_fog_transmittance(vertex));
-					} else if (!sc_disable_fog() && bool(scene_data.flags & SCENE_DATA_FLAGS_USE_FOG)) {
-						fog_T = vec3(1.0 - float(fog_process(vertex).a));
+				vec3 fog_T = vec3(1.0);
+				if (scene_data.air.froxel_params.x == 2.0 && scene_data.height_fog.control.w > 0.0) {
+					fog_T = native_near_fog_transmittance(vertex);
+					if (scene_data.height_fog.options.z == 0.0 && !sc_disable_fog() && bool(scene_data.flags & SCENE_DATA_FLAGS_USE_FOG)) {
+						fog_T *= 1.0 - float(fog_process(vertex).a);
 					}
-					if (native_ap_enabled()) {
-						fog_T *= native_ap_process(vertex).transmittance;
-					}
-					float air_dbg = scene_data.aerial_perspective.z > 0.0 ? scene_data.aerial_perspective.z : scene_data.height_fog.options.y;
-					if (air_dbg > 0.5) {
-						fog_T = vec3(0.0);
-					}
-					exposed_em *= fog_T;
+				} else if (scene_data.height_fog.options.z > 0.0) {
+					fog_T = vec3(native_height_fog_transmittance(vertex));
+				} else if (!sc_disable_fog() && bool(scene_data.flags & SCENE_DATA_FLAGS_USE_FOG)) {
+					fog_T = vec3(1.0 - float(fog_process(vertex).a));
+				}
+				if (native_ap_enabled()) {
+					fog_T *= native_ap_process(vertex).transmittance;
+				}
+				float air_dbg = scene_data.aerial_perspective.z > 0.0 ? scene_data.aerial_perspective.z : scene_data.height_fog.options.y;
+				if (air_dbg > 0.5) {
+					fog_T = vec3(0.0);
+				}
+				exposed_em *= fog_T;
 			}
 #endif
 			if (ange_fwd_feature(FWD_CAMERA_WATER) && ange_unified.water_extinction.w != 0.0 && dot(raw_exposed_em, raw_exposed_em) > 1e-8) {
@@ -2211,7 +2210,7 @@ void main() {
 #endif
 	} else
 #endif
-	if (bool(scene_data.flags & SCENE_DATA_FLAGS_USE_AMBIENT_LIGHT)) {
+			if (bool(scene_data.flags & SCENE_DATA_FLAGS_USE_AMBIENT_LIGHT)) {
 		ambient_light = hvec3(scene_data.ambient_light_color_energy.rgb);
 		if (sc_scene_use_ambient_cubemap()) {
 #ifdef SINGLE_LAYER_WATER
@@ -2506,44 +2505,62 @@ void main() {
 		uint tile_base = 256u + 4u * (tile.y * tiles.x + tile.x);
 		bool tile_empty = (water_grid != 0u) && (zbin_light_count == 0u || (zbin_light_count <= 32u && zbin_grid.data[tile_base] == 0u));
 		if (!tile_empty) {
-		int slice = clamp(int(floor(log2(max(-vertex.z, 0.001)) * ange_unified.zbin_depth_params.x + ange_unified.zbin_depth_params.y)), 0, 63);
-		uvec2 slots = uvec2(128u, 0u);
-		if (water_grid != 0u && zbin_light_count != 0u) {
-			slots = uvec2(zbin_grid.data[128u + uint(slice) * 2u], min(127u, zbin_grid.data[129u + uint(slice) * 2u]));
-		}
-		uint word = slots.x >> 5u;
-		uint mask = 0u;
-		uint legacy_index = 0u;
-		while (true) {
-			uint light_index, type;
-			if (water_grid != 0u) {
-				while (mask == 0u && word <= (slots.y >> 5u)) {
-					mask = zbin_grid.data[tile_base + word];
-					if (word == (slots.x >> 5u)) mask &= ~0u << (slots.x & 31u);
-					if (word == (slots.y >> 5u)) mask &= ~0u >> (31u - (slots.y & 31u));
-					++word;
-				}
-				if (mask == 0u) break;
-				uint slot = ((word - 1u) << 5u) + uint(findLSB(mask));
-				mask &= mask - 1u;
-				uint packed = zbin_grid.data[slot];
-				type = packed >> 30u;
-				light_index = packed & 0x3fffffffu;
-				uint layers = instances.data[draw_call.instance_index].layer_mask;
-				if (omni_count != 0u && type == 0u && (omni_lights.data[light_index].mask & layers) == 0u) continue;
-				if (spot_count != 0u && type == 1u && (spot_lights.data[light_index].mask & layers) == 0u) continue;
-				if (area_count != 0u && type == 2u && (area_lights.data[light_index].mask & layers) == 0u) continue;
-			} else {
-				uint index = legacy_index++;
-				if (index >= omni_count + spot_count + area_count) break;
-				type = index < omni_count ? 0u : index < omni_count + spot_count ? 1u : 2u;
-				index -= type == 0u ? 0u : type == 1u ? omni_count : omni_count + spot_count;
-				uvec2 indices = type == 0u ? instances.data[draw_call.instance_index].omni_lights :
-						type == 1u ? instances.data[draw_call.instance_index].spot_lights : instances.data[draw_call.instance_index].area_lights;
-				light_index = (indices[index >> 2u] >> ((index & 3u) * 8u)) & 255u;
-				if (light_index == 255u) continue;
+			int slice = clamp(int(floor(log2(max(-vertex.z, 0.001)) * ange_unified.zbin_depth_params.x + ange_unified.zbin_depth_params.y)), 0, 63);
+			uvec2 slots = uvec2(128u, 0u);
+			if (water_grid != 0u && zbin_light_count != 0u) {
+				slots = uvec2(zbin_grid.data[128u + uint(slice) * 2u], min(127u, zbin_grid.data[129u + uint(slice) * 2u]));
 			}
-			if (omni_count != 0u && type == 0u) {
+			uint word = slots.x >> 5u;
+			uint mask = 0u;
+			uint legacy_index = 0u;
+			while (true) {
+				uint light_index, type;
+				if (water_grid != 0u) {
+					while (mask == 0u && word <= (slots.y >> 5u)) {
+						mask = zbin_grid.data[tile_base + word];
+						if (word == (slots.x >> 5u)) {
+							mask &= ~0u << (slots.x & 31u);
+						}
+						if (word == (slots.y >> 5u)) {
+							mask &= ~0u >> (31u - (slots.y & 31u));
+						}
+						++word;
+					}
+					if (mask == 0u) {
+						break;
+					}
+					uint slot = ((word - 1u) << 5u) + uint(findLSB(mask));
+					mask &= mask - 1u;
+					uint packed = zbin_grid.data[slot];
+					type = packed >> 30u;
+					light_index = packed & 0x3fffffffu;
+					uint layers = instances.data[draw_call.instance_index].layer_mask;
+					if (omni_count != 0u && type == 0u && (omni_lights.data[light_index].mask & layers) == 0u) {
+						continue;
+					}
+					if (spot_count != 0u && type == 1u && (spot_lights.data[light_index].mask & layers) == 0u) {
+						continue;
+					}
+					if (area_count != 0u && type == 2u && (area_lights.data[light_index].mask & layers) == 0u) {
+						continue;
+					}
+				} else {
+					uint index = legacy_index++;
+					if (index >= omni_count + spot_count + area_count) {
+						break;
+					}
+					type = index < omni_count ? 0u : index < omni_count + spot_count ? 1u
+																					 : 2u;
+					index -= type == 0u ? 0u : type == 1u ? omni_count
+														  : omni_count + spot_count;
+					uvec2 indices = type == 0u ? instances.data[draw_call.instance_index].omni_lights : type == 1u ? instances.data[draw_call.instance_index].spot_lights
+																												   : instances.data[draw_call.instance_index].area_lights;
+					light_index = (indices[index >> 2u] >> ((index & 3u) * 8u)) & 255u;
+					if (light_index == 255u) {
+						continue;
+					}
+				}
+				if (omni_count != 0u && type == 0u) {
 #else
 	uint omni_light_count = sc_omni_lights(8);
 	uvec2 omni_indices = instances.data[draw_call.instance_index].omni_lights;
@@ -2553,29 +2570,29 @@ void main() {
 			break;
 		}
 #endif
-		light_process_omni(light_index, vertex, view, normal, vertex_ddx, vertex_ddy, f0, roughness, metallic, scene_data.taa_frame_count, albedo, alpha, screen_uv, hvec3(1.0),
+					light_process_omni(light_index, vertex, view, normal, vertex_ddx, vertex_ddy, f0, roughness, metallic, scene_data.taa_frame_count, albedo, alpha, screen_uv, hvec3(1.0),
 #ifdef LIGHT_BACKLIGHT_USED
-				backlight,
+							backlight,
 #endif
 #ifdef LIGHT_TRANSMITTANCE_USED
-				transmittance_color,
-				transmittance_depth,
-				transmittance_boost,
+							transmittance_color,
+							transmittance_depth,
+							transmittance_boost,
 #endif
 #ifdef LIGHT_RIM_USED
-				rim, rim_tint,
+							rim, rim_tint,
 #endif
 #ifdef LIGHT_CLEARCOAT_USED
-				clearcoat, clearcoat_roughness, geo_normal,
+							clearcoat, clearcoat_roughness, geo_normal,
 #endif
 #ifdef LIGHT_ANISOTROPY_USED
-				binormal, tangent, anisotropy,
+							binormal, tangent, anisotropy,
 #endif
-				diffuse_light, direct_specular_light);
-	}
+							diffuse_light, direct_specular_light);
+				}
 
 #ifdef SINGLE_LAYER_WATER
-			else if (spot_count != 0u && type == 1u) {
+				else if (spot_count != 0u && type == 1u) {
 #else
 	uint spot_light_count = sc_spot_lights(8);
 	uvec2 spot_indices = instances.data[draw_call.instance_index].spot_lights;
@@ -2585,29 +2602,29 @@ void main() {
 			break;
 		}
 #endif
-		light_process_spot(light_index, vertex, view, normal, vertex_ddx, vertex_ddy, f0, roughness, metallic, scene_data.taa_frame_count, albedo, alpha, screen_uv, hvec3(1.0),
+					light_process_spot(light_index, vertex, view, normal, vertex_ddx, vertex_ddy, f0, roughness, metallic, scene_data.taa_frame_count, albedo, alpha, screen_uv, hvec3(1.0),
 #ifdef LIGHT_BACKLIGHT_USED
-				backlight,
+							backlight,
 #endif
 #ifdef LIGHT_TRANSMITTANCE_USED
-				transmittance_color,
-				transmittance_depth,
-				transmittance_boost,
+							transmittance_color,
+							transmittance_depth,
+							transmittance_boost,
 #endif
 #ifdef LIGHT_RIM_USED
-				rim, rim_tint,
+							rim, rim_tint,
 #endif
 #ifdef LIGHT_CLEARCOAT_USED
-				clearcoat, clearcoat_roughness, geo_normal,
+							clearcoat, clearcoat_roughness, geo_normal,
 #endif
 #ifdef LIGHT_ANISOTROPY_USED
-				binormal, tangent, anisotropy,
+							binormal, tangent, anisotropy,
 #endif
-				diffuse_light, direct_specular_light);
-	}
+							diffuse_light, direct_specular_light);
+				}
 
 #ifdef SINGLE_LAYER_WATER
-			else if (area_count != 0u && type == 2u) {
+				else if (area_count != 0u && type == 2u) {
 #else
 	uint area_light_count = sc_area_lights(8);
 	uvec2 area_indices = instances.data[draw_call.instance_index].area_lights;
@@ -2617,28 +2634,28 @@ void main() {
 			break;
 		}
 #endif
-		light_process_area(light_index, vertex, view, normal, vertex_ddx, vertex_ddy, f0, roughness, metallic, scene_data.taa_frame_count, albedo, alpha, screen_uv, hvec3(1.0),
+					light_process_area(light_index, vertex, view, normal, vertex_ddx, vertex_ddy, f0, roughness, metallic, scene_data.taa_frame_count, albedo, alpha, screen_uv, hvec3(1.0),
 #ifdef LIGHT_BACKLIGHT_USED
-				backlight,
+							backlight,
 #endif
 #ifdef LIGHT_TRANSMITTANCE_USED
-				transmittance_color,
-				transmittance_depth,
-				transmittance_boost,
+							transmittance_color,
+							transmittance_depth,
+							transmittance_boost,
 #endif
 #ifdef LIGHT_RIM_USED
-				rim, rim_tint,
+							rim, rim_tint,
 #endif
 #ifdef LIGHT_CLEARCOAT_USED
-				clearcoat, clearcoat_roughness, geo_normal,
+							clearcoat, clearcoat_roughness, geo_normal,
 #endif
 #ifdef LIGHT_ANISOTROPY_USED
-				binormal, tangent, anisotropy,
+							binormal, tangent, anisotropy,
 #endif
-				diffuse_light, direct_specular_light);
-	}
+							diffuse_light, direct_specular_light);
+				}
 #ifdef SINGLE_LAYER_WATER
-		}
+			}
 		}
 	}
 #endif
@@ -2652,8 +2669,7 @@ void main() {
 		native_height_fog = native_near_fog(vertex);
 		if (scene_data.height_fog.options.z == 0.0 && !sc_disable_fog() && bool(scene_data.flags & SCENE_DATA_FLAGS_USE_FOG)) {
 			fog = fog_process(vertex);
-			native_height_fog = air_compose(native_height_fog, air_from_fog(vec4(vec3(fog.rgb) * float(fog.a) /
-					max(scene_data.emissive_exposure_normalization, 1e-8), 1.0 - float(fog.a))));
+			native_height_fog = air_compose(native_height_fog, air_from_fog(vec4(vec3(fog.rgb) * float(fog.a) / max(scene_data.emissive_exposure_normalization, 1e-8), 1.0 - float(fog.a))));
 		}
 	} else if (ange_fwd_feature(FWD_NATIVE_HEIGHT_FOG) && scene_data.height_fog.options.z > 0.0) {
 		use_native_height_fog = true;
@@ -2792,7 +2808,9 @@ void main() {
 #if defined(SINGLE_LAYER_WATER) && !defined(MODE_UNSHADED)
 #ifdef PREMUL_ALPHA_USED
 	// A dry edge must not occlude particles or become TAA history.
-	if (premul_alpha_highp <= 0.0) discard;
+	if (premul_alpha_highp <= 0.0) {
+		discard;
+	}
 #endif
 #ifndef MODE_WATER_SUBPASS
 	if (ange_fwd_feature(FWD_WATER_REFLECTION) && (draw_call.uv_offset_or_receiver_slot & 3u) != 0u && ange_unified.water_reflection_params.x > 0.5) {

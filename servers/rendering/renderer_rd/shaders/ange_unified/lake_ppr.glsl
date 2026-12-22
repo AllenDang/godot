@@ -15,9 +15,16 @@ layout(set = 0, binding = 2) uniform sampler2D radiance;
 layout(set = 0, binding = 3, rgba16f) uniform writeonly image2D reflection;
 #endif
 // Signed world height of a view-space point relative to the selected plane.
-layout(push_constant, std430) uniform Plane { vec4 equation; uint bound_count; } lake;
+layout(push_constant, std430) uniform Plane {
+	vec4 equation;
+	uint bound_count;
+}
+lake;
 #ifdef LIMIT_LAYERS
-layout(set = 0, binding = 5, std430) readonly buffer LayerBounds { vec4 boxes[]; } layers;
+layout(set = 0, binding = 5, std430) readonly buffer LayerBounds {
+	vec4 boxes[];
+}
+layers;
 layout(set = 0, binding = 6) uniform sampler2D opaque_depth;
 layout(set = 0, binding = 7) uniform sampler2D scene_exposure;
 bool layer_selected(vec2 uv, float expected_z) {
@@ -26,13 +33,17 @@ bool layer_selected(vec2 uv, float expected_z) {
 	float depth = texelFetch(opaque_depth, texel, 0).r;
 	vec4 h = params.inv_proj * vec4((vec2(texel) + 0.5) / vec2(size) * 2.0 - 1.0, depth, 1.0);
 	vec3 view = h.xyz / h.w;
-	if (depth <= 0.0 || abs(view.z - expected_z) > max(0.16, -expected_z * 0.035)) return false;
+	if (depth <= 0.0 || abs(view.z - expected_z) > max(0.16, -expected_z * 0.035)) {
+		return false;
+	}
 	vec3 world = (params.camera_to_world * vec4(view, 1.0)).xyz;
 	bool selected = false;
 	for (uint i = 0u; i < lake.bound_count; ++i) {
-		vec4 lo = layers.boxes[2u*i], hi = layers.boxes[2u*i+1u];
+		vec4 lo = layers.boxes[2u * i], hi = layers.boxes[2u * i + 1u];
 		if (all(greaterThanEqual(world, lo.xyz - 0.005)) && all(lessThanEqual(world, hi.xyz + 0.005))) {
-			if (lo.w == 0.0) return false;
+			if (lo.w == 0.0) {
+				return false;
+			}
 			selected = true;
 		}
 	}
@@ -56,18 +67,28 @@ bool inside(vec2 uv) {
 void main() {
 	ivec2 pixel = ivec2(gl_GlobalInvocationID.xy);
 	ivec2 extent = imageSize(winners);
-	if (any(greaterThanEqual(pixel, extent))) return;
+	if (any(greaterThanEqual(pixel, extent))) {
+		return;
+	}
 #ifndef RESOLVE
 	float z = texelFetch(depths, pixel, 0).r;
-	if (z >= 240.0 || z <= 0.0) return;
+	if (z >= 240.0 || z <= 0.0) {
+		return;
+	}
 	vec3 point = view_position((vec2(pixel) + 0.5) / vec2(extent), z);
-	if (dot(lake.equation, vec4(point, 1.0)) <= 0.01) return;
+	if (dot(lake.equation, vec4(point, 1.0)) <= 0.01) {
+		return;
+	}
 	vec3 reflected = mirror_point(point);
-	if (reflected.z >= -0.01) return;
+	if (reflected.z >= -0.01) {
+		return;
+	}
 	vec2 uv = projected(reflected);
 	// Positive depth bits preserve ordering. Bias into negative keys so a
 	// native integer clear to zero represents an empty pixel on every backend.
-	if (inside(uv)) imageAtomicMin(winners, ivec2(uv * vec2(extent)), floatBitsToInt(-reflected.z) - 2147483647);
+	if (inside(uv)) {
+		imageAtomicMin(winners, ivec2(uv * vec2(extent)), floatBitsToInt(-reflected.z) - 2147483647);
+	}
 #else
 	ivec2 source = pixel;
 	int key = imageLoad(winners, source).r;
@@ -77,9 +98,13 @@ void main() {
 		const ivec2 offsets[8] = ivec2[8](ivec2(0, -1), ivec2(0, 1), ivec2(-1, 0), ivec2(1, 0),
 				ivec2(-1, -1), ivec2(1, -1), ivec2(-1, 1), ivec2(1, 1));
 		for (int i = 0; i < 8; ++i) {
-			if ((i == 2 || i == 4) && key != 0) break;
+			if ((i == 2 || i == 4) && key != 0) {
+				break;
+			}
 			ivec2 candidate = pixel + offsets[i];
-			if (any(lessThan(candidate, ivec2(0))) || any(greaterThanEqual(candidate, extent))) continue;
+			if (any(lessThan(candidate, ivec2(0))) || any(greaterThanEqual(candidate, extent))) {
+				continue;
+			}
 			int depth_key = imageLoad(winners, candidate).r;
 			if (depth_key < key) {
 				source = candidate;

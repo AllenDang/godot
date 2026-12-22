@@ -37,8 +37,8 @@
 
 #include <cfloat>
 #ifdef RD_ENABLED
-#include "servers/rendering/renderer_rd/environment/hemioct_cloud_cache.h"
 #include "servers/rendering/renderer_rd/environment/aerial_perspective.h"
+#include "servers/rendering/renderer_rd/environment/hemioct_cloud_cache.h"
 #endif
 
 // Storage
@@ -458,7 +458,9 @@ void RendererEnvironmentStorage::environment_set_dynamic_clouds(RID p_env, int p
 	Environment *env = environment_owner.get_or_null(p_env);
 	ERR_FAIL_NULL(env);
 #ifdef RD_ENABLED
-	if (env->cloud_plate.mode == 2 && p_mode != 2) HemioctCloudCache::release(p_env);
+	if (env->cloud_plate.mode == 2 && p_mode != 2) {
+		HemioctCloudCache::release(p_env);
+	}
 #endif
 	env->cloud_plate = { p_mode, p_texture, p_shape, p_wind, p_deck, p_ground_albedo };
 }

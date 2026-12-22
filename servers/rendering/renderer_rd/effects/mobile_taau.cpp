@@ -30,24 +30,23 @@
 
 #include "mobile_taau.h"
 
-#include "asr_upscaler.h"
-#include "bokeh_dof.h"
-#include "exposure_histogram.h"
-#include "postfx_tier.h"
-#include "fsr2_upscaler.h"
-#include "metal_fx.h"
-#include "sgsr2_upscaler.h"
-#include "temporal_upscaler.h"
+#include "core/os/os.h"
+#include "servers/rendering/renderer_compositor.h"
+#include "servers/rendering/renderer_rd/effects/asr_upscaler.h"
+#include "servers/rendering/renderer_rd/effects/bokeh_dof.h"
+#include "servers/rendering/renderer_rd/effects/exposure_histogram.h"
+#include "servers/rendering/renderer_rd/effects/fsr2_upscaler.h"
+#include "servers/rendering/renderer_rd/effects/metal_fx.h"
+#include "servers/rendering/renderer_rd/effects/postfx_tier.h"
+#include "servers/rendering/renderer_rd/effects/sgsr2_upscaler.h"
+#include "servers/rendering/renderer_rd/effects/temporal_upscaler.h"
+#include "servers/rendering/renderer_rd/framebuffer_cache_rd.h"
 #include "servers/rendering/renderer_rd/pipeline_cache_rd.h"
 #include "servers/rendering/renderer_rd/shaders/effects/mobile_taau.glsl.gen.h"
 #include "servers/rendering/renderer_rd/shaders/effects/mobile_taau_tsr_compute.glsl.gen.h"
+#include "servers/rendering/renderer_rd/storage_rd/material_storage.h"
 #include "servers/rendering/renderer_rd/storage_rd/render_scene_buffers_rd.h"
 #include "servers/rendering/renderer_rd/storage_rd/render_scene_data_rd.h"
-
-#include "core/os/os.h"
-#include "servers/rendering/renderer_compositor.h"
-#include "servers/rendering/renderer_rd/framebuffer_cache_rd.h"
-#include "servers/rendering/renderer_rd/storage_rd/material_storage.h"
 #include "servers/rendering/renderer_rd/storage_rd/texture_storage.h"
 #include "servers/rendering/renderer_rd/uniform_set_cache_rd.h"
 #include "servers/rendering/rendering_server_globals.h"
@@ -104,7 +103,9 @@ public:
 		int slot = depth_source[0] == base || depth_source[0].is_null() ? 0 : 1;
 		if (depth_source[slot] != base) {
 			for (RID layer : depth_layers[slot]) {
-				if (RD::get_singleton()->texture_is_valid(layer)) RD::get_singleton()->free_rid(layer);
+				if (RD::get_singleton()->texture_is_valid(layer)) {
+					RD::get_singleton()->free_rid(layer);
+				}
 			}
 			depth_source[slot] = base;
 			depth_layers[slot].clear();
@@ -245,8 +246,12 @@ TemporalKernels::~TemporalKernels() {
 	}
 	shader.version_free(version);
 }
-MobileTAAU::MobileTAAU() { kernels = memnew(TemporalKernels); }
-MobileTAAU::~MobileTAAU() { memdelete(kernels); }
+MobileTAAU::MobileTAAU() {
+	kernels = memnew(TemporalKernels);
+}
+MobileTAAU::~MobileTAAU() {
+	memdelete(kernels);
+}
 
 RID MobileTAAU::reactive_mask(const Ref<RenderSceneBuffersRD> &rb) {
 	return attachment(rb, SNAME("reactive"), RD::DATA_FORMAT_R8G8_UNORM, rb->get_internal_size());
@@ -340,11 +345,11 @@ public:
 		const StringName &prev_motion = motion[write_index ^ 1];
 		RID motion_input = rb.has_texture(RB_SCOPE_TEMPORAL, prev_motion) ? slice(prev_motion) : TextureStorage::get_singleton()->texture_rd_get_default(TextureStorage::DEFAULT_RD_TEXTURE_2D_UINT);
 		LocalVector<RD::Uniform> uniforms = {
-				RD::Uniform(RD::UNIFORM_TYPE_UNIFORM_BUFFER, 0, f.reconstruction_uniforms),
-				sample(1, f.color), sample(2, f.depth), sample(3, f.velocity), sample(4, f.reactive, true),
-				sample(5, f.normal_roughness.is_valid() ? f.normal_roughness : f.color),
-				sample(6, motion_input), sample(7, slice(history[write_index ^ 1]), true),
-				sample(8, f.previous_exposure), sample(9, slice(depth[write_index ^ 1]))
+			RD::Uniform(RD::UNIFORM_TYPE_UNIFORM_BUFFER, 0, f.reconstruction_uniforms),
+			sample(1, f.color), sample(2, f.depth), sample(3, f.velocity), sample(4, f.reactive, true),
+			sample(5, f.normal_roughness.is_valid() ? f.normal_roughness : f.color),
+			sample(6, motion_input), sample(7, slice(history[write_index ^ 1]), true),
+			sample(8, f.previous_exposure), sample(9, slice(depth[write_index ^ 1]))
 		};
 		// Bit 6 forces PipelineCacheRD to supply all lower bools, including false values.
 		const uint32_t tsr_spec = uint32_t(rb.get_effective_internal_size() == dst) |
@@ -400,6 +405,7 @@ public:
 class FragmentTemporalAdapter final : public TemporalUpscaler {
 	TemporalKernels &k;
 	uint32_t write_index = 0;
+
 public:
 	explicit FragmentTemporalAdapter(TemporalKernels &p_k) : k(p_k) {}
 	bool configure(RenderSceneBuffersRD &rb, const Configuration &cfg) override {
@@ -442,7 +448,8 @@ public:
 		shader = k.shader.version_get_shader(k.version, TemporalKernels::UPSCALE);
 		k.draw(TemporalKernels::UPSCALE, fbs->get_cache(slice(history[write_index])),
 				sets->get_cache(shader, 0, sample(0, f.color, true), sample(1, motion), sample(2, mean), sample(3, sigma),
-						sample(4, slice(history[write_index ^ 1]), true), sample(5, f.previous_exposure), sample(6, f.reactive, true)), push, "TAAU FS Upscale");
+						sample(4, slice(history[write_index ^ 1]), true), sample(5, f.previous_exposure), sample(6, f.reactive, true)),
+				push, "TAAU FS Upscale");
 		return history[write_index];
 	}
 };
@@ -450,6 +457,7 @@ public:
 class MetalTemporalAdapter final : public TemporalUpscaler {
 	TemporalKernels &k;
 	Vector<MFXTemporalContext *> scalers;
+
 public:
 	explicit MetalTemporalAdapter(TemporalKernels &p_k) : k(p_k) {}
 	~MetalTemporalAdapter() override {
@@ -477,7 +485,9 @@ public:
 		cp.dynamic_resolution = true;
 		for (uint32_t i = 0; i < cfg.views; ++i) {
 			auto *ctx = k.metal_fx.create_context(cp);
-			if (!ctx) return false;
+			if (!ctx) {
+				return false;
+			}
 			scalers.push_back(ctx);
 		}
 		attachment(&rb, SNAME("motion"), cp.motion_format, cfg.internal_size);
@@ -773,8 +783,7 @@ void MobileTAAU::process(const Ref<RenderSceneBuffersRD> &rb, const RenderSceneD
 			RID shader = kernels->shader.version_get_shader(kernels->version, pass);
 			auto *sets = UniformSetCacheRD::get_singleton();
 			RD::Uniform params(RD::UNIFORM_TYPE_UNIFORM_BUFFER, 0, f.reconstruction_uniforms);
-			RID set = coc.is_valid() ? sets->get_cache(shader, 0, params, sample(1, history), sample(2, f.color, true), sample(3, coc, true)) :
-					sets->get_cache(shader, 0, params, sample(1, history), sample(2, f.color, true));
+			RID set = coc.is_valid() ? sets->get_cache(shader, 0, params, sample(1, history), sample(2, f.color, true), sample(3, coc, true)) : sets->get_cache(shader, 0, params, sample(1, history), sample(2, f.color, true));
 			kernels->draw(pass, fb, set, {}, "Temporal Publish RCAS");
 		}
 	}

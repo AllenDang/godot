@@ -1,3 +1,33 @@
+/**************************************************************************/
+/*  exposure_histogram.cpp                                                */
+/**************************************************************************/
+/*                         This file is part of:                          */
+/*                             GODOT ENGINE                               */
+/*                        https://godotengine.org                         */
+/**************************************************************************/
+/* Copyright (c) 2014-present Godot Engine contributors (see AUTHORS.md). */
+/* Copyright (c) 2007-2014 Juan Linietsky, Ariel Manzur.                  */
+/*                                                                        */
+/* Permission is hereby granted, free of charge, to any person obtaining  */
+/* a copy of this software and associated documentation files (the        */
+/* "Software"), to deal in the Software without restriction, including    */
+/* without limitation the rights to use, copy, modify, merge, publish,    */
+/* distribute, sublicense, and/or sell copies of the Software, and to     */
+/* permit persons to whom the Software is furnished to do so, subject to  */
+/* the following conditions:                                              */
+/*                                                                        */
+/* The above copyright notice and this permission notice shall be         */
+/* included in all copies or substantial portions of the Software.        */
+/*                                                                        */
+/* THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND,        */
+/* EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF     */
+/* MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. */
+/* IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY   */
+/* CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT,   */
+/* TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE      */
+/* SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.                 */
+/**************************************************************************/
+
 #include "exposure_histogram.h"
 
 #include "servers/rendering/renderer_rd/storage_rd/material_storage.h"
@@ -159,8 +189,9 @@ void ExposureHistogram::measure(const Ref<RenderSceneBuffersRD> &rb, RID env, RI
 	auto *storage = RendererEnvironmentStorage::get_singleton();
 	const Dictionary &state = storage->environment_get_postfx_state(env);
 	const Variant mode = state.get("metering_mode", 0);
-	const uint32_t metering_mode = mode.get_type() == Variant::STRING ?
-			(String(mode) == "spot" ? 1u : String(mode) == "matrix" ? 2u : 0u) : uint32_t(mode);
+	const uint32_t metering_mode = mode.get_type() == Variant::STRING ? (String(mode) == "spot" ? 1u : String(mode) == "matrix" ? 2u
+																																: 0u)
+																	  : uint32_t(mode);
 	float shutter_mult = 1.0f;
 	if (bool(state.get("motion_blur_shutter_exposure_link", false))) {
 		const auto mb = storage->environment_get_motion_blur_settings(env);

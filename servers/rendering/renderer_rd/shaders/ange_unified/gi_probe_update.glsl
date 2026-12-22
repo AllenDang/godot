@@ -55,7 +55,7 @@ layout(set = 0, binding = 8, std140) uniform GiUpdateParams {
 }
 params;
 
-layout(set=0,binding=10) uniform sampler2D cloud_plate;
+layout(set = 0, binding = 10) uniform sampler2D cloud_plate;
 #define CLOUD_CONTROL params.cloud_params
 #define CLOUD_ORIGIN params.cloud_origin
 #define CLOUD_SAMPLE(uv) textureLod(cloud_plate, uv, 0.0)

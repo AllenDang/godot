@@ -29,15 +29,15 @@
 /**************************************************************************/
 
 #include "aerial_perspective.h"
-#include "core/object/callable_mp.h"
-#include "servers/rendering/renderer_rd/shaders/environment/terrain_max_height.glsl.gen.h"
-#include "../ange_unified/near_volumetric_fog.h"
 
+#include "core/object/callable_mp.h"
 #include "core/os/os.h"
-#include "servers/rendering/renderer_rd/shaders/directional_cloud_shadow_inc.glsl.gen.h"
-#include "servers/rendering/renderer_rd/storage_rd/render_scene_data_rd.h"
+#include "servers/rendering/renderer_rd/ange_unified/near_volumetric_fog.h"
 #include "servers/rendering/renderer_rd/environment/atmosphere_shader_library.h"
+#include "servers/rendering/renderer_rd/shaders/directional_cloud_shadow_inc.glsl.gen.h"
+#include "servers/rendering/renderer_rd/shaders/environment/terrain_max_height.glsl.gen.h"
 #include "servers/rendering/renderer_rd/storage_rd/material_storage.h"
+#include "servers/rendering/renderer_rd/storage_rd/render_scene_data_rd.h"
 #include "servers/rendering/renderer_rd/storage_rd/texture_storage.h"
 #include "servers/rendering/renderer_rd/uniform_set_cache_rd.h"
 #include "servers/rendering/rendering_device.h"
@@ -195,8 +195,12 @@ AerialPerspective::~AerialPerspective() {
 	if (pipeline.is_valid()) {
 		rd->free_rid(pipeline);
 	}
-	if (max_version.is_valid()) max_program.version_free(max_version);
-	if (terrain_pipeline.is_valid()) rd->free_rid(terrain_pipeline);
+	if (max_version.is_valid()) {
+		max_program.version_free(max_version);
+	}
+	if (terrain_pipeline.is_valid()) {
+		rd->free_rid(terrain_pipeline);
+	}
 	if (shader.is_valid()) {
 		rd->free_rid(shader);
 	}
@@ -218,9 +222,13 @@ AerialPerspective::View::~View() {
 }
 void AerialPerspective::View::free_data() {
 	if (RD::get_singleton()) {
-		if (terrain_mips.is_valid()) RD::get_singleton()->free_rid(terrain_mips);
+		if (terrain_mips.is_valid()) {
+			RD::get_singleton()->free_rid(terrain_mips);
+		}
 		terrain_source = terrain_mips = RID();
-		if (horizon_mips.is_valid()) RD::get_singleton()->free_rid(horizon_mips);
+		if (horizon_mips.is_valid()) {
+			RD::get_singleton()->free_rid(horizon_mips);
+		}
 		horizon_source = horizon_mips = RID();
 		for (RID &texture : volumes) {
 			if (texture.is_valid()) {
@@ -454,7 +462,7 @@ bool AerialPerspective::initialize() {
 	use_terrain.constant_id = 0;
 	use_terrain.type = RD::PIPELINE_SPECIALIZATION_CONSTANT_TYPE_BOOL;
 	use_terrain.bool_value = true;
-	terrain_pipeline = rd->compute_pipeline_create(shader, {use_terrain});
+	terrain_pipeline = rd->compute_pipeline_create(shader, { use_terrain });
 	RD::SamplerState sam;
 	sam.mag_filter = RD::SAMPLER_FILTER_LINEAR;
 	sam.min_filter = RD::SAMPLER_FILTER_LINEAR;
@@ -470,7 +478,9 @@ bool AerialPerspective::initialize() {
 }
 
 void AerialPerspective::update_height_mips(RID &source, RID &mips, RID terrain) {
-	if (source == terrain) return;
+	if (source == terrain) {
+		return;
+	}
 	RD *rd = RD::get_singleton();
 	if (max_shader.is_null()) {
 		max_program.initialize(Vector<String>({ "" }));
@@ -478,7 +488,9 @@ void AerialPerspective::update_height_mips(RID &source, RID &mips, RID terrain) 
 		max_shader = max_program.version_get_shader(max_version, 0);
 		max_pipeline = rd->compute_pipeline_create(max_shader);
 	}
-	if (mips.is_valid()) rd->free_rid(mips);
+	if (mips.is_valid()) {
+		rd->free_rid(mips);
+	}
 	const auto src = rd->texture_get_format(terrain);
 	RD::TextureFormat fmt;
 	fmt.width = src.width;
@@ -542,13 +554,17 @@ bool AerialPerspective::render_view(const RenderDataRD *p_data, Ref<View> view, 
 	const bool has_terrain = near_grid || horizon.is_valid();
 	if (horizon.is_valid()) {
 		const Vector4 rect = env->accepted["horizon_rect"];
-		for (int i = 0; i < 4; ++i) data.horizon_rect[i] = rect[i];
+		for (int i = 0; i < 4; ++i) {
+			data.horizon_rect[i] = rect[i];
+		}
 		data.terrain_heights[3] = env->accepted["horizon_height"];
 	}
 	if (near_grid) {
 		const Vector4 rect = buffers->get_atmosphere_terrain_rect();
 		const Vector2 heights = buffers->get_atmosphere_height_range();
-		for (int i = 0; i < 4; ++i) data.terrain_rect[i] = rect[i];
+		for (int i = 0; i < 4; ++i) {
+			data.terrain_rect[i] = rect[i];
+		}
 		data.terrain_heights[0] = heights.x;
 		data.terrain_heights[1] = heights.y;
 	}
@@ -654,8 +670,12 @@ bool AerialPerspective::render_view(const RenderDataRD *p_data, Ref<View> view, 
 	u[4].append_id(view->uniform_buffers[ubo_slot]);
 	u[5].binding = 5;
 	u[5].uniform_type = RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE;
-	if (near_grid) update_height_mips(view->terrain_source, view->terrain_mips, terrain);
-	if (horizon.is_valid()) update_height_mips(view->horizon_source, view->horizon_mips, horizon);
+	if (near_grid) {
+		update_height_mips(view->terrain_source, view->terrain_mips, terrain);
+	}
+	if (horizon.is_valid()) {
+		update_height_mips(view->horizon_source, view->horizon_mips, horizon);
+	}
 	auto &maps = view->height_maps;
 	maps.terrain = near_grid ? view->terrain_mips : RID();
 	maps.horizon = horizon.is_valid() ? view->horizon_mips : RID();
@@ -786,27 +806,39 @@ Dictionary AerialPerspective::get_state(RID p_environment) const {
 // Read only the final 1x1 meter, asynchronously, for timing-enabled HUDs.
 void AerialPerspective::measure_exposure(RID environment, RID meter, float scale) {
 	Environment *env = environments.getptr(environment);
-	if (!env || !env->measure || meter.is_null()) return;
+	if (!env || !env->measure || meter.is_null()) {
+		return;
+	}
 	const uint64_t now = OS::get_singleton()->get_ticks_msec();
-	if (now - env->last_meter < 250) return;
+	if (now - env->last_meter < 250) {
+		return;
+	}
 	env->last_meter = now;
 	RD::get_singleton()->texture_get_data_async(meter, 0, callable_mp_static(&AerialPerspective::receive_meter).bind(environment, scale));
 }
 
 void AerialPerspective::receive_meter(PackedByteArray data, RID environment, float scale) {
-	if (!singleton || data.size() < 4) return;
+	if (!singleton || data.size() < 4) {
+		return;
+	}
 	Environment *env = singleton->environments.getptr(environment);
-	if (!env || !env->measure) return;
+	if (!env || !env->measure) {
+		return;
+	}
 	float luma;
 	memcpy(&luma, data.ptr(), sizeof(luma));
-	if (luma > 0 && scale > 0) env->adapted_ev = Math::log(scale / luma) / Math::log(2.f);
+	if (luma > 0 && scale > 0) {
+		env->adapted_ev = Math::log(scale / luma) / Math::log(2.f);
+	}
 }
 
 Dictionary AerialPerspective::get_status(RID p_environment) const {
 	Dictionary result = get_capabilities();
 	const Environment *env = environments.getptr(p_environment);
 	if (env) {
-		if (env->measure) result["adapted_ev"] = env->adapted_ev;
+		if (env->measure) {
+			result["adapted_ev"] = env->adapted_ev;
+		}
 		result["dimensions"] = Vector3i(env->width, env->width, env->width / 2);
 		result["volume_pair_bytes"] = int64_t(env->width * env->width * env->width * 8);
 	}

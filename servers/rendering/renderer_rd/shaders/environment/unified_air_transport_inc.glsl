@@ -77,7 +77,9 @@ vec2 lfv_interval(const vec3 o, const vec3 d, const float dist, const bool box) 
 #ifndef LFV_BOX_ONLY
 	float a = dot(d, d), b = dot(o, d), c = dot(o, o) - 1.0;
 	float disc = b * b - a * c;
-	if (disc <= 0.0 || a == 0.0) return vec2(0.0);
+	if (disc <= 0.0 || a == 0.0) {
+		return vec2(0.0);
+	}
 	float root = sqrt(disc);
 	float inv_a = 1.0 / a;
 	return vec2(max((-b - root) * inv_a, 0.0), min((-b + root) * inv_a, dist));
@@ -86,8 +88,7 @@ vec2 lfv_interval(const vec3 o, const vec3 d, const float dist, const bool box) 
 
 float height_fog_roughness(const float base, const float start_m, const float distance_m, const bool infinite_ray) {
 	float far_roughness = min(base, 0.05);
-	return infinite_ray ? far_roughness : mix(max(base, 0.75), far_roughness,
-			smoothstep(start_m, start_m + 600.0, distance_m));
+	return infinite_ray ? far_roughness : mix(max(base, 0.75), far_roughness, smoothstep(start_m, start_m + 600.0, distance_m));
 }
 
 float fog_hg(const float cosine, const float g) {

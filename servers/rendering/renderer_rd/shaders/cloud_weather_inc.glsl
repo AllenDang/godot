@@ -46,7 +46,7 @@ float discharge_distance(Discharge bolt, vec3 world) {
 }
 
 // The Beer integration weight already accounts for local density and distance
-// through the sample. Distances to the internal source are in world kilometres.
+// through the sample. Distances to the internal source are in world kilometers.
 vec3 storm_scatter(vec3 source, Discharge bolt, vec3 pos, float powder, float density, float h) {
 	float storm = p.rain_virga_params.y;
 	if (storm > 0.0) {

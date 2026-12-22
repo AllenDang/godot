@@ -95,7 +95,12 @@ private:
 		BokehDofRasterShaderRD raster_shader;
 		RID shader_version;
 		PipelineDeferredRD compute_pipelines[BOKEH_MAX];
-		enum RasterPass { PREFILTER, CLASSIFY, DILATE, GATHER, COMPOSITE, RASTER_PASS_COUNT };
+		enum RasterPass { PREFILTER,
+			CLASSIFY,
+			DILATE,
+			GATHER,
+			COMPOSITE,
+			RASTER_PASS_COUNT };
 		PipelineCacheRD raster_pipelines[RASTER_PASS_COUNT];
 	} bokeh;
 
@@ -115,8 +120,6 @@ public:
 		RID depth_texture;
 		RID secondary_texture;
 		RID half_texture[2];
-
-
 	};
 
 	BokehDOF(bool p_prefer_raster_effects);

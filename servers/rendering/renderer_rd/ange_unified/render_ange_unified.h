@@ -35,17 +35,17 @@
 #include "servers/rendering/renderer_rd/ange_unified/ange_directional_shadow_cache.h"
 #include "servers/rendering/renderer_rd/ange_unified/ange_gpu_driver_quirks.h"
 #include "servers/rendering/renderer_rd/ange_unified/ange_unified_types.h"
+#include "servers/rendering/renderer_rd/ange_unified/half_res_local_fog.h"
 #include "servers/rendering/renderer_rd/ange_unified/kulla_conty_lut.h"
-#include "half_res_local_fog.h"
-#include "world_volumetric_shafts.h"
 #include "servers/rendering/renderer_rd/ange_unified/near_volumetric_fog.h"
-#include "servers/rendering/renderer_rd/ange_unified/water_fft.h"
-#include "servers/rendering/renderer_rd/ange_unified/screen_volumetric_cloud.h"
 #include "servers/rendering/renderer_rd/ange_unified/realtime_hybrid_gi.h"
 #include "servers/rendering/renderer_rd/ange_unified/scene_shader_ange_unified.h"
+#include "servers/rendering/renderer_rd/ange_unified/screen_volumetric_cloud.h"
+#include "servers/rendering/renderer_rd/ange_unified/water_fft.h"
 #include "servers/rendering/renderer_rd/ange_unified/water_projected_area.h"
 #include "servers/rendering/renderer_rd/ange_unified/water_rt_reflections.h"
 #include "servers/rendering/renderer_rd/ange_unified/water_textures_lut.h"
+#include "servers/rendering/renderer_rd/ange_unified/world_volumetric_shafts.h"
 #include "servers/rendering/renderer_rd/ange_unified/world_voxel_gi.h"
 #include "servers/rendering/renderer_rd/ange_unified/zbin_light_grid.h"
 #include "servers/rendering/renderer_rd/environment/aerial_perspective.h"
@@ -485,7 +485,6 @@ private:
 	void _render_shadow_append(RID p_framebuffer, const PagedArray<RenderGeometryInstance *> &p_instances, const Projection &p_projection, const Transform3D &p_transform, float p_zfar, float p_bias, float p_normal_bias, bool p_use_dp, bool p_use_dp_flip, bool p_use_pancake, float p_lod_distance_multiplier = 0.0f, float p_screen_mesh_lod_threshold = 0.0f, const Rect2i &p_rect = Rect2i(), bool p_flip_y = false, bool p_clear_region = true, bool p_begin = true, bool p_end = true, RenderingServerTypes::RenderInfo *p_render_info = nullptr, const Transform3D &p_main_cam_transform = Transform3D(), bool p_is_directional = false, int32_t p_cascade_index = 0, PassMode p_override_mode = PASS_MODE_SHADOW, float p_split_far = 0.0f);
 	void _render_shadow_process();
 	bool _render_shadow_end(Ref<RenderSceneBuffersRD> p_rb = Ref<RenderSceneBuffersRD>(), bool p_far_leaf_cutout = true, uint32_t p_directional_count = 0, bool p_partial_directional = false, bool p_stamp_timestamps = true, bool p_stamp_dir_timestamp = true);
-
 
 	// The directional texture is shared by all views. Only retain one complete
 	// single-light layout. Other writers invalidate it before drawing.

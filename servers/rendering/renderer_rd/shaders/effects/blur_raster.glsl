@@ -56,10 +56,10 @@ layout(location = 1) out vec4 analysis_value;
 #endif
 
 #if defined(METER_MRT) || defined(METER_ONLY)
-layout(set=0,binding=1) uniform sampler2D pre_exposure;
+layout(set = 0, binding = 1) uniform sampler2D pre_exposure;
 #endif
 #ifdef PHYSICAL
-layout(location=2) out vec4 footprint_mean;
+layout(location = 2) out vec4 footprint_mean;
 #endif
 
 // IEEE-754 half-float round-to-nearest-even so GPU RTZ FP16 render-target
@@ -85,7 +85,9 @@ hvec3 area_sample(sampler2D tex, vec2 center, vec2 width) {
 		float ay = max(0.0, min(hi.y, py + 1.0) - max(lo.y, py));
 		float by = max(0.0, min(hi.y, py + 2.0) - max(lo.y, py + 1.0));
 		float wy = ay + by;
-		if (wy <= 0.0) continue;
+		if (wy <= 0.0) {
+			continue;
+		}
 		float v = (py + 0.5 + by / wy) * blur.source_pixel_size.y;
 		for (int x = 0; x < 4; x += 2) {
 			float px = first.x + float(x);
@@ -128,7 +130,9 @@ hvec3 BloomDownKernel5(sampler2D tex, vec2 uv) {
 		}
 		hvec3 corner_sum = hvec3(0.0);
 		for (int j = 0; j < 3; ++j) {
-			if (wy_arr[j] <= 0.0) continue;
+			if (wy_arr[j] <= 0.0) {
+				continue;
+			}
 			hvec3 row_sum = hvec3(0.0);
 			for (int i = 0; i < 3; ++i) {
 				if (wx_arr[i] > 0.0) {
@@ -292,11 +296,17 @@ void main() {
 				footprint += q_sum_f;
 #ifndef METER_ONLY
 				if (qy == 0) {
-					if (qx == 0) groups[0] = q_sum_f;
-					else groups[1] = q_sum_f;
+					if (qx == 0) {
+						groups[0] = q_sum_f;
+					} else {
+						groups[1] = q_sum_f;
+					}
 				} else {
-					if (qx == 0) groups[2] = q_sum_f;
-					else groups[3] = q_sum_f;
+					if (qx == 0) {
+						groups[2] = q_sum_f;
+					} else {
+						groups[3] = q_sum_f;
+					}
 				}
 #endif
 			}
@@ -572,7 +582,9 @@ void main() {
 
 #ifdef MODE_COPY
 	vec4 color = textureLod(source_color, uv_interp, 0.0);
-	if (blur.flags != 0u && color.a == 0.0) discard;
+	if (blur.flags != 0u && color.a == 0.0) {
+		discard;
+	}
 	frag_color = color;
 #endif
 }

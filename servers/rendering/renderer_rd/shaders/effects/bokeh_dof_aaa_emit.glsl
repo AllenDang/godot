@@ -27,15 +27,18 @@ layout(set = 0, binding = 2, std430) buffer IndirectArgs {
 	uint near_instance_count;
 	uint near_first_vertex;
 	uint near_first_instance;
-} indirect;
+}
+indirect;
 // Packed pairs of vec4 per emitter (pos_rad_norm, radiance_pad); flat vec4[] avoids Adreno 740 QGLC
 // VK_ERROR_UNKNOWN (-13) on writeonly runtime-sized struct-of-vec4 SSBOs with identical std430 layout.
 layout(set = 0, binding = 3, std430) writeonly buffer FarEmitterList {
 	vec4 emitters[];
-} far_list;
+}
+far_list;
 layout(set = 0, binding = 4, std430) writeonly buffer NearEmitterList {
 	vec4 emitters[];
-} near_list;
+}
+near_list;
 #endif
 layout(set = 0, binding = 5, rgba16f) uniform restrict writeonly image2D dst_tile;
 layout(set = 0, binding = 6) uniform sampler2D autofocus_tex;
@@ -52,7 +55,7 @@ float round_r16f(float v) {
 
 float signed_radius_from_depth(float reversed_z, float phys_scale, float focus) {
 	float z = params.orthogonal != 0u ? mix(params.far_z, params.near_z, reversed_z)
-			: params.near_z * params.far_z / mix(params.near_z, params.far_z, reversed_z);
+									  : params.near_z * params.far_z / mix(params.near_z, params.far_z, reversed_z);
 	if (params.physical != 0u) {
 		return phys_scale * ((z - focus) / max(z, 0.05));
 	}
@@ -117,7 +120,8 @@ layout(push_constant, std430) uniform EmitPush {
 	ivec2 eff_half;
 	uint max_emitters;
 	uint pad;
-} ep;
+}
+ep;
 
 layout(set = 0, binding = 0) uniform sampler2D source;
 layout(set = 0, binding = 1) uniform sampler2D highlights;
@@ -130,15 +134,18 @@ layout(set = 0, binding = 2, std430) buffer IndirectArgs {
 	uint near_instance_count;
 	uint near_first_vertex;
 	uint near_first_instance;
-} indirect;
+}
+indirect;
 // Packed pairs of vec4 per emitter (pos_rad_norm, radiance_pad); flat vec4[] avoids Adreno 740 QGLC
 // VK_ERROR_UNKNOWN (-13) on writeonly runtime-sized struct-of-vec4 SSBOs with identical std430 layout.
 layout(set = 0, binding = 3, std430) writeonly buffer FarEmitterList {
 	vec4 emitters[];
-} far_list;
+}
+far_list;
 layout(set = 0, binding = 4, std430) writeonly buffer NearEmitterList {
 	vec4 emitters[];
-} near_list;
+}
+near_list;
 layout(set = 0, binding = 5, rgba16f) uniform restrict writeonly image2D dst_tile;
 #endif
 

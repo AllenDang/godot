@@ -4846,7 +4846,9 @@ void TextureStorage::render_target_set_output_window(RID p_target, int p_window,
 	const bool was_linear = rt->linear_composition();
 	rt->output_window = p_window;
 	rt->display = RD::ScreenOutput();
-	if (was_linear != rt->linear_composition()) _update_render_target(rt);
+	if (was_linear != rt->linear_composition()) {
+		_update_render_target(rt);
+	}
 }
 
 void TextureStorage::render_target_update_output(RID p_target, bool p_ready) {
@@ -4944,7 +4946,9 @@ void TextureStorage::render_target_set_use_hdr(RID p_render_target, bool p_use_h
 	}
 
 	rt->use_hdr = p_use_hdr;
-	if (rt->output_window < 0) _update_render_target(rt);
+	if (rt->output_window < 0) {
+		_update_render_target(rt);
+	}
 }
 
 bool TextureStorage::render_target_is_using_hdr(RID p_render_target) const {
@@ -5077,11 +5081,11 @@ Color TextureStorage::render_target_get_canvas_clear_color(RID p_target) const {
 	switch (render_target_get_composition_space(p_target)) {
 		case RD::COLOR_SPACE_DISPLAY_P3_SRGB:
 		case RD::COLOR_SPACE_DISPLAY_P3_LINEAR:
-			return Color(0.822462f*c.r + 0.177538f*c.g, 0.033194f*c.r + 0.966806f*c.g,
-					0.017083f*c.r + 0.072397f*c.g + 0.910520f*c.b, c.a);
+			return Color(0.822462f * c.r + 0.177538f * c.g, 0.033194f * c.r + 0.966806f * c.g,
+					0.017083f * c.r + 0.072397f * c.g + 0.910520f * c.b, c.a);
 		case RD::COLOR_SPACE_REC2020_PQ:
-			return Color(0.627404f*c.r + 0.329283f*c.g + 0.043313f*c.b,
-					0.069097f*c.r + 0.919540f*c.g + 0.011363f*c.b, 0.016391f*c.r + 0.088013f*c.g + 0.895596f*c.b, c.a);
+			return Color(0.627404f * c.r + 0.329283f * c.g + 0.043313f * c.b,
+					0.069097f * c.r + 0.919540f * c.g + 0.011363f * c.b, 0.016391f * c.r + 0.088013f * c.g + 0.895596f * c.b, c.a);
 		default:
 			return c;
 	}

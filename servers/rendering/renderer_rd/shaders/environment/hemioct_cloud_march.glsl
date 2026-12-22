@@ -10,8 +10,10 @@ layout(set = 0, binding = 1) uniform sampler2D weather_src;
 #ifdef WEATHER_MAX_MIP
 void main() {
 	ivec2 id = ivec2(gl_GlobalInvocationID.xy);
-	if (any(greaterThanEqual(id, imageSize(weather_max_out)))) return;
-	// Each child already includes a one-cell halo. Centres 2k-1 and
+	if (any(greaterThanEqual(id, imageSize(weather_max_out)))) {
+		return;
+	}
+	// Each child already includes a one-cell halo. Centers 2k-1 and
 	// 2k+2 cover [2k-2, 2k] and [2k+1, 2k+3] exactly on each axis.
 	ivec2 mask = textureSize(weather_src, 0) - 1;
 	ivec2 lo = (2 * id - 1) & mask;
@@ -31,16 +33,20 @@ void main() {
 		ivec2 block = ivec2(gl_WorkGroupID.xy) * 8 + ivec2(i % 10, i / 10) - 1;
 		ivec2 origin = (block & ivec2(63)) * 8;
 		vec2 peak = vec2(0.0);
-		for (int y = 0; y < 8; ++y) for (int x = 0; x < 8; ++x) {
-			peak = max(peak, texelFetch(weather_src, origin + ivec2(x, y), 0).rb);
+		for (int y = 0; y < 8; ++y) {
+			for (int x = 0; x < 8; ++x) {
+				peak = max(peak, texelFetch(weather_src, origin + ivec2(x, y), 0).rb);
+			}
 		}
 		blocks[i] = peak;
 	}
 	barrier();
 	int first = int(gl_LocalInvocationID.y) * 10 + int(gl_LocalInvocationID.x);
 	vec2 peak = vec2(0.0);
-	for (int y = 0; y < 3; ++y) for (int x = 0; x < 3; ++x) {
-		peak = max(peak, blocks[first + y * 10 + x]);
+	for (int y = 0; y < 3; ++y) {
+		for (int x = 0; x < 3; ++x) {
+			peak = max(peak, blocks[first + y * 10 + x]);
+		}
 	}
 	imageStore(weather_max_out, ivec2(gl_GlobalInvocationID.xy), vec4(peak, 0, 0));
 }
@@ -53,7 +59,9 @@ layout(rg8, set = 0, binding = 2) uniform writeonly image3D fog_noise_out;
 void main() {
 	ivec3 id = ivec3(gl_GlobalInvocationID);
 	ivec3 sz = imageSize(curl_out);
-	if (any(greaterThanEqual(id, sz))) return;
+	if (any(greaterThanEqual(id, sz))) {
+		return;
+	}
 	ivec3 mask = sz - ivec3(1);
 	vec3 a = texelFetch(erosion_src, id, 0).rgb;
 	vec3 dx = texelFetch(erosion_src, (id + ivec3(1, 0, 0)) & mask, 0).rgb - a;
@@ -104,13 +112,13 @@ float worley(vec3 uv, int level) {
 
 float perlin(vec3 uv, int level) {
 	vec3 f = fract(uv * float(4 << level));
-	vec3 w = f*f*f*(f*(6.0*f-15.0)+10.0);
+	vec3 w = f * f * f * (f * (6.0 * f - 15.0) + 10.0);
 	float result = 0.0;
 	for (int i = 0; i < 8; ++i) {
 		ivec3 c = ivec3(i & 1, (i >> 1) & 1, i >> 2);
-		vec3 g = sites[27*level + 13 + c.x + 3*c.y + 9*c.z] - vec3(c) - 0.5;
-		vec3 weight = mix(1.0-w, w, vec3(c));
-		result += dot(normalize(g), f-vec3(c)) * weight.x*weight.y*weight.z;
+		vec3 g = sites[27 * level + 13 + c.x + 3 * c.y + 9 * c.z] - vec3(c) - 0.5;
+		vec3 weight = mix(1.0 - w, w, vec3(c));
+		result += dot(normalize(g), f - vec3(c)) * weight.x * weight.y * weight.z;
 	}
 	return result;
 }
@@ -118,24 +126,24 @@ float perlin(vec3 uv, int level) {
 void main() {
 	ivec3 id = ivec3(gl_GlobalInvocationID);
 	vec3 uv = (vec3(id) + 0.5) / vec3(imageSize(noise_out));
-	for (int i = int(gl_LocalInvocationIndex); i < LEVELS*27; i += int(gl_WorkGroupSize.x*gl_WorkGroupSize.y*gl_WorkGroupSize.z)) {
+	for (int i = int(gl_LocalInvocationIndex); i < LEVELS * 27; i += int(gl_WorkGroupSize.x * gl_WorkGroupSize.y * gl_WorkGroupSize.z)) {
 		int period = 4 << (i / 27);
-		ivec3 c = ivec3(i%3, i/3%3, i/9%3)-1;
+		ivec3 c = ivec3(i % 3, i / 3 % 3, i / 9 % 3) - 1;
 		uvec3 cell = uvec3(ivec3(uv * float(period)) + c);
 		sites[i] = vec3(c) + random3(cell & uint(period - 1));
 	}
 	barrier();
-	float a = worley(uv,0), b = worley(uv,1), c = worley(uv,2);
+	float a = worley(uv, 0), b = worley(uv, 1), c = worley(uv, 2);
 #ifdef CLOUD_EROSION
 	// A stores the stream function. Its rotated gradient in XZ gives
 	// a solenoidal velocity even across the repeating texture seam.
-	imageStore(noise_out, id, vec4(a,b,c,0.5 + perlin(uv,0) + 0.5*perlin(uv,1)));
+	imageStore(noise_out, id, vec4(a, b, c, 0.5 + perlin(uv, 0) + 0.5 * perlin(uv, 1)));
 #else
-	float fbm = perlin(uv,0) + 0.5*perlin(uv,1) + 0.25*perlin(uv,2);
-	float pw = mix(a, 1.0, clamp(0.28 + fbm*1.35, 0.0, 1.0));
+	float fbm = perlin(uv, 0) + 0.5 * perlin(uv, 1) + 0.25 * perlin(uv, 2);
+	float pw = mix(a, 1.0, clamp(0.28 + fbm * 1.35, 0.0, 1.0));
 	// Precompute linear Worley FBM dot(vec3(b, c, d), vec3(0.625, 0.25, 0.125)) into RG8.g:
 	// commutes identically with hardware trilinear filtering at 50% 3D texture memory/bandwidth (4 MB vs 8 MB).
-	float worley_fbm = b * 0.625 + c * 0.25 + worley(uv,3) * 0.125;
+	float worley_fbm = b * 0.625 + c * 0.25 + worley(uv, 3) * 0.125;
 	imageStore(noise_out, id, vec4(pw, worley_fbm, 0.0, 0.0));
 #endif
 }
@@ -143,7 +151,10 @@ void main() {
 layout(local_size_x = 8, local_size_y = 8) in;
 layout(rgba8, set = 0, binding = 0) uniform writeonly image2D weather_out;
 
-layout(push_constant, std430) uniform Weather { vec4 controls; } weather;
+layout(push_constant, std430) uniform Weather {
+	vec4 controls;
+}
+weather;
 
 vec3 field(vec2 uv, int period) {
 	vec2 p = uv * float(period);
@@ -170,15 +181,15 @@ void main() {
 	vec3 front = field(q, 4) * 0.46 + field(q, 8) * 0.29 + field(q, 16) * 0.16 + field(q, 32) * 0.09;
 	float streets = field(q * vec2(1.0, 4.0), 16).b;
 	float cover = smoothstep(0.19, 0.81, front.r * 0.83 + streets * 0.17);
-	cover = clamp((cover + weather.controls.x - 1.0)*1.85 + 0.30, 0.0, 1.0);
-	float type = clamp(weather.controls.y + (front.g-0.5)*0.6, 0.0, 1.0);
+	cover = clamp((cover + weather.controls.x - 1.0) * 1.85 + 0.30, 0.0, 1.0);
+	float type = clamp(weather.controls.y + (front.g - 0.5) * 0.6, 0.0, 1.0);
 	type = mix(type, 1.0, weather.controls.z * smoothstep(0.28, 0.8, cover));
-	float rain = smoothstep(0.38,0.80,cover*mix(type,1.0,weather.controls.w)) * smoothstep(0.24,0.64,front.b);
+	float rain = smoothstep(0.38, 0.80, cover * mix(type, 1.0, weather.controls.w)) * smoothstep(0.24, 0.64, front.b);
 	// A clearing shower can survive below a broken low-coverage front
 	// long after convective cores disappear. Keep dry gaps between streets.
 	float shower = smoothstep(0.12, 0.37, front.b) * smoothstep(0.12, 0.55, cover);
 	rain = max(rain, shower * smoothstep(0.0, 0.16, weather.controls.w) * (0.48 + 0.52 * streets));
-	float top = smoothstep(0.18,0.68,front.b*0.55 + type*cover*0.45);
+	float top = smoothstep(0.18, 0.68, front.b * 0.55 + type * cover * 0.45);
 	imageStore(weather_out, id, vec4(cover, type, rain, top));
 }
 #endif
@@ -196,7 +207,9 @@ void main() {
 	ivec2 dim = imageSize(cache_out);
 #ifdef CLOUD_CARRY
 	ivec2 pixel = ivec2(gl_GlobalInvocationID.xy);
-	if (all(equal(pixel & (p.sweep.x - 1), p.sweep.yz))) return;
+	if (all(equal(pixel & (p.sweep.x - 1), p.sweep.yz))) {
+		return;
+	}
 #else
 	ivec2 pixel = ivec2(gl_GlobalInvocationID.xy) * p.sweep.x + p.sweep.yz;
 #endif
@@ -222,8 +235,11 @@ void main() {
 	vec2 inner = cloud_sphere(radial, dir, planet, p.shell.x);
 	vec2 outer = cloud_sphere(radial, dir, planet, p.shell.x + p.shell.y);
 	float begin = max(0.0, outer.x), end = outer.y;
-	if (p.eye.y < p.shell.x) begin = max(begin, inner.y);
-	else if (inner.x > 0.0 && inner.y >= inner.x) end = min(end, inner.x);
+	if (p.eye.y < p.shell.x) {
+		begin = max(begin, inner.y);
+	} else if (inner.x > 0.0 && inner.y >= inner.x) {
+		end = min(end, inner.x);
+	}
 
 	vec4 prev = vec4(0.0);
 	if (p.sweep.x > 1) {
@@ -284,21 +300,23 @@ void main() {
 			vec4 beer_octaves = cloud_orders(tau);
 			float powder = beer_powder_pre(rho, beer_octaves.x);
 			vec3 multi = (orders * beer_octaves) * powder;
-			vec3 source = (cloud_diffuse(ambient, bounce, h) + multi) * (1.0 - 0.42*deck.rain*(1.0-h));
+			vec3 source = (cloud_diffuse(ambient, bounce, h) + multi) * (1.0 - 0.42 * deck.rain * (1.0 - h));
 			source = storm_scatter(source, bolt, pos, powder, rho, h);
 			float beer = exp2(-5.482241 * ds * rho);
 			float w = T * (1.0 - beer);
 			L += w * source;
 			weighted_distance += w * (start + 0.5 * ds);
 			T *= beer;
-			if (T < 0.008) break;
+			if (T < 0.008) {
+				break;
+			}
 			start += ds;
 		}
 	}
 	if (T > 0.01) {
 		float d = cloud_sphere(radial, dir, planet, 9.8).y;
 		if (d > 0.0 && p.eye.y < 9.8) {
-			float tau = cirrus(p.eye.xz + d * dir.xz, vec4(p.wind.xy,p.shell.zw)) * min(2.0, d * 0.075);
+			float tau = cirrus(p.eye.xz + d * dir.xz, vec4(p.wind.xy, p.shell.zw)) * min(2.0, d * 0.075);
 			float w = T * (1.0 - exp2(-1.44269504 * tau));
 			vec3 upper = incident(p.sun, 9.8) + (1.0 - solar) * incident(p.moon, 9.8);
 			L += w * (ambient + upper * (0.35 + 0.8 * hg(dot(dir, p.sun.xyz), 0.58) / (4.0 * PI)));

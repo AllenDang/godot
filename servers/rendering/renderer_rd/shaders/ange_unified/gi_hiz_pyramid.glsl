@@ -425,7 +425,9 @@ void main() {
 			if (s_z[idx] <= depth_limit1) {
 				hvec3 col = s_col[idx];
 #ifdef LINEAR_RADIANCE
-				if (first) col = min(col, vec3(65000.0));
+				if (first) {
+					col = min(col, vec3(65000.0));
+				}
 #endif
 				half w = half(1.0) / (half(1.0) + dot(col, luma_k1));
 				sum1 += col * w;

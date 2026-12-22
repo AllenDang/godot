@@ -1,3 +1,33 @@
+/**************************************************************************/
+/*  water_fft.cpp                                                         */
+/**************************************************************************/
+/*                         This file is part of:                          */
+/*                             GODOT ENGINE                               */
+/*                        https://godotengine.org                         */
+/**************************************************************************/
+/* Copyright (c) 2014-present Godot Engine contributors (see AUTHORS.md). */
+/* Copyright (c) 2007-2014 Juan Linietsky, Ariel Manzur.                  */
+/*                                                                        */
+/* Permission is hereby granted, free of charge, to any person obtaining  */
+/* a copy of this software and associated documentation files (the        */
+/* "Software"), to deal in the Software without restriction, including    */
+/* without limitation the rights to use, copy, modify, merge, publish,    */
+/* distribute, sublicense, and/or sell copies of the Software, and to     */
+/* permit persons to whom the Software is furnished to do so, subject to  */
+/* the following conditions:                                              */
+/*                                                                        */
+/* The above copyright notice and this permission notice shall be         */
+/* included in all copies or substantial portions of the Software.        */
+/*                                                                        */
+/* THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND,        */
+/* EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF     */
+/* MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. */
+/* IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY   */
+/* CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT,   */
+/* TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE      */
+/* SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.                 */
+/**************************************************************************/
+
 #include "water_fft.h"
 
 #include "servers/rendering/renderer_rd/environment/aerial_perspective.h"
@@ -41,8 +71,12 @@ struct WaterFFT::Programs {
 	}
 	~Programs() {
 		auto *rd = RD::get_singleton();
-		if (indirect_buf.is_valid()) rd->free_rid(indirect_buf);
-		if (nearest.is_valid()) rd->free_rid(nearest);
+		if (indirect_buf.is_valid()) {
+			rd->free_rid(indirect_buf);
+		}
+		if (nearest.is_valid()) {
+			rd->free_rid(nearest);
+		}
 	}
 };
 
@@ -106,11 +140,15 @@ static Rect2i reflection_dispatch_rect(Size2i size, double start, double du, dou
 }
 
 WaterFFT::~WaterFFT() {
-	if (programs) memdelete(programs);
+	if (programs) {
+		memdelete(programs);
+	}
 }
 
 WaterFFT::Textures WaterFFT::render(const RenderDataRD *data, const AABB &bounds, const AABB &lake_cull_aabb, RID opaque_depth, double time) {
-	if (!programs) programs = memnew(Programs);
+	if (!programs) {
+		programs = memnew(Programs);
+	}
 	auto &p = *programs;
 	auto *rd = RD::get_singleton();
 	auto *cache = UniformSetCacheRD::get_singleton();
@@ -221,7 +259,9 @@ WaterFFT::Textures WaterFFT::render(const RenderDataRD *data, const AABB &bounds
 	auto dispatch = [&](RID pipeline, RID set, uint32_t offset, uint32_t x, uint32_t y, const void *constants, uint32_t bytes) {
 		rd->compute_list_bind_compute_pipeline(list, pipeline);
 		rd->compute_list_bind_uniform_set(list, set, 0);
-		if (bytes) rd->compute_list_set_push_constant(list, constants, bytes);
+		if (bytes) {
+			rd->compute_list_set_push_constant(list, constants, bytes);
+		}
 		if (indirect) {
 			rd->compute_list_dispatch_indirect(list, p.indirect_buf, offset);
 		} else {
@@ -231,8 +271,7 @@ WaterFFT::Textures WaterFFT::render(const RenderDataRD *data, const AABB &bounds
 	dispatch(p.init.pipeline, cache->get_cache(p.init.code, 0, image(0, a)), 0, 32, 32, forcing, sizeof(forcing));
 	for (uint32_t axis = 0; axis < 2; ++axis) {
 		rd->compute_list_add_barrier(list);
-		dispatch(p.transform.pipeline, cache->get_cache(p.transform.code, 0,
-				image(0, axis ? b : a), image(1, axis ? a : b)), 16, 256, 1, &axis, sizeof(axis));
+		dispatch(p.transform.pipeline, cache->get_cache(p.transform.code, 0, image(0, axis ? b : a), image(1, axis ? a : b)), 16, 256, 1, &axis, sizeof(axis));
 	}
 	rd->compute_list_add_barrier(list);
 	dispatch(p.pack.pipeline, cache->get_cache(p.pack.code, 0, image(0, a), image(1, out.displacement), image(2, out.normal)), 0, 32, 32, nullptr, 0);
@@ -252,10 +291,7 @@ WaterFFT::Textures WaterFFT::render(const RenderDataRD *data, const AABB &bounds
 		auto sampled = [&](int i, RID tex) {
 			return RD::Uniform(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, i, Vector<RID>({ field.clamp, tex }));
 		};
-		dispatch(p.planar.pipeline, cache->get_cache(p.planar.code, 0, image(0, out.planar),
-				sampled(1, maps.terrain.is_valid() ? maps.terrain : field.sky),
-				sampled(2, maps.horizon.is_valid() ? maps.horizon : field.sky), sampled(3, clouds), sampled(4, field.sky),
-				RD::Uniform(RD::UNIFORM_TYPE_UNIFORM_BUFFER, 7, field.params)), 32, planar_gx, planar_gy, &push, sizeof(push));
+		dispatch(p.planar.pipeline, cache->get_cache(p.planar.code, 0, image(0, out.planar), sampled(1, maps.terrain.is_valid() ? maps.terrain : field.sky), sampled(2, maps.horizon.is_valid() ? maps.horizon : field.sky), sampled(3, clouds), sampled(4, field.sky), RD::Uniform(RD::UNIFORM_TYPE_UNIFORM_BUFFER, 7, field.params)), 32, planar_gx, planar_gy, &push, sizeof(push));
 		rd->compute_list_end();
 	}
 	rd->draw_command_end_label();

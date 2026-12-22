@@ -14,7 +14,10 @@ layout(set = 0, binding = 14) uniform sampler2D weather_max;
 #define CLOUD_WEATHER_SKIP
 #endif
 #ifdef CLOUD_INDIRECT
-layout(push_constant, std430) uniform TileOffset { uint virga_offset; } pc;
+layout(push_constant, std430) uniform TileOffset {
+	uint virga_offset;
+}
+pc;
 #endif
 #include "screen_cloud_pass_inc.glsl"
 
@@ -26,16 +29,22 @@ void main() {
 #else
 	ivec2 id = cloud_pixel(0u);
 #endif
-	if (any(greaterThanEqual(id, imageSize(radiance)))) return;
+	if (any(greaterThanEqual(id, imageSize(radiance)))) {
+		return;
+	}
 	vec4 meta = imageLoad(distances, id);
 	float scene = meta.x, moment = meta.y;
 	vec2 uv = meta.zw;
 	bool has_virga = scene > 200.0 && p.rain_virga_params.x > 0.0 && p.shell.z * p.shell.w > 0.0;
-	if (!has_virga && moment == 0.0) return;
+	if (!has_virga && moment == 0.0) {
+		return;
+	}
 
 	// A zero moment is the identity, including rain-only tiles never visited by March.
 	vec4 cloud = vec4(0.0, 0.0, 0.0, 1.0);
-	if (moment != 0.0) cloud = imageLoad(cloud_radiance, id);
+	if (moment != 0.0) {
+		cloud = imageLoad(cloud_radiance, id);
+	}
 	vec3 L = cloud.rgb;
 	float T = cloud.a;
 	if (has_virga) {
@@ -50,5 +59,7 @@ void main() {
 		}
 	}
 	// March or Classify already wrote the final neutral sample on a dry miss.
-	if (moment != 0.0) store_cloud_sample(id, scene, uv, L, T, moment);
+	if (moment != 0.0) {
+		store_cloud_sample(id, scene, uv, L, T, moment);
+	}
 }

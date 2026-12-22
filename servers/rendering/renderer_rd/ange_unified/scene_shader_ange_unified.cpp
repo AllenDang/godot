@@ -345,9 +345,7 @@ void SceneShaderAngeUnified::ShaderData::set_code(const String &p_code) {
 	// custom clip/depth and inverted depth writes invalidate the occlusion proof.
 	requires_unculled_lake = (samples_lake_maps && !uses_lake) ||
 			(depth_test == DEPTH_TEST_ENABLED_INVERTED && depth_draw != DEPTH_DRAW_DISABLED) ||
-			(uses_lake && (!uses_depth_texture || depth_test != DEPTH_TEST_ENABLED || writes_depth ||
-					uses_override_position || writes_modelview_or_projection || uses_z_clip_scale ||
-					uses_skip_vertex_transform || uses_point_size || (stencil_flags & STENCIL_FLAG_WRITE_DEPTH_FAIL)));
+			(uses_lake && (!uses_depth_texture || depth_test != DEPTH_TEST_ENABLED || writes_depth || uses_override_position || writes_modelview_or_projection || uses_z_clip_scale || uses_skip_vertex_transform || uses_point_size || (stencil_flags & STENCIL_FLAG_WRITE_DEPTH_FAIL)));
 
 	if (blend_mode == BLEND_MODE_ADD || blend_mode == BLEND_MODE_SUB) {
 		gen_code.defines.push_back("\n#define HEIGHT_FOG_BLEND_ADD_SUB\n");

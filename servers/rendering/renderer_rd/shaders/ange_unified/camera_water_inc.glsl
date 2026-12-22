@@ -66,7 +66,7 @@ CameraWaterTransport camera_water_transport_ray_submerged(vec3 vertex, vec3 ray_
 	bool precomputed = ange_fwd_feature(FWD_WATER_SHAFTS_PRECOMPUTED);
 #endif
 	if (precomputed) {
-		float exit_depth = up > 0. ? min(18.,-d/up) : 18.;
+		float exit_depth = up > 0. ? min(18., -d / up) : 18.;
 		ivec2 shaft_size = (ivec2(scene_data.viewport_size) + 1) / 2;
 		medium.inscatter += water_path_light(water_shafts, shaft_size, uv, wet_length, exit_depth) * scene_data.emissive_exposure_normalization;
 	} else if (scene_data.directional_light_count > 0u && ange_unified.water_ray_controls.x > 0.0) {
@@ -74,10 +74,10 @@ CameraWaterTransport camera_water_transport_ray_submerged(vec3 vertex, vec3 ray_
 				scene_data.inv_view_matrix[2], vec4(0.0, 0.0, 0.0, 1.0)));
 		vec3 start = (world * vec4(vertex - ray * distance_m, 1.0)).xyz;
 		medium.inscatter += water_sun_shafts(start, mat3(world) * ray, d, wet_length,
-				mat3(world) * directional_lights.data[0].direction,
-				directional_lights.data[0].color * directional_lights.data[0].energy,
-				ange_unified.water_extinction.rgb, scene_data.time, ange_unified.water_ray_controls.xy)
-				* scene_data.emissive_exposure_normalization;
+									mat3(world) * directional_lights.data[0].direction,
+									directional_lights.data[0].color * directional_lights.data[0].energy,
+									ange_unified.water_extinction.rgb, scene_data.time, ange_unified.water_ray_controls.xy) *
+				scene_data.emissive_exposure_normalization;
 	}
 	return medium;
 }
@@ -98,7 +98,9 @@ vec3 camera_water_color(vec3 lit, CameraWaterTransport medium) {
 
 vec3 camera_water_lens_with_d_bounds(vec3 lit, float d, vec2 wl_bounds) {
 	float fade = ange_unified.water_reflection_params.w;
-	if (ange_unified.water_extinction.w == 0.0 && fade <= 0.0) return lit;
+	if (ange_unified.water_extinction.w == 0.0 && fade <= 0.0) {
+		return lit;
+	}
 	if (!water_lens_needed_bounds(wl_bounds, fade)) {
 		return max(vec3(0.0), lit);
 	}
@@ -108,7 +110,9 @@ vec3 camera_water_lens_with_d_bounds(vec3 lit, float d, vec2 wl_bounds) {
 
 vec3 camera_water_lens_with_d(vec3 lit, float d) {
 	float fade = ange_unified.water_reflection_params.w;
-	if (ange_unified.water_extinction.w == 0.0 && fade <= 0.0) return lit;
+	if (ange_unified.water_extinction.w == 0.0 && fade <= 0.0) {
+		return lit;
+	}
 	if (fade <= 0.0 && !water_lens_needed_bounds(camera_water_bounds(), fade)) {
 		return max(vec3(0.0), lit);
 	}
@@ -118,12 +122,14 @@ vec3 camera_water_lens_with_d(vec3 lit, float d) {
 
 vec3 camera_water_lens(vec3 lit) {
 	float fade = ange_unified.water_reflection_params.w;
-	if (ange_unified.water_extinction.w == 0.0 && fade <= 0.0) return lit;
+	if (ange_unified.water_extinction.w == 0.0 && fade <= 0.0) {
+		return lit;
+	}
 	if (fade <= 0.0 && !water_lens_needed_bounds(camera_water_bounds(), fade)) {
 		return max(vec3(0.0), lit);
 	}
 	float time = ange_unified.water_ray_controls.y > .5 ? 0. : scene_data.time;
 	vec2 uv = gl_FragCoord.xy * scene_data.screen_pixel_size;
-	float d = wave_water_distance(ange_unified.waterline,uv,time,ange_unified.water_near_profile,ange_unified.water_profile_control.x);
-	return water_lens(lit,uv,d,fade);
+	float d = wave_water_distance(ange_unified.waterline, uv, time, ange_unified.water_near_profile, ange_unified.water_profile_control.x);
+	return water_lens(lit, uv, d, fade);
 }

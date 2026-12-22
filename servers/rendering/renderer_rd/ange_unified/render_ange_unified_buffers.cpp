@@ -28,17 +28,16 @@
 /* SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.                 */
 /**************************************************************************/
 
-#include "render_ange_unified.h"
-#include "water_absorption_lut.h"
-#include "servers/rendering/renderer_rd/environment/hemioct_cloud_cache.h"
-#include "servers/rendering/renderer_rd/environment/physical_sky_view.h"
-
 #include "core/config/project_settings.h"
 #include "core/object/callable_mp.h"
 #include "core/os/os.h"
+#include "servers/rendering/renderer_rd/ange_unified/render_ange_unified.h"
+#include "servers/rendering/renderer_rd/ange_unified/water_absorption_lut.h"
 #include "servers/rendering/renderer_rd/effects/exposure_histogram.h"
 #include "servers/rendering/renderer_rd/effects/postfx_tier.h"
 #include "servers/rendering/renderer_rd/effects/separate_translucency.h"
+#include "servers/rendering/renderer_rd/environment/hemioct_cloud_cache.h"
+#include "servers/rendering/renderer_rd/environment/physical_sky_view.h"
 #include "servers/rendering/renderer_rd/forward_mobile/flora_tile_vis.h"
 #include "servers/rendering/renderer_rd/framebuffer_cache_rd.h"
 #include "servers/rendering/renderer_rd/storage_rd/light_storage.h"
@@ -52,13 +51,12 @@
 #include "servers/rendering/storage/ltc_lut.gen.h"
 #include "servers/rendering/storage/utilities.h"
 
-#include <algorithm>
-
 #include "modules/modules_enabled.gen.h" // IWYU pragma: keep
+
+#include <algorithm>
 #ifdef MODULE_TEXTURE_STREAMING_ENABLED
 #include "modules/texture_streaming/texture_streaming.h"
 #endif
-
 
 using namespace RendererSceneRenderImplementation;
 
@@ -373,7 +371,9 @@ RID RenderAngeUnified::RenderBufferDataAngeUnified::get_main_multipass_fb(RID p_
 		pass2.color_attachments.push_back(vis_att);
 		pass2.depth_attachment = depth_att;
 		pass2.preserve_attachments.push_back(0);
-		if (p_water_input && !coverage_resolve) pass2.preserve_attachments.push_back(4);
+		if (p_water_input && !coverage_resolve) {
+			pass2.preserve_attachments.push_back(4);
+		}
 		if (vel_att >= 0) {
 			pass2.preserve_attachments.push_back(vel_att);
 		}
@@ -395,7 +395,9 @@ RID RenderAngeUnified::RenderBufferDataAngeUnified::get_main_multipass_fb(RID p_
 				pass3.color_attachments.push_back(vel_att);
 			}
 			pass3.depth_attachment = depth_att;
-			if (p_water_input && !coverage_resolve) pass3.preserve_attachments.push_back(4);
+			if (p_water_input && !coverage_resolve) {
+				pass3.preserve_attachments.push_back(4);
+			}
 			if (coverage_resolve) {
 				// Hardware Early-Stencil ((S & 0x80) == 0) in Tile Lighting culls covered Flora quads
 				// before FS launch, so preserve all G-buffer inputs without a dead 3rd MRT write to gbuf2.
@@ -414,7 +416,9 @@ RID RenderAngeUnified::RenderBufferDataAngeUnified::get_main_multipass_fb(RID p_
 			RD::FramebufferPass pass4;
 			pass4.color_attachments.push_back(0);
 			pass4.depth_attachment = depth_att;
-			if (p_water_input) pass4.input_attachments.push_back(4);
+			if (p_water_input) {
+				pass4.input_attachments.push_back(4);
+			}
 			if (vel_att >= 0) {
 				pass4.preserve_attachments.push_back(vel_att);
 			}
@@ -425,7 +429,9 @@ RID RenderAngeUnified::RenderBufferDataAngeUnified::get_main_multipass_fb(RID p_
 		RD::FramebufferPass pass2;
 		pass2.color_attachments.push_back(0);
 		pass2.depth_attachment = depth_att;
-		if (p_water_input) pass2.input_attachments.push_back(4);
+		if (p_water_input) {
+			pass2.input_attachments.push_back(4);
+		}
 		passes.push_back(pass2);
 	}
 
@@ -816,8 +822,7 @@ void RenderAngeUnified::_populate_render_pass_uniforms(LocalVector<RD::Uniform> 
 	}
 
 	r_uniforms.clear();
-	r_uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_TEXTURE, 57, RendererRD::ExposureHistogram::shading_texture(
-			p_render_data && !p_voxel_capture && p_render_data->reflection_probe.is_null() ? rb : Ref<RenderSceneBuffersRD>())));
+	r_uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_TEXTURE, 57, RendererRD::ExposureHistogram::shading_texture(p_render_data && !p_voxel_capture && p_render_data->reflection_probe.is_null() ? rb : Ref<RenderSceneBuffersRD>())));
 	RD::Uniform plate(RD::UNIFORM_TYPE_TEXTURE, 58, Vector<RID>({ RenderSceneDataRD::cloud_plate_resources(p_render_data ? p_render_data->environment : RID()) }));
 	r_uniforms.push_back(plate);
 	r_uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_TEXTURE, 59, NearVolumetricFog::texture(rb.ptr(), false)));
@@ -1016,8 +1021,9 @@ void RenderAngeUnified::_populate_render_pass_uniforms(LocalVector<RD::Uniform> 
 	r_uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 40, world_voxels.get_geometry(p_voxel_capture)));
 	r_uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_UNIFORM_BUFFER, 41, world_voxels.get_params(p_voxel_capture)));
 	r_uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_TEXTURE, 42, sample_unified_buffers && current_screen_gi.radiance.is_valid() ? current_screen_gi.radiance : texture_storage->texture_rd_get_default(RendererRD::TextureStorage::DEFAULT_RD_TEXTURE_BLACK)));
-	for (int binding = 43; binding <= WaterRenderContract::reflection; ++binding)
+	for (int binding = 43; binding <= WaterRenderContract::reflection; ++binding) {
 		r_uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_TEXTURE, binding, texture_storage->texture_rd_get_default(RendererRD::TextureStorage::DEFAULT_RD_TEXTURE_BLACK)));
+	}
 	const RID black = texture_storage->texture_rd_get_default(RendererRD::TextureStorage::DEFAULT_RD_TEXTURE_BLACK);
 	r_uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_TEXTURE, WaterRenderContract::caustics, sample_unified_buffers && current_water_caustics.is_valid() ? current_water_caustics : black));
 	r_uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_TEXTURE, WaterRenderContract::height_grid, sample_unified_buffers && current_water_height.is_valid() ? current_water_height : black));
@@ -1029,8 +1035,7 @@ void RenderAngeUnified::_populate_render_pass_uniforms(LocalVector<RD::Uniform> 
 
 RID RenderAngeUnified::fog_terrain_texture(const RenderSceneBuffersRD *p_buffers) const {
 	RID terrain = p_buffers ? p_buffers->get_atmosphere_terrain() : RID();
-	return terrain.is_valid() && RD::get_singleton()->texture_is_valid(terrain) ? terrain :
-			RendererRD::TextureStorage::get_singleton()->texture_rd_get_default(RendererRD::TextureStorage::DEFAULT_RD_TEXTURE_BLACK);
+	return terrain.is_valid() && RD::get_singleton()->texture_is_valid(terrain) ? terrain : RendererRD::TextureStorage::get_singleton()->texture_rd_get_default(RendererRD::TextureStorage::DEFAULT_RD_TEXTURE_BLACK);
 }
 
 void RenderAngeUnified::_build_base_render_pass_uset_key(RenderPassUsetKey &r_key, RID p_shader_rd, RenderListType p_render_list, const RenderDataRD *p_render_data, bool p_is_multiview, RID p_radiance_texture, const RendererRD::MaterialStorage::Samplers &p_samplers, bool p_use_directional_shadow_atlas, uint32_t p_pass_offset, bool p_voxel_capture) {
@@ -1411,4 +1416,3 @@ void RenderAngeUnified::_setup_lightmaps(const RenderDataRD *p_render_data, cons
 		RD::get_singleton()->buffer_update(scene_state.lightmap_buffer, 0, sizeof(LightmapData) * scene_state.lightmaps_used, scene_state.lightmaps);
 	}
 }
-

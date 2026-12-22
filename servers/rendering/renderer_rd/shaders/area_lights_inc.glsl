@@ -162,13 +162,19 @@ void clip_quad_to_horizon(inout vec3 L[5], out int vertex_count) {
 	vertex_count = 0;
 	for (int i = 0; i < 4; ++i) {
 		vec3 a = source[i], b = source[(i + 1) & 3];
-		if (a.y > 0.0) L[vertex_count++] = a;
+		if (a.y > 0.0) {
+			L[vertex_count++] = a;
+		}
 		if ((a.y > 0.0) != (b.y > 0.0)) {
 			L[vertex_count++] = abs(b.y) * a + abs(a.y) * b;
 		}
 	}
-	if (vertex_count == 3) L[3] = L[0];
-	if (vertex_count < 5) L[4] = L[0];
+	if (vertex_count == 3) {
+		L[3] = L[0];
+	}
+	if (vertex_count < 5) {
+		L[4] = L[0];
+	}
 }
 
 float ltc_integrate_clipped_quad(const vec3 L[5], const vec3 L_proj[5], const int vertices_above_horizon) {

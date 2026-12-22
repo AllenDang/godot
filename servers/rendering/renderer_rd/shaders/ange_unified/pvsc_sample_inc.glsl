@@ -269,11 +269,11 @@ float ange_sample_directional_pcss(
 	}
 	mat2 pcf_rot = mat2(rot[0] * radius_uv, rot[1] * radius_uv);
 
-#define ANGE_VOGEL_BATCH4(m_i0, m_i1, m_i2, m_i3) \
-	dot(vec4( \
-				textureLod(sampler2DShadow(shadow_tex, shadow_sampler), vec3(clamp(pos + pcf_rot * kAngeVogel16[m_i0], tile_min, tile_max), depth), 0.0), \
-				textureLod(sampler2DShadow(shadow_tex, shadow_sampler), vec3(clamp(pos + pcf_rot * kAngeVogel16[m_i1], tile_min, tile_max), depth), 0.0), \
-				textureLod(sampler2DShadow(shadow_tex, shadow_sampler), vec3(clamp(pos + pcf_rot * kAngeVogel16[m_i2], tile_min, tile_max), depth), 0.0), \
+#define ANGE_VOGEL_BATCH4(m_i0, m_i1, m_i2, m_i3)                                                                                                          \
+	dot(vec4(                                                                                                                                              \
+				textureLod(sampler2DShadow(shadow_tex, shadow_sampler), vec3(clamp(pos + pcf_rot * kAngeVogel16[m_i0], tile_min, tile_max), depth), 0.0),  \
+				textureLod(sampler2DShadow(shadow_tex, shadow_sampler), vec3(clamp(pos + pcf_rot * kAngeVogel16[m_i1], tile_min, tile_max), depth), 0.0),  \
+				textureLod(sampler2DShadow(shadow_tex, shadow_sampler), vec3(clamp(pos + pcf_rot * kAngeVogel16[m_i2], tile_min, tile_max), depth), 0.0),  \
 				textureLod(sampler2DShadow(shadow_tex, shadow_sampler), vec3(clamp(pos + pcf_rot * kAngeVogel16[m_i3], tile_min, tile_max), depth), 0.0)), \
 			vec4(1.0))
 

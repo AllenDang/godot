@@ -24,17 +24,29 @@ const mat3 AP1_TO_REC2020_D65 = mat3(
 const vec3 AP1_LUMA = vec3(0.2722287, 0.6740818, 0.0536895);
 
 vec3 display_primaries(vec3 linear709, uint space) {
-	if (space == DISPLAY_P3_SRGB || space == DISPLAY_P3_LINEAR) return REC709_TO_P3 * linear709;
-	if (space == DISPLAY_REC2020_PQ) return REC709_TO_REC2020 * linear709;
+	if (space == DISPLAY_P3_SRGB || space == DISPLAY_P3_LINEAR) {
+		return REC709_TO_P3 * linear709;
+	}
+	if (space == DISPLAY_REC2020_PQ) {
+		return REC709_TO_REC2020 * linear709;
+	}
 	return linear709;
 }
 vec3 display_primaries_from_ap1(vec3 linear_ap1, uint space) {
-	if (space == DISPLAY_P3_SRGB || space == DISPLAY_P3_LINEAR) return AP1_TO_P3_D65 * linear_ap1;
-	if (space == DISPLAY_REC2020_PQ) return AP1_TO_REC2020_D65 * linear_ap1;
+	if (space == DISPLAY_P3_SRGB || space == DISPLAY_P3_LINEAR) {
+		return AP1_TO_P3_D65 * linear_ap1;
+	}
+	if (space == DISPLAY_REC2020_PQ) {
+		return AP1_TO_REC2020_D65 * linear_ap1;
+	}
 	return AP1_TO_REC709 * linear_ap1;
 }
 vec3 display_to_rec709(vec3 linear_target, uint space) {
-	if (space == DISPLAY_P3_SRGB || space == DISPLAY_P3_LINEAR) return inverse(REC709_TO_P3) * linear_target;
-	if (space == DISPLAY_REC2020_PQ) return inverse(REC709_TO_REC2020) * linear_target;
+	if (space == DISPLAY_P3_SRGB || space == DISPLAY_P3_LINEAR) {
+		return inverse(REC709_TO_P3) * linear_target;
+	}
+	if (space == DISPLAY_REC2020_PQ) {
+		return inverse(REC709_TO_REC2020) * linear_target;
+	}
 	return linear_target;
 }

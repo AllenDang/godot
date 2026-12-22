@@ -354,13 +354,13 @@ void main() {
 #define GI_LOAD_HIT_N(m_q, m_g_norm, m_hit) hvec3(depth_normal(linear_depth, m_q, lod, m_hit))
 #endif
 #define GI_BOUNCE_WEIGHT(m_q, m_g_norm, m_hit, m_delta, m_inv_dist, m_new_bits, m_w, m_weight) \
-	if (has_feedback && (m_new_bits) != 0u) { \
-		hvec3 hit_n = GI_LOAD_HIT_N(m_q, m_g_norm, m_hit); \
-		hvec3 dir_h = hvec3((m_delta) * (m_inv_dist)); \
-		half facing = dot(hit_n, -dir_h); \
-		if (facing > half(0.0)) { \
-			m_weight = half(bitCount(m_new_bits)) * slice_w_32 * facing * (m_w); \
-		} \
+	if (has_feedback && (m_new_bits) != 0u) {                                                  \
+		hvec3 hit_n = GI_LOAD_HIT_N(m_q, m_g_norm, m_hit);                                     \
+		hvec3 dir_h = hvec3((m_delta) * (m_inv_dist));                                         \
+		half facing = dot(hit_n, -dir_h);                                                      \
+		if (facing > half(0.0)) {                                                              \
+			m_weight = half(bitCount(m_new_bits)) * slice_w_32 * facing * (m_w);               \
+		}                                                                                      \
 	}
 #endif
 #define GI_TRACE_SIDE(m_valid, m_q, m_z, m_g_norm, m_sign_f, m_sign_h, m_flip_h, m_weight)                             \

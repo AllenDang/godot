@@ -1,12 +1,42 @@
+/**************************************************************************/
+/*  half_res_local_fog.cpp                                                */
+/**************************************************************************/
+/*                         This file is part of:                          */
+/*                             GODOT ENGINE                               */
+/*                        https://godotengine.org                         */
+/**************************************************************************/
+/* Copyright (c) 2014-present Godot Engine contributors (see AUTHORS.md). */
+/* Copyright (c) 2007-2014 Juan Linietsky, Ariel Manzur.                  */
+/*                                                                        */
+/* Permission is hereby granted, free of charge, to any person obtaining  */
+/* a copy of this software and associated documentation files (the        */
+/* "Software"), to deal in the Software without restriction, including    */
+/* without limitation the rights to use, copy, modify, merge, publish,    */
+/* distribute, sublicense, and/or sell copies of the Software, and to     */
+/* permit persons to whom the Software is furnished to do so, subject to  */
+/* the following conditions:                                              */
+/*                                                                        */
+/* The above copyright notice and this permission notice shall be         */
+/* included in all copies or substantial portions of the Software.        */
+/*                                                                        */
+/* THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND,        */
+/* EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF     */
+/* MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. */
+/* IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY   */
+/* CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT,   */
+/* TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE      */
+/* SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.                 */
+/**************************************************************************/
+
 #include "half_res_local_fog.h"
 
-#include "half_res_air_impl.h"
-#include "servers/rendering/storage/environment_storage.h"
+#include "servers/rendering/renderer_rd/ange_unified/half_res_air_impl.h"
 #include "servers/rendering/renderer_rd/environment/hemioct_cloud_cache.h"
 #include "servers/rendering/renderer_rd/shaders/ange_unified/local_fog_march.glsl.gen.h"
 #include "servers/rendering/renderer_rd/shaders/ange_unified/local_fog_upsample.glsl.gen.h"
 #include "servers/rendering/renderer_rd/storage_rd/light_storage.h"
 #include "servers/rendering/renderer_rd/storage_rd/texture_storage.h"
+#include "servers/rendering/storage/environment_storage.h"
 
 namespace {
 // Four light layouts, three independent geometry bits and three cloud modes.
@@ -25,15 +55,31 @@ Vector<String> fog_modes() {
 	for (int i = 0; i < MODE_COUNT; ++i) {
 		String mode;
 		switch (i & 3) {
-			case 0: mode = "#define LFV_NO_LIGHTS\n"; break;
-			case 1: mode = "#define LFV_NO_OVERFLOW\n#define LFV_OMNI_ONLY\n"; break;
-			case 2: mode = "#define LFV_NO_OVERFLOW\n"; break;
+			case 0:
+				mode = "#define LFV_NO_LIGHTS\n";
+				break;
+			case 1:
+				mode = "#define LFV_NO_OVERFLOW\n#define LFV_OMNI_ONLY\n";
+				break;
+			case 2:
+				mode = "#define LFV_NO_OVERFLOW\n";
+				break;
 		}
-		if (i & NO_TERRAIN) mode += "#define LFV_NO_TERRAIN\n";
-		if (i & BOX_ONLY) mode += "#define LFV_BOX_ONLY\n";
-		if (i & C0_ONLY) mode += "#define LFV_C0_ONLY\n";
-		if (i & NO_CLOUD) mode += "#define LFV_NO_CLOUD\n";
-		if (i & CLOUD_MODE_2) mode += "#define LFV_CLOUD_MODE_2\n";
+		if (i & NO_TERRAIN) {
+			mode += "#define LFV_NO_TERRAIN\n";
+		}
+		if (i & BOX_ONLY) {
+			mode += "#define LFV_BOX_ONLY\n";
+		}
+		if (i & C0_ONLY) {
+			mode += "#define LFV_C0_ONLY\n";
+		}
+		if (i & NO_CLOUD) {
+			mode += "#define LFV_NO_CLOUD\n";
+		}
+		if (i & CLOUD_MODE_2) {
+			mode += "#define LFV_CLOUD_MODE_2\n";
+		}
 		modes.push_back(mode);
 	}
 	return modes;
@@ -59,12 +105,16 @@ struct HalfResLocalFog::Programs : HalfRes::HalfResAir<LocalFogMarchShaderRD, Lo
 };
 
 HalfResLocalFog::~HalfResLocalFog() {
-	if (programs) memdelete(programs);
+	if (programs) {
+		memdelete(programs);
+	}
 }
 
 HalfResAirJob HalfResLocalFog::prepare(const RenderDataRD *data, HalfResAirHistory &history, RID depth, RID framebuffer, float multiplier,
 		uint64_t frame, const RendererSceneRenderImplementation::ZBinLightGrid &grid, RID terrain, const RendererSceneRenderImplementation::AngeUnifiedParamsUBO &lighting, const Rect2i &scissor) {
-	if (!programs) programs = memnew(Programs);
+	if (!programs) {
+		programs = memnew(Programs);
+	}
 	struct {
 		uint32_t counts[4];
 		float zbin[4], rect[4], heights[4], cloud[4], origin[4], wind[4];
@@ -114,11 +164,20 @@ HalfResAirJob HalfResLocalFog::prepare(const RenderDataRD *data, HalfResAirHisto
 	const uint32_t count = vol_omni_count + vol_spot_count;
 	const int light_layout = count == 0 ? 0 : (count > 16 ? 3 : (vol_spot_count == 0 ? 1 : 2));
 	int march_variant = light_layout;
-	if (!grid.has_fog_terrain()) march_variant |= NO_TERRAIN;
-	if (grid.has_only_fog_boxes()) march_variant |= BOX_ONLY;
-	if (data->directional_light_count && grid.get_fog_far_z() * (1.0f + CMP_EPSILON) < lights->get_first_directional_split()) march_variant |= C0_ONLY;
-	if (!data->directional_light_count || fog.cloud[0] == 0 || fog.cloud[2] <= 0) march_variant |= NO_CLOUD;
-	else if (fog.cloud[0] == 2) march_variant |= CLOUD_MODE_2;
+	if (!grid.has_fog_terrain()) {
+		march_variant |= NO_TERRAIN;
+	}
+	if (grid.has_only_fog_boxes()) {
+		march_variant |= BOX_ONLY;
+	}
+	if (data->directional_light_count && grid.get_fog_far_z() * (1.0f + CMP_EPSILON) < lights->get_first_directional_split()) {
+		march_variant |= C0_ONLY;
+	}
+	if (!data->directional_light_count || fog.cloud[0] == 0 || fog.cloud[2] <= 0) {
+		march_variant |= NO_CLOUD;
+	} else if (fog.cloud[0] == 2) {
+		march_variant |= CLOUD_MODE_2;
+	}
 	auto bind = [&](RID shader, RID current, RID meta, const RD::Uniform &params, RID nearest) {
 		using HalfRes::sampled;
 		auto make_set = [&](const auto &...local_lights) {

@@ -766,8 +766,7 @@ RID RenderForwardMobile::_setup_render_pass_uniform_set(RenderListType p_render_
 	}
 #endif // MODULE_TEXTURE_STREAMING_ENABLED
 
-	uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_TEXTURE,43,RendererRD::ExposureHistogram::shading_texture(
-			p_render_data && p_render_data->reflection_probe.is_null() ? rb : Ref<RenderSceneBuffersRD>())));
+	uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_TEXTURE, 43, RendererRD::ExposureHistogram::shading_texture(p_render_data && p_render_data->reflection_probe.is_null() ? rb : Ref<RenderSceneBuffersRD>())));
 	return UniformSetCacheRD::get_singleton()->get_cache_vec(scene_shader.default_shader_rd, RENDER_PASS_UNIFORM_SET, uniforms);
 }
 

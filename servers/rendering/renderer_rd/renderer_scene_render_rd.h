@@ -39,7 +39,10 @@
 #include "servers/rendering/renderer_rd/effects/mobile_taau.h"
 #include "servers/rendering/renderer_rd/effects/resolve.h"
 #include "servers/rendering/renderer_rd/effects/smaa.h"
-namespace RendererRD { class CombineLUT; class ExposureHistogram; }
+namespace RendererRD {
+class CombineLUT;
+class ExposureHistogram;
+} //namespace RendererRD
 #include "servers/rendering/renderer_rd/effects/tone_mapper.h"
 #include "servers/rendering/renderer_rd/effects/vrs.h"
 #include "servers/rendering/renderer_rd/environment/gi.h"
@@ -61,7 +64,7 @@ class MotionBlur;
 class LensFlare;
 class BilateralGrid;
 class SeparateTranslucency;
-}
+} //namespace RendererRD
 
 class RendererSceneRenderRD : public RendererSceneRender, public RenderingShaderLibrary {
 	friend RendererRD::SkyRD;

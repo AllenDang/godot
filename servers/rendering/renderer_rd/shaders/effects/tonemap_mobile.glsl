@@ -44,17 +44,17 @@ layout(set = 0, binding = 13) uniform SAMPLER_FORMAT halation_tex;
 layout(set = 0, binding = 14) uniform SAMPLER_FORMAT anamorphic_tex;
 layout(set = 0, binding = 15) uniform SAMPLER_FORMAT lens_flare_tex;
 layout(set = 0, binding = 5) uniform sampler2DArray u_exposure;
-layout(set=0,binding=6) uniform sampler3D grid0;
-layout(set=0,binding=7) uniform sampler3D grid1;
-layout(set=0,binding=8) uniform SAMPLER_FORMAT footprint_mean;
-layout(set=0,binding=9) uniform SAMPLER_FORMAT dof_coc_tex;
-layout(set=0,binding=10) uniform SAMPLER_FORMAT wide_glow;
+layout(set = 0, binding = 6) uniform sampler3D grid0;
+layout(set = 0, binding = 7) uniform sampler3D grid1;
+layout(set = 0, binding = 8) uniform SAMPLER_FORMAT footprint_mean;
+layout(set = 0, binding = 9) uniform SAMPLER_FORMAT dof_coc_tex;
+layout(set = 0, binding = 10) uniform SAMPLER_FORMAT wide_glow;
 layout(set = 0, binding = 16) uniform SAMPLER_FORMAT sep_trans_color;
 layout(set = 0, binding = 17) uniform SAMPLER_FORMAT sep_trans_modulate;
 layout(set = 0, binding = 18) uniform SAMPLER_FORMAT sep_trans_depth;
 #ifdef USE_MULTIVIEW
-#define SCENE_UV(p) vec3(p,ViewIndex)
-#define SCENE_TEXEL(p) ivec3(p,ViewIndex)
+#define SCENE_UV(p) vec3(p, ViewIndex)
+#define SCENE_TEXEL(p) ivec3(p, ViewIndex)
 #else
 #define SCENE_UV(p) p
 #define SCENE_TEXEL(p) p
@@ -68,7 +68,8 @@ layout(set = 0, binding = 12, std140) uniform CinemaOpticsUBO {
 	vec4 sep_trans_params; // xy = internal_size, z = near_z, w = far_z
 	ivec4 sep_trans_rect;
 	vec4 glow_size_inv;
-} cinema;
+}
+cinema;
 
 layout(set = 0, binding = 4) uniform sampler2DArray stbn_atlas;
 
@@ -183,7 +184,9 @@ vec3 apply_tonemapping(vec3 color, out bool out_already_srgb, out bool out_ap1) 
 			return lut;
 		}
 		vec3 value = (params.lut_interpolation & 4u) != 0u ? srgb_to_linear(lut) : lut;
-		if (use_rec709) value = display_to_rec709(value, space);
+		if (use_rec709) {
+			value = display_to_rec709(value, space);
+		}
 		return value;
 	}
 	if (tonemapper_linear) {
@@ -912,7 +915,9 @@ hvec3 spectral_ca(vec2 uv, hvec3 center, hvec3 raw_center) {
 	float r2 = dot(radial, radial);
 	float span = cinema.lens_optics.x * 0.035 * r2;
 	float pixels = span * sqrt(r2) * max(1.0 / params.src_pixel_size.x, 1.0 / params.src_pixel_size.y);
-	if (pixels < 0.15) return center;
+	if (pixels < 0.15) {
+		return center;
+	}
 	// Unrolled 5-band spectral CA reusing raw source_color.g for t = 0 (saves 1 full-res tap at bit-exact parity).
 	vec2 step_uv = radial * span;
 	hvec3 t0 = hvec3(textureLod(source_color, SCENE_UV(clamp(uv - step_uv, vec2(0.0), vec2(1.0))), 0.0).rgb);
@@ -1074,9 +1079,13 @@ void main() {
 
 	if (use_glow && (!glow_mode_softlight || use_physical_glow)) {
 		float optical_scale = (use_physical_glow ? exposure : global_exposure) * params.glow_intensity;
-		if (!use_physical_glow) optical_scale /= max(params.exposure, 1e-8);
+		if (!use_physical_glow) {
+			optical_scale /= max(params.exposure, 1e-8);
+		}
 		vec3 glow = vec3(optical_bloom(uv_dist));
-		if (use_physical_glow) glow -= P * extracted(unfiltered * (params.luminance_multiplier / P), uv_dist);
+		if (use_physical_glow) {
+			glow -= P * extracted(unfiltered * (params.luminance_multiplier / P), uv_dist);
+		}
 		glow *= optical_scale;
 		glow = add_lens_effects(glow, params.luminance_multiplier * optical_scale, uv_dist, dirt_rgb, has_dirt);
 		if (any(isnan(glow)) || any(isinf(glow))) {

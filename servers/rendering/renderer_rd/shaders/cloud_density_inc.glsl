@@ -57,7 +57,8 @@ layout(set = 0, binding = 12) uniform sampler2D terrain_max_height;
 layout(set = 0, binding = 13) uniform sampler2D horizon_max_height;
 layout(push_constant, std430) uniform Relief {
 	vec4 rect, horizon_rect, heights;
-} relief;
+}
+relief;
 
 // Reject only if the entire world-space segment lies beyond the same
 // edge of each map. Two outside endpoints can straddle a narrow ridge.
@@ -74,16 +75,20 @@ bool outside_relief(vec2 a, vec2 b) {
 
 float ridge_height(vec2 world) {
 	vec2 uv = (world - relief.rect.xy) * relief.rect.zw;
-	if (relief.rect.z > 0.0 && all(lessThanEqual(abs(uv - 0.5), vec2(0.5))))
+	if (relief.rect.z > 0.0 && all(lessThanEqual(abs(uv - 0.5), vec2(0.5)))) {
 		return relief.heights.x + textureLod(terrain_max_height, uv, 2.0).r * relief.heights.y;
+	}
 	uv = (world - relief.horizon_rect.xy) * relief.horizon_rect.zw;
-	if (relief.heights.w > 0.0 && all(lessThanEqual(abs(uv - 0.5), vec2(0.5))))
+	if (relief.heights.w > 0.0 && all(lessThanEqual(abs(uv - 0.5), vec2(0.5)))) {
 		return textureLod(horizon_max_height, uv, 1.0).r * relief.heights.w;
+	}
 	return 0.0;
 }
 
 float ridge_lift(float ridge) {
-	if (ridge <= 0.0) return 0.0;
+	if (ridge <= 0.0) {
+		return 0.0;
+	}
 	return smoothstep(-550.0, 250.0, ridge - 1000.0 * p.shell.x);
 }
 #endif
@@ -108,7 +113,7 @@ float base_shape_only(vec3 pos, out Deck deck, out float h, out vec3 coord) {
 #ifndef CLOUD_PROC_DEEP
 	if (p.ground.w > 0.0) {
 		// Existing authored maps use the original envelope encoding.
-		deck.coverage = clamp((weather.r + p.shell.z - 1.0)*1.85 + 0.30, 0.0, 1.0);
+		deck.coverage = clamp((weather.r + p.shell.z - 1.0) * 1.85 + 0.30, 0.0, 1.0);
 		deck.bottom = 0.035 + 0.12 * weather.b;
 		span = 0.30 + 0.57 * weather.g + 0.13 * weather.b - deck.bottom;
 		deck.rain = 0.0;
@@ -133,10 +138,14 @@ float base_shape_only(vec3 pos, out Deck deck, out float h, out vec3 coord) {
 	}
 	// CLOUD_TERRAIN only ever increases deck.bottom, so steps already below deck.bottom
 	// can skip both ridge_height texture fetches unconditionally.
-	if (h <= deck.bottom) return 0.0;
+	if (h <= deck.bottom) {
+		return 0.0;
+	}
 #endif
 #ifdef CLOUD_TERRAIN
-	if (deck.coverage <= 0.0 && outside_relief(world, world)) return 0.0;
+	if (deck.coverage <= 0.0 && outside_relief(world, world)) {
+		return 0.0;
+	}
 	float ridge = ridge_height(world);
 	float lift = ridge_lift(ridge);
 	if (lift > 0.0) {
@@ -147,14 +156,20 @@ float base_shape_only(vec3 pos, out Deck deck, out float h, out vec3 coord) {
 	}
 #endif
 	// Sea and terrain can add coverage. Reject only after both contributions.
-	if (deck.coverage <= 0.0) return 0.0;
+	if (deck.coverage <= 0.0) {
+		return 0.0;
+	}
 	deck.inv_span = 1.0 / span;
 #ifndef CLOUD_PROC_DEEP
-	if (sea > 0.0) deck.inv_span = mix(deck.inv_span, 1.0 / (0.30 + 0.52 * wave), sea);
+	if (sea > 0.0) {
+		deck.inv_span = mix(deck.inv_span, 1.0 / (0.30 + 0.52 * wave), sea);
+	}
 #endif
 	deck.inv_span = max(deck.inv_span, 1.0 / (1.0 - deck.bottom));
 	h = (h - deck.bottom) * deck.inv_span;
-	if (h <= 0.0 || h >= 1.0) return 0.0;
+	if (h <= 0.0 || h >= 1.0) {
+		return 0.0;
+	}
 	deck.type = weather.g;
 	deck.gain = (1.0 + 0.65 * weather.a) * p.shell.w;
 	deck.smooth_lo = mix(0.10, 0.055, deck.type);
@@ -167,14 +182,18 @@ float base_shape_only(vec3 pos, out Deck deck, out float h, out vec3 coord) {
 float density_at(vec3 pos, out Deck deck, out float h) {
 	vec3 coord;
 	float cloud = base_shape_only(pos, deck, h, coord);
-	if (cloud <= 0.0) return 0.0;
+	if (cloud <= 0.0) {
+		return 0.0;
+	}
 	// Carve the silhouette more strongly than the dense core.
 	// Since wisps is strictly in [0, 1], whenever (cloud - bite * (1 - cloud)) * 1.16 >= 1.0,
 	// the clamped density is guaranteed to equal deck.gain regardless of both 3D erosion fetches.
 	float bite = mix(0.35, 0.79, smoothstep(0.12, 0.64, h));
-	if ((cloud - bite * (1.0 - cloud)) * 1.16 >= 1.0) return deck.gain;
+	if ((cloud - bite * (1.0 - cloud)) * 1.16 >= 1.0) {
+		return deck.gain;
+	}
 	float storm = p.rain_virga_params.y;
-	vec3 q = coord*0.5;
+	vec3 q = coord * 0.5;
 	q.y += 0.035 * storm * p.rain_virga_params.z;
 	vec4 warp = textureLod(erosion_tex, q, 0.0);
 	vec2 curl = (warp.ga * 2.0 - 1.0) * 0.55;
@@ -190,14 +209,18 @@ float shadow_density_fast(vec3 pos, vec3 offset, Deck deck) {
 	float altitude = p.eye.y + sp.y + dot(sp.xz, sp.xz) * p.shadow_meta.x;
 	float h_raw = (altitude - p.shell.x) * p.shadow_meta.y;
 	float h = (h_raw - deck.bottom) * deck.inv_span;
-	if (h <= 0.0 || h >= 1.0) return 0.0;
+	if (h <= 0.0 || h >= 1.0) {
+		return 0.0;
+	}
 	vec2 cxz = sp.xz + p.shadow_meta.zw + h_raw * p.wind.zw;
 	return shape(vec3(cxz.x, altitude, cxz.y), h, deck);
 }
 
 float shadow_depth(vec3 pos, int body, bool high, Deck deck) {
 	float scale = p.shell.y * (high ? 0.032 : 0.12) * 3.8 * deck.gain;
-	if (scale <= 0.0) return 0.0;
+	if (scale <= 0.0) {
+		return 0.0;
+	}
 	float tau;
 	if (high) {
 		tau = shadow_density_fast(pos, p.shadow_taps[body].shadow_tap_hi[0].xyz, deck);
@@ -207,11 +230,15 @@ float shadow_depth(vec3 pos, int body, bool high, Deck deck) {
 #ifdef CLOUD_HALF_ORDERS
 		// All taps are nonnegative. Even the slowest order is below 2^-26
 		// at depth 200, safely below half the smallest binary16 subnormal.
-		if (tau * scale >= 200.0) return tau * scale;
+		if (tau * scale >= 200.0) {
+			return tau * scale;
+		}
 #endif
 		tau += 16.0 * shadow_density_fast(pos, p.shadow_taps[body].shadow_tap_hi[4].xyz, deck);
 #ifdef CLOUD_HALF_ORDERS
-		if (tau * scale >= 200.0) return tau * scale;
+		if (tau * scale >= 200.0) {
+			return tau * scale;
+		}
 #endif
 		tau += 31.25 * shadow_density_fast(pos, p.shadow_taps[body].shadow_tap_hi[5].xyz, deck);
 	} else {
@@ -265,10 +292,15 @@ vec4 scattering(float mu) {
 	float a = 1.0, c = 1.0;
 	for (int i = 0; i < 4; ++i) {
 		float order = a * mix(hg(mu, -0.35 * c), hg(mu, 0.82 * c), 0.79) / (4.0 * PI);
-		if (i == 0) phase.x = order;
-		else if (i == 1) phase.y = order;
-		else if (i == 2) phase.z = order;
-		else phase.w = order;
+		if (i == 0) {
+			phase.x = order;
+		} else if (i == 1) {
+			phase.y = order;
+		} else if (i == 2) {
+			phase.z = order;
+		} else {
+			phase.w = order;
+		}
 		a *= 0.52;
 		c *= 0.55;
 	}

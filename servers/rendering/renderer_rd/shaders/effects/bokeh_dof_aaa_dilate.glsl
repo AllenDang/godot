@@ -7,7 +7,8 @@ layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
 layout(push_constant, std430) uniform SizePush {
 	ivec2 eff_half;
 	ivec2 eff_tiles;
-} sz;
+}
+sz;
 
 layout(set = 0, binding = 0) uniform sampler2D src_tile;
 layout(set = 0, binding = 1, rgba16f) uniform restrict writeonly image2D dst_tile;

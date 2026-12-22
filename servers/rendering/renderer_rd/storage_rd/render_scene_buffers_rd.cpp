@@ -32,9 +32,9 @@
 #include "render_scene_buffers_rd.compat.inc"
 
 #include "core/object/class_db.h"
+#include "core/os/os.h"
 #include "servers/rendering/renderer_rd/renderer_scene_render_rd.h"
 #include "servers/rendering/renderer_rd/shaders/environment/flora_air_transport_inc.glsl.gen.h"
-#include "core/os/os.h"
 #include "servers/rendering/renderer_rd/storage_rd/light_storage.h"
 #include "servers/rendering/renderer_rd/storage_rd/texture_storage.h"
 #include "servers/rendering/rendering_device_binds.h"
@@ -310,8 +310,7 @@ void RenderSceneBuffersRD::configure(const RenderSceneBuffersConfiguration *p_co
 	}
 	// Use float depth for shutter reprojection, retaining the scene stencil plane.
 	const bool shutter_depth = postfx.motion_blur && !can_be_storage;
-	const RD::DataFormat depth_format = shutter_depth && (depth_usage & RD::TEXTURE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT) ?
-			RD::DATA_FORMAT_D32_SFLOAT_S8_UINT : get_depth_format(resolve_target, false, can_be_storage);
+	const RD::DataFormat depth_format = shutter_depth && (depth_usage & RD::TEXTURE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT) ? RD::DATA_FORMAT_D32_SFLOAT_S8_UINT : get_depth_format(resolve_target, false, can_be_storage);
 	create_texture(RB_SCOPE_BUFFERS, RB_TEX_DEPTH, depth_format, depth_usage, RD::TEXTURE_SAMPLES_1, Size2i(), 0, 1, true, !resolve_target);
 
 	// Create our MSAA buffers.
@@ -831,7 +830,6 @@ void RenderSceneBuffersRD::allocate_blur_textures() {
 	create_texture(RB_SCOPE_BUFFERS, RB_TEX_BLUR_0, get_base_data_format(), usage_bits, RD::TEXTURE_SAMPLES_1, blur_size, view_count, blur0_mipmaps);
 	create_texture(RB_SCOPE_BUFFERS, RB_TEX_BLUR_1, get_base_data_format(), usage_bits, RD::TEXTURE_SAMPLES_1, blur1_size, view_count, blur1_mipmaps);
 }
-
 
 // Data buffers
 

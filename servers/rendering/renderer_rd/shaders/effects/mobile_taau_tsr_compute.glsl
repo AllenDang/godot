@@ -5,8 +5,8 @@
 #define TEMPORAL_INPUT
 #define TEMPORAL_HISTORY
 #include "../half_inc.glsl"
-#include "temporal_reconstruction_inc.glsl"
 #include "temporal_catmull_rom_inc.glsl"
+#include "temporal_reconstruction_inc.glsl"
 
 layout(local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
 
@@ -31,7 +31,8 @@ layout(set = 0, binding = 15) uniform sampler2D dof_coc;
 layout(push_constant, std430) uniform DofCompositePush {
 	ivec2 eff_half;
 	vec2 inv_bg_size;
-} dof_pc;
+}
+dof_pc;
 #endif
 
 // 16 outputs plus a one-texel halo on each side and one extra texel for floor rounding.
@@ -161,14 +162,23 @@ void main() {
 	float z_max = max(max(max(d_mid.x, d_mid.y), max(d_top.y, d_top.x)), max(max(d_top.z, d_mid.z), max(max(d_bot.x, d_bot.y), d_bot.z)));
 	if (z_max > closest_z) {
 		closest_z = z_max;
-		if (d_top.x == z_max) closest = ivec2(cx.x, cy.x);
-		else if (d_top.y == z_max) closest = ivec2(cx.y, cy.x);
-		else if (d_top.z == z_max) closest = ivec2(cx.z, cy.x);
-		else if (d_mid.x == z_max) closest = ivec2(cx.x, cy.y);
-		else if (d_mid.z == z_max) closest = ivec2(cx.z, cy.y);
-		else if (d_bot.x == z_max) closest = ivec2(cx.x, cy.z);
-		else if (d_bot.y == z_max) closest = ivec2(cx.y, cy.z);
-		else closest = ivec2(cx.z, cy.z);
+		if (d_top.x == z_max) {
+			closest = ivec2(cx.x, cy.x);
+		} else if (d_top.y == z_max) {
+			closest = ivec2(cx.y, cy.x);
+		} else if (d_top.z == z_max) {
+			closest = ivec2(cx.z, cy.x);
+		} else if (d_mid.x == z_max) {
+			closest = ivec2(cx.x, cy.y);
+		} else if (d_mid.z == z_max) {
+			closest = ivec2(cx.z, cy.y);
+		} else if (d_bot.x == z_max) {
+			closest = ivec2(cx.x, cy.z);
+		} else if (d_bot.y == z_max) {
+			closest = ivec2(cx.y, cy.z);
+		} else {
+			closest = ivec2(cx.z, cy.z);
+		}
 	}
 
 	// Keep the native and upscale FP16 accumulation orders distinct.
@@ -191,49 +201,49 @@ void main() {
 	bool by2 = (center.y + 1 >= base.y) && (center.y + 1 <= base.y + 1);
 
 #define TSR_CROSS_TAP(m_x, m_y, m_dx2, m_dy2, m_wxs, m_wys, m_wxw, m_wyw, m_in_box, m_out_lum) \
-	{ \
-		hvec3 y = load_y_lds((m_y) + (m_x)); \
-		m_out_lum = y.x; \
-		half r2 = (m_dx2) + (m_dy2); \
-		if (r2 <= half(1.1025)) { \
-			half sharp = ((m_wxs) * (m_wys)) / (half(1.0) + half(1.5) * max(y.x, half(0.0))); \
-			sum += sharp * y; \
-			mass += sharp; \
-		} \
-		if (m_in_box) { \
-			low = min(low, y); \
-			high = max(high, y); \
-		} \
-		if (r2 <= half(2.25)) { \
-			half w = (m_wxw) * (m_wyw); \
-			hvec3 delta = y - y_center; \
-			weight += w; \
-			dy_sum += w * delta; \
-			dy2_sum += w * (delta * delta); \
-		} \
+	{                                                                                          \
+		hvec3 y = load_y_lds((m_y) + (m_x));                                                   \
+		m_out_lum = y.x;                                                                       \
+		half r2 = (m_dx2) + (m_dy2);                                                           \
+		if (r2 <= half(1.1025)) {                                                              \
+			half sharp = ((m_wxs) * (m_wys)) / (half(1.0) + half(1.5) * max(y.x, half(0.0)));  \
+			sum += sharp * y;                                                                  \
+			mass += sharp;                                                                     \
+		}                                                                                      \
+		if (m_in_box) {                                                                        \
+			low = min(low, y);                                                                 \
+			high = max(high, y);                                                               \
+		}                                                                                      \
+		if (r2 <= half(2.25)) {                                                                \
+			half w = (m_wxw) * (m_wyw);                                                        \
+			hvec3 delta = y - y_center;                                                        \
+			weight += w;                                                                       \
+			dy_sum += w * delta;                                                               \
+			dy2_sum += w * (delta * delta);                                                    \
+		}                                                                                      \
 	}
-#define TSR_CORNER_TAP(m_x, m_y, m_dx2, m_dy2, m_wxs, m_wys, m_wxw, m_wyw, m_in_box) \
-	{ \
-		half r2 = (m_dx2) + (m_dy2); \
-		if ((m_in_box) || r2 <= half(2.25)) { \
-			hvec3 y = load_y_lds((m_y) + (m_x)); \
-			if (r2 <= half(1.1025)) { \
+#define TSR_CORNER_TAP(m_x, m_y, m_dx2, m_dy2, m_wxs, m_wys, m_wxw, m_wyw, m_in_box)              \
+	{                                                                                             \
+		half r2 = (m_dx2) + (m_dy2);                                                              \
+		if ((m_in_box) || r2 <= half(2.25)) {                                                     \
+			hvec3 y = load_y_lds((m_y) + (m_x));                                                  \
+			if (r2 <= half(1.1025)) {                                                             \
 				half sharp = ((m_wxs) * (m_wys)) / (half(1.0) + half(1.5) * max(y.x, half(0.0))); \
-				sum += sharp * y; \
-				mass += sharp; \
-			} \
-			if (m_in_box) { \
-				low = min(low, y); \
-				high = max(high, y); \
-			} \
-			if (r2 <= half(2.25)) { \
-				half w = (m_wxw) * (m_wyw); \
-				hvec3 delta = y - y_center; \
-				weight += w; \
-				dy_sum += w * delta; \
-				dy2_sum += w * (delta * delta); \
-			} \
-		} \
+				sum += sharp * y;                                                                 \
+				mass += sharp;                                                                    \
+			}                                                                                     \
+			if (m_in_box) {                                                                       \
+				low = min(low, y);                                                                \
+				high = max(high, y);                                                              \
+			}                                                                                     \
+			if (r2 <= half(2.25)) {                                                               \
+				half w = (m_wxw) * (m_wyw);                                                       \
+				hvec3 delta = y - y_center;                                                       \
+				weight += w;                                                                      \
+				dy_sum += w * delta;                                                              \
+				dy2_sum += w * (delta * delta);                                                   \
+			}                                                                                     \
+		}                                                                                         \
 	}
 	if (opt_native_1x) {
 		TSR_CORNER_TAP(lx.x, row.x, dx2.x, dy2.x, wx_s.x, wy_s.x, wx_w.x, wy_w.x, by0 && bx0)

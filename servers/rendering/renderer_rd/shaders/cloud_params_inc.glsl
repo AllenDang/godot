@@ -17,10 +17,11 @@ layout(std140, set = 0, binding = 7) uniform Params {
 	vec4 azimuth;
 	ivec4 sweep;
 	vec4 ground; // ground albedo, authored type offset + 1 (0 = generated)
-	vec4 shadow_t, shadow_b; // light plane axes and snapped centre, km
+	vec4 shadow_t, shadow_b; // light plane axes and snapped center, km
 	vec4 lightning_pos_radius;
 	vec4 lightning_color_intensity;
 	vec4 rain_virga_params; // precipitation, storm, seconds, rainbow moisture times intensity
 	ShadowTaps shadow_taps[2]; // sun and moon, selected by incident flux
 	vec4 shadow_meta; // half inverse radius, inverse depth, eye.xz - wind.xy
-} p;
+}
+p;

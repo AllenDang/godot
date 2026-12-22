@@ -1081,7 +1081,6 @@ public:
 	static const char *get_data_format_name(DataFormat p_format) { return FORMAT_NAMES[p_format]; }
 
 protected:
-
 	/*****************/
 	/**** TEXTURE ****/
 	/*****************/

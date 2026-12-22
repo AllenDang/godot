@@ -1,3 +1,33 @@
+/**************************************************************************/
+/*  realtime_hybrid_gi.cpp                                                */
+/**************************************************************************/
+/*                         This file is part of:                          */
+/*                             GODOT ENGINE                               */
+/*                        https://godotengine.org                         */
+/**************************************************************************/
+/* Copyright (c) 2014-present Godot Engine contributors (see AUTHORS.md). */
+/* Copyright (c) 2007-2014 Juan Linietsky, Ariel Manzur.                  */
+/*                                                                        */
+/* Permission is hereby granted, free of charge, to any person obtaining  */
+/* a copy of this software and associated documentation files (the        */
+/* "Software"), to deal in the Software without restriction, including    */
+/* without limitation the rights to use, copy, modify, merge, publish,    */
+/* distribute, sublicense, and/or sell copies of the Software, and to     */
+/* permit persons to whom the Software is furnished to do so, subject to  */
+/* the following conditions:                                              */
+/*                                                                        */
+/* The above copyright notice and this permission notice shall be         */
+/* included in all copies or substantial portions of the Software.        */
+/*                                                                        */
+/* THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND,        */
+/* EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF     */
+/* MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. */
+/* IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY   */
+/* CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT,   */
+/* TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE      */
+/* SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.                 */
+/**************************************************************************/
+
 #include "servers/rendering/renderer_rd/storage_rd/material_storage.h"
 #include "servers/rendering/renderer_rd/storage_rd/render_scene_data_rd.h"
 /**************************************************************************/
@@ -31,13 +61,12 @@
 /**************************************************************************/
 
 #include "realtime_hybrid_gi.h"
-#include "servers/rendering/renderer_rd/effects/exposure_histogram.h"
-#include "water_render_contract.h"
-#include "servers/rendering/renderer_rd/framebuffer_cache_rd.h"
-#include "servers/rendering/renderer_rd/renderer_scene_render_rd.h"
 
 #include "core/object/callable_mp.h"
+#include "servers/rendering/renderer_rd/ange_unified/water_render_contract.h"
+#include "servers/rendering/renderer_rd/effects/exposure_histogram.h"
 #include "servers/rendering/renderer_rd/framebuffer_cache_rd.h"
+#include "servers/rendering/renderer_rd/renderer_scene_render_rd.h"
 #include "servers/rendering/renderer_rd/uniform_set_cache_rd.h"
 #include "servers/rendering/rendering_device.h"
 #include "servers/rendering/rendering_server_globals.h"
@@ -478,7 +507,8 @@ void RealtimeHybridGI::prepare_pyramid(Ref<RenderSceneBuffersRD> p_rb, ScreenGIH
 	const Size2i size = p_rb->get_internal_size();
 	const Size2i half(MAX(1, size.x / 2), MAX(1, size.y / 2));
 	const int chain = Image::get_image_required_mipmaps(half.x, half.y, Image::FORMAT_RF) + 1;
-	const int levels = water ? chain : screen_trace ? MIN(5, chain) : 1;
+	const int levels = water ? chain : screen_trace ? MIN(5, chain)
+													: 1;
 	const bool use_guide = p_quality.screen_bounce && filter && guide_supported;
 	const bool need_denoise_mid = screen_trace && filter && !ao_only && p_quality.spatial_filter;
 	ScreenGIHistory::CachedResources &rc = r_screen_history.cache;
@@ -573,8 +603,9 @@ void RealtimeHybridGI::prepare_pyramid(Ref<RenderSceneBuffersRD> p_rb, ScreenGIH
 			for (int slot = 0; slot < 2; ++slot) {
 				const StringName &name = colors[water ? slot : 0];
 				rc.radiance_tex[slot] = p_rb->get_texture(ctx, name);
-				for (int l = 0; l < levels; ++l)
+				for (int l = 0; l < levels; ++l) {
 					rc.radiance_mip[slot][l] = p_rb->get_texture_slice(ctx, name, 0, l);
+				}
 			}
 		}
 		if (use_guide) {
@@ -738,7 +769,9 @@ void RealtimeHybridGI::reduce_pyramid(ScreenGIHistory::CachedResources &rc, uint
 }
 
 void WaterReflectionBuffers::prepare(Ref<RenderSceneBuffersRD> rb, Size2i extent, int quality) {
-	if (size == extent && tier == quality) return;
+	if (size == extent && tier == quality) {
+		return;
+	}
 	auto *rd = RD::get_singleton();
 	if (dispatch.is_null() && rd->get_device_capabilities().fragment_stores_and_atomics) {
 		dispatch = rd->storage_buffer_create(16, {}, RD::STORAGE_BUFFER_USAGE_DISPATCH_INDIRECT);
@@ -807,28 +840,16 @@ RID RealtimeHybridGI::reflect_water(WaterReflectionBuffers &r, const ScreenGIHis
 		const auto shadow = rd->texture_get_format(rt.shadow);
 		push.sky_max_lod = (RendererSceneRenderRD::get_singleton()->is_using_radiance_octmap_array() ? sky.array_layers : sky.mipmaps) - 1;
 		push.shadow_size = Size2i(shadow.width, shadow.height);
-		dispatch(water_reflect_trace_rt_pipeline, sets->get_cache(water_reflect_trace_shader.version_get_shader(water_reflect_trace_version, 1), 0,
-				voxels, volume, ubo, depth, camera, normal, hiz, radiance,
-				RD::Uniform(RD::UNIFORM_TYPE_TEXTURE, 8, rt.sky), RD::Uniform(RD::UNIFORM_TYPE_TEXTURE, 9, rt.next_sky),
-				RD::Uniform(RD::UNIFORM_TYPE_ACCELERATION_STRUCTURE, 10, rt.tlas), RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 11, rt.materials),
-				raw, distance, RD::Uniform(RD::UNIFORM_TYPE_SAMPLER, 14, water_mip_sampler),
-				RD::Uniform(RD::UNIFORM_TYPE_UNIFORM_BUFFER_DYNAMIC, 15, rt.scene), RD::Uniform(RD::UNIFORM_TYPE_UNIFORM_BUFFER, 16, rt.lights),
-				sample(17, rt.shadow_sampler, rt.shadow), sample(18, linear_sampler, rt.probes), full, lake, exposure));
+		dispatch(water_reflect_trace_rt_pipeline, sets->get_cache(water_reflect_trace_shader.version_get_shader(water_reflect_trace_version, 1), 0, voxels, volume, ubo, depth, camera, normal, hiz, radiance, RD::Uniform(RD::UNIFORM_TYPE_TEXTURE, 8, rt.sky), RD::Uniform(RD::UNIFORM_TYPE_TEXTURE, 9, rt.next_sky), RD::Uniform(RD::UNIFORM_TYPE_ACCELERATION_STRUCTURE, 10, rt.tlas), RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 11, rt.materials), raw, distance, RD::Uniform(RD::UNIFORM_TYPE_SAMPLER, 14, water_mip_sampler), RD::Uniform(RD::UNIFORM_TYPE_UNIFORM_BUFFER_DYNAMIC, 15, rt.scene), RD::Uniform(RD::UNIFORM_TYPE_UNIFORM_BUFFER, 16, rt.lights), sample(17, rt.shadow_sampler, rt.shadow), sample(18, linear_sampler, rt.probes), full, lake, exposure));
 	} else {
-		dispatch(water_reflect_trace_pipeline, sets->get_cache(water_reflect_trace_shader.version_get_shader(water_reflect_trace_version, 0), 0,
-				voxels, volume, ubo, depth, camera, normal, hiz, radiance,
-				RD::Uniform(RD::UNIFORM_TYPE_TEXTURE, 8, screen.linear_depth.is_valid() ? screen.linear_depth : fallback_white_2d),
-				RD::Uniform(RD::UNIFORM_TYPE_TEXTURE, 9, screen.radiance.is_valid() ? screen.radiance : fallback_white_2d),
-				RD::Uniform(RD::UNIFORM_TYPE_SAMPLER, 10, nearest_sampler), RD::Uniform(RD::UNIFORM_TYPE_SAMPLER, 11, linear_sampler), raw, distance, full, lake, exposure));
+		dispatch(water_reflect_trace_pipeline, sets->get_cache(water_reflect_trace_shader.version_get_shader(water_reflect_trace_version, 0), 0, voxels, volume, ubo, depth, camera, normal, hiz, radiance, RD::Uniform(RD::UNIFORM_TYPE_TEXTURE, 8, screen.linear_depth.is_valid() ? screen.linear_depth : fallback_white_2d), RD::Uniform(RD::UNIFORM_TYPE_TEXTURE, 9, screen.radiance.is_valid() ? screen.radiance : fallback_white_2d), RD::Uniform(RD::UNIFORM_TYPE_SAMPLER, 10, nearest_sampler), RD::Uniform(RD::UNIFORM_TYPE_SAMPLER, 11, linear_sampler), raw, distance, full, lake, exposure));
 	}
 	const uint32_t dst = 1 - r.ping;
 	// Full-resolution shading may hit a thin surface missed by the prepass.
 	// Zero alpha also rejects history on re-entry after an empty dispatch.
 	rd->texture_clear(r.water_refl_history[dst], Color(0, 0, 0, 0), 0, 1, 0, 1);
 	RENDER_TIMESTAMP("Water Reflect Denoise");
-	dispatch(water_reflect_denoise_pipeline, sets->get_cache(water_reflect_denoise_shader.version_get_shader(water_reflect_denoise_version, 0), 0,
-			ubo, depth, camera, normal, sample(6, nearest_sampler, r.water_refl_raw), sample(7, nearest_sampler, r.water_refl_hit_dist),
-			sample(8, linear_sampler, r.water_refl_history[r.ping]), RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 9, r.water_refl_history[dst])));
+	dispatch(water_reflect_denoise_pipeline, sets->get_cache(water_reflect_denoise_shader.version_get_shader(water_reflect_denoise_version, 0), 0, ubo, depth, camera, normal, sample(6, nearest_sampler, r.water_refl_raw), sample(7, nearest_sampler, r.water_refl_hit_dist), sample(8, linear_sampler, r.water_refl_history[r.ping]), RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 9, r.water_refl_history[dst])));
 	r.ping = dst;
 	r.frame = cache.produced_frame;
 	return r.water_refl_history[dst];
@@ -901,7 +922,9 @@ RID RealtimeHybridGI::project_water_shafts(Ref<RenderSceneBuffersRD> rb, RID uni
 	static_assert(sizeof(Camera) == 128);
 	copy_proj(projection.inverse(), pc.inverse);
 	for (int i = 0; i < 3; ++i) {
-		for (int j = 0; j < 3; ++j) pc.rows[i][j] = camera.basis[i][j];
+		for (int j = 0; j < 3; ++j) {
+			pc.rows[i][j] = camera.basis[i][j];
+		}
 		pc.rows[i][3] = camera.origin[i];
 	}
 	pc.time = time;
@@ -946,7 +969,9 @@ RID RealtimeHybridGI::project_water_shafts(Ref<RenderSceneBuffersRD> rb, RID uni
 RID RealtimeHybridGI::project_caustics(Ref<RenderSceneBuffersRD> rb, WaterCausticsCache &previous, int size, RID detail, const Vector3 &sun, float time, Vector4 wind, RID normals, Vector2 sea_origin, Vector2 center) {
 	const StringName ctx = SNAME("ange_water_caustics");
 	const StringName name = SNAME("water_caustics_map");
-	if (rb->has_texture(ctx, name) && rb->get_texture_slice_size(ctx, name, 0).x != size) rb->clear_context(ctx);
+	if (rb->has_texture(ctx, name) && rb->get_texture_slice_size(ctx, name, 0).x != size) {
+		rb->clear_context(ctx);
+	}
 	// The render buffer owns the image and caches its single-level views.
 	// clear_context releases them together on resize, including dependent sets.
 	constexpr int levels = WaterRenderContract::caustic_levels;
@@ -1014,7 +1039,9 @@ RID RealtimeHybridGI::project_lake(Ref<RenderSceneBuffersRD> rb, ScreenGIHistory
 	if (pc.bound_count) {
 		const uint32_t bytes = layer_bounds.size() * sizeof(float);
 		if (bytes > ppr_bounds_capacity) {
-			if (ppr_bounds.is_valid()) rd->free_rid(ppr_bounds);
+			if (ppr_bounds.is_valid()) {
+				rd->free_rid(ppr_bounds);
+			}
 			ppr_bounds_capacity = Math::next_power_of_2(bytes);
 			ppr_bounds = rd->storage_buffer_create(ppr_bounds_capacity);
 		}
@@ -1028,7 +1055,7 @@ RID RealtimeHybridGI::project_lake(Ref<RenderSceneBuffersRD> rb, ScreenGIHistory
 		if (variant == 2 || set.is_null() || !rd->uniform_set_is_valid(set)) {
 			const RID shader = ppr_shader.version_get_shader(ppr_version, variant);
 			const RD::Uniform target(RD::UNIFORM_TYPE_IMAGE, 0, winners);
-			const RD::Uniform depth(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 1, {nearest_sampler, cache.depth_mip[cache.produced_slot][0]});
+			const RD::Uniform depth(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 1, { nearest_sampler, cache.depth_mip[cache.produced_slot][0] });
 			const RD::Uniform params(RD::UNIFORM_TYPE_UNIFORM_BUFFER, 4, screen_params_ubo);
 			auto *sets = UniformSetCacheRD::get_singleton();
 			if (pass == 0) {
@@ -1042,7 +1069,7 @@ RID RealtimeHybridGI::project_lake(Ref<RenderSceneBuffersRD> rb, ScreenGIHistory
 						RD::Uniform(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 7, { nearest_sampler, cache.produced_exposure }));
 			} else {
 				set = sets->get_cache(shader, 0, target, depth,
-						RD::Uniform(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 2, {linear_sampler, cache.radiance_mip[cache.produced_slot][0]}),
+						RD::Uniform(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 2, { linear_sampler, cache.radiance_mip[cache.produced_slot][0] }),
 						RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 3, reflection), params);
 			}
 		}
@@ -1676,7 +1703,9 @@ RID RealtimeHybridGI::prepare_transparent_depth(Ref<RenderSceneBuffersRD> p_rb, 
 
 void RealtimeHybridGI::light_local_fog(RID p_volumes, uint32_t p_count, const AngeUnifiedParamsUBO &p_view,
 		const Color &p_ambient, RID p_distant_sky, bool p_has_probes) {
-	if (!p_count) return;
+	if (!p_count) {
+		return;
+	}
 	RD *rd = RD::get_singleton();
 	if (fog_version.is_null()) {
 		fog_shader.initialize({ "" });

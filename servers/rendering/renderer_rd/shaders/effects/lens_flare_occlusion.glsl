@@ -7,7 +7,7 @@ layout(local_size_x = 16, local_size_y = 1) in;
 layout(set = 0, binding = 0, std140) uniform OcclusionParams {
 	mat4 inv_projection;
 	vec4 pos_uv_z_radius[16]; // xy = screen UV, z = linear view Z (0 for directional sun), w = probe UV radius
-	vec4 color_type[16];      // rgb = linear color * energy, w < 0.5 ? directional sun : local light
+	vec4 color_type[16]; // rgb = linear color * energy, w < 0.5 ? directional sun : local light
 	uint count;
 	float ema_alpha;
 	float z_near;
@@ -18,7 +18,8 @@ layout(set = 0, binding = 0, std140) uniform OcclusionParams {
 	uint pad;
 	vec2 depth_uv_scale;
 	vec2 depth_uv_max;
-} params;
+}
+params;
 
 layout(set = 0, binding = 1) uniform sampler2D depth_tex;
 layout(set = 0, binding = 2) uniform sampler2D vis_prev;

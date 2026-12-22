@@ -4834,7 +4834,9 @@ void RendererSceneCull::update() {
 		Scenario *s = scenario_owner.get_or_null(rids[i]);
 		s->indexers[Scenario::INDEXER_GEOMETRY].optimize_incremental(indexer_update_iterations);
 		s->indexers[Scenario::INDEXER_VOLUMES].optimize_incremental(indexer_update_iterations);
-		if (!s->local_fog.is_empty()) s->local_fog.optimize_incremental(indexer_update_iterations);
+		if (!s->local_fog.is_empty()) {
+			s->local_fog.optimize_incremental(indexer_update_iterations);
+		}
 	}
 	scene_render->update();
 	update_dirty_instances();

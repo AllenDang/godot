@@ -2,8 +2,8 @@
 #version 450
 #VERSION_DEFINES
 
-#include "../hemioct_cloud_inc.glsl"
 #include "../cloud_params_inc.glsl"
+#include "../hemioct_cloud_inc.glsl"
 layout(local_size_x = 8, local_size_y = 8) in;
 layout(set = 0, binding = 0, rgba16f) uniform writeonly image2D reflection;
 layout(set = 0, binding = 1) uniform sampler2D terrain;
@@ -14,7 +14,8 @@ layout(push_constant, std430) uniform Mirror {
 	vec4 rect, horizon_rect, heights;
 	vec4 eye_level, origin, du, dv;
 	ivec4 dispatch_rect;
-} camera;
+}
+camera;
 const float PI = 3.14159265;
 #include "../cloud_sky_view_inc.glsl"
 
@@ -40,15 +41,16 @@ shared vec2 s_inv_size;
 void main() {
 	if (gl_LocalInvocationIndex == 0u) {
 		s_zenith_sky = 0.55 * sky_radiance(vec3(0.0, 1.0, 0.0));
-		s_sun_col = max(p.sun.w, 0.0) * smoothstep(-0.04, 0.04, p.sun.y)
-				* mix(vec3(1.0, 0.48, 0.22), vec3(1.0), smoothstep(0.0, 0.38, p.sun.y)) / PI;
+		s_sun_col = max(p.sun.w, 0.0) * smoothstep(-0.04, 0.04, p.sun.y) * mix(vec3(1.0, 0.48, 0.22), vec3(1.0), smoothstep(0.0, 0.38, p.sun.y)) / PI;
 		s_stop_h = max(camera.heights.x + camera.heights.y, camera.heights.w);
 		s_inv_size = 1.0 / vec2(imageSize(reflection));
 	}
 	barrier();
 
 	ivec2 id = ivec2(gl_GlobalInvocationID.xy) + camera.dispatch_rect.xy;
-	if (any(greaterThanEqual(id, camera.dispatch_rect.xy + camera.dispatch_rect.zw))) return;
+	if (any(greaterThanEqual(id, camera.dispatch_rect.xy + camera.dispatch_rect.zw))) {
+		return;
+	}
 	vec2 uv = (vec2(id) + 0.5) * s_inv_size;
 	vec3 ray = normalize(camera.origin.xyz + uv.x * camera.du.xyz + uv.y * camera.dv.xyz);
 	if (ray.y <= 0.0001) {
@@ -69,8 +71,11 @@ void main() {
 			for (int j = 0; j < 5; ++j) {
 				float mid = 0.5 * (last + t);
 				q = eye + ray * mid;
-				if (q.y > elevation(q.xz)) last = mid;
-				else t = mid;
+				if (q.y > elevation(q.xz)) {
+					last = mid;
+				} else {
+					t = mid;
+				}
 			}
 			hit = true;
 			break;

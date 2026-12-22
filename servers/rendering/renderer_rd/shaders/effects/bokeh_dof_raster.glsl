@@ -14,7 +14,8 @@ layout(push_constant, std430) uniform Params {
 	float near_transition, far_transition, radius, phase;
 	uint near_enabled, far_enabled, orthogonal, temporal;
 	uint eff_full_packed, eff_half_packed, eff_tiles_packed, pad;
-} params;
+}
+params;
 
 ivec2 unpack_size(uint packed) {
 	return ivec2(packed & 0xffffu, packed >> 16u);
@@ -25,7 +26,7 @@ layout(set = 0, binding = 1) uniform sampler2D depth_buffer;
 float coc(ivec2 p) {
 	float z = texelFetch(depth_buffer, p, 0).r;
 	float d = params.orthogonal != 0u ? mix(params.far_z, params.near_z, z)
-			: params.near_z * params.far_z / mix(params.near_z, params.far_z, z);
+									  : params.near_z * params.far_z / mix(params.near_z, params.far_z, z);
 	bool near_layer = params.near_enabled != 0u && d < params.near_focus;
 	float delta = near_layer ? params.near_focus - d : d - params.far_focus;
 	if (!near_layer && (params.far_enabled == 0u || delta <= 0.0)) {
@@ -137,7 +138,9 @@ void main() {
 	far_layer = far_sum / float(taps);
 #elif defined(COMPOSITE)
 	vec2 bounds = texelFetch(tile_bounds, p / 16, 0).rg;
-	if (max(-bounds.x, bounds.y) < 0.5) discard;
+	if (max(-bounds.x, bounds.y) < 0.5) {
+		discard;
+	}
 	vec2 half_pos = clamp(gl_FragCoord.xy * 0.5, vec2(0.5), vec2(unpack_size(params.eff_half_packed)) - 0.5);
 	vec2 uv = half_pos / vec2(textureSize(source, 0));
 	vec4 near_layer = textureLod(source, uv, 0.0);

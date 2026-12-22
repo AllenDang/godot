@@ -150,4 +150,3 @@ vec3 srgb_to_linear(vec3 color) {
 	const vec3 a = vec3(0.055f);
 	return mix(pow((color.rgb + a) * (1.0f / (vec3(1.0f) + a)), vec3(2.4f)), color.rgb * (1.0f / 12.92f), lessThan(color.rgb, vec3(0.04045f)));
 }
-

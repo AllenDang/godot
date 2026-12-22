@@ -2,13 +2,17 @@
 #version 450
 #VERSION_DEFINES
 #include "../half_inc.glsl"
-layout(push_constant,std430) uniform Settings { int axis; float alpha; } settings;
-layout(rg16f,set=0,binding=1) uniform writeonly image3D dst;
+layout(push_constant, std430) uniform Settings {
+	int axis;
+	float alpha;
+}
+settings;
+layout(rg16f, set = 0, binding = 1) uniform writeonly image3D dst;
 #ifdef BLUR
-layout(local_size_x=4,local_size_y=4,local_size_z=4) in;
-layout(set=0,binding=0) uniform sampler3D src;
+layout(local_size_x = 4, local_size_y = 4, local_size_z = 4) in;
+layout(set = 0, binding = 0) uniform sampler3D src;
 #ifdef TEMPORAL
-layout(set=0,binding=2) uniform sampler3D previous;
+layout(set = 0, binding = 2) uniform sampler3D previous;
 #endif
 void main() {
 	ivec3 p = ivec3(gl_GlobalInvocationID);
@@ -16,13 +20,11 @@ void main() {
 	hvec2 result;
 	if (settings.axis == 2) {
 		// Edge-preserving range kernel (~0.90 EV bin spacing over [-14, +14] EV).
-		hvec2 sum = hvec2(texelFetch(src, clamp(p - dir, ivec3(0), ivec3(15, 11, 31)), 0).rg)
-				+ half(6.0) * hvec2(texelFetch(src, p, 0).rg)
-				+ hvec2(texelFetch(src, clamp(p + dir, ivec3(0), ivec3(15, 11, 31)), 0).rg);
+		hvec2 sum = hvec2(texelFetch(src, clamp(p - dir, ivec3(0), ivec3(15, 11, 31)), 0).rg) + half(6.0) * hvec2(texelFetch(src, p, 0).rg) + hvec2(texelFetch(src, clamp(p + dir, ivec3(0), ivec3(15, 11, 31)), 0).rg);
 		result = sum * half(0.125);
 	} else {
 		hvec2 sum = hvec2(0.0);
-		for(int i=-2;i<=2;i++) {
+		for (int i = -2; i <= 2; i++) {
 			half w = i == 0 ? half(6.0) : (abs(i) == 1 ? half(4.0) : half(1.0));
 			sum += hvec2(texelFetch(src, clamp(p + i * dir, ivec3(0), ivec3(15, 11, 31)), 0).rg) * w;
 		}
@@ -37,8 +39,8 @@ void main() {
 	imageStore(dst, p, vec4(vec2(result), 0.0, 0.0));
 }
 #else
-layout(local_size_x=64) in;
-layout(set=0,binding=0) uniform sampler2D src;
+layout(local_size_x = 64) in;
+layout(set = 0, binding = 0) uniform sampler2D src;
 // Half-precision LDS cuts shared memory from 16 KiB -> 8 KiB (2x workgroup occupancy on Adreno/Mali);
 // per-lane accumulation stays well within FP16 range (<2000) and final 64-lane sum stays FP32.
 shared hvec2 bins[32][64];

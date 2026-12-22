@@ -6,15 +6,21 @@ float water_receiver_surface_y_above(vec3 wp) {
 		vec4 y = textureGather(sampler2D(water_height_grid, SAMPLER_LINEAR_CLAMP), uv, 0);
 		// Any convex combination of y is <= max(y), so dry/above-water receivers early-out before weighting.
 		float ymax = max(max(y.x, y.y), max(y.z, y.w));
-		if (ymax <= -1e4 || ymax <= wp.y + 0.08) return -65504.0;
+		if (ymax <= -1e4 || ymax <= wp.y + 0.08) {
+			return -65504.0;
+		}
 		float ymin = min(min(y.x, y.y), min(y.z, y.w));
 		// Flat open water surface (99% of ocean/lake/lagoon seabed): all 4 valid corners share one elevation.
-		if (ymin > -1e4 && ymax - ymin <= 1e-4) return y.x;
+		if (ymin > -1e4 && ymax - ymin <= 1e-4) {
+			return y.x;
+		}
 		hvec2 f = hvec2(fract(uv * vec2(bounds.w, ange_unified.gi_cascade_scroll_offset[2].y) - 0.5));
 		hvec4 weights = hvec4(half(1.0) - f.x, f.x, f.x, half(1.0) - f.x) * hvec4(f.y, f.y, half(1.0) - f.y, half(1.0) - f.y);
 		weights *= hvec4(greaterThan(y, vec4(-1e4)));
 		half total = dot(weights, hvec4(1.0));
-		if (total > half(0.0)) return dot(vec4(weights), y) / float(total);
+		if (total > half(0.0)) {
+			return dot(vec4(weights), y) / float(total);
+		}
 	} else if (ange_unified.water_extinction.w != 0.0) {
 		return ange_unified.water_scatter.w;
 	}
@@ -27,14 +33,20 @@ float water_receiver_surface_y(vec2 xz) {
 	if (bounds.w > 0.5 && all(greaterThanEqual(uv, vec2(0.0))) && all(lessThan(uv, vec2(1.0)))) {
 		vec4 y = textureGather(sampler2D(water_height_grid, SAMPLER_LINEAR_CLAMP), uv, 0);
 		float ymax = max(max(y.x, y.y), max(y.z, y.w));
-		if (ymax <= -1e4) return -65504.0;
+		if (ymax <= -1e4) {
+			return -65504.0;
+		}
 		float ymin = min(min(y.x, y.y), min(y.z, y.w));
-		if (ymin > -1e4 && ymax - ymin <= 1e-4) return y.x;
+		if (ymin > -1e4 && ymax - ymin <= 1e-4) {
+			return y.x;
+		}
 		hvec2 f = hvec2(fract(uv * vec2(bounds.w, ange_unified.gi_cascade_scroll_offset[2].y) - 0.5));
 		hvec4 weights = hvec4(half(1.0) - f.x, f.x, f.x, half(1.0) - f.x) * hvec4(f.y, f.y, half(1.0) - f.y, half(1.0) - f.y);
 		weights *= hvec4(greaterThan(y, vec4(-1e4)));
 		half total = dot(weights, hvec4(1.0));
-		if (total > half(0.0)) return dot(vec4(weights), y) / float(total);
+		if (total > half(0.0)) {
+			return dot(vec4(weights), y) / float(total);
+		}
 	} else if (ange_unified.water_extinction.w != 0.0) {
 		return ange_unified.water_scatter.w;
 	}
@@ -49,17 +61,25 @@ vec2 water_receiver_heights_at(vec3 wp) {
 	vec2 uv = (wp.xz - bounds.xy) * bounds.z;
 	if (bounds.w > 0.5 && all(greaterThanEqual(uv, vec2(0.0))) && all(lessThan(uv, vec2(1.0)))) {
 		vec4 y = textureGather(sampler2D(water_height_grid, SAMPLER_LINEAR_CLAMP), uv, 0);
-		if (all(lessThanEqual(y, vec4(-1e4)))) return vec2(-65504.0);
+		if (all(lessThanEqual(y, vec4(-1e4)))) {
+			return vec2(-65504.0);
+		}
 		// Deeply submerged receiver (wp.y <= min_valid(y) - 0.15): wet band cannot trigger -> skip gather(1) & weighting.
-		if (all(greaterThan(y, vec4(wp.y + 0.15)))) return vec2(-65504.0);
+		if (all(greaterThan(y, vec4(wp.y + 0.15)))) {
+			return vec2(-65504.0);
+		}
 		vec4 top = textureGather(sampler2D(water_height_grid, SAMPLER_LINEAR_CLAMP), uv, 1);
 		// Strictly above max(top) + 0.28 or zero wet band everywhere in 2x2 footprint -> skip weighting.
-		if (all(lessThanEqual(top, vec4(wp.y - 0.28))) || all(lessThanEqual(top, y))) return vec2(-65504.0);
+		if (all(lessThanEqual(top, vec4(wp.y - 0.28))) || all(lessThanEqual(top, y))) {
+			return vec2(-65504.0);
+		}
 		hvec2 f = hvec2(fract(uv * vec2(bounds.w, ange_unified.gi_cascade_scroll_offset[2].y) - 0.5));
 		hvec4 weights = hvec4(half(1.0) - f.x, f.x, f.x, half(1.0) - f.x) * hvec4(f.y, f.y, half(1.0) - f.y, half(1.0) - f.y);
 		weights *= hvec4(greaterThan(y, vec4(-1e4)));
 		half total = dot(weights, hvec4(1.0));
-		if (total > half(0.0)) return vec2(dot(vec4(weights), y), dot(vec4(weights), top)) / float(total);
+		if (total > half(0.0)) {
+			return vec2(dot(vec4(weights), y), dot(vec4(weights), top)) / float(total);
+		}
 	} else if (ange_unified.water_extinction.w != 0.0) {
 		return vec2(ange_unified.water_scatter.w);
 	}
@@ -71,13 +91,17 @@ vec2 water_receiver_heights(vec2 xz) {
 	vec2 uv = (xz - bounds.xy) * bounds.z;
 	if (bounds.w > 0.5 && all(greaterThanEqual(uv, vec2(0.0))) && all(lessThan(uv, vec2(1.0)))) {
 		vec4 y = textureGather(sampler2D(water_height_grid, SAMPLER_LINEAR_CLAMP), uv, 0);
-		if (all(lessThanEqual(y, vec4(-1e4)))) return vec2(-65504.0);
+		if (all(lessThanEqual(y, vec4(-1e4)))) {
+			return vec2(-65504.0);
+		}
 		vec4 top = textureGather(sampler2D(water_height_grid, SAMPLER_LINEAR_CLAMP), uv, 1);
 		hvec2 f = hvec2(fract(uv * vec2(bounds.w, ange_unified.gi_cascade_scroll_offset[2].y) - 0.5));
 		hvec4 weights = hvec4(half(1.0) - f.x, f.x, f.x, half(1.0) - f.x) * hvec4(f.y, f.y, half(1.0) - f.y, half(1.0) - f.y);
 		weights *= hvec4(greaterThan(y, vec4(-1e4)));
 		half total = dot(weights, hvec4(1.0));
-		if (total > half(0.0)) return vec2(dot(vec4(weights), y), dot(vec4(weights), top)) / float(total);
+		if (total > half(0.0)) {
+			return vec2(dot(vec4(weights), y), dot(vec4(weights), top)) / float(total);
+		}
 	} else if (ange_unified.water_extinction.w != 0.0) {
 		return vec2(ange_unified.water_scatter.w);
 	}
@@ -110,8 +134,7 @@ void water_wet_material(vec3 p, float abs_world_ny, vec2 heights, inout vec3 bas
 	float swell = water_capillary_noise(p.xz * 1.4);
 	float scallop = (mix(swell, grain, 0.32) - 0.5) * 0.28;
 	float top = heights.y + coverage * (mix(scallop, (grain - 0.5) * 0.09, wall) + 0.13 * trails);
-	float wet = coverage * smoothstep(heights.x - 0.15, heights.x - 0.06, p.y)
-			* (1.0 - smoothstep(top - mix(0.28, 0.19, wall), top, p.y));
+	float wet = coverage * smoothstep(heights.x - 0.15, heights.x - 0.06, p.y) * (1.0 - smoothstep(top - mix(0.28, 0.19, wall), top, p.y));
 	float luma = dot(base, vec3(0.2126, 0.7152, 0.0722));
 	vec3 saturated = max(vec3(0.0), base + (base - luma) * 0.16);
 	base = mix(base, saturated * (0.64 - 0.09 * trails), wet);
@@ -121,7 +144,9 @@ void water_wet_material(vec3 p, float abs_world_ny, vec2 heights, inout vec3 bas
 
 vec3 water_receiver_sun(vec3 world, float surface, vec3 sun) {
 	float depth = surface - world.y;
-	if (surface <= -1e4 || depth <= 0.08 || sun.y <= 0.0) return vec3(1.0);
+	if (surface <= -1e4 || depth <= 0.08 || sun.y <= 0.0) {
+		return vec3(1.0);
+	}
 	vec4 cp = ange_unified.water_caustic_params;
 	// Closed-form Snell refraction through horizontal water surface N=(0,1,0) avoids full vec3 refract() register load.
 	const float eta = 1.0 / 1.333;
@@ -138,10 +163,11 @@ vec3 water_receiver_sun(vec3 world, float surface, vec3 sun) {
 			vec2 q = entry / 64.0;
 			const vec2 h = vec2(1.0 / 256.0, 0.0);
 			hvec2 slope = hvec2(
-					textureLod(sampler2D(water_wave_field, SAMPLER_LINEAR_REPEAT), q+h, 0.0).r -
-					textureLod(sampler2D(water_wave_field, SAMPLER_LINEAR_REPEAT), q-h, 0.0).r,
-					textureLod(sampler2D(water_wave_field, SAMPLER_LINEAR_REPEAT), q+h.yx, 0.0).r -
-					textureLod(sampler2D(water_wave_field, SAMPLER_LINEAR_REPEAT), q-h.yx, 0.0).r) * half(2.0);
+								  textureLod(sampler2D(water_wave_field, SAMPLER_LINEAR_REPEAT), q + h, 0.0).r -
+										  textureLod(sampler2D(water_wave_field, SAMPLER_LINEAR_REPEAT), q - h, 0.0).r,
+								  textureLod(sampler2D(water_wave_field, SAMPLER_LINEAR_REPEAT), q + h.yx, 0.0).r -
+										  textureLod(sampler2D(water_wave_field, SAMPLER_LINEAR_REPEAT), q - h.yx, 0.0).r) *
+					half(2.0);
 			entry += vec2(slope) * (0.25 * min(depth, 2.2) * float(weight));
 		}
 	}

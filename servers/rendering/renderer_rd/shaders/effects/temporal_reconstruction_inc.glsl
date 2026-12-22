@@ -5,7 +5,8 @@ layout(set = 0, binding = 0, std140) uniform ReconstructionUniforms {
 	float sharpness, orthogonal;
 	vec2 inv_internal_size;
 	vec2 render_size, prev_render_size;
-} params;
+}
+params;
 
 float finite_value(float v) {
 	return isnan(v) || isinf(v) ? 0.0 : v;
@@ -95,14 +96,23 @@ void closest_depth(DepthRows d, ivec3 cx, ivec3 cy, out ivec2 closest, out float
 	// Center wins equal depths, then the first maximum in raster order.
 	if (z_max > z) {
 		z = z_max;
-		if (d.top.x == z) closest = ivec2(cx.x, cy.x);
-		else if (d.top.y == z) closest = ivec2(cx.y, cy.x);
-		else if (d.top.z == z) closest = ivec2(cx.z, cy.x);
-		else if (d.mid.x == z) closest = ivec2(cx.x, cy.y);
-		else if (d.mid.z == z) closest = ivec2(cx.z, cy.y);
-		else if (d.bottom.x == z) closest = ivec2(cx.x, cy.z);
-		else if (d.bottom.y == z) closest = ivec2(cx.y, cy.z);
-		else closest = ivec2(cx.z, cy.z);
+		if (d.top.x == z) {
+			closest = ivec2(cx.x, cy.x);
+		} else if (d.top.y == z) {
+			closest = ivec2(cx.y, cy.x);
+		} else if (d.top.z == z) {
+			closest = ivec2(cx.z, cy.x);
+		} else if (d.mid.x == z) {
+			closest = ivec2(cx.x, cy.y);
+		} else if (d.mid.z == z) {
+			closest = ivec2(cx.z, cy.y);
+		} else if (d.bottom.x == z) {
+			closest = ivec2(cx.x, cy.z);
+		} else if (d.bottom.y == z) {
+			closest = ivec2(cx.y, cy.z);
+		} else {
+			closest = ivec2(cx.z, cy.z);
+		}
 	}
 }
 #endif

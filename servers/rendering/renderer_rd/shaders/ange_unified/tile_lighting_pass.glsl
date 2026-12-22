@@ -648,16 +648,15 @@ void main() {
 				: native_near_fog_ray(gl_FragCoord.xy * scene_data.screen_pixel_size, view_origin, view_ray_dir, view_ray_len, -vertex.z);
 		if (scene_data.height_fog.options.z == 0.0 && !sc_disable_fog() && bool(scene_data.flags & SCENE_DATA_FLAGS_USE_FOG)) {
 			legacy_fog = ange_legacy_fog_process(vertex);
-			native_hfog = air_compose(native_hfog, air_from_fog(vec4(legacy_fog.rgb * legacy_fog.a /
-					max(scene_data.emissive_exposure_normalization, 1e-8), 1.0 - legacy_fog.a)));
+			native_hfog = air_compose(native_hfog, air_from_fog(vec4(legacy_fog.rgb * legacy_fog.a / max(scene_data.emissive_exposure_normalization, 1e-8), 1.0 - legacy_fog.a)));
 		}
 	} else
 #endif
-	if ((tile_view_features & TILE_NATIVE_HEIGHT_FOG) != 0u && scene_data.height_fog.options.z > 0.0) {
+			if ((tile_view_features & TILE_NATIVE_HEIGHT_FOG) != 0u && scene_data.height_fog.options.z > 0.0) {
 		use_native_hfog = true;
 		native_hfog = air_from_fog(scene_data.height_fog_view.x > 0.0
-				? native_height_fog_process(vertex)
-				: native_height_fog_process_ray(view_origin, view_ray_dir, view_ray_len));
+						? native_height_fog_process(vertex)
+						: native_height_fog_process_ray(view_origin, view_ray_dir, view_ray_len));
 	} else if (!sc_disable_fog() && bool(scene_data.flags & SCENE_DATA_FLAGS_USE_FOG)) {
 		legacy_fog = ange_legacy_fog_process(vertex);
 	}
@@ -1545,14 +1544,13 @@ void main() {
 					: native_near_fog_ray(gl_FragCoord.xy * scene_data.screen_pixel_size, view_origin, view_ray_dir, view_ray_len, -vertex.z);
 			if (scene_data.height_fog.options.z == 0.0 && !sc_disable_fog() && bool(scene_data.flags & SCENE_DATA_FLAGS_USE_FOG)) {
 				legacy_fog = ange_legacy_fog_process(vertex);
-				native_hfog = air_compose(native_hfog, air_from_fog(vec4(legacy_fog.rgb * legacy_fog.a /
-						max(scene_data.emissive_exposure_normalization, 1e-8), 1.0 - legacy_fog.a)));
+				native_hfog = air_compose(native_hfog, air_from_fog(vec4(legacy_fog.rgb * legacy_fog.a / max(scene_data.emissive_exposure_normalization, 1e-8), 1.0 - legacy_fog.a)));
 			}
 		} else if ((tile_view_features & TILE_NATIVE_HEIGHT_FOG) != 0u && scene_data.height_fog.options.z > 0.0) {
 			use_native_hfog = true;
 			native_hfog = air_from_fog(scene_data.height_fog_view.x > 0.0
-					? native_height_fog_process(vertex)
-					: native_height_fog_process_ray(view_origin, view_ray_dir, view_ray_len));
+							? native_height_fog_process(vertex)
+							: native_height_fog_process_ray(view_origin, view_ray_dir, view_ray_len));
 		} else if (!sc_disable_fog() && bool(scene_data.flags & SCENE_DATA_FLAGS_USE_FOG)) {
 			legacy_fog = ange_legacy_fog_process(vertex);
 		}
@@ -1570,7 +1568,6 @@ void main() {
 			}
 			use_native_hfog = true;
 		}
-
 
 		if (use_native_hfog) {
 			float air_debug = (tile_view_features & TILE_FOG_DEBUG) == 0u ? 0.0 : (scene_data.aerial_perspective.z > 0.0 ? scene_data.aerial_perspective.z : scene_data.height_fog.options.y);

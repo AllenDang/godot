@@ -18,7 +18,8 @@ layout(set = 0, binding = 2, std140) uniform EmitterParams {
 	uint reset;
 	float aspect;
 	uint pad;
-} emitters;
+}
+emitters;
 layout(set = 0, binding = 3) uniform sampler2D flare_vis;
 layout(set = 0, binding = 4) uniform sampler2D halation_src;
 layout(set = 0, binding = 5) uniform sampler2DArray u_exposure;
@@ -35,13 +36,16 @@ layout(push_constant, std430) uniform Params {
 	float halation_scale;
 	int eye;
 	uint pad1, pad2;
-} params;
+}
+params;
 
 const float T_GHOST[8] = float[](0.38, 0.62, 0.90, 1.25, 1.65, 2.15, -0.48, -0.82);
 const vec3 COATING[4] = vec3[](vec3(0.8, 1.08, 1.12), vec3(1.1, 0.82, 1.08), vec3(1.1, 1.1, 0.8), vec3(1.0));
 
 hvec3 bounded(vec2 uv) {
-	if (any(greaterThan(abs(uv - 0.5), vec2(0.5)))) return hvec3(0.0);
+	if (any(greaterThan(abs(uv - 0.5), vec2(0.5)))) {
+		return hvec3(0.0);
+	}
 	return hvec3(textureLod(src, uv, 0.0).rgb);
 }
 
@@ -56,7 +60,9 @@ hvec3 reflections(vec2 uv) {
 	hvec3 ghosts = hvec3(0.0);
 	for (int k = 0; k < 8; ++k) {
 		vec2 g_uv = 0.5 + d * (T_GHOST[k] * scale);
-		if (any(greaterThan(abs(g_uv - 0.5), vec2(0.5)))) continue;
+		if (any(greaterThan(abs(g_uv - 0.5), vec2(0.5)))) {
+			continue;
+		}
 		half rw_b = clamp(half(1.0 - length(g_uv - 0.5) * (1.0 / 0.78)), half(0.0), half(1.0));
 		half rw = rw_b * rw_b;
 		ghosts += dispersed(g_uv, 0.014 * params.ghost_dispersion) * hvec3(COATING[k & 3]) * (half(0.18) * rw);
@@ -91,7 +97,9 @@ hvec3 occluded_emitter_ghosts(vec2 uv) {
 	float h_disp = 0.018 * max(params.ghost_dispersion, 0.25);
 	for (uint i = 0u; i < n; ++i) {
 		half vis = half(texelFetch(flare_vis, ivec2(int(i), 0), 0).r);
-		if (vis <= half(1e-4)) continue;
+		if (vis <= half(1e-4)) {
+			continue;
+		}
 		vec2 e_uv = emitters.pos_uv_z_radius[i].xy;
 		hvec3 e_col = hvec3(min(emitters.color_type[i].rgb * exposure, vec3(8.0))) * vis;
 		vec2 axis_dir = normalize((e_uv - 0.5) * aspect + vec2(1e-6));
@@ -103,7 +111,9 @@ hvec3 occluded_emitter_ghosts(vec2 uv) {
 			float rad = mix(0.032, 0.085, fract(float(k) * 0.37 + 0.19));
 			float inv_rad = 1.0 / rad;
 			// Early-out beyond ~4 radii (exp(-16 * 1.8) < 1e-12).
-			if (dot(dg, dg) > (rad * 4.2 + disp) * (rad * 4.2 + disp)) continue;
+			if (dot(dg, dg) > (rad * 4.2 + disp) * (rad * 4.2 + disp)) {
+				continue;
+			}
 			half r_r = half(length(dg - disp_vec) * inv_rad);
 			half r_g = half(length(dg) * inv_rad);
 			half r_b = half(length(dg + disp_vec) * inv_rad);
@@ -128,7 +138,9 @@ hvec3 occluded_emitter_ghosts(vec2 uv) {
 
 hvec3 eval_starburst(vec2 delta_aspect, int blades, float rot_rad, float intensity, float inv_res_y) {
 	float r = length(delta_aspect);
-	if (r > 0.88 || intensity <= 0.0) return hvec3(0.0);
+	if (r > 0.88 || intensity <= 0.0) {
+		return hvec3(0.0);
+	}
 	int clamped_blades = clamp(blades, 3, 12);
 	int spike_count = (clamped_blades & 1) == 0 ? clamped_blades : (clamped_blades * 2);
 	float theta = atan(delta_aspect.y, delta_aspect.x) + rot_rad;
@@ -151,7 +163,9 @@ hvec3 eval_starburst(vec2 delta_aspect, int blades, float rot_rad, float intensi
 void main() {
 	ivec2 p = ivec2(gl_GlobalInvocationID.xy);
 	ivec2 size = imageSize(dst);
-	if (any(greaterThanEqual(p, size))) return;
+	if (any(greaterThanEqual(p, size))) {
+		return;
+	}
 	vec2 inv_size = 1.0 / vec2(size);
 	vec2 uv = (vec2(p) + 0.5) * inv_size;
 	hvec3 c = hvec3(0.0);
@@ -173,7 +187,9 @@ void main() {
 			float exposure = emitter_exposure();
 			for (uint i = 0u; i < n; ++i) {
 				half vis = (params.occlusion_enabled != 0u) ? half(texelFetch(flare_vis, ivec2(int(i), 0), 0).r) : half(1.0);
-				if (vis <= half(1e-4)) continue;
+				if (vis <= half(1e-4)) {
+					continue;
+				}
 				vec2 e_uv = emitters.pos_uv_z_radius[i].xy;
 				hvec3 e_col = hvec3(min(emitters.color_type[i].rgb * exposure, vec3(6.0))) * vis;
 				c += eval_starburst((uv - e_uv) * aspect, params.aperture_blades, params.blade_rotation_rad, params.starburst_intensity, inv_res_y) * e_col;

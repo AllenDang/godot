@@ -2,8 +2,8 @@
 #version 450
 #VERSION_DEFINES
 #define TEMPORAL_HISTORY
-#include "temporal_reconstruction_inc.glsl"
 #include "temporal_catmull_rom_inc.glsl"
+#include "temporal_reconstruction_inc.glsl"
 
 layout(local_size_x = 8, local_size_y = 8) in;
 layout(set = 0, binding = 1) uniform sampler2D ycocg_color;

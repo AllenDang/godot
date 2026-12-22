@@ -88,14 +88,23 @@ void main() {
 	float z_max = max(max(max(dg00.x, dg00.y), max(dg00.z, dg00.w)), max(max(dg10.z, dg10.y), max(max(dg01.x, dg01.y), d_br)));
 	if (z_max > closest_z) {
 		closest_z = z_max;
-		if (dg00.w == z_max) closest = ivec2(cx.x, cy.x);
-		else if (dg00.z == z_max) closest = ivec2(cx.y, cy.x);
-		else if (dg10.z == z_max) closest = ivec2(cx.z, cy.x);
-		else if (dg00.x == z_max) closest = ivec2(cx.x, cy.y);
-		else if (dg10.y == z_max) closest = ivec2(cx.z, cy.y);
-		else if (dg01.x == z_max) closest = ivec2(cx.x, cy.z);
-		else if (dg01.y == z_max) closest = ivec2(cx.y, cy.z);
-		else closest = ivec2(cx.z, cy.z);
+		if (dg00.w == z_max) {
+			closest = ivec2(cx.x, cy.x);
+		} else if (dg00.z == z_max) {
+			closest = ivec2(cx.y, cy.x);
+		} else if (dg10.z == z_max) {
+			closest = ivec2(cx.z, cy.x);
+		} else if (dg00.x == z_max) {
+			closest = ivec2(cx.x, cy.y);
+		} else if (dg10.y == z_max) {
+			closest = ivec2(cx.z, cy.y);
+		} else if (dg01.x == z_max) {
+			closest = ivec2(cx.x, cy.z);
+		} else if (dg01.y == z_max) {
+			closest = ivec2(cx.y, cy.z);
+		} else {
+			closest = ivec2(cx.z, cy.z);
+		}
 	}
 
 	// Unrolled 3x3 color neighborhood specialized by resolution ratio via compile-time opt_native_1x:
@@ -119,70 +128,70 @@ void main() {
 	bool by1 = (center.y >= base.y) && (center.y <= base.y + 1);
 	bool by2 = (center.y + 1 >= base.y) && (center.y + 1 <= base.y + 1);
 
-#define TSR_CROSS_TAP(m_x, m_y, m_dx2, m_dy2, m_wxs, m_wys, m_wxw, m_wyw, m_in_box, m_out_lum) \
-	{ \
+#define TSR_CROSS_TAP(m_x, m_y, m_dx2, m_dy2, m_wxs, m_wys, m_wxw, m_wyw, m_in_box, m_out_lum)              \
+	{                                                                                                       \
 		hvec3 y = to_perceptual_h(ycocg_h(finite_hdr_h(hvec3(texelFetch(color, ivec2(m_x, m_y), 0).rgb)))); \
-		m_out_lum = y.x; \
-		half r2 = (m_dx2) + (m_dy2); \
-		if (r2 <= half(1.1025)) { \
-			half sharp = ((m_wxs) * (m_wys)) / (half(1.0) + half(1.5) * max(y.x, half(0.0))); \
-			sum += sharp * y; \
-			mass += sharp; \
-		} \
-		if (m_in_box) { \
-			low = min(low, y); \
-			high = max(high, y); \
-		} \
-		if (r2 <= half(2.25)) { \
-			half w = (m_wxw) * (m_wyw); \
-			hvec3 delta = y - y_center; \
-			weight += w; \
-			dy_sum += w * delta; \
-			dy2_sum += w * (delta * delta); \
-		} \
+		m_out_lum = y.x;                                                                                    \
+		half r2 = (m_dx2) + (m_dy2);                                                                        \
+		if (r2 <= half(1.1025)) {                                                                           \
+			half sharp = ((m_wxs) * (m_wys)) / (half(1.0) + half(1.5) * max(y.x, half(0.0)));               \
+			sum += sharp * y;                                                                               \
+			mass += sharp;                                                                                  \
+		}                                                                                                   \
+		if (m_in_box) {                                                                                     \
+			low = min(low, y);                                                                              \
+			high = max(high, y);                                                                            \
+		}                                                                                                   \
+		if (r2 <= half(2.25)) {                                                                             \
+			half w = (m_wxw) * (m_wyw);                                                                     \
+			hvec3 delta = y - y_center;                                                                     \
+			weight += w;                                                                                    \
+			dy_sum += w * delta;                                                                            \
+			dy2_sum += w * (delta * delta);                                                                 \
+		}                                                                                                   \
 	}
-#define TSR_CORNER_TAP(m_x, m_y, m_dx2, m_dy2, m_wxs, m_wys, m_wxw, m_wyw, m_in_box) \
-	{ \
-		half r2 = (m_dx2) + (m_dy2); \
-		if ((m_in_box) || r2 <= half(2.25)) { \
+#define TSR_CORNER_TAP(m_x, m_y, m_dx2, m_dy2, m_wxs, m_wys, m_wxw, m_wyw, m_in_box)                            \
+	{                                                                                                           \
+		half r2 = (m_dx2) + (m_dy2);                                                                            \
+		if ((m_in_box) || r2 <= half(2.25)) {                                                                   \
 			hvec3 y = to_perceptual_h(ycocg_h(finite_hdr_h(hvec3(texelFetch(color, ivec2(m_x, m_y), 0).rgb)))); \
-			if (r2 <= half(1.1025)) { \
-				half sharp = ((m_wxs) * (m_wys)) / (half(1.0) + half(1.5) * max(y.x, half(0.0))); \
-				sum += sharp * y; \
-				mass += sharp; \
-			} \
-			if (m_in_box) { \
-				low = min(low, y); \
-				high = max(high, y); \
-			} \
-			if (r2 <= half(2.25)) { \
-				half w = (m_wxw) * (m_wyw); \
-				hvec3 delta = y - y_center; \
-				weight += w; \
-				dy_sum += w * delta; \
-				dy2_sum += w * (delta * delta); \
-			} \
-		} \
+			if (r2 <= half(1.1025)) {                                                                           \
+				half sharp = ((m_wxs) * (m_wys)) / (half(1.0) + half(1.5) * max(y.x, half(0.0)));               \
+				sum += sharp * y;                                                                               \
+				mass += sharp;                                                                                  \
+			}                                                                                                   \
+			if (m_in_box) {                                                                                     \
+				low = min(low, y);                                                                              \
+				high = max(high, y);                                                                            \
+			}                                                                                                   \
+			if (r2 <= half(2.25)) {                                                                             \
+				half w = (m_wxw) * (m_wyw);                                                                     \
+				hvec3 delta = y - y_center;                                                                     \
+				weight += w;                                                                                    \
+				dy_sum += w * delta;                                                                            \
+				dy2_sum += w * (delta * delta);                                                                 \
+			}                                                                                                   \
+		}                                                                                                       \
 	}
-#define TSR_CORNER_ACCUM(m_raw, m_r2, m_wxs, m_wys, m_wxw, m_wyw, m_in_box) \
-	if ((m_in_box) || (m_r2) <= half(2.25)) { \
-		hvec3 y = to_perceptual_h(ycocg_h(finite_hdr_h(m_raw))); \
-		if ((m_r2) <= half(1.1025)) { \
+#define TSR_CORNER_ACCUM(m_raw, m_r2, m_wxs, m_wys, m_wxw, m_wyw, m_in_box)                   \
+	if ((m_in_box) || (m_r2) <= half(2.25)) {                                                 \
+		hvec3 y = to_perceptual_h(ycocg_h(finite_hdr_h(m_raw)));                              \
+		if ((m_r2) <= half(1.1025)) {                                                         \
 			half sharp = ((m_wxs) * (m_wys)) / (half(1.0) + half(1.5) * max(y.x, half(0.0))); \
-			sum += sharp * y; \
-			mass += sharp; \
-		} \
-		if (m_in_box) { \
-			low = min(low, y); \
-			high = max(high, y); \
-		} \
-		if ((m_r2) <= half(2.25)) { \
-			half w = (m_wxw) * (m_wyw); \
-			hvec3 delta = y - y_center; \
-			weight += w; \
-			dy_sum += w * delta; \
-			dy2_sum += w * (delta * delta); \
-		} \
+			sum += sharp * y;                                                                 \
+			mass += sharp;                                                                    \
+		}                                                                                     \
+		if (m_in_box) {                                                                       \
+			low = min(low, y);                                                                \
+			high = max(high, y);                                                              \
+		}                                                                                     \
+		if ((m_r2) <= half(2.25)) {                                                           \
+			half w = (m_wxw) * (m_wyw);                                                       \
+			hvec3 delta = y - y_center;                                                       \
+			weight += w;                                                                      \
+			dy_sum += w * delta;                                                              \
+			dy2_sum += w * (delta * delta);                                                   \
+		}                                                                                     \
 	}
 
 	if (opt_native_1x) {
@@ -429,7 +438,7 @@ void main() {
 }
 #endif
 #else
-layout(push_constant,std430) uniform Params {
+layout(push_constant, std430) uniform Params {
 	mat4 reprojection;
 	vec2 target_size, inv_target_size, jitter;
 	float near_z, far_z;
@@ -437,70 +446,81 @@ layout(push_constant,std430) uniform Params {
 	vec2 previous_jitter;
 	uint multiview, static_motion;
 	uint render_size_packed, prev_render_size_packed;
-} params;
-vec3 ycocg(vec3 c) { return vec3(dot(c,vec3(.25,.5,.25)),(c.r-c.b)*.5,(-c.r+2.0*c.g-c.b)*.25); }
-vec3 rgb(vec3 c) { return vec3(c.x+c.y-c.z,c.x+c.z,c.x-c.y-c.z); }
+}
+params;
+vec3 ycocg(vec3 c) {
+	return vec3(dot(c, vec3(.25, .5, .25)), (c.r - c.b) * .5, (-c.r + 2.0 * c.g - c.b) * .25);
+}
+vec3 rgb(vec3 c) {
+	return vec3(c.x + c.y - c.z, c.x + c.z, c.x - c.y - c.z);
+}
 vec3 finite_hdr(vec3 c) {
 	return clamp(mix(c, vec3(0.0), isnan(c)), vec3(0.0), vec3(65000.0));
 }
 #ifdef RESTORE_EXPOSURE
-layout(set=0,binding=0) uniform sampler2D radiance;
-layout(set=0,binding=3) uniform sampler2D shading_exposure;
-layout(location=0) out vec4 resolved;
+layout(set = 0, binding = 0) uniform sampler2D radiance;
+layout(set = 0, binding = 3) uniform sampler2D shading_exposure;
+layout(location = 0) out vec4 resolved;
 void main() {
 	resolved = texelFetch(radiance, ivec2(gl_FragCoord.xy), 0);
 	resolved.rgb = finite_hdr(resolved.rgb * texelFetch(shading_exposure, ivec2(0), 0).r);
 }
 #elif defined(CONVERT)
-layout(set=0,binding=1) uniform sampler2D depth;
-layout(set=0,binding=2) uniform sampler2D velocity;
-layout(location=0) out vec4 motion;
-layout(set=0,binding=0) uniform sampler2D color;
+layout(set = 0, binding = 1) uniform sampler2D depth;
+layout(set = 0, binding = 2) uniform sampler2D velocity;
+layout(location = 0) out vec4 motion;
+layout(set = 0, binding = 0) uniform sampler2D color;
 #ifdef NATIVE_CONVERT
-layout(set=0,binding=3) uniform sampler2D shading_exposure;
-layout(set=0,binding=4) uniform sampler2D reactive_in;
-layout(location=1) out vec4 radiance;
-layout(location=2) out float reactive_out;
+layout(set = 0, binding = 3) uniform sampler2D shading_exposure;
+layout(set = 0, binding = 4) uniform sampler2D reactive_in;
+layout(location = 1) out vec4 radiance;
+layout(location = 2) out float reactive_out;
 #else
-layout(set=0,binding=3) uniform sampler2D old_depth;
-layout(location=1) out vec4 mean_color;
-layout(location=2) out vec4 sigma_color;
+layout(set = 0, binding = 3) uniform sampler2D old_depth;
+layout(location = 1) out vec4 mean_color;
+layout(location = 2) out vec4 sigma_color;
 #ifdef SAVE_DEPTH
-layout(location=3) out float saved_depth;
+layout(location = 3) out float saved_depth;
 #endif
 float linear_z(float z) {
-	float n=params.near_z,f=params.far_z;
-	return params.ortho!=0u ? mix(f,n,z) : n*f/(n+z*(f-n));
+	float n = params.near_z, f = params.far_z;
+	return params.ortho != 0u ? mix(f, n, z) : n * f / (n + z * (f - n));
 }
 #endif
 void main() {
-	ivec2 p=ivec2(gl_FragCoord.xy);
-	ivec2 size=ivec2(params.render_size_packed & 0xffffu, params.render_size_packed >> 16u);
-	ivec2 closest=clamp(p,ivec2(0),size-1);
-	float nearest_z=texelFetch(depth,closest,0).r;
+	ivec2 p = ivec2(gl_FragCoord.xy);
+	ivec2 size = ivec2(params.render_size_packed & 0xffffu, params.render_size_packed >> 16u);
+	ivec2 closest = clamp(p, ivec2(0), size - 1);
+	float nearest_z = texelFetch(depth, closest, 0).r;
 #ifdef SAVE_DEPTH
-	saved_depth=nearest_z;
+	saved_depth = nearest_z;
 #endif
-	vec3 mean=vec3(0), m2=vec3(0);
-	for(int i=0;i<9;i++) {
-		ivec2 q=clamp(p+ivec2(i%3-1,i/3-1),ivec2(0),size-1);
-		float z=texelFetch(depth,q,0).r;
-		if(z>nearest_z) { nearest_z=z; closest=q; }
+	vec3 mean = vec3(0), m2 = vec3(0);
+	for (int i = 0; i < 9; i++) {
+		ivec2 q = clamp(p + ivec2(i % 3 - 1, i / 3 - 1), ivec2(0), size - 1);
+		float z = texelFetch(depth, q, 0).r;
+		if (z > nearest_z) {
+			nearest_z = z;
+			closest = q;
+		}
 #ifndef NATIVE_CONVERT
-		vec3 c=ycocg(finite_hdr(texelFetch(color,q,0).rgb));
-		vec3 delta=c-mean;
-		mean+=delta/float(i+1);
-		m2+=delta*(c-mean);
+		vec3 c = ycocg(finite_hdr(texelFetch(color, q, 0).rgb));
+		vec3 delta = c - mean;
+		mean += delta / float(i + 1);
+		m2 += delta * (c - mean);
 #endif
 	}
-	vec2 center=(vec2(closest)+.5)/vec2(size);
-	vec2 unjittered = center-params.jitter/vec2(size);
-	vec4 prev=params.reprojection*vec4(2.0*unjittered-1.0,nearest_z,1.0);
-	vec3 ndc=prev.xyz/max(prev.w,1e-7);
-	vec2 v=texelFetch(velocity,closest,0).rg;
-	if(params.static_motion!=0u || all(equal(v,vec2(-1))) || any(isnan(v)) || any(isinf(v))) v=ndc.xy*.5+.5-unjittered;
-	else if(params.multiview!=0u) v*=vec2(-.5,.5);
-	motion=vec4(v,0,0);
+	vec2 center = (vec2(closest) + .5) / vec2(size);
+	vec2 unjittered = center - params.jitter / vec2(size);
+	vec4 prev = params.reprojection * vec4(2.0 * unjittered - 1.0, nearest_z, 1.0);
+	vec3 ndc = prev.xyz / max(prev.w, 1e-7);
+	vec2 v = texelFetch(velocity, closest, 0).rg;
+	if (params.static_motion != 0u || all(equal(v, vec2(-1))) || any(isnan(v)) || any(isinf(v))) {
+		v = ndc.xy * .5 + .5 - unjittered;
+	} else if (params.multiview != 0u) {
+		v *= vec2(-.5, .5);
+	}
+	motion = vec4(v, 0, 0);
 #ifdef NATIVE_CONVERT
 	float P = texelFetch(shading_exposure, ivec2(0), 0).r;
 	radiance = texelFetch(color, p, 0);
@@ -508,26 +528,26 @@ void main() {
 	vec2 rm = texelFetch(reactive_in, p, 0).rg;
 	reactive_out = clamp(max(rm.r, rm.g * 0.65), 0.0, 1.0);
 #else
-	vec2 old_uv=unjittered+v+params.previous_jitter;
-	float expected=linear_z(clamp(ndc.z,0.0,1.0));
-	vec2 prev_rsize=vec2(params.prev_render_size_packed & 0xffffu, params.prev_render_size_packed >> 16u);
-	vec2 old_depth_uv=clamp(old_uv*prev_rsize,vec2(0.5),prev_rsize-0.5)/vec2(textureSize(old_depth,0));
-	float observed=linear_z(textureLod(old_depth,old_depth_uv,0.0).r);
-	bool inside=prev.w>0.0 && all(greaterThanEqual(old_uv,vec2(0))) && all(lessThanEqual(old_uv,vec2(1)));
-	motion.z=float(params.reset==0u && inside && abs(expected-observed)<=max(.02,.025*expected));
-	mean_color=vec4(mean,0);
-	sigma_color=vec4(sqrt(max(m2/9.0,vec3(0))),0);
+	vec2 old_uv = unjittered + v + params.previous_jitter;
+	float expected = linear_z(clamp(ndc.z, 0.0, 1.0));
+	vec2 prev_rsize = vec2(params.prev_render_size_packed & 0xffffu, params.prev_render_size_packed >> 16u);
+	vec2 old_depth_uv = clamp(old_uv * prev_rsize, vec2(0.5), prev_rsize - 0.5) / vec2(textureSize(old_depth, 0));
+	float observed = linear_z(textureLod(old_depth, old_depth_uv, 0.0).r);
+	bool inside = prev.w > 0.0 && all(greaterThanEqual(old_uv, vec2(0))) && all(lessThanEqual(old_uv, vec2(1)));
+	motion.z = float(params.reset == 0u && inside && abs(expected - observed) <= max(.02, .025 * expected));
+	mean_color = vec4(mean, 0);
+	sigma_color = vec4(sqrt(max(m2 / 9.0, vec3(0))), 0);
 #endif
 }
 #else
-layout(set=0,binding=0) uniform sampler2D color;
-layout(set=0,binding=1) uniform sampler2D motion;
-layout(set=0,binding=2) uniform sampler2D mean_tex;
-layout(set=0,binding=3) uniform sampler2D sigma_tex;
-layout(set=0,binding=4) uniform sampler2D u_history;
-layout(set=0,binding=5) uniform sampler2D pre_exposure;
-layout(set=0,binding=6) uniform sampler2D reactive;
-layout(location=0) out vec4 resolved;
+layout(set = 0, binding = 0) uniform sampler2D color;
+layout(set = 0, binding = 1) uniform sampler2D motion;
+layout(set = 0, binding = 2) uniform sampler2D mean_tex;
+layout(set = 0, binding = 3) uniform sampler2D sigma_tex;
+layout(set = 0, binding = 4) uniform sampler2D u_history;
+layout(set = 0, binding = 5) uniform sampler2D pre_exposure;
+layout(set = 0, binding = 6) uniform sampler2D reactive;
+layout(location = 0) out vec4 resolved;
 #endif
 #endif
 
@@ -536,23 +556,24 @@ layout(location=0) out vec4 resolved;
 #ifndef TSR
 void main() {
 	vec2 uv = gl_FragCoord.xy * params.inv_target_size;
-	vec2 rsize=vec2(params.render_size_packed & 0xffffu, params.render_size_packed >> 16u);
-	vec2 coord=clamp(uv*rsize+params.jitter,vec2(0.5),rsize-0.5)/vec2(textureSize(color,0));
-	resolved=textureLod(color,coord,0.0);
+	vec2 rsize = vec2(params.render_size_packed & 0xffffu, params.render_size_packed >> 16u);
+	vec2 coord = clamp(uv * rsize + params.jitter, vec2(0.5), rsize - 0.5) / vec2(textureSize(color, 0));
+	resolved = textureLod(color, coord, 0.0);
 	resolved.rgb = finite_hdr(resolved.rgb);
-	vec3 mv=textureLod(motion,coord,0.0).xyz;
-	vec2 old_uv=uv+mv.xy;
-	if(mv.z<.5 || any(lessThan(old_uv,vec2(0))) || any(greaterThan(old_uv,vec2(1)))) return;
-	vec2 P=texelFetch(pre_exposure,ivec2(0),0).rg;
-	vec3 history=ycocg(sample_history_catmull_rom_5(old_uv)*(P.x/P.y));
-	vec3 mean=textureLod(mean_tex,coord,0.0).rgb,sigma=textureLod(sigma_tex,coord,0.0).rgb;
-	float coverage=textureLod(reactive,coord,0.0).r;
-	float stable=1.0-smoothstep(.25,1.5,length(mv.xy*params.target_size));
-	float luma_consistency=1.0-smoothstep(1.0,2.5,abs(history.x-mean.x)/max(sigma.x,.01));
-	float lock=stable*luma_consistency*smoothstep(.08,.35,sigma.x/max(mean.x,.01))*(1.0-coverage);
-	history=clamp(history,mean-(1.25+.75*lock)*sigma,mean+(1.25+.75*lock)*sigma);
-	resolved.rgb=mix(resolved.rgb,finite_hdr(rgb(history)),mix(.90,.98,lock)*(1.0-coverage));
+	vec3 mv = textureLod(motion, coord, 0.0).xyz;
+	vec2 old_uv = uv + mv.xy;
+	if (mv.z < .5 || any(lessThan(old_uv, vec2(0))) || any(greaterThan(old_uv, vec2(1)))) {
+		return;
+	}
+	vec2 P = texelFetch(pre_exposure, ivec2(0), 0).rg;
+	vec3 history = ycocg(sample_history_catmull_rom_5(old_uv) * (P.x / P.y));
+	vec3 mean = textureLod(mean_tex, coord, 0.0).rgb, sigma = textureLod(sigma_tex, coord, 0.0).rgb;
+	float coverage = textureLod(reactive, coord, 0.0).r;
+	float stable = 1.0 - smoothstep(.25, 1.5, length(mv.xy * params.target_size));
+	float luma_consistency = 1.0 - smoothstep(1.0, 2.5, abs(history.x - mean.x) / max(sigma.x, .01));
+	float lock = stable * luma_consistency * smoothstep(.08, .35, sigma.x / max(mean.x, .01)) * (1.0 - coverage);
+	history = clamp(history, mean - (1.25 + .75 * lock) * sigma, mean + (1.25 + .75 * lock) * sigma);
+	resolved.rgb = mix(resolved.rgb, finite_hdr(rgb(history)), mix(.90, .98, lock) * (1.0 - coverage));
 }
 #endif
 #endif
-

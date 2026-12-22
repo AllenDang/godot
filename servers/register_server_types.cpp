@@ -243,7 +243,7 @@ void register_server_types() {
 	}
 
 	GDREGISTER_ABSTRACT_CLASS(RenderingDevice);
-	#ifdef RD_ENABLED
+#ifdef RD_ENABLED
 	GDREGISTER_CLASS(PhysicalAtmosphereLut);
 #endif
 	GDREGISTER_CLASS(ShaderIncludeDB);

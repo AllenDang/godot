@@ -28,17 +28,16 @@
 /* SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.                 */
 /**************************************************************************/
 
-#include "render_ange_unified.h"
-#include "water_absorption_lut.h"
-#include "servers/rendering/renderer_rd/environment/hemioct_cloud_cache.h"
-#include "servers/rendering/renderer_rd/environment/physical_sky_view.h"
-
 #include "core/config/project_settings.h"
 #include "core/object/callable_mp.h"
 #include "core/os/os.h"
+#include "servers/rendering/renderer_rd/ange_unified/render_ange_unified.h"
+#include "servers/rendering/renderer_rd/ange_unified/water_absorption_lut.h"
 #include "servers/rendering/renderer_rd/effects/exposure_histogram.h"
 #include "servers/rendering/renderer_rd/effects/postfx_tier.h"
 #include "servers/rendering/renderer_rd/effects/separate_translucency.h"
+#include "servers/rendering/renderer_rd/environment/hemioct_cloud_cache.h"
+#include "servers/rendering/renderer_rd/environment/physical_sky_view.h"
 #include "servers/rendering/renderer_rd/forward_mobile/flora_tile_vis.h"
 #include "servers/rendering/renderer_rd/framebuffer_cache_rd.h"
 #include "servers/rendering/renderer_rd/storage_rd/light_storage.h"
@@ -52,13 +51,12 @@
 #include "servers/rendering/storage/ltc_lut.gen.h"
 #include "servers/rendering/storage/utilities.h"
 
-#include <algorithm>
-
 #include "modules/modules_enabled.gen.h" // IWYU pragma: keep
+
+#include <algorithm>
 #ifdef MODULE_TEXTURE_STREAMING_ENABLED
 #include "modules/texture_streaming/texture_streaming.h"
 #endif
-
 
 #define PRELOAD_PIPELINES_ON_SURFACE_CACHE_CONSTRUCTION 1
 
@@ -165,7 +163,6 @@ void RenderAngeUnified::_fill_instance_data(RenderListType p_render_list, uint32
 		instance_data.set_uv_scale(surface->compressed_uv_scale);
 		instance_data.material_reactive = surface->material ? surface->material->postfx_reactive : -1.0f;
 		instance_data.padding = 0u;
-
 	}
 
 	if (p_update_buffer && element_total > 0u) {
@@ -533,7 +530,6 @@ void RenderAngeUnified::_fill_render_list(RenderListType p_render_list, const Re
 		RD::get_singleton()->buffer_update(scene_state.lightmap_capture_buffer, 0, sizeof(LightmapCaptureData) * lightmap_captures_used, scene_state.lightmap_captures);
 	}
 }
-
 
 void RenderAngeUnified::_render_list(RenderingDevice::DrawListID p_draw_list, RenderingDevice::FramebufferFormatID p_framebuffer_format, RenderListParameters *p_params, uint32_t p_from_element, uint32_t p_to_element) {
 	switch (p_params->pass_mode) {
@@ -1991,4 +1987,3 @@ void RenderAngeUnified::_geometry_instance_dependency_deleted(const RID &p_depen
 	static_cast<RenderGeometryInstance *>(p_tracker->userdata)->_mark_dirty();
 	static_cast<GeometryInstanceAngeUnified *>(p_tracker->userdata)->data->dirty_dependencies = true;
 }
-

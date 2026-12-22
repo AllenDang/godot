@@ -7,7 +7,9 @@ float unified_map_transmittance(vec3 world_pos, vec4 control, vec4 origin, vec2 
 	vec3 t = vec3(control.y, 0, control.w);
 	vec3 b = vec3(t.z * origin.x, origin.y, -t.x * origin.x);
 	vec2 uv = vec2(dot(t, world_pos), dot(b, world_pos)) * 0.0001 + origin.zw;
-	if (any(greaterThan(abs(uv - 0.5), vec2(0.5)))) return 1.0;
+	if (any(greaterThan(abs(uv - 0.5), vec2(0.5)))) {
+		return 1.0;
+	}
 	vec2 edge = 0.5 * inv_size;
 	vec2 optical = CLOUD_SAMPLE(clamp(uv, edge, 1.0 - edge)).rg;
 	float below = 1.0;
@@ -20,14 +22,20 @@ float unified_map_transmittance(vec3 world_pos, vec4 control, vec4 origin, vec2 
 #ifndef LFV_CLOUD_MODE_2
 float unified_plate_transmittance(const vec3 world_pos, const vec3 sun_dir, const vec4 control, const vec4 origin) {
 #ifndef LFV_CLOUD_MODE_1
-	if (control.x == 0.0 || control.z <= 0.0) return 1.0;
+	if (control.x == 0.0 || control.z <= 0.0) {
+		return 1.0;
+	}
 	if (control.x == 2.0) {
 		return unified_map_transmittance(world_pos, control, origin, 1.0 / vec2(CLOUD_SIZE), false);
 	}
 #endif
-	if (sun_dir.y <= 0.02) return 1.0;
+	if (sun_dir.y <= 0.02) {
+		return 1.0;
+	}
 	vec3 relative = world_pos - origin.xyz;
-	if (relative.y >= control.y) return 1.0;
+	if (relative.y >= control.y) {
+		return 1.0;
+	}
 	vec2 deck = relative.xz + sun_dir.xz * ((control.y - relative.y) / sun_dir.y);
 	vec3 v = normalize(vec3(deck.x, control.y, deck.y));
 	float lon = dot(v.xz, v.xz) > 1e-12 ? atan(v.x, -v.z) : 0.0;

@@ -13,14 +13,17 @@ layout(push_constant, std430) uniform Params {
 	float scale, threshold;
 	uint flags; // bit0: working_acescg, bit1: use_analysis
 	uint pad0, pad1, pad2;
-} params;
+}
+params;
 
 const int EXTRACT = 0, WIDE_H = 1, COMBINE = 2, SCALE = 3;
 
 void main() {
 	ivec2 p = ivec2(gl_GlobalInvocationID.xy);
 	ivec2 size = imageSize(dst);
-	if (any(greaterThanEqual(p, size))) return;
+	if (any(greaterThanEqual(p, size))) {
+		return;
+	}
 	vec2 uv = (vec2(p) + 0.5) / vec2(size);
 	hvec3 c = hvec3(0.0);
 	if (params.mode == EXTRACT) {
@@ -33,9 +36,9 @@ void main() {
 			// 4 hardware bilinear taps cover the full 4x4 source footprint.
 			vec2 step_uv = 1.0 / vec2(textureSize(src, 0));
 			raw = (textureLod(src, uv + vec2(-step_uv.x, -step_uv.y), 0.0).rgb +
-					textureLod(src, uv + vec2(step_uv.x, -step_uv.y), 0.0).rgb +
-					textureLod(src, uv + vec2(-step_uv.x, step_uv.y), 0.0).rgb +
-					textureLod(src, uv + vec2(step_uv.x, step_uv.y), 0.0).rgb) *
+						  textureLod(src, uv + vec2(step_uv.x, -step_uv.y), 0.0).rgb +
+						  textureLod(src, uv + vec2(-step_uv.x, step_uv.y), 0.0).rgb +
+						  textureLod(src, uv + vec2(step_uv.x, step_uv.y), 0.0).rgb) *
 					(0.25 * params.scale * adapt.x / adapt.y);
 		}
 		const vec3 luma = (params.flags & 1u) != 0u ? vec3(0.2722287, 0.6740818, 0.0536895) : vec3(0.2126, 0.7152, 0.0722);

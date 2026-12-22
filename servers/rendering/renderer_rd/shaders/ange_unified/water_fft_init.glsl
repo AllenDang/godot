@@ -8,7 +8,8 @@ layout(push_constant, std430) uniform Forcing {
 	vec2 wind;
 	float storm;
 	float time;
-} lake;
+}
+lake;
 
 const float TAU = 6.28318530718;
 const float DK = TAU / 128.0;

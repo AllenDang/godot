@@ -29,7 +29,6 @@
 /**************************************************************************/
 
 #include "renderer_compositor_rd.h"
-#include "effects/stbn.gen.h"
 
 #include "core/config/engine.h"
 #include "core/config/project_settings.h"
@@ -37,6 +36,7 @@
 #include "core/os/os.h"
 #include "servers/display/display_server.h"
 #include "servers/rendering/renderer_rd/ange_unified/render_ange_unified.h"
+#include "servers/rendering/renderer_rd/effects/stbn.gen.h"
 #include "servers/rendering/renderer_rd/forward_clustered/render_forward_clustered.h"
 #include "servers/rendering/renderer_rd/forward_mobile/render_forward_mobile.h"
 #include "servers/rendering/rendering_server_types.h"
@@ -273,7 +273,9 @@ void RendererCompositorRD::finalize() {
 	blit.shader.version_free(blit.shader_version);
 	RD::get_singleton()->free_rid(blit.index_buffer);
 	RD::get_singleton()->free_rid(blit.sampler);
-	if (blit.stbn_texture.is_valid()) RD::get_singleton()->free_rid(blit.stbn_texture);
+	if (blit.stbn_texture.is_valid()) {
+		RD::get_singleton()->free_rid(blit.stbn_texture);
+	}
 }
 
 RendererCompositorRD::BlitPipelines RendererCompositorRD::_get_blit_pipelines_for_format(RenderingDevice::FramebufferFormatID format) {

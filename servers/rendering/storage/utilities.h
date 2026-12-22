@@ -234,7 +234,7 @@ public:
 		voxel_mutation_epoch.fetch_add(1u, std::memory_order_release);
 	}
 
-	// Two metres per 4^3 brick, x fastest. Allow one voxel for rasterization
+	// Two meters per 4^3 brick, x fastest. Allow one voxel for rasterization
 	// and the solid-side offset applied by MODE_VOXEL_CAPTURE.
 	static constexpr real_t VOXEL_CAPTURE_MARGIN = 0.5;
 	static void bump_voxel_dirty_aabb(const AABB &p_old, const AABB &p_next) {

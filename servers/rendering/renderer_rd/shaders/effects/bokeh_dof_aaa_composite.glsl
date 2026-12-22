@@ -18,7 +18,8 @@ layout(push_constant, std430) uniform TemporalDofPush {
 	ivec2 eff_full;
 	uint flags; // bit 0: reset, bit 1: has_velocity, bit 2: multiview, bit 3: stationary camera/grid, bit 4: static velocity
 	uint pad;
-} tparams;
+}
+tparams;
 #else
 layout(push_constant, std430) uniform SizePush {
 	ivec2 eff_half;
@@ -27,7 +28,8 @@ layout(push_constant, std430) uniform SizePush {
 #else
 	vec2 inv_bg_size;
 #endif
-} sz;
+}
+sz;
 #endif
 layout(set = 0, binding = 0) uniform sampler2D background;
 layout(set = 0, binding = 1) uniform sampler2D foreground;

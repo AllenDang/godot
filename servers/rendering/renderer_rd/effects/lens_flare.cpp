@@ -1,3 +1,33 @@
+/**************************************************************************/
+/*  lens_flare.cpp                                                        */
+/**************************************************************************/
+/*                         This file is part of:                          */
+/*                             GODOT ENGINE                               */
+/*                        https://godotengine.org                         */
+/**************************************************************************/
+/* Copyright (c) 2014-present Godot Engine contributors (see AUTHORS.md). */
+/* Copyright (c) 2007-2014 Juan Linietsky, Ariel Manzur.                  */
+/*                                                                        */
+/* Permission is hereby granted, free of charge, to any person obtaining  */
+/* a copy of this software and associated documentation files (the        */
+/* "Software"), to deal in the Software without restriction, including    */
+/* without limitation the rights to use, copy, modify, merge, publish,    */
+/* distribute, sublicense, and/or sell copies of the Software, and to     */
+/* permit persons to whom the Software is furnished to do so, subject to  */
+/* the following conditions:                                              */
+/*                                                                        */
+/* The above copyright notice and this permission notice shall be         */
+/* included in all copies or substantial portions of the Software.        */
+/*                                                                        */
+/* THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND,        */
+/* EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF     */
+/* MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. */
+/* IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY   */
+/* CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT,   */
+/* TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE      */
+/* SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.                 */
+/**************************************************************************/
+
 #include "lens_flare.h"
 
 #include "servers/rendering/renderer_compositor.h"
@@ -215,9 +245,7 @@ void LensFlare::process(const Ref<RenderSceneBuffersRD> &rb, uint32_t eye, RID s
 		dispatch(ANAMORPHIC, s1_dims, Params{ 0, 0.0f, layer, 0u, 0.0f, 0.0f, 0.0f, 0.0f }, sample(0, m1), sample(1, m1), sample(2, m1), sample(3, m1), image(4, s1), sample_nearest(5, black), exposure(6));
 		dispatch(ANAMORPHIC, s2_dims, Params{ 0, 0.0f, layer, 0u, 0.0f, 0.0f, 0.0f, 0.0f }, sample(0, m2), sample(1, m2), sample(2, m2), sample(3, m2), image(4, s2), sample_nearest(5, black), exposure(6));
 		dispatch(ANAMORPHIC, s3_dims, Params{ 0, glow_mips >= 5 ? 0.5f : 0.0f, layer, 0u, 0.0f, 0.0f, 0.0f, 0.0f }, sample(0, m3), sample(1, m4), sample(2, m3), sample(3, m3), image(4, s3), sample_nearest(5, black), exposure(6));
-		dispatch(ANAMORPHIC, quarter, Params{ 1, 0.0f, layer, premul_ana ? 1u : 0u,
-				float(settings.anamorphic_tint.x) * ana_mult, float(settings.anamorphic_tint.y) * ana_mult, float(settings.anamorphic_tint.z) * ana_mult,
-				want_fold_hal ? settings.halation : 0.0f },
+		dispatch(ANAMORPHIC, quarter, Params{ 1, 0.0f, layer, premul_ana ? 1u : 0u, float(settings.anamorphic_tint.x) * ana_mult, float(settings.anamorphic_tint.y) * ana_mult, float(settings.anamorphic_tint.z) * ana_mult, want_fold_hal ? settings.halation : 0.0f },
 				sample(0, m0), sample(1, s1), sample(2, s2), sample(3, s3), image(4, out), sample_nearest(5, hal_read), exposure(6));
 		settings.anamorphic_tex = rb->get_texture(scope, SNAME("anamorphic"));
 		ana_premultiplied_this_frame = premul_ana;
@@ -350,8 +378,7 @@ void LensFlare::process(const Ref<RenderSceneBuffersRD> &rb, uint32_t eye, RID s
 			RID vis_read = settings.lens_flare_occlusion_enabled ? vis_curr : TextureStorage::get_singleton()->texture_rd_get_default(TextureStorage::DEFAULT_RD_TEXTURE_WHITE);
 			const bool fuse_ana_into_flare = !settings.lens_dirt && ana_premultiplied_this_frame;
 			const bool fuse_hal_into_flare = !settings.lens_dirt && !fuse_ana_into_flare && halation_produced;
-			RID add_read = fuse_ana_into_flare ? rb->get_texture_slice(scope, SNAME("anamorphic"), eye, 0) :
-												 (fuse_hal_into_flare ? rb->get_texture_slice(scope, SNAME("halation"), eye, 0) : black);
+			RID add_read = fuse_ana_into_flare ? rb->get_texture_slice(scope, SNAME("anamorphic"), eye, 0) : (fuse_hal_into_flare ? rb->get_texture_slice(scope, SNAME("halation"), eye, 0) : black);
 			const float add_scale = fuse_ana_into_flare ? 1.0f : (fuse_hal_into_flare ? settings.halation : 0.0f);
 			RD::Uniform u_ghost_emitters(RD::UNIFORM_TYPE_UNIFORM_BUFFER, 2, view->uniforms[eye]);
 			auto run = [&](RID src, RID dst, int x, int y, float flare_scale = 1.0f, float halation_scale = 0.0f) {

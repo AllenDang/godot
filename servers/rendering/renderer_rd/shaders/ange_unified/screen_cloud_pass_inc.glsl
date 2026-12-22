@@ -17,7 +17,7 @@ ivec2 cloud_pixel(uint tile_offset) {
 }
 
 float cloud_seed(ivec2 id) {
-	return fract(52.982 * fract(dot(vec2(id) + 5.588238 * view.settings.w, vec2(0.06711056,0.00583715))));
+	return fract(52.982 * fract(dot(vec2(id) + 5.588238 * view.settings.w, vec2(0.06711056, 0.00583715))));
 }
 
 #ifndef CLOUD_DEFER_POST
@@ -25,13 +25,13 @@ float cloud_seed(ivec2 id) {
 layout(set = 0, binding = 9) uniform sampler3D ap_volume;
 
 void store_cloud_sample(ivec2 id, float scene, vec2 uv, vec3 L, float T, float moment) {
-	float mean_m = 1000.0 * moment / max(1.0-T,1e-6);
+	float mean_m = 1000.0 * moment / max(1.0 - T, 1e-6);
 	if (mean_m > view.spectral.w && view.settings.y > 0.0) {
-		vec3 q = ap_sample_coord(uv,mean_m,view.spectral.w,textureSize(ap_volume,0));
-		AirSegment air = eval_chromatic_ap(textureLod(ap_volume,q,0.0),view.spectral.rgb);
-		L = L * air.transmittance + air.inscatter * (1.0-T);
+		vec3 q = ap_sample_coord(uv, mean_m, view.spectral.w, textureSize(ap_volume, 0));
+		AirSegment air = eval_chromatic_ap(textureLod(ap_volume, q, 0.0), view.spectral.rgb);
+		L = L * air.transmittance + air.inscatter * (1.0 - T);
 	}
-	imageStore(radiance,id,vec4(min(L * view.settings.x, vec3(64000.0)),T));
-	imageStore(distances,id,vec4(scene, mean_m, uv));
+	imageStore(radiance, id, vec4(min(L * view.settings.x, vec3(64000.0)), T));
+	imageStore(distances, id, vec4(scene, mean_m, uv));
 }
 #endif

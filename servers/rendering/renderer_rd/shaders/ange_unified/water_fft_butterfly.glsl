@@ -5,7 +5,10 @@
 layout(local_size_x = 128) in;
 layout(set = 0, binding = 0, rgba32f) uniform readonly image2D input_line;
 layout(set = 0, binding = 1, rgba32f) uniform writeonly image2D output_line;
-layout(push_constant, std430) uniform Axis { uint vertical; } axis;
+layout(push_constant, std430) uniform Axis {
+	uint vertical;
+}
+axis;
 shared vec4 bank[512];
 
 ivec2 at(int i) {

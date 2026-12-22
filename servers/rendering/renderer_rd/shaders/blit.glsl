@@ -113,7 +113,9 @@ layout(binding = 1) uniform sampler2DArray stbn_atlas;
 layout(binding = 2) uniform sampler2D ui_overlay_rt;
 #include "effects/animated_dither_inc.glsl"
 float dither_code(ivec2 p) {
-	if (data.dither_levels < 0) return animated_ign_tpdf(vec2(p), data.frame_index);
+	if (data.dither_levels < 0) {
+		return animated_ign_tpdf(vec2(p), data.frame_index);
+	}
 	int slice = int(data.frame_index & 63u);
 	ivec2 q = ivec2(-p.y, p.x) + ivec2(23, 41);
 	float a = texelFetch(stbn_atlas, ivec3(p & 63, slice), 0).r;
@@ -162,7 +164,9 @@ void main() {
 	color = textureLod(src_rt, uv, 0.0);
 #endif
 
-	if (data.source_is_srgb) color.rgb = srgb_to_linear(color.rgb);
+	if (data.source_is_srgb) {
+		color.rgb = srgb_to_linear(color.rgb);
+	}
 	if (data.source_space != data.target_color_space) {
 		color.rgb = display_primaries(display_to_rec709(color.rgb, data.source_space), data.target_color_space);
 	}
@@ -197,9 +201,13 @@ void main() {
 	bool edr = data.target_color_space == DISPLAY_P3_LINEAR || data.target_color_space == COLOR_SPACE_REC709_LINEAR;
 	if (edr || pq) {
 		color.rgb = clamp(color.rgb, vec3(0.0), vec3(data.output_max_value)) * data.reference_multiplier;
-		if (pq) color.rgb = st2084(color.rgb);
+		if (pq) {
+			color.rgb = st2084(color.rgb);
+		}
 	} else {
 		color.rgb = linear_to_srgb(clamp(color.rgb, 0.0, 1.0));
 	}
-	if (data.dither_levels != 0) color.rgb += dither_code(ivec2(gl_FragCoord.xy)) / float(abs(data.dither_levels));
+	if (data.dither_levels != 0) {
+		color.rgb += dither_code(ivec2(gl_FragCoord.xy)) / float(abs(data.dither_levels));
+	}
 }

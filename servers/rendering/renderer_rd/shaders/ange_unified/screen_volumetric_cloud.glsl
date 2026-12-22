@@ -39,8 +39,10 @@ bool skip_empty_probes(vec2 offset, vec2 ray, float span, float end, float coars
 	float limit = min(end, start + max(coarse, span));
 	// Long strides test just the original probe.
 	float mid = coarse > span ? probe : 0.5 * (start + limit);
-	vec2 centre = (offset + ray * mid) + p.eye.xz - p.wind.xy + 0.5 * p.wind.zw;
-	if (textureLod(weather_max, centre / 64.0, 0.0).r != 0.0) return false;
+	vec2 center = (offset + ray * mid) + p.eye.xz - p.wind.xy + 0.5 * p.wind.zw;
+	if (textureLod(weather_max, center / 64.0, 0.0).r != 0.0) {
+		return false;
+	}
 
 	// Only try a longer run after a clear base tap. Keep the proven
 	// interval on a miss. No mip state survives this probe.
@@ -50,7 +52,9 @@ bool skip_empty_probes(vec2 offset, vec2 ray, float span, float end, float coars
 		float wide = min(end, start + (span + float((2 << lod) - 2)));
 		if (wide >= (start + coarse) + coarse) {
 			vec2 mid_wide = (offset + ray * (0.5 * (start + wide))) + p.eye.xz - p.wind.xy + 0.5 * p.wind.zw;
-			if (textureLod(weather_max, mid_wide / 64.0, float(lod)).r == 0.0) limit = wide;
+			if (textureLod(weather_max, mid_wide / 64.0, float(lod)).r == 0.0) {
+				limit = wide;
+			}
 		}
 	}
 
@@ -62,11 +66,15 @@ bool skip_empty_probes(vec2 offset, vec2 ray, float span, float end, float coars
 #ifdef CLOUD_TERRAIN
 		// Relief is the only remaining source of coverage. Test each
 		// actual probe since a narrow ridge can lie between the endpoints.
-		if (check_ridges && ridge_lift(ridge_height((offset + ray * probe + p.eye.xz) * 1000.0)) > 0.0) return false;
+		if (check_ridges && ridge_lift(ridge_height((offset + ray * probe + p.eye.xz) * 1000.0)) > 0.0) {
+			return false;
+		}
 #endif
 		start = min(end, start + coarse);
 		float next = start + coarse;
-		if (i + 1 >= budget || start >= end || next > limit) break;
+		if (i + 1 >= budget || start >= end || next > limit) {
+			break;
+		}
 		++i;
 		probe = min(end, start + 0.5 * coarse);
 	}
@@ -80,7 +88,9 @@ bool skip_empty_probes(vec2 offset, vec2 ray, float span, float end, float coars
 
 void main() {
 	ivec2 id = cloud_pixel(0u);
-	if (any(greaterThanEqual(id, imageSize(radiance)))) return;
+	if (any(greaterThanEqual(id, imageSize(radiance)))) {
+		return;
+	}
 	vec2 uv, inner;
 	vec3 ray, offset;
 	float scene, start, stop;
@@ -137,7 +147,7 @@ void main() {
 		// A grazing ray can leave the shell through its inner wall and
 		// enter again. March only the occupied intervals, in front-to-back order.
 		for (int segment = 0; segment < 2; ++segment) {
-			float end = inner.x > start && inner.y > inner.x ? min(stop,inner.x) : stop;
+			float end = inner.x > start && inner.y > inner.x ? min(stop, inner.x) : stop;
 			float coarse = (end - start) / (ultra ? 32.0 : (high ? 16.0 : 12.0));
 			float fine = min(coarse * 0.5, ultra ? 0.016 : (high ? 0.036 : 0.050));
 			float boundary = -1.0;
@@ -149,7 +159,9 @@ void main() {
 					vec3 coord;
 					float probe = min(end, start + 0.5 * coarse);
 #if defined(CLOUD_PROC_DEEP) && !defined(CLOUD_HAS_VIRGA)
-					if (can_skip && skip_empty_probes(offset.xz, ray.xz, span, end, coarse, budget, start, i, probe)) continue;
+					if (can_skip && skip_empty_probes(offset.xz, ray.xz, span, end, coarse, budget, start, i, probe)) {
+						continue;
+					}
 #endif
 					if (base_shape_only(offset + ray * probe, deck, h, coord) <= 0.0) {
 						start = min(end, start + coarse);
@@ -166,7 +178,9 @@ void main() {
 				float rho = density_at(pos, deck, h);
 				if (rho <= 0.0) {
 					start += ds;
-					if (start - boundary >= 0.30) boundary = -1.0;
+					if (start - boundary >= 0.30) {
+						boundary = -1.0;
+					}
 					continue;
 				}
 				float tau = shadow_depth(pos, body, ultra || (high && start - boundary < 0.14), deck);
@@ -174,18 +188,20 @@ void main() {
 				half powder = half(beer_powder_pre(rho, float(beer.x)));
 				hvec3 multi = (h_sun * dot(phase_s, beer) + h_moon * dot(phase_m, beer)) * powder;
 				vec3 source = cloud_diffuse(ambient, bounce, h) + vec3(multi);
-				source *= 1.0 - 0.42 * deck.rain * (1.0-h);
+				source *= 1.0 - 0.42 * deck.rain * (1.0 - h);
 #ifdef CLOUD_HAS_STORM
 				source = storm_scatter(source, bolt, pos, float(powder), rho, h);
 #endif
-				float fade = smoothstep(0.0,ds,scene*0.001-t);
+				float fade = smoothstep(0.0, ds, scene * 0.001 - t);
 				float w = T * (1.0 - exp2(-5.482241 * rho * ds * fade));
 				L += w * source;
-				moment += w*t;
+				moment += w * t;
 				T -= w;
 				start += ds;
 			}
-			if (end >= stop || inner.y >= stop || T < 0.01) break;
+			if (end >= stop || inner.y >= stop || T < 0.01) {
+				break;
+			}
 			start = inner.y;
 		}
 	}

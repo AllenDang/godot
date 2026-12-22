@@ -11,12 +11,15 @@ layout(push_constant, std430) uniform Params {
 	int eye;
 	float scale, threshold;
 	uint use_analysis;
-} params;
+}
+params;
 
 void main() {
 	ivec2 p = ivec2(gl_GlobalInvocationID.xy);
 	ivec2 size = imageSize(dst);
-	if (any(greaterThanEqual(p, size))) return;
+	if (any(greaterThanEqual(p, size))) {
+		return;
+	}
 	vec2 uv = (vec2(p) + 0.5) / vec2(size);
 	vec2 adapt = texelFetch(u_exposure, ivec3(0, 0, params.eye), 0).ag;
 	vec3 c;
@@ -25,9 +28,9 @@ void main() {
 	} else {
 		vec2 step_uv = 1.0 / vec2(textureSize(src, 0));
 		c = (textureLod(src, uv + vec2(-step_uv.x, -step_uv.y), 0.0).rgb +
-				textureLod(src, uv + vec2(step_uv.x, -step_uv.y), 0.0).rgb +
-				textureLod(src, uv + vec2(-step_uv.x, step_uv.y), 0.0).rgb +
-				textureLod(src, uv + vec2(step_uv.x, step_uv.y), 0.0).rgb) *
+					textureLod(src, uv + vec2(step_uv.x, -step_uv.y), 0.0).rgb +
+					textureLod(src, uv + vec2(-step_uv.x, step_uv.y), 0.0).rgb +
+					textureLod(src, uv + vec2(step_uv.x, step_uv.y), 0.0).rgb) *
 				(0.25 * params.scale * adapt.x / adapt.y);
 	}
 	float peak = max(c.r, max(c.g, c.b));

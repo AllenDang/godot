@@ -12,7 +12,8 @@ layout(push_constant, std430) uniform Params {
 	ivec2 atlas_last;
 	ivec2 tile_size;
 	ivec2 quadrant_tiles;
-} pc;
+}
+pc;
 
 vec2 merge_bounds(vec2 a, vec2 b) {
 	return vec2(min(a.x, b.x), max(a.y, b.y));

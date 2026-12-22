@@ -53,7 +53,8 @@ layout(push_constant, std430) uniform Caustics {
 	vec4 ocean; // Wind vector, speed and active ocean weight.
 	vec2 sea_origin;
 	vec2 center;
-} pc;
+}
+pc;
 
 shared vec2 offsets[10][10];
 // One exact wind-sea period at sea, three short wave periods inland.
@@ -78,16 +79,11 @@ vec2 projected_offset(vec2 uv) {
 		// border back to the same phase and derivative on opposite edges.
 		vec2 q = fract(uv - pc.center / tile + 0.5) - 0.5;
 		q -= sign(q) * 0.5 * smoothstep(vec2(0.33), vec2(0.5), abs(q));
-		gradient = ocean_slope((pc.center - pc.sea_origin + q * tile) / 217.0, 0.0)
-				+ ocean_slope(uv - pc.sea_origin / tile, 1.0);
+		gradient = ocean_slope((pc.center - pc.sea_origin + q * tile) / 217.0, 0.0) + ocean_slope(uv - pc.sea_origin / tile, 1.0);
 		vec2 band = round(pc.ocean.xy * 28.0) + vec2(1, 0);
-		gradient += slope(uv, band, 0.058, 1.3) + slope(uv, vec2(-band.y,band.x) + vec2(11, 7), 0.042, 2.7);
+		gradient += slope(uv, band, 0.058, 1.3) + slope(uv, vec2(-band.y, band.x) + vec2(11, 7), 0.042, 2.7);
 	} else {
-		gradient = slope(uv, vec2(2, -2), 0.105, 3.1)
-				+ slope(uv, vec2(9, 4), 0.075, 0.0)
-				+ slope(uv, vec2(-7, 16), 0.060, 1.7)
-				+ slope(uv, vec2(21, -11), 0.052, 4.3)
-				+ slope(uv, vec2(18, 27), 0.034, 2.25);
+		gradient = slope(uv, vec2(2, -2), 0.105, 3.1) + slope(uv, vec2(9, 4), 0.075, 0.0) + slope(uv, vec2(-7, 16), 0.060, 1.7) + slope(uv, vec2(21, -11), 0.052, 4.3) + slope(uv, vec2(18, 27), 0.034, 2.25);
 	}
 	// The atlas alpha now varies over wind patches. Use the finer, warped
 	// height detail at an integer repeat to retain short, periodic ripples.
@@ -115,11 +111,11 @@ void main() {
 	// Resolve the zero contour across steep folds. A pixel-wide footprint
 	// avoids turning a thin arc into isolated hot texels as the waves move.
 	vec2 mid = offsets[y][x];
-	vec2 dxx = (offsets[y][x+1] + offsets[y][x-1] - 2.0*mid) / pitch;
-	vec2 dyy = (offsets[y+1][x] + offsets[y-1][x] - 2.0*mid) / pitch;
-	vec2 dxy = (offsets[y+1][x+1] + offsets[y-1][x-1] - offsets[y-1][x+1] - offsets[y+1][x-1]) * (0.25/pitch);
-	vec2 grad = transpose(mat2(dxx,dxy)) * vec2(dy.y,-dy.x) + transpose(mat2(dxy,dyy)) * vec2(-dx.y,dx.x);
-	float width2 = clamp(0.48 * dot(grad,grad), 0.024, 0.28);
+	vec2 dxx = (offsets[y][x + 1] + offsets[y][x - 1] - 2.0 * mid) / pitch;
+	vec2 dyy = (offsets[y + 1][x] + offsets[y - 1][x] - 2.0 * mid) / pitch;
+	vec2 dxy = (offsets[y + 1][x + 1] + offsets[y - 1][x - 1] - offsets[y - 1][x + 1] - offsets[y + 1][x - 1]) * (0.25 / pitch);
+	vec2 grad = transpose(mat2(dxx, dxy)) * vec2(dy.y, -dy.x) + transpose(mat2(dxy, dyy)) * vec2(-dx.y, dx.x);
+	float width2 = clamp(0.48 * dot(grad, grad), 0.024, 0.28);
 	float focus = width2 / (width2 + det_J * det_J);
 	float intensity = 6.2 * focus * focus + 0.52 * focus;
 	imageStore(water_caustics_map, ivec2(gl_GlobalInvocationID.xy), vec4(intensity));

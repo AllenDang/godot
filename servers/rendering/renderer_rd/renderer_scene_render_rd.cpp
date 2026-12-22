@@ -29,22 +29,21 @@
 /**************************************************************************/
 
 #include "renderer_scene_render_rd.h"
-#include "environment/hemioct_cloud_cache.h"
-#include "environment/aerial_perspective.h"
-
-#include "effects/bilateral_grid.h"
-#include "effects/combine_lut.h"
-#include "renderer_compositor_rd.h"
-#include "effects/lens_flare.h"
-#include "effects/motion_blur.h"
-#include "effects/postfx_tier.h"
-#include "effects/separate_translucency.h"
-#include "effects/exposure_histogram.h"
 
 #include "core/config/project_settings.h"
 #include "core/io/image.h"
+#include "servers/rendering/renderer_rd/effects/bilateral_grid.h"
+#include "servers/rendering/renderer_rd/effects/combine_lut.h"
+#include "servers/rendering/renderer_rd/effects/exposure_histogram.h"
+#include "servers/rendering/renderer_rd/effects/lens_flare.h"
+#include "servers/rendering/renderer_rd/effects/motion_blur.h"
+#include "servers/rendering/renderer_rd/effects/postfx_tier.h"
+#include "servers/rendering/renderer_rd/effects/separate_translucency.h"
+#include "servers/rendering/renderer_rd/environment/aerial_perspective.h"
 #include "servers/rendering/renderer_rd/environment/fog.h"
+#include "servers/rendering/renderer_rd/environment/hemioct_cloud_cache.h"
 #include "servers/rendering/renderer_rd/framebuffer_cache_rd.h"
+#include "servers/rendering/renderer_rd/renderer_compositor_rd.h"
 #include "servers/rendering/renderer_rd/shaders/decal_data_inc.glsl.gen.h"
 #include "servers/rendering/renderer_rd/shaders/light_data_inc.glsl.gen.h"
 #include "servers/rendering/renderer_rd/shaders/scene_data_inc.glsl.gen.h"
@@ -683,7 +682,7 @@ void RendererSceneRenderRD::_render_buffers_post_process_and_tonemap(const Rende
 
 	const bool physical = bloom && !can_use_storage && bool(optics.get("physical", false));
 	RID grids[2];
-	const Size2i analysis_size((color_size.x+3)/4,(color_size.y+3)/4);
+	const Size2i analysis_size((color_size.x + 3) / 4, (color_size.y + 3) / 4);
 	float auto_exposure_scale = 1.0;
 
 	if (!metering && can_use_effects && RSG::camera_attributes->camera_attributes_uses_auto_exposure(p_render_data->camera_attributes)) {
@@ -862,7 +861,7 @@ void RendererSceneRenderRD::_render_buffers_post_process_and_tonemap(const Rende
 		RenderingServerDefault::redraw_request();
 		const float temporal_speed = CLAMP(float(optics.get("local_temporal_speed", 6.0f)), 0.5f, 30.0f);
 		for (uint32_t eye = 0; eye < rb->get_view_count(); ++eye) {
-			RID analysis = RendererRD::ExposureHistogram::analysis(rb,analysis_size,eye);
+			RID analysis = RendererRD::ExposureHistogram::analysis(rb, analysis_size, eye);
 			if (!bloom) {
 				const bool working_acescg = bool(optics.get("working_acescg", false));
 				copy_effects->gaussian_glow_downsample_raster(get_color_slice(eye), RID(), rb->get_luminance_multiplier(), color_size, 1, true, 0, 1, 0, 0, 0, analysis, RendererRD::ExposureHistogram::previous_eye(rb, eye), RID(), working_acescg);
@@ -1402,7 +1401,9 @@ void RendererSceneRenderRD::_post_process_subpass(RID p_source_texture, RID p_fr
 		}
 	}
 
-	if (combine_lut && can_use_effects) bind_combined_look(rb, p_render_data->environment, p_render_data->scene_data->cam_projection, tonemap);
+	if (combine_lut && can_use_effects) {
+		bind_combined_look(rb, p_render_data->environment, p_render_data->scene_data->cam_projection, tonemap);
+	}
 	tonemap.texture_size = Vector2i(target_size.x, target_size.y);
 	tonemap.dest_texture_size = p_render_data->render_region.size;
 	tonemap.viewport_origin = p_render_data->render_region.position;
@@ -1797,17 +1798,21 @@ void RendererSceneRenderRD::render_scene(const Ref<RenderSceneBuffers> &p_render
 	ERR_FAIL_COND(rb.is_null());
 
 	if (p_reflection_probe.is_null() && RendererEnvironmentStorage::get_singleton()->environment_get_cloud_plate(p_environment).mode == 2) {
-		Vector3 direction(0,1,0);
-		Color color(1,1,1);
-		float energy=0;
-		for (uint32_t i=0;i<p_lights.size();++i) {
-			const RID instance=p_lights[i], base=light_storage->light_instance_get_base_light(instance);
-			if (light_storage->light_get_type(base)!=RSE::LIGHT_DIRECTIONAL) continue;
-			const float intensity=light_storage->light_get_param(base,RSE::LIGHT_PARAM_ENERGY);
-			if (intensity <= energy) continue;
-			energy=intensity;
-			color=light_storage->light_get_color(base).srgb_to_linear();
-			direction=light_storage->light_instance_get_base_transform(instance).basis.get_column(2).normalized();
+		Vector3 direction(0, 1, 0);
+		Color color(1, 1, 1);
+		float energy = 0;
+		for (uint32_t i = 0; i < p_lights.size(); ++i) {
+			const RID instance = p_lights[i], base = light_storage->light_instance_get_base_light(instance);
+			if (light_storage->light_get_type(base) != RSE::LIGHT_DIRECTIONAL) {
+				continue;
+			}
+			const float intensity = light_storage->light_get_param(base, RSE::LIGHT_PARAM_ENERGY);
+			if (intensity <= energy) {
+				continue;
+			}
+			energy = intensity;
+			color = light_storage->light_get_color(base).srgb_to_linear();
+			direction = light_storage->light_instance_get_base_transform(instance).basis.get_column(2).normalized();
 		}
 		HemioctCloudCache::update(p_environment, p_camera_data->main_transform, direction, color, energy, time, RSG::rasterizer->get_frame_number());
 	}
@@ -2402,14 +2407,18 @@ RendererSceneRenderRD::~RendererSceneRenderRD() {
 	if (smaa) {
 		memdelete(smaa);
 	}
-	if (combine_lut) memdelete(combine_lut);
+	if (combine_lut) {
+		memdelete(combine_lut);
+	}
 	if (lens_flare) {
 		memdelete(lens_flare);
 	}
 	if (bilateral_grid) {
 		memdelete(bilateral_grid);
 	}
-	if (exposure_histogram) memdelete(exposure_histogram);
+	if (exposure_histogram) {
+		memdelete(exposure_histogram);
+	}
 	if (tone_mapper) {
 		memdelete(tone_mapper);
 	}

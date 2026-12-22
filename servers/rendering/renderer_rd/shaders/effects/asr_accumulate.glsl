@@ -19,8 +19,8 @@ void main() {
 #include "../half_inc.glsl"
 
 #define TEMPORAL_HISTORY
-#include "temporal_reconstruction_inc.glsl"
 #include "temporal_catmull_rom_inc.glsl"
+#include "temporal_reconstruction_inc.glsl"
 
 layout(set = 0, binding = 1) uniform sampler2D in_ycocg;
 layout(set = 0, binding = 2) uniform sampler2D in_motion;

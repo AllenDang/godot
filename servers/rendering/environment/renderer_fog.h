@@ -30,10 +30,8 @@
 
 #pragma once
 #include "core/math/vector4.h"
-
-#include "servers/rendering/rendering_server_enums.h"
-
 #include "core/templates/rid.h"
+#include "servers/rendering/rendering_server_enums.h"
 
 struct AABB;
 struct Color;

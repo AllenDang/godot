@@ -7,7 +7,7 @@
 // Texel 0 stores flash radiance and direct solar visibility at the viewer.
 // Texels 1..3 anchor the two trunk capsules and the primary fork (km).
 layout(local_size_x = 64) in;
-layout(rgba32f, set=0, binding=0) uniform writeonly image2D result;
+layout(rgba32f, set = 0, binding = 0) uniform writeonly image2D result;
 shared vec4 candidates[64];
 
 void main() {
@@ -23,19 +23,26 @@ void main() {
 			Deck deck;
 			float h;
 			float rho = density_at(world - p.eye.xyz, deck, h);
-			if (rho <= 0.0) continue;
+			if (rho <= 0.0) {
+				continue;
+			}
 			float score = rho * (0.2 + deck.type * deck.type + deck.rain) / (1.0 + 1.35 * distance_km + 2.0 * h);
-			if (score > best.w) best = vec4(world, score);
+			if (score > best.w) {
+				best = vec4(world, score);
+			}
 		}
 	}
 	candidates[lane] = best;
 	barrier();
 	for (uint stride = 32u; stride > 0u; stride >>= 1u) {
-		if (lane < stride && candidates[lane + stride].w > candidates[lane].w)
+		if (lane < stride && candidates[lane + stride].w > candidates[lane].w) {
 			candidates[lane] = candidates[lane + stride];
+		}
 		barrier();
 	}
-	if (lane != 0u) return;
+	if (lane != 0u) {
+		return;
+	}
 	float visibility = 0.0, solar_transmission = 0.0;
 	// Only the physical sky distinguishes sun from a primary moon.
 	if (p.rain_virga_params.w > 0.0 && p.gain.w > 0.0 && p.sun.y > 0.02 && p.sun.w > 0.0) {
@@ -58,7 +65,7 @@ void main() {
 	vec3 knee = vec3(core.x, mix(p.shell.x, core.y, 0.19), core.z) - side * 0.12;
 	vec3 fork = knee + side * 0.52 + vec3(0.12, -0.32, 0.09);
 	imageStore(result, ivec2(0), vec4(p.lightning_color_intensity.rgb * p.lightning_color_intensity.a, visibility));
-	imageStore(result, ivec2(1,0), vec4(core, p.lightning_pos_radius.w));
-	imageStore(result, ivec2(2,0), vec4(knee, 0));
-	imageStore(result, ivec2(3,0), vec4(fork, solar_transmission));
+	imageStore(result, ivec2(1, 0), vec4(core, p.lightning_pos_radius.w));
+	imageStore(result, ivec2(2, 0), vec4(knee, 0));
+	imageStore(result, ivec2(3, 0), vec4(fork, solar_transmission));
 }

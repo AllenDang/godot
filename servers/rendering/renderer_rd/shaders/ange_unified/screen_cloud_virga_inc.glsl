@@ -9,11 +9,13 @@ void virga(vec3 eye, vec3 ray, float scene, float seed, inout vec3 L, inout floa
 	vec2 bounds = (vec2(0.0, p.shell.x) - eye.y) / dy;
 	float start = max(0.2, min(bounds.x, bounds.y));
 	float end = min(min(18.0, scene), max(bounds.x, bounds.y));
-	if (end <= start) return;
+	if (end <= start) {
+		return;
+	}
 	vec2 wind_fall = p.wind.zw * (1.0 / 0.72);
 #ifdef CLOUD_WEATHER_SKIP
 	// The back-traced column is affine in t. A cell of width D covers a
-	// centred span of 2D - 0.5 km, including filtering and rounding margins.
+	// centered span of 2D - 0.5 km, including filtering and rounding margins.
 	// Fall back to integration for large inputs where cancellation can eat that margin.
 	vec2 extent = abs(ray.xz + wind_fall * ray.y) * (end - start);
 	float span = max(extent.x, extent.y);
@@ -22,8 +24,10 @@ void virga(vec3 eye, vec3 ray, float scene, float seed, inout vec3 L, inout floa
 			all(lessThanEqual(abs(ray), vec3(2.0)))) {
 		float lod = span <= 3.5 ? (span <= 1.5 ? 0.0 : 1.0) : (span <= 7.5 ? 2.0 : (span <= 15.5 ? 3.0 : 4.0));
 		vec3 mid = eye + ray * (0.5 * (start + end));
-		vec2 centre = mid.xz - p.wind.xy - wind_fall * (p.shell.x - mid.y);
-		if (textureLod(weather_max, centre / 64.0, lod).g == 0.0) return;
+		vec2 center = mid.xz - p.wind.xy - wind_fall * (p.shell.x - mid.y);
+		if (textureLod(weather_max, center / 64.0, lod).g == 0.0) {
+			return;
+		}
 	}
 #endif
 	float ds = (end - start) * (1.0 / 16.0);
@@ -54,7 +58,9 @@ void virga(vec3 eye, vec3 ray, float scene, float seed, inout vec3 L, inout floa
 		vec4 cell = textureLod(weather_tex, coord * (1.0 / 64.0), 0.0);
 		float mask = p.ground.w > 0.0 ? smoothstep(0.5, 0.9, cell.r) : cell.b;
 #endif
-		if (mask <= 0.0) continue;
+		if (mask <= 0.0) {
+			continue;
+		}
 		float falloff = smoothstep(0.2, 0.9, t) * smoothstep(0.0, 0.38, pos.y * inv_shell_x);
 		// A falling drop trails the moving cell. Two transverse scales
 		// separate broad shafts from the narrow, fast-falling streaks.

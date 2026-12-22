@@ -31,7 +31,7 @@
 #pragma once
 
 #include "core/object/ref_counted.h"
-#include "temporal_upscaler.h"
+#include "servers/rendering/renderer_rd/effects/temporal_upscaler.h"
 
 class RenderSceneBuffersRD;
 class RenderSceneDataRD;
@@ -42,6 +42,7 @@ class TemporalKernels;
 
 class MobileTAAU {
 	TemporalKernels *kernels;
+
 public:
 	MobileTAAU();
 	~MobileTAAU();

@@ -5,8 +5,8 @@
 
 #include "../cloud_params_inc.glsl"
 #include "../hemioct_cloud_inc.glsl"
-#include "screen_cloud_view_inc.glsl"
 #include "screen_cloud_ray_inc.glsl"
+#include "screen_cloud_view_inc.glsl"
 
 layout(local_size_x = 8, local_size_y = 8) in;
 layout(rgba16f, set = 0, binding = 0) uniform writeonly image2D radiance;
@@ -14,18 +14,24 @@ layout(rgba32f, set = 0, binding = 10) uniform writeonly image2D distances;
 layout(std430, set = 0, binding = 14) buffer DispatchCommands {
 	uint cloud[4];
 	uint virga[4];
-} cmds;
+}
+cmds;
 layout(std430, set = 0, binding = 15) writeonly buffer CloudTiles {
 	uint tiles[];
 };
 #ifdef CLOUD_HAS_VIRGA
-layout(push_constant, std430) uniform TileOffset { uint virga_offset; } pc;
+layout(push_constant, std430) uniform TileOffset {
+	uint virga_offset;
+}
+pc;
 #endif
 
 shared uint s_flags;
 
 void main() {
-	if (gl_LocalInvocationIndex == 0u) s_flags = 0u;
+	if (gl_LocalInvocationIndex == 0u) {
+		s_flags = 0u;
+	}
 	barrier();
 
 	ivec2 id = ivec2(gl_GlobalInvocationID.xy);
@@ -38,9 +44,13 @@ void main() {
 		float start, stop;
 		uint flags = cloud_interval(id, uv, scene, ray, offset, inner, start, stop) ? 1u : 0u;
 #ifdef CLOUD_HAS_VIRGA
-		if (scene > 200.0 && p.rain_virga_params.x > 0.0 && p.shell.z * p.shell.w > 0.0) flags |= 2u;
+		if (scene > 200.0 && p.rain_virga_params.x > 0.0 && p.shell.z * p.shell.w > 0.0) {
+			flags |= 2u;
+		}
 #endif
-		if (flags != 0u) atomicOr(s_flags, flags);
+		if (flags != 0u) {
+			atomicOr(s_flags, flags);
+		}
 	}
 	barrier();
 
@@ -49,7 +59,9 @@ void main() {
 		imageStore(radiance, id, vec4(0.0, 0.0, 0.0, 1.0));
 		imageStore(distances, id, vec4(scene, 0.0, uv));
 	}
-	if (gl_LocalInvocationIndex != 0u || s_flags == 0u) return;
+	if (gl_LocalInvocationIndex != 0u || s_flags == 0u) {
+		return;
+	}
 	uint tile = gl_WorkGroupID.x | (gl_WorkGroupID.y << 16u);
 	if ((s_flags & 1u) != 0u) {
 		uint index = atomicAdd(cmds.cloud[0], 1u);

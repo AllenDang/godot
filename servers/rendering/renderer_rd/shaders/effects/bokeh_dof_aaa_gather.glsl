@@ -78,73 +78,73 @@ hvec4 weight_disc(hvec3 rgb, half r, half dist, half w, hvec3 shift) {
 	return hvec4(rgb, half(1.0)) * w;
 }
 
-#define DOF_PREP(m_df, m_cat, m_q, m_radius) \
-	{ \
-		half r_t = r_base + r_span * half(j_acc); \
-		if (opt_circular) { \
-			m_df = r_t; \
-		} else { \
-			half phi = (half(fract(u_sec)) - half(0.5)) * sector_h; \
-			m_df = r_t * eval_aperture_scale(phi, cos_half_h, curvature_h); \
-		} \
-		hvec2 ap_h = hvec2(dir) * (m_df); \
-		if (opt_cats_eye) { \
-			hvec2 cd = ap_h - ce_shift; \
-			m_cat = smoothstep_ce(dot(cd, cd)); \
-		} else { \
-			m_cat = half(1.0); \
-		} \
+#define DOF_PREP(m_df, m_cat, m_q, m_radius)                                   \
+	{                                                                          \
+		half r_t = r_base + r_span * half(j_acc);                              \
+		if (opt_circular) {                                                    \
+			m_df = r_t;                                                        \
+		} else {                                                               \
+			half phi = (half(fract(u_sec)) - half(0.5)) * sector_h;            \
+			m_df = r_t * eval_aperture_scale(phi, cos_half_h, curvature_h);    \
+		}                                                                      \
+		hvec2 ap_h = hvec2(dir) * (m_df);                                      \
+		if (opt_cats_eye) {                                                    \
+			hvec2 cd = ap_h - ce_shift;                                        \
+			m_cat = smoothstep_ce(dot(cd, cd));                                \
+		} else {                                                               \
+			m_cat = half(1.0);                                                 \
+		}                                                                      \
 		m_q = clamp(p + ivec2(round(vec2(ap_h) * m_radius)), ivec2(0), max_p); \
-		j_acc = fract(j_acc + 0.61803399); \
-		u_sec += du_sec; \
-		dir = vec2(dir.x * cs - dir.y * sn, dir.x * sn + dir.y * cs); \
+		j_acc = fract(j_acc + 0.61803399);                                     \
+		u_sec += du_sec;                                                       \
+		dir = vec2(dir.x * cs - dir.y * sn, dir.x * sn + dir.y * cs);          \
 	}
 
-#define DOF_FAR_ACCUM(m_s, m_df, m_cat) \
-	if ((!opt_cats_eye || (m_cat) >= half(0.01)) && (m_s).a > half(-0.25)) { \
+#define DOF_FAR_ACCUM(m_s, m_df, m_cat)                                                              \
+	if ((!opt_cats_eye || (m_cat) >= half(0.01)) && (m_s).a > half(-0.25)) {                         \
 		half depth_ok = smoothstep_w1((m_s).a + half(0.25)) * smoothstep_w15((m_s).a - depth_edge0); \
-		half dist = far_radius * (m_df); \
-		half overlap = smoothstep_w15((m_s).a - dist + half(0.75)); \
-		half w = (m_cat) * depth_ok * overlap; \
-		if (w > half(0.0)) { \
-			half basis = half(0.0); \
-			if (opt_sph || opt_loca) { \
-				half far_rho = clamp(dist / max((m_s).a, half(1e-4)), half(0.0), half(1.0)); \
-				basis = half(2.5) * far_rho * far_rho * far_rho - half(1.0); \
-			} \
-			if (opt_sph) { \
-				w *= max(half(1.0) + sph_k * basis, half(0.15)); \
-			} \
-			hvec3 tint = hvec3(1.0); \
-			if (opt_loca) { \
-				half ls = loca_base * smoothstep_w2((m_s).a - half(0.5)); \
-				tint = max(hvec3(1.0) + (ls * basis) * hvec3(-0.32, 0.42, -0.10), hvec3(0.25)); \
-			} \
-			bg += hvec4((m_s).rgb * tint, half(1.0)) * w; \
-		} \
+		half dist = far_radius * (m_df);                                                             \
+		half overlap = smoothstep_w15((m_s).a - dist + half(0.75));                                  \
+		half w = (m_cat) * depth_ok * overlap;                                                       \
+		if (w > half(0.0)) {                                                                         \
+			half basis = half(0.0);                                                                  \
+			if (opt_sph || opt_loca) {                                                               \
+				half far_rho = clamp(dist / max((m_s).a, half(1e-4)), half(0.0), half(1.0));         \
+				basis = half(2.5) * far_rho * far_rho * far_rho - half(1.0);                         \
+			}                                                                                        \
+			if (opt_sph) {                                                                           \
+				w *= max(half(1.0) + sph_k * basis, half(0.15));                                     \
+			}                                                                                        \
+			hvec3 tint = hvec3(1.0);                                                                 \
+			if (opt_loca) {                                                                          \
+				half ls = loca_base * smoothstep_w2((m_s).a - half(0.5));                            \
+				tint = max(hvec3(1.0) + (ls * basis) * hvec3(-0.32, 0.42, -0.10), hvec3(0.25));      \
+			}                                                                                        \
+			bg += hvec4((m_s).rgb * tint, half(1.0)) * w;                                            \
+		}                                                                                            \
 	}
 
 // A merged receiver samples a larger disc, but can only reconstruct
 // background within its own footprint plus the soft rim.
-#define DOF_NEAR_ACCUM(m_s, m_df, m_cat) \
-	if (!opt_cats_eye || (m_cat) >= half(0.01)) { \
-		valid += (m_cat); \
-		half dist = radius * (m_df); \
-		if ((m_s).a < half(-0.25)) { \
-			half r = -(m_s).a; \
-			if (r > lo && r <= hi && (m_s).r >= half(0.0)) { \
-				half overlap = smoothstep_w15(r - dist + half(0.75)); \
-				half cov = (m_cat) * overlap * disc_weight(radius, r); \
-				fg += weight_disc((m_s).rgb, r, dist, cov, hvec3(0.35, -0.45, 0.30)); \
-				fg_cov += cov; \
-			} \
-		} else if (receiver && dist <= self_near + half(0.75)) { \
-			hvec4 tap = (m_s).a > half(0.25) \
+#define DOF_NEAR_ACCUM(m_s, m_df, m_cat)                                                        \
+	if (!opt_cats_eye || (m_cat) >= half(0.01)) {                                               \
+		valid += (m_cat);                                                                       \
+		half dist = radius * (m_df);                                                            \
+		if ((m_s).a < half(-0.25)) {                                                            \
+			half r = -(m_s).a;                                                                  \
+			if (r > lo && r <= hi && (m_s).r >= half(0.0)) {                                    \
+				half overlap = smoothstep_w15(r - dist + half(0.75));                           \
+				half cov = (m_cat) * overlap * disc_weight(radius, r);                          \
+				fg += weight_disc((m_s).rgb, r, dist, cov, hvec3(0.35, -0.45, 0.30));           \
+				fg_cov += cov;                                                                  \
+			}                                                                                   \
+		} else if (receiver && dist <= self_near + half(0.75)) {                                \
+			hvec4 tap = (m_s).a > half(0.25)                                                    \
 					? weight_disc((m_s).rgb, (m_s).a, dist, (m_cat), hvec3(-0.32, 0.42, -0.10)) \
-					: hvec4((m_s).rgb, half(1.0)) * (m_cat); \
-			bg += tap; \
-			background_coc += (m_s).a * tap.a; \
-		} \
+					: hvec4((m_s).rgb, half(1.0)) * (m_cat);                                    \
+			bg += tap;                                                                          \
+			background_coc += (m_s).a * tap.a;                                                  \
+		}                                                                                       \
 	}
 
 void main() {
@@ -215,7 +215,9 @@ void main() {
 			float sn = ring == 1 ? 0.86602540 : (ring == 2 ? 0.5 : 0.34202014);
 			float rl, rh, radius;
 			if (num_rings == 1) {
-				rl = 0.37796447; rh = 1.0; radius = 1.0;
+				rl = 0.37796447;
+				rh = 1.0;
+				radius = 1.0;
 			} else if (num_rings == 2) {
 				rl = ring == 1 ? 0.22941573 : 0.60697698;
 				rh = ring == 1 ? 0.60697698 : 1.0;
@@ -338,7 +340,9 @@ void main() {
 				float sn = ring == 1 ? 0.86602540 : (ring == 2 ? 0.5 : 0.34202014);
 				float rl, rh, ring_radius;
 				if (num_rings == 1) {
-					rl = 0.37796447; rh = 1.0; ring_radius = 1.0;
+					rl = 0.37796447;
+					rh = 1.0;
+					ring_radius = 1.0;
 				} else if (num_rings == 2) {
 					rl = ring == 1 ? 0.22941573 : 0.60697698;
 					rh = ring == 1 ? 0.60697698 : 1.0;

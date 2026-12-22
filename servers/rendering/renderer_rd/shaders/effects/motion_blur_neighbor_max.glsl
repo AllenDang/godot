@@ -23,8 +23,7 @@ void main() {
 			}
 			hvec4 nb = hvec4(texelFetch(tile_max, ivec2(clamp(p.x + dx, 0, size.x - 1), ty), 0));
 			min_speed = min(min_speed, nb.z);
-			if (nb.w > best.w && (dx == 0 || dy == 0 ||
-					abs(dot(normalize(nb.xy), normalize(hvec2(dx, dy)))) > half(0.35))) {
+			if (nb.w > best.w && (dx == 0 || dy == 0 || abs(dot(normalize(nb.xy), normalize(hvec2(dx, dy)))) > half(0.35))) {
 				best = nb;
 			}
 		}

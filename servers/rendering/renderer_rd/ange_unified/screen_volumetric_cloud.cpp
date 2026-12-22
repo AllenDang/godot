@@ -1,6 +1,36 @@
+/**************************************************************************/
+/*  screen_volumetric_cloud.cpp                                           */
+/**************************************************************************/
+/*                         This file is part of:                          */
+/*                             GODOT ENGINE                               */
+/*                        https://godotengine.org                         */
+/**************************************************************************/
+/* Copyright (c) 2014-present Godot Engine contributors (see AUTHORS.md). */
+/* Copyright (c) 2007-2014 Juan Linietsky, Ariel Manzur.                  */
+/*                                                                        */
+/* Permission is hereby granted, free of charge, to any person obtaining  */
+/* a copy of this software and associated documentation files (the        */
+/* "Software"), to deal in the Software without restriction, including    */
+/* without limitation the rights to use, copy, modify, merge, publish,    */
+/* distribute, sublicense, and/or sell copies of the Software, and to     */
+/* permit persons to whom the Software is furnished to do so, subject to  */
+/* the following conditions:                                              */
+/*                                                                        */
+/* The above copyright notice and this permission notice shall be         */
+/* included in all copies or substantial portions of the Software.        */
+/*                                                                        */
+/* THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND,        */
+/* EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF     */
+/* MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. */
+/* IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY   */
+/* CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT,   */
+/* TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE      */
+/* SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.                 */
+/**************************************************************************/
+
 #include "screen_volumetric_cloud.h"
 
-#include "half_res_air_impl.h"
+#include "servers/rendering/renderer_rd/ange_unified/half_res_air_impl.h"
 #include "servers/rendering/renderer_rd/environment/aerial_perspective.h"
 #include "servers/rendering/renderer_rd/environment/hemioct_cloud_cache.h"
 #include "servers/rendering/renderer_rd/shaders/ange_unified/lightning_ribbon.glsl.gen.h"
@@ -35,12 +65,23 @@ struct ScreenVolumetricCloud::Programs : HalfRes::HalfResAir<ScreenVolumetricClo
 		Vector<String> modes;
 		for (int i = 0; i < 64; ++i) {
 			String mode;
-			if (i & STORM) mode += "#define CLOUD_HAS_STORM\n";
-			if (i & DEFER_POST) mode += "#define CLOUD_DEFER_POST\n";
-			else if (i & INLINE_VIRGA) mode += "#define CLOUD_HAS_VIRGA\n";
-			if (i & PROC_DEEP) mode += "#define CLOUD_PROC_DEEP\n";
-			if (i & NO_TERRAIN) mode += "#define CLOUD_NO_TERRAIN\n";
-			if (i & INDIRECT) mode += "#define CLOUD_INDIRECT\n";
+			if (i & STORM) {
+				mode += "#define CLOUD_HAS_STORM\n";
+			}
+			if (i & DEFER_POST) {
+				mode += "#define CLOUD_DEFER_POST\n";
+			} else if (i & INLINE_VIRGA) {
+				mode += "#define CLOUD_HAS_VIRGA\n";
+			}
+			if (i & PROC_DEEP) {
+				mode += "#define CLOUD_PROC_DEEP\n";
+			}
+			if (i & NO_TERRAIN) {
+				mode += "#define CLOUD_NO_TERRAIN\n";
+			}
+			if (i & INDIRECT) {
+				mode += "#define CLOUD_INDIRECT\n";
+			}
 			modes.push_back(mode);
 		}
 		return modes;
@@ -54,25 +95,43 @@ struct ScreenVolumetricCloud::Programs : HalfRes::HalfResAir<ScreenVolumetricClo
 		modes.clear();
 		for (int i = 0; i < 8; ++i) {
 			String mode;
-			if (i & 1) mode += "#define CLOUD_HAS_STORM\n";
-			if (i & 2) mode += "#define CLOUD_PROC_DEEP\n";
-			if (i & 4) mode += "#define CLOUD_INDIRECT\n";
+			if (i & 1) {
+				mode += "#define CLOUD_HAS_STORM\n";
+			}
+			if (i & 2) {
+				mode += "#define CLOUD_PROC_DEEP\n";
+			}
+			if (i & 4) {
+				mode += "#define CLOUD_INDIRECT\n";
+			}
 			modes.push_back(ShaderRD::VariantDefine(i, mode, false));
 		}
 		virga.initialize(modes);
 	}
 
 	~Programs() {
-		if (classify_version.is_valid()) classify.version_free(classify_version);
-		if (virga_version.is_valid()) virga.version_free(virga_version);
-		if (indirect_buf.is_valid()) RD::get_singleton()->free_rid(indirect_buf);
-		if (tile_list_buf.is_valid()) RD::get_singleton()->free_rid(tile_list_buf);
-		if (ribbon_version.is_valid()) ribbon.version_free(ribbon_version);
+		if (classify_version.is_valid()) {
+			classify.version_free(classify_version);
+		}
+		if (virga_version.is_valid()) {
+			virga.version_free(virga_version);
+		}
+		if (indirect_buf.is_valid()) {
+			RD::get_singleton()->free_rid(indirect_buf);
+		}
+		if (tile_list_buf.is_valid()) {
+			RD::get_singleton()->free_rid(tile_list_buf);
+		}
+		if (ribbon_version.is_valid()) {
+			ribbon.version_free(ribbon_version);
+		}
 	}
 
 	bool prepare_tiles(uint32_t count) {
 		// Each compacted list dispatches along X only. Larger grids stay 2D.
-		if (count == 0 || count > 65535) return false;
+		if (count == 0 || count > 65535) {
+			return false;
+		}
 		RD *rd = RD::get_singleton();
 		// The two dispatch commands occupy 16-byte slots. Only X is appended on the GPU.
 		const uint32_t commands[8] = { 0, 1, 1, 0, 0, 1, 1, 0 };
@@ -80,7 +139,9 @@ struct ScreenVolumetricCloud::Programs : HalfRes::HalfResAir<ScreenVolumetricClo
 			indirect_buf = rd->storage_buffer_create(sizeof(commands), {}, RD::STORAGE_BUFFER_USAGE_DISPATCH_INDIRECT);
 		}
 		if (count > tile_capacity) {
-			if (tile_list_buf.is_valid()) rd->free_rid(tile_list_buf);
+			if (tile_list_buf.is_valid()) {
+				rd->free_rid(tile_list_buf);
+			}
 			tile_list_buf = rd->storage_buffer_create(2 * count * sizeof(uint32_t));
 			tile_capacity = tile_list_buf.is_valid() ? count : 0;
 		}
@@ -122,7 +183,9 @@ struct ScreenVolumetricCloud::Programs : HalfRes::HalfResAir<ScreenVolumetricClo
 		} push;
 		const Transform3D camera = data->scene_data->cam_transform;
 		RendererRD::MaterialStorage::store_camera(data->scene_data->get_cam_projection() * Projection(camera.affine_inverse()), push.view_projection);
-		for (int i = 0; i < 3; ++i) push.eye_gain[i] = camera.origin[i];
+		for (int i = 0; i < 3; ++i) {
+			push.eye_gain[i] = camera.origin[i];
+		}
 		push.eye_gain[3] = gain;
 		rd->draw_list_bind_render_pipeline(draw, pipeline);
 		rd->draw_list_bind_uniform_set(draw, set, 0);
@@ -132,11 +195,15 @@ struct ScreenVolumetricCloud::Programs : HalfRes::HalfResAir<ScreenVolumetricClo
 };
 
 ScreenVolumetricCloud::~ScreenVolumetricCloud() {
-	if (programs) memdelete(programs);
+	if (programs) {
+		memdelete(programs);
+	}
 }
 
 HalfResAirJob ScreenVolumetricCloud::prepare(const RenderDataRD *data, History &history, RID depth, RID framebuffer, float multiplier, uint64_t frame) {
-	if (!programs) programs = memnew(Programs);
+	if (!programs) {
+		programs = memnew(Programs);
+	}
 	const auto &field = HemioctCloudCache::field(data->environment);
 	const auto cfg = RendererEnvironmentStorage::get_singleton()->environment_get_cloud_plate(data->environment);
 	const auto weather = RendererEnvironmentStorage::get_singleton()->environment_get_weather(data->environment);
@@ -170,9 +237,15 @@ HalfResAirJob ScreenVolumetricCloud::prepare(const RenderDataRD *data, History &
 		const RD::Uniform field_params(RD::UNIFORM_TYPE_UNIFORM_BUFFER, 7, field.params);
 		const RD::Uniform distances(RD::UNIFORM_TYPE_IMAGE, 10, meta);
 		LocalVector<RD::Uniform> uniforms = {
-			radiance, sampled(1, field.repeat, field.base), sampled(2, field.repeat, field.erosion),
-			sampled(3, field.repeat, field.weather), sampled(4, field.clamp, field.sky),
-			sampled(5, field.clamp, field.transmittance), field_params, params, distances,
+			radiance,
+			sampled(1, field.repeat, field.base),
+			sampled(2, field.repeat, field.erosion),
+			sampled(3, field.repeat, field.weather),
+			sampled(4, field.clamp, field.sky),
+			sampled(5, field.clamp, field.transmittance),
+			field_params,
+			params,
+			distances,
 		};
 		if (has_storm) {
 			uniforms.push_back(sampled(11, nearest, field.probe));
@@ -219,7 +292,9 @@ HalfResAirJob ScreenVolumetricCloud::prepare(const RenderDataRD *data, History &
 		}
 		return cache->get_cache_vec(shader, 0, uniforms);
 	};
-	if (field.reset_history) history.environment = RID();
+	if (field.reset_history) {
+		history.environment = RID();
+	}
 	HalfResAirJob job = programs->prepare(data, history, depth, framebuffer, multiplier, frame, SNAME("screen_cloud"),
 			"ScreenVolumetricCloud/begin", "ScreenVolumetricCloud/end", Vector2(field.drift.x, field.drift.y),
 			spectral, ap->get_parameters().x, int(cfg.wind.w), no_terrain ? nullptr : &relief, no_terrain ? 0 : sizeof(relief), bind, march_variant);
@@ -231,7 +306,9 @@ HalfResAirJob ScreenVolumetricCloud::prepare(const RenderDataRD *data, History &
 	}
 	job.pre = pre;
 	job.post = post;
-	if (indirect) job.march.indirect_buf = programs->indirect_buf;
+	if (indirect) {
+		job.march.indirect_buf = programs->indirect_buf;
+	}
 	return job;
 }
 

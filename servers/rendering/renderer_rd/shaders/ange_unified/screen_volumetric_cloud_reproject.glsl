@@ -32,7 +32,9 @@ void main() {
 	}
 	barrier();
 	ivec2 pixel = ivec2(gl_GlobalInvocationID.xy), size = imageSize(filtered);
-	if (any(greaterThanEqual(pixel, size))) return;
+	if (any(greaterThanEqual(pixel, size))) {
+		return;
+	}
 	// If no march sample in the 6x6 tile halo hit any cloud or virga, every pixel
 	// in this 8x8 tile evaluates to (0,0,0,1) with mean_t=0; skip depth & 9-tap loop.
 	if (s_has_cloud == 0u) {
@@ -41,14 +43,14 @@ void main() {
 		return;
 	}
 	ivec2 quad = ivec2(gl_LocalInvocationID.xy) / 2 + 1;
-	int centre = quad.y * 6 + quad.x;
-	vec4 local = samples[centre];
-	// The march records the actual centre, including its silhouette override.
+	int center = quad.y * 6 + quad.x;
+	vec4 local = samples[center];
+	// The march records the actual center, including its silhouette override.
 	vec2 size_f = vec2(size);
 	bool measured = all(equal(pixel, ivec2(local.zw * size_f)));
 	float acquired = view.previous_eye.w * 0.25;
 	if (measured && acquired >= 1.0) {
-		imageStore(filtered, pixel, clamp(rgb(colors[centre]), vec4(0), vec4(64000,64000,64000,1)));
+		imageStore(filtered, pixel, clamp(rgb(colors[center]), vec4(0), vec4(64000, 64000, 64000, 1)));
 		imageStore(history_depth, pixel, local);
 		return;
 	}
@@ -61,32 +63,36 @@ void main() {
 	float anchor = 0.0, anchor_score = 1e6;
 	vec4 sample_now = vec4(0);
 	vec4 sum = vec4(0), square = vec4(0);
-	for (int y = -1; y <= 1; ++y) for (int x = -1; x <= 1; ++x) {
-		int tap = centre + y * 6 + x;
-		vec4 m = samples[tap];
-		// A layer entirely in front of both surfaces remains usable when
-		// a thin disocclusion has no same-surface samples in this tile.
-		float dz = abs(m.x - scene) / depth_scale;
-		if (m.y > scene || (dz > 1.0 && (m.y == 0.0 || m.y > 0.85 * min(scene, m.x)))) continue;
-		vec4 v = colors[tap];
-		sum += v;
-		square += v * v;
-		count += 1.0;
-		vec2 d = (m.zw - uv) * size_f;
-		float score = dot(d, d);
-		// A clear nearest ray may sit alongside a thin cloud. Keep an
-		// independent hit estimate for reprojection across that boundary.
-		if (m.y > 0.0 && score < anchor_score) {
-			anchor = m.y;
-			anchor_score = score;
+	for (int y = -1; y <= 1; ++y) {
+		for (int x = -1; x <= 1; ++x) {
+			int tap = center + y * 6 + x;
+			vec4 m = samples[tap];
+			// A layer entirely in front of both surfaces remains usable when
+			// a thin disocclusion has no same-surface samples in this tile.
+			float dz = abs(m.x - scene) / depth_scale;
+			if (m.y > scene || (dz > 1.0 && (m.y == 0.0 || m.y > 0.85 * min(scene, m.x)))) {
+				continue;
+			}
+			vec4 v = colors[tap];
+			sum += v;
+			square += v * v;
+			count += 1.0;
+			vec2 d = (m.zw - uv) * size_f;
+			float score = dot(d, d);
+			// A clear nearest ray may sit alongside a thin cloud. Keep an
+			// independent hit estimate for reprojection across that boundary.
+			if (m.y > 0.0 && score < anchor_score) {
+				anchor = m.y;
+				anchor_score = score;
+			}
+			// Continuous radial support also covers diagonal and shifted
+			// silhouette samples. Only use depth falloff near the cloud layer.
+			float edge = smoothstep(0.70, 1.0, m.y / max(0.01, min(scene, m.x)));
+			float w = exp2(-0.56 * score) / (1.0 + 6.0 * edge * dz * dz);
+			weight += w;
+			sample_now += w * v;
+			mean_t += w * m.y;
 		}
-		// Continuous radial support also covers diagonal and shifted
-		// silhouette samples. Only use depth falloff near the cloud layer.
-		float edge = smoothstep(0.70, 1.0, m.y / max(0.01, min(scene, m.x)));
-		float w = exp2(-0.56 * score) / (1.0 + 6.0 * edge * dz * dz);
-		weight += w;
-		sample_now += w * v;
-		mean_t += w * m.y;
 	}
 	vec4 previous;
 	float confidence, optical;
@@ -97,7 +103,7 @@ void main() {
 		sample_now = vec4(0.0, 0.0, 0.0, 1.0);
 	}
 	if (measured) {
-		sample_now = mix(sample_now, colors[centre], acquired);
+		sample_now = mix(sample_now, colors[center], acquired);
 		mean_t = mix(mean_t, local.y, acquired);
 	} else if (count > 0.0 && view.drift.w != 0.0 && anchor > 0.0 &&
 			previous_air_ray(pixel, size, vec4(scene, anchor, uv), eye, ray, previous, confidence, optical) &&
@@ -108,6 +114,6 @@ void main() {
 		sample_now = mix(sample_now, clamp(ycocg(previous), mean - sigma, mean + sigma), keep);
 		mean_t = mix(mean_t, optical, keep);
 	}
-	imageStore(filtered, pixel, clamp(rgb(sample_now), vec4(0), vec4(64000,64000,64000,1)));
+	imageStore(filtered, pixel, clamp(rgb(sample_now), vec4(0), vec4(64000, 64000, 64000, 1)));
 	imageStore(history_depth, pixel, vec4(scene, mean_t, 0, 0));
 }

@@ -1081,7 +1081,8 @@ Error RenderingDevice::buffer_copy_to_texture(RID p_buffer, RID p_texture, uint3
 	ERR_FAIL_NULL_V(dst, ERR_INVALID_PARAMETER);
 	ERR_FAIL_COND_V(dst->type != TEXTURE_TYPE_3D || !(dst->usage_flags & TEXTURE_USAGE_CAN_COPY_TO_BIT), ERR_INVALID_PARAMETER);
 	ERR_FAIL_COND_V(p_row_pitch < dst->width * get_image_format_pixel_size(dst->format) ||
-			uint64_t(p_row_pitch) * dst->height * dst->depth > src->size, ERR_INVALID_PARAMETER);
+					uint64_t(p_row_pitch) * dst->height * dst->depth > src->size,
+			ERR_INVALID_PARAMETER);
 	_check_transfer_worker_buffer(src);
 	_check_transfer_worker_texture(dst);
 	if (_texture_make_mutable(dst, p_texture)) {
@@ -5761,7 +5762,9 @@ RenderingDevice::ScreenOutput RenderingDevice::screen_get_output(DisplayServerEn
 		return out;
 	}
 	out.format = driver->swap_chain_get_format(it->value);
-	if (out.format == DATA_FORMAT_MAX) return out;
+	if (out.format == DATA_FORMAT_MAX) {
+		return out;
+	}
 	out.color_space = driver->swap_chain_get_color_space(it->value);
 	if (out.extended()) {
 		out.paper_white = context->window_get_hdr_output_reference_luminance(p_screen);

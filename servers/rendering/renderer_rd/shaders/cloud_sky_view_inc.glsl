@@ -2,7 +2,7 @@ vec3 sky_radiance(vec3 dir) {
 	if (p.gain.w == 0.0) {
 		return vec3(0.49, 0.64, 0.88) * clamp(p.sun.y * 3.0 + 0.18, 0.025, 1.0);
 	}
-	// Same two squared elevation intervals and texel centres as sky_view_uv.
+	// Same two squared elevation intervals and texel centers as sky_view_uv.
 	float r = p.eye.w + p.extinction.w;
 	float beta = acos(sqrt(max(0.0, r * r - p.eye.w * p.eye.w)) / r);
 	float horizon = PI - beta;

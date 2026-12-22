@@ -1,37 +1,53 @@
 #[compute]
 #version 450
 #VERSION_DEFINES
-#include "../half_inc.glsl"
-#include "screen_cloud_view_inc.glsl"
-#include "../light_data_inc.glsl"
-#include "../environment/unified_air_transport_inc.glsl"
 #include "../environment/local_fog_volume_inc.glsl"
+#include "../environment/unified_air_transport_inc.glsl"
+#include "../half_inc.glsl"
+#include "../light_data_inc.glsl"
+#include "screen_cloud_view_inc.glsl"
 
 layout(local_size_x = 8, local_size_y = 8) in;
-layout(rgba16f, set=0, binding=0) uniform writeonly image2D radiance;
-layout(set=0, binding=1, std140) uniform Sun { DirectionalLightData light; } sun_data;
-layout(set=0, binding=2) uniform sampler2DShadow csm;
-layout(set=0, binding=3) uniform sampler2D cloud_map;
-layout(set=0, binding=4) uniform sampler2D terrain_map;
-layout(set=0, binding=5) uniform sampler3D noise_tex;
-layout(set=0, binding=6) uniform sampler2D depth_tex;
-layout(set=0, binding=7, std430) readonly buffer Grid { uint data[]; } zbin_grid;
-layout(set=0, binding=9, std430) readonly buffer Volumes { LocalFogVolumeGPU volumes[]; } lfv;
-layout(rg32f, set=0, binding=10) uniform writeonly image2D distances;
+layout(rgba16f, set = 0, binding = 0) uniform writeonly image2D radiance;
+layout(set = 0, binding = 1, std140) uniform Sun {
+	DirectionalLightData light;
+}
+sun_data;
+layout(set = 0, binding = 2) uniform sampler2DShadow csm;
+layout(set = 0, binding = 3) uniform sampler2D cloud_map;
+layout(set = 0, binding = 4) uniform sampler2D terrain_map;
+layout(set = 0, binding = 5) uniform sampler3D noise_tex;
+layout(set = 0, binding = 6) uniform sampler2D depth_tex;
+layout(set = 0, binding = 7, std430) readonly buffer Grid {
+	uint data[];
+}
+zbin_grid;
+layout(set = 0, binding = 9, std430) readonly buffer Volumes {
+	LocalFogVolumeGPU volumes[];
+}
+lfv;
+layout(rg32f, set = 0, binding = 10) uniform writeonly image2D distances;
 #ifndef LFV_NO_LIGHTS
-layout(set=0, binding=11, std430) readonly buffer Omni { LightData data[]; } omni_lights;
+layout(set = 0, binding = 11, std430) readonly buffer Omni {
+	LightData data[];
+}
+omni_lights;
 #ifndef LFV_OMNI_ONLY
-layout(set=0, binding=12, std430) readonly buffer Spot { LightData data[]; } spot_lights;
+layout(set = 0, binding = 12, std430) readonly buffer Spot {
+	LightData data[];
+}
+spot_lights;
 #endif
-layout(set=0, binding=13) uniform sampler2DShadow local_shadows;
+layout(set = 0, binding = 13) uniform sampler2DShadow local_shadows;
 #endif
-layout(set=0, binding=14) uniform sampler2D weather_probe;
-layout(set=0, binding=15) uniform sampler3D curl_tex;
+layout(set = 0, binding = 14) uniform sampler2D weather_probe;
+layout(set = 0, binding = 15) uniform sampler3D curl_tex;
 layout(push_constant, std430) uniform Fog {
 	uvec4 grid;
 	vec4 depth, rect, heights, cloud, cloud_origin, wind;
 	uvec4 light_mask;
-} fog;
+}
+fog;
 
 #define CLOUD_SAMPLE(uv) textureLod(cloud_map, uv, 0.0)
 #define CLOUD_SIZE textureSize(cloud_map, 0)
@@ -67,8 +83,8 @@ shared vec3 s_probe_ambient;
 // Cache the tile's active local lights ONCE cooperatively in on-chip LDS SRAM so
 // the 16-step raymarch loop has ZERO private-memory register spilling and ZERO SSBO traffic.
 struct SharedLight {
-	vec4 pos_inv_r;   // xyz = view-space position, w = inv_radius (0 if vol_e <= 0)
-	vec4 color_att;   // rgb = color * volumetric_fog_energy, w = -0.5 * attenuation
+	vec4 pos_inv_r; // xyz = view-space position, w = inv_radius (0 if vol_e <= 0)
+	vec4 color_att; // rgb = color * volumetric_fog_energy, w = -0.5 * attenuation
 #ifdef LFV_OMNI_ONLY
 	vec4 dp_flip_size_sh; // xy = atlas flip, z = signed min size squared (negative for orthonormal), w = shadow opacity
 	vec4 atlas_rect;
@@ -76,18 +92,18 @@ struct SharedLight {
 	vec4 sm1; // xyz = rotation column, w = inverse radius squared
 	vec4 sm2; // xyz = rotation column, w = biased depth origin
 #else
-	vec4 dir_size;    // xyz = spot dir (or omni dp_flip in xy), w = min size squared
+	vec4 dir_size; // xyz = spot dir (or omni dp_flip in xy), w = min size squared
 	vec4 cone_shadow; // x = cone_angle, y = cone_attenuation, z = shadow_opacity, w = shadow_bias
-	vec4 atlas_rect;  // xyzw = shadow atlas rect
+	vec4 atlas_rect; // xyzw = shadow atlas rect
 	// Stored as 4 vec4 columns (no mat4/fp16 in shared struct: avoids Adreno 730 QGLC colSize assertion).
 	vec4 sm0;
 	vec4 sm1;
 	vec4 sm2;
 	vec4 sm3;
-	float r_sq;       // precomputed radius^2 (0 if vol_e <= 0)
-	float inv_r_sq;   // precomputed inv_radius * inv_radius
-	float inv_om_ca;  // precomputed 1.0 / max(1.0 - cone_angle, 1e-5)
-	uint flags;       // bit 0 = is_spot, bit 1 = orthonormal omni
+	float r_sq; // precomputed radius^2 (0 if vol_e <= 0)
+	float inv_r_sq; // precomputed inv_radius * inv_radius
+	float inv_om_ca; // precomputed 1.0 / max(1.0 - cone_angle, 1e-5)
+	uint flags; // bit 0 = is_spot, bit 1 = orthonormal omni
 #endif
 };
 
@@ -108,7 +124,9 @@ hvec3 eval_shared_light(uint li, vec3 pos, vec3 view_ray, float one_p_g2, float 
 #else
 	float r2 = d2 * s_lights[li].inv_r_sq;
 #endif
-	if (r2 >= 1.0) return hvec3(0.0);
+	if (r2 >= 1.0) {
+		return hvec3(0.0);
+	}
 	vec4 col_att = s_lights[li].color_att;
 #ifdef LFV_OMNI_ONLY
 	vec4 dir_sz = s_lights[li].dp_flip_size_sh;
@@ -127,7 +145,9 @@ hvec3 eval_shared_light(uint li, vec3 pos, vec3 view_ray, float one_p_g2, float 
 	float neg_half_att = col_att.w;
 	float falloff = neg_half_att == -1.0 ? 1.0 / dm2 : (neg_half_att == -0.5 ? inversesqrt(dm2) : exp2(neg_half_att * log2(dm2)));
 	float att = (fade * fade) * falloff;
-	if (att <= 1e-4) return hvec3(0.0);
+	if (att <= 1e-4) {
+		return hvec3(0.0);
+	}
 	float inv_d = inversesqrt(max(d2, 1e-12));
 	vec3 dir = delta * inv_d;
 	// Preserve the original 1 mm core for cone and phase evaluation.
@@ -136,9 +156,13 @@ hvec3 eval_shared_light(uint li, vec3 pos, vec3 view_ray, float one_p_g2, float 
 #ifndef LFV_OMNI_ONLY
 	if (spot) {
 		float cone = dot(-phase_dir, dir_sz.xyz);
-		if (cone <= cs.x) return hvec3(0.0);
+		if (cone <= cs.x) {
+			return hvec3(0.0);
+		}
 		att *= 1.0 - exp2(cs.y * log2(max((1.0 - cone) * s_lights[li].inv_om_ca, 0.0001)));
-		if (att <= 1e-4) return hvec3(0.0);
+		if (att <= 1e-4) {
+			return hvec3(0.0);
+		}
 	}
 #endif
 	if (sh_op > 0.0) {
@@ -167,13 +191,17 @@ hvec3 eval_shared_light(uint li, vec3 pos, vec3 view_ray, float one_p_g2, float 
 				ldist = ldist2 * inv_ldist;
 				n = local_xyz * inv_ldist;
 			}
-			if (n.z >= 0.0) rect.xy += dir_sz.xy;
+			if (n.z >= 0.0) {
+				rect.xy += dir_sz.xy;
+			}
 			uvz = vec3(0.5 + 0.5 * n.xy / (1.0 + abs(n.z)), s_lights[li].sm2.w - ldist * pos_ir.w);
 		}
 		vec2 uv = clamp(rect.xy + uvz.xy * rect.zw, rect.xy + 0.5 * inv_shadow_sz, rect.xy + rect.zw - 0.5 * inv_shadow_sz);
 		float vis = textureLod(local_shadows, vec3(uv, uvz.z), 0.0);
 		att *= mix(1.0, vis, sh_op);
-		if (att <= 1e-4) return hvec3(0.0);
+		if (att <= 1e-4) {
+			return hvec3(0.0);
+		}
 	}
 	float c = clamp(dot(view_ray, phase_dir), -1.0, 1.0);
 	float rf = inversesqrt(max(one_p_g2 - two_g * c, 1e-6));
@@ -216,7 +244,9 @@ void prepare_cloud_footprints() {
 			index = 32u + uint(findLSB(mask.y));
 			mask.y &= mask.y - 1u;
 		}
-		if (slot == 0) s_cloud_first = index;
+		if (slot == 0) {
+			s_cloud_first = index;
+		}
 		vec3 lo = lfv.volumes[index].world_min.xyz;
 		vec3 hi = lfv.volumes[index].world_max.xyz;
 		// Extrema of each signed linear form over the world AABB. Leave
@@ -251,14 +281,19 @@ void check_cloud_footprints(int lane) {
 			flags |= bits << (2 * slot);
 		}
 	}
-	if (flags != 0u) atomicOr(s_cloud_flags, flags);
+	if (flags != 0u) {
+		atomicOr(s_cloud_flags, flags);
+	}
 }
 #endif
 
 uvec2 fog_prefix(uvec2 mask, uint offset, uint slice) {
 	uint prefix = zbin_grid.data[offset + slice];
-	if (prefix < 32u) mask &= uvec2((1u << prefix) - 1u, 0u);
-	else if (prefix < 64u) mask.y &= (1u << (prefix - 32u)) - 1u;
+	if (prefix < 32u) {
+		mask &= uvec2((1u << prefix) - 1u, 0u);
+	} else if (prefix < 64u) {
+		mask.y &= (1u << (prefix - 32u)) - 1u;
+	}
 	return mask;
 }
 
@@ -270,11 +305,15 @@ AirSegment integrate_volumes(uvec2 pixel, uint tile, uint prefix_offset,
 		bool has_sun, vec4 cloud, vec4 cloud_origin, vec4 rect, vec4 heights,
 		vec3 origin_view, vec3 view_ray, float dist) {
 	uvec2 mask = fog_prefix(s_fog_mask, prefix_offset, fog_slice(-view_ray.z * dist));
-	if ((mask.x | mask.y) == 0u) return air_identity();
+	if ((mask.x | mask.y) == 0u) {
+		return air_identity();
+	}
 
 	vec3 ray = mat3(view.camera) * view_ray;
 	vec4 origin = vec4(view.camera[3].xyz, 1.0);
-	if (view.drift.y > 0.5) origin.xyz += mat3(view.camera) * origin_view;
+	if (view.drift.y > 0.5) {
+		origin.xyz += mat3(view.camera) * origin_view;
+	}
 	int steps = int(heights.z);
 	float jitter = fract(52.9829189 * fract(dot(vec2(pixel) + 5.588238 * view.settings.w, vec2(0.06711056, 0.00583715))));
 	hvec3 acc_rad = hvec3(0.0);
@@ -305,7 +344,9 @@ AirSegment integrate_volumes(uvec2 pixel, uint tile, uint prefix_offset,
 			bool box = (packed.y & (1u << 24)) != 0u;
 #endif
 			vec2 hit = lfv_interval(o, d, dist, box);
-			if (hit.y <= hit.x) continue;
+			if (hit.y <= hit.x) {
+				continue;
+			}
 #ifdef LFV_CLOUD_MODE_2
 			uint cloud_flags = (s_cloud_flags >> (index == s_cloud_first ? 0u : 2u)) & 3u;
 			if (cloud_flags != 3u) {
@@ -367,16 +408,22 @@ AirSegment integrate_volumes(uvec2 pixel, uint tile, uint prefix_offset,
 #else
 				float r_sq = s_lights[li].r_sq;
 #endif
-				if (r_sq <= 0.0) continue;
+				if (r_sq <= 0.0) {
+					continue;
+				}
 				vec3 oc = origin_view - s_lights[li].pos_inv_r.xyz;
 				float oc2 = dot(oc, oc);
 				float b = dot(oc, view_ray);
 				float disc = b * b - (oc2 - r_sq);
-				if (disc <= 0.0) continue;
+				if (disc <= 0.0) {
+					continue;
+				}
 				float s = sqrt(disc);
 				float t0 = max(hit.x, -b - s);
 				float t1 = min(hit.y, -b + s);
-				if (t0 >= t1) continue;
+				if (t0 >= t1) {
+					continue;
+				}
 #ifndef LFV_OMNI_ONLY
 				if ((s_lights[li].flags & 1u) != 0u) {
 					float ca = float(s_lights[li].cone_shadow.x);
@@ -386,17 +433,26 @@ AirSegment integrate_volumes(uvec2 pixel, uint tile, uint prefix_offset,
 						float v_d = dot(view_ray, ldir);
 						float p0 = oc_d + t0 * v_d;
 						float p1 = oc_d + t1 * v_d;
-						if (p0 <= 0.0 && p1 <= 0.0) continue;
-						if (p0 < 0.0) t0 = max(t0, -oc_d / v_d);
-						else if (p1 < 0.0) t1 = min(t1, -oc_d / v_d);
-						if (t0 >= t1) continue;
+						if (p0 <= 0.0 && p1 <= 0.0) {
+							continue;
+						}
+						if (p0 < 0.0) {
+							t0 = max(t0, -oc_d / v_d);
+						} else if (p1 < 0.0) {
+							t1 = min(t1, -oc_d / v_d);
+						}
+						if (t0 >= t1) {
+							continue;
+						}
 						float ca2 = ca * ca;
 						float A = v_d * v_d - ca2;
 						float B = oc_d * v_d - ca2 * b;
 						float C = oc_d * oc_d - ca2 * oc2;
 						if (A < -1e-7) {
 							float qd = B * B - A * C;
-							if (qd <= 0.0) continue;
+							if (qd <= 0.0) {
+								continue;
+							}
 							float qs = sqrt(qd);
 							float inv_A = 1.0 / A;
 							t0 = max(t0, (-B + qs) * inv_A);
@@ -404,7 +460,9 @@ AirSegment integrate_volumes(uvec2 pixel, uint tile, uint prefix_offset,
 						} else if (A > 1e-7) {
 							float f0 = (A * t0 + 2.0 * B) * t0 + C;
 							float f1 = (A * t1 + 2.0 * B) * t1 + C;
-							if (f0 <= 0.0 && f1 <= 0.0) continue;
+							if (f0 <= 0.0 && f1 <= 0.0) {
+								continue;
+							}
 							if (f0 > 0.0 && f1 <= 0.0) {
 								float qs = sqrt(max(B * B - A * C, 0.0));
 								t1 = min(t1, (-B - qs) / A);
@@ -415,21 +473,36 @@ AirSegment integrate_volumes(uvec2 pixel, uint tile, uint prefix_offset,
 						} else {
 							float f0 = 2.0 * B * t0 + C;
 							float f1 = 2.0 * B * t1 + C;
-							if (f0 <= 0.0 && f1 <= 0.0) continue;
-							if (f0 < 0.0) t0 = max(t0, -0.5 * C / B);
-							else if (f1 < 0.0) t1 = min(t1, -0.5 * C / B);
+							if (f0 <= 0.0 && f1 <= 0.0) {
+								continue;
+							}
+							if (f0 < 0.0) {
+								t0 = max(t0, -0.5 * C / B);
+							} else if (f1 < 0.0) {
+								t1 = min(t1, -0.5 * C / B);
+							}
 						}
-						if (t0 >= t1) continue;
+						if (t0 >= t1) {
+							continue;
+						}
 					}
 				}
 #endif
 				int q0 = clamp(int(floor((t0 - hit.x - 1e-3) * inv_q_dt)), 0, 3);
 				int q1 = clamp(int(floor((t1 - hit.x + 1e-3) * inv_q_dt)), 0, 3);
 				uint bit = 1u << li;
-				if (q0 == 0) active_q.x |= bit;
-				if (q0 <= 1 && q1 >= 1) active_q.x |= (bit << 16u);
-				if (q0 <= 2 && q1 >= 2) active_q.y |= bit;
-				if (q1 >= 3) active_q.y |= (bit << 16u);
+				if (q0 == 0) {
+					active_q.x |= bit;
+				}
+				if (q0 <= 1 && q1 >= 1) {
+					active_q.x |= (bit << 16u);
+				}
+				if (q0 <= 2 && q1 >= 2) {
+					active_q.y |= bit;
+				}
+				if (q1 >= 3) {
+					active_q.y |= (bit << 16u);
+				}
 			}
 			float one_p_g2 = 1.0 + g * g;
 			float two_g = 2.0 * g;
@@ -440,7 +513,9 @@ AirSegment integrate_volumes(uvec2 pixel, uint tile, uint prefix_offset,
 			float turb_strength = noise_phase.x;
 			float turb_inv_scale = noise_phase.y * (1.0 / 24.0);
 			vec3 turb_wind = vec3(0.83, 0.055, 0.43) * (heights.w * noise_phase.z);
-			if (fog.wind.w > 0.0) turb_wind.xz = fog.wind.xy * noise_phase.z * 0.22;
+			if (fog.wind.w > 0.0) {
+				turb_wind.xz = fog.wind.xy * noise_phase.z * 0.22;
+			}
 
 #if !defined(LFV_NO_LIGHTS) && !defined(LFV_NO_OVERFLOW)
 			half tr_start = tr;
@@ -451,9 +526,13 @@ AirSegment integrate_volumes(uvec2 pixel, uint tile, uint prefix_offset,
 				vec3 world = origin.xyz + ray * t;
 				float sigma = lfv_density(o + d * t, world, box, terrain, medium, softness, base, rect, heights.xy);
 				// Max turbulence multiplier is 2.15; skip 3D curl+noise+shadow fetches when optical depth <= 1e-5 (<0.1 LSB).
-				if (sigma * ds <= 4.65e-6) continue;
+				if (sigma * ds <= 4.65e-6) {
+					continue;
+				}
 				sigma *= lfv_turbulence_pre(world, turb_strength, turb_inv_scale, turb_wind);
-				if (sigma * ds <= 1e-5) continue;
+				if (sigma * ds <= 1e-5) {
+					continue;
+				}
 				vec3 pos = origin_view + view_ray * t;
 				half step_tr = half(exp2(-1.44269504 * sigma * ds));
 				hvec3 direct = hvec3(0.0);
@@ -502,9 +581,13 @@ AirSegment integrate_volumes(uvec2 pixel, uint tile, uint prefix_offset,
 					float t = hit.x + (float(i) + phase) * ds;
 					vec3 world = origin.xyz + ray * t;
 					float sigma = lfv_density(o + d * t, world, box, terrain, medium, softness, base, rect, heights.xy);
-					if (sigma * ds <= 4.65e-6) continue;
+					if (sigma * ds <= 4.65e-6) {
+						continue;
+					}
 					sigma *= lfv_turbulence_pre(world, turb_strength, turb_inv_scale, turb_wind);
-					if (sigma * ds <= 1e-5) continue;
+					if (sigma * ds <= 1e-5) {
+						continue;
+					}
 					vec3 pos = origin_view + view_ray * t;
 					half step_tr = half(exp2(-1.44269504 * sigma * ds));
 					uint p_slice = fog_slice(-pos.z);
@@ -516,8 +599,12 @@ AirSegment integrate_volumes(uvec2 pixel, uint tile, uint prefix_offset,
 						while (lbits != 0u) {
 							uint slot = lw * 32u + uint(findLSB(lbits));
 							lbits &= lbits - 1u;
-							if (seen++ < 16u) continue;
-							if (slot < p_first || slot > p_last) continue;
+							if (seen++ < 16u) {
+								continue;
+							}
+							if (slot < p_first || slot > p_last) {
+								continue;
+							}
 							uint pid = zbin_grid.data[slot];
 							if ((pid >> 30u) <= 1u) {
 								extra += hvec3(lfv_eval_light(pid, pos, view_ray, g, s_inv_shadow_sz));
@@ -599,12 +686,16 @@ void main() {
 			s_fog_mask = fog_prefix(s_fog_mask, prefix_offset, min(63u, fog_slice(-zw.x / zw.y) + 1u));
 		}
 #ifdef LFV_CLOUD_MODE_2
-		if ((s_fog_mask.x | s_fog_mask.y) != 0u) prepare_cloud_footprints();
+		if ((s_fog_mask.x | s_fog_mask.y) != 0u) {
+			prepare_cloud_footprints();
+		}
 #endif
 	}
 	barrier();
 	if ((s_fog_mask.x | s_fog_mask.y) == 0u) {
-		if (inside) imageStore(radiance, id, vec4(0, 0, 0, 1));
+		if (inside) {
+			imageStore(radiance, id, vec4(0, 0, 0, 1));
+		}
 		return;
 	}
 #ifdef LFV_CLOUD_MODE_2
@@ -688,7 +779,9 @@ void main() {
 #elif defined(LFV_CLOUD_MODE_2)
 	barrier();
 #endif
-	if (!inside) return;
+	if (!inside) {
+		return;
+	}
 	AirSegment air = integrate_volumes(uvec2(px), tile, prefix_offset,
 			fog.grid.x != 0u, fog.cloud, fog.cloud_origin, fog.rect, fog.heights,
 			origin_view, view_ray, scene);

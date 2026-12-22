@@ -40,13 +40,13 @@
 #include "servers/rendering/renderer_rd/shaders/ange_unified/gi_screen_guide.glsl.gen.h"
 #include "servers/rendering/renderer_rd/shaders/ange_unified/gi_screen_probes.glsl.gen.h"
 #include "servers/rendering/renderer_rd/shaders/ange_unified/lake_ppr.glsl.gen.h"
-#include "servers/rendering/renderer_rd/shaders/ange_unified/water_reflect_trace.glsl.gen.h"
-#include "servers/rendering/renderer_rd/shaders/ange_unified/water_reflect_denoise.glsl.gen.h"
+#include "servers/rendering/renderer_rd/shaders/ange_unified/local_fog_lighting.glsl.gen.h"
 #include "servers/rendering/renderer_rd/shaders/ange_unified/water_caustics.glsl.gen.h"
 #include "servers/rendering/renderer_rd/shaders/ange_unified/water_near_profile.glsl.gen.h"
-#include "servers/rendering/renderer_rd/shaders/ange_unified/water_underwater_godrays.glsl.gen.h"
+#include "servers/rendering/renderer_rd/shaders/ange_unified/water_reflect_denoise.glsl.gen.h"
+#include "servers/rendering/renderer_rd/shaders/ange_unified/water_reflect_trace.glsl.gen.h"
 #include "servers/rendering/renderer_rd/shaders/ange_unified/water_shafts_denoise.glsl.gen.h"
-#include "servers/rendering/renderer_rd/shaders/ange_unified/local_fog_lighting.glsl.gen.h"
+#include "servers/rendering/renderer_rd/shaders/ange_unified/water_underwater_godrays.glsl.gen.h"
 #include "servers/rendering/renderer_rd/storage_rd/render_scene_buffers_rd.h"
 #include "servers/rendering/storage/environment_storage.h"
 
@@ -228,7 +228,7 @@ private:
 	bool guide_storage_supported = false;
 	bool use_packed_radiance = false;
 	bool use_packed_sigma = false;
-		LakePprShaderRD ppr_shader;
+	LakePprShaderRD ppr_shader;
 	WaterReflectTraceShaderRD water_reflect_trace_shader;
 	RID water_reflect_trace_version, water_reflect_trace_pipeline;
 	RID water_reflect_trace_rt_pipeline;
@@ -276,6 +276,7 @@ private:
 
 	void prepare_pyramid(Ref<RenderSceneBuffersRD> p_rb, ScreenGIHistory &r_history, const RendererEnvironmentStorage::UnifiedLighting &p_quality, bool p_radiance, bool p_water);
 	void reduce_pyramid(ScreenGIHistory::CachedResources &rc, uint32_t dst, RID src_z, RID src_color, bool water, bool full_water_hiz, RID exposure, Size2i effective_size);
+
 public:
 	RID project_lake(Ref<RenderSceneBuffersRD> rb, ScreenGIHistory &history, const Vector4 &plane, const LocalVector<float> &layer_bounds);
 	struct WaterRayInputs {
@@ -286,7 +287,7 @@ public:
 	RID project_caustics(Ref<RenderSceneBuffersRD> rb, WaterCausticsCache &previous, int size, RID detail, const Vector3 &sun, float time, Vector4 wind, RID normals, Vector2 sea_origin, Vector2 center);
 	RID project_water_profile(RID unified, const WaterNearSource &source, Vector2 eye, float time);
 	RID project_water_shafts(Ref<RenderSceneBuffersRD> rb, RID unified, RID lights, RID atlas,
-		RID shadow_sampler, RID caustics, const Projection &projection, const Transform3D &camera, float time, int frame, int tier);
+			RID shadow_sampler, RID caustics, const Projection &projection, const Transform3D &camera, float time, int frame, int tier);
 	void produce_water_pyramid(Ref<RenderSceneBuffersRD> p_rb, ScreenGIHistory &r_history, const RendererEnvironmentStorage::UnifiedLighting &p_quality, const Projection &p_projection, const Transform3D &p_camera, RID p_saved_depth, uint64_t p_frame, bool p_full_water_hiz, bool p_m1_valid);
 	void initialize();
 	RID prepare_transparent_depth(Ref<RenderSceneBuffersRD> p_rb, RID p_depth, const Projection &p_projection);

@@ -18,7 +18,8 @@ layout(push_constant, std430) uniform Params {
 	uint flags; // bit0: premultiply_ana
 	float ana_scale_r, ana_scale_g, ana_scale_b;
 	float halation_scale;
-} params;
+}
+params;
 
 hvec3 horizontal_streak_9(sampler2D tex, vec2 uv, float dx) {
 	// 9 hardware bilinear taps covering [-15..+15] texels horizontally (sigma ~ 5.5).
@@ -41,7 +42,9 @@ hvec3 horizontal_streak_9(sampler2D tex, vec2 uv, float dx) {
 void main() {
 	ivec2 p = ivec2(gl_GlobalInvocationID.xy);
 	ivec2 size = imageSize(dst);
-	if (any(greaterThanEqual(p, size))) return;
+	if (any(greaterThanEqual(p, size))) {
+		return;
+	}
 	vec2 uv = (vec2(p) + 0.5) / vec2(size);
 	hvec3 c;
 	if (params.mode == 0) {

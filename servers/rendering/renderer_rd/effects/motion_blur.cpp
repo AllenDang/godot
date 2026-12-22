@@ -1,3 +1,33 @@
+/**************************************************************************/
+/*  motion_blur.cpp                                                       */
+/**************************************************************************/
+/*                         This file is part of:                          */
+/*                             GODOT ENGINE                               */
+/*                        https://godotengine.org                         */
+/**************************************************************************/
+/* Copyright (c) 2014-present Godot Engine contributors (see AUTHORS.md). */
+/* Copyright (c) 2007-2014 Juan Linietsky, Ariel Manzur.                  */
+/*                                                                        */
+/* Permission is hereby granted, free of charge, to any person obtaining  */
+/* a copy of this software and associated documentation files (the        */
+/* "Software"), to deal in the Software without restriction, including    */
+/* without limitation the rights to use, copy, modify, merge, publish,    */
+/* distribute, sublicense, and/or sell copies of the Software, and to     */
+/* permit persons to whom the Software is furnished to do so, subject to  */
+/* the following conditions:                                              */
+/*                                                                        */
+/* The above copyright notice and this permission notice shall be         */
+/* included in all copies or substantial portions of the Software.        */
+/*                                                                        */
+/* THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND,        */
+/* EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF     */
+/* MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. */
+/* IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY   */
+/* CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT,   */
+/* TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE      */
+/* SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.                 */
+/**************************************************************************/
+
 #include "motion_blur.h"
 
 #include "servers/rendering/renderer_compositor.h"
@@ -388,8 +418,7 @@ RID MotionBlur::process(const Ref<RenderSceneBuffersRD> &rb, const RenderSceneDa
 			if (view->sparse_buffers.is_empty()) {
 				const uint32_t list_bytes = tiles.x * tiles.y * sizeof(uint32_t);
 				for (uint32_t i = 0; i < views; ++i) {
-					view->sparse_buffers.push_back({
-							rd->storage_buffer_create(12, {}, RD::STORAGE_BUFFER_USAGE_DISPATCH_INDIRECT), rd->storage_buffer_create(list_bytes) });
+					view->sparse_buffers.push_back({ rd->storage_buffer_create(12, {}, RD::STORAGE_BUFFER_USAGE_DISPATCH_INDIRECT), rd->storage_buffer_create(list_bytes) });
 				}
 			}
 			const auto &b = view->sparse_buffers[eye];
@@ -404,13 +433,11 @@ RID MotionBlur::process(const Ref<RenderSceneBuffersRD> &rb, const RenderSceneDa
 			}
 			const RID active = slice(SNAME("active_tile"));
 			dispatch(scan_pipeline, sets->get_cache(scan_kernel, 0, params, sample(1, velocity), image(2, active)), tiles * 8);
-			dispatch(need_pipeline, sets->get_cache(need_kernel, 0, params, sample(1, active), image(2, slice(need_name)),
-					image(3, tile), storage(4, b.sparse_indirect), storage(5, b.sparse_tiles)), tiles);
+			dispatch(need_pipeline, sets->get_cache(need_kernel, 0, params, sample(1, active), image(2, slice(need_name)), image(3, tile), storage(4, b.sparse_indirect), storage(5, b.sparse_tiles)), tiles);
 
 			auto cl = rd->compute_list_begin();
 			rd->compute_list_bind_compute_pipeline(cl, sparse_pipeline);
-			rd->compute_list_bind_uniform_set(cl, sets->get_cache(sparse_kernel, 0, params, sample(1, velocity), sample(2, depth),
-					image(3, flat), image(4, tile), storage(5, b.sparse_tiles)), 0);
+			rd->compute_list_bind_uniform_set(cl, sets->get_cache(sparse_kernel, 0, params, sample(1, velocity), sample(2, depth), image(3, flat), image(4, tile), storage(5, b.sparse_tiles)), 0);
 			rd->compute_list_dispatch_indirect(cl, b.sparse_indirect, 0);
 			rd->compute_list_end();
 			sparse_views |= 1u << eye;

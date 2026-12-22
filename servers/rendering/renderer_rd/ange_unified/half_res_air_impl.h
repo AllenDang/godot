@@ -1,6 +1,36 @@
+/**************************************************************************/
+/*  half_res_air_impl.h                                                   */
+/**************************************************************************/
+/*                         This file is part of:                          */
+/*                             GODOT ENGINE                               */
+/*                        https://godotengine.org                         */
+/**************************************************************************/
+/* Copyright (c) 2014-present Godot Engine contributors (see AUTHORS.md). */
+/* Copyright (c) 2007-2014 Juan Linietsky, Ariel Manzur.                  */
+/*                                                                        */
+/* Permission is hereby granted, free of charge, to any person obtaining  */
+/* a copy of this software and associated documentation files (the        */
+/* "Software"), to deal in the Software without restriction, including    */
+/* without limitation the rights to use, copy, modify, merge, publish,    */
+/* distribute, sublicense, and/or sell copies of the Software, and to     */
+/* permit persons to whom the Software is furnished to do so, subject to  */
+/* the following conditions:                                              */
+/*                                                                        */
+/* The above copyright notice and this permission notice shall be         */
+/* included in all copies or substantial portions of the Software.        */
+/*                                                                        */
+/* THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND,        */
+/* EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF     */
+/* MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. */
+/* IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY   */
+/* CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT,   */
+/* TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE      */
+/* SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.                 */
+/**************************************************************************/
+
 #pragma once
 
-#include "half_res_air.h"
+#include "servers/rendering/renderer_rd/ange_unified/half_res_air.h"
 #include "servers/rendering/renderer_rd/environment/hemioct_cloud_cache.h"
 #include "servers/rendering/renderer_rd/shaders/ange_unified/screen_volumetric_cloud_upsample.glsl.gen.h"
 #include "servers/rendering/renderer_rd/storage_rd/material_storage.h"
@@ -64,7 +94,9 @@ struct HalfResAir {
 	}
 	RID blend_pipeline(RD::FramebufferFormatID format) {
 		RID &pipe = blend_pipes[format];
-		if (pipe.is_valid()) return pipe;
+		if (pipe.is_valid()) {
+			return pipe;
+		}
 		RD *rd = RD::get_singleton();
 		RD::PipelineMultisampleState msaa;
 		msaa.sample_count = rd->framebuffer_format_get_texture_samples(format, 0);
@@ -80,7 +112,9 @@ struct HalfResAir {
 		return pipe;
 	}
 	~HalfResAir() {
-		if (march_version.is_valid()) march.version_free(march_version);
+		if (march_version.is_valid()) {
+			march.version_free(march_version);
+		}
 		temporal.version_free(temporal_version);
 		composite.version_free(composite_version);
 		RD::get_singleton()->free_rid(params);
@@ -122,8 +156,12 @@ struct HalfResAir {
 		M::store_camera(projection.inverse(), view.inv_projection);
 		M::store_transform(camera, view.camera);
 		M::store_camera(history.view_projection, view.prev_view_proj);
-		for (int i = 0; i < 4; ++i) view.spectral[i] = spectral[i];
-		for (int i = 0; i < 3; ++i) view.previous_eye[i] = history.eye[i];
+		for (int i = 0; i < 4; ++i) {
+			view.spectral[i] = spectral[i];
+		}
+		for (int i = 0; i < 3; ++i) {
+			view.previous_eye[i] = history.eye[i];
+		}
 		for (int i = 0; i < 2; ++i) {
 			float delta = wind[i] - history.wind[i];
 			view.drift[i * 2] = (delta - 128.f * Math::round(delta / 128.f)) * 1000.f;

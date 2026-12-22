@@ -14,8 +14,12 @@ bool cloud_interval(ivec2 id, out vec2 uv, out float scene, out vec3 ray, out ve
 	// row-major depths into frame, frame+1, frame+2, frame+3 Bayer order.
 	vec4 row = textureGather(depth_tex, vec2(id * 2 + 1) / vec2(size)).wzxy;
 	vec4 depths = row.xwyz;
-	if ((frame & 2) != 0) depths = depths.zwxy;
-	if ((frame & 1) != 0) depths = depths.yzwx;
+	if ((frame & 2) != 0) {
+		depths = depths.zwxy;
+	}
+	if ((frame & 1) != 0) {
+		depths = depths.yzwx;
+	}
 	float nearest = max(max(depths.x, depths.y), max(depths.z, depths.w));
 	float farthest = min(min(depths.x, depths.y), min(depths.z, depths.w));
 	float z = depths.x;
@@ -39,8 +43,12 @@ bool cloud_interval(ivec2 id, out vec2 uv, out float scene, out vec3 ray, out ve
 	vec2 outer = cloud_sphere(radial, ray, p.eye.w, p.shell.x + p.shell.y);
 	vec2 ground = cloud_sphere(radial, ray, p.eye.w, 0.0);
 	stop = min(outer.y, scene * 0.001);
-	if (ground.x > 0.0 && ground.y >= ground.x) stop = min(stop, ground.x);
+	if (ground.x > 0.0 && ground.y >= ground.x) {
+		stop = min(stop, ground.x);
+	}
 	start = max(0.0005, outer.x);
-	if (inner.x <= start && inner.y > start) start = inner.y;
+	if (inner.x <= start && inner.y > start) {
+		start = inner.y;
+	}
 	return stop > start && p.shell.z * p.shell.w > 0.0;
 }

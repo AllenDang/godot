@@ -254,10 +254,10 @@ void filter_neighbors(ivec2 p, ivec2 hi, hvec3 cn, float cz, inout vec4 gi, inou
 #else
 #define GI_MOMENT(t)
 #endif
-#define GI_ADD(t) \
+#define GI_ADD(t)               \
 	gi_sum += t.w * vec4(t.gi); \
-	bent_sum += t.w * t.bent; \
-	GI_MOMENT(t) \
+	bent_sum += t.w * t.bent;   \
+	GI_MOMENT(t)                \
 	total += t.w
 	FilterTap nw, north, ne, west;
 	load_four(lo_q, ivec2(p.x, lo_q.y), ivec2(hi_q.x, lo_q.y), ivec2(lo_q.x, p.y),

@@ -1,7 +1,36 @@
+/**************************************************************************/
+/*  combine_lut.cpp                                                       */
+/**************************************************************************/
+/*                         This file is part of:                          */
+/*                             GODOT ENGINE                               */
+/*                        https://godotengine.org                         */
+/**************************************************************************/
+/* Copyright (c) 2014-present Godot Engine contributors (see AUTHORS.md). */
+/* Copyright (c) 2007-2014 Juan Linietsky, Ariel Manzur.                  */
+/*                                                                        */
+/* Permission is hereby granted, free of charge, to any person obtaining  */
+/* a copy of this software and associated documentation files (the        */
+/* "Software"), to deal in the Software without restriction, including    */
+/* without limitation the rights to use, copy, modify, merge, publish,    */
+/* distribute, sublicense, and/or sell copies of the Software, and to     */
+/* permit persons to whom the Software is furnished to do so, subject to  */
+/* the following conditions:                                              */
+/*                                                                        */
+/* The above copyright notice and this permission notice shall be         */
+/* included in all copies or substantial portions of the Software.        */
+/*                                                                        */
+/* THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND,        */
+/* EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF     */
+/* MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. */
+/* IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY   */
+/* CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT,   */
+/* TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE      */
+/* SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.                 */
+/**************************************************************************/
+
 #include "combine_lut.h"
 
-#include "aces2_display.h"
-
+#include "servers/rendering/renderer_rd/effects/aces2_display.h"
 #include "servers/rendering/renderer_rd/storage_rd/material_storage.h"
 #include "servers/rendering/renderer_rd/storage_rd/texture_storage.h"
 #include "servers/rendering/renderer_rd/uniform_set_cache_rd.h"
@@ -38,7 +67,7 @@ public:
 };
 
 // CIE daylight locus for daylight temperatures, Planckian locus below D-series range.
-// Normalise to the D65 anchor so neutral has an exactly identity adaptation.
+// Normalize to the D65 anchor so neutral has an exactly identity adaptation.
 Vector2 white_xy(float t) {
 	float m = 1000.0f / t;
 	float x, y;
@@ -124,7 +153,7 @@ void CombineLUT::prepare(const Ref<RenderSceneBuffersRD> &rb, RID env, const Vec
 		output_max_value = CLAMP(custom_peak_nits, 100.0f, 4000.0f) / MAX(display.paper_white, 1.f);
 	}
 	const float peak_nits = (hdr && custom_peak_nits >= 100.0f) ? CLAMP(custom_peak_nits, 100.0f, 4000.0f)
-			: (display.format == RD::DATA_FORMAT_MAX ? output_max_value * display.paper_white : display.peak);
+																: (display.format == RD::DATA_FORMAT_MAX ? output_max_value * display.paper_white : display.peak);
 	const float black_floor_rel = black_floor_nits / MAX(display.paper_white, 100.0f);
 	int mode = env.is_valid() ? int(storage->environment_get_tone_mapper(env)) : 0;
 	const bool aaa_lut = rb->get_postfx().profile == ViewportPostFX::AAA;
@@ -168,7 +197,8 @@ void CombineLUT::prepare(const Ref<RenderSceneBuffersRD> &rb, RID env, const Vec
 		weights.push_back(1 - sum);
 	}
 	auto curve = env.is_valid() ? storage->environment_get_tonemap_parameters(env,
-			rb->get_base_data_format() == RD::DATA_FORMAT_A2B10G10R10_UNORM_PACK32, output_max_value) : RendererEnvironmentStorage::TonemapParameters{};
+										  rb->get_base_data_format() == RD::DATA_FORMAT_A2B10G10R10_UNORM_PACK32, output_max_value)
+								: RendererEnvironmentStorage::TonemapParameters{};
 	Vector4 params(curve.tonemapper_params[0], curve.tonemapper_params[1], curve.tonemapper_params[2], curve.tonemapper_params[3]);
 	if (data->lut.is_valid() && data->mode == mode && data->lut_size == lut_size && data->agx_look == agx_look && data->looks == looks && data->weights == weights &&
 			data->color_space == display.color_space && data->paper_white == display.paper_white && data->headroom == display.headroom &&

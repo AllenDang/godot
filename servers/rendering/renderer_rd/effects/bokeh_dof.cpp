@@ -29,12 +29,12 @@
 /**************************************************************************/
 
 #include "bokeh_dof.h"
-#include "exposure_histogram.h"
-#include "postfx_tier.h"
 
 #include "core/object/callable_mp.h"
 #include "core/os/os.h"
-
+#include "servers/rendering/renderer_compositor.h"
+#include "servers/rendering/renderer_rd/effects/exposure_histogram.h"
+#include "servers/rendering/renderer_rd/effects/postfx_tier.h"
 #include "servers/rendering/renderer_rd/framebuffer_cache_rd.h"
 #include "servers/rendering/renderer_rd/shaders/effects/bokeh_dof_aaa_coc.glsl.gen.h"
 #include "servers/rendering/renderer_rd/shaders/effects/bokeh_dof_aaa_composite.glsl.gen.h"
@@ -43,9 +43,8 @@
 #include "servers/rendering/renderer_rd/shaders/effects/bokeh_dof_aaa_gather.glsl.gen.h"
 #include "servers/rendering/renderer_rd/shaders/effects/bokeh_dof_aaa_highlights.glsl.gen.h"
 #include "servers/rendering/renderer_rd/shaders/effects/bokeh_dof_autofocus.glsl.gen.h"
-#include "servers/rendering/renderer_rd/storage_rd/render_data_rd.h"
-#include "servers/rendering/renderer_compositor.h"
 #include "servers/rendering/renderer_rd/storage_rd/material_storage.h"
+#include "servers/rendering/renderer_rd/storage_rd/render_data_rd.h"
 #include "servers/rendering/renderer_rd/storage_rd/texture_storage.h"
 #include "servers/rendering/renderer_rd/uniform_set_cache_rd.h"
 #include "servers/rendering/rendering_server_globals.h"
@@ -380,7 +379,6 @@ BokehDOF::BokehDOF(bool p_prefer_raster_effects) {
 				bokeh.compute_pipelines[i].create_compute_pipeline(bokeh.compute_shader.version_get_shader(bokeh.shader_version, i));
 			}
 		}
-
 	}
 }
 
@@ -698,8 +696,7 @@ bool BokehDOF::process_pre_temporal(const RenderDataRD *p_data, bool p_back_dept
 				set = sets->get_cache(shader, 0, sample(0, images[3], true), sample(1, depth), sample(2, images[2]), sample(3, images[4], true));
 			} else {
 				fb = fbs->get_cache(images[i]);
-				set = i == bokeh.PREFILTER ? sets->get_cache(shader, 0, sample(0, color), sample(1, depth)) :
-						sets->get_cache(shader, 0, sample(0, images[i - 1]));
+				set = i == bokeh.PREFILTER ? sets->get_cache(shader, 0, sample(0, color), sample(1, depth)) : sets->get_cache(shader, 0, sample(0, images[i - 1]));
 			}
 			const Size2i pass_sz = (i == bokeh.COMPOSITE) ? eff_full : ((i == bokeh.CLASSIFY || i == bokeh.DILATE) ? eff_tiles : eff_half);
 			const Rect2i region = drs_active ? Rect2i(Point2i(), pass_sz) : Rect2i();

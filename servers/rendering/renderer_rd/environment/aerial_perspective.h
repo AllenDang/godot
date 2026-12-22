@@ -30,12 +30,11 @@
 
 #pragma once
 
-#include "physical_atmosphere_lut.h"
-#include "servers/rendering/renderer_rd/shaders/environment/terrain_max_height.glsl.gen.h"
-
 #include "core/templates/hash_map.h"
 #include "core/templates/hash_set.h"
 #include "core/variant/dictionary.h"
+#include "servers/rendering/renderer_rd/environment/physical_atmosphere_lut.h"
+#include "servers/rendering/renderer_rd/shaders/environment/terrain_max_height.glsl.gen.h"
 #include "servers/rendering/renderer_rd/storage_rd/render_buffer_custom_data_rd.h"
 #include "servers/rendering/renderer_rd/storage_rd/render_data_rd.h"
 
@@ -84,7 +83,6 @@ public:
 	};
 
 private:
-
 	struct Environment {
 		int64_t source_generation = 0;
 		Dictionary accepted;

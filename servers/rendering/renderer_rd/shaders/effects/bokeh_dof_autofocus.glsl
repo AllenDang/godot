@@ -9,7 +9,8 @@ layout(set = 0, binding = 1, rg32f) uniform image2D af_state;
 layout(set = 0, binding = 2, std430) buffer AFReadback {
 	float focus_distance_m;
 	float target_distance_m;
-} readback;
+}
+readback;
 
 layout(push_constant, std430) uniform AFParams {
 	vec2 roi_uv;
@@ -25,7 +26,8 @@ layout(push_constant, std430) uniform AFParams {
 	uint flags; // bit 0: orthogonal, bit 1: snap_reset
 	ivec2 eff_size;
 	ivec2 pad;
-} params;
+}
+params;
 
 shared float s_depths[25];
 

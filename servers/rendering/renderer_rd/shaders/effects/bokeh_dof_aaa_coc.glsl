@@ -39,7 +39,7 @@ float signed_radius(float z) {
 void main() {
 	float reversed_z = texelFetch(source, ivec2(gl_FragCoord.xy), 0).r;
 	float z = params.orthogonal != 0u ? mix(params.far_z, params.near_z, reversed_z)
-			: params.near_z * params.far_z / mix(params.near_z, params.far_z, reversed_z);
+									  : params.near_z * params.far_z / mix(params.near_z, params.far_z, reversed_z);
 	full_coc = clamp(signed_radius(z), -params.max_coc_px, params.max_coc_px);
 }
 #else

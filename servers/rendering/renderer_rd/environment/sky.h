@@ -211,7 +211,6 @@ public:
 		RID fog_shader;
 		RID fog_material;
 
-
 		RID get_fog_only_texture_uniform_set(RID p_default_shader_rd, bool p_is_multiview, const Ref<RenderSceneBuffersRD> &rb);
 	} sky_scene_state;
 

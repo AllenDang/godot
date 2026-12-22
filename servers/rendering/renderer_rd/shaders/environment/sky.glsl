@@ -138,14 +138,14 @@ layout(set = 1, binding = 0, std140) uniform MaterialUniforms {
 #endif
 
 layout(set = 2, binding = 0) uniform texture2D radiance;
-layout(set=2,binding=17) uniform texture2D cloud_cache_octmap;
-layout(set=2,binding=18) uniform texture2D cirrus_weather;
+layout(set = 2, binding = 17) uniform texture2D cloud_cache_octmap;
+layout(set = 2, binding = 18) uniform texture2D cirrus_weather;
 #define CIRRUS_MAP sampler2D(cirrus_weather, SAMPLER_LINEAR_REPEAT)
 #include "../cloud_cirrus_inc.glsl"
 #include "../hemioct_cloud_inc.glsl"
-layout(set=2,binding=10) uniform texture3D sky_near_volume;
-layout(set=2,binding=11) uniform texture2D sky_shafts;
-layout(set=2,binding=19) uniform texture2D rainbow_lut;
+layout(set = 2, binding = 10) uniform texture3D sky_near_volume;
+layout(set = 2, binding = 11) uniform texture2D sky_shafts;
+layout(set = 2, binding = 19) uniform texture2D rainbow_lut;
 #define BOW_SPECTRUM sampler2D(rainbow_lut, SAMPLER_LINEAR_CLAMP)
 #include "../weather_light_inc.glsl"
 layout(set = 2, binding = 9) uniform texture2D weather_probe;
@@ -292,7 +292,7 @@ float atan2_approx(float y, float x) {
 	return r;
 }
 
-layout(set=2,binding=8) uniform texture2DArray sky_pre_exposure;
+layout(set = 2, binding = 8) uniform texture2DArray sky_pre_exposure;
 #include "water_view_inc.glsl"
 
 layout(constant_id = 0) const bool SKY_CAMERA_WATER = false;
@@ -327,7 +327,7 @@ void main() {
 	vec3 water_shafts = vec3(0.0);
 	vec3 tir_tint = vec3(1.);
 	float wave_time = sky_scene_data.water_ray_controls.y > .5 ? 0. : params.time;
-	float water_coverage=0., water_path=0., window=1., water_d=1.;
+	float water_coverage = 0., water_path = 0., window = 1., water_d = 1.;
 	vec3 height_fog_world_ray = vec3(0.0, 1.0, 0.0);
 	vec3 height_fog_origin = params.position;
 #ifdef USE_CUBEMAP_PASS
@@ -385,26 +385,26 @@ void main() {
 				? 1.0
 				: camera_water_coverage(water_d);
 #ifdef SKY_ALLOW_WATER_DISCARD
-		if (sky_scene_data.water_scatter.w > 0.0 && water_coverage == 0.0) discard;
+		if (sky_scene_data.water_scatter.w > 0.0 && water_coverage == 0.0) {
+			discard;
+		}
 #endif
 		if (water_coverage > 0.0 || water_d < 0.0) {
 			vec3 ray = height_fog_world_ray;
 			const float eta = 1.333;
 			window = 0.0;
 			water_path = ray.y > 0.0 ? max(-water_d, 0.0) / max(ray.y, 0.0001) : sky_scene_data.z_far;
-			vec2 entry = height_fog_origin.xz + ray.xz * min(water_path,50.);
-			vec2 slope = vec2(.052,.019)*cos(dot(entry,vec2(1.42,.52))-3.9*wave_time)
-					+ vec2(-.012,.036)*cos(dot(entry,vec2(-.91,2.73))-5.31*wave_time)
-					+ vec2(.018,-.014)*sin(dot(entry,vec2(4.23,-3.29))-7.24*wave_time);
-			vec3 N_wave = normalize(vec3(-slope.x*.36,1.,-slope.y*.36));
-			float mu = clamp(dot(ray,N_wave),0.,1.);
-			float sin2_t = eta*eta*(1.-mu*mu);
-			vec3 bounced = reflect(ray,N_wave);
-			float shimmer = textureLod(sampler2D(underwater_caustics,SAMPLER_LINEAR_REPEAT),(entry+3.*bounced.xz)/15.48,0.).r;
-			tir_tint = vec3(.58,1.14,1.25)*(.79-.41*bounced.y+.085*shimmer);
+			vec2 entry = height_fog_origin.xz + ray.xz * min(water_path, 50.);
+			vec2 slope = vec2(.052, .019) * cos(dot(entry, vec2(1.42, .52)) - 3.9 * wave_time) + vec2(-.012, .036) * cos(dot(entry, vec2(-.91, 2.73)) - 5.31 * wave_time) + vec2(.018, -.014) * sin(dot(entry, vec2(4.23, -3.29)) - 7.24 * wave_time);
+			vec3 N_wave = normalize(vec3(-slope.x * .36, 1., -slope.y * .36));
+			float mu = clamp(dot(ray, N_wave), 0., 1.);
+			float sin2_t = eta * eta * (1. - mu * mu);
+			vec3 bounced = reflect(ray, N_wave);
+			float shimmer = textureLod(sampler2D(underwater_caustics, SAMPLER_LINEAR_REPEAT), (entry + 3. * bounced.xz) / 15.48, 0.).r;
+			tir_tint = vec3(.58, 1.14, 1.25) * (.79 - .41 * bounced.y + .085 * shimmer);
 			if (SKY_WATER_SHAFTS_PRECOMPUTED && water_d < 0.) {
 				ivec2 shaft_size = textureSize(sampler2DArray(shaft_integrals, SAMPLER_LINEAR_CLAMP), 0).xy;
-				water_shafts = water_path_light(shaft_integrals, shaft_size, uv, water_path, min(18., water_path))*sky_scene_data.height_fog_view.w;
+				water_shafts = water_path_light(shaft_integrals, shaft_size, uv, water_path, min(18., water_path)) * sky_scene_data.height_fog_view.w;
 			} else if (water_d < 0.0 && sky_scene_data.directional_light_count > 0u) {
 				water_shafts = water_sun_shafts(height_fog_origin, ray, water_d, water_path,
 						directional_lights.data[0].direction_energy.xyz,
@@ -489,84 +489,86 @@ void main() {
 #CODE : SKY
 		}
 
-	vec4 weather_light = vec4(0);
-	if (sky_scene_data.dynamic_clouds != 0u) {
-		weather_light = texelFetch(sampler2D(weather_probe, SAMPLER_LINEAR_CLAMP), ivec2(0), 0);
-		float storm = sky_scene_data.physical_sky_view.w;
-		color *= mix(vec3(1), vec3(0.10, 0.14, 0.23), storm);
-		if (weather_light.b > 0.0) {
-			vec3 core = texelFetch(sampler2D(weather_probe, SAMPLER_LINEAR_CLAMP), ivec2(1,0), 0).xyz;
-			vec3 delta = core - height_fog_origin * 0.001;
-			float lobe = max(0.0, dot(height_fog_world_ray, delta) / max(0.001, length(delta)));
-			color += (0.001 + 0.035 * pow(lobe, 84.0)) * weather_light.rgb;
+		vec4 weather_light = vec4(0);
+		if (sky_scene_data.dynamic_clouds != 0u) {
+			weather_light = texelFetch(sampler2D(weather_probe, SAMPLER_LINEAR_CLAMP), ivec2(0), 0);
+			float storm = sky_scene_data.physical_sky_view.w;
+			color *= mix(vec3(1), vec3(0.10, 0.14, 0.23), storm);
+			if (weather_light.b > 0.0) {
+				vec3 core = texelFetch(sampler2D(weather_probe, SAMPLER_LINEAR_CLAMP), ivec2(1, 0), 0).xyz;
+				vec3 delta = core - height_fog_origin * 0.001;
+				float lobe = max(0.0, dot(height_fog_world_ray, delta) / max(0.001, length(delta)));
+				color += (0.001 + 0.035 * pow(lobe, 84.0)) * weather_light.rgb;
+			}
 		}
-	}
 
 #ifndef USE_CUBEMAP_PASS
-	if (sky_scene_data.physical_sky_view.x > 0.0 && sky_scene_data.aurora_strength > 0.0 &&
-			sky_scene_data.solar_direction.y < -0.12 && cube_normal.y > 0.12 && cube_normal.y < 0.94) {
-		float polar_night = smoothstep(0.12, 0.24, -sky_scene_data.solar_direction.y);
-		color += polar_curtain(cube_normal, params.time) * (polar_night * sky_scene_data.aurora_strength);
-	}
-	// Evaluate before both cloud paths so the disk and corona receive the
-	// same transmittance, exactly once, including the camera's foreground deck.
-	if (sky_scene_data.solar_direction.w > 0.0) {
-		const float g = 0.98;
-		float mu = min(dot(cube_normal, sky_scene_data.solar_direction.xyz), 1.0);
-		float d = (1.0 - g) * (1.0 - g) + 2.0 * g * (1.0 - mu);
-		color += sky_scene_data.solar_corona.rgb * ((1.0 - g * g) * 0.07957747 / (d * sqrt(d)));
-	}
-	if (sky_scene_data.dynamic_clouds == 2u) {
-		// The foreground deck is drawn against hardware depth after opaque rendering.
-		float altitude = height_fog_origin.y * 0.001;
-		float d = cloud_sphere(vec3(0,altitude,0),height_fog_world_ray,6360.0,9.8).y;
-		if (d > 0.0 && altitude < 9.8 && height_fog_world_ray.y > 0.0) {
-			vec2 world = height_fog_origin.xz * 0.001 + d * height_fog_world_ray.xz;
-			float tau = cirrus(world, sky_scene_data.cirrus_drift) * min(2.0, d * 0.075);
-			if (tau > 1e-5) {
-				vec3 upper = color * 0.88;
-				if (sky_scene_data.directional_light_count > 0u) {
-					vec3 sun = sky_scene_data.solar_direction.xyz;
-					float mu = clamp(dot(height_fog_world_ray, sun), -1.0, 1.0);
-					float phase_base = 1.49 - 1.4 * mu;
-					float phase = 0.04 / (phase_base * sqrt(phase_base));
-					float dusk = 1.0 - smoothstep(0.02, 0.28, sun.y);
-					vec3 tint = mix(vec3(1.0), vec3(1.26, 0.65, 0.41), dusk);
-					vec3 light = directional_lights.data[0].color_size.rgb * directional_lights.data[0].direction_energy.w;
-					upper += light * tint * (0.32 + phase) * smoothstep(-0.065, 0.0, sun.y);
+		if (sky_scene_data.physical_sky_view.x > 0.0 && sky_scene_data.aurora_strength > 0.0 &&
+				sky_scene_data.solar_direction.y < -0.12 && cube_normal.y > 0.12 && cube_normal.y < 0.94) {
+			float polar_night = smoothstep(0.12, 0.24, -sky_scene_data.solar_direction.y);
+			color += polar_curtain(cube_normal, params.time) * (polar_night * sky_scene_data.aurora_strength);
+		}
+		// Evaluate before both cloud paths so the disk and corona receive the
+		// same transmittance, exactly once, including the camera's foreground deck.
+		if (sky_scene_data.solar_direction.w > 0.0) {
+			const float g = 0.98;
+			float mu = min(dot(cube_normal, sky_scene_data.solar_direction.xyz), 1.0);
+			float d = (1.0 - g) * (1.0 - g) + 2.0 * g * (1.0 - mu);
+			color += sky_scene_data.solar_corona.rgb * ((1.0 - g * g) * 0.07957747 / (d * sqrt(d)));
+		}
+		if (sky_scene_data.dynamic_clouds == 2u) {
+			// The foreground deck is drawn against hardware depth after opaque rendering.
+			float altitude = height_fog_origin.y * 0.001;
+			float d = cloud_sphere(vec3(0, altitude, 0), height_fog_world_ray, 6360.0, 9.8).y;
+			if (d > 0.0 && altitude < 9.8 && height_fog_world_ray.y > 0.0) {
+				vec2 world = height_fog_origin.xz * 0.001 + d * height_fog_world_ray.xz;
+				float tau = cirrus(world, sky_scene_data.cirrus_drift) * min(2.0, d * 0.075);
+				if (tau > 1e-5) {
+					vec3 upper = color * 0.88;
+					if (sky_scene_data.directional_light_count > 0u) {
+						vec3 sun = sky_scene_data.solar_direction.xyz;
+						float mu = clamp(dot(height_fog_world_ray, sun), -1.0, 1.0);
+						float phase_base = 1.49 - 1.4 * mu;
+						float phase = 0.04 / (phase_base * sqrt(phase_base));
+						float dusk = 1.0 - smoothstep(0.02, 0.28, sun.y);
+						vec3 tint = mix(vec3(1.0), vec3(1.26, 0.65, 0.41), dusk);
+						vec3 light = directional_lights.data[0].color_size.rgb * directional_lights.data[0].direction_energy.w;
+						upper += light * tint * (0.32 + phase) * smoothstep(-0.065, 0.0, sun.y);
+					}
+					color = mix(upper, color, exp2(-tau * 1.44269504089));
 				}
-				color = mix(upper, color, exp2(-tau * 1.44269504089));
 			}
-		}
-	} else
+		} else
 #endif
-	{
-		bool has_deck = sky_scene_data.dynamic_clouds != 0u && height_fog_world_ray.y > -.087155743;
-		vec4 cloud;
-		if (has_deck) {
-			cloud = textureLod(sampler2D(cloud_cache_octmap, SAMPLER_LINEAR_CLAMP), cloud_hemi_encode(height_fog_world_ray), 0.0);
-			cloud.a = clamp(cloud.a, 0.0, 1.0);
-		}
+		{
+			bool has_deck = sky_scene_data.dynamic_clouds != 0u && height_fog_world_ray.y > -.087155743;
+			vec4 cloud;
+			if (has_deck) {
+				cloud = textureLod(sampler2D(cloud_cache_octmap, SAMPLER_LINEAR_CLAMP), cloud_hemi_encode(height_fog_world_ray), 0.0);
+				cloud.a = clamp(cloud.a, 0.0, 1.0);
+			}
 #ifndef USE_CUBEMAP_PASS
-		// Screen clouds handle sky and surface rays together in the depth composite.
-		if (sky_scene_data.solar_corona.w > 0.0 && sky_scene_data.solar_direction.w > 0.0) {
-			vec3 sun = sky_scene_data.solar_direction.xyz;
-			bool cached = sky_scene_data.dynamic_clouds != 0u;
-			float visibility = cached ? weather_light.a : exp(-0.12 / max(0.01, sun.y));
-			vec4 bow = solar_bows(cached ? height_fog_world_ray : cube_normal, sun, sky_scene_data.solar_corona.w * visibility);
-			vec3 bow_rad = bow.rgb * sky_scene_data.rainbow_sun_scale;
-			if (has_deck && height_fog_origin.y < sky_scene_data.cloud_base_m) {
-				cloud.rgb = cloud.rgb * bow.a + bow_rad;
-				cloud.a *= bow.a;
-			} else {
-				color = color * bow.a + bow_rad;
+			// Screen clouds handle sky and surface rays together in the depth composite.
+			if (sky_scene_data.solar_corona.w > 0.0 && sky_scene_data.solar_direction.w > 0.0) {
+				vec3 sun = sky_scene_data.solar_direction.xyz;
+				bool cached = sky_scene_data.dynamic_clouds != 0u;
+				float visibility = cached ? weather_light.a : exp(-0.12 / max(0.01, sun.y));
+				vec4 bow = solar_bows(cached ? height_fog_world_ray : cube_normal, sun, sky_scene_data.solar_corona.w * visibility);
+				vec3 bow_rad = bow.rgb * sky_scene_data.rainbow_sun_scale;
+				if (has_deck && height_fog_origin.y < sky_scene_data.cloud_base_m) {
+					cloud.rgb = cloud.rgb * bow.a + bow_rad;
+					cloud.a *= bow.a;
+				} else {
+					color = color * bow.a + bow_rad;
+				}
+			}
+#endif
+			if (has_deck) {
+				color = color * cloud.a + cloud.rgb;
 			}
 		}
-#endif
-		if (has_deck) color = color * cloud.a + cloud.rgb;
-	}
-	frag_color.rgb = params.flat_background.w != 0.0 ? params.flat_background.rgb : color;
-	frag_color.a = alpha;
+		frag_color.rgb = params.flat_background.w != 0.0 ? params.flat_background.rgb : color;
+		frag_color.a = alpha;
 
 		// Apply environment 'brightness' setting separately before fog to ensure consistent luminance.
 		frag_color.rgb = frag_color.rgb * params.brightness_multiplier;
@@ -575,50 +577,50 @@ void main() {
 
 #if !defined(DISABLE_FOG) && !defined(USE_CUBEMAP_PASS)
 
-	// Draw "fixed" fog before volumetric fog to ensure volumetric fog can appear in front of the sky.
-	if (sky_scene_data.height_fog.options.z == 0.0 && sky_scene_data.fog_enabled && sky_scene_data.fog_sky_affect > 1e-4) {
-		vec4 fog = fog_process(cube_normal, frag_color.rgb);
-		if (abs(sky_scene_data.fog_sky_affect - 1.0) < 1e-4) {
-			frag_color.rgb = fog.rgb;
-		} else {
-			frag_color.rgb = mix(frag_color.rgb, fog.rgb, fog.a * sky_scene_data.fog_sky_affect);
+		// Draw "fixed" fog before volumetric fog to ensure volumetric fog can appear in front of the sky.
+		if (sky_scene_data.height_fog.options.z == 0.0 && sky_scene_data.fog_enabled && sky_scene_data.fog_sky_affect > 1e-4) {
+			vec4 fog = fog_process(cube_normal, frag_color.rgb);
+			if (abs(sky_scene_data.fog_sky_affect - 1.0) < 1e-4) {
+				frag_color.rgb = fog.rgb;
+			} else {
+				frag_color.rgb = mix(frag_color.rgb, fog.rgb, fog.a * sky_scene_data.fog_sky_affect);
+			}
 		}
-	}
-	if (sky_scene_data.height_fog.options.z > 0.0) {
+		if (sky_scene_data.height_fog.options.z > 0.0) {
 #if !defined(USE_HALF_RES_PASS) && !defined(USE_QUARTER_RES_PASS)
 			bool capture_ready = sky_scene_data.height_fog_view.y == 0.0 && sky_scene_data.height_fog_view.z > 0.0;
 #ifdef USE_CUBEMAP_PASS
 			capture_ready = false;
 #endif
-		vec3 capture_color = capture_ready && sky_scene_data.height_fog.source.w > 0.0 ? height_fog_capture_sample(cube_normal) : vec3(0.0);
-		HeightFogData fog = sky_scene_data.height_fog;
-		vec4 info = sky_scene_data.height_fog_radiance;
-		vec4 froxel = vec4(info.yz, 1.0 / log2(2.0 * info.z), info.w);
-		float near_mode = froxel.x;
-		if (near_mode == 1.0) {
-			fog.color0.rgb *= textureLod(sampler2D(sky_shafts, SAMPLER_LINEAR_CLAMP), uv, 0.0).r;
-		}
-		if (near_mode == 2.0 && fog.control.w > 0.0) {
-			fog.density.w = max(fog.density.w, froxel.y);
-		}
-		AirSegment air = fog.options.z > 0.0
-				? air_from_fog(height_fog_integrate(fog, height_fog_origin, height_fog_world_ray, 0.0, true, capture_color, capture_ready))
-				: air_identity();
-		if (near_mode == 2.0 && fog.control.w > 0.0) {
-			float near_tau = 0.0, log_tau;
-			height_fog_eval_tau(sky_scene_data.height_fog, height_fog_origin, height_fog_world_ray, froxel.y, false, near_tau, log_tau);
-			vec4 sample_value = textureLod(sampler3D(sky_near_volume, SAMPLER_LINEAR_CLAMP), near_volume_coord(uv, froxel.y, froxel), 0.0);
-			air = air_compose(near_reconstruct(sample_value, near_tau, fog.control.x), air);
-		}
-		vec4 native_fog = vec4(air.inscatter, air.transmittance.r);
-		frag_color.rgb = frag_color.rgb * native_fog.a + native_fog.rgb * sky_scene_data.height_fog_view.w;
-		if (sky_scene_data.height_fog.options.y == 1.0) {
-			frag_color.rgb = vec3(native_fog.a);
-		} else if (sky_scene_data.height_fog.options.y == 2.0) {
-			frag_color.rgb = native_fog.rgb;
-		}
+			vec3 capture_color = capture_ready && sky_scene_data.height_fog.source.w > 0.0 ? height_fog_capture_sample(cube_normal) : vec3(0.0);
+			HeightFogData fog = sky_scene_data.height_fog;
+			vec4 info = sky_scene_data.height_fog_radiance;
+			vec4 froxel = vec4(info.yz, 1.0 / log2(2.0 * info.z), info.w);
+			float near_mode = froxel.x;
+			if (near_mode == 1.0) {
+				fog.color0.rgb *= textureLod(sampler2D(sky_shafts, SAMPLER_LINEAR_CLAMP), uv, 0.0).r;
+			}
+			if (near_mode == 2.0 && fog.control.w > 0.0) {
+				fog.density.w = max(fog.density.w, froxel.y);
+			}
+			AirSegment air = fog.options.z > 0.0
+					? air_from_fog(height_fog_integrate(fog, height_fog_origin, height_fog_world_ray, 0.0, true, capture_color, capture_ready))
+					: air_identity();
+			if (near_mode == 2.0 && fog.control.w > 0.0) {
+				float near_tau = 0.0, log_tau;
+				height_fog_eval_tau(sky_scene_data.height_fog, height_fog_origin, height_fog_world_ray, froxel.y, false, near_tau, log_tau);
+				vec4 sample_value = textureLod(sampler3D(sky_near_volume, SAMPLER_LINEAR_CLAMP), near_volume_coord(uv, froxel.y, froxel), 0.0);
+				air = air_compose(near_reconstruct(sample_value, near_tau, fog.control.x), air);
+			}
+			vec4 native_fog = vec4(air.inscatter, air.transmittance.r);
+			frag_color.rgb = frag_color.rgb * native_fog.a + native_fog.rgb * sky_scene_data.height_fog_view.w;
+			if (sky_scene_data.height_fog.options.y == 1.0) {
+				frag_color.rgb = vec3(native_fog.a);
+			} else if (sky_scene_data.height_fog.options.y == 2.0) {
+				frag_color.rgb = native_fog.rgb;
+			}
 #endif
-	}
+		}
 
 		if (sky_scene_data.volumetric_fog_enabled) {
 			vec4 fog = volumetric_fog_process(uv);
@@ -649,7 +651,7 @@ void main() {
 	if (SKY_WATER_LENS_FADE || SKY_CAMERA_WATER) {
 		if (water_lens_needed_bounds(sky_scene_data.water_profile_control.yz, lens_fade)) {
 			float ld = SKY_CAMERA_WATER ? water_d
-					: wave_water_distance(sky_scene_data.waterline, uv, wave_time, sky_scene_data.water_near_profile, sky_scene_data.water_profile_control.x);
+										: wave_water_distance(sky_scene_data.waterline, uv, wave_time, sky_scene_data.water_near_profile, sky_scene_data.water_profile_control.x);
 			frag_color.rgb = water_lens(frag_color.rgb, uv, ld, lens_fade);
 		} else {
 			frag_color.rgb = max(vec3(0.0), frag_color.rgb);

@@ -7,7 +7,8 @@
 layout(local_size_x = 8, local_size_y = 8) in;
 layout(set = 0, binding = 2, std140) uniform Unified {
 	AngeUnifiedParams data;
-} unified;
+}
+unified;
 #define ange_unified unified.data
 layout(set = 0, binding = 3) uniform sampler2D water_pre_depth;
 layout(set = 0, binding = 5) uniform sampler2D water_pre_normal_rough;
@@ -23,9 +24,13 @@ float axial_depth(float z) {
 void main() {
 	ivec2 p = ivec2(gl_GlobalInvocationID.xy);
 	ivec2 size = imageSize(resolved);
-	if (any(greaterThanEqual(p, size))) return;
+	if (any(greaterThanEqual(p, size))) {
+		return;
+	}
 	float raw_z = texelFetch(water_pre_depth, p, 0).r;
-	if (raw_z == 0.0) return; // Destination is cleared even on zero-coverage frames.
+	if (raw_z == 0.0) {
+		return; // Destination is cleared even on zero-coverage frames.
+	}
 	float raw_dist = texelFetch(water_refl_hit_dist, p, 0).r;
 	if (raw_dist < 0.0) {
 		imageStore(resolved, p, texelFetch(water_refl_raw, p, 0));
@@ -55,7 +60,9 @@ void main() {
 		for (int x = -1; x <= 1; ++x) {
 			ivec2 q = clamp(p + ivec2(x, y), ivec2(0), size - 1);
 			float d = abs(texelFetch(water_pre_depth, q, 0).r);
-			if (d <= 0.0) continue;
+			if (d <= 0.0) {
+				continue;
+			}
 			float rel_dz = abs(axial_depth(d) - surface_depth) * ndv / max(surface_depth, 0.01);
 			float depth_w = 1.0 - smoothstep(0.015, 0.075, rel_dz);
 			float match_n = dot(nr.xyz, texelFetch(water_pre_normal_rough, q, 0).xyz);
@@ -83,7 +90,9 @@ void main() {
 			vec4 diff = abs(current - old);
 			float mismatch = max(abs(old.a - current.a) * 2.5, length(diff.rgb) / (0.05 + length(current.rgb)));
 			float alpha = mix(0.14 + 0.2 * smoothstep(0.06, 0.5, nr.w), 1.0, smoothstep(0.12, 0.85, mismatch));
-			if (old.a > 0.0) current = mix(clamp(old, mean - 1.5 * sigma, mean + 1.5 * sigma), current, alpha);
+			if (old.a > 0.0) {
+				current = mix(clamp(old, mean - 1.5 * sigma, mean + 1.5 * sigma), current, alpha);
+			}
 		}
 	}
 	imageStore(resolved, p, current);

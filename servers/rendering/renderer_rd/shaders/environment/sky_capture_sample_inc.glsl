@@ -21,7 +21,9 @@ vec4 sample_capture_pair(vec3 direction, float layer, float lod, float border_si
 #else
 	vec4 old_sample = textureLod(SKY_CAPTURE_CURRENT, old_uv, lod);
 #endif
-	if (capture_data.x == 0.0) { return old_sample; }
+	if (capture_data.x == 0.0) {
+		return old_sample;
+	}
 	vec3 old_rgb = capture_data.z > 0.0 ? old_sample.rgb : fallback;
 	vec3 result = old_rgb;
 	if (capture_data.y > 0.0) {

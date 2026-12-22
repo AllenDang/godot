@@ -74,7 +74,9 @@ vec3 ange_surface_radiance(ivec3 cell, int face, uvec2 material, vec3 hit, vec3 
 // pyramid. Use only matte world hits and retain current-frame radiance.
 vec3 ange_refine_surface_radiance(vec3 hit, vec3 normal, vec3 radiance) {
 #ifdef ANGE_WATER_TRACE
-	if (params.history_valid == 0) return radiance;
+	if (params.history_valid == 0) {
+		return radiance;
+	}
 #endif
 	vec3 to_camera = ange_unified.prev_camera_origin_ortho.w > 0.5 ? -ange_unified.prev_view_depth_row.xyz : ange_unified.prev_camera_origin_ortho.xyz - hit;
 	if (dot(normal, to_camera) <= 0.0) {
@@ -188,7 +190,9 @@ float ange_reflect_world(vec3 world_pos, vec3 normal, vec3 direction, float roug
 		return 200.0;
 	}
 #ifdef ANGE_WATER_TRACE
-	if (hit_denom >= 0.0) return 200.0;
+	if (hit_denom >= 0.0) {
+		return 200.0;
+	}
 #endif
 	float distance_weight = 1.0 - smoothstep(24.0, 32.0, t);
 	vec3 border = min(origin, vec3(VOXEL_SIZE) - origin);

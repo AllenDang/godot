@@ -25,7 +25,8 @@ layout(set = 0, binding = 0, std140) uniform Flatten {
 	uint orthogonal, multiview, static_velocity, flags;
 	vec2 inv_depth_size;
 	uint scan_radius, pad;
-} params;
+}
+params;
 #ifdef TILE_SCAN
 layout(set = 0, binding = 1) uniform sampler2D velocity;
 layout(set = 0, binding = 2, r8ui) uniform restrict writeonly uimage2D active_tile;
@@ -77,7 +78,8 @@ layout(set = 0, binding = 2, r8ui) uniform restrict writeonly uimage2D need_tile
 layout(set = 0, binding = 3, rgba16f) uniform restrict writeonly image2D dst_tile;
 layout(set = 0, binding = 4, std430) buffer DispatchArgs {
 	uint x, y, z;
-} sparse_indirect;
+}
+sparse_indirect;
 layout(set = 0, binding = 5, std430) writeonly buffer TileList {
 	uint sparse_tiles[];
 };
@@ -188,14 +190,23 @@ void main() {
 	float z_max = max(max(max(dg00.x, dg00.y), max(dg00.z, dg00.w)), max(max(dg10.z, dg10.y), max(max(dg01.x, dg01.y), d_br)));
 	if (z_max > z) {
 		z = z_max;
-		if (dg00.w == z_max) closest = ivec2(x0, y0);
-		else if (dg00.z == z_max) closest = ivec2(center.x, y0);
-		else if (dg10.z == z_max) closest = ivec2(x2, y0);
-		else if (dg00.x == z_max) closest = ivec2(x0, center.y);
-		else if (dg10.y == z_max) closest = ivec2(x2, center.y);
-		else if (dg01.x == z_max) closest = ivec2(x0, y2);
-		else if (dg01.y == z_max) closest = ivec2(center.x, y2);
-		else closest = ivec2(x2, y2);
+		if (dg00.w == z_max) {
+			closest = ivec2(x0, y0);
+		} else if (dg00.z == z_max) {
+			closest = ivec2(center.x, y0);
+		} else if (dg10.z == z_max) {
+			closest = ivec2(x2, y0);
+		} else if (dg00.x == z_max) {
+			closest = ivec2(x0, center.y);
+		} else if (dg10.y == z_max) {
+			closest = ivec2(x2, center.y);
+		} else if (dg01.x == z_max) {
+			closest = ivec2(x0, y2);
+		} else if (dg01.y == z_max) {
+			closest = ivec2(center.x, y2);
+		} else {
+			closest = ivec2(x2, y2);
+		}
 	}
 #endif
 	float linear_z;

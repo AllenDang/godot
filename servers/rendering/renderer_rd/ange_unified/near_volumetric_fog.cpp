@@ -1,9 +1,39 @@
+/**************************************************************************/
+/*  near_volumetric_fog.cpp                                               */
+/**************************************************************************/
+/*                         This file is part of:                          */
+/*                             GODOT ENGINE                               */
+/*                        https://godotengine.org                         */
+/**************************************************************************/
+/* Copyright (c) 2014-present Godot Engine contributors (see AUTHORS.md). */
+/* Copyright (c) 2007-2014 Juan Linietsky, Ariel Manzur.                  */
+/*                                                                        */
+/* Permission is hereby granted, free of charge, to any person obtaining  */
+/* a copy of this software and associated documentation files (the        */
+/* "Software"), to deal in the Software without restriction, including    */
+/* without limitation the rights to use, copy, modify, merge, publish,    */
+/* distribute, sublicense, and/or sell copies of the Software, and to     */
+/* permit persons to whom the Software is furnished to do so, subject to  */
+/* the following conditions:                                              */
+/*                                                                        */
+/* The above copyright notice and this permission notice shall be         */
+/* included in all copies or substantial portions of the Software.        */
+/*                                                                        */
+/* THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND,        */
+/* EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF     */
+/* MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. */
+/* IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY   */
+/* CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT,   */
+/* TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE      */
+/* SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.                 */
+/**************************************************************************/
+
 #include "near_volumetric_fog.h"
-#include "world_volumetric_shafts.h"
 
 #include "core/math/plane.h"
 #include "core/os/os.h"
 #include "servers/rendering/renderer_compositor.h"
+#include "servers/rendering/renderer_rd/ange_unified/world_volumetric_shafts.h"
 #include "servers/rendering/renderer_rd/environment/hemioct_cloud_cache.h"
 #include "servers/rendering/renderer_rd/shaders/ange_unified/near_volumetric_accum.glsl.gen.h"
 #include "servers/rendering/renderer_rd/shaders/ange_unified/near_volumetric_inject.glsl.gen.h"
@@ -66,13 +96,25 @@ struct NearVolumetricFog::Programs {
 		for (int i = 0; i < QUARTER_SHAFT; ++i) {
 			String mode = fp16;
 			switch (i & LIGHT_LAYOUT_MASK) {
-				case LIGHT_NONE: mode += "#define NO_LOCAL_LIGHTS\n"; break;
-				case LIGHT_OMNI: mode += "#define FROXEL_NO_OVERFLOW\n#define FROXEL_OMNI_ONLY\n"; break;
-				case LIGHT_MIXED: mode += "#define FROXEL_NO_OVERFLOW\n"; break;
+				case LIGHT_NONE:
+					mode += "#define NO_LOCAL_LIGHTS\n";
+					break;
+				case LIGHT_OMNI:
+					mode += "#define FROXEL_NO_OVERFLOW\n#define FROXEL_OMNI_ONLY\n";
+					break;
+				case LIGHT_MIXED:
+					mode += "#define FROXEL_NO_OVERFLOW\n";
+					break;
 			}
-			if (i & NO_GI) mode += "#define FROXEL_NO_GI\n";
-			if (i & NO_SECONDARY_FOG) mode += "#define FROXEL_NO_SECONDARY_FOG\n";
-			if (i & C0_ONLY) mode += "#define FROXEL_C0_ONLY\n";
+			if (i & NO_GI) {
+				mode += "#define FROXEL_NO_GI\n";
+			}
+			if (i & NO_SECONDARY_FOG) {
+				mode += "#define FROXEL_NO_SECONDARY_FOG\n";
+			}
+			if (i & C0_ONLY) {
+				mode += "#define FROXEL_C0_ONLY\n";
+			}
 			if (i & NO_CLOUD) {
 				mode += "#define LFV_NO_CLOUD\n";
 			} else {
@@ -119,9 +161,15 @@ struct NearVolumetricFog::Programs {
 		return pipe;
 	}
 	~Programs() {
-		if (noise.is_valid()) RD::get_singleton()->free_rid(noise);
-		if (inject_version.is_valid()) inject.version_free(inject_version);
-		if (accum_version.is_valid()) accum.version_free(accum_version);
+		if (noise.is_valid()) {
+			RD::get_singleton()->free_rid(noise);
+		}
+		if (inject_version.is_valid()) {
+			inject.version_free(inject_version);
+		}
+		if (accum_version.is_valid()) {
+			accum.version_free(accum_version);
+		}
 		for (RID rid : { params, linear, repeat, nearest, shadow_linear, shadow_nearest }) {
 			RD::get_singleton()->free_rid(rid);
 		}
@@ -255,8 +303,12 @@ void NearVolumetricFog::dispatch(RenderDataRD *data, History &history, const Inp
 		u.precomp[1] = 1.0f / u.precomp[0];
 		u.precomp[2] = u.precomp[0] / float(depth);
 		u.precomp[3] = std::exp2(u.precomp[2]);
-		if (u.settings[3] <= 0.0f) mode_bits |= NO_GI;
-		if (u.fog.secondary[0] <= 0.0f) mode_bits |= NO_SECONDARY_FOG;
+		if (u.settings[3] <= 0.0f) {
+			mode_bits |= NO_GI;
+		}
+		if (u.fog.secondary[0] <= 0.0f) {
+			mode_bits |= NO_SECONDARY_FOG;
+		}
 		if (data->directional_light_count && u.volume[0] * (1.0f + CMP_EPSILON) < lights->get_first_directional_split()) {
 			mode_bits |= C0_ONLY;
 		}
@@ -433,7 +485,9 @@ void NearVolumetricFog::dispatch(RenderDataRD *data, History &history, const Inp
 				}
 				uniforms.push_back(sampled(13, dense ? p.shadow_linear : p.shadow_nearest, sampled_texture(atlas_tex, Textures::DEFAULT_RD_TEXTURE_DEPTH)));
 			}
-			if (dense && !p.noise.is_valid()) p.noise = WorldVolumetricShafts::create_blue_noise();
+			if (dense && !p.noise.is_valid()) {
+				p.noise = WorldVolumetricShafts::create_blue_noise();
+			}
 			uniforms.push_back(sampled(15, p.nearest, sampled_texture(p.noise, Textures::DEFAULT_RD_TEXTURE_BLACK)));
 		}
 		return cache->get_cache_vec(sh, 0, uniforms);
@@ -441,7 +495,8 @@ void NearVolumetricFog::dispatch(RenderDataRD *data, History &history, const Inp
 	RID main_pipeline, lit_pipeline;
 	const RID set_main = build_inject_set(variant, main_pipeline);
 	const RID set_lit = split_lit_box ? build_inject_set(lit_variant, lit_pipeline) : RID();
-	const char *label = dense ? "NearVolumetric/Ultra/" : active == 2 ? "NearVolumetric/High/" : "NearVolumetric/Balanced/";
+	const char *label = dense ? "NearVolumetric/Ultra/" : active == 2 ? "NearVolumetric/High/"
+																	  : "NearVolumetric/Balanced/";
 	static const bool profile = OS::get_singleton()->get_environment("ANGE_GPU_PASS_PROFILE") == "1";
 	if (profile) {
 		rd->capture_timestamp(String(label) + "begin");

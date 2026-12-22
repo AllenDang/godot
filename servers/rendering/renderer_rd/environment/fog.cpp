@@ -125,9 +125,13 @@ void Fog::fog_volume_set_local_fog(RID p_volume, float p_density, float p_fallof
 	FogVolume *volume = fog_volume_owner.get_or_null(p_volume);
 	ERR_FAIL_NULL(volume);
 	const bool bounds_changed = volume->local.density < 0 || (volume->local.density == 0) != (p_density == 0);
-	if (bounds_changed) volume->dependency.changed_notify(Dependency::DEPENDENCY_CHANGED_CULL_MASK);
+	if (bounds_changed) {
+		volume->dependency.changed_notify(Dependency::DEPENDENCY_CHANGED_CULL_MASK);
+	}
 	volume->local = { p_color.srgb_to_linear(), p_density, p_falloff, p_softness, p_follow_terrain, p_noise_phase };
-	if (bounds_changed) volume->dependency.changed_notify(Dependency::DEPENDENCY_CHANGED_AABB);
+	if (bounds_changed) {
+		volume->dependency.changed_notify(Dependency::DEPENDENCY_CHANGED_AABB);
+	}
 }
 
 bool Fog::get_visible_local_fog(RID p_instance, Transform3D &r_transform, bool &r_box, LocalFogParameters &r_params) const {
@@ -166,7 +170,9 @@ RSE::FogVolumeShape Fog::fog_volume_get_shape(RID p_fog_volume) const {
 AABB Fog::fog_volume_get_aabb(RID p_fog_volume) const {
 	FogVolume *fog_volume = fog_volume_owner.get_or_null(p_fog_volume);
 	ERR_FAIL_NULL_V(fog_volume, AABB());
-	if (fog_volume->local.density == 0) return AABB();
+	if (fog_volume->local.density == 0) {
+		return AABB();
+	}
 
 	switch (fog_volume->shape) {
 		case RSE::FOG_VOLUME_SHAPE_ELLIPSOID:

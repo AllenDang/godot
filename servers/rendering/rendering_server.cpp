@@ -29,8 +29,6 @@
 /**************************************************************************/
 
 #include "rendering_server.h"
-#include "storage/water_view_medium.h"
-#include "storage/water_budget_view.h"
 #include "rendering_server.compat.inc"
 
 #include "core/config/project_settings.h"
@@ -42,6 +40,8 @@
 #include "servers/rendering/rendering_server_types.h"
 #include "servers/rendering/shader_language.h"
 #include "servers/rendering/shader_warnings.h"
+#include "servers/rendering/storage/water_budget_view.h"
+#include "servers/rendering/storage/water_view_medium.h"
 
 RenderingServer *RenderingServer::singleton = nullptr;
 RenderingServer *(*RenderingServer::create_func)() = nullptr;
@@ -2093,13 +2093,18 @@ String RenderingServer::get_current_rendering_driver_name() const {
 Dictionary RenderingServer::get_postfx_display_info(int p_window) const {
 	Dictionary info;
 	auto *rd = get_rendering_device();
-	if (!rd) return info;
+	if (!rd) {
+		return info;
+	}
 	const auto out = rd->screen_get_output(p_window);
-	if (out.format == RD::DATA_FORMAT_MAX || out.color_space == RD::COLOR_SPACE_MAX) return info;
+	if (out.format == RD::DATA_FORMAT_MAX || out.color_space == RD::COLOR_SPACE_MAX) {
+		return info;
+	}
 	info["pixel_format"] = RD::get_data_format_name(out.format);
-	info["primaries"] = out.color_space == RD::COLOR_SPACE_REC2020_PQ ? "Rec.2020" :
-			(out.color_space == RD::COLOR_SPACE_DISPLAY_P3_LINEAR || out.color_space == RD::COLOR_SPACE_DISPLAY_P3_SRGB) ? "Display P3" : "Rec.709";
-	info["transfer"] = out.color_space == RD::COLOR_SPACE_REC2020_PQ ? "ST2084 PQ" : out.extended() ? "Linear EDR" : "sRGB";
+	info["primaries"] = out.color_space == RD::COLOR_SPACE_REC2020_PQ ? "Rec.2020" : (out.color_space == RD::COLOR_SPACE_DISPLAY_P3_LINEAR || out.color_space == RD::COLOR_SPACE_DISPLAY_P3_SRGB) ? "Display P3"
+																																																  : "Rec.709";
+	info["transfer"] = out.color_space == RD::COLOR_SPACE_REC2020_PQ ? "ST2084 PQ" : out.extended() ? "Linear EDR"
+																									: "sRGB";
 	info["headroom"] = out.headroom;
 	info["linear_unit_nits"] = out.linear_unit_nits;
 	info["peak_nits"] = out.peak;
@@ -2296,11 +2301,10 @@ void RenderingServer::get_argument_options(const StringName &p_function, int p_i
 
 void RenderingServer::_bind_methods() {
 	bind_water_budget_methods();
-  ClassDB::bind_static_method("RenderingServer", D_METHOD("viewport_set_water_medium","target","camera","waterline","extinction","scatter",
-      "profile","control","endpoints","domain","wake","displacement","bed","wave"), &set_viewport_water_medium,
-      DEFVAL(PackedFloat32Array()), DEFVAL(Vector4()), DEFVAL(Vector4()), DEFVAL(Vector4()), DEFVAL(Vector4()),
-      DEFVAL(RID()), DEFVAL(RID()), DEFVAL(RID()));
-  ClassDB::bind_static_method("RenderingServer", D_METHOD("viewport_set_water_height_grid", "target", "camera", "texture", "origin_xz", "inv_span", "wind", "ocean_normals", "sea_origin", "wave_texture"), &set_viewport_water_height_grid);
+	ClassDB::bind_static_method("RenderingServer", D_METHOD("viewport_set_water_medium", "target", "camera", "waterline", "extinction", "scatter", "profile", "control", "endpoints", "domain", "wake", "displacement", "bed", "wave"), &set_viewport_water_medium,
+			DEFVAL(PackedFloat32Array()), DEFVAL(Vector4()), DEFVAL(Vector4()), DEFVAL(Vector4()), DEFVAL(Vector4()),
+			DEFVAL(RID()), DEFVAL(RID()), DEFVAL(RID()));
+	ClassDB::bind_static_method("RenderingServer", D_METHOD("viewport_set_water_height_grid", "target", "camera", "texture", "origin_xz", "inv_span", "wind", "ocean_normals", "sea_origin", "wave_texture"), &set_viewport_water_height_grid);
 	BIND_CONSTANT(RSE::NO_INDEX_ARRAY);
 	BIND_CONSTANT(RSE::ARRAY_WEIGHTS_SIZE);
 	BIND_CONSTANT(RSE::CANVAS_ITEM_Z_MIN);

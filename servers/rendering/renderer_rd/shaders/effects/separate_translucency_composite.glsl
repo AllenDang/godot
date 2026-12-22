@@ -27,7 +27,8 @@ layout(push_constant, std430) uniform Params {
 	float far_z;
 	uint ortho;
 	uint upscaled;
-} params;
+}
+params;
 
 layout(location = 0) out vec4 frag_color;
 

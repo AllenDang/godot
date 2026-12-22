@@ -1,12 +1,41 @@
+/**************************************************************************/
+/*  hemioct_cloud_cache.cpp                                               */
+/**************************************************************************/
+/*                         This file is part of:                          */
+/*                             GODOT ENGINE                               */
+/*                        https://godotengine.org                         */
+/**************************************************************************/
+/* Copyright (c) 2014-present Godot Engine contributors (see AUTHORS.md). */
+/* Copyright (c) 2007-2014 Juan Linietsky, Ariel Manzur.                  */
+/*                                                                        */
+/* Permission is hereby granted, free of charge, to any person obtaining  */
+/* a copy of this software and associated documentation files (the        */
+/* "Software"), to deal in the Software without restriction, including    */
+/* without limitation the rights to use, copy, modify, merge, publish,    */
+/* distribute, sublicense, and/or sell copies of the Software, and to     */
+/* permit persons to whom the Software is furnished to do so, subject to  */
+/* the following conditions:                                              */
+/*                                                                        */
+/* The above copyright notice and this permission notice shall be         */
+/* included in all copies or substantial portions of the Software.        */
+/*                                                                        */
+/* THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND,        */
+/* EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF     */
+/* MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. */
+/* IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY   */
+/* CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT,   */
+/* TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE      */
+/* SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.                 */
+/**************************************************************************/
+
 #include "hemioct_cloud_cache.h"
 
-#include "physical_sky_view.h"
-#include "servers/rendering/renderer_rd/shaders/environment/rainbow_lut.glsl.gen.h"
-#include "servers/rendering/renderer_rd/shaders/environment/cloud_shadow_map.glsl.gen.h"
-
 #include "core/os/os.h"
+#include "servers/rendering/renderer_rd/environment/physical_sky_view.h"
+#include "servers/rendering/renderer_rd/shaders/environment/cloud_shadow_map.glsl.gen.h"
 #include "servers/rendering/renderer_rd/shaders/environment/cloud_weather_probe.glsl.gen.h"
 #include "servers/rendering/renderer_rd/shaders/environment/hemioct_cloud_march.glsl.gen.h"
+#include "servers/rendering/renderer_rd/shaders/environment/rainbow_lut.glsl.gen.h"
 #include "servers/rendering/renderer_rd/storage_rd/texture_storage.h"
 #include "servers/rendering/renderer_rd/uniform_set_cache_rd.h"
 #include "servers/rendering/storage/environment_storage.h"
@@ -244,7 +273,9 @@ void update(RID env, const Transform3D &camera, const Vector3 &sun, const Color 
 	float pulse = fx.y;
 	if (pulse == 0 && fx.x > 0 && phase < 0.35f) {
 		pulse = fx.x * MAX(Math::exp(-phase * 24.f), .62f * Math::exp(-Math::abs(phase - .12f) * 40.f));
-		if (pulse < .01f) pulse = 0;
+		if (pulse < .01f) {
+			pulse = 0;
+		}
 	}
 	const bool flash_changed = ((c.pulse == 0.0f) != (pulse == 0.0f)) || Math::abs(pulse - c.pulse) > 0.5f;
 	const bool warm = flash_changed || c.size != size || c.deck != cfg.deck || c.eye.distance_squared_to(eye) > 10000 || c.sun.dot(sun) < .985 ||
@@ -360,7 +391,9 @@ void update(RID env, const Transform3D &camera, const Vector3 &sun, const Color 
 	const uint32_t shadow_size = cfg.wind.w > 0 && cfg.shape.w > 0 && cfg.shape.z > 0 && sun.y > .02f ? (high ? 512 : 256) : 0;
 	if (c.shadow_size != shadow_size) {
 		refresh_shadow = true;
-		if (c.shadow.is_valid()) rd->free_rid(c.shadow);
+		if (c.shadow.is_valid()) {
+			rd->free_rid(c.shadow);
+		}
 		c.shadow = shadow_size ? make_texture(shadow_size, false, RD::DATA_FORMAT_R16G16_SFLOAT) : RID();
 		c.shadow_size = shadow_size;
 	}
@@ -374,16 +407,18 @@ void update(RID env, const Transform3D &camera, const Vector3 &sun, const Color 
 			pc.shadow_t[i] = t[i];
 			pc.shadow_b[i] = b[i];
 		}
-		pc.shadow_t[3] = Math::round(center.dot(t)/pitch) * pitch * .001f;
-		pc.shadow_b[3] = Math::round(center.dot(b)/pitch) * pitch * .001f;
-		const Vector4 origin(sun.y, b.y, .5f - pc.shadow_t[3]*.1f, .5f - pc.shadow_b[3]*.1f);
+		pc.shadow_t[3] = Math::round(center.dot(t) / pitch) * pitch * .001f;
+		pc.shadow_b[3] = Math::round(center.dot(b) / pitch) * pitch * .001f;
+		const Vector4 origin(sun.y, b.y, .5f - pc.shadow_t[3] * .1f, .5f - pc.shadow_b[3] * .1f);
 		refresh_shadow |= c.origin != origin || (frame - c.shadow_frame >= 2 && (c.wind != c.shadow_wind || fx.x > 0));
 		c.control = Vector4(2, t.x, cfg.shape.w, t.z);
 		c.origin = origin;
 	}
 	rd->buffer_update(c.params, 0, sizeof(pc), &pc);
 	if (update_weather) {
-		if (c.generated.is_null()) c.generated = make_texture(512, false, RD::DATA_FORMAT_R8G8B8A8_UNORM);
+		if (c.generated.is_null()) {
+			c.generated = make_texture(512, false, RD::DATA_FORMAT_R8G8B8A8_UNORM);
+		}
 		if (c.weather_max.is_null()) {
 			c.weather_max = make_texture(64, false, RD::DATA_FORMAT_R8G8_UNORM, WEATHER_LEVELS);
 			// RD releases these views with their parent in free_cache().
@@ -514,7 +549,9 @@ RID weather_probe(RID env) {
 
 RID shadow(RID env, float *control, float *origin) {
 	const Cache *c = caches.getptr(env);
-	if (!c || !c->shadow.is_valid()) return RID();
+	if (!c || !c->shadow.is_valid()) {
+		return RID();
+	}
 	if (control) {
 		for (int i = 0; i < 4; ++i) {
 			control[i] = c->control[i];
@@ -535,7 +572,9 @@ RID erosion_texture() {
 	return programs->erosion;
 }
 RID fog_noise_texture() {
-	if (!programs) initialize();
+	if (!programs) {
+		initialize();
+	}
 	return programs->fog_noise;
 }
 
