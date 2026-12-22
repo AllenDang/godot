@@ -29,9 +29,23 @@
 /**************************************************************************/
 
 #include "aces2_display.h"
+
+#include "core/typedefs.h"
+
 // Scalar calibration routines from OpenColorIO v2.5.0. The 3-D output
 // transform itself runs in combine_lut.glsl on the rendering device.
+GODOT_GCC_WARNING_PUSH
+GODOT_GCC_WARNING_IGNORE("-Wshadow")
+GODOT_GCC_WARNING_IGNORE("-Wunused-function")
+GODOT_GCC_WARNING_IGNORE("-Wunused-variable")
+GODOT_GCC_WARNING_IGNORE("-Wsign-compare")
+GODOT_GCC_WARNING_IGNORE("-Wduplicated-branches")
+GODOT_GCC_WARNING_IGNORE("-Wduplicated-cond")
+GODOT_GCC_WARNING_IGNORE("-Wlogical-op")
+GODOT_MSVC_PRAGMA(warning(push, 0))
 #include <thirdparty/aces2/Transform.cpp>
+GODOT_MSVC_WARNING_POP
+GODOT_GCC_WARNING_POP
 
 void RendererRD::ACES2Display::configure(float p_peak_nits, LimitingPrimaries p_primaries) {
 	using namespace godot_ocio::ACES2;

@@ -79,7 +79,7 @@ BilateralGrid::~BilateralGrid() {
 	shader.version_free(version);
 }
 RID BilateralGrid::build(const Ref<RenderSceneBuffersRD> &rb, RID analysis, uint32_t eye, RID env, RID camera, uint64_t cut_revision, float dt, float temporal_speed) {
-	ERR_FAIL_INDEX_V(eye, 2, RID());
+	ERR_FAIL_UNSIGNED_INDEX_V(eye, 2u, RID());
 	RD *rd = RD::get_singleton();
 	const StringName scope = SNAME("bilateral_temporal");
 	if (!rb->has_custom_data(scope)) {
