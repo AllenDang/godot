@@ -30,6 +30,14 @@
 
 #pragma once
 
+#include "core/math/projection.h"
+#include "core/math/rect2i.h"
+#include "core/math/vector2.h"
+#include "core/math/vector3.h"
+#include "core/templates/rid.h"
+
+#include <cstdint>
+
 struct HalfResAirComposite {
 	RID pipeline;
 	RID uniform_set;

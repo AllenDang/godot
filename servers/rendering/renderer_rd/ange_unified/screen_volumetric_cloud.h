@@ -31,6 +31,9 @@
 #pragma once
 
 #include "servers/rendering/renderer_rd/ange_unified/half_res_air.h"
+#include "servers/rendering/rendering_device.h"
+
+class RenderDataRD;
 
 class ScreenVolumetricCloud {
 	struct Programs;

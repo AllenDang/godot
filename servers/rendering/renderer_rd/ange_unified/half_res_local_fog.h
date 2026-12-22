@@ -33,6 +33,8 @@
 #include "servers/rendering/renderer_rd/ange_unified/half_res_air.h"
 #include "servers/rendering/renderer_rd/ange_unified/zbin_light_grid.h"
 
+class RenderDataRD;
+
 class HalfResLocalFog {
 	struct Programs;
 	Programs *programs = nullptr;

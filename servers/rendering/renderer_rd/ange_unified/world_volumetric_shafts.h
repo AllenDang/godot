@@ -32,6 +32,8 @@
 
 #include "servers/rendering/renderer_rd/ange_unified/half_res_air.h"
 
+class RenderDataRD;
+
 class WorldVolumetricShafts {
 	struct Programs;
 	Programs *programs = nullptr;
