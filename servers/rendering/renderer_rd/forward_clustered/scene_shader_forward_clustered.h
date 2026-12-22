@@ -30,10 +30,17 @@
 
 #pragma once
 
+#include "servers/rendering/renderer_rd/native_pipeline_factory_rd.h"
 #include "servers/rendering/renderer_rd/pipeline_hash_map_rd.h"
 #include "servers/rendering/renderer_rd/shaders/forward_clustered/scene_forward_clustered.glsl.gen.h"
 #include "servers/rendering/renderer_rd/storage_rd/material_storage.h"
+#include "servers/rendering/renderer_rd/storage_rd/mesh_storage.h"
 #include "servers/rendering/rendering_server_types.h"
+
+namespace RendererRD {
+class ExternalPipelinePreparation;
+struct ExternalPacketPipelineRequest;
+} //namespace RendererRD
 
 namespace RendererSceneRenderImplementation {
 
@@ -48,6 +55,7 @@ public:
 		SHADER_GROUP_ADVANCED,
 		SHADER_GROUP_MULTIVIEW,
 		SHADER_GROUP_ADVANCED_MULTIVIEW,
+		SHADER_GROUP_MAX,
 	};
 
 	// Not an enum because these values are constants that are processed as numbers
@@ -198,6 +206,9 @@ public:
 			ShaderSpecialization shader_specialization = {};
 			uint32_t wireframe = false;
 			uint32_t ubershader = false;
+			bool indexed144 = false;
+			bool instance192 = false;
+			bool instance64 = false;
 
 			uint32_t hash() const {
 				uint32_t h = hash_murmur3_one_64(vertex_format_id);
@@ -211,16 +222,77 @@ public:
 				h = hash_murmur3_one_32(shader_specialization.packed_2, h);
 				h = hash_murmur3_one_32(wireframe, h);
 				h = hash_murmur3_one_32(ubershader, h);
+				if (indexed144) {
+					h = hash_murmur3_one_32(1, h);
+				}
+				if (instance192) {
+					h = hash_murmur3_one_32(2, h);
+				}
+				if (instance64) {
+					h = hash_murmur3_one_32(4, h);
+				}
 				return hash_fmix32(h);
 			}
 		};
 
+		struct NativePipelineValueState {
+			RD::RenderPrimitive primitive = RD::RENDER_PRIMITIVE_MAX;
+			RD::PipelineRasterizationState raster;
+			RD::PipelineMultisampleState multisample;
+			RD::PipelineDepthStencilState depth_stencil;
+			RD::PipelineColorBlendState blend;
+			Vector<RD::PipelineSpecializationConstant> specialization;
+		};
+		struct NativePipelineValuePlan {
+			PipelineKey key = {};
+			RID native_shader;
+			uint64_t input_mask = 0;
+			RendererRD::MeshStorage::NativeVertexArrayPlan geometry;
+			NativePipelineValueState state;
+		};
+		// Same value construction used by original external preparation. Caller
+		// retains the original material/profile/pass selection; this grants none.
+		Error get_external_pipeline_key(const RendererRD::ExternalPacketPipelineRequest &, RSE::PrimitiveType,
+				bool p_instance192, bool p_indexed144, bool p_transparent, PipelineKey &r_key, bool p_instance64 = false);
+		// Observation under retained original owners, not a pipeline permit.
+		// Exact shader must already be ready. Missing VF stays zero with actual
+		// attributes; never synthesize an ID or execute a factory to fill it.
+		// Failure leaves output untouched. Recompute before admitted execution.
+		Error get_external_pipeline_value_plan(const RendererRD::ExternalPacketPipelineRequest &, RSE::PrimitiveType,
+				bool p_instance192, bool p_indexed144, RID p_expected_ready_shader,
+				const RendererRD::MeshStorage::NativeSurfaceHold &, NativePipelineValuePlan &r_plan, bool p_recipe_static_set1 = false, bool p_instance64 = false);
+
+	private:
+		// Deterministic values only. Context is sampled from original owners by
+		// the caller. Both actual factory and prospective observation use it.
+		NativePipelineValueState _build_native_pipeline_value_state(PipelineKey, RD::TextureSamples,
+				bool p_emulate_point_size, bool p_depth_prepass) const;
+#ifdef TESTS_ENABLED
+		friend class TestBackendPipelineValuePlanAccess;
+#endif
+	public:
+#ifdef TESTS_ENABLED
+		struct NativeValuePlanTestTag {};
+		explicit ShaderData(NativeValuePlanTestTag) : shader_list_element(this) {}
+#endif
 		void _create_pipeline(PipelineKey p_pipeline_key);
+		// Exact uncached pipeline; caller owns the original RD retirement root.
+		RID create_native_pipeline(PipelineKey p_pipeline_key, RendererRD::ExternalPipelinePreparation *p_output = nullptr, const NativePipelineValuePlan *p_observed = nullptr);
+		// Exact observed leaf only. The sink's original owner supplies admission,
+		// stable-root custody and RT return; this method grants none.
+		RID create_native_pipeline_checked(PipelineKey, const NativePipelineValuePlan &, const RendererRD::NativePipelineFactorySink &, Error &r_factory_error);
 		PipelineHashMapRD<PipelineKey, ShaderData, void (ShaderData::*)(PipelineKey)> pipeline_hash_map;
 
 		RID version;
 
-		static const uint32_t VERTEX_INPUT_MASKS_SIZE = ShaderVersion::SHADER_VERSION_COLOR_PASS * 2 + SHADER_COLOR_PASS_FLAG_COUNT;
+	private:
+		RID native_features_version;
+		bool native_features_need_inverse = false;
+		uint32_t native_material_recipe_rejections = UINT32_MAX;
+		bool native_writes_depth = false;
+
+	public:
+		static const uint32_t VERTEX_INPUT_MASKS_SIZE = (ShaderVersion::SHADER_VERSION_COLOR_PASS * 2 + SHADER_COLOR_PASS_FLAG_COUNT) * 3;
 		std::atomic<uint64_t> vertex_input_masks[VERTEX_INPUT_MASKS_SIZE] = {};
 
 		Vector<ShaderCompiler::GeneratedCode::Texture> texture_uniforms;
@@ -250,6 +322,7 @@ public:
 		bool uses_tangent = false;
 		bool writes_tangent = false;
 		bool uses_particle_trails = false;
+		bool instance192_unqualified_vertex_modes = false;
 		bool uses_normal_map = false;
 		bool uses_bent_normal_map = false;
 		bool wireframe = false;
@@ -279,6 +352,9 @@ public:
 		uint64_t last_pass = 0;
 		uint32_t index = 0;
 
+		virtual bool uses_screen_texture_backbuffer() const override { return uses_screen_texture; }
+		virtual bool uses_depth_texture_backbuffer() const override { return uses_depth_texture; }
+
 		_FORCE_INLINE_ bool uses_alpha_pass() const {
 			bool has_read_screen_alpha = uses_screen_texture || uses_depth_texture || uses_normal_texture;
 			bool has_base_alpha = (uses_alpha && (!uses_alpha_clip || uses_alpha_antialiasing)) || has_read_screen_alpha;
@@ -300,17 +376,25 @@ public:
 			return !uses_particle_trails && !writes_modelview_or_projection && !uses_vertex && !uses_position && !uses_discard && !uses_depth_prepass_alpha && !uses_alpha_clip && !uses_alpha_antialiasing && backface_culling && !uses_point_size && !uses_world_coordinates && !wireframe && !uses_z_clip_scale && !stencil_enabled;
 		}
 
-		virtual void set_code(const String &p_Code);
+		virtual void set_code(const String &p_Code) override;
 
-		virtual bool is_animated() const;
-		virtual bool casts_shadows() const;
-		virtual RenderingServerTypes::ShaderNativeSourceCode get_native_source_code() const;
-		virtual Pair<ShaderRD *, RID> get_native_shader_and_version() const;
+		virtual bool is_animated() const override;
+		virtual bool casts_shadows() const override;
+		virtual RenderingServerTypes::ShaderNativeSourceCode get_native_source_code() const override;
+		// Structural support only: caller must still pin a qualified material,
+		// bounds/source/history proof and backend mirror-cull calibration.
+		bool instance192_shader_supported() const;
+		virtual Pair<ShaderRD *, RID> get_native_shader_and_version() const override;
+		Error get_native_instance192_shader_features(NativeInstance192ShaderFeatures &r_features) const override;
 		uint16_t _get_shader_version(PipelineVersion p_pipeline_version, uint32_t p_color_pass_flags, bool p_ubershader) const;
-		RID _get_shader_variant(uint16_t p_shader_version) const;
+		RID _get_shader_variant(uint16_t p_shader_version, bool p_indexed144 = false, bool p_instance192 = false) const;
 		void _clear_vertex_input_mask_cache();
-		RID get_shader_variant(PipelineVersion p_pipeline_version, uint32_t p_color_pass_flags, bool p_ubershader) const;
-		uint64_t get_vertex_input_mask(PipelineVersion p_pipeline_version, uint32_t p_color_pass_flags, bool p_ubershader);
+		// Read-only exact variant lookup; outputs are unchanged on refusal.
+		Error get_native_shader_if_ready(PipelineVersion p_pipeline_version, uint32_t p_color_pass_flags, bool p_ubershader, bool p_indexed144, bool p_instance192, RID &r_shader, uint64_t &r_input_mask) const;
+		Error get_native_recipe_shader_variant_if_ready(RID &r_shader, uint64_t &r_input_mask) const;
+		RID warm_native_recipe_shader_variant() const;
+		RID get_shader_variant(PipelineVersion p_pipeline_version, uint32_t p_color_pass_flags, bool p_ubershader, bool p_indexed144 = false, bool p_instance192 = false) const;
+		uint64_t get_vertex_input_mask(PipelineVersion p_pipeline_version, uint32_t p_color_pass_flags, bool p_ubershader, bool p_indexed144 = false, bool p_instance192 = false);
 		RD::PolygonCullMode get_cull_mode_from_cull_variant(CullVariant p_cull_variant);
 		bool is_valid() const;
 
@@ -327,15 +411,18 @@ public:
 	}
 
 	struct MaterialData : public RendererRD::MaterialStorage::MaterialData {
+		uint32_t get_native_recipe_backend() const override { return 2; }
+		Error get_native_recipe_shader_if_ready(RID &r_shader, uint64_t &r_mask, RID &r_set, uint32_t p_allowed_rejections = 0) const override;
 		ShaderData *shader_data = nullptr;
 		RID uniform_set;
 		uint64_t last_pass = 0;
 		uint32_t index = 0;
 		RID next_pass;
 		uint8_t priority;
-		virtual void set_render_priority(int p_priority);
-		virtual void set_next_pass(RID p_pass);
-		virtual bool update_parameters(const HashMap<StringName, Variant> &p_parameters, bool p_uniform_dirty, bool p_textures_dirty);
+		virtual void set_render_priority(int p_priority) override;
+		virtual void set_next_pass(RID p_pass) override;
+		virtual bool update_parameters(const HashMap<StringName, Variant> &p_parameters, bool p_uniform_dirty, bool p_textures_dirty) override;
+		virtual bool update_retained_env_ubo(const HashMap<StringName, Variant> &p_parameters) override;
 		virtual ~MaterialData();
 	};
 
@@ -345,6 +432,12 @@ public:
 	}
 
 	SceneForwardClusteredShaderRD shader;
+	static constexpr uint32_t INDEXED144_VARIANT_OFFSET = ShaderVersion::SHADER_VERSION_COLOR_PASS * 2 + SHADER_COLOR_PASS_FLAG_COUNT;
+	static constexpr uint32_t INSTANCE192_VARIANT_OFFSET = INDEXED144_VARIANT_OFFSET * 2;
+	Vector<int> indexed144_shader_groups;
+	Vector<int> instance192_shader_groups;
+	int native_recipe_shader_group = -1;
+	int native_recipe_shader_variant = -1;
 	ShaderCompiler compiler;
 	bool emulate_point_size = false;
 

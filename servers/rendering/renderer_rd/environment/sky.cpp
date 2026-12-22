@@ -188,6 +188,11 @@ void SkyRD::SkyShaderData::set_code(const String &p_code) {
 		if (scene_singleton->sky.sky_shader.shader.is_variant_enabled(i)) {
 			RID shader_variant = scene_singleton->sky.sky_shader.shader.version_get_shader(version, i);
 			pipelines[i].setup(shader_variant, RD::RENDER_PRIMITIVE_TRIANGLES, RD::PipelineRasterizationState(), RD::PipelineMultisampleState(), depth_stencil_state, RD::PipelineColorBlendState::create_disabled(), 0);
+			if (i == SKY_VERSION_BACKGROUND && shader_variant.is_valid()) {
+				if (RD *rd = RD::get_singleton()) {
+					(void)rd->shader_prewarm_rid_async(shader_variant);
+				}
+			}
 		} else {
 			pipelines[i].clear();
 		}
@@ -1745,6 +1750,24 @@ void SkyRD::draw_sky(RD::DrawListID p_draw_list, Ref<RenderSceneBuffersRD> p_ren
 	_render_sky(p_draw_list, p_time, p_fb, pipeline, material_data->uniform_set, texture_uniform_set, projection, sky_transform, sky_scene_state.cam_transform.origin, p_luminance_multiplier, p_brightness_multiplier, border_size, sky_scene_state.water_features(true), RID(), p_flat_background);
 }
 
+void SkyRD::warm_fog_only_pipeline(RD::FramebufferFormatID p_fb_format, uint32_t p_subpass, bool p_is_multiview) {
+	if (p_fb_format == RD::INVALID_FORMAT_ID || sky_scene_state.fog_material.is_null()) {
+		return;
+	}
+	RendererRD::MaterialStorage *material_storage = RendererRD::MaterialStorage::get_singleton();
+	if (!material_storage) {
+		return;
+	}
+	SkyMaterialData *material_data = static_cast<SkyMaterialData *>(material_storage->material_get_data(sky_scene_state.fog_material, RendererRD::MaterialStorage::SHADER_TYPE_SKY));
+	if (!material_data || !material_data->shader_data) {
+		return;
+	}
+	const int version_idx = p_is_multiview ? SKY_VERSION_BACKGROUND_MULTIVIEW : SKY_VERSION_BACKGROUND;
+	PipelineCacheRD &pipeline = material_data->shader_data->pipelines[version_idx];
+	(void)pipeline.get_render_pipeline(RD::INVALID_ID, p_fb_format, false, p_subpass);
+	(void)sky_scene_state.get_fog_only_texture_uniform_set(sky_shader.get_default_shader_rd(p_is_multiview), p_is_multiview, Ref<RenderSceneBuffersRD>());
+}
+
 void SkyRD::invalidate_sky(Sky *p_sky) {
 	if (!p_sky->dirty) {
 		p_sky->dirty = true;
@@ -2103,7 +2126,7 @@ void SkyRD::_allocate_capture_radiance(Sky *sky) {
 			tf.usage_bits |= RD::TEXTURE_USAGE_STORAGE_BIT;
 		}
 
-#ifdef DEBUG_ENABLED
+#ifdef TESTS_ENABLED
 		if (OS::get_singleton()->get_environment("ANGE_TEST_SKY_READBACK") == "1") {
 			tf.usage_bits |= RD::TEXTURE_USAGE_CAN_COPY_FROM_BIT;
 		}
@@ -2136,7 +2159,7 @@ void SkyRD::_allocate_capture_radiance(Sky *sky) {
 			tf.usage_bits |= RD::TEXTURE_USAGE_STORAGE_BIT;
 		}
 
-#ifdef DEBUG_ENABLED
+#ifdef TESTS_ENABLED
 		if (OS::get_singleton()->get_environment("ANGE_TEST_SKY_READBACK") == "1") {
 			tf.usage_bits |= RD::TEXTURE_USAGE_CAN_COPY_FROM_BIT;
 		}
@@ -2423,6 +2446,7 @@ Dictionary SkyRD::sky_get_capture_status(RID p_sky) const {
 	result["debug_last_accept"] = sky->last_accept;
 	result["debug_blend_started"] = sky->blend_started;
 	result["debug_snapshot_resources"] = int(sky->capture_scene_buffer.is_valid()) + int(sky->capture_light_buffer.is_valid()) + int(sky->capture_scene_set.is_valid());
+#ifdef TESTS_ENABLED
 	// Opt-in raw complete-map inspection for independent GPU test oracles.
 	// No readback or extra resource is created by this metadata query.
 	if (OS::get_singleton()->get_environment("ANGE_TEST_SKY_READBACK") == "1" && sky->published_complete && sky->radiance.is_valid()) {
@@ -2435,6 +2459,7 @@ Dictionary SkyRD::sky_get_capture_status(RID p_sky) const {
 		result["debug_radiance_border"] = sky->uv_border_size;
 		result["debug_roughness_layers"] = sky_use_octmap_array ? format.array_layers : format.mipmaps;
 	}
+#endif
 #endif
 	return result;
 }

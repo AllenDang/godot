@@ -31,6 +31,7 @@
 #include "rendering_context_driver_metal.h"
 
 #include "core/config/project_settings.h"
+#include "core/io/native_drain_diagnostic.h"
 #include "core/os/os.h"
 #include "core/templates/sort_array.h"
 #include "drivers/metal/metal3_objects.h"
@@ -177,7 +178,9 @@ public:
 
 	CA::MetalDrawable *get_drawable() const {
 		if (drawable == nullptr) {
+			NativeDrainDiagnostic::Span drawable_trace("metal.next_drawable", uintptr_t(layer), uintptr_t(this), 0);
 			drawable = layer->nextDrawable();
+			drawable_trace.state(uintptr_t(layer), uintptr_t(this), uintptr_t(drawable), 0, 0, 0);
 		}
 		return drawable;
 	}
@@ -247,6 +250,7 @@ public:
 	}
 
 	RDD::FramebufferID acquire_next_frame_buffer() override {
+		NativeDrainDiagnostic::Span drain_trace("metal.acquire", uintptr_t(this), uintptr_t(layer), count, front, rear, frame_buffers.size());
 		if (count == frame_buffers.size()) {
 			return RDD::FramebufferID();
 		}
@@ -258,10 +262,12 @@ public:
 		frame_buffer.size = Size2i(width, height);
 		frame_buffer.reset();
 
+		drain_trace.state(uintptr_t(this), uintptr_t(layer), count, front, rear, uintptr_t(&frame_buffer));
 		return RDD::FramebufferID(&frame_buffer);
 	}
 
 	void present(MTL3::MDCommandBuffer *p_cmd_buffer) override {
+		NativeDrainDiagnostic::Span drain_trace("metal.present", uintptr_t(this), uintptr_t(layer), count, front, rear, uintptr_t(p_cmd_buffer));
 		if (count == 0) {
 			return;
 		}
@@ -272,6 +278,7 @@ public:
 
 		count--;
 		front = (front + 1) % frame_buffers.size();
+		drain_trace.state(uintptr_t(this), uintptr_t(layer), count, front, rear, uintptr_t(drawable));
 
 		if (drawable != nullptr) {
 			if (vsync_mode != DisplayServerEnums::VSYNC_DISABLED) {
@@ -370,6 +377,7 @@ public:
 	}
 
 	RDD::FramebufferID acquire_next_frame_buffer() override {
+		int in_flight_count = 0;
 		{
 			std::unique_lock<std::mutex> lock(in_flight_sync->mutex);
 			if (!in_flight_sync->cv.wait_for(lock, std::chrono::milliseconds(250), [this]() {
@@ -377,7 +385,7 @@ public:
 				})) {
 				return RDD::FramebufferID();
 			}
-			in_flight_sync->count++;
+			in_flight_count = ++in_flight_sync->count;
 		}
 
 		rear = (rear + 1) % frame_buffer_size;
@@ -401,7 +409,9 @@ public:
 		uint64_t now = OS::get_singleton()->get_ticks_usec();
 		if (now >= target_time) {
 			target_time = now + 40'000; // Non-blocking ~25Hz live visual preview while rendering uncapped offscreen.
+			NativeDrainDiagnostic::Span drawable_trace("metal.offscreen_next_drawable", uintptr_t(this), uintptr_t(layer), rear, in_flight_count);
 			CA::MetalDrawable *drawable = layer->nextDrawable();
+			drawable_trace.state(uintptr_t(this), uintptr_t(layer), rear, in_flight_count, uintptr_t(drawable), 0);
 			if (drawable != nullptr) {
 				drawables[rear] = drawable;
 				frame_buffer.set_texture(0, drawable->texture());

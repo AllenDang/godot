@@ -105,6 +105,11 @@
 #import <IOKit/hid/IOHIDKeys.h>
 #import <IOKit/hid/IOHIDLib.h>
 
+static bool ange_is_background_render() {
+	const char *flag = getenv("ANGE_MACOS_BACKGROUND_RENDER");
+	return flag && flag[0] == '1' && flag[1] == '\0';
+}
+
 DisplayServerEnums::WindowID DisplayServerMacOS::_create_window(DisplayServerEnums::WindowMode p_mode, DisplayServerEnums::VSyncMode p_vsync_mode, const Rect2i &p_rect) {
 	const float scale = screen_get_max_scale();
 
@@ -1758,14 +1763,15 @@ void DisplayServerMacOS::show_window(DisplayServerEnums::WindowID p_id) {
 
 	// A no-focus window must not activate the app (and switch macOS Spaces).
 	// It is still shown below via orderFront, so off-screen rendering works.
-	if (p_id == DisplayServerEnums::MAIN_WINDOW_ID && !wd.no_focus) {
+	const bool bg_render = ange_is_background_render();
+	if (p_id == DisplayServerEnums::MAIN_WINDOW_ID && !wd.no_focus && !bg_render) {
 		[GodotApp activateApplication];
 	}
 
 	popup_open(p_id);
 	if ([wd.window_object isMiniaturized]) {
 		return;
-	} else if (wd.no_focus) {
+	} else if (wd.no_focus || bg_render) {
 		if (wd.transient_parent != DisplayServerEnums::INVALID_WINDOW_ID) {
 			WindowData &wd_parent = windows[wd.transient_parent];
 			[wd.window_object orderWindow:NSWindowAbove relativeTo:[wd_parent.window_object windowNumber]];
@@ -2576,7 +2582,7 @@ void DisplayServerMacOS::window_set_flag(DisplayServerEnums::WindowFlags p_flag,
 			if (was_visible || [wd.window_object isVisible]) {
 				if ([wd.window_object isMiniaturized]) {
 					return;
-				} else if (wd.no_focus) {
+				} else if (wd.no_focus || ange_is_background_render()) {
 					if (wd.transient_parent != DisplayServerEnums::INVALID_WINDOW_ID) {
 						WindowData &wd_parent = windows[wd.transient_parent];
 						[wd.window_object orderWindow:NSWindowAbove relativeTo:[wd_parent.window_object windowNumber]];
@@ -2595,7 +2601,7 @@ void DisplayServerMacOS::window_set_flag(DisplayServerEnums::WindowFlags p_flag,
 		} break;
 		case DisplayServerEnums::WINDOW_FLAG_ALWAYS_ON_TOP: {
 			wd.on_top = p_enabled;
-			if (wd.fullscreen) {
+			if (wd.fullscreen || ange_is_background_render()) {
 				return;
 			}
 			if (p_enabled) {
@@ -2727,8 +2733,11 @@ void DisplayServerMacOS::window_move_to_foreground(DisplayServerEnums::WindowID 
 	ERR_FAIL_COND(!windows.has(p_window));
 	const WindowData &wd = windows[p_window];
 
-	[[NSApplication sharedApplication] activateIgnoringOtherApps:YES];
-	if (wd.no_focus || wd.is_popup) {
+	const bool bg_render = ange_is_background_render();
+	if (!wd.no_focus && !wd.is_popup && !bg_render) {
+		[[NSApplication sharedApplication] activateIgnoringOtherApps:YES];
+	}
+	if (wd.no_focus || wd.is_popup || bg_render) {
 		if (wd.transient_parent != DisplayServerEnums::INVALID_WINDOW_ID) {
 			WindowData &wd_parent = windows[wd.transient_parent];
 			[wd.window_object orderWindow:NSWindowAbove relativeTo:[wd_parent.window_object windowNumber]];
@@ -3958,6 +3967,9 @@ DisplayServerMacOS::DisplayServerMacOS(const String &p_rendering_driver, Display
 		window_position = scr_rect.position + (scr_rect.size - p_resolution) / 2;
 	}
 
+	if (ange_is_background_render() && NSApp) {
+		[NSApp setActivationPolicy:NSApplicationActivationPolicyAccessory];
+	}
 	DisplayServerEnums::WindowID main_window = _create_window(p_mode, p_vsync_mode, Rect2i(window_position, p_resolution));
 	if (main_window == DisplayServerEnums::INVALID_WINDOW_ID) {
 		r_error = ERR_CANT_CREATE;

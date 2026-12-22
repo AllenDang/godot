@@ -589,6 +589,10 @@ public:
 	/**** SHADER ****/
 	/****************/
 
+	enum ShaderCompileFlags {
+		SHADER_COMPILE_FLAG_DISABLE_FAST_MATH = 1,
+	};
+
 	enum ShaderStage {
 		SHADER_STAGE_VERTEX,
 		SHADER_STAGE_FRAGMENT,
@@ -1063,6 +1067,9 @@ public:
 		bool dont_print_on_render_pipeline_creation_failure = false;
 		bool disable_ubershaders = false;
 		bool avoid_store_op_dont_care_in_draw_list_with_no_bound_pipeline = false;
+		uint32_t max_barriers_per_command_buffer = 0;
+		uint32_t max_dispatches_per_command_buffer = 0;
+		bool split_compute_before_graphics = false;
 	};
 
 	////////////////////////////////////////////

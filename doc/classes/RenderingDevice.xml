@@ -44,9 +44,9 @@
 			<param index="1" name="offset" type="int" />
 			<param index="2" name="size_bytes" type="int" />
 			<description>
-				Clears the contents of the [param buffer], clearing [param size_bytes] bytes, starting at [param offset].
+				Clears the contents of the [param buffer], clearing [param size_bytes] bytes, starting at [param offset]. A size of zero performs no buffer operation.
 				Prints an error if:
-				- the size isn't a multiple of four
+				- the offset or size isn't a multiple of four
 				- the region specified by [param offset] + [param size_bytes] exceeds the buffer
 				- a draw list is currently active (created by [method draw_list_begin])
 				- a compute list is currently active (created by [method compute_list_begin])
@@ -717,6 +717,16 @@
 				Returns [code]true[/code] if the [param feature] is supported by the GPU.
 			</description>
 		</method>
+		<method name="has_pending_ordinary_frame_advance" qualifiers="const">
+			<return type="bool" />
+			<description>
+			</description>
+		</method>
+		<method name="has_pending_production_frame_maintenance" qualifiers="const">
+			<return type="bool" />
+			<description>
+			</description>
+		</method>
 		<method name="hit_sbt_create" experimental="">
 			<return type="RID" />
 			<param index="0" name="raytracing_pipeline" type="RID" />
@@ -1016,6 +1026,15 @@
 				[param name] is an optional human-readable name that can be given to the compiled shader for organizational purposes.
 			</description>
 		</method>
+		<method name="shader_compile_binary_from_spirv_with_options">
+			<return type="PackedByteArray" />
+			<param index="0" name="spirv" type="RDShaderSPIRV" />
+			<param index="1" name="shader_name" type="String" />
+			<param index="2" name="flags" type="int" enum="RenderingDevice.ShaderCompileFlags" is_bitfield="true" />
+			<description>
+				Compiles SPIR-V with the requested policy. Unknown or backend-unsupported flags are rejected. Zero preserves the default policy. Returns an empty array on failure.
+			</description>
+		</method>
 		<method name="shader_compile_spirv_from_source">
 			<return type="RDShaderSPIRV" />
 			<param index="0" name="shader_source" type="RDShaderSource" />
@@ -1043,10 +1062,26 @@
 				Once finished with your RID, you will want to free the RID using the RenderingDevice's [method free_rid] method. See also [method shader_compile_spirv_from_source] and [method shader_create_from_bytecode].
 			</description>
 		</method>
+		<method name="shader_create_from_spirv_with_options">
+			<return type="RID" />
+			<param index="0" name="spirv" type="RDShaderSPIRV" />
+			<param index="1" name="shader_name" type="String" />
+			<param index="2" name="flags" type="int" enum="RenderingDevice.ShaderCompileFlags" is_bitfield="true" />
+			<description>
+				Creates a shader with the requested compile policy. Unknown or backend-unsupported flags are rejected before native compilation. Returns an invalid RID on failure.
+			</description>
+		</method>
 		<method name="shader_create_placeholder">
 			<return type="RID" />
 			<description>
 				Create a placeholder RID by allocating an RID without initializing it for use in [method shader_create_from_bytecode]. This allows you to create an RID for a shader and pass it around, but defer compiling the shader to a later time.
+			</description>
+		</method>
+		<method name="shader_get_compile_flags" qualifiers="const">
+			<return type="int" enum="RenderingDevice.ShaderCompileFlags" is_bitfield="true" />
+			<param index="0" name="shader" type="RID" />
+			<description>
+				Returns the requested flags stored by a successfully created shader, not a claim of native pipeline completion. Invalid RIDs and unfilled placeholders report an error and return zero.
 			</description>
 		</method>
 		<method name="shader_get_vertex_input_attribute_mask">
@@ -1374,6 +1409,9 @@
 		</method>
 	</methods>
 	<constants>
+		<constant name="SHADER_COMPILE_FLAG_DISABLE_FAST_MATH" value="1" enum="ShaderCompileFlags" is_bitfield="true">
+			Requests disabled fast math. Metal applies safe compiler options; Vulkan preserves the supplied SPIR-V constraints. This does not add unsupported floating-point capabilities. D3D12 does not support this flag.
+		</constant>
 		<constant name="DEVICE_TYPE_OTHER" value="0" enum="DeviceType">
 			Rendering device type does not match any of the other enum values or is unknown.
 		</constant>

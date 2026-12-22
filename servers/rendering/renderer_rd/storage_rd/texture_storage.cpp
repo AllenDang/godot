@@ -35,10 +35,13 @@
 #include "servers/rendering/renderer_rd/framebuffer_cache_rd.h"
 #include "servers/rendering/renderer_rd/renderer_scene_render_rd.h"
 #include "servers/rendering/renderer_rd/storage_rd/material_storage.h"
+#include "servers/rendering/renderer_rd/storage_rd/particles_decal_bridge_rd.h"
 #include "servers/rendering/renderer_rd/uniform_set_cache_rd.h"
 #include "servers/rendering/rendering_server_globals.h"
 #include "servers/rendering/storage/utilities.h"
 #include "servers/rendering/storage/water_view_medium.h"
+
+#include <cstddef>
 
 using namespace RendererRD;
 
@@ -83,6 +86,13 @@ TextureStorage *TextureStorage::singleton = nullptr;
 TextureStorage *TextureStorage::get_singleton() {
 	return singleton;
 }
+
+#ifdef TESTS_ENABLED
+TextureStorage::TextureStorage(NativeHoldTestTag) {
+	singleton = this;
+	native_hold_test_minimal = true;
+}
+#endif
 
 TextureStorage::TextureStorage() {
 	singleton = this;
@@ -668,6 +678,16 @@ TextureStorage::TextureStorage() {
 }
 
 TextureStorage::~TextureStorage() {
+#ifdef TESTS_ENABLED
+	if (native_hold_test_minimal) {
+		if (decal_bridge_rd) {
+			memdelete(decal_bridge_rd);
+			decal_bridge_rd = nullptr;
+		}
+		singleton = nullptr;
+		return;
+	}
+#endif
 	rt_sdf.shader.version_free(rt_sdf.shader_version);
 
 	free_decal_data();
@@ -1623,9 +1643,34 @@ RID TextureStorage::texture_create_from_native_handle(RSE::TextureType p_type, I
 	RID rd_texture = RD::get_singleton()->texture_create_from_extension(type, format, RD::TEXTURE_SAMPLES_1, usage_flags, p_native_handle, p_width, p_height, p_depth, p_layers, 1);
 
 	RID texture = texture_allocate();
-	texture_rd_initialize(texture, rd_texture, p_layered_type);
+	if (!texture_rd_initialize(texture, rd_texture, p_layered_type)) {
+		// The RID was reserved before validation; initialize an empty cell before
+		// freeing it so a failed external import cannot leave an uninitialized RID.
+		texture_owner.initialize_rid(texture, Texture());
+		texture_owner.free(texture);
+		if (rd_texture.is_valid()) {
+			RD::get_singleton()->free_rid(rd_texture);
+		}
+		return RID();
+	}
 
 	return texture;
+}
+
+bool TextureStorage::_native_immutable_busy(const Texture *p_texture) {
+	if (!p_texture || !RD::get_singleton()) {
+		return false;
+	}
+	auto *rd = RD::get_singleton();
+	if (rd->native_immutable_resource_is_held(p_texture->rd_texture) || rd->native_immutable_resource_is_held(p_texture->rd_texture_srgb)) {
+		return true;
+	}
+	for (RID slice : p_texture->cached_rd_slices) {
+		if (rd->native_immutable_resource_is_held(slice)) {
+			return true;
+		}
+	}
+	return false;
 }
 
 void TextureStorage::_texture_2d_update(RID p_texture, const Ref<Image> &p_image, int p_layer, bool p_immediate) {
@@ -1633,6 +1678,7 @@ void TextureStorage::_texture_2d_update(RID p_texture, const Ref<Image> &p_image
 
 	Texture *tex = texture_owner.get_or_null(p_texture);
 	ERR_FAIL_NULL(tex);
+	ERR_FAIL_COND_MSG(_native_immutable_busy(tex), "Texture native inputs are immutable while retained.");
 	ERR_FAIL_COND(tex->is_render_target);
 	ERR_FAIL_COND(p_image->get_width() != tex->width || p_image->get_height() != tex->height);
 	ERR_FAIL_COND(p_image->get_format() != tex->format);
@@ -1671,6 +1717,7 @@ void TextureStorage::texture_2d_update(RID p_texture, const Ref<Image> &p_image,
 void TextureStorage::texture_3d_update(RID p_texture, const Vector<Ref<Image>> &p_data) {
 	Texture *tex = texture_owner.get_or_null(p_texture);
 	ERR_FAIL_NULL(tex);
+	ERR_FAIL_COND_MSG(_native_immutable_busy(tex), "Texture native inputs are immutable while retained.");
 	ERR_FAIL_COND(tex->type != TextureStorage::TYPE_3D);
 
 	Image::Image3DValidateError verr = Image::validate_3d_image(tex->format, tex->width, tex->height, tex->depth, tex->mipmaps > 1, p_data);
@@ -1715,6 +1762,7 @@ void TextureStorage::texture_external_update(RID p_texture, int p_width, int p_h
 void TextureStorage::texture_proxy_update(RID p_texture, RID p_proxy_to) {
 	Texture *tex = texture_owner.get_or_null(p_texture);
 	ERR_FAIL_NULL(tex);
+	ERR_FAIL_COND_MSG(_native_immutable_busy(tex), "Texture native inputs are immutable while retained.");
 	ERR_FAIL_COND(!tex->is_proxy);
 	Texture *proxy_to = texture_owner.get_or_null(p_proxy_to);
 	ERR_FAIL_NULL(proxy_to);
@@ -2031,6 +2079,7 @@ Vector<Ref<Image>> TextureStorage::texture_3d_get(RID p_texture) const {
 void TextureStorage::texture_drawable_generate_mipmaps(RID p_texture) {
 	Texture *tex = get_texture(p_texture);
 	ERR_FAIL_NULL(tex);
+	ERR_FAIL_COND_MSG(_native_immutable_busy(tex), "Texture native inputs are immutable while retained.");
 	if (tex->used_by_3d_material) {
 		RendererUtilities::bump_shadow_mutation_epoch();
 	}
@@ -2070,6 +2119,7 @@ void TextureStorage::texture_replace(RID p_texture, RID p_by_texture) {
 	ERR_FAIL_COND(tex->proxy_to.is_valid()); //can't replace proxy
 	Texture *by_tex = texture_owner.get_or_null(p_by_texture);
 	ERR_FAIL_NULL(by_tex);
+	ERR_FAIL_COND_MSG(_native_immutable_busy(tex) || _native_immutable_busy(by_tex), "Texture native inputs are immutable while retained.");
 	ERR_FAIL_COND(by_tex->proxy_to.is_valid()); //can't replace proxy
 
 	if (tex == by_tex) {
@@ -2216,24 +2266,24 @@ Size2 TextureStorage::texture_size_with_proxy(RID p_proxy) {
 	return texture_2d_get_size(p_proxy);
 }
 
-void TextureStorage::texture_rd_initialize(RID p_texture, const RID &p_rd_texture, const RSE::TextureLayeredType p_layer_type) {
-	ERR_FAIL_COND(!RD::get_singleton()->texture_is_valid(p_rd_texture));
+bool TextureStorage::texture_rd_initialize(RID p_texture, const RID &p_rd_texture, const RSE::TextureLayeredType p_layer_type) {
+	ERR_FAIL_COND_V(!RD::get_singleton()->texture_is_valid(p_rd_texture), false);
 
 	// TODO : investigate if we can support this, will need to be able to obtain the order and obtain the slice info
-	ERR_FAIL_COND_MSG(RD::get_singleton()->texture_is_shared(p_rd_texture), "Please create the texture object using the original texture");
+	ERR_FAIL_COND_V_MSG(RD::get_singleton()->texture_is_shared(p_rd_texture), false, "Please create the texture object using the original texture");
 
 	RD::TextureFormat tf = RD::get_singleton()->texture_get_format(p_rd_texture);
-	ERR_FAIL_COND(!(tf.usage_bits & RD::TEXTURE_USAGE_SAMPLING_BIT));
+	ERR_FAIL_COND_V(!(tf.usage_bits & RD::TEXTURE_USAGE_SAMPLING_BIT), false);
 
 	TextureFromRDFormat imfmt;
 	_texture_format_from_rd(tf.format, imfmt);
-	ERR_FAIL_COND(imfmt.image_format == Image::FORMAT_MAX);
+	ERR_FAIL_COND_V(imfmt.image_format == Image::FORMAT_MAX, false);
 
 	Texture texture;
 
 	switch (tf.texture_type) {
 		case RD::TEXTURE_TYPE_2D: {
-			ERR_FAIL_COND(tf.array_layers != 1);
+			ERR_FAIL_COND_V(tf.array_layers != 1, false);
 			texture.type = TextureStorage::TYPE_2D;
 		} break;
 		case RD::TEXTURE_TYPE_2D_ARRAY:
@@ -2241,16 +2291,16 @@ void TextureStorage::texture_rd_initialize(RID p_texture, const RID &p_rd_textur
 		case RD::TEXTURE_TYPE_CUBE_ARRAY: {
 			// RenderingDevice doesn't distinguish between Array textures and Cube textures
 			// this condition covers TextureArrays, TextureCube, and TextureCubeArray.
-			ERR_FAIL_COND(tf.array_layers == 1);
+			ERR_FAIL_COND_V(tf.array_layers == 1, false);
 			texture.type = TextureStorage::TYPE_LAYERED;
 			texture.layered_type = p_layer_type;
 		} break;
 		case RD::TEXTURE_TYPE_3D: {
-			ERR_FAIL_COND(tf.array_layers != 1);
+			ERR_FAIL_COND_V(tf.array_layers != 1, false);
 			texture.type = TextureStorage::TYPE_3D;
 		} break;
 		default: {
-			ERR_FAIL_MSG("This RD texture can't be used as a render texture");
+			ERR_FAIL_V_MSG(false, "This RD texture can't be used as a render texture");
 		} break;
 	}
 
@@ -2282,11 +2332,18 @@ void TextureStorage::texture_rd_initialize(RID p_texture, const RID &p_rd_textur
 
 	// We create a shared texture here even if our view matches, so we don't obtain ownership.
 	texture.rd_texture = RD::get_singleton()->texture_create_shared(rd_view, p_rd_texture);
+	if (texture.rd_texture.is_null()) {
+		return false;
+	}
 	if (imfmt.rd_format_srgb != RD::DATA_FORMAT_MAX) {
 		// The texture supports sRGB override, create it for 3D usage.
 		rd_view.format_override = imfmt.rd_format_srgb == tf.format ? RD::DATA_FORMAT_MAX : imfmt.rd_format_srgb;
 		texture.rd_format_srgb = imfmt.rd_format_srgb;
 		texture.rd_texture_srgb = RD::get_singleton()->texture_create_shared(rd_view, p_rd_texture);
+		if (texture.rd_texture_srgb.is_null()) {
+			RD::get_singleton()->free_rid(texture.rd_texture);
+			return false;
+		}
 	}
 
 	// TODO figure out what to do with slices
@@ -2297,6 +2354,7 @@ void TextureStorage::texture_rd_initialize(RID p_texture, const RID &p_rd_textur
 	texture.is_proxy = false;
 
 	texture_owner.initialize_rid(p_texture, texture);
+	return true;
 }
 
 RID TextureStorage::texture_get_rd_texture_for_sampling(RID p_texture, bool p_srgb) const {
@@ -3887,9 +3945,16 @@ void TextureStorage::update_decal_atlas() {
 		int idx = 0;
 
 		for (const KeyValue<RID, DecalAtlas::Texture> &E : decal_atlas.textures) {
-			DecalAtlas::SortItem &si = itemsv.write[idx];
-
 			Texture *src_tex = get_texture(E.key);
+			if (!src_tex || src_tex->rd_texture.is_null() || src_tex->width <= 0 || src_tex->height <= 0) {
+				DecalAtlas::Texture *t = decal_atlas.textures.getptr(E.key);
+				if (t) {
+					t->uv_rect = Rect2();
+				}
+				continue;
+			}
+
+			DecalAtlas::SortItem &si = itemsv.write[idx];
 
 			si.size.width = (src_tex->width / border) + 1;
 			si.size.height = (src_tex->height / border) + 1;
@@ -3902,6 +3967,7 @@ void TextureStorage::update_decal_atlas() {
 			si.texture = E.key;
 			idx++;
 		}
+		itemsv.resize(idx);
 
 		//sort items by size
 		itemsv.sort();
@@ -3912,70 +3978,75 @@ void TextureStorage::update_decal_atlas() {
 
 		int atlas_height = 0;
 
-		while (true) {
-			Vector<int> v_offsetsv;
-			v_offsetsv.resize(base_size);
+		if (item_count > 0) {
+			while (true) {
+				Vector<int> v_offsetsv;
+				v_offsetsv.resize(base_size);
 
-			int *v_offsets = v_offsetsv.ptrw();
-			memset(v_offsets, 0, sizeof(int) * base_size);
+				int *v_offsets = v_offsetsv.ptrw();
+				memset(v_offsets, 0, sizeof(int) * base_size);
 
-			// Take border into account for minimum height.
-			int max_height = 2;
+				// Take border into account for minimum height.
+				int max_height = 2;
 
-			for (int i = 0; i < item_count; i++) {
-				//best fit
-				DecalAtlas::SortItem &si = items[i];
-				int best_idx = -1; // ideal x position
-				int best_height = 0x7FFFFFFF; // ideal y position
-				for (uint32_t j = 0; j <= base_size - si.size.width; j++) {
-					int height = 0;
-					for (int k = 0; k < si.size.width; k++) {
-						int h = v_offsets[k + j];
-						if (h > height) {
-							height = h;
-							if (height > best_height) {
-								break; //already bad
+				for (int i = 0; i < item_count; i++) {
+					//best fit
+					DecalAtlas::SortItem &si = items[i];
+					int best_idx = -1; // ideal x position
+					int best_height = 0x7FFFFFFF; // ideal y position
+					for (uint32_t j = 0; j <= base_size - si.size.width; j++) {
+						int height = 0;
+						for (int k = 0; k < si.size.width; k++) {
+							int h = v_offsets[k + j];
+							if (h > height) {
+								height = h;
+								if (height > best_height) {
+									break; //already bad
+								}
 							}
+						}
+
+						if (height < best_height) {
+							best_height = height;
+							best_idx = j;
 						}
 					}
 
-					if (height < best_height) {
-						best_height = height;
-						best_idx = j;
+					//update
+					for (int k = 0; k < si.size.width; k++) {
+						v_offsets[k + best_idx] = best_height + si.size.height;
+					}
+
+					si.pos.x = best_idx;
+					si.pos.y = best_height;
+
+					if (si.pos.y + si.size.height > max_height) {
+						max_height = si.pos.y + si.size.height;
 					}
 				}
 
-				//update
-				for (int k = 0; k < si.size.width; k++) {
-					v_offsets[k + best_idx] = best_height + si.size.height;
+				if ((uint32_t)max_height <= base_size * 2) {
+					atlas_height = max_height;
+					break; //good ratio, break;
 				}
 
-				si.pos.x = best_idx;
-				si.pos.y = best_height;
-
-				if (si.pos.y + si.size.height > max_height) {
-					max_height = si.pos.y + si.size.height;
-				}
+				base_size *= 2;
 			}
 
-			if ((uint32_t)max_height <= base_size * 2) {
-				atlas_height = max_height;
-				break; //good ratio, break;
+			decal_atlas.size.width = base_size * border;
+			decal_atlas.size.height = Math::nearest_power_of_2_templated(atlas_height * border);
+
+			for (int i = 0; i < item_count; i++) {
+				DecalAtlas::Texture *t = decal_atlas.textures.getptr(items[i].texture);
+				t->uv_rect.position = items[i].pos * border + Vector2i(border / 2, border / 2);
+				t->uv_rect.size = items[i].pixel_size;
+
+				t->uv_rect.position /= Size2(decal_atlas.size);
+				t->uv_rect.size /= Size2(decal_atlas.size);
 			}
-
-			base_size *= 2;
-		}
-
-		decal_atlas.size.width = base_size * border;
-		decal_atlas.size.height = Math::nearest_power_of_2_templated(atlas_height * border);
-
-		for (int i = 0; i < item_count; i++) {
-			DecalAtlas::Texture *t = decal_atlas.textures.getptr(items[i].texture);
-			t->uv_rect.position = items[i].pos * border + Vector2i(border / 2, border / 2);
-			t->uv_rect.size = items[i].pixel_size;
-
-			t->uv_rect.position /= Size2(decal_atlas.size);
-			t->uv_rect.size /= Size2(decal_atlas.size);
+		} else {
+			decal_atlas.size.width = border;
+			decal_atlas.size.height = border;
 		}
 	} else {
 		//use border as size, so it at least has enough mipmaps
@@ -3989,13 +4060,16 @@ void TextureStorage::update_decal_atlas() {
 	tformat.format = RD::DATA_FORMAT_R8G8B8A8_UNORM;
 	tformat.width = decal_atlas.size.width;
 	tformat.height = decal_atlas.size.height;
-	tformat.usage_bits = RD::TEXTURE_USAGE_SAMPLING_BIT | RD::TEXTURE_USAGE_COLOR_ATTACHMENT_BIT | RD::TEXTURE_USAGE_CAN_COPY_TO_BIT | RD::TEXTURE_USAGE_STORAGE_BIT;
+	// Decal atlas is written via color-attachment framebuffer blits and sampled via texture2D;
+	// omitting TEXTURE_USAGE_STORAGE_BIT keeps R8G8B8A8_SRGB shared texture views valid on Metal.
+	tformat.usage_bits = RD::TEXTURE_USAGE_SAMPLING_BIT | RD::TEXTURE_USAGE_COLOR_ATTACHMENT_BIT | RD::TEXTURE_USAGE_CAN_COPY_TO_BIT;
 	tformat.texture_type = RD::TEXTURE_TYPE_2D;
 	tformat.mipmaps = decal_atlas.mipmaps;
 	tformat.shareable_formats.push_back(RD::DATA_FORMAT_R8G8B8A8_UNORM);
 	tformat.shareable_formats.push_back(RD::DATA_FORMAT_R8G8B8A8_SRGB);
 
 	decal_atlas.texture = RD::get_singleton()->texture_create(tformat, RD::TextureView());
+	ERR_FAIL_COND(decal_atlas.texture.is_null());
 	RD::get_singleton()->texture_clear(decal_atlas.texture, Color(0, 0, 0, 0), 0, decal_atlas.mipmaps, 0, 1);
 
 	{
@@ -4019,6 +4093,9 @@ void TextureStorage::update_decal_atlas() {
 			RD::TextureView rd_view;
 			rd_view.format_override = RD::DATA_FORMAT_R8G8B8A8_SRGB;
 			decal_atlas.texture_srgb = RD::get_singleton()->texture_create_shared(rd_view, decal_atlas.texture);
+			if (decal_atlas.texture_srgb.is_null()) {
+				decal_atlas.texture_srgb = decal_atlas.texture;
+			}
 		}
 	}
 
@@ -4038,6 +4115,9 @@ void TextureStorage::update_decal_atlas() {
 				for (const KeyValue<RID, DecalAtlas::Texture> &E : decal_atlas.textures) {
 					DecalAtlas::Texture *t = decal_atlas.textures.getptr(E.key);
 					Texture *src_tex = get_texture(E.key);
+					if (!t || !src_tex || src_tex->rd_texture.is_null() || t->uv_rect.size.x <= 0.0f || t->uv_rect.size.y <= 0.0f) {
+						continue;
+					}
 
 					copy_effects->copy_to_atlas_fb(src_tex->rd_texture, mm.fb, t->uv_rect, draw_list, false, t->panorama_to_dp_users > 0);
 				}
@@ -4052,6 +4132,10 @@ void TextureStorage::update_decal_atlas() {
 		} else {
 			RD::get_singleton()->texture_clear(mm.texture, clear_color, 0, 1, 0, 1);
 		}
+	}
+
+	if (RendererSceneRenderRD *scene_render = RendererSceneRenderRD::get_singleton()) {
+		scene_render->base_uniforms_changed();
 	}
 }
 
@@ -4115,6 +4199,15 @@ void TextureStorage::decal_instance_set_sorting_offset(RID p_decal_instance, flo
 /* DECAL DATA API */
 
 void TextureStorage::free_decal_data() {
+	if (decal_bridge_rd != nullptr) {
+		if (RenderingDevice *rd = RD::get_singleton()) {
+			decal_bridge_rd->release_decal_gpu_bridge(rd);
+		}
+		memdelete(decal_bridge_rd);
+		decal_bridge_rd = nullptr;
+	}
+	frame_particle_decals.clear();
+
 	if (decal_buffer.is_valid()) {
 		RD::get_singleton()->free_rid(decal_buffer);
 		decal_buffer = RID();
@@ -4139,8 +4232,29 @@ void TextureStorage::set_max_decals(const uint32_t p_max_decals) {
 	decal_buffer = RD::get_singleton()->storage_buffer_create(decal_buffer_size);
 }
 
-void TextureStorage::update_decal_buffer(const PagedArray<RID> &p_decals, const Transform3D &p_camera_xform) {
+void TextureStorage::update_decal_buffer(const PagedArray<RID> &p_decals, const Transform3D &p_camera_xform, RID p_source_viewport, RID p_source_scenario, bool p_is_reflection_probe) {
+	static_assert(sizeof(DecalData) == 240u, "DecalData must match 60-word GPU ABI");
+	static_assert(offsetof(DecalData, xform) == 0u, "DecalData xform offset");
+	static_assert(offsetof(DecalData, inv_extents) == 16u * 4u, "DecalData inv_extents offset");
+	static_assert(offsetof(DecalData, albedo_mix) == 19u * 4u, "DecalData albedo_mix offset");
+	static_assert(offsetof(DecalData, albedo_rect) == 20u * 4u, "DecalData albedo_rect offset");
+	static_assert(offsetof(DecalData, normal_rect) == 24u * 4u, "DecalData normal_rect offset");
+	static_assert(offsetof(DecalData, orm_rect) == 28u * 4u, "DecalData orm_rect offset");
+	static_assert(offsetof(DecalData, emission_rect) == 32u * 4u, "DecalData emission_rect offset");
+	static_assert(offsetof(DecalData, modulate) == 36u * 4u, "DecalData modulate offset");
+	static_assert(offsetof(DecalData, emission_energy) == 40u * 4u, "DecalData emission_energy offset");
+	static_assert(offsetof(DecalData, mask) == 41u * 4u, "DecalData mask offset");
+	static_assert(offsetof(DecalData, upper_fade) == 42u * 4u, "DecalData upper_fade offset");
+	static_assert(offsetof(DecalData, lower_fade) == 43u * 4u, "DecalData lower_fade offset");
+	static_assert(offsetof(DecalData, normal_xform) == 44u * 4u, "DecalData normal_xform offset");
+	static_assert(offsetof(DecalData, normal) == 56u * 4u, "DecalData normal offset");
+	static_assert(offsetof(DecalData, normal_fade) == 59u * 4u, "DecalData normal_fade offset");
+
 	ForwardIDStorage *forward_id_storage = ForwardIDStorage::get_singleton();
+	frame_particle_decals.clear();
+	if (decal_atlas.dirty) {
+		update_decal_atlas();
+	}
 
 	Transform3D uv_xform;
 	uv_xform.basis.scale(Vector3(2.0, 1.0, 2.0));
@@ -4214,6 +4328,9 @@ void TextureStorage::update_decal_buffer(const PagedArray<RID> &p_decals, const 
 		DecalData &dd = decals[i];
 
 		Vector3 decal_extents = decal->size / 2;
+		dd.inv_extents[0] = 1.0f / MAX(float(decal_extents.x), 1e-4f);
+		dd.inv_extents[1] = 1.0f / MAX(float(decal_extents.y), 1e-4f);
+		dd.inv_extents[2] = 1.0f / MAX(float(decal_extents.z), 1e-4f);
 
 		Transform3D scale_xform;
 		scale_xform.basis.scale(decal_extents);
@@ -4314,6 +4431,85 @@ void TextureStorage::update_decal_buffer(const PagedArray<RID> &p_decals, const 
 	if (decal_count > 0) {
 		RD::get_singleton()->buffer_update(decal_buffer, 0, sizeof(DecalData) * decal_count, decals);
 	}
+
+	// Zero-CPU-readback GPU consumption of sealed PARTICLE_DECAL_128 (role 7 + role 10) slots:
+	if (decal_bridge_rd && decal_buffer.is_valid()) {
+		const bool mobile_path = !decal_bridge_rd->is_cluster_context_active();
+		const uint32_t dispatch_max_decals = mobile_path ? MIN(max_decals, 255u) : max_decals;
+		const uint32_t mobile_max_per_mesh = mobile_path ? 8u : 0u;
+		if (decal_count < dispatch_max_decals) {
+			auto atlas_lookup = [](void *p_ctx, RID p_tex) -> Rect2 {
+				return static_cast<TextureStorage *>(p_ctx)->decal_atlas_get_texture_rect(p_tex);
+			};
+			LocalVector<ParticlesDecalBridgeRD::ReservedGpuDecalBounds> gpu_bounds;
+			const uint32_t gpu_reserved = decal_bridge_rd->dispatch_registered_external_decals_gpu(
+					RD::get_singleton(),
+					p_source_viewport,
+					p_source_scenario,
+					p_is_reflection_probe,
+					p_camera_xform,
+					decal_buffer,
+					decal_count,
+					dispatch_max_decals,
+					atlas_lookup,
+					this,
+					gpu_bounds,
+					mobile_max_per_mesh);
+			if (gpu_reserved > 0u) {
+				decal_count += gpu_reserved;
+				for (uint32_t bi = 0; bi < gpu_bounds.size(); ++bi) {
+					const ParticlesDecalBridgeRD::ReservedGpuDecalBounds &gb = gpu_bounds[bi];
+					if (gb.count > 0u) {
+						frame_particle_decals.push_back({ gb.world_bounds, gb.first_buffer_index, gb.count });
+					}
+				}
+			}
+		}
+	}
+}
+
+uint32_t TextureStorage::count_intersecting_particle_decals(const AABB &p_world_aabb, uint32_t *r_out_indices, uint32_t p_max_indices) const {
+	if (frame_particle_decals.is_empty() || p_max_indices == 0) {
+		return 0;
+	}
+	uint64_t seen_bits[4] = {};
+	auto mark_seen = [&seen_bits](uint32_t p_idx) -> bool {
+		const uint64_t bit = uint64_t(1) << (p_idx & 63u);
+		uint64_t &word = seen_bits[p_idx >> 6u];
+		if ((word & bit) != 0u) {
+			return false;
+		}
+		word |= bit;
+		return true;
+	};
+	uint32_t matched = 0;
+	for (uint32_t i = 0; i < frame_particle_decals.size() && matched < p_max_indices; ++i) {
+		const ParticleDecalEntry &entry = frame_particle_decals[i];
+		if (entry.buffer_index >= 255u || entry.count == 0u) {
+			continue; // Mobile push-constant decals packs 8-bit indices with 0xFF sentinel.
+		}
+		if (entry.world_bounds.intersects(p_world_aabb)) {
+			const uint32_t avail = MIN(entry.count, 255u - entry.buffer_index);
+			for (uint32_t k = 0; k < avail && matched < p_max_indices; ++k) {
+				const uint32_t buf_idx = entry.buffer_index + k;
+				if (!mark_seen(buf_idx)) {
+					continue;
+				}
+				if (r_out_indices != nullptr) {
+					r_out_indices[matched] = buf_idx;
+				}
+				matched++;
+			}
+		}
+	}
+	return matched;
+}
+
+ParticlesDecalBridgeRD *TextureStorage::get_decal_bridge_rd() {
+	if (decal_bridge_rd == nullptr) {
+		decal_bridge_rd = memnew(ParticlesDecalBridgeRD);
+	}
+	return decal_bridge_rd;
 }
 
 /* RENDER TARGET API */
@@ -5597,7 +5793,13 @@ RD::DataFormat TextureStorage::render_target_get_color_format(bool p_use_hdr, bo
 
 uint32_t TextureStorage::render_target_get_color_usage_bits(bool p_msaa) {
 	if (p_msaa) {
-		return RD::TEXTURE_USAGE_COLOR_ATTACHMENT_BIT;
+		uint32_t usage_bits = RD::TEXTURE_USAGE_COLOR_ATTACHMENT_BIT;
+#if defined(ANDROID_ENABLED)
+		// On Vulkan TBDR mobile GPUs, LAZILY_ALLOCATED + TRANSIENT avoids physical RAM
+		// for single-pass 2D MSAA while transparently backing pages if stored across passes.
+		usage_bits |= RD::TEXTURE_USAGE_TRANSIENT_BIT;
+#endif
+		return usage_bits;
 	} else {
 		// Clustered FSR and native spatial scaling can write directly to the output.
 		uint32_t usage = RD::TEXTURE_USAGE_SAMPLING_BIT | RD::TEXTURE_USAGE_COLOR_ATTACHMENT_BIT | RD::TEXTURE_USAGE_CAN_COPY_FROM_BIT;

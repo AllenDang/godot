@@ -38,6 +38,11 @@
 #include "core/object/callable_mp.h"
 #include "servers/physics_3d/physics_server_3d_wrap_mt.h"
 
+#ifdef TESTS_ENABLED
+#include "tests/internal/test_job_system_retirement.h" // IWYU pragma: keep
+#include "tests/internal/test_temp_allocator.h" // IWYU pragma: keep
+#endif
+
 PhysicsServer3D *create_jolt_physics_server() {
 #ifdef THREADS_ENABLED
 	bool run_on_separate_thread = GLOBAL_GET("physics/3d/run_on_separate_thread");

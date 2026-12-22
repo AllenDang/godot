@@ -430,7 +430,16 @@ RendererCompositorRD::RendererCompositorRD() {
 		// Attempt to create a folder for the shader cache that the user can write to. Shaders will only be attempted to be saved if this path exists.
 		String shader_cache_user_dir = Engine::get_singleton()->get_shader_cache_path();
 		if (shader_cache_user_dir.is_empty()) {
-			shader_cache_user_dir = "user://";
+			String env_shader_cache_dir = OS::get_singleton()->get_environment("ANGE_SHADER_CACHE_DIR");
+			if (!env_shader_cache_dir.is_empty()) {
+				Ref<DirAccess> env_da = DirAccess::create_for_path(env_shader_cache_dir);
+				if (env_da.is_valid()) {
+					env_da->make_dir_recursive(env_shader_cache_dir);
+				}
+				shader_cache_user_dir = env_shader_cache_dir;
+			} else {
+				shader_cache_user_dir = "user://";
+			}
 		}
 
 		Ref<DirAccess> user_da = DirAccess::open(shader_cache_user_dir);
@@ -451,7 +460,10 @@ RendererCompositorRD::RendererCompositorRD() {
 		}
 
 		// Check if a directory exists for the shader cache to pull shaders from as read-only. This is used on exported projects with baked shaders.
-		String shader_cache_res_dir = "res://.godot/shader_cache";
+		String shader_cache_res_dir = OS::get_singleton()->get_environment("ANGE_AOT_SHADER_CACHE_RES_DIR");
+		if (shader_cache_res_dir.is_empty()) {
+			shader_cache_res_dir = "res://.godot/shader_cache";
+		}
 		Ref<DirAccess> res_da = DirAccess::open(shader_cache_res_dir);
 		if (res_da.is_valid()) {
 			ShaderRD::set_shader_cache_res_dir(shader_cache_res_dir);

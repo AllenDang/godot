@@ -42,9 +42,21 @@
 
 class RenderDataRD;
 
+#ifdef TESTS_ENABLED
+namespace RendererSceneRenderImplementation {
+class TestMobileNativePassSelection;
+} // namespace RendererSceneRenderImplementation
+#endif
+
 namespace RendererRD {
 
 class LightStorage : public RendererLightStorage {
+#ifdef TESTS_ENABLED
+	friend class ::RendererSceneRenderImplementation::TestMobileNativePassSelection;
+	struct NativeHoldTestTag {};
+	explicit LightStorage(NativeHoldTestTag);
+	bool native_hold_test_minimal = false;
+#endif
 public:
 	enum ShadowAtlastQuadrant : uint32_t {
 		QUADRANT_SHIFT = 27,
@@ -193,6 +205,22 @@ private:
 	RID omni_light_buffer;
 	RID spot_light_buffer;
 	RID area_light_buffer;
+
+	struct ParticleOmniLightEntry {
+		Vector3 world_position;
+		float radius = 0.0f;
+		uint32_t buffer_index = 0;
+		float sort_weight = 1.0f;
+		bool is_gpu_topk = false;
+		uint32_t count = 1;
+	};
+	static uint32_t _select_top_k_intersecting_particle_lights(
+			const LocalVector<ParticleOmniLightEntry> &p_lights,
+			const AABB &p_world_aabb,
+			uint32_t *r_out_indices,
+			uint32_t p_max_indices);
+	LocalVector<ParticleOmniLightEntry> frame_particle_omni_lights;
+	LocalVector<ParticleOmniLightEntry> frame_particle_spot_lights;
 
 	ForwardIDType _light_type_to_forward_id_type(RSE::LightType p_type);
 
@@ -889,6 +917,7 @@ public:
 		return sun.shadow_opacity > 0.0f ? MIN(sun.shadow_split_offsets[0], sun.shadow_split_offsets[3]) : 0.0f;
 	}
 	RID get_directional_light_buffer() { return directional_light_buffer; }
+	uint32_t get_directional_light_buffer_size() const { return max_directional_lights * sizeof(DirectionalLightData); }
 	uint32_t get_max_directional_lights() { return max_directional_lights; }
 	uint32_t get_directional_light_blend_splits(uint32_t p_directional_light_count) const {
 		uint32_t blend_splits = 0;
@@ -1311,6 +1340,13 @@ public:
 
 	bool get_shadow_cubemaps_used() const;
 	bool get_shadow_dual_paraboloid_used() const;
+
+	/* PARTICLE OMNI & SPOT LIGHTS */
+
+	uint32_t get_frame_particle_omni_light_count() const { return frame_particle_omni_lights.size(); }
+	uint32_t count_intersecting_particle_omni_lights(const AABB &p_world_aabb, uint32_t *r_out_indices = nullptr, uint32_t p_max_indices = 8) const;
+	uint32_t get_frame_particle_spot_light_count() const { return frame_particle_spot_lights.size(); }
+	uint32_t count_intersecting_particle_spot_lights(const AABB &p_world_aabb, uint32_t *r_out_indices = nullptr, uint32_t p_max_indices = 8) const;
 };
 
 } // namespace RendererRD

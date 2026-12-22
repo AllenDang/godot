@@ -46,6 +46,7 @@ public:
 	uint64_t cut_revision = 0;
 	bool dual_source_fog = false;
 	static RID cloud_plate_resources(RID p_env, float *r_control = nullptr, float *r_origin = nullptr);
+	static Error build_native_material_fixed_scene_data(Vector<uint8_t> &r_bytes, uint32_t p_width = 32, uint32_t p_height = 32);
 	bool calculate_motion_vectors = false;
 
 	Transform3D cam_transform;
@@ -103,7 +104,7 @@ public:
 	virtual Projection get_view_projection(uint32_t p_view) const override;
 
 	RID create_uniform_buffer();
-	void update_ubo(RID p_uniform_buffer, RSE::ViewportDebugDraw p_debug_mode, RID p_env, RID p_reflection_probe_instance, RID p_camera_attributes, bool p_pancake_shadows, const Size2i &p_screen_size, const Size2 &p_viewport_size, const Color &p_default_bg_color, float p_luminance_multiplier, bool p_opaque_render_buffers, bool p_apply_alpha_multiplier, RenderSceneBuffersRD *p_flora_view = nullptr, RID p_radiance = RID());
+	void update_ubo(RID p_uniform_buffer, RSE::ViewportDebugDraw p_debug_mode, RID p_env, RID p_reflection_probe_instance, RID p_camera_attributes, bool p_pancake_shadows, const Size2i &p_screen_size, const Size2 &p_viewport_size, const Color &p_default_bg_color, float p_luminance_multiplier, bool p_opaque_render_buffers, bool p_apply_alpha_multiplier, RenderSceneBuffersRD *p_flora_view = nullptr, RID p_radiance = RID(), Error *p_error = nullptr);
 	virtual RID get_uniform_buffer() const override;
 
 	static uint32_t get_uniform_buffer_size_bytes() { return sizeof(UBODATA); }

@@ -174,7 +174,55 @@ Array PrimitiveMesh::surface_get_arrays(int p_surface) const {
 		_update();
 	}
 
-	return RenderingServer::get_singleton()->mesh_surface_get_arrays(mesh, 0);
+	// Build primitive arrays directly on CPU instead of issuing 3 synchronous
+	// RenderingDevice::buffer_get_data() GPU readbacks per PrimitiveMesh.
+	Array arr;
+	if (GDVIRTUAL_CALL(_create_mesh_array, arr)) {
+		if (arr.size() != RSE::ARRAY_MAX) {
+			return RenderingServer::get_singleton()->mesh_surface_get_arrays(mesh, 0);
+		}
+	} else {
+		arr.resize(RSE::ARRAY_MAX);
+		_create_mesh_array(arr);
+	}
+	Vector<Vector3> points = arr[RSE::ARRAY_VERTEX];
+	if (points.is_empty()) {
+		return RenderingServer::get_singleton()->mesh_surface_get_arrays(mesh, 0);
+	}
+	if (flip_faces) {
+		Vector<Vector3> normals = arr[RSE::ARRAY_NORMAL];
+		Vector<int> indices = arr[RSE::ARRAY_INDEX];
+		if (normals.size() && indices.size()) {
+			{
+				Vector3 *w = normals.ptrw();
+				for (int i = 0; i < normals.size(); i++) {
+					w[i] = -w[i];
+				}
+			}
+			{
+				int *w = indices.ptrw();
+				for (int i = 0; i < indices.size(); i += 3) {
+					SWAP(w[i + 0], w[i + 1]);
+				}
+			}
+			arr[RSE::ARRAY_NORMAL] = normals;
+			arr[RSE::ARRAY_INDEX] = indices;
+		}
+	}
+	if (add_uv2) {
+		Vector<Vector2> uv = arr[RSE::ARRAY_TEX_UV];
+		Vector<Vector2> uv2 = arr[RSE::ARRAY_TEX_UV2];
+		if (uv.size() > 0 && uv2.is_empty()) {
+			Vector2 uv2_scale = get_uv2_scale();
+			uv2.resize(uv.size());
+			Vector2 *uv2w = uv2.ptrw();
+			for (int i = 0; i < uv.size(); i++) {
+				uv2w[i] = uv[i] * uv2_scale;
+			}
+			arr[RSE::ARRAY_TEX_UV2] = uv2;
+		}
+	}
+	return arr;
 }
 
 Dictionary PrimitiveMesh::surface_get_lods(int p_surface) const {

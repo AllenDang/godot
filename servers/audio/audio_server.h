@@ -425,6 +425,7 @@ public:
 
 	int get_bus_effect_count(int p_bus);
 	Ref<AudioEffect> get_bus_effect(int p_bus, int p_effect);
+	ObjectID get_bus_effect_instance_id(int p_bus, int p_effect);
 	Ref<AudioEffectInstance> get_bus_effect_instance(int p_bus, int p_effect, int p_channel = 0);
 
 	void swap_bus_effects(int p_bus, int p_effect, int p_by_effect);
@@ -467,6 +468,7 @@ public:
 	virtual void init();
 	virtual void finish();
 	virtual void update();
+	void flush_stopped_playbacks_for_exit();
 	virtual void load_default_bus_layout();
 
 	/* MISC config */

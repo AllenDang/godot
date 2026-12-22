@@ -35,6 +35,8 @@
 #include "core/os/os.h"
 #include "servers/rendering/renderer_rd/environment/physical_sky_view.h"
 #include "servers/rendering/renderer_rd/renderer_scene_render_rd.h"
+#include "servers/rendering/renderer_rd/storage_rd/particles_mesh_light_sort_rd.h"
+#include "servers/rendering/renderer_rd/storage_rd/particles_storage.h"
 #include "servers/rendering/renderer_rd/storage_rd/texture_storage.h"
 #include "servers/rendering/rendering_server_globals.h"
 
@@ -46,12 +48,30 @@ LightStorage *LightStorage::get_singleton() {
 	return singleton;
 }
 
+#ifdef TESTS_ENABLED
+LightStorage::LightStorage(NativeHoldTestTag) {
+	singleton = this;
+	native_hold_test_minimal = true;
+}
+#endif
+
 LightStorage::LightStorage() {
 	singleton = this;
 
 	TextureStorage *texture_storage = TextureStorage::get_singleton();
 
 	directional_shadow.size = GLOBAL_GET("rendering/lights_and_shadows/directional_shadow/size");
+	String rendering_method;
+	if (OS::get_singleton() != nullptr) {
+		rendering_method = OS::get_singleton()->get_current_rendering_method();
+	}
+	if (rendering_method.is_empty() && ProjectSettings::get_singleton() != nullptr &&
+			ProjectSettings::get_singleton()->has_setting("rendering/renderer/rendering_method")) {
+		rendering_method = String(GLOBAL_GET("rendering/renderer/rendering_method"));
+	}
+	if (rendering_method == "mobile" && directional_shadow.size > 2048) {
+		directional_shadow.size = 2048;
+	}
 	directional_shadow.use_16_bits = GLOBAL_GET("rendering/lights_and_shadows/directional_shadow/16_bits");
 
 	using_lightmap_array = true; // high end
@@ -79,6 +99,14 @@ LightStorage::LightStorage() {
 }
 
 LightStorage::~LightStorage() {
+#ifdef TESTS_ENABLED
+	if (native_hold_test_minimal) {
+		if (singleton == this) {
+			singleton = nullptr;
+		}
+		return;
+	}
+#endif
 	free_reflection_data();
 	free_light_data();
 
@@ -1369,13 +1397,159 @@ void LightStorage::update_light_buffers(RenderDataRD *p_render_data, const Paged
 		r_positional_light_count++;
 	}
 
-	//update without barriers
+	static_assert(sizeof(LightData) == 224u, "LightData must match 56-word GPU ABI");
+	static_assert(offsetof(LightData, direction) == 4u * 4u, "LightData direction offset");
+	static_assert(offsetof(LightData, inv_spot_attenuation) == 15u * 4u, "LightData inv_spot_attenuation offset");
+	static_assert(offsetof(LightData, cos_spot_angle) == 19u * 4u, "LightData cos_spot_angle offset");
+	static_assert(offsetof(LightData, specular_amount) == 20u * 4u, "LightData specular_amount offset");
+	static_assert(offsetof(LightData, mask) == 49u * 4u, "LightData mask offset");
+	static_assert(offsetof(LightData, volumetric_fog_energy) == 50u * 4u, "LightData volumetric_fog_energy offset");
+
+	frame_particle_omni_lights.clear();
+	frame_particle_spot_lights.clear();
+	ParticlesMeshLightSortRD *particle_light_sort = nullptr;
+	float particle_exposure_norm = 1.0f;
+	if (p_render_data->camera_attributes.is_valid()) {
+		particle_exposure_norm = RSG::camera_attributes->camera_attributes_get_exposure_normalization_factor(p_render_data->camera_attributes);
+	}
+	if (ParticlesStorage *particles_storage = ParticlesStorage::get_singleton()) {
+		particle_light_sort = particles_storage->get_mesh_light_sort_rd();
+		LocalVector<ParticleLightRecord64> particle_lights;
+		if (particle_light_sort) {
+			particle_light_sort->get_active_particle_lights(particle_lights);
+		}
+		if (!particle_lights.is_empty() && (omni_lights != nullptr || spot_lights != nullptr)) {
+			for (uint32_t pi = 0; pi < particle_lights.size(); pi++) {
+				const ParticleLightRecord64 &prec = particle_lights[pi];
+				if (!ParticleLightRecord64::is_valid_record(prec)) {
+					continue;
+				}
+				const bool is_spot = prec.is_spot();
+				if (is_spot) {
+					if (spot_lights == nullptr || spot_light_count >= max_lights) {
+						continue;
+					}
+				} else {
+					if (omni_lights == nullptr || omni_light_count >= max_lights) {
+						continue;
+					}
+				}
+				const float diff_scale = Math::is_finite(prec.diffuse_scale) ? MAX(0.0f, prec.diffuse_scale) : 1.0f;
+				const float spec_scale = Math::is_finite(prec.specular_scale) ? MAX(0.0f, prec.specular_scale) : 1.0f;
+				const float vol_fog = Math::is_finite(prec.volumetric_scattering) ? MAX(0.0f, prec.volumetric_scattering) : 1.0f;
+				const Vector3 world_pos(prec.position_world[0], prec.position_world[1], prec.position_world[2]);
+				const Vector3 view_pos = inverse_transform.xform(world_pos);
+				const float radius = MAX(0.001f, prec.radius);
+				const uint32_t buf_idx = is_spot ? spot_light_count++ : omni_light_count++;
+				LightData &ld = is_spot ? spot_lights[buf_idx] : omni_lights[buf_idx];
+				ld = {};
+				ld.position[0] = view_pos.x;
+				ld.position[1] = view_pos.y;
+				ld.position[2] = view_pos.z;
+				ld.inv_radius = 1.0f / radius;
+				ld.attenuation = prec.attenuation_exp >= 0.0f ? prec.attenuation_exp : 1.0f;
+				ld.color[0] = prec.color_hdr[0] * diff_scale * particle_exposure_norm;
+				ld.color[1] = prec.color_hdr[1] * diff_scale * particle_exposure_norm;
+				ld.color[2] = prec.color_hdr[2] * diff_scale * particle_exposure_norm;
+				ld.specular_amount = spec_scale;
+				ld.volumetric_fog_energy = vol_fog;
+				ld.mask = 0xFFFFFFFFu;
+				ld.shadow_opacity = 0.0f;
+
+				const float luma = ld.color[0] * 0.2126f + ld.color[1] * 0.7152f + ld.color[2] * 0.0722f;
+				const float sort_weight = MAX(0.01f, luma * radius * radius);
+				if (is_spot) {
+					const Vector3 world_dir = ParticleLightRecord64::decode_oct32(prec.get_spot_dir_oct32());
+					Vector3 view_dir = inverse_transform.basis.xform(world_dir);
+					const float vlen_sq = view_dir.length_squared();
+					view_dir = (vlen_sq > 1e-12f) ? (view_dir / Math::sqrt(vlen_sq)) : Vector3(0.0f, 0.0f, -1.0f);
+					ld.direction[0] = view_dir.x;
+					ld.direction[1] = view_dir.y;
+					ld.direction[2] = view_dir.z;
+					ParticleLightRecord64::decode_spot_params(
+							prec.get_outer_cone_q16(),
+							prec.get_inner_cone_q16(),
+							ld.cos_spot_angle,
+							ld.inv_spot_attenuation);
+
+					frame_particle_spot_lights.push_back({ world_pos, radius, buf_idx, sort_weight, false });
+					const Vector3 up = (Math::abs(world_dir.y) < 0.99f) ? Vector3(0.0f, 1.0f, 0.0f) : Vector3(1.0f, 0.0f, 0.0f);
+					const Basis spot_basis = Basis::looking_at(world_dir, up);
+					const float outer_deg = Math::rad_to_deg(ParticleLightRecord64::decode_cone_angle_rad(prec.get_outer_cone_q16()));
+					RendererSceneRenderRD::get_singleton()->setup_added_light(RSE::LIGHT_SPOT, Transform3D(spot_basis, world_pos), radius, outer_deg, Vector2());
+				} else {
+					frame_particle_omni_lights.push_back({ world_pos, radius, buf_idx, sort_weight, false });
+					RendererSceneRenderRD::get_singleton()->setup_added_light(RSE::LIGHT_OMNI, Transform3D(Basis(), world_pos), radius, 0.0f, Vector2());
+				}
+				r_positional_light_count++;
+			}
+		}
+	}
+
+	// Upload CPU omni & spot light entries before GPU particle light bridge appends after them.
 	if (omni_light_count) {
 		RD::get_singleton()->buffer_update(omni_light_buffer, 0, sizeof(LightData) * omni_light_count, omni_lights);
 	}
-
 	if (spot_light_count) {
 		RD::get_singleton()->buffer_update(spot_light_buffer, 0, sizeof(LightData) * spot_light_count, spot_lights);
+	}
+
+	// Zero-CPU-readback GPU consumption of sealed PARTICLE_LIGHT_64 (role 7 + role 8) slots (Omni + Spot):
+	if (particle_light_sort) {
+		const bool mobile_path = !particle_light_sort->is_cluster_context_active();
+		const uint32_t dispatch_max_lights = mobile_path ? MIN(max_lights, 255u) : max_lights;
+		const uint32_t mobile_max_per_mesh = mobile_path ? 8u : 0u;
+		if ((omni_light_buffer.is_valid() && omni_light_count < dispatch_max_lights) ||
+				(spot_light_buffer.is_valid() && spot_light_count < dispatch_max_lights)) {
+			const RendererViewport::Viewport *src_vp = (RSG::viewport && p_render_data->source_viewport.is_valid()) ? RSG::viewport->viewport_owner.get_or_null(p_render_data->source_viewport) : nullptr;
+			const RID src_scenario = src_vp ? src_vp->scenario : RID();
+			LocalVector<ParticlesMeshLightSortRD::ReservedGpuLightBounds> gpu_omni_bounds;
+			LocalVector<ParticlesMeshLightSortRD::ReservedGpuLightBounds> gpu_spot_bounds;
+			const ParticlesMeshLightSortRD::GpuLightDispatchResult gpu_res = particle_light_sort->dispatch_registered_external_lights_gpu(
+					RD::get_singleton(),
+					p_render_data->source_viewport,
+					src_scenario,
+					p_render_data->reflection_probe.is_valid(),
+					inverse_transform,
+					particle_exposure_norm,
+					omni_light_buffer,
+					omni_light_count,
+					dispatch_max_lights,
+					spot_light_buffer,
+					spot_light_count,
+					dispatch_max_lights,
+					gpu_omni_bounds,
+					gpu_spot_bounds,
+					mobile_max_per_mesh);
+			if (gpu_res.reserved_omni > 0u) {
+				omni_light_count += gpu_res.reserved_omni;
+				r_positional_light_count += gpu_res.reserved_omni;
+				for (uint32_t bi = 0; bi < gpu_omni_bounds.size(); ++bi) {
+					const ParticlesMeshLightSortRD::ReservedGpuLightBounds &gb = gpu_omni_bounds[bi];
+					if (gb.count == 0u) {
+						continue;
+					}
+					const Vector3 center = gb.world_bounds.get_center();
+					const float bound_radius = MAX(0.001f, gb.world_bounds.size.length() * 0.5f);
+					const float base_weight = gb.is_gpu_topk ? 10000.0f : MAX(0.01f, bound_radius * bound_radius);
+					frame_particle_omni_lights.push_back({ center, bound_radius, gb.first_buffer_index, base_weight, gb.is_gpu_topk, gb.count });
+				}
+			}
+			if (gpu_res.reserved_spot > 0u) {
+				spot_light_count += gpu_res.reserved_spot;
+				r_positional_light_count += gpu_res.reserved_spot;
+				for (uint32_t bi = 0; bi < gpu_spot_bounds.size(); ++bi) {
+					const ParticlesMeshLightSortRD::ReservedGpuLightBounds &gb = gpu_spot_bounds[bi];
+					if (gb.count == 0u) {
+						continue;
+					}
+					const Vector3 center = gb.world_bounds.get_center();
+					const float bound_radius = MAX(0.001f, gb.world_bounds.size.length() * 0.5f);
+					const float base_weight = gb.is_gpu_topk ? 10000.0f : MAX(0.01f, bound_radius * bound_radius);
+					frame_particle_spot_lights.push_back({ center, bound_radius, gb.first_buffer_index, base_weight, gb.is_gpu_topk, gb.count });
+				}
+			}
+		}
 	}
 
 	if (area_light_count) {
@@ -1385,6 +1559,104 @@ void LightStorage::update_light_buffers(RenderDataRD *p_render_data, const Paged
 	if (r_directional_light_count) {
 		RD::get_singleton()->buffer_update(directional_light_buffer, 0, sizeof(DirectionalLightData) * r_directional_light_count, directional_lights);
 	}
+}
+
+uint32_t LightStorage::_select_top_k_intersecting_particle_lights(
+		const LocalVector<ParticleOmniLightEntry> &p_lights,
+		const AABB &p_world_aabb,
+		uint32_t *r_out_indices,
+		uint32_t p_max_indices) {
+	if (p_lights.is_empty() || p_max_indices == 0) {
+		return 0;
+	}
+	const Vector3 aabb_min = p_world_aabb.position;
+	const Vector3 aabb_max = p_world_aabb.position + p_world_aabb.size;
+	uint64_t seen_bits[4] = {};
+	auto mark_seen = [&seen_bits](uint32_t p_idx) -> bool {
+		const uint64_t bit = uint64_t(1) << (p_idx & 63u);
+		uint64_t &word = seen_bits[p_idx >> 6u];
+		if ((word & bit) != 0u) {
+			return false;
+		}
+		word |= bit;
+		return true;
+	};
+	if (r_out_indices == nullptr) {
+		uint32_t matched = 0;
+		for (uint32_t i = 0; i < p_lights.size() && matched < p_max_indices; i++) {
+			const LightStorage::ParticleOmniLightEntry &entry = p_lights[i];
+			if (entry.buffer_index >= 255u || entry.count == 0u) {
+				continue;
+			}
+			const Vector3 closest = entry.world_position.clamp(aabb_min, aabb_max);
+			if (entry.world_position.distance_squared_to(closest) <= entry.radius * entry.radius) {
+				const uint32_t avail = MIN(entry.count, 255u - entry.buffer_index);
+				for (uint32_t k = 0; k < avail && matched < p_max_indices; ++k) {
+					if (mark_seen(entry.buffer_index + k)) {
+						matched++;
+					}
+				}
+			}
+		}
+		return matched;
+	}
+	constexpr uint32_t kStackCap = 16u;
+	const uint32_t cap = MIN(p_max_indices, kStackCap);
+	uint32_t best_idx[kStackCap];
+	float best_score[kStackCap];
+	uint32_t count = 0;
+	const Vector3 aabb_center = p_world_aabb.get_center();
+	for (uint32_t i = 0; i < p_lights.size(); i++) {
+		const LightStorage::ParticleOmniLightEntry &entry = p_lights[i];
+		if (entry.buffer_index >= 255u || entry.count == 0u) {
+			continue; // Mobile push-constant packs 8-bit indices with 0xFF sentinel.
+		}
+		const Vector3 closest = entry.world_position.clamp(aabb_min, aabb_max);
+		const float dist_sq = entry.world_position.distance_squared_to(closest);
+		if (dist_sq > entry.radius * entry.radius) {
+			continue;
+		}
+		const float center_dist_sq = MAX(0.25f, entry.world_position.distance_squared_to(aabb_center));
+		const uint32_t avail = MIN(entry.count, 255u - entry.buffer_index);
+		const uint32_t scan_limit = entry.is_gpu_topk ? avail : MIN(avail, cap);
+		for (uint32_t k = 0; k < scan_limit; ++k) {
+			const uint32_t buf_idx = entry.buffer_index + k;
+			const float score = entry.is_gpu_topk
+					? (entry.sort_weight / float(k + 1u))
+					: (entry.sort_weight / center_dist_sq);
+			if (count == cap && !(score > best_score[cap - 1u])) {
+				break;
+			}
+			if (!mark_seen(buf_idx)) {
+				continue;
+			}
+			uint32_t pos = count;
+			if (pos == cap) {
+				pos = cap - 1u;
+			} else {
+				++count;
+			}
+			while (pos > 0 && score > best_score[pos - 1u]) {
+				best_score[pos] = best_score[pos - 1u];
+				best_idx[pos] = best_idx[pos - 1u];
+				--pos;
+			}
+			best_score[pos] = score;
+			best_idx[pos] = buf_idx;
+		}
+	}
+	for (uint32_t i = 0; i < count; ++i) {
+		r_out_indices[i] = best_idx[i];
+	}
+	return count;
+}
+
+uint32_t LightStorage::count_intersecting_particle_omni_lights(const AABB &p_world_aabb, uint32_t *r_out_indices, uint32_t p_max_indices) const {
+	return _select_top_k_intersecting_particle_lights(frame_particle_omni_lights, p_world_aabb, r_out_indices, p_max_indices);
+}
+
+uint32_t LightStorage::count_intersecting_particle_spot_lights(const AABB &p_world_aabb, uint32_t *r_out_indices, uint32_t p_max_indices) const {
+	return _select_top_k_intersecting_particle_lights(frame_particle_spot_lights, p_world_aabb, r_out_indices, p_max_indices);
 }
 
 /* REFLECTION PROBE */
@@ -1914,6 +2186,7 @@ bool LightStorage::reflection_probe_instance_begin_render(RID p_instance, RID p_
 			tf.width = atlas->size;
 			tf.height = atlas->size;
 			tf.usage_bits = get_reflection_probe_depth_usage_bits();
+			tf.is_discardable = true;
 			atlas->depth_buffer = RD::get_singleton()->texture_create(tf, RD::TextureView());
 		}
 		atlas->reflections.resize(atlas->count);
@@ -2202,7 +2475,14 @@ RD::DataFormat LightStorage::get_reflection_probe_depth_format() {
 }
 
 uint32_t LightStorage::get_reflection_probe_depth_usage_bits() {
-	return RD::TEXTURE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT | RD::TEXTURE_USAGE_SAMPLING_BIT;
+	uint32_t usage_bits = RD::TEXTURE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT;
+#if defined(ANDROID_ENABLED)
+	RendererSceneRenderRD *scene_render = RendererSceneRenderRD::get_singleton();
+	if (scene_render != nullptr && !scene_render->_render_buffers_can_be_storage()) {
+		usage_bits |= RD::TEXTURE_USAGE_TRANSIENT_BIT;
+	}
+#endif
+	return usage_bits;
 }
 
 /* LIGHTMAP API */

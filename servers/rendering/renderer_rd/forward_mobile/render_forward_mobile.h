@@ -30,27 +30,40 @@
 
 #pragma once
 
+#include "core/templates/hash_set.h"
 #include "core/templates/paged_allocator.h"
 #include "servers/rendering/multi_uma_buffer.h"
 #include "servers/rendering/renderer_rd/ange_unified/kulla_conty_lut.h"
 #include "servers/rendering/renderer_rd/environment/aerial_perspective.h"
 #include "servers/rendering/renderer_rd/forward_mobile/scene_shader_forward_mobile.h"
+#include "servers/rendering/renderer_rd/height_capture_checked_sink.h"
+#include "servers/rendering/renderer_rd/native_material_recipe_roster.h"
 #include "servers/rendering/renderer_rd/renderer_scene_render_rd.h"
+#include "servers/rendering/renderer_rd/storage_rd/external_output_packet.h"
 
 #define RB_SCOPE_MOBILE SNAME("mobile")
 
 #include "servers/rendering/renderer_rd/environment/mobile_fog.h"
 
+namespace RendererRD {
+class ParticlesMeshLightSortRD;
+class ParticlesCollisionSceneRD;
+} // namespace RendererRD
+
 namespace RendererSceneRenderImplementation {
 
 class RenderForwardMobile : public RendererSceneRenderRD {
 	friend SceneShaderForwardMobile;
+#ifdef TESTS_ENABLED
+	friend class TestMobileNativePassSelection;
+#endif
 
 protected:
 	struct GeometryInstanceSurfaceDataCache;
 
 private:
 	static RenderForwardMobile *singleton;
+	const RenderDataRD *active_render_data = nullptr;
 	RendererRD::AerialPerspective aerial_perspective;
 	RendererRD::MobileFog mobile_fog;
 
@@ -99,6 +112,7 @@ private:
 		virtual void configure(RenderSceneBuffersRD *p_render_buffers) override;
 
 		RID get_motion_vectors_fb();
+		RID ensure_half_res_alpha_fb(RID &r_color_texture, RID &r_depth_texture, RID &r_depth_fb, Size2i &r_half_size);
 
 	private:
 		RenderSceneBuffersRD *render_buffers = nullptr;
@@ -127,6 +141,22 @@ private:
 		PASS_MODE_MOTION_VECTORS,
 	};
 
+	// Fixed native pass inputs selected before draw_list_begin. Surface
+	// lightmap selection remains dynamic; this grants no external draw authority.
+	struct NativePassSelection {
+		PassMode pass_mode = PASS_MODE_COLOR;
+		SceneShaderForwardMobile::ShaderVersion version = SceneShaderForwardMobile::SHADER_VERSION_MAX;
+		SceneShaderForwardMobile::ShaderVersion lightmap_version = SceneShaderForwardMobile::SHADER_VERSION_MAX;
+		RD::FramebufferFormatID framebuffer_format = 0;
+		uint32_t subpass = 0;
+
+		SceneShaderForwardMobile::ShaderVersion version_for_surface(bool p_uses_lightmap) const {
+			return p_uses_lightmap ? lightmap_version : version;
+		}
+	};
+
+	static bool _select_native_pass(PassMode p_pass_mode, uint32_t p_view_count, bool p_defer_opaque_fog, RD::FramebufferFormatID p_framebuffer_format, uint32_t p_subpass, NativePassSelection &r_selection, bool p_write_reactive = false, bool p_separate_translucency = false);
+
 	struct RenderElementInfo;
 
 	struct RenderListParameters {
@@ -143,14 +173,16 @@ private:
 		SceneShaderForwardMobile::ShaderSpecialization base_specialization;
 		float lod_distance_multiplier = 0.0;
 		float screen_mesh_lod_threshold = 0.0;
-		RD::FramebufferFormatID framebuffer_format = 0;
 		uint32_t element_offset = 0;
 		uint32_t subpass = 0;
 		bool use_material_feedback = false;
 		bool defer_opaque_fog = false;
 		bool write_reactive = false;
 		bool separate_translucency = false;
+		NativePassSelection native_pass;
+		const RenderDataRD *external_prepared_render_data = nullptr;
 		bool dynamic_motion_only = false;
+		bool half_res_alpha = false;
 
 		RenderListParameters(GeometryInstanceSurfaceDataCache **p_elements, RenderElementInfo *p_element_info, int p_element_count, bool p_reverse_cull, PassMode p_pass_mode, RID p_render_pass_uniform_set, SceneShaderForwardMobile::ShaderSpecialization p_base_specialization, bool p_force_wireframe = false, const Vector2 &p_uv_offset = Vector2(), float p_lod_distance_multiplier = 0.0, float p_screen_mesh_lod_threshold = 0.0, uint32_t p_view_count = 1, uint32_t p_element_offset = 0, bool p_use_material_feedback = false) {
 			elements = p_elements;
@@ -171,30 +203,120 @@ private:
 		}
 	};
 
+	// Exact ordinary surface selection, shared with future pre-list preparation.
+	// Native backing classification and vertex format are resolved from this
+	// selected source by their original MeshStorage owner.
+	struct NativeSurfacePipelineOverride {
+		SceneShaderForwardMobile::ShaderData *shader = nullptr;
+		RID material_uniform_set;
+	};
+
+	struct NativeSurfacePipelineSelection {
+		SceneShaderForwardMobile::ShaderData *shader = nullptr;
+		SceneShaderForwardMobile::MaterialData *used_material = nullptr;
+		void *mesh_surface = nullptr;
+		RID material_uniform_set;
+		SceneShaderForwardMobile::ShaderData::CullVariant cull_variant = SceneShaderForwardMobile::ShaderData::CULL_VARIANT_MAX;
+		SceneShaderForwardMobile::ShaderData::PipelineKey base_key = {};
+
+		RD::PolygonCullMode get_cull_mode() const {
+			return shader->get_cull_mode_from_cull_variant(cull_variant);
+		}
+	};
+
+	static bool _select_native_surface_pipeline(const RenderListParameters &p_params, uint32_t p_element,
+			const NativeSurfacePipelineOverride &p_override, NativeSurfacePipelineSelection &r_selection);
+	static RendererRD::ExternalPacketPipelineRequest _external_pipeline_request(const RenderListParameters &, const GeometryInstanceSurfaceDataCache &, const NativeSurfacePipelineSelection &);
+	void _prepare_external_color(const RenderListParameters &);
+
 	/* Render shadows */
 
-	void _render_shadow_pass(RID p_light, RID p_shadow_atlas, int p_pass, const PagedArray<RenderGeometryInstance *> &p_instances, float p_lod_distance_multiplier = 0, float p_screen_mesh_lod_threshold = 0.0, bool p_open_pass = true, bool p_close_pass = true, bool p_clear_region = true, RenderingServerTypes::RenderInfo *p_render_info = nullptr, const Transform3D &p_main_cam_transform = Transform3D());
+	void _render_shadow_pass(RID p_light, RID p_shadow_atlas, int p_pass, const PagedArray<RenderGeometryInstance *> &p_instances, float p_lod_distance_multiplier = 0, float p_screen_mesh_lod_threshold = 0.0, bool p_open_pass = true, bool p_close_pass = true, bool p_clear_region = true, RenderingServerTypes::RenderInfo *p_render_info = nullptr, const Transform3D &p_main_cam_transform = Transform3D(), const RenderDataRD *p_scene_render_data = nullptr);
 	void _render_shadow_begin();
 	void _render_shadow_append(RID p_framebuffer, const PagedArray<RenderGeometryInstance *> &p_instances, const Projection &p_projection, const Transform3D &p_transform, float p_zfar, float p_bias, float p_normal_bias, bool p_use_dp, bool p_use_dp_flip, bool p_use_pancake, float p_lod_distance_multiplier = 0.0, float p_screen_mesh_lod_threshold = 0.0, const Rect2i &p_rect = Rect2i(), bool p_flip_y = false, bool p_clear_region = true, bool p_begin = true, bool p_end = true, RenderingServerTypes::RenderInfo *p_render_info = nullptr, const Transform3D &p_main_cam_transform = Transform3D(), bool p_is_directional = false, int32_t p_cascade_index = 0, float p_split_far = 0.0f);
 	void _render_shadow_process();
-	void _render_shadow_end(Ref<RenderSceneBuffersRD> p_rb = Ref<RenderSceneBuffersRD>());
+	void _render_shadow_end(const RenderDataRD *p_scene_render_data = nullptr);
 
 	/* Render Scene */
 
-	RID _setup_render_pass_uniform_set(RenderListType p_render_list, const RenderDataRD *p_render_data, bool p_is_multiview, RID p_radiance_texture, const RendererRD::MaterialStorage::Samplers &p_samplers, bool p_use_directional_shadow_atlas = false, uint32_t p_pass_offset = 0u);
+	// Internal retained requirements only; no request/action, factory or numeric F.
+	Error _plan_native_material_recipe(RID p_material, RID p_mesh, uint32_t p_surface, RD::FramebufferFormatID p_actual_format, RendererRD::NativeMaterialRecipeRoster &r_plan, uint32_t p_limit = 256, uint32_t p_allowed_rejections = 0);
+	static Error build_native_material_fixed_pass_data(Vector<uint8_t> &r_instance, Vector<uint8_t> &r_implementation, Vector<uint8_t> &r_cluster, Vector<uint8_t> &r_push);
+
+	// Private source-only mode: original raw bindings, no native/cache effects.
+	RID _setup_render_pass_uniform_set(RenderListType p_render_list, const RenderDataRD *p_render_data, bool p_is_multiview, RID p_radiance_texture, const RendererRD::MaterialStorage::Samplers &p_samplers, bool p_use_directional_shadow_atlas = false, uint32_t p_pass_offset = 0u, Error *p_error = nullptr, Vector<RD::Uniform> *p_native_sources = nullptr);
 	void _pre_opaque_render(RenderDataRD *p_render_data);
 
 	uint64_t lightmap_texture_array_version = 0xFFFFFFFF;
 
-	void _update_render_base_uniform_set();
+	// Private source-only mode: original raw bindings, no native/cache effects.
+	void _update_render_base_uniform_set(Error *p_error = nullptr, Vector<RD::Uniform> *p_native_sources = nullptr);
 
-	void _fill_instance_data(RenderListType p_render_list, uint32_t p_offset = 0, int32_t p_max_elements = -1, bool p_update_buffer = true);
-	void _fill_render_list(RenderListType p_render_list, const RenderDataRD *p_render_data, PassMode p_pass_mode, bool p_append = false);
+	void _fill_instance_data(RenderListType p_render_list, uint32_t p_offset = 0, int32_t p_max_elements = -1, bool p_update_buffer = true, Error *p_error = nullptr);
+	void _fill_render_list(RenderListType p_render_list, const RenderDataRD *p_render_data, PassMode p_pass_mode, bool p_append = false, LocalVector<GeometryInstanceSurfaceDataCache *> *p_generated_surfaces = nullptr);
 
-	void _setup_environment(const RenderDataRD *p_render_data, bool p_no_fog, const Size2i &p_screen_size, const Size2 &p_viewport_size, const Color &p_default_bg_color, bool p_opaque_render_buffers = false, bool p_pancake_shadows = false, RID p_radiance = RID());
+	void _setup_environment(const RenderDataRD *p_render_data, bool p_no_fog, const Size2i &p_screen_size, const Size2 &p_viewport_size, const Color &p_default_bg_color, bool p_opaque_render_buffers = false, bool p_pancake_shadows = false, RID p_radiance = RID(), Error *p_error = nullptr);
 	void _setup_lightmaps(const RenderDataRD *p_render_data, const PagedArray<RID> &p_lightmaps, const Transform3D &p_cam_transform);
 
 	RID render_base_uniform_set;
+	// Fixed zero-initialized Set-0 buffers used only for native material qualification
+	// so live per-frame mutable renderer buffers are never pinned immutable.
+	RID native_qualification_zero_storage_buffer;
+	RID native_qualification_zero_uniform_buffer;
+
+	// Live viewport pass targets latched in _render_scene / _render_shadow_end
+	// for startup external particle ubershader + Render PSO prewarming (Wave V55-A).
+	RD::FramebufferFormatID last_external_opaque_fb_format = RD::INVALID_FORMAT_ID;
+	RD::FramebufferFormatID last_external_transparent_fb_format = RD::INVALID_FORMAT_ID;
+	RD::FramebufferFormatID last_external_shadow_fb_format = RD::INVALID_FORMAT_ID;
+	uint32_t last_external_transparent_subpass = 0;
+	bool last_external_opaque_defer_fog = false;
+	bool external_screen_texture_warmed = false;
+	bool external_depth_texture_warmed = false;
+	bool external_depth_copy_pso_warmed = false;
+	static constexpr uint32_t MAX_SKY_FOG_WARM_FORMATS = 16;
+	HashSet<uint64_t> warmed_sky_fog_formats;
+
+	struct ExternalPipelineWarmKey {
+		RID shader_rid;
+		RD::VertexFormatID vertex_format_id = 0;
+		RD::FramebufferFormatID fb_format = RD::INVALID_FORMAT_ID;
+		uint32_t subpass = 0;
+		RD::PolygonCullMode cull_mode = RD::POLYGON_CULL_MAX;
+		RSE::PrimitiveType primitive = RSE::PRIMITIVE_MAX;
+		RendererRD::ExternalPacketPass pass = RendererRD::ExternalPacketPass::OPAQUE;
+		bool half_res_add_zero_alpha = false;
+		bool instance64 = false;
+
+		bool operator==(const ExternalPipelineWarmKey &p_other) const {
+			return shader_rid == p_other.shader_rid &&
+					vertex_format_id == p_other.vertex_format_id &&
+					fb_format == p_other.fb_format &&
+					subpass == p_other.subpass &&
+					cull_mode == p_other.cull_mode &&
+					primitive == p_other.primitive &&
+					pass == p_other.pass &&
+					half_res_add_zero_alpha == p_other.half_res_add_zero_alpha &&
+					instance64 == p_other.instance64;
+		}
+	};
+
+	struct ExternalPipelineWarmKeyHasher {
+		static _FORCE_INLINE_ uint32_t hash(const ExternalPipelineWarmKey &p_key) {
+			uint32_t h = hash_murmur3_one_64(p_key.shader_rid.get_id());
+			h = hash_murmur3_one_64(uint64_t(p_key.vertex_format_id), h);
+			h = hash_murmur3_one_64(uint64_t(p_key.fb_format), h);
+			h = hash_murmur3_one_32(p_key.subpass, h);
+			h = hash_murmur3_one_32(uint32_t(p_key.cull_mode), h);
+			h = hash_murmur3_one_32(uint32_t(p_key.primitive), h);
+			h = hash_murmur3_one_32(uint32_t(p_key.pass), h);
+			h = hash_murmur3_one_32((p_key.half_res_add_zero_alpha ? 1u : 0u) | (p_key.instance64 ? 2u : 0u), h);
+			return hash_fmix32(h);
+		}
+	};
+
+	static constexpr uint32_t MAX_EXTERNAL_PIPELINE_WARM_CACHE = 512;
+	HashSet<ExternalPipelineWarmKey, ExternalPipelineWarmKeyHasher> warmed_external_pipelines;
 
 	/* Light map */
 
@@ -426,7 +548,11 @@ private:
 			struct {
 				uint32_t lod_index : 8;
 				uint32_t uses_lightmap : 1;
-				uint32_t reserved : 23;
+				uint32_t particle_counts_valid : 1;
+				uint32_t particle_omni_count : 4;
+				uint32_t particle_spot_count : 4;
+				uint32_t particle_has_decal : 1;
+				uint32_t reserved : 13;
 			};
 			uint32_t value;
 		};
@@ -435,10 +561,26 @@ private:
 	static_assert(std::is_trivially_destructible_v<RenderElementInfo>);
 	static_assert(std::is_trivially_constructible_v<RenderElementInfo>);
 
+	// Prepared by the SAME source template before the checked list begins.
+	// These RIDs remain owned by the renderer storage; this descriptor creates
+	// neither immutable custody nor a source-membership/retirement receipt.
+	struct PreparedHeightGeometry {
+		RID vertex_array;
+		RID index_array;
+		RID pipeline;
+		RID transforms;
+		RID material;
+		SceneState::PushConstant push_constant;
+		uint32_t push_constant_size = 0;
+		uint32_t instance_count;
+	};
+	Error _render_height_list_checked(RenderListParameters *p_params, RID p_framebuffer, RendererRD::HeightCaptureCheckedSink &r_sink);
+	Error _render_particle_collider_heightfield_impl(RID p_fb, const Transform3D &p_cam_transform, const Projection &p_cam_projection, const PagedArray<RenderGeometryInstance *> &p_instances, RendererRD::HeightCaptureCheckedSink *p_sink);
+
 	template <PassMode p_pass_mode>
-	_FORCE_INLINE_ void _render_list_template(RenderingDevice::DrawListID p_draw_list, RenderingDevice::FramebufferFormatID p_framebuffer_Format, RenderListParameters *p_params, uint32_t p_from_element, uint32_t p_to_element);
-	void _render_list(RenderingDevice::DrawListID p_draw_list, RenderingDevice::FramebufferFormatID p_framebuffer_Format, RenderListParameters *p_params, uint32_t p_from_element, uint32_t p_to_element);
-	void _render_list_with_draw_list(RenderListParameters *p_params, RID p_framebuffer, BitField<RD::DrawFlags> p_clear_colors = RD::DRAW_DEFAULT_ALL, const Vector<Color> &p_clear_color_values = Vector<Color>(), float p_clear_depth_value = 0.0, uint32_t p_clear_stencil_value = 0, const Rect2 &p_region = Rect2());
+	_FORCE_INLINE_ void _render_list_template(RenderingDevice::DrawListID p_draw_list, RenderListParameters *p_params, uint32_t p_from_element, uint32_t p_to_element, RendererRD::HeightCaptureCheckedSink *p_height_sink = nullptr, LocalVector<PreparedHeightGeometry> *p_height_geometry = nullptr);
+	void _render_list(RenderingDevice::DrawListID p_draw_list, RenderListParameters *p_params, uint32_t p_from_element, uint32_t p_to_element);
+	void _render_list_with_draw_list(RenderListParameters *p_params, RID p_framebuffer, BitField<RD::DrawFlags> p_clear_colors = RD::DRAW_DEFAULT_ALL, const Vector<Color> &p_clear_color_values = Vector<Color>(), float p_clear_depth_value = 0.0, uint32_t p_clear_stencil_value = 0, const Rect2 &p_region = Rect2(), const RenderDataRD *p_color_render_data = nullptr);
 
 	RenderList render_list[RENDER_LIST_MAX];
 
@@ -533,11 +675,14 @@ protected:
 		RSE::PrimitiveType primitive = RSE::PRIMITIVE_MAX;
 		uint32_t flags = 0;
 		uint32_t surface_index = 0;
+		uint32_t external_surface_index = UINT32_MAX;
+		RendererRD::ExternalSurfaceSelection external_surface;
 
 		void *surface = nullptr;
 		RID material_uniform_set;
 		SceneShaderForwardMobile::ShaderData *shader = nullptr;
 		SceneShaderForwardMobile::MaterialData *material = nullptr;
+		uint64_t material_generation = 0;
 
 		void *surface_shadow = nullptr;
 		RID material_uniform_set_shadow;
@@ -578,8 +723,10 @@ protected:
 		uint32_t reflection_probe_count = 0;
 		RendererRD::ForwardID reflection_probes[MAX_RDL_CULL];
 		uint32_t omni_light_count = 0;
+		bool omni_light_has_shadow = false;
 		RendererRD::ForwardID omni_lights[MAX_RDL_CULL];
 		uint32_t spot_light_count = 0;
+		bool spot_light_has_shadow = false;
 		RendererRD::ForwardID spot_lights[MAX_RDL_CULL];
 		uint32_t area_light_count = 0;
 		RendererRD::ForwardID area_lights[MAX_RDL_CULL];
@@ -620,6 +767,7 @@ protected:
 	virtual void _render_uv2(const PagedArray<RenderGeometryInstance *> &p_instances, RID p_framebuffer, const Rect2i &p_region) override;
 	virtual void _render_sdfgi(Ref<RenderSceneBuffersRD> p_render_buffers, const Vector3i &p_from, const Vector3i &p_size, const AABB &p_bounds, const PagedArray<RenderGeometryInstance *> &p_instances, const RID &p_albedo_texture, const RID &p_emission_texture, const RID &p_emission_aniso_texture, const RID &p_geom_facing_texture, float p_exposure_normalization) override;
 	virtual void _render_particle_collider_heightfield(RID p_fb, const Transform3D &p_cam_transform, const Projection &p_cam_projection, const PagedArray<RenderGeometryInstance *> &p_instances) override;
+	virtual Error _render_particle_collider_heightfield_checked(RID p_fb, const Transform3D &p_cam_transform, const Projection &p_cam_projection, const PagedArray<RenderGeometryInstance *> &p_instances, RendererRD::HeightCaptureCheckedSink &r_sink) override;
 
 	/* Forward ID */
 
@@ -642,7 +790,14 @@ protected:
 
 	ForwardIDStorageMobile *forward_id_storage_mobile = nullptr;
 
-	void fill_push_constant_instance_indices(SceneState::InstanceData *p_instance_data, const GeometryInstanceForwardMobile *p_instance);
+	struct ParticleLightDecalCounts {
+		uint8_t omni = 0;
+		uint8_t spot = 0;
+		uint8_t decal = 0;
+		bool valid = false;
+	};
+
+	void fill_push_constant_instance_indices(SceneState::InstanceData *p_instance_data, const GeometryInstanceForwardMobile *p_instance, ParticleLightDecalCounts *r_counts = nullptr);
 
 	virtual RendererRD::ForwardIDStorage *create_forward_id_storage() override {
 		forward_id_storage_mobile = memnew(ForwardIDStorageMobile);
@@ -658,6 +813,10 @@ protected:
 	};
 
 public:
+	// Native preparation only; does not qualify source, bounds, history or GPU support.
+	Error external_pipeline_prepare(const RendererRD::ExternalSurfaceSelection &p_surface, RendererRD::ExternalPipelinePreparation &r_preparation);
+	Error external_pipeline_prepare_for_view(const RendererRD::ExternalSurfaceSelection &, const RendererRD::ExternalPacketViewLease &, const RendererRD::ExternalPacketPipelineRequest &, const RendererRD::ExternalPipelinePreparation *&, bool p_pre_list = false);
+
 	static RenderForwardMobile *get_singleton() { return singleton; }
 
 	virtual RID reflection_probe_create_framebuffer(RID p_color, RID p_depth) override;
@@ -725,9 +884,11 @@ public:
 
 	void _update_global_pipeline_data_requirements_from_project();
 	void _update_global_pipeline_data_requirements_from_light_storage();
-	void _geometry_instance_add_surface_with_material(GeometryInstanceForwardMobile *ginstance, uint32_t p_surface, SceneShaderForwardMobile::MaterialData *p_material, uint32_t p_material_id, uint32_t p_shader_id, RID p_mesh);
+	void _geometry_instance_add_surface_with_material(GeometryInstanceForwardMobile *ginstance, uint32_t p_surface, SceneShaderForwardMobile::MaterialData *p_material, uint32_t p_material_id, uint32_t p_shader_id, RID p_mesh, RendererRD::ExternalSurfaceSelection *p_external = nullptr);
 	void _geometry_instance_add_surface_with_material_chain(GeometryInstanceForwardMobile *ginstance, uint32_t p_surface, SceneShaderForwardMobile::MaterialData *p_material, RID p_mat_src, RID p_mesh);
 	void _geometry_instance_add_surface(GeometryInstanceForwardMobile *ginstance, uint32_t p_surface, RID p_material, RID p_mesh);
+	GeometryInstanceSurfaceDataCache *_collect_generated_slot_surfaces(GeometryInstanceForwardMobile *, const RenderDataRD &, LocalVector<GeometryInstanceSurfaceDataCache *> &, bool p_allow_adopted_replay = false, bool p_defer_transparent_replay = false);
+	void _append_late_generated_alpha_surfaces(const RenderDataRD *p_render_data, LocalVector<GeometryInstanceSurfaceDataCache *> &r_generated_surfaces);
 	void _geometry_instance_update(RenderGeometryInstance *p_geometry_instance);
 	void _mesh_compile_pipeline_for_surface(SceneShaderForwardMobile::ShaderData *p_shader, void *p_mesh_surface, bool p_instanced_surface, RSE::PipelineSource p_source, SceneShaderForwardMobile::ShaderData::PipelineKey &r_pipeline_key, Vector<ShaderPipelinePair> *r_pipeline_pairs = nullptr);
 	void _mesh_compile_pipelines_for_surface(const SurfacePipelineData &p_surface, const GlobalPipelineData &p_global, RSE::PipelineSource p_source, Vector<ShaderPipelinePair> *r_pipeline_pairs = nullptr);
@@ -765,6 +926,25 @@ public:
 	virtual bool is_dynamic_gi_supported() const override;
 	virtual bool is_volumetric_supported() const override;
 	virtual uint32_t get_max_elements() const override;
+
+	virtual uint32_t get_native_material_recipe_backend() const override { return 1; }
+	virtual RID get_native_default_material_3d() const override { return scene_shader.default_material; }
+	virtual Error ensure_native_material_recipe_sources_ready() override;
+	virtual Error warm_native_material_instance192_shader(RID p_material, RSE::PrimitiveType p_primitive, uint32_t p_allowed_rejections = 0) override;
+	virtual Error plan_native_material_recipe(RID p_material, RID p_mesh, uint32_t p_surface, RD::FramebufferFormatID p_actual_format, RendererRD::NativeMaterialRecipeRoster &r_plan, uint32_t p_limit = 256, uint32_t p_allowed_rejections = 0) override;
+	virtual Error warm_external_particle_render_pipeline(RID p_material, RID p_mesh, uint32_t p_surface, RendererRD::ExternalOutputConfig::Profile p_profile, uint32_t p_pass_mask) override;
+	virtual Error kick_external_particle_render_pipeline_shaders(RID p_material, RID p_mesh, uint32_t p_surface, RendererRD::ExternalOutputConfig::Profile p_profile, uint32_t p_pass_mask) override;
+
+	RendererRD::ParticlesMeshLightSortRD *get_particles_mesh_light_sort_rd() const;
+	RendererRD::ParticlesCollisionSceneRD *get_particles_collision_scene_rd() const;
+
+	struct AlphaDrawRun {
+		uint32_t start = 0;
+		uint32_t count = 0;
+		bool use_half_res = false;
+	};
+	static bool _is_half_res_alpha_surface(const GeometryInstanceSurfaceDataCache *p_el);
+	static void plan_order_preserving_alpha_runs(const uint8_t *p_half_flags, uint32_t p_count, uint32_t p_max_half_res_passes, LocalVector<AlphaDrawRun> &r_runs);
 
 	RenderForwardMobile();
 	~RenderForwardMobile();

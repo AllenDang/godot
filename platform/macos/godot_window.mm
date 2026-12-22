@@ -57,7 +57,15 @@
 	window_id = wid;
 }
 
+static bool ange_window_bg_render() {
+	const char *flag = getenv("ANGE_MACOS_BACKGROUND_RENDER");
+	return flag && flag[0] == '1' && flag[1] == '\0';
+}
+
 - (BOOL)canBecomeKeyWindow {
+	if (ange_window_bg_render()) {
+		return NO;
+	}
 	// Required for NSWindowStyleMaskBorderless windows.
 	DisplayServerMacOS *ds = (DisplayServerMacOS *)DisplayServer::get_singleton();
 	if (!ds || !ds->has_window(window_id)) {
@@ -69,6 +77,9 @@
 }
 
 - (BOOL)canBecomeMainWindow {
+	if (ange_window_bg_render()) {
+		return NO;
+	}
 	// Required for NSWindowStyleMaskBorderless windows.
 	DisplayServerMacOS *ds = (DisplayServerMacOS *)DisplayServer::get_singleton();
 	if (!ds || !ds->has_window(window_id)) {

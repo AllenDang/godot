@@ -90,6 +90,7 @@ public:
 
 	virtual void material_set_postfx_hints(RID p_material, int p_translucency_stage, float p_reactive, bool p_motion_vectors) {}
 	virtual Dictionary material_get_postfx_hints(RID p_material) const { return Dictionary(); }
+	virtual bool material_exists(RID p_material) { return p_material.is_valid(); }
 
 	virtual bool material_is_animated(RID p_material) = 0;
 	virtual bool material_casts_shadows(RID p_material) = 0;

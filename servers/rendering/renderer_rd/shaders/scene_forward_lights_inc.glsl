@@ -1,3 +1,33 @@
+/**************************************************************************/
+/*  scene_forward_lights_inc.glsl                                         */
+/**************************************************************************/
+/*                         This file is part of:                          */
+/*                             GODOT ENGINE                               */
+/*                        https://godotengine.org                         */
+/**************************************************************************/
+/* Copyright (c) 2014-present Godot Engine contributors (see AUTHORS.md). */
+/* Copyright (c) 2007-2014 Juan Linietsky, Ariel Manzur.                  */
+/*                                                                        */
+/* Permission is hereby granted, free of charge, to any person obtaining  */
+/* a copy of this software and associated documentation files (the        */
+/* "Software"), to deal in the Software without restriction, including    */
+/* without limitation the rights to use, copy, modify, merge, publish,    */
+/* distribute, sublicense, and/or sell copies of the Software, and to     */
+/* permit persons to whom the Software is furnished to do so, subject to  */
+/* the following conditions:                                              */
+/*                                                                        */
+/* The above copyright notice and this permission notice shall be         */
+/* included in all copies or substantial portions of the Software.        */
+/*                                                                        */
+/* THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND,        */
+/* EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF     */
+/* MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. */
+/* IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY   */
+/* CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT,   */
+/* TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE      */
+/* SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.                 */
+/**************************************************************************/
+
 // Functions related to lighting
 
 #extension GL_EXT_control_flow_attributes : require
@@ -19,9 +49,9 @@ half D_GGX(half NoH, half roughness, hvec3 n, hvec3 h) {
 	half a = NoH * roughness;
 #ifdef EXPLICIT_FP16
 	hvec3 NxH = cross(n, h);
-	half k = roughness / (dot(NxH, NxH) + a * a);
+	half k = roughness / max(dot(NxH, NxH) + a * a, half(1e-4));
 #else
-	float k = roughness / (1.0 - NoH * NoH + a * a);
+	float k = roughness / max(1.0 - NoH * NoH + a * a, 1e-6);
 #endif
 	half d = k * k * half(1.0 / M_PI);
 	return saturateHalf(d);
@@ -54,7 +84,7 @@ hvec3 SSS(half NdotL, half transmittance_depth, half transmittance_z, half trans
 
 // From Earl Hammon, Jr. "PBR Diffuse Lighting for GGX+Smith Microsurfaces" https://www.gdcvault.com/play/1024478/PBR-Diffuse-Lighting-for-GGX
 half V_GGX(half NdotL, half NdotV, half alpha) {
-	half v = half(0.5) / mix(half(2.0) * NdotL * NdotV, NdotL + NdotV, alpha);
+	half v = half(0.5) / max(mix(half(2.0) * NdotL * NdotV, NdotL + NdotV, alpha), half(1e-4));
 	return saturateHalf(v);
 }
 
@@ -208,7 +238,8 @@ void light_compute(hvec3 N, hvec3 L, hvec3 V, half A, hvec3 light_color, bool is
 	if (is_directional || attenuation > HALF_FLT_MIN) {
 		half cNdotL = max(NdotL, half(0.0));
 #if defined(DIFFUSE_BURLEY) || defined(SPECULAR_SCHLICK_GGX) || defined(LIGHT_CLEARCOAT_USED)
-		hvec3 H = normalize(V + L);
+		vec3 vh = vec3(V) + vec3(L);
+		hvec3 H = hvec3(dot(vh, vh) > 1e-8 ? normalize(vh) : vec3(N));
 		half cLdotH = clamp(A + dot(L, H), half(0.0), half(1.0));
 #endif
 
@@ -485,7 +516,20 @@ half get_omni_attenuation(float distance, float inv_range, float decay) {
 	nd *= nd; // nd^4
 	nd = max(1.0 - nd, 0.0);
 	nd *= nd; // nd^2
-	return half(nd * pow(max(distance, 0.0001), -decay));
+	if (nd <= 0.0) {
+		return half(0.0);
+	}
+	float d = max(distance, 0.0001);
+	float atten;
+	if (abs(decay - 2.0) < 0.001) {
+		float inv_d = 1.0 / d;
+		atten = inv_d * inv_d;
+	} else if (abs(decay - 1.0) < 0.001) {
+		atten = 1.0 / d;
+	} else {
+		atten = pow(d, -decay);
+	}
+	return half(nd * atten);
 }
 
 void light_process_omni(uint idx, vec3 vertex, hvec3 eye_vec, hvec3 normal, vec3 vertex_ddx, vec3 vertex_ddy, hvec3 f0, half roughness, half metallic, float taa_frame_count, hvec3 albedo, inout half alpha, vec2 screen_uv, hvec3 energy_compensation,
@@ -508,10 +552,19 @@ void light_process_omni(uint idx, vec3 vertex, hvec3 eye_vec, hvec3 normal, vec3
 #endif
 		inout hvec3 diffuse_light, inout hvec3 specular_light) {
 
+	// Fast-skip zero-energy or out-of-range omni lights (e.g. inactive reserved
+	// particle light slots) before distance/shadow/PBR BRDF evaluation.
+	if (omni_lights.data[idx].color == vec3(0.0)) {
+		return;
+	}
+
 	// Omni light attenuation.
 	vec3 light_rel_vec = omni_lights.data[idx].position - vertex;
 	float light_length = length(light_rel_vec);
 	half omni_attenuation = get_omni_attenuation(light_length, omni_lights.data[idx].inv_radius, omni_lights.data[idx].attenuation);
+	if (omni_attenuation <= HALF_FLT_MIN) {
+		return;
+	}
 
 	// Compute size.
 	half size = half(0.0);
@@ -524,7 +577,7 @@ void light_process_omni(uint idx, vec3 vertex, hvec3 eye_vec, hvec3 normal, vec3
 	half shadow = half(1.0);
 #ifndef SHADOWS_DISABLED
 	// Omni light shadow.
-	if (omni_attenuation > HALF_FLT_MIN && PUNCTUAL_HAS_SHADOW(omni_lights.data[idx])) {
+	if (sc_omni_light_shadows() && omni_attenuation > HALF_FLT_MIN && PUNCTUAL_HAS_SHADOW(omni_lights.data[idx])) {
 		// there is a shadowmap
 		vec2 texel_size = scene_data_block.data.shadow_atlas_pixel_size;
 		vec4 base_uv_rect = omni_lights.data[idx].atlas_rect;
@@ -661,7 +714,7 @@ void light_process_omni(uint idx, vec3 vertex, hvec3 eye_vec, hvec3 normal, vec3
 	half transmittance_z = transmittance_depth; //no transmittance by default
 	transmittance_color.a *= omni_attenuation;
 #ifndef SHADOWS_DISABLED
-	if (PUNCTUAL_HAS_SHADOW(omni_lights.data[idx])) {
+	if (sc_omni_light_shadows() && PUNCTUAL_HAS_SHADOW(omni_lights.data[idx])) {
 		// Redo shadowmapping, but shrink the model a bit to avoid artifacts.
 		vec2 texel_size = scene_data_block.data.shadow_atlas_pixel_size;
 		vec4 uv_rect = omni_lights.data[idx].atlas_rect;
@@ -812,18 +865,39 @@ void light_process_spot(uint idx, vec3 vertex, hvec3 eye_vec, hvec3 normal, vec3
 		inout hvec3 diffuse_light,
 		inout hvec3 specular_light) {
 
+	// Fast-skip zero-energy or out-of-range spot lights (e.g. inactive reserved
+	// particle light slots) before distance/cone/shadow/PBR BRDF evaluation.
+	if (spot_lights.data[idx].color == vec3(0.0)) {
+		return;
+	}
+
 	// Spot light attenuation.
 	vec3 light_rel_vec = spot_lights.data[idx].position - vertex;
 	float light_length = length(light_rel_vec);
 	hvec3 light_rel_vec_norm = hvec3(light_rel_vec / light_length);
 	half spot_attenuation = get_omni_attenuation(light_length, spot_lights.data[idx].inv_radius, spot_lights.data[idx].attenuation);
+	if (spot_attenuation <= HALF_FLT_MIN) {
+		return;
+	}
 	vec3 spot_dir = spot_lights.data[idx].direction;
 	float cone_angle = spot_lights.data[idx].cone_angle;
 	float scos = max(dot(-vec3(light_rel_vec_norm), spot_dir), cone_angle);
 
 	// This conversion to a highp float is crucial to prevent light leaking due to precision errors.
 	float spot_rim = max(1e-4, (1.0 - scos) / (1.0 - cone_angle));
-	spot_attenuation *= half(1.0 - pow(spot_rim, spot_lights.data[idx].cone_attenuation));
+	float cone_atten = spot_lights.data[idx].cone_attenuation;
+	float spot_rim_pow;
+	if (abs(cone_atten - 1.0) < 0.001) {
+		spot_rim_pow = spot_rim;
+	} else if (abs(cone_atten - 2.0) < 0.001) {
+		spot_rim_pow = spot_rim * spot_rim;
+	} else {
+		spot_rim_pow = pow(spot_rim, cone_atten);
+	}
+	spot_attenuation *= half(1.0 - spot_rim_pow);
+	if (spot_attenuation <= HALF_FLT_MIN) {
+		return;
+	}
 
 	// Compute size.
 	half size = half(0.0);
@@ -836,7 +910,7 @@ void light_process_spot(uint idx, vec3 vertex, hvec3 eye_vec, hvec3 normal, vec3
 	half shadow = half(1.0);
 #ifndef SHADOWS_DISABLED
 	// Spot light shadow.
-	if (spot_attenuation > HALF_FLT_MIN && PUNCTUAL_HAS_SHADOW(spot_lights.data[idx])) {
+	if (sc_spot_light_shadows() && spot_attenuation > HALF_FLT_MIN && PUNCTUAL_HAS_SHADOW(spot_lights.data[idx])) {
 		vec3 normal_bias = vec3(normal) * light_length * spot_lights.data[idx].shadow_normal_bias * (1.0 - abs(dot(normal, light_rel_vec_norm)));
 
 		//there is a shadowmap
@@ -917,7 +991,7 @@ void light_process_spot(uint idx, vec3 vertex, hvec3 eye_vec, hvec3 normal, vec3
 	half transmittance_z = transmittance_depth;
 	transmittance_color.a *= spot_attenuation;
 #ifndef SHADOWS_DISABLED
-	if (PUNCTUAL_HAS_SHADOW(spot_lights.data[idx])) {
+	if (sc_spot_light_shadows() && PUNCTUAL_HAS_SHADOW(spot_lights.data[idx])) {
 		vec4 splane = (spot_lights.data[idx].shadow_matrix * vec4(vertex - vec3(normal) * spot_lights.data[idx].transmittance_bias, 1.0));
 		splane /= splane.w;
 

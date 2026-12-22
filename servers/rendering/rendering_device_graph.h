@@ -31,6 +31,7 @@
 #pragma once
 
 #include "core/object/worker_thread_pool.h"
+#include "core/templates/hash_set.h"
 #include "servers/rendering/rendering_device_commons.h"
 #include "servers/rendering/rendering_device_driver.h"
 
@@ -44,10 +45,85 @@
 // barriers does not, probably due to driver issues (see comment on PR #84976
 // https://github.com/godotengine/godot/pull/84976#issuecomment-1878566830).
 
+// Mobile v25: On mobile Vulkan (Adreno/Mali), coalescing per-buffer barriers into a
+// single VkMemoryBarrier eliminates 100-400 VkBufferMemoryBarrier alloca() structs per
+// wave edge and avoids driver CPU stalls (mobile GPUs flush L2 globally regardless).
+#if defined(ANDROID_ENABLED) || defined(IOS_ENABLED)
+#define USE_BUFFER_BARRIERS 0
+#else
 #define USE_BUFFER_BARRIERS 1
+#endif
+
+namespace GDExtensionDeviceExit {
+class Registry;
+}
+
+#ifdef TESTS_ENABLED
+namespace TestRenderingDeviceGraphFramebuffer {
+struct Access;
+}
+namespace TestProductionNativeObserve {
+struct Access;
+}
+#endif
 
 class RenderingDeviceGraph {
+	friend class RenderingDevice; // Private original-handle coverage for selected frame service.
+	friend class GDExtensionDeviceExit::Registry;
+#ifdef TESTS_ENABLED
+	friend struct TestRenderingDeviceGraphFramebuffer::Access;
+	friend struct TestProductionNativeObserve::Access;
+#endif
+
 public:
+	// Identity of a command actually copied into this graph's record storage.
+	// A compute instruction remains inside its list until add_compute_list_end;
+	// its list index and byte offset are both needed to identify it exactly.
+	struct RecordHandle {
+		uint64_t graph_instance = 0;
+		uint64_t graph_frame = 0;
+		uint32_t kind = 0; // 1 = graph command, 2 = compute instruction, 3 = draw instruction, 4 = closed compute list, 5 = draw header, 6 = attachment clear, 7 = closed draw list.
+		uint32_t index = 0;
+		uint32_t offset = 0;
+		bool is_valid() const { return graph_instance != 0 && graph_frame != 0 && kind != 0; }
+	};
+	enum class RecordMappingState : uint8_t {
+		Invalid,
+		Pending,
+		Recorded,
+		Failed,
+		Unknown,
+	};
+	RecordHandle capture_command_record(uint32_t p_index) const;
+	bool contains_record(const RecordHandle &p_handle) const;
+	// Mechanical same-list recording relation only. No operation, surface,
+	// color adoption, native submission or completion authority is issued.
+	bool is_draw_in_closed_list(const RecordHandle &p_draw, const RecordHandle &p_close) const;
+	bool is_instruction_in_closed_list(const RecordHandle &p_instruction, const RecordHandle &p_close) const;
+	bool is_draw_list_closed_by(const RecordHandle &p_begin, const RecordHandle &p_close) const;
+	bool has_driver_callbacks() const;
+	uint32_t qualification_command_count() const { return command_count; }
+	bool is_initialized() const { return !frames.is_empty(); }
+	bool has_synchronization_edge(const RecordHandle &p_before, const RecordHandle &p_after) const;
+	enum class DependencyPathResult : uint8_t {
+		Found,
+		NotFound,
+		Invalid,
+		InsufficientScratch,
+	};
+	struct DependencyPathScratch {
+		uint32_t *distances = nullptr;
+		uint32_t *pending = nullptr;
+		uint32_t capacity = 0; // Number of entries available in each disjoint array.
+	};
+	// Queries stored graph adjacency only. The caller owns both arrays and the
+	// graph writer permit. The output scalar must be outside both used prefixes;
+	// no allocation or native completion observation occurs.
+	DependencyPathResult query_dependency_path(const RecordHandle &p_before, const RecordHandle &p_after, const DependencyPathScratch &p_scratch, uint32_t &r_path_length) const;
+	bool has_dependency_path(const RecordHandle &p_before, const RecordHandle &p_after, uint32_t &r_path_length) const;
+	RecordMappingState record_mapping_state(const RecordHandle &p_handle) const;
+	bool resolve_record_command_buffer_slot(const RecordHandle &p_handle, uint32_t &r_slot) const;
+	bool resolve_record_command_buffer_slot_batch(const RecordHandle &p_handle, uint32_t &r_slot, uint32_t &r_cached_kind, uint32_t &r_cached_index, uint32_t &r_cached_slot, uint32_t &r_cached_limit, uint32_t &r_cached_compute_cursor) const;
 	struct RaytracingListInstruction {
 		enum Type {
 			TYPE_NONE,
@@ -69,7 +145,9 @@ public:
 			TYPE_DISPATCH,
 			TYPE_DISPATCH_INDIRECT,
 			TYPE_SET_PUSH_CONSTANT,
-			TYPE_UNIFORM_SET_PREPARE_FOR_USE
+			TYPE_UNIFORM_SET_PREPARE_FOR_USE,
+			TYPE_MEMORY_BARRIER,
+			TYPE_MEMORY_BARRIER_COMPUTE_ONLY
 		};
 
 		Type type = TYPE_NONE;
@@ -107,9 +185,12 @@ public:
 			TYPE_BOTTOM_LEVEL_ACCELERATION_STRUCTURE_BUILD,
 			TYPE_TOP_LEVEL_ACCELERATION_STRUCTURE_BUILD,
 			TYPE_BUFFER_CLEAR,
+			TYPE_BUFFER_CLEAR_BATCH,
 			TYPE_BUFFER_COPY,
 			TYPE_BUFFER_GET_DATA,
 			TYPE_BUFFER_UPDATE,
+			TYPE_BUFFER_GET_DATA_BATCH,
+			TYPE_BUFFER_UPDATE_BATCH,
 			TYPE_COMPUTE_LIST,
 			TYPE_RAYTRACING_LIST,
 			TYPE_DRAW_LIST,
@@ -121,11 +202,13 @@ public:
 			TYPE_TEXTURE_UPDATE,
 			TYPE_CAPTURE_TIMESTAMP,
 			TYPE_DRIVER_CALLBACK,
+			TYPE_WAVE_STATUS_GATHER,
 			TYPE_MAX
 		};
 
 		Type type = TYPE_NONE;
 		int32_t adjacent_command_list_index = -1;
+		int32_t consumed_synchronization_begin = -1;
 		int32_t last_adjacent_command_index = -1;
 		RDD::MemoryAccessBarrier memory_barrier;
 		int32_t normalization_barrier_index = -1;
@@ -148,6 +231,9 @@ public:
 		RDD::BufferID source;
 		RDD::BufferCopyRegion region;
 	};
+
+	using RecordedBufferBatchCopy = RDD::BufferBatchCopy;
+	using RecordedBufferBatchClear = RDD::BufferBatchClear;
 
 	struct RecordedBufferToTextureCopy {
 		RDD::BufferID from_buffer;
@@ -197,9 +283,12 @@ public:
 		int32_t write_command_or_list_index = -1;
 		int32_t draw_list_index = -1;
 		uint32_t draw_list_usage_index = 0;
+		ResourceUsage draw_list_usage = RESOURCE_USAGE_NONE;
 		int32_t compute_list_index = -1;
+		uint32_t compute_list_pos = 0;
 		int32_t raytracing_list_index = -1;
 		uint32_t compute_list_usage_index = 0;
+		ResourceUsage compute_list_usage = RESOURCE_USAGE_NONE;
 		ResourceUsage raytracing_list_usage = RESOURCE_USAGE_NONE;
 		ResourceUsage usage = RESOURCE_USAGE_NONE;
 		BitField<RDD::BarrierAccessBits> usage_access = {};
@@ -236,6 +325,18 @@ public:
 			}
 		}
 	};
+
+	// Mechanical observations only, never a selected-source permit. Caller must
+	// supply the original Buffer's canonical tracker under the RD writer lock,
+	// with no active RD lists, and retain that lock through preflight + append.
+	// Narrow slice: one dispatch per closed compute list, whole buffers, no
+	// buffer usage transitions, callbacks, texture slices, draw or ray usage.
+	// Instruction handles resolve only after their actual list has closed.
+	bool is_latest_buffer_writer(const ResourceTracker *p_tracker, const RecordHandle &p_producer) const;
+	// Call immediately after the real readonly reader list closes. Requires the
+	// source still latest, this tracker's actual reader entry, and a DIRECT edge;
+	// transitive reachability alone cannot establish selected content freshness.
+	bool has_buffer_read_dependency(const ResourceTracker *p_tracker, const RecordHandle &p_producer, const RecordHandle &p_reader) const;
 
 	typedef RDD::RenderPassID (*RenderPassCreationFunction)(RenderingDeviceDriver *p_driver, VectorView<RDD::AttachmentLoadOp> p_load_ops, VectorView<RDD::AttachmentStoreOp> p_store_ops, VectorView<RDD::AttachmentLoadOp> p_stencil_load_ops, VectorView<RDD::AttachmentStoreOp> p_stencil_store_ops, void *p_user_data);
 
@@ -277,11 +378,46 @@ public:
 		LocalVector<RDD::SemaphoreID> semaphores;
 		uint32_t buffers_used = 0;
 	};
+	bool resolve_record_command_buffer(const RecordHandle &p_handle, RDD::CommandBufferID &r_command_buffer) const;
+	bool recording_failed() const { return command_buffer_begin_failed; }
 
 	struct WorkaroundsState {
 		bool draw_list_found = false;
 		bool compute_list_found = false;
 		bool bound_any_draw_list_pipeline = false;
+		bool cb_has_buffer_readback = false;
+		uint32_t cb_barrier_count = 0;
+		uint32_t cb_compute_dispatch_count = 0;
+	};
+
+	struct PrecompiledComputeListPatch {
+		uint32_t byte_offset = 0;
+		uint32_t byte_size = 0;
+		const void *data = nullptr;
+	};
+
+	struct PrecompiledComputeList {
+		LocalVector<uint8_t> instructions;
+		BitField<RDD::PipelineStageBits> stages = {};
+		LocalVector<ResourceTracker *> trackers;
+		LocalVector<ResourceUsage> usages;
+
+		void clear() {
+			instructions.clear();
+			stages.clear();
+			trackers.clear();
+			usages.clear();
+		}
+		void emit_bind_pipeline(RDD::PipelineID p_pipeline);
+		// Returns byte offset of the first RDD::UniformSetID inside instructions.
+		uint32_t emit_bind_uniform_sets_static(RDD::ShaderID p_shader, VectorView<RDD::UniformSetID> p_uniform_sets, uint32_t p_first_set_index, uint32_t p_set_count);
+		// Returns byte offset of the push constant payload inside instructions.
+		uint32_t emit_set_push_constant(RDD::ShaderID p_shader, const void *p_data, uint32_t p_data_size);
+		void emit_dispatch(uint32_t p_x_groups, uint32_t p_y_groups, uint32_t p_z_groups);
+		void emit_dispatch_indirect(RDD::BufferID p_buffer, uint32_t p_offset);
+		void emit_memory_barrier();
+		void emit_memory_barrier_compute_only();
+		void add_usage(ResourceTracker *p_tracker, ResourceUsage p_usage);
 	};
 
 	enum AttachmentOperation {
@@ -389,6 +525,18 @@ private:
 		uint32_t size = 0;
 	};
 
+	struct RecordedBufferClearBatchCommand : RecordedCommand {
+		uint32_t clears_count = 0;
+
+		_FORCE_INLINE_ RecordedBufferBatchClear *clears() {
+			return reinterpret_cast<RecordedBufferBatchClear *>(&this[1]);
+		}
+
+		_FORCE_INLINE_ const RecordedBufferBatchClear *clears() const {
+			return reinterpret_cast<const RecordedBufferBatchClear *>(&this[1]);
+		}
+	};
+
 	struct RecordedBufferCopyCommand : RecordedCommand {
 		RDD::BufferID source;
 		RDD::BufferID destination;
@@ -414,9 +562,41 @@ private:
 		}
 	};
 
+	struct RecordedBufferBatchCommand : RecordedCommand {
+		uint32_t copies_count = 0;
+
+		_FORCE_INLINE_ RecordedBufferBatchCopy *copies() {
+			return reinterpret_cast<RecordedBufferBatchCopy *>(&this[1]);
+		}
+
+		_FORCE_INLINE_ const RecordedBufferBatchCopy *copies() const {
+			return reinterpret_cast<const RecordedBufferBatchCopy *>(&this[1]);
+		}
+	};
+
 	struct RecordedDriverCallbackCommand : RecordedCommand {
 		RDD::DriverCallback callback;
 		void *userdata = nullptr;
+	};
+
+	struct RecordedWaveStatusGatherCommand : RecordedCommand {
+		RDD::BufferID dst_buffer;
+		uint64_t dst_slot_byte_offset = 0;
+		uint64_t wave_exec_seq = 0;
+		uint32_t fault_count = 0;
+		uint32_t gate_count = 0;
+		uint32_t count_count = 0;
+		uint32_t gathers_count = 0;
+		RDD::WaveCompletionCallback completion_callback = nullptr;
+		void *completion_userdata = nullptr;
+
+		_FORCE_INLINE_ RDD::WaveStatusGatherDesc *gathers() {
+			return reinterpret_cast<RDD::WaveStatusGatherDesc *>(&this[1]);
+		}
+
+		_FORCE_INLINE_ const RDD::WaveStatusGatherDesc *gathers() const {
+			return reinterpret_cast<const RDD::WaveStatusGatherDesc *>(&this[1]);
+		}
 	};
 
 	struct RecordedRaytracingListCommand : RecordedCommand {
@@ -432,6 +612,7 @@ private:
 	};
 
 	struct RecordedComputeListCommand : RecordedCommand {
+		uint32_t list_index = 0;
 		uint32_t instruction_data_size = 0;
 		uint32_t breadcrumb = 0;
 
@@ -445,6 +626,7 @@ private:
 	};
 
 	struct RecordedDrawListCommand : RecordedCommand {
+		uint32_t list_index = 0;
 		FramebufferCache *framebuffer_cache = nullptr;
 		RDD::FramebufferID framebuffer;
 		RDD::RenderPassID render_pass;
@@ -860,11 +1042,34 @@ private:
 	};
 
 	RDD *driver = nullptr;
+	uint64_t graph_instance = 0;
 	RDD::DriverWorkarounds driver_workarounds;
 	RenderPassCreationFunction render_pass_creation_function = nullptr;
 	int64_t tracking_frame = 0;
 	LocalVector<uint8_t> command_data;
 	LocalVector<uint32_t> command_data_offsets;
+	LocalVector<uint32_t> command_buffer_slots;
+	LocalVector<RDD::CommandBufferID> command_buffer_ids;
+	// Exact append boundaries, not opcode-shaped words inside instruction payloads.
+	LocalVector<uint64_t> compute_record_offsets;
+	bool compute_record_offsets_sorted = true;
+	HashSet<uint64_t> draw_record_offsets;
+	_FORCE_INLINE_ void _insert_compute_record_offset(uint64_t p_location) {
+		if (unlikely(!compute_record_offsets.is_empty() && compute_record_offsets[compute_record_offsets.size() - 1] >= p_location)) {
+			compute_record_offsets_sorted = false;
+		}
+		compute_record_offsets.push_back(p_location);
+	}
+	bool _has_compute_record_offset(uint64_t p_location) const;
+	// O(1) maps from closed list_index -> command_index (UINT32_MAX if not closed, BUG-196A).
+	LocalVector<uint32_t> compute_list_command_indices;
+	LocalVector<uint32_t> draw_list_command_indices;
+	LocalVector<uint32_t> pending_wave_status_commands;
+	void _cancel_pending_wave_status_commands();
+	LocalVector<bool> command_buffer_begun;
+	bool primary_command_buffer_begun = true;
+	bool command_buffer_begin_failed = false;
+	bool graph_end_called = false;
 	LocalVector<RDD::TextureBarrier> command_normalization_barriers;
 	LocalVector<RDD::TextureBarrier> command_transition_barriers;
 	LocalVector<RDD::BufferBarrier> command_buffer_barriers;
@@ -888,6 +1093,9 @@ private:
 	bool driver_honors_barriers : 1;
 	bool driver_clears_with_copy_engine : 1;
 	bool driver_buffers_require_transitions : 1;
+	bool driver_coalesce_compute_passes : 1;
+	bool driver_uses_level_fences : 1;
+	bool driver_compute_batch_transfers : 1;
 	WorkaroundsState workarounds_state;
 	TightLocalVector<Frame> frames;
 	uint32_t frame = 0;
@@ -908,6 +1116,9 @@ private:
 	int32_t _add_to_slice_read_list(int32_t p_command_index, Rect2i p_subresources, int32_t p_list_index);
 	int32_t _add_to_write_list(int32_t p_command_index, Rect2i p_subresources, int32_t p_list_index, bool p_partial_coverage);
 	RecordedCommand *_allocate_command(uint32_t p_command_size, int32_t &r_command_index);
+	bool _resolve_record_command_index(const RecordHandle &p_handle, uint32_t &r_index) const;
+	bool _resolve_single_dispatch_command(const RecordHandle &p_handle, uint32_t &r_index) const;
+	DependencyPathResult _query_dependency_path(uint32_t p_source, uint32_t p_destination, const DependencyPathScratch &p_scratch, uint32_t &r_path_length) const;
 	DrawListInstruction *_allocate_draw_list_instruction(uint32_t p_instruction_size);
 	ComputeListInstruction *_allocate_compute_list_instruction(uint32_t p_instruction_size);
 	void _store_attachment(ResourceTracker *p_resource_tracker, int32_t p_command_index, bool p_store_color_or_depth, bool p_store_stencil);
@@ -919,14 +1130,33 @@ private:
 	void _add_buffer_barrier_to_command(RDD::BufferID p_buffer_id, BitField<RDD::BarrierAccessBits> p_src_access, BitField<RDD::BarrierAccessBits> p_dst_access, int32_t &r_barrier_index, int32_t &r_barrier_count);
 #endif
 	void _add_acceleration_structure_barrier_to_command(RDD::AccelerationStructureID p_acceleration_structure_id, BitField<RDD::BarrierAccessBits> p_src_access, BitField<RDD::BarrierAccessBits> p_dst_access, LocalVector<RDD::AccelerationStructureBarrier> &r_barrier_vector, int32_t &r_barrier_index, int32_t &r_barrier_count);
-	void _run_compute_list_command(RDD::CommandBufferID p_command_buffer, const uint8_t *p_instruction_data, uint32_t p_instruction_data_size);
+	bool _run_compute_list_command(RDD::CommandBufferID &r_command_buffer, CommandBufferPool &r_command_buffer_pool, int32_t &r_current_label_index, int32_t &r_current_label_level, bool &r_compute_pass_open, const uint8_t *p_instruction_data, uint32_t p_instruction_data_size);
 	void _get_draw_list_render_pass_and_framebuffer(const RecordedDrawListCommand *p_draw_list_command, RDD::RenderPassID &r_render_pass, RDD::FramebufferID &r_framebuffer);
 	void _run_raytracing_list_command(RDD::CommandBufferID p_command_buffer, const uint8_t *p_instruction_data, uint32_t p_instruction_data_size);
 	void _run_draw_list_command(RDD::CommandBufferID p_command_buffer, const uint8_t *p_instruction_data, uint32_t p_instruction_data_size);
-	void _add_draw_list_begin(FramebufferCache *p_framebuffer_cache, RDD::RenderPassID p_render_pass, RDD::FramebufferID p_framebuffer, Rect2i p_region, VectorView<AttachmentOperation> p_attachment_operations, VectorView<AttachmentOperation> p_attachment_stencil_operations, VectorView<RDD::RenderPassClearValue> p_attachment_clear_values, BitField<RDD::PipelineStageBits> p_stages, uint32_t p_breadcrumb, bool p_split_cmd_buffer);
+	RecordHandle _add_draw_list_begin(FramebufferCache *p_framebuffer_cache, RDD::RenderPassID p_render_pass, RDD::FramebufferID p_framebuffer, Rect2i p_region, VectorView<AttachmentOperation> p_attachment_operations, VectorView<AttachmentOperation> p_attachment_stencil_operations, VectorView<RDD::RenderPassClearValue> p_attachment_clear_values, BitField<RDD::PipelineStageBits> p_stages, uint32_t p_breadcrumb, bool p_split_cmd_buffer);
 	void _run_secondary_command_buffer_task(const SecondaryCommandBuffer *p_secondary);
 	void _wait_for_secondary_command_buffer_tasks();
-	void _run_render_commands(int32_t p_level, const RecordedCommandSort *p_sorted_commands, uint32_t p_sorted_commands_count, RDD::CommandBufferID &r_command_buffer, CommandBufferPool &r_command_buffer_pool, int32_t &r_current_label_index, int32_t &r_current_label_level);
+	bool _level_is_all_compute_lists(const RecordedCommandSort *p_sorted_commands, uint32_t p_sorted_commands_count) const;
+	bool _level_has_draw_list(const RecordedCommandSort *p_sorted_commands, uint32_t p_sorted_commands_count) const;
+	bool _can_coalesce_next_compute_level(const RecordedCommandSort *p_sorted_commands, uint32_t p_sorted_commands_count) const;
+	_FORCE_INLINE_ bool _cb_exceeds_compute_budget() const {
+		return (driver_workarounds.max_barriers_per_command_buffer > 0 &&
+					   workarounds_state.cb_barrier_count >= driver_workarounds.max_barriers_per_command_buffer) ||
+				(driver_workarounds.max_dispatches_per_command_buffer > 0 &&
+						workarounds_state.cb_compute_dispatch_count >= driver_workarounds.max_dispatches_per_command_buffer);
+	}
+	_FORCE_INLINE_ bool _should_split_compute_before_graphics() const {
+		constexpr uint32_t SPLIT_COMPUTE_BEFORE_GRAPHICS_MIN_DISPATCHES = 200u;
+		constexpr uint32_t SPLIT_COMPUTE_BEFORE_GRAPHICS_MIN_BARRIERS = 36u;
+		return driver_workarounds.split_compute_before_graphics &&
+				(workarounds_state.cb_has_buffer_readback ||
+						(workarounds_state.cb_compute_dispatch_count > 0 &&
+								(workarounds_state.cb_compute_dispatch_count >= SPLIT_COMPUTE_BEFORE_GRAPHICS_MIN_DISPATCHES ||
+										workarounds_state.cb_barrier_count >= SPLIT_COMPUTE_BEFORE_GRAPHICS_MIN_BARRIERS)));
+	}
+	void _run_render_commands(int32_t p_level, const RecordedCommandSort *p_sorted_commands, uint32_t p_sorted_commands_count, RDD::CommandBufferID &r_command_buffer, CommandBufferPool &r_command_buffer_pool, int32_t &r_current_label_index, int32_t &r_current_label_level, bool &r_compute_pass_open, bool p_keep_compute_pass_open, bool p_skip_group_begin);
+	bool _split_command_buffer(RDD::CommandBufferID &r_command_buffer, CommandBufferPool &r_command_buffer_pool, int32_t &r_current_label_index, int32_t &r_current_label_level, bool &r_compute_pass_open, bool p_close_command_group);
 	void _run_label_command_change(RDD::CommandBufferID p_command_buffer, int32_t p_new_label_index, int32_t p_new_level, bool p_ignore_previous_value, bool p_use_label_for_empty, const RecordedCommandSort *p_sorted_commands, uint32_t p_sorted_commands_count, int32_t &r_current_label_index, int32_t &r_current_label_level);
 	void _boost_priority_for_render_commands(RecordedCommandSort *p_sorted_commands, uint32_t p_sorted_commands_count, uint32_t &r_boosted_priority);
 	void _group_barriers_for_render_commands(RDD::CommandBufferID p_command_buffer, const RecordedCommandSort *p_sorted_commands, uint32_t p_sorted_commands_count, bool p_full_memory_barrier);
@@ -940,13 +1170,17 @@ public:
 	~RenderingDeviceGraph();
 	void initialize(RDD *p_driver, RenderPassCreationFunction p_render_pass_creation_function, uint32_t p_frame_count, RDD::CommandQueueFamilyID p_secondary_command_queue_family, uint32_t p_secondary_command_buffers_per_frame);
 	void finalize();
-	void begin();
+	void begin(bool p_primary_command_buffer_begun = true);
 	void add_blas_build(RDD::AccelerationStructureID p_blas, RDD::BufferID p_scratch_buffer, ResourceTracker *p_dst_tracker, VectorView<ResourceTracker *> p_src_trackers);
 	void add_tlas_build(RDD::AccelerationStructureID p_tlas, RDD::BufferID p_scratch_buffer, RDD::BufferID p_instance_buffer, uint32_t p_instance_offset, uint32_t p_instance_count, ResourceTracker *p_dst_tracker, VectorView<ResourceTracker *> p_src_trackers);
 	void add_buffer_clear(RDD::BufferID p_dst, ResourceTracker *p_dst_tracker, uint32_t p_offset, uint32_t p_size);
-	void add_buffer_copy(RDD::BufferID p_src, ResourceTracker *p_src_tracker, RDD::BufferID p_dst, ResourceTracker *p_dst_tracker, RDD::BufferCopyRegion p_region);
-	void add_buffer_get_data(RDD::BufferID p_src, ResourceTracker *p_src_tracker, RDD::BufferID p_dst, RDD::BufferCopyRegion p_region);
-	void add_buffer_update(RDD::BufferID p_dst, ResourceTracker *p_dst_tracker, VectorView<RecordedBufferCopy> p_buffer_copies);
+	RecordHandle add_buffer_clear_batch(VectorView<RecordedBufferBatchClear> p_clears, VectorView<ResourceTracker *> p_unique_dst_trackers);
+	RecordHandle add_buffer_copy(RDD::BufferID p_src, ResourceTracker *p_src_tracker, RDD::BufferID p_dst, ResourceTracker *p_dst_tracker, RDD::BufferCopyRegion p_region);
+	RecordHandle add_buffer_get_data(RDD::BufferID p_src, ResourceTracker *p_src_tracker, RDD::BufferID p_dst, RDD::BufferCopyRegion p_region);
+	RecordHandle add_buffer_update(RDD::BufferID p_dst, ResourceTracker *p_dst_tracker, VectorView<RecordedBufferCopy> p_buffer_copies);
+	RecordHandle add_buffer_get_data_batch(VectorView<RecordedBufferBatchCopy> p_copies, VectorView<ResourceTracker *> p_unique_src_trackers);
+	RecordHandle add_buffer_update_batch(VectorView<RecordedBufferBatchCopy> p_copies, VectorView<ResourceTracker *> p_unique_dst_trackers);
+	RecordHandle add_wave_status_gather(RDD::BufferID p_dst_buffer, uint64_t p_dst_slot_byte_offset, uint64_t p_wave_exec_seq, uint32_t p_fault_count, uint32_t p_gate_count, uint32_t p_count_count, VectorView<RDD::WaveStatusGatherDesc> p_gathers, VectorView<ResourceTracker *> p_unique_src_trackers, RDD::WaveCompletionCallback p_completion_callback, void *p_completion_userdata);
 	void add_driver_callback(RDD::DriverCallback p_callback, void *p_userdata, VectorView<ResourceTracker *> p_trackers, VectorView<ResourceUsage> p_usages);
 	void add_raytracing_list_begin();
 	void add_raytracing_list_bind_pipeline(RDD::RaytracingPipelineID p_pipeline);
@@ -961,43 +1195,47 @@ public:
 	void add_compute_list_bind_pipeline(RDD::PipelineID p_pipeline);
 	void add_compute_list_bind_uniform_set(RDD::ShaderID p_shader, RDD::UniformSetID p_uniform_set, uint32_t set_index, bool p_has_dynamic_buffers = true);
 	void add_compute_list_bind_uniform_sets(RDD::ShaderID p_shader, VectorView<RDD::UniformSetID> p_uniform_set, uint32_t p_first_set_index, uint32_t p_set_count, bool p_has_dynamic_buffers = true);
-	void add_compute_list_dispatch(uint32_t p_x_groups, uint32_t p_y_groups, uint32_t p_z_groups);
-	void add_compute_list_dispatch_indirect(RDD::BufferID p_buffer, uint32_t p_offset);
+	void add_compute_list_bind_uniform_sets_static(RDD::ShaderID p_shader, VectorView<RDD::UniformSetID> p_uniform_set, uint32_t p_first_set_index, uint32_t p_set_count);
+	RecordHandle add_compute_list_dispatch(uint32_t p_x_groups, uint32_t p_y_groups, uint32_t p_z_groups);
+	RecordHandle add_compute_list_dispatch_indirect(RDD::BufferID p_buffer, uint32_t p_offset);
 	void add_compute_list_set_push_constant(RDD::ShaderID p_shader, const void *p_data, uint32_t p_data_size);
 	void add_compute_list_uniform_set_prepare_for_use(RDD::ShaderID p_shader, RDD::UniformSetID p_uniform_set, uint32_t set_index);
+	void add_compute_list_memory_barrier();
 	void add_compute_list_usage(ResourceTracker *p_tracker, ResourceUsage p_usage);
 	void add_compute_list_usages(VectorView<ResourceTracker *> p_trackers, VectorView<ResourceUsage> p_usages);
-	void add_compute_list_end();
-	void add_draw_list_begin(FramebufferCache *p_framebuffer_cache, Rect2i p_region, VectorView<AttachmentOperation> p_attachment_operations, VectorView<RDD::RenderPassClearValue> p_attachment_clear_values, BitField<RDD::PipelineStageBits> p_stages, uint32_t p_breadcrumb = 0, bool p_split_cmd_buffer = false, VectorView<AttachmentOperation> p_attachment_stencil_operations = VectorView<AttachmentOperation>());
-	void add_draw_list_begin(RDD::RenderPassID p_render_pass, RDD::FramebufferID p_framebuffer, Rect2i p_region, VectorView<AttachmentOperation> p_attachment_operations, VectorView<RDD::RenderPassClearValue> p_attachment_clear_values, BitField<RDD::PipelineStageBits> p_stages, uint32_t p_breadcrumb = 0, bool p_split_cmd_buffer = false, VectorView<AttachmentOperation> p_attachment_stencil_operations = VectorView<AttachmentOperation>());
-	void add_draw_list_bind_index_buffer(RDD::BufferID p_buffer, RDD::IndexBufferFormat p_format, uint32_t p_offset);
-	void add_draw_list_bind_pipeline(RDD::PipelineID p_pipeline, BitField<RDD::PipelineStageBits> p_pipeline_stage_bits);
-	void add_draw_list_bind_uniform_set(RDD::ShaderID p_shader, RDD::UniformSetID p_uniform_set, uint32_t set_index, bool p_has_dynamic_buffers = true);
-	void add_draw_list_bind_uniform_sets(RDD::ShaderID p_shader, VectorView<RDD::UniformSetID> p_uniform_set, uint32_t p_first_index, uint32_t p_set_count, bool p_has_dynamic_buffers = true);
-	void add_draw_list_bind_vertex_buffers(Span<RDD::BufferID> p_vertex_buffers, Span<uint64_t> p_vertex_buffer_offsets, bool p_has_dynamic_buffers = true);
+	RecordHandle add_compute_list_end();
+	RecordHandle add_precompiled_compute_list(const PrecompiledComputeList &p_list, VectorView<PrecompiledComputeListPatch> p_patches = VectorView<PrecompiledComputeListPatch>(), VectorView<ResourceTracker *> p_extra_trackers = VectorView<ResourceTracker *>(), VectorView<ResourceUsage> p_extra_usages = VectorView<ResourceUsage>());
+	RecordHandle add_draw_list_begin(FramebufferCache *p_framebuffer_cache, Rect2i p_region, VectorView<AttachmentOperation> p_attachment_operations, VectorView<RDD::RenderPassClearValue> p_attachment_clear_values, BitField<RDD::PipelineStageBits> p_stages, uint32_t p_breadcrumb = 0, bool p_split_cmd_buffer = false, VectorView<AttachmentOperation> p_attachment_stencil_operations = VectorView<AttachmentOperation>());
+	RecordHandle add_draw_list_begin(RDD::RenderPassID p_render_pass, RDD::FramebufferID p_framebuffer, Rect2i p_region, VectorView<AttachmentOperation> p_attachment_operations, VectorView<RDD::RenderPassClearValue> p_attachment_clear_values, BitField<RDD::PipelineStageBits> p_stages, uint32_t p_breadcrumb = 0, bool p_split_cmd_buffer = false, VectorView<AttachmentOperation> p_attachment_stencil_operations = VectorView<AttachmentOperation>());
+	RecordHandle add_draw_list_bind_index_buffer(RDD::BufferID p_buffer, RDD::IndexBufferFormat p_format, uint32_t p_offset);
+	RecordHandle add_draw_list_bind_pipeline(RDD::PipelineID p_pipeline, BitField<RDD::PipelineStageBits> p_pipeline_stage_bits);
+	RecordHandle add_draw_list_bind_uniform_set(RDD::ShaderID p_shader, RDD::UniformSetID p_uniform_set, uint32_t set_index, bool p_has_dynamic_buffers = true);
+	RecordHandle add_draw_list_bind_uniform_sets(RDD::ShaderID p_shader, VectorView<RDD::UniformSetID> p_uniform_set, uint32_t p_first_index, uint32_t p_set_count, bool p_has_dynamic_buffers = true);
+	RecordHandle add_draw_list_bind_vertex_buffers(Span<RDD::BufferID> p_vertex_buffers, Span<uint64_t> p_vertex_buffer_offsets, bool p_has_dynamic_buffers = true);
 	void add_draw_list_clear_attachments(VectorView<RDD::AttachmentClear> p_attachments_clear, VectorView<Rect2i> p_attachments_clear_rect);
-	void add_draw_list_draw(uint32_t p_vertex_count, uint32_t p_instance_count);
-	void add_draw_list_draw_indexed(uint32_t p_index_count, uint32_t p_instance_count, uint32_t p_first_index);
-	void add_draw_list_draw_indirect(RDD::BufferID p_buffer, uint32_t p_offset, uint32_t p_draw_count, uint32_t p_stride);
-	void add_draw_list_draw_indexed_indirect(RDD::BufferID p_buffer, uint32_t p_offset, uint32_t p_draw_count, uint32_t p_stride);
+	RecordHandle add_draw_list_draw(uint32_t p_vertex_count, uint32_t p_instance_count);
+	RecordHandle add_draw_list_draw_indexed(uint32_t p_index_count, uint32_t p_instance_count, uint32_t p_first_index);
+	RecordHandle add_draw_list_draw_indirect(RDD::BufferID p_buffer, uint32_t p_offset, uint32_t p_draw_count, uint32_t p_stride);
+	RecordHandle add_draw_list_draw_indexed_indirect(RDD::BufferID p_buffer, uint32_t p_offset, uint32_t p_draw_count, uint32_t p_stride);
 	void add_draw_list_execute_commands(RDD::CommandBufferID p_command_buffer);
 	void add_draw_list_timestamp(RDD::QueryPoolID p_pool, uint32_t p_index);
 	void add_draw_list_next_subpass(RDD::CommandBufferType p_command_buffer_type);
 	void add_draw_list_set_blend_constants(const Color &p_color);
 	void add_draw_list_set_line_width(float p_width);
-	void add_draw_list_set_push_constant(RDD::ShaderID p_shader, const void *p_data, uint32_t p_data_size);
-	void add_draw_list_set_scissor(Rect2i p_rect);
-	void add_draw_list_set_viewport(Rect2i p_rect);
-	void add_draw_list_uniform_set_prepare_for_use(RDD::ShaderID p_shader, RDD::UniformSetID p_uniform_set, uint32_t set_index);
+	RecordHandle add_draw_list_set_push_constant(RDD::ShaderID p_shader, const void *p_data, uint32_t p_data_size);
+	RecordHandle add_draw_list_set_scissor(Rect2i p_rect);
+	RecordHandle add_draw_list_set_viewport(Rect2i p_rect);
+	RecordHandle add_draw_list_uniform_set_prepare_for_use(RDD::ShaderID p_shader, RDD::UniformSetID p_uniform_set, uint32_t set_index);
 	void add_draw_list_usage(ResourceTracker *p_tracker, ResourceUsage p_usage);
 	void add_draw_list_usages(VectorView<ResourceTracker *> p_trackers, VectorView<ResourceUsage> p_usages);
-	void add_draw_list_end();
-	void add_texture_clear_color(RDD::TextureID p_dst, ResourceTracker *p_dst_tracker, const Color &p_color, const RDD::TextureSubresourceRange &p_range);
+	RecordHandle add_draw_list_end();
+	RecordHandle capture_draw_list_clear(uint32_t p_attachment) const;
+	RecordHandle add_texture_clear_color(RDD::TextureID p_dst, ResourceTracker *p_dst_tracker, const Color &p_color, const RDD::TextureSubresourceRange &p_range);
 	void add_texture_clear_depth_stencil(RDD::TextureID p_dst, ResourceTracker *p_dst_tracker, float p_depth, uint8_t p_stencil, const RDD::TextureSubresourceRange &p_range);
 	void add_texture_copy(RDD::TextureID p_src, ResourceTracker *p_src_tracker, RDD::TextureID p_dst, ResourceTracker *p_dst_tracker, VectorView<RDD::TextureCopyRegion> p_texture_copy_regions);
-	void add_texture_get_data(RDD::TextureID p_src, ResourceTracker *p_src_tracker, RDD::BufferID p_dst, VectorView<RDD::BufferTextureCopyRegion> p_buffer_texture_copy_regions, ResourceTracker *p_dst_tracker = nullptr);
+	RecordHandle add_texture_get_data(RDD::TextureID p_src, ResourceTracker *p_src_tracker, RDD::BufferID p_dst, VectorView<RDD::BufferTextureCopyRegion> p_buffer_texture_copy_regions, ResourceTracker *p_dst_tracker = nullptr);
 	void add_texture_resolve(RDD::TextureID p_src, ResourceTracker *p_src_tracker, RDD::TextureID p_dst, ResourceTracker *p_dst_tracker, uint32_t p_src_layer, uint32_t p_src_mipmap, uint32_t p_dst_layer, uint32_t p_dst_mipmap);
-	void add_texture_update(RDD::TextureID p_dst, ResourceTracker *p_dst_tracker, VectorView<RecordedBufferToTextureCopy> p_buffer_copies, VectorView<ResourceTracker *> p_buffer_trackers = VectorView<ResourceTracker *>());
+	RecordHandle add_texture_update(RDD::TextureID p_dst, ResourceTracker *p_dst_tracker, VectorView<RecordedBufferToTextureCopy> p_buffer_copies, VectorView<ResourceTracker *> p_buffer_trackers = VectorView<ResourceTracker *>());
 	void add_capture_timestamp(RDD::QueryPoolID p_query_pool, uint32_t p_index);
 	void add_synchronization();
 	void preserve_depth_attachment(ResourceTracker *p_tracker);

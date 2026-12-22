@@ -56,6 +56,7 @@
 #include "main/main.h"
 #include "servers/audio/audio_server.h"
 #include "servers/camera/camera_server.h"
+#include "servers/rendering/rendering_device.h"
 #include "servers/rendering/rendering_server.h"
 
 #ifndef XR_DISABLED
@@ -69,7 +70,202 @@
 #include <android/asset_manager_jni.h>
 #include <android/input.h>
 #include <android/native_window_jni.h>
+#include <dlfcn.h>
+#include <time.h>
 #include <unistd.h>
+
+#ifdef ANDROID_ENABLED
+namespace {
+
+struct APerformanceHintManager;
+struct APerformanceHintSession;
+struct AWorkDuration;
+
+struct AndroidAdpfSession {
+	using GetManagerFn = APerformanceHintManager *(*)();
+	using CreateSessionFn = APerformanceHintSession *(*)(APerformanceHintManager *, const int32_t *, size_t, int64_t);
+	using UpdateTargetFn = int (*)(APerformanceHintSession *, int64_t);
+	using ReportActualFn = int (*)(APerformanceHintSession *, int64_t);
+	using ReportActual2Fn = int (*)(APerformanceHintSession *, AWorkDuration *);
+	using CloseSessionFn = void (*)(APerformanceHintSession *);
+	using WorkDurationCreateFn = AWorkDuration *(*)();
+	using WorkDurationReleaseFn = void (*)(AWorkDuration *);
+	using WorkDurationSetStartFn = void (*)(AWorkDuration *, int64_t);
+	using WorkDurationSetTotalFn = void (*)(AWorkDuration *, int64_t);
+	using WorkDurationSetCpuFn = void (*)(AWorkDuration *, int64_t);
+	using WorkDurationSetGpuFn = void (*)(AWorkDuration *, int64_t);
+
+	static constexpr int64_t kMaxValidWorkDurationNs = 100000000LL; // 100 ms sanity bound
+	static constexpr int64_t kMaxValidGpuDurationNs = kMaxValidWorkDurationNs;
+	static constexpr int64_t kMinTargetDurationNs = 8333333LL; // 120 Hz floor
+	static constexpr int64_t kMaxTargetDurationNs = 16666667LL; // 60 Hz ceiling (uncapped)
+	static constexpr int64_t kMaxCappedTargetDurationNs = 33333333LL; // 30 Hz ceiling when Engine::max_fps is explicitly set
+	static constexpr uint32_t kRefreshPollIntervalFrames = 30u;
+
+	Mutex mutex;
+	void *libandroid = nullptr;
+	GetManagerFn fn_get_manager = nullptr;
+	CreateSessionFn fn_create_session = nullptr;
+	UpdateTargetFn fn_update_target = nullptr;
+	ReportActualFn fn_report_actual = nullptr;
+	ReportActual2Fn fn_report_actual2 = nullptr;
+	CloseSessionFn fn_close_session = nullptr;
+	WorkDurationCreateFn fn_work_duration_create = nullptr;
+	WorkDurationReleaseFn fn_work_duration_release = nullptr;
+	WorkDurationSetStartFn fn_work_duration_set_start = nullptr;
+	WorkDurationSetTotalFn fn_work_duration_set_total = nullptr;
+	WorkDurationSetCpuFn fn_work_duration_set_cpu = nullptr;
+	WorkDurationSetGpuFn fn_work_duration_set_gpu = nullptr;
+	APerformanceHintSession *session = nullptr;
+	AWorkDuration *work_duration = nullptr;
+	int64_t target_ns = 0;
+	uint32_t refresh_poll_counter = 0;
+	bool resolved = false;
+
+	bool has_v2_locked() const {
+		return fn_report_actual2 != nullptr &&
+				fn_work_duration_create != nullptr &&
+				fn_work_duration_release != nullptr &&
+				fn_work_duration_set_start != nullptr &&
+				fn_work_duration_set_total != nullptr &&
+				fn_work_duration_set_cpu != nullptr &&
+				fn_work_duration_set_gpu != nullptr;
+	}
+
+	void ensure_resolved_locked() {
+		if (resolved) {
+			return;
+		}
+		resolved = true;
+		libandroid = dlopen("libandroid.so", RTLD_NOW | RTLD_LOCAL);
+		void *handle = libandroid ? libandroid : RTLD_DEFAULT;
+		fn_get_manager = reinterpret_cast<GetManagerFn>(dlsym(handle, "APerformanceHint_getManager"));
+		fn_create_session = reinterpret_cast<CreateSessionFn>(dlsym(handle, "APerformanceHint_createSession"));
+		fn_update_target = reinterpret_cast<UpdateTargetFn>(dlsym(handle, "APerformanceHint_updateTargetWorkDuration"));
+		fn_report_actual = reinterpret_cast<ReportActualFn>(dlsym(handle, "APerformanceHint_reportActualWorkDuration"));
+		fn_report_actual2 = reinterpret_cast<ReportActual2Fn>(dlsym(handle, "APerformanceHint_reportActualWorkDuration2"));
+		fn_close_session = reinterpret_cast<CloseSessionFn>(dlsym(handle, "APerformanceHint_closeSession"));
+		fn_work_duration_create = reinterpret_cast<WorkDurationCreateFn>(dlsym(handle, "AWorkDuration_create"));
+		fn_work_duration_release = reinterpret_cast<WorkDurationReleaseFn>(dlsym(handle, "AWorkDuration_release"));
+		fn_work_duration_set_start = reinterpret_cast<WorkDurationSetStartFn>(dlsym(handle, "AWorkDuration_setWorkPeriodStartTimestampNanos"));
+		fn_work_duration_set_total = reinterpret_cast<WorkDurationSetTotalFn>(dlsym(handle, "AWorkDuration_setActualTotalDurationNanos"));
+		fn_work_duration_set_cpu = reinterpret_cast<WorkDurationSetCpuFn>(dlsym(handle, "AWorkDuration_setActualCpuDurationNanos"));
+		fn_work_duration_set_gpu = reinterpret_cast<WorkDurationSetGpuFn>(dlsym(handle, "AWorkDuration_setActualGpuDurationNanos"));
+	}
+
+	static int64_t compute_target_ns() {
+		int64_t computed_ns = kMaxTargetDurationNs;
+		if (DisplayServerAndroid *dsa = DisplayServerAndroid::get_singleton()) {
+			const float refresh_hz = dsa->screen_get_refresh_rate();
+			if (refresh_hz > 1.0f) {
+				computed_ns = static_cast<int64_t>(1000000000.0 / static_cast<double>(refresh_hz));
+			}
+		}
+		// Keep uncapped ADPF target aligned with the actual 60Hz-120Hz display refresh
+		// and never over-relax beyond 16.67ms if LTPO drops to 30Hz/48Hz during heavy frames.
+		computed_ns = CLAMP(computed_ns, kMinTargetDurationNs, kMaxTargetDurationNs);
+		if (Engine *engine = Engine::get_singleton()) {
+			const int max_fps = engine->get_max_fps();
+			if (max_fps > 0) {
+				const int64_t max_fps_ns = static_cast<int64_t>(1000000000.0 / static_cast<double>(max_fps));
+				computed_ns = CLAMP(MAX(computed_ns, max_fps_ns), kMinTargetDurationNs, kMaxCappedTargetDurationNs);
+			}
+		}
+		return computed_ns;
+	}
+
+	void start() {
+		MutexLock lock(mutex);
+		if (session != nullptr) {
+			return;
+		}
+		ensure_resolved_locked();
+		if (!fn_get_manager || !fn_create_session || !fn_report_actual || !fn_close_session) {
+			return;
+		}
+		APerformanceHintManager *mgr = fn_get_manager();
+		if (!mgr) {
+			return;
+		}
+		const int32_t tid = static_cast<int32_t>(gettid());
+		const int64_t initial_target_ns = compute_target_ns();
+		session = fn_create_session(mgr, &tid, 1u, initial_target_ns);
+		if (session != nullptr) {
+			target_ns = initial_target_ns;
+			refresh_poll_counter = 0;
+			if (has_v2_locked() && work_duration == nullptr) {
+				work_duration = fn_work_duration_create();
+			}
+			print_line(vformat("[ADPF] session created target_ns=%s v2=%d", String::num_int64(target_ns), (has_v2_locked() && work_duration != nullptr) ? 1 : 0));
+		}
+	}
+
+	void report_frame(int64_t p_work_start_ns, int64_t p_active_work_wall_ns, int64_t p_step_wall_ns, int64_t p_actual_gpu_ns) {
+		const int64_t valid_cpu_ns = (p_active_work_wall_ns > 0) ? MIN(p_active_work_wall_ns, kMaxValidWorkDurationNs) : 0;
+		const int64_t valid_step_wall_ns = (p_step_wall_ns > 0) ? MIN(p_step_wall_ns, kMaxValidWorkDurationNs) : 0;
+		const int64_t valid_gpu_ns = (p_actual_gpu_ns > 0 && p_actual_gpu_ns < kMaxValidGpuDurationNs) ? p_actual_gpu_ns : 0;
+		if (valid_cpu_ns <= 0 && valid_gpu_ns <= 0 && valid_step_wall_ns <= 0) {
+			return;
+		}
+		MutexLock lock(mutex);
+		if (!session || !fn_report_actual) {
+			return;
+		}
+		if (fn_update_target && (++refresh_poll_counter >= kRefreshPollIntervalFrames)) {
+			refresh_poll_counter = 0;
+			const int64_t desired_target_ns = compute_target_ns();
+			if (desired_target_ns != target_ns) {
+				if (fn_update_target(session, desired_target_ns) == 0) {
+					target_ns = desired_target_ns;
+				}
+			}
+		}
+		const int64_t active_target_ns = (target_ns > 0) ? target_ns : kMaxTargetDurationNs;
+		int64_t total_ns = MAX(valid_cpu_ns, valid_gpu_ns);
+		// Whenever true wall-clock frame time overruns the target budget (beyond 6.25%
+		// VSync jitter tolerance), always report at least the true wall overrun so
+		// PowerHAL boosts instead of downclocking CPU/GPU during blocking waits.
+		const int64_t overrun_threshold_ns = active_target_ns + (active_target_ns / 16);
+		if (valid_step_wall_ns > overrun_threshold_ns) {
+			total_ns = MAX(total_ns, valid_step_wall_ns);
+		}
+		if (total_ns <= 0) {
+			return;
+		}
+		if (has_v2_locked() && work_duration != nullptr && valid_gpu_ns > 0 && p_work_start_ns > 0) {
+			fn_work_duration_set_start(work_duration, p_work_start_ns);
+			fn_work_duration_set_total(work_duration, total_ns);
+			fn_work_duration_set_cpu(work_duration, valid_cpu_ns > 0 ? valid_cpu_ns : total_ns);
+			fn_work_duration_set_gpu(work_duration, valid_gpu_ns);
+			if (fn_report_actual2(session, work_duration) == 0) {
+				return;
+			}
+		}
+		fn_report_actual(session, total_ns);
+	}
+
+	void stop() {
+		MutexLock lock(mutex);
+		if (work_duration != nullptr && fn_work_duration_release != nullptr) {
+			fn_work_duration_release(work_duration);
+			work_duration = nullptr;
+		}
+		if (session != nullptr && fn_close_session != nullptr) {
+			fn_close_session(session);
+			session = nullptr;
+			target_ns = 0;
+			refresh_poll_counter = 0;
+		}
+	}
+};
+
+static AndroidAdpfSession &get_adpf_session() {
+	static AndroidAdpfSession s_adpf;
+	return s_adpf;
+}
+
+} // namespace
+#endif
 
 static JavaClassWrapper *java_class_wrapper = nullptr;
 static OS_Android *os_android = nullptr;
@@ -85,6 +281,7 @@ enum StartupStep {
 };
 
 static SafeNumeric<int> step; // Shared between UI and render threads
+static SafeFlag main_loop_begun;
 
 static Vector3 accelerometer;
 static Vector3 gravity;
@@ -97,6 +294,10 @@ static void _terminate(JNIEnv *env, bool p_restart = false) {
 	}
 
 	step.set(STEP_TERMINATED); // Ensure no further steps are attempted and no further events are sent
+
+#ifdef ANDROID_ENABLED
+	get_adpf_session().stop();
+#endif
 
 	// lets cleanup
 	// Unregister android plugins
@@ -112,7 +313,10 @@ static void _terminate(JNIEnv *env, bool p_restart = false) {
 	bool restart_on_cleanup = false;
 	if (os_android) {
 		restart_on_cleanup = os_android->is_restart_on_exit_set();
-		os_android->main_loop_end();
+		// Defer main_loop_end() into Main::cleanup() -> OS_Android::delete_main_loop()
+		// so guarded GDExtensions can preflight and deinitialize while SceneTree::root
+		// is still alive (matching desktop and iOS shutdown order).
+		main_loop_begun.clear_if_set();
 		Main::cleanup();
 		delete os_android;
 	}
@@ -246,11 +450,15 @@ JNIEXPORT void JNICALL Java_org_godotengine_godot_GodotLib_resize(JNIEnv *env, j
 	if (os_android) {
 		os_android->set_display_size(Size2i(p_width, p_height));
 
-		// No need to reset the surface during startup
+		// No need to reset the surface during startup or transient 0x0 teardown.
 		if (step.get() > STEP_SETUP) {
 			if (p_surface) {
 				ANativeWindow *native_window = ANativeWindow_fromSurface(env, p_surface);
 				os_android->set_native_window(native_window);
+			}
+
+			if (p_width <= 0 || p_height <= 0) {
+				return;
 			}
 
 			DisplayServerAndroid *dsa = DisplayServerAndroid::get_singleton();
@@ -339,7 +547,11 @@ JNIEXPORT jboolean JNICALL Java_org_godotengine_godot_GodotLib_step(JNIEnv *env,
 
 		godot_java->on_godot_setup_completed(env);
 		os_android->main_loop_begin();
+		main_loop_begun.set();
 		godot_java->on_godot_main_loop_started(env);
+#ifdef ANDROID_ENABLED
+		get_adpf_session().start();
+#endif
 		step.increment();
 	}
 
@@ -352,7 +564,59 @@ JNIEXPORT jboolean JNICALL Java_org_godotengine_godot_GodotLib_step(JNIEnv *env,
 	}
 
 	bool should_swap_buffers = false;
-	if (os_android->main_loop_iterate(&should_swap_buffers)) {
+#ifdef ANDROID_ENABLED
+	// Clear any leftover VSync/present wait accumulated before this step.
+	if (RenderingDevice *rd = RenderingDevice::get_singleton()) {
+		(void)rd->take_frame_vsync_wait_ns();
+	}
+	// Measure CLOCK_MONOTONIC wall duration across the frame step (capturing
+	// blocking kernel/driver/fence waits such as vkQueueSubmit and vkWaitForFences
+	// that CLOCK_THREAD_CPUTIME_ID omits), while subtracting intentional VSync
+	// sleep inside AcquireNextImageKHR / SwappyVk_queuePresent / QueuePresentKHR
+	// on on-budget frames so comfortable 60 FPS scenes do not over-boost.
+	struct timespec adpf_t0 = {};
+	const bool adpf_has_t0 = (clock_gettime(CLOCK_THREAD_CPUTIME_ID, &adpf_t0) == 0);
+	struct timespec adpf_mono_t0 = {};
+	const bool adpf_has_mono_t0 = (clock_gettime(CLOCK_MONOTONIC, &adpf_mono_t0) == 0);
+#endif
+	const bool should_terminate = os_android->main_loop_iterate(&should_swap_buffers);
+#ifdef ANDROID_ENABLED
+	if (!should_terminate && (adpf_has_mono_t0 || adpf_has_t0)) {
+		int64_t thread_cpu_ns = 0;
+		if (adpf_has_t0) {
+			struct timespec adpf_t1 = {};
+			if (clock_gettime(CLOCK_THREAD_CPUTIME_ID, &adpf_t1) == 0) {
+				thread_cpu_ns = static_cast<int64_t>(adpf_t1.tv_sec - adpf_t0.tv_sec) * 1000000000LL +
+						static_cast<int64_t>(adpf_t1.tv_nsec - adpf_t0.tv_nsec);
+			}
+		}
+		int64_t work_start_ns = 0;
+		int64_t step_wall_ns = 0;
+		if (adpf_has_mono_t0) {
+			work_start_ns = static_cast<int64_t>(adpf_mono_t0.tv_sec) * 1000000000LL + static_cast<int64_t>(adpf_mono_t0.tv_nsec);
+			struct timespec adpf_mono_t1 = {};
+			if (clock_gettime(CLOCK_MONOTONIC, &adpf_mono_t1) == 0) {
+				step_wall_ns = static_cast<int64_t>(adpf_mono_t1.tv_sec - adpf_mono_t0.tv_sec) * 1000000000LL +
+						static_cast<int64_t>(adpf_mono_t1.tv_nsec - adpf_mono_t0.tv_nsec);
+			}
+		}
+		int64_t actual_gpu_ns = 0;
+		int64_t vsync_wait_ns = 0;
+		if (RenderingDevice *rd = RenderingDevice::get_singleton()) {
+			const uint64_t gpu_ns = rd->get_last_frame_gpu_duration_ns();
+			if (gpu_ns > 0 && gpu_ns < static_cast<uint64_t>(AndroidAdpfSession::kMaxValidGpuDurationNs)) {
+				actual_gpu_ns = static_cast<int64_t>(gpu_ns);
+			}
+			const uint64_t wait_ns = rd->take_frame_vsync_wait_ns();
+			if (wait_ns > 0 && step_wall_ns > 0) {
+				vsync_wait_ns = static_cast<int64_t>(MIN(wait_ns, static_cast<uint64_t>(step_wall_ns)));
+			}
+		}
+		const int64_t active_work_wall_ns = MAX(step_wall_ns - vsync_wait_ns, thread_cpu_ns);
+		get_adpf_session().report_frame(work_start_ns, active_work_wall_ns, step_wall_ns, actual_gpu_ns);
+	}
+#endif
+	if (should_terminate) {
 		_terminate(env, false);
 	}
 
@@ -699,6 +963,13 @@ JNIEXPORT void JNICALL Java_org_godotengine_godot_GodotLib_onRendererPaused(JNIE
 	if (DisplayServerAndroid *dsa = Object::cast_to<DisplayServerAndroid>(DisplayServer::get_singleton())) {
 		dsa->notify_application_paused();
 	}
+
+#ifdef ANDROID_ENABLED
+	// Flush deferred VkPipelineCache on app background (off live gameplay frames).
+	if (RenderingDevice *rd = RenderingDevice::get_singleton()) {
+		rd->update_pipeline_cache(false, true);
+	}
+#endif
 }
 
 JNIEXPORT void JNICALL Java_org_godotengine_godot_GodotLib_onOrientationChange(JNIEnv *env, jclass clazz, jint p_orientation) {

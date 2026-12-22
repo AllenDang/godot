@@ -8,7 +8,6 @@
 #include "../half_inc.glsl"
 
 #include "scene_forward_clustered_inc.glsl"
-
 #define SHADER_IS_SRGB false
 #define SHADER_SPACE_FAR 0.0
 
@@ -30,7 +29,9 @@ layout(location = 0) in vec4 vertex_angle_attrib;
 layout(location = 1) in vec4 axis_tangent_attrib;
 #endif
 
-// Location 2 is unused.
+#if defined(USE_INDEXED144_VERTEX_INPUT) && (defined(NORMAL_USED) || defined(TANGENT_USED))
+layout(location = 2) in vec4 tangent_attrib;
+#endif
 
 #if defined(COLOR_USED)
 layout(location = 3) in vec4 color_attrib;
@@ -44,11 +45,11 @@ layout(location = 4) in vec2 uv_attrib;
 layout(location = 5) in vec2 uv2_attrib;
 #endif
 
-#if defined(CUSTOM0_USED)
+#if defined(CUSTOM0_USED) && !defined(USE_INSTANCE192_OUTPUT)
 layout(location = 6) in vec4 custom0_attrib;
 #endif
 
-#if defined(CUSTOM1_USED)
+#if defined(CUSTOM1_USED) && !defined(USE_INSTANCE192_OUTPUT)
 layout(location = 7) in vec4 custom1_attrib;
 #endif
 
@@ -68,11 +69,14 @@ layout(location = 10) in uvec4 bone_attrib;
 layout(location = 11) in vec4 weight_attrib;
 #endif
 
-#ifdef MOTION_VECTORS
+#if defined(MOTION_VECTORS) && !defined(USE_INSTANCE192_OUTPUT)
 layout(location = 12) in vec4 previous_vertex_attrib;
 
 #if defined(NORMAL_USED) || defined(TANGENT_USED)
 layout(location = 13) in vec4 previous_normal_attrib;
+#ifdef USE_INDEXED144_VERTEX_INPUT
+layout(location = 14) in vec4 previous_tangent_attrib;
+#endif
 #endif
 
 #endif // MOTION_VECTORS
@@ -133,7 +137,17 @@ layout(location = 9) out float dp_clip;
 
 #endif
 
+#ifdef USE_INSTANCE192_OUTPUT
+layout(location = 10) out flat uvec3 instance192_packet_interp;
+#define instance_index_interp instance192_packet_interp.x
+#define instance192_interp instance192_packet_interp.yz
+#elif defined(USE_INDEXED144_VERTEX_INPUT) && defined(MOTION_VECTORS)
+layout(location = 10) out flat uvec2 indexed144_packet_interp;
+#define instance_index_interp indexed144_packet_interp.x
+#define indexed144_history_interp indexed144_packet_interp.y
+#else
 layout(location = 10) out flat uint instance_index_interp;
+#endif
 
 #ifdef USE_MULTIVIEW
 #extension GL_EXT_multiview : enable
@@ -228,7 +242,11 @@ void vertex_shader(vec3 vertex_input,
 		in vec3 tangent_input,
 		in vec3 binormal_input,
 #endif
-		in uint instance_index, in uint multimesh_offset, in SceneData scene_data, in mat3x4 in_model_matrix,
+		in uint instance_index, in uint multimesh_offset,
+#ifdef USE_INSTANCE192_OUTPUT
+		in bool instance192_previous_record,
+#endif
+		in SceneData scene_data, in mat3x4 in_model_matrix,
 #ifdef USE_DOUBLE_PRECISION
 		in vec3 model_precision,
 #endif
@@ -243,6 +261,7 @@ void vertex_shader(vec3 vertex_input,
 			scene_data.inv_view_matrix[2],
 			vec4(0.0, 0.0, 0.0, 1.0)));
 
+#ifndef USE_INSTANCE192_OUTPUT
 	mat4 model_matrix = transpose(mat4(in_model_matrix[0],
 			in_model_matrix[1],
 			in_model_matrix[2],
@@ -259,9 +278,24 @@ void vertex_shader(vec3 vertex_input,
 		model_normal_matrix = mat3(model_matrix);
 	}
 
+#endif
+
+#ifdef USE_INSTANCE192_OUTPUT
+	Instance192Record instance192_record = instance192_read(uint(gl_InstanceIndex), instance192_previous_record);
+	// C already includes Host for Local output. Never multiply the scene Host.
+	mat4 model_matrix = instance192_record.model;
+	mat3 model_normal_matrix = instance192_record.normal;
+	mat4 instance192_inverse_model_matrix = instance192_record.inverse_model;
+	instance_custom = instance192_record.custom;
+#ifdef COLOR_USED
+	color_interp *= instance192_record.color;
+#endif
+#endif
+
 	mat4 matrix;
 	mat4 read_model_matrix = model_matrix;
 
+#if !defined(USE_INSTANCE192_OUTPUT) && !defined(USE_INDEXED144_VERTEX_INPUT)
 	if (sc_multimesh()) {
 		//multimesh, instances are for it
 
@@ -345,6 +379,15 @@ void vertex_shader(vec3 vertex_input,
 #endif // !defined(USE_DOUBLE_PRECISION) || defined(SKIP_TRANSFORM_USED) || defined(VERTEX_WORLD_COORDS_USED) || defined(MODEL_MATRIX_USED)
 		model_normal_matrix = model_normal_matrix * mat3(matrix);
 	}
+#endif
+
+#ifdef INV_MODEL_MATRIX_USED
+#ifdef USE_INSTANCE192_OUTPUT
+	mat4 read_inv_model_matrix = instance192_record.inverse_model;
+#else
+	mat4 read_inv_model_matrix = inverse(read_model_matrix);
+#endif
+#endif
 
 	vec3 vertex = vertex_input;
 #ifdef NORMAL_USED
@@ -425,12 +468,14 @@ void vertex_shader(vec3 vertex_input,
 	// Then we combine the translations from the model matrix and the view matrix using emulated doubles.
 	// We add the result to the vertex and ignore the final lost precision.
 	vec3 model_origin = model_matrix[3].xyz;
+#if !defined(USE_INSTANCE192_OUTPUT) && !defined(USE_INDEXED144_VERTEX_INPUT)
 	if (sc_multimesh()) {
 		modelview = modelview * matrix;
 
 		vec3 instance_origin = mat3(model_matrix) * matrix[3].xyz;
 		model_origin = double_add_vec3(model_origin, model_precision, instance_origin, vec3(0.0), model_precision);
 	}
+#endif
 
 	// Overwrite the translation part of modelview with improved precision.
 	vec3 temp_precision; // Will be ignored.
@@ -444,6 +489,21 @@ void vertex_shader(vec3 vertex_input,
 
 #ifdef POINT_SIZE_USED
 	float point_size = 1.0;
+#endif
+
+#if defined(CUSTOM0_USED) || defined(CUSTOM1_USED)
+	vec4 read_custom0 = vec4(0.0);
+	vec4 read_custom1 = vec4(0.0);
+#ifdef USE_INSTANCE192_OUTPUT
+	instance192_read_aux(uint(gl_InstanceIndex), read_custom0, read_custom1);
+#else
+#ifdef CUSTOM0_USED
+	read_custom0 = custom0_attrib;
+#endif
+#ifdef CUSTOM1_USED
+	read_custom1 = custom1_attrib;
+#endif
+#endif
 #endif
 
 	{
@@ -729,6 +789,9 @@ void vertex_shader(vec3 vertex_input,
 void _unpack_vertex_attributes(vec4 p_vertex_in, vec3 p_compressed_aabb_position, vec3 p_compressed_aabb_size,
 #if defined(NORMAL_USED) || defined(TANGENT_USED)
 		vec4 p_normal_in,
+#ifdef USE_INDEXED144_VERTEX_INPUT
+		vec4 p_tangent_in,
+#endif
 #ifdef NORMAL_USED
 		out vec3 r_normal,
 #endif
@@ -736,6 +799,16 @@ void _unpack_vertex_attributes(vec4 p_vertex_in, vec3 p_compressed_aabb_position
 		out vec3 r_binormal,
 #endif
 		out vec3 r_vertex) {
+#ifdef USE_INDEXED144_VERTEX_INPUT
+	r_vertex = p_vertex_in.xyz;
+#ifdef NORMAL_USED
+	r_normal = p_normal_in.xyz;
+#endif
+#if defined(NORMAL_USED) || defined(TANGENT_USED)
+	r_tangent = p_tangent_in.xyz;
+	r_binormal = normalize(cross(p_normal_in.xyz, p_tangent_in.xyz)) * p_tangent_in.w;
+#endif
+#else
 
 	r_vertex = p_vertex_in.xyz * p_compressed_aabb_size + p_compressed_aabb_position;
 #ifdef NORMAL_USED
@@ -764,13 +837,22 @@ void _unpack_vertex_attributes(vec4 p_vertex_in, vec3 p_compressed_aabb_position
 		r_binormal *= binormal_sign;
 	}
 #endif
+#endif
 }
 
 void main() {
+#if defined(USE_INDEXED144_VERTEX_INPUT) && defined(MOTION_VECTORS)
+	indexed144_history_interp = uint(indexed144_history_valid(gl_VertexIndex));
+#endif
+#ifdef USE_INSTANCE192_OUTPUT
+	instance192_interp = uvec2(uint(gl_InstanceIndex), instance192_flags(uint(gl_InstanceIndex)));
+#endif
 	uint instance_index = draw_call.instance_index;
+#if !defined(USE_INSTANCE192_OUTPUT) && !defined(USE_INDEXED144_VERTEX_INPUT)
 	if (!sc_multimesh()) {
 		instance_index += INSTANCE_INDEX;
 	}
+#endif
 
 	instance_index_interp = instance_index;
 
@@ -786,12 +868,33 @@ void main() {
 #endif
 
 	_unpack_vertex_attributes(
+#ifdef USE_INSTANCE192_OUTPUT
+			vertex_angle_attrib,
+#elif defined(USE_INDEXED144_VERTEX_INPUT)
+			indexed144_history_interp != 0u ? previous_vertex_attrib : vertex_angle_attrib,
+#else
 			previous_vertex_attrib,
+#endif
 			instances.data[instance_index].compressed_aabb_position_pad.xyz,
 			instances.data[instance_index].compressed_aabb_size_pad.xyz,
 
 #if defined(NORMAL_USED) || defined(TANGENT_USED)
+#ifdef USE_INSTANCE192_OUTPUT
+			axis_tangent_attrib,
+#elif defined(USE_INDEXED144_VERTEX_INPUT)
+			indexed144_history_interp != 0u ? previous_normal_attrib : axis_tangent_attrib,
+#else
 			previous_normal_attrib,
+#endif
+#ifdef USE_INDEXED144_VERTEX_INPUT
+#ifdef USE_INSTANCE192_OUTPUT
+			tangent_attrib,
+#elif defined(USE_INDEXED144_VERTEX_INPUT)
+			indexed144_history_interp != 0u ? previous_tangent_attrib : tangent_attrib,
+#else
+			previous_tangent_attrib,
+#endif
+#endif
 #ifdef NORMAL_USED
 			prev_normal,
 #endif
@@ -809,7 +912,11 @@ void main() {
 			prev_tangent,
 			prev_binormal,
 #endif
-			instance_index, draw_call.multimesh_motion_vectors_previous_offset, scene_data_block.prev_data, instances.data[instance_index].prev_transform,
+			instance_index, draw_call.multimesh_motion_vectors_previous_offset,
+#ifdef USE_INSTANCE192_OUTPUT
+			true,
+#endif
+			scene_data_block.prev_data, instances.data[instance_index].prev_transform,
 #ifdef USE_DOUBLE_PRECISION
 			instances.data[instance_index].prev_model_precision.xyz,
 #endif
@@ -834,6 +941,9 @@ void main() {
 			instances.data[instance_index].compressed_aabb_size_pad.xyz,
 #if defined(NORMAL_USED) || defined(TANGENT_USED)
 			axis_tangent_attrib,
+#ifdef USE_INDEXED144_VERTEX_INPUT
+			tangent_attrib,
+#endif
 #ifdef NORMAL_USED
 			normal,
 #endif
@@ -852,7 +962,11 @@ void main() {
 			tangent,
 			binormal,
 #endif
-			instance_index, draw_call.multimesh_motion_vectors_current_offset, scene_data_block.data, instances.data[instance_index].transform,
+			instance_index, draw_call.multimesh_motion_vectors_current_offset,
+#ifdef USE_INSTANCE192_OUTPUT
+			false,
+#endif
+			scene_data_block.data, instances.data[instance_index].transform,
 #ifdef USE_DOUBLE_PRECISION
 			instances.data[instance_index].model_precision.xyz,
 #endif
@@ -916,7 +1030,17 @@ layout(location = 9) in float dp_clip;
 
 #endif
 
+#ifdef USE_INSTANCE192_OUTPUT
+layout(location = 10) in flat uvec3 instance192_packet_interp;
+#define instance_index_interp instance192_packet_interp.x
+#define instance192_interp instance192_packet_interp.yz
+#elif defined(USE_INDEXED144_VERTEX_INPUT) && defined(MOTION_VECTORS)
+layout(location = 10) in flat uvec2 indexed144_packet_interp;
+#define instance_index_interp indexed144_packet_interp.x
+#define indexed144_history_interp indexed144_packet_interp.y
+#else
 layout(location = 10) in flat uint instance_index_interp;
+#endif
 
 #ifdef USE_LIGHTMAP
 // w0, w1, w2, and w3 are the four cubic B-spline basis functions
@@ -1284,7 +1408,7 @@ void fragment_shader(in SceneData scene_data) {
 #ifdef NORMAL_USED
 	vec3 normal_highp = normal_interp;
 #if defined(DO_SIDE_CHECK)
-	if (!gl_FrontFacing) {
+	if (!MATERIAL_FRONT_FACING) {
 		normal_highp = -normal_highp;
 	}
 #endif // DO_SIDE_CHECK
@@ -1350,6 +1474,19 @@ void fragment_shader(in SceneData scene_data) {
 	} else {
 		model_normal_matrix = mat3(read_model_matrix);
 	}
+#ifdef USE_INSTANCE192_OUTPUT
+	Instance192Record instance192_record = instance192_read(instance192_interp.x, false);
+	read_model_matrix = instance192_record.model;
+	model_normal_matrix = instance192_record.normal;
+#endif
+
+#ifdef INV_MODEL_MATRIX_USED
+#ifdef USE_INSTANCE192_OUTPUT
+	mat4 read_inv_model_matrix = instance192_record.inverse_model;
+#else
+	mat4 read_inv_model_matrix = inverse(read_model_matrix);
+#endif
+#endif
 
 	mat4 read_view_matrix = transpose(mat4(scene_data.view_matrix[0],
 			scene_data.view_matrix[1],
@@ -1419,7 +1556,11 @@ void fragment_shader(in SceneData scene_data) {
 
 // alpha hash can be used in unison with alpha antialiasing
 #ifdef ALPHA_HASH_USED
+#ifdef USE_INSTANCE192_OUTPUT
+	vec3 object_pos = (instance192_record.inverse_model * inv_view_matrix * vec4(vertex, 1.0)).xyz;
+#else
 	vec3 object_pos = (inverse(read_model_matrix) * inv_view_matrix * vec4(vertex, 1.0)).xyz;
+#endif
 #ifdef MODE_RENDER_MATERIAL
 	if (alpha < compute_alpha_hash_threshold(object_pos, alpha_hash_scale)) {
 		alpha = 0.0;
@@ -1662,11 +1803,13 @@ void fragment_shader(in SceneData scene_data) {
 
 				if (decals.data[decal_index].emission_rect != vec4(0.0)) {
 					//emission is additive, so its independent from albedo
+					vec4 decal_emission;
 					if (sc_decal_use_mipmaps()) {
-						emission += textureGrad(sampler2D(decal_atlas_srgb, decal_sampler), uv_local.xz * decals.data[decal_index].emission_rect.zw + decals.data[decal_index].emission_rect.xy, ddx * decals.data[decal_index].emission_rect.zw, ddy * decals.data[decal_index].emission_rect.zw).xyz * decals.data[decal_index].modulate.rgb * decals.data[decal_index].emission_energy * fade;
+						decal_emission = textureGrad(sampler2D(decal_atlas_srgb, decal_sampler), uv_local.xz * decals.data[decal_index].emission_rect.zw + decals.data[decal_index].emission_rect.xy, ddx * decals.data[decal_index].emission_rect.zw, ddy * decals.data[decal_index].emission_rect.zw);
 					} else {
-						emission += textureLod(sampler2D(decal_atlas_srgb, decal_sampler), uv_local.xz * decals.data[decal_index].emission_rect.zw + decals.data[decal_index].emission_rect.xy, 0.0).xyz * decals.data[decal_index].modulate.rgb * decals.data[decal_index].emission_energy * fade;
+						decal_emission = textureLod(sampler2D(decal_atlas_srgb, decal_sampler), uv_local.xz * decals.data[decal_index].emission_rect.zw + decals.data[decal_index].emission_rect.xy, 0.0);
 					}
+					emission += decal_emission.rgb * decal_emission.a * decals.data[decal_index].modulate.rgb * decals.data[decal_index].emission_energy * fade;
 				}
 			}
 		}
@@ -3133,12 +3276,26 @@ void fragment_shader(in SceneData scene_data) {
 	vec2 prev_position_uv = prev_position_clip * vec2(0.5, 0.5);
 
 	motion_vector = prev_position_uv - position_uv;
+#if defined(USE_INDEXED144_VERTEX_INPUT) && defined(MOTION_VECTORS)
+	if (indexed144_history_interp == 0u) {
+		motion_vector = vec2(0.0);
+	}
+#endif
+#ifdef USE_INSTANCE192_OUTPUT
+	if (!instance192_has_history(instance192_interp.y)) {
+		motion_vector = vec2(0.0);
+	}
+#endif
 #endif
 }
 
 void main() {
-#ifdef UBERSHADER
-	bool front_facing = gl_FrontFacing;
+#ifdef USE_INSTANCE192_OUTPUT
+	if (instance192_discard_face(MATERIAL_FRONT_FACING)) {
+		discard;
+	}
+#elif defined(UBERSHADER)
+	bool front_facing = MATERIAL_FRONT_FACING;
 	if (uc_cull_mode() == POLYGON_CULL_BACK && !front_facing) {
 		discard;
 	} else if (uc_cull_mode() == POLYGON_CULL_FRONT && front_facing) {

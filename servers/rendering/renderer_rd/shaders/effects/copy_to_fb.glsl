@@ -1,3 +1,33 @@
+/**************************************************************************/
+/*  copy_to_fb.glsl                                                       */
+/**************************************************************************/
+/*                         This file is part of:                          */
+/*                             GODOT ENGINE                               */
+/*                        https://godotengine.org                         */
+/**************************************************************************/
+/* Copyright (c) 2014-present Godot Engine contributors (see AUTHORS.md). */
+/* Copyright (c) 2007-2014 Juan Linietsky, Ariel Manzur.                  */
+/*                                                                        */
+/* Permission is hereby granted, free of charge, to any person obtaining  */
+/* a copy of this software and associated documentation files (the        */
+/* "Software"), to deal in the Software without restriction, including    */
+/* without limitation the rights to use, copy, modify, merge, publish,    */
+/* distribute, sublicense, and/or sell copies of the Software, and to     */
+/* permit persons to whom the Software is furnished to do so, subject to  */
+/* the following conditions:                                              */
+/*                                                                        */
+/* The above copyright notice and this permission notice shall be         */
+/* included in all copies or substantial portions of the Software.        */
+/*                                                                        */
+/* THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND,        */
+/* EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF     */
+/* MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. */
+/* IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY   */
+/* CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT,   */
+/* TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE      */
+/* SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.                 */
+/**************************************************************************/
+
 #[vertex]
 
 #version 450
@@ -106,6 +136,10 @@ layout(set = 0, binding = 0) uniform sampler2D source_color;
 #ifdef MODE_TWO_SOURCES
 layout(set = 1, binding = 0) uniform sampler2D source_color2;
 #endif /* MODE_TWO_SOURCES */
+#ifdef MODE_BILATERAL_UPSAMPLE
+layout(set = 0, binding = 1) uniform sampler2D source_half_depth;
+layout(set = 0, binding = 2) uniform sampler2D source_full_depth;
+#endif /* MODE_BILATERAL_UPSAMPLE */
 #endif /* USE_MULTIVIEW */
 #endif /* !SET_COLOR */
 
@@ -116,7 +150,10 @@ layout(constant_id = 0) const bool final_dither = false;
 layout(set = 0, binding = 1) uniform sampler2D nearest_depth;
 layout(location = 1) out float opaque_depth;
 #endif
+
+#ifndef MODE_COPY_DEPTH
 layout(location = 0) out vec4 frag_color;
+#endif
 
 vec3 linear_to_srgb(vec3 color) {
 	const vec3 a = vec3(0.055f);
@@ -171,6 +208,9 @@ void main() {
 	}
 #endif /* MODE_PANORAMA_TO_DP */
 
+#ifdef MODE_COPY_DEPTH
+	gl_FragDepth = textureLod(source_color, uv, 0.0).r;
+#else
 #ifdef USE_MULTIVIEW
 	vec4 color = textureLod(source_color, uv, 0.0);
 #ifdef MODE_TWO_SOURCES
@@ -179,10 +219,95 @@ void main() {
 #endif /* MODE_TWO_SOURCES */
 
 #else /* USE_MULTIVIEW */
+#ifdef MODE_BILATERAL_UPSAMPLE
+	// 4-tap depth-aware bilateral upsample for half-res premultiplied translucent particles.
+	// params.section = (half_inv_x, half_inv_y, z_near, z_far);
+	// params.pixel_size = (is_orthogonal, depth_sigma).
+	vec2 half_inv = max(params.section.xy, vec2(1e-6));
+	vec2 half_coord = uv / half_inv - vec2(0.5);
+	vec2 base_cell = floor(half_coord);
+	vec2 frac = clamp(half_coord - base_cell, vec2(0.0), vec2(1.0));
+	vec2 uv_min = half_inv * 0.5;
+	vec2 uv_max = vec2(1.0) - uv_min;
+
+	vec2 tap_uv[4];
+	tap_uv[0] = clamp((base_cell + vec2(0.5, 0.5)) * half_inv, uv_min, uv_max);
+	tap_uv[1] = clamp((base_cell + vec2(1.5, 0.5)) * half_inv, uv_min, uv_max);
+	tap_uv[2] = clamp((base_cell + vec2(0.5, 1.5)) * half_inv, uv_min, uv_max);
+	tap_uv[3] = clamp((base_cell + vec2(1.5, 1.5)) * half_inv, uv_min, uv_max);
+
+	// Fetch the 4 half-res color taps first and discard empty sky/arena pixels before touching
+	// full-res 2K depth, half-res depth, or ROP premul blend (skips 50-75% of 2K pixels on mobile).
+	vec4 c_taps[4];
+	c_taps[0] = clamp(textureLod(source_color, tap_uv[0], 0.0), vec4(0.0), vec4(65504.0));
+	c_taps[1] = clamp(textureLod(source_color, tap_uv[1], 0.0), vec4(0.0), vec4(65504.0));
+	c_taps[2] = clamp(textureLod(source_color, tap_uv[2], 0.0), vec4(0.0), vec4(65504.0));
+	c_taps[3] = clamp(textureLod(source_color, tap_uv[3], 0.0), vec4(0.0), vec4(65504.0));
+	vec4 c_sum = c_taps[0] + c_taps[1] + c_taps[2] + c_taps[3];
+	if (dot(c_sum, vec4(1.0)) <= 1.0e-5) {
+		discard;
+	}
+
+	float z_near = max(params.section.z, 1e-4);
+	float z_far = max(params.section.w, z_near + 1e-3);
+	float z_mul = z_near * z_far;
+	float z_diff = z_far - z_near;
+	bool is_ortho = params.pixel_size.x > 0.5;
+	float inv_sigma_sq16 = 16.0 / max(params.pixel_size.y * params.pixel_size.y, 1e-6);
+
+	float raw_full_d = clamp(textureLod(source_full_depth, uv, 0.0).r, 0.0, 1.0);
+	float lin_full = is_ortho
+			? mix(z_far, z_near, raw_full_d)
+			: z_mul / max(z_near + raw_full_d * z_diff, 1e-6);
+
+	// Single 4-texel textureGather collapses 4 scalar half-depth fetches into 1 texture instruction.
+	// Gather component order: .w=(i0,j0), .z=(i1,j0), .x=(i0,j1), .y=(i1,j1).
+	vec2 gather_uv = clamp((base_cell + vec2(1.0, 1.0)) * half_inv, uv_min, uv_max);
+	vec4 raw_h_gather = clamp(textureGather(source_half_depth, gather_uv, 0), vec4(0.0), vec4(1.0));
+	float raw_h_taps[4];
+	raw_h_taps[0] = raw_h_gather.w;
+	raw_h_taps[1] = raw_h_gather.z;
+	raw_h_taps[2] = raw_h_gather.x;
+	raw_h_taps[3] = raw_h_gather.y;
+
+	float bil_w[4];
+	bil_w[0] = (1.0 - frac.x) * (1.0 - frac.y);
+	bil_w[1] = frac.x * (1.0 - frac.y);
+	bil_w[2] = (1.0 - frac.x) * frac.y;
+	bil_w[3] = frac.x * frac.y;
+
+	vec4 accum = vec4(0.0);
+	float w_sum = 0.0;
+	vec4 best_col = vec4(0.0);
+	float best_diff = 1e30;
+	for (int k = 0; k < 4; ++k) {
+		vec4 c_k = c_taps[k];
+		float raw_h = raw_h_taps[k];
+		float lin_h = is_ortho
+				? mix(z_far, z_near, raw_h)
+				: z_mul / max(z_near + raw_h * z_diff, 1e-6);
+		float abs_diff = abs(lin_full - lin_h);
+		if (abs_diff < best_diff) {
+			best_diff = abs_diff;
+			best_col = c_k;
+		}
+		float rel_diff = abs_diff / max(min(lin_full, lin_h), 0.1);
+		float w_depth = 1.0 / (1.0 + rel_diff * rel_diff * inv_sigma_sq16);
+		float w = bil_w[k] * w_depth;
+		accum += c_k * w;
+		w_sum += w;
+	}
+	vec4 color = (w_sum > 1e-4) ? (accum / w_sum) : best_col;
+	if (any(isnan(color)) || any(isinf(color))) {
+		color = vec4(0.0);
+	}
+	color = clamp(color, vec4(0.0), vec4(65504.0));
+#else /* MODE_BILATERAL_UPSAMPLE */
 	vec4 color = textureLod(source_color, uv, 0.0);
 #ifdef MODE_TWO_SOURCES
 	color += textureLod(source_color2, uv, 0.0);
 #endif /* MODE_TWO_SOURCES */
+#endif /* MODE_BILATERAL_UPSAMPLE */
 #endif /* USE_MULTIVIEW */
 
 	if (bool(params.flags & FLAG_FORCE_LUMINANCE)) {
@@ -209,5 +334,6 @@ void main() {
 	if (final_dither) {
 		frag_color.rgb += animated_ign_tpdf(gl_FragCoord.xy, params.frame_index) / float(params.dither_levels);
 	}
+#endif // MODE_COPY_DEPTH
 #endif // MODE_SET_COLOR
 }

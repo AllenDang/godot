@@ -109,7 +109,8 @@ public:
 			NEEDS_VIEW_MASK_BUFFER = 1 << 0,
 			USES_ARGUMENT_BUFFERS = 1 << 1,
 			NEEDS_DEBUG_LOGGING = 1 << 2,
-			USES_FRAMEBUFFER_FETCH = 1 << 3,
+			HAS_MSL_FRAGMENT_COLOR_OUTPUT = 1 << 3,
+			USES_FRAMEBUFFER_FETCH = 1 << 4,
 
 			/// A special value indicating that the shader failed to compile, so the compiled library data is invalid and should be ignored.
 			INVALID_SHADER = 0xFFFFFFFF,
@@ -170,6 +171,19 @@ public:
 			}
 		}
 
+		/// Returns `true` if the compiled MSL fragment stage declares at least one active color output.
+		bool has_msl_fragment_color_output() const {
+			return !is_invalid() && (flags & HAS_MSL_FRAGMENT_COLOR_OUTPUT);
+		}
+
+		void set_has_msl_fragment_color_output(bool p_value) {
+			if (p_value) {
+				flags |= HAS_MSL_FRAGMENT_COLOR_OUTPUT;
+			} else {
+				flags &= ~HAS_MSL_FRAGMENT_COLOR_OUTPUT;
+			}
+		}
+
 		bool uses_framebuffer_fetch() const {
 			return !is_invalid() && (flags & USES_FRAMEBUFFER_FETCH);
 		}
@@ -182,6 +196,7 @@ public:
 			}
 		}
 
+		bool has_valid_profile() const;
 		bool is_invalid() const {
 			return flags == INVALID_SHADER;
 		}
@@ -203,6 +218,8 @@ public:
 		SHA256Digest hash; ///< SHA 256 hash of the shader code
 		uint32_t source_size = 0; ///< size of the source code in the returned bytes
 		uint32_t library_size = 0; ///< size of the compiled library in the returned bytes, 0 if it is not compiled
+		uint32_t effective_disable_fast_math = 0;
+		uint32_t compile_path_version = 1;
 	};
 
 	struct UniformData {
@@ -255,7 +272,7 @@ private:
 
 	ToolchainProperties compiler_props;
 
-	void _initialize_toolchain_properties();
+	Error _initialize_toolchain_properties();
 
 private:
 	const MetalDeviceProfile *device_profile = nullptr;
@@ -268,7 +285,35 @@ private:
 	MetalDeviceProfile::MinimumRequirements inspect_spirv(const ReflectShader &p_shader);
 
 public:
-	static constexpr uint32_t FORMAT_VERSION = 4;
+	// Version4 fixes the argument-buffer size-table ABI for every storage set,
+	// including sets created with shaders which do not themselves use length().
+	// Version5 records HAS_MSL_FRAGMENT_COLOR_OUTPUT from compiled MSL fragment output analysis.
+	// Version6 invalidates pre-f0a1233a4 caches that stored stale fragment_output_mask under version 5.
+	// Version7 moves USES_FRAMEBUFFER_FETCH to bit 1 << 4 so stale v3/v6 caches cannot misinterpret bit 1 << 3.
+	// Version8 encodes per-stage push_constant_binding masks via MetalPushConstantBinding.
+	static constexpr uint32_t FORMAT_VERSION = 8;
+	static void append_compile_policy_arguments(List<String> &r_args, const StageData &p_stage);
+#ifdef TESTS_ENABLED
+	struct OfflineCompileTestResult {
+		struct ToolResult {
+			bool executed = false;
+			Error os_error = OK;
+			int raw_exit = -1;
+			uint64_t product_size = 0;
+			bool succeeded() const { return executed && os_error == OK && raw_exit == 0 && product_size > 0; }
+		};
+		ToolResult property_probe;
+		ToolResult metal;
+		ToolResult strip;
+	};
+	const OfflineCompileTestResult &get_offline_test_result() const { return offline_test_result; }
+	bool validate_test_compute_spirv(const String &p_name, Span<RDC::ShaderStageSPIRVData> p_spirv);
+
+private:
+	OfflineCompileTestResult offline_test_result;
+
+public:
+#endif
 
 	void set_export_mode(bool p_export_mode) { export_mode = p_export_mode; }
 	void set_device_profile(const MetalDeviceProfile *p_device_profile) { device_profile = p_device_profile; }
@@ -280,11 +325,11 @@ public:
 	MetalShaderReflection get_metal_shader_reflection() const;
 
 protected:
-	virtual uint32_t _from_bytes_reflection_extra_data(const uint8_t *p_bytes) override;
-	virtual uint32_t _from_bytes_reflection_binding_uniform_extra_data_start(const uint8_t *p_bytes) override;
-	virtual uint32_t _from_bytes_reflection_binding_uniform_extra_data(const uint8_t *p_bytes, uint32_t p_index) override;
-	virtual uint32_t _from_bytes_shader_extra_data_start(const uint8_t *p_bytes) override;
-	virtual uint32_t _from_bytes_shader_extra_data(const uint8_t *p_bytes, uint32_t p_index) override;
+	virtual bool _from_bytes_reflection_extra_data(ContainerReader &r_reader) override;
+	virtual bool _from_bytes_reflection_binding_uniform_extra_data_start(ContainerReader &r_reader) override;
+	virtual bool _from_bytes_reflection_binding_uniform_extra_data(ContainerReader &r_reader, uint32_t p_index) override;
+	virtual bool _from_bytes_shader_extra_data_start(ContainerReader &r_reader) override;
+	virtual bool _from_bytes_shader_extra_data(ContainerReader &r_reader, uint32_t p_index) override;
 
 	virtual uint32_t _to_bytes_reflection_extra_data(uint8_t *p_bytes) const override;
 	virtual uint32_t _to_bytes_reflection_binding_uniform_extra_data(uint8_t *p_bytes, uint32_t p_index) const override;
@@ -301,6 +346,7 @@ class RenderingShaderContainerFormatMetal : public RenderingShaderContainerForma
 	const MetalDeviceProfile *device_profile = nullptr;
 
 public:
+	virtual BitField<ShaderCompileFlags> supported_compile_flags() const override { return SHADER_COMPILE_FLAG_DISABLE_FAST_MATH; }
 	virtual Ref<RenderingShaderContainer> create_container() const override;
 	virtual ShaderLanguageVersion get_shader_language_version() const override;
 	virtual ShaderSpirvVersion get_shader_spirv_version() const override;

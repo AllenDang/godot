@@ -37,17 +37,31 @@
 
 #include <Metal/Metal.hpp>
 
+#ifdef TESTS_ENABLED
+class TestMetalCompletionAccess;
+#endif
+
 namespace MTL3 {
 
 class API_AVAILABLE(macos(11.0), ios(14.0), tvos(14.0)) RenderingDeviceDriverMetal final : public ::RenderingDeviceDriverMetal {
 	friend class MDCommandBuffer;
+#ifdef TESTS_ENABLED
+	friend class ::TestMetalCompletionAccess;
+#endif
 #pragma mark - Generic
 
 	NS::SharedPtr<MTL::CommandQueue> device_queue;
+	NS::SharedPtr<MTL::Event> queue_order_event;
+	std::atomic<uint64_t> committed_order_value{ 0 };
+	Mutex queue_order_mutex;
 
 	struct Fence {
 		NS::SharedPtr<MTL::SharedEvent> event;
 		uint64_t value = 0;
+		uint64_t last_recycled_value = 0;
+		bool armed = false;
+		bool observed = false;
+		LocalVector<CompletionRecord *> completion_records;
 		Fence(NS::SharedPtr<MTL::SharedEvent> p_event) :
 				event(p_event) {}
 		void signal(MTL::CommandBuffer *p_cb);
@@ -69,8 +83,11 @@ class API_AVAILABLE(macos(11.0), ios(14.0), tvos(14.0)) RenderingDeviceDriverMet
 	// Orders each timestamp encoder after the previous one, across command buffers.
 	NS::SharedPtr<MTL::Fence> timestamp_fence;
 
+	Error _execute_and_present_common(CommandQueueID, VectorView<SemaphoreID>, VectorView<CommandBufferID>, VectorView<SemaphoreID>, FenceID, VectorView<SwapChainID>, bool);
 	Error _execute_and_present_barriers(CommandQueueID p_cmd_queue, VectorView<SemaphoreID> p_wait_semaphores, VectorView<CommandBufferID> p_cmd_buffers, VectorView<SemaphoreID> p_cmd_semaphores, FenceID p_cmd_fence, VectorView<SwapChainID> p_swap_chains);
 	Error _execute_and_present(CommandQueueID p_cmd_queue, VectorView<SemaphoreID> p_wait_semaphores, VectorView<CommandBufferID> p_cmd_buffers, VectorView<SemaphoreID> p_cmd_semaphores, FenceID p_cmd_fence, VectorView<SwapChainID> p_swap_chains);
+	bool _qualification_incremental_fact_bound_impl(uint64_t p_graphs, uint32_t p_current, bool p_include_pending, uint32_t &r_main, uint32_t &r_copy) const;
+	uint32_t _qualification_native_call_bound_for_profile_impl(uint32_t p_main_slots, uint32_t p_worker_slots, uint32_t p_frames, bool p_include_pending) const;
 
 #ifdef MODULE_PERFCI_ENABLED
 	bool perfci_capturing = false;
@@ -85,10 +102,22 @@ protected:
 	void remove_residency_set_to_main_queue(MTL::ResidencySet *p_set) override API_AVAILABLE(macos(15.0), ios(18.0), tvos(18.0), visionos(2.0));
 
 public:
+	bool native_issue_bound(NativeIssueKind p_kind, uint32_t p_commands, uint32_t &r_bound) const override;
+	bool qualification_incremental_accounting_supported() const override { return true; }
+	uint64_t qualification_pending_completion_record_count() const override;
+	bool qualification_incremental_fact_bound(uint64_t p_graphs, uint32_t p_current, uint32_t &r_main, uint32_t &r_copy) const override;
+	bool qualification_incremental_fact_bound_idle(uint64_t p_graphs, uint32_t &r_main, uint32_t &r_copy) const override;
+	Error qualification_worker_source_quote(CommandBufferID p_command, QueueCallReport &r_prefix, uint32_t &r_future) const override;
+	uint32_t qualification_native_call_bound(uint32_t p_slots) const override;
+	uint32_t qualification_native_call_bound_for_profile(uint32_t p_main_slots, uint32_t p_worker_slots, uint32_t p_frames) const override;
+	uint32_t qualification_native_call_bound_for_profile_idle(uint32_t p_main_slots, uint32_t p_worker_slots, uint32_t p_frames) const override;
 	Error initialize(uint32_t p_device_index, uint32_t p_frame_count) override;
 
 	FenceID fence_create() override;
 	Error fence_wait(FenceID p_fence) override;
+	FencePollResult fence_poll(FenceID p_fence, uint64_t p_expected_submission_serial) override;
+	FencePollResult fence_wait_observed(FenceID p_fence, uint64_t p_expected_submission_serial) override;
+	Error fence_recycle(FenceID p_fence, uint64_t p_completed_serial) override;
 	void fence_free(FenceID p_fence) override;
 
 	SemaphoreID semaphore_create() override;
@@ -115,6 +144,17 @@ public:
 #pragma mark - Miscellaneous
 
 	String get_api_name() const override { return "Metal"; }
+
+	uint64_t encode_queue_order_wait(MTL::CommandBuffer *p_cb) const {
+		if (sync_mode != Barriers || !queue_order_event || !p_cb) {
+			return 0;
+		}
+		const uint64_t wait_val = committed_order_value.load(std::memory_order_acquire);
+		if (wait_val > 0) {
+			p_cb->encodeWait(queue_order_event.get(), wait_val);
+		}
+		return wait_val;
+	}
 
 	RenderingDeviceDriverMetal(RenderingContextDriverMetal *p_context_driver);
 	~RenderingDeviceDriverMetal();
