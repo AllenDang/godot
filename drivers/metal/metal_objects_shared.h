@@ -31,10 +31,13 @@
 #pragma once
 
 #include "drivers/metal/metal_allocator.h"
+#include "drivers/metal/metal_buffer_size_table.h"
 #include "drivers/metal/metal_device_properties.h"
 #include "drivers/metal/metal_utils.h"
 #include "drivers/metal/pixel_formats.h"
 #include "drivers/metal/sha256_digest.h"
+
+#include <atomic>
 
 #ifdef DEBUG_ENABLED
 #include "core/os/os.h"
@@ -132,6 +135,7 @@ public:
 	static constexpr uint32_t DEFAULT_BUFFER_SIZE = 512 * 1024;
 	static constexpr uint32_t MIN_BLOCK_SIZE = 16;
 	static constexpr uint32_t ALIGNMENT = 16;
+	static constexpr uint32_t IDLE_RESET_SHRINK_THRESHOLD = 4;
 
 	struct Allocation {
 		void *ptr = nullptr;
@@ -149,6 +153,8 @@ private:
 	LocalVector<uint32_t> heads;
 	uint32_t current_segment = 0;
 	uint32_t buffer_size = DEFAULT_BUFFER_SIZE;
+	uint32_t idle_resets = 0;
+	uint32_t max_used_during_idle = 1;
 
 	_FORCE_INLINE_ uint32_t alloc_segment() {
 		MetalBuffer segment = allocator->new_buffer(buffer_size, MTL::ResourceStorageModeShared | MTL::ResourceHazardTrackingModeUntracked);
@@ -167,10 +173,14 @@ public:
 			allocator(p_allocator), buffer_size(p_buffer_size) {}
 
 	~MDRingBuffer() {
-		for (MetalBuffer &segment : segments) {
-			allocator->free_buffer(segment);
+		if (allocator != nullptr) {
+			for (MetalBuffer &segment : segments) {
+				allocator->free_buffer(segment);
+			}
 		}
 	}
+
+	_FORCE_INLINE_ uint32_t get_segment_count() const { return segments.size(); }
 
 	/// Allocates a block of memory from the ring buffer.
 	/// Returns an Allocation with the pointer, buffer, and offset.
@@ -216,6 +226,38 @@ public:
 
 	/// Resets all segments for reuse. Call at frame boundaries when GPU work is complete.
 	_FORCE_INLINE_ void reset() {
+		if (segments.size() > 1) {
+			uint32_t used_count = 1;
+			for (uint32_t i = heads.size(); i > 1; --i) {
+				if (heads[i - 1] > 0) {
+					used_count = i;
+					break;
+				}
+			}
+			if (used_count >= segments.size()) {
+				idle_resets = 0;
+				max_used_during_idle = 1;
+			} else {
+				max_used_during_idle = MAX(max_used_during_idle, used_count);
+				idle_resets++;
+				if (idle_resets >= IDLE_RESET_SHRINK_THRESHOLD) {
+					const uint32_t keep = MIN(max_used_during_idle, segments.size());
+					if (allocator != nullptr) {
+						for (uint32_t i = segments.size(); i > keep; --i) {
+							allocator->free_buffer(segments[i - 1]);
+						}
+					}
+					segments.resize(keep);
+					cached_buffers.resize(keep);
+					heads.resize(keep);
+					idle_resets = 0;
+					max_used_during_idle = 1;
+				}
+			}
+		} else {
+			idle_resets = 0;
+			max_used_during_idle = 1;
+		}
 		for (uint32_t &head : heads) {
 			head = 0;
 		}
@@ -715,6 +757,7 @@ public:
 
 	virtual void compute_begin_pass() = 0;
 	virtual void compute_end_pass() = 0;
+	virtual void compute_memory_barrier() = 0;
 	virtual void compute_bind_uniform_sets(VectorView<RDD::UniformSetID> p_uniform_sets, RDD::ShaderID p_shader, uint32_t p_first_set_index, uint32_t p_set_count, uint32_t p_dynamic_offsets) = 0;
 	virtual void compute_dispatch(uint32_t p_x_groups, uint32_t p_y_groups, uint32_t p_z_groups) = 0;
 	virtual void compute_dispatch_indirect(RDD::BufferID p_indirect_buffer, uint64_t p_offset) = 0;
@@ -726,6 +769,28 @@ public:
 	virtual void clear_depth_stencil_texture(RDD::TextureID p_texture, RDD::TextureLayout p_texture_layout, float p_depth, uint8_t p_stencil, const RDD::TextureSubresourceRange &p_subresources) = 0;
 	virtual void clear_buffer(RDD::BufferID p_buffer, uint64_t p_offset, uint64_t p_size) = 0;
 	virtual void copy_buffer(RDD::BufferID p_src_buffer, RDD::BufferID p_dst_buffer, VectorView<RDD::BufferCopyRegion> p_regions) = 0;
+	virtual void copy_buffer_batch(VectorView<RDD::BufferBatchCopy> p_copies) = 0;
+	virtual bool wave_status_gather(
+			RDD::BufferID p_dst_status_buffer,
+			uint64_t p_dst_slot_byte_offset,
+			uint64_t p_wave_exec_seq,
+			uint32_t p_fault_count,
+			uint32_t p_gate_count,
+			uint32_t p_count_count,
+			VectorView<RDD::WaveStatusGatherDesc> p_gathers,
+			RDD::WaveCompletionCallback p_completion_callback,
+			void *p_completion_userdata) {
+		(void)p_dst_status_buffer;
+		(void)p_dst_slot_byte_offset;
+		(void)p_wave_exec_seq;
+		(void)p_fault_count;
+		(void)p_gate_count;
+		(void)p_count_count;
+		(void)p_gathers;
+		(void)p_completion_callback;
+		(void)p_completion_userdata;
+		return false;
+	}
 	virtual void copy_texture(RDD::TextureID p_src_texture, RDD::TextureID p_dst_texture, VectorView<RDD::TextureCopyRegion> p_regions) = 0;
 	virtual void copy_buffer_to_texture(RDD::BufferID p_src_buffer, RDD::TextureID p_dst_texture, VectorView<RDD::BufferTextureCopyRegion> p_regions) = 0;
 	virtual void copy_texture_to_buffer(RDD::TextureID p_src_texture, RDD::BufferID p_dst_buffer, VectorView<RDD::BufferTextureCopyRegion> p_regions) = 0;
@@ -787,6 +852,7 @@ struct API_AVAILABLE(macos(11.0), ios(14.0), tvos(14.0), visionos(2.0)) UniformS
 	LocalVector<UniformInfo> uniforms;
 	LocalVector<uint32_t> dynamic_uniforms;
 	uint32_t buffer_size = 0;
+	MetalBufferSizeTable buffer_sizes;
 };
 
 class API_AVAILABLE(macos(11.0), ios(14.0), tvos(14.0), visionos(2.0)) DynamicOffsetLayout {
@@ -830,9 +896,16 @@ enum class ShaderLoadStrategy {
 	IMMEDIATE,
 	LAZY,
 
-	/// The default strategy is to load the shader immediately.
-	DEFAULT = IMMEDIATE,
+	/// Default to lazy shader library compilation so unused variants do not
+	/// eagerly compile Metal AIR / resident MTLLibrary objects at startup.
+	DEFAULT = LAZY,
 };
+
+NS::SharedPtr<MTL::CompileOptions> make_shader_compile_options(uint32_t p_msl_version, bool p_logging, bool p_invariance, bool p_disable_fast_math);
+
+#ifdef TESTS_ENABLED
+Dictionary observe_shader_compile_options(MTL::CompileOptions *p_options);
+#endif
 
 /// A Metal shader library.
 class MDLibrary : public std::enable_shared_from_this<MDLibrary> {
@@ -843,8 +916,35 @@ protected:
 
 public:
 	virtual ~MDLibrary();
+#ifdef TESTS_ENABLED
+	uint64_t audit_creation_seq() const;
+#endif
 
+	virtual bool retire_ready_nonblocking() const { return true; }
+	virtual void start_async_compile(dispatch_group_t p_group = nullptr) {}
+	struct AirCacheSpec {
+		String path;
+		uint32_t msl_version = 0;
+		bool position_invariant = false;
+		bool disable_fast_math = false;
+	};
+	virtual void set_air_cache_spec(const AirCacheSpec &p_spec) {}
+	virtual const AirCacheSpec *get_air_cache_spec() const { return nullptr; }
+	virtual bool was_loaded_from_air_cache() const { return false; }
+	virtual bool try_claim_air_compile() { return false; }
+	virtual bool copy_decompressed_source(Vector<uint8_t> &r_out) const { return false; }
+	const SHA256Digest *get_cache_key() const;
 	virtual MTL::Library *get_library() = 0;
+	virtual NS::SharedPtr<MTL::Library> acquire_library();
+	virtual bool release_loaded_library() { return false; }
+	virtual bool is_library_loaded() const { return true; }
+	virtual bool is_library_loading_or_loaded() const { return is_library_loaded(); }
+	virtual uint32_t get_stored_source_bytes() const { return 0; }
+	virtual bool is_lazy_library() const { return false; }
+	virtual void mark_used_frame(uint32_t) {}
+	virtual uint32_t get_last_used_frame() const { return 0; }
+	virtual uint32_t get_load_count() const { return 0; }
+	static uint64_t get_total_lazy_libraries_loaded();
 	virtual NS::Error *get_error() = 0;
 	virtual void set_label(NS::String *p_label);
 
@@ -854,6 +954,14 @@ public:
 			MTL::CompileOptions *p_options,
 			ShaderLoadStrategy p_strategy);
 
+	static std::shared_ptr<MDLibrary> create_lazy_compressed(ShaderCacheEntry *p_entry,
+			MTL::Device *p_device,
+			const Vector<uint8_t> &p_compressed_bytes,
+			uint32_t p_decompressed_size,
+			uint32_t p_source_size,
+			uint32_t p_compression_flags,
+			MTL::CompileOptions *p_options);
+
 	static std::shared_ptr<MDLibrary> create(ShaderCacheEntry *p_entry,
 			MTL::Device *p_device,
 			dispatch_data_t p_data);
@@ -862,10 +970,14 @@ public:
 /// A cache entry for a Metal shader library.
 struct ShaderCacheEntry {
 	RenderingDeviceDriverMetal &owner;
-	/// A hash of the Metal shader source code.
+	/// A versioned digest of source, compile policy, target and library origin.
 	SHA256Digest key;
 	CharString name;
 	RDC::ShaderStage stage = RDC::SHADER_STAGE_VERTEX;
+#ifdef TESTS_ENABLED
+	Dictionary audit_context;
+	std::atomic<uint64_t> creation_seq{ 0 };
+#endif
 	/// Weak reference to the library; allows cache lookup without preventing cleanup.
 	std::weak_ptr<MDLibrary> library;
 
@@ -894,6 +1006,11 @@ public:
 	MDShader(CharString p_name, Vector<UniformSet> p_sets, bool p_uses_argument_buffers) :
 			name(p_name), sets(p_sets), uses_argument_buffers(p_uses_argument_buffers) {}
 	virtual ~MDShader() = default;
+	virtual bool is_compute() const { return false; }
+	virtual void collect_libraries(std::shared_ptr<MDLibrary> &r_a, std::shared_ptr<MDLibrary> &r_b) const {
+		r_a.reset();
+		r_b.reset();
+	}
 };
 
 class API_AVAILABLE(macos(11.0), ios(14.0), tvos(14.0), visionos(2.0)) MDComputeShader final : public MDShader {
@@ -901,8 +1018,17 @@ public:
 	MTL::Size local = {};
 
 	std::shared_ptr<MDLibrary> kernel;
+	bool has_specialization_constants = false;
+	bool has_library_key = false;
+	SHA256Digest library_key = {};
+	NS::SharedPtr<MTL::ComputePipelineState> cached_unspecialized_pso;
 
 	MDComputeShader(CharString p_name, Vector<UniformSet> p_sets, bool p_uses_argument_buffers, std::shared_ptr<MDLibrary> p_kernel);
+	bool is_compute() const override { return true; }
+	void collect_libraries(std::shared_ptr<MDLibrary> &r_a, std::shared_ptr<MDLibrary> &r_b) const override {
+		r_a = kernel;
+		r_b.reset();
+	}
 };
 
 class API_AVAILABLE(macos(11.0), ios(14.0), tvos(14.0), visionos(2.0)) MDRenderShader final : public MDShader {
@@ -913,8 +1039,13 @@ public:
 	};
 
 	bool needs_view_mask_buffer = false;
+	bool modules_destroyed = false;
+	uint32_t fragment_output_mask = 0;
+	bool has_msl_fragment_color_output = false;
+	std::atomic<bool> has_cached_pso{ false };
 	bool needs_debug_logging = false;
 	bool frag_is_position_invariant = false;
+	bool frag_disable_fast_math = false;
 	uint32_t msl_version = 0;
 
 	PackedByteArray frag_compressed_code;
@@ -933,6 +1064,15 @@ public:
 			bool p_needs_view_mask_buffer,
 			bool p_uses_argument_buffers,
 			std::shared_ptr<MDLibrary> p_vert, std::shared_ptr<MDLibrary> p_frag);
+	void collect_libraries(std::shared_ptr<MDLibrary> &r_a, std::shared_ptr<MDLibrary> &r_b) const override {
+		if (!modules_destroyed) {
+			r_a = vert;
+			r_b = frag;
+		} else {
+			r_a.reset();
+			r_b.reset();
+		}
+	}
 };
 
 #pragma mark - Uniform Set
@@ -1006,7 +1146,7 @@ public:
 	NS::SharedPtr<MTL::DepthStencilState> depth_stencil;
 	SampleCount sample_count = SampleCount1;
 
-	struct {
+	struct RasterState {
 		MTL::CullMode cull_mode = MTL::CullModeNone;
 		MTL::TriangleFillMode fill_mode = MTL::TriangleFillModeFill;
 		MTL::DepthClipMode clip_mode = MTL::DepthClipModeClip;

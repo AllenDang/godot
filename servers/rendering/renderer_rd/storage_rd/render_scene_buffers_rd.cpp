@@ -34,6 +34,8 @@
 #include "core/object/class_db.h"
 #include "core/os/os.h"
 #include "servers/rendering/renderer_rd/storage_rd/light_storage.h"
+#include "servers/rendering/renderer_rd/storage_rd/particles_collision_scene_rd.h"
+#include "servers/rendering/renderer_rd/storage_rd/particles_storage.h"
 #include "servers/rendering/renderer_rd/storage_rd/texture_storage.h"
 #include "servers/rendering/rendering_device_binds.h"
 #include "servers/rendering/rendering_server.h" // IWYU pragma: keep // Needed to bind RSE enums.
@@ -43,6 +45,14 @@ RenderSceneBuffersRD::RenderSceneBuffersRD() {
 }
 
 RenderSceneBuffersRD::~RenderSceneBuffersRD() {
+	if (render_target.is_valid()) {
+		if (RendererRD::ParticlesStorage *ps = RendererRD::ParticlesStorage::get_singleton()) {
+			if (RendererRD::ParticlesCollisionSceneRD *cs = ps->get_collision_scene_rd()) {
+				cs->invalidate_render_target_depth_snapshot(render_target, false);
+			}
+		}
+	}
+
 	cleanup();
 
 	data_buffers.clear();
@@ -143,6 +153,14 @@ void RenderSceneBuffersRD::update_samplers() {
 }
 
 void RenderSceneBuffersRD::cleanup() {
+	if (render_target.is_valid()) {
+		if (RendererRD::ParticlesStorage *ps = RendererRD::ParticlesStorage::get_singleton()) {
+			if (RendererRD::ParticlesCollisionSceneRD *cs = ps->get_collision_scene_rd()) {
+				cs->invalidate_render_target_depth_snapshot(render_target, true);
+			}
+		}
+	}
+
 	// Free our data buffers (but don't destroy them)
 	for (KeyValue<StringName, Ref<RenderBufferCustomDataRD>> &E : data_buffers) {
 		E.value->free_data();
@@ -217,7 +235,10 @@ void RenderSceneBuffersRD::configure(const RenderSceneBuffersConfiguration *p_co
 	} else {
 		base_data_format = force_hdr ? RD::DATA_FORMAT_R16G16B16A16_SFLOAT : preferred_data_format;
 	}
-	create_texture(RB_SCOPE_BUFFERS, RB_TEX_COLOR, get_base_data_format(), get_color_usage_bits(resolve_target, false, color_needs_storage));
+	// Mark RB_TEX_COLOR discardable so merged subpass post-process skips full-res HDR DRAM writeback
+	// on TBDR GPUs (RDG _check_discardable_attachment_dependency auto-promotes back to STORE whenever
+	// used_screen_texture or a separate post-process/composite pass reads it).
+	create_texture(RB_SCOPE_BUFFERS, RB_TEX_COLOR, get_base_data_format(), get_color_usage_bits(resolve_target, false, color_needs_storage), RD::TEXTURE_SAMPLES_1, Size2i(), 0, 1, true, true);
 
 	// TODO: Detect when it is safe to use RD::TEXTURE_USAGE_TRANSIENT_BIT for RB_TEX_DEPTH, RB_TEX_COLOR_MSAA and/or RB_TEX_DEPTH_MSAA.
 	// (it means we cannot sample from it, we cannot copy from/to it) to save VRAM (and maybe performance too).
@@ -753,7 +774,17 @@ RID RenderSceneBuffersRD::get_depth_msaa_subsampled() {
 	tf.height = internal_size.y;
 	tf.array_layers = view_count;
 	tf.samples = msaa_to_samples(msaa_3d);
-	tf.usage_bits = get_depth_usage_bits(false, true, can_be_storage);
+#if defined(ANDROID_ENABLED)
+	if (!can_be_storage && RD::get_singleton()->has_feature(RD::SUPPORTS_FRAMEBUFFER_DEPTH_RESOLVE)) {
+		// Subsampled MSAA depth is only bound inside FB_CONFIG_RENDER_AND_POST_PASS
+		// (never sampled by MobileFog or resolve_depth_raster), so LAZILY_ALLOCATED
+		// TRANSIENT_BIT avoids physical DRAM backing while staying VUID-00963 clean.
+		tf.usage_bits = RD::TEXTURE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT | RD::TEXTURE_USAGE_TRANSIENT_BIT;
+	} else
+#endif
+	{
+		tf.usage_bits = get_depth_usage_bits(false, true, can_be_storage);
+	}
 	tf.is_discardable = true;
 	tf.is_subsampled = true;
 
@@ -764,7 +795,16 @@ RID RenderSceneBuffersRD::get_depth_msaa_subsampled() {
 
 void RenderSceneBuffersRD::ensure_upscaled() {
 	if (!has_upscaled_texture()) {
-		uint32_t usage_bits = RD::TEXTURE_USAGE_SAMPLING_BIT | RD::TEXTURE_USAGE_STORAGE_BIT | RD::TEXTURE_USAGE_COLOR_ATTACHMENT_BIT | RD::TEXTURE_USAGE_INPUT_ATTACHMENT_BIT;
+		// Only set STORAGE_BIT when Forward+ or a compute/MetalFX temporal upscaler writes
+		// RB_TEX_COLOR_UPSCALED via storage image; omitting STORAGE_BIT on ForwardMobile
+		// preserves Mali AFBC and Adreno UBWC lossless framebuffer compression.
+		const bool needs_storage = can_be_storage ||
+				scaling_3d_mode == RSE::VIEWPORT_SCALING_3D_MODE_FSR2 ||
+				scaling_3d_mode == RSE::VIEWPORT_SCALING_3D_MODE_METALFX_TEMPORAL;
+		uint32_t usage_bits = RD::TEXTURE_USAGE_SAMPLING_BIT | RD::TEXTURE_USAGE_COLOR_ATTACHMENT_BIT | RD::TEXTURE_USAGE_INPUT_ATTACHMENT_BIT;
+		if (needs_storage) {
+			usage_bits |= RD::TEXTURE_USAGE_STORAGE_BIT;
+		}
 		RD::DataFormat upscaled_fmt = get_base_data_format();
 		if (!RD::get_singleton()->texture_is_format_supported_for_usage(upscaled_fmt, usage_bits)) {
 			upscaled_fmt = RD::DATA_FORMAT_R16G16B16A16_SFLOAT;
@@ -914,10 +954,27 @@ RID RenderSceneBuffersRD::get_velocity_depth_buffer() {
 uint32_t RenderSceneBuffersRD::get_color_usage_bits(bool p_resolve, bool p_msaa, bool p_storage) {
 	DEV_ASSERT((!p_resolve && !p_msaa) || (p_resolve != p_msaa));
 
-	uint32_t usage_bits = RD::TEXTURE_USAGE_SAMPLING_BIT | RD::TEXTURE_USAGE_COLOR_ATTACHMENT_BIT | RD::TEXTURE_USAGE_INPUT_ATTACHMENT_BIT;
 	if (p_msaa) {
-		usage_bits |= RD::TEXTURE_USAGE_CAN_COPY_FROM_BIT;
-	} else if (p_resolve) {
+#if defined(ANDROID_ENABLED) || defined(IOS_ENABLED)
+		if (!p_storage) {
+			// On ForwardMobile, MSAA color is resolved in-pass via resolve_attachments and never
+			// sampled or copied via texture_resolve_multisample. On Vulkan (Android), LAZILY_ALLOCATED
+			// TRANSIENT_BIT avoids physical DRAM on single-pass frames while lazily backing pages if a
+			// split pass requires STORE+LOAD. On Metal (iOS), omit TRANSIENT_BIT so split opaque->alpha
+			// or MobileFog passes never hit StorageModeMemoryless LoadActionDontCare (is_discardable=true
+			// already elides writeback on single-pass frames).
+#if defined(ANDROID_ENABLED)
+			return RD::TEXTURE_USAGE_COLOR_ATTACHMENT_BIT | RD::TEXTURE_USAGE_INPUT_ATTACHMENT_BIT | RD::TEXTURE_USAGE_TRANSIENT_BIT;
+#else
+			return RD::TEXTURE_USAGE_COLOR_ATTACHMENT_BIT | RD::TEXTURE_USAGE_INPUT_ATTACHMENT_BIT;
+#endif
+		}
+#endif
+		return RD::TEXTURE_USAGE_SAMPLING_BIT | RD::TEXTURE_USAGE_COLOR_ATTACHMENT_BIT | RD::TEXTURE_USAGE_INPUT_ATTACHMENT_BIT | RD::TEXTURE_USAGE_CAN_COPY_FROM_BIT;
+	}
+
+	uint32_t usage_bits = RD::TEXTURE_USAGE_SAMPLING_BIT | RD::TEXTURE_USAGE_COLOR_ATTACHMENT_BIT | RD::TEXTURE_USAGE_INPUT_ATTACHMENT_BIT;
+	if (p_resolve) {
 		usage_bits |= RD::TEXTURE_USAGE_CAN_COPY_TO_BIT | (p_storage ? RD::TEXTURE_USAGE_STORAGE_BIT : 0);
 	} else {
 		usage_bits |= (p_storage ? RD::TEXTURE_USAGE_STORAGE_BIT : 0);
@@ -945,6 +1002,11 @@ uint32_t RenderSceneBuffersRD::get_depth_usage_bits(bool p_resolve, bool p_msaa,
 
 	uint32_t usage_bits = RD::TEXTURE_USAGE_SAMPLING_BIT;
 	if (p_msaa) {
+		// Note: RB_TEX_DEPTH_MSAA intentionally keeps SAMPLING_BIT (omitting TRANSIENT_BIT)
+		// because MobileFog::composite() samples get_depth_msaa() via sampler2DMS (and
+		// CompositorEffects can query get_depth_texture(true)); VUID-VkImageCreateInfo-usage-00963
+		// forbids combining TRANSIENT_ATTACHMENT_BIT with SAMPLED_BIT. is_discardable=true on
+		// RB_TEX_DEPTH_MSAA already elides DRAM writeback via storeOp=DONT_CARE when unread.
 		usage_bits |= RD::TEXTURE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT | RD::TEXTURE_USAGE_CAN_COPY_FROM_BIT;
 	} else if (p_resolve) {
 		usage_bits |= RD::TEXTURE_USAGE_CAN_COPY_TO_BIT;

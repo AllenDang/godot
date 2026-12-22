@@ -34,6 +34,8 @@
 #include "core/math/math_defs.h"
 #include "servers/rendering/renderer_rd/forward_mobile/render_forward_mobile.h"
 #include "servers/rendering/renderer_rd/renderer_compositor_rd.h"
+#include "servers/rendering/renderer_rd/storage_rd/external_output_config.h"
+#include "servers/rendering/renderer_rd/storage_rd/external_output_packet.h"
 #include "servers/rendering/renderer_rd/storage_rd/material_storage.h"
 
 using namespace RendererSceneRenderImplementation;
@@ -41,6 +43,16 @@ using namespace RendererSceneRenderImplementation;
 /* ShaderData */
 
 void SceneShaderForwardMobile::ShaderData::set_code(const String &p_code) {
+	// Invalidate before every early exit; an old successful source is not this one.
+	native_features_version = RID();
+	native_features_need_inverse = false;
+	native_material_recipe_rejections = UINT32_MAX;
+	native_writes_depth = false;
+	native_writes_clip_scale = false;
+	// Accepted original workers read this ShaderData until their task returns.
+	// Join and retire their cache before changing inputs, including early exits.
+	pipeline_hash_map.clear_pipelines();
+
 	//compile
 
 	code = p_code;
@@ -53,6 +65,8 @@ void SceneShaderForwardMobile::ShaderData::set_code(const String &p_code) {
 	}
 
 	ShaderCompiler::GeneratedCode gen_code;
+	bool uses_inverse_model_matrix = false;
+	bool uses_alpha_hash = false;
 
 	blend_mode = BLEND_MODE_MIX;
 	depth_test_disabledi = 0;
@@ -76,6 +90,7 @@ void SceneShaderForwardMobile::ShaderData::set_code(const String &p_code) {
 	wireframe = false;
 
 	unshaded = false;
+	shadows_disabled = false;
 	uses_vertex = false;
 	uses_sss = false;
 	uses_transmittance = false;
@@ -87,6 +102,7 @@ void SceneShaderForwardMobile::ShaderData::set_code(const String &p_code) {
 	writes_modelview_or_projection = false;
 	uses_world_coordinates = false;
 	uses_particle_trails = false;
+	instance192_unqualified_vertex_modes = false;
 
 	int depth_drawi = DEPTH_DRAW_OPAQUE;
 
@@ -122,13 +138,18 @@ void SceneShaderForwardMobile::ShaderData::set_code(const String &p_code) {
 	actions.render_mode_values["cull_back"] = Pair<int *, int>(&cull_mode, RSE::CULL_MODE_BACK);
 
 	actions.render_mode_flags["unshaded"] = &unshaded;
+	actions.render_mode_flags["shadows_disabled"] = &shadows_disabled;
 	actions.render_mode_flags["wireframe"] = &wireframe;
 	actions.render_mode_flags["particle_trails"] = &uses_particle_trails;
+	actions.render_mode_flags["skip_vertex_transform"] = &instance192_unqualified_vertex_modes;
+	actions.write_flag_pointers["MODEL_MATRIX"] = &instance192_unqualified_vertex_modes;
+	actions.write_flag_pointers["POSITION"] = &instance192_unqualified_vertex_modes;
 	actions.render_mode_flags["world_vertex_coords"] = &uses_world_coordinates;
 
 	actions.usage_flag_pointers["ALPHA"] = &uses_alpha;
 	actions.usage_flag_pointers["ALPHA_SCISSOR_THRESHOLD"] = &uses_alpha_clip;
-	actions.usage_flag_pointers["ALPHA_HASH_SCALE"] = &uses_alpha_clip;
+	actions.usage_flag_pointers["ALPHA_HASH_SCALE"] = &uses_alpha_hash;
+	actions.usage_flag_pointers["INV_MODEL_MATRIX"] = &uses_inverse_model_matrix;
 	actions.usage_flag_pointers["ALPHA_ANTIALIASING_EDGE"] = &uses_alpha_antialiasing;
 	actions.usage_flag_pointers["ALPHA_TEXTURE_COORDINATE"] = &uses_alpha_antialiasing;
 	actions.render_mode_flags["depth_prepass_alpha"] = &uses_depth_prepass_alpha;
@@ -154,6 +175,8 @@ void SceneShaderForwardMobile::ShaderData::set_code(const String &p_code) {
 	actions.write_flag_pointers["MODELVIEW_MATRIX"] = &writes_modelview_or_projection;
 	actions.write_flag_pointers["PROJECTION_MATRIX"] = &writes_modelview_or_projection;
 	actions.write_flag_pointers["VERTEX"] = &uses_vertex;
+	actions.write_flag_pointers["DEPTH"] = &native_writes_depth;
+	actions.write_flag_pointers["Z_CLIP_SCALE"] = &native_writes_clip_scale;
 	actions.write_flag_pointers["TANGENT"] = &writes_tangent;
 	actions.write_flag_pointers["BINORMAL"] = &writes_tangent;
 
@@ -173,8 +196,12 @@ void SceneShaderForwardMobile::ShaderData::set_code(const String &p_code) {
 
 	actions.uniforms = &uniforms;
 
-	MutexLock lock(SceneShaderForwardMobile::singleton_mutex);
-	Error err = SceneShaderForwardMobile::singleton->compiler.compile(RSE::SHADER_SPATIAL, code, &actions, path, gen_code);
+	Error err = OK;
+	{
+		MutexLock lock(SceneShaderForwardMobile::singleton_mutex);
+		ERR_FAIL_NULL(SceneShaderForwardMobile::singleton);
+		err = SceneShaderForwardMobile::singleton->compiler.compile(RSE::SHADER_SPATIAL, code, &actions, path, gen_code);
+	}
 
 	if (err != OK) {
 		if (version.is_valid()) {
@@ -183,6 +210,9 @@ void SceneShaderForwardMobile::ShaderData::set_code(const String &p_code) {
 		}
 		ERR_FAIL_MSG("Shader compilation failed.");
 	}
+
+	// Preserve the original alpha-clip union while tracking hash exactly.
+	uses_alpha_clip |= uses_alpha_hash;
 
 	if (version.is_null()) {
 		version = SceneShaderForwardMobile::singleton->shader.version_create(false);
@@ -257,14 +287,57 @@ void SceneShaderForwardMobile::ShaderData::set_code(const String &p_code) {
 	ubo_offsets = gen_code.uniform_offsets;
 	texture_uniforms = gen_code.texture_uniforms;
 
-	pipeline_hash_map.clear_pipelines();
-
 	// If any form of Alpha Antialiasing is enabled, set the blend mode to alpha to coverage.
 	if (alpha_antialiasing_mode != ALPHA_ANTIALIASING_OFF) {
 		blend_mode = BLEND_MODE_ALPHA_TO_COVERAGE;
 	}
 
 	uses_blend_alpha = blend_mode_uses_blend_alpha(BlendMode(blend_mode));
+	if (version.is_valid()) {
+		native_features_need_inverse = uses_inverse_model_matrix || uses_alpha_hash;
+		native_material_recipe_rejections = 0;
+		auto reject = [&](bool condition, NativeMaterialRecipeRejection reason) {
+			if (condition) {
+				native_material_recipe_rejections |= reason;
+			}
+		};
+		reject(uses_vertex, MATERIAL_RECIPE_VERTEX_WRITE);
+		reject(!instance192_shader_supported(), MATERIAL_RECIPE_VERTEX_MODE);
+		reject(uses_alpha || uses_blend_alpha || uses_alpha_clip || uses_alpha_hash || uses_alpha_antialiasing || uses_depth_prepass_alpha || alpha_antialiasing_mode != ALPHA_ANTIALIASING_OFF, MATERIAL_RECIPE_ALPHA);
+		reject(uses_discard, MATERIAL_RECIPE_DISCARD);
+		reject(uses_time || uses_vertex_time || uses_fragment_time, MATERIAL_RECIPE_TIME);
+		reject(native_writes_depth || depth_test == DEPTH_TEST_ENABLED_INVERTED, MATERIAL_RECIPE_DEPTH_WRITE);
+		reject(native_writes_clip_scale, MATERIAL_RECIPE_CLIP_WRITE);
+		reject(depth_draw != DEPTH_DRAW_OPAQUE || depth_test != DEPTH_TEST_ENABLED, MATERIAL_RECIPE_DEPTH_MODE);
+		reject(uses_screen_texture || uses_depth_texture || uses_normal_texture, MATERIAL_RECIPE_FRAMEBUFFER_READ);
+		reject(stencil_enabled, MATERIAL_RECIPE_STENCIL);
+		reject(wireframe, MATERIAL_RECIPE_WIREFRAME);
+		reject(cull_mode != RSE::CULL_MODE_BACK && cull_mode != RSE::CULL_MODE_DISABLED, MATERIAL_RECIPE_CULL_SCOPE);
+		native_features_version = version;
+	}
+}
+
+Error SceneShaderForwardMobile::ShaderData::get_native_instance192_shader_features(NativeInstance192ShaderFeatures &r_features) const {
+	if (native_features_version.is_null() || native_features_version != version) {
+		return ERR_UNAVAILABLE;
+	}
+	NativeInstance192ShaderFeatures features;
+	features.shader = &SceneShaderForwardMobile::singleton->shader;
+	features.version = native_features_version;
+	features.needs_inverse = native_features_need_inverse;
+	features.zero_displacement = instance192_shader_supported() && !uses_vertex;
+	features.material_recipe_rejections = native_material_recipe_rejections;
+	// Exact same native classifier as external packet selection. Explicit wire
+	// constants, never renderer pass-enum casts or Early/Late phase guesses.
+	using Output = RendererRD::ExternalOutputConfig;
+	const bool transparent = uses_alpha_pass();
+	features.output_pass_mask = transparent ? Output::PASS_TRANSPARENT : Output::PASS_OPAQUE;
+	if (!transparent || uses_depth_in_alpha_pass()) {
+		features.output_pass_mask |= Output::PASS_DEPTH | Output::PASS_SHADOW;
+	}
+	features.output_pass_mask |= Output::PASS_PROBE;
+	r_features = features;
+	return OK;
 }
 
 bool SceneShaderForwardMobile::ShaderData::is_animated() const {
@@ -298,23 +371,78 @@ Pair<ShaderRD *, RID> SceneShaderForwardMobile::ShaderData::get_native_shader_an
 }
 
 void SceneShaderForwardMobile::ShaderData::_create_pipeline(PipelineKey p_pipeline_key) {
-#if PRINT_PIPELINE_COMPILATION_KEYS
-	print_line(
-			"HASH:", p_pipeline_key.hash(),
-			"VERSION:", version,
-			"VERTEX:", p_pipeline_key.vertex_format_id,
-			"FRAMEBUFFER:", p_pipeline_key.framebuffer_format_id,
-			"CULL:", p_pipeline_key.cull_mode,
-			"PRIMITIVE:", p_pipeline_key.primitive_type,
-			"VERSION:", p_pipeline_key.version,
-			"SPEC PACKED #0:", p_pipeline_key.shader_specialization.packed_0,
-			"SPEC PACKED #1:", p_pipeline_key.shader_specialization.packed_1,
-			"SPEC PACKED #2:", p_pipeline_key.shader_specialization.packed_2,
-			"RENDER PASS:", p_pipeline_key.render_pass,
-			"WIREFRAME:", p_pipeline_key.wireframe);
-#endif
+	RID pipeline = create_native_pipeline(p_pipeline_key);
+	if (pipeline.is_valid()) {
+		pipeline_hash_map.add_compiled_pipeline(p_pipeline_key.hash(), pipeline);
+	}
+}
 
+Error SceneShaderForwardMobile::ShaderData::get_external_pipeline_key(const RendererRD::ExternalPacketPipelineRequest &request, RSE::PrimitiveType p_primitive,
+		bool p_instance192, bool p_indexed144, bool p_transparent, PipelineKey &r_key, bool p_instance64) {
+	using namespace RendererRD;
+	if (request.backend != ExternalPacketPipelineRequest::Backend::MOBILE || request.view_count != 1 ||
+			request.version >= SceneShaderForwardMobile::SHADER_VERSION_MAX || p_primitive >= RSE::PRIMITIVE_MAX ||
+			(p_instance64 && (!p_instance192 || p_indexed144))) {
+		return ERR_INVALID_PARAMETER;
+	}
+	PipelineKey key = {};
+	key.version = static_cast<SceneShaderForwardMobile::ShaderVersion>(request.version);
+	key.framebuffer_format_id = request.framebuffer_format;
+	key.primitive_type = p_primitive;
+	key.wireframe = request.wireframe;
+	key.instance192 = p_instance192;
+	key.instance64 = p_instance64;
+	key.indexed144 = p_indexed144;
+	constexpr uint32_t kAllowedColorFlags =
+			SceneShaderForwardMobile::EXTERNAL_COLOR_FLAG_UBERSHADER |
+			SceneShaderForwardMobile::EXTERNAL_COLOR_FLAG_HALF_RES_ADD_ZERO_ALPHA;
+	if (request.color_flags & ~kAllowedColorFlags) {
+		return ERR_INVALID_PARAMETER;
+	}
+	const bool use_ubershader = (request.color_flags & SceneShaderForwardMobile::EXTERNAL_COLOR_FLAG_UBERSHADER) != 0;
+	key.ubershader = use_ubershader;
+	key.half_res_add_zero_alpha = (request.color_flags & SceneShaderForwardMobile::EXTERNAL_COLOR_FLAG_HALF_RES_ADD_ZERO_ALPHA) != 0 &&
+			blend_mode == BLEND_MODE_ADD;
+	if (use_ubershader) {
+		key.shader_specialization = {};
+	} else {
+		key.shader_specialization.packed_0 = request.specialization[0];
+		key.shader_specialization.packed_1 = request.specialization[1];
+	}
+
+	const bool color = request.pass == ExternalPacketPass::OPAQUE || request.pass == ExternalPacketPass::TRANSPARENT || request.pass == ExternalPacketPass::PROBE;
+	if (color) {
+		if (!SceneShaderForwardMobile::ShaderData::external_color_version_supported(key.version, p_transparent)) {
+			return ERR_INVALID_PARAMETER;
+		}
+	} else if (request.pass == ExternalPacketPass::MOTION) {
+		if (p_transparent || (key.version != SceneShaderForwardMobile::SHADER_VERSION_MOTION_VECTORS && key.version != SceneShaderForwardMobile::SHADER_VERSION_MOTION_VECTORS_MULTIVIEW)) {
+			return ERR_INVALID_PARAMETER;
+		}
+	} else if (key.version != SceneShaderForwardMobile::SHADER_VERSION_SHADOW_PASS && key.version != SceneShaderForwardMobile::SHADER_VERSION_SHADOW_PASS_DP) {
+		return ERR_INVALID_PARAMETER;
+	}
+	if (!use_ubershader) {
+		static_assert(sizeof(key.shader_specialization.packed_2) == sizeof(request.specialization[2]));
+		memcpy(&key.shader_specialization.packed_2, &request.specialization[2], sizeof(request.specialization[2]));
+	}
+	key.render_pass = request.subpass;
+	const auto cull = request.pass == ExternalPacketPass::SHADOW && request.double_sided_shadow ? SceneShaderForwardMobile::ShaderData::CULL_VARIANT_DOUBLE_SIDED : (request.reverse_cull ? SceneShaderForwardMobile::ShaderData::CULL_VARIANT_REVERSED : SceneShaderForwardMobile::ShaderData::CULL_VARIANT_NORMAL);
+	key.cull_mode = get_cull_mode_from_cull_variant(cull);
+	r_key = key;
+	return OK;
+}
+
+SceneShaderForwardMobile::ShaderData::NativePipelineValueState SceneShaderForwardMobile::ShaderData::_build_native_pipeline_value_state(
+		PipelineKey p_pipeline_key, RD::TextureSamples p_samples, bool p_emulate_point_size, bool p_depth_prepass) const {
 	RD::PipelineColorBlendState::Attachment blend_attachment = blend_mode_to_blend_attachment(BlendMode(blend_mode));
+	if (p_pipeline_key.half_res_add_zero_alpha && blend_mode == BLEND_MODE_ADD) {
+		// Exact Porter-Duff Over+Plus monoid inside the unified premultiplied half-res RGBA16F
+		// buffer: keep RGB additive (SRC_ALPHA, ONE) while preserving destination alpha (ZERO, ONE)
+		// so subsequent bilateral premul composite adds light without darkening background pixels.
+		blend_attachment.src_alpha_blend_factor = RD::BLEND_FACTOR_ZERO;
+		blend_attachment.dst_alpha_blend_factor = RD::BLEND_FACTOR_ONE;
+	}
 	RD::PipelineColorBlendState blend_state_blend;
 	blend_state_blend.attachments.push_back(blend_attachment);
 	RD::PipelineColorBlendState blend_state_opaque = RD::PipelineColorBlendState::create_disabled(1);
@@ -386,7 +514,7 @@ void SceneShaderForwardMobile::ShaderData::_create_pipeline(PipelineKey p_pipeli
 		depth_stencil_state.back_op = op;
 	}
 
-	bool emulate_point_size_flag = uses_point_size && SceneShaderForwardMobile::singleton->emulate_point_size;
+	const bool emulate_point_size_flag = uses_point_size && p_emulate_point_size;
 
 	RD::RenderPrimitive primitive_rd;
 	if (uses_point_size) {
@@ -396,11 +524,11 @@ void SceneShaderForwardMobile::ShaderData::_create_pipeline(PipelineKey p_pipeli
 	}
 
 	RD::PipelineRasterizationState raster_state;
-	raster_state.cull_mode = p_pipeline_key.cull_mode;
+	raster_state.cull_mode = (p_pipeline_key.instance192 || p_pipeline_key.ubershader) ? RD::POLYGON_CULL_DISABLED : p_pipeline_key.cull_mode;
 	raster_state.wireframe = wireframe || p_pipeline_key.wireframe;
 
 	RD::PipelineMultisampleState multisample_state;
-	multisample_state.sample_count = RD::get_singleton()->framebuffer_format_get_texture_samples(p_pipeline_key.framebuffer_format_id, 0);
+	multisample_state.sample_count = p_samples;
 
 	RD::PipelineColorBlendState blend_state;
 	if (uses_alpha || uses_blend_alpha) {
@@ -470,19 +598,263 @@ void SceneShaderForwardMobile::ShaderData::_create_pipeline(PipelineKey p_pipeli
 	sc.type = RD::PIPELINE_SPECIALIZATION_CONSTANT_TYPE_BOOL;
 	specialization_constants.push_back(sc);
 
-	RID shader_rid = get_shader_variant(p_pipeline_key.version, p_pipeline_key.ubershader);
-	ERR_FAIL_COND(shader_rid.is_null());
+	if (p_pipeline_key.instance192) {
+		sc = {};
+		sc.constant_id = 4;
+		sc.int_value = uint32_t(p_pipeline_key.cull_mode);
+		sc.type = RD::PIPELINE_SPECIALIZATION_CONSTANT_TYPE_INT;
+		specialization_constants.push_back(sc);
+		sc = {};
+		sc.constant_id = 5;
+		sc.bool_value = p_pipeline_key.primitive_type == RSE::PRIMITIVE_TRIANGLES || p_pipeline_key.primitive_type == RSE::PRIMITIVE_TRIANGLE_STRIP;
+		sc.type = RD::PIPELINE_SPECIALIZATION_CONSTANT_TYPE_BOOL;
+		specialization_constants.push_back(sc);
+		if (p_pipeline_key.instance64) {
+			sc = {};
+			sc.constant_id = 6;
+			sc.bool_value = true;
+			sc.type = RD::PIPELINE_SPECIALIZATION_CONSTANT_TYPE_BOOL;
+			specialization_constants.push_back(sc);
+		}
+	}
 
-	RID pipeline = RD::get_singleton()->render_pipeline_create(shader_rid, p_pipeline_key.framebuffer_format_id, p_pipeline_key.vertex_format_id, primitive_rd, raster_state, multisample_state, depth_stencil_state, blend_state, 0, p_pipeline_key.render_pass, specialization_constants);
+	NativePipelineValueState state;
+	state.primitive = primitive_rd;
+	state.raster = raster_state;
+	state.multisample = multisample_state;
+	state.depth_stencil = depth_stencil_state;
+	state.blend = blend_state;
+	state.specialization = specialization_constants;
+	return state;
+}
+
+Error SceneShaderForwardMobile::ShaderData::get_external_pipeline_value_plan(const RendererRD::ExternalPacketPipelineRequest &request, RSE::PrimitiveType p_primitive,
+		bool p_instance192, bool p_indexed144, RID p_expected_ready_shader,
+		const RendererRD::MeshStorage::NativeSurfaceHold &p_source, NativePipelineValuePlan &r_plan, bool p_recipe_static_set1, bool p_instance64) {
+	auto *rd = RD::get_singleton();
+	if (!rd || !rd->native_immutable_is_render_thread()) {
+		return ERR_UNAUTHORIZED;
+	}
+	if (uint32_t(p_primitive) >= uint32_t(RSE::PRIMITIVE_MAX)) {
+		return ERR_INVALID_PARAMETER;
+	}
+	if (p_instance192 == p_indexed144 || p_indexed144 != p_source.is_external() ||
+			(p_instance192 && !instance192_shader_supported()) || uses_point_size || uses_particle_trails) {
+		return ERR_UNAVAILABLE;
+	}
+	PipelineKey key = {};
+	const Error keyed = get_external_pipeline_key(request, p_primitive, p_instance192, p_indexed144, uses_alpha_pass(), key, p_instance64);
+	if (keyed != OK) {
+		return keyed;
+	}
+	if (key.instance192 && key.cull_mode > RD::POLYGON_CULL_BACK) {
+		return ERR_INVALID_PARAMETER;
+	}
+	RID ready;
+	uint64_t mask = 0;
+	Error observed = OK;
+	if (p_recipe_static_set1) {
+		if (key.version != SHADER_VERSION_COLOR_PASS || key.ubershader || p_indexed144 || !p_instance192) {
+			return ERR_UNAVAILABLE;
+		}
+		observed = get_native_recipe_shader_variant_if_ready(ready, mask);
+	} else {
+		observed = get_native_shader_if_ready(key.version, key.ubershader, p_indexed144, p_instance192, ready, mask);
+	}
+	if (observed != OK) {
+		return observed;
+	}
+	if (p_expected_ready_shader.is_null() || ready != p_expected_ready_shader) {
+		return ERR_INVALID_DATA;
+	}
+	// Derive from the actual retained Mesh source for this exact ready mask.
+	// A copied plan alone is scratch, never proof of source ownership.
+	RendererRD::MeshStorage::NativeVertexArrayPlan geometry;
+	const bool input_motion_vectors = p_indexed144 && request.pass == RendererRD::ExternalPacketPass::MOTION;
+	const Error planned = RendererRD::MeshStorage::mesh_surface_hold_plan_vertex_array(p_source, mask, input_motion_vectors, false, 0, geometry);
+	if (planned != OK) {
+		return planned;
+	}
+	key.vertex_format_id = geometry.existing_vertex_format;
+	NativePipelineValuePlan plan;
+	plan.key = key;
+	plan.native_shader = ready;
+	plan.input_mask = mask;
+	plan.geometry = std::move(geometry);
+	plan.state = _build_native_pipeline_value_state(key,
+			rd->framebuffer_format_get_texture_samples(key.framebuffer_format_id, 0),
+			SceneShaderForwardMobile::singleton->emulate_point_size, false);
+	r_plan = std::move(plan);
+	return OK;
+}
+
+RID SceneShaderForwardMobile::ShaderData::create_native_pipeline_checked(PipelineKey p_pipeline_key, const NativePipelineValuePlan &p_observed, const RendererRD::NativePipelineFactorySink &p_sink, Error &r_factory_error) {
+	if (!p_sink.create) {
+		r_factory_error = ERR_UNCONFIGURED;
+		return RID();
+	}
+	if ((p_observed.key.version != p_pipeline_key.version ||
+				p_observed.key.framebuffer_format_id != p_pipeline_key.framebuffer_format_id ||
+				p_observed.key.primitive_type != p_pipeline_key.primitive_type ||
+				p_observed.key.cull_mode != p_pipeline_key.cull_mode ||
+				p_observed.key.wireframe != p_pipeline_key.wireframe ||
+				p_observed.key.ubershader != p_pipeline_key.ubershader ||
+				p_observed.key.instance192 != p_pipeline_key.instance192 ||
+				p_observed.key.instance64 != p_pipeline_key.instance64 ||
+				p_observed.key.indexed144 != p_pipeline_key.indexed144 ||
+				p_observed.key.shader_specialization.packed_0 != p_pipeline_key.shader_specialization.packed_0 ||
+				p_observed.key.shader_specialization.packed_1 != p_pipeline_key.shader_specialization.packed_1 ||
+				memcmp(&p_observed.key.shader_specialization.packed_2, &p_pipeline_key.shader_specialization.packed_2, sizeof(p_pipeline_key.shader_specialization.packed_2)) != 0 ||
+				p_observed.key.render_pass != p_pipeline_key.render_pass)) {
+		r_factory_error = ERR_INVALID_DATA;
+		return RID();
+	}
+	if (p_pipeline_key.instance192 && p_pipeline_key.cull_mode > RD::POLYGON_CULL_BACK) {
+		r_factory_error = ERR_INVALID_PARAMETER;
+		ERR_FAIL_COND_V(p_pipeline_key.instance192 && p_pipeline_key.cull_mode > RD::POLYGON_CULL_BACK, RID());
+	}
+#if PRINT_PIPELINE_COMPILATION_KEYS
+	print_line(
+			"HASH:", p_pipeline_key.hash(),
+			"VERSION:", version,
+			"VERTEX:", p_pipeline_key.vertex_format_id,
+			"FRAMEBUFFER:", p_pipeline_key.framebuffer_format_id,
+			"CULL:", p_pipeline_key.cull_mode,
+			"PRIMITIVE:", p_pipeline_key.primitive_type,
+			"VERSION:", p_pipeline_key.version,
+			"SPEC PACKED #0:", p_pipeline_key.shader_specialization.packed_0,
+			"SPEC PACKED #1:", p_pipeline_key.shader_specialization.packed_1,
+			"SPEC PACKED #2:", p_pipeline_key.shader_specialization.packed_2,
+			"RENDER PASS:", p_pipeline_key.render_pass,
+			"WIREFRAME:", p_pipeline_key.wireframe);
+#endif
+
+	const auto &state = p_observed.state;
+	const auto &primitive_rd = state.primitive;
+	const auto &raster_state = state.raster;
+	const auto &multisample_state = state.multisample;
+	const auto &depth_stencil_state = state.depth_stencil;
+	const auto &blend_state = state.blend;
+	const auto &specialization_constants = state.specialization;
+
+	RID shader_rid;
+	uint64_t input_mask = 0;
+	const Error ready = get_native_shader_if_ready(p_pipeline_key.version, p_pipeline_key.ubershader, p_pipeline_key.indexed144, p_pipeline_key.instance192, shader_rid, input_mask);
+	if (ready != OK) {
+		r_factory_error = ready;
+		return RID();
+	}
+	if ((shader_rid != p_observed.native_shader || input_mask != p_observed.input_mask)) {
+		r_factory_error = ERR_INVALID_DATA;
+		return RID();
+	}
+	if (shader_rid.is_null()) {
+		r_factory_error = ERR_INVALID_DATA;
+		ERR_FAIL_COND_V(shader_rid.is_null(), RID());
+	}
+	const RendererRD::NativePipelineFactoryInput input{ shader_rid, p_pipeline_key.framebuffer_format_id, p_pipeline_key.vertex_format_id,
+		primitive_rd, raster_state, multisample_state, depth_stencil_state, blend_state, 0, p_pipeline_key.render_pass, specialization_constants };
+	RID pipeline = p_sink.create(p_sink.owner, input, r_factory_error);
+	// The sink owns every factory prefix and its Error after entry. A null
+	// result cannot report success; never discard a valid retained root.
+	if (pipeline.is_null() && r_factory_error == OK) {
+		r_factory_error = ERR_CANT_CREATE;
+	}
+
+	// BUG-129: Transient ERR_BUSY from production pipeline factory is retried by caller.
+	if (unlikely(pipeline.is_null() && r_factory_error == ERR_BUSY)) {
+		return RID();
+	}
 
 	// Don't print error when it's expected.
 	if (unlikely(pipeline.is_null() && RD::get_singleton()->get_driver_workarounds().dont_print_on_render_pipeline_creation_failure)) {
-		return;
+		return RID();
 	}
 
-	ERR_FAIL_COND(pipeline.is_null());
+	ERR_FAIL_COND_V(pipeline.is_null(), RID());
 
-	pipeline_hash_map.add_compiled_pipeline(p_pipeline_key.hash(), pipeline);
+	return pipeline;
+}
+
+RID SceneShaderForwardMobile::ShaderData::create_native_pipeline(PipelineKey p_pipeline_key, RendererRD::ExternalPipelinePreparation *p_output, const NativePipelineValuePlan *p_observed) {
+	ERR_FAIL_COND_V(p_observed && !p_output, RID());
+	if (p_observed) {
+		const RendererRD::NativePipelineFactorySink sink{ p_output,
+			+[](void *owner, const RendererRD::NativePipelineFactoryInput &input, Error &r_factory_error) -> RID {
+				auto &output = *static_cast<RendererRD::ExternalPipelinePreparation *>(owner);
+				const RID pipeline = output._create_pipeline(input.shader, input.framebuffer_format, input.vertex_format,
+						input.primitive, input.raster, input.multisample, input.depth_stencil, input.blend,
+						input.dynamic_state, input.render_pass, input.specialization);
+				r_factory_error = output.last_error;
+				return pipeline;
+			} };
+		return create_native_pipeline_checked(p_pipeline_key, *p_observed, sink, p_output->last_error);
+	}
+	ERR_FAIL_COND_V(p_pipeline_key.instance192 && p_pipeline_key.cull_mode > RD::POLYGON_CULL_BACK, RID());
+#if PRINT_PIPELINE_COMPILATION_KEYS
+	print_line(
+			"HASH:", p_pipeline_key.hash(),
+			"VERSION:", version,
+			"VERTEX:", p_pipeline_key.vertex_format_id,
+			"FRAMEBUFFER:", p_pipeline_key.framebuffer_format_id,
+			"CULL:", p_pipeline_key.cull_mode,
+			"PRIMITIVE:", p_pipeline_key.primitive_type,
+			"VERSION:", p_pipeline_key.version,
+			"SPEC PACKED #0:", p_pipeline_key.shader_specialization.packed_0,
+			"SPEC PACKED #1:", p_pipeline_key.shader_specialization.packed_1,
+			"SPEC PACKED #2:", p_pipeline_key.shader_specialization.packed_2,
+			"RENDER PASS:", p_pipeline_key.render_pass,
+			"WIREFRAME:", p_pipeline_key.wireframe);
+#endif
+
+	const bool depth_prepass = false;
+	const bool use_emulate_point_size = uses_point_size && SceneShaderForwardMobile::singleton->emulate_point_size;
+	const auto samples = RD::get_singleton()->framebuffer_format_get_texture_samples(p_pipeline_key.framebuffer_format_id, 0);
+	auto state = _build_native_pipeline_value_state(p_pipeline_key, samples, use_emulate_point_size, depth_prepass);
+	const auto &primitive_rd = state.primitive;
+	const auto &raster_state = state.raster;
+	const auto &multisample_state = state.multisample;
+	const auto &depth_stencil_state = state.depth_stencil;
+	const auto &blend_state = state.blend;
+	const auto &specialization_constants = state.specialization;
+
+	RID shader_rid;
+	if (p_output) {
+		uint64_t input_mask = 0;
+		const Error ready = get_native_shader_if_ready(p_pipeline_key.version, p_pipeline_key.ubershader, p_pipeline_key.indexed144, p_pipeline_key.instance192, shader_rid, input_mask);
+		if (ready != OK) {
+			p_output->last_error = ready;
+			return RID();
+		}
+	} else {
+		shader_rid = get_shader_variant(p_pipeline_key.version, p_pipeline_key.ubershader, p_pipeline_key.indexed144, p_pipeline_key.instance192);
+	}
+	ERR_FAIL_COND_V(shader_rid.is_null(), RID());
+
+	RID pipeline = p_output ? p_output->_create_pipeline(shader_rid, p_pipeline_key.framebuffer_format_id, p_pipeline_key.vertex_format_id, primitive_rd, raster_state, multisample_state, depth_stencil_state, blend_state, 0, p_pipeline_key.render_pass, specialization_constants) : RD::get_singleton()->render_pipeline_create(shader_rid, p_pipeline_key.framebuffer_format_id, p_pipeline_key.vertex_format_id, primitive_rd, raster_state, multisample_state, depth_stencil_state, blend_state, 0, p_pipeline_key.render_pass, specialization_constants);
+
+	// BUG-129: Transient ERR_BUSY from production pipeline factory is retried by caller.
+	if (unlikely(pipeline.is_null() && p_output && p_output->last_error == ERR_BUSY)) {
+		return RID();
+	}
+
+	// Don't print error when it's expected.
+	if (unlikely(pipeline.is_null() && RD::get_singleton()->get_driver_workarounds().dont_print_on_render_pipeline_creation_failure)) {
+		return RID();
+	}
+
+	ERR_FAIL_COND_V(pipeline.is_null(), RID());
+
+	return pipeline;
+}
+
+bool SceneShaderForwardMobile::ShaderData::instance192_shader_supported() const {
+#ifdef REAL_T_IS_DOUBLE
+	return false;
+#else
+	return !uses_particle_trails && !uses_point_size && !writes_modelview_or_projection &&
+			!uses_world_coordinates && !instance192_unqualified_vertex_modes;
+#endif
 }
 
 RD::PolygonCullMode SceneShaderForwardMobile::ShaderData::get_cull_mode_from_cull_variant(CullVariant p_cull_variant) {
@@ -501,23 +873,180 @@ void SceneShaderForwardMobile::ShaderData::_clear_vertex_input_mask_cache() {
 	}
 }
 
-RID SceneShaderForwardMobile::ShaderData::get_shader_variant(ShaderVersion p_shader_version, bool p_ubershader) const {
-	if (version.is_valid()) {
+Error SceneShaderForwardMobile::ShaderData::get_native_shader_if_ready(ShaderVersion p_shader_version, bool p_ubershader, bool p_indexed144, bool p_instance192, RID &r_shader, uint64_t &r_input_mask) const {
+	if (p_shader_version < 0 || p_shader_version >= SHADER_VERSION_MAX || (p_indexed144 && p_instance192)) {
+		return ERR_INVALID_PARAMETER;
+	}
+	if (p_instance192 && !instance192_shader_supported()) {
+		return ERR_UNAVAILABLE;
+	}
+	Error err = ERR_UNAVAILABLE;
+	SceneShaderForwardMobile *s = nullptr;
+	uint32_t shader_index = 0;
+	{
 		MutexLock lock(SceneShaderForwardMobile::singleton_mutex);
-		ERR_FAIL_NULL_V(SceneShaderForwardMobile::singleton, RID());
-		return SceneShaderForwardMobile::singleton->shader.version_get_shader(version, p_shader_version + (SceneShaderForwardMobile::singleton->use_fp16 ? SHADER_VERSION_MAX * 2 : 0) + (p_ubershader ? SHADER_VERSION_MAX : 0));
+		s = SceneShaderForwardMobile::singleton;
+		if (!s || version.is_null()) {
+			return ERR_UNAVAILABLE;
+		}
+		const uint32_t fp16_idx = s->use_fp16 ? 1u : 0u;
+		shader_index = p_shader_version + (fp16_idx ? SHADER_VERSION_MAX * 2 : 0) + (p_ubershader ? SHADER_VERSION_MAX : 0);
+		if (p_instance192) {
+			shader_index += INSTANCE192_VARIANT_OFFSET;
+		} else if (p_indexed144) {
+			shader_index += INDEXED144_VARIANT_OFFSET;
+		}
+	}
+	err = s->shader.version_get_native_shader_if_ready(version, shader_index, r_shader, r_input_mask);
+	if (err == OK && r_shader.is_valid()) {
+		if (RD *rd = RD::get_singleton()) {
+			(void)rd->shader_prewarm_rid_async(r_shader);
+		}
+	}
+	return err;
+}
+
+Error SceneShaderForwardMobile::ShaderData::get_native_recipe_shader_variant_if_ready(RID &r_shader, uint64_t &r_input_mask) const {
+	if (!instance192_shader_supported()) {
+		return ERR_UNAVAILABLE;
+	}
+	Error err = ERR_UNAVAILABLE;
+	SceneShaderForwardMobile *s = nullptr;
+	int variant_idx = -1;
+	{
+		MutexLock lock(SceneShaderForwardMobile::singleton_mutex);
+		s = SceneShaderForwardMobile::singleton;
+		if (!s || version.is_null()) {
+			return ERR_UNAVAILABLE;
+		}
+		const uint32_t fp16_idx = s->use_fp16 ? 1u : 0u;
+		variant_idx = s->native_recipe_shader_variants[fp16_idx];
+		if (variant_idx < 0) {
+			return ERR_UNAVAILABLE;
+		}
+	}
+	err = s->shader.version_get_native_shader_if_ready(version, variant_idx, r_shader, r_input_mask);
+	if (err == OK && r_shader.is_valid()) {
+		if (RD *rd = RD::get_singleton()) {
+			(void)rd->shader_prewarm_rid_async(r_shader);
+		}
+	}
+	return err;
+}
+
+RID SceneShaderForwardMobile::ShaderData::warm_native_recipe_shader_variant() const {
+	ERR_FAIL_COND_V(!instance192_shader_supported(), RID());
+	if (version.is_valid()) {
+		SceneShaderForwardMobile *s = nullptr;
+		int group_idx = -1;
+		int variant_idx = -1;
+		{
+			MutexLock lock(SceneShaderForwardMobile::singleton_mutex);
+			s = SceneShaderForwardMobile::singleton;
+			ERR_FAIL_NULL_V(s, RID());
+			const uint32_t fp16_idx = s->use_fp16 ? 1u : 0u;
+			group_idx = s->native_recipe_shader_groups[fp16_idx];
+			variant_idx = s->native_recipe_shader_variants[fp16_idx];
+			ERR_FAIL_COND_V(group_idx < 0 || variant_idx < 0, RID());
+		}
+		// Never hold singleton_mutex across ShaderRD::version_get_shader(), which waits on WorkerThreadPool.
+		s->shader.version_enable_group(version, group_idx);
+		RID shader_rid = s->shader.version_get_shader(version, variant_idx);
+		if (shader_rid.is_valid()) {
+			if (RD *rd = RD::get_singleton()) {
+				(void)rd->shader_prewarm_rid_async(shader_rid);
+			}
+		}
+		return shader_rid;
+	}
+	return RID();
+}
+
+void SceneShaderForwardMobile::ShaderData::kick_shader_variant(ShaderVersion p_shader_version, bool p_ubershader, bool p_indexed144, bool p_instance192) const {
+	ERR_FAIL_COND(p_shader_version < 0 || p_shader_version >= SHADER_VERSION_MAX);
+	ERR_FAIL_COND(p_indexed144 && p_instance192);
+	ERR_FAIL_COND(p_instance192 && !instance192_shader_supported());
+	if (!version.is_valid()) {
+		return;
+	}
+	SceneShaderForwardMobile *s = nullptr;
+	int group = -1;
+	{
+		MutexLock lock(SceneShaderForwardMobile::singleton_mutex);
+		s = SceneShaderForwardMobile::singleton;
+		ERR_FAIL_NULL(s);
+		const uint32_t fp16_idx = s->use_fp16 ? 1u : 0u;
+		const uint32_t shader_index = p_shader_version + (fp16_idx ? SHADER_VERSION_MAX * 2 : 0) + (p_ubershader ? SHADER_VERSION_MAX : 0);
+		if (p_instance192) {
+			ERR_FAIL_COND(int64_t(shader_index) >= s->instance192_shader_groups.size());
+			group = s->instance192_shader_groups[shader_index];
+		} else if (p_indexed144) {
+			ERR_FAIL_COND(int64_t(shader_index) >= s->indexed144_shader_groups.size());
+			group = s->indexed144_shader_groups[shader_index];
+		} else if (int64_t(shader_index) < s->ordinary_shader_groups.size()) {
+			group = s->ordinary_shader_groups[shader_index];
+		}
+	}
+	if (group >= 0) {
+		s->shader.version_enable_group(version, group);
+	}
+}
+
+RID SceneShaderForwardMobile::ShaderData::get_shader_variant(ShaderVersion p_shader_version, bool p_ubershader, bool p_indexed144, bool p_instance192) const {
+	ERR_FAIL_COND_V(p_shader_version < 0 || p_shader_version >= SHADER_VERSION_MAX, RID());
+	ERR_FAIL_COND_V(p_indexed144 && p_instance192, RID());
+	ERR_FAIL_COND_V(p_instance192 && !instance192_shader_supported(), RID());
+	if (version.is_valid()) {
+		SceneShaderForwardMobile *s = nullptr;
+		int group_to_enable = -1;
+		uint32_t variant_to_get = 0;
+		{
+			MutexLock lock(SceneShaderForwardMobile::singleton_mutex);
+			s = SceneShaderForwardMobile::singleton;
+			ERR_FAIL_NULL_V(s, RID());
+			const uint32_t fp16_idx = s->use_fp16 ? 1u : 0u;
+			uint32_t shader_index = p_shader_version + (fp16_idx ? SHADER_VERSION_MAX * 2 : 0) + (p_ubershader ? SHADER_VERSION_MAX : 0);
+			if (p_instance192) {
+				ERR_FAIL_COND_V(int64_t(shader_index) >= s->instance192_shader_groups.size(), RID());
+				group_to_enable = s->instance192_shader_groups[shader_index];
+				variant_to_get = INSTANCE192_VARIANT_OFFSET + shader_index;
+			} else {
+				if (p_indexed144) {
+					ERR_FAIL_COND_V(int64_t(shader_index) >= s->indexed144_shader_groups.size(), RID());
+					group_to_enable = s->indexed144_shader_groups[shader_index];
+					shader_index += INDEXED144_VARIANT_OFFSET;
+				} else if (int64_t(shader_index) < s->ordinary_shader_groups.size()) {
+					group_to_enable = s->ordinary_shader_groups[shader_index];
+				}
+				variant_to_get = shader_index;
+			}
+		}
+		// Never hold singleton_mutex across ShaderRD::version_get_shader(), which waits on WorkerThreadPool.
+		if (group_to_enable >= 0) {
+			s->shader.version_enable_group(version, group_to_enable);
+		}
+		RID shader_rid = s->shader.version_get_shader(version, variant_to_get);
+		if (shader_rid.is_valid()) {
+			if (RD *rd = RD::get_singleton()) {
+				(void)rd->shader_prewarm_rid_async(shader_rid);
+			}
+		}
+		return shader_rid;
 	} else {
 		return RID();
 	}
 }
 
-uint64_t SceneShaderForwardMobile::ShaderData::get_vertex_input_mask(ShaderVersion p_shader_version, bool p_ubershader) {
+uint64_t SceneShaderForwardMobile::ShaderData::get_vertex_input_mask(ShaderVersion p_shader_version, bool p_ubershader, bool p_indexed144, bool p_instance192) {
+	ERR_FAIL_COND_V(p_indexed144 && p_instance192, 0);
+	ERR_FAIL_COND_V(p_instance192 && !instance192_shader_supported(), 0);
 	// Vertex input masks require knowledge of the shader. Since querying the shader can be expensive due to high contention and the necessary mutex, we cache the result instead.
 	// It is intentional for the range of the input masks to be different than the versions available in the shaders as it'll only ever use the regular variants or the FP16 ones.
-	uint32_t input_mask_index = p_shader_version + (p_ubershader ? SHADER_VERSION_MAX : 0);
+	uint32_t input_mask_index = p_shader_version + (p_ubershader ? SHADER_VERSION_MAX : 0) + (p_instance192 ? SHADER_VERSION_MAX * 4 : p_indexed144 ? SHADER_VERSION_MAX * 2
+																																					: 0);
 	uint64_t input_mask = vertex_input_masks[input_mask_index].load(std::memory_order_relaxed);
 	if (input_mask == 0) {
-		RID shader_rid = get_shader_variant(p_shader_version, p_ubershader);
+		RID shader_rid = get_shader_variant(p_shader_version, p_ubershader, p_indexed144, p_instance192);
 		ERR_FAIL_COND_V(shader_rid.is_null(), 0);
 
 		input_mask = RD::get_singleton()->shader_get_vertex_input_attribute_mask(shader_rid);
@@ -529,9 +1058,13 @@ uint64_t SceneShaderForwardMobile::ShaderData::get_vertex_input_mask(ShaderVersi
 
 bool SceneShaderForwardMobile::ShaderData::is_valid() const {
 	if (version.is_valid()) {
-		MutexLock lock(SceneShaderForwardMobile::singleton_mutex);
-		ERR_FAIL_NULL_V(SceneShaderForwardMobile::singleton, false);
-		return SceneShaderForwardMobile::singleton->shader.version_is_valid(version);
+		SceneShaderForwardMobile *s = nullptr;
+		{
+			MutexLock lock(SceneShaderForwardMobile::singleton_mutex);
+			s = SceneShaderForwardMobile::singleton;
+		}
+		ERR_FAIL_NULL_V(s, false);
+		return s->shader.version_is_valid(version);
 	} else {
 		return false;
 	}
@@ -547,9 +1080,13 @@ SceneShaderForwardMobile::ShaderData::~ShaderData() {
 	pipeline_hash_map.clear_pipelines();
 
 	if (version.is_valid()) {
-		MutexLock lock(SceneShaderForwardMobile::singleton_mutex);
-		ERR_FAIL_NULL(SceneShaderForwardMobile::singleton);
-		SceneShaderForwardMobile::singleton->shader.version_free(version);
+		SceneShaderForwardMobile *s = nullptr;
+		{
+			MutexLock lock(SceneShaderForwardMobile::singleton_mutex);
+			s = SceneShaderForwardMobile::singleton;
+		}
+		ERR_FAIL_NULL(s);
+		s->shader.version_free(version);
 	}
 }
 
@@ -576,6 +1113,14 @@ bool SceneShaderForwardMobile::MaterialData::update_parameters(const HashMap<Str
 	} else {
 		return false;
 	}
+}
+
+bool SceneShaderForwardMobile::MaterialData::update_retained_env_ubo(const HashMap<StringName, Variant> &p_parameters) {
+	if (shader_data && shader_data->version.is_valid()) {
+		MutexLock lock(SceneShaderForwardMobile::singleton_mutex);
+		return update_retained_env_uniform_buffer(p_parameters, shader_data->uniforms, shader_data->ubo_offsets.ptr(), shader_data->ubo_size, true);
+	}
+	return false;
 }
 
 SceneShaderForwardMobile::MaterialData::~MaterialData() {
@@ -621,30 +1166,42 @@ void SceneShaderForwardMobile::init(const String p_defines) {
 
 	{
 		Vector<ShaderRD::VariantDefine> shader_versions;
+		ordinary_shader_groups.clear();
+		indexed144_shader_groups.clear();
+		instance192_shader_groups.clear();
+		int next_lazy_group = SHADER_GROUP_MAX;
+
+		auto push_ordinary_variant = [&](int p_group, const String &p_define, bool p_default_enabled) {
+			ordinary_shader_groups.push_back(p_group);
+			shader_versions.push_back(ShaderRD::VariantDefine(p_group, p_define, p_default_enabled));
+		};
+
 		for (uint32_t fp16 = 0; fp16 < 2; fp16++) {
 			for (uint32_t ubershader = 0; ubershader < 2; ubershader++) {
 				String base_define = fp16 ? "\n#define EXPLICIT_FP16\n" : "";
-				int shader_group = fp16 ? SHADER_GROUP_FP16 : SHADER_GROUP_FP32;
-				int shader_group_multiview = fp16 ? SHADER_GROUP_FP16_MULTIVIEW : SHADER_GROUP_FP32_MULTIVIEW;
+				int base_color_group = fp16 ? SHADER_GROUP_FP16 : SHADER_GROUP_FP32;
+				int base_multiview_group = fp16 ? SHADER_GROUP_FP16_MULTIVIEW : SHADER_GROUP_FP32_MULTIVIEW;
 				base_define += ubershader ? "\n#define UBERSHADER\n" : "";
 
-				bool default_enabled = (uint32_t(use_fp16) == fp16);
-				shader_versions.push_back(ShaderRD::VariantDefine(shader_group, base_define + "", default_enabled)); // SHADER_VERSION_COLOR_PASS
-				shader_versions.push_back(ShaderRD::VariantDefine(shader_group, base_define + "\n#define USE_LIGHTMAP\n", default_enabled)); // SHADER_VERSION_LIGHTMAP_COLOR_PASS
-				shader_versions.push_back(ShaderRD::VariantDefine(shader_group, base_define + "\n#define MODE_RENDER_DEPTH\n#define SHADOW_PASS\n", default_enabled)); // SHADER_VERSION_SHADOW_PASS, should probably change this to MODE_RENDER_SHADOW because we don't have a depth pass here...
-				shader_versions.push_back(ShaderRD::VariantDefine(shader_group, base_define + "\n#define MODE_RENDER_DEPTH\n#define MODE_DUAL_PARABOLOID\n#define SHADOW_PASS\n", default_enabled)); // SHADER_VERSION_SHADOW_PASS_DP
-				shader_versions.push_back(ShaderRD::VariantDefine(shader_group, base_define + "\n#define MODE_RENDER_DEPTH\n#define MODE_RENDER_MATERIAL\n", default_enabled)); // SHADER_VERSION_DEPTH_PASS_WITH_MATERIAL
-				shader_versions.push_back(ShaderRD::VariantDefine(shader_group, base_define + "\n#define MODE_RENDER_MOTION_VECTORS\n", default_enabled)); // SHADER_VERSION_MOTION_VECTORS
+				// Only non-ubershader COLOR_PASS belongs to the eager default group; all other passes
+				// and ubershader variants live in 1-variant on-demand groups enabled by get_shader_variant().
+				bool default_enabled = (uint32_t(use_fp16) == fp16) && !ubershader;
+				push_ordinary_variant(ubershader ? next_lazy_group++ : base_color_group, base_define + "", default_enabled); // SHADER_VERSION_COLOR_PASS
+				push_ordinary_variant(next_lazy_group++, base_define + "\n#define USE_LIGHTMAP\n", false); // SHADER_VERSION_LIGHTMAP_COLOR_PASS
+				push_ordinary_variant(next_lazy_group++, base_define + "\n#define MODE_RENDER_DEPTH\n#define SHADOW_PASS\n", false); // SHADER_VERSION_SHADOW_PASS, should probably change this to MODE_RENDER_SHADOW because we don't have a depth pass here...
+				push_ordinary_variant(next_lazy_group++, base_define + "\n#define MODE_RENDER_DEPTH\n#define MODE_DUAL_PARABOLOID\n#define SHADOW_PASS\n", false); // SHADER_VERSION_SHADOW_PASS_DP
+				push_ordinary_variant(next_lazy_group++, base_define + "\n#define MODE_RENDER_DEPTH\n#define MODE_RENDER_MATERIAL\n", false); // SHADER_VERSION_DEPTH_PASS_WITH_MATERIAL
+				push_ordinary_variant(next_lazy_group++, base_define + "\n#define MODE_RENDER_MOTION_VECTORS\n", false); // SHADER_VERSION_MOTION_VECTORS
 
 				// Multiview versions of our shaders.
-				shader_versions.push_back(ShaderRD::VariantDefine(shader_group_multiview, base_define + "\n#define USE_MULTIVIEW\n", false)); // SHADER_VERSION_COLOR_PASS_MULTIVIEW
-				shader_versions.push_back(ShaderRD::VariantDefine(shader_group_multiview, base_define + "\n#define USE_MULTIVIEW\n#define USE_LIGHTMAP\n", false)); // SHADER_VERSION_LIGHTMAP_COLOR_PASS_MULTIVIEW
-				shader_versions.push_back(ShaderRD::VariantDefine(shader_group_multiview, base_define + "\n#define USE_MULTIVIEW\n#define MODE_RENDER_DEPTH\n#define SHADOW_PASS\n", false)); // SHADER_VERSION_SHADOW_PASS_MULTIVIEW
-				shader_versions.push_back(ShaderRD::VariantDefine(shader_group_multiview, base_define + "\n#define USE_MULTIVIEW\n#define MODE_RENDER_MOTION_VECTORS\n", false)); // SHADER_VERSION_MOTION_VECTORS_MULTIVIEW
-				shader_versions.push_back(ShaderRD::VariantDefine(shader_group, base_define + "\n#define DEFER_OPAQUE_FOG\n", default_enabled));
-				shader_versions.push_back(ShaderRD::VariantDefine(shader_group, base_define + "\n#define DEFER_OPAQUE_FOG\n#define USE_LIGHTMAP\n", default_enabled));
-				shader_versions.push_back(ShaderRD::VariantDefine(shader_group_multiview, base_define + "\n#define DEFER_OPAQUE_FOG\n#define USE_MULTIVIEW\n", false));
-				shader_versions.push_back(ShaderRD::VariantDefine(shader_group_multiview, base_define + "\n#define DEFER_OPAQUE_FOG\n#define USE_MULTIVIEW\n#define USE_LIGHTMAP\n", false));
+				push_ordinary_variant(ubershader ? next_lazy_group++ : base_multiview_group, base_define + "\n#define USE_MULTIVIEW\n", false); // SHADER_VERSION_COLOR_PASS_MULTIVIEW
+				push_ordinary_variant(next_lazy_group++, base_define + "\n#define USE_MULTIVIEW\n#define USE_LIGHTMAP\n", false); // SHADER_VERSION_LIGHTMAP_COLOR_PASS_MULTIVIEW
+				push_ordinary_variant(next_lazy_group++, base_define + "\n#define USE_MULTIVIEW\n#define MODE_RENDER_DEPTH\n#define SHADOW_PASS\n", false); // SHADER_VERSION_SHADOW_PASS_MULTIVIEW
+				push_ordinary_variant(next_lazy_group++, base_define + "\n#define USE_MULTIVIEW\n#define MODE_RENDER_MOTION_VECTORS\n", false); // SHADER_VERSION_MOTION_VECTORS_MULTIVIEW
+				push_ordinary_variant(next_lazy_group++, base_define + "\n#define DEFER_OPAQUE_FOG\n", false);
+				push_ordinary_variant(next_lazy_group++, base_define + "\n#define DEFER_OPAQUE_FOG\n#define USE_LIGHTMAP\n", false);
+				push_ordinary_variant(next_lazy_group++, base_define + "\n#define DEFER_OPAQUE_FOG\n#define USE_MULTIVIEW\n", false);
+				push_ordinary_variant(next_lazy_group++, base_define + "\n#define DEFER_OPAQUE_FOG\n#define USE_MULTIVIEW\n#define USE_LIGHTMAP\n", false);
 			}
 		}
 
@@ -654,6 +1211,37 @@ void SceneShaderForwardMobile::init(const String p_defines) {
 		immutable_shadow_sampler.append_id(shadow_sampler);
 		immutable_shadow_sampler.uniform_type = RenderingDeviceCommons::UNIFORM_TYPE_SAMPLER;
 		immutable_samplers.push_back(immutable_shadow_sampler);
+		const uint32_t ordinary_variant_count = shader_versions.size();
+		DEV_ASSERT(ordinary_variant_count == INDEXED144_VARIANT_OFFSET);
+		for (uint32_t i = 0; i < ordinary_variant_count; ++i) {
+			const ShaderRD::VariantDefine ordinary = shader_versions[i];
+			const int indexed_group = next_lazy_group++;
+			indexed144_shader_groups.push_back(indexed_group);
+			shader_versions.push_back(ShaderRD::VariantDefine(indexed_group, String::utf8(ordinary.text.get_data()) + "\n#define USE_INDEXED144_VERTEX_INPUT\n", false));
+		}
+
+		DEV_ASSERT(uint32_t(shader_versions.size()) == INSTANCE192_VARIANT_OFFSET);
+		// Register both non-ubershader and ubershader variants for ExternalOutput INSTANCE_192,
+		// each in its own 1-variant on-demand group (matching ordinary/indexed144 layout).
+		for (uint32_t i = 0; i < ordinary_variant_count; ++i) {
+			const ShaderRD::VariantDefine ordinary = shader_versions[i];
+			const int instance_group = next_lazy_group++;
+			instance192_shader_groups.push_back(instance_group);
+			shader_versions.push_back(ShaderRD::VariantDefine(instance_group, String::utf8(ordinary.text.get_data()) + "\n#define USE_INSTANCE192_OUTPUT\n", false));
+		}
+
+		// Native material qualification requires static set 1 (use_dynamic_buffers = false),
+		// whereas live RenderForwardMobile draws bind dynamic set-1 ring buffers, so
+		// native_recipe keeps its own dedicated 1-variant group per precision.
+		for (uint32_t fp16_idx = 0; fp16_idx < 2; ++fp16_idx) {
+			const uint32_t base_idx = SHADER_VERSION_COLOR_PASS + (fp16_idx ? SHADER_VERSION_MAX * 2 : 0);
+			const ShaderRD::VariantDefine ordinary = shader_versions[base_idx];
+			const int recipe_group = next_lazy_group++;
+			native_recipe_shader_groups[fp16_idx] = recipe_group;
+			native_recipe_shader_variants[fp16_idx] = shader_versions.size();
+			shader_versions.push_back(ShaderRD::VariantDefine(recipe_group, String::utf8(ordinary.text.get_data()) + "\n#define USE_INSTANCE192_OUTPUT\n", false, false));
+		}
+
 		Vector<uint64_t> dynamic_buffers;
 		dynamic_buffers.push_back(ShaderRD::DynamicBuffer::encode(RenderForwardMobile::RENDER_PASS_UNIFORM_SET, 0));
 		dynamic_buffers.push_back(ShaderRD::DynamicBuffer::encode(RenderForwardMobile::RENDER_PASS_UNIFORM_SET, 1));
@@ -672,6 +1260,7 @@ void SceneShaderForwardMobile::init(const String p_defines) {
 		ShaderCompiler::DefaultIdentifierActions actions;
 
 		actions.renames["MODEL_MATRIX"] = "read_model_matrix";
+		actions.renames["INV_MODEL_MATRIX"] = "read_inv_model_matrix";
 		actions.renames["MODEL_NORMAL_MATRIX"] = "model_normal_matrix";
 		actions.renames["VIEW_MATRIX"] = "read_view_matrix";
 		actions.renames["INV_VIEW_MATRIX"] = "inv_view_matrix";
@@ -712,7 +1301,7 @@ void SceneShaderForwardMobile::init(const String p_defines) {
 		actions.renames["VIEWPORT_SIZE"] = "read_viewport_size";
 
 		actions.renames["FRAGCOORD"] = "gl_FragCoord";
-		actions.renames["FRONT_FACING"] = "gl_FrontFacing";
+		actions.renames["FRONT_FACING"] = "MATERIAL_FRONT_FACING";
 		actions.renames["NORMAL_MAP"] = "normal_map_highp";
 		actions.renames["NORMAL_MAP_DEPTH"] = "normal_map_depth_highp";
 		actions.renames["BENT_NORMAL_MAP"] = "bent_normal_map_highp";
@@ -745,8 +1334,8 @@ void SceneShaderForwardMobile::init(const String p_defines) {
 		actions.renames["IRRADIANCE"] = "custom_irradiance_highp";
 		actions.renames["BONE_INDICES"] = "bone_attrib";
 		actions.renames["BONE_WEIGHTS"] = "weight_attrib";
-		actions.renames["CUSTOM0"] = "custom0_attrib";
-		actions.renames["CUSTOM1"] = "custom1_attrib";
+		actions.renames["CUSTOM0"] = "read_custom0";
+		actions.renames["CUSTOM1"] = "read_custom1";
 		actions.renames["CUSTOM2"] = "custom2_attrib";
 		actions.renames["CUSTOM3"] = "custom3_attrib";
 		actions.renames["LIGHT_VERTEX"] = "light_vertex";
@@ -823,6 +1412,7 @@ void SceneShaderForwardMobile::init(const String p_defines) {
 		actions.usage_defines["IRRADIANCE"] = "#define CUSTOM_IRRADIANCE_USED\n";
 
 		actions.usage_defines["MODEL_MATRIX"] = "#define MODEL_MATRIX_USED\n";
+		actions.usage_defines["INV_MODEL_MATRIX"] = "#define INV_MODEL_MATRIX_USED\n#define MODEL_MATRIX_USED\n";
 
 		actions.usage_defines["POINT_SIZE"] = "#define POINT_SIZE_USED\n";
 		actions.usage_defines["POINT_COORD"] = "#define POINT_COORD_USED\n";
@@ -1029,4 +1619,25 @@ SceneShaderForwardMobile::~SceneShaderForwardMobile() {
 	material_storage->material_free(overdraw_material);
 	material_storage->material_free(default_material);
 	material_storage->material_free(debug_shadow_splits_material);
+}
+
+Error SceneShaderForwardMobile::MaterialData::get_native_recipe_shader_if_ready(RID &r_shader, uint64_t &r_mask, RID &r_set, uint32_t p_allowed_rejections) const {
+	if (!shader_data || !shader_data->instance192_shader_supported()) {
+		return ERR_UNAVAILABLE;
+	}
+	RendererRD::MaterialStorage::ShaderData::NativeInstance192ShaderFeatures features;
+	const Error classified = shader_data->get_native_instance192_shader_features(features);
+	if (classified != OK || !features.zero_displacement || (features.material_recipe_rejections & ~p_allowed_rejections) != 0 || shader_data->depth_test == ShaderData::DEPTH_TEST_ENABLED_INVERTED) {
+		return classified == OK ? ERR_UNAVAILABLE : classified;
+	}
+	RID recipe_shader;
+	uint64_t mask = 0;
+	const Error ready = shader_data->get_native_recipe_shader_variant_if_ready(recipe_shader, mask);
+	if (ready != OK) {
+		return ready;
+	}
+	r_shader = recipe_shader;
+	r_mask = mask;
+	r_set = uniform_set;
+	return OK;
 }

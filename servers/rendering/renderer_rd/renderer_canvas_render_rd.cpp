@@ -2777,6 +2777,9 @@ void RendererCanvasRenderRD::_record_item_commands(const Item *p_item, RenderTar
 					if (mesh_storage->multimesh_get_transform_format(multimesh) != RSE::MULTIMESH_TRANSFORM_2D) {
 						break;
 					}
+					if (!mesh_storage->_multimesh_get_buffer_rd_rid(multimesh).is_valid()) {
+						break;
+					}
 
 					r_current_batch->mesh_instance_count = mesh_storage->multimesh_get_instances_to_draw(multimesh);
 					if (r_current_batch->mesh_instance_count == 0) {
@@ -2992,6 +2995,20 @@ void RendererCanvasRenderRD::_uniform_set_invalidation_callback(void *p_userdata
 	static_cast<RendererCanvasRenderRD *>(singleton)->rid_set_to_uniform_set.erase(*key);
 }
 
+bool RendererCanvasRenderRD::owns_invalidation_callback(RID p_uniform_set, RD::InvalidationCallback p_callback, const void *p_userdata) {
+	if (p_callback != _uniform_set_invalidation_callback || !p_uniform_set.is_valid() || !p_userdata) {
+		return false;
+	}
+	const RD *rd = RD::get_singleton();
+	if (!rd || !rd->native_immutable_is_render_thread() || !singleton) {
+		return false;
+	}
+	const auto *self = static_cast<const RendererCanvasRenderRD *>(singleton);
+	const RIDSetKey *key = static_cast<const RIDSetKey *>(p_userdata);
+	const RIDCache::Pair *pair = self->rid_set_to_uniform_set.peek_pair(*key);
+	return pair != nullptr && &pair->key == key && pair->data == p_uniform_set;
+}
+
 void RendererCanvasRenderRD::_canvas_texture_invalidation_callback(bool p_deleted, void *p_userdata) {
 	KeyValue<RID, TightLocalVector<RID>> *kv = static_cast<KeyValue<RID, TightLocalVector<RID>> *>(p_userdata);
 	RD *rd = RD::get_singleton();
@@ -3158,6 +3175,9 @@ void RendererCanvasRenderRD::_render_batch(RD::DrawListID p_draw_list, CanvasSha
 				mesh = mesh_storage->multimesh_get_mesh(multimesh);
 
 				RID uniform_set = mesh_storage->multimesh_get_2d_uniform_set(multimesh, shader.default_version_rd_shader, TRANSFORMS_UNIFORM_SET);
+				if (!uniform_set.is_valid()) {
+					break;
+				}
 				RD::get_singleton()->draw_list_bind_uniform_set(p_draw_list, uniform_set, TRANSFORMS_UNIFORM_SET);
 			} else if (p_batch->command_type == Item::Command::TYPE_PARTICLES) {
 				const Item::CommandParticles *pt = static_cast<const Item::CommandParticles *>(p_batch->command);

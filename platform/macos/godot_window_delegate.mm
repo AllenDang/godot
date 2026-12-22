@@ -37,6 +37,9 @@
 
 #include "servers/display/accessibility_server.h"
 
+#include <cstdlib>
+#include <cstring>
+
 @implementation GodotWindowDelegate {
 	DisplayServerEnums::WindowID window_id;
 	DisplayServerMacOS *ds;
@@ -374,7 +377,12 @@
 	}
 
 	DisplayServerMacOS::WindowData &wd = ds->get_window(window_id);
-	wd.is_visible = ([wd.window_object occlusionState] & NSWindowOcclusionStateVisible) && [wd.window_object isVisible];
+	const char *background_render = getenv("ANGE_MACOS_BACKGROUND_RENDER");
+	if (background_render && strcmp(background_render, "1") == 0) {
+		wd.is_visible = [wd.window_object isVisible];
+	} else {
+		wd.is_visible = ([wd.window_object occlusionState] & NSWindowOcclusionStateVisible) && [wd.window_object isVisible];
+	}
 	if ([wd.window_object isKeyWindow]) {
 		wd.focused = true;
 		ds->set_last_focused_window(window_id);
@@ -389,7 +397,12 @@
 		return;
 	}
 	DisplayServerMacOS::WindowData &wd = ds->get_window(window_id);
-	wd.is_visible = ([wd.window_object occlusionState] & NSWindowOcclusionStateVisible) && [wd.window_object isVisible];
+	const char *background_render = getenv("ANGE_MACOS_BACKGROUND_RENDER");
+	if (background_render && strcmp(background_render, "1") == 0) {
+		wd.is_visible = [wd.window_object isVisible];
+	} else {
+		wd.is_visible = ([wd.window_object occlusionState] & NSWindowOcclusionStateVisible) && [wd.window_object isVisible];
+	}
 }
 
 @end

@@ -1,3 +1,33 @@
+/**************************************************************************/
+/*  spirv_reflect.c                                                       */
+/**************************************************************************/
+/*                         This file is part of:                          */
+/*                             GODOT ENGINE                               */
+/*                        https://godotengine.org                         */
+/**************************************************************************/
+/* Copyright (c) 2014-present Godot Engine contributors (see AUTHORS.md). */
+/* Copyright (c) 2007-2014 Juan Linietsky, Ariel Manzur.                  */
+/*                                                                        */
+/* Permission is hereby granted, free of charge, to any person obtaining  */
+/* a copy of this software and associated documentation files (the        */
+/* "Software"), to deal in the Software without restriction, including    */
+/* without limitation the rights to use, copy, modify, merge, publish,    */
+/* distribute, sublicense, and/or sell copies of the Software, and to     */
+/* permit persons to whom the Software is furnished to do so, subject to  */
+/* the following conditions:                                              */
+/*                                                                        */
+/* The above copyright notice and this permission notice shall be         */
+/* included in all copies or substantial portions of the Software.        */
+/*                                                                        */
+/* THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND,        */
+/* EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF     */
+/* MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. */
+/* IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY   */
+/* CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT,   */
+/* TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE      */
+/* SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.                 */
+/**************************************************************************/
+
 /*
  Copyright 2017-2022 Google Inc.
 
@@ -236,6 +266,8 @@ typedef struct SpvReflectPrvParser {
 
   SpvReflectPrvPhysicalPointerStruct* physical_pointer_structs;
   uint32_t                            physical_pointer_struct_count;
+
+  uint32_t*                           id_to_access_chain;
 } SpvReflectPrvParser;
 // clang-format on
 
@@ -535,6 +567,10 @@ static SpvReflectTypeDescription* FindType(SpvReflectShaderModule* p_module, uin
 }
 
 static SpvReflectPrvAccessChain* FindAccessChain(SpvReflectPrvParser* p_parser, uint32_t id) {
+  if (id != 0 && IsNotNull(p_parser->id_to_access_chain) && id < p_parser->id_bound) {
+    uint32_t idx = p_parser->id_to_access_chain[id];
+    return (idx != (uint32_t)INVALID_VALUE) ? &p_parser->access_chains[idx] : 0;
+  }
   const uint32_t ac_count = p_parser->access_chain_count;
   for (uint32_t i = 0; i < ac_count; i++) {
     if (p_parser->access_chains[i].result_id == id) {
@@ -670,6 +706,7 @@ static void DestroyParser(SpvReflectPrvParser* p_parser) {
     if (IsNotNull(p_parser->physical_pointer_structs)) {
       SafeFree(p_parser->physical_pointer_structs);
     }
+    SafeFree(p_parser->id_to_access_chain);
     p_parser->node_count = 0;
   }
 }
@@ -741,6 +778,14 @@ static SpvReflectResult ParseNodes(SpvReflectPrvParser* p_parser) {
     p_parser->access_chains = (SpvReflectPrvAccessChain*)calloc(p_parser->access_chain_count, sizeof(*(p_parser->access_chains)));
     if (IsNull(p_parser->access_chains)) {
       return SPV_REFLECT_RESULT_ERROR_ALLOC_FAILED;
+    }
+  }
+
+  // O(1) SPIR-V <id> access-chain lookup table bounded by header[3] (SPIR-V Bound)
+  if (p_parser->access_chain_count > 0 && p_parser->id_bound <= 16777216u) {
+    p_parser->id_to_access_chain = (uint32_t*)malloc((size_t)p_parser->id_bound * sizeof(uint32_t));
+    if (IsNotNull(p_parser->id_to_access_chain)) {
+      memset(p_parser->id_to_access_chain, 0xFF, (size_t)p_parser->id_bound * sizeof(uint32_t));
     }
   }
 
@@ -980,6 +1025,11 @@ static SpvReflectResult ParseNodes(SpvReflectPrvParser* p_parser) {
               p_access_chain->indexes[index_index] = index_value;
             }
           }
+        }
+        if (IsNotNull(p_parser->id_to_access_chain) && p_access_chain->result_id != 0 &&
+            p_access_chain->result_id < p_parser->id_bound &&
+            p_parser->id_to_access_chain[p_access_chain->result_id] == (uint32_t)INVALID_VALUE) {
+          p_parser->id_to_access_chain[p_access_chain->result_id] = access_chain_index;
         }
         ++access_chain_index;
       } break;

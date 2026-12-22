@@ -32,6 +32,7 @@
 
 #import "display_server_macos.h"
 #import "godot_application_delegate.h"
+#import "godot_content_view.h"
 #import "os_macos.h"
 
 GodotApplication *GodotApp = nil;
@@ -57,6 +58,10 @@ GodotApplication *GodotApp = nil;
 }
 
 - (void)activateApplication {
+	const char *background_render = getenv("ANGE_MACOS_BACKGROUND_RENDER");
+	if (background_render && background_render[0] == '1' && background_render[1] == '\0') {
+		return;
+	}
 	[NSApp activateIgnoringOtherApps:YES];
 	NSString *nsappname = [[[NSBundle mainBundle] infoDictionary] objectForKey:@"CFBundleName"];
 	const char *bundled_id = getenv("__CFBundleIdentifier");
@@ -157,6 +162,29 @@ GodotApplication *GodotApp = nil;
 			}
 		}
 		ds->send_event(event);
+
+		const char *background_render = getenv("ANGE_MACOS_BACKGROUND_RENDER");
+		const bool is_bg_render = (background_render && background_render[0] == '1' && background_render[1] == '\0');
+		if ([self keyWindow] == nil && ds->has_window(DisplayServerEnums::MAIN_WINDOW_ID)) {
+			DisplayServerMacOS::WindowData &wd = ds->get_window(DisplayServerEnums::MAIN_WINDOW_ID);
+			if (wd.no_focus || is_bg_render) {
+				NSEventType etype = [event type];
+				if (etype == NSEventTypeKeyDown) {
+					if (([event modifierFlags] & NSEventModifierFlagCommand) && [event keyCode] == 12) {
+						ds->send_window_event(wd, DisplayServerEnums::WINDOW_EVENT_CLOSE_REQUEST);
+						return;
+					}
+					[wd.window_view keyDown:event];
+					return;
+				} else if (etype == NSEventTypeKeyUp) {
+					[wd.window_view keyUp:event];
+					return;
+				} else if (etype == NSEventTypeFlagsChanged) {
+					[wd.window_view flagsChanged:event];
+					return;
+				}
+			}
+		}
 	}
 
 	// From http://cocoadev.com/index.pl?GameKeyboardHandlingAlmost
@@ -170,6 +198,10 @@ GodotApplication *GodotApp = nil;
 }
 
 - (void)forceUnbundledWindowActivationHackStep1 {
+	const char *background_render = getenv("ANGE_MACOS_BACKGROUND_RENDER");
+	if (background_render && background_render[0] == '1' && background_render[1] == '\0') {
+		return;
+	}
 	// Step 1: Switch focus to macOS SystemUIServer process.
 	// Required to perform step 2, TransformProcessType will fail if app is already the in focus.
 	for (NSRunningApplication *app in [NSRunningApplication runningApplicationsWithBundleIdentifier:@"com.apple.systemuiserver"]) {
@@ -182,6 +214,10 @@ GodotApplication *GodotApp = nil;
 }
 
 - (void)forceUnbundledWindowActivationHackStep2 {
+	const char *background_render = getenv("ANGE_MACOS_BACKGROUND_RENDER");
+	if (background_render && background_render[0] == '1' && background_render[1] == '\0') {
+		return;
+	}
 	// Step 2: Register app as foreground process.
 	ProcessSerialNumber psn = { 0, kCurrentProcess };
 	(void)TransformProcessType(&psn, kProcessTransformToForegroundApplication);
@@ -189,6 +225,10 @@ GodotApplication *GodotApp = nil;
 }
 
 - (void)forceUnbundledWindowActivationHackStep3 {
+	const char *background_render = getenv("ANGE_MACOS_BACKGROUND_RENDER");
+	if (background_render && background_render[0] == '1' && background_render[1] == '\0') {
+		return;
+	}
 	// Step 3: Switch focus back to app window.
 	[[NSRunningApplication currentApplication] activateWithOptions:NSApplicationActivateIgnoringOtherApps];
 }

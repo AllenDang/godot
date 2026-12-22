@@ -30,7 +30,9 @@
 
 #pragma once
 
+#include "core/object/worker_thread_pool.h"
 #include "core/templates/hash_map.h"
+#include "core/templates/hash_set.h"
 #include "core/templates/paged_allocator.h"
 #include "core/templates/rb_map.h"
 #include "drivers/vulkan/rendering_context_driver_vulkan.h"
@@ -42,16 +44,38 @@
 #define _DEBUG
 #endif
 #endif
+#include "core/os/condition_variable.h"
+
 #include <thirdparty/re-spirv/re-spirv.h>
 #include <thirdparty/vulkan/vk_mem_alloc.h>
 
 #include <drivers/vulkan/godot_vulkan.h>
+
+#include <atomic>
 
 class FileAccess;
 
 // Design principles:
 // - Vulkan structs are zero-initialized and fields not requiring a non-zero value are omitted (except in cases where expresivity reasons apply).
 class RenderingDeviceDriverVulkan : public RenderingDeviceDriver {
+#ifdef TESTS_ENABLED
+	friend class TestVulkanCompletionAccess;
+	uint32_t test_fence_fault_phase = 0;
+	VkResult test_fence_fault_result = VK_SUCCESS;
+	bool test_submit_fault_applied = false;
+	std::atomic<uint64_t> test_native_recycle_cv_waiting{ 0 };
+	friend class TestQualificationVulkanAllocationAccess;
+	uint32_t test_buffer_fault_stage = 0;
+	uint32_t test_buffer_rollback_mask = 0;
+	VkBuffer test_buffer_prefix = VK_NULL_HANDLE;
+	VmaAllocation test_buffer_allocation_prefix = nullptr;
+	uint32_t test_texture_fault_stage = 0;
+	VkResult test_descriptor_free_error = VK_SUCCESS;
+	uint32_t test_descriptor_free_calls = 0;
+	uint32_t test_texture_rollback_mask = 0;
+	VkImage test_texture_prefix = VK_NULL_HANDLE;
+	VmaAllocation test_texture_allocation_prefix = nullptr;
+#endif
 	/*****************/
 	/**** GENERIC ****/
 	/*****************/
@@ -65,6 +89,7 @@ class RenderingDeviceDriverVulkan : public RenderingDeviceDriver {
 	struct Queue {
 		VkQueue queue = VK_NULL_HANDLE;
 		uint32_t virtual_count = 0;
+		uint32_t observation_index = 0;
 		BinaryMutex submit_mutex;
 	};
 
@@ -76,6 +101,9 @@ class RenderingDeviceDriverVulkan : public RenderingDeviceDriver {
 		VkSubgroupFeatureFlags supported_operations = 0;
 		VkBool32 quad_operations_in_all_stages = false;
 		bool size_control_is_supported = false;
+		bool compute_full_subgroups_is_supported = false;
+		bool required_size_compute_supported = false;
+		uint32_t max_compute_workgroup_subgroups = 0;
 
 		uint32_t supported_stages_flags_rd() const;
 		String supported_stages_desc() const;
@@ -160,15 +188,21 @@ class RenderingDeviceDriverVulkan : public RenderingDeviceDriver {
 	StorageBufferCapabilities storage_buffer_capabilities;
 	RenderingShaderContainerFormatVulkan shader_container_format;
 	bool buffer_device_address_support = false;
+	bool bda_transfer_supported = false;
+	VkPipelineLayout bda_transfer_pipeline_layout = VK_NULL_HANDLE;
+	VkPipeline bda_scatter_copy_pipeline = VK_NULL_HANDLE;
+	VkPipeline bda_bulk_clear_pipeline = VK_NULL_HANDLE;
 	bool vulkan_memory_model_support = false;
 	bool vulkan_memory_model_device_scope_support = false;
 	AccelerationStructureCapabilities acceleration_structure_capabilities;
 	bool ray_query_support = false;
 	RaytracingCapabilities raytracing_capabilities;
 	bool pipeline_cache_control_support = false;
+	bool maintenance_4_support = false;
 	bool device_fault_support = false;
 	bool framebuffer_depth_resolve = false;
 	bool debug_utils_enabled = false;
+	uint32_t timestamp_valid_bits = 64;
 #if defined(VK_TRACK_DEVICE_MEMORY)
 	bool device_memory_report_support = false;
 #endif
@@ -206,6 +240,8 @@ class RenderingDeviceDriverVulkan : public RenderingDeviceDriver {
 	Error _initialize_device(const LocalVector<VkDeviceQueueCreateInfo> &p_queue_create_info);
 	Error _initialize_allocator();
 	Error _initialize_pipeline_cache();
+	void _initialize_bda_transfer_pipelines();
+	void _destroy_bda_transfer_pipelines();
 	VkResult _create_render_pass(VkDevice p_device, const VkRenderPassCreateInfo2 *p_create_info, const VkAllocationCallbacks *p_allocator, VkRenderPass *p_render_pass);
 	bool _release_image_semaphore(CommandQueue *p_command_queue, uint32_t p_semaphore_index, bool p_release_on_swap_chain);
 	bool _recreate_image_semaphore(CommandQueue *p_command_queue, uint32_t p_semaphore_index, bool p_release_on_swap_chain);
@@ -243,10 +279,13 @@ public:
 			uint64_t size = UINT64_MAX;
 		} allocation;
 		uint64_t size = 0;
+		uint64_t device_address = 0;
 		VkBufferView vk_view = VK_NULL_HANDLE; // For texel buffers.
 		// If dynamic buffer, then its range is [0; RenderingDeviceDriverVulkan::frame_count)
 		// else it's UINT32_MAX.
 		uint32_t frame_idx = UINT32_MAX;
+		uint32_t map_count = 0;
+		bool is_host_visible = false;
 
 		bool is_dynamic() const { return frame_idx != UINT32_MAX; }
 	};
@@ -264,6 +303,7 @@ public:
 	virtual void buffer_free(BufferID p_buffer) override final;
 	virtual uint64_t buffer_get_allocation_size(BufferID p_buffer) override final;
 	virtual uint8_t *buffer_map(BufferID p_buffer) override final;
+	virtual uint8_t *buffer_map_observed(BufferID p_buffer, int64_t &r_native_code) override final;
 	virtual void buffer_unmap(BufferID p_buffer) override final;
 	virtual uint8_t *buffer_persistent_map_advance(BufferID p_buffer, uint64_t p_frames_drawn) override final;
 	virtual uint64_t buffer_get_dynamic_offsets(Span<BufferID> p_buffers) override final;
@@ -345,14 +385,100 @@ public:
 	/****************/
 
 private:
+	struct PendingWaveCompletion {
+		WaveCompletionCallback cb = nullptr;
+		void *userdata = nullptr;
+		uint64_t exec_seq = 0;
+	};
+	struct NativeCall {
+		VkFence fence = VK_NULL_HANDLE;
+		uint64_t serial = 0, registry = 0, epoch = 0;
+		uint32_t queue = 0, observers = 0, waiters = 0;
+		bool submitting = true, fence_owned = false, owns_fence = false, source_returned = false;
+		std::atomic<int32_t> submit_result{ int32_t(VK_NOT_READY) };
+		std::atomic<bool> completed{ false };
+		LocalVector<PendingWaveCompletion> wave_completions;
+	};
+	BinaryMutex native_call_mutex;
+	ConditionVariable native_call_returned;
+	LocalVector<NativeCall *> native_calls;
+	LocalVector<VkFence> free_native_fences;
+	std::atomic<uint64_t> next_native_call_serial{ 1 };
+	void _dispatch_wave_completions(LocalVector<PendingWaveCompletion> &p_list, bool p_succeeded);
+	void _poll_pending_wave_completions();
 	struct Fence {
+		NativeCall *native_call = nullptr;
 		VkFence vk_fence = VK_NULL_HANDLE;
 		CommandQueue *queue_signaled_from = nullptr;
+		uint64_t submission_serial = 0;
+		uint64_t completed_serial = 0;
+		bool armed = false;
+		bool observed = false;
 	};
 
+	Error _native_call_prepare(Fence *, uint32_t, NativeCall *&);
+	void _native_call_abort(NativeCall *);
+	void _native_call_collect_locked(NativeCall *);
+	void _native_fence_return_locked(Fence *);
+	Error _fence_recycle(FenceID, uint64_t, bool);
+	Error _native_call_recycle(uint64_t, bool);
+
 public:
+	Error qualification_prepare_segment(QueueCallReport &out, bool p_nonblocking = true) override {
+		out = {};
+		return OK;
+	}
+	bool native_issue_bound(NativeIssueKind p_kind, uint32_t p_commands, uint32_t &r_bound) const override {
+		r_bound = p_kind == NativeIssueKind::PREPARE_SEGMENT ? 0 : uint32_t(p_commands != 0);
+		return true;
+	}
+	bool native_call_observation_supported() const override { return true; }
+	bool qualification_incremental_accounting_supported() const override { return true; }
+	bool qualification_incremental_fact_bound(uint64_t p_graphs, uint32_t p_current, uint32_t &r_main, uint32_t &r_copy) const override {
+		// On Vulkan, each nonempty main slot executes at most one vkQueueSubmit
+		// (waits/signals share VkSubmitInfo) and qualification_prepare_segment
+		// issues zero native calls.
+		if (p_graphs > 4096) {
+			return false;
+		}
+		const uint64_t bound = uint64_t(p_current) + (p_graphs + 1);
+		if (bound > 4096) {
+			return false;
+		}
+		r_main = uint32_t(bound);
+		r_copy = 0;
+		return true;
+	}
+	bool qualification_incremental_fact_bound_idle(uint64_t p_graphs, uint32_t &r_main, uint32_t &r_copy) const override {
+		return qualification_incremental_fact_bound(p_graphs, 0, r_main, r_copy);
+	}
+	Error qualification_worker_source_quote(CommandBufferID p_command, QueueCallReport &r_prefix, uint32_t &r_future) const override {
+		r_prefix = {};
+		r_future = 1; // Transfer worker issues at most one vkQueueSubmit, with zero pending prefix records.
+		return p_command ? OK : ERR_INVALID_PARAMETER;
+	}
+	uint32_t qualification_native_call_bound(uint32_t p_slots) const override {
+		// Each nonempty main or transfer-worker slot makes one vkQueueSubmit;
+		// waits/signals share that VkSubmitInfo. Segment preparation adds none.
+		// The inherited profile checks frame validity and main+worker overflow.
+		// This bounds retained submission sources, not WSI presentation facts.
+		return p_slots <= 4096 ? p_slots : 0;
+	}
+	FencePollResult native_call_poll(uint64_t) override;
+	FencePollResult native_call_wait(uint64_t) override;
+	Error native_call_recycle(uint64_t) override;
+	Error native_call_recycle_wait(uint64_t) override;
+	Error native_call_retain(uint64_t) override;
+	Error native_call_release(uint64_t) override;
+	// This profile admits no presentation and executes at most one vkQueueSubmit
+	// per command slot. Qualification separately charges graph facts above.
+	uint32_t record_native_call_bound(uint32_t slots) const override { return slots; }
 	virtual FenceID fence_create() override final;
 	virtual Error fence_wait(FenceID p_fence) override final;
+	virtual FencePollResult fence_poll(FenceID p_fence, uint64_t p_expected_submission_serial) override final;
+	FencePollResult fence_wait_observed(FenceID p_fence, uint64_t p_expected_submission_serial) override;
+	virtual Error fence_recycle(FenceID p_fence, uint64_t p_completed_serial) override final;
+	Error fence_recycle_wait(FenceID p_fence, uint64_t p_completed_serial) override;
 	virtual void fence_free(FenceID p_fence) override final;
 
 	/********************/
@@ -395,6 +521,12 @@ private:
 		VkCommandPool vk_command_pool = VK_NULL_HANDLE;
 		CommandBufferType buffer_type = COMMAND_BUFFER_TYPE_PRIMARY;
 		LocalVector<CommandBufferInfo *> command_buffers_created;
+		// Per-pool scratch ring for BDA compute transfer descriptors (reset on command_pool_reset).
+		BufferID bda_scratch_buffer;
+		uint8_t *bda_scratch_mapped = nullptr;
+		uint64_t bda_scratch_address = 0;
+		uint32_t bda_scratch_capacity = 0;
+		uint32_t bda_scratch_offset = 0;
 	};
 
 public:
@@ -407,8 +539,36 @@ private:
 
 	struct CommandBufferInfo {
 		VkCommandBuffer vk_command_buffer = VK_NULL_HANDLE;
+		CommandPool *owner_pool = nullptr;
 		Framebuffer *active_framebuffer = nullptr;
 		RenderPassInfo *active_render_pass = nullptr;
+		LocalVector<PendingWaveCompletion> pending_wave_completions;
+		// Deferred COMPUTE_SHADER_BIT (SHADER_WRITE) -> HOST_BIT (HOST_READ) barrier for BDA
+		// batch transfers targeting HOST_VISIBLE readback buffers; flushed once at command_buffer_end.
+		bool needs_bda_host_read_barrier = false;
+		// True when this command buffer recorded a render pass targeting an acquired swapchain framebuffer.
+		bool uses_swap_chain_framebuffer = false;
+		// Per-command-buffer compute state cache to elide redundant Vulkan binds.
+		static constexpr uint32_t MAX_TRACKED_COMPUTE_SETS = 8;
+		VkPipeline bound_compute_pipeline = VK_NULL_HANDLE;
+		VkPipelineLayout bound_compute_layout = VK_NULL_HANDLE;
+		uint64_t bound_compute_pc_hash = 0;
+		uint32_t bound_compute_dsl_count = 0;
+		VkDescriptorSetLayout bound_compute_dsl[MAX_TRACKED_COMPUTE_SETS] = {};
+		VkDescriptorSet bound_compute_sets[MAX_TRACKED_COMPUTE_SETS] = {};
+		bool bound_compute_set_has_dynamic[MAX_TRACKED_COMPUTE_SETS] = {};
+
+		void reset_compute_bind_cache() {
+			bound_compute_pipeline = VK_NULL_HANDLE;
+			bound_compute_layout = VK_NULL_HANDLE;
+			bound_compute_pc_hash = 0;
+			bound_compute_dsl_count = 0;
+			for (uint32_t i = 0; i < MAX_TRACKED_COMPUTE_SETS; ++i) {
+				bound_compute_dsl[i] = VK_NULL_HANDLE;
+				bound_compute_sets[i] = VK_NULL_HANDLE;
+				bound_compute_set_has_dynamic[i] = false;
+			}
+		}
 	};
 
 public:
@@ -488,6 +648,9 @@ private:
 	struct ShaderInfo {
 		String name;
 		VkShaderStageFlags vk_push_constant_stages = 0;
+		uint32_t push_constant_size = 0;
+		uint32_t compute_local_size[3] = { 0, 0, 0 };
+		bool uses_subgroup_ops = false;
 		TightLocalVector<VkPipelineShaderStageCreateInfo> vk_stages_create_info;
 		TightLocalVector<VkDescriptorSetLayout> vk_descriptor_set_layouts;
 		TightLocalVector<respv::Shader> respv_stage_shaders;
@@ -496,8 +659,122 @@ private:
 		VkPipelineLayout vk_pipeline_layout = VK_NULL_HANDLE;
 	};
 
+	struct DescriptorSetLayoutBindingKey {
+		uint32_t binding = 0;
+		VkDescriptorType descriptor_type = VK_DESCRIPTOR_TYPE_SAMPLER;
+		uint32_t descriptor_count = 0;
+		VkShaderStageFlags stage_flags = 0;
+		Vector<uint64_t> immutable_samplers;
+
+		bool operator==(const DescriptorSetLayoutBindingKey &p_other) const {
+			if (binding != p_other.binding || descriptor_type != p_other.descriptor_type ||
+					descriptor_count != p_other.descriptor_count || stage_flags != p_other.stage_flags ||
+					immutable_samplers.size() != p_other.immutable_samplers.size()) {
+				return false;
+			}
+			for (int64_t i = 0; i < immutable_samplers.size(); ++i) {
+				if (immutable_samplers[i] != p_other.immutable_samplers[i]) {
+					return false;
+				}
+			}
+			return true;
+		}
+	};
+
+	struct DescriptorSetLayoutKey {
+		Vector<DescriptorSetLayoutBindingKey> bindings;
+
+		bool operator==(const DescriptorSetLayoutKey &p_other) const {
+			if (bindings.size() != p_other.bindings.size()) {
+				return false;
+			}
+			for (int64_t i = 0; i < bindings.size(); ++i) {
+				if (!(bindings[i] == p_other.bindings[i])) {
+					return false;
+				}
+			}
+			return true;
+		}
+	};
+
+	struct DescriptorSetLayoutKeyHasher {
+		static _FORCE_INLINE_ uint32_t hash(const DescriptorSetLayoutKey &p_key) {
+			uint32_t h = hash_murmur3_one_32(uint32_t(p_key.bindings.size()));
+			for (int64_t i = 0; i < p_key.bindings.size(); ++i) {
+				const DescriptorSetLayoutBindingKey &b = p_key.bindings[i];
+				h = hash_murmur3_one_32(b.binding, h);
+				h = hash_murmur3_one_32(uint32_t(b.descriptor_type), h);
+				h = hash_murmur3_one_32(b.descriptor_count, h);
+				h = hash_murmur3_one_32(uint32_t(b.stage_flags), h);
+				h = hash_murmur3_one_32(uint32_t(b.immutable_samplers.size()), h);
+				for (int64_t j = 0; j < b.immutable_samplers.size(); ++j) {
+					h = hash_murmur3_one_64(b.immutable_samplers[j], h);
+				}
+			}
+			return hash_fmix32(h);
+		}
+	};
+
+	struct PipelineLayoutKey {
+		Vector<uint64_t> set_layouts;
+		VkShaderStageFlags push_constant_stages = 0;
+		uint32_t push_constant_size = 0;
+
+		bool operator==(const PipelineLayoutKey &p_other) const {
+			if (push_constant_stages != p_other.push_constant_stages ||
+					push_constant_size != p_other.push_constant_size ||
+					set_layouts.size() != p_other.set_layouts.size()) {
+				return false;
+			}
+			for (int64_t i = 0; i < set_layouts.size(); ++i) {
+				if (set_layouts[i] != p_other.set_layouts[i]) {
+					return false;
+				}
+			}
+			return true;
+		}
+	};
+
+	struct PipelineLayoutKeyHasher {
+		static _FORCE_INLINE_ uint32_t hash(const PipelineLayoutKey &p_key) {
+			uint32_t h = hash_murmur3_one_32(uint32_t(p_key.set_layouts.size()));
+			for (int64_t i = 0; i < p_key.set_layouts.size(); ++i) {
+				h = hash_murmur3_one_64(p_key.set_layouts[i], h);
+			}
+			h = hash_murmur3_one_32(uint32_t(p_key.push_constant_stages), h);
+			h = hash_murmur3_one_32(p_key.push_constant_size, h);
+			return hash_fmix32(h);
+		}
+	};
+
+	Mutex layout_cache_mutex;
+	HashMap<DescriptorSetLayoutKey, VkDescriptorSetLayout, DescriptorSetLayoutKeyHasher> descriptor_set_layout_cache;
+	HashMap<PipelineLayoutKey, VkPipelineLayout, PipelineLayoutKeyHasher> pipeline_layout_cache;
+	HashSet<uint64_t> named_pooled_dsls;
+	HashSet<uint64_t> named_pooled_pipeline_layouts;
+
+	VkResult _acquire_descriptor_set_layout(const VkDescriptorSetLayoutCreateInfo &p_create_info, VkDescriptorSetLayout &r_layout);
+	VkResult _acquire_pipeline_layout(const VkDescriptorSetLayout *p_set_layouts, uint32_t p_set_layout_count, VkShaderStageFlags p_push_constant_stages, uint32_t p_push_constant_size, VkPipelineLayout &r_layout);
+	static void _scan_compute_spirv_subgroup_metadata(const uint8_t *p_bytes, uint32_t p_size, uint32_t r_local_size[3], bool &r_uses_subgroup_ops);
+	void _apply_compute_subgroup_size_control(const uint32_t p_local_size[3], bool p_uses_subgroup_ops, VkPipelineShaderStageCreateInfo &r_stage, VkPipelineShaderStageRequiredSubgroupSizeCreateInfo &r_req_info) const;
+
+	struct PrewarmTaskData {
+		RenderingDeviceDriverVulkan *driver = nullptr;
+		Ref<RenderingShaderContainer> container;
+	};
+	Mutex prewarm_mutex;
+	HashSet<uint64_t> prewarmed_container_hashes;
+	LocalVector<WorkerThreadPool::TaskID> prewarm_tasks;
+	std::atomic<bool> prewarm_tearing_down{ false };
+	std::atomic<uint64_t> prewarm_dirty_pipelines{ 0 };
+	static void _prewarm_compute_task(void *p_userdata);
+	void _prewarm_compute_container_sync(const Ref<RenderingShaderContainer> &p_shader_container);
+	void _join_prewarm_tasks();
+
 public:
 	virtual ShaderID shader_create_from_container(const Ref<RenderingShaderContainer> &p_shader_container, const Vector<ImmutableSampler> &p_immutable_samplers) override final;
+	virtual Error shader_prewarm_container_async(const Ref<RenderingShaderContainer> &p_shader_container, bool p_wait_ready = false) override final;
+	bool shader_retire_ready_nonblocking(ShaderID p_shader) const override { return bool(p_shader); }
 	virtual void shader_free(ShaderID p_shader) override final;
 
 	virtual void shader_destroy_modules(ShaderID p_shader) override final;
@@ -533,6 +810,8 @@ private:
 
 	using DescriptorSetPools = RBMap<DescriptorSetPoolKey, HashMap<VkDescriptorPool, uint32_t>>;
 	DescriptorSetPools descriptor_set_pools;
+	Mutex descriptor_set_mutex;
+	uint64_t qualification_unknown_descriptors = 0;
 	uint32_t max_descriptor_sets_per_pool = 0;
 
 	HashMap<int, DescriptorSetPools> linear_descriptor_set_pools;
@@ -548,16 +827,21 @@ private:
 		VkDescriptorSet vk_descriptor_set = VK_NULL_HANDLE;
 		VkDescriptorPool vk_descriptor_pool = VK_NULL_HANDLE;
 		VkDescriptorPool vk_linear_descriptor_pool = VK_NULL_HANDLE;
+		bool qualification_return_unknown = false;
+		VkResult qualification_return_error = VK_SUCCESS;
 		DescriptorSetPools::Iterator pool_sets_it;
 		TightLocalVector<BufferInfo const *, uint32_t> dynamic_buffers;
 	};
 
 	bool adreno_5xx_empty_descriptor_set_layout_workaround = false;
+	Error last_uniform_set_create_error = OK;
 
 public:
 	virtual UniformSetID uniform_set_create(VectorView<BoundUniform> p_uniforms, ShaderID p_shader, uint32_t p_set_index, int p_linear_pool_index) override final;
+	virtual Error take_last_uniform_set_create_error() override final;
 	virtual void linear_uniform_set_pools_reset(int p_linear_pool_index) override final;
 	virtual void uniform_set_free(UniformSetID p_uniform_set) override final;
+	QualificationDescriptorReturn qualification_uniform_set_free(UniformSetID p_uniform_set) override;
 	virtual bool uniform_sets_have_linear_pools() const override final;
 	virtual uint32_t uniform_sets_get_dynamic_offsets(VectorView<UniformSetID> p_uniform_sets, ShaderID p_shader, uint32_t p_first_set_index, uint32_t p_set_count) const override final;
 
@@ -570,8 +854,29 @@ public:
 	/******************/
 
 	virtual void command_clear_buffer(CommandBufferID p_cmd_buffer, BufferID p_buffer, uint64_t p_offset, uint64_t p_size) override final;
+	virtual void command_clear_buffer_batch(CommandBufferID p_cmd_buffer, VectorView<BufferBatchClear> p_clears) override final;
 	virtual void command_copy_buffer(CommandBufferID p_cmd_buffer, BufferID p_src_buffer, BufferID p_dst_buffer, VectorView<BufferCopyRegion> p_regions) override final;
+	virtual void command_copy_buffer_batch(CommandBufferID p_cmd_buffer, VectorView<BufferBatchCopy> p_copies) override final;
+	virtual bool command_wave_status_gather(
+			CommandBufferID p_cmd_buffer,
+			BufferID p_dst_status_buffer,
+			uint64_t p_dst_slot_byte_offset,
+			uint64_t p_wave_exec_seq,
+			uint32_t p_fault_count,
+			uint32_t p_gate_count,
+			uint32_t p_count_count,
+			VectorView<WaveStatusGatherDesc> p_gathers,
+			WaveCompletionCallback p_completion_callback,
+			void *p_completion_userdata) override final;
+	virtual void poll_wave_completions() override final;
+	virtual bool supports_compute_batch_transfers() const override final { return bda_transfer_supported; }
 
+private:
+	bool _bda_scratch_upload(CommandBufferInfo *p_cmd_buffer, const void *p_data, uint32_t p_bytes, uint64_t *r_address);
+	void _command_clear_buffer_batch_transfer(CommandBufferID p_cmd_buffer, VectorView<BufferBatchClear> p_clears, bool p_wrap_compute_barriers);
+	void _command_copy_buffer_batch_transfer(CommandBufferID p_cmd_buffer, VectorView<BufferBatchCopy> p_copies, bool p_wrap_compute_barriers);
+
+public:
 	virtual void command_copy_texture(CommandBufferID p_cmd_buffer, TextureID p_src_texture, TextureLayout p_src_texture_layout, TextureID p_dst_texture, TextureLayout p_dst_texture_layout, VectorView<TextureCopyRegion> p_regions) override final;
 	virtual void command_resolve_texture(CommandBufferID p_cmd_buffer, TextureID p_src_texture, TextureLayout p_src_texture_layout, uint32_t p_src_layer, uint32_t p_src_mipmap, TextureID p_dst_texture, TextureLayout p_dst_texture_layout, uint32_t p_dst_layer, uint32_t p_dst_mipmap) override final;
 	virtual void command_clear_color_texture(CommandBufferID p_cmd_buffer, TextureID p_texture, TextureLayout p_texture_layout, const Color &p_color, const TextureSubresourceRange &p_subresources) override final;
@@ -603,6 +908,15 @@ private:
 	};
 
 	static int caching_instance_count;
+	Mutex pipeline_cache_mutex;
+	// Serialize vkCreate*Pipelines against the shared VkPipelineCache on mobile
+	// GPU vendor families whose shader compiler backends (e.g. ARM Mali cmpbe_v2,
+	// Imagination PowerVR) are documented to race or heap-corrupt under
+	// multi-threaded parallel pipeline compilation.
+	Mutex vendor_pipeline_compile_mutex;
+	bool serialize_pipeline_compiles = false;
+	std::atomic<uint32_t> active_pipeline_compiles{ 0 };
+	std::atomic<uint32_t> active_pipeline_cache_users{ 0 };
 	PipelineCache pipelines_cache;
 	String pipeline_cache_id;
 	HashMap<uint64_t, bool> has_comp_alpha;
@@ -620,6 +934,10 @@ public:
 	virtual void pipeline_cache_free() override final;
 	virtual size_t pipeline_cache_query_size() override final;
 	virtual Vector<uint8_t> pipeline_cache_serialize() override final;
+	virtual bool pipeline_cache_has_active_compiles() const override final { return active_pipeline_compiles.load(std::memory_order_acquire) > 0; }
+	virtual bool pipeline_cache_tracks_dirty_compiles() const override final { return pipeline_cache_control_support; }
+	virtual uint64_t pipeline_cache_take_dirty_count() override final { return prewarm_dirty_pipelines.exchange(0u, std::memory_order_acq_rel); }
+	virtual bool pipeline_cache_release_ram() override final;
 
 	/*******************/
 	/**** RENDERING ****/
@@ -695,6 +1013,8 @@ public:
 	// Dispatching.
 	virtual void command_compute_dispatch(CommandBufferID p_cmd_buffer, uint32_t p_x_groups, uint32_t p_y_groups, uint32_t p_z_groups) override final;
 	virtual void command_compute_dispatch_indirect(CommandBufferID p_cmd_buffer, BufferID p_indirect_buffer, uint64_t p_offset) override final;
+	virtual void command_compute_memory_barrier(CommandBufferID p_cmd_buffer) override final;
+	virtual void command_compute_memory_barrier_compute_only(CommandBufferID p_cmd_buffer) override final;
 
 	// ----- PIPELINE -----
 
@@ -764,6 +1084,15 @@ public:
 	// Commands.
 	virtual void command_timestamp_query_pool_reset(CommandBufferID p_cmd_buffer, QueryPoolID p_pool_id, uint32_t p_query_count) override final;
 	virtual void command_timestamp_write(CommandBufferID p_cmd_buffer, QueryPoolID p_pool_id, uint32_t p_index) override final;
+#ifdef ANDROID_ENABLED
+private:
+	std::atomic<uint64_t> android_frame_vsync_wait_ns{ 0 };
+
+public:
+	virtual uint64_t take_frame_vsync_wait_ns() override final {
+		return android_frame_vsync_wait_ns.exchange(0u, std::memory_order_acq_rel);
+	}
+#endif
 
 	/****************/
 	/**** LABELS ****/

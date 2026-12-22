@@ -38,17 +38,30 @@
 #include "servers/rendering/rendering_server_types.h"
 
 class StringBuilder;
+#ifdef TESTS_ENABLED
+namespace RendererRD {
+class TestMaterialStorageNativeHoldAccess;
+}
+#endif
 
 class ShaderRD {
+#ifdef TESTS_ENABLED
+	friend class TestShaderCompilePolicyAccess;
+	friend class RendererRD::TestMaterialStorageNativeHoldAccess;
+#endif
+	static void _rollback_cache_load(Vector<RID> &r_variants, Vector<Vector<uint8_t>> &r_variant_data, const LocalVector<int> &p_group_indices, const LocalVector<int> &p_loaded_indices, void (*p_free_shader)(RID, void *), void *p_context);
+
 public:
 	struct VariantDefine {
 		int group = 0;
 		CharString text;
 		bool default_enabled = true;
+		bool use_dynamic_buffers = true;
 		VariantDefine() {}
-		VariantDefine(int p_group, const String &p_text, bool p_default_enabled) {
+		VariantDefine(int p_group, const String &p_text, bool p_default_enabled, bool p_use_dynamic_buffers = true) {
 			group = p_group;
 			default_enabled = p_default_enabled;
+			use_dynamic_buffers = p_use_dynamic_buffers;
 			text = p_text.utf8();
 		}
 	};
@@ -85,6 +98,8 @@ private:
 		Vector<bool> group_loaded_from_cache;
 
 		Vector<Vector<uint8_t>> variant_data;
+		Vector<uint8_t> variant_compiled;
+		Vector<bool> groups_enabled;
 		Vector<RID> variants;
 
 		bool valid;
@@ -107,6 +122,9 @@ private:
 	void _compile_version_end(Version *p_version, int p_group);
 	void _compile_ensure_finished(Version *p_version);
 	void _allocate_placeholders(Version *p_version, int p_group);
+	_FORCE_INLINE_ bool _version_group_enabled(const Version *p_version, int p_group) const {
+		return group_enabled[p_group] || (p_version && p_group < p_version->groups_enabled.size() && p_version->groups_enabled[p_group]);
+	}
 
 	RID_Owner<Version, true> version_owner;
 	Mutex versions_mutex;
@@ -211,7 +229,7 @@ public:
 		if (version->dirty) {
 			_initialize_version(version);
 			for (int i = 0; i < group_enabled.size(); i++) {
-				if (!group_enabled[i]) {
+				if (!_version_group_enabled(version, i)) {
 					_allocate_placeholders(version, i);
 					continue;
 				}
@@ -232,6 +250,10 @@ public:
 	}
 
 	bool version_is_valid(RID p_version);
+	// Read-only render-thread lookup; outputs are unchanged on refusal.
+	Error version_get_native_shader_if_ready(RID p_version, int p_variant, RID &r_shader, uint64_t &r_input_mask);
+	bool version_native_shader_is_ready(RID p_version, RID p_shader);
+	bool version_native_is_held(RID p_version);
 
 	bool version_free(RID p_version);
 
@@ -243,6 +265,8 @@ public:
 
 	// Enable/disable groups for things that might be enabled at run time.
 	void enable_group(int p_group);
+	void version_enable_group(RID p_version, int p_group);
+	bool version_is_group_enabled(RID p_version, int p_group);
 	bool is_group_enabled(int p_group) const;
 	int64_t get_group_count() const;
 	const LocalVector<int> &get_group_to_variants(int p_group) const;

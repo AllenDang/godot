@@ -31,13 +31,16 @@
 #include "renderer_scene_render_rd.h"
 
 #include "core/config/project_settings.h"
+#include "core/extension/gdextension_scene_late_depth.h"
 #include "core/io/image.h"
 #include "servers/rendering/renderer_rd/environment/fog.h"
 #include "servers/rendering/renderer_rd/framebuffer_cache_rd.h"
 #include "servers/rendering/renderer_rd/shaders/decal_data_inc.glsl.gen.h"
 #include "servers/rendering/renderer_rd/shaders/light_data_inc.glsl.gen.h"
 #include "servers/rendering/renderer_rd/shaders/scene_data_inc.glsl.gen.h"
+#include "servers/rendering/renderer_rd/storage_rd/particles_collision_scene_rd.h"
 #include "servers/rendering/renderer_rd/storage_rd/particles_storage.h"
+#include "servers/rendering/renderer_rd/storage_rd/render_data_rd.h"
 #include "servers/rendering/renderer_rd/storage_rd/texture_storage.h"
 #include "servers/rendering/rendering_server_default.h"
 #include "servers/rendering/rendering_server_enums.h"
@@ -439,9 +442,28 @@ void RendererSceneRenderRD::_render_buffers_ensure_depth_texture(const RenderDat
 	}
 
 	// Note, this only creates our back depth texture if we haven't already created it.
-	uint32_t usage_bits = RD::TEXTURE_USAGE_SAMPLING_BIT;
-	usage_bits |= RD::TEXTURE_USAGE_CAN_COPY_TO_BIT | RD::TEXTURE_USAGE_STORAGE_BIT;
+	// Avoid setting STORAGE_BIT on mobile/raster-only renderers (where _render_buffers_can_be_storage()
+	// is false) so Qualcomm Adreno UBWC / ARM AFBC lossless compression stays enabled on RB_TEX_BACK_DEPTH.
+	// Include CAN_COPY_FROM_BIT (UBWC/AFBC-safe transfer source) so capture_particle_scene_depth_snapshot
+	// can direct-copy RB_TEX_BACK_DEPTH without a redundant second raster copy pass.
+	uint32_t usage_bits = RD::TEXTURE_USAGE_SAMPLING_BIT | RD::TEXTURE_USAGE_CAN_COPY_TO_BIT | RD::TEXTURE_USAGE_CAN_COPY_FROM_BIT;
+	if (_render_buffers_can_be_storage()) {
+		usage_bits |= RD::TEXTURE_USAGE_STORAGE_BIT;
+	}
 	usage_bits |= RD::TEXTURE_USAGE_COLOR_ATTACHMENT_BIT; // Set this as color attachment because we're copying data into it, it's not actually used as a depth buffer
+
+#if defined(ANDROID_ENABLED) || defined(IOS_ENABLED)
+	// Mobile TBDR (Adreno/Mali/Apple): allocate half-res RB_TEX_BACK_DEPTH when non-MSAA on
+	// raster-only mobile renderers (matching RB_TEX_BACK_COLOR). All mobile depth_buffer readers
+	// sample with normalized UV (SCREEN_UV / textureLod), while MSAA raster resolve uses
+	// texelFetch(gl_FragCoord.xy) and therefore keeps full-res when MSAA is enabled.
+	if (!_render_buffers_can_be_storage() && rb->get_msaa_3d() == RSE::VIEWPORT_MSAA_DISABLED) {
+		const Size2i internal_size = rb->get_internal_size();
+		const Size2i back_depth_size(MAX(1, internal_size.x / 2), MAX(1, internal_size.y / 2));
+		rb->create_texture(RB_SCOPE_BUFFERS, RB_TEX_BACK_DEPTH, RD::DATA_FORMAT_R32_SFLOAT, usage_bits, RD::TEXTURE_SAMPLES_1, back_depth_size, 0U, 1U);
+		return;
+	}
+#endif
 
 	rb->create_texture(RB_SCOPE_BUFFERS, RB_TEX_BACK_DEPTH, RD::DATA_FORMAT_R32_SFLOAT, usage_bits, RD::TEXTURE_SAMPLES_1);
 }
@@ -458,7 +480,12 @@ void RendererSceneRenderRD::_render_buffers_copy_depth_texture(const RenderDataR
 	RD::get_singleton()->draw_command_begin_label("Copy Depth Texture");
 
 	bool can_use_storage = _render_buffers_can_be_storage();
-	Size2i size = rb->get_internal_size();
+	Size2i size = rb->has_texture(RB_SCOPE_BUFFERS, RB_TEX_BACK_DEPTH)
+			? rb->get_texture_slice_size(RB_SCOPE_BUFFERS, RB_TEX_BACK_DEPTH, 0)
+			: rb->get_internal_size();
+	if (size.x <= 0 || size.y <= 0) {
+		size = rb->get_internal_size();
+	}
 	for (uint32_t v = 0; v < p_render_data->scene_data->view_count; v++) {
 		RID depth_texture = rb->get_depth_texture(v);
 		RID depth_back_texture = rb->get_texture_slice(RB_SCOPE_BUFFERS, RB_TEX_BACK_DEPTH, v, 0);
@@ -472,7 +499,29 @@ void RendererSceneRenderRD::_render_buffers_copy_depth_texture(const RenderDataR
 
 				resolve_effects->resolve_depth_raster(rb->get_depth_msaa(v), depth_back_fb, texture_multisamples[rb->get_msaa_3d()], p_nearest_surface);
 			} else {
+#if defined(ANDROID_ENABLED) || defined(IOS_ENABLED)
+				// Point-sampled nearest copy (p_bilinear_filtering=false) prevents depth averaging
+				// across silhouettes during half-res downsample and guarantees compatibility with
+				// D32F/D24S8 depth textures on both Vulkan Mobile and iOS Metal Mobile.
+				copy_effects->copy_to_fb_rect(
+						depth_texture,
+						depth_back_fb,
+						Rect2i(0, 0, size.x, size.y),
+						false,
+						false,
+						false,
+						false,
+						RID(),
+						false,
+						false,
+						false,
+						false,
+						Rect2(),
+						1.0f,
+						/*p_bilinear_filtering=*/false);
+#else
 				copy_effects->copy_to_fb_rect(depth_texture, depth_back_fb, Rect2i(0, 0, size.x, size.y));
+#endif
 			}
 		}
 	}
@@ -1483,6 +1532,19 @@ void RendererSceneRenderRD::render_scene(const Ref<RenderSceneBuffers> &p_render
 	//assign render data
 	RenderDataRD render_data;
 	{
+		// Preserve the exact camera source tuple through RenderDataRD. Consumers
+		// may use it to match a packet to the viewport epoch; no frame counter or
+		// mutable camera state is substituted here.
+		render_data.source_viewport = p_camera_data->source_viewport;
+		render_data.set_camera_source(p_camera_data->source_view_id, p_camera_data->source_view_epoch, p_camera_data->source_capture_ordinal);
+		// This RenderDataRD is passed unchanged to Mobile or Clustered and all
+		// its color passes. Ordinary unregistered cameras create no source borrow.
+		if (p_camera_data->has_source_token() && p_camera_data->source_viewport.is_valid() && RSG::viewport) {
+			if (render_data.retain_native_camera_source(*RSG::viewport, *p_camera_data, p_render_buffers)) {
+				RSG::viewport->viewport_notify_camera_source_retained(p_camera_data->source_viewport, render_data.get_native_camera_source());
+			}
+		}
+		render_data.set_previous_camera_source(p_prev_camera_data->source_view_id, p_prev_camera_data->source_view_epoch, p_prev_camera_data->source_capture_ordinal);
 		render_data.render_buffers = rb;
 		render_data.scene_data = &scene_data;
 
@@ -1540,6 +1602,31 @@ void RendererSceneRenderRD::render_scene(const Ref<RenderSceneBuffers> &p_render
 		clear_color = RSG::texture_storage->get_default_clear_color();
 	}
 
+	// Genuine early native seam: no renderer draw/compute/ray list is active.
+	// Keep it separate from delayed source delivery and compositor phase flags.
+	// Production facets currently inherit the closed native default. The DSO
+	// receiver cannot run until its original RS/RD lifetime guard is integrated.
+	if (RSG::viewport && render_data.get_native_camera_source().is_valid()) {
+		auto capture = render_data.get_native_camera_source();
+		auto *viewport = RSG::viewport->viewport_owner.get_or_null(capture->get_viewport());
+		if (viewport) {
+			auto deliver = [&](RendererViewport::Viewport::CameraSourceSubscriber *subscriber) {
+				RendererViewport::CameraInvocationScope invocation(*RSG::viewport, capture);
+				if (invocation.select(subscriber) && invocation.is_recordable(subscriber, capture)) {
+					render_data.native_invocation = &invocation;
+					subscriber->camera_source_native_invocation(invocation);
+					render_data.native_invocation = nullptr;
+				}
+			};
+			deliver(viewport->camera_source_observer);
+			for (auto *subscriber = viewport->camera_source_subscribers; subscriber;) {
+				// Original close custody stays retained if another node detaches.
+				auto *next = subscriber->next_subscriber;
+				deliver(subscriber);
+				subscriber = next;
+			}
+		}
+	}
 	//calls _pre_opaque_render between depth pre-pass and opaque pass
 	_render_scene(&render_data, clear_color);
 }
@@ -1548,21 +1635,70 @@ void RendererSceneRenderRD::render_material(const Transform3D &p_cam_transform, 
 	_render_material(p_cam_transform, p_cam_projection, p_cam_orthogonal, p_instances, p_framebuffer, p_region, 1.0);
 }
 
-void RendererSceneRenderRD::render_particle_collider_heightfield(RID p_collider, const Transform3D &p_transform, const PagedArray<RenderGeometryInstance *> &p_instances) {
+Transform3D RendererSceneRenderRD::heightfield_capture_camera(const Transform3D &p_transform, float p_scaled_half_height) {
+	const Vector3 up = p_transform.basis.get_column(Vector3::AXIS_Y).normalized();
+	const Vector3 back = -p_transform.basis.get_column(Vector3::AXIS_Z).normalized();
+	const Vector3 position = p_transform.origin + up * p_scaled_half_height;
+	Transform3D camera;
+	camera.set_look_at(position, position - up, back);
+	return camera;
+}
+
+bool RendererSceneRenderRD::heightfield_capture_preflight(const Transform3D &p_transform, const Vector3 &p_extents, Transform3D &r_camera, Projection &r_projection) {
+	const real_t determinant = p_transform.basis.determinant();
+	if (!p_transform.is_finite() || !Math::is_finite(determinant) || determinant == 0.0) {
+		return false;
+	}
+	const Vector3 extents = p_extents * p_transform.basis.get_scale();
+	if (!extents.is_finite() || extents.x <= 0.0 || extents.y <= 0.0 || extents.z <= 0.0) {
+		return false;
+	}
+	Projection projection;
+	projection.set_orthogonal(-extents.x, extents.x, -extents.z, extents.z, 0, extents.y * 2.0);
+	const real_t projection_determinant = projection.determinant();
+	if (!Math::is_finite(projection_determinant) || projection_determinant == 0.0) {
+		return false;
+	}
+	const Projection inverse_projection = projection.inverse();
+	for (int column = 0; column < 4; ++column) {
+		if (!projection[column].is_finite() || !inverse_projection[column].is_finite()) {
+			return false;
+		}
+	}
+	const Transform3D camera = heightfield_capture_camera(p_transform, extents.y);
+	if (!camera.is_finite() || !camera.affine_inverse().is_finite()) {
+		return false;
+	}
+	r_camera = camera;
+	r_projection = projection;
+	return true;
+}
+
+Error RendererSceneRenderRD::render_particle_collider_heightfield_checked(RID p_framebuffer, const Transform3D &p_transform, const Vector3 &p_extents, const PagedArray<RenderGeometryInstance *> &p_instances, RendererRD::HeightCaptureCheckedSink &p_sink) {
+	Projection projection;
+	Transform3D camera;
+	if (!heightfield_capture_preflight(p_transform, p_extents, camera, projection)) {
+		return p_sink.reject(ERR_INVALID_PARAMETER);
+	}
+	return _render_particle_collider_heightfield_checked(p_framebuffer, camera, projection, p_instances, p_sink);
+}
+
+void RendererSceneRenderRD::render_particle_collider_heightfield(RID p_collision_instance, const Transform3D &p_transform, const PagedArray<RenderGeometryInstance *> &p_instances) {
 	RendererRD::ParticlesStorage *particles_storage = RendererRD::ParticlesStorage::get_singleton();
+	const RID collider = particles_storage->particles_collision_instance_get_collision(p_collision_instance);
 
-	ERR_FAIL_COND(!particles_storage->particles_collision_is_heightfield(p_collider));
-	Vector3 extents = particles_storage->particles_collision_get_extents(p_collider) * p_transform.basis.get_scale();
+	ERR_FAIL_COND(!particles_storage->particles_collision_is_heightfield(collider));
 	Projection cm;
-	cm.set_orthogonal(-extents.x, extents.x, -extents.z, extents.z, 0, extents.y * 2.0);
-
-	Vector3 cam_pos = p_transform.origin;
-	cam_pos.y += extents.y;
-
 	Transform3D cam_xform;
-	cam_xform.set_look_at(cam_pos, cam_pos - p_transform.basis.get_column(Vector3::AXIS_Y), -p_transform.basis.get_column(Vector3::AXIS_Z).normalized());
+	// Validate all capture constants before acquiring a framebuffer or recording work.
+	ERR_FAIL_COND(!heightfield_capture_preflight(p_transform, particles_storage->particles_collision_get_extents(collider), cam_xform, cm));
 
-	RID fb = particles_storage->particles_collision_get_heightfield_framebuffer(p_collider);
+	if (particles_storage->particles_collision_capture_scene_candidate(*this, p_collision_instance, p_instances)) {
+		return;
+	}
+
+	RID fb = particles_storage->particles_collision_get_heightfield_framebuffer(p_collision_instance);
+	ERR_FAIL_COND(fb.is_null());
 
 	_render_particle_collider_heightfield(fb, cam_xform, cm, p_instances);
 }
@@ -1932,6 +2068,14 @@ void RendererSceneRenderRD::init() {
 }
 
 RendererSceneRenderRD::~RendererSceneRenderRD() {
+	if (RD *rd = RD::get_singleton()) {
+		for (uint32_t i = 0; i < PARTICLE_DEPTH_SLICE_CACHE_SIZE; ++i) {
+			if (cached_particle_depth_slices[i].slice_texture.is_valid() && rd->texture_is_valid(cached_particle_depth_slices[i].slice_texture)) {
+				rd->free_rid(cached_particle_depth_slices[i].slice_texture);
+			}
+			cached_particle_depth_slices[i] = CachedParticleDepthSlice();
+		}
+	}
 	if (forward_id_storage) {
 		memdelete(forward_id_storage);
 	}
@@ -1992,4 +2136,288 @@ RendererSceneRenderRD::~RendererSceneRenderRD() {
 
 	RSG::light_storage->directional_shadow_atlas_set_size(0);
 	cull_argument.reset(); //avoid exit error
+}
+
+RID RendererSceneRenderRD::_acquire_particle_depth_slice_from_cache(
+		RD *p_rd,
+		CachedParticleDepthSlice *p_slots,
+		uint32_t p_slot_count,
+		uint64_t &r_cache_tick,
+		RID p_src_depth,
+		const RD::TextureFormat &p_src_fmt) {
+	if (!p_rd || !p_slots || p_slot_count == 0u || p_src_depth.is_null()) {
+		return RID();
+	}
+	++r_cache_tick;
+	uint32_t hit_idx = UINT32_MAX;
+	uint32_t free_idx = UINT32_MAX;
+	uint32_t lru_idx = 0;
+	uint64_t lru_tick = UINT64_MAX;
+	for (uint32_t i = 0; i < p_slot_count; ++i) {
+		CachedParticleDepthSlice &entry = p_slots[i];
+		if (entry.slice_texture.is_valid() && !p_rd->texture_is_valid(entry.slice_texture)) {
+			entry = CachedParticleDepthSlice();
+		}
+		if (entry.slice_texture.is_null()) {
+			if (free_idx == UINT32_MAX) {
+				free_idx = i;
+			}
+			continue;
+		}
+		if (entry.source_texture == p_src_depth &&
+				entry.width == p_src_fmt.width &&
+				entry.height == p_src_fmt.height &&
+				entry.format == p_src_fmt.format &&
+				entry.texture_type == p_src_fmt.texture_type &&
+				entry.array_layers == p_src_fmt.array_layers) {
+			hit_idx = i;
+			break;
+		}
+		if (entry.last_used_tick < lru_tick) {
+			lru_tick = entry.last_used_tick;
+			lru_idx = i;
+		}
+	}
+	if (hit_idx == UINT32_MAX) {
+		const uint32_t target_idx = (free_idx != UINT32_MAX) ? free_idx : lru_idx;
+		CachedParticleDepthSlice &slot = p_slots[target_idx];
+		if (slot.slice_texture.is_valid() && p_rd->texture_is_valid(slot.slice_texture)) {
+			p_rd->free_rid(slot.slice_texture);
+		}
+		slot = CachedParticleDepthSlice();
+		const RID slice = p_rd->texture_create_shared_from_slice(RD::TextureView(), p_src_depth, 0u, 0u, 1u, RD::TEXTURE_SLICE_2D);
+		if (slice.is_null()) {
+			return RID();
+		}
+		slot.source_texture = p_src_depth;
+		slot.slice_texture = slice;
+		slot.width = p_src_fmt.width;
+		slot.height = p_src_fmt.height;
+		slot.format = p_src_fmt.format;
+		slot.texture_type = p_src_fmt.texture_type;
+		slot.array_layers = p_src_fmt.array_layers;
+		hit_idx = target_idx;
+	}
+	p_slots[hit_idx].last_used_tick = r_cache_tick;
+	return p_slots[hit_idx].slice_texture;
+}
+
+void RendererSceneRenderRD::capture_particle_scene_depth_snapshot(RD *p_rd, const RenderDataRD *p_render_data, bool p_is_reflection_probe) {
+	if (!p_rd || !p_render_data || p_is_reflection_probe || p_render_data->render_buffers.is_null() || !copy_effects) {
+		return;
+	}
+	Ref<RenderSceneBuffersRD> rb = p_render_data->render_buffers;
+	const uint32_t view_count = p_render_data->scene_data ? MAX(p_render_data->scene_data->view_count, 1u) : MAX(rb->get_view_count(), 1u);
+	if (view_count != 1u) {
+		return;
+	}
+	RendererRD::ParticlesStorage *ps = RendererRD::ParticlesStorage::get_singleton();
+	RendererRD::ParticlesCollisionSceneRD *collision_scene = ps ? ps->get_collision_scene_rd() : nullptr;
+	if (!collision_scene) {
+		return;
+	}
+
+	RID viewport = p_render_data->source_viewport.is_valid()
+			? p_render_data->source_viewport
+			: (p_render_data->get_native_camera_source().is_valid() ? p_render_data->get_native_camera_source()->get_viewport() : RID());
+	if (viewport.is_null() && rb->get_render_target().is_valid()) {
+		viewport = collision_scene->find_viewport_by_render_target(rb->get_render_target());
+	}
+	if (viewport.is_null()) {
+		return;
+	}
+
+	const uint64_t frame_number = RSG::rasterizer ? RSG::rasterizer->get_frame_number() : 0u;
+	if (!collision_scene->has_pending_depth_snapshot_request(viewport, frame_number)) {
+		return;
+	}
+
+	const Size2i internal_size = rb->get_internal_size();
+	if (internal_size.x < 2 || internal_size.y < 2) {
+		return;
+	}
+
+	RID src_depth;
+	if (rb->has_texture(RB_SCOPE_BUFFERS, RB_TEX_BACK_DEPTH)) {
+		src_depth = rb->get_texture_slice(RB_SCOPE_BUFFERS, RB_TEX_BACK_DEPTH, 0u, 0u);
+	} else if (rb->has_depth_texture()) {
+		src_depth = rb->get_depth_texture(0u);
+	}
+	if (src_depth.is_null()) {
+		return;
+	}
+
+	const RD::TextureFormat src_fmt = p_rd->texture_get_format(src_depth);
+	RID src_depth_view = src_depth;
+	if (src_fmt.format == RD::DATA_FORMAT_D32_SFLOAT_S8_UINT ||
+			src_fmt.format == RD::DATA_FORMAT_D24_UNORM_S8_UINT ||
+			src_fmt.format == RD::DATA_FORMAT_D16_UNORM_S8_UINT ||
+			src_fmt.texture_type != RD::TEXTURE_TYPE_2D ||
+			src_fmt.array_layers > 1u) {
+		src_depth_view = _acquire_particle_depth_slice_from_cache(
+				p_rd,
+				cached_particle_depth_slices,
+				PARTICLE_DEPTH_SLICE_CACHE_SIZE,
+				particle_depth_slice_cache_tick,
+				src_depth,
+				src_fmt);
+		if (src_depth_view.is_null()) {
+			return;
+		}
+	}
+
+	const bool wants_normal = collision_scene->has_pending_depth_snapshot_normal_request(viewport, frame_number);
+	const RID src_normal = wants_normal ? _render_buffers_get_normal_texture(rb) : RID();
+
+#if defined(ANDROID_ENABLED) || defined(IOS_ENABLED)
+	// Mobile v24.1: Half-resolution collision depth snapshot (4x less bandwidth & VRAM;
+	// particle depth collision uses ~0.45m slab tolerance and UV-scales by meta width/height).
+	const uint32_t snap_w = MAX(2u, uint32_t(internal_size.x) / 2u);
+	const uint32_t snap_h = MAX(2u, uint32_t(internal_size.y) / 2u);
+#else
+	const uint32_t snap_w = uint32_t(internal_size.x);
+	const uint32_t snap_h = uint32_t(internal_size.y);
+#endif
+
+	Ref<RendererRD::ParticlesCollisionSceneRD::DepthSnapshotGeneration> dst_gen;
+	if (collision_scene->prepare_viewport_depth_snapshot_target(
+				viewport,
+				snap_w,
+				snap_h,
+				rb->get_render_target(),
+				dst_gen,
+				src_normal.is_valid()) != OK ||
+			dst_gen.is_null()) {
+		return;
+	}
+
+	// When RB_TEX_BACK_DEPTH was already copied on this frame at matching R32_SFLOAT dimensions
+	// (e.g. half-res on mobile or full-res on desktop), perform a direct GPU transfer copy into
+	// dst_gen->depth_texture instead of launching a second redundant raster copy_to_fb_rect pass.
+	// Preserves independent RID ownership on DepthSnapshotGeneration (safe across multi-viewport,
+	// resize, active DepthReadLease lifetimes, and teardown).
+	const bool can_direct_depth_copy = dst_gen->depth_texture.is_valid() &&
+			src_depth_view == src_depth &&
+			src_fmt.format == RD::DATA_FORMAT_R32_SFLOAT &&
+			src_fmt.texture_type == RD::TEXTURE_TYPE_2D &&
+			src_fmt.samples == RD::TEXTURE_SAMPLES_1 &&
+			src_fmt.array_layers == 1u &&
+			src_fmt.width == snap_w &&
+			src_fmt.height == snap_h &&
+			(src_fmt.usage_bits & RD::TEXTURE_USAGE_CAN_COPY_FROM_BIT) != 0u;
+	bool depth_copied = false;
+	if (can_direct_depth_copy) {
+		depth_copied = (p_rd->texture_copy(
+								src_depth_view,
+								dst_gen->depth_texture,
+								Vector3(0.0f, 0.0f, 0.0f),
+								Vector3(0.0f, 0.0f, 0.0f),
+								Vector3(float(snap_w), float(snap_h), 1.0f),
+								0u,
+								0u,
+								0u,
+								0u) == OK);
+	}
+	if (!depth_copied) {
+		copy_effects->copy_to_fb_rect(
+				src_depth_view,
+				dst_gen->framebuffer_rid,
+				Rect2i(0, 0, int(snap_w), int(snap_h)),
+				false,
+				false,
+				false,
+				false,
+				RID(),
+				false,
+				false,
+				/*p_linear=*/false,
+				false,
+				Rect2(),
+				1.0f,
+				/*p_bilinear_filtering=*/false);
+	}
+
+	bool has_normal_buffer = false;
+	if (src_normal.is_valid() && dst_gen->normal_framebuffer_rid.is_valid()) {
+		copy_effects->copy_to_fb_rect(
+				src_normal,
+				dst_gen->normal_framebuffer_rid,
+				Rect2i(0, 0, int(snap_w), int(snap_h)),
+				false,
+				false,
+				false,
+				false,
+				RID(),
+				false,
+				false,
+				/*p_linear=*/false,
+				false,
+				Rect2(),
+				1.0f,
+				/*p_bilinear_filtering=*/false);
+		has_normal_buffer = true;
+	}
+
+	Transform3D cam_transform;
+	Projection cam_projection;
+	float z_near = 0.0f;
+	float z_far = 0.0f;
+	if (p_render_data->scene_data) {
+		cam_transform = p_render_data->scene_data->cam_transform;
+		cam_projection = p_render_data->scene_data->get_cam_projection();
+		z_near = p_render_data->scene_data->z_near;
+		z_far = p_render_data->scene_data->z_far;
+	}
+	(void)collision_scene->finalize_viewport_depth_snapshot_target(
+			viewport,
+			dst_gen,
+			cam_transform,
+			cam_projection,
+			z_near,
+			z_far,
+			frame_number,
+			rb->get_render_target(),
+			has_normal_buffer);
+}
+
+void RendererSceneRenderRD::dispatch_late_particle_collision_phase(RD *p_rd, const RenderDataRD *p_render_data, bool p_is_reflection_probe) {
+	if (!p_rd || !p_render_data || p_is_reflection_probe || p_render_data->render_buffers.is_null()) {
+		return;
+	}
+	capture_particle_scene_depth_snapshot(p_rd, p_render_data, p_is_reflection_probe);
+	Ref<RenderSceneBuffersRD> rb = p_render_data->render_buffers;
+	RID readable_depth;
+	Size2i depth_size = rb->get_internal_size();
+	if (rb->has_texture(RB_SCOPE_BUFFERS, RB_TEX_BACK_DEPTH)) {
+		readable_depth = rb->get_texture(RB_SCOPE_BUFFERS, RB_TEX_BACK_DEPTH);
+		const Size2i back_depth_size = rb->get_texture_slice_size(RB_SCOPE_BUFFERS, RB_TEX_BACK_DEPTH, 0);
+		if (back_depth_size.x > 0 && back_depth_size.y > 0) {
+			depth_size = back_depth_size;
+		}
+	} else if (rb->has_depth_texture()) {
+		readable_depth = rb->get_depth_texture();
+	}
+	if (readable_depth.is_null() || depth_size.x <= 0 || depth_size.y <= 0) {
+		return;
+	}
+
+	GDExtensionDeviceExit::LateTransparentDepthDescriptor desc;
+	desc.viewport = p_render_data->source_viewport.is_valid()
+			? p_render_data->source_viewport
+			: (p_render_data->get_native_camera_source().is_valid() ? p_render_data->get_native_camera_source()->get_viewport() : RID());
+	desc.depth_texture = readable_depth;
+	desc.width = uint32_t(depth_size.x);
+	desc.height = uint32_t(depth_size.y);
+	desc.view_count = p_render_data->scene_data ? MAX(p_render_data->scene_data->view_count, 1u) : MAX(rb->get_view_count(), 1u);
+	desc.reverse_z = true;
+	desc.z_near = (p_render_data->scene_data && p_render_data->scene_data->z_near > 0.0f) ? p_render_data->scene_data->z_near : 0.05f;
+	desc.z_far = (p_render_data->scene_data && p_render_data->scene_data->z_far > desc.z_near) ? p_render_data->scene_data->z_far : (desc.z_near + 4000.0f);
+	desc.frame_number = RSG::rasterizer ? RSG::rasterizer->get_frame_number() : 0u;
+	if (p_render_data->scene_data) {
+		desc.camera_transform = p_render_data->scene_data->cam_transform;
+		desc.camera_projection = p_render_data->scene_data->cam_projection;
+	}
+
+	late_particle_phase_dispatches.increment();
+	GDExtensionDeviceExit::dispatch_late_transparent_depth_phase(*p_rd, desc);
 }

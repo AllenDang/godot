@@ -30,6 +30,8 @@
 
 #pragma once
 
+#include "core/object/worker_thread_pool.h"
+#include "core/templates/hash_set.h"
 #include "core/templates/paged_allocator.h"
 #include "drivers/metal/metal_allocator.h"
 #include "drivers/metal/metal_device_profile.h"
@@ -38,10 +40,13 @@
 
 #include <Metal/Metal.hpp>
 
+#include <atomic>
 #include <optional>
+#include <shared_mutex>
 #include <variant>
 
 class RenderingShaderContainerFormatMetal;
+class RenderingShaderContainerMetal;
 
 #ifdef DEBUG_ENABLED
 #ifndef _DEBUG
@@ -63,6 +68,10 @@ class API_AVAILABLE(macos(11.0), ios(14.0), tvos(14.0)) RenderingDeviceDriverMet
 	friend class MTL3::MDCommandBuffer;
 	friend class MTL4::MDCommandBuffer;
 	friend class MDUniformSet;
+#ifdef TESTS_ENABLED
+	friend class TestMetalCompletionAccess;
+	friend class TestQualificationMetalCallAccess;
+#endif
 
 	template <typename T>
 	using Result = std::variant<T, Error>;
@@ -76,6 +85,35 @@ public:
 #pragma mark - Generic
 
 protected:
+	struct CompletionRecord {
+		std::atomic<bool> completed = false;
+		std::atomic<bool> failed = false;
+		std::atomic<bool> retired = false;
+		std::atomic<int64_t> native_code = 0;
+		uint64_t serial = 0;
+		std::atomic<bool> fence_owned{ false };
+		uint32_t observers = 0;
+		// 1 ref for completion_records ownership + 1 ref for Metal's async addCompletedHandler.
+		std::atomic<uint32_t> live_refs{ 2 };
+		NS::SharedPtr<MTL::CommandBuffer> command_buffer;
+	};
+	static void publish_command_buffer_status(CompletionRecord *p_record, MTL::CommandBuffer *p_command_buffer);
+	static void release_completion_record(CompletionRecord *p_record);
+
+	std::atomic<uint64_t> next_native_call_serial{ 1 };
+	uint64_t reserve_native_call_serials(uint32_t p_count);
+	static thread_local uint64_t active_native_serial;
+	static thread_local uint32_t active_native_serial_count;
+	Mutex completion_records_mutex;
+	LocalVector<CompletionRecord *> completion_records;
+	static thread_local LocalVector<CompletionRecord *> *active_completion_records;
+	static thread_local uint32_t *active_native_issue_count;
+	CompletionRecord *register_completion_record(MTL::CommandBuffer *p_command_buffer, uint64_t p_serial, bool p_collection_locked = false, bool p_independent_source = false);
+	bool completion_records_complete(const LocalVector<CompletionRecord *> &p_records) const;
+	bool completion_records_failed(const LocalVector<CompletionRecord *> &p_records, int64_t &r_native_code) const;
+	void retire_completion_records(const LocalVector<CompletionRecord *> &p_records);
+	void drain_completion_records();
+
 	RenderingContextDriverMetal *context_driver = nullptr;
 	RenderingContextDriver::Device context_device;
 	MTL::Device *device = nullptr;
@@ -98,10 +136,284 @@ protected:
 	RDD::FragmentShadingRateCapabilities fsr_capabilities;
 	RDD::FragmentDensityMapCapabilities fdm_capabilities;
 
+	enum class PipelineCacheMode {
+		DISABLED,
+		RELEASE_AFTER_WARMUP,
+		PERSIST,
+	};
+#if defined(IOS_ENABLED)
+	static constexpr uint32_t ARCHIVE_WARMUP_IDLE_FRAMES = 30;
+	static constexpr uint32_t ARCHIVE_WARMUP_MIN_FRAMES = 6;
+	static constexpr uint32_t ARCHIVE_WARMUP_MAX_FRAMES = 900;
+#else
+	static constexpr uint32_t ARCHIVE_WARMUP_IDLE_FRAMES = 12;
+	static constexpr uint32_t ARCHIVE_WARMUP_MIN_FRAMES = 6;
+	static constexpr uint32_t ARCHIVE_WARMUP_MAX_FRAMES = 120;
+#endif
+	static constexpr uint32_t ARCHIVE_WARMUP_MAX_PIPELINES = 512;
+	static constexpr uint32_t ARCHIVE_WARMUP_MAX_COMPUTE_PIPELINES = 64;
+	static constexpr uint64_t ARCHIVE_MAX_BYTES_DEFAULT = 64ull * 1024ull * 1024ull;
+	static constexpr uint64_t ARCHIVE_MAX_BYTES_4GB_IOS = 16ull * 1024ull * 1024ull;
+	static constexpr uint64_t ARCHIVE_MAX_DISK_BYTES = ARCHIVE_MAX_BYTES_DEFAULT;
+	static constexpr uint32_t ARCHIVE_MAX_ENTRIES = 4096;
+	static constexpr uint32_t COMPUTE_ARCHIVE_MAX_PIPELINES = 4096;
+	static constexpr uint64_t COMPUTE_ARCHIVE_MAX_DISK_BYTES = 128ull * 1024ull * 1024ull;
+#if defined(IOS_ENABLED)
+	static constexpr uint32_t COMPUTE_ARCHIVE_FLUSH_IDLE_FRAMES = 30;
+	static constexpr uint32_t COMPUTE_ARCHIVE_WARMUP_MAX_FRAMES = 900;
+#else
+	static constexpr uint32_t COMPUTE_ARCHIVE_FLUSH_IDLE_FRAMES = 12;
+	static constexpr uint32_t COMPUTE_ARCHIVE_WARMUP_MAX_FRAMES = 120;
+#endif
+	static constexpr uint32_t PERSIST_ARCHIVE_FLUSH_IDLE_FRAMES = 15;
+
+	Mutex archive_mutex;
+	// Serializes disk serializeToURL() flushes across both render and compute archives
+	// and across all RenderingDeviceDriverMetal instances in this process so two archive
+	// serialization buffers or cache writes never overlap on disk or in host RAM (BUG-231 / DEF-074).
+	// Strict lock order: archive_disk_flush_mutex -> archive_serialize_mutex -> compute_archive_serialize_mutex -> *_mutex.
+	static Mutex archive_disk_flush_mutex;
+	std::shared_mutex archive_serialize_mutex;
+	static constexpr uint32_t MAX_READONLY_ARCHIVE_LAYERS = 4;
+	NS::SharedPtr<MTL::BinaryArchive> archive_readonly_layers[MAX_READONLY_ARCHIVE_LAYERS];
+	uint32_t archive_readonly_count = 0;
+	uint32_t archive_write_layer_index = 0;
 	NS::SharedPtr<MTL::BinaryArchive> archive;
+	struct RecordedRenderArchiveEntry {
+		uint64_t pipeline_key_hash = 0;
+		NS::SharedPtr<MTL::RenderPipelineDescriptor> descriptor;
+		CharString shader_name;
+	};
+	static constexpr uint32_t MAX_RECORDED_RENDER_ARCHIVE_ENTRIES = 1024;
+	static constexpr uint32_t MAX_UNARCHIVABLE_RENDER_PIPELINE_KEYS = 4096;
+	MTL::BinaryArchive *archive_recorded_owner = nullptr;
+	LocalVector<RecordedRenderArchiveEntry> archive_recorded_entries;
+	uint32_t archive_committed_entry_count = 0;
+	String archive_committed_path;
+	bool archive_recorded_overflowed = false;
+	HashSet<uint64_t> unarchivable_render_pipeline_keys;
+	std::atomic<bool> archive_active{ false };
+	std::atomic<bool> archive_disk_enabled{ false };
+	std::atomic<bool> archive_disk_write_disabled{ false };
+	std::atomic<bool> archive_released_after_warmup{ false };
+	std::atomic<bool> archive_tearing_down{ false };
 	uint32_t archive_count = 0;
+	uint32_t archive_added_pipelines = 0;
+	uint32_t archive_added_compute_pipelines = 0;
+	bool archive_dirty = false;
+	std::atomic<bool> archive_dirty_flag{ false };
+	std::atomic<uint32_t> archive_pending_flushes{ 0 };
+	bool archive_loaded_from_disk = false;
+	bool archive_activity_this_frame = false;
+	uint32_t archive_idle_frames = 0;
+	uint32_t archive_warmup_idle_frames = ARCHIVE_WARMUP_IDLE_FRAMES;
+	uint32_t archive_warmup_min_frames = ARCHIVE_WARMUP_MIN_FRAMES;
+	uint64_t archive_max_bytes = ARCHIVE_MAX_BYTES_DEFAULT;
+	uint64_t compute_archive_max_disk_bytes = COMPUTE_ARCHIVE_MAX_DISK_BYTES;
+	std::atomic<uint64_t> archive_rotations{ 0 };
+	std::atomic<uint64_t> compute_archive_rotations{ 0 };
+	uint32_t archive_open_frames = 0;
+	std::atomic<uint64_t> archive_serialize_calls{ 0 };
+	std::atomic<bool> archive_serialize_failure_warned{ false };
+	std::atomic<bool> compute_archive_serialize_failure_warned{ false };
+	PipelineCacheMode pipeline_cache_mode = PipelineCacheMode::RELEASE_AFTER_WARMUP;
+	Mutex archive_task_mutex;
+	LocalVector<WorkerThreadPool::TaskID> pending_archive_release_tasks;
 	// DEV: When true, attempting to create a pipeline will fail if it cannot use the archive.
 	bool archive_fail_on_miss = false;
+
+	// Dedicated, lean, bounded compute MTL::BinaryArchive (BUG-189B / BUG-200):
+	// Accelerates warmup compute PSOs and honors PipelineCacheMode::RELEASE_AFTER_WARMUP
+	// by serializing and releasing the in-memory MTL::BinaryArchive after warmup without
+	// lazy-reopening multi-GB archive heaps mid-gameplay, while keeping 256-entry LRU
+	// PSO caches and zero exit RSS spike (BUG-155B).
+	Mutex compute_archive_init_mutex;
+	Mutex compute_archive_mutex;
+	std::shared_mutex compute_archive_serialize_mutex;
+	NS::SharedPtr<MTL::BinaryArchive> compute_archive_readonly_layers[MAX_READONLY_ARCHIVE_LAYERS];
+	uint32_t compute_archive_readonly_count = 0;
+	uint32_t compute_archive_write_layer_index = 0;
+	NS::SharedPtr<MTL::BinaryArchive> compute_archive;
+	std::atomic<bool> compute_archive_active{ false };
+	std::atomic<bool> compute_archive_disk_enabled{ false };
+	std::atomic<bool> compute_archive_disk_write_disabled{ false };
+	std::atomic<bool> compute_archive_released_after_warmup{ false };
+	uint32_t compute_archive_added_pipelines = 0;
+	uint32_t compute_archive_idle_frames = 0;
+	uint32_t compute_archive_open_frames = 0;
+	bool compute_archive_activity_this_frame = false;
+	uint64_t compute_archive_activity_epoch = 1;
+	std::atomic<uint32_t> compute_archive_active_compiles{ 0 };
+	bool compute_archive_dirty = false;
+	bool compute_archive_loaded_from_disk = false;
+	bool compute_archive_disk_backed = false;
+	LocalVector<WorkerThreadPool::TaskID> pending_compute_archive_flush_tasks;
+
+	// In-memory PSO caches keyed by immutable pipeline state so repeated
+	// render_pipeline_create / compute_pipeline_create calls (e.g. per-frame
+	// external particle output slot leases) reuse compiled MTL::*PipelineState
+	// and MTL::DepthStencilState objects without invoking Metal compilation or
+	// binary archive serialization. Evicted deterministically on shader_free,
+	// vertex_format_free, and driver teardown.
+	struct PipelineSpecConstKey {
+		uint32_t constant_id = 0;
+		uint32_t type = 0;
+		uint32_t bits = 0;
+
+		bool operator==(const PipelineSpecConstKey &p_rhs) const {
+			return constant_id == p_rhs.constant_id && type == p_rhs.type && bits == p_rhs.bits;
+		}
+	};
+
+	struct RenderPipelineBlendAttachmentKey {
+		int32_t slot = -1;
+		uint8_t enable_blend = 0;
+		uint8_t src_color = 0;
+		uint8_t dst_color = 0;
+		uint8_t color_op = 0;
+		uint8_t src_alpha = 0;
+		uint8_t dst_alpha = 0;
+		uint8_t alpha_op = 0;
+		uint8_t write_mask = 0;
+
+		bool operator==(const RenderPipelineBlendAttachmentKey &p_rhs) const {
+			return slot == p_rhs.slot && enable_blend == p_rhs.enable_blend &&
+					src_color == p_rhs.src_color && dst_color == p_rhs.dst_color && color_op == p_rhs.color_op &&
+					src_alpha == p_rhs.src_alpha && dst_alpha == p_rhs.dst_alpha && alpha_op == p_rhs.alpha_op &&
+					write_mask == p_rhs.write_mask;
+		}
+	};
+
+	struct RenderPipelineCacheKey {
+		uint64_t shader_id = 0;
+		uint64_t vertex_format_id = 0;
+		uint64_t frag_slot_remap_key = 0;
+		uint32_t render_primitive = 0;
+		uint32_t dynamic_state = 0;
+		uint32_t color_format_count = 0;
+		uint16_t color_formats[MAX_COLOR_ATTACHMENT_COUNT] = {};
+		uint16_t depth_format = 0;
+		uint16_t stencil_format = 0;
+		uint32_t raster_flags = 0;
+		uint32_t cull_mode = 0;
+		uint32_t front_face = 0;
+		uint32_t depth_bias_constant_bits = 0;
+		uint32_t depth_bias_slope_bits = 0;
+		uint32_t depth_bias_clamp_bits = 0;
+		uint32_t patch_control_points = 0;
+		uint32_t sample_count = 1;
+		uint32_t msaa_flags = 0;
+		uint32_t depth_stencil_flags = 0;
+		uint32_t depth_compare_op = 0;
+		uint32_t front_fail = 0;
+		uint32_t front_pass = 0;
+		uint32_t front_depth_fail = 0;
+		uint32_t front_compare = 0;
+		uint32_t front_compare_mask = 0;
+		uint32_t front_write_mask = 0;
+		uint32_t front_reference = 0;
+		uint32_t back_fail = 0;
+		uint32_t back_pass = 0;
+		uint32_t back_depth_fail = 0;
+		uint32_t back_compare = 0;
+		uint32_t back_compare_mask = 0;
+		uint32_t back_write_mask = 0;
+		uint32_t back_reference = 0;
+		uint32_t blend_const_bits[4] = {};
+		LocalVector<RenderPipelineBlendAttachmentKey> blend_attachments;
+		LocalVector<PipelineSpecConstKey> spec_constants;
+		uint32_t cached_hash = 0;
+
+		uint32_t hash() const { return cached_hash; }
+		uint64_t hash64() const;
+		bool operator==(const RenderPipelineCacheKey &p_rhs) const;
+	};
+
+	struct RenderPipelineCacheKeyHasher {
+		static _FORCE_INLINE_ uint32_t hash(const RenderPipelineCacheKey &p_key) {
+			return p_key.cached_hash;
+		}
+	};
+
+	struct RenderPipelineCacheEntry {
+		NS::SharedPtr<MTL::RenderPipelineState> state;
+		NS::SharedPtr<MTL::DepthStencilState> depth_stencil;
+		SampleCount sample_count = SampleCount1;
+		MDRenderPipeline::RasterState raster_state;
+		uint64_t last_used_tick = 0;
+	};
+
+	struct ComputePipelineCacheKey {
+		SHA256Digest library_key;
+		bool uses_argument_buffers = false;
+		uint32_t argument_buffer_count = 0;
+		uint64_t dynamic_buffer_mask = 0;
+		LocalVector<PipelineSpecConstKey> spec_constants;
+		uint32_t cached_hash = 0;
+
+		uint32_t hash() const { return cached_hash; }
+		bool operator==(const ComputePipelineCacheKey &p_rhs) const;
+	};
+
+	static bool _unspecialized_compute_key(const Ref<RenderingShaderContainerMetal> &p_container, const SHA256Digest &p_library_key, ComputePipelineCacheKey &r_key);
+
+	struct ComputePipelineCacheKeyHasher {
+		static _FORCE_INLINE_ uint32_t hash(const ComputePipelineCacheKey &p_key) {
+			return p_key.cached_hash;
+		}
+	};
+
+	struct ComputePipelineCacheEntry {
+		NS::SharedPtr<MTL::ComputePipelineState> state;
+		uint64_t last_used_tick = 0;
+	};
+
+	static constexpr uint32_t MAX_RENDER_PSO_CACHE_ENTRIES = 512;
+	static constexpr uint32_t MAX_RENDER_PSO_CACHE_ENTRIES_4GB_IOS = 256;
+	static constexpr uint32_t MAX_COMPUTE_PSO_CACHE_ENTRIES = 2048;
+	static constexpr uint32_t MAX_COMPUTE_PSO_CACHE_ENTRIES_4GB_IOS = 512;
+	mutable Mutex pipeline_state_cache_mutex;
+	uint64_t render_pso_cache_lru_clock = 0;
+	uint64_t compute_pso_cache_lru_clock = 0;
+	HashMap<RenderPipelineCacheKey, RenderPipelineCacheEntry, RenderPipelineCacheKeyHasher> render_pso_cache;
+	HashMap<ComputePipelineCacheKey, ComputePipelineCacheEntry, ComputePipelineCacheKeyHasher> compute_pso_cache;
+	HashMap<SHA256Digest, LocalVector<ComputePipelineCacheKey>> compute_pso_keys_by_library;
+	HashMap<SHA256Digest, uint32_t> compute_shader_owners_by_library;
+	HashSet<ComputePipelineCacheKey, ComputePipelineCacheKeyHasher> compute_archive_known_keys;
+	void evict_compute_pso_for_library(const SHA256Digest &p_library_key);
+	std::atomic<uint64_t> render_pso_cache_hits{ 0 };
+	std::atomic<uint64_t> render_pso_cache_misses{ 0 };
+	std::atomic<uint64_t> compute_pso_cache_hits{ 0 };
+	std::atomic<uint64_t> compute_pso_cache_misses{ 0 };
+	static std::atomic<uint64_t> total_render_pso_cache_hits;
+	static std::atomic<uint64_t> total_render_pso_cache_misses;
+	static std::atomic<uint64_t> total_compute_pso_cache_hits;
+	static std::atomic<uint64_t> total_compute_pso_cache_misses;
+	static std::atomic<uint64_t> total_compute_pso_cache_evictions;
+	static std::atomic<uint64_t> total_compute_libraries_released;
+	static std::atomic<uint64_t> total_render_libraries_released;
+	static std::atomic<uint64_t> total_lazy_libraries_unloaded;
+	static std::atomic<uint64_t> total_compute_archive_hits;
+	static std::atomic<uint64_t> total_compute_archive_additions;
+
+	struct WarmLazyLibraryEntry {
+		std::weak_ptr<MDLibrary> library;
+	};
+	struct WarmLazyLibraryEvict {
+		std::shared_ptr<MDLibrary> library;
+		bool is_render = false;
+		bool is_prewarm = false;
+	};
+	std::atomic<uint32_t> last_segment_frame{ 0 };
+	bool local_driver_registered = false;
+	Mutex warm_lazy_libraries_mutex;
+	LocalVector<WarmLazyLibraryEntry> warm_lazy_libraries;
+	LocalVector<WarmLazyLibraryEntry> warm_render_lazy_libraries;
+	void _track_warm_lazy_library(const std::shared_ptr<MDLibrary> &p_lib, bool p_is_render);
+	bool _sweep_warm_lazy_libraries(uint32_t p_frames_drawn, bool p_force_all = false);
+	void _register_local_driver();
+	void _unregister_local_driver();
+	void _tick_local_idle_maintenance();
 
 	bool _enable_debug_labels = false;
 
@@ -137,6 +449,7 @@ protected:
 	// If this is not nullptr, there are pending copy operations.
 	NS::SharedPtr<MTL::CommandBuffer> copy_queue_command_buffer;
 	NS::SharedPtr<MTL::BlitCommandEncoder> copy_queue_blit_encoder;
+	CompletionRecord *copy_queue_completion_record = nullptr;
 	MetalBuffer copy_queue_buffer;
 	NS::UInteger copy_queue_buffer_offset = 0;
 
@@ -172,8 +485,8 @@ protected:
 		return copy_queue_blit_encoder.get();
 	}
 
-	void _copy_queue_copy_to_buffer(Span<uint8_t> p_src_data, MTL::Buffer *p_dst_buffer, uint64_t p_dst_offset = 0);
-	void _copy_queue_flush();
+	Error _copy_queue_copy_to_buffer(Span<uint8_t> p_src_data, MTL::Buffer *p_dst_buffer, uint64_t p_dst_offset = 0);
+	Error _copy_queue_flush(bool p_nonblocking = false);
 	Error _copy_queue_initialize();
 
 	NS::SharedPtr<MTL::CaptureScope> device_scope;
@@ -194,10 +507,36 @@ protected:
 	/// so barriers mode must make them resident explicitly at encoder creation time.
 	Mutex imported_textures_mutex;
 	LocalVector<MTL::Texture *> imported_textures;
+	Error last_uniform_set_create_error = OK;
 
 public:
+	Error take_last_uniform_set_create_error() override {
+		Error err = last_uniform_set_create_error;
+		last_uniform_set_create_error = OK;
+		return err;
+	}
+	Error qualification_prepare_segment(QueueCallReport &r_report, bool p_nonblocking = true) override;
+	bool native_call_observation_supported() const override { return true; }
+	FencePollResult native_call_poll(uint64_t p_native_serial) override;
+	FencePollResult native_call_wait(uint64_t p_native_serial) override;
+	Error native_call_recycle(uint64_t p_native_serial) override;
+	Error native_call_recycle_wait(uint64_t p_native_serial) override;
+	Error native_call_retain(uint64_t p_native_serial) override;
+	Error native_call_release(uint64_t p_native_serial) override;
 	void encode_imported_resources(MTL::RenderCommandEncoder *p_enc);
 	void encode_imported_resources(MTL::ComputeCommandEncoder *p_enc);
+	MTL::ComputePipelineState *get_scatter_copy_pipeline();
+	MTL::ComputePipelineState *get_status_gather_reduce_pipeline();
+
+private:
+	Mutex scatter_copy_pipeline_mutex;
+	NS::SharedPtr<MTL::ComputePipelineState> scatter_copy_pipeline;
+	std::atomic<MTL::ComputePipelineState *> scatter_copy_pipeline_raw{ nullptr };
+	std::atomic<bool> scatter_copy_pipeline_attempted{ false };
+	Mutex status_gather_reduce_pipeline_mutex;
+	NS::SharedPtr<MTL::ComputePipelineState> status_gather_reduce_pipeline;
+	std::atomic<MTL::ComputePipelineState *> status_gather_reduce_pipeline_raw{ nullptr };
+	std::atomic<bool> status_gather_reduce_pipeline_attempted{ false };
 
 protected:
 	virtual Error _create_device();
@@ -218,11 +557,51 @@ protected:
 	 * To prevent unbounded growth of the cache, cache entries are automatically freed when
 	 * there are no more references to the MDLibrary associated with the cache entry.
 	 */
+	static constexpr uint32_t MAX_PREWARMED_COMPUTE_LIBRARIES = 1024u;
+	static constexpr uint32_t MAX_PREWARMED_COMPUTE_LIBRARIES_4GB_IOS = 24u;
+#if defined(IOS_ENABLED)
+	static constexpr uint32_t PREWARMED_COMPUTE_IDLE_FRAMES = 600u;
+	static constexpr uint32_t PREWARMED_COMPUTE_IDLE_FRAMES_4GB_IOS = 300u;
+#else
+	static constexpr uint32_t PREWARMED_COMPUTE_IDLE_FRAMES = 60u;
+	static constexpr uint32_t PREWARMED_COMPUTE_IDLE_FRAMES_4GB_IOS = 4u;
+#endif
+	static constexpr uint32_t MAX_PREWARM_EVICTS_PER_FRAME = 4u;
+	static constexpr uint32_t MAX_PREWARM_EVICTS_PER_FRAME_4GB_IOS = 32u;
+	bool tight_4gb_ios = false;
+	_FORCE_INLINE_ uint32_t _max_prewarmed_compute_libraries() const {
+		return tight_4gb_ios ? MAX_PREWARMED_COMPUTE_LIBRARIES_4GB_IOS : MAX_PREWARMED_COMPUTE_LIBRARIES;
+	}
+	_FORCE_INLINE_ uint32_t _prewarmed_compute_idle_frames() const {
+		return tight_4gb_ios ? PREWARMED_COMPUTE_IDLE_FRAMES_4GB_IOS : PREWARMED_COMPUTE_IDLE_FRAMES;
+	}
+	_FORCE_INLINE_ uint32_t _max_prewarm_evicts_per_frame() const {
+		return tight_4gb_ios ? MAX_PREWARM_EVICTS_PER_FRAME_4GB_IOS : MAX_PREWARM_EVICTS_PER_FRAME;
+	}
+	_FORCE_INLINE_ uint32_t _max_render_pso_cache_entries() const {
+		return tight_4gb_ios ? MAX_RENDER_PSO_CACHE_ENTRIES_4GB_IOS : MAX_RENDER_PSO_CACHE_ENTRIES;
+	}
+	_FORCE_INLINE_ uint32_t _max_compute_pso_cache_entries() const {
+		return tight_4gb_ios ? MAX_COMPUTE_PSO_CACHE_ENTRIES_4GB_IOS : MAX_COMPUTE_PSO_CACHE_ENTRIES;
+	}
+	_FORCE_INLINE_ uint32_t _max_warm_lazy_libraries() const {
+		return tight_4gb_ios ? MAX_WARM_LAZY_LIBRARIES_4GB_IOS : MAX_WARM_LAZY_LIBRARIES;
+	}
+	_FORCE_INLINE_ uint32_t _max_warm_render_lazy_libraries(bool p_hold_for_archive) const {
+		if (tight_4gb_ios) {
+			return MAX_WARM_RENDER_LAZY_LIBRARIES_4GB_IOS;
+		}
+		return p_hold_for_archive ? MAX_WARM_RENDER_LAZY_LIBRARIES_ARCHIVE_HOLD : MAX_WARM_RENDER_LAZY_LIBRARIES;
+	}
 	HashMap<SHA256Digest, ShaderCacheEntry *> _shader_cache;
+	HashMap<SHA256Digest, std::shared_ptr<MDLibrary>> _prewarmed_libraries;
+	LocalVector<SHA256Digest> _prewarmed_order;
+	dispatch_group_t _async_prewarm_group = nullptr;
 	Mutex _shader_cache_lock;
 	void shader_cache_free_entry(ShaderCacheEntry *p_entry);
 	std::optional<std::shared_ptr<MDLibrary>> shader_cache_get_library(const SHA256Digest &key);
 	void shader_cache_set_entry(const SHA256Digest &key, ShaderCacheEntry *p_entry);
+	void _erase_prewarmed_library(const SHA256Digest &p_key);
 
 public:
 	virtual Error initialize(uint32_t p_device_index, uint32_t p_frame_count) override = 0;
@@ -233,6 +612,10 @@ public:
 
 public:
 	struct BufferInfo : MetalBuffer {
+		// Descriptor-visible bytes, excluding allocator padding and all other
+		// persistent frames. Dynamic size_bytes is a stride, not this extent.
+		uint64_t logical_size = 0;
+		uint64_t gpu_address = 0;
 		_FORCE_INLINE_ bool is_dynamic() const { return _frame_idx != UINT32_MAX; }
 		_FORCE_INLINE_ uint32_t frame_index() const { return _frame_idx; }
 		_FORCE_INLINE_ void set_frame_index(uint32_t p_frame_index) { _frame_idx = p_frame_index; }
@@ -258,6 +641,7 @@ public:
 private:
 	// Returns true if the texture is a valid linear format.
 	bool is_valid_linear(const TextureFormat &p_format) const;
+	NS::SharedPtr<MTL::TextureDescriptor> _depth_allocation_descriptor(uint32_t p_width, uint32_t p_height) const;
 
 public:
 	struct TextureInfo : MetalTexture {
@@ -271,6 +655,7 @@ public:
 		bool imported = false;
 	};
 
+	Error depth_allocation_quote(uint32_t p_width, uint32_t p_height, DepthAllocationQuote &r_quote) override final;
 	virtual TextureID texture_create(const TextureFormat &p_format, const TextureView &p_view) override final;
 	virtual TextureID texture_create_from_extension(uint64_t p_native_texture, TextureType p_type, DataFormat p_format, uint32_t p_array_layers, bool p_depth_stencil, uint32_t p_mipmaps) override final;
 	virtual TextureID texture_create_shared(TextureID p_original_texture, const TextureView &p_view) override final;
@@ -391,6 +776,9 @@ private:
 
 public:
 	virtual ShaderID shader_create_from_container(const Ref<RenderingShaderContainer> &p_shader_container, const Vector<ImmutableSampler> &p_immutable_samplers) override final;
+	virtual Error shader_prewarm_container_async(const Ref<RenderingShaderContainer> &p_shader_container, bool p_wait_ready = false) override final;
+	virtual bool shader_prewarm_libraries_async(ShaderID p_shader) override final;
+	bool shader_retire_ready_nonblocking(ShaderID p_shader) const override;
 	virtual void shader_free(ShaderID p_shader) override final;
 	virtual void shader_destroy_modules(ShaderID p_shader) override final;
 	virtual const RenderingShaderContainerFormat &get_shader_container_format() const override final;
@@ -411,6 +799,18 @@ public:
 public:
 	virtual void command_clear_buffer(CommandBufferID p_cmd_buffer, BufferID p_buffer, uint64_t p_offset, uint64_t p_size) override final;
 	virtual void command_copy_buffer(CommandBufferID p_cmd_buffer, BufferID p_src_buffer, BufferID p_dst_buffer, VectorView<BufferCopyRegion> p_regions) override final;
+	virtual void command_copy_buffer_batch(CommandBufferID p_cmd_buffer, VectorView<BufferBatchCopy> p_copies) override final;
+	virtual bool command_wave_status_gather(
+			CommandBufferID p_cmd_buffer,
+			BufferID p_dst_status_buffer,
+			uint64_t p_dst_slot_byte_offset,
+			uint64_t p_wave_exec_seq,
+			uint32_t p_fault_count,
+			uint32_t p_gate_count,
+			uint32_t p_count_count,
+			VectorView<WaveStatusGatherDesc> p_gathers,
+			WaveCompletionCallback p_completion_callback,
+			void *p_completion_userdata) override final;
 
 	virtual void command_copy_texture(CommandBufferID p_cmd_buffer, TextureID p_src_texture, TextureLayout p_src_texture_layout, TextureID p_dst_texture, TextureLayout p_dst_texture_layout, VectorView<TextureCopyRegion> p_regions) override final;
 	virtual void command_resolve_texture(CommandBufferID p_cmd_buffer, TextureID p_src_texture, TextureLayout p_src_texture_layout, uint32_t p_src_layer, uint32_t p_src_mipmap, TextureID p_dst_texture, TextureLayout p_dst_texture_layout, uint32_t p_dst_layer, uint32_t p_dst_mipmap) override final;
@@ -435,7 +835,64 @@ public:
 
 	// ----- CACHE -----
 private:
+	String _pipeline_cache_fingerprint() const;
 	String _pipeline_get_cache_path() const;
+	bool _is_archive_cap_enforced() const {
+		return !archive_fail_on_miss && pipeline_cache_mode != PipelineCacheMode::PERSIST;
+	}
+	String _pipeline_get_compute_cache_path() const;
+#if TARGET_OS_OSX
+	static constexpr uint32_t RENDER_AIR_CACHE_MIN_SOURCE_BYTES = 0u;
+	static constexpr uint64_t RENDER_AIR_CACHE_MAX_DIR_BYTES = 128ull * 1024ull * 1024ull;
+	bool render_air_cache_enabled = false;
+	dispatch_group_t _air_compile_group = nullptr;
+	Mutex air_compile_mutex;
+	HashSet<String> air_compile_dispatched;
+	String _pipeline_get_air_cache_dir() const;
+	void _maybe_enqueue_render_air_cache_compile(const std::shared_ptr<MDLibrary> &p_library);
+#endif
+	String _make_archive_temp_path(const String &p_cache_path) const;
+	void _rotate_cache_generation_file(const String &p_cache_path, uint64_t p_cap_bytes);
+	void _rebuild_fresh_render_archive_after_rotation(MTL::BinaryArchive *p_overflowed);
+	void _rebuild_fresh_compute_archive_after_rotation(MTL::BinaryArchive *p_overflowed);
+	void _reset_poisoned_render_archive(MTL::BinaryArchive *p_poisoned);
+	void _reset_poisoned_compute_archive(MTL::BinaryArchive *p_poisoned);
+	NS::SharedPtr<MTL::BinaryArchive> _load_archive_layer(const String &p_user_path, const String &p_aot_dir, bool p_use_user_cache, uint64_t p_max_bytes);
+	NS::SharedPtr<MTL::BinaryArchive> _acquire_pipeline_archive();
+	NS::SharedPtr<MTL::BinaryArchive> _ensure_compute_archive(bool p_enable_disk);
+	bool _can_add_to_pipeline_archive(MTL::BinaryArchive *p_archive, bool p_is_compute, uint64_t p_pipeline_key_hash = 0, bool p_check_unarchivable = false);
+	void _record_pipeline_archive_addition(MTL::BinaryArchive *p_archive, bool p_is_compute, uint64_t p_pipeline_key_hash = 0, NS::SharedPtr<MTL::RenderPipelineDescriptor> p_desc = nullptr, const CharString &p_shader_name = CharString());
+	void _clear_recorded_render_archive_entries_for(MTL::BinaryArchive *p_owner);
+	bool _try_self_heal_render_archive(MTL::BinaryArchive *p_archive, const String &p_cache_path, const String &p_tmp_path, const String &p_initial_error, bool p_enforce_cap, String *r_diag_reason = nullptr);
+	void _serialize_archive_to_path(MTL::BinaryArchive *p_archive, const String &p_cache_path, uint32_t p_archive_count);
+	bool _compute_archive_has_active_compiles() const;
+	bool _claim_idle_compute_archive_flush(MTL::BinaryArchive *p_archive, uint64_t p_idle_epoch);
+	void _serialize_compute_archive_to_path(MTL::BinaryArchive *p_archive, const String &p_cache_path, uint64_t p_idle_epoch = 0);
+	void _wait_archive_release_task();
+	void _wait_compute_archive_flush_task();
+	void _dispatch_pipeline_archive_release(NS::SharedPtr<MTL::BinaryArchive> p_archive, bool p_serialize, uint32_t p_archive_count = 0, bool p_is_release = false);
+	void _dispatch_compute_archive_release(NS::SharedPtr<MTL::BinaryArchive> p_archive, bool p_serialize);
+	void _release_pipeline_archive_if_capped();
+	void _release_compute_archive_if_capped();
+	void _maybe_release_pipeline_archive(uint32_t p_frames_drawn);
+	void _maybe_flush_compute_archive();
+	static void _release_archive_task_func(void *p_userdata);
+	static void _flush_compute_archive_task_func(void *p_userdata);
+#if defined(IOS_ENABLED)
+	friend struct AppleColdPsoReliefGuard;
+	static constexpr uint32_t IOS_COLD_PSO_RELIEF_IDLE_FRAMES = 12u;
+	static constexpr uint64_t IOS_ARCHIVE_RELEASE_RELIEF_RSS_BYTES = 550ull * 1024ull * 1024ull;
+	static constexpr uint64_t IOS_EMERGENCY_RELIEF_RSS_BYTES = 700ull * 1024ull * 1024ull;
+	std::atomic<bool> ios_compute_archive_relief_done{ false };
+	std::atomic<bool> ios_render_archive_relief_done{ false };
+	std::atomic<bool> ios_post_warmup_relief_done{ false };
+	std::atomic<uint32_t> ios_cold_pso_burst_count{ 0u };
+	std::atomic<uint32_t> ios_cold_pso_last_frame{ 0u };
+	std::atomic<uint32_t> ios_last_relief_cold_count{ 0u };
+	void _ios_record_cold_pso_compile();
+	void _ios_maybe_relief_after_archive_release(bool p_is_compute);
+	void _ios_maybe_relief_after_cold_pso_burst(uint32_t p_current_frame);
+#endif
 
 public:
 	virtual bool pipeline_cache_create(const Vector<uint8_t> &p_data) override final;
@@ -502,6 +959,7 @@ public:
 
 	virtual void command_begin_compute_pass(CommandBufferID p_cmd_buffer) override final;
 	virtual void command_end_compute_pass(CommandBufferID p_cmd_buffer) override final;
+	virtual void command_compute_memory_barrier(CommandBufferID p_cmd_buffer) override final;
 
 	// Binding.
 	virtual void command_bind_compute_pipeline(CommandBufferID p_cmd_buffer, PipelineID p_pipeline) override final;
@@ -568,6 +1026,7 @@ public:
 
 	virtual void begin_segment(uint32_t p_frame_index, uint32_t p_frames_drawn) override final;
 	virtual void end_segment() override final;
+	virtual Error end_segment_checked(bool p_nonblocking = false) override final;
 
 #pragma mark - Miscellaneous
 
@@ -603,6 +1062,151 @@ public:
 	_FORCE_INLINE_ uint32_t frame_count() const { return _frame_count; }
 	_FORCE_INLINE_ uint32_t frame_index() const { return _frame_index; }
 	_FORCE_INLINE_ uint32_t frames_drawn() const { return _frames_drawn; }
+
+	uint64_t get_render_pso_cache_hits() const { return render_pso_cache_hits.load(std::memory_order_relaxed); }
+	uint64_t get_render_pso_cache_misses() const { return render_pso_cache_misses.load(std::memory_order_relaxed); }
+	uint64_t get_compute_pso_cache_hits() const { return compute_pso_cache_hits.load(std::memory_order_relaxed); }
+	uint64_t get_compute_pso_cache_misses() const { return compute_pso_cache_misses.load(std::memory_order_relaxed); }
+	static uint64_t get_total_render_pso_cache_hits() { return total_render_pso_cache_hits.load(std::memory_order_relaxed); }
+	static uint64_t get_total_render_pso_cache_misses() { return total_render_pso_cache_misses.load(std::memory_order_relaxed); }
+	static uint64_t get_total_compute_pso_cache_hits() { return total_compute_pso_cache_hits.load(std::memory_order_relaxed); }
+	static uint64_t get_total_compute_pso_cache_misses() { return total_compute_pso_cache_misses.load(std::memory_order_relaxed); }
+	static uint64_t get_total_compute_pso_cache_evictions() { return total_compute_pso_cache_evictions.load(std::memory_order_relaxed); }
+#if defined(IOS_ENABLED)
+	static constexpr uint32_t LAZY_LIB_IDLE_FRAMES = 300u;
+	static constexpr uint32_t MAX_WARM_LAZY_LIBRARIES = 64u;
+	static constexpr uint32_t MAX_WARM_LAZY_LIBRARIES_4GB_IOS = 16u;
+	static constexpr uint32_t RENDER_LAZY_LIB_IDLE_FRAMES = 900u;
+#else
+	static constexpr uint32_t LAZY_LIB_IDLE_FRAMES = 4u;
+	static constexpr uint32_t MAX_WARM_LAZY_LIBRARIES = 64u;
+	static constexpr uint32_t MAX_WARM_LAZY_LIBRARIES_4GB_IOS = 16u;
+	static constexpr uint32_t RENDER_LAZY_LIB_IDLE_FRAMES = 60u;
+#endif
+	static constexpr uint32_t MAX_WARM_RENDER_LAZY_LIBRARIES = 64u;
+	static constexpr uint32_t MAX_WARM_RENDER_LAZY_LIBRARIES_ARCHIVE_HOLD = 128u;
+	static constexpr uint32_t MAX_WARM_RENDER_LAZY_LIBRARIES_4GB_IOS = 32u;
+	static constexpr uint32_t LAZY_LIB_MAX_EVICTS_PER_FRAME = 4u;
+	static uint64_t get_total_compute_libraries_released() { return total_compute_libraries_released.load(std::memory_order_relaxed); }
+	static uint64_t get_total_render_libraries_released() { return total_render_libraries_released.load(std::memory_order_relaxed); }
+	static uint64_t get_total_lazy_libraries_unloaded() { return total_lazy_libraries_unloaded.load(std::memory_order_relaxed); }
+	static uint64_t get_total_compute_archive_hits() { return total_compute_archive_hits.load(std::memory_order_relaxed); }
+	static uint64_t get_total_compute_archive_additions() { return total_compute_archive_additions.load(std::memory_order_relaxed); }
+	bool is_pipeline_archive_active() const { return archive_active.load(std::memory_order_acquire); }
+	bool is_compute_archive_active() const { return compute_archive_active.load(std::memory_order_acquire); }
+#ifdef TESTS_ENABLED
+	static constexpr uint32_t test_get_archive_warmup_idle_frames() { return ARCHIVE_WARMUP_IDLE_FRAMES; }
+	static constexpr uint32_t test_get_archive_warmup_min_frames() { return ARCHIVE_WARMUP_MIN_FRAMES; }
+	static constexpr uint32_t test_get_archive_warmup_max_frames() { return ARCHIVE_WARMUP_MAX_FRAMES; }
+	static constexpr uint32_t test_get_archive_warmup_max_pipelines() { return ARCHIVE_WARMUP_MAX_PIPELINES; }
+	static constexpr uint32_t test_get_archive_warmup_max_compute_pipelines() { return ARCHIVE_WARMUP_MAX_COMPUTE_PIPELINES; }
+	static constexpr uint32_t test_get_compute_archive_flush_idle_frames() { return COMPUTE_ARCHIVE_FLUSH_IDLE_FRAMES; }
+	static constexpr uint32_t test_get_compute_archive_warmup_max_frames() { return COMPUTE_ARCHIVE_WARMUP_MAX_FRAMES; }
+	uint32_t test_get_render_archive_added_pipelines() {
+		MutexLock lock(archive_mutex);
+		return archive_added_pipelines;
+	}
+	uint32_t test_get_render_archive_count() {
+		MutexLock lock(archive_mutex);
+		return archive_count;
+	}
+	void test_note_compute_archive_addition() {
+		MutexLock lock(compute_archive_mutex);
+		if (compute_archive) {
+			++compute_archive_added_pipelines;
+		}
+	}
+	void test_step_pipeline_archive_frame(uint32_t p_frames_drawn, bool p_simulate_activity) {
+		if (p_simulate_activity) {
+			(void)_acquire_pipeline_archive();
+		}
+		_maybe_release_pipeline_archive(p_frames_drawn);
+	}
+	void test_step_compute_archive_frame(bool p_simulate_activity) {
+		if (p_simulate_activity) {
+			(void)_ensure_compute_archive(false);
+			MutexLock lock(compute_archive_mutex);
+			if (compute_archive) {
+				compute_archive_activity_this_frame = true;
+			}
+		}
+		_maybe_flush_compute_archive();
+	}
+	bool test_record_pipeline_archive_addition(bool p_is_compute) {
+		NS::SharedPtr<MTL::BinaryArchive> local_archive = _acquire_pipeline_archive();
+		if (!local_archive || !_can_add_to_pipeline_archive(local_archive.get(), p_is_compute)) {
+			return false;
+		}
+		_record_pipeline_archive_addition(local_archive.get(), p_is_compute);
+		return true;
+	}
+	uint64_t test_get_pipeline_archive_serialize_calls() const {
+		return archive_serialize_calls.load(std::memory_order_acquire);
+	}
+	uint32_t test_get_compute_pso_cache_size() {
+		MutexLock lock(pipeline_state_cache_mutex);
+		return compute_pso_cache.size();
+	}
+	uint32_t test_get_warm_lazy_library_count() {
+		MutexLock lock(warm_lazy_libraries_mutex);
+		return warm_lazy_libraries.size() + warm_render_lazy_libraries.size();
+	}
+	uint32_t test_get_warm_compute_lazy_library_count() {
+		MutexLock lock(warm_lazy_libraries_mutex);
+		return warm_lazy_libraries.size();
+	}
+	uint32_t test_get_warm_render_lazy_library_count() {
+		MutexLock lock(warm_lazy_libraries_mutex);
+		return warm_render_lazy_libraries.size();
+	}
+	String test_get_pipeline_cache_fingerprint() const {
+		return _pipeline_cache_fingerprint();
+	}
+	String test_get_pipeline_cache_path() const {
+		return _pipeline_get_cache_path();
+	}
+	String test_get_compute_cache_path() const {
+		return _pipeline_get_compute_cache_path();
+	}
+	bool test_is_archive_disk_write_disabled() const {
+		return archive_disk_write_disabled.load(std::memory_order_acquire);
+	}
+	bool test_is_compute_archive_disk_write_disabled() const {
+		return compute_archive_disk_write_disabled.load(std::memory_order_acquire);
+	}
+	uint64_t test_get_archive_rotations() const {
+		return archive_rotations.load(std::memory_order_acquire);
+	}
+	uint64_t test_get_compute_archive_rotations() const {
+		return compute_archive_rotations.load(std::memory_order_acquire);
+	}
+	void test_set_archive_caps(uint64_t p_render_max_bytes, uint64_t p_compute_max_bytes) {
+		archive_max_bytes = p_render_max_bytes;
+		compute_archive_max_disk_bytes = p_compute_max_bytes;
+	}
+	void test_force_serialize_render_archive() {
+		NS::SharedPtr<MTL::BinaryArchive> local_archive;
+		uint32_t local_count = 0;
+		{
+			MutexLock lock(archive_mutex);
+			local_archive = archive;
+			local_count = archive_count;
+		}
+		if (local_archive) {
+			_serialize_archive_to_path(local_archive.get(), _pipeline_get_cache_path(), local_count);
+		}
+	}
+	void test_force_serialize_compute_archive() {
+		NS::SharedPtr<MTL::BinaryArchive> local_archive;
+		{
+			MutexLock lock(compute_archive_mutex);
+			local_archive = compute_archive;
+		}
+		if (local_archive) {
+			_serialize_compute_archive_to_path(local_archive.get(), _pipeline_get_compute_cache_path());
+		}
+	}
+#endif
 
 private:
 	/*********************/

@@ -40,6 +40,112 @@
 #include "core/version.h"
 #include "servers/rendering/shader_include_db.h"
 
+#if defined(MACOS_ENABLED)
+#include <malloc/malloc.h>
+
+#include <atomic>
+#endif
+
+#if defined(ANDROID_ENABLED) || defined(IOS_ENABLED)
+#include <condition_variable>
+#include <mutex>
+#endif
+
+#if defined(ANDROID_ENABLED)
+#include <dlfcn.h>
+#include <malloc.h>
+
+#include <atomic>
+#endif
+
+#if defined(ANDROID_ENABLED) || defined(IOS_ENABLED)
+namespace {
+
+struct MobileShaderCompileGate {
+	std::mutex mutex;
+	std::condition_variable cv;
+	int active = 0;
+
+	static int max_concurrent() {
+#if defined(IOS_ENABLED)
+		return 1;
+#else
+		return 2;
+#endif
+	}
+
+	void acquire() {
+		std::unique_lock<std::mutex> lock(mutex);
+		const int cap = max_concurrent();
+		cv.wait(lock, [&]() { return active < cap; });
+		++active;
+	}
+
+	void release() {
+		{
+			std::lock_guard<std::mutex> lock(mutex);
+			--active;
+		}
+		cv.notify_one();
+	}
+};
+
+struct MobileShaderCompileGuard {
+	MobileShaderCompileGate &gate;
+	explicit MobileShaderCompileGuard(MobileShaderCompileGate &p_gate) :
+			gate(p_gate) {
+		gate.acquire();
+	}
+	~MobileShaderCompileGuard() {
+		gate.release();
+	}
+	MobileShaderCompileGuard(const MobileShaderCompileGuard &) = delete;
+	MobileShaderCompileGuard &operator=(const MobileShaderCompileGuard &) = delete;
+};
+
+static MobileShaderCompileGate &get_mobile_shader_compile_gate() {
+	static MobileShaderCompileGate gate;
+	return gate;
+}
+
+#if defined(ANDROID_ENABLED)
+static void _android_shader_purge_scudo() {
+	using MalloptFn = int (*)(int, int);
+	static MalloptFn s_mallopt = reinterpret_cast<MalloptFn>(dlsym(RTLD_DEFAULT, "mallopt"));
+	if (s_mallopt) {
+#ifdef M_PURGE_ALL
+		constexpr int kPurgeAll = M_PURGE_ALL;
+#else
+		constexpr int kPurgeAll = -104; // M_PURGE_ALL (Android 14+ Scudo)
+#endif
+#ifdef M_PURGE
+		constexpr int kPurge = M_PURGE;
+#else
+		constexpr int kPurge = -101; // M_PURGE (Android 8+ Bionic)
+#endif
+		if (s_mallopt(kPurgeAll, 0) == 0) {
+			s_mallopt(kPurge, 0);
+		}
+	}
+}
+
+static void _android_maybe_purge_shader_heap() {
+	// Skip Scudo M_PURGE_ALL once live frames are actively presenting;
+	// M_PURGE_ALL locks global allocator arenas and stalls the live RenderThread.
+	Engine *engine = Engine::get_singleton();
+	if (engine != nullptr && engine->get_frames_drawn() > 2u) {
+		return;
+	}
+	static std::atomic<uint32_t> s_cold_compile_counter{ 0 };
+	if ((s_cold_compile_counter.fetch_add(1u, std::memory_order_relaxed) & 7u) == 7u) {
+		_android_shader_purge_scudo();
+	}
+}
+#endif
+
+} // namespace
+#endif
+
 #define ENABLE_SHADER_CACHE 1
 
 void ShaderRD::_add_stage(const char *p_code, StageType p_stage_type) {
@@ -242,6 +348,8 @@ RID ShaderRD::version_create(bool p_embedded) {
 	version.embedded = p_embedded;
 	version.variants.clear();
 	version.variant_data.clear();
+	version.variant_compiled.clear();
+	version.groups_enabled.clear();
 
 	version.mutex = memnew(Mutex);
 	RID rid = version_owner.make_rid(version);
@@ -266,7 +374,11 @@ void ShaderRD::_initialize_version(Version *p_version) {
 
 	p_version->variants.resize_initialized(variant_defines.size());
 	p_version->variant_data.resize(variant_defines.size());
+	p_version->variant_compiled.resize_initialized(variant_defines.size());
 	p_version->group_compilation_tasks.resize_initialized(group_enabled.size());
+	if (p_version->groups_enabled.size() < group_enabled.size()) {
+		p_version->groups_enabled.resize_initialized(group_enabled.size());
+	}
 	p_version->group_loaded_from_cache.resize_initialized(group_enabled.size());
 }
 
@@ -283,6 +395,7 @@ void ShaderRD::_clear_version(Version *p_version) {
 
 		p_version->variants.clear();
 		p_version->variant_data.clear();
+		p_version->variant_compiled.clear();
 	}
 }
 
@@ -419,17 +532,38 @@ void ShaderRD::_compile_variant(uint32_t p_variant, CompileData p_data) {
 		return; // Variant is disabled, return.
 	}
 
-	Vector<String> variant_stage_sources = _build_variant_stage_sources(variant, p_data);
-	Vector<RD::ShaderStageSPIRVData> variant_stages = compile_stages(variant_stage_sources, dynamic_buffers);
-	ERR_FAIL_COND(variant_stages.is_empty());
-
-	Vector<uint8_t> shader_data = RD::get_singleton()->shader_compile_binary_from_spirv(variant_stages, name + ":" + itos(variant));
-	ERR_FAIL_COND(shader_data.is_empty());
-
 	{
-		p_data.version->variants.write[variant] = RD::get_singleton()->shader_create_from_bytecode_with_samplers(shader_data, p_data.version->variants[variant], immutable_samplers);
-		p_data.version->variant_data.write[variant] = shader_data;
+#if defined(ANDROID_ENABLED) || defined(IOS_ENABLED)
+		MobileShaderCompileGuard mobile_compile_guard(get_mobile_shader_compile_gate());
+#endif
+
+		Vector<String> variant_stage_sources = _build_variant_stage_sources(variant, p_data);
+		const Vector<uint64_t> variant_dynamic_buffers = variant_defines[variant].use_dynamic_buffers ? dynamic_buffers : Vector<uint64_t>();
+		Vector<RD::ShaderStageSPIRVData> variant_stages = compile_stages(variant_stage_sources, variant_dynamic_buffers);
+		ERR_FAIL_COND(variant_stages.is_empty());
+
+		Vector<uint8_t> shader_data = RD::get_singleton()->shader_compile_binary_from_spirv(variant_stages, name + ":" + itos(variant));
+		ERR_FAIL_COND(shader_data.is_empty());
+
+		{
+			RID shader = RD::get_singleton()->shader_create_from_bytecode_with_samplers(shader_data, p_data.version->variants[variant], immutable_samplers);
+			p_data.version->variants.write[variant] = shader;
+			p_data.version->variant_compiled.write[variant] = shader.is_valid() ? 1 : 0;
+#if ENABLE_SHADER_CACHE
+			if (shader_cache_user_dir_valid && shader.is_valid()) {
+				p_data.version->variant_data.write[variant] = shader_data;
+			}
+#endif
+		}
+#if defined(MACOS_ENABLED) || defined(IOS_ENABLED) || defined(ANDROID_ENABLED)
+		variant_stages.clear();
+		variant_stage_sources.clear();
+		shader_data.clear();
+#endif
 	}
+#if defined(ANDROID_ENABLED)
+	_android_maybe_purge_shader_heap();
+#endif
 }
 
 Vector<String> ShaderRD::version_build_variant_stage_sources(RID p_version, int p_variant) {
@@ -608,7 +742,7 @@ String ShaderRD::_version_get_sha1(Version *p_version) const {
 }
 
 static const char *shader_file_header = "GDSC";
-static const uint32_t cache_file_version = 4;
+static const uint32_t cache_file_version = 5;
 
 String ShaderRD::_get_cache_file_relative_path(Version *p_version, int p_group, const String &p_api_name) {
 	String sha1 = _version_get_sha1(p_version);
@@ -621,6 +755,19 @@ String ShaderRD::_get_cache_file_path(Version *p_version, int p_group, const Str
 	return shader_cache_dir.path_join(relative_path);
 }
 
+void ShaderRD::_rollback_cache_load(Vector<RID> &r_variants, Vector<Vector<uint8_t>> &r_variant_data, const LocalVector<int> &p_group_indices, const LocalVector<int> &p_loaded_indices, void (*p_free_shader)(RID, void *), void *p_context) {
+	for (int index : p_loaded_indices) {
+		RID shader = r_variants[index];
+		if (shader.is_valid()) {
+			r_variants.write[index] = RID();
+			p_free_shader(shader, p_context);
+		}
+	}
+	for (int index : p_group_indices) {
+		r_variant_data.write[index].clear();
+	}
+}
+
 void ShaderRD::_load_variant_from_cache(uint32_t p_variant, CompileData p_data) {
 	uint32_t variant = group_to_variant_map[p_data.group][p_variant];
 	if (!variants_enabled[variant]) {
@@ -628,7 +775,11 @@ void ShaderRD::_load_variant_from_cache(uint32_t p_variant, CompileData p_data) 
 		return; // Variant is disabled, return.
 	}
 
-	p_data.version->variants.write[variant] = RD::get_singleton()->shader_create_from_bytecode_with_samplers(p_data.version->variant_data[variant], p_data.version->variants[variant], immutable_samplers);
+	RID shader = RD::get_singleton()->shader_create_from_bytecode_with_samplers(p_data.version->variant_data[variant], p_data.version->variants[variant], immutable_samplers);
+	p_data.version->variants.write[variant] = shader;
+	if (variant < (uint32_t)p_data.version->variant_compiled.size()) {
+		p_data.version->variant_compiled.write[variant] = shader.is_valid() ? 1 : 0;
+	}
 }
 
 bool ShaderRD::_load_from_cache(Version *p_version, int p_group) {
@@ -720,7 +871,7 @@ void ShaderRD::_allocate_placeholders(Version *p_version, int p_group) {
 // Try to compile all variants for a given group.
 // Will skip variants that are disabled.
 void ShaderRD::_compile_version_start(Version *p_version, int p_group) {
-	if (!group_enabled[p_group]) {
+	if (!_version_group_enabled(p_version, p_group)) {
 		return;
 	}
 
@@ -738,7 +889,16 @@ void ShaderRD::_compile_version_start(Version *p_version, int p_group) {
 	compile_data.version = p_version;
 	compile_data.group = p_group;
 
-	WorkerThreadPool::GroupID group_task = WorkerThreadPool::get_singleton()->add_template_group_task(this, &ShaderRD::_compile_variant, compile_data, group_to_variant_map[p_group].size(), -1, true, SNAME("ShaderCompilation"));
+	const int variant_count = group_to_variant_map[p_group].size();
+#if defined(MACOS_ENABLED) || defined(IOS_ENABLED) || defined(ANDROID_ENABLED)
+	// BUG-231 / W40-A1: Cap concurrent cold shader-variant compilation tasks on unified-memory
+	// macOS / iOS / Android hosts so glslang + SPIRV-Cross do not fan out across all cores
+	// and accumulate N parallel allocator magazines during startup.
+	const int compile_tasks = variant_count > 1 ? MIN(2, variant_count) : -1;
+#else
+	const int compile_tasks = -1;
+#endif
+	WorkerThreadPool::GroupID group_task = WorkerThreadPool::get_singleton()->add_template_group_task(this, &ShaderRD::_compile_variant, compile_data, variant_count, compile_tasks, true, SNAME("ShaderCompilation"));
 	p_version->group_compilation_tasks.write[p_group] = group_task;
 	p_version->group_loaded_from_cache.write[p_group] = false;
 }
@@ -767,7 +927,7 @@ void ShaderRD::_compile_version_end(Version *p_version, int p_group) {
 	if (!all_valid) {
 		// Clear versions if they exist.
 		for (int i = 0; i < variant_defines.size(); i++) {
-			if (!variants_enabled[i] || !group_enabled[variant_defines[i].group]) {
+			if (!variants_enabled[i] || !_version_group_enabled(p_version, variant_defines[i].group)) {
 				continue; // Disabled.
 			}
 			if (!p_version->variants[i].is_null()) {
@@ -777,6 +937,7 @@ void ShaderRD::_compile_version_end(Version *p_version, int p_group) {
 
 		p_version->variants.clear();
 		p_version->variant_data.clear();
+		p_version->variant_compiled.clear();
 		return;
 	}
 #if ENABLE_SHADER_CACHE
@@ -784,6 +945,13 @@ void ShaderRD::_compile_version_end(Version *p_version, int p_group) {
 		_save_to_cache(p_version, p_group);
 	}
 #endif
+
+	for (uint32_t i = 0; i < group_to_variant_map[p_group].size(); i++) {
+		int variant_id = group_to_variant_map[p_group][i];
+		if (variant_id < p_version->variant_data.size()) {
+			p_version->variant_data.write[variant_id].clear();
+		}
+	}
 
 	p_version->valid = true;
 }
@@ -810,7 +978,7 @@ void ShaderRD::_version_set(Version *p_version, const HashMap<String, String> &p
 	if (p_version->initialize_needed) {
 		_initialize_version(p_version);
 		for (int i = 0; i < group_enabled.size(); i++) {
-			if (!group_enabled[i]) {
+			if (!_version_group_enabled(p_version, i)) {
 				_allocate_placeholders(p_version, i);
 				continue;
 			}
@@ -825,6 +993,7 @@ void ShaderRD::version_set_code(RID p_version, const HashMap<String, String> &p_
 
 	Version *version = version_owner.get_or_null(p_version);
 	ERR_FAIL_NULL(version);
+	ERR_FAIL_COND_MSG(version_native_is_held(p_version), "Shader native inputs are immutable while retained.");
 
 	MutexLock lock(*version->mutex);
 
@@ -842,6 +1011,7 @@ void ShaderRD::version_set_compute_code(RID p_version, const HashMap<String, Str
 
 	Version *version = version_owner.get_or_null(p_version);
 	ERR_FAIL_NULL(version);
+	ERR_FAIL_COND_MSG(version_native_is_held(p_version), "Shader native inputs are immutable while retained.");
 
 	MutexLock lock(*version->mutex);
 
@@ -858,6 +1028,7 @@ void ShaderRD::version_set_raytracing_code(RID p_version, const HashMap<String, 
 
 	Version *version = version_owner.get_or_null(p_version);
 	ERR_FAIL_NULL(version);
+	ERR_FAIL_COND_MSG(version_native_is_held(p_version), "Shader native inputs are immutable while retained.");
 
 	version->raygen_globals = p_raygen_globals.utf8();
 	version->any_hit_globals = p_any_hit_globals.utf8();
@@ -869,6 +1040,84 @@ void ShaderRD::version_set_raytracing_code(RID p_version, const HashMap<String, 
 	_version_set(version, p_code, p_custom_defines);
 }
 
+Error ShaderRD::version_get_native_shader_if_ready(RID p_version, int p_variant, RID &r_shader, uint64_t &r_input_mask) {
+	auto *rd = RD::get_singleton();
+	if (!rd || !rd->native_immutable_is_render_thread()) {
+		return ERR_UNAUTHORIZED;
+	}
+	if (p_variant < 0 || p_variant >= variant_defines.size()) {
+		return ERR_INVALID_PARAMETER;
+	}
+	if (!variants_enabled[p_variant]) {
+		return ERR_UNAVAILABLE;
+	}
+	Version *version = version_owner.get_or_null(p_version);
+	if (!version) {
+		return ERR_INVALID_PARAMETER;
+	}
+	MutexLock lock(*version->mutex);
+	if (!_version_group_enabled(version, variant_to_group[p_variant])) {
+		return ERR_UNAVAILABLE;
+	}
+	if (version->dirty || !version->valid || version->initialize_needed) {
+		return ERR_BUSY;
+	}
+	for (auto task : version->group_compilation_tasks) {
+		if (task) {
+			return ERR_BUSY;
+		}
+	}
+	if (p_variant >= version->variants.size()) {
+		return ERR_UNAVAILABLE;
+	}
+	const RID shader = version->variants[p_variant];
+	const bool has_compiled_variant = (p_variant < version->variant_compiled.size() && version->variant_compiled[p_variant] != 0) ||
+			(p_variant < version->variant_data.size() && !version->variant_data[p_variant].is_empty());
+	// Disabled groups own placeholders; failed compilation can leave one behind.
+	if (shader.is_null() || !has_compiled_variant) {
+		return ERR_UNAVAILABLE;
+	}
+	uint64_t input_mask = 0;
+	const Error ready = rd->shader_get_native_vertex_input_mask_if_ready(shader, input_mask);
+	if (ready != OK) {
+		return ready;
+	}
+	r_shader = shader;
+	r_input_mask = input_mask;
+	return OK;
+}
+
+bool ShaderRD::version_native_shader_is_ready(RID p_version, RID p_shader) {
+	Version *version = version_owner.get_or_null(p_version);
+	if (!version || p_shader.is_null()) {
+		return false;
+	}
+	MutexLock lock(*version->mutex);
+	if (version->dirty || !version->valid) {
+		return false;
+	}
+	for (auto task : version->group_compilation_tasks) {
+		if (task) {
+			return false;
+		}
+	}
+	return version->variants.has(p_shader);
+}
+
+bool ShaderRD::version_native_is_held(RID p_version) {
+	Version *version = version_owner.get_or_null(p_version);
+	if (!version || !RD::get_singleton()) {
+		return false;
+	}
+	MutexLock lock(*version->mutex);
+	for (RID shader : version->variants) {
+		if (RD::get_singleton()->native_immutable_resource_is_held(shader)) {
+			return true;
+		}
+	}
+	return false;
+}
+
 bool ShaderRD::version_is_valid(RID p_version) {
 	Version *version = version_owner.get_or_null(p_version);
 	ERR_FAIL_NULL_V(version, false);
@@ -878,7 +1127,7 @@ bool ShaderRD::version_is_valid(RID p_version) {
 	if (version->dirty) {
 		_initialize_version(version);
 		for (int i = 0; i < group_enabled.size(); i++) {
-			if (!group_enabled[i]) {
+			if (!_version_group_enabled(version, i)) {
 				_allocate_placeholders(version, i);
 				continue;
 			}
@@ -904,11 +1153,14 @@ bool ShaderRD::version_free(RID p_version) {
 			shader_versions_embedded_set.erase({ this, p_version });
 		}
 
-		version->mutex->lock();
+		// free() destroys Version and makes its slot reusable. Keep the original
+		// mutex independently so cleanup never reads the released slot.
+		Mutex *const version_mutex = version->mutex;
+		version_mutex->lock();
 		_clear_version(version);
 		version_owner.free(p_version);
-		version->mutex->unlock();
-		memdelete(version->mutex);
+		version_mutex->unlock();
+		memdelete(version_mutex);
 	} else {
 		return false;
 	}
@@ -949,9 +1201,41 @@ void ShaderRD::enable_group(int p_group) {
 	for (const RID &version_rid : version_owner.get_owned_list()) {
 		Version *version = version_owner.get_or_null(version_rid);
 		version->mutex->lock();
-		_compile_version_start(version, p_group);
+		const bool already_enabled = p_group < version->groups_enabled.size() && version->groups_enabled[p_group];
+		// A pending code change must refresh every enabled group together on
+		// the next version access. Compiling only this group would clear dirty
+		// and leave the existing groups on their previous source.
+		if (!version->dirty && !already_enabled) {
+			_compile_version_start(version, p_group);
+		}
 		version->mutex->unlock();
 	}
+}
+
+void ShaderRD::version_enable_group(RID p_version, int p_group) {
+	ERR_FAIL_INDEX(p_group, group_enabled.size());
+	Version *version = version_owner.get_or_null(p_version);
+	ERR_FAIL_NULL(version);
+
+	MutexLock lock(*version->mutex);
+	if (version->groups_enabled.size() < group_enabled.size()) {
+		version->groups_enabled.resize_initialized(group_enabled.size());
+	}
+	if (group_enabled[p_group] || version->groups_enabled[p_group]) {
+		return;
+	}
+	version->groups_enabled.write[p_group] = true;
+	if (!version->dirty) {
+		_compile_version_start(version, p_group);
+	}
+}
+
+bool ShaderRD::version_is_group_enabled(RID p_version, int p_group) {
+	ERR_FAIL_INDEX_V(p_group, group_enabled.size(), false);
+	Version *version = version_owner.get_or_null(p_version);
+	ERR_FAIL_NULL_V(version, false);
+	MutexLock lock(*version->mutex);
+	return _version_group_enabled(version, p_group);
 }
 
 bool ShaderRD::is_group_enabled(int p_group) const {
@@ -979,7 +1263,7 @@ bool ShaderRD::shader_cache_cleanup_on_start = false;
 ShaderRD::ShaderRD() {
 	// Do not feel forced to use this, in most cases it makes little to no difference.
 	bool use_32_threads = false;
-	if (RD::get_singleton()->get_device_vendor_name() == "NVIDIA") {
+	if (RD::get_singleton() && RD::get_singleton()->get_device_vendor_name() == "NVIDIA") {
 		use_32_threads = true;
 	}
 	String base_compute_define_text;
@@ -1036,6 +1320,9 @@ void ShaderRD::_initialize_cache() {
 		for (uint32_t i = 0; i < E.value.size(); i++) {
 			hash_build.append("[variant_defines:" + itos(E.value[i]) + "]");
 			hash_build.append(variant_defines[E.value[i]].text.get_data());
+			if (!variant_defines[E.value[i]].use_dynamic_buffers) {
+				hash_build.append("[static_buffers]");
+			}
 		}
 
 		for (const uint64_t dyn_buffer : dynamic_buffers) {

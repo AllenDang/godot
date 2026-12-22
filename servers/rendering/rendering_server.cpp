@@ -2706,6 +2706,13 @@ void RenderingServer::_bind_methods() {
 
 	/* PARTICLES API */
 
+	ClassDB::bind_method(D_METHOD("particles_external_create", "config"), &RenderingServer::particles_external_create);
+	ClassDB::bind_method(D_METHOD("particles_external_acquire", "particles", "request"), &RenderingServer::particles_external_acquire);
+	ClassDB::bind_method(D_METHOD("particles_external_seal", "particles", "lease_token", "seal"), &RenderingServer::particles_external_seal);
+	ClassDB::bind_method(D_METHOD("particles_external_cancel", "particles", "lease_token"), &RenderingServer::particles_external_cancel);
+	ClassDB::bind_method(D_METHOD("particles_external_withdraw", "particles", "generation"), &RenderingServer::particles_external_withdraw);
+	ClassDB::bind_method(D_METHOD("particles_scene_connect", "receiver_instance", "config"), &RenderingServer::particles_scene_connect);
+	ClassDB::bind_method(D_METHOD("particles_external_poll", "particles", "generation"), &RenderingServer::particles_external_poll);
 	ClassDB::bind_method(D_METHOD("particles_create"), &RenderingServer::particles_create);
 	ClassDB::bind_method(D_METHOD("particles_set_mode", "particles", "mode"), &RenderingServer::particles_set_mode);
 	ClassDB::bind_method(D_METHOD("particles_set_emitting", "particles", "emitting"), &RenderingServer::particles_set_emitting);
@@ -2745,6 +2752,7 @@ void RenderingServer::_bind_methods() {
 	ClassDB::bind_method(D_METHOD("particles_set_draw_passes", "particles", "count"), &RenderingServer::particles_set_draw_passes);
 	ClassDB::bind_method(D_METHOD("particles_set_draw_pass_mesh", "particles", "pass", "mesh"), &RenderingServer::particles_set_draw_pass_mesh);
 	ClassDB::bind_method(D_METHOD("particles_get_current_aabb", "particles"), &RenderingServer::particles_get_current_aabb);
+	ClassDB::bind_method(D_METHOD("particles_get_current_data", "particles"), &RenderingServer::particles_get_current_data);
 	ClassDB::bind_method(D_METHOD("particles_set_emission_transform", "particles", "transform"), &RenderingServer::particles_set_emission_transform);
 
 	BIND_ENUM_CONSTANT(RSE::PARTICLES_MODE_2D);
@@ -3590,6 +3598,8 @@ void RenderingServer::_bind_methods() {
 	ADD_SIGNAL(MethodInfo("frame_post_draw"));
 
 	ClassDB::bind_method(D_METHOD("force_sync"), &RenderingServer::sync);
+	ClassDB::bind_method(D_METHOD("flush_command_queue_only"), &RenderingServer::flush_command_queue_only);
+	ClassDB::bind_method(D_METHOD("wait_submitted_frames_for_capture"), &RenderingServer::wait_submitted_frames_for_capture);
 	ClassDB::bind_method(D_METHOD("force_draw", "swap_buffers", "frame_step"), &RenderingServer::draw, DEFVAL(true), DEFVAL(0.0));
 	ClassDB::bind_method(D_METHOD("get_rendering_device"), &RenderingServer::get_rendering_device);
 	ClassDB::bind_method(D_METHOD("create_local_rendering_device"), &RenderingServer::create_local_rendering_device);
@@ -3691,7 +3701,11 @@ void RenderingServer::init() {
 	GLOBAL_DEF_RST("rendering/lights_and_shadows/use_physical_light_units", false);
 
 	GLOBAL_DEF(PropertyInfo(Variant::INT, "rendering/lights_and_shadows/directional_shadow/size", PROPERTY_HINT_RANGE, "256,16384"), 4096);
+#if defined(ANDROID_ENABLED) || defined(IOS_ENABLED)
+	GLOBAL_DEF("rendering/lights_and_shadows/directional_shadow/size.mobile", 1024);
+#else
 	GLOBAL_DEF("rendering/lights_and_shadows/directional_shadow/size.mobile", 2048);
+#endif
 	GLOBAL_DEF_RST("rendering/lights_and_shadows/directional_shadow/ange_unified_near_first", false);
 	GLOBAL_DEF_RST("rendering/lights_and_shadows/directional_shadow/ange_unified_sdsm", false);
 	GLOBAL_DEF(PropertyInfo(Variant::INT, "rendering/lights_and_shadows/directional_shadow/soft_shadow_filter_quality", PROPERTY_HINT_ENUM, "Hard (Fastest),Soft Very Low (Faster),Soft Low (Fast),Soft Medium (Average),Soft High (Slow),Soft Ultra (Slowest)"), 2);

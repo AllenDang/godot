@@ -735,13 +735,6 @@ void DisplayServerAndroid::free_vulkan_global_context() {
 void DisplayServerAndroid::reset_window() {
 #if defined(RD_ENABLED)
 	if (rendering_context_global) {
-		if (rendering_device) {
-			rendering_device->screen_free(DisplayServerEnums::MAIN_WINDOW_ID);
-		}
-
-		DisplayServerEnums::VSyncMode last_vsync_mode = rendering_context_global->window_get_vsync_mode(DisplayServerEnums::MAIN_WINDOW_ID);
-		rendering_context_global->window_destroy(DisplayServerEnums::MAIN_WINDOW_ID);
-
 		union {
 #ifdef VULKAN_ENABLED
 			RenderingContextDriverVulkanAndroid::WindowPlatformData vulkan;
@@ -750,10 +743,20 @@ void DisplayServerAndroid::reset_window() {
 #ifdef VULKAN_ENABLED
 		if (rendering_driver == "vulkan") {
 			ANativeWindow *native_window = OS_Android::get_singleton()->get_native_window();
-			ERR_FAIL_NULL(native_window);
+			if (native_window == nullptr) {
+				// Avoid tearing down the active Vulkan screen/surface before a valid ANativeWindow is attached.
+				return;
+			}
 			wpd.vulkan.window = native_window;
 		}
 #endif
+
+		if (rendering_device) {
+			rendering_device->screen_free(DisplayServerEnums::MAIN_WINDOW_ID);
+		}
+
+		DisplayServerEnums::VSyncMode last_vsync_mode = rendering_context_global->window_get_vsync_mode(DisplayServerEnums::MAIN_WINDOW_ID);
+		rendering_context_global->window_destroy(DisplayServerEnums::MAIN_WINDOW_ID);
 
 		if (rendering_context_global->window_create(DisplayServerEnums::MAIN_WINDOW_ID, &wpd) != OK) {
 			ERR_PRINT(vformat("Failed to reset %s window.", rendering_driver));
@@ -780,7 +783,7 @@ void DisplayServerAndroid::notify_surface_changed(int p_width, int p_height) {
 void DisplayServerAndroid::notify_application_paused() {
 #if defined(RD_ENABLED)
 	if (rendering_device) {
-		rendering_device->update_pipeline_cache();
+		rendering_device->update_pipeline_cache(false, true);
 	}
 #endif // defined(RD_ENABLED)
 }

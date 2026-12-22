@@ -32,14 +32,21 @@
 
 #include "core/config/engine.h"
 #include "core/config/project_settings.h"
+#include "core/io/native_drain_diagnostic.h"
 #include "core/math/geometry_3d.h"
 #include "core/object/callable_mp.h"
 #include "core/object/worker_thread_pool.h"
 #include "core/os/os.h"
+#include "servers/rendering/renderer_rd/storage_rd/particles_storage.h"
+#include "servers/rendering/renderer_viewport.h"
+#include "servers/rendering/rendering_device.h"
 #include "servers/rendering/rendering_light_culler.h"
 #include "servers/rendering/rendering_server.h"
 #include "servers/rendering/rendering_server_default.h"
 #include "servers/rendering/storage/environment_storage.h"
+
+#include <cstdlib>
+#include <cstring>
 
 #ifndef XR_DISABLED
 #include "servers/xr/xr_interface.h"
@@ -47,6 +54,33 @@
 #endif
 
 //#define DEBUG_CULL_TIME
+
+// A lexical owner of the actual selected-view call, not a source/RECORD grant.
+// Instance membership is intrusive and disappears if the instance is freed.
+RendererSceneCull::NativeOutputCullScope::NativeOutputCullScope(RendererSceneCull &p_scene, const Ref<RendererViewport::Viewport::CameraCapture> &p_capture) : scene(p_scene), capture(p_capture) {
+	if (capture.is_null() || !RSG::viewport) {
+		return;
+	}
+	previous = scene.native_output_cull_scope;
+	scene.native_output_cull_scope = this;
+	active = preparing = true;
+	RSG::viewport->viewport_prepare_native_output_cull(capture);
+	preparing = false;
+}
+
+RendererSceneCull::NativeOutputCullScope::~NativeOutputCullScope() {
+	if (!active) {
+		return;
+	}
+	while (instances.first()) {
+		Instance *instance = instances.first()->self();
+		instances.remove(&instance->native_output_cull_item);
+		instance->native_output_cull_window = nullptr;
+		instance->native_output_cull_generation = instance->native_output_cull_version = 0;
+	}
+	CRASH_COND(scene.native_output_cull_scope != this);
+	scene.native_output_cull_scope = previous;
+}
 
 /* HALTON SEQUENCE */
 
@@ -172,6 +206,454 @@ void RendererSceneCull::occluder_set_mesh(RID p_occluder, const PackedVector3Arr
 
 /* SCENARIO API */
 
+Error RendererSceneCull::instance_get_committed_particle_scene_facts(RID p_instance, RID p_expected_particles, NativeParticleSceneFacts &r_facts) const {
+	r_facts = NativeParticleSceneFacts();
+	auto *server = RenderingServer::get_singleton();
+	if (!server || !server->is_on_render_thread()) {
+		return ERR_UNAVAILABLE;
+	}
+	const Instance *instance = instance_owner.get_or_null(p_instance);
+	if (!p_instance.is_valid() || !p_expected_particles.is_valid() || !instance || instance->self != p_instance ||
+			instance->base_type != RSE::INSTANCE_PARTICLES || instance->base != p_expected_particles) {
+		return ERR_INVALID_PARAMETER;
+	}
+	if (!instance->native_scene_committed || instance->update_item.in_list() || instance->update_aabb || instance->update_dependencies) {
+		return ERR_BUSY;
+	}
+	if (!instance->scenario || !RSG::particles_storage) {
+		return ERR_UNAVAILABLE;
+	}
+	if (!instance->scenario->self.is_valid() || scenario_owner.get_or_null(instance->scenario->self) != instance->scenario ||
+			!RSG::particles_storage->particles_is_external(p_expected_particles) || !instance->base_data) {
+		return ERR_INVALID_DATA;
+	}
+	const InstanceGeometryData *geometry = static_cast<const InstanceGeometryData *>(instance->base_data);
+	if (!geometry->geometry_instance || geometry->geometry_instance->get_native_scene_instance() != p_instance ||
+			geometry->geometry_instance->get_transform() != instance->transform || geometry->geometry_instance->get_aabb() != instance->aabb) {
+		return ERR_INVALID_DATA;
+	}
+	auto finite_bounds = [](const AABB &bounds) {
+		const Vector3 end = bounds.get_end();
+		return bounds.is_finite() && end.is_finite() && bounds.has_volume() &&
+				end.x > bounds.position.x && end.y > bounds.position.y && end.z > bounds.position.z;
+	};
+	if (!instance->transform.is_finite() ||
+			!finite_bounds(instance->aabb) || !finite_bounds(instance->transformed_aabb)) {
+		return ERR_INVALID_DATA;
+	}
+	// Copy only the committed fields used by native cull. Never reconstruct the
+	// world envelope from declarations or retain Instance/geometry pointers.
+	r_facts.instance = instance->self;
+	r_facts.particles = instance->base;
+	r_facts.scenario = instance->scenario->self;
+	r_facts.version = instance->version;
+	r_facts.transform = instance->transform;
+	r_facts.local_aabb = instance->aabb;
+	r_facts.world_aabb = instance->transformed_aabb;
+	if (instance->scene_query_base == instance->base && instance->scene_query_generation) {
+		r_facts.query_committed = instance->scene_query_committed;
+		r_facts.query_generation = instance->scene_query_generation;
+		r_facts.query_world = instance->scene_query_world;
+	}
+	return OK;
+}
+
+bool RendererSceneCull::instance_is_visible(RID p_instance) const {
+	const Instance *instance = instance_owner.get_or_null(p_instance);
+	return instance != nullptr && instance->visible;
+}
+
+bool RendererSceneCull::instance_particle_output_cull_window_matches(RID p_instance, RID p_viewport, uint64_t p_view_id,
+		uint64_t p_view_epoch, uint64_t p_capture_ordinal) const {
+	const Instance *instance = instance_owner.get_or_null(p_instance);
+	const auto *scope = native_output_cull_scope;
+	if (!instance || !scope || !scope->active || scope->capture.is_null() || !instance->native_output_cull_window ||
+			!instance->native_scene_committed || instance->update_item.in_list() || instance->update_aabb || instance->update_dependencies ||
+			instance->version != instance->native_output_cull_version || !RSG::viewport) {
+		return false;
+	}
+	const auto &capture = scope->capture;
+	const auto &token = capture->get_token();
+	if (capture->get_viewport() != p_viewport || token.view_id != p_view_id || token.view_epoch != p_view_epoch || token.capture_ordinal != p_capture_ordinal) {
+		return false;
+	}
+	Ref<RendererViewport::Viewport::CameraCapture> current;
+	if (!RSG::viewport->viewport_get_camera_capture_ref(p_viewport, token, current) || current != capture) {
+		return false;
+	}
+	for (; scope; scope = scope->previous) {
+		if (scope == instance->native_output_cull_window) {
+			return true;
+		}
+	}
+	return false;
+}
+
+Error RendererSceneCull::instance_rebind_frame_start_particle_output_cull(RID p_instance, RID p_particles, RID p_scenario, uint64_t p_generation,
+		uint64_t p_expected_version, const Transform3D &p_expected_host, const AABB &p_expected_local, const AABB &p_expected_world) {
+	auto *scope = native_output_cull_scope;
+	if (!scope || !scope->active || !scope->preparing || scope->capture.is_null() ||
+			!RenderingServer::get_singleton() || !RenderingServer::get_singleton()->is_on_render_thread()) {
+		return ERR_UNAUTHORIZED;
+	}
+	if (!p_generation || !p_expected_version || !p_scenario.is_valid() || !p_expected_host.is_finite()) {
+		return ERR_INVALID_PARAMETER;
+	}
+	NativeParticleSceneFacts actual;
+	const Error observed = instance_get_committed_particle_scene_facts(p_instance, p_particles, actual);
+	if (observed != OK) {
+		return observed;
+	}
+	if (actual.scenario != p_scenario || actual.version != p_expected_version ||
+			actual.transform != p_expected_host || actual.local_aabb != p_expected_local || actual.world_aabb != p_expected_world) {
+		return ERR_INVALID_DATA;
+	}
+	Instance *instance = instance_owner.get_or_null(p_instance);
+	if (!instance) {
+		return ERR_DOES_NOT_EXIST;
+	}
+	if (instance->native_output_cull_window) {
+		for (auto *ancestor = scope; ancestor; ancestor = ancestor->previous) {
+			if (ancestor == instance->native_output_cull_window &&
+					instance->native_output_cull_generation == p_generation &&
+					instance->native_output_cull_version == actual.version) {
+				return OK;
+			}
+		}
+		return ERR_BUSY;
+	}
+	instance->native_output_cull_window = scope;
+	instance->native_output_cull_generation = p_generation;
+	instance->native_output_cull_version = actual.version;
+	scope->instances.add(&instance->native_output_cull_item);
+	return OK;
+}
+
+Error RendererSceneCull::instance_commit_particle_output_cull(RID p_instance, RID p_particles, RID p_scenario, uint64_t p_generation,
+		const Transform3D &p_host, const AABB &p_native_local, const AABB &p_required_world, NativeParticleSceneFacts &r_facts) {
+	r_facts = NativeParticleSceneFacts();
+	auto *scope = native_output_cull_scope;
+	if (!scope || !scope->active || !scope->preparing || scope->capture.is_null() ||
+			!RenderingServer::get_singleton() || !RenderingServer::get_singleton()->is_on_render_thread()) {
+		return ERR_UNAUTHORIZED;
+	}
+	auto finite_volume = [](const AABB &box) {
+		const Vector3 end = box.get_end();
+		return box.is_finite() && end.is_finite() && box.has_volume() &&
+				end.x > box.position.x && end.y > box.position.y && end.z > box.position.z;
+	};
+	if (!p_generation || !p_scenario.is_valid() || !p_host.is_finite() || !finite_volume(p_native_local) || !finite_volume(p_required_world)) {
+		return ERR_INVALID_PARAMETER;
+	}
+	auto *storage = RendererRD::ParticlesStorage::get_singleton();
+	if (!storage) {
+		return ERR_UNAVAILABLE;
+	}
+	const Error generation = storage->particles_external_validate_scene_generation(p_particles, p_generation, RenderingDevice::get_singleton());
+	if (generation != OK) {
+		return generation;
+	}
+	NativeParticleSceneFacts before;
+	const Error observed = instance_get_committed_particle_scene_facts(p_instance, p_particles, before);
+	if (observed != OK) {
+		return observed;
+	}
+	if (before.scenario != p_scenario) {
+		return ERR_INVALID_DATA;
+	}
+	Instance *instance = instance_owner.get_or_null(p_instance);
+	if (instance->native_output_cull_window) {
+		bool live_ancestor = false;
+		for (auto *ancestor = scope; ancestor; ancestor = ancestor->previous) {
+			live_ancestor |= ancestor == instance->native_output_cull_window;
+		}
+		// Reuse only the unchanged actual commit. The caller independently
+		// authenticates its own source, history, query, mesh and material.
+		if (!live_ancestor || instance->native_output_cull_generation != p_generation ||
+				instance->native_output_cull_version != before.version || before.transform != p_host || !before.world_aabb.encloses(p_required_world)) {
+			return ERR_BUSY;
+		}
+		r_facts = before;
+		return OK;
+	}
+	// A genuine already committed covering envelope is legal. Adopting it
+	// avoids needless version/query invalidation when the original owner has
+	// already committed this Host and a conservative superset before cull.
+	if (before.transform == p_host && before.world_aabb.encloses(p_required_world)) {
+		if (!before.version) {
+			return ERR_PARAMETER_RANGE_ERROR;
+		}
+		instance->native_output_cull_window = scope;
+		instance->native_output_cull_generation = p_generation;
+		instance->native_output_cull_version = before.version;
+		scope->instances.add(&instance->native_output_cull_item);
+		r_facts = before;
+		return OK;
+	}
+	if (instance->version == UINT64_MAX) {
+		return ERR_PARAMETER_RANGE_ERROR;
+	}
+	AABB effective_local = p_native_local;
+	if (instance->extra_margin != 0) {
+		effective_local.grow_by(instance->extra_margin);
+	}
+	const AABB effective_world = p_host.xform(effective_local);
+	if (!finite_volume(effective_local) || !finite_volume(effective_world) || !effective_world.encloses(p_required_world)) {
+		return ERR_INVALID_DATA;
+	}
+	AABB *custom = instance->custom_aabb;
+	if (!custom) {
+		custom = memnew(AABB);
+		if (!custom) {
+			return ERR_OUT_OF_MEMORY;
+		}
+	}
+	// All input/math/allocation preflight precedes the original instance's
+	// single transform/custom-AABB mutation. Never flush another scene owner.
+	// A cull-only envelope change preserves the original World query domain
+	// and pose only when their actual association is unchanged and covered.
+	// The ordinary dirty update below still updates genuine pair revisions.
+	// A changed Host never inherits an old query pose revision.
+	const bool preserve_query = instance->scene_query_committed && instance->scene_query_base == p_particles &&
+			instance->scene_query_generation == p_generation && instance->transform == p_host &&
+			finite_volume(instance->scene_query_world) && effective_world.encloses(instance->scene_query_world) &&
+			storage->particles_scene_validate_receiver(p_particles, p_generation, RenderingDevice::get_singleton()) == OK;
+	if (!preserve_query && (instance->transform != p_host || !instance->custom_aabb || *instance->custom_aabb != p_native_local)) {
+		instance->scene_query_committed = false;
+	}
+	*custom = p_native_local;
+	instance->custom_aabb = custom;
+	instance->transform = p_host;
+	_instance_queue_update(instance, true, false);
+	_update_dirty_instance(instance);
+	NativeParticleSceneFacts committed;
+	const Error actual = instance_get_committed_particle_scene_facts(p_instance, p_particles, committed);
+	if (actual != OK) {
+		return actual;
+	}
+	if (committed.scenario != p_scenario || committed.transform != p_host ||
+			committed.local_aabb != effective_local || committed.world_aabb != effective_world) {
+		return ERR_INVALID_DATA;
+	}
+	instance = instance_owner.get_or_null(p_instance);
+	instance->native_output_cull_window = scope;
+	instance->native_output_cull_generation = p_generation;
+	instance->native_output_cull_version = committed.version;
+	scope->instances.add(&instance->native_output_cull_item);
+	r_facts = committed;
+	return OK;
+}
+
+Error RendererSceneCull::scene_receiver_commit_query(RID p_receiver, uint64_t p_generation, const RenderingDevice *p_device,
+		const Transform3D &p_transform, const AABB &p_local_envelope, const AABB &p_world_query, uint64_t p_bounds_revision) {
+	if (!RenderingServer::get_singleton()->is_on_render_thread()) {
+		return ERR_UNAVAILABLE;
+	}
+	Instance *receiver = instance_owner.get_or_null(p_receiver);
+	if (!receiver || receiver->base_type != RSE::INSTANCE_PARTICLES || !receiver->scenario) {
+		return ERR_INVALID_PARAMETER;
+	}
+	auto *storage = RendererRD::ParticlesStorage::get_singleton();
+	if (!storage) {
+		return ERR_UNAVAILABLE;
+	}
+	const Error validated = storage->particles_scene_validate_receiver(receiver->base, p_generation, p_device);
+	if (validated != OK) {
+		return validated;
+	}
+	const bool same_generation = receiver->scene_query_base == receiver->base && receiver->scene_query_generation == p_generation;
+	const AABB transformed_envelope = p_transform.xform(p_local_envelope);
+	const real_t determinant = p_transform.basis.determinant();
+	if (!p_bounds_revision || (same_generation && p_bounds_revision <= receiver->scene_bounds_revision) || !p_transform.is_finite() ||
+			!Math::is_finite(determinant) || determinant == 0 || !transformed_envelope.is_finite() || !transformed_envelope.get_end().is_finite() ||
+			!p_local_envelope.is_finite() || !p_local_envelope.get_end().is_finite() || !p_local_envelope.has_volume() ||
+			!p_world_query.is_finite() || !p_world_query.get_end().is_finite() || !p_world_query.has_volume() ||
+			!transformed_envelope.encloses(p_world_query)) {
+		return ERR_INVALID_PARAMETER;
+	}
+	if (receiver->scene_pose_revision == UINT64_MAX || receiver->scene_pair_exhausted ||
+			(receiver->scene_query_world != p_world_query && receiver->scene_pair_revision == UINT64_MAX)) {
+		return ERR_PARAMETER_RANGE_ERROR;
+	}
+	// All validation precedes mutation. Only this actual scene instance changes;
+	// the original base's render/query configuration remains immutable.
+	if (!receiver->custom_aabb) {
+		receiver->custom_aabb = memnew(AABB);
+	}
+	*receiver->custom_aabb = p_local_envelope;
+	receiver->transform = p_transform;
+	receiver->scene_query_base = receiver->base;
+	receiver->scene_query_generation = p_generation;
+	if (receiver->scene_query_world != p_world_query) {
+		++receiver->scene_pair_revision;
+	}
+	receiver->scene_query_world = p_world_query;
+	receiver->scene_bounds_revision = p_bounds_revision;
+	++receiver->scene_pose_revision;
+	receiver->scene_query_committed = true;
+	_instance_queue_update(receiver, true, false);
+	return OK;
+}
+
+Error RendererSceneCull::scene_sphere_snapshot(RID p_receiver, uint64_t p_generation, const RenderingDevice *p_device,
+		uint32_t p_max_sources, SceneSphereSnapshot &r_snapshot) const {
+	r_snapshot = SceneSphereSnapshot();
+	if (!RenderingServer::get_singleton()->is_on_render_thread()) {
+		return ERR_UNAVAILABLE;
+	}
+	const Instance *receiver = instance_owner.get_or_null(p_receiver);
+	if (!receiver || receiver->base_type != RSE::INSTANCE_PARTICLES || !receiver->scenario) {
+		return ERR_INVALID_PARAMETER;
+	}
+	auto *storage = RendererRD::ParticlesStorage::get_singleton();
+	if (!storage) {
+		return ERR_UNAVAILABLE;
+	}
+	const Error validated = storage->particles_scene_validate_receiver(receiver->base, p_generation, p_device);
+	if (validated != OK) {
+		return validated;
+	}
+	if (_instance_update_list.first() != nullptr || !receiver->scene_query_committed || receiver->scene_query_base != receiver->base ||
+			receiver->scene_query_generation != p_generation || receiver->update_item.in_list()) {
+		return ERR_UNAVAILABLE;
+	}
+	if (!p_max_sources || p_max_sources > 1024 || receiver->scene_pair_exhausted) {
+		return ERR_PARAMETER_RANGE_ERROR;
+	}
+	SceneSphereSnapshot value;
+	if (!scene_sphere_snapshot_pairs(p_receiver, p_max_sources, value.sources)) {
+		return ERR_PARAMETER_RANGE_ERROR;
+	}
+	value.receiver_transform = receiver->transform;
+	value.query_bounds = receiver->scene_query_world;
+	value.pose_revision = receiver->scene_pose_revision;
+	value.bounds_revision = receiver->scene_bounds_revision;
+	value.pair_revision = receiver->scene_pair_revision;
+	r_snapshot = value;
+	return OK;
+}
+
+bool RendererSceneCull::scene_sphere_snapshot_pairs(RID p_receiver, uint32_t p_max_sources, Vector<SceneSphereSource> &r_sources) const {
+	r_sources.clear();
+	const Instance *receiver = instance_owner.get_or_null(p_receiver);
+	if (!receiver || receiver->base_type != RSE::INSTANCE_PARTICLES || !receiver->scenario || p_max_sources == 0) {
+		return false;
+	}
+	if (!receiver->visible) {
+		return true;
+	}
+	RendererRD::ParticlesStorage *storage = RendererRD::ParticlesStorage::get_singleton();
+	if (!storage) {
+		return false;
+	}
+	for (const SelfList<InstancePair> *link = receiver->pairs.first(); link; link = link->next()) {
+		const InstancePair *pair = link->self();
+		const Instance *source = pair->a == receiver ? pair->b : pair->a;
+		if (source->base_type != RSE::INSTANCE_PARTICLES_COLLISION || !source->visible || source->scenario != receiver->scenario) {
+			continue;
+		}
+		if (receiver->scene_query_committed && !receiver->scene_query_world.intersects_inclusive(source->transformed_aabb)) {
+			continue;
+		}
+		const InstanceParticlesCollisionData *collision = static_cast<const InstanceParticlesCollisionData *>(source->base_data);
+		if (!(collision->cull_mask & receiver->layer_mask)) {
+			continue;
+		}
+		SceneSphereSource value;
+		if (!storage->particles_collision_instance_get_scene_sphere(collision->instance, value.source_key, value.shape_revision, value.transform, value.radius)) {
+			continue;
+		}
+		if (r_sources.size() >= p_max_sources) {
+			r_sources.clear();
+			return false;
+		}
+		r_sources.push_back(value);
+	}
+	struct SourceKeyLess {
+		bool operator()(const SceneSphereSource &a, const SceneSphereSource &b) const { return a.source_key < b.source_key; }
+	};
+	r_sources.sort_custom<SourceKeyLess>();
+	return true;
+}
+
+Error RendererSceneCull::scene_heightfield_snapshot(RID p_receiver, uint64_t p_generation, const RenderingDevice *p_device,
+		SceneHeightfieldSnapshot &r_snapshot) const {
+	r_snapshot = SceneHeightfieldSnapshot();
+	if (!RenderingServer::get_singleton()->is_on_render_thread()) {
+		return ERR_UNAVAILABLE;
+	}
+	const Instance *receiver = instance_owner.get_or_null(p_receiver);
+	if (!receiver || receiver->base_type != RSE::INSTANCE_PARTICLES || !receiver->scenario) {
+		return ERR_INVALID_PARAMETER;
+	}
+	auto *storage = RendererRD::ParticlesStorage::get_singleton();
+	if (!storage) {
+		return ERR_UNAVAILABLE;
+	}
+	const Error validated = storage->particles_scene_validate_receiver(receiver->base, p_generation, p_device);
+	if (validated != OK) {
+		return validated;
+	}
+	if (_instance_update_list.first() != nullptr || !receiver->scene_query_committed || receiver->scene_query_base != receiver->base ||
+			receiver->scene_query_generation != p_generation || receiver->update_item.in_list()) {
+		return ERR_UNAVAILABLE;
+	}
+	if (receiver->scene_pair_exhausted) {
+		return ERR_PARAMETER_RANGE_ERROR;
+	}
+	SceneHeightfieldSnapshot value;
+	if (!scene_heightfield_snapshot_pair(p_receiver, value.source, value.present)) {
+		return ERR_PARAMETER_RANGE_ERROR;
+	}
+	value.receiver_transform = receiver->transform;
+	value.query_bounds = receiver->scene_query_world;
+	value.pose_revision = receiver->scene_pose_revision;
+	value.bounds_revision = receiver->scene_bounds_revision;
+	value.pair_revision = receiver->scene_pair_revision;
+	r_snapshot = value;
+	return OK;
+}
+
+bool RendererSceneCull::scene_heightfield_snapshot_pair(RID p_receiver, SceneHeightfieldSource &r_source, bool &r_present) const {
+	r_present = false;
+	const Instance *receiver = instance_owner.get_or_null(p_receiver);
+	if (!receiver || receiver->base_type != RSE::INSTANCE_PARTICLES || !receiver->scenario) {
+		return false;
+	}
+	if (!receiver->visible) {
+		return true;
+	}
+	RendererRD::ParticlesStorage *storage = RendererRD::ParticlesStorage::get_singleton();
+	if (!storage) {
+		return false;
+	}
+	for (const SelfList<InstancePair> *link = receiver->pairs.first(); link; link = link->next()) {
+		const InstancePair *pair = link->self();
+		const Instance *source = pair->a == receiver ? pair->b : pair->a;
+		if (source->base_type != RSE::INSTANCE_PARTICLES_COLLISION || !source->visible || source->scenario != receiver->scenario) {
+			continue;
+		}
+		if (receiver->scene_query_committed && !receiver->scene_query_world.intersects_inclusive(source->transformed_aabb)) {
+			continue;
+		}
+		const InstanceParticlesCollisionData *collision = static_cast<const InstanceParticlesCollisionData *>(source->base_data);
+		if (!(collision->cull_mask & receiver->layer_mask)) {
+			continue;
+		}
+		SceneHeightfieldSource value;
+		if (!storage->particles_collision_instance_get_scene_heightfield(collision->instance, value.source_key, value.shape_revision, value.transform, value.extents, value.resolution)) {
+			continue;
+		}
+		if (r_present) {
+			r_present = false;
+			return false;
+		}
+		r_source = value;
+		r_present = true;
+	}
+	return true;
+}
+
 void RendererSceneCull::_instance_pair(Instance *p_A, Instance *p_B) {
 	RendererSceneCull *self = (RendererSceneCull *)singleton;
 	Instance *A = p_A;
@@ -290,8 +772,13 @@ void RendererSceneCull::_instance_pair(Instance *p_A, Instance *p_B) {
 		voxel_gi->lights.insert(A);
 	} else if (B->base_type == RSE::INSTANCE_PARTICLES_COLLISION && A->base_type == RSE::INSTANCE_PARTICLES) {
 		InstanceParticlesCollisionData *collision = static_cast<InstanceParticlesCollisionData *>(B->base_data);
+		if (A->scene_pair_revision == UINT64_MAX) {
+			A->scene_pair_exhausted = true;
+		} else {
+			++A->scene_pair_revision;
+		}
 
-		if ((collision->cull_mask & A->layer_mask)) {
+		if ((collision->cull_mask & A->layer_mask) && !RSG::particles_storage->particles_is_external(A->base)) {
 			RSG::particles_storage->particles_add_collision(A->base, collision->instance);
 		}
 	}
@@ -419,8 +906,13 @@ void RendererSceneCull::_instance_unpair(Instance *p_A, Instance *p_B) {
 		voxel_gi->lights.erase(A);
 	} else if (B->base_type == RSE::INSTANCE_PARTICLES_COLLISION && A->base_type == RSE::INSTANCE_PARTICLES) {
 		InstanceParticlesCollisionData *collision = static_cast<InstanceParticlesCollisionData *>(B->base_data);
+		if (A->scene_pair_revision == UINT64_MAX) {
+			A->scene_pair_exhausted = true;
+		} else {
+			++A->scene_pair_revision;
+		}
 
-		if ((collision->cull_mask & A->layer_mask)) {
+		if ((collision->cull_mask & A->layer_mask) && !RSG::particles_storage->particles_is_external(A->base)) {
 			RSG::particles_storage->particles_remove_collision(A->base, collision->instance);
 		}
 	}
@@ -525,6 +1017,7 @@ void RendererSceneCull::scenario_add_viewport_visibility_mask(RID p_scenario, RI
 /* INSTANCING API */
 
 void RendererSceneCull::_instance_queue_update(Instance *p_instance, bool p_update_aabb, bool p_update_dependencies) const {
+	p_instance->native_scene_committed = false;
 	if (p_update_aabb) {
 		p_instance->update_aabb = true;
 	}
@@ -580,6 +1073,8 @@ void RendererSceneCull::_instance_update_mesh_instance(Instance *p_instance) con
 void RendererSceneCull::instance_set_base(RID p_instance, RID p_base) {
 	Instance *instance = instance_owner.get_or_null(p_instance);
 	ERR_FAIL_NULL(instance);
+	instance->native_scene_committed = false;
+	instance->scene_query_committed = false;
 
 	Scenario *scenario = instance->scenario;
 	if (scenario != nullptr && instance->base != p_base) {
@@ -727,6 +1222,7 @@ void RendererSceneCull::instance_set_base(RID p_instance, RID p_base) {
 
 				ERR_FAIL_NULL(geom->geometry_instance);
 
+				geom->geometry_instance->set_native_scene_instance(instance->self);
 				geom->geometry_instance->set_skeleton(instance->skeleton);
 				geom->geometry_instance->set_material_override(instance->material_override);
 				geom->geometry_instance->set_material_overlay(instance->material_overlay);
@@ -826,6 +1322,8 @@ void RendererSceneCull::instance_set_base(RID p_instance, RID p_base) {
 void RendererSceneCull::instance_set_scenario(RID p_instance, RID p_scenario) {
 	Instance *instance = instance_owner.get_or_null(p_instance);
 	ERR_FAIL_NULL(instance);
+	instance->native_scene_committed = false;
+	instance->scene_query_committed = false;
 
 	if ((instance->scenario != nullptr || p_scenario.is_valid()) &&
 			((1u << instance->base_type) & (RSE::INSTANCE_GEOMETRY_MASK | (1u << RSE::INSTANCE_LIGHT)))) {
@@ -1011,7 +1509,9 @@ void RendererSceneCull::instance_set_transform(RID p_instance, const Transform3D
 	}
 
 #endif
+	instance->scene_query_committed = false;
 	instance->transform = p_transform;
+	instance->scene_source_changed();
 	if (instance->scenario != nullptr && ((1u << instance->base_type) & (RSE::INSTANCE_GEOMETRY_MASK | (1u << RSE::INSTANCE_LIGHT)))) {
 		RendererUtilities::bump_gi_scene_mutation_epoch();
 	}
@@ -1117,6 +1617,7 @@ void RendererSceneCull::instance_teleport(RID p_instance) {
 void RendererSceneCull::instance_set_custom_aabb(RID p_instance, AABB p_aabb) {
 	Instance *instance = instance_owner.get_or_null(p_instance);
 	ERR_FAIL_NULL(instance);
+	instance->scene_query_committed = false;
 
 	if (p_aabb != AABB()) {
 		// Set custom AABB
@@ -1689,7 +2190,9 @@ void RendererSceneCull::_update_instance(Instance *p_instance) const {
 
 		scene_render->voxel_gi_instance_set_transform_to_data(voxel_gi->probe_instance, *instance_xform);
 	} else if (p_instance->base_type == RSE::INSTANCE_PARTICLES) {
-		RSG::particles_storage->particles_set_emission_transform(p_instance->base, *instance_xform);
+		if (!RSG::particles_storage->particles_is_external(p_instance->base)) {
+			RSG::particles_storage->particles_set_emission_transform(p_instance->base, *instance_xform);
+		}
 	} else if (p_instance->base_type == RSE::INSTANCE_PARTICLES_COLLISION) {
 		InstanceParticlesCollisionData *collision = static_cast<InstanceParticlesCollisionData *>(p_instance->base_data);
 
@@ -2757,11 +3260,25 @@ bool RendererSceneCull::_light_instance_update_shadow(Instance *p_instance, cons
 	return animated_material_found;
 }
 
-void RendererSceneCull::render_camera(const Ref<RenderSceneBuffers> &p_render_buffers, RID p_camera, RID p_scenario, RID p_viewport, Size2 p_viewport_size, uint32_t p_jitter_phase_count, float p_screen_mesh_lod_threshold, RID p_shadow_atlas, Ref<XRInterface> &p_xr_interface, float p_window_output_max_value, RenderingServerTypes::RenderInfo *r_render_info) {
 #ifndef _3D_DISABLED
+static bool _is_frame_start_camera_disabled_by_env() {
+	const NativeDrainDiagnostic::EnvironmentValue env_val("ANGE_DISABLE_FRAME_START_CAMERA");
+	const char *env = env_val.get();
+	return env != nullptr && env[0] != '\0' && std::strcmp(env, "0") != 0 &&
+			std::strcmp(env, "false") != 0 && std::strcmp(env, "FALSE") != 0;
+}
+#endif
 
-	Camera *camera = camera_owner.get_or_null(p_camera);
-	ERR_FAIL_NULL(camera);
+bool RendererSceneCull::build_viewport_camera_data(const Ref<RenderSceneBuffers> &p_render_buffers, RID p_camera, Size2 p_viewport_size, uint32_t p_jitter_phase_count, RendererSceneRender::CameraData &r_camera_data, uint64_t p_frame_number) const {
+#ifndef _3D_DISABLED
+	const Camera *camera = camera_owner.get_or_null(p_camera);
+	if (!camera || p_viewport_size.width <= 0.0f || p_viewport_size.height <= 0.0f) {
+		return false;
+	}
+
+	const uint64_t frame_number = (p_frame_number == UINT64_MAX)
+			? (RSG::rasterizer ? RSG::rasterizer->get_frame_number() : 0)
+			: p_frame_number;
 
 	Vector2 jitter;
 	float taa_frame_count = 0.0f;
@@ -2777,53 +3294,141 @@ void RendererSceneCull::render_camera(const Ref<RenderSceneBuffers> &p_render_bu
 			}
 		}
 
-		jitter = camera_jitter_array[RSG::rasterizer->get_frame_number() % p_jitter_phase_count] / p_viewport_size;
-		taa_frame_count = float(RSG::rasterizer->get_frame_number() % p_jitter_phase_count);
+		jitter = camera_jitter_array[frame_number % p_jitter_phase_count] / p_viewport_size;
+		taa_frame_count = float(frame_number % p_jitter_phase_count);
 	}
+
+	Transform3D transform = camera->transform;
+	Projection projection;
+	bool vaspect = camera->vaspect;
+	bool is_orthogonal = false;
+
+	switch (camera->type) {
+		case Camera::ORTHOGONAL: {
+			projection.set_orthogonal(
+					camera->size,
+					p_viewport_size.width / (float)p_viewport_size.height,
+					camera->znear,
+					camera->zfar,
+					camera->vaspect);
+			is_orthogonal = true;
+		} break;
+		case Camera::PERSPECTIVE: {
+			projection.set_perspective(
+					camera->fov,
+					p_viewport_size.width / (float)p_viewport_size.height,
+					camera->znear,
+					camera->zfar,
+					camera->vaspect);
+		} break;
+		case Camera::FRUSTUM: {
+			projection.set_frustum(
+					camera->size,
+					p_viewport_size.width / (float)p_viewport_size.height,
+					camera->offset,
+					camera->znear,
+					camera->zfar,
+					camera->vaspect);
+		} break;
+	}
+
+	r_camera_data.set_camera(transform, projection, is_orthogonal, vaspect, jitter, taa_frame_count, camera->visible_layers);
+
+	if (p_render_buffers.is_null() || !transform.is_finite()) {
+		return false;
+	}
+	const Vector3 forward_col = transform.basis.get_column(2);
+	const real_t forward_len_sq = forward_col.length_squared();
+	if (!forward_col.is_finite() || !Math::is_finite(forward_len_sq) || forward_len_sq <= 0) {
+		return false;
+	}
+	for (int col = 0; col < 4; ++col) {
+		for (int row = 0; row < 4; ++row) {
+			if (!Math::is_finite(projection.columns[col][row])) {
+				return false;
+			}
+		}
+	}
+	return true;
+#else
+	return false;
+#endif
+}
+
+Error RendererSceneCull::publish_and_invoke_frame_start_camera(RID p_viewport, RID p_camera) {
+#ifndef _3D_DISABLED
+	if (_is_frame_start_camera_disabled_by_env()) {
+		return ERR_UNAVAILABLE;
+	}
+	RenderingDevice *rd = RenderingDevice::get_singleton();
+	if (!rd || !rd->native_immutable_is_render_thread() || !rd->native_renderer_recording_window_available(false)) {
+		return ERR_UNAVAILABLE;
+	}
+	if (native_output_cull_scope != nullptr || !RSG::viewport || !RSG::viewport->is_frame_pre_draw_active()) {
+		return ERR_UNAVAILABLE;
+	}
+	if (!p_viewport.is_valid() || !p_camera.is_valid() || !is_camera(p_camera)) {
+		return ERR_UNAVAILABLE;
+	}
+	Ref<RenderSceneBuffers> render_buffers;
+	Size2 internal_size;
+	uint32_t jitter_phase_count = 0;
+	if (!RSG::viewport->viewport_prepare_frame_start_camera_target(p_viewport, p_camera, render_buffers, internal_size, jitter_phase_count)) {
+		return ERR_UNAVAILABLE;
+	}
+	RendererSceneRender::CameraData camera_data;
+	const uint64_t next_frame_number = RSG::rasterizer ? (RSG::rasterizer->get_frame_number() + 1) : 0;
+	if (!build_viewport_camera_data(render_buffers, p_camera, internal_size, jitter_phase_count, camera_data, next_frame_number)) {
+		return ERR_UNAVAILABLE;
+	}
+	// Commit any newly-created or transform-updated particle instances and dirty
+	// resources so pre-cull observes up-to-date native scene facts on Frame 0.
+	update_dirty_instances();
+	Ref<RendererViewport::Viewport::CameraCapture> capture;
+	if (!RSG::viewport->viewport_ensure_frame_start_camera_capture(p_viewport, p_camera, camera_data, capture) || capture.is_null()) {
+		return ERR_UNAVAILABLE;
+	}
+	{
+		NativeOutputCullScope native_cull_window(*this, capture);
+		RSG::viewport->viewport_invoke_native_camera_subscribers(capture);
+	}
+	RSG::viewport->viewport_notify_camera_source_retained(p_viewport, capture);
+	RSG::viewport->drain_camera_source_observers();
+	return OK;
+#else
+	return ERR_UNAVAILABLE;
+#endif
+}
+
+void RendererSceneCull::render_camera(const Ref<RenderSceneBuffers> &p_render_buffers, RID p_camera, RID p_scenario, RID p_viewport, Size2 p_viewport_size, uint32_t p_jitter_phase_count, float p_screen_mesh_lod_threshold, RID p_shadow_atlas, Ref<XRInterface> &p_xr_interface, float p_window_output_max_value, RenderingServerTypes::RenderInfo *r_render_info) {
+#ifndef _3D_DISABLED
+
+	Camera *camera = camera_owner.get_or_null(p_camera);
+	ERR_FAIL_NULL(camera);
 
 	RendererSceneRender::CameraData camera_data;
 
 	// Setup Camera(s)
 	if (p_xr_interface.is_null()) {
 		// Normal camera
-		Transform3D transform = camera->transform;
-		Projection projection;
-		bool vaspect = camera->vaspect;
-		bool is_orthogonal = false;
-
-		switch (camera->type) {
-			case Camera::ORTHOGONAL: {
-				projection.set_orthogonal(
-						camera->size,
-						p_viewport_size.width / (float)p_viewport_size.height,
-						camera->znear,
-						camera->zfar,
-						camera->vaspect);
-				is_orthogonal = true;
-			} break;
-			case Camera::PERSPECTIVE: {
-				projection.set_perspective(
-						camera->fov,
-						p_viewport_size.width / (float)p_viewport_size.height,
-						camera->znear,
-						camera->zfar,
-						camera->vaspect);
-
-			} break;
-			case Camera::FRUSTUM: {
-				projection.set_frustum(
-						camera->size,
-						p_viewport_size.width / (float)p_viewport_size.height,
-						camera->offset,
-						camera->znear,
-						camera->zfar,
-						camera->vaspect);
-			} break;
-		}
-
-		camera_data.set_camera(transform, projection, is_orthogonal, vaspect, jitter, taa_frame_count, camera->visible_layers);
+		(void)build_viewport_camera_data(p_render_buffers, p_camera, p_viewport_size, p_jitter_phase_count, camera_data);
 #ifndef XR_DISABLED
 	} else {
+		Vector2 jitter;
+		if (p_jitter_phase_count > 0) {
+			uint32_t current_jitter_count = camera_jitter_array.size();
+			if (p_jitter_phase_count != current_jitter_count) {
+				// Resize the jitter array and fill it with the pre-computed Halton sequence.
+				camera_jitter_array.resize(p_jitter_phase_count);
+
+				for (uint32_t i = current_jitter_count; i < p_jitter_phase_count; i++) {
+					camera_jitter_array[i].x = get_halton_value(i, 2);
+					camera_jitter_array[i].y = get_halton_value(i, 3);
+				}
+			}
+
+			jitter = camera_jitter_array[RSG::rasterizer->get_frame_number() % p_jitter_phase_count] / p_viewport_size;
+		}
 		XRServer *xr_server = XRServer::get_singleton();
 
 		// Setup our camera for our XR interface.
@@ -2862,6 +3467,24 @@ void RendererSceneCull::render_camera(const Ref<RenderSceneBuffers> &p_render_bu
 		}
 #endif // XR_DISABLED
 	}
+	Ref<RendererViewport::Viewport::CameraCapture> native_cull_capture;
+	// Freeze the token only after CameraData is fully constructed. This keeps
+	// failed/unsupported camera setup from consuming a source ordinal.
+	if (p_viewport.is_valid() && RSG::viewport) {
+		const bool reused = p_xr_interface.is_null() &&
+				RSG::viewport->viewport_try_reuse_frame_start_camera_capture(p_viewport, p_camera, p_render_buffers, camera_data, native_cull_capture);
+		if (!reused) {
+			camera_data.source_viewport = p_viewport;
+			const auto token = RSG::viewport->viewport_begin_camera_capture(p_viewport, camera_data, p_camera, p_render_buffers);
+			if (!token.is_valid()) {
+				camera_data.source_viewport = RID();
+			} else {
+				RSG::viewport->viewport_get_camera_capture_ref(p_viewport, token, native_cull_capture);
+			}
+		}
+	}
+
+	NativeOutputCullScope native_cull_window(*this, native_cull_capture);
 
 	RID environment = _render_get_environment(p_camera, p_scenario);
 	RID compositor = _render_get_compositor(p_camera, p_scenario);
@@ -3005,6 +3628,10 @@ void RendererSceneCull::_scene_cull(CullData &cull_data, InstanceCullResult &cul
 		bool mesh_visible = false;
 
 		InstanceData &idata = cull_data.scenario->instance_data[i];
+		const bool external_particles = (idata.flags & InstanceData::FLAG_BASE_TYPE_MASK) == RSE::INSTANCE_PARTICLES &&
+				RSG::particles_storage->particles_is_external(idata.base_rid);
+		const bool scene_only_particles = external_particles &&
+				RSG::particles_storage->particles_is_external_scene_only(idata.base_rid);
 		uint32_t visibility_flags = idata.flags & (InstanceData::FLAG_VISIBILITY_DEPENDENCY_HIDDEN_CLOSE_RANGE | InstanceData::FLAG_VISIBILITY_DEPENDENCY_HIDDEN | InstanceData::FLAG_VISIBILITY_DEPENDENCY_FADE_CHILDREN);
 		int32_t visibility_check = -1;
 
@@ -3083,7 +3710,12 @@ void RendererSceneCull::_scene_cull(CullData &cull_data, InstanceCullResult &cul
 						mesh_visible = true;
 					} else if (base_type == RSE::INSTANCE_PARTICLES) {
 						//particles visible? process them
-						if (RSG::particles_storage->particles_is_inactive(idata.base_rid)) {
+						if (scene_only_particles) {
+							keep = false;
+						} else if (external_particles) {
+							// Native External geometry is consumed by its immutable output
+							// owner. Visibility never drives the ordinary particle simulator.
+						} else if (RSG::particles_storage->particles_is_inactive(idata.base_rid)) {
 							//but if nothing is going on, don't do it.
 							keep = false;
 						} else {
@@ -3330,7 +3962,8 @@ void RendererSceneCull::_scene_cull(CullData &cull_data, InstanceCullResult &cul
 
 			if (cull_data.cull->shadow_count > 0) {
 				const uint32_t base_type = idata.flags & InstanceData::FLAG_BASE_TYPE_MASK;
-				if (((1u << base_type) & RSE::INSTANCE_GEOMETRY_MASK) && (idata.flags & InstanceData::FLAG_CAST_SHADOWS)) {
+				if (!scene_only_particles && ((1u << base_type) & RSE::INSTANCE_GEOMETRY_MASK) && (idata.flags & InstanceData::FLAG_CAST_SHADOWS) &&
+						(!external_particles || static_cast<InstanceGeometryData *>(idata.instance->base_data)->can_cast_shadows)) {
 					for (uint32_t j = 0; j < cull_data.cull->shadow_count; j++) {
 						const Cull::Shadow &shadow = cull_data.cull->shadows[j];
 						if ((LAYER_CHECK & shadow.caster_mask) == 0) {
@@ -3399,7 +4032,7 @@ void RendererSceneCull::_scene_cull(CullData &cull_data, InstanceCullResult &cul
 							cull_result.sdfgi_cascade_lights[sdfgi_last_light_cascade].push_back(instance_light->instance);
 						}
 					}
-				} else if ((1 << base_type) & RSE::INSTANCE_GEOMETRY_MASK) {
+				} else if (!scene_only_particles && ((1 << base_type) & RSE::INSTANCE_GEOMETRY_MASK)) {
 					const bool collect_surface = cull_data.cull->sdfgi.world_probe_region ? !(idata.flags & InstanceData::FLAG_CAST_SHADOWS_ONLY) : (idata.flags & InstanceData::FLAG_USES_BAKED_LIGHT) != 0;
 					if (collect_surface && (cull_data.visible_layers & idata.layer_mask)) {
 						cull_result.sdfgi_region_geometry_instances[j].push_back(idata.instance_geometry);
@@ -3424,7 +4057,9 @@ void RendererSceneCull::_scene_cull(CullData &cull_data, InstanceCullResult &cul
 }
 
 void RendererSceneCull::_scene_particles_set_view_axis(RID p_particles, const Vector3 &p_axis, const Vector3 &p_up_axis) {
-	RSG::particles_storage->particles_set_view_axis(p_particles, p_axis, p_up_axis);
+	if (!RSG::particles_storage->particles_is_external(p_particles)) {
+		RSG::particles_storage->particles_set_view_axis(p_particles, p_axis, p_up_axis);
+	}
 }
 
 void RendererSceneCull::_render_scene(const RendererSceneRender::CameraData *p_camera_data, const Ref<RenderSceneBuffers> &p_render_buffers, RID p_environment, RID p_force_camera_attributes, RID p_compositor, uint32_t p_visible_layers, RID p_scenario, RID p_viewport, RID p_shadow_atlas, RID p_reflection_probe, int p_reflection_probe_pass, float p_screen_mesh_lod_threshold, float p_window_output_max_value, bool p_using_shadows, RenderingServerTypes::RenderInfo *r_render_info) {
@@ -3869,7 +4504,15 @@ void RendererSceneCull::_render_scene(const RendererSceneRender::CameraData *p_c
 	scene_render->render_scene(p_render_buffers, p_camera_data, prev_camera_data, scene_cull_result.geometry_instances, scene_cull_result.light_instances, scene_cull_result.reflections, scene_cull_result.voxel_gi_instances, scene_cull_result.decals, scene_cull_result.lightmaps, scene_cull_result.fog_volumes, p_environment, camera_attributes, p_compositor, p_shadow_atlas, occluders_tex, p_reflection_probe.is_valid() ? RID() : scenario->reflection_atlas, p_reflection_probe, p_reflection_probe_pass, p_screen_mesh_lod_threshold, render_shadow_data, max_shadows_used, render_sdfgi_data, cull.sdfgi.region_count, p_window_output_max_value, &sdfgi_update_data, r_render_info);
 
 	if (p_viewport.is_valid()) {
-		RSG::viewport->viewport_set_prev_camera_data(p_viewport, p_camera_data);
+		RendererViewport::Viewport::CameraSourceToken source_token;
+		source_token.view_id = p_camera_data->source_view_id;
+		source_token.view_epoch = p_camera_data->source_view_epoch;
+		source_token.capture_ordinal = p_camera_data->source_capture_ordinal;
+		if (RSG::viewport->viewport_get_presentation_key(p_viewport).view_id != 0) {
+			RSG::viewport->viewport_stage_camera_data(p_viewport, p_camera_data, source_token);
+		} else {
+			RSG::viewport->viewport_set_prev_camera_data(p_viewport, p_camera_data);
+		}
 	}
 
 	for (uint32_t i = 0; i < max_shadows_used; i++) {
@@ -4266,7 +4909,9 @@ void RendererSceneCull::render_probes() {
 			}
 
 			ERR_FAIL_NULL(geom->geometry_instance);
-			scene_cull_result.geometry_instances.push_back(geom->geometry_instance);
+			if (ins->base_type != RSE::INSTANCE_PARTICLES || !RSG::particles_storage->particles_is_external_scene_only(ins->base)) {
+				scene_cull_result.geometry_instances.push_back(geom->geometry_instance);
+			}
 		}
 
 		scene_render->voxel_gi_update(probe->probe_instance, update_lights, probe->light_instances, scene_cull_result.geometry_instances);
@@ -4314,29 +4959,35 @@ void RendererSceneCull::render_particle_colliders() {
 				scene_cull_result.geometry_instances.push_back(geom->geometry_instance);
 			}
 
-			scene_render->render_particle_collider_heightfield(hfpc->base, hfpc->transform, scene_cull_result.geometry_instances);
+			const InstanceParticlesCollisionData *collision = static_cast<const InstanceParticlesCollisionData *>(hfpc->base_data);
+			scene_render->render_particle_collider_heightfield(collision->instance, hfpc->transform, scene_cull_result.geometry_instances);
 		}
 		heightfield_particle_colliders_update_list.remove(heightfield_particle_colliders_update_list.begin());
 	}
 }
 
 void RendererSceneCull::_update_dirty_instance(Instance *p_instance) const {
+	// The update item is removed before _update_instance; keep reentrant fact
+	// reads unavailable until all native transform/bounds propagation completes.
+	p_instance->native_scene_committed = false;
 	if (p_instance->update_aabb) {
 		_update_instance_aabb(p_instance);
 	}
 
 	if (p_instance->update_dependencies) {
+		const bool external_particles = p_instance->base_type == RSE::INSTANCE_PARTICLES &&
+				RSG::particles_storage->particles_is_external(p_instance->base);
 		p_instance->dependency_tracker.update_begin();
 
 		if (p_instance->base.is_valid()) {
 			RSG::utilities->base_update_dependency(p_instance->base, &p_instance->dependency_tracker);
 		}
 
-		if (p_instance->material_override.is_valid()) {
+		if (!external_particles && p_instance->material_override.is_valid()) {
 			RSG::material_storage->material_update_dependency(p_instance->material_override, &p_instance->dependency_tracker);
 		}
 
-		if (p_instance->material_overlay.is_valid()) {
+		if (!external_particles && p_instance->material_overlay.is_valid()) {
 			RSG::material_storage->material_update_dependency(p_instance->material_overlay, &p_instance->dependency_tracker);
 		}
 
@@ -4349,7 +5000,7 @@ void RendererSceneCull::_update_dirty_instance(Instance *p_instance) const {
 			_instance_update_mesh_instance(p_instance);
 		}
 
-		if (p_instance->base_type == RSE::INSTANCE_PARTICLES) {
+		if (p_instance->base_type == RSE::INSTANCE_PARTICLES && !external_particles) {
 			// update the process material dependency
 
 			RID particle_material = RSG::particles_storage->particles_get_process_material(p_instance->base);
@@ -4361,7 +5012,9 @@ void RendererSceneCull::_update_dirty_instance(Instance *p_instance) const {
 		if ((1 << p_instance->base_type) & RSE::INSTANCE_GEOMETRY_MASK) {
 			InstanceGeometryData *geom = static_cast<InstanceGeometryData *>(p_instance->base_data);
 
-			bool can_cast_shadows = true;
+			const bool scene_only_particles = p_instance->base_type == RSE::INSTANCE_PARTICLES &&
+					RSG::particles_storage->particles_is_external_scene_only(p_instance->base);
+			bool can_cast_shadows = !scene_only_particles;
 			bool is_animated = false;
 
 			p_instance->instance_uniforms.materials_start();
@@ -4370,7 +5023,17 @@ void RendererSceneCull::_update_dirty_instance(Instance *p_instance) const {
 				can_cast_shadows = false;
 			}
 
-			if (p_instance->material_override.is_valid()) {
+			if (external_particles) {
+				RendererRD::ParticlesStorage::ExternalSceneMaterialFacts facts;
+				auto *storage = RendererRD::ParticlesStorage::get_singleton();
+				const Error observed = storage && storage == RSG::particles_storage ? storage->particles_external_scene_material_facts(p_instance->base, facts, +[](void *p_context, RID p_mesh, RID p_material) {
+							Instance *instance = static_cast<Instance *>(p_context);
+							RSG::utilities->base_update_dependency(p_mesh, &instance->dependency_tracker);
+							RSG::material_storage->material_update_dependency(p_material, &instance->dependency_tracker);
+							instance->instance_uniforms.materials_append(p_material); }, p_instance) : ERR_UNAVAILABLE;
+				can_cast_shadows = can_cast_shadows && observed == OK && facts.casts_shadows;
+				is_animated = observed == OK && facts.animated;
+			} else if (p_instance->material_override.is_valid()) {
 				if (!RSG::material_storage->material_casts_shadows(p_instance->material_override)) {
 					can_cast_shadows = false;
 				}
@@ -4386,7 +5049,7 @@ void RendererSceneCull::_update_dirty_instance(Instance *p_instance) const {
 						for (int i = 0; i < p_instance->materials.size(); i++) {
 							RID mat = p_instance->materials[i].is_valid() ? p_instance->materials[i] : RSG::mesh_storage->mesh_surface_get_material(mesh, i);
 
-							if (!mat.is_valid()) {
+							if (!mat.is_valid() || !RSG::material_storage->material_exists(mat)) {
 								cast_shadows = true;
 							} else {
 								if (RSG::material_storage->material_casts_shadows(mat)) {
@@ -4417,7 +5080,7 @@ void RendererSceneCull::_update_dirty_instance(Instance *p_instance) const {
 						for (int i = 0; i < sc; i++) {
 							RID mat = RSG::mesh_storage->mesh_surface_get_material(mesh, i);
 
-							if (!mat.is_valid()) {
+							if (!mat.is_valid() || !RSG::material_storage->material_exists(mat)) {
 								cast_shadows = true;
 
 							} else {
@@ -4443,7 +5106,7 @@ void RendererSceneCull::_update_dirty_instance(Instance *p_instance) const {
 				} else if (p_instance->base_type == RSE::INSTANCE_PARTICLES) {
 					bool cast_shadows = false;
 
-					int dp = RSG::particles_storage->particles_get_draw_passes(p_instance->base);
+					int dp = scene_only_particles ? 0 : RSG::particles_storage->particles_get_draw_passes(p_instance->base);
 
 					for (int i = 0; i < dp; i++) {
 						RID mesh = RSG::particles_storage->particles_get_draw_pass_mesh(p_instance->base, i);
@@ -4455,7 +5118,7 @@ void RendererSceneCull::_update_dirty_instance(Instance *p_instance) const {
 						for (int j = 0; j < sc; j++) {
 							RID mat = RSG::mesh_storage->mesh_surface_get_material(mesh, j);
 
-							if (!mat.is_valid()) {
+							if (!mat.is_valid() || !RSG::material_storage->material_exists(mat)) {
 								cast_shadows = true;
 							} else {
 								if (RSG::material_storage->material_casts_shadows(mat)) {
@@ -4479,7 +5142,7 @@ void RendererSceneCull::_update_dirty_instance(Instance *p_instance) const {
 				}
 			}
 
-			if (p_instance->material_overlay.is_valid()) {
+			if (!external_particles && p_instance->material_overlay.is_valid()) {
 				can_cast_shadows = can_cast_shadows && RSG::material_storage->material_casts_shadows(p_instance->material_overlay);
 				is_animated = is_animated || RSG::material_storage->material_is_animated(p_instance->material_overlay);
 				p_instance->instance_uniforms.materials_append(p_instance->material_overlay);
@@ -4522,6 +5185,7 @@ void RendererSceneCull::_update_dirty_instance(Instance *p_instance) const {
 	p_instance->teleported = false;
 	p_instance->update_aabb = false;
 	p_instance->update_dependencies = false;
+	p_instance->native_scene_committed = !p_instance->update_item.in_list();
 }
 
 void RendererSceneCull::update_dirty_instances() const {

@@ -80,7 +80,10 @@ public:
 
 namespace GDScriptTests {
 class TestGDScriptCacheAccessor;
-}
+#ifdef TESTS_ENABLED
+class ActiveReloadCacheTestAccessor;
+#endif
+} //namespace GDScriptTests
 
 class GDScriptCache {
 	// String key is full path.
@@ -96,6 +99,9 @@ class GDScriptCache {
 	friend class GDScriptParserRef;
 	friend class GDScriptInstance;
 	friend class GDScriptTests::TestGDScriptCacheAccessor;
+#ifdef TESTS_ENABLED
+	friend class GDScriptTests::ActiveReloadCacheTestAccessor;
+#endif
 
 	static GDScriptCache *singleton;
 

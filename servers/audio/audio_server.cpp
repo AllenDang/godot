@@ -1202,6 +1202,14 @@ Ref<AudioEffect> AudioServer::get_bus_effect(int p_bus, int p_effect) {
 	return buses[p_bus]->effects[p_effect].effect;
 }
 
+ObjectID AudioServer::get_bus_effect_instance_id(int p_bus, int p_effect) {
+	ERR_FAIL_INDEX_V(p_bus, buses.size(), ObjectID());
+	ERR_FAIL_INDEX_V(p_effect, buses[p_bus]->effects.size(), ObjectID());
+
+	const AudioEffect *effect = buses[p_bus]->effects[p_effect].effect.ptr();
+	return effect ? effect->get_instance_id() : ObjectID();
+}
+
 void AudioServer::swap_bus_effects(int p_bus, int p_effect, int p_by_effect) {
 	ERR_FAIL_INDEX(p_bus, buses.size());
 	ERR_FAIL_INDEX(p_effect, buses[p_bus]->effects.size());
@@ -1681,6 +1689,34 @@ void AudioServer::_cleanup_lists() {
 	bus_details_graveyard_frame_old.maybe_cleanup();
 }
 
+void AudioServer::flush_stopped_playbacks_for_exit() {
+	const bool has_driver = AudioDriver::get_singleton() != nullptr;
+	if (has_driver) {
+		lock();
+	}
+	for (AudioStreamPlaybackListNode *playback : playback_list) {
+		const AudioStreamPlaybackListNode::PlaybackState state = playback->state.load();
+		if (state == AudioStreamPlaybackListNode::AWAITING_DELETION || state == AudioStreamPlaybackListNode::FADE_OUT_TO_DELETION) {
+			_delete_stream_playback_list_node(playback);
+		}
+	}
+	if (has_driver) {
+		unlock();
+	}
+
+	constexpr int MAX_CLEANUP_ATTEMPTS = 250;
+	for (int attempt = 0; attempt < MAX_CLEANUP_ATTEMPTS; attempt++) {
+		if (playback_list.maybe_cleanup()) {
+			break;
+		}
+		if (OS::get_singleton()) {
+			OS::get_singleton()->delay_usec(200);
+		}
+	}
+
+	_cleanup_lists();
+}
+
 void AudioServer::load_default_bus_layout() {
 	String layout_path = GLOBAL_GET("audio/buses/default_bus_layout");
 
@@ -2110,6 +2146,7 @@ void AudioServer::_bind_methods() {
 
 	ClassDB::bind_method(D_METHOD("get_bus_effect_count", "bus_idx"), &AudioServer::get_bus_effect_count);
 	ClassDB::bind_method(D_METHOD("get_bus_effect", "bus_idx", "effect_idx"), &AudioServer::get_bus_effect);
+	ClassDB::bind_method(D_METHOD("get_bus_effect_instance_id", "bus_idx", "effect_idx"), &AudioServer::get_bus_effect_instance_id);
 	ClassDB::bind_method(D_METHOD("get_bus_effect_instance", "bus_idx", "effect_idx", "channel"), &AudioServer::get_bus_effect_instance, DEFVAL(0));
 	ClassDB::bind_method(D_METHOD("swap_bus_effects", "bus_idx", "effect_idx", "by_effect_idx"), &AudioServer::swap_bus_effects);
 

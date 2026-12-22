@@ -6,6 +6,8 @@ import sys
 
 import platform_android_builders
 
+Import("engine_build_identity")
+
 from methods import print_warning
 
 Import("env")
@@ -49,6 +51,10 @@ android_objects.append(thirdparty_obj)
 
 # FIXME: Hardcoded to bin to ensure the directory exists if not redirecting build objects.
 lib = env_android.add_shared_library("#bin/libgodot", android_objects, redirect_build_objects=False)
+_, _android_core_selection = engine_build_identity.install_mobile(
+    env_android, lib, "SharedLibrary", ordinary_inputs=android_objects
+)
+env_android.Depends(lib, _android_core_selection)
 
 # Needed to force rebuilding the platform files when the thirdparty code is updated.
 env.Depends(lib, thirdparty_obj)

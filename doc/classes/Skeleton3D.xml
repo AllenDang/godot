@@ -418,6 +418,11 @@
 				This means that all [SkeletonModifier3D] processing is complete. In order to detect the completion of the processing of each [SkeletonModifier3D], use [signal SkeletonModifier3D.modification_processed].
 			</description>
 		</signal>
+		<signal name="skin_palettes_committed">
+			<param index="0" name="source_update_serial" type="int" />
+			<description>
+			</description>
+		</signal>
 	</signals>
 	<constants>
 		<constant name="NOTIFICATION_UPDATE_SKELETON" value="50">

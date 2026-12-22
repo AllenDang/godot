@@ -298,6 +298,11 @@ public:
 
 class API_AVAILABLE(macos(11.0), ios(14.0), tvos(14.0)) MDCommandBuffer : public MDCommandBufferBase {
 	friend class MDUniformSet;
+	friend class RenderingDeviceDriverMetal;
+	// These are references to the driver's original CompletionRecord owners,
+	// retained here only until this exact command wrapper enters queue execution.
+	LocalVector<RDM::CompletionRecord *> pending_completion_records;
+	bool completion_record_failed = false;
 
 private:
 #pragma mark - Common State
@@ -337,6 +342,7 @@ private:
 
 	MTL::CommandQueue *queue = nullptr;
 	NS::SharedPtr<MTL::CommandBuffer> commandBuffer;
+	uint64_t queue_order_wait_value = 0;
 	bool state_begin = false;
 
 	MTL::CommandBuffer *command_buffer();
@@ -407,6 +413,29 @@ public:
 		uint32_t dynamic_offsets = 0;
 		// Bit mask of the uniform sets that are dirty, to prevent redundant binding.
 		uint64_t uniform_set_mask = 0;
+
+		static constexpr uint32_t MAX_CACHED_ARG_SETS = 16u;
+		MTL::Buffer *bound_arg_buffers[MAX_CACHED_ARG_SETS] = {};
+		uint64_t bound_arg_offsets[MAX_CACHED_ARG_SETS] = {};
+		uint32_t last_push_binding = UINT32_MAX;
+		uint32_t last_push_len = 0;
+		uint8_t last_push_data[MAX_PUSH_CONSTANT_SIZE] = {};
+
+		_FORCE_INLINE_ void invalidate_encoder_bindings() {
+			memset(bound_arg_buffers, 0, sizeof(bound_arg_buffers));
+			memset(bound_arg_offsets, 0, sizeof(bound_arg_offsets));
+			last_push_binding = UINT32_MAX;
+			last_push_len = 0;
+		}
+		_FORCE_INLINE_ void invalidate_vertex_range(uint32_t p_first, uint32_t p_count) {
+			const uint32_t end = MIN(p_first + p_count, MAX_CACHED_ARG_SETS);
+			for (uint32_t i = p_first; i < end; ++i) {
+				bound_arg_buffers[i] = nullptr;
+			}
+			if (last_push_binding >= p_first && last_push_binding < p_first + p_count) {
+				last_push_binding = UINT32_MAX;
+			}
+		}
 
 		_FORCE_INLINE_ void reset();
 		void end_encoding();
@@ -519,6 +548,15 @@ public:
 		// Bit mask of the uniform sets that are dirty, to prevent redundant binding.
 		uint64_t uniform_set_mask = 0;
 
+		static constexpr uint32_t MAX_CACHED_ARG_SETS = 16u;
+		MTL::Buffer *bound_arg_buffers[MAX_CACHED_ARG_SETS] = {};
+		uint64_t bound_arg_offsets[MAX_CACHED_ARG_SETS] = {};
+		uint32_t last_push_binding = UINT32_MAX;
+		uint32_t last_push_len = 0;
+		uint8_t last_push_data[MAX_PUSH_CONSTANT_SIZE] = {};
+		bool current_pipeline_writes_texture = false;
+		bool wrote_texture_since_barrier = false;
+
 		_FORCE_INLINE_ void reset();
 		void end_encoding();
 
@@ -551,8 +589,23 @@ public:
 		}
 	} blit;
 
+	struct PendingWaveCompletion {
+		RDD::WaveCompletionCallback callback = nullptr;
+		void *userdata = nullptr;
+		uint64_t exec_seq = 0;
+		bool gpu_header_written = false;
+	};
+	LocalVector<PendingWaveCompletion> pending_wave_completions;
+	void _cancel_pending_wave_completions();
+
 	_FORCE_INLINE_ MTL::CommandBuffer *get_command_buffer() const {
 		return commandBuffer.get();
+	}
+	_FORCE_INLINE_ uint64_t get_queue_order_wait_value() const {
+		return queue_order_wait_value;
+	}
+	_FORCE_INLINE_ MTL::CommandBuffer *ensure_command_buffer() {
+		return command_buffer();
 	}
 
 	void _begin() override;
@@ -595,6 +648,7 @@ public:
 
 	void compute_begin_pass() override;
 	void compute_end_pass() override;
+	void compute_memory_barrier() override;
 	void compute_bind_uniform_sets(VectorView<RDD::UniformSetID> p_uniform_sets, RDD::ShaderID p_shader, uint32_t p_first_set_index, uint32_t p_set_count, uint32_t p_dynamic_offsets) override;
 	void compute_dispatch(uint32_t p_x_groups, uint32_t p_y_groups, uint32_t p_z_groups) override;
 	void compute_dispatch_indirect(RDD::BufferID p_indirect_buffer, uint64_t p_offset) override;
@@ -610,6 +664,17 @@ public:
 	void clear_depth_stencil_texture(RDD::TextureID p_texture, RDD::TextureLayout p_texture_layout, float p_depth, uint8_t p_stencil, const RDD::TextureSubresourceRange &p_subresources) override;
 	void clear_buffer(RDD::BufferID p_buffer, uint64_t p_offset, uint64_t p_size) override;
 	void copy_buffer(RDD::BufferID p_src_buffer, RDD::BufferID p_dst_buffer, VectorView<RDD::BufferCopyRegion> p_regions) override;
+	void copy_buffer_batch(VectorView<RDD::BufferBatchCopy> p_copies) override;
+	bool wave_status_gather(
+			RDD::BufferID p_dst_status_buffer,
+			uint64_t p_dst_slot_byte_offset,
+			uint64_t p_wave_exec_seq,
+			uint32_t p_fault_count,
+			uint32_t p_gate_count,
+			uint32_t p_count_count,
+			VectorView<RDD::WaveStatusGatherDesc> p_gathers,
+			RDD::WaveCompletionCallback p_completion_callback,
+			void *p_completion_userdata) override;
 	void copy_texture(RDD::TextureID p_src_texture, RDD::TextureID p_dst_texture, VectorView<RDD::TextureCopyRegion> p_regions) override;
 	void copy_buffer_to_texture(RDD::BufferID p_src_buffer, RDD::TextureID p_dst_texture, VectorView<RDD::BufferTextureCopyRegion> p_regions) override;
 	void copy_texture_to_buffer(RDD::TextureID p_src_texture, RDD::BufferID p_dst_buffer, VectorView<RDD::BufferTextureCopyRegion> p_regions) override;
@@ -634,6 +699,7 @@ public:
 
 	MDCommandBuffer(MTL::CommandQueue *p_queue, ::RenderingDeviceDriverMetal *p_device_driver);
 	MDCommandBuffer() = default;
+	~MDCommandBuffer() override;
 };
 
 } // namespace MTL3

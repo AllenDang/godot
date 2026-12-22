@@ -172,6 +172,7 @@ uint sc_directional_penumbra_shadow_samples() {
 #define SHADER_COUNT_NONE 0
 #define SHADER_COUNT_SINGLE 1
 #define SHADER_COUNT_MULTIPLE 2
+#define SHADER_COUNT_MULTIPLE_NO_SHADOW 3
 
 uint option_to_count(uint option, uint bound) {
 	switch (option) {
@@ -180,6 +181,7 @@ uint option_to_count(uint option, uint bound) {
 		case SHADER_COUNT_SINGLE:
 			return 1;
 		case SHADER_COUNT_MULTIPLE:
+		case SHADER_COUNT_MULTIPLE_NO_SHADOW:
 			return bound;
 	}
 }
@@ -189,9 +191,19 @@ uint sc_omni_lights(uint bound) {
 	return option_to_count(option, bound);
 }
 
+bool sc_omni_light_shadows() {
+	uint option = (sc_packed_1() >> 12) & 3U;
+	return option != SHADER_COUNT_MULTIPLE_NO_SHADOW;
+}
+
 uint sc_spot_lights(uint bound) {
 	uint option = (sc_packed_1() >> 14) & 3U;
 	return option_to_count(option, bound);
+}
+
+bool sc_spot_light_shadows() {
+	uint option = (sc_packed_1() >> 14) & 3U;
+	return option != SHADER_COUNT_MULTIPLE_NO_SHADOW;
 }
 
 uint sc_area_lights(uint bound) {
@@ -439,6 +451,17 @@ layout(set = 2, binding = 0, std430) restrict readonly buffer Transforms {
 	vec4 data[];
 }
 transforms;
+
+#if defined(USE_INDEXED144_VERTEX_INPUT) && (defined(MOTION_VECTORS) || defined(MODE_RENDER_MOTION_VECTORS))
+#include "../indexed144_history_inc.glsl"
+#endif
+
+#ifdef USE_INSTANCE192_OUTPUT
+#include "../instance192_inc.glsl"
+#define MATERIAL_FRONT_FACING instance192_front_facing(gl_FrontFacing, instance192_interp.y)
+#else
+#define MATERIAL_FRONT_FACING gl_FrontFacing
+#endif
 
 /* Set 3 User Material */
 

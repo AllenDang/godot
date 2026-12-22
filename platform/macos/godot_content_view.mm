@@ -378,6 +378,10 @@
 // MARK: Focus
 
 - (BOOL)canBecomeKeyView {
+	const char *background_render = getenv("ANGE_MACOS_BACKGROUND_RENDER");
+	if (background_render && background_render[0] == '1' && background_render[1] == '\0') {
+		return NO;
+	}
 	DisplayServerMacOS *ds = (DisplayServerMacOS *)DisplayServer::get_singleton();
 	if (!ds || !ds->has_window(window_id)) {
 		return YES;

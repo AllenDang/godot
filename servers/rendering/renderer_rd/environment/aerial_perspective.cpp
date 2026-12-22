@@ -43,7 +43,7 @@
 namespace RendererRD {
 namespace {
 constexpr uint64_t VOLUME_BYTES = 32 * 32 * 16 * 8;
-#ifdef DEBUG_ENABLED
+#ifdef TESTS_ENABLED
 // Explicit process-local test seam. No public state key, release code path or
 // input-validation exemption: the normal compiler/allocation failure arms run.
 bool ap_test_failure(const char *p_point) {
@@ -412,7 +412,7 @@ bool AerialPerspective::initialize() {
 	RD::ShaderStageSPIRVData stage;
 	stage.shader_stage = RD::SHADER_STAGE_COMPUTE;
 	String compute_source = String(AP_DECLARATIONS) + ATMOSPHERE_SHADER_LIBRARY + AP_MAIN;
-#ifdef DEBUG_ENABLED
+#ifdef TESTS_ENABLED
 	if (ap_test_failure("shader")) {
 		// This is a real compiler rejection, not a fabricated FAILED status.
 		compute_source += "\n#error ANGE_TEST_AP_FAILURE_SHADER\n";
@@ -502,7 +502,7 @@ bool AerialPerspective::render_view(const RenderDataRD *p_data, Ref<View> view, 
 		format.format = RD::DATA_FORMAT_R16G16B16A16_SFLOAT;
 		format.usage_bits = RD::TEXTURE_USAGE_STORAGE_BIT | RD::TEXTURE_USAGE_SAMPLING_BIT | RD::TEXTURE_USAGE_CAN_COPY_FROM_BIT;
 		for (int i = 0; i < 2; i++) {
-#ifdef DEBUG_ENABLED
+#ifdef TESTS_ENABLED
 			if (i == 1 && ap_test_failure("volume")) {
 				// Inject an allocator's invalid return after one real allocation,
 				// so the existing branch must also release partial resources.
@@ -530,7 +530,7 @@ bool AerialPerspective::render_view(const RenderDataRD *p_data, Ref<View> view, 
 	} else {
 		rd->buffer_update(view->uniform_buffers[ubo_slot], 0, sizeof(data), &data);
 	}
-#ifdef DEBUG_ENABLED
+#ifdef TESTS_ENABLED
 	if (ap_test_failure("uniform")) {
 		if (env->medium_buffer.is_valid()) {
 			rd->free_rid(env->medium_buffer);

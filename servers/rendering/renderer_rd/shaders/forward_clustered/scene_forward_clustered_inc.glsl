@@ -159,6 +159,14 @@ float sc_luminance_multiplier() {
 	return 1.0;
 }
 
+bool sc_omni_light_shadows() {
+	return true;
+}
+
+bool sc_spot_light_shadows() {
+	return true;
+}
+
 layout(constant_id = 2) const bool sc_emulate_point_size = false;
 
 #ifdef POINT_SIZE_USED
@@ -526,6 +534,17 @@ layout(set = 2, binding = 0, std430) restrict readonly buffer Transforms {
 	vec4 data[];
 }
 transforms;
+
+#if defined(USE_INDEXED144_VERTEX_INPUT) && (defined(MOTION_VECTORS) || defined(MODE_RENDER_MOTION_VECTORS))
+#include "../indexed144_history_inc.glsl"
+#endif
+
+#ifdef USE_INSTANCE192_OUTPUT
+#include "../instance192_inc.glsl"
+#define MATERIAL_FRONT_FACING instance192_front_facing(gl_FrontFacing, instance192_interp.y)
+#else
+#define MATERIAL_FRONT_FACING gl_FrontFacing
+#endif
 
 /* Set 3 User Material */
 
