@@ -53,7 +53,6 @@
 #include "core/profiling/profiling.h"
 #include "core/templates/fixed_vector.h"
 #include "servers/rendering/renderer_rd/height_capture_checked_sink.h"
-#include "servers/rendering/renderer_rd/storage_rd/height_frame_resources.h"
 #include "servers/rendering/renderer_rd/storage_rd/particles_storage.h"
 #include "servers/rendering/rendering_device_binds.h"
 #include "servers/rendering/rendering_server.h"
@@ -378,7 +377,7 @@ struct BoundedShaderByteCache {
 		Entry e;
 		e.bytes = p_bytes;
 		e.owner = p_owner;
-		entries.insert(p_key, std::move(e));
+		entries.insert(p_key, e);
 		fifo.push_back(p_key);
 		total_bytes += sz;
 	}

@@ -30,7 +30,7 @@
 
 #pragma once
 
-#include "servers/rendering/renderer_rd/storage_rd/external_output_config.h"
+#include "servers/rendering/renderer_rd/storage_rd/external_output_config.h" // IWYU pragma: keep
 #include "servers/rendering/renderer_viewport.h"
 
 namespace RendererRD {

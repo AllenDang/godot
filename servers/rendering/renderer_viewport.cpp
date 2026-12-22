@@ -37,7 +37,7 @@
 #include "core/os/os.h"
 #include "core/profiling/profiling.h"
 #include "servers/display/display_server.h"
-#include "servers/rendering/render_capture_test_hooks.h"
+#include "servers/rendering/render_capture_test_hooks.h" // IWYU pragma: keep
 #include "servers/rendering/renderer_canvas_cull.h"
 #include "servers/rendering/renderer_compositor.h"
 #include "servers/rendering/renderer_scene_occlusion_cull.h"
@@ -46,7 +46,7 @@
 #include "servers/rendering/rendering_server_globals.h"
 #include "servers/rendering/storage/texture_storage.h"
 
-#include "modules/modules_enabled.gen.h"
+#include "modules/modules_enabled.gen.h" // IWYU pragma: keep
 
 #ifndef XR_DISABLED
 #include "servers/xr/xr_interface.h"

@@ -32,12 +32,10 @@
 
 #include "core/crypto/crypto_core.h"
 #include "core/os/os.h"
-#include "servers/rendering/renderer_rd/renderer_compositor_rd.h"
 #include "servers/rendering/renderer_rd/renderer_scene_render_rd.h"
 #include "servers/rendering/rendering_device.h"
 #include "servers/rendering/rendering_server.h"
 #include "servers/rendering/rendering_server_default.h"
-#include "servers/rendering/rendering_server_globals.h"
 
 #include <cstring>
 #include <new>

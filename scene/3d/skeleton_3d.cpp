@@ -35,9 +35,9 @@
 #include "core/object/class_db.h"
 #include "core/os/thread.h"
 #include "scene/3d/skeleton_modifier_3d.h"
-#include "servers/rendering/render_capture_test_hooks.h"
+#include "servers/rendering/render_capture_test_hooks.h" // IWYU pragma: keep
 
-#include "modules/modules_enabled.gen.h"
+#include "modules/modules_enabled.gen.h" // IWYU pragma: keep
 
 #include <climits>
 #if !defined(DISABLE_DEPRECATED) && !defined(PHYSICS_3D_DISABLED)

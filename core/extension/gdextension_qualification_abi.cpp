@@ -30,7 +30,6 @@
 
 // Adopted PHS1/QB1/MQS1/U1/NUR1 C ABI shape only. No proc availability or native proof is asserted.
 #include "core/extension/gdextension_interface.gen.h"
-#include "core/extension/gdextension_qualification_paid_service.h"
 
 #include <cstddef>
 #include <type_traits>

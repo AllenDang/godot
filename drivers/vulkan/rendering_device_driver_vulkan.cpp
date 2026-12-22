@@ -5677,9 +5677,12 @@ RenderingDeviceDriver::FencePollResult RenderingDeviceDriverVulkan::native_call_
 #ifdef TESTS_ENABLED
 				if (test_fence_fault_phase == 1) {
 					result = test_fence_fault_result;
-				} else
-#endif
+				} else {
 					result = vkGetFenceStatus(vk_device, call->fence);
+				}
+#else
+				result = vkGetFenceStatus(vk_device, call->fence);
+#endif
 			}
 			if (result == VK_SUCCESS) {
 				call->completed.store(true, std::memory_order_release);
@@ -5761,9 +5764,12 @@ RenderingDeviceDriver::FencePollResult RenderingDeviceDriverVulkan::native_call_
 #ifdef TESTS_ENABLED
 	if (test_fence_fault_phase == 2) {
 		result = test_fence_fault_result;
-	} else
-#endif
+	} else {
 		result = vkWaitForFences(vk_device, 1, &source, VK_TRUE, UINT64_MAX);
+	}
+#else
+	result = vkWaitForFences(vk_device, 1, &source, VK_TRUE, UINT64_MAX);
+#endif
 	{
 		MutexLock lock(native_call_mutex);
 		CRASH_COND(!selected->waiters);
@@ -5928,15 +5934,17 @@ Error RenderingDeviceDriverVulkan::fence_wait(FenceID p_fence) {
 	const auto observed = vulkan_fence_wait_and_reset(
 			[&] {
 #ifdef TESTS_ENABLED
-				if (test_fence_fault_phase == 1)
+				if (test_fence_fault_phase == 1) {
 					return test_fence_fault_result;
+				}
 #endif
 				return vkGetFenceStatus(vk_device, fence->vk_fence);
 			},
 			[&] {
 #ifdef TESTS_ENABLED
-				if (test_fence_fault_phase == 2)
+				if (test_fence_fault_phase == 2) {
 					return test_fence_fault_result;
+				}
 #endif
 				return vkWaitForFences(vk_device, 1, &fence->vk_fence, VK_TRUE, UINT64_MAX);
 			},
@@ -5947,12 +5955,14 @@ Error RenderingDeviceDriverVulkan::fence_wait(FenceID p_fence) {
 					if (!fence->native_call->wave_completions.is_empty()) {
 						completed_waves = std::move(fence->native_call->wave_completions);
 					}
-					while (fence->native_call->waiters)
+					while (fence->native_call->waiters) {
 						native_call_returned.wait(*reset_lock);
+					}
 				}
 #ifdef TESTS_ENABLED
-				if (test_fence_fault_phase == 3)
+				if (test_fence_fault_phase == 3) {
 					return test_fence_fault_result;
+				}
 #endif
 				return vkResetFences(vk_device, 1, &fence->vk_fence);
 			});
@@ -6011,9 +6021,12 @@ RenderingDeviceDriver::FencePollResult RenderingDeviceDriverVulkan::fence_poll(F
 #ifdef TESTS_ENABLED
 	if (test_fence_fault_phase == 1) {
 		result = test_fence_fault_result;
-	} else
-#endif
+	} else {
 		result = vkGetFenceStatus(vk_device, fence->vk_fence);
+	}
+#else
+	result = vkGetFenceStatus(vk_device, fence->vk_fence);
+#endif
 	if (result == VK_ERROR_DEVICE_LOST) {
 		notify_session_device_lost();
 	}
@@ -6068,9 +6081,12 @@ RenderingDeviceDriver::FencePollResult RenderingDeviceDriverVulkan::fence_wait_o
 #ifdef TESTS_ENABLED
 	if (test_fence_fault_phase == 2) {
 		result = test_fence_fault_result;
-	} else
-#endif
+	} else {
 		result = vkWaitForFences(vk_device, 1, &fence->vk_fence, VK_TRUE, UINT64_MAX);
+	}
+#else
+	result = vkWaitForFences(vk_device, 1, &fence->vk_fence, VK_TRUE, UINT64_MAX);
+#endif
 	if (result == VK_ERROR_DEVICE_LOST) {
 		notify_session_device_lost();
 	}
@@ -6130,9 +6146,12 @@ Error RenderingDeviceDriverVulkan::_fence_recycle(FenceID p_fence, uint64_t p_co
 #ifdef TESTS_ENABLED
 	if (test_fence_fault_phase == 3) {
 		result = test_fence_fault_result;
-	} else
-#endif
+	} else {
 		result = vkResetFences(vk_device, 1, &fence->vk_fence);
+	}
+#else
+	result = vkResetFences(vk_device, 1, &fence->vk_fence);
+#endif
 	if (result == VK_SUCCESS) {
 		_native_fence_return_locked(fence);
 	}
@@ -8998,9 +9017,12 @@ RenderingDeviceDriver::QualificationDescriptorReturn RenderingDeviceDriverVulkan
 	++test_descriptor_free_calls;
 	if (test_descriptor_free_error != VK_SUCCESS) {
 		result = test_descriptor_free_error;
-	} else
-#endif
+	} else {
 		result = vkFreeDescriptorSets(vk_device, usi->vk_descriptor_pool, 1, &usi->vk_descriptor_set);
+	}
+#else
+	result = vkFreeDescriptorSets(vk_device, usi->vk_descriptor_pool, 1, &usi->vk_descriptor_set);
+#endif
 	if (result != VK_SUCCESS) {
 		usi->qualification_return_unknown = true;
 		usi->qualification_return_error = result;

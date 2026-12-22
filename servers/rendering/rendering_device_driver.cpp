@@ -246,7 +246,7 @@ Error RenderingDeviceDriver::command_queue_execute_and_present_observed(CommandQ
 RenderingDeviceDriver::~RenderingDeviceDriver() {}
 
 #include "core/extension/gdextension_library_exit_guard.h"
-#include "servers/rendering/rendering_device.h"
+#include "servers/rendering/rendering_device.h" // IWYU pragma: keep
 void RenderingDeviceDriver::notify_session_device_lost() const {
 	GDExtensionDeviceExit::Registry::get_singleton().device_lost(session_owner);
 }

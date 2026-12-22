@@ -33,10 +33,9 @@
 #include "core/extension/gdextension_qualification_internal.h"
 #include "core/extension/gdextension_scene_late_depth.h"
 #include "core/os/thread.h"
-#include "servers/rendering/renderer_compositor.h"
 #include "servers/rendering/renderer_viewport.h"
 #include "servers/rendering/rendering_device.h"
-#include "servers/rendering/rendering_server_globals.h"
+#include "servers/rendering/rendering_server_globals.h" // IWYU pragma: keep
 
 #include <algorithm>
 #include <cstring>

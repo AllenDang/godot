@@ -31,7 +31,7 @@
 #pragma once
 
 #include "core/extension/gdextension_production_request.h"
-#include "core/extension/gdextension_production_wave_abi.h"
+#include "core/extension/gdextension_production_wave_abi.h" // IWYU pragma: keep
 #include "core/os/mutex.h"
 #include "core/templates/hash_map.h"
 #include "core/templates/local_vector.h"

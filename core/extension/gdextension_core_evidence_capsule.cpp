@@ -46,10 +46,11 @@
 
 #if defined(UNIX_ENABLED) || defined(MACOS_ENABLED)
 #include <dlfcn.h>
-#include <errno.h>
 #include <fcntl.h>
 #include <sys/stat.h>
 #include <unistd.h>
+
+#include <cerrno>
 #endif
 
 namespace GDExtensionDeviceExit {

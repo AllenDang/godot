@@ -30,6 +30,8 @@
 
 #include "servers/rendering/render_capture_test_tracking.h"
 
+#if defined(TESTS_ENABLED) && (defined(MODULE_SKINNED_MESH_CAPTURE_TESTS_ENABLED) || defined(MODULE_PARTICLES_RUNTIME_TESTS_ENABLED))
+
 uint64_t RenderCaptureTestAllocationRegistry::allocate(uint64_t p_driver, uint64_t p_rid) {
 	MutexLock<BinaryMutex> lock(mutex);
 	if (!p_driver || !p_rid || next_serial == UINT64_MAX) {
@@ -243,3 +245,5 @@ bool RenderCaptureTestResourceRegistry::acknowledge(uint64_t p_token) {
 	}
 	return false;
 }
+
+#endif

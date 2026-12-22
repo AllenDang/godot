@@ -246,20 +246,26 @@ Error ParticlesStorage::particles_external_view_acquire(const ExternalSurfaceSel
 				const auto &saved = slot.request.common;
 				const uint64_t request = slot.original_request.handle_serial;
 				request_registry = slot.original_request.registry_instance;
-				if (request && (!request_min || request < request_min))
+				if (request && (!request_min || request < request_min)) {
 					request_min = request;
-				if (request > request_max)
+				}
+				if (request > request_max) {
 					request_max = request;
-				if (saved.present_seq && (!saved_min || saved.present_seq < saved_min))
+				}
+				if (saved.present_seq && (!saved_min || saved.present_seq < saved_min)) {
 					saved_min = saved.present_seq;
-				if (saved.present_seq > saved_max)
+				}
+				if (saved.present_seq > saved_max) {
 					saved_max = saved.present_seq;
+				}
 				if (slot.native_camera_source.is_valid()) {
 					const uint64_t present = slot.native_camera_source->get_presentation_key().present_seq;
-					if (present && (!native_min || present < native_min))
+					if (present && (!native_min || present < native_min)) {
 						native_min = present;
-					if (present > native_max)
+					}
+					if (present > native_max) {
 						native_max = present;
+					}
 				}
 				const bool same = source.is_valid() && slot.native_camera_source == source;
 				same_source += same;

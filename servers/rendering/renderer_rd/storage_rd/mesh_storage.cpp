@@ -36,12 +36,12 @@
 
 #include <cstdio>
 #endif
-#include "servers/rendering/render_capture_test_hooks.h"
+#include "servers/rendering/render_capture_test_hooks.h" // IWYU pragma: keep
 #include "servers/rendering/renderer_viewport.h"
 #include "servers/rendering/rendering_server.h"
 #include "servers/rendering/rendering_server_types.h"
 
-#include "modules/modules_enabled.gen.h"
+#include "modules/modules_enabled.gen.h" // IWYU pragma: keep
 
 using namespace RendererRD;
 

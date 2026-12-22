@@ -36,7 +36,6 @@
 #include "servers/physics_2d/physics_server_2d.h"
 
 #ifdef DEBUG_ENABLED
-#include "core/config/engine.h"
 #endif
 
 #define P2D_RID(m_type) \

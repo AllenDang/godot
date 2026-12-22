@@ -174,7 +174,6 @@
 #if (defined(METAL_ENABLED) || defined(VULKAN_ENABLED)) && defined(MODULE_GLSLANG_ENABLED)
 #include "modules/glslang/shader_compile.h"
 
-#include <mutex>
 #endif
 
 /* Static members */

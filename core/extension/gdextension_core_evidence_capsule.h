@@ -36,7 +36,6 @@
 #include "core/templates/vector.h"
 #include "core/variant/dictionary.h"
 
-#include <cstddef>
 #include <cstdint>
 
 namespace GDExtensionDeviceExit {

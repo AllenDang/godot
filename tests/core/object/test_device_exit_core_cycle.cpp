@@ -34,7 +34,6 @@
 #include "core/extension/gdextension.h"
 #include "core/extension/gdextension_function_loader.h"
 #include "core/extension/gdextension_manager.h"
-#include "core/os/os.h"
 #include "core/register_core_types.h"
 #include "tests/core/object/device_exit_startup_fixture.h"
 #include "tests/test_macros.h"

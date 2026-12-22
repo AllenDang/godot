@@ -38,8 +38,13 @@
  * IEEE-754 binary64 double and the matching Godot/GDExtension calling ABI.
  * E22 scratch real_t width is carried explicitly by its plan (4 or 8 bytes).
  * Other platform ABIs require their own layout/call verification. */
+#ifdef __cplusplus
+#include <cstddef>
+#include <cstdint>
+#else
 #include <stddef.h>
 #include <stdint.h>
+#endif
 
 #ifdef __cplusplus
 extern "C" {

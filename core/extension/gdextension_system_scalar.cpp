@@ -28,7 +28,6 @@
 /* SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.                 */
 /**************************************************************************/
 
-#include "core/extension/gdextension.h"
 #include "core/extension/gdextension_qualification_internal.h"
 #include "core/os/thread.h"
 #ifdef TESTS_ENABLED

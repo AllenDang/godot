@@ -74,7 +74,7 @@ using RdUnlock = MutexScopeUnlock<Mutex>;
 			_pe_meta->cached_set_format = 0; \
 			_pe_meta->cached_set_fast_valid = false; \
 		} \
-	} while (0)
+	} while (false)
 } //namespace
 
 Error Registry::production_create_accept_locked(ProductionRequest &request, ProductionControlKind kind, uint32_t index) {

@@ -311,8 +311,8 @@ int32_t ange_external_output_query_viewport_depth_pair_v1(const GDExtensionViewp
 int32_t ange_external_output_query_viewport_depth_triple_v1(const GDExtensionViewportDepthTripleQueryInputV1 *p_input, GDExtensionViewportDepthTripleResultV1 *p_out_result);
 int32_t ange_external_output_warm_render_pipeline_v1(uint64_t p_material_rid, uint64_t p_mesh_rid, uint32_t p_surface_index, uint32_t p_profile, uint32_t p_pass_mask);
 int32_t ange_external_output_kick_render_pipeline_shaders_v1(uint64_t p_material_rid, uint64_t p_mesh_rid, uint32_t p_surface_index, uint32_t p_profile, uint32_t p_pass_mask);
-int32_t ange_poll_completed_production_frames_v1(void);
-int32_t ange_flush_command_queue_v1(void);
+int32_t ange_poll_completed_production_frames_v1();
+int32_t ange_flush_command_queue_v1();
 int32_t ange_pump_compute_frame_v1(uint64_t p_wait_budget_usec);
 GDExtensionDeviceSessionResultV1 ange_production_prepare_batch_v1(
 		const AngeProductionPrepareBatchInputV1 *p_input,

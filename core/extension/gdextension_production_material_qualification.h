@@ -30,7 +30,7 @@
 
 #pragma once
 
-#include "core/extension/gdextension_production_request.h"
+#include "core/extension/gdextension_production_request.h" // IWYU pragma: keep
 #include "servers/rendering/renderer_rd/native_material_recipe_roster.h"
 #include "servers/rendering/renderer_rd/storage_rd/material_storage.h"
 #include "servers/rendering/renderer_rd/storage_rd/mesh_storage.h"

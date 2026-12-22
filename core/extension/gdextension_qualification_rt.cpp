@@ -32,7 +32,6 @@
 #include "core/extension/gdextension_qualification_internal.h"
 #include "core/extension/gdextension_qualification_rt_depth.h"
 #include "core/os/os.h"
-#include "core/os/thread.h"
 #include "servers/rendering/renderer_rd/storage_rd/particles_storage.h"
 #include "servers/rendering/rendering_server_default.h"
 

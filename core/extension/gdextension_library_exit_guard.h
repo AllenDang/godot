@@ -31,7 +31,7 @@
 #pragma once
 #include "core/error/error_list.h"
 #include "core/extension/gdextension_interface.gen.h"
-#include "core/extension/gdextension_qualification_paid_service.h"
+#include "core/extension/gdextension_qualification_paid_service.h" // IWYU pragma: keep
 #include "core/os/mutex.h"
 #include "core/templates/local_vector.h"
 #include "core/templates/rid.h"

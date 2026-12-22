@@ -455,8 +455,9 @@ GDExtensionDeviceSessionResultV1 Registry::production_request_requirements_inter
 		if (action.action_ordinal != i || action.source_recipe_reserved || action.first_use > use_count || action.use_count > use_count - action.first_use) {
 			return result(ERR_INVALID_DATA);
 		}
+		const uint32_t max_action_kind = output_count ? static_cast<uint32_t>(GDEXTENSION_PRODUCTION_NATIVE_OUTPUT_V1) : static_cast<uint32_t>(GDEXTENSION_PRODUCTION_READBACK_V1);
 		if (action.action_kind < GDEXTENSION_PRODUCTION_DISPATCH_V1 ||
-				(action.action_kind > (output_count ? GDEXTENSION_PRODUCTION_NATIVE_OUTPUT_V1 : GDEXTENSION_PRODUCTION_READBACK_V1) &&
+				(action.action_kind > max_action_kind &&
 						action.action_kind != GDEXTENSION_PRODUCTION_MATERIAL_QUALIFICATION_V1)) {
 			return result(ERR_UNAVAILABLE);
 		}

@@ -31,7 +31,7 @@
 #include "core/extension/gdextension.h"
 #include "core/extension/gdextension_camera_ready.h"
 #include "core/extension/gdextension_external_output_interface.h"
-#include "core/extension/gdextension_production_request.h"
+#include "core/extension/gdextension_production_request.h" // IWYU pragma: keep
 #include "core/extension/gdextension_production_wave_abi.h"
 
 #include <cstddef>

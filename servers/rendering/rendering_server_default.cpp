@@ -36,14 +36,14 @@
 #include "core/os/os.h"
 #include "core/profiling/profiling.h"
 #include "servers/display/display_server.h"
-#include "servers/rendering/render_capture_test_hooks.h"
+#include "servers/rendering/render_capture_test_hooks.h" // IWYU pragma: keep
 #include "servers/rendering/renderer_canvas_cull.h"
 #include "servers/rendering/renderer_rd/storage_rd/scene_connect_config.h"
 #include "servers/rendering/renderer_scene_cull.h"
 #include "servers/rendering/rendering_device.h"
 #include "servers/rendering/rendering_server_globals.h"
 
-#include "modules/modules_enabled.gen.h"
+#include "modules/modules_enabled.gen.h" // IWYU pragma: keep
 
 #ifndef XR_DISABLED
 #include "servers/xr/xr_server.h"
@@ -656,7 +656,7 @@ void RenderingServerDefault::pump_production_compute_frame(uint64_t p_wait_budge
 }
 
 namespace GDExtensionDeviceExit {
-int32_t ange_poll_completed_production_frames_v1(void) {
+int32_t ange_poll_completed_production_frames_v1() {
 	RenderingServerDefault *rs_default = Object::cast_to<RenderingServerDefault>(RenderingServer::get_singleton());
 	if (!rs_default) {
 		return int32_t(ERR_UNAVAILABLE);
@@ -664,7 +664,7 @@ int32_t ange_poll_completed_production_frames_v1(void) {
 	rs_default->poll_completed_production_frames_nonblocking();
 	return int32_t(OK);
 }
-int32_t ange_flush_command_queue_v1(void) {
+int32_t ange_flush_command_queue_v1() {
 	RenderingServerDefault *rs_default = Object::cast_to<RenderingServerDefault>(RenderingServer::get_singleton());
 	if (!rs_default) {
 		return int32_t(ERR_UNAVAILABLE);

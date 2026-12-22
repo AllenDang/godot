@@ -40,7 +40,7 @@
 
 #include <cstdio>
 #endif
-#include "servers/rendering/render_capture_test_hooks.h"
+#include "servers/rendering/render_capture_test_hooks.h" // IWYU pragma: keep
 #include "servers/rendering/renderer_rd/forward_mobile/flora_tile_vis.h"
 #include "servers/rendering/renderer_rd/framebuffer_cache_rd.h"
 #include "servers/rendering/renderer_rd/storage_rd/light_storage.h"

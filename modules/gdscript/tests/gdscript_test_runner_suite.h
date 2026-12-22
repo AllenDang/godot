@@ -31,9 +31,7 @@
 #pragma once
 
 #include "../gdscript_cache.h"
-#include "active_reload_cache_test.h"
 #include "gdscript_test_runner.h"
-#include "script_lifecycle_test.h"
 
 #include "core/io/file_access.h"
 #include "core/io/resource_loader.h"
@@ -372,3 +370,6 @@ func suspend():
 	ERR_PRINT_ON;
 	CHECK(result.get_type() == Variant::NIL);
 }
+
+#include "active_reload_cache_test.h" // IWYU pragma: keep
+#include "script_lifecycle_test.h" // IWYU pragma: keep

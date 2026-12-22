@@ -30,7 +30,7 @@
 
 #pragma once
 
-#include "drivers/vulkan/godot_vulkan.h"
+#include "drivers/vulkan/godot_vulkan.h" // IWYU pragma: keep
 
 // Legacy blocking wait path only. The callbacks are original driver operations;
 // tests supply CPU operations to verify the native failure prefix without a GPU.

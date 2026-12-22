@@ -29,7 +29,7 @@
 /**************************************************************************/
 
 #pragma once
-#include "modules/modules_enabled.gen.h"
+#include "modules/modules_enabled.gen.h" // IWYU pragma: keep
 #if defined(TESTS_ENABLED) && defined(MODULE_SKINNED_MESH_CAPTURE_TESTS_ENABLED)
 #include "core/templates/rid.h"
 
