@@ -2504,6 +2504,8 @@ void gdextension_setup_interface() {
 	REGISTER_INTERFACE_FUNC(editor_help_load_xml_from_utf8_chars_and_len);
 	REGISTER_INTERFACE_FUNC(image_ptrw);
 	REGISTER_INTERFACE_FUNC(image_ptr);
+	extern void register_image_codec_interfaces();
+	register_image_codec_interfaces();
 }
 
 #undef REGISTER_INTERFACE_FUNCTION
