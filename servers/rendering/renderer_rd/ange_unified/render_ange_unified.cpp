@@ -3224,7 +3224,11 @@ void RenderAngeUnified::update() {
 }
 
 bool RenderAngeUnified::is_dynamic_gi_supported() const {
-	return true;
+	// ange_unified implements its own RealtimeHybridGI + WorldVoxelGI and does not
+	// use Godot's legacy RendererRD::GI (VoxelGI/SDFGI). Returning false avoids
+	// eagerly compiling all VoxelGI/SDFGI shaders during startup; sdfgi_update_data
+	// used by WorldVoxelGI / WaterRtReflections is populated independently by RendererSceneCull.
+	return false;
 }
 
 bool RenderAngeUnified::is_volumetric_supported() const {

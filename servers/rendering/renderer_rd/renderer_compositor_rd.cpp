@@ -49,7 +49,11 @@ void RendererCompositorRD::blit_render_targets_to_screen(DisplayServerEnums::Win
 	}
 
 	RID stbn = get_stbn_texture();
-	BlitPipelines blit_pipelines = _get_blit_pipelines_for_format(RD::get_singleton()->screen_get_framebuffer_format(p_screen));
+	const RD::FramebufferFormatID screen_fb_format = RD::get_singleton()->screen_get_framebuffer_format(p_screen);
+	for (int i = 0; i < p_amount; i++) {
+		BlitMode mode = p_render_targets[i].lens_distortion.apply ? BLIT_MODE_LENS : (p_render_targets[i].multi_view.use_layer ? BLIT_MODE_USE_LAYER : BLIT_MODE_NORMAL);
+		_get_blit_pipeline(screen_fb_format, mode);
+	}
 
 	Size2 logical_screen_size(RD::get_singleton()->screen_get_width(p_screen), RD::get_singleton()->screen_get_height(p_screen));
 	const int pre_rot_deg = -RD::get_singleton()->screen_get_pre_rotation_degrees(p_screen);
@@ -111,7 +115,7 @@ void RendererCompositorRD::blit_render_targets_to_screen(DisplayServerEnums::Win
 		Size2 screen_size(RD::get_singleton()->screen_get_width(p_screen), RD::get_singleton()->screen_get_height(p_screen));
 		BlitMode mode = p_render_targets[i].lens_distortion.apply ? BLIT_MODE_LENS : (p_render_targets[i].multi_view.use_layer ? BLIT_MODE_USE_LAYER : BLIT_MODE_NORMAL);
 
-		RD::get_singleton()->draw_list_bind_render_pipeline(draw_list, blit_pipelines.pipelines[mode]);
+		RD::get_singleton()->draw_list_bind_render_pipeline(draw_list, _get_blit_pipeline(screen_fb_format, mode));
 		RD::get_singleton()->draw_list_bind_index_array(draw_list, blit.array);
 		RD::get_singleton()->draw_list_bind_uniform_set(draw_list, it->value.uniform_set, 0);
 
@@ -200,12 +204,12 @@ void RendererCompositorRD::end_frame(bool p_present) {
 
 void RendererCompositorRD::initialize() {
 	{
-		// Initialize blit
-		Vector<String> blit_modes;
-		blit_modes.push_back("\n");
-		blit_modes.push_back("\n#define USE_LAYER\n");
-		blit_modes.push_back("\n#define USE_LAYER\n#define APPLY_LENS_DISTORTION\n");
-		blit_modes.push_back("\n");
+		// Initialize blit with lazy groups so cold boot only compiles BLIT_MODE_NORMAL
+		// (shared with BLIT_MODE_NORMAL_ALPHA) and defers XR multiview/lens variants.
+		Vector<ShaderRD::VariantDefine> blit_modes;
+		blit_modes.push_back(ShaderRD::VariantDefine(BLIT_MODE_NORMAL, "\n", true));
+		blit_modes.push_back(ShaderRD::VariantDefine(BLIT_MODE_USE_LAYER, "\n#define USE_LAYER\n", false));
+		blit_modes.push_back(ShaderRD::VariantDefine(BLIT_MODE_LENS, "\n#define USE_LAYER\n#define APPLY_LENS_DISTORTION\n", false));
 
 		blit.shader.initialize(blit_modes);
 		blit.shader_version = blit.shader.version_create();
@@ -278,18 +282,27 @@ void RendererCompositorRD::finalize() {
 	}
 }
 
-RendererCompositorRD::BlitPipelines RendererCompositorRD::_get_blit_pipelines_for_format(RenderingDevice::FramebufferFormatID format) {
-	HashMap<RenderingDevice::FramebufferFormatID, BlitPipelines>::Iterator it = blit.pipelines_by_format.find(format);
-	if (it != blit.pipelines_by_format.end()) {
-		return it->value;
+RID RendererCompositorRD::_get_blit_pipeline(RenderingDevice::FramebufferFormatID p_format, BlitMode p_mode) {
+	BlitPipelines &pipelines = blit.pipelines_by_format[p_format];
+	if (pipelines.pipelines[p_mode].is_valid()) {
+		return pipelines.pipelines[p_mode];
 	}
 
-	BlitPipelines pipelines;
-	for (int i = 0; i < BLIT_MODE_MAX; i++) {
-		pipelines.pipelines[i] = RD::get_singleton()->render_pipeline_create(blit.shader.version_get_shader(blit.shader_version, i), format, RD::INVALID_ID, RD::RENDER_PRIMITIVE_TRIANGLES, RD::PipelineRasterizationState(), RD::PipelineMultisampleState(), RD::PipelineDepthStencilState(), i == BLIT_MODE_NORMAL_ALPHA ? RenderingDevice::PipelineColorBlendState::create_blend() : RenderingDevice::PipelineColorBlendState::create_disabled(), 0);
+	const int shader_variant = (p_mode == BLIT_MODE_NORMAL_ALPHA) ? BLIT_MODE_NORMAL : int(p_mode);
+	if (!blit.shader.is_group_enabled(shader_variant)) {
+		blit.shader.enable_group(shader_variant);
 	}
-	blit.pipelines_by_format.insert(format, pipelines);
-	return pipelines;
+	pipelines.pipelines[p_mode] = RD::get_singleton()->render_pipeline_create(
+			blit.shader.version_get_shader(blit.shader_version, shader_variant),
+			p_format,
+			RD::INVALID_ID,
+			RD::RENDER_PRIMITIVE_TRIANGLES,
+			RD::PipelineRasterizationState(),
+			RD::PipelineMultisampleState(),
+			RD::PipelineDepthStencilState(),
+			p_mode == BLIT_MODE_NORMAL_ALPHA ? RenderingDevice::PipelineColorBlendState::create_blend() : RenderingDevice::PipelineColorBlendState::create_disabled(),
+			0);
+	return pipelines.pipelines[p_mode];
 }
 
 float RendererCompositorRD::_compute_reference_multiplier(RD::ColorSpace p_color_space, const float p_reference_luminance, const float p_linear_luminance_scale) {
@@ -316,7 +329,7 @@ void RendererCompositorRD::set_boot_image_with_stretch(const Ref<Image> &p_image
 	}
 
 	RID stbn = get_stbn_texture();
-	BlitPipelines blit_pipelines = _get_blit_pipelines_for_format(RD::get_singleton()->screen_get_framebuffer_format(DisplayServerEnums::MAIN_WINDOW_ID));
+	RID alpha_blit_pipeline = _get_blit_pipeline(RD::get_singleton()->screen_get_framebuffer_format(DisplayServerEnums::MAIN_WINDOW_ID), BLIT_MODE_NORMAL_ALPHA);
 
 	RID texture = texture_storage->texture_allocate();
 	texture_storage->texture_2d_initialize(texture, p_image);
@@ -365,7 +378,7 @@ void RendererCompositorRD::set_boot_image_with_stretch(const Ref<Image> &p_image
 
 	RD::DrawListID draw_list = RD::get_singleton()->draw_list_begin_for_screen(DisplayServerEnums::MAIN_WINDOW_ID, clear_color);
 
-	RD::get_singleton()->draw_list_bind_render_pipeline(draw_list, blit_pipelines.pipelines[BLIT_MODE_NORMAL_ALPHA]);
+	RD::get_singleton()->draw_list_bind_render_pipeline(draw_list, alpha_blit_pipeline);
 	RD::get_singleton()->draw_list_bind_index_array(draw_list, blit.array);
 	RD::get_singleton()->draw_list_bind_uniform_set(draw_list, uset, 0);
 

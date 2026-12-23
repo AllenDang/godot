@@ -124,7 +124,7 @@ protected:
 	static uint64_t frame;
 	static RendererCompositorRD *singleton;
 
-	BlitPipelines _get_blit_pipelines_for_format(RenderingDevice::FramebufferFormatID format);
+	RID _get_blit_pipeline(RenderingDevice::FramebufferFormatID p_format, BlitMode p_mode);
 	float _compute_reference_multiplier(RD::ColorSpace p_color_space, const float p_reference_luminance, const float p_linear_luminance_scale);
 
 public:
