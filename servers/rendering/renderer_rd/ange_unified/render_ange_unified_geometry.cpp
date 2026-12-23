@@ -1536,6 +1536,7 @@ void RenderAngeUnified::_geometry_instance_add_surface(GeometryInstanceAngeUnifi
 }
 
 void RenderAngeUnified::_geometry_instance_update(RenderGeometryInstance *p_geometry_instance) {
+	_ensure_3d_resources();
 	RendererRD::MeshStorage *mesh_storage = RendererRD::MeshStorage::get_singleton();
 	RendererRD::ParticlesStorage *particles_storage = RendererRD::ParticlesStorage::get_singleton();
 	GeometryInstanceAngeUnified *ginstance = static_cast<GeometryInstanceAngeUnified *>(p_geometry_instance);
@@ -1889,6 +1890,7 @@ void RenderAngeUnified::mesh_generate_pipelines(RID p_mesh, bool p_background_co
 		SceneShaderAngeUnified::ShaderData *shader = material->shader_data;
 		SceneShaderAngeUnified::ShaderData *shader_shadow = shader;
 		if (shader->uses_shared_shadow_material()) {
+			scene_shader.ensure_default_material();
 			SceneShaderAngeUnified::MaterialData *mat_sh = static_cast<SceneShaderAngeUnified::MaterialData *>(material_storage->material_get_data(scene_shader.default_material, RendererRD::MaterialStorage::SHADER_TYPE_3D));
 			if (mat_sh != nullptr) {
 				shader_shadow = mat_sh->shader_data;

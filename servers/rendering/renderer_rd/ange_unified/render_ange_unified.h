@@ -94,6 +94,9 @@ private:
 	SceneShaderAngeUnified scene_shader;
 	TileLightingPassShaderRD tile_lighting_shader;
 	RID tile_lighting_version;
+	String tile_lighting_base_defines;
+	bool tile_lighting_shader_initialized = false;
+	bool resources_3d_initialized = false;
 
 	// Matches the tile lighting shader's view feature specialization.
 	enum TileViewFeature : uint32_t {
@@ -539,6 +542,8 @@ private:
 	uint32_t _prepare_directional_shadow_cache(const RenderDataRD *p_render_data, bool p_far_leaf_cutout);
 	void _render_scene_shadows(RenderDataRD *p_render_data, RID p_primary_sun, const Vector3 &p_sun_direction, bool p_tile_pcss = false);
 	TileLightFeatures _build_unified_lighting_and_shadows(RenderDataRD *p_render_data, Ref<RenderBufferDataAngeUnified> p_rb_data, bool p_is_reflection_probe, const Color &p_default_bg_color, const Color &p_flat_reflection, bool p_water, bool p_has_water, bool p_time_water);
+	void _ensure_3d_resources();
+	void _ensure_tile_lighting_shader();
 	RID _get_tile_lighting_shader(uint32_t p_variant);
 	RID _get_tile_lighting_pipeline(const TilePipelineKey &p_key, RID p_shader_rid);
 	RID _get_tile_base_uniform_set(uint32_t p_variant, RID p_tile_shader_rd);

@@ -112,9 +112,29 @@ public:
 
 	enum ShaderGroup {
 		SHADER_GROUP_FP32,
+		SHADER_GROUP_FP32_UBERSHADER,
 		SHADER_GROUP_FP32_MULTIVIEW,
 		SHADER_GROUP_FP16,
+		SHADER_GROUP_FP16_UBERSHADER,
 		SHADER_GROUP_FP16_MULTIVIEW,
+		SHADER_GROUP_LIGHTMAP_FP32,
+		SHADER_GROUP_LIGHTMAP_FP16,
+		SHADER_GROUP_SHADOW_DP_FP32,
+		SHADER_GROUP_SHADOW_DP_FP16,
+		SHADER_GROUP_DEPTH_MATERIAL_FP32,
+		SHADER_GROUP_DEPTH_MATERIAL_FP16,
+		SHADER_GROUP_RSM_FP32,
+		SHADER_GROUP_RSM_FP16,
+		SHADER_GROUP_VOXEL_FP32,
+		SHADER_GROUP_VOXEL_FP16,
+		SHADER_GROUP_COMPACT_FP32,
+		SHADER_GROUP_COMPACT_FP16,
+		SHADER_GROUP_MOTION_VECTORS_FP32,
+		SHADER_GROUP_MOTION_VECTORS_FP16,
+		SHADER_GROUP_REACTIVE_FP32,
+		SHADER_GROUP_REACTIVE_FP16,
+		SHADER_GROUP_TRANSLUCENCY_FP32,
+		SHADER_GROUP_TRANSLUCENCY_FP16,
 		SHADER_GROUP_FOG_FP32,
 		SHADER_GROUP_FOG_FP32_MULTIVIEW,
 		SHADER_GROUP_FOG_FP16,
@@ -546,7 +566,10 @@ public:
 
 	uint32_t pipeline_compilations[RSE::PIPELINE_SOURCE_MAX] = {};
 
-	void init(const String p_defines);
+	void init(const String p_defines, bool p_disable_ubershaders = false);
+	void ensure_default_material();
+	void ensure_overdraw_material();
+	void ensure_debug_shadow_splits_material();
 	void set_default_specialization(const ShaderSpecialization &p_specialization);
 	uint32_t get_pipeline_compilations(RSE::PipelineSource p_source);
 	void enable_deferred_fog_shader_group(bool p_multiview);

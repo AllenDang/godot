@@ -560,6 +560,7 @@ RID RenderAngeUnified::_render_buffers_get_velocity_texture(Ref<RenderSceneBuffe
 
 RID RenderAngeUnified::_get_tile_lighting_shader(uint32_t p_variant) {
 	ERR_FAIL_COND_V(p_variant >= TILE_SHADER_VARIANT_MAX, RID());
+	_ensure_tile_lighting_shader();
 	if (!tile_lighting_shader.is_group_enabled(int(p_variant))) {
 		tile_lighting_shader.enable_group(int(p_variant));
 	}
@@ -771,6 +772,7 @@ void RenderAngeUnified::base_uniforms_changed() {
 }
 
 void RenderAngeUnified::_update_render_base_uniform_set() {
+	_ensure_3d_resources();
 	RendererRD::LightStorage *light_storage = RendererRD::LightStorage::get_singleton();
 
 	if (render_base_uniform_set.is_null() || !RD::get_singleton()->uniform_set_is_valid(render_base_uniform_set) || (lightmap_texture_array_version != light_storage->lightmap_array_get_version())) {
