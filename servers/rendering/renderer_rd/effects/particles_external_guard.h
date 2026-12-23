@@ -174,7 +174,9 @@ private:
 	ParticlesExternalGuardShaderRD *shader = nullptr;
 	RID shader_version;
 	RID pipelines[MODE_COUNT];
+	bool mode_failed[MODE_COUNT] = {};
 	bool initialized = false;
+	bool supports_fused = false;
 	bool ready = false;
 #ifdef TESTS_ENABLED
 	bool standalone_rd_test_owner = false;
@@ -190,15 +192,22 @@ public:
 	ParticlesExternalGuard &operator=(const ParticlesExternalGuard &) = delete;
 	~ParticlesExternalGuard();
 
-	// Creates all actual shaders/pipelines or leaves no ready bundle.
+	// Validates device limits and initializes lazy per-mode shader groups
+	// without eagerly compiling variants or pipelines.
 	// No buffer/uniform-set allocation, dispatch or checked-record claim occurs.
 	Error prepare_pipelines();
+	// Compiles the shader variant and compute pipeline for a single mode on demand.
+	// Must be called on the main render thread outside an active compute list.
+	Error prepare_mode(Mode p_mode);
 #ifdef TESTS_ENABLED
 	Error prepare_pipelines_standalone_rd();
 	Error release_pipelines_standalone_rd();
 #endif
 	bool is_prepared() const { return ready; }
+	bool is_fused_supported() const { return ready && supports_fused; }
+	// Lock-free O(1) lookup of an already-prepared mode pipeline; safe inside compute lists.
 	RID get_pipeline(Mode p_mode) const;
+	// Ensures p_mode's shader and compute pipeline are prepared, then returns the shader RID.
 	RID get_shader(Mode p_mode);
 	// Call on main RT only, once the original owner has retired all native uses.
 	Error release_pipelines();

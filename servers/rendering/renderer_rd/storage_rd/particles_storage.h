@@ -158,9 +158,9 @@ private:
 	/* EFFECTS */
 	SortEffects *sort_effects = nullptr;
 	ParticlesExternalGuard *external_guard = nullptr;
-	Error external_guard_preparation_error = ERR_UNCONFIGURED;
+	mutable Error external_guard_preparation_error = ERR_UNCONFIGURED;
 	ParticlesExternalGuardIndexed144 *external_guard_indexed144 = nullptr;
-	Error external_guard_indexed144_preparation_error = ERR_UNCONFIGURED;
+	mutable Error external_guard_indexed144_preparation_error = ERR_UNCONFIGURED;
 	ParticlesMeshLightSortRD *mesh_light_sort_rd = nullptr;
 	ParticlesCollisionSceneRD *collision_scene_rd = nullptr;
 	RID external_aux_zero_sentinel_buffer;

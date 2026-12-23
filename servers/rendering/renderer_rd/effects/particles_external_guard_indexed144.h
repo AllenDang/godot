@@ -157,7 +157,9 @@ private:
 	ParticlesExternalGuardIndexed144ShaderRD *shader = nullptr;
 	RID shader_version;
 	RID pipelines[MODE_COUNT];
+	bool mode_failed[MODE_COUNT] = {};
 	bool initialized = false;
+	bool supports_fused = false;
 	bool ready = false;
 #ifdef TESTS_ENABLED
 	bool standalone_rd_test_owner = false;
@@ -175,11 +177,13 @@ public:
 	~ParticlesExternalGuardIndexed144();
 
 	Error prepare_pipelines();
+	Error prepare_mode(Mode p_mode);
 #ifdef TESTS_ENABLED
 	Error prepare_pipelines_standalone_rd();
 	Error release_pipelines_standalone_rd();
 #endif
 	bool is_prepared() const { return ready; }
+	bool is_fused_supported() const { return ready && supports_fused; }
 	RID get_pipeline(Mode p_mode) const;
 	RID get_shader(Mode p_mode);
 	Error release_pipelines();
