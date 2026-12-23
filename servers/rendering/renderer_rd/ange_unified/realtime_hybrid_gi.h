@@ -224,38 +224,52 @@ private:
 	GiScreenGuideShaderRD guide_shader;
 	RID guide_version;
 	PipelineCacheRD guide_pipeline;
+	bool guide_shader_initialized = false;
 	bool guide_supported = false;
 	bool guide_storage_supported = false;
 	bool use_packed_radiance = false;
 	bool use_packed_sigma = false;
 	LakePprShaderRD ppr_shader;
+	bool ppr_shader_initialized = false;
 	WaterReflectTraceShaderRD water_reflect_trace_shader;
+	bool water_reflect_trace_shader_initialized = false;
 	RID water_reflect_trace_version, water_reflect_trace_pipeline;
 	RID water_reflect_trace_rt_pipeline;
 	bool rt_supported = false;
 	WaterReflectDenoiseShaderRD water_reflect_denoise_shader;
+	bool water_reflect_denoise_shader_initialized = false;
 	RID water_reflect_denoise_version, water_reflect_denoise_pipeline;
 	WaterCausticsShaderRD water_caustics_shader;
+	bool water_caustics_shader_initialized = false;
 	WaterNearProfileShaderRD near_shader;
+	bool near_shader_initialized = false;
 	RID near_version, near_pipeline, near_buffer;
 	WaterUnderwaterGodraysShaderRD water_underwater_godrays_shader;
 	RID water_caustics_version, water_caustics_pipeline, water_caustics_mip_pipeline;
 	RID water_underwater_godrays_version, water_underwater_godrays_pipeline;
 	WaterShaftsDenoiseShaderRD water_shafts_denoise_shader;
+	bool water_shafts_shaders_initialized = false;
 	RID water_shafts_denoise_version, water_shafts_denoise_pipeline;
 	RID water_mip_sampler, water_repeat_sampler;
 	RID ppr_version, ppr_pipeline[3], ppr_bounds;
 	uint32_t ppr_bounds_capacity = 0;
 	GiHizPyramidShaderRD pyramid_shader;
+	bool pyramid_shader_initialized = false;
 	RID pyramid_version;
 	RID pyramid_pipeline[2][7];
 	GiScreenDenoiseShaderRD denoise_shader;
+	bool denoise_shader_initialized = false;
 	RID denoise_version;
 	PipelineCacheRD denoise_pipeline[DENOISE_VARIANT_COUNT];
+	bool denoise_pipeline_ready[DENOISE_VARIANT_COUNT] = {};
 
 	GiScreenProbesShaderRD screen_shader;
+	bool screen_shader_initialized = false;
 	RID screen_shader_version;
 	PipelineCacheRD screen_pipeline[SCREEN_VARIANT_COUNT];
+	bool screen_pipeline_ready[SCREEN_VARIANT_COUNT] = {};
+	bool probe_shader_initialized = false;
+	bool fog_shader_initialized = false;
 	RID screen_params_ubo;
 
 	RID linear_sampler;
@@ -273,6 +287,20 @@ private:
 	ProbeUsetEntry probe_uset_cache[2][2];
 	uint8_t probe_uset_next[2] = {};
 	bool initialized = false;
+
+	void ensure_screen_params_ubo();
+	void ensure_rsm_targets();
+	void ensure_world_probes();
+	void ensure_convergence_pipeline();
+	RID ensure_pyramid_shader(int p_mode);
+	RID ensure_pyramid_pipeline(bool p_first_mip, int p_mode);
+	RID ensure_guide_shader();
+	RID ensure_screen_shader(ScreenVariant p_variant);
+	RID ensure_denoise_shader(DenoiseVariant p_variant);
+	RID ensure_water_ppr_shader(int p_variant);
+	void ensure_water_reflect(bool p_need_rt);
+	void ensure_water_caustics();
+	void ensure_water_shafts();
 
 	void prepare_pyramid(Ref<RenderSceneBuffersRD> p_rb, ScreenGIHistory &r_history, const RendererEnvironmentStorage::UnifiedLighting &p_quality, bool p_radiance, bool p_water);
 	void reduce_pyramid(ScreenGIHistory::CachedResources &rc, uint32_t dst, RID src_z, RID src_color, bool water, bool full_water_hiz, RID exposure, Size2i effective_size);
@@ -321,8 +349,8 @@ public:
 	_FORCE_INLINE_ RID get_rsm_framebuffer() const { return rsm_framebuffer; }
 	void light_local_fog(RID p_volumes, uint32_t p_count, const AngeUnifiedParamsUBO &p_view,
 			const Color &p_ambient, RID p_distant_sky, bool p_has_probes);
-	_FORCE_INLINE_ RID get_irradiance_l0_texture() const { return irradiance_l0_ping[current_ping]; }
-	_FORCE_INLINE_ RID get_direction_l1_texture() const { return direction_l1_tex; }
+	RID get_irradiance_l0_texture() const;
+	RID get_direction_l1_texture() const;
 	_FORCE_INLINE_ RID get_fallback_screen_gi_texture() const { return fallback_white_2d; }
 	_FORCE_INLINE_ RID get_fallback_bent_texture() const { return fallback_bent; }
 };
